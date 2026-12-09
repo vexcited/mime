@@ -50,7 +50,8 @@ typedef enum DcKind {
     DC_TEXTURE,
     DC_DYNAMIC_TEXTURE,
     DC_FACTORY,
-    DC_HANDLE_SURFACE
+    DC_HANDLE_SURFACE,
+    DC_HWND_SURFACE
 } DcKind;
 
 typedef struct DcClass {
@@ -262,17 +263,38 @@ typedef struct DcVisualState {
     UINT child_count, child_capacity;
 } DcVisualState;
 
+#define DC_SHARED_VISUAL_MAGIC 0x56434D44u
+
+typedef struct DcSharedVisualData {
+    UINT32 magic;
+    UINT32 owner_pid;
+    UINT64 visual_id;
+    UINT32 target_pid;
+    UINT64 target_id;
+    LONG seq;
+    UINT64 source_hwnd;
+    float offset_x, offset_y;
+    float scale_x, scale_y;
+} DcSharedVisualData;
+
 struct DcVisual {
     IDCompositionVisual3 iface;
     DcObject base;
     DcVisualState pending, committed;
     /* parent in the pending tree. */
     DcVisual *parent;
+    HANDLE shared_section;
+    DcSharedVisualData *shared_data;
+    HWND shared_hwnd;
+    DcContent *shared_content;
 };
 
 extern const IDCompositionVisual3Vtbl g_visual_vtbl;
 HRESULT DcCreateVisual(DcDevice *device, IDCompositionVisual3 **out);
 void DcVisualSetLayout(IDCompositionVisual3 *visual, const DcLayout *layout);
+HRESULT DcVisualMakeShared(DcVisual *visual);
+HRESULT DcVisualOpenSharedHandle(DcVisual *visual, HANDLE *handle);
+BOOL DcVisualSharedSize(DcVisual *visual, INT32 *width, INT32 *height);
 
 /* per-window compositor state: a swap chain on the drawing device and its back buffer. */
 typedef struct DcOutput {
@@ -297,6 +319,8 @@ struct DcTarget {
     DcObject base;
     HWND hwnd;
     BOOL topmost;
+    HANDLE shared_section;
+    DcSharedVisualData *shared_data;
     DcVisual *root_pending, *root_committed;
     DcOutput output;
     BOOL needs_compose;
@@ -305,10 +329,13 @@ struct DcTarget {
 };
 
 HRESULT DcCreateTarget(DcDevice *device, HWND hwnd, BOOL topmost, IDCompositionTarget **out);
+HRESULT DcCreateSharedTarget(DcDevice *device, HANDLE handle, IDCompositionTarget **out);
+DcTarget *DcTargetTryRefById(UINT64 id);
+void DcTargetPublishShared(DcTarget *target);
 
 /* ------------------------------------------------------------------ content */
 
-typedef enum DcContentKind { DCC_SWAPCHAIN, DCC_SURFACE, DCC_TEXTURE, DCC_DYNAMIC } DcContentKind;
+typedef enum DcContentKind { DCC_SWAPCHAIN, DCC_SURFACE, DCC_TEXTURE, DCC_DYNAMIC, DCC_HWND } DcContentKind;
 
 /*
  * shared by every visual of a device that shows the same swap chain, surface
@@ -325,6 +352,12 @@ struct DcContent {
     IMimeDXGICompositionSource *source;
     IDXGISwapChain1 *swapchain;
     ID3D11Texture2D *copy;
+    HWND hwnd;
+    ULONG capture_handle;
+    BYTE *capture_pixels;
+    SIZE_T capture_size;
+    UINT capture_width, capture_height;
+    UINT64 capture_seq;
     /* the last view used and the texture it was made for. */
     IUnknown *texture;
     ID3D11ShaderResourceView *view;
@@ -334,6 +367,7 @@ struct DcContent {
 DcContent *DcContentRef(DcContent *content);
 void DcContentUnref(DcContent *content);
 HRESULT DcContentForObject(DcDevice *device, IUnknown *object, DcContent **out);
+HRESULT DcContentForHwnd(DcDevice *device, HWND hwnd, DcContent **out);
 
 typedef struct DcFrame {
     ID3D11ShaderResourceView *view;
@@ -389,6 +423,7 @@ HRESULT DcCreateSurfaceFactory(DcDevice *device, ID3D11Device *d3d, ID2D1Device 
 HRESULT DcCreateTexture(DcDevice *device, IUnknown *texture, IDCompositionTexture **out);
 HRESULT DcCreateDynamicTexture(DcDevice *device, IDCompositionDynamicTexture **out);
 HRESULT DcCreateSurfaceFromHandle(DcDevice *device, HANDLE handle, IUnknown **out);
+HRESULT DcCreateSurfaceFromHwnd(DcDevice *device, HWND hwnd, IUnknown **out);
 HRESULT DcResolveRenderingDevice(IUnknown *rendering_device, ID3D11Device **d3d, ID2D1Device **d2d);
 
 /* ------------------------------------------------------------------ the device */
@@ -429,8 +464,26 @@ HRESULT DcDeviceQuery(DcDevice *device, REFIID riid, void **out);
 /* adds a reference if the device is still alive, for callbacks that outlive their registration. */
 DcDevice *DcDeviceTryRef(DcDevice *device);
 
+MIME_DEFINE_GUID(IID_IDCompositionDesktopDevicePartner, 0xD14B6158, 0xC3FA, 0x4BCE, 0x9C, 0x1F, 0xB6, 0x1D, 0x86, 0x65,
+                 0xEA, 0xB0);
+
+typedef struct IDCompositionDesktopDevicePartnerVtbl {
+    IDCompositionDesktopDeviceVtbl desktop;
+    HRESULT(STDMETHODCALLTYPE *CreateSharedResource)(void *This, REFIID iid, void **object);
+    HRESULT(STDMETHODCALLTYPE *OpenSharedResourceHandle)(void *This, IUnknown *resource, HANDLE *handle);
+    HRESULT(STDMETHODCALLTYPE *OpenSharedResource)(void *This, HANDLE handle, REFIID iid, void **object);
+    HRESULT(STDMETHODCALLTYPE *CreateAnimationTrigger)(void *This, void **out);
+    HRESULT(STDMETHODCALLTYPE *CreateGradientSurface)(void *This, UINT a, DXGI_FORMAT b, DXGI_ALPHA_MODE c, UINT d,
+                                                      void **e, UINT *f);
+    HRESULT(STDMETHODCALLTYPE *EnableWhitePixelOptimization)(void *This, BOOL enable);
+    HRESULT(STDMETHODCALLTYPE *EnableDDASupport)(void *This);
+    HRESULT(STDMETHODCALLTYPE *ReclaimSurfaceResources)(void *This);
+    HRESULT(STDMETHODCALLTYPE *DisableD2DStatePreservation)(void *This);
+    HRESULT(STDMETHODCALLTYPE *Flush)(void *This);
+} IDCompositionDesktopDevicePartnerVtbl;
+
 extern const IDCompositionDeviceVtbl g_device1_vtbl;
-extern const IDCompositionDesktopDeviceVtbl g_desktop_vtbl;
+extern const IDCompositionDesktopDevicePartnerVtbl g_desktop_vtbl;
 extern const IDCompositionDevice5Vtbl g_device5_vtbl;
 extern const IDCompositionDeviceDebugVtbl g_debug_vtbl;
 extern const IMimeDCompositionDeviceVtbl g_mime_vtbl;
@@ -439,6 +492,8 @@ extern const IMimeDCompositionDeviceVtbl g_mime_vtbl;
 
 HRESULT DcCompose(DcTarget *target);
 void DcComposeAll(DcDevice *device, BOOL only_flagged);
+HRESULT DcComposeVisualToTexture(DcVisual *visual, ID3D11Texture2D *target, UINT64 *serial, INT32 *out_w,
+                                 INT32 *out_h);
 void DcOutputRelease(DcOutput *output);
 void DcGpuRelease(DcDevice *device);
 HRESULT DcReadTarget(DcTarget *target, const RECT *rect, void *pixels, UINT pitch);

@@ -206,9 +206,12 @@ void HostConfigure(WND *w, BOOLEAN activate)
         *WndEdit(w, Flags) |= WNDF_ACTIVATE_PENDING;
     if (w->Flags & WNDF_HOST_MOVING)
         return;
-    /* a layered window shows up once it has attributes or contents from UpdateLayeredWindow. */
+    /* a layered window shows up once it has attributes or contents from UpdateLayeredWindow, unless constant alpha is zero. */
+    BOOLEAN layer_visible = !(w->ExStyle & WS_EX_LAYERED) ||
+                            (w->LayerFlags && ((w->LayerFlags & MIME_LAYER_UPDATE) ||
+                                               !(w->LayerFlags & LWA_ALPHA) || w->LayerAlpha != 0));
     BOOLEAN visible = WndIsVisible(w) && ((w->Flags & WNDF_PRESENTED) || (w->Style & WS_MINIMIZE)) &&
-                      !(w->ExStyle & 0x80000000u) && (!(w->ExStyle & WS_EX_LAYERED) || w->LayerFlags);
+                      !(w->ExStyle & 0x80000000u) && layer_visible;
     MimeWinConfig *c = g_config;
     memset(c, 0, offsetof(MimeWinConfig, title));
     c->window_id = window_id(w);
@@ -246,19 +249,23 @@ void HostConfigure(WND *w, BOOLEAN activate)
     if (FrameHasCaption(w->Style, w->ExStyle) || (w->Class && (w->Class->Style & CS_DROPSHADOW)) ||
         (w->Style & (WS_THICKFRAME | WS_DLGFRAME | WS_BORDER)))
         c->flags |= MIME_WIN_SHADOW;
+    FRAME_METRICS m;
+    FrameGetMetrics(w->Style, w->ExStyle, WndFrameDpi(w), &m);
+    BOOLEAN has_caption = FrameHasCaption(w->Style, w->ExStyle) &&
+                          w->ClientRect.top - w->WindowRect.top > m.Border;
     if (w->ExStyle & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)) {
-        if (!FrameHasCaption(w->Style, w->ExStyle))
+        if (!has_caption)
             c->flags |= MIME_WIN_TOOL;
     }
+    if (w->ExStyle & WS_EX_NOACTIVATE)
+        c->flags |= MIME_WIN_NOACTIVATE;
     if (w->ExStyle & WS_EX_TRANSPARENT)
         c->flags |= MIME_WIN_NOINPUT;
-    if ((w->Style & WS_POPUP) && !FrameHasCaption(w->Style, w->ExStyle) && !(w->Style & WS_THICKFRAME))
+    if ((w->Style & WS_POPUP) && !has_caption && !(w->Style & WS_THICKFRAME))
         c->flags |= MIME_WIN_BARE;
     RECT physical;
     WndPhysicalRect(w, &physical);
     c->rect = mime_rect(&physical);
-    FRAME_METRICS m;
-    FrameGetMetrics(w->Style, w->ExStyle, WndFrameDpi(w), &m);
     RECT vis, input;
     host_rects(w, &m, &vis, &input);
     host_pixels(w, &vis);
@@ -1147,7 +1154,7 @@ BOOL NTAPI NtUserPrintWindow(HWND hwnd, HDC hdc, UINT flags)
         LONG width = r.right - r.left, height = r.bottom - r.top;
         if (flags & 2) { /* PW_RENDERFULLCONTENT */
             SURFACE *s = width > 0 && height > 0 ? SurfaceCreate(width, height, 32, SURF_TOPDOWN) : nullptr;
-            if (s && ScreenWindowPixels(w, client, TRUE, s->Bits, s->Stride, width, height))
+            if (s && ScreenWindowPixels(w, client, TRUE, FALSE, s->Bits, s->Stride, width, height))
                 ok = GdiBltFromSurface(hdc, 0, 0, width, height, s, 0, 0, SRCCOPY);
             SurfaceDestroy(s);
         } else {
