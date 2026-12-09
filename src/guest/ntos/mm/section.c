@@ -34,8 +34,19 @@ static void section_delete(PVOID object)
     if (s->PageHash)
         ExFreePool(s->PageHash);
     if (s->SystemVa) {
-        for (ULONG i = 0; i < s->PageCount; i++)
-            MiUnmapPage(MiKernelRoot(), (ULONG_PTR)s->SystemVa + (ULONG_PTR)i * PAGE_SIZE, 0);
+        ULONG64 *root = MiKernelRoot();
+        ULONG_PTR va = (ULONG_PTR)s->SystemVa;
+        SIZE_T pages = s->PageCount;
+        while (pages) {
+            SIZE_T chunk = 512 - ((va >> PAGE_SHIFT) & 0x1FF);
+            if (chunk > pages)
+                chunk = pages;
+            ULONG64 *pte = MiWalk(root, va, FALSE, 3);
+            if (pte)
+                MiClearPtes(pte, va, chunk, 0, nullptr);
+            va += chunk << PAGE_SHIFT;
+            pages -= chunk;
+        }
         MmFreeSystemVa(s->SystemVa, s->PageCount);
     }
     if (s->Pages) {
@@ -1499,36 +1510,45 @@ NTSTATUS MiCreateDataSection(PFILE_OBJECT file, ULONG64 size, ULONG protect, ULO
     return STATUS_SUCCESS;
 }
 
-/* reads image bytes from private pages that are not contiguous in memory. */
-static void read_private(const ULONG64 *pages, ULONG64 rva, void *out, ULONG length)
+/* reads image bytes from the section pages that are not contiguous in memory. */
+static BOOLEAN read_image_bytes(PSECTION s, ULONG64 rva, void *out, ULONG length)
 {
     PUCHAR bytes = out;
-    for (ULONG i = 0; i < length; i++, rva++)
-        bytes[i] = *((PUCHAR)HalPhysmap(pages[rva >> PAGE_SHIFT]) + (rva & (PAGE_SIZE - 1)));
+    for (ULONG i = 0; i < length; i++, rva++) {
+        ULONG64 pg = rva >> PAGE_SHIFT;
+        if (pg >= s->PageCount)
+            return FALSE;
+        ULONG64 pa = MiSectionPage(s, (ULONG)pg);
+        if (!pa)
+            return FALSE;
+        bytes[i] = *((PUCHAR)HalPhysmap(pa) + (rva & (PAGE_SIZE - 1)));
+    }
+    return TRUE;
 }
 
-static void apply_relocations(PSECTION s, ULONG64 *pages, ULONG_PTR base)
+static void apply_relocations(PSECTION s, ULONG64 *pages, ULONG64 first_page, SIZE_T page_count, ULONG_PTR base)
 {
     LONG64 delta = (LONG64)(base - s->Image.ImageBase);
     ULONG off = 0;
     /* the base the headers name, see relocate_base_field. */
     for (ULONG b = 0; b < s->Image.BaseFieldWidth; b++) {
         ULONG64 rva = (ULONG64)s->Image.BaseFieldRva + b;
-        if (rva < s->Size)
-            *((PUCHAR)HalPhysmap(pages[rva >> PAGE_SHIFT]) + (rva & (PAGE_SIZE - 1))) = (UCHAR)((ULONG64)base >> (8 * b));
+        ULONG64 pg = rva >> PAGE_SHIFT;
+        if (rva < s->Size && pg >= first_page && pg < first_page + page_count)
+            *((PUCHAR)HalPhysmap(pages[pg - first_page]) + (rva & (PAGE_SIZE - 1))) = (UCHAR)((ULONG64)base >> (8 * b));
     }
     while (off + sizeof(IMAGE_BASE_RELOCATION) <= s->RelocSize) {
         IMAGE_BASE_RELOCATION block;
         ULONG64 rva = s->RelocRva + off;
-        if (rva + sizeof(block) > s->Size)
+        if (rva + sizeof(block) > s->Size || !read_image_bytes(s, rva, &block, sizeof(block)))
             return;
-        read_private(pages, rva, &block, sizeof(block));
         if (block.SizeOfBlock < sizeof(block) || off + block.SizeOfBlock > s->RelocSize)
             return;
         for (ULONG i = sizeof(block); i + 2 <= block.SizeOfBlock; i += 2) {
             ULONG64 erva = s->RelocRva + off + i;
             USHORT entry;
-            read_private(pages, erva, &entry, sizeof(entry));
+            if (!read_image_bytes(s, erva, &entry, sizeof(entry)))
+                return;
             ULONG type = entry >> 12;
             int width = type == IMAGE_REL_BASED_DIR64 ? 8 : type == IMAGE_REL_BASED_HIGHLOW ? 4 : 0;
             if (!width)
@@ -1538,14 +1558,17 @@ static void apply_relocations(PSECTION s, ULONG64 *pages, ULONG_PTR base)
                 continue;
             /* a fixup may straddle two pages. */
             UCHAR bytes[8];
-            for (int b = 0; b < width; b++)
-                bytes[b] = *((PUCHAR)HalPhysmap(pages[(target + b) >> PAGE_SHIFT]) + ((target + b) & (PAGE_SIZE - 1)));
+            if (!read_image_bytes(s, target, bytes, (ULONG)width))
+                continue;
             ULONG64 v = 0;
             memcpy(&v, bytes, width);
             v += (ULONG64)delta;
             memcpy(bytes, &v, width);
-            for (int b = 0; b < width; b++)
-                *((PUCHAR)HalPhysmap(pages[(target + b) >> PAGE_SHIFT]) + ((target + b) & (PAGE_SIZE - 1))) = bytes[b];
+            for (int b = 0; b < width; b++) {
+                ULONG64 pg = (target + b) >> PAGE_SHIFT;
+                if (pg >= first_page && pg < first_page + page_count)
+                    *((PUCHAR)HalPhysmap(pages[pg - first_page]) + ((target + b) & (PAGE_SIZE - 1))) = bytes[b];
+            }
         }
         off += block.SizeOfBlock;
     }
@@ -1568,11 +1591,13 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
         if (!NT_SUCCESS(status))
             return status;
     }
-    ULONG64 first_page = image ? 0 : offset >> PAGE_SHIFT;
+    if (image && (offset & 0xFFFF))
+        return STATUS_MAPPED_ALIGNMENT;
+    ULONG64 first_page = offset >> PAGE_SHIFT;
     if (first_page >= s->PageCount)
         return STATUS_INVALID_VIEW_SIZE;
     SIZE_T pages = s->PageCount - (ULONG)first_page;
-    if (!image && *view_size) {
+    if (*view_size) {
         SIZE_T want = BYTES_TO_PAGES(*view_size + (offset & (PAGE_SIZE - 1)));
         if (want > pages)
             return STATUS_INVALID_VIEW_SIZE;
@@ -1599,14 +1624,14 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
         /* measured on windows 11: an image without code has no place of its own, its view goes where data would. */
         BOOLEAN anywhere = !*base && !s->Image.ContainsCode;
         if (!va)
-            va = s->BasedAddress;
+            va = s->BasedAddress + (first_page << PAGE_SHIFT);
         /*
          * like windows, a view ends inside the address space of a 32-bit program unless the caller names a higher end,
          * as the loader does for the 64-bit libraries of such a program. an image based above it goes elsewhere.
          */
         ULONG_PTR highest = ext->Highest ? ext->Highest : as->AllocationLimit ? as->AllocationLimit - 1 : ~0ull;
         if (anywhere || va + bytes - 1 > highest || !MiRangeIsFree(as, va, va + bytes)) {
-            if (!anywhere && (*base || !s->Image.Relocatable)) {
+            if (!anywhere && *base) {
                 MiUnlockAddressSpace(as);
                 return STATUS_CONFLICTING_ADDRESSES;
             }
@@ -1633,8 +1658,8 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
          * the base in the headers too, so a second view of a loaded library compares equal to it. the base of an
          * image that got none drawn is where its views went.
          */
-        shown = !ext->AsSection ? va : s->RelocBase ? s->RelocBase : s->BasedAddress;
-        relocated = shown != s->Image.ImageBase && s->Image.ContainsCode;
+        shown = !ext->AsSection && s->Image.Relocatable ? va : s->RelocBase ? s->RelocBase : s->BasedAddress;
+        relocated = shown != s->Image.ImageBase && s->Image.ContainsCode && s->Image.Relocatable;
     } else if (replace) {
         va &= ~(ULONG_PTR)(PAGE_SIZE - 1);
         PMMVAD vad = MiFindVad(as, va);
@@ -1715,7 +1740,7 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
 
     if (image && relocated && !lazy) {
         for (SIZE_T i = 0; i < pages; i++) {
-            ULONG64 src = MiSectionPage(s, (ULONG)i);
+            ULONG64 src = MiSectionPage(s, (ULONG)(first_page + i));
             private_pages[i] = src ? MmAllocatePageNoZero() : 0;
             if (!private_pages[i]) {
                 status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1724,18 +1749,18 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
             memcpy(HalPhysmap(private_pages[i]), HalPhysmap(src), PAGE_SIZE);
         }
         if (NT_SUCCESS(status))
-            apply_relocations(s, private_pages, shown);
+            apply_relocations(s, private_pages, first_page, pages, shown);
     }
 
     /* pages the section already holds are mapped now. the rest, and writable image pages that need a private copy, on first touch. */
     for (SIZE_T i = 0; i < pages && NT_SUCCESS(status); i++) {
         ULONG_PTR pva = va + (i << PAGE_SHIFT);
-        ULONG prot = image ? s->PageProtect[i] : protect;
+        ULONG prot = image ? s->PageProtect[first_page + i] : protect;
         BOOLEAN writable = (prot & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
         /* an image page nobody wrote is copy on write, and that is what a query and a protect report for it. */
         ULONG untouched = !image || !writable ? prot : prot & PAGE_READWRITE ? PAGE_WRITECOPY : PAGE_EXECUTE_WRITECOPY;
         if (lazy) {
-            ULONG64 ready = MiSectionReadyPage(vad, i, prot);
+            ULONG64 ready = MiSectionReadyPage(vad, first_page + i, prot);
             if (ready) {
                 if (!MiMapPage(as->Root, pva, ready, MiSectionPteAttrs(s, prot, ready, TRUE)))
                     status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1787,14 +1812,14 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
     if (MIME_NATIVE_MACHINE == IMAGE_FILE_MACHINE_AMD64 && s->Image.ContainsCode && s->Image.Machine != process->Machine &&
         !(PspIsWow64Process(process) && s->Image.Machine == IMAGE_FILE_MACHINE_AMD64))
         return STATUS_IMAGE_MACHINE_TYPE_MISMATCH;
-    if (va == s->BasedAddress)
+    if (va - (first_page << PAGE_SHIFT) == s->BasedAddress)
         return STATUS_SUCCESS;
     /*
      * measured on windows 11: a caller that lets the kernel move the image is told the view is
      * already fixed for where it is, and ntdll then leaves its relocations alone. any other caller is told to fix it.
      */
-    return allocation_type & 0x800000 /* MEM_DIFFERENT_IMAGE_BASE_OK */ ? STATUS_IMAGE_AT_DIFFERENT_BASE
-                                                                         : STATUS_IMAGE_NOT_AT_BASE;
+    return (allocation_type & 0x800000) && s->Image.Relocatable ? STATUS_IMAGE_AT_DIFFERENT_BASE
+                                                                : STATUS_IMAGE_NOT_AT_BASE;
 }
 
 NTSTATUS MiMapViewOfSection(PSECTION s, PEPROCESS process, PVOID *base, ULONG64 offset, SIZE_T *view_size,

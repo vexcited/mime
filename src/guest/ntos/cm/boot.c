@@ -424,6 +424,40 @@ static void firmware(void)
     if (enclosure)
         set_dword(bios, L"EnclosureType", enclosure);
 
+    static const PCWSTR hw_sys = L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System";
+    set_sz(hw_sys, L"Identifier", REG_SZ, L"AT/AT COMPATIBLE");
+    WCHAR short_date[16];
+    if (wcslen(date) == 10 && date[2] == L'/' && date[5] == L'/') {
+        short_date[0] = date[0];
+        short_date[1] = date[1];
+        short_date[2] = L'/';
+        short_date[3] = date[3];
+        short_date[4] = date[4];
+        short_date[5] = L'/';
+        short_date[6] = date[8];
+        short_date[7] = date[9];
+        short_date[8] = 0;
+    } else {
+        wcscpy(short_date, date);
+    }
+    set_sz(hw_sys, L"SystemBiosDate", REG_SZ, short_date);
+    WCHAR bios_multi[160];
+    ULONG bm = 0;
+    ULONG vlen = (ULONG)wcslen(version);
+    if (vlen && bm + vlen + 2 < RTL_NUMBER_OF(bios_multi)) {
+        memcpy(bios_multi + bm, version, (vlen + 1) * sizeof(WCHAR));
+        bm += vlen + 1;
+    }
+    ULONG mlen = (ULONG)wcslen(vendor);
+    if (mlen && bm + mlen + 2 < RTL_NUMBER_OF(bios_multi)) {
+        memcpy(bios_multi + bm, vendor, (mlen + 1) * sizeof(WCHAR));
+        bm += mlen + 1;
+    }
+    bios_multi[bm++] = 0;
+    set(hw_sys, L"SystemBiosVersion", REG_MULTI_SZ, bios_multi, bm * sizeof(WCHAR));
+    static const WCHAR video_bios[] = L"Video BIOS\0";
+    set(hw_sys, L"VideoBiosVersion", REG_MULTI_SZ, video_bios, sizeof(video_bios));
+
     /* the model, which win32_computersystem also reads. */
     static const PCWSTR sysinfo = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SystemInformation";
     set_sz(sysinfo, L"SystemManufacturer", REG_SZ, manufacturer);
@@ -718,7 +752,8 @@ static void directx_adapter(PCWSTR id, ULONG type, ULONG luid)
     set_dword(path, L"DeviceId", 0x8C);
     set_qword(path, L"DedicatedVideoMemory", 0);
     set_qword(path, L"DedicatedSystemMemory", 0);
-    set_qword(path, L"SharedSystemMemory", (ULONG64)HalBootInfo->ram_size / 2);
+    ULONG64 phys_ram = HalBootInfo->phys_ram_size ? HalBootInfo->phys_ram_size : HalBootInfo->ram_size;
+    set_qword(path, L"SharedSystemMemory", phys_ram / 2);
     set_dword(path, L"MaxD3D11FeatureLevel", 0xC100);
     set_dword(path, L"MaxD3D12FeatureLevel", 0xC100);
 }

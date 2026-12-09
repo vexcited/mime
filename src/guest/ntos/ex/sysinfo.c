@@ -378,7 +378,8 @@ static ULONG smb_build(PUCHAR buffer, ULONG capacity)
 
 
     /* types 16 and 17, the memory array and its devices, what a physical memory reader walks. */
-    ULONG64 ram_mb = HalBootInfo->ram_size >> 20, ram_kb = HalBootInfo->ram_size >> 10;
+    ULONG64 phys_ram = HalBootInfo->phys_ram_size ? HalBootInfo->phys_ram_size : HalBootInfo->ram_size;
+    ULONG64 ram_mb = phys_ram >> 20, ram_kb = phys_ram >> 10;
     smb_begin(&b, 16, 0x0010);
     smb_byte(&b, 0x03); /* system board */
     smb_byte(&b, 0x03); /* system memory */
@@ -388,7 +389,7 @@ static ULONG smb_build(PUCHAR buffer, ULONG capacity)
     smb_dword(&b, extended ? 0x80000000u : (ULONG)ram_kb);
     smb_word(&b, 0xFFFE); /* no error information handle */
     smb_word(&b, 1);      /* one device for the installed memory */
-    smb_qword(&b, extended ? HalBootInfo->ram_size : 0);
+    smb_qword(&b, extended ? phys_ram : 0);
     smb_end(&b);
 
     for (ULONG slot = 0; slot < 1; slot++) {
@@ -536,6 +537,33 @@ const UCHAR *KiFirmwareAcpi(ULONG index, PULONG signature, PULONG size)
 }
 #endif
 
+PVOID NTAPI HalAcpiGetTableEx(PVOID loader_block, ULONG signature, PCSTR oem_id, PCSTR oem_table_id)
+{
+    ULONG count = KiFirmwareAcpiCount();
+    for (ULONG i = 0; i < count; i++) {
+        ULONG sig = 0, size = 0;
+        const UCHAR *table = KiFirmwareAcpi(i, &sig, &size);
+        if (!table || sig != signature)
+            continue;
+        if (oem_id) {
+            SIZE_T len = strlen(oem_id);
+            if (len > 6)
+                len = 6;
+            if (size < 16 || memcmp(table + 10, oem_id, len) != 0)
+                continue;
+        }
+        if (oem_table_id) {
+            SIZE_T len = strlen(oem_table_id);
+            if (len > 8)
+                len = 8;
+            if (size < 24 || memcmp(table + 16, oem_table_id, len) != 0)
+                continue;
+        }
+        return (PVOID)table;
+    }
+    return nullptr;
+}
+
 void KiBootIdentifier(GUID *out)
 {
     memcpy(out, HalBootInfo->system_uuid, sizeof(*out));
@@ -635,6 +663,8 @@ static NTSTATUS query_firmware_tables(PVOID info, ULONG length, PULONG returned)
     NTSTATUS status = KiCopyFromUser(&header, info, header_size);
     if (!NT_SUCCESS(status))
         return status;
+    /* windows ignores the caller's TableBufferLength and derives it from the system call buffer length. */
+    header.TableBufferLength = length - header_size;
     if (header.ProviderSignature == 'ACPI')
         return query_acpi_tables(info, length, header_size, &header, returned);
     if (header.ProviderSignature != 'RSMB')
@@ -1521,7 +1551,7 @@ static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG r
         size = 4;
         break;
     case 80: { /* SystemMemoryListInformation: free pages are zeroed or about to be, nothing is modified or bad. */
-        SIZE_T free = MmGetFreePages();
+        SIZE_T free = MmGetAvailablePages();
         b.Quads[0] = free - free / 64; /* ZeroPageCount */
         b.Quads[1] = free / 64;        /* FreePageCount */
         size = 0xB0;
@@ -2554,7 +2584,7 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
     case 120: {
         /* the system cache keeps no working set of its own, so its size is what the host has cached for the guest. */
         ULONG64 cache[8] = {};
-        cache[0] = MmGetFreePages() * PAGE_SIZE / 8;
+        cache[0] = (ULONG64)MmGetAvailablePages() * PAGE_SIZE / 8;
         cache[1] = cache[0];
         cache[3] = 0x100;         /* MinimumWorkingSet, in pages */
         cache[4] = 0x100000000;   /* MaximumWorkingSet */

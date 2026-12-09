@@ -143,26 +143,32 @@ static void flush_local_all(BOOLEAN global)
  * in user mode on this address space are interrupted into the kernel, where
  * they wait for the lock this processor holds and flush before going back.
  */
-static void shootdown(BOOLEAN global)
+static void shootdown(BOOLEAN kernel, BOOLEAN flush_global)
 {
     PKPRCB self = KeGetCurrentPrcb();
     /* the boot processor has no thread until the scheduler starts, and no other processor runs yet. */
     PKTHREAD thread = KiCurrentThread();
     PKPROCESS process = thread ? thread->ApcStateProcess : nullptr;
+    UCHAR bits = flush_global ? (KPCR_FLUSH_GLOBAL | KPCR_FLUSH_USER) : KPCR_FLUSH_USER;
     ULONG64 targets = 0, wait_mask = 0;
     for (ULONG i = 0; i < KeNumberProcessors; i++) {
         PKPRCB p = KiProcessorBlock[i];
         if (!p || p == self)
             continue;
         PKPCR pcr = CONTAINING_RECORD(p, KPCR, Prcb);
-        __atomic_fetch_or(&pcr->FlushPending, global ? KPCR_FLUSH_GLOBAL | KPCR_FLUSH_USER : KPCR_FLUSH_USER,
-                          __ATOMIC_SEQ_CST);
-        if (global) {
-            targets |= 1ull << i;
-            if (__atomic_load_n(&pcr->UserMode, __ATOMIC_SEQ_CST))
+        PKTHREAD t = __atomic_load_n(&p->CurrentThread, __ATOMIC_ACQUIRE);
+        if (!kernel && t && t->ApcStateProcess && t->ApcStateProcess != process &&
+            t->ApcStateProcess->DirectoryTableBase)
+            continue;
+        __atomic_fetch_or(&pcr->FlushPending, bits, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&pcr->UserMode, __ATOMIC_SEQ_CST))
+            continue;
+        if (kernel) {
+            if (t && t->ForeignUnlocked) {
+                targets |= 1ull << i;
                 wait_mask |= 1ull << i;
-        } else if (__atomic_load_n(&pcr->UserMode, __ATOMIC_SEQ_CST) &&
-                   p->CurrentThread->ApcStateProcess == process) {
+            }
+        } else if (t && t->ApcStateProcess == process) {
             targets |= 1ull << i;
             wait_mask |= 1ull << i;
         }
@@ -170,7 +176,7 @@ static void shootdown(BOOLEAN global)
     if (targets)
         HalSendFlushIpi(targets);
     /* a processor has answered once it left user mode or flushed and cleared the request. */
-    UCHAR bit = global ? KPCR_FLUSH_GLOBAL : KPCR_FLUSH_USER;
+    UCHAR bit = flush_global ? KPCR_FLUSH_GLOBAL : KPCR_FLUSH_USER;
     while (wait_mask) {
         ULONG i = (ULONG)__builtin_ctzll(wait_mask);
         PKPCR pcr = CONTAINING_RECORD(KiProcessorBlock[i], KPCR, Prcb);
@@ -182,35 +188,45 @@ static void shootdown(BOOLEAN global)
     }
 }
 
-void MiFlushTlbPage(ULONG_PTR va, USHORT asid, BOOLEAN global)
+static void flush_page(ULONG_PTR va, BOOLEAN kernel, BOOLEAN flush_global)
 {
     __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
-    shootdown(global);
+    shootdown(kernel, flush_global);
+}
+
+static void flush_range(ULONG_PTR va, SIZE_T pages, BOOLEAN kernel, BOOLEAN flush_global)
+{
+    if (pages > 32) {
+        flush_local_all(flush_global);
+    } else {
+        for (SIZE_T i = 0; i < pages; i++)
+            __asm__ volatile("invlpg (%0)" ::"r"(va + (i << PAGE_SHIFT)) : "memory");
+    }
+    shootdown(kernel, flush_global);
+}
+
+void MiFlushTlbPage(ULONG_PTR va, USHORT asid, BOOLEAN global)
+{
+    flush_page(va, global || va >= 0xFFFF800000000000ull, global);
 }
 
 /* long runs flush all of the process's translations instead. */
 void MiFlushTlbRange(ULONG_PTR va, SIZE_T pages, USHORT asid)
 {
-    BOOLEAN global = va >= 0xFFFF800000000000ull;
-    if (pages > 32) {
-        flush_local_all(global);
-    } else {
-        for (SIZE_T i = 0; i < pages; i++)
-            __asm__ volatile("invlpg (%0)" ::"r"(va + (i << PAGE_SHIFT)) : "memory");
-    }
-    shootdown(global);
+    BOOLEAN kernel = va >= 0xFFFF800000000000ull;
+    flush_range(va, pages, kernel, FALSE);
 }
 
 void MiFlushTlbAsid(USHORT asid)
 {
     flush_local_all(FALSE);
-    shootdown(FALSE);
+    shootdown(FALSE, FALSE);
 }
 
 void MiFlushTlbAll(void)
 {
     flush_local_all(TRUE);
-    shootdown(TRUE);
+    shootdown(TRUE, TRUE);
 }
 
 /* interrupts off. */
@@ -236,7 +252,7 @@ void MiWritePte(ULONG64 *root, ULONG_PTR va, ULONG64 value, USHORT asid)
     ULONG64 old = *pte;
     *pte = value;
     if (old & MM_PTE_VALID)
-        MiFlushTlbPage(va, asid, va >= 0xFFFF800000000000ull);
+        flush_page(va, va >= 0xFFFF800000000000ull, (old & MM_PTE_GLOBAL) != 0);
 }
 
 BOOLEAN MiMapPage(ULONG64 *root, ULONG_PTR va, ULONG64 pa, ULONG64 attrs)
@@ -252,7 +268,7 @@ BOOLEAN MiMapPage(ULONG64 *root, ULONG_PTR va, ULONG64 pa, ULONG64 attrs)
         pfn->PteFrame = HalPhysicalOf(pte) >> PAGE_SHIFT;
     }
     if (old & MM_PTE_VALID)
-        MiFlushTlbPage(va, 0, va >= 0xFFFF800000000000ull);
+        flush_page(va, va >= 0xFFFF800000000000ull, (old & MM_PTE_GLOBAL) != 0);
     return TRUE;
 }
 
@@ -264,7 +280,7 @@ ULONG64 MiUnmapPage(ULONG64 *root, ULONG_PTR va, USHORT asid)
     ULONG64 old = *pte;
     *pte = 0;
     if (old & MM_PTE_VALID)
-        MiFlushTlbPage(va, asid, va >= 0xFFFF800000000000ull);
+        flush_page(va, va >= 0xFFFF800000000000ull, (old & MM_PTE_GLOBAL) != 0);
     return old;
 }
 
@@ -272,39 +288,47 @@ ULONG64 MiUnmapPage(ULONG64 *root, ULONG_PTR va, USHORT asid)
 void MiRewritePtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, const ULONG64 *values, USHORT asid)
 {
     SIZE_T first = count, last = 0;
+    BOOLEAN has_global = FALSE;
     for (SIZE_T i = 0; i < count; i++) {
-        if (pte[i] & MM_PTE_VALID) {
+        ULONG64 e = pte[i];
+        if (e & MM_PTE_VALID) {
             if (first == count)
                 first = i;
             last = i;
+            if (e & MM_PTE_GLOBAL)
+                has_global = TRUE;
         }
         pte[i] = values[i];
     }
     if (first != count)
-        MiFlushTlbRange(va + (first << PAGE_SHIFT), last - first + 1, asid);
+        flush_range(va + (first << PAGE_SHIFT), last - first + 1, va >= 0xFFFF800000000000ull, has_global);
 }
 
 /* old gets the previous entries once the translations are gone. */
 void MiClearPtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, USHORT asid, ULONG64 *old)
 {
     SIZE_T first = count, last = 0;
+    BOOLEAN has_global = FALSE;
     for (SIZE_T i = 0; i < count; i++) {
         ULONG64 e = pte[i];
-        old[i] = e;
+        if (old)
+            old[i] = e;
         if (e & MM_PTE_VALID) {
             if (first == count)
                 first = i;
             last = i;
+            if (e & MM_PTE_GLOBAL)
+                has_global = TRUE;
         }
         pte[i] = 0;
     }
     if (first != count)
-        MiFlushTlbRange(va + (first << PAGE_SHIFT), last - first + 1, asid);
+        flush_range(va + (first << PAGE_SHIFT), last - first + 1, va >= 0xFFFF800000000000ull, has_global);
 }
 
 ULONG64 MiProtectToPte(ULONG protect, BOOLEAN user)
 {
-    ULONG64 pte = MM_PTE_ACCESSED | MM_PTE_DIRTY | (user ? MM_PTE_USER : MM_PTE_GLOBAL);
+    ULONG64 pte = MM_PTE_ACCESSED | MM_PTE_DIRTY | (user ? MM_PTE_USER : 0);
     ULONG base = protect & 0xFF;
     BOOLEAN exec = base & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
     BOOLEAN write = base & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE);

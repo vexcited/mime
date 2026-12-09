@@ -9,6 +9,7 @@ static ULONG64 g_ram_pages;
 static LIST_ENTRY g_free[MM_MAX_ORDER + 1];
 static SIZE_T g_free_pages;
 static SIZE_T g_total_pages;
+static SIZE_T g_db_extra_pages;
 static volatile SIZE_T g_freed_since_discard;
 static volatile SIZE_T g_freed_since_sweep; /* pages freed since a trim or sweep handed every free page back. */
 static ULONG g_discard_min_order = 4; /* 64 KiB blocks, or the host's memory block. */
@@ -614,7 +615,7 @@ void MmDereferencePage(ULONG64 pa)
         MmFreePage(pa);
 }
 
-static ULONG64 allocate_contiguous(SIZE_T pages, BOOLEAN unlocked)
+static ULONG64 allocate_contiguous(SIZE_T pages, BOOLEAN unlocked, BOOLEAN zero)
 {
     if (pages == 0)
         return 0;
@@ -647,22 +648,82 @@ static ULONG64 allocate_contiguous(SIZE_T pages, BOOLEAN unlocked)
         return 0;
     }
     ULONG64 pa = index_to_pa(index);
-    if (!zeroed && unlocked)
-        KiZeroUnlocked(HalPhysmap(pa), pages << PAGE_SHIFT);
-    else if (!zeroed)
-        memset(HalPhysmap(pa), 0, pages << PAGE_SHIFT);
+    if (zero && !zeroed) {
+        if (unlocked)
+            KiZeroUnlocked(HalPhysmap(pa), pages << PAGE_SHIFT);
+        else
+            memset(HalPhysmap(pa), 0, pages << PAGE_SHIFT);
+    }
     return pa;
 }
 
 ULONG64 MmAllocateContiguous(SIZE_T pages)
 {
-    return allocate_contiguous(pages, FALSE);
+    return allocate_contiguous(pages, FALSE, TRUE);
+}
+
+ULONG64 MmAllocateContiguousNoZero(SIZE_T pages)
+{
+    return allocate_contiguous(pages, FALSE, FALSE);
+}
+
+static void free_contiguous_run(ULONG64 start, ULONG64 end)
+{
+    while (start < end) {
+        ULONG order = 0;
+        while (order < MM_MAX_ORDER && (start & ((1ull << (order + 1)) - 1)) == 0 &&
+               start + (1ull << (order + 1)) <= end)
+            order++;
+        free_block(start, order, FALSE);
+        start += 1ull << order;
+    }
 }
 
 void MmFreeContiguous(ULONG64 pa, SIZE_T pages)
 {
-    for (SIZE_T i = 0; i < pages; i++)
-        MmFreePage(pa + (i << PAGE_SHIFT));
+    if (pages <= 1) {
+        if (pages == 1)
+            MmFreePage(pa);
+        return;
+    }
+    SIZE_T freed = 0;
+    ULONG64 run_start = 0, run_end = 0;
+    ULONG64 state = pfn_lock();
+    for (SIZE_T i = 0; i < pages; i++) {
+        ULONG64 page_pa = pa + (i << PAGE_SHIFT);
+        PMMPFN p = MiGetPfn(page_pa);
+        if (!p || (p->Flags & MM_PFN_FREE)) {
+            if (run_start < run_end) {
+                free_contiguous_run(run_start, run_end);
+                run_start = run_end = 0;
+            }
+            KiLogPrintf("MmFreePage: bad page %llx", page_pa);
+            continue;
+        }
+        if ((p->Flags & MM_PFN_ALLOCATED) && __atomic_sub_fetch(&p->RefCount, 1, __ATOMIC_ACQ_REL) > 0) {
+            if (run_start < run_end) {
+                free_contiguous_run(run_start, run_end);
+                run_start = run_end = 0;
+            }
+            continue;
+        }
+        ULONG64 index = (ULONG64)(p - g_pfn);
+        p->Flags = 0;
+        if (run_start == run_end)
+            run_start = index;
+        run_end = index + 1;
+        freed++;
+    }
+    if (run_start < run_end)
+        free_contiguous_run(run_start, run_end);
+    g_free_pages += freed;
+    pfn_unlock(state);
+    if (freed) {
+        __atomic_add_fetch(&g_freed_since_discard, freed, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_freed_since_sweep, freed, __ATOMIC_RELAXED);
+        if (g_freed_since_discard >= DISCARD_BATCH)
+            discard_free(FALSE);
+    }
 }
 
 SIZE_T MmGetFreePages(void)
@@ -686,7 +747,7 @@ static void spare_pages(ULONG64 *spare, ULONG64 *backable)
                 (__atomic_load_n(&HalSharedPage->memory_grantable, __ATOMIC_ACQUIRE) >> PAGE_SHIFT);
 }
 
-/* free memory a program could have now: what the host backs already, and as much of the rest as it would grant. */
+/* free physical memory a program could have now, bounded by both installed RAM and what the host can back. */
 SIZE_T MmGetAvailablePages(void)
 {
     SIZE_T free = MmGetFreePages();
@@ -694,15 +755,46 @@ SIZE_T MmGetAvailablePages(void)
     spare_pages(&spare, &backable);
     if (spare > free)
         spare = free;
-    return free - spare + (spare < backable ? spare : backable);
+    SIZE_T can_alloc = (SIZE_T)(free - spare + (spare < backable ? spare : backable));
+    SIZE_T backing = (SIZE_T)(g_ram_pages - g_db_extra_pages);
+    SIZE_T in_use = backing > free ? backing - free : 0;
+    SIZE_T phys_left = g_total_pages > in_use ? g_total_pages - in_use : 0;
+    return phys_left < can_alloc ? phys_left : can_alloc;
+}
+
+/* pages in use, pages the host can still back, and the current commit limit (RAM plus host swap). */
+void MmGetCommitBacking(SIZE_T *in_use_out, SIZE_T *can_alloc_out, SIZE_T *limit_out)
+{
+    SIZE_T free = MmGetFreePages();
+    ULONG64 spare, backable;
+    spare_pages(&spare, &backable);
+    if (spare > free)
+        spare = free;
+    SIZE_T can_alloc = (SIZE_T)(free - spare + (spare < backable ? spare : backable));
+    SIZE_T backing = (SIZE_T)(g_ram_pages - g_db_extra_pages);
+    SIZE_T in_use = backing > free ? backing - free : 0;
+    SIZE_T swap_limit = (SIZE_T)(__atomic_load_n(&HalSharedPage->memory_swap_limit, __ATOMIC_ACQUIRE) >> PAGE_SHIFT);
+    SIZE_T limit = g_total_pages + swap_limit;
+    if (limit > backing)
+        limit = backing;
+    *in_use_out = in_use;
+    *can_alloc_out = can_alloc;
+    *limit_out = limit;
+}
+
+void MmRefreshMemoryStats(void)
+{
+    ULONG64 granted = 0;
+    HalHypercall(MIME_HC_MEM_GRANT, 0, 0, 0, 0, 0, 0, &granted);
 }
 
 /* the free memory the host could not back now, which the commit limit leaves out. */
 SIZE_T MmGetUnbackablePages(void)
 {
-    ULONG64 spare, backable;
-    spare_pages(&spare, &backable);
-    return spare > backable ? spare - backable : 0;
+    SIZE_T in_use, can_alloc, limit;
+    MmGetCommitBacking(&in_use, &can_alloc, &limit);
+    SIZE_T free_within = limit > in_use ? limit - in_use : 0;
+    return free_within > can_alloc ? free_within - can_alloc : 0;
 }
 
 /* counts allocations that found no page, so a fault can tell whether it failed for want of memory. */
@@ -732,7 +824,7 @@ PVOID NTAPI MmAllocateContiguousPages(SIZE_T bytes)
  */
 PVOID NTAPI MmAllocateContiguousPagesUnlocked(SIZE_T bytes)
 {
-    ULONG64 pa = allocate_contiguous(BYTES_TO_PAGES(bytes), TRUE);
+    ULONG64 pa = allocate_contiguous(BYTES_TO_PAGES(bytes), TRUE, TRUE);
     return pa ? HalPhysmap(pa) : nullptr;
 }
 
@@ -859,7 +951,14 @@ void MmInitialize(MimeBootInfo *boot)
         g_free_pages += 1ull << order;
         i += 1ull << order;
     }
-    g_total_pages = g_ram_pages;
+    ULONG64 phys_pages = (boot->phys_ram_size && boot->phys_ram_size <= boot->ram_size ? boot->phys_ram_size : boot->ram_size) >>
+                         PAGE_SHIFT;
+    ULONG64 phys_db_bytes = ROUND_TO_PAGES(phys_pages * sizeof(MMPFN));
+    ULONG64 phys_blocks = (phys_pages + (1ull << g_block_order) - 1) >> g_block_order;
+    ULONG64 phys_map_bytes = ROUND_TO_PAGES((phys_blocks + 31) / 32 * sizeof(ULONG));
+    ULONG64 phys_start = (db_phys + phys_db_bytes + phys_map_bytes - g_ram_base) >> PAGE_SHIFT;
+    g_db_extra_pages = start > phys_start ? (SIZE_T)(start - phys_start) : 0;
+    g_total_pages = (SIZE_T)phys_pages;
 
     void MiInitializeKernelTables(MimeBootInfo * boot);
     MiInitializeKernelTables(boot);

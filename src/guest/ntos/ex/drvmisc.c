@@ -585,8 +585,19 @@ void NTAPI MmUnmapIoSpace(PVOID base, SIZE_T size)
 {
     PUCHAR va = PAGE_ALIGN(base);
     SIZE_T pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(base, size);
-    for (SIZE_T i = 0; i < pages; i++)
-        MiUnmapPage(MiKernelRoot(), (ULONG_PTR)va + i * PAGE_SIZE, 0);
+    ULONG64 *root = MiKernelRoot();
+    ULONG_PTR cur = (ULONG_PTR)va;
+    SIZE_T left = pages;
+    while (left) {
+        SIZE_T chunk = 512 - ((cur >> PAGE_SHIFT) & 0x1FF);
+        if (chunk > left)
+            chunk = left;
+        ULONG64 *pte = MiWalk(root, cur, FALSE, 3);
+        if (pte)
+            MiClearPtes(pte, cur, chunk, 0, nullptr);
+        cur += chunk << PAGE_SHIFT;
+        left -= chunk;
+    }
     MmFreeSystemVa(va, pages);
 }
 

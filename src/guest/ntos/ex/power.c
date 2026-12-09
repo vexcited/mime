@@ -2,8 +2,13 @@
 #include "../se/se.h"
 
 #define SYSTEM_BATTERY_STATE_LEVEL 5
+#define LAST_WAKE_TIME_LEVEL 14
+#define LAST_SLEEP_TIME_LEVEL 15
 #define POWER_REQUEST_CREATE 43
 #define POWER_REQUEST_ACTION 44
+#define POWER_INFORMATION_INTERNAL 87
+#define POWER_INTERNAL_S0_LOW_POWER_IDLE_INFO 1
+#define POWER_INTERNAL_QUERY_POWER_ACTION 37
 #define POWER_REQUEST_KINDS 9 /* POWER_REQUEST_TYPE_INTERNAL up to the full screen video one. */
 #define POWER_REQUEST_INVALID_KINDS ((1u << 6) | (1u << 7)) /* PowerRequestInternalInvalid and Unknown. */
 #define SHUTDOWN_PRIVILEGE 19
@@ -160,6 +165,46 @@ static NTSTATUS battery_state(PVOID input, PVOID output, ULONG output_length)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS last_sleep_wake_time(PVOID input, PVOID output, ULONG output_length)
+{
+    if (input) {
+        if (!SepSinglePrivilegeCheck(SHUTDOWN_PRIVILEGE, KeGetPreviousMode()))
+            return STATUS_PRIVILEGE_NOT_HELD;
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!output || !output_length)
+        return STATUS_INVALID_PARAMETER;
+    if (output_length < sizeof(ULONG64))
+        return STATUS_BUFFER_TOO_SMALL;
+    ULONG64 time = 0;
+    return KeGetPreviousMode() == UserMode ? KiCopyToUser(output, &time, sizeof(time))
+                                           : (memcpy(output, &time, sizeof(time)), STATUS_SUCCESS);
+}
+
+static NTSTATUS power_internal(PVOID input, ULONG input_length, PVOID output, ULONG output_length)
+{
+    ULONG hdr[2];
+    if (!input || input_length < sizeof(hdr))
+        return STATUS_INVALID_PARAMETER;
+    NTSTATUS status = KeGetPreviousMode() == UserMode ? KiCopyFromUser(hdr, input, sizeof(hdr))
+                                                      : (memcpy(hdr, input, sizeof(hdr)), STATUS_SUCCESS);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (hdr[0] == POWER_INTERNAL_S0_LOW_POWER_IDLE_INFO) {
+        if (!output)
+            return STATUS_BUFFER_TOO_SMALL;
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (hdr[0] == POWER_INTERNAL_QUERY_POWER_ACTION) {
+        if (!output || output_length < sizeof(ULONG))
+            return STATUS_BUFFER_TOO_SMALL;
+        ULONG action = 0; /* PowerActionNone */
+        return KeGetPreviousMode() == UserMode ? KiCopyToUser(output, &action, sizeof(action))
+                                               : (memcpy(output, &action, sizeof(action)), STATUS_SUCCESS);
+    }
+    return STATUS_INVALID_PARAMETER;
+}
+
 /*
  * power requests: what PowerCreateRequest and PowerSetRequest hand the kernel through NtPowerInformation. a request
  * counts the times each kind was set; mime keeps the machine awake anyway, so the counts only answer the program.
@@ -172,10 +217,15 @@ NTSTATUS NTAPI NtPowerInformation(ULONG level, PVOID input, ULONG input_length, 
     switch (level) {
     case SYSTEM_BATTERY_STATE_LEVEL:
         return battery_state(input, output, output_length);
+    case LAST_WAKE_TIME_LEVEL:
+    case LAST_SLEEP_TIME_LEVEL:
+        return last_sleep_wake_time(input, output, output_length);
     case POWER_REQUEST_CREATE:
         return create_request(input, input_length, output, output_length);
     case POWER_REQUEST_ACTION:
         return request_action(input, input_length);
+    case POWER_INFORMATION_INTERNAL:
+        return power_internal(input, input_length, output, output_length);
     default:
         return STATUS_INVALID_PARAMETER;
     }

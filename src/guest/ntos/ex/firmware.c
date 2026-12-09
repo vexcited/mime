@@ -616,8 +616,8 @@ static PCWSTR hal_name(PCWSTR name)
     return n > EFI_MAX_NAME_CHARS ? L"" : name;
 }
 
-static NTSTATUS HalGetEnvironmentVariableEx(PCWSTR name, const GUID *guid, PVOID data, PULONG size, PULONG attributes,
-                                            BOOLEAN user_buffer)
+static NTSTATUS hal_get_environment_variable_ex(PCWSTR name, const GUID *guid, PVOID data, PULONG size, PULONG attributes,
+                                                BOOLEAN user_buffer)
 {
     NTSTATUS fault = STATUS_SUCCESS;
     ULONG64 length = *size;
@@ -651,23 +651,28 @@ static NTSTATUS HalSetEnvironmentVariableEx(PCWSTR name, const GUID *guid, const
 typedef struct ENUM_OUT {
     PUCHAR Base;
     NTSTATUS Fault;
+    BOOLEAN User;
 } ENUM_OUT;
 
 static void enum_put(ENUM_OUT *out, ULONG offset, const void *src, ULONG length)
 {
-    if (NT_SUCCESS(out->Fault))
+    if (!NT_SUCCESS(out->Fault))
+        return;
+    if (out->User)
         out->Fault = KiCopyToUser(out->Base + offset, src, length);
+    else
+        memcpy(out->Base + offset, src, length);
 }
 
 /*
  * writes the names, or the names with their values and attributes, of the variables that fit the buffer and
  * counts the room all of them need, which comes back as the length with STATUS_BUFFER_TOO_SMALL.
  */
-static NTSTATUS HalEnumerateEnvironmentVariablesEx(ULONG klass, PUCHAR buffer, PULONG length)
+static NTSTATUS hal_enumerate_environment_variables_ex(ULONG klass, PUCHAR buffer, PULONG length, BOOLEAN user_buffer)
 {
     if (klass - 1 > 1 || ((ULONG_PTR)buffer & 3))
         return STATUS_INVALID_PARAMETER;
-    ENUM_OUT out = {buffer, STATUS_SUCCESS};
+    ENUM_OUT out = {buffer, STATUS_SUCCESS, user_buffer};
     ULONG header = klass == 1 ? 20 : 32;
     ULONG remaining = *length;
     ULONG offset = 0, last = 0;
@@ -786,7 +791,7 @@ static NTSTATUS get_variable(PCWSTR name, const GUID *guid, PVOID buffer, PULONG
 {
     ULONG value = 0xDEADBEEF;
     lock_store();
-    NTSTATUS status = HalGetEnvironmentVariableEx(name, guid, buffer, size, &value, FALSE);
+    NTSTATUS status = hal_get_environment_variable_ex(name, guid, buffer, size, &value, FALSE);
     unlock_store();
     if (attributes)
         *attributes = value;
@@ -937,7 +942,7 @@ NTSTATUS NTAPI NtQuerySystemEnvironmentValueEx(PUNICODE_STRING name, PGUID guid,
     ULONG value = 0;
     ULONG length = capacity;
     lock_store();
-    status = HalGetEnvironmentVariableEx(copy, &vendor, capacity ? buffer : nullptr, &length, &value, TRUE);
+    status = hal_get_environment_variable_ex(copy, &vendor, capacity ? buffer : nullptr, &length, &value, TRUE);
     unlock_store();
     if (NT_SUCCESS(status) || status == STATUS_BUFFER_TOO_SMALL)
         KiCopyToUser(size, &length, sizeof(length));
@@ -1023,10 +1028,44 @@ NTSTATUS NTAPI NtEnumerateSystemEnvironmentValuesEx(ULONG information_class, PVO
         if (!buffer)
             capacity = 0;
     }
+    BOOLEAN user_mode = KeGetPreviousMode() == UserMode;
     lock_store();
-    status = HalEnumerateEnvironmentVariablesEx(information_class, capacity ? buffer : nullptr, &capacity);
+    status = hal_enumerate_environment_variables_ex(information_class, capacity ? buffer : nullptr, &capacity, user_mode);
     unlock_store();
-    KiCopyToUser(length, &capacity, sizeof(capacity));
+    if (user_mode)
+        KiCopyToUser(length, &capacity, sizeof(capacity));
+    else
+        *length = capacity;
+    return status;
+}
+
+NTSTATUS NTAPI HalGetEnvironmentVariableEx(PCWSTR name, PGUID guid, PVOID data, PULONG size, PULONG attributes)
+{
+    if (ExpFirmwareType != FIRMWARE_TYPE_UEFI)
+        return STATUS_NOT_IMPLEMENTED;
+    if (!name || !guid || !size)
+        return STATUS_INVALID_PARAMETER;
+    ULONG value = 0;
+    lock_store();
+    NTSTATUS status = hal_get_environment_variable_ex(name, guid, data, size, &value, FALSE);
+    unlock_store();
+    if (attributes)
+        *attributes = value;
+    return status;
+}
+
+NTSTATUS NTAPI HalEnumerateEnvironmentVariablesEx(ULONG information_class, PVOID buffer, PULONG length)
+{
+    if (ExpFirmwareType != FIRMWARE_TYPE_UEFI)
+        return STATUS_NOT_IMPLEMENTED;
+    if (!length)
+        return STATUS_INVALID_PARAMETER;
+    ULONG capacity = buffer ? *length : 0;
+    lock_store();
+    NTSTATUS status = hal_enumerate_environment_variables_ex(information_class, capacity ? (PUCHAR)buffer : nullptr,
+                                                            &capacity, FALSE);
+    unlock_store();
+    *length = capacity;
     return status;
 }
 

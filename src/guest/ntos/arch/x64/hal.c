@@ -13,6 +13,9 @@ ULONG64 HalHypercall(ULONG64 nr, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULONG64 a4,
         /* its own port: the host's kernel wakes the thread and the processor never leaves it. */
         __asm__ volatile("outl %%eax, %[port]" : : "a"((ULONG)a1), [port] "i"(MIME_VK_KICK_PORT) : "memory");
         nr = MIME_HC_STATUS_OK;
+    } else if (nr == MIME_HC_GPU_KICK) {
+        __asm__ volatile("outl %%eax, %[port]" : : "a"((ULONG)a1), [port] "i"(MIME_GPU_KICK_PORT) : "memory");
+        nr = MIME_HC_STATUS_OK;
     } else {
         __asm__ volatile("outb %%al, %[port]"
                          : "+a"(nr), "+d"(rdx)
@@ -51,15 +54,37 @@ ULONG64 HalReadCounter(void)
     return (ULONG64)hi << 32 | lo;
 }
 
+static UCHAR g_tsc_deadline;
+static void apic_write(ULONG msr, ULONG value);
+
 void HalArmTimer(ULONG64 deadline)
 {
-    /* zero disarms the timer, a deadline already past fires at once. */
-    KiWriteMsr(MSR_TSC_DEADLINE, deadline ? deadline : 1);
+    if (g_tsc_deadline) {
+        /* zero disarms the timer, a deadline already past fires at once. */
+        KiWriteMsr(MSR_TSC_DEADLINE, deadline ? deadline : 1);
+        return;
+    }
+    ULONG64 now = HalReadCounter();
+    ULONG64 ticks = 1;
+    if (deadline > now) {
+        ULONG64 hns = HalCounterToHns(deadline - now);
+        if (hns > 0xFFFFFFFFull / 7)
+            ticks = 0xFFFFFFFFull;
+        else {
+            ticks = (hns * 25 + 3) / 4; /* 100 ns / 16 ns per tick (TDCR divide by 16 on 1 GHz APIC bus). */
+            if (!ticks)
+                ticks = 1;
+        }
+    }
+    apic_write(MSR_X2APIC_TMICT, (ULONG)ticks);
 }
 
 void HalDisarmTimer(void)
 {
-    KiWriteMsr(MSR_TSC_DEADLINE, 0);
+    if (g_tsc_deadline)
+        KiWriteMsr(MSR_TSC_DEADLINE, 0);
+    else
+        apic_write(MSR_X2APIC_TMICT, 0);
 }
 
 /*
@@ -159,7 +184,7 @@ void HalEndOfInterrupt(ULONG vector)
     apic_write(MSR_X2APIC_EOI, 0);
 }
 
-/* the mode the host left the local apic in, with the timer in tsc deadline mode. */
+/* the mode the host left the local apic in, with tsc deadline when the processor has it or one-shot otherwise. */
 void HalInitializeProcessor(void)
 {
     KiPrepareHypervisor();
@@ -167,8 +192,17 @@ void HalInitializeProcessor(void)
     KeGetPcr()->ApicId = HalApicMemory ? APIC_REGISTER(MSR_X2APIC_ID) >> 24 : (ULONG)KiReadMsr(MSR_X2APIC_ID);
     apic_write(MSR_X2APIC_TPR, 0);
     apic_write(MSR_X2APIC_SVR, 0x100 | KI_VECTOR_SPURIOUS);
-    apic_write(MSR_X2APIC_LVT_TIMER, (2u << 17) | KI_VECTOR_CLOCK);
-    KiWriteMsr(MSR_TSC_DEADLINE, 0);
+    ULONG regs[4];
+    KiCpuid(1, 0, regs);
+    g_tsc_deadline = (regs[2] & (1u << 24)) != 0;
+    if (g_tsc_deadline) {
+        apic_write(MSR_X2APIC_LVT_TIMER, (2u << 17) | KI_VECTOR_CLOCK);
+        KiWriteMsr(MSR_TSC_DEADLINE, 0);
+    } else {
+        apic_write(MSR_X2APIC_TDCR, 0x3); /* divide by 16 -> 16 ns per KVM APIC bus tick. */
+        apic_write(MSR_X2APIC_LVT_TIMER, KI_VECTOR_CLOCK);
+        apic_write(MSR_X2APIC_TMICT, 0);
+    }
     /* user mode reads its processor number with rdtscp or rdpid, as on windows. */
     KiWriteMsr(MSR_TSC_AUX, KeGetCurrentPrcb()->Number);
 }

@@ -267,7 +267,7 @@ bool mime_vm_init_boot(MimeVm *vm)
 #if defined(__x86_64__)
     /* an x64 guest has the firmware of this machine and no other. an arm64 host has no acpi or smbios to read. */
     if (!mime_firmware_load(vm->paths, (MimeFirmware **)&vm->firmware, &vm->firmware_size)) {
-        mime_error("the firmware of this machine was not saved, start the machine with `sudo mime up`");
+        mime_error("the firmware of this machine was not saved, start the machine with `mime up` while mimed is running");
         return false;
     }
     /* the guest reads it through the direct map, so it lives in the ram the loader keeps free. */

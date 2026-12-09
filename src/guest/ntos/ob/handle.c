@@ -1220,7 +1220,11 @@ NTSTATUS NTAPI NtQueryObject(HANDLE handle, OBJECT_INFORMATION_CLASS klass, PVOI
             ObpQueryNameString(object, &name, buf, 1024);
         ULONG need = sizeof(OBJECT_NAME_INFORMATION) + name.Length + sizeof(WCHAR);
         if (length < need) {
-            status = STATUS_INFO_LENGTH_MISMATCH;
+            /* IopQueryNameInternal returns STATUS_BUFFER_OVERFLOW once the header fits; other types return mismatch. */
+            if (OBJECT_TO_HEADER(object)->Type == IoFileObjectTypeObject && length >= sizeof(OBJECT_NAME_INFORMATION))
+                status = STATUS_BUFFER_OVERFLOW;
+            else
+                status = STATUS_INFO_LENGTH_MISMATCH;
         } else {
             OBJECT_NAME_INFORMATION oni;
             oni.Name.Length = name.Length;
@@ -1255,6 +1259,8 @@ NTSTATUS NTAPI NtQueryObject(HANDLE handle, OBJECT_INFORMATION_CLASS klass, PVOI
             if (NT_SUCCESS(ObpQueryNameString(object, &name, text, RTL_NUMBER_OF(text))))
                 basic.NameInfoSize = (ULONG)sizeof(UNICODE_STRING) + name.Length + sizeof(WCHAR);
         }
+        if (OBJECT_TO_HEADER(object)->Type)
+            basic.TypeInfoSize = 0x68 + OBJECT_TO_HEADER(object)->Type->Name.Length + sizeof(WCHAR);
         basic.GrantedAccess = granted;
         basic.HandleCount = (ULONG)OBJECT_TO_HEADER(object)->HandleCount;
         basic.PointerCount = (ULONG)OBJECT_TO_HEADER(object)->PointerCount;

@@ -139,23 +139,33 @@ void MiAddResident(LONG64 pages)
     __atomic_add_fetch(&g_resident_pages, pages, __ATOMIC_RELAXED);
 }
 
+void MmGetCommitBacking(SIZE_T *in_use_out, SIZE_T *can_alloc_out, SIZE_T *limit_out);
+void MmRefreshMemoryStats(void);
+
 static LONG64 commit_limit(void)
 {
-    return (LONG64)MmGetTotalPages();
+    SIZE_T in_use, can_alloc, limit;
+    MmGetCommitBacking(&in_use, &can_alloc, &limit);
+    return (LONG64)limit;
 }
 
 /* what the machine has promised: the memory in use, the commit not touched yet, and what the host could not back. */
-static LONG64 committed(LONG64 charged)
+static LONG64 committed_with_limit(LONG64 charged, LONG64 *limit_out)
 {
+    SIZE_T in_use, can_alloc, limit;
+    MmGetCommitBacking(&in_use, &can_alloc, &limit);
     LONG64 resident = __atomic_load_n(&g_resident_pages, __ATOMIC_RELAXED);
     LONG64 untouched = charged > resident ? charged - resident : 0;
-    LONG64 in_use = (LONG64)(MmGetTotalPages() - MmGetFreePages());
-    return untouched + in_use + (LONG64)MmGetUnbackablePages();
+    SIZE_T free_within = limit > in_use ? limit - in_use : 0;
+    SIZE_T unbackable = free_within > can_alloc ? free_within - can_alloc : 0;
+    if (limit_out)
+        *limit_out = (LONG64)limit;
+    return untouched + (LONG64)in_use + (LONG64)unbackable;
 }
 
 SIZE_T MmGetCommittedPages(void)
 {
-    return (SIZE_T)committed(__atomic_load_n(&g_commit_pages, __ATOMIC_RELAXED));
+    return (SIZE_T)committed_with_limit(__atomic_load_n(&g_commit_pages, __ATOMIC_RELAXED), nullptr);
 }
 
 SIZE_T MmGetPeakCommittedPages(void)
@@ -177,8 +187,15 @@ static BOOLEAN charge_commit(PMMADDRESS_SPACE as, SIZE_T pages)
     BOOLEAN in_job = process->Job != nullptr;
     if (in_job && !PspJobChargeCommit(process, as->CommitCharge, pages))
         return FALSE;
-    LONG64 total = committed(__atomic_add_fetch(&g_commit_pages, (LONG64)pages, __ATOMIC_SEQ_CST));
-    if (total > commit_limit()) {
+    LONG64 charged = __atomic_add_fetch(&g_commit_pages, (LONG64)pages, __ATOMIC_SEQ_CST);
+    LONG64 limit = 0;
+    LONG64 total = committed_with_limit(charged, &limit);
+    if (total > limit) {
+        /* pull fresh host availability and swap totals in case a page file just grew. */
+        MmRefreshMemoryStats();
+        total = committed_with_limit(charged, &limit);
+    }
+    if (total > limit) {
         __atomic_sub_fetch(&g_commit_pages, (LONG64)pages, __ATOMIC_SEQ_CST);
         if (in_job)
             PspJobReturnCommit(process, pages);
@@ -2505,7 +2522,7 @@ static SIZE_T gather_working_set(PMMADDRESS_SPACE as, ULONG_PTR *resume, ULONG_P
  * a buffer too small gets the count so the caller can ask again. pages are gathered a few at a time and
  * copied out with the lock released, since the copy can fault.
  */
-static NTSTATUS query_working_set(PEPROCESS process, PVOID info, SIZE_T length)
+static NTSTATUS query_working_set(PEPROCESS process, PVOID info, SIZE_T length, PSIZE_T returned)
 {
     PMMADDRESS_SPACE as = &process->AddressSpace;
     if (length < sizeof(ULONG_PTR))
@@ -2524,17 +2541,39 @@ static NTSTATUS query_working_set(PEPROCESS process, PVOID info, SIZE_T length)
         return STATUS_INFO_LENGTH_MISMATCH;
     SIZE_T written = 0;
     resume = 0;
-    do {
-        MiLockAddressSpace(as);
-        SIZE_T n = gather_working_set(as, &resume, chunk, capacity - written < 256 ? capacity - written : 256);
-        MiUnlockAddressSpace(as);
-        if (n) {
-            status = KiCopyToUser((PULONG_PTR)info + 1 + written, chunk, n * sizeof(ULONG_PTR));
-            if (!NT_SUCCESS(status))
-                return status;
+    if (total) {
+        do {
+            MiLockAddressSpace(as);
+            SIZE_T n = gather_working_set(as, &resume, chunk, capacity - written < 256 ? capacity - written : 256);
+            MiUnlockAddressSpace(as);
+            if (n) {
+                status = KiCopyToUser((PULONG_PTR)info + 1 + written, chunk, n * sizeof(ULONG_PTR));
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
+            written += n;
+        } while (resume && written < capacity);
+        if (resume) {
+            SIZE_T extra = 0;
+            MiLockAddressSpace(as);
+            do
+                extra += gather_working_set(as, &resume, chunk, 256);
+            while (resume);
+            MiUnlockAddressSpace(as);
+            if (extra) {
+                total = written + extra;
+                status = KiCopyToUser(info, &total, sizeof(total));
+                return NT_SUCCESS(status) ? STATUS_INFO_LENGTH_MISMATCH : status;
+            }
         }
-        written += n;
-    } while (resume && written < capacity);
+        status = KiCopyToUser(info, &written, sizeof(written));
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    if (returned) {
+        SIZE_T n = (written + 1) * sizeof(ULONG_PTR);
+        KiCopyToUser(returned, &n, sizeof(n));
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2732,7 +2771,7 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base, MEMORY_IN
         if (length >= sizeof(ULONG_PTR) && (ULONG_PTR)base > MM_HIGHEST_USER_ADDRESS)
             status = STATUS_INVALID_PARAMETER;
         else
-            status = query_working_set(process, info, length);
+            status = query_working_set(process, info, length, returned);
     } else if (klass == MemoryMappedFilenameInformation && (ULONG_PTR)base > MM_HIGHEST_USER_ADDRESS) {
         /* windows refuses a base above the user range before it looks for a view. */
         status = STATUS_INVALID_PARAMETER;

@@ -842,17 +842,21 @@ static bool load_cpuid(MimeVm *vm)
         /* kvm's own leaves go, and with them the hypervisor bit of leaf 1: the host shows neither. */
         if (e->function >= 0x40000000 && e->function < 0x40010000)
             continue;
-        /* an intel processor has no amd-only leaves, bits or svm. */
-        if (intel && (e->function == 0x8000000A || (e->function >= 0x8000001E && e->function <= 0x80000022)))
+        /* an intel processor has no amd-only leaves; neither exposes nested svm (kvm's 0x8000000a leaks NASID=8). */
+        if (e->function == 0x8000000A || (intel && (e->function >= 0x8000001E && e->function <= 0x80000022)))
             continue;
-        if (intel && e->function == 0x80000000) {
+        if (e->function == 0x80000000) {
             host_cpuid(0x80000000, 0, host);
             e->eax = host[0];
         }
         if (e->function == 1) {
             host_cpuid(1, 0, host);
             e->ecx &= ~(1u << 31);
-            e->ecx |= (1u << 21) | (1u << 24); /* x2apic, TSC deadline. */
+            e->ecx |= (1u << 21); /* x2apic. */
+            if (host[2] & (1u << 24))
+                e->ecx |= (1u << 24); /* TSC deadline on CPUs that have it. */
+            else
+                e->ecx &= ~(1u << 24);
             /* a multi-thread package keeps HTT and MONITOR as the host processor reports them; kvm's supported set
                clears both, which leaves an impossible single-thread multi-core cpu otherwise. */
             e->edx |= host[3] & (1u << 28);
@@ -870,21 +874,35 @@ static bool load_cpuid(MimeVm *vm)
             e->ecx &= host[2];
             e->edx &= host[3];
         }
-        if (intel && (e->function == 5 || e->function == 0x15 || e->function == 0x16)) {
-            /* the monitor, TSC and frequency leaves, which a real intel processor answers and kvm zeros here. */
+        if (e->function == 5 || (intel && (e->function == 0x15 || e->function == 0x16))) {
+            /* the monitor, TSC and frequency leaves, which the host answers and kvm zeros here. */
             host_cpuid(e->function, 0, host);
             e->eax = host[0];
             e->ebx = host[1];
             e->ecx = host[2];
             e->edx = host[3];
         }
-        if (intel && e->function == 0x80000001) {
-            e->ecx &= ~((1u << 6) | (1u << 7) | (1u << 22)); /* sse4a, misalignsse, topology extensions. */
-            e->edx &= ~((1u << 22) | (1u << 30) | (1u << 31));                      /* mmxext, 3dnowext, 3dnow. */
+        if (e->function == 0x80000007) {
+            /* every vcpu runs on the host's invariant tsc with no offset. */
+            host_cpuid(0x80000007, 0, host);
+            e->edx |= host[3] & (1u << 8);
         }
-        if (intel && e->function == 0x80000008) {
-            /* kvm adds the guest's address width and amd's names of the speculation controls, which no intel
-               processor reports. */
+        if (!intel && e->function == 0x80000021) {
+            host_cpuid(0x80000021, 0, host);
+            e->eax &= host[0];
+            e->ebx &= host[1];
+            e->ecx &= host[2];
+            e->edx &= host[3];
+        }
+        if (e->function == 0x80000001) {
+            if (intel) {
+                e->ecx &= ~((1u << 6) | (1u << 7) | (1u << 22)); /* sse4a, misalignsse, topology extensions. */
+                e->edx &= ~((1u << 22) | (1u << 30) | (1u << 31)); /* mmxext, 3dnowext, 3dnow. */
+            }
+            e->ecx &= ~(1u << 2); /* svm: no nested hypervisor, keeps leaf 0x8000000a clear. */
+        }
+        if (e->function == 0x80000008) {
+            /* kvm fills GuestPhysAddrSize (bits 23:16) and speculation flags the host lacks. */
             host_cpuid(0x80000008, 0, host);
             e->eax &= 0xFF00FFFF;
             e->ebx &= host[1];
@@ -893,16 +911,18 @@ static bool load_cpuid(MimeVm *vm)
     }
     g_cpuid->nent = out;
     /* kvm leaves the topology leaves empty. copy the host's 0xB, 0x1F (V2 topology), and 0x1A (hybrid) on Intel,
-       and 0x8000001E (SMT ThreadsPerCore) on AMD so guest topology matches real silicon. */
-    if (intel) {
-        uint32_t max_std[4] = {};
-        host_cpuid(0, 0, max_std);
+       and 0xB + 0x8000001E (SMT ThreadsPerCore) on AMD so guest topology matches real silicon. */
+    uint32_t max_std[4] = {};
+    host_cpuid(0, 0, max_std);
+    if (max_std[0] >= 0xB) {
         for (uint32_t level = 0; level < 4; level++) {
             host_cpuid(0xB, level, host);
-            set_leaf(0xB, level, true, host[0], host[1], host[2], 0);
             if (!(host[1] & 0xFFFF))
                 break;
+            set_leaf(0xB, level, true, host[0], host[1], host[2], 0);
         }
+    }
+    if (intel) {
         if (max_std[0] >= 0x1A) {
             host_cpuid(0x1A, 0, host);
             if (host[0])
@@ -973,6 +993,15 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
 {
     memset(vm, 0, sizeof(*vm));
     vm->paths = paths;
+    uint64_t phys_ram = ram_size;
+    /*
+     * guest frames are anonymous MAP_NORESERVE memory swapped by the host, so size the slot to hold physical RAM plus
+     * host swap and the dynamic page files pagefile.c can add, while reporting phys_ram as installed memory.
+     */
+    uint64_t swap_cap = host_swap_size() / 2 + MIME_MAX(phys_ram * 3 / 2, 2ull << 30);
+    ram_size = MIME_ALIGN_DOWN(MIME_MIN(phys_ram + swap_cap + (swap_cap >> 5), MIME_VMM_MAX_RAM), 2ull << 20);
+    if (ram_size < phys_ram)
+        ram_size = phys_ram;
     vm->ram_size = ram_size;
     vm->vcpu_count = host_cpu_count();
     vm->kvm_fd = vm->vm_fd = vm->irq_fd = -1;
@@ -1091,6 +1120,7 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
     vm->boot->irq_intid = MIME_X64_IRQ_VECTOR;
     vm->boot->memory_block_shift = transparent_huge_pages(vm) ? 21 : 12;
     vm->boot->swap_size = host_swap_size();
+    vm->boot->phys_ram_size = phys_ram;
     return true;
 }
 
@@ -1173,15 +1203,17 @@ void mime_vcpu_kick(MimeVcpu *vcpu)
 
 struct MimeWake {
     int fd;
+    uint16_t port;
     uint32_t number;
     bool in_kernel;
 };
 
-MimeWake *mime_wake_create(MimeVm *vm, uint32_t number)
+MimeWake *mime_wake_create_port(MimeVm *vm, uint16_t port, uint32_t number)
 {
     MimeWake *wake = calloc(1, sizeof(*wake));
     if (!wake)
         return nullptr;
+    wake->port = port;
     wake->number = number;
     wake->fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (wake->fd < 0) {
@@ -1189,17 +1221,22 @@ MimeWake *mime_wake_create(MimeVm *vm, uint32_t number)
         return nullptr;
     }
     /* without it the write leaves kvm for handle_io, which wakes as well. */
-    struct kvm_ioeventfd kick = {.datamatch = number, .addr = MIME_VK_KICK_PORT, .len = 4, .fd = wake->fd,
+    struct kvm_ioeventfd kick = {.datamatch = number, .addr = port, .len = 4, .fd = wake->fd,
                                  .flags = KVM_IOEVENTFD_FLAG_PIO | KVM_IOEVENTFD_FLAG_DATAMATCH};
     wake->in_kernel = ioctl(vm->vm_fd, KVM_IOEVENTFD, &kick) == 0;
     return wake;
+}
+
+MimeWake *mime_wake_create(MimeVm *vm, uint32_t number)
+{
+    return mime_wake_create_port(vm, MIME_VK_KICK_PORT, number);
 }
 
 void mime_wake_destroy(MimeVm *vm, MimeWake *wake)
 {
     if (!wake)
         return;
-    struct kvm_ioeventfd kick = {.datamatch = wake->number, .addr = MIME_VK_KICK_PORT, .len = 4, .fd = wake->fd,
+    struct kvm_ioeventfd kick = {.datamatch = wake->number, .addr = wake->port, .len = 4, .fd = wake->fd,
                                  .flags = KVM_IOEVENTFD_FLAG_PIO | KVM_IOEVENTFD_FLAG_DATAMATCH |
                                           KVM_IOEVENTFD_FLAG_DEASSIGN};
     if (wake->in_kernel)
@@ -1367,6 +1404,12 @@ static bool handle_io(MimeVcpu *vcpu)
             mime_vk_kick(connection);
             return true;
         }
+        if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == MIME_GPU_KICK_PORT && run->io.size == 4) {
+            uint32_t channel;
+            memcpy(&channel, data, sizeof(channel));
+            mime_gpu_kick(channel);
+            return true;
+        }
         bool write = run->io.direction == KVM_EXIT_IO_OUT;
         /* a string instruction moves count elements through the one port. */
         for (uint32_t i = 0; i < run->io.count; i++, data += run->io.size)
@@ -1474,9 +1517,6 @@ static void *vcpu_main(void *arg)
                 break;
             if (!vcpu->run->mmio.is_write)
                 memset(vcpu->run->mmio.data, 0xFF, sizeof(vcpu->run->mmio.data));
-            dump_state(vcpu, "guest accessed unmapped physical memory");
-            mime_daemon_guest_halted(vm, 3);
-            mime_vm_request_stop(vm, 3);
             break;
         case KVM_EXIT_TRIPLE_FAULT:
         case KVM_EXIT_SHUTDOWN: {
@@ -1538,6 +1578,7 @@ bool mime_vcpu_start(MimeVcpu *vcpu)
  * such pages.
  */
 static int g_prefault_fd = -1;
+static pthread_mutex_t g_prefault_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void mime_kvm_prefault_open(MimeVm *vm)
 {
@@ -1549,12 +1590,22 @@ void mime_kvm_prefault_open(MimeVm *vm)
 /* maps [gpa, gpa + size) into the tables of the guest. false when KVM cannot. */
 bool mime_kvm_prefault(MimeVm *vm, uint64_t gpa, uint64_t size)
 {
+    (void)vm;
     if (g_prefault_fd < 0)
         return false;
-    struct kvm_pre_fault_memory range = {.gpa = gpa, .size = size};
-    while (range.size) {
-        if (ioctl(g_prefault_fd, KVM_PRE_FAULT_MEMORY, &range) != 0 && errno != EINTR && errno != EAGAIN)
-            return false;
+    while (size) {
+        uint64_t step = size > (8ull << 20) ? (8ull << 20) : size;
+        struct kvm_pre_fault_memory range = {.gpa = gpa, .size = step};
+        pthread_mutex_lock(&g_prefault_lock);
+        while (range.size) {
+            if (ioctl(g_prefault_fd, KVM_PRE_FAULT_MEMORY, &range) != 0 && errno != EINTR && errno != EAGAIN) {
+                pthread_mutex_unlock(&g_prefault_lock);
+                return false;
+            }
+        }
+        pthread_mutex_unlock(&g_prefault_lock);
+        gpa += step;
+        size -= step;
     }
     return true;
 }

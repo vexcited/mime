@@ -402,10 +402,26 @@ static NTSTATUS read_whole_file(PCUNICODE_STRING path, PUCHAR *data, ULONG *size
 
 static void free_image_pages(PUCHAR base, SIZE_T pages)
 {
-    for (SIZE_T i = 0; i < pages; i++) {
-        ULONG64 pa = MiUnmapPage(MiKernelRoot(), (ULONG_PTR)base + i * PAGE_SIZE, 0) & MM_PTE_ADDR_MASK;
-        if (pa)
-            MmFreePage(pa);
+    ULONG64 *root = MiKernelRoot();
+    ULONG_PTR va = (ULONG_PTR)base;
+    SIZE_T left = pages;
+    while (left) {
+        SIZE_T chunk = 512 - ((va >> PAGE_SHIFT) & 0x1FF);
+        if (chunk > left)
+            chunk = left;
+        if (chunk > 64)
+            chunk = 64;
+        ULONG64 *pte = MiWalk(root, va, FALSE, 3);
+        if (pte) {
+            ULONG64 old[64];
+            MiClearPtes(pte, va, chunk, 0, old);
+            for (SIZE_T i = 0; i < chunk; i++) {
+                if (old[i] & MM_PTE_VALID)
+                    MmFreePage(old[i] & MM_PTE_ADDR_MASK);
+            }
+        }
+        va += chunk << PAGE_SHIFT;
+        left -= chunk;
     }
     MmFreeSystemVa(base, pages);
 }
@@ -591,12 +607,17 @@ static NTSTATUS load_image(PCUNICODE_STRING path, ULONG depth, PKLDR_DATA_TABLE_
     /* a driver that is not one of mime's rom files calls mime's code through stubs, see arch/x64/foreign.c. */
     ULONG rom_volume;
     ULONG64 rom_id;
-    BOOLEAN foreign = NT_SUCCESS(status) && !(file_object && MimeFsLockIdentity(file_object, &rom_volume, &rom_id) &&
-                                              rom_volume == ~0u);
+    BOOLEAN rom_file = file_object && MimeFsLockIdentity(file_object, &rom_volume, &rom_id) && rom_volume == ~0u;
+    UNICODE_STRING netio_name = RTL_CONSTANT_STRING(L"netio.sys");
+    UNICODE_STRING wdfldr_name = RTL_CONSTANT_STRING(L"wdfldr.sys");
+    BOOLEAN callback_bridge = RtlEqualUnicodeString(&leaf_name, &netio_name, TRUE) ||
+                              RtlEqualUnicodeString(&leaf_name, &wdfldr_name, TRUE);
+    BOOLEAN foreign = NT_SUCCESS(status) && (!rom_file || callback_bridge);
     if (foreign) {
         KiNoteForeignImage(base, info.SizeOfImage);
         /* a driver of another maker walks the list from its first instruction. */
-        MiSyncSystemImages();
+        if (!rom_file)
+            MiSyncSystemImages();
     }
 #endif
     IMAGE_DATA_DIRECTORY imp = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];

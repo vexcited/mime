@@ -29,7 +29,8 @@ static ULONG64 g_xsave_supervisor;
 #define MSR_XSS 0xDA0
 #define XFEATURE_CET_USER 11
 
-static ULONG64 g_idt[512];
+static DECLSPEC_ALIGN(PAGE_SIZE) ULONG64 g_idt[512];
+static DECLSPEC_ALIGN(PAGE_SIZE) ULONG64 g_gdts[MAXIMUM_PROCESSORS][PAGE_SIZE / sizeof(ULONG64)];
 static DECLSPEC_ALIGN(16) UCHAR g_fault_stacks[MAXIMUM_PROCESSORS][8192];
 /* the stack of the debug trap: it can arrive on the first instruction of a kernel entry, see KiDebugTrap. */
 static DECLSPEC_ALIGN(16) UCHAR g_debug_stacks[MAXIMUM_PROCESSORS][1024];
@@ -56,6 +57,8 @@ void KiSwitchAddressSpace(PKPROCESS process)
     if (((ULONG64 *)HalPhysmap(process->DirectoryTableBase))[kernel] != MiKernelRoot()[kernel])
         KeBugCheckEx(0x0000001A, process->DirectoryTableBase, (ULONG_PTR)process,
                      (ULONG_PTR)__builtin_return_address(0), 0); /* MEMORY_MANAGEMENT */
+    /* writing cr3 flushes all non-global entries; clear that pending bit first so a concurrent set survives. */
+    __atomic_fetch_and(&KeGetPcr()->FlushPending, ~KPCR_FLUSH_USER, __ATOMIC_SEQ_CST);
     KiWriteCr3(process->DirectoryTableBase);
 }
 
@@ -821,8 +824,8 @@ void KiInitializeProcessorArch(void)
     }
 
     /* the windows gdt layout: kernel code and data, 32-bit and 64-bit user code, user data, the tss. */
-    ULONG64 *gdt = pcr->Gdt;
-    memset(pcr->Gdt, 0, sizeof(pcr->Gdt));
+    ULONG64 *gdt = g_gdts[number];
+    memset(gdt, 0, 16 * sizeof(ULONG64));
     gdt[KGDT64_R0_CODE / 8] = segment(0x9B, 0x2);
     gdt[KGDT64_R0_DATA / 8] = segment(0x93, 0xC);
     gdt[KGDT64_R3_CMCODE / 8] = segment(0xFB, 0xC);
@@ -856,7 +859,7 @@ void KiInitializeProcessorArch(void)
     struct __attribute__((packed)) {
         USHORT limit;
         ULONG64 base;
-    } gdtr = {sizeof(pcr->Gdt) - 1, (ULONG64)gdt}, idtr = {sizeof(g_idt) - 1, (ULONG64)g_idt};
+    } gdtr = {16 * sizeof(ULONG64) - 1, (ULONG64)gdt}, idtr = {sizeof(g_idt) - 1, (ULONG64)g_idt};
     /* loading gs zeroes its base, so it is written back right after. */
     __asm__ volatile("lgdt %0\n\t"
                      "lidt %1\n\t"

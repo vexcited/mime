@@ -227,6 +227,8 @@ static BOOLEAN refill(int cls)
     __builtin_unreachable();
 }
 
+ULONG64 MmAllocateContiguousNoZero(SIZE_T pages);
+
 /* inline, so that the return address of the verifying pool is that of the caller of the exported function. */
 [[clang::always_inline]] static inline PVOID pool_alloc(SIZE_T size, ULONG tag, BOOLEAN zero, BOOLEAN paged)
 {
@@ -238,7 +240,7 @@ static BOOLEAN refill(int cls)
     int cls = class_for(total);
     if (cls < 0) {
         SIZE_T pages = BYTES_TO_PAGES(size);
-        ULONG64 pa = MmAllocateContiguous(pages);
+        ULONG64 pa = zero ? MmAllocateContiguous(pages) : MmAllocateContiguousNoZero(pages);
         if (!pa)
             return nullptr;
         PMMPFN p = MiGetPfn(pa);

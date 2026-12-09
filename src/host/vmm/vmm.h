@@ -225,6 +225,9 @@ void mime_vm_shutdown(MimeVm *vm);
 void *mime_vm_phys(MimeVm *vm, uint64_t pa, uint64_t len);
 void mime_vm_discard(MimeVm *vm, uint64_t pa, uint64_t len);
 void mime_vm_advise(MimeVm *vm, uint64_t pa, uint64_t len, uint32_t advice);
+#ifdef __linux__
+bool mime_kvm_prefault(MimeVm *vm, uint64_t gpa, uint64_t size);
+#endif
 void mime_vm_raise_irq(MimeVm *vm, uint32_t bits);
 /* starts the thread that asks the guest for memory back when the host runs short; linux/memory.c, nothing on macOS. */
 void mime_memory_monitor_start(MimeVm *vm);
@@ -258,6 +261,7 @@ void mime_vcpu_kick(MimeVcpu *vcpu);
  * MIME_VK_KICK_PORT, which kvm takes without leaving the kernel.
  */
 typedef struct MimeWake MimeWake;
+MimeWake *mime_wake_create_port(MimeVm *vm, uint16_t port, uint32_t number);
 MimeWake *mime_wake_create(MimeVm *vm, uint32_t number);
 void mime_wake_destroy(MimeVm *vm, MimeWake *wake);
 void mime_wake_signal(MimeWake *wake);
@@ -328,6 +332,7 @@ int mime_fs_stat(const char *path, MimeFsStat *out);
 int mime_fs_fstat(int fd, MimeFsStat *out);
 /* the same of a link itself and not of what it points to. */
 int mime_fs_lstat(const char *path, MimeFsStat *out);
+int mime_fs_lstat_at(int dirfd, const char *name, MimeFsStat *out);
 void mime_fs_times(const char *path, int fd, const MimeFsStat *s, MimeFsTimes *t);
 /* a file made by the guest: the creation time is now, kept apart where the host has no birth time. */
 void mime_fs_times_created(const char *path, int fd, const MimeFsStat *s);
@@ -391,7 +396,6 @@ void mime_net_set_offline(bool offline);
 bool mime_net_offline(void);
 #ifdef __linux__
 int mime_net_bind_helper(int argc, char **argv);
-int mime_net_bind_spawn_root(uid_t uid, gid_t gid);
 void mime_net_set_bind_fd(int fd);
 int mime_net_take_bind_fd(void);
 int mime_net_privileged_bind(int fd, const void *addr, uint32_t addrlen, bool stream, uint32_t pid,

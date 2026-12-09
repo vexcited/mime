@@ -197,11 +197,6 @@ void KiProgramNextTimer(void)
      */
     if (deadline == ~0ull)
         return;
-    {
-        ULONG64 now = KiQueryInterruptTime();
-        if (deadline > now + 2000)
-            deadline = now + (deadline - now) / 8 * 7;
-    }
     ULONG64 target = g_boot_counter + HalHnsToCounter(deadline);
     if (prcb->TimerArmed && prcb->TimerArmed <= target)
         return;

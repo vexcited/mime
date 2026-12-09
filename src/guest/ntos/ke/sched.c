@@ -551,6 +551,8 @@ void KiSwapThread(void)
         prcb->DispatcherDepth = 1;
     BOOLEAN owned = KiKernelLock[KI_LOCK_OWNER] == prcb->Number;
     old->KernelLocked = owned && old != prcb->IdleThread;
+    if (next != prcb->IdleThread && KeGetPcr()->FlushPending)
+        KiSettleTlbFlush();
 #endif
     KiSwapContext(old, next);
     /* the thread may resume on another processor. */

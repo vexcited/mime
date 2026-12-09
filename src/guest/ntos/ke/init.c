@@ -235,8 +235,9 @@ void KiInitializeKernel(MimeBootInfo *boot)
     KiKernelLockPhys = HalPhysicalOf((const void *)KiKernelLock);
     if (boot->magic != MIME_BOOT_MAGIC || boot->version != MIME_ABI_VERSION)
         HalPanic("boot information mismatch between the vmm and the kernel");
-    KiLogPrintf("Windows NT kernel %u.%u build %u (%s), %llu MiB of memory", MIME_NT_MAJOR_VERSION,
-                MIME_NT_MINOR_VERSION, MIME_NT_BUILD_NUMBER, MIME_ARCH_NAME, boot->ram_size >> 20);
+    ULONG64 phys_ram = boot->phys_ram_size ? boot->phys_ram_size : boot->ram_size;
+    KiLogPrintf("Windows NT kernel %u.%u build %u (%s), %llu MiB of memory (%llu MiB backing)", MIME_NT_MAJOR_VERSION,
+                MIME_NT_MINOR_VERSION, MIME_NT_BUILD_NUMBER, MIME_ARCH_NAME, phys_ram >> 20, boot->ram_size >> 20);
 
     MmInitialize(boot);
     ExInitializePool();
@@ -283,8 +284,11 @@ static void KiPhase1Initialization(PVOID context)
     ExCreateKnownDlls();
     MiBindKernelImports();
     ExpInitializeLibraries();
-    /* the filter manager is a boot driver of every windows, loaded before any driver that imports from it. */
+    /* boot export drivers loaded before any third-party driver or system image list sync. */
     MmLoadExportDriver("FLTMGR.SYS");
+    MmLoadExportDriver("cng.sys");
+    MmLoadExportDriver("WDFLDR.SYS");
+    MmLoadExportDriver("NETIO.SYS");
 
     /* win32k is part of the base system image set (before third-party boot/system drivers in 26300's load order). */
     UNICODE_STRING win32k = RTL_CONSTANT_STRING(L"\\SystemRoot\\System32\\win32k.sys");

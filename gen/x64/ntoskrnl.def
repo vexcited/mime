@@ -619,6 +619,7 @@ EXPORTS
     FsWbSyncOthers
     FsWbSyncPath
     FsWbWrite
+    HalAcpiGetTableEx
     HalAllProcessorsStarted
     HalArmTimer
     HalBootInfo DATA
@@ -627,9 +628,11 @@ EXPORTS
     HalDisarmTimer
     HalDispatchTable DATA
     HalEndOfInterrupt
+    HalEnumerateEnvironmentVariablesEx
     HalExamineMBR
     HalGetBusData
     HalGetBusDataByOffset
+    HalGetEnvironmentVariableEx
     HalGetProcessorIdByNtNumber
     HalHnsToCounter
     HalHypercall

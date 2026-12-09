@@ -1390,9 +1390,16 @@ PKLDR_DATA_TABLE_ENTRY MiFindLoadedImage(const char *name);
 void ExpInitializeLibraries(void);
 void ExpCompleteLibraries(void);
 void MiFreeKernelInitialization(void);
+#define DOE_UNLOAD_PENDING 0x00000001u
+#define DOE_DELETE_PENDING 0x00000002u
+#define DRVO_UNLOAD_INVOKED 0x00000001u
+#define DRVO_BASE_FILESYSTEM_DRIVER_ 0x00000080u
+
 NTSTATUS IopCreateDriverObject(PCUNICODE_STRING name, PCUNICODE_STRING registry, PCUNICODE_STRING service,
                                PKLDR_DATA_TABLE_ENTRY module, PDRIVER_OBJECT *out);
 void IopDeleteDriverObject(PVOID object);
+BOOLEAN IopCheckUnloadDriver(PDRIVER_OBJECT driver);
+void IopCompleteDriverUnload(PDRIVER_OBJECT driver);
 BOOLEAN KiDispatchKernelTrap(struct _KTRAP_FRAME *frame);
 NTSTATUS NTAPI IopInvalidDeviceRequest(PDEVICE_OBJECT device, PIRP irp);
 
@@ -2352,7 +2359,8 @@ void FsNotifyInitialize(void);
 void FsAttrInitialize(void);
 void FsAttrChanged(ULONG volume, const WCHAR *name, ULONG chars, BOOLEAN tree);
 BOOLEAN FsAttrBegin(ULONG volume, PCUNICODE_STRING name, PLONG token);
-BOOLEAN FsAttrLookup(ULONG volume, PCUNICODE_STRING name, PBOOLEAN missing, MimeFsInfo *info, MIMEFS_STORED *stored, PUCHAR data);
+BOOLEAN FsAttrLookup(ULONG volume, PCUNICODE_STRING name, PBOOLEAN missing, PBOOLEAN path_missing, MimeFsInfo *info,
+                     MIMEFS_STORED *stored, PUCHAR data);
 #define ATTR_KEEP_NOTHING 0
 #define ATTR_KEEP_FILE 1
 #define ATTR_KEEP_MISSING 2

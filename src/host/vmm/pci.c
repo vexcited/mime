@@ -441,7 +441,7 @@ bool mime_pci_init(MimeVm *vm)
 #if defined(__x86_64__)
     MimePciCapture *capture = load(vm->paths);
     if (!capture) {
-        mime_error("the pci devices of this machine were not saved, start the machine with `sudo mime up`");
+        mime_error("the pci devices of this machine were not saved, start the machine with `mime up` while mimed is running");
         return false;
     }
     MimePciBus *b = calloc(1, sizeof(*b) + capture->count * sizeof(PciFunction));

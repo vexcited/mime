@@ -85,6 +85,29 @@ PVOID MmAllocateIndependentPages(SIZE_T bytes, ULONG node)
     return va;
 }
 
+static void unmap_and_free_range(ULONG_PTR va, SIZE_T count)
+{
+    ULONG64 *root = MiKernelRoot();
+    while (count) {
+        SIZE_T chunk = 512 - ((va >> PAGE_SHIFT) & 0x1FF);
+        if (chunk > count)
+            chunk = count;
+        if (chunk > 64)
+            chunk = 64;
+        ULONG64 *pte = MiWalk(root, va, FALSE, 3);
+        if (pte) {
+            ULONG64 old[64];
+            MiClearPtes(pte, va, chunk, 0, old);
+            for (SIZE_T i = 0; i < chunk; i++) {
+                if (old[i] & MM_PTE_VALID)
+                    MmFreePage(old[i] & MM_PTE_ADDR_MASK);
+            }
+        }
+        va += chunk << PAGE_SHIFT;
+        count -= chunk;
+    }
+}
+
 void MmFreeIndependentPages(PVOID va, SIZE_T bytes)
 {
     SIZE_T count = BYTES_TO_PAGES(bytes);
@@ -93,8 +116,7 @@ void MmFreeIndependentPages(PVOID va, SIZE_T bytes)
 #ifdef __x86_64__
     ULONG64 took = KiForeignEnter(nullptr, nullptr);
 #endif
-    for (SIZE_T i = 0; i < count; i++)
-        MmFreePage(MiUnmapPage(MiKernelRoot(), (ULONG_PTR)va + i * PAGE_SIZE, 0) & MM_PTE_ADDR_MASK);
+    unmap_and_free_range((ULONG_PTR)va, count);
     MmFreeSystemVa(va, count);
 #ifdef __x86_64__
     KiForeignLeave(took);
@@ -163,10 +185,9 @@ BOOLEAN MmGrowKernelStack(PKTHREAD thread, SIZE_T bytes)
 void MmFreeKernelStack(PVOID allocation, PVOID limit, SIZE_T reserve)
 {
     SIZE_T total = BYTES_TO_PAGES(reserve);
-    for (PUCHAR page = limit; page < (PUCHAR)allocation + (total + 1) * PAGE_SIZE; page += PAGE_SIZE) {
-        ULONG64 pte = MiUnmapPage(MiKernelRoot(), (ULONG_PTR)page, 0);
-        if (pte & MM_PTE_VALID)
-            MmFreePage(pte & MM_PTE_ADDR_MASK);
-    }
+    ULONG_PTR end = (ULONG_PTR)allocation + (total + 1) * PAGE_SIZE;
+    ULONG_PTR start = (ULONG_PTR)limit;
+    if (end > start)
+        unmap_and_free_range(start, (end - start) >> PAGE_SHIFT);
     MmFreeSystemVa(allocation, total + 1);
 }
