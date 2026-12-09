@@ -22,6 +22,8 @@ uint32_t mime_ui_modifiers(void);
  * belongs to a visible window.
  */
 bool mime_ui_surface_point(void *wl_surface, double x, double y, uint32_t *window, int32_t *gx, int32_t *gy);
+/* maps a host desktop logical point to guest screen pixels. returns false if it lies on no output. */
+bool mime_ui_screen_to_guest(int32_t hx, int32_t hy, int32_t *gx, int32_t *gy);
 /* the host surface of a guest window, null when it has none. */
 void *mime_ui_window_surface(uint32_t window);
 
@@ -37,6 +39,10 @@ uint64_t mime_ui_shell_window(const void *command);
 uint64_t mime_ui_dialog(const MimeShellDialog *dialog);
 int mime_ui_ask(const char *title, const char *instruction, const char *content, const char *allow_label,
                 const char *deny_label);
+void mime_ui_show_error(const char *title, const char *instruction, const char *content);
+uint32_t mime_ui_progress_open(const char *title, const char *instruction, const char *content, int32_t permille);
+void mime_ui_progress_update(uint32_t id, const char *instruction, const char *content, int32_t permille);
+void mime_ui_progress_close(uint32_t id);
 /* folder.c: the folder in the file manager of the desktop. */
 uint64_t mime_ui_folder(const MimeShellFolder *folder);
 /* url.c: a web address in the browser of the desktop, and the protocols of the guest it can open in return. */
@@ -89,6 +95,8 @@ void mime_color_forget(void);
 void mime_color_stop(void);
 /* last notification click token, for the window raised in response. */
 void mime_ui_set_activation_token(const char *token);
+/* notes a host tray click so a newly opened unowned menu stays a layer surface instead of attaching to keyboard focus. */
+void mime_ui_tray_clicked(void);
 
 /* publishes guest shortcuts in the applications menu on request. */
 void mime_desktop_jump_list(const MimeShellJumpList *list);

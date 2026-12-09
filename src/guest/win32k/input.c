@@ -36,6 +36,9 @@ void InputSetForeground(WND *w)
     if (old != w) {
         InputForegroundChanged();
         ShellForeground(w);
+        if (w)
+            WinEventNotify(EVENT_SYSTEM_FOREGROUND, WndHandle(w), 0, 0,
+                           w->Thread ? (DWORD)(ULONG_PTR)w->Thread->Tid : 0);
     }
 }
 
@@ -194,6 +197,11 @@ BOOLEAN NTAPI W32FastService(ULONG number, ULONG64 argument, ULONG64 *result)
         return VkFastKick(result);
     if (number == MIME_SVC_NtGdiMimeGpuKick)
         return GpuFastKick(result);
+    if (number == MIME_SVC_NtUserGetAsyncKeyState) {
+        int key = (int)argument;
+        *result = (key >= 0 && key < 256 && (InputAsyncKeys[key] & 0x80)) ? (ULONG64)(SHORT)0x8000 : 0;
+        return TRUE;
+    }
     W32THREAD *t = PsGetCurrentThreadWin32Thread();
     ULONG key = (ULONG)argument;
     if (number != MIME_SVC_NtUserGetKeyState || !t || key >= 256 ||
@@ -712,7 +720,7 @@ static void dispatch_event(const MimeInputEvent *in, BOOLEAN injected, ULONG_PTR
     /* coalesce consecutive mouse moves still waiting in the queue. */
     if (ev->type == MIME_INPUT_MOUSE_MOVE && !IsListEmpty(&t->Input)) {
         QUEUED_MESSAGE *last = CONTAINING_RECORD(t->Input.Blink, QUEUED_MESSAGE, Links);
-        if (last->Input.type == MIME_INPUT_MOUSE_MOVE && last->Input.window_id == ev->window_id) {
+        if (!last->InUse && last->Input.type == MIME_INPUT_MOUSE_MOVE && last->Input.window_id == ev->window_id) {
             last->Input = *ev;
             last->Under = InputTopAt((POINT){ev->x, ev->y});
             last->Msg.wParam = mouse_state;
@@ -768,7 +776,7 @@ static void queue_mouse_refresh(void)
     mouse_goes_to(t);
     if (!IsListEmpty(&t->Input)) {
         QUEUED_MESSAGE *last = CONTAINING_RECORD(t->Input.Blink, QUEUED_MESSAGE, Links);
-        if (last->Input.type == MIME_INPUT_MOUSE_MOVE && last->Input.window_id == ev.window_id) {
+        if (!last->InUse && last->Input.type == MIME_INPUT_MOUSE_MOVE && last->Input.window_id == ev.window_id) {
             last->Input.x = ev.x;
             last->Input.y = ev.y;
             last->Under = InputTopAt(InputCursorPos);
@@ -1444,6 +1452,7 @@ static BOOLEAN translate_key(W32THREAD *t, QUEUED_MESSAGE *qm, MSG *out, HWND fi
             QUEUED_MESSAGE *key = before ? W32Alloc(sizeof(*key)) : nullptr;
             if (key) {
                 *key = *qm;
+                key->InUse = FALSE;
                 InsertHeadList(&qm->Links, &key->Links);
             }
         }
@@ -1516,6 +1525,8 @@ static BOOLEAN translate_key(W32THREAD *t, QUEUED_MESSAGE *qm, MSG *out, HWND fi
         sys = alt_system;
     else if (sys && remove && ev->type != MIME_INPUT_CHAR)
         alt_system = alt_key;
+    else if (remove && ev->type == MIME_INPUT_KEY_DOWN && !alt_key)
+        alt_system = FALSE;
     sys = sys || to_active || ev->vk == VK_F10;
     if (ev->type == MIME_INPUT_CHAR) {
         WCHAR ch = ev->ch <= 0xFFFF ? (WCHAR)ev->ch : L'?';
@@ -1573,6 +1584,12 @@ static BOOLEAN translate_key(W32THREAD *t, QUEUED_MESSAGE *qm, MSG *out, HWND fi
                 W32InputOwner(state)->KeyState[VK_CAPITAL] |= 1;
             else
                 W32InputOwner(state)->KeyState[VK_CAPITAL] &= ~1;
+            if (!(ev->flags & KEY_INJECTED) && ev->vk != VK_NUMLOCK) {
+                if (ev->modifiers & MIME_MOD_NUM)
+                    W32InputOwner(state)->KeyState[VK_NUMLOCK] |= 1;
+                else
+                    W32InputOwner(state)->KeyState[VK_NUMLOCK] &= ~1;
+            }
             InputKeysChanged();
         }
     }
@@ -1598,6 +1615,7 @@ static BOOLEAN translate_key(W32THREAD *t, QUEUED_MESSAGE *qm, MSG *out, HWND fi
         QUEUED_MESSAGE *again = W32Alloc(sizeof(*again));
         if (again) {
             *again = *qm;
+            again->InUse = FALSE;
             again->Input.flags |= ALTGR_KEY;
             InsertHeadList(&qm->Links, &again->Links);
         }
@@ -1791,16 +1809,40 @@ BOOLEAN InputTranslate(W32THREAD *t, QUEUED_MESSAGE *qm, MSG *out, HWND filter, 
         }
         if (!ev->x && InputForeground == w && !refused_gain_queued(t, qm)) {
             UserReference(&w->Header);
+            if (!focus_gain_queued(t))
+                MenuCancel(w);
+            if (t->Capture) {
+                WND *cap = WndLookup(t->Capture);
+                if (cap && !cap->Header.Destroyed)
+                    MsgSendEvent(cap, WM_CANCELMODE, 0, 0);
+            }
             InputSetForeground(nullptr);
             *ThreadEdit(t, Active) = nullptr;
             ImeFocusChanged();
-            MsgSendEvent(w, WM_NCACTIVATE, FALSE, 0);
+            if (!w->Header.Destroyed)
+                MsgSendEvent(w, WM_NCACTIVATE, FALSE, 0);
             if (!w->Header.Destroyed)
                 MsgSendEvent(w, WM_ACTIVATE, WA_INACTIVE, 0);
             /* the host moves its focus from one window to the next with a loss and a gain, which windows never tells the program. */
-            if (!w->Header.Destroyed && !focus_gain_queued(t))
-                WndSendActivateApp(w->Thread, FALSE, nullptr);
+            if (!focus_gain_queued(t)) {
+                if (!w->Header.Destroyed)
+                    WndSendActivateApp(w->Thread, FALSE, nullptr);
+                if (t->Focus) {
+                    WND *old_focus = WndLookup(t->Focus);
+                    *ThreadEdit(t, Focus) = nullptr;
+                    if (InputFocusOwner == t)
+                        InputFocusOwner = nullptr;
+                    InputKeysChanged();
+                    ImeFocusChanged();
+                    if (old_focus && !old_focus->Header.Destroyed)
+                        MsgSendEvent(old_focus, WM_KILLFOCUS, 0, 0);
+                }
+                WND *desktop = WndDesktop();
+                WinEventNotify(EVENT_SYSTEM_FOREGROUND, desktop ? WndHandle(desktop) : nullptr, 0, 0, 0);
+            }
             UserDereference(&w->Header);
+        } else if (!ev->x && !focus_gain_queued(t) && !refused_gain_queued(t, qm)) {
+            MenuCancel(w);
         }
         break;
     case MIME_INPUT_WINDOW_CLOSE:

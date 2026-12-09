@@ -20,8 +20,16 @@ typedef enum MimeWlKind {
     MIME_WL_TOPLEVEL,
     MIME_WL_POPUP,   /* placed on its parent, takes the pointer. */
     MIME_WL_TOOLTIP, /* placed on its parent, the pointer goes through. */
+    MIME_WL_LAYER,   /* placed on an output by wlr-layer-shell, above normal windows. */
     MIME_WL_BARE,    /* a surface with no role, for its owner to give one. */
 } MimeWlKind;
+
+enum {
+    MIME_WL_ANCHOR_TOP = 1,
+    MIME_WL_ANCHOR_BOTTOM = 2,
+    MIME_WL_ANCHOR_LEFT = 4,
+    MIME_WL_ANCHOR_RIGHT = 8,
+};
 
 typedef enum MimeWlState {
     MIME_WL_MINIMIZED,
@@ -38,6 +46,7 @@ enum {
     MIME_WL_MOD_ALT = 4,
     MIME_WL_MOD_LOGO = 8,
     MIME_WL_MOD_CAPS = 16,
+    MIME_WL_MOD_NUM = 32,
 };
 
 /* a shape of the cursor theme, in the order of MIME_CURSOR_*. */
@@ -94,6 +103,7 @@ uint32_t mime_wl_serial(void);
 /* the serial a selection is set with: a program that copies before any press has that of the keyboard's arrival. */
 uint32_t mime_wl_selection_serial(void);
 bool mime_wl_has_text_input(void);
+bool mime_wl_has_layer_shell(void);
 /* false on a desktop that has no place for a minimized window, as a tiling one. */
 bool mime_wl_can_minimize(void);
 
@@ -101,6 +111,7 @@ typedef struct MimeWlOutput {
     uint32_t id;
     struct wl_output *output;
     int x, y, width, height; /* in the compositor's coordinates. */
+    int usable_w, usable_h;  /* output size minus desktop panels. */
     double scale;
     double refresh;
     char name[32];
@@ -130,6 +141,9 @@ double mime_wl_window_scale(const MimeWlWindow *w);
 void mime_wl_window_limits(MimeWlWindow *w, int min_w, int min_h, int max_w, int max_h, bool resizable);
 void mime_wl_window_geometry(MimeWlWindow *w, int width, int height);
 void mime_wl_window_position(MimeWlWindow *w, int x, int y);
+/* places a layer surface on output (0 for compositor default) anchored to edges with margins in surface coordinates. */
+void mime_wl_window_layer(MimeWlWindow *w, uint32_t output, uint32_t anchor, int top, int right, int bottom, int left,
+                          bool overlay, bool interactive, bool noinput, bool dismiss_outside);
 void mime_wl_window_minimize(MimeWlWindow *w);
 /* forgets that the window was minimized, for one that is shown again. */
 void mime_wl_window_unminimize(MimeWlWindow *w);

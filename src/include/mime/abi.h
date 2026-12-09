@@ -52,6 +52,8 @@
 #define MIME_HC_PORT 0x5E
 /* x64: `outl %eax` of a vulkan connection is MIME_HC_VK_KICK with no reply, which kvm takes without leaving the kernel. */
 #define MIME_VK_KICK_PORT 0x5A
+/* x64: `outl %eax` of a gpu channel is MIME_HC_GPU_KICK with no reply, taken in-kernel via ioeventfd. */
+#define MIME_GPU_KICK_PORT 0x54
 #define MIME_X64_IRQ_VECTOR 0x81
 
 /*
@@ -484,8 +486,9 @@ typedef struct MimeBootInfo {
     char feature_cache[260];
     /* the root bundle of a host that keeps its roots outside /etc, exported beside the cache; empty when it has none. */
     char auth_roots[260];
-    /* the host's swap. the guest has no paging file: its commit limit is its memory, the host grants none past its floor. */
+    /* the host's swap at boot, and the host's physical RAM reported to programs while ram_size spans swap backing. */
     uint64_t swap_size;
+    uint64_t phys_ram_size;
     /* the host's time zone: its IANA id, and the key of the Windows zone it is under Time Zones, empty when unknown. */
     char timezone_name[64];
     char timezone_key[64];
@@ -687,6 +690,7 @@ typedef struct MimeSharedPage {
      */
     volatile uint64_t memory_grantable;
     volatile uint64_t memory_credit;
+    volatile uint64_t memory_swap_limit; /* host swap counted toward commit limit, updated as page files grow. */
     /* the processes a run started and their descendants, kept by the guest so the host knows whether a restart ends a program. */
     volatile uint32_t user_processes;
 } MimeSharedPage;
@@ -976,6 +980,12 @@ typedef struct MimeNetRecvInfo {
 } MimeNetRecvInfo;
 
 #define MIME_NET_RESOLVED 0x80000000u
+/* optional stream-recv fast path: host checks FIONREAD and arms epoll so WSAEventSelect skips a follow-up poll. */
+#define MIME_NET_RECV_REARM (1u << 30)
+#define MIME_NET_RECV_MORE (1ull << 63)
+#define MIME_NET_RECV_REARMED (1ull << 62)
+/* MIME_HC_NET_POLL arm value: arm watches only for entries whose requested events are not ready yet. */
+#define MIME_NET_POLL_ARM_IF_IDLE 2u
 
 enum {
     MIME_NET_IF_UP = 1u << 0,
@@ -1497,8 +1507,9 @@ enum {
     MIME_WIN_MINIMIZABLE = 1u << 10,
     MIME_WIN_MAXIMIZABLE = 1u << 11,
     MIME_WIN_ACTIVE = 1u << 12, /* the frame is drawn active. */
-    MIME_WIN_NOINPUT = 1u << 13, /* takes no mouse input: a transparent window, such as a tooltip. */
-    MIME_WIN_BARE = 1u << 14, /* no caption and no sizing frame: only its program places it. */
+    MIME_WIN_NOINPUT = 1u << 13,    /* takes no mouse input: a transparent window, such as a tooltip. */
+    MIME_WIN_BARE = 1u << 14,       /* no caption and no sizing frame: only its program places it. */
+    MIME_WIN_NOACTIVATE = 1u << 15, /* WS_EX_NOACTIVATE: never takes keyboard focus. */
 };
 
 typedef struct MimeWinConfig {
@@ -1721,6 +1732,7 @@ enum {
     MIME_MOD_ALT = 1u << 2,
     MIME_MOD_WIN = 1u << 3,
     MIME_MOD_CAPS = 1u << 4,
+    MIME_MOD_NUM = 1u << 5,
 };
 
 typedef struct MimeInputEvent {

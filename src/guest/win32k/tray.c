@@ -355,7 +355,7 @@ static void corner(int32_t *x, int32_t *y)
     MIME_MONITOR_INFO m;
     if (MonitorGet(0, &m)) {
         *x = m.Work.right - 16;
-        *y = m.Work.bottom - 16;
+        *y = m.Work.bottom - 1;
     } else {
         *x = *y = 0;
     }
@@ -367,20 +367,30 @@ void TrayHostEvent(const MimeInputEvent *ev)
     if (!t)
         return;
     int32_t x, y;
-    corner(&x, &y);
+    if (ev->x || ev->y) {
+        POINT pt = InputClampCursor((POINT){ev->x, ev->y});
+        x = pt.x;
+        y = pt.y;
+    } else {
+        corner(&x, &y);
+    }
     switch (ev->flags) {
     case MIME_TRAY_EVENT_ACTIVATE:
+        InputCursorPos = InputClampCursor((POINT){x, y});
         click(t, NIN_SELECT, 0, WM_LBUTTONDOWN, WM_LBUTTONUP, x, y);
         break;
     case MIME_TRAY_EVENT_CONTEXT:
+        InputCursorPos = InputClampCursor((POINT){x, y});
         click(t, 0, WM_CONTEXTMENU, WM_RBUTTONDOWN, WM_RBUTTONUP, x, y);
         break;
     case MIME_TRAY_EVENT_SECONDARY:
+        InputCursorPos = InputClampCursor((POINT){x, y});
         callback(t, WM_MBUTTONDOWN, x, y);
         callback(t, WM_MBUTTONUP, x, y);
         break;
     case MIME_TRAY_EVENT_MENU_REQUEST:
         /* send a right-click request and forward the resulting popup menu to the host. */
+        InputCursorPos = InputClampCursor((POINT){x, y});
         g_menu.State = 1;
         g_menu.HostId = t->HostId;
         g_menu.Process = t->Owner;
