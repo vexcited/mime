@@ -808,7 +808,8 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const 
         } sg = {};
         if (q.Size != sizeof(sg) || !NT_SUCCESS(MimeCopyFromUser(&sg.PhysicalAdapterIndex, q.Data, sizeof(UINT))))
             return STATUS_INVALID_PARAMETER;
-        ULONG64 shared = HalBootInfo->ram_size / 2;
+        ULONG64 phys_ram = HalBootInfo->phys_ram_size ? HalBootInfo->phys_ram_size : HalBootInfo->ram_size;
+        ULONG64 shared = phys_ram / 2;
         sg.LegacyDedicatedVideo = a.Dedicated;
         sg.LegacySharedSystem = shared;
         sg.LocalMemory = a.Dedicated ? a.Dedicated : shared;
@@ -858,7 +859,8 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const 
     case KMTQAITYPE_UMD_DRIVER_VERSION:
         return answer(q.Data, q.Size, &a.UmdVersion, sizeof(a.UmdVersion));
     case KMTQAITYPE_GETSEGMENTSIZE: {
-        ULONG64 sizes[3] = {a.Dedicated, 0, HalBootInfo->ram_size / 2};
+        ULONG64 phys_ram = HalBootInfo->phys_ram_size ? HalBootInfo->phys_ram_size : HalBootInfo->ram_size;
+        ULONG64 sizes[3] = {a.Dedicated, 0, phys_ram / 2};
         return answer(q.Data, q.Size, sizes, sizeof(sizes));
     }
     case KMTQAITYPE_DRIVERVERSION:
@@ -938,21 +940,22 @@ typedef struct KMT_SHAPE {
 static void shape_of(const KMT_ADAPTER *a, KMT_SHAPE *s)
 {
     memset(s, 0, sizeof(*s));
+    ULONG64 phys_ram = HalBootInfo->phys_ram_size ? HalBootInfo->phys_ram_size : HalBootInfo->ram_size;
     s->Sources = 1;
     s->Segments = 2;
     if (a->Vendor == 0x1414) {
         ULONG nodes = HalBootInfo->cpu_count + 1;
         s->Nodes = nodes < 3 ? 3 : nodes > 62 ? 62 : nodes;
         s->Groups = 1;
-        s->Group[0] = HalBootInfo->ram_size / 2;
-        s->Segment[0] = (KMT_SEGMENT){HalBootInfo->ram_size, TRUE, 0, 0x101};
+        s->Group[0] = phys_ram / 2;
+        s->Segment[0] = (KMT_SEGMENT){phys_ram, TRUE, 0, 0x101};
         s->Segment[1] = (KMT_SEGMENT){~0ull, TRUE, 3, 0x109};
         return;
     }
     s->Nodes = 1;
     s->Groups = 2;
     s->Group[0] = a->Dedicated;
-    s->Group[1] = HalBootInfo->ram_size / 2;
+    s->Group[1] = phys_ram / 2;
     s->Driver = TRUE;
     s->VSync = (a->Type & ADAPTER_DISPLAY) != 0;
     s->Segment[0] = (KMT_SEGMENT){a->Dedicated, FALSE, 0, 1 << 2};

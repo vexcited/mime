@@ -2849,7 +2849,8 @@ NTSTATUS NTAPI NtGdiDdDDIQueryVideoMemoryInfo(PVOID user)
     ULONG64 ded = 0;
     if (!KmtLookupAdapter(req.hAdapter, &luid, &type, &ded))
         return STATUS_INVALID_PARAMETER;
-    ULONG64 sys = HalBootInfo->ram_size / 2;
+    ULONG64 phys_ram = HalBootInfo->phys_ram_size ? HalBootInfo->phys_ram_size : HalBootInfo->ram_size;
+    ULONG64 sys = phys_ram / 2;
     ULONG64 budget = (req.MemorySegmentGroup == 0 && ded) ? ded : sys;
     req.Budget = budget;
     req.CurrentUsage = 0;

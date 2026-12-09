@@ -134,6 +134,8 @@ enum {
     MVK_OP_SHARE_EXPORT_SEMAPHORE,  /* a timeline semaphore, kept for other processes. */
     MVK_OP_SHARE_IMPORT_SEMAPHORE,  /* shared semaphore payload imported into this device. */
     MVK_OP_HDR_METADATA,            /* the mastering display a swapchain's frames were made for. */
+    MVK_OP_D12_CREATE_GRAPHICS_PIPELINE, /* host-side DXIL->SPIR-V + GPL graphics pipeline creation. */
+    MVK_OP_D12_CREATE_COMPUTE_PIPELINE,  /* host-side DXIL->SPIR-V compute pipeline creation. */
     MVK_OP_HAND_END,
 };
 
@@ -179,7 +181,7 @@ typedef struct MvkDecoder {
 #define MVK_NOINLINE
 #endif
 
-static inline MVK_NOINLINE void mvk_align(MvkEncoder *e, size_t a)
+static inline MVK_NOINLINE void mvk_align_slow(MvkEncoder *e, size_t a)
 {
     size_t pad = (size_t)(-(uintptr_t)(e->p - e->start)) & (a - 1);
     if ((size_t)(e->end - e->p) < pad && e->grow)
@@ -194,9 +196,16 @@ static inline MVK_NOINLINE void mvk_align(MvkEncoder *e, size_t a)
     e->p += pad;
 }
 
-static inline MVK_NOINLINE void *mvk_reserve(MvkEncoder *e, size_t n, size_t a)
+static inline void mvk_align(MvkEncoder *e, size_t a)
 {
-    mvk_align(e, a);
+    if (__builtin_expect(((uintptr_t)(e->p - e->start) & (a - 1)) == 0, 1))
+        return;
+    mvk_align_slow(e, a);
+}
+
+static inline MVK_NOINLINE void *mvk_reserve_slow(MvkEncoder *e, size_t n, size_t a)
+{
+    mvk_align_slow(e, a);
     if ((size_t)(e->end - e->p) < n && e->grow)
         e->grow(e, n);
     if ((size_t)(e->end - e->p) < n) {
@@ -208,30 +217,65 @@ static inline MVK_NOINLINE void *mvk_reserve(MvkEncoder *e, size_t n, size_t a)
     return at;
 }
 
-static inline MVK_NOINLINE void mvk_put_u8(MvkEncoder *e, uint8_t v)
+static inline void *mvk_reserve(MvkEncoder *e, size_t n, size_t a)
 {
-    uint8_t *at = mvk_reserve(e, 1, 1);
+    if (__builtin_expect((((uintptr_t)(e->p - e->start) & (a - 1)) == 0) && (size_t)(e->end - e->p) >= n, 1)) {
+        void *at = e->p;
+        e->p += n;
+        return at;
+    }
+    return mvk_reserve_slow(e, n, a);
+}
+
+static inline void mvk_put_u8(MvkEncoder *e, uint8_t v)
+{
+    if (__builtin_expect(e->p < e->end, 1)) {
+        *e->p++ = v;
+        return;
+    }
+    uint8_t *at = mvk_reserve_slow(e, 1, 1);
     if (at)
         *at = v;
 }
 
-static inline MVK_NOINLINE void mvk_put_u16(MvkEncoder *e, uint16_t v)
+static inline void mvk_put_u16(MvkEncoder *e, uint16_t v)
 {
-    void *at = mvk_reserve(e, 2, 2);
+    if (__builtin_expect((((uintptr_t)(e->p - e->start) & 1u) == 0) && (size_t)(e->end - e->p) >= 2u, 1)) {
+        MVK_COPY(e->p, &v, 2);
+        e->p += 2;
+        return;
+    }
+    void *at = mvk_reserve_slow(e, 2, 2);
     if (at)
         MVK_COPY(at, &v, 2);
 }
 
-static inline MVK_NOINLINE void mvk_put_u32(MvkEncoder *e, uint32_t v)
+static inline void mvk_put_u32(MvkEncoder *e, uint32_t v)
 {
-    void *at = mvk_reserve(e, 4, 4);
+    if (__builtin_expect((((uintptr_t)(e->p - e->start) & 3u) == 0) && (size_t)(e->end - e->p) >= 4u, 1)) {
+        MVK_COPY(e->p, &v, 4);
+        e->p += 4;
+        return;
+    }
+    void *at = mvk_reserve_slow(e, 4, 4);
     if (at)
         MVK_COPY(at, &v, 4);
 }
 
-static inline MVK_NOINLINE void mvk_put_u64(MvkEncoder *e, uint64_t v)
+static inline void mvk_put_u64(MvkEncoder *e, uint64_t v)
 {
-    void *at = mvk_reserve(e, 8, 8);
+    size_t off = (size_t)(e->p - e->start) & 7u;
+    if (__builtin_expect((off == 0 || off == 4u) && (size_t)(e->end - e->p) >= 12u, 1)) {
+        if (off) {
+            uint32_t z = 0;
+            MVK_COPY(e->p, &z, 4);
+            e->p += 4;
+        }
+        MVK_COPY(e->p, &v, 8);
+        e->p += 8;
+        return;
+    }
+    void *at = mvk_reserve_slow(e, 8, 8);
     if (at)
         MVK_COPY(at, &v, 8);
 }
@@ -296,7 +340,7 @@ static inline double mvk_bits_f64(uint64_t v)
     return f;
 }
 
-static inline MVK_NOINLINE const void *mvk_take(MvkDecoder *d, size_t n, size_t a)
+static inline MVK_NOINLINE const void *mvk_take_slow(MvkDecoder *d, size_t n, size_t a)
 {
     size_t pad = (size_t)(-(uintptr_t)(d->p - d->start)) & (a - 1);
     if ((size_t)(d->end - d->p) < pad + n) {
@@ -310,34 +354,64 @@ static inline MVK_NOINLINE const void *mvk_take(MvkDecoder *d, size_t n, size_t 
     return at;
 }
 
-static inline MVK_NOINLINE uint8_t mvk_get_u8(MvkDecoder *d)
+static inline const void *mvk_take(MvkDecoder *d, size_t n, size_t a)
 {
-    const uint8_t *at = mvk_take(d, 1, 1);
+    if (__builtin_expect((((uintptr_t)(d->p - d->start) & (a - 1)) == 0) && (size_t)(d->end - d->p) >= n, 1)) {
+        const void *at = d->p;
+        d->p += n;
+        return at;
+    }
+    return mvk_take_slow(d, n, a);
+}
+
+static inline uint8_t mvk_get_u8(MvkDecoder *d)
+{
+    if (__builtin_expect(d->p < d->end, 1))
+        return *d->p++;
+    const uint8_t *at = mvk_take_slow(d, 1, 1);
     return at ? *at : 0;
 }
 
-static inline MVK_NOINLINE uint16_t mvk_get_u16(MvkDecoder *d)
+static inline uint16_t mvk_get_u16(MvkDecoder *d)
 {
     uint16_t v = 0;
-    const void *at = mvk_take(d, 2, 2);
+    if (__builtin_expect((((uintptr_t)(d->p - d->start) & 1u) == 0) && (size_t)(d->end - d->p) >= 2u, 1)) {
+        MVK_COPY(&v, d->p, 2);
+        d->p += 2;
+        return v;
+    }
+    const void *at = mvk_take_slow(d, 2, 2);
     if (at)
         MVK_COPY(&v, at, 2);
     return v;
 }
 
-static inline MVK_NOINLINE uint32_t mvk_get_u32(MvkDecoder *d)
+static inline uint32_t mvk_get_u32(MvkDecoder *d)
 {
     uint32_t v = 0;
-    const void *at = mvk_take(d, 4, 4);
+    if (__builtin_expect((((uintptr_t)(d->p - d->start) & 3u) == 0) && (size_t)(d->end - d->p) >= 4u, 1)) {
+        MVK_COPY(&v, d->p, 4);
+        d->p += 4;
+        return v;
+    }
+    const void *at = mvk_take_slow(d, 4, 4);
     if (at)
         MVK_COPY(&v, at, 4);
     return v;
 }
 
-static inline MVK_NOINLINE uint64_t mvk_get_u64(MvkDecoder *d)
+static inline uint64_t mvk_get_u64(MvkDecoder *d)
 {
     uint64_t v = 0;
-    const void *at = mvk_take(d, 8, 8);
+    size_t off = (size_t)(d->p - d->start) & 7u;
+    if (__builtin_expect((off == 0 || off == 4u) && (size_t)(d->end - d->p) >= 12u, 1)) {
+        if (off)
+            d->p += 4;
+        MVK_COPY(&v, d->p, 8);
+        d->p += 8;
+        return v;
+    }
+    const void *at = mvk_take_slow(d, 8, 8);
     if (at)
         MVK_COPY(&v, at, 8);
     return v;

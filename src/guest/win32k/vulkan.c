@@ -63,6 +63,15 @@ static W32VK *process_vk(void)
     return p ? p->Vk : nullptr;
 }
 
+static NTSTATUS copy_user_ptr(PVOID *dst, PVOID value)
+{
+    if (PsGetProcessWow64Process(PsGetCurrentProcess())) {
+        ULONG v32 = (ULONG)(ULONG_PTR)value;
+        return MimeCopyToUser(dst, &v32, sizeof(v32));
+    }
+    return MimeCopyToUser(dst, &value, sizeof(value));
+}
+
 NTSTATUS NTAPI NtGdiMimeVkOpen(PVOID *base)
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -111,7 +120,7 @@ NTSTATUS NTAPI NtGdiMimeVkOpen(PVOID *base)
     UserLeave();
     if (!NT_SUCCESS(status))
         return status;
-    return MimeCopyToUser(base, &user, sizeof(user));
+    return copy_user_ptr(base, user);
 }
 
 /* shared process memory for mapped buffers or command streams. */
@@ -142,7 +151,7 @@ NTSTATUS NTAPI NtGdiMimeVkAlloc(SIZE_T size, PVOID *base, PULONG64 pa)
     UserLeave();
     if (!NT_SUCCESS(status))
         return status;
-    if (!NT_SUCCESS(MimeCopyToUser(base, &user, sizeof(user))) || !NT_SUCCESS(MimeCopyToUser(pa, &phys, sizeof(phys))))
+    if (!NT_SUCCESS(copy_user_ptr(base, user)) || !NT_SUCCESS(MimeCopyToUser(pa, &phys, sizeof(phys))))
         return STATUS_ACCESS_VIOLATION;
     return STATUS_SUCCESS;
 }
