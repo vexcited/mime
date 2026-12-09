@@ -217,6 +217,25 @@ static NTSTATUS file_handle(PFILE_OBJECT file, HANDLE *handle)
     return ObOpenObjectByPointer(file, OBJ_KERNEL_HANDLE, nullptr, 0, IoFileObjectType, KernelMode, handle);
 }
 
+NTSTATUS NTAPI FltCreateFile(PVOID filter, PVOID instance, PHANDLE file_handle, ACCESS_MASK desired_access,
+                             POBJECT_ATTRIBUTES object_attributes, PIO_STATUS_BLOCK io_status_block,
+                             PLARGE_INTEGER allocation_size, ULONG file_attributes, ULONG share_access,
+                             ULONG create_disposition, ULONG create_options, PVOID ea_buffer, ULONG ea_length,
+                             ULONG flags)
+{
+    if (!file_handle || !object_attributes || !io_status_block)
+        return STATUS_INVALID_PARAMETER;
+    OBJECT_ATTRIBUTES oa = *object_attributes;
+    oa.Attributes |= OBJ_KERNEL_HANDLE;
+    return ZwCreateFile(file_handle, desired_access, &oa, io_status_block, allocation_size, file_attributes,
+                        share_access, create_disposition, create_options, ea_buffer, ea_length);
+}
+
+NTSTATUS NTAPI FltClose(HANDLE file_handle)
+{
+    return ZwClose(file_handle);
+}
+
 NTSTATUS NTAPI FltQueryInformationFile(PVOID instance, PFILE_OBJECT file, PVOID info, ULONG length,
                                        FILE_INFORMATION_CLASS klass, PULONG returned)
 {

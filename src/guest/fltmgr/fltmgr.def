@@ -2,6 +2,8 @@ LIBRARY fltmgr.sys
 EXPORTS
     DllInitialize PRIVATE
     DllUnload PRIVATE
+    FltClose
+    FltCreateFile
     FltGetFileNameInformation
     FltGetFileNameInformationUnsafe
     FltGetRequestorProcess

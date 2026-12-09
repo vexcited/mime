@@ -1,0 +1,8 @@
+LIBRARY netio.sys
+EXPORTS
+    DllInitialize PRIVATE
+    DllUnload PRIVATE
+    WskCaptureProviderNPI
+    WskDeregister
+    WskRegister
+    WskReleaseProviderNPI

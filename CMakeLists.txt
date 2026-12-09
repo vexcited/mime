@@ -617,6 +617,22 @@ mime_link(${MIME_SYSTEM32}/drivers/cng.sys ${MIME_GUEST_ARCH} OBJECTS kernel-cng
     DEPENDS ${CMAKE_SOURCE_DIR}/src/guest/cng/cng.def ${MIME_NTOSKRNL_LIB} IMPLIB ${MIME_LIB}/cng.lib
     ROM ${MIME_ROM}/windrivers/cng.sys GROUPS guest)
 
+mime_glob(wdfldr_sources src/guest/wdfldr/*.c)
+mime_objects(kernel-wdfldr kernel SOURCES ${wdfldr_sources} INCLUDES src/guest/wdfldr src/guest/rtl)
+mime_link(${MIME_SYSTEM32}/drivers/WdfLdr.sys ${MIME_GUEST_ARCH} OBJECTS kernel-wdfldr LIBS ${MIME_NTOSKRNL_LIB}
+    FLAGS /subsystem:native,10.0 /driver /entry:DriverEntry /def:${CMAKE_SOURCE_DIR}/src/guest/wdfldr/wdfldr.def
+        /map:${CMAKE_BINARY_DIR}/guest/wdfldr.map
+    DEPENDS ${CMAKE_SOURCE_DIR}/src/guest/wdfldr/wdfldr.def ${MIME_NTOSKRNL_LIB} IMPLIB ${MIME_LIB}/wdfldr.lib
+    ROM ${MIME_ROM}/windrivers/WdfLdr.sys GROUPS guest)
+
+mime_glob(netio_sources src/guest/netio/*.c)
+mime_objects(kernel-netio kernel SOURCES ${netio_sources} INCLUDES src/guest/netio src/guest/rtl)
+mime_link(${MIME_SYSTEM32}/drivers/netio.sys ${MIME_GUEST_ARCH} OBJECTS kernel-netio LIBS ${MIME_NTOSKRNL_LIB}
+    FLAGS /subsystem:native,10.0 /driver /entry:DriverEntry /def:${CMAKE_SOURCE_DIR}/src/guest/netio/netio.def
+        /map:${CMAKE_BINARY_DIR}/guest/netio.map
+    DEPENDS ${CMAKE_SOURCE_DIR}/src/guest/netio/netio.def ${MIME_NTOSKRNL_LIB} IMPLIB ${MIME_LIB}/netio.lib
+    ROM ${MIME_ROM}/windrivers/netio.sys GROUPS guest)
+
 # ===================================== user =====================================
 
 if(MIME_GUEST_ARCH STREQUAL "arm64")

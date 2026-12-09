@@ -1,0 +1,8 @@
+LIBRARY wdfldr.sys
+EXPORTS
+    DllInitialize PRIVATE
+    DllUnload PRIVATE
+    WdfVersionBind
+    WdfVersionBindClass
+    WdfVersionUnbind
+    WdfVersionUnbindClass
