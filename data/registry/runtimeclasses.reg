@@ -683,3 +683,16 @@
 "DllPath"=expand:"%SystemRoot%\\SysWOW64\\certenroll.dll"
 "Threading"=dword:00000000
 "TrustLevel"=dword:00000000
+
+; Windows.Globalization.dll
+[HKLM\SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId\Windows.System.UserProfile.GlobalizationPreferences]
+"ActivationType"=dword:00000000
+"DllPath"=expand:"%SystemRoot%\\system32\\Windows.Globalization.dll"
+"Threading"=dword:00000000
+"TrustLevel"=dword:00000000
+
+[HKLM\SOFTWARE\WOW6432Node\Microsoft\WindowsRuntime\ActivatableClassId\Windows.System.UserProfile.GlobalizationPreferences]
+"ActivationType"=dword:00000000
+"DllPath"=expand:"%SystemRoot%\\SysWOW64\\Windows.Globalization.dll"
+"Threading"=dword:00000000
+"TrustLevel"=dword:00000000
