@@ -1105,9 +1105,14 @@ static DWORD driver_request(SERVICE *s, BOOL unload)
     SvcCopyName(key + at, s->Name, SVC_NAME_MAX);
     UNICODE_STRING name;
     RtlInitUnicodeString(&name, key);
+    s->StartPending++;
+    LeaveCriticalSection(&g_lock);
     PVOID acquired = AccessAcquirePrivilege(L"SeLoadDriverPrivilege");
     NTSTATUS status = unload ? NtUnloadDriver(&name) : NtLoadDriver(&name);
     AccessReleasePrivilege(acquired);
+    EnterCriticalSection(&g_lock);
+    if (s->StartPending)
+        s->StartPending--;
     switch (status) {
     case STATUS_SUCCESS:
         return ERROR_SUCCESS;

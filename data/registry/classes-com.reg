@@ -696,3 +696,25 @@
 @="combase.dll"
 [HKCR\CLSID\{0000031A-0000-0000-C000-000000000046}\ProgID]
 @="clsid"
+
+; the active setup install engine and download site manager of inseng.dll.
+[HKCR\CLSID\{6E449686-C509-11CF-AAFA-00AA00B6015C}]
+@="Microsoft Active Setup Engine"
+[HKCR\CLSID\{6E449686-C509-11CF-AAFA-00AA00B6015C}\InprocServer32]
+@="C:\\Windows\\System32\\inseng.dll"
+"ThreadingModel"="Apartment"
+[HKCR\Wow6432Node\CLSID\{6E449686-C509-11CF-AAFA-00AA00B6015C}]
+@="Microsoft Active Setup Engine"
+[HKCR\Wow6432Node\CLSID\{6E449686-C509-11CF-AAFA-00AA00B6015C}\InprocServer32]
+@="C:\\Windows\\SysWOW64\\inseng.dll"
+"ThreadingModel"="Apartment"
+[HKCR\CLSID\{BFC880F1-7484-11D0-8309-00AA00B6015C}]
+@="Download Site Manager"
+[HKCR\CLSID\{BFC880F1-7484-11D0-8309-00AA00B6015C}\InprocServer32]
+@="C:\\Windows\\System32\\inseng.dll"
+"ThreadingModel"="Apartment"
+[HKCR\Wow6432Node\CLSID\{BFC880F1-7484-11D0-8309-00AA00B6015C}]
+@="Download Site Manager"
+[HKCR\Wow6432Node\CLSID\{BFC880F1-7484-11D0-8309-00AA00B6015C}\InprocServer32]
+@="C:\\Windows\\SysWOW64\\inseng.dll"
+"ThreadingModel"="Apartment"

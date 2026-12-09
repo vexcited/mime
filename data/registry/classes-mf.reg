@@ -196,6 +196,21 @@
 @=expand:"%SystemRoot%\\System32\\mfmp4srcsnk.dll"
 "ThreadingModel"="Both"
 
+[HKCR\CLSID\{B22C3339-87F3-4059-A0C5-037AA9707EAF}\InProcServer32]
+@=expand:"%SystemRoot%\\System32\\MFMediaEngine.dll"
+"ThreadingModel"="Both"
+
+[HKCR\CLSID\{B3FB2931-D1BC-44C8-96A7-A5401DFBD4E3}\InProcServer32]
+@=expand:"%SystemRoot%\\System32\\MFMediaEngine.dll"
+"ThreadingModel"="Both"
+
+[HKCR\CLSID\{B44392DA-499B-446b-A4CB-005FEAD0E6D5}]
+@="MF Media Engine Class Factory"
+
+[HKCR\CLSID\{B44392DA-499B-446b-A4CB-005FEAD0E6D5}\InProcServer32]
+@=expand:"%SystemRoot%\\System32\\MFMediaEngine.dll"
+"ThreadingModel"="Both"
+
 [HKCR\CLSID\{BBA922ED-0AB7-40A7-9E69-495984866A23}\InprocServer32]
 @=expand:"%SystemRoot%\\System32\\MSAudDecMFT.dll"
 "ThreadingModel"="Both"
@@ -219,6 +234,13 @@
 
 [HKCR\CLSID\{d23e6477-b104-4707-81cb-e1ca19a07016}\InProcServer32]
 @=expand:"%SystemRoot%\\System32\\mf.dll"
+"ThreadingModel"="Both"
+
+[HKCR\CLSID\{DA17539A-3DC3-42C1-A749-A183B51F085E}]
+@="PlayTo Source Class Factory"
+
+[HKCR\CLSID\{DA17539A-3DC3-42C1-A749-A183B51F085E}\InProcServer32]
+@=expand:"%SystemRoot%\\System32\\MFMediaEngine.dll"
 "ThreadingModel"="Both"
 
 [HKCR\CLSID\{E474E05A-AB65-4f6a-827C-218B1BAAF31F}]
@@ -256,6 +278,13 @@
 
 [HKCR\CLSID\{f81b1b56-7613-4ee4-bc05-1fab5de5c07e}\InProcServer32]
 @=expand:"%SystemRoot%\\System32\\mfmp4srcsnk.dll"
+"ThreadingModel"="Both"
+
+[HKCR\CLSID\{F8E307FB-6D45-4AD3-9993-66CD5A529659}]
+@="MF Media Sharing Engine Class Factory"
+
+[HKCR\CLSID\{F8E307FB-6D45-4AD3-9993-66CD5A529659}\InProcServer32]
+@=expand:"%SystemRoot%\\System32\\MFMediaEngine.dll"
 "ThreadingModel"="Both"
 
 [HKCR\CLSID\{FA10746C-9B63-4b6c-BC49-FC300EA5F256}]
