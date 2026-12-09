@@ -424,7 +424,7 @@ D12Queue *D12QueueFrom(ID3D12CommandQueue *iface) { return iface ? queue_impl(if
  * timeline. returns the timeline serial the submission signals.
  */
 static UINT64 submit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count, const VkSemaphoreSubmitInfo *waits,
-                     UINT wait_count, const VkSemaphoreSubmitInfo *signals, UINT signal_count)
+                     UINT wait_count, const VkSemaphoreSubmitInfo *signals, UINT signal_count, BOOL need_serial)
 {
     D12Device *device = queue->child.device;
     UINT64 init_serial;
@@ -435,18 +435,21 @@ static UINT64 submit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count
                                          init_serial, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     UINT n = 0, w = 0, s = 0;
     /* the submit lock keeps the queue's next serial until it is taken below. */
-    VkCommandBuffer upload = D12DescriptorsUpload(queue, queue->next_serial);
-    if (upload)
+    VkCommandBuffer upload = count ? D12DescriptorsUpload(queue, queue->next_serial) : VK_NULL_HANDLE;
+    if (upload) {
         cmds[n++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, upload};
+        need_serial = TRUE;
+    }
     for (UINT i = 0; i < count && n < RTL_NUMBER_OF(cmds); i++)
         cmds[n++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, buffers[i]};
-    /* another queue's submission ran the device's commands, so wait for them. */
-    if (!init && init_serial) {
+    /* another queue's submission ran the device's commands, so wait once per new init_serial. */
+    if (!init && init_serial > queue->seen_init_serial) {
         wait_infos[w] = (VkSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
         wait_infos[w].semaphore = device->init_timeline;
         wait_infos[w].value = init_serial;
         wait_infos[w++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     }
+    queue->seen_init_serial = init_serial;
     for (UINT i = 0; i < wait_count && w < RTL_NUMBER_OF(wait_infos); i++)
         wait_infos[w++] = waits[i];
     for (UINT i = 0; i < signal_count && s < RTL_NUMBER_OF(signal_infos) - 1; i++)
@@ -459,11 +462,17 @@ static UINT64 submit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count
         wait_infos[w++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         queue->bind_serial = 0;
     }
-    UINT64 serial = queue->next_serial++;
-    signal_infos[s] = (VkSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    signal_infos[s].semaphore = queue->timeline;
-    signal_infos[s].value = serial;
-    signal_infos[s++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    UINT64 serial = 0;
+    if (need_serial) {
+        serial = queue->next_serial++;
+        signal_infos[s] = (VkSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        signal_infos[s].semaphore = queue->timeline;
+        signal_infos[s].value = serial;
+        signal_infos[s++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        queue->unsignaled_work = FALSE;
+    } else if (n) {
+        queue->unsignaled_work = TRUE;
+    }
     /* the init batch's closing barrier orders its commands before the next batch's, which comes later on the queue. */
     VkSubmitInfo2 batches[2] = {{VK_STRUCTURE_TYPE_SUBMIT_INFO_2}, {VK_STRUCTURE_TYPE_SUBMIT_INFO_2}};
     UINT b = 0;
@@ -515,21 +524,43 @@ static BOOL reachable(D12Fence *fence, UINT64 value)
     return value <= fence->queued || (fence->flags & D3D12_FENCE_FLAG_SHARED);
 }
 
+static void flush_pending(D12Queue *queue, const VkSemaphoreSubmitInfo *signals, UINT signal_count)
+{
+    if (!queue->pending_wait_count && !queue->pending_cmd_count && !signal_count)
+        return;
+    submit(queue, queue->pending_cmds, queue->pending_cmd_count, queue->pending_waits, queue->pending_wait_count,
+           signals, signal_count, FALSE);
+    queue->pending_wait_count = 0;
+    queue->pending_cmd_count = 0;
+}
+
 static void run_execute(D12Queue *queue, const VkCommandBuffer *buffers, UINT count)
 {
-    for (UINT at = 0; at < count; at += 64)
-        submit(queue, buffers + at, D12_MIN(count - at, 64u), nullptr, 0, nullptr, 0);
+    UINT at = 0;
+    while (at < count) {
+        UINT space = (UINT)RTL_NUMBER_OF(queue->pending_cmds) - queue->pending_cmd_count;
+        if (!space) {
+            flush_pending(queue, nullptr, 0);
+            space = (UINT)RTL_NUMBER_OF(queue->pending_cmds);
+        }
+        UINT take = D12_MIN(count - at, space);
+        memcpy(queue->pending_cmds + queue->pending_cmd_count, buffers + at, take * sizeof(*buffers));
+        queue->pending_cmd_count += take;
+        at += take;
+    }
 }
 
 /* Vulkan timelines only go up: a value at or below one already signalled is not signalled again. */
 static void run_signal(D12Queue *queue, D12Fence *fence, UINT64 value)
 {
-    if (value <= fence->queued)
+    if (value <= fence->queued) {
+        flush_pending(queue, nullptr, 0);
         return;
+    }
     fence->queued = value;
     VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, fence->semaphore, value,
                                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    submit(queue, nullptr, 0, nullptr, 0, &signal, 1);
+    flush_pending(queue, &signal, 1);
 }
 
 static void run_op(D12Queue *queue, UINT kind, D12Fence *fence, UINT64 value, const VkCommandBuffer *buffers,
@@ -540,9 +571,11 @@ static void run_op(D12Queue *queue, UINT kind, D12Fence *fence, UINT64 value, co
     } else if (kind == OP_SIGNAL) {
         run_signal(queue, fence, value);
     } else {
-        VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, fence->semaphore, value,
-                                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-        submit(queue, nullptr, 0, &wait, 1, nullptr, 0);
+        if (queue->pending_cmd_count || queue->pending_wait_count >= RTL_NUMBER_OF(queue->pending_waits))
+            flush_pending(queue, nullptr, 0);
+        queue->pending_waits[queue->pending_wait_count++] = (VkSemaphoreSubmitInfo){
+            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, fence->semaphore, value,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     }
 }
 
@@ -643,6 +676,7 @@ static void settle(D12Queue *queue)
     }
     if (queue->held)
         done = run_held(queue, done);
+    flush_pending(queue, nullptr, 0);
     ReleaseSRWLockExclusive(&device->submit_lock);
     free_ops(done);
 }
@@ -656,7 +690,8 @@ UINT64 D12QueueSubmit(D12Queue *queue, const VkCommandBuffer *buffers, UINT coun
     settle(queue);
     AcquireSRWLockExclusive(&device->submit_lock);
     D12QueueOp *done = queue->held ? run_held(queue, nullptr) : nullptr;
-    UINT64 serial = submit(queue, buffers, count, waits, wait_count, signals, signal_count);
+    flush_pending(queue, nullptr, 0);
+    UINT64 serial = submit(queue, buffers, count, waits, wait_count, signals, signal_count, TRUE);
     ReleaseSRWLockExclusive(&device->submit_lock);
     free_ops(done);
     return serial;
@@ -666,7 +701,10 @@ void D12QueueWaitIdle(D12Queue *queue)
 {
     D12Device *device = queue->child.device;
     settle(queue);
-    UINT64 serial = queue->next_serial - 1;
+    AcquireSRWLockExclusive(&device->submit_lock);
+    UINT64 serial = queue->unsignaled_work ? submit(queue, nullptr, 0, nullptr, 0, nullptr, 0, TRUE)
+                                           : queue->next_serial - 1;
+    ReleaseSRWLockExclusive(&device->submit_lock);
     if (!serial)
         return;
     VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
@@ -769,6 +807,7 @@ static void STDMETHODCALLTYPE queue_copy_tile_mappings(ID3D12CommandQueue *iface
 }
 
 VkCommandBuffer D12CommandListBuffer(ID3D12CommandList *list);
+BOOL D12CommandListNeedsBoundary(ID3D12CommandList *list);
 
 static void STDMETHODCALLTYPE queue_execute_command_lists(ID3D12CommandQueue *iface, UINT count,
                                                           ID3D12CommandList *const *lists)
@@ -780,13 +819,22 @@ static void STDMETHODCALLTYPE queue_execute_command_lists(ID3D12CommandQueue *if
     if (!buffers)
         return;
     UINT n = 0;
-    buffers[n++] = queue->child.device->boundary_cmd;
+    BOOL need_before = __atomic_exchange_n(&queue->need_boundary, FALSE, __ATOMIC_ACQ_REL);
+    if (need_before)
+        buffers[n++] = queue->child.device->boundary_cmd;
+    BOOL next_need = FALSE;
     for (UINT i = 0; i < count; i++) {
         VkCommandBuffer cmd = lists[i] ? D12CommandListBuffer(lists[i]) : VK_NULL_HANDLE;
-        if (cmd)
+        if (cmd) {
             buffers[n++] = cmd;
+            if (D12CommandListNeedsBoundary(lists[i]))
+                next_need = TRUE;
+        }
     }
-    queue_op(queue, OP_EXECUTE, nullptr, 0, buffers, n);
+    if (next_need)
+        __atomic_store_n(&queue->need_boundary, TRUE, __ATOMIC_RELEASE);
+    if (n)
+        queue_op(queue, OP_EXECUTE, nullptr, 0, buffers, n);
     if (buffers != local)
         HeapFree(GetProcessHeap(), 0, buffers);
 }
@@ -804,7 +852,6 @@ static HRESULT STDMETHODCALLTYPE queue_signal(ID3D12CommandQueue *iface, ID3D12F
     if (!fence)
         return E_INVALIDARG;
     queue_op(queue, OP_SIGNAL, fence, value, nullptr, 0);
-    D12FenceWake(queue->child.device);
     return S_OK;
 }
 

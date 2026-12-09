@@ -2452,11 +2452,18 @@ set_target_properties(mvk-host PROPERTIES C_STANDARD 23 C_EXTENSIONS ${host_gnu}
 if(NOT APPLE)
     target_compile_definitions(mvk-host PRIVATE _GNU_SOURCE)
 endif()
+mime_glob(dxil_host_sources src/guest/lib/dxil/*.c)
+list(APPEND dxil_host_sources src/guest/lib/dxbc/container.c src/guest/lib/dxbc/spvbuild.c)
+add_library(dxil-host OBJECT ${dxil_host_sources})
+target_include_directories(dxil-host PRIVATE third_party/SPIRV-Cross src/guest/lib)
+target_compile_options(dxil-host PRIVATE ${host_warnings} -O3 -Wno-unused-variable -Wno-unused-function -Wno-missing-field-initializers)
+set_target_properties(dxil-host PROPERTIES C_STANDARD 23 C_EXTENSIONS ${host_gnu})
+
 mime_glob(vulkan_host_sources src/host/vulkan/*.c)
 set_source_files_properties(src/host/vulkan/gamma.c PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/glslang")
 set_source_files_properties(src/host/vulkan/vulkan.c src/host/vulkan/budget.c src/host/vulkan/vkshare.c src/host/vulkan/vkwsi.c
-    src/host/vulkan/video.c src/host/vulkan/video_h264.c src/host/vulkan/video_h265.c src/host/vulkan/video_vp9.c
+    src/host/vulkan/d12pipe.c src/host/vulkan/video.c src/host/vulkan/video_h264.c src/host/vulkan/video_h265.c src/host/vulkan/video_vp9.c
     src/host/vulkan/video_av1.c PROPERTIES
     COMPILE_OPTIONS -Wno-missing-field-initializers
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/khronos;${vulkan_gen};${CMAKE_SOURCE_DIR}/src/guest/lib")
@@ -2473,7 +2480,7 @@ if(APPLE)
     set_source_files_properties(src/host/vkmetal/msl.cpp PROPERTIES COMPILE_OPTIONS "-std=c++17;-Wno-missing-field-initializers")
 
     add_executable(mime ${host_sources} ${vulkan_host_sources} ${vkmetal_sources} ${MIME_BUILD_GEN}/rom.S
-        $<TARGET_OBJECTS:mvk-host> $<TARGET_OBJECTS:shaderc-glslang> $<TARGET_OBJECTS:shaderc-spirv-cross>)
+        $<TARGET_OBJECTS:mvk-host> $<TARGET_OBJECTS:dxil-host> $<TARGET_OBJECTS:shaderc-glslang> $<TARGET_OBJECTS:shaderc-spirv-cross>)
     set_source_files_properties(src/host/gpu/gpu.m src/host/gpu/shader.c PROPERTIES COMPILE_OPTIONS -fblocks
         INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party;${CMAKE_SOURCE_DIR}/third_party/glslang")
     # the replay keeps its metal objects in c tables it grows with realloc, which arc cannot own.
@@ -2513,7 +2520,7 @@ else()
     endforeach()
 
     add_executable(mime ${host_sources} ${vulkan_host_sources} ${MIME_BUILD_GEN}/rom.S $<TARGET_OBJECTS:mvk-host>
-        $<TARGET_OBJECTS:shaderc-glslang> $<TARGET_OBJECTS:shaderc-spirv-cross>)
+        $<TARGET_OBJECTS:dxil-host> $<TARGET_OBJECTS:shaderc-glslang> $<TARGET_OBJECTS:shaderc-spirv-cross>)
     set_source_files_properties(src/host/gpu/shader.c PROPERTIES
         INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party;${CMAKE_SOURCE_DIR}/third_party/glslang")
     set_source_files_properties(src/host/linux/gpu.c PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers

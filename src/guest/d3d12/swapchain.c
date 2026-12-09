@@ -307,19 +307,21 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk->vkBeginCommandBuffer(cmd, &begin);
     VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+    barrier.srcAccessMask = 0;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = sc->images[index];
     barrier.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    /* makes the program's back buffer writes visible to the blit. */
+    /* makes the program's back buffer writes visible to the copy/blit. */
     VkMemoryBarrier2 written = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    written.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    written.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    written.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    written.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                            VK_ACCESS_2_TRANSFER_WRITE_BIT;
     written.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     written.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
     VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -329,15 +331,24 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
     dep.pImageMemoryBarriers = &barrier;
     vk->vkCmdPipelineBarrier2(cmd, &dep);
     dep.memoryBarrierCount = 0;
-    VkImageBlit blit = {};
-    blit.srcSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     UINT width = sc->source_width ? sc->source_width : sc->desc.Width;
     UINT height = sc->source_height ? sc->source_height : sc->desc.Height;
-    blit.srcOffsets[1] = (VkOffset3D){(INT)width, (INT)height, 1};
-    blit.dstSubresource = blit.srcSubresource;
-    blit.dstOffsets[1] = (VkOffset3D){(INT)sc->extent.width, (INT)sc->extent.height, 1};
-    vk->vkCmdBlitImage(cmd, back->image, VK_IMAGE_LAYOUT_GENERAL, sc->images[index],
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    if (width == sc->extent.width && height == sc->extent.height && back->fmt && back->fmt->vk == sc->format) {
+        VkImageCopy copy = {};
+        copy.srcSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.dstSubresource = copy.srcSubresource;
+        copy.extent = (VkExtent3D){width, height, 1};
+        vk->vkCmdCopyImage(cmd, back->image, VK_IMAGE_LAYOUT_GENERAL, sc->images[index],
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    } else {
+        VkImageBlit blit = {};
+        blit.srcSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = (VkOffset3D){(INT)width, (INT)height, 1};
+        blit.dstSubresource = blit.srcSubresource;
+        blit.dstOffsets[1] = (VkOffset3D){(INT)sc->extent.width, (INT)sc->extent.height, 1};
+        vk->vkCmdBlitImage(cmd, back->image, VK_IMAGE_LAYOUT_GENERAL, sc->images[index],
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    }
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
