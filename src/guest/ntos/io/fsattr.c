@@ -267,8 +267,35 @@ static BOOLEAN seen_lately(ULONG volume, ULONG hash)
     return FALSE;
 }
 
-/* lock held. returns the slot, or -1. */
-static LONG make_watch(ULONG volume, const WCHAR *dir, ULONG chars, ULONG hash)
+/* lock held. inserts a negative entry under an active watch slot. */
+static void keep_missing_locked(ULONG volume, const WCHAR *name, ULONG chars, ULONG hash, LONG slot)
+{
+    ATTR_ENTRY *old = find_entry(volume, name, chars, hash);
+    if (old)
+        unlink_entry(old);
+    ATTR_ENTRY *fresh = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ATTR_ENTRY) + chars * sizeof(WCHAR),
+                                        KI_TAG('F', 's', 'A', 'e'));
+    if (!fresh)
+        return;
+    while (g_entries >= ATTR_MAX)
+        unlink_entry(CONTAINING_RECORD(g_lru.Blink, ATTR_ENTRY, Lru));
+    memset(fresh, 0, sizeof(*fresh));
+    fresh->Volume = volume;
+    fresh->Hash = hash;
+    fresh->Watch = slot;
+    fresh->Born = (LONGLONG)KeQueryInterruptTime();
+    fresh->Missing = TRUE;
+    fresh->Chars = (USHORT)chars;
+    memcpy(fresh->Name, name, chars * sizeof(WCHAR));
+    fresh->Next = g_buckets[hash % ATTR_BUCKETS];
+    g_buckets[hash % ATTR_BUCKETS] = fresh;
+    InsertHeadList(&g_lru, &fresh->Lru);
+    g_entries++;
+}
+
+/* lock held. opens dir and installs an inotify watch; returns the slot or -1. */
+static LONG watch_install(ULONG volume, const WCHAR *dir, ULONG chars, ULONG hash, ULONG64 *open_status,
+                          ULONG *open_action)
 {
     LONG slot = -1, oldest = 0;
     for (LONG i = 0; i < ATTR_WATCHES; i++) {
@@ -286,6 +313,10 @@ static LONG make_watch(ULONG volume, const WCHAR *dir, ULONG chars, ULONG hash)
     PWCHAR path = ExAllocatePool2(POOL_FLAG_NON_PAGED, (chars + 1) * sizeof(WCHAR), KI_TAG('F', 's', 'A', 'p'));
     MimeFsOpen *req = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsOpen), KI_TAG('F', 's', 'A', 'o'));
     LONG result = -1;
+    if (open_status)
+        *open_status = MIME_HC_STATUS_INVALID;
+    if (open_action)
+        *open_action = 0;
     if (path && req && chars <= RTL_NUMBER_OF(req->path)) {
         memcpy(path, dir, chars * sizeof(WCHAR));
         path[chars] = 0;
@@ -296,7 +327,12 @@ static LONG make_watch(ULONG volume, const WCHAR *dir, ULONG chars, ULONG hash)
         req->flags = MIME_FS_OPEN_READ | MIME_FS_OPEN_DIRECTORY;
         req->disposition = MIME_FS_DISP_OPEN;
         ULONG id = ++g_next_id;
-        if (HalHypercallUnlocked(MIME_HC_FS_OPEN, HalPhysicalOf(req), 0, 0, 0, 0, 0, nullptr) == MIME_HC_STATUS_OK) {
+        ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_OPEN, HalPhysicalOf(req), 0, 0, 0, 0, 0, nullptr);
+        if (open_status)
+            *open_status = hs;
+        if (open_action)
+            *open_action = req->action_out;
+        if (hs == MIME_HC_STATUS_OK) {
             ULONG filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES |
                            FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
             ULONG64 status = HalHypercallUnlocked(MIME_HC_FS_WATCH, req->handle_out, id, filter, 0, 0, 0, nullptr);
@@ -321,6 +357,44 @@ static LONG make_watch(ULONG volume, const WCHAR *dir, ULONG chars, ULONG hash)
     ExFreePool(req);
     ExFreePool(path);
     return result;
+}
+
+/* lock held. returns the slot, or -1. caches missing directories under their existing watched parent. */
+static LONG make_watch(ULONG volume, const WCHAR *dir, ULONG chars, ULONG hash)
+{
+    ULONG64 hs = 0;
+    ULONG action = 0;
+    LONG slot = watch_install(volume, dir, chars, hash, &hs, &action);
+    if (slot >= 0 || hs != MIME_HC_STATUS_NOT_FOUND || chars <= 1)
+        return slot;
+    /* walk up until we find the missing directory whose parent exists, watch that parent and cache the missing dir. */
+    ULONG cur = chars;
+    for (int depth = 0; depth < 8 && cur > 1; depth++) {
+        ULONG cur_hash = cur == chars ? hash : hash_of(dir, cur);
+        if (depth > 0) {
+            if (watch_install(volume, dir, cur, cur_hash, &hs, &action) >= 0)
+                break;
+            if (hs != MIME_HC_STATUS_NOT_FOUND)
+                break;
+        }
+        if (action == 0) {
+            ULONG pchars = parent_chars(dir, cur);
+            ULONG phash = hash_of(dir, pchars);
+            LONG pslot = watch_of(volume, dir, pchars, phash);
+            if (pslot < 0)
+                pslot = watch_install(volume, dir, pchars, phash, nullptr, nullptr);
+            if (pslot >= 0) {
+                g_watches[pslot].Used_At = (LONGLONG)KeQueryInterruptTime();
+                keep_missing_locked(volume, dir, cur, cur_hash, pslot);
+            }
+            break;
+        }
+        ULONG next = parent_chars(dir, cur);
+        if (next == cur)
+            break;
+        cur = next;
+    }
+    return -1;
 }
 
 /*
@@ -354,8 +428,11 @@ BOOLEAN FsAttrBegin(ULONG volume, PCUNICODE_STRING name, PLONG token)
  * a cached answer: missing, or the attributes. stored, when asked, gets what the host said of the descriptors stored at
  * or above the name, its bytes copied to data, or a status that is not MIME_HC_STATUS_OK when that is not known.
  */
-BOOLEAN FsAttrLookup(ULONG volume, PCUNICODE_STRING name, PBOOLEAN missing, MimeFsInfo *info, MIMEFS_STORED *stored, PUCHAR data)
+BOOLEAN FsAttrLookup(ULONG volume, PCUNICODE_STRING name, PBOOLEAN missing, PBOOLEAN path_missing, MimeFsInfo *info,
+                     MIMEFS_STORED *stored, PUCHAR data)
 {
+    if (path_missing)
+        *path_missing = FALSE;
     if (stored)
         *stored = (MIMEFS_STORED){MIME_HC_STATUS_NOT_FOUND, 0, 0, data};
     if (!__atomic_load_n(&g_entries, __ATOMIC_ACQUIRE))
@@ -365,10 +442,11 @@ BOOLEAN FsAttrLookup(ULONG volume, PCUNICODE_STRING name, PBOOLEAN missing, Mime
         return FALSE;
     ULONG hash = hash_of(name->Buffer, chars);
     BOOLEAN found = FALSE;
+    LONGLONG now = (LONGLONG)KeQueryInterruptTime();
     ExAcquireFastMutex(&g_lock);
     ATTR_ENTRY *e = find_entry(volume, name->Buffer, chars, hash);
     if (e) {
-        if ((LONGLONG)KeQueryInterruptTime() - e->Born > ATTR_LIFE) {
+        if (now - e->Born > ATTR_LIFE) {
             unlink_entry(e);
         } else {
             *missing = e->Missing;
@@ -381,8 +459,36 @@ BOOLEAN FsAttrLookup(ULONG volume, PCUNICODE_STRING name, PBOOLEAN missing, Mime
             }
             RemoveEntryList(&e->Lru);
             InsertHeadList(&g_lru, &e->Lru);
-            g_watches[e->Watch].Used_At = (LONGLONG)KeQueryInterruptTime();
+            g_watches[e->Watch].Used_At = now;
             found = TRUE;
+        }
+    }
+    if (!found && chars > 1) {
+        /* a cached missing ancestor directory means any path below it fails with STATUS_OBJECT_PATH_NOT_FOUND. */
+        ULONG p = parent_chars(name->Buffer, chars);
+        for (int depth = 0; depth < 16 && p > 1; depth++) {
+            ULONG ph = hash_of(name->Buffer, p);
+            ATTR_ENTRY *ae = find_entry(volume, name->Buffer, p, ph);
+            if (ae) {
+                if (now - ae->Born > ATTR_LIFE) {
+                    unlink_entry(ae);
+                } else if (ae->Missing) {
+                    *missing = TRUE;
+                    if (path_missing)
+                        *path_missing = TRUE;
+                    RemoveEntryList(&ae->Lru);
+                    InsertHeadList(&g_lru, &ae->Lru);
+                    g_watches[ae->Watch].Used_At = now;
+                    found = TRUE;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            ULONG next = parent_chars(name->Buffer, p);
+            if (next == p)
+                break;
+            p = next;
         }
     }
     ExReleaseFastMutex(&g_lock);

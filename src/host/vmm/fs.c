@@ -17,7 +17,9 @@
 #endif
 #ifdef __linux__
 #include <linux/fiemap.h>
+#include <linux/openat2.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #ifndef FS_IOC_FIEMAP
 #define FS_IOC_FIEMAP _IOWR('f', 11, struct fiemap)
 #endif
@@ -231,8 +233,9 @@ void mime_fs_match_case(char *path, size_t root_length)
     match_case(path, root_length);
 }
 
-/* converts a guest volume path to a host path, refusing to escape the volume. */
-static bool host_path(MimeVm *vm, uint32_t volume, const uint16_t *path, uint32_t chars, char *out, size_t out_size)
+/* converts a guest volume path to a host path without case-matching, refusing to escape the volume. */
+static bool build_host_path(MimeVm *vm, uint32_t volume, const uint16_t *path, uint32_t chars, char *out,
+                            size_t out_size, size_t *root_len_out, int *depth_out)
 {
     char root[MIME_PATH_MAX];
     if (!mime_fs_volume_root(vm, volume, root, sizeof(root)))
@@ -262,6 +265,7 @@ static bool host_path(MimeVm *vm, uint32_t volume, const uint16_t *path, uint32_
         components[depth++] = tok;
     }
 
+    size_t root_len = strlen(root);
     size_t n = (size_t)snprintf(out, out_size, "%s", root);
     for (int i = 0; i < depth; i++) {
         n += (size_t)snprintf(out + n, n < out_size ? out_size - n : 0, "/%s", components[i]);
@@ -270,8 +274,10 @@ static bool host_path(MimeVm *vm, uint32_t volume, const uint16_t *path, uint32_
     }
     if (n == 0)
         snprintf(out, out_size, "/");
-    if (depth)
-        match_case(out, strlen(root));
+    if (root_len_out)
+        *root_len_out = root_len;
+    if (depth_out)
+        *depth_out = depth;
     return true;
 }
 
@@ -709,6 +715,20 @@ static uint64_t fs_open_link(MimeVm *vm, MimeFsOpen *req, const char *path, cons
     return MIME_HC_STATUS_OK;
 }
 
+#ifdef __linux__
+static int openat2_quiet(const char *path, uint64_t flags)
+{
+#ifdef O_NOATIME
+    struct open_how how = {.flags = flags | O_NOATIME, .resolve = RESOLVE_NO_SYMLINKS};
+    int fd = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+    if (fd >= 0 || errno != EPERM)
+        return fd;
+#endif
+    struct open_how plain = {.flags = flags, .resolve = RESOLVE_NO_SYMLINKS};
+    return (int)syscall(SYS_openat2, AT_FDCWD, path, &plain, sizeof(plain));
+}
+#endif
+
 static uint64_t fs_open(MimeVm *vm, MimeFsOpen *req)
 {
     char path[MIME_PATH_MAX];
@@ -730,14 +750,81 @@ static uint64_t fs_open(MimeVm *vm, MimeFsOpen *req)
         }
         return status;
     }
-    if (!host_path(vm, req->volume, req->path, req->path_chars, path, sizeof(path)))
+    size_t root_len = 0;
+    int depth = 0;
+    if (!build_host_path(vm, req->volume, req->path, req->path_chars, path, sizeof(path), &root_len, &depth))
         return MIME_HC_STATUS_INVALID;
+#ifdef __linux__
+    /*
+     * single-syscall fast path for exact-case, symlink-free existing opens and stat-only probes: RESOLVE_NO_SYMLINKS
+     * rejects any symlink along the path, so success replaces match_case lstat, openat2 O_PATH, fstat, close and open.
+     */
+    if (req->disposition == MIME_FS_DISP_OPEN && !(req->flags & (MIME_FS_OPEN_REPARSE_POINT | MIME_FS_OPEN_WRITE))) {
+        bool want_dir = (req->flags & MIME_FS_OPEN_DIRECTORY) != 0;
+        bool want_file = (req->flags & MIME_FS_OPEN_NON_DIRECTORY) != 0;
+        if (req->flags & MIME_FS_OPEN_STAT_ONLY) {
+            struct open_how how = {.flags = O_PATH | O_NOFOLLOW | O_CLOEXEC, .resolve = RESOLVE_NO_SYMLINKS};
+            int fd = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+            if (fd >= 0) {
+                MimeFsStat ms;
+                int ok = mime_fs_fstat(fd, &ms);
+                close(fd);
+                if (ok == 0 && !S_ISLNK(ms.st.st_mode)) {
+                    bool is_dir = S_ISDIR(ms.st.st_mode);
+                    if (want_dir && !is_dir)
+                        return MIME_HC_STATUS_NOT_DIRECTORY;
+                    if (want_file && is_dir)
+                        return MIME_HC_STATUS_IS_DIRECTORY;
+                    const char *leaf = strrchr(path, '/');
+                    fill_info(&ms, path, -1, leaf ? leaf + 1 : path, &req->info_out);
+                    req->handle_out = 0;
+                    req->action_out = FILE_OPENED;
+                    open_fill_sd(vm, req, path);
+                    return MIME_HC_STATUS_OK;
+                }
+            }
+        } else if (!(req->volume == MIME_FS_VOLUME_SYSTEM && is_private_registry(vm, path))) {
+            uint64_t oflags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (want_dir ? (uint64_t)O_DIRECTORY : 0);
+            int fd = openat2_quiet(path, oflags);
+            if (fd >= 0) {
+                MimeFsStat ms;
+                if (mime_fs_fstat(fd, &ms) != 0) {
+                    uint64_t status = errno_status(errno);
+                    close(fd);
+                    return status;
+                }
+                if (want_file && S_ISDIR(ms.st.st_mode)) {
+                    close(fd);
+                    return MIME_HC_STATUS_IS_DIRECTORY;
+                }
+                MimeFsHandle *fh = mime_xcalloc(1, sizeof(*fh));
+                fh->fd = fd;
+                fh->is_dir = S_ISDIR(ms.st.st_mode);
+                fh->volume = req->volume;
+                fh->no_access_update = (req->flags & MIME_FS_OPEN_NO_ACCESS_TIME) != 0;
+                fh->host_path = mime_xstrdup(path);
+                uint64_t h = alloc_handle(vm, fh);
+                if (!h) {
+                    close(fd);
+                    free(fh->host_path);
+                    free(fh);
+                    return MIME_HC_STATUS_NO_MEMORY;
+                }
+                const char *leaf = strrchr(path, '/');
+                fill_info(&ms, path, fd, leaf ? leaf + 1 : path, &req->info_out);
+                req->handle_out = h;
+                req->action_out = FILE_OPENED;
+                open_fill_sd(vm, req, path);
+                return MIME_HC_STATUS_OK;
+            }
+        }
+    }
+#endif
+    if (depth)
+        match_case(path, root_len);
     /* a link in the path is for the guest to follow, which it does by opening the name its target gives. */
     size_t through;
-    char root[MIME_PATH_MAX];
-    if (!mime_fs_volume_root(vm, req->volume, root, sizeof(root)))
-        return MIME_HC_STATUS_INVALID;
-    int component = mime_fs_find_link(path, strlen(root), (req->flags & MIME_FS_OPEN_REPARSE_POINT) != 0, &through);
+    int component = mime_fs_find_link(path, root_len, (req->flags & MIME_FS_OPEN_REPARSE_POINT) != 0, &through);
     if (component)
         return fs_reparse_reply(vm, req, path, through, component);
     return fs_open_path(vm, req, path);
@@ -746,13 +833,60 @@ static uint64_t fs_open(MimeVm *vm, MimeFsOpen *req)
 static uint64_t fs_open_path(MimeVm *vm, MimeFsOpen *req, const char *path)
 {
     MimeFsStat ms;
-    if (req->flags & MIME_FS_OPEN_REPARSE_POINT) {
-        MimeFsStat ls;
-        if (mime_fs_lstat(path, &ls) == 0 && S_ISLNK(ls.st.st_mode))
-            return fs_open_link(vm, req, path, &ls);
+    struct stat st;
+    bool want_dir = req->flags & MIME_FS_OPEN_DIRECTORY;
+    bool want_file = req->flags & MIME_FS_OPEN_NON_DIRECTORY;
+    bool write = req->flags & MIME_FS_OPEN_WRITE;
+    bool private_registry = req->volume == MIME_FS_VOLUME_SYSTEM && is_private_registry(vm, path);
+    int private_flags = private_registry ? O_NOFOLLOW : 0;
+    uint32_t action = FILE_OPENED;
+    int fd = -1;
+
+    /* open existing read-only files directly so one fstat replaces separate stat and fstat calls. */
+    if (!(req->flags & (MIME_FS_OPEN_STAT_ONLY | MIME_FS_OPEN_REPARSE_POINT)) && !write &&
+        req->disposition == MIME_FS_DISP_OPEN) {
+        int flags = O_RDONLY | private_flags | (want_dir ? O_DIRECTORY : 0);
+        fd = open_quiet(path, flags, 0);
+        if (fd >= 0) {
+            if (mime_fs_fstat(fd, &ms) != 0 ||
+                (private_registry && S_ISREG(ms.st.st_mode) && fchmod(fd, 0600) != 0)) {
+                uint64_t status = errno_status(errno);
+                close(fd);
+                return status;
+            }
+            if (want_file && S_ISDIR(ms.st.st_mode)) {
+                close(fd);
+                return MIME_HC_STATUS_IS_DIRECTORY;
+            }
+            goto opened;
+        }
+        if (errno == ENOENT) {
+            char parent[MIME_PATH_MAX];
+            mime_strlcpy(parent, path, sizeof(parent));
+            char *slash = strrchr(parent, '/');
+            if (slash && slash != parent)
+                *slash = 0;
+            req->action_out = mime_dir_exists(parent) ? 0 : 1;
+            return MIME_HC_STATUS_NOT_FOUND;
+        }
+        if (errno == ENOTDIR && want_dir)
+            return MIME_HC_STATUS_NOT_DIRECTORY;
+        return errno_status(errno);
     }
-    bool exists = mime_fs_stat(path, &ms) == 0;
-    struct stat st = ms.st;
+
+    bool exists;
+    if (req->flags & MIME_FS_OPEN_REPARSE_POINT) {
+        if (mime_fs_lstat(path, &ms) == 0) {
+            if (S_ISLNK(ms.st.st_mode))
+                return fs_open_link(vm, req, path, &ms);
+            exists = true;
+        } else {
+            exists = false;
+        }
+    } else {
+        exists = mime_fs_stat(path, &ms) == 0;
+    }
+    st = ms.st;
     if (req->flags & MIME_FS_OPEN_STAT_ONLY) {
         /* queries attributes without opening a handle. */
         if (!exists) {
@@ -765,9 +899,9 @@ static uint64_t fs_open_path(MimeVm *vm, MimeFsOpen *req, const char *path)
             return MIME_HC_STATUS_NOT_FOUND;
         }
         bool is_dir = S_ISDIR(st.st_mode);
-        if ((req->flags & MIME_FS_OPEN_DIRECTORY) && !is_dir)
+        if (want_dir && !is_dir)
             return MIME_HC_STATUS_NOT_DIRECTORY;
-        if ((req->flags & MIME_FS_OPEN_NON_DIRECTORY) && is_dir)
+        if (want_file && is_dir)
             return MIME_HC_STATUS_IS_DIRECTORY;
         const char *leaf = strrchr(path, '/');
         fill_info(&ms, path, -1, leaf ? leaf + 1 : path, &req->info_out);
@@ -776,13 +910,6 @@ static uint64_t fs_open_path(MimeVm *vm, MimeFsOpen *req, const char *path)
         open_fill_sd(vm, req, path);
         return MIME_HC_STATUS_OK;
     }
-    bool want_dir = req->flags & MIME_FS_OPEN_DIRECTORY;
-    bool want_file = req->flags & MIME_FS_OPEN_NON_DIRECTORY;
-    bool write = req->flags & MIME_FS_OPEN_WRITE;
-    bool private_registry = req->volume == MIME_FS_VOLUME_SYSTEM && is_private_registry(vm, path);
-    int private_flags = private_registry ? O_NOFOLLOW : 0;
-    uint32_t action = FILE_OPENED;
-    int fd;
 
     if (exists) {
         bool is_dir = S_ISDIR(st.st_mode);
@@ -849,6 +976,7 @@ static uint64_t fs_open_path(MimeVm *vm, MimeFsOpen *req, const char *path)
         close(fd);
         return status;
     }
+opened:
     st = ms.st;
     if (action == FILE_CREATED) {
         /* a name that lost a file lately gives its creation time to the new one. */
@@ -910,23 +1038,110 @@ static int dirent_cmp(const void *a, const void *b)
     return (int)x->name_chars - (int)y->name_chars;
 }
 
-static void load_dir(MimeFsHandle *fh)
+static uint16_t ascii_upper(uint16_t c)
 {
+    return c >= 'a' && c <= 'z' ? (uint16_t)(c - 32) : c;
+}
+
+/* matches ASCII Windows directory patterns identically to mimefs.c name_matches. */
+static bool host_name_matches(const uint16_t *pat, uint32_t plen, const uint16_t *name, uint32_t nlen)
+{
+    uint32_t p = 0, n = 0, star_p = UINT32_MAX, star_n = 0;
+    while (n < nlen) {
+        if (p < plen) {
+            uint16_t c = pat[p];
+            if (c == '*' || c == '<') {
+                star_p = p++;
+                star_n = n;
+                continue;
+            }
+            if (c == '?' || c == '>' || (c == '"' && name[n] == '.') || ascii_upper(c) == ascii_upper(name[n])) {
+                p++;
+                n++;
+                continue;
+            }
+        }
+        if (star_p != UINT32_MAX) {
+            p = star_p + 1;
+            n = ++star_n;
+            continue;
+        }
+        return false;
+    }
+    while (p < plen && (pat[p] == '*' || pat[p] == '<' || pat[p] == '>' || pat[p] == '"' ||
+                        (pat[p] == '.' && p + 1 < plen && (pat[p + 1] == '*' || pat[p + 1] == '<'))))
+        p++;
+    return p == plen;
+}
+
+static void load_dir(MimeFsHandle *fh, const uint16_t *pat, uint32_t plen)
+{
+    bool filter = false, literal = false;
+    if (pat && plen) {
+        bool ascii = true, wildcard = false;
+        for (uint32_t i = 0; i < plen; i++) {
+            uint16_t c = pat[i];
+            if (c >= 0x80) {
+                ascii = false;
+                break;
+            }
+            if (c == '*' || c == '?' || c == '<' || c == '>' || c == '"')
+                wildcard = true;
+        }
+        if (ascii) {
+            bool all = (plen == 1 && pat[0] == '*') ||
+                       (plen == 3 && pat[0] == '*' && pat[1] == '.' && pat[2] == '*');
+            filter = !all;
+            literal = !wildcard;
+        }
+    }
+
+    if (literal) {
+        char leaf[1024];
+        mime_utf16_to_utf8(leaf, sizeof(leaf), pat, plen);
+        if (!leaf[0] || strchr(leaf, '/') || !strcmp(leaf, ".") || !strcmp(leaf, ".."))
+            return;
+        char full[MIME_PATH_MAX];
+        mime_path_join(full, sizeof(full), fh->host_path, leaf);
+        const char *matched = leaf;
+        char found[1024];
+        MimeFsStat st;
+        if (mime_fs_lstat(full, &st) != 0) {
+            if (!mime_fs_find_entry(fh->host_path, leaf, found, sizeof(found)))
+                return;
+            mime_path_join(full, sizeof(full), fh->host_path, found);
+            if (mime_fs_lstat(full, &st) != 0)
+                return;
+            matched = found;
+        }
+        MimeFsDirEntry *entries = mime_xcalloc(1, sizeof(MimeFsDirEntry));
+        fill_info(&st, full, -1, matched, &entries[0].info);
+        entries[0].name_chars = (uint32_t)mime_utf8_to_utf16(entries[0].name, MIME_ARRAY_COUNT(entries[0].name), matched);
+        fh->dir_entries = entries;
+        fh->dir_count = 1;
+        return;
+    }
+
     DIR *dir = opendir_quiet(fh->host_path);
     if (!dir)
         return;
-    uint32_t capacity = 64;
+    int dfd = dirfd(dir);
+    uint32_t capacity = filter ? 32 : 64;
     MimeFsDirEntry *entries = mime_xmalloc(capacity * sizeof(MimeFsDirEntry));
     uint32_t count = 0;
     struct dirent *e;
     while ((e = readdir(dir))) {
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
             continue;
+        uint16_t wname[256];
+        uint32_t wlen = (uint32_t)mime_utf8_to_utf16(wname, MIME_ARRAY_COUNT(wname), e->d_name);
+        if (filter && !host_name_matches(pat, plen, wname, wlen))
+            continue;
+        MimeFsStat st;
+        if (mime_fs_lstat_at(dfd, e->d_name, &st) != 0)
+            continue;
         char full[MIME_PATH_MAX];
         mime_path_join(full, sizeof(full), fh->host_path, e->d_name);
-        MimeFsStat st;
-        if (mime_fs_lstat(full, &st) != 0)
-            continue;
         if (count == capacity) {
             capacity *= 2;
             entries = mime_xrealloc(entries, capacity * sizeof(MimeFsDirEntry));
@@ -934,10 +1149,12 @@ static void load_dir(MimeFsHandle *fh)
         MimeFsDirEntry *de = &entries[count++];
         memset(de, 0, sizeof(*de));
         fill_info(&st, full, -1, e->d_name, &de->info);
-        de->name_chars = (uint32_t)mime_utf8_to_utf16(de->name, MIME_ARRAY_COUNT(de->name), e->d_name);
+        de->name_chars = wlen;
+        memcpy(de->name, wname, wlen * sizeof(uint16_t));
     }
     closedir(dir);
-    qsort(entries, count, sizeof(MimeFsDirEntry), dirent_cmp);
+    if (count > 1)
+        qsort(entries, count, sizeof(MimeFsDirEntry), dirent_cmp);
     fh->dir_entries = entries;
     fh->dir_count = count;
 }
@@ -1607,7 +1824,10 @@ uint64_t mime_fs_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
             free(fh->dir_entries);
             fh->dir_entries = nullptr;
             fh->dir_count = 0;
-            load_dir(fh);
+            const uint16_t *pat = (a[2] == 0 && a[5] && a[6] && a[6] <= 260)
+                                      ? mime_vm_phys(vm, a[5], a[6] * sizeof(uint16_t))
+                                      : nullptr;
+            load_dir(fh, pat, pat ? (uint32_t)a[6] : 0);
         }
         uint64_t n = 0;
         while (n < want && a[2] + n < fh->dir_count) {

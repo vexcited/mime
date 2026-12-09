@@ -20,6 +20,7 @@
 #define CACHE_DRIVE_IDLE (2ull * 10000000) /* a window on a host drive is closed after two seconds. */
 #define CACHE_SMALL_READ 0x10000 /* smaller reads of an unmapped file go to the host directly... */
 #define CACHE_SMALL_READS 32     /* ... until the file has been read this often, then it is mapped. */
+#define CACHE_READ_MAP_MAX (64ull << 20)
 
 struct _MIMEFS_CACHE {
     struct _MIMEFS_CACHE *Next;
@@ -224,6 +225,8 @@ BOOLEAN FsCacheRead(MIMEFS_CACHE *c, ULONG64 host_handle, ULONG64 offset, PUCHAR
     *done = 0;
     /* the file was written since the window was made and may no longer match its size: the host answers. */
     if (__atomic_load_n(&c->FileId, __ATOMIC_ACQUIRE) == DETACHED)
+        return FALSE;
+    if (c->Size > CACHE_READ_MAP_MAX)
         return FALSE;
     if (length < CACHE_SMALL_READ && !__atomic_load_n(&c->Window, __ATOMIC_ACQUIRE) &&
         __atomic_add_fetch(&c->SmallReads, 1, __ATOMIC_RELAXED) < CACHE_SMALL_READS)

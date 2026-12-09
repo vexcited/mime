@@ -204,12 +204,75 @@ static NTSTATUS unload_driver(PUNICODE_STRING key_name)
         ExFreePool(name.Buffer);
         return STATUS_INVALID_DEVICE_REQUEST;
     }
-    driver->DriverUnload(driver);
-    driver->DriverUnload = nullptr;
-    ObMakeTemporaryObject(driver);
+    if (IopCheckUnloadDriver(driver)) {
+        driver->DriverUnload(driver);
+        driver->DriverUnload = nullptr;
+        ObMakeTemporaryObject(driver);
+    }
     ObDereferenceObject(driver);
     ExFreePool(name.Buffer);
     return STATUS_SUCCESS;
+}
+
+typedef struct {
+    PDRIVER_OBJECT Driver;
+    KEVENT Done;
+    BOOLEAN Wait;
+} IOP_DEFERRED_UNLOAD;
+
+static void NTAPI deferred_unload_worker(PVOID context)
+{
+    IOP_DEFERRED_UNLOAD *u = context;
+    PDRIVER_OBJECT driver = u->Driver;
+    if (driver->DriverUnload) {
+        driver->DriverUnload(driver);
+        driver->DriverUnload = nullptr;
+    }
+    ObMakeTemporaryObject(driver);
+    ObDereferenceObject(driver);
+    if (u->Wait)
+        KeSetEvent(&u->Done, 0, FALSE);
+    else
+        ExFreePool(u);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+void IopCompleteDriverUnload(PDRIVER_OBJECT driver)
+{
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        IOP_DEFERRED_UNLOAD u = {};
+        u.Driver = driver;
+        u.Wait = TRUE;
+        KeInitializeEvent(&u.Done, NotificationEvent, FALSE);
+        HANDLE thread;
+        NTSTATUS status = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, nullptr, nullptr, nullptr,
+                                               deferred_unload_worker, &u);
+        if (NT_SUCCESS(status)) {
+            ObCloseHandle(thread, KernelMode);
+            KeWaitForSingleObject(&u.Done, Executive, KernelMode, FALSE, nullptr);
+        }
+        else {
+            ObDereferenceObject(driver);
+        }
+        return;
+    }
+    IOP_DEFERRED_UNLOAD *u = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*u), KI_TAG('I', 'o', 'D', 'u'));
+    if (!u) {
+        ObDereferenceObject(driver);
+        return;
+    }
+    memset(u, 0, sizeof(*u));
+    u->Driver = driver;
+    HANDLE thread;
+    NTSTATUS status = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, nullptr, nullptr, nullptr,
+                                           deferred_unload_worker, u);
+    if (NT_SUCCESS(status)) {
+        ObCloseHandle(thread, KernelMode);
+    }
+    else {
+        ExFreePool(u);
+        ObDereferenceObject(driver);
+    }
 }
 
 /* drivers load and unload on a thread of the system process, as on windows. */

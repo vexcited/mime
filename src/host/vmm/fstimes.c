@@ -120,6 +120,15 @@ int mime_fs_lstat(const char *path, MimeFsStat *out)
     return 0;
 }
 
+int mime_fs_lstat_at(int dirfd, const char *name, MimeFsStat *out)
+{
+    struct statx x;
+    if (statx(dirfd, name, AT_SYMLINK_NOFOLLOW | AT_STATX_SYNC_AS_STAT, STATX_WANTED, &x) != 0)
+        return -1;
+    from_statx(&x, out);
+    return 0;
+}
+
 int mime_fs_fstat(int fd, MimeFsStat *out)
 {
     struct statx x;
@@ -148,6 +157,15 @@ int mime_fs_lstat(const char *path, MimeFsStat *out)
 {
     memset(out, 0, sizeof(*out));
     if (lstat(path, &out->st) != 0)
+        return -1;
+    from_stat(out);
+    return 0;
+}
+
+int mime_fs_lstat_at(int dirfd, const char *name, MimeFsStat *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (fstatat(dirfd, name, &out->st, AT_SYMLINK_NOFOLLOW) != 0)
         return -1;
     from_stat(out);
     return 0;
@@ -211,8 +229,55 @@ static void memory_save(const struct stat *st, const TimesRecord *record)
     pthread_mutex_unlock(&g_memory_lock);
 }
 
+/*
+ * ctime-validated cache for user.mime.times xattrs: almost no files carry one, yet every open, stat and readdir entry
+ * checks it. any xattr write, metadata change, or inode reuse advances st_ctim, invalidating stale entries safely.
+ */
+#define TIMES_CACHE_SLOTS 16384u
+#define TIMES_CACHE_STRIPES 64u
+
+typedef struct TimesCacheSlot {
+    dev_t dev;
+    ino_t ino;
+    int64_t ctim_sec;
+    int64_t ctim_nsec;
+    uint8_t valid;
+    uint8_t has_record;
+    TimesRecord record;
+} TimesCacheSlot;
+
+static TimesCacheSlot g_times_cache[TIMES_CACHE_SLOTS];
+static pthread_mutex_t g_times_locks[TIMES_CACHE_STRIPES];
+static pthread_once_t g_times_once = PTHREAD_ONCE_INIT;
+static uint64_t g_times_gen;
+
+static void init_times_locks(void)
+{
+    for (uint32_t i = 0; i < TIMES_CACHE_STRIPES; i++)
+        pthread_mutex_init(&g_times_locks[i], nullptr);
+}
+
+static uint32_t times_cache_idx(dev_t dev, ino_t ino)
+{
+    uint64_t h = ((uint64_t)ino * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)dev * 0xBF58476D1CE4E5B9ull);
+    return (uint32_t)((h ^ (h >> 32)) & (TIMES_CACHE_SLOTS - 1));
+}
+
+static void times_cache_invalidate(const struct stat *st)
+{
+    pthread_once(&g_times_once, init_times_locks);
+    __atomic_add_fetch(&g_times_gen, 1, __ATOMIC_SEQ_CST);
+    uint32_t idx = times_cache_idx(st->st_dev, st->st_ino);
+    pthread_mutex_t *lk = &g_times_locks[idx & (TIMES_CACHE_STRIPES - 1)];
+    pthread_mutex_lock(lk);
+    if (g_times_cache[idx].valid && g_times_cache[idx].dev == st->st_dev && g_times_cache[idx].ino == st->st_ino)
+        g_times_cache[idx].valid = 0;
+    pthread_mutex_unlock(lk);
+}
+
 void mime_fs_times_forget(const struct stat *st)
 {
+    times_cache_invalidate(st);
     if (!g_memory_count)
         return;
     pthread_mutex_lock(&g_memory_lock);
@@ -228,10 +293,37 @@ void mime_fs_times_forget(const struct stat *st)
 
 static bool record_load(const char *path, int fd, const struct stat *st, TimesRecord *record)
 {
+    pthread_once(&g_times_once, init_times_locks);
+    uint32_t idx = times_cache_idx(st->st_dev, st->st_ino);
+    pthread_mutex_t *lk = &g_times_locks[idx & (TIMES_CACHE_STRIPES - 1)];
+    pthread_mutex_lock(lk);
+    TimesCacheSlot *slot = &g_times_cache[idx];
+    if (slot->valid && slot->dev == st->st_dev && slot->ino == st->st_ino &&
+        slot->ctim_sec == (int64_t)st->st_ctim.tv_sec && slot->ctim_nsec == (int64_t)st->st_ctim.tv_nsec) {
+        bool have = slot->has_record != 0;
+        if (have)
+            *record = slot->record;
+        pthread_mutex_unlock(lk);
+        return have;
+    }
+    pthread_mutex_unlock(lk);
+
+    uint64_t gen = __atomic_load_n(&g_times_gen, __ATOMIC_ACQUIRE);
     ssize_t n = fd >= 0 ? times_fget(fd, record, sizeof(*record)) : times_get(path, record, sizeof(*record));
-    if (n == (ssize_t)sizeof(*record) && record->magic == RECORD_MAGIC)
-        return true;
-    return memory_load(st, record);
+    bool have = (n == (ssize_t)sizeof(*record) && record->magic == RECORD_MAGIC) || memory_load(st, record);
+    if (__atomic_load_n(&g_times_gen, __ATOMIC_ACQUIRE) == gen) {
+        pthread_mutex_lock(lk);
+        slot->dev = st->st_dev;
+        slot->ino = st->st_ino;
+        slot->ctim_sec = (int64_t)st->st_ctim.tv_sec;
+        slot->ctim_nsec = (int64_t)st->st_ctim.tv_nsec;
+        slot->valid = 1;
+        slot->has_record = have ? 1 : 0;
+        if (have)
+            slot->record = *record;
+        pthread_mutex_unlock(lk);
+    }
+    return have;
 }
 
 /* a read only file takes the attribute once its owner may write it for a moment. */
@@ -263,8 +355,10 @@ static void record_save(const char *path, int fd, const struct stat *st, TimesRe
         mime_fswatch_self(path, MIME_FSWATCH_MODIFY);
     if (attribute_store(path, fd, st, record) == 0)
         mime_fs_times_forget(st);
-    else
+    else {
         memory_save(st, record);
+        times_cache_invalidate(st);
+    }
     if (path)
         mime_fswatch_self(path, MIME_FSWATCH_MODIFY);
 }

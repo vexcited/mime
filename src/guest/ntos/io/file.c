@@ -372,7 +372,8 @@ static NTSTATUS rw_file(BOOLEAN write, HANDLE handle, HANDLE event, PVOID apc_ro
         PUCHAR bounce = nullptr;
         ULONG bounce_size = at_end ? IO_APPEND_ATOMIC : IO_BOUNCE_SIZE;
         if (mode == UserMode && length) {
-            bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, length < bounce_size ? length : bounce_size, KI_TAG('I', 'o', 'B', 'n'));
+            bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED,
+                                     length < bounce_size ? length : bounce_size, KI_TAG('I', 'o', 'B', 'n'));
             if (!bounce) {
                 unlock_file(file);
                 ObDereferenceObject(file);

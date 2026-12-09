@@ -67,6 +67,9 @@ typedef struct NetSocket {
     bool echo;               /* an icmp echo of MIME_HC_NET_ECHO. */
     uint16_t echo_id, echo_sequence;
     uint8_t recv_info; /* the MIME_NET_OPT_RECV_* asked, a bit each from the first. */
+#ifndef __APPLE__
+    uint32_t armed_events; /* last EPOLLONESHOT mask armed on g_kq, cleared when watch_thread fires. */
+#endif
 } NetSocket;
 
 typedef struct NetResolve {
@@ -341,10 +344,15 @@ static void *watch_thread(void *arg)
             }
             NetSocket *s = lookup(events[i].data.u64);
 #endif
-            if (s && !s->queued) {
-                s->queued = true;
-                push_ring(socket_id(s));
-                raise = true;
+            if (s) {
+#ifndef __APPLE__
+                s->armed_events = 0;
+#endif
+                if (!s->queued) {
+                    s->queued = true;
+                    push_ring(socket_id(s));
+                    raise = true;
+                }
             }
         }
         pthread_mutex_unlock(&g_lock);
@@ -417,6 +425,9 @@ static NetSocket *add_socket(int fd, bool stream)
         s->severed = false;
         s->echo = false;
         s->recv_info = 0;
+#ifndef __APPLE__
+        s->armed_events = 0;
+#endif
         return s;
     }
     return nullptr;
@@ -454,7 +465,22 @@ static void close_socket(NetSocket *s)
     close(s->fd);
     s->fd = -1;
     s->queued = false;
+#ifndef __APPLE__
+    s->armed_events = 0;
+#endif
 }
+
+#ifndef __APPLE__
+static void arm_epoll(NetSocket *s, uint32_t events)
+{
+    if (s->armed_events == events)
+        return;
+    struct epoll_event ev = {.events = events, .data.u64 = socket_id(s)};
+    if (epoll_ctl(g_kq, EPOLL_CTL_MOD, s->fd, &ev) == 0 ||
+        (errno == ENOENT && epoll_ctl(g_kq, EPOLL_CTL_ADD, s->fd, &ev) == 0))
+        s->armed_events = events;
+}
+#endif
 
 /* ------------------------------------------------------------ operations. */
 
@@ -563,6 +589,24 @@ static uint64_t net_recv(MimeVm *vm, NetSocket *s, uint64_t pa, uint64_t len, ui
         return MIME_HC_STATUS_INVALID;
     if (s->severed)
         return fail(value, 10053);
+    /* plain TCP stream receive skips sockaddr zeroing and msghdr setup. */
+    if (s->stream && !addr_pa && !info_pa) {
+        ssize_t n = recv(s->fd, data, len, host_flags(flags));
+        if (n < 0)
+            return fail_errno(value);
+        uint64_t out = (uint64_t)n;
+#ifndef __APPLE__
+        if (n > 0 && (flags & MIME_NET_RECV_REARM) && g_kq >= 0) {
+            int avail = 0;
+            bool more = ioctl(s->fd, FIONREAD, &avail) == 0 && avail > 0;
+            uint32_t ev = EPOLLONESHOT | EPOLLRDHUP | (more ? 0u : EPOLLIN);
+            arm_epoll(s, ev);
+            out |= MIME_NET_RECV_REARMED | (more ? MIME_NET_RECV_MORE : 0ull);
+        }
+#endif
+        *value = out;
+        return MIME_HC_STATUS_OK;
+    }
     struct sockaddr_storage ss;
     struct iovec iov = {data, len};
     struct msghdr msg = {};
@@ -806,7 +850,7 @@ static uint16_t readiness(NetSocket *s, short revents, int32_t *error)
     return r;
 }
 
-static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, bool arm, uint64_t *value)
+static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, uint64_t arm, uint64_t *value)
 {
     if (count > NET_MAX_POLL)
         return MIME_HC_STATUS_INVALID;
@@ -857,10 +901,11 @@ static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, bool arm, uint
         bool read_done = e->revents & (MIME_NET_READ | MIME_NET_HUP | MIME_NET_ERROR | MIME_NET_INVALID);
         bool write_done = e->revents & (MIME_NET_WRITE | MIME_NET_ERROR | MIME_NET_INVALID);
         bool hup_done = e->revents & (MIME_NET_RDHUP | MIME_NET_HUP | MIME_NET_ERROR | MIME_NET_INVALID);
-        if (((e->events & MIME_NET_READ) && read_done) || ((e->events & MIME_NET_WRITE) && write_done) ||
-            ((e->events & MIME_NET_RDHUP) && hup_done))
+        bool entry_ready = ((e->events & MIME_NET_READ) && read_done) || ((e->events & MIME_NET_WRITE) && write_done) ||
+                           ((e->events & MIME_NET_RDHUP) && hup_done);
+        if (entry_ready)
             ready++;
-        if (!arm || !socks[i])
+        if (!arm || !socks[i] || (arm == MIME_NET_POLL_ARM_IF_IDLE && entry_ready))
             continue;
         /* armed even when ready: a watch that fires at once costs a wakeup, a missed one a stall. */
 #ifdef __APPLE__
@@ -871,14 +916,13 @@ static uint64_t net_poll(MimeVm *vm, uint64_t pa, uint64_t count, bool arm, uint
             EV_SET(&changes[nchanges++], fds[i].fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, udata);
 #else
         /* one watch per descriptor: both directions at once, until it fires. */
-        struct epoll_event ev = {.events = EPOLLONESHOT | EPOLLRDHUP, .data.u64 = e->socket};
+        uint32_t ev = EPOLLONESHOT | EPOLLRDHUP;
         if (e->events & MIME_NET_READ)
-            ev.events |= EPOLLIN;
+            ev |= EPOLLIN;
         if (e->events & MIME_NET_WRITE)
-            ev.events |= EPOLLOUT;
-        if ((e->events & (MIME_NET_READ | MIME_NET_WRITE | MIME_NET_RDHUP)) &&
-            epoll_ctl(g_kq, EPOLL_CTL_MOD, fds[i].fd, &ev) != 0 && errno == ENOENT)
-            epoll_ctl(g_kq, EPOLL_CTL_ADD, fds[i].fd, &ev);
+            ev |= EPOLLOUT;
+        if (e->events & (MIME_NET_READ | MIME_NET_WRITE | MIME_NET_RDHUP))
+            arm_epoll(socks[i], ev);
 #endif
     }
 #ifdef __APPLE__
@@ -940,6 +984,79 @@ static bool localhost(const char *name)
     return (n == 9 && !strncasecmp(name, "localhost", 9)) || (n > 10 && !strncasecmp(name + n - 10, ".localhost", 10));
 }
 
+static void fill_resolve_list(NetResolve *r, const struct addrinfo *list)
+{
+    for (const struct addrinfo *ai = list; ai && r->count < NET_MAX_ANSWERS; ai = ai->ai_next) {
+        if (ai->ai_family != AF_INET && ai->ai_family != AF_INET6)
+            continue;
+        MimeNetAddr a;
+        from_host(ai->ai_addr, &a);
+        bool seen = false;
+        for (uint32_t i = 0; i < r->count && !seen; i++)
+            seen = !memcmp(&r->addrs[i], &a, sizeof(a));
+        if (!seen)
+            r->addrs[r->count++] = a;
+    }
+    if (!r->count)
+        r->error = 11004;
+}
+
+static bool try_resolve_local(NetResolve *r)
+{
+    struct sockaddr_in in = {.sin_family = AF_INET};
+    struct sockaddr_in6 in6 = {.sin6_family = AF_INET6};
+    if (inet_pton(AF_INET, r->name, &in.sin_addr) == 1) {
+        if (r->family == AF_INET6)
+            r->error = 11001;
+        else {
+            from_host((const struct sockaddr *)&in, &r->addrs[0]);
+            r->count = 1;
+        }
+        return true;
+    }
+    if (inet_pton(AF_INET6, r->name, &in6.sin6_addr) == 1) {
+        if (r->family == AF_INET)
+            r->error = 11001;
+        else {
+            from_host((const struct sockaddr *)&in6, &r->addrs[0]);
+            r->count = 1;
+        }
+        return true;
+    }
+    if (!localhost(r->name))
+        return false;
+    /* cache localhost addresses once per family to avoid spawning a thread and raising a guest IRQ. */
+    static struct {
+        bool ready;
+        int32_t error;
+        uint32_t count;
+        MimeNetAddr addrs[8];
+    } local_cache[3];
+    int slot = r->family == AF_INET ? 1 : r->family == AF_INET6 ? 2 : 0;
+    if (!local_cache[slot].ready) {
+        struct addrinfo hints = {.ai_family = r->family, .ai_socktype = SOCK_STREAM, .ai_flags = AI_ADDRCONFIG};
+        struct addrinfo *list = nullptr;
+        int e = getaddrinfo("localhost", nullptr, &hints, &list);
+        if (e) {
+            local_cache[slot].error = resolve_error(e);
+        } else {
+            NetResolve tmp = {};
+            fill_resolve_list(&tmp, list);
+            freeaddrinfo(list);
+            local_cache[slot].error = tmp.error;
+            local_cache[slot].count = tmp.count < 8 ? tmp.count : 8;
+            if (local_cache[slot].count)
+                memcpy(local_cache[slot].addrs, tmp.addrs, local_cache[slot].count * sizeof(MimeNetAddr));
+        }
+        local_cache[slot].ready = true;
+    }
+    r->error = local_cache[slot].error;
+    r->count = local_cache[slot].count;
+    if (r->count)
+        memcpy(r->addrs, local_cache[slot].addrs, r->count * sizeof(MimeNetAddr));
+    return true;
+}
+
 static void *resolve_thread(void *arg)
 {
     NetResolve *r = arg;
@@ -955,19 +1072,7 @@ static void *resolve_thread(void *arg)
     if (e) {
         r->error = resolve_error(e);
     } else {
-        for (struct addrinfo *ai = list; ai && r->count < NET_MAX_ANSWERS; ai = ai->ai_next) {
-            if (ai->ai_family != AF_INET && ai->ai_family != AF_INET6)
-                continue;
-            MimeNetAddr a;
-            from_host(ai->ai_addr, &a);
-            bool seen = false;
-            for (uint32_t i = 0; i < r->count && !seen; i++)
-                seen = !memcmp(&r->addrs[i], &a, sizeof(a));
-            if (!seen)
-                r->addrs[r->count++] = a;
-        }
-        if (!r->count)
-            r->error = 11004;
+        fill_resolve_list(r, list);
         freeaddrinfo(list);
     }
     r->done = true;
@@ -993,12 +1098,17 @@ static uint64_t net_resolve(MimeVm *vm, uint64_t pa, uint64_t len, uint64_t fami
     if (!g_next_resolve)
         g_next_resolve = 1;
     r->id = g_next_resolve;
+    r->next = g_resolves;
+    g_resolves = r;
+    if (try_resolve_local(r)) {
+        r->done = true;
+        *value = r->id | MIME_NET_RESOLVED;
+        return MIME_HC_STATUS_OK;
+    }
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_t thread;
-    r->next = g_resolves;
-    g_resolves = r;
     if (pthread_create(&thread, &attr, resolve_thread, r)) {
         g_resolves = r->next;
         free(r);
@@ -1684,7 +1794,7 @@ uint64_t mime_net_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
         status = net_option(s, regs[2], regs[3] != 0, regs[4], &value);
         break;
     case MIME_HC_NET_POLL:
-        status = g_kq >= 0 ? net_poll(vm, regs[1], regs[2], regs[3] != 0, &value) : MIME_HC_STATUS_OK;
+        status = g_kq >= 0 ? net_poll(vm, regs[1], regs[2], regs[3], &value) : MIME_HC_STATUS_OK;
         break;
     case MIME_HC_NET_EVENTS:
         status = net_events(vm, regs[1], regs[2], &value);

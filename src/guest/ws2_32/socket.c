@@ -985,16 +985,18 @@ static void WSAAPI get_accept_ex_sockaddrs(PVOID buffer, DWORD receive_length, D
 /* the connection ends gracefully; the socket cannot be reused, which TF_REUSE_SOCKET would ask for. */
 static BOOL WSAAPI disconnect_ex(SOCKET s, LPOVERLAPPED overlapped, DWORD flags, DWORD reserved)
 {
+    if ((flags & ~2u) || reserved) {
+        SetLastError(WSAEINVAL);
+        return FALSE;
+    }
     if (shutdown(s, SD_SEND))
         return FALSE;
     if (overlapped) {
         ULONG64 zero = 0;
-        int error = afd_overlapped((HANDLE)s, IOCTL_AFD_COMPLETE, &zero, sizeof(zero), (LPWSAOVERLAPPED)overlapped,
-                                   nullptr, nullptr);
-        if (error && error != WSA_IO_PENDING) {
-            SetLastError(error);
-            return FALSE;
-        }
+        int error = afd_overlapped((HANDLE)s, IOCTL_AFD_COMPLETE_ASYNC, &zero, sizeof(zero),
+                                   (LPWSAOVERLAPPED)overlapped, nullptr, nullptr);
+        SetLastError(error);
+        return !error;
     }
     return TRUE;
 }

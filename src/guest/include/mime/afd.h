@@ -33,6 +33,7 @@
 #define IOCTL_AFD_CONFIG MIME_AFD_IOCTL(0x811)        /* out MIME_AFD_CONFIG and its arrays */
 #define IOCTL_AFD_SOCKETS MIME_AFD_IOCTL(0x812)       /* out MIME_AFD_SOCKET_INFO list of every open socket */
 #define IOCTL_AFD_ECHO MIME_AFD_IOCTL(0x813)          /* in MIME_AFD_ECHO, out MIME_AFD_ECHO_RESULT, pends */
+#define IOCTL_AFD_COMPLETE_ASYNC MIME_AFD_IOCTL(0x814) /* in ULONG64 information, completes as pending */
 
 /* a Windows sockaddr_in or sockaddr_in6, the host's MimeNetAddr. */
 typedef struct MIME_AFD_ADDRESS {

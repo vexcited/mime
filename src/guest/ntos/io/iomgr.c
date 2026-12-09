@@ -86,9 +86,106 @@ NTSTATUS IoCreateDriver(PCWSTR name, PDRIVER_INITIALIZE init, PDRIVER_OBJECT *ou
     return STATUS_SUCCESS;
 }
 
+static KSPIN_LOCK g_io_database_lock;
+
 static PDEVOBJ_EXTENSION device_extension_of(PDEVICE_OBJECT device)
 {
     return device->DeviceObjectExtension;
+}
+
+static BOOLEAN driver_ready_to_unload_locked(PDRIVER_OBJECT driver)
+{
+    if (!driver || !driver->DriverUnload || !driver->DriverSection)
+        return FALSE;
+    if (driver->Flags & DRVO_UNLOAD_INVOKED)
+        return FALSE;
+    if ((driver->Flags & DRVO_BASE_FILESYSTEM_DRIVER_) && driver->DeviceObject)
+        return FALSE;
+    for (PDEVICE_OBJECT d = driver->DeviceObject; d; d = d->NextDevice) {
+        PDEVOBJ_EXTENSION ext = device_extension_of(d);
+        if (d->ReferenceCount != 0 || d->AttachedDevice || (ext && (ext->ExtensionFlags & DOE_DELETE_PENDING)))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+BOOLEAN IopCheckUnloadDriver(PDRIVER_OBJECT driver)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_io_database_lock, &irql);
+    if (driver->Flags & DRVO_UNLOAD_INVOKED) {
+        KeReleaseSpinLock(&g_io_database_lock, irql);
+        return FALSE;
+    }
+    for (PDEVICE_OBJECT d = driver->DeviceObject; d; d = d->NextDevice) {
+        PDEVOBJ_EXTENSION ext = device_extension_of(d);
+        if (ext)
+            ext->ExtensionFlags |= DOE_UNLOAD_PENDING;
+    }
+    BOOLEAN unload_now = driver_ready_to_unload_locked(driver);
+    if (unload_now)
+        driver->Flags |= DRVO_UNLOAD_INVOKED;
+    KeReleaseSpinLock(&g_io_database_lock, irql);
+    return unload_now;
+}
+
+static void complete_unload_or_delete(PDEVICE_OBJECT device)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_io_database_lock, &irql);
+    PDEVOBJ_EXTENSION ext = device_extension_of(device);
+    PDRIVER_OBJECT driver = device->DriverObject;
+    BOOLEAN do_delete = ext && (ext->ExtensionFlags & DOE_DELETE_PENDING) && device->ReferenceCount == 0 &&
+                        !device->AttachedDevice;
+    BOOLEAN had_unload_pending = ext && (ext->ExtensionFlags & DOE_UNLOAD_PENDING) != 0;
+    if (do_delete) {
+        ext->ExtensionFlags &= ~DOE_DELETE_PENDING;
+        PDEVICE_OBJECT *link = &driver->DeviceObject;
+        while (*link && *link != device)
+            link = &(*link)->NextDevice;
+        if (*link)
+            *link = device->NextDevice;
+        device->NextDevice = nullptr;
+    }
+    if (driver && (do_delete || had_unload_pending))
+        ObReferenceObject(driver);
+    KeReleaseSpinLock(&g_io_database_lock, irql);
+
+    if (do_delete) {
+        PoRunDownDeviceObject(device);
+        ObMakeTemporaryObject(device);
+        ObDereferenceObject(device);
+    }
+    if (!driver || (!do_delete && !had_unload_pending))
+        return;
+
+    BOOLEAN do_unload = FALSE;
+    if (had_unload_pending) {
+        KeAcquireSpinLock(&g_io_database_lock, &irql);
+        if (driver_ready_to_unload_locked(driver)) {
+            driver->Flags |= DRVO_UNLOAD_INVOKED;
+            do_unload = TRUE;
+        }
+        KeReleaseSpinLock(&g_io_database_lock, irql);
+    }
+    if (do_unload)
+        IopCompleteDriverUnload(driver);
+    else
+        ObDereferenceObject(driver);
+}
+
+static void decrement_device_ref(PDEVICE_OBJECT device)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_io_database_lock, &irql);
+    if (device->ReferenceCount > 0)
+        device->ReferenceCount--;
+    PDEVOBJ_EXTENSION ext = device_extension_of(device);
+    BOOLEAN check = device->ReferenceCount == 0 && ext &&
+                    (ext->ExtensionFlags & (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING));
+    KeReleaseSpinLock(&g_io_database_lock, irql);
+    if (check)
+        complete_unload_or_delete(device);
 }
 
 NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT driver, ULONG extension_size, PUNICODE_STRING name, ULONG type,
@@ -119,8 +216,11 @@ NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT driver, ULONG extension_size, PUNIC
     ext->DeviceObject = device;
     device->DeviceObjectExtension = ext;
     KeInitializeEvent(&device->DeviceLock, SynchronizationEvent, TRUE);
+    KIRQL irql;
+    KeAcquireSpinLock(&g_io_database_lock, &irql);
     device->NextDevice = driver->DeviceObject;
     driver->DeviceObject = device;
+    KeReleaseSpinLock(&g_io_database_lock, irql);
     if (name && name->Length) {
         OBJECT_ATTRIBUTES oa;
         InitializeObjectAttributes(&oa, name, OBJ_PERMANENT | OBJ_KERNEL_HANDLE, nullptr, nullptr);
@@ -137,16 +237,15 @@ NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT driver, ULONG extension_size, PUNIC
 
 void NTAPI IoDeleteDevice(PDEVICE_OBJECT device)
 {
-    PDRIVER_OBJECT driver = device->DriverObject;
-    PDEVICE_OBJECT *link = &driver->DeviceObject;
-    while (*link && *link != device)
-        link = &(*link)->NextDevice;
-    if (*link)
-        *link = device->NextDevice;
-    PoRunDownDeviceObject(device);
-    /* a named device leaves the namespace with its last reference, as on windows. */
-    ObMakeTemporaryObject(device);
-    ObDereferenceObject(device);
+    KIRQL irql;
+    KeAcquireSpinLock(&g_io_database_lock, &irql);
+    PDEVOBJ_EXTENSION ext = device_extension_of(device);
+    if (ext)
+        ext->ExtensionFlags |= DOE_DELETE_PENDING;
+    BOOLEAN ready = device->ReferenceCount == 0 && !device->AttachedDevice;
+    KeReleaseSpinLock(&g_io_database_lock, irql);
+    if (ready)
+        complete_unload_or_delete(device);
 }
 
 PDEVICE_OBJECT NTAPI IoGetAttachedDevice(PDEVICE_OBJECT device)
@@ -158,20 +257,31 @@ PDEVICE_OBJECT NTAPI IoGetAttachedDevice(PDEVICE_OBJECT device)
 
 PDEVICE_OBJECT NTAPI IoAttachDeviceToDeviceStack(PDEVICE_OBJECT source, PDEVICE_OBJECT target)
 {
+    KIRQL irql;
+    KeAcquireSpinLock(&g_io_database_lock, &irql);
     PDEVICE_OBJECT top = IoGetAttachedDevice(target);
     top->AttachedDevice = source;
     source->StackSize = (CCHAR)(top->StackSize + 1);
     if (device_extension_of(source))
         device_extension_of(source)->AttachedTo = top;
+    KeReleaseSpinLock(&g_io_database_lock, irql);
     return top;
 }
 
 void NTAPI IoDetachDevice(PDEVICE_OBJECT target)
 {
+    KIRQL irql;
+    KeAcquireSpinLock(&g_io_database_lock, &irql);
     PDEVICE_OBJECT above = target->AttachedDevice;
     if (above && device_extension_of(above))
         device_extension_of(above)->AttachedTo = nullptr;
     target->AttachedDevice = nullptr;
+    PDEVOBJ_EXTENSION ext = device_extension_of(target);
+    BOOLEAN check = target->ReferenceCount == 0 && ext &&
+                    (ext->ExtensionFlags & (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING));
+    KeReleaseSpinLock(&g_io_database_lock, irql);
+    if (check)
+        complete_unload_or_delete(target);
 }
 
 /* the next device down the stack, referenced. */
@@ -553,10 +663,22 @@ static NTSTATUS parse_device(PVOID object, PVOID type, ULONG attributes, PUNICOD
         *found = device;
         return STATUS_SUCCESS;
     }
+    KIRQL irql;
+    KeAcquireSpinLock(&g_io_database_lock, &irql);
+    PDEVOBJ_EXTENSION ext = device_extension_of(device);
+    if (ext && (ext->ExtensionFlags & (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING))) {
+        KeReleaseSpinLock(&g_io_database_lock, irql);
+        return STATUS_NO_SUCH_DEVICE;
+    }
+    device->ReferenceCount++;
+    KeReleaseSpinLock(&g_io_database_lock, irql);
+
     PFILE_OBJECT file;
     NTSTATUS status = ObCreateObject(IoFileObjectTypeObject, nullptr, KernelMode, sizeof(FILE_OBJECT), (PVOID *)&file);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        decrement_device_ref(device);
         return status;
+    }
     memset(file, 0, sizeof(*file));
     file->Type = IO_TYPE_FILE;
     file->Size = sizeof(FILE_OBJECT);
@@ -582,7 +704,9 @@ static NTSTATUS parse_device(PVOID object, PVOID type, ULONG attributes, PUNICOD
     if (remaining->Length) {
         file->FileName.Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, remaining->Length + sizeof(WCHAR), KI_TAG('I', 'o', 'F', 'n'));
         if (!file->FileName.Buffer) {
+            file->DeviceObject = nullptr;
             ObDereferenceObject(file);
+            decrement_device_ref(device);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         memcpy(file->FileName.Buffer, remaining->Buffer, remaining->Length);
@@ -619,6 +743,7 @@ static NTSTATUS parse_device(PVOID object, PVOID type, ULONG attributes, PUNICOD
         file->FileName.Length = file->FileName.MaximumLength = 0;
         file->DeviceObject = nullptr; /* never opened, no close irp. */
         ObDereferenceObject(file);
+        decrement_device_ref(device);
         complete->Buffer = text;
         complete->Length = length;
         complete->MaximumLength = (USHORT)(length + sizeof(WCHAR));
@@ -627,6 +752,7 @@ static NTSTATUS parse_device(PVOID object, PVOID type, ULONG attributes, PUNICOD
     if (!NT_SUCCESS(status)) {
         file->DeviceObject = nullptr; /* never opened, no close irp. */
         ObDereferenceObject(file);
+        decrement_device_ref(device);
         return status;
     }
     file->Flags |= FO_HANDLE_CREATED;
@@ -647,10 +773,15 @@ static void file_close(PEPROCESS process, PVOID object, ULONG handle_count)
 
 void FsRtlpFreeFileObjectExtension(PFILE_OBJECT file);
 
+#define FO_STREAM_FILE_ 0x00000100
+
 static void file_delete(PVOID object)
 {
     PFILE_OBJECT file = object;
-    if (file->DeviceObject && (file->Flags & FO_HANDLE_CREATED))
+    PDEVICE_OBJECT device = file->DeviceObject;
+    BOOLEAN created = (file->Flags & FO_HANDLE_CREATED) != 0;
+    BOOLEAN stream = (file->Flags & FO_STREAM_FILE_) != 0;
+    if (device && created)
         IopSynchronousRequest(file, IRP_MJ_CLOSE, 0, nullptr, 0, nullptr, nullptr);
     if (file->RelatedFileObject)
         ObDereferenceObject(file->RelatedFileObject);
@@ -658,6 +789,8 @@ static void file_delete(PVOID object)
         ExFreePool(file->FileName.Buffer);
     IopReleaseCompletion(file);
     FsRtlpFreeFileObjectExtension(file);
+    if (device && created && !stream)
+        decrement_device_ref(device);
 }
 
 static PVOID file_wait_object(PVOID object)

@@ -690,6 +690,284 @@ NTSTATUS NTAPI NtPlugPlayControl(ULONG klass, PVOID user_buffer, ULONG length)
  * requests here in a 32-bit process: a buffered control whose function is the class and whose buffer is the request.
  * a small buffer is told in the request itself, since a failed control gives no data back.
  */
+/* Windows cfgmgr32 PiCMGetDeviceIdList (0x00470803), PiCMGetDeviceInterfaceList (0x00470807), PiCMGetObjectProperty (0x00470813). */
+#define IOCTL_CM_GET_DEVICE_ID_LIST 0x00470803u
+#define IOCTL_CM_GET_DEVICE_INTERFACE_LIST 0x00470807u
+#define IOCTL_CM_GET_OBJECT_PROPERTY 0x00470813u
+
+typedef struct __attribute__((packed)) CM_DEVICE_LIST_IN {
+    ULONG Size;
+    ULONG Flags;
+    ULONG64 FilterPtr;
+    ULONG FilterBytes;
+    ULONG OutHeaderSize;
+} CM_DEVICE_LIST_IN;
+MIME_STATIC_ASSERT(sizeof(CM_DEVICE_LIST_IN) == 24, "CM_DEVICE_LIST_IN");
+
+typedef struct __attribute__((packed)) CM_INTERFACE_LIST_IN {
+    ULONG Size;
+    ULONG Flags;
+    GUID ClassGuid;
+    ULONG64 InstancePtr;
+    ULONG InstanceBytes;
+    ULONG OutHeaderSize;
+} CM_INTERFACE_LIST_IN;
+MIME_STATIC_ASSERT(sizeof(CM_INTERFACE_LIST_IN) == 40, "CM_INTERFACE_LIST_IN");
+
+typedef struct __attribute__((packed)) CM_OBJECT_PROP_IN {
+    ULONG Size;
+    ULONG Flags;
+    ULONG ObjectType;
+    ULONG Reserved0;
+    ULONG64 ObjectIdPtr;
+    ULONG ObjectIdBytes;
+    GUID PropFmtId;
+    ULONG PropPid;
+    ULONG Reserved1[5];
+    ULONG OutHeaderSize;
+} CM_OBJECT_PROP_IN;
+MIME_STATIC_ASSERT(sizeof(CM_OBJECT_PROP_IN) == 72, "CM_OBJECT_PROP_IN");
+
+static BOOLEAN prefix_matches(PCWSTR text, PCWSTR prefix)
+{
+    while (*prefix) {
+        WCHAR a = *text, b = *prefix;
+        if (a >= L'A' && a <= L'Z')
+            a += 32;
+        if (b >= L'A' && b <= L'Z')
+            b += 32;
+        if (a != b)
+            return FALSE;
+        text++;
+        prefix++;
+    }
+    return *text == 0 || *text == L'\\';
+}
+
+static NTSTATUS cm_get_device_id_list(PIRP irp, PIO_STACK_LOCATION stack, ULONG_PTR *information)
+{
+    ULONG in_len = stack->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
+    PVOID sys_buf = irp->AssociatedIrp.SystemBuffer;
+    if (!sys_buf || in_len != sizeof(CM_DEVICE_LIST_IN) || out_len < 20 || out_len > 0x100000)
+        return STATUS_INVALID_PARAMETER;
+    CM_DEVICE_LIST_IN in;
+    memcpy(&in, sys_buf, sizeof(in));
+    if (in.Size != sizeof(CM_DEVICE_LIST_IN) || in.OutHeaderSize != 20)
+        return STATUS_INVALID_PARAMETER;
+    WCHAR filter[INSTANCE_CHARS] = {};
+    if (in.FilterPtr && in.FilterBytes >= sizeof(WCHAR)) {
+        ULONG copy_bytes = in.FilterBytes;
+        if (copy_bytes > (INSTANCE_CHARS - 1) * sizeof(WCHAR))
+            copy_bytes = (INSTANCE_CHARS - 1) * sizeof(WCHAR);
+        NTSTATUS status = KiCopyFromUser(filter, (PVOID)(ULONG_PTR)in.FilterPtr, copy_bytes);
+        if (!NT_SUCCESS(status))
+            return status;
+        filter[INSTANCE_CHARS - 1] = 0;
+    }
+    ULONG capacity = (out_len - 20) / sizeof(WCHAR);
+    SIZE_T req_size = sizeof(MIME_PNP_REQUEST) + (SIZE_T)capacity * sizeof(WCHAR);
+    MIME_PNP_REQUEST *r = ExAllocatePool2(POOL_FLAG_NON_PAGED, req_size, KI_TAG('P', 'n', 'p', 'D'));
+    if (!r)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    memset(r, 0, sizeof(MIME_PNP_REQUEST));
+    ULONG at = 0;
+    ULONG kind = in.Flags & 0xFFu;
+    lock();
+    for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
+        DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
+        if (kind == 1 && filter[0] && !prefix_matches(d->Instance, filter))
+            continue;
+        append(r, capacity, &at, nullptr, d->Instance);
+    }
+    unlock();
+    r->OutChars = at + 1;
+    NTSTATUS result_status = STATUS_SUCCESS;
+    ULONG data_bytes = r->OutChars * sizeof(WCHAR);
+    if (out_len - 20 < data_bytes || r->OutChars > capacity)
+        result_status = STATUS_BUFFER_TOO_SMALL;
+    else
+        r->Out[at] = 0;
+    ULONG hdr[5] = {20, (ULONG)result_status, data_bytes, 0, 0};
+    memcpy(sys_buf, hdr, sizeof(hdr));
+    if (NT_SUCCESS(result_status) && data_bytes)
+        memcpy((PUCHAR)sys_buf + 16, r->Out, data_bytes);
+    *information = (NT_SUCCESS(result_status) ? data_bytes : 0) + 20;
+    ExFreePool(r);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS cm_get_device_interface_list(PIRP irp, PIO_STACK_LOCATION stack, ULONG_PTR *information)
+{
+    ULONG in_len = stack->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
+    PVOID sys_buf = irp->AssociatedIrp.SystemBuffer;
+    if (!sys_buf || in_len != sizeof(CM_INTERFACE_LIST_IN) || out_len < 20 || out_len > 0x100000)
+        return STATUS_INVALID_PARAMETER;
+    CM_INTERFACE_LIST_IN in;
+    memcpy(&in, sys_buf, sizeof(in));
+    if (in.Size != sizeof(CM_INTERFACE_LIST_IN) || in.OutHeaderSize != 20 || (in.Flags & ~0x10000u))
+        return STATUS_INVALID_PARAMETER;
+    ULONG capacity = (out_len - 20) / sizeof(WCHAR);
+    SIZE_T req_size = sizeof(MIME_PNP_REQUEST) + (SIZE_T)capacity * sizeof(WCHAR);
+    MIME_PNP_REQUEST *r = ExAllocatePool2(POOL_FLAG_NON_PAGED, req_size, KI_TAG('P', 'n', 'p', 'I'));
+    if (!r)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    memset(r, 0, sizeof(MIME_PNP_REQUEST));
+    r->Class = in.ClassGuid;
+    if (in.InstancePtr && in.InstanceBytes >= sizeof(WCHAR)) {
+        ULONG copy_bytes = in.InstanceBytes;
+        if (copy_bytes > (INSTANCE_CHARS - 1) * sizeof(WCHAR))
+            copy_bytes = (INSTANCE_CHARS - 1) * sizeof(WCHAR);
+        NTSTATUS status = KiCopyFromUser(r->Instance, (PVOID)(ULONG_PTR)in.InstancePtr, copy_bytes);
+        if (!NT_SUCCESS(status)) {
+            ExFreePool(r);
+            return status;
+        }
+        r->Instance[INSTANCE_CHARS - 1] = 0;
+    }
+    lock();
+    NTSTATUS result_status = answer(r, capacity, MIME_PNP_LIST_INTERFACES);
+    unlock();
+    ULONG data_bytes = r->OutChars * sizeof(WCHAR);
+    if (out_len - 20 < data_bytes)
+        result_status = STATUS_BUFFER_TOO_SMALL;
+    ULONG hdr[5] = {20, (ULONG)result_status, data_bytes, 0, 0};
+    memcpy(sys_buf, hdr, sizeof(hdr));
+    if (NT_SUCCESS(result_status) && data_bytes)
+        memcpy((PUCHAR)sys_buf + 16, r->Out, data_bytes);
+    *information = (NT_SUCCESS(result_status) ? data_bytes : 0) + 20;
+    ExFreePool(r);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS cm_get_object_property(PIRP irp, PIO_STACK_LOCATION stack, ULONG_PTR *information)
+{
+    ULONG in_len = stack->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
+    PVOID sys_buf = irp->AssociatedIrp.SystemBuffer;
+    if (!sys_buf || in_len != sizeof(CM_OBJECT_PROP_IN) || out_len < 20 || out_len > 0x100000)
+        return STATUS_INVALID_PARAMETER;
+    CM_OBJECT_PROP_IN in;
+    memcpy(&in, sys_buf, sizeof(in));
+    if (in.Size != sizeof(CM_OBJECT_PROP_IN) || in.OutHeaderSize != 20)
+        return STATUS_INVALID_PARAMETER;
+    WCHAR obj_id[INSTANCE_CHARS] = {};
+    if (in.ObjectIdPtr && in.ObjectIdBytes >= sizeof(WCHAR)) {
+        ULONG copy_bytes = in.ObjectIdBytes;
+        if (copy_bytes > (INSTANCE_CHARS - 1) * sizeof(WCHAR))
+            copy_bytes = (INSTANCE_CHARS - 1) * sizeof(WCHAR);
+        NTSTATUS status = KiCopyFromUser(obj_id, (PVOID)(ULONG_PTR)in.ObjectIdPtr, copy_bytes);
+        if (!NT_SUCCESS(status))
+            return status;
+        obj_id[INSTANCE_CHARS - 1] = 0;
+    }
+    static const GUID devkey_device = {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}};
+    static const GUID devkey_inst = {0x78c34fc8, 0x104a, 0x4aca, {0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57}};
+    static const GUID devkey_driver = {0xa8b865dd, 0x2e3d, 0x4094, {0xad, 0x97, 0xe5, 0x93, 0xa7, 0x0c, 0x75, 0xd6}};
+    NTSTATUS result_status = STATUS_OBJECT_NAME_NOT_FOUND;
+    ULONG data_bytes = 0, prop_type = 0;
+    UCHAR local[1024];
+    if (!memcmp(&in.PropFmtId, &devkey_inst, sizeof(GUID)) && in.PropPid == 256 && obj_id[0]) {
+        data_bytes = (ULONG)(wcslen(obj_id) + 1) * sizeof(WCHAR);
+        if (data_bytes <= sizeof(local)) {
+            memcpy(local, obj_id, data_bytes);
+            prop_type = 18; /* DEVPROP_TYPE_STRING */
+            result_status = STATUS_SUCCESS;
+        }
+    } else if (!memcmp(&in.PropFmtId, &devkey_device, sizeof(GUID)) && obj_id[0]) {
+        PCWSTR val_name = nullptr;
+        switch (in.PropPid) {
+        case 2: val_name = L"DeviceDesc"; prop_type = 18; break;
+        case 3: val_name = L"HardwareID"; prop_type = 0x2012; break;
+        case 4: val_name = L"CompatibleIDs"; prop_type = 0x2012; break;
+        case 6: val_name = L"Service"; prop_type = 18; break;
+        case 9: val_name = L"Class"; prop_type = 18; break;
+        case 11: val_name = L"Driver"; prop_type = 18; break;
+        case 13: val_name = L"Mfg"; prop_type = 18; break;
+        case 14: val_name = L"FriendlyName"; prop_type = 18; break;
+        case 15: val_name = L"LocationInformation"; prop_type = 18; break;
+        default: break;
+        }
+        if (val_name) {
+            WCHAR path[INSTANCE_CHARS + 64] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\";
+            wcscat(path, obj_id);
+            ExAcquireFastMutex(&CmpLock);
+            CM_NODE *node = CmpOpenPath(path, FALSE);
+            if (node) {
+                CM_VALUE *v = CmpFindValue(node, val_name, (ULONG)wcslen(val_name));
+                if (v && v->Data && v->DataLength && v->DataLength <= sizeof(local)) {
+                    memcpy(local, v->Data, v->DataLength);
+                    data_bytes = v->DataLength;
+                    result_status = STATUS_SUCCESS;
+                }
+            }
+            CmpUnlock();
+        }
+    } else if (!memcmp(&in.PropFmtId, &devkey_driver, sizeof(GUID)) && obj_id[0]) {
+        PCWSTR cls_val = nullptr, enum_fallback = nullptr;
+        switch (in.PropPid) {
+        case 3: cls_val = L"DriverVersion"; prop_type = 18; break;
+        case 4: cls_val = L"DriverDesc"; enum_fallback = L"DeviceDesc"; prop_type = 18; break;
+        case 9: cls_val = L"ProviderName"; enum_fallback = L"Mfg"; prop_type = 18; break;
+        default: break;
+        }
+        if (cls_val) {
+            WCHAR path[INSTANCE_CHARS + 64] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\";
+            wcscat(path, obj_id);
+            ExAcquireFastMutex(&CmpLock);
+            CM_NODE *node = CmpOpenPath(path, FALSE);
+            if (node) {
+                CM_VALUE *drv = CmpFindValue(node, L"Driver", 6);
+                if (drv && drv->Data && drv->DataLength >= sizeof(WCHAR) && drv->DataLength < 128 * sizeof(WCHAR)) {
+                    WCHAR cpath[256] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Class\\";
+                    ULONG chars = drv->DataLength / sizeof(WCHAR);
+                    const WCHAR *src = (const WCHAR *)drv->Data;
+                    while (chars && src[chars - 1] == 0)
+                        chars--;
+                    ULONG base = (ULONG)wcslen(cpath);
+                    if (base + chars < RTL_NUMBER_OF(cpath)) {
+                        memcpy(cpath + base, src, chars * sizeof(WCHAR));
+                        cpath[base + chars] = 0;
+                        CM_NODE *cnode = CmpOpenPath(cpath, FALSE);
+                        if (cnode) {
+                            CM_VALUE *v = CmpFindValue(cnode, cls_val, (ULONG)wcslen(cls_val));
+                            if (v && v->Data && v->DataLength && v->DataLength <= sizeof(local)) {
+                                memcpy(local, v->Data, v->DataLength);
+                                data_bytes = v->DataLength;
+                                result_status = STATUS_SUCCESS;
+                            }
+                        }
+                    }
+                }
+                if (!NT_SUCCESS(result_status) && enum_fallback) {
+                    CM_VALUE *v = CmpFindValue(node, enum_fallback, (ULONG)wcslen(enum_fallback));
+                    if (v && v->Data && v->DataLength > sizeof(WCHAR) && v->DataLength <= sizeof(local)) {
+                        memcpy(local, v->Data, v->DataLength);
+                        data_bytes = v->DataLength;
+                        result_status = STATUS_SUCCESS;
+                    }
+                }
+            }
+            CmpUnlock();
+            if (!NT_SUCCESS(result_status) && in.PropPid == 9) {
+                static const WCHAR def_provider[] = L"Microsoft";
+                memcpy(local, def_provider, sizeof(def_provider));
+                data_bytes = sizeof(def_provider);
+                result_status = STATUS_SUCCESS;
+            }
+        }
+    }
+    if (NT_SUCCESS(result_status) && out_len - 20 < data_bytes)
+        result_status = STATUS_BUFFER_TOO_SMALL;
+    ULONG hdr[5] = {20, (ULONG)result_status, data_bytes, prop_type, 0};
+    memcpy(sys_buf, hdr, sizeof(hdr));
+    if (NT_SUCCESS(result_status) && data_bytes)
+        memcpy((PUCHAR)sys_buf + 16, local, data_bytes);
+    *information = (NT_SUCCESS(result_status) ? data_bytes : 0) + 20;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS NTAPI deviceapi_request(PDEVICE_OBJECT device, PIRP irp)
 {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
@@ -704,7 +982,13 @@ static NTSTATUS NTAPI deviceapi_request(PDEVICE_OBJECT device, PIRP irp)
         ULONG in_len = stack->Parameters.DeviceIoControl.InputBufferLength;
         ULONG out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
         MIME_PNP_REQUEST *r = irp->AssociatedIrp.SystemBuffer;
-        if ((code & 0xFFFFE003) != MIME_PNP_CONTROL(0) || in_len < sizeof(MIME_PNP_REQUEST) || in_len != out_len ||
+        if (code == IOCTL_CM_GET_DEVICE_ID_LIST) {
+            status = cm_get_device_id_list(irp, stack, &information);
+        } else if (code == IOCTL_CM_GET_DEVICE_INTERFACE_LIST) {
+            status = cm_get_device_interface_list(irp, stack, &information);
+        } else if (code == IOCTL_CM_GET_OBJECT_PROPERTY) {
+            status = cm_get_object_property(irp, stack, &information);
+        } else if ((code & 0xFFFFE003) != MIME_PNP_CONTROL(0) || in_len < sizeof(MIME_PNP_REQUEST) || in_len != out_len ||
             in_len > 0x40000) {
             status = STATUS_INVALID_PARAMETER;
         } else {

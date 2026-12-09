@@ -330,7 +330,7 @@ static NTSTATUS NTAPI tpm_request(PDEVICE_OBJECT device, PIRP irp)
                         cmd[0] = 0x80;
                     ULONG cap = out_len < PAGE_SIZE ? out_len : PAGE_SIZE;
                     ULONG64 got = 0;
-                    ULONG64 hc = HalHypercall(MIME_HC_TPM, MIME_TPM_OP_SUBMIT, in_page, in_len, out_page, cap, 0, &got);
+                    ULONG64 hc = HalHypercallUnlocked(MIME_HC_TPM, MIME_TPM_OP_SUBMIT, in_page, in_len, out_page, cap, 0, &got);
                     if (hc == MIME_HC_STATUS_OK && got <= cap) {
                         memcpy(buf, HalPhysmap(out_page), (SIZE_T)got);
                         information = (ULONG_PTR)got;

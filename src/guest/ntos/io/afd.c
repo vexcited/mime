@@ -13,7 +13,8 @@
 
 #include <mime/afd.h>
 
-#define AFD_CHUNK 65536
+#define AFD_CHUNK 262144
+#define AFD_DGRAM_MAX 65536
 #define AFD_MAX_BUFFERS 1024
 #define AFD_MAX_POLL 1024
 #define AFD_EVENTS_BATCH 256
@@ -100,6 +101,7 @@ typedef struct AFD_REQUEST {
     NTSTATUS Status;
     ULONG_PTR Information;
     BOOLEAN Pending; /* went pending, so even a failure reaches the apc or port */
+    BOOLEAN Kernel;  /* issued from kernel mode (e.g. netio WSK), buffers are kernel addresses */
     ULONG Flags; /* MSG_* */
     ULONG Total;
     ULONG Transferred;
@@ -112,6 +114,7 @@ typedef struct AFD_REQUEST {
     ULONG ControlCapacity;
     BOOLEAN Narrow;    /* the records of a 32-bit program */
     BOOLEAN HasTo;
+    BOOLEAN SelectHandled; /* stream recv already updated WSAEventSelect and armed host epoll. */
     MIME_AFD_ADDRESS To; /* send: a datagram's destination */
     PFILE_OBJECT Accept;  /* accept: the socket taking the connection */
     PVOID AcceptAddresses;
@@ -251,6 +254,24 @@ static ULONG64 pa(const void *p)
 
 /* ------------------------------------------------------------ requests */
 
+static NTSTATUS afd_copy_in(PVOID dst, const void *src, SIZE_T length)
+{
+    if (KeGetPreviousMode() == KernelMode) {
+        memcpy(dst, src, length);
+        return STATUS_SUCCESS;
+    }
+    return KiCopyFromUser(dst, src, length);
+}
+
+static NTSTATUS afd_copy_out(PVOID dst, const void *src, SIZE_T length)
+{
+    if (KeGetPreviousMode() == KernelMode) {
+        memcpy(dst, src, length);
+        return STATUS_SUCCESS;
+    }
+    return KiCopyToUser(dst, src, length);
+}
+
 static NTSTATUS attach_copy(PEPROCESS process, PVOID dst, const void *src, SIZE_T length, BOOLEAN to_user)
 {
     if (!length)
@@ -296,6 +317,7 @@ static AFD_REQUEST *new_request(PFILE_OBJECT file, ULONG kind, ULONG count, HAND
     ObReferenceObject(file);
     r->ApcContext = apc_context;
     r->Iosb = iosb;
+    r->Kernel = KeGetPreviousMode() == KernelMode;
     *status = STATUS_SUCCESS;
     return r;
 }
@@ -320,10 +342,15 @@ static void finish_request(AFD_REQUEST *r)
     if (r->Status != STATUS_PENDING)
         r->CountKind = 0;
     if (r->Iosb) {
-        ULONG64 image[2];
-        PVOID address;
-        ULONG length = IopIosbImage(r->Iosb, r->Status, r->Information, &address, image);
-        attach_copy(r->Process, address, image, length, TRUE);
+        if (r->Kernel) {
+            r->Iosb->Status = r->Status;
+            r->Iosb->Information = r->Information;
+        } else {
+            ULONG64 image[2];
+            PVOID address;
+            ULONG length = IopIosbImage(r->Iosb, r->Status, r->Information, &address, image);
+            attach_copy(r->Process, address, image, length, TRUE);
+        }
     }
     if (r->Event)
         KeSetEvent(r->Event, IO_NO_INCREMENT, FALSE);
@@ -378,8 +405,17 @@ static NTSTATUS move_data(AFD_REQUEST *r, ULONG offset, PUCHAR data, ULONG lengt
         }
         ULONG n = len - offset < length ? len - offset : length;
         PUCHAR user = (PUCHAR)(ULONG_PTR)r->Buffers[i].Data + offset;
-        NTSTATUS status = to_user ? attach_copy(r->Process, user, data, n, TRUE)
-                                  : attach_copy(r->Process, data, user, n, FALSE);
+        NTSTATUS status;
+        if (r->Kernel) {
+            if (to_user)
+                memcpy(user, data, n);
+            else
+                memcpy(data, user, n);
+            status = STATUS_SUCCESS;
+        } else {
+            status = to_user ? attach_copy(r->Process, user, data, n, TRUE)
+                             : attach_copy(r->Process, data, user, n, FALSE);
+        }
         if (!NT_SUCCESS(status))
             return status;
         data += n;
@@ -522,7 +558,7 @@ static void signal_select(AFD_SOCKET *s, ULONG revents)
 }
 
 /* asks the host what the socket is ready for; arm also watches the requested events. */
-static ULONG poll_socket(AFD_SOCKET *s, ULONG events, BOOLEAN arm)
+static ULONG poll_socket(AFD_SOCKET *s, ULONG events, ULONG arm)
 {
     g_poll.socket = s->Host;
     g_poll.events = (uint16_t)events;
@@ -626,11 +662,21 @@ static ULONG try_recv(AFD_SOCKET *s, AFD_REQUEST *r)
             return done(r, STATUS_SUCCESS, 0);
         }
         ULONG left = stream ? r->Total - r->Transferred : r->Total;
-        ULONG chunk = left < AFD_CHUNK ? left : AFD_CHUNK;
+        ULONG max_chunk = stream ? AFD_CHUNK : AFD_DGRAM_MAX;
+        ULONG chunk = left < max_chunk ? left : max_chunk;
         BOOLEAN want_from = r->From || !stream, want_control = r->ControlLength && !stream;
-        ULONG64 got = 0;
-        LONG e = host6(MIME_HC_NET_RECV, s->Host, pa(g_bounce), chunk, r->Flags & (MSG_OOB | MSG_PEEK),
-                       want_from ? pa(&g_addr) : 0, want_control ? pa(&g_info) : 0, &got);
+        ULONG flags = r->Flags & (MSG_OOB | MSG_PEEK);
+        BOOLEAN rearm = stream && !want_from && !want_control && !(r->Flags & (MSG_WAITALL | MSG_PEEK)) &&
+                        s->SelectMask && !(s->SelectMask & ~(FD_READ | FD_CLOSE)) &&
+                        s->State == MIME_AFD_STATE_CONNECTED;
+        if (rearm)
+            flags |= MIME_NET_RECV_REARM;
+        ULONG64 got_raw = 0;
+        LONG e = host6(MIME_HC_NET_RECV, s->Host, pa(g_bounce), chunk, flags,
+                       want_from ? pa(&g_addr) : 0, want_control ? pa(&g_info) : 0, &got_raw);
+        BOOLEAN rearmed = rearm && !e && (got_raw & MIME_NET_RECV_REARMED) != 0;
+        BOOLEAN more = rearmed && (got_raw & MIME_NET_RECV_MORE) != 0;
+        ULONG64 got = got_raw & ~(MIME_NET_RECV_REARMED | MIME_NET_RECV_MORE);
         NTSTATUS status = STATUS_SUCCESS;
         if (e == WSAEWOULDBLOCK)
             return AFD_BLOCKED;
@@ -651,6 +697,15 @@ static ULONG try_recv(AFD_SOCKET *s, AFD_REQUEST *r)
             r->Transferred += (ULONG)got;
             if (!got)
                 s->Hup = TRUE;
+            else if (rearmed) {
+                if (more) {
+                    s->PollRevents |= MIME_NET_READ;
+                    signal_select(s, MIME_NET_READ);
+                } else {
+                    s->PollRevents &= ~MIME_NET_READ;
+                }
+                r->SelectHandled = TRUE;
+            }
             if ((r->Flags & MSG_WAITALL) && !(r->Flags & MSG_PEEK) && got && r->Transferred < r->Total)
                 continue;
         } else {
@@ -667,8 +722,13 @@ static ULONG try_recv(AFD_SOCKET *s, AFD_REQUEST *r)
         if (r->From && r->FromLength) {
             LONG size = (LONG)address_size(&g_addr);
             if (size <= r->FromCapacity) {
-                attach_copy(r->Process, r->From, &g_addr, size, TRUE);
-                attach_copy(r->Process, r->FromLength, &size, sizeof(size), TRUE);
+                if (r->Kernel) {
+                    memcpy(r->From, &g_addr, size);
+                    memcpy(r->FromLength, &size, sizeof(size));
+                } else {
+                    attach_copy(r->Process, r->From, &g_addr, size, TRUE);
+                    attach_copy(r->Process, r->FromLength, &size, sizeof(size), TRUE);
+                }
             }
         }
         return done(r, status, r->Transferred);
@@ -680,7 +740,7 @@ static ULONG try_send(AFD_SOCKET *s, AFD_REQUEST *r)
     BOOLEAN stream = s->Type == SOCK_STREAM;
     if (stream && s->Broken)
         return done(r, MimeAfdStatus(s->BrokenError), r->Transferred);
-    if (!stream && r->Total > AFD_CHUNK)
+    if (!stream && r->Total > AFD_DGRAM_MAX)
         return done(r, MimeAfdStatus(WSAEMSGSIZE), 0);
     do {
         ULONG left = r->Total - r->Transferred;
@@ -738,7 +798,10 @@ static ULONG try_accept(AFD_SOCKET *s, AFD_REQUEST *r)
             if (!host(MIME_HC_NET_NAME, t->Host, 0, pa(&g_addr), 0, 0, nullptr))
                 both[0] = g_addr;
             both[1] = remote;
-            attach_copy(r->Process, r->AcceptAddresses, both, sizeof(both), TRUE);
+            if (r->Kernel)
+                memcpy(r->AcceptAddresses, both, sizeof(both));
+            else
+                attach_copy(r->Process, r->AcceptAddresses, both, sizeof(both), TRUE);
         }
         if (!r->Total)
             return done(r, STATUS_SUCCESS, 0);
@@ -808,6 +871,7 @@ static ULONG wants(AFD_SOCKET *s)
 /* retries the waiting requests until nothing moves, then arms the host watches. */
 static void service(AFD_SOCKET *s)
 {
+    ULONG armed_mask = 0;
     for (int round = 0; round < 16 && s->Host && !s->Closed; round++) {
         AFD_SOCKET *moved = nullptr;
         BOOLEAN progress = run_list(s, &s->Accepters, &moved);
@@ -819,19 +883,25 @@ static void service(AFD_SOCKET *s)
         ULONG want = wants(s);
         if (!want && !(s->SelectEvent && s->SelectMask))
             return;
-        ULONG rev = poll_socket(s, want, FALSE);
+        ULONG rev = poll_socket(s, want, want ? MIME_NET_POLL_ARM_IF_IDLE : 0);
         if (connecting && s->State != MIME_AFD_STATE_CONNECTING)
             progress = TRUE;
+        BOOLEAN ready = ((want & MIME_NET_READ) && (rev & (MIME_NET_READ | MIME_NET_HUP | MIME_NET_ERROR))) ||
+                        ((want & MIME_NET_WRITE) && (rev & (MIME_NET_WRITE | MIME_NET_ERROR))) ||
+                        ((want & MIME_NET_RDHUP) && (rev & (MIME_NET_RDHUP | MIME_NET_HUP | MIME_NET_ERROR)));
+        if (!ready)
+            armed_mask = want;
         if (!progress && round)
             break;
-        BOOLEAN ready = ((want & MIME_NET_READ) && (rev & (MIME_NET_READ | MIME_NET_HUP | MIME_NET_ERROR))) ||
-                        ((want & MIME_NET_WRITE) && (rev & (MIME_NET_WRITE | MIME_NET_ERROR)));
         if (!ready && !progress)
+            break;
+        if (!progress && IsListEmpty(&s->Accepters) && IsListEmpty(&s->Receivers) && IsListEmpty(&s->Senders) &&
+            s->State != MIME_AFD_STATE_CONNECTING)
             break;
     }
     ULONG want = wants(s);
-    if (want && s->Host && !s->Closed)
-        poll_socket(s, want, TRUE);
+    if (want && want != armed_mask && s->Host && !s->Closed)
+        poll_socket(s, want, 1);
 }
 
 static void wake_pollers(void)
@@ -1244,7 +1314,7 @@ static NTSTATUS capture(PVOID dst, PVOID src, ULONG length, ULONG in_len)
 {
     if (in_len < length || !src)
         return STATUS_INVALID_PARAMETER;
-    return KiCopyFromUser(dst, src, length);
+    return afd_copy_in(dst, src, length);
 }
 
 static NTSTATUS check_address(const MIME_AFD_ADDRESS *a, const AFD_SOCKET *s)
@@ -1295,7 +1365,7 @@ static void finish_echo(AFD_ECHO *e, NTSTATUS status, MIME_AFD_ECHO_RESULT *resu
 static BOOLEAN poll_echo(AFD_ECHO *e)
 {
     ULONG64 got = 0;
-    LONG error = host(MIME_HC_NET_ECHO_REPLY, e->Host, pa(&g_echo_reply), pa(g_bounce), AFD_CHUNK, 0, &got);
+    LONG error = host(MIME_HC_NET_ECHO_REPLY, e->Host, pa(&g_echo_reply), pa(g_bounce), AFD_DGRAM_MAX, 0, &got);
     if (error == WSAEWOULDBLOCK) {
         g_poll.socket = e->Host;
         g_poll.events = MIME_NET_READ;
@@ -1470,7 +1540,7 @@ static NTSTATUS start_request(AFD_SOCKET *s, AFD_REQUEST *r, LIST_ENTRY *list, B
 {
     ULONG result = IsListEmpty(list) ? try_request(s, r) : AFD_BLOCKED;
     if (result == AFD_DONE) {
-        if (s->SelectMask)
+        if (s->SelectMask && !r->SelectHandled && !(r->Kind == AFD_SEND && NT_SUCCESS(r->Status)))
             service(s);
         unlock();
         return immediate(r, r->Status, r->Information);
@@ -1503,7 +1573,7 @@ static NTSTATUS capture_buffers(AFD_REQUEST *r, ULONG64 buffers)
     if (r->Count && !buffers)
         return STATUS_ACCESS_VIOLATION;
     NTSTATUS status = STATUS_SUCCESS;
-    if (PsCurrentProcess()->Machine == IMAGE_FILE_MACHINE_I386) {
+    if (!r->Kernel && PsCurrentProcess()->Machine == IMAGE_FILE_MACHINE_I386) {
         /* the WSABUF of a 32-bit program is a length and a pointer of four bytes each. */
         for (ULONG i = 0; i < r->Count && NT_SUCCESS(status); i++) {
             ULONG narrow[2];
@@ -1511,7 +1581,7 @@ static NTSTATUS capture_buffers(AFD_REQUEST *r, ULONG64 buffers)
             r->Buffers[i] = (MIME_AFD_BUFFER){narrow[0], 0, narrow[1]};
         }
     } else {
-        status = KiCopyFromUser(r->Buffers, (PVOID)(ULONG_PTR)buffers, r->Count * sizeof(MIME_AFD_BUFFER));
+        status = afd_copy_in(r->Buffers, (PVOID)(ULONG_PTR)buffers, r->Count * sizeof(MIME_AFD_BUFFER));
     }
     if (!NT_SUCCESS(status))
         return status;
@@ -1542,14 +1612,14 @@ static NTSTATUS transfer(PFILE_OBJECT file, AFD_SOCKET *s, BOOLEAN send, HANDLE 
     r->Flags = t.Flags;
     /* like windows, a connected stream ignores the destination. */
     if (send && t.Address && s->Type == SOCK_DGRAM) {
-        status = KiCopyFromUser(&r->To, (PVOID)(ULONG_PTR)t.Address, sizeof(r->To));
+        status = afd_copy_in(&r->To, (PVOID)(ULONG_PTR)t.Address, sizeof(r->To));
         if (!NT_SUCCESS(status))
             return immediate(r, status, 0);
         r->HasTo = TRUE;
     }
     if (!send && t.Address && t.AddressLength) {
         LONG capacity;
-        status = KiCopyFromUser(&capacity, (PVOID)(ULONG_PTR)t.AddressLength, sizeof(capacity));
+        status = afd_copy_in(&capacity, (PVOID)(ULONG_PTR)t.AddressLength, sizeof(capacity));
         if (!NT_SUCCESS(status))
             return immediate(r, status, 0);
         r->From = (PVOID)(ULONG_PTR)t.Address;
@@ -1928,15 +1998,18 @@ static NTSTATUS do_resolve(PVOID input, ULONG in_len, PVOID output, ULONG out_le
     waiter.Done = FALSE;
     lock();
     ULONG64 id = 0;
+    ULONG64 count = 0;
     LONG e = host(MIME_HC_NET_RESOLVE, pa(name), q.Length, q.Family, 0, 0, &id);
-    if (!e) {
+    if (!e && (id & MIME_NET_RESOLVED)) {
+        e = host(MIME_HC_NET_ANSWER, id & ~MIME_NET_RESOLVED, pa(answers), AFD_MAX_ANSWERS, 0, 0, &count);
+        unlock();
+    } else if (!e) {
         waiter.Id = (ULONG)id;
         InsertTailList(&g_resolvers, &waiter.Links);
-    }
-    unlock();
-    ULONG64 count = 0;
-    if (!e) {
-        NTSTATUS wait = KeWaitForSingleObject(&waiter.Wake, UserRequest, UserMode, FALSE, nullptr);
+        unlock();
+        NTSTATUS wait = KeWaitForSingleObject(&waiter.Wake,
+                                              KeGetPreviousMode() == KernelMode ? Executive : UserRequest,
+                                              KeGetPreviousMode(), FALSE, nullptr);
         lock();
         RemoveEntryList(&waiter.Links);
         if (waiter.Done)
@@ -1944,6 +2017,8 @@ static NTSTATUS do_resolve(PVOID input, ULONG in_len, PVOID output, ULONG out_le
         unlock();
         if (!waiter.Done)
             status = wait;
+    } else {
+        unlock();
     }
     if (NT_SUCCESS(status)) {
         if (e) {
@@ -1952,7 +2027,7 @@ static NTSTATUS do_resolve(PVOID input, ULONG in_len, PVOID output, ULONG out_le
             ULONG bytes = (ULONG)count * sizeof(MIME_AFD_ADDRESS);
             if (bytes > out_len)
                 bytes = out_len / sizeof(MIME_AFD_ADDRESS) * sizeof(MIME_AFD_ADDRESS);
-            status = KiCopyToUser(output, answers, bytes);
+            status = afd_copy_out(output, answers, bytes);
             *information = bytes;
         }
     }
@@ -2107,7 +2182,7 @@ static NTSTATUS control(AFD_SOCKET *s, ULONG code, PVOID input, ULONG in_len, PV
     NTSTATUS status = STATUS_SUCCESS;
     if (in_len > sizeof(in))
         in_len = sizeof(in);
-    if (in_len && !NT_SUCCESS(status = KiCopyFromUser(in, input, in_len)))
+    if (in_len && !NT_SUCCESS(status = afd_copy_in(in, input, in_len)))
         return status;
     LONG e = 0;
     lock();
@@ -2195,7 +2270,7 @@ static NTSTATUS control(AFD_SOCKET *s, ULONG code, PVOID input, ULONG in_len, PV
         } else if (!(e = host(MIME_HC_NET_NAME, s->Host, peer, pa(&g_addr), 0, 0, nullptr))) {
             MIME_AFD_ADDRESS a = g_addr;
             unlock();
-            status = KiCopyToUser(output, &a, sizeof(a));
+            status = afd_copy_out(output, &a, sizeof(a));
             *information = sizeof(a);
             return status;
         }
@@ -2224,7 +2299,7 @@ static NTSTATUS control(AFD_SOCKET *s, ULONG code, PVOID input, ULONG in_len, PV
         }
         if (!e && out_len >= sizeof(ULONG)) {
             unlock();
-            status = KiCopyToUser(output, &value, sizeof(value));
+            status = afd_copy_out(output, &value, sizeof(value));
             *information = sizeof(value);
             return status;
         }
@@ -2356,6 +2431,17 @@ NTSTATUS AfdDeviceControl(PFILE_OBJECT file, HANDLE event, PVOID apc, PVOID cont
         status = capture(&value, input, sizeof(value), in_len);
         information = (ULONG_PTR)value;
         break;
+    }
+    case IOCTL_AFD_COMPLETE_ASYNC: {
+        ULONG64 value = 0;
+        status = capture(&value, input, sizeof(value), in_len);
+        if (!NT_SUCCESS(status))
+            return immediate(r, status, 0);
+        r->Pending = TRUE;
+        r->Status = STATUS_SUCCESS;
+        r->Information = (ULONG_PTR)value;
+        complete_request(r);
+        return STATUS_PENDING;
     }
     default:
         status = control(s, code, input, in_len, output, out_len, &information);
