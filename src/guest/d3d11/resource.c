@@ -60,6 +60,7 @@ static void free_cbv(D3dDevice *device, UINT64 serial, UINT cbv)
 static void destroy(D3dResource *r)
 {
     D3dDevice *device = r->child.device;
+    D3dSwapChain *swapchain = r->swapchain;
     UINT64 serial = D3D_MAX(r->last_use, device->next_serial);
     if (r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
         D3dDeferFree(device, serial, &r->buf.alloc);
@@ -76,6 +77,8 @@ static void destroy(D3dResource *r)
     }
     D3dChildRelease(&r->child);
     HeapFree(GetProcessHeap(), 0, r);
+    if (swapchain)
+        D3dSwapChainInternalRelease(swapchain);
 }
 
 void D3dResourceRelease(D3dResource *r)
@@ -574,12 +577,15 @@ static const IDXGISurface2Vtbl surface_vtbl = {
 
 /* ------------------------------------------------------------------ creation */
 
+static volatile LONG64 g_resource_ids;
+
 static D3dResource *new_resource(D3dDevice *device, D3D11_RESOURCE_DIMENSION dimension)
 {
     D3dResource *r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*r));
     if (!r)
         return nullptr;
     D3dChildInit(&r->child, device);
+    r->id = (UINT64)InterlockedIncrement64(&g_resource_ids);
     r->dimension = dimension;
     r->iface = (ID3D11Resource *)&r->u;
     r->dxgi.lpVtbl = &dxgi_vtbl;

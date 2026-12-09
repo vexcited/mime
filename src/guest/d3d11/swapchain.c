@@ -18,11 +18,12 @@
 #define MAX_LISTENERS 4
 #define SHOWN_FRAMES 32
 
-typedef struct D3dSwapChain {
+struct D3dSwapChain {
     IDXGISwapChain4 iface;
     IMimeDXGICompositionSource source;
     IDXGISwapChainMedia media;
     LONG refs;
+    LONG internal_refs;
     D3dDevice *device;
     IDXGIFactory *factory;
     HWND window;
@@ -83,7 +84,7 @@ typedef struct D3dSwapChain {
     UINT64 last_blank;
     UINT last_interval;
     UINT present_duration;
-} D3dSwapChain;
+};
 
 static D3dSwapChain *impl(IDXGISwapChain4 *iface) { return CONTAINING_RECORD(iface, D3dSwapChain, iface); }
 static D3dSwapChain *source_impl(IMimeDXGICompositionSource *iface)
@@ -306,10 +307,13 @@ static HRESULT create_back_buffer(D3dSwapChain *sc)
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     if (sc->desc.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS)
         desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
-    HRESULT hr = D3dCreateTexture(sc->device, D3D11_RESOURCE_DIMENSION_TEXTURE2D, &desc, nullptr, &sc->back);
-    if (SUCCEEDED(hr))
-        sc->back->swapchain = TRUE;
-    return hr;
+    return D3dCreateTexture(sc->device, D3D11_RESOURCE_DIMENSION_TEXTURE2D, &desc, nullptr, &sc->back);
+}
+
+static void attach_back_buffer(D3dSwapChain *sc)
+{
+    InterlockedIncrement(&sc->internal_refs);
+    sc->back->swapchain = sc;
 }
 
 /* ------------------------------------------------------------------ presenting */
@@ -355,8 +359,9 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return E_OUTOFMEMORY;
+    D3dContextSyncTransfer(c, cmd, sc->back, nullptr, ~0u, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
     VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -386,17 +391,26 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
                                   {0, 0, 0}, {sc->back->tex.width, sc->back->tex.height, 1}};
         vk->vkCmdResolveImage(cmd, source, VK_IMAGE_LAYOUT_GENERAL, sc->resolved->tex.image, VK_IMAGE_LAYOUT_GENERAL,
                               1, &resolve);
-        D3dBarrier(cmd, device);
+        D3dBarrierScoped(cmd, device, VK_PIPELINE_STAGE_2_RESOLVE_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
         source = sc->resolved->tex.image;
         D3dContextUse(c, sc->resolved);
     }
-    VkImageBlit blit = {};
-    blit.srcSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.srcOffsets[1] = (VkOffset3D){sc->back->tex.width, sc->back->tex.height, 1};
-    blit.dstSubresource = blit.srcSubresource;
-    blit.dstOffsets[1] = (VkOffset3D){sc->extent.width, sc->extent.height, 1};
-    vk->vkCmdBlitImage(cmd, source, VK_IMAGE_LAYOUT_GENERAL, sc->images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       1, &blit, VK_FILTER_LINEAR);
+    if (sc->back->tex.width == sc->extent.width && sc->back->tex.height == sc->extent.height &&
+        sc->back->tex.fmt->vk == sc->format) {
+        VkImageCopy copy = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            {0, 0, 0}, {sc->extent.width, sc->extent.height, 1}};
+        vk->vkCmdCopyImage(cmd, source, VK_IMAGE_LAYOUT_GENERAL, sc->images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &copy);
+    } else {
+        VkImageBlit blit = {};
+        blit.srcSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = (VkOffset3D){sc->back->tex.width, sc->back->tex.height, 1};
+        blit.dstSubresource = blit.srcSubresource;
+        blit.dstOffsets[1] = (VkOffset3D){sc->extent.width, sc->extent.height, 1};
+        vk->vkCmdBlitImage(cmd, source, VK_IMAGE_LAYOUT_GENERAL, sc->images[index],
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    }
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
@@ -613,26 +627,35 @@ static void notify_listeners(D3dSwapChain *sc)
 
 /* ------------------------------------------------------------------ IDXGISwapChain4 */
 
+static ULONG STDMETHODCALLTYPE sc_add_ref(IDXGISwapChain4 *iface)
+{
+    D3dSwapChain *sc = impl(iface);
+    ULONG refs = InterlockedIncrement(&sc->refs);
+    if (refs == 1)
+        InterlockedIncrement(&sc->internal_refs);
+    return refs;
+}
+
 static HRESULT STDMETHODCALLTYPE sc_query(IDXGISwapChain4 *iface, REFIID riid, void **out)
 {
     if (!out)
         return E_POINTER;
+    D3dSwapChain *sc = impl(iface);
     if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IDXGIObject) ||
         IsEqualGUID(riid, &IID_IDXGIDeviceSubObject) || IsEqualGUID(riid, &IID_IDXGISwapChain) ||
         IsEqualGUID(riid, &IID_IDXGISwapChain1) || IsEqualGUID(riid, &IID_IDXGISwapChain2) ||
         IsEqualGUID(riid, &IID_IDXGISwapChain3) || IsEqualGUID(riid, &IID_IDXGISwapChain4)) {
-        InterlockedIncrement(&impl(iface)->refs);
+        sc_add_ref(iface);
         *out = iface;
         return S_OK;
     }
-    D3dSwapChain *sc = impl(iface);
     if (IsEqualGUID(riid, &IID_IDXGISwapChainMedia)) {
-        InterlockedIncrement(&sc->refs);
+        sc_add_ref(iface);
         *out = &sc->media;
         return S_OK;
     }
     if (sc->composition && IsEqualGUID(riid, &IID_IMimeDXGICompositionSource)) {
-        InterlockedIncrement(&sc->refs);
+        sc_add_ref(iface);
         *out = &sc->source;
         return S_OK;
     }
@@ -640,16 +663,10 @@ static HRESULT STDMETHODCALLTYPE sc_query(IDXGISwapChain4 *iface, REFIID riid, v
     return E_NOINTERFACE;
 }
 
-static ULONG STDMETHODCALLTYPE sc_add_ref(IDXGISwapChain4 *iface) { return InterlockedIncrement(&impl(iface)->refs); }
-
 static void leave_fullscreen(D3dSwapChain *sc);
 
-static ULONG STDMETHODCALLTYPE sc_release(IDXGISwapChain4 *iface)
+static void sc_destroy(D3dSwapChain *sc)
 {
-    D3dSwapChain *sc = impl(iface);
-    ULONG refs = InterlockedDecrement(&sc->refs);
-    if (refs)
-        return refs;
     D3dDevice *device = sc->device;
     if (sc->fullscreen_state)
         leave_fullscreen(sc);
@@ -660,8 +677,6 @@ static ULONG STDMETHODCALLTYPE sc_release(IDXGISwapChain4 *iface)
             vk->vkDestroySemaphore(vk->device, sc->acquire[i], nullptr);
     if (sc->surface)
         vk->vkDestroySurfaceKHR(vk->instance, sc->surface, nullptr);
-    if (sc->back)
-        D3dResourceRelease(sc->back);
     if (sc->resolved)
         D3dResourceRelease(sc->resolved);
     if (sc->front)
@@ -676,6 +691,25 @@ static ULONG STDMETHODCALLTYPE sc_release(IDXGISwapChain4 *iface)
     sc->factory->lpVtbl->Release(sc->factory);
     device->iface.lpVtbl->Release(&device->iface);
     HeapFree(GetProcessHeap(), 0, sc);
+}
+
+void D3dSwapChainInternalRelease(D3dSwapChain *sc)
+{
+    if (!InterlockedDecrement(&sc->internal_refs))
+        sc_destroy(sc);
+}
+
+static ULONG STDMETHODCALLTYPE sc_release(IDXGISwapChain4 *iface)
+{
+    D3dSwapChain *sc = impl(iface);
+    ULONG refs = InterlockedDecrement(&sc->refs);
+    if (refs)
+        return refs;
+    D3dResource *back = sc->back;
+    sc->back = nullptr;
+    if (back)
+        D3dResourceRelease(back);
+    D3dSwapChainInternalRelease(sc);
     return 0;
 }
 
@@ -732,7 +766,7 @@ static HRESULT STDMETHODCALLTYPE sc_get_buffer(IDXGISwapChain4 *iface, UINT inde
     *surface = nullptr;
     BOOL flip = sc->desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL ||
                 sc->desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    if (index && (!flip || index >= sc->desc.BufferCount))
+    if (!sc->back || (index && (!flip || index >= sc->desc.BufferCount)))
         return DXGI_ERROR_INVALID_CALL;
     return sc->back->iface->lpVtbl->QueryInterface(sc->back->iface, riid, surface);
 }
@@ -903,6 +937,7 @@ static HRESULT STDMETHODCALLTYPE sc_resize_buffers(IDXGISwapChain4 *iface, UINT 
         sc->back = old;
         return hr;
     }
+    attach_back_buffer(sc);
     if (old)
         D3dResourceRelease(old);
     if (sc->resolved) {
@@ -1411,6 +1446,7 @@ HRESULT D3dCreateSwapChain(D3dDevice *device, IDXGIFactory *factory, HWND window
     sc->source.lpVtbl = &src_vtbl;
     sc->media.lpVtbl = &media_vtbl;
     sc->refs = 1;
+    sc->internal_refs = 1;
     sc->device = device;
     sc->factory = factory;
     sc->window = window;
@@ -1438,6 +1474,7 @@ HRESULT D3dCreateSwapChain(D3dDevice *device, IDXGIFactory *factory, HWND window
     }
     if (desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
         sc->latency = CreateSemaphoreW(nullptr, sc->max_latency, 16, nullptr);
+    attach_back_buffer(sc);
     factory->lpVtbl->AddRef(factory);
     device->iface.lpVtbl->AddRef(&device->iface);
     if (sc->fullscreen_state) {
@@ -1495,6 +1532,7 @@ HRESULT D3dCreateCompositionSwapChain(D3dDevice *device, IDXGIFactory *factory, 
     sc->source.lpVtbl = &src_vtbl;
     sc->media.lpVtbl = &media_vtbl;
     sc->refs = 1;
+    sc->internal_refs = 1;
     sc->device = device;
     sc->factory = factory;
     sc->composition = TRUE;
@@ -1522,6 +1560,7 @@ HRESULT D3dCreateCompositionSwapChain(D3dDevice *device, IDXGIFactory *factory, 
         HeapFree(GetProcessHeap(), 0, sc);
         return DXGI_ERROR_INVALID_CALL;
     }
+    attach_back_buffer(sc);
     factory->lpVtbl->AddRef(factory);
     device->iface.lpVtbl->AddRef(&device->iface);
     *out = (IDXGISwapChain1 *)&sc->iface;
