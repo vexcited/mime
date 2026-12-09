@@ -1459,6 +1459,9 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
     mime_dll(vulkan-1 ${arch} BASE 0x7FF710000000 SOURCES src/guest/vulkan-1/main.c
         OBJECTS ${arch}-mvk-common ${arch}-chkstk OPTIONS ${MIME_VULKAN_OPTIONS} INCLUDES ${MIME_VULKAN_INCLUDES}
         IMPORTS ntdll kernel32 win32u user32 DEF ${MIME_GEN}/vulkan/mvk_exports.def)
+    mime_dll(nvapi64 ${arch} BASE 0x7FEA00000000 SOURCES src/guest/nvapi/main.c
+        OBJECTS ${arch}-chkstk IMPORTS ntdll kernel32
+        DEF ${CMAKE_SOURCE_DIR}/src/guest/nvapi/nvapi64.def NOIMPLIB)
 endforeach()
 
 # ===================================== regedit =====================================
@@ -1767,6 +1770,9 @@ mime_objects(x86-mvk-common x86 PCH ${MIME_GEN}/vulkan/mvk_protocol.h
 mime_dll(vulkan-1 x86 BASE 0x53000000 SOURCES src/guest/vulkan-1/main.c
     OBJECTS x86-mvk-common x86-chkstk OPTIONS ${MIME_VULKAN_OPTIONS} INCLUDES ${MIME_VULKAN_INCLUDES}
     IMPORTS ntdll kernel32 win32u user32)
+mime_dll(nvapi x86 BASE 0x52800000 SOURCES src/guest/nvapi/main.c
+    OBJECTS x86-chkstk IMPORTS ntdll kernel32
+    DEF ${CMAKE_SOURCE_DIR}/src/guest/nvapi/nvapi_x86.def NOIMPLIB)
 list(APPEND MIME_X86_DLLS dxgi:0x52000000:all_five d3d11:0x50000000:all_five
     d3d10core:0x4E000000:base d3d10_1core:0x4D000000:base d3d10:0x4C000000:all_five d3d10_1:0x4B000000:all_five
     d3d12:0x4A000000:all_five d3d9:0x49000000:all_five dcomp:0x13000000:all_five)
