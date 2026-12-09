@@ -416,12 +416,19 @@ void mime_ui_alert(const char *text)
         show(&d);
 }
 
+static bool has_display(void)
+{
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    const char *x11 = getenv("DISPLAY");
+    return (wl && wl[0]) || (x11 && x11[0]);
+}
+
 static uint32_t g_host_dialog_id = 0x80000000u;
 
 int mime_ui_ask(const char *title, const char *instruction, const char *content, const char *allow_label,
                 const char *deny_label)
 {
-    if (!getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY"))
+    if (!has_display())
         return -1;
     MimeShellDialog d = {
         .id = __atomic_add_fetch(&g_host_dialog_id, 1, __ATOMIC_RELAXED),
@@ -587,4 +594,65 @@ uint64_t mime_ui_dialog(const MimeShellDialog *d)
     }
     pthread_detach(t);
     return MIME_HC_STATUS_OK;
+}
+
+void mime_ui_show_error(const char *title, const char *instruction, const char *content)
+{
+    if (!has_display())
+        return;
+    MimeShellDialog d = {
+        .id = __atomic_add_fetch(&g_host_dialog_id, 1, __ATOMIC_RELAXED),
+        .kind = MIME_DIALOG_ERROR,
+    };
+    mime_utf8_to_utf16(d.title, MIME_ARRAY_COUNT(d.title), title && title[0] ? title : "Mime");
+    if (instruction && instruction[0])
+        mime_utf8_to_utf16(d.instruction, MIME_ARRAY_COUNT(d.instruction), instruction);
+    if (content && content[0])
+        mime_utf8_to_utf16(d.content, MIME_ARRAY_COUNT(d.content), content);
+    show(&d);
+}
+
+uint32_t mime_ui_progress_open(const char *title, const char *instruction, const char *content, int32_t permille)
+{
+    if (!has_display())
+        return 0;
+    uint32_t id = __atomic_add_fetch(&g_host_dialog_id, 1, __ATOMIC_RELAXED);
+    MimeShellDialog d = {
+        .id = id,
+        .kind = MIME_DIALOG_PROGRESS,
+        .permille = permille,
+    };
+    mime_utf8_to_utf16(d.title, MIME_ARRAY_COUNT(d.title), title && title[0] ? title : "Mime");
+    if (instruction && instruction[0])
+        mime_utf8_to_utf16(d.instruction, MIME_ARRAY_COUNT(d.instruction), instruction);
+    if (content && content[0])
+        mime_utf8_to_utf16(d.content, MIME_ARRAY_COUNT(d.content), content);
+    return window_progress(&d) ? id : 0;
+}
+
+void mime_ui_progress_update(uint32_t id, const char *instruction, const char *content, int32_t permille)
+{
+    if (!id)
+        return;
+    MimeShellDialog d = {
+        .id = id,
+        .kind = MIME_DIALOG_UPDATE,
+        .permille = permille,
+    };
+    if (instruction && instruction[0])
+        mime_utf8_to_utf16(d.instruction, MIME_ARRAY_COUNT(d.instruction), instruction);
+    if (content && content[0])
+        mime_utf8_to_utf16(d.content, MIME_ARRAY_COUNT(d.content), content);
+    window_progress(&d);
+}
+
+void mime_ui_progress_close(uint32_t id)
+{
+    if (!id)
+        return;
+    MimeShellDialog d = {
+        .id = id,
+        .kind = MIME_DIALOG_END,
+    };
+    window_progress(&d);
 }

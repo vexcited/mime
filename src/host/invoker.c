@@ -136,17 +136,6 @@ void mime_invoker_adopt(void)
         setenv("XDG_RUNTIME_DIR", runtime, 1);
 }
 
-bool mime_invoker_ids(uid_t *uid, gid_t *gid)
-{
-    if (!g_sudo)
-        return false;
-    if (uid)
-        *uid = g_uid;
-    if (gid)
-        *gid = g_gid;
-    return true;
-}
-
 bool mime_invoker_drop(void)
 {
     if (!g_sudo)
@@ -166,13 +155,6 @@ bool mime_invoker_drop(void)
 
 void mime_invoker_adopt(void)
 {
-}
-
-bool mime_invoker_ids(uid_t *uid, gid_t *gid)
-{
-    (void)uid;
-    (void)gid;
-    return false;
 }
 
 bool mime_invoker_drop(void)

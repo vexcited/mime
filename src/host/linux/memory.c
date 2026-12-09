@@ -72,10 +72,10 @@ static uint64_t g_floor;
 uint64_t mime_memory_floor(uint64_t total) { return MIME_MAX(640ull << 20, total / 100 * 6); }
 
 /*
- * MemAvailable in bytes, and SwapFree when swap is asked for. the kernel works them out on each read, so they count
+ * MemAvailable in bytes, and SwapFree/SwapTotal when asked for. the kernel works them out on each read, so they count
  * what the GPU driver and every other program took.
  */
-static uint64_t available_bytes(uint64_t *swap)
+static uint64_t available_bytes(uint64_t *swap_free, uint64_t *swap_total)
 {
     if (g_meminfo < 0)
         g_meminfo = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
@@ -93,12 +93,19 @@ static uint64_t available_bytes(uint64_t *swap)
         return 0;
     if (!g_floor)
         g_floor = mime_memory_floor((uint64_t)total * 1024);
-    if (swap) {
+    if (swap_free) {
         unsigned long long free = 0;
         const char *f = strstr(text, "SwapFree:");
         if (f)
             sscanf(f, "SwapFree: %llu kB", &free);
-        *swap = (uint64_t)free * 1024;
+        *swap_free = (uint64_t)free * 1024;
+    }
+    if (swap_total) {
+        unsigned long long st = 0;
+        const char *s = strstr(text, "SwapTotal:");
+        if (s)
+            sscanf(s, "SwapTotal: %llu kB", &st);
+        *swap_total = (uint64_t)st * 1024;
     }
     return (uint64_t)avail * 1024;
 }
@@ -194,9 +201,12 @@ static uint64_t cgroup_room(void)
 }
 
 /* the lock is held. what the guest was granted and has not touched yet is still counted as free. */
-static uint64_t grantable(MimeVm *vm)
+static uint64_t grantable(MimeVm *vm, uint64_t *swap_limit)
 {
-    uint64_t swap = 0, avail = available_bytes(&swap);
+    uint64_t swap = 0, swap_total = 0;
+    uint64_t avail = available_bytes(&swap, &swap_total);
+    if (swap_limit)
+        *swap_limit = swap_total / 2;
     avail += swap / 2;
     avail = avail > g_floor ? avail - g_floor : 0;
     avail = MIME_MIN(avail, cgroup_room());
@@ -207,8 +217,10 @@ static uint64_t grantable(MimeVm *vm)
 uint64_t mime_memory_grant(MimeVm *vm, uint64_t want)
 {
     pthread_mutex_lock(&g_grant_lock);
-    uint64_t can = grantable(vm);
+    uint64_t swap_limit = 0;
+    uint64_t can = grantable(vm, &swap_limit);
     uint64_t granted = MIME_MIN(want, can);
+    __atomic_store_n(&vm->shared->memory_swap_limit, swap_limit, __ATOMIC_RELEASE);
     __atomic_store_n(&vm->shared->memory_grantable, can - granted, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_grant_lock);
     return granted;
@@ -218,7 +230,7 @@ uint64_t mime_memory_grant(MimeVm *vm, uint64_t want)
 uint64_t mime_memory_room(void)
 {
     pthread_mutex_lock(&g_grant_lock);
-    uint64_t avail = available_bytes(nullptr);
+    uint64_t avail = available_bytes(nullptr, nullptr);
     avail = avail > g_floor ? avail - g_floor : 0;
     avail = MIME_MIN(avail, cgroup_room());
     pthread_mutex_unlock(&g_grant_lock);
@@ -228,7 +240,7 @@ uint64_t mime_memory_room(void)
 uint64_t mime_memory_pageable_room(void)
 {
     pthread_mutex_lock(&g_grant_lock);
-    uint64_t swap = 0, avail = available_bytes(&swap) + swap / 2;
+    uint64_t swap = 0, avail = available_bytes(&swap, nullptr) + swap / 2;
     avail = avail > g_floor ? avail - g_floor : 0;
     avail = MIME_MIN(avail, cgroup_room());
     pthread_mutex_unlock(&g_grant_lock);
@@ -238,7 +250,10 @@ uint64_t mime_memory_pageable_room(void)
 void mime_memory_publish(MimeVm *vm)
 {
     pthread_mutex_lock(&g_grant_lock);
-    __atomic_store_n(&vm->shared->memory_grantable, grantable(vm), __ATOMIC_RELEASE);
+    uint64_t swap_limit = 0;
+    uint64_t can = grantable(vm, &swap_limit);
+    __atomic_store_n(&vm->shared->memory_swap_limit, swap_limit, __ATOMIC_RELEASE);
+    __atomic_store_n(&vm->shared->memory_grantable, can, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_grant_lock);
 }
 
@@ -298,6 +313,7 @@ static void *monitor_main(void *arg)
     mime_set_thread_name("mime-memory");
     uint32_t level = MIME_MEMORY_NORMAL;
     uint64_t asked_ms = 0;
+    mime_memory_publish(vm);
     for (;;) {
         struct timespec nap = {POLL_MS / 1000, (POLL_MS % 1000) * 1000000l};
         nanosleep(&nap, nullptr);
@@ -328,6 +344,7 @@ static void *monitor_main(void *arg)
 
 void mime_memory_monitor_start(MimeVm *vm)
 {
+    mime_memory_publish(vm);
     pthread_t thread;
     if (pthread_create(&thread, nullptr, monitor_main, vm) == 0)
         pthread_detach(thread);

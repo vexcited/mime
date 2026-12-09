@@ -51,24 +51,43 @@ cmake -B build -G Ninja
 cmake --build build
 ```
 
+On Linux, this builds both `build/mime` and `build/mimed`.
+
 ## Run
 
+On Linux, run `mimed` as a root service so `mime up` and `mime run` work without `sudo`.
+
 ```sh
-sudo build/mime up
+sudo build/mimed
+```
+
+In another terminal, start the machine and run programs as your regular user.
+
+```sh
+build/mime up
 build/mime run /path/to/program.exe
 build/mime down
 ```
 
-`up` runs as root because it reads this machine's firmware tables from `/sys/firmware` for the guest, then drops back to you.
+`mimed` runs as root to read `/sys/firmware` and PCI configuration, pass `/dev/tpmrm0`, provide the privileged port bind helper, and manage swap pagefiles. The machine and every Windows program always run as your regular user, and `mime up` always requires `mimed` to be running.
 
-| Path                                       | Content                                |
-|--------------------------------------------|----------------------------------------|
-| `~/.local/share/com.vexcited.mime/drive_c` | The C: drive seen by Windows programs. |
-| `~/.local/state/com.vexcited.mime/vmm.log` | Kernel and machine log.                |
+To install `mime`, `mimed`, `mimed.service`, the icon, and the Open With desktop entry from a local build, use CMake install and enable the service.
 
-Mime names its directories `com.vexcited.mime`. Until 1.0.0, any command moves the ones named `mime` of an older build there, and links what lies on another disk.
+```sh
+sudo cmake --install build --prefix /usr/local
+sudo systemctl daemon-reload
+sudo systemctl enable --now mimed.service
+```
 
-Each set of XDG directories gives a machine of its own, so machines started with another `XDG_*_HOME`/`XDG_RUNTIME_DIR` run side by side. Two starts on the same directories meet on the same lock, and one machine per set runs.
+## Packaging
+
+To build `.deb`, `.rpm`, and Arch Linux packages locally with [nfpm](https://nfpm.goreleaser.com), configure with `-DCMAKE_INSTALL_PREFIX=/usr` and run:
+
+```sh
+MIME_VERSION=0.2.0 nfpm package -f packaging/nfpm.yaml -p deb
+MIME_VERSION=0.2.0 nfpm package -f packaging/nfpm.yaml -p rpm
+MIME_VERSION=0.2.0 nfpm package -f packaging/nfpm.yaml -p archlinux
+```
 
 ## Issues or PRs
 

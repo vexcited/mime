@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <execinfo.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,6 +64,8 @@ static PendingRun g_runs[MAX_RUNS];
 static pthread_cond_t g_credit = PTHREAD_COND_INITIALIZER; /* in_flight went down. */
 static int g_stop_fds[16];
 static int g_stop_count;
+static int g_term_pipe[2] = {-1, -1};
+static int g_term_seen;
 
 static void cleanup_files(void)
 {
@@ -567,7 +570,50 @@ static void *client_thread(void *arg)
 static void *accept_thread(void *arg)
 {
     mime_set_thread_name("mime-ipc");
+    uint64_t term_deadline = 0;
     for (;;) {
+        struct pollfd pfds[2];
+        nfds_t nfds = 0;
+        pfds[nfds++] = (struct pollfd){.fd = g_listen_fd, .events = POLLIN};
+        if (g_term_pipe[0] >= 0 && !term_deadline)
+            pfds[nfds++] = (struct pollfd){.fd = g_term_pipe[0], .events = POLLIN};
+
+        int timeout_ms = -1;
+        if (term_deadline) {
+            if (g_vm.halted)
+                break;
+            uint64_t now = mime_now_ns();
+            if (now >= term_deadline) {
+                mime_daemon_guest_halted(&g_vm, 0);
+                mime_vm_request_stop(&g_vm, 0);
+                break;
+            }
+            uint64_t left = (term_deadline - now) / 1000000ull;
+            timeout_ms = left > 250 ? 250 : (int)left;
+        }
+
+        int pr = poll(pfds, nfds, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (nfds > 1 && (pfds[1].revents & POLLIN)) {
+            char drain[16];
+            while (read(g_term_pipe[0], drain, sizeof(drain)) > 0) {}
+            mime_info("received stop signal, shutting down cleanly");
+            if (g_vm.guest_ready) {
+                MimeCtrlShutdown msg = {{MIME_CTRL_SHUTDOWN, sizeof(MimeCtrlShutdown)}, 0, 0};
+                mime_vm_queue_ctrl(&g_vm, &msg, sizeof(msg));
+                term_deadline = mime_now_ns() + (uint64_t)(MIME_SHUTDOWN_DEFAULT_MS + 15000u) * 1000000ull;
+            } else {
+                mime_daemon_guest_halted(&g_vm, 0);
+                mime_vm_request_stop(&g_vm, 0);
+                break;
+            }
+        }
+        if (!(pfds[0].revents & POLLIN))
+            continue;
         int fd = accept(g_listen_fd, nullptr, nullptr);
         if (fd < 0) {
             if (errno == EINTR)
@@ -619,6 +665,12 @@ static void on_camera(uint32_t kind, uint32_t stream)
 
 static void on_signal(int sig)
 {
+    if (__atomic_exchange_n(&g_term_seen, 1, __ATOMIC_SEQ_CST) == 0 && g_term_pipe[1] >= 0) {
+        char b = (char)sig;
+        ssize_t ignored = write(g_term_pipe[1], &b, 1);
+        (void)ignored;
+        return;
+    }
     cleanup_files();
     _exit(128 + sig);
 }
@@ -705,6 +757,12 @@ int mime_vmm_main(const MimePaths *paths, int lock_fd)
     g_paths = paths;
     g_start_ns = mime_now_ns();
     mime_log_set_prefix("mime-vmm");
+    if (pipe(g_term_pipe) == 0) {
+        fcntl(g_term_pipe[0], F_SETFD, FD_CLOEXEC);
+        fcntl(g_term_pipe[1], F_SETFD, FD_CLOEXEC);
+        fcntl(g_term_pipe[0], F_SETFL, O_NONBLOCK);
+        fcntl(g_term_pipe[1], F_SETFL, O_NONBLOCK);
+    }
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
@@ -774,6 +832,7 @@ int mime_vmm_main(const MimePaths *paths, int lock_fd)
     if (!mime_vm_create(&g_vm, paths, mime_vm_default_ram()))
         return 1;
     g_vm.tpm_fd = mime_instance_take_tpm_fd();
+    int mimed_fd = mime_instance_take_mimed_fd();
 #ifdef __linux__
     mime_net_set_bind_fd(mime_instance_take_bind_fd());
 #endif
@@ -832,16 +891,20 @@ int mime_vmm_main(const MimePaths *paths, int lock_fd)
         g_paths = nullptr;
         setenv(RESTARTED_ENV, g_vm.restart_by, 1);
         mime_instance_set_tpm_fd(restart_tpm_fd);
+        mime_instance_set_mimed_fd(mimed_fd);
 #ifdef __linux__
         mime_instance_set_bind_fd(restart_bind_fd);
 #endif
         if (mime_instance_launch(paths, lock_fd) < 0)
             mime_error("the machine did not start again");
         mime_instance_set_tpm_fd(-1);
+        mime_instance_set_mimed_fd(-1);
 #ifdef __linux__
         mime_instance_set_bind_fd(-1);
 #endif
     }
+    if (mimed_fd >= 0)
+        close(mimed_fd);
     if (restart_tpm_fd >= 0)
         close(restart_tpm_fd);
 #ifdef __linux__

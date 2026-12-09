@@ -78,11 +78,7 @@ static void usage(void)
 
   mime_ui_section("MACHINE");
   print_cmd("setup", "", "Download Windows files and prepare drive C:");
-#ifdef __APPLE__
   print_cmd("up", "", "Start Mime in the background");
-#else
-  print_cmd("up", "", "Start Mime in the background with sudo");
-#endif
   print_cmd("down", "[--force]",
             "Stop Mime safely, or power off with --force");
   print_cmd("status", "", "Show machine state, uptime, and file paths");
@@ -101,11 +97,7 @@ static void usage(void)
             "View or change locale and internet settings");
 
   mime_ui_section("QUICK START");
-#ifdef __APPLE__
   print_example("mime up", "Start Mime and download Windows files once");
-#else
-  print_example("sudo mime up", "Start Mime and download Windows files once");
-#endif
   print_example("mime run notepad", "Open a Windows app");
   print_example("mime run ~/setup.exe", "Install a Windows program");
   putchar('\n');
@@ -147,9 +139,7 @@ int main(int argc, char **argv)
   }
 
   mime_invoker_adopt();
-
-  /* up needs root for hardware tables and drops it itself. */
-  if (strcmp(argv[1], "up") != 0 && !mime_invoker_drop())
+  if (!mime_invoker_drop())
     return 1;
 
   MimePaths paths;

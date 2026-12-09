@@ -37,4 +37,7 @@ int mime_instance_take_tpm_fd(void);
 void mime_instance_set_bind_fd(int fd);
 int mime_instance_take_bind_fd(void);
 
+void mime_instance_set_mimed_fd(int fd);
+int mime_instance_take_mimed_fd(void);
+
 #endif

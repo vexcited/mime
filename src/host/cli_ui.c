@@ -554,6 +554,95 @@ void mime_spinner_fail(MimeSpinner *sp, const char *fmt, ...)
   va_end(ap);
 }
 
+static MimeProgressHookFn g_progress_hook;
+static void *g_progress_hook_ctx;
+
+void mime_cli_set_progress_hook(MimeProgressHookFn fn, void *ctx)
+{
+  g_progress_hook = fn;
+  g_progress_hook_ctx = ctx;
+}
+
+static void progress_emit_hook(MimeProgress *p)
+{
+  if (!g_progress_hook)
+    return;
+
+  uint64_t now = mime_now_ns();
+
+  if (p->bytes_done > p->rate_bytes && now > p->rate_ns) {
+    uint64_t dt_ns = now - p->rate_ns;
+
+    if (dt_ns >= 350ull * 1000000ull) {
+      double sample = (double)(p->bytes_done - p->rate_bytes) * 1e9 /
+                      (double)dt_ns;
+      p->rate_bps = p->rate_bps > 0.0 ? p->rate_bps * 0.7 + sample * 0.3
+                                      : sample;
+      p->rate_ns = now;
+      p->rate_bytes = p->bytes_done;
+    }
+  }
+
+  int32_t permille = -1;
+
+  if (p->total > 0) {
+    double ratio = (double)p->current / (double)p->total;
+    if (ratio < 0.0)
+      ratio = 0.0;
+    if (ratio > 1.0)
+      ratio = 1.0;
+    permille = (int32_t)(ratio * 1000.0 + 0.5);
+    if (permille > 1000)
+      permille = 1000;
+  }
+
+  char meta[128] = "";
+
+  if (p->is_bytes) {
+    char have[32], all[32];
+    mime_ui_format_bytes(p->current, have, sizeof(have));
+    mime_ui_format_bytes(p->total, all, sizeof(all));
+    snprintf(meta, sizeof(meta), "%s / %s", have, all);
+  }
+  else if (p->total > 0) {
+    if (p->unit[0]) {
+      snprintf(meta, sizeof(meta), "%llu / %llu %s",
+               (unsigned long long)p->current, (unsigned long long)p->total,
+               p->unit);
+    }
+    else {
+      snprintf(meta, sizeof(meta), "%llu / %llu",
+               (unsigned long long)p->current, (unsigned long long)p->total);
+    }
+  }
+
+  char detail[256] = "";
+
+  if (p->rate_bps >= 1024.0) {
+    char rate[32];
+    mime_ui_format_bytes((uint64_t)p->rate_bps, rate, sizeof(rate));
+    uint64_t ref_total = p->is_bytes ? p->total : p->bytes_total;
+    uint64_t ref_done = p->is_bytes ? p->current : p->bytes_done;
+
+    if (ref_total > ref_done && p->rate_bps > 0.0) {
+      uint64_t left_ms = (uint64_t)(((double)(ref_total - ref_done) /
+                                     p->rate_bps) * 1000.0);
+      char eta[24];
+      mime_ui_format_duration(left_ms, eta, sizeof(eta));
+      snprintf(detail, sizeof(detail), "%s · %s/s · %s left", meta, rate, eta);
+    }
+    else {
+      snprintf(detail, sizeof(detail), "%s · %s/s", meta, rate);
+    }
+  }
+  else {
+    mime_strlcpy(detail, meta, sizeof(detail));
+  }
+
+  p->last_draw_ns = now;
+  g_progress_hook(p->label, detail, permille, g_progress_hook_ctx);
+}
+
 void mime_progress_begin(MimeProgress *p, const char *label, uint64_t total,
                          const char *unit, bool is_bytes)
 {
@@ -566,11 +655,17 @@ void mime_progress_begin(MimeProgress *p, const char *label, uint64_t total,
   p->rate_ns = p->start_ns;
   p->active = true;
 
-  if (mime_ui_stdout_tty())
+  if (mime_ui_stdout_tty()) {
     cursor_hide();
-  else if (label && label[0]) {
-    printf("%s...\n", label);
-    fflush(stdout);
+  }
+  else {
+    if (g_progress_hook) {
+      g_progress_hook(p->label, "", total ? 0 : -1, g_progress_hook_ctx);
+    }
+    if (label && label[0]) {
+      printf("%s...\n", label);
+      fflush(stdout);
+    }
   }
 }
 
@@ -721,8 +816,18 @@ void mime_progress_update(MimeProgress *p, uint64_t current,
   p->current = current;
   p->bytes_done = bytes_done;
 
-  if (!mime_ui_stdout_tty())
+  if (!mime_ui_stdout_tty()) {
+    if (!g_progress_hook)
+      return;
+
+    uint64_t now = mime_now_ns();
+    if (p->last_draw_ns && current < p->total &&
+        now - p->last_draw_ns < 100ull * 1000000ull)
+      return;
+
+    progress_emit_hook(p);
     return;
+  }
 
   uint64_t now = mime_now_ns();
 

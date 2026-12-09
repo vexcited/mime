@@ -18,9 +18,11 @@ extern char **environ;
 #define LAUNCH_LOCK_FD 4
 #define LAUNCH_TPM_FD 5
 #define LAUNCH_BIND_FD 6
+#define LAUNCH_MIMED_FD 7
 
 static int g_launch_tpm_fd = -1;
 static int g_launch_bind_fd = -1;
+static int g_launch_mimed_fd = -1;
 
 void mime_instance_set_tpm_fd(int fd)
 {
@@ -43,6 +45,18 @@ int mime_instance_take_bind_fd(void)
 {
     int fd = g_launch_bind_fd;
     g_launch_bind_fd = -1;
+    return fd;
+}
+
+void mime_instance_set_mimed_fd(int fd)
+{
+    g_launch_mimed_fd = fd;
+}
+
+int mime_instance_take_mimed_fd(void)
+{
+    int fd = g_launch_mimed_fd;
+    g_launch_mimed_fd = -1;
     return fd;
 }
 
@@ -117,6 +131,7 @@ pid_t mime_instance_launch(const MimePaths *paths, int lock_fd)
     int lock = fcntl(lock_fd, F_DUPFD_CLOEXEC, 16);
     int tpm = g_launch_tpm_fd >= 0 ? fcntl(g_launch_tpm_fd, F_DUPFD_CLOEXEC, 16) : -1;
     int bind = g_launch_bind_fd >= 0 ? fcntl(g_launch_bind_fd, F_DUPFD_CLOEXEC, 16) : -1;
+    int mimed = g_launch_mimed_fd >= 0 ? fcntl(g_launch_mimed_fd, F_DUPFD_CLOEXEC, 16) : -1;
     close(pair[1]);
     fcntl(pair[0], F_SETFD, FD_CLOEXEC);
 
@@ -141,6 +156,10 @@ pid_t mime_instance_launch(const MimePaths *paths, int lock_fd)
         posix_spawn_file_actions_adddup2(&actions, bind, LAUNCH_BIND_FD);
     else
         posix_spawn_file_actions_addclose(&actions, LAUNCH_BIND_FD);
+    if (mimed >= 0)
+        posix_spawn_file_actions_adddup2(&actions, mimed, LAUNCH_MIMED_FD);
+    else
+        posix_spawn_file_actions_addclose(&actions, LAUNCH_MIMED_FD);
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
     short flags = POSIX_SPAWN_SETSID;
@@ -159,6 +178,8 @@ pid_t mime_instance_launch(const MimePaths *paths, int lock_fd)
         close(tpm);
     if (bind >= 0)
         close(bind);
+    if (mimed >= 0)
+        close(mimed);
     if (err != 0) {
         close(pair[0]);
         mime_error("cannot start the machine: %s", strerror(err));
@@ -227,6 +248,12 @@ bool mime_instance_accept_launch(int *lock_fd)
         g_launch_bind_fd = LAUNCH_BIND_FD;
     } else {
         g_launch_bind_fd = -1;
+    }
+    if (fcntl(LAUNCH_MIMED_FD, F_GETFD) >= 0) {
+        fcntl(LAUNCH_MIMED_FD, F_SETFD, FD_CLOEXEC);
+        g_launch_mimed_fd = LAUNCH_MIMED_FD;
+    } else {
+        g_launch_mimed_fd = -1;
     }
     *lock_fd = LAUNCH_LOCK_FD;
     return true;

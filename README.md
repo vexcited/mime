@@ -4,9 +4,13 @@ Mime is at an early stage. Releases ship a binary for x86_64 Linux, on any other
 
 Mime needs RW access to `/dev/kvm`, add your user to the `kvm` group if it is not world writable.
 
-### NixOS
+### Linux
 
-The flake installs the binary of the last release, nothing is compiled. Add it to your system flake:
+```sh
+curl -fsSL https://mime.vexcited.com/install.sh | sh
+```
+
+### NixOS
 
 ```nix
 {
@@ -23,31 +27,18 @@ The flake installs the binary of the last release, nothing is compiled. Add it t
 }
 ```
 
-Then rebuild with `sudo nixos-rebuild switch`, the module enables `hardware.graphics` for the Vulkan drivers.
-
-Move to a new release with `nix flake update mime`.
-
-### Other distributions
-
 ```sh
-# on arch linux, for example
-sudo pacman -S --needed wayland libxkbcommon libpipewire curl vulkan-icd-loader
-
-# download the x86_64 binary
-curl -L https://github.com/vexcited/mime/releases/latest/download/mime-x86_64-linux.tar.gz | tar -xz
-sudo ./mime up
-./mime run notepad
+sudo nixos-rebuild switch
 ```
 
-Move `mime` anywhere in your `PATH` to keep it, and run the same command again to update it.
+Move to a new release with `nix flake update mime`.
 
 ## Usage
 
 ```sh
-mime setup
+mime setup # first time setup, also happens on first "mime up"
 
-# the machine should be started as root.
-sudo mime up
+mime up
 mime status
 
 mime run ~/program.exe
@@ -102,10 +93,10 @@ protocols = true
 Mime runs its own Windows-compatible kernel inside a virtual machine.
 Windows programs load the system libraries of Windows 11, which Mime downloads from Microsoft, and their system calls reach Mime's kernel.
 
-- The [host](host/), connects the virtual machine to macOS or Linux. The `mime` command talks over a Unix socket to `mime-vmm`, a background process running the same binary. It uses [Hypervisor.framework](https://developer.apple.com/documentation/hypervisor) on macOS and KVM on x86_64 Linux to run the guest kernel. Graphics run on the host's GPU: the guest's Direct3D is translated to Vulkan, whose calls the host runs on its Vulkan driver, Mime's own on Metal 4 on macOS.
-- The [guest kernel](guest/ntos/), manages processes, threads, memory, files and the registry. It loads `win32k.sys` to handle window management, input and GDI drawing. When it needs host services, such as file access, window display, networking, audio or GPU work, it makes hypercalls through Mime's [host interface](include/mime/abi.h).
+- The [host](src/host/), connects the virtual machine to macOS or Linux. The `mime` command talks over a Unix socket to `mime-vmm`, a background process running the same binary. It uses [Hypervisor.framework](https://developer.apple.com/documentation/hypervisor) on macOS and KVM on x86_64 Linux to run the guest kernel. Graphics run on the host's GPU: the guest's Direct3D is translated to Vulkan, whose calls the host runs on its Vulkan driver, Mime's own on Metal 4 on macOS.
+- The [guest kernel](src/guest/ntos/), manages processes, threads, memory, files and the registry. It loads `win32k.sys` to handle window management, input and GDI drawing. When it needs host services, such as file access, window display, networking, audio or GPU work, it makes hypercalls through Mime's [host interface](src/include/mime/abi.h).
 - The core libraries, like `ntdll.dll`, `kernel32.dll` and `user32.dll`, are Microsoft's own. Mime ships none of them: they are downloaded from Microsoft's servers on the first start and checked against their hashes.
-- The [Mime DLLs](guest/), cover what has to reach the host, like Direct3D, and the parts of Windows that are not system files.
+- The [Mime DLLs](src/guest/), cover what has to reach the host, like Direct3D, and the parts of Windows that are not system files.
 
 The guest kernel runs on the host's processor architecture. On arm64, Mime's `xta64.dll` translates x64 and x86 program code to run on arm64. On x86_64 Linux, x64 code runs directly and 32-bit x86 code runs directly on the WOW64 layer of Microsoft, like on Windows.
 

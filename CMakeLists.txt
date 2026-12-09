@@ -2476,9 +2476,17 @@ else()
     target_link_libraries(mime PRIVATE PkgConfig::HOST_LIBS Threads::Threads m)
     # the client tells a machine of another build by it, see src/host/build_id.c.
     target_link_options(mime PRIVATE -Wl,--build-id=sha1)
+    add_executable(mimed src/host/mimed/main.c src/host/firmware.c src/host/linux/pci.c src/host/ipc.c src/host/log.c src/host/cli_ui.c src/host/util.c)
+    target_include_directories(mimed PRIVATE src/include ${MIME_GEN})
+    target_compile_definitions(mimed PRIVATE _GNU_SOURCE MIME_VERSION_STRING="${PROJECT_VERSION}")
+    target_compile_options(mimed PRIVATE ${host_warnings})
+    target_link_libraries(mimed PRIVATE Threads::Threads)
+    set_target_properties(mimed PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON C_EXTENSIONS ${host_gnu}
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+
     find_program(MIME_LD_LLD ld.lld)
     if(MIME_LD_LLD)
-        foreach(host_exe mime buildtool kimage regc nlsc iccc)
+        foreach(host_exe mime mimed buildtool kimage regc nlsc iccc)
             target_link_options(${host_exe} PRIVATE -fuse-ld=lld)
         endforeach()
     endif()

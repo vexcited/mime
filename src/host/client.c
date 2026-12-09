@@ -5,9 +5,10 @@
 #include "invoker.h"
 #include "ipc.h"
 #include "mime_cli.h"
-#include "pagefile.h"
 #include "vmm/pci.h"
 #ifdef __linux__
+#include "linux/mimed.h"
+#include "linux/ui_internal.h"
 #include "vmm/vmm.h"
 #endif
 
@@ -28,10 +29,28 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifdef __APPLE__
 #define MIME_START_CMD "mime up"
-#else
-#define MIME_START_CMD "sudo mime up"
+
+#ifdef __linux__
+static void gui_progress_hook(const char *label, const char *detail,
+                              int32_t permille, void *ctx)
+{
+  uint32_t *id = ctx;
+  if (!*id) {
+    return;
+  }
+  mime_ui_progress_update(*id, label && label[0] ? label : "Setting up Mime",
+                          detail ? detail : "", permille);
+}
+
+static bool needs_first_time_setup(const MimePaths *paths)
+{
+  if (!mime_dir_exists(paths->drive_c)) {
+    return true;
+  }
+  MimeGenuineStatus gs;
+  return !mime_genuine_status(paths, &gs) || gs.have < gs.total;
+}
 #endif
 
 static bool is_help_flag(int argc, char **argv)
@@ -246,6 +265,18 @@ static int machine_up(const MimePaths *paths, bool quiet)
 
   mime_instance_publish(lock_fd, paths);
 
+#ifdef __linux__
+  uint32_t gui_prog = 0;
+  if (!mime_ui_stdout_tty() && needs_first_time_setup(paths)) {
+    gui_prog = mime_ui_progress_open(
+      "Setting up Mime", "Preparing Windows environment...",
+      "Downloading Windows system files for the first time.", -1);
+    if (gui_prog) {
+      mime_cli_set_progress_hook(gui_progress_hook, &gui_prog);
+    }
+  }
+#endif
+
   MimeSpinner prep = {};
   if (!quiet)
     mime_spinner_start(&prep, "Preparing drive C:...");
@@ -256,24 +287,150 @@ static int machine_up(const MimePaths *paths, bool quiet)
     mime_spinner_clear(&prep);
 
   if (!prepared || mime_genuine_ensure(paths, false) != 0) {
+#ifdef __linux__
+    if (gui_prog) {
+      mime_cli_set_progress_hook(nullptr, nullptr);
+      mime_ui_progress_close(gui_prog);
+    }
+    if (!mime_ui_stderr_tty()) {
+      mime_ui_show_error(
+        "Mime", "First-time setup failed.",
+        "Mime could not prepare drive C: or download Windows system files.\n\n"
+        "Check your internet connection and run `mime setup` in a terminal for details.");
+    }
+#endif
     close(lock_fd);
     return 1;
   }
 
+#ifdef __linux__
+  if (gui_prog) {
+    mime_cli_set_progress_hook(nullptr, nullptr);
+    mime_ui_progress_update(gui_prog, "Starting Windows environment...",
+                            "Almost ready.", -1);
+  }
+#endif
+
   pid_t pid = mime_instance_launch(paths, lock_fd);
   close(lock_fd);
 
-  if (pid < 0)
+  if (pid < 0) {
+#ifdef __linux__
+    if (gui_prog) {
+      mime_ui_progress_close(gui_prog);
+    }
+#endif
     return 1;
+  }
 
   const char *label = restarted ? "Restarting Mime on the new version..."
                                 : "Starting Windows environment...";
   int r = wait_ready(paths, pid, quiet, label);
 
-  if (r != 0)
+#ifdef __linux__
+  if (gui_prog) {
+    mime_ui_progress_close(gui_prog);
+  }
+#endif
+
+  if (r != 0) {
     kill(pid, SIGTERM);
+#ifdef __linux__
+    if (!mime_ui_stderr_tty()) {
+      char log_msg[MIME_PATH_MAX + 128];
+      snprintf(log_msg, sizeof(log_msg),
+               "Mime stopped while starting.\n\nCheck the log for details:\n%s",
+               paths->logfile);
+      mime_ui_show_error("Mime", "Could not start Mime.", log_msg);
+    }
+#endif
+  }
 
   return r;
+}
+
+static int start_machine(const MimePaths *paths, bool quiet, bool allow_gui)
+{
+  MimeIpcStatus status;
+  if (query_status(paths, &status) && status.ready && same_build(&status)) {
+    if (!quiet) {
+      mime_ui_info("Mime is already running, pid %u.", status.pid);
+    }
+    return 0;
+  }
+
+#ifdef __linux__
+  MimedLease lease = {.tpm_fd = -1, .bind_fd = -1, .session_fd = -1};
+  char err[256] = {};
+
+  if (!mimed_prepare(paths, &lease, err, sizeof(err))) {
+    bool installed = mimed_service_installed();
+
+    if (allow_gui && !mime_ui_stderr_tty() && mimed_can_activate()) {
+      int answer = mime_ui_ask(
+        "Mime", "The mimed background service is not running.",
+        "Mime uses mimed to read hardware tables and manage the Windows environment.\n\n"
+        "Enable and start mimed.service now?",
+        "Start Service", "Cancel");
+
+      if (answer != 0) {
+        return 1;
+      }
+
+      if (!mimed_activate_service() ||
+          !mimed_prepare(paths, &lease, err, sizeof(err))) {
+        mime_ui_show_error(
+          "Mime", "Could not start mimed.service.",
+          "Enable the service from a terminal:\n\n"
+          "sudo systemctl enable --now mimed.service");
+        return 1;
+      }
+    }
+    else {
+      if (installed) {
+        mime_ui_error("Failed to connect to mimed: the service is not running.");
+        mime_ui_hint("Start and enable:",
+                     "sudo systemctl enable --now mimed.service");
+      }
+      else {
+        mime_ui_error("Failed to connect to mimed at %s.", MIMED_SOCKET_PATH);
+        mime_ui_hint("Start the daemon:", "sudo mimed");
+      }
+
+      if (allow_gui && !mime_ui_stderr_tty()) {
+        const char *body =
+          installed
+            ? "Enable the service from a terminal:\n\n"
+              "sudo systemctl enable --now mimed.service"
+            : "Install and enable mimed.service, or start mimed as root:\n\n"
+              "sudo mimed";
+        mime_ui_show_error("Mime", "The mimed service is not running.", body);
+      }
+      return 1;
+    }
+  }
+
+  bool saved = mime_paths_ensure(paths) &&
+               mime_firmware_save(paths, lease.firmware, lease.firmware_size) &&
+               mime_pci_save(paths, lease.pci, lease.pci_size);
+  if (!saved) {
+    mimed_lease_close(&lease);
+    return 1;
+  }
+
+  mime_instance_set_tpm_fd(lease.tpm_fd);
+  mime_instance_set_bind_fd(lease.bind_fd);
+  mime_instance_set_mimed_fd(lease.session_fd);
+  int r = machine_up(paths, quiet);
+  mime_instance_set_tpm_fd(-1);
+  mime_instance_set_bind_fd(-1);
+  mime_instance_set_mimed_fd(-1);
+  mimed_lease_close(&lease);
+  return r;
+#else
+  (void)allow_gui;
+  return machine_up(paths, quiet);
+#endif
 }
 
 int mime_cmd_up(const MimePaths *paths, int argc, char **argv)
@@ -288,68 +445,7 @@ int mime_cmd_up(const MimePaths *paths, int argc, char **argv)
     return 2;
   }
 
-#ifdef __linux__
-  if (geteuid() != 0) {
-    mime_ui_error("Starting Mime on Linux requires root permissions to read "
-                  "hardware tables.");
-    mime_ui_hint("Run:", "sudo mime up");
-    return 1;
-  }
-
-  MimeFirmware *firmware = nullptr;
-  size_t size = 0;
-  if (!mime_firmware_build(&firmware, &size))
-    return 1;
-
-  MimePciCapture *pci = nullptr;
-  size_t pci_size = 0;
-  if (!mime_pci_capture(&pci, &pci_size)) {
-    free(firmware);
-    return 1;
-  }
-
-  MimeSpinner hw = {};
-  mime_spinner_start(&hw, "Preparing memory and hardware...");
-  int pagefile = mime_pagefile_prepare(paths);
-  int tpm_fd = open("/dev/tpmrm0", O_RDWR | O_CLOEXEC);
-  uid_t invoker_uid = 0;
-  gid_t invoker_gid = 0;
-  int bind_fd = mime_invoker_ids(&invoker_uid, &invoker_gid)
-                  ? mime_net_bind_spawn_root(invoker_uid, invoker_gid)
-                  : -1;
-  bool saved = mime_invoker_drop() && mime_paths_ensure(paths) &&
-               mime_firmware_save(paths, firmware, size) &&
-               mime_pci_save(paths, pci, pci_size);
-  mime_spinner_clear(&hw);
-  free(firmware);
-  free(pci);
-
-  if (!saved) {
-    if (tpm_fd >= 0)
-      close(tpm_fd);
-    if (bind_fd >= 0)
-      close(bind_fd);
-
-    mime_pagefile_release(pagefile, false);
-    return 1;
-  }
-
-  mime_instance_set_tpm_fd(tpm_fd);
-  mime_instance_set_bind_fd(bind_fd);
-  int r = machine_up(paths, false);
-  mime_instance_set_tpm_fd(-1);
-  mime_instance_set_bind_fd(-1);
-
-  if (tpm_fd >= 0)
-    close(tpm_fd);
-  if (bind_fd >= 0)
-    close(bind_fd);
-
-  mime_pagefile_release(pagefile, r == 0);
-  return r;
-#else
-  return machine_up(paths, false);
-#endif
+  return start_machine(paths, false, false);
 }
 
 int mime_cmd_setup(const MimePaths *paths, int argc, char **argv)
@@ -465,6 +561,14 @@ int mime_cmd_status(const MimePaths *paths, int argc, char **argv)
     }
 
     print_system_row(paths, &incomplete);
+#ifdef __linux__
+    if (mimed_available()) {
+      mime_ui_kv_colored("Service", MIME_ANSI_GREEN, "mimed running");
+    }
+    else {
+      mime_ui_kv_colored("Service", MIME_ANSI_YELLOW, "mimed stopped");
+    }
+#endif
     mime_ui_kv_colored("Drive C:", MIME_ANSI_MUTED, drive_path);
     mime_ui_kv_colored("Log", MIME_ANSI_MUTED, log_path);
 
@@ -473,6 +577,11 @@ int mime_cmd_status(const MimePaths *paths, int argc, char **argv)
 
       if (incomplete)
         mime_ui_tip("Download files:", "mime setup");
+
+#ifdef __linux__
+      if (!mimed_available() && mimed_service_installed())
+        mime_ui_tip("Enable mimed:", "sudo systemctl enable --now mimed.service");
+#endif
 
       mime_ui_tip("Start Mime:", MIME_START_CMD);
     }
@@ -1124,14 +1233,22 @@ static int run_program(const MimePaths *paths, int argc, char **argv)
   MimeIpcStatus status;
 
   if (!query_status(paths, &status) || !status.ready) {
-    mime_ui_error("Mime is not running.");
-    mime_ui_hint("Start it first:", MIME_START_CMD);
-    return 1;
+    if (start_machine(paths, true, true) != 0 ||
+        !query_status(paths, &status) || !status.ready) {
+      return 1;
+    }
   }
 
   if (!same_build(&status)) {
     mime_ui_error("Mime is running an older version.");
     mime_ui_hint("Restart it:", MIME_START_CMD);
+#ifdef __linux__
+    if (!mime_ui_stderr_tty()) {
+      mime_ui_show_error(
+        "Mime", "Mime is running an older version.",
+        "Restart Mime by closing open Windows apps and running `mime up` in a terminal.");
+    }
+#endif
     return 1;
   }
     char cwd[MIME_PATH_MAX];
@@ -1353,6 +1470,93 @@ static bool is_program(const char *path)
     return n > 4 && (strcasecmp(path + n - 4, ".exe") == 0 || strcasecmp(path + n - 4, ".com") == 0);
 }
 
+#ifdef __linux__
+static bool is_batch(const char *path)
+{
+  size_t n = strlen(path);
+  return n > 4 && (strcasecmp(path + n - 4, ".bat") == 0 ||
+                   strcasecmp(path + n - 4, ".cmd") == 0);
+}
+
+static bool is_console_pe(const char *path)
+{
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+
+  uint8_t header[1024];
+  ssize_t got = read(fd, header, sizeof(header));
+  close(fd);
+  if (got < 0x40 || header[0] != 'M' || header[1] != 'Z') {
+    return false;
+  }
+
+  uint32_t pe = 0;
+  memcpy(&pe, header + 0x3C, sizeof(pe));
+  if (pe > (uint32_t)got - 0x5E) {
+    return false;
+  }
+
+  uint32_t sig = 0;
+  memcpy(&sig, header + pe, sizeof(sig));
+  if (sig != 0x00004550u) {
+    return false;
+  }
+
+  uint16_t subsystem = 0;
+  memcpy(&subsystem, header + pe + 0x5C, sizeof(subsystem));
+  return subsystem == 3;
+}
+
+static void launch_in_terminal(const MimePaths *paths, bool admin, int argc,
+                               char **argv)
+{
+  char exe[MIME_PATH_MAX];
+  snprintf(exe, sizeof(exe), "%s/mime", paths->exe_dir);
+
+  static const struct {
+    const char *term;
+    const char *flag1;
+    const char *flag2;
+  } terms[] = {
+    {"xdg-terminal-exec", nullptr, nullptr},
+    {"konsole", "-e", nullptr},
+    {"gnome-terminal", "--", nullptr},
+    {"kitty", nullptr, nullptr},
+    {"alacritty", "-e", nullptr},
+    {"foot", nullptr, nullptr},
+    {"wezterm", "start", "--"},
+    {"xfce4-terminal", "-x", nullptr},
+    {"xterm", "-e", nullptr},
+  };
+
+  char **cmd = mime_xcalloc((size_t)argc + 10, sizeof(char *));
+  for (size_t i = 0; i < MIME_ARRAY_COUNT(terms); i++) {
+    int n = 0;
+    cmd[n++] = (char *)terms[i].term;
+    if (terms[i].flag1) {
+      cmd[n++] = (char *)terms[i].flag1;
+    }
+    if (terms[i].flag2) {
+      cmd[n++] = (char *)terms[i].flag2;
+    }
+    cmd[n++] = exe;
+    cmd[n++] = "run";
+    cmd[n++] = "--open";
+    if (admin) {
+      cmd[n++] = "--admin";
+    }
+    for (int j = 0; j < argc; j++) {
+      cmd[n++] = argv[j];
+    }
+    cmd[n] = nullptr;
+    execvp(terms[i].term, cmd);
+  }
+  free(cmd);
+}
+#endif
+
 /* an address with a scheme, "name://". */
 static bool is_address(const char *target)
 {
@@ -1399,10 +1603,15 @@ static bool scheme_listed(const char *address, const char *schemes)
 int mime_cmd_run(const MimePaths *paths, int argc, char **argv)
 {
     bool admin = false;
+    bool open_mode = false;
     const char *schemes = nullptr;
     for (;;) {
         if (argc > 0 && strcmp(argv[0], "--admin") == 0) {
             admin = true;
+            argc--;
+            argv++;
+        } else if (argc > 0 && strcmp(argv[0], "--open") == 0) {
+            open_mode = true;
             argc--;
             argv++;
         } else if (argc > 1 && strcmp(argv[0], "--protocols") == 0) {
@@ -1414,12 +1623,12 @@ int mime_cmd_run(const MimePaths *paths, int argc, char **argv)
         }
     }
     if (is_help_flag(argc, argv)) {
-      mime_ui_usage("mime run [--admin] <target> [args]");
+      mime_ui_usage("mime run [--admin] [--open] <target> [args]");
       return 0;
     }
 
     if (argc < 1 || !strncmp(argv[0], "--", 2)) {
-      mime_ui_usage("mime run [--admin] [--protocols <schemes>] <target> [args]");
+      mime_ui_usage("mime run [--admin] [--open] [--protocols <schemes>] <target> [args]");
       return 2;
     }
     /*
@@ -1456,6 +1665,31 @@ int mime_cmd_run(const MimePaths *paths, int argc, char **argv)
             mime_strlcpy(joined, target, sizeof(joined));
         bool path = target[0] == '/' || !strncmp(target, "./", 2) || !strncmp(target, "../", 3);
         if (realpath(joined, resolved)) {
+            if (open_mode && !mime_dir_exists(resolved)) {
+#ifdef __linux__
+                if (!isatty(STDIN_FILENO) && !isatty(STDOUT_FILENO) &&
+                    (is_batch(resolved) ||
+                     (is_program(resolved) && is_console_pe(resolved)))) {
+                    argv[0] = resolved;
+                    launch_in_terminal(paths, admin, argc, argv);
+                }
+#endif
+                char parent[PATH_MAX];
+                mime_strlcpy(parent, resolved, sizeof(parent));
+                char *slash = strrchr(parent, '/');
+                if (slash) {
+                    if (slash == parent) {
+                        parent[1] = 0;
+                    } else {
+                        *slash = 0;
+                    }
+                    if (chdir(parent) != 0) {
+                        mime_warn("cannot change directory to %s: %s", parent,
+                                  strerror(errno));
+                    }
+                }
+                argv[0] = resolved;
+            }
             if (is_program(resolved) && !mime_dir_exists(resolved) && !admin &&
                 mime_pe_run_level(resolved) < 2)
                 return run_program(paths, argc, argv);

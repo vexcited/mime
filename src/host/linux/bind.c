@@ -323,51 +323,6 @@ int mime_net_bind_helper(int argc, char **argv)
   return rc;
 }
 
-int mime_net_bind_spawn_root(uid_t uid, gid_t gid)
-{
-  char exe[MIME_PATH_MAX];
-  ssize_t exe_len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-  if (exe_len <= 0) {
-    return -1;
-  }
-  exe[exe_len] = 0;
-
-  int sv[2];
-  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
-    return -1;
-  }
-
-  char uid_str[32], gid_str[32];
-  snprintf(uid_str, sizeof(uid_str), "%lu", (unsigned long)uid);
-  snprintf(gid_str, sizeof(gid_str), "%lu", (unsigned long)gid);
-
-  posix_spawn_file_actions_t actions;
-  posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_adddup2(&actions, sv[1], STDIN_FILENO);
-  posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null",
-                                   O_WRONLY, 0);
-  posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
-
-  posix_spawnattr_t attr;
-  posix_spawnattr_init(&attr);
-  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
-
-  char *argv[] = {"mime-bind", "--bind-helper", "--fd", uid_str, gid_str,
-                  nullptr};
-  pid_t pid = -1;
-  int r = posix_spawn(&pid, exe, &actions, &attr, argv, environ);
-  posix_spawn_file_actions_destroy(&actions);
-  posix_spawnattr_destroy(&attr);
-  close(sv[1]);
-
-  if (r != 0) {
-    close(sv[0]);
-    return -1;
-  }
-
-  return sv[0];
-}
-
 void mime_net_set_bind_fd(int fd)
 {
   pthread_mutex_lock(&g_bind_lock);
@@ -690,7 +645,7 @@ int mime_net_privileged_bind(int fd, const void *addr, uint32_t addrlen,
     if (!on_path("pkexec", pkexec, sizeof(pkexec))) {
       if (!g_warned_missing) {
         g_warned_missing = true;
-        mime_warn("privileged port %u requires sudo mime up or pkexec", port);
+        mime_warn("privileged port %u requires mimed or pkexec", port);
       }
       pthread_mutex_unlock(&g_bind_lock);
       return EACCES;

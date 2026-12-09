@@ -87,6 +87,11 @@ typedef struct MimeProgress {
   bool active;
 } MimeProgress;
 
+typedef void (*MimeProgressHookFn)(const char *label, const char *detail,
+                                   int32_t permille, void *ctx);
+
+void mime_cli_set_progress_hook(MimeProgressHookFn fn, void *ctx);
+
 void mime_progress_begin(MimeProgress *p, const char *label, uint64_t total,
                          const char *unit, bool is_bytes);
 void mime_progress_set_bytes_total(MimeProgress *p, uint64_t bytes_total);
