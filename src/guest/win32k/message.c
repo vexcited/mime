@@ -771,6 +771,7 @@ static BOOLEAN peek(W32THREAD *t, MSG *out, HWND hwnd, UINT min, UINT max, UINT 
     for (;;) {
         t->LastRead = W32TickCount();
         MsgProcessSent(t);
+        WinEventRunPending(t);
         ShellRunPending(t);
         t->WakeBits = 0;
 
@@ -807,19 +808,27 @@ scan_posted:
         BOOLEAN rescan = FALSE;
         for (PLIST_ENTRY e = t->Input.Flink; e != &t->Input;) {
             QUEUED_MESSAGE *qm = CONTAINING_RECORD(e, QUEUED_MESSAGE, Links);
-            e = e->Flink;
+            if (qm->InUse) {
+                e = e->Flink;
+                continue;
+            }
             BOOLEAN consumed = FALSE;
-            if (qm->Input.type == MIME_INPUT_WINDOW_STATE) {
-                /* state commands may enter a nested message loop. */
+            if (!is_input(qm->Input.type) && qm->Input.type != MIME_INPUT_WINDOW_CLOSE) {
+                /* host window events call into user mode and may enter a nested message loop. */
                 RemoveEntryList(&qm->Links);
                 InputTranslate(t, qm, out, hwnd, min, max, remove, &consumed);
                 W32Free(qm);
                 rescan = TRUE;
                 break;
             }
-            if (!(kinds & QS_INPUT) && is_input(qm->Input.type))
+            if (!(kinds & QS_INPUT) && is_input(qm->Input.type)) {
+                e = e->Flink;
                 continue;
+            }
+            qm->InUse = TRUE;
             BOOLEAN got = InputTranslate(t, qm, out, hwnd, min, max, remove, &consumed);
+            qm->InUse = FALSE;
+            e = qm->Links.Flink;
             if (got) {
                 /* the source GetCurrentInputMessageSource tells while the thread handles the message. */
                 UINT type = qm->Input.type;
@@ -1042,6 +1051,7 @@ BOOL NTAPI NtUserWaitMessage(void)
     if (t) {
         t->LastRead = W32TickCount();
         MsgProcessSent(t);
+        WinEventRunPending(t);
         if (!(t->ChangeBits & (QS_ALLINPUT))) {
             PaintFlushThread(t);
             LONG64 due = TimerNextDue(t);
@@ -1058,6 +1068,7 @@ BOOL NTAPI NtUserWaitMessage(void)
             t->InWait = FALSE;
             t->LastRead = W32TickCount();
             MsgProcessSent(t);
+            WinEventRunPending(t);
         }
         t->ChangeBits = 0;
     }
@@ -1154,6 +1165,7 @@ DWORD NTAPI NtUserMsgWaitForMultipleObjectsEx(DWORD count, const HANDLE *user_ha
     while (t) {
         t->LastRead = W32TickCount();
         MsgProcessSent(t);
+        WinEventRunPending(t);
         ULONG ready = (flags & MWMO_INPUTAVAILABLE) ? pending_bits(t) | t->ChangeBits : t->ChangeBits;
         if (ready & mask) {
             t->ChangeBits &= ~mask;

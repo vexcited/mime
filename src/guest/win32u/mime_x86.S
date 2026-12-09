@@ -18,6 +18,146 @@
 #define SYSTEM_CALL 0x7FFE0308         /* KUSER_SHARED_DATA.SystemCall */
 #define CPU_ESP 0x48                   /* Esp in the context wow64cpu 26300 has in r13, see CpupReturnFromSimulatedCode */
 
+/* win32u 26300 still exports these, as a fast fail with no system call: mime's own multiplexed requests. */
+    .section .text$NtUserCallHwndParam, "xr", one_only, "_NtUserCallHwndParam@12"
+    .code32
+    .globl "_NtUserCallHwndParam@12"
+    .p2align 4
+"_NtUserCallHwndParam@12":
+    cmpw $9, NATIVE_ARCHITECTURE
+    jne 3f
+    pushl %ebp
+    movl %esp, %ebp
+    subl $0x20, %esp
+    andl $-16, %esp
+    lcall $0x33, $1f
+    movl %ebp, %esp
+    popl %ebp
+    ret $12
+3:  movl $MIME_SVC_NtUserCallHwndParam, %eax
+    movl __imp__Wow64Transition, %edx
+    calll *(%edx)
+    ret $12
+    .code64
+1:  movl %esp, %esp
+    movl %ebp, %ebp
+    movl %esp, CPU_ESP(%r13)
+    xchgq %rsp, %r14
+    subq $0x30, %rsp
+    movl 0x8(%rbp), %eax
+    movq %rax, %r10
+    movl 0xc(%rbp), %eax
+    movq %rax, %rdx
+    movl 0x10(%rbp), %eax
+    movq %rax, %r8
+    movl $MIME_SVC_NtUserCallHwndParam, %eax
+    testb $1, SYSTEM_CALL
+    jne 2f
+    syscall
+4:  addq $0x30, %rsp
+    xchgq %rsp, %r14
+    lretl
+2:  int $0x2E
+    jmp 4b
+    .code32
+    .section .rdata$NtUserCallHwndParam, "dr", one_only, "__imp__NtUserCallHwndParam@12"
+    .globl "__imp__NtUserCallHwndParam@12"
+    .p2align 2
+"__imp__NtUserCallHwndParam@12":
+    .long "_NtUserCallHwndParam@12"
+
+    .section .text$NtUserCallOneParam, "xr", one_only, "_NtUserCallOneParam@8"
+    .code32
+    .globl "_NtUserCallOneParam@8"
+    .p2align 4
+"_NtUserCallOneParam@8":
+    cmpw $9, NATIVE_ARCHITECTURE
+    jne 3f
+    pushl %ebp
+    movl %esp, %ebp
+    subl $0x20, %esp
+    andl $-16, %esp
+    lcall $0x33, $1f
+    movl %ebp, %esp
+    popl %ebp
+    ret $8
+3:  movl $MIME_SVC_NtUserCallOneParam, %eax
+    movl __imp__Wow64Transition, %edx
+    calll *(%edx)
+    ret $8
+    .code64
+1:  movl %esp, %esp
+    movl %ebp, %ebp
+    movl %esp, CPU_ESP(%r13)
+    xchgq %rsp, %r14
+    subq $0x30, %rsp
+    movl 0x8(%rbp), %eax
+    movq %rax, %r10
+    movl 0xc(%rbp), %eax
+    movq %rax, %rdx
+    movl $MIME_SVC_NtUserCallOneParam, %eax
+    testb $1, SYSTEM_CALL
+    jne 2f
+    syscall
+4:  addq $0x30, %rsp
+    xchgq %rsp, %r14
+    lretl
+2:  int $0x2E
+    jmp 4b
+    .code32
+    .section .rdata$NtUserCallOneParam, "dr", one_only, "__imp__NtUserCallOneParam@8"
+    .globl "__imp__NtUserCallOneParam@8"
+    .p2align 2
+"__imp__NtUserCallOneParam@8":
+    .long "_NtUserCallOneParam@8"
+
+    .section .text$NtUserCallTwoParam, "xr", one_only, "_NtUserCallTwoParam@12"
+    .code32
+    .globl "_NtUserCallTwoParam@12"
+    .p2align 4
+"_NtUserCallTwoParam@12":
+    cmpw $9, NATIVE_ARCHITECTURE
+    jne 3f
+    pushl %ebp
+    movl %esp, %ebp
+    subl $0x20, %esp
+    andl $-16, %esp
+    lcall $0x33, $1f
+    movl %ebp, %esp
+    popl %ebp
+    ret $12
+3:  movl $MIME_SVC_NtUserCallTwoParam, %eax
+    movl __imp__Wow64Transition, %edx
+    calll *(%edx)
+    ret $12
+    .code64
+1:  movl %esp, %esp
+    movl %ebp, %ebp
+    movl %esp, CPU_ESP(%r13)
+    xchgq %rsp, %r14
+    subq $0x30, %rsp
+    movl 0x8(%rbp), %eax
+    movq %rax, %r10
+    movl 0xc(%rbp), %eax
+    movq %rax, %rdx
+    movl 0x10(%rbp), %eax
+    movq %rax, %r8
+    movl $MIME_SVC_NtUserCallTwoParam, %eax
+    testb $1, SYSTEM_CALL
+    jne 2f
+    syscall
+4:  addq $0x30, %rsp
+    xchgq %rsp, %r14
+    lretl
+2:  int $0x2E
+    jmp 4b
+    .code32
+    .section .rdata$NtUserCallTwoParam, "dr", one_only, "__imp__NtUserCallTwoParam@12"
+    .globl "__imp__NtUserCallTwoParam@12"
+    .p2align 2
+"__imp__NtUserCallTwoParam@12":
+    .long "_NtUserCallTwoParam@12"
+
 
     .section .text$NtGdiMimeAudioControl, "xr", one_only, "_NtGdiMimeAudioControl@8"
     .code32
@@ -411,12 +551,9 @@
     movl %esp, CPU_ESP(%r13)
     xchgq %rsp, %r14
     subq $0x30, %rsp
-    movl 0x8(%rbp), %eax
-    movq %rax, %r10
-    movl 0xc(%rbp), %eax
-    movq %rax, %rdx
+    movq 0x8(%rbp), %r10
     movl 0x10(%rbp), %eax
-    movq %rax, %r8
+    movq %rax, %rdx
     movl $MIME_SVC_NtGdiMimeGpuWait, %eax
     testb $1, SYSTEM_CALL
     jne 2f
@@ -689,12 +826,9 @@
     movl %esp, CPU_ESP(%r13)
     xchgq %rsp, %r14
     subq $0x30, %rsp
-    movl 0x8(%rbp), %eax
-    movq %rax, %r10
-    movl 0xc(%rbp), %eax
-    movq %rax, %rdx
+    movq 0x8(%rbp), %r10
     movl 0x10(%rbp), %eax
-    movq %rax, %r8
+    movq %rax, %rdx
     movl $MIME_SVC_NtGdiMimeVkWait, %eax
     testb $1, SYSTEM_CALL
     jne 2f

@@ -114,6 +114,12 @@ void UserSharedForeground(HWND window)
         *(PULONG64)(g_shared + USER_PSI + 0x1de0) = (ULONG64)(ULONG_PTR)window;
 }
 
+void UserSharedEventHooks(ULONG mask)
+{
+    if (g_shared)
+        *(PULONG)(g_shared + USER_PSI + 0x764) = mask;
+}
+
 /*
  * the metrics that depend on the dpi, which user32 26300 answers GetSystemMetrics and GetSystemMetricsForDpi from
  * with no call: 30 of them for each of 18 dpis, the system dpi first, then 96 to 480 by steps of 24, see

@@ -756,12 +756,6 @@ BOOL NTAPI NtUserSetMsgBox(HWND hwnd)
     return w != nullptr;
 }
 
-/* the events of accessibility: no hook of WinEvent listens in mime. */
-void NTAPI NtUserNotifyWinEvent(DWORD event, HWND hwnd, LONG object, LONG child)
-{
-    (void)event, (void)hwnd, (void)object, (void)child;
-}
-
 /* ------------------------------------------------------------------ the mouse */
 
 /* the time two clicks make a double click in, which the input of win32k uses too. */

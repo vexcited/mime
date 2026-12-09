@@ -585,6 +585,7 @@ enum {
     USER_TYPE_CALLPROC = 7,
     USER_TYPE_ACCELTABLE = 8,
     USER_TYPE_MONITOR = 12,
+    USER_TYPE_EVENTHOOK = 15,
 };
 
 typedef struct USER_OBJECT {
@@ -677,6 +678,7 @@ typedef struct QUEUED_MESSAGE {
     ULONG Kind; /* QM_* */
     ULONG Origin; /* IMO_* of an input message: the hardware, SendInput or the system. */
     HWND Under;   /* the top level window over the point of a mouse event when it was queued, InputTopAt. */
+    BOOLEAN InUse; /* currently translated by peek; a nested peek must leave it alone. */
     union {
         MimeInputEvent Input;
         WINDOWPLACEMENT Placement;
@@ -1131,6 +1133,7 @@ typedef struct WND {
     DWORD CreateStyle; /* the style CreateWindowEx was asked for. */
     BOOLEAN ShownInactive; /* shown without activation: the focus the host gives it next is not the program's. */
     BOOLEAN SyncPaint;     /* SetWindowPos invalidated it: its frame and background are drawn before the call returns. */
+    BOOLEAN InDestroy;     /* WFINDESTROY: set before hiding and deactivating in WndDestroy. */
     PWSTR CreateName;      /* the name it was made with, its text once DefWindowProc handles WM_NCCREATE. */
     ULONG CreateNameChars;
     const USHORT Fnid; /* FNID_* of the procedure user32 runs it with, from its class or NtUserSetWindowFNID. */
@@ -1496,6 +1499,11 @@ BOOLEAN HookCbt(WND *w, int code, WPARAM wparam, LPARAM lparam, ULONG size); /* 
 HOOK *HookLookup(HHOOK handle);
 void HookRemoveThread(W32THREAD *t);
 
+#define EVENT_SYSTEM_FOREGROUND 0x0003u
+void WinEventNotify(DWORD event, HWND hwnd, LONG object, LONG child, DWORD tid);
+void WinEventRunPending(W32THREAD *t);
+void UserSharedEventHooks(ULONG mask);
+
 /* input. */
 
 void InputInitialize(void);
@@ -1727,11 +1735,12 @@ BOOLEAN ScreenMonitorRect(ULONG index, RECT *out);
 void ScreenVisibleRegion(REGION *out);
 BOOLEAN ScreenIsSurface(const SURFACE *s);
 void ScreenCompose(const RECT *area);
-BOOLEAN ScreenWindowPixels(WND *w, BOOLEAN client_only, BOOLEAN host_pixels, PUCHAR bits, LONG stride, LONG width,
-                           LONG height);
+BOOLEAN ScreenWindowPixels(WND *w, BOOLEAN client_only, BOOLEAN host_pixels, BOOLEAN ignore_alpha, PUCHAR bits,
+                           LONG stride, LONG width, LONG height);
 void ScreenReadUnpainted(WND *top, const RECT *area, HDC hdc, LONG x, LONG y);
 BOOLEAN ScreenUnpaintedPixel(SURFACE *s, LONG x, LONG y, ULONG *pixel);
 ULONG64 ScreenHostSerial(void);
+ULONG64 ScreenWindowHostSerial(WND *w);
 void ScreenLayer(WND *w, MIME_PRESENT_LAYER *out);
 void ScreenLayersChanged(WND *w);
 void ScreenHeldDrawn(const SURFACE *s, const RECT *drawn);

@@ -1742,7 +1742,7 @@ static ULONG link_entry(FONT_INSTANCE *fi, ULONG codepoint)
         return (ULONG)(at ? mime_ttf_glyph_index(&fi->Face->Ttf, at) : 0) + 1;
     }
     USHORT index = mime_ttf_glyph_index(&fi->Face->Ttf, codepoint);
-    if (index || fi->Face->Symbol || codepoint < 0x20 || (codepoint >= 0xD800 && codepoint < 0xE000))
+    if (index || fi->Face->Symbol || (codepoint >= 0xD800 && codepoint < 0xE000))
         return (ULONG)index + 1;
     const UCHAR *order = g_link_general;
     ULONG count = RTL_NUMBER_OF(g_link_general);
