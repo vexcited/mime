@@ -46,11 +46,22 @@ stdenv.mkDerivation (finalAttrs: {
   installPhase = ''
     runHook preInstall
     install -Dm755 mime $out/bin/mime
+    install -Dm755 mimed $out/bin/mimed
+    install -Dm644 share/applications/com.vexcited.mime.desktop \
+      $out/share/applications/com.vexcited.mime.desktop
+    install -Dm644 share/icons/hicolor/scalable/apps/com.vexcited.mime.svg \
+      $out/share/icons/hicolor/scalable/apps/com.vexcited.mime.svg
+    install -Dm644 systemd/mimed.service \
+      $out/lib/systemd/system/mimed.service
+    substituteInPlace $out/lib/systemd/system/mimed.service \
+      --replace-fail "/usr/bin/mimed" "$out/bin/mimed"
+    substituteInPlace $out/share/applications/com.vexcited.mime.desktop \
+      --replace-fail "Exec=mime " "Exec=$out/bin/mime "
     runHook postInstall
   '';
 
   meta = {
-    description = "Running Windows programs on Linux by reimplementing Windows.";
+    description = "Bringing Windows to Linux.";
     homepage = "https://code.vexcited.com/mime/mime";
     platforms = [ "x86_64-linux" ];
     sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];

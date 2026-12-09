@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.1
+Name=Mime
+GenericName=Windows Compatibility Layer
+Comment=Run Windows programs on Linux
+Icon=com.vexcited.mime
+Exec=mime run --open %f
+Terminal=false
+NoDisplay=true
+MimeType=application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-dosexec;application/x-msi;application/x-bat;application/x-ms-shortcut;

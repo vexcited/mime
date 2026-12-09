@@ -1,5 +1,5 @@
 {
-  description = "Running Windows programs on Linux by reimplementing Windows.";
+  description = "Bringing Windows to Linux.";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -11,7 +11,7 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
       llvm = pkgs.llvmPackages_latest;
-      mime = pkgs.callPackage ./nix/package.nix { };
+      mime = pkgs.callPackage ./packaging/nix/package.nix { };
     in
     {
       packages.${system} = {
@@ -19,7 +19,7 @@
         default = mime;
       };
 
-      nixosModules.default = import ./nix/module.nix self;
+      nixosModules.default = import ./packaging/nix/module.nix self;
 
       devShells.${system}.default = pkgs.mkShell.override { stdenv = llvm.stdenv; } {
         nativeBuildInputs = [

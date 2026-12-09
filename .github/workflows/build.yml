@@ -3,12 +3,15 @@ name: Build
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: build
+  group: build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -21,22 +24,60 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build
-        uses: ./.github/actions/build
-        id: build
+      - name: Dependencies
+        id: deps
+        run: |
+          set -euo pipefail
+          pkgs=(
+            clang lld llvm cmake ninja-build pkg-config
+            libwayland-dev libwayland-bin libxkbcommon-dev
+            libcurl4-openssl-dev libsystemd-dev libpipewire-0.3-dev
+          )
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            --no-install-recommends "${pkgs[@]}"
+          id=$(dpkg-query -W -f='${Package}=${Version}\n' "${pkgs[@]}" \
+            | sha256sum | cut -c 1-16)
+          echo "key=build-v3-${id}-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "prefix=build-v3-${id}-" >> "$GITHUB_OUTPUT"
 
-      - name: Package
-        uses: ./.github/actions/package
-        id: package
-
-      - name: Upload
-        uses: actions/upload-artifact@v7
+      - name: Restore cache
+        id: cache
+        uses: actions/cache/restore@v6
         with:
-          path: ${{ steps.package.outputs.tarball }}
-          archive: false
+          path: build
+          key: ${{ steps.deps.outputs.key }}
+          restore-keys: ${{ steps.deps.outputs.prefix }}
 
-      - name: Cache
+      - name: Build
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/cache-mtimes.py restore build/.sources
+          if [ ! -f build/build.ninja ]; then
+            cmake -B build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DCMAKE_EXPORT_COMPILE_COMMANDS=OFF
+          fi
+          cmake --build build
+          python3 .github/scripts/cache-mtimes.py save build/.sources
+
+      - name: Save cache
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: build
-          key: ${{ steps.build.outputs.cache-key }}
+          key: ${{ steps.deps.outputs.key }}
+
+      - name: Strip binaries
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          strip --strip-debug -o out/mime build/mime
+          strip --strip-debug -o out/mimed build/mimed
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: mime-linux-x86_64
+          path: out

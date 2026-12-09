@@ -5,70 +5,124 @@ on:
     tags: ["[0-9]+.[0-9]+.[0-9]+"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  linux-x86_64:
-    name: Linux x86_64
+  build:
+    uses: ./.github/workflows/build.yml
+
+  release:
+    name: Release
+    needs: build
     runs-on: ubuntu-26.04
+    permissions:
+      contents: write
 
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Build
-        uses: ./.github/actions/build
+      - name: Download binaries
+        uses: actions/download-artifact@v7
+        with:
+          name: mime-linux-x86_64
+          path: build
 
       - name: Package
-        uses: ./.github/actions/package
-        id: package
+        run: |
+          set -euo pipefail
+          ver="$GITHUB_REF_NAME"
+          chmod 0755 build/mime build/mimed
+
+          mkdir -p build/packaging dist stage/systemd
+          sed 's|@MIMED_BIN@|/usr/bin/mimed|g' \
+            packaging/linux/mimed.service.in > build/packaging/mimed.service
+
+          cp build/mime build/mimed stage/
+          cp build/packaging/mimed.service stage/systemd/mimed.service
+          install -Dm644 packaging/linux/com.vexcited.mime.desktop \
+            stage/share/applications/com.vexcited.mime.desktop
+          install -Dm644 packaging/linux/com.vexcited.mime.svg \
+            stage/share/icons/hicolor/scalable/apps/com.vexcited.mime.svg
+
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_Linux_x86_64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP" nfpm
+          nfpm="$RUNNER_TEMP/nfpm"
+
+          export MIME_VERSION="$ver"
+          pids=()
+          tar -C stage -czf dist/mime-x86_64-linux.tar.gz mime mimed systemd share &
+          pids+=($!)
+          "$nfpm" package -f packaging/nfpm.yaml -p deb -t "dist/mime_${ver}_amd64.deb" &
+          pids+=($!)
+          "$nfpm" package -f packaging/nfpm.yaml -p rpm -t "dist/mime-${ver}-1.x86_64.rpm" &
+          pids+=($!)
+          "$nfpm" package -f packaging/nfpm.yaml -p archlinux -t "dist/mime-${ver}-1-x86_64.pkg.tar.zst" &
+          pids+=($!)
+          for pid in "${pids[@]}"; do
+            wait "$pid"
+          done
+
+          (cd dist && sha256sum \
+            mime-x86_64-linux.tar.gz \
+            "mime_${ver}_amd64.deb" \
+            "mime-${ver}-1.x86_64.rpm" \
+            "mime-${ver}-1-x86_64.pkg.tar.zst" > mime-x86_64-linux.tar.gz.sha256)
 
       - name: GitHub
         uses: vexcited/upload-release-assets@v1
         with:
-          files: ${{ steps.package.outputs.directory }}
+          files: dist
           title: v${{ github.ref_name }}
           body: See the full release notes on https://code.vexcited.com/mime/mime/releases/tag/${{ github.ref_name }}.
 
       - name: Forgejo
         uses: vexcited/upload-release-assets@v1
         with:
-          files: ${{ steps.package.outputs.directory }}
+          files: dist
           title: v${{ github.ref_name }}
           server-url: https://code.vexcited.com
           repository: mime/mime
           token: ${{ secrets.FORGEJO_TOKEN }}
 
-      - name: Pin
+      - name: Forgejo Packages
         env:
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
-          TARBALL: ${{ steps.package.outputs.tarball }}
         run: |
+          set -euo pipefail
+          ver="$GITHUB_REF_NAME"
+          base="https://code.vexcited.com/api/packages/mime"
+          upload() {
+            curl --fail-with-body --silent --show-error \
+              --user "release:${FORGEJO_TOKEN}" "$@"
+          }
+          upload --upload-file "dist/mime_${ver}_amd64.deb" \
+            "${base}/debian/pool/any/main/upload"
+          upload --upload-file "dist/mime-${ver}-1.x86_64.rpm" \
+            "${base}/rpm/upload"
+          upload -X PUT -H "Content-Type: application/octet-stream" \
+            --data-binary "@dist/mime-${ver}-1-x86_64.pkg.tar.zst" \
+            "${base}/arch/main"
+
+      - name: Pin Nix
+        env:
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          set -euo pipefail
           forgejo="https://release:${FORGEJO_TOKEN}@code.vexcited.com/mime/mime.git"
-          sha256=$(sha256sum "$TARBALL" | cut -d ' ' -f 1)
-          hash="sha256-$(openssl dgst -sha256 -binary "$TARBALL" | base64)"
+          hash="sha256-$(openssl dgst -sha256 -binary dist/mime-x86_64-linux.tar.gz | base64)"
 
           git fetch --depth 1 "$forgejo" main
           git checkout --detach FETCH_HEAD
 
-          sed -i -e "s|^  version = \".*\";|  version = \"$GITHUB_REF_NAME\";|" \
-            -e "s|^    hash = \".*\";|    hash = \"$hash\";|" nix/package.nix
-
-          sed -i -e "s|^pkgver=.*|pkgver=$GITHUB_REF_NAME|" -e "s|^pkgrel=.*|pkgrel=1|" \
-            -e "s|^sha256sums=.*|sha256sums=('$sha256')|" aur/PKGBUILD
+          sed -i \
+            -e "s|^  version = \".*\";|  version = \"$GITHUB_REF_NAME\";|" \
+            -e "s|^    hash = \".*\";|    hash = \"$hash\";|" \
+            packaging/nix/package.nix
 
           git diff --quiet && exit 0
-          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit -m "chore: pin release v$GITHUB_REF_NAME" nix/package.nix aur/PKGBUILD
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "chore: pin release v$GITHUB_REF_NAME" packaging/nix/package.nix
           git push "$forgejo" HEAD:main
-
-      - name: AUR
-        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
-        with:
-          pkgname: mime-bin
-          pkgbuild: aur/PKGBUILD
-          commit_username: github-actions[bot]
-          commit_email: 41898282+github-actions[bot]@users.noreply.github.com
-          commit_message: "chore: release v${{ github.ref_name }}"
-          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
