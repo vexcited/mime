@@ -709,7 +709,7 @@ set(MIME_DUAL_ENTRY_X64
     dcomp.dll ddraw.dll dhcpcsvc.dll dinput.dll dinput8.dll dsound.dll dwmapi.dll dxgi.dll dxva2.dll esent.dll
     explorerframe.dll fwpuclnt.dll gpapi.dll hid.dll mmdevapi.dll
     mpr.dll msacm32.dll msauddecmft.dll mscms.dll msctf.dll msftedit.dll msimg32.dll msmpeg2vdec.dll mswsock.dll ndfapi.dll netapi32.dll
-    netutils.dll nlansp_c.dll normaliz.dll oleacc.dll oledlg.dll opengl32.dll pdh.dll riched20.dll rpcss.dll
+    netutils.dll nlansp_c.dll normaliz.dll oleacc.dll oledlg.dll opengl32.dll pdh.dll qwave.dll riched20.dll rpcss.dll
     schannel.dll secur32.dll sensapi.dll setupapi.dll shfolder.dll srvcli.dll sspicli.dll tbs.dll tdh.dll twinapi.appcore.dll
     uiautomationcore.dll usp10.dll vaultcli.dll wevtapi.dll windowscodecs.dll winmm.dll
     winspool.drv winsta.dll winusb.dll wkscli.dll wlanapi.dll wldp.dll wsock32.dll xinput1_4.dll xinput9_1_0.dll)
@@ -945,7 +945,7 @@ list(APPEND MIME_EXTRA_DLLS vaultcli:0x7FEA50000000 msmpeg2vdec:0x7FEA40000000 m
 list(APPEND MIME_EXTRA_DLLS vaultsvc:0x7FEA30000000)
 list(APPEND MIME_EXTRA_DLLS wersvc:0x7FEA20000000)
 list(APPEND MIME_EXTRA_DLLS actxprxy:0x7FEA10000000)
-list(APPEND MIME_EXTRA_DLLS windows.system.diagnostics:0x7FEA60000000 windows.web.diagnostics:0x7FEA40000000 graphicscapture:0x7FE9E0000000 sapi:0x7FE9D0000000)
+list(APPEND MIME_EXTRA_DLLS windows.system.diagnostics:0x7FEA60000000 windows.web.diagnostics:0x7FEA40000000 qwave:0x7FE9F0000000 graphicscapture:0x7FE9E0000000 sapi:0x7FE9D0000000)
 list(APPEND MIME_EXTRA_DLLS windows.globalization:0x7FE9C0000000)
 
 foreach(arch IN LISTS MIME_USER_ARCHS)
