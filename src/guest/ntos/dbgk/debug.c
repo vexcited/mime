@@ -1,5 +1,5 @@
 /*
- * user mode debugging, as Dbgk of ntoskrnl 26300 has it. a debug object holds the events of the processes whose
+ * user mode debugging, as Dbgk of ntoskrnl has it. a debug object holds the events of the processes whose
  * debug port it is: the thread an event comes from waits, with the other threads of its process frozen, until the
  * debugger continues it with NtDebugContinue. NtWaitForDebugEvent hands out the oldest event not yet read, as a
  * DBGUI_WAIT_STATE_CHANGE with handles opened in the debugger. the first thread of a process tells its creation and
@@ -391,7 +391,7 @@ static void set_being_debugged(PEPROCESS process, BOOLEAN on)
     if (!process->Peb)
         return;
     UCHAR value = on;
-    PKPROCESS saved;
+    KAPC_STATE saved;
     KeStackAttachProcess(&process->Pcb, &saved);
     KiCopyToUser((PUCHAR)process->Peb + 2, &value, 1);
     if (process->Wow64Peb)
@@ -497,7 +497,7 @@ static void post_attach_events(DEBUG_OBJECT *debug, PEPROCESS process)
             ObDereferenceObject(threads[i]);
         return;
     }
-    PKPROCESS saved;
+    KAPC_STATE saved;
     KeStackAttachProcess(&process->Pcb, &saved);
     ULONG modules = 0;
     ULONG_PTR ldr = 0;
@@ -650,7 +650,7 @@ void DbgkCloseObject(PEPROCESS owner, PVOID object, ULONG handle_count)
     ULONG count = 0;
     ExAcquireFastMutex(&g_port_lock);
     ULONG64 s = KiAcquireDispatcherLock();
-    for (PLIST_ENTRY l = PsActiveProcessHead.Flink; l != &PsActiveProcessHead && count < RTL_NUMBER_OF(processes);
+    for (PLIST_ENTRY l = PsActiveProcessList()->Flink; l != PsActiveProcessList() && count < RTL_NUMBER_OF(processes);
          l = l->Flink) {
         PEPROCESS p = CONTAINING_RECORD(l, EPROCESS, ActiveProcessLinks);
         if (p->DebugPort != debug)

@@ -125,6 +125,155 @@ PCWSTR SxsKProcessArch(void)
     return g_machine == IMAGE_FILE_MACHINE_I386 ? L"x86" : g_machine == IMAGE_FILE_MACHINE_ARM64 ? L"arm64" : L"amd64";
 }
 
+static WCHAR ascii_lower(WCHAR c)
+{
+  return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c;
+}
+
+static BOOLEAN match_ascii_wide(const char *a, ULONG alen,
+  PCWSTR w, ULONG wlen)
+{
+  if (alen != wlen)
+    return FALSE;
+
+  for (ULONG i = 0; i < alen; i++) {
+    if (ascii_lower((WCHAR)(UCHAR)a[i]) != ascii_lower(w[i]))
+      return FALSE;
+  }
+
+  return TRUE;
+}
+
+static BOOLEAN parse_ascii_version(const char *s, ULONG len, USHORT out[4])
+{
+  ULONG part = 0;
+  ULONG val = 0;
+  BOOLEAN digits = FALSE;
+
+  for (ULONG i = 0; i <= len; i++) {
+    if (i < len && s[i] >= '0' && s[i] <= '9') {
+      val = val * 10 + (ULONG)(s[i] - '0');
+      if (val > 0xFFFF)
+        return FALSE;
+      digits = TRUE;
+    }
+    else if ((i == len || s[i] == '.') && digits && part < 4) {
+      out[part++] = (USHORT)val;
+      val = 0;
+      digits = FALSE;
+    }
+    else {
+      return FALSE;
+    }
+  }
+
+  return part == 4;
+}
+
+static BOOLEAN version_greater(const USHORT a[4], const USHORT b[4])
+{
+  for (ULONG i = 0; i < 4; i++) {
+    if (a[i] != b[i])
+      return a[i] > b[i];
+  }
+
+  return FALSE;
+}
+
+BOOLEAN SxsKFindWinSxS(PCWSTR name, PCWSTR token, USHORT major, PCWSTR file,
+  PWSTR folder, ULONG folder_chars, USHORT version[4])
+{
+  if (!name || !token || !file || !folder || !folder_chars)
+    return FALSE;
+
+  static const WCHAR prefix[] = L"\\Windows\\WinSxS\\";
+  ULONG prefix_len = RTL_NUMBER_OF(prefix) - 1;
+  PCWSTR arch = SxsKProcessArch();
+  ULONG arch_len = (ULONG)wcslen(arch);
+  ULONG name_len = (ULONG)wcslen(name);
+  ULONG token_len = (ULONG)wcslen(token);
+  ULONG file_len = (ULONG)wcslen(file);
+  ULONG head_len = arch_len + 1 + name_len + 1 + token_len + 1;
+
+  const char *best_dir = nullptr;
+  ULONG best_len = 0;
+  USHORT best_ver[4] = {};
+
+  for (ULONG i = 0;; i++) {
+    const MimeRomEntry *rom = HalRomEntry(i);
+    if (!rom)
+      break;
+    if (!mime_rom_visible(rom, HalBootInfo->rom_hardware))
+      continue;
+
+    ULONG plen = 0;
+    while (plen < sizeof(rom->path) && rom->path[plen])
+      plen++;
+    if (plen <= prefix_len)
+      continue;
+    if (!match_ascii_wide(rom->path, prefix_len, prefix, prefix_len))
+      continue;
+
+    const char *dir = rom->path + prefix_len;
+    ULONG rem = plen - prefix_len;
+    ULONG sep = 0;
+    while (sep < rem && dir[sep] != '\\')
+      sep++;
+    if (!sep || sep >= rem)
+      continue;
+
+    const char *leaf = dir + sep + 1;
+    ULONG leaf_len = rem - sep - 1;
+    if (!match_ascii_wide(leaf, leaf_len, file, file_len))
+      continue;
+    if (sep <= head_len)
+      continue;
+
+    ULONG pos = 0;
+    if (!match_ascii_wide(dir + pos, arch_len, arch, arch_len) ||
+        dir[pos + arch_len] != '_')
+      continue;
+    pos += arch_len + 1;
+
+    if (!match_ascii_wide(dir + pos, name_len, name, name_len) ||
+        dir[pos + name_len] != '_')
+      continue;
+    pos += name_len + 1;
+
+    if (!match_ascii_wide(dir + pos, token_len, token, token_len) ||
+        dir[pos + token_len] != '_')
+      continue;
+    pos += token_len + 1;
+
+    ULONG vend = pos;
+    while (vend < sep && dir[vend] != '_')
+      vend++;
+
+    USHORT cand[4];
+    if (!parse_ascii_version(dir + pos, vend - pos, cand))
+      continue;
+    if (major && cand[0] != major)
+      continue;
+
+    if (!best_dir || version_greater(cand, best_ver)) {
+      best_dir = dir;
+      best_len = sep;
+      memcpy(best_ver, cand, sizeof(best_ver));
+    }
+  }
+
+  if (!best_dir || best_len >= folder_chars)
+    return FALSE;
+
+  for (ULONG i = 0; i < best_len; i++)
+    folder[i] = (WCHAR)(UCHAR)best_dir[i];
+  folder[best_len] = 0;
+  if (version)
+    memcpy(version, best_ver, sizeof(best_ver));
+
+  return TRUE;
+}
+
 NTSTATUS SxsKDataAlloc(PVOID *base, SIZE_T *size)
 {
     *base = SxsKAlloc(*size, 0);
@@ -158,10 +307,18 @@ NTSTATUS NTAPI SxsKClose(HANDLE handle)
 /* resource 1 of the image the process has mapped, copied out of its address space. */
 static NTSTATUS fetch_root(PEPROCESS process)
 {
-    SXS_IMAGE image = {process->SectionBaseAddress, process->ImageSection->Image.SizeOfImage, FALSE};
+    PVOID base = process->SectionBaseAddress;
+    ULONG size = process->ImageSection->Image.SizeOfImage;
     NTSTATUS status;
     PKPROCESS saved = KiCurrentThread()->ApcStateProcess;
     KiAttachProcess(&process->Pcb);
+    if (process->ImageSection->ShadowBacking && process->Peb &&
+        process->Peb->ImageBaseAddress &&
+        process->Peb->ImageBaseAddress != base) {
+        base = process->Peb->ImageBaseAddress;
+        size = process->ImageSection->ShadowBacking->Image.SizeOfImage;
+    }
+    SXS_IMAGE image = {base, size, FALSE};
     KJUMP_BUFFER jb;
     if (KI_TRY_USER(jb)) {
         const void *data = nullptr;

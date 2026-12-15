@@ -269,6 +269,7 @@ typedef struct GEN_ASSEMBLY {
     PWSTR ManifestPath;
     ULONG ManifestPathType;
     PWSTR Directory; /* the storage root of a private assembly, with a trailing backslash */
+    PWSTR WinSxSName;
     PWSTR Language;
     BOOLEAN Private;
     BOOLEAN System; /* one of the Windows assemblies mime maps onto its own dlls */
@@ -313,6 +314,7 @@ static void free_gen(GEN *g)
         SxspFreeManifest(&a->Manifest);
         gen_free(a->ManifestPath);
         gen_free(a->Directory);
+        gen_free(a->WinSxSName);
         gen_free(a->Language);
     }
     gen_free(g->Assemblies);
@@ -327,15 +329,47 @@ static void free_gen(GEN *g)
  * controls, mime's dll registers the others under their plain names when it loads.
  */
 static const struct {
-    PCWSTR Name;
-    PCWSTR File;
-    USHORT Major;
-    PCWSTR Classes;
+  PCWSTR Name;
+  PCWSTR File;
+  USHORT Major;
+  PCWSTR Classes;
+  PCWSTR WinSxSClasses;
 } g_system_assemblies[] = {
-    {L"Microsoft.Windows.Common-Controls", L"comctl32.dll", 6,
-     L"<windowClass>Static</windowClass><windowClass>Button</windowClass><windowClass>Edit</windowClass>"
-     L"<windowClass>ListBox</windowClass><windowClass>ComboBox</windowClass><windowClass>ScrollBar</windowClass>"},
-    {L"Microsoft.Windows.GdiPlus", L"gdiplus.dll", 0, nullptr},
+  {
+    L"Microsoft.Windows.Common-Controls", L"comctl32.dll", 6,
+    L"<windowClass>Static</windowClass><windowClass>Button</windowClass>"
+    L"<windowClass>Edit</windowClass><windowClass>ListBox</windowClass>"
+    L"<windowClass>ComboBox</windowClass><windowClass>ScrollBar</windowClass>",
+    L"<windowClass>Button</windowClass>"
+    L"<windowClass>ButtonListBox</windowClass>"
+    L"<windowClass>ComboBox</windowClass>"
+    L"<windowClass>ComboBoxEx32</windowClass>"
+    L"<windowClass>ComboLBox</windowClass>"
+    L"<windowClass>Edit</windowClass>"
+    L"<windowClass>ListBox</windowClass>"
+    L"<windowClass>NativeFontCtl</windowClass>"
+    L"<windowClass>ReBarWindow32</windowClass>"
+    L"<windowClass>ScrollBar</windowClass>"
+    L"<windowClass>Static</windowClass>"
+    L"<windowClass>SysAnimate32</windowClass>"
+    L"<windowClass>SysDateTimePick32</windowClass>"
+    L"<windowClass>SysHeader32</windowClass>"
+    L"<windowClass>SysIPAddress32</windowClass>"
+    L"<windowClass>SysLink</windowClass>"
+    L"<windowClass>SysListView32</windowClass>"
+    L"<windowClass>SysMonthCal32</windowClass>"
+    L"<windowClass>SysPager</windowClass>"
+    L"<windowClass>SysTabControl32</windowClass>"
+    L"<windowClass>SysTreeView32</windowClass>"
+    L"<windowClass>ToolbarWindow32</windowClass>"
+    L"<windowClass>msctls_hotkey32</windowClass>"
+    L"<windowClass>msctls_progress32</windowClass>"
+    L"<windowClass>msctls_statusbar32</windowClass>"
+    L"<windowClass>msctls_trackbar32</windowClass>"
+    L"<windowClass>msctls_updown32</windowClass>"
+    L"<windowClass>tooltips_class32</windowClass>"
+  },
+  {L"Microsoft.Windows.GdiPlus", L"gdiplus.dll", 0, nullptr, nullptr},
 };
 
 static BOOLEAN same_identity_name(PCWSTR a, PCWSTR b)
@@ -343,27 +377,199 @@ static BOOLEAN same_identity_name(PCWSTR a, PCWSTR b)
     return a && b && !_wcsicmp(a, b);
 }
 
-static NTSTATUS add_system_assembly(GEN *g, const SXS_IDENTITY *ref, PCWSTR file, PCWSTR classes)
+#ifdef MIME_SXS_KERNEL
+static BOOLEAN find_winsxs(PCWSTR name, PCWSTR token, USHORT major,
+  PCWSTR file, PWSTR folder, ULONG folder_chars, USHORT version[4])
 {
-    GEN_ASSEMBLY *a = add_assembly(g);
-    if (!a)
-        return STATUS_NO_MEMORY;
-    a->System = TRUE;
-    a->SystemFile = file;
-    a->ManifestPathType = ACTCTX_PATH_TYPE_NONE;
-    /* a manifest of its own, so the identity strings live with the assembly. */
-    WCHAR text[1024];
-    _snwprintf(text, RTL_NUMBER_OF(text),
-               L"<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'><assemblyIdentity "
-               L"type='win32' name='%s' version='%u.%u.%u.%u' processorArchitecture='%s' publicKeyToken='%s'/>"
-               L"<file name='%s'>%s</file></assembly>",
-               ref->Name, ref->Version[0], ref->Version[1], ref->Version[2], ref->Version[3], PROCESS_ARCH,
-               ref->Token ? ref->Token : PUBLIC_KEY_TOKEN_MICROSOFT, file, classes ? classes : L"");
-    text[RTL_NUMBER_OF(text) - 1] = 0;
-    UCHAR bom_text[sizeof(text) + 2] = {0xFF, 0xFE};
-    SIZE_T bytes = wcslen(text) * sizeof(WCHAR);
-    memcpy(bom_text + 2, text, bytes);
-    return SxspParseManifest(bom_text, bytes + 2, &a->Manifest);
+  return SxsKFindWinSxS(name, token, major, file, folder, folder_chars,
+    version);
+}
+#else
+static BOOLEAN winsxs_file_exists(PCWSTR folder, PCWSTR file)
+{
+  PWSTR path = gen_concat(L"C:\\Windows\\WinSxS\\", folder, L"\\", file);
+  if (!path)
+    return FALSE;
+
+  UNICODE_STRING nt;
+  BOOLEAN ok = RtlDosPathNameToNtPathName_U(path, &nt, nullptr, nullptr);
+  gen_free(path);
+  if (!ok)
+    return FALSE;
+
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &nt, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+  IO_STATUS_BLOCK iosb;
+  HANDLE h;
+  NTSTATUS status = NtOpenFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa,
+    &iosb, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
+  RtlFreeUnicodeString(&nt);
+  if (!NT_SUCCESS(status))
+    return FALSE;
+
+  NtClose(h);
+  return TRUE;
+}
+
+static BOOLEAN winsxs_version_greater(const USHORT a[4], const USHORT b[4])
+{
+  for (ULONG i = 0; i < 4; i++) {
+    if (a[i] != b[i])
+      return a[i] > b[i];
+  }
+
+  return FALSE;
+}
+
+static BOOLEAN find_winsxs(PCWSTR name, PCWSTR token, USHORT major,
+  PCWSTR file, PWSTR folder, ULONG folder_chars, USHORT version[4])
+{
+  if (!name || !token || !file || !folder || !folder_chars)
+    return FALSE;
+
+  UNICODE_STRING nt;
+  if (!RtlDosPathNameToNtPathName_U(L"C:\\Windows\\WinSxS\\", &nt, nullptr,
+        nullptr))
+    return FALSE;
+
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &nt, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+  IO_STATUS_BLOCK iosb;
+  HANDLE dir;
+  NTSTATUS status = NtOpenFile(&dir, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa,
+    &iosb, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  RtlFreeUnicodeString(&nt);
+  if (!NT_SUCCESS(status))
+    return FALSE;
+
+  PWSTR head = gen_concat(PROCESS_ARCH, L"_", name, L"_");
+  PWSTR prefix = head ? gen_concat(head, token, L"_", nullptr) : nullptr;
+  gen_free(head);
+  UCHAR *buf = prefix ? gen_alloc(4096) : nullptr;
+  if (!prefix || !buf) {
+    gen_free(prefix);
+    gen_free(buf);
+    NtClose(dir);
+    return FALSE;
+  }
+
+  SIZE_T prefix_len = wcslen(prefix);
+  BOOLEAN found = FALSE;
+  USHORT best_ver[4] = {};
+  BOOLEAN restart = TRUE;
+
+  for (;;) {
+    status = NtQueryDirectoryFile(dir, nullptr, nullptr, nullptr, &iosb, buf,
+      4096, FileNamesInformation, FALSE, nullptr, restart);
+    restart = FALSE;
+    if (!NT_SUCCESS(status))
+      break;
+
+    ULONG off = 0;
+    for (;;) {
+      const FILE_NAMES_INFORMATION *e =
+        (const FILE_NAMES_INFORMATION *)(buf + off);
+      ULONG chars = e->FileNameLength / sizeof(WCHAR);
+      if (chars > prefix_len && chars < folder_chars &&
+          !_wcsnicmp(e->FileName, prefix, prefix_len)) {
+        ULONG vend = (ULONG)prefix_len;
+        while (vend < chars && e->FileName[vend] != '_')
+          vend++;
+
+        ULONG vlen = vend - (ULONG)prefix_len;
+        if (vlen && vlen < 32) {
+          WCHAR vbuf[32];
+          memcpy(vbuf, e->FileName + prefix_len, vlen * sizeof(WCHAR));
+          vbuf[vlen] = 0;
+
+          USHORT cand[4];
+          if (SxspParseVersion(vbuf, cand) && (!major || cand[0] == major) &&
+              (!found || winsxs_version_greater(cand, best_ver))) {
+            WCHAR cand_dir[256];
+            if (chars < RTL_NUMBER_OF(cand_dir)) {
+              memcpy(cand_dir, e->FileName, chars * sizeof(WCHAR));
+              cand_dir[chars] = 0;
+              if (winsxs_file_exists(cand_dir, file)) {
+                memcpy(folder, cand_dir, (chars + 1) * sizeof(WCHAR));
+                memcpy(best_ver, cand, sizeof(best_ver));
+                found = TRUE;
+              }
+            }
+          }
+        }
+      }
+
+      if (!e->NextEntryOffset)
+        break;
+      off += e->NextEntryOffset;
+    }
+  }
+
+  gen_free(buf);
+  gen_free(prefix);
+  NtClose(dir);
+  if (found && version)
+    memcpy(version, best_ver, sizeof(best_ver));
+
+  return found;
+}
+#endif
+
+static NTSTATUS add_system_assembly(GEN *g, const SXS_IDENTITY *ref,
+  PCWSTR file, USHORT major, PCWSTR classes, PCWSTR winsxs_classes)
+{
+  GEN_ASSEMBLY *a = add_assembly(g);
+  if (!a)
+    return STATUS_NO_MEMORY;
+
+  a->System = TRUE;
+  a->SystemFile = file;
+  a->ManifestPathType = ACTCTX_PATH_TYPE_NONE;
+
+  PCWSTR token = ref->Token ? ref->Token : PUBLIC_KEY_TOKEN_MICROSOFT;
+  USHORT req_major = ref->HasVersion ? ref->Version[0] : major;
+  WCHAR folder[256] = {};
+  USHORT ver[4] = {
+    ref->Version[0], ref->Version[1], ref->Version[2], ref->Version[3]
+  };
+  BOOLEAN from_winsxs = find_winsxs(ref->Name, token, req_major, file,
+    folder, RTL_NUMBER_OF(folder), ver);
+  if (from_winsxs) {
+    a->Directory = gen_concat(L"C:\\Windows\\WinSxS\\", folder, L"\\",
+      nullptr);
+    a->WinSxSName = gen_strdup(folder);
+    if (!a->Directory || !a->WinSxSName)
+      return STATUS_NO_MEMORY;
+  }
+
+  PCWSTR use_classes = from_winsxs && winsxs_classes
+    ? winsxs_classes : classes;
+  if (!use_classes)
+    use_classes = L"";
+
+  SIZE_T cap = 512 + wcslen(ref->Name) + wcslen(PROCESS_ARCH) +
+    wcslen(token) + wcslen(file) + wcslen(use_classes);
+  PWSTR buf = gen_alloc((cap + 1) * sizeof(WCHAR));
+  if (!buf)
+    return STATUS_NO_MEMORY;
+
+  buf[0] = 0xFEFF;
+  _snwprintf(
+    buf + 1, cap,
+    L"<assembly xmlns='urn:schemas-microsoft-com:asm.v1' "
+    L"manifestVersion='1.0'><assemblyIdentity type='win32' name='%s' "
+    L"version='%u.%u.%u.%u' processorArchitecture='%s' "
+    L"publicKeyToken='%s'/><file name='%s'>%s</file></assembly>",
+    ref->Name, ver[0], ver[1], ver[2], ver[3], PROCESS_ARCH, token,
+    file, use_classes);
+  buf[cap] = 0;
+
+  SIZE_T bytes = (wcslen(buf + 1) + 1) * sizeof(WCHAR);
+  NTSTATUS status = SxspParseManifest(buf, bytes, &a->Manifest);
+  gen_free(buf);
+  return status;
 }
 
 /* the cultures a reference is probed in: its own, or the ui languages for "*", then neutral. */
@@ -529,16 +735,24 @@ static NTSTATUS resolve_dependencies(GEN *g)
             if (present)
                 continue;
             PCWSTR system_file = nullptr, system_classes = nullptr;
+            PCWSTR system_winsxs_classes = nullptr;
+            USHORT system_major = 0;
             for (ULONG k = 0; k < RTL_NUMBER_OF(g_system_assemblies); k++)
                 if (same_identity_name(ref->Name, g_system_assemblies[k].Name) && ref->Token &&
                     !_wcsicmp(ref->Token, PUBLIC_KEY_TOKEN_MICROSOFT)) {
                     system_file = g_system_assemblies[k].File;
-                    if (g_system_assemblies[k].Major && ref->HasVersion && ref->Version[0] == g_system_assemblies[k].Major)
+                    system_major = g_system_assemblies[k].Major;
+                    if (g_system_assemblies[k].Major && ref->HasVersion &&
+                        ref->Version[0] == g_system_assemblies[k].Major) {
                         system_classes = g_system_assemblies[k].Classes;
+                        system_winsxs_classes =
+                          g_system_assemblies[k].WinSxSClasses;
+                    }
                 }
             NTSTATUS status;
             if (system_file) {
-                status = add_system_assembly(g, ref, system_file, system_classes);
+                status = add_system_assembly(g, ref, system_file, system_major,
+                  system_classes, system_winsxs_classes);
             } else {
                 GEN_ASSEMBLY *found;
                 status = probe_private(g, ref, &found);
@@ -858,6 +1072,15 @@ static void build_assembly_information(GEN *g, SECTION *s)
             item_fixup(item, offsetof(ACTCTX_ASSEMBLY_INFORMATION, ManifestPathOffset));
         }
         FIELD(d, info, ACTCTX_ASSEMBLY_INFORMATION, PolicyPathType) = ACTCTX_PATH_TYPE_NONE;
+        if (a->WinSxSName) {
+          ULONG at = buf_string(d, a->WinSxSName, &length);
+          FIELD(d, info, ACTCTX_ASSEMBLY_INFORMATION,
+            AssemblyDirectoryNameLength) = length;
+          FIELD(d, info, ACTCTX_ASSEMBLY_INFORMATION,
+            AssemblyDirectoryNameOffset) = at;
+          item_fixup(item, offsetof(ACTCTX_ASSEMBLY_INFORMATION,
+            AssemblyDirectoryNameOffset));
+        }
         if (a->Language) {
             ULONG at = buf_string(d, a->Language, &length);
             FIELD(d, info, ACTCTX_ASSEMBLY_INFORMATION, LanguageLength) = length;
@@ -926,9 +1149,18 @@ static void build_dll_redirection(GEN *g, SECTION *s)
             ULONG r = buf_reserve(d, sizeof(ACTCTX_DLL_REDIRECTION), 4);
             FIELD(d, r, ACTCTX_DLL_REDIRECTION, Size) = sizeof(ACTCTX_DLL_REDIRECTION);
             if (a->System) {
-                PWSTR path = gen_concat(SYSTEM_DIRECTORY, a->SystemFile, nullptr, nullptr);
-                whole_path_redirection(item, r, path, ACTCTX_DLL_PATH_INCLUDES_BASE_NAME);
-                gen_free(path);
+                PCWSTR base_dir = a->Directory
+                  ? a->Directory : SYSTEM_DIRECTORY;
+                PWSTR path = gen_concat(base_dir, a->SystemFile,
+                  nullptr, nullptr);
+                if (path) {
+                  whole_path_redirection(item, r, path,
+                    ACTCTX_DLL_PATH_INCLUDES_BASE_NAME);
+                  gen_free(path);
+                }
+                else {
+                  d->Failed = TRUE;
+                }
             } else if (file->LoadFrom && *file->LoadFrom) {
                 whole_path_redirection(item, r, file->LoadFrom, load_from_flags(file->LoadFrom));
             } else {
@@ -962,7 +1194,7 @@ static void build_window_classes(GEN *g, SECTION *s)
                 FIELD(d, r, ACTCTX_WINDOW_CLASS_REDIRECTION, Size) = sizeof(ACTCTX_WINDOW_CLASS_REDIRECTION);
                 FIELD(d, r, ACTCTX_WINDOW_CLASS_REDIRECTION, VersionSpecificClassNameLength) = length;
                 FIELD(d, r, ACTCTX_WINDOW_CLASS_REDIRECTION, VersionSpecificClassNameOffset) = at;
-                /* read on windows 11 26300: the name of the dll follows that of the class, told from the section. */
+                /* the name of the dll follows that of the class, told from the section. */
                 at = buf_string(d, m->Files[f].Name, &length);
                 FIELD(d, r, ACTCTX_WINDOW_CLASS_REDIRECTION, DllNameLength) = length;
                 FIELD(d, r, ACTCTX_WINDOW_CLASS_REDIRECTION, DllNameOffset) = at;

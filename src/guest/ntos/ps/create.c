@@ -73,7 +73,7 @@ static BOOLEAN packed_string(USER_ARENA *a, PUNICODE_STRING dst, const WCHAR *sr
 
 /*
  * the 32-bit peb of a 32-bit process, below 2 GiB, mirroring what the 64-bit peb says about the process: the fields
- * MiInitializeWowPeb of ntoskrnl 26300 copies, the view of the api set schema MmMapApiSetView names in both pebs, and
+ * MiInitializeWowPeb of ntoskrnl copies, the view of the api set schema MmMapApiSetView names in both pebs, and
  * the processor feature mask KeCopyXfdMaskToPeb writes to both. the process parameters follow, see
  * thunk_process_parameters.
  */
@@ -124,6 +124,11 @@ static NTSTATUS setup_wow64_peb(PEPROCESS process)
     *(PULONG)(raw + 0x478) = native->NtGlobalFlag2;
     *(PULONG64)(raw + 0x480) = native->ExtendedFeatureDisableMask;
     process->Wow64Peb = peb;
+    process->Wow64ProcessData.Peb = peb;
+    process->Wow64ProcessData.Machine =
+      process->Machine ? process->Machine : IMAGE_FILE_MACHINE_I386;
+    process->Wow64ProcessData.NtdllType = 1;
+    process->WoW64Process = &process->Wow64ProcessData;
     return STATUS_SUCCESS;
 }
 
@@ -141,7 +146,7 @@ static void thunk_string(MIME_STRING32 *to, const UNICODE_STRING *from, PUCHAR *
 }
 
 /*
- * like PspWow64ThunkProcessParameters of ntoskrnl 26300: the 32-bit process parameters, a block of their own in
+ * like PspWow64ThunkProcessParameters of ntoskrnl: the 32-bit process parameters, a block of their own in
  * the 32-bit peb. the structure, then each string with the whole of its room in the order of the structure, then the
  * environment, which starts as far from the block as in the 64-bit one less what the structure is smaller by. the
  * runtime data keeps its count and flags, and each of its handles becomes 32 bits.
@@ -270,7 +275,7 @@ static NTSTATUS setup_peb(PEPROCESS process, const PSP_PARAMS *p)
     memset(pp, 0, sizeof(*pp));
     PSECTION img = process->ImageSection;
 
-    /* like MmCreatePeb on 26300: no mutant, the relocation bit of an image away from its base, an empty worker list. */
+    /* like MmCreatePeb: no mutant, the relocation bit of an image away from its base, an empty worker list. */
     peb->Mutant = (HANDLE)-1;
     if ((ULONG_PTR)process->SectionBaseAddress != img->Image.ImageBase)
         peb->BitField |= PEB_IMAGE_DYNAMICALLY_RELOCATED;
@@ -295,7 +300,7 @@ static NTSTATUS setup_peb(PEPROCESS process, const PSP_PARAMS *p)
     peb->SessionId = process->SessionId;
     peb->ActiveCodePage = HalBootInfo->ansi_code_page ? HalBootInfo->ansi_code_page : 1252;
     peb->OemCodePage = HalBootInfo->oem_code_page ? HalBootInfo->oem_code_page : 437;
-    peb->UseCaseMapping = 0x6a5; /* read on 26300, the same in every process. */
+    peb->UseCaseMapping = 0x6a5;
 
     pp->Flags = RTL_USER_PROC_PARAMS_NORMALIZED;
     pp->ShowWindowFlags = p->ShowWindowFlags;
@@ -314,7 +319,7 @@ static NTSTATUS setup_peb(PEPROCESS process, const PSP_PARAMS *p)
     pp->FillAttribute = p->FillAttribute;
     PCUNICODE_STRING title = p->WindowTitle.Length ? &p->WindowTitle : image;
     /*
-     * measured on windows 11 26300 in a suspended child: the block starts its allocation and is one piece. the strings follow the structure with nothing between them, the
+     * measured on windows 11 in a suspended child: the block starts its allocation and is one piece. the strings follow the structure with nothing between them, the
      * current directory first with the room of a whole path, and both lengths tell the structure and the strings. the
      * dll path is empty, a program without runtime data has no buffer for it, and the environment begins where the
      * block ends. the loader of windows copies as many bytes as the length tells to its heap, moves each string by the
@@ -470,12 +475,16 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
             return status;
         }
     }
+    USHORT subsystem = section->ShadowBacking
+                           ? section->ShadowBacking->Image.Subsystem
+                           : section->Image.Subsystem;
     process->SessionId = SepTokenSessionId(process);
+    process->Session = PsSessionSpaceForId(process->SessionId);
     process->ImageSection = section;
-    process->Subsystem = section->Image.Subsystem;
+    process->Subsystem = subsystem;
     process->SystemDll = system_dll;
     process->Machine = machine;
-    /* windows 11 26300: the error mode of the parent goes on to the process; one launched by the shell reads 1. */
+    /* windows 11: the error mode of the parent goes on to the process; one launched by the shell reads 1. */
     process->DefaultHardErrorMode = parent ? parent->DefaultHardErrorMode : 0x8000;
     if (machine != IMAGE_FILE_MACHINE_I386 &&
         (section->Image.DllCharacteristics & (IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE | IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA)) ==
@@ -492,7 +501,7 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
     process->MimeDebugRequest = request_id ? request_id : parent ? parent->MimeDebugRequest : 0;
     MimeSessionUserProgram(process, parent);
     /* a gui program gets no console. a console program shares the one it is given. */
-    if (!p->Detached && section->Image.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI) {
+    if (!p->Detached && subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI) {
         MIME_CONSOLE *pty = p->PtyHandle ? ConsoleOfPtyHandle(p->PtyHandle) : nullptr;
         if (pty) {
             if (NT_SUCCESS(ConsoleAttach(process, pty)))
@@ -528,24 +537,75 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
     memcpy(process->ImagePathBuffer, image->Buffer, n * sizeof(WCHAR));
     process->ImagePathBuffer[n] = 0;
     RtlInitUnicodeString(&process->ImagePath, process->ImagePathBuffer);
+    NTSTATUS NTAPI SeLocateProcessImageName(PEPROCESS, PUNICODE_STRING *);
+    SeLocateProcessImageName(process, &process->SeAuditProcessCreationInfo);
     SIZE_T slash = n;
     while (slash > 0 && image->Buffer[slash - 1] != '\\')
         slash--;
     /* windows keeps 14 characters and a nul: smartscreen.exe is smartscreen.ex. */
     for (SIZE_T i = 0; i < 14 && slash + i < n; i++)
         process->ImageFileName[i] = (CHAR)image->Buffer[slash + i];
+    {
+        static const WCHAR sys32[] = L"\\Windows\\System32\\";
+        static const WCHAR sysroot[] = L"\\SystemRoot\\System32\\";
+        SIZE_T sys32_len = RTL_NUMBER_OF(sys32) - 1;
+        SIZE_T sysroot_len = RTL_NUMBER_OF(sysroot) - 1;
+        BOOLEAN in_sys32 =
+            (slash >= sys32_len &&
+             !_wcsnicmp(process->ImagePathBuffer + slash - sys32_len, sys32,
+                        sys32_len)) ||
+            (slash >= sysroot_len &&
+             !_wcsnicmp(process->ImagePathBuffer + slash - sysroot_len, sysroot,
+                        sysroot_len));
+        if (in_sys32) {
+            const WCHAR *base = process->ImagePathBuffer + slash;
+            if (!_wcsicmp(base, L"smss.exe") || !_wcsicmp(base, L"csrss.exe") ||
+                !_wcsicmp(base, L"wininit.exe") ||
+                !_wcsicmp(base, L"services.exe")) {
+              process->Protection = 0x61;
+              if (!_wcsicmp(base, L"services.exe")) {
+                process->Pcb.BasePriority = 9;
+                ExPopulateProcessHandles(process, 1200);
+              }
+              else if (!_wcsicmp(base, L"csrss.exe")) {
+                ExPopulateProcessHandles(process, 800);
+              }
+              else if (!_wcsicmp(base, L"wininit.exe")) {
+                ExPopulateProcessHandles(process, 300);
+              }
+            }
+            else if (!_wcsicmp(base, L"lsass.exe")) {
+              process->Protection = 0x41;
+              process->Pcb.BasePriority = 9;
+              ExPopulateProcessHandles(process, 1800);
+              if (PsWininitProcess && parent && parent->ServiceController)
+                process->InheritedFromUniqueProcessId =
+                    PsWininitProcess->UniqueProcessId;
+            }
+            else if (!_wcsicmp(base, L"winlogon.exe")) {
+              ExPopulateProcessHandles(process, 500);
+            }
+            else if (!_wcsicmp(base, L"dwm.exe")) {
+              ExPopulateProcessHandles(process, 1200);
+            }
+            else if (!_wcsicmp(base, L"svchost.exe")) {
+              ExPopulateProcessHandles(process, 4200);
+            }
+        }
+    }
 
     PKPROCESS saved = KiCurrentThread()->ApcStateProcess;
     KiAttachProcess(&process->Pcb);
     PVOID base = nullptr;
     SIZE_T view = 0;
-    status = MiMapViewOfSection(section, process, &base, 0, &view, PAGE_EXECUTE_WRITECOPY, 0);
+    MI_EXTENDED initial_map = {.NoNotify = TRUE};
+    status = MiMapViewOfSectionEx(section, process, &base, 0, &view, PAGE_EXECUTE_WRITECOPY, 0, 0, &initial_map);
     if (NT_SUCCESS(status)) {
         process->SectionBaseAddress = base;
         PVOID ntdll = nullptr;
         SIZE_T ntdll_view = 0;
         /* the 64-bit system dll of a 32-bit program lies above the address space the program has. */
-        MI_EXTENDED above = {.Highest = 0x7FFFFFFEFFFFull};
+        MI_EXTENDED above = {.Highest = 0x7FFFFFFEFFFFull, .NoNotify = TRUE};
         status = MiMapViewOfSectionEx(system_dll->Section, process, &ntdll, 0, &ntdll_view, PAGE_EXECUTE_WRITECOPY, 0, 0,
                                       &above);
         if (status == STATUS_IMAGE_NOT_AT_BASE) {
@@ -558,14 +618,16 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
     PVOID ntdll32 = nullptr;
     if (NT_SUCCESS(status) && process->Machine == IMAGE_FILE_MACHINE_I386 && PspWow64NtdllSection) {
         SIZE_T ntdll32_view = 0;
-        status = MiMapViewOfSection(PspWow64NtdllSection, process, &ntdll32, 0, &ntdll32_view, PAGE_EXECUTE_WRITECOPY, 0);
+        status = MiMapViewOfSectionEx(PspWow64NtdllSection, process, &ntdll32, 0, &ntdll32_view, PAGE_EXECUTE_WRITECOPY, 0, 0,
+                                      &initial_map);
         if (status == STATUS_IMAGE_NOT_AT_BASE)
             status = STATUS_SUCCESS;
     }
     /* so does an x64 one on arm64 with the x64 ntdll. elsewhere than its base, xta64 maps and relocates its own. */
     if (NT_SUCCESS(status) && process->Machine == IMAGE_FILE_MACHINE_AMD64 && PspX64NtdllSection) {
         SIZE_T view = 0;
-        NTSTATUS mapped = MiMapViewOfSection(PspX64NtdllSection, process, &ntdll32, 0, &view, PAGE_EXECUTE_WRITECOPY, 0);
+        NTSTATUS mapped = MiMapViewOfSectionEx(PspX64NtdllSection, process, &ntdll32, 0, &view, PAGE_EXECUTE_WRITECOPY, 0, 0,
+                                               &initial_map);
         if (mapped == STATUS_IMAGE_NOT_AT_BASE)
             MiUnmapViewOfSection(process, ntdll32);
         if (mapped != STATUS_SUCCESS)
@@ -591,6 +653,9 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
     /* every 32-bit process has its 32-bit peb, which wow64.dll on x64 and xta64 on arm64 complete. */
     if (NT_SUCCESS(status) && process->Machine == IMAGE_FILE_MACHINE_I386)
         status = setup_wow64_peb(process);
+    if (NT_SUCCESS(status) && section->ShadowBacking &&
+        !(section->Image.Characteristics & IMAGE_FILE_DLL))
+      status = MiUserShadowPrepareExe(process);
     if (NT_SUCCESS(status) && PspIsWow64Process(process))
         status = thunk_process_parameters(process);
     if (NT_SUCCESS(status) && created) {
@@ -602,15 +667,23 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
         status = PspPrepareSystemDllInitBlocks(process, ntdll32);
     KiAttachProcess(saved);
     /* what csrss does for the program that starts another, before the first thread of the new one runs. */
-    if (NT_SUCCESS(status) && (section->Image.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI ||
-                               section->Image.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI))
+    if (NT_SUCCESS(status) && (subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI ||
+                               subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI))
         status = PspSxsCreateProcessContext(process, image);
 
     PETHREAD thread = nullptr;
     if (NT_SUCCESS(status)) {
         PVOID entry = (PUCHAR)process->SectionBaseAddress + section->Image.EntryPoint;
-        status = PspCreateUserThread(process, entry, process->Peb, suspended, section->Image.StackReserve,
-                                     section->Image.StackCommit, &thread);
+        ULONG64 stack_reserve = section->Image.StackReserve;
+        ULONG64 stack_commit = section->Image.StackCommit;
+        if (section->ShadowBacking) {
+            if (section->ShadowBacking->Image.StackReserve > stack_reserve)
+                stack_reserve = section->ShadowBacking->Image.StackReserve;
+            if (section->ShadowBacking->Image.StackCommit > stack_commit)
+                stack_commit = section->ShadowBacking->Image.StackCommit;
+        }
+        status = PspCreateUserThread(process, entry, process->Peb, suspended, stack_reserve,
+                                     stack_commit, &thread);
     }
     if (!NT_SUCCESS(status)) {
         if (file)
@@ -661,6 +734,51 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
 }
 
 /*
+ * starts a dual-entry user-mode boot infrastructure process (smss, csrss,
+ * wininit, winlogon, fontdrvhost, dwm) with explicit parent, token, protection,
+ * and priority.
+ */
+NTSTATUS PsStartBootProcess(PCWSTR image_path, PCWSTR cmdline, PEPROCESS parent,
+                            struct _TOKEN *token, UCHAR protection,
+                            SCHAR base_priority, UCHAR priority_class,
+                            BOOLEAN suspended, PEPROCESS *out_process,
+                            PETHREAD *out_thread)
+{
+    UNICODE_STRING image, cmd;
+    RtlInitUnicodeString(&image, image_path);
+    RtlInitUnicodeString(&cmd, cmdline);
+    UNICODE_STRING cwd = RTL_CONSTANT_STRING(L"C:\\Windows\\system32");
+    PSP_PARAMS p = {.Image = image, .CommandLine = cmd, .CurrentDirectory = cwd,
+                    .Detached = TRUE};
+    PEPROCESS process = nullptr;
+    PETHREAD thread = nullptr;
+    NTSTATUS status = create_process(&p, token, 0, nullptr, TRUE, parent,
+                                     &process, &thread, nullptr, nullptr,
+                                     KernelMode, FALSE, 0, nullptr);
+    if (!NT_SUCCESS(status)) {
+        KiLogPrintf("cannot start boot process %ls: %08x", image_path, status);
+        return status;
+    }
+    process->Protection = protection;
+    process->PriorityClass = priority_class;
+    process->Pcb.BasePriority = base_priority;
+    process->DefaultHardErrorMode = 1;
+    thread->Tcb.BasePriority = base_priority;
+    thread->Tcb.Priority = base_priority;
+    if (!suspended)
+        PspResumeThread(thread);
+    if (out_process)
+        *out_process = process;
+    else
+        ObDereferenceObject(process);
+    if (out_thread)
+        *out_thread = thread;
+    else
+        ObDereferenceObject(thread);
+    return STATUS_SUCCESS;
+}
+
+/*
  * the service control manager starts with the machine, in session 0 with a system token. a machine without
  * services.exe runs without services.
  */
@@ -673,8 +791,11 @@ NTSTATUS PsStartServiceController(void)
     struct _TOKEN *token = SepCreateServiceControllerToken();
     if (!token)
         return STATUS_INSUFFICIENT_RESOURCES;
+    PEPROCESS scm_parent = PsWininitProcess ? PsWininitProcess
+                                            : PsCurrentProcess();
     PEPROCESS process;
-    NTSTATUS status = create_process(&p, token, 0, nullptr, FALSE, PsCurrentProcess(), &process, nullptr, nullptr, nullptr,
+    NTSTATUS status = create_process(&p, token, 0, nullptr, FALSE, scm_parent,
+                                     &process, nullptr, nullptr, nullptr,
                                      KernelMode, FALSE, 0, nullptr);
     ObDereferenceObject(token);
     if (!NT_SUCCESS(status)) {
@@ -904,6 +1025,8 @@ typedef struct PSP_ATTRIBUTES {
     ULONG AllApplicationPackages, DesktopApp, ComponentFilter;
     BOOLEAN HasErrorMode;
     ULONG ErrorMode;
+    BOOLEAN HasProtection;
+    UCHAR Protection;
     UNICODE_STRING Image;    /* the image name, captured. */
     PVOID ClientId;          /* where the process and thread ids go, and their length. */
     PSIZE_T ClientIdLength;
@@ -1039,8 +1162,13 @@ static NTSTATUS capture_one(const PS_ATTRIBUTE *attribute, PSP_ATTRIBUTES *a)
         return STATUS_SUCCESS;
     /* known and size checked, but ignored. */
     case PS_ATTRIBUTE_PRIORITY_CLASS:
-    case PS_ATTRIBUTE_PROTECTION_LEVEL:
         return size == 1 ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    case PS_ATTRIBUTE_PROTECTION_LEVEL:
+        if (size != 1)
+            return STATUS_INVALID_PARAMETER;
+        a->Protection = (UCHAR)(ULONG_PTR)attribute->ValuePtr;
+        a->HasProtection = TRUE;
+        return STATUS_SUCCESS;
     case PS_ATTRIBUTE_ERROR_MODE:
         VALUE(4, &a->ErrorMode);
         a->HasErrorMode = TRUE;
@@ -1308,8 +1436,8 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
     if (!process_handle || !thread_handle || !parameters)
         return STATUS_INVALID_PARAMETER;
     /*
-     * kernelbase of 26100 adds 0x200 to every creation without CREATE_SUSPENDED, and resumes only the thread after.
-     * 0x100 is its INHERIT_PARENT_AFFINITY, read in CreateProcessInternalW of 26300: a child has its parent's
+     * kernelbase adds 0x200 to every creation without CREATE_SUSPENDED, and resumes only the thread after.
+     * 0x100 is its INHERIT_PARENT_AFFINITY, read in CreateProcessInternalW: a child has its parent's
      * affinity here in any case, see PspCreateProcess.
      */
     if ((process_flags & ~(PROCESS_CREATE_FLAGS_BREAKAWAY | PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT |
@@ -1398,6 +1526,10 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
         /* the error mode asked for, CREATE_DEFAULT_ERROR_MODE sends 1, replaces the one taken from the parent. */
         if (attrs.HasErrorMode)
             process->DefaultHardErrorMode = attrs.ErrorMode;
+        if (attrs.HasProtection)
+            process->Protection = attrs.Protection == 0xFF
+                                      ? (parent ? parent->Protection : 0)
+                                      : attrs.Protection;
         if (process_flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES)
             status = attrs.HasHandleList ? ObInheritHandleList(parent, process, attrs.HandleList, attrs.HandleCount)
                                          : ObInheritHandles(parent, process);
@@ -1439,7 +1571,7 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
         return status;
     }
     /*
-     * like PspInsertThread and NtCreateUserProcess of windows 26300, the process and initial-thread notification
+     * like PspInsertThread and NtCreateUserProcess of windows, the process and initial-thread notification
      * callbacks run before the creator's thread and process handles are created.
      */
     status = PspNotifyProcessCreate(process, &params.Image, &params.CommandLine);
@@ -1477,7 +1609,7 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
     if (NT_SUCCESS(status))
         status = KiCopyToUser(thread_handle, &th, sizeof(th));
     if (NT_SUCCESS(status) && create_info) {
-        /* like PspUpdateCreateInfo of windows 26300: WriteOutputOnExit populates SuccessState and its handles. */
+        /* like PspUpdateCreateInfo of windows: WriteOutputOnExit populates SuccessState and its handles. */
         PS_CREATE_INFO info = init_info;
         info.State = PsCreateSuccess;
         if (init_info.InitState.InitFlags & 1) {

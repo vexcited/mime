@@ -9,17 +9,159 @@
 #define HANDLE_TO_INDEX(h) ((((ULONG_PTR)(h)) & 0x7FFFFFFF) / 4 - 1)
 #define INDEX_TO_HANDLE(i) ((HANDLE)(ULONG_PTR)(((i) + 1) * 4))
 
+typedef struct {
+  ULONG64 LowValue;
+  ULONG64 HighValue;
+} WIN_HANDLE_TABLE_ENTRY;
+
+#define WIN_OBJECT_HEADER_SIZE 0x30
+#define WIN_GRANTED_ACCESS_BITS 0x1FFFFFFull
+
+static WIN_HANDLE_TABLE_ENTRY *win_handle_slot(PHANDLE_TABLE table, ULONG index)
+{
+  ULONG slot = index + 1u;
+  ULONG page = slot >> 8;
+  if (page >= table->WinPageCount)
+    return nullptr;
+  WIN_HANDLE_TABLE_ENTRY *l0 = nullptr;
+  if (table->WinL1)
+    l0 = (WIN_HANDLE_TABLE_ENTRY *)(ULONG_PTR)table->WinL1[page];
+  else if (page == 0 && (table->TableCode & ~3ull))
+    l0 = (WIN_HANDLE_TABLE_ENTRY *)(ULONG_PTR)(table->TableCode & ~3ull);
+  return l0 ? &l0[slot & 0xFFu] : nullptr;
+}
+
+static void win_handle_set(PHANDLE_TABLE table, ULONG index, PVOID object,
+                           ACCESS_MASK access, ULONG attributes)
+{
+  WIN_HANDLE_TABLE_ENTRY *we = win_handle_slot(table, index);
+  if (!we)
+    return;
+  if (object) {
+    ULONG64 header = (ULONG64)(ULONG_PTR)object - WIN_OBJECT_HEADER_SIZE;
+    ULONG win_attrs = 0;
+    if (attributes & OBJ_PROTECT_CLOSE)
+      win_attrs |= 1u;
+    if (attributes & OBJ_INHERIT)
+      win_attrs |= 2u;
+    we->HighValue = (ULONG64)(access & WIN_GRANTED_ACCESS_BITS);
+    __atomic_store_n(&we->LowValue,
+                     1ull | (0x1FFull << 1) | ((ULONG64)win_attrs << 17) |
+                       ((header >> 4) << 20),
+                     __ATOMIC_RELEASE);
+  }
+  else {
+    __atomic_store_n(&we->LowValue, 0ull, __ATOMIC_RELEASE);
+    we->HighValue = 0ull;
+  }
+}
+
+static void ensure_win_pages_unlocked(PHANDLE_TABLE table, ULONG min_slots)
+{
+  ULONG need = (min_slots + 255u) / 256u;
+  if (need > 512u)
+    need = 512u;
+  ULONG64 state = ObLockHandleTable(table);
+  if (!table->Entries || need <= table->WinPageCount) {
+    ObUnlockHandleTable(table, state);
+    return;
+  }
+  ULONG cur = table->WinPageCount;
+  BOOLEAN need_l1 = (need > 1u && !table->WinL1);
+  ObUnlockHandleTable(table, state);
+
+  ULONG delta = need - cur;
+  ULONG64 *l1 = nullptr;
+  if (need_l1) {
+    l1 = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE,
+                         KI_TAG('O', 'b', 'H', 'w'));
+    if (!l1)
+      return;
+    memset(l1, 0, PAGE_SIZE);
+  }
+  PVOID *pages = ExAllocatePool2(POOL_FLAG_NON_PAGED, delta * sizeof(PVOID),
+                                 KI_TAG('O', 'b', 'H', 'w'));
+  if (!pages) {
+    if (l1)
+      ExFreePool(l1);
+    return;
+  }
+  ULONG got = 0;
+  for (; got < delta; got++) {
+    pages[got] = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE,
+                                 KI_TAG('O', 'b', 'H', 'w'));
+    if (!pages[got])
+      break;
+    memset(pages[got], 0, PAGE_SIZE);
+  }
+
+  ULONG used = 0;
+  state = ObLockHandleTable(table);
+  if (table->Entries) {
+    if (need > 1u && !table->WinL1 && l1) {
+      if (table->WinPageCount >= 1u && (table->TableCode & ~3ull))
+        l1[0] = table->TableCode & ~3ull;
+      table->WinL1 = l1;
+      l1 = nullptr;
+    }
+    if (table->WinPageCount == 0 && got > 0 && need == 1u) {
+      table->WinPageCount = 1u;
+      __atomic_store_n(&table->TableCode, (ULONG64)(ULONG_PTR)pages[used++],
+                       __ATOMIC_RELEASE);
+      __atomic_store_n(&table->NextHandleNeedingPool, 0x400u,
+                       __ATOMIC_RELEASE);
+    }
+    else if (table->WinL1) {
+      while (table->WinPageCount < need && used < got) {
+        table->WinL1[table->WinPageCount] = (ULONG64)(ULONG_PTR)pages[used++];
+        table->WinPageCount++;
+      }
+      __atomic_store_n(&table->TableCode,
+                       (ULONG64)(ULONG_PTR)table->WinL1 | 1ull,
+                       __ATOMIC_RELEASE);
+      __atomic_store_n(&table->NextHandleNeedingPool,
+                       table->WinPageCount * 0x400u, __ATOMIC_RELEASE);
+    }
+  }
+  ObUnlockHandleTable(table, state);
+
+  if (l1)
+    ExFreePool(l1);
+  for (ULONG i = used; i < got; i++)
+    ExFreePool(pages[i]);
+  ExFreePool(pages);
+}
+
+static LIST_ENTRY g_handle_tables = {&g_handle_tables, &g_handle_tables};
+static KSPIN_LOCK g_handle_tables_lock;
+
 NTSTATUS ObInitializeHandleTable(PHANDLE_TABLE table)
 {
+    memset(table, 0, sizeof(*table));
+    InitializeListHead(&table->HandleTableList);
     table->Capacity = 64;
     table->Count = 0;
     table->FirstFree = 0;
     table->Lock = 0;
-    /* ExpAllocateHandleTable of ntoskrnl 26300 sets the flag in every new table: a child never inherits it. */
+    /* ExpAllocateHandleTable of ntoskrnl sets the flag in every new table: a child never inherits it. */
     table->RaiseOnInvalidClose = TRUE;
     table->Entries = ExAllocatePool2(POOL_FLAG_NON_PAGED, table->Capacity * sizeof(HANDLE_TABLE_ENTRY),
                                      KI_TAG('O', 'b', 'H', 't'));
-    return table->Entries ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+    if (!table->Entries)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    PVOID l0 = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE,
+                               KI_TAG('O', 'b', 'H', 'w'));
+    if (l0) {
+      memset(l0, 0, PAGE_SIZE);
+      table->WinPageCount = 1u;
+      table->TableCode = (ULONG64)(ULONG_PTR)l0;
+      table->NextHandleNeedingPool = 0x400u;
+    }
+    KIRQL irql;
+    KeAcquireSpinLock(&g_handle_tables_lock, &irql);
+    InsertTailList(&g_handle_tables, &table->HandleTableList);
+    KeReleaseSpinLock(&g_handle_tables_lock, irql);
+    return STATUS_SUCCESS;
 }
 
 static PHANDLE_TABLE table_for(HANDLE handle, KPROCESSOR_MODE mode, PEPROCESS *owner)
@@ -99,15 +241,28 @@ static NTSTATUS create_handle(PEPROCESS process, PVOID object, ACCESS_MASK acces
                                            prepared_capacity * sizeof(HANDLE_TABLE_ENTRY), KI_TAG('O', 'b', 'H', 't'));
                 if (!prepared)
                     return STATUS_INSUFFICIENT_RESOURCES;
+                if (prepared_capacity >= 256u)
+                    ensure_win_pages_unlocked(table, prepared_capacity + 1u);
                 continue;
             }
         }
         /* publish the handle counts before another thread can close the new entry. */
         __atomic_add_fetch(&header->HandleCount, 1, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&header->Type->TotalHandles, 1, __ATOMIC_RELAXED);
+        LONG hcnt = __atomic_add_fetch(&header->Type->TotalHandles, 1,
+                                       __ATOMIC_RELAXED);
+        LONG hpeak = __atomic_load_n(&header->Type->HighWaterHandles,
+                                     __ATOMIC_RELAXED);
+        while (hcnt > hpeak && !__atomic_compare_exchange_n(
+                                   &header->Type->HighWaterHandles, &hpeak,
+                                   hcnt, TRUE, __ATOMIC_RELAXED,
+                                   __ATOMIC_RELAXED))
+          ;
         table->Entries[index].Object = object;
         table->Entries[index].GrantedAccess = access;
-        table->Entries[index].Attributes = attributes & OBJ_INHERIT;
+        table->Entries[index].Attributes =
+            attributes & (OBJ_INHERIT | OBJ_KERNEL_HANDLE);
+        win_handle_set(table, index, object, access,
+                       table->Entries[index].Attributes);
         table->Count++;
         table->FirstFree = index + 1;
         ObUnlockHandleTable(table, state);
@@ -180,17 +335,31 @@ static NTSTATUS inherit_handles(PEPROCESS parent, PEPROCESS child, const HANDLE 
         OBJECT_HEADER *h = OBJECT_TO_HEADER(e->Object);
         ObReferenceObject(e->Object);
         __atomic_add_fetch(&h->HandleCount, 1, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&h->Type->TotalHandles, 1, __ATOMIC_RELAXED);
+        LONG hcnt = __atomic_add_fetch(&h->Type->TotalHandles, 1,
+                                       __ATOMIC_RELAXED);
+        LONG hpeak = __atomic_load_n(&h->Type->HighWaterHandles,
+                                     __ATOMIC_RELAXED);
+        while (hcnt > hpeak && !__atomic_compare_exchange_n(
+                                   &h->Type->HighWaterHandles, &hpeak, hcnt,
+                                   TRUE, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+          ;
         entries[i] = *e;
         count++;
     }
     ObUnlockHandleTable(from, state);
+    if (capacity >= 256u)
+      ensure_win_pages_unlocked(to, capacity + 1u);
     state = ObLockHandleTable(to);
     PHANDLE_TABLE_ENTRY old = to->Entries;
     to->Entries = entries;
     to->Capacity = capacity;
     to->Count = count;
     to->FirstFree = 0;
+    for (ULONG i = 0; i < capacity; i++) {
+      if (entries[i].Object)
+        win_handle_set(to, i, entries[i].Object, entries[i].GrantedAccess,
+                       entries[i].Attributes);
+    }
     ObUnlockHandleTable(to, state);
     ExFreePool(old);
     return STATUS_SUCCESS;
@@ -484,17 +653,103 @@ NTSTATUS ObReferenceHandle(HANDLE handle, POBJECT_TYPE type, KPROCESSOR_MODE mod
     return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK access, POBJECT_TYPE type, KPROCESSOR_MODE mode,
-                                         PVOID *object, PVOID info)
+typedef struct _OBJECT_HANDLE_INFORMATION {
+  ULONG HandleAttributes;
+  ACCESS_MASK GrantedAccess;
+} OBJECT_HANDLE_INFORMATION, *POBJECT_HANDLE_INFORMATION;
+
+static NTSTATUS reference_handle_with_info(HANDLE handle, ACCESS_MASK desired,
+                                           POBJECT_TYPE type,
+                                           KPROCESSOR_MODE mode, PVOID *object,
+                                           POBJECT_HANDLE_INFORMATION info,
+                                           PCSTR service)
 {
-    return ObReferenceHandleAccess(handle, access, type, mode, object, "ObReferenceObjectByHandle");
+  ULONG attrs = 0;
+  ACCESS_MASK granted = 0;
+  if (handle == NtCurrentProcess()) {
+    PVOID p = PsCurrentProcess();
+    if (type && type != PsProcessTypeObject)
+      return STATUS_OBJECT_TYPE_MISMATCH;
+    granted = PROCESS_ALL_ACCESS;
+    if (info) {
+      info->HandleAttributes = 0;
+      info->GrantedAccess = granted;
+    }
+    if (!ObHandleAllows(p, granted, desired, mode, service)) {
+      *object = nullptr;
+      return STATUS_ACCESS_DENIED;
+    }
+    ObReferenceObject(p);
+    *object = p;
+    return STATUS_SUCCESS;
+  }
+  if (handle == NtCurrentThread()) {
+    PVOID t = PsCurrentThread();
+    if (type && type != PsThreadTypeObject)
+      return STATUS_OBJECT_TYPE_MISMATCH;
+    granted = THREAD_ALL_ACCESS;
+    if (info) {
+      info->HandleAttributes = 0;
+      info->GrantedAccess = granted;
+    }
+    if (!ObHandleAllows(t, granted, desired, mode, service)) {
+      *object = nullptr;
+      return STATUS_ACCESS_DENIED;
+    }
+    ObReferenceObject(t);
+    *object = t;
+    return STATUS_SUCCESS;
+  }
+  PEPROCESS owner;
+  PHANDLE_TABLE table = table_for(handle, mode, &owner);
+  ULONG_PTR index = HANDLE_TO_INDEX(handle);
+  ULONG64 state = ObLockHandleTable(table);
+  if (!handle || index >= table->Capacity || !table->Entries[index].Object) {
+    ObUnlockHandleTable(table, state);
+    return invalid_handle(handle, mode);
+  }
+  PVOID obj = table->Entries[index].Object;
+  granted = table->Entries[index].GrantedAccess;
+  attrs = table->Entries[index].Attributes;
+  if (type && OBJECT_TO_HEADER(obj)->Type != type) {
+    ObUnlockHandleTable(table, state);
+    return STATUS_OBJECT_TYPE_MISMATCH;
+  }
+  if (info) {
+    info->HandleAttributes = attrs;
+    info->GrantedAccess = granted;
+  }
+  if (!ObHandleAllows(obj, granted, desired, mode, service)) {
+    ObUnlockHandleTable(table, state);
+    *object = nullptr;
+    return STATUS_ACCESS_DENIED;
+  }
+  ObReferenceObject(obj);
+  ObUnlockHandleTable(table, state);
+  *object = obj;
+  return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI ObReferenceObjectByHandleWithTag(HANDLE handle, ACCESS_MASK access, POBJECT_TYPE type,
-                                                KPROCESSOR_MODE mode, ULONG tag, PVOID *object, PVOID info)
+NTSTATUS NTAPI ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK access,
+                                         POBJECT_TYPE type,
+                                         KPROCESSOR_MODE mode, PVOID *object,
+                                         PVOID info)
 {
-    (void)tag, (void)info;
-    return ObReferenceHandleAccess(handle, access, type, mode, object, "ObReferenceObjectByHandleWithTag");
+  return reference_handle_with_info(handle, access, type, mode, object,
+                                    (POBJECT_HANDLE_INFORMATION)info,
+                                    "ObReferenceObjectByHandle");
+}
+
+NTSTATUS NTAPI ObReferenceObjectByHandleWithTag(HANDLE handle,
+                                                ACCESS_MASK access,
+                                                POBJECT_TYPE type,
+                                                KPROCESSOR_MODE mode, ULONG tag,
+                                                PVOID *object, PVOID info)
+{
+  (void)tag;
+  return reference_handle_with_info(handle, access, type, mode, object,
+                                    (POBJECT_HANDLE_INFORMATION)info,
+                                    "ObReferenceObjectByHandleWithTag");
 }
 
 static void close_object_handle(PEPROCESS process, PVOID object)
@@ -518,6 +773,7 @@ static NTSTATUS close_in_table(PEPROCESS process, PHANDLE_TABLE table, ULONG_PTR
     }
     PVOID obj = table->Entries[index].Object;
     table->Entries[index].Object = nullptr;
+    win_handle_set(table, (ULONG)index, nullptr, 0, 0);
     table->Count--;
     if (index < table->FirstFree)
         table->FirstFree = (ULONG)index;
@@ -528,7 +784,7 @@ static NTSTATUS close_in_table(PEPROCESS process, PHANDLE_TABLE table, ULONG_PTR
 }
 
 /*
- * NtClose of ntoskrnl 26300 raises for an invalid handle under strict handle checks only while the table has the
+ * NtClose of ntoskrnl raises for an invalid handle under strict handle checks only while the table has the
  * flag of class 71, which NtSetInformationProcess clears and sets. every other service raises whatever the flag.
  * measured on windows 11: the null handle fails and never raises.
  */
@@ -563,40 +819,79 @@ typedef struct OBJECT_HANDLE_FLAGS {
     BOOLEAN ProtectFromClose;
 } OBJECT_HANDLE_FLAGS;
 
-/* read and optionally replaced under the table's lock. */
-static NTSTATUS handle_flags(HANDLE handle, OBJECT_HANDLE_FLAGS *flags, BOOLEAN set, ACCESS_MASK *granted)
+static NTSTATUS handle_flags(HANDLE handle, OBJECT_HANDLE_FLAGS *flags,
+                             BOOLEAN set, ACCESS_MASK *granted)
 {
-    PEPROCESS owner;
-    PHANDLE_TABLE table = table_for(handle, KeGetPreviousMode(), &owner);
-    ULONG_PTR index = HANDLE_TO_INDEX(handle);
-    ULONG64 state = ObLockHandleTable(table);
-    if (index >= table->Capacity || !table->Entries[index].Object) {
-        ObUnlockHandleTable(table, state);
-        return STATUS_INVALID_HANDLE;
+  if ((LONG_PTR)handle < 0 && (LONG_PTR)handle >= -6) {
+    if (set)
+      return STATUS_ACCESS_DENIED;
+    if (handle == NtCurrentProcess() || handle == NtCurrentThread()) {
+      flags->Inherit = FALSE;
+      flags->ProtectFromClose = FALSE;
+      if (granted)
+        *granted = handle == NtCurrentProcess() ? PROCESS_ALL_ACCESS
+                                                : THREAD_ALL_ACCESS;
+      return STATUS_SUCCESS;
     }
-    HANDLE_TABLE_ENTRY *e = &table->Entries[index];
-    if (set) {
-        e->Attributes = (flags->Inherit ? OBJ_INHERIT : 0) | (flags->ProtectFromClose ? OBJ_PROTECT_CLOSE : 0);
-    } else {
-        flags->Inherit = (e->Attributes & OBJ_INHERIT) != 0;
-        flags->ProtectFromClose = (e->Attributes & OBJ_PROTECT_CLOSE) != 0;
-    }
-    if (granted)
-        *granted = e->GrantedAccess;
+    return STATUS_INVALID_HANDLE;
+  }
+
+  PEPROCESS owner;
+  PHANDLE_TABLE table = table_for(handle, KeGetPreviousMode(), &owner);
+  ULONG_PTR index = HANDLE_TO_INDEX(handle);
+  ULONG64 state = ObLockHandleTable(table);
+
+  if (index >= table->Capacity || !table->Entries[index].Object) {
     ObUnlockHandleTable(table, state);
-    return STATUS_SUCCESS;
+    return set ? STATUS_ACCESS_DENIED : STATUS_INVALID_HANDLE;
+  }
+
+  HANDLE_TABLE_ENTRY *e = &table->Entries[index];
+  if (set) {
+    ULONG keep = e->Attributes & ~(ULONG)(OBJ_INHERIT | OBJ_PROTECT_CLOSE);
+    e->Attributes = keep | (flags->Inherit ? OBJ_INHERIT : 0) |
+                    (flags->ProtectFromClose ? OBJ_PROTECT_CLOSE : 0);
+    win_handle_set(table, (ULONG)index, e->Object, e->GrantedAccess,
+                   e->Attributes);
+  }
+  else {
+    flags->Inherit = (e->Attributes & OBJ_INHERIT) != 0;
+    flags->ProtectFromClose = (e->Attributes & OBJ_PROTECT_CLOSE) != 0;
+  }
+
+  if (granted)
+    *granted = e->GrantedAccess;
+  ObUnlockHandleTable(table, state);
+  return STATUS_SUCCESS;
 }
 
-/* only handle flags are stored. other classes are accepted and ignored. */
-NTSTATUS NTAPI NtSetInformationObject(HANDLE handle, ULONG klass, PVOID info, ULONG length)
+NTSTATUS NTAPI NtSetInformationObject(HANDLE handle, ULONG klass, PVOID info,
+                                      ULONG length)
 {
-    if (klass != ObjectHandleFlagInformation)
-        return STATUS_SUCCESS;
+  if (klass == ObjectHandleFlagInformation) {
     OBJECT_HANDLE_FLAGS flags;
-    if (length < sizeof(flags))
-        return STATUS_INFO_LENGTH_MISMATCH;
+
+    if (length != sizeof(flags))
+      return STATUS_INFO_LENGTH_MISMATCH;
     NTSTATUS status = KiCopyFromUser(&flags, info, sizeof(flags));
-    return NT_SUCCESS(status) ? handle_flags(handle, &flags, TRUE, nullptr) : status;
+    return NT_SUCCESS(status) ? handle_flags(handle, &flags, TRUE, nullptr)
+                              : status;
+  }
+
+  if (klass == 5 || klass == 6) {
+    KPROCESSOR_MODE mode = KeGetPreviousMode();
+
+    if (!SepSinglePrivilegeCheck(SE_TCB_PRIVILEGE, mode))
+      return STATUS_PRIVILEGE_NOT_HELD;
+    PVOID dir;
+    NTSTATUS status =
+        ObReferenceHandle(handle, ObDirectoryType, mode, &dir, nullptr);
+    if (NT_SUCCESS(status))
+      ObDereferenceObject(dir);
+    return status;
+  }
+
+  return STATUS_INVALID_INFO_CLASS;
 }
 
 NTSTATUS NTAPI NtClose(HANDLE handle)
@@ -615,16 +910,41 @@ void ObKillProcessHandles(PEPROCESS process)
     ULONG64 state = ObLockHandleTable(table);
     PHANDLE_TABLE_ENTRY entries = table->Entries;
     ULONG capacity = table->Capacity;
+    ULONG64 *win_l1 = table->WinL1;
+    ULONG win_pages = table->WinPageCount;
+    ULONG64 win_tc = table->TableCode;
+    process->ObjectTable = nullptr;
+    table->NextHandleNeedingPool = 0;
+    table->TableCode = 0;
+    table->WinL1 = nullptr;
+    table->WinPageCount = 0;
     table->Entries = nullptr;
     table->Capacity = 0;
     table->Count = 0;
     table->FirstFree = 0;
     ObUnlockHandleTable(table, state);
+    KIRQL irql;
+    KeAcquireSpinLock(&g_handle_tables_lock, &irql);
+    if (!IsListEmpty(&table->HandleTableList)) {
+      RemoveEntryList(&table->HandleTableList);
+      InitializeListHead(&table->HandleTableList);
+    }
+    KeReleaseSpinLock(&g_handle_tables_lock, irql);
     for (ULONG i = 0; i < capacity; i++)
         if (entries[i].Object)
             close_object_handle(process, entries[i].Object);
     if (entries)
         ExFreePool(entries);
+    if (win_l1) {
+      for (ULONG p = 0; p < win_pages; p++) {
+        if (win_l1[p])
+          ExFreePool((PVOID)(ULONG_PTR)win_l1[p]);
+      }
+      ExFreePool(win_l1);
+    }
+    else if (win_pages >= 1u && (win_tc & ~3ull)) {
+      ExFreePool((PVOID)(ULONG_PTR)(win_tc & ~3ull));
+    }
 }
 
 NTSTATUS NTAPI ObOpenObjectByName(POBJECT_ATTRIBUTES attributes, POBJECT_TYPE type, KPROCESSOR_MODE mode,
@@ -758,11 +1078,15 @@ NTSTATUS NTAPI NtDuplicateObject(HANDLE source_process_handle, HANDLE source, HA
     }
     HANDLE h = nullptr;
     status = ObDuplicateHandle(sp, source, tp, target ? &h : nullptr, access, attributes, options);
-    if (NT_SUCCESS(status) && target) {
-        if (KeGetPreviousMode() == UserMode)
-            status = KiCopyToUser(target, &h, sizeof(h));
-        else
-            *target = h;
+    if (target && (NT_SUCCESS(status) || status == STATUS_PROCESS_IS_TERMINATING)) {
+      if (KeGetPreviousMode() == UserMode) {
+        NTSTATUS copy = KiCopyToUser(target, &h, sizeof(h));
+        if (!NT_SUCCESS(copy))
+          status = copy;
+      }
+      else {
+        *target = h;
+      }
     }
     ObDereferenceObject(sp);
     if (tp)
@@ -845,7 +1169,6 @@ typedef struct OB_NAMESPACE {
 #define BOUNDARY_HEADER 16
 #define BOUNDARY_MAX 0x10000
 #define BOUNDARY_NAME 1
-#define BOUNDARY_SID 2
 #define BOUNDARY_IL 3
 
 static LIST_ENTRY g_namespaces = {&g_namespaces, &g_namespaces};
@@ -1035,7 +1358,7 @@ NTSTATUS NTAPI NtDeletePrivateNamespace(HANDLE handle)
 }
 
 /*
- * measured on windows 11 26300: directories, links and sections do not take OBJ_OPENLINK, which is of the registry.
+ * directories, links and sections do not take OBJ_OPENLINK, which is of the registry.
  * the name is looked up without it first, so a name that is not found or cannot be followed tells that, and a
  * name that is found tells c000000d. the attribute is taken off here and the caller refuses what it opened.
  */
@@ -1117,6 +1440,7 @@ NTSTATUS NTAPI NtCreateSymbolicLinkObject(PHANDLE handle, ACCESS_MASK access, PO
             link->Target.Buffer[captured.Length / sizeof(WCHAR)] = 0;
             link->Target.Length = captured.Length;
             link->Target.MaximumLength = (USHORT)(captured.Length + sizeof(WCHAR));
+            KeQuerySystemTime(&link->CreationTime);
             HANDLE h;
             status = ObInsertObjectNamed(link, &oa, access, KeGetPreviousMode(), &h);
             if (NT_SUCCESS(status))
@@ -1154,7 +1478,7 @@ NTSTATUS NTAPI NtQuerySymbolicLinkObject(HANDLE handle, PUNICODE_STRING target, 
     status = KiCopyFromUser(&out, target, sizeof(out));
     if (NT_SUCCESS(status)) {
         /*
-         * measured on windows 11 26300: a caller that takes the length is told the target with its nul, needs the room
+         * a caller that takes the length is told the target with its nul, needs the room
          * of both and gets both. one that does not needs the room of the characters only.
          */
         ULONG need = returned ? link->Target.MaximumLength : link->Target.Length;
@@ -1173,7 +1497,7 @@ NTSTATUS NTAPI NtQuerySymbolicLinkObject(HANDLE handle, PUNICODE_STRING target, 
     return status;
 }
 
-/* measured on windows 11 26300: no right is needed, a pseudo handle is the object it stands for. */
+/* no right is needed, a pseudo handle is the object it stands for. */
 NTSTATUS NTAPI NtCompareObjects(HANDLE first, HANDLE second)
 {
     KPROCESSOR_MODE mode = KeGetPreviousMode();
@@ -1215,66 +1539,105 @@ NTSTATUS NTAPI NtQueryObject(HANDLE handle, OBJECT_INFORMATION_CLASS klass, PVOI
             ObDereferenceObject(object);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        if (OBJECT_TO_HEADER(object)->Type == IoFileObjectTypeObject || OBJECT_TO_HEADER(object)->Type == CmKeyType ||
+        if (OBJECT_TO_HEADER(object)->Type == IoFileObjectTypeObject ||
+            OBJECT_TO_HEADER(object)->Type == CmKeyType ||
             OBJECT_TO_HEADER(object)->Directory)
-            ObpQueryNameString(object, &name, buf, 1024);
-        ULONG need = sizeof(OBJECT_NAME_INFORMATION) + name.Length + sizeof(WCHAR);
+          ObpQueryNameString(object, &name, buf, 1024);
+
+        ULONG need = name.Length ? (ULONG)sizeof(OBJECT_NAME_INFORMATION) +
+                                       name.Length + sizeof(WCHAR)
+                                 : (ULONG)sizeof(OBJECT_NAME_INFORMATION);
+
         if (length < need) {
-            /* IopQueryNameInternal returns STATUS_BUFFER_OVERFLOW once the header fits; other types return mismatch. */
-            if (OBJECT_TO_HEADER(object)->Type == IoFileObjectTypeObject && length >= sizeof(OBJECT_NAME_INFORMATION))
-                status = STATUS_BUFFER_OVERFLOW;
-            else
-                status = STATUS_INFO_LENGTH_MISMATCH;
-        } else {
-            OBJECT_NAME_INFORMATION oni;
-            oni.Name.Length = name.Length;
-            oni.Name.MaximumLength = (USHORT)(name.Length + sizeof(WCHAR));
-            oni.Name.Buffer = (PWSTR)((PUCHAR)info + sizeof(oni));
-            status = KiCopyToUser(info, &oni, sizeof(oni));
-            if (NT_SUCCESS(status) && name.Length)
-                status = KiCopyToUser(oni.Name.Buffer, name.Buffer, name.Length + sizeof(WCHAR));
+          if (OBJECT_TO_HEADER(object)->Type == IoFileObjectTypeObject &&
+              length >= sizeof(OBJECT_NAME_INFORMATION))
+            status = STATUS_BUFFER_OVERFLOW;
+          else
+            status = STATUS_INFO_LENGTH_MISMATCH;
         }
-        /* the return length is written last, so it wins when it lies inside the buffer. */
+        else if (!name.Length) {
+          OBJECT_NAME_INFORMATION oni = {};
+          status = KiCopyToUser(info, &oni, sizeof(oni));
+        }
+        else {
+          OBJECT_NAME_INFORMATION oni;
+          oni.Name.Length = name.Length;
+          oni.Name.MaximumLength = (USHORT)(name.Length + sizeof(WCHAR));
+          oni.Name.Buffer = (PWSTR)((PUCHAR)info + sizeof(oni));
+          status = KiCopyToUser(info, &oni, sizeof(oni));
+          if (NT_SUCCESS(status))
+            status = KiCopyToUser(oni.Name.Buffer, name.Buffer,
+                                  name.Length + sizeof(WCHAR));
+        }
         if (returned)
-            KiCopyToUser(returned, &need, sizeof(need));
+          KiCopyToUser(returned, &need, sizeof(need));
         ExFreePool(buf);
-    } else if (klass == ObjectHandleFlagInformation || klass == ObjectBasicInformation) {
-        OBJECT_HANDLE_FLAGS flags;
-        ACCESS_MASK granted = 0;
-        status = handle_flags(handle, &flags, FALSE, &granted);
-        struct {
-            ULONG Attributes;
-            ACCESS_MASK GrantedAccess;
-            ULONG HandleCount, PointerCount, PagedPoolCharge, NonPagedPoolCharge, Reserved[3];
-            ULONG NameInfoSize, TypeInfoSize, SecurityDescriptorSize;
-            LARGE_INTEGER CreationTime;
-        } basic = {};
-        basic.Attributes = (flags.Inherit ? OBJ_INHERIT : 0) | (flags.ProtectFromClose ? OBJ_PROTECT_CLOSE : 0);
-        /* measured on windows 11 26300: a permanent object says so, and one a directory names tells the room of its name. */
-        if (OBJECT_TO_HEADER(object)->Flags & OB_FLAG_PERMANENT)
-            basic.Attributes |= OBJ_PERMANENT;
-        if (OBJECT_TO_HEADER(object)->Directory) {
-            WCHAR text[512];
-            UNICODE_STRING name;
-            if (NT_SUCCESS(ObpQueryNameString(object, &name, text, RTL_NUMBER_OF(text))))
-                basic.NameInfoSize = (ULONG)sizeof(UNICODE_STRING) + name.Length + sizeof(WCHAR);
+    }
+    else if (klass == ObjectHandleFlagInformation ||
+             klass == ObjectBasicInformation) {
+      if (klass == ObjectBasicInformation && length != 56) {
+        ObDereferenceObject(object);
+        return STATUS_INFO_LENGTH_MISMATCH;
+      }
+
+      OBJECT_HANDLE_FLAGS flags = {};
+      ACCESS_MASK granted = 0;
+      status = handle_flags(handle, &flags, FALSE, &granted);
+
+      struct {
+        ULONG Attributes;
+        ACCESS_MASK GrantedAccess;
+        ULONG HandleCount, PointerCount, PagedPoolCharge, NonPagedPoolCharge;
+        ULONG Reserved[3];
+        ULONG NameInfoSize, TypeInfoSize, SecurityDescriptorSize;
+        LARGE_INTEGER CreationTime;
+      } basic = {};
+
+      if (NT_SUCCESS(status)) {
+        OBJECT_HEADER *h = OBJECT_TO_HEADER(object);
+        basic.Attributes = (flags.Inherit ? OBJ_INHERIT : 0) |
+                           (flags.ProtectFromClose ? OBJ_PROTECT_CLOSE : 0);
+        if (h->Flags & OB_FLAG_PERMANENT)
+          basic.Attributes |= OBJ_PERMANENT;
+        if (h->Flags & OB_FLAG_EXCLUSIVE)
+          basic.Attributes |= OBJ_EXCLUSIVE;
+        if (h->Directory) {
+          WCHAR text[512];
+          UNICODE_STRING name;
+          if (NT_SUCCESS(ObpQueryNameString(object, &name, text,
+                                            RTL_NUMBER_OF(text))))
+            basic.NameInfoSize = (ULONG)sizeof(UNICODE_STRING) + name.Length +
+                                 sizeof(WCHAR);
         }
-        if (OBJECT_TO_HEADER(object)->Type)
-            basic.TypeInfoSize = 0x68 + OBJECT_TO_HEADER(object)->Type->Name.Length + sizeof(WCHAR);
+        if (h->Type)
+          basic.TypeInfoSize = 0x68 + h->Type->Name.Length + sizeof(WCHAR);
+        if (granted & READ_CONTROL) {
+          SD_BLOB *sd = nullptr;
+          if (NT_SUCCESS(ObReferenceSecurity(object, &sd)) && sd) {
+            ULONG sd_len = 0;
+            SeSdQuery(0xF, sd, nullptr, &sd_len);
+            basic.SecurityDescriptorSize = sd_len;
+            SeSdDereference(sd);
+          }
+        }
+        if (h->Type == ObSymbolicLinkType)
+          basic.CreationTime = ((POBJECT_SYMBOLIC_LINK)object)->CreationTime;
         basic.GrantedAccess = granted;
-        basic.HandleCount = (ULONG)OBJECT_TO_HEADER(object)->HandleCount;
-        basic.PointerCount = (ULONG)OBJECT_TO_HEADER(object)->PointerCount;
-        const void *out = klass == ObjectBasicInformation ? (const void *)&basic : (const void *)&flags;
-        ULONG need = klass == ObjectBasicInformation ? sizeof(basic) : sizeof(flags);
-        /* the basic form takes its exact length and says nothing of it otherwise. */
-        if (klass == ObjectBasicInformation && length != need) {
-            ObDereferenceObject(object);
-            return STATUS_INFO_LENGTH_MISMATCH;
-        }
-        if (NT_SUCCESS(status))
-            status = length < need ? STATUS_INFO_LENGTH_MISMATCH : KiCopyToUser(info, out, need);
-        if (returned && (NT_SUCCESS(status) || status == STATUS_INFO_LENGTH_MISMATCH))
-            KiCopyToUser(returned, &need, sizeof(need));
+        basic.HandleCount = (ULONG)h->HandleCount;
+        basic.PointerCount = (ULONG)h->PointerCount;
+      }
+
+      const void *out = klass == ObjectBasicInformation ? (const void *)&basic
+                                                        : (const void *)&flags;
+      ULONG need =
+          klass == ObjectBasicInformation ? sizeof(basic) : sizeof(flags);
+
+      if (NT_SUCCESS(status))
+        status = length < need ? STATUS_INFO_LENGTH_MISMATCH
+                               : KiCopyToUser(info, out, need);
+      if (returned &&
+          (NT_SUCCESS(status) || status == STATUS_INFO_LENGTH_MISMATCH))
+        KiCopyToUser(returned, &need, sizeof(need));
     } else if (klass == ObjectTypeInformation) {
         status = ObQueryTypeInformation(OBJECT_TO_HEADER(object)->Type, info, length, returned);
     } else {
@@ -1289,21 +1652,15 @@ NTSTATUS NTAPI NtQueryObject(HANDLE handle, OBJECT_INFORMATION_CLASS klass, PVOI
  * body as windows has it, until the callback returns TRUE. access the callback takes away from the entry is taken
  * from the handle.
  */
-typedef struct {
-    ULONG64 LowValue;
-    ULONG64 HighValue;
-} WIN_HANDLE_TABLE_ENTRY;
-
 typedef BOOLEAN(NTAPI *EX_ENUMERATE_HANDLE_ROUTINE)(PHANDLE_TABLE table, WIN_HANDLE_TABLE_ENTRY *entry, HANDLE handle,
                                                     PVOID context);
-
-#define WIN_OBJECT_HEADER_SIZE 0x30
-#define WIN_GRANTED_ACCESS_BITS 0x1FFFFFFull
 
 BOOLEAN NTAPI ExEnumHandleTable(PHANDLE_TABLE table, EX_ENUMERATE_HANDLE_ROUTINE routine, PVOID context, PHANDLE found)
 {
     if (!table || !routine)
         return FALSE;
+    if ((PVOID)table == PsWinCidTable())
+        return PsEnumWinCidTable((PVOID)routine, context, found);
     for (ULONG index = 0;; index++) {
         ULONG64 state = ObLockHandleTable(table);
         if (!table->Entries || index >= table->Capacity) {
@@ -1327,8 +1684,12 @@ BOOLEAN NTAPI ExEnumHandleTable(PHANDLE_TABLE table, EX_ENUMERATE_HANDLE_ROUTINE
         ACCESS_MASK left = (ACCESS_MASK)(entry.HighValue & WIN_GRANTED_ACCESS_BITS);
         if (left != (access & WIN_GRANTED_ACCESS_BITS)) {
             state = ObLockHandleTable(table);
-            if (table->Entries && index < table->Capacity && table->Entries[index].Object == object)
+            if (table->Entries && index < table->Capacity && table->Entries[index].Object == object) {
                 table->Entries[index].GrantedAccess &= left | ~(ACCESS_MASK)WIN_GRANTED_ACCESS_BITS;
+                win_handle_set(table, index, object,
+                               table->Entries[index].GrantedAccess,
+                               table->Entries[index].Attributes);
+            }
             ObUnlockHandleTable(table, state);
         }
         ObDereferenceObject(object);
@@ -1339,11 +1700,6 @@ BOOLEAN NTAPI ExEnumHandleTable(PHANDLE_TABLE table, EX_ENUMERATE_HANDLE_ROUTINE
         }
     }
 }
-
-typedef struct _OBJECT_HANDLE_INFORMATION {
-    ULONG HandleAttributes;
-    ACCESS_MASK GrantedAccess;
-} OBJECT_HANDLE_INFORMATION, *POBJECT_HANDLE_INFORMATION;
 
 BOOLEAN NTAPI ObpEnumFindHandleProcedure(PHANDLE_TABLE table, WIN_HANDLE_TABLE_ENTRY *entry, HANDLE handle,
                                          PVOID context)
@@ -1375,3 +1731,116 @@ BOOLEAN NTAPI ObFindHandleForObject(PEPROCESS process, PVOID object, POBJECT_TYP
     return ExEnumHandleTable(&process->HandleTable, ObpEnumFindHandleProcedure, ctx, handle);
 }
 #endif
+
+typedef struct PROCESS_HANDLE_TABLE_ENTRY_INFO_ {
+  HANDLE HandleValue;
+  ULONG_PTR HandleCount;
+  ULONG_PTR PointerCount;
+  ULONG GrantedAccess;
+  ULONG ObjectTypeIndex;
+  ULONG HandleAttributes;
+  ULONG Reserved;
+} PROCESS_HANDLE_TABLE_ENTRY_INFO_;
+MIME_STATIC_ASSERT(sizeof(PROCESS_HANDLE_TABLE_ENTRY_INFO_) == 0x28,
+                   "PROCESS_HANDLE_TABLE_ENTRY_INFO_");
+
+typedef struct PROCESS_HANDLE_SNAPSHOT_INFORMATION_ {
+  ULONG_PTR NumberOfHandles;
+  ULONG_PTR Reserved;
+} PROCESS_HANDLE_SNAPSHOT_INFORMATION_;
+MIME_STATIC_ASSERT(sizeof(PROCESS_HANDLE_SNAPSHOT_INFORMATION_) == 0x10,
+                   "PROCESS_HANDLE_SNAPSHOT_INFORMATION_");
+
+NTSTATUS ObQueryProcessHandleInformation(PEPROCESS process, PVOID info,
+                                         ULONG length, PULONG returned)
+{
+  if (length < sizeof(PROCESS_HANDLE_SNAPSHOT_INFORMATION_)) {
+    ULONG min_size = sizeof(PROCESS_HANDLE_SNAPSHOT_INFORMATION_);
+    if (returned)
+      KiCopyToUser(returned, &min_size, sizeof(min_size));
+    return STATUS_INFO_LENGTH_MISMATCH;
+  }
+
+  PHANDLE_TABLE table = &process->HandleTable;
+  ULONG max_entries =
+      (length - sizeof(PROCESS_HANDLE_SNAPSHOT_INFORMATION_)) /
+      sizeof(PROCESS_HANDLE_TABLE_ENTRY_INFO_);
+
+  PROCESS_HANDLE_TABLE_ENTRY_INFO_ *buf = nullptr;
+  ULONG alloc_entries = 0;
+  ULONG written = 0;
+  ULONG need = sizeof(PROCESS_HANDLE_SNAPSHOT_INFORMATION_);
+  NTSTATUS status = STATUS_SUCCESS;
+
+  for (;;) {
+    ULONG64 state = ObLockHandleTable(table);
+    if (!table->Entries || !table->Capacity) {
+      ObUnlockHandleTable(table, state);
+      if (buf)
+        ExFreePool(buf);
+      return STATUS_PROCESS_IS_TERMINATING;
+    }
+
+    ULONG cap = table->Capacity;
+    ULONG want = cap < max_entries ? cap : max_entries;
+    if (want > alloc_entries) {
+      ObUnlockHandleTable(table, state);
+      if (buf)
+        ExFreePool(buf);
+      buf = ExAllocatePool2(
+          POOL_FLAG_PAGED,
+          (SIZE_T)want * sizeof(PROCESS_HANDLE_TABLE_ENTRY_INFO_),
+          KI_TAG('O', 'b', 'H', 's'));
+      if (!buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+      alloc_entries = want;
+      continue;
+    }
+
+    written = 0;
+    need = sizeof(PROCESS_HANDLE_SNAPSHOT_INFORMATION_);
+    status = STATUS_SUCCESS;
+    for (ULONG i = 0; i < cap; i++) {
+      HANDLE_TABLE_ENTRY *e = &table->Entries[i];
+      if (!e->Object)
+        continue;
+      need += sizeof(PROCESS_HANDLE_TABLE_ENTRY_INFO_);
+      if (written < max_entries) {
+        OBJECT_HEADER *h = OBJECT_TO_HEADER(e->Object);
+        PROCESS_HANDLE_TABLE_ENTRY_INFO_ *dst = &buf[written++];
+        dst->HandleValue = INDEX_TO_HANDLE(i);
+        dst->HandleCount =
+            (ULONG_PTR)__atomic_load_n(&h->HandleCount, __ATOMIC_RELAXED);
+        dst->PointerCount =
+            (ULONG_PTR)__atomic_load_n(&h->PointerCount, __ATOMIC_RELAXED);
+        dst->GrantedAccess = e->GrantedAccess & WIN_GRANTED_ACCESS_BITS;
+        dst->ObjectTypeIndex = h->Type ? (ULONG)(h->Type->Index + 2) : 0;
+        dst->HandleAttributes = e->Attributes & 7u;
+        dst->Reserved = 0;
+      }
+      else {
+        status = STATUS_INFO_LENGTH_MISMATCH;
+      }
+    }
+    ObUnlockHandleTable(table, state);
+    break;
+  }
+
+  PROCESS_HANDLE_SNAPSHOT_INFORMATION_ head = {written, 0};
+  NTSTATUS copy = KiCopyToUser(info, &head, sizeof(head));
+  if (NT_SUCCESS(copy) && written) {
+    copy = KiCopyToUser(
+        (PUCHAR)info + sizeof(head), buf,
+        (SIZE_T)written * sizeof(PROCESS_HANDLE_TABLE_ENTRY_INFO_));
+  }
+  if (buf)
+    ExFreePool(buf);
+  if (!NT_SUCCESS(copy))
+    return copy;
+  if (returned) {
+    copy = KiCopyToUser(returned, &need, sizeof(need));
+    if (!NT_SUCCESS(copy))
+      return copy;
+  }
+  return status;
+}

@@ -9,6 +9,8 @@ SIZE_T SxsKFileSize(const void *data);
 NTSTATUS SxsKRootResource(ULONG_PTR name, const void **data, SIZE_T *size);
 PCWSTR SxsKSystemDirectory(void);
 PCWSTR SxsKProcessArch(void);
+BOOLEAN SxsKFindWinSxS(PCWSTR name, PCWSTR token, USHORT major, PCWSTR file,
+  PWSTR folder, ULONG folder_chars, USHORT version[4]);
 NTSTATUS SxsKDataAlloc(PVOID *base, SIZE_T *size);
 void SxsKDataFree(PVOID base);
 NTSTATUS NTAPI SxsKOpenKey(PHANDLE key, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes);

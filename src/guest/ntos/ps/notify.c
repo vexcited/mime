@@ -1,195 +1,384 @@
 #include "../ntos.h"
 
-/*
- * the routines drivers register to hear of processes, threads and images, called as windows calls them: a process
- * routine of the Ex kind may refuse a creation, an image routine hears of every image mapped into a process and of
- * every driver loaded.
- */
+typedef struct _EX_RUNDOWN_REF {
+  ULONG_PTR Count;
+} EX_RUNDOWN_REF, *PEX_RUNDOWN_REF;
+void NTAPI ExInitializeRundownProtection(PEX_RUNDOWN_REF ref);
+BOOLEAN FASTCALL ExAcquireRundownProtection(PEX_RUNDOWN_REF ref);
+void FASTCALL ExReleaseRundownProtection(PEX_RUNDOWN_REF ref);
+void FASTCALL ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF ref);
+
+NTSTATUS NTAPI SeGetCachedSigningLevel(PFILE_OBJECT file, PULONG flags,
+                                       PUCHAR level, PUCHAR thumbprint,
+                                       PULONG thumbprint_size,
+                                       PULONG algorithm);
 
 #define NOTIFY_SLOTS 64
+#define STATUS_INVALID_PARAMETER_2_ ((NTSTATUS)0xC00000F0L)
+#define IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY 0x0080
+#define PS_NOTIFY_TAG KI_TAG('P', 's', 'N', 't')
 
 typedef struct _PS_CREATE_NOTIFY_INFO {
-    SIZE_T Size;
-    ULONG Flags;
-    HANDLE ParentProcessId;
-    CLIENT_ID CreatingThreadId;
-    PFILE_OBJECT FileObject;
-    PCUNICODE_STRING ImageFileName;
-    PCUNICODE_STRING CommandLine;
-    NTSTATUS CreationStatus;
+  SIZE_T Size;
+  ULONG Flags;
+  HANDLE ParentProcessId;
+  CLIENT_ID CreatingThreadId;
+  PFILE_OBJECT FileObject;
+  PCUNICODE_STRING ImageFileName;
+  PCUNICODE_STRING CommandLine;
+  NTSTATUS CreationStatus;
 } PS_CREATE_NOTIFY_INFO, *PPS_CREATE_NOTIFY_INFO;
 
 typedef struct _IMAGE_INFO {
-    ULONG Properties;
-    PVOID ImageBase;
-    ULONG ImageSelector;
-    SIZE_T ImageSize;
-    ULONG ImageSectionNumber;
+  ULONG Properties;
+  PVOID ImageBase;
+  ULONG ImageSelector;
+  SIZE_T ImageSize;
+  ULONG ImageSectionNumber;
 } IMAGE_INFO, *PIMAGE_INFO;
 
 typedef struct _IMAGE_INFO_EX {
-    SIZE_T Size;
-    IMAGE_INFO ImageInfo;
-    PFILE_OBJECT FileObject;
+  SIZE_T Size;
+  IMAGE_INFO ImageInfo;
+  PFILE_OBJECT FileObject;
 } IMAGE_INFO_EX;
 
-typedef void(NTAPI *PCREATE_PROCESS_NOTIFY_ROUTINE_EX)(PEPROCESS process, HANDLE id, PPS_CREATE_NOTIFY_INFO info);
-typedef void(NTAPI *PLOAD_IMAGE_NOTIFY_ROUTINE)(PUNICODE_STRING name, HANDLE process, PIMAGE_INFO info);
+typedef void(NTAPI *PCREATE_PROCESS_NOTIFY_ROUTINE_EX)(
+    PEPROCESS process, HANDLE id, PPS_CREATE_NOTIFY_INFO info);
+typedef void(NTAPI *PLOAD_IMAGE_NOTIFY_ROUTINE)(PUNICODE_STRING name,
+                                                HANDLE process,
+                                                PIMAGE_INFO info);
 
 #define IMAGE_ADDRESSING_MODE_32BIT 3
 #define IMAGE_INFO_SYSTEM_MODE (1u << 8)
-#define IMAGE_INFO_MAPPED_TO_ALL_PIDS (1u << 9)
 #define IMAGE_INFO_EXTENDED_INFO_PRESENT (1u << 10)
+#define IMAGE_INFO_SIGNATURE_LEVEL_SHIFT 12
+#define IMAGE_INFO_SIGNATURE_TYPE_SHIFT 16
 
-static PVOID g_process[NOTIFY_SLOTS];
-static BOOLEAN g_process_ex[NOTIFY_SLOTS];
-static PCREATE_THREAD_NOTIFY_ROUTINE g_thread[NOTIFY_SLOTS];
-static PLOAD_IMAGE_NOTIFY_ROUTINE g_image[NOTIFY_SLOTS];
+typedef struct PS_NOTIFY_BLOCK {
+  EX_RUNDOWN_REF Rundown;
+  PVOID Routine;
+  ULONG Flags;
+} PS_NOTIFY_BLOCK;
+
+static PS_NOTIFY_BLOCK *g_process[NOTIFY_SLOTS];
+static PS_NOTIFY_BLOCK *g_thread[NOTIFY_SLOTS];
+static PS_NOTIFY_BLOCK *g_image[NOTIFY_SLOTS];
 static KSPIN_LOCK g_lock;
 
-static NTSTATUS set_routine(PVOID *slots, BOOLEAN *kinds, BOOLEAN kind, PVOID routine, BOOLEAN remove)
+static BOOLEAN verify_callback_routine(PVOID routine, BOOLEAN force_integrity)
 {
-    NTSTATUS status = remove ? STATUS_PROCEDURE_NOT_FOUND : STATUS_INVALID_PARAMETER;
-    KIRQL irql;
-    KeAcquireSpinLock(&g_lock, &irql);
-    for (ULONG i = 0; i < NOTIFY_SLOTS; i++) {
-        if (remove && slots[i] == routine && (!kinds || kinds[i] == kind)) {
-            slots[i] = nullptr;
-            status = STATUS_SUCCESS;
-            break;
-        }
-        if (!remove && !slots[i]) {
-            slots[i] = routine;
-            if (kinds)
-                kinds[i] = kind;
-            status = STATUS_SUCCESS;
-            break;
-        }
+  if (!routine)
+    return FALSE;
+  if (!force_integrity)
+    return TRUE;
+  PKLDR_DATA_TABLE_ENTRY module = MiLookupModule((ULONG_PTR)routine);
+  if (!module)
+    return FALSE;
+  if (module == MiKernelModule() || module == MiBackingKernelModule())
+    return TRUE;
+  PIMAGE_DOS_HEADER dos = module->DllBase;
+  PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)((PUCHAR)dos + dos->e_lfanew);
+  return (nt->OptionalHeader.DllCharacteristics &
+          IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY) != 0;
+}
+
+static NTSTATUS add_notify(PS_NOTIFY_BLOCK **slots, PVOID routine, ULONG flags,
+                           NTSTATUS full_status)
+{
+  PS_NOTIFY_BLOCK *blk = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*blk),
+                                         PS_NOTIFY_TAG);
+  if (!blk)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  ExInitializeRundownProtection(&blk->Rundown);
+  blk->Routine = routine;
+  blk->Flags = flags;
+  NTSTATUS status = full_status;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  for (ULONG i = 0; i < NOTIFY_SLOTS; i++) {
+    if (!slots[i]) {
+      slots[i] = blk;
+      status = STATUS_SUCCESS;
+      break;
     }
-    KeReleaseSpinLock(&g_lock, irql);
-    return status;
+  }
+  KeReleaseSpinLock(&g_lock, irql);
+  if (!NT_SUCCESS(status))
+    ExFreePoolWithTag(blk, PS_NOTIFY_TAG);
+  return status;
 }
 
-NTSTATUS NTAPI PsSetCreateProcessNotifyRoutine(PCREATE_PROCESS_NOTIFY_ROUTINE routine, BOOLEAN remove)
+static NTSTATUS remove_notify(PS_NOTIFY_BLOCK **slots, PVOID routine,
+                              BOOLEAN match_flags, ULONG flags)
 {
-    return set_routine(g_process, g_process_ex, FALSE, (PVOID)routine, remove);
+  PS_NOTIFY_BLOCK *found = nullptr;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  for (ULONG i = 0; i < NOTIFY_SLOTS; i++) {
+    PS_NOTIFY_BLOCK *blk = slots[i];
+    if (blk && blk->Routine == routine &&
+        (!match_flags || blk->Flags == flags)) {
+      slots[i] = nullptr;
+      found = blk;
+      break;
+    }
+  }
+  KeReleaseSpinLock(&g_lock, irql);
+  if (!found)
+    return STATUS_PROCEDURE_NOT_FOUND;
+  ExWaitForRundownProtectionRelease(&found->Rundown);
+  ExFreePoolWithTag(found, PS_NOTIFY_TAG);
+  return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI PsSetCreateProcessNotifyRoutineEx(PCREATE_PROCESS_NOTIFY_ROUTINE_EX routine, BOOLEAN remove)
+static ULONG snapshot_notify(PS_NOTIFY_BLOCK **slots, PS_NOTIFY_BLOCK **out)
 {
-    return set_routine(g_process, g_process_ex, TRUE, (PVOID)routine, remove);
+  ULONG n = 0;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  for (ULONG i = 0; i < NOTIFY_SLOTS; i++) {
+    PS_NOTIFY_BLOCK *blk = slots[i];
+    if (blk && ExAcquireRundownProtection(&blk->Rundown))
+      out[n++] = blk;
+  }
+  KeReleaseSpinLock(&g_lock, irql);
+  return n;
 }
 
-NTSTATUS NTAPI PsSetCreateThreadNotifyRoutine(PCREATE_THREAD_NOTIFY_ROUTINE routine)
+static NTSTATUS set_process_notify(PVOID routine, ULONG flags, BOOLEAN remove)
 {
-    return set_routine((PVOID *)g_thread, nullptr, FALSE, (PVOID)routine, FALSE);
+  if (remove)
+    return remove_notify(g_process, routine, TRUE, flags);
+  if (!verify_callback_routine(routine, (flags & 2) != 0))
+    return STATUS_ACCESS_DENIED;
+  return add_notify(g_process, routine, flags, STATUS_INVALID_PARAMETER);
 }
 
-NTSTATUS NTAPI PsRemoveCreateThreadNotifyRoutine(PCREATE_THREAD_NOTIFY_ROUTINE routine)
+NTSTATUS NTAPI PsSetCreateProcessNotifyRoutine(
+    PCREATE_PROCESS_NOTIFY_ROUTINE routine, BOOLEAN remove)
 {
-    return set_routine((PVOID *)g_thread, nullptr, FALSE, (PVOID)routine, TRUE);
+  return set_process_notify((PVOID)routine, 0, remove);
+}
+
+NTSTATUS NTAPI PsSetCreateProcessNotifyRoutineEx(
+    PCREATE_PROCESS_NOTIFY_ROUTINE_EX routine, BOOLEAN remove)
+{
+  return set_process_notify((PVOID)routine, 2, remove);
+}
+
+NTSTATUS PspSetCreateProcessNotifyRoutineEx2(ULONG type, PVOID routine,
+                                             BOOLEAN remove)
+{
+  if (type != 0)
+    return STATUS_INVALID_PARAMETER;
+  return set_process_notify(routine, 6, remove);
+}
+
+NTSTATUS NTAPI PsSetCreateThreadNotifyRoutine(
+    PCREATE_THREAD_NOTIFY_ROUTINE routine)
+{
+  if (!routine)
+    return STATUS_INVALID_PARAMETER;
+  return add_notify(g_thread, (PVOID)routine, 0, STATUS_INSUFFICIENT_RESOURCES);
+}
+
+NTSTATUS PspSetCreateThreadNotifyRoutineEx(ULONG type, PVOID routine)
+{
+  if (type > 1)
+    return STATUS_INVALID_PARAMETER;
+  ULONG flags = type == 0 ? 1 : 2;
+  if (!verify_callback_routine(routine, TRUE))
+    return STATUS_ACCESS_DENIED;
+  return add_notify(g_thread, routine, flags, STATUS_INSUFFICIENT_RESOURCES);
+}
+
+NTSTATUS NTAPI PsRemoveCreateThreadNotifyRoutine(
+    PCREATE_THREAD_NOTIFY_ROUTINE routine)
+{
+  return remove_notify(g_thread, (PVOID)routine, FALSE, 0);
+}
+
+NTSTATUS NTAPI PsSetLoadImageNotifyRoutineEx(PLOAD_IMAGE_NOTIFY_ROUTINE routine,
+                                             ULONG_PTR flags)
+{
+  if (flags & ~(ULONG_PTR)1)
+    return STATUS_INVALID_PARAMETER_2_;
+  if (!routine)
+    return STATUS_INVALID_PARAMETER;
+  return add_notify(g_image, (PVOID)routine, (ULONG)flags,
+                    STATUS_INSUFFICIENT_RESOURCES);
 }
 
 NTSTATUS NTAPI PsSetLoadImageNotifyRoutine(PLOAD_IMAGE_NOTIFY_ROUTINE routine)
 {
-    return set_routine((PVOID *)g_image, nullptr, FALSE, (PVOID)routine, FALSE);
+  return PsSetLoadImageNotifyRoutineEx(routine, 0);
 }
 
-/* the flags only ask for notifications of every image, which is what every routine gets here. */
-NTSTATUS NTAPI PsSetLoadImageNotifyRoutineEx(PLOAD_IMAGE_NOTIFY_ROUTINE routine, ULONG_PTR flags)
+NTSTATUS NTAPI PsRemoveLoadImageNotifyRoutine(
+    PLOAD_IMAGE_NOTIFY_ROUTINE routine)
 {
-    if (flags & ~(ULONG_PTR)1)
-        return STATUS_INVALID_PARAMETER;
-    return set_routine((PVOID *)g_image, nullptr, FALSE, (PVOID)routine, FALSE);
+  return remove_notify(g_image, (PVOID)routine, FALSE, 0);
 }
 
-NTSTATUS NTAPI PsRemoveLoadImageNotifyRoutine(PLOAD_IMAGE_NOTIFY_ROUTINE routine)
+void PspSyncProcessNotify(PVOID routine, ULONG flags, BOOLEAN remove)
 {
-    return set_routine((PVOID *)g_image, nullptr, FALSE, (PVOID)routine, TRUE);
+  if (!routine)
+    return;
+  if (remove)
+    remove_notify(g_process, routine, TRUE, flags);
+  else
+    add_notify(g_process, routine, flags, STATUS_INVALID_PARAMETER);
 }
 
-/* a creation the routines see with its image and command line; an Ex routine's refusal is the result. */
-NTSTATUS PspNotifyProcessCreate(PEPROCESS process, PCUNICODE_STRING image, PCUNICODE_STRING command_line)
+void PspSyncThreadNotify(PVOID routine, ULONG flags, BOOLEAN remove)
 {
-    PS_CREATE_NOTIFY_INFO info = {};
-    info.Size = sizeof(info);
-    info.ParentProcessId = process->InheritedFromUniqueProcessId;
-    info.CreatingThreadId.UniqueProcess = PsGetCurrentProcessId();
-    info.CreatingThreadId.UniqueThread = PsGetCurrentThreadId();
-    /* like PspCallProcessNotifyRoutines, the image's file object, and the name it was opened by when there is one. */
-    info.FileObject = process->ImageSection ? process->ImageSection->File : nullptr;
-    info.Flags = image ? 1 : 0; /* FileOpenNameAvailable */
-    info.ImageFileName = image;
-    info.CommandLine = command_line;
-    info.CreationStatus = STATUS_SUCCESS;
-    for (ULONG i = 0; i < NOTIFY_SLOTS; i++) {
-        PVOID routine = __atomic_load_n(&g_process[i], __ATOMIC_ACQUIRE);
-        if (!routine)
-            continue;
-        if (g_process_ex[i])
-            ((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)routine)(process, process->UniqueProcessId, &info);
-        else
-            ((PCREATE_PROCESS_NOTIFY_ROUTINE)routine)(process->InheritedFromUniqueProcessId, process->UniqueProcessId,
-                                                     TRUE);
+  if (!routine)
+    return;
+  if (remove)
+    remove_notify(g_thread, routine, FALSE, 0);
+  else
+    add_notify(g_thread, routine, flags, STATUS_INSUFFICIENT_RESOURCES);
+}
+
+void PspSyncImageNotify(PVOID routine, ULONG flags, BOOLEAN remove)
+{
+  if (!routine)
+    return;
+  if (remove)
+    remove_notify(g_image, routine, FALSE, 0);
+  else
+    add_notify(g_image, routine, flags, STATUS_INSUFFICIENT_RESOURCES);
+}
+
+NTSTATUS PspNotifyProcessCreate(PEPROCESS process, PCUNICODE_STRING image,
+                                PCUNICODE_STRING command_line)
+{
+  PS_CREATE_NOTIFY_INFO info = {};
+  info.Size = sizeof(info);
+  info.ParentProcessId = process->InheritedFromUniqueProcessId;
+  info.CreatingThreadId.UniqueProcess = PsGetCurrentProcessId();
+  info.CreatingThreadId.UniqueThread = PsGetCurrentThreadId();
+  info.FileObject = process->ImageSection ? process->ImageSection->File
+                                          : nullptr;
+  info.Flags = image ? 1 : 0;
+  info.ImageFileName = image;
+  info.CommandLine = command_line;
+  info.CreationStatus = STATUS_SUCCESS;
+  PS_NOTIFY_BLOCK *list[NOTIFY_SLOTS];
+  ULONG count = snapshot_notify(g_process, list);
+  for (ULONG i = 0; i < count; i++) {
+    PS_NOTIFY_BLOCK *blk = list[i];
+    if (blk->Flags & 2) {
+      ((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)blk->Routine)(
+          process, process->UniqueProcessId, &info);
     }
-    return info.CreationStatus;
+    else {
+      ((PCREATE_PROCESS_NOTIFY_ROUTINE)blk->Routine)(
+          process->InheritedFromUniqueProcessId, process->UniqueProcessId,
+          TRUE);
+    }
+    ExReleaseRundownProtection(&blk->Rundown);
+  }
+  return info.CreationStatus;
 }
 
 void PspNotifyProcess(PEPROCESS process, BOOLEAN create)
 {
-    if (create) {
-        PspNotifyProcessCreate(process, nullptr, nullptr);
-        return;
+  if (create) {
+    PspNotifyProcessCreate(process, nullptr, nullptr);
+    return;
+  }
+  PS_NOTIFY_BLOCK *list[NOTIFY_SLOTS];
+  ULONG count = snapshot_notify(g_process, list);
+  for (ULONG i = 0; i < count; i++) {
+    PS_NOTIFY_BLOCK *blk = list[i];
+    if (blk->Flags & 2) {
+      ((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)blk->Routine)(
+          process, process->UniqueProcessId, nullptr);
     }
-    for (ULONG i = 0; i < NOTIFY_SLOTS; i++) {
-        PVOID routine = __atomic_load_n(&g_process[i], __ATOMIC_ACQUIRE);
-        if (!routine)
-            continue;
-        if (g_process_ex[i])
-            ((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)routine)(process, process->UniqueProcessId, nullptr);
-        else
-            ((PCREATE_PROCESS_NOTIFY_ROUTINE)routine)(process->InheritedFromUniqueProcessId, process->UniqueProcessId,
-                                                     FALSE);
+    else {
+      ((PCREATE_PROCESS_NOTIFY_ROUTINE)blk->Routine)(
+          process->InheritedFromUniqueProcessId, process->UniqueProcessId,
+          FALSE);
     }
+    ExReleaseRundownProtection(&blk->Rundown);
+  }
 }
 
 void PspNotifyThread(PETHREAD thread, BOOLEAN create)
 {
-    for (ULONG i = 0; i < NOTIFY_SLOTS; i++) {
-        PCREATE_THREAD_NOTIFY_ROUTINE routine = __atomic_load_n(&g_thread[i], __ATOMIC_ACQUIRE);
-        if (routine)
-            routine(thread->Cid.UniqueProcess, thread->Cid.UniqueThread, create);
+  PEPROCESS owner = (PEPROCESS)thread->Tcb.Process;
+  BOOLEAN is_system = owner && owner->SystemProcess;
+  PS_NOTIFY_BLOCK *list[NOTIFY_SLOTS];
+  ULONG count = snapshot_notify(g_thread, list);
+  for (ULONG i = 0; i < count; i++) {
+    PS_NOTIFY_BLOCK *blk = list[i];
+    if (!is_system || !(blk->Flags & 1)) {
+      ((PCREATE_THREAD_NOTIFY_ROUTINE)blk->Routine)(
+          thread->Cid.UniqueProcess, thread->Cid.UniqueThread, create);
     }
+    ExReleaseRundownProtection(&blk->Rundown);
+  }
 }
 
-/*
- * an image mapped into a process, or a driver loaded when process is null. like PsCallImageNotifyRoutines, the routines
- * get the info inside an IMAGE_INFO_EX with the image's file object, which drivers reach through ExtendedInfoPresent,
- * and like MiCallImageNotify the addressing mode is IMAGE_ADDRESSING_MODE_32BIT whatever the machine.
- */
-void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base, SIZE_T size, PFILE_OBJECT file)
+void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base,
+                    SIZE_T size, PFILE_OBJECT file)
 {
-    if (!name || !name->Length)
-        return;
-    IMAGE_INFO_EX info = {};
-    info.Size = sizeof(info);
-    info.ImageInfo.Properties = IMAGE_ADDRESSING_MODE_32BIT | IMAGE_INFO_EXTENDED_INFO_PRESENT |
-                                (process ? 0 : IMAGE_INFO_SYSTEM_MODE);
-    info.ImageInfo.ImageBase = base;
-    info.ImageInfo.ImageSize = size;
-    info.FileObject = file;
-    UNICODE_STRING copy = *name;
-    for (ULONG i = 0; i < NOTIFY_SLOTS; i++) {
-        PLOAD_IMAGE_NOTIFY_ROUTINE routine = __atomic_load_n(&g_image[i], __ATOMIC_ACQUIRE);
-        if (routine)
-            routine(&copy, process ? process->UniqueProcessId : nullptr, &info.ImageInfo);
+  if (!name || !name->Length)
+    return;
+  UCHAR sig_level = 0;
+  UCHAR sig_type = 0;
+  if (file) {
+    MI_CONTROL_AREA *ca = file->SectionObjectPointer
+                              ? file->SectionObjectPointer->ImageSectionObject
+                              : nullptr;
+    MI_SEGMENT *seg = ca ? (MI_SEGMENT *)ca->Segment : nullptr;
+    UCHAR cached = seg ? (UCHAR)((seg->SegmentFlags >> 24) & 0x7Fu) : 0;
+    if (cached) {
+      sig_level = cached & 0x0Fu;
+      sig_type = (cached >> 4) & 0x07u;
     }
+    else if (SeGetFileSignatureInfo(file, &sig_level, &sig_type) && seg) {
+      ULONG sig_byte = (ULONG)(sig_level & 0x0Fu) |
+                       ((ULONG)(sig_type & 0x07u) << 4);
+      seg->SegmentFlags =
+          (seg->SegmentFlags & 0x80FFFFFFu) | (sig_byte << 24);
+    }
+  }
+  IMAGE_INFO_EX info = {};
+  info.Size = sizeof(info);
+  info.ImageInfo.Properties =
+      IMAGE_ADDRESSING_MODE_32BIT | IMAGE_INFO_EXTENDED_INFO_PRESENT |
+      IMAGE_INFO_SYSTEM_MODE |
+      ((ULONG)(sig_level & 0xFu) << IMAGE_INFO_SIGNATURE_LEVEL_SHIFT) |
+      ((ULONG)(sig_type & 0x7u) << IMAGE_INFO_SIGNATURE_TYPE_SHIFT);
+  info.ImageInfo.ImageBase = base;
+  info.ImageInfo.ImageSize = size;
+  info.FileObject = file;
+  WCHAR full_buf[512];
+  UNICODE_STRING copy = *name;
+  if (file) {
+    UNICODE_STRING resolved = {};
+    if (NT_SUCCESS(ObpQueryNameString(file, &resolved, full_buf,
+                                      RTL_NUMBER_OF(full_buf))) &&
+        resolved.Length)
+      copy = resolved;
+  }
+  PS_NOTIFY_BLOCK *list[NOTIFY_SLOTS];
+  ULONG count = snapshot_notify(g_image, list);
+  for (ULONG i = 0; i < count; i++) {
+    PS_NOTIFY_BLOCK *blk = list[i];
+    ((PLOAD_IMAGE_NOTIFY_ROUTINE)blk->Routine)(
+        &copy, process ? process->UniqueProcessId : nullptr, &info.ImageInfo);
+    ExReleaseRundownProtection(&blk->Rundown);
+  }
 }
 
 BOOLEAN PspImageNotifyRegistered(void)
 {
-    for (ULONG i = 0; i < NOTIFY_SLOTS; i++)
-        if (__atomic_load_n(&g_image[i], __ATOMIC_ACQUIRE))
-            return TRUE;
-    return FALSE;
+  for (ULONG i = 0; i < NOTIFY_SLOTS; i++)
+    if (__atomic_load_n(&g_image[i], __ATOMIC_ACQUIRE))
+      return TRUE;
+  return FALSE;
 }

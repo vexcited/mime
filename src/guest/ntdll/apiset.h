@@ -418,6 +418,7 @@
     {L"ext-ms-win-kernelbase-processthread-l1-1", L"kernel32.dll", 3},
     {L"ext-ms-win-kernelbase-processthread-l1-2", L"kernel32.dll", 1},
     {L"ext-ms-win-media-avi-l1-1", L"avifil32.dll", 0},
+    {L"ext-ms-win-mininput-inputhost-l1-1", L"inputhost.dll", 1},
     {L"ext-ms-win-mm-io-l1-1", L"winmm.dll", 0},
     {L"ext-ms-win-mm-msacm-l1-1", L"msacm32.dll", 0},
     {L"ext-ms-win-mm-pehelper-l1-1", L"mf.dll", 0},

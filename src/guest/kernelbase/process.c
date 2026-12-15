@@ -255,9 +255,6 @@ DWORD WINAPI SleepEx(DWORD milliseconds, BOOL alertable)
         interval.QuadPart = -(LONGLONG)milliseconds * 10000;
     if (alertable && KbRunPendingApcs())
         return WAIT_IO_COMPLETION;
-    /* the kernel shows whether any thread waits for a processor: a yield to nobody stays in user mode. */
-    if (!milliseconds && !alertable && !USER_SHARED_DATA->MimeReadyThreads)
-        return 0;
     NTSTATUS status;
     do {
         status = NtDelayExecution((BOOLEAN)alertable, &interval);
@@ -272,8 +269,6 @@ void WINAPI Sleep(DWORD milliseconds)
 
 BOOL WINAPI SwitchToThread(void)
 {
-    if (!USER_SHARED_DATA->MimeReadyThreads)
-        return FALSE;
     return NtYieldExecution() != STATUS_NO_YIELD_PERFORMED;
 }
 
@@ -1379,15 +1374,32 @@ BOOL WINAPI GetSystemTimes(LPFILETIME idle, LPFILETIME kernel, LPFILETIME user)
 
 BOOL WINAPI QueryProcessCycleTime(HANDLE process, PULONG64 cycles)
 {
-    LARGE_INTEGER counter;
-    NtQueryPerformanceCounter(&counter, nullptr);
-    *cycles = (ULONG64)counter.QuadPart;
-    return TRUE;
+  if (!cycles) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  ULONG64 pair[2] = {};
+  NTSTATUS status = NtQueryInformationProcess(
+      process ? process : NtCurrentProcess(), 38, pair, sizeof(pair), nullptr);
+  if (!NT_SUCCESS(status))
+    return KbSetNtStatus(status);
+  *cycles = pair[0];
+  return TRUE;
 }
 
 BOOL WINAPI QueryThreadCycleTime(HANDLE thread, PULONG64 cycles)
 {
-    return QueryProcessCycleTime(nullptr, cycles);
+  if (!cycles) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  ULONG64 pair[2] = {};
+  NTSTATUS status = NtQueryInformationThread(
+      thread ? thread : NtCurrentThread(), 23, pair, sizeof(pair), nullptr);
+  if (!NT_SUCCESS(status))
+    return KbSetNtStatus(status);
+  *cycles = pair[0];
+  return TRUE;
 }
 
 /* ------------------------------------------------------------------ apcs */

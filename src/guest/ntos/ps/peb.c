@@ -62,7 +62,7 @@ static ULONG contract_name(const API_SET_RULE *rule, PWCHAR out)
 }
 
 /*
- * the contracts whose host depends on who imports them, read from the schema of windows 11 26300: kernel32 forwards
+ * the contracts whose host depends on who imports them: kernel32 forwards
  * these exports to the contract and gets kernelbase, everyone else gets kernel32. with one host for all, the
  * forwarder of kernel32 comes back to kernel32 and the loader gives up with c000007b.
  */
@@ -160,7 +160,7 @@ static NTSTATUS build_api_set(void)
 }
 
 /*
- * the heap csrss shares with its session, as a process of windows 11 26300 reads its committed head, qword by qword,
+ * the heap csrss shares with its session, as a process of windows 11 reads its committed head, qword by qword,
  * in session 0 and in session 1. a pointer is an offset from the base the heap has in csrss: every process reads the
  * addresses of the server there and moves them itself, the base server's data by the address it holds of itself.
  * the heap holds the static data of the base server at 0x790: the windows and system directories, the directories of
@@ -275,8 +275,8 @@ static NTSTATUS map_read_only(PVOID section, PEPROCESS process, SIZE_T size, ULO
 }
 
 /*
- * what the peb of a 64-bit process points at on windows 11 26300 besides its heap and its modules, read from a
- * process there: the api set map and the heap csrss shares with its session, both read-only views, the leap second
+ * what the peb of a 64-bit process points at on windows 11 besides its heap and its modules:
+ * the api set map and the heap csrss shares with its session, both read-only views, the leap second
  * page, a read-only view too, and the shim data, a private block of 0x2000 bytes. called in the address space of
  * the new process, before its first thread.
  */
@@ -380,4 +380,37 @@ NTSTATUS NTAPI RtlIsApiSetImplemented(PCSTR name)
     if (!rule || version > rule->Version || !rule->Host || !rule->Host[0])
         return STATUS_NOT_FOUND;
     return STATUS_SUCCESS;
+}
+
+PCWSTR PspResolveApiSetHost(PCSTR name, PCSTR importer)
+{
+  if (!name)
+    return nullptr;
+  SIZE_T length = strlen(name);
+  if (length >= 4 && !_strnicmp(name + length - 4, ".dll", 4))
+    length -= 4;
+  if (length < 4 || !(ascii_prefix(name, "api-") || ascii_prefix(name, "ext-")))
+    return nullptr;
+  SIZE_T cut = length;
+  while (cut > 1 && name[cut - 1] != '-')
+    cut--;
+  if (cut <= 1 || cut == length)
+    return nullptr;
+  const API_SET_RULE *rule = rule_of(name, cut - 1);
+  if (!rule || !rule->Host || !rule->Host[0])
+    return nullptr;
+  if (importer && importer[0]) {
+    LONG idx = importer_of(rule);
+    if (idx >= 0) {
+      PCWSTR imp = g_api_set_importers[idx].Importer;
+      SIZE_T k = 0;
+      while (imp[k] && importer[k] &&
+             RtlUpcaseUnicodeChar(imp[k]) ==
+               RtlUpcaseUnicodeChar((UCHAR)importer[k]))
+        k++;
+      if (!imp[k] && !importer[k])
+        return g_api_set_importers[idx].Host;
+    }
+  }
+  return rule->Host;
 }

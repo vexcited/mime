@@ -8,8 +8,7 @@
  * only recorded and reported.
  */
 #include "../ntos.h"
-
-#define STATUS_DYNAMIC_CODE_BLOCKED ((NTSTATUS)0xC0000604L)
+#include "../se/se.h"
 
 static const MIME_MITIGATION_FIELD g_fields[] = {MIME_MITIGATION_FIELDS};
 
@@ -110,7 +109,7 @@ static BOOLEAN valid_flags(ULONG policy, ULONG flags)
         [MIME_POLICY_ASLR] = 0xF,
         [MIME_POLICY_DYNAMIC_CODE] = 0xF,
         [MIME_POLICY_STRICT_HANDLE_CHECK] = 0x3,
-        [MIME_POLICY_SYSTEM_CALL_DISABLE] = 0x3,
+        [MIME_POLICY_SYSTEM_CALL_DISABLE] = 0xF,
         [MIME_POLICY_EXTENSION_POINT_DISABLE] = 0x3,
         [MIME_POLICY_CONTROL_FLOW_GUARD] = 0x7,
         [MIME_POLICY_SIGNATURE] = 0x1F,
@@ -124,22 +123,23 @@ static BOOLEAN valid_flags(ULONG policy, ULONG flags)
     return policy < MIME_POLICY_COUNT && !(flags & ~masks[policy]);
 }
 
-/*
- * NtSetInformationProcess(ProcessMitigationPolicy). only policies a program may set after start are taken, and only
- * for itself, except that a thread may change the dynamic code policy of another process that allows a downgrade.
- */
 NTSTATUS PspSetMitigationPolicy(HANDLE handle, PVOID info, ULONG length)
 {
-    if (length != 8)
-        return STATUS_INFO_LENGTH_MISMATCH;
-    ULONG request[2];
-    NTSTATUS status = KiCopyFromUser(request, info, sizeof(request));
-    if (!NT_SUCCESS(status))
-        return status;
-    ULONG policy = request[0], flags = request[1];
-    if (handle != NtCurrentProcess() && policy != MIME_POLICY_DYNAMIC_CODE)
-        return STATUS_INVALID_PARAMETER;
-    switch (policy) {
+  if (length != 8)
+    return STATUS_INFO_LENGTH_MISMATCH;
+
+  ULONG request[2];
+  NTSTATUS status = KiCopyFromUser(request, info, sizeof(request));
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ULONG policy = request[0];
+  ULONG flags = request[1];
+
+  if (handle != NtCurrentProcess() && policy != MIME_POLICY_DYNAMIC_CODE)
+    return STATUS_INVALID_PARAMETER;
+
+  switch (policy) {
     case MIME_POLICY_ASLR:
     case MIME_POLICY_DYNAMIC_CODE:
     case MIME_POLICY_STRICT_HANDLE_CHECK:
@@ -153,51 +153,138 @@ NTSTATUS PspSetMitigationPolicy(HANDLE handle, PVOID info, ULONG length)
     case MIME_POLICY_SIDE_CHANNEL_ISOLATION:
     case MIME_POLICY_USER_SHADOW_STACK:
     case MIME_POLICY_REDIRECTION_TRUST:
-        break;
+      break;
     default:
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (!valid_flags(policy, flags))
-        return STATUS_INVALID_PARAMETER;
-    /* opting out and downgrading only make sense together with the ban. */
-    if (policy == MIME_POLICY_DYNAMIC_CODE) {
-        if (!(flags & MIME_DYNAMIC_CODE_PROHIBIT) && (flags & (MIME_DYNAMIC_CODE_THREAD_OPT_OUT | MIME_DYNAMIC_CODE_REMOTE_DOWNGRADE)))
-            return STATUS_INVALID_PARAMETER;
-    }
-    PEPROCESS process;
-    status = PsReferenceProcessHandle(handle, PROCESS_SET_INFORMATION, &process);
-    if (!NT_SUCCESS(status))
-        return status;
-    ULONG current = process->MitigationPolicy[policy];
-    if (policy == MIME_POLICY_DYNAMIC_CODE && process != PsCurrentProcess()) {
-        /* another process may only have its ban lifted, and only if it allows that. */
-        if ((current & MIME_DYNAMIC_CODE_REMOTE_DOWNGRADE) && !(flags & MIME_DYNAMIC_CODE_PROHIBIT))
-            process->MitigationPolicy[policy] = current & MIME_DYNAMIC_CODE_REMOTE_DOWNGRADE;
-        else
-            status = STATUS_ACCESS_DENIED;
-    } else if (current & ~flags) {
-        /* a policy that is on cannot be turned off. */
-        status = STATUS_ACCESS_DENIED;
-    } else {
-        process->MitigationPolicy[policy] = current | flags;
-        if (policy == MIME_POLICY_CHILD_PROCESS)
-            process->ChildProcessPolicy |= MIME_CHILD_PROCESS_RESTRICTED;
-    }
-    ObDereferenceObject(process);
+      return STATUS_INVALID_PARAMETER;
+  }
+
+  if (policy == MIME_POLICY_CONTROL_FLOW_GUARD) {
+    if (flags & 0x18)
+      return STATUS_NOT_SUPPORTED;
+    if (flags & ~0x7u)
+      return STATUS_INVALID_PARAMETER;
+  }
+  else if (!valid_flags(policy, flags)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (policy == MIME_POLICY_DYNAMIC_CODE) {
+    if ((flags & MIME_DYNAMIC_CODE_PROHIBIT) && (flags & 0x8))
+      flags &= ~0x8u;
+    if (!(flags & MIME_DYNAMIC_CODE_PROHIBIT) &&
+        (flags & (MIME_DYNAMIC_CODE_THREAD_OPT_OUT |
+                  MIME_DYNAMIC_CODE_REMOTE_DOWNGRADE)))
+      return STATUS_INVALID_PARAMETER;
+  }
+  else if (policy == MIME_POLICY_STRICT_HANDLE_CHECK) {
+    BOOLEAN raise = (flags & MIME_STRICT_HANDLE_RAISE) != 0;
+    BOOLEAN perm = (flags & MIME_STRICT_HANDLE_PERMANENT) != 0;
+    if (raise != perm)
+      return STATUS_INVALID_PARAMETER;
+  }
+  else if (policy == MIME_POLICY_SYSTEM_CALL_DISABLE) {
+    if ((flags & 0x1) && (flags & 0x2))
+      flags &= ~0x2u;
+    if ((flags & 0x4) && (flags & 0x8))
+      flags &= ~0x8u;
+  }
+  else if (policy == MIME_POLICY_USER_SHADOW_STACK) {
+    if (flags & 0x10)
+      flags |= 0x1;
+    if (flags & 0x200)
+      flags |= 0x4;
+    if (flags & 0x40)
+      flags |= 0x20;
+  }
+
+  PEPROCESS process;
+  status = PsReferenceProcessHandle(handle, PROCESS_SET_INFORMATION, &process);
+  if (!NT_SUCCESS(status))
     return status;
+
+  ULONG current = process->MitigationPolicy[policy];
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+
+  if (policy == MIME_POLICY_DYNAMIC_CODE && process != PsCurrentProcess()) {
+    if (current & MIME_DYNAMIC_CODE_PROHIBIT) {
+      PTOKEN target_tok = SepReferencePrimaryToken(process);
+      struct {
+        PVOID ClientToken;
+        ULONG ImpersonationLevel;
+        PVOID PrimaryToken;
+        PVOID ProcessAuditId;
+      } subject = {nullptr, 0, target_tok, nullptr};
+      BOOLEAN target_sandboxed =
+          target_tok ? RtlIsSandboxedToken(&subject, UserMode) : FALSE;
+      if (target_tok)
+        ObDereferenceObject(target_tok);
+
+      BOOLEAN caller_sandboxed = RtlIsSandboxedToken(nullptr, mode);
+      BOOLEAN allow_remote =
+          !caller_sandboxed && target_sandboxed &&
+          (current & MIME_DYNAMIC_CODE_REMOTE_DOWNGRADE) != 0;
+
+      if (!allow_remote && !SepSinglePrivilegeCheck(SE_DEBUG_PRIVILEGE, mode))
+        status = STATUS_ACCESS_DENIED;
+      else
+        process->MitigationPolicy[policy] = flags;
+    }
+    else {
+      if (!(flags & 0x8) && !(flags & MIME_DYNAMIC_CODE_PROHIBIT) &&
+          (current & 0x8))
+        status = STATUS_ACCESS_DENIED;
+      else
+        process->MitigationPolicy[policy] = flags;
+    }
+  }
+  else if (policy == MIME_POLICY_STRICT_HANDLE_CHECK) {
+    if ((current & MIME_STRICT_HANDLE_PERMANENT) &&
+        !(flags & MIME_STRICT_HANDLE_RAISE)) {
+      status = STATUS_ACCESS_DENIED;
+    }
+    else {
+      process->MitigationPolicy[policy] = flags;
+      process->HandleTable.RaiseOnInvalidClose =
+          (flags & MIME_STRICT_HANDLE_RAISE) != 0;
+    }
+  }
+  else if (policy == MIME_POLICY_CONTROL_FLOW_GUARD) {
+    if (!(current & MIME_CFG_ENABLE) || !(flags & MIME_CFG_STRICT))
+      status = STATUS_ACCESS_DENIED;
+    else
+      process->MitigationPolicy[policy] = current | MIME_CFG_STRICT;
+  }
+  else if (policy == MIME_POLICY_USER_SHADOW_STACK) {
+    if (((flags & 0x1) != (current & 0x1)) || (current & ~flags))
+      status = STATUS_ACCESS_DENIED;
+    else
+      process->MitigationPolicy[policy] = current | flags;
+  }
+  else if (current & ~flags) {
+    status = STATUS_ACCESS_DENIED;
+  }
+  else {
+    process->MitigationPolicy[policy] = current | flags;
+    if (policy == MIME_POLICY_CHILD_PROCESS)
+      process->ChildProcessPolicy |= MIME_CHILD_PROCESS_RESTRICTED;
+  }
+
+  ObDereferenceObject(process);
+  return status;
 }
 
-/* NtQueryInformationProcess: the class comes in, its flag word goes out. */
-NTSTATUS PspQueryMitigationPolicy(PEPROCESS process, PVOID info, ULONG length, PULONG returned)
+NTSTATUS PspQueryMitigationPolicy(PEPROCESS process, PVOID info, ULONG length)
 {
-    if (length != 8)
-        return STATUS_INFO_LENGTH_MISMATCH;
-    ULONG request[2];
-    NTSTATUS status = KiCopyFromUser(request, info, sizeof(request));
-    if (!NT_SUCCESS(status))
-        return status;
-    ULONG policy = request[0];
-    switch (policy) {
+  if (length != 8)
+    return STATUS_INFO_LENGTH_MISMATCH;
+
+  ULONG request[2];
+  NTSTATUS status = KiCopyFromUser(request, info, sizeof(request));
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ULONG policy = request[0];
+  switch (policy) {
     case MIME_POLICY_ASLR:
     case MIME_POLICY_DYNAMIC_CODE:
     case MIME_POLICY_STRICT_HANDLE_CHECK:
@@ -213,39 +300,49 @@ NTSTATUS PspQueryMitigationPolicy(PEPROCESS process, PVOID info, ULONG length, P
     case MIME_POLICY_SIDE_CHANNEL_ISOLATION:
     case MIME_POLICY_USER_SHADOW_STACK:
     case MIME_POLICY_REDIRECTION_TRUST:
+#if defined(__aarch64__)
     case MIME_POLICY_USER_POINTER_AUTH:
-        break;
-    default: /* measured on windows 11 26300 with a policy that does not exist. */
-        return STATUS_NOT_SUPPORTED;
-    }
-    request[1] = process->MitigationPolicy[policy];
-    status = KiCopyToUser(info, request, sizeof(request));
-    if (NT_SUCCESS(status) && returned) {
-        ULONG size = sizeof(request);
-        status = KiCopyToUser(returned, &size, sizeof(size));
-    }
-    return status;
+#endif
+      break;
+    default:
+      return STATUS_NOT_SUPPORTED;
+  }
+
+  ULONG value = process->MitigationPolicy[policy];
+  if (policy == MIME_POLICY_STRICT_HANDLE_CHECK) {
+    if (process->HandleTable.RaiseOnInvalidClose)
+      value |= MIME_STRICT_HANDLE_RAISE;
+    else
+      value &= ~MIME_STRICT_HANDLE_RAISE;
+  }
+
+  request[1] = value;
+  return KiCopyToUser(info, request, sizeof(request));
 }
 
-/* NtSetInformationThread(ThreadDynamicCodePolicyInfo). */
-NTSTATUS PspSetThreadDynamicCodePolicy(PETHREAD thread, PVOID info, ULONG length)
+NTSTATUS PspSetThreadDynamicCodePolicy(HANDLE handle, PVOID info, ULONG length)
 {
-    ULONG value;
-    if (length != sizeof(ULONG))
-        return STATUS_INFO_LENGTH_MISMATCH;
-    NTSTATUS status = KiCopyFromUser(&value, info, sizeof(value));
-    if (!NT_SUCCESS(status))
-        return status;
-    PEPROCESS process = (PEPROCESS)thread->Tcb.Process;
-    if (value > MIME_THREAD_DYNAMIC_CODE_ALLOW)
-        return STATUS_INVALID_PARAMETER;
-    /* a thread may only opt itself out, and only of a ban that allows it. */
-    if (thread != PsCurrentThread())
-        return STATUS_INVALID_PARAMETER;
-    if (value && !(process->MitigationPolicy[MIME_POLICY_DYNAMIC_CODE] & MIME_DYNAMIC_CODE_THREAD_OPT_OUT))
-        return STATUS_ACCESS_DENIED;
-    thread->DynamicCodeAllowed = value != 0;
-    return STATUS_SUCCESS;
+  if (handle != NtCurrentThread())
+    return STATUS_INVALID_PARAMETER;
+  if (length != sizeof(ULONG))
+    return STATUS_INFO_LENGTH_MISMATCH;
+
+  ULONG value;
+  NTSTATUS status = KiCopyFromUser(&value, info, sizeof(value));
+  if (!NT_SUCCESS(status))
+    return status;
+
+  PETHREAD thread = PsCurrentThread();
+  PEPROCESS process = (PEPROCESS)thread->Tcb.Process;
+
+  if (value > MIME_THREAD_DYNAMIC_CODE_ALLOW)
+    return STATUS_INVALID_PARAMETER;
+  if (value && !(process->MitigationPolicy[MIME_POLICY_DYNAMIC_CODE] &
+                 MIME_DYNAMIC_CODE_THREAD_OPT_OUT))
+    return STATUS_ACCESS_DENIED;
+
+  thread->DynamicCodeAllowed = value != 0;
+  return STATUS_SUCCESS;
 }
 
 /* TRUE when the calling thread may not make memory of target executable that was not code. */

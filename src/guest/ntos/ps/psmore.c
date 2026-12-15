@@ -2,7 +2,6 @@
 #include <mime/ntse.h>
 
 /* thread creation, notifications and process queries of the process manager that drivers call. */
-#define STATUS_ACCESS_DENIED_ ((NTSTATUS)0xC0000022L)
 #define IMAGE_FILE_MACHINE_I386_ 0x014C
 #define IMAGE_FILE_MACHINE_ARMNT_ 0x01C4
 
@@ -47,14 +46,11 @@ void NTAPI PsSetProcessWindowStation(PEPROCESS process, HANDLE station)
     process->Win32WindowStation = station;
 }
 
-/* the non-system kind is told of threads of user processes only, which mime's notification makes no difference of. */
+NTSTATUS PspSetCreateThreadNotifyRoutineEx(ULONG type, PVOID routine);
+
 NTSTATUS NTAPI PsSetCreateThreadNotifyRoutineEx(ULONG type, PVOID routine)
 {
-    if (type > 1)
-        return STATUS_INVALID_PARAMETER;
-    if (!MmIsAddressValid(routine))
-        return STATUS_ACCESS_DENIED_;
-    return PsSetCreateThreadNotifyRoutine((PCREATE_THREAD_NOTIFY_ROUTINE)routine);
+  return PspSetCreateThreadNotifyRoutineEx(type, routine);
 }
 
 typedef struct {

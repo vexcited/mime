@@ -2,20 +2,159 @@
 #include "../ntos.h"
 #include "../se/se.h"
 #include "classref.h"
+#include <mime/ntrtlsec.h>
 
 KI_ALMOSTRO POBJECT_TYPE PsProcessTypeObject;
 KI_ALMOSTRO POBJECT_TYPE PsThreadTypeObject;
 KI_ALMOSTRO PEPROCESS PsInitialSystemProcess;
 PEPROCESS PsIdleProcess;
 LIST_ENTRY PsActiveProcessHead;
+static PLIST_ENTRY g_active_process_head = &PsActiveProcessHead;
+
+PLIST_ENTRY PsActiveProcessList(void)
+{
+  return g_active_process_head;
+}
+
+void PsAdoptActiveProcessHead(PLIST_ENTRY head)
+{
+  if (!head)
+    return;
+  ULONG64 s = KiAcquireDispatcherLock();
+  if (g_active_process_head != head) {
+    PLIST_ENTRY old = g_active_process_head;
+    if (IsListEmpty(old)) {
+      InitializeListHead(head);
+    }
+    else {
+      head->Flink = old->Flink;
+      head->Blink = old->Blink;
+      head->Flink->Blink = head;
+      head->Blink->Flink = head;
+      InitializeListHead(old);
+    }
+    g_active_process_head = head;
+  }
+  KiReleaseDispatcherLock(s);
+}
+
+typedef struct _PSP_WIN_CID_ENTRY {
+  ULONG64 LowValue;
+  ULONG64 HighValue;
+} PSP_WIN_CID_ENTRY;
+
+typedef struct _PSP_WIN_HANDLE_TABLE {
+  ULONG NextHandleNeedingPool;
+  LONG ExtraInfoPages;
+  ULONG64 TableCode;
+  PEPROCESS QuotaProcess;
+  LIST_ENTRY HandleTableList;
+  ULONG UniqueProcessId;
+  ULONG Flags;
+  ULONG64 HandleContentionEvent;
+  ULONG64 HandleTableLock;
+} PSP_WIN_HANDLE_TABLE;
 
 static PVOID *g_cid_table;
 static ULONG g_cid_capacity;
+static PSP_WIN_HANDLE_TABLE *g_win_cid_table;
+static ULONG64 *g_win_cid_l1;
+static PSP_WIN_CID_ENTRY *g_win_cid_l0;
 /* a real lock: a thread is looked up by its id without the kernel lock, see KiFastSystemService. */
 static volatile LONG g_cid_lock;
 static USHORT g_next_asid = 1;
 static ULONG64 g_system_root;
 
+/* Reserve the ID without assigning it to a kernel object. */
+static UCHAR g_reserved_id;
+
+static inline void win_cid_set(ULONG i, PVOID object)
+{
+  if (!g_win_cid_l0 || i >= g_cid_capacity)
+    return;
+  PSP_WIN_CID_ENTRY *e = &g_win_cid_l0[i];
+  if (object && object != &g_reserved_id) {
+    e->LowValue = (((ULONG64)(ULONG_PTR)object & ~0xFull) << 16) |
+                  (0x1FFull << 1) | 1ull;
+    e->HighValue = 0;
+  }
+  else {
+    e->LowValue = 0;
+    e->HighValue = 0;
+  }
+}
+
+PVOID PsWinCidTable(void)
+{
+  return g_win_cid_table;
+}
+
+typedef struct _PSP_ENUM_ENTRY {
+  ULONG64 LowValue;
+  ULONG64 HighValue;
+} PSP_ENUM_ENTRY;
+
+typedef BOOLEAN(NTAPI *PSP_ENUM_ROUTINE)(PVOID table, PSP_ENUM_ENTRY *entry,
+                                         HANDLE handle, PVOID context);
+
+BOOLEAN PsEnumWinCidTable(PVOID routine_ptr, PVOID context, PHANDLE found)
+{
+  if (!g_win_cid_table || !routine_ptr)
+    return FALSE;
+  PSP_ENUM_ROUTINE routine = (PSP_ENUM_ROUTINE)routine_ptr;
+  for (ULONG i = 1; i < g_cid_capacity; i++) {
+    PVOID object = nullptr;
+    ULONG64 state = KiAcquireRawLock(&g_cid_lock);
+    PVOID candidate = g_cid_table ? g_cid_table[i] : nullptr;
+    if (candidate && candidate != &g_reserved_id) {
+      OBJECT_HEADER *h = OBJECT_TO_HEADER(candidate);
+      LONG_PTR count = __atomic_load_n(&h->PointerCount, __ATOMIC_RELAXED);
+      while (count > 0 &&
+             !__atomic_compare_exchange_n(&h->PointerCount, &count, count + 1,
+                                          FALSE, __ATOMIC_ACQ_REL,
+                                          __ATOMIC_RELAXED))
+        ;
+      if (count > 0)
+        object = candidate;
+    }
+    KiReleaseRawLock(&g_cid_lock, state);
+    if (object) {
+      POBJECT_TYPE t = OBJECT_TO_HEADER(object)->Type;
+      BOOLEAN alive = TRUE;
+      if (t == PsThreadTypeObject) {
+        PETHREAD th = (PETHREAD)object;
+        if (th->Tcb.State == Terminated || th->Tcb.Terminating ||
+            !th->Tcb.StackAllocation)
+          alive = FALSE;
+      }
+      else if (t == PsProcessTypeObject) {
+        PEPROCESS pr = (PEPROCESS)object;
+        if (pr->Exited || pr->Terminating)
+          alive = FALSE;
+      }
+      if (!alive) {
+        ObDereferenceObject(object);
+        continue;
+      }
+    }
+    else {
+      continue;
+    }
+    PSP_ENUM_ENTRY entry;
+    entry.LowValue = (((ULONG64)(ULONG_PTR)object & ~0xFull) << 16) |
+                     (0x1FFull << 1) | 1ull;
+    entry.HighValue = 0;
+    HANDLE cid = (HANDLE)(ULONG_PTR)(i * 4u);
+    BOOLEAN stop = routine(g_win_cid_table, &entry, cid, context);
+    ObDereferenceObject(object);
+    if (stop) {
+      if (found)
+        *found = cid;
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
 
 NTSTATUS PspAllocateId(PVOID object, PHANDLE id)
 {
@@ -23,6 +162,7 @@ NTSTATUS PspAllocateId(PVOID object, PHANDLE id)
     for (ULONG i = 2; i < g_cid_capacity; i++) {
         if (!g_cid_table[i]) {
             g_cid_table[i] = object;
+            win_cid_set(i, object);
             KiReleaseRawLock(&g_cid_lock, state);
             *id = (HANDLE)(ULONG_PTR)(i * 4);
             return STATUS_SUCCESS;
@@ -31,9 +171,6 @@ NTSTATUS PspAllocateId(PVOID object, PHANDLE id)
     KiReleaseRawLock(&g_cid_lock, state);
     return STATUS_INSUFFICIENT_RESOURCES;
 }
-
-/* an id a process of the measured windows holds, which no object of mime takes. */
-static UCHAR g_reserved_id;
 
 void PspReserveId(HANDLE id)
 {
@@ -44,12 +181,22 @@ void PspReserveId(HANDLE id)
     KiReleaseRawLock(&g_cid_lock, state);
 }
 
+void PspClearWinCid(HANDLE id)
+{
+  ULONG i = (ULONG)((ULONG_PTR)id / 4);
+  ULONG64 state = KiAcquireRawLock(&g_cid_lock);
+  win_cid_set(i, nullptr);
+  KiReleaseRawLock(&g_cid_lock, state);
+}
+
 void PspFreeId(HANDLE id)
 {
     ULONG i = (ULONG)((ULONG_PTR)id / 4);
     ULONG64 state = KiAcquireRawLock(&g_cid_lock);
-    if (i < g_cid_capacity)
+    if (i < g_cid_capacity) {
         g_cid_table[i] = nullptr;
+        win_cid_set(i, nullptr);
+    }
     KiReleaseRawLock(&g_cid_lock, state);
 }
 
@@ -179,16 +326,22 @@ static const SCHAR g_class_base[] = {8, 4, 8, 13, 24, 6, 10};
 static void process_delete(PVOID object)
 {
     PEPROCESS process = object;
+    if (process->UniqueProcessId) {
+        PspFreeId(process->UniqueProcessId);
+        process->UniqueProcessId = nullptr;
+    }
     MimeSessionUserProgramGone(process);
     DbgkProcessDelete(process);
     MmFreeAddressSpaceRoot(&process->AddressSpace);
+    if (process->SeAuditProcessCreationInfo) {
+        ExFreePool(process->SeAuditProcessCreationInfo);
+        process->SeAuditProcessCreationInfo = nullptr;
+    }
     if (process->MmLockedRanges)
         ExFreePool(process->MmLockedRanges);
     PSECTION image = __atomic_exchange_n(&process->ImageSection, nullptr, __ATOMIC_ACQ_REL);
     if (image)
         ObDereferenceObject(image);
-    if (process->UniqueProcessId)
-        PspFreeId(process->UniqueProcessId);
     SepFreeProcessToken(process);
     ULONG64 s = KiAcquireDispatcherLock();
     if (process->ActiveProcessLinks.Flink)
@@ -204,7 +357,7 @@ NTSTATUS PspCreateProcessObject(PEPROCESS parent, PEPROCESS *out)
         return status;
     memset(process, 0, sizeof(*process));
     process->Pcb.Header.Type = ProcessObject;
-    process->Pcb.Header.Size = sizeof(KPROCESS) / 8;
+    process->Pcb.Header.Size = 0x1c8 / 4;
     InitializeListHead(&process->Pcb.Header.WaitListHead);
     InitializeListHead(&process->Pcb.ThreadListHead);
     InitializeListHead(&process->ThreadListHead);
@@ -214,12 +367,15 @@ NTSTATUS PspCreateProcessObject(PEPROCESS parent, PEPROCESS *out)
     KeInitializeEvent(&process->ExitEvent, NotificationEvent, FALSE);
 
     status = ObInitializeHandleTable(&process->HandleTable);
+    process->HandleTable.QuotaProcess = process;
     process->ObjectTable = &process->HandleTable;
     if (NT_SUCCESS(status)) {
         process->AddressSpace.Asid = g_next_asid++;
         if (g_next_asid == 0)
             g_next_asid = 1;
         status = MmCreateAddressSpace(&process->AddressSpace);
+        if (NT_SUCCESS(status))
+            process->AddressSpace.CreationLock = &process->AddressCreationLock;
     }
     if (NT_SUCCESS(status))
         status = PspAllocateId(process, &process->UniqueProcessId);
@@ -227,6 +383,8 @@ NTSTATUS PspCreateProcessObject(PEPROCESS parent, PEPROCESS *out)
         ObDereferenceObject(process);
         return status;
     }
+    process->HandleTable.UniqueProcessId =
+      (ULONG)(ULONG_PTR)process->UniqueProcessId;
     /* a child inherits its parent's affinity, and its priority class when that is idle or below normal. */
     if (parent) {
         process->Pcb.Affinity = parent->Pcb.Affinity;
@@ -244,7 +402,7 @@ NTSTATUS PspCreateProcessObject(PEPROCESS parent, PEPROCESS *out)
     process->SequenceNumber = (ULONG64)__atomic_add_fetch(&made, 1, __ATOMIC_RELAXED);
     process->CreateTime = KiQueryTickSystemTime();
     ULONG64 s = KiAcquireDispatcherLock();
-    InsertTailList(&PsActiveProcessHead, &process->ActiveProcessLinks);
+    InsertTailList(PsActiveProcessList(), &process->ActiveProcessLinks);
     KiReleaseDispatcherLock(s);
     *out = process;
     return STATUS_SUCCESS;
@@ -253,8 +411,12 @@ NTSTATUS PspCreateProcessObject(PEPROCESS parent, PEPROCESS *out)
 /* runs on the last exiting thread of the process. */
 void PspProcessExit(PEPROCESS process)
 {
-    KiLogPrintf("process %u (%s) exited with status %08x", (ULONG)(ULONG_PTR)process->UniqueProcessId,
-                process->ImageFileName, process->ExitStatus);
+    if (!NT_SUCCESS(process->ExitStatus))
+      KiLogPrintf("process %u %s exited with status %08x",
+                  (ULONG)(ULONG_PTR)process->UniqueProcessId,
+                  process->ImageFileName, process->ExitStatus);
+    if (process->UniqueProcessId)
+        PspClearWinCid(process->UniqueProcessId);
     process->ExitStatusReady = TRUE;
     PspJobProcessExit(process);
     ExReleaseTimerResolution(process);
@@ -383,7 +545,8 @@ ULONG PsGetDeviceImagePath(PEPROCESS process, PWCHAR out, ULONG capacity)
     }
     if (prefix + n > capacity)
         n = capacity - prefix;
-    memcpy((PUCHAR)out + prefix, path, n);
+    if (n && path)
+        memcpy((PUCHAR)out + prefix, path, n);
     return prefix + n;
 }
 
@@ -421,19 +584,34 @@ NTSTATUS NTAPI PsReferenceProcessFilePointer(PEPROCESS process, PFILE_OBJECT *fi
  */
 static ACCESS_MASK query_rights(PROCESSINFOCLASS klass)
 {
-    switch ((ULONG)klass) {
-    case 7: case 14: case 19: case 23: case 30: case 31: case 32: case 44: case 49: case 54: case 55: case 59:
-    case 72: case 73: case 87: case 96:
-        return PROCESS_QUERY_INFORMATION;
-    case 10: case 34:
-        return PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
-    case 28: case 58:
-        return PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE;
+  switch ((ULONG)klass) {
+    case 7:
+    case 14:
+    case 19:
+    case 23:
+    case 30:
+    case 31:
+    case 32:
+    case 34:
+    case 44:
+    case 49:
+    case 51:
+    case 54:
+    case 55:
+    case 59:
+    case 72:
+    case 73:
+      return PROCESS_QUERY_INFORMATION;
+    case 10:
+      return PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+    case 28:
+    case 58:
+      return PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE;
     case 84:
-        return PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_OPERATION;
+      return PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_OPERATION;
     default:
-        return PROCESS_QUERY_LIMITED_INFORMATION;
-    }
+      return PROCESS_QUERY_LIMITED_INFORMATION;
+  }
 }
 
 /* full query or set rights imply the limited ones. */
@@ -475,7 +653,7 @@ static NTSTATUS query_handle_table(PEPROCESS process, PVOID info, ULONG length, 
         if (table->Entries[i].Object)
             values[count++] = (i + 1) * 4;
     ObUnlockHandleTable(table, state);
-    /* measured on windows 11 26300: the handles that fit are given, and a room for none is refused. */
+    /* the handles that fit are given, and a room for none is refused. */
     *size = count * sizeof(ULONG) < (length & ~3u) ? count * sizeof(ULONG) : (length & ~3u);
     NTSTATUS status = length < sizeof(ULONG) ? STATUS_INFO_LENGTH_MISMATCH : KiCopyToUser(info, values, *size);
     ExFreePool(values);
@@ -547,7 +725,7 @@ static NTSTATUS read_parameters(PEPROCESS process, ULONG offset, PVOID out, ULON
 {
     if (!process->Peb)
         return STATUS_PROCESS_IS_TERMINATING;
-    PKPROCESS saved;
+    KAPC_STATE saved;
     KeStackAttachProcess(&process->Pcb, &saved);
     ULONG_PTR parameters = 0;
     NTSTATUS status = KiCopyFromUser(&parameters, (PUCHAR)process->Peb + 0x20, sizeof(parameters));
@@ -567,7 +745,7 @@ static NTSTATUS read_parameter_string(PEPROCESS process, ULONG offset, PWCHAR ou
     *bytes = s.Length;
     if (s.Length > capacity)
         return STATUS_BUFFER_OVERFLOW;
-    PKPROCESS saved;
+    KAPC_STATE saved;
     KeStackAttachProcess(&process->Pcb, &saved);
     status = s.Length ? KiCopyFromUser(out, s.Buffer, s.Length) : STATUS_SUCCESS;
     KeUnstackDetachProcess(&saved);
@@ -595,7 +773,7 @@ NTSTATUS NTAPI PsQueryProcessCommandLine(PEPROCESS process, PUNICODE_STRING out,
     PWCHAR text = ExAllocatePool2(POOL_FLAG_NON_PAGED, s.MaximumLength, KI_TAG('P', 's', 'P', 'a'));
     if (!text)
         return STATUS_INSUFFICIENT_RESOURCES;
-    PKPROCESS saved;
+    KAPC_STATE saved;
     KeStackAttachProcess(&process->Pcb, &saved);
     status = KiCopyFromUser(text, s.Buffer, s.MaximumLength);
     KeUnstackDetachProcess(&saved);
@@ -688,17 +866,33 @@ static BOOLEAN query_more(PEPROCESS process, ULONG klass, PVOID info, ULONG leng
         status = KiCopyToUser(info, u, size);
         break;
     }
-    case 92:   /* measured on windows 11 26300: a count that grows with every process made. */
-    case 94: { /* the security domain, one for each process. */
-        if (length != sizeof(ULONG64)) {
-            status = STATUS_INFO_LENGTH_MISMATCH;
-            break;
-        }
-        ULONG64 domain = (ULONG)klass == 92 ? process->SequenceNumber
-                                            : 0x100000000ull | (ULONG64)(ULONG_PTR)process->UniqueProcessId;
-        size = sizeof(domain);
-        status = KiCopyToUser(info, &domain, size);
+    case 92: {
+      if (length != sizeof(ULONG64)) {
+        status = STATUS_INFO_LENGTH_MISMATCH;
         break;
+      }
+      ULONG64 seq = process->SequenceNumber;
+      size = sizeof(seq);
+      status = KiCopyToUser(info, &seq, size);
+      break;
+    }
+    case 94: {
+      if (length != sizeof(ULONG64)) {
+        status = STATUS_INFO_LENGTH_MISMATCH;
+        break;
+      }
+      if (!process->Token) {
+        status = STATUS_NO_TOKEN;
+        break;
+      }
+      ULONG64 domain =
+          process->SecurityDomain
+              ? process->SecurityDomain
+              : (0x100000000ull |
+                 (ULONG64)(ULONG_PTR)process->UniqueProcessId);
+      size = sizeof(domain);
+      status = KiCopyToUser(info, &domain, size);
+      break;
     }
     }
     if (text)
@@ -709,7 +903,51 @@ static BOOLEAN query_more(PEPROCESS process, ULONG klass, PVOID info, ULONG leng
     return TRUE;
 }
 
-static NTSTATUS query_process(HANDLE handle, PROCESSINFOCLASS klass, PVOID info, ULONG length, PULONG returned);
+static UCHAR get_execute_options(PEPROCESS process)
+{
+  if (!PspIsWow64Process(process) ||
+      process->Machine != IMAGE_FILE_MACHINE_I386)
+    return 0xD;
+  if (process->ExecuteOptionsSet)
+    return process->ExecuteOptions;
+  USHORT dc = process->ImageSection
+                  ? process->ImageSection->Image.DllCharacteristics
+                  : 0;
+  return (dc & IMAGE_DLLCHARACTERISTICS_NX_COMPAT) ? 0x39 : 0x32;
+}
+
+static NTSTATUS set_execute_options(PEPROCESS process, ULONG opts)
+{
+  if ((opts & ~0x7Fu) || !PspIsWow64Process(process) ||
+      process->Machine != IMAGE_FILE_MACHINE_I386)
+    return STATUS_INVALID_PARAMETER;
+  UCHAR cur = get_execute_options(process);
+  if (cur & 0x08)
+    return STATUS_ACCESS_DENIED;
+  UCHAR next = cur & 0xFE;
+  if (opts & 0x01)
+    next = (next & 0xFC) | 0x01;
+  if (opts & 0x04)
+    next |= 0x04;
+  if (opts & 0x02)
+    next |= 0x02;
+  if (opts & 0x10)
+    next |= 0x10;
+  if (opts & 0x20)
+    next |= 0x20;
+  if (opts & 0x40)
+    next |= 0x40;
+  if (opts & 0x08)
+    next |= 0x08;
+  if (next & 0x02)
+    next |= 0x30;
+  process->ExecuteOptions = next;
+  process->ExecuteOptionsSet = TRUE;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS query_process(HANDLE handle, PROCESSINFOCLASS klass, PVOID info,
+                              ULONG length, PULONG returned);
 
 /*
  * the buffer and the returned length are probed first, then the length is held against what windows takes for the
@@ -746,14 +984,15 @@ NTSTATUS NTAPI NtQueryInformationProcess(HANDLE handle, PROCESSINFOCLASS klass, 
     if (!NT_SUCCESS(status))
         return status;
     PS_CLASS_ANSWER reference;
-    /* the shutdown parameters are asked with eight bytes by kernel32; windows has a class of four bytes at that number. */
-    BOOLEAN known = KeGetPreviousMode() == UserMode && (ULONG)klass != MX_PROCESS_PRIORITY_CLASS_EX &&
-                    !((ULONG)klass == MX_PROCESS_SHUTDOWN_PARAMETERS && length == 2 * sizeof(ULONG)) &&
-                    (ULONG)klass != ProcessHandleTable && /* as many handles as the room holds: no length of its own */
-                    /* the reference was taken in steps of eight: it missed the 36 bytes windows takes, and its 48 bytes
-                       had flags of zero. query_process checks both lengths and the flags as windows does. */
-                    (ULONG)klass != ProcessDeviceMap &&
-                    PspClassAnswer(PspProcessClassRuns, RTL_NUMBER_OF(PspProcessClassRuns), (ULONG)klass, length, &reference);
+    BOOLEAN known =
+        (ULONG)klass != MX_PROCESS_PRIORITY_CLASS_EX &&
+        !((ULONG)klass == MX_PROCESS_SHUTDOWN_PARAMETERS &&
+          length == 2 * sizeof(ULONG)) &&
+        (ULONG)klass != 51 &&
+        (ULONG)klass != ProcessHandleTable &&
+        (ULONG)klass != ProcessDeviceMap &&
+        PspClassAnswer(PspProcessClassRuns, RTL_NUMBER_OF(PspProcessClassRuns),
+                       (ULONG)klass, length, &reference);
     if (!known)
         return query_process(handle, klass, info, length, returned);
     if (reference.Decided) {
@@ -790,8 +1029,40 @@ static NTSTATUS query_process(HANDLE handle, PROCESSINFOCLASS klass, PVOID info,
             if (flags & ~1u)
                 return STATUS_INVALID_PARAMETER;
         }
-    } else if ((ULONG)klass == ProcessImageInformation && length != sizeof(SECTION_IMAGE_INFORMATION)) {
-        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    else if ((ULONG)klass == ProcessImageInformation &&
+             length != sizeof(SECTION_IMAGE_INFORMATION)) {
+      return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    else if ((ULONG)klass == 51 && length < 16) {
+      ULONG min_size = 16;
+      if (returned)
+        KiCopyToUser(returned, &min_size, sizeof(min_size));
+      return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    else if ((ULONG)klass == 89) {
+        if (length != sizeof(HANDLE))
+          return STATUS_INFO_LENGTH_MISMATCH;
+        if (handle != NtCurrentProcess())
+          return STATUS_ACCESS_DENIED;
+        PEPROCESS self = PsCurrentProcess();
+        if (!self->ImageSection)
+          return STATUS_INVALID_PARAMETER;
+        HANDLE sec_handle = nullptr;
+        status = ObOpenObjectByPointer(
+            self->ImageSection, 0, nullptr, SECTION_QUERY | SECTION_MAP_READ,
+            MmSectionType, KeGetPreviousMode(), &sec_handle);
+        if (!NT_SUCCESS(status))
+          return status;
+        status = KiCopyToUser(info, &sec_handle, sizeof(sec_handle));
+        if (!NT_SUCCESS(status)) {
+          ObCloseHandle(sec_handle, KeGetPreviousMode());
+          return status;
+        }
+        ULONG sz = sizeof(sec_handle);
+        if (returned)
+          KiCopyToUser(returned, &sz, sizeof(sz));
+        return STATUS_SUCCESS;
     }
     PEPROCESS process;
     status = PsReferenceProcessHandle(handle, query_rights(klass), &process);
@@ -811,15 +1082,47 @@ static NTSTATUS query_process(HANDLE handle, PROCESSINFOCLASS klass, PVOID info,
     ULONG size = 0;
     memset(&out, 0, sizeof(out));
     switch ((ULONG)klass) {
-    case ProcessBasicInformation:
-        out.basic.ExitStatus = process->ExitStatusReady ? process->ExitStatus : STATUS_PENDING;
+    case ProcessBasicInformation: {
+      if (length == 64) {
+        struct {
+          SIZE_T Size;
+          PROCESS_BASIC_INFORMATION BasicInfo;
+          ULONG Flags;
+          ULONG Pad;
+        } ext = {};
+        ext.Size = sizeof(ext);
+        ext.BasicInfo.ExitStatus =
+            process->ExitStatusReady ? process->ExitStatus : STATUS_PENDING;
+        ext.BasicInfo.PebBaseAddress = process->Peb;
+        ext.BasicInfo.AffinityMask = KiProcessAffinity(&process->Pcb);
+        ext.BasicInfo.BasePriority = process->Pcb.BasePriority;
+        ext.BasicInfo.UniqueProcessId = (ULONG_PTR)process->UniqueProcessId;
+        ext.BasicInfo.InheritedFromUniqueProcessId =
+            (ULONG_PTR)process->InheritedFromUniqueProcessId;
+        if (process->Protection & 0x7)
+          ext.Flags |= 0x001;
+        if (PspIsWow64Process(process))
+          ext.Flags |= 0x002;
+        if (process->Terminating || process->Exited)
+          ext.Flags |= 0x004;
+        if (process->SecureState & 1)
+          ext.Flags |= 0x080;
+        memcpy(out.bytes, &ext, sizeof(ext));
+        size = sizeof(ext);
+      }
+      else {
+        out.basic.ExitStatus =
+            process->ExitStatusReady ? process->ExitStatus : STATUS_PENDING;
         out.basic.PebBaseAddress = process->Peb;
         out.basic.AffinityMask = KiProcessAffinity(&process->Pcb);
         out.basic.BasePriority = process->Pcb.BasePriority;
         out.basic.UniqueProcessId = (ULONG_PTR)process->UniqueProcessId;
-        out.basic.InheritedFromUniqueProcessId = (ULONG_PTR)process->InheritedFromUniqueProcessId;
+        out.basic.InheritedFromUniqueProcessId =
+            (ULONG_PTR)process->InheritedFromUniqueProcessId;
         size = sizeof(out.basic);
-        break;
+      }
+      break;
+    }
     case ProcessIoCounters:
         for (int i = 0; i < 6; i++) {
             ULONG64 v = (ULONG64)__atomic_load_n(&process->IoCounts[i], __ATOMIC_RELAXED);
@@ -846,7 +1149,7 @@ static NTSTATUS query_process(HANDLE handle, PROCESSINFOCLASS klass, PVOID info,
     case ProcessImageInformation:
         if (!process->ImageSection) {
             /* a live process without a user image, like System or the memory compression process, answers the way
-               windows 11 26300 does: invalid parameter, not terminating. */
+               windows 11 does: invalid parameter, not terminating. */
             status = process->Terminating || process->ExitStatusReady ? STATUS_PROCESS_IS_TERMINATING
                                                                       : STATUS_INVALID_PARAMETER;
             break;
@@ -889,13 +1192,17 @@ static NTSTATUS query_process(HANDLE handle, PROCESSINFOCLASS klass, PVOID info,
         quota[3] = 1345 * PAGE_SIZE;
         quota[4] = ~0ull;
         quota[5] = ~0ull;
-        if (length >= 0x58)
+        if (length == 0x58)
             quota[6] = ~0ull;
         *(PULONG)(out.bytes + 0x50) = 0xA;
-        size = length >= 0x58 ? 0x58 : 0x30;
+        size = length == 0x58 ? 0x58 : 0x30;
         break;
     }
     case ProcessVmCounters:
+        if (length != 88 && length != 96 && length != 112) {
+          status = STATUS_INFO_LENGTH_MISMATCH;
+          break;
+        }
         size = MmQueryVmCounters(process, out.bytes, length);
         break;
     case ProcessDebugPort:
@@ -913,29 +1220,39 @@ static NTSTATUS query_process(HANDLE handle, PROCESSINFOCLASS klass, PVOID info,
         out.ptr = (ULONG_PTR)process->Wow64Peb;
         size = sizeof(ULONG_PTR);
         break;
+    case 29:
+      out.u32[0] = process->BreakOnTermination ? 1 : 0;
+      size = sizeof(ULONG);
+      break;
     case ProcessDebugObjectHandle: {
-        /* a handle of the debug object, or a null handle and no port, as windows answers without a debugger. */
-        HANDLE none = nullptr;
-        size = sizeof(HANDLE);
-        status = length != size ? STATUS_INFO_LENGTH_MISMATCH : STATUS_PORT_NOT_SET;
-        PVOID port = status == STATUS_PORT_NOT_SET ? process->DebugPort : nullptr;
-        if (port && NT_SUCCESS(ObOpenObjectByPointer(port, 0, nullptr, 0x1F000F, DbgkDebugObjectType,
-                                                     KeGetPreviousMode(), &none)))
-            status = STATUS_SUCCESS;
-        if (status == STATUS_PORT_NOT_SET || status == STATUS_SUCCESS) {
-            if (KeGetPreviousMode() != UserMode)
-                *(PHANDLE)info = none;
-            else if (!NT_SUCCESS(KiCopyToUser(info, &none, size)))
-                status = STATUS_ACCESS_VIOLATION;
-        }
-        if (returned) {
-            if (KeGetPreviousMode() == UserMode)
-                KiCopyToUser(returned, &size, sizeof(size));
-            else
-                *returned = size;
-        }
+      size = sizeof(HANDLE);
+      if (length != size) {
         ObDereferenceObject(process);
-        return status;
+        return STATUS_INFO_LENGTH_MISMATCH;
+      }
+      HANDLE debug_handle = nullptr;
+      PVOID port = process->DebugPort;
+      if (port) {
+        status = ObOpenObjectByPointer(port, 0, nullptr, 0x1F000F,
+                                       DbgkDebugObjectType, KeGetPreviousMode(),
+                                       &debug_handle);
+      }
+      else {
+        status = STATUS_PORT_NOT_SET;
+      }
+      if (status == STATUS_PORT_NOT_SET || status == STATUS_SUCCESS) {
+        NTSTATUS cp = KiCopyToUser(info, &debug_handle, size);
+        if (!NT_SUCCESS(cp)) {
+          if (debug_handle)
+            ObCloseHandle(debug_handle, KeGetPreviousMode());
+          status = STATUS_ACCESS_VIOLATION;
+        }
+        else if (returned) {
+          KiCopyToUser(returned, &size, sizeof(size));
+        }
+      }
+      ObDereferenceObject(process);
+      return status;
     }
     case ProcessDebugFlags:
         /* PROCESS_DEBUG_INHERIT, clear for a process started with DEBUG_ONLY_THIS_PROCESS. */
@@ -947,11 +1264,11 @@ static NTSTATUS query_process(HANDLE handle, PROCESSINFOCLASS klass, PVOID info,
         size = sizeof(ULONG);
         break;
     case ProcessExecuteFlags:
-        /* permanent DEP. a 64-bit process of windows 11 answers 0xd: disabled, no thunk emulation, permanent. */
-        out.u32[0] = PspIsWow64Process(process) ? 0x39 : 0xD;
-        size = sizeof(ULONG);
-        break;
+      out.u32[0] = get_execute_options(process);
+      size = sizeof(ULONG);
+      break;
     case ProcessProtectionInformation:
+        out.bytes[0] = process->Protection;
         size = 1;
         break;
     case ProcessSessionInformation:
@@ -976,35 +1293,70 @@ static NTSTATUS query_process(HANDLE handle, PROCESSINFOCLASS klass, PVOID info,
         out.u32[0] = 2;
         size = sizeof(ULONG);
         break;
+    case 38: { /* ProcessCycleTime */
+        if (length != 16) {
+          status = STATUS_INFO_LENGTH_MISMATCH;
+          break;
+        }
+        ULONG64 lock = KiAcquireDispatcherLock();
+        ULONG64 now = HalReadCounter();
+        ULONG64 cyc = process->GoneCycleTime;
+        for (PLIST_ENTRY e = process->ThreadListHead.Flink;
+             e != &process->ThreadListHead; e = e->Flink) {
+          PETHREAD t = CONTAINING_RECORD(e, ETHREAD, ThreadListEntry);
+          cyc += t->Tcb.CycleTime;
+          if (t->Tcb.State == Running &&
+              t->Tcb.Processor < KeNumberProcessors) {
+            PKPRCB prcb = KiProcessorBlock[t->Tcb.Processor];
+            if (prcb && prcb->CurrentThread == &t->Tcb && prcb->StartCycles &&
+                now > prcb->StartCycles)
+              cyc += now - prcb->StartCycles;
+          }
+        }
+        KiReleaseDispatcherLock(lock);
+        ULONG64 pair[2] = {cyc, now};
+        memcpy(out.bytes, pair, sizeof(pair));
+        size = 16;
+        break;
+    }
     case 39: /* ProcessPagePriority: normal. */
         out.u32[0] = 5;
         size = sizeof(ULONG);
         break;
-    case 71: /* whether NtClose may raise for an invalid handle. windows leaves the returned length alone. */
-        out.u32[0] = process->HandleTable.RaiseOnInvalidClose;
-        ObDereferenceObject(process);
-        if (length != sizeof(ULONG))
-            return STATUS_INFO_LENGTH_MISMATCH;
-        return KiCopyToUser(info, &out, sizeof(ULONG));
-    case 89: /* 0xc0 on windows 11 26300 for a process started at normal priority. */
-        out.times[0] = 0xC0;
-        size = sizeof(ULONG64);
-        break;
-    case 54: /* ProcessHandleCheckingMode and ProcessCheckStackExtentsMode: off. */
+    case 71:
+      out.u32[0] = process->HandleTable.RaiseOnInvalidClose;
+      ObDereferenceObject(process);
+      if (length != sizeof(ULONG))
+        return STATUS_INFO_LENGTH_MISMATCH;
+      return KiCopyToUser(info, &out, sizeof(ULONG));
+    case 75:
+      out.u32[0] = 0;
+      size = sizeof(ULONG);
+      break;
+    case 54:
+      out.u32[0] = process->HandleCheckingMode;
+      size = sizeof(ULONG);
+      break;
     case 59:
-        size = sizeof(ULONG);
-        break;
-    case 55: /* ProcessKeepAliveCount: nothing keeps it. */
-        size = sizeof(ULONG64);
-        break;
-    case 87: /* one byte whatever the room, 2 on windows 11 26300 for a process of the logged on user. */
-    case 96: /* and 0x3e here. */
-        ObDereferenceObject(process);
-        if (!length)
-            return STATUS_INFO_LENGTH_MISMATCH;
-        out.bytes[0] = (ULONG)klass == 87 ? 2 : 0x3E;
-        return KiCopyToUser(info, &out, 1);
-    case 106: /* 0x10 on windows 11 26300 for a process started at normal priority. */
+      out.u32[0] = process->CheckStackExtentsMode;
+      size = sizeof(ULONG);
+      break;
+    case 55:
+      size = sizeof(ULONG64);
+      break;
+    case 87:
+      ObDereferenceObject(process);
+      if (!length)
+        return STATUS_INFO_LENGTH_MISMATCH;
+      out.bytes[0] = 2;
+      return KiCopyToUser(info, &out, 1);
+    case 96:
+      ObDereferenceObject(process);
+      if (length < sizeof(ULONG))
+        return STATUS_INFO_LENGTH_MISMATCH;
+      out.u32[0] = 0x3E;
+      return KiCopyToUser(info, &out, sizeof(ULONG));
+    case 106: /* 0x10 on windows 11 for a process started at normal priority. */
     case 110: /* the io and page priorities in effect: normal. */
     case 111:
         out.u32[0] = (ULONG)klass == 106 ? 0x10 : (ULONG)klass == 110 ? 2 : 5;
@@ -1015,48 +1367,153 @@ static NTSTATUS query_process(HANDLE handle, PROCESSINFOCLASS klass, PVOID info,
         size = sizeof(ULONG);
         break;
     case ProcessMitigationPolicy:
-        status = PspQueryMitigationPolicy(process, info, length, returned);
-        ObDereferenceObject(process);
-        return status;
+      status = PspQueryMitigationPolicy(process, info, length);
+      ObDereferenceObject(process);
+      return status;
+    case 51:
+      status = ObQueryProcessHandleInformation(process, info, length, returned);
+      ObDereferenceObject(process);
+      return status;
     case ProcessHandleTable:
-        status = query_handle_table(process, info, length, &size);
-        if (returned && NT_SUCCESS(status))
-            KiCopyToUser(returned, &size, sizeof(size));
-        ObDereferenceObject(process);
-        return status;
-    case ProcessImageFileName:
+      status = query_handle_table(process, info, length, &size);
+      if (returned && NT_SUCCESS(status))
+        KiCopyToUser(returned, &size, sizeof(size));
+      ObDereferenceObject(process);
+      return status;
+    case ProcessImageFileName: {
+      PSECTION sec = process->ImageSection;
+      PWSTR buf = nullptr;
+      ULONG n = 0;
+
+      if (sec && sec->FileName.Buffer) {
+        USHORT dev = sec->DeviceName.Length;
+        n = (ULONG)dev + sec->FileName.Length;
+        buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, n + sizeof(WCHAR),
+                              KI_TAG('P', 's', 'I', 'n'));
+        if (!buf) {
+          ObDereferenceObject(process);
+          return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if (dev)
+          memcpy(buf, sec->DeviceName.Buffer, dev);
+        if (sec->FileName.Length)
+          memcpy((PUCHAR)buf + dev, sec->FileName.Buffer, sec->FileName.Length);
+        buf[n / sizeof(WCHAR)] = 0;
+      }
+      else if (process->ImagePath.Buffer && process->ImagePath.Length) {
+        ULONG cap = process->ImagePath.Length + 128;
+        buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, cap + sizeof(WCHAR),
+                              KI_TAG('P', 's', 'I', 'n'));
+        if (!buf) {
+          ObDereferenceObject(process);
+          return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        n = PsGetDeviceImagePath(process, buf, cap);
+        buf[n / sizeof(WCHAR)] = 0;
+      }
+
+      ULONG need = (ULONG)sizeof(UNICODE_STRING) + n + sizeof(WCHAR);
+      if (length < need) {
+        status = STATUS_INFO_LENGTH_MISMATCH;
+      }
+      else {
+        UNICODE_STRING us;
+        us.Length = (USHORT)n;
+        us.MaximumLength = (USHORT)(n + sizeof(WCHAR));
+        us.Buffer = (PWSTR)((PUCHAR)info + sizeof(UNICODE_STRING));
+        status = KiCopyToUser(info, &us, sizeof(us));
+        if (NT_SUCCESS(status)) {
+          WCHAR nul = 0;
+          status = buf ? KiCopyToUser(us.Buffer, buf, n + sizeof(WCHAR))
+                       : KiCopyToUser(us.Buffer, &nul, sizeof(nul));
+        }
+      }
+      if (buf)
+        ExFreePool(buf);
+      if (returned &&
+          (NT_SUCCESS(status) || status == STATUS_INFO_LENGTH_MISMATCH))
+        KiCopyToUser(returned, &need, sizeof(need));
+      ObDereferenceObject(process);
+      return status;
+    }
     case ProcessImageFileNameWin32: {
-        UNICODE_STRING *us = (UNICODE_STRING *)out.bytes;
-        PUCHAR text = out.bytes + sizeof(UNICODE_STRING);
-        ULONG capacity = sizeof(out.bytes) - sizeof(UNICODE_STRING) - sizeof(WCHAR);
-        /* ProcessImageFileName gives the device path, the win32 class the drive path. */
-        ULONG n = (ULONG)klass == ProcessImageFileName ? PsGetDeviceImagePath(process, (PWCHAR)text, capacity)
-                  : process->ImagePath.Length <= capacity ? process->ImagePath.Length : capacity;
-        if ((ULONG)klass != ProcessImageFileName)
-            memcpy(text, process->ImagePath.Buffer, n);
-        us->Length = (USHORT)n;
-        us->MaximumLength = (USHORT)(n + 2);
-        us->Buffer = (PWSTR)((PUCHAR)info + sizeof(UNICODE_STRING));
-        size = sizeof(UNICODE_STRING) + n + 2;
-        break;
+      PFILE_OBJECT file = nullptr;
+      status = PsReferenceProcessFilePointer(process, &file);
+      if (!NT_SUCCESS(status)) {
+        ObDereferenceObject(process);
+        return STATUS_UNSUCCESSFUL;
+      }
+
+      POBJECT_NAME_INFORMATION dos = nullptr;
+      status = IoQueryFileDosDeviceName(file, &dos);
+      ObDereferenceObject(file);
+
+      PWSTR src = nullptr;
+      ULONG n = 0;
+      if (NT_SUCCESS(status) && dos) {
+        src = dos->Name.Buffer;
+        n = dos->Name.Length;
+      }
+      else if (process->ImagePath.Buffer && process->ImagePath.Length) {
+        src = process->ImagePath.Buffer;
+        n = process->ImagePath.Length;
+        status = STATUS_SUCCESS;
+      }
+      else {
+        if (dos)
+          ExFreePool(dos);
+        ObDereferenceObject(process);
+        return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
+      }
+
+      ULONG need = (ULONG)sizeof(UNICODE_STRING) + n + sizeof(WCHAR);
+      if (length < need) {
+        status = STATUS_INFO_LENGTH_MISMATCH;
+      }
+      else {
+        UNICODE_STRING us;
+        us.Length = (USHORT)n;
+        us.MaximumLength = (USHORT)(n + sizeof(WCHAR));
+        us.Buffer = (PWSTR)((PUCHAR)info + sizeof(UNICODE_STRING));
+        status = KiCopyToUser(info, &us, sizeof(us));
+        if (NT_SUCCESS(status) && n)
+          status = KiCopyToUser(us.Buffer, src, n);
+        if (NT_SUCCESS(status)) {
+          WCHAR nul = 0;
+          status = KiCopyToUser((PUCHAR)us.Buffer + n, &nul, sizeof(nul));
+        }
+      }
+      if (dos)
+        ExFreePool(dos);
+      if (returned &&
+          (NT_SUCCESS(status) || status == STATUS_INFO_LENGTH_MISMATCH))
+        KiCopyToUser(returned, &need, sizeof(need));
+      ObDereferenceObject(process);
+      return status;
+    }
+    case ProcessWorkingSetWatch:
+    case ProcessWorkingSetWatchEx: {
+      ULONG min_size = (klass == ProcessWorkingSetWatchEx) ? 40u : 16u;
+      if (!process->WorkingSetWatchEnabled)
+        status = STATUS_UNSUCCESSFUL;
+      else if (length < min_size)
+        status = STATUS_INFO_LENGTH_MISMATCH;
+      else
+        status = STATUS_NO_MORE_ENTRIES;
+      ObDereferenceObject(process);
+      return status;
     }
     default:
-        status = STATUS_INVALID_INFO_CLASS;
-        break;
+      status = STATUS_INVALID_INFO_CLASS;
+      break;
     }
     if (NT_SUCCESS(status)) {
-        if (length < size)
-            status = STATUS_INFO_LENGTH_MISMATCH;
-        else if (KeGetPreviousMode() == UserMode)
-            status = KiCopyToUser(info, &out, size);
-        else
-            memcpy(info, &out, size);
-        if (returned) {
-            if (KeGetPreviousMode() == UserMode)
-                KiCopyToUser(returned, &size, sizeof(size));
-            else
-                *returned = size;
-        }
+      if (length != size)
+        status = STATUS_INFO_LENGTH_MISMATCH;
+      else
+        status = KiCopyToUser(info, &out, size);
+      if (returned && NT_SUCCESS(status))
+        KiCopyToUser(returned, &size, sizeof(size));
     }
     ObDereferenceObject(process);
     return status;
@@ -1114,7 +1571,7 @@ static NTSTATUS set_instrumentation_callback(HANDLE handle, PVOID info, ULONG le
 }
 
 /*
- * ProcessTlsInformation, measured on windows 11 26300. the loader gives one entry for each of its threads when a dll
+ * ProcessTlsInformation. the loader gives one entry for each of its threads when a dll
  * with thread local storage arrives after they started. operation 0 puts the block of each entry in a slot of the
  * vector the teb of a thread points to, operation 1 replaces the vector itself and brings over its first slots, as many
  * as the header tells. the threads are taken in the order they were made, as many as there are entries; one that has no
@@ -1142,7 +1599,7 @@ static NTSTATUS set_tls_information(HANDLE handle, PVOID info, ULONG length)
     status = PsReferenceProcessHandle(handle, PROCESS_SET_INFORMATION, &process);
     if (!NT_SUCCESS(status))
         return status;
-    /* flag 1, as ntoskrnl 26300 has it: the vectors of the 32-bit tebs of a wow64 process, of 32-bit pointers. */
+    /* flag 1, as ntoskrnl has it: the vectors of the 32-bit tebs of a wow64 process, of 32-bit pointers. */
     BOOLEAN wow64 = (head.Flags & 1) != 0;
     if (wow64 && !PspIsWow64Process(process)) {
         ObDereferenceObject(process);
@@ -1190,7 +1647,7 @@ static NTSTATUS set_tls_information(HANDLE handle, PVOID info, ULONG length)
                     continue;
                 entry->Data = old;
             } else {
-                /* a vector that is the teb's own field is none, as on windows 11 26300: no old vector comes back. */
+                /* a vector that is the teb's own field is none, as on windows 11: no old vector comes back. */
                 BOOLEAN none = vector == (ULONG64)(ULONG_PTR)field;
                 BOOLEAN moved = TRUE;
                 for (ULONG k = 0; !none && moved && k < head.Index; k++) {
@@ -1216,31 +1673,132 @@ static NTSTATUS set_tls_information(HANDLE handle, PVOID info, ULONG length)
     return status;
 }
 
-NTSTATUS NTAPI NtSetInformationProcess(HANDLE handle, PROCESSINFOCLASS klass, PVOID info, ULONG length)
+static NTSTATUS set_code_integrity_process(HANDLE handle, PVOID info,
+                                           ULONG length)
 {
-    if ((ULONG)klass == 35) /* ProcessTlsInformation */
-        return set_tls_information(handle, info, length);
-    if ((ULONG)klass == 53) { /* ProcessDynamicFunctionTableInformation */
-        struct {
-            PVOID Table;
-            BOOLEAN Remove;
-        } table = {};
-        if (length != sizeof(table))
-            return STATUS_INFO_LENGTH_MISMATCH;
-        if (!NT_SUCCESS(KiCopyFromUser(&table, info, sizeof(table))))
-            return STATUS_ACCESS_VIOLATION;
-        /* the tables unwind dynamic code: user mode unwinds its own, so they are only checked here. */
-        if (!table.Table && !table.Remove)
-            return STATUS_INVALID_PARAMETER;
-        return STATUS_SUCCESS;
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+
+  if (mode == UserMode) {
+    PTOKEN tok = SepReferenceEffectiveToken(PsCurrentThread());
+    BOOLEAN allowed = tok && (SepElevated(tok) || SepIsSystemToken(tok));
+    if (tok)
+      ObDereferenceObject(tok);
+    if (!allowed)
+      return STATUS_ACCESS_DENIED;
+  }
+
+  if (!length || !info || length > 0x10000u)
+    return STATUS_INVALID_PARAMETER;
+
+  if (mode == UserMode) {
+    if (!KiIsUserRange(info, length))
+      return STATUS_ACCESS_VIOLATION;
+    UCHAR b;
+    if (!NT_SUCCESS(KiCopyFromUser(&b, info, 1)) ||
+        !NT_SUCCESS(KiCopyFromUser(&b, (PUCHAR)info + length - 1, 1)))
+      return STATUS_ACCESS_VIOLATION;
+  }
+
+  PEPROCESS process;
+  NTSTATUS status = PsReferenceProcessHandle(handle, 0, &process);
+  if (!NT_SUCCESS(status))
+    return status;
+  ObDereferenceObject(process);
+  return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS NTAPI NtSetInformationProcess(HANDLE handle, PROCESSINFOCLASS klass,
+                                       PVOID info, ULONG length)
+{
+  if ((ULONG)klass == 29) {
+    ULONG flag;
+    if (length != sizeof(flag))
+      return STATUS_INFO_LENGTH_MISMATCH;
+    NTSTATUS status = KiCopyFromUser(&flag, info, sizeof(flag));
+    if (!NT_SUCCESS(status))
+      return status;
+    if (!SepSinglePrivilegeCheck(SE_DEBUG_PRIVILEGE, KeGetPreviousMode()))
+      return STATUS_PRIVILEGE_NOT_HELD;
+    PEPROCESS process;
+    status = PsReferenceProcessHandle(handle, PROCESS_SET_INFORMATION,
+                                      &process);
+    if (!NT_SUCCESS(status))
+      return status;
+    process->BreakOnTermination = flag != 0;
+    ObDereferenceObject(process);
+    return STATUS_SUCCESS;
+  }
+  if ((ULONG)klass == ProcessExecuteFlags) {
+    if (length != sizeof(ULONG))
+      return STATUS_INFO_LENGTH_MISMATCH;
+    if (handle != NtCurrentProcess())
+      return STATUS_INVALID_PARAMETER;
+    ULONG opts;
+    NTSTATUS status = KiCopyFromUser(&opts, info, sizeof(opts));
+    if (!NT_SUCCESS(status))
+      return status;
+    return set_execute_options(PsCurrentProcess(), opts);
+  }
+  if ((ULONG)klass == 35)
+    return set_tls_information(handle, info, length);
+  if ((ULONG)klass == 53) {
+    if (handle != NtCurrentProcess())
+      return STATUS_INVALID_PARAMETER;
+    struct {
+      PVOID Table;
+      BOOLEAN Remove;
+    } table = {};
+    if (length != sizeof(table))
+      return STATUS_INFO_LENGTH_MISMATCH;
+    if (!NT_SUCCESS(KiCopyFromUser(&table, info, sizeof(table))))
+      return STATUS_ACCESS_VIOLATION;
+    if (!table.Table && !table.Remove)
+      return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+  }
+  if ((ULONG)klass == 90)
+    return set_code_integrity_process(handle, info, length);
+  if ((ULONG)klass == 95) {
+    if (length != sizeof(HANDLE))
+      return STATUS_INFO_LENGTH_MISMATCH;
+    HANDLE other_handle = nullptr;
+    NTSTATUS status = KiCopyFromUser(&other_handle, info, sizeof(other_handle));
+    if (!NT_SUCCESS(status))
+      return status;
+    PEPROCESS process;
+    status = PsReferenceProcessHandle(handle, PROCESS_SET_LIMITED_INFORMATION,
+                                      &process);
+    if (!NT_SUCCESS(status))
+      return status;
+    PEPROCESS other;
+    status = PsReferenceProcessHandle(
+        other_handle, PROCESS_QUERY_LIMITED_INFORMATION, &other);
+    if (!NT_SUCCESS(status)) {
+      ObDereferenceObject(process);
+      return status;
     }
+    if (!process->Token || !other->Token) {
+      status = STATUS_NO_TOKEN;
+    }
+    else {
+      ULONG64 domain =
+          other->SecurityDomain
+              ? other->SecurityDomain
+              : (0x100000000ull | (ULONG64)(ULONG_PTR)other->UniqueProcessId);
+      process->SecurityDomain = domain;
+      status = STATUS_SUCCESS;
+    }
+    ObDereferenceObject(other);
+    ObDereferenceObject(process);
+    return status;
+  }
     if (klass == ProcessAccessToken)
         return SepSetProcessAccessToken(handle, info, length);
     if ((ULONG)klass == 40) /* ProcessInstrumentationCallback */
         return set_instrumentation_callback(handle, info, length);
     if (klass == ProcessMitigationPolicy)
         return PspSetMitigationPolicy(handle, info, length);
-    if ((ULONG)klass == 48) { /* ProcessTokenVirtualizationEnabled, as ntoskrnl 26300 sets it on the primary token. */
+    if ((ULONG)klass == 48) { /* ProcessTokenVirtualizationEnabled, as ntoskrnl sets it on the primary token. */
         ULONG enable;
         if (length != sizeof(enable))
             return STATUS_INFO_LENGTH_MISMATCH;
@@ -1261,7 +1819,7 @@ NTSTATUS NTAPI NtSetInformationProcess(HANDLE handle, PROCESSINFOCLASS klass, PV
     if ((ULONG)klass == 71) {
         /*
          * ProcessRaiseUMExceptionOnInvalidHandleClose. kernelbase clears it from CloseHandle until the call
-         * succeeds, unless the process is debugged. as ntoskrnl 26300 does: four bytes, the set information
+         * succeeds, unless the process is debugged. as ntoskrnl does: four bytes, the set information
          * right, 0 clears the flag of the handle table, 1 sets it, and any other value is taken and ignored.
          */
         ULONG raise;
@@ -1276,8 +1834,14 @@ NTSTATUS NTAPI NtSetInformationProcess(HANDLE handle, PROCESSINFOCLASS klass, PV
         NTSTATUS status = PsReferenceProcessHandle(handle, PROCESS_SET_INFORMATION, &process);
         if (!NT_SUCCESS(status))
             return status;
-        if (raise <= 1)
-            process->HandleTable.RaiseOnInvalidClose = raise != 0;
+        if (raise == 1) {
+          process->HandleTable.RaiseOnInvalidClose = TRUE;
+        }
+        else if (raise == 0 &&
+                 !(process->MitigationPolicy[MIME_POLICY_STRICT_HANDLE_CHECK] &
+                   MIME_STRICT_HANDLE_PERMANENT)) {
+          process->HandleTable.RaiseOnInvalidClose = FALSE;
+        }
         ObDereferenceObject(process);
         return STATUS_SUCCESS;
     }
@@ -1287,6 +1851,8 @@ NTSTATUS NTAPI NtSetInformationProcess(HANDLE handle, PROCESSINFOCLASS klass, PV
     case ProcessPriorityBoost:
     case ProcessDefaultHardErrorMode:
     case ProcessDebugFlags:
+    case 54:
+    case 59:
     case MX_PROCESS_PRIORITY_CLASS_EX:
         expected = sizeof(ULONG);
         break;
@@ -1301,6 +1867,9 @@ NTSTATUS NTAPI NtSetInformationProcess(HANDLE handle, PROCESSINFOCLASS klass, PV
         break;
     case MX_PROCESS_SHUTDOWN_PARAMETERS:
         expected = sizeof(MX_SHUTDOWN_PARAMETERS);
+        break;
+    case ProcessWorkingSetWatch:
+        expected = 0;
         break;
     default:
         return STATUS_INVALID_INFO_CLASS;
@@ -1353,11 +1922,30 @@ NTSTATUS NTAPI NtSetInformationProcess(HANDLE handle, PROCESSINFOCLASS klass, PV
         process->DisableBoost = (ULONG)value != 0;
         break;
     case ProcessDebugFlags:
-        /* PROCESS_DEBUG_INHERIT is the one flag, measured on windows 11 26300. */
         if ((ULONG)value & ~1u)
             status = STATUS_INVALID_PARAMETER;
         else
             process->NoDebugInherit = !((ULONG)value & 1);
+        break;
+    case 54:
+        if ((ULONG)value & ~1u) {
+          status = STATUS_INVALID_PARAMETER;
+        }
+        else if (!value &&
+                 (process->MitigationPolicy[MIME_POLICY_STRICT_HANDLE_CHECK] &
+                  MIME_STRICT_HANDLE_PERMANENT)) {
+          status = STATUS_ACCESS_DENIED;
+        }
+        else {
+          process->HandleCheckingMode = (ULONG)value;
+          process->HandleTable.RaiseOnInvalidClose = (ULONG)value != 0;
+        }
+        break;
+    case 59:
+        if ((ULONG)value & ~1u)
+          status = STATUS_INVALID_PARAMETER;
+        else
+          process->CheckStackExtentsMode = (ULONG)value;
         break;
     case ProcessDefaultHardErrorMode:
         /* the bits a job forces on its processes cannot be cleared. */
@@ -1371,8 +1959,10 @@ NTSTATUS NTAPI NtSetInformationProcess(HANDLE handle, PROCESSINFOCLASS klass, PV
             process->DefaultHardErrorMode &= ~4u;
         break;
     case ProcessWorkingSetWatch:
-        /* page faults are not recorded, so there is nothing to start. */
-        status = STATUS_INVALID_INFO_CLASS;
+        if (process->WorkingSetWatchEnabled)
+            status = STATUS_PORT_ALREADY_SET;
+        else
+            process->WorkingSetWatchEnabled = TRUE;
         break;
     case MX_PROCESS_SHUTDOWN_PARAMETERS:
         /* any level is taken. SHUTDOWN_NORETRY is the only flag. */
@@ -1421,97 +2011,223 @@ static ACCESS_MASK map_thread_access(ACCESS_MASK access)
     return mapped;
 }
 
-/* of the attributes, only handle inheritance matters. */
-static NTSTATUS open_attributes(POBJECT_ATTRIBUTES attributes, PCLIENT_ID cid, CLIENT_ID *id, ULONG *handle_attributes)
+typedef struct _PS_PROTECTED_DENY_ENTRY {
+  ULONG ProcessDeny;
+  ULONG ThreadDeny;
+} PS_PROTECTED_DENY_ENTRY;
+
+static const PS_PROTECTED_DENY_ENTRY g_protected_deny[9] = {
+    {0x00000000u, 0x00000000u},
+    {0x000FC7FEu, 0x000FE3FDu},
+    {0x000FC7FEu, 0x000FE3FDu},
+    {0x000FC7FFu, 0x000FE3FFu},
+    {0x000FC7FFu, 0x000FE3FFu},
+    {0x000FC6FEu, 0x000FE3FDu},
+    {0x000FC7FFu, 0x000FE3FFu},
+    {0x000FEFFFu, 0x000FF7FFu},
+    {0x000FC6FEu, 0x000FE3FDu},
+};
+
+BOOLEAN NTAPI PsTestProtectedProcessIncompatibility(KPROCESSOR_MODE mode,
+                                                    PEPROCESS source,
+                                                    PEPROCESS target)
 {
-    /*
-     * like PsOpenProcess and PsOpenThread: the attributes are read without looking at their length, only the
-     * name, which must be absent since these are found by id, and the handle attributes.
-     */
-    OBJECT_ATTRIBUTES oa;
-    *handle_attributes = 0;
-    if (!attributes || !NT_SUCCESS(KiCopyFromUser(&oa, attributes, sizeof(oa))))
-        return STATUS_ACCESS_VIOLATION;
-    if (oa.ObjectName)
-        return STATUS_INVALID_PARAMETER_MIX;
-    *handle_attributes = oa.Attributes & OBJ_INHERIT;
-    if (!cid || !NT_SUCCESS(KiCopyFromUser(id, cid, sizeof(*id))))
-        return STATUS_INVALID_PARAMETER_MIX;
+  if (source == target || mode == KernelMode)
+    return FALSE;
+  return !RtlTestProtectedAccess(source->Protection, target->Protection);
+}
+
+static BOOLEAN is_parent_process(PEPROCESS caller, PEPROCESS target)
+{
+  return target->InheritedFromUniqueProcessId == caller->UniqueProcessId &&
+         target->CreateTime > caller->CreateTime;
+}
+
+static ACCESS_MASK apply_implicit_access(ACCESS_MASK granted, BOOLEAN is_thread)
+{
+  if (is_thread) {
+    if (granted & THREAD_QUERY_INFORMATION)
+      granted |= THREAD_QUERY_LIMITED_INFORMATION;
+    if (granted & THREAD_SET_INFORMATION)
+      granted |= THREAD_SET_LIMITED_INFORMATION;
+    if (granted & THREAD_SUSPEND_RESUME)
+      granted |= THREAD_RESUME;
+  }
+  else {
+    if ((granted & (PROCESS_VM_OPERATION | PROCESS_VM_WRITE)) ==
+            (PROCESS_VM_OPERATION | PROCESS_VM_WRITE) ||
+        (granted & PROCESS_QUERY_INFORMATION)) {
+      granted |= PROCESS_QUERY_LIMITED_INFORMATION;
+    }
+    if (granted & PROCESS_SET_INFORMATION)
+      granted |= PROCESS_SET_LIMITED_INFORMATION;
+  }
+  return granted;
+}
+
+static NTSTATUS check_ps_open_access(PVOID object, PEPROCESS target,
+                                     ACCESS_MASK access, KPROCESSOR_MODE mode,
+                                     BOOLEAN is_thread,
+                                     ACCESS_MASK *out_granted)
+{
+  ACCESS_MASK all = is_thread ? THREAD_ALL_ACCESS : PROCESS_ALL_ACCESS;
+  if (mode == KernelMode) {
+    ACCESS_MASK mapped =
+        is_thread ? map_thread_access(access) : map_process_access(access);
+    *out_granted = apply_implicit_access(mapped, is_thread);
     return STATUS_SUCCESS;
+  }
+
+  PEPROCESS caller = PsCurrentProcess();
+  BOOLEAN restricted =
+      PsTestProtectedProcessIncompatibility(mode, caller, target);
+  ULONG deny = 0;
+  if (restricted) {
+    UCHAR signer = target->Protection >> 4;
+    deny = signer < RTL_NUMBER_OF(g_protected_deny)
+               ? (is_thread ? g_protected_deny[signer].ThreadDeny
+                            : g_protected_deny[signer].ProcessDeny)
+               : (is_thread ? 0x000FF7FFu : 0x000FEFFFu);
+    if (is_parent_process(caller, target))
+      deny &= ~1u;
+  }
+
+  ACCESS_MASK granted = 0;
+  if (SeThreadHasPrivilege(SE_DEBUG_PRIVILEGE)) {
+    if (access & MAXIMUM_ALLOWED) {
+      ACCESS_MASK base = restricted ? (~deny & all) : all;
+      ACCESS_MASK explicit_bits = access & ~(ACCESS_MASK)MAXIMUM_ALLOWED;
+      ACCESS_MASK mapped = is_thread ? map_thread_access(explicit_bits)
+                                     : map_process_access(explicit_bits);
+      if (restricted && (mapped & deny))
+        return STATUS_ACCESS_DENIED;
+      granted = base | mapped;
+    }
+    else {
+      granted =
+          is_thread ? map_thread_access(access) : map_process_access(access);
+      if (restricted && (granted & deny))
+        return STATUS_ACCESS_DENIED;
+    }
+  }
+  else {
+    NTSTATUS status = ObCheckOpenAccess(object, access, UserMode, &granted);
+    if (!NT_SUCCESS(status))
+      return status;
+    granted =
+        is_thread ? map_thread_access(granted) : map_process_access(granted);
+    if (restricted) {
+      if (access & MAXIMUM_ALLOWED) {
+        ACCESS_MASK explicit_bits = access & ~(ACCESS_MASK)MAXIMUM_ALLOWED;
+        ACCESS_MASK mapped = is_thread ? map_thread_access(explicit_bits)
+                                       : map_process_access(explicit_bits);
+        if (mapped & deny)
+          return STATUS_ACCESS_DENIED;
+        granted &= ~deny;
+        if (!granted)
+          return STATUS_ACCESS_DENIED;
+      }
+      else if (granted & deny) {
+        return STATUS_ACCESS_DENIED;
+      }
+    }
+  }
+
+  *out_granted = apply_implicit_access(granted, is_thread);
+  return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI NtOpenProcess(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, PCLIENT_ID cid)
+static NTSTATUS open_attributes(POBJECT_ATTRIBUTES attributes, PCLIENT_ID cid,
+                                CLIENT_ID *id, ULONG *handle_attributes,
+                                KPROCESSOR_MODE mode)
 {
-    CLIENT_ID id;
-    ULONG handle_attributes;
-    NTSTATUS status = open_attributes(attributes, cid, &id, &handle_attributes);
-    if (!NT_SUCCESS(status))
-        return status;
-    PEPROCESS process = PspLookupProcess(id.UniqueProcess);
-    if (!process)
-        return STATUS_INVALID_CID;
-    if (id.UniqueThread && (HANDLE)(ULONG_PTR)id.UniqueThread != nullptr) {
-        /* a thread id must belong to the process asked for. */
-        PETHREAD thread = PspLookupThread(id.UniqueThread);
-        if (!thread || (PEPROCESS)thread->Tcb.Process != process) {
-            if (thread)
-                ObDereferenceObject(thread);
-            ObDereferenceObject(process);
-            return STATUS_INVALID_CID;
-        }
-        ObDereferenceObject(thread);
-    }
-    /* the debug privilege opens any process, otherwise the process's descriptor decides. */
-    ACCESS_MASK granted = access;
-    if (!SeThreadHasPrivilege(SE_DEBUG_PRIVILEGE))
-        status = ObCheckOpenAccess(process, access, UserMode, &granted);
-    else if (process == PsSubsystemProcess && (access & ~(PROCESS_QUERY_LIMITED_INFORMATION | 0x2000 | SYNCHRONIZE)))
-        status = STATUS_ACCESS_DENIED; /* a protected process: the debug privilege opens it for the limited rights only. */
-    if (!NT_SUCCESS(status)) {
-        ObDereferenceObject(process);
-        return status;
-    }
-    HANDLE h;
-    status = ObInsertObject(process, map_process_access(granted), handle_attributes, &h);
-    if (NT_SUCCESS(status))
-        status = ObStoreHandle(handle, h);
+  OBJECT_ATTRIBUTES oa;
+  *handle_attributes = 0;
+  if (!attributes || !NT_SUCCESS(KiCopyFromUser(&oa, attributes, sizeof(oa))))
+    return STATUS_ACCESS_VIOLATION;
+  if (oa.ObjectName)
+    return STATUS_INVALID_PARAMETER_MIX;
+  ULONG keep = mode == KernelMode ? (OBJ_INHERIT | OBJ_KERNEL_HANDLE)
+                                  : OBJ_INHERIT;
+  *handle_attributes = oa.Attributes & keep;
+  if (!cid || !NT_SUCCESS(KiCopyFromUser(id, cid, sizeof(*id))))
+    return STATUS_INVALID_PARAMETER_MIX;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtOpenProcess(PHANDLE handle, ACCESS_MASK access,
+                             POBJECT_ATTRIBUTES attributes, PCLIENT_ID cid)
+{
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  CLIENT_ID id;
+  ULONG handle_attributes;
+  NTSTATUS status = open_attributes(attributes, cid, &id, &handle_attributes,
+                                    mode);
+  if (!NT_SUCCESS(status))
     return status;
-}
-
-NTSTATUS NTAPI NtOpenThread(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, PCLIENT_ID cid)
-{
-    CLIENT_ID id;
-    ULONG handle_attributes;
-    NTSTATUS status = open_attributes(attributes, cid, &id, &handle_attributes);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (!id.UniqueThread)
-        return STATUS_INVALID_CID;
+  PEPROCESS process = PspLookupProcess(id.UniqueProcess);
+  if (!process)
+    return STATUS_INVALID_CID;
+  if (id.UniqueThread && (HANDLE)(ULONG_PTR)id.UniqueThread != nullptr) {
     PETHREAD thread = PspLookupThread(id.UniqueThread);
-    if (!thread)
-        return STATUS_INVALID_CID;
-    if (id.UniqueProcess && (HANDLE)(ULONG_PTR)id.UniqueProcess != ((PEPROCESS)thread->Tcb.Process)->UniqueProcessId) {
+    if (!thread || (PEPROCESS)thread->Tcb.Process != process) {
+      if (thread)
         ObDereferenceObject(thread);
-        return STATUS_INVALID_CID;
+      ObDereferenceObject(process);
+      return STATUS_INVALID_CID;
     }
-    ACCESS_MASK granted = access;
-    if (!SeThreadHasPrivilege(SE_DEBUG_PRIVILEGE))
-        status = ObCheckOpenAccess(thread, access, UserMode, &granted);
-    else if ((PEPROCESS)thread->Tcb.Process == PsSubsystemProcess && (access & ~(0x800 | 0x400 | SYNCHRONIZE)))
-        status = STATUS_ACCESS_DENIED;
-    if (!NT_SUCCESS(status)) {
-        ObDereferenceObject(thread);
-        return status;
-    }
-    HANDLE h;
-    status = ObInsertObject(thread, map_thread_access(granted), handle_attributes, &h);
-    if (NT_SUCCESS(status))
-        status = ObStoreHandle(handle, h);
+    ObDereferenceObject(thread);
+  }
+  ACCESS_MASK granted = 0;
+  status = check_ps_open_access(process, process, access, mode, FALSE,
+                                &granted);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(process);
     return status;
+  }
+  HANDLE h;
+  status = ObInsertObject(process, granted, handle_attributes, &h);
+  if (NT_SUCCESS(status))
+    status = ObStoreHandle(handle, h);
+  return status;
+}
+
+NTSTATUS NTAPI NtOpenThread(PHANDLE handle, ACCESS_MASK access,
+                            POBJECT_ATTRIBUTES attributes, PCLIENT_ID cid)
+{
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  CLIENT_ID id;
+  ULONG handle_attributes;
+  NTSTATUS status = open_attributes(attributes, cid, &id, &handle_attributes,
+                                    mode);
+  if (!NT_SUCCESS(status))
+    return status;
+  if (!id.UniqueThread)
+    return STATUS_INVALID_CID;
+  PETHREAD thread = PspLookupThread(id.UniqueThread);
+  if (!thread)
+    return STATUS_INVALID_CID;
+  PEPROCESS owner = (PEPROCESS)thread->Tcb.Process;
+  if (id.UniqueProcess &&
+      (HANDLE)(ULONG_PTR)id.UniqueProcess != owner->UniqueProcessId) {
+    ObDereferenceObject(thread);
+    return STATUS_INVALID_CID;
+  }
+  ACCESS_MASK granted = 0;
+  status = check_ps_open_access(thread, owner, access, mode, TRUE, &granted);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(thread);
+    return status;
+  }
+  HANDLE h;
+  status = ObInsertObject(thread, granted, handle_attributes, &h);
+  if (NT_SUCCESS(status))
+    status = ObStoreHandle(handle, h);
+  return status;
 }
 
 /*
- * NtGetNextProcess and NtGetNextThread, as ntoskrnl 26300 does them. the handle of the caller is cleared first. a
+ * NtGetNextProcess and NtGetNextThread, as ntoskrnl does them. the handle of the caller is cleared first. a
  * process or thread the caller may not open is passed over, any other failure of the open ends the walk, and the end
  * of the list is STATUS_NO_MORE_ENTRIES. attributes a caller may not give are dropped, and those a process or a thread
  * refuses fail the open. processes and threads come in the order they were made, those that ended too, as long as
@@ -1531,30 +2247,29 @@ static NTSTATUS clear_out_handle(PHANDLE out, KPROCESSOR_MODE mode)
     return STATUS_SUCCESS;
 }
 
-/* opens the process or thread for the caller as NtOpenProcess and NtOpenThread do. the caller's reference stays. */
-static NTSTATUS open_next(PVOID object, ACCESS_MASK access, ULONG attributes, BOOLEAN thread, PHANDLE out)
+static NTSTATUS open_next(PVOID object, ACCESS_MASK access, ULONG attributes,
+                          BOOLEAN thread, PHANDLE out)
 {
-    if (attributes & NEXT_INVALID_ATTRIBUTES)
-        return STATUS_INVALID_PARAMETER;
-    /* windows maps the generic rights of a thread with the mapping of processes. */
-    if (thread && (access & GENERIC_BITS) && !(access & MAXIMUM_ALLOWED))
-        access = ((access & ~GENERIC_BITS) | map_process_access(access & GENERIC_BITS)) & THREAD_ALL_ACCESS;
-    PEPROCESS owner = thread ? (PEPROCESS)((PETHREAD)object)->Tcb.Process : (PEPROCESS)object;
-    ACCESS_MASK granted = access;
-    NTSTATUS status = STATUS_SUCCESS;
-    if (KeGetPreviousMode() == UserMode && !SeThreadHasPrivilege(SE_DEBUG_PRIVILEGE))
-        status = ObCheckOpenAccess(object, access, UserMode, &granted);
-    else if (owner == PsSubsystemProcess &&
-             (access & ~(thread ? (0x800 | 0x400 | SYNCHRONIZE) : (PROCESS_QUERY_LIMITED_INFORMATION | 0x2000 | SYNCHRONIZE))))
-        status = STATUS_ACCESS_DENIED;
-    if (!NT_SUCCESS(status))
-        return status;
-    ObReferenceObject(object);
-    HANDLE h;
-    status = ObInsertObject(object, thread ? map_thread_access(granted) : map_process_access(granted), attributes, &h);
-    if (NT_SUCCESS(status))
-        status = ObStoreHandle(out, h);
+  if (attributes & NEXT_INVALID_ATTRIBUTES)
+    return STATUS_INVALID_PARAMETER;
+  if (thread && (access & GENERIC_BITS) && !(access & MAXIMUM_ALLOWED)) {
+    access = ((access & ~GENERIC_BITS) |
+              map_process_access(access & GENERIC_BITS)) &
+             THREAD_ALL_ACCESS;
+  }
+  PEPROCESS owner =
+      thread ? (PEPROCESS)((PETHREAD)object)->Tcb.Process : (PEPROCESS)object;
+  ACCESS_MASK granted = 0;
+  NTSTATUS status = check_ps_open_access(
+      object, owner, access, KeGetPreviousMode(), thread, &granted);
+  if (!NT_SUCCESS(status))
     return status;
+  ObReferenceObject(object);
+  HANDLE h;
+  status = ObInsertObject(object, granted, attributes, &h);
+  if (NT_SUCCESS(status))
+    status = ObStoreHandle(out, h);
+  return status;
 }
 
 /* the process after the one given, or before it, with a reference. the first or the last for none. */
@@ -1562,9 +2277,10 @@ static PEPROCESS next_process(PEPROCESS previous, BOOLEAN reverse)
 {
     PEPROCESS found = nullptr;
     ULONG64 s = KiAcquireDispatcherLock();
+    PLIST_ENTRY head = PsActiveProcessList();
     PLIST_ENTRY e = previous ? (reverse ? previous->ActiveProcessLinks.Blink : previous->ActiveProcessLinks.Flink)
-                             : (reverse ? PsActiveProcessHead.Blink : PsActiveProcessHead.Flink);
-    for (; e != &PsActiveProcessHead && !found; e = reverse ? e->Blink : e->Flink) {
+                             : (reverse ? head->Blink : head->Flink);
+    for (; e != head && !found; e = reverse ? e->Blink : e->Flink) {
         PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
         if (ObReferenceObjectSafe(p))
             found = p;
@@ -1708,14 +2424,56 @@ NTSTATUS NTAPI NtGetNextThread(HANDLE process_handle, HANDLE thread_handle, ACCE
  * most of the time.
  */
 PEPROCESS PsSubsystemProcess;
+PEPROCESS PsCsrssSession0Process;
+PEPROCESS PsSmssProcess;
+PEPROCESS PsWininitProcess;
+PEPROCESS PsWinlogonProcess;
+PEPROCESS PsDwmProcess;
+PEPROCESS PsFontDrvHost0Process;
+PEPROCESS PsFontDrvHost1Process;
+PEPROCESS PsSecureSystemProcess;
+PEPROCESS PsRegistryProcess;
+PEPROCESS PsMemCompressionProcess;
+ULONG64 VslSecureKernelPages;
+ULONG64 PsRegistryWorkingSetPages;
 static PETHREAD g_subsystem_thread;
+static PETHREAD g_registry_threads[4];
+static PETHREAD g_compression_threads[2];
+static KEVENT g_registry_idle_event;
 
-static void NTAPI subsystem_thread(PVOID context)
+static void NTAPI registry_thread(PVOID context)
 {
-    static KEVENT never;
-    KeInitializeEvent(&never, NotificationEvent, FALSE);
-    for (;;)
-        KeWaitForSingleObject(&never, WrUserRequest, KernelMode, FALSE, nullptr);
+  for (;;) {
+    KeWaitForSingleObject(&g_registry_idle_event, Executive, KernelMode, FALSE,
+                          nullptr);
+  }
+}
+
+/* each process made here owns its primary token. the shared one stays when no copy can be made. */
+static void assign_boot_token(PEPROCESS proc, ULONG session)
+{
+  SepAssignSystemToken(proc, session);
+  if (!proc->Token) {
+    proc->Token = PsInitialSystemProcess->Token;
+    if (proc->Token)
+      ObReferenceObject(proc->Token);
+  }
+}
+
+static PEPROCESS start_boot_user(PCWSTR image_path, PCWSTR cmdline,
+                                 PEPROCESS parent, struct _TOKEN *token,
+                                 UCHAR protection, SCHAR base_prio,
+                                 UCHAR prio_class, BOOLEAN suspended,
+                                 PETHREAD *out_thread)
+{
+  PEPROCESS proc = nullptr;
+  if (!token)
+    return nullptr;
+  NTSTATUS status = PsStartBootProcess(image_path, cmdline, parent, token,
+                                       protection, base_prio, prio_class,
+                                       suspended, &proc, out_thread);
+  ObDereferenceObject(token);
+  return NT_SUCCESS(status) ? proc : nullptr;
 }
 
 void PspCreateSubsystemProcess(void)
@@ -1728,41 +2486,218 @@ void PspCreateSubsystemProcess(void)
         0x02, 0x00, 0x1c, 0x00, 0x01, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x14, 0x00, 0xff, 0xff, 0x1f, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x12, 0x00, 0x00, 0x00,
     };
-    static const WCHAR image[] = L"C:\\Windows\\System32\\csrss.exe";
-    PEPROCESS process;
-    if (!NT_SUCCESS(PspCreateProcessObject(nullptr, &process)))
-        return;
-    /* the session manager that started it is gone: the parent is an id no process has. */
-    HANDLE parent = nullptr;
-    if (NT_SUCCESS(PspAllocateId(process, &parent)))
-        process->InheritedFromUniqueProcessId = parent;
-    process->SystemProcess = TRUE;
-    process->SessionId = 1;
-    process->Pcb.BasePriority = 13;
-    process->PriorityClass = PROCESS_PRIORITY_CLASS_HIGH;
-    process->DefaultHardErrorMode = 1;
-    process->Token = PsInitialSystemProcess->Token;
-    if (process->Token)
-        ObReferenceObject(process->Token);
-    memcpy(process->ImagePathBuffer, image, sizeof(image));
-    RtlInitUnicodeString(&process->ImagePath, process->ImagePathBuffer);
-    memcpy(process->ImageFileName, "csrss.exe", 10);
-    SD_BLOB *sd;
-    if (NT_SUCCESS(SeSdFromBytes(system_only, sizeof(system_only), &sd)))
-        ObAttachSecurity(process, sd);
-    PETHREAD thread;
-    if (NT_SUCCESS(PspCreateThread(process, TRUE, subsystem_thread, nullptr, &thread))) {
-        if (NT_SUCCESS(SeSdFromBytes(system_only, sizeof(system_only), &sd)))
-            ObAttachSecurity(thread, sd);
-        KiStartThread(&thread->Tcb);
-        g_subsystem_thread = thread;
+    if (VslIsVsmEnabled() && !PsSecureSystemProcess) {
+      PEPROCESS secure = nullptr;
+      if (NT_SUCCESS(PspCreateProcessObject(nullptr, &secure))) {
+        secure->InheritedFromUniqueProcessId = (HANDLE)4;
+        secure->SystemProcess = TRUE;
+        secure->Protection = 0x72;
+        secure->SessionId = 0;
+        secure->Pcb.BasePriority = 8;
+        secure->PriorityClass = PROCESS_PRIORITY_CLASS_NORMAL;
+        secure->DefaultHardErrorMode = 1;
+        assign_boot_token(secure, 0);
+        memcpy(secure->ImageFileName, "Secure System", 14);
+        SD_BLOB *secure_sd = nullptr;
+        if (NT_SUCCESS(SeSdFromBytes(system_only, sizeof(system_only),
+                                     &secure_sd))) {
+          ObAttachSecurity(secure, secure_sd);
+        }
+        VslRegisterSecureSystemProcess(secure);
+        SIZE_T sk_pages = MmGetTotalPages() >> 8;
+        if (sk_pages < 4096)
+          sk_pages = 4096;
+        if (sk_pages > 32768)
+          sk_pages = 32768;
+        VslSecureKernelPages = (ULONG64)sk_pages;
+        PsSecureSystemProcess = secure;
+      }
     }
-    if (parent)
-        PspFreeId(parent);
-    PsSubsystemProcess = process;
-    /* measured on windows: a program of the user does not open the system process either, c0000022 at the limited query right. */
+    KeInitializeEvent(&g_registry_idle_event, NotificationEvent, FALSE);
+    if (!PsRegistryProcess) {
+      PEPROCESS reg = nullptr;
+      if (NT_SUCCESS(PspCreateProcessObject(nullptr, &reg))) {
+        reg->InheritedFromUniqueProcessId = (HANDLE)4;
+        reg->SystemProcess = TRUE;
+        reg->Protection = 0x72;
+        reg->SessionId = 0;
+        reg->Pcb.BasePriority = 8;
+        reg->PriorityClass = PROCESS_PRIORITY_CLASS_NORMAL;
+        reg->DefaultHardErrorMode = 1;
+        assign_boot_token(reg, 0);
+        memcpy(reg->ImageFileName, "Registry", 9);
+        SD_BLOB *reg_sd = nullptr;
+        if (NT_SUCCESS(SeSdFromBytes(system_only, sizeof(system_only),
+                                     &reg_sd))) {
+          ObAttachSecurity(reg, reg_sd);
+        }
+        for (ULONG i = 0; i < RTL_NUMBER_OF(g_registry_threads); i++) {
+          PETHREAD rt = nullptr;
+          if (NT_SUCCESS(PspCreateThread(reg, TRUE, registry_thread, nullptr,
+                                         &rt))) {
+            SD_BLOB *tsd = nullptr;
+            if (NT_SUCCESS(SeSdFromBytes(system_only, sizeof(system_only),
+                                         &tsd))) {
+              ObAttachSecurity(rt, tsd);
+            }
+            KiStartThread(&rt->Tcb);
+            g_registry_threads[i] = rt;
+          }
+        }
+        SIZE_T reg_pages = MmGetTotalPages() >> 7;
+        if (reg_pages < 4096)
+          reg_pages = 4096;
+        if (reg_pages > 24576)
+          reg_pages = 24576;
+        PsRegistryWorkingSetPages = (ULONG64)reg_pages;
+        PsRegistryProcess = reg;
+      }
+    }
+    if (!PsMemCompressionProcess) {
+      PEPROCESS mc = nullptr;
+      if (NT_SUCCESS(PspCreateProcessObject(nullptr, &mc))) {
+        mc->InheritedFromUniqueProcessId = (HANDLE)4;
+        mc->SystemProcess = TRUE;
+        mc->Protection = 0x72;
+        mc->SessionId = 0;
+        mc->Pcb.BasePriority = 8;
+        mc->PriorityClass = PROCESS_PRIORITY_CLASS_NORMAL;
+        mc->DefaultHardErrorMode = 1;
+        assign_boot_token(mc, 0);
+        memcpy(mc->ImageFileName, "MemCompression", 15);
+        SD_BLOB *mc_sd = nullptr;
+        if (NT_SUCCESS(SeSdFromBytes(system_only, sizeof(system_only),
+                                     &mc_sd))) {
+          ObAttachSecurity(mc, mc_sd);
+        }
+        /* the store manager's workers on windows. a process without a thread reads as one that has exited. */
+        for (ULONG i = 0; i < RTL_NUMBER_OF(g_compression_threads); i++) {
+          PETHREAD ct = nullptr;
+          if (NT_SUCCESS(PspCreateThread(mc, TRUE, registry_thread, nullptr,
+                                         &ct))) {
+            SD_BLOB *tsd = nullptr;
+            if (NT_SUCCESS(SeSdFromBytes(system_only, sizeof(system_only),
+                                         &tsd))) {
+              ObAttachSecurity(ct, tsd);
+            }
+            KiStartThread(&ct->Tcb);
+            g_compression_threads[i] = ct;
+          }
+        }
+        PsMemCompressionProcess = mc;
+      }
+    }
+    EtwStartAutoLoggers();
+    static const WCHAR smss_img[] = L"C:\\Windows\\System32\\smss.exe";
+    static const WCHAR csrss_img[] = L"C:\\Windows\\System32\\csrss.exe";
+    static const WCHAR wininit_img[] = L"C:\\Windows\\System32\\wininit.exe";
+    static const WCHAR winlogon_img[] = L"C:\\Windows\\System32\\winlogon.exe";
+    static const WCHAR fontdrv_img[] =
+        L"C:\\Windows\\System32\\fontdrvhost.exe";
+    static const WCHAR dwm_img[] = L"C:\\Windows\\System32\\dwm.exe";
+    static const WCHAR csrss_cmd[] =
+        L"%SystemRoot%\\system32\\csrss.exe ObjectDirectory=\\Windows "
+        L"SharedSection=1024,20480,768 Windows=On SubSystemType=Windows "
+        L"ServerDll=basesrv,1 ServerDll=winsrv:UserServerDllInitialization,3 "
+        L"ServerDll=sxssrv,4 ProfileControl=Off MaxRequestThreads=16";
+
+    PsSmssProcess = start_boot_user(
+        smss_img, L"\\SystemRoot\\System32\\smss.exe", PsInitialSystemProcess,
+        SepCreateSystemToken(0), 0x61, 11, PROCESS_PRIORITY_CLASS_NORMAL,
+        FALSE, nullptr);
+
+    PETHREAD smss_s0_thread = nullptr;
+    PEPROCESS smss_s0 = start_boot_user(
+        smss_img, L"\\SystemRoot\\System32\\smss.exe 00000000",
+        PsSmssProcess ? PsSmssProcess : PsInitialSystemProcess,
+        SepCreateSystemToken(0), 0x61, 11, PROCESS_PRIORITY_CLASS_NORMAL,
+        TRUE, &smss_s0_thread);
+    HANDLE smss_s0_pid = smss_s0 ? smss_s0->UniqueProcessId : nullptr;
+    PEPROCESS s0_parent = smss_s0 ? smss_s0 : PsSmssProcess;
+    PsCsrssSession0Process = start_boot_user(
+        csrss_img, csrss_cmd, s0_parent, SepCreateSystemToken(0), 0x61, 13,
+        PROCESS_PRIORITY_CLASS_HIGH, FALSE, nullptr);
+    PsWininitProcess = start_boot_user(
+        wininit_img, L"wininit.exe", s0_parent, SepCreateSystemToken(0), 0x61,
+        13, PROCESS_PRIORITY_CLASS_HIGH, FALSE, nullptr);
+
+    PETHREAD smss_s1_thread = nullptr;
+    PEPROCESS smss_s1 = start_boot_user(
+        smss_img, L"\\SystemRoot\\System32\\smss.exe 00000001",
+        PsSmssProcess ? PsSmssProcess : PsInitialSystemProcess,
+        SepCreateSystemToken(0), 0x61, 11, PROCESS_PRIORITY_CLASS_NORMAL,
+        TRUE, &smss_s1_thread);
+    HANDLE smss_s1_pid = smss_s1 ? smss_s1->UniqueProcessId : nullptr;
+    PEPROCESS s1_parent = smss_s1 ? smss_s1 : PsSmssProcess;
+    PsSubsystemProcess = start_boot_user(
+        csrss_img, csrss_cmd, s1_parent, SepCreateSystemToken(1), 0x61, 13,
+        PROCESS_PRIORITY_CLASS_HIGH, FALSE, &g_subsystem_thread);
+    PsWinlogonProcess = start_boot_user(
+        winlogon_img, L"winlogon.exe", s1_parent, SepCreateSystemToken(1),
+        0x00, 13, PROCESS_PRIORITY_CLASS_HIGH, FALSE, nullptr);
+
+    PsFontDrvHost0Process = start_boot_user(
+        fontdrv_img, L"\"fontdrvhost.exe\"",
+        PsWininitProcess ? PsWininitProcess : PsInitialSystemProcess,
+        SepCreateFontDriverToken(0), 0x00, 8, PROCESS_PRIORITY_CLASS_NORMAL,
+        FALSE, nullptr);
+    PsFontDrvHost1Process = start_boot_user(
+        fontdrv_img, L"\"fontdrvhost.exe\"",
+        PsWinlogonProcess ? PsWinlogonProcess : PsInitialSystemProcess,
+        SepCreateFontDriverToken(1), 0x00, 8, PROCESS_PRIORITY_CLASS_NORMAL,
+        FALSE, nullptr);
+    PsDwmProcess = start_boot_user(
+        dwm_img, L"\"dwm.exe\"",
+        PsWinlogonProcess ? PsWinlogonProcess : PsInitialSystemProcess,
+        SepCreateDwmToken(1), 0x00, 13, PROCESS_PRIORITY_CLASS_HIGH, FALSE,
+        nullptr);
+
+    LARGE_INTEGER smss_wait = {.QuadPart = -5000000ll};
+    if (smss_s0_thread) {
+      PspResumeThread(smss_s0_thread);
+      ObDereferenceObject(smss_s0_thread);
+    }
+    if (smss_s1_thread) {
+      PspResumeThread(smss_s1_thread);
+      ObDereferenceObject(smss_s1_thread);
+    }
+    if (smss_s0) {
+      KeWaitForSingleObject(&smss_s0->ExitEvent, Executive, KernelMode, FALSE,
+                            &smss_wait);
+      ObDereferenceObject(smss_s0);
+      if (smss_s0_pid)
+        PspReserveId(smss_s0_pid);
+    }
+    if (smss_s1) {
+      KeWaitForSingleObject(&smss_s1->ExitEvent, Executive, KernelMode, FALSE,
+                            &smss_wait);
+      ObDereferenceObject(smss_s1);
+      if (smss_s1_pid)
+        PspReserveId(smss_s1_pid);
+    }
+
+    PEPROCESS boot_procs[] = {
+      PsSmssProcess,         PsCsrssSession0Process, PsWininitProcess,
+      PsSubsystemProcess,    PsWinlogonProcess,      PsFontDrvHost0Process,
+      PsFontDrvHost1Process, PsDwmProcess,
+    };
+    for (ULONG wait_ms = 0; wait_ms < 500; wait_ms++) {
+      BOOLEAN pending = FALSE;
+      for (ULONG i = 0; i < RTL_NUMBER_OF(boot_procs); i++) {
+        if (boot_procs[i] && MiUserShadowExePending(boot_procs[i])) {
+          pending = TRUE;
+          break;
+        }
+      }
+      if (!pending)
+        break;
+      LARGE_INTEGER tick = {.QuadPart = -10000ll};
+      KeDelayExecutionThread(KernelMode, FALSE, &tick);
+    }
+
+    SD_BLOB *sd = nullptr;
     if (NT_SUCCESS(SeSdFromBytes(system_only, sizeof(system_only), &sd)))
-        ObAttachSecurity(PsInitialSystemProcess, sd);
+      ObAttachSecurity(PsInitialSystemProcess, sd);
 }
 
 /* the process and the thread that own the window of the desktop. */
@@ -1793,6 +2728,17 @@ void PsInitialize(void)
     InitializeListHead(&PsActiveProcessHead);
     g_cid_capacity = 65536 / 4;
     g_cid_table = ExAllocatePool2(POOL_FLAG_NON_PAGED, g_cid_capacity * sizeof(PVOID), KI_TAG('P', 's', 'C', 'i'));
+    g_win_cid_table = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*g_win_cid_table), KI_TAG('P', 's', 'C', 't'));
+    g_win_cid_l1 = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, KI_TAG('P', 's', 'C', '1'));
+    g_win_cid_l0 = ExAllocatePool2(POOL_FLAG_NON_PAGED, g_cid_capacity * sizeof(PSP_WIN_CID_ENTRY), KI_TAG('P', 's', 'C', '0'));
+    if (g_win_cid_table && g_win_cid_l1 && g_win_cid_l0) {
+      g_win_cid_table->NextHandleNeedingPool = g_cid_capacity * 4u;
+      g_win_cid_table->TableCode = (ULONG64)(ULONG_PTR)g_win_cid_l1 | 1ull;
+      InitializeListHead(&g_win_cid_table->HandleTableList);
+      ULONG buckets = g_cid_capacity / 256u;
+      for (ULONG b = 0; b < buckets; b++)
+        g_win_cid_l1[b] = (ULONG64)(ULONG_PTR)(g_win_cid_l0 + b * 256u);
+    }
 
     OBJECT_TYPE_INITIALIZER init = {};
     init.ValidAccessMask = PROCESS_ALL_ACCESS;
@@ -1818,14 +2764,18 @@ void PsInitialize(void)
     InitializeListHead(&system->Pcb.ThreadListHead);
     InitializeListHead(&system->ThreadListHead);
     ObInitializeHandleTable(&system->HandleTable);
+    system->HandleTable.QuotaProcess = system;
+    system->HandleTable.UniqueProcessId = 4u;
     system->ObjectTable = &system->HandleTable;
     system->SystemProcess = TRUE;
+    system->Protection = 0x72;
     system->Pcb.BasePriority = 8;
     system->PriorityClass = PROCESS_PRIORITY_CLASS_NORMAL;
     system->UniqueProcessId = (HANDLE)4;
     /* the system process is as old as the boot. */
     system->CreateTime = HalBootInfo->boot_filetime;
     g_cid_table[1] = system;
+    win_cid_set(1, system);
     memcpy(system->ImageFileName, "System", 7);
     /* the mode every process starts from: hard errors raise their box. the win32 side shows the bit inverted. */
     system->DefaultHardErrorMode = 1;
@@ -1833,11 +2783,13 @@ void PsInitialize(void)
     system->Pcb.DirectoryTableBase = g_system_root;
     /* the user half of the system root is the system process's own, where drivers map views as on windows. */
     ExInitializeFastMutex(&system->AddressSpace.Lock);
+    ExInitializeFastMutex(&system->AddressSpace.ShadowLock);
+    system->AddressSpace.CreationLock = &system->AddressCreationLock;
     system->AddressSpace.RootPhys = g_system_root;
     system->AddressSpace.Root = HalPhysmap(g_system_root);
     MiMapSharedPages(&system->AddressSpace);
     KeInitializeEvent(&system->ExitEvent, NotificationEvent, FALSE);
-    InsertTailList(&PsActiveProcessHead, &system->ActiveProcessLinks);
+    InsertTailList(PsActiveProcessList(), &system->ActiveProcessLinks);
     PsInitialSystemProcess = system;
     PsIdleProcess = system;
     KiSwitchAddressSpace(&system->Pcb);

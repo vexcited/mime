@@ -250,6 +250,11 @@ static void NTAPI process_worker(PVOID context)
 /* session 0 processes, the services, take part only in a machine shutdown, not a logoff. */
 static BOOLEAN takes_part(PEPROCESS p)
 {
+    if (p == PsSmssProcess || p == PsCsrssSession0Process ||
+        p == PsWininitProcess || p == PsSubsystemProcess ||
+        p == PsWinlogonProcess || p == PsFontDrvHost0Process ||
+        p == PsFontDrvHost1Process || p == PsDwmProcess)
+        return FALSE;
     return p->SessionId != 0 || (g.Flags & MX_EWX_MACHINE);
 }
 
@@ -258,7 +263,7 @@ static ULONG take_batch(PEPROCESS *out)
 {
     ULONG count = 0, level = 0;
     ULONG64 s = KiAcquireDispatcherLock();
-    for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead; e = e->Flink) {
+    for (PLIST_ENTRY e = PsActiveProcessList()->Flink; e != PsActiveProcessList(); e = e->Flink) {
         PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
         if (p->SystemProcess || p->Terminating || p->Exited || p->ShutdownState || !takes_part(p))
             continue;
@@ -267,7 +272,7 @@ static ULONG take_batch(PEPROCESS *out)
         count++;
     }
     count = 0;
-    for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead && count < MAX_BATCH; e = e->Flink) {
+    for (PLIST_ENTRY e = PsActiveProcessList()->Flink; e != PsActiveProcessList() && count < MAX_BATCH; e = e->Flink) {
         PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
         if (p->SystemProcess || p->Terminating || p->Exited || p->ShutdownState || p->ShutdownLevel != level ||
             !takes_part(p))
@@ -331,7 +336,7 @@ static void NTAPI limit_thread(PVOID context)
 static void reset_taken(void)
 {
     ULONG64 s = KiAcquireDispatcherLock();
-    for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead; e = e->Flink)
+    for (PLIST_ENTRY e = PsActiveProcessList()->Flink; e != PsActiveProcessList(); e = e->Flink)
         CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks)->ShutdownState = 0;
     KiReleaseDispatcherLock(s);
 }
@@ -361,7 +366,7 @@ static void end_everything(void)
     for (;;) {
         PEPROCESS wait_for = nullptr;
         ULONG64 s = KiAcquireDispatcherLock();
-        for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead; e = e->Flink) {
+        for (PLIST_ENTRY e = PsActiveProcessList()->Flink; e != PsActiveProcessList(); e = e->Flink) {
             PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
             if (p->SystemProcess || p->Exited)
                 continue;
@@ -577,12 +582,30 @@ NTSTATUS NTAPI NtInitiatePowerAction(ULONG action, ULONG lightest_state, ULONG f
     return STATUS_NOT_SUPPORTED;
 }
 
+#define SYSTEM_PERFORMANCE_TRACE_INFORMATION 31
 #define SYSTEM_ERROR_PORT_INFORMATION 114
+#define SYSTEM_ELAM_CERTIFICATE_INFORMATION 150
+#define SYSTEM_POOL_LIMIT_INFORMATION 223
 
 NTSTATUS NTAPI NtSetSystemInformation(SYSTEM_INFORMATION_CLASS klass, PVOID info, ULONG length)
 {
+    if ((ULONG)klass == SYSTEM_PERFORMANCE_TRACE_INFORMATION)
+        return EtwSetPerformanceTraceInformation(info, length);
     if ((ULONG)klass == SYSTEM_ERROR_PORT_INFORMATION)
         return ExpSetErrorPort(info, length);
+    if ((ULONG)klass == SYSTEM_ELAM_CERTIFICATE_INFORMATION) {
+        if (length != sizeof(HANDLE))
+            return STATUS_INFO_LENGTH_MISMATCH;
+        if (KeGetPreviousMode() == KernelMode)
+            return STATUS_INVALID_PARAMETER;
+        HANDLE file_handle = nullptr;
+        NTSTATUS st = KiCopyFromUser(&file_handle, info, sizeof(file_handle));
+        if (!NT_SUCCESS(st))
+            return st;
+        return ExpQueryElamCertInfo(file_handle);
+    }
+    if ((ULONG)klass == SYSTEM_POOL_LIMIT_INFORMATION)
+        return ExpSetPoolLimits(info, length);
     if ((ULONG)klass != MX_SYSTEM_SHUTDOWN_REQUEST)
         return STATUS_INVALID_INFO_CLASS;
     MX_SHUTDOWN_REQUEST request;

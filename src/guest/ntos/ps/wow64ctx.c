@@ -3,9 +3,14 @@
 
 #ifdef __x86_64__
 
+void MiUserShadowSanitizeContext32(PEPROCESS process, PETHREAD thread,
+                                   PVOID wow64_ctx);
+ULONG MiUserShadowRestoreEip32(PETHREAD thread, ULONG current_eip,
+                               ULONG requested_eip);
+
 /*
  * ThreadWow64Context: the x86 context of a thread of a wow64 process, read from PspWow64GetContextThread and
- * PspWow64SetContextThread of ntoskrnl 26300. a thread that runs 32-bit code has its x86 registers in its 64-bit
+ * PspWow64SetContextThread of ntoskrnl. a thread that runs 32-bit code has its x86 registers in its 64-bit
  * context. one in the 64-bit layer has them in its cpu area, where wow64cpu keeps the integer and control registers
  * only, until the flag RESET_STATE of the area tells the area holds the floating point state too. the kernel then
  * fills that state from the 64-bit context, with xmm0 to xmm5 cleared since 64-bit code does not keep them.
@@ -17,9 +22,7 @@
 #define X86_FLOATING_POINT 0x10008
 #define X86_DEBUG_REGISTERS 0x10010
 #define X86_EXTENDED_REGISTERS 0x10020
-#define X86_XSTATE 0x10040
 #define X86_CONTEXT_LENGTH 0x2CC
-#define WOW64_X86_FEATURES 0x40000000000009FCull
 
 static BOOLEAN has(ULONG flags, ULONG part)
 {
@@ -313,8 +316,11 @@ NTSTATUS PspWow64GetContextThread(PETHREAD thread, PVOID context, ULONG length)
                 out.ContextFlags |= CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE;
         }
     }
-    if (NT_SUCCESS(status))
-        status = KiCopyToUser(context, &out, sizeof(out));
+    if (NT_SUCCESS(status)) {
+      MiUserShadowSanitizeContext32((PEPROCESS)thread->Tcb.Process, thread,
+                                    &out);
+      status = KiCopyToUser(context, &out, sizeof(out));
+    }
     if (suspended)
         PspResumeThread(thread);
     return status;
@@ -339,16 +345,28 @@ NTSTATUS PspWow64SetContextThread(PETHREAD thread, PVOID context, ULONG length)
         status = cpu_area(thread, &area_flags, &area, FALSE);
     ULONG parts = 0;
     if (NT_SUCCESS(status) && a.SegCs == 0x23) {
-        parts = ctx_to_amd64(flags, &in, &a);
-    } else if (NT_SUCCESS(status)) {
-        if (!(area_flags & WOW64_CPURESERVED_FLAG_RESET_STATE))
-            complete_area(&a, &area, &area_flags);
-        ULONG kept = area.ContextFlags;
-        copy_x86(&area, flags, &in);
-        area.ContextFlags |= kept;
-        if (has(flags, X86_DEBUG_REGISTERS))
-            parts = ctx_to_amd64(X86_DEBUG_REGISTERS, &in, &a);
-        status = cpu_area(thread, &area_flags, &area, TRUE);
+      if (has(flags, X86_CONTROL)) {
+        ULONG restored =
+          MiUserShadowRestoreEip32(thread, (ULONG)a.Rip, in.Eip);
+        if (restored)
+          in.Eip = restored;
+      }
+      parts = ctx_to_amd64(flags, &in, &a);
+    }
+    else if (NT_SUCCESS(status)) {
+      if (!(area_flags & WOW64_CPURESERVED_FLAG_RESET_STATE))
+        complete_area(&a, &area, &area_flags);
+      if (has(flags, X86_CONTROL)) {
+        ULONG restored = MiUserShadowRestoreEip32(thread, area.Eip, in.Eip);
+        if (restored)
+          in.Eip = restored;
+      }
+      ULONG kept = area.ContextFlags;
+      copy_x86(&area, flags, &in);
+      area.ContextFlags |= kept;
+      if (has(flags, X86_DEBUG_REGISTERS))
+        parts = ctx_to_amd64(X86_DEBUG_REGISTERS, &in, &a);
+      status = cpu_area(thread, &area_flags, &area, TRUE);
     }
     if (NT_SUCCESS(status) && parts)
         status = PsSetUserContextThread(thread, &a, CONTEXT_AMD64 | parts);

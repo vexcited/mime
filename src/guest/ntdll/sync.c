@@ -266,7 +266,7 @@ static void bucket_lock(volatile LONG *lock)
     ULONG spins = 0;
     while (__atomic_exchange_n(lock, 1, __ATOMIC_SEQ_CST)) {
         while (__atomic_load_n(lock, __ATOMIC_RELAXED)) {
-            if (++spins < 128 || !USER_SHARED_DATA->MimeReadyThreads)
+            if (++spins < 128)
                 YieldProcessor();
             else
                 NtYieldExecution();

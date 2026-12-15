@@ -27,6 +27,21 @@ typedef struct OB_TYPE_REFERENCE {
 static POBJECT_TYPE g_types[OB_TYPE_SLOTS];
 static ULONG g_type_extra = RTL_NUMBER_OF(ObpTypeReference);
 static KSPIN_LOCK g_namespace_lock;
+static UCHAR g_ob_header_cookie = 0x5Au;
+static POBJECT_TYPE *g_win_type_table;
+
+void ObAdoptWinTypeTable(POBJECT_TYPE *table, PUCHAR cookie_slot)
+{
+  if (cookie_slot)
+    *cookie_slot = g_ob_header_cookie;
+  if (!table)
+    return;
+  g_win_type_table = table;
+  for (ULONG i = 0; i < OB_TYPE_SLOTS; i++) {
+    if (g_types[i])
+      g_win_type_table[g_types[i]->TypeIndex] = g_types[i];
+  }
+}
 
 static const OB_TYPE_REFERENCE *type_reference(PCWSTR name)
 {
@@ -36,26 +51,58 @@ static const OB_TYPE_REFERENCE *type_reference(PCWSTR name)
     return nullptr;
 }
 
+static GENERIC_MAPPING mapping_of(PCWSTR name, ACCESS_MASK all);
+
 POBJECT_TYPE ObCreateObjectType(PCWSTR name, const OBJECT_TYPE_INITIALIZER *init)
 {
-    POBJECT_TYPE type = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(OBJECT_TYPE), KI_TAG('O', 'b', 'T', 'y'));
-    if (!type)
-        return nullptr;
-    size_t len = wcslen(name);
-    if (len >= RTL_NUMBER_OF(type->NameBuffer))
-        len = RTL_NUMBER_OF(type->NameBuffer) - 1;
-    memcpy(type->NameBuffer, name, len * sizeof(WCHAR));
-    type->NameBuffer[len] = 0;
-    RtlInitUnicodeString(&type->Name, type->NameBuffer);
-    type->Init = *init;
-    const OB_TYPE_REFERENCE *reference = type_reference(type->NameBuffer);
-    if (reference && g_types[reference->Index - OB_TYPE_FIRST_INDEX])
-        reference = nullptr;
-    type->Index = reference ? (ULONG)reference->Index - OB_TYPE_FIRST_INDEX : g_type_extra++;
-    if (type->Index < OB_TYPE_SLOTS)
-        g_types[type->Index] = type;
-    ExpNoteObjectType(type);
-    return type;
+  POBJECT_TYPE type = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(OBJECT_TYPE),
+                                      KI_TAG('O', 'b', 'T', 'y'));
+  if (!type)
+    return nullptr;
+  InitializeListHead(&type->TypeList);
+  InitializeListHead(&type->CallbackList);
+  size_t len = wcslen(name);
+  if (len >= RTL_NUMBER_OF(type->NameBuffer))
+    len = RTL_NUMBER_OF(type->NameBuffer) - 1;
+  memcpy(type->NameBuffer, name, len * sizeof(WCHAR));
+  type->NameBuffer[len] = 0;
+  RtlInitUnicodeString(&type->Name, type->NameBuffer);
+  type->Init = *init;
+  const OB_TYPE_REFERENCE *reference = type_reference(type->NameBuffer);
+  if (reference && g_types[reference->Index - OB_TYPE_FIRST_INDEX])
+    reference = nullptr;
+  type->Index = reference ? (ULONG)reference->Index - OB_TYPE_FIRST_INDEX
+                          : g_type_extra++;
+  type->TypeIndex = (UCHAR)(reference ? reference->Index
+                                      : (type->Index + OB_TYPE_FIRST_INDEX));
+
+  type->TypeInfo.Length = sizeof(WINDOWS_OBJECT_TYPE_INITIALIZER);
+  if (!_wcsicmp(type->NameBuffer, L"Process") ||
+      !_wcsicmp(type->NameBuffer, L"Thread") ||
+      !_wcsicmp(type->NameBuffer, L"Desktop")) {
+    type->TypeInfo.ObjectTypeFlags |= 0x40u;
+  }
+  GENERIC_MAPPING gm = mapping_of(type->NameBuffer, init->ValidAccessMask);
+  type->TypeInfo.GenericMapping[0] = gm.GenericRead;
+  type->TypeInfo.GenericMapping[1] = gm.GenericWrite;
+  type->TypeInfo.GenericMapping[2] = gm.GenericExecute;
+  type->TypeInfo.GenericMapping[3] = gm.GenericAll;
+  type->TypeInfo.ValidAccessMask = init->ValidAccessMask;
+  type->TypeInfo.PoolType = init->PoolType;
+  type->TypeInfo.DefaultNonPagedPoolCharge = init->DefaultObjectSize;
+
+  UCHAR tag[4] = {' ', ' ', ' ', ' '};
+  for (ULONG i = 0; i < 4u && i < len; i++)
+    tag[i] = (UCHAR)type->NameBuffer[i];
+  type->Key = (ULONG)tag[0] | ((ULONG)tag[1] << 8) | ((ULONG)tag[2] << 16) |
+              ((ULONG)tag[3] << 24);
+
+  if (type->Index < OB_TYPE_SLOTS)
+    g_types[type->Index] = type;
+  if (g_win_type_table)
+    g_win_type_table[type->TypeIndex] = type;
+  ExpNoteObjectType(type);
+  return type;
 }
 
 /* NtQueryObject's type information, in Windows' layout. */
@@ -131,8 +178,10 @@ static ULONG build_type_information(POBJECT_TYPE type, const OB_TYPE_REFERENCE *
     info->TypeName.MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
     info->TypeName.Buffer = (PWSTR)(user_base + sizeof(*info));
     if (type) {
-        info->TotalNumberOfObjects = info->HighWaterNumberOfObjects = (ULONG)type->TotalObjects;
-        info->TotalNumberOfHandles = info->HighWaterNumberOfHandles = (ULONG)type->TotalHandles;
+      info->TotalNumberOfObjects = (ULONG)type->TotalObjects;
+      info->TotalNumberOfHandles = (ULONG)type->TotalHandles;
+      info->HighWaterNumberOfObjects = (ULONG)type->HighWaterObjects;
+      info->HighWaterNumberOfHandles = (ULONG)type->HighWaterHandles;
     }
     if (reference) {
         info->InvalidAttributes = reference->InvalidAttributes;
@@ -156,7 +205,7 @@ static ULONG build_type_information(POBJECT_TYPE type, const OB_TYPE_REFERENCE *
 }
 
 /*
- * ObjectTypeInformation, measured on windows 11 26300: the block and the name with its nul, in a room rounded up to
+ * ObjectTypeInformation: the block and the name with its nul, in a room rounded up to
  * eight bytes that the returned length always tells; the bytes of the rounding are not written.
  */
 NTSTATUS ObQueryTypeInformation(POBJECT_TYPE type, PVOID info, ULONG length, PULONG returned)
@@ -174,18 +223,19 @@ NTSTATUS ObQueryTypeInformation(POBJECT_TYPE type, PVOID info, ULONG length, PUL
 }
 
 /*
- * ObjectTypesInformation: the count, then each type's information, each aligned to eight bytes. measured on windows
- * 11 26300: less than the count's room is told eight bytes, and a room too short still gets the count and the types
+ * ObjectTypesInformation: the count, then each type's information, each aligned to eight bytes. less than the count's room is told eight bytes, and a room too short still gets the count and the types
  * that fit whole.
  */
 NTSTATUS ObQueryAllTypesInformation(PVOID info, ULONG length, PULONG returned)
 {
-    ULONG need = 8, count = 0;
-    if (length < need) {
-        if (returned)
-            KiCopyToUser(returned, &need, sizeof(need));
-        return STATUS_INFO_LENGTH_MISMATCH;
-    }
+  ULONG need = 8;
+  ULONG count = 0;
+
+  if (length < sizeof(ULONG)) {
+    if (returned)
+      KiCopyToUser(returned, &need, sizeof(need));
+    return STATUS_INFO_LENGTH_MISMATCH;
+  }
     PUCHAR answer = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8 + OB_TYPE_SLOTS * (sizeof(OB_TYPE_INFORMATION) + 0x48),
                                     KI_TAG('O', 'b', 'Q', 't'));
     if (!answer)
@@ -228,23 +278,46 @@ NTSTATUS ObCreateObject(POBJECT_TYPE type, POBJECT_ATTRIBUTES attributes, KPROCE
     OBJECT_HEADER *h = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(OBJECT_HEADER) + body_size, KI_TAG('O', 'b', 'j', ' '));
     if (!h)
         return STATUS_INSUFFICIENT_RESOURCES;
-    h->PointerCount = 1;
-    h->HandleCount = 0;
+    PVOID body = HEADER_TO_OBJECT(h);
     h->Type = type;
     h->Directory = nullptr;
     h->Name = (UNICODE_STRING){};
     h->Flags = OB_FLAG_SD_PENDING;
     h->Pad = 0;
+    h->Pad2 = 0;
+    h->PointerCount = 1;
+    h->HandleCount = 0;
+    h->Lock = 0;
+    h->TypeIndex = (UCHAR)(type->TypeIndex ^ g_ob_header_cookie ^
+                           (UCHAR)(((ULONG_PTR)body - 0x30u) >> 8));
+    h->TraceFlags = 0;
+    h->InfoMask = 0;
+    h->WinFlags = 0;
+    h->Spare = 0;
+    h->QuotaBlockCharged = nullptr;
     /* no descriptor yet: one that is never assigned must not be read out of what the pool held before. */
     h->Reserved = 0;
     if (attributes) {
-        if (attributes->Attributes & OBJ_PERMANENT)
-            h->Flags |= OB_FLAG_PERMANENT;
-        if (attributes->Attributes & OBJ_KERNEL_HANDLE)
-            h->Flags |= OB_FLAG_KERNEL;
+      if (attributes->Attributes & OBJ_PERMANENT) {
+        h->Flags |= OB_FLAG_PERMANENT;
+        h->WinFlags |= 0x10u;
+      }
+      if (attributes->Attributes & OBJ_KERNEL_HANDLE) {
+        h->Flags |= OB_FLAG_KERNEL;
+        h->WinFlags |= 0x02u;
+      }
+      if (attributes->Attributes & OBJ_EXCLUSIVE) {
+        h->Flags |= OB_FLAG_EXCLUSIVE;
+        h->WinFlags |= 0x08u;
+      }
     }
-    __atomic_add_fetch(&type->TotalObjects, 1, __ATOMIC_RELAXED);
-    *object = HEADER_TO_OBJECT(h);
+    LONG objs = __atomic_add_fetch(&type->TotalObjects, 1, __ATOMIC_RELAXED);
+    LONG peak = __atomic_load_n(&type->HighWaterObjects, __ATOMIC_RELAXED);
+    while (objs > peak && !__atomic_compare_exchange_n(
+                              &type->HighWaterObjects, &peak, objs, TRUE,
+                              __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      ;
+    *object = body;
     return STATUS_SUCCESS;
 }
 
@@ -508,7 +581,7 @@ static NTSTATUS lookup_name(PUNICODE_STRING name, HANDLE root, ULONG attributes,
             ExFreePool(path);
             return st;
         }
-        /* measured on windows 11 26300: a name under a directory does not begin with a backslash. */
+        /* a name under a directory does not begin with a backslash. */
         if (name->Length >= sizeof(WCHAR) && name->Buffer[0] == '\\') {
             ObDereferenceObject(current);
             ExFreePool(path);
@@ -718,6 +791,7 @@ NTSTATUS ObCreateSymbolicLinkObject(PCUNICODE_STRING link, PCUNICODE_STRING targ
             sl->Target.Buffer[target->Length / sizeof(WCHAR)] = 0;
             sl->Target.Length = target->Length;
             sl->Target.MaximumLength = (USHORT)(target->Length + sizeof(WCHAR));
+            KeQuerySystemTime(&sl->CreationTime);
             UNICODE_STRING leaf = {(USHORT)((len - slash) * 2), (USHORT)((len - slash) * 2), (PWSTR)buf + slash};
             if (permanent)
                 OBJECT_TO_HEADER(sl)->Flags |= OB_FLAG_PERMANENT;

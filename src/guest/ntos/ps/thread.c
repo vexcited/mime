@@ -18,17 +18,34 @@
 static LIST_ENTRY g_dead_threads;
 static KEVENT g_reap_event;
 static BOOLEAN g_reaper_started;
-static ETHREAD g_idle_thread;
+static HANDLE g_idle_synth_tids[MAXIMUM_PROCESSORS];
+
+HANDLE PsIdleSynthesizedTid(ULONG cpu)
+{
+  return cpu < RTL_NUMBER_OF(g_idle_synth_tids) ? g_idle_synth_tids[cpu]
+                                                : nullptr;
+}
+
+static void initialize_idle_ab(PETHREAD idle)
+{
+    *(ULONG *)((UCHAR *)idle + 0x404) = 32; /* RealtimePriorityFloor, KeCleanupThreadState indexes by it. */
+    InitializeListHead((PLIST_ENTRY)((UCHAR *)idle + 0x5f0)); /* BoostList. */
+    InitializeListHead((PLIST_ENTRY)((UCHAR *)idle + 0x600)); /* DeboostList. */
+    InitializeListHead((PLIST_ENTRY)((UCHAR *)idle + 0x6b8)); /* OwnerEntryListHead. */
+    InitializeListHead((PLIST_ENTRY)((UCHAR *)idle + 0x6d0)); /* DisownedOwnerEntryListHead. */
+}
 
 static void initialize_idle(PETHREAD idle, PVOID stack_top, PVOID stack_limit, PKPRCB prcb)
 {
     memset(idle, 0, sizeof(*idle));
+    initialize_idle_ab(idle);
     PKTHREAD t = &idle->Tcb;
     t->Header.Type = ThreadObject;
     InitializeListHead(&t->Header.WaitListHead);
     InitializeListHead(&t->MutantListHead);
     InitializeListHead(&t->ApcListHead[0]);
     InitializeListHead(&t->ApcListHead[1]);
+    InitializeListHead(&idle->IrpList);
     KeInitializeTimer(&t->Timer);
     t->Process = &PsInitialSystemProcess->Pcb;
     t->ApcStateProcess = t->Process;
@@ -41,6 +58,18 @@ static void initialize_idle(PETHREAD idle, PVOID stack_top, PVOID stack_limit, P
     t->IdleThread = TRUE;
     t->Processor = (UCHAR)prcb->Number;
     idle->SystemThread = TRUE;
+    t->MiscFlags = (1u << 10);
+    idle->CrossThreadFlags = 0;
+    idle->StartAddress = MiGenuineKernelThreadStart(KiIdleLoopAddress(), TRUE);
+    idle->Win32StartAddress = idle->StartAddress;
+    if (prcb->Number > 0 && prcb->Number < RTL_NUMBER_OF(g_idle_synth_tids)) {
+      HANDLE tid = nullptr;
+      if (NT_SUCCESS(PspAllocateId(PsInitialSystemProcess, &tid))) {
+        PspFreeId(tid);
+        PspReserveId(tid);
+        g_idle_synth_tids[prcb->Number] = tid;
+      }
+    }
     prcb->CurrentThread = t;
 #ifdef __x86_64__
     prcb->RspBase = (ULONG64)t->InitialStack;
@@ -52,7 +81,11 @@ void PsInitializeIdleThread(void)
 {
     InitializeListHead(&g_dead_threads);
     KeInitializeEvent(&g_reap_event, SynchronizationEvent, FALSE);
-    initialize_idle(&g_idle_thread,
+    PETHREAD idle = nullptr;
+    if (!NT_SUCCESS(ObCreateObject(PsThreadTypeObject, nullptr, KernelMode,
+                                   sizeof(ETHREAD), (PVOID *)&idle)))
+      return;
+    initialize_idle(idle,
                     (PVOID)(MIME_KVA_PHYSMAP + HalBootInfo->boot_stack_phys + HalBootInfo->boot_stack_size),
                     (PVOID)(MIME_KVA_PHYSMAP + HalBootInfo->boot_stack_phys), KeGetCurrentPrcb());
 }
@@ -60,12 +93,14 @@ void PsInitializeIdleThread(void)
 /* returns the top of the idle thread's stack, where the secondary processor starts. */
 PVOID PsCreateIdleThread(PKPRCB prcb)
 {
-    PETHREAD idle = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ETHREAD), KI_TAG('I', 'd', 'l', 'e'));
+    PETHREAD idle = nullptr;
+    if (!NT_SUCCESS(ObCreateObject(PsThreadTypeObject, nullptr, KernelMode,
+                                   sizeof(ETHREAD), (PVOID *)&idle)))
+      return nullptr;
     PVOID limit, top;
-    PVOID alloc = idle ? MmAllocateKernelStack(KERNEL_STACK_SIZE, KERNEL_STACK_SIZE, &limit, &top) : nullptr;
+    PVOID alloc = MmAllocateKernelStack(KERNEL_STACK_SIZE, KERNEL_STACK_SIZE, &limit, &top);
     if (!alloc) {
-        if (idle)
-            ExFreePool(idle);
+        ObDereferenceObject(idle);
         return nullptr;
     }
     initialize_idle(idle, top, limit, prcb);
@@ -77,22 +112,43 @@ PVOID PsCreateIdleThread(PKPRCB prcb)
 void PspThreadDelete(PVOID object)
 {
     PETHREAD thread = object;
+    if (thread->Tcb.IdleThread && thread->Tcb.Processor < RTL_NUMBER_OF(g_idle_synth_tids) &&
+        g_idle_synth_tids[thread->Tcb.Processor]) {
+        PspFreeId(g_idle_synth_tids[thread->Tcb.Processor]);
+        g_idle_synth_tids[thread->Tcb.Processor] = nullptr;
+    }
+    if (thread->Cid.UniqueThread) {
+        PspFreeId(thread->Cid.UniqueThread);
+        thread->Cid.UniqueThread = nullptr;
+    }
     if (thread->ThreadListEntry.Flink) {
         PEPROCESS process = CONTAINING_RECORD(thread->Tcb.Process, EPROCESS, Pcb);
         ULONG64 s = KiAcquireDispatcherLock();
         RemoveEntryList(&thread->ThreadListEntry);
         process->GoneKernelTime += thread->Tcb.KernelTime - thread->Tcb.KernelTime % KI_CLOCK_TICK_HNS;
         process->GoneUserTime += thread->Tcb.UserTime - thread->Tcb.UserTime % KI_CLOCK_TICK_HNS;
+        process->GoneCycleTime += thread->Tcb.CycleTime;
         KiReleaseDispatcherLock(s);
     }
-    if (thread->Tcb.StackAllocation)
-        MmFreeKernelStack(thread->Tcb.StackAllocation, thread->Tcb.StackLimit, thread->Tcb.StackAllocationSize);
-    if (thread->Cid.UniqueThread)
-        PspFreeId(thread->Cid.UniqueThread);
+    if (thread->Tcb.StackAllocation) {
+        PVOID alloc = thread->Tcb.StackAllocation;
+        PVOID limit = thread->Tcb.StackLimit;
+        SIZE_T sz = thread->Tcb.StackAllocationSize;
+        thread->Tcb.StackAllocation = nullptr;
+        thread->Tcb.KernelSp = 0;
+        thread->Tcb.InitialStack = nullptr;
+        thread->Tcb.StackBase = nullptr;
+        thread->Tcb.StackLimit = nullptr;
+        MmFreeKernelStack(alloc, limit, sz);
+    }
     SepFreeThreadToken(thread);
+    if (thread->ThreadName.Buffer) {
+      ExFreePool(thread->ThreadName.Buffer);
+      thread->ThreadName.Buffer = nullptr;
+    }
     PspDeleteProperties(&thread->Properties);
     PspTlsRundown(thread);
-    if (thread->Tcb.Process)
+    if (thread->Tcb.Process && !thread->Tcb.IdleThread)
         ObDereferenceObject(thread->Tcb.Process);
 }
 
@@ -131,13 +187,16 @@ void PspReapDeadThreads(void)
         KeSetEvent(&g_reap_event, 0, TRUE);
 }
 
-NTSTATUS PspCreateThread(PEPROCESS process, BOOLEAN system, PKSTART_ROUTINE routine, PVOID context, PETHREAD *out)
+static NTSTATUS allocate_thread(PEPROCESS process, BOOLEAN system,
+                                PKSTART_ROUTINE routine, PVOID context,
+                                PETHREAD *out)
 {
     PETHREAD thread;
     NTSTATUS status = ObCreateObject(PsThreadTypeObject, nullptr, KernelMode, sizeof(ETHREAD), (PVOID *)&thread);
     if (!NT_SUCCESS(status))
         return status;
     memset(thread, 0, sizeof(*thread));
+    InitializeListHead(&thread->IrpList);
     PVOID limit, top;
     PVOID alloc = MmAllocateKernelStack(KERNEL_STACK_SIZE, KERNEL_STACK_RESERVE, &limit, &top);
     if (!alloc) {
@@ -156,26 +215,91 @@ NTSTATUS PspCreateThread(PEPROCESS process, BOOLEAN system, PKSTART_ROUTINE rout
         return status;
     }
     thread->SystemThread = system;
-    thread->StartAddress = (PVOID)routine;
+    thread->Tcb.MiscFlags = (1u << 14) | (system ? (1u << 10) : 0u);
+    if (system)
+      thread->CrossThreadFlags |= 0x10u;
+    PVOID visible_start =
+      system ? MiGenuineKernelThreadStart((PVOID)routine, FALSE)
+             : (PVOID)routine;
+    thread->StartAddress = visible_start;
+    if (system)
+      thread->Win32StartAddress = visible_start;
     thread->CreateTime = KiQueryTickSystemTime();
     thread->IoPriority = 2; /* IoPriorityNormal. */
     thread->PagePriority = 5;
     KiInitializeThread(&thread->Tcb, &process->Pcb, top, limit, routine, context);
-
-    static ULONG64 sequence;
-    ULONG64 s = KiAcquireDispatcherLock();
-    InsertTailList(&process->ThreadListHead, &thread->ThreadListEntry);
-    thread->ListSequence = ++sequence;
-    process->ThreadCount++;
-    KiReleaseDispatcherLock(s);
-
-    /* one reference stays with the running thread until it exits. */
-    ObReferenceObject(thread);
-    /* a new user process's first thread notifies after the process creation callbacks, as PspInsertThread does. */
-    if (system || process->ThreadCount > 1)
-        PspNotifyThread(thread, TRUE);
     *out = thread;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS insert_thread(PEPROCESS process, PETHREAD thread)
+{
+  static ULONG64 sequence;
+  ULONG64 s = KiAcquireDispatcherLock();
+
+  /* the last exiting thread sets Terminating under this same lock. */
+  if (process->Terminating) {
+    KiReleaseDispatcherLock(s);
+    return STATUS_PROCESS_IS_TERMINATING;
+  }
+
+  ObReferenceObject(thread);
+  InsertTailList(&process->Pcb.ThreadListHead, &thread->Tcb.ThreadListEntry);
+  process->Pcb.ActiveThreads++;
+  InsertTailList(&process->ThreadListHead, &thread->ThreadListEntry);
+  thread->ListSequence = ++sequence;
+  process->ThreadCount++;
+  KiReleaseDispatcherLock(s);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS PspCreateThread(PEPROCESS process, BOOLEAN system,
+                         PKSTART_ROUTINE routine, PVOID context, PETHREAD *out)
+{
+  PETHREAD thread;
+  NTSTATUS status = allocate_thread(process, system, routine, context, &thread);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  status = insert_thread(process, thread);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(thread);
+    return status;
+  }
+
+  if (system)
+    PspNotifyThread(thread, TRUE);
+  *out = thread;
+  return STATUS_SUCCESS;
+}
+
+void PspNormalizeKernelThreadStarts(void)
+{
+  ULONG64 s = KiAcquireDispatcherLock();
+  ULONG cpus = HalBootInfo ? HalBootInfo->cpu_count : 1u;
+  if (cpus > MAXIMUM_PROCESSORS)
+    cpus = MAXIMUM_PROCESSORS;
+  for (ULONG i = 0; i < cpus; i++) {
+    PKPRCB prcb = KiProcessorBlock[i];
+    PETHREAD idle = prcb ? (PETHREAD)prcb->IdleThread : nullptr;
+    if (!idle)
+      continue;
+    PVOID mapped = MiGenuineKernelThreadStart(idle->StartAddress, TRUE);
+    idle->StartAddress = mapped;
+    idle->Win32StartAddress = mapped;
+  }
+  if (PsInitialSystemProcess) {
+    PLIST_ENTRY head = &PsInitialSystemProcess->ThreadListHead;
+    for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+      PETHREAD t = CONTAINING_RECORD(e, ETHREAD, ThreadListEntry);
+      if (!t->SystemThread)
+        continue;
+      PVOID mapped = MiGenuineKernelThreadStart(t->StartAddress, FALSE);
+      t->StartAddress = mapped;
+      t->Win32StartAddress = mapped;
+    }
+  }
+  KiReleaseDispatcherLock(s);
 }
 
 NTSTATUS NTAPI PsCreateSystemThread(PHANDLE handle, ULONG access, POBJECT_ATTRIBUTES attributes, HANDLE process,
@@ -200,6 +324,43 @@ NTSTATUS NTAPI PsTerminateSystemThread(NTSTATUS status)
 }
 
 /* enters user mode through the trap frame PspCreateUserThread built. */
+static void notify_initial_images(PEPROCESS process)
+{
+    if (__atomic_exchange_n(&process->InitialImageNotified, TRUE, __ATOMIC_ACQ_REL) ||
+        !PspImageNotifyRegistered())
+        return;
+    if (process->ImageSection && process->SectionBaseAddress) {
+        PSECTION img = process->ImageSection;
+        SIZE_T size = (SIZE_T)img->PageCount << PAGE_SHIFT;
+        if (img->DeviceName.Length && img->FileName.Length) {
+            USHORT total = (USHORT)(img->DeviceName.Length + img->FileName.Length);
+            PWCHAR buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, total + sizeof(WCHAR), KI_TAG('P', 's', 'I', 'n'));
+            if (buf) {
+                memcpy(buf, img->DeviceName.Buffer, img->DeviceName.Length);
+                memcpy((PUCHAR)buf + img->DeviceName.Length, img->FileName.Buffer, img->FileName.Length);
+                buf[total / sizeof(WCHAR)] = 0;
+                UNICODE_STRING full = {total, (USHORT)(total + sizeof(WCHAR)), buf};
+                PspNotifyImage(&full, process, process->SectionBaseAddress, size, img->File);
+                ExFreePool(buf);
+            } else {
+                PspNotifyImage(&img->FileName, process, process->SectionBaseAddress, size, img->File);
+            }
+        } else {
+            PspNotifyImage(&img->FileName, process, process->SectionBaseAddress, size, img->File);
+        }
+    }
+    if (process->SystemDll && process->SystemDll->Section && process->NtdllBase) {
+        PSECTION ntdll = process->SystemDll->Section;
+        PspNotifyImage(&ntdll->FileName, process, process->NtdllBase,
+                       (SIZE_T)ntdll->PageCount << PAGE_SHIFT, ntdll->File);
+    }
+    if (process->Machine == IMAGE_FILE_MACHINE_I386 && PspWow64NtdllSection &&
+        process->Peb && process->Peb->SparePointers[0]) {
+        PspNotifyImage(&PspWow64NtdllSection->FileName, process, process->Peb->SparePointers[0],
+                       (SIZE_T)PspWow64NtdllSection->PageCount << PAGE_SHIFT, PspWow64NtdllSection->File);
+    }
+}
+
 static void user_thread_startup(PVOID context)
 {
     PKTHREAD thread = KiCurrentThread();
@@ -207,6 +368,8 @@ static void user_thread_startup(PVOID context)
     PEPROCESS process = (PEPROCESS)thread->Process;
     PETHREAD ethread = (PETHREAD)thread;
     process->TokenFrozen = TRUE;
+    thread->PreviousMode = KernelMode;
+    notify_initial_images(process);
     thread->PreviousMode = UserMode;
     if (ethread->FirstEntryContext) {
         CONTEXT start;
@@ -249,14 +412,14 @@ static ULONG xstate_area_length(ULONG64 features)
 
 /*
  * the cpu area of a 32-bit thread, read from PspWow64SetupCpuArea, PspWow64InitThread and PspWow64InitThreadGuestx86
- * of ntoskrnl 26300 and RtlInitializeExtendedContext2 of its ntdll: the flags and machine, the x86 context, a
+ * of ntoskrnl and RtlInitializeExtendedContext2 of its ntdll: the flags and machine, the x86 context, a
  * CONTEXT_EX and, when the processor has extended state x86 code may use, an xsave area. it sits at the top of the
  * 64-bit stack, which ends below it. ntdll's RtlWow64GetCpuAreaInfo finds each part from the shared page the same way.
  */
 #define WOW64_X86_FEATURES 0x40000000000009FCull
 #define I386_CONTEXT_LENGTH 0x2CC
 
-/* CONTEXT_EX of 26300, which ends with a chunk for the kernel's shadow stack. */
+/* CONTEXT_EX, which ends with a chunk for the kernel's shadow stack. */
 typedef struct {
     CONTEXT_CHUNK All, Legacy, XState, KernelCet;
 } CONTEXT_EX_CHUNKS;
@@ -382,7 +545,7 @@ extern FAST_MUTEX PspSharedSlotLock;
 
 /*
  * the slot of 64 bytes each thread has in a page of zeros mapped once into its process, which the teb names in
- * SchedulerSharedDataSlot on 26300. called in the address space of the process.
+ * SchedulerSharedDataSlot. called in the address space of the process.
  */
 NTSTATUS PspAssignSharedSlot(PEPROCESS process, PETHREAD thread)
 {
@@ -416,9 +579,24 @@ NTSTATUS PspAssignSharedSlot(PEPROCESS process, PETHREAD thread)
 #define THREAD_CREATE_FLAGS_LOADER_WORKER 0x00000010
 #define THREAD_CREATE_FLAGS_SKIP_LOADER_INIT 0x00000020
 
-/* allocates the user stack and teb, then creates the kernel half of the thread. flags are NtCreateThreadEx's. */
-NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter, ULONG flags,
-                             SIZE_T stack_reserve, SIZE_T stack_commit, PETHREAD *out)
+static void free_user_regions(PEPROCESS process, PVOID stack,
+                              PVOID native_stack, PVOID teb)
+{
+  if (teb && MiFreeTeb(process, teb, MIME_TEB_SIZE))
+    teb = nullptr;
+
+  PVOID regions[] = {stack, native_stack, teb};
+  for (ULONG i = 0; i < RTL_NUMBER_OF(regions); i++) {
+    SIZE_T size = 0;
+    if (regions[i])
+      MiFreeVirtual(process, &regions[i], &size, MEM_RELEASE);
+  }
+}
+
+static NTSTATUS prepare_user_thread(PEPROCESS process, PVOID start,
+                                    PVOID parameter, ULONG flags,
+                                    SIZE_T stack_reserve, SIZE_T stack_commit,
+                                    BOOLEAN first, PETHREAD *out)
 {
     PPSP_SYSTEM_DLL dll = process->SystemDll;
     if (!dll)
@@ -447,7 +625,6 @@ NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter, UL
         stack_reserve = (stack_commit + 0xFFFFF) & ~(SIZE_T)0xFFFFF;
     stack_reserve = (stack_reserve + 0xFFFF) & ~(SIZE_T)0xFFFF;
 
-    BOOLEAN first = process->ThreadCount == 0;
     PKPROCESS saved = KiCurrentThread()->ApcStateProcess;
     KiAttachProcess(&process->Pcb);
 
@@ -476,18 +653,11 @@ NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter, UL
         status = MiAllocateVirtual(process, &native_stack, &native_size, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
                                    PAGE_READWRITE);
     if (!NT_SUCCESS(status)) {
+        free_user_regions(process, stack, native_stack, teb_va);
         KiAttachProcess(saved);
         return status;
     }
 
-    PETHREAD thread;
-    status = PspCreateThread(process, FALSE, user_thread_startup, nullptr, &thread);
-    if (!NT_SUCCESS(status)) {
-        KiAttachProcess(saved);
-        return status;
-    }
-    thread->UserStackAllocation = stack;
-    thread->UserStackSize = stack_reserve;
     /*
      * like RtlCreateUserStack and MiCheckForUserStackOverflow: the commit is at the top with a guard page below it,
      * and touching the guard commits it and moves the guard one page down, see MiGrowUserStack. the bottom of the
@@ -516,14 +686,22 @@ NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter, UL
         if (part)
             status = MiAllocateVirtual(process, &at, &part, MEM_COMMIT, parts[i].Protect);
     }
+    PETHREAD thread;
+    if (NT_SUCCESS(status))
+      status = allocate_thread(process, FALSE, user_thread_startup, nullptr,
+                               &thread);
     if (!NT_SUCCESS(status)) {
+        free_user_regions(process, stack, native_stack, teb_va);
         KiAttachProcess(saved);
         return status;
     }
+    thread->UserStackAllocation = stack;
+    thread->UserStackSize = stack_reserve;
     thread->UserStackGuard = last_guard;
     PVOID stack_limit = (PVOID)committed;
     thread->NativeStackAllocation = native_stack;
     thread->NativeStackSize = native_stack ? native_size : 0;
+    thread->StartAddress = user_start;
     thread->Win32StartAddress = start;
     thread->Tcb.Teb = teb_va;
 
@@ -542,7 +720,7 @@ NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter, UL
     /* a 64-bit kernelbase leaves TlsLinks empty, like windows. a 32-bit one links the tebs through it. */
     if (process->Machine == IMAGE_FILE_MACHINE_I386)
         InitializeListHead(&teb->TlsLinks);
-    /* like MmCreateTeb on 26300: the OS/2 version of the tib, no transaction context, and a state for RtlRandom. */
+    /* like MmCreateTeb: the OS/2 version of the tib, no transaction context, and a state for RtlRandom. */
     teb->NtTib.FiberData = (PVOID)0x1e00;
     teb->TxFsContext = 0xfffe;
     teb->RngState[0] = MiRandom();
@@ -561,8 +739,10 @@ NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter, UL
                   (flags & THREAD_CREATE_FLAGS_SKIP_LOADER_INIT ? 0x4000 : 0) |
                   (first ? 0x0400 : 0); /* InitialThread. */
     teb->SameTebFlags = same;
-    if (flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
+    if (flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER) {
         thread->HideFromDebugger = TRUE;
+        thread->CrossThreadFlags |= 0x4u;
+    }
 
     /*
      * initial context consumed by LdrInitializeThunk, then NtContinue'd into RtlUserThreadStart. windows 11 starts a
@@ -594,12 +774,47 @@ NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter, UL
     thread->FirstEntryStack = sp;
     KiAttachProcess(saved);
 
-    if (!(flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED))
-        KiStartThread(&thread->Tcb);
-    else
+    if (flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED)
         thread->Tcb.SuspendCount = 1;
     *out = thread;
     return STATUS_SUCCESS;
+}
+
+NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter,
+                             ULONG flags, SIZE_T stack_reserve,
+                             SIZE_T stack_commit, PETHREAD *out)
+{
+  NTSTATUS status = PsAcquireProcessExitSynchronization(process);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ULONG64 s = KiAcquireDispatcherLock();
+  BOOLEAN terminating = process->Terminating;
+  BOOLEAN first = process->ThreadCount == 0;
+  KiReleaseDispatcherLock(s);
+
+  PETHREAD thread = nullptr;
+  if (terminating)
+    status = STATUS_PROCESS_IS_TERMINATING;
+  else
+    status = prepare_user_thread(process, start, parameter, flags,
+                                 stack_reserve, stack_commit, first, &thread);
+  if (NT_SUCCESS(status))
+    status = insert_thread(process, thread);
+  PsReleaseProcessExitSynchronization(process);
+
+  if (!NT_SUCCESS(status)) {
+    if (thread)
+      ObDereferenceObject(thread);
+    return status;
+  }
+
+  if (!first)
+    PspNotifyThread(thread, TRUE);
+  if (!(flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED))
+    KiStartThread(&thread->Tcb);
+  *out = thread;
+  return STATUS_SUCCESS;
 }
 
 /* temporarily switches the current thread to another address space. */
@@ -617,13 +832,41 @@ void KiAttachProcess(PKPROCESS process)
 
 void NTAPI KeStackAttachProcess(PRKPROCESS process, PVOID state)
 {
-    *(PKPROCESS *)state = KiCurrentThread()->ApcStateProcess;
-    KiAttachProcess(process);
+  PKTHREAD t = KiCurrentThread();
+  PKAPC_STATE s = (PKAPC_STATE)state;
+  memset(s, 0, sizeof(*s));
+  if (t->ApcStateProcess == process) {
+    s->Process = (PKPROCESS)(ULONG_PTR)1;
+    return;
+  }
+  if (t->ApcStateIndex == 0) {
+    t->SavedApcProcess = t->ApcStateProcess;
+    InitializeListHead(&t->SavedApcListHead[0]);
+    InitializeListHead(&t->SavedApcListHead[1]);
+    t->ApcStateIndex = 1;
+    s->Process = nullptr;
+  }
+  else {
+    s->Process = t->ApcStateProcess;
+  }
+  KiAttachProcess(process);
 }
 
 void NTAPI KeUnstackDetachProcess(PVOID state)
 {
-    KiAttachProcess(*(PKPROCESS *)state);
+  PKTHREAD t = KiCurrentThread();
+  PKAPC_STATE s = (PKAPC_STATE)state;
+  if (s->Process == (PKPROCESS)(ULONG_PTR)1)
+    return;
+  if (!s->Process) {
+    PKPROCESS orig = t->SavedApcProcess ? t->SavedApcProcess : t->Process;
+    t->SavedApcProcess = nullptr;
+    t->ApcStateIndex = 0;
+    KiAttachProcess(orig);
+  }
+  else {
+    KiAttachProcess(s->Process);
+  }
 }
 
 void PspProcessExit(PEPROCESS process);
@@ -670,17 +913,8 @@ static void release_user_memory(PEPROCESS process, PETHREAD thread)
         if (thread->Tcb.Teb32)
             unlink_tls_links((PUCHAR)thread->Tcb.Teb32 + MIME_TEB32_TLS_LINKS, sizeof(ULONG));
     }
-    /* a teb among the others gives its pages back, one that is an allocation of its own goes whole. */
-    PVOID teb = thread->Tcb.Teb;
-    if (teb && MiFreeTeb(process, teb, MIME_TEB_SIZE))
-        teb = nullptr;
-    PVOID regions[] = {thread->UserStackAllocation, thread->NativeStackAllocation, teb};
-    for (ULONG i = 0; i < sizeof(regions) / sizeof(regions[0]); i++) {
-        PVOID base = regions[i];
-        SIZE_T size = 0;
-        if (base)
-            MiFreeVirtual(process, &base, &size, MEM_RELEASE);
-    }
+    free_user_regions(process, thread->UserStackAllocation,
+                      thread->NativeStackAllocation, thread->Tcb.Teb);
     thread->UserStackAllocation = nullptr;
     thread->NativeStackAllocation = nullptr;
 }
@@ -690,6 +924,8 @@ void PspExitThread(NTSTATUS status)
 {
     PETHREAD thread = PsCurrentThread();
     PEPROCESS process = PsCurrentProcess();
+    if (thread->Cid.UniqueThread)
+        PspClearWinCid(thread->Cid.UniqueThread);
     KeGetPcr()->Irql = PASSIVE_LEVEL;
     KiEnableInterrupts();
 
@@ -711,7 +947,7 @@ void PspExitThread(NTSTATUS status)
     }
 
     /*
-     * like PspExitThread of ntoskrnl 26300, the stacks and teb stay while the process is ended: its other threads
+     * like PspExitThread of ntoskrnl, the stacks and teb stay while the process is ended: its other threads
      * may still run and reach them, the thread pool keeps its workers in a list on their stacks, and the address
      * space goes with the process.
      */
@@ -738,6 +974,8 @@ void PspExitThread(NTSTATUS status)
     RemoveEntryList(&thread->Tcb.ThreadListEntry);
     thread->Tcb.Process->ActiveThreads--;
     thread->HasTerminated = TRUE;
+    thread->CrossThreadFlags |= 0x1u;
+    thread->Tcb.MiscFlags &= ~(1u << 14);
     thread->Tcb.Header.SignalState = 1;
     KiSignalWaiters(&thread->Tcb.Header, 0);
     InsertTailList(&g_dead_threads, &thread->DeadLinks);
@@ -1096,7 +1334,7 @@ NTSTATUS NTAPI NtResumeProcess(HANDLE handle)
 static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, ULONG length, PULONG returned);
 
 /*
- * ThreadLastSystemCall, as PspQueryLastCallThread of windows 11 26300 answers it: of another thread that waits in a
+ * ThreadLastSystemCall, as PspQueryLastCallThread of windows 11 answers it: of another thread that waits in a
  * service it entered from user mode, the first argument and the number of that service, then in the longer form how
  * long it has waited. the wait chain traversal of advapi32 learns the numbers of the waits it knows from it.
  */
@@ -1135,50 +1373,145 @@ static NTSTATUS query_last_call(HANDLE handle, PVOID info, ULONG length, PULONG 
     return status;
 }
 
-/* like NtQueryInformationProcess: the probes, the length windows takes for the class, then the thread. */
-NTSTATUS NTAPI NtQueryInformationThread(HANDLE handle, THREADINFOCLASS klass, PVOID info, ULONG length,
+static NTSTATUS query_teb_information(HANDLE handle, PVOID info, ULONG length,
+                                      PULONG returned)
+{
+  if (length != 16)
+    return STATUS_INFO_LENGTH_MISMATCH;
+
+  struct {
+    PVOID TebInformation;
+    ULONG TebOffset;
+    ULONG BytesToRead;
+  } req;
+  NTSTATUS status = KiCopyFromUser(&req, info, sizeof(req));
+  if (!NT_SUCCESS(status))
+    return status;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (mode == UserMode && req.BytesToRead) {
+    if (!KiIsUserRange(req.TebInformation, req.BytesToRead))
+      return STATUS_ACCESS_VIOLATION;
+    UCHAR b;
+    ULONG_PTR cur = (ULONG_PTR)req.TebInformation;
+    ULONG_PTR end = cur + req.BytesToRead - 1;
+    for (;;) {
+      if (!NT_SUCCESS(KiCopyFromUser(&b, (PVOID)cur, 1)) ||
+          !NT_SUCCESS(KiCopyToUser((PVOID)cur, &b, 1)))
+        return STATUS_ACCESS_VIOLATION;
+      ULONG_PTR next = (cur & ~(ULONG_PTR)(PAGE_SIZE - 1)) + PAGE_SIZE;
+      if (next <= cur || next > end)
+        break;
+      cur = next;
+    }
+    if (end > (ULONG_PTR)req.TebInformation) {
+      if (!NT_SUCCESS(KiCopyFromUser(&b, (PVOID)end, 1)) ||
+          !NT_SUCCESS(KiCopyToUser((PVOID)end, &b, 1)))
+        return STATUS_ACCESS_VIOLATION;
+    }
+  }
+
+  PETHREAD thread;
+  status = PsReferenceThreadHandle(
+      handle, THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, &thread);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  if (thread->SystemThread || !thread->Tcb.Teb) {
+    ObDereferenceObject(thread);
+    return STATUS_INVALID_HANDLE;
+  }
+
+  PEPROCESS proc = (PEPROCESS)thread->Tcb.Process;
+  ULONG max_teb = PspIsWow64Process(proc) ? 12344 : 6264;
+  if (!req.BytesToRead || req.TebOffset >= max_teb ||
+      req.BytesToRead > max_teb - req.TebOffset) {
+    ObDereferenceObject(thread);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PVOID src = (PUCHAR)thread->Tcb.Teb + req.TebOffset;
+  if (proc == PsCurrentProcess()) {
+    UCHAR buf[256];
+    ULONG done = 0;
+    while (done < req.BytesToRead) {
+      ULONG chunk = req.BytesToRead - done;
+      if (chunk > sizeof(buf))
+        chunk = sizeof(buf);
+      status = KiCopyFromUser(buf, (PUCHAR)src + done, chunk);
+      if (!NT_SUCCESS(status))
+        break;
+      status = KiCopyToUser((PUCHAR)req.TebInformation + done, buf, chunk);
+      if (!NT_SUCCESS(status))
+        break;
+      done += chunk;
+    }
+  }
+  else {
+    SIZE_T copied = 0;
+    status = MmCopyVirtualMemory(proc, src, PsCurrentProcess(),
+                                 req.TebInformation, req.BytesToRead, mode,
+                                 &copied);
+  }
+
+  ObDereferenceObject(thread);
+  if (NT_SUCCESS(status) && returned)
+    KiCopyToUser(returned, &req.BytesToRead, sizeof(req.BytesToRead));
+  return status;
+}
+
+NTSTATUS NTAPI NtQueryInformationThread(HANDLE handle, THREADINFOCLASS klass,
+                                        PVOID info, ULONG length,
                                         PULONG returned)
 {
-    /* windows asks no range of this buffer up front. */
-    ULONG alignment = (ULONG)klass == 38 ? 8 : (ULONG)klass == 49 || length >= 4 ? 4 : 1;
-    NTSTATUS status = KiProbeQueryBuffer(info, length, alignment, FALSE);
-    if (NT_SUCCESS(status))
-        status = KiProbeReturnLength(returned);
-    if (!NT_SUCCESS(status))
-        return status;
-    if ((ULONG)klass == 21) /* ThreadLastSystemCall */
-        return query_last_call(handle, info, length, returned);
-    if ((ULONG)klass == 29) { /* ThreadWow64Context */
-        PETHREAD thread;
-        status = PsReferenceThreadHandle(handle, THREAD_GET_CONTEXT, &thread);
-        if (!NT_SUCCESS(status))
-            return status;
-        status = PspWow64GetContextThread(thread, info, length);
-        ObDereferenceObject(thread);
-        ULONG size = 0x2CC;
-        if (NT_SUCCESS(status) && returned)
-            KiCopyToUser(returned, &size, sizeof(size));
-        return status;
-    }
-    PS_CLASS_ANSWER reference;
-    if (KeGetPreviousMode() != UserMode ||
-        !PspClassAnswer(PspThreadClassRuns, RTL_NUMBER_OF(PspThreadClassRuns), (ULONG)klass, length, &reference))
-        return query_thread(handle, klass, info, length, returned);
-    if (reference.Decided) {
-        if (returned && reference.Returned != PS_CLASS_NO_LENGTH)
-            KiCopyToUser(returned, &reference.Returned, sizeof(ULONG));
-        return reference.Status;
-    }
-    ULONG before = 0;
-    BOOLEAN fixed = returned && !reference.Variable;
-    if (fixed)
-        KiCopyFromUser(&before, returned, sizeof(before));
-    status = query_thread(handle, klass, info, length, returned);
-    if (status == STATUS_INVALID_INFO_CLASS)
-        return PspClassDefault(&reference, info, length, returned);
-    if (fixed && NT_SUCCESS(status))
-        KiCopyToUser(returned, reference.Returned != PS_CLASS_NO_LENGTH ? &reference.Returned : &before, sizeof(ULONG));
+  ULONG alignment =
+      (ULONG)klass == 38 ? 8 : (ULONG)klass == 49 || length >= 4 ? 4 : 1;
+  NTSTATUS status = KiProbeQueryBuffer(info, length, alignment, FALSE);
+  if (NT_SUCCESS(status))
+    status = KiProbeReturnLength(returned);
+  if (!NT_SUCCESS(status))
     return status;
+
+  if ((ULONG)klass == 21)
+    return query_last_call(handle, info, length, returned);
+  if ((ULONG)klass == 26)
+    return query_teb_information(handle, info, length, returned);
+  if ((ULONG)klass == 29) {
+    PETHREAD thread;
+    status = PsReferenceThreadHandle(handle, THREAD_GET_CONTEXT, &thread);
+    if (!NT_SUCCESS(status))
+      return status;
+    status = PspWow64GetContextThread(thread, info, length);
+    ObDereferenceObject(thread);
+    ULONG size = 0x2CC;
+    if (NT_SUCCESS(status) && returned)
+      KiCopyToUser(returned, &size, sizeof(size));
+    return status;
+  }
+
+  PS_CLASS_ANSWER reference;
+  if (!PspClassAnswer(PspThreadClassRuns, RTL_NUMBER_OF(PspThreadClassRuns),
+                      (ULONG)klass, length, &reference))
+    return query_thread(handle, klass, info, length, returned);
+  if (reference.Decided) {
+    if (returned && reference.Returned != PS_CLASS_NO_LENGTH)
+      KiCopyToUser(returned, &reference.Returned, sizeof(ULONG));
+    return reference.Status;
+  }
+
+  ULONG before = 0;
+  BOOLEAN fixed = returned && !reference.Variable;
+  if (fixed)
+    KiCopyFromUser(&before, returned, sizeof(before));
+  status = query_thread(handle, klass, info, length, returned);
+  if (status == STATUS_INVALID_INFO_CLASS)
+    return PspClassDefault(&reference, info, length, returned);
+  if (fixed && NT_SUCCESS(status))
+    KiCopyToUser(returned,
+                 reference.Returned != PS_CLASS_NO_LENGTH ? &reference.Returned
+                                                          : &before,
+                 sizeof(ULONG));
+  return status;
 }
 
 FAST_MUTEX PspSharedSlotLock;
@@ -1188,16 +1521,20 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
     NTSTATUS status;
     /* what anyone who can see a thread may know, with the full or the limited right. */
     ACCESS_MASK rights = THREAD_QUERY_INFORMATION;
-    switch (klass) {
-    case ThreadBasicInformation:
-    case ThreadTimes:
-    case ThreadPriority:
-    case ThreadPriorityBoost:
-    case ThreadIdealProcessorEx:
-    case ThreadIsTerminated:
+    switch ((ULONG)klass) {
+      case ThreadBasicInformation:
+      case ThreadTimes:
+      case ThreadPriority:
+      case ThreadPriorityBoost:
+      case ThreadIdealProcessorEx:
+      case ThreadIsTerminated:
+      case 23:
+      case 38:
+      case ThreadDynamicCodePolicyInfo:
+      case 45:
         rights = THREAD_QUERY_LIMITED_INFORMATION;
         break;
-    default:
+      default:
         break;
     }
     /* ThreadSuspendCount: like windows, an exact length is checked before the handle. */
@@ -1257,13 +1594,28 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
         size = sizeof(ULONG);
         break;
     case ThreadHideFromDebugger:
-        out.u32 = thread->HideFromDebugger;
-        size = 1;
-        break;
+      out.u32 = thread->HideFromDebugger;
+      size = 1;
+      break;
+    case 18:
+      out.u32 = thread->BreakOnTermination ? 1 : 0;
+      size = sizeof(ULONG);
+      break;
     case 22: /* ThreadIoPriority */
         out.u32 = thread->IoPriority;
         size = sizeof(ULONG);
         break;
+    case 23: { /* ThreadCycleTime */
+        if (length != 16) {
+          status = STATUS_INFO_LENGTH_MISMATCH;
+          break;
+        }
+        ULONG64 ts = 0;
+        out.times[0] = KeQueryTotalCycleTimeThread(&thread->Tcb, &ts);
+        out.times[1] = ts;
+        size = 16;
+        break;
+    }
     case 24: /* ThreadPagePriority */
         out.u32 = thread->PagePriority;
         size = sizeof(ULONG);
@@ -1272,17 +1624,54 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
         out.u32 = (ULONG)thread->Tcb.BasePriority;
         size = sizeof(ULONG);
         break;
-    case 38: { /* ThreadNameInformation: no name, a string of no length whose text would follow it. */
-        ULONG lengths = 0, need = sizeof(UNICODE_STRING);
-        PVOID text = (PUCHAR)info + sizeof(UNICODE_STRING);
-        ObDereferenceObject(thread);
-        if (returned)
-            KiCopyToUser(returned, &need, sizeof(need));
-        if (length < need)
-            return STATUS_BUFFER_TOO_SMALL;
-        status = KiCopyToUser(info, &lengths, sizeof(lengths));
-        return NT_SUCCESS(status) ? KiCopyToUser((PUCHAR)info + 8, &text, sizeof(text)) : status;
+    case 38: {
+      ExAcquireFastMutex(&PspSharedSlotLock);
+      USHORT nbytes = thread->ThreadName.Length;
+      ULONG need = nbytes ? (ULONG)sizeof(UNICODE_STRING) + nbytes +
+                                sizeof(WCHAR)
+                          : (ULONG)sizeof(UNICODE_STRING);
+      PWSTR copy = nullptr;
+      if (nbytes && length >= need) {
+        copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, nbytes + sizeof(WCHAR),
+                               KI_TAG('P', 's', 'T', 'n'));
+        if (copy) {
+          memcpy(copy, thread->ThreadName.Buffer, nbytes);
+          copy[nbytes / sizeof(WCHAR)] = 0;
+        }
+      }
+      ExReleaseFastMutex(&PspSharedSlotLock);
+      ObDereferenceObject(thread);
+
+      if (returned)
+        KiCopyToUser(returned, &need, sizeof(need));
+      if (length < need) {
+        if (copy)
+          ExFreePool(copy);
+        return STATUS_BUFFER_TOO_SMALL;
+      }
+      if (nbytes && !copy)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+      UNICODE_STRING us = {
+          nbytes,
+          nbytes ? (USHORT)(nbytes + sizeof(WCHAR)) : 0,
+          (PWSTR)((PUCHAR)info + sizeof(UNICODE_STRING)),
+      };
+      status = KiCopyToUser(info, &us, sizeof(us));
+      if (NT_SUCCESS(status) && copy)
+        status = KiCopyToUser(us.Buffer, copy, nbytes + sizeof(WCHAR));
+      if (copy)
+        ExFreePool(copy);
+      return status;
     }
+    case ThreadDynamicCodePolicyInfo:
+      out.u32 = thread->DynamicCodeAllowed ? 1 : 0;
+      size = sizeof(ULONG);
+      break;
+    case 45:
+      out.u32 = 0;
+      size = sizeof(ULONG);
+      break;
     case 54: /* the io and page priorities in effect: normal. */
     case 55:
         out.u32 = (ULONG)klass == 54 ? 2 : 5;
@@ -1292,7 +1681,7 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
         out.u32 = 5;
         size = sizeof(ULONG);
         break;
-    case 59: /* ThreadIndexInformation: 1 and 1 for the first thread on windows 11 26300. */
+    case 59: /* ThreadIndexInformation: 1 and 1 for the first thread on windows 11. */
         out.times[0] = 0x100000001ull;
         size = sizeof(ULONG64);
         break;
@@ -1307,7 +1696,7 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
         break;
     }
     case 57: {
-        /* measured on windows 11 26300: a thread asks for itself only, and gets a slot of 64 bytes in a page of
+        /* a thread asks for itself only, and gets a slot of 64 bytes in a page of
            zeros mapped once into its process, the same slot each time. */
         if (thread != PsCurrentThread()) {
             status = STATUS_NOT_SUPPORTED;
@@ -1323,12 +1712,12 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
         break;
     }
     if (NT_SUCCESS(status)) {
-        if (length < size)
-            status = STATUS_INFO_LENGTH_MISMATCH;
-        else
-            status = KiCopyToUser(info, &out, size);
-        if (returned)
-            KiCopyToUser(returned, &size, sizeof(size));
+      if (length != size)
+        status = STATUS_INFO_LENGTH_MISMATCH;
+      else
+        status = KiCopyToUser(info, &out, size);
+      if (returned && NT_SUCCESS(status))
+        KiCopyToUser(returned, &size, sizeof(size));
     }
     ObDereferenceObject(thread);
     return status;
@@ -1370,137 +1759,266 @@ static NTSTATUS zero_tls_cell(PEPROCESS process, ULONG index)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI NtSetInformationThread(HANDLE handle, THREADINFOCLASS klass, PVOID info, ULONG length)
+NTSTATUS NTAPI NtSetInformationThread(HANDLE handle, THREADINFOCLASS klass,
+                                      PVOID info, ULONG length)
 {
-    if (klass == ThreadImpersonationToken)
-        return SepSetThreadToken(handle, info, length);
-    if ((ULONG)klass == 29) { /* ThreadWow64Context */
-        PETHREAD thread;
-        NTSTATUS status = PsReferenceThreadHandle(handle, THREAD_SET_CONTEXT, &thread);
-        if (!NT_SUCCESS(status))
-            return status;
-        status = PspWow64SetContextThread(thread, info, length);
-        ObDereferenceObject(thread);
+  if (klass == ThreadImpersonationToken)
+    return SepSetThreadToken(handle, info, length);
+  if (klass == ThreadDynamicCodePolicyInfo)
+    return PspSetThreadDynamicCodePolicy(handle, info, length);
+  if (klass == ThreadQuerySetWin32StartAddress)
+    return STATUS_INVALID_PARAMETER;
+  if (klass == ThreadHideFromDebugger && length != 0)
+    return STATUS_INFO_LENGTH_MISMATCH;
+  if ((ULONG)klass == 29) {
+    PETHREAD thread;
+    NTSTATUS status = PsReferenceThreadHandle(handle, THREAD_SET_CONTEXT,
+                                              &thread);
+    if (!NT_SUCCESS(status))
+      return status;
+    status = PspWow64SetContextThread(thread, info, length);
+    ObDereferenceObject(thread);
+    return status;
+  }
+
+  if ((ULONG)klass == 18) {
+    ULONG flag;
+    if (length != sizeof(flag))
+      return STATUS_INFO_LENGTH_MISMATCH;
+    NTSTATUS status = KiCopyFromUser(&flag, info, sizeof(flag));
+    if (!NT_SUCCESS(status))
+      return status;
+    if (!SepSinglePrivilegeCheck(SE_DEBUG_PRIVILEGE, KeGetPreviousMode()))
+      return STATUS_PRIVILEGE_NOT_HELD;
+    PETHREAD thread;
+    status = PsReferenceThreadHandle(handle, THREAD_SET_INFORMATION, &thread);
+    if (!NT_SUCCESS(status))
+      return status;
+    thread->BreakOnTermination = flag != 0;
+    ObDereferenceObject(thread);
+    return STATUS_SUCCESS;
+  }
+
+  if ((ULONG)klass == 22) {
+    ULONG64 io_prio = 0;
+    if (length != sizeof(ULONG) && length != sizeof(ULONG64))
+      return STATUS_INFO_LENGTH_MISMATCH;
+    NTSTATUS status = KiCopyFromUser(&io_prio, info, length);
+    if (!NT_SUCCESS(status))
+      return status;
+    ULONG val = (ULONG)io_prio;
+    if (val >= 4)
+      return STATUS_INVALID_PARAMETER;
+    if (val >= 3 && !SepSinglePrivilegeCheck(SE_INC_BASE_PRIORITY_PRIVILEGE,
+                                             KeGetPreviousMode()))
+      return STATUS_PRIVILEGE_NOT_HELD;
+    PETHREAD thread;
+    status = PsReferenceThreadHandle(handle, THREAD_SET_INFORMATION, &thread);
+    if (!NT_SUCCESS(status))
+      return status;
+    thread->IoPriority = (UCHAR)val;
+    ObDereferenceObject(thread);
+    return STATUS_SUCCESS;
+  }
+
+  if ((ULONG)klass == 24) {
+    ULONG page_prio;
+    if (length != sizeof(page_prio))
+      return STATUS_INFO_LENGTH_MISMATCH;
+    NTSTATUS status = KiCopyFromUser(&page_prio, info, sizeof(page_prio));
+    if (!NT_SUCCESS(status))
+      return status;
+    if (page_prio > 5)
+      return STATUS_INVALID_PARAMETER;
+    PETHREAD thread;
+    status = PsReferenceThreadHandle(handle, THREAD_SET_INFORMATION, &thread);
+    if (!NT_SUCCESS(status))
+      return status;
+    thread->PagePriority = (UCHAR)page_prio;
+    ObDereferenceObject(thread);
+    return STATUS_SUCCESS;
+  }
+
+  if ((ULONG)klass == 38) {
+    UNICODE_STRING us;
+    if (length != sizeof(us))
+      return STATUS_INFO_LENGTH_MISMATCH;
+    NTSTATUS status = KiCopyFromUser(&us, info, sizeof(us));
+    if (!NT_SUCCESS(status))
+      return status;
+    if ((us.Length & 1) || us.Length > us.MaximumLength)
+      return STATUS_INVALID_PARAMETER;
+    PWSTR copy = nullptr;
+    if (us.Length) {
+      copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, us.Length + sizeof(WCHAR),
+                             KI_TAG('P', 's', 'T', 'n'));
+      if (!copy)
+        return STATUS_INSUFFICIENT_RESOURCES;
+      status = KiCopyFromUser(copy, us.Buffer, us.Length);
+      if (!NT_SUCCESS(status)) {
+        ExFreePool(copy);
         return status;
+      }
+      copy[us.Length / sizeof(WCHAR)] = 0;
     }
-    /* the scheduling classes need a length and a value, then a handle that may set them. */
-    ACCESS_MASK rights = THREAD_SET_INFORMATION;
-    ULONG want = 0;
-    switch (klass) {
+    PETHREAD thread;
+    status = PsReferenceThreadHandle(handle, THREAD_SET_LIMITED_INFORMATION,
+                                     &thread);
+    if (!NT_SUCCESS(status)) {
+      if (copy)
+        ExFreePool(copy);
+      return status;
+    }
+    ExAcquireFastMutex(&PspSharedSlotLock);
+    PWSTR old = thread->ThreadName.Buffer;
+    thread->ThreadName.Buffer = copy;
+    thread->ThreadName.Length = us.Length;
+    thread->ThreadName.MaximumLength =
+        copy ? (USHORT)(us.Length + sizeof(WCHAR)) : 0;
+    ExReleaseFastMutex(&PspSharedSlotLock);
+    if (old)
+      ExFreePool(old);
+    ObDereferenceObject(thread);
+    return STATUS_SUCCESS;
+  }
+
+  ACCESS_MASK rights = THREAD_SET_INFORMATION;
+  ULONG want = 0;
+  switch ((ULONG)klass) {
     case ThreadPriority:
     case ThreadBasePriority:
     case ThreadPriorityBoost:
     case ThreadIdealProcessor:
     case ThreadIdealProcessorEx:
-        want = sizeof(ULONG);
-        break;
-    case ThreadAffinityMask:
-        want = sizeof(ULONG64);
-        break;
-    case ThreadEnableAlignmentFaultFixup:
-        want = sizeof(BOOLEAN);
-        break;
     case ThreadZeroTlsCell:
-        want = sizeof(ULONG);
-        break;
+      want = sizeof(ULONG);
+      break;
+    case ThreadAffinityMask:
+      want = sizeof(ULONG64);
+      break;
+    case ThreadEnableAlignmentFaultFixup:
+      want = sizeof(BOOLEAN);
+      break;
+    case ThreadHideFromDebugger:
+    case MX_THREAD_SUSPEND_GATE:
+      break;
     default:
-        break;
-    }
-    if (klass != ThreadIdealProcessor && klass != ThreadIdealProcessorEx && klass != ThreadEnableAlignmentFaultFixup && want)
-        rights = THREAD_SET_LIMITED_INFORMATION;
-    ULONG64 value = 0;
-    if (want) {
-        if (length != want)
-            return STATUS_INFO_LENGTH_MISMATCH;
-        if (!NT_SUCCESS(KiCopyFromUser(&value, info, want)))
-            return STATUS_ACCESS_VIOLATION;
-    }
-    PETHREAD thread;
-    NTSTATUS status = PsReferenceThreadHandle(handle, rights, &thread);
-    if (status == STATUS_ACCESS_DENIED && rights != THREAD_SET_INFORMATION)
-        status = PsReferenceThreadHandle(handle, THREAD_SET_INFORMATION, &thread);
-    if (!NT_SUCCESS(status))
-        return status;
-    if ((ULONG)klass == MX_THREAD_SUSPEND_GATE) {
-        PVOID gate = nullptr;
-        MX_SUSPEND_GATE values;
-        if (thread != PsCurrentThread())
-            status = STATUS_ACCESS_DENIED;
-        else if (length != sizeof(gate))
-            status = STATUS_INFO_LENGTH_MISMATCH;
-        else {
-            status = KiCopyFromUser(&gate, info, sizeof(gate));
-            if (NT_SUCCESS(status) && gate) {
-                status = KiCopyFromUser(&values, gate, sizeof(values));
-                ULONG pending = 0;
-                if (NT_SUCCESS(status))
-                    status = KiCopyToUser((PVOID)&((MX_SUSPEND_GATE *)gate)->Pending, &pending, sizeof(pending));
-            }
-            if (NT_SUCCESS(status))
-                thread->Tcb.UserSuspendGate = gate;
-        }
-    } else if (klass == ThreadZeroTlsCell) {
-        PEPROCESS process = CONTAINING_RECORD(thread->Tcb.Process, EPROCESS, Pcb);
-        status = process == PsCurrentProcess() ? zero_tls_cell(process, (ULONG)value) : STATUS_ACCESS_DENIED;
-    } else if (klass == ThreadDynamicCodePolicyInfo) {
-        status = PspSetThreadDynamicCodePolicy(thread, info, length);
-    } else if (klass == ThreadHideFromDebugger) {
-        /* the call carries nothing, and there is no debugger here to hide from. */
-        if (length)
-            status = STATUS_INFO_LENGTH_MISMATCH;
-        else
-            thread->HideFromDebugger = TRUE;
-    } else if (klass == ThreadPriority) {
-        LONG priority = (LONG)(ULONG)value;
-        if (priority < 1 || priority > 31)
-            status = STATUS_INVALID_PARAMETER;
-        else if (priority >= 16 && !SepSinglePrivilegeCheck(SE_INC_BASE_PRIORITY_PRIVILEGE, KeGetPreviousMode()))
-            status = STATUS_PRIVILEGE_NOT_HELD;
-        else
-            KiSetPriorityThread(&thread->Tcb, priority);
-    } else if (klass == ThreadBasePriority) {
-        /* a step of two either way, or a limit, are what anyone may ask for. */
-        LONG increment = (LONG)(ULONG)value;
-        if ((increment < -2 || increment > 2) && increment != 16 && increment != -16)
-            status = STATUS_INVALID_PARAMETER;
-        else
-            KiSetBasePriorityThread(&thread->Tcb, increment);
-    } else if (klass == ThreadPriorityBoost) {
-        thread->Tcb.DisableBoost = (ULONG)value != 0;
-    } else if (klass == ThreadEnableAlignmentFaultFixup) {
-        thread->Tcb.AutoAlignment = (UCHAR)value != 0;
-    } else if (klass == ThreadAffinityMask) {
-        PEPROCESS process = (PEPROCESS)thread->Tcb.Process;
-        /* like KiSetLegacyAffinityThread, processors that do not exist are dropped from the mask before it is checked. */
-        value &= KiAllProcessors();
-        if (!value || (value & ~KiProcessAffinity(&process->Pcb)))
-            status = STATUS_INVALID_PARAMETER;
-        else
-            KiSetAffinityThread(&thread->Tcb, value);
-    } else if (klass == ThreadIdealProcessor) {
-        /* the previous ideal processor is returned as the status. a processor that does not exist changes nothing. */
-        ULONG ideal = (ULONG)value;
-        if (ideal > 64) {
-            status = STATUS_INVALID_PARAMETER;
-        } else {
-            status = (NTSTATUS)thread->Tcb.IdealProcessor;
-            if (ideal < KeNumberProcessors)
-                thread->Tcb.IdealProcessor = (UCHAR)ideal;
-        }
-    } else if (klass == ThreadIdealProcessorEx) {
-        /* a processor number goes in, the previous one comes back in its place. */
-        USHORT group = (USHORT)value;
-        UCHAR number = (UCHAR)(value >> 16);
-        if (group || number >= KeNumberProcessors) {
-            status = STATUS_INVALID_PARAMETER;
-        } else {
-            ULONG previous = (ULONG)thread->Tcb.IdealProcessor << 16;
-            thread->Tcb.IdealProcessor = number;
-            status = KiCopyToUser(info, &previous, sizeof(previous));
-        }
-    }
-    ObDereferenceObject(thread);
+      return STATUS_INVALID_INFO_CLASS;
+  }
+
+  if (klass != ThreadIdealProcessor && klass != ThreadIdealProcessorEx &&
+      klass != ThreadEnableAlignmentFaultFixup && want)
+    rights = THREAD_SET_LIMITED_INFORMATION;
+
+  ULONG64 value = 0;
+  if (want) {
+    if (length != want)
+      return STATUS_INFO_LENGTH_MISMATCH;
+    if (!NT_SUCCESS(KiCopyFromUser(&value, info, want)))
+      return STATUS_ACCESS_VIOLATION;
+  }
+
+  PETHREAD thread;
+  NTSTATUS status = PsReferenceThreadHandle(handle, rights, &thread);
+  if (status == STATUS_ACCESS_DENIED && rights != THREAD_SET_INFORMATION)
+    status = PsReferenceThreadHandle(handle, THREAD_SET_INFORMATION, &thread);
+  if (!NT_SUCCESS(status))
     return status;
+
+  if ((ULONG)klass == MX_THREAD_SUSPEND_GATE) {
+    PVOID gate = nullptr;
+    MX_SUSPEND_GATE values;
+    if (thread != PsCurrentThread()) {
+      status = STATUS_ACCESS_DENIED;
+    }
+    else if (length != sizeof(gate)) {
+      status = STATUS_INFO_LENGTH_MISMATCH;
+    }
+    else {
+      status = KiCopyFromUser(&gate, info, sizeof(gate));
+      if (NT_SUCCESS(status) && gate) {
+        status = KiCopyFromUser(&values, gate, sizeof(values));
+        ULONG pending = 0;
+        if (NT_SUCCESS(status))
+          status = KiCopyToUser((PVOID)&((MX_SUSPEND_GATE *)gate)->Pending,
+                                &pending, sizeof(pending));
+      }
+      if (NT_SUCCESS(status))
+        thread->Tcb.UserSuspendGate = gate;
+    }
+  }
+  else if (klass == ThreadZeroTlsCell) {
+    PEPROCESS process = CONTAINING_RECORD(thread->Tcb.Process, EPROCESS, Pcb);
+    status = process == PsCurrentProcess()
+                 ? zero_tls_cell(process, (ULONG)value)
+                 : STATUS_ACCESS_DENIED;
+  }
+  else if (klass == ThreadHideFromDebugger) {
+    thread->HideFromDebugger = TRUE;
+    thread->CrossThreadFlags |= 0x4u;
+  }
+  else if (klass == ThreadPriority) {
+    LONG priority = (LONG)(ULONG)value;
+    if (priority < 1 || priority > 31)
+      status = STATUS_INVALID_PARAMETER;
+    else if (priority >= 16 &&
+             !SepSinglePrivilegeCheck(SE_INC_BASE_PRIORITY_PRIVILEGE,
+                                      KeGetPreviousMode()))
+      status = STATUS_PRIVILEGE_NOT_HELD;
+    else
+      KiSetPriorityThread(&thread->Tcb, priority);
+  }
+  else if (klass == ThreadBasePriority) {
+    LONG increment = (LONG)(ULONG)value;
+    if ((increment < -2 || increment > 2) && increment != 16 &&
+        increment != -16)
+      status = STATUS_INVALID_PARAMETER;
+    else
+      KiSetBasePriorityThread(&thread->Tcb, increment);
+  }
+  else if (klass == ThreadPriorityBoost) {
+    thread->Tcb.DisableBoost = (ULONG)value != 0;
+  }
+  else if (klass == ThreadEnableAlignmentFaultFixup) {
+    thread->Tcb.AutoAlignment = (UCHAR)value != 0;
+  }
+  else if (klass == ThreadAffinityMask) {
+    PEPROCESS process = (PEPROCESS)thread->Tcb.Process;
+    value &= KiAllProcessors();
+    if (!value || (value & ~KiProcessAffinity(&process->Pcb)))
+      status = STATUS_INVALID_PARAMETER;
+    else
+      KiSetAffinityThread(&thread->Tcb, value);
+  }
+  else if (klass == ThreadIdealProcessor) {
+    ULONG ideal = (ULONG)value;
+    if (ideal > 64) {
+      status = STATUS_INVALID_PARAMETER;
+    }
+    else {
+      status = (NTSTATUS)thread->Tcb.IdealProcessor;
+      if (ideal < KeNumberProcessors)
+        thread->Tcb.IdealProcessor = (UCHAR)ideal;
+    }
+  }
+  else if (klass == ThreadIdealProcessorEx) {
+    USHORT group = (USHORT)value;
+    UCHAR number = (UCHAR)(value >> 16);
+    if (group || number >= KeNumberProcessors) {
+      status = STATUS_INVALID_PARAMETER;
+    }
+    else {
+      ULONG previous = (ULONG)thread->Tcb.IdealProcessor << 16;
+      thread->Tcb.IdealProcessor = number;
+      status = KiCopyToUser(info, &previous, sizeof(previous));
+    }
+  }
+  else {
+    status = STATUS_INVALID_INFO_CLASS;
+  }
+
+  ObDereferenceObject(thread);
+  return status;
 }
 
 NTSTATUS NTAPI NtYieldExecution(void)
@@ -1553,7 +2071,7 @@ NTSTATUS NTAPI NtAlertThreadByThreadId(HANDLE id)
 }
 
 /*
- * the locks of the ntdll of windows 11 wake with this one and name the lock. measured on windows 11 26300: the pointer
+ * the locks of the ntdll of windows 11 wake with this one and name the lock. the pointer
  * is never read, not even a bad one, and the rest is NtAlertThreadByThreadId.
  */
 NTSTATUS NTAPI NtAlertThreadByThreadIdEx(HANDLE id, PVOID lock)
@@ -1571,49 +2089,69 @@ NTSTATUS NTAPI NtWaitForAlertByThreadId(PVOID hint, PLARGE_INTEGER timeout)
     return status == STATUS_WAIT_0 ? STATUS_ALERTED : status;
 }
 
-static void NTAPI user_apc_kernel_routine(PKAPC apc, PKNORMAL_ROUTINE *normal, PVOID *context, PVOID *a1, PVOID *a2)
+static void NTAPI user_apc_rundown(PKAPC apc)
 {
-    /* the apc object is freed once the user mode part is scheduled. */
-    ExFreePool(apc);
+  ExFreePool(apc);
 }
 
-NTSTATUS NTAPI NtQueueApcThread(HANDLE handle, PPS_APC_ROUTINE routine, PVOID arg1, PVOID arg2, PVOID arg3)
+static void NTAPI user_apc_kernel_routine(PKAPC apc, PKNORMAL_ROUTINE *normal,
+                                          PVOID *context, PVOID *a1, PVOID *a2)
 {
-    PETHREAD thread;
-    NTSTATUS status = PsReferenceThreadHandle(handle, THREAD_SET_CONTEXT, &thread);
-    if (!NT_SUCCESS(status))
-        return status;
-    PKAPC apc = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(KAPC), KI_TAG('P', 's', 'A', 'p'));
-    if (!apc) {
-        ObDereferenceObject(thread);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    KeInitializeApc(apc, &thread->Tcb, OriginalApcEnvironment, user_apc_kernel_routine, nullptr,
-                    (PKNORMAL_ROUTINE)routine, UserMode, arg1);
-    if (!KeInsertQueueApc(apc, arg2, arg3, 0)) {
-        ExFreePool(apc);
-        status = STATUS_UNSUCCESSFUL;
-    }
-    ObDereferenceObject(thread);
-    return status;
+  ExFreePool(apc);
 }
 
-#define QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC 0x1
+#define QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC       0x00000001u
+#define QUEUE_USER_APC_FLAGS_CALLBACK_DATA_CONTEXT  0x00010000u
 
-/*
- * QueueUserAPC of the kernelbase of windows 11 comes here, with no reserve object and no flags. mime has no reserve
- * objects, so any handle in their place is not one, and no special user apcs, which run without an alertable wait.
- */
-NTSTATUS NTAPI NtQueueApcThreadEx2(HANDLE handle, HANDLE reserve, ULONG flags, PPS_APC_ROUTINE routine, PVOID arg1,
+NTSTATUS NTAPI NtQueueApcThreadEx2(HANDLE handle, HANDLE reserve, ULONG flags,
+                                   PPS_APC_ROUTINE routine, PVOID arg1,
                                    PVOID arg2, PVOID arg3)
 {
-    if (flags & ~QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC)
-        return STATUS_INVALID_PARAMETER;
-    if (reserve)
-        return STATUS_INVALID_HANDLE;
-    if (flags)
-        return STATUS_NOT_SUPPORTED;
-    return NtQueueApcThread(handle, routine, arg1, arg2, arg3);
+  if (flags & ~(QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC |
+                QUEUE_USER_APC_FLAGS_CALLBACK_DATA_CONTEXT)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  BOOLEAN special = (flags & QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC) != 0;
+  if (special && reserve)
+    return STATUS_INVALID_PARAMETER;
+
+  PETHREAD thread;
+  NTSTATUS status = PsReferenceThreadHandle(handle, THREAD_SET_CONTEXT,
+                                            &thread);
+  if (!NT_SUCCESS(status))
+    return status;
+  if (thread->SystemThread || reserve) {
+    ObDereferenceObject(thread);
+    return STATUS_INVALID_HANDLE;
+  }
+
+  PKAPC apc = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(KAPC),
+                              KI_TAG('P', 's', 'A', 'p'));
+  if (!apc) {
+    ObDereferenceObject(thread);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  KeInitializeApc(apc, &thread->Tcb, OriginalApcEnvironment,
+                  special ? KeSpecialUserApcKernelRoutine
+                          : user_apc_kernel_routine,
+                  user_apc_rundown, (PKNORMAL_ROUTINE)routine,
+                  special ? KernelMode : UserMode, arg1);
+  if (flags & QUEUE_USER_APC_FLAGS_CALLBACK_DATA_CONTEXT)
+    apc->SpareByte0 |= 1u;
+
+  if (!KeInsertQueueApc(apc, arg2, arg3, 0)) {
+    ExFreePool(apc);
+    status = STATUS_UNSUCCESSFUL;
+  }
+  ObDereferenceObject(thread);
+  return status;
+}
+
+NTSTATUS NTAPI NtQueueApcThread(HANDLE handle, PPS_APC_ROUTINE routine,
+                                PVOID arg1, PVOID arg2, PVOID arg3)
+{
+  return NtQueueApcThreadEx2(handle, nullptr, 0, routine, arg1, arg2, arg3);
 }
 
 /* the second argument is a reserve object, or 1 for a special user apc. */
@@ -1649,7 +2187,8 @@ NTSTATUS NTAPI NtContinueEx(PCONTEXT context, PVOID argument)
         return STATUS_ACCESS_VIOLATION;
     if (arg.ContinueType >= KCONTINUE_LAST || (arg.ContinueFlags & ~(KCONTINUE_FLAG_TEST_ALERT | KCONTINUE_FLAG_DELIVER_APC)))
         return STATUS_INVALID_PARAMETER;
-    return NtContinue(context, (arg.ContinueFlags & (KCONTINUE_FLAG_TEST_ALERT | KCONTINUE_FLAG_DELIVER_APC)) != 0);
+  return NtContinue(context,
+                    (arg.ContinueFlags & KCONTINUE_FLAG_TEST_ALERT) != 0);
 }
 
 HANDLE NTAPI PsGetThreadId(PETHREAD thread)
@@ -1712,7 +2251,7 @@ void PsDumpThreads(void)
     static PVOID satisfied[MAX];
     ULONG n = 0;
     ULONG64 s = KiAcquireDispatcherLock();
-    for (PLIST_ENTRY p = PsActiveProcessHead.Flink; p != &PsActiveProcessHead; p = p->Flink) {
+    for (PLIST_ENTRY p = PsActiveProcessList()->Flink; p != PsActiveProcessList(); p = p->Flink) {
         PEPROCESS process = CONTAINING_RECORD(p, EPROCESS, ActiveProcessLinks);
         for (PLIST_ENTRY t = process->ThreadListHead.Flink; t != &process->ThreadListHead && n < MAX; t = t->Flink) {
             threads[n] = CONTAINING_RECORD(t, ETHREAD, ThreadListEntry);
@@ -1735,7 +2274,7 @@ void PsDumpThreads(void)
         if (frame && KI_TRAP_FROM_USER(frame) && !process->SystemProcess) {
             pc = KI_TRAP_PC(frame);
             sp = KI_TRAP_SP(frame);
-            PKPROCESS saved;
+            KAPC_STATE saved;
             KeStackAttachProcess(&process->Pcb, &saved);
             if (!NT_SUCCESS(KiCopyFromUser(&top, (PVOID)sp, sizeof(top))))
                 top = 0;
@@ -1760,10 +2299,10 @@ void PsDumpThreads(void)
         ObDereferenceObject(threads[i]);
     }
     /* who holds the loader lock of each process. */
-    for (PLIST_ENTRY p = PsActiveProcessHead.Flink; p != &PsActiveProcessHead; p = p->Flink) {
+    for (PLIST_ENTRY p = PsActiveProcessList()->Flink; p != PsActiveProcessList(); p = p->Flink) {
         PEPROCESS process = CONTAINING_RECORD(p, EPROCESS, ActiveProcessLinks);
         if (!process->SystemProcess && process->Peb && !process->Terminating && !IsListEmpty(&process->ThreadListHead)) {
-            PKPROCESS saved;
+            KAPC_STATE saved;
             /* the critical section's LockCount, RecursionCount and OwningThread. */
             struct { PVOID DebugInfo; LONG LockCount, RecursionCount; HANDLE OwningThread; } lock = {0};
             PVOID at = nullptr;
