@@ -28,6 +28,56 @@ typedef struct _WDF_DRIVER_GLOBALS {
     BOOLEAN DisplaceDriverUnload;
 } WDF_DRIVER_GLOBALS, *PWDF_DRIVER_GLOBALS;
 
+typedef NTSTATUS(NTAPI *PFN_WDF_LIB_COMMISSION)(void);
+typedef NTSTATUS(NTAPI *PFN_WDF_LIB_DECOMMISSION)(void);
+typedef NTSTATUS(NTAPI *PFN_WDF_LIB_REGISTER)(PVOID info, PVOID *ctx);
+typedef NTSTATUS(NTAPI *PFN_WDF_LIB_UNREGISTER)(PVOID info, PVOID ctx);
+
+typedef struct _WDF_LIBRARY_INFO {
+  ULONG Size;
+  PFN_WDF_LIB_COMMISSION LibraryCommission;
+  PFN_WDF_LIB_DECOMMISSION LibraryDecommission;
+  PFN_WDF_LIB_REGISTER LibraryRegisterClient;
+  PFN_WDF_LIB_UNREGISTER LibraryUnregisterClient;
+  WDF_VERSION Version;
+} WDF_LIBRARY_INFO, *PWDF_LIBRARY_INFO;
+
+typedef struct _WDF_CLASS_LIBRARY_INFO {
+  ULONG Size;
+  WDF_VERSION Version;
+  PVOID FunctionTable;
+  ULONG FunctionTableCount;
+  PVOID ClassLibraryInitialize;
+  PVOID ClassLibraryDeinitialize;
+  PVOID ClassLibraryBindClient;
+  PVOID ClassLibraryUnbindClient;
+} WDF_CLASS_LIBRARY_INFO, *PWDF_CLASS_LIBRARY_INFO;
+
+typedef struct _WDF_INTERFACE_HEADER {
+  const GUID *InterfaceType;
+  ULONG InterfaceSize;
+  PVOID Interface;
+  PVOID InterfaceContext;
+} WDF_INTERFACE_HEADER, *PWDF_INTERFACE_HEADER;
+
+typedef struct WDF_LIB_ENTRY {
+  LIST_ENTRY Links;
+  PVOID Info;
+  BOOLEAN IsClass;
+} WDF_LIB_ENTRY;
+
+static LIST_ENTRY g_libraries = {&g_libraries, &g_libraries};
+static FAST_MUTEX g_wdf_lock;
+static BOOLEAN g_wdf_lock_init;
+
+static void ensure_wdf_lock(void)
+{
+  if (!g_wdf_lock_init) {
+    ExInitializeFastMutex(&g_wdf_lock);
+    g_wdf_lock_init = TRUE;
+  }
+}
+
 static NTSTATUS NTAPI wdf_stub(void)
 {
     return STATUS_NOT_IMPLEMENTED;
@@ -84,8 +134,96 @@ NTSTATUS NTAPI WdfVersionUnbindClass(PWDF_BIND_INFO info, PWDF_DRIVER_GLOBALS *g
     return STATUS_SUCCESS;
 }
 
+NTSTATUS NTAPI WdfRegisterLibrary(PWDF_LIBRARY_INFO library_info,
+                                  PUNICODE_STRING service_path,
+                                  const UNICODE_STRING *library_device_name)
+{
+  (void)service_path;
+  (void)library_device_name;
+  if (!library_info || library_info->Size < sizeof(WDF_LIBRARY_INFO))
+    return STATUS_INVALID_PARAMETER;
+  ensure_wdf_lock();
+  WDF_LIB_ENTRY *entry =
+      ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*entry), WDF_TAG);
+  if (!entry)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  entry->Info = library_info;
+  entry->IsClass = FALSE;
+  if (library_info->LibraryCommission) {
+    NTSTATUS status = library_info->LibraryCommission();
+    if (!NT_SUCCESS(status)) {
+      ExFreePool(entry);
+      return status;
+    }
+  }
+  ExAcquireFastMutex(&g_wdf_lock);
+  InsertTailList(&g_libraries, &entry->Links);
+  ExReleaseFastMutex(&g_wdf_lock);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI WdfRegisterClassLibrary(PWDF_CLASS_LIBRARY_INFO class_info,
+                                       PUNICODE_STRING source_device_name,
+                                       PUNICODE_STRING object_name)
+{
+  (void)source_device_name;
+  (void)object_name;
+  if (!class_info || class_info->Size < sizeof(ULONG))
+    return STATUS_INVALID_PARAMETER;
+  ensure_wdf_lock();
+  WDF_LIB_ENTRY *entry =
+      ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*entry), WDF_TAG);
+  if (!entry)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  entry->Info = class_info;
+  entry->IsClass = TRUE;
+  ExAcquireFastMutex(&g_wdf_lock);
+  InsertTailList(&g_libraries, &entry->Links);
+  ExReleaseFastMutex(&g_wdf_lock);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI WdfLdrQueryInterface(PWDF_INTERFACE_HEADER header)
+{
+  if (!header || !header->InterfaceType || !header->Interface)
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS NTAPI WdfLdrDiagnosticsValueByNameAsULONG(PUNICODE_STRING value_name,
+                                                   PULONG value)
+{
+  if (!value_name || !value_name->Buffer || !value_name->Length || !value)
+    return STATUS_INVALID_PARAMETER;
+  UNICODE_STRING key_path = RTL_CONSTANT_STRING(
+      L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\"
+      L"Control\\Wdf\\Diagnostics");
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &key_path,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                             nullptr, nullptr);
+  HANDLE key = nullptr;
+  NTSTATUS status = ZwOpenKey(&key, 0x20019u, &oa);
+  if (!NT_SUCCESS(status))
+    return status;
+  UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  ULONG ret = 0;
+  status = ZwQueryValueKey(key, value_name, KeyValuePartialInformation, buf,
+                           sizeof(buf), &ret);
+  ZwClose(key);
+  if (!NT_SUCCESS(status))
+    return status;
+  PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+  if (info->Type != 4u || info->DataLength < sizeof(ULONG))
+    return STATUS_OBJECT_TYPE_MISMATCH;
+  memcpy(value, info->Data, sizeof(*value));
+  return STATUS_SUCCESS;
+}
+
 NTSTATUS NTAPI DllInitialize(PUNICODE_STRING registry)
 {
+    (void)registry;
+    ensure_wdf_lock();
     init_stubs();
     return STATUS_SUCCESS;
 }

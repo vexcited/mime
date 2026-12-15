@@ -2,6 +2,10 @@ LIBRARY wdfldr.sys
 EXPORTS
     DllInitialize PRIVATE
     DllUnload PRIVATE
+    WdfLdrDiagnosticsValueByNameAsULONG
+    WdfLdrQueryInterface
+    WdfRegisterClassLibrary
+    WdfRegisterLibrary
     WdfVersionBind
     WdfVersionBindClass
     WdfVersionUnbind

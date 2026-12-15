@@ -2,18 +2,73 @@ LIBRARY fltmgr.sys
 EXPORTS
     DllInitialize PRIVATE
     DllUnload PRIVATE
+    FltAllocateContext
+    FltAllocatePoolAlignedWithTag
+    FltCancelFileOpen
+    FltClearCallbackDataDirty
     FltClose
+    FltCloseClientPort
+    FltCloseCommunicationPort
+    FltCreateCommunicationPort
     FltCreateFile
+    FltCreateFileEx
+    FltCreateFileEx2
+    FltDeleteContext
+    FltDeleteFileContext
+    FltDeleteInstanceContext
+    FltDeleteStreamContext
+    FltDeleteStreamHandleContext
+    FltDeleteVolumeContext
+    FltEnumerateFilters
+    FltEnumerateInstances
+    FltEnumerateVolumes
+    FltFlushBuffers
+    FltFreePoolAlignedWithTag
+    FltGetDestinationFileNameInformation
+    FltGetDiskDeviceObject
+    FltGetFileContext
     FltGetFileNameInformation
     FltGetFileNameInformationUnsafe
+    FltGetFilterInformation
+    FltGetInstanceContext
     FltGetRequestorProcess
     FltGetRequestorProcessId
     FltGetRoutineAddress
+    FltGetStreamContext
+    FltGetStreamHandleContext
+    FltGetVolumeContext
+    FltGetVolumeFromDeviceObject
+    FltGetVolumeFromFileObject
+    FltGetVolumeFromInstance
+    FltGetVolumeName
+    FltGetVolumeProperties
+    FltIsCallbackDataDirty
+    FltIsDirectory
+    FltIsOperationSynchronous
+    FltObjectDereference
+    FltObjectReference
     FltParseFileNameInformation
     FltQueryInformationFile
+    FltQueryVolumeInformationFile
     FltReadFile
+    FltReadFileEx
+    FltReferenceContext
     FltReferenceFileNameInformation
     FltRegisterFilter
+    FltReleaseContext
     FltReleaseFileNameInformation
+    FltSendMessage
+    FltSetCallbackDataDirty
+    FltSetFileContext
+    FltSetInformationFile
+    FltSetInstanceContext
+    FltSetStreamContext
+    FltSetStreamHandleContext
+    FltSetVolumeContext
     FltStartFiltering
+    FltSupportsFileContexts
+    FltSupportsStreamContexts
+    FltSupportsStreamHandleContexts
     FltUnregisterFilter
+    FltWriteFile
+    FltWriteFileEx

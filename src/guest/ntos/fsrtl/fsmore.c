@@ -153,6 +153,20 @@ BOOLEAN NTAPI FsRtlIsExtentDangling(ULONG64 page, ULONG64 count)
 }
 
 /* the filter manager's table of routines, given once it loads. */
+#define MIME_FLTMGR_MAGIC 0x544C464D454D494DULL
+
+typedef struct _MIME_FLTMGR_CALLS {
+    ULONG64 Magic;
+    PVOID Reserved1;
+    NTSTATUS(NTAPI *GetSupportedFeatures)(PDEVICE_OBJECT device, PULONG features);
+    NTSTATUS(NTAPI *PreIrp)(PDEVICE_OBJECT device, PIRP irp, PVOID *post_ctx, BOOLEAN *complete);
+    void(NTAPI *PostIrp)(PDEVICE_OBJECT device, PIRP irp, PVOID post_ctx);
+    NTSTATUS(NTAPI *PreSectionSync)(PFILE_OBJECT file, ULONG sync_type, ULONG protect,
+                                    ULONG alloc_attrs, PVOID *post_ctx, BOOLEAN *complete);
+    void(NTAPI *PostSectionSync)(PFILE_OBJECT file, NTSTATUS status, PVOID post_ctx);
+    void(NTAPI *ReleaseSectionSync)(PFILE_OBJECT file);
+} MIME_FLTMGR_CALLS;
+
 static PVOID volatile g_fltmgr_calls;
 
 void NTAPI FsRtlRegisterFltMgrCalls(PVOID calls)
@@ -168,6 +182,54 @@ NTSTATUS NTAPI FsRtlGetSupportedFeatures(PDEVICE_OBJECT device, PULONG features)
     *features = 0;
     PVOID *calls = __atomic_load_n(&g_fltmgr_calls, __ATOMIC_ACQUIRE);
     return calls ? ((SUPPORTED_FEATURES)calls[2])(device, features) : STATUS_SUCCESS;
+}
+
+NTSTATUS FsRtlFltPreIrp(PDEVICE_OBJECT device, PIRP irp, PVOID *post_ctx, BOOLEAN *complete)
+{
+    *post_ctx = nullptr;
+    *complete = FALSE;
+    const MIME_FLTMGR_CALLS *calls = __atomic_load_n(&g_fltmgr_calls, __ATOMIC_ACQUIRE);
+    if (!calls || calls->Magic != MIME_FLTMGR_MAGIC || !calls->PreIrp)
+        return STATUS_SUCCESS;
+    return calls->PreIrp(device, irp, post_ctx, complete);
+}
+
+void FsRtlFltPostIrp(PDEVICE_OBJECT device, PIRP irp, PVOID post_ctx)
+{
+    if (!post_ctx)
+        return;
+    const MIME_FLTMGR_CALLS *calls = __atomic_load_n(&g_fltmgr_calls, __ATOMIC_ACQUIRE);
+    if (calls && calls->Magic == MIME_FLTMGR_MAGIC && calls->PostIrp)
+        calls->PostIrp(device, irp, post_ctx);
+}
+
+NTSTATUS FsRtlFltPreSectionSync(PFILE_OBJECT file, ULONG sync_type, ULONG protect,
+                                ULONG alloc_attrs, PVOID *post_ctx, BOOLEAN *complete)
+{
+    *post_ctx = nullptr;
+    *complete = FALSE;
+    const MIME_FLTMGR_CALLS *calls = __atomic_load_n(&g_fltmgr_calls, __ATOMIC_ACQUIRE);
+    if (!calls || calls->Magic != MIME_FLTMGR_MAGIC || !calls->PreSectionSync)
+        return STATUS_SUCCESS;
+    return calls->PreSectionSync(file, sync_type, protect, alloc_attrs, post_ctx, complete);
+}
+
+void FsRtlFltPostSectionSync(PFILE_OBJECT file, NTSTATUS status, PVOID post_ctx)
+{
+    if (!post_ctx)
+        return;
+    const MIME_FLTMGR_CALLS *calls = __atomic_load_n(&g_fltmgr_calls, __ATOMIC_ACQUIRE);
+    if (calls && calls->Magic == MIME_FLTMGR_MAGIC && calls->PostSectionSync)
+        calls->PostSectionSync(file, status, post_ctx);
+}
+
+void FsRtlFltReleaseSectionSync(PFILE_OBJECT file)
+{
+    if (!file)
+        return;
+    const MIME_FLTMGR_CALLS *calls = __atomic_load_n(&g_fltmgr_calls, __ATOMIC_ACQUIRE);
+    if (calls && calls->Magic == MIME_FLTMGR_MAGIC && calls->ReleaseSectionSync)
+        calls->ReleaseSectionSync(file);
 }
 
 /* whether a driver registered the callbacks of a file system filter. */
