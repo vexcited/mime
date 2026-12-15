@@ -355,7 +355,7 @@ VkSampler D12Sampler(D12Device *device, const D3D12_SAMPLER_DESC2 *desc, const B
         if (descriptor)
             *descriptor = e->descriptor;
     } else if (descriptor) {
-        *descriptor = device->null_descriptors[D12_DESC_NONE];
+        *descriptor = device->sampler_count ? device->samplers[0].descriptor : device->null_descriptors[D12_DESC_NONE];
     }
     ReleaseSRWLockExclusive(&device->sampler_lock);
     return sampler;
@@ -936,15 +936,21 @@ static void touch(D12DescriptorHeap *heap, const void *at, SIZE_T size)
 {
     if (!heap->dirty || !size)
         return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     UINT slots = __atomic_load_n(&heap->child.device->stage_slots, __ATOMIC_ACQUIRE);
     UINT64 offset = (UINT64)((const BYTE *)at - heap->base);
     for (UINT64 page = offset / STAGE_PAGE; page <= (offset + size - 1) / STAGE_PAGE; page++) {
         LONG64 bit = (LONG64)(1ull << (page % 64));
         for (UINT left = slots; left; left &= left - 1) {
             volatile LONG64 *word = &heap->dirty[(SIZE_T)__builtin_ctz(left) * heap->dirty_words + page / 64];
-            if (!(*word & bit))
+            if (!(__atomic_load_n(word, __ATOMIC_RELAXED) & bit))
                 __atomic_fetch_or(word, bit, __ATOMIC_RELEASE);
         }
+    }
+    if (slots) {
+        D12Device *device = heap->child.device;
+        if ((__atomic_load_n(&device->staged_dirty_mask, __ATOMIC_RELAXED) & slots) != slots)
+            __atomic_or_fetch(&device->staged_dirty_mask, slots, __ATOMIC_RELEASE);
     }
 }
 
@@ -998,6 +1004,16 @@ static VkCommandBuffer upload_commands(D12Queue *queue, UINT64 serial)
     VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk->vkBeginCommandBuffer(upload->cmd, &begin);
+    /* wait for prior shader reads of descriptor buffers on this queue before overwriting dirty pages. */
+    VkMemoryBarrier2 pre = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    pre.srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                       (device->has_rt_pipeline ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0);
+    pre.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    pre.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    VkDependencyInfo pre_dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    pre_dep.memoryBarrierCount = 1;
+    pre_dep.pMemoryBarriers = &pre;
+    vk->vkCmdPipelineBarrier2(upload->cmd, &pre_dep);
     return upload->cmd;
 }
 
@@ -1056,6 +1072,10 @@ VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial)
     }
     if (!device->staged || queue->stage_slot < 0)
         return VK_NULL_HANDLE;
+    UINT slot_bit = 1u << queue->stage_slot;
+    if (!(__atomic_load_n(&device->staged_dirty_mask, __ATOMIC_ACQUIRE) & slot_bit))
+        return VK_NULL_HANDLE;
+    __atomic_and_fetch(&device->staged_dirty_mask, ~slot_bit, __ATOMIC_SEQ_CST);
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     AcquireSRWLockShared(&device->staged_lock);
     for (D12DescriptorHeap *heap = device->staged; heap; heap = heap->next_staged)
@@ -1097,6 +1117,7 @@ void D12DescriptorsAddQueue(D12Queue *queue)
                 heap->dirty[(SIZE_T)slot * heap->dirty_words + w] = -1;
         device->stage_timelines[slot] = queue->timeline;
         __atomic_or_fetch(&device->stage_slots, 1u << slot, __ATOMIC_RELEASE);
+        __atomic_or_fetch(&device->staged_dirty_mask, 1u << slot, __ATOMIC_RELEASE);
         queue->stage_slot = slot;
     }
     ReleaseSRWLockExclusive(&device->staged_lock);
@@ -1203,6 +1224,8 @@ static HRESULT create_heap(D12Device *device, const D3D12_DESCRIPTOR_HEAP_DESC *
         AcquireSRWLockExclusive(&device->staged_lock);
         heap->next_staged = device->staged;
         device->staged = heap;
+        if (device->stage_slots)
+            __atomic_or_fetch(&device->staged_dirty_mask, device->stage_slots, __ATOMIC_RELEASE);
         ReleaseSRWLockExclusive(&device->staged_lock);
     }
     if (!internal)
@@ -1355,10 +1378,16 @@ static void default_srv(const D12Resource *r, D3D12_SHADER_RESOURCE_VIEW_DESC *d
 /* fetched from the host once per view and type. */
 static const BYTE *view_descriptor(D12Device *device, D12ImageView *view, BOOL storage)
 {
-    if (!view->have[storage]) {
+    if (!__atomic_load_n(&view->have[storage], __ATOMIC_ACQUIRE)) {
+        BYTE tmp[64] = {};
         image_descriptor(device, storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                         view->view, view->descriptor[storage]);
-        view->have[storage] = TRUE;
+                         view->view, tmp);
+        AcquireSRWLockExclusive(&device->texel_lock);
+        if (!view->have[storage]) {
+            memcpy(view->descriptor[storage], tmp, sizeof(tmp));
+            __atomic_store_n(&view->have[storage], TRUE, __ATOMIC_RELEASE);
+        }
+        ReleaseSRWLockExclusive(&device->texel_lock);
     }
     return view->descriptor[storage];
 }
@@ -1401,16 +1430,19 @@ void D12CreateSrv(D12Device *device, D12Resource *resource, const D3D12_SHADER_R
         UINT element = element_size(d.Format, d.Buffer.StructureByteStride, raw);
         if (!element)
             return;
-        record.address = resource->va + d.Buffer.FirstElement * element;
-        record.size = d.Buffer.NumElements * element;
+        UINT64 offset = d.Buffer.FirstElement * (UINT64)element;
+        UINT64 avail = offset < resource->desc.Width ? resource->desc.Width - offset : 0;
+        UINT64 size = D12_MIN((UINT64)d.Buffer.NumElements * (UINT64)element, avail);
+        record.address = size ? resource->va + offset : device->null_address;
+        record.size = (UINT)D12_MIN(size, (UINT64)~0u);
         record.stride = d.Buffer.StructureByteStride;
         const BYTE *descriptor = device->null_descriptors[D12_DESC_UNIFORM_TEXEL];
         BYTE copy[64];
-        if (!raw && !d.Buffer.StructureByteStride) {
-            texel_descriptor(device, FALSE, record.address, record.size, D3dGetFormat(d.Format)->vk, copy);
+        if (size && !raw && !d.Buffer.StructureByteStride) {
+            texel_descriptor(device, FALSE, record.address, size, D3dGetFormat(d.Format)->vk, copy);
             descriptor = copy;
         }
-        D12DescriptorInfo info = {resource, nullptr, VK_FORMAT_UNDEFINED, {0}, record.address - resource->va, record.size,
+        D12DescriptorInfo info = {resource, nullptr, VK_FORMAT_UNDEFINED, {0}, size ? offset : 0, size,
                                   D12_DESC_UNIFORM_TEXEL};
         write_view(device, dest, descriptor, &record, &info);
         return;
@@ -1514,8 +1546,11 @@ void D12CreateUav(D12Device *device, D12Resource *resource, D12Resource *counter
         UINT element = element_size(d.Format, d.Buffer.StructureByteStride, raw);
         if (!element)
             return;
-        record.address = resource->va + d.Buffer.FirstElement * element;
-        record.size = d.Buffer.NumElements * element;
+        UINT64 offset = d.Buffer.FirstElement * (UINT64)element;
+        UINT64 avail = offset < resource->desc.Width ? resource->desc.Width - offset : 0;
+        UINT64 size = D12_MIN((UINT64)d.Buffer.NumElements * (UINT64)element, avail);
+        record.address = size ? resource->va + offset : device->null_address;
+        record.size = (UINT)D12_MIN(size, (UINT64)~0u);
         record.stride = d.Buffer.StructureByteStride;
         if (counter)
             record.counter = counter->va + d.Buffer.CounterOffsetInBytes;
@@ -1524,17 +1559,17 @@ void D12CreateUav(D12Device *device, D12Resource *resource, D12Resource *counter
         VkFormat format = VK_FORMAT_R32_UINT;
         BYTE atomic[64];
         BOOL wide = FALSE;
-        if (!raw && !d.Buffer.StructureByteStride) {
+        if (size && !raw && !d.Buffer.StructureByteStride) {
             format = D3dGetFormat(d.Format)->vk;
-            texel_descriptor(device, TRUE, record.address, record.size, format, copy);
+            texel_descriptor(device, TRUE, record.address, size, format, copy);
             descriptor = copy;
             if (device->atomic_stride && (format == VK_FORMAT_R32G32_UINT || format == VK_FORMAT_R32G32_SINT)) {
-                texel_descriptor(device, TRUE, record.address, record.size,
+                texel_descriptor(device, TRUE, record.address, size,
                                  format == VK_FORMAT_R32G32_UINT ? VK_FORMAT_R64_UINT : VK_FORMAT_R64_SINT, atomic);
                 wide = TRUE;
             }
         }
-        D12DescriptorInfo info = {resource, nullptr, format, {0}, record.address - resource->va, record.size,
+        D12DescriptorInfo info = {resource, nullptr, format, {0}, size ? offset : 0, size,
                                   D12_DESC_STORAGE_TEXEL};
         write_atomic_view(device, dest, descriptor, &record, &info, wide ? atomic : nullptr);
         return;
@@ -1817,6 +1852,69 @@ void D12CreateSampler(D12Device *device, const D3D12_SAMPLER_DESC2 *desc, D3D12_
 
 /* ------------------------------------------------------------------ copies */
 
+static void copy_descriptors_raw(D12Device *device, D12DescriptorHeap *d, UINT di, D12DescriptorHeap *s, UINT si,
+                                 UINT count, D3D12_DESCRIPTOR_HEAP_TYPE type, BOOL do_touch)
+{
+    if (d->targets) {
+        if (d != s)
+            memcpy(&d->targets[di], &s->targets[si], count * sizeof(*d->targets));
+        else
+            memmove(&d->targets[di], &s->targets[si], count * sizeof(*d->targets));
+        return;
+    }
+    if (d != s) {
+        memcpy(d->descriptors + (SIZE_T)di * d->stride, s->descriptors + (SIZE_T)si * s->stride,
+               (SIZE_T)count * d->stride);
+    } else {
+        memmove(d->descriptors + (SIZE_T)di * d->stride, s->descriptors + (SIZE_T)si * s->stride,
+                (SIZE_T)count * d->stride);
+    }
+    if (do_touch)
+        touch(d, d->descriptors + (SIZE_T)di * d->stride, (SIZE_T)count * d->stride);
+    if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        return;
+    if (d != s)
+        memcpy(&d->records[di], &s->records[si], count * sizeof(DxbcRecord));
+    else
+        memmove(&d->records[di], &s->records[si], count * sizeof(DxbcRecord));
+    if (do_touch)
+        touch(d, &d->records[di], count * sizeof(DxbcRecord));
+    if (d->atomics && s->atomics) {
+        if (d != s) {
+            memcpy(d->atomics + (SIZE_T)di * device->atomic_stride, s->atomics + (SIZE_T)si * device->atomic_stride,
+                   (SIZE_T)count * device->atomic_stride);
+        } else {
+            memmove(d->atomics + (SIZE_T)di * device->atomic_stride, s->atomics + (SIZE_T)si * device->atomic_stride,
+                    (SIZE_T)count * device->atomic_stride);
+        }
+        if (do_touch)
+            touch(d, d->atomics + (SIZE_T)di * device->atomic_stride, (SIZE_T)count * device->atomic_stride);
+    }
+    if (d->infos) {
+        if (s->infos) {
+            if (d != s)
+                memcpy(&d->infos[di], &s->infos[si], count * sizeof(*d->infos));
+            else
+                memmove(&d->infos[di], &s->infos[si], count * sizeof(*d->infos));
+        } else {
+            memset(&d->infos[di], 0, count * sizeof(*d->infos));
+        }
+    }
+}
+
+static void touch_range(D12Device *device, D12DescriptorHeap *d, UINT start, UINT count,
+                        D3D12_DESCRIPTOR_HEAP_TYPE type)
+{
+    if (!d || !d->dirty || !count)
+        return;
+    touch(d, d->descriptors + (SIZE_T)start * d->stride, (SIZE_T)count * d->stride);
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        touch(d, &d->records[start], count * sizeof(DxbcRecord));
+        if (d->atomics)
+            touch(d, d->atomics + (SIZE_T)start * device->atomic_stride, (SIZE_T)count * device->atomic_stride);
+    }
+}
+
 void D12CopyDescriptors(D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE src,
                         UINT count, D3D12_DESCRIPTOR_HEAP_TYPE type)
 {
@@ -1825,25 +1923,60 @@ void D12CopyDescriptors(D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D
     if (!d || !s || d->desc.Type != type || s->desc.Type != type || !count)
         return;
     count = D12_MIN(count, D12_MIN(d->desc.NumDescriptors - di, s->desc.NumDescriptors - si));
-    if (d->targets) {
-        memmove(&d->targets[di], &s->targets[si], count * sizeof(*d->targets));
-        return;
+    copy_descriptors_raw(device, d, di, s, si, count, type, TRUE);
+}
+
+void D12CopyDescriptorsBatch(D12Device *device, UINT dst_count, const D3D12_CPU_DESCRIPTOR_HANDLE *dst_starts,
+                             const UINT *dst_sizes, UINT src_count, const D3D12_CPU_DESCRIPTOR_HANDLE *src_starts,
+                             const UINT *src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type)
+{
+    UINT di = 0, si = 0, d_done = 0, s_done = 0;
+    D12DescriptorHeap *d_heap = nullptr, *s_heap = nullptr;
+    UINT d_base = 0, d_range_copied = 0, s_cached_id = ~0u;
+    BOOL d_valid = FALSE;
+
+    while (di < dst_count && si < src_count) {
+        UINT d_size = dst_sizes ? dst_sizes[di] : 1;
+        UINT s_size = src_sizes ? src_sizes[si] : 1;
+        if (!d_done) {
+            d_heap = D12HandleHeap(device, dst_starts[di].ptr, &d_base);
+            d_valid = d_heap && d_heap->desc.Type == type;
+            d_range_copied = 0;
+        }
+        UINT n = D12_MIN(d_size - d_done, s_size - s_done);
+        if (n && d_valid) {
+            UINT64 s_ptr = src_starts[si].ptr + (SIZE_T)s_done * D12_INCREMENT;
+            UINT s_id = (UINT)(s_ptr >> D12_HANDLE_SHIFT);
+            if (s_id != s_cached_id) {
+                D12DescriptorHeap **slot = heap_slot(device, s_id, FALSE);
+                s_heap = slot ? *slot : nullptr;
+                s_cached_id = s_id;
+            }
+            UINT s_idx = (UINT)((s_ptr & (((UINT64)1 << D12_HANDLE_SHIFT) - 1)) >> D12_INCREMENT_SHIFT);
+            UINT d_idx = d_base + d_done;
+            if (s_heap && s_heap->desc.Type == type && s_idx < s_heap->desc.NumDescriptors &&
+                d_idx < d_heap->desc.NumDescriptors) {
+                UINT avail = D12_MIN(n, D12_MIN(d_heap->desc.NumDescriptors - d_idx,
+                                                s_heap->desc.NumDescriptors - s_idx));
+                if (avail) {
+                    copy_descriptors_raw(device, d_heap, d_idx, s_heap, s_idx, avail, type, FALSE);
+                    d_range_copied = d_done + avail;
+                }
+            }
+        }
+        d_done += n;
+        s_done += n;
+        if (d_done >= d_size) {
+            if (d_valid && d_range_copied)
+                touch_range(device, d_heap, d_base, d_range_copied, type);
+            di++;
+            d_done = 0;
+        }
+        if (s_done >= s_size) {
+            si++;
+            s_done = 0;
+        }
     }
-    memmove(d->descriptors + (SIZE_T)di * d->stride, s->descriptors + (SIZE_T)si * s->stride, (SIZE_T)count * d->stride);
-    touch(d, d->descriptors + (SIZE_T)di * d->stride, (SIZE_T)count * d->stride);
-    if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-        return;
-    memmove(&d->records[di], &s->records[si], count * sizeof(DxbcRecord));
-    touch(d, &d->records[di], count * sizeof(DxbcRecord));
-    if (d->atomics && s->atomics) {
-        memmove(d->atomics + (SIZE_T)di * device->atomic_stride, s->atomics + (SIZE_T)si * device->atomic_stride,
-                (SIZE_T)count * device->atomic_stride);
-        touch(d, d->atomics + (SIZE_T)di * device->atomic_stride, (SIZE_T)count * device->atomic_stride);
-    }
-    if (d->infos) {
-        if (s->infos)
-            memmove(&d->infos[di], &s->infos[si], count * sizeof(*d->infos));
-        else
-            memset(&d->infos[di], 0, count * sizeof(*d->infos));
-    }
+    if (d_done && d_valid && d_range_copied)
+        touch_range(device, d_heap, d_base, d_range_copied, type);
 }

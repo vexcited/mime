@@ -40,7 +40,6 @@ static void add_bind(const D12Resource *r, Binds *b, UINT tile, const D12Tile *t
 /* also records the new mappings, for later CopyTileMappings. */
 static void bind_tiles(D12Queue *queue, D12Resource *r, const UINT *tiles, const D12Tile *to, UINT count)
 {
-    D12Device *device = queue->child.device;
     if (!count)
         return;
     Binds b = {};
@@ -71,23 +70,7 @@ static void bind_tiles(D12Queue *queue, D12Resource *r, const UINT *tiles, const
         bind.bufferBindCount = b.range_count ? 1 : 0;
         bind.pBufferBinds = &buffer;
     }
-    D12QueueSettle(queue);
-    AcquireSRWLockExclusive(queue->queue_lock);
-    UINT64 serial = queue->next_serial++, last = serial - 1;
-    VkTimelineSemaphoreSubmitInfo values = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-    values.waitSemaphoreValueCount = last ? 1 : 0;
-    values.pWaitSemaphoreValues = &last;
-    values.signalSemaphoreValueCount = 1;
-    values.pSignalSemaphoreValues = &serial;
-    bind.pNext = &values;
-    bind.waitSemaphoreCount = last ? 1 : 0;
-    bind.pWaitSemaphores = &queue->timeline;
-    bind.signalSemaphoreCount = 1;
-    bind.pSignalSemaphores = &queue->timeline;
-    if (device->vk.vkQueueBindSparse(queue->queue, 1, &bind, VK_NULL_HANDLE) != VK_SUCCESS)
-        D12Log("d3d12: vkQueueBindSparse failed");
-    queue->bind_serial = serial;
-    ReleaseSRWLockExclusive(queue->queue_lock);
+    D12QueueBindSparse(queue, &bind);
     HeapFree(GetProcessHeap(), 0, b.ranges);
     HeapFree(GetProcessHeap(), 0, b.boxes);
 }

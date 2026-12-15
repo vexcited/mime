@@ -63,7 +63,8 @@ static void wait_serial(D12SwapChain *sc, UINT64 serial)
     wait.semaphoreCount = 1;
     wait.pSemaphores = &sc->queue->timeline;
     wait.pValues = &serial;
-    vk->vkWaitSemaphores(vk->device, &wait, UINT64_MAX);
+    VkResult wr = vk->vkWaitSemaphores(vk->device, &wait, UINT64_MAX);
+    D12DeviceLost(sc->device, wr);
 }
 
 /* ------------------------------------------------------------------ the vulkan swap chain */
@@ -268,6 +269,8 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
     D12Vk *vk = &device->vk;
     if (interval > 4)
         return DXGI_ERROR_INVALID_CALL;
+    if (InterlockedCompareExchange((volatile LONG *)&device->removed, 0, 0) != S_OK)
+        return DXGI_ERROR_DEVICE_REMOVED;
     if (IsIconic(sc->window))
         return DXGI_STATUS_OCCLUDED;
     if (flags & DXGI_PRESENT_TEST)
@@ -297,6 +300,10 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
             return S_OK;
         r = vk->vkAcquireNextImageKHR(vk->device, sc->swapchain, UINT64_MAX, sc->acquire[slot], VK_NULL_HANDLE,
                                       &index);
+    }
+    if (r == VK_ERROR_DEVICE_LOST) {
+        D12DeviceLost(device, r);
+        return DXGI_ERROR_DEVICE_REMOVED;
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
         return S_OK;
@@ -374,8 +381,12 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
     info.pSwapchains = &sc->swapchain;
     info.pImageIndices = &index;
     AcquireSRWLockExclusive(sc->queue->queue_lock);
-    vk->vkQueuePresentKHR(sc->queue->queue, &info);
+    VkResult pr = vk->vkQueuePresentKHR(sc->queue->queue, &info);
     ReleaseSRWLockExclusive(sc->queue->queue_lock);
+    if (pr == VK_ERROR_DEVICE_LOST) {
+        D12DeviceLost(device, pr);
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
 
     /* no more frames ahead of the gpu than the latency allows, 3 by default like dxgi. */
     sc->present_count++;
@@ -781,7 +792,10 @@ static HRESULT STDMETHODCALLTYPE sc_set_maximum_frame_latency(IDXGISwapChain4 *i
     D12SwapChain *sc = impl(iface);
     if (!(sc->desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) || !latency || latency > 16)
         return DXGI_ERROR_INVALID_CALL;
+    UINT old = sc->max_latency;
     sc->max_latency = latency;
+    if (sc->latency && latency > old)
+        ReleaseSemaphore(sc->latency, (LONG)(latency - old), nullptr);
     return S_OK;
 }
 
