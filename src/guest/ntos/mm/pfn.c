@@ -6,6 +6,7 @@
 static PMMPFN g_pfn;
 static ULONG64 g_ram_base;
 static ULONG64 g_ram_pages;
+static ULONG64 g_phys_pages;
 static LIST_ENTRY g_free[MM_MAX_ORDER + 1];
 static SIZE_T g_free_pages;
 static SIZE_T g_total_pages;
@@ -13,7 +14,9 @@ static SIZE_T g_db_extra_pages;
 static volatile SIZE_T g_freed_since_discard;
 static volatile SIZE_T g_freed_since_sweep; /* pages freed since a trim or sweep handed every free page back. */
 static ULONG g_discard_min_order = 4; /* 64 KiB blocks, or the host's memory block. */
-#define DISCARD_BATCH (16ull << 8) /* pages freed between discard passes, 16 MiB. */
+#define DISCARD_BATCH (384ull << 8) /* pages freed between discard passes, 384 MiB. */
+#define DISCARD_KEEP_FREE (384ull << 8) /* keep a 384 MiB hot pool of backed pages during active runs. */
+#define DISCARD_IDLE_KEEP (256ull << 8) /* keep 256 MiB warm across idle to avoid NPT re-fault storms. */
 #define DISCARD_IDLE (1ull << 8)   /* pages freed before an idle discard, 1 MiB. */
 #ifdef __x86_64__
 #define HOST_PAGE_ORDER 0 /* 4 KiB host pages. */
@@ -149,6 +152,51 @@ static void grant(ULONG64 blocks)
     __atomic_store_n(&g_granting, 0, __ATOMIC_RELEASE);
 }
 
+static BOOLEAN pfn_inc_ref(PMMPFN p)
+{
+  USHORT cur = __atomic_load_n(&p->RefCount, __ATOMIC_RELAXED);
+  while (cur > 0 && cur < 0xFFFFu) {
+    if (__atomic_compare_exchange_n(&p->RefCount, &cur, (USHORT)(cur + 1u),
+                                    FALSE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static BOOLEAN pfn_dec_ref(PMMPFN p, BOOLEAN *bad_out)
+{
+  USHORT cur = __atomic_load_n(&p->RefCount, __ATOMIC_RELAXED);
+  while (cur > 0) {
+    if (__atomic_compare_exchange_n(&p->RefCount, &cur, (USHORT)(cur - 1u),
+                                    FALSE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      return cur == 1u;
+  }
+  if (bad_out)
+    *bad_out = TRUE;
+  return FALSE;
+}
+
+static void clear_pfn_free(PMMPFN p, BOOLEAN zero)
+{
+  p->WsIndex = 0;
+  p->PteAddress = 0;
+  p->Flags = 0;
+  p->Order = 0;
+  p->ShareCount = 0;
+  p->Pad2 = 0;
+  __atomic_store_n(&p->RefCount, 0, __ATOMIC_RELAXED);
+  p->PfnEntry1 = zero ? MM_PFN_LOC_ZEROED : MM_PFN_LOC_FREE;
+  p->PfnEntry3 = 0;
+  p->Pad3 = 0;
+  p->PteFrame = 0;
+}
+
+static void mark_cached(PMMPFN p, BOOLEAN zero)
+{
+  clear_pfn_free(p, zero);
+  p->Flags = MM_PFN_CACHED;
+}
+
 /*
  * a block handed back to the host reads as zeros and costs no host memory. it stays so while it merges
  * only with blocks like it, and its halves stay zero after a split. such blocks sit at the tail of the
@@ -156,81 +204,123 @@ static void grant(ULONG64 blocks)
  */
 static void insert_free(PMMPFN p, ULONG order, BOOLEAN discarded)
 {
-    p->Flags = MM_PFN_FREE | (discarded ? MM_PFN_DISCARDED : 0);
-    p->Order = (UCHAR)order;
-    if (!block_backed((ULONG64)(p - g_pfn) >> g_block_order))
-        InsertTailList(&g_spare[order], &p->ListEntry);
-    else if (discarded)
-        InsertTailList(&g_free[order], &p->ListEntry);
+  p->Flags = MM_PFN_FREE | (discarded ? MM_PFN_DISCARDED : 0);
+  p->Order = (UCHAR)order;
+  p->ShareCount = 0;
+  p->Pad2 = 0;
+  __atomic_store_n(&p->RefCount, 0, __ATOMIC_RELAXED);
+  p->PfnEntry1 = discarded ? MM_PFN_LOC_ZEROED : MM_PFN_LOC_FREE;
+  p->PfnEntry3 = 0;
+  p->Pad3 = 0;
+  p->PteFrame = 0;
+  ULONG64 index = (ULONG64)(p - g_pfn);
+  if (!block_backed(index >> g_block_order)) {
+    if (index < g_phys_pages)
+      InsertHeadList(&g_spare[order], &p->ListEntry);
     else
-        InsertHeadList(&g_free[order], &p->ListEntry);
+      InsertTailList(&g_spare[order], &p->ListEntry);
+  }
+  else if (discarded) {
+    InsertTailList(&g_free[order], &p->ListEntry);
+  }
+  else {
+    InsertHeadList(&g_free[order], &p->ListEntry);
+  }
 }
 
 static void free_block(ULONG64 index, ULONG order, BOOLEAN discarded)
 {
-    while (order < MM_MAX_ORDER) {
-        ULONG64 buddy = index ^ (1ull << order);
-        if (buddy + (1ull << order) > g_ram_pages)
-            break;
-        PMMPFN b = &g_pfn[buddy];
-        if (!(b->Flags & MM_PFN_FREE) || b->Order != order)
-            break;
-        discarded = discarded && (b->Flags & MM_PFN_DISCARDED);
-        RemoveEntryList(&b->ListEntry);
-        b->Flags = 0;
-        index &= ~(1ull << order);
-        order++;
-    }
-    insert_free(&g_pfn[index], order, discarded);
+  while (order < MM_MAX_ORDER) {
+    ULONG64 buddy = index ^ (1ull << order);
+    if (buddy + (1ull << order) > g_ram_pages)
+      break;
+    PMMPFN b = &g_pfn[buddy];
+    if (!(b->Flags & MM_PFN_FREE) || b->Order != order)
+      break;
+    discarded = discarded && (b->Flags & MM_PFN_DISCARDED);
+    RemoveEntryList(&b->ListEntry);
+    clear_pfn_free(b, discarded);
+    index &= ~(1ull << order);
+    order++;
+  }
+  insert_free(&g_pfn[index], order, discarded);
 }
 
 /*
  * *zeroed tells whether the block is known to hold zeros. the first need pages of the block are charged, a block the
  * host backs is taken before one it does not, and with no credit left only those are.
  */
-static BOOLEAN alloc_block(ULONG order, ULONG64 need, ULONG64 *out_index, BOOLEAN *zeroed)
+static inline SIZE_T backed_free_pages(void)
 {
-    PMMPFN p = nullptr;
-    ULONG o = order;
-    for (int k = 0; k < 2 && !p; k++) {
-        PLIST_ENTRY lists = k ? g_spare : g_free;
-        for (o = order; o <= MM_MAX_ORDER; o++) {
-            if (IsListEmpty(&lists[o]))
-                continue;
-            PMMPFN head = CONTAINING_RECORD(lists[o].Flink, MMPFN, ListEntry);
-            if (charge((ULONG64)(head - g_pfn), need)) {
-                p = head;
-                break;
-            }
-            /* a spare block always needs credit, so a larger one would fail too. */
-            if (k)
-                break;
-        }
+    SIZE_T free = __atomic_load_n(&g_free_pages, __ATOMIC_RELAXED);
+    ULONG64 unbacked = __atomic_load_n(&g_unbacked, __ATOMIC_RELAXED) << g_block_order;
+    return free > unbacked ? free - (SIZE_T)unbacked : 0;
+}
+
+static BOOLEAN alloc_block_mode(ULONG order, ULONG64 need, ULONG64 *out_index,
+                                BOOLEAN *zeroed, BOOLEAN allow_spare)
+{
+  PMMPFN p = nullptr;
+  ULONG o = order;
+  for (int k = 0; k < 4 && !p; k++) {
+    BOOLEAN spare = (k & 1) != 0;
+    if (spare && !allow_spare)
+      continue;
+    BOOLEAN phys_only = k < 2;
+    PLIST_ENTRY lists = spare ? g_spare : g_free;
+    for (o = order; o <= MM_MAX_ORDER; o++) {
+      if (IsListEmpty(&lists[o]))
+        continue;
+      PMMPFN head = CONTAINING_RECORD(lists[o].Flink, MMPFN, ListEntry);
+      ULONG64 idx = (ULONG64)(head - g_pfn);
+      if (phys_only && idx + need > g_phys_pages)
+        continue;
+      if (charge(idx, need)) {
+        p = head;
+        break;
+      }
+      if (spare)
+        break;
     }
-    if (!p)
-        return FALSE;
-    RemoveEntryList(&p->ListEntry);
-    ULONG64 index = (ULONG64)(p - g_pfn);
-    BOOLEAN discarded = (p->Flags & MM_PFN_DISCARDED) != 0;
-    p->Flags = 0;
-    while (o > order) {
-        o--;
-        insert_free(&g_pfn[index + (1ull << o)], o, discarded);
-    }
-    *out_index = index;
-    *zeroed = discarded;
-    return TRUE;
+  }
+  if (!p)
+    return FALSE;
+  RemoveEntryList(&p->ListEntry);
+  ULONG64 index = (ULONG64)(p - g_pfn);
+  BOOLEAN discarded = (p->Flags & MM_PFN_DISCARDED) != 0;
+  clear_pfn_free(p, discarded);
+  while (o > order) {
+    o--;
+    insert_free(&g_pfn[index + (1ull << o)], o, discarded);
+  }
+  *out_index = index;
+  *zeroed = discarded;
+  return TRUE;
+}
+
+static BOOLEAN alloc_block(ULONG order, ULONG64 need, ULONG64 *out_index,
+                           BOOLEAN *zeroed)
+{
+  return alloc_block_mode(order, need, out_index, zeroed, TRUE);
 }
 
 static void mark_allocated(ULONG64 index, ULONG64 count)
 {
-    for (ULONG64 i = 0; i < count; i++) {
-        PMMPFN p = &g_pfn[index + i];
-        p->Flags = MM_PFN_ALLOCATED;
-        p->Order = 0;
-        p->RefCount = 1;
-        p->ShareCount = 0;
-    }
+  for (ULONG64 i = 0; i < count; i++) {
+    PMMPFN p = &g_pfn[index + i];
+    p->WsIndex = 0;
+    p->PteAddress = 0;
+    p->Flags = MM_PFN_ALLOCATED;
+    p->Order = 0;
+    p->ShareCount = 1;
+    p->Pad2 = 0;
+    __atomic_store_n(&p->RefCount, 1, __ATOMIC_RELAXED);
+    p->PfnEntry1 = MM_PFN_LOC_ACTIVE;
+    p->PfnEntry3 = 0;
+    p->Pad3 = 0;
+    p->PteFrame = 0;
+    MiResetPfnMapping(p, index_to_pa(index + i));
+  }
 }
 
 /*
@@ -252,17 +342,27 @@ static volatile ULONG64 g_released_bytes;
 /* returns the bytes handed back. budget 0 means no limit, unlocked releases the kernel lock during the host's work. */
 static ULONG64 report_free(ULONG min_order, ULONG64 limit, BOOLEAN idle, BOOLEAN unlocked)
 {
+    SIZE_T keep_pages = idle ? DISCARD_IDLE_KEEP : (limit ? DISCARD_KEEP_FREE : 0);
+    if (keep_pages && backed_free_pages() <= keep_pages) {
+        __atomic_store_n(&g_freed_since_discard, 0, __ATOMIC_RELAXED);
+        return 0;
+    }
     if (__atomic_exchange_n(&g_report_busy, 1, __ATOMIC_ACQUIRE))
         return 0;
     ULONG64 budget = limit ? limit : ~0ull, done = 0;
     BOOLEAN left_some = FALSE, refused = FALSE;
     for (ULONG order = min_order; order <= MM_MAX_ORDER && !left_some; order++) {
         ULONG64 bytes = (1ull << order) << PAGE_SHIFT;
+        SIZE_T order_pages = (SIZE_T)1 << order;
         for (;;) {
             ULONG count = 0;
             ULONG64 state = pfn_lock();
             /* blocks not handed back yet sit at the head. */
             while (count < REPORT_RUNS && !IsListEmpty(&g_free[order])) {
+                if (keep_pages && backed_free_pages() <= keep_pages + ((SIZE_T)count + 1u) * order_pages) {
+                    left_some = FALSE;
+                    break;
+                }
                 PMMPFN p = CONTAINING_RECORD(g_free[order].Flink, MMPFN, ListEntry);
                 if (p->Flags & MM_PFN_DISCARDED)
                     break;
@@ -274,7 +374,7 @@ static ULONG64 report_free(ULONG min_order, ULONG64 limit, BOOLEAN idle, BOOLEAN
                 }
                 budget -= (bytes < budget ? bytes : budget);
                 RemoveEntryList(&p->ListEntry);
-                p->Flags = 0;
+                clear_pfn_free(p, FALSE);
                 g_report_index[count] = (ULONG64)(p - g_pfn);
                 g_report[count] = (MimeReportRun){index_to_pa(g_report_index[count]), bytes};
                 count++;
@@ -321,7 +421,8 @@ static void discard_free(BOOLEAN idle)
 
 BOOLEAN MmDiscardIdleDue(void)
 {
-    return g_freed_since_discard >= DISCARD_IDLE;
+    return g_freed_since_discard >= DISCARD_IDLE &&
+           backed_free_pages() > DISCARD_IDLE_KEEP;
 }
 
 void MmDiscardIdle(void)
@@ -331,7 +432,7 @@ void MmDiscardIdle(void)
 }
 
 /* non-temporal stores: a normal fill first reads the page from memory, and the new owner touches little of it at first. */
-static void zero_page(void *page)
+static void zero_page_nosfence(void *page)
 {
 #ifdef __x86_64__
     ULONG lines = PAGE_SIZE / 64;
@@ -344,7 +445,6 @@ static void zero_page(void *page)
                      "addq $64, %0\n"
                      "decl %1\n"
                      "jnz 1b\n"
-                     "sfence\n"
                      : "+r"(page), "+r"(lines)
                      :
                      : "xmm0", "memory", "cc");
@@ -353,14 +453,16 @@ static void zero_page(void *page)
 #endif
 }
 
-/*
- * per processor page caches, so faults on several processors do not contend on the pfn lock. a cache
- * is filled and emptied in runs. its owner holds Busy while using it, so only another processor
- * draining it under memory pressure can find it taken. cached pages count as free, and bit 0 of an
- * entry says the host left the page zero.
- */
-#define CACHE_RUN 32
-#define CACHE_MAX 96
+static void zero_page(void *page)
+{
+    zero_page_nosfence(page);
+#ifdef __x86_64__
+    __asm__ volatile("sfence" ::: "memory");
+#endif
+}
+
+#define CACHE_RUN 128
+#define CACHE_MAX 256
 #define CACHE_ZERO 1ull
 
 typedef struct DECLSPEC_ALIGN(64) _MM_PAGE_CACHE {
@@ -385,31 +487,39 @@ static void cache_unlock(MM_PAGE_CACHE *c)
 /* the pfn lock is held. */
 static ULONG take_run(ULONG64 *pages)
 {
-    ULONG got = 0;
-    for (int order = 5; order >= 0 && got < CACHE_RUN;) {
-        ULONG64 index;
-        BOOLEAN zero;
-        if (got + (1u << order) > CACHE_RUN || !alloc_block((ULONG)order, 1ull << order, &index, &zero)) {
-            order--;
-            continue;
-        }
-        mark_allocated(index, 1ull << order);
-        for (ULONG64 i = 0; i < (1ull << order); i++)
-            pages[got++] = index_to_pa(index + i) | (zero ? CACHE_ZERO : 0);
+  ULONG got = 0;
+  for (int pass = 0; pass < 2 && got < CACHE_RUN; pass++) {
+    BOOLEAN allow_spare = pass != 0;
+    for (int order = 7; order >= 0 && got < CACHE_RUN;) {
+      ULONG64 index;
+      BOOLEAN zero;
+      if (got + (1u << order) > CACHE_RUN ||
+          !alloc_block_mode((ULONG)order, 1ull << order, &index, &zero,
+                            allow_spare)) {
+        order--;
+        continue;
+      }
+      for (ULONG64 i = 0; i < (1ull << order); i++) {
+        mark_cached(&g_pfn[index + i], zero);
+        pages[got++] = index_to_pa(index + i) | (zero ? CACHE_ZERO : 0);
+      }
     }
-    g_free_pages -= got;
-    return got;
+  }
+  g_free_pages -= got;
+  return got;
 }
 
 /* the pfn lock is held. */
 static void return_run(const ULONG64 *pages, ULONG count)
 {
-    for (ULONG i = 0; i < count; i++) {
-        ULONG64 pa = pages[i] & ~CACHE_ZERO;
-        PMMPFN p = MiGetPfn(pa);
-        free_block((ULONG64)(p - g_pfn), 0, (pages[i] & CACHE_ZERO) != 0);
-    }
-    g_free_pages += count;
+  for (ULONG i = 0; i < count; i++) {
+    ULONG64 pa = pages[i] & ~CACHE_ZERO;
+    BOOLEAN zero = (pages[i] & CACHE_ZERO) != 0;
+    PMMPFN p = MiGetPfn(pa);
+    clear_pfn_free(p, zero);
+    free_block((ULONG64)(p - g_pfn), 0, zero);
+  }
+  g_free_pages += count;
 }
 
 static void drain_caches(void)
@@ -478,24 +588,24 @@ static ULONG64 cache_pop(MM_PAGE_CACHE *c)
 /* pages are not cleared. returns how many it got, and zero[i] says page i is known zero. */
 static ULONG allocate_pages(ULONG count, ULONG64 *pages, BOOLEAN *zero)
 {
-    ULONG64 state = KiDisableInterrupts();
-    MM_PAGE_CACHE *c = &g_cache[KeGetCurrentPrcb()->Number];
-    cache_lock(c);
-    ULONG got = 0;
-    while (got < count) {
-        ULONG64 entry = cache_pop(c);
-        if (!entry)
-            break;
-        pages[got] = entry & ~CACHE_ZERO;
-        zero[got] = (entry & CACHE_ZERO) != 0;
-        PMMPFN pfn = MiGetPfn(pages[got]);
-        if (pfn)
-            __atomic_store_n(&pfn->RefCount, 1, __ATOMIC_RELAXED);
-        got++;
-    }
-    cache_unlock(c);
-    KiRestoreInterrupts(state);
-    return got;
+  ULONG64 state = KiDisableInterrupts();
+  MM_PAGE_CACHE *c = &g_cache[KeGetCurrentPrcb()->Number];
+  cache_lock(c);
+  ULONG got = 0;
+  while (got < count) {
+    ULONG64 entry = cache_pop(c);
+    if (!entry)
+      break;
+    pages[got] = entry & ~CACHE_ZERO;
+    zero[got] = (entry & CACHE_ZERO) != 0;
+    PMMPFN pfn = MiGetPfn(pages[got]);
+    if (pfn)
+      mark_allocated((ULONG64)(pfn - g_pfn), 1);
+    got++;
+  }
+  cache_unlock(c);
+  KiRestoreInterrupts(state);
+  return got;
 }
 
 ULONG64 MmAllocatePageNoZero(void)
@@ -522,39 +632,58 @@ ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages)
     if (count > MM_BATCH_PAGES)
         count = MM_BATCH_PAGES;
     ULONG got = allocate_pages(count, pages, zero);
-    for (ULONG i = 0; i < got; i++)
-        if (!zero[i])
-            zero_page(HalPhysmap(pages[i]));
+    BOOLEAN did_nt = FALSE;
+    for (ULONG i = 0; i < got; i++) {
+        if (!zero[i]) {
+            zero_page_nosfence(HalPhysmap(pages[i]));
+            did_nt = TRUE;
+        }
+    }
+#ifdef __x86_64__
+    if (did_nt)
+        __asm__ volatile("sfence" ::: "memory");
+#endif
     return got;
 }
 
 /* never triggers a discard pass, for paths that run without the kernel lock. */
 static void free_pages(const ULONG64 *pages, ULONG count, BOOLEAN zero)
 {
-    ULONG64 state = KiDisableInterrupts();
-    MM_PAGE_CACHE *c = &g_cache[KeGetCurrentPrcb()->Number];
-    cache_lock(c);
-    for (ULONG i = 0; i < count; i++) {
-        PMMPFN p = MiGetPfn(pages[i]);
-        if (!p || (p->Flags & MM_PFN_FREE)) {
-            KiLogPrintf("MmFreePage: bad page %llx", pages[i]);
-            continue;
-        }
-        if ((p->Flags & MM_PFN_ALLOCATED) && __atomic_sub_fetch(&p->RefCount, 1, __ATOMIC_ACQ_REL) > 0)
-            continue;
-        if (c->Count == CACHE_MAX) {
-            ULONG64 lock = pfn_lock();
-            return_run(c->Pages, CACHE_MAX / 2);
-            pfn_unlock(lock);
-            memmove(c->Pages, c->Pages + CACHE_MAX / 2, (CACHE_MAX - CACHE_MAX / 2) * sizeof(ULONG64));
-            c->Count = CACHE_MAX - CACHE_MAX / 2;
-        }
-        c->Pages[c->Count++] = pages[i] | (zero ? CACHE_ZERO : 0);
+  ULONG64 state = KiDisableInterrupts();
+  MM_PAGE_CACHE *c = &g_cache[KeGetCurrentPrcb()->Number];
+  cache_lock(c);
+  ULONG freed = 0;
+  for (ULONG i = 0; i < count; i++) {
+    PMMPFN p = MiGetPfn(pages[i]);
+    if (!p || !(p->Flags & MM_PFN_ALLOCATED) ||
+        (p->Flags & (MM_PFN_FREE | MM_PFN_CACHED | MM_PFN_RESERVED))) {
+      KiLogPrintf("MmFreePage: bad page %llx", pages[i]);
+      continue;
     }
-    cache_unlock(c);
-    KiRestoreInterrupts(state);
-    __atomic_add_fetch(&g_freed_since_discard, count, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_freed_since_sweep, count, __ATOMIC_RELAXED);
+    BOOLEAN bad = FALSE;
+    if (!pfn_dec_ref(p, &bad)) {
+      if (bad)
+        KiLogPrintf("MmFreePage: double free %llx", pages[i]);
+      continue;
+    }
+    mark_cached(p, zero);
+    if (c->Count == CACHE_MAX) {
+      ULONG64 lock = pfn_lock();
+      return_run(c->Pages, CACHE_MAX / 2);
+      pfn_unlock(lock);
+      memmove(c->Pages, c->Pages + CACHE_MAX / 2,
+              (CACHE_MAX - CACHE_MAX / 2) * sizeof(ULONG64));
+      c->Count = CACHE_MAX - CACHE_MAX / 2;
+    }
+    c->Pages[c->Count++] = pages[i] | (zero ? CACHE_ZERO : 0);
+    freed++;
+  }
+  cache_unlock(c);
+  KiRestoreInterrupts(state);
+  if (freed) {
+    __atomic_add_fetch(&g_freed_since_discard, freed, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_freed_since_sweep, freed, __ATOMIC_RELAXED);
+  }
 }
 
 /*
@@ -592,7 +721,8 @@ void MmFreeZeroedPagesQuiet(const ULONG64 *pages, ULONG count)
 void MmFreePages(const ULONG64 *pages, ULONG count)
 {
     free_pages(pages, count, FALSE);
-    if (g_freed_since_discard >= DISCARD_BATCH)
+    if (g_freed_since_discard >= DISCARD_BATCH &&
+        backed_free_pages() > DISCARD_KEEP_FREE)
         discard_free(FALSE);
 }
 
@@ -603,16 +733,18 @@ void MmFreePage(ULONG64 pa)
 
 void MmReferencePage(ULONG64 pa)
 {
-    PMMPFN p = MiGetPfn(pa);
-    if (p && (p->Flags & MM_PFN_ALLOCATED) && !(p->Flags & MM_PFN_FREE))
-        __atomic_add_fetch(&p->RefCount, 1, __ATOMIC_RELAXED);
+  PMMPFN p = MiGetPfn(pa);
+  if (p && (p->Flags & MM_PFN_ALLOCATED) &&
+      !(p->Flags & (MM_PFN_FREE | MM_PFN_CACHED)))
+    pfn_inc_ref(p);
 }
 
 void MmDereferencePage(ULONG64 pa)
 {
-    PMMPFN p = MiGetPfn(pa);
-    if (p && (p->Flags & MM_PFN_ALLOCATED) && !(p->Flags & MM_PFN_FREE))
-        MmFreePage(pa);
+  PMMPFN p = MiGetPfn(pa);
+  if (p && (p->Flags & MM_PFN_ALLOCATED) &&
+      !(p->Flags & (MM_PFN_FREE | MM_PFN_CACHED)))
+    MmFreePage(pa);
 }
 
 static ULONG64 allocate_contiguous(SIZE_T pages, BOOLEAN unlocked, BOOLEAN zero)
@@ -667,63 +799,75 @@ ULONG64 MmAllocateContiguousNoZero(SIZE_T pages)
     return allocate_contiguous(pages, FALSE, FALSE);
 }
 
+static void free_contiguous_run_state(ULONG64 start, ULONG64 end,
+                                      BOOLEAN discarded)
+{
+  while (start < end) {
+    ULONG order = 0;
+    while (order < MM_MAX_ORDER &&
+           (start & ((1ull << (order + 1)) - 1)) == 0 &&
+           start + (1ull << (order + 1)) <= end)
+      order++;
+    free_block(start, order, discarded);
+    start += 1ull << order;
+  }
+}
+
 static void free_contiguous_run(ULONG64 start, ULONG64 end)
 {
-    while (start < end) {
-        ULONG order = 0;
-        while (order < MM_MAX_ORDER && (start & ((1ull << (order + 1)) - 1)) == 0 &&
-               start + (1ull << (order + 1)) <= end)
-            order++;
-        free_block(start, order, FALSE);
-        start += 1ull << order;
-    }
+  free_contiguous_run_state(start, end, FALSE);
 }
 
 void MmFreeContiguous(ULONG64 pa, SIZE_T pages)
 {
-    if (pages <= 1) {
-        if (pages == 1)
-            MmFreePage(pa);
-        return;
-    }
-    SIZE_T freed = 0;
-    ULONG64 run_start = 0, run_end = 0;
-    ULONG64 state = pfn_lock();
-    for (SIZE_T i = 0; i < pages; i++) {
-        ULONG64 page_pa = pa + (i << PAGE_SHIFT);
-        PMMPFN p = MiGetPfn(page_pa);
-        if (!p || (p->Flags & MM_PFN_FREE)) {
-            if (run_start < run_end) {
-                free_contiguous_run(run_start, run_end);
-                run_start = run_end = 0;
-            }
-            KiLogPrintf("MmFreePage: bad page %llx", page_pa);
-            continue;
-        }
-        if ((p->Flags & MM_PFN_ALLOCATED) && __atomic_sub_fetch(&p->RefCount, 1, __ATOMIC_ACQ_REL) > 0) {
-            if (run_start < run_end) {
-                free_contiguous_run(run_start, run_end);
-                run_start = run_end = 0;
-            }
-            continue;
-        }
-        ULONG64 index = (ULONG64)(p - g_pfn);
-        p->Flags = 0;
-        if (run_start == run_end)
-            run_start = index;
-        run_end = index + 1;
-        freed++;
-    }
-    if (run_start < run_end)
+  if (pages <= 1) {
+    if (pages == 1)
+      MmFreePage(pa);
+    return;
+  }
+  SIZE_T freed = 0;
+  ULONG64 run_start = 0, run_end = 0;
+  ULONG64 state = pfn_lock();
+  for (SIZE_T i = 0; i < pages; i++) {
+    ULONG64 page_pa = pa + (i << PAGE_SHIFT);
+    PMMPFN p = MiGetPfn(page_pa);
+    if (!p || !(p->Flags & MM_PFN_ALLOCATED) ||
+        (p->Flags & (MM_PFN_FREE | MM_PFN_CACHED | MM_PFN_RESERVED))) {
+      if (run_start < run_end) {
         free_contiguous_run(run_start, run_end);
-    g_free_pages += freed;
-    pfn_unlock(state);
-    if (freed) {
-        __atomic_add_fetch(&g_freed_since_discard, freed, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&g_freed_since_sweep, freed, __ATOMIC_RELAXED);
-        if (g_freed_since_discard >= DISCARD_BATCH)
-            discard_free(FALSE);
+        run_start = run_end = 0;
+      }
+      KiLogPrintf("MmFreePage: bad page %llx", page_pa);
+      continue;
     }
+    BOOLEAN bad = FALSE;
+    if (!pfn_dec_ref(p, &bad)) {
+      if (run_start < run_end) {
+        free_contiguous_run(run_start, run_end);
+        run_start = run_end = 0;
+      }
+      if (bad)
+        KiLogPrintf("MmFreePage: double free %llx", page_pa);
+      continue;
+    }
+    ULONG64 index = (ULONG64)(p - g_pfn);
+    clear_pfn_free(p, FALSE);
+    if (run_start == run_end)
+      run_start = index;
+    run_end = index + 1;
+    freed++;
+  }
+  if (run_start < run_end)
+    free_contiguous_run(run_start, run_end);
+  g_free_pages += freed;
+  pfn_unlock(state);
+  if (freed) {
+    __atomic_add_fetch(&g_freed_since_discard, freed, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_freed_since_sweep, freed, __ATOMIC_RELAXED);
+    if (g_freed_since_discard >= DISCARD_BATCH &&
+        backed_free_pages() > DISCARD_KEEP_FREE)
+      discard_free(FALSE);
+  }
 }
 
 SIZE_T MmGetFreePages(void)
@@ -834,32 +978,290 @@ void NTAPI MmFreeContiguousPages(PVOID va, SIZE_T bytes)
         MmFreeContiguous(HalPhysicalOf(va), BYTES_TO_PAGES(bytes));
 }
 
+typedef struct CONTIG_ALLOC {
+  LIST_ENTRY Link;
+  PVOID Va;
+  ULONG64 Pa;
+  SIZE_T Pages;
+} CONTIG_ALLOC;
+
+static LIST_ENTRY g_contig_list;
+static KSPIN_LOCK g_contig_lock;
+
+static BOOLEAN alloc_block_range(ULONG64 pages, ULONG64 min_idx,
+                                 ULONG64 max_idx, ULONG64 boundary_pages,
+                                 ULONG64 *out_index, BOOLEAN *zeroed)
+{
+  ULONG min_order = 0;
+  while ((1ull << min_order) < pages)
+    min_order++;
+  if (min_order > MM_MAX_ORDER)
+    return FALSE;
+  ULONG64 phys_base = g_ram_base >> PAGE_SHIFT;
+  for (int k = 0; k < 2; k++) {
+    PLIST_ENTRY lists = k ? g_spare : g_free;
+    for (ULONG o = min_order; o <= MM_MAX_ORDER; o++) {
+      for (PLIST_ENTRY cur = lists[o].Flink; cur != &lists[o];
+           cur = cur->Flink) {
+        PMMPFN p = CONTAINING_RECORD(cur, MMPFN, ListEntry);
+        ULONG64 b_start = (ULONG64)(p - g_pfn);
+        ULONG64 b_end = b_start + (1ull << o);
+        ULONG64 cand_start = b_start > min_idx ? b_start : min_idx;
+        ULONG64 cand_end = b_end < max_idx + 1 ? b_end : max_idx + 1;
+        if (cand_start >= cand_end || cand_end - cand_start < pages)
+          continue;
+        if (boundary_pages) {
+          ULONG64 pfn = phys_base + cand_start;
+          ULONG64 mask = ~(boundary_pages - 1);
+          if ((pfn & mask) != ((pfn + pages - 1) & mask)) {
+            ULONG64 next_pfn = (pfn + boundary_pages) & mask;
+            if (next_pfn < phys_base)
+              continue;
+            cand_start = next_pfn - phys_base;
+            if (cand_start >= cand_end || cand_end - cand_start < pages)
+              continue;
+          }
+        }
+        if (!charge(cand_start, pages))
+          continue;
+        RemoveEntryList(&p->ListEntry);
+        BOOLEAN discarded = (p->Flags & MM_PFN_DISCARDED) != 0;
+        clear_pfn_free(p, discarded);
+        if (cand_start > b_start)
+          free_contiguous_run_state(b_start, cand_start, discarded);
+        if (cand_start + pages < b_end)
+          free_contiguous_run_state(cand_start + pages, b_end, discarded);
+        *out_index = cand_start;
+        *zeroed = discarded;
+        return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
+static ULONG64 allocate_contiguous_range(SIZE_T pages, ULONG64 min_idx,
+                                         ULONG64 max_idx,
+                                         ULONG64 boundary_pages)
+{
+  if (pages == 0)
+    return 0;
+  grant(((pages - 1) >> g_block_order) + 2);
+  ULONG64 state = pfn_lock();
+  ULONG64 index = 0;
+  BOOLEAN zeroed = FALSE;
+  BOOLEAN ok = alloc_block_range(pages, min_idx, max_idx, boundary_pages,
+                                 &index, &zeroed);
+  if (!ok) {
+    pfn_unlock(state);
+    drain_caches();
+    state = pfn_lock();
+    ok = alloc_block_range(pages, min_idx, max_idx, boundary_pages, &index,
+                           &zeroed);
+  }
+  if (ok) {
+    mark_allocated(index, pages);
+    g_free_pages -= pages;
+  }
+  pfn_unlock(state);
+  if (!ok) {
+    __atomic_add_fetch(&g_refusals, 1, __ATOMIC_RELAXED);
+    return 0;
+  }
+  ULONG64 pa = index_to_pa(index);
+  if (!zeroed)
+    memset(HalPhysmap(pa), 0, pages << PAGE_SHIFT);
+  return pa;
+}
+
+enum {
+  MM_CACHE_HW_COHERENT = 3,
+  MM_CACHE_USWC = 5,
+  MM_CACHE_MAXIMUM = 6,
+};
+
+static ULONG64 contiguous_pte_attrs(MEMORY_CACHING_TYPE cache,
+                                    BOOLEAN executable)
+{
+  ULONG c = (ULONG)cache;
+#ifdef __x86_64__
+  if (c == (ULONG)MmCached || c == MM_CACHE_HW_COHERENT)
+    return (executable && !VslIsHvciEnabled()) ? MM_KERNEL_RWX : MM_KERNEL_RW;
+  if (c == (ULONG)MmWriteCombined || c == MM_CACHE_USWC)
+    return MM_KERNEL_RW | MM_PTE_PWT;
+  return MM_KERNEL_RW | MM_PTE_PCD | MM_PTE_PWT;
+#else
+  if (c == (ULONG)MmCached || c == MM_CACHE_HW_COHERENT)
+    return (executable && !VslIsHvciEnabled()) ? MM_KERNEL_RWX : MM_KERNEL_RW;
+  return (MM_KERNEL_RW & ~MM_PTE_ATTR(7)) | MM_PTE_UNCACHED;
+#endif
+}
+
+PVOID MiAllocateContiguousMemory(SIZE_T size, PHYSICAL_ADDRESS lowest,
+                                 PHYSICAL_ADDRESS highest,
+                                 PHYSICAL_ADDRESS boundary,
+                                 MEMORY_CACHING_TYPE cache, BOOLEAN executable)
+{
+  if (!size || size > (~(SIZE_T)0 - PAGE_SIZE + 1))
+    return nullptr;
+  if ((ULONG)cache >= MM_CACHE_MAXIMUM)
+    return nullptr;
+  ULONG64 bnd = (ULONG64)boundary.QuadPart;
+  if (bnd && ((bnd & (PAGE_SIZE - 1)) != 0 || (bnd & (bnd - 1)) != 0))
+    return nullptr;
+  SIZE_T pages = BYTES_TO_PAGES(size);
+  ULONG64 alloc_bytes = (ULONG64)pages << PAGE_SHIFT;
+  if (bnd && alloc_bytes > bnd)
+    return nullptr;
+  ULONG64 low_raw = (ULONG64)lowest.QuadPart;
+  if (low_raw > ~0ull - (PAGE_SIZE - 1))
+    return nullptr;
+  ULONG64 low_pa = (low_raw + PAGE_SIZE - 1) & ~(ULONG64)(PAGE_SIZE - 1);
+  ULONG64 high_pa = (ULONG64)highest.QuadPart;
+  if (low_pa > high_pa)
+    return nullptr;
+  ULONG64 ram_end = g_ram_base + (g_ram_pages << PAGE_SHIFT) - 1;
+  ULONG64 min_pa = low_pa > g_ram_base ? low_pa : g_ram_base;
+  ULONG64 max_pa = high_pa < ram_end ? high_pa : ram_end;
+  if (min_pa > max_pa || max_pa - min_pa < alloc_bytes - 1)
+    return nullptr;
+  ULONG64 max_span = max_pa - g_ram_base;
+  if (max_span < PAGE_SIZE - 1)
+    return nullptr;
+  ULONG64 min_idx = (min_pa - g_ram_base) >> PAGE_SHIFT;
+  ULONG64 max_idx = (max_span - (PAGE_SIZE - 1)) >> PAGE_SHIFT;
+  if (max_idx < min_idx || max_idx - min_idx + 1 < pages)
+    return nullptr;
+  ULONG64 boundary_pages = bnd >> PAGE_SHIFT;
+
+  CONTIG_ALLOC *entry = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*entry),
+                                        KI_TAG('M', 'm', 'C', 'm'));
+  if (!entry)
+    return nullptr;
+  PVOID va = MmAllocateSystemVa(pages);
+  if (!va) {
+    ExFreePool(entry);
+    return nullptr;
+  }
+  ULONG64 pa = allocate_contiguous_range(pages, min_idx, max_idx,
+                                         boundary_pages);
+  if (!pa) {
+    MmFreeSystemVa(va, pages);
+    ExFreePool(entry);
+    return nullptr;
+  }
+  ULONG64 attrs = contiguous_pte_attrs(cache, executable);
+  for (SIZE_T i = 0; i < pages; i++) {
+    if (!MiMapPage(MiKernelRoot(), (ULONG_PTR)va + (i << PAGE_SHIFT),
+                   pa + (i << PAGE_SHIFT), attrs)) {
+      for (SIZE_T j = 0; j < i; j++)
+        MiUnmapPage(MiKernelRoot(), (ULONG_PTR)va + (j << PAGE_SHIFT), 0);
+      MmFreeSystemVa(va, pages);
+      MmFreeContiguous(pa, pages);
+      ExFreePool(entry);
+      return nullptr;
+    }
+  }
+  entry->Va = va;
+  entry->Pa = pa;
+  entry->Pages = pages;
+  KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_contig_lock);
+  InsertHeadList(&g_contig_list, &entry->Link);
+  KeReleaseSpinLock(&g_contig_lock, irql);
+  return va;
+}
+
+PVOID NTAPI MmAllocateContiguousMemorySpecifyCache(SIZE_T size,
+                                                   PHYSICAL_ADDRESS lowest,
+                                                   PHYSICAL_ADDRESS highest,
+                                                   PHYSICAL_ADDRESS boundary,
+                                                   MEMORY_CACHING_TYPE cache)
+{
+  return MiAllocateContiguousMemory(size, lowest, highest, boundary, cache,
+                                    FALSE);
+}
+
 PVOID NTAPI MmAllocateContiguousMemory(SIZE_T size, PHYSICAL_ADDRESS highest)
 {
-    /* pool allocations above 2 KiB are page aligned physically contiguous runs. */
-    return ExAllocatePool2(POOL_FLAG_NON_PAGED, size < 4096 ? 4096 : size, KI_TAG('M', 'm', 'C', 'm'));
+  PHYSICAL_ADDRESS zero = {};
+  return MmAllocateContiguousMemorySpecifyCache(size, zero, highest, zero,
+                                                MmCached);
 }
 
 void NTAPI MmFreeContiguousMemory(PVOID va)
 {
+  if (!va)
+    return;
+  CONTIG_ALLOC *found = nullptr;
+  KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_contig_lock);
+  for (PLIST_ENTRY cur = g_contig_list.Flink; cur != &g_contig_list;
+       cur = cur->Flink) {
+    CONTIG_ALLOC *e = CONTAINING_RECORD(cur, CONTIG_ALLOC, Link);
+    if (e->Va == va) {
+      RemoveEntryList(&e->Link);
+      found = e;
+      break;
+    }
+  }
+  KeReleaseSpinLock(&g_contig_lock, irql);
+  if (!found) {
     ExFreePool(va);
+    return;
+  }
+#ifdef __x86_64__
+  ULONG64 *root = MiKernelRoot();
+  ULONG_PTR va_cur = (ULONG_PTR)found->Va;
+  SIZE_T rem = found->Pages;
+  BOOLEAN any = FALSE;
+  BOOLEAN has_global = FALSE;
+  ULONG_PTR first_va = 0;
+  ULONG_PTR last_va = 0;
+
+  while (rem) {
+    SIZE_T chunk = 512 - ((va_cur >> PAGE_SHIFT) & 0x1FF);
+    if (chunk > rem)
+      chunk = rem;
+    ULONG64 *pte = MiWalk(root, va_cur, FALSE, 3);
+    if (pte) {
+      for (SIZE_T i = 0; i < chunk; i++) {
+        ULONG64 e = pte[i];
+        if (e & MM_PTE_VALID) {
+          ULONG_PTR pva = va_cur + (i << PAGE_SHIFT);
+          if (!any)
+            first_va = pva;
+          last_va = pva;
+          any = TRUE;
+          if (e & MM_PTE_GLOBAL)
+            has_global = TRUE;
+          MiForgetLeafPfn(e, pva);
+        }
+        pte[i] = 0;
+      }
+    }
+    va_cur += chunk << PAGE_SHIFT;
+    rem -= chunk;
+  }
+  if (any) {
+    MiFlushTlbKernelRange(first_va, ((last_va - first_va) >> PAGE_SHIFT) + 1,
+                          has_global);
+  }
+#else
+  for (SIZE_T i = 0; i < found->Pages; i++)
+    MiUnmapPage(MiKernelRoot(), (ULONG_PTR)found->Va + (i << PAGE_SHIFT), 0);
+#endif
+  MmFreeSystemVa(found->Va, found->Pages);
+  MmFreeContiguous(found->Pa, found->Pages);
+  ExFreePool(found);
 }
 
-/* every frame of the machine's ram meets any bounds a driver asks for, and the pool's mappings are cached. */
-PVOID NTAPI MmAllocateContiguousMemorySpecifyCache(SIZE_T size, PHYSICAL_ADDRESS lowest, PHYSICAL_ADDRESS highest,
-                                                   PHYSICAL_ADDRESS boundary, MEMORY_CACHING_TYPE cache)
+void NTAPI MmFreeContiguousMemorySpecifyCache(PVOID va, SIZE_T size,
+                                             MEMORY_CACHING_TYPE cache)
 {
-    (void)lowest, (void)boundary, (void)cache;
-    return MmAllocateContiguousMemory(size, highest);
+  (void)size, (void)cache;
+  MmFreeContiguousMemory(va);
 }
 
-void NTAPI MmFreeContiguousMemorySpecifyCache(PVOID va, SIZE_T size, MEMORY_CACHING_TYPE cache)
-{
-    (void)size, (void)cache;
-    MmFreeContiguousMemory(va);
-}
-
-LARGE_INTEGER NTAPI MmGetPhysicalAddress(PVOID va)
+static LARGE_INTEGER mm_get_physical_address_impl(PVOID va)
 {
     LARGE_INTEGER r;
     ULONG_PTR v = (ULONG_PTR)va;
@@ -870,7 +1272,7 @@ LARGE_INTEGER NTAPI MmGetPhysicalAddress(PVOID va)
         ULONG idx = (ULONG)((v >> (39 - 9 * level)) & 0x1FF);
         ULONG64 e = table[idx];
         if (!(e & MM_PTE_VALID)) {
-            if (v >= MIME_KVA_SYSTEM && v < MIME_KVA_SYSTEM + MIME_KVA_SYSTEM_SIZE && MiSystemImageFault(v)) {
+            if (v >= MIME_KVA_KERNEL && v < MIME_KVA_SYSTEM + MIME_KVA_SYSTEM_SIZE && MiSystemImageFault(v)) {
                 e = table[idx];
                 if (e & MM_PTE_VALID) {
                     if (level == 3 || !MI_PTE_IS_TABLE(e, level)) {
@@ -897,7 +1299,7 @@ LARGE_INTEGER NTAPI MmGetPhysicalAddress(PVOID va)
     r.QuadPart = 0;
     return r;
 #else
-    if (v >= MIME_KVA_SYSTEM && v < MIME_KVA_SYSTEM + MIME_KVA_SYSTEM_SIZE) {
+    if (v >= MIME_KVA_KERNEL && v < MIME_KVA_SYSTEM + MIME_KVA_SYSTEM_SIZE) {
         if (!(MiReadPte(MiKernelRoot(), v) & MM_PTE_VALID))
             MiSystemImageFault(v);
         r.QuadPart = (LONGLONG)((MiReadPte(MiKernelRoot(), v) & MM_PTE_ADDR_MASK) + (v & 0xFFF));
@@ -908,14 +1310,24 @@ LARGE_INTEGER NTAPI MmGetPhysicalAddress(PVOID va)
 #endif
 }
 
+LARGE_INTEGER NTAPI MmGetPhysicalAddress(PVOID va)
+{
+  return mm_get_physical_address_impl(va);
+}
+
 void MmInitialize(MimeBootInfo *boot)
 {
     g_ram_base = boot->ram_base;
     g_ram_pages = boot->ram_size >> PAGE_SHIFT;
+    g_phys_pages = (boot->phys_ram_size && boot->phys_ram_size <= boot->ram_size
+                      ? boot->phys_ram_size
+                      : boot->ram_size) >>
+                   PAGE_SHIFT;
     for (int i = 0; i <= MM_MAX_ORDER; i++) {
         InitializeListHead(&g_free[i]);
         InitializeListHead(&g_spare[i]);
     }
+    InitializeListHead(&g_contig_list);
 
     /* the pfn database follows what the loader used. the host's ram starts zeroed, so it needs no clearing. */
     ULONG64 db_phys = boot->first_free_phys;
@@ -932,8 +1344,14 @@ void MmInitialize(MimeBootInfo *boot)
     ULONG64 map_bytes = ROUND_TO_PAGES((blocks + 31) / 32 * sizeof(ULONG));
     ULONG *backed = (ULONG *)HalPhysmap(db_phys + db_bytes);
     ULONG64 start = (db_phys + db_bytes + map_bytes - g_ram_base) >> PAGE_SHIFT;
-    for (ULONG64 i = 0; i < start; i++)
-        g_pfn[i].Flags = MM_PFN_RESERVED;
+    for (ULONG64 i = 0; i < start; i++) {
+      g_pfn[i].Flags = MM_PFN_RESERVED;
+      g_pfn[i].ShareCount = 1;
+      g_pfn[i].Pad2 = 0;
+      g_pfn[i].RefCount = 1;
+      g_pfn[i].PfnEntry1 = MM_PFN_LOC_ACTIVE;
+      g_pfn[i].PfnEntry3 = 0;
+    }
     /* what the loader used, and a last block the RAM ends in the middle of, are the host's already. */
     ULONG64 used = (start + (1ull << g_block_order) - 1) >> g_block_order;
     for (ULONG64 b = 0; b < blocks; b++)
@@ -951,8 +1369,7 @@ void MmInitialize(MimeBootInfo *boot)
         g_free_pages += 1ull << order;
         i += 1ull << order;
     }
-    ULONG64 phys_pages = (boot->phys_ram_size && boot->phys_ram_size <= boot->ram_size ? boot->phys_ram_size : boot->ram_size) >>
-                         PAGE_SHIFT;
+    ULONG64 phys_pages = g_phys_pages;
     ULONG64 phys_db_bytes = ROUND_TO_PAGES(phys_pages * sizeof(MMPFN));
     ULONG64 phys_blocks = (phys_pages + (1ull << g_block_order) - 1) >> g_block_order;
     ULONG64 phys_map_bytes = ROUND_TO_PAGES((phys_blocks + 31) / 32 * sizeof(ULONG));
@@ -965,5 +1382,10 @@ void MmInitialize(MimeBootInfo *boot)
 #ifdef __x86_64__
     void MiMapPfnDatabase(ULONG64 db_phys, ULONG64 ram_base, ULONG64 db_bytes);
     MiMapPfnDatabase(db_phys, g_ram_base, db_bytes);
+    MiMarkKernelTables();
+    for (ULONG64 i = 0; i < start; i++) {
+      if (!g_pfn[i].PteAddress)
+        MiResetPfnMapping(&g_pfn[i], index_to_pa(i));
+    }
 #endif
 }

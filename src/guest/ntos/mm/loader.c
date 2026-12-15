@@ -10,9 +10,36 @@
  * reader such as the exception dispatcher walks the list without a lock at any irql.
  */
 LIST_ENTRY PsLoadedModuleList = {&PsLoadedModuleList, &PsLoadedModuleList};
+static LIST_ENTRY g_backing_modules = {&g_backing_modules, &g_backing_modules};
 ERESOURCE PsLoadedModuleResource;
+static PLIST_ENTRY g_loaded_module_list = &PsLoadedModuleList;
+static PERESOURCE g_loaded_module_resource = &PsLoadedModuleResource;
 static FAST_MUTEX g_modules_lock;
 static PKLDR_DATA_TABLE_ENTRY g_kernel_module;
+static PKLDR_DATA_TABLE_ENTRY g_backing_kernel;
+
+PLIST_ENTRY MiLoadedModuleList(void)
+{
+  return g_loaded_module_list;
+}
+
+PERESOURCE MiLoadedModuleResource(void)
+{
+  return g_loaded_module_resource;
+}
+
+void MiAdoptLoadedModuleList(PLIST_ENTRY list_head, PERESOURCE resource)
+{
+  if (list_head) {
+    InitializeListHead(list_head);
+    g_loaded_module_list = list_head;
+  }
+  if (resource) {
+    memset(resource, 0, sizeof(*resource));
+    ExInitializeResourceLite(resource);
+    g_loaded_module_resource = resource;
+  }
+}
 
 #define MI_MAX_IMPORT_DEPTH 8
 
@@ -92,12 +119,32 @@ static BOOLEAN is_kernel_alias(const char *name)
     return FALSE;
 }
 
+BOOLEAN MiIsBackingModule(PKLDR_DATA_TABLE_ENTRY module)
+{
+  if (!module)
+    return FALSE;
+  for (PLIST_ENTRY l = g_backing_modules.Flink; l != &g_backing_modules;
+       l = l->Flink) {
+    PKLDR_DATA_TABLE_ENTRY m =
+      CONTAINING_RECORD(l, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+    if (m == module)
+      return TRUE;
+  }
+  return FALSE;
+}
+
 /* a loaded module by file name, the kernel for the names windows gives its kernel and hal. */
 static PKLDR_DATA_TABLE_ENTRY module_by_name(const char *name)
 {
     if (is_kernel_alias(name))
-        return g_kernel_module;
-    for (PLIST_ENTRY l = PsLoadedModuleList.Flink; l != &PsLoadedModuleList; l = l->Flink) {
+        return g_backing_kernel;
+    for (PLIST_ENTRY l = g_backing_modules.Flink; l != &g_backing_modules; l = l->Flink) {
+        PKLDR_DATA_TABLE_ENTRY m = CONTAINING_RECORD(l, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+        if (ascii_equal_unicode(name, &m->BaseDllName))
+            return m;
+    }
+    PLIST_ENTRY head = MiLoadedModuleList();
+    for (PLIST_ENTRY l = head->Flink; l != head; l = l->Flink) {
         PKLDR_DATA_TABLE_ENTRY m = CONTAINING_RECORD(l, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
         /* an image of a file of microsoft's is memory to read, nothing of it runs here. */
         if (ascii_equal_unicode(name, &m->BaseDllName) && !MiIsSystemImageRecord(m))
@@ -108,7 +155,13 @@ static PKLDR_DATA_TABLE_ENTRY module_by_name(const char *name)
 
 PKLDR_DATA_TABLE_ENTRY MiLookupModule(ULONG_PTR address)
 {
-    for (PLIST_ENTRY l = PsLoadedModuleList.Flink; l != &PsLoadedModuleList; l = l->Flink) {
+    PLIST_ENTRY head = MiLoadedModuleList();
+    for (PLIST_ENTRY l = head->Flink; l != head; l = l->Flink) {
+        PKLDR_DATA_TABLE_ENTRY m = CONTAINING_RECORD(l, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+        if (address >= (ULONG_PTR)m->DllBase && address < (ULONG_PTR)m->DllBase + m->SizeOfImage)
+            return m;
+    }
+    for (PLIST_ENTRY l = g_backing_modules.Flink; l != &g_backing_modules; l = l->Flink) {
         PKLDR_DATA_TABLE_ENTRY m = CONTAINING_RECORD(l, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
         if (address >= (ULONG_PTR)m->DllBase && address < (ULONG_PTR)m->DllBase + m->SizeOfImage)
             return m;
@@ -119,6 +172,18 @@ PKLDR_DATA_TABLE_ENTRY MiLookupModule(ULONG_PTR address)
 static PVOID find_export_in(PKLDR_DATA_TABLE_ENTRY module, const char *name, USHORT ordinal, BOOLEAN by_ordinal,
                             ULONG depth)
 {
+    if (module == g_backing_kernel && !by_ordinal && name) {
+        if (!strcmp(name, "PsLoadedModuleList"))
+            return MiLoadedModuleList();
+        if (!strcmp(name, "PsLoadedModuleResource"))
+            return MiLoadedModuleResource();
+        if (!strcmp(name, "HalDispatchTable") ||
+            !strcmp(name, "HalPrivateDispatchTable")) {
+          PVOID gen = MiFindGenuineKernelExport(name);
+          if (gen)
+            return gen;
+        }
+    }
     const char *forwarder;
     PVOID found = find_export_raw(module->DllBase, name, ordinal, by_ordinal, &forwarder);
     return found ? found : forwarder ? resolve_forwarder(forwarder, depth + 1) : nullptr;
@@ -151,7 +216,9 @@ static PVOID resolve_forwarder(const char *forwarder, ULONG depth)
     return find_export_in(m, dot + 1, 0, FALSE, depth);
 }
 
-static PKLDR_DATA_TABLE_ENTRY add_module(PVOID base, SIZE_T size, PVOID entry, PCUNICODE_STRING full_name)
+static PKLDR_DATA_TABLE_ENTRY alloc_module_entry(PVOID base, SIZE_T size,
+                                                 PVOID entry,
+                                                 PCUNICODE_STRING full_name)
 {
     PKLDR_DATA_TABLE_ENTRY m = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*m) + full_name->Length + sizeof(WCHAR),
                                                KI_TAG('M', 'm', 'L', 'm'));
@@ -182,11 +249,37 @@ static PKLDR_DATA_TABLE_ENTRY add_module(PVOID base, SIZE_T size, PVOID entry, P
     m->CheckSum = nt->OptionalHeader.CheckSum;
     m->TimeDateStamp = nt->FileHeader.TimeDateStamp;
     m->SizeOfImageNotRounded = nt->OptionalHeader.SizeOfImage;
-    /* measured on windows 11 26300: the flags of a driver a service loaded. */
+    /* the flags of a driver a service loaded. */
     m->Flags = 0x49104000;
     m->LoadCount = 1;
+    return m;
+}
+
+static PKLDR_DATA_TABLE_ENTRY add_module(PVOID base, SIZE_T size, PVOID entry, PCUNICODE_STRING full_name)
+{
+    PKLDR_DATA_TABLE_ENTRY m = alloc_module_entry(base, size, entry, full_name);
+    if (!m)
+        return nullptr;
     ExAcquireFastMutex(&g_modules_lock);
     InsertHeadList(MiPlaceLoadedModule(m), &m->InLoadOrderLinks);
+    ExReleaseFastMutex(&g_modules_lock);
+    return m;
+}
+
+static PKLDR_DATA_TABLE_ENTRY add_backing_module(PVOID base, SIZE_T size,
+                                                 PVOID entry,
+                                                 PCUNICODE_STRING full_name,
+                                                 ULONG flags, USHORT load_count)
+{
+    PKLDR_DATA_TABLE_ENTRY m = alloc_module_entry(base, size, entry, full_name);
+    if (!m)
+        return nullptr;
+    if (flags)
+        m->Flags = flags;
+    if (load_count)
+        m->LoadCount = load_count;
+    ExAcquireFastMutex(&g_modules_lock);
+    InsertTailList(&g_backing_modules, &m->InLoadOrderLinks);
     ExReleaseFastMutex(&g_modules_lock);
     return m;
 }
@@ -204,27 +297,63 @@ void MiUnlockLoadedModules(void)
 /* the kernel is the first module, as on windows, under the name windows gives it. */
 void MiInitializeLoadedModules(void)
 {
-    ExInitializeFastMutex(&g_modules_lock);
-    ExInitializeResourceLite(&PsLoadedModuleResource);
-    MiInitializeSystemImages();
-    PVOID base = (PVOID)HalBootInfo->kernel_virt;
-    PIMAGE_NT_HEADERS64 nt = image_headers(base);
-    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\SystemRoot\\system32\\ntoskrnl.exe");
-    g_kernel_module =
-        add_module(base, nt->OptionalHeader.SizeOfImage, (PUCHAR)base + nt->OptionalHeader.AddressOfEntryPoint, &name);
+  ExInitializeFastMutex(&g_modules_lock);
+  ExInitializeResourceLite(&PsLoadedModuleResource);
+  MiInitializeSystemImages();
+  PVOID base = (PVOID)HalBootInfo->kernel_virt;
+  PIMAGE_NT_HEADERS64 nt = image_headers(base);
+  UNICODE_STRING name =
+    RTL_CONSTANT_STRING(L"\\SystemRoot\\system32\\ntoskrnl.exe");
+  ULONG row_flags = 0;
+  USHORT row_count = 0;
+  PKLDR_DATA_TABLE_ENTRY genuine = MiEnsureKernelImage(&row_flags, &row_count);
+  if (genuine) {
+    g_backing_kernel = add_backing_module(
+      base, nt->OptionalHeader.SizeOfImage,
+      (PUCHAR)base + nt->OptionalHeader.AddressOfEntryPoint, &name, row_flags,
+      row_count);
+    g_kernel_module = genuine;
+  }
+  else {
+    g_backing_kernel = add_module(
+      base, nt->OptionalHeader.SizeOfImage,
+      (PUCHAR)base + nt->OptionalHeader.AddressOfEntryPoint, &name);
+    g_kernel_module = g_backing_kernel;
+  }
+  if (HalBootInfo->kernel_signed) {
+    UCHAR level =
+      HalBootInfo->kernel_sig_level ? HalBootInfo->kernel_sig_level : 12u;
+    UCHAR type =
+      HalBootInfo->kernel_sig_type ? HalBootInfo->kernel_sig_type : 1u;
+    USHORT sig_info = (USHORT)(((USHORT)(type & 0x7u) << 4) | (level & 0xFu));
+    if (g_kernel_module)
+      g_kernel_module->SignatureInfo = sig_info;
+    if (g_backing_kernel && g_backing_kernel != g_kernel_module)
+      g_backing_kernel->SignatureInfo = sig_info;
+  }
+  if (genuine && g_backing_kernel) {
+    MiRegisterBackingImage(g_backing_kernel);
+    MiSyncSystemGlobals();
+  }
 }
 
 PKLDR_DATA_TABLE_ENTRY MiKernelModule(void)
 {
-    return g_kernel_module;
+  return g_kernel_module;
+}
+
+PKLDR_DATA_TABLE_ENTRY MiBackingKernelModule(void)
+{
+  return g_backing_kernel;
 }
 
 /* the images loaded into the kernel, the kernel first. */
 ULONG MiEnumerateSystemImages(MI_SYSTEM_IMAGE_CALLBACK callback, PVOID context)
 {
     ULONG index = 0;
+    PLIST_ENTRY head = MiLoadedModuleList();
     ExAcquireFastMutex(&g_modules_lock);
-    for (PLIST_ENTRY l = PsLoadedModuleList.Flink; l != &PsLoadedModuleList; l = l->Flink) {
+    for (PLIST_ENTRY l = head->Flink; l != head; l = l->Flink) {
         PKLDR_DATA_TABLE_ENTRY m = CONTAINING_RECORD(l, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
         callback(context, index++, m);
     }
@@ -234,8 +363,12 @@ ULONG MiEnumerateSystemImages(MI_SYSTEM_IMAGE_CALLBACK callback, PVOID context)
 
 BOOLEAN MiIsCodeAddress(ULONG_PTR address)
 {
-    PKLDR_DATA_TABLE_ENTRY m = MiLookupModule(address);
-    return m && !MiIsSystemImageRecord(m);
+  PKLDR_DATA_TABLE_ENTRY m = MiLookupModule(address);
+  if (!m)
+    return FALSE;
+  if (!MiIsSystemImageRecord(m))
+    return TRUE;
+  return MiSystemImageCallTarget(address) != 0;
 }
 
 /* image name and offset in the image, which the linker maps give the function for. */
@@ -254,7 +387,7 @@ void MiDescribeCodeAddress(ULONG_PTR address, char *out, SIZE_T size)
     }
     text[n] = 0;
     /* the kernel keeps its old short name in logs, which tools symbolize from. */
-    if (m == g_kernel_module)
+    if (m == g_kernel_module || m == g_backing_kernel)
         mime_format(out, size, "ntoskrnl+0x%llx", (ULONG64)(address - (ULONG_PTR)m->DllBase));
     else
         mime_format(out, size, "%s+0x%llx", text, (ULONG64)(address - (ULONG_PTR)m->DllBase));
@@ -275,10 +408,22 @@ PVOID NTAPI MmGetSystemRoutineAddress(PUNICODE_STRING name)
     for (ULONG i = 0; i < n; i++)
         ansi[i] = (char)name->Buffer[i];
     ansi[n] = 0;
+    if (!strcmp(ansi, "PsLoadedModuleList"))
+        return MiLoadedModuleList();
+    if (!strcmp(ansi, "PsLoadedModuleResource"))
+        return MiLoadedModuleResource();
+    if (!strcmp(ansi, "HalDispatchTable") ||
+        !strcmp(ansi, "HalPrivateDispatchTable")) {
+      PVOID gen = MiFindGenuineKernelExport(ansi);
+      if (gen)
+        return gen;
+    }
     PVOID found = find_export((PVOID)HalBootInfo->kernel_virt, ansi, 0, FALSE);
 #ifdef __x86_64__
-    if (found && KiIsForeignCaller((ULONG_PTR)__builtin_return_address(0)))
-        found = KiForeignImport(found, ansi);
+    if (found && KiIsForeignCaller((ULONG_PTR)__builtin_return_address(0))) {
+      PVOID gen = MiResolveGenuineExport(g_backing_kernel, ansi, found);
+      found = gen ? gen : KiForeignImport(found, ansi);
+    }
 #endif
     return found;
 }
@@ -289,9 +434,10 @@ PVOID MiFindModuleExport(const char *module, const char *name)
     PKLDR_DATA_TABLE_ENTRY m = module_by_name(module);
     PVOID found = m ? find_export_in(m, name, 0, FALSE, 0) : nullptr;
 #ifdef __x86_64__
-    /* only drivers ask, and a foreign one calls what it gets without the kernel lock. */
-    if (found)
-        found = KiForeignImport(found, name);
+    if (found) {
+      PVOID gen = MiResolveGenuineExport(m, name, found);
+      found = gen ? gen : KiForeignImport(found, name);
+    }
 #endif
     return found;
 }
@@ -400,36 +546,117 @@ static NTSTATUS read_whole_file(PCUNICODE_STRING path, PUCHAR *data, ULONG *size
     return status;
 }
 
+#define MM_PFN_HVCI_EXEC_ 0x40u
+
+static void unlock_hvci_run(ULONG64 run_pfn, SIZE_T run_count)
+{
+  if (!run_count)
+    return;
+  VslProtectPhysicalPages(run_pfn, run_count,
+                          MIME_HV_VTL_PERM_READ | MIME_HV_VTL_PERM_WRITE);
+  for (SIZE_T k = 0; k < run_count; k++) {
+    ULONG64 pa = (run_pfn + k) << PAGE_SHIFT;
+    PMMPFN entry = MiGetPfn(pa);
+    if (entry)
+      entry->Flags &= ~MM_PFN_HVCI_EXEC_;
+    memset(HalPhysmap(pa), 0, PAGE_SIZE);
+  }
+}
+
+static NTSTATUS lock_hvci_run(ULONG64 run_pfn, SIZE_T run_count)
+{
+  if (!run_count)
+    return STATUS_SUCCESS;
+  NTSTATUS status = VslProtectPhysicalPages(
+    run_pfn, run_count, MIME_HV_VTL_PERM_READ | MIME_HV_VTL_PERM_KERNEL_EXEC);
+  if (!NT_SUCCESS(status))
+    return status;
+  for (SIZE_T k = 0; k < run_count; k++) {
+    PMMPFN entry = MiGetPfn((run_pfn + k) << PAGE_SHIFT);
+    if (entry)
+      entry->Flags |= MM_PFN_HVCI_EXEC_;
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS lock_exec_pages(PUCHAR base, ULONG first_page, ULONG last_page)
+{
+  ULONG64 run_pfn = 0;
+  SIZE_T run_count = 0;
+  for (ULONG pg = first_page; pg < last_page; pg++) {
+    ULONG_PTR va = (ULONG_PTR)base + (ULONG_PTR)pg * PAGE_SIZE;
+    ULONG64 pte = MiReadPte(MiKernelRoot(), va);
+    if (!(pte & MM_PTE_VALID))
+      continue;
+    ULONG64 pa = pte & MM_PTE_ADDR_MASK;
+    ULONG64 pfn = pa >> PAGE_SHIFT;
+    PMMPFN entry = MiGetPfn(pa);
+    if (entry && (entry->Flags & MM_PFN_HVCI_EXEC_))
+      continue;
+    if (run_count && pfn == run_pfn + run_count) {
+      run_count++;
+    }
+    else {
+      NTSTATUS status = lock_hvci_run(run_pfn, run_count);
+      if (!NT_SUCCESS(status))
+        return status;
+      run_pfn = pfn;
+      run_count = 1;
+    }
+  }
+  return lock_hvci_run(run_pfn, run_count);
+}
+
 static void free_image_pages(PUCHAR base, SIZE_T pages)
 {
-    ULONG64 *root = MiKernelRoot();
-    ULONG_PTR va = (ULONG_PTR)base;
-    SIZE_T left = pages;
-    while (left) {
-        SIZE_T chunk = 512 - ((va >> PAGE_SHIFT) & 0x1FF);
-        if (chunk > left)
-            chunk = left;
-        if (chunk > 64)
-            chunk = 64;
-        ULONG64 *pte = MiWalk(root, va, FALSE, 3);
-        if (pte) {
-            ULONG64 old[64];
-            MiClearPtes(pte, va, chunk, 0, old);
-            for (SIZE_T i = 0; i < chunk; i++) {
-                if (old[i] & MM_PTE_VALID)
-                    MmFreePage(old[i] & MM_PTE_ADDR_MASK);
-            }
+  ULONG64 *root = MiKernelRoot();
+  ULONG_PTR va = (ULONG_PTR)base;
+  SIZE_T left = pages;
+  while (left) {
+    SIZE_T chunk = 512 - ((va >> PAGE_SHIFT) & 0x1FF);
+    if (chunk > left)
+      chunk = left;
+    if (chunk > 64)
+      chunk = 64;
+    ULONG64 *pte = MiWalk(root, va, FALSE, 3);
+    if (pte) {
+      ULONG64 old[64];
+      MiClearPtes(pte, va, chunk, 0, old);
+      ULONG64 run_pfn = 0;
+      SIZE_T run_count = 0;
+      for (SIZE_T i = 0; i < chunk; i++) {
+        if (!(old[i] & MM_PTE_VALID))
+          continue;
+        ULONG64 pa = old[i] & MM_PTE_ADDR_MASK;
+        PMMPFN entry = MiGetPfn(pa);
+        if (!entry || !(entry->Flags & MM_PFN_HVCI_EXEC_))
+          continue;
+        ULONG64 pfn = pa >> PAGE_SHIFT;
+        if (run_count && pfn == run_pfn + run_count) {
+          run_count++;
         }
-        va += chunk << PAGE_SHIFT;
-        left -= chunk;
+        else {
+          unlock_hvci_run(run_pfn, run_count);
+          run_pfn = pfn;
+          run_count = 1;
+        }
+      }
+      unlock_hvci_run(run_pfn, run_count);
+      for (SIZE_T i = 0; i < chunk; i++) {
+        if (old[i] & MM_PTE_VALID)
+          MmFreePage(old[i] & MM_PTE_ADDR_MASK);
+      }
     }
-    MmFreeSystemVa(base, pages);
+    va += chunk << PAGE_SHIFT;
+    left -= chunk;
+  }
+  MmFreeSystemVa(base, pages);
 }
 
 static NTSTATUS load_image(PCUNICODE_STRING path, ULONG depth, PKLDR_DATA_TABLE_ENTRY *out);
 
 /*
- * the contracts of extensions that kernel images import, with the host the api set schema of windows 11 26300 gives
+ * the contracts of extensions that kernel images import, with the host the api set schema of windows 11 gives
  * each on a client. a contract the schema gives no host is not listed: its imports stay what the file binds them to.
  * a name is a contract up to its last number.
  */
@@ -508,7 +735,7 @@ static PKLDR_DATA_TABLE_ENTRY import_module(const char *dll, ULONG depth, NTSTAT
     NTSTATUS(NTAPI * initialize)(PUNICODE_STRING) =
         (NTSTATUS(NTAPI *)(PUNICODE_STRING))find_export_in(m, "DllInitialize", 0, FALSE, 0);
     if (initialize) {
-        /* MiFormDllRegistryPath of ntoskrnl 26300: the services key and the name of the file without its extension. */
+        /* MiFormDllRegistryPath of ntoskrnl: the services key and the name of the file without its extension. */
         WCHAR key[128] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
         ULONG at = (ULONG)wcslen(key);
         for (ULONG i = 0; dll[i] && dll[i] != '.' && at < RTL_NUMBER_OF(key) - 1; i++)
@@ -521,6 +748,52 @@ static PKLDR_DATA_TABLE_ENTRY import_module(const char *dll, ULONG depth, NTSTAT
     return m;
 }
 
+#ifdef __x86_64__
+void KeCompactServiceTable(PLONG table, const UCHAR *arguments, ULONG count, ULONG_PTR image_base);
+
+/* windows compacts the two service tables of win32k when it loads the image, the filter table first, and fails the load
+ * of an image that does not export them. */
+static NTSTATUS compact_service_tables(PUCHAR base)
+{
+    PLONG table = find_export(base, "W32pServiceTable", 0, FALSE);
+    PULONG limit = find_export(base, "W32pServiceLimit", 0, FALSE);
+    PUCHAR arguments = find_export(base, "W32pArgumentTable", 0, FALSE);
+    PLONG filter = find_export(base, "W32pServiceTableFilter", 0, FALSE);
+    PULONG filter_limit = find_export(base, "W32pServiceLimitFilter", 0, FALSE);
+    PUCHAR filter_arguments = find_export(base, "W32pArgumentTableFilter", 0, FALSE);
+    if (!table || !limit || !arguments || !filter || !filter_limit || !filter_arguments)
+        return STATUS_PROCEDURE_NOT_FOUND;
+    KeCompactServiceTable(filter, filter_arguments, *filter_limit, (ULONG_PTR)base);
+    KeCompactServiceTable(table, arguments, *limit, (ULONG_PTR)base);
+    return STATUS_SUCCESS;
+}
+#endif
+
+static void init_security_cookie(PUCHAR base, ULONG image_size,
+                                 const IMAGE_NT_HEADERS64 *nt)
+{
+  IMAGE_DATA_DIRECTORY dir =
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
+  if (!dir.VirtualAddress || (ULONG64)dir.VirtualAddress + 0x60 > image_size)
+    return;
+  ULONG lc_size = 0;
+  memcpy(&lc_size, base + dir.VirtualAddress, sizeof(lc_size));
+  if (lc_size < 0x60)
+    return;
+  ULONG64 cookie_va = 0;
+  memcpy(&cookie_va, base + dir.VirtualAddress + 0x58, sizeof(cookie_va));
+  ULONG_PTR start = (ULONG_PTR)base;
+  if (cookie_va < start || cookie_va > start + image_size - sizeof(ULONG64))
+    return;
+  PULONG64 slot = (PULONG64)(ULONG_PTR)cookie_va;
+  if (*slot != 0 && *slot != 0x00002B992DDFA232ull)
+    return;
+  ULONG64 cookie = MiRandom() & 0x0000FFFFFFFFFFFFull;
+  if (cookie == 0 || cookie == 0x00002B992DDFA232ull)
+    cookie ^= 0x0000123456789ABCull;
+  *slot = cookie;
+}
+
 static NTSTATUS load_image(PCUNICODE_STRING path, ULONG depth, PKLDR_DATA_TABLE_ENTRY *out)
 {
     *out = nullptr;
@@ -531,11 +804,24 @@ static NTSTATUS load_image(PCUNICODE_STRING path, ULONG depth, PKLDR_DATA_TABLE_
     UNICODE_STRING leaf_name = {(USHORT)(path->Length - (USHORT)((const UCHAR *)leaf - (const UCHAR *)path->Buffer)), 0,
                                 (PWSTR)leaf};
     leaf_name.MaximumLength = leaf_name.Length;
-    for (PLIST_ENTRY l = PsLoadedModuleList.Flink; l != &PsLoadedModuleList; l = l->Flink) {
+    for (PLIST_ENTRY l = g_backing_modules.Flink; l != &g_backing_modules; l = l->Flink) {
         PKLDR_DATA_TABLE_ENTRY m = CONTAINING_RECORD(l, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
         if (RtlEqualUnicodeString(&m->BaseDllName, &leaf_name, TRUE)) {
-            *out = MiIsSystemImageRecord(m) ? nullptr : m;
+            *out = m;
             return STATUS_IMAGE_ALREADY_LOADED;
+        }
+    }
+    BOOLEAN sysimage_present = FALSE;
+    PLIST_ENTRY head = MiLoadedModuleList();
+    for (PLIST_ENTRY l = head->Flink; l != head; l = l->Flink) {
+        PKLDR_DATA_TABLE_ENTRY m = CONTAINING_RECORD(l, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+        if (RtlEqualUnicodeString(&m->BaseDllName, &leaf_name, TRUE)) {
+            if (!MiIsSystemImageRecord(m)) {
+                *out = m;
+                return STATUS_IMAGE_ALREADY_LOADED;
+            }
+            sysimage_present = TRUE;
+            break;
         }
     }
     PUCHAR file;
@@ -545,11 +831,19 @@ static NTSTATUS load_image(PCUNICODE_STRING path, ULONG depth, PKLDR_DATA_TABLE_
     NTSTATUS status = read_whole_file(path, &file, &file_size, &volume, &file_id, &file_object);
     if (!NT_SUCCESS(status))
         return status;
+    const MimeRomEntry *rom_entry = file_object ? IoGetRomFile(file_object) : nullptr;
+    if (sysimage_present && (!rom_entry || !rom_entry->size || !rom_entry->genuine)) {
+        ExFreePool(file);
+        ObDereferenceObject(file_object);
+        return STATUS_IMAGE_ALREADY_LOADED;
+    }
     MI_IMAGE_INFO info;
     status = MiParseImageHeaders(file, file_size, &info);
     /* like MmLoadSystemImageEx, which takes the kernel's own machine only. */
     if (NT_SUCCESS(status) && info.Machine != MIME_NATIVE_MACHINE)
         status = STATUS_INVALID_IMAGE_PROTECT;
+    if (NT_SUCCESS(status) && VslIsHvciEnabled())
+        status = SeCiCheckHvciCompliance(file, file_size);
     if (!NT_SUCCESS(status)) {
         ExFreePool(file);
         ObDereferenceObject(file_object);
@@ -565,13 +859,14 @@ static NTSTATUS load_image(PCUNICODE_STRING path, ULONG depth, PKLDR_DATA_TABLE_
     }
     for (SIZE_T i = 0; i < pages; i++) {
         ULONG64 pa = MmAllocatePage();
-        if (!pa) {
-            free_image_pages(base, i);
+        if (!pa || !MiMapPage(MiKernelRoot(), (ULONG_PTR)base + i * PAGE_SIZE, pa, MM_KERNEL_RW)) {
+            if (pa)
+                MmFreePage(pa);
+            free_image_pages(base, pages);
             ExFreePool(file);
             ObDereferenceObject(file_object);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        MiMapPage(MiKernelRoot(), (ULONG_PTR)base + i * PAGE_SIZE, pa, MM_KERNEL_RW);
         memset(base + i * PAGE_SIZE, 0, PAGE_SIZE);
     }
     memcpy(base, file, info.SizeOfHeaders < file_size ? info.SizeOfHeaders : file_size);
@@ -600,14 +895,16 @@ static NTSTATUS load_image(PCUNICODE_STRING path, ULONG depth, PKLDR_DATA_TABLE_
         off += block->SizeOfBlock;
     }
     /* the image's own optional header tells its new base, as the windows loader leaves it. */
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
         image_headers(base)->OptionalHeader.ImageBase = (ULONG_PTR)base;
+        init_security_cookie(base, info.SizeOfImage, image_headers(base));
+    }
 
-#ifdef __x86_64__
-    /* a driver that is not one of mime's rom files calls mime's code through stubs, see arch/x64/foreign.c. */
     ULONG rom_volume;
     ULONG64 rom_id;
     BOOLEAN rom_file = file_object && MimeFsLockIdentity(file_object, &rom_volume, &rom_id) && rom_volume == ~0u;
+#ifdef __x86_64__
+    /* a driver that is not one of mime's rom files calls mime's code through stubs, see arch/x64/foreign.c. */
     UNICODE_STRING netio_name = RTL_CONSTANT_STRING(L"netio.sys");
     UNICODE_STRING wdfldr_name = RTL_CONSTANT_STRING(L"wdfldr.sys");
     BOOLEAN callback_bridge = RtlEqualUnicodeString(&leaf_name, &netio_name, TRUE) ||
@@ -620,10 +917,14 @@ static NTSTATUS load_image(PCUNICODE_STRING path, ULONG depth, PKLDR_DATA_TABLE_
             MiSyncSystemImages();
     }
 #endif
+    UNICODE_STRING win32k_name = RTL_CONSTANT_STRING(L"win32k.sys");
+    BOOLEAN is_win32k = RtlEqualUnicodeString(&leaf_name, &win32k_name, TRUE);
     IMAGE_DATA_DIRECTORY imp = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     for (PIMAGE_IMPORT_DESCRIPTOR d = imp.VirtualAddress ? (PIMAGE_IMPORT_DESCRIPTOR)(base + imp.VirtualAddress) : nullptr;
          NT_SUCCESS(status) && d && d->Name; d++) {
         const char *dll = (const char *)base + d->Name;
+        if (is_win32k && !_strnicmp(dll, "ext-ms-win-core-win32k-", 23))
+          continue;
         PKLDR_DATA_TABLE_ENTRY from = import_module(dll, depth, &status);
         if (!from)
             break;
@@ -648,41 +949,89 @@ static NTSTATUS load_image(PCUNICODE_STRING path, ULONG depth, PKLDR_DATA_TABLE_
                 break;
             }
 #ifdef __x86_64__
-            if (foreign)
-                target = KiForeignImport(target, name);
+            if (foreign) {
+              PVOID gen = (!rom_file && name && name[0] != '#')
+                            ? MiResolveGenuineExport(from, name, target)
+                            : nullptr;
+              target = gen ? gen : KiForeignImport(target, name);
+            }
 #endif
             iat->u1.Function = (ULONG64)target;
         }
     }
+#ifdef __x86_64__
+    /* before the sections take their protection and long before the entry runs. */
+    if (NT_SUCCESS(status) && is_win32k)
+        status = compact_service_tables(base);
+#endif
 
-    if (NT_SUCCESS(status)) {
-        for (SIZE_T i = 0; i < BYTES_TO_PAGES(info.SizeOfHeaders); i++) {
-            ULONG64 pte = MiReadPte(MiKernelRoot(), (ULONG_PTR)base + i * PAGE_SIZE);
-            MiMapPage(MiKernelRoot(), (ULONG_PTR)base + i * PAGE_SIZE, pte & MM_PTE_ADDR_MASK, MM_KERNEL_RO);
-        }
-        for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++) {
-            ULONG vsize = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
-            BOOLEAN exec = (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
-            BOOLEAN write = (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE) != 0;
-            ULONG64 attrs = exec ? (write ? MM_KERNEL_RWX : MM_KERNEL_RX)
-                                 : (write ? MM_KERNEL_RW : MM_KERNEL_RO);
-            ULONG first = sec[i].VirtualAddress >> PAGE_SHIFT;
-            ULONG last = (ULONG)((sec[i].VirtualAddress + vsize + PAGE_SIZE - 1) >> PAGE_SHIFT);
-            for (ULONG pg = first; pg < last; pg++) {
-                ULONG_PTR va = (ULONG_PTR)base + (ULONG_PTR)pg * PAGE_SIZE;
-                ULONG64 pte = MiReadPte(MiKernelRoot(), va);
-                MiMapPage(MiKernelRoot(), va, pte & MM_PTE_ADDR_MASK, attrs);
-            }
-        }
-        KiFlushInstructionCache();
-        *out = add_module(base, info.SizeOfImage, base + info.EntryPoint, path);
-        if (!*out)
-            status = STATUS_INSUFFICIENT_RESOURCES;
+  BOOLEAN shadowed = FALSE;
+  if (NT_SUCCESS(status)) {
+    BOOLEAN hvci = VslIsHvciEnabled();
+    for (SIZE_T i = 0; i < BYTES_TO_PAGES(info.SizeOfHeaders); i++) {
+      ULONG_PTR va = (ULONG_PTR)base + i * PAGE_SIZE;
+      ULONG64 pte = MiReadPte(MiKernelRoot(), va);
+      MiMapPage(MiKernelRoot(), va, pte & MM_PTE_ADDR_MASK, MM_KERNEL_RO);
     }
+    USHORT nsec = nt->FileHeader.NumberOfSections;
+    for (USHORT i = 0; NT_SUCCESS(status) && i < nsec; i++) {
+      ULONG vsize = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize
+                                            : sec[i].SizeOfRawData;
+      BOOLEAN exec = (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+      BOOLEAN writable = (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE) != 0;
+      BOOLEAN discard =
+        (sec[i].Characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0;
+      ULONG64 attrs;
+      if (exec)
+        attrs = (writable && (!hvci || discard)) ? MM_KERNEL_RWX : MM_KERNEL_RX;
+      else
+        attrs = writable ? MM_KERNEL_RW : MM_KERNEL_RO;
+      ULONG first = sec[i].VirtualAddress >> PAGE_SHIFT;
+      ULONG last = (ULONG)((sec[i].VirtualAddress + vsize + PAGE_SIZE - 1) >>
+                           PAGE_SHIFT);
+      if (last > pages)
+        last = (ULONG)pages;
+      for (ULONG pg = first; pg < last; pg++) {
+        ULONG_PTR va = (ULONG_PTR)base + (ULONG_PTR)pg * PAGE_SIZE;
+        ULONG64 pte = MiReadPte(MiKernelRoot(), va);
+        MiMapPage(MiKernelRoot(), va, pte & MM_PTE_ADDR_MASK, attrs);
+      }
+      if (hvci && exec && !discard && last > first)
+        status = lock_exec_pages(base, first, last);
+    }
+    KiFlushInstructionCache();
+    if (NT_SUCCESS(status)) {
+      ULONG row_flags = 0;
+      USHORT row_count = 0;
+      if (rom_file && rom_entry && rom_entry->genuine &&
+          MiEnsureSystemImage(&leaf_name, &row_flags, &row_count)) {
+        shadowed = TRUE;
+        *out = add_backing_module(base, info.SizeOfImage, base + info.EntryPoint,
+                                  path, row_flags, row_count);
+      }
+      else {
+        *out = add_module(base, info.SizeOfImage, base + info.EntryPoint, path);
+      }
+      if (!*out) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+      }
+      else if (rom_file) {
+        (*out)->SignatureInfo = 0x001Cu;
+      }
+      else {
+        UCHAR lvl = SeGetFileSigningLevel(file_object);
+        if (lvl)
+          (*out)->SignatureInfo = (USHORT)((1u << 4) | (lvl & 0xFu));
+      }
+      if (NT_SUCCESS(status) && shadowed)
+        MiRegisterBackingImage(*out);
+    }
+  }
     if (NT_SUCCESS(status)) {
         if (volume != ~0u)
             pin_file(*out, volume, file_id);
-        PspNotifyImage(path, nullptr, base, info.SizeOfImage, file_object);
+        if (!shadowed)
+            PspNotifyImage(path, nullptr, base, info.SizeOfImage, file_object);
     }
     else
         free_image_pages(base, pages);
@@ -706,23 +1055,77 @@ NTSTATUS MmLoadExportDriver(const char *name)
 
 /*
  * the sections of the kernel that are marked to be discarded go once the system has started, the fixups, the
- * resources and the guard table among them: MiFreeDriverInitialization of ntoskrnl 26300 frees them for every image
+ * resources and the guard table among them: MiFreeDriverInitialization of ntoskrnl frees them for every image
  * its loader brought, and a driver that reads one there faults.
  */
 void MiFreeKernelInitialization(void)
 {
-    PUCHAR base = g_kernel_module->DllBase;
-    PIMAGE_NT_HEADERS64 nt = image_headers(base);
-    PIMAGE_SECTION_HEADER section = IMAGE_FIRST_SECTION(nt);
-    for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++) {
-        if (!(section[i].Characteristics & IMAGE_SCN_MEM_DISCARDABLE))
-            continue;
-        ULONG_PTR va = (ULONG_PTR)base + section[i].VirtualAddress;
-        ULONG_PTR end = (ULONG_PTR)base + ROUND_TO_PAGES(section[i].VirtualAddress + section[i].Misc.VirtualSize);
-        for (; va < end; va += PAGE_SIZE)
-            if (MiReadPte(MiKernelRoot(), va) & MM_PTE_VALID)
-                MiUnmapPage(MiKernelRoot(), va, 0);
+  PUCHAR base = g_backing_kernel->DllBase;
+  PIMAGE_NT_HEADERS64 nt = image_headers(base);
+  PIMAGE_SECTION_HEADER section = IMAGE_FIRST_SECTION(nt);
+  for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+    if (!(section[i].Characteristics & IMAGE_SCN_MEM_DISCARDABLE))
+      continue;
+    ULONG_PTR va = (ULONG_PTR)base + section[i].VirtualAddress;
+    ULONG_PTR end = (ULONG_PTR)base +
+                    ROUND_TO_PAGES(section[i].VirtualAddress +
+                                   section[i].Misc.VirtualSize);
+    ULONG64 run_pfn = 0;
+    SIZE_T run_count = 0;
+    for (; va < end; va += PAGE_SIZE) {
+      ULONG64 pte = MiReadPte(MiKernelRoot(), va);
+      if (!(pte & MM_PTE_VALID))
+        continue;
+      ULONG64 pa = pte & MM_PTE_ADDR_MASK;
+      MiUnmapPage(MiKernelRoot(), va, 0);
+      PMMPFN entry = MiGetPfn(pa);
+      if (entry && (entry->Flags & MM_PFN_HVCI_EXEC_)) {
+        ULONG64 pfn = pa >> PAGE_SHIFT;
+        if (run_count && pfn == run_pfn + run_count) {
+          run_count++;
+        }
+        else {
+          unlock_hvci_run(run_pfn, run_count);
+          run_pfn = pfn;
+          run_count = 1;
+        }
+      }
     }
+    unlock_hvci_run(run_pfn, run_count);
+  }
+  for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+    if (memcmp(section[i].Name, "CFGRO\0\0\0", 8) != 0)
+      continue;
+    ULONG vsize = section[i].Misc.VirtualSize ? section[i].Misc.VirtualSize
+                                              : section[i].SizeOfRawData;
+    ULONG_PTR va = (ULONG_PTR)base + section[i].VirtualAddress;
+    ULONG_PTR end = (ULONG_PTR)base +
+                    ROUND_TO_PAGES(section[i].VirtualAddress + vsize);
+    for (; va < end; va += PAGE_SIZE) {
+      ULONG64 pte = MiReadPte(MiKernelRoot(), va);
+      if (!(pte & MM_PTE_VALID))
+        continue;
+      MiMapPage(MiKernelRoot(), va, pte & MM_PTE_ADDR_MASK, MM_KERNEL_RO);
+    }
+  }
+  if (VslIsHvciEnabled()) {
+    SIZE_T kpages = BYTES_TO_PAGES(g_backing_kernel->SizeOfImage);
+    for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+      ULONG ch = section[i].Characteristics;
+      if (!(ch & IMAGE_SCN_MEM_EXECUTE) ||
+          (ch & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_DISCARDABLE)))
+        continue;
+      ULONG vsize = section[i].Misc.VirtualSize ? section[i].Misc.VirtualSize
+                                                : section[i].SizeOfRawData;
+      ULONG first = section[i].VirtualAddress >> PAGE_SHIFT;
+      ULONG last = (ULONG)((section[i].VirtualAddress + vsize +
+                            PAGE_SIZE - 1) >> PAGE_SHIFT);
+      if (last > kpages)
+        last = (ULONG)kpages;
+      if (last > first)
+        lock_exec_pages(base, first, last);
+    }
+  }
 }
 
 /* an image mime loaded, by its file name. */
@@ -752,7 +1155,7 @@ static BOOLEAN own_file(PCWSTR directory, const char *name)
  */
 void MiBindKernelImports(void)
 {
-    PUCHAR base = g_kernel_module->DllBase;
+    PUCHAR base = g_backing_kernel->DllBase;
     IMAGE_DATA_DIRECTORY imports = image_headers(base)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (!imports.VirtualAddress)
         return;
@@ -782,7 +1185,7 @@ void MiBindKernelImports(void)
 /* the image's pages go, the record leaves the list and stays for readers that may still hold it. */
 void MmUnloadSystemImage(PKLDR_DATA_TABLE_ENTRY m)
 {
-    if (!m || m == g_kernel_module || MiIsSystemImageRecord(m))
+    if (!m || m == g_kernel_module || m == g_backing_kernel || MiIsSystemImageRecord(m))
         return;
     ExAcquireFastMutex(&g_modules_lock);
     RemoveEntryList(&m->InLoadOrderLinks);
@@ -837,7 +1240,7 @@ static PVOID section_export(PSECTION s, const char *name)
  * ntdll keeps three tables side by side for RtlRetrieveNtUserPfn, which csrss hands to win32k on windows: the ansi
  * and the unicode window procedures, 24 each, then 18 workers. no export names them. they hold the addresses of a
  * run of stubs 16 bytes apart of which NtdllDefWindowProc_A is exported: the ansi table starts with the stub 0x80
- * before it, then itself, then the stub 0x40 before it. seen alike in the ntdll of 26300.9457 and of 26100.9974.
+ * before it, then itself, then the stub 0x40 before it.
  */
 NTSTATUS NTAPI PsQueryNtUserPfn(ULONG64 *procedures)
 {
@@ -946,7 +1349,7 @@ NTSTATUS PspInitializeSystemDll(void)
 
 /*
  * PS_SYSTEM_DLL_INIT_BLOCK, the export LdrSystemDllInitBlock of ntdll that the kernel fills in each process, read from
- * PspPrepareSystemDllInitBlock of ntoskrnl 26300 and measured on windows 11. the 32-bit ntdll of a wow64 process has a
+ * PspPrepareSystemDllInitBlock of ntoskrnl and measured on windows 11. the 32-bit ntdll of a wow64 process has a
  * block of the same layout.
  */
 typedef struct {

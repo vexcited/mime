@@ -6,13 +6,11 @@
  * back, the address of the section's header in the image.
  */
 #define PAGE_READWRITE_ 0x04
+#define PAGE_EXECUTE_READWRITE_ 0x40
 #define PAGE_NOCACHE_ 0x200
 #define PAGE_WRITECOMBINE_ 0x400
 #define PHYSICAL_HANDLE ((PVOID)1)
 #define MDL_PAGE_CONTENTS_INVARIANT 0x4000
-
-PVOID NTAPI MmAllocateContiguousMemorySpecifyCache(SIZE_T size, PHYSICAL_ADDRESS lowest, PHYSICAL_ADDRESS highest,
-                                                   PHYSICAL_ADDRESS boundary, MEMORY_CACHING_TYPE cache);
 
 KI_ALMOSTRO PVOID MmBadPointer = (PVOID)0xFFFFF7FFFFFF0000ull;
 
@@ -94,14 +92,30 @@ ULONG NTAPI MmMdlPageContentsState(PMDL mdl, ULONG state)
 }
 
 /* read and write memory without execute, cached, uncached or write combined; the one node of the machine. */
-PVOID NTAPI MmAllocateContiguousNodeMemory(SIZE_T size, PHYSICAL_ADDRESS lowest, PHYSICAL_ADDRESS highest,
-                                           PHYSICAL_ADDRESS boundary, ULONG protect, ULONG node)
+PVOID NTAPI MmAllocateContiguousNodeMemory(SIZE_T size,
+                                           PHYSICAL_ADDRESS lowest,
+                                           PHYSICAL_ADDRESS highest,
+                                           PHYSICAL_ADDRESS boundary,
+                                           ULONG protect, ULONG node)
 {
-    if (!size || (boundary.QuadPart & 0xFFF))
-        return nullptr;
-    ULONG base = protect & ~(ULONG)(PAGE_NOCACHE_ | PAGE_WRITECOMBINE_);
-    if (base != PAGE_READWRITE_ || (protect & PAGE_NOCACHE_ && protect & PAGE_WRITECOMBINE_))
-        return nullptr;
-    MEMORY_CACHING_TYPE cache = protect & PAGE_NOCACHE_ ? MmNonCached : protect & PAGE_WRITECOMBINE_ ? MmWriteCombined : MmCached;
-    return MmAllocateContiguousMemorySpecifyCache(size, lowest, highest, boundary, cache);
+  (void)node;
+  if (!size || (boundary.QuadPart & 0xFFF))
+    return nullptr;
+  ULONG base = protect & ~(ULONG)(PAGE_NOCACHE_ | PAGE_WRITECOMBINE_);
+  if ((protect & PAGE_NOCACHE_) && (protect & PAGE_WRITECOMBINE_))
+    return nullptr;
+  BOOLEAN executable = FALSE;
+  if (base == PAGE_EXECUTE_READWRITE_) {
+    if (VslIsHvciEnabled())
+      return nullptr;
+    executable = TRUE;
+  }
+  else if (base != PAGE_READWRITE_) {
+    return nullptr;
+  }
+  MEMORY_CACHING_TYPE cache = (protect & PAGE_NOCACHE_)      ? MmNonCached
+                              : (protect & PAGE_WRITECOMBINE_) ? MmWriteCombined
+                                                               : MmCached;
+  return MiAllocateContiguousMemory(size, lowest, highest, boundary, cache,
+                                    executable);
 }

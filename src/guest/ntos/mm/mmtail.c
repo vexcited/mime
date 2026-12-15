@@ -21,37 +21,302 @@ PMDL NTAPI MmAllocateNodePagesForMdlEx(PHYSICAL_ADDRESS low, PHYSICAL_ADDRESS hi
     return MmAllocatePagesForMdlEx(low, high, skip, bytes, cache, flags);
 }
 
-/*
- * the range of the current process stays as it is while the handle lives. mime changes no protection of a user
- * range behind a driver's back, so the handle only records the range, after it was checked to be user memory.
- */
-typedef struct {
-    PVOID Address;
-    SIZE_T Size;
-} SECURED;
+#define MM_SECURE_EXCLUSIVE 0x00000001u
+#define MM_SECURE_NO_CHANGE 0x00000002u
+#define MM_SECURE_USER_ONLY 0x00000004u
+#define MM_SECURE_MAX_USER_VA 0x7FFFFFFEFFFFull
+
+typedef struct _MM_SECURED_RANGE {
+  LIST_ENTRY Links;
+  PEPROCESS Process;
+  PMMVAD Vad;
+  ULONG_PTR Start;
+  ULONG_PTR End;
+  ULONG ProbeMode;
+  ULONG Flags;
+} MM_SECURED_RANGE;
+
+static KSPIN_LOCK g_secure_lock;
+static LIST_ENTRY g_secured = {&g_secured, &g_secured};
+static volatile LONG g_secured_count;
+static ULONG_PTR g_secure_cookie;
+
+static ULONG_PTR secure_cookie(void)
+{
+  ULONG_PTR c = __atomic_load_n(&g_secure_cookie, __ATOMIC_ACQUIRE);
+  if (c)
+    return c;
+  LARGE_INTEGER t = KeQueryPerformanceCounter(nullptr);
+  ULONG_PTR v = ((ULONG_PTR)t.QuadPart * 0x9E3779B97F4A7C15ull) ^
+                0x517CC1B727220A95ull;
+  if (!v)
+    v = 0x517CC1B727220A95ull;
+  ULONG_PTR zero = 0;
+  if (__atomic_compare_exchange_n(&g_secure_cookie, &zero, v, FALSE,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return v;
+  return zero;
+}
+
+static ULONG protect_to_mm(ULONG protect)
+{
+  ULONG mm;
+  switch (protect & 0xFFu) {
+    case PAGE_READONLY:
+      mm = 0x01u;
+      break;
+    case PAGE_EXECUTE:
+      mm = 0x02u;
+      break;
+    case PAGE_EXECUTE_READ:
+      mm = 0x03u;
+      break;
+    case PAGE_READWRITE:
+      mm = 0x04u;
+      break;
+    case PAGE_WRITECOPY:
+      mm = 0x05u;
+      break;
+    case PAGE_EXECUTE_READWRITE:
+      mm = 0x06u;
+      break;
+    case PAGE_EXECUTE_WRITECOPY:
+      mm = 0x07u;
+      break;
+    case PAGE_NOACCESS:
+    default:
+      mm = 0x18u;
+      break;
+  }
+  if (mm != 0x18u) {
+    if (protect & PAGE_NOCACHE)
+      mm |= 0x08u;
+    if (protect & PAGE_GUARD)
+      mm |= 0x10u;
+    else if (protect & PAGE_WRITECOMBINE)
+      mm |= 0x18u;
+  }
+  return mm & 0x1Fu;
+}
+
+static UCHAR mm_rw_level(ULONG mm)
+{
+  ULONG base = mm & 7u;
+  if (base == 0)
+    return 1u;
+  return base >= 4u ? 11u : 10u;
+}
+
+static ULONG page_mm_protect(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR va)
+{
+  ULONG64 pte = MiReadPte(as->Root, va);
+  if (!(pte & MM_PTE_VALID) && !(pte & MM_SWPTE_COMMITTED))
+    return (vad->VadFlags >> 7) & 0x1Fu;
+  return protect_to_mm(MiPteToProtect(pte));
+}
+
+HANDLE NTAPI MmSecureVirtualMemoryEx(PVOID address, SIZE_T size, ULONG probe,
+                                     ULONG flags)
+{
+  if (flags & ~0xFu)
+    return nullptr;
+  if (probe != PAGE_NOACCESS && probe != PAGE_READONLY &&
+      probe != PAGE_READWRITE)
+    return nullptr;
+  if (!address)
+    return nullptr;
+  ULONG_PTR raw_start = (ULONG_PTR)address;
+  ULONG_PTR raw_last = raw_start + size - 1;
+  ULONG_PTR check_end = size ? raw_last : raw_start;
+  if (check_end < raw_start || check_end > MM_SECURE_MAX_USER_VA)
+    return nullptr;
+  ULONG_PTR start = raw_start & ~(ULONG_PTR)(PAGE_SIZE - 1);
+  ULONG_PTR end = raw_last | (PAGE_SIZE - 1);
+
+  PEPROCESS process = PsCurrentProcess();
+  PMMADDRESS_SPACE as = &process->AddressSpace;
+  if (!as->Root)
+    return nullptr;
+  MM_SECURED_RANGE *s =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*s), SECURE_TAG);
+  if (!s)
+    return nullptr;
+  s->Process = process;
+  s->Start = start;
+  s->End = end;
+  s->ProbeMode = probe;
+  s->Flags = flags;
+
+  MiLockAddressSpace(as);
+  PMMVAD vad = MiFindVad(as, start);
+  BOOLEAN ok = vad != nullptr && end <= vad->EndVa - 1 &&
+               !(vad->Flags & MM_VAD_PLACEHOLDER) &&
+               (vad->VadFlags & 0x70u) != 0x30u;
+  if (ok)
+    s->Vad = vad;
+  if (ok && probe != PAGE_NOACCESS) {
+    UCHAR need = (probe == PAGE_READONLY && !(flags & MM_SECURE_NO_CHANGE))
+                   ? 10u
+                   : 11u;
+    for (ULONG_PTR va = start; va <= end; va += PAGE_SIZE) {
+      ULONG mm = page_mm_protect(as, vad, va);
+      if (mm == 0 || (mm & ~7u) == 0x10u || mm_rw_level(mm) < need) {
+        ok = FALSE;
+        break;
+      }
+    }
+  }
+  if (ok) {
+    KIRQL irql;
+    KeAcquireSpinLock(&g_secure_lock, &irql);
+    for (PLIST_ENTRY e = g_secured.Flink; e != &g_secured; e = e->Flink) {
+      MM_SECURED_RANGE *other =
+        CONTAINING_RECORD(e, MM_SECURED_RANGE, Links);
+      if (other->Process != process || other->Vad != vad)
+        continue;
+      if ((flags & MM_SECURE_EXCLUSIVE) ||
+          (other->Flags & MM_SECURE_EXCLUSIVE)) {
+        ok = FALSE;
+        break;
+      }
+    }
+    if (ok) {
+      InsertTailList(&g_secured, &s->Links);
+      __atomic_add_fetch(&g_secured_count, 1, __ATOMIC_RELEASE);
+    }
+    KeReleaseSpinLock(&g_secure_lock, irql);
+  }
+  MiUnlockAddressSpace(as);
+
+  if (!ok) {
+    ExFreePoolWithTag(s, SECURE_TAG);
+    return nullptr;
+  }
+  return (HANDLE)((ULONG_PTR)s ^ secure_cookie() ^ (ULONG_PTR)process);
+}
 
 HANDLE NTAPI MmSecureVirtualMemory(PVOID address, SIZE_T size, ULONG probe)
 {
-    ULONG_PTR start = (ULONG_PTR)address, end = start + size;
-    if (!size || end < start || end > MmUserProbeAddress)
-        return nullptr;
-    SECURED *s = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*s), SECURE_TAG);
-    if (!s)
-        return nullptr;
-    s->Address = address;
-    s->Size = size;
-    return s;
-}
-
-HANDLE NTAPI MmSecureVirtualMemoryEx(PVOID address, SIZE_T size, ULONG probe, ULONG flags)
-{
-    return MmSecureVirtualMemory(address, size, probe);
+  ULONG normalized = probe == PAGE_READONLY ? PAGE_READONLY : PAGE_READWRITE;
+  return MmSecureVirtualMemoryEx(address, size, normalized, 0);
 }
 
 void NTAPI MmUnsecureVirtualMemory(HANDLE handle)
 {
-    if (handle)
-        ExFreePoolWithTag(handle, SECURE_TAG);
+  if (!handle || !__atomic_load_n(&g_secured_count, __ATOMIC_ACQUIRE))
+    return;
+  PEPROCESS current = PsCurrentProcess();
+  ULONG_PTR raw = (ULONG_PTR)handle ^ secure_cookie() ^ (ULONG_PTR)current;
+  MM_SECURED_RANGE *found = nullptr;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_secure_lock, &irql);
+  for (PLIST_ENTRY e = g_secured.Flink; e != &g_secured; e = e->Flink) {
+    MM_SECURED_RANGE *s = CONTAINING_RECORD(e, MM_SECURED_RANGE, Links);
+    if ((ULONG_PTR)s == raw && s->Process == current) {
+      RemoveEntryList(&s->Links);
+      __atomic_sub_fetch(&g_secured_count, 1, __ATOMIC_RELEASE);
+      found = s;
+      break;
+    }
+  }
+  KeReleaseSpinLock(&g_secure_lock, irql);
+  if (found)
+    ExFreePoolWithTag(found, SECURE_TAG);
+}
+
+NTSTATUS MiCheckSecuredProtect(PEPROCESS process, PMMADDRESS_SPACE as,
+                               ULONG_PTR start, ULONG_PTR end,
+                               ULONG new_protect)
+{
+  if (end <= start || !__atomic_load_n(&g_secured_count, __ATOMIC_ACQUIRE))
+    return STATUS_SUCCESS;
+  ULONG_PTR req_last = end - 1;
+  ULONG new_mm = protect_to_mm(new_protect);
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  KIRQL irql;
+  KeAcquireSpinLock(&g_secure_lock, &irql);
+  for (PLIST_ENTRY e = g_secured.Flink; e != &g_secured; e = e->Flink) {
+    MM_SECURED_RANGE *s = CONTAINING_RECORD(e, MM_SECURED_RANGE, Links);
+    if (s->Process != process || start > s->End || req_last < s->Start)
+      continue;
+    if ((s->Flags & MM_SECURE_USER_ONLY) && mode != UserMode)
+      continue;
+    if (s->Flags & MM_SECURE_NO_CHANGE) {
+      BOOLEAN differs = FALSE;
+      for (ULONG_PTR va = start; va <= req_last; va += PAGE_SIZE) {
+        ULONG cur_mm = page_mm_protect(as, s->Vad, va);
+        if (cur_mm == 0 || cur_mm != new_mm) {
+          differs = TRUE;
+          break;
+        }
+      }
+      if (differs) {
+        KeReleaseSpinLock(&g_secure_lock, irql);
+        return STATUS_INVALID_PAGE_PROTECTION;
+      }
+    }
+    else {
+      if ((new_mm & ~7u) == 0x10u) {
+        KeReleaseSpinLock(&g_secure_lock, irql);
+        return STATUS_INVALID_PAGE_PROTECTION;
+      }
+      UCHAR level = mm_rw_level(new_mm);
+      if ((s->ProbeMode == PAGE_READONLY && level < 10u) ||
+          (s->ProbeMode == PAGE_READWRITE && level < 11u)) {
+        KeReleaseSpinLock(&g_secure_lock, irql);
+        return STATUS_INVALID_PAGE_PROTECTION;
+      }
+    }
+  }
+  KeReleaseSpinLock(&g_secure_lock, irql);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS MiCheckSecuredDelete(PEPROCESS process, ULONG_PTR start,
+                              ULONG_PTR end)
+{
+  if (end <= start || !__atomic_load_n(&g_secured_count, __ATOMIC_ACQUIRE))
+    return STATUS_SUCCESS;
+  ULONG_PTR req_last = end - 1;
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  KIRQL irql;
+  KeAcquireSpinLock(&g_secure_lock, &irql);
+  for (PLIST_ENTRY e = g_secured.Flink; e != &g_secured; e = e->Flink) {
+    MM_SECURED_RANGE *s = CONTAINING_RECORD(e, MM_SECURED_RANGE, Links);
+    if (s->Process != process || start > s->End || req_last < s->Start)
+      continue;
+    if ((s->Flags & MM_SECURE_USER_ONLY) && mode != UserMode)
+      continue;
+    KeReleaseSpinLock(&g_secure_lock, irql);
+    return STATUS_INVALID_PAGE_PROTECTION;
+  }
+  KeReleaseSpinLock(&g_secure_lock, irql);
+  return STATUS_SUCCESS;
+}
+
+void MiPurgeSecuredRanges(PEPROCESS process)
+{
+  if (!__atomic_load_n(&g_secured_count, __ATOMIC_ACQUIRE))
+    return;
+  LIST_ENTRY dead = {&dead, &dead};
+  KIRQL irql;
+  KeAcquireSpinLock(&g_secure_lock, &irql);
+  for (PLIST_ENTRY e = g_secured.Flink; e != &g_secured;) {
+    PLIST_ENTRY next = e->Flink;
+    MM_SECURED_RANGE *s = CONTAINING_RECORD(e, MM_SECURED_RANGE, Links);
+    if (s->Process == process) {
+      RemoveEntryList(&s->Links);
+      __atomic_sub_fetch(&g_secured_count, 1, __ATOMIC_RELEASE);
+      InsertTailList(&dead, &s->Links);
+    }
+    e = next;
+  }
+  KeReleaseSpinLock(&g_secure_lock, irql);
+  while (!IsListEmpty(&dead)) {
+    PLIST_ENTRY e = RemoveHeadList(&dead);
+    MM_SECURED_RANGE *s = CONTAINING_RECORD(e, MM_SECURED_RANGE, Links);
+    ExFreePoolWithTag(s, SECURE_TAG);
+  }
 }
 
 /* a view of the whole section, the only kind mime's system views are; an offset or size past it is refused. */
@@ -272,7 +537,7 @@ BOOLEAN NTAPI MmDisableModifiedWriteOfSection(PSECTION_OBJECT_POINTERS pointers)
 /* the pages of a buffer in another process, probed and locked while attached to it. */
 void NTAPI MmProbeAndLockProcessPages(PMDL mdl, PEPROCESS process, KPROCESSOR_MODE mode, LOCK_OPERATION operation)
 {
-    PKPROCESS saved;
+    KAPC_STATE saved;
     KeStackAttachProcess(&process->Pcb, &saved);
     MmProbeAndLockPages(mdl, mode, operation == IoReadAccess ? IoReadAccess : IoWriteAccess);
     KeUnstackDetachProcess(&saved);

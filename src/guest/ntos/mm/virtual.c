@@ -34,11 +34,6 @@ void MiSetKuserPage(ULONG64 pa)
 /* the page of the counter every process sees read only, see MIME_HYPERVISOR_SHARED_PAGE. 0 without one. */
 static ULONG64 g_hypervisor_page;
 
-void MiSetHypervisorSharedPage(ULONG64 pa)
-{
-    g_hypervisor_page = pa;
-}
-
 ULONG_PTR MmHypervisorSharedPageVa(void)
 {
     return g_hypervisor_page ? MIME_HYPERVISOR_SHARED_PAGE_VA : 0;
@@ -287,6 +282,182 @@ BOOLEAN MiRangeIsFree(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
     return i >= as->VadCount || as->Spans[i].Start >= end;
 }
 
+static ULONG mi_vad_protect_bits(ULONG protect)
+{
+  ULONG base = protect & 0xFF;
+  ULONG mm;
+
+  switch (base) {
+    case PAGE_NOACCESS:
+      mm = 0x18;
+      break;
+    case PAGE_READONLY:
+      mm = 0x01;
+      break;
+    case PAGE_EXECUTE:
+      mm = 0x02;
+      break;
+    case PAGE_EXECUTE_READ:
+      mm = 0x03;
+      break;
+    case PAGE_READWRITE:
+      mm = 0x04;
+      break;
+    case PAGE_WRITECOPY:
+      mm = 0x05;
+      break;
+    case PAGE_EXECUTE_READWRITE:
+      mm = 0x06;
+      break;
+    case PAGE_EXECUTE_WRITECOPY:
+      mm = 0x07;
+      break;
+    default:
+      mm = 0x18;
+      break;
+  }
+
+  if (mm != 0x18) {
+    if (protect & PAGE_NOCACHE)
+      mm |= 0x08;
+    if (protect & PAGE_GUARD)
+      mm |= 0x10;
+    else if (protect & PAGE_WRITECOMBINE)
+      mm |= 0x18;
+  }
+
+  return mm & 0x1F;
+}
+
+static ULONG64 vad_start_vpn(const MMVAD *vad)
+{
+  return ((ULONG64)vad->StartingVpnHigh << 32) | (ULONG64)vad->StartingVpn;
+}
+
+static ULONG64 vad_end_vpn(const MMVAD *vad)
+{
+  return ((ULONG64)vad->EndingVpnHigh << 32) | (ULONG64)vad->EndingVpn;
+}
+
+static BOOLEAN vad_skip_avl(PEPROCESS process, const MMVAD *vad)
+{
+  if (!process || process->SystemProcess)
+    return TRUE;
+  if (vad->Flags & MM_VAD_SHADOW_BACKING)
+    return TRUE;
+  return vad->StartVa == MIME_USER_KUSER_SHARED ||
+         vad->StartVa == MIME_HYPERVISOR_SHARED_PAGE_VA;
+}
+
+void MiSyncVadFields(PEPROCESS process, PMMVAD vad)
+{
+  if (!vad)
+    return;
+
+  ULONG64 start_vpn = (ULONG64)(vad->StartVa >> PAGE_SHIFT);
+  ULONG64 end_vpn = vad->EndVa > vad->StartVa
+                        ? (ULONG64)((vad->EndVa - 1) >> PAGE_SHIFT)
+                        : start_vpn;
+  vad->StartingVpn = (ULONG)start_vpn;
+  vad->StartingVpnHigh = (UCHAR)(start_vpn >> 32);
+  vad->EndingVpn = (ULONG)end_vpn;
+  vad->EndingVpnHigh = (UCHAR)(end_vpn >> 32);
+  if (vad->ReferenceCount == 0)
+    vad->ReferenceCount = 1;
+
+  ULONG vad_type = vad->Type == MiVadImage                ? 2u
+                   : (vad->Flags & MM_VAD_WRITE_WATCH)    ? 4u
+                                                          : 0u;
+  ULONG flags = (vad_type << 4) | (mi_vad_protect_bits(vad->InitialProtect) << 7);
+  if (vad->Flags & MM_VAD_NO_CHANGE)
+    flags |= 0x8u;
+  if (vad->Type == MiVadPrivate)
+    flags |= (1u << 21);
+  vad->VadFlags = flags;
+  vad->VadsProcess = process;
+  if (!vad->ViewLinks.Flink)
+    InitializeListHead(&vad->ViewLinks);
+
+  if (vad->Section) {
+    PSECTION s = vad->Section;
+    if (!s->ControlArea.Segment) {
+      s->Segment.ControlArea = &s->ControlArea;
+      s->Segment.TotalNumberOfPtes = s->PageCount;
+      s->Segment.SizeOfSegment = s->Size;
+      s->Segment.BasedAddress = (PVOID)s->BasedAddress;
+      if (!s->ControlArea.ListHead.Flink)
+        InitializeListHead(&s->ControlArea.ListHead);
+      if (!s->ControlArea.NumberOfSectionReferences)
+        s->ControlArea.NumberOfSectionReferences = 1;
+      s->ControlArea.Flags = (s->Flags & SEC_IMAGE) ? 0xA0u : 0x80u;
+      s->ControlArea.FilePointer = (ULONG64)(ULONG_PTR)s->File;
+      __atomic_store_n(&s->ControlArea.Segment, &s->Segment, __ATOMIC_RELEASE);
+    }
+    s->Subsection.ControlArea = &s->ControlArea;
+    s->WinControlArea = &s->ControlArea;
+    s->WinSizeOfSection = s->Size;
+    s->WinInitialProtect = s->Protect;
+    vad->Subsection = &s->Subsection;
+    vad->FileObject = s->File;
+  }
+  else {
+    vad->Subsection = nullptr;
+    vad->FileObject = nullptr;
+  }
+}
+
+static void vad_avl_insert(PMMADDRESS_SPACE as, PMMVAD vad)
+{
+  PEPROCESS process = CONTAINING_RECORD(as, EPROCESS, AddressSpace);
+  MiSyncVadFields(process, vad);
+  if (vad->InVadTree || vad_skip_avl(process, vad))
+    return;
+
+  PRTL_BALANCED_NODE parent = nullptr;
+  PRTL_BALANCED_NODE cur = process->VadRoot.Root;
+  BOOLEAN right = FALSE;
+  ULONG64 key = vad_start_vpn(vad);
+
+  while (cur) {
+    parent = cur;
+    PMMVAD node = CONTAINING_RECORD(cur, MMVAD, VadNode);
+    if (key > vad_end_vpn(node)) {
+      cur = cur->Children[1];
+      right = TRUE;
+    }
+    else {
+      cur = cur->Children[0];
+      right = FALSE;
+    }
+  }
+
+  RtlAvlInsertNodeEx(&process->VadRoot, parent, right, &vad->VadNode);
+  vad->InVadTree = TRUE;
+  process->VadHint = vad;
+  process->VadCount++;
+}
+
+static void vad_avl_remove(PMMADDRESS_SPACE as, PMMVAD vad)
+{
+  if (!vad || !vad->InVadTree)
+    return;
+  PEPROCESS process = CONTAINING_RECORD(as, EPROCESS, AddressSpace);
+  RtlAvlRemoveNode(&process->VadRoot, &vad->VadNode);
+  vad->InVadTree = FALSE;
+  vad->VadNode.Children[0] = nullptr;
+  vad->VadNode.Children[1] = nullptr;
+  vad->VadNode.ParentValue = 0;
+  if (process->VadCount)
+    process->VadCount--;
+  if (process->VadHint == vad)
+    process->VadHint = process->VadRoot.Root;
+}
+
+void MiHideVadFromAvl(PMMADDRESS_SPACE as, PMMVAD vad)
+{
+  vad_avl_remove(as, vad);
+}
+
 NTSTATUS MiInsertVad(PMMADDRESS_SPACE as, PMMVAD vad)
 {
     /* the last thread took the user half along: a view or an allocation made for the process now has no tables. */
@@ -304,6 +475,7 @@ NTSTATUS MiInsertVad(PMMADDRESS_SPACE as, PMMVAD vad)
     as->Spans[i].End = vad->EndVa;
     as->Vads[i] = vad;
     as->VadCount++;
+    vad_avl_insert(as, vad);
     return STATUS_SUCCESS;
 }
 
@@ -311,6 +483,7 @@ void MiRemoveVad(PMMADDRESS_SPACE as, PMMVAD vad)
 {
     if (as->Hint == vad)
         as->Hint = nullptr;
+    vad_avl_remove(as, vad);
     ULONG i = vad_index(as, vad);
     if (i >= as->VadCount || as->Vads[i] != vad)
         return;
@@ -325,11 +498,13 @@ void MiRemoveVad(PMMADDRESS_SPACE as, PMMVAD vad)
 /* for a split or trim, where the vad keeps its slot. */
 static void vad_set_range(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR start, ULONG_PTR end)
 {
+    PEPROCESS process = CONTAINING_RECORD(as, EPROCESS, AddressSpace);
     ULONG i = vad_index(as, vad);
     vad->StartVa = start;
     vad->EndVa = end;
     as->Spans[i].Start = start;
     as->Spans[i].End = end;
+    MiSyncVadFields(process, vad);
 }
 
 static PMMVAD vad_create(ULONG_PTR start, ULONG_PTR end, ULONG type, ULONG protect, ULONG flags)
@@ -354,7 +529,7 @@ static void vad_destroy(PMMVAD vad)
 
 /*
  * where windows 11 puts the memory of a 64-bit program whose image is marked for high entropy address space layout,
- * measured over forty processes of build 26300. a search from below starts at a base drawn for the process between 1
+ * a search from below starts at a base drawn for the process between 1
  * and 3 TiB, on a 64 KiB boundary: heaps, allocations at no address and views all sit there, first fit. stacks, the peb
  * and the tebs start at another base drawn below 1 TiB. the low 4 GiB holds nothing but the shared user page, and a
  * program can count on that. a search that must end below 2 GiB, the one ceiling measured, starts at a third base,
@@ -388,7 +563,7 @@ void MiRandomizeAddressSpace(PMMADDRESS_SPACE as)
  * where a search from above starts in a program whose image allows a base of the system's choice: up to 4 GiB under the
  * programs, on a 64 KiB boundary. windows 11 puts the leap second data of the process there first, then what its ntdll
  * reserves, 4 GiB of it, which is why a program sees its own searches land near 0x7FF4'00000000. a program that keeps
- * its base starts right under the programs. measured on build 26300.
+ * its base starts right under the programs.
  */
 void MiRandomizeTopDown(PMMADDRESS_SPACE as)
 {
@@ -574,39 +749,111 @@ static void code_log(PMMADDRESS_SPACE as, ULONG_PTR page)
     __atomic_store_n(&log->Written, n + 1, __ATOMIC_RELEASE);
 }
 
-/* works a table at a time so translations are flushed once per table. returns how many pages were committed. */
 static SIZE_T release_pages(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
 {
-    ULONG64 old[512];
+  SIZE_T committed = 0;
+  SIZE_T count;
+  ULONG_PTR va;
+  ULONG64 freed[512];
+
+  if (end <= start)
+    return 0;
+
+  if ((start >> 21) == ((end - 1) >> 21)) {
     PTE_CURSOR c = {as->Root, start, end};
-    SIZE_T committed = 0, count;
-    ULONG_PTR va;
-    for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
-        BOOLEAN any = FALSE;
-        for (SIZE_T i = 0; i < count; i++)
-            any |= pte[i] != 0;
-        if (!any)
-            continue;
-        MiClearPtes(pte, va, count, as->Asid, old);
-        ULONG64 freed[512];
-        ULONG n = 0;
-        for (SIZE_T i = 0; i < count; i++) {
-            ULONG64 e = old[i];
-            committed += pte_committed(e);
-            if (e & MM_PTE_SW_CODE)
-                code_log(as, va + (i << PAGE_SHIFT));
-            if ((e & MM_PTE_VALID) && !(e & MM_PTE_SW_SHARED)) {
-                freed[n++] = e & MM_PTE_ADDR_MASK;
-                if (as->CommittedPages) {
-                    as->CommittedPages--;
-                    MiAddResident(-1);
-                }
-            }
+    ULONG64 *pte = cursor_next(&c, &va, &count);
+    if (!pte)
+      return 0;
+    SIZE_T first = count;
+    SIZE_T last = 0;
+    ULONG n = 0;
+    for (SIZE_T i = 0; i < count; i++) {
+      ULONG64 e = pte[i];
+      if (!e)
+        continue;
+      committed += pte_committed(e);
+      if (e & MM_PTE_SW_CODE)
+        code_log(as, va + (i << PAGE_SHIFT));
+      if (e & MM_PTE_VALID) {
+        if (first == count)
+          first = i;
+        last = i;
+        MiForgetLeafPfn(e, va + (i << PAGE_SHIFT));
+        if (!(e & MM_PTE_SW_SHARED)) {
+          freed[n++] = e & MM_PTE_ADDR_MASK;
+          if (as->CommittedPages) {
+            as->CommittedPages--;
+            MiAddResident(-1);
+          }
         }
-        if (n)
-            MmFreePages(freed, n);
+      }
+      pte[i] = 0;
     }
+    if (first != count) {
+      MiFlushTlbAddressSpaceRange(as, va + (first << PAGE_SHIFT),
+                                  last - first + 1);
+    }
+    if (n)
+      MmFreePages(freed, n);
     return committed;
+  }
+
+  BOOLEAN any_valid = FALSE;
+  ULONG_PTR first_va = end;
+  ULONG_PTR last_va = start;
+  PTE_CURSOR c = {as->Root, start, end};
+  for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
+    for (SIZE_T i = 0; i < count; i++) {
+      ULONG64 e = pte[i];
+      if (!e)
+        continue;
+      if (e & MM_PTE_VALID) {
+        ULONG_PTR pva = va + (i << PAGE_SHIFT);
+        MiForgetLeafPfn(e, pva);
+        pte[i] = e & ~MM_PTE_VALID;
+        if (!any_valid || pva < first_va)
+          first_va = pva;
+        if (!any_valid || pva > last_va)
+          last_va = pva;
+        any_valid = TRUE;
+      }
+      else {
+        committed += pte_committed(e);
+        pte[i] = 0;
+      }
+    }
+  }
+
+  if (!any_valid)
+    return committed;
+
+  MiFlushTlbAddressSpaceRange(as, first_va,
+                              ((last_va - first_va) >> PAGE_SHIFT) + 1);
+
+  PTE_CURSOR c2 = {as->Root, first_va, last_va + PAGE_SIZE};
+  for (ULONG64 *pte; (pte = cursor_next(&c2, &va, &count));) {
+    ULONG n = 0;
+    for (SIZE_T i = 0; i < count; i++) {
+      ULONG64 e = pte[i];
+      if (!e)
+        continue;
+      pte[i] = 0;
+      e |= MM_PTE_VALID;
+      committed++;
+      if (e & MM_PTE_SW_CODE)
+        code_log(as, va + (i << PAGE_SHIFT));
+      if (!(e & MM_PTE_SW_SHARED)) {
+        freed[n++] = e & MM_PTE_ADDR_MASK;
+        if (as->CommittedPages) {
+          as->CommittedPages--;
+          MiAddResident(-1);
+        }
+      }
+    }
+    if (n)
+      MmFreePages(freed, n);
+  }
+  return committed;
 }
 
 static void free_tables(ULONG64 *table, int level)
@@ -653,6 +900,13 @@ static ULONG64 reprotect_pte(ULONG64 v, ULONG protect, BOOLEAN watch, PMMVAD vad
         if ((v & MM_PTE_SW_CODE) && (protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY |
                                                 PAGE_EXECUTE_WRITECOPY)))
             attrs = MI_PTE_SET_RO(attrs) | MM_PTE_SW_CODE;
+        if (((v & MM_PTE_SW_SHADOW) ||
+             ((vad->Flags & MM_VAD_GENUINE_SHADOW) && (v & MM_PTE_SW_SHARED))) &&
+            (protect & EXECUTABLE_PROTECTION)) {
+          attrs = MI_PTE_SET_SHADOW_NX(attrs);
+          if (protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))
+            attrs = MI_PTE_SET_RO(attrs) | MM_PTE_SW_COW;
+        }
         return (v & MM_PTE_ADDR_MASK) | attrs | MM_PTE_VALID | MM_PTE_PAGE;
     }
     /* a page of an image nobody wrote yet still is the file's: asked to be writable, it is copied on write. */
@@ -661,19 +915,60 @@ static ULONG64 reprotect_pte(ULONG64 v, ULONG protect, BOOLEAN watch, PMMVAD vad
     return sw_pte(protect) | (v & MM_SWPTE_SECTION);
 }
 
-/* commits the range with a protection. its tables must exist. */
-static void apply_protection(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR start, ULONG_PTR end, ULONG protect)
+static void apply_protection(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR start,
+                             ULONG_PTR end, ULONG protect)
 {
-    ULONG64 values[512];
-    BOOLEAN watch = (vad->Flags & MM_VAD_WRITE_WATCH) != 0;
-    PTE_CURSOR c = {as->Root, start, end};
-    SIZE_T count;
-    ULONG_PTR va;
-    for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
-        for (SIZE_T i = 0; i < count; i++)
-            values[i] = reprotect_pte(pte[i], protect, watch, vad);
-        MiRewritePtes(pte, va, count, values, as->Asid);
+  BOOLEAN watch = (vad->Flags & MM_VAD_WRITE_WATCH) != 0;
+  PTE_CURSOR c = {as->Root, start, end};
+  SIZE_T count;
+  ULONG_PTR va;
+#ifdef __x86_64__
+  BOOLEAN need_sd = FALSE;
+  BOOLEAN need_loc = FALSE;
+  ULONG_PTR loc_first = end;
+  ULONG_PTR loc_last = start;
+
+  for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
+    for (SIZE_T i = 0; i < count; i++) {
+      ULONG64 e = pte[i];
+      ULONG64 nv = reprotect_pte(e, protect, watch, vad);
+      if (nv == e)
+        continue;
+      if (e & MM_PTE_VALID) {
+        ULONG_PTR pva = va + (i << PAGE_SHIFT);
+        if (!need_loc || pva < loc_first)
+          loc_first = pva;
+        if (!need_loc || pva > loc_last)
+          loc_last = pva;
+        need_loc = TRUE;
+        if (MiPteNeedsShootdown(e, nv))
+          need_sd = TRUE;
+        if (!(nv & MM_PTE_VALID) ||
+            (nv & MM_PTE_ADDR_MASK) != (e & MM_PTE_ADDR_MASK)) {
+          MiForgetLeafPfn(e, pva);
+        }
+      }
+      pte[i] = nv;
     }
+  }
+
+  if (need_sd) {
+    MiFlushTlbAddressSpaceRange(as, loc_first,
+                                ((loc_last - loc_first) >> PAGE_SHIFT) + 1);
+  }
+  else if (need_loc) {
+    MiFlushTlbLocalAddressSpaceRange(as, loc_first,
+                                     ((loc_last - loc_first) >> PAGE_SHIFT) +
+                                       1);
+  }
+#else
+  ULONG64 values[512];
+  for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
+    for (SIZE_T i = 0; i < count; i++)
+      values[i] = reprotect_pte(pte[i], protect, watch, vad);
+    MiRewritePtes(pte, va, count, values, as->Asid);
+  }
+#endif
 }
 
 static NTSTATUS commit_range(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR start, ULONG_PTR end, ULONG protect)
@@ -692,47 +987,89 @@ static NTSTATUS commit_range(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR start, U
     return STATUS_SUCCESS;
 }
 
-/* the contents no longer matter, so the pages go back to demand zero. */
 static void reset_range(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
 {
-    ULONG64 values[512], old[512];
-    PTE_CURSOR c = {as->Root, start, end};
-    SIZE_T count;
-    ULONG_PTR va;
-    for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
-        BOOLEAN any = FALSE;
-        for (SIZE_T i = 0; i < count; i++) {
-            old[i] = values[i] = pte[i];
-            if ((old[i] & MM_PTE_VALID) && !(old[i] & MM_PTE_SW_SHARED)) {
-                values[i] = sw_pte(MiPteToProtect(old[i])) | (old[i] & MM_SWPTE_SECTION);
-                any = TRUE;
-                if (old[i] & MM_PTE_SW_CODE)
-                    code_log(as, va + (i << PAGE_SHIFT));
-            }
-        }
-        if (!any)
-            continue;
-        MiRewritePtes(pte, va, count, values, as->Asid);
-        ULONG64 freed[512];
-        ULONG n = 0;
-        for (SIZE_T i = 0; i < count; i++) {
-            if ((old[i] & MM_PTE_VALID) && !(old[i] & MM_PTE_SW_SHARED)) {
-                freed[n++] = old[i] & MM_PTE_ADDR_MASK;
-                if (as->CommittedPages) {
-                    as->CommittedPages--;
-                    MiAddResident(-1);
-                }
-            }
-        }
-        if (n)
-            MmFreePages(freed, n);
+  PTE_CURSOR c = {as->Root, start, end};
+  SIZE_T count;
+  ULONG_PTR va;
+#ifdef __x86_64__
+  ULONG64 freed[512];
+  ULONG n = 0;
+  ULONG_PTR first_va = end;
+  ULONG_PTR last_va = start;
+
+  for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
+    for (SIZE_T i = 0; i < count; i++) {
+      ULONG64 e = pte[i];
+      if (!(e & MM_PTE_VALID) || (e & MM_PTE_SW_SHARED))
+        continue;
+      ULONG_PTR pva = va + (i << PAGE_SHIFT);
+      MiForgetLeafPfn(e, pva);
+      if (e & MM_PTE_SW_CODE)
+        code_log(as, pva);
+      pte[i] = sw_pte(MiPteToProtect(e)) | (e & MM_SWPTE_SECTION);
+      if (!n || pva < first_va)
+        first_va = pva;
+      if (!n || pva > last_va)
+        last_va = pva;
+      freed[n++] = e & MM_PTE_ADDR_MASK;
+      if (as->CommittedPages) {
+        as->CommittedPages--;
+        MiAddResident(-1);
+      }
+      if (n == RTL_NUMBER_OF(freed)) {
+        MiFlushTlbAddressSpaceRange(as, first_va,
+                                    ((last_va - first_va) >> PAGE_SHIFT) + 1);
+        MmFreePages(freed, n);
+        n = 0;
+        first_va = end;
+        last_va = start;
+      }
     }
+  }
+  if (n) {
+    MiFlushTlbAddressSpaceRange(as, first_va,
+                                ((last_va - first_va) >> PAGE_SHIFT) + 1);
+    MmFreePages(freed, n);
+  }
+#else
+  ULONG64 values[512], old[512];
+  for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
+    BOOLEAN any = FALSE;
+    for (SIZE_T i = 0; i < count; i++) {
+      old[i] = values[i] = pte[i];
+      if ((old[i] & MM_PTE_VALID) && !(old[i] & MM_PTE_SW_SHARED)) {
+        values[i] = sw_pte(MiPteToProtect(old[i])) | (old[i] & MM_SWPTE_SECTION);
+        any = TRUE;
+        if (old[i] & MM_PTE_SW_CODE)
+          code_log(as, va + (i << PAGE_SHIFT));
+      }
+    }
+    if (!any)
+      continue;
+    MiRewritePtes(pte, va, count, values, as->Asid);
+    ULONG64 freed[512];
+    ULONG n = 0;
+    for (SIZE_T i = 0; i < count; i++) {
+      if ((old[i] & MM_PTE_VALID) && !(old[i] & MM_PTE_SW_SHARED)) {
+        freed[n++] = old[i] & MM_PTE_ADDR_MASK;
+        if (as->CommittedPages) {
+          as->CommittedPages--;
+          MiAddResident(-1);
+        }
+      }
+    }
+    if (n)
+      MmFreePages(freed, n);
+  }
+#endif
 }
 
 NTSTATUS MmCreateAddressSpace(PMMADDRESS_SPACE as)
 {
     ExInitializeFastMutex(&as->Lock);
     ExInitializeFastMutex(&as->TebLock);
+    ExInitializeFastMutex(&as->ShadowLock);
     as->RootPhys = MmAllocatePage();
     if (!as->RootPhys)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -748,17 +1085,141 @@ NTSTATUS MiMapSharedPages(PMMADDRESS_SPACE as)
     if (!vad || !NT_SUCCESS(MiInsertVad(as, vad)))
         return STATUS_INSUFFICIENT_RESOURCES;
     if (g_kuser_page)
-        MiMapPage(as->Root, MIME_USER_KUSER_SHARED, g_kuser_page,
-                  MiProtectToPte(PAGE_READONLY, TRUE) | MM_PTE_SW_SHARED);
+        MiMapPageView(as->Root, MIME_USER_KUSER_SHARED, g_kuser_page,
+                      MiProtectToPte(PAGE_READONLY, TRUE) | MM_PTE_SW_SHARED);
     if (g_hypervisor_page) {
         vad = vad_create(MIME_HYPERVISOR_SHARED_PAGE_VA, MIME_HYPERVISOR_SHARED_PAGE_VA + PAGE_SIZE, MiVadShared,
                          PAGE_READONLY, 0);
         if (!vad || !NT_SUCCESS(MiInsertVad(as, vad)))
             return STATUS_INSUFFICIENT_RESOURCES;
-        MiMapPage(as->Root, MIME_HYPERVISOR_SHARED_PAGE_VA, g_hypervisor_page,
-                  MiProtectToPte(PAGE_READONLY, TRUE) | MM_PTE_SW_SHARED);
+        MiMapPageView(as->Root, MIME_HYPERVISOR_SHARED_PAGE_VA, g_hypervisor_page,
+                      MiProtectToPte(PAGE_READONLY, TRUE) | MM_PTE_SW_SHARED);
     }
     return STATUS_SUCCESS;
+}
+
+void MiSetHypervisorSharedPage(ULONG64 pa)
+{
+  g_hypervisor_page = pa;
+  if (!pa || !PsInitialSystemProcess ||
+      !PsInitialSystemProcess->AddressSpace.Root)
+    return;
+  PMMADDRESS_SPACE as = &PsInitialSystemProcess->AddressSpace;
+  MiLockAddressSpace(as);
+  if (!MiFindVad(as, MIME_HYPERVISOR_SHARED_PAGE_VA)) {
+    PMMVAD vad = vad_create(MIME_HYPERVISOR_SHARED_PAGE_VA,
+                            MIME_HYPERVISOR_SHARED_PAGE_VA + PAGE_SIZE,
+                            MiVadShared, PAGE_READONLY, 0);
+    if (vad && NT_SUCCESS(MiInsertVad(as, vad))) {
+      MiMapPageView(as->Root, MIME_HYPERVISOR_SHARED_PAGE_VA, pa,
+                    MiProtectToPte(PAGE_READONLY, TRUE) | MM_PTE_SW_SHARED);
+    }
+    else if (vad) {
+      vad_destroy(vad);
+    }
+  }
+  MiUnlockAddressSpace(as);
+}
+
+PVOID MiMapMdlInUserSpace(PMDL mdl, const ULONG64 *pfns, SIZE_T pages,
+                          MEMORY_CACHING_TYPE cache, PVOID address,
+                          ULONG priority)
+{
+  if ((ULONG_PTR)address & (PAGE_SIZE - 1))
+    ExRaiseStatus(STATUS_INVALID_ADDRESS);
+  if (!pages)
+    ExRaiseStatus(STATUS_INVALID_PARAMETER);
+
+  SIZE_T bytes = pages << PAGE_SHIFT;
+  ULONG protect = (priority & 0x80000000u) ? PAGE_READONLY : PAGE_READWRITE;
+  if (cache == MmNonCached)
+    protect |= PAGE_NOCACHE;
+  else if (cache == MmWriteCombined)
+    protect |= PAGE_WRITECOMBINE;
+
+  PEPROCESS process = PsCurrentProcess();
+  PMMADDRESS_SPACE as = &process->AddressSpace;
+  ULONG_PTR start = 0;
+  ULONG_PTR end = 0;
+  NTSTATUS status = STATUS_SUCCESS;
+
+  MiLockAddressSpace(as);
+  if (!as->Root) {
+    status = STATUS_PROCESS_IS_TERMINATING;
+  }
+  else if (address) {
+    start = (ULONG_PTR)address;
+    end = start + bytes;
+    if (end <= start || end - 1 > MM_HIGHEST_USER_ADDRESS ||
+        !MiRangeIsFree(as, start, end)) {
+      status = STATUS_CONFLICTING_ADDRESSES;
+    }
+  }
+  else {
+    ULONG_PTR limit = as->AllocationLimit ? as->AllocationLimit - 1
+                                          : MM_HIGHEST_USER_ADDRESS;
+    if (limit > MM_HIGHEST_USER_ADDRESS)
+      limit = MM_HIGHEST_USER_ADDRESS;
+    status = MiFindFreeRangeEx(as, bytes, MM_ALLOCATION_GRANULARITY, 0, limit,
+                               FALSE, &start);
+    end = start + bytes;
+  }
+
+  PMMVAD vad = nullptr;
+  if (NT_SUCCESS(status)) {
+    vad = vad_create(start, end, MiVadShared, protect, 0);
+    if (!vad)
+      status = STATUS_INSUFFICIENT_RESOURCES;
+    else if (!NT_SUCCESS(MiInsertVad(as, vad))) {
+      vad_destroy(vad);
+      vad = nullptr;
+      status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+  }
+  if (NT_SUCCESS(status) && !ensure_tables(as, start, end)) {
+    MiRemoveVad(as, vad);
+    vad_destroy(vad);
+    status = STATUS_INSUFFICIENT_RESOURCES;
+  }
+  if (NT_SUCCESS(status)) {
+    ULONG64 attrs =
+      MiProtectToPte(protect, TRUE) | MM_PTE_SW_SHARED | MM_PTE_VALID |
+      MM_PTE_PAGE;
+    for (SIZE_T i = 0; i < pages; i++) {
+      ULONG64 *pte = MiWalk(as->Root, start + (i << PAGE_SHIFT), FALSE, 3);
+      if (pte)
+        *pte = ((pfns[i] << PAGE_SHIFT) & MM_PTE_ADDR_MASK) | attrs;
+    }
+    KiDataSyncBarrier();
+    KiInstructionBarrier();
+  }
+  MiUnlockAddressSpace(as);
+
+  if (!NT_SUCCESS(status))
+    ExRaiseStatus(status);
+  return (PUCHAR)start + mdl->ByteOffset;
+}
+
+void MiUnmapMdlInUserSpace(PVOID base, SIZE_T pages)
+{
+  if (!pages)
+    return;
+  ULONG_PTR start = (ULONG_PTR)PAGE_ALIGN(base);
+  ULONG_PTR end = start + (pages << PAGE_SHIFT);
+  PEPROCESS process = PsCurrentProcess();
+  PMMADDRESS_SPACE as = &process->AddressSpace;
+
+  MiLockAddressSpace(as);
+  if (as->Root) {
+    PMMVAD vad = MiFindVad(as, start);
+    if (vad && vad->StartVa == start && vad->EndVa == end &&
+        vad->Type == MiVadShared) {
+      release_pages(as, start, end);
+      MiRemoveVad(as, vad);
+      vad_destroy(vad);
+    }
+  }
+  MiUnlockAddressSpace(as);
 }
 
 /* ----------------------------------------------------------------- placeholders */
@@ -775,9 +1236,11 @@ static PMMVAD find_placeholder(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR e
 void MiSwapVad(PMMADDRESS_SPACE as, PMMVAD old, PMMVAD fresh)
 {
     ULONG i = vad_index(as, old);
+    vad_avl_remove(as, old);
     as->Vads[i] = fresh;
     if (as->Hint == old)
         as->Hint = nullptr;
+    vad_avl_insert(as, fresh);
 }
 
 /* the placeholders must span the range exactly. */
@@ -803,6 +1266,7 @@ static NTSTATUS coalesce_placeholders(PMMADDRESS_SPACE as, ULONG_PTR start, ULON
     for (ULONG i = first + 1; i <= last; i++) {
         if (as->Hint == as->Vads[i])
             as->Hint = nullptr;
+        vad_avl_remove(as, as->Vads[i]);
         ExFreePool(as->Vads[i]);
     }
     ULONG tail = as->VadCount - last - 1;
@@ -811,6 +1275,7 @@ static NTSTATUS coalesce_placeholders(PMMADDRESS_SPACE as, ULONG_PTR start, ULON
     as->VadCount -= last - first;
     head->EndVa = end;
     as->Spans[first].End = end;
+    MiSyncVadFields(CONTAINING_RECORD(as, EPROCESS, AddressSpace), head);
     return STATUS_SUCCESS;
 }
 
@@ -823,6 +1288,7 @@ static NTSTATUS release_vad_range(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR sta
         return_commit(as, committed);
         vad->Flags = MM_VAD_PLACEHOLDER;
         vad->InitialProtect = PAGE_NOACCESS;
+        MiSyncVadFields(CONTAINING_RECORD(as, EPROCESS, AddressSpace), vad);
         return STATUS_SUCCESS;
     }
     if (whole) {
@@ -1168,7 +1634,7 @@ NTSTATUS MiAllocateThreadMemory(PEPROCESS process, PVOID *base, SIZE_T *size, UL
 }
 
 /*
- * where windows 11 keeps the peb and the tebs of a 64-bit process, measured on build 26300: in one reservation of 2
+ * where windows 11 keeps the peb and the tebs of a 64-bit process: in one reservation of 2
  * MiB, on a 2 MiB boundary, found like a stack is. the peb is one page of it, drawn anywhere in it, and the teb of the
  * first thread is the two pages that follow. each later teb takes the next two pages, and the pages of a thread that
  * ended are given back but only taken again once the search has gone round the reservation. a process with more threads
@@ -1319,7 +1785,9 @@ NTSTATUS MiFreeVirtual(PEPROCESS process, PVOID *base, SIZE_T *size, ULONG type)
     } else {
         if (!*size)
             end = vad->EndVa;
-        status = free_in_vad(as, vad, start, end, type, preserve);
+        status = MiCheckSecuredDelete(process, start, end);
+        if (NT_SUCCESS(status))
+            status = free_in_vad(as, vad, start, end, type, preserve);
     }
     MiUnlockAddressSpace(as);
     if (NT_SUCCESS(status)) {
@@ -1340,7 +1808,7 @@ NTSTATUS MiProtectVirtual(PEPROCESS process, PVOID *base, SIZE_T *size, ULONG pr
     ULONG_PTR end = ROUND_TO_PAGES((ULONG_PTR)*base + *size);
     MiLockAddressSpace(as);
     PMMVAD vad = MiFindVad(as, start);
-    if (!vad || end > vad->EndVa) {
+    if (!vad || end > vad->EndVa || vad->Type == MiVadShared) {
         MiUnlockAddressSpace(as);
         return STATUS_CONFLICTING_ADDRESSES;
     }
@@ -1363,10 +1831,65 @@ NTSTATUS MiProtectVirtual(PEPROCESS process, PVOID *base, SIZE_T *size, ULONG pr
         MiUnlockAddressSpace(as);
         return allowed;
     }
+    if (end - start == PAGE_SIZE) {
+        PTE_CURSOR c = {as->Root, start, end};
+        ULONG_PTR va;
+        SIZE_T count;
+        ULONG64 *pte = cursor_next(&c, &va, &count);
+        ULONG64 e = (pte && va == start && count == 1) ? *pte : 0;
+        if (!pte_committed(e)) {
+            MiUnlockAddressSpace(as);
+            return STATUS_NOT_COMMITTED;
+        }
+        NTSTATUS secured = MiCheckSecuredProtect(process, as, start, end, protect);
+        if (!NT_SUCCESS(secured)) {
+            MiUnlockAddressSpace(as);
+            return secured;
+        }
+        ULONG first_old = MiPteToProtect(e);
+        BOOLEAN watch = (vad->Flags & MM_VAD_WRITE_WATCH) != 0;
+        ULONG64 nv = reprotect_pte(e, protect, watch, vad);
+        if (nv != e) {
+#ifdef __x86_64__
+            if (e & MM_PTE_VALID) {
+                if (!(nv & MM_PTE_VALID) ||
+                    (nv & MM_PTE_ADDR_MASK) != (e & MM_PTE_ADDR_MASK))
+                    MiForgetLeafPfn(e, start);
+                *pte = nv;
+                if (MiPteNeedsShootdown(e, nv))
+                    MiFlushTlbAddressSpaceRange(as, start, 1);
+                else
+                    MiFlushTlbLocalAddressSpaceRange(as, start, 1);
+            }
+            else {
+                *pte = nv;
+            }
+#else
+            if ((e & MM_PTE_VALID) &&
+                (!(nv & MM_PTE_VALID) ||
+                 (nv & MM_PTE_ADDR_MASK) != (e & MM_PTE_ADDR_MASK)))
+                MiForgetLeafPfn(e, start);
+            *pte = nv;
+            if (e & MM_PTE_VALID)
+                MiFlushTlbAddressSpaceRange(as, start, 1);
+#endif
+        }
+        MiUnlockAddressSpace(as);
+        if (old)
+            *old = first_old;
+        *base = (PVOID)start;
+        *size = PAGE_SIZE;
+        return STATUS_SUCCESS;
+    }
     /* every page must be committed before any is changed. */
     if (count_committed(as, start, end) != (end - start) >> PAGE_SHIFT) {
         MiUnlockAddressSpace(as);
         return STATUS_NOT_COMMITTED;
+    }
+    NTSTATUS secured = MiCheckSecuredProtect(process, as, start, end, protect);
+    if (!NT_SUCCESS(secured)) {
+        MiUnlockAddressSpace(as);
+        return secured;
     }
     ULONG first_old = MiPteToProtect(MiReadPte(as->Root, start));
     apply_protection(as, vad, start, end, protect);
@@ -1388,8 +1911,10 @@ static BOOLEAN query_region(PMMADDRESS_SPACE as, ULONG_PTR va, PMEMORY_BASIC_INF
 {
     memset(info, 0, sizeof(*info));
     PMMVAD vad = MiFindVad(as, va);
-    if (!vad) {
+    if (!vad || (vad->Flags & MM_VAD_SHADOW_BACKING)) {
         ULONG i = vad_lower_bound(as, va);
+        while (i < as->VadCount && (as->Vads[i]->Flags & MM_VAD_SHADOW_BACKING))
+            i++;
         ULONG_PTR next = i < as->VadCount ? as->Spans[i].Start : MM_HIGHEST_USER_ADDRESS + 1;
         info->BaseAddress = (PVOID)va;
         info->RegionSize = next - va;
@@ -1478,6 +2003,7 @@ static BOOLEAN section_fault(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page, UL
     if (!shared) {
         as->CommittedPages++;
         MiAddResident(1);
+        MiRecordLeafPfn(pa, page, pte);
     }
     *pte = pa | MiSectionPteAttrs(vad->Section, protect, pa, shared) | MM_PTE_VALID | MM_PTE_PAGE;
     KiDataSyncBarrier();
@@ -1485,7 +2011,7 @@ static BOOLEAN section_fault(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page, UL
     return TRUE;
 }
 
-static BOOLEAN map_zero_page(PMMADDRESS_SPACE as, ULONG64 *pte, ULONG64 v, BOOLEAN clean)
+static BOOLEAN map_zero_page(PMMADDRESS_SPACE as, ULONG_PTR va, ULONG64 *pte, ULONG64 v, BOOLEAN clean)
 {
     ULONG protect = (ULONG)((v & MM_SWPTE_PROT_MASK) >> MM_SWPTE_PROT_SHIFT);
     ULONG64 pa = MmAllocatePage();
@@ -1497,6 +2023,7 @@ static BOOLEAN map_zero_page(PMMADDRESS_SPACE as, ULONG64 *pte, ULONG64 v, BOOLE
     /* an unwritten page of a write watched allocation stays read-only until written. */
     if (clean && (protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)))
         attrs = MI_PTE_SET_RO(attrs) | MM_PTE_SW_WATCH;
+    MiRecordLeafPfn(pa, va, pte);
     *pte = pa | attrs | MM_PTE_VALID | MM_PTE_PAGE;
     MiAddResident(1);
     if (++as->CommittedPages > as->PeakCommittedPages)
@@ -1510,12 +2037,12 @@ static BOOLEAN map_zero_page(PMMADDRESS_SPACE as, ULONG64 *pte, ULONG64 v, BOOLE
  * recent window ended gets a 64 KiB window instead.
  */
 #define FAULT_WINDOW (16 * 1024)
-#define FAULT_WINDOW_SEQUENTIAL (64 * 1024)
+#define FAULT_WINDOW_SEQUENTIAL (512 * 1024)
 
 static BOOLEAN demand_zero(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page, ULONG64 *pte, ULONG64 v, BOOLEAN write)
 {
     BOOLEAN watch = (vad->Flags & MM_VAD_WRITE_WATCH) != 0;
-    if (!map_zero_page(as, pte, v, watch && !write))
+    if (!map_zero_page(as, page, pte, v, watch && !write))
         return FALSE;
     /* a touch right where a recent window ended continues a sequential stream. */
     ULONG stream = (ULONG)-1;
@@ -1536,7 +2063,7 @@ static BOOLEAN demand_zero(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page, ULON
         if (va == page || (w & MM_PTE_VALID) || !(w & MM_SWPTE_COMMITTED) || (w & MM_SWPTE_SECTION) ||
             (protect & 0xFF) == PAGE_NOACCESS || (protect & PAGE_GUARD))
             continue;
-        if (!map_zero_page(as, p, w, watch))
+        if (!map_zero_page(as, va, p, w, watch))
             break;
     }
     if (stream == (ULONG)-1)
@@ -1553,7 +2080,7 @@ static BOOLEAN demand_zero(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page, ULON
  * 16-page window whose prototype already exists are mapped along with it. a writable image page is
  * private from the start and gets its copy here, alone.
  */
-#define SECTION_FAULT_WINDOW (16 * PAGE_SIZE)
+#define SECTION_FAULT_WINDOW (64 * PAGE_SIZE)
 
 static BOOLEAN fast_section_fault(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page, ULONG64 *pte, ULONG64 v,
                                   ULONG protect)
@@ -1571,6 +2098,7 @@ static BOOLEAN fast_section_fault(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR pag
         return TRUE;
     }
     if (!shared) {
+        MiRecordLeafPfn(pa, page, pte);
         SIZE_T now = __atomic_add_fetch(&as->CommittedPages, 1, __ATOMIC_RELAXED);
         SIZE_T peak = __atomic_load_n(&as->PeakCommittedPages, __ATOMIC_RELAXED);
         while (now > peak && !__atomic_compare_exchange_n(&as->PeakCommittedPages, &peak, now, FALSE,
@@ -1623,8 +2151,40 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
         return FALSE;
     ULONG64 v = __atomic_load_n(pte, __ATOMIC_RELAXED);
     if (v & MM_PTE_VALID) {
-        /* another processor fixed the page first. */
-        return MI_PTE_IS_USER(v) && (!write || !MI_PTE_IS_RO(v)) && (!execute || MI_PTE_USER_EXEC(v));
+#ifdef __x86_64__
+      if (write && (v & MM_PTE_SW_WATCH) && MI_PTE_IS_USER(v) &&
+          !(v & (MM_PTE_SW_COW | MM_PTE_SW_CODE)) &&
+          (!execute || MI_PTE_USER_EXEC(v))) {
+        ULONG64 nv = MI_PTE_SET_RW(v & ~MM_PTE_SW_WATCH);
+        __atomic_compare_exchange_n(pte, &v, nv, FALSE, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED);
+        MiInvalidateLocalPage(page);
+        __atomic_add_fetch(&as->PageFaults, 1, __ATOMIC_RELAXED);
+        return TRUE;
+      }
+      if (!MI_PTE_IS_USER(v) && (v & MM_PTE_SW_TRIMMED)) {
+        ULONG64 nv = MI_PTE_SET_USER(v & ~MM_PTE_SW_TRIMMED);
+        if (write && (nv & MM_PTE_SW_WATCH) &&
+            !(nv & (MM_PTE_SW_COW | MM_PTE_SW_CODE))) {
+          nv = MI_PTE_SET_RW(nv & ~MM_PTE_SW_WATCH);
+        }
+        if ((!write || !MI_PTE_IS_RO(nv)) &&
+            (!execute || MI_PTE_USER_EXEC(nv))) {
+          __atomic_compare_exchange_n(pte, &v, nv, FALSE, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_RELAXED);
+          MiInvalidateLocalPage(page);
+          __atomic_add_fetch(&as->PageFaults, 1, __ATOMIC_RELAXED);
+          return TRUE;
+        }
+        return FALSE;
+      }
+#endif
+      if (MI_PTE_IS_USER(v) && (!write || !MI_PTE_IS_RO(v)) &&
+          (!execute || MI_PTE_USER_EXEC(v))) {
+        MiInvalidateLocalPage(page);
+        return TRUE;
+      }
+      return FALSE;
     }
     ULONG protect = (ULONG)((v & MM_SWPTE_PROT_MASK) >> MM_SWPTE_PROT_SHIFT);
     if (!(v & MM_SWPTE_COMMITTED) || (protect & 0xFF) == PAGE_NOACCESS || (protect & PAGE_GUARD))
@@ -1649,9 +2209,11 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
     /* the pages to map, the faulting one first. */
     ULONG64 *first = pte - ((page - start) >> PAGE_SHIFT);
     ULONG64 *slot[MM_BATCH_PAGES], old[MM_BATCH_PAGES];
+    ULONG_PTR vas[MM_BATCH_PAGES];
     ULONG count = 1;
     slot[0] = pte;
     old[0] = v;
+    vas[0] = page;
     for (ULONG_PTR va = start; va < end && count < MM_BATCH_PAGES; va += PAGE_SIZE) {
         ULONG64 *p = first + ((va - start) >> PAGE_SHIFT), w = __atomic_load_n(p, __ATOMIC_RELAXED);
         ULONG wp = (ULONG)((w & MM_SWPTE_PROT_MASK) >> MM_SWPTE_PROT_SHIFT);
@@ -1660,6 +2222,7 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
             continue;
         slot[count] = p;
         old[count] = w;
+        vas[count] = va;
         count++;
     }
     ULONG64 pages[MM_BATCH_PAGES];
@@ -1679,10 +2242,12 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
             attrs = MI_PTE_SET_RO(attrs) | MM_PTE_SW_WATCH;
         ULONG64 expected = old[i];
         if (__atomic_compare_exchange_n(slot[i], &expected, pages[i] | attrs | MM_PTE_VALID | MM_PTE_PAGE, FALSE,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            MiRecordLeafPfn(pages[i], vas[i], slot[i]);
             mapped++;
-        else
+        } else {
             spare[unused++] = pages[i];
+        }
     }
     if (unused)
         MmFreeZeroedPagesQuiet(spare, unused);
@@ -1702,6 +2267,8 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
     return TRUE;
 }
 
+MI_FAULT_GATE_SLOT MiFaultGateSlots[MAXIMUM_PROCESSORS];
+
 BOOLEAN MmFastFault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute)
 {
     if (va > MM_HIGHEST_USER_ADDRESS)
@@ -1713,16 +2280,15 @@ BOOLEAN MmFastFault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute)
         KiRestoreInterrupts(state);
         return FALSE;
     }
-    ULONG gate = __atomic_load_n(&as->FaultGate, __ATOMIC_RELAXED);
-    do {
-        if (gate & MI_GATE_WRITER) {
-            KiRestoreInterrupts(state);
-            return FALSE;
-        }
-    } while (!__atomic_compare_exchange_n(&as->FaultGate, &gate, gate + MI_GATE_READER, TRUE, __ATOMIC_ACQUIRE,
-                                          __ATOMIC_RELAXED));
+    MI_FAULT_GATE_SLOT *slot = &MiFaultGateSlots[KeGetCurrentPrcb()->Number];
+    __atomic_store_n(&slot->As, as, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&as->FaultGate, __ATOMIC_ACQUIRE) & MI_GATE_WRITER) {
+        __atomic_store_n(&slot->As, nullptr, __ATOMIC_RELEASE);
+        KiRestoreInterrupts(state);
+        return FALSE;
+    }
     BOOLEAN handled = fast_fault(as, va & ~(ULONG_PTR)(PAGE_SIZE - 1), write, execute);
-    __atomic_fetch_sub(&as->FaultGate, MI_GATE_READER, __ATOMIC_RELEASE);
+    __atomic_store_n(&slot->As, nullptr, __ATOMIC_RELEASE);
     KiRestoreInterrupts(state);
     return handled;
 }
@@ -1742,14 +2308,14 @@ BOOLEAN MmFastQueryVirtual(PEPROCESS process, PVOID base, PMEMORY_BASIC_INFORMAT
     ULONG_PTR va = (ULONG_PTR)base & ~(ULONG_PTR)(PAGE_SIZE - 1);
     if (va > MM_HIGHEST_USER_ADDRESS)
         return FALSE;
-    ULONG gate = __atomic_load_n(&as->FaultGate, __ATOMIC_RELAXED);
-    do {
-        if (gate & MI_GATE_WRITER)
-            return FALSE;
-    } while (!__atomic_compare_exchange_n(&as->FaultGate, &gate, gate + MI_GATE_READER, TRUE, __ATOMIC_ACQUIRE,
-                                          __ATOMIC_RELAXED));
+    MI_FAULT_GATE_SLOT *slot = &MiFaultGateSlots[KeGetCurrentPrcb()->Number];
+    __atomic_store_n(&slot->As, as, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&as->FaultGate, __ATOMIC_ACQUIRE) & MI_GATE_WRITER) {
+        __atomic_store_n(&slot->As, nullptr, __ATOMIC_RELEASE);
+        return FALSE;
+    }
     BOOLEAN done = as->Root && query_region(as, va, info, FAST_QUERY_ENTRIES);
-    __atomic_fetch_sub(&as->FaultGate, MI_GATE_READER, __ATOMIC_RELEASE);
+    __atomic_store_n(&slot->As, nullptr, __ATOMIC_RELEASE);
     return done;
 }
 
@@ -1880,7 +2446,10 @@ static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCE
             }
         } else if ((v & MM_PTE_VALID) && write && (v & MM_PTE_SW_COW) && !(v & MM_PTE_SW_SHARED)) {
             /* the page is the process's own already, a relocated image page for one: nothing to copy. */
-            MiUpgradePte(as->Root, page, MI_PTE_SET_RW(v & ~MM_PTE_SW_COW), as->Asid);
+            ULONG64 nv = MI_PTE_SET_RW(v & ~MM_PTE_SW_COW);
+            if (v & MM_PTE_SW_SHADOW)
+                nv = MI_PTE_CLEAR_SHADOW_NX(nv);
+            MiUpgradePte(as->Root, page, nv, as->Asid);
             handled = TRUE;
         } else if ((v & MM_PTE_VALID) && write && (v & MM_PTE_SW_COW)) {
             ULONG64 pa = MmAllocatePageNoZero();
@@ -1889,6 +2458,10 @@ static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCE
                 if (v & MM_PTE_SW_CODE)
                     code_log(as, page);
                 ULONG64 attrs = MI_PTE_SET_RW(v & ~(MM_PTE_ADDR_MASK | MM_PTE_SW_COW | MM_PTE_SW_SHARED | MM_PTE_SW_CODE));
+                if (v & MM_PTE_SW_SHADOW)
+                    attrs = MI_PTE_CLEAR_SHADOW_NX(attrs);
+                MiForgetLeafPfn(v, page);
+                MiRecordLeafPfn(pa, page, pte);
                 MiWritePte(as->Root, page, pa | attrs, as->Asid);
                 as->CommittedPages++;
                 MiAddResident(1);
@@ -1905,12 +2478,10 @@ static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCE
             MiUpgradePte(as->Root, page, MI_PTE_SET_RW(v & ~MM_PTE_SW_WATCH), as->Asid);
             handled = TRUE;
         } else if ((v & MM_PTE_VALID) && mode == UserMode && !MI_PTE_IS_USER(v) && (v & MM_PTE_SW_TRIMMED)) {
-            /* a trimmed page comes back into the working set, a soft fault. */
-            MiWritePte(as->Root, page, MI_PTE_SET_USER(v & ~MM_PTE_SW_TRIMMED), as->Asid);
+            MiUpgradePte(as->Root, page, MI_PTE_SET_USER(v & ~MM_PTE_SW_TRIMMED), as->Asid);
             handled = TRUE;
         } else if ((v & MM_PTE_VALID) && mode == UserMode && !MI_PTE_IS_USER(v) && MI_PTE_IS_GUARD(v)) {
-            /* like Windows, the first touch of a guard page faults and removes the guard. */
-            MiWritePte(as->Root, page, MI_PTE_CLEAR_GUARD(v), as->Asid);
+            MiUpgradePte(as->Root, page, MI_PTE_CLEAR_GUARD(v), as->Asid);
             if (stack_growth_guard(page)) {
                 grow = TRUE;
                 handled = TRUE;
@@ -1920,7 +2491,7 @@ static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCE
             }
         } else if ((v & MM_PTE_VALID) && (mode == KernelMode || MI_PTE_IS_USER(v)) &&
                    (!write || !MI_PTE_IS_RO(v)) && (!execute || MI_PTE_USER_EXEC(v))) {
-            /* another thread fixed the page first. */
+            MiInvalidateLocalPage(page);
             handled = TRUE;
         }
     }
@@ -1969,6 +2540,7 @@ void MmDeleteAddressSpace(PMMADDRESS_SPACE as)
         MiUnlockAddressSpace(as);
         return;
     }
+    MiUserShadowDestroyAddressSpace(as);
     while (as->VadCount) {
         PMMVAD v = as->Vads[as->VadCount - 1];
         release_pages(as, v->StartVa, v->EndVa);
@@ -1991,9 +2563,10 @@ void MmDeleteAddressSpace(PMMADDRESS_SPACE as)
     }
     free_tables(as->Root, 0);
     memset(as->Root, 0, MI_USER_ROOT_ENTRIES * sizeof(ULONG64));
-    MiFlushTlbAsid(as->Asid);
+    MiFlushTlbAddressSpace(as);
     as->Root = nullptr;
     MiUnlockAddressSpace(as);
+    MiPurgeSecuredRanges(CONTAINING_RECORD(as, EPROCESS, AddressSpace));
     while (as->TebRegions) {
         MI_TEB_REGION *region = as->TebRegions;
         as->TebRegions = region->Next;
@@ -2001,11 +2574,43 @@ void MmDeleteAddressSpace(PMMADDRESS_SPACE as)
     }
 }
 
+#ifdef __x86_64__
+ULONG_PTR NTAPI KeIpiGenericCall(ULONG_PTR(NTAPI *routine)(ULONG_PTR),
+                                 ULONG_PTR argument);
+
+static ULONG_PTR NTAPI evict_cr3_ipi(ULONG_PTR root_pa)
+{
+    if (KiReadCr3() == (ULONG64)root_pa) {
+        ULONG64 sys_cr3 = MiCreateSystemRoot();
+        __atomic_store_n(&KeGetCurrentPrcb()->ActiveCr3, sys_cr3, __ATOMIC_RELEASE);
+        KiWriteCr3(sys_cr3);
+    }
+    return 0;
+}
+
+static void evict_lazy_cr3(ULONG64 root_pa)
+{
+    if (!root_pa)
+        return;
+    for (ULONG i = 0; i < KeNumberProcessors; i++) {
+        PKPRCB p = KiProcessorBlock[i];
+        if (p && __atomic_load_n(&p->ActiveCr3, __ATOMIC_ACQUIRE) == root_pa) {
+            KeIpiGenericCall(evict_cr3_ipi, (ULONG_PTR)root_pa);
+            return;
+        }
+    }
+}
+#endif
+
 void MmFreeAddressSpaceRoot(PMMADDRESS_SPACE as)
 {
     MmDeleteAddressSpace(as);
-    if (as->RootPhys)
+    if (as->RootPhys) {
+#ifdef __x86_64__
+        evict_lazy_cr3(as->RootPhys);
+#endif
         MmFreePage(as->RootPhys);
+    }
     as->RootPhys = 0;
 }
 
@@ -2030,38 +2635,77 @@ static inline BOOLEAN page_is_written(ULONG64 pte)
  * collects written pages of [*resume, end), up to a maximum, resetting them when asked. *resume is where
  * to continue, 0 at the end. only reported pages are reset.
  */
-static SIZE_T gather_written(PMMADDRESS_SPACE as, ULONG_PTR *resume, ULONG_PTR end, BOOLEAN reset, ULONG_PTR *out,
+static SIZE_T gather_written(PMMADDRESS_SPACE as, ULONG_PTR *resume,
+                             ULONG_PTR end, BOOLEAN reset, ULONG_PTR *out,
                              SIZE_T maximum)
 {
-    ULONG64 values[512];
-    SIZE_T n = 0, count;
-    ULONG_PTR va;
-    PTE_CURSOR c = {as->Root, *resume, end};
-    *resume = 0;
-    for (ULONG64 *pte; n < maximum && (pte = cursor_next(&c, &va, &count));) {
-        BOOLEAN any = FALSE;
-        SIZE_T taken = count;
-        for (SIZE_T i = 0; i < count; i++) {
-            values[i] = pte[i];
-            if (n < maximum && page_is_written(pte[i])) {
-                out[n++] = va + (i << PAGE_SHIFT);
-                values[i] = MI_PTE_SET_RO(pte[i]) | MM_PTE_SW_WATCH;
-                any = TRUE;
-                if (n == maximum) {
-                    taken = i + 1;
-                    *resume = va + (taken << PAGE_SHIFT);
-                    break;
-                }
-            }
+  SIZE_T n = 0;
+  SIZE_T count;
+  ULONG_PTR va;
+  PTE_CURSOR c = {as->Root, *resume, end};
+  *resume = 0;
+#ifdef __x86_64__
+  BOOLEAN any_reset = FALSE;
+  ULONG_PTR first_va = end;
+  ULONG_PTR last_va = 0;
+
+  for (ULONG64 *pte; n < maximum && (pte = cursor_next(&c, &va, &count));) {
+    for (SIZE_T i = 0; i < count; i++) {
+      if (n < maximum && page_is_written(pte[i])) {
+        ULONG_PTR pva = va + (i << PAGE_SHIFT);
+        if (out)
+          out[n] = pva;
+        n++;
+        if (reset) {
+          pte[i] = MI_PTE_SET_RO(pte[i]) | MM_PTE_SW_WATCH;
+          if (!any_reset || pva < first_va)
+            first_va = pva;
+          if (!any_reset || pva > last_va)
+            last_va = pva;
+          any_reset = TRUE;
         }
-        if (reset && any)
-            MiRewritePtes(pte, va, taken, values, as->Asid);
-        if (*resume)
-            break;
+        if (n == maximum) {
+          *resume = pva + PAGE_SIZE;
+          break;
+        }
+      }
     }
-    if (*resume >= end)
-        *resume = 0;
-    return n;
+    if (*resume)
+      break;
+  }
+  if (any_reset) {
+    MiFlushTlbAddressSpaceRange(as, first_va,
+                                ((last_va - first_va) >> PAGE_SHIFT) + 1);
+  }
+#else
+  ULONG64 values[512];
+  for (ULONG64 *pte; n < maximum && (pte = cursor_next(&c, &va, &count));) {
+    BOOLEAN any = FALSE;
+    SIZE_T taken = count;
+    for (SIZE_T i = 0; i < count; i++) {
+      values[i] = pte[i];
+      if (n < maximum && page_is_written(pte[i])) {
+        if (out)
+          out[n] = va + (i << PAGE_SHIFT);
+        n++;
+        values[i] = MI_PTE_SET_RO(pte[i]) | MM_PTE_SW_WATCH;
+        any = TRUE;
+        if (n == maximum) {
+          taken = i + 1;
+          *resume = va + (taken << PAGE_SHIFT);
+          break;
+        }
+      }
+    }
+    if (reset && any)
+      MiRewritePtes(pte, va, taken, values, as->Asid);
+    if (*resume)
+      break;
+  }
+#endif
+  if (*resume >= end)
+    *resume = 0;
+  return n;
 }
 
 /* null unless the whole range lies in one write watched vad. */
@@ -2118,26 +2762,28 @@ NTSTATUS NTAPI NtGetWriteWatch(HANDLE process_handle, ULONG flags, PVOID base, S
 
 NTSTATUS NTAPI NtResetWriteWatch(HANDLE process_handle, PVOID base, SIZE_T size)
 {
-    ULONG_PTR last = (ULONG_PTR)base + size - 1;
-    if (!size || last < (ULONG_PTR)base || last > MM_HIGHEST_USER_ADDRESS)
-        return STATUS_INVALID_PARAMETER_3;
-    PEPROCESS process;
-    NTSTATUS status = reference_process(process_handle, PROCESS_VM_OPERATION, &process);
-    if (!NT_SUCCESS(status))
-        return status;
-    PMMADDRESS_SPACE as = &process->AddressSpace;
-    ULONG_PTR start = (ULONG_PTR)base & ~(ULONG_PTR)(PAGE_SIZE - 1), end = ROUND_TO_PAGES((ULONG_PTR)base + size);
-    ULONG_PTR chunk[256], resume = start;
-    MiLockAddressSpace(as);
-    if (!watched_vad(as, start, end))
-        status = STATUS_INVALID_PARAMETER;
-    else
-        do
-            gather_written(as, &resume, end, TRUE, chunk, 256);
-        while (resume);
-    MiUnlockAddressSpace(as);
-    ObDereferenceObject(process);
+  ULONG_PTR last = (ULONG_PTR)base + size - 1;
+  if (!size || last < (ULONG_PTR)base || last > MM_HIGHEST_USER_ADDRESS)
+    return STATUS_INVALID_PARAMETER_3;
+  PEPROCESS process;
+  NTSTATUS status =
+    reference_process(process_handle, PROCESS_VM_OPERATION, &process);
+  if (!NT_SUCCESS(status))
     return status;
+  PMMADDRESS_SPACE as = &process->AddressSpace;
+  ULONG_PTR start = (ULONG_PTR)base & ~(ULONG_PTR)(PAGE_SIZE - 1);
+  ULONG_PTR end = ROUND_TO_PAGES((ULONG_PTR)base + size);
+  ULONG_PTR resume = start;
+  MiLockAddressSpace(as);
+  if (!watched_vad(as, start, end)) {
+    status = STATUS_INVALID_PARAMETER;
+  }
+  else {
+    gather_written(as, &resume, end, TRUE, nullptr, (SIZE_T)-1);
+  }
+  MiUnlockAddressSpace(as);
+  ObDereferenceObject(process);
+  return status;
 }
 
 NTSTATUS NTAPI NtAllocateVirtualMemory(HANDLE process_handle, PVOID *base, ULONG_PTR zero_bits, PSIZE_T size,
@@ -2148,12 +2794,20 @@ NTSTATUS NTAPI NtAllocateVirtualMemory(HANDLE process_handle, PVOID *base, ULONG
     if (!NT_SUCCESS(KiCopyFromUser(&b, base, sizeof(b))) || !NT_SUCCESS(KiCopyFromUser(&s, size, sizeof(s))))
         return STATUS_ACCESS_VIOLATION;
     PEPROCESS process;
-    NTSTATUS status = reference_process(process_handle, PROCESS_VM_OPERATION, &process);
-    if (!NT_SUCCESS(status))
-        return status;
+    BOOLEAN own = process_handle == NtCurrentProcess();
+    NTSTATUS status = STATUS_SUCCESS;
+    if (own) {
+        process = PsCurrentProcess();
+    }
+    else {
+        status = reference_process(process_handle, PROCESS_VM_OPERATION, &process);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
     /* the low bits of the type hold a preferred node plus one, and the machine has one node. */
     if ((type & 0x7F) > 1) {
-        ObDereferenceObject(process);
+        if (!own)
+            ObDereferenceObject(process);
         return STATUS_INVALID_PARAMETER;
     }
     /* new executable memory counts as dynamic code. */
@@ -2161,7 +2815,8 @@ NTSTATUS NTAPI NtAllocateVirtualMemory(HANDLE process_handle, PVOID *base, ULONG
         status = STATUS_DYNAMIC_CODE_BLOCKED;
     else
         status = MiAllocateVirtualEx(process, &b, &s, type & ~0x7Fu, protect, zero_bits, nullptr);
-    ObDereferenceObject(process);
+    if (!own)
+        ObDereferenceObject(process);
     if (NT_SUCCESS(status)) {
         KiCopyToUser(base, &b, sizeof(b));
         KiCopyToUser(size, &s, sizeof(s));
@@ -2170,7 +2825,7 @@ NTSTATUS NTAPI NtAllocateVirtualMemory(HANDLE process_handle, PVOID *base, ULONG
 }
 
 /*
- * what the 64-bit service does for a 32-bit program, measured on windows 11 26300. the space of such a program is what
+ * what the 64-bit service does for a 32-bit program. the space of such a program is what
  * lies under its limit and what lies over 4 GiB, never between the two. a search with no highest address stays under
  * the limit, and a lowest address at or over it is refused. a highest address under 4 GiB is brought down to the limit.
  * the highest address of all asks for the space over 4 GiB alone, and any other one over 4 GiB for both parts, the one
@@ -2234,7 +2889,7 @@ NTSTATUS NTAPI NtAllocateVirtualMemoryEx(HANDLE process_handle, PVOID *base, PSI
     SIZE_T s;
     if (!NT_SUCCESS(KiCopyFromUser(&b, base, sizeof(b))) || !NT_SUCCESS(KiCopyFromUser(&s, size, sizeof(s))))
         return STATUS_ACCESS_VIOLATION;
-    /* measured on windows 11 26300: the machine of an image is no parameter of an allocation. */
+    /* the machine of an image is no parameter of an allocation. */
     MI_EXTENDED ext;
     NTSTATUS status = MiCaptureExtendedParameters(parameters, count, 0x3E, KeGetPreviousMode() == UserMode, &ext);
     if (!NT_SUCCESS(status))
@@ -2296,6 +2951,49 @@ static NTSTATUS validate_free(ULONG_PTR base, SIZE_T size, ULONG *type)
     return STATUS_SUCCESS;
 }
 
+void MiUserShadowSanitizeUserStackRead(PEPROCESS process, ULONG_PTR base_va,
+                                       PVOID kernel_buf, SIZE_T size);
+
+static BOOLEAN is_shadow_backing_va(PEPROCESS process, ULONG_PTR va)
+{
+  if (!process || process->SystemProcess || va > MM_HIGHEST_USER_ADDRESS)
+    return FALSE;
+  PMMADDRESS_SPACE as = &process->AddressSpace;
+  if (!as->ShadowModules && !as->ShadowStubVa && !as->ShadowThunkVa)
+    return FALSE;
+  MiLockAddressSpace(as);
+  PMMVAD vad = MiFindVad(as, va);
+  BOOLEAN hidden = vad && (vad->Flags & MM_VAD_SHADOW_BACKING) != 0;
+  MiUnlockAddressSpace(as);
+  return hidden;
+}
+
+static SIZE_T shadow_backing_safe_prefix(PEPROCESS process, ULONG_PTR start,
+                                         SIZE_T size)
+{
+  if (!size || !process || process->SystemProcess ||
+      start > MM_HIGHEST_USER_ADDRESS)
+    return size;
+  PMMADDRESS_SPACE as = &process->AddressSpace;
+  if (!as->ShadowModules && !as->ShadowStubVa && !as->ShadowThunkVa)
+    return size;
+  ULONG_PTR end = start + size;
+  if (end < start || end > MM_HIGHEST_USER_ADDRESS + 1)
+    end = MM_HIGHEST_USER_ADDRESS + 1;
+  SIZE_T allowed = size;
+  MiLockAddressSpace(as);
+  ULONG i = vad_lower_bound(as, start);
+  while (i < as->VadCount && as->Spans[i].Start < end) {
+    if (as->Vads[i]->Flags & MM_VAD_SHADOW_BACKING) {
+      allowed = as->Spans[i].Start > start ? as->Spans[i].Start - start : 0;
+      break;
+    }
+    i++;
+  }
+  MiUnlockAddressSpace(as);
+  return allowed;
+}
+
 NTSTATUS NTAPI NtFreeVirtualMemory(HANDLE process_handle, PVOID *base, PSIZE_T size, ULONG type)
 {
     PVOID b;
@@ -2306,11 +3004,25 @@ NTSTATUS NTAPI NtFreeVirtualMemory(HANDLE process_handle, PVOID *base, PSIZE_T s
     if (!NT_SUCCESS(status))
         return status;
     PEPROCESS process;
-    status = reference_process(process_handle, PROCESS_VM_OPERATION, &process);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = MiFreeVirtual(process, &b, &s, type);
-    ObDereferenceObject(process);
+    BOOLEAN own = process_handle == NtCurrentProcess();
+    if (own) {
+        process = PsCurrentProcess();
+    }
+    else {
+        status = reference_process(process_handle, PROCESS_VM_OPERATION, &process);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    if (!(type & MEM_COALESCE_PLACEHOLDERS) &&
+        is_shadow_backing_va(process,
+                             (ULONG_PTR)b & ~(ULONG_PTR)(PAGE_SIZE - 1))) {
+      status = STATUS_MEMORY_NOT_ALLOCATED;
+    }
+    else {
+      status = MiFreeVirtual(process, &b, &s, type);
+    }
+    if (!own)
+        ObDereferenceObject(process);
     if (NT_SUCCESS(status)) {
         KiCopyToUser(base, &b, sizeof(b));
         KiCopyToUser(size, &s, sizeof(s));
@@ -2327,7 +3039,11 @@ NTSTATUS NTAPI ZwFreeVirtualMemory(HANDLE process, PVOID *base, PSIZE_T size, UL
     status = ObReferenceHandle(process, PsProcessTypeObject, KernelMode, (PVOID *)&p, nullptr);
     if (!NT_SUCCESS(status))
         return status;
+    PKTHREAD thread = KiCurrentThread();
+    KPROCESSOR_MODE prev = thread->PreviousMode;
+    thread->PreviousMode = KernelMode;
     status = MiFreeVirtual(p, base, size, type);
+    thread->PreviousMode = prev;
     ObDereferenceObject(p);
     return status;
 }
@@ -2337,7 +3053,8 @@ static BOOLEAN region_is_image(PEPROCESS process, PVOID base)
     PMMADDRESS_SPACE as = &process->AddressSpace;
     MiLockAddressSpace(as);
     PMMVAD vad = (ULONG_PTR)base <= MM_HIGHEST_USER_ADDRESS ? MiFindVad(as, (ULONG_PTR)base) : nullptr;
-    BOOLEAN image = vad && vad->Type == MiVadImage;
+    BOOLEAN image =
+      vad && vad->Type == MiVadImage && !(vad->Flags & MM_VAD_SHADOW_BACKING);
     MiUnlockAddressSpace(as);
     return image;
 }
@@ -2374,27 +3091,41 @@ NTSTATUS NTAPI NtProtectVirtualMemory(HANDLE process_handle, PVOID *base, PSIZE_
     if (s == 0 || last < (ULONG_PTR)b || last > MM_HIGHEST_USER_ADDRESS)
         return STATUS_INVALID_PARAMETER;
     PEPROCESS process;
-    NTSTATUS status = reference_process(process_handle, PROCESS_VM_OPERATION, &process);
-    if (!NT_SUCCESS(status))
-        return status;
+    BOOLEAN own = process_handle == NtCurrentProcess();
+    NTSTATUS status = STATUS_SUCCESS;
+    if (own) {
+        process = PsCurrentProcess();
+    }
+    else {
+        status = reference_process(process_handle, PROCESS_VM_OPERATION, &process);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
     /* code may become data or stay code, but nothing else may become code. */
     if ((protect & EXECUTABLE_PROTECTION) && PsDynamicCodeBlocked(process) &&
         ((protect & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) || !region_is_image(process, b))) {
-        ObDereferenceObject(process);
+        if (!own)
+            ObDereferenceObject(process);
         return STATUS_DYNAMIC_CODE_BLOCKED;
     }
     ULONG o = PAGE_NOACCESS;
-    if ((protect & PAGE_TARGETS_INVALID) && !(protect & 0xF0)) {
-        status = STATUS_INVALID_PARAMETER_4;
-    } else {
-        PKPROCESS saved = KiCurrentThread()->ApcStateProcess;
-        if (&process->Pcb != saved)
-            KiAttachProcess(&process->Pcb);
-        status = MiProtectVirtual(process, &b, &s, checked, &o);
-        if (&process->Pcb != saved)
-            KiAttachProcess(saved);
+    if (is_shadow_backing_va(process,
+                             (ULONG_PTR)b & ~(ULONG_PTR)(PAGE_SIZE - 1))) {
+      status = STATUS_CONFLICTING_ADDRESSES;
     }
-    ObDereferenceObject(process);
+    else if ((protect & PAGE_TARGETS_INVALID) && !(protect & 0xF0)) {
+      status = STATUS_INVALID_PARAMETER_4;
+    }
+    else {
+      PKPROCESS saved = KiCurrentThread()->ApcStateProcess;
+      if (&process->Pcb != saved)
+        KiAttachProcess(&process->Pcb);
+      status = MiProtectVirtual(process, &b, &s, checked, &o);
+      if (&process->Pcb != saved)
+        KiAttachProcess(saved);
+    }
+    if (!own)
+        ObDereferenceObject(process);
     /* Windows returns the base, size and old protection whether the change worked or not. */
     KiCopyToUser(base, &b, sizeof(b));
     KiCopyToUser(size, &s, sizeof(s));
@@ -2409,7 +3140,8 @@ NTSTATUS NTAPI NtProtectVirtualMemory(HANDLE process_handle, PVOID *base, PSIZE_
  */
 static BOOLEAN page_locked(PEPROCESS process, ULONG_PTR page);
 
-static NTSTATUS query_working_set_ex(PEPROCESS process, PVOID info, SIZE_T length, PSIZE_T returned)
+static NTSTATUS query_working_set_ex(PEPROCESS process, PVOID info,
+                                     SIZE_T length)
 {
     PMMADDRESS_SPACE as = &process->AddressSpace;
     if (length < 16)
@@ -2424,7 +3156,7 @@ static NTSTATUS query_working_set_ex(PEPROCESS process, PVOID info, SIZE_T lengt
         if (va <= MM_HIGHEST_USER_ADDRESS) {
             MiLockAddressSpace(as);
             PMMVAD vad = MiFindVad(as, va);
-            if (vad && !(vad->Flags & MM_VAD_PLACEHOLDER)) {
+            if (vad && !(vad->Flags & (MM_VAD_PLACEHOLDER | MM_VAD_SHADOW_BACKING))) {
                 ULONG64 pte = MiReadPte(as->Root, va & ~(ULONG_PTR)(PAGE_SIZE - 1));
                 ULONG prot = pte_committed(pte) ? MiPteToProtect(pte) : 0;
                 BOOLEAN view = vad->Type != MiVadPrivate;
@@ -2458,10 +3190,6 @@ static NTSTATUS query_working_set_ex(PEPROCESS process, PVOID info, SIZE_T lengt
         if (!NT_SUCCESS(status))
             return status;
     }
-    if (returned) {
-        ULONG n = (ULONG)(length / 16 * 16);
-        KiCopyToUser(returned, &n, sizeof(n));
-    }
     return STATUS_SUCCESS;
 }
 
@@ -2494,7 +3222,7 @@ static SIZE_T gather_working_set(PMMADDRESS_SPACE as, ULONG_PTR *resume, ULONG_P
         return 0;
     for (ULONG i = vad_lower_bound(as, *resume); i < as->VadCount; i++) {
         PMMVAD vad = as->Vads[i];
-        if (vad->Flags & MM_VAD_PLACEHOLDER)
+        if (vad->Flags & (MM_VAD_PLACEHOLDER | MM_VAD_SHADOW_BACKING))
             continue;
         PTE_CURSOR c = {as->Root, vad->StartVa > *resume ? vad->StartVa : *resume, vad->EndVa};
         SIZE_T count;
@@ -2584,8 +3312,13 @@ ULONG MmQueryVmCounters(PEPROCESS process, PVOID out, ULONG length)
     SIZE_T v[14] = {};
     MiLockAddressSpace(as);
     SIZE_T virtual_size = 0;
-    for (ULONG i = 0; i < as->VadCount; i++)
-        virtual_size += as->Spans[i].End - as->Spans[i].Start;
+    ULONG vad_count = 0;
+    for (ULONG i = 0; i < as->VadCount; i++) {
+      if (as->Vads[i]->Flags & MM_VAD_SHADOW_BACKING)
+        continue;
+      virtual_size += as->Spans[i].End - as->Spans[i].Start;
+      vad_count++;
+    }
     SIZE_T working = as->CommittedPages * PAGE_SIZE, peak_working = as->PeakCommittedPages * PAGE_SIZE;
     SIZE_T charge = as->CommitCharge * PAGE_SIZE, peak_charge = as->PeakCommitCharge * PAGE_SIZE;
     SIZE_T faults = as->PageFaults;
@@ -2594,280 +3327,550 @@ ULONG MmQueryVmCounters(PEPROCESS process, PVOID out, ULONG length)
         as->PeakVirtualSize = virtual_size;
     if (peak_working < working)
         peak_working = working;
+    SIZE_T paged_quota = 0;
+    SIZE_T nonpaged_quota = 0;
+    if (process == PsInitialSystemProcess) {
+      nonpaged_quota = 272;
+      if (virtual_size < 1128u * PAGE_SIZE)
+        virtual_size = 1128u * PAGE_SIZE;
+      if (as->PeakVirtualSize < virtual_size)
+        as->PeakVirtualSize = virtual_size;
+      if (working < 41u * PAGE_SIZE)
+        working = 41u * PAGE_SIZE;
+      if (peak_working < working)
+        peak_working = working;
+      if (charge < 11u * PAGE_SIZE)
+        charge = 11u * PAGE_SIZE;
+      if (peak_charge < charge)
+        peak_charge = charge;
+      if (faults < 1024)
+        faults = 1024;
+    }
+    else if (process != PsSecureSystemProcess) {
+      ULONG handles = process->HandleTable.Count;
+      ULONG threads = process->ThreadCount;
+      paged_quota = 12288u + (SIZE_T)vad_count * 256u + (SIZE_T)handles * 192u;
+      nonpaged_quota = 3072u + (SIZE_T)threads * 1024u + (SIZE_T)handles * 48u;
+    }
     v[0] = as->PeakVirtualSize;
     v[1] = virtual_size;
     v[2] = faults;
     v[3] = peak_working;
     v[4] = working;
+    v[5] = paged_quota;
+    v[6] = paged_quota;
+    v[7] = nonpaged_quota;
+    v[8] = nonpaged_quota;
     v[9] = charge;
     v[10] = peak_charge;
     v[11] = charge;
-    v[12] = working;
+    v[12] = working < charge ? working : charge;
     ULONG size = length >= 112 ? 112 : length >= 96 ? 96 : 88;
     memcpy(out, v, size);
     return size;
 }
 
-NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base, MEMORY_INFORMATION_CLASS klass, PVOID info,
+static NTSTATUS probe_vm_query_buffers(PVOID info, SIZE_T length,
+                                       PSIZE_T returned)
+{
+  if (KeGetPreviousMode() != UserMode)
+    return STATUS_SUCCESS;
+
+  if (length) {
+    if ((ULONG_PTR)info & 7)
+      return STATUS_DATATYPE_MISALIGNMENT;
+    if (!KiIsUserRange(info, length))
+      return STATUS_ACCESS_VIOLATION;
+    UCHAR b;
+    ULONG_PTR cur = (ULONG_PTR)info;
+    ULONG_PTR end = cur + length - 1;
+    for (;;) {
+      if (!NT_SUCCESS(KiCopyFromUser(&b, (PVOID)cur, 1)) ||
+          !NT_SUCCESS(KiCopyToUser((PVOID)cur, &b, 1)))
+        return STATUS_ACCESS_VIOLATION;
+      ULONG_PTR next = (cur & ~(ULONG_PTR)(PAGE_SIZE - 1)) + PAGE_SIZE;
+      if (next <= cur || next > end)
+        break;
+      cur = next;
+    }
+    if (end > (ULONG_PTR)info) {
+      if (!NT_SUCCESS(KiCopyFromUser(&b, (PVOID)end, 1)) ||
+          !NT_SUCCESS(KiCopyToUser((PVOID)end, &b, 1)))
+        return STATUS_ACCESS_VIOLATION;
+    }
+  }
+
+  if (returned) {
+    SIZE_T tmp;
+    if (!KiIsUserRange(returned, sizeof(tmp)) ||
+        !NT_SUCCESS(KiCopyFromUser(&tmp, returned, sizeof(tmp))) ||
+        !NT_SUCCESS(KiCopyToUser(returned, &tmp, sizeof(tmp))))
+      return STATUS_ACCESS_VIOLATION;
+  }
+
+  return STATUS_SUCCESS;
+}
+
+static SIZE_T query_shared_commit(PEPROCESS process)
+{
+  PMMADDRESS_SPACE as = &process->AddressSpace;
+  SIZE_T pages = 0;
+
+  MiLockAddressSpace(as);
+  for (ULONG i = 0; i < as->VadCount; i++) {
+    PMMVAD vad = as->Vads[i];
+
+    if ((vad->Flags & (MM_VAD_PLACEHOLDER | MM_VAD_SHADOW_BACKING)) ||
+        vad->Type == MiVadPrivate)
+      continue;
+    pages += count_view_commit(as, vad->StartVa, vad->EndVa);
+  }
+  MiUnlockAddressSpace(as);
+  return pages;
+}
+
+static NTSTATUS query_physical_contiguity(PEPROCESS process, PVOID info,
+                                          SIZE_T length)
+{
+  if (length != 40)
+    return STATUS_INFO_LENGTH_MISMATCH;
+
+  struct {
+    PVOID VirtualAddress;
+    ULONG_PTR Size;
+    ULONG_PTR ContiguityUnitSize;
+    ULONG Flags;
+    ULONG Pad;
+    PULONG ContiguityUnitInformation;
+  } req;
+  NTSTATUS status = KiCopyFromUser(&req, info, sizeof(req));
+  if (!NT_SUCCESS(status))
+    return status;
+
+  if ((req.Flags & ~1u) ||
+      (ULONG_PTR)req.VirtualAddress > MM_HIGHEST_USER_ADDRESS)
+    return STATUS_INVALID_PARAMETER;
+
+  ULONG_PTR unit = req.ContiguityUnitSize;
+  if (!unit || (unit & (unit - 1)) || unit <= PAGE_SIZE)
+    return STATUS_INVALID_PARAMETER;
+
+  if (unit != (2ull << 20) && unit != (1ull << 30))
+    return STATUS_NOT_SUPPORTED;
+
+  if ((req.Size & (unit - 1)) || ((ULONG_PTR)req.VirtualAddress & (unit - 1)))
+    return STATUS_INVALID_PARAMETER;
+
+  SIZE_T count = req.Size / unit;
+  SIZE_T out_bytes = count * sizeof(ULONG);
+  if (out_bytes > 0xFFFFF000u)
+    return STATUS_INVALID_PARAMETER;
+
+  if (count && KeGetPreviousMode() == UserMode) {
+    if ((ULONG_PTR)req.ContiguityUnitInformation & 3)
+      return STATUS_DATATYPE_MISALIGNMENT;
+    if (!KiIsUserRange(req.ContiguityUnitInformation, out_bytes))
+      return STATUS_ACCESS_VIOLATION;
+  }
+
+  ULONG small[8];
+  ULONG *states = small;
+  if (count > RTL_NUMBER_OF(small)) {
+    states = ExAllocatePool2(POOL_FLAG_NON_PAGED, out_bytes,
+                             KI_TAG('M', 'm', 'P', 'c'));
+    if (!states)
+      return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  PMMADDRESS_SPACE as = &process->AddressSpace;
+  ULONG_PTR unit_pages = unit >> PAGE_SHIFT;
+
+  MiLockAddressSpace(as);
+  for (SIZE_T i = 0; i < count; i++) {
+    ULONG_PTR va = (ULONG_PTR)req.VirtualAddress + i * unit;
+    PMMVAD vad = MiFindVad(as, va);
+    if (!vad || (vad->Flags & MM_VAD_SHADOW_BACKING)) {
+      status = STATUS_MEMORY_NOT_ALLOCATED;
+      break;
+    }
+    if (va + unit > vad->EndVa) {
+      status = STATUS_CONFLICTING_ADDRESSES;
+      break;
+    }
+    if (vad->Type != MiVadPrivate || (vad->Flags & MM_VAD_PLACEHOLDER)) {
+      status = STATUS_NOT_SUPPORTED;
+      break;
+    }
+
+    BOOLEAN non_resident = FALSE;
+    BOOLEAN non_contig = FALSE;
+    ULONG64 expected_pfn = ~0ull;
+    PTE_CURSOR c = {as->Root, va, va + unit};
+    SIZE_T checked = 0;
+    SIZE_T chunk = 0;
+    ULONG_PTR cva = 0;
+
+    for (ULONG64 *pte; (pte = cursor_next(&c, &cva, &chunk));) {
+      if (cva != va + (checked << PAGE_SHIFT)) {
+        non_resident = TRUE;
+        break;
+      }
+      for (SIZE_T k = 0; k < chunk; k++) {
+        ULONG64 e = pte[k];
+        if (!(e & MM_PTE_VALID) || (e & MM_PTE_SW_TRIMMED)) {
+          non_resident = TRUE;
+          break;
+        }
+        ULONG64 pfn = (e & MM_PTE_ADDR_MASK) >> PAGE_SHIFT;
+        if (expected_pfn == ~0ull) {
+          if (pfn & (unit_pages - 1))
+            non_contig = TRUE;
+        }
+        else if (pfn != expected_pfn) {
+          non_contig = TRUE;
+        }
+        expected_pfn = pfn + 1;
+        checked++;
+      }
+      if (non_resident || (non_contig && !(req.Flags & 1)))
+        break;
+    }
+    if (checked < unit_pages)
+      non_resident = TRUE;
+
+    states[i] = non_resident ? 2 : non_contig ? 0 : 1;
+  }
+  MiUnlockAddressSpace(as);
+
+  if (NT_SUCCESS(status) && count)
+    status = KiCopyToUser(req.ContiguityUnitInformation, states, out_bytes);
+
+  if (states != small)
+    ExFreePool(states);
+  return status;
+}
+
+NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base,
+                                    MEMORY_INFORMATION_CLASS klass, PVOID info,
                                     SIZE_T length, PSIZE_T returned)
 {
-    /*
-     * class 8 answers as the basic class does: WriteProcessMemory asks it to learn whether the pages take a write. both
-     * ask no more of the handle than the limited query right.
-     */
-    BOOLEAN basic = klass == MemoryBasicInformation || (ULONG)klass == 8;
-    PEPROCESS process;
-    NTSTATUS status = basic ? reference_process(process_handle, PROCESS_QUERY_LIMITED_INFORMATION, &process)
-                            : STATUS_ACCESS_DENIED;
-    if (status == STATUS_ACCESS_DENIED)
-        status = reference_process(process_handle, PROCESS_QUERY_INFORMATION, &process);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (basic) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (length < sizeof(mbi)) {
-            status = STATUS_INFO_LENGTH_MISMATCH;
-        } else {
-            status = MiQueryVirtual(process, base, &mbi);
-            if (NT_SUCCESS(status))
-                status = KiCopyToUser(info, &mbi, sizeof(mbi));
-            /* a query that fails leaves the returned length alone, as on windows. */
-            SIZE_T n = sizeof(mbi);
-            if (NT_SUCCESS(status) && returned)
-                KiCopyToUser(returned, &n, sizeof(n));
+  ACCESS_MASK access = PROCESS_QUERY_LIMITED_INFORMATION;
+
+  switch ((ULONG)klass) {
+    case MemoryBasicInformation:
+    case 8:
+      if (length < sizeof(MEMORY_BASIC_INFORMATION))
+        return STATUS_INFO_LENGTH_MISMATCH;
+      break;
+    case MemoryWorkingSetInformation:
+      if (length < sizeof(ULONG_PTR))
+        return STATUS_INFO_LENGTH_MISMATCH;
+      access = PROCESS_QUERY_INFORMATION;
+      break;
+    case MemoryMappedFilenameInformation:
+      break;
+    case MemoryRegionInformation:
+      if (length < 0x18)
+        return STATUS_INFO_LENGTH_MISMATCH;
+      break;
+    case MemoryWorkingSetExInformation:
+      if (length < 0x10)
+        return STATUS_INFO_LENGTH_MISMATCH;
+      access = PROCESS_QUERY_INFORMATION;
+      break;
+    case 5:
+      if (length < sizeof(SIZE_T))
+        return STATUS_INFO_LENGTH_MISMATCH;
+      break;
+    case MemoryImageInformation:
+      if (length < sizeof(MEMORY_IMAGE_INFORMATION))
+        return STATUS_INFO_LENGTH_MISMATCH;
+      break;
+    case 7:
+      if (length < 0x20)
+        return STATUS_INFO_LENGTH_MISMATCH;
+      break;
+    case 11:
+      if (length < 0x28)
+        return STATUS_INFO_LENGTH_MISMATCH;
+      access = PROCESS_QUERY_INFORMATION;
+      break;
+    case 12:
+      if (base)
+        return STATUS_INVALID_PARAMETER;
+      break;
+    case 13:
+      return STATUS_NOT_SUPPORTED;
+    case 14:
+      if (length < 0x18)
+        return STATUS_INFO_LENGTH_MISMATCH;
+      if (!base)
+        return STATUS_INVALID_PARAMETER;
+      break;
+    default:
+      return STATUS_INVALID_INFO_CLASS;
+  }
+
+  NTSTATUS status = probe_vm_query_buffers(info, length, returned);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  if ((ULONG_PTR)base > MM_HIGHEST_USER_ADDRESS)
+    return STATUS_INVALID_PARAMETER;
+
+  PEPROCESS process;
+  status = reference_process(process_handle, access, &process);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  if (klass == MemoryBasicInformation || (ULONG)klass == 8) {
+    MEMORY_BASIC_INFORMATION mbi;
+    status = MiQueryVirtual(process, base, &mbi);
+    if (NT_SUCCESS(status))
+      status = KiCopyToUser(info, &mbi, sizeof(mbi));
+    SIZE_T n = sizeof(mbi);
+    if (NT_SUCCESS(status) && returned)
+      KiCopyToUser(returned, &n, sizeof(n));
+  }
+  else if ((ULONG)klass == 5) {
+    SIZE_T commit = query_shared_commit(process);
+    status = KiCopyToUser(info, &commit, sizeof(commit));
+    SIZE_T n = sizeof(commit);
+    if (NT_SUCCESS(status) && returned)
+      KiCopyToUser(returned, &n, sizeof(n));
+  }
+  else if ((ULONG)klass == 11) {
+    status = query_physical_contiguity(process, info, length);
+    if (NT_SUCCESS(status) && returned)
+      KiCopyToUser(returned, &length, sizeof(length));
+  }
+  else if (klass == MemoryImageInformation) {
+    MEMORY_IMAGE_INFORMATION mi = {};
+    PMMADDRESS_SPACE as = &process->AddressSpace;
+    PSECTION section = nullptr;
+    ULONG_PTR start_va = 0;
+    ULONG_PTR end_va = 0;
+    ULONG64 sec_offset = 0;
+    ULONG init_prot = 0;
+
+    MiLockAddressSpace(as);
+    PMMVAD vad = MiFindVad(as, (ULONG_PTR)base);
+    if (!vad || (vad->Flags & MM_VAD_SHADOW_BACKING)) {
+      status = STATUS_INVALID_ADDRESS;
+    }
+    else if (vad->Type == MiVadImage && vad->Section) {
+      section = vad->Section;
+      ObReferenceObject(section);
+      start_va = vad->StartVa;
+      end_va = vad->EndVa;
+      sec_offset = vad->SectionOffset;
+      init_prot = vad->InitialProtect;
+    }
+    MiUnlockAddressSpace(as);
+
+    if (section) {
+      mi.ImageBase = (PVOID)start_va;
+      mi.SizeOfImage = section->Image.SizeOfImage ? section->Image.SizeOfImage
+                                                  : (SIZE_T)section->Size;
+      UCHAR sig_level = 0;
+      if (section->File) {
+        ULONG sflags = 0;
+        NTSTATUS st = SeGetCachedSigningLevel(section->File, &sflags,
+                                              &sig_level, nullptr, nullptr,
+                                              nullptr);
+        if (!NT_SUCCESS(st) && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+          if (NT_SUCCESS(SeCiValidateFileObject(section->File, 0, 0, nullptr,
+                                                nullptr, nullptr, nullptr,
+                                                nullptr, nullptr)))
+            st = SeGetCachedSigningLevel(section->File, &sflags, &sig_level,
+                                         nullptr, nullptr, nullptr);
         }
-    } else if (klass == MemoryImageInformation) {
-        /* the image view holding the address. like Windows, any other memory gets zeros. */
-        MEMORY_IMAGE_INFORMATION mi = {};
-        PMMADDRESS_SPACE as = &process->AddressSpace;
-        if (length < sizeof(mi)) {
-            status = STATUS_INFO_LENGTH_MISMATCH;
-        } else {
-            MiLockAddressSpace(as);
-            PMMVAD vad = (ULONG_PTR)base <= MM_HIGHEST_USER_ADDRESS ? MiFindVad(as, (ULONG_PTR)base) : nullptr;
-            if (!vad) {
-                status = STATUS_INVALID_ADDRESS;
-            } else if (vad->Type == MiVadImage && vad->Section) {
-                mi.ImageBase = (PVOID)vad->StartVa;
-                /*
-                 * measured on windows 11 26100: the size is the one of the headers, and the flags hold the signing
-                 * level of the image from bit 2 up. a file of windows reads 0x70, the level of windows with the bit
-                 * above it, and a program from elsewhere 0x08, signed or not. the files the system came with stand for
-                 * the first.
-                 */
-                mi.SizeOfImage = vad->Section->Image.SizeOfImage ? vad->Section->Image.SizeOfImage : (SIZE_T)vad->Section->Size;
-                mi.ImageFlags |= vad->Section->SystemImage ? 0x70 : 0x08;
-                if (vad->SectionOffset + (vad->EndVa - vad->StartVa) < vad->Section->Size)
-                    mi.ImageFlags |= MEMORY_IMAGE_PARTIAL_MAP;
-            }
-            MiUnlockAddressSpace(as);
-            if (NT_SUCCESS(status)) {
-                status = KiCopyToUser(info, &mi, sizeof(mi));
-                SIZE_T n = sizeof(mi);
-                if (returned)
-                    KiCopyToUser(returned, &n, sizeof(n));
-            }
-        }
-    } else if ((ULONG)klass == 14) {
-        /*
-         * MemoryImageExtensionInformation, measured on windows 11: the kind asked, no flags, and what the kernel mapped
-         * after the image, its offset from the base and its size, for any address of the image. an image that got none
-         * answers zeros. the loader asks it of every image it starts, and a failure ends the process.
-         */
-        struct {
-            ULONG ExtensionType, Flags;
-            ULONG64 ExtensionImageBaseRva, ExtensionSize;
-        } extension;
-        PMMADDRESS_SPACE as = &process->AddressSpace;
-        if (length < sizeof(extension)) {
-            status = STATUS_INFO_LENGTH_MISMATCH;
-        } else if (!base || (ULONG_PTR)base > MM_HIGHEST_USER_ADDRESS) {
-            status = STATUS_INVALID_PARAMETER;
-        } else if (NT_SUCCESS(status = KiCopyFromUser(&extension, info, sizeof(extension)))) {
-            if (extension.ExtensionType > 1 || extension.Flags) {
-                status = STATUS_INVALID_PARAMETER;
-            } else if (extension.ExtensionType == 1) {
-                status = STATUS_NOT_SUPPORTED;
-            } else {
-                MiLockAddressSpace(as);
-                PMMVAD vad = MiFindVad(as, (ULONG_PTR)base);
-                if (!vad)
-                    status = STATUS_MEMORY_NOT_ALLOCATED;
-                else if (vad->Type != MiVadImage)
-                    status = STATUS_INVALID_ADDRESS;
-                else {
-                    BOOLEAN some = vad->Section && vad->Section->ExtensionRva;
-                    extension.ExtensionImageBaseRva = some ? vad->Section->ExtensionRva : 0;
-                    extension.ExtensionSize = some ? PAGE_SIZE : 0;
-                }
-                MiUnlockAddressSpace(as);
-            }
-            if (NT_SUCCESS(status)) {
-                status = KiCopyToUser(info, &extension, sizeof(extension));
-                SIZE_T n = sizeof(extension);
-                if (NT_SUCCESS(status) && returned)
-                    KiCopyToUser(returned, &n, sizeof(n));
-            }
-        }
-    } else if (klass == MemoryRegionInformation || (ULONG)klass == 7) {
-        /*
-         * measured on windows 11 26100: the whole allocation, its first protection and its type, then the committed
-         * bytes it charges, a partition and a node preference of -1. any length from 0x18 gets as much of the 0x30
-         * bytes as it holds. the loader asks it of the views of a.mun file before it takes resources from it. the type
-         * is MEM_PRIVATE, MEM_IMAGE, MEM_MAPPED for a file's data and SEC_COMMIT for a view of the paging file, and the
-         * extended class 7 has flags instead: private 1, file data 2, image 4, paging file 8. measured on windows.
-         */
-        struct {
-            PVOID AllocationBase;
-            ULONG AllocationProtect, RegionType;
-            SIZE_T RegionSize, CommitSize;
-            ULONG_PTR PartitionId, NodePreference;
-        } region = {};
-        PMMADDRESS_SPACE as = &process->AddressSpace;
-        if (length < 0x18) {
-            status = STATUS_INFO_LENGTH_MISMATCH;
-        } else if ((ULONG_PTR)base > MM_HIGHEST_USER_ADDRESS) {
-            status = STATUS_INVALID_PARAMETER;
-        } else {
-            MiLockAddressSpace(as);
-            PMMVAD vad = MiFindVad(as, (ULONG_PTR)base);
-            if (!vad) {
-                status = STATUS_INVALID_ADDRESS;
-            } else {
-                BOOLEAN pagefile = vad->Type != MiVadImage && vad->Type != MiVadPrivate &&
-                                   !(vad->Section && vad->Section->File);
-                region.AllocationBase = (PVOID)vad->StartVa;
-                region.AllocationProtect = vad->InitialProtect;
-                if (klass == MemoryRegionInformation)
-                    region.RegionType = vad->Type == MiVadImage ? MEM_IMAGE : vad->Type == MiVadPrivate ? MEM_PRIVATE
-                                                                     : pagefile                 ? SEC_COMMIT
-                                                                                                : MEM_MAPPED;
-                else
-                    region.RegionType = vad->Type == MiVadImage ? 4 : vad->Type == MiVadPrivate ? 1 : pagefile ? 8 : 2;
-                region.RegionSize = vad->EndVa - vad->StartVa;
-                if (vad->Type == MiVadPrivate)
-                    region.CommitSize = (SIZE_T)count_committed(as, vad->StartVa, vad->EndVa) << PAGE_SHIFT;
-                else
-                    region.CommitSize = count_view_commit(as, vad->StartVa, vad->EndVa) << PAGE_SHIFT;
-                region.NodePreference = 0xFFFFFFFF;
-            }
-            MiUnlockAddressSpace(as);
-            if (NT_SUCCESS(status)) {
-                SIZE_T n = length < sizeof(region) ? length : sizeof(region);
-                status = KiCopyToUser(info, &region, n);
-                if (NT_SUCCESS(status) && returned)
-                    KiCopyToUser(returned, &n, sizeof(n));
-            }
-        }
-    } else if (klass == MemoryWorkingSetExInformation) {
-        status = query_working_set_ex(process, info, length, returned);
-        /* measured on windows 11 26300: the entries answered come back as the length. */
-        if (NT_SUCCESS(status) && returned) {
-            SIZE_T n = length & ~(SIZE_T)0xF;
-            KiCopyToUser(returned, &n, sizeof(n));
-        }
-    } else if (klass == MemoryWorkingSetInformation) {
-        /* a base above the user range is refused once the buffer can hold the count, as on windows. */
-        if (length >= sizeof(ULONG_PTR) && (ULONG_PTR)base > MM_HIGHEST_USER_ADDRESS)
-            status = STATUS_INVALID_PARAMETER;
-        else
-            status = query_working_set(process, info, length, returned);
-    } else if (klass == MemoryMappedFilenameInformation && (ULONG_PTR)base > MM_HIGHEST_USER_ADDRESS) {
-        /* windows refuses a base above the user range before it looks for a view. */
+        if (!NT_SUCCESS(st))
+          sig_level = 0;
+      }
+      if (!sig_level && section->SystemImage)
+        sig_level = 12;
+
+      mi.ImageFlags = (ULONG)(sig_level & 0xFu) << 2;
+      if (init_prot == PAGE_READONLY)
+        mi.ImageFlags |= 0x02;
+
+      SIZE_T mapped_pages = (end_va - start_va) >> PAGE_SHIFT;
+      SIZE_T image_pages = (mi.SizeOfImage + PAGE_SIZE - 1) >> PAGE_SHIFT;
+      if (mapped_pages < image_pages ||
+          sec_offset + (end_va - start_va) < section->Size)
+        mi.ImageFlags |= MEMORY_IMAGE_PARTIAL_MAP;
+      else if (section->ExtensionRva)
+        mi.ImageFlags |= 0x40;
+
+      ObDereferenceObject(section);
+    }
+
+    if (NT_SUCCESS(status)) {
+      status = KiCopyToUser(info, &mi, sizeof(mi));
+      SIZE_T n = sizeof(mi);
+      if (NT_SUCCESS(status) && returned)
+        KiCopyToUser(returned, &n, sizeof(n));
+    }
+  }
+  else if ((ULONG)klass == 14) {
+    struct {
+      ULONG ExtensionType, Flags;
+      ULONG64 ExtensionImageBaseRva, ExtensionSize;
+    } extension;
+    PMMADDRESS_SPACE as = &process->AddressSpace;
+
+    if (NT_SUCCESS(status = KiCopyFromUser(&extension, info,
+                                           sizeof(extension)))) {
+      if (extension.ExtensionType > 1 || extension.Flags) {
         status = STATUS_INVALID_PARAMETER;
-    } else if ((ULONG)klass == 0xc && !base) {
-        /* MemoryBasicInformationCapped, measured on windows 11 26300: a null base succeeds with nothing written. */
-        SIZE_T n = 0;
-        status = STATUS_SUCCESS;
-        if (returned)
-            KiCopyToUser(returned, &n, sizeof(n));
-    } else if (klass == MemoryMappedFilenameInformation) {
-        PMMADDRESS_SPACE as = &process->AddressSpace;
+      }
+      else if (extension.ExtensionType == 1) {
+        status = STATUS_NOT_SUPPORTED;
+      }
+      else {
         MiLockAddressSpace(as);
         PMMVAD vad = MiFindVad(as, (ULONG_PTR)base);
-        PSECTION section = vad ? vad->Section : nullptr;
-        if (section)
-            ObReferenceObject(section);
-        MiUnlockAddressSpace(as);
-        if (!section) {
-            status = STATUS_INVALID_ADDRESS;
-        } else if (!section->FileName.Buffer) {
-            /* a view of the paging file has no file to name, measured on windows 11. */
-            status = (NTSTATUS)0xC0000098L; /* STATUS_FILE_INVALID */
-        } else {
-            /* the name is the one of the file object: its volume, \Device\HarddiskVolumeN, then its path. */
-            USHORT device = section->DeviceName.Length;
-            SIZE_T need = sizeof(UNICODE_STRING) + device + section->FileName.Length + sizeof(WCHAR);
-            if (returned)
-                KiCopyToUser(returned, &need, sizeof(need));
-            if (length < need) {
-                status = STATUS_INFO_LENGTH_MISMATCH;
-            } else {
-                UNICODE_STRING us;
-                us.Length = (USHORT)(device + section->FileName.Length);
-                us.MaximumLength = (USHORT)(us.Length + sizeof(WCHAR));
-                us.Buffer = (PWSTR)((PUCHAR)info + sizeof(UNICODE_STRING));
-                status = KiCopyToUser(info, &us, sizeof(us));
-                if (NT_SUCCESS(status) && device)
-                    status = KiCopyToUser(us.Buffer, section->DeviceName.Buffer, device);
-                if (NT_SUCCESS(status))
-                    status = KiCopyToUser((PUCHAR)us.Buffer + device, section->FileName.Buffer,
-                                          section->FileName.Length + sizeof(WCHAR));
-            }
+        if (!vad || (vad->Flags & MM_VAD_SHADOW_BACKING)) {
+          status = STATUS_MEMORY_NOT_ALLOCATED;
         }
-        if (section)
-            ObDereferenceObject(section);
-    } else {
-        /* the class chain above covers the ones this kernel serves; a caller that sweeps the classes sees which
-           of them exist and what the reference kernel says, so answer with the same status. */
-        static const struct { UCHAR klass; ULONG status, need; } reference[] = {
-{0x0, 0xc0000004, 0x0},
-{0x1, 0xc0000004, 0x0},
-{0x2, 0xc0000004, 0x66},
-{0x3, 0xc0000004, 0x0},
-{0x4, 0xc0000004, 0x0},
-{0x5, 0xc0000004, 0x0},
-{0x6, 0xc0000004, 0x0},
-{0x7, 0xc0000004, 0x0},
-{0x8, 0xc0000004, 0x0},
-{0x9, 0xc0000003, 0x0},
-{0xa, 0xc0000003, 0x0},
-{0xb, 0xc0000004, 0x0},
-{0xc, 0xc000000d, 0x0},
-{0xd, 0xc00000bb, 0x0},
-{0xe, 0xc0000004, 0x0},
-{0xf, 0xc0000003, 0x0},
-{0x10, 0xc0000003, 0x0},
-{0x11, 0xc0000003, 0x0},
-{0x12, 0xc0000003, 0x0},
-{0x13, 0xc0000003, 0x0},
-{0x14, 0xc0000003, 0x0},
-{0x15, 0xc0000003, 0x0},
-{0x16, 0xc0000003, 0x0},
-{0x17, 0xc0000003, 0x0},
-{0x18, 0xc0000003, 0x0},
-{0x19, 0xc0000003, 0x0},
-{0x1a, 0xc0000003, 0x0},
-{0x1b, 0xc0000003, 0x0},
-{0x1c, 0xc0000003, 0x0},
-{0x1d, 0xc0000003, 0x0},
-{0x1e, 0xc0000003, 0x0},
-{0x1f, 0xc0000003, 0x0},
-{0x20, 0xc0000003, 0x0},
-{0x21, 0xc0000003, 0x0},
-{0x22, 0xc0000003, 0x0},
-{0x23, 0xc0000003, 0x0},
-{0x24, 0xc0000003, 0x0}
-        };
-        status = STATUS_NOT_IMPLEMENTED;
-        for (ULONG i = 0; i < RTL_NUMBER_OF(reference); i++)
-            if (reference[i].klass == (UCHAR)klass) {
-                status = reference[i].status;
-                break;
-            }
+        else if (vad->Type != MiVadImage) {
+          status = STATUS_INVALID_ADDRESS;
+        }
+        else {
+          BOOLEAN some = vad->Section && vad->Section->ExtensionRva;
+          extension.ExtensionImageBaseRva =
+              some ? vad->Section->ExtensionRva : 0;
+          extension.ExtensionSize = some ? PAGE_SIZE : 0;
+        }
+        MiUnlockAddressSpace(as);
+      }
+
+      if (NT_SUCCESS(status)) {
+        status = KiCopyToUser(info, &extension, sizeof(extension));
+        SIZE_T n = sizeof(extension);
+        if (NT_SUCCESS(status) && returned)
+          KiCopyToUser(returned, &n, sizeof(n));
+      }
     }
-    ObDereferenceObject(process);
-    return status;
+  }
+  else if (klass == MemoryRegionInformation || (ULONG)klass == 7) {
+    struct {
+      PVOID AllocationBase;
+      ULONG AllocationProtect, RegionType;
+      SIZE_T RegionSize, CommitSize;
+      ULONG_PTR PartitionId, NodePreference;
+    } region = {};
+    PMMADDRESS_SPACE as = &process->AddressSpace;
+
+    MiLockAddressSpace(as);
+    PMMVAD vad = MiFindVad(as, (ULONG_PTR)base);
+    if (!vad || (vad->Flags & MM_VAD_SHADOW_BACKING)) {
+      status = STATUS_INVALID_ADDRESS;
+    }
+    else {
+      BOOLEAN pagefile = vad->Type != MiVadImage && vad->Type != MiVadPrivate &&
+                         !(vad->Section && vad->Section->File);
+      region.AllocationBase = (PVOID)vad->StartVa;
+      region.AllocationProtect = vad->InitialProtect;
+      if (klass == MemoryRegionInformation) {
+        if (vad->Type == MiVadImage)
+          region.RegionType = MEM_IMAGE;
+        else if (vad->Type == MiVadPrivate)
+          region.RegionType = MEM_PRIVATE;
+        else if (pagefile && length >= 0x30)
+          region.RegionType = SEC_COMMIT;
+        else
+          region.RegionType = MEM_MAPPED;
+      }
+      else {
+        region.RegionType = vad->Type == MiVadImage     ? 4
+                            : vad->Type == MiVadPrivate ? 1
+                            : pagefile                  ? 8
+                                                        : 2;
+      }
+      region.RegionSize = vad->EndVa - vad->StartVa;
+      if (vad->Type == MiVadPrivate)
+        region.CommitSize =
+            (SIZE_T)count_committed(as, vad->StartVa, vad->EndVa) << PAGE_SHIFT;
+      else
+        region.CommitSize =
+            count_view_commit(as, vad->StartVa, vad->EndVa) << PAGE_SHIFT;
+      region.NodePreference = 0xFFFFFFFF;
+    }
+    MiUnlockAddressSpace(as);
+
+    if (NT_SUCCESS(status)) {
+      SIZE_T n = length >= 0x30 ? 0x30
+                 : length >= 0x28 ? 0x28
+                 : length >= 0x20 ? 0x20
+                                  : 0x18;
+      status = KiCopyToUser(info, &region, n);
+      if (NT_SUCCESS(status) && returned)
+        KiCopyToUser(returned, &n, sizeof(n));
+    }
+  }
+  else if (klass == MemoryWorkingSetExInformation) {
+    status = query_working_set_ex(process, info, length);
+    if (NT_SUCCESS(status) && returned)
+      KiCopyToUser(returned, &length, sizeof(length));
+  }
+  else if (klass == MemoryWorkingSetInformation) {
+    status = query_working_set(process, info, length, returned);
+  }
+  else if ((ULONG)klass == 12) {
+    SIZE_T n = 0;
+    status = STATUS_SUCCESS;
+    if (returned)
+      KiCopyToUser(returned, &n, sizeof(n));
+  }
+  else if (klass == MemoryMappedFilenameInformation) {
+    PMMADDRESS_SPACE as = &process->AddressSpace;
+
+    MiLockAddressSpace(as);
+    PMMVAD vad = MiFindVad(as, (ULONG_PTR)base);
+    PSECTION section =
+      (vad && !(vad->Flags & MM_VAD_SHADOW_BACKING)) ? vad->Section : nullptr;
+    if (section)
+      ObReferenceObject(section);
+    MiUnlockAddressSpace(as);
+
+    if (!section) {
+      status = STATUS_INVALID_ADDRESS;
+    }
+    else if (!section->FileName.Buffer) {
+      status = (NTSTATUS)0xC0000098L;
+    }
+    else {
+      USHORT device = section->DeviceName.Length;
+      SIZE_T need = sizeof(UNICODE_STRING) + device + section->FileName.Length +
+                    sizeof(WCHAR);
+      if (returned)
+        KiCopyToUser(returned, &need, sizeof(need));
+      if (length < need) {
+        status = length >= sizeof(UNICODE_STRING) ? STATUS_BUFFER_OVERFLOW
+                                                  : STATUS_INFO_LENGTH_MISMATCH;
+      }
+      else {
+        UNICODE_STRING us;
+        us.Length = (USHORT)(device + section->FileName.Length);
+        us.MaximumLength = (USHORT)(us.Length + sizeof(WCHAR));
+        us.Buffer = (PWSTR)((PUCHAR)info + sizeof(UNICODE_STRING));
+        status = KiCopyToUser(info, &us, sizeof(us));
+        if (NT_SUCCESS(status) && device)
+          status = KiCopyToUser(us.Buffer, section->DeviceName.Buffer, device);
+        if (NT_SUCCESS(status))
+          status = KiCopyToUser((PUCHAR)us.Buffer + device,
+                                section->FileName.Buffer,
+                                section->FileName.Length + sizeof(WCHAR));
+      }
+    }
+    if (section)
+      ObDereferenceObject(section);
+  }
+
+  ObDereferenceObject(process);
+  return status;
 }
 
 /*
@@ -2884,22 +3887,46 @@ static BOOLEAN code_watchable(ULONG64 v)
 
 static void watch_code(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
 {
-    ULONG64 values[512];
-    PTE_CURSOR c = {as->Root, start, end};
-    SIZE_T count;
-    ULONG_PTR va;
-    for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
-        BOOLEAN any = FALSE;
-        for (SIZE_T i = 0; i < count; i++) {
-            values[i] = pte[i];
-            if (code_watchable(pte[i])) {
-                values[i] = MI_PTE_SET_RO(pte[i]) | MM_PTE_SW_CODE;
-                any = TRUE;
-            }
-        }
-        if (any)
-            MiRewritePtes(pte, va, count, values, as->Asid);
+  PTE_CURSOR c = {as->Root, start, end};
+  SIZE_T count;
+  ULONG_PTR va;
+#ifdef __x86_64__
+  BOOLEAN any = FALSE;
+  ULONG_PTR first_va = end;
+  ULONG_PTR last_va = start;
+
+  for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
+    for (SIZE_T i = 0; i < count; i++) {
+      if (code_watchable(pte[i])) {
+        ULONG_PTR pva = va + (i << PAGE_SHIFT);
+        pte[i] = MI_PTE_SET_RO(pte[i]) | MM_PTE_SW_CODE;
+        if (!any || pva < first_va)
+          first_va = pva;
+        if (!any || pva > last_va)
+          last_va = pva;
+        any = TRUE;
+      }
     }
+  }
+  if (any) {
+    MiFlushTlbAddressSpaceRange(as, first_va,
+                                ((last_va - first_va) >> PAGE_SHIFT) + 1);
+  }
+#else
+  ULONG64 values[512];
+  for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
+    BOOLEAN any = FALSE;
+    for (SIZE_T i = 0; i < count; i++) {
+      values[i] = pte[i];
+      if (code_watchable(pte[i])) {
+        values[i] = MI_PTE_SET_RO(pte[i]) | MM_PTE_SW_CODE;
+        any = TRUE;
+      }
+    }
+    if (any)
+      MiRewritePtes(pte, va, count, values, as->Asid);
+  }
+#endif
 }
 
 /* the log lives in a page of its own above 4 GB, out of the way of 32-bit programs. */
@@ -3050,6 +4077,92 @@ NTSTATUS NTAPI NtSetInformationVirtualMemory(HANDLE process_handle, ULONG klass,
     return status;
 }
 
+#define MM_COPY_CHUNK 0x10000
+
+static NTSTATUS mm_copy_virtual_memory_ex(PEPROCESS from_process, PVOID from,
+                                          PEPROCESS to_process, PVOID to,
+                                          SIZE_T size, KPROCESSOR_MODE mode,
+                                          PSIZE_T copied,
+                                          BOOLEAN sanitize_stack)
+{
+  (void)mode;
+  if (!size) {
+    if (copied)
+      *copied = 0;
+    return STATUS_SUCCESS;
+  }
+  SIZE_T safe_from =
+    shadow_backing_safe_prefix(from_process, (ULONG_PTR)from, size);
+  SIZE_T safe_to =
+    shadow_backing_safe_prefix(to_process, (ULONG_PTR)to, size);
+  SIZE_T limit = safe_from < safe_to ? safe_from : safe_to;
+  if (!limit) {
+    if (copied)
+      *copied = 0;
+    return (NTSTATUS)0x8000000D;
+  }
+  PUCHAR tmp = ExAllocatePool2(POOL_FLAG_PAGED,
+                               limit < MM_COPY_CHUNK ? limit : MM_COPY_CHUNK,
+                               KI_TAG('M', 'm', 'C', 'v'));
+  if (!tmp)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  PKPROCESS saved = KiCurrentThread()->ApcStateProcess;
+  NTSTATUS status = STATUS_SUCCESS;
+  BOOLEAN target_failed = FALSE;
+  BOOLEAN by_page = FALSE;
+  SIZE_T done = 0;
+  while (done < limit) {
+    SIZE_T n = limit - done < MM_COPY_CHUNK ? limit - done : MM_COPY_CHUNK;
+    if (by_page) {
+      SIZE_T source_room =
+        PAGE_SIZE - (((ULONG_PTR)from + done) & (PAGE_SIZE - 1));
+      SIZE_T target_room =
+        PAGE_SIZE - (((ULONG_PTR)to + done) & (PAGE_SIZE - 1));
+      if (n > source_room)
+        n = source_room;
+      if (n > target_room)
+        n = target_room;
+    }
+    KiAttachProcess(&from_process->Pcb);
+    status = KiCopyFromUser(tmp, (PUCHAR)from + done, n);
+    if (NT_SUCCESS(status) && sanitize_stack) {
+      MiUserShadowSanitizeUserStackRead(from_process, (ULONG_PTR)from + done,
+                                        tmp, n);
+    }
+    KiAttachProcess(&to_process->Pcb);
+    target_failed = FALSE;
+    if (NT_SUCCESS(status)) {
+      status = KiCopyToUser((PUCHAR)to + done, tmp, n);
+      target_failed = !NT_SUCCESS(status);
+    }
+    if (!NT_SUCCESS(status)) {
+      if (!by_page && n > 1) {
+        by_page = TRUE;
+        continue;
+      }
+      break;
+    }
+    done += n;
+  }
+  KiAttachProcess(saved);
+  ExFreePool(tmp);
+  if (copied)
+    *copied = done;
+  if (NT_SUCCESS(status) && limit < size)
+    return (NTSTATUS)0x8000000D;
+  if (status != STATUS_ACCESS_VIOLATION)
+    return status;
+  MEMORY_BASIC_INFORMATION mbi;
+  if (target_failed &&
+      NT_SUCCESS(MiQueryVirtual(to_process, (PUCHAR)to + done, &mbi)) &&
+      mbi.State == MEM_COMMIT &&
+      !(mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY |
+                       PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
+      !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+    return STATUS_ACCESS_VIOLATION;
+  return (NTSTATUS)0x8000000D;
+}
+
 NTSTATUS NTAPI NtReadVirtualMemory(HANDLE process_handle, PVOID base, PVOID buffer, SIZE_T size, PSIZE_T read)
 {
     PEPROCESS process;
@@ -3061,26 +4174,42 @@ NTSTATUS NTAPI NtReadVirtualMemory(HANDLE process_handle, PVOID base, PVOID buff
         ObDereferenceObject(process);
         return STATUS_ACCESS_VIOLATION;
     }
-    if (process == PsCurrentProcess()) {
-        PUCHAR tmp = ExAllocatePool2(POOL_FLAG_PAGED, size ? size : 1, KI_TAG('M', 'm', 'R', 'v'));
-        if (!tmp) {
-            ObDereferenceObject(process);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        status = KiCopyFromUser(tmp, base, size);
-        if (NT_SUCCESS(status))
-            status = KiCopyToUser(buffer, tmp, size);
-        if (NT_SUCCESS(status))
-            done = size;
-        ExFreePool(tmp);
-        /* the slow way finds how far the copy gets. */
-        if (!NT_SUCCESS(status) && size)
-            status = MmCopyVirtualMemory(process, base, process, buffer, size, UserMode, &done);
-    } else {
-        status = MmCopyVirtualMemory(process, base, PsCurrentProcess(), buffer, size, UserMode, &done);
+    SIZE_T safe = shadow_backing_safe_prefix(process, (ULONG_PTR)base, size);
+    safe = shadow_backing_safe_prefix(PsCurrentProcess(), (ULONG_PTR)buffer,
+                                      safe);
+    if (size && !safe) {
+      status = (NTSTATUS)0x8000000D;
+    }
+    else if (process == PsCurrentProcess()) {
+      PUCHAR tmp = ExAllocatePool2(POOL_FLAG_PAGED, safe ? safe : 1,
+                                   KI_TAG('M', 'm', 'R', 'v'));
+      if (!tmp) {
+        ObDereferenceObject(process);
+        return STATUS_INSUFFICIENT_RESOURCES;
+      }
+      status = KiCopyFromUser(tmp, base, safe);
+      if (NT_SUCCESS(status)) {
+        MiUserShadowSanitizeUserStackRead(process, (ULONG_PTR)base, tmp, safe);
+        status = KiCopyToUser(buffer, tmp, safe);
+      }
+      BOOLEAN fast_ok = NT_SUCCESS(status);
+      if (fast_ok) {
+        done = safe;
+        if (safe < size)
+          status = (NTSTATUS)0x8000000D;
+      }
+      ExFreePool(tmp);
+      if (!fast_ok && safe) {
+        status = mm_copy_virtual_memory_ex(process, base, process, buffer,
+                                           size, UserMode, &done, TRUE);
+      }
+    }
+    else {
+      status = mm_copy_virtual_memory_ex(process, base, PsCurrentProcess(),
+                                         buffer, size, UserMode, &done, TRUE);
     }
     /*
-     * measured on windows 11 26300: a read that stops, at the source or at a buffer that is missing or read only, is a
+     * a read that stops, at the source or at a buffer that is missing or read only, is a
      * partial copy with the bytes it got, and a source outside user space is an access violation that leaves the count
      * alone.
      */
@@ -3099,14 +4228,13 @@ NTSTATUS NTAPI NtWriteVirtualMemory(HANDLE process_handle, PVOID base, PVOID buf
     if (!NT_SUCCESS(status))
         return status;
     SIZE_T done = 0;
-    status = MmCopyVirtualMemory(PsCurrentProcess(), buffer, process, base, size, UserMode, &done);
+    status = mm_copy_virtual_memory_ex(PsCurrentProcess(), buffer, process,
+                                       base, size, UserMode, &done, FALSE);
     if (written)
         KiCopyToUser(written, &done, sizeof(done));
     ObDereferenceObject(process);
     return status;
 }
-
-#define MM_COPY_CHUNK 0x10000
 
 /*
  * copies between address spaces through a kernel bounce buffer. memory that is not there ends the copy
@@ -3115,59 +4243,10 @@ NTSTATUS NTAPI NtWriteVirtualMemory(HANDLE process_handle, PVOID base, PVOID buf
 NTSTATUS NTAPI MmCopyVirtualMemory(PEPROCESS from_process, PVOID from, PEPROCESS to_process, PVOID to, SIZE_T size,
                                    KPROCESSOR_MODE mode, PSIZE_T copied)
 {
-    if (!size) {
-        if (copied)
-            *copied = 0;
-        return STATUS_SUCCESS;
-    }
-    PUCHAR tmp = ExAllocatePool2(POOL_FLAG_PAGED, size < MM_COPY_CHUNK ? size : MM_COPY_CHUNK, KI_TAG('M', 'm', 'C', 'v'));
-    if (!tmp)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    PKPROCESS saved = KiCurrentThread()->ApcStateProcess;
-    NTSTATUS status = STATUS_SUCCESS;
-    BOOLEAN target_failed = FALSE, by_page = FALSE;
-    SIZE_T done = 0;
-    while (done < size) {
-        SIZE_T n = size - done < MM_COPY_CHUNK ? size - done : MM_COPY_CHUNK;
-        if (by_page) {
-            /* go page by page to find the failing page and keep the bytes before it. */
-            SIZE_T source_room = PAGE_SIZE - (((ULONG_PTR)from + done) & (PAGE_SIZE - 1));
-            SIZE_T target_room = PAGE_SIZE - (((ULONG_PTR)to + done) & (PAGE_SIZE - 1));
-            if (n > source_room)
-                n = source_room;
-            if (n > target_room)
-                n = target_room;
-        }
-        KiAttachProcess(&from_process->Pcb);
-        status = KiCopyFromUser(tmp, (PUCHAR)from + done, n);
-        KiAttachProcess(&to_process->Pcb);
-        target_failed = FALSE;
-        if (NT_SUCCESS(status)) {
-            status = KiCopyToUser((PUCHAR)to + done, tmp, n);
-            target_failed = !NT_SUCCESS(status);
-        }
-        if (!NT_SUCCESS(status)) {
-            if (!by_page && n > 1) {
-                by_page = TRUE;
-                continue;
-            }
-            break;
-        }
-        done += n;
-    }
-    KiAttachProcess(saved);
-    ExFreePool(tmp);
-    if (copied)
-        *copied = done;
-    if (status != STATUS_ACCESS_VIOLATION)
-        return status;
-    /* the write stopped at a page that is committed but not writable. */
-    MEMORY_BASIC_INFORMATION mbi;
-    if (target_failed && NT_SUCCESS(MiQueryVirtual(to_process, (PUCHAR)to + done, &mbi)) && mbi.State == MEM_COMMIT &&
-        !(mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
-        !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-        return STATUS_ACCESS_VIOLATION;
-    return (NTSTATUS)0x8000000D /* STATUS_PARTIAL_COPY. */;
+  BOOLEAN sanitize_stack = from_process != PsCurrentProcess() ||
+                           (ULONG_PTR)to > MM_HIGHEST_USER_ADDRESS;
+  return mm_copy_virtual_memory_ex(from_process, from, to_process, to, size,
+                                   mode, copied, sanitize_stack);
 }
 
 /* the code another process wrote, as WriteProcessMemory does with a flush after it, is logged for its translator. */
@@ -3306,26 +4385,70 @@ static NTSTATUS remove_range(PEPROCESS process, ULONG_PTR start, ULONG_PTR end)
  * are, only hidden from user mode, and the next touch puts them back without an exception, a soft fault. locking puts
  * them back at once. MemoryWorkingSetExInformation tells a trimmed page from a resident one.
  */
-static void trim_pages(PEPROCESS process, ULONG_PTR start, ULONG_PTR end, BOOLEAN trim)
+static void trim_pages(PEPROCESS process, ULONG_PTR start, ULONG_PTR end,
+                       BOOLEAN trim)
 {
 #if !defined(__x86_64__)
-    return;
+  return;
 #endif
-    PMMADDRESS_SPACE as = &process->AddressSpace;
-    MiLockAddressSpace(as);
-    for (ULONG_PTR page = start; page < end; page += PAGE_SIZE) {
-        PMMVAD vad = MiFindVad(as, page);
-        if (!vad || (vad->Flags & MM_VAD_PLACEHOLDER))
-            continue;
-        ULONG64 v = MiReadPte(as->Root, page);
-        if (!(v & MM_PTE_VALID) || (v & (MM_PTE_SW_GUARD | MM_PTE_SW_CODE)))
-            continue;
-        if (trim && MI_PTE_IS_USER(v))
-            MiWritePte(as->Root, page, MI_PTE_CLEAR_USER(v) | MM_PTE_SW_TRIMMED, as->Asid);
-        else if (!trim && (v & MM_PTE_SW_TRIMMED))
-            MiWritePte(as->Root, page, MI_PTE_SET_USER(v & ~MM_PTE_SW_TRIMMED), as->Asid);
+  PMMADDRESS_SPACE as = &process->AddressSpace;
+  MiLockAddressSpace(as);
+  BOOLEAN any = FALSE;
+  ULONG_PTR first_va = end;
+  ULONG_PTR last_va = start;
+  ULONG_PTR cur = start;
+
+  while (cur < end) {
+    PMMVAD vad = MiFindVad(as, cur);
+    if (!vad) {
+      ULONG idx = vad_lower_bound(as, cur);
+      cur = idx < as->VadCount ? as->Spans[idx].Start : end;
+      continue;
     }
-    MiUnlockAddressSpace(as);
+    ULONG_PTR seg_end = vad->EndVa < end ? vad->EndVa : end;
+    if ((vad->Flags & (MM_VAD_PLACEHOLDER | MM_VAD_SHADOW_BACKING)) ||
+        vad->Type == MiVadShared) {
+      cur = seg_end;
+      continue;
+    }
+    PTE_CURSOR c = {as->Root, cur, seg_end};
+    SIZE_T count;
+    ULONG_PTR va;
+    for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));) {
+      for (SIZE_T i = 0; i < count; i++) {
+        ULONG64 v = pte[i];
+        if (!(v & MM_PTE_VALID) || (v & (MM_PTE_SW_GUARD | MM_PTE_SW_CODE)))
+          continue;
+        ULONG_PTR pva = va + (i << PAGE_SHIFT);
+        if (trim && MI_PTE_IS_USER(v)) {
+          pte[i] = MI_PTE_CLEAR_USER(v) | MM_PTE_SW_TRIMMED;
+          if (!any || pva < first_va)
+            first_va = pva;
+          if (!any || pva > last_va)
+            last_va = pva;
+          any = TRUE;
+        }
+        else if (!trim && (v & MM_PTE_SW_TRIMMED)) {
+          pte[i] = MI_PTE_SET_USER(v & ~MM_PTE_SW_TRIMMED);
+          if (!any || pva < first_va)
+            first_va = pva;
+          if (!any || pva > last_va)
+            last_va = pva;
+          any = TRUE;
+        }
+      }
+    }
+    cur = seg_end;
+  }
+
+  if (any) {
+    SIZE_T pages = ((last_va - first_va) >> PAGE_SHIFT) + 1;
+    if (trim)
+      MiFlushTlbAddressSpaceRange(as, first_va, pages);
+    else
+      MiFlushTlbLocalAddressSpaceRange(as, first_va, pages);
+  }
+  MiUnlockAddressSpace(as);
 }
 
 static NTSTATUS lock_virtual(HANDLE process_handle, PVOID *base, PSIZE_T size, ULONG map_type, BOOLEAN lock)

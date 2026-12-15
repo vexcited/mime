@@ -5,7 +5,6 @@
 #include "../ntos.h"
 
 #define POOL_MAGIC 0x504Du
-#define POOL_LARGE_MARK 0x4C415247u /* stored in MMPFN.ShareCount of the first page. */
 
 typedef struct POOL_HEADER {
     ULONG Tag;
@@ -43,16 +42,21 @@ typedef struct POOL_TAG_USE {
 static POOL_TAG_USE g_tag_use[POOL_TAG_SLOTS];
 
 typedef struct POOL_BIG_BLOCK {
-    PVOID Address;
-    SIZE_T Size;
-    ULONG Tag;
-    USHORT NextFree; /* 1 based, 0 ends the list */
-    BOOLEAN Used, Paged;
+  PVOID Address;
+  SIZE_T Size;
+  SIZE_T Pages;
+  ULONG Tag;
+  BOOLEAN Used;
+  BOOLEAN Paged;
+  BOOLEAN SysVa;
+  UCHAR Pad;
 } POOL_BIG_BLOCK;
 
-#define POOL_BIG_SLOTS 16384
+#define POOL_BIG_INITIAL 16384u
+#define POOL_BIG_MAX (1u << 20)
 static POOL_BIG_BLOCK *g_big;
-static USHORT g_big_free, g_big_top;
+static ULONG g_big_cap;
+static ULONG g_big_used;
 static volatile LONG g_big_lock;
 
 static POOL_TAG_USE *tag_use(ULONG tag)
@@ -88,33 +92,133 @@ static void count_free(ULONG tag, BOOLEAN paged, SIZE_T bytes)
     __atomic_fetch_sub(&use->Used[paged], bytes, __ATOMIC_RELAXED);
 }
 
-/* the slot of a block of whole pages, 1 based, 0 when the table is full. */
-static USHORT big_take(PVOID address, SIZE_T size, ULONG tag, BOOLEAN paged)
+static ULONG big_hash(PVOID address, ULONG mask)
 {
-    if (!g_big)
-        return 0;
-    ULONG64 state = KiAcquireRawLock(&g_big_lock);
-    USHORT slot = g_big_free;
-    if (slot)
-        g_big_free = g_big[slot - 1].NextFree;
-    else if (g_big_top < POOL_BIG_SLOTS)
-        slot = ++g_big_top;
-    if (slot)
-        g_big[slot - 1] = (POOL_BIG_BLOCK){address, size, tag, 0, TRUE, paged};
-    KiReleaseRawLock(&g_big_lock, state);
-    return slot;
+  ULONG64 k = (ULONG64)(ULONG_PTR)address >> PAGE_SHIFT;
+  return (ULONG)((k * 0x9E3779B97F4A7C15ull) >> 32) & mask;
 }
 
-static void big_give(USHORT slot)
+static BOOLEAN big_grow(ULONG target_cap)
 {
-    if (!slot || !g_big)
-        return;
-    ULONG64 state = KiAcquireRawLock(&g_big_lock);
-    g_big[slot - 1].Address = nullptr;
-    g_big[slot - 1].Used = FALSE;
-    g_big[slot - 1].NextFree = g_big_free;
-    g_big_free = slot;
+  if (target_cap > POOL_BIG_MAX)
+    return FALSE;
+  SIZE_T pages = BYTES_TO_PAGES((SIZE_T)target_cap * sizeof(POOL_BIG_BLOCK));
+  ULONG64 pa = MmAllocateContiguous(pages);
+  if (!pa)
+    return FALSE;
+  POOL_BIG_BLOCK *next = HalPhysmap(pa);
+  POOL_BIG_BLOCK *old = nullptr;
+  ULONG old_cap = 0;
+  ULONG64 state = KiAcquireRawLock(&g_big_lock);
+  if (g_big_cap >= target_cap) {
     KiReleaseRawLock(&g_big_lock, state);
+    MmFreeContiguous(pa, pages);
+    return TRUE;
+  }
+  ULONG mask = target_cap - 1u;
+  if (g_big) {
+    for (ULONG i = 0; i < g_big_cap; i++) {
+      if (!g_big[i].Used)
+        continue;
+      ULONG slot = big_hash(g_big[i].Address, mask);
+      while (next[slot].Used)
+        slot = (slot + 1u) & mask;
+      next[slot] = g_big[i];
+    }
+    old = g_big;
+    old_cap = g_big_cap;
+  }
+  g_big = next;
+  g_big_cap = target_cap;
+  KiReleaseRawLock(&g_big_lock, state);
+  if (old) {
+    SIZE_T old_pages =
+      BYTES_TO_PAGES((SIZE_T)old_cap * sizeof(POOL_BIG_BLOCK));
+    MmFreeContiguous(HalPhysicalOf(old), old_pages);
+  }
+  return TRUE;
+}
+
+static BOOLEAN big_insert(PVOID address, SIZE_T size, SIZE_T pages, ULONG tag,
+                          BOOLEAN paged, BOOLEAN sysva)
+{
+  for (;;) {
+    ULONG64 state = KiAcquireRawLock(&g_big_lock);
+    if (!g_big || !g_big_cap) {
+      KiReleaseRawLock(&g_big_lock, state);
+      if (!big_grow(POOL_BIG_INITIAL))
+        return FALSE;
+      continue;
+    }
+    if (g_big_cap < POOL_BIG_MAX &&
+        (g_big_used + 1u) * 4u >= g_big_cap * 3u) {
+      ULONG next_cap = g_big_cap * 2u;
+      KiReleaseRawLock(&g_big_lock, state);
+      if (big_grow(next_cap))
+        continue;
+      state = KiAcquireRawLock(&g_big_lock);
+    }
+    if (g_big_used + 1u >= g_big_cap) {
+      KiReleaseRawLock(&g_big_lock, state);
+      return FALSE;
+    }
+    ULONG mask = g_big_cap - 1u;
+    ULONG slot = big_hash(address, mask);
+    while (g_big[slot].Used)
+      slot = (slot + 1u) & mask;
+    g_big[slot] = (POOL_BIG_BLOCK){
+      .Address = address,
+      .Size = size,
+      .Pages = pages,
+      .Tag = tag,
+      .Used = TRUE,
+      .Paged = paged,
+      .SysVa = sysva,
+    };
+    g_big_used++;
+    KiReleaseRawLock(&g_big_lock, state);
+    return TRUE;
+  }
+}
+
+static BOOLEAN big_remove(PVOID address, POOL_BIG_BLOCK *out)
+{
+  ULONG64 state = KiAcquireRawLock(&g_big_lock);
+  if (!g_big || !g_big_cap) {
+    KiReleaseRawLock(&g_big_lock, state);
+    return FALSE;
+  }
+  ULONG mask = g_big_cap - 1u;
+  ULONG slot = big_hash(address, mask);
+  ULONG found = ~0u;
+  for (ULONG probe = 0; probe < g_big_cap; probe++) {
+    ULONG idx = (slot + probe) & mask;
+    if (!g_big[idx].Used)
+      break;
+    if (g_big[idx].Address == address) {
+      found = idx;
+      break;
+    }
+  }
+  if (found == ~0u) {
+    KiReleaseRawLock(&g_big_lock, state);
+    return FALSE;
+  }
+  *out = g_big[found];
+  g_big_used--;
+  ULONG hole = found;
+  for (ULONG cur = (hole + 1u) & mask; g_big[cur].Used;
+       cur = (cur + 1u) & mask) {
+    ULONG home = big_hash(g_big[cur].Address, mask);
+    if (((hole - home) & mask) < ((cur - home) & mask)) {
+      g_big[hole] = g_big[cur];
+      hole = cur;
+    }
+  }
+  g_big[hole].Used = FALSE;
+  g_big[hole].Address = nullptr;
+  KiReleaseRawLock(&g_big_lock, state);
+  return TRUE;
 }
 
 /* SYSTEM_POOLTAG for each tag, as many as the room holds: the count of all of them. */
@@ -158,7 +262,7 @@ ULONG ExQueryBigPool(PVOID out, ULONG room, BOOLEAN include_va)
     } *entry = out;
     ULONG count = 0;
     ULONG64 state = KiAcquireRawLock(&g_big_lock);
-    for (ULONG i = 0; i < g_big_top; i++) {
+    for (ULONG i = 0; i < g_big_cap; i++) {
         if (!g_big[i].Used)
             continue;
         if (count < room) {
@@ -239,21 +343,48 @@ ULONG64 MmAllocateContiguousNoZero(SIZE_T pages);
     SIZE_T total = size + sizeof(POOL_HEADER);
     int cls = class_for(total);
     if (cls < 0) {
-        SIZE_T pages = BYTES_TO_PAGES(size);
-        ULONG64 pa = zero ? MmAllocateContiguous(pages) : MmAllocateContiguousNoZero(pages);
-        if (!pa)
-            return nullptr;
-        PMMPFN p = MiGetPfn(pa);
-        p->ShareCount = POOL_LARGE_MARK;
-        p->Order = 0;
-        p->Flags |= MM_PFN_POOL;
-        PVOID va = HalPhysmap(pa);
-        /* the pfn list entry holds the page count, then the tag, whether it is paged and its slot among the big blocks. */
-        p->ListEntry.Flink = (PLIST_ENTRY)(ULONG_PTR)pages;
-        p->ListEntry.Blink = (PLIST_ENTRY)((ULONG_PTR)tag | (ULONG_PTR)paged << 32 | (ULONG_PTR)big_take(va, size, tag, paged) << 40);
-        count_alloc(tag, paged, pages * PAGE_SIZE);
-        __atomic_fetch_add(&g_pool_bytes, pages * PAGE_SIZE, __ATOMIC_RELAXED);
-        return va;
+      SIZE_T pages = BYTES_TO_PAGES(size);
+      ULONG64 pa = zero ? MmAllocateContiguous(pages)
+                        : MmAllocateContiguousNoZero(pages);
+      PVOID va = nullptr;
+      BOOLEAN sysva = FALSE;
+      if (pa) {
+        va = HalPhysmap(pa);
+      }
+      else {
+        va = MmAllocateIndependentPages(pages * PAGE_SIZE, (ULONG)-1);
+        if (!va)
+          return nullptr;
+        sysva = TRUE;
+      }
+      if (!big_insert(va, size, pages, tag, paged, sysva)) {
+        if (sysva)
+          MmFreeIndependentPages(va, pages * PAGE_SIZE);
+        else
+          MmFreeContiguous(pa, pages);
+        return nullptr;
+      }
+      if (sysva) {
+        for (SIZE_T i = 0; i < pages; i++) {
+          ULONG64 pte =
+            MiReadPte(MiKernelRoot(), (ULONG_PTR)va + (i << PAGE_SHIFT));
+          PMMPFN pfn = (pte & MM_PTE_VALID)
+                         ? MiGetPfn(pte & MM_PTE_ADDR_MASK)
+                         : nullptr;
+          if (pfn)
+            pfn->Flags |= MM_PFN_POOL;
+        }
+      }
+      else {
+        for (SIZE_T i = 0; i < pages; i++) {
+          PMMPFN pfn = MiGetPfn(pa + (i << PAGE_SHIFT));
+          if (pfn)
+            pfn->Flags |= MM_PFN_POOL;
+        }
+      }
+      count_alloc(tag, paged, pages * PAGE_SIZE);
+      __atomic_fetch_add(&g_pool_bytes, pages * PAGE_SIZE, __ATOMIC_RELAXED);
+      return va;
     }
     POOL_FREE *f;
     for (;;) {
@@ -285,18 +416,34 @@ ULONG64 MmAllocateContiguousNoZero(SIZE_T pages);
     if (!p)
         return;
     if (((ULONG_PTR)p & (PAGE_SIZE - 1)) == 0) {
+      POOL_BIG_BLOCK blk;
+      if (!big_remove(p, &blk))
+        bad_large_free(p, __builtin_return_address(0));
+      count_free(blk.Tag, blk.Paged, blk.Pages * PAGE_SIZE);
+      __atomic_fetch_sub(&g_pool_bytes, blk.Pages * PAGE_SIZE,
+                         __ATOMIC_RELAXED);
+      if (blk.SysVa) {
+        for (SIZE_T i = 0; i < blk.Pages; i++) {
+          ULONG64 pte =
+            MiReadPte(MiKernelRoot(), (ULONG_PTR)p + (i << PAGE_SHIFT));
+          PMMPFN pfn = (pte & MM_PTE_VALID)
+                         ? MiGetPfn(pte & MM_PTE_ADDR_MASK)
+                         : nullptr;
+          if (pfn)
+            pfn->Flags &= ~MM_PFN_POOL;
+        }
+        MmFreeIndependentPages(p, blk.Pages * PAGE_SIZE);
+      }
+      else {
         ULONG64 pa = HalPhysicalOf(p);
-        PMMPFN pfn = MiGetPfn(pa);
-        if (!pfn || pfn->ShareCount != POOL_LARGE_MARK)
-            bad_large_free(p, __builtin_return_address(0));
-        SIZE_T pages = (SIZE_T)(ULONG_PTR)pfn->ListEntry.Flink;
-        ULONG_PTR kept = (ULONG_PTR)pfn->ListEntry.Blink;
-        big_give((USHORT)(kept >> 40));
-        count_free((ULONG)kept, kept >> 32 & 1, pages * PAGE_SIZE);
-        pfn->ShareCount = 0;
-        __atomic_fetch_sub(&g_pool_bytes, pages * PAGE_SIZE, __ATOMIC_RELAXED);
-        MmFreeContiguous(pa, pages);
-        return;
+        for (SIZE_T i = 0; i < blk.Pages; i++) {
+          PMMPFN pfn = MiGetPfn(pa + (i << PAGE_SHIFT));
+          if (pfn)
+            pfn->Flags &= ~MM_PFN_POOL;
+        }
+        MmFreeContiguous(pa, blk.Pages);
+      }
+      return;
     }
     POOL_HEADER *h = (POOL_HEADER *)p - 1;
     if (h->Magic != POOL_MAGIC || (h->Class & ~POOL_CLASS_PAGED) >= POOL_CLASSES)
@@ -350,6 +497,28 @@ SIZE_T ExQueryPoolUsage(void)
     return g_pool_bytes;
 }
 
+BOOLEAN MmIsNonPagedPoolNx(PVOID address)
+{
+  ULONG_PTR va = (ULONG_PTR)address;
+  ULONG64 *root = MiKernelRoot();
+  if (!root || va <= MIME_USER_ADDRESS_LIMIT)
+    return FALSE;
+  ULONG64 entry = 0;
+  for (int level = 1; level <= 3; level++) {
+    ULONG64 *slot = MiWalk(root, va, FALSE, level);
+    if (!slot || !(*slot & MM_PTE_VALID))
+      return FALSE;
+    entry = *slot;
+    if (!MI_PTE_IS_TABLE(entry, level))
+      break;
+  }
+#ifdef __x86_64__
+  return (entry & MM_PTE_NX) != 0;
+#else
+  return (entry & MM_PTE_PXN) != 0;
+#endif
+}
+
 PVOID MimeRtlAllocate(SIZE_T size)
 {
     return pool_alloc(size, KI_TAG('R', 't', 'l', ' '), TRUE, FALSE);
@@ -362,10 +531,5 @@ void MimeRtlFree(PVOID p)
 
 void ExInitializePool(void)
 {
-    SIZE_T pages = BYTES_TO_PAGES(POOL_BIG_SLOTS * sizeof(POOL_BIG_BLOCK));
-    ULONG64 pa = MmAllocateContiguous(pages);
-    if (pa) {
-        g_big = HalPhysmap(pa);
-        memset(g_big, 0, pages * PAGE_SIZE);
-    }
+  big_grow(POOL_BIG_INITIAL);
 }

@@ -116,7 +116,7 @@ static void take_out_everywhere(ULONG64 begin, ULONG64 end, PSECTION only)
         PEPROCESS batch[BATCH];
         ULONG count = 0, seen = 0;
         ULONG64 s = KiAcquireDispatcherLock();
-        for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead && count < BATCH; e = e->Flink) {
+        for (PLIST_ENTRY e = PsActiveProcessList()->Flink; e != PsActiveProcessList() && count < BATCH; e = e->Flink) {
             PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
             if (seen++ < skipped)
                 continue;

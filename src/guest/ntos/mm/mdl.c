@@ -65,14 +65,30 @@ PMDL NTAPI MmCreateMdl(PMDL mdl, PVOID base, SIZE_T length)
 }
 
 /* the frame behind a mapped address of the kernel or of the given address space, or 0. */
-static ULONG64 frame_of(ULONG64 *root, ULONG_PTR va)
+static ULONG64 frame_of(ULONG64 *root, ULONG_PTR va, ULONG64 *pte_out)
 {
+#ifdef __x86_64__
+    ULONG64 pa = 0;
+    ULONG64 pte = 0;
+    if (!MiTranslateLargePte(root, va, &pa, &pte) &&
+        root == MiKernelRoot() && MiSystemImageFault(va)) {
+        MiTranslateLargePte(root, va, &pa, &pte);
+    }
+    if (!(pte & MM_PTE_VALID))
+        return 0;
+    if (pte_out)
+        *pte_out = pte;
+    return pa >> PAGE_SHIFT;
+#else
     ULONG64 pte = MiReadPte(root, va);
     if (!(pte & MM_PTE_VALID) && root == MiKernelRoot() && MiSystemImageFault(va))
         pte = MiReadPte(root, va);
     if (!(pte & MM_PTE_VALID))
         return 0;
+    if (pte_out)
+        *pte_out = pte;
     return (pte & MM_PTE_ADDR_MASK) >> PAGE_SHIFT;
+#endif
 }
 
 void NTAPI MmBuildMdlForNonPagedPool(PMDL mdl)
@@ -80,7 +96,7 @@ void NTAPI MmBuildMdlForNonPagedPool(PMDL mdl)
     PUCHAR va = mdl->StartVa;
     SIZE_T pages = MDL_PAGES(mdl);
     for (SIZE_T i = 0; i < pages; i++)
-        MDL_PFNS(mdl)[i] = frame_of(MiKernelRoot(), (ULONG_PTR)va + i * PAGE_SIZE);
+        MDL_PFNS(mdl)[i] = frame_of(MiKernelRoot(), (ULONG_PTR)va + i * PAGE_SIZE, nullptr);
     mdl->MappedSystemVa = va + mdl->ByteOffset;
     mdl->MdlFlags |= MDL_SOURCE_IS_NONPAGED_POOL;
 }
@@ -105,8 +121,11 @@ void NTAPI MmProbeAndLockPages(PMDL mdl, KPROCESSOR_MODE mode, LOCK_OPERATION op
         UCHAR value = *page;
         if (operation != IoReadAccess && user)
             *page = value;
-        ULONG64 frame = frame_of(root, (ULONG_PTR)page);
+        ULONG64 pte = 0;
+        ULONG64 frame = frame_of(root, (ULONG_PTR)page, &pte);
         if (!frame)
+            ExRaiseStatus(STATUS_ACCESS_VIOLATION);
+        if (operation != IoReadAccess && !user && MI_PTE_IS_RO(pte))
             ExRaiseStatus(STATUS_ACCESS_VIOLATION);
         MDL_PFNS(mdl)[i] = frame;
     }
@@ -132,6 +151,9 @@ void NTAPI MmUnlockPages(PMDL mdl)
 PVOID NTAPI MmMapLockedPagesSpecifyCache(PMDL mdl, KPROCESSOR_MODE mode, MEMORY_CACHING_TYPE cache, PVOID address,
                                          ULONG bugcheck, ULONG priority)
 {
+    if (mode == UserMode)
+        return MiMapMdlInUserSpace(mdl, MDL_PFNS(mdl), MDL_PAGES(mdl), cache,
+                                   address, priority);
     if (mode != KernelMode)
         return nullptr;
     if (mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL))
@@ -142,7 +164,8 @@ PVOID NTAPI MmMapLockedPagesSpecifyCache(PMDL mdl, KPROCESSOR_MODE mode, MEMORY_
         return nullptr;
     for (SIZE_T i = 0; i < pages; i++)
         list[i] = MDL_PFNS(mdl)[i] << PAGE_SHIFT;
-    PUCHAR va = MmMapPagesInSystem(list, pages, MM_KERNEL_RW);
+    ULONG64 attrs = MM_KERNEL_RW | (cache == MmCached ? 0 : MM_PTE_UNCACHED);
+    PUCHAR va = MmMapPagesInSystem(list, pages, attrs);
     if (list != frames)
         ExFreePool(list);
     if (!va) {
@@ -162,22 +185,62 @@ PVOID NTAPI MmMapLockedPages(PMDL mdl, KPROCESSOR_MODE mode)
 
 static void unmap_range(PUCHAR base, SIZE_T pages)
 {
-    ULONG64 *root = MiKernelRoot();
-    ULONG_PTR va = (ULONG_PTR)base;
-    while (pages) {
-        SIZE_T chunk = 512 - ((va >> PAGE_SHIFT) & 0x1FF);
-        if (chunk > pages)
-            chunk = pages;
-        ULONG64 *pte = MiWalk(root, va, FALSE, 3);
-        if (pte)
-            MiClearPtes(pte, va, chunk, 0, nullptr);
-        va += chunk << PAGE_SHIFT;
-        pages -= chunk;
+  ULONG64 *root = MiKernelRoot();
+  ULONG_PTR va = (ULONG_PTR)base;
+#ifdef __x86_64__
+  BOOLEAN any = FALSE;
+  BOOLEAN has_global = FALSE;
+  ULONG_PTR first_va = 0;
+  ULONG_PTR last_va = 0;
+
+  while (pages) {
+    SIZE_T chunk = 512 - ((va >> PAGE_SHIFT) & 0x1FF);
+    if (chunk > pages)
+      chunk = pages;
+    ULONG64 *pte = MiWalk(root, va, FALSE, 3);
+    if (pte) {
+      for (SIZE_T i = 0; i < chunk; i++) {
+        ULONG64 e = pte[i];
+        if (e & MM_PTE_VALID) {
+          ULONG_PTR pva = va + (i << PAGE_SHIFT);
+          if (!any)
+            first_va = pva;
+          last_va = pva;
+          any = TRUE;
+          if (e & MM_PTE_GLOBAL)
+            has_global = TRUE;
+          MiForgetLeafPfn(e, pva);
+        }
+        pte[i] = 0;
+      }
     }
+    va += chunk << PAGE_SHIFT;
+    pages -= chunk;
+  }
+  if (any) {
+    MiFlushTlbKernelRange(first_va, ((last_va - first_va) >> PAGE_SHIFT) + 1,
+                          has_global);
+  }
+#else
+  while (pages) {
+    SIZE_T chunk = 512 - ((va >> PAGE_SHIFT) & 0x1FF);
+    if (chunk > pages)
+      chunk = pages;
+    ULONG64 *pte = MiWalk(root, va, FALSE, 3);
+    if (pte)
+      MiClearPtes(pte, va, chunk, 0, nullptr);
+    va += chunk << PAGE_SHIFT;
+    pages -= chunk;
+  }
+#endif
 }
 
 void NTAPI MmUnmapLockedPages(PVOID base, PMDL mdl)
 {
+    if ((ULONG_PTR)base <= MIME_USER_ADDRESS_LIMIT) {
+        MiUnmapMdlInUserSpace(base, MDL_PAGES(mdl));
+        return;
+    }
     if (!(mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA) || base != mdl->MappedSystemVa)
         return;
     PUCHAR va = PAGE_ALIGN(base);
@@ -188,40 +251,118 @@ void NTAPI MmUnmapLockedPages(PVOID base, PMDL mdl)
     mdl->MappedSystemVa = nullptr;
 }
 
+#define STATUS_NOT_MAPPED_VIEW_ ((NTSTATUS)0xC0000019L)
+
 NTSTATUS NTAPI MmProtectMdlSystemAddress(PMDL mdl, ULONG protect)
 {
-    if (!(mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA))
-        return STATUS_INVALID_PARAMETER;
-    ULONG base = protect & 0xFF;
-    ULONG64 attrs = base == PAGE_READONLY ? MM_KERNEL_RO
+  if (!(mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA))
+    return STATUS_NOT_MAPPED_VIEW_;
+  ULONG_PTR va = (ULONG_PTR)PAGE_ALIGN(mdl->MappedSystemVa);
+  ULONG64 ram_start = MIME_KVA_PHYSMAP + HalBootInfo->ram_base;
+  if ((va >= ram_start && va - ram_start < HalBootInfo->ram_size) ||
+      (va >= MIME_KVA_PHYSMAP && va - MIME_KVA_PHYSMAP < 0x8000000000ull &&
+       !MiWalk(MiKernelRoot(), va, FALSE, 3))) {
+    return STATUS_NOT_SUPPORTED;
+  }
+  if (protect >= 0x800u || (protect & PAGE_GUARD))
+    return STATUS_INVALID_PAGE_PROTECTION;
+  ULONG base = protect & 0xFFu;
+  BOOLEAN noaccess = base == PAGE_NOACCESS;
+  BOOLEAN want_exec = base == PAGE_EXECUTE || base == PAGE_EXECUTE_READ;
+  BOOLEAN want_rwx =
+    base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
+  if (want_rwx)
+    return STATUS_INVALID_PAGE_PROTECTION;
+  ULONG64 attrs = base == PAGE_READONLY    ? MM_KERNEL_RO
                   : base == PAGE_READWRITE ? MM_KERNEL_RW
-                  : base == PAGE_EXECUTE_READ ? MM_KERNEL_RX
-                  : base == PAGE_EXECUTE_READWRITE ? MM_KERNEL_RWX
-                                                   : 0;
-    if (!attrs)
-        return STATUS_INVALID_PAGE_PROTECTION;
-    if (protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE))
-        attrs |= MM_PTE_UNCACHED;
-    ULONG64 *root = MiKernelRoot();
-    ULONG_PTR va = (ULONG_PTR)PAGE_ALIGN(mdl->MappedSystemVa);
-    SIZE_T pages = MDL_PAGES(mdl);
-    SIZE_T idx = 0;
-    while (idx < pages) {
-        SIZE_T chunk = 512 - ((va >> PAGE_SHIFT) & 0x1FF);
-        if (chunk > pages - idx)
-            chunk = pages - idx;
-        if (chunk > 64)
-            chunk = 64;
-        ULONG64 vals[64];
-        for (SIZE_T i = 0; i < chunk; i++)
-            vals[i] = (((ULONG64)MDL_PFNS(mdl)[idx + i] << PAGE_SHIFT) & MM_PTE_ADDR_MASK) | attrs | MM_PTE_VALID;
-        ULONG64 *pte = MiWalk(root, va, TRUE, 3);
-        if (pte)
-            MiRewritePtes(pte, va, chunk, vals, 0);
-        va += chunk << PAGE_SHIFT;
-        idx += chunk;
+                  : want_exec              ? MM_KERNEL_RX
+                                           : 0;
+  if (!noaccess && !attrs)
+    return STATUS_INVALID_PAGE_PROTECTION;
+  if (!noaccess && (protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE)))
+    attrs |= MM_PTE_UNCACHED;
+  SIZE_T pages = MDL_PAGES(mdl);
+  if (VslIsHvciEnabled()) {
+    if (want_exec) {
+      for (SIZE_T i = 0; i < pages; i++) {
+        PMMPFN p = MiGetPfn(MDL_PFNS(mdl)[i] << PAGE_SHIFT);
+        if (!p || !(p->Flags & MM_PFN_HVCI_EXEC))
+          return STATUS_INVALID_PAGE_PROTECTION;
+      }
     }
-    return STATUS_SUCCESS;
+    else if (base == PAGE_READWRITE) {
+      for (SIZE_T i = 0; i < pages; i++) {
+        PMMPFN p = MiGetPfn(MDL_PFNS(mdl)[i] << PAGE_SHIFT);
+        if (p && (p->Flags & MM_PFN_HVCI_EXEC))
+          return STATUS_INVALID_PAGE_PROTECTION;
+      }
+    }
+  }
+  ULONG64 *root = MiKernelRoot();
+  SIZE_T idx = 0;
+#ifdef __x86_64__
+  BOOLEAN any = FALSE;
+  BOOLEAN has_global = FALSE;
+  ULONG_PTR first_va = 0;
+  ULONG_PTR last_va = 0;
+
+  while (idx < pages) {
+    SIZE_T chunk = 512 - ((va >> PAGE_SHIFT) & 0x1FF);
+    if (chunk > pages - idx)
+      chunk = pages - idx;
+    ULONG64 *pte = MiWalk(root, va, TRUE, 3);
+    if (pte) {
+      for (SIZE_T i = 0; i < chunk; i++) {
+        ULONG64 pfn_bits =
+          ((ULONG64)MDL_PFNS(mdl)[idx + i] << PAGE_SHIFT) & MM_PTE_ADDR_MASK;
+        ULONG64 nv = noaccess ? pfn_bits : (pfn_bits | attrs | MM_PTE_VALID);
+        ULONG64 e = pte[i];
+        if (e == nv)
+          continue;
+        if (e & MM_PTE_VALID) {
+          ULONG_PTR pva = va + (i << PAGE_SHIFT);
+          if (!any)
+            first_va = pva;
+          last_va = pva;
+          any = TRUE;
+          if (e & MM_PTE_GLOBAL)
+            has_global = TRUE;
+          if (!(nv & MM_PTE_VALID) ||
+              (nv & MM_PTE_ADDR_MASK) != (e & MM_PTE_ADDR_MASK)) {
+            MiForgetLeafPfn(e, pva);
+          }
+        }
+        pte[i] = nv;
+      }
+    }
+    va += chunk << PAGE_SHIFT;
+    idx += chunk;
+  }
+  if (any) {
+    MiFlushTlbKernelRange(first_va, ((last_va - first_va) >> PAGE_SHIFT) + 1,
+                          has_global);
+  }
+#else
+  while (idx < pages) {
+    SIZE_T chunk = 512 - ((va >> PAGE_SHIFT) & 0x1FF);
+    if (chunk > pages - idx)
+      chunk = pages - idx;
+    if (chunk > 64)
+      chunk = 64;
+    ULONG64 vals[64];
+    for (SIZE_T i = 0; i < chunk; i++) {
+      ULONG64 pfn_bits =
+        ((ULONG64)MDL_PFNS(mdl)[idx + i] << PAGE_SHIFT) & MM_PTE_ADDR_MASK;
+      vals[i] = noaccess ? pfn_bits : (pfn_bits | attrs | MM_PTE_VALID);
+    }
+    ULONG64 *pte = MiWalk(root, va, TRUE, 3);
+    if (pte)
+      MiRewritePtes(pte, va, chunk, vals, 0);
+    va += chunk << PAGE_SHIFT;
+    idx += chunk;
+  }
+#endif
+  return STATUS_SUCCESS;
 }
 
 /*
@@ -256,7 +397,7 @@ static void map_mdl_at(PUCHAR base, SIZE_T room, PMDL mdl, ULONG64 attrs)
         pages = room;
     unmap_range(base, room);
     for (SIZE_T i = 0; i < pages; i++)
-        MiMapPage(MiKernelRoot(), (ULONG_PTR)base + i * PAGE_SIZE, MDL_PFNS(mdl)[i] << PAGE_SHIFT, attrs);
+        MiMapPageView(MiKernelRoot(), (ULONG_PTR)base + i * PAGE_SIZE, MDL_PFNS(mdl)[i] << PAGE_SHIFT, attrs);
 }
 
 PVOID NTAPI MmAllocateMappingAddress(SIZE_T bytes, ULONG tag)
