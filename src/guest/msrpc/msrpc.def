@@ -2,10 +2,54 @@ LIBRARY msrpc.sys
 EXPORTS
     DllInitialize PRIVATE
     DllUnload PRIVATE
+    I_RpcAllocate
+    I_RpcCompleteAndFree
+    I_RpcExceptionFilter
+    I_RpcFreeBuffer
+    I_RpcFreePipeBuffer
+    I_RpcGetBuffer
+    I_RpcGetBufferWithObject
+    I_RpcGetCompleteAndFreeRoutine
     MesDecodeBufferHandleCreate
     MesEncodeIncrementalHandleCreate
     MesHandleFree
     MesIncrementalHandleReset
+    NDRCContextBinding
+    NDRCContextMarshall
+    NDRCContextUnmarshall
+    Ndr64AsyncClientCall
+    NdrAllocate
+    NdrAsyncClientCall
+    NdrClientCall2
+    NdrClientCall3
+    NdrClientContextMarshall
+    NdrClientContextUnmarshall
+    NdrClientInitialize
+    NdrClientInitializeNew
     NdrMesTypeDecode3
     NdrMesTypeEncode3
+    RpcAsyncCancelCall
+    RpcAsyncCompleteCall
+    RpcAsyncGetCallStatus
+    RpcAsyncInitializeHandle
+    RpcBindingBind
+    RpcBindingCopy
+    RpcBindingCreateW
+    RpcBindingFree
+    RpcBindingReset
+    RpcBindingSetAuthInfoExW
+    RpcBindingSetAuthInfoW
+    RpcBindingSetOption
+    RpcBindingUnbind
     RpcExceptionFilter
+    RpcRaiseException
+    RpcSsDestroyClientContext
+    RpcStringFreeW
+    UuidCompare
+    UuidCreate
+    UuidCreateNil
+    UuidCreateSequential
+    UuidEqual
+    UuidFromStringW
+    UuidIsNil
+    UuidToStringW

@@ -2,16 +2,6 @@
 
 #define NDR_POOL_TAG 'McpR'
 
-#define RPC_NT_INVALID_TAG ((NTSTATUS)0xC0020022L)
-#define RPC_NT_INVALID_BOUND ((NTSTATUS)0xC0020023L)
-#define RPC_NT_UNSUPPORTED_TYPE ((NTSTATUS)0xC0020041L)
-#define RPC_NT_INTERNAL_ERROR ((NTSTATUS)0xC0020043L)
-#define RPC_NT_SS_IN_NULL_CONTEXT ((NTSTATUS)0xC0030004L)
-#define RPC_NT_NULL_REF_POINTER ((NTSTATUS)0xC0030009L)
-#define RPC_NT_ENUM_VALUE_OUT_OF_RANGE ((NTSTATUS)0xC003000AL)
-#define RPC_NT_BYTE_COUNT_TOO_SMALL ((NTSTATUS)0xC003000BL)
-#define RPC_NT_BAD_STUB_DATA ((NTSTATUS)0xC003000CL)
-
 void *NdrpPoolAllocate(SIZE_T size)
 {
     return ExAllocatePool2(POOL_FLAG_PAGED, size ? size : 1, NDR_POOL_TAG);
@@ -29,27 +19,9 @@ void NdrpPoolFree(void *memory)
  */
 DECLSPEC_NORETURN void RPC_ENTRY RpcRaiseException(RPC_STATUS status)
 {
-    static const struct {
-        RPC_STATUS Error;
-        NTSTATUS Status;
-    } map[] = {
-        {RPC_S_OUT_OF_MEMORY, STATUS_NO_MEMORY},
-        {RPC_S_INVALID_ARG, STATUS_INVALID_PARAMETER},
-        {RPC_X_INVALID_BUFFER, STATUS_INVALID_USER_BUFFER},
-        {RPC_S_UNSUPPORTED_TYPE, RPC_NT_UNSUPPORTED_TYPE},
-        {RPC_S_INVALID_TAG, RPC_NT_INVALID_TAG},
-        {RPC_S_INVALID_BOUND, RPC_NT_INVALID_BOUND},
-        {RPC_S_INTERNAL_ERROR, RPC_NT_INTERNAL_ERROR},
-        {RPC_X_SS_IN_NULL_CONTEXT, RPC_NT_SS_IN_NULL_CONTEXT},
-        {RPC_X_NULL_REF_POINTER, RPC_NT_NULL_REF_POINTER},
-        {RPC_X_ENUM_VALUE_OUT_OF_RANGE, RPC_NT_ENUM_VALUE_OUT_OF_RANGE},
-        {RPC_X_BYTE_COUNT_TOO_SMALL, RPC_NT_BYTE_COUNT_TOO_SMALL},
-        {RPC_X_BAD_STUB_DATA, RPC_NT_BAD_STUB_DATA},
-    };
-    for (ULONG i = 0; i < RTL_NUMBER_OF(map); i++)
-        if (map[i].Error == status)
-            ExRaiseStatus(map[i].Status);
+  if ((LONG)status < 0)
     ExRaiseStatus((NTSTATUS)status);
+  ExRaiseStatus(KrpcMapWin32ToNtStatus(status));
 }
 
 /* ------------------------------------------------------------------ simple types */
@@ -135,12 +107,6 @@ BOOL NdrpInBuffer(PMIDL_STUB_MESSAGE m, const void *memory)
 const NDR_OLE_HOOKS *NdrpOleHooks(void)
 {
     return nullptr;
-}
-
-/* a context handle belongs to a call and its binding, a serialized type has neither. */
-void NdrpContextHandle(NDRC *c, uchar **memory, PFORMAT_STRING format)
-{
-    NDR_RAISE(RPC_X_SS_IN_NULL_CONTEXT);
 }
 
 /* ------------------------------------------------------------------ full pointers */

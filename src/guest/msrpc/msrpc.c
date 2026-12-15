@@ -3,14 +3,6 @@
 #define MES_POOL_TAG 'McpR'
 #define MES_SIGNATURE 0x5C5B5351
 
-#define RPC_NT_UNSUPPORTED_TRANS_SYN ((NTSTATUS)0xC002001FL)
-#define RPC_NT_INVALID_BOUND ((NTSTATUS)0xC0020023L)
-#define RPC_NT_UNSUPPORTED_TYPE ((NTSTATUS)0xC0020041L)
-#define RPC_NT_INTERNAL_ERROR ((NTSTATUS)0xC0020043L)
-#define RPC_NT_NULL_REF_POINTER ((NTSTATUS)0xC0030009L)
-#define RPC_NT_BAD_STUB_DATA ((NTSTATUS)0xC003000CL)
-
-/* the newest stub version the runtime of 26300 walks. */
 #define NDR_VERSION_NEWEST 0xA000C
 
 typedef enum { MES_ENCODE, MES_DECODE, MES_ENCODE_NDR64, MES_DECODE_NDR64 } MIDL_ES_CODE;
@@ -229,7 +221,7 @@ static const GUID g_syntax_ndr64 = {0x71710533, 0xBEBA, 0x4937, {0x83, 0x19, 0xB
 /*
  * the common type header starts a serialized buffer once, whatever number of objects follow: version, byte order, its
  * length, a filler. version 2 goes on with the transfer syntax of the objects, 64 bytes in all, and that syntax
- * settles how the handle decodes. Ndr64pCommonTypeHeaderUnmarshall of msrpc 26300.
+ * settles how the handle decodes. Ndr64pCommonTypeHeaderUnmarshall of msrpc.
  */
 static void common_header_read(MES_HANDLE *h)
 {
@@ -301,7 +293,7 @@ static void walk_end(MES_HANDLE *h)
 /*
  * one object goes out as the common header, when the buffer has none yet, then eight bytes that hold the length of
  * what follows, then the object, padded to eight. an incremental handle is asked for the bytes after they are counted
- * and told when they are written. NdrMesTypeEncode2 of msrpc 26300.
+ * and told when they are written. NdrMesTypeEncode2 of msrpc.
  */
 static void type_encode(MES_HANDLE *h, const MIDL_TYPE_PICKLING_INFO *info, PMIDL_STUB_DESC desc,
                         PFORMAT_STRING format, void *object)
@@ -377,7 +369,7 @@ static void type_encode(MES_HANDLE *h, const MIDL_TYPE_PICKLING_INFO *info, PMID
     }
 }
 
-/* NdrMesTypeDecode2 of msrpc 26300: the reverse, for an object the caller holds or, for a pointer type, receives. */
+/* NdrMesTypeDecode2 of msrpc: the reverse, for an object the caller holds or, for a pointer type, receives. */
 static void type_decode(MES_HANDLE *h, const MIDL_TYPE_PICKLING_INFO *info, PMIDL_STUB_DESC desc,
                         PFORMAT_STRING format, void *object)
 {
@@ -463,7 +455,7 @@ NTSTATUS NTAPI DllUnload(void)
     return STATUS_SUCCESS;
 }
 
-/* a library of the kernel and nothing more: started as a driver it refuses, as DriverEntry of msrpc 26300 does. */
+/* a library of the kernel and nothing more: started as a driver it refuses, as DriverEntry of msrpc does. */
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 {
     (void)driver;
