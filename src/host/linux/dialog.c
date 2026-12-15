@@ -596,20 +596,33 @@ uint64_t mime_ui_dialog(const MimeShellDialog *d)
     return MIME_HC_STATUS_OK;
 }
 
-void mime_ui_show_error(const char *title, const char *instruction, const char *content)
-{
-    if (!has_display())
-        return;
-    MimeShellDialog d = {
-        .id = __atomic_add_fetch(&g_host_dialog_id, 1, __ATOMIC_RELAXED),
-        .kind = MIME_DIALOG_ERROR,
-    };
-    mime_utf8_to_utf16(d.title, MIME_ARRAY_COUNT(d.title), title && title[0] ? title : "Mime");
-    if (instruction && instruction[0])
-        mime_utf8_to_utf16(d.instruction, MIME_ARRAY_COUNT(d.instruction), instruction);
-    if (content && content[0])
-        mime_utf8_to_utf16(d.content, MIME_ARRAY_COUNT(d.content), content);
-    show(&d);
+static void show_message(uint32_t kind, const char *title,
+                         const char *instruction, const char *content) {
+  if (!has_display())
+    return;
+
+  MimeShellDialog d = {
+    .id = __atomic_add_fetch(&g_host_dialog_id, 1, __ATOMIC_RELAXED),
+    .kind = kind,
+  };
+  mime_utf8_to_utf16(d.title, MIME_ARRAY_COUNT(d.title),
+                     title && title[0] ? title : "Mime");
+  if (instruction && instruction[0])
+    mime_utf8_to_utf16(d.instruction, MIME_ARRAY_COUNT(d.instruction),
+                       instruction);
+  if (content && content[0])
+    mime_utf8_to_utf16(d.content, MIME_ARRAY_COUNT(d.content), content);
+  show(&d);
+}
+
+void mime_ui_show_error(const char *title, const char *instruction,
+                        const char *content) {
+  show_message(MIME_DIALOG_ERROR, title, instruction, content);
+}
+
+void mime_ui_show_info(const char *title, const char *instruction,
+                       const char *content) {
+  show_message(MIME_DIALOG_INFO, title, instruction, content);
 }
 
 uint32_t mime_ui_progress_open(const char *title, const char *instruction, const char *content, int32_t permille)

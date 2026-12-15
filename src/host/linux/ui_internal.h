@@ -40,6 +40,8 @@ uint64_t mime_ui_dialog(const MimeShellDialog *dialog);
 int mime_ui_ask(const char *title, const char *instruction, const char *content, const char *allow_label,
                 const char *deny_label);
 void mime_ui_show_error(const char *title, const char *instruction, const char *content);
+void mime_ui_show_info(const char *title, const char *instruction,
+                       const char *content);
 uint32_t mime_ui_progress_open(const char *title, const char *instruction, const char *content, int32_t permille);
 void mime_ui_progress_update(uint32_t id, const char *instruction, const char *content, int32_t permille);
 void mime_ui_progress_close(uint32_t id);
@@ -56,7 +58,6 @@ void mime_app_id_for(const char *aumid, char *out, size_t size);
 void mime_launcher_window_seen(uint32_t id, uint32_t process_id);
 void mime_launcher_window_gone(uint32_t id);
 void mime_launcher_process_gone(uint32_t process_id);
-/* presence.c: the host processes Discord detects guest programs by, one for each guest process with windows. */
 void mime_presence_window(uint32_t id, uint32_t process_id, const uint16_t *image, uint32_t chars);
 void mime_presence_window_gone(uint32_t id);
 void mime_presence_process_gone(uint32_t process_id);

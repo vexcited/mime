@@ -120,6 +120,11 @@ struct MimeWlWindow {
     Buffer *buffers[MAX_BUFFERS];
     bool starved;
     int attached_w, attached_h; /* the size of the buffer on the surface, 0 with none. */
+    struct wl_surface *back_surface;
+    struct wl_subsurface *back_subsurface;
+    struct wp_viewport *back_viewport;
+    Buffer *back_buffers[MAX_BUFFERS];
+    int back_attached_w, back_attached_h;
     struct zwp_locked_pointer_v1 *locked;
     struct zwp_confined_pointer_v1 *confined;
     bool has_area;
@@ -602,13 +607,18 @@ static void buffer_drop(Buffer *b)
         buffer_free(b);
 }
 
-static void drop_buffers(MimeWlWindow *w)
+static void drop_buffer_set(Buffer **buffers)
 {
     for (int i = 0; i < MAX_BUFFERS; i++) {
-        if (w->buffers[i])
-            buffer_drop(w->buffers[i]);
-        w->buffers[i] = nullptr;
+        if (buffers[i])
+            buffer_drop(buffers[i]);
+        buffers[i] = nullptr;
     }
+}
+
+static void drop_buffers(MimeWlWindow *w)
+{
+    drop_buffer_set(w->buffers);
     w->starved = false;
     w->attached_w = w->attached_h = 0;
 }
@@ -652,6 +662,25 @@ static MimeRect rect_or(MimeRect a, MimeRect b)
                       MIME_MAX(a.bottom, b.bottom)};
 }
 
+static void ready_buffer_set(MimeWlWindow *w, Buffer **buffers, int width, int height)
+{
+    int room = -1;
+    bool has = false;
+    for (int i = 0; i < MAX_BUFFERS; i++) {
+        Buffer *b = buffers[i];
+        if (b && (b->width != width || b->height != height) && !buffer_resize(b, width, height)) {
+            buffer_drop(b);
+            b = buffers[i] = nullptr;
+        }
+        if (!b)
+            room = i;
+        else if (!b->busy)
+            has = true;
+    }
+    if (!has && room >= 0)
+        buffers[room] = buffer_new(w, width, height);
+}
+
 /*
  * makes the buffer the next frame of the window is drawn in. one of a size the window had no buffer of takes its
  * time, which the one who draws does not spend with the lock of the pixels it draws.
@@ -662,40 +691,23 @@ void mime_wl_window_ready(MimeWlWindow *w)
         return;
     int width, height;
     mime_wl_window_get_pixels(w, &width, &height);
-    int room = -1;
-    bool has = false;
-    for (int i = 0; i < MAX_BUFFERS; i++) {
-        Buffer *b = w->buffers[i];
-        if (b && (b->width != width || b->height != height) && !buffer_resize(b, width, height)) {
-            buffer_drop(b);
-            b = w->buffers[i] = nullptr;
-        }
-        if (!b)
-            room = i;
-        else if (!b->busy)
-            has = true;
-    }
-    if (!has && room >= 0)
-        w->buffers[room] = buffer_new(w, width, height);
+    ready_buffer_set(w, w->buffers, width, height);
+    if (w->back_attached_w || w->back_attached_h)
+        ready_buffer_set(w, w->back_buffers, width, height);
 }
 
-bool mime_wl_window_frame(MimeWlWindow *w, const MimeRect *damage, MimeWlFrame *frame)
+static bool pick_frame(MimeWlWindow *w, Buffer **buffers, const MimeRect *damage, MimeWlFrame *frame)
 {
-    /* a popup the compositor took away is mapped again by its next frame. */
-    if (w->shown && !w->xdg && !w->layer && w->kind != MIME_WL_BARE)
-        map(w);
-    if (!w->shown || !w->configured || !w->surface)
-        return false;
     int width, height;
     mime_wl_window_get_pixels(w, &width, &height);
     MimeRect whole = {0, 0, width, height};
     Buffer *pick = nullptr;
     int room = -1;
     for (int i = 0; i < MAX_BUFFERS; i++) {
-        Buffer *b = w->buffers[i];
+        Buffer *b = buffers[i];
         if (b && (b->width != width || b->height != height) && !buffer_resize(b, width, height)) {
             buffer_drop(b);
-            b = w->buffers[i] = nullptr;
+            b = buffers[i] = nullptr;
         }
         if (!b) {
             room = i;
@@ -709,7 +721,7 @@ bool mime_wl_window_frame(MimeWlWindow *w, const MimeRect *damage, MimeWlFrame *
             pick = b;
     }
     if (!pick && room >= 0)
-        pick = w->buffers[room] = buffer_new(w, width, height);
+        pick = buffers[room] = buffer_new(w, width, height);
     if (!pick) {
         w->starved = true;
         return false;
@@ -722,15 +734,31 @@ bool mime_wl_window_frame(MimeWlWindow *w, const MimeRect *damage, MimeWlFrame *
     return true;
 }
 
-static void apply_viewport(MimeWlWindow *w, int width)
+bool mime_wl_window_frame(MimeWlWindow *w, const MimeRect *damage, MimeWlFrame *frame)
 {
-    if (w->viewport) {
-        wp_viewport_set_destination(w->viewport, drawn_w(w), drawn_h(w));
+    /* a popup the compositor took away is mapped again by its next frame. */
+    if (w->shown && !w->xdg && !w->layer && w->kind != MIME_WL_BARE)
+        map(w);
+    if (!w->shown || !w->configured || !w->surface)
+        return false;
+    return pick_frame(w, w->buffers, damage, frame);
+}
+
+static void apply_surface_viewport(const MimeWlWindow *w, struct wl_surface *surface, struct wp_viewport *viewport,
+                                   int width)
+{
+    if (viewport) {
+        wp_viewport_set_destination(viewport, drawn_w(w), drawn_h(w));
     } else {
         /* whole scales alone without a viewport. */
         int scale = MIME_MAX(1, width / MIME_MAX(drawn_w(w), 1));
-        wl_surface_set_buffer_scale(w->surface, scale);
+        wl_surface_set_buffer_scale(surface, scale);
     }
+}
+
+static void apply_viewport(MimeWlWindow *w, int width)
+{
+    apply_surface_viewport(w, w->surface, w->viewport, width);
 }
 
 void mime_wl_window_commit(MimeWlWindow *w, const MimeWlFrame *frame, const MimeRect *damage)
@@ -786,9 +814,112 @@ bool mime_wl_window_attached(const MimeWlWindow *w)
 
 void mime_wl_window_stale(MimeWlWindow *w)
 {
-    for (int i = 0; i < MAX_BUFFERS; i++)
+    for (int i = 0; i < MAX_BUFFERS; i++) {
         if (w->buffers[i])
             w->buffers[i]->whole = true;
+        if (w->back_buffers[i])
+            w->back_buffers[i]->whole = true;
+    }
+}
+
+struct wl_subsurface *mime_wl_window_back_subsurface(const MimeWlWindow *w)
+{
+    return w->back_subsurface;
+}
+
+bool mime_wl_window_back_attached(const MimeWlWindow *w)
+{
+    int width, height;
+    mime_wl_window_get_pixels(w, &width, &height);
+    return w->back_attached_w == width && w->back_attached_h == height;
+}
+
+bool mime_wl_window_back_frame(MimeWlWindow *w, const MimeRect *damage, MimeWlFrame *frame, bool *created)
+{
+    if (created)
+        *created = false;
+    if (!w->shown || !w->configured || !w->surface || !g.subcompositor)
+        return false;
+    if (!w->back_surface) {
+        struct wl_surface *surface = wl_compositor_create_surface(g.compositor);
+        struct wl_subsurface *subsurface =
+            surface ? wl_subcompositor_get_subsurface(g.subcompositor, surface, w->surface) : nullptr;
+        if (!subsurface) {
+            if (surface)
+                wl_surface_destroy(surface);
+            return false;
+        }
+        wl_subsurface_set_sync(subsurface);
+        wl_subsurface_set_position(subsurface, 0, 0);
+        struct wl_region *empty = wl_compositor_create_region(g.compositor);
+        wl_surface_set_input_region(surface, empty);
+        wl_region_destroy(empty);
+        w->back_surface = surface;
+        w->back_subsurface = subsurface;
+        w->back_viewport = g.viewporter ? wp_viewporter_get_viewport(g.viewporter, surface) : nullptr;
+        if (created)
+            *created = true;
+    }
+    return pick_frame(w, w->back_buffers, damage, frame);
+}
+
+void mime_wl_window_back_opaque(MimeWlWindow *w, const MimeWlFrame *frame, const MimeRect *adds, int add_count,
+                                const MimeRect *cuts, int cut_count)
+{
+    if (!w->back_surface)
+        return;
+    struct wl_region *region = wl_compositor_create_region(g.compositor);
+    double scale = drawn_w(w) > 0 ? (double)frame->width / drawn_w(w) : 1.0;
+    if (adds && add_count > 0) {
+        for (int i = 0; i < add_count; i++) {
+            int left = (int)ceil(adds[i].left / scale), top = (int)ceil(adds[i].top / scale);
+            int right = (int)floor(adds[i].right / scale), bottom = (int)floor(adds[i].bottom / scale);
+            if (right > left && bottom > top)
+                wl_region_add(region, left, top, right - left, bottom - top);
+        }
+        for (int i = 0; i < cut_count; i++) {
+            int left = (int)floor(cuts[i].left / scale), top = (int)floor(cuts[i].top / scale);
+            int right = (int)ceil(cuts[i].right / scale), bottom = (int)ceil(cuts[i].bottom / scale);
+            if (right > left && bottom > top)
+                wl_region_subtract(region, left, top, right - left, bottom - top);
+        }
+    }
+    wl_surface_set_opaque_region(w->back_surface, region);
+    wl_region_destroy(region);
+}
+
+void mime_wl_window_back_commit(MimeWlWindow *w, const MimeWlFrame *frame, const MimeRect *damage)
+{
+    if (!w->back_surface)
+        return;
+    Buffer *b = frame->buffer;
+    b->busy = true;
+    b->whole = false;
+    b->stale = (MimeRect){};
+    wl_surface_attach(w->back_surface, b->buffer, 0, 0);
+    w->back_attached_w = frame->width;
+    w->back_attached_h = frame->height;
+    if (damage && damage->right > damage->left && damage->bottom > damage->top)
+        wl_surface_damage_buffer(w->back_surface, damage->left, damage->top, damage->right - damage->left,
+                                 damage->bottom - damage->top);
+    else
+        wl_surface_damage_buffer(w->back_surface, 0, 0, frame->width, frame->height);
+    apply_surface_viewport(w, w->back_surface, w->back_viewport, frame->width);
+    wl_surface_commit(w->back_surface);
+}
+
+void mime_wl_window_back_hide(MimeWlWindow *w)
+{
+    bool attached = w->back_attached_w || w->back_attached_h;
+    if (w->back_surface && attached) {
+        struct wl_region *empty = wl_compositor_create_region(g.compositor);
+        wl_surface_set_opaque_region(w->back_surface, empty);
+        wl_region_destroy(empty);
+        wl_surface_attach(w->back_surface, nullptr, 0, 0);
+        wl_surface_commit(w->back_surface);
+    }
+    drop_buffer_set(w->back_buffers);
+    w->back_attached_w = w->back_attached_h = 0;
 }
 
 void mime_wl_window_commit_state(MimeWlWindow *w)
@@ -1450,6 +1581,7 @@ static void unmap(MimeWlWindow *w)
         w->configured = false;
     w->maximized = w->fullscreen = w->tiled = false;
     w->entered_count = 0;
+    mime_wl_window_back_hide(w);
     if (w->surface) {
         wl_surface_attach(w->surface, nullptr, 0, 0);
         wl_surface_commit(w->surface);
@@ -1496,6 +1628,12 @@ void mime_wl_window_destroy(MimeWlWindow *w)
     if (w->icon)
         wl_buffer_destroy(w->icon);
     free(w->icon_pixels);
+    if (w->back_viewport)
+        wp_viewport_destroy(w->back_viewport);
+    if (w->back_subsurface)
+        wl_subsurface_destroy(w->back_subsurface);
+    if (w->back_surface)
+        wl_surface_destroy(w->back_surface);
     if (w->fractional)
         wp_fractional_scale_v1_destroy(w->fractional);
     if (w->effect)

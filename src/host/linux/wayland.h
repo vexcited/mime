@@ -212,5 +212,12 @@ bool mime_wl_window_attached(const MimeWlWindow *w);
 void mime_wl_window_stale(MimeWlWindow *w);
 /* a commit of the surface with no new buffer, for the state of its subsurfaces. */
 void mime_wl_window_commit_state(MimeWlWindow *w);
+struct wl_subsurface *mime_wl_window_back_subsurface(const MimeWlWindow *w);
+bool mime_wl_window_back_attached(const MimeWlWindow *w);
+bool mime_wl_window_back_frame(MimeWlWindow *w, const MimeRect *damage, MimeWlFrame *frame, bool *created);
+void mime_wl_window_back_opaque(MimeWlWindow *w, const MimeWlFrame *frame, const MimeRect *adds, int add_count,
+                                const MimeRect *cuts, int cut_count);
+void mime_wl_window_back_commit(MimeWlWindow *w, const MimeWlFrame *frame, const MimeRect *damage);
+void mime_wl_window_back_hide(MimeWlWindow *w);
 
 #endif

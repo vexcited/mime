@@ -81,6 +81,7 @@ typedef struct UiWindow {
     MimeWlWindow *window;
     uint64_t draw_key; /* what the frame on screen was laid out by, see draw. */
     uint64_t opaque_key; /* what the opaque region of the surface was made of, 0 with none. */
+    uint64_t back_opaque_key;
     bool clear_drawn; /* a pixel drawn since the last whole frame shows what is behind the window. */
     MimeWinConfig config;
     bool configured;
@@ -1128,6 +1129,8 @@ static void destroy_host_window(UiWindow *w)
     mime_gpu_teardown_leave();
     w->display = 0;
     w->draw_key = 0;
+    w->opaque_key = 0;
+    w->back_opaque_key = 0;
 }
 
 /* where a popup goes in its owner's host window, which shows the owner through its fit. */
@@ -1361,6 +1364,8 @@ static bool create_host_window(UiWindow *w, const MimeWinConfig *cfg, UiWindow *
     w->says_maximized = g_says_maximized && !popup && !layer;
     w->owner = popup ? owner->id : layer ? 0 : cfg->owner_id;
     w->draw_key = 0;
+    w->opaque_key = 0;
+    w->back_opaque_key = 0;
     update_pixel_size(w);
     UiWindow *parent = !popup && !layer && cfg->owner_id ? find_window(cfg->owner_id) : nullptr;
     if (parent && parent->window)
@@ -1380,6 +1385,7 @@ static void mark_dirty(UiWindow *w)
 #define MAX_HOLES (MAX_VK_LAYERS * 4 * MIME_LAYER_HIDDEN_MAX)
 
 static int settle_layers(UiWindow *w, MimeRect *holes, bool *again);
+static void restack_layers(UiWindow *w);
 static void cut_layers(UiWindow *w);
 static void layers_drawn(UiWindow *w);
 static void reap_layers(UiWindow *w);
@@ -1645,6 +1651,8 @@ static void draw(UiWindow *w)
     w->present_queued = false;
     if (!w->pixels) {
         pthread_mutex_unlock(&w->lock);
+        mime_wl_window_back_hide(w->window);
+        w->back_opaque_key = 0;
         /* a window the guest draws nothing in, such as a popup its GPU process fills, is clear, not black. */
         if (!mime_wl_window_attached(w->window) && mime_wl_window_frame(w->window, nullptr, &frame)) {
             memset(frame.pixels, 0, (size_t)frame.stride * (size_t)frame.height);
@@ -1710,9 +1718,11 @@ static void draw(UiWindow *w)
     key = mix(key, &b.back, sizeof(b.back));
     key = mix(key, &w->config.border_color, sizeof(w->config.border_color));
     key = mix(key, &whole, sizeof(whole));
+    key = mix(key, &hole_count, sizeof(hole_count));
     key = mix(key, holes, (size_t)hole_count * sizeof(MimeRect));
     MimeRect part = frame.stale;
-    bool all = key != w->draw_key || !mime_wl_window_attached(w->window);
+    bool all = key != w->draw_key || !mime_wl_window_attached(w->window) ||
+               (hole_count > 0 && !mime_wl_window_back_attached(w->window));
     if (all) {
         mime_wl_window_stale(w->window);
         part = whole;
@@ -1727,24 +1737,44 @@ static void draw(UiWindow *w)
             mime_wl_timer(REDRAW_MS, present_main, (void *)(uintptr_t)w->id);
         return;
     }
+    MimeRect cuts[MAX_HOLES + 4];
+    int cut_count = 0;
+    for (int i = 0; i < hole_count; i++) {
+        cuts[cut_count++] = (MimeRect){(int32_t)round(fit.x + (holes[i].left - host.left) * fit.scale),
+                                       (int32_t)round(fit.y + (holes[i].top - host.top) * fit.scale),
+                                       (int32_t)round(fit.x + (holes[i].right - host.left) * fit.scale),
+                                       (int32_t)round(fit.y + (holes[i].bottom - host.top) * fit.scale)};
+    }
+    MimeWlFrame back = {};
+    MimeRect back_part = {};
+    bool back_created = false;
+    if (hole_count > 0) {
+        if (!mime_wl_window_back_frame(w->window, all ? nullptr : &damage, &back, &back_created)) {
+            pthread_mutex_unlock(&w->lock);
+            return;
+        }
+        if (back_created)
+            restack_layers(w);
+        back_part = all ? whole : back.stale;
+        fill(&back, back_part, back_part, 0);
+        for (int i = 0; i < hole_count; i++) {
+            MimeRect box = rect_and(rect_and(cuts[i], b.dst), back_part);
+            if (!rect_empty(box))
+                blit(&b, &back, box);
+        }
+    }
     w->draw_key = key;
     w->has_dirty = false;
     blit(&b, &frame, part);
     pthread_mutex_unlock(&w->lock);
     /* the pixels of the guest may show what is behind them anywhere, a layered window's do. */
     bool clear = !solid(&frame, b.dst, part);
-    w->clear_drawn = clear || (!all && w->clear_drawn);
+    bool covers_dst = part.left <= b.dst.left && part.top <= b.dst.top && part.right >= b.dst.right &&
+                      part.bottom >= b.dst.bottom;
+    w->clear_drawn = clear || (!all && !covers_dst && w->clear_drawn);
     /* clear where a layer under the window shows. */
-    MimeRect cuts[MAX_HOLES + 4];
-    int cut_count = 0;
-    for (int i = 0; i < hole_count; i++) {
-        MimeRect hole = {(int32_t)round(fit.x + (holes[i].left - host.left) * fit.scale),
-                         (int32_t)round(fit.y + (holes[i].top - host.top) * fit.scale),
-                         (int32_t)round(fit.x + (holes[i].right - host.left) * fit.scale),
-                         (int32_t)round(fit.y + (holes[i].bottom - host.top) * fit.scale)};
-        fill(&frame, hole, part, 0);
-        cuts[cut_count++] = hole;
-    }
+    for (int i = 0; i < hole_count; i++)
+        fill(&frame, cuts[i], part, 0);
     /* the corners of a window of windows 11 are round, its border follows them. */
     int radius = w->fullscreen ? 0 : (int)lround(w->config.corner_radius * fit.scale);
     MimeRect r = b.dst;
@@ -1756,8 +1786,11 @@ static void draw(UiWindow *w)
         fill(&frame, (MimeRect){r.left, r.top + radius, r.left + 1, r.bottom - radius}, part, border);
         fill(&frame, (MimeRect){r.right - 1, r.top + radius, r.right, r.bottom - radius}, part, border);
     }
-    if (radius > 0)
+    if (radius > 0) {
         round_corners(&frame, r, part, radius, border);
+        if (hole_count > 0)
+            round_corners(&back, r, back_part, radius, 0);
+    }
     for (int k = 0; radius > 0 && k < 4; k++)
         cuts[cut_count++] = (MimeRect){k & 1 ? r.right - radius : r.left, k & 2 ? r.bottom - radius : r.top,
                                        k & 1 ? r.right : r.left + radius, k & 2 ? r.bottom : r.top + radius};
@@ -1772,6 +1805,30 @@ static void draw(UiWindow *w)
     if (opaque_key != w->opaque_key)
         mime_wl_window_opaque(w->window, &frame, opaque_key ? &inside : nullptr, cuts, cut_count);
     w->opaque_key = opaque_key;
+    if (hole_count > 0) {
+        MimeRect back_adds[MAX_HOLES];
+        int add_count = 0;
+        for (int i = 0; i < hole_count; i++) {
+            MimeRect box = rect_and(cuts[i], inside);
+            if (!rect_empty(box))
+                back_adds[add_count++] = box;
+        }
+        int corner_count = cut_count - hole_count;
+        uint64_t back_opaque_key = 0;
+        if (!w->clear_drawn && add_count > 0) {
+            back_opaque_key = mix(1469598103934665603ull, back_adds, (size_t)add_count * sizeof(MimeRect));
+            back_opaque_key = mix(back_opaque_key, &cuts[hole_count], (size_t)corner_count * sizeof(MimeRect));
+            back_opaque_key = mix(back_opaque_key, &whole, sizeof(whole)) | 1;
+        }
+        if (back_opaque_key != w->back_opaque_key || back_created)
+            mime_wl_window_back_opaque(w->window, &back, back_opaque_key ? back_adds : nullptr,
+                                       back_opaque_key ? add_count : 0, &cuts[hole_count], corner_count);
+        w->back_opaque_key = back_opaque_key;
+        mime_wl_window_back_commit(w->window, &back, all ? nullptr : &damage);
+    } else {
+        mime_wl_window_back_hide(w->window);
+        w->back_opaque_key = 0;
+    }
     mime_wl_window_commit(w->window, &frame, all ? nullptr : &damage);
     if (w->vk)
         layers_drawn(w);
@@ -2494,6 +2551,11 @@ static void restack_layers(UiWindow *w)
             else
                 wl_subsurface_place_above(w->vk_layers[best].subsurface, next);
             next = w->vk_layers[best].surface;
+        }
+        if (under) {
+            struct wl_subsurface *back = w->window ? mime_wl_window_back_subsurface(w->window) : nullptr;
+            if (back)
+                wl_subsurface_place_below(back, next);
         }
     }
 }
