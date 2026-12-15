@@ -28,6 +28,7 @@ struct MvkConnection {
 
     /* handle-table chunks never move, allowing recording threads to read while new handles are bound. */
     uint64_t **handle_chunks;
+    uint64_t *handle_chunk0;
     struct {
         uint64_t handle, id;
     } *reverse;        /* host handle to guest id, open addressing. */
@@ -64,7 +65,11 @@ struct MvkConnection {
 
     /* command buffers recorded asynchronously since the last submission, newest first; see vulkan.c. */
     struct MvkRecord *records;
+    struct MvkRecord *record_free;
+    uint32_t record_free_count;
     uint32_t records_pending;
+    uint32_t record_waiters;
+    bool has_secondary;
     pthread_mutex_t record_lock;
     pthread_cond_t record_done;
     /* the command pool of each command buffer, open addressing. */
@@ -78,7 +83,10 @@ struct MvkConnection {
     pthread_t watcher;
     bool watching;
     volatile bool watch_stop;
+    bool watch_in_vk;
+    bool wake_pending;
     pthread_mutex_t watch_lock;
+    pthread_cond_t watch_cond;
     pthread_cond_t watch_round;
     struct MvkWatch *watches;
     uint32_t watch_count, watch_capacity;
@@ -115,6 +123,8 @@ typedef struct MvkCall {
     MvkCallHeader header;
     MvkEncoder out;
     int replying;
+    bool submit_follows;
+    bool record_follows;
 } MvkCall;
 
 typedef void (*MvkRun)(MvkCall *c);
@@ -182,6 +192,7 @@ VkResult mvk_d12pipe_compute(MvkConnection *c, VkDevice device, VkPipelineCache 
 void mvk_d12pipe_touch(MvkConnection *c, uint64_t pipeline_id);
 void mvk_d12pipe_forget_pipeline(MvkConnection *c, uint64_t pipeline_id);
 void mvk_d12pipe_forget_layout(MvkConnection *c, VkPipelineLayout layout);
+void mvk_d12pipe_forget_cache(MvkConnection *c, VkPipelineCache cache);
 void mvk_d12pipe_close(MvkConnection *c);
 
 /* vkwsi.c: surfaces and swapchains. */
@@ -233,6 +244,7 @@ void mvk_share_import_memory(MvkCall *call);
 void mvk_share_export_semaphore(MvkCall *call);
 void mvk_share_import_semaphore(MvkCall *call);
 void mvk_mirror_refresh(MvkConnection *c, VkSemaphore semaphore);
+void mvk_mirror_arm(MvkConnection *c, VkSemaphore semaphore, uint64_t value);
 /* stops watching a semaphore before it is destroyed, waiting out a watcher that may still read it. */
 void mvk_unwatch(MvkConnection *c, VkSemaphore semaphore);
 

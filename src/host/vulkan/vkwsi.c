@@ -885,14 +885,10 @@ void mime_vk_window_lost(uint32_t id)
         pthread_mutex_lock(&p->lock);
         p->generation++;
         p->attached = false;
-        /* the presenting thread's last present may still use the host swapchain: the queues go idle first. */
-        if (p->surface || has_window_images(p)) {
-            MvkConnection *c = p->conn;
-            pthread_mutex_lock(&c->queue_lock);
-            c->fn.vkDeviceWaitIdle(c->device);
-            pthread_mutex_unlock(&c->queue_lock);
-            drop_surface(c, p);
-        }
+        /* the presenting thread's last present may still use the host swapchain: its frames go idle first. a
+         * device-wide wait here can poll on the display and needs this thread, which is the event loop. */
+        if (p->surface || has_window_images(p))
+            drop_surface(p->conn, p);
         pthread_mutex_unlock(&p->lock);
     }
     pthread_mutex_unlock(&g_presenters_lock);

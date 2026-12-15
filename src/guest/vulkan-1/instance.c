@@ -1120,7 +1120,8 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice 
  * programs ask for the memory budget every frame, and a reply waits behind everything the ring holds. so the last
  * one stands for a moment, unless the process allocated or freed memory since.
  */
-#define BUDGET_AGE_MS 30
+#define BUDGET_AGE_MS 100
+#define BUDGET_MIN_AGE_MS 16
 
 static SRWLOCK g_budget_lock = SRWLOCK_INIT;
 static LONG g_memory_generation;
@@ -1146,8 +1147,9 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice
     LONG generation = InterlockedCompareExchange(&g_memory_generation, 0, 0);
     if (budget) {
         AcquireSRWLockShared(&g_budget_lock);
-        BOOL fresh = g_budget.physical == physical && g_budget.generation == generation &&
-                     now - g_budget.tick < BUDGET_AGE_MS;
+        ULONGLONG age = now - g_budget.tick;
+        BOOL fresh = g_budget.physical == physical &&
+                     (age < BUDGET_MIN_AGE_MS || (g_budget.generation == generation && age < BUDGET_AGE_MS));
         if (fresh) {
             memcpy(budget->heapBudget, g_budget.budget.heapBudget, sizeof(budget->heapBudget));
             memcpy(budget->heapUsage, g_budget.budget.heapUsage, sizeof(budget->heapUsage));

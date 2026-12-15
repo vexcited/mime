@@ -185,11 +185,14 @@ static void place_types(MvkConnection *c, const VkPhysicalDeviceMemoryProperties
                                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                                    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                                    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                 VK_SHARING_MODE_EXCLUSIVE};
     VkBuffer buffer;
-    if (c->fn.vkCreateBuffer(c->device, &binfo, nullptr, &buffer) != VK_SUCCESS)
-        return;
+    if (c->fn.vkCreateBuffer(c->device, &binfo, nullptr, &buffer) != VK_SUCCESS) {
+        binfo.usage &= ~VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        if (c->fn.vkCreateBuffer(c->device, &binfo, nullptr, &buffer) != VK_SUCCESS)
+            return;
+    }
     VkMemoryRequirements req;
     c->fn.vkGetBufferMemoryRequirements(c->device, buffer, &req);
     c->fn.vkDestroyBuffer(c->device, buffer, nullptr);
@@ -244,6 +247,30 @@ static bool promotable(const BudgetDevice *d, const VkMemoryAllocateInfo *info)
     return true;
 }
 
+static bool spillable(const BudgetDevice *d, const VkMemoryAllocateInfo *info)
+{
+    if (d->spill < 0)
+        return false;
+    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO ||
+            s->sType == VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO)
+            return false;
+        if (s->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+            const VkMemoryDedicatedAllocateInfo *dedicated = (const VkMemoryDedicatedAllocateInfo *)s;
+            VkMemoryRequirements req = {};
+            if (dedicated->image && d->image_requirements)
+                d->image_requirements(d->device, dedicated->image, &req);
+            else if (dedicated->buffer && d->buffer_requirements)
+                d->buffer_requirements(d->device, dedicated->buffer, &req);
+            else if (dedicated->image || dedicated->buffer)
+                return false;
+            if ((dedicated->image || dedicated->buffer) && !(req.memoryTypeBits & (1u << d->spill)))
+                return false;
+        }
+    }
+    return true;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info,
                                                       const VkAllocationCallbacks *a, VkDeviceMemory *memory)
 {
@@ -280,7 +307,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device, const VkM
          * past the budget the allocation goes to system memory, as WDDM would page it out, and the program goes on
          * slower. only with room in system memory, else the program hears what windows tells when both are full.
          */
-        int32_t spill = d->spill;
+        int32_t spill = spillable(d, info) ? d->spill : -1;
         bool room = spill >= 0 && info->allocationSize <= mime_memory_room();
         if (!room)
             warn_refused(d, (uint32_t)heap, info->allocationSize);

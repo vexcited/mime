@@ -186,7 +186,8 @@ BOOLEAN VkFastKick(ULONG64 *result)
     W32VK *v = p ? __atomic_load_n(&p->Vk, __ATOMIC_ACQUIRE) : nullptr;
     if (!v)
         return FALSE;
-    HalMimeHypercall(MIME_HC_VK_KICK, v->Connection, 0, 0, 0, 0, 0, nullptr);
+    if (__atomic_load_n(&v->Header->host_idle, __ATOMIC_ACQUIRE))
+        HalMimeHypercall(MIME_HC_VK_KICK, v->Connection, 0, 0, 0, 0, 0, nullptr);
     *result = STATUS_SUCCESS;
     return TRUE;
 }
@@ -197,7 +198,8 @@ NTSTATUS NTAPI NtGdiMimeVkKick(void)
     if (!v)
         return STATUS_INVALID_DEVICE_STATE;
     /* the host only wakes its thread for the connection, which needs nothing the kernel lock guards. */
-    HalMimeHypercallUnlocked(MIME_HC_VK_KICK, v->Connection, 0, 0, 0, 0, 0, nullptr);
+    if (__atomic_load_n(&v->Header->host_idle, __ATOMIC_ACQUIRE))
+        HalMimeHypercallUnlocked(MIME_HC_VK_KICK, v->Connection, 0, 0, 0, 0, 0, nullptr);
     return STATUS_SUCCESS;
 }
 
@@ -206,6 +208,7 @@ static NTSTATUS wait_events(MvkHeader *h, ULONG64 seen, ULONG timeout_ms)
 {
     PKEVENT event = HalMimeGetGpuEvent();
     ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_ms * 10000;
+    ULONG sleeps = 0;
     for (;;) {
         if (__atomic_load_n(&h->events, __ATOMIC_ACQUIRE) != seen)
             return STATUS_SUCCESS;
@@ -216,10 +219,12 @@ static NTSTATUS wait_events(MvkHeader *h, ULONG64 seen, ULONG timeout_ms)
             return STATUS_SUCCESS;
         if (timeout_ms != 0xFFFFFFFF && KeQueryInterruptTime() >= deadline)
             return STATUS_TIMEOUT;
-        LARGE_INTEGER t = {.QuadPart = -100000}; /* 10 ms. */
+        LARGE_INTEGER t = {.QuadPart = sleeps < 4 ? -5000 : -100000};
         NTSTATUS s = KeWaitForSingleObject(event, UserRequest, UserMode, FALSE, &t);
         if (s != STATUS_SUCCESS && s != STATUS_TIMEOUT)
             return s;
+        if (s == STATUS_TIMEOUT)
+            sleeps++;
     }
 }
 
@@ -237,6 +242,7 @@ NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_ms)
         return wait_events(h, serial & ~MVK_WAIT_EVENTS, timeout_ms);
     PKEVENT event = HalMimeGetGpuEvent();
     ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_ms * 10000;
+    ULONG sleeps = 0;
     for (;;) {
         if (__atomic_load_n(&h->done, __ATOMIC_ACQUIRE) >= serial)
             break;
@@ -248,10 +254,12 @@ NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_ms)
             break;
         if (timeout_ms != 0xFFFFFFFF && KeQueryInterruptTime() >= deadline)
             return STATUS_TIMEOUT;
-        LARGE_INTEGER t = {.QuadPart = -100000}; /* 10 ms. */
+        LARGE_INTEGER t = {.QuadPart = sleeps < 4 ? -2500 : -10000};
         NTSTATUS s = KeWaitForSingleObject(event, UserRequest, UserMode, FALSE, &t);
         if (s != STATUS_SUCCESS && s != STATUS_TIMEOUT)
             return s;
+        if (s == STATUS_TIMEOUT)
+            sleeps++;
     }
     ULONG64 expected = serial;
     __atomic_compare_exchange_n(&h->wait_serial, &expected, 0, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);

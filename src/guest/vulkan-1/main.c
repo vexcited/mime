@@ -243,16 +243,21 @@ static uint64_t submit(MvkEncoder *e, uint32_t reply, uint32_t reply_size)
     if (MVK_RING_SIZE - at < size) {
         /* pad the end of the ring with a nop when one fits. */
         if (MVK_RING_SIZE - at >= sizeof(MvkCallHeader)) {
-            MvkCallHeader nop = {MVK_OP_NOP, MVK_RING_SIZE - at, serial, MVK_NO_REPLY, 0};
+            MvkCallHeader nop = {MVK_OP_NOP, MVK_RING_SIZE - at, serial - 1, MVK_NO_REPLY, 0};
             memcpy(g_ring + at, &nop, sizeof(nop));
         }
         put += MVK_RING_SIZE - at;
         at = 0;
     }
     memcpy(g_ring + at, e->start, size);
+#if defined(__x86_64__) || defined(__i386__)
     __atomic_store_n(&g_header->put, put + size, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&g_ring_lock);
-    if (__atomic_load_n(&g_header->host_idle, __ATOMIC_SEQ_CST))
+#else
+    __atomic_store_n(&g_header->put, put + size, __ATOMIC_SEQ_CST);
+    ReleaseSRWLockExclusive(&g_ring_lock);
+#endif
+    if (__builtin_expect(__atomic_load_n(&g_header->host_idle, __ATOMIC_ACQUIRE) != 0, 0))
         NtGdiMimeVkKick();
     return serial;
 }
@@ -278,7 +283,7 @@ uint64_t mvk_last_serial(void)
 void mvk_wait_serial(uint64_t serial)
 {
     /* a short spin catches a quick reply without sleeping. */
-    for (unsigned i = 0; i < 2000; i++) {
+    for (unsigned i = 0; i < 16000; i++) {
         if (__atomic_load_n(&g_header->done, __ATOMIC_ACQUIRE) >= serial)
             return;
         mvk_spin(i);
@@ -291,6 +296,18 @@ void mvk_wait_serial(uint64_t serial)
 uint64_t mvk_events(void)
 {
     return g_header ? __atomic_load_n(&g_header->events, __ATOMIC_ACQUIRE) : 0;
+}
+
+void mvk_wait_events_enter(void)
+{
+    if (g_header)
+        __atomic_add_fetch(&g_header->wait_events, 1, __ATOMIC_SEQ_CST);
+}
+
+void mvk_wait_events_leave(void)
+{
+    if (g_header)
+        __atomic_sub_fetch(&g_header->wait_events, 1, __ATOMIC_RELEASE);
 }
 
 /* FALSE when no event ended the wait: the time ran out or the connection is lost. */

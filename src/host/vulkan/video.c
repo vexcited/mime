@@ -1020,6 +1020,8 @@ void mvk_video_decode(MvkCall *call)
     pthread_mutex_lock(&c->queue_lock);
     VkResult result = c->fn.vkQueueSubmit2(v->queue, 1, &submit, VK_NULL_HANDLE);
     pthread_mutex_unlock(&c->queue_lock);
+    if (result == VK_SUCCESS && signal_sem && in.signal_value)
+      mvk_mirror_arm(c, signal_sem, in.signal_value);
     mvk_check(call, result, "video decode submit");
     job->done = value;
     /* retain the picture when the codec marks it as a reference. */
