@@ -518,6 +518,10 @@ void TriggerStart(void);
 DWORD TriggerWriteInfo(HKEY service, SCM_WRITER *w);
 void ScheduleWaitRegistered(DWORD milliseconds);
 void AppInfoWaitRegistered(DWORD milliseconds);
+void SrvSvcStart(void);
+void WevtSvcStart(void);
+void NlaStart(void);
+void NlaWaitRegistered(DWORD milliseconds);
 /* a pipe value that stands for the caller of the current rpc call, for the access checks. */
 #define SCM_RPC_CALLER ((HANDLE)(LONG_PTR)-10)
 void MainCollect(void);

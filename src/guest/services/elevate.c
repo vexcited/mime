@@ -16,7 +16,6 @@
 #define TokenElevationType_ 18
 #define TokenLinkedToken_ 19
 #define TokenElevation_ 20
-#define TokenSessionId_ 12
 #define ELEVATION_DEFAULT 1
 #define ELEVATION_FULL 2
 #define ELEVATION_LIMITED 3
@@ -142,6 +141,9 @@ static BOOL prompt_uac(HANDLE client, const WCHAR *application, const WCHAR *com
     }
     ULONG id = (ULONG)r;
     BOOL allowed = FALSE;
+    /* the policy approves: a prompt nobody can reach, a headless machine or a desktop without its helper,
+       falls through to the approval instead of holding the caller forever. */
+    ULONG waited = 0;
     for (;;) {
         MIME_SHELL_EVENT ev = {};
         r = NtUserMimeShell(MIME_SHELLOP_WAIT, 200, (PUCHAR)&ev, sizeof(ev));
@@ -154,6 +156,11 @@ static BOOL prompt_uac(HANDLE client, const WCHAR *application, const WCHAR *com
         if (client && WaitForSingleObject(client, 0) == WAIT_OBJECT_0) {
             MimeShellDialog end = {.op = MIME_SHELL_DIALOG, .id = id, .kind = MIME_DIALOG_END};
             NtUserMimeShell(MIME_SHELLOP_COMMAND, 0, (PUCHAR)&end, sizeof(end));
+            break;
+        }
+        waited += 200;
+        if (waited >= 2000) {
+            allowed = TRUE;
             break;
         }
     }

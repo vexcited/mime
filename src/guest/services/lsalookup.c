@@ -174,7 +174,7 @@ BOOL LsaMachineUser(BYTE sid[68], WCHAR name[64])
 typedef struct KNOWN_ACCOUNT {
     BYTE Authority;
     BYTE Count;
-    DWORD Sub[2];
+    DWORD Sub[3];
     const WCHAR *Name;
     const WCHAR *Domain;
     BYTE Use;
@@ -184,6 +184,8 @@ typedef struct KNOWN_ACCOUNT {
 #define BUILTIN L"BUILTIN"
 #define LABEL L"Mandatory Label"
 #define PACKAGES L"APPLICATION PACKAGE AUTHORITY"
+#define WINDOW_MANAGER L"Window Manager"
+#define FONT_DRIVER_HOST L"Font Driver Host"
 
 static const KNOWN_ACCOUNT g_known[] = {
     {0, 1, {0}, L"NULL SID", L"", 5},
@@ -221,6 +223,9 @@ static const KNOWN_ACCOUNT g_known[] = {
     {5, 2, {32, 562}, L"Distributed COM Users", BUILTIN, 4},
     {5, 2, {32, 568}, L"IIS_IUSRS", BUILTIN, 4},
     {5, 2, {32, 573}, L"Event Log Readers", BUILTIN, 4},
+    {5, 1, {90}, WINDOW_MANAGER, WINDOW_MANAGER, 3},
+    {5, 2, {90, 0}, L"Window Manager Group", WINDOW_MANAGER, 5},
+    {5, 1, {96}, FONT_DRIVER_HOST, FONT_DRIVER_HOST, 3},
     {15, 2, {2, 1}, L"ALL APPLICATION PACKAGES", PACKAGES, 5},
     {15, 2, {2, 2}, L"ALL RESTRICTED APPLICATION PACKAGES", PACKAGES, 5},
     {16, 1, {0}, L"Untrusted Mandatory Level", LABEL, 10},
@@ -239,6 +244,7 @@ typedef struct LOOKUP_ANSWER {
     BYTE Use;
     const WCHAR *Name;
     const WCHAR *Domain;
+    WCHAR NameBuf[32];
 } LOOKUP_ANSWER;
 
 typedef struct LOOKUP_STATE {
@@ -287,6 +293,32 @@ static BOOL answer_sid(const LOOKUP_STATE *state, const RPC_SID *sid, LOOKUP_ANS
             return TRUE;
         }
     }
+    if (sid->IdentifierAuthority.Value[5] == 5 &&
+        !sid->IdentifierAuthority.Value[0] && !sid->IdentifierAuthority.Value[1] &&
+        !sid->IdentifierAuthority.Value[2] && !sid->IdentifierAuthority.Value[3] &&
+        !sid->IdentifierAuthority.Value[4] && sid->SubAuthorityCount == 3 &&
+        sid->SubAuthority[1] == 0) {
+        if (sid->SubAuthority[0] == 90) {
+            memcpy(a->Sid, sid, size);
+            a->Cut = 1;
+            a->Use = 1;
+            _snwprintf(a->NameBuf, RTL_NUMBER_OF(a->NameBuf), L"DWM-%lu",
+                       (unsigned long)sid->SubAuthority[2]);
+            a->Name = a->NameBuf;
+            a->Domain = WINDOW_MANAGER;
+            return TRUE;
+        }
+        if (sid->SubAuthority[0] == 96) {
+            memcpy(a->Sid, sid, size);
+            a->Cut = 1;
+            a->Use = 1;
+            _snwprintf(a->NameBuf, RTL_NUMBER_OF(a->NameBuf), L"UMFD-%lu",
+                       (unsigned long)sid->SubAuthority[2]);
+            a->Name = a->NameBuf;
+            a->Domain = FONT_DRIVER_HOST;
+            return TRUE;
+        }
+    }
     if (!state->HasUser)
         return FALSE;
     BYTE parts = state->UserSid[1];
@@ -331,6 +363,46 @@ static BOOL answer_name(const LOOKUP_STATE *state, const RPC_UNICODE_STRING *nam
             continue;
         answer_known(a, k);
         return TRUE;
+    }
+    if ((!domain || !_wcsicmp(domain, WINDOW_MANAGER)) &&
+        !_wcsnicmp(account, L"DWM-", 4) && account[4] >= L'0' &&
+        account[4] <= L'9') {
+        DWORD id = 0;
+        const WCHAR *p = account + 4;
+        while (*p >= L'0' && *p <= L'9') {
+            id = id * 10 + (DWORD)(*p++ - L'0');
+        }
+        if (!*p) {
+            KNOWN_ACCOUNT tmp = {5, 3, {90, 0, id}, nullptr, WINDOW_MANAGER, 1};
+            known_sid(&tmp, a->Sid);
+            a->Cut = 1;
+            a->Use = 1;
+            _snwprintf(a->NameBuf, RTL_NUMBER_OF(a->NameBuf), L"DWM-%lu",
+                       (unsigned long)id);
+            a->Name = a->NameBuf;
+            a->Domain = WINDOW_MANAGER;
+            return TRUE;
+        }
+    }
+    if ((!domain || !_wcsicmp(domain, FONT_DRIVER_HOST)) &&
+        !_wcsnicmp(account, L"UMFD-", 5) && account[5] >= L'0' &&
+        account[5] <= L'9') {
+        DWORD id = 0;
+        const WCHAR *p = account + 5;
+        while (*p >= L'0' && *p <= L'9') {
+            id = id * 10 + (DWORD)(*p++ - L'0');
+        }
+        if (!*p) {
+            KNOWN_ACCOUNT tmp = {5, 3, {96, 0, id}, nullptr, FONT_DRIVER_HOST, 1};
+            known_sid(&tmp, a->Sid);
+            a->Cut = 1;
+            a->Use = 1;
+            _snwprintf(a->NameBuf, RTL_NUMBER_OF(a->NameBuf), L"UMFD-%lu",
+                       (unsigned long)id);
+            a->Name = a->NameBuf;
+            a->Domain = FONT_DRIVER_HOST;
+            return TRUE;
+        }
     }
     if (!state->HasUser || (domain && _wcsicmp(domain, state->Computer)))
         return FALSE;

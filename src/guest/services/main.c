@@ -1676,6 +1676,9 @@ void entry(void)
     AppInfoStart();
     ScheduleStart();
     TriggerStart();
+    SrvSvcStart();
+    WevtSvcStart();
+    NlaStart();
     /* clients wait on this event, set once every endpoint answers. it is created here or already was by a client. */
     HANDLE ready = SvcCreateWorldEvent(SCM_START_EVENT);
     if (ready)

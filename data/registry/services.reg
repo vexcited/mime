@@ -62,8 +62,6 @@
 [HKLM\SYSTEM\CurrentControlSet\Services\CoreMessagingRegistrar\Parameters]
 "ServiceDll"=expand:"%SystemRoot%\\System32\\CoreMessaging.dll"
 
-; the dns client, dnsrslvr.dll: the lookups and the cache of the machine. chrome reads its parameters and those of the
-; network stack, whose domain is empty on a machine outside a domain.
 [HKLM\SYSTEM\CurrentControlSet\Services\Dnscache]
 "DependOnService"=multi:"nsi","Afd"
 "Description"="@%SystemRoot%\\System32\\dnsapi.dll,-102"
@@ -79,10 +77,11 @@
 "Type"=dword:00000010
 
 [HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters]
+#security O:SYG:SYD:AI(A;CI;KR;;;BU)(A;CI;KA;;;BA)(A;CI;KA;;;SY)(A;CI;KR;;;IU)(A;CI;KR;;;NS)(A;CI;KR;;;LS)(A;CI;0x2001d;;;S-1-5-32-556)(A;CI;KR;;;AC)(A;CI;KA;;;S-1-5-80-3088073201-1464728630-1879813800-1107566885-823218052)(A;CI;0x2001f;;;S-1-5-80-859482183-879914841-863379149-1145462774-2388618682)(A;CI;KR;;;S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681)
 "ServiceDll"=expand:"%SystemRoot%\\System32\\dnsrslvr.dll"
 "ServiceDllUnloadOnStop"=dword:00000001
 
-[HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\{DnsConnections,DnsConnectionsProxies,DnsPolicyConfig}]
+[HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\{DnsActiveIfs,DnsConnections,DnsConnectionsProxies,DnsPolicyConfig,DohWellKnownServers,Probe,ZTDNS}]
 
 ; the drivers of the network stack. the host does the work of both, and their driver objects tell the service control
 ; manager that they run, which is what a service that depends on them checks. the system and boot start drivers are
@@ -117,11 +116,22 @@
 "LayerDriver KOR"="kbd101a.dll"
 
 [HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters]
+#security O:SYG:SYD:PAI(A;CIIO;RC;;;OW)(A;CI;KA;;;SY)(A;CI;KR;;;LS)(A;CI;0x3003f;;;NS)(A;CI;KA;;;BA)(A;CI;KR;;;BU)(A;CI;0x3001f;;;S-1-5-32-556)(A;CI;0x3001f;;;S-1-5-80-2940520708-3855866260-481812779-327648279-1710889582)(A;CI;0x2001f;;;S-1-5-80-3981856537-581775623-1136376035-2066872258-409572886)(A;CI;KR;;;AC)(A;CI;KR;;;S-1-15-3-1)(A;CI;KR;;;S-1-15-3-2)(A;CI;KR;;;S-1-15-3-3)(A;CI;KR;;;S-1-15-3-4214768333-1334025770-122408079-3919188833)
+"DataBasePath"=expand:"%SystemRoot%\\System32\\drivers\\etc"
 "Domain"=""
+"ForwardBroadcasts"=dword:00000000
+"ICSDomain"="mshome.net"
+"IPEnableRouter"=dword:00000000
+"NameServer"=""
+"SyncDomainWithMembership"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\{Adapters,Interfaces,NsiObjectSecurity,PersistentRoutes}]
 
 ; the descriptor of windows 11: the dhcp client, S-1-5-80-2940520708..., keeps its dhcpv6 identifiers under this key.
 [HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters]
 #security O:SYG:SYD:PAI(A;CIIO;RC;;;OW)(A;CI;KA;;;SY)(A;CI;KR;;;LS)(A;CI;0x3003f;;;NS)(A;CI;KA;;;BA)(A;CI;KR;;;BU)(A;CI;0x3001f;;;S-1-5-32-556)(A;CI;0x3001f;;;S-1-5-80-2940520708-3855866260-481812779-327648279-1710889582)(A;CI;0x2001f;;;S-1-5-80-3981856537-581775623-1136376035-2066872258-409572886)(A;CI;KR;;;AC)(A;CI;KR;;;S-1-15-3-1)(A;CI;KR;;;S-1-15-3-2)(A;CI;KR;;;S-1-15-3-3)(A;CI;KR;;;S-1-15-3-4214768333-1334025770-122408079-3919188833)
+
+[HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces]
 
 ; the workstation service, which netapi32 asks for the computer's name, workgroup and users, and what it needs to run. nsi and
 ; the redirector drivers are windows' own keys. the host does the work of the drivers, their objects tell the service
@@ -278,6 +288,24 @@
 "Security"=hex:01,00,14,80,b4,00,00,00,d4,00,00,00,14,00,00,00,30,00,00,00,02,00,1c,00,01,00,00,00,02,80,14,00,ff,01,0f,00,01,01,00,00,00,00,00,01,00,00,00,00,02,00,84,00,05,00,00,00,00,00,28,00,ff,01,0f,00,01,06,00,00,00,00,00,05,50,00,00,00,b5,89,fb,38,19,84,c2,cb,5c,6c,23,6d,57,00,77,6e,c0,02,64,87,00,00,14,00,fd,01,02,00,01,01,00,00,00,00,00,05,12,00,00,00,00,00,18,00,fd,01,02,00,01,02,00,00,00,00,00,05,20,00,00,00,20,02,00,00,00,00,14,00,9d,01,02,00,01,01,00,00,00,00,00,05,04,00,00,00,00,00,14,00,9d,01,02,00,01,01,00,00,00,00,00,05,06,00,00,00,01,06,00,00,00,00,00,05,50,00,00,00,b5,89,fb,38,19,84,c2,cb,5c,6c,23,6d,57,00,77,6e,c0,02,64,87,01,06,00,00,00,00,00,05,50,00,00,00,b5,89,fb,38,19,84,c2,cb,5c,6c,23,6d,57,00,77,6e,c0,02,64,87
 
 ; the logs of the event log service. programs install the sources of their events below them; no events are kept yet.
+[HKLM\SYSTEM\CurrentControlSet\Services\EventLog]
+"Description"="@%SystemRoot%\\system32\\wevtsvc.dll,-201"
+"DisplayName"="@%SystemRoot%\\system32\\wevtsvc.dll,-200"
+"ErrorControl"=dword:00000001
+"Group"="Event Log"
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p"
+"ObjectName"="NT AUTHORITY\\LocalService"
+"PlugPlayServiceType"=dword:00000003
+"RequiredPrivileges"=multi:"SeChangeNotifyPrivilege","SeImpersonatePrivilege","SeAuditPrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000003
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\wevtsvc.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+"ServiceMain"="ServiceMain"
+
 [HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application]
 
 [HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Security]
@@ -285,7 +313,7 @@
 [HKLM\SYSTEM\CurrentControlSet\Services\EventLog\System]
 
 ; the key isolation service of cng, microsoft's keyiso.dll in the process of the security authority, as windows 11
-; 26300 registers it: started when a client asks the endpoint mapper for one of its two rpc interfaces.
+; registers it: started when a client asks the endpoint mapper for one of its two rpc interfaces.
 [HKLM\SYSTEM\CurrentControlSet\Services\KeyIso]
 "DependOnService"=multi:"RpcSs"
 "Description"="@keyiso.dll,-101"
@@ -316,7 +344,7 @@
 "GUID"=hex:67,d1,90,bc,70,94,39,41,a9,ba,be,0b,bb,f5,b7,4d
 "Type"=dword:00000006
 
-; the credential manager, microsoft's vaultsvc.dll in the process of the security authority, as windows 11 26300
+; the credential manager, microsoft's vaultsvc.dll in the process of the security authority, as windows 11
 ; registers it: vaultcli.dll starts it when its endpoint does not answer.
 [HKLM\SYSTEM\CurrentControlSet\Services\VaultSvc]
 "DependOnService"=multi:"rpcss"
@@ -335,7 +363,6 @@
 [HKLM\SYSTEM\CurrentControlSet\Services\VaultSvc\Security]
 "Security"=hex:01,00,14,80,e0,00,00,00,ec,00,00,00,14,00,00,00,30,00,00,00,02,00,1c,00,01,00,00,00,02,80,14,00,ff,01,0f,00,01,01,00,00,00,00,00,01,00,00,00,00,02,00,b0,00,08,00,00,00,00,00,14,00,fd,01,02,00,01,01,00,00,00,00,00,05,12,00,00,00,00,00,18,00,ff,01,0f,00,01,02,00,00,00,00,00,05,20,00,00,00,20,02,00,00,00,00,14,00,9d,01,02,00,01,01,00,00,00,00,00,05,04,00,00,00,00,00,14,00,9d,01,02,00,01,01,00,00,00,00,00,05,06,00,00,00,00,00,14,00,00,01,00,00,01,01,00,00,00,00,00,05,0b,00,00,00,00,00,14,00,14,00,00,00,01,01,00,00,00,00,00,05,14,00,00,00,00,00,14,00,14,00,00,00,01,01,00,00,00,00,00,05,13,00,00,00,00,00,18,00,14,00,00,00,01,02,00,00,00,00,00,0f,02,00,00,00,01,00,00,00,01,01,00,00,00,00,00,05,12,00,00,00,01,01,00,00,00,00,00,05,12,00,00,00
 
-; the cryptographic services, which crypt32 asks to keep the protected roots of a user. as on windows 11 26300.
 [HKLM\SYSTEM\CurrentControlSet\Services\CryptSvc]
 "DependOnService"=multi:"RpcSs"
 "Description"="Provides three management services: Catalog Database Service, which confirms the signatures of Windows files and allows new programs to be installed; Protected Root Service, which adds and removes Trusted Root Certification Authority certificates from this computer; and Automatic Root Certificate Update Service, which retrieves root certificates from Windows Update and enable scenarios such as SSL."
@@ -672,3 +699,78 @@
 "Action"=dword:00000001
 "GUID"=hex:d8,ea,6e,e4,54,0c,89,44,98,98,8f,a7,9d,05,9e,0e
 "Type"=dword:00000014
+
+[HKLM\SYSTEM\CurrentControlSet\Services\sppsvc]
+"DelayedAutostart"=dword:00000001
+"DependOnService"=multi:"RpcSs"
+"Description"="Enables the download, installation and enforcement of digital licenses for Windows and Windows applications. If the service is disabled, the operating system and licensed applications may run in a notification mode. It is strongly recommended that you not disable the Software Protection service."
+"DisplayName"="Software Protection"
+"ErrorControl"=dword:00000001
+"FailureActions"=hex:80,51,01,00,00,00,00,00,00,00,00,00,03,00,00,00,14,00,00,00,01,00,00,00,c0,d4,01,00,01,00,00,00,e0,93,04,00,00,00,00,00,00,00,00,00
+"ImagePath"=expand:"%SystemRoot%\\system32\\sppsvc.exe"
+"LaunchProtected"=dword:00000001
+"ObjectName"="NT AUTHORITY\\NetworkService"
+"RequiredPrivileges"=multi:"SeAuditPrivilege","SeChangeNotifyPrivilege","SeCreateGlobalPrivilege","SeImpersonatePrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000002
+"Type"=dword:00000010
+
+; The key store must exist even when the service is stopped.
+[HKLM\SYSTEM\CurrentControlSet\Services\Tpm]
+"Description"="@%SystemRoot%\\System32\\tpm.sys,-101"
+"DisplayName"="@%SystemRoot%\\System32\\tpm.sys,-100"
+"ErrorControl"=dword:00000001
+"Group"="TPM"
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k LocalService -p"
+"ObjectName"="NT AUTHORITY\\LocalService"
+"ServiceDll"=expand:"%SystemRoot%\\System32\\tpmcoreservice.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000003
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\Tpm\PlatformQuoteKeys]
+
+[HKLM\SYSTEM\CurrentControlSet\Services\MMCSS]
+"Description"="Enables relative prioritization of work based on system-wide task priorities. This is intended mainly for multimedia applications. If this service is stopped, individual tasks resort to their default priority."
+"DisplayName"="Multimedia Class Scheduler"
+"ErrorControl"=dword:00000001
+"Group"="AudioGroup"
+"ImagePath"=expand:"\\SystemRoot\\system32\\drivers\\mmcss.sys"
+"Start"=dword:00000001
+"Type"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\pcw]
+"DisplayName"="Performance Counters for Windows Driver"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"System32\\drivers\\pcw.sys"
+"Start"=dword:00000000
+"Type"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\PerfOS\Performance]
+"Close"="CloseOSObject"
+"Collect"="CollectOSObjectData"
+"Library"=expand:"%SystemRoot%\\System32\\perfos.dll"
+"Object List"="2 4 86 238 260 700"
+"Open"="OpenOSObject"
+
+[HKLM\SYSTEM\CurrentControlSet\Services\PerfProc\Performance]
+"Close"="CloseSysProcessObject"
+"Collect"="CollectSysProcessObjectData"
+"Library"=expand:"%SystemRoot%\\System32\\perfproc.dll"
+"Object List"="230 232 786 740 816 1408 1500 1548 1760"
+"Open"="OpenSysProcessObject"
+
+[HKLM\SYSTEM\CurrentControlSet\Services\PerfDisk\Performance]
+"Close"="CloseDiskObject"
+"Collect"="CollectDiskObjectData"
+"Library"=expand:"%SystemRoot%\\System32\\perfdisk.dll"
+"Object List"="234 236"
+"Open"="OpenDiskObject"
+
+[HKLM\SYSTEM\CurrentControlSet\Services\PerfNet\Performance]
+"Close"="CloseNetSvcsObject"
+"Collect"="CollectNetSvcsObjectData"
+"Library"=expand:"%SystemRoot%\\System32\\perfnet.dll"
+"Object List"="52 262 330 1300"
+"Open"="OpenNetSvcsObject"

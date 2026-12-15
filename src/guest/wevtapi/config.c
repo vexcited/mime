@@ -44,52 +44,78 @@ static BOOL string_check(DWORD size, LPWSTR buffer, PDWORD used)
 
 EVT_HANDLE WINAPI EvtOpenChannelEnum(EVT_HANDLE session, DWORD flags)
 {
-    if (flags)
-        return EvtFailHandle(ERROR_INVALID_PARAMETER);
-    DWORD error = EvtCheckSession(session);
-    if (error)
-        return EvtFailHandle(error);
-    return EvtCreateObject(OBJ_CHANNEL_ENUM, FALSE);
+  if (flags) {
+    return EvtFailHandle(ERROR_INVALID_PARAMETER);
+  }
+  DWORD error = EvtCheckSession(session);
+  if (error) {
+    return EvtFailHandle(error);
+  }
+  EvtEnsureLogsDir();
+  return EvtCreateObject(OBJ_CHANNEL_ENUM, FALSE);
 }
 
-BOOL WINAPI EvtNextChannelPath(EVT_HANDLE enumerator, DWORD size, LPWSTR buffer, PDWORD used)
+BOOL WINAPI EvtNextChannelPath(
+  EVT_HANDLE enumerator, DWORD size, LPWSTR buffer, PDWORD used)
 {
-    if (!string_check(size, buffer, used))
-        return FALSE;
-    OBJECT *object = EvtLookupObject(enumerator, OBJ_CHANNEL_ENUM);
-    if (!object)
-        return EvtFail(ERROR_INVALID_HANDLE);
-    if (object->index >= CHANNEL_COUNT)
-        return EvtFail(ERROR_NO_MORE_ITEMS);
-    LPCWSTR name = g_evt_channels[object->index];
-    DWORD needed = (DWORD)wcslen(name) + 1;
-    *used = needed;
-    if (size < needed)
-        return EvtFail(ERROR_INSUFFICIENT_BUFFER);
-    memcpy(buffer, name, needed * sizeof(WCHAR));
-    object->index++;
-    SetLastError(ERROR_SUCCESS);
-    return TRUE;
+  if (!string_check(size, buffer, used)) {
+    return FALSE;
+  }
+  OBJECT *object = EvtLookupObject(enumerator, OBJ_CHANNEL_ENUM);
+  if (!object) {
+    return EvtFail(ERROR_INVALID_HANDLE);
+  }
+  if (object->index >= g_evt_channel_count) {
+    return EvtFail(ERROR_NO_MORE_ITEMS);
+  }
+  LPCWSTR name = g_evt_channels[object->index];
+  DWORD needed = (DWORD)wcslen(name) + 1;
+  *used = needed;
+  if (size < needed) {
+    return EvtFail(ERROR_INSUFFICIENT_BUFFER);
+  }
+  memcpy(buffer, name, needed * sizeof(WCHAR));
+  object->index++;
+  SetLastError(ERROR_SUCCESS);
+  return TRUE;
 }
 
-/* no publisher is registered. */
 EVT_HANDLE WINAPI EvtOpenPublisherEnum(EVT_HANDLE session, DWORD flags)
 {
-    if (flags)
-        return EvtFailHandle(ERROR_INVALID_PARAMETER);
-    DWORD error = EvtCheckSession(session);
-    if (error)
-        return EvtFailHandle(error);
-    return EvtCreateObject(OBJ_PUBLISHER_ENUM, FALSE);
+  if (flags) {
+    return EvtFailHandle(ERROR_INVALID_PARAMETER);
+  }
+  DWORD error = EvtCheckSession(session);
+  if (error) {
+    return EvtFailHandle(error);
+  }
+  EvtEnsureLogsDir();
+  return EvtCreateObject(OBJ_PUBLISHER_ENUM, FALSE);
 }
 
-BOOL WINAPI EvtNextPublisherId(EVT_HANDLE enumerator, DWORD size, LPWSTR buffer, PDWORD used)
+BOOL WINAPI EvtNextPublisherId(
+  EVT_HANDLE enumerator, DWORD size, LPWSTR buffer, PDWORD used)
 {
-    if (!string_check(size, buffer, used))
-        return FALSE;
-    if (!EvtLookupObject(enumerator, OBJ_PUBLISHER_ENUM))
-        return EvtFail(ERROR_INVALID_HANDLE);
+  if (!string_check(size, buffer, used)) {
+    return FALSE;
+  }
+  OBJECT *object = EvtLookupObject(enumerator, OBJ_PUBLISHER_ENUM);
+  if (!object) {
+    return EvtFail(ERROR_INVALID_HANDLE);
+  }
+  if (object->index >= g_evt_publisher_count) {
     return EvtFail(ERROR_NO_MORE_ITEMS);
+  }
+  LPCWSTR name = g_evt_publishers[object->index];
+  DWORD needed = (DWORD)wcslen(name) + 1;
+  *used = needed;
+  if (size < needed) {
+    return EvtFail(ERROR_INSUFFICIENT_BUFFER);
+  }
+  memcpy(buffer, name, needed * sizeof(WCHAR));
+  object->index++;
+  SetLastError(ERROR_SUCCESS);
+  return TRUE;
 }
 
 /* ------------------------------------------------------------------ channel configuration */
@@ -102,34 +128,121 @@ static const LPCWSTR g_system_access =
     L"(A;;0x2;;;S-1-5-33)(A;;0x1;;;S-1-5-32-573)";
 static const LPCWSTR g_security_access = L"O:BAG:SYD:(A;;0xf0005;;;SY)(A;;0x5;;;BA)(A;;0x1;;;S-1-5-32-573)";
 
-/* what the machine has for a channel: the Windows defaults of the classic channels. */
+static void format_log_file_path(LPCWSTR channel, WCHAR *out, DWORD cap)
+{
+  static const WCHAR prefix[] = L"%SystemRoot%\\System32\\Winevt\\Logs\\";
+  DWORD pos = 0;
+  for (LPCWSTR p = prefix; *p && pos + 1 < cap; p++) {
+    out[pos++] = *p;
+  }
+  for (LPCWSTR p = channel; *p && pos + 3 < cap; p++) {
+    if (*p == L'/') {
+      out[pos++] = L'%';
+      out[pos++] = L'4';
+    }
+    else {
+      out[pos++] = *p;
+    }
+  }
+  static const WCHAR suffix[] = L".evtx";
+  for (LPCWSTR p = suffix; *p && pos + 1 < cap; p++) {
+    out[pos++] = *p;
+  }
+  out[pos] = 0;
+}
+
+static BOOL channel_is_admin(int channel, LPCWSTR name)
+{
+  if (channel <= 1 || channel == 3 || channel == 5 || channel == 6) {
+    return TRUE;
+  }
+  LPCWSTR slash = wcschr(name, L'/');
+  return slash && !_wcsicmp(slash + 1, L"Admin");
+}
+
 static void default_property(int channel, DWORD id, PROPERTY *out)
 {
-    memset(out, 0, sizeof(*out));
-    out->type = VT_UINT32;
-    switch (id) {
-    case CFG_ENABLED: out->type = VT_BOOLEAN; out->value = 1; break;
-    case CFG_ISOLATION: out->value = channel == 1 ? 1 : channel == 3 ? 2 : 0; break;
-    case CFG_TYPE: out->value = channel == 2 || channel == 4 ? 1 : 0; break;
-    case CFG_OWNING_PUBLISHER: out->type = VT_STRING; break;
-    case CFG_CLASSIC: out->type = VT_BOOLEAN; out->value = channel <= 1 || channel == 3; break;
+  LPCWSTR name = g_evt_channels[channel];
+  LPCWSTR slash = wcschr(name, L'/');
+  BOOL classic = !slash && channel != 2 && channel != 4;
+  memset(out, 0, sizeof(*out));
+  out->type = VT_UINT32;
+  switch (id) {
+    case CFG_ENABLED:
+      out->type = VT_BOOLEAN;
+      out->value = 1;
+      break;
+    case CFG_ISOLATION:
+      if (channel == 3) {
+        out->value = 2;
+      }
+      else if (channel == 1 ||
+               !_wcsnicmp(name, L"Microsoft-Windows-Kernel-", 25) ||
+               !_wcsnicmp(name, L"Microsoft-Windows-CodeIntegrity/", 32) ||
+               !_wcsnicmp(name, L"Microsoft-Windows-DeviceGuard/", 30) ||
+               !_wcsnicmp(name, L"Microsoft-Windows-Ntfs/", 23) ||
+               !_wcsnicmp(name, L"Microsoft-Windows-TPM-WMI/", 26)) {
+        out->value = 1;
+      }
+      else {
+        out->value = 0;
+      }
+      break;
+    case CFG_TYPE:
+      out->value = channel_is_admin(channel, name) ? 0 : 1;
+      break;
+    case CFG_OWNING_PUBLISHER:
+      out->type = VT_STRING;
+      if (slash) {
+        DWORD len = (DWORD)(slash - name);
+        if (len >= TEXT_MAX) {
+          len = TEXT_MAX - 1;
+        }
+        memcpy(out->text, name, len * sizeof(WCHAR));
+        out->text[len] = 0;
+      }
+      break;
+    case CFG_CLASSIC:
+      out->type = VT_BOOLEAN;
+      out->value = classic ? 1 : 0;
+      break;
     case CFG_ACCESS:
-        out->type = VT_STRING;
-        wcscpy(out->text, channel == 1 ? g_system_access : channel == 3 ? g_security_access : g_application_access);
-        break;
-    case CFG_RETENTION: case CFG_AUTO_BACKUP: out->type = VT_BOOLEAN; break;
-    case CFG_MAX_SIZE: out->type = VT_UINT64; out->value = channel == 2 ? 1052672 : 20971520; break;
+      out->type = VT_STRING;
+      if (channel == 3) {
+        wcscpy(out->text, g_security_access);
+      }
+      else if (channel == 1 || slash) {
+        wcscpy(out->text, g_system_access);
+      }
+      else {
+        wcscpy(out->text, g_application_access);
+      }
+      break;
+    case CFG_RETENTION:
+    case CFG_AUTO_BACKUP:
+      out->type = VT_BOOLEAN;
+      break;
+    case CFG_MAX_SIZE:
+      out->type = VT_UINT64;
+      out->value = (channel == 2 || slash) ? 1052672 : 20971520;
+      break;
     case CFG_LOG_FILE_PATH:
-        out->type = VT_STRING;
-        wcscpy(out->text, L"%SystemRoot%\\System32\\Winevt\\Logs\\");
-        wcscat(out->text, g_evt_channels[channel]);
-        wcscat(out->text, L".evtx");
-        break;
-    case CFG_KEYWORDS: out->type = VT_UINT64; break;
-    case CFG_CONTROL_GUID: out->type = VT_GUID; break;
-    case CFG_PUBLISHER_LIST: out->type = VT_STRING | VT_ARRAY; break;
-    case CFG_FILE_MAX: out->value = 1; break;
-    }
+      out->type = VT_STRING;
+      format_log_file_path(name, out->text, TEXT_MAX);
+      break;
+    case CFG_KEYWORDS:
+      out->type = VT_UINT64;
+      break;
+    case CFG_CONTROL_GUID:
+      out->type = VT_GUID;
+      break;
+    case CFG_PUBLISHER_LIST:
+      out->type = VT_STRING | VT_ARRAY;
+      break;
+    case CFG_FILE_MAX:
+      out->value = 1;
+      break;
+  }
 }
 
 EVT_HANDLE WINAPI EvtOpenChannelConfig(EVT_HANDLE session, LPCWSTR path, DWORD flags)
@@ -139,6 +252,7 @@ EVT_HANDLE WINAPI EvtOpenChannelConfig(EVT_HANDLE session, LPCWSTR path, DWORD f
     DWORD error = EvtCheckSession(session);
     if (error)
         return EvtFailHandle(error);
+    EvtEnsureLogsDir();
     int channel = EvtFindChannel(path);
     if (channel < 0)
         return EvtFailHandle(ERROR_EVT_CHANNEL_NOT_FOUND_);

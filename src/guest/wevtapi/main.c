@@ -51,14 +51,116 @@ EVT_HANDLE EvtFailHandle(DWORD error)
     return nullptr;
 }
 
-const LPCWSTR g_evt_channels[CHANNEL_COUNT] = {L"Application", L"System", L"Setup", L"Security", L"ForwardedEvents"};
+const LPCWSTR g_evt_channels[] = {
+  L"Application",
+  L"System",
+  L"Setup",
+  L"Security",
+  L"ForwardedEvents",
+  L"HardwareEvents",
+  L"Windows PowerShell",
+  L"Microsoft-Windows-CodeIntegrity/Operational",
+  L"Microsoft-Windows-Kernel-Boot/Operational",
+  L"Microsoft-Windows-DeviceGuard/Operational",
+  L"Microsoft-Windows-Kernel-PnP/Configuration",
+  L"Microsoft-Windows-Ntfs/Operational",
+  L"Microsoft-Windows-TPM-WMI/Operational",
+  L"Microsoft-Windows-Kernel-EventTracing/Admin",
+  L"Microsoft-Windows-Kernel-General/Operational",
+  L"Microsoft-Windows-Kernel-Power/Thermal-Operational",
+  L"Microsoft-Windows-Kernel-WHEA/Operational",
+  L"Microsoft-Windows-Kernel-WHEA/Errors",
+  L"Microsoft-Windows-Security-Mitigations/KernelMode",
+  L"Microsoft-Windows-Security-Mitigations/UserMode",
+  L"Microsoft-Windows-PowerShell/Operational",
+  L"Microsoft-Windows-TaskScheduler/Operational",
+  L"Microsoft-Windows-GroupPolicy/Operational",
+  L"Microsoft-Windows-WindowsUpdateClient/Operational",
+  L"Microsoft-Windows-Windows Defender/Operational",
+  L"Microsoft-Windows-Windows Firewall With Advanced Security/Firewall",
+  L"Microsoft-Windows-NetworkProfile/Operational",
+  L"Microsoft-Windows-DHCP-Client/Admin",
+  L"Microsoft-Windows-DNS-Client/Operational",
+  L"Microsoft-Windows-DriverFrameworks-UserMode/Operational",
+  L"Microsoft-Windows-Storage-Storport/Operational",
+  L"Microsoft-Windows-VolumeSnapshot-Driver/Operational",
+  L"Microsoft-Windows-Winlogon/Operational",
+  L"Microsoft-Windows-Diagnostics-Performance/Operational",
+  L"Microsoft-Windows-AppLocker/EXE and DLL",
+  L"Microsoft-Windows-BitLocker/BitLocker Management",
+  L"Microsoft-Windows-CAPI2/Operational",
+  L"Microsoft-Windows-WMI-Activity/Operational",
+};
+
+const UINT g_evt_channel_count = RTL_NUMBER_OF(g_evt_channels);
+
+const LPCWSTR g_evt_publishers[] = {
+  L"Microsoft-Windows-Kernel-General",
+  L"Microsoft-Windows-Kernel-Boot",
+  L"Microsoft-Windows-Kernel-PnP",
+  L"Microsoft-Windows-Kernel-Power",
+  L"Microsoft-Windows-Kernel-Process",
+  L"Microsoft-Windows-Kernel-File",
+  L"Microsoft-Windows-Kernel-Registry",
+  L"Microsoft-Windows-Kernel-EventTracing",
+  L"Microsoft-Windows-Kernel-WHEA",
+  L"Microsoft-Windows-CodeIntegrity",
+  L"Microsoft-Windows-DeviceGuard",
+  L"Microsoft-Windows-Ntfs",
+  L"Microsoft-Windows-TPM-WMI",
+  L"Microsoft-Windows-Security-Auditing",
+  L"Microsoft-Windows-Security-Mitigations",
+  L"Microsoft-Windows-Eventlog",
+  L"Microsoft-Windows-Wininit",
+  L"Microsoft-Windows-Winlogon",
+  L"Microsoft-Windows-PowerShell",
+  L"Microsoft-Windows-TaskScheduler",
+  L"Microsoft-Windows-GroupPolicy",
+  L"Microsoft-Windows-WindowsUpdateClient",
+  L"Microsoft-Windows-Windows Defender",
+  L"Microsoft-Windows-Windows Firewall With Advanced Security",
+  L"Microsoft-Windows-NetworkProfile",
+  L"Microsoft-Windows-DHCP-Client",
+  L"Microsoft-Windows-DNS-Client",
+  L"Microsoft-Windows-DriverFrameworks-UserMode",
+  L"Microsoft-Windows-Storage-Storport",
+  L"Microsoft-Windows-VolumeSnapshot-Driver",
+  L"Microsoft-Windows-Diagnostics-Performance",
+  L"Microsoft-Windows-AppLocker",
+  L"Microsoft-Windows-BitLocker-API",
+  L"Microsoft-Windows-CAPI2",
+  L"Microsoft-Windows-WMI-Activity",
+  L"Service Control Manager",
+};
+
+const UINT g_evt_publisher_count = RTL_NUMBER_OF(g_evt_publishers);
+
+static LONG g_logs_dir_ready;
+
+void EvtEnsureLogsDir(void)
+{
+  if (InterlockedCompareExchange(&g_logs_dir_ready, 1, 0) != 0) {
+    return;
+  }
+  WCHAR dir[MAX_PATH] = {};
+  UINT n = GetSystemDirectoryW(dir, MAX_PATH - 16);
+  if (!n || n >= MAX_PATH - 16) {
+    return;
+  }
+  wcscat(dir, L"\\winevt");
+  CreateDirectoryW(dir, nullptr);
+  wcscat(dir, L"\\Logs");
+  CreateDirectoryW(dir, nullptr);
+}
 
 int EvtFindChannel(LPCWSTR path)
 {
-    for (UINT i = 0; i < CHANNEL_COUNT; i++)
-        if (!_wcsicmp(path, g_evt_channels[i]))
-            return (int)i;
-    return -1;
+  for (UINT i = 0; i < g_evt_channel_count; i++) {
+    if (!_wcsicmp(path, g_evt_channels[i])) {
+      return (int)i;
+    }
+  }
+  return -1;
 }
 
 static BOOL known_channel(LPCWSTR path)
@@ -115,6 +217,7 @@ EVT_HANDLE WINAPI EvtQuery(EVT_HANDLE session, LPCWSTR path, LPCWSTR query, DWOR
         return EvtFailHandle(ERROR_INVALID_PARAMETER);
     if ((flags & 3) == 3 || (flags & 0x300) == 0x300)
         return EvtFailHandle(ERROR_INVALID_PARAMETER);
+    EvtEnsureLogsDir();
     DWORD error = EvtCheckSession(session);
     if (!error)
         error = EvtCheckSource(path, (flags & EvtQueryFilePath) != 0);
@@ -225,6 +328,7 @@ EVT_HANDLE WINAPI EvtSubscribe(EVT_HANDLE session, HANDLE signal, LPCWSTR path, 
     DWORD origin = flags & EvtSubscribeOriginMask;
     if (!origin || (flags & ~(EvtSubscribeOriginMask | EvtSubscribeTolerateQueryErrors | EvtSubscribeStrict)))
         return EvtFailHandle(ERROR_INVALID_PARAMETER);
+    EvtEnsureLogsDir();
     if (!signal == !callback)
         return EvtFailHandle(ERROR_INVALID_PARAMETER);
     if ((origin == EvtSubscribeStartAfterBookmark) != (bookmark != nullptr))
@@ -246,6 +350,7 @@ EVT_HANDLE WINAPI EvtOpenLog(EVT_HANDLE session, LPCWSTR path, DWORD flags)
 {
     if (!path || (flags != EvtQueryChannelPath && flags != EvtQueryFilePath))
         return EvtFailHandle(ERROR_INVALID_PARAMETER);
+    EvtEnsureLogsDir();
     DWORD error = EvtCheckSession(session);
     if (!error)
         error = EvtCheckSource(path, flags == EvtQueryFilePath);

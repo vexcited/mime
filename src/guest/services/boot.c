@@ -293,6 +293,8 @@ static DWORD WINAPI autostart_thread(LPVOID unused)
         }
         sort_services(normal, normal_count);
         start_second_phase(normal, normal_count);
+        /* wininit starts lsass.exe at boot on windows. here it runs as the process of its one service. */
+        start_by_name(L"KeyIso");
         unpin_all(normal, normal_count);
     }
     g_autostart_running = FALSE;
@@ -301,6 +303,7 @@ static DWORD WINAPI autostart_thread(LPVOID unused)
     SvcFree(normal);
     AppInfoWaitRegistered(5000);
     ScheduleWaitRegistered(5000);
+    NlaWaitRegistered(5000);
     if (g_autostart_event)
         SetEvent(g_autostart_event);
     /* ScAcceptTheBoot: the services started, so the drivers of this boot are good, CM_BOOT_FLAG_ACCEPTED of set 1. */
