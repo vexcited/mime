@@ -120,18 +120,25 @@ static void apic_write(ULONG msr, ULONG value)
         KiWriteMsr(msr, value);
 }
 
-/* the apic ids are the processor numbers, which the host gives its vcpus. */
+static ULONG processor_apic_id(ULONG processor)
+{
+  PKPCR pcr = CONTAINING_RECORD(KiProcessorBlock[processor], KPCR, Prcb);
+  return pcr->ApicId;
+}
+
 static void send_ipi(ULONG processor, ULONG vector)
 {
-    if (!HalApicMemory) {
-        KiWriteMsr(MSR_X2APIC_ICR, (ULONG64)processor << 32 | vector);
-        return;
-    }
-    /* the destination and the command are two registers: an interrupt sending its own between them changes the first. */
-    ULONG64 flags = KiDisableInterrupts();
-    APIC_REGISTER(APIC_ICR_HIGH) = processor << 24;
-    APIC_REGISTER(MSR_X2APIC_ICR) = vector;
-    KiRestoreInterrupts(flags);
+  ULONG id = processor_apic_id(processor);
+  if (!HalApicMemory) {
+    KiWriteMsr(MSR_X2APIC_ICR, (ULONG64)id << 32 | vector);
+    return;
+  }
+
+  /* An interrupt sending its own IPI could overwrite the destination. */
+  ULONG64 flags = KiDisableInterrupts();
+  APIC_REGISTER(APIC_ICR_HIGH) = id << 24;
+  APIC_REGISTER(MSR_X2APIC_ICR) = vector;
+  KiRestoreInterrupts(flags);
 }
 
 void HalSendIpi(ULONG processor)
@@ -139,28 +146,40 @@ void HalSendIpi(ULONG processor)
     send_ipi(processor, KI_VECTOR_IPI);
 }
 
-/*
- * logical destination mode reaches the sixteen processors of a cluster in one
- * write, instead of one host exit per processor. a single processor is named
- * by its number: kvm handles only that form on its short exit path.
- */
+static void send_cluster(ULONG cluster, ULONG bits, ULONG vector)
+{
+  /* KVM handles a single physical destination on its fast path. */
+  if (!(bits & (bits - 1))) {
+    ULONG id = cluster << 4 | (ULONG)__builtin_ctz(bits);
+    KiWriteMsr(MSR_X2APIC_ICR, (ULONG64)id << 32 | vector);
+  }
+  else {
+    ULONG dest = cluster << 16 | bits;
+    KiWriteMsr(MSR_X2APIC_ICR, (ULONG64)dest << 32 | (1u << 11) | vector);
+  }
+}
+
 static void send_mask(ULONG64 mask, ULONG vector)
 {
-    /* a write per processor here: only one for a processor that sleeps exits to the host. */
-    if (HalApicMemory) {
-        for (; mask; mask &= mask - 1)
-            send_ipi((ULONG)__builtin_ctzll(mask), vector);
-        return;
+  if (HalApicMemory) {
+    for (; mask; mask &= mask - 1)
+      send_ipi((ULONG)__builtin_ctzll(mask), vector);
+    return;
+  }
+
+  /* SMT can leave gaps in the APIC IDs within a logical cluster. */
+  ULONG cluster = 0, bits = 0;
+  for (; mask; mask &= mask - 1) {
+    ULONG id = processor_apic_id((ULONG)__builtin_ctzll(mask));
+    if (bits && cluster != id >> 4) {
+      send_cluster(cluster, bits, vector);
+      bits = 0;
     }
-    for (ULONG cluster = 0; mask; cluster++, mask >>= 16) {
-        ULONG bits = (ULONG)(mask & 0xFFFF);
-        if (!bits)
-            continue;
-        if (!(bits & (bits - 1)))
-            KiWriteMsr(MSR_X2APIC_ICR, (ULONG64)(cluster * 16 + (ULONG)__builtin_ctz(bits)) << 32 | vector);
-        else
-            KiWriteMsr(MSR_X2APIC_ICR, (ULONG64)(cluster << 16 | bits) << 32 | (1u << 11) | vector);
-    }
+    cluster = id >> 4;
+    bits |= 1u << (id & 15);
+  }
+  if (bits)
+    send_cluster(cluster, bits, vector);
 }
 
 void HalSendIpiMask(ULONG64 mask)
