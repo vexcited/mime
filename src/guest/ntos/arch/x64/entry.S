@@ -75,7 +75,7 @@ KiAcquireKernelLock:
     leal    1(%rax), %ecx
     lock cmpxchgl %ecx, (%r8)
     je      4f
-2:  movl    $LOCK_SPINS, %r10d
+2:  movl    $256, %r10d
 3:  pause
     cmpb    $0, %gs:KPCR_GENERIC_PENDING
     jne     7f
@@ -84,24 +84,65 @@ KiAcquireKernelLock:
     jz      6f
     decl    %r10d
     jnz     3b
-    jmp     2b                  /* pure spin: the word wait hypercall is suspect under contention */
-    /* the holder waits for this processor in a KeIpiGenericCall. */
-7:  call    KiGenericJoin
-    jmp     2b
-    lock incl LOCK_SLEEPERS(%r8)
+    cmpb    $0, KiUseMwaitx(%rip)
+    je      10f
+    movq    %r8, %rax
+    xorl    %ecx, %ecx
+    xorl    %edx, %edx
+    monitorx
+    cmpb    $0, %gs:KPCR_GENERIC_PENDING
+    jne     7f
+    movl    (%r8), %eax
+    testb   $1, %al
+    jz      6f
+    pushq   %rbx
+    xorl    %eax, %eax
+    movl    $32768, %ebx
+    movl    $3, %ecx
+    mwaitx
+    popq    %rbx
+    movl    $256, %r10d
+    jmp     3b
+10: movl    $LOCK_SPINS, %r10d
+12: pause
+    cmpb    $0, %gs:KPCR_GENERIC_PENDING
+    jne     7f
+    movl    (%r8), %eax
+    testb   $1, %al
+    jz      6f
+    decl    %r10d
+    jnz     12b
+11: lock incl LOCK_SLEEPERS(%r8)
     movl    (%r8), %eax
     testb   $1, %al
     jz      5f
+    cmpb    $0, %gs:KPCR_GENERIC_PENDING
+    jne     5f
     pushq   %rdi
     pushq   %rsi
-    movl    %eax, %esi
+    cmpb    $0, KiHostAwayReady(%rip)
+    je      13f
+    movb    $1, %cl
+    xchgb   %cl, %gs:KPCR_HOST_AWAY
+    cmpb    $0, %gs:KPCR_GENERIC_PENDING
+    jne     15f
+13: movl    %eax, %esi
     movl    $HC_WORD_WAIT, %eax
     movq    KiKernelLockPhys(%rip), %rdi
     outb    %al, $MIME_HC_PORT
-    popq    %rsi
+15: cmpb    $0, KiHostAwayReady(%rip)
+    je      14f
+    xorl    %eax, %eax
+    xchgb   %al, %gs:KPCR_HOST_AWAY
+14: popq    %rsi
     popq    %rdi
     leaq    KiKernelLock(%rip), %r8
 5:  lock decl LOCK_SLEEPERS(%r8)
+    cmpb    $0, %gs:KPCR_GENERIC_PENDING
+    jne     7f
+    jmp     2b
+    /* the holder waits for this processor in a KeIpiGenericCall. */
+7:  call    KiGenericJoin
     jmp     2b
 6:  leal    1(%rax), %ecx
     lock cmpxchgl %ecx, (%r8)
@@ -111,6 +152,7 @@ KiAcquireKernelLock:
     /* kernel translations another processor changed while this one was away. */
     testb   $KPCR_FLUSH_GLOBAL, %gs:KPCR_FLUSH_PENDING
     jz      8f
+    movl    $0, %gs:KPCR_FLUSH_PAGES
     movb    $0, %gs:KPCR_FLUSH_PENDING
     movq    %cr4, %rax
     movq    %rax, %rcx
@@ -124,8 +166,20 @@ KiAcquireKernelLock:
      */
 8:  testb   $KPCR_FLUSH_USER, %gs:KPCR_FLUSH_PENDING
     jz      9f
+    movl    %gs:KPCR_FLUSH_PAGES, %ecx
+    movq    %gs:KPCR_FLUSH_VA, %rax
+    movl    $0, %gs:KPCR_FLUSH_PAGES
     movb    $0, %gs:KPCR_FLUSH_PENDING
-    movq    %cr3, %rax
+    testl   %ecx, %ecx
+    jz      16f
+    cmpl    $4, %ecx
+    ja      16f
+17: invlpg  (%rax)
+    addq    $4096, %rax
+    decl    %ecx
+    jnz     17b
+    ret
+16: movq    %cr3, %rax
     movq    %rax, %cr3
 9:  ret
 
@@ -167,6 +221,7 @@ KiFlushIpi:
     swapgs
 1:  testb   $KPCR_FLUSH_GLOBAL, %gs:KPCR_FLUSH_PENDING
     jz      5f
+    movl    $0, %gs:KPCR_FLUSH_PAGES
     movq    %cr4, %rax
     movq    %rax, %rcx
     andq    $~0x80, %rcx
@@ -174,9 +229,21 @@ KiFlushIpi:
     movq    %rax, %cr4
     lock andb $0xFC, %gs:KPCR_FLUSH_PENDING
     jmp     6f
-5:  movq    %cr3, %rax
+5:  movl    %gs:KPCR_FLUSH_PAGES, %ecx
+    movq    %gs:KPCR_FLUSH_VA, %rax
+    movl    $0, %gs:KPCR_FLUSH_PAGES
+    testl   %ecx, %ecx
+    jz      7f
+    cmpl    $4, %ecx
+    ja      7f
+8:  invlpg  (%rax)
+    addq    $4096, %rax
+    decl    %ecx
+    jnz     8b
+    jmp     9f
+7:  movq    %cr3, %rax
     movq    %rax, %cr3                  /* the translations of the address space, not the global ones */
-    lock andb $0xFE, %gs:KPCR_FLUSH_PENDING
+9:  lock andb $0xFE, %gs:KPCR_FLUSH_PENDING
 6:  cmpb    $0, HalApicMemory(%rip)
     jne     3f
     xorl    %eax, %eax
@@ -324,13 +391,17 @@ KiGenericIpi:
     movaps  %xmm14, KTRAP_XMM0 + 0xE0(%rsp)
     movaps  %xmm15, KTRAP_XMM0 + 0xF0(%rsp)
     stmxcsr KTRAP_MXCSR(%rsp)
+    movl    KiKernelMxcsr(%rip), %eax
+    cmpl    %eax, KTRAP_MXCSR(%rsp)
+    je      .Lsave_mxcsr_\@
     ldmxcsr KiKernelMxcsr(%rip)
+.Lsave_mxcsr_\@:
     movl    $KTRAP_FLAG_FP_SAVED, KTRAP_FLAGS(%rsp)
 .endm
 
 .macro RESTORE_XMM
     testl   $KTRAP_FLAG_FP_SAVED, KTRAP_FLAGS(%rsp)
-    jz      9f
+    jz      .Lrest_mxcsr_\@
     movaps  KTRAP_XMM0 + 0x00(%rsp), %xmm0
     movaps  KTRAP_XMM0 + 0x10(%rsp), %xmm1
     movaps  KTRAP_XMM0 + 0x20(%rsp), %xmm2
@@ -347,7 +418,15 @@ KiGenericIpi:
     movaps  KTRAP_XMM0 + 0xD0(%rsp), %xmm13
     movaps  KTRAP_XMM0 + 0xE0(%rsp), %xmm14
     movaps  KTRAP_XMM0 + 0xF0(%rsp), %xmm15
-9:  ldmxcsr KTRAP_MXCSR(%rsp)
+.Lrest_mxcsr_\@:
+    subq    $8, %rsp
+    stmxcsr (%rsp)
+    movl    (%rsp), %eax
+    addq    $8, %rsp
+    cmpl    KTRAP_MXCSR(%rsp), %eax
+    je      .Lrest_mxcsr_done_\@
+    ldmxcsr KTRAP_MXCSR(%rsp)
+.Lrest_mxcsr_done_\@:
 .endm
 
 /*
@@ -389,7 +468,20 @@ KiGenericIpi:
  */
     .globl  KiSystemCall64
     .p2align 6
+    .seh_proc KiSystemCall64
 KiSystemCall64:
+    .seh_pushframe @code
+    .seh_stackalloc 0x1B0                /* KTRAP_ERROR + 0x20 */
+    .seh_savereg %rbx, 0x138
+    .seh_savereg %rbp, 0x140
+    .seh_savereg %rsi, 0x148
+    .seh_savereg %rdi, 0x150
+    .seh_savereg %r12, 0x178
+    .seh_savereg %r13, 0x180
+    .seh_savereg %r14, 0x188
+    .seh_savereg %r15, 0x190
+    .seh_endprologue
+    /* .seh_proc intentionally disabled for the test: KiSystemCall64: */
     swapgs
     movq    %rsp, %gs:KPCR_USER_RSP
     movq    %gs:KPCR_KERNEL_RSP, %rsp
@@ -419,6 +511,7 @@ KiSystemCall64:
     call    KiSystemService
 1:  movq    %rbx, %rsp
     jmp     KiExceptionExit
+    .seh_endproc
 
 /*
  * back to user mode from a service that never had the kernel lock, interrupts off. UserMode is stored before
@@ -427,14 +520,17 @@ KiSystemCall64:
  */
     .p2align 6
 KiFastServiceExit:
+    cli
     movq    %rbx, %rsp
     leaq    KTRAP_FRAME_SIZE(%rsp), %rax
     movq    %rax, %gs:KPCR_KERNEL_RSP
     movq    %gs:KPCR_TSS, %rcx
     movq    %rax, KTSS_RSP0(%rcx)
+    cmpb    $1, %gs:KPCR_USER_MODE
+    je      0f
     movb    $1, %al
     xchgb   %al, %gs:KPCR_USER_MODE
-    cmpb    $0, %gs:KPCR_FLUSH_PENDING
+0:  cmpb    $0, %gs:KPCR_FLUSH_PENDING
     je      1f
     subq    $0x20, %rsp
     call    KiSettleTlbFlush
@@ -506,11 +602,29 @@ KiSystemServiceRepeat:
 3:  xorl    %eax, %eax
     ret
 
-/* there is no 32-bit system call: it ends the process like an illegal instruction. */
+/*
+ * 32-bit compatibility-mode syscall on AMD enters CSTAR in ring 0 on the user
+ * stack with user GS. Match Windows 11 KiSystemCall32: switch to kernel
+ * stack, build a ring-3 #UD trap frame pointing back at the 2-byte syscall
+ * instruction, and dispatch STATUS_ILLEGAL_INSTRUCTION through KiTrapCommon.
+ */
     .globl  KiSystemCall32
     .p2align 4
 KiSystemCall32:
-    ud2
+    swapgs
+    movq    %rsp, %gs:KPCR_USER_RSP
+    movq    %gs:KPCR_KERNEL_RSP, %rsp
+    pushq   $(KGDT64_R3_DATA | RPL_USER)
+    pushq   %gs:KPCR_USER_RSP
+    pushq   %r11
+    pushq   $(KGDT64_R3_CMCODE | RPL_USER)
+    pushq   %rcx
+    subq    $2, (%rsp)
+    andl    $0, 4(%rsp)
+    swapgs
+    pushq   $0
+    pushq   $6
+    jmp     KiTrapCommon
 
 /*
  * the interrupt stubs, 16 bytes each from KiIsrBase: an error code where
@@ -553,6 +667,14 @@ KiDebugTrap:
     pushq   %rax
     pushq   %rcx
     movq    16(%rsp), %rax
+    movq    KiGenuineKvasStart(%rip), %rcx
+    testq   %rcx, %rcx
+    jz      0f
+    subq    %rcx, %rax
+    cmpq    KiGenuineKvasSize(%rip), %rax
+    jb      1f
+    movq    16(%rsp), %rax
+0:
     leaq    KiIsrBase(%rip), %rcx
     subq    %rcx, %rax
     cmpq    $(256 * 16), %rax
@@ -561,8 +683,37 @@ KiDebugTrap:
     leaq    KiSystemCall64(%rip), %rcx
     cmpq    %rcx, %rax
     je      1f
-    movl    $0xFFFF0FF0, %eax
-    movq    %rax, %dr6
+    leaq    KiSystemCall32(%rip), %rcx
+    cmpq    %rcx, %rax
+    je      1f
+    leaq    KiNmiInterrupt(%rip), %rcx
+    cmpq    %rcx, %rax
+    je      1f
+    leaq    KiFlushIpi(%rip), %rcx
+    cmpq    %rcx, %rax
+    je      1f
+    leaq    KiGenericIpi(%rip), %rcx
+    cmpq    %rcx, %rax
+    je      1f
+    leaq    KiPageFaultFast(%rip), %rcx
+    cmpq    %rcx, %rax
+    je      1f
+    movq    40(%rsp), %rax
+    testq   %rax, %rax
+    jns     1f
+    movq    %rsp, %rcx
+    movq    40(%rcx), %rsp
+    andq    $-16, %rsp
+    pushq   48(%rcx)                /* ss */
+    pushq   40(%rcx)                /* rsp */
+    pushq   32(%rcx)                /* rflags */
+    pushq   24(%rcx)                /* cs */
+    pushq   16(%rcx)                /* rip */
+    movq    8(%rcx), %rax
+    movq    0(%rcx), %rcx
+    pushq   $0
+    pushq   $1
+    jmp     KiTrapCommon
 1:  popq    %rcx
     popq    %rax
     iretq
@@ -612,6 +763,9 @@ KiNmiCommon:
     subq    $KTRAP_VECTOR, %rsp
     SAVE_GPRS
     cld
+    /* the interrupted context may be in a page fault whose cr2 the callbacks would clobber. */
+    movq    %cr2, %rax
+    movq    %rax, KTRAP_CR2(%rsp)
     SAVE_XMM
     movl    $0xC0000101, %ecx        /* MSR_GS_BASE */
     rdmsr
@@ -628,10 +782,74 @@ KiNmiCommon:
     testl   %r12d, %r12d
     jz      2f
     swapgs
-2:  RESTORE_GPRS
+2:  movq    KTRAP_CR2(%rsp), %rax
+    movq    %rax, %cr2
+    RESTORE_GPRS
     addq    $KTRAP_RIP, %rsp
     iretq
     .seh_endproc
+
+    .globl  KiPageFaultFast
+    .p2align 4
+KiPageFaultFast:
+    testb   $RPL_USER, 16(%rsp)
+    jnz     .Lpf_slow
+    pushq   %rax
+    movq    8(%rsp), %rax
+    andq    $-2, %rax
+    cmpq    $0x10, %rax
+    jne     .Lpf_slow_rax
+    movq    %cr2, %rax
+    cmpq    16(%rsp), %rax
+    jne     .Lpf_slow_rax
+    testq   %rax, %rax
+    jns     .Lpf_slow_rax
+    pushq   %rcx
+    pushq   %rdx
+    pushq   %r8
+    pushq   %r9
+    movq    MiCallHash(%rip), %r8
+    testq   %r8, %r8
+    jz      .Lpf_slow_all
+    movq    MiCallEntries(%rip), %rdx
+    testq   %rdx, %rdx
+    jz      .Lpf_slow_all
+    movabsq $0x9E3779B97F4A7C15, %rcx
+    imulq   %rax, %rcx
+    shrq    $50, %rcx
+.Lpf_probe:
+    movl    (%r8,%rcx,4), %r9d
+    testl   %r9d, %r9d
+    jz      .Lpf_slow_all
+    decq    %r9
+    shlq    $4, %r9
+    cmpq    %rax, (%rdx,%r9)
+    je      .Lpf_hit
+    incq    %rcx
+    andl    $0x3FFF, %ecx
+    jmp     .Lpf_probe
+.Lpf_hit:
+    movq    8(%rdx,%r9), %rcx
+    testq   %rcx, %rcx
+    jz      .Lpf_slow_all
+    movq    %rcx, 48(%rsp)
+    popq    %r9
+    popq    %r8
+    popq    %rdx
+    popq    %rcx
+    popq    %rax
+    addq    $8, %rsp
+    iretq
+.Lpf_slow_all:
+    popq    %r9
+    popq    %r8
+    popq    %rdx
+    popq    %rcx
+.Lpf_slow_rax:
+    popq    %rax
+.Lpf_slow:
+    pushq   $14
+    jmp     KiTrapCommon
 
 /*
  * common entry: the processor pushed ss, rsp, rflags, cs, rip, the stub an
@@ -643,6 +861,7 @@ KiNmiCommon:
      * shadow space: a fault of a driver unwinds through here to the frame it happened in, as through windows'
      * trap handlers.
      */
+    .globl  KiTrapCommon
     .seh_proc KiTrapCommon
 KiTrapCommon:
     .seh_pushframe @code
@@ -660,8 +879,14 @@ KiTrapCommon:
     subq    $KTRAP_VECTOR, %rsp
     SAVE_GPRS
     testb   $RPL_USER, KTRAP_CS(%rsp)
-    jz      1f
-    swapgs
+    jnz     9f
+    cmpq    $8, KTRAP_VECTOR(%rsp)
+    jne     1f
+    movl    $0xC0000101, %ecx
+    rdmsr
+    testl   %edx, %edx
+    js      1f
+9:  swapgs
 1:  cld
     SAVE_XMM
     movq    %cr2, %rax
@@ -694,13 +919,21 @@ KiTrapCommon:
      */
     cmpq    $14, KTRAP_VECTOR(%rbx)
     jne     5f
-    testb   $1, KTRAP_ERROR(%rbx)
+    movq    KTRAP_ERROR(%rbx), %rax
+    andl    $0x1A, %eax
+    cmpl    $0x10, %eax
+    jne     11f
+    movq    %rbx, %rcx
+    call    KiFastUserShadowFault
+    testb   %al, %al
+    jnz     12f
+11: testb   $1, KTRAP_ERROR(%rbx)
     jnz     5f
     movq    %rbx, %rcx
     call    KiFastPageFault
     testb   %al, %al
     jz      5f
-    movq    %rbx, %rsp
+12: movq    %rbx, %rsp
     RESTORE_XMM
     RESTORE_GPRS
     addq    $KTRAP_RIP, %rsp

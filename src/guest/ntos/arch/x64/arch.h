@@ -120,6 +120,7 @@ FORCEINLINE UCHAR KiCurrentIrql(void)
 #define MSR_X2APIC_SVR 0x80F
 #define MSR_X2APIC_ICR 0x830
 #define MSR_X2APIC_LVT_TIMER 0x832
+#define MSR_X2APIC_LVT_PMI 0x834
 #define MSR_X2APIC_TMICT 0x838
 #define MSR_X2APIC_TDCR 0x83E
 #define MSR_APIC_BASE 0x1B
@@ -194,7 +195,7 @@ static inline void KiServiceExitVolatiles(PKTRAP_FRAME f)
     memset(f->Xmm, 0, 6 * sizeof(f->Xmm[0]));
 }
 /*
- * the return of a system service through the instrumentation callback, measured on windows 11 26300: the callback is
+ * the return of a system service through the instrumentation callback: the callback is
  * what sysret returns to, so rcx holds it too, and r10 where the service was going.
  */
 static inline void KiInstrumentServiceReturn(PKTRAP_FRAME f, PVOID callback)
@@ -239,6 +240,7 @@ extern ULONG64 KiXsaveMask;
 #define MM_PTE_SW_GUARD (1ull << 52)  /* guard page, hidden from user mode until first touched. */
 #define MM_PTE_SW_CODE (1ull << 53)   /* x86 code xta64 decoded, mapped read only until written. */
 #define MM_PTE_SW_TRIMMED (1ull << 54) /* out of the working set: hidden from user mode until touched again. */
+#define MM_PTE_SW_SHADOW (1ull << 55) /* genuine user image code page forced nx for redirection. */
 #define MM_PTE_NX (1ull << 63)
 #define MM_PTE_ADDR_MASK 0x000FFFFFFFFFF000ull
 /* no leaf marker on x64: present without the large bit at the last level. */
@@ -264,6 +266,8 @@ extern ULONG64 KiXsaveMask;
 #define MI_PTE_SET_USER(p) ((p) | MM_PTE_USER)
 #define MI_PTE_CLEAR_USER(p) ((p) & ~MM_PTE_USER)
 #define MI_PTE_USER_EXEC(p) (((p) & MM_PTE_NX) == 0)
+#define MI_PTE_SET_SHADOW_NX(p) ((p) | MM_PTE_NX | MM_PTE_SW_SHADOW)
+#define MI_PTE_CLEAR_SHADOW_NX(p) ((p) & ~(MM_PTE_NX | MM_PTE_SW_SHADOW))
 /* a present user page that user mode cannot reach: no access, or a guard page before its first touch. */
 #define MI_PTE_IS_GUARD(p) (((p) & MM_PTE_SW_GUARD) != 0)
 #define MI_PTE_CLEAR_GUARD(p) (((p) & ~MM_PTE_SW_GUARD) | MM_PTE_USER)

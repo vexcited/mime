@@ -26,6 +26,9 @@ const PVOID MmSystemRangeStart = (PVOID)0xFFFF800000000000;
 void KiRestoreKernelContext(PCONTEXT context);
 void NTAPI RtlCaptureContext(PCONTEXT context);
 void NTAPI RtlRaiseException(PEXCEPTION_RECORD record);
+EXCEPTION_DISPOSITION NTAPI RtlpExecuteHandlerForException(
+    PEXCEPTION_RECORD record, PVOID frame, PCONTEXT context,
+    PDISPATCHER_CONTEXT dispatcher, PEXCEPTION_ROUTINE handler);
 EXCEPTION_DISPOSITION NTAPI RtlpExecuteHandlerForUnwind(PEXCEPTION_RECORD record, PVOID frame, PCONTEXT context,
                                                         PDISPATCHER_CONTEXT dispatcher, PEXCEPTION_ROUTINE handler);
 
@@ -42,21 +45,55 @@ PVOID NTAPI RtlLookupFunctionEntry(ULONG64 pc, PULONG64 image_base, PVOID histor
     return search_table(m->ExceptionTable, m->ExceptionTableSize / sizeof(RUNTIME_FUNCTION), (ULONG)(pc - base), base);
 }
 
-/* a frame of the current thread's kernel stack, which may have grown below its first limit. */
-static BOOLEAN frame_in_stack(ULONG64 frame)
+static BOOLEAN stack_bounds_for(ULONG64 sp, PULONG64 low, PULONG64 high)
 {
-    PKTHREAD thread = KiCurrentThread();
-    if (!thread || (frame & 7))
-        return FALSE;
-    ULONG64 top = (ULONG64)thread->InitialStack, limit = (ULONG64)thread->StackLimit;
-    return frame < top && frame >= limit - 0x100000;
+  if (sp < 0xFFFF800000000000ull)
+    return FALSE;
+  PKTHREAD thread = KiCurrentThread();
+  if ((ULONG64)thread >= 0xFFFF800000000000ull) {
+    ULONG64 limit = (ULONG64)thread->StackLimit;
+    ULONG64 top = (ULONG64)thread->InitialStack;
+    if (limit && top > limit && sp >= limit && sp < top) {
+      *low = limit;
+      *high = top;
+      return TRUE;
+    }
+  }
+  PKPCR pcr = KeGetPcr();
+  if ((ULONG64)pcr >= 0xFFFF800000000000ull &&
+      (ULONG64)pcr->TssBase >= 0xFFFF800000000000ull) {
+    static const ULONG ist_off[3] = {0x24, 0x2C, 0x34};
+    static const ULONG64 ist_size[3] = {8192, 1024, 8176};
+    for (ULONG i = 0; i < 3; i++) {
+      ULONG64 top = *(const ULONG64 *)(pcr->TssBase + ist_off[i]);
+      if (top > ist_size[i] && sp >= top - ist_size[i] && sp < top) {
+        *low = top - ist_size[i];
+        *high = top;
+        return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
+static BOOLEAN frame_in_stack_bounds(ULONG64 frame, ULONG64 low, ULONG64 high)
+{
+  return !(frame & 7) && low < high && frame >= low && frame <= high - 8;
 }
 
 void NTAPI RtlRestoreContext(PCONTEXT context, PEXCEPTION_RECORD record)
 {
-    (void)record;
-    KiForeignRestore(context);
-    KiRestoreKernelContext(context);
+  (void)record;
+  if (!context || context->Rsp < 0xFFFF800000000000ull ||
+      context->Rip < 0xFFFF800000000000ull) {
+    KiLogPrintf("RtlRestoreContext invalid rip %p rsp %p",
+                context ? (PVOID)context->Rip : nullptr,
+                context ? (PVOID)context->Rsp : nullptr);
+    KeBugCheckEx(0x0000001E, (ULONG_PTR)STATUS_INVALID_UNWIND_TARGET,
+                 context ? context->Rip : 0, context ? context->Rsp : 0, 0);
+  }
+  KiForeignRestore(context);
+  KiRestoreKernelContext(context);
 }
 
 DECLSPEC_NORETURN void NTAPI RtlRaiseStatus(NTSTATUS status)
@@ -81,6 +118,32 @@ void KiRaiseKernelException(PEXCEPTION_RECORD record, PCONTEXT context)
 {
     if (RtlDispatchFrameException(record, context))
         RtlRestoreContext(context, nullptr);
+    CHAR mod[96];
+    MiDescribeCodeAddress((ULONG_PTR)record->ExceptionAddress, mod, sizeof(mod));
+    KiLogPrintf("unhandled kernel raise: code %08x addr %p (%s) rip %p rsp %p",
+                (ULONG)record->ExceptionCode, record->ExceptionAddress, mod,
+                (PVOID)context->Rip, (PVOID)context->Rsp);
+    CONTEXT walk = *context;
+    for (ULONG depth = 0; depth < 8; depth++) {
+        ULONG64 base = 0;
+        PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(walk.Rip, &base, nullptr);
+        MiDescribeCodeAddress(walk.Rip, mod, sizeof(mod));
+        KiLogPrintf("  raise[%u]: %p (%s) rsp %p rf %p", depth,
+                    (PVOID)walk.Rip, mod, (PVOID)walk.Rsp, rf);
+        if (!rf) {
+            if (!MmIsAddressValid((PVOID)walk.Rsp))
+                break;
+            walk.Rip = *(ULONG64 *)walk.Rsp;
+            walk.Rsp += 8;
+        }
+        else {
+            PVOID hdata = nullptr;
+            ULONG64 est = 0;
+            RtlVirtualUnwind(0, base, walk.Rip, rf, &walk, &hdata, &est, nullptr);
+        }
+        if (walk.Rip < 0xFFFF800000000000ull)
+            break;
+    }
     KeBugCheckEx(0x0000001E, (ULONG_PTR)record->ExceptionCode, (ULONG_PTR)record->ExceptionAddress,
                  record->ExceptionInformation[0], record->ExceptionInformation[1]); /* KMODE_EXCEPTION_NOT_HANDLED */
 }
@@ -128,58 +191,83 @@ void NTAPI ProbeForWrite(volatile void *address, SIZE_T length, ULONG alignment)
     }
 }
 
-static void frame_to_context(PKTRAP_FRAME frame, PCONTEXT c)
+static void frame_to_context(PKTRAP_FRAME frame, PCONTEXT c, const ULONG64 *dr)
 {
-    memset(c, 0, sizeof(*c));
-    c->ContextFlags = CONTEXT_FULL;
-    c->Rax = frame->Rax;
-    c->Rcx = frame->Rcx;
-    c->Rdx = frame->Rdx;
-    c->Rbx = frame->Rbx;
-    c->Rsp = frame->Rsp;
-    c->Rbp = frame->Rbp;
-    c->Rsi = frame->Rsi;
-    c->Rdi = frame->Rdi;
-    c->R8 = frame->R8;
-    c->R9 = frame->R9;
-    c->R10 = frame->R10;
-    c->R11 = frame->R11;
-    c->R12 = frame->R12;
-    c->R13 = frame->R13;
-    c->R14 = frame->R14;
-    c->R15 = frame->R15;
-    c->Rip = frame->Rip;
-    c->EFlags = (ULONG)frame->Rflags;
-    c->SegCs = (USHORT)frame->Cs;
-    c->SegSs = (USHORT)frame->Ss;
-    c->SegDs = c->SegEs = KGDT64_R3_DATA | RPL_USER;
-    c->SegFs = KGDT64_R3_CMTEB | RPL_USER;
-    c->SegGs = KGDT64_R3_DATA | RPL_USER;
-    c->MxCsr = frame->MxCsr;
-    memcpy(&c->Xmm0, frame->Xmm, sizeof(frame->Xmm));
+  memset(c, 0, sizeof(*c));
+  c->ContextFlags = CONTEXT_FULL;
+  if (dr) {
+    c->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+    c->Dr0 = dr[0];
+    c->Dr1 = dr[1];
+    c->Dr2 = dr[2];
+    c->Dr3 = dr[3];
+    c->Dr6 = dr[4];
+    c->Dr7 = dr[5];
+  }
+  c->Rax = frame->Rax;
+  c->Rcx = frame->Rcx;
+  c->Rdx = frame->Rdx;
+  c->Rbx = frame->Rbx;
+  c->Rsp = frame->Rsp;
+  c->Rbp = frame->Rbp;
+  c->Rsi = frame->Rsi;
+  c->Rdi = frame->Rdi;
+  c->R8 = frame->R8;
+  c->R9 = frame->R9;
+  c->R10 = frame->R10;
+  c->R11 = frame->R11;
+  c->R12 = frame->R12;
+  c->R13 = frame->R13;
+  c->R14 = frame->R14;
+  c->R15 = frame->R15;
+  c->Rip = frame->Rip;
+  c->EFlags = (ULONG)frame->Rflags;
+  c->SegCs = (USHORT)frame->Cs;
+  c->SegSs = (USHORT)frame->Ss;
+  c->SegDs = c->SegEs = KGDT64_R3_DATA | RPL_USER;
+  c->SegFs = KGDT64_R3_CMTEB | RPL_USER;
+  c->SegGs = KGDT64_R3_DATA | RPL_USER;
+  c->MxCsr = frame->MxCsr;
+  memcpy(&c->Xmm0, frame->Xmm, sizeof(frame->Xmm));
 }
 
-static void context_to_frame(const CONTEXT *c, PKTRAP_FRAME frame)
+static void context_to_frame(const CONTEXT *c, PKTRAP_FRAME frame,
+                             const ULONG64 *dr)
 {
-    frame->Rax = c->Rax;
-    frame->Rcx = c->Rcx;
-    frame->Rdx = c->Rdx;
-    frame->Rbx = c->Rbx;
-    frame->Rsp = c->Rsp;
-    frame->Rbp = c->Rbp;
-    frame->Rsi = c->Rsi;
-    frame->Rdi = c->Rdi;
-    frame->R8 = c->R8;
-    frame->R9 = c->R9;
-    frame->R10 = c->R10;
-    frame->R11 = c->R11;
-    frame->R12 = c->R12;
-    frame->R13 = c->R13;
-    frame->R14 = c->R14;
-    frame->R15 = c->R15;
-    frame->Rip = c->Rip;
-    frame->Rflags = (c->EFlags & 0xDD5) | (frame->Rflags & ~0xDD5ull);
-    memcpy(frame->Xmm, &c->Xmm0, sizeof(frame->Xmm));
+  frame->Rax = c->Rax;
+  frame->Rcx = c->Rcx;
+  frame->Rdx = c->Rdx;
+  frame->Rbx = c->Rbx;
+  frame->Rsp = c->Rsp;
+  frame->Rbp = c->Rbp;
+  frame->Rsi = c->Rsi;
+  frame->Rdi = c->Rdi;
+  frame->R8 = c->R8;
+  frame->R9 = c->R9;
+  frame->R10 = c->R10;
+  frame->R11 = c->R11;
+  frame->R12 = c->R12;
+  frame->R13 = c->R13;
+  frame->R14 = c->R14;
+  frame->R15 = c->R15;
+  frame->Rip = c->Rip;
+  frame->Rflags = (c->EFlags & 0x10DD5ull) | (frame->Rflags & ~0x10DD5ull);
+  memcpy(frame->Xmm, &c->Xmm0, sizeof(frame->Xmm));
+  if (dr &&
+      (c->ContextFlags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS) {
+    if (c->Dr0 != dr[0] && (ULONG64)(((LONG64)c->Dr0 << 16) >> 16) == c->Dr0)
+      __asm__ volatile("mov %0, %%dr0" ::"r"(c->Dr0));
+    if (c->Dr1 != dr[1] && (ULONG64)(((LONG64)c->Dr1 << 16) >> 16) == c->Dr1)
+      __asm__ volatile("mov %0, %%dr1" ::"r"(c->Dr1));
+    if (c->Dr2 != dr[2] && (ULONG64)(((LONG64)c->Dr2 << 16) >> 16) == c->Dr2)
+      __asm__ volatile("mov %0, %%dr2" ::"r"(c->Dr2));
+    if (c->Dr3 != dr[3] && (ULONG64)(((LONG64)c->Dr3 << 16) >> 16) == c->Dr3)
+      __asm__ volatile("mov %0, %%dr3" ::"r"(c->Dr3));
+    if (c->Dr7 != dr[5]) {
+      ULONG64 dr7 = c->Dr7 & 0xFFFFFFFFull;
+      __asm__ volatile("mov %0, %%dr7" ::"r"(dr7));
+    }
+  }
 }
 
 /* privileged instructions that windows KiOp_Priv reports as STATUS_PRIVILEGED_INSTRUCTION on #GP(0). */
@@ -216,15 +304,39 @@ static BOOLEAN kernel_privileged_instruction(ULONG64 rip)
     return reg == 6 || ((modrm & 0xC0) != 0xC0 && (reg == 2 || reg == 3 || reg == 7));
 }
 
+static struct {
+  ULONG64 Rip, Cr2, Error, Vector, Rax, Rdx, Rsp;
+} g_last_seh_fault;
+
+void KiLogLastSehFault(void)
+{
+  if (!g_last_seh_fault.Rip)
+    return;
+  char mod[96];
+  MiDescribeCodeAddress(g_last_seh_fault.Rip, mod, sizeof(mod));
+  KiLogPrintf("  last seh fault: rip %p (%s) cr2 %p vec %llx err %llx rax %p "
+              "rdx %p rsp %p",
+              (PVOID)g_last_seh_fault.Rip, mod, (PVOID)g_last_seh_fault.Cr2,
+              g_last_seh_fault.Vector, g_last_seh_fault.Error,
+              (PVOID)g_last_seh_fault.Rax, (PVOID)g_last_seh_fault.Rdx,
+              (PVOID)g_last_seh_fault.Rsp);
+}
+
 /*
  * a fault in kernel mode that no fault recovery covers goes to the handlers of the frames it happened in, as on
  * windows. the code says whether a handler took it: an __except block never comes back here, it unwinds to itself.
  */
-BOOLEAN KiDispatchKernelTrap(PKTRAP_FRAME frame)
+static BOOLEAN dispatch_kernel_trap(PKTRAP_FRAME frame, const ULONG64 *dr)
 {
-    /* only code of an image, a driver's or the kernel's, reaches handlers; a leaf function has no unwind data. */
     if (!MiLookupModule(frame->Rip))
         return FALSE;
+    ULONG64 low, high;
+    ULONG64 sp = (ULONG64)__builtin_frame_address(0);
+    if (!stack_bounds_for(sp, &low, &high))
+      return FALSE;
+    ULONG64 reserve = (high - low >= 0x4000) ? 0x2000 : 0x1000;
+    if (sp - low < reserve)
+      return FALSE;
     EXCEPTION_RECORD record = {};
     record.ExceptionAddress = (PVOID)frame->Rip;
     switch (frame->Vector) {
@@ -288,14 +400,31 @@ BOOLEAN KiDispatchKernelTrap(PKTRAP_FRAME frame)
     default:
         return FALSE;
     }
+    g_last_seh_fault.Rip = frame->Rip;
+    g_last_seh_fault.Cr2 = frame->Cr2;
+    g_last_seh_fault.Error = frame->ErrorCode;
+    g_last_seh_fault.Vector = frame->Vector;
+    g_last_seh_fault.Rax = frame->Rax;
+    g_last_seh_fault.Rdx = frame->Rdx;
+    g_last_seh_fault.Rsp = frame->Rsp;
     CONTEXT context;
-    frame_to_context(frame, &context);
+    frame_to_context(frame, &context, dr);
     if (KI_TRAP_INTERRUPTS_ENABLED(frame))
         KiEnableInterrupts();
     if (!RtlDispatchFrameException(&record, &context))
         return FALSE;
-    context_to_frame(&context, frame);
+    context_to_frame(&context, frame, dr);
     return TRUE;
+}
+
+BOOLEAN KiDispatchKernelTrap(PKTRAP_FRAME frame)
+{
+  return dispatch_kernel_trap(frame, nullptr);
+}
+
+BOOLEAN KiDispatchKernelDebugTrap(PKTRAP_FRAME frame, const ULONG64 dr[6])
+{
+  return dispatch_kernel_trap(frame, dr);
 }
 
 void NTAPI RtlUnwind(PVOID target_frame, PVOID target_ip, PEXCEPTION_RECORD record, PVOID value)

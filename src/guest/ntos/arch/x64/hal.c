@@ -17,10 +17,25 @@ ULONG64 HalHypercall(ULONG64 nr, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULONG64 a4,
         __asm__ volatile("outl %%eax, %[port]" : : "a"((ULONG)a1), [port] "i"(MIME_GPU_KICK_PORT) : "memory");
         nr = MIME_HC_STATUS_OK;
     } else {
+        /*
+         * the host may take long, and wait for what the other processors do: a KeIpiGenericCall does not wait for
+         * a processor that is here, which joins it once back.
+         */
+        PKPCR pcr = KiHostAwayReady ? KeGetPcr() : nullptr;
+        if (pcr)
+            __atomic_store_n(&pcr->HostAway, 1, __ATOMIC_RELEASE);
         __asm__ volatile("outb %%al, %[port]"
                          : "+a"(nr), "+d"(rdx)
                          : [port] "i"(MIME_HC_PORT), "D"(a1), "S"(a2), "r"(r10), "r"(r8), "r"(r9)
                          : "memory");
+        if (pcr) {
+            __atomic_exchange_n(&pcr->HostAway, 0, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&pcr->GenericPending, __ATOMIC_ACQUIRE)) {
+                ULONG64 state = KiDisableInterrupts();
+                KiGenericJoin();
+                KiRestoreInterrupts(state);
+            }
+        }
     }
     if (value)
         *value = rdx;
@@ -30,7 +45,8 @@ ULONG64 HalHypercall(ULONG64 nr, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULONG64 a4,
 ULONG64 HalPhysicalOf(const void *va)
 {
     ULONG_PTR v = (ULONG_PTR)va;
-    if (v >= MIME_KVA_PHYSMAP && v < MIME_KVA_PHYSMAP + HalBootInfo->ram_base + HalBootInfo->ram_size)
+    ULONG64 ram_start = MIME_KVA_PHYSMAP + HalBootInfo->ram_base;
+    if (v >= ram_start && v - ram_start < HalBootInfo->ram_size)
         return v - MIME_KVA_PHYSMAP;
     if (v >= HalBootInfo->kernel_virt && v < HalBootInfo->kernel_virt + HalBootInfo->kernel_size)
         return HalBootInfo->kernel_phys + (v - HalBootInfo->kernel_virt);
@@ -192,6 +208,7 @@ void HalInitializeProcessor(void)
     KeGetPcr()->ApicId = HalApicMemory ? APIC_REGISTER(MSR_X2APIC_ID) >> 24 : (ULONG)KiReadMsr(MSR_X2APIC_ID);
     apic_write(MSR_X2APIC_TPR, 0);
     apic_write(MSR_X2APIC_SVR, 0x100 | KI_VECTOR_SPURIOUS);
+    apic_write(MSR_X2APIC_LVT_PMI, 0x000100FEu);
     ULONG regs[4];
     KiCpuid(1, 0, regs);
     g_tsc_deadline = (regs[2] & (1u << 24)) != 0;

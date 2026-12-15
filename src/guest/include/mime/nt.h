@@ -601,8 +601,10 @@ typedef enum _FILE_INFORMATION_CLASS {
     FileAllInformation = 18,
     FileAllocationInformation = 19,
     FileEndOfFileInformation = 20,
+    FileStreamInformation = 22,
     FilePipeInformation = 23,
     FilePipeLocalInformation = 24,
+    FileCompressionInformation = 28,
     FileCompletionInformation = 30,
     FileNetworkOpenInformation = 34,
     FileAttributeTagInformation = 35,
@@ -610,14 +612,21 @@ typedef enum _FILE_INFORMATION_CLASS {
     FileIdFullDirectoryInformation = 38,
     FileIoCompletionNotificationInformation = 41,
     FileHardLinkInformation = 46,
+    FileNormalizedNameInformation = 48,
     FileStandardLinkInformation = 54,
+    FileRemoteProtocolInformation = 55,
     FileVolumeNameInformation = 58,
     FileIdInformation = 59,
     FileDispositionInformationEx = 64,
     FileRenameInformationEx = 65,
     FileStatInformation = 68,
     FileStatLxInformation = 70,
+    FileCaseSensitiveInformation = 71,
     FileLinkInformationEx = 72,
+    FileStorageReserveIdInformation = 74,
+    FileCaseSensitiveInformationForceAccessCheck = 75,
+    FileKnownFolderInformation = 76,
+    FileStatBasicInformation = 77,
     FileMaximumInformation
 } FILE_INFORMATION_CLASS;
 
@@ -1718,7 +1727,7 @@ typedef struct _RTL_USER_PROCESS_PARAMETERS {
     ULONG DefaultThreadpoolCpuSetMaskCount;
     ULONG DefaultThreadpoolThreadMaximum;
     ULONG HeapMemoryTypeMask;
-    /* the PS_ATTRIBUTE_LIST the process was made with; the 26300 loader reads and validates it. */
+    /* the PS_ATTRIBUTE_LIST the process was made with; the loader reads and validates it. */
     PVOID AttributeList;
 } RTL_USER_PROCESS_PARAMETERS, *PRTL_USER_PROCESS_PARAMETERS;
 #ifdef __i386__
@@ -2223,7 +2232,7 @@ MIME_FIELD_AT(TEB, Rcu, 0x1870);
 #endif
 
 #define MIME_TEB_SIZE 0x2000
-#define MIME_TEB32_SIZE 0x2000 /* follows the 64-bit teb of a wow64 thread; the 32-bit teb of 26300 is longer than a page. */
+#define MIME_TEB32_SIZE 0x2000 /* follows the 64-bit teb of a wow64 thread; the 32-bit teb is longer than a page. */
 
 typedef struct _KSYSTEM_TIME {
     ULONG LowPart;
@@ -2336,7 +2345,7 @@ typedef struct _KUSER_SHARED_DATA {
     USHORT UserModeGlobalLogger[16];
     ULONG ImageFileExecutionOptions;
     ULONG LangGenerationCount;
-    volatile ULONGLONG MimeReadyThreads; /* Reserved4 on windows. nonzero while threads wait for a processor. */
+    ULONGLONG Reserved4;
     volatile ULONGLONG InterruptTimeBias;
     volatile ULONGLONG QpcBias;
     ULONG ActiveProcessorCount;
@@ -2352,8 +2361,19 @@ typedef struct _KUSER_SHARED_DATA {
     LARGE_INTEGER TimeZoneBiasEffectiveStart;
     LARGE_INTEGER TimeZoneBiasEffectiveEnd;
     XSTATE_CONFIGURATION XState;
+    volatile KSYSTEM_TIME FeatureConfigurationChangeStamp;
+    ULONG Spare;
+    ULONG64 UserPointerAuthMask;
 } KUSER_SHARED_DATA, *PKUSER_SHARED_DATA;
-MIME_STATIC_ASSERT(offsetof(KUSER_SHARED_DATA, XState) == 0x3D8, "KUSER_SHARED_DATA XState offset");
+MIME_STATIC_ASSERT(offsetof(KUSER_SHARED_DATA, Reserved4) == 0x3A8,
+                   "KUSER_SHARED_DATA Reserved4 offset");
+MIME_STATIC_ASSERT(offsetof(KUSER_SHARED_DATA, XState) == 0x3D8,
+                   "KUSER_SHARED_DATA XState offset");
+MIME_STATIC_ASSERT(
+    offsetof(KUSER_SHARED_DATA, FeatureConfigurationChangeStamp) == 0x720,
+    "KUSER_SHARED_DATA FeatureConfigurationChangeStamp offset");
+MIME_STATIC_ASSERT(offsetof(KUSER_SHARED_DATA, UserPointerAuthMask) == 0x730,
+                   "KUSER_SHARED_DATA UserPointerAuthMask offset");
 #define USER_SHARED_DATA ((volatile KUSER_SHARED_DATA *const)0x7FFE0000)
 
 /* an arm64 machine, whose hardware the x64 and x86 programs it translates see as well, as windows shows them. */

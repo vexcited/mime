@@ -10,6 +10,7 @@ void KiSystemCall32(void);
 extern UCHAR KiIsrBase[];
 extern UCHAR KiFlushIpi[];
 extern UCHAR KiGenericIpi[];
+extern UCHAR KiPageFaultFast[];
 
 ULONG KiXsaveSize;
 ULONG64 KiXsaveMask;
@@ -27,9 +28,18 @@ static struct {
  */
 static ULONG64 g_xsave_supervisor;
 #define MSR_XSS 0xDA0
+#define XFEATURE_PKRU 9
 #define XFEATURE_CET_USER 11
+#define XFEATURE_CET_KERNEL 12
 
 static DECLSPEC_ALIGN(PAGE_SIZE) ULONG64 g_idt[512];
+/* the genuine gates, loaded once traps are armed: a separate buffer so the live idt is never torn. */
+static DECLSPEC_ALIGN(PAGE_SIZE) ULONG64 g_idt_genuine[512];
+ULONG64 KiGenuineKvasStart;
+ULONG64 KiGenuineKvasSize;
+static ULONG64 g_genuine_lstar;
+static ULONG64 g_genuine_cstar;
+static volatile ULONG64 g_arch_ready_mask;
 static DECLSPEC_ALIGN(PAGE_SIZE) ULONG64 g_gdts[MAXIMUM_PROCESSORS][PAGE_SIZE / sizeof(ULONG64)];
 static DECLSPEC_ALIGN(16) UCHAR g_fault_stacks[MAXIMUM_PROCESSORS][8192];
 /* the stack of the debug trap: it can arrive on the first instruction of a kernel entry, see KiDebugTrap. */
@@ -37,12 +47,20 @@ static DECLSPEC_ALIGN(16) UCHAR g_debug_stacks[MAXIMUM_PROCESSORS][1024];
 extern UCHAR KiDebugTrap[];
 extern UCHAR KiNmiInterrupt[];
 
+#define CR4_DE (1ull << 3)
+#define CR4_MCE (1ull << 6)
 #define CR4_PGE (1ull << 7)
 #define CR4_OSFXSR (1ull << 9)
 #define CR4_OSXMMEXCPT (1ull << 10)
+#define CR4_UMIP (1ull << 11)
 #define CR4_OSXSAVE (1ull << 18)
 #define CR4_SMEP (1ull << 20)
+#define CR4_PKE (1ull << 22)
 #define CR4_FSGSBASE (1ull << 16)
+#define EFER_FFXSR (1ull << 14)
+#define MSR_SYSENTER_CS 0x174
+#define MSR_SYSENTER_ESP 0x175
+#define MSR_SYSENTER_EIP 0x176
 
 /* the legacy area of the user extended state, as in XSAVE_FORMAT. */
 #define XSAVE_HEADER 512
@@ -53,11 +71,13 @@ void KiSwitchAddressSpace(PKPROCESS process)
     if (KiReadCr3() == process->DirectoryTableBase)
         return;
     /* a root without the kernel's half leaves the next fault nowhere to go and the processor resets: stop before. */
-    ULONG kernel = (MIME_KVA_KERNEL >> 39) & 0x1FF;
+  ULONG kernel = (ULONG)((HalBootInfo->kernel_virt >> 39) & 0x1FF);
     if (((ULONG64 *)HalPhysmap(process->DirectoryTableBase))[kernel] != MiKernelRoot()[kernel])
         KeBugCheckEx(0x0000001A, process->DirectoryTableBase, (ULONG_PTR)process,
                      (ULONG_PTR)__builtin_return_address(0), 0); /* MEMORY_MANAGEMENT */
     /* writing cr3 flushes all non-global entries; clear that pending bit first so a concurrent set survives. */
+    __atomic_store_n(&KeGetCurrentPrcb()->ActiveCr3,
+                     process->DirectoryTableBase, __ATOMIC_RELEASE);
     __atomic_fetch_and(&KeGetPcr()->FlushPending, ~KPCR_FLUSH_USER, __ATOMIC_SEQ_CST);
     KiWriteCr3(process->DirectoryTableBase);
 }
@@ -85,7 +105,7 @@ static void set_teb32(ULONG_PTR teb32)
 }
 
 /*
- * dr7, as windows 11 26300 keeps it: the local enables of the four breakpoints, the exact enables and the conditions
+ * dr7, as windows 11 keeps it: the local enables of the four breakpoints, the exact enables and the conditions
  * and lengths, never the global enables or general detect. the breakpoints are on when an enable is left.
  */
 #define DR7_USER_MASK 0xFFFF0355ull
@@ -96,39 +116,35 @@ static void set_teb32(ULONG_PTR teb32)
 
 static void load_debug(PKTHREAD thread)
 {
-    ULONG64 dr7 = thread->UserDr7 & DR7_ACTIVE ? thread->UserDr7 : 0;
-    __asm__ volatile("mov %0, %%dr7" ::"r"(0ull));
-    if (dr7) {
-        __asm__ volatile("mov %0, %%dr0" ::"r"(thread->UserDr[0]));
-        __asm__ volatile("mov %0, %%dr1" ::"r"(thread->UserDr[1]));
-        __asm__ volatile("mov %0, %%dr2" ::"r"(thread->UserDr[2]));
-        __asm__ volatile("mov %0, %%dr3" ::"r"(thread->UserDr[3]));
-        __asm__ volatile("mov %0, %%dr7" ::"r"(dr7));
-        /* from here the thread reads them as the processor holds them. */
-        if (!thread->UserDrLoaded) {
-            thread->UserDrLoaded = TRUE;
-            thread->UserDr6 = DR6_RESET;
-        }
+  ULONG64 dr7 = thread->UserDr7 & DR7_ACTIVE ? thread->UserDr7 : 0;
+  __asm__ volatile("mov %0, %%dr7" ::"r"(0ull));
+  if (dr7) {
+    __asm__ volatile("mov %0, %%dr0" ::"r"(thread->UserDr[0]));
+    __asm__ volatile("mov %0, %%dr1" ::"r"(thread->UserDr[1]));
+    __asm__ volatile("mov %0, %%dr2" ::"r"(thread->UserDr[2]));
+    __asm__ volatile("mov %0, %%dr3" ::"r"(thread->UserDr[3]));
+    __asm__ volatile("mov %0, %%dr6" ::"r"(DR6_RESET));
+    __asm__ volatile("mov %0, %%dr7" ::"r"(dr7));
+    if (!thread->UserDrLoaded) {
+      thread->UserDrLoaded = TRUE;
+      thread->UserDr6 = DR6_RESET;
     }
+  }
 }
 
-/*
- * like windows, a context's breakpoints name user addresses only, others become 0, and dr7 keeps what user mode may
- * use. a dr7 that leaves no breakpoint on drops them all, and the dr6 of the context is not taken: it is the
- * processor's. the thread loads them when it runs, at once when it is the caller.
- */
 void KiSetThreadDebug(PKTHREAD thread, const CONTEXT *ctx)
 {
-    const ULONG64 dr[4] = {ctx->Dr0, ctx->Dr1, ctx->Dr2, ctx->Dr3};
-    ULONG64 dr7 = ctx->Dr7 & DR7_USER_MASK;
-    BOOLEAN active = (dr7 & DR7_ACTIVE) != 0;
-    for (int i = 0; i < 4; i++)
-        thread->UserDr[i] = active && dr[i] <= DR_HIGHEST_ADDRESS ? dr[i] : 0;
-    thread->UserDr6 = 0;
-    thread->UserDr7 = active ? dr7 : 0;
-    thread->UserDrLoaded = FALSE;
-    if (thread == KiCurrentThread())
-        load_debug(thread);
+  const ULONG64 dr[4] = {ctx->Dr0, ctx->Dr1, ctx->Dr2, ctx->Dr3};
+  ULONG64 dr7 = ctx->Dr7 & DR7_USER_MASK;
+  BOOLEAN active = (dr7 & DR7_ACTIVE) != 0;
+  BOOLEAN was_active = (thread->UserDr7 & DR7_ACTIVE) != 0;
+  for (int i = 0; i < 4; i++)
+    thread->UserDr[i] = active && dr[i] <= DR_HIGHEST_ADDRESS ? dr[i] : 0;
+  thread->UserDr6 = 0;
+  thread->UserDr7 = active ? dr7 : 0;
+  thread->UserDrLoaded = FALSE;
+  if (thread == KiCurrentThread() && (active || was_active))
+    load_debug(thread);
 }
 
 /*
@@ -152,10 +168,10 @@ void KiGetThreadDebug(PKTHREAD thread, CONTEXT *ctx)
  */
 void KiCaptureDebugStatus(PKTHREAD thread)
 {
-    ULONG64 dr6;
-    __asm__ volatile("mov %%dr6, %0" : "=r"(dr6));
-    __asm__ volatile("mov %0, %%dr6" ::"r"(DR6_RESET));
-    thread->UserDr6 = thread->UserDr7 & DR7_ACTIVE ? dr6 : 0;
+  ULONG64 dr6;
+  __asm__ volatile("mov %%dr6, %0" : "=r"(dr6));
+  __asm__ volatile("mov %0, %%dr6" ::"r"(DR6_RESET));
+  thread->UserDr6 = thread->UserDr7 & DR7_ACTIVE ? dr6 : 0;
 }
 
 /*
@@ -261,7 +277,7 @@ void KiRestoreHeldBreakpoint(PKTHREAD thread, PKTRAP_FRAME frame)
 
 /*
  * a service that returns with the trap flag in its frame, set before the syscall or by a context set meanwhile.
- * measured on windows 11 26300: the single step is raised at the address the service returns to, before any
+ * the single step is raised at the address the service returns to, before any
  * instruction there runs, with the flag off in its context and the step bit in dr6. a return of the processor
  * would trap one instruction later, which is what NtContinue does, there and here.
  */
@@ -278,24 +294,160 @@ BOOLEAN KiServiceSingleStep(PKTHREAD thread, PKTRAP_FRAME frame, PEXCEPTION_RECO
     return TRUE;
 }
 
+static PKTHREAD g_prev_switched[MAXIMUM_PROCESSORS];
+static PKTHREAD g_last_user_thread[MAXIMUM_PROCESSORS];
+static ULONG64 g_last_user_sw[MAXIMUM_PROCESSORS];
+static ULONG64 g_bk_code_lo;
+static ULONG64 g_bk_code_hi;
+static ULONG64 g_bk_code_span;
+static ULONG64 g_bk_canon[7];
+static BOOLEAN g_bk_canon_ready;
+
+static BOOLEAN ensure_bk_code_bounds(void)
+{
+  if (__atomic_load_n(&g_bk_code_hi, __ATOMIC_ACQUIRE))
+    return TRUE;
+  PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
+  PKLDR_DATA_TABLE_ENTRY bk = MiBackingKernelModule();
+  if (!km || !bk || km == bk || !bk->DllBase || !bk->SizeOfImage)
+    return FALSE;
+  const UCHAR *base = (const UCHAR *)bk->DllBase;
+  const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+  if (dos->e_magic != 0x5A4Du)
+    return FALSE;
+  const IMAGE_NT_HEADERS64 *nt = (const IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
+  const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+  ULONG64 lo = ~0ull;
+  ULONG64 hi = 0;
+  for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+    if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE))
+      continue;
+    ULONG vsize = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize
+                                          : sec[i].SizeOfRawData;
+    ULONG64 s = (ULONG64)(ULONG_PTR)base + sec[i].VirtualAddress;
+    ULONG64 e = s + vsize;
+    if (s < lo)
+      lo = s;
+    if (e > hi)
+      hi = e;
+  }
+  if (lo >= hi)
+    return FALSE;
+  g_bk_canon_ready = MiBackingCanonicalTable(g_bk_canon);
+  g_bk_code_lo = lo;
+  g_bk_code_span = hi - lo;
+  __atomic_store_n(&g_bk_code_hi, hi, __ATOMIC_RELEASE);
+  return TRUE;
+}
+
+static void unmask_thread_stack(PKTHREAD t)
+{
+  ULONG n = t->MaskedStackCount;
+  if (!n)
+    return;
+  ULONG64 top = (ULONG64)(ULONG_PTR)t->StackBase;
+  for (ULONG i = 0; i < n; i++)
+    *(ULONG64 *)(ULONG_PTR)(top - t->MaskedStack[i].Offset) =
+      t->MaskedStack[i].Value;
+  t->MaskedStackCount = 0;
+}
+
+static void mask_thread_stack(PKTHREAD t)
+{
+  if (!t || t->IdleThread || t->State != Waiting || t->MaskedStackCount)
+    return;
+  if (!t->Process)
+    return;
+  if (!ensure_bk_code_bounds())
+    return;
+  ULONG64 sp = t->KernelSp;
+  ULONG64 lim = (ULONG64)(ULONG_PTR)t->StackLimit;
+  ULONG64 top = (ULONG64)(ULONG_PTR)t->StackBase;
+  if (sp < lim || sp + 8u > top || top - sp > 0x6000u)
+    return;
+  ULONG n = 0;
+  ULONG64 lo = g_bk_code_lo;
+  ULONG64 span = g_bk_code_span;
+  BOOLEAN fast = g_bk_canon_ready;
+  for (ULONG64 a = sp & ~7ull; a + 8u <= top && n < RTL_NUMBER_OF(t->MaskedStack);
+       a += 8u) {
+    ULONG64 v = *(const ULONG64 *)(ULONG_PTR)a;
+    if (v - lo < span) {
+      ULONG64 canon = fast ? g_bk_canon[((v >> 4) ^ (v >> 12)) % 7u]
+                           : MiCanonicalizeKernelFrame(v);
+      if (canon && canon != v) {
+        t->MaskedStack[n].Offset = (USHORT)(top - a);
+        t->MaskedStack[n].Value = v;
+        *(ULONG64 *)(ULONG_PTR)a = canon;
+        n++;
+      }
+    }
+  }
+  t->MaskedStackCount = n;
+}
+
+void KiCompleteContextSwitch(void)
+{
+  ULONG cpu = KeGetCurrentPrcb()->Number;
+  if (cpu >= MAXIMUM_PROCESSORS)
+    return;
+  PKTHREAD prev = g_prev_switched[cpu];
+  g_prev_switched[cpu] = nullptr;
+  if (prev)
+    mask_thread_stack(prev);
+}
+
+void KiCanonicalizeSleepingSystemStacks(void)
+{
+  if (!PsInitialSystemProcess || !ensure_bk_code_bounds())
+    return;
+  ULONG64 s = KiAcquireDispatcherLock();
+  PLIST_ENTRY head = &PsInitialSystemProcess->Pcb.ThreadListHead;
+  for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+    PKTHREAD t = CONTAINING_RECORD(e, KTHREAD, ThreadListEntry);
+    if (t->State == Waiting && !t->IdleThread)
+      mask_thread_stack(t);
+  }
+  KiReleaseDispatcherLock(s);
+}
+
 void KiSwapContext(PKTHREAD old, PKTHREAD next)
 {
     /* the processor holds the breakpoints of the thread that runs, and none for threads without. */
     if ((next->UserDr7 & DR7_ACTIVE) || (old->UserDr7 & DR7_ACTIVE))
         load_debug(next);
+    ULONG cpu = KeGetCurrentPrcb()->Number;
     /* in user mode gs is the teb, swapped in at each return there; a program may change it with wrgsbase. */
-    if (old->Teb && next->Teb) {
-        ULONG lo, hi;
-        __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(MSR_KERNEL_GS_BASE));
-        old->UserGsBase = (ULONG64)hi << 32 | lo;
+    if (old->Teb) {
+        if (next->Teb) {
+            ULONG lo, hi;
+            __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(MSR_KERNEL_GS_BASE));
+            old->UserGsBase = (ULONG64)hi << 32 | lo;
+        }
+        else if (cpu < MAXIMUM_PROCESSORS) {
+            g_last_user_thread[cpu] = old;
+            g_last_user_sw[cpu] = old->ContextSwitches;
+        }
     }
-    if (next->Teb)
-        KiWriteMsr(MSR_KERNEL_GS_BASE, next->UserGsBase >= 0x10000ull ? next->UserGsBase : (ULONG64)next->Teb);
+    if (next->Teb) {
+        BOOLEAN same_user = !old->Teb && cpu < MAXIMUM_PROCESSORS &&
+                            g_last_user_thread[cpu] == next &&
+                            g_last_user_sw[cpu] == next->ContextSwitches - 1u;
+        if (!same_user) {
+            KiWriteMsr(MSR_KERNEL_GS_BASE, next->UserGsBase >= 0x10000ull ? next->UserGsBase : (ULONG64)next->Teb);
+            if (cpu < MAXIMUM_PROCESSORS)
+                g_last_user_thread[cpu] = nullptr;
+        }
+    }
     if (next->Teb32)
         set_teb32((ULONG_PTR)next->Teb32);
     else
         set_fs_base(0); /* 64-bit windows keeps the teb in gs and leaves fs zero. */
+    unmask_thread_stack(next);
+    if (cpu < MAXIMUM_PROCESSORS)
+      g_prev_switched[cpu] = old;
     KiSwapContextInternal(&old->KernelSp, next->KernelSp, old->XSaveArea, next->XSaveArea);
+    KiCompleteContextSwitch();
 }
 
 /*
@@ -414,12 +566,94 @@ void KiFlushInstructionCache(void)
 {
 }
 
+static void set_gate_in(ULONG64 *idt, ULONG vector, PVOID handler, ULONG dpl,
+                        ULONG ist)
+{
+  ULONG64 address = (ULONG64)handler;
+  idt[vector * 2] = (address & 0xFFFF) | ((ULONG64)KGDT64_R0_CODE << 16) |
+                    ((ULONG64)ist << 32) | ((ULONG64)(0x8E | dpl << 5) << 40) |
+                    ((address >> 16) & 0xFFFF) << 48;
+  idt[vector * 2 + 1] = address >> 32;
+}
+
 static void set_gate(ULONG vector, PVOID handler, ULONG dpl, ULONG ist)
 {
-    ULONG64 address = (ULONG64)handler;
-    g_idt[vector * 2] = (address & 0xFFFF) | ((ULONG64)KGDT64_R0_CODE << 16) | ((ULONG64)ist << 32) |
-                        ((ULONG64)(0x8E | dpl << 5) << 40) | ((address >> 16) & 0xFFFF) << 48;
-    g_idt[vector * 2 + 1] = address >> 32;
+  set_gate_in(g_idt, vector, handler, dpl, ist);
+}
+
+typedef ULONG_PTR(NTAPI *PKIPI_BROADCAST_WORKER)(ULONG_PTR argument);
+ULONG_PTR NTAPI KeIpiGenericCall(PKIPI_BROADCAST_WORKER worker,
+                                 ULONG_PTR argument);
+
+typedef struct {
+  ULONG64 *Idt;
+  ULONG64 KvasStart;
+  ULONG64 KvasEnd;
+} GENUINE_TRAP_INSTALL;
+
+static ULONG_PTR NTAPI install_traps_ipi(ULONG_PTR context)
+{
+  GENUINE_TRAP_INSTALL *ctx = (GENUINE_TRAP_INSTALL *)context;
+  for (ULONG64 p = ctx->KvasStart; p < ctx->KvasEnd; p += PAGE_SIZE)
+    __asm__ volatile("invlpg (%0)" : : "r"(p) : "memory");
+  struct __attribute__((packed)) {
+    USHORT Limit;
+    ULONG64 Base;
+  } idtr = {sizeof(g_idt) - 1, (ULONG64)ctx->Idt};
+  __asm__ volatile("lidt %0" : : "m"(idtr) : "memory");
+  KeGetPcr()->IdtBase = ctx->Idt;
+  if (g_genuine_lstar)
+    KiWriteMsr(MSR_LSTAR, g_genuine_lstar);
+  if (g_genuine_cstar)
+    KiWriteMsr(MSR_CSTAR, g_genuine_cstar);
+  return 0;
+}
+
+void KiInstallGenuineTraps(PVOID *gates, ULONG64 lstar, ULONG64 cstar,
+                           ULONG64 kvas_start, ULONG64 kvas_size)
+{
+  if (!gates || !lstar || !cstar || !kvas_start || !kvas_size)
+    return;
+  ULONG count = KeNumberProcessors;
+  ULONG64 expected = count >= 64 ? ~0ull : ((1ull << count) - 1ull);
+  while ((__atomic_load_n(&g_arch_ready_mask, __ATOMIC_ACQUIRE) & expected) !=
+         expected) {
+    KiReleaseKernelLock();
+    KiPause();
+    KiAcquireKernelLock();
+  }
+  /* the idt stays in the kernel image, where a boot loader would leave it. */
+  ULONG64 *target_idt = g_idt_genuine;
+  for (ULONG v = 0; v < 256; v++) {
+    ULONG dpl = 0;
+    if (v == 3 || v == 4 || v == 0x29 || v == 0x2C || v == 0x2D || v == 0x2E)
+      dpl = 3;
+    ULONG ist = 0;
+    if (v == 1)
+      ist = 4;
+    else if (v == 2)
+      ist = 3;
+    else if (v == 8)
+      ist = 1;
+    else if (v == 18)
+      ist = 2;
+    set_gate_in(target_idt, v, gates[v], dpl, ist);
+  }
+  ULONG64 kvas_page = kvas_start & ~(ULONG64)(PAGE_SIZE - 1u);
+  ULONG64 kvas_end = (kvas_start + kvas_size + PAGE_SIZE - 1u) &
+                     ~(ULONG64)(PAGE_SIZE - 1u);
+  for (ULONG64 p = kvas_page; p < kvas_end; p += PAGE_SIZE)
+    MiFlushTlbPage((ULONG_PTR)p, 0, TRUE);
+  KiGenuineKvasStart = kvas_start;
+  KiGenuineKvasSize = kvas_size;
+  g_genuine_lstar = lstar;
+  g_genuine_cstar = cstar;
+  GENUINE_TRAP_INSTALL ctx = {
+    .Idt = target_idt,
+    .KvasStart = kvas_page,
+    .KvasEnd = kvas_end,
+  };
+  KeIpiGenericCall(install_traps_ipi, (ULONG_PTR)&ctx);
 }
 
 static void initialize_idt(void)
@@ -436,6 +670,7 @@ static void initialize_idt(void)
     set_gate(KI_VECTOR_GENERIC, KiGenericIpi, 0, 0);
     set_gate(1, KiDebugTrap, 0, 2);
     set_gate(2, KiNmiInterrupt, 0, 3);
+    // set_gate(14, KiPageFaultFast, 0, 0);
 }
 
 static ULONG64 segment(ULONG64 access, ULONG64 flags)
@@ -452,7 +687,7 @@ static void initialize_xsave(void)
         KeBugCheckEx(0x0000005D, 1, 0, 0, 0); /* UNSUPPORTED_PROCESSOR */
     KiCpuid(0xD, 0, regs);
     ULONG64 supported = (ULONG64)regs[3] << 32 | regs[0];
-    KiXsaveMask = supported & (0x7 | 0xE0); /* x87, sse, avx, opmask and the zmm registers */
+    KiXsaveMask = supported & (0x7 | 0xE0 | (1ull << XFEATURE_PKRU));
     __asm__ volatile("xsetbv" ::"c"(0), "a"((ULONG)KiXsaveMask), "d"((ULONG)(KiXsaveMask >> 32)));
     KiCpuid(0xD, 0, regs);
     KiXsaveSize = (regs[1] + 63) & ~63u;
@@ -486,6 +721,12 @@ static void initialize_xsave(void)
         g_xfeature[XFEATURE_CET_USER].Size = f[0];
         g_xfeature[XFEATURE_CET_USER].Aligned = (f[2] & 2) != 0;
         g_xsave_supervisor = 1ull << XFEATURE_CET_USER;
+        if (supervisor >> XFEATURE_CET_KERNEL & 1) {
+            KiCpuid(0xD, XFEATURE_CET_KERNEL, f);
+            g_xfeature[XFEATURE_CET_KERNEL].Size = f[0];
+            g_xfeature[XFEATURE_CET_KERNEL].Aligned = (f[2] & 2) != 0;
+            g_xsave_supervisor |= 1ull << XFEATURE_CET_KERNEL;
+        }
         KiWriteMsr(MSR_XSS, g_xsave_supervisor);
     }
     static DECLSPEC_ALIGN(16) UCHAR legacy[512];
@@ -538,7 +779,9 @@ void KiSetExtendedState(XSTATE_CONFIGURATION *x)
         if ((f[2] & 2) && (KiXsaveMask >> i & 1))
             x->AlignedFeatures |= 1ull << i;
     }
-    x->EnabledSupervisorFeatures = x->EnabledUserVisibleSupervisorFeatures = g_xsave_supervisor;
+    x->EnabledSupervisorFeatures = g_xsave_supervisor;
+    x->EnabledUserVisibleSupervisorFeatures =
+        g_xsave_supervisor & (1ull << XFEATURE_CET_USER);
     x->AllFeatureSize = x->AllNonLargeFeatureSize =
         g_xsave_compact ? XSAVE_HEADER + xfeature_at((KiXsaveMask & ~3ull) | g_xsave_supervisor, 64) : g_xsave_exact;
 }
@@ -614,7 +857,7 @@ void KiRestoreXstate(PKTHREAD thread, const UCHAR *in)
 }
 
 /*
- * the extended state area a user context names in the CONTEXT_EX behind it, as windows 11 26300 takes it. both chunks
+ * the extended state area a user context names in the CONTEXT_EX behind it, as windows 11 takes it. both chunks
  * start at the context, the legacy one holds it all, the area lies behind the CONTEXT_EX and inside the whole, on a 64
  * byte boundary, and has room for its header. the header names the layout: the compaction bit, enabled features alone,
  * and no feature in the mask that the layout lacks.
@@ -795,19 +1038,26 @@ void KiInitializeProcessorArch(void)
     if (number == 0)
         initialize_idt();
 
-    ULONG64 cr4;
-    __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
-    cr4 |= CR4_PGE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE;
-    ULONG regs[4];
-    KiCpuid(7, 0, regs);
-    if (regs[1] & (1u << 7))
-        cr4 |= CR4_SMEP;
-    /* the processor feature is advertised to user mode, so rd/wrfsbase and rd/wrgsbase must be legal there. */
-    if (regs[1] & (1u << 0)) {
-        cr4 |= CR4_FSGSBASE;
-        g_fsgsbase = TRUE;
-    }
-    __asm__ volatile("movq %0, %%cr4" ::"r"(cr4) : "memory");
+  ULONG64 cr4;
+  __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
+  cr4 |= CR4_DE | CR4_PGE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE;
+  ULONG leaf1[4] = {};
+  KiCpuid(1, 0, leaf1);
+  if (leaf1[3] & (1u << 7))
+    cr4 |= CR4_MCE;
+  ULONG regs[4] = {};
+  KiCpuid(7, 0, regs);
+  if (regs[1] & (1u << 7))
+    cr4 |= CR4_SMEP;
+  if (regs[1] & (1u << 0)) {
+    cr4 |= CR4_FSGSBASE;
+    g_fsgsbase = TRUE;
+  }
+  if (regs[2] & (1u << 2))
+    cr4 |= CR4_UMIP;
+  if (regs[2] & (1u << 3))
+    cr4 |= CR4_PKE;
+  __asm__ volatile("movq %0, %%cr4" ::"r"(cr4) : "memory");
     /*
      * windows checks alignment in user mode: a thread that sets the flag faults on a misaligned access, and its
      * exception dispatcher runs with the flag still set. measured on windows.
@@ -824,7 +1074,18 @@ void KiInitializeProcessorArch(void)
     }
 
     /* the windows gdt layout: kernel code and data, 32-bit and 64-bit user code, user data, the tss. */
-    ULONG64 *gdt = g_gdts[number];
+    ULONG64 *gdt = nullptr;
+    PUCHAR ist1 = nullptr;
+    PUCHAR ist2 = nullptr;
+    PUCHAR ist3 = nullptr;
+    if (number) {
+      gdt = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, KI_TAG('K', 'g', 'd', 't'));
+      ist1 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192, KI_TAG('I', 's', 't', '1'));
+      ist2 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 1024, KI_TAG('I', 's', 't', '2'));
+      ist3 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192, KI_TAG('N', 'm', 'i', 'S'));
+    }
+    if (!gdt)
+      gdt = g_gdts[number];
     memset(gdt, 0, 16 * sizeof(ULONG64));
     gdt[KGDT64_R0_CODE / 8] = segment(0x9B, 0x2);
     gdt[KGDT64_R0_DATA / 8] = segment(0x93, 0xC);
@@ -835,12 +1096,18 @@ void KiInitializeProcessorArch(void)
     gdt[KGDT64_R3_CMTEB / 8] |= 0xFFF;
     ULONG64 tss = (ULONG64)pcr->Tss;
     memset(pcr->Tss, 0, sizeof(pcr->Tss));
-    *(ULONG64 *)(pcr->Tss + 0x24) = (ULONG64)(g_fault_stacks[number] + sizeof(g_fault_stacks[number])); /* ist1 */
-    *(ULONG64 *)(pcr->Tss + 0x2C) = (ULONG64)(g_debug_stacks[number] + sizeof(g_debug_stacks[number])); /* ist2 */
-    PVOID nmi_stack = number ? ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192, KI_TAG('N', 'm', 'i', 'S')) : nullptr;
+    *(ULONG64 *)(pcr->Tss + 0x24) =
+      ist1 ? (((ULONG64)ist1 + 8192) & ~15ull)
+           : (ULONG64)(g_fault_stacks[number] + sizeof(g_fault_stacks[number])); /* ist1 */
+    *(ULONG64 *)(pcr->Tss + 0x2C) =
+      ist2 ? (((ULONG64)ist2 + 1024) & ~15ull)
+           : (ULONG64)(g_debug_stacks[number] + sizeof(g_debug_stacks[number])); /* ist2 */
     *(ULONG64 *)(pcr->Tss + 0x34) =
-        nmi_stack ? (((ULONG64)nmi_stack + 8192) & ~15ull)
-                  : (ULONG64)(g_fault_stacks[number] + sizeof(g_fault_stacks[number])); /* ist3 */
+      ist3 ? (((ULONG64)ist3 + 8192) & ~15ull)
+           : (ULONG64)(g_fault_stacks[number] + sizeof(g_fault_stacks[number])); /* ist3 */
+    *(ULONG64 *)(pcr->Tss + 0x3C) =
+      ist2 ? (((ULONG64)ist2 + 1024) & ~15ull)
+           : (ULONG64)(g_debug_stacks[number] + sizeof(g_debug_stacks[number])); /* ist4 */
     *(USHORT *)(pcr->Tss + 0x66) = sizeof(pcr->Tss); /* no i/o permission bitmap */
     gdt[KGDT64_SYS_TSS / 8] = (sizeof(pcr->Tss) - 1) | (tss & 0xFFFFFF) << 16 | 0x89ull << 40 |
                               ((tss >> 24) & 0xFF) << 56;
@@ -888,11 +1155,71 @@ void KiInitializeProcessorArch(void)
 
     /* syscall enters at KiSystemCall64 with interrupts, tracing, direction and alignment checks off. */
     KiWriteMsr(MSR_STAR, (ULONG64)((KGDT64_R3_CMCODE | RPL_USER) << 16 | KGDT64_R0_CODE) << 32);
-    KiWriteMsr(MSR_LSTAR, (ULONG64)KiSystemCall64);
-    KiWriteMsr(MSR_CSTAR, (ULONG64)KiSystemCall32);
+    KiWriteMsr(MSR_LSTAR, g_genuine_lstar ? g_genuine_lstar : (ULONG64)KiSystemCall64);
+    KiWriteMsr(MSR_CSTAR, g_genuine_cstar ? g_genuine_cstar : (ULONG64)KiSystemCall32);
     KiWriteMsr(MSR_FMASK, 0x47700);
     /* the default PAT, with write combining at index 4. */
     KiWriteMsr(MSR_PAT, 0x0007040100070406ull);
+    KiWriteMsr(MSR_SYSENTER_CS, 0);
+    KiWriteMsr(MSR_SYSENTER_ESP, 0);
+    KiWriteMsr(MSR_SYSENTER_EIP, 0);
+    ULONG ext0[4] = {};
+    KiCpuid(0x80000000u, 0, ext0);
+    if (ext0[0] >= 0x80000001u) {
+      ULONG ext1[4] = {};
+      KiCpuid(0x80000001u, 0, ext1);
+      if (ext1[3] & (1u << 25))
+        KiWriteMsr(MSR_EFER, KiReadMsr(MSR_EFER) | EFER_FFXSR);
+    }
+    if (number < 64)
+      __atomic_fetch_or(&g_arch_ready_mask, 1ull << number, __ATOMIC_RELEASE);
+}
+
+void KiMigrateBootProcessor(void)
+{
+  PKPCR old_pcr = KeGetPcr();
+  PKPCR pcr = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pcr),
+                              KI_TAG('K', 'p', 'c', 'r'));
+  ULONG64 *gdt = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE,
+                                 KI_TAG('K', 'g', 'd', 't'));
+  PUCHAR ist1 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192,
+                                KI_TAG('I', 's', 't', '1'));
+  PUCHAR ist2 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 1024,
+                                KI_TAG('I', 's', 't', '2'));
+  PUCHAR ist3 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192,
+                                KI_TAG('N', 'm', 'i', 'S'));
+  if (!pcr || !gdt || !ist1 || !ist2 || !ist3)
+    return;
+  memcpy(pcr, old_pcr, sizeof(*pcr));
+  memcpy(gdt, old_pcr->GdtBase, 16 * sizeof(ULONG64));
+  pcr->Self = pcr;
+  pcr->UsedSelf = pcr;
+  pcr->CurrentPrcb = &pcr->Prcb;
+  pcr->GdtBase = gdt;
+  pcr->TssBase = pcr->Tss;
+  pcr->LockArray = pcr->Prcb.LockQueue;
+  KiAdoptQueuedLocks();
+  KiInitializeLockQueue(pcr->Prcb.LockQueue);
+  *(ULONG64 *)(pcr->Tss + 0x24) = ((ULONG64)ist1 + 8192) & ~15ull;
+  *(ULONG64 *)(pcr->Tss + 0x2C) = ((ULONG64)ist2 + 1024) & ~15ull;
+  *(ULONG64 *)(pcr->Tss + 0x34) = ((ULONG64)ist3 + 8192) & ~15ull;
+  *(ULONG64 *)(pcr->Tss + 0x3C) = ((ULONG64)ist2 + 1024) & ~15ull;
+  ULONG64 tss = (ULONG64)pcr->Tss;
+  gdt[KGDT64_SYS_TSS / 8] = (sizeof(pcr->Tss) - 1) |
+                            (tss & 0xFFFFFFull) << 16 | 0x89ull << 40 |
+                            ((tss >> 24) & 0xFFull) << 56;
+  gdt[KGDT64_SYS_TSS / 8 + 1] = tss >> 32;
+  struct __attribute__((packed)) {
+    USHORT limit;
+    ULONG64 base;
+  } gdtr = {16 * sizeof(ULONG64) - 1, (ULONG64)gdt};
+  __asm__ volatile("lgdt %0\n\t"
+                   "movl %[tr], %%eax\n\t"
+                   "ltr %%ax"
+                   :
+                   : "m"(gdtr), [tr] "i"(KGDT64_SYS_TSS)
+                   : "rax", "memory");
+  KiWriteMsr(MSR_GS_BASE, (ULONG64)pcr);
 }
 
 /*
@@ -1007,7 +1334,7 @@ void KiTrapFrameToContext(const KTRAP_FRAME *frame, CONTEXT *ctx, ULONG flags)
 }
 
 /*
- * the whole user context of a thread from the frame it entered the kernel with, as windows 11 26300 reads it. a system
+ * the whole user context of a thread from the frame it entered the kernel with, as windows 11 reads it. a system
  * service saves rax, its first two arguments as rcx and rdx and the nonvolatile registers: r8 to r11 and xmm0 to xmm5
  * read as what the last interrupt or context left in the frame, see KiNoteUserTrap. the x87 state of another thread is
  * what it saved.
@@ -1023,7 +1350,7 @@ void KiCaptureThreadContext(PKTHREAD thread, PKTRAP_FRAME frame, BOOLEAN in_serv
         ctx->R10 = thread->ServiceStale[2];
         ctx->R11 = thread->ServiceStale[3];
         /*
-         * a service entered with an instrumentation callback saves more: on windows 11 26300 r8 to r10 read as the
+         * a service entered with an instrumentation callback saves more: on windows 11 r8 to r10 read as the
          * service was entered with them, and r11 as its first argument, seen in one measure with icb.c.
          */
         if (thread->ServiceInstrumented) {
@@ -1053,7 +1380,7 @@ void KiNoteUserTrap(PKTHREAD thread, const KTRAP_FRAME *frame)
 
 /*
  * a context never takes a native thread into 32-bit code, whoever sets it and through whichever service: measured on
- * windows 11 26300, a handler that continues from a fault of 32-bit code with the selector as delivered resumes in the
+ * windows 11, a handler that continues from a fault of 32-bit code with the selector as delivered resumes in the
  * 64-bit segment at the same address. only the thread of a 32-bit program keeps the selector.
  */
 void KiNativeCodeSegment(PKTHREAD thread, PKTRAP_FRAME frame, ULONG parts)
@@ -1063,7 +1390,7 @@ void KiNativeCodeSegment(PKTHREAD thread, PKTRAP_FRAME frame, ULONG parts)
 }
 
 /*
- * the parts of a context a thread takes, as windows 11 26300 does: the instruction pointer sign extended from bit 47,
+ * the parts of a context a thread takes, as windows 11 does: the instruction pointer sign extended from bit 47,
  * the flags user mode may set, the 64-bit segments, mxcsr from the context and not from the save area, the x87
  * state through the processor. a thread in a system service keeps the frame it returns with, see
  * KiServiceExitVolatiles, and the frame reads back as written until then.
@@ -1204,38 +1531,84 @@ void KiContextToTrapFrame(const CONTEXT *ctx, PKTRAP_FRAME frame, ULONG flags, K
 }
 
 /*
- * the layout of windows 11 26300 for KiUserApcDispatcher: the interrupted CONTEXT at its sp with the breakpoints, the
+ * the layout of windows 11 for KiUserApcDispatcher: the interrupted CONTEXT at its sp with the breakpoints, the
  * routine and its arguments in the home slots, and 0x530 above a machine frame that ends at the interrupted sp, of
  * which the rip and rsp alone are written. the instrumentation callback is the business of the service that returns
  * here, see KiExitToUserMode.
  */
-BOOLEAN KiSetupUserApc(PKTRAP_FRAME frame, PVOID dispatcher, PKNORMAL_ROUTINE routine, PVOID context, PVOID arg1,
-                       PVOID arg2)
+BOOLEAN KiSetupUserApc(PKTRAP_FRAME frame, PVOID dispatcher,
+                       PKNORMAL_ROUTINE routine, PVOID context, PVOID arg1,
+                       PVOID arg2, ULONG flags)
 {
-    CONTEXT ctx;
-    KiTrapFrameToContext(frame, &ctx, CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS);
-    KiGetThreadDebug(KiCurrentThread(), &ctx);
-    ctx.P1Home = (ULONG64)context;
-    ctx.P2Home = (ULONG64)arg1;
-    ctx.P3Home = (ULONG64)arg2;
-    ctx.P4Home = (ULONG64)routine;
-    ULONG64 machine = (user_stack(frame) - 0x28) & ~15ull;
-    ULONG64 sp = machine - 0x530;
-    /* at 0x4F0 the KCONTINUE_ARGUMENT the dispatcher gives NtContinueEx: resume, test alert and deliver apcs. */
-    ULONG64 resume[3] = {0x300000001ull, 0, 0};
-    if (!NT_SUCCESS(KiCopyToUser((PVOID)machine, &frame->Rip, sizeof(ULONG64))) ||
-        !NT_SUCCESS(KiCopyToUser((PVOID)(machine + 0x18), &frame->Rsp, sizeof(ULONG64))) ||
-        !NT_SUCCESS(KiCopyToUser((PVOID)(sp + 0x4F0), resume, sizeof(resume))) ||
-        !NT_SUCCESS(KiCopyToUser((PVOID)sp, &ctx, sizeof(ctx))))
-        return FALSE;
-    frame->Rsp = sp;
-    frame->Rip = (ULONG64)dispatcher;
-    user_segments(frame);
-    return TRUE;
+  CONTEXT ctx;
+  KiTrapFrameToContext(frame, &ctx, CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS);
+  KiGetThreadDebug(KiCurrentThread(), &ctx);
+
+  ULONG64 base_sp = user_stack(frame);
+  ULONG64 top = base_sp;
+  ULONG xsize = (flags & KI_USER_APC_FLAG_SPECIAL) ? KiXstateSize() : 0;
+  UCHAR xstate[KI_XSTATE_MAXIMUM];
+  if (xsize) {
+    top = (base_sp - xsize) & ~63ull;
+    ctx.ContextFlags |= CONTEXT_AMD64_XSTATE;
+    KiCaptureXstate(KiCurrentThread(), ~0ull, xstate);
+    if (!NT_SUCCESS(KiCopyToUser((PVOID)top, xstate, xsize)))
+      return FALSE;
+  }
+
+  ULONG64 machine = (top - 0x28) & ~15ull;
+  ULONG64 sp = machine - 0x530;
+  ULONG64 callback_data[4] = {};
+  ULONG64 p2 = (ULONG64)arg1;
+  if (flags & KI_USER_APC_FLAG_CALLBACK_DATA) {
+    callback_data[0] = (ULONG64)arg1;
+    callback_data[1] = sp;
+    p2 = sp + 0x510;
+  }
+  ctx.P1Home = (ULONG64)context;
+  ctx.P2Home = p2;
+  ctx.P3Home = (ULONG64)arg2;
+  ctx.P4Home = (ULONG64)routine;
+  ctx.P5Home = flags;
+
+  ULONG64 cont_flags = (flags & KI_USER_APC_FLAG_TEST_ALERT) ? 3ull : 2ull;
+  ULONG64 resume[4] = {1ull | (cont_flags << 32), 0, 0, 0};
+
+  if (xsize) {
+    CONTEXT_EX ex = {
+      {-(LONG)sizeof(CONTEXT), (ULONG)(base_sp - sp)},
+      {-(LONG)sizeof(CONTEXT), (ULONG)sizeof(CONTEXT)},
+      {(LONG)(top - (sp + sizeof(CONTEXT))), (ULONG)(base_sp - top)},
+    };
+    if (!NT_SUCCESS(KiCopyToUser((PVOID)(sp + sizeof(CONTEXT)), &ex,
+                                 sizeof(ex)))) {
+      return FALSE;
+    }
+  }
+  if (!NT_SUCCESS(KiCopyToUser((PVOID)machine, &frame->Rip, sizeof(ULONG64))) ||
+      !NT_SUCCESS(KiCopyToUser((PVOID)(machine + 0x18), &frame->Rsp,
+                               sizeof(ULONG64))) ||
+      !NT_SUCCESS(KiCopyToUser((PVOID)(sp + 0x4F0), resume, sizeof(resume))) ||
+      !NT_SUCCESS(KiCopyToUser((PVOID)(sp + 0x510), callback_data,
+                               sizeof(callback_data))) ||
+      !NT_SUCCESS(KiCopyToUser((PVOID)sp, &ctx, sizeof(ctx)))) {
+    return FALSE;
+  }
+  frame->Rsp = sp;
+  frame->Rip = (ULONG64)dispatcher;
+  if (KiCurrentThread()->ServiceExit) {
+    if (PsCurrentProcess()->InstrumentationCallback)
+      KiCurrentThread()->ServiceInstrumented = TRUE;
+  }
+  else {
+    KiCurrentThread()->InstrumentReturn = TRUE;
+  }
+  user_segments(frame);
+  return TRUE;
 }
 
 /*
- * windows' layout for KiUserExceptionDispatcher, measured on windows 11 26300: at its sp the CONTEXT and its
+ * windows' layout for KiUserExceptionDispatcher: at its sp the CONTEXT and its
  * CONTEXT_EX, the EXCEPTION_RECORD at 0x4F0, at 0x590 a machine frame of which the faulting rip and rsp alone are
  * written, and at 0x5C0 the extended state beyond sse. that area is the first 64 byte boundary with room for the state
  * below the faulting sp, the frame hangs under it, and the CONTEXT_EX gives the area the length up to the faulting sp.
@@ -1333,7 +1706,9 @@ void KiDumpTrapFrame(const char *what, const KTRAP_FRAME *frame)
 {
     char mod[96];
     MiDescribeCodeAddress(frame->Rip, mod, sizeof(mod));
-    PEPROCESS proc = PsCurrentProcess();
+    ULONG64 gs = KiReadMsr(MSR_GS_BASE);
+    PKTHREAD cur = gs >= 0xFFFF800000000000ull ? KiCurrentThread() : nullptr;
+    PEPROCESS proc = (ULONG64)cur >= 0xFFFF800000000000ull ? PsCurrentProcess() : nullptr;
     KiLogPrintf("%s: rip %p (%s) rsp %p cr2 %p vector %llx error %llx rflags %llx cs %llx proc %u (%s)", what,
                 (PVOID)frame->Rip, mod, (PVOID)frame->Rsp, (PVOID)frame->Cr2, frame->Vector, frame->ErrorCode,
                 frame->Rflags, frame->Cs, proc ? (ULONG)(ULONG_PTR)proc->UniqueProcessId : 0,
@@ -1342,6 +1717,7 @@ void KiDumpTrapFrame(const char *what, const KTRAP_FRAME *frame)
     KiLogPrintf("  rsi %016llx rdi %016llx rbp %016llx r8  %016llx", frame->Rsi, frame->Rdi, frame->Rbp, frame->R8);
     KiLogPrintf("  r9  %016llx r10 %016llx r11 %016llx r12 %016llx", frame->R9, frame->R10, frame->R11, frame->R12);
     KiLogPrintf("  r13 %016llx r14 %016llx r15 %016llx", frame->R13, frame->R14, frame->R15);
+    KiLogLastSehFault();
     /* dump decrypted runtime instructions around rip when mapped. */
     if (frame->Rip >= 16 && MmIsAddressValid((PVOID)(frame->Rip - 16)) && MmIsAddressValid((PVOID)(frame->Rip + 31))) {
         const UCHAR *c = (const UCHAR *)(frame->Rip - 16);

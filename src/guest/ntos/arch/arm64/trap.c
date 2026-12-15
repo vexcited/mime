@@ -203,6 +203,15 @@ void KiKernelExceptionHandler(PKTRAP_FRAME frame)
     if (ec == 0x25 || ec == 0x21) {
         BOOLEAN write = ec == 0x25 && (frame->Esr & (1u << 6)) && !(frame->Esr & (1u << 8));
         ULONG_PTR far = frame->Far;
+        if (ec == 0x21 && far > MIME_USER_ADDRESS_LIMIT && frame->Pc == far) {
+          ULONG_PTR target = MiSystemImageCallTarget(frame->Pc);
+          if (!target)
+            target = MiResolveUnbackedSystemImageCall(frame->Pc, frame->X[30]);
+          if (target) {
+            frame->Pc = target;
+            return;
+          }
+        }
         /* a translation fault on a page of an image the list of modules names, which is read from its file. */
         if (far > MIME_USER_ADDRESS_LIMIT && (frame->Esr & 0x3C) == 0x04 && MiSystemImageFault(far))
             return;

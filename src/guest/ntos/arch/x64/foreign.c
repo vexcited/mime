@@ -11,7 +11,8 @@ MIME_STATIC_ASSERT(offsetof(KTHREAD, ForeignKept) == KTHREAD_FOREIGN_KEPT, "KTHR
  * driver is at dispatch level or has interrupts off, which keeps its spin locks the kernel lock's as everywhere else.
  * an interrupt or a fault in its code takes the lock to its end, see KiTrapCommon.
  */
-#define FOREIGN_RECORDS 1024
+#define FOREIGN_RECORDS 16384
+#define FOREIGN_HASH_SLOTS 32768u
 #define FOREIGN_STUB 32
 #define FOREIGN_IMAGES 8
 
@@ -21,17 +22,35 @@ typedef struct _KI_FOREIGN_IMPORT {
     PVOID Target;  /* read by KiForeignCall at 0. */
     ULONG64 Flags; /* at 8. */
     PVOID Export;
+    char Name[48];
 } KI_FOREIGN_IMPORT;
 
 extern char KiForeignCall[], KiForeignReturn[];
 LONG_PTR FASTCALL KiForeignDereference(PVOID object);
 
 /* exports that touch nothing the kernel lock guards: reads of a thread or a process, references, ids and strings. */
-static const char *const g_free[] = {
-    "PsLookupThreadByThreadId", "PsLookupProcessByProcessId", "ObfReferenceObject", "ObfDereferenceObject",
-    "PsGetThreadProcessId", "PsGetCurrentProcessId", "PsGetCurrentThreadId", "PsGetProcessId",
-    "PsGetProcessInheritedFromUniqueProcessId", "IoGetCurrentProcess", "PsGetProcessImageFileName",
-    "PsGetThreadProcess", "_stricmp", "_strnicmp", "wcsncmp", "RtlInitUnicodeString", "RtlInitAnsiString",
+static ULONG foreign_name_hash(const char *name)
+{
+  ULONG h = 0x811C9DC5u;
+  for (; *name; name++) {
+    h ^= (UCHAR)*name;
+    h *= 0x01000193u;
+  }
+  return h;
+}
+
+static const ULONG g_free_hashes[] = {
+  0x0D69A65Au, 0x2E6C03B2u, 0x3D0659B8u, 0x5BC54B45u, 0x75677988u,
+  0xAF31E1C7u, 0xB214C7B4u, 0x2DD638D8u, 0xAD9B1012u, 0xB57AB5A1u,
+  0x79F53F8Fu, 0x59DBAB1Du, 0xE365486Au, 0xD1CCBF41u, 0xA3924DC0u,
+  0x4E1F94A6u, 0x8CC59FCDu, 0xA225B020u, 0x2E30ACEEu, 0xF79675EBu,
+  0x8925557Cu, 0x335F2AF9u, 0x2CB0ACA3u, 0x9C985749u, 0x3336E7A9u,
+  0xBAD3EB5Fu, 0x8D311FCCu, 0xC473E0F2u, 0x9379037Fu, 0x5B7C5903u,
+  0xFF157AC8u, 0x203D3EF9u, 0x53C4098Bu, 0x69626869u, 0x2F03D7E6u,
+  0xAA3A46ABu, 0xF8CB1AC8u, 0x5EE697AFu, 0x40C80024u, 0xAC260CC3u,
+  0x39620F0Fu, 0x3376500Fu, 0x30B8BF39u, 0xA45CEC64u, 0x01081B8Bu,
+  0xCB80CC06u, 0xAF3CAA0Au, 0x58BA3D97u, 0x9D367094u, 0x9DE3C256u,
+  0x2DDF3D9Cu, 0x3B2C5B30u, 0xA4E39B3Bu, 0x28976CE8u, 0x8FF437BAu,
 };
 
 /* exports with a calling convention of their own, or that work on their caller's frame: no stub between. */
@@ -42,6 +61,7 @@ static const char *const g_direct[] = {
 
 static KI_FOREIGN_IMPORT *g_records;
 static ULONG64 g_stub_pages[FOREIGN_RECORDS * FOREIGN_STUB / PAGE_SIZE];
+static USHORT *g_export_hash;
 static PUCHAR g_stubs;
 static ULONG g_count;
 static struct {
@@ -87,59 +107,116 @@ static BOOLEAN is_code(PVOID target)
 
 static BOOLEAN make_room(void)
 {
-    if (g_records)
-        return TRUE;
-    KI_FOREIGN_IMPORT *records =
-        ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*records) * FOREIGN_RECORDS, KI_TAG('K', 'i', 'F', 'r'));
-    PUCHAR stubs = MmAllocateSystemVa(RTL_NUMBER_OF(g_stub_pages));
-    if (!records || !stubs)
-        return FALSE;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_stub_pages); i++) {
-        g_stub_pages[i] = MmAllocatePage();
-        if (!g_stub_pages[i])
-            return FALSE;
-        memset(HalPhysmap(g_stub_pages[i]), 0xCC, PAGE_SIZE);
-        MiMapPage(MiKernelRoot(), (ULONG_PTR)stubs + i * PAGE_SIZE, g_stub_pages[i], MM_KERNEL_RX);
-    }
-    g_stubs = stubs;
-    g_records = records;
+  if (g_records)
     return TRUE;
+  KI_FOREIGN_IMPORT *records = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*records) * FOREIGN_RECORDS,
+    KI_TAG('K', 'i', 'F', 'r'));
+  USHORT *hash = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*hash) * FOREIGN_HASH_SLOTS,
+    KI_TAG('K', 'i', 'F', 'r'));
+  PUCHAR stubs = MmAllocateSystemVa(RTL_NUMBER_OF(g_stub_pages));
+  if (!records || !hash || !stubs)
+    return FALSE;
+  for (ULONG i = 0; i < RTL_NUMBER_OF(g_stub_pages); i++) {
+    g_stub_pages[i] = MmAllocatePage();
+    if (!g_stub_pages[i])
+      return FALSE;
+    memset(HalPhysmap(g_stub_pages[i]), 0xCC, PAGE_SIZE);
+    MiMapPage(MiKernelRoot(), (ULONG_PTR)stubs + i * PAGE_SIZE,
+              g_stub_pages[i], MM_KERNEL_RX);
+  }
+  g_stubs = stubs;
+  g_export_hash = hash;
+  g_records = records;
+  return TRUE;
+}
+
+static ULONG foreign_hash_slot(ULONG_PTR addr)
+{
+  return (ULONG)(((addr * 0x9E3779B97F4A7C15ull) >> 49) &
+                 (FOREIGN_HASH_SLOTS - 1u));
+}
+
+PVOID KiForeignStubTarget(ULONG_PTR pc)
+{
+  if (!g_stubs || !g_records)
+    return nullptr;
+  ULONG count = __atomic_load_n(&g_count, __ATOMIC_ACQUIRE);
+  ULONG_PTR start = (ULONG_PTR)g_stubs;
+  ULONG_PTR end = start + (ULONG_PTR)count * FOREIGN_STUB;
+  if (pc < start || pc >= end)
+    return nullptr;
+  ULONG idx = (ULONG)((pc - start) / FOREIGN_STUB);
+  return g_records[idx].Export;
+}
+
+const char *KiForeignStubName(ULONG_PTR pc)
+{
+  if (!g_stubs || !g_records)
+    return "";
+  ULONG count = __atomic_load_n(&g_count, __ATOMIC_ACQUIRE);
+  ULONG_PTR start = (ULONG_PTR)g_stubs;
+  ULONG_PTR end = start + (ULONG_PTR)count * FOREIGN_STUB;
+  if (pc < start || pc >= end)
+    return "";
+  ULONG idx = (ULONG)((pc - start) / FOREIGN_STUB);
+  return g_records[idx].Name;
 }
 
 /* what a foreign driver calls for an export: its stub, or the export itself when it is data or there is no room. */
 PVOID KiForeignImport(PVOID target, const char *name)
 {
-    if (!target || !is_code(target) || !make_room())
-        return target;
-    for (ULONG k = 0; k < RTL_NUMBER_OF(g_direct); k++)
-        if (!strcmp(name, g_direct[k]))
-            return target;
-    for (ULONG i = 0; i < g_count; i++)
-        if (g_records[i].Export == target)
-            return g_stubs + i * FOREIGN_STUB;
-    if (g_count == FOREIGN_RECORDS)
-        return target;
-    ULONG i = g_count;
-    KI_FOREIGN_IMPORT *r = &g_records[i];
-    r->Target = r->Export = target;
-    r->Flags = 0;
-    for (ULONG k = 0; k < RTL_NUMBER_OF(g_free); k++)
-        if (!strcmp(name, g_free[k]))
-            r->Flags = FOREIGN_FREE;
-    /* the last reference ends the object, which is the kernel lock's work. */
-    if (!strcmp(name, "ObfDereferenceObject"))
-        r->Target = (PVOID)KiForeignDereference;
-    /* mov r11, record; jmp [rip]; the address of KiForeignCall. the stub page is written through the physmap. */
-    PUCHAR w = (PUCHAR)HalPhysmap(g_stub_pages[i * FOREIGN_STUB / PAGE_SIZE]) + i * FOREIGN_STUB % PAGE_SIZE;
-    w[0] = 0x49;
-    w[1] = 0xBB;
-    *(ULONG64 *)(w + 2) = (ULONG64)r;
-    w[10] = 0xFF;
-    w[11] = 0x25;
-    *(LONG *)(w + 12) = 0;
-    *(ULONG64 *)(w + 16) = (ULONG64)KiForeignCall;
-    __atomic_store_n(&g_count, i + 1, __ATOMIC_RELEASE);
-    return g_stubs + i * FOREIGN_STUB;
+  if (!name)
+    name = "";
+  if (!target || !is_code(target) || !make_room())
+    return target;
+  for (ULONG k = 0; k < RTL_NUMBER_OF(g_direct); k++) {
+    if (!strcmp(name, g_direct[k]))
+      return target;
+  }
+  ULONG slot = foreign_hash_slot((ULONG_PTR)target);
+  for (ULONG probe = 0; probe < FOREIGN_HASH_SLOTS; probe++) {
+    USHORT idx = g_export_hash[slot];
+    if (!idx)
+      break;
+    if (g_records[idx - 1u].Export == target)
+      return g_stubs + (ULONG)(idx - 1u) * FOREIGN_STUB;
+    slot = (slot + 1u) & (FOREIGN_HASH_SLOTS - 1u);
+  }
+  if (g_count == FOREIGN_RECORDS)
+    return target;
+  ULONG i = g_count;
+  KI_FOREIGN_IMPORT *r = &g_records[i];
+  r->Target = r->Export = target;
+  r->Flags = 0;
+  ULONG nlen = 0;
+  while (name[nlen] && nlen + 1 < sizeof(r->Name)) {
+    r->Name[nlen] = name[nlen];
+    nlen++;
+  }
+  r->Name[nlen] = 0;
+  ULONG nh = foreign_name_hash(name);
+  for (ULONG k = 0; k < RTL_NUMBER_OF(g_free_hashes); k++) {
+    if (nh == g_free_hashes[k]) {
+      r->Flags = FOREIGN_FREE;
+      break;
+    }
+  }
+  if (!strcmp(name, "ObfDereferenceObject"))
+    r->Target = (PVOID)KiForeignDereference;
+  PUCHAR w = (PUCHAR)HalPhysmap(g_stub_pages[i * FOREIGN_STUB / PAGE_SIZE]) +
+             i * FOREIGN_STUB % PAGE_SIZE;
+  w[0] = 0x49;
+  w[1] = 0xBB;
+  *(ULONG64 *)(w + 2) = (ULONG64)r;
+  w[10] = 0xFF;
+  w[11] = 0x25;
+  *(LONG *)(w + 12) = 0;
+  *(ULONG64 *)(w + 16) = (ULONG64)KiForeignCall;
+  __atomic_store_n(&g_count, i + 1, __ATOMIC_RELEASE);
+  g_export_hash[slot] = (USHORT)(i + 1u);
+  return g_stubs + i * FOREIGN_STUB;
 }
 
 /*

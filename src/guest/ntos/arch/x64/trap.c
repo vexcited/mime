@@ -4,7 +4,6 @@
  */
 #include "../../ntos.h"
 
-
 #define STATUS_ARRAY_BOUNDS_EXCEEDED_CODE ((NTSTATUS)0xC000008CL)
 #define STATUS_FLOAT_DENORMAL_OPERAND ((NTSTATUS)0xC000008DL)
 #define STATUS_FLOAT_DIVIDE_BY_ZERO ((NTSTATUS)0xC000008EL)
@@ -103,23 +102,26 @@ static BOOLEAN privileged_instruction(ULONG64 rip)
     return reg == 6 || ((modrm & 0xC0) != 0xC0 && (reg == 2 || reg == 3 || reg == 7));
 }
 
-/* 0F 01 D9 (vmmcall) is ill-formed at ring 3 on the reference processor, where 0F 01 C1 (vmcall) is merely
-   privileged; windows answers the two differently and a probe compares them. */
-static BOOLEAN illegal_instruction(ULONG64 rip)
+static NTSTATUS hypercall_gp_status(ULONG64 rip)
 {
-    UCHAR code[8] = {};
-    ULONG length = sizeof(code);
-    while (length && !NT_SUCCESS(KiCopyFromUser(code, (PVOID)rip, length)))
-        length--;
-    ULONG i = 0;
-    for (; i < length; i++) {
-        UCHAR b = code[i];
-        BOOLEAN prefix = b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3 || b == 0x2E || b == 0x36 ||
-                         b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65 || (b & 0xF0) == 0x40;
-        if (!prefix)
-            break;
-    }
-    return i + 2 < length && code[i] == 0x0F && code[i + 1] == 0x01 && code[i + 2] == 0xD9;
+  UCHAR code[8] = {};
+  ULONG length = sizeof(code);
+  while (length && !NT_SUCCESS(KiCopyFromUser(code, (PVOID)rip, length)))
+    length--;
+  ULONG i = 0;
+  for (; i < length; i++) {
+    UCHAR b = code[i];
+    BOOLEAN prefix = b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 ||
+                     b == 0xF3 || b == 0x2E || b == 0x36 || b == 0x3E ||
+                     b == 0x26 || b == 0x64 || b == 0x65 || (b & 0xF0) == 0x40;
+    if (!prefix)
+      break;
+  }
+  if (i + 2 >= length || code[i] != 0x0F || code[i + 1] != 0x01)
+    return 0;
+  if (code[i + 2] == 0xD9 || code[i + 2] == 0xC1)
+    return STATUS_ILLEGAL_INSTRUCTION;
+  return 0;
 }
 
 /* the exception record windows builds for a user mode fault. */
@@ -159,20 +161,22 @@ static void build_record(PKTRAP_FRAME frame, PEXCEPTION_RECORD record)
         record->ExceptionCode = STATUS_ILLEGAL_INSTRUCTION;
         break;
     case 13:
-        /* privileged instructions and non canonical addresses both raise #gp; windows tells them apart by decoding. */
-        if (frame->ErrorCode == 0 && illegal_instruction(frame->Rip)) {
-            record->ExceptionCode = STATUS_ILLEGAL_INSTRUCTION;
-            break;
+      if (frame->ErrorCode == 0) {
+        NTSTATUS hv_code = hypercall_gp_status(frame->Rip);
+        if (hv_code) {
+          record->ExceptionCode = hv_code;
+          break;
         }
-        if (frame->ErrorCode == 0 && privileged_instruction(frame->Rip)) {
-            record->ExceptionCode = STATUS_PRIVILEGED_INSTRUCTION_CODE;
-            break;
+        if (privileged_instruction(frame->Rip)) {
+          record->ExceptionCode = STATUS_PRIVILEGED_INSTRUCTION_CODE;
+          break;
         }
-        record->ExceptionCode = STATUS_ACCESS_VIOLATION;
-        record->NumberParameters = 2;
-        record->ExceptionInformation[0] = 0;
-        record->ExceptionInformation[1] = ~0ull;
-        break;
+      }
+      record->ExceptionCode = STATUS_ACCESS_VIOLATION;
+      record->NumberParameters = 2;
+      record->ExceptionInformation[0] = 0;
+      record->ExceptionInformation[1] = ~0ull;
+      break;
     case 14:
         record->ExceptionCode = STATUS_ACCESS_VIOLATION;
         record->NumberParameters = 2;
@@ -214,7 +218,7 @@ static void build_record(PKTRAP_FRAME frame, PEXCEPTION_RECORD record)
         break;
     }
     /*
-     * a trap taken in the 32 bit code segment carries the wx86 codes, measured on windows 11 26300. a program that
+     * a trap taken in the 32 bit code segment carries the wx86 codes. a program that
      * steps through a far jump into that segment waits for these and ignores the 64 bit ones.
      */
     if ((frame->Cs & 0xFFF8) == 0x20) {
@@ -228,7 +232,7 @@ static void build_record(PKTRAP_FRAME frame, PEXCEPTION_RECORD record)
 /*
  * the alignment fault fixup of windows. a thread that asked for it, or whose process did, has the aligned packed
  * move that raised #gp rewritten in place to the unaligned one, and runs it again: movaps and movapd become movups
- * and movupd, movdqa becomes movdqu. measured on windows 11 26300: one prefix of each kind at most, a segment, 66,
+ * and movupd, movdqa becomes movdqu. one prefix of each kind at most, a segment, 66,
  * 67 and rex, in any order. F3 lands on the first byte of a movdqa whatever that byte was. the operand is not
  * looked at, so a move that faulted for another reason is rewritten too and faults again. the page keeps its
  * protection.
@@ -285,12 +289,17 @@ static void user_exception(PKTRAP_FRAME frame)
     if (frame->Vector == 14 && !(frame->ErrorCode & 0x8)) {
         BOOLEAN write = (frame->ErrorCode & 0x2) != 0;
         BOOLEAN exec = (frame->ErrorCode & 0x10) != 0;
+        if (exec && !write && frame->Rip == frame->Cr2 &&
+            MiUserShadowFault(frame)) {
+            KiExitToUserMode(frame);
+            return;
+        }
         if (MmAccessFault(frame->Cr2, write, exec, UserMode)) {
             KiExitToUserMode(frame);
             return;
         }
         /*
-         * like KiPageFault of ntoskrnl 26300: a failed access of 64-bit code while its gs base is not the teb, as
+         * like KiPageFault of ntoskrnl: a failed access of 64-bit code while its gs base is not the teb, as
          * after a load of the gs selector, gets the teb back as gs base and runs again. wow64cpu loads the 32-bit
          * data selector into gs and then reads the 64-bit teb through gs. the gs base is read at the fault, as
          * windows keeps it in the trap frame: a switch since then has given the thread its teb back.
@@ -309,7 +318,7 @@ static void user_exception(PKTRAP_FRAME frame)
     }
 
     /*
-     * the debug services a kernel without a debugger takes for itself, measured on windows 11 26300: the print, the
+     * the debug services a kernel without a debugger takes for itself: the print, the
      * two notices of symbols and the command string raise nothing, rax stays, and the thread goes on past the byte
      * that follows the int 2d. the others are breakpoints. the text of a print is debug output of the program.
      */
@@ -335,7 +344,7 @@ static void user_exception(PKTRAP_FRAME frame)
         KiDumpTrapFrame("user context", frame);
         KiTraceUserFrames(frame);
         /*
-         * measured on windows 11 26300: a debugger has it as a second chance that cannot be continued, its one parameter
+         * a debugger has it as a second chance that cannot be continued, its one parameter
          * the code, then windows error reporting hears of it through the error port.
          */
         EXCEPTION_RECORD fail = {.ExceptionCode = STATUS_STACK_BUFFER_OVERRUN, .ExceptionFlags = EXCEPTION_NONCONTINUABLE,
@@ -361,14 +370,63 @@ static void user_exception(PKTRAP_FRAME frame)
 static void kernel_exception(PKTRAP_FRAME frame)
 {
     PKTHREAD thread = KiCurrentThread();
-    /* a user data breakpoint on memory the kernel copied: windows lets the kernel go on, the program never sees it. */
-    if (frame->Vector == 1) {
-        __asm__ volatile("mov %0, %%dr6" ::"r"(0xFFFF0FF0ull));
+  if (frame->Vector == 1) {
+    ULONG64 dr[6];
+    __asm__ volatile("mov %%dr6, %0" : "=r"(dr[4]));
+    __asm__ volatile("mov %%dr0, %0" : "=r"(dr[0]));
+    __asm__ volatile("mov %%dr1, %0" : "=r"(dr[1]));
+    __asm__ volatile("mov %%dr2, %0" : "=r"(dr[2]));
+    __asm__ volatile("mov %%dr3, %0" : "=r"(dr[3]));
+    __asm__ volatile("mov %%dr7, %0" : "=r"(dr[5]));
+    __asm__ volatile("mov %0, %%dr6" ::"r"(0xFFFF0FF0ull));
+    ULONG64 dr6 = dr[4];
+    BOOLEAN single_step =
+      (frame->Rflags & 0x100ull) != 0 || (dr6 & 0x4000ull) != 0;
+    frame->Rflags &= ~0x100ull;
+    if (!single_step && (dr6 & 0xFull) != 0 && thread && thread->UserDr7) {
+      BOOLEAN user_bp = TRUE;
+      for (ULONG i = 0; i < 4; i++) {
+        if ((dr6 & (1ull << i)) != 0 && dr[i] > MIME_USER_ADDRESS_LIMIT) {
+          user_bp = FALSE;
+          break;
+        }
+      }
+      if (user_bp) {
+        frame->Rflags |= 0x10000ull;
         return;
+      }
     }
+    if (KiDispatchKernelDebugTrap(frame, dr))
+      return;
+    if (!single_step) {
+      if ((dr6 & 0xFull) != 0)
+        frame->Rflags |= 0x10000ull;
+      return;
+    }
+    KiDumpTrapFrame("kernel debug trap", frame);
+    KeBugCheckEx(0x0000001E, 0x80000004, frame->Rip, dr6, 0);
+  }
+  if (frame->Vector == 14 && frame->Cr2 > MIME_USER_ADDRESS_LIMIT &&
+      (frame->ErrorCode & 0x10) && frame->Rip == frame->Cr2) {
+    ULONG_PTR target = MiSystemImageCallTarget(frame->Rip);
+    if (!target) {
+      ULONG_PTR caller = 0;
+      if (MmIsAddressMappedNoFault((PVOID)frame->Rsp))
+        caller = *(const ULONG_PTR *)frame->Rsp;
+      target = MiResolveUnbackedSystemImageCall(frame->Rip, caller);
+    }
+    if (target) {
+      frame->Rip = target;
+      return;
+    }
+  }
     /* a page that is not there of an image the list of modules names is read from its file, at any irql. */
     if (frame->Vector == 14 && frame->Cr2 > MIME_USER_ADDRESS_LIMIT && !(frame->ErrorCode & 1) &&
         MiSystemImageFault(frame->Cr2))
+        return;
+    /* a pte the self map of a process has no page table for yet, as its first pte. */
+    if (frame->Vector == 14 && frame->Cr2 > MIME_USER_ADDRESS_LIMIT && !(frame->ErrorCode & 1) &&
+        MiSelfMapFault(frame->Cr2))
         return;
     /*
      * int 20 is KiSwInterrupt on windows, which delivers the software interrupts the processor owes and returns. the
@@ -410,16 +468,23 @@ static void kernel_exception(PKTRAP_FRAME frame)
         KiEnableInterrupts();
         KiLongJump(recovery, 1);
     }
-    if (frame->Vector == 8)
-        KiLogPrintf("double fault at rip %p rsp %p cr2 %p cs %x err %x", (PVOID)frame->Rip, (PVOID)frame->Rsp,
-                    (PVOID)frame->Cr2, frame->Cs, frame->ErrorCode);
+    if (frame->Vector == 8) {
+        ULONG64 gs = KiReadMsr(MSR_GS_BASE);
+        ULONG64 kgs = KiReadMsr(MSR_KERNEL_GS_BASE);
+        ULONG64 dr6 = 0, dr7 = 0;
+        __asm__ volatile("mov %%dr6, %0; mov %%dr7, %1" : "=r"(dr6), "=r"(dr7));
+        KiLogPrintf("double fault at rip %p rsp %p cr2 %p cs %x err %x gs %p kgs %p dr6 %llx dr7 %llx",
+                    (PVOID)frame->Rip, (PVOID)frame->Rsp, (PVOID)frame->Cr2,
+                    frame->Cs, frame->ErrorCode, (PVOID)gs, (PVOID)kgs,
+                    dr6, dr7);
+        KiDumpTrapFrame("double fault", frame);
+        KeBugCheckEx(0x0000007F, 8, 0, frame->Rip, frame->Rsp);
+    }
     if (KiDispatchKernelTrap(frame))
         return;
     KiDumpTrapFrame("kernel exception", frame);
     if (frame->Vector == 14)
         KeBugCheckEx(0x00000050, frame->Cr2, frame->ErrorCode, frame->Rip, 0); /* PAGE_FAULT_IN_NONPAGED_AREA */
-    if (frame->Vector == 8)
-        KeBugCheckEx(0x0000007F, 8, 0, frame->Rip, 0); /* UNEXPECTED_KERNEL_MODE_TRAP, double fault */
     KeBugCheckEx(0x0000001E, frame->Vector, frame->ErrorCode, frame->Rip, 0); /* KMODE_EXCEPTION_NOT_HANDLED */
 }
 
@@ -433,7 +498,7 @@ static void interrupt(PKTRAP_FRAME frame)
     PKPRCB prcb = pcr->CurrentPrcb;
     KIRQL old = pcr->Irql;
     pcr->Irql = CLOCK_LEVEL;
-    prcb->InterruptCount++;
+    __atomic_add_fetch(&prcb->InterruptCount, 1u, __ATOMIC_RELAXED);
     ULONG64 start = HalReadCounter();
     if (prcb->HaltedSince)
         KiIdleHaltEnded(prcb, start, frame->Vector == KI_VECTOR_IPI);
@@ -482,7 +547,7 @@ ULONG KiFastUserInterrupt(PKTRAP_FRAME frame)
     thread->PreviousMode = UserMode;
     KiNoteUserTrap(thread, frame);
     pcr->Irql = CLOCK_LEVEL;
-    prcb->InterruptCount++;
+    __atomic_add_fetch(&prcb->InterruptCount, 1u, __ATOMIC_RELAXED);
     ULONG64 start = HalReadCounter();
     if (vector == KI_VECTOR_CLOCK)
         KiClockInterrupt(frame);

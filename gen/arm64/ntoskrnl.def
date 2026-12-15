@@ -50,6 +50,7 @@ EXPORTS
     ExNotifyCallback
     ExQueryPoolUsage
     ExQueueWorkItem
+    ExRaiseHardError
     ExReInitializeRundownProtection
     ExReInitializeRundownProtectionCacheAware
     ExRegisterCallback
@@ -280,6 +281,7 @@ EXPORTS
     KeGetProcessorIndexFromNumber
     KeGetProcessorNumberFromIndex
     KeInitializeApc
+    KeInitializeCrashDumpHeader
     KeInitializeDpc
     KeInitializeEvent
     KeInitializeGuardedMutex
@@ -375,6 +377,7 @@ EXPORTS
     KeWaitForMutexObject=KeWaitForSingleObject
     KeWaitForSingleObject
     KfRaiseIrql
+    MiGetWin32kLeaveCritCallback @44 NONAME
     MimeCameraEvent @6 NONAME
     MimeCopyFromUser @7 NONAME
     MimeCopyToUser @8 NONAME

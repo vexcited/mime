@@ -14,6 +14,15 @@ void *memcpy(void *dst, const void *src, size_t n)
 {
     uint8_t *d = dst;
     const uint8_t *s = src;
+#ifdef __x86_64__
+    if (n >= 64) {
+        void *dd = d;
+        const void *ss = s;
+        size_t nn = n;
+        __asm__ volatile("rep movsb" : "+D"(dd), "+S"(ss), "+c"(nn) : : "memory");
+        return dst;
+    }
+#endif
     while (n >= 32) {
         u64u a = ((const u64u *)s)[0], b = ((const u64u *)s)[1];
         u64u c = ((const u64u *)s)[2], e = ((const u64u *)s)[3];
@@ -31,6 +40,12 @@ void *memcpy(void *dst, const void *src, size_t n)
         s += 8;
         n -= 8;
     }
+    if (n >= 4) {
+        *(u32u *)d = *(const u32u *)s;
+        d += 4;
+        s += 4;
+        n -= 4;
+    }
     while (n--)
         *d++ = *s++;
     return dst;
@@ -46,6 +61,17 @@ void *memmove(void *dst, const void *src, size_t n)
         return memcpy(dst, src, n);
     d += n;
     s += n;
+    while (n >= 32) {
+        d -= 32;
+        s -= 32;
+        n -= 32;
+        u64u a = ((const u64u *)s)[0], b = ((const u64u *)s)[1];
+        u64u c = ((const u64u *)s)[2], e = ((const u64u *)s)[3];
+        ((u64u *)d)[0] = a;
+        ((u64u *)d)[1] = b;
+        ((u64u *)d)[2] = c;
+        ((u64u *)d)[3] = e;
+    }
     while (n >= 8) {
         d -= 8;
         s -= 8;
@@ -60,6 +86,52 @@ void *memmove(void *dst, const void *src, size_t n)
 void *memset(void *dst, int c, size_t n)
 {
     uint8_t *d = dst;
+#if defined(__x86_64__) && !defined(MIME_KERNEL) && !defined(MIME_KERNEL_LAYOUT)
+    if (n >= (128u << 10)) {
+        uint8_t b = (uint8_t)c;
+        uintptr_t mis = (-(uintptr_t)d) & 15u;
+        if (mis) {
+            for (size_t i = 0; i < mis; i++)
+                d[i] = b;
+            d += mis;
+            n -= mis;
+        }
+        uint64_t q = b;
+        q |= q << 8;
+        q |= q << 16;
+        q |= q << 32;
+        size_t blocks = n >> 6;
+        uint8_t *p = d;
+        __asm__ volatile(
+            "movq %2, %%xmm0\n\t"
+            "punpcklqdq %%xmm0, %%xmm0\n\t"
+            "1:\n\t"
+            "movntdq %%xmm0, 0(%0)\n\t"
+            "movntdq %%xmm0, 16(%0)\n\t"
+            "movntdq %%xmm0, 32(%0)\n\t"
+            "movntdq %%xmm0, 48(%0)\n\t"
+            "addq $64, %0\n\t"
+            "decq %1\n\t"
+            "jnz 1b\n\t"
+            "sfence"
+            : "+r"(p), "+r"(blocks)
+            : "r"(q)
+            : "xmm0", "memory");
+        d = p;
+        n &= 63u;
+    }
+#endif
+#ifdef __x86_64__
+    if (n >= 64) {
+        void *dd = d;
+        size_t nn = n;
+        __asm__ volatile("rep stosb"
+                         : "+D"(dd), "+c"(nn)
+                         : "a"((uint8_t)c)
+                         : "memory");
+        return dst;
+    }
+#endif
     uint64_t v = (uint8_t)c;
     v |= v << 8;
     v |= v << 16;
@@ -76,6 +148,11 @@ void *memset(void *dst, int c, size_t n)
         *(u64u *)d = v;
         d += 8;
         n -= 8;
+    }
+    if (n >= 4) {
+        *(u32u *)d = (uint32_t)v;
+        d += 4;
+        n -= 4;
     }
     while (n--)
         *d++ = (uint8_t)c;

@@ -177,6 +177,11 @@ BOOLEAN KiQueryHypervisorLeaves(ULONG leaves[][4], ULONG count)
     return TRUE;
 }
 
+PVOID KiHypercallCodeVa(void)
+{
+  return nullptr;
+}
+
 void KiIdentifyToHypervisor(void)
 {
     ULONG leaves[1][4];

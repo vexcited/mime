@@ -45,6 +45,7 @@ void NtAlpcQueryInformationMessage(void);
 void NtAlpcRevokeSecurityContext(void);
 void NtAlpcSetInformation(void);
 void NtAllocateLocallyUniqueId(void);
+void NtAllocateReserveObject(void);
 void NtCompareTokens(void);
 void NtQuerySemaphore(void);
 void NtQueryEvent(void);
@@ -1075,6 +1076,9 @@ void KiInitializeSystemServices(void)
 #endif
 #ifdef MIME_SVC_NtSetIoCompletionEx
     KiRegisterService(MIME_SVC_NtSetIoCompletionEx, (void *)NtSetIoCompletionEx, STACK_ARGS(6));
+#endif
+#ifdef MIME_SVC_NtAllocateReserveObject
+    KiRegisterService(MIME_SVC_NtAllocateReserveObject, (void *)NtAllocateReserveObject, STACK_ARGS(3));
 #endif
 #ifdef MIME_SVC_NtSetSecurityObject
     KiRegisterService(MIME_SVC_NtSetSecurityObject, (void *)NtSetSecurityObject, STACK_ARGS(3));

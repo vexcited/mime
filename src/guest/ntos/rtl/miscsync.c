@@ -169,30 +169,35 @@ NTSTATUS NTAPI RtlRunOnceExecuteOnce(PRTL_RUN_ONCE once, PRTL_RUN_ONCE_INIT_FN f
 
 /* ------------------------------------------------------------------ stacks */
 
+extern PVOID MiSysImageTranslateAddress(PVOID addr);
+
 /* frames past the skipped ones, starting at the caller's caller; their low halves add up to the hash. */
-[[gnu::noinline]] USHORT NTAPI RtlCaptureStackBackTrace(ULONG skip, ULONG count, PVOID *frames, PULONG hash)
+[[gnu::noinline]] USHORT NTAPI RtlCaptureStackBackTrace(ULONG skip, ULONG count,
+                                                        PVOID *frames,
+                                                        PULONG hash)
 {
-    PVOID walked[128];
-    if (count > 0xFFFF)
-        count = 0xFFFF;
-    if (skip > 0xFE)
-        return 0;
-    ULONG want = skip + count;
-    if (want > RTL_NUMBER_OF(walked))
-        want = RTL_NUMBER_OF(walked);
-    ULONG n = RtlWalkFrameChain(walked, want, 0);
-    __asm__ volatile("" ::: "memory");
-    if (n <= skip)
-        return 0;
-    n -= skip;
-    ULONG sum = 0;
-    for (ULONG i = 0; i < n; i++) {
-        frames[i] = walked[skip + i];
-        sum += (ULONG)(ULONG_PTR)frames[i];
-    }
-    if (hash)
-        *hash = sum;
-    return (USHORT)n;
+  PVOID walked[128];
+  if (count > 0xFFFF)
+    count = 0xFFFF;
+  if (skip > 0xFE)
+    return 0;
+  ULONG want = skip + count;
+  if (want > RTL_NUMBER_OF(walked))
+    want = RTL_NUMBER_OF(walked);
+  ULONG n = RtlWalkFrameChain(walked, want, 0);
+  __asm__ volatile("" ::: "memory");
+  if (n <= skip)
+    return 0;
+  n -= skip;
+  ULONG sum = 0;
+  for (ULONG i = 0; i < n; i++) {
+    PVOID frame = MiSysImageTranslateAddress(walked[skip + i]);
+    frames[i] = frame;
+    sum += (ULONG)(ULONG_PTR)frame;
+  }
+  if (hash)
+    *hash = sum;
+  return (USHORT)n;
 }
 
 [[gnu::noinline]] void NTAPI RtlGetCallersAddress(PVOID *caller, PVOID *callers_caller)

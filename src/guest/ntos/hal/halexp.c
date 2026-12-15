@@ -83,3 +83,57 @@ BOOLEAN NTAPI x86BiosCall(ULONG interrupt, PVOID registers)
 {
     return FALSE;
 }
+
+/*
+ * the performance counters of every processor go to one owner at a time, as windows grants them to a caller
+ * that names no processors and no resources: a flag in each processor block, and a handle from a running number.
+ * single counters come from the profile interface of a hal, which mime has none of, so asking for some finds no
+ * resources as it does on windows then.
+ */
+static volatile LONG g_pmu_request;
+static ULONG64 g_pmu_handle = 0x80000000ull;
+
+static volatile LONG *pmu_owner(ULONG processor)
+{
+  return (volatile LONG *)&KiProcessorBlock[processor]->HalReserved[3];
+}
+
+NTSTATUS NTAPI HalAllocateHardwareCounters(PVOID affinity, ULONG count, PVOID resources, PHANDLE handle)
+{
+  if (!handle)
+    return STATUS_INVALID_PARAMETER;
+  *handle = nullptr;
+  LONG idle = 0;
+  if (!__atomic_compare_exchange_n(&g_pmu_request, &idle, 1, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    return STATUS_DEVICE_BUSY;
+  NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+  if (!affinity && !resources) {
+    ULONG taken = 0;
+    for (; taken < KeNumberProcessors; taken++) {
+      LONG unowned = 0;
+      if (!__atomic_compare_exchange_n(pmu_owner(taken), &unowned, 1, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        break;
+    }
+    if (taken == KeNumberProcessors) {
+      if (++g_pmu_handle == 0xC0000000ull)
+        g_pmu_handle = 0x80000000ull;
+      *handle = (HANDLE)g_pmu_handle;
+      status = STATUS_SUCCESS;
+    }
+    else {
+      while (taken)
+        __atomic_sub_fetch(pmu_owner(--taken), 1, __ATOMIC_ACQ_REL);
+    }
+  }
+  __atomic_store_n(&g_pmu_request, 0, __ATOMIC_RELEASE);
+  return status;
+}
+
+NTSTATUS NTAPI HalFreeHardwareCounters(HANDLE handle)
+{
+  if (handle != (HANDLE)g_pmu_handle || !(*pmu_owner(KeGetCurrentPrcb()->Number) & 1))
+    return STATUS_INVALID_PARAMETER;
+  for (ULONG i = 0; i < KeNumberProcessors; i++)
+    __atomic_sub_fetch(pmu_owner(i), 1, __ATOMIC_ACQ_REL);
+  return STATUS_SUCCESS;
+}

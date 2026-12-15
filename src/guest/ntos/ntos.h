@@ -4,6 +4,7 @@
 
 #define MIME_KERNEL 1
 #include <mime/abi.h>
+#include <mime/hyperv.h>
 #include <mime/ddk.h>
 #include <mime/ntapi.h>
 #include <mime/mitigation.h>
@@ -88,6 +89,7 @@ ULONG64 HalHnsToCounter(ULONG64 hns);
 void KiLogPrintf(const char *fmt, ...);
 void KiTraceUserStack(ULONG64 pc, ULONG64 sp);
 void KiTraceUserFrames(PKTRAP_FRAME frame);
+PVOID KiIdleLoopAddress(void);
 BOOLEAN KiDescribeUserAddress(ULONG_PTR va, char *out, ULONG size);
 void KiFormatUserStack(PEPROCESS process, ULONG64 sp, char *out, ULONG size);
 
@@ -136,18 +138,31 @@ MIME_STATIC_ASSERT(sizeof(KWAIT_BLOCK) == 0x30, "KWAIT_BLOCK");
  * windows' offsets mean what they mean there, the bytes between are left zero, and mime's own follow the region of
  * the executive's ETHREAD, which overlays this one.
  */
+typedef struct _KAPC_STATE {
+  LIST_ENTRY ApcListHead[2];
+  struct _KPROCESS *Process;
+  UCHAR InProgressFlags;
+  BOOLEAN KernelApcPending;
+  UCHAR UserApcPendingAll;
+  UCHAR Reserved[5];
+} KAPC_STATE, *PKAPC_STATE, *PRKAPC_STATE;
+MIME_STATIC_ASSERT(sizeof(KAPC_STATE) == 0x30, "KAPC_STATE");
+
 typedef struct _KTHREAD {
     DISPATCHER_HEADER Header;
     UCHAR Reserved018[0x10];
     PVOID InitialStack;
     PVOID StackLimit;
     PVOID StackBase; /* the top of the stack, which windows keeps beside InitialStack. */
-    UCHAR Reserved040[0x18];
+    UCHAR Reserved040[0x8];
+    ULONG64 CycleTime;
+    UCHAR Reserved050[0x8];
     ULONG64 KernelSp; /* windows' KernelStack. */
     PVOID XSaveArea; /* x64: the extended state saved when switched out, NULL for system threads. */
     UCHAR Reserved068[0xa];
     BOOLEAN Alerted[2];
-    UCHAR Reserved074[0xc];
+    ULONG MiscFlags;
+    UCHAR Reserved078[0x8];
     /* the service the thread entered last and its first argument, which ThreadLastSystemCall tells of a waiting one. */
     ULONG SystemCallNumber;
     UCHAR Reserved084[0x4];
@@ -157,7 +172,7 @@ typedef struct _KTHREAD {
     struct _KPROCESS *ApcStateProcess; /* the attached process, or Process. */
     UCHAR Reserved0C0[0x1];
     volatile BOOLEAN KernelApcPending;
-    UCHAR Reserved0C2[0x1];
+    volatile UCHAR UserApcPending; /* windows' ApcState.UserApcPendingAll: bit 0 special, bit 1 normal. */
     SCHAR Priority;
     UCHAR Reserved0C4[0x4];
     LONG_PTR WaitStatus;
@@ -193,10 +208,16 @@ typedef struct _KTHREAD {
     UCHAR Reserved228[0xa];
     KPROCESSOR_MODE PreviousMode;
     SCHAR BasePriority;
-    UCHAR Reserved234[0x17];
+    UCHAR Reserved234[0x16];
+    UCHAR ApcStateIndex;
     UCHAR WaitBlockCount;
     ULONG IdealProcessor; /* recorded, nothing honours it. */
-    UCHAR Reserved250[0x33];
+    UCHAR Reserved250[0x8];
+    LIST_ENTRY SavedApcListHead[2];
+    struct _KPROCESS *SavedApcProcess;
+    UCHAR SavedInProgressFlags;
+    BOOLEAN SavedKernelApcPending;
+    UCHAR SavedUserApcPending;
     UCHAR WaitReason;
     UCHAR Reserved284[0x1];
     SCHAR Saturation; /* sign of a base priority set as a limit: -1 idle, 1 time critical. */
@@ -211,7 +232,7 @@ typedef struct _KTHREAD {
     SIZE_T StackAllocationSize;
     PVOID Teb32; /* the 32-bit teb of a wow64 thread, its fs base. */
     BOOLEAN Alertable;
-    volatile BOOLEAN UserApcPending;
+    UCHAR ReservedTail0;
     volatile BOOLEAN Terminating;
     BOOLEAN DisableBoost;  /* recorded, nothing boosts. */
     BOOLEAN KernelLocked;  /* x64: switched away from with the kernel lock held, and goes on with it, see KiSwapThread. */
@@ -266,12 +287,21 @@ typedef struct _KTHREAD {
     /* x64: what r8 to r11 and xmm0 to xmm5 of the frame last held that a system service does not save. */
     ULONG64 ServiceStale[4];
     M128A ServiceStaleXmm[6];
+#ifdef __x86_64__
+    ULONG MaskedStackCount;
+    struct {
+      USHORT Offset;
+      ULONG64 Value;
+    } MaskedStack[48];
+#endif
 } KTHREAD;
 MIME_STATIC_ASSERT(offsetof(KTHREAD, Header) == 0x0, "Header");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, InitialStack) == 0x28, "InitialStack");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, StackLimit) == 0x30, "StackLimit");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, StackBase) == 0x38, "StackBase");
+MIME_STATIC_ASSERT(offsetof(KTHREAD, CycleTime) == 0x48, "CycleTime");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, KernelSp) == 0x58, "KernelSp");
+MIME_STATIC_ASSERT(offsetof(KTHREAD, MiscFlags) == 0x74, "KTHREAD.MiscFlags");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, XSaveArea) == 0x60, "XSaveArea");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, Alerted) == 0x72, "Alerted");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, FirstArgument) == 0x88, "FirstArgument");
@@ -279,6 +309,7 @@ MIME_STATIC_ASSERT(offsetof(KTHREAD, TrapFrame) == 0x90, "TrapFrame");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, ApcListHead) == 0x98, "ApcListHead");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, ApcStateProcess) == 0xb8, "ApcStateProcess");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, KernelApcPending) == 0xc1, "KernelApcPending");
+MIME_STATIC_ASSERT(offsetof(KTHREAD, UserApcPending) == 0xc2, "UserApcPending");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, Priority) == 0xc3, "Priority");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, WaitStatus) == 0xc8, "WaitStatus");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, WaitBlockList) == 0xd0, "WaitBlockList");
@@ -288,8 +319,11 @@ MIME_STATIC_ASSERT(offsetof(KTHREAD, Timer) == 0x100, "Timer");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, Process) == 0x220, "Process");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, PreviousMode) == 0x232, "PreviousMode");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, BasePriority) == 0x233, "BasePriority");
+MIME_STATIC_ASSERT(offsetof(KTHREAD, ApcStateIndex) == 0x24a, "ApcStateIndex");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, WaitBlockCount) == 0x24b, "WaitBlockCount");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, IdealProcessor) == 0x24c, "IdealProcessor");
+MIME_STATIC_ASSERT(offsetof(KTHREAD, SavedApcListHead) == 0x258, "SavedApcListHead");
+MIME_STATIC_ASSERT(offsetof(KTHREAD, SavedApcProcess) == 0x278, "SavedApcProcess");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, WaitReason) == 0x283, "WaitReason");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, Saturation) == 0x285, "Saturation");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, SuspendEvent) == 0x2e0, "SuspendEvent");
@@ -368,6 +402,7 @@ typedef enum _KSPIN_LOCK_QUEUE_NUMBER {
 } KSPIN_LOCK_QUEUE_NUMBER;
 
 void KiInitializeLockQueue(PKSPIN_LOCK_QUEUE queue);
+void KiAdoptQueuedLocks(void);
 KIRQL FASTCALL KeAcquireQueuedSpinLock(ULONG number);
 void FASTCALL KeReleaseQueuedSpinLock(ULONG number, KIRQL irql);
 
@@ -375,6 +410,28 @@ void FASTCALL KeReleaseQueuedSpinLock(ULONG number, KIRQL irql);
 #define KI_IDLE_RUNNING 0
 #define KI_IDLE_POLLING 1
 #define KI_IDLE_HALTED 2
+
+typedef struct _CACHE_DESCRIPTOR {
+  UCHAR Level;
+  UCHAR Associativity;
+  USHORT LineSize;
+  ULONG Size;
+  ULONG Type;
+} CACHE_DESCRIPTOR, *PCACHE_DESCRIPTOR;
+MIME_STATIC_ASSERT(sizeof(CACHE_DESCRIPTOR) == 12, "CACHE_DESCRIPTOR");
+
+typedef struct _KTIMER_TABLE_ENTRY {
+  ULONG64 Lock;
+  LIST_ENTRY Entry;
+  ULARGE_INTEGER Time;
+} KTIMER_TABLE_ENTRY, *PKTIMER_TABLE_ENTRY;
+MIME_STATIC_ASSERT(sizeof(KTIMER_TABLE_ENTRY) == 0x20, "KTIMER_TABLE_ENTRY");
+
+typedef struct _KTIMER_TABLE {
+  ULONG64 TimerExpiry[64];
+  KTIMER_TABLE_ENTRY TimerEntries[2][256];
+} KTIMER_TABLE, *PKTIMER_TABLE;
+MIME_STATIC_ASSERT(sizeof(KTIMER_TABLE) == 0x4200, "KTIMER_TABLE");
 
 #ifdef __x86_64__
 /* the processor block as windows lays it out on x64, mime's own fields after its region. */
@@ -387,13 +444,43 @@ typedef struct _KPRCB {
     struct _KTHREAD *IdleThread;
     UCHAR Reserved020[0x4];
     ULONG Number;
-    ULONG64 RspBase;
-    UCHAR Reserved030[0x58];
-    USHORT MinorVersion;
-    USHORT MajorVersion;
-    UCHAR Reserved08C[0x664];
-    KSPIN_LOCK_QUEUE LockQueue[LockQueueMaximumLock];
-    UCHAR Reserved800[0xc700];
+  ULONG64 RspBase;
+  UCHAR Reserved030[0x10];
+  UCHAR CpuType;
+  UCHAR CpuID;
+  USHORT CpuStep;
+  ULONG MHz;
+  ULONG64 HalReserved[8];
+  USHORT MinorVersion;
+  USHORT MajorVersion;
+  UCHAR BuildType;
+  UCHAR CpuVendor;
+  UCHAR CoresPerPhysicalProcessor;
+  UCHAR LogicalProcessorsPerCore;
+  UCHAR Reserved090[0x40];
+  UCHAR Group;
+  UCHAR GroupIndex;
+  UCHAR Reserved0D2[0x2];
+  ULONG InitialApicId;
+  UCHAR Reserved0D8[0x618];
+  KSPIN_LOCK_QUEUE LockQueue[LockQueueMaximumLock];
+  UCHAR Reserved800[0x30BA];
+  volatile BOOLEAN DpcRoutineActive;
+  UCHAR Reserved38BB;
+  volatile USHORT DpcRequestSummary;
+  UCHAR Reserved38BE[0x842];
+  KTIMER_TABLE TimerTable;
+  UCHAR Reserved8300[0x340];
+  volatile ULONG InterruptCount;
+  UCHAR Reserved8644[0x514];
+  CACHE_DESCRIPTOR Cache[5];
+  ULONG CacheCount;
+  UCHAR Reserved8B98[0x3F8];
+  UCHAR VendorString[13];
+  UCHAR Reserved8F9D[3];
+  ULONG64 FeatureBits;
+  ULONG64 UpdateSignature;
+  UCHAR Reserved8FB0[0x3F50];
     /* ------------------------------------------------------------------ mime's own */
     ULONG64 TickTime; /* interrupt time of the last clock tick charged on this processor. */
     volatile BOOLEAN DispatchPending;
@@ -403,7 +490,7 @@ typedef struct _KPRCB {
     BOOLEAN IdleWaiting; /* x64: inside KiIdleWait, where an interrupt leaves dpcs and the switch to the idle loop. */
     SINGLE_LIST_ENTRY DpcHead;
     PSINGLE_LIST_ENTRY *DpcTail;
-    ULONG64 InterruptCount;
+    ULONG64 ReservedPrivateInterruptCount;
     ULONG64 ContextSwitches;
     ULONG64 DpcCount;
     ULONG64 IdleTicks;
@@ -416,15 +503,49 @@ typedef struct _KPRCB {
     ULONG64 HaltedSince;  /* counter value at the start of the idle wait that halted, 0 once an interrupt ended it. */
     ULONG DispatcherDepth;        /* times this processor took the dispatcher lock and has not let go. */
     UCHAR UnlockWork;             /* KI_UNLOCK_*: exits to the host put off until the dispatcher lock is let go. */
+    UCHAR EfficiencyClass;
+    UCHAR CacheShareBits[5];
+    BOOLEAN CacheShared[5];
+    ULONG64 StartCycles;
+    ULONG64 ActiveTimerBuckets[4];
+    volatile ULONG64 ActiveCr3;
 } KPRCB, *PKPRCB;
 MIME_STATIC_ASSERT(offsetof(KPRCB, LegacyNumber) == 0x4, "LegacyNumber");
 MIME_STATIC_ASSERT(offsetof(KPRCB, CurrentThread) == 0x8, "CurrentThread");
 MIME_STATIC_ASSERT(offsetof(KPRCB, NextThread) == 0x10, "NextThread");
 MIME_STATIC_ASSERT(offsetof(KPRCB, IdleThread) == 0x18, "IdleThread");
 MIME_STATIC_ASSERT(offsetof(KPRCB, Number) == 0x24, "Number");
+MIME_STATIC_ASSERT(offsetof(KPRCB, CpuType) == 0x40, "CpuType");
+MIME_STATIC_ASSERT(offsetof(KPRCB, CpuID) == 0x41, "CpuID");
+MIME_STATIC_ASSERT(offsetof(KPRCB, CpuStep) == 0x42, "CpuStep");
+MIME_STATIC_ASSERT(offsetof(KPRCB, MHz) == 0x44, "MHz");
+MIME_STATIC_ASSERT(offsetof(KPRCB, HalReserved) == 0x48, "HalReserved");
 MIME_STATIC_ASSERT(offsetof(KPRCB, MinorVersion) == 0x88, "MinorVersion");
 MIME_STATIC_ASSERT(offsetof(KPRCB, MajorVersion) == 0x8a, "MajorVersion");
+MIME_STATIC_ASSERT(offsetof(KPRCB, CpuVendor) == 0x8d, "CpuVendor");
+MIME_STATIC_ASSERT(offsetof(KPRCB, CoresPerPhysicalProcessor) == 0x8e,
+                   "CoresPerPhysicalProcessor");
+MIME_STATIC_ASSERT(offsetof(KPRCB, LogicalProcessorsPerCore) == 0x8f,
+                   "LogicalProcessorsPerCore");
+MIME_STATIC_ASSERT(offsetof(KPRCB, Group) == 0xd0, "Group");
+MIME_STATIC_ASSERT(offsetof(KPRCB, GroupIndex) == 0xd1, "GroupIndex");
+MIME_STATIC_ASSERT(offsetof(KPRCB, InitialApicId) == 0xd4, "InitialApicId");
 MIME_STATIC_ASSERT(offsetof(KPRCB, LockQueue) == 0x6f0, "LockQueue");
+MIME_STATIC_ASSERT(offsetof(KPRCB, DpcRoutineActive) == 0x38ba,
+                   "DpcRoutineActive");
+MIME_STATIC_ASSERT(offsetof(KPRCB, DpcRequestSummary) == 0x38bc,
+                   "DpcRequestSummary");
+MIME_STATIC_ASSERT(offsetof(KPRCB, TimerTable) == 0x4100, "TimerTable");
+MIME_STATIC_ASSERT(offsetof(KPRCB, TimerTable.TimerEntries) == 0x4300,
+                   "TimerEntries");
+MIME_STATIC_ASSERT(offsetof(KPRCB, InterruptCount) == 0x8640,
+                   "InterruptCount");
+MIME_STATIC_ASSERT(offsetof(KPRCB, Cache) == 0x8b58, "Cache");
+MIME_STATIC_ASSERT(offsetof(KPRCB, CacheCount) == 0x8b94, "CacheCount");
+MIME_STATIC_ASSERT(offsetof(KPRCB, VendorString) == 0x8f90, "VendorString");
+MIME_STATIC_ASSERT(offsetof(KPRCB, FeatureBits) == 0x8fa0, "FeatureBits");
+MIME_STATIC_ASSERT(offsetof(KPRCB, UpdateSignature) == 0x8fa8,
+                   "UpdateSignature");
 MIME_STATIC_ASSERT(offsetof(KPRCB, TickTime) == 0xcf00, "KPRCB private");
 #else
 typedef struct _KPRCB {
@@ -454,6 +575,14 @@ typedef struct _KPRCB {
     ULONG64 HaltedSince;  /* counter value at the start of the idle wait that halted, 0 once an interrupt ended it. */
     ULONG DispatcherDepth;        /* times this processor took the dispatcher lock and has not let go. */
     UCHAR UnlockWork;             /* KI_UNLOCK_*: exits to the host put off until the dispatcher lock is let go. */
+    ULONG InitialApicId;
+    CACHE_DESCRIPTOR Cache[5];
+    ULONG CacheCount;
+    UCHAR EfficiencyClass;
+    UCHAR CacheShareBits[5];
+    BOOLEAN CacheShared[5];
+    ULONG64 StartCycles;
+    volatile ULONG64 ActiveCr3;
 } KPRCB, *PKPRCB;
 #endif
 
@@ -474,9 +603,10 @@ typedef struct _KPCR {
     UCHAR Reserved040[0x10];
     volatile KIRQL Irql;
     UCHAR Reserved051[0xf];
-    USHORT MajorVersion;
-    USHORT MinorVersion;
-    UCHAR Reserved064[0x1c];
+  USHORT MajorVersion;
+  USHORT MinorVersion;
+  ULONG StallScaleFactor;
+  UCHAR Reserved068[0x18];
     /* mime's own in the words windows reserves for its kernel: the system call entry reads them through gs. */
     ULONG64 KernelRsp; /* top of the trap frame of the thread in user mode. */
     volatile UCHAR UserMode; /* set while the processor runs user mode, see entry.S. */
@@ -486,9 +616,14 @@ typedef struct _KPCR {
     ULONG ApicId;
     ULONG64 SavedInterruptState; /* interrupt flag before irql rose above DISPATCH_LEVEL. */
     volatile UCHAR GenericPending; /* a KeIpiGenericCall this processor has not joined yet, see KiJoinGenericCall. */
-    UCHAR Reserved099[0x7];
-    PVOID GenericXSave; /* the extended state of what a generic call interrupted. */
-    UCHAR Reserved0A8[0xd8];
+    volatile UCHAR HostAway; /* in a hypercall: the processor runs nothing and takes no interrupt until the host is done. */
+    UCHAR Reserved09A[0x6];
+  PVOID GenericXSave;
+  ULONG64 FlushVa;
+  volatile ULONG FlushPages;
+  UCHAR Reserved0B4[0x0C];
+  ULONG HalReserved[16];
+  UCHAR Reserved100[0x80];
     KPRCB Prcb;
     ULONG64 Gdt[12];
     UCHAR Tss[0x68];
@@ -504,7 +639,15 @@ MIME_STATIC_ASSERT(offsetof(KPCR, IdtBase) == 0x38, "IdtBase");
 MIME_STATIC_ASSERT(offsetof(KPCR, Irql) == 0x50, "Irql");
 MIME_STATIC_ASSERT(offsetof(KPCR, MajorVersion) == 0x60, "MajorVersion");
 MIME_STATIC_ASSERT(offsetof(KPCR, MinorVersion) == 0x62, "MinorVersion");
+MIME_STATIC_ASSERT(offsetof(KPCR, StallScaleFactor) == 0x64,
+                   "StallScaleFactor");
+MIME_STATIC_ASSERT(offsetof(KPCR, HalReserved) == 0xc0, "HalReserved");
 MIME_STATIC_ASSERT(offsetof(KPCR, Prcb) == KPCR_PRCB, "pcr prcb");
+MIME_STATIC_ASSERT(offsetof(KPCR, Prcb.MHz) == 0x1c4, "KPRCB.MHz");
+MIME_STATIC_ASSERT(offsetof(KPCR, Prcb.DpcRoutineActive) == 0x3a3a,
+                   "KPRCB.DpcRoutineActive");
+MIME_STATIC_ASSERT(offsetof(KPCR, Prcb.InterruptCount) == 0x87c0,
+                   "KPRCB.InterruptCount");
 MIME_STATIC_ASSERT(offsetof(KPCR, Self) == KPCR_SELF, "KPCR_SELF");
 MIME_STATIC_ASSERT(offsetof(KPCR, KernelRsp) == KPCR_KERNEL_RSP, "KPCR_KERNEL_RSP");
 MIME_STATIC_ASSERT(offsetof(KPCR, Irql) == KPCR_IRQL, "KPCR_IRQL");
@@ -513,6 +656,9 @@ MIME_STATIC_ASSERT(offsetof(KPCR, IdleSleeping) == KPCR_IDLE_SLEEPING, "KPCR_IDL
 MIME_STATIC_ASSERT(offsetof(KPCR, FlushPending) == KPCR_FLUSH_PENDING, "KPCR_FLUSH_PENDING");
 MIME_STATIC_ASSERT(offsetof(KPCR, FlushAck) == KPCR_FLUSH_ACK, "KPCR_FLUSH_ACK");
 MIME_STATIC_ASSERT(offsetof(KPCR, GenericPending) == KPCR_GENERIC_PENDING, "KPCR_GENERIC_PENDING");
+MIME_STATIC_ASSERT(offsetof(KPCR, HostAway) == KPCR_HOST_AWAY, "KPCR_HOST_AWAY");
+MIME_STATIC_ASSERT(offsetof(KPCR, FlushVa) == KPCR_FLUSH_VA, "KPCR_FLUSH_VA");
+MIME_STATIC_ASSERT(offsetof(KPCR, FlushPages) == KPCR_FLUSH_PAGES, "KPCR_FLUSH_PAGES");
 MIME_STATIC_ASSERT(offsetof(KPCR, TssBase) == KPCR_TSS, "KPCR_TSS");
 MIME_STATIC_ASSERT(offsetof(KPCR, UserRsp) == KPCR_USER_RSP, "KPCR_USER_RSP");
 MIME_STATIC_ASSERT(offsetof(KPCR, Prcb.Number) == KPCR_NUMBER, "KPCR_NUMBER");
@@ -591,6 +737,7 @@ FORCEINLINE PKTHREAD KiCurrentThread(void)
 /* the lock word first, then the KI_LOCK_* words: owner and sleepers in the host. */
 extern volatile ULONG KiKernelLock[32];
 extern ULONG64 KiKernelLockPhys;
+extern UCHAR KiUseMwaitx;
 void KiAcquireKernelLock(void);
 void KiReleaseKernelLock(void);
 
@@ -604,6 +751,7 @@ void KiForeignRestore(PCONTEXT context);
 void KiNoteForeignImage(PVOID base, SIZE_T size);
 BOOLEAN KiIsForeignCode(ULONG_PTR pc);
 PVOID KiForeignImport(PVOID target, const char *name);
+PVOID KiForeignStubTarget(ULONG_PTR pc);
 void KiForeignRaiseIrql(void);
 void KiForeignLowerIrql(void);
 
@@ -641,6 +789,7 @@ void KiSettleTlbFlush(void);
 void KiJoinGenericCall(void);
 /* arch/x64/entry.S: KiJoinGenericCall with every register and the extended state kept. */
 void KiGenericJoin(void);
+extern UCHAR KiHostAwayReady;
 
 FORCEINLINE ULONG64 KiAcquireDispatcherLock(void)
 {
@@ -692,6 +841,11 @@ FORCEINLINE BOOLEAN KiDispatcherLockHeld(void)
 
 void KiInitializeKernel(MimeBootInfo *boot);
 void KiInitializeProcessor(PKPCR pcr);
+#ifdef __x86_64__
+void KiMigrateBootProcessor(void);
+void KiCompleteContextSwitch(void);
+void KiCanonicalizeSleepingSystemStacks(void);
+#endif
 void KiStartProcessors(void);
 void KiSecondaryStartup(void);
 void KiRequestDispatch(ULONG processor);
@@ -722,6 +876,10 @@ NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASO
 void KiSignalWaiters(PDISPATCHER_HEADER object, KPRIORITY increment);
 void KiUnwaitThread(PKTHREAD thread, LONG_PTR status);
 void KiInitializeTimers(void);
+void KiInitializeProcessorTimerTable(PKPRCB prcb);
+void KiRemoveTimer(PKTIMER timer);
+PKDPC KiEncodeTimerDpc(PKTIMER timer, PKDPC dpc);
+PKDPC KiDecodeTimerDpc(PKTIMER timer, PKDPC encoded);
 void KiClockInterrupt(PKTRAP_FRAME frame);
 ULONG64 KiQueryInterruptTime(void);
 ULONG64 KiQueryTickSystemTime(void);
@@ -743,8 +901,16 @@ void KiIdleHaltEnded(PKPRCB prcb, ULONG64 now, BOOLEAN by_request);
 void KiInitializeSwitchFrame(PKTHREAD thread, PKSTART_ROUTINE routine, PVOID context);
 void KiInitializeUserFrame(PKTRAP_FRAME frame, ULONG64 pc, ULONG64 sp, ULONG64 arg0, ULONG64 arg1, ULONG64 teb);
 void KiInitializeUserContext(PCONTEXT context, ULONG64 pc, ULONG64 sp, ULONG64 arg0, ULONG64 arg1, ULONG64 teb);
-BOOLEAN KiSetupUserApc(PKTRAP_FRAME frame, PVOID dispatcher, PKNORMAL_ROUTINE routine, PVOID context, PVOID arg1,
-                       PVOID arg2);
+#define KI_USER_APC_SPECIAL 0x01u
+#define KI_USER_APC_NORMAL  0x02u
+
+#define KI_USER_APC_FLAG_TEST_ALERT    0x01u
+#define KI_USER_APC_FLAG_SPECIAL       0x02u
+#define KI_USER_APC_FLAG_CALLBACK_DATA 0x04u
+
+BOOLEAN KiSetupUserApc(PKTRAP_FRAME frame, PVOID dispatcher,
+                       PKNORMAL_ROUTINE routine, PVOID context, PVOID arg1,
+                       PVOID arg2, ULONG flags);
 BOOLEAN KiSetupUserException(PKTRAP_FRAME frame, PVOID dispatcher, PEXCEPTION_RECORD record);
 #ifdef __x86_64__
 /* the extended state beyond sse a user context carries behind it, x87, sse and avx-512 at the most. */
@@ -816,6 +982,9 @@ BOOLEAN KiInsertQueueApc(PKAPC apc, KPRIORITY increment);
 void KeInitializeApc(PKAPC apc, PKTHREAD thread, KAPC_ENVIRONMENT env, PKKERNEL_ROUTINE kernel_routine,
                      PKRUNDOWN_ROUTINE rundown, PKNORMAL_ROUTINE normal, KPROCESSOR_MODE mode, PVOID context);
 BOOLEAN KeInsertQueueApc(PKAPC apc, PVOID arg1, PVOID arg2, KPRIORITY increment);
+void NTAPI KeSpecialUserApcKernelRoutine(PKAPC apc, PKNORMAL_ROUTINE *normal,
+                                         PVOID *context, PVOID *arg1,
+                                         PVOID *arg2);
 void KiExitToUserMode(PKTRAP_FRAME frame);
 void KiSystemService(PKTRAP_FRAME frame);
 #ifdef __x86_64__
@@ -841,6 +1010,9 @@ void KiGetThreadDebug(PKTHREAD thread, CONTEXT *context);
 BOOLEAN KiDispatchUserException(PEXCEPTION_RECORD record, PKTRAP_FRAME frame);
 NTSTATUS KeRegisterSystemServices(ULONG table, PKSERVICE_DESCRIPTOR services, ULONG count);
 void KiRegisterService(ULONG number, PVOID routine, UCHAR stack_args);
+ULONG KiGetNtServiceCount(void);
+PVOID KiGetNtServiceRoutine(ULONG number, PCSTR *name_out);
+PVOID KiGetWin32kServiceRoutine(ULONG index, BOOLEAN filter);
 NTSTATUS PsWin32ProcessCallout(PEPROCESS process, BOOLEAN initialize);
 void PsWin32ProcessStarting(PEPROCESS process, BOOLEAN feedback);
 NTSTATUS PsWin32ThreadCallout(PETHREAD thread, BOOLEAN initialize);
@@ -875,8 +1047,11 @@ BOOLEAN NTAPI KeRegisterBugCheckReasonCallback(PKBUGCHECK_REASON_CALLBACK_RECORD
                                                KBUGCHECK_CALLBACK_REASON reason, PUCHAR component);
 PVOID NTAPI KeRegisterNmiCallback(PVOID routine, PVOID context);
 NTSTATUS NTAPI KeDeregisterNmiCallback(PVOID handle);
+void KeAdoptNmiCallbackHead(PVOID *head);
+void KeAdoptBugCheckCallbackList(PKSPIN_LOCK lock, PLIST_ENTRY head);
+void KeAdoptBugCheckReasonLists(PKSPIN_LOCK lock, PLIST_ENTRY reason_head,
+                                PLIST_ENTRY pages_head);
 void NTAPI HalSendNMI(PKAFFINITY_EX affinity);
-NTSTATUS NTAPI KeDeregisterNmiCallback(PVOID handle);
 NTSTATUS NTAPI RtlQueryFeatureConfiguration(ULONG id, ULONG type, PULONG64 change_stamp, PVOID configuration);
 /* arch/x64/crashdump.S and ke/hvcrash.c: the areas are two page counts, then two physical addresses. */
 NTSTATUS HvlpInitializeHvCrashdump(PVOID areas);
@@ -888,6 +1063,23 @@ ULONG64 HvlpSetRegister64(ULONG name, ULONG64 value);
 void HvlpFreeOverlayPages(PVOID base);
 void KiIdentifyToHypervisor(void);
 void KiPrepareHypervisor(void);
+PVOID KiHypercallCodeVa(void);
+void HvlInitializeVsm(void);
+BOOLEAN VslIsVsmEnabled(void);
+BOOLEAN VslIsHvciEnabled(void);
+BOOLEAN VslIsSecureKernelRunning(void);
+BOOLEAN VslIsEncryptionKeyAvailable(void);
+ULONG VslGetNestedPageProtectionFlags(void);
+ULONG_PTR VslRegisterSecureSystemProcess(PEPROCESS process);
+NTSTATUS VslProtectPhysicalPages(ULONG64 start_pfn, SIZE_T page_count,
+                                 ULONG vtl0_perms);
+void HvlQueryEnlightenmentInfo(PSYSTEM_HYPERVISOR_QUERY_INFORMATION out);
+void HvlQueryVsmProtectionInfo(UCHAR out[4]);
+NTSTATUS SeCiCheckHvciCompliance(const UCHAR *image, ULONG size);
+NTSTATUS SeCiQueryPoliciesFull(BOOLEAN signed_only, PVOID buffer, ULONG length,
+                               PULONG returned);
+ULONG SeCiQueryHvciPolicyOptions(void);
+BOOLEAN MmIsNonPagedPoolNx(PVOID address);
 void KiSetProcessorFeatures(BOOLEAN *features);
 UCHAR KiVirtualizationFlags(void);
 USHORT KiMeasureCyclesPerYield(void);
@@ -952,27 +1144,51 @@ typedef enum _KI_CLOCK {
 #define MM_PFN_POOL 0x8
 #define MM_PFN_RESERVED 0x10
 #define MM_PFN_DISCARDED 0x20 /* free block head already handed back to the host. */
+#define MM_PFN_HVCI_EXEC 0x40
+#define MM_PFN_CACHED 0x80 /* free single page sitting in a per-CPU page cache. */
+
+#define MM_PFN_LOC_ZEROED 0u
+#define MM_PFN_LOC_FREE 2u
+#define MM_PFN_LOC_ACTIVE 6u
+#define MM_PFN_LOC_MASK 0x07u
 
 typedef struct _MMPFN {
-    union {
-        LIST_ENTRY ListEntry; /* while MM_PFN_FREE: free-list links at +0x00 and +0x08. */
-        struct {
-            ULONG64 WsIndex;
-            ULONG64 PteAddress; /* +0x08: self-map PTE address, matching Windows 26300 _MMPFN.PteAddress. */
-        };
+  union {
+    LIST_ENTRY ListEntry; /* while MM_PFN_FREE: free-list links at +0x00 and +0x08. */
+    struct {
+      ULONG64 WsIndex;
+      ULONG64 PteAddress; /* +0x08: self-map PTE address, matching Windows _MMPFN.PteAddress. */
     };
-    ULONG Flags;              /* +0x10 */
-    UCHAR Order;              /* +0x14 */
-    UCHAR Pad[3];             /* +0x15 */
-    ULONG ShareCount;         /* +0x18 */
-    ULONG Pad2;               /* +0x1C */
-    volatile LONG RefCount;   /* +0x20 */
-    ULONG Pad3;               /* +0x24 */
-    ULONG64 PteFrame;         /* +0x28: containing page-table PFN, matching Windows 26300 _MMPFN.u4.PteFrame. */
+  };
+  ULONG Flags;              /* +0x10 */
+  UCHAR Order;              /* +0x14 */
+  UCHAR Pad[3];             /* +0x15 */
+  ULONG ShareCount;         /* +0x18 */
+  ULONG Pad2;               /* +0x1C */
+  volatile USHORT RefCount; /* +0x20 */
+  UCHAR PfnEntry1;          /* +0x22: bits 0..2 PageLocation, matching Windows _MMPFN.u3.e1. */
+  UCHAR PfnEntry3;          /* +0x23 */
+  ULONG Pad3;               /* +0x24 */
+  ULONG64 PteFrame;         /* +0x28: containing page-table PFN, matching Windows _MMPFN.u4.PteFrame. */
 } MMPFN, *PMMPFN;
 MIME_STATIC_ASSERT(sizeof(MMPFN) == 0x30, "MMPFN size matches Windows 26300");
 MIME_STATIC_ASSERT(offsetof(MMPFN, PteAddress) == 0x08, "MMPFN.PteAddress offset");
+MIME_STATIC_ASSERT(offsetof(MMPFN, ShareCount) == 0x18, "MMPFN.ShareCount offset");
+MIME_STATIC_ASSERT(offsetof(MMPFN, RefCount) == 0x20, "MMPFN.RefCount offset");
+MIME_STATIC_ASSERT(offsetof(MMPFN, PfnEntry1) == 0x22, "MMPFN.PfnEntry1 offset");
+MIME_STATIC_ASSERT(offsetof(MMPFN, PfnEntry3) == 0x23, "MMPFN.PfnEntry3 offset");
 MIME_STATIC_ASSERT(offsetof(MMPFN, PteFrame) == 0x28, "MMPFN.PteFrame offset");
+
+static inline UCHAR MiGetPfnLocation(const MMPFN *pfn)
+{
+  return (UCHAR)(pfn->PfnEntry1 & MM_PFN_LOC_MASK);
+}
+
+static inline void MiSetPfnLocation(PMMPFN pfn, UCHAR loc)
+{
+  pfn->PfnEntry1 = (UCHAR)((pfn->PfnEntry1 & ~MM_PFN_LOC_MASK) |
+                           (loc & MM_PFN_LOC_MASK));
+}
 
 typedef enum _MI_VAD_TYPE {
     MiVadPrivate,
@@ -990,17 +1206,55 @@ struct _SECTION;
 #define MM_VAD_RELOCATED 0x8        /* an image view away from its base: pages are relocated on first touch. */
 #define MM_VAD_RELOCATED_SHARED 0x10 /* the relocated pages are the section's, shared by views at the same base. */
 #define MM_VAD_NO_CHANGE 0x20 /* a view mapped with SEC_NO_CHANGE, or of a section made with it. */
+#define MM_VAD_GENUINE_SHADOW 0x40
+#define MM_VAD_SHADOW_BACKING 0x80
 
+struct _EPROCESS;
 typedef struct _MMVAD {
-    ULONG_PTR StartVa;
-    ULONG_PTR EndVa; /* exclusive. */
-    ULONG Type;
-    ULONG InitialProtect;
-    struct _SECTION *Section;
-    ULONG64 SectionOffset;
-    ULONG Flags;
-    LONG64 RelocDelta; /* MM_VAD_RELOCATED: distance from the preferred base. */
+  RTL_BALANCED_NODE VadNode;
+  ULONG StartingVpn;
+  ULONG EndingVpn;
+  UCHAR StartingVpnHigh;
+  UCHAR EndingVpnHigh;
+  UCHAR CommitChargeHigh;
+  UCHAR SpareNT64VadUChar;
+  LONG ReferenceCount;
+  ULONG_PTR PushLock;
+  ULONG VadFlags;
+  ULONG VadFlags1;
+  PVOID EventList;
+  ULONG VadFlags2;
+  ULONG VadPad44;
+  PVOID Subsection;
+  PVOID FirstPrototypePte;
+  PVOID LastContiguousPte;
+  LIST_ENTRY ViewLinks;
+  struct _EPROCESS *VadsProcess;
+  PVOID u4;
+  PVOID FileObject;
+  ULONG_PTR StartVa;
+  ULONG_PTR EndVa; /* exclusive. */
+  ULONG Type;
+  ULONG InitialProtect;
+  struct _SECTION *Section;
+  ULONG64 SectionOffset;
+  ULONG Flags;
+  LONG64 RelocDelta; /* MM_VAD_RELOCATED: distance from the preferred base. */
+  BOOLEAN InVadTree;
 } MMVAD, *PMMVAD;
+MIME_STATIC_ASSERT(offsetof(MMVAD, VadNode) == 0x00, "MMVAD.VadNode");
+MIME_STATIC_ASSERT(offsetof(MMVAD, StartingVpn) == 0x18, "MMVAD.StartingVpn");
+MIME_STATIC_ASSERT(offsetof(MMVAD, EndingVpn) == 0x1c, "MMVAD.EndingVpn");
+MIME_STATIC_ASSERT(offsetof(MMVAD, StartingVpnHigh) == 0x20,
+                   "MMVAD.StartingVpnHigh");
+MIME_STATIC_ASSERT(offsetof(MMVAD, EndingVpnHigh) == 0x21,
+                   "MMVAD.EndingVpnHigh");
+MIME_STATIC_ASSERT(offsetof(MMVAD, ReferenceCount) == 0x24,
+                   "MMVAD.ReferenceCount");
+MIME_STATIC_ASSERT(offsetof(MMVAD, VadFlags) == 0x30, "MMVAD.VadFlags");
+MIME_STATIC_ASSERT(offsetof(MMVAD, VadFlags1) == 0x34, "MMVAD.VadFlags1");
+MIME_STATIC_ASSERT(offsetof(MMVAD, Subsection) == 0x48, "MMVAD.Subsection");
+MIME_STATIC_ASSERT(offsetof(MMVAD, VadsProcess) == 0x70, "MMVAD.VadsProcess");
 
 typedef struct _MMVAD_SPAN {
     ULONG_PTR Start;
@@ -1019,6 +1273,7 @@ typedef struct _MMADDRESS_SPACE {
     ULONG VadCapacity;
     PMMVAD Hint;
     FAST_MUTEX Lock;
+    PEX_PUSH_LOCK CreationLock;
     ULONG64 *Root; /* physmap pointer to the l0 table. */
     ULONG64 RootPhys;
     USHORT Asid;
@@ -1044,6 +1299,16 @@ typedef struct _MMADDRESS_SPACE {
     MIME_CODE_LOG *CodeLog; /* the written code pages xta64 reads, see MIME_VM_CODE_WATCH. */
     ULONG64 CodeLogPage;
     ULONG_PTR CodeLogVa;
+    struct _MI_SHADOW_TABLE *ShadowTable;
+    struct _MI_SHADOW_MODULE *ShadowModules;
+    FAST_MUTEX ShadowLock;
+    PVOID ShadowLockOwner;
+    ULONG ShadowLockDepth;
+    ULONG_PTR ShadowStubVa;
+    ULONG_PTR ShadowThunkVa;
+    ULONG ShadowThunkNext;
+    ULONG ShadowThunkCap;
+    volatile BOOLEAN ShadowExePending;
 } MMADDRESS_SPACE, *PMMADDRESS_SPACE;
 
 #define MI_GATE_WRITER 0x80000000u
@@ -1053,18 +1318,44 @@ typedef struct _MMADDRESS_SPACE {
  * every change to an address space's vads and tables happens under this lock, and so does every fault
  * except the plain ones MmFastFault resolves while the gate's writer bit is clear.
  */
+typedef struct DECLSPEC_ALIGN(64) _MI_FAULT_GATE_SLOT {
+    volatile PVOID As;
+} MI_FAULT_GATE_SLOT;
+
+extern MI_FAULT_GATE_SLOT MiFaultGateSlots[MAXIMUM_PROCESSORS];
+
+FORCEINLINE void MiEnterFaultGateWriter(PMMADDRESS_SPACE as)
+{
+    __atomic_store_n(&as->FaultGate, MI_GATE_WRITER, __ATOMIC_SEQ_CST);
+    ULONG self = KeGetCurrentPrcb()->Number;
+    ULONG count = KeNumberProcessors;
+    for (ULONG i = 0; i < count; i++) {
+        if (i == self)
+            continue;
+        while (__atomic_load_n(&MiFaultGateSlots[i].As, __ATOMIC_ACQUIRE) == as)
+            KiPause();
+    }
+}
+
+FORCEINLINE void MiLeaveFaultGateWriter(PMMADDRESS_SPACE as)
+{
+    __atomic_store_n(&as->FaultGate, 0, __ATOMIC_RELEASE);
+}
+
 FORCEINLINE void MiLockAddressSpace(PMMADDRESS_SPACE as)
 {
+    if (as->CreationLock)
+        ExfAcquirePushLockExclusive(as->CreationLock);
     ExAcquireFastMutex(&as->Lock);
-    __atomic_fetch_or(&as->FaultGate, MI_GATE_WRITER, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&as->FaultGate, __ATOMIC_ACQUIRE) & ~MI_GATE_WRITER)
-        KiPause();
+    MiEnterFaultGateWriter(as);
 }
 
 FORCEINLINE void MiUnlockAddressSpace(PMMADDRESS_SPACE as)
 {
-    __atomic_fetch_and(&as->FaultGate, ~MI_GATE_WRITER, __ATOMIC_RELEASE);
+    MiLeaveFaultGateWriter(as);
     ExReleaseFastMutex(&as->Lock);
+    if (as->CreationLock)
+        ExfReleasePushLockExclusive(as->CreationLock);
 }
 
 BOOLEAN MmFastFault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute);
@@ -1099,12 +1390,53 @@ typedef struct _MI_IMAGE_INFO {
 #define MI_SECTION_WRITABLE_WINDOW 0x00000004 /* Flags: the pages are the file's own and views write them, see IoGetFileWindowEx. */
 #define MI_SECTION_WRITE_BACK 0x00000008 /* Flags: the pages are a copy of a file that views write, see MiSectionWriteBack. */
 
+typedef struct _MI_SEGMENT {
+  PVOID ControlArea;
+  ULONG TotalNumberOfPtes;
+  ULONG SegmentFlags;
+  ULONG64 NumberOfCommittedPages;
+  ULONG64 SizeOfSegment;
+  PVOID BasedAddress;
+  ULONG64 SegmentLock;
+  ULONG64 u1;
+  PVOID ImageInformation;
+} MI_SEGMENT;
+MIME_STATIC_ASSERT(offsetof(MI_SEGMENT, SegmentFlags) == 0x0C,
+                   "MI_SEGMENT.SegmentFlags");
+
+typedef struct _MI_SUBSECTION {
+  PVOID ControlArea;
+  ULONG64 Reserved[6];
+} MI_SUBSECTION;
+
+typedef struct _MI_CONTROL_AREA {
+  PVOID Segment;
+  LIST_ENTRY ListHead;
+  ULONG64 NumberOfSectionReferences;
+  ULONG64 NumberOfPfnReferences;
+  ULONG64 NumberOfMappedViews;
+  ULONG64 NumberOfUserReferences;
+  ULONG Flags;
+  ULONG Flags2;
+  ULONG64 FilePointer;
+  LONG ControlAreaLock;
+  ULONG ModifiedWriteCount;
+  ULONG64 Reserved[6];
+} MI_CONTROL_AREA;
+
 typedef struct _SECTION {
+    RTL_BALANCED_NODE SectionNode;
+    ULONG64 StartingVpn;
+    ULONG64 EndingVpn;
+    PVOID WinControlArea;
+    ULONG64 WinSizeOfSection;
+    ULONG WinSectionFlags;
+    ULONG WinInitialProtect;
     ULONG Flags;   /* SEC_IMAGE, SEC_COMMIT, ... */
     ULONG Protect; /* maximum protection of views. */
     ULONG64 Size;
     ULONG PageCount;
-    ULONG Pad;
+    ULONG SystemPages;
     ULONG64 *Pages;       /* physical address of every prototype page. */
     UCHAR *PageProtect;   /* image sections: protection per page, copy on write told as read-write. */
     PVOID SystemVa;       /* kernel mapping when mapped in system space. */
@@ -1144,12 +1476,22 @@ typedef struct _SECTION {
     LIST_ENTRY WriteBackLinks; /* MI_SECTION_WRITE_BACK: among the sections reads and writes of their file look at. */
     ULONG FileVolume;      /* a data section of a host file: what names the file, see IoFileIdentity. */
     ULONG64 FileId;
+    PSECTION_OBJECT_POINTERS Sop;
+    MI_SEGMENT Segment;
+    MI_CONTROL_AREA ControlArea;
+    MI_SUBSECTION Subsection;
     /*
      * a section of the file's own pages, once views write a copy of the file: its views show the pages of the copy,
      * as every section of a file shows the same pages on windows. referenced.
      */
     struct _SECTION *volatile Redirect;
+    struct _SECTION *ShadowBacking;
+    struct _MI_SHADOW_META *ShadowMeta;
 } SECTION, *PSECTION;
+MIME_STATIC_ASSERT(offsetof(SECTION, WinControlArea) == 0x28,
+                   "SECTION.WinControlArea");
+MIME_STATIC_ASSERT(offsetof(SECTION, WinSizeOfSection) == 0x30,
+                   "SECTION.WinSizeOfSection");
 
 /* mm/winlost.c: the sections that show a file's own pages show those of the copy from now on. */
 void MmWindowRedirect(ULONG volume, ULONG64 file_id, PSECTION copy);
@@ -1195,10 +1537,14 @@ void MmDereferencePage(ULONG64 pa);
 void MmFreePages(const ULONG64 *pages, ULONG count);
 void MmFreePagesQuiet(const ULONG64 *pages, ULONG count);
 void MmFreeZeroedPagesQuiet(const ULONG64 *pages, ULONG count);
-#define MM_BATCH_PAGES 16
+#define MM_BATCH_PAGES 128
 ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages); /* up to MM_BATCH_PAGES, returns how many. */
 ULONG64 MmAllocateContiguous(SIZE_T pages); /* zeroed run. */
 void MmFreeContiguous(ULONG64 pa, SIZE_T pages);
+PVOID MiAllocateContiguousMemory(SIZE_T size, PHYSICAL_ADDRESS lowest,
+                                 PHYSICAL_ADDRESS highest,
+                                 PHYSICAL_ADDRESS boundary,
+                                 MEMORY_CACHING_TYPE cache, BOOLEAN executable);
 PMMPFN MiGetPfn(ULONG64 pa);
 SIZE_T MmGetFreePages(void);
 /* free pages a program could have now, counting only what the host would back of the memory it holds nothing for. */
@@ -1234,22 +1580,46 @@ ULONG_PTR MmHypervisorSharedPageVa(void);   /* where user mode sees it, 0 when t
 
 ULONG64 *MiWalk(ULONG64 *root, ULONG_PTR va, BOOLEAN create, int level);
 BOOLEAN MiMapPage(ULONG64 *root, ULONG_PTR va, ULONG64 pa, ULONG64 attrs);
+BOOLEAN MiMapPageView(ULONG64 *root, ULONG_PTR va, ULONG64 pa, ULONG64 attrs);
 ULONG64 MiUnmapPage(ULONG64 *root, ULONG_PTR va, USHORT asid);
 ULONG64 MiReadPte(ULONG64 *root, ULONG_PTR va);
+BOOLEAN MiTranslateLargePte(ULONG64 *root, ULONG_PTR va, ULONG64 *pa_out,
+                            ULONG64 *pte_out);
+NTSTATUS MiCheckSecuredProtect(PEPROCESS process, PMMADDRESS_SPACE as,
+                               ULONG_PTR start, ULONG_PTR end,
+                               ULONG new_protect);
+NTSTATUS MiCheckSecuredDelete(PEPROCESS process, ULONG_PTR start,
+                              ULONG_PTR end);
+void MiPurgeSecuredRanges(PEPROCESS process);
 void MiWritePte(ULONG64 *root, ULONG_PTR va, ULONG64 pte, USHORT asid);
 void MiFlushTlbPage(ULONG_PTR va, USHORT asid, BOOLEAN global);
 void MiFlushTlbRange(ULONG_PTR va, SIZE_T pages, USHORT asid);
 void MiRewritePtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, const ULONG64 *values, USHORT asid);
 void MiClearPtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, USHORT asid, ULONG64 *old);
 void MiUpgradePte(ULONG64 *root, ULONG_PTR va, ULONG64 value, USHORT asid);
+void MiInvalidateLocalPage(ULONG_PTR va);
+void MiFlushTlbAddressSpace(PMMADDRESS_SPACE as);
+void MiFlushTlbAddressSpaceRange(PMMADDRESS_SPACE as, ULONG_PTR va,
+                                 SIZE_T pages);
+void MiFlushTlbLocalAddressSpaceRange(PMMADDRESS_SPACE as, ULONG_PTR va,
+                                      SIZE_T pages);
+void MiFlushTlbKernelRange(ULONG_PTR va, SIZE_T pages, BOOLEAN global);
+BOOLEAN MiPteNeedsShootdown(ULONG64 old, ULONG64 nv);
 void MiFlushTlbAsid(USHORT asid);
 void MiFlushTlbAll(void);
 ULONG64 MiProtectToPte(ULONG protect, BOOLEAN user);
 ULONG MiPteToProtect(ULONG64 pte);
 ULONG64 *MiKernelRoot(void);
+#ifdef __x86_64__
+extern ULONG64 MmPteBase;
+#endif
 ULONG64 MiCreateSystemRoot(void);
 void MiInitializeProcessRoot(ULONG64 *root);
 ULONG64 MiDirectoryTableBase(PMMADDRESS_SPACE as);
+void MiRecordLeafPfn(ULONG64 pa, ULONG_PTR va, ULONG64 *pte);
+void MiResetPfnMapping(PMMPFN pfn, ULONG64 pa);
+void MiForgetLeafPfn(ULONG64 old, ULONG_PTR va);
+ULONG64 MiPteEntryVa(ULONG_PTR va);
 
 PVOID MmAllocateSystemVa(SIZE_T pages);
 void MmFreeSystemVa(PVOID va, SIZE_T pages);
@@ -1290,6 +1660,10 @@ NTSTATUS MiFindFreeRangeEx(PMMADDRESS_SPACE as, SIZE_T size, ULONG_PTR alignment
                            ULONG_PTR highest, BOOLEAN top_down, ULONG_PTR *out);
 BOOLEAN MiRangeIsFree(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end);
 void MiRemoveVad(PMMADDRESS_SPACE as, PMMVAD vad);
+PVOID MiMapMdlInUserSpace(PMDL mdl, const ULONG64 *pfns, SIZE_T pages,
+                          MEMORY_CACHING_TYPE cache, PVOID address,
+                          ULONG priority);
+void MiUnmapMdlInUserSpace(PVOID base, SIZE_T pages);
 /* what an allocation's or view's extended parameters ask for. */
 typedef struct _MI_EXTENDED {
     ULONG_PTR Lowest;
@@ -1303,6 +1677,7 @@ typedef struct _MI_EXTENDED {
     USHORT Machine;
     BOOLEAN OnDemand; /* a program's view of data: its pages come in as they are touched, as on windows. */
     BOOLEAN AsSection; /* a program's view of an image it wants at the image's base: moved, it still shows the image there. */
+    BOOLEAN NoNotify; /* initial process mappings notify in user_thread_startup instead. */
 } MI_EXTENDED;
 
 BOOLEAN MiProtectionIsValid(ULONG protect);
@@ -1344,6 +1719,10 @@ NTSTATUS MiUnmapViewOfSection(PEPROCESS process, PVOID base);
 NTSTATUS MiUnmapViewOfSectionEx(PEPROCESS process, PVOID base, ULONG flags);
 SIZE_T MiReleasePages(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end);
 void MiSwapVad(PMMADDRESS_SPACE as, PMMVAD old, PMMVAD fresh);
+void MiSyncVadFields(PEPROCESS process, PMMVAD vad);
+void NTAPI RtlAvlInsertNodeEx(PRTL_AVL_TREE tree, PRTL_BALANCED_NODE parent,
+                              BOOLEAN right, PRTL_BALANCED_NODE node);
+void NTAPI RtlAvlRemoveNode(PRTL_AVL_TREE tree, PRTL_BALANCED_NODE node);
 NTSTATUS MiZeroBitsHighest(ULONG_PTR zero_bits, ULONG_PTR *highest);
 NTSTATUS MiParseImageHeaders(const void *headers, SIZE_T length, MI_IMAGE_INFO *info);
 ULONG MiImageRawSize(const IMAGE_NT_HEADERS64 *nt, const IMAGE_SECTION_HEADER *sec);
@@ -1380,8 +1759,12 @@ MIME_FIELD_AT(KLDR_DATA_TABLE_ENTRY, TimeDateStamp, 0x9C);
 MIME_STATIC_ASSERT(sizeof(KLDR_DATA_TABLE_ENTRY) == 0xA0, "KLDR_DATA_TABLE_ENTRY");
 
 extern LIST_ENTRY PsLoadedModuleList;
+PLIST_ENTRY MiLoadedModuleList(void);
+PERESOURCE MiLoadedModuleResource(void);
+void MiAdoptLoadedModuleList(PLIST_ENTRY list_head, PERESOURCE resource);
 void MiInitializeLoadedModules(void);
 PKLDR_DATA_TABLE_ENTRY MiKernelModule(void);
+PKLDR_DATA_TABLE_ENTRY MiBackingKernelModule(void);
 PKLDR_DATA_TABLE_ENTRY MiLookupModule(ULONG_PTR address);
 NTSTATUS MmLoadSystemImage(PCUNICODE_STRING path, PKLDR_DATA_TABLE_ENTRY *out);
 NTSTATUS MmLoadExportDriver(const char *name);
@@ -1390,9 +1773,17 @@ PKLDR_DATA_TABLE_ENTRY MiFindLoadedImage(const char *name);
 void ExpInitializeLibraries(void);
 void ExpCompleteLibraries(void);
 void MiFreeKernelInitialization(void);
+void MiInitializePartitions(void);
+UCHAR SeGetFileSigningLevel(PFILE_OBJECT file);
+BOOLEAN SeGetFileSignatureInfo(PFILE_OBJECT file, PUCHAR level_out,
+                               PUCHAR type_out);
+void SepVerifyKernelSignature(void);
+const ULONG64 *SeGetCiCallbacks(PULONG size_out);
+void KiInitializePatchGuard(void);
 #define DOE_UNLOAD_PENDING 0x00000001u
 #define DOE_DELETE_PENDING 0x00000002u
 #define DRVO_UNLOAD_INVOKED 0x00000001u
+#define DRVO_BUILTIN_DRIVER 0x00000004u
 #define DRVO_BASE_FILESYSTEM_DRIVER_ 0x00000080u
 
 NTSTATUS IopCreateDriverObject(PCUNICODE_STRING name, PCUNICODE_STRING registry, PCUNICODE_STRING service,
@@ -1401,7 +1792,27 @@ void IopDeleteDriverObject(PVOID object);
 BOOLEAN IopCheckUnloadDriver(PDRIVER_OBJECT driver);
 void IopCompleteDriverUnload(PDRIVER_OBJECT driver);
 BOOLEAN KiDispatchKernelTrap(struct _KTRAP_FRAME *frame);
+#ifdef __x86_64__
+BOOLEAN KiDispatchKernelDebugTrap(struct _KTRAP_FRAME *frame,
+                                  const ULONG64 dr[6]);
+void KiLogLastSehFault(void);
+BOOLEAN MmIsAddressMappedNoFault(PVOID va);
+BOOLEAN KiVirtualUnwindBounded(ULONG type, ULONG64 base, ULONG64 pc,
+                               PVOID function, PCONTEXT context,
+                               PVOID *handler_data, PULONG64 establisher_frame,
+                               ULONG64 low, ULONG64 high);
+#endif
 NTSTATUS NTAPI IopInvalidDeviceRequest(PDEVICE_OBJECT device, PIRP irp);
+PDRIVER_DISPATCH MiKernelInvalidDeviceRequest(void);
+ULONG_PTR MiKernelDriverEntryReturn(void);
+PVOID MiKernelGenuineExport(PCSTR name);
+#ifdef __x86_64__
+NTSTATUS KiCallDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry,
+                           PDRIVER_INITIALIZE init, ULONG_PTR genuine_ret);
+void KiDriverEntryReturn(void);
+void KiInstallGenuineTraps(PVOID *gates, ULONG64 lstar, ULONG64 cstar,
+                           ULONG64 kvas_start, ULONG64 kvas_size);
+#endif
 
 void MmUnloadSystemImage(PKLDR_DATA_TABLE_ENTRY module);
 typedef void (*MI_SYSTEM_IMAGE_CALLBACK)(PVOID context, ULONG index, PKLDR_DATA_TABLE_ENTRY module);
@@ -1409,8 +1820,63 @@ ULONG MiEnumerateSystemImages(MI_SYSTEM_IMAGE_CALLBACK callback, PVOID context);
 /* the images of microsoft's files that the list of loaded modules names, see mm/sysimage.c. */
 void MiInitializeSystemImages(void);
 void MiSyncSystemImages(void);
+void MiSyncSystemGlobals(void);
+PVOID *NTAPI MiGetWin32kLeaveCritCallback(PVOID base_api_set_table);
+void MiInstallKernelTraps(void);
+PVOID MiBindPatchGuardDpcRoutine(ULONG index, PVOID backing_routine);
+PVOID MiBindKernelDpcRoutine(ULONG slot, PVOID backing_routine);
+PVOID MiFindGenuineKernelExport(const char *name);
+PVOID MiResolveGenuineExport(PKLDR_DATA_TABLE_ENTRY backing_mod,
+                             const char *name, PVOID backing_target);
+PVOID MiGenuineKernelThreadStart(PVOID routine, BOOLEAN idle);
+ULONG64 MiCanonicalizeKernelFrame(ULONG64 rip);
+BOOLEAN MiBackingCanonicalTable(ULONG64 out[7]);
+void PspNormalizeKernelThreadStarts(void);
+void MiBindDriverObject(PDRIVER_OBJECT driver);
 BOOLEAN MiIsSystemImageRecord(PKLDR_DATA_TABLE_ENTRY module);
+BOOLEAN MiIsBackingModule(PKLDR_DATA_TABLE_ENTRY module);
+BOOLEAN MiEnsureSystemImage(PCUNICODE_STRING base_name, PULONG flags_out,
+                            PUSHORT load_count_out);
+PKLDR_DATA_TABLE_ENTRY MiEnsureKernelImage(PULONG flags_out,
+                                           PUSHORT load_count_out);
+PKLDR_DATA_TABLE_ENTRY MiShadowForBackingModule(PKLDR_DATA_TABLE_ENTRY backing);
+PVOID MiSysImageTranslateAddress(PVOID addr);
+void MiRegisterBackingImage(PKLDR_DATA_TABLE_ENTRY backing);
 BOOLEAN MiSystemImageFault(ULONG_PTR va);
+BOOLEAN MiSelfMapFault(ULONG_PTR va);
+void MiMarkKernelTables(void);
+void MiRegisterSystemImageCalls(const MIME_SYSIMAGE_CALL *calls, ULONG count);
+void MiRegisterWin32kState(const WIN32_CALLOUTS *callouts);
+ULONG_PTR MiSystemImageCallTarget(ULONG_PTR pc);
+ULONG_PTR MiResolveUnbackedSystemImageCall(ULONG_PTR pc, ULONG_PTR caller);
+NTSTATUS MiCreateSourceImageSection(PFILE_OBJECT file, ULONG64 pa, ULONG64 size,
+                                    PVOID ref, ULONG flags, PSECTION *out);
+NTSTATUS MiTryCreateShadowImageSection(PFILE_OBJECT file,
+                                       const MimeRomEntry *rom, ULONG flags,
+                                       PSECTION *out);
+void MiFreeShadowMeta(struct _MI_SHADOW_META *meta);
+void MiHideVadFromAvl(PMMADDRESS_SPACE as, PMMVAD vad);
+BOOLEAN KiFastUserShadowFault(PKTRAP_FRAME frame);
+BOOLEAN MiUserShadowFault(PKTRAP_FRAME frame);
+void MiUserShadowUnmap(PEPROCESS process, ULONG_PTR genuine_base);
+void MiUserShadowDestroyAddressSpace(PMMADDRESS_SPACE as);
+NTSTATUS MiUserShadowPrepareExe(PEPROCESS process);
+BOOLEAN MiUserShadowExePending(PEPROCESS process);
+BOOLEAN MiUserShadowIsBackingVa(PEPROCESS process, ULONG_PTR va);
+ULONG_PTR MiUserShadowBackingToGenuine(PEPROCESS process, ULONG_PTR va);
+ULONG_PTR MiUserShadowGenuineToBacking(PEPROCESS process, ULONG_PTR va);
+void MiUserShadowSanitizeContext64(PEPROCESS process, PCONTEXT ctx);
+void MiUserShadowSanitizeThreadContext64(PETHREAD thread, PCONTEXT ctx);
+ULONG_PTR MiUserShadowRestoreRip64(PETHREAD thread, ULONG_PTR current_rip,
+                                   ULONG_PTR requested_rip);
+void MiUserShadowSanitizeContext32(PEPROCESS process, PETHREAD thread,
+                                   PVOID wow64_ctx);
+ULONG MiUserShadowRestoreEip32(PETHREAD thread, ULONG current_eip,
+                               ULONG requested_eip);
+BOOLEAN MiUserShadowIsHiddenVa(PEPROCESS process, ULONG_PTR va);
+void MiUserShadowSanitizeUserStackRead(PEPROCESS process, ULONG_PTR base_va,
+                                       PVOID kernel_buf, SIZE_T size);
+PCWSTR PspResolveApiSetHost(PCSTR name, PCSTR importer);
 PLIST_ENTRY MiPlaceLoadedModule(PKLDR_DATA_TABLE_ENTRY module);
 void MiForgetLoadedModule(PKLDR_DATA_TABLE_ENTRY module);
 void MiLockLoadedModules(void);
@@ -1421,14 +1887,64 @@ NTSTATUS MiReadFileBytes(PFILE_OBJECT file, ULONG64 offset, PVOID buffer, ULONG 
 
 /* ------------------------------------------------------------------ ob */
 
+typedef struct _WINDOWS_OBJECT_TYPE_INITIALIZER {
+  USHORT Length;
+  UCHAR ObjectTypeFlags;
+  UCHAR ObjectTypeFlags2;
+  ULONG ObjectTypeCode;
+  ULONG InvalidAttributes;
+  ULONG GenericMapping[4];
+  ULONG ValidAccessMask;
+  ULONG RetainAccess;
+  ULONG PoolType;
+  ULONG DefaultPagedPoolCharge;
+  ULONG DefaultNonPagedPoolCharge;
+  PVOID DumpProcedure;
+  PVOID OpenProcedure;
+  PVOID CloseProcedure;
+  PVOID DeleteProcedure;
+  PVOID ParseProcedure;
+  PVOID SecurityProcedure;
+  PVOID QueryNameProcedure;
+  PVOID OkayToCloseProcedure;
+  ULONG WaitObjectFlagMask;
+  USHORT WaitObjectFlagOffset;
+  USHORT WaitObjectPointerOffset;
+} WINDOWS_OBJECT_TYPE_INITIALIZER;
+MIME_STATIC_ASSERT(sizeof(WINDOWS_OBJECT_TYPE_INITIALIZER) == 0x78,
+                   "WINDOWS_OBJECT_TYPE_INITIALIZER");
+
 typedef struct _OBJECT_TYPE {
-    UNICODE_STRING Name;
-    WCHAR NameBuffer[32];
-    OBJECT_TYPE_INITIALIZER Init;
-    ULONG Index;
-    volatile LONG TotalObjects;
-    volatile LONG TotalHandles;
+  LIST_ENTRY TypeList;
+  UNICODE_STRING Name;
+  PVOID DefaultObject;
+  UCHAR TypeIndex;
+  UCHAR Reserved29[3];
+  volatile LONG TotalObjects;
+  volatile LONG TotalHandles;
+  volatile LONG HighWaterObjects;
+  volatile LONG HighWaterHandles;
+  ULONG Reserved3C;
+  WINDOWS_OBJECT_TYPE_INITIALIZER TypeInfo;
+  ULONG64 TypeLock;
+  ULONG Key;
+  ULONG ReservedC4;
+  LIST_ENTRY CallbackList;
+  OBJECT_TYPE_INITIALIZER Init;
+  ULONG Index;
+  WCHAR NameBuffer[32];
 } OBJECT_TYPE;
+MIME_STATIC_ASSERT(offsetof(OBJECT_TYPE, Name) == 0x10, "OBJECT_TYPE.Name");
+MIME_STATIC_ASSERT(offsetof(OBJECT_TYPE, TypeIndex) == 0x28,
+                   "OBJECT_TYPE.TypeIndex");
+MIME_STATIC_ASSERT(offsetof(OBJECT_TYPE, TotalObjects) == 0x2C,
+                   "OBJECT_TYPE.TotalObjects");
+MIME_STATIC_ASSERT(offsetof(OBJECT_TYPE, TypeInfo) == 0x40,
+                   "OBJECT_TYPE.TypeInfo");
+MIME_STATIC_ASSERT(offsetof(OBJECT_TYPE, TypeInfo.ObjectTypeFlags) == 0x42,
+                   "OBJECT_TYPE.ObjectTypeFlags");
+MIME_STATIC_ASSERT(offsetof(OBJECT_TYPE, CallbackList) == 0xC8,
+                   "OBJECT_TYPE.CallbackList");
 
 /* replaces the generic rights in a mask with the type's own. */
 ACCESS_MASK ObMapGenericAccess(POBJECT_TYPE type, ACCESS_MASK mask);
@@ -1436,21 +1952,47 @@ NTSTATUS ObQueryAllTypesInformation(PVOID info, ULONG length, PULONG returned);
 NTSTATUS ObQueryTypeInformation(POBJECT_TYPE type, PVOID info, ULONG length, PULONG returned);
 
 typedef struct _OBJECT_HEADER {
-    volatile LONG_PTR PointerCount;
-    volatile LONG_PTR HandleCount;
-    POBJECT_TYPE Type;
-    struct _OBJECT_DIRECTORY *Directory;
-    UNICODE_STRING Name;
-    ULONG Flags;
-    ULONG Pad;
-    ULONG64 Reserved;
+  POBJECT_TYPE Type;
+  struct _OBJECT_DIRECTORY *Directory;
+  UNICODE_STRING Name;
+  ULONG Flags;
+  ULONG Pad;
+  ULONG64 Pad2;
+  /* Windows 11 _OBJECT_HEADER at object - 0x30. */
+  volatile LONG_PTR PointerCount;
+  volatile LONG_PTR HandleCount;
+  ULONG64 Lock;
+  UCHAR TypeIndex;
+  UCHAR TraceFlags;
+  UCHAR InfoMask;
+  UCHAR WinFlags;
+  ULONG Spare;
+  PVOID QuotaBlockCharged;
+  ULONG64 Reserved;
 } OBJECT_HEADER;
-MIME_STATIC_ASSERT(sizeof(OBJECT_HEADER) == 64, "OBJECT_HEADER");
+MIME_STATIC_ASSERT(sizeof(OBJECT_HEADER) == 96, "OBJECT_HEADER");
+MIME_STATIC_ASSERT(sizeof(OBJECT_HEADER) -
+                     offsetof(OBJECT_HEADER, PointerCount) ==
+                   0x30,
+                   "OBJECT_HEADER.PointerCount");
+MIME_STATIC_ASSERT(sizeof(OBJECT_HEADER) -
+                     offsetof(OBJECT_HEADER, HandleCount) ==
+                   0x28,
+                   "OBJECT_HEADER.HandleCount");
+MIME_STATIC_ASSERT(sizeof(OBJECT_HEADER) -
+                     offsetof(OBJECT_HEADER, TypeIndex) ==
+                   0x18,
+                   "OBJECT_HEADER.TypeIndex");
+MIME_STATIC_ASSERT(sizeof(OBJECT_HEADER) -
+                     offsetof(OBJECT_HEADER, Reserved) ==
+                   0x08,
+                   "OBJECT_HEADER.SecurityDescriptor");
 
 #define OB_FLAG_PERMANENT 0x1
 #define OB_FLAG_KERNEL 0x2
 #define OB_FLAG_SD_PENDING 0x4 /* created, no security descriptor assigned yet. */
 #define OB_FLAG_BOOT 0x8       /* put in the namespace by the kernel, so it gets the descriptor of the system's own objects. */
+#define OB_FLAG_EXCLUSIVE 0x10
 
 #define OBJECT_TO_HEADER(o) ((OBJECT_HEADER *)((PUCHAR)(o) - sizeof(OBJECT_HEADER)))
 #define HEADER_TO_OBJECT(h) ((PVOID)((PUCHAR)(h) + sizeof(OBJECT_HEADER)))
@@ -1469,6 +2011,7 @@ typedef struct _OBJECT_DIRECTORY {
 
 typedef struct _OBJECT_SYMBOLIC_LINK {
     UNICODE_STRING Target;
+    LARGE_INTEGER CreationTime;
 } OBJECT_SYMBOLIC_LINK, *POBJECT_SYMBOLIC_LINK;
 
 typedef struct _HANDLE_TABLE_ENTRY {
@@ -1478,13 +2021,42 @@ typedef struct _HANDLE_TABLE_ENTRY {
 } HANDLE_TABLE_ENTRY, *PHANDLE_TABLE_ENTRY;
 
 typedef struct _HANDLE_TABLE {
-    PHANDLE_TABLE_ENTRY Entries;
-    ULONG Capacity;
-    ULONG Count;
-    ULONG FirstFree;
-    KSPIN_LOCK Lock;
-    BOOLEAN RaiseOnInvalidClose; /* class 71 of the process, see invalid_close. */
+  /* Windows 11 _HANDLE_TABLE layout at +0x00..+0x3F. */
+  ULONG NextHandleNeedingPool;
+  LONG ExtraInfoPages;
+  ULONG64 TableCode;
+  struct _EPROCESS *QuotaProcess;
+  LIST_ENTRY HandleTableList;
+  ULONG UniqueProcessId;
+  ULONG Flags;
+  ULONG64 HandleContentionEvent;
+  ULONG64 HandleTableLock;
+  UCHAR FreeLists[0x40];
+  PVOID DebugInfo;
+  /* Mime handle table fields. */
+  PHANDLE_TABLE_ENTRY Entries;
+  ULONG Capacity;
+  ULONG Count;
+  ULONG FirstFree;
+  KSPIN_LOCK Lock;
+  BOOLEAN RaiseOnInvalidClose; /* class 71 of the process, see invalid_close. */
+  ULONG64 *WinL1;
+  ULONG WinPageCount;
 } HANDLE_TABLE, *PHANDLE_TABLE;
+MIME_STATIC_ASSERT(offsetof(HANDLE_TABLE, NextHandleNeedingPool) == 0x00,
+                   "HANDLE_TABLE.NextHandleNeedingPool");
+MIME_STATIC_ASSERT(offsetof(HANDLE_TABLE, TableCode) == 0x08,
+                   "HANDLE_TABLE.TableCode");
+MIME_STATIC_ASSERT(offsetof(HANDLE_TABLE, QuotaProcess) == 0x10,
+                   "HANDLE_TABLE.QuotaProcess");
+MIME_STATIC_ASSERT(offsetof(HANDLE_TABLE, HandleTableList) == 0x18,
+                   "HANDLE_TABLE.HandleTableList");
+MIME_STATIC_ASSERT(offsetof(HANDLE_TABLE, UniqueProcessId) == 0x28,
+                   "HANDLE_TABLE.UniqueProcessId");
+MIME_STATIC_ASSERT(offsetof(HANDLE_TABLE, HandleContentionEvent) == 0x30,
+                   "HANDLE_TABLE.HandleContentionEvent");
+MIME_STATIC_ASSERT(offsetof(HANDLE_TABLE, DebugInfo) == 0x80,
+                   "HANDLE_TABLE.DebugInfo");
 
 /*
  * a real lock, held with interrupts off for a few instructions: the services that run without the kernel lock
@@ -1506,6 +2078,7 @@ FORCEINLINE void ObUnlockHandleTable(PHANDLE_TABLE table, ULONG64 state)
 }
 
 extern POBJECT_TYPE ObDirectoryType;
+void ObAdoptWinTypeTable(POBJECT_TYPE *table, PUCHAR cookie_slot);
 void ObpForgetNamespace(POBJECT_DIRECTORY directory);
 /* the signing level cached for a file goes with the file, as the extended attribute windows keeps it in. */
 void SeForgetSigningLevel(ULONG64 file_id);
@@ -1684,6 +2257,8 @@ BOOLEAN ObRefuseOpenLink(POBJECT_ATTRIBUTES attributes);
 void ExCreateKnownDlls(void);
 NTSTATUS ObInitializeHandleTable(PHANDLE_TABLE table);
 void ObKillProcessHandles(PEPROCESS process);
+NTSTATUS ObQueryProcessHandleInformation(PEPROCESS process, PVOID info,
+                                         ULONG length, PULONG returned);
 NTSTATUS ObDuplicateHandle(PEPROCESS source_process, HANDLE source, PEPROCESS target_process, PHANDLE target,
                            ACCESS_MASK access, ULONG attributes, ULONG options);
 PDISPATCHER_HEADER ObGetWaitObject(PVOID object);
@@ -1709,13 +2284,16 @@ typedef struct _ETHREAD {
             PVOID StartAddress;
             UCHAR Reserved4E8[0x20];
             CLIENT_ID Cid;
-            UCHAR Reserved518[0x38];
+            UCHAR Reserved518[0x28];
+            LIST_ENTRY IrpList;
             PVOID TopLevelIrp; /* IoSetTopLevelIrp's, for file systems and filters. */
             UCHAR Reserved558[0x8];
             PVOID Win32StartAddress;
             UCHAR Reserved568[0x10];
             LIST_ENTRY ThreadListEntry; /* in EPROCESS. */
-            UCHAR Reserved588[0x50];
+            UCHAR Reserved588[0x18];
+            ULONG CrossThreadFlags;
+            UCHAR Reserved5A4[0x34];
             NTSTATUS ExitStatus;
             UCHAR Reserved5DC[0x1bc];
         };
@@ -1763,11 +2341,14 @@ typedef struct _ETHREAD {
     PVOID Properties;              /* PsSetThreadProperty's, ps/psmore.c. */
     PVOID TlsSlots;                /* PsTlsSetValue's, ps/psmore.c. */
     const GUID *ActivityId;        /* IoSetActivityIdThread's, the caller's memory. */
+    BOOLEAN BreakOnTermination;
+    UNICODE_STRING ThreadName;
 } ETHREAD;
 MIME_STATIC_ASSERT(offsetof(ETHREAD, CreateTime) == 0x4c0, "CreateTime");
 MIME_STATIC_ASSERT(offsetof(ETHREAD, ExitTime) == 0x4c8, "ExitTime");
 MIME_STATIC_ASSERT(offsetof(ETHREAD, StartAddress) == 0x4e0, "StartAddress");
 MIME_STATIC_ASSERT(offsetof(ETHREAD, Cid) == 0x508, "Cid");
+MIME_STATIC_ASSERT(offsetof(ETHREAD, IrpList) == 0x540, "IrpList");
 MIME_STATIC_ASSERT(offsetof(ETHREAD, TopLevelIrp) == 0x550, "TopLevelIrp");
 MIME_STATIC_ASSERT(offsetof(ETHREAD, Win32StartAddress) == 0x560, "Win32StartAddress");
 MIME_STATIC_ASSERT(offsetof(ETHREAD, ThreadListEntry) == 0x578, "ThreadListEntry");
@@ -1790,20 +2371,30 @@ typedef struct _PSP_SYSTEM_DLL {
     PVOID KiUserCallbackDispatcher;
 } PSP_SYSTEM_DLL, *PPSP_SYSTEM_DLL;
 
+typedef struct _EWOW64PROCESS {
+  PVOID Peb;
+  USHORT Machine;
+  USHORT Pad;
+  ULONG NtdllType;
+} EWOW64PROCESS, *PEWOW64PROCESS;
+
 typedef struct _EPROCESS {
     union {
         KPROCESS Pcb;
         struct {
             UCHAR PcbRegion0[0x168];
             PVOID InstrumentationCallback; /* ProcessInstrumentationCallback, where returns to user mode go first. */
-            UCHAR PcbRegion1[0x1c8 - 0x170];
+            ULONG_PTR SecureState;
+            UCHAR PcbRegion1[0x1c8 - 0x178];
             UCHAR Reserved1C8[0x8];
             HANDLE UniqueProcessId;
             LIST_ENTRY ActiveProcessLinks;
-            ULONG_PTR RundownProtect; /* EX_RUNDOWN_REF at +0x1e8, matching Windows 26300 _EPROCESS.RundownProtect. */
+            ULONG_PTR RundownProtect; /* EX_RUNDOWN_REF at +0x1e8, matching Windows _EPROCESS.RundownProtect. */
             UCHAR Reserved1F0[0x8];
             ULONG64 CreateTime;
-            UCHAR Reserved200[0x48];
+            UCHAR Reserved200[0x18];
+            EX_PUSH_LOCK AddressCreationLock;
+            UCHAR Reserved220[0x28];
             struct _TOKEN *Token; /* the primary token, referenced: an EX_FAST_REF with no cached references. */
             UCHAR Reserved250[0x48];
             PVOID Win32Process;
@@ -1815,15 +2406,17 @@ typedef struct _EPROCESS {
             HANDLE InheritedFromUniqueProcessId;
             UCHAR Reserved2D8[0x8];
             PPEB Peb;
-            UCHAR Reserved2E8[0x18];
+            PVOID Session;
+            UCHAR Reserved2F0[0x10];
             PVOID ObjectTable; /* the handle table below, whose layout is mime's. */
             /* dbgk/debug.c: the debug object that debugs it, referenced. */
             PVOID DebugPort;
-            UCHAR Reserved310[0x28];
+            PVOID WoW64Process;
+            UCHAR Reserved318[0x20];
             CHAR ImageFileName[15]; /* at most 14 characters and a nul, as windows cuts the name. */
             UCHAR PriorityClass;   /* PROCESS_PRIORITY_CLASS_*, ps/priority.c. */
             PVOID SecurityPort; /* the local security authority's, never set: mime's lsass takes no such port. */
-            UCHAR Reserved350[0x8];
+            PUNICODE_STRING SeAuditProcessCreationInfo;
             LIST_ENTRY JobLinks;
             UCHAR Reserved368[0x8];
             LIST_ENTRY ThreadListHead;
@@ -1835,7 +2428,10 @@ typedef struct _EPROCESS {
             volatile LONG64 IoCounts[6];
             UCHAR Reserved3D0[0x184];
             NTSTATUS ExitStatus;
-            UCHAR Reserved558[0x68];
+            RTL_AVL_TREE VadRoot;
+            PVOID VadHint;
+            ULONG64 VadCount;
+            UCHAR Reserved570[0x50];
             ULONG64 ExitTime;
             UCHAR Reserved5C8[0x30];
             UCHAR SignatureLevel;
@@ -1855,6 +2451,7 @@ typedef struct _EPROCESS {
     PVOID ThreadSharedPage;
     ULONG ThreadSharedSlots;
     ULONG64 GoneKernelTime, GoneUserTime; /* of the threads whose objects went, in whole ticks. */
+    ULONG64 GoneCycleTime;
     HANDLE_TABLE HandleTable;
     MMADDRESS_SPACE AddressSpace;
     /* the page ranges NtLockVirtualMemory locked, start and end pairs: MmLockedRanges of them. */
@@ -1864,6 +2461,7 @@ typedef struct _EPROCESS {
     PPSP_SYSTEM_DLL SystemDll;
     USHORT Subsystem;           /* of the program image, kept after the image section is let go at exit. */
     PVOID Wow64Peb;             /* the 32-bit peb of a wow64 process. */
+    EWOW64PROCESS Wow64ProcessData;
     /* what the manifest of the image says of the systems it knows, which CreateProcess asks csrss for. */
     USHORT SxsSupportedOsMajor, SxsSupportedOsMinor;
     ULONG64 SxsMaxVersionTested;
@@ -1909,6 +2507,14 @@ typedef struct _EPROCESS {
     /* dbgk/debug.c: whether its children escape the debugger, whether its creation was told. */
     BOOLEAN NoDebugInherit;
     BOOLEAN DebugCreateReported;
+    UCHAR ExecuteOptions;
+    BOOLEAN ExecuteOptionsSet;
+    BOOLEAN BreakOnTermination;
+    ULONG64 SecurityDomain;
+    ULONG HandleCheckingMode;
+    ULONG CheckStackExtentsMode;
+    BOOLEAN InitialImageNotified;
+    BOOLEAN WorkingSetWatchEnabled;
 } EPROCESS;
 MIME_STATIC_ASSERT(offsetof(EPROCESS, UniqueProcessId) == 0x1d0, "UniqueProcessId");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, ActiveProcessLinks) == 0x1d8, "ActiveProcessLinks");
@@ -1921,7 +2527,16 @@ MIME_STATIC_ASSERT(offsetof(EPROCESS, SectionBaseAddress) == 0x2b0, "SectionBase
 MIME_STATIC_ASSERT(offsetof(EPROCESS, InheritedFromUniqueProcessId) == 0x2d0, "InheritedFromUniqueProcessId");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, Protection) == 0x5fa, "Protection");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, Peb) == 0x2e0, "Peb");
+MIME_STATIC_ASSERT(offsetof(EPROCESS, Session) == 0x2e8, "Session");
+MIME_STATIC_ASSERT(offsetof(ETHREAD, CrossThreadFlags) == 0x5a0,
+                   "ETHREAD.CrossThreadFlags");
+MIME_STATIC_ASSERT(offsetof(ETHREAD, ExitStatus) == 0x5d8,
+                   "ETHREAD.ExitStatus");
+PVOID PsSessionSpaceForId(ULONG session_id);
 MIME_STATIC_ASSERT(offsetof(EPROCESS, ObjectTable) == 0x300, "ObjectTable");
+MIME_STATIC_ASSERT(offsetof(EPROCESS, AddressCreationLock) == 0x218,
+                   "AddressCreationLock");
+MIME_STATIC_ASSERT(offsetof(EPROCESS, WoW64Process) == 0x310, "WoW64Process");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, ImageFileName) == 0x338, "ImageFileName");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, PriorityClass) == 0x347, "PriorityClass");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, JobLinks) == 0x358, "JobLinks");
@@ -1929,13 +2544,22 @@ MIME_STATIC_ASSERT(offsetof(EPROCESS, ThreadListHead) == 0x370, "ThreadListHead"
 MIME_STATIC_ASSERT(offsetof(EPROCESS, ThreadCount) == 0x380, "ThreadCount");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, DefaultHardErrorMode) == 0x388, "DefaultHardErrorMode");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, ExitStatus) == 0x554, "ExitStatus");
+MIME_STATIC_ASSERT(offsetof(EPROCESS, VadRoot) == 0x558, "VadRoot");
+MIME_STATIC_ASSERT(offsetof(EPROCESS, VadHint) == 0x560, "VadHint");
+MIME_STATIC_ASSERT(offsetof(EPROCESS, VadCount) == 0x568, "VadCount");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, ExitTime) == 0x5c0, "ExitTime");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, SequenceNumber) == 0x678, "SequenceNumber");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, Machine) == 0x6ec, "Machine");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, InstrumentationCallback) == 0x168, "InstrumentationCallback");
+MIME_STATIC_ASSERT(offsetof(EPROCESS, SecureState) == 0x170, "SecureState");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, ThreadSharedPage) == sizeof(KPROCESS), "EPROCESS private");
 
 extern LIST_ENTRY PsActiveProcessHead;
+PLIST_ENTRY PsActiveProcessList(void);
+void PsAdoptActiveProcessHead(PLIST_ENTRY head);
+PVOID PsWinCidTable(void);
+void PspClearWinCid(HANDLE id);
+BOOLEAN PsEnumWinCidTable(PVOID routine, PVOID context, PHANDLE found);
 void ExReleaseTimerResolution(PEPROCESS process);
 NTSTATUS ExpSetTimerResolution(ULONG desired, BOOLEAN set, PULONG current);
 /* ps/job.c: what a process's jobs impose on it. */
@@ -1968,6 +2592,9 @@ FORCEINLINE PETHREAD PsCurrentThread(void)
 void PsInitialize(void);
 void PsInitializeIdleThread(void);
 PVOID PsCreateIdleThread(PKPRCB prcb);
+HANDLE PsIdleSynthesizedTid(ULONG cpu);
+NTSTATUS NTAPI PsAcquireProcessExitSynchronization(PEPROCESS process);
+void NTAPI PsReleaseProcessExitSynchronization(PEPROCESS process);
 NTSTATUS PspCreateThread(PEPROCESS process, BOOLEAN system, PKSTART_ROUTINE routine, PVOID context,
                          PETHREAD *out);
 NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter, ULONG flags,
@@ -1982,6 +2609,11 @@ NTSTATUS PsCreateUserProcess(PCUNICODE_STRING image_dos_path, PCUNICODE_STRING c
                              BOOLEAN elevated, PEPROCESS *out);
 /* the service control manager, a system process the host never asked for. */
 NTSTATUS PsStartServiceController(void);
+NTSTATUS PsStartBootProcess(PCWSTR image_path, PCWSTR cmdline, PEPROCESS parent,
+                            struct _TOKEN *token, UCHAR protection,
+                            SCHAR base_priority, UCHAR priority_class,
+                            BOOLEAN suspended, PEPROCESS *out_process,
+                            PETHREAD *out_thread);
 DECLSPEC_NORETURN void PspExitThread(NTSTATUS status);
 NTSTATUS PspNotifyProcessCreate(PEPROCESS process, PCUNICODE_STRING image, PCUNICODE_STRING command_line);
 void PspNotifyProcess(PEPROCESS process, BOOLEAN create);
@@ -1993,14 +2625,17 @@ void ExInitializeCsr(void);
 void PspNotifyThread(PETHREAD thread, BOOLEAN create);
 void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base, SIZE_T size, PFILE_OBJECT file);
 BOOLEAN PspImageNotifyRegistered(void);
+void PspSyncProcessNotify(PVOID routine, ULONG flags, BOOLEAN remove);
+void PspSyncThreadNotify(PVOID routine, ULONG flags, BOOLEAN remove);
+void PspSyncImageNotify(PVOID routine, ULONG flags, BOOLEAN remove);
 NTSTATUS PspSuspendResumeProcess(PEPROCESS process, BOOLEAN suspend);
 NTSTATUS PspTerminateProcess(PEPROCESS process, NTSTATUS status);
 /* ps/mitigation.c. */
 void PspApplyMitigationOptions(PEPROCESS process, PEPROCESS parent, const ULONG64 requested[3]);
 void PspApplyChildProcessPolicy(PEPROCESS process, ULONG policy);
 NTSTATUS PspSetMitigationPolicy(HANDLE handle, PVOID info, ULONG length);
-NTSTATUS PspQueryMitigationPolicy(PEPROCESS process, PVOID info, ULONG length, PULONG returned);
-NTSTATUS PspSetThreadDynamicCodePolicy(PETHREAD thread, PVOID info, ULONG length);
+NTSTATUS PspQueryMitigationPolicy(PEPROCESS process, PVOID info, ULONG length);
+NTSTATUS PspSetThreadDynamicCodePolicy(HANDLE handle, PVOID info, ULONG length);
 BOOLEAN PsDynamicCodeBlocked(PEPROCESS target);
 #define PROCESS_CREATE_FLAGS_BREAKAWAY 0x00000001
 void PspInitializeJobs(void);
@@ -2053,7 +2688,7 @@ typedef struct BASE_SXS_STREAM {
 
 /*
  * request 0x1e of basesrv, which CreateActCtx sends, read from BaseSrvSxsCreateActivationContextFromMessage of
- * sxssrv 26300. a 32-bit client sends the same layout. the tail is what the generator tells csrss, which kernel32
+ * sxssrv. a 32-bit client sends the same layout. the tail is what the generator tells csrss, which kernel32
  * does not read.
  */
 typedef struct BASE_SXS_CREATE_ACTIVATION_CONTEXT {
@@ -2091,8 +2726,12 @@ extern PSECTION PspX64NtdllSection;
 void SepInitialize(void);
 NTSTATUS SepAssignProcessToken(PEPROCESS child, PEPROCESS parent);
 void SepSetProcessToken(PEPROCESS process, struct _TOKEN *token);
+struct _TOKEN *SepCreateSystemToken(ULONG session);
 struct _TOKEN *SepCreateServiceControllerToken(void);
+struct _TOKEN *SepCreateFontDriverToken(ULONG session);
+struct _TOKEN *SepCreateDwmToken(ULONG session);
 struct _TOKEN *SepCreateElevatedUserToken(void);
+void SepAssignSystemToken(PEPROCESS process, ULONG session);
 NTSTATUS SepAssignNewProcessSecurity(PEPROCESS process, PETHREAD thread, SD_BLOB *process_offer, SD_BLOB *thread_offer,
                                      KPROCESSOR_MODE mode);
 ULONG SepTokenSessionId(PEPROCESS process);
@@ -2115,6 +2754,8 @@ extern POBJECT_TYPE IoFileObjectTypeObject;
 
 void IoInitialize(void);
 NTSTATUS IoCreateDriver(PCWSTR name, PDRIVER_INITIALIZE init, PDRIVER_OBJECT *out);
+void IopLinkThreadIrp(PIRP irp);
+void IopUnlinkThreadIrp(PIRP irp);
 NTSTATUS IopCreateFile(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, PIO_STATUS_BLOCK iosb,
                        ULONG file_attributes, ULONG share, ULONG disposition, ULONG options, KPROCESSOR_MODE mode);
 NTSTATUS IopCreateFileEx(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, PIO_STATUS_BLOCK iosb,
@@ -2124,14 +2765,31 @@ NTSTATUS IopCreateFileChecked(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIB
                               ULONG share, ULONG disposition, ULONG options);
 NTSTATUS IopOpenFileObject(PCUNICODE_STRING path, ACCESS_MASK access, ULONG options, PFILE_OBJECT *out);
 /* io/pnp.c and io/pnpapi.c: the device interfaces drivers see. */
+extern KSPIN_LOCK IopDatabaseLock;
+BOOLEAN IopIsPciEcamAddress(ULONG64 pa);
+void KiInitGenericCallAreas(void);
 void IopPnpInterfaceChanged(const GUID *klass, PCWSTR path, BOOLEAN arrival);
 NTSTATUS IopPnpReportVolumeEvent(PDEVICE_OBJECT volume, PVOID notification, BOOLEAN wait);
 ULONG IopPnpInterfaceList(const GUID *klass, PWSTR out, ULONG capacity);
+ULONG IopPnpInterfaceListForPdo(const GUID *klass, PDEVICE_OBJECT pdo,
+                                PWSTR out, ULONG capacity);
 void IopPnpEachInterface(const GUID *klass, NTSTATUS(NTAPI *visit)(PVOID context, PCWSTR path), PVOID context);
 BOOLEAN IopPnpInterfaceExists(PCUNICODE_STRING link);
+void IopPnpAttachDeviceNode(PDEVICE_OBJECT device, PCUNICODE_STRING name);
+void IopPnpDetachDeviceNode(PDEVICE_OBJECT device);
+void IopPnpBindInstanceToDevice(PCWSTR instance, PDEVICE_OBJECT device);
+NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property,
+                                 ULONG length, PVOID buffer, PULONG result);
+NTSTATUS IopPnpGetDevicePropertyData(PDEVICE_OBJECT pdo, const void *key,
+                                     ULONG lcid, ULONG flags, ULONG size,
+                                     PVOID data, PULONG required, PULONG type);
 void PoRunDownDeviceObject(PDEVICE_OBJECT device);
 void ExpRaiseInformationalHardError(NTSTATUS status, PCUNICODE_STRING string);
 void IopCompleteThreadedIrp(PIRP irp, CCHAR boost);
+NTSTATUS IopSynchronousRequestMode(PFILE_OBJECT file, UCHAR major, UCHAR minor,
+                                   PVOID buffer, ULONG length,
+                                   PIO_STACK_LOCATION params,
+                                   KPROCESSOR_MODE mode, PIO_STATUS_BLOCK iosb);
 NTSTATUS IopSynchronousRequest(PFILE_OBJECT file, UCHAR major, UCHAR minor, PVOID buffer, ULONG length,
                                PIO_STACK_LOCATION params, PIO_STATUS_BLOCK iosb);
 NTSTATUS IoRenameFileObject(PFILE_OBJECT file, PCWSTR new_name, BOOLEAN replace);
@@ -2139,6 +2797,8 @@ const MimeRomEntry *IoGetRomFile(PFILE_OBJECT file);
 BOOLEAN IoGetFileWindow(PFILE_OBJECT file, PULONG64 pa, PULONG64 size, PVOID *ref);
 /* the same for an image section, whose file then cannot be deleted. */
 BOOLEAN IoGetImageFileWindow(PFILE_OBJECT file, PULONG64 pa, PULONG64 size, PVOID *ref);
+BOOLEAN IoGetGenuineFileWindow(PFILE_OBJECT file, PULONG64 pa, PULONG64 size,
+                               PVOID *ref);
 /*
  * for a data file section: a window that is the file's own pages both ways. writable asks for one the guest
  * may write, which first extends the file to minimum_size, as Windows does for a section.
@@ -2242,6 +2902,7 @@ void ExInitializeWorkerFactory(void);
 void IopInitializeWaitPackets(void);
 void IopInitializeNull(void);
 void IopInitializeTpm(void);
+void IopInitializeFwp(void);
 void IopInitializeNamedPipes(void);
 void IopQueueCompletionApc(PETHREAD thread, PVOID routine, PVOID context, PIO_STATUS_BLOCK iosb);
 /* wow64 flags a 32-bit status block with bit 0 of the apc routine. internally bit 0 of the block's address carries it. */
@@ -2254,7 +2915,7 @@ NTSTATUS NpfsReadWrite(PFILE_OBJECT file, BOOLEAN write, HANDLE event, PVOID apc
 NTSTATUS NpfsFsControl(PFILE_OBJECT file, HANDLE event, PVOID apc_routine, PVOID apc_context, PIO_STATUS_BLOCK iosb,
                        ULONG code, PVOID input, ULONG in_len, PVOID output, ULONG out_len);
 NTSTATUS NpfsCancel(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one, PVOID apc_context);
-/* a socket the host raised that neither the socket driver nor http.sys knows: true when a pipe to discord has it. */
+/* Returns true if a host pipe owns this socket. */
 BOOLEAN NpfsHostEvent(ULONG sock);
 void IopInitializeAfd(void);
 void IopInitializeRedirector(void);
@@ -2495,6 +3156,11 @@ extern ULONG64 KeBootFiletime;
 extern ULONG64 KiWaitNever, KiWaitAlways;
 /* ke/debugger.c: the debugger data block, encoded as windows keeps it when it boots without a debugger. */
 void KdInitializeDataBlock(void);
+void KdCopyDataBlock(PVOID buffer);
+#ifdef __x86_64__
+ULONG64 MiPfnDatabaseAddress(void);
+#endif
+void MiAdoptUnloadedDrivers(PVOID *drivers_slot, PULONG last_slot);
 void MiRememberUnloadedDriver(PCUNICODE_STRING name, PVOID base, ULONG size);
 void KdCopyDataBlock(PVOID buffer);
 /* ex/timezone.c: the clock offset follows the zone's daylight time rules. */
@@ -2516,6 +3182,7 @@ void ExpInitializeWnf(void);
 void ExpNoteObjectType(POBJECT_TYPE type);
 void ExpInitializeEtw(void);
 void ExpStartEtw(void);
+void EtwStartAutoLoggers(void);
 /* dbgk/debug.c: user mode debugging. */
 extern POBJECT_TYPE DbgkDebugObjectType;
 extern const ULONG DbgkObjectSize;
@@ -2533,6 +3200,34 @@ void DbgkProcessDelete(PEPROCESS process);
 /* ex/errorport.c: the event and the port name of windows error reporting. */
 void ExpInitializeErrorPort(void);
 NTSTATUS ExpSetErrorPort(PVOID info, ULONG length);
+NTSTATUS ExpSetPoolLimits(PVOID info, ULONG length);
+NTSTATUS ExpQueryElamCertInfo(HANDLE file_handle);
+NTSTATUS EtwSetPerformanceTraceInformation(PVOID info, ULONG length);
+NTSTATUS EtwQueryPerformanceGroupMasks(USHORT logger, ULONG masks[8]);
+void EtwQueryPerformanceTraceDefaults(ULONG *profile_interval,
+                                      ULONG spinlock[4], ULONG eresource[3]);
+void EtwQueryLastBranchInfo(PULONG stack_size, PULONG supported_options);
+NTSTATUS EtwQueryStackTracing(USHORT logger, PULONG out_ids, ULONG cap,
+                              PULONG out_count);
+NTSTATUS EtwQueryPoolTagFilter(USHORT logger, PULONG out_tags, ULONG cap,
+                               PULONG out_count);
+ULONG EtwQueryPmcProfileSources(PULONG out_sources, ULONG cap);
+NTSTATUS EtwQueryLoggerSecurity(USHORT logger, ULONG sec_info, PVOID out,
+                                PULONG length);
+NTSTATUS NTAPI IoQueryFileDosDeviceName(PFILE_OBJECT file,
+                                        POBJECT_NAME_INFORMATION *out);
+BOOLEAN NTAPI RtlIsSandboxedToken(PVOID context, KPROCESSOR_MODE mode);
+NTSTATUS NTAPI SeGetCachedSigningLevel(PFILE_OBJECT file, PULONG flags,
+                                       PUCHAR level, PUCHAR thumbprint,
+                                       PULONG thumbprint_size,
+                                       PULONG algorithm);
+NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags,
+                                      UCHAR requested_level,
+                                      PVOID signer_policy_out,
+                                      PVOID tsa_policy_out,
+                                      PLARGE_INTEGER signing_time,
+                                      PUCHAR thumbprint, PULONG thumbprint_size,
+                                      PULONG thumbprint_algorithm);
 /* the report of an exception no handler of the program took, to the error port of windows error reporting. */
 void DbgkReportError(PEXCEPTION_RECORD record);
 void EtwWriteProviderEvent(const GUID *provider);
@@ -2551,6 +3246,7 @@ void EtwpQueueKernelEnable(PVOID kernel, const GUID *source, ULONG control, USHO
                            ULONG64 any, ULONG64 all);
 void EtwpDeliverKernelEnables(void);
 void EtwpDrainKernelEvents(void);
+void EtwpCreateActivityId(GUID *id);
 /* ex/firmware.c: the variable store of the firmware, and the firmware type system information reports. */
 void KiBootIdentifier(GUID *out);
 void ExpInitializeFirmware(void);
@@ -2578,6 +3274,9 @@ void MimeSessionAdoptUserProgram(PEPROCESS process);
 void ExStartupFinishRestart(void);
 void ExStartupRunOnce(void);
 void ExStartupShell(void);
+void ExPopulateProcessHandles(PEPROCESS process, ULONG target);
+ULONG64 NTAPI KeQueryTotalCycleTimeThread(PKTHREAD thread, PULONG64 timestamp);
+extern HANDLE PsShellProcessId;
 void MimeSessionUserProgramGone(PEPROCESS process);
 void MimeSendDebugOutput(PEPROCESS process, const char *text, SIZE_T length);
 void MimeSendConsole(ULONG type, ULONG64 request, ULONG value, const void *data, ULONG length);
@@ -2589,6 +3288,9 @@ void IopInitializeKsec(void);
 void IopInitializeMountManager(void);
 void MountVolumeGuid(WCHAR letter, GUID *guid);
 ULONG MountVolumeUniqueId(WCHAR letter, UCHAR out[24]);
+void MimeGptDiskGuid(const MimeBootDrive *drive, uint8_t out[16]);
+void MimeGptPartGuid(const MimeBootDrive *drive, uint32_t part_index,
+                     uint8_t out[16]);
 void IopInitializeConsoleDevice(void);
 MIME_CONSOLE *ConsoleCreate(ULONG64 request, ULONG run_flags, ULONG size, ULONG cursor);
 MIME_CONSOLE *ConsoleCreateNew(void);
@@ -2606,6 +3308,21 @@ void ConsoleStartHost(MIME_CONSOLE *console, PEPROCESS parent);
 NTSTATUS PsStartConsoleHost(PEPROCESS parent, ULONG64 console, PULONG pid);
 /* the process that stands for the csrss of the session, ps/process.c. */
 extern PEPROCESS PsSubsystemProcess;
+extern PEPROCESS PsCsrssSession0Process;
+extern PEPROCESS PsSmssProcess;
+extern PEPROCESS PsWininitProcess;
+extern PEPROCESS PsWinlogonProcess;
+extern PEPROCESS PsDwmProcess;
+extern PEPROCESS PsFontDrvHost0Process;
+extern PEPROCESS PsFontDrvHost1Process;
+extern PEPROCESS PsSecureSystemProcess;
+extern PEPROCESS PsRegistryProcess;
+extern PEPROCESS PsMemCompressionProcess;
+extern ULONG64 VslSecureKernelPages;
+extern ULONG64 PsRegistryWorkingSetPages;
+BOOLEAN NTAPI PsTestProtectedProcessIncompatibility(KPROCESSOR_MODE mode,
+                                                    PEPROCESS source,
+                                                    PEPROCESS target);
 NTSTATUS PsStartHardErrorBox(PVOID request, USHORT size, PEPROCESS *process, PETHREAD *thread);
 void ConsoleSetHint(PEPROCESS process, MIME_CONSOLE *console);
 void ConsoleInitialTitle(MIME_CONSOLE *console, PCUNICODE_STRING title);
@@ -2622,6 +3339,17 @@ void ConsoleHostEvent(ULONG64 request, ULONG event);
 void ConsoleHostSize(ULONG64 request, ULONG size);
 extern KEVENT MimeInputReadyEvent;
 extern KEVENT MimeGpuEvent;
+
+/* fsrtl/fsmore.c: filter manager pre/post dispatch hooks. */
+NTSTATUS FsRtlFltPreIrp(PDEVICE_OBJECT device, PIRP irp, PVOID *post_ctx,
+                        BOOLEAN *complete);
+void FsRtlFltPostIrp(PDEVICE_OBJECT device, PIRP irp, PVOID post_ctx);
+NTSTATUS FsRtlFltPreSectionSync(PFILE_OBJECT file, ULONG sync_type,
+                                ULONG protect, ULONG alloc_attrs,
+                                PVOID *post_ctx, BOOLEAN *complete);
+void FsRtlFltPostSectionSync(PFILE_OBJECT file, NTSTATUS status,
+                             PVOID post_ctx);
+void FsRtlFltReleaseSectionSync(PFILE_OBJECT file);
 
 /* system services. */
 void KiInitializeSystemServices(void);

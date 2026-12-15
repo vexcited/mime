@@ -47,8 +47,8 @@ static FAST_MUTEX g_lock;
 static LONG g_lock_ready;
 static LIST_ENTRY g_changes = {&g_changes, &g_changes};
 static LIST_ENTRY g_providers = {&g_providers, &g_providers};
-static KTIMER g_flush_timer;
-static KDPC g_flush_dpc;
+static PKTIMER g_flush_timer;
+static PKDPC g_flush_dpc;
 static WORK_QUEUE_ITEM g_flush_item;
 static LONG g_flush_queued, g_timer_set;
 
@@ -70,8 +70,16 @@ static void ready(void)
     LONG expected = 0;
     if (__atomic_compare_exchange_n(&g_lock_ready, &expected, 1, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         ExInitializeFastMutex(&g_lock);
-        KeInitializeTimer(&g_flush_timer);
-        KeInitializeDpc(&g_flush_dpc, flush_dpc, nullptr);
+        g_flush_timer = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                        sizeof(*g_flush_timer), FC_TAG);
+        g_flush_dpc = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                      sizeof(*g_flush_dpc), FC_TAG);
+        if (g_flush_timer && g_flush_dpc) {
+          PKDEFERRED_ROUTINE dpc_fn =
+            (PKDEFERRED_ROUTINE)MiBindKernelDpcRoutine(2u, (PVOID)flush_dpc);
+          KeInitializeTimer(g_flush_timer);
+          KeInitializeDpc(g_flush_dpc, dpc_fn, nullptr);
+        }
         g_flush_item.WorkerRoutine = flush_providers;
         __atomic_store_n(&g_lock_ready, 2, __ATOMIC_RELEASE);
         return;
@@ -184,7 +192,10 @@ void NTAPI RtlArmFeatureUsageProviderFlushNotification(PVOID handle, UCHAR flags
     if (!(flags & 1) || KiCurrentIrql() >= HIGH_LEVEL || __atomic_exchange_n(&g_timer_set, 1, __ATOMIC_ACQ_REL))
         return;
     ready();
-    KeSetTimer(&g_flush_timer, (LARGE_INTEGER){.QuadPart = -3000000000LL}, &g_flush_dpc);
+    if (g_flush_timer && g_flush_dpc) {
+      KeSetTimer(g_flush_timer, (LARGE_INTEGER){.QuadPart = -3000000000LL},
+                 g_flush_dpc);
+    }
 }
 
 void NTAPI RtlRecordFeatureUsage(PVOID usage, ULONG_PTR count)

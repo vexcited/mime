@@ -101,6 +101,7 @@ EXPORTS
     DbgPrompt
     DbgQueryDebugFilterState
     DbgSetDebugFilterState
+    DbgSetDebugPrintCallback
     DbgkWerCaptureLiveKernelDump
     DbgkWerCaptureLiveKernelDump2
     DifEnumeratePluginData
@@ -270,6 +271,7 @@ EXPORTS
     ExQueueWorkItem
     ExRaiseAccessViolation
     ExRaiseDatatypeMisalignment
+    ExRaiseHardError
     ExRaiseStatus
     ExRawInputManagerObjectType DATA
     ExReInitializeRundownProtection
@@ -621,6 +623,7 @@ EXPORTS
     FsWbWrite
     HalAcpiGetTableEx
     HalAllProcessorsStarted
+    HalAllocateHardwareCounters
     HalArmTimer
     HalBootInfo DATA
     HalConvertDeviceIdtToIrql
@@ -630,6 +633,7 @@ EXPORTS
     HalEndOfInterrupt
     HalEnumerateEnvironmentVariablesEx
     HalExamineMBR
+    HalFreeHardwareCounters
     HalGetBusData
     HalGetBusDataByOffset
     HalGetEnvironmentVariableEx
@@ -661,6 +665,8 @@ EXPORTS
     HalSendIpi
     HalSendIpiMask
     HalSendNMI
+    HalSetBusData
+    HalSetBusDataByOffset
     HalTranslateBusAddress
     HeadlessDispatch
     HvlGetLpIndexFromApicId
@@ -1111,6 +1117,7 @@ EXPORTS
     KeInitializeAffinityEx
     KeInitializeAffinityEx2
     KeInitializeApc
+    KeInitializeCrashDumpHeader
     KeInitializeDeviceQueue
     KeInitializeDpc
     KeInitializeEnumerationContext
@@ -1304,6 +1311,7 @@ EXPORTS
     LsaLogonUser
     LsaLookupAuthenticationPackage
     LsaRegisterLogonProcess
+    MiGetWin32kLeaveCritCallback @44 NONAME
     MimeAddGlobalAtom @42 NONAME
     MimeCameraEvent @6 NONAME
     MimeCopyFromUser @7 NONAME
@@ -1567,6 +1575,7 @@ EXPORTS
     NtGetNotificationResourceManager
     NtGetTickCount
     NtGetWriteWatch
+    NtImageInfo DATA
     NtImpersonateAnonymousToken
     NtInitiatePowerAction
     NtIsProcessInJob

@@ -157,22 +157,32 @@ void KiContextToTrapFrame(const CONTEXT *ctx, PKTRAP_FRAME frame, ULONG flags, K
     }
 }
 
-BOOLEAN KiSetupUserApc(PKTRAP_FRAME frame, PVOID dispatcher, PKNORMAL_ROUTINE routine, PVOID context, PVOID arg1,
-                       PVOID arg2)
+BOOLEAN KiSetupUserApc(PKTRAP_FRAME frame, PVOID dispatcher,
+                       PKNORMAL_ROUTINE routine, PVOID context, PVOID arg1,
+                       PVOID arg2, ULONG flags)
 {
-    CONTEXT ctx;
-    KiTrapFrameToContext(frame, &ctx, CONTEXT_FULL);
-    ULONG64 sp = (frame->Sp - sizeof(CONTEXT)) & ~15ull;
-    if (!NT_SUCCESS(KiCopyToUser((PVOID)sp, &ctx, sizeof(ctx))))
-        return FALSE;
-    frame->Sp = sp;
-    frame->Pc = (ULONG64)dispatcher;
-    frame->X[0] = (ULONG64)context;
-    frame->X[1] = (ULONG64)arg1;
-    frame->X[2] = (ULONG64)arg2;
-    frame->X[3] = (ULONG64)routine;
-    frame->X[4] = sp;
-    return TRUE;
+  CONTEXT ctx;
+  KiTrapFrameToContext(frame, &ctx, CONTEXT_FULL);
+  ULONG64 cb_va = 0;
+  ULONG64 sp = (frame->Sp - sizeof(CONTEXT) - 0x20) & ~15ull;
+  if (flags & KI_USER_APC_FLAG_CALLBACK_DATA) {
+    ULONG64 callback_data[4] = {(ULONG64)arg1, sp, 0, 0};
+    cb_va = sp + sizeof(CONTEXT);
+    if (!NT_SUCCESS(KiCopyToUser((PVOID)cb_va, callback_data,
+                                 sizeof(callback_data)))) {
+      return FALSE;
+    }
+  }
+  if (!NT_SUCCESS(KiCopyToUser((PVOID)sp, &ctx, sizeof(ctx))))
+    return FALSE;
+  frame->Sp = sp;
+  frame->Pc = (ULONG64)dispatcher;
+  frame->X[0] = (ULONG64)context;
+  frame->X[1] = cb_va ? cb_va : (ULONG64)arg1;
+  frame->X[2] = (ULONG64)arg2;
+  frame->X[3] = (ULONG64)routine;
+  frame->X[4] = sp;
+  return TRUE;
 }
 
 BOOLEAN KiSetupUserException(PKTRAP_FRAME frame, PVOID dispatcher, PEXCEPTION_RECORD record)

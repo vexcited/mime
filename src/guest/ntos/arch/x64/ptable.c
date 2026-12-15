@@ -12,79 +12,293 @@
 
 static ULONG64 *g_kernel_root;
 static ULONG64 g_kernel_root_phys;
+ULONG64 MmPteBase = 0xFFFFF68000000000ull;
+static ULONG g_self_map_index = 493;
 
 ULONG64 *MiKernelRoot(void)
 {
-    return g_kernel_root;
+  return g_kernel_root;
 }
 
 void MiInitializeKernelTables(MimeBootInfo *boot)
 {
-    g_kernel_root_phys = boot->ttbr1_phys;
-    g_kernel_root = (ULONG64 *)HalPhysmap(boot->ttbr1_phys);
+  g_kernel_root_phys = boot->ttbr1_phys;
+  g_kernel_root = (ULONG64 *)HalPhysmap(boot->ttbr1_phys);
+  if (boot->pte_base) {
+    MmPteBase = boot->pte_base;
+    g_self_map_index = (ULONG)((boot->pte_base >> 39) & 0x1FFu);
+  }
 }
 
 ULONG64 MiCreateSystemRoot(void)
 {
-    return g_kernel_root_phys;
+  return g_kernel_root_phys;
 }
 
-/* slot 493 (0x1ED): recursive self-map PML4 entry, PTE_BASE = 0xFFFFF68000000000. */
-#define MI_SELF_MAP_INDEX 493
-#define MI_PTE_BASE 0xFFFFF68000000000ull
-/* slot 501 (0x1F5): Windows MmPfnDatabase base (0xFFFFFA8000000000). */
 #define MI_PFN_DATABASE_BASE 0xFFFFFA8000000000ull
+#define MI_PFN_DATABASE_BASE_26300 0xFFFFDE0000000000ull
 
 static inline ULONG64 mi_pte_va(ULONG_PTR va)
 {
-    return MI_PTE_BASE + (((va & 0xFFFFFFFFFFFFull) >> 9) & ~7ull);
+  return MmPteBase + (((va & 0xFFFFFFFFFFFFull) >> 9) & ~7ull);
+}
+
+ULONG64 MiPteEntryVa(ULONG_PTR va)
+{
+  return mi_pte_va(va);
 }
 
 static inline ULONG64 mi_level_entry_va(ULONG_PTR va, int level)
 {
-    ULONG64 a = mi_pte_va(va);
-    for (int i = 3; i > level; i--)
-        a = mi_pte_va(a);
-    return a;
+  ULONG64 a = mi_pte_va(va);
+  for (int i = 3; i > level; i--)
+    a = mi_pte_va(a);
+  return a;
+}
+
+static void mi_mark_pt_pfn(ULONG64 pa, ULONG64 entry_va, ULONG64 table_pa)
+{
+  PMMPFN pfn = MiGetPfn(pa);
+  if (!pfn || (pfn->Flags & (MM_PFN_FREE | MM_PFN_CACHED)))
+    return;
+  pfn->Flags |= MM_PFN_PAGE_TABLE;
+  pfn->PteAddress = entry_va;
+  pfn->PteFrame = table_pa >> PAGE_SHIFT;
+  if (!pfn->ShareCount)
+    pfn->ShareCount = 1;
+  if (!pfn->RefCount)
+    pfn->RefCount = 1;
+  MiSetPfnLocation(pfn, MM_PFN_LOC_ACTIVE);
+}
+
+static void mi_map_pfn_range(ULONG64 start_va, ULONG64 db_phys,
+                             ULONG64 db_bytes, BOOLEAN alias)
+{
+  ULONG64 off = 0;
+  while (off < db_bytes) {
+    if (((start_va + off) & 0x1FFFFFull) == 0 &&
+        ((db_phys + off) & 0x1FFFFFull) == 0 &&
+        db_bytes - off >= 0x200000ull) {
+      ULONG64 *pde = MiWalk(g_kernel_root, start_va + off, TRUE, 2);
+      if (pde) {
+        *pde = (db_phys + off) | MM_PTE_VALID | MM_PTE_RW | MM_PTE_ACCESSED |
+               MM_PTE_DIRTY | MM_PTE_LARGE | MM_PTE_GLOBAL | MM_PTE_NX;
+      }
+      off += 0x200000ull;
+    }
+    else {
+      if (alias) {
+        MiMapPageView(g_kernel_root, start_va + off, db_phys + off,
+                      MM_KERNEL_RW);
+      }
+      else {
+        MiMapPage(g_kernel_root, start_va + off, db_phys + off, MM_KERNEL_RW);
+      }
+      off += PAGE_SIZE;
+    }
+  }
+}
+
+/* the pte of the pxe self slot, the raw PteAddress windows keeps for a root pfn. */
+static inline ULONG64 mi_pxe_base(void)
+{
+  ULONG64 self = (MmPteBase >> 39) & 0x1FFull;
+  return MmPteBase | (self << 30) | (self << 21) | (self << 12) | (self << 3);
 }
 
 void MiMapPfnDatabase(ULONG64 db_phys, ULONG64 ram_base, ULONG64 db_bytes)
 {
-    ULONG64 start_va = MI_PFN_DATABASE_BASE + (ram_base >> PAGE_SHIFT) * sizeof(MMPFN);
-    ULONG64 off = 0;
-    while (off < db_bytes) {
-        if (((start_va + off) & 0x1FFFFFull) == 0 && ((db_phys + off) & 0x1FFFFFull) == 0 &&
-            db_bytes - off >= 0x200000ull) {
-            ULONG64 *pde = MiWalk(g_kernel_root, start_va + off, TRUE, 2);
-            if (pde)
-                *pde = (db_phys + off) | MM_PTE_VALID | MM_PTE_RW | MM_PTE_ACCESSED | MM_PTE_DIRTY | MM_PTE_LARGE |
-                       MM_PTE_GLOBAL | MM_PTE_NX;
-            off += 0x200000ull;
-        } else {
-            MiMapPage(g_kernel_root, start_va + off, db_phys + off, MM_KERNEL_RW);
-            off += PAGE_SIZE;
+  ULONG64 index = (ram_base >> PAGE_SHIFT) * sizeof(MMPFN);
+
+  mi_map_pfn_range(MI_PFN_DATABASE_BASE + index, db_phys, db_bytes, TRUE);
+  mi_map_pfn_range(MI_PFN_DATABASE_BASE_26300 + index, db_phys, db_bytes,
+                   FALSE);
+  mi_mark_pt_pfn(g_kernel_root_phys, mi_pxe_base(), g_kernel_root_phys);
+}
+
+static void mi_mark_page(ULONG64 pa, ULONG64 entry_va, ULONG64 table_pa)
+{
+  PMMPFN e = MiGetPfn(pa);
+  if (!e || (e->Flags & (MM_PFN_FREE | MM_PFN_CACHED)))
+    return;
+  e->PteAddress = entry_va;
+  e->PteFrame = table_pa >> PAGE_SHIFT;
+  if (!e->ShareCount)
+    e->ShareCount = 1;
+  if (!e->RefCount)
+    e->RefCount = 1;
+  MiSetPfnLocation(e, MM_PFN_LOC_ACTIVE);
+}
+
+static void mi_mark_table(ULONG64 *table, ULONG64 table_pa, ULONG level,
+                          ULONG64 va_base)
+{
+  for (ULONG i = level ? 0 : 256; i < 512; i++) {
+    ULONG64 e = table[i];
+    if (!(e & MM_PTE_VALID))
+      continue;
+    ULONG64 va = va_base | ((ULONG64)i << (39 - 9 * level));
+    ULONG64 entry_va = mi_level_entry_va(va, level);
+    ULONG64 pa = e & MM_PTE_ADDR_MASK;
+    BOOLEAN large = level < 3 && (e & MM_PTE_LARGE);
+    BOOLEAN physmap = (va & ~0x7FFFFFFFFFull) == MIME_KVA_PHYSMAP;
+    BOOLEAN legacy_pfn = (va & ~0x7FFFFFFFFFull) == MI_PFN_DATABASE_BASE;
+    if (level == 3 || large) {
+      if (physmap || legacy_pfn)
+        continue;
+      if (!large) {
+        mi_mark_page(pa, entry_va, table_pa);
+        continue;
+      }
+      ULONG64 size = level == 1 ? 0x40000000ull : 0x200000ull;
+      for (ULONG64 off = 0; off < size; off += PAGE_SIZE)
+        mi_mark_page(pa + off, mi_pte_va(va + off), table_pa);
+      continue;
+    }
+    mi_mark_pt_pfn(pa, entry_va, table_pa);
+    if (level == 0 && pa == g_kernel_root_phys)
+      continue;
+    mi_mark_table((ULONG64 *)HalPhysmap(pa), pa, level + 1, va);
+  }
+}
+
+void MiMarkKernelTables(void)
+{
+  mi_mark_table(g_kernel_root, g_kernel_root_phys, 0, 0xFFFF000000000000ull);
+}
+
+/* an absent page table of the self map, made for a kernel read of a pte. */
+static ULONG64 *self_map_table(ULONG64 *table, ULONG64 table_pa, ULONG index,
+                               ULONG level, ULONG_PTR target_va, BOOLEAN user)
+{
+  ULONG64 *entry = &table[index];
+  if (*entry & MM_PTE_VALID) {
+    return MI_PTE_IS_TABLE(*entry, level)
+             ? (ULONG64 *)HalPhysmap(*entry & MM_PTE_ADDR_MASK)
+             : nullptr;
+  }
+  if (!user && level == 0)
+    return nullptr;
+  ULONG64 pa = MmAllocatePage();
+  if (!pa)
+    return nullptr;
+  mi_mark_pt_pfn(pa, mi_level_entry_va(target_va, level), table_pa);
+  *entry = pa | MM_PTE_VALID | MM_PTE_RW | MM_PTE_ACCESSED |
+           (user ? MM_PTE_USER : 0);
+  return (ULONG64 *)HalPhysmap(pa);
+}
+
+static ULONG_PTR canonical_va_from_indices(ULONG i0, ULONG i1, ULONG i2)
+{
+  ULONG64 raw = ((ULONG64)i0 << 39) | ((ULONG64)i1 << 30) |
+                ((ULONG64)i2 << 21);
+  return (ULONG_PTR)((LONG64)(raw << 16) >> 16);
+}
+
+BOOLEAN FASTCALL ExTryToAcquireFastMutex(PFAST_MUTEX mutex);
+
+BOOLEAN MiSelfMapFault(ULONG_PTR va)
+{
+  if (va < MmPteBase || va - MmPteBase >= 0x8000000000ull)
+    return FALSE;
+
+  ULONG self = g_self_map_index;
+  ULONG p1 = (ULONG)((va >> 30) & 0x1FFu);
+  ULONG p2 = (ULONG)((va >> 21) & 0x1FFu);
+  ULONG p3 = (ULONG)((va >> 12) & 0x1FFu);
+  ULONG idx[3] = {};
+  ULONG depth = 0;
+
+  if (p1 != self) {
+    idx[0] = p1;
+    idx[1] = p2;
+    idx[2] = p3;
+    depth = 3;
+  }
+  else if (p2 != self) {
+    idx[0] = p2;
+    idx[1] = p3;
+    depth = 2;
+  }
+  else if (p3 != self) {
+    idx[0] = p3;
+    depth = 1;
+  }
+  else {
+    return FALSE;
+  }
+
+  BOOLEAN user = idx[0] < 256u;
+  ULONG_PTR target_va = canonical_va_from_indices(idx[0], idx[1], idx[2]);
+  PKTHREAD thread = KiCurrentThread();
+  PEPROCESS process = thread ? (PEPROCESS)thread->ApcStateProcess : nullptr;
+  PMMADDRESS_SPACE as = nullptr;
+  ULONG lock_mode = 0;
+  BOOLEAN creation_locked = FALSE;
+
+  if (user) {
+    if (!process)
+      return FALSE;
+    as = &process->AddressSpace;
+    if (as->Lock.Owner != thread) {
+      if (KiCurrentIrql() < DISPATCH_LEVEL) {
+        MiLockAddressSpace(as);
+        lock_mode = 1;
+      }
+      else {
+        if (as->CreationLock) {
+          ULONG_PTR expected = 0;
+          if (!__atomic_compare_exchange_n(&as->CreationLock->Value, &expected,
+                                           1, FALSE, __ATOMIC_ACQUIRE,
+                                           __ATOMIC_RELAXED)) {
+            return FALSE;
+          }
+          creation_locked = TRUE;
         }
+        if (!ExTryToAcquireFastMutex(&as->Lock)) {
+          if (creation_locked)
+            ExfReleasePushLockExclusive(as->CreationLock);
+          return FALSE;
+        }
+        MiEnterFaultGateWriter(as);
+        lock_mode = 2;
+      }
     }
-    /* record PteAddress/PteFrame for the kernel PML4 itself and boot-allocated page tables. */
-    PMMPFN root_pfn = MiGetPfn(g_kernel_root_phys);
-    if (root_pfn) {
-        root_pfn->Flags |= MM_PFN_PAGE_TABLE;
-        root_pfn->PteAddress = mi_level_entry_va(MI_PTE_BASE, 0);
-        root_pfn->PteFrame = g_kernel_root_phys >> PAGE_SHIFT;
-    }
+  }
+
+  ULONG64 *table = user ? as->Root : g_kernel_root;
+  BOOLEAN ok = table != nullptr;
+  for (ULONG level = 0; ok && level < depth; level++) {
+    table = self_map_table(table, HalPhysicalOf(table), idx[level], level,
+                           target_va, user);
+    if (!table)
+      ok = FALSE;
+  }
+
+  if (ok)
+    KiWriteCr3(KiReadCr3());
+
+  if (lock_mode == 1) {
+    MiUnlockAddressSpace(as);
+  }
+  else if (lock_mode == 2) {
+    MiLeaveFaultGateWriter(as);
+    ExReleaseFastMutex(&as->Lock);
+    if (creation_locked)
+      ExfReleasePushLockExclusive(as->CreationLock);
+  }
+
+  return ok;
 }
 
 void MiInitializeProcessRoot(ULONG64 *root)
 {
-    memcpy(root + MI_USER_ROOT_ENTRIES, g_kernel_root + MI_USER_ROOT_ENTRIES, MI_USER_ROOT_ENTRIES * sizeof(ULONG64));
-    ULONG64 root_pa = HalPhysicalOf(root);
-    root[MI_SELF_MAP_INDEX] = root_pa | MM_PTE_VALID | MM_PTE_RW | MM_PTE_ACCESSED | MM_PTE_DIRTY | MM_PTE_NX;
-    PMMPFN pfn = MiGetPfn(root_pa);
-    if (pfn) {
-        pfn->Flags |= MM_PFN_PAGE_TABLE;
-        pfn->PteAddress = mi_level_entry_va(MI_PTE_BASE, 0);
-        pfn->PteFrame = root_pa >> PAGE_SHIFT;
-    }
+  memcpy(root + MI_USER_ROOT_ENTRIES, g_kernel_root + MI_USER_ROOT_ENTRIES,
+         MI_USER_ROOT_ENTRIES * sizeof(ULONG64));
+  ULONG64 root_pa = HalPhysicalOf(root);
+  root[g_self_map_index] = root_pa | MM_PTE_VALID | MM_PTE_RW |
+                           MM_PTE_ACCESSED | MM_PTE_DIRTY | MM_PTE_NX;
+  mi_mark_pt_pfn(root_pa, mi_pxe_base(), root_pa);
 }
 
 ULONG64 MiDirectoryTableBase(PMMADDRESS_SPACE as)
@@ -111,12 +325,7 @@ ULONG64 *MiWalk(ULONG64 *root, ULONG_PTR va, BOOLEAN create, int level)
             ULONG64 pa = MmAllocatePage();
             if (!pa)
                 return nullptr;
-            PMMPFN pfn = MiGetPfn(pa);
-            if (pfn) {
-                pfn->Flags |= MM_PFN_PAGE_TABLE;
-                pfn->PteAddress = mi_level_entry_va(va, l);
-                pfn->PteFrame = table_pa >> PAGE_SHIFT;
-            }
+            mi_mark_pt_pfn(pa, mi_level_entry_va(va, l), table_pa);
             *entry = pa | MM_PTE_VALID | MM_PTE_RW | MM_PTE_ACCESSED | (user ? MM_PTE_USER : 0);
         } else if (!MI_PTE_IS_TABLE(*entry, l)) {
             return nullptr; /* large page, cannot descend */
@@ -138,71 +347,159 @@ static void flush_local_all(BOOLEAN global)
     }
 }
 
-/*
- * the other processors must flush before they next use translations. those
- * in user mode on this address space are interrupted into the kernel, where
- * they wait for the lock this processor holds and flush before going back.
- */
-static void shootdown(BOOLEAN kernel, BOOLEAN flush_global)
+static void flush_local_range(ULONG_PTR va, SIZE_T pages, BOOLEAN flush_global)
 {
-    PKPRCB self = KeGetCurrentPrcb();
-    /* the boot processor has no thread until the scheduler starts, and no other processor runs yet. */
-    PKTHREAD thread = KiCurrentThread();
-    PKPROCESS process = thread ? thread->ApcStateProcess : nullptr;
-    UCHAR bits = flush_global ? (KPCR_FLUSH_GLOBAL | KPCR_FLUSH_USER) : KPCR_FLUSH_USER;
-    ULONG64 targets = 0, wait_mask = 0;
-    for (ULONG i = 0; i < KeNumberProcessors; i++) {
-        PKPRCB p = KiProcessorBlock[i];
-        if (!p || p == self)
-            continue;
-        PKPCR pcr = CONTAINING_RECORD(p, KPCR, Prcb);
-        PKTHREAD t = __atomic_load_n(&p->CurrentThread, __ATOMIC_ACQUIRE);
-        if (!kernel && t && t->ApcStateProcess && t->ApcStateProcess != process &&
-            t->ApcStateProcess->DirectoryTableBase)
-            continue;
-        __atomic_fetch_or(&pcr->FlushPending, bits, __ATOMIC_SEQ_CST);
-        if (!__atomic_load_n(&pcr->UserMode, __ATOMIC_SEQ_CST))
-            continue;
-        if (kernel) {
-            if (t && t->ForeignUnlocked) {
-                targets |= 1ull << i;
-                wait_mask |= 1ull << i;
-            }
-        } else if (t && t->ApcStateProcess == process) {
-            targets |= 1ull << i;
-            wait_mask |= 1ull << i;
-        }
+  if (pages > 8) {
+    flush_local_all(flush_global);
+  }
+  else {
+    for (SIZE_T i = 0; i < pages; i++)
+      __asm__ volatile("invlpg (%0)" ::"r"(va + (i << PAGE_SHIFT)) : "memory");
+  }
+}
+
+BOOLEAN MiPteNeedsShootdown(ULONG64 old, ULONG64 nv)
+{
+  if (!(old & MM_PTE_VALID))
+    return FALSE;
+  if (!(nv & MM_PTE_VALID))
+    return TRUE;
+  if ((old & MM_PTE_ADDR_MASK) != (nv & MM_PTE_ADDR_MASK))
+    return TRUE;
+  if ((old ^ nv) & (MM_PTE_PWT | MM_PTE_PCD | MM_PTE_LARGE | MM_PTE_GLOBAL))
+    return TRUE;
+  if ((old & ~nv) & (MM_PTE_USER | MM_PTE_RW | MM_PTE_ACCESSED | MM_PTE_DIRTY))
+    return TRUE;
+  if (!(old & MM_PTE_NX) && (nv & MM_PTE_NX))
+    return TRUE;
+  return FALSE;
+}
+
+static void shootdown_target(BOOLEAN kernel, BOOLEAN flush_global,
+                             ULONG64 target_cr3, ULONG_PTR va, SIZE_T pages)
+{
+  PKPRCB self = KeGetCurrentPrcb();
+  PKTHREAD thread = KiCurrentThread();
+  PKPROCESS process = thread ? thread->ApcStateProcess : nullptr;
+  ULONG64 cr3 = target_cr3 ? target_cr3
+                           : (process ? process->DirectoryTableBase : 0);
+  UCHAR bits = flush_global ? (KPCR_FLUSH_GLOBAL | KPCR_FLUSH_USER)
+                            : KPCR_FLUSH_USER;
+  BOOLEAN ranged = !flush_global && pages > 0 && pages <= 4;
+  ULONG64 targets = 0;
+  ULONG64 wait_mask = 0;
+
+  for (ULONG i = 0; i < KeNumberProcessors; i++) {
+    PKPRCB p = KiProcessorBlock[i];
+    if (!p || p == self)
+      continue;
+    PKPCR pcr = CONTAINING_RECORD(p, KPCR, Prcb);
+    ULONG64 active_cr3 = __atomic_load_n(&p->ActiveCr3, __ATOMIC_ACQUIRE);
+    if (!kernel && active_cr3 && active_cr3 != cr3)
+      continue;
+    UCHAR prev = __atomic_load_n(&pcr->FlushPending, __ATOMIC_ACQUIRE);
+    if (ranged && !prev) {
+      pcr->FlushVa = va;
+      __atomic_store_n(&pcr->FlushPages, (ULONG)pages, __ATOMIC_RELEASE);
     }
-    if (targets)
-        HalSendFlushIpi(targets);
-    /* a processor has answered once it left user mode or flushed and cleared the request. */
-    UCHAR bit = flush_global ? KPCR_FLUSH_GLOBAL : KPCR_FLUSH_USER;
-    while (wait_mask) {
-        ULONG i = (ULONG)__builtin_ctzll(wait_mask);
-        PKPCR pcr = CONTAINING_RECORD(KiProcessorBlock[i], KPCR, Prcb);
-        if (!__atomic_load_n(&pcr->UserMode, __ATOMIC_SEQ_CST) ||
-            !(__atomic_load_n(&pcr->FlushPending, __ATOMIC_SEQ_CST) & bit))
-            wait_mask &= wait_mask - 1;
-        else
-            KiPause();
+    else if (prev == 0 || __atomic_load_n(&pcr->FlushPages, __ATOMIC_RELAXED)) {
+      __atomic_store_n(&pcr->FlushPages, 0, __ATOMIC_RELEASE);
     }
+    UCHAR old = __atomic_fetch_or(&pcr->FlushPending, bits, __ATOMIC_SEQ_CST);
+    if (old && ranged && !prev) {
+      __atomic_store_n(&pcr->FlushPages, 0, __ATOMIC_RELEASE);
+      __atomic_fetch_or(&pcr->FlushPending, bits, __ATOMIC_SEQ_CST);
+    }
+    if (!__atomic_load_n(&pcr->UserMode, __ATOMIC_SEQ_CST))
+      continue;
+    PKTHREAD t = __atomic_load_n(&p->CurrentThread, __ATOMIC_ACQUIRE);
+    if (kernel) {
+      if (flush_global || (t && t->ForeignUnlocked)) {
+        targets |= 1ull << i;
+        wait_mask |= 1ull << i;
+      }
+    }
+    else if (t && t->ApcStateProcess &&
+             t->ApcStateProcess->DirectoryTableBase == cr3) {
+      targets |= 1ull << i;
+      wait_mask |= 1ull << i;
+    }
+  }
+
+  if (targets)
+    HalSendFlushIpi(targets);
+
+  UCHAR bit = flush_global ? KPCR_FLUSH_GLOBAL : KPCR_FLUSH_USER;
+  while (wait_mask) {
+    ULONG i = (ULONG)__builtin_ctzll(wait_mask);
+    PKPCR pcr = CONTAINING_RECORD(KiProcessorBlock[i], KPCR, Prcb);
+    if (!__atomic_load_n(&pcr->UserMode, __ATOMIC_SEQ_CST) ||
+        !(__atomic_load_n(&pcr->FlushPending, __ATOMIC_SEQ_CST) & bit)) {
+      wait_mask &= wait_mask - 1;
+    }
+    else {
+      KiPause();
+    }
+  }
+}
+
+static void shootdown(BOOLEAN kernel, BOOLEAN flush_global, ULONG_PTR va,
+                      SIZE_T pages)
+{
+  shootdown_target(kernel, flush_global, 0, va, pages);
 }
 
 static void flush_page(ULONG_PTR va, BOOLEAN kernel, BOOLEAN flush_global)
 {
-    __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
-    shootdown(kernel, flush_global);
+  __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+  shootdown(kernel, flush_global, va, 1);
 }
 
-static void flush_range(ULONG_PTR va, SIZE_T pages, BOOLEAN kernel, BOOLEAN flush_global)
+static void flush_range(ULONG_PTR va, SIZE_T pages, BOOLEAN kernel,
+                        BOOLEAN flush_global)
 {
-    if (pages > 32) {
-        flush_local_all(flush_global);
-    } else {
-        for (SIZE_T i = 0; i < pages; i++)
-            __asm__ volatile("invlpg (%0)" ::"r"(va + (i << PAGE_SHIFT)) : "memory");
-    }
-    shootdown(kernel, flush_global);
+  flush_local_range(va, pages, flush_global);
+  shootdown(kernel, flush_global, va, pages);
+}
+
+void MiInvalidateLocalPage(ULONG_PTR va)
+{
+  __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+}
+
+void MiFlushTlbAddressSpace(PMMADDRESS_SPACE as)
+{
+  if (!as)
+    return;
+  if (KiReadCr3() == as->RootPhys)
+    flush_local_all(FALSE);
+  shootdown_target(FALSE, FALSE, as->RootPhys, 0, 0);
+}
+
+void MiFlushTlbAddressSpaceRange(PMMADDRESS_SPACE as, ULONG_PTR va,
+                                 SIZE_T pages)
+{
+  if (!as || !pages)
+    return;
+  if (KiReadCr3() == as->RootPhys)
+    flush_local_range(va, pages, FALSE);
+  shootdown_target(FALSE, FALSE, as->RootPhys, va, pages);
+}
+
+void MiFlushTlbLocalAddressSpaceRange(PMMADDRESS_SPACE as, ULONG_PTR va,
+                                      SIZE_T pages)
+{
+  if (!as || !pages)
+    return;
+  if (KiReadCr3() == as->RootPhys)
+    flush_local_range(va, pages, FALSE);
+}
+
+void MiFlushTlbKernelRange(ULONG_PTR va, SIZE_T pages, BOOLEAN global)
+{
+  if (!pages)
+    return;
+  flush_range(va, pages, TRUE, global);
 }
 
 void MiFlushTlbPage(ULONG_PTR va, USHORT asid, BOOLEAN global)
@@ -214,28 +511,34 @@ void MiFlushTlbPage(ULONG_PTR va, USHORT asid, BOOLEAN global)
 void MiFlushTlbRange(ULONG_PTR va, SIZE_T pages, USHORT asid)
 {
     BOOLEAN kernel = va >= 0xFFFF800000000000ull;
-    flush_range(va, pages, kernel, FALSE);
+    flush_range(va, pages, kernel, kernel);
 }
 
 void MiFlushTlbAsid(USHORT asid)
 {
     flush_local_all(FALSE);
-    shootdown(FALSE, FALSE);
+    shootdown(FALSE, FALSE, 0, 0);
 }
 
 void MiFlushTlbAll(void)
 {
     flush_local_all(TRUE);
-    shootdown(TRUE, TRUE);
+    shootdown(TRUE, TRUE, 0, 0);
 }
 
 /* interrupts off. */
 void KiSettleTlbFlush(void)
 {
     PKPCR pcr = KeGetPcr();
+    ULONG64 va = pcr->FlushVa;
+    ULONG pages = __atomic_exchange_n(&pcr->FlushPages, 0, __ATOMIC_ACQUIRE);
     UCHAR pending = __atomic_exchange_n(&pcr->FlushPending, 0, __ATOMIC_SEQ_CST);
-    if (pending)
-        flush_local_all((pending & KPCR_FLUSH_GLOBAL) != 0);
+    if (pending) {
+        if (!(pending & KPCR_FLUSH_GLOBAL) && pages > 0 && pages <= 4)
+            flush_local_range((ULONG_PTR)va, pages, FALSE);
+        else
+            flush_local_all((pending & KPCR_FLUSH_GLOBAL) != 0);
+    }
 }
 
 ULONG64 MiReadPte(ULONG64 *root, ULONG_PTR va)
@@ -244,32 +547,167 @@ ULONG64 MiReadPte(ULONG64 *root, ULONG_PTR va)
     return pte ? *pte : 0;
 }
 
-void MiWritePte(ULONG64 *root, ULONG_PTR va, ULONG64 value, USHORT asid)
+BOOLEAN MiTranslateLargePte(ULONG64 *root, ULONG_PTR va, ULONG64 *pa_out,
+                            ULONG64 *pte_out)
 {
-    ULONG64 *pte = MiWalk(root, va, TRUE, 3);
-    if (!pte)
-        KeBugCheckEx(0x0000001A, va, 0, 0, 0); /* MEMORY_MANAGEMENT */
-    ULONG64 old = *pte;
-    *pte = value;
-    if (old & MM_PTE_VALID)
-        flush_page(va, va >= 0xFFFF800000000000ull, (old & MM_PTE_GLOBAL) != 0);
+  if (!root)
+    return FALSE;
+  ULONG64 *table = root;
+  for (int level = 0; level < 4; level++) {
+    int shift = 39 - 9 * level;
+    ULONG64 e = table[(va >> shift) & 0x1FFu];
+    if (!(e & MM_PTE_VALID))
+      return FALSE;
+    if (level == 3 || !MI_PTE_IS_TABLE(e, level)) {
+      ULONG64 mask = (1ull << shift) - 1ull;
+      if (pa_out)
+        *pa_out = ((e & MM_PTE_ADDR_MASK) & ~mask) | (va & mask);
+      if (pte_out)
+        *pte_out = e;
+      return TRUE;
+    }
+    table = (ULONG64 *)HalPhysmap(e & MM_PTE_ADDR_MASK);
+  }
+  return FALSE;
 }
 
+void MiWritePte(ULONG64 *root, ULONG_PTR va, ULONG64 value, USHORT asid)
+{
+  ULONG64 *pte = MiWalk(root, va, TRUE, 3);
+  if (!pte)
+    KeBugCheckEx(0x0000001A, va, 0, 0, 0);
+  ULONG64 old = *pte;
+  if (old == value)
+    return;
+  *pte = value;
+  if ((old & MM_PTE_VALID) &&
+      (!(value & MM_PTE_VALID) ||
+       (value & MM_PTE_ADDR_MASK) != (old & MM_PTE_ADDR_MASK))) {
+    MiForgetLeafPfn(old, va);
+  }
+  if (old & MM_PTE_VALID) {
+    BOOLEAN kernel = va >= 0xFFFF800000000000ull;
+    ULONG64 root_pa = kernel ? 0 : HalPhysicalOf(root);
+    if (kernel || KiReadCr3() == root_pa)
+      __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+    if (kernel || MiPteNeedsShootdown(old, value))
+      shootdown_target(kernel, (old & MM_PTE_GLOBAL) != 0, root_pa, va, 1);
+  }
+}
+
+void MiRecordLeafPfn(ULONG64 pa, ULONG_PTR va, ULONG64 *pte)
+{
+  ULONG64 frame_pa = pa & MM_PTE_ADDR_MASK;
+  PMMPFN pfn = MiGetPfn(frame_pa);
+  if (!pfn ||
+      (pfn->Flags & (MM_PFN_FREE | MM_PFN_CACHED | MM_PFN_PAGE_TABLE))) {
+    return;
+  }
+  /* a page keeps the first valid pte that names it, read via PteFrame. */
+  if (pfn->PteAddress >= MmPteBase &&
+      pfn->PteAddress - MmPteBase < 0x8000000000ull &&
+      pfn->PteAddress != mi_pte_va(MIME_KVA_PHYSMAP + frame_pa) &&
+      pfn->PteFrame && MiGetPfn(pfn->PteFrame << PAGE_SHIFT)) {
+    ULONG64 pt_pa = (pfn->PteFrame << PAGE_SHIFT) | (pfn->PteAddress & 0xFF8ull);
+    ULONG64 cur = *(const ULONG64 *)HalPhysmap(pt_pa);
+    if ((cur & MM_PTE_VALID) && (cur & MM_PTE_ADDR_MASK) == frame_pa)
+      return;
+  }
+  pfn->PteAddress = mi_pte_va(va);
+  pfn->PteFrame = HalPhysicalOf(pte) >> PAGE_SHIFT;
+  if (!pfn->ShareCount)
+    pfn->ShareCount = 1;
+  if (!pfn->RefCount)
+    pfn->RefCount = 1;
+  MiSetPfnLocation(pfn, MM_PFN_LOC_ACTIVE);
+}
+
+/* the frame of the table that holds the direct map entry of each gigabyte, found on first use. */
+static ULONG64 g_direct_table[512];
+
+static ULONG64 direct_table_frame(ULONG64 pa)
+{
+  ULONG64 gb = pa >> 30;
+  if (gb >= RTL_NUMBER_OF(g_direct_table))
+    return 0;
+  ULONG slot = (ULONG)gb;
+  ULONG64 frame = __atomic_load_n(&g_direct_table[slot], __ATOMIC_RELAXED);
+  if (frame || !g_kernel_root)
+    return frame;
+  ULONG_PTR va = MIME_KVA_PHYSMAP + pa;
+  ULONG64 *entry = MiWalk(g_kernel_root, va, FALSE, 2);
+  if (!entry)
+    entry = MiWalk(g_kernel_root, va, FALSE, 1);
+  if (!entry)
+    return 0;
+  frame = HalPhysicalOf(entry) >> PAGE_SHIFT;
+  __atomic_store_n(&g_direct_table[slot], frame, __ATOMIC_RELAXED);
+  return frame;
+}
+
+/*
+ * a page that leaves the allocator or goes back to it is mapped by the direct map alone, where pool and contiguous
+ * memory are used. its entry names that address, as the entry of a pool page names its pool address on windows, so
+ * MmGetVirtualForPhysical never answers with the address of an owner the page had before.
+ */
+void MiResetPfnMapping(PMMPFN pfn, ULONG64 pa)
+{
+  pfn->PteAddress = mi_pte_va(MIME_KVA_PHYSMAP + pa);
+  pfn->PteFrame = direct_table_frame(pa);
+}
+
+/* the page a pte let go is back to its direct map address, unless another pte named it since. */
+void MiForgetLeafPfn(ULONG64 old, ULONG_PTR va)
+{
+  if (!(old & MM_PTE_VALID))
+    return;
+  ULONG64 pa = old & MM_PTE_ADDR_MASK;
+  PMMPFN pfn = MiGetPfn(pa);
+  if (pfn &&
+      !(pfn->Flags & (MM_PFN_FREE | MM_PFN_CACHED | MM_PFN_PAGE_TABLE)) &&
+      pfn->PteAddress == mi_pte_va(va)) {
+    MiResetPfnMapping(pfn, pa);
+  }
+}
+
+static BOOLEAN map_page(ULONG64 *root, ULONG_PTR va, ULONG64 pa,
+                        ULONG64 attrs, BOOLEAN owner)
+{
+  ULONG64 *pte = MiWalk(root, va, TRUE, 3);
+  if (!pte)
+    return FALSE;
+  ULONG64 old = *pte;
+  ULONG64 nv = (pa & MM_PTE_ADDR_MASK) | attrs | MM_PTE_VALID;
+  if (old != nv)
+    *pte = nv;
+  if ((old & MM_PTE_ADDR_MASK) != (pa & MM_PTE_ADDR_MASK))
+    MiForgetLeafPfn(old, va);
+  if (owner)
+    MiRecordLeafPfn(pa, va, pte);
+  if (old != nv && (old & MM_PTE_VALID)) {
+    BOOLEAN kernel = va >= 0xFFFF800000000000ull;
+    ULONG64 root_pa = kernel ? 0 : HalPhysicalOf(root);
+    if (kernel || KiReadCr3() == root_pa)
+      __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+    if (kernel || MiPteNeedsShootdown(old, nv))
+      shootdown_target(kernel, (old & MM_PTE_GLOBAL) != 0, root_pa, va, 1);
+  }
+  return TRUE;
+}
+
+/* a page of a section keeps the entry of its owner: the views of it are many. */
 BOOLEAN MiMapPage(ULONG64 *root, ULONG_PTR va, ULONG64 pa, ULONG64 attrs)
 {
-    ULONG64 *pte = MiWalk(root, va, TRUE, 3);
-    if (!pte)
-        return FALSE;
-    ULONG64 old = *pte;
-    *pte = (pa & MM_PTE_ADDR_MASK) | attrs | MM_PTE_VALID;
-    PMMPFN pfn = MiGetPfn(pa & MM_PTE_ADDR_MASK);
-    if (pfn) {
-        pfn->PteAddress = mi_pte_va(va);
-        pfn->PteFrame = HalPhysicalOf(pte) >> PAGE_SHIFT;
-    }
-    if (old & MM_PTE_VALID)
-        flush_page(va, va >= 0xFFFF800000000000ull, (old & MM_PTE_GLOBAL) != 0);
-    return TRUE;
+    return map_page(root, va, pa, attrs, !(attrs & MM_PTE_SW_SHARED));
+}
+
+/*
+ * another view of a page something else owns, as the system address of an mdl: its pfn entry keeps naming the
+ * first address, as on windows.
+ */
+BOOLEAN MiMapPageView(ULONG64 *root, ULONG_PTR va, ULONG64 pa, ULONG64 attrs)
+{
+    return map_page(root, va, pa, attrs, FALSE);
 }
 
 ULONG64 MiUnmapPage(ULONG64 *root, ULONG_PTR va, USHORT asid)
@@ -279,29 +717,50 @@ ULONG64 MiUnmapPage(ULONG64 *root, ULONG_PTR va, USHORT asid)
         return 0;
     ULONG64 old = *pte;
     *pte = 0;
+    MiForgetLeafPfn(old, va);
     if (old & MM_PTE_VALID)
         flush_page(va, va >= 0xFFFF800000000000ull, (old & MM_PTE_GLOBAL) != 0);
     return old;
 }
 
-/* invalidates once for the whole run. */
-void MiRewritePtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, const ULONG64 *values, USHORT asid)
+void MiRewritePtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count,
+                   const ULONG64 *values, USHORT asid)
 {
-    SIZE_T first = count, last = 0;
-    BOOLEAN has_global = FALSE;
-    for (SIZE_T i = 0; i < count; i++) {
-        ULONG64 e = pte[i];
-        if (e & MM_PTE_VALID) {
-            if (first == count)
-                first = i;
-            last = i;
-            if (e & MM_PTE_GLOBAL)
-                has_global = TRUE;
-        }
-        pte[i] = values[i];
+  BOOLEAN kernel = va >= 0xFFFF800000000000ull;
+  BOOLEAN need_sd = FALSE;
+  SIZE_T first_loc = count;
+  SIZE_T last_loc = 0;
+  BOOLEAN has_global = FALSE;
+
+  for (SIZE_T i = 0; i < count; i++) {
+    ULONG64 e = pte[i];
+    ULONG64 nv = values[i];
+    if (e == nv)
+      continue;
+    if (e & MM_PTE_VALID) {
+      if (first_loc == count)
+        first_loc = i;
+      last_loc = i;
+      if (e & MM_PTE_GLOBAL)
+        has_global = TRUE;
+      if (kernel || MiPteNeedsShootdown(e, nv))
+        need_sd = TRUE;
+      if (!(nv & MM_PTE_VALID) ||
+          (nv & MM_PTE_ADDR_MASK) != (e & MM_PTE_ADDR_MASK)) {
+        MiForgetLeafPfn(e, va + (i << PAGE_SHIFT));
+      }
     }
-    if (first != count)
-        flush_range(va + (first << PAGE_SHIFT), last - first + 1, va >= 0xFFFF800000000000ull, has_global);
+    pte[i] = nv;
+  }
+
+  if (need_sd) {
+    flush_range(va + (first_loc << PAGE_SHIFT), last_loc - first_loc + 1,
+                kernel, has_global);
+  }
+  else if (first_loc != count) {
+    flush_local_range(va + (first_loc << PAGE_SHIFT), last_loc - first_loc + 1,
+                      has_global);
+  }
 }
 
 /* old gets the previous entries once the translations are gone. */
@@ -319,6 +778,7 @@ void MiClearPtes(ULONG64 *pte, ULONG_PTR va, SIZE_T count, USHORT asid, ULONG64 
             last = i;
             if (e & MM_PTE_GLOBAL)
                 has_global = TRUE;
+            MiForgetLeafPfn(e, va + (i << PAGE_SHIFT));
         }
         pte[i] = 0;
     }
@@ -358,7 +818,7 @@ ULONG MiPteToProtect(ULONG64 pte)
         return 0;
     }
     BOOLEAN ro = !(pte & (MM_PTE_RW | MM_PTE_SW_WATCH | MM_PTE_SW_CODE));
-    BOOLEAN exec = !(pte & MM_PTE_NX);
+    BOOLEAN exec = !(pte & MM_PTE_NX) || (pte & MM_PTE_SW_SHADOW) != 0;
     ULONG protect;
     if (pte & MM_PTE_SW_COW)
         protect = exec ? PAGE_EXECUTE_WRITECOPY : PAGE_WRITECOPY;
@@ -382,22 +842,27 @@ void MiUpgradePte(ULONG64 *root, ULONG_PTR va, ULONG64 value, USHORT asid)
     __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
 }
 
+BOOLEAN MmIsAddressMappedNoFault(PVOID va)
+{
+  ULONG_PTR v = (ULONG_PTR)va;
+  if ((ULONG_PTR)((LONG_PTR)(v << 16) >> 16) != v)
+    return FALSE;
+  ULONG64 ram_start = MIME_KVA_PHYSMAP + HalBootInfo->ram_base;
+  if (v >= ram_start && v - ram_start < HalBootInfo->ram_size)
+    return TRUE;
+  ULONG64 *table = (ULONG64 *)HalPhysmap(KiReadCr3() & MM_PTE_ADDR_MASK);
+  for (int level = 0; level < 4; level++) {
+    ULONG64 e = table[table_index(v, level)];
+    if (!(e & MM_PTE_VALID))
+      return FALSE;
+    if (!MI_PTE_IS_TABLE(e, level))
+      return TRUE;
+    table = (ULONG64 *)HalPhysmap(e & MM_PTE_ADDR_MASK);
+  }
+  return FALSE;
+}
+
 BOOLEAN NTAPI MmIsAddressValid(PVOID va)
 {
-    ULONG_PTR v = (ULONG_PTR)va;
-    if ((ULONG_PTR)((LONG_PTR)(v << 16) >> 16) != v)
-        return FALSE;
-    if (v >= MIME_KVA_PHYSMAP && v < MIME_KVA_PHYSMAP + HalBootInfo->ram_base + HalBootInfo->ram_size)
-        return TRUE;
-    ULONG64 *table = (ULONG64 *)HalPhysmap(KiReadCr3() & MM_PTE_ADDR_MASK);
-    for (int level = 0; level < 4; level++) {
-        ULONG64 e = table[table_index(v, level)];
-        if (!(e & MM_PTE_VALID))
-            break;
-        if (!MI_PTE_IS_TABLE(e, level))
-            return TRUE;
-        table = (ULONG64 *)HalPhysmap(e & MM_PTE_ADDR_MASK);
-    }
-    /* an image the list of modules names is resident for whoever asks, see mm/sysimage.c. */
-    return v >= MIME_KVA_SYSTEM && MiSystemImageFault(v);
+  return MmIsAddressMappedNoFault(va);
 }

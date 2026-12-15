@@ -45,6 +45,25 @@ ULONG64 *MiWalk(ULONG64 *root, ULONG_PTR va, BOOLEAN create, int level)
     return &table[table_index(va, level)];
 }
 
+void MiRecordLeafPfn(ULONG64 pa, ULONG_PTR va, ULONG64 *pte)
+{
+  (void)pa;
+  (void)va;
+  (void)pte;
+}
+
+void MiResetPfnMapping(PMMPFN pfn, ULONG64 pa)
+{
+  (void)pfn;
+  (void)pa;
+}
+
+void MiForgetLeafPfn(ULONG64 old, ULONG_PTR va)
+{
+  (void)old;
+  (void)va;
+}
+
 void MiFlushTlbPage(ULONG_PTR va, USHORT asid, BOOLEAN global)
 {
     ULONG64 arg = ((va >> 12) & 0xFFFFFFFFFFFull) | ((ULONG64)asid << 48);
@@ -133,6 +152,11 @@ BOOLEAN MiMapPage(ULONG64 *root, ULONG_PTR va, ULONG64 pa, ULONG64 attrs)
     KiDataSyncBarrier();
     KiInstructionBarrier();
     return TRUE;
+}
+
+BOOLEAN MiMapPageView(ULONG64 *root, ULONG_PTR va, ULONG64 pa, ULONG64 attrs)
+{
+    return MiMapPage(root, va, pa, attrs);
 }
 
 ULONG64 MiUnmapPage(ULONG64 *root, ULONG_PTR va, USHORT asid)
@@ -254,6 +278,47 @@ void MiUpgradePte(ULONG64 *root, ULONG_PTR va, ULONG64 value, USHORT asid)
     MiWritePte(root, va, value, asid);
 }
 
+void MiInvalidateLocalPage(ULONG_PTR va)
+{
+  (void)va;
+}
+
+void MiFlushTlbAddressSpace(PMMADDRESS_SPACE as)
+{
+  if (!as)
+    return;
+  MiFlushTlbAsid(as->Asid);
+}
+
+void MiFlushTlbAddressSpaceRange(PMMADDRESS_SPACE as, ULONG_PTR va,
+                                 SIZE_T pages)
+{
+  if (!as || !pages)
+    return;
+  MiFlushTlbRange(va, pages, as->Asid);
+}
+
+void MiFlushTlbLocalAddressSpaceRange(PMMADDRESS_SPACE as, ULONG_PTR va,
+                                      SIZE_T pages)
+{
+  if (!as || !pages)
+    return;
+  MiFlushTlbRange(va, pages, as->Asid);
+}
+
+void MiFlushTlbKernelRange(ULONG_PTR va, SIZE_T pages, BOOLEAN global)
+{
+  (void)global;
+  if (!pages)
+    return;
+  MiFlushTlbRange(va, pages, 0);
+}
+
+BOOLEAN MiPteNeedsShootdown(ULONG64 old, ULONG64 nv)
+{
+  return (old & MM_PTE_VALID) && old != nv;
+}
+
 BOOLEAN NTAPI MmIsAddressValid(PVOID va)
 {
     ULONG_PTR v = (ULONG_PTR)va;
@@ -265,7 +330,7 @@ BOOLEAN NTAPI MmIsAddressValid(PVOID va)
     if (pte && (*pte & MM_PTE_VALID))
         return TRUE;
     /* an image the list of modules names is resident for whoever asks, see mm/sysimage.c. */
-    return v >= MIME_KVA_SYSTEM && MiSystemImageFault(v);
+    return v >= MIME_KVA_KERNEL && MiSystemImageFault(v);
 }
 
 /* the system process ttbr0: user space is empty, the kernel lives in ttbr1. */

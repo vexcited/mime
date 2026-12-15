@@ -69,3 +69,16 @@ KiForeignReturn:
     popq    %rbx
     ret
     .seh_endproc
+
+    .globl  KiCallDriverEntry
+    .globl  KiDriverEntryReturn
+    .p2align 4
+KiCallDriverEntry:
+    subq    $0x28, %rsp
+    pushq   %r9
+    jmpq    *%r8
+
+    .p2align 4
+KiDriverEntryReturn:
+    addq    $0x28, %rsp
+    ret

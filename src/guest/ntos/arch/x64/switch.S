@@ -189,11 +189,21 @@ KiLongJump:
  */
     .globl  KiCallService
     .p2align 4
+    .seh_proc KiCallService
 KiCallService:
     pushq   %rbp
-    movq    %rsp, %rbp
+    .seh_pushreg %rbp
     pushq   %rsi
+    .seh_pushreg %rsi
     pushq   %rdi
+    .seh_pushreg %rdi
+    pushq   %rbx
+    .seh_pushreg %rbx
+    subq    $8, %rsp
+    .seh_stackalloc 8
+    movq    %rsp, %rbx
+    .seh_setframe %rbx, 0
+    .seh_endprologue
     movq    %rcx, %rax
     movq    %rdx, %rsi
     movl    %r8d, %ecx
@@ -213,8 +223,10 @@ KiCallService:
     movq    0x10(%rsi), %r8
     movq    0x18(%rsi), %r9
     call    *%rax
-    leaq    -0x10(%rbp), %rsp
+    leaq    8(%rbx), %rsp
+    popq    %rbx
     popq    %rdi
     popq    %rsi
     popq    %rbp
     ret
+    .seh_endproc

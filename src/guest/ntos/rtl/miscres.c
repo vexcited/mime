@@ -175,8 +175,13 @@ PVOID NTAPI RtlFindExportedRoutineByName(PVOID base, PCSTR name)
             if (address > (const UCHAR *)exports && address < (const UCHAR *)exports + size)
                 return nullptr;
 #ifdef __x86_64__
-            if (KiIsForeignCaller((ULONG_PTR)__builtin_return_address(0)) && !KiIsForeignCode((ULONG_PTR)address))
+            if (KiIsForeignCaller((ULONG_PTR)__builtin_return_address(0)) &&
+                !KiIsForeignCode((ULONG_PTR)address)) {
+                PKLDR_DATA_TABLE_ENTRY owner = MiLookupModule((ULONG_PTR)address);
+                if (owner && MiIsSystemImageRecord(owner))
+                    return address;
                 return KiForeignImport(address, name);
+            }
 #endif
             return address;
         }

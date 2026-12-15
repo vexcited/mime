@@ -153,6 +153,7 @@ typedef struct _KJUMP_BUFFER {
 /* x86 code xta64 decoded, mapped read only until written. a pbha bit, which the hardware ignores with TCR_EL1.HWU clear. */
 #define MM_PTE_SW_CODE (1ull << 59)
 #define MM_PTE_SW_TRIMMED 0ull /* the working set is never trimmed on arm64. */
+#define MM_PTE_SW_SHADOW 0ull
 #define MM_PTE_ADDR_MASK 0x0000FFFFFFFFF000ull
 
 /* invalid ptes with this bit describe committed but not yet present pages. */
@@ -169,6 +170,8 @@ typedef struct _KJUMP_BUFFER {
 #define MI_PTE_SET_USER(p) ((p) | MM_PTE_AP_EL0)
 #define MI_PTE_CLEAR_USER(p) ((p) & ~MM_PTE_AP_EL0)
 #define MI_PTE_USER_EXEC(p) (((p) & MM_PTE_UXN) == 0)
+#define MI_PTE_SET_SHADOW_NX(p) (p)
+#define MI_PTE_CLEAR_SHADOW_NX(p) (p)
 /* a present user page that user mode cannot reach: no access, or a guard page before its first touch. */
 #define MI_PTE_IS_GUARD(p) (((p) & MM_PTE_SW_GUARD) != 0)
 #define MI_PTE_CLEAR_GUARD(p) (((p) & ~MM_PTE_SW_GUARD) | MM_PTE_AP_EL0)

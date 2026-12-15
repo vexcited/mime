@@ -1156,6 +1156,7 @@ NTKERNELAPI PKTHREAD NTAPI KeGetCurrentThread(void);
 NTKERNELAPI PEPROCESS NTAPI PsGetCurrentProcess(void);
 NTKERNELAPI PETHREAD NTAPI PsGetCurrentThread(void);
 NTKERNELAPI HANDLE NTAPI PsGetCurrentProcessId(void);
+NTKERNELAPI ULONG NTAPI PsGetCurrentProcessSessionId(void);
 NTKERNELAPI HANDLE NTAPI PsGetCurrentThreadId(void);
 NTKERNELAPI KPROCESSOR_MODE NTAPI ExGetPreviousMode(void);
 NTKERNELAPI KPROCESSOR_MODE NTAPI KeGetPreviousMode(void);
@@ -1206,8 +1207,9 @@ NTKERNELAPI void NTAPI KeLeaveGuardedRegion(void);
 NTKERNELAPI void NTAPI KeInitializeGuardedMutex(PKGUARDED_MUTEX mutex);
 NTKERNELAPI void NTAPI KeAcquireGuardedMutex(PKGUARDED_MUTEX mutex);
 NTKERNELAPI void NTAPI KeReleaseGuardedMutex(PKGUARDED_MUTEX mutex);
-NTKERNELAPI BOOLEAN NTAPI KeAddSystemServiceTable(PKSERVICE_DESCRIPTOR table, PVOID unused, ULONG count,
-                                                  PVOID arguments, ULONG index);
+NTKERNELAPI BOOLEAN NTAPI KeAddSystemServiceTable(PVOID table, PVOID unused,
+                                                  ULONG count, PVOID arguments,
+                                                  ULONG index);
 NTKERNELAPI NTSTATUS NTAPI KeUserModeCallback(ULONG api, PVOID input, ULONG input_length, PVOID *output,
                                               PULONG output_length);
 NTKERNELAPI void NTAPI KeStackAttachProcess(PRKPROCESS process, PVOID state);
@@ -1542,6 +1544,25 @@ enum {
     MX_SHUTDOWN_PROCESS_CANCEL = 3, /* a window refused, the shutdown stops */
 };
 
+typedef struct _MIME_SYSIMAGE_CALL {
+  const char *Module;
+  const char *Export;
+  PVOID ExportTarget;
+  PVOID ImplTarget;
+} MIME_SYSIMAGE_CALL;
+
+typedef struct _MIME_WIN32K_EXT_BIND {
+  const char *Name;
+  PVOID Routine;
+} MIME_WIN32K_EXT_BIND;
+
+typedef struct _MIME_WIN32K_SLOT_BIND {
+  ULONG Group;
+  ULONG Slot;
+  PVOID Routine;
+  const char *Name;
+} MIME_WIN32K_SLOT_BIND;
+
 typedef struct _WIN32_CALLOUTS {
     NTSTATUS(NTAPI *ProcessCallout)(PEPROCESS process, BOOLEAN initialize);
     NTSTATUS(NTAPI *ThreadCallout)(PETHREAD thread, BOOLEAN initialize);
@@ -1556,6 +1577,21 @@ typedef struct _WIN32_CALLOUTS {
     void(NTAPI *FlushUserBatch)(void);
     /* a process CreateProcess made, before it runs, and whether it asked for the feedback of its start */
     void(NTAPI *ProcessStarting)(PEPROCESS process, BOOLEAN feedback);
+    const MIME_SYSIMAGE_CALL *SystemImageCalls;
+    ULONG SystemImageCallCount;
+    const KSERVICE_DESCRIPTOR *PrivateServices;
+    ULONG PrivateServiceBase;
+    ULONG PrivateServiceCount;
+    const MIME_WIN32K_EXT_BIND *ExtBinds;
+    ULONG ExtBindCount;
+    PVOID ExtDxgkDefault;
+    PVOID ExtOtherDefault;
+    const MIME_WIN32K_SLOT_BIND *SlotBinds;
+    ULONG SlotBindCount;
+    PVOID LowSessionSlot0;
+    PVOID *SessionGlobalSlots;
+    void(NTAPI *BindGenuineSlot)(ULONG group, ULONG slot, PVOID genuine,
+                                 PVOID backing);
 } WIN32_CALLOUTS;
 NTKERNELAPI void NTAPI PsEstablishWin32Callouts(WIN32_CALLOUTS *callouts);
 
