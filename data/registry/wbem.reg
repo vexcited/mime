@@ -53,7 +53,8 @@
 "ThreadingModel"="Both"
 
 [HKLM\SOFTWARE\Microsoft\WBEM]
-"Build Version"="26100.7309"
+"BUILD"="26100.9278"
+"Build Version"="26100.9278"
 "Installation Directory"=expand:"%SystemRoot%\\System32\\wbem"
 
 [HKLM\SOFTWARE\Microsoft\WBEM\CIMOM]
@@ -65,7 +66,6 @@
 [HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Svchost]
 "netsvcs"=multi:"Winmgmt","BITS"
 
-; the com security svchost gives the services of netsvcs, as on windows 11 26300.
 [HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Svchost\netsvcs]
 "AuthenticationCapabilities"=dword:00003020
 "CoInitializeSecurityAllowComCapability"=dword:00000001
