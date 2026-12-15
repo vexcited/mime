@@ -1,5 +1,6 @@
 #include "../dnsapi/dns_private.h"
 #include <mime/afd.h>
+#include <mime/netguid.h>
 #include <mime/win32/winsvc.h>
 #include <mime/win32/rpc.h>
 #include "dnsrslvr/dnsrslvr.h"
@@ -513,22 +514,6 @@ static int ndr_send_reply(PRPC_MESSAGE m, NDR_WRITER *w)
 
 /* --- RPC hook opnums --- */
 
-static int hook_get_config(PRPC_MESSAGE m)
-{
-  NDR_WRITER w = {.next_ref = 0x00020000u};
-  /* param 1: pNetworkInfo (NULL unique ptr), param 2: 428-byte globals blob. */
-  ndr_w_u32(&w, 0);
-  ndr_w_u32(&w, ndr_w_ref(&w));
-  DWORD globals[107];
-  memset(globals, 0, sizeof(globals));
-  globals[4] = 86400;
-  globals[5] = 900;
-  globals[6] = 1;
-  globals[7] = 1;
-  ndr_w_bytes(&w, globals, sizeof(globals));
-  return ndr_send_reply(m, &w);
-}
-
 static int hook_resolver_query(PRPC_MESSAGE m)
 {
   NDR_READER r = {m->Buffer, m->BufferLength, 0, FALSE};
@@ -739,7 +724,7 @@ MIME_STATIC_ASSERT(sizeof(DNS_ADDR_WIRE) == 64, "dns addr wire");
 typedef struct {
   char *suffix;
   char *search;
-  DNS_ADDR_WIRE *servers;
+  const DNS_ADDR_WIRE *servers;
   DWORD server_count;
   DWORD ddns_enabled;
   DWORD register_suffix;
@@ -926,6 +911,146 @@ static void afd_put_addr(DNS_ADDR_WIRE *dst, ULONG family, const BYTE *bytes,
   }
 }
 
+static DWORD afd_servers(const MIME_AFD_CONFIG *c, WORD family,
+                         DNS_ADDR_WIRE *servers)
+{
+  DWORD count = 0;
+  for (ULONG i = 0; i < c->Servers && i < MIME_AFD_MAX_DNS; i++) {
+    const MIME_AFD_ADDRESS *a = &c->Server[i];
+    if (family && a->Family != family)
+      continue;
+    if (a->Family == 2u) {
+      afd_put_addr(&servers[count++], 2u, a->Data + 2, 0);
+    }
+    else if (a->Family == 23u) {
+      ULONG scope;
+      memcpy(&scope, a->Data + 22, sizeof(scope));
+      afd_put_addr(&servers[count++], 23u, a->Data + 6, scope);
+    }
+  }
+  return count;
+}
+
+static void ndr_w_servers(NDR_WRITER *w, const DNS_ADDR_WIRE *servers,
+                          DWORD count)
+{
+  ndr_w_u32(w, count);
+  ndr_w_u32(w, count);
+  ndr_w_u32(w, count);
+  ndr_w_zeros(w, 24);
+  ndr_w_bytes(w, servers, count * sizeof(*servers));
+}
+
+/* NDR32 reserves a DWORD for each ignored list link. */
+typedef struct {
+  DWORD Links[2];
+  DWORD Domain;
+  DWORD HostName;
+  DWORD SearchList;
+  DWORD Settings[7];
+  DWORD AdapterCount;
+  DWORD MaxAdapterCount;
+  DWORD Reserved[2];
+  GUID Network;
+} DNS_NETWORK_WIRE;
+
+typedef struct {
+  DWORD Name;
+  DWORD Suffix;
+  DWORD SearchList;
+  DWORD SupplementalSearchList;
+  DWORD LocalAddresses;
+  DWORD Servers;
+  DWORD IfIndex;
+  DWORD Settings[12];
+  GUID Network;
+  DWORD Reserved[6];
+} DNS_NETWORK_ADAPTER_WIRE;
+
+MIME_STATIC_ASSERT(sizeof(DNS_NETWORK_WIRE) == 80, "dns network wire");
+MIME_STATIC_ASSERT(sizeof(DNS_NETWORK_ADAPTER_WIRE) == 116, "dns adapter wire");
+
+static void ndr_w_network(NDR_WRITER *w, const MIME_AFD_CONFIG *cfg)
+{
+  DNS_ADDR_WIRE servers[MIME_AFD_MAX_DNS];
+  DWORD count = cfg ? afd_servers(cfg, 0, servers) : 0;
+  const MIME_AFD_LINK **links = nullptr;
+  DWORD adapters = 0;
+  if (count) {
+    links = DnsAllocate(cfg->Links * sizeof(*links));
+    if (!links) {
+      w->err = TRUE;
+      return;
+    }
+    for (ULONG i = 0; i < cfg->Links; i++) {
+      const MIME_AFD_LINK *link = &afd_links(cfg)[i];
+      if (afd_carries_dns(cfg, link->Index))
+        links[adapters++] = link;
+    }
+  }
+
+  char host[256], domain[256];
+  DWORD size = sizeof(domain);
+  DnsHostName(host, sizeof(host));
+  if (!GetComputerNameExA(ComputerNameDnsDomain, domain, &size))
+    domain[0] = 0;
+  char *suffix = adapters ? afd_suffix(cfg) : nullptr;
+  ndr_w_u32(w, ndr_w_ref(w));
+  ndr_w_u32(w, adapters);
+  DNS_NETWORK_WIRE network = {
+    .Domain = domain[0] ? ndr_w_ref(w) : 0,
+    .HostName = ndr_w_ref(w),
+    .AdapterCount = adapters,
+    .MaxAdapterCount = adapters
+  };
+  ndr_w_bytes(w, &network, sizeof(network));
+  for (DWORD i = 0; i < adapters; i++) {
+    DNS_NETWORK_ADAPTER_WIRE adapter = {
+      .Name = ndr_w_ref(w),
+      .Suffix = suffix ? ndr_w_ref(w) : 0,
+      .Servers = ndr_w_ref(w),
+      .IfIndex = links[i]->Index
+    };
+    ndr_w_bytes(w, &adapter, sizeof(adapter));
+  }
+
+  /* All fixed adapter records precede the strings and address arrays. */
+  if (domain[0])
+    ndr_w_wstring_utf8(w, domain);
+  ndr_w_wstring_utf8(w, host);
+  for (DWORD i = 0; i < adapters; i++) {
+    GUID guid;
+    char name[39];
+    MimeNetGuid(&guid, "adapter ", links[i]->Name);
+    MimeNetGuidString(name, &guid);
+    ndr_w_wstring_utf8(w, name);
+    if (suffix)
+      ndr_w_wstring_utf8(w, suffix);
+    ndr_w_servers(w, servers, count);
+  }
+  DnsRelease(suffix);
+  DnsRelease(links);
+}
+
+static int hook_get_config(PRPC_MESSAGE m)
+{
+  NDR_WRITER w = {.next_ref = 0x00020000u};
+  MIME_AFD_CONFIG *cfg = afd_read_config();
+  ndr_w_network(&w, cfg);
+  if (cfg)
+    HeapFree(GetProcessHeap(), 0, cfg);
+
+  ndr_w_u32(&w, ndr_w_ref(&w));
+  DWORD globals[107];
+  memset(globals, 0, sizeof(globals));
+  globals[4] = 86400;
+  globals[5] = 900;
+  globals[6] = 1;
+  globals[7] = 1;
+  ndr_w_bytes(&w, globals, sizeof(globals));
+  return ndr_send_reply(m, &w);
+}
+
 static int hook_get_adapters_info(PRPC_MESSAGE m)
 {
   NDR_READER r = {m->Buffer, m->BufferLength, 0, FALSE};
@@ -966,6 +1091,8 @@ static int hook_get_adapters_info(PRPC_MESSAGE m)
   }
 
   MIME_AFD_CONFIG *cfg = afd_read_config();
+  DNS_ADDR_WIRE servers[MIME_AFD_MAX_DNS], loopback[3];
+  DWORD server_count = cfg ? afd_servers(cfg, family, servers) : 0;
   for (DWORD i = 0; i < count; i++) {
     DNS_ADAPTER_QUERY_WIRE q = {};
     memcpy(&q, r.buf + r.pos + (SIZE_T)i * sizeof(q), wire_elem);
@@ -974,21 +1101,13 @@ static int hook_get_adapters_info(PRPC_MESSAGE m)
     if (!link) {
       if ((q.Luid >> 48) == 24u && q.Ipv6Enabled && !(flags & 0x8ull) &&
           family != 2u) {
-        DNS_ADDR_WIRE *addrs = HeapAlloc(
-          GetProcessHeap(), HEAP_ZERO_MEMORY, 3 * sizeof(DNS_ADDR_WIRE));
-        if (addrs) {
-          static const BYTE site[16] = {
-            0xFE, 0xC0, 0, 0, 0, 0, 0xFF, 0xFF
-          };
-          for (BYTE k = 0; k < 3; k++) {
-            BYTE ip6[16];
-            memcpy(ip6, site, 16);
-            ip6[15] = (BYTE)(k + 1);
-            afd_put_addr(&addrs[k], 23u, ip6, 1u);
-          }
-          items[i].servers = addrs;
-          items[i].server_count = 3u;
+        BYTE ip6[16] = {0xFE, 0xC0, 0, 0, 0, 0, 0xFF, 0xFF};
+        for (BYTE k = 0; k < 3; k++) {
+          ip6[15] = (BYTE)(k + 1);
+          afd_put_addr(&loopback[k], 23u, ip6, 1u);
         }
+        items[i].servers = loopback;
+        items[i].server_count = 3u;
       }
       continue;
     }
@@ -998,36 +1117,8 @@ static int hook_get_adapters_info(PRPC_MESSAGE m)
     if (flags & 0x8ull)
       continue;
     items[i].search = afd_search_csv(cfg);
-    ULONG max_srv = cfg->Servers < MIME_AFD_MAX_DNS
-      ? cfg->Servers
-      : MIME_AFD_MAX_DNS;
-    if (max_srv) {
-      DNS_ADDR_WIRE *addrs = HeapAlloc(
-        GetProcessHeap(), HEAP_ZERO_MEMORY, max_srv * sizeof(DNS_ADDR_WIRE));
-      if (addrs) {
-        DWORD n = 0;
-        for (ULONG s = 0; s < max_srv; s++) {
-          const MIME_AFD_ADDRESS *a = &cfg->Server[s];
-          if ((a->Family != 2u && a->Family != 23u) ||
-              (family && a->Family != family)) {
-            continue;
-          }
-          ULONG scope = 0;
-          if (a->Family == 23u)
-            memcpy(&scope, a->Data + 22, 4);
-          afd_put_addr(
-            &addrs[n++], a->Family,
-            a->Family == 2u ? a->Data + 2 : a->Data + 6, scope);
-        }
-        if (n) {
-          items[i].servers = addrs;
-          items[i].server_count = n;
-        }
-        else {
-          HeapFree(GetProcessHeap(), 0, addrs);
-        }
-      }
-    }
+    items[i].servers = servers;
+    items[i].server_count = server_count;
   }
   if (cfg)
     HeapFree(GetProcessHeap(), 0, cfg);
@@ -1047,20 +1138,12 @@ static int hook_get_adapters_info(PRPC_MESSAGE m)
       ndr_w_wstring_utf8(&w, items[i].suffix);
     if (items[i].search)
       ndr_w_wstring_utf8(&w, items[i].search);
-    if (items[i].server_count) {
-      ndr_w_u32(&w, items[i].server_count);
-      ndr_w_u32(&w, items[i].server_count);
-      ndr_w_u32(&w, items[i].server_count);
-      ndr_w_zeros(&w, 24);
-      ndr_w_bytes(
-        &w, items[i].servers, items[i].server_count * sizeof(DNS_ADDR_WIRE));
-    }
+    if (items[i].server_count)
+      ndr_w_servers(&w, items[i].servers, items[i].server_count);
     if (items[i].suffix)
       DnsRelease(items[i].suffix);
     if (items[i].search)
       DnsRelease(items[i].search);
-    if (items[i].servers)
-      HeapFree(GetProcessHeap(), 0, items[i].servers);
   }
   HeapFree(GetProcessHeap(), 0, items);
   ndr_w_u32(&w, ERROR_SUCCESS);

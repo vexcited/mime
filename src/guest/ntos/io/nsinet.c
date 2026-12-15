@@ -6,6 +6,7 @@
  * adapter, see docs/nsi.md.
  */
 #include "nsi_p.h"
+#include <mime/netguid.h>
 
 #define IF_TYPE_OTHER 1
 #define IF_TYPE_ETHERNET 6
@@ -109,26 +110,6 @@ static ULONG speed_metric(ULONG64 speed)
         if (speed >= table[i].Speed)
             return table[i].Metric;
     return 55;
-}
-
-/* a guid that is stable for a given host interface name. */
-static void name_guid(GUID *guid, const char *kind, const char *name)
-{
-    ULONG64 h[2] = {0xCBF29CE484222325ull, 0x84222325CBF29CE4ull};
-    for (int k = 0; k < 2; k++) {
-        for (const char *p = kind; *p; p++)
-            h[k] = (h[k] ^ (UCHAR)*p) * 0x100000001B3ull;
-        for (const char *p = name; *p; p++)
-            h[k] = (h[k] ^ (UCHAR)*p) * (k ? 0x100000001B3ull : 0x1000193ull);
-        h[k] ^= h[k] >> 29;
-        h[k] *= 0xBF58476D1CE4E5B9ull;
-        h[k] ^= h[k] >> 32;
-    }
-    UCHAR b[16];
-    memcpy(b, h, 16);
-    b[6] = (UCHAR)((b[6] & 0x0F) | 0x40);
-    b[8] = (UCHAR)((b[8] & 0x3F) | 0x80);
-    memcpy(guid, b, 16);
 }
 
 static void widen(WCHAR *out, ULONG count, const char *s)
@@ -445,7 +426,7 @@ static void add_link(NSI_NET *n, const MIME_AFD_CONFIG *c, const MIME_AFD_LINK *
     else
         memcpy(a->Description, wide, (wcslen(wide) + 1) * sizeof(WCHAR));
     a->Luid = luid_of(a->Type, 32768 + a->Index);
-    name_guid(&a->Guid, "adapter ", a->Host);
+    MimeNetGuid(&a->Guid, "adapter ", a->Host);
     a->Zones[0] = a->Zones[1] = a->Zones[2] = a->Zones[3] = a->Index;
     for (int k = 4; k < 14; k++)
         a->Zones[k] = 1;

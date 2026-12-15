@@ -3,6 +3,7 @@
  * software loopback windows always has. every call works on a snapshot taken at most every half second.
  */
 #include "private.h"
+#include <mime/netguid.h>
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
@@ -176,33 +177,6 @@ static ULONG speed_metric(ULONG64 speed)
     return 55;
 }
 
-/* a guid that is stable for a given host interface name. */
-static void name_guid(GUID *guid, const char *kind, const char *name)
-{
-    ULONG64 h[2] = {0xCBF29CE484222325ull, 0x84222325CBF29CE4ull};
-    for (int k = 0; k < 2; k++) {
-        for (const char *p = kind; *p; p++)
-            h[k] = (h[k] ^ (BYTE)*p) * 0x100000001B3ull;
-        for (const char *p = name; *p; p++)
-            h[k] = (h[k] ^ (BYTE)*p) * (k ? 0x100000001B3ull : 0x1000193ull);
-        h[k] ^= h[k] >> 29;
-        h[k] *= 0xBF58476D1CE4E5B9ull;
-        h[k] ^= h[k] >> 32;
-    }
-    BYTE b[16];
-    memcpy(b, h, 16);
-    b[6] = (BYTE)((b[6] & 0x0F) | 0x40);
-    b[8] = (BYTE)((b[8] & 0x3F) | 0x80);
-    memcpy(guid, b, 16);
-}
-
-static void guid_string(char *out, const GUID *g)
-{
-    _snprintf(out, 39, "{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", (unsigned long)g->Data1, g->Data2,
-              g->Data3, g->Data4[0], g->Data4[1], g->Data4[2], g->Data4[3], g->Data4[4], g->Data4[5], g->Data4[6],
-              g->Data4[7]);
-}
-
 static void widen(WCHAR *out, SIZE_T count, const char *s)
 {
     SIZE_T i = 0;
@@ -255,7 +229,7 @@ static void add_loopback(IPH_SNAPSHOT *s, const UCHAR *seed)
     b[8] = (UCHAR)((b[8] & 0x3Fu) | 0x80u);
     memcpy(&a->guid, b, 16);
     a->guid.Data1 += 1;
-    guid_string(a->name, &a->guid);
+    MimeNetGuidString(a->name, &a->guid);
     widen(a->alias, RTL_NUMBER_OF(a->alias), "Loopback Pseudo-Interface 1");
     widen(a->description, RTL_NUMBER_OF(a->description), "Software Loopback Interface 1");
     strcpy(a->host, "lo");
@@ -665,9 +639,9 @@ static IPH_SNAPSHOT *build(void)
             memcpy(a->description, wide, (wcslen(wide) + 1) * sizeof(WCHAR));
         a->luid.Info.IfType = a->type;
         a->luid.Info.NetLuidIndex = 32768 + a->index;
-        name_guid(&a->guid, "adapter ", a->host);
-        name_guid(&a->network, "network ", a->host);
-        guid_string(a->name, &a->guid);
+        MimeNetGuid(&a->guid, "adapter ", a->host);
+        MimeNetGuid(&a->network, "network ", a->host);
+        MimeNetGuidString(a->name, &a->guid);
         a->zones[1] = a->zones[2] = a->zones[3] = a->index;
         for (int k = 4; k < 14; k++)
             a->zones[k] = 1;
