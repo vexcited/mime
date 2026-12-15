@@ -12,7 +12,8 @@
  * a link with none of these is a file link, unless it points to a directory, which makes it a directory link: that is what
  * a link made by a program of the host is.
  *
- * an absolute target of the drives is a host path: C: is the directory of the drive and Z: the host's root. a relative
+ * an absolute target of the drives is a host path: C: is drive_c and D:..Y:
+ * are mounted drives. a relative
  * target stays relative, to the directory of the link. a target the host cannot reach, another drive letter, a network
  * path or a volume, is kept as the guest wrote it, beginning with a backslash, which no host path does.
  *
@@ -115,23 +116,33 @@ bool mime_fs_link_read(MimeVm *vm, const char *link, MimeFsReparse *r)
     if (text[0] == '\\') {
         mime_strlcpy(substitute, text, sizeof(substitute));
         print = !strncmp(text, "\\??\\", 4) ? substitute + 4 : substitute;
-    } else if (text[0] == '/') {
-        const char *root = vm->paths->drive_c;
-        size_t root_length = strlen(root);
-        size_t drive_length;
-        char drive = mime_fs_drive_of(text, &drive_length);
-        if (!strncmp(text, root, root_length) && (text[root_length] == '/' || !text[root_length])) {
-            backslashes(tail, text + root_length);
-            snprintf(substitute, sizeof(substitute), "\\??\\C:%s", tail[0] ? tail : "\\");
-        } else if (drive) {
-            backslashes(tail, text + drive_length);
-            snprintf(substitute, sizeof(substitute), "\\??\\%c:%s", drive, tail[0] ? tail : "\\");
-        } else {
-            backslashes(tail, text);
-            snprintf(substitute, sizeof(substitute), "\\??\\Z:%s", tail);
-        }
-        print = substitute + 4;
-    } else {
+    }
+    else if (text[0] == '/') {
+      const char *root = vm->paths->drive_c;
+      size_t root_length = strlen(root);
+      size_t drive_length;
+      char drive = mime_fs_drive_of(text, &drive_length);
+      char guest[MIME_PATH_MAX];
+      if (!strncmp(text, root, root_length) &&
+          (text[root_length] == '/' || !text[root_length])) {
+        backslashes(tail, text + root_length);
+        snprintf(substitute, sizeof(substitute), "\\??\\C:%s",
+                 tail[0] ? tail : "\\");
+      }
+      else if (drive) {
+        backslashes(tail, text + drive_length);
+        snprintf(substitute, sizeof(substitute), "\\??\\%c:%s", drive,
+                 tail[0] ? tail : "\\");
+      }
+      else if (mime_paths_to_guest(vm->paths, text, guest, sizeof(guest))) {
+        snprintf(substitute, sizeof(substitute), "\\??\\%s", guest);
+      }
+      else {
+        return false;
+      }
+      print = substitute + 4;
+    }
+    else {
         backslashes(substitute, text);
         r->flags = SYMLINK_FLAG_RELATIVE;
         print = substitute;
@@ -252,21 +263,35 @@ static bool link_text(MimeVm *vm, uint32_t volume, const char *link, const MimeF
     bool junction = r->tag == MIME_REPARSE_TAG_MOUNT_POINT;
     char path[MIME_PATH_MAX];
     if (junction || !(r->flags & SYMLINK_FLAG_RELATIVE)) {
-        char root[MIME_PATH_MAX];
-        if (!strncmp(substitute, "\\??\\", 4) && substitute[4] && substitute[5] == ':' &&
-            (substitute[6] == '\\' || !substitute[6]) && mime_fs_letter_root(vm, substitute[4], root, sizeof(root))) {
-            snprintf(path, sizeof(path), "%s/%s", root, substitute + (substitute[6] ? 7 : 6));
-            for (char *p = path; *p; p++)
-                if (*p == '\\')
-                    *p = '/';
-            size_t n = strlen(path);
-            while (n > 1 && path[n - 1] == '/')
-                path[--n] = 0;
+      char root[MIME_PATH_MAX];
+      if (!strncmp(substitute, "\\??\\", 4) && substitute[4] &&
+          substitute[5] == ':' && (substitute[6] == '\\' || !substitute[6]) &&
+          mime_fs_letter_root(vm, substitute[4], root, sizeof(root))) {
+        if ((substitute[4] == 'C' || substitute[4] == 'c') &&
+            mime_paths_to_host(vm->paths, substitute + 4, path, sizeof(path))) {
+          size_t n = strlen(path);
+          while (n > 1 && path[n - 1] == '/')
+            path[--n] = 0;
+          if (!strncmp(path, root, strlen(root)))
             mime_fs_match_case(path, strlen(root));
-        } else {
-            mime_strlcpy(path, substitute, sizeof(path));
         }
-    } else if (substitute[0] == '\\') {
+        else {
+          snprintf(path, sizeof(path), "%s/%s", root,
+                   substitute + (substitute[6] ? 7 : 6));
+          for (char *p = path; *p; p++)
+            if (*p == '\\')
+              *p = '/';
+          size_t n = strlen(path);
+          while (n > 1 && path[n - 1] == '/')
+            path[--n] = 0;
+          mime_fs_match_case(path, strlen(root));
+        }
+      }
+      else {
+        mime_strlcpy(path, substitute, sizeof(path));
+      }
+    }
+    else if (substitute[0] == '\\') {
         /* a path from the root of the volume the link is on. */
         const char *root = root_of(vm, volume);
         snprintf(path, sizeof(path), "%s%s", root, substitute);

@@ -358,23 +358,25 @@ size_t mime_drives_scan(const MimePaths *paths, bool assign, MimeHostDrive *out,
     return n;
 }
 
-bool mime_paths_drive_root(const MimePaths *paths, char letter, char *out, size_t size)
+bool mime_paths_drive_root(const MimePaths *paths, char letter, char *out,
+                           size_t size)
 {
-    letter = (char)toupper((unsigned char)letter);
-    if (letter == 'C' || letter == 'Z') {
-        mime_strlcpy(out, letter == 'C' ? paths->drive_c : "", size);
-        return true;
+  letter = (char)toupper((unsigned char)letter);
+  if (letter == 'C') {
+    mime_strlcpy(out, paths->drive_c, size);
+    return true;
+  }
+  if (letter < MIME_FS_DRIVE_FIRST || letter > MIME_FS_DRIVE_LAST)
+    return false;
+  MimeHostDrive *drives = mime_xcalloc(MIME_FS_MAX_DRIVES, sizeof(*drives));
+  size_t count = mime_drives_scan(paths, false, drives, MIME_FS_MAX_DRIVES);
+  bool found = false;
+  for (size_t i = 0; i < count && !found; i++) {
+    if (drives[i].letter == letter) {
+      mime_strlcpy(out, drives[i].root, size);
+      found = true;
     }
-    if (letter < MIME_FS_DRIVE_FIRST || letter > MIME_FS_DRIVE_LAST)
-        return false;
-    MimeHostDrive *drives = mime_xcalloc(MIME_FS_MAX_DRIVES, sizeof(*drives));
-    size_t count = mime_drives_scan(paths, false, drives, MIME_FS_MAX_DRIVES);
-    bool found = false;
-    for (size_t i = 0; i < count && !found; i++)
-        if (drives[i].letter == letter) {
-            mime_strlcpy(out, drives[i].root, size);
-            found = true;
-        }
-    free(drives);
-    return found;
+  }
+  free(drives);
+  return found;
 }

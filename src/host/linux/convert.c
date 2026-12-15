@@ -736,8 +736,9 @@ uint8_t *mime_conv_uris_to_hdrop(const MimePaths *paths, const char *list, size_
     while (next_line(&lines, &line, &n)) {
         char host[MIME_PATH_MAX], guest[MIME_PATH_MAX];
         if (!mime_conv_uri_to_path(line, n, host, sizeof(host)))
-            continue;
-        mime_paths_to_guest(paths, host, guest, sizeof(guest));
+          continue;
+        if (!mime_paths_to_guest(paths, host, guest, sizeof(guest)))
+          continue;
         size_t chars = mime_utf8_to_utf16(dst + used, (capacity - 20) / 2 - used - 1, guest);
         dst[used + chars] = 0;
         used += chars + 1;

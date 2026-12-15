@@ -293,24 +293,33 @@ static uint64_t handle_run(int fd, char *payload, uint32_t size)
 
     char image[MIME_PATH_MAX], guest_cwd[MIME_PATH_MAX];
     if (is_windows_path(args[0])) {
-        mime_strlcpy(image, args[0], sizeof(image));
+      mime_strlcpy(image, args[0], sizeof(image));
+      if (!mime_paths_to_guest(g_paths, cwd, guest_cwd, sizeof(guest_cwd)))
         mime_strlcpy(guest_cwd, "C:\\Windows\\System32", sizeof(guest_cwd));
-        mime_paths_to_guest(g_paths, cwd, guest_cwd, sizeof(guest_cwd));
-    } else {
-        char joined[MIME_PATH_MAX], resolved[PATH_MAX];
-        if (args[0][0] == '/')
-            mime_strlcpy(joined, args[0], sizeof(joined));
-        else
-            mime_path_join(joined, sizeof(joined), cwd, args[0]);
-        if (!realpath(joined, resolved)) {
-            char text[MIME_PATH_MAX + 64];
-            snprintf(text, sizeof(text), "%s: %s", args[0], strerror(errno));
-            mime_ipc_send(fd, MIME_IPC_ERROR, text, (uint32_t)strlen(text) + 1);
-            close(fd);
-            return 0;
-        }
-        mime_paths_to_guest(g_paths, resolved, image, sizeof(image));
-        mime_paths_to_guest(g_paths, cwd, guest_cwd, sizeof(guest_cwd));
+    }
+    else {
+      char joined[MIME_PATH_MAX], resolved[PATH_MAX];
+      if (args[0][0] == '/')
+        mime_strlcpy(joined, args[0], sizeof(joined));
+      else
+        mime_path_join(joined, sizeof(joined), cwd, args[0]);
+      if (!realpath(joined, resolved)) {
+        char text[MIME_PATH_MAX + 64];
+        snprintf(text, sizeof(text), "%s: %s", args[0], strerror(errno));
+        mime_ipc_send(fd, MIME_IPC_ERROR, text, (uint32_t)strlen(text) + 1);
+        close(fd);
+        return 0;
+      }
+      if (!mime_paths_to_guest(g_paths, resolved, image, sizeof(image))) {
+        char text[MIME_PATH_MAX + 64];
+        snprintf(text, sizeof(text), "%s: path is outside accessible drives",
+                 args[0]);
+        mime_ipc_send(fd, MIME_IPC_ERROR, text, (uint32_t)strlen(text) + 1);
+        close(fd);
+        return 0;
+      }
+      if (!mime_paths_to_guest(g_paths, cwd, guest_cwd, sizeof(guest_cwd)))
+        mime_strlcpy(guest_cwd, "C:\\Windows\\System32", sizeof(guest_cwd));
     }
 
     char cmdline[8192] = {};
@@ -601,7 +610,6 @@ static void *accept_thread(void *arg)
         if (nfds > 1 && (pfds[1].revents & POLLIN)) {
             char drain[16];
             while (read(g_term_pipe[0], drain, sizeof(drain)) > 0) {}
-            mime_info("received stop signal, shutting down cleanly");
             if (g_vm.guest_ready) {
                 MimeCtrlShutdown msg = {{MIME_CTRL_SHUTDOWN, sizeof(MimeCtrlShutdown)}, 0, 0};
                 mime_vm_queue_ctrl(&g_vm, &msg, sizeof(msg));
@@ -783,7 +791,6 @@ int mime_vmm_main(const MimePaths *paths, int lock_fd)
     struct rlimit files;
     if (getrlimit(RLIMIT_NOFILE, &files) == 0) {
 #ifdef __APPLE__
-        /* programs like Steam's downloader keep thousands of files open, past OPEN_MAX: macOS allows its per process limit. */
         int per_process = 0;
         size_t size = sizeof(per_process);
         files.rlim_cur = MIME_MIN(files.rlim_max, (rlim_t)OPEN_MAX);
@@ -837,8 +844,6 @@ int mime_vmm_main(const MimePaths *paths, int lock_fd)
     mime_net_set_bind_fd(mime_instance_take_bind_fd());
 #endif
     pthread_mutex_init(&g_vm.tpm_lock, nullptr);
-    if (g_vm.tpm_fd >= 0)
-        mime_info("hardware TPM 2.0 passthrough enabled");
 
     /* no program runs without microsoft's copies of the system files, which mime setup gets, see host/genuine.c. */
     if (!mime_genuine_open_all(&g_vm))

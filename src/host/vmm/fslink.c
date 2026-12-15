@@ -23,7 +23,6 @@
 
 /* entries read by one search before it stops. */
 #define SEARCH_BUDGET 4000000u
-#define SEARCH_BUDGET_HOST 1500000u
 #define SEARCH_DEPTH 200
 #define ANSWERS 16
 #define IDS 256
@@ -279,8 +278,12 @@ static uint32_t names_of(MimeVm *vm, uint32_t volume, const char *known, const s
     }
     pthread_mutex_unlock(&g_lock);
 
-    Search around = {.dev = st->st_dev, .ino = st->st_ino, .want = links,
-                     .budget = volume == MIME_FS_VOLUME_HOST ? SEARCH_BUDGET_HOST : SEARCH_BUDGET};
+  Search around = {
+    .dev = st->st_dev,
+    .ino = st->st_ino,
+    .want = links,
+    .budget = SEARCH_BUDGET,
+  };
     char start[MIME_PATH_MAX];
     parent_of(known, start, sizeof(start));
     search_around(&around, root, start);
@@ -423,8 +426,12 @@ bool mime_fs_path_of_id(MimeVm *vm, uint32_t volume, const uint16_t *id, uint32_
     }
     pthread_mutex_unlock(&g_lock);
 
-    Search s = {.dev = dev, .ino = (ino_t)ino, .want = 0, .budget = volume == MIME_FS_VOLUME_HOST ? SEARCH_BUDGET_HOST
-                                                                                                   : SEARCH_BUDGET};
+  Search s = {
+    .dev = dev,
+    .ino = (ino_t)ino,
+    .want = 0,
+    .budget = SEARCH_BUDGET,
+  };
     walk(&s, top, 0);
     bool found = s.found > 0;
     if (found) {
@@ -438,18 +445,34 @@ bool mime_fs_path_of_id(MimeVm *vm, uint32_t volume, const uint16_t *id, uint32_
 }
 
 /* the volume relative name of a host path, with backslashes, as the guest keeps names. */
-uint32_t mime_fs_guest_name(MimeVm *vm, uint32_t volume, const char *host, uint16_t *out, size_t capacity)
+uint32_t mime_fs_guest_name(MimeVm *vm, uint32_t volume, const char *host,
+                            uint16_t *out, size_t capacity)
 {
-    const char *root = volume_root(vm, volume);
-    size_t root_length = root ? strlen(root) : 0;
-    const char *rest = root && !strncmp(host, root, root_length) ? host + root_length : host;
-    char text[MIME_PATH_MAX];
+  const char *root = volume_root(vm, volume);
+  size_t root_length = root ? strlen(root) : 0;
+  char text[MIME_PATH_MAX];
+  if (root && !strncmp(host, root, root_length) &&
+      (host[root_length] == '/' || !host[root_length])) {
+    const char *rest = host + root_length;
     mime_strlcpy(text, *rest ? rest : "/", sizeof(text));
-    for (char *p = text; *p; p++) {
-        if (*p == '/')
-            *p = '\\';
-    }
+    for (char *p = text; *p; p++)
+      if (*p == '/')
+        *p = '\\';
     return (uint32_t)mime_utf8_to_utf16(out, capacity, text);
+  }
+  char guest[MIME_PATH_MAX];
+  if (volume == MIME_FS_VOLUME_SYSTEM &&
+      mime_paths_to_guest(vm->paths, host, guest, sizeof(guest)) &&
+      (guest[0] == 'C' || guest[0] == 'c') && guest[1] == ':') {
+    const char *rest = guest + 2;
+    mime_strlcpy(text, *rest ? rest : "\\", sizeof(text));
+    return (uint32_t)mime_utf8_to_utf16(out, capacity, text);
+  }
+  mime_strlcpy(text, host, sizeof(text));
+  for (char *p = text; *p; p++)
+    if (*p == '/')
+      *p = '\\';
+  return (uint32_t)mime_utf8_to_utf16(out, capacity, text);
 }
 
 /* ------------------------------------------------------------------ making a link */
@@ -478,13 +501,24 @@ uint64_t mime_fs_link(MimeVm *vm, MimeFsHandle *src, MimeFsHandle *dir, const ch
     if (!src->host_path || !leaf[0] || strchr(leaf, '/') || is_dot(leaf))
         return MIME_HC_STATUS_INVALID;
     char dir_path[MIME_PATH_MAX];
-    if (dir) {
-        if (!dir->is_dir || !dir->host_path || dir->volume != src->volume)
-            return MIME_HC_STATUS_INVALID;
-        mime_strlcpy(dir_path, dir->host_path, sizeof(dir_path));
-    } else {
-        parent_of(src->host_path, dir_path, sizeof(dir_path));
-    }
+  if (dir) {
+    if (!dir->is_dir || !dir->host_path || dir->volume != src->volume)
+      return MIME_HC_STATUS_INVALID;
+    size_t hlen = strlen(vm->paths->home);
+    size_t clen = strlen(vm->paths->drive_c);
+    bool in_home = hlen && !strncmp(src->host_path, vm->paths->home, hlen) &&
+                   (src->host_path[hlen] == '/' || !src->host_path[hlen]);
+    bool in_c = clen && !strncmp(src->host_path, vm->paths->drive_c, clen) &&
+                (src->host_path[clen] == '/' || !src->host_path[clen]);
+    if (dir->is_user_profile && in_home && !in_c &&
+        !mime_paths_is_win_private(leaf))
+      mime_strlcpy(dir_path, vm->paths->home, sizeof(dir_path));
+    else
+      mime_strlcpy(dir_path, dir->host_path, sizeof(dir_path));
+  }
+  else {
+    parent_of(src->host_path, dir_path, sizeof(dir_path));
+  }
 
     struct stat from, into;
     if (lstat(src->host_path, &from) != 0)

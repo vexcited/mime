@@ -39,7 +39,6 @@
 #define FILE_ATTRIBUTE_DIRECTORY 0x10
 #define FILE_ATTRIBUTE_REPARSE_POINT 0x400
 #define FILE_ATTRIBUTE_ARCHIVE 0x20
-#define FILE_ATTRIBUTE_NORMAL 0x80
 
 static uint64_t errno_status(int err)
 {
@@ -233,62 +232,116 @@ void mime_fs_match_case(char *path, size_t root_length)
     match_case(path, root_length);
 }
 
-/* converts a guest volume path to a host path without case-matching, refusing to escape the volume. */
-static bool build_host_path(MimeVm *vm, uint32_t volume, const uint16_t *path, uint32_t chars, char *out,
-                            size_t out_size, size_t *root_len_out, int *depth_out)
+static bool build_host_path(MimeVm *vm, uint32_t volume, const uint16_t *path,
+                            uint32_t chars, char *out, size_t out_size,
+                            size_t *root_len_out, int *depth_out,
+                            int *prefix_comps_out, bool *is_profile_out)
 {
-    char root[MIME_PATH_MAX];
-    if (!mime_fs_volume_root(vm, volume, root, sizeof(root)))
-        return false;
+  char root[MIME_PATH_MAX];
+  if (!mime_fs_volume_root(vm, volume, root, sizeof(root)))
+    return false;
+  if (prefix_comps_out)
+    *prefix_comps_out = 0;
+  if (is_profile_out)
+    *is_profile_out = false;
 
-    char utf8[MIME_PATH_MAX * 2];
-    mime_utf16_to_utf8(utf8, sizeof(utf8), path, chars);
+  char utf8[MIME_PATH_MAX * 2];
+  mime_utf16_to_utf8(utf8, sizeof(utf8), path, chars);
 
-    /* split into components, normalising separators, '.' and '..'. */
-    char *components[256];
-    int depth = 0;
-    char *save = nullptr;
-    for (char *p = utf8; *p; p++) {
-        if (*p == '\\')
-            *p = '/';
+  char *components[256];
+  int depth = 0;
+  char *save = nullptr;
+  for (char *p = utf8; *p; p++) {
+    if (*p == '\\')
+      *p = '/';
+  }
+  for (char *tok = strtok_r(utf8, "/", &save); tok;
+       tok = strtok_r(nullptr, "/", &save)) {
+    if (strcmp(tok, ".") == 0)
+      continue;
+    if (strcmp(tok, "..") == 0) {
+      if (depth > 0)
+        depth--;
+      continue;
     }
-    for (char *tok = strtok_r(utf8, "/", &save); tok; tok = strtok_r(nullptr, "/", &save)) {
-        if (strcmp(tok, ".") == 0)
-            continue;
-        if (strcmp(tok, "..") == 0) {
-            if (depth > 0)
-                depth--;
-            continue;
+    if (depth == 256)
+      return false;
+    components[depth++] = tok;
+  }
+
+  int start = 0;
+  char home_leaf[256];
+  if (volume == MIME_FS_VOLUME_SYSTEM && depth >= 2 &&
+      !strcasecmp(components[0], "Users") && vm->boot->user_name[0] &&
+      !strcasecmp(components[1], vm->boot->user_name) && vm->paths->home[0]) {
+    if (depth == 2) {
+      if (is_profile_out)
+        *is_profile_out = true;
+    }
+    else if (!mime_paths_is_win_private(components[2])) {
+      bool redirected = false;
+      for (size_t i = 0; i < MIME_XDG_DIR_COUNT; i++) {
+        const char *wname = mime_xdg_win_name(i);
+        const char *xdg = vm->paths->xdg_dirs[i];
+        if (wname && !strcasecmp(components[2], wname) && xdg[0] &&
+            mime_dir_exists(xdg)) {
+          mime_strlcpy(root, xdg, sizeof(root));
+          start = 3;
+          if (prefix_comps_out)
+            *prefix_comps_out = 3;
+          redirected = true;
+          break;
         }
-        if (depth == 256)
-            return false;
-        components[depth++] = tok;
+      }
+      if (!redirected) {
+        char probe[MIME_PATH_MAX];
+        mime_path_join(probe, sizeof(probe), vm->paths->home, components[2]);
+        struct stat st;
+        if (lstat(probe, &st) == 0) {
+          mime_strlcpy(root, vm->paths->home, sizeof(root));
+          start = 2;
+          if (prefix_comps_out)
+            *prefix_comps_out = 2;
+        }
+        else if (mime_fs_find_entry(vm->paths->home, components[2], home_leaf,
+                                    sizeof(home_leaf))) {
+          mime_strlcpy(root, vm->paths->home, sizeof(root));
+          components[2] = home_leaf;
+          start = 2;
+          if (prefix_comps_out)
+            *prefix_comps_out = 2;
+        }
+      }
     }
+  }
 
-    size_t root_len = strlen(root);
-    size_t n = (size_t)snprintf(out, out_size, "%s", root);
-    for (int i = 0; i < depth; i++) {
-        n += (size_t)snprintf(out + n, n < out_size ? out_size - n : 0, "/%s", components[i]);
-        if (n >= out_size)
-            return false;
-    }
-    if (n == 0)
-        snprintf(out, out_size, "/");
-    if (root_len_out)
-        *root_len_out = root_len;
-    if (depth_out)
-        *depth_out = depth;
-    return true;
+  size_t root_len = strlen(root);
+  size_t n = (size_t)snprintf(out, out_size, "%s", root);
+  for (int i = start; i < depth; i++) {
+    n += (size_t)snprintf(out + n, n < out_size ? out_size - n : 0, "/%s",
+                          components[i]);
+    if (n >= out_size)
+      return false;
+  }
+  if (n == 0)
+    snprintf(out, out_size, "/");
+  if (root_len_out)
+    *root_len_out = root_len;
+  if (depth_out)
+    *depth_out = depth - start;
+  return true;
 }
 
 static void sd_memory_forget(const struct stat *st);
 
-/* the registry journal, and the file a new one is written to before it takes the journal's place. */
 static bool is_private_registry(MimeVm *vm, const char *path)
 {
-    const char *name = path + strlen(vm->paths->drive_c);
-    return !strcasecmp(name, "/Windows/System32/config/registry.journal") ||
-           !strcasecmp(name, "/Windows/System32/config/registry.journal.new");
+  size_t n = strlen(vm->paths->drive_c);
+  if (strncmp(path, vm->paths->drive_c, n) != 0)
+    return false;
+  const char *name = path + n;
+  return !strcasecmp(name, "/Windows/System32/config/registry.journal") ||
+         !strcasecmp(name, "/Windows/System32/config/registry.journal.new");
 }
 
 /*
@@ -644,7 +697,8 @@ static uint64_t fs_sparse(MimeVm *vm, MimeFsHandle *fh, uint64_t op, uint64_t st
 static void open_fill_sd(MimeVm *vm, MimeFsOpen *req, const char *path);
 
 /* an open by id gives the name back, as the guest keeps names. */
-static uint64_t fs_open_path(MimeVm *vm, MimeFsOpen *req, const char *path);
+static uint64_t fs_open_path(MimeVm *vm, MimeFsOpen *req, const char *path,
+                             bool is_profile);
 
 /* a link on the way: the guest gets the tag, where the link ends in its path and the names the link holds. */
 static uint64_t fs_reparse_reply(MimeVm *vm, MimeFsOpen *req, const char *path, size_t through, int component)
@@ -729,6 +783,16 @@ static int openat2_quiet(const char *path, uint64_t flags)
 }
 #endif
 
+static bool path_is_user_profile(MimeVm *vm, uint32_t volume, const char *path)
+{
+  if (volume != MIME_FS_VOLUME_SYSTEM || !vm->boot->user_name[0])
+    return false;
+  char expected[MIME_PATH_MAX];
+  snprintf(expected, sizeof(expected), "%s/Users/%s", vm->paths->drive_c,
+           vm->boot->user_name);
+  return !strcasecmp(path, expected);
+}
+
 static uint64_t fs_open(MimeVm *vm, MimeFsOpen *req)
 {
     char path[MIME_PATH_MAX];
@@ -743,7 +807,8 @@ static uint64_t fs_open(MimeVm *vm, MimeFsOpen *req)
         uint32_t chars = mime_fs_guest_name(vm, req->volume, path, name, MIME_ARRAY_COUNT(name));
         if (!chars || chars >= MIME_ARRAY_COUNT(name))
             return MIME_HC_STATUS_INVALID;
-        uint64_t status = fs_open_path(vm, req, path);
+        bool is_profile = path_is_user_profile(vm, req->volume, path);
+        uint64_t status = fs_open_path(vm, req, path, is_profile);
         if (status == MIME_HC_STATUS_OK) {
             memcpy(req->path, name, chars * sizeof(uint16_t));
             req->path_chars = chars;
@@ -752,7 +817,11 @@ static uint64_t fs_open(MimeVm *vm, MimeFsOpen *req)
     }
     size_t root_len = 0;
     int depth = 0;
-    if (!build_host_path(vm, req->volume, req->path, req->path_chars, path, sizeof(path), &root_len, &depth))
+    int prefix_comps = 0;
+    bool is_profile = false;
+    if (!build_host_path(vm, req->volume, req->path, req->path_chars, path,
+                         sizeof(path), &root_len, &depth, &prefix_comps,
+                         &is_profile))
         return MIME_HC_STATUS_INVALID;
 #ifdef __linux__
     /*
@@ -800,6 +869,7 @@ static uint64_t fs_open(MimeVm *vm, MimeFsOpen *req)
                 MimeFsHandle *fh = mime_xcalloc(1, sizeof(*fh));
                 fh->fd = fd;
                 fh->is_dir = S_ISDIR(ms.st.st_mode);
+                fh->is_user_profile = is_profile && fh->is_dir;
                 fh->volume = req->volume;
                 fh->no_access_update = (req->flags & MIME_FS_OPEN_NO_ACCESS_TIME) != 0;
                 fh->host_path = mime_xstrdup(path);
@@ -824,13 +894,17 @@ static uint64_t fs_open(MimeVm *vm, MimeFsOpen *req)
         match_case(path, root_len);
     /* a link in the path is for the guest to follow, which it does by opening the name its target gives. */
     size_t through;
-    int component = mime_fs_find_link(path, root_len, (req->flags & MIME_FS_OPEN_REPARSE_POINT) != 0, &through);
+    int component = mime_fs_find_link(
+        path, root_len, (req->flags & MIME_FS_OPEN_REPARSE_POINT) != 0,
+        &through);
     if (component)
-        return fs_reparse_reply(vm, req, path, through, component);
-    return fs_open_path(vm, req, path);
+      return fs_reparse_reply(vm, req, path, through,
+                              component + prefix_comps);
+    return fs_open_path(vm, req, path, is_profile);
 }
 
-static uint64_t fs_open_path(MimeVm *vm, MimeFsOpen *req, const char *path)
+static uint64_t fs_open_path(MimeVm *vm, MimeFsOpen *req, const char *path,
+                             bool is_profile)
 {
     MimeFsStat ms;
     struct stat st;
@@ -962,7 +1036,7 @@ static uint64_t fs_open_path(MimeVm *vm, MimeFsOpen *req, const char *path)
                 mime_fswatch_self(path, MIME_FSWATCH_UNDO_CREATE);
                 /* another opener made the file between the look and the create, so the one that is there is opened. */
                 if (error == EEXIST && req->disposition != MIME_FS_DISP_CREATE)
-                    return fs_open_path(vm, req, path);
+                  return fs_open_path(vm, req, path, is_profile);
                 req->action_out = error == ENOENT ? 1 : 0;
                 errno = error;
             }
@@ -1004,6 +1078,7 @@ opened:
     MimeFsHandle *fh = mime_xcalloc(1, sizeof(*fh));
     fh->fd = fd;
     fh->is_dir = S_ISDIR(st.st_mode);
+    fh->is_user_profile = is_profile && fh->is_dir;
     fh->volume = req->volume;
     fh->no_access_update = (req->flags & MIME_FS_OPEN_NO_ACCESS_TIME) != 0;
     fh->host_path = mime_xstrdup(path);
@@ -1074,91 +1149,216 @@ static bool host_name_matches(const uint16_t *pat, uint32_t plen, const uint16_t
     return p == plen;
 }
 
-static void load_dir(MimeFsHandle *fh, const uint16_t *pat, uint32_t plen)
+static bool has_dirent_name(const MimeFsDirEntry *entries, uint32_t count,
+                            const uint16_t *wname, uint32_t wlen)
 {
-    bool filter = false, literal = false;
-    if (pat && plen) {
-        bool ascii = true, wildcard = false;
-        for (uint32_t i = 0; i < plen; i++) {
-            uint16_t c = pat[i];
-            if (c >= 0x80) {
-                ascii = false;
-                break;
-            }
-            if (c == '*' || c == '?' || c == '<' || c == '>' || c == '"')
-                wildcard = true;
-        }
-        if (ascii) {
-            bool all = (plen == 1 && pat[0] == '*') ||
-                       (plen == 3 && pat[0] == '*' && pat[1] == '.' && pat[2] == '*');
-            filter = !all;
-            literal = !wildcard;
-        }
+  for (uint32_t i = 0; i < count; i++) {
+    if (entries[i].name_chars != wlen)
+      continue;
+    bool same = true;
+    for (uint32_t j = 0; j < wlen; j++) {
+      if (ascii_upper(entries[i].name[j]) != ascii_upper(wname[j])) {
+        same = false;
+        break;
+      }
     }
-
-    if (literal) {
-        char leaf[1024];
-        mime_utf16_to_utf8(leaf, sizeof(leaf), pat, plen);
-        if (!leaf[0] || strchr(leaf, '/') || !strcmp(leaf, ".") || !strcmp(leaf, ".."))
-            return;
-        char full[MIME_PATH_MAX];
-        mime_path_join(full, sizeof(full), fh->host_path, leaf);
-        const char *matched = leaf;
-        char found[1024];
-        MimeFsStat st;
-        if (mime_fs_lstat(full, &st) != 0) {
-            if (!mime_fs_find_entry(fh->host_path, leaf, found, sizeof(found)))
-                return;
-            mime_path_join(full, sizeof(full), fh->host_path, found);
-            if (mime_fs_lstat(full, &st) != 0)
-                return;
-            matched = found;
-        }
-        MimeFsDirEntry *entries = mime_xcalloc(1, sizeof(MimeFsDirEntry));
-        fill_info(&st, full, -1, matched, &entries[0].info);
-        entries[0].name_chars = (uint32_t)mime_utf8_to_utf16(entries[0].name, MIME_ARRAY_COUNT(entries[0].name), matched);
-        fh->dir_entries = entries;
-        fh->dir_count = 1;
-        return;
-    }
-
-    DIR *dir = opendir_quiet(fh->host_path);
-    if (!dir)
-        return;
-    int dfd = dirfd(dir);
-    uint32_t capacity = filter ? 32 : 64;
-    MimeFsDirEntry *entries = mime_xmalloc(capacity * sizeof(MimeFsDirEntry));
-    uint32_t count = 0;
-    struct dirent *e;
-    while ((e = readdir(dir))) {
-        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
-            continue;
-        uint16_t wname[256];
-        uint32_t wlen = (uint32_t)mime_utf8_to_utf16(wname, MIME_ARRAY_COUNT(wname), e->d_name);
-        if (filter && !host_name_matches(pat, plen, wname, wlen))
-            continue;
-        MimeFsStat st;
-        if (mime_fs_lstat_at(dfd, e->d_name, &st) != 0)
-            continue;
-        char full[MIME_PATH_MAX];
-        mime_path_join(full, sizeof(full), fh->host_path, e->d_name);
-        if (count == capacity) {
-            capacity *= 2;
-            entries = mime_xrealloc(entries, capacity * sizeof(MimeFsDirEntry));
-        }
-        MimeFsDirEntry *de = &entries[count++];
-        memset(de, 0, sizeof(*de));
-        fill_info(&st, full, -1, e->d_name, &de->info);
-        de->name_chars = wlen;
-        memcpy(de->name, wname, wlen * sizeof(uint16_t));
-    }
-    closedir(dir);
-    if (count > 1)
-        qsort(entries, count, sizeof(MimeFsDirEntry), dirent_cmp);
-    fh->dir_entries = entries;
-    fh->dir_count = count;
+    if (same)
+      return true;
+  }
+  return false;
 }
 
+static void append_dirent(MimeFsDirEntry **entries, uint32_t *count,
+                          uint32_t *capacity, const MimeFsStat *st,
+                          const char *full, const char *name,
+                          const uint16_t *wname, uint32_t wlen)
+{
+  if (*count == *capacity) {
+    *capacity *= 2;
+    *entries = mime_xrealloc(*entries, *capacity * sizeof(MimeFsDirEntry));
+  }
+  MimeFsDirEntry *de = &(*entries)[(*count)++];
+  memset(de, 0, sizeof(*de));
+  fill_info(st, full, -1, name, &de->info);
+  de->name_chars = wlen;
+  memcpy(de->name, wname, wlen * sizeof(uint16_t));
+}
+
+static const char *profile_xdg_dir(MimeVm *vm, const char *name,
+                                   const char **win_name_out)
+{
+  for (size_t i = 0; i < MIME_XDG_DIR_COUNT; i++) {
+    const char *wname = mime_xdg_win_name(i);
+    const char *xdg = vm->paths->xdg_dirs[i];
+    if (wname && !strcasecmp(name, wname) && xdg[0] && mime_dir_exists(xdg)) {
+      if (win_name_out)
+        *win_name_out = wname;
+      return xdg;
+    }
+  }
+  return nullptr;
+}
+
+static void load_dir(MimeVm *vm, MimeFsHandle *fh, const uint16_t *pat,
+                     uint32_t plen)
+{
+  bool filter = false, literal = false;
+  if (pat && plen) {
+    bool ascii = true, wildcard = false;
+    for (uint32_t i = 0; i < plen; i++) {
+      uint16_t c = pat[i];
+      if (c >= 0x80) {
+        ascii = false;
+        break;
+      }
+      if (c == '*' || c == '?' || c == '<' || c == '>' || c == '"')
+        wildcard = true;
+    }
+    if (ascii) {
+      bool all = (plen == 1 && pat[0] == '*') ||
+                 (plen == 3 && pat[0] == '*' && pat[1] == '.' && pat[2] == '*');
+      filter = !all;
+      literal = !wildcard;
+    }
+  }
+
+  if (literal) {
+    char leaf[1024];
+    mime_utf16_to_utf8(leaf, sizeof(leaf), pat, plen);
+    if (!leaf[0] || strchr(leaf, '/') || !strcmp(leaf, ".") ||
+        !strcmp(leaf, ".."))
+      return;
+    char full[MIME_PATH_MAX];
+    const char *matched = leaf;
+    char found[1024];
+    MimeFsStat st;
+    bool hit = false;
+    if (fh->is_user_profile && vm->paths->home[0] &&
+        !mime_paths_is_win_private(leaf)) {
+      const char *wname = nullptr;
+      const char *xdg = profile_xdg_dir(vm, leaf, &wname);
+      if (xdg && mime_fs_stat(xdg, &st) == 0) {
+        mime_strlcpy(full, xdg, sizeof(full));
+        matched = wname;
+        hit = true;
+      }
+      else {
+        mime_path_join(full, sizeof(full), vm->paths->home, leaf);
+        if (mime_fs_lstat(full, &st) == 0) {
+          hit = true;
+        }
+        else if (mime_fs_find_entry(vm->paths->home, leaf, found,
+                                    sizeof(found))) {
+          mime_path_join(full, sizeof(full), vm->paths->home, found);
+          if (mime_fs_lstat(full, &st) == 0) {
+            matched = found;
+            hit = true;
+          }
+        }
+      }
+    }
+    if (!hit) {
+      mime_path_join(full, sizeof(full), fh->host_path, leaf);
+      if (mime_fs_lstat(full, &st) != 0) {
+        if (!mime_fs_find_entry(fh->host_path, leaf, found, sizeof(found)))
+          return;
+        mime_path_join(full, sizeof(full), fh->host_path, found);
+        if (mime_fs_lstat(full, &st) != 0)
+          return;
+        matched = found;
+      }
+    }
+    MimeFsDirEntry *entries = mime_xcalloc(1, sizeof(MimeFsDirEntry));
+    fill_info(&st, full, -1, matched, &entries[0].info);
+    entries[0].name_chars = (uint32_t)mime_utf8_to_utf16(
+        entries[0].name, MIME_ARRAY_COUNT(entries[0].name), matched);
+    fh->dir_entries = entries;
+    fh->dir_count = 1;
+    return;
+  }
+
+  DIR *dir = opendir_quiet(fh->host_path);
+  if (!dir)
+    return;
+  int dfd = dirfd(dir);
+  uint32_t capacity = filter ? 32 : 64;
+  MimeFsDirEntry *entries = mime_xmalloc(capacity * sizeof(MimeFsDirEntry));
+  uint32_t count = 0;
+  struct dirent *e;
+  while ((e = readdir(dir))) {
+    if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+      continue;
+    uint16_t wname[256];
+    uint32_t wlen = (uint32_t)mime_utf8_to_utf16(
+        wname, MIME_ARRAY_COUNT(wname), e->d_name);
+    if (filter && !host_name_matches(pat, plen, wname, wlen))
+      continue;
+    MimeFsStat st;
+    const char *xdg = (fh->is_user_profile && vm->paths->home[0])
+                          ? profile_xdg_dir(vm, e->d_name, nullptr)
+                          : nullptr;
+    if (xdg && mime_fs_stat(xdg, &st) == 0) {
+      append_dirent(&entries, &count, &capacity, &st, xdg, e->d_name, wname,
+                    wlen);
+      continue;
+    }
+    if (mime_fs_lstat_at(dfd, e->d_name, &st) != 0)
+      continue;
+    char full[MIME_PATH_MAX];
+    mime_path_join(full, sizeof(full), fh->host_path, e->d_name);
+    append_dirent(&entries, &count, &capacity, &st, full, e->d_name, wname,
+                  wlen);
+  }
+  closedir(dir);
+
+  if (fh->is_user_profile && vm->paths->home[0]) {
+    for (size_t i = 0; i < MIME_XDG_DIR_COUNT; i++) {
+      const char *wname_utf8 = mime_xdg_win_name(i);
+      const char *xdg = vm->paths->xdg_dirs[i];
+      if (!wname_utf8 || !xdg[0] || !mime_dir_exists(xdg))
+        continue;
+      uint16_t wname[256];
+      uint32_t wlen = (uint32_t)mime_utf8_to_utf16(
+          wname, MIME_ARRAY_COUNT(wname), wname_utf8);
+      if (filter && !host_name_matches(pat, plen, wname, wlen))
+        continue;
+      if (has_dirent_name(entries, count, wname, wlen))
+        continue;
+      MimeFsStat st;
+      if (mime_fs_stat(xdg, &st) == 0)
+        append_dirent(&entries, &count, &capacity, &st, xdg, wname_utf8, wname,
+                      wlen);
+    }
+    DIR *hdir = opendir_quiet(vm->paths->home);
+    if (hdir) {
+      int hdfd = dirfd(hdir);
+      while ((e = readdir(hdir))) {
+        if (e->d_name[0] == '.' || mime_paths_is_win_private(e->d_name))
+          continue;
+        uint16_t wname[256];
+        uint32_t wlen = (uint32_t)mime_utf8_to_utf16(
+            wname, MIME_ARRAY_COUNT(wname), e->d_name);
+        if (filter && !host_name_matches(pat, plen, wname, wlen))
+          continue;
+        if (has_dirent_name(entries, count, wname, wlen))
+          continue;
+        MimeFsStat st;
+        if (mime_fs_lstat_at(hdfd, e->d_name, &st) != 0)
+          continue;
+        char full[MIME_PATH_MAX];
+        mime_path_join(full, sizeof(full), vm->paths->home, e->d_name);
+        append_dirent(&entries, &count, &capacity, &st, full, e->d_name, wname,
+                      wlen);
+      }
+      closedir(hdir);
+    }
+  }
+
+  if (count > 1)
+    qsort(entries, count, sizeof(MimeFsDirEntry), dirent_cmp);
+  fh->dir_entries = entries;
+  fh->dir_count = count;
+}
 
 /*
  * store guest security descriptors in file extended attributes so they survive renames and restarts.
@@ -1459,13 +1659,26 @@ static uint64_t fs_rename(MimeVm *vm, const uint64_t a[8])
         *slash = 0;
     }
     const char *dir_path = dir ? dir->host_path : own_dir;
-    const uint16_t *wide = a[4] && a[4] < 256 ? mime_vm_phys(vm, a[3], a[4] * 2) : nullptr;
+    const uint16_t *wide =
+        a[4] && a[4] < 256 ? mime_vm_phys(vm, a[3], a[4] * 2) : nullptr;
     if (!wide)
-        return MIME_HC_STATUS_INVALID;
+      return MIME_HC_STATUS_INVALID;
     char leaf[1024];
     mime_utf16_to_utf8(leaf, sizeof(leaf), wide, a[4]);
-    if (!leaf[0] || strchr(leaf, '/') || !strcmp(leaf, ".") || !strcmp(leaf, ".."))
-        return MIME_HC_STATUS_INVALID;
+    if (!leaf[0] || strchr(leaf, '/') || !strcmp(leaf, ".") ||
+        !strcmp(leaf, ".."))
+      return MIME_HC_STATUS_INVALID;
+    if (dir && dir->is_user_profile && vm->paths->home[0] &&
+        !mime_paths_is_win_private(leaf)) {
+      size_t hlen = strlen(vm->paths->home);
+      size_t clen = strlen(vm->paths->drive_c);
+      bool in_home = !strncmp(src->host_path, vm->paths->home, hlen) &&
+                     (src->host_path[hlen] == '/' || !src->host_path[hlen]);
+      bool in_c = !strncmp(src->host_path, vm->paths->drive_c, clen) &&
+                  (src->host_path[clen] == '/' || !src->host_path[clen]);
+      if (in_home && !in_c)
+        dir_path = vm->paths->home;
+    }
     bool replace = (a[5] & MIME_FS_RENAME_REPLACE) != 0;
 
     struct stat from;
@@ -1777,7 +1990,6 @@ uint64_t mime_fs_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
             status = MIME_HC_STATUS_INVALID;
             break;
         }
-        /* the volume of the file asked about, so Z:\home tells the free space of /home and not of /. */
         MimeFsHandle *fh = get_handle(vm, a[3]);
         struct statfs volume;
         if ((fh && fh->volume == a[1] && fh->fd >= 0 ? fstatfs(fh->fd, &volume) : statfs(root[0] ? root : "/", &volume)) != 0) {
@@ -1827,7 +2039,7 @@ uint64_t mime_fs_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
             const uint16_t *pat = (a[2] == 0 && a[5] && a[6] && a[6] <= 260)
                                       ? mime_vm_phys(vm, a[5], a[6] * sizeof(uint16_t))
                                       : nullptr;
-            load_dir(fh, pat, pat ? (uint32_t)a[6] : 0);
+            load_dir(vm, fh, pat, pat ? (uint32_t)a[6] : 0);
         }
         uint64_t n = 0;
         while (n < want && a[2] + n < fh->dir_count) {
@@ -1998,15 +2210,10 @@ uint64_t mime_fs_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
         status = mime_fs_drives(vm, a[1], a[2], &regs[1]);
         break;
     case MIME_HC_FS_SYNC: {
-        /* flush guest writes to the disk beyond the host page cache, at shutdown or for a volume flush. Z: spans every mount. */
-        if (a[1] == MIME_FS_VOLUME_HOST) {
-            sync();
-            break;
-        }
         char root[MIME_PATH_MAX];
         if (!mime_fs_volume_root(vm, (uint32_t)a[1], root, sizeof(root))) {
-            status = MIME_HC_STATUS_INVALID;
-            break;
+          status = MIME_HC_STATUS_INVALID;
+          break;
         }
         int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0) {

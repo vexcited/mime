@@ -9,6 +9,8 @@
 
 static pthread_rwlock_t g_lock = PTHREAD_RWLOCK_INITIALIZER;
 static MimeHostDrive g_drives[MIME_FS_MAX_DRIVES];
+static MimeBootDrive g_drive_info[MIME_FS_MAX_DRIVES];
+static uint32_t g_has_drive[MIME_FS_MAX_DRIVES];
 static size_t g_count;
 static MimeVm *g_vm;
 static bool g_stopped;
@@ -26,17 +28,32 @@ static bool same(const MimeHostDrive *a, size_t a_count, const MimeHostDrive *b,
 
 static bool rescan(void)
 {
-    MimeHostDrive *found = mime_xcalloc(MIME_FS_MAX_DRIVES, sizeof(*found));
-    size_t count = mime_drives_scan(g_vm->paths, true, found, MIME_FS_MAX_DRIVES);
-    pthread_rwlock_wrlock(&g_lock);
-    bool changed = !same(g_drives, g_count, found, count);
-    if (changed) {
-        memcpy(g_drives, found, count * sizeof(*found));
-        g_count = count;
-    }
-    pthread_rwlock_unlock(&g_lock);
-    free(found);
-    return changed;
+  MimeHostDrive *found = mime_xcalloc(MIME_FS_MAX_DRIVES, sizeof(*found));
+  MimeBootDrive *infos = mime_xcalloc(MIME_FS_MAX_DRIVES, sizeof(*infos));
+  uint32_t *has = mime_xcalloc(MIME_FS_MAX_DRIVES, sizeof(*has));
+  size_t count =
+      mime_drives_scan(g_vm->paths, true, found, MIME_FS_MAX_DRIVES);
+  for (size_t i = 0; i < count; i++) {
+    mime_host_drive_info(found[i].root, &infos[i]);
+    has[i] = (infos[i].model[0] || infos[i].size_bytes) ? 1u : 0u;
+  }
+  pthread_rwlock_wrlock(&g_lock);
+  bool changed = !same(g_drives, g_count, found, count);
+  if (changed) {
+    memcpy(g_drives, found, count * sizeof(*found));
+    memcpy(g_drive_info, infos, count * sizeof(*infos));
+    memcpy(g_has_drive, has, count * sizeof(*has));
+    g_count = count;
+  }
+  else {
+    memcpy(g_drive_info, infos, count * sizeof(*infos));
+    memcpy(g_has_drive, has, count * sizeof(*has));
+  }
+  pthread_rwlock_unlock(&g_lock);
+  free(has);
+  free(infos);
+  free(found);
+  return changed;
 }
 
 static void tell_guest(void)
@@ -101,22 +118,24 @@ void mime_fs_drives_stop(void)
 
 bool mime_fs_volume_root(MimeVm *vm, uint32_t volume, char *out, size_t size)
 {
-    if (volume == MIME_FS_VOLUME_SYSTEM || volume == MIME_FS_VOLUME_HOST) {
-        mime_strlcpy(out, volume == MIME_FS_VOLUME_SYSTEM ? vm->paths->drive_c : "", size);
-        return true;
+  if (volume == MIME_FS_VOLUME_SYSTEM) {
+    mime_strlcpy(out, vm->paths->drive_c, size);
+    return true;
+  }
+  if (volume < MIME_FS_VOLUME_DRIVE + MIME_FS_DRIVE_FIRST - 'A' ||
+      volume > MIME_FS_VOLUME_DRIVE + MIME_FS_DRIVE_LAST - 'A')
+    return false;
+  char letter = (char)('A' + volume - MIME_FS_VOLUME_DRIVE);
+  bool found = false;
+  pthread_rwlock_rdlock(&g_lock);
+  for (size_t i = 0; i < g_count && !found; i++) {
+    if (g_drives[i].letter == letter) {
+      mime_strlcpy(out, g_drives[i].root, size);
+      found = true;
     }
-    if (volume < MIME_FS_VOLUME_DRIVE + MIME_FS_DRIVE_FIRST - 'A' || volume > MIME_FS_VOLUME_DRIVE + MIME_FS_DRIVE_LAST - 'A')
-        return false;
-    char letter = (char)('A' + volume - MIME_FS_VOLUME_DRIVE);
-    bool found = false;
-    pthread_rwlock_rdlock(&g_lock);
-    for (size_t i = 0; i < g_count && !found; i++)
-        if (g_drives[i].letter == letter) {
-            mime_strlcpy(out, g_drives[i].root, size);
-            found = true;
-        }
-    pthread_rwlock_unlock(&g_lock);
-    return found;
+  }
+  pthread_rwlock_unlock(&g_lock);
+  return found;
 }
 
 uint64_t mime_fs_drives(MimeVm *vm, uint64_t pa, uint64_t capacity, uint64_t *count)
@@ -129,11 +148,14 @@ uint64_t mime_fs_drives(MimeVm *vm, uint64_t pa, uint64_t capacity, uint64_t *co
     pthread_rwlock_rdlock(&g_lock);
     size_t n = MIME_MIN(g_count, capacity);
     for (size_t i = 0; i < n; i++) {
-        memset(&out[i], 0, sizeof(out[i]));
-        out[i].volume = MIME_FS_VOLUME_DRIVE + (uint32_t)(g_drives[i].letter - 'A');
-        out[i].serial = g_drives[i].serial;
-        out[i].flags = g_drives[i].flags;
-        mime_strlcpy(out[i].label, g_drives[i].label, sizeof(out[i].label));
+      memset(&out[i], 0, sizeof(out[i]));
+      out[i].volume =
+          MIME_FS_VOLUME_DRIVE + (uint32_t)(g_drives[i].letter - 'A');
+      out[i].serial = g_drives[i].serial;
+      out[i].flags = g_drives[i].flags;
+      out[i].has_drive = g_has_drive[i];
+      mime_strlcpy(out[i].label, g_drives[i].label, sizeof(out[i].label));
+      out[i].drive = g_drive_info[i];
     }
     *count = g_count;
     pthread_rwlock_unlock(&g_lock);
@@ -142,12 +164,18 @@ uint64_t mime_fs_drives(MimeVm *vm, uint64_t pa, uint64_t capacity, uint64_t *co
 
 bool mime_fs_letter_root(MimeVm *vm, char letter, char *out, size_t size)
 {
-    letter = (char)(letter & ~0x20);
-    if (letter < 'A' || letter > 'Z')
-        return false;
-    uint32_t volume = letter == 'C' ? MIME_FS_VOLUME_SYSTEM :
-                      letter == 'Z' ? MIME_FS_VOLUME_HOST : MIME_FS_VOLUME_DRIVE + (uint32_t)(letter - 'A');
-    return mime_fs_volume_root(vm, volume, out, size);
+  letter = (char)(letter & ~0x20);
+  uint32_t volume;
+  if (letter == 'C') {
+    volume = MIME_FS_VOLUME_SYSTEM;
+  }
+  else if (letter >= MIME_FS_DRIVE_FIRST && letter <= MIME_FS_DRIVE_LAST) {
+    volume = MIME_FS_VOLUME_DRIVE + (uint32_t)(letter - 'A');
+  }
+  else {
+    return false;
+  }
+  return mime_fs_volume_root(vm, volume, out, size);
 }
 
 char mime_fs_drive_of(const char *host, size_t *root_length)

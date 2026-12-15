@@ -41,27 +41,33 @@ void mime_logv(MimeLogLevel level, const char *fmt, va_list ap);
 #define mime_warn(...) mime_log(MIME_LOG_WARN, __VA_ARGS__)
 #define mime_error(...) mime_log(MIME_LOG_ERROR, __VA_ARGS__)
 
-/* paths.c, XDG base directories. */
+#define MIME_XDG_DIR_COUNT 6
+
 typedef struct MimePaths {
-    char config[MIME_PATH_MAX];  /* $XDG_CONFIG_HOME/mime */
-    char data[MIME_PATH_MAX];    /* $XDG_DATA_HOME/mime */
-    char state[MIME_PATH_MAX];   /* $XDG_STATE_HOME/mime */
-    char cache[MIME_PATH_MAX];   /* $XDG_CACHE_HOME/mime */
-    char runtime[MIME_PATH_MAX]; /* $XDG_RUNTIME_DIR/com.vexcited.mime */
-    char drive_c[MIME_PATH_MAX]; /* data/drive_c */
-    char socket[MIME_PATH_MAX];  /* runtime/mime.sock */
-    char pidfile[MIME_PATH_MAX]; /* runtime/mime.pid */
-    char lockfile[MIME_PATH_MAX]; /* runtime/mime.lock; other XDG directories give another machine. */
-    char logfile[MIME_PATH_MAX]; /* state/vmm.log */
-    char exe_dir[MIME_PATH_MAX];  /* directory of the running mime binary. */
+  char config[MIME_PATH_MAX];
+  char data[MIME_PATH_MAX];
+  char state[MIME_PATH_MAX];
+  char cache[MIME_PATH_MAX];
+  char runtime[MIME_PATH_MAX];
+  char drive_c[MIME_PATH_MAX];
+  char socket[MIME_PATH_MAX];
+  char pidfile[MIME_PATH_MAX];
+  char lockfile[MIME_PATH_MAX];
+  char logfile[MIME_PATH_MAX];
+  char exe_dir[MIME_PATH_MAX];
+  char home[MIME_PATH_MAX];
+  char xdg_dirs[MIME_XDG_DIR_COUNT][MIME_PATH_MAX];
 } MimePaths;
 
 bool mime_paths_init(MimePaths *paths);
 bool mime_paths_ensure(const MimePaths *paths);
-/* maps a host path to the guest: drive_c becomes C:, a host drive its letter, everything else Z:. */
-void mime_paths_to_guest(const MimePaths *paths, const char *host, char *out, size_t size);
-/* the reverse, for paths on C:, Z: or a host drive with either separator; the result never leaves the drive. */
-bool mime_paths_to_host(const MimePaths *paths, const char *guest, char *out, size_t size);
+const char *mime_xdg_win_name(size_t index);
+bool mime_paths_is_win_private(const char *name);
+bool mime_paths_user_name(const MimePaths *paths, char *out, size_t size);
+bool mime_paths_to_guest(const MimePaths *paths, const char *host, char *out,
+                         size_t size);
+bool mime_paths_to_host(const MimePaths *paths, const char *guest, char *out,
+                        size_t size);
 
 /* drives.c: a drive the host mounted, as the guest sees it. */
 typedef struct MimeHostDrive {
@@ -74,8 +80,8 @@ typedef struct MimeHostDrive {
 
 /* the host's drives that have a letter, ordered by mount point. assign gives letters to new ones and records them. */
 size_t mime_drives_scan(const MimePaths *paths, bool assign, MimeHostDrive *out, size_t max);
-/* the host directory of a guest drive: drive_c for C:, "" for Z: and the mount point of a host drive. */
-bool mime_paths_drive_root(const MimePaths *paths, char letter, char *out, size_t size);
+bool mime_paths_drive_root(const MimePaths *paths, char letter, char *out,
+                           size_t size);
 /* manifest execution level: 0 absent, 1 asInvoker, 2 highestAvailable, 3 requireAdministrator. */
 uint32_t mime_pe_run_level(const char *path);
 /* the paths of the running machine process. */

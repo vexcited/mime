@@ -456,15 +456,35 @@ static void each_route(Config *c, const struct nlmsghdr *h)
     add_route(c, index, m->rtm_family, destination, m->rtm_dst_len, gateway, metric, origin);
 }
 
-/* caches (vendor, device) -> PCI description looked up from /usr/share/hwdata/pci.ids. */
+static void lookup_usb_nic_name(const char *ifname, char *out, size_t size)
+{
+  char mfg[64] = {}, prod[64] = {};
+  if (!sys_read(ifname, "device/../product", prod, sizeof(prod)))
+    return;
+  prod[strcspn(prod, "\r\n")] = 0;
+  if (!prod[0])
+    return;
+  if (sys_read(ifname, "device/../manufacturer", mfg, sizeof(mfg))) {
+    mfg[strcspn(mfg, "\r\n")] = 0;
+    if (mfg[0] && strncasecmp(prod, mfg, strlen(mfg)) != 0) {
+      snprintf(out, size, "%s %s", mfg, prod);
+      return;
+    }
+  }
+  mime_strlcpy(out, prod, size);
+}
+
 static void lookup_pci_nic_name(const char *ifname, char *out, size_t size)
 {
     if (!size)
         return;
     out[0] = 0;
     char vbuf[32] = {}, dbuf[32] = {};
-    if (!sys_read(ifname, "device/vendor", vbuf, sizeof(vbuf)) || !sys_read(ifname, "device/device", dbuf, sizeof(dbuf)))
-        return;
+    if (!sys_read(ifname, "device/vendor", vbuf, sizeof(vbuf)) ||
+        !sys_read(ifname, "device/device", dbuf, sizeof(dbuf))) {
+      lookup_usb_nic_name(ifname, out, size);
+      return;
+    }
     unsigned int vid = (unsigned int)strtoul(vbuf, nullptr, 16);
     unsigned int did = (unsigned int)strtoul(dbuf, nullptr, 16);
     if (!vid || !did)
@@ -614,6 +634,13 @@ static void each_link(Config *c, const struct nlmsghdr *h)
         long mbps = strtol(text, nullptr, 10);
         if (mbps > 0)
             l->speed = (uint64_t)mbps * 1000000;
+    }
+    if (sys_read(l->name, "duplex", text, sizeof(text))) {
+        text[strcspn(text, "\r\n")] = 0;
+        if (!strcmp(text, "full"))
+            l->duplex = 2;
+        else if (!strcmp(text, "half"))
+            l->duplex = 1;
     }
     if (l->type == MIME_NET_LINK_WIRELESS && !l->speed) {
         int probe = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -781,6 +808,39 @@ static void read_neighbors(Config *c)
     netlink_dump(c, RTM_GETNEIGH, AF_INET, each_neighbor);
     netlink_dump(c, RTM_GETNEIGH, AF_INET6, each_neighbor);
 }
+
+static bool is_host_container_if(const char *name)
+{
+  static const char *const prefixes[] = {
+    "docker", "virbr", "veth", "br-", "podman", "cni", "lxc",
+  };
+  for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+    size_t n = strlen(prefixes[i]);
+    if (strncmp(name, prefixes[i], n) == 0)
+      return true;
+  }
+  return false;
+}
+
+static bool has_default_route(const Config *c, uint32_t index)
+{
+  for (uint32_t i = 0; i < c->head.routes; i++)
+    if (c->routes[i].index == index && c->routes[i].prefix == 0)
+      return true;
+  return false;
+}
+
+static void filter_host_virtual_links(Config *c)
+{
+  uint32_t kept = 0;
+  for (uint32_t i = 0; i < c->head.links; i++) {
+    if (is_host_container_if(c->links[i].name) &&
+        !has_default_route(c, c->links[i].index))
+      continue;
+    c->links[kept++] = c->links[i];
+  }
+  c->head.links = kept;
+}
 #endif
 
 /* ------------------------------------------------------------ the hypercall. */
@@ -804,6 +864,7 @@ uint64_t mime_net_config(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *value
     read_addresses(c);
     read_routes(c);
 #ifndef __APPLE__
+    filter_host_virtual_links(c);
     read_neighbors(c);
 #endif
     read_resolver(c);
