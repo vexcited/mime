@@ -353,22 +353,37 @@ static WORD rr_data_length(const DNS_RR *rr)
       return (WORD)sizeof(DNS_SOA_DATA);
     case DNS_TYPE_SRV:
       return (WORD)sizeof(DNS_SRV_DATA);
+    case DNS_TYPE_HINFO:
     case DNS_TYPE_TXT:
-      return (WORD)(sizeof(DWORD) + rr->count * sizeof(PVOID));
+      return (WORD)(offsetof(DNS_TXT_DATA, pStringArray) +
+                    rr->count * sizeof(PVOID));
     default:
       return (WORD)(sizeof(DWORD) + rr->count);
   }
 }
 
-/* encodes a DNS_RECORD linked list matching windows dnsrslvr @1584. */
+/* dnsapi checks the pointer and data flags before accepting RPC records. */
+#define DNS_RPC_NESTED_DATA 0x1000
+#define DNS_RPC_OWNER_NAME 0x2000
+#define DNS_RPC_VARIABLE_DATA 0x4000
+
 static void ndr_w_rr(NDR_WRITER *w, const DNS_RR *rr)
 {
+  DWORD flags = (rr->section & 3u) | ((DWORD)DnsCharSetUnicode << 3);
+  if (rr->name)
+    flags |= DNS_RPC_OWNER_NAME;
+  if (rr->host || rr->admin)
+    flags |= DNS_RPC_NESTED_DATA;
+  if (rr->type == DNS_TYPE_TXT || rr->type == DNS_TYPE_HINFO)
+    flags |= DNS_RPC_NESTED_DATA | DNS_RPC_VARIABLE_DATA;
+  else if (rr->raw)
+    flags |= DNS_RPC_VARIABLE_DATA;
+
   ndr_w_align(w, 8);
   ndr_w_u32(w, rr->next ? ndr_w_ref(w) : 0);
   ndr_w_u32(w, rr->name ? ndr_w_ref(w) : 0);
   ndr_w_u16(w, rr->type);
   ndr_w_u16(w, rr_data_length(rr));
-  DWORD flags = (rr->section & 3u) | ((DWORD)DnsCharSetUnicode << 3);
   ndr_w_u32(w, flags);
   ndr_w_u32(w, rr->ttl);
   ndr_w_u32(w, 0);
@@ -414,9 +429,6 @@ static void ndr_w_rr(NDR_WRITER *w, const DNS_RR *rr)
       ndr_w_u16(w, rr->port);
       ndr_w_u16(w, 0);
       break;
-    case DNS_TYPE_TXT:
-      ndr_w_u32(w, ndr_w_ref(w));
-      break;
     default:
       ndr_w_u32(w, ndr_w_ref(w));
       break;
@@ -454,6 +466,7 @@ static void ndr_w_rr(NDR_WRITER *w, const DNS_RR *rr)
         ndr_w_wstring_utf8(w, rr->admin);
       }
       break;
+    case DNS_TYPE_HINFO:
     case DNS_TYPE_TXT:
       ndr_w_u32(w, rr->count);
       ndr_w_u32(w, rr->count);
