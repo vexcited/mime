@@ -71,6 +71,7 @@ void mime_spinner_clear(MimeSpinner *sp);
                                                      const char *fmt, ...);
 
 typedef struct MimeProgress {
+  const char *item;
   char label[96];
   char unit[24];
   uint64_t total;
@@ -84,6 +85,7 @@ typedef struct MimeProgress {
   double rate_bps;
   unsigned frame;
   bool is_bytes;
+  bool terminal;
   bool active;
 } MimeProgress;
 

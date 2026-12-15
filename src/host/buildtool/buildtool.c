@@ -1,3 +1,6 @@
+#include "../../include/mime/abi.h"
+#include "../rom_hardware.h"
+
 #include <ctype.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -5,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 static void die(const char *msg) {
@@ -465,6 +469,44 @@ static char *to_lower_str(const char *s) {
   return r;
 }
 
+static uint32_t rom_hardware(const char *path) {
+  static const struct {
+    const char *name;
+    uint32_t mask;
+  } files[] = {
+    {"mcupdate_AuthenticAMD.dll", MIME_CPU_AMD},
+    {"amdppm.sys", MIME_CPU_AMD},
+    {"amdwps.sys", MIME_CPU_AMD},
+    {"mcupdate_GenuineIntel.dll", MIME_CPU_INTEL},
+    {"intelppm.sys", MIME_CPU_INTEL},
+    {"intelpep.sys", MIME_CPU_INTEL},
+    {"IntelPMT.sys", MIME_CPU_INTEL},
+    {"processr.sys", MIME_CPU_OTHER},
+    {"atiadlxx.dll", MIME_GPU_AMD},
+    {"atiadlxy.dll", MIME_GPU_AMD},
+    {"amd-vulkan64.json", MIME_GPU_AMD},
+    {"amd-vulkan32.json", MIME_GPU_AMD},
+    {"ControlLib.dll", MIME_GPU_INTEL},
+    {"ControlLib32.dll", MIME_GPU_INTEL},
+    {"igvk64.json", MIME_GPU_INTEL},
+    {"igvk32.json", MIME_GPU_INTEL},
+    {"nvapi64.dll", MIME_GPU_NVIDIA},
+    {"nvapi.dll", MIME_GPU_NVIDIA},
+    {"nv-vk64.json", MIME_GPU_NVIDIA},
+    {"nv-vk32.json", MIME_GPU_NVIDIA},
+    {"vk-icd64.json", MIME_GPU_OTHER},
+    {"vk-icd32.json", MIME_GPU_OTHER},
+  };
+
+  const char *leaf = strrchr(path, '\\');
+  leaf = leaf ? leaf + 1 : path;
+  for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+    if (!strcasecmp(leaf, files[i].name))
+      return files[i].mask;
+  }
+  return 0;
+}
+
 static void emit_rom_entry(Buf *text, size_t *count, const char *path,
     const char *offset, const char *size, const char *genuine_size,
     size_t genuine) {
@@ -486,8 +528,8 @@ static void emit_rom_entry(Buf *text, size_t *count, const char *path,
   }
   char tail[256];
   int n = snprintf(tail, sizeof(tail),
-    "\"\n.space %zu\n.quad %s, %s, %s\n.long %zu, 0\n",
-    pad, offset, size, genuine_size, genuine);
+    "\"\n.space %zu\n.quad %s, %s, %s\n.long %zu, %u\n",
+    pad, offset, size, genuine_size, genuine, rom_hardware(path));
   if (n < 0 || (size_t)n >= sizeof(tail)) {
     die("rom entry buffer overflow");
   }
@@ -530,7 +572,7 @@ static bool is_dual_allowed(const char *key, char **dual_keys, size_t n_dual) {
 static int cmd_rom(int argc, char **argv) {
   if (argc < 2) {
     die("usage: buildtool rom <output.S> --system <sys> --manifest <path>"
-      " --files <list> [--sysx64] [--dual <name>...]");
+      " --files <list> [--sysx64] [--dual <name>...] [--dual-x86 <name>...]");
   }
   const char *output = argv[1];
   const char *system_name = "Linux";
@@ -555,14 +597,27 @@ static int cmd_rom(int argc, char **argv) {
     else if (strcmp(argv[i], "--sysx64") == 0) {
       sysx64 = true;
     }
-    else if (strcmp(argv[i], "--dual") == 0) {
+    else if (!strcmp(argv[i], "--dual") || !strcmp(argv[i], "--dual-x86")) {
+      const char *dir = !strcmp(argv[i], "--dual-x86")
+        ? "windows/syswow64/" : "windows/system32/";
       while (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) {
         const char *name = argv[++i];
         char *low = to_lower_str(name);
-        size_t l = strlen("windows/system32/") + strlen(low);
-        char *key = xmalloc(l + 1);
-        snprintf(key, l + 1, "windows/system32/%s", low);
-        free(low);
+        for (char *p = low; *p; p++) {
+          if (*p == '\\') {
+            *p = '/';
+          }
+        }
+        char *key;
+        if (strncmp(low, "windows/", 8) == 0) {
+          key = low;
+        }
+        else {
+          size_t l = strlen(dir) + strlen(low);
+          key = xmalloc(l + 1);
+          snprintf(key, l + 1, "%s%s", dir, low);
+          free(low);
+        }
         if (n_dual == dual_cap) {
           dual_cap = dual_cap ? dual_cap * 2 : 128;
           dual_keys = xrealloc(dual_keys, dual_cap * sizeof(char *));
@@ -632,9 +687,35 @@ static int cmd_rom(int argc, char **argv) {
           const char *f4 = t3 + 1;
           size_t f4_len = (size_t)((line + llen) - f4);
 
-          bool f3_ok = (f3_len > 6 && memcmp(f3, "image:", 6) == 0 &&
-            is_lower_hex(f3 + 6, f3_len - 6)) || is_hex(f3, f3_len);
-          ok = is_lower_hex(t1 + 1, f2_len) && f3_ok && is_digits(f4, f4_len);
+          bool f3_ok;
+          const char *src = f3;
+          size_t src_len = f3_len;
+          static const char *const prefixes[] = {"nvidia:", "intel:", "amd:", "nuget:"};
+          for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+            size_t n = strlen(prefixes[i]);
+            if (src_len > n && memcmp(src, prefixes[i], n) == 0) {
+              src += n;
+              src_len -= n;
+              break;
+            }
+          }
+          const char *image = memchr(src, ',', src_len);
+          size_t key_len = image ? (size_t)(image - src) : src_len;
+          if (!image && src == f3 && src_len >= 6 &&
+              !memcmp(src, "image:", 6)) {
+            image = src;
+            key_len = 0;
+          }
+          else if (image) {
+            image++;
+          }
+          f3_ok = (key_len ? key_len < 40 && is_hex(src, key_len)
+                           : image == src) &&
+            (!image || (src + src_len - image == 46 &&
+                        !memcmp(image, "image:", 6) &&
+                        is_lower_hex(image + 6, 40)));
+          ok = f2_len == 64 && is_lower_hex(t1 + 1, f2_len) &&
+               f3_ok && is_digits(f4, f4_len);
         }
         if (!ok) {
           fprintf(stderr, "%s: not an entry: %.*s\n",
@@ -673,7 +754,7 @@ static int cmd_rom(int argc, char **argv) {
     }
   }
 
-  if (n_genuine > 1024) {
+  if (n_genuine > MIME_GENUINE_MAX) {
     fprintf(stderr, "%s lists more files than MIME_GENUINE_MAX\n",
       manifest_path);
     exit(1);

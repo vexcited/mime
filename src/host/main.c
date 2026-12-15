@@ -98,7 +98,7 @@ static void usage(void)
 
   mime_ui_section("QUICK START");
   print_example("mime up", "Start Mime and download Windows files once");
-  print_example("mime run notepad", "Open a Windows app");
+  print_example("mime run ~/program.exe", "Open a Windows app");
   print_example("mime run ~/setup.exe", "Install a Windows program");
   putchar('\n');
 }
@@ -142,11 +142,26 @@ int main(int argc, char **argv)
   if (!mime_invoker_drop())
     return 1;
 
+  const char *cmd = argv[1];
+  if (strcmp(cmd, "version") == 0 || strcmp(cmd, "--version") == 0 ||
+      strcmp(cmd, "-v") == 0) {
+    if (mime_ui_stdout_tty())
+      mime_ui_brand(MIME_VERSION_STRING, nullptr);
+    else
+      printf("mime %s\n", MIME_VERSION_STRING);
+
+    return 0;
+  }
+
+  if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0 ||
+      strcmp(cmd, "-h") == 0) {
+    usage();
+    return 0;
+  }
+
   MimePaths paths;
   if (!mime_paths_init(&paths))
     return 1;
-
-  const char *cmd = argv[1];
 
   if (strcmp(cmd, "up") == 0)
     return mime_cmd_up(&paths, argc - 2, argv + 2);
@@ -174,22 +189,6 @@ int main(int argc, char **argv)
 
   if (strcmp(cmd, "config") == 0)
     return mime_cmd_config(&paths, argc - 2, argv + 2);
-
-  if (strcmp(cmd, "version") == 0 || strcmp(cmd, "--version") == 0 ||
-      strcmp(cmd, "-v") == 0) {
-    if (mime_ui_stdout_tty())
-      mime_ui_brand(MIME_VERSION_STRING, nullptr);
-    else
-      printf("mime %s\n", MIME_VERSION_STRING);
-
-    return 0;
-  }
-
-  if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0 ||
-      strcmp(cmd, "-h") == 0) {
-    usage();
-    return 0;
-  }
 
   mime_ui_error("Unknown command '%s'.", cmd);
   mime_ui_hint("Run:", "mime help");

@@ -278,30 +278,6 @@ static void remove_old_catalog_sets(const char *cache_dir)
   closedir(root);
 }
 
-typedef struct CatalogInstallCtx {
-  const char *cache_dir;
-  const uint32_t *indices;
-} CatalogInstallCtx;
-
-static bool install_catalog_item(uint32_t item_index, const uint8_t *bytes,
-                                 size_t length, void *context, char *detail,
-                                 size_t detail_size)
-{
-  CatalogInstallCtx *ctx = context;
-  const FEATURE_FONT *c = &g_system_catalogs[ctx->indices[item_index]];
-
-  if (length != c->Size || !genuine_hash_is(bytes, length, c->Sha256)) {
-    snprintf(detail, detail_size,
-             "the catalog %s from the Windows image did not match its hash",
-             c->File);
-    return false;
-  }
-
-  char path[MIME_PATH_MAX];
-  snprintf(path, sizeof(path), "%s/%s", ctx->cache_dir, c->File);
-  return genuine_write_atomic(path, bytes, length, detail, detail_size);
-}
-
 static bool sync_catalogs_to_drive(const char *cache_dir, const char *drive_dir,
                                    bool verify, char *detail,
                                    size_t detail_size)
@@ -339,7 +315,7 @@ static bool sync_catalogs_to_drive(const char *cache_dir, const char *drive_dir,
   return true;
 }
 
-bool mime_catalogs_ensure(const MimePaths *paths, const char *image_url,
+bool genuine_ensure_image_files(const MimePaths *paths, const char *image_url,
                           bool verify, char *detail, size_t detail_size)
 {
   char cat_driver[MIME_PATH_MAX], cat_empty[MIME_PATH_MAX];
@@ -401,64 +377,40 @@ bool mime_catalogs_ensure(const MimePaths *paths, const char *image_url,
     }
   }
 
-  if (missing_catalogs(cache_dir) > 0)
-    adopt_catalogs(cache_dir, cat_driver);
-
   uint32_t want = missing_catalogs(cache_dir);
-
-  if (want > 0) {
-    if (!image_url || !image_url[0]) {
-      snprintf(detail, detail_size,
-               "Manifest references a Windows image that is missing.");
-      return false;
-    }
-
-    uint32_t *indices = calloc(want, sizeof(*indices));
-    GenuineImageItem *items = calloc(want, sizeof(*items));
-
-    if (!indices || !items) {
-      free(indices);
-      free(items);
-      snprintf(detail, detail_size, "cannot start catalog download");
-      return false;
-    }
-
-    uint32_t n = 0;
-
-    for (uint32_t i = 0; i < CATALOG_COUNT; i++) {
-      if (catalog_cached(cache_dir, i))
-        continue;
-
-      const FEATURE_FONT *c = &g_system_catalogs[i];
-
-      if (!mime_wim_sha1(c->Sha1, strlen(c->Sha1), items[n].sha1)) {
-        free(indices);
-        free(items);
-        snprintf(detail, detail_size, "malformed catalog sha1 for %s", c->File);
-        return false;
-      }
-
-      indices[n] = i;
-      items[n].name = c->File;
-      items[n].size = c->Size;
-      n++;
-    }
-
-    char chunk_dir[MIME_PATH_MAX];
-    snprintf(chunk_dir, sizeof(chunk_dir), "%s/.chunks", cache_dir);
-    CatalogInstallCtx ctx = {cache_dir, indices};
-    bool ok = genuine_fetch_image_items(
-        image_url, chunk_dir, items, n, "Windows system catalogs",
-        "Extracting system catalogs", install_catalog_item, &ctx, detail,
-        detail_size);
-    free(items);
-    free(indices);
-
-    if (!ok)
-      return false;
-
-    mime_ui_ok("Windows system catalogs ready, %u catalogs.", CATALOG_COUNT);
+  if (want) {
+    adopt_catalogs(cache_dir, cat_driver);
+    want = missing_catalogs(cache_dir);
   }
+
+  GenuineImageItem *items = want ? calloc(want, sizeof(*items)) : nullptr;
+  if (want && !items) {
+    snprintf(detail, detail_size, "Cannot start catalog download.");
+    return false;
+  }
+
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < CATALOG_COUNT && n < want; i++) {
+    if (catalog_cached(cache_dir, i))
+      continue;
+
+    const FEATURE_FONT *c = &g_system_catalogs[i];
+    if (!mime_wim_sha1(c->Sha1, strlen(c->Sha1), items[n].sha1)) {
+      free(items);
+      snprintf(detail, detail_size, "Malformed catalog hash for %s.", c->File);
+      return false;
+    }
+    items[n].dir = cache_dir;
+    items[n].name = c->File;
+    items[n].sha256 = c->Sha256;
+    items[n].size = c->Size;
+    n++;
+  }
+
+  bool ok = genuine_from_image(image_url, items, n, detail, detail_size);
+  free(items);
+  if (!ok)
+    return false;
 
   remove_old_catalog_sets(cache_dir);
   return sync_catalogs_to_drive(cache_dir, cat_driver, verify, detail,
@@ -467,15 +419,12 @@ bool mime_catalogs_ensure(const MimePaths *paths, const char *image_url,
 
 #else
 
-bool mime_catalogs_ensure(const MimePaths *paths, const char *image_url,
+bool genuine_ensure_image_files(const MimePaths *paths, const char *image_url,
                           bool verify, char *detail, size_t detail_size)
 {
   (void)paths;
-  (void)image_url;
   (void)verify;
-  (void)detail;
-  (void)detail_size;
-  return true;
+  return genuine_from_image(image_url, nullptr, 0, detail, detail_size);
 }
 
 #endif

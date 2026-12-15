@@ -110,6 +110,23 @@ int mime_wim_open(MimeWim *w, const MimeWimIo *io, MimeWimStream *streams, size_
     uint8_t *table = w->io.alloc(w->io.context, (size_t)table_size);
     if (!table)
         return MIME_WIM_NO_MEMORY;
+    /* Index requests by hash prefix. Several paths can share one stream. */
+    size_t heads[256] = {};
+    if (count > SIZE_MAX / sizeof(size_t)) {
+        w->io.free(w->io.context, table);
+        return MIME_WIM_NO_MEMORY;
+    }
+    size_t *next = count ? io->alloc(io->context, count * sizeof(*next)) : nullptr;
+    if (count && !next) {
+        w->io.free(w->io.context, table);
+        return MIME_WIM_NO_MEMORY;
+    }
+    for (size_t k = 0; k < count; k++) {
+        uint8_t prefix = streams[k].sha1[0];
+        next[k] = heads[prefix];
+        heads[prefix] = k + 1;
+    }
+
     error = w->io.read(w->io.context, table_offset, (size_t)table_size, table);
 
     /* the runs of solid entries: the resources first, then the streams that lie in them. */
@@ -140,7 +157,8 @@ int mime_wim_open(MimeWim *w, const MimeWimIo *io, MimeWimStream *streams, size_
             const uint8_t *entry = table + e * WIM_ENTRY;
             if (le64(entry + 16) == WIM_SOLID_MARK)
                 continue;
-            for (size_t k = 0; k < count; k++) {
+            for (size_t id = heads[entry[30]]; id; id = next[id - 1]) {
+                size_t k = id - 1;
                 if (streams[k].found || memcmp(entry + 30, streams[k].sha1, 20))
                     continue;
                 uint64_t offset = le64(entry + 8), size = le64(entry) & WIM_SIZE_MASK;
@@ -158,6 +176,8 @@ int mime_wim_open(MimeWim *w, const MimeWimIo *io, MimeWimStream *streams, size_
         }
         i = end;
     }
+    if (next)
+        io->free(io->context, next);
     w->io.free(w->io.context, table);
     return error;
 }

@@ -17,9 +17,23 @@ static uint64_t microcode_file(const char *name)
     return strtoull(text, nullptr, 16);
 }
 
+static bool host_is_intel(void)
+{
+#if defined(__x86_64__)
+  uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+  __asm__ volatile("cpuid"
+                   : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                   : "a"(0u), "c"(0u));
+  return ebx == 0x756E6547u && edx == 0x49656E69u && ecx == 0x6C65746Eu;
+#else
+  return false;
+#endif
+}
+
 uint64_t mime_host_microcode(void)
 {
-    return microcode_file("version") << 32;
+  uint64_t ver = microcode_file("version");
+  return host_is_intel() ? (ver << 32) : (ver & 0xFFFFFFFFull);
 }
 
 uint32_t mime_host_platform(void)

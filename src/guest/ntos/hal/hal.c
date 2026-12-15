@@ -103,6 +103,8 @@ static void rom_index(void)
     if (g_rom->count * 2 > ROM_HASH_SLOTS)
         return;
     for (ULONG i = 0; i < g_rom->count; i++) {
+        if (!mime_rom_visible(&g_rom->entries[i], HalBootInfo->rom_hardware))
+            continue;
         const char *p = g_rom->entries[i].path;
         WCHAR wide[sizeof(g_rom->entries[i].path)];
         ULONG n = 0;
@@ -133,6 +135,8 @@ const MimeRomEntry *HalRomFind(PCWSTR path, ULONG chars)
         return nullptr;
     }
     for (ULONG i = 0; i < g_rom->count; i++) {
+        if (!mime_rom_visible(&g_rom->entries[i], HalBootInfo->rom_hardware))
+            continue;
         const char *p = g_rom->entries[i].path;
         ULONG n = 0;
         while (n < chars && n < sizeof(g_rom->entries[i].path) && p[n] && fold((WCHAR)(UCHAR)p[n]) == fold(path[n]))

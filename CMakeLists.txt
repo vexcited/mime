@@ -175,8 +175,7 @@ endfunction()
 
 set(MIME_TRIPLE_x64 --target=x86_64-pc-windows-msvc -march=x86-64 -mcx16)
 set(MIME_TRIPLE_arm64 --target=aarch64-pc-windows-msvc -march=armv8.2-a)
-# programs that hook the 32-bit system libraries, such as the Steam overlay, expect the five byte start that
-# Windows gives every function there, and cut a longer first instruction short when they move it.
+# Some 32-bit hooks require a five-byte hotpatch prefix.
 set(MIME_TRIPLE_x86 --target=i686-pc-windows-msvc -march=pentium4 -fms-hotpatch -fno-omit-frame-pointer)
 set(MIME_MACHINE_x64 x64)
 set(MIME_MACHINE_arm64 arm64)
@@ -334,7 +333,8 @@ function(mime_link output arch)
         "OBJECTS;LIBS;FLAGS;DEPENDS;GROUPS")
     # like the programs of windows, the programs of mime carry a load configuration with a security cookie. the dlls
     # get theirs in mime_dll.
-    if(NOT arch STREQUAL "x86" AND NOT "/dll" IN_LIST arg_FLAGS AND "${arg_FLAGS}" MATCHES "/subsystem:(console|windows)")
+    if(NOT arch STREQUAL "x86" AND NOT "/dll" IN_LIST arg_FLAGS AND NOT "/driver" IN_LIST arg_FLAGS AND
+            "${arg_FLAGS}" MATCHES "/subsystem:(console|windows|native)")
         list(APPEND arg_OBJECTS ${arch}-loadconfig)
     endif()
     # what calls win32k may call a service only mime has, which no win32u.dll exports: see src/guest/win32u/mime_x64.S
@@ -365,6 +365,16 @@ function(mime_link output arch)
     set(resource)
     if(arg_RESOURCE)
         mime_resource(resource ${arg_RESOURCE} ${arch} ${arg_RESOURCE_SCRIPT})
+    elseif(arg_RESOURCE_SCRIPT)
+        get_filename_component(res_stem ${arg_RESOURCE_SCRIPT} NAME_WE)
+        set(res_base ${MIME_BUILD_GEN}/res/${arch}/${res_stem})
+        file(MAKE_DIRECTORY ${MIME_BUILD_GEN}/res/${arch})
+        mime_script_assets(res_assets ${arg_RESOURCE_SCRIPT})
+        add_custom_command(OUTPUT ${res_base}.res
+            COMMAND buildtool concat ${res_base}.rc ${MIME_SRC} ${MIME_ASSETS} ${arg_RESOURCE_SCRIPT}
+            COMMAND ${MIME_LLVM_RC} -no-preprocess -c 1252 -fo ${res_base}.res -- ${res_base}.rc
+            DEPENDS buildtool ${arg_RESOURCE_SCRIPT} ${res_assets} VERBATIM)
+        set(resource ${res_base}.res)
     endif()
     set(depends ${objects} ${object_targets} ${arg_LIBS} ${resource} ${arg_DEPENDS})
     if(arg_ROM AND NOT MIME_GUEST_DEBUG)
@@ -586,16 +596,36 @@ endif()
 
 mime_glob(win32k_core_sources src/guest/win32k/*.c src/guest/win32k/*/*.c)
 mime_glob(win32k_lib_sources src/guest/lib/ttf/*.c src/guest/lib/png/*.c src/guest/lib/msstyles/*.c)
+set(win32k_svc_sources ${MIME_GEN}/win32k_services.c)
+set(win32k_link_libs ${MIME_NTOSKRNL_LIB})
+set(win32k_link_flags /subsystem:native,10.0 /driver /entry:DriverEntry /base:0xFFFFF80040000000 /stack:0x40000,0x1000
+    /map:${CMAKE_BINARY_DIR}/guest/win32k.map)
+set(win32k_link_depends)
+if(MIME_GUEST_ARCH STREQUAL "x64")
+    set(win32k_svc_sources src/guest/win32k/dispatch_x64.S)
+    list(APPEND win32k_link_flags /def:${MIME_GEN}/x64/win32k.def)
+    # windows keeps the dispatcher of win32k in memory that is never paged.
+    list(APPEND win32k_link_flags /section:.text,ERP /section:.rdata,RP /section:.data,RWP /section:.pdata,RP
+        /section:TABLERO,RP)
+    list(APPEND win32k_link_depends ${MIME_GEN}/x64/win32k.def)
+    foreach(ext IN ITEMS dxgk flipmgr surfmgr tokenmgr)
+        set(ext_def ${MIME_GEN}/x64/win32k_ext_${ext}.def)
+        set(ext_lib ${MIME_LIB}/win32k_ext_${ext}.lib)
+        add_custom_command(OUTPUT ${ext_lib}
+            COMMAND ${MIME_LLD_LINK} /lib /nologo /machine:amd64 /def:${ext_def} /out:${ext_lib}
+            DEPENDS ${ext_def} COMMENT "Making win32k_ext_${ext}.lib" VERBATIM)
+        list(APPEND win32k_link_libs ${ext_lib})
+    endforeach()
+endif()
 # what the desktop heap shows is const in win32k's structures: no pointer to it loses that on the way to a function.
-mime_objects(kernel-win32k kernel SOURCES ${win32k_core_sources} ${win32k_lib_sources} ${MIME_GEN}/win32k_services.c
+mime_objects(kernel-win32k kernel SOURCES ${win32k_core_sources} ${win32k_lib_sources} ${win32k_svc_sources}
     INCLUDES src/guest/win32k src/guest/lib third_party/khronos
     OPTIONS -Werror=incompatible-pointer-types-discards-qualifiers)
 target_precompile_headers(kernel-win32k PRIVATE src/guest/win32k/win32k.h)
-set_source_files_properties(${win32k_lib_sources} ${MIME_GEN}/win32k_services.c
+set_source_files_properties(${win32k_lib_sources} ${win32k_svc_sources} src/guest/win32k/dispatch.c
     PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-mime_link(${MIME_SYSTEM32}/win32k.sys ${MIME_GUEST_ARCH} OBJECTS kernel-win32k LIBS ${MIME_NTOSKRNL_LIB}
-    FLAGS /subsystem:native,10.0 /driver /entry:DriverEntry /base:0xFFFFF80040000000 /stack:0x40000,0x1000
-        /map:${CMAKE_BINARY_DIR}/guest/win32k.map
+mime_link(${MIME_SYSTEM32}/win32k.sys ${MIME_GUEST_ARCH} OBJECTS kernel-win32k LIBS ${win32k_link_libs}
+    FLAGS ${win32k_link_flags} DEPENDS ${win32k_link_depends}
     RESOURCE win32k.sys ROM ${MIME_ROM}/win32k.sys GROUPS guest)
 
 # the filter manager, which drivers import from System32\drivers\fltmgr.sys.
@@ -716,19 +746,80 @@ function(mime_implib name arch)
     set_property(GLOBAL APPEND PROPERTY MIME_GROUP_guest ${implib})
 endfunction()
 
-# x64 DLLs that execute Mime's native ROM implementation for SEC_IMAGE while presenting Microsoft's genuine
-# signed Windows 11 file on disk for file reads and CiValidateFileObject (same dual-entry mechanism as
-# ntoskrnl.exe, ci.dll, etc.).
+# Dual entries use Mime's implementation and the publisher's file on disk.
+set(MIME_DUAL_ENTRY_X86
+    activeds.dll actxprxy.dll advapi32.dll advpack.dll atiadlxy.dll atl.dll
+    atmlib.dll attrib.exe authz.dll avicap32.dll avifil32.dll avrt.dll
+    capabilityaccessmanagerclient.dll certenroll.dll cfgmgr32.dll choice.exe
+    cmd.exe comctl32.dll comdlg32.dll controllib32.dll credui.dll cryptnet.dll
+    cryptowinrt.dll cryptui.dll cscript.exe d2d1.dll d3d10.dll d3d10_1.dll
+    d3d10_1core.dll d3d10core.dll d3d11.dll d3d12.dll d3d8.dll d3d9.dll
+    d3dcompiler_47.dll dbgeng.dll dbghelp.dll dcomp.dll ddraw.dll devmgr.dll
+    dhcpcsvc.dll dinput.dll dinput8.dll dism.exe dsound.dll dwmapi.dll
+    dwrite.dll dxgi.dll dxva2.dll esent.dll evr.dll explorer.exe
+    explorerframe.dll feclient.dll find.exe findstr.exe fondue.exe fontsub.dll
+    fsutil.exe gdiplus.dll glu32.dll graphicscapture.dll hid.dll hlink.dll
+    hostname.exe httpapi.dll ieframe.dll iertutil.dll imaadp32.acm imm32.dll
+    jscript.dll ktmw32.dll l3codeca.acm loadperf.dll lodctr.exe mapi32.dll
+    mcicda.dll mciqtz32.dll mciseq.dll mciwave.dll mf.dll mfcaptureengine.dll
+    mfplat.dll mfreadwrite.dll mmdevapi.dll mpr.dll msacm32.dll msado15.dll
+    msadp32.acm mscms.dll mscoree.dll msctf.dll msdmo.dll
+    msg711.acm msgsm32.acm msi.dll msiexec.exe msimg32.dll mstask.dll
+    msvbvm60.dll msvfw32.dll mswsock.dll msxml3.dll msxml6.dll ndfapi.dll
+    net.exe netapi32.dll netsh.exe netutils.dll newdev.dll normaliz.dll
+    notepad.exe ntdsapi.dll odbc32.dll odbccp32.dll oleacc.dll oledlg.dll
+    onecorecommonproxystub.dll opengl32.dll pdh.dll powrprof.dll prntvpt.dll
+    propsys.dll psapi.dll query.dll rasapi32.dll reg.exe regedit.exe
+    regsvr32.exe riched32.dll rstrtmgr.dll rundll32.exe
+    runonce.exe sc.exe schannel.dll scrrun.dll secur32.dll sensapi.dll
+    setupapi.dll setx.exe sfc_os.dll shcore.dll shell32.dll shfolder.dll
+    shlwapi.dll slc.dll slwga.dll snmpapi.dll srvcli.dll sspicli.dll
+    svchost.exe taskkill.exe tasklist.exe tdh.dll timeout.exe
+    uiautomationcore.dll unlodctr.exe urlmon.dll userenv.dll usp10.dll
+    uxtheme.dll vaultcli.dll vbscript.dll verifier.dll version.dll
+    wbem/mofcomp.exe wbemcore.dll werfault.exe wevtapi.dll
+    where.exe whoami.exe winbrand.dll windows.devices.enumeration.dll
+    windows.globalization.dll windows.media.devices.dll
+    windows.networking.connectivity.dll windows.networking.dll
+    windows.storage.dll windows.system.diagnostics.dll
+    windows.web.diagnostics.dll windows.web.dll windows.web.http.dll
+    windowscodecs.dll winhttp.dll winmm.dll winspool.drv winsta.dll winusb.dll
+    wkscli.dll wlanapi.dll wldap32.dll wldp.dll wmvcore.dll ws2_32.dll
+    wscript.exe wshom.ocx wsock32.dll wtsapi32.dll xcopy.exe xinput1_4.dll
+    xinput9_1_0.dll xmllite.dll zipfldr.dll)
 set(MIME_DUAL_ENTRY_X64
-    avrt.dll cfgmgr32.dll comctl32.dll comdlg32.dll coremessaging.dll credui.dll cryptnet.dll cryptui.dll
-    d2d1.dll d3d10.dll d3d10_1.dll d3d10_1core.dll d3d10core.dll d3d11.dll d3d12.dll d3d9.dll d3dcompiler_47.dll
-    dcomp.dll ddraw.dll dhcpcsvc.dll dinput.dll dinput8.dll dsound.dll dwmapi.dll dxgi.dll dxva2.dll esent.dll
-    explorerframe.dll fwpuclnt.dll gpapi.dll hid.dll mmdevapi.dll
-    mpr.dll msacm32.dll msauddecmft.dll mscms.dll msctf.dll msftedit.dll msimg32.dll msmpeg2vdec.dll mswsock.dll ndfapi.dll netapi32.dll
-    netutils.dll nlansp_c.dll normaliz.dll oleacc.dll oledlg.dll opengl32.dll pdh.dll qwave.dll riched20.dll rpcss.dll
-    schannel.dll secur32.dll sensapi.dll setupapi.dll shfolder.dll srvcli.dll sspicli.dll tbs.dll tdh.dll twinapi.appcore.dll
-    uiautomationcore.dll usp10.dll vaultcli.dll wevtapi.dll windowscodecs.dll winmm.dll
-    winspool.drv winsta.dll winusb.dll wkscli.dll wlanapi.dll wldp.dll wsock32.dll xinput1_4.dll xinput9_1_0.dll)
+    activeds.dll actxprxy.dll advpack.dll atiadlxx.dll atl.dll attrib.exe
+    authz.dll avicap32.dll avifil32.dll bthserv.dll
+    capabilityaccessmanagerclient.dll certenroll.dll cfgmgr32.dll choice.exe
+    clusapi.dll cmd.exe conhost.exe controllib.dll cryptowinrt.dll
+    cryptsvc.dll cscript.exe d2d1.dll d3d11.dll d3d12.dll d3d9.dll dcomp.dll
+    ddraw.dll devmgr.dll dhcpcore.dll dism.exe dnsrslvr.dll dosvc.dll
+    dsound.dll dwmapi.dll dxgi.dll explorerframe.dll feclient.dll find.exe
+    findstr.exe fondue.exe fontsub.dll fsutil.exe glu32.dll
+    graphicscapture.dll hlink.dll hostname.exe httpapi.dll ieframe.dll
+    imaadp32.acm jscript.dll ktmw32.dll l3codeca.acm loadperf.dll lodctr.exe
+    lsass.exe mapi32.dll mcicda.dll mciqtz32.dll mciseq.dll mciwave.dll
+    mmdevapi.dll msado15.dll msadp32.acm msauddecmft.dll mscms.dll mscoree.dll
+    msctf.dll msdmo.dll msg711.acm msgsm32.acm msi.dll msiexec.exe
+    msmpeg2vdec.dll mstask.dll msvfw32.dll mswsock.dll msxml3.dll msxml6.dll
+    ndfapi.dll net.exe netprofmsvc.dll netsh.exe newdev.dll ngcsvc.dll
+    notepad.exe nsisvc.dll ntdsapi.dll nvapi64.dll odbc32.dll odbccp32.dll
+    onecorecommonproxystub.dll opengl32.dll openwith.exe optionalfeatures.exe
+    prntvpt.dll qmgr.dll query.dll qwave.dll rasapi32.dll reg.exe regsvr32.exe
+    resutils.dll riched32.dll rpcepmap.dll rpcss.dll rundll32.exe runonce.exe
+    sapi.dll sc.exe schannel.dll scrrun.dll secur32.dll services.exe
+    setupapi.dll setx.exe sfc_os.dll slc.dll slwga.dll snmpapi.dll sppsvc.exe
+    sspicli.dll svchost.exe taskkill.exe tasklist.exe timeout.exe
+    twinapi.appcore.dll uianimation.dll unlodctr.exe vaultsvc.dll vbscript.dll
+    verifier.dll vssapi.dll wbem/mofcomp.exe webservices.dll
+    werfault.exe wersvc.dll where.exe whoami.exe winbrand.dll
+    windows.devices.enumeration.dll windows.globalization.dll
+    windows.graphics.dll windows.media.devices.dll
+    windows.networking.connectivity.dll windows.networking.dll
+    windows.system.diagnostics.dll windows.web.diagnostics.dll windows.web.dll
+    windows.web.http.dll windows/explorer.exe windows/regedit.exe winmm.dll
+    winspool.drv winsta.dll wkssvc.dll wmvcore.dll wscript.exe wshom.ocx
+    xcopy.exe xolehlp.dll zipfldr.dll)
 
 set(MIME_PCH_d3d11 src/guest/d3d11/d3d11_private.h)
 set(MIME_PCH_d3d12 src/guest/d3d12/d3d12_private.h)
@@ -757,11 +848,10 @@ function(mime_dll name arch)
     if(NOT arg_FILE)
         set(arg_FILE ${name}.dll)
     endif()
-    # where the file is microsoft's, mime's code for it is not built: only what links against it is made,
-    # except dual-entry x64 DLLs which execute Mime's ROM image while exposing Microsoft's signed file on disk.
     mime_genuine(genuine ${arch} ${arg_FILE})
     string(TOLOWER "${arg_FILE}" dual_file)
-    if(genuine AND NOT (arch STREQUAL "x64" AND dual_file IN_LIST MIME_DUAL_ENTRY_X64))
+    string(TOUPPER "${arch}" dual_arch)
+    if(genuine AND NOT dual_file IN_LIST MIME_DUAL_ENTRY_${dual_arch})
         if(NOT arg_NOIMPLIB AND arch STREQUAL "x86")
             if(arg_IMPORTS_DEF)
                 mime_implib(${name} x86 FILE ${arg_FILE} DEF ${arg_IMPORTS_DEF})
@@ -938,7 +1028,7 @@ set(MIME_EXTRA_DLLS advapi32:0x7FF6E0000000 sechost:0x7FF080000000 ws2_32:0x7FF6
     d3d11:0x7FF420000000 msvcp_win:0x7FF410000000 d3dcompiler_47:0x7FF400000000 d3d12:0x7FF3E0000000
     d3d9:0x7FF3D0000000 cfgmgr32:0x7FF2F0000000 setupapi:0x7FF3C0000000 d3d10core:0x7FF3B0000000 d3d10_1core:0x7FF3A0000000
     d3d10:0x7FF390000000 d3d10_1:0x7FF380000000 msacm32:0x7FF370000000 dsound:0x7FF320000000
-    ddraw:0x7FF310000000 dinput:0x7FF300000000 hid:0x7FF2E0000000 xinput1_4:0x7FF2D0000000 xinput9_1_0:0x7FF290000000
+    ddraw:0x7FF310000000 dinput:0x7FF300000000 hid:0x7FF2E0000000 xinput1_4:0x7FF2D0000000 xinput1_3:0x7FF2C0000000 xinput9_1_0:0x7FF290000000
     winhttp:0x7FF240000000 windows_storage:0x7FF130000000 explorerframe:0x7FF120000000 ieframe:0x7FEC00000000
     propsys:0x7FF230000000 shcore:0x7FF220000000 powrprof:0x7FF210000000 bcryptprimitives:0x7FF200000000
     pdh:0x7FF1F0000000 wevtapi:0x7FF1E0000000 tbs:0x7FF1D0000000 ncrypt:0x7FF1C0000000 credui:0x7FF1B0000000
@@ -962,7 +1052,8 @@ list(APPEND MIME_EXTRA_DLLS vaultsvc:0x7FEA30000000)
 list(APPEND MIME_EXTRA_DLLS wersvc:0x7FEA20000000)
 list(APPEND MIME_EXTRA_DLLS actxprxy:0x7FEA10000000)
 list(APPEND MIME_EXTRA_DLLS windows.system.diagnostics:0x7FEA60000000 windows.web.diagnostics:0x7FEA40000000 qwave:0x7FE9F0000000 graphicscapture:0x7FE9E0000000 sapi:0x7FE9D0000000)
-list(APPEND MIME_EXTRA_DLLS windows.globalization:0x7FE9C0000000)
+list(APPEND MIME_EXTRA_DLLS windows.globalization:0x7FE9C0000000 capabilityaccessmanagerclient:0x7FE9B0000000)
+list(APPEND MIME_EXTRA_DLLS slc:0x7FE9A0000000 slwga:0x7FE990000000)
 
 foreach(arch IN LISTS MIME_USER_ARCHS)
     set(objects_msi ${arch}-lib-compound ${arch}-lib-cabinet ${arch}-lib-crypto:src/guest/lib/crypto/hash.c)
@@ -985,6 +1076,8 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
     set(objects_dinput ${arch}-lib-dinput)
     set(objects_xinput1_4 ${arch}-lib-xinput)
     set(libs_xinput1_4 ${MIME_LIB_${arch}}/setupapi.lib)
+    set(objects_xinput1_3 ${arch}-lib-xinput)
+    set(libs_xinput1_3 ${MIME_LIB_${arch}}/setupapi.lib)
     set(objects_d2d1 ${arch}-lib-vector ${arch}-lib-dxbc:src/guest/lib/dxbc/container.c ${arch}-lib-icc ${arch}-lib-par)
     set(objects_mscms ${arch}-lib-icc)
     set(includes_mscms src/guest/lib)
@@ -1036,7 +1129,6 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
     set(includes_winspool src/guest/lib)
     set(includes_winhttp src/guest/lib)
     set(libs_winhttp ${MIME_LIB_${arch}}/ws2_32.lib)
-    set(libs_wsock32 ${MIME_LIB_${arch}}/ws2_32.lib)
     set(libs_dnsapi ${MIME_LIB_${arch}}/ws2_32.lib ${MIME_LIB_${arch}}/rpcrt4.lib)
     set(objects_wininet ${arch}-lib-png:src/guest/lib/png/inflate.c)
     set(includes_wininet src/guest/lib)
@@ -1132,6 +1224,9 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
     set(objects_windows.globalization ${arch}-lib-winrt)
     set(includes_windows.globalization src/guest/lib)
     set(libs_windows.globalization ${MIME_LIB_${arch}}/combase.lib ${MIME_LIB_${arch}}/advapi32.lib)
+    set(objects_capabilityaccessmanagerclient ${arch}-lib-winrt)
+    set(includes_capabilityaccessmanagerclient src/guest/lib)
+    set(libs_capabilityaccessmanagerclient ${MIME_LIB_${arch}}/combase.lib)
     # the provider reads the WinINet events of its process through a trace session, decoded by tdh.
     set(objects_windows.web.diagnostics ${arch}-lib-winrt)
     set(includes_windows.web.diagnostics src/guest/lib)
@@ -1180,8 +1275,8 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
     set(libs_dnsrslvr ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/rpcrt4.lib ${MIME_LIB_${arch}}/ws2_32.lib)
     set(libs_wersvc ${MIME_LIB_${arch}}/advapi32.lib)
     set(libs_ngcsvc ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/rpcrt4.lib ${MIME_LIB_${arch}}/ncrypt.lib)
-    set(libs_devmgr ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/comctl32.lib ${MIME_LIB_${arch}}/setupapi.lib
-        ${MIME_LIB_${arch}}/cfgmgr32.lib ${MIME_LIB_${arch}}/uxtheme.lib)
+    set(libs_devmgr ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/comctl32.lib ${MIME_LIB_${arch}}/cfgmgr32.lib
+        ${MIME_LIB_${arch}}/setupapi.lib ${MIME_LIB_${arch}}/uxtheme.lib)
     set(libs_newdev ${MIME_LIB_${arch}}/setupapi.lib ${MIME_LIB_${arch}}/shell32.lib)
     set(objects_dosvc ${arch}-lib-transfer)
     set(includes_dosvc src/guest/lib)
@@ -1199,6 +1294,7 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
     set(libs_bthprops ${MIME_LIB_${arch}}/rpcrt4.lib ${MIME_LIB_${arch}}/ole32.lib)
     set(libs_vssapi ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/ole32.lib)
     set(libs_activeds ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/netapi32.lib ${MIME_LIB_${arch}}/oleaut32.lib)
+    set(libs_slc ${MIME_LIB_${arch}}/advapi32.lib)
     set(includes_dxgi third_party/khronos)
     set(includes_d3d11 third_party/khronos ${MIME_GEN}/shaders)
     set(includes_d3d12 third_party/khronos third_party/SPIRV-Cross)
@@ -1244,6 +1340,8 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
             set(file Windows.System.Diagnostics.dll)
         elseif(name STREQUAL "windows.globalization")
             set(file Windows.Globalization.dll)
+        elseif(name STREQUAL "capabilityaccessmanagerclient")
+            set(file CapabilityAccessManagerClient.dll)
         elseif(name STREQUAL "windows.web.diagnostics")
             set(file Windows.Web.Diagnostics.dll)
         elseif(name STREQUAL "graphicscapture")
@@ -1316,6 +1414,13 @@ mime_link(${MIME_OUT_${MIME_GUEST_ARCH}}/lsass.exe ${MIME_GUEST_ARCH} OBJECTS ${
         ${MIME_LIB_${MIME_GUEST_ARCH}}/advapi32.lib
     FLAGS /subsystem:console,10.0 /entry:entry /base:0x7FF6A7000000 /highentropyva /dynamicbase /stack:0x100000,0x4000
     RESOURCE lsass.exe ROM ${MIME_ROM_${MIME_GUEST_ARCH}}/lsass.exe GROUPS guest)
+
+mime_objects(${MIME_GUEST_ARCH}-sppsvc ${MIME_GUEST_ARCH} SOURCES src/guest/sppsvc/main.c)
+mime_link(${MIME_OUT_${MIME_GUEST_ARCH}}/sppsvc.exe ${MIME_GUEST_ARCH} OBJECTS ${MIME_GUEST_ARCH}-sppsvc ${MIME_GUEST_ARCH}-chkstk
+    LIBS ${MIME_LIB_${MIME_GUEST_ARCH}}/ntdll.lib ${MIME_LIB_${MIME_GUEST_ARCH}}/kernel32.lib
+        ${MIME_LIB_${MIME_GUEST_ARCH}}/advapi32.lib
+    FLAGS /subsystem:console,10.0 /entry:entry /base:0x7FF6A3000000 /highentropyva /dynamicbase /stack:0x100000,0x4000
+    RESOURCE sppsvc.exe ROM ${MIME_ROM_${MIME_GUEST_ARCH}}/sppsvc.exe GROUPS guest)
 
 mime_glob(msiexec_sources src/guest/msiexec/*.c)
 foreach(arch IN LISTS MIME_USER_ARCHS ITEMS x86)
@@ -1480,6 +1585,19 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
         DEF ${CMAKE_SOURCE_DIR}/src/guest/nvapi/nvapi64.def NOIMPLIB)
 endforeach()
 
+if(MIME_GUEST_ARCH STREQUAL "x64")
+    function(mime_gpu_dll name arch base api)
+        mime_dll(${name} ${arch} BASE ${base}
+            SOURCES src/guest/gpu/adapter.c src/guest/gpu/${api}.c
+            OBJECTS ${arch}-chkstk IMPORTS ntdll kernel32 gdi32 dxgi
+            DEF ${CMAKE_SOURCE_DIR}/src/guest/gpu/${api}.def NOIMPLIB)
+    endfunction()
+    mime_gpu_dll(atiadlxx x64 0x7FE980000000 adl)
+    mime_gpu_dll(atiadlxy x86 0x52600000 adl)
+    mime_gpu_dll(ControlLib x64 0x7FE970000000 igcl)
+    mime_gpu_dll(ControlLib32 x86 0x52400000 igcl)
+endif()
+
 # ===================================== regedit =====================================
 
 # regedit.exe and reg.exe, and the reader and writer of .reg files that both are built on.
@@ -1534,7 +1652,8 @@ foreach(arch ${MIME_GUEST_ARCH} x86)
     if(arch STREQUAL MIME_GUEST_ARCH)
         set(explorer_rom ${MIME_ROM_WINDOWS})
     endif()
-    mime_objects(${arch}-explorer ${arch} SOURCES src/guest/explorer/main.c src/guest/explorer/shell.c)
+    mime_objects(${arch}-explorer ${arch} SOURCES src/guest/explorer/main.c src/guest/explorer/shell.c
+        src/guest/explorer/startup.c)
     set(explorer_libs ${MIME_LIB_${arch}}/ntdll.lib ${MIME_LIB_${arch}}/kernel32.lib ${MIME_LIB_${arch}}/win32u.lib
         ${MIME_LIB_${arch}}/user32.lib ${MIME_LIB_${arch}}/ole32.lib
         ${MIME_LIB_${arch}}/shell32.lib ${MIME_LIB_${arch}}/advapi32.lib ${MIME_LIB_${arch}}/version.lib)
@@ -1592,9 +1711,9 @@ set(MIME_X86_DLLS
     gdiplus:0x5b000000:gdiplus_imports d2d1:0x1E500000:d2d1_imports msvbvm60:0x1E400000:msvbvm60_imports wininet:0x5a000000:wininet_imports urlmon:0x59000000:urlmon_imports msimg32:0x58000000:gdi
     oleacc:0x57000000:oleacc_imports oledlg:0x56000000:oledlg_imports combase:0x54000000:all_five usp10:0x51000000:gdi
     cfgmgr32:0x39000000:base setupapi:0x46000000:setup dwrite:0x45000000:all_five msacm32:0x42000000:acm dsound:0x3D000000:all_five ddraw:0x3C000000:direct3d
-    dinput8:0x3B000000:all_five dinput:0x3A000000:all_five hid:0x38000000:base xinput1_4:0x37000000:xinput xinput9_1_0:0x33000000:base
+    dinput8:0x3B000000:all_five dinput:0x3A000000:all_five hid:0x38000000:base xinput1_4:0x37000000:xinput xinput1_3:0x36000000:xinput xinput9_1_0:0x33000000:base
     winhttp:0x2C000000:http windows_storage:0x15000000:storage_imports explorerframe:0x14000000:explorerframe_imports ieframe:0x55700000:ieframe_imports
-    dwmapi:0x13000000:all_five prntvpt:0x11000000:all_five psapi:0x0D000000:base lz32:0x0C000000:base wsock32:0x0B000000:http mswsock:0x0A000000:base
+    dwmapi:0x13000000:all_five prntvpt:0x11000000:all_five psapi:0x0D000000:base lz32:0x0C000000:base wsock32:0x0B000000:base mswsock:0x0A000000:http
     propsys:0x2B000000:propsys_imports shcore:0x2A000000:shcore_imports powrprof:0x29000000:all_five
     bcryptprimitives:0x28000000:all_five pdh:0x27000000:all_five wevtapi:0x26000000:all_five tbs:0x25000000:all_five
     ncrypt:0x24000000:all_five credui:0x23000000:all_five cryptui:0x22000000:all_five ndfapi:0x21000000:all_five
@@ -1699,6 +1818,7 @@ set(objects_dsound x86-lib-audio)
 set(objects_dinput8 x86-lib-dinput)
 set(objects_dinput x86-lib-dinput)
 set(objects_xinput1_4 x86-lib-xinput)
+set(objects_xinput1_3 x86-lib-xinput)
 set(objects_gdiplus x86-lib-vector x86-lib-ttf x86-div)
 set(includes_gdiplus src/guest/lib)
 set(objects_msvbvm60 x86-div)
@@ -1734,6 +1854,7 @@ set(includes_wininet src/guest/lib)
 set(d3dcompiler_imports ${all_five} msvcrt)
 list(APPEND MIME_X86_DLLS d3dcompiler_47:0x4F000000:d3dcompiler_imports)
 list(APPEND MIME_X86_DLLS wldp:0x31900000:base cryptnet:0x55900000:crypt)
+list(APPEND MIME_X86_DLLS rasapi32:0x31800000:base)
 # the windows runtime classes genuine combase loads from SysWOW64, as the 32-bit view of the registry names them.
 set(runtime_imports ntdll kernel32 user32 gdi32 win32u combase)
 list(APPEND MIME_X86_DLLS windows.media.devices:0x48000000:runtime_imports
@@ -1772,7 +1893,11 @@ set(globalization_imports ntdll kernel32 user32 gdi32 win32u combase advapi32)
 list(APPEND MIME_X86_DLLS windows.globalization:0x1C800000:globalization_imports)
 set(objects_windows.globalization x86-lib-winrt)
 set(includes_windows.globalization src/guest/lib)
-set(devmgr_imports ntdll kernel32 user32 gdi32 win32u advapi32 comctl32 setupapi cfgmgr32 uxtheme)
+list(APPEND MIME_X86_DLLS capabilityaccessmanagerclient:0x1CC00000:system_diagnostics_imports)
+set(objects_capabilityaccessmanagerclient x86-lib-winrt)
+set(includes_capabilityaccessmanagerclient src/guest/lib)
+list(APPEND MIME_X86_DLLS slc:0x1D400000:loadperf_imports slwga:0x1D800000:base)
+set(devmgr_imports ntdll kernel32 user32 gdi32 win32u advapi32 comctl32 cfgmgr32 setupapi uxtheme)
 set(newdev_imports ntdll kernel32 setupapi shell32)
 list(APPEND MIME_X86_DLLS winsta:0x10800000:all_five)
 list(APPEND MIME_X86_DLLS devmgr:0x10400000:devmgr_imports newdev:0x10C00000:newdev_imports)
@@ -1921,6 +2046,8 @@ foreach(entry IN LISTS MIME_X86_DLLS)
         set(file Windows.System.Diagnostics.dll)
     elseif(name STREQUAL "windows.globalization")
         set(file Windows.Globalization.dll)
+    elseif(name STREQUAL "capabilityaccessmanagerclient")
+        set(file CapabilityAccessManagerClient.dll)
     elseif(name STREQUAL "windows.web.diagnostics")
         set(file Windows.Web.Diagnostics.dll)
     elseif(name STREQUAL "msimg32")
@@ -2173,6 +2300,7 @@ mime_link(${MIME_OUT_${features_arch}}/OptionalFeatures.exe ${features_arch}
         ${features_arch}-lib-cabinet ${features_arch}-lib-png ${features_arch}-lib-lzms ${features_arch}-lib-wim ${features_arch}-lib-crypto:src/guest/lib/crypto/hash.c LIBS ${features_libs}
     FLAGS /subsystem:console,10.0 /entry:entry /base:0x7FF6AE000000 /highentropyva /dynamicbase
         /stack:0x100000,0x4000
+    RESOURCE_SCRIPT ${CMAKE_SOURCE_DIR}/src/guest/features/features.rc
     ROM ${MIME_ROM_${features_arch}}/OptionalFeatures.exe GROUPS guest)
 foreach(features_name dism fondue)
     add_custom_command(OUTPUT ${MIME_ROM_${features_arch}}/${features_name}.exe
@@ -2262,6 +2390,28 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
     endif()
 endforeach()
 
+# ===================================== boot processes =====================================
+
+# The kernel starts them, see PsStartBootProcess in src/guest/ntos/ps/create.c. Each has the subsystem and the stack
+# of Microsoft's program. On x64 they are dual entries: the ROM image runs and the disk shows Microsoft's signed file.
+set(boot_arch ${MIME_GUEST_ARCH})
+set(boot_flags_smss /subsystem:native,10.0 /stack:0x80000,0x3000)
+set(boot_flags_csrss /subsystem:native,10.0 /stack:0x40000,0x8000)
+set(boot_flags_wininit /subsystem:windows,10.0 /stack:0x80000,0xE000)
+set(boot_flags_winlogon /subsystem:windows,10.0 /stack:0x80000,0xE000)
+set(boot_flags_fontdrvhost /subsystem:windows,10.0 /stack:0x80000,0x2000)
+set(boot_flags_dwm /subsystem:windows,10.0 /stack:0x80000,0x2000)
+foreach(program smss csrss wininit winlogon fontdrvhost dwm)
+    mime_objects(${boot_arch}-${program} ${boot_arch} SOURCES src/guest/${program}/main.c)
+    mime_link(${MIME_OUT_${boot_arch}}/${program}.exe ${boot_arch} OBJECTS ${boot_arch}-${program}
+        LIBS ${MIME_LIB_${boot_arch}}/ntdll.lib
+        FLAGS ${boot_flags_${program}} /entry:entry /base:0x140000000 /highentropyva /dynamicbase
+        ROM ${MIME_ROM_${boot_arch}}/${program}.exe GROUPS guest)
+    if(boot_arch STREQUAL "x64")
+        list(APPEND MIME_DUAL_ENTRY_X64 ${program}.exe)
+    endif()
+endforeach()
+
 # ===================================== werfault =====================================
 
 # WerFault.exe, the reporter of a crash that mime's WerSvc starts, see src/guest/wersvc/main.c. a 32-bit program's crash
@@ -2344,6 +2494,17 @@ set_property(GLOBAL APPEND PROPERTY MIME_ROM_FILES ${CMAKE_SOURCE_DIR}/data/wint
 set_property(GLOBAL APPEND PROPERTY MIME_ROM_FILES ${CMAKE_SOURCE_DIR}/data/vulkan/vulkan-icd.json
     ${CMAKE_SOURCE_DIR}/data/syswow64/vulkan-icd.json)
 
+if(MIME_GUEST_ARCH STREQUAL "x64")
+    foreach(icd nv-vk amd-vulkan igvk vk-icd)
+        configure_file(data/vulkan/vulkan-icd.json
+            ${MIME_ROM_x64}/${icd}64.json COPYONLY)
+        configure_file(data/syswow64/vulkan-icd.json
+            ${MIME_ROM_x86}/${icd}32.json COPYONLY)
+        set_property(GLOBAL APPEND PROPERTY MIME_ROM_FILES
+            ${MIME_ROM_x64}/${icd}64.json ${MIME_ROM_x86}/${icd}32.json)
+    endforeach()
+endif()
+
 # ===================================== color =====================================
 
 add_executable(iccc src/host/iccc/iccc.c src/guest/lib/icc/build.c src/guest/lib/icc/math.c src/guest/lib/icc/profile.c)
@@ -2382,7 +2543,7 @@ file(GENERATE OUTPUT ${MIME_BUILD_GEN}/rom_files.txt CONTENT "$<JOIN:${rom_files
 add_custom_command(OUTPUT ${MIME_BUILD_GEN}/rom.S
     COMMAND buildtool rom ${MIME_BUILD_GEN}/rom.S --system ${CMAKE_SYSTEM_NAME}
         --manifest ${genuine_manifest} --files ${MIME_BUILD_GEN}/rom_files.txt
-        ${rom_sysx64} --dual ${MIME_DUAL_ENTRY_X64}
+        ${rom_sysx64} --dual ${MIME_DUAL_ENTRY_X64} --dual-x86 ${MIME_DUAL_ENTRY_X86}
     DEPENDS buildtool ${MIME_BUILD_GEN}/rom_files.txt ${rom_files} ${genuine_manifest} VERBATIM)
 add_custom_target(rom DEPENDS ${MIME_BUILD_GEN}/rom.S)
 

@@ -35,6 +35,14 @@ Move to a new release with `nix flake update mime`.
 
 ## Usage
 
+On x86_64, Mime checks the CPU and all GPUs during setup and at each machine start.
+It downloads missing files for the vendors present, including both GPUs on hybrid systems.
+Mime keeps unused vendor files in its cache and hides them from Windows.
+
+Setup downloads individual files when available and fetches only the required parts of the installation image for the rest.
+It prints the paths to drive C and the download cache when it finishes.
+To enable an optional feature later, replace `<name>` with a name from `mime features list`.
+
 ```sh
 mime setup # first time setup, also happens on first "mime up"
 
@@ -42,8 +50,7 @@ mime up
 mime status
 
 mime run ~/program.exe
-mime run notepad
-mime run --admin cmd
+mime run --admin ~/setup.exe
 
 mime apps
 mime apps --installed
@@ -51,7 +58,7 @@ mime apps --scheme
 
 mime uninstall <id>
 
-mime features
+mime features list
 mime features enable <name>
 mime features disable <name>
 

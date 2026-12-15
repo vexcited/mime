@@ -1,4 +1,5 @@
 #include "../vmm/vmm.h"
+#include "../rom_hardware.h"
 #include "../vmm/pci.h"
 
 #include <dirent.h>
@@ -13,7 +14,7 @@
 static unsigned long read_hex(const char *device, const char *name)
 {
     char path[512], text[32] = "";
-    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/%s", device, name);
+    snprintf(path, sizeof(path), PCI_DEVICES "/%s/%s", device, name);
     FILE *f = fopen(path, "r");
     if (!f)
         return 0;
@@ -23,50 +24,42 @@ static unsigned long read_hex(const char *device, const char *name)
     return strtoul(text, nullptr, 16);
 }
 
-/* fills PCI metadata for Vulkan GPUs, or discovers real host PCI display controllers if Vulkan found none. */
-uint32_t mime_host_gpu_pci(MimeBootGpu *gpus, uint32_t count)
-{
-    DIR *dir = opendir("/sys/bus/pci/devices");
-    if (!dir)
-        return count;
-    bool taken[MIME_BOOT_GPUS] = {};
-    bool populate = count == 0;
-    struct dirent *e;
-    while ((e = readdir(dir))) {
-        unsigned domain, bus, slot, function;
-        if (sscanf(e->d_name, "%x:%x:%x.%x", &domain, &bus, &slot, &function) != 4 ||
-            read_hex(e->d_name, "class") >> 16 != 0x03)
-            continue;
-        uint32_t vendor = (uint32_t)read_hex(e->d_name, "vendor"), device = (uint32_t)read_hex(e->d_name, "device");
-        uint32_t subsys = (uint32_t)(read_hex(e->d_name, "subsystem_device") << 16 |
-                                     read_hex(e->d_name, "subsystem_vendor"));
-        uint32_t rev = (uint32_t)read_hex(e->d_name, "revision");
-        if (populate) {
-            if (count >= MIME_BOOT_GPUS)
-                break;
-            MimeBootGpu *g = &gpus[count++];
-            memset(g, 0, sizeof(*g));
-            g->vendor = vendor;
-            g->device = device;
-            g->subsystem = subsys;
-            g->revision = rev;
-            g->bus = bus;
-            g->slot = slot << 3 | function;
-            continue;
-        }
-        for (uint32_t i = 0; i < count && i < MIME_BOOT_GPUS; i++) {
-            if (taken[i] || gpus[i].vendor != vendor || gpus[i].device != device)
-                continue;
-            taken[i] = true;
-            gpus[i].subsystem = subsys;
-            gpus[i].revision = rev;
-            gpus[i].bus = bus;
-            gpus[i].slot = slot << 3 | function;
-            break;
-        }
-    }
-    closedir(dir);
-    return count;
+uint32_t mime_host_gpu_pci(MimeBootGpu *gpus, uint32_t *vendors) {
+  *vendors = 0;
+  DIR *dir = opendir(PCI_DEVICES);
+  if (!dir)
+    return 0;
+
+  uint32_t count = 0;
+  struct dirent *entry;
+  while ((entry = readdir(dir))) {
+    unsigned domain, bus, slot, function;
+    const char *name = entry->d_name;
+    if (sscanf(name, "%x:%x:%x.%x", &domain, &bus, &slot, &function) != 4 ||
+        read_hex(name, "class") >> 16 != 0x03)
+      continue;
+
+    uint32_t vendor = (uint32_t)read_hex(name, "vendor");
+    if (!vendor || vendor == 0xffff)
+      continue;
+
+    /* Count every vendor even when the boot table is full. */
+    *vendors |= mime_gpu_mask(vendor);
+    if (count == MIME_BOOT_GPUS)
+      continue;
+
+    gpus[count++] = (MimeBootGpu){
+      .vendor = vendor,
+      .device = (uint32_t)read_hex(name, "device"),
+      .subsystem = (uint32_t)(read_hex(name, "subsystem_device") << 16 |
+                              read_hex(name, "subsystem_vendor")),
+      .revision = (uint32_t)read_hex(name, "revision"),
+      .bus = bus,
+      .slot = slot << 3 | function
+    };
+  }
+  closedir(dir);
+  return count;
 }
 
 static bool parse_address(const char *name, unsigned *domain, unsigned *bus, unsigned *devfn)

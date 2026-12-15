@@ -1,0 +1,12 @@
+LIBRARY rasapi32.dll
+EXPORTS
+    RasConnectionNotificationA@12 @68
+    RasConnectionNotificationW@12 @69
+    RasEnumConnectionsA@12 @82
+    RasEnumConnectionsW@12 @83
+    RasEnumEntriesA@20 @86
+    RasEnumEntriesW@20 @87
+    RasGetConnectStatusA@8 @98
+    RasGetConnectStatusW@8 @99
+    RasHangUpA@4 @134
+    RasHangUpW@4 @135

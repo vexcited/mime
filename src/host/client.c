@@ -1,5 +1,6 @@
 #include "cli_ui.h"
 #include "firmware.h"
+#include "genuine.h"
 #include "identity.h"
 #include "instance.h"
 #include "invoker.h"
@@ -43,15 +44,16 @@ static void gui_progress_hook(const char *label, const char *detail,
                           detail ? detail : "", permille);
 }
 
-static bool needs_first_time_setup(const MimePaths *paths)
-{
-  if (!mime_dir_exists(paths->drive_c)) {
-    return true;
-  }
-  MimeGenuineStatus gs;
-  return !mime_genuine_status(paths, &gs) || gs.have < gs.total;
-}
 #endif
+
+static void setup_summary(const MimePaths *paths) {
+  mime_ui_kv("Drive C", paths->drive_c);
+  mime_ui_kv("Cache root", paths->cache);
+  mime_ui_kv("File cache", g_genuine_dir);
+  mime_ui_info("Manage optional features later with these commands.");
+  mime_ui_kv("List", "mime features list");
+  mime_ui_kv("Enable", "mime features enable <name>");
+}
 
 static bool is_help_flag(int argc, char **argv)
 {
@@ -177,7 +179,7 @@ static int wait_ready(const MimePaths *paths, pid_t pid, bool quiet,
                           status.pid, dur);
 
         if (mime_ui_stdout_tty())
-          mime_ui_tip("Try:", "mime run notepad");
+          mime_ui_tip("Try:", "mime apps");
       }
 
       return 0;
@@ -265,9 +267,12 @@ static int machine_up(const MimePaths *paths, bool quiet)
 
   mime_instance_publish(lock_fd, paths);
 
+  bool first_setup = !mime_dir_exists(paths->drive_c);
 #ifdef __linux__
   uint32_t gui_prog = 0;
-  if (!mime_ui_stdout_tty() && needs_first_time_setup(paths)) {
+  MimeGenuineStatus gs;
+  if (!mime_ui_stdout_tty() &&
+      (first_setup || !mime_genuine_status(paths, &gs) || gs.have < gs.total)) {
     gui_prog = mime_ui_progress_open(
       "Setting up Mime", "Preparing Windows environment...",
       "Downloading Windows system files for the first time.", -1);
@@ -330,8 +335,20 @@ static int machine_up(const MimePaths *paths, bool quiet)
 #ifdef __linux__
   if (gui_prog) {
     mime_ui_progress_close(gui_prog);
+    if (r == 0 && first_setup && quiet && !mime_ui_stderr_tty()) {
+      char summary[2 * MIME_PATH_MAX + 192];
+      snprintf(summary, sizeof(summary),
+               "Drive C\n%s\n\nSystem files\n%s\n\n"
+               "Manage optional features in a terminal.\n"
+               "mime features list\nmime features enable <name>",
+               paths->drive_c, g_genuine_dir);
+      mime_ui_show_info("Mime", "Setup is complete.", summary);
+    }
   }
 #endif
+
+  if (r == 0 && first_setup && (!quiet || mime_ui_stdout_tty()))
+    setup_summary(paths);
 
   if (r != 0) {
     kill(pid, SIGTERM);
@@ -487,6 +504,7 @@ int mime_cmd_setup(const MimePaths *paths, int argc, char **argv)
 
   if (r == 0) {
     mime_ui_ok("Mime is set up and ready.");
+    setup_summary(paths);
     MimeIpcStatus status;
 
     if (mime_ui_stdout_tty() && !query_status(paths, &status))
@@ -1693,11 +1711,17 @@ int mime_cmd_run(const MimePaths *paths, int argc, char **argv)
             if (is_program(resolved) && !mime_dir_exists(resolved) && !admin &&
                 mime_pe_run_level(resolved) < 2)
                 return run_program(paths, argc, argv);
-            mime_paths_to_guest(paths, resolved, guest, sizeof(guest));
+            if (!mime_paths_to_guest(paths, resolved, guest, sizeof(guest))) {
+              mime_error("%s: path is outside accessible drives", resolved);
+              return 1;
+            }
             target = guest;
-        } else if (path) {
-            /* windows names ignore case, so a path the host misses, like Steam.exe for steam.exe, can still be a file of C:. */
-            mime_paths_to_guest(paths, joined, guest, sizeof(guest));
+        }
+        else if (path) {
+            if (!mime_paths_to_guest(paths, joined, guest, sizeof(guest))) {
+              mime_error("%s: path is outside accessible drives", joined);
+              return 1;
+            }
             target = guest;
         }
     }
@@ -1768,10 +1792,17 @@ int mime_cmd_features(const MimePaths *paths, int argc, char **argv)
         if (strcmp(argv[i], "--source") == 0 && i + 1 < argc) {
             char resolved[PATH_MAX];
             const char *file = argv[++i];
-            if (file[0] != '\0' && !(((file[0] | 0x20) >= 'a' && (file[0] | 0x20) <= 'z') && file[1] == ':') &&
+            if (file[0] != '\0' &&
+                !(((file[0] | 0x20) >= 'a' && (file[0] | 0x20) <= 'z') &&
+                  file[1] == ':') &&
                 realpath(file, resolved)) {
-                mime_paths_to_guest(paths, resolved, converted, sizeof(converted));
-                file = converted;
+              if (!mime_paths_to_guest(paths, resolved, converted,
+                                       sizeof(converted))) {
+                mime_error("%s: path is outside accessible drives", resolved);
+                free(args);
+                return 1;
+              }
+              file = converted;
             }
             args[n++] = (char *)file;
         }
