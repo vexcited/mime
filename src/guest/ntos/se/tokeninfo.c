@@ -216,45 +216,166 @@ NTSTATUS NTAPI NtOpenProcessToken(HANDLE process, ACCESS_MASK access, PHANDLE to
     return NtOpenProcessTokenEx(process, access, 0, token);
 }
 
-NTSTATUS NTAPI NtOpenThreadTokenEx(HANDLE thread_handle, ACCESS_MASK access, BOOLEAN open_as_self, ULONG attributes,
+static NTSTATUS assign_impersonation_security(PTOKEN token, PTOKEN primary,
+                                              BOOLEAN open_as_self)
+{
+  static const UCHAR restricted_sid[12] = {
+    1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0
+  };
+  UCHAR primary_user[SEP_SID_MAX];
+  UCHAR client_user[SEP_SID_MAX];
+  UCHAR client_ac[SEP_SID_MAX];
+  UCHAR primary_ac[SEP_SID_MAX];
+  BOOLEAN has_primary_user = FALSE;
+  BOOLEAN has_client_user = FALSE;
+  BOOLEAN has_client_ac = FALSE;
+  BOOLEAN has_primary_ac = FALSE;
+  BOOLEAN restricted = FALSE;
+
+  ExAcquireFastMutex(&SeLock);
+  if (primary && primary->GroupCount) {
+    memcpy(primary_user, primary->Groups[0].Sid,
+           SepSidLength(primary->Groups[0].Sid));
+    has_primary_user = TRUE;
+  }
+  if (token->GroupCount) {
+    memcpy(client_user, token->Groups[0].Sid,
+           SepSidLength(token->Groups[0].Sid));
+    has_client_user = TRUE;
+  }
+  if (token->Flags & TOKEN_LOWBOX) {
+    memcpy(client_ac, token->AppContainerSid,
+           SepSidLength(token->AppContainerSid));
+    has_client_ac = TRUE;
+  }
+  if (primary && (primary->Flags & TOKEN_LOWBOX)) {
+    if (!has_client_ac || !SepSidEqual(primary->AppContainerSid, client_ac)) {
+      memcpy(primary_ac, primary->AppContainerSid,
+             SepSidLength(primary->AppContainerSid));
+      has_primary_ac = TRUE;
+    }
+  }
+  restricted = (primary && primary->RestrictedCount) || token->RestrictedCount;
+  ExReleaseFastMutex(&SeLock);
+
+  SD_ACE aces[7];
+  ULONG count = 0;
+  if (has_primary_user)
+    aces[count++] = (SD_ACE){0, TOKEN_ALL_ACCESS, primary_user};
+  if (has_client_user)
+    aces[count++] = (SD_ACE){0, TOKEN_ALL_ACCESS, client_user};
+  aces[count++] = (SD_ACE){0, TOKEN_ALL_ACCESS, SeSidAdministrators};
+  aces[count++] = (SD_ACE){0, TOKEN_ALL_ACCESS, SeSidSystem};
+  if (has_client_ac)
+    aces[count++] = (SD_ACE){0, TOKEN_ALL_ACCESS, client_ac};
+  if (has_primary_ac)
+    aces[count++] = (SD_ACE){0, TOKEN_ALL_ACCESS, primary_ac};
+  if (restricted)
+    aces[count++] = (SD_ACE){0, TOKEN_ALL_ACCESS, restricted_sid};
+
+  SD_BLOB *dacl_sd = nullptr;
+  NTSTATUS status = SeSdBuild(nullptr, nullptr, 0, aces, count, &dacl_sd);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  PTOKEN subject = open_as_self ? SepReferencePrimaryToken(PsCurrentProcess())
+                                : SepReferenceEffectiveToken(PsCurrentThread());
+  SD_BLOB *final_sd = nullptr;
+  status = SeSdAssignForToken(
+    dacl_sd, SeTokenObjectType->Init.GenericMapping, KernelMode,
+    subject ? subject : token, &final_sd);
+  if (subject)
+    ObDereferenceObject(subject);
+  SeSdDereference(dacl_sd);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ObAttachSecurity(token, final_sd);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtOpenThreadTokenEx(HANDLE thread_handle, ACCESS_MASK access,
+                                   BOOLEAN open_as_self, ULONG attributes,
                                    PHANDLE token_handle)
 {
-    PETHREAD thread;
-    ACCESS_MASK granted;
-    NTSTATUS status = ObReferenceHandle(thread_handle, PsThreadTypeObject, KeGetPreviousMode(), (PVOID *)&thread, &granted);
-    if (!NT_SUCCESS(status))
-        return status;
-    if (!(granted & THREAD_QUERY_LIMITED_INFORMATION)) {
-        ObDereferenceObject(thread);
-        return STATUS_ACCESS_DENIED;
-    }
-    PTOKEN dup = nullptr, t;
-    ExAcquireFastMutex(&SeLock);
-    t = thread->ImpersonationToken;
-    if (!t) {
-        status = STATUS_NO_TOKEN;
-    } else if (thread->ImpersonationLevel == SecurityAnonymous) {
-        status = STATUS_CANT_OPEN_ANONYMOUS;
-    } else if (thread->CopyOnOpen) {
-        /* the first opening makes the thread's token a copy, so the handle's changes are the thread's. */
-        dup = SepDuplicate(t, TokenImpersonation, thread->ImpersonationLevel, thread->EffectiveOnly, &status);
-        if (dup) {
-            ObReferenceObject(dup);
-            thread->ImpersonationToken = dup;
-            thread->CopyOnOpen = FALSE;
-            ObDereferenceObject(t);
-            t = dup;
-        }
-    }
-    if (NT_SUCCESS(status))
-        ObReferenceObject(t);
-    ExReleaseFastMutex(&SeLock);
+  PETHREAD thread;
+  ACCESS_MASK granted;
+  NTSTATUS status = ObReferenceHandle(
+    thread_handle, PsThreadTypeObject, KeGetPreviousMode(),
+    (PVOID *)&thread, &granted);
+  if (!NT_SUCCESS(status))
+    return status;
+  if (!(granted & THREAD_QUERY_LIMITED_INFORMATION)) {
     ObDereferenceObject(thread);
-    if (!NT_SUCCESS(status))
-        return status;
+    return STATUS_ACCESS_DENIED;
+  }
+
+  PTOKEN t = nullptr;
+  PTOKEN primary = nullptr;
+  BOOLEAN copy_on_open = FALSE;
+  BOOLEAN effective_only = FALSE;
+  ULONG level = 0;
+
+  ExAcquireFastMutex(&SeLock);
+  t = thread->ImpersonationToken;
+  if (!t) {
+    status = STATUS_NO_TOKEN;
+  }
+  else if (thread->ImpersonationLevel == SecurityAnonymous) {
+    status = STATUS_CANT_OPEN_ANONYMOUS;
+  }
+  else {
+    copy_on_open = thread->CopyOnOpen;
+    level = thread->ImpersonationLevel;
+    effective_only = thread->EffectiveOnly;
+    ObReferenceObject(t);
+    if (copy_on_open) {
+      primary = ((PEPROCESS)thread->Tcb.Process)->Token;
+      if (primary)
+        ObReferenceObject(primary);
+    }
+  }
+  ExReleaseFastMutex(&SeLock);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(thread);
+    return status;
+  }
+
+  if (copy_on_open) {
+    PTOKEN dup = nullptr;
+    ExAcquireFastMutex(&SeLock);
+    dup = SepDuplicate(t, TokenImpersonation, level, effective_only, &status);
+    ExReleaseFastMutex(&SeLock);
     if (dup)
-        ObDereferenceObject(dup);
-    return SepOpenToken(t, access, attributes, open_as_self, token_handle);
+      status = assign_impersonation_security(dup, primary, open_as_self);
+    if (NT_SUCCESS(status) && dup) {
+      PTOKEN old = nullptr;
+      ExAcquireFastMutex(&SeLock);
+      if (thread->ImpersonationToken == t && thread->CopyOnOpen) {
+        ObReferenceObject(dup);
+        thread->ImpersonationToken = dup;
+        thread->CopyOnOpen = FALSE;
+        old = t;
+      }
+      ExReleaseFastMutex(&SeLock);
+      if (old)
+        ObDereferenceObject(old);
+      ObDereferenceObject(t);
+      t = dup;
+    }
+    else if (dup) {
+      ObDereferenceObject(dup);
+    }
+  }
+
+  if (primary)
+    ObDereferenceObject(primary);
+  ObDereferenceObject(thread);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(t);
+    return status;
+  }
+  return SepOpenToken(t, access, attributes, open_as_self, token_handle);
 }
 
 NTSTATUS NTAPI NtOpenThreadToken(HANDLE thread, ACCESS_MASK access, BOOLEAN open_as_self, PHANDLE token)
@@ -882,7 +1003,7 @@ static ULONG out_sid_hash(OUTPUT *o, const SEP_GROUP *groups, ULONG count)
 }
 
 /*
- * TokenAccessInformation as windows 11 26300 lays it out: the head, the hash of the groups with 0x30 bytes to spare
+ * TokenAccessInformation as windows 11 lays it out: the head, the hash of the groups with 0x30 bytes to spare
  * behind the sids, the empty hashes of the restricted sids and the capabilities, the security attributes as the kernel
  * links them, then the privileges.
  */
@@ -1241,7 +1362,7 @@ static NTSTATUS query_linked(PTOKEN token, ULONG length, PVOID info, PULONG retu
     return NT_SUCCESS(status) ? ObStoreHandle(info, h) : status;
 }
 
-/* the classes windows 11 26300 knows: the others are refused before the handle is looked at. */
+/* the classes windows 11 knows: the others are refused before the handle is looked at. */
 static BOOLEAN query_class_known(ULONG klass)
 {
     return (klass >= 1 && klass <= 0x22 && klass != TokenSessionReference) || klass == 0x25 ||
@@ -1250,7 +1371,7 @@ static BOOLEAN query_class_known(ULONG klass)
 }
 
 /*
- * the order of the checks is that of windows 11 26300: the buffer's boundary, the returned length, the class, the audit
+ * the order of the checks is that of windows 11: the buffer's boundary, the returned length, the class, the audit
  * privilege and the exact length of the elevation, and only then the handle.
  */
 NTSTATUS NTAPI NtQueryInformationToken(HANDLE handle, ULONG klass, PVOID info, ULONG length, PULONG returned)
@@ -1326,7 +1447,7 @@ NTSTATUS NTAPI NtQueryInformationToken(HANDLE handle, ULONG klass, PVOID info, U
 }
 
 /*
- * the security attributes of a token by name, as windows 11 26300 answers. no names ask for them all. a name matches
+ * the security attributes of a token by name, as windows 11 answers. no names ask for them all. a name matches
  * without regard to case, and one the token does not carry fails the whole query with STATUS_NOT_FOUND and a length of
  * 0. each name asked for gets its own entry: the array first, then the name and the values of each entry. the rest of
  * the buffer is cleared.

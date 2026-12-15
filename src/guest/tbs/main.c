@@ -135,9 +135,9 @@ BOOL tbs_context_valid(TBS_HCONTEXT context)
     return ((const TBS_CONTEXT_STATE *)context)->Magic == CONTEXT_MAGIC;
 }
 
-#define IOCTL_MIME_TPM_PRESENT   0x00222000u
-#define IOCTL_MIME_TPM_SUBMIT    0x00222004u
 #define IOCTL_TPM_GET_DEVICEINFO 0x0022C01Cu
+#define IOCTL_TPM_SUBMIT_RAW     0x0022C0C0u
+#define IOCTL_TPM_GET_STATUS     0x0022C0C4u
 
 static HANDLE host_tpm_handle(void);
 
@@ -324,7 +324,7 @@ static ULONG tpm_capability(TBS_WRITER *w, ULONG capability, ULONG property, ULO
         /* one bank, sha256, all the pcrs selected. */
         put32(w, 1);
         put16(w, TPM_ALG_SHA256);
-        put8(w, PCR_DIGEST);
+        put8(w, 3);
         put8(w, 0xFF);
         put8(w, 0xFF);
         put8(w, 0xFF);
@@ -406,14 +406,14 @@ static ULONG tpm_execute(const BYTE *command, UINT32 size, TBS_WRITER *w)
         UINT32 at = 14;
         USHORT algorithm = get16(command + at);
         at += 2;
-        UINT32 digest = command[at++];
-        if (digest != PCR_DIGEST || at + 3 > size)
+        UINT32 select_size = command[at++];
+        if (select_size != 3 || at + 3 > size)
             return TPM_RC_VALUE;
         BYTE bitmap[3] = {command[at], command[at + 1], command[at + 2]};
         put32(w, ++g_pcr_read_count);
         put32(w, 1);
         put16(w, algorithm);
-        put8(w, PCR_DIGEST);
+        put8(w, 3);
         put8(w, bitmap[0]);
         put8(w, bitmap[1]);
         put8(w, bitmap[2]);
@@ -438,7 +438,8 @@ static HANDLE host_tpm_handle(void)
                                nullptr, OPEN_EXISTING, 0, nullptr);
         DWORD present = 0, got = 0;
         if (h != INVALID_HANDLE_VALUE &&
-            DeviceIoControl(h, IOCTL_MIME_TPM_PRESENT, nullptr, 0, &present, sizeof(present), &got, nullptr) &&
+            DeviceIoControl(h, IOCTL_TPM_GET_STATUS, nullptr, 0, &present,
+                            sizeof(present), &got, nullptr) &&
             present) {
             handle = h;
             state = 2;
@@ -470,7 +471,8 @@ static TBS_RESULT submit(TBS_HCONTEXT context, TBS_COMMAND_LOCALITY locality, TB
     if (hw != INVALID_HANDLE_VALUE && size <= 4096) {
         DWORD out_cap = *result_size > 4096 ? 4096 : *result_size;
         DWORD got = 0;
-        if (DeviceIoControl(hw, IOCTL_MIME_TPM_SUBMIT, (LPVOID)command, size, result, out_cap, &got, nullptr) &&
+        if (DeviceIoControl(hw, IOCTL_TPM_SUBMIT_RAW, (LPVOID)command, size,
+                            result, out_cap, &got, nullptr) &&
             got >= 10) {
             *result_size = got;
             return TBS_SUCCESS;
@@ -526,43 +528,155 @@ TBS_RESULT WINAPI Tbsi_Physical_Presence_Command(TBS_HCONTEXT context, const BYT
     return tbs_context_valid(context) ? TBS_SUCCESS : TBS_E_INVALID_CONTEXT;
 }
 
-/* windows keeps the measured boot log in the registry. */
-TBS_RESULT WINAPI Tbsi_Get_TCG_Log(TBS_HCONTEXT context, PBYTE log, PUINT32 size)
-{
-    if (!size)
-        return TBS_E_INVALID_OUTPUT_POINTER;
-    UINT32 capacity = *size;
-    *size = 0;
-    HKEY key;
-    LONG error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\IntegrityServices", 0,
-                               KEY_QUERY_VALUE, &key);
-    /* windows always has the key, so a missing key means a missing log. */
-    if (error)
-        return error == ERROR_FILE_NOT_FOUND ? TBS_E_NO_EVENT_LOG : HRESULT_FROM_WIN32((ULONG)error);
-    DWORD bytes = 0;
-    error = RegQueryValueExW(key, L"WBCL", nullptr, nullptr, nullptr, &bytes);
-    if (error) {
-        RegCloseKey(key);
-        return error == ERROR_FILE_NOT_FOUND ? TBS_E_NO_EVENT_LOG : HRESULT_FROM_WIN32((ULONG)error);
-    }
-    if (!log || capacity < bytes) {
-        RegCloseKey(key);
-        *size = bytes;
-        return log ? TBS_E_INSUFFICIENT_BUFFER : TBS_SUCCESS;
-    }
-    error = RegQueryValueExW(key, L"WBCL", nullptr, nullptr, log, &bytes);
+static TBS_RESULT read_tcg_log_value(PCWSTR value_name, PBYTE log,
+                                     PUINT32 size) {
+  UINT32 capacity = *size;
+  *size = 0;
+  HKEY key;
+  LONG error = RegOpenKeyExW(
+      HKEY_LOCAL_MACHINE,
+      L"System\\CurrentControlSet\\Control\\IntegrityServices", 0,
+      KEY_QUERY_VALUE, &key);
+  if (error)
+    return error == ERROR_FILE_NOT_FOUND
+               ? TBS_E_NO_EVENT_LOG
+               : HRESULT_FROM_WIN32((ULONG)error);
+
+  DWORD type = 0, primary_bytes = 0;
+  error = RegQueryValueExW(key, value_name, nullptr, &type, nullptr,
+                           &primary_bytes);
+  if (error || type != REG_BINARY) {
     RegCloseKey(key);
-    if (error)
-        return HRESULT_FROM_WIN32((ULONG)error);
-    *size = bytes;
+    return error == ERROR_FILE_NOT_FOUND || type != REG_BINARY
+               ? TBS_E_NO_EVENT_LOG
+               : HRESULT_FROM_WIN32((ULONG)error);
+  }
+
+  DWORD tp_type = 0, tp_bytes = 0;
+  BOOL has_tp = RegQueryValueExW(key, L"WBCLTrustPoint", nullptr, &tp_type,
+                                 nullptr, &tp_bytes) == ERROR_SUCCESS &&
+                tp_type == REG_BINARY && tp_bytes > 0;
+  UINT32 total = primary_bytes + (has_tp ? tp_bytes : 0);
+
+  if (!log || capacity == 0) {
+    RegCloseKey(key);
+    *size = total;
     return TBS_SUCCESS;
+  }
+
+  BYTE *primary = HeapAlloc(GetProcessHeap(), 0, primary_bytes ? primary_bytes : 1);
+  if (!primary) {
+    RegCloseKey(key);
+    return 0x8007000Eu;
+  }
+  DWORD got = primary_bytes;
+  error = RegQueryValueExW(key, value_name, nullptr, nullptr, primary, &got);
+  if (error) {
+    HeapFree(GetProcessHeap(), 0, primary);
+    RegCloseKey(key);
+    return HRESULT_FROM_WIN32((ULONG)error);
+  }
+
+  BYTE *tp = nullptr;
+  if (has_tp) {
+    tp = HeapAlloc(GetProcessHeap(), 0, tp_bytes);
+    if (!tp) {
+      HeapFree(GetProcessHeap(), 0, primary);
+      RegCloseKey(key);
+      return 0x8007000Eu;
+    }
+    DWORD tp_got = tp_bytes;
+    if (RegQueryValueExW(key, L"WBCLTrustPoint", nullptr, nullptr, tp,
+                         &tp_got) != ERROR_SUCCESS) {
+      HeapFree(GetProcessHeap(), 0, tp);
+      tp = nullptr;
+      has_tp = FALSE;
+      tp_bytes = 0;
+      total = primary_bytes;
+    }
+  }
+  RegCloseKey(key);
+
+  if (capacity < total) {
+    UINT32 first = capacity < primary_bytes ? capacity : primary_bytes;
+    memcpy(log, primary, first);
+    if (capacity > primary_bytes && tp)
+      memcpy(log + primary_bytes, tp, capacity - primary_bytes);
+    HeapFree(GetProcessHeap(), 0, primary);
+    if (tp)
+      HeapFree(GetProcessHeap(), 0, tp);
+    *size = capacity;
+    return TBS_E_INSUFFICIENT_BUFFER;
+  }
+
+  memcpy(log, primary, primary_bytes);
+  if (tp && tp_bytes)
+    memcpy(log + primary_bytes, tp, tp_bytes);
+  HeapFree(GetProcessHeap(), 0, primary);
+  if (tp)
+    HeapFree(GetProcessHeap(), 0, tp);
+  *size = total;
+  return TBS_SUCCESS;
 }
 
-TBS_RESULT WINAPI Tbsi_Get_TCG_Log_Ex(UINT32 type, PBYTE log, PUINT32 size)
-{
-    if (!size)
-        return TBS_E_BAD_PARAMETER;
-    return Tbsi_Get_TCG_Log(nullptr, log, size);
+static BOOL drtm_boot_active(void) {
+  UCHAR boot_info[32] = {};
+  NTSTATUS status = NtQuerySystemInformation(90, boot_info, sizeof(boot_info),
+                                             nullptr);
+  if (status < 0)
+    return FALSE;
+  return (boot_info[24] & 8u) != 0;
+}
+
+static BOOL os_resumed_from_hibernate(void) {
+  HKEY key;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                    L"System\\CurrentControlSet\\Control\\IntegrityServices", 0,
+                    KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+    return FALSE;
+  DWORD resume_count = 0, bytes = sizeof(resume_count);
+  LONG err = RegQueryValueExW(key, L"OsResumeCount", nullptr, nullptr,
+                              (LPBYTE)&resume_count, &bytes);
+  RegCloseKey(key);
+  return err == ERROR_SUCCESS && resume_count != 0;
+}
+
+TBS_RESULT WINAPI Tbsi_Get_TCG_Log(TBS_HCONTEXT context, PBYTE log,
+                                   PUINT32 size) {
+  (void)context;
+  if (!size)
+    return TBS_E_INVALID_OUTPUT_POINTER;
+  return read_tcg_log_value(L"WBCL", log, size);
+}
+
+TBS_RESULT WINAPI Tbsi_Get_TCG_Log_Ex(UINT32 type, PBYTE log, PUINT32 size) {
+  if (!size)
+    return TBS_E_BAD_PARAMETER;
+  if (!Tbsi_Is_Tpm_Present())
+    return TBS_E_TPM_NOT_FOUND;
+
+  switch (type) {
+  case 0:
+    return read_tcg_log_value(L"WBCL", log, size);
+  case 1:
+    if (!drtm_boot_active())
+      return TBS_E_NO_EVENT_LOG;
+    return read_tcg_log_value(L"WBCLDrtm", log, size);
+  case 2:
+    return read_tcg_log_value(L"WBCLColdboot", log, size);
+  case 3:
+    if (!os_resumed_from_hibernate())
+      return TBS_E_NO_EVENT_LOG;
+    return read_tcg_log_value(L"WBCL", log, size);
+  case 4:
+    return read_tcg_log_value(L"WBCLDrtmColdboot", log, size);
+  case 5:
+    if (!os_resumed_from_hibernate() || !drtm_boot_active())
+      return TBS_E_NO_EVENT_LOG;
+    return read_tcg_log_value(L"WBCLDrtm", log, size);
+  default:
+    return TBS_E_BAD_PARAMETER;
+  }
 }
 
 TBS_RESULT WINAPI Tbsi_Revoke_Attestation(void)

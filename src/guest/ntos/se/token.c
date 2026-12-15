@@ -277,7 +277,7 @@ static PTOKEN make_system_token(void)
 /* the logged on user: filtered when limited, whole when elevated. */
 static PTOKEN make_user_token(BOOLEAN elevated)
 {
-    /* as windows 11 26300 makes it for a local administrator. */
+    /* as windows 11 makes it for a local administrator. */
     GROUP_SPEC common[] = {
         {5, 5, {21, HalBootInfo->user_sid[0], HalBootInfo->user_sid[1], HalBootInfo->user_sid[2], 513},
          SE_GROUP_NORMAL},                                              /* None, the group of the machine's users */
@@ -306,7 +306,7 @@ static PTOKEN make_user_token(BOOLEAN elevated)
     PTOKEN t = token_new();
     if (!t)
         return nullptr;
-    /* measured on windows 11 26300: seven characters and a nul, then a luid the logon took, the same for both tokens. */
+    /* seven characters and a nul, then a luid the logon took, the same for both tokens. */
     static ULONG64 source;
     if (!source)
         source = SepAllocateLuid();
@@ -810,7 +810,10 @@ NTSTATUS SepAssignNewProcessSecurity(PEPROCESS process, PETHREAD thread, SD_BLOB
 NTSTATUS SepAssignProcessToken(PEPROCESS child, PEPROCESS parent)
 {
     ExAcquireFastMutex(&SeLock);
-    PTOKEN source = parent && !parent->SystemProcess && parent->Token ? parent->Token : g_session_token;
+    PTOKEN source = parent && !parent->SystemProcess &&
+                    parent != PsSubsystemProcess && parent->Token
+                        ? parent->Token
+                        : g_session_token;
     NTSTATUS status;
     PTOKEN t = SepDuplicate(source, TokenPrimary, 0, FALSE, &status);
     if (t) {
@@ -828,14 +831,135 @@ NTSTATUS SepAssignProcessToken(PEPROCESS child, PEPROCESS parent)
  * the service control manager's token: a copy of the system token in session 0, where services live. referenced,
  * for SepSetProcessToken.
  */
-PTOKEN SepCreateServiceControllerToken(void)
+PTOKEN SepCreateSystemToken(ULONG session)
 {
     ExAcquireFastMutex(&SeLock);
     PTOKEN t = SepDuplicate(g_system_token, TokenPrimary, 0, FALSE, nullptr);
     if (t)
-        t->SessionId = 0;
+        t->SessionId = session;
     ExReleaseFastMutex(&SeLock);
     return t;
+}
+
+PTOKEN SepCreateServiceControllerToken(void)
+{
+    return SepCreateSystemToken(0);
+}
+
+/*
+ * fontdrvhost.exe token for a session: Font Driver Host\UMFD-<session> (S-1-5-96-0-<session>) at Low integrity,
+ * matching Windows 11.
+ */
+PTOKEN SepCreateFontDriverToken(ULONG session)
+{
+    GROUP_SPEC user = {5, 3, {96, 0, session}, 0};
+    ULONG64 auth_id = SepAllocateLuid();
+    GROUP_SPEC groups[9];
+    ULONG n = 0;
+    groups[n++] = (GROUP_SPEC){1, 1, {0}, SE_GROUP_NORMAL};
+    groups[n++] = (GROUP_SPEC){5, 2, {32, 545}, SE_GROUP_NORMAL};
+    groups[n++] = (GROUP_SPEC){5, 1, {4}, SE_GROUP_NORMAL};
+    if (session != 0)
+        groups[n++] = (GROUP_SPEC){2, 1, {1}, SE_GROUP_NORMAL};
+    groups[n++] = (GROUP_SPEC){5, 1, {11}, SE_GROUP_NORMAL};
+    groups[n++] = (GROUP_SPEC){5, 1, {15}, SE_GROUP_NORMAL};
+    groups[n++] = (GROUP_SPEC){5, 3, {5, 0, (ULONG)auth_id},
+                               SE_GROUP_LOGON_ID | SE_GROUP_NORMAL};
+    groups[n++] = (GROUP_SPEC){5, 2, {96, 0}, SE_GROUP_NORMAL};
+    groups[n++] = (GROUP_SPEC){16, 1, {0x1000}, SE_GROUP_LABEL};
+
+    static const ULONG priv_present[] = {23, 33};
+    static const ULONG priv_enabled[] = {23};
+    static const UCHAR system_sid[12] = {1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0};
+
+    PTOKEN t = token_new();
+    if (!t)
+        return nullptr;
+    memcpy(t->Source, "Advapi  ", 8);
+    t->AuthenticationId = auth_id;
+    SepLogonSessionReference(t->AuthenticationId);
+    t->Type = TokenPrimary;
+    t->SessionId = session;
+    t->ElevationType = SEP_ELEVATION_DEFAULT;
+    t->MandatoryPolicy = 1;
+    t->Flags = TOKEN_VIRTUALIZE_ALLOWED;
+    t->Present = privilege_set(priv_present, RTL_NUMBER_OF(priv_present));
+    t->Enabled = t->EnabledByDefault =
+        privilege_set(priv_enabled, RTL_NUMBER_OF(priv_enabled));
+    if (!token_groups(t, &user, groups, n)) {
+        ObDereferenceObject(t);
+        return nullptr;
+    }
+    t->OwnerIndex = 0;
+    memcpy(t->PrimaryGroup, t->Groups[0].Sid, SepSidLength(t->Groups[0].Sid));
+    token_dacl(t, t->Groups[0].Sid, system_sid, 0x10000000, nullptr);
+    return t;
+}
+
+/*
+ * dwm.exe token for a session: Window Manager\DWM-<session> (S-1-5-90-0-<session>) at System integrity,
+ * matching Windows 11.
+ */
+PTOKEN SepCreateDwmToken(ULONG session)
+{
+    GROUP_SPEC user = {5, 3, {90, 0, session}, 0};
+    static const GROUP_SPEC groups[] = {
+        {1, 1, {0}, SE_GROUP_NORMAL},
+        {5, 2, {32, 545}, SE_GROUP_NORMAL},
+        {5, 1, {4}, SE_GROUP_NORMAL},
+        {2, 1, {1}, SE_GROUP_NORMAL},
+        {5, 1, {11}, SE_GROUP_NORMAL},
+        {5, 1, {15}, SE_GROUP_NORMAL},
+        {5, 1, {19}, SE_GROUP_NORMAL},
+        {2, 1, {0}, SE_GROUP_NORMAL},
+        {5, 2, {90, 0}, SE_GROUP_NORMAL},
+        {16, 1, {0x4000}, SE_GROUP_LABEL},
+    };
+    static const ULONG priv_present[] = {14, 23, 30, 33};
+    static const ULONG priv_default[] = {23, 30};
+    static const UCHAR system_sid[12] = {1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0};
+
+    PTOKEN t = token_new();
+    if (!t)
+        return nullptr;
+    memcpy(t->Source, "Advapi  ", 8);
+    t->AuthenticationId = SepAllocateLuid();
+    SepLogonSessionReference(t->AuthenticationId);
+    t->Type = TokenPrimary;
+    t->SessionId = session;
+    t->ElevationType = SEP_ELEVATION_LIMITED;
+    t->MandatoryPolicy = 3;
+    t->Flags = TOKEN_VIRTUALIZE_ALLOWED | TOKEN_NOT_LOW;
+    t->Present = privilege_set(priv_present, RTL_NUMBER_OF(priv_present));
+    t->Enabled = t->Present;
+    t->EnabledByDefault =
+        privilege_set(priv_default, RTL_NUMBER_OF(priv_default));
+    if (!token_groups(t, &user, groups, RTL_NUMBER_OF(groups))) {
+        ObDereferenceObject(t);
+        return nullptr;
+    }
+    t->OwnerIndex = 0;
+    memcpy(t->PrimaryGroup, t->Groups[0].Sid, SepSidLength(t->Groups[0].Sid));
+    token_dacl(t, t->Groups[0].Sid, system_sid, 0x10000000, nullptr);
+    return t;
+}
+
+/*
+ * the token of a process the kernel makes at boot: its own copy of the system token in its session, so what one of
+ * them changes in its token stays there. the process keeps the token it has when no copy can be made.
+ */
+void SepAssignSystemToken(PEPROCESS process, ULONG session)
+{
+    ExAcquireFastMutex(&SeLock);
+    PTOKEN t = SepDuplicate(g_system_token, TokenPrimary, 0, FALSE, nullptr);
+    if (t) {
+        t->SessionId = session;
+        t->InUse = TRUE;
+        process->Token = t;
+    }
+    ExReleaseFastMutex(&SeLock);
+    if (t)
+        SepAssignTokenSecurity(t, nullptr, TRUE);
 }
 
 /* the full token of the machine's user, for a program that asked for administrator rights. */
@@ -1028,7 +1152,7 @@ NTSTATUS SepImpersonateClient(PETHREAD thread, PTOKEN token, BOOLEAN copy_on_ope
             thread->ImpersonationToken = use;
             thread->ImpersonationLevel = (UCHAR)level;
             thread->EffectiveOnly = effective_only;
-            thread->CopyOnOpen = copy_on_open;
+            thread->CopyOnOpen = copy_on_open || use != token;
         }
     }
     ExReleaseFastMutex(&SeLock);

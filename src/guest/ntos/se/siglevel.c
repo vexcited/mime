@@ -7,6 +7,7 @@
 #define LEVEL_AUTHENTICODE 4
 #define LEVEL_MICROSOFT 8
 #define LEVEL_WINDOWS 12
+#define LEVEL_WINDOWS_TCB 14
 #define CALG_MD5_ 0x8003
 #define CALG_SHA1_ 0x8004
 #define CALG_SHA_256_ 0x800c
@@ -31,6 +32,7 @@ typedef struct SIGNING_ENTRY {
     struct SIGNING_ENTRY *Next;
     LARGE_INTEGER FileId, Created, Changed, LastWrite, Size;
     UCHAR Level;
+    UCHAR SignatureType;
     BOOLEAN AttributesWritable; /* measured: an unsigned file cached through such a handle is told with flag 0x4000. */
     UCHAR Thumbprint[32];
     BOOLEAN HasThumbprint;
@@ -127,11 +129,14 @@ static const UCHAR OID_RSA_SHA256[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01,
 static const UCHAR OID_RSA_SHA384[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c};
 static const UCHAR OID_RSA_SHA512[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d};
 static const UCHAR OID_MESSAGE_DIGEST[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04};
+static const UCHAR OID_SIGNING_TIME[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05};
+static const UCHAR OID_PKCS9_COUNTERSIGN[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x06};
 static const UCHAR OID_NESTED_SIGNATURE[] = {0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x04, 0x01};
 static const UCHAR OID_RFC3161_COUNTERSIGN[] = {0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x03, 0x03, 0x01};
 static const UCHAR OID_COMMON_NAME[] = {0x55, 0x04, 0x03};
 static const UCHAR OID_EKU[] = {0x55, 0x1d, 0x25};
 static const UCHAR OID_WINDOWS_COMPONENT[] = {0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x0a, 0x03, 0x06};
+static const UCHAR OID_WINDOWS_TCB[] = {0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x0a, 0x03, 0x17};
 
 static ULONG calg_of(const MimeHashAlg *alg)
 {
@@ -303,7 +308,7 @@ NTSTATUS NTAPI ZwClose(HANDLE handle);
 #define CERT_CERT_PROP_ID 32
 #define KEY_READ_ 0x20019
 
-/* the roots of microsoft, by the sha-1 names their stores keep them under, with Windows 26300 ci.dll RootTable flags/policy. */
+/* the roots of microsoft, by the sha-1 names their stores keep them under, with Windows ci.dll RootTable flags/policy. */
 static const struct {
     PCWSTR Thumb;
     ULONG Flags;
@@ -404,17 +409,7 @@ static UCHAR root_level_ex(const CERT *top, PUCHAR *root_spki, PULONG root_spki_
     return level;
 }
 
-static UCHAR root_level(const CERT *top)
-{
-    return root_level_ex(top, nullptr, nullptr, nullptr, nullptr);
-}
-
-/*
- * walks a certificate chain upward from leaf through embedded issuers, stopping as soon as the current
- * certificate is directly signed by a trusted root in ROOT/AuthRoot. this matches Windows MinCrypt /
- * CryptoAPI cross-signed chain resolution (for example a DigiCert Trusted Root G4 intermediate accompanied
- * by a cross-signed G4 certificate issued by an older root not in AuthRoot).
- */
+/* A trusted root can terminate a chain before a cross-signed issuer. */
 static UCHAR build_trusted_chain(CERT *certs, ULONG cert_count, CERT *leaf, CERT **chain, ULONG max_chain,
                                  ULONG *out_chain_count, PUCHAR *root_spki, PULONG root_spki_size, PULONG out_flags,
                                  PULONG out_root_policy)
@@ -656,7 +651,9 @@ static UCHAR signature_level(IMAGE *m, UCHAR *thumbprint)
 
     /* the chain within the signature, stopping at the first trusted root in ROOT/AuthRoot. */
     level = build_trusted_chain(certs, count, leaf, nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr);
-    if (level == LEVEL_MICROSOFT && has_usage(leaf, OID_WINDOWS_COMPONENT, sizeof(OID_WINDOWS_COMPONENT)))
+    if (level == LEVEL_MICROSOFT && has_usage(leaf, OID_WINDOWS_TCB, sizeof(OID_WINDOWS_TCB)))
+        level = LEVEL_WINDOWS_TCB;
+    else if (level == LEVEL_MICROSOFT && has_usage(leaf, OID_WINDOWS_COMPONENT, sizeof(OID_WINDOWS_COMPONENT)))
         level = LEVEL_WINDOWS;
     if (level)
         mime_hash(&mime_sha256, leaf->Tbs.Start, leaf->Tbs.Total, thumbprint);
@@ -734,7 +731,7 @@ static SIGNING_ENTRY *find_entry(const LARGE_INTEGER *id)
 }
 
 /*
- * measured on windows 11 26300: a level is set only for the files given, with flag 4 whatever else is set; without it
+ * a level is set only for the files given, with flag 4 whatever else is set; without it
  * the call is refused, flag 2 and an empty list are wrong parameters, a handle that may write the file is refused. a
  * file signed for microsoft gets level 8 and the sha-256 of the signer's tbs certificate as thumbprint, an unsigned one
  * level 2 and none.
@@ -772,6 +769,7 @@ NTSTATUS NTAPI NtSetCachedSigningLevel(ULONG flags, UCHAR input_level, PHANDLE s
         UCHAR level = image_layout(&m) ? signature_level(&m, e->Thumbprint) : 0;
         e->HasThumbprint = level != 0;
         e->Level = level ? level : LEVEL_UNSIGNED_CACHED;
+        e->SignatureType = level ? (level >= LEVEL_WINDOWS ? 7 : 2) : 0;
     }
     thread->PreviousMode = mode;
     if (!NT_SUCCESS(status)) {
@@ -787,6 +785,7 @@ NTSTATUS NTAPI NtSetCachedSigningLevel(ULONG flags, UCHAR input_level, PHANDLE s
         old->AttributesWritable = e->AttributesWritable;
         old->Size = e->Size;
         old->Level = e->Level;
+        old->SignatureType = e->SignatureType;
         old->HasThumbprint = e->HasThumbprint;
         memcpy(old->Thumbprint, e->Thumbprint, sizeof(e->Thumbprint));
     } else {
@@ -886,10 +885,6 @@ NTSTATUS NTAPI SeGetCachedSigningLevel(PFILE_OBJECT file, PULONG flags, PUCHAR l
 
 /* ------------------------------------------------------------------ CiValidateFileObject */
 
-/*
- * PolicyInfo / CertChainInfoHeader / CertChainMember layouts verified against Windows 11 26300 ci.dll
- * (I_MincryptAddChainInfo, MincryptFreePolicyInfo, MinCryptVerifyCertificateWithPolicy2, I_MinCryptGetCommonName).
- */
 typedef struct CI_BLOB_ {
     ULONG Length;
     ULONG Pad;
@@ -1041,6 +1036,7 @@ static void cache_signing_entry(const SIGNING_ENTRY *entry)
         old->AttributesWritable = copy->AttributesWritable;
         old->Size = copy->Size;
         old->Level = copy->Level;
+        old->SignatureType = copy->SignatureType;
         old->HasThumbprint = copy->HasThumbprint;
         memcpy(old->Thumbprint, copy->Thumbprint, sizeof(copy->Thumbprint));
     } else {
@@ -1163,152 +1159,356 @@ static NTSTATUS build_policy_info(CERT *chain[], ULONG chain_count, const UCHAR 
     return STATUS_SUCCESS;
 }
 
-static BOOLEAN verify_rfc3161_timestamp(const TLV *uattrs, const TLV *outer_sig, PVOID tsa_policy_out,
-                                        PLARGE_INTEGER signing_time)
+static NTSTATUS verify_pkcs9_countersign(const TLV *cs_si,
+                                         const TLV *outer_sig,
+                                         CERT *outer_certs,
+                                         ULONG outer_cert_count,
+                                         PVOID tsa_policy_out,
+                                         PLARGE_INTEGER signing_time,
+                                         PULONG fail_flags)
 {
+  DER si_d = der_of(cs_si);
+  TLV siv, is_t, salg, sattrs, ealg, tsig;
+  if (!der_take(&si_d, 0x02, &siv) || !der_take(&si_d, 0x30, &is_t) ||
+      !der_take(&si_d, 0x30, &salg) || !der_take(&si_d, 0xa0, &sattrs) ||
+      !der_take(&si_d, 0x30, &ealg) || !der_take(&si_d, 0x04, &tsig)) {
+    *fail_flags |= 0x50000u;
+    return STATUS_INVALID_IMAGE_HASH_;
+  }
+
+  DER isd = der_of(&is_t);
+  TLV iss, ser;
+  CERT *tleaf = nullptr;
+  if (der_take(&isd, 0x30, &iss) && der_take(&isd, 0x02, &ser)) {
+    for (ULONG i = 0; i < outer_cert_count && !tleaf; i++) {
+      if (same(&outer_certs[i].Issuer, &iss) &&
+          same(&outer_certs[i].Serial, &ser))
+        tleaf = &outer_certs[i];
+    }
+  }
+  if (!tleaf) {
+    *fail_flags |= 0x60000u;
+    return STATUS_INVALID_IMAGE_HASH_;
+  }
+
+  CERT *tchain[16];
+  ULONG tcc = 0, tflags = 0, trpol = 1;
+  PUCHAR tspki = nullptr;
+  ULONG tspki_sz = 0;
+  if (!build_trusted_chain(outer_certs, outer_cert_count, tleaf, tchain, 16,
+                           &tcc, &tspki, &tspki_sz, &tflags, &trpol)) {
+    if (tspki)
+      ExFreePool(tspki);
+    *fail_flags |= 0x60000u;
+    return STATUS_INVALID_IMAGE_HASH_;
+  }
+
+  NTSTATUS status = STATUS_INVALID_IMAGE_HASH_;
+  const MimeHashAlg *salgo = hash_of(&salg);
+  if (!salgo) {
+    *fail_flags |= 0x40000u;
+    goto done;
+  }
+
+  UCHAR chash[MIME_HASH_MAX_DIGEST];
+  mime_hash(salgo, outer_sig->Content, outer_sig->Length, chash);
+
+  BOOLEAN digest_ok = FALSE;
+  BOOLEAN has_time = FALSE;
+  TLV time_tlv = {};
+  DER sa = der_of(&sattrs);
+  TLV a;
+  while (der_take(&sa, 0x30, &a)) {
+    DER aad = der_of(&a);
+    TLV aoid, aset;
+    if (!der_take(&aad, 0x06, &aoid) || !der_take(&aad, 0x31, &aset))
+      continue;
+    DER avd = der_of(&aset);
+    if (oid_is(&aoid, OID_MESSAGE_DIGEST, sizeof(OID_MESSAGE_DIGEST))) {
+      TLV aval;
+      if (der_take(&avd, 0x04, &aval) && aval.Length == salgo->digest_size &&
+          !memcmp(aval.Content, chash, aval.Length))
+        digest_ok = TRUE;
+    }
+    else if (oid_is(&aoid, OID_SIGNING_TIME, sizeof(OID_SIGNING_TIME))) {
+      if (der_next(&avd, &time_tlv))
+        has_time = TRUE;
+    }
+  }
+  if (!digest_ok) {
+    *fail_flags |= 0x40000u;
+    goto done;
+  }
+
+  UCHAR *sbuf = ExAllocatePool2(POOL_FLAG_PAGED, sattrs.Total, 'giSM');
+  if (!sbuf) {
+    status = STATUS_INSUFFICIENT_RESOURCES;
+    goto done;
+  }
+  memcpy(sbuf, sattrs.Start, sattrs.Total);
+  sbuf[0] = 0x31;
+  BOOLEAN verified = verify(&tleaf->KeyInfo, &ealg, sbuf, sattrs.Total,
+                            tsig.Content, tsig.Length, salgo);
+  ExFreePool(sbuf);
+  if (!verified) {
+    *fail_flags |= 0x40000u;
+    goto done;
+  }
+
+  if (!has_time)
+    goto done;
+
+  LARGE_INTEGER st_time = {};
+  if (!parse_x509_time(&time_tlv, &st_time))
+    st_time.QuadPart = 0;
+
+  if (tsa_policy_out) {
+    status = build_policy_info(tchain, tcc, tspki, tspki_sz, tflags, trpol,
+                               tsa_policy_out);
+    if (!NT_SUCCESS(status))
+      goto done;
+  }
+  if (signing_time)
+    *signing_time = st_time;
+  status = STATUS_SUCCESS;
+
+done:
+  if (tspki)
+    ExFreePool(tspki);
+  return status;
+}
+
+static NTSTATUS verify_rfc3161_token(const TLV *ci, const TLV *outer_sig,
+                                     PVOID tsa_policy_out,
+                                     PLARGE_INTEGER signing_time,
+                                     PULONG fail_flags)
+{
+  TLV coid, cexp, sd, ver, algs, cont, t, certs_t = {}, signers_t = {};
+  DER cid = der_of(ci);
+  if (!der_take(&cid, 0x06, &coid) || !der_take(&cid, 0xa0, &cexp)) {
+    *fail_flags |= 0x40000u;
+    return STATUS_INVALID_IMAGE_HASH_;
+  }
+  DER sdd = der_of(&cexp);
+  if (!der_take(&sdd, 0x30, &sd)) {
+    *fail_flags |= 0x40000u;
+    return STATUS_INVALID_IMAGE_HASH_;
+  }
+  sdd = der_of(&sd);
+  if (!der_take(&sdd, 0x02, &ver) || !der_take(&sdd, 0x31, &algs) ||
+      !der_take(&sdd, 0x30, &cont)) {
+    *fail_flags |= 0x40000u;
+    return STATUS_INVALID_IMAGE_HASH_;
+  }
+  while (der_next(&sdd, &t)) {
+    if (t.Tag == 0xa0)
+      certs_t = t;
+    else if (t.Tag == 0x31)
+      signers_t = t;
+  }
+  if (!certs_t.Start || signers_t.Tag != 0x31) {
+    *fail_flags |= 0x40000u;
+    return STATUS_INVALID_IMAGE_HASH_;
+  }
+
+  DER ec = der_of(&cont);
+  TLV ec_oid, ec_exp, ec_oct;
+  if (!der_take(&ec, 0x06, &ec_oid) || !der_take(&ec, 0xa0, &ec_exp)) {
+    *fail_flags |= 0x50000u;
+    return STATUS_INVALID_IMAGE_HASH_;
+  }
+  ec = der_of(&ec_exp);
+  if (!der_take(&ec, 0x04, &ec_oct)) {
+    *fail_flags |= 0x50000u;
+    return STATUS_INVALID_IMAGE_HASH_;
+  }
+  DER tst_d = der_of(&ec_oct);
+  TLV tst, tst_ver, tst_pol, mi, mi_alg, mi_hash, tst_ser, gen_time;
+  if (!der_take(&tst_d, 0x30, &tst)) {
+    *fail_flags |= 0x50000u;
+    return STATUS_INVALID_IMAGE_HASH_;
+  }
+  tst_d = der_of(&tst);
+  if (!der_take(&tst_d, 0x02, &tst_ver) || !der_take(&tst_d, 0x06, &tst_pol) ||
+      !der_take(&tst_d, 0x30, &mi) || !der_take(&tst_d, 0x02, &tst_ser) ||
+      !der_next(&tst_d, &gen_time)) {
+    *fail_flags |= 0x50000u;
+    return STATUS_INVALID_IMAGE_HASH_;
+  }
+  DER mi_d = der_of(&mi);
+  if (!der_take(&mi_d, 0x30, &mi_alg) || !der_take(&mi_d, 0x04, &mi_hash)) {
+    *fail_flags |= 0x50000u;
+    return STATUS_INVALID_IMAGE_HASH_;
+  }
+  const MimeHashAlg *malg = hash_of(&mi_alg);
+  UCHAR sig_digest[MIME_HASH_MAX_DIGEST];
+  if (!malg || mi_hash.Length != malg->digest_size)
+    return STATUS_INVALID_IMAGE_HASH_;
+  mime_hash(malg, outer_sig->Content, outer_sig->Length, sig_digest);
+  if (memcmp(sig_digest, mi_hash.Content, mi_hash.Length))
+    return STATUS_INVALID_IMAGE_HASH_;
+
+  CERT *tcerts = ExAllocatePool2(POOL_FLAG_PAGED, 16 * sizeof(CERT), 'giSM');
+  if (!tcerts)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  ULONG tcount = 0;
+  DER cl = der_of(&certs_t);
+  while (tcount < 16 && der_next(&cl, &t)) {
+    if (t.Tag == 0x30 && cert_parse(t.Start, t.Total, &tcerts[tcount]))
+      tcount++;
+  }
+
+  DER si_d = der_of(&signers_t);
+  TLV si, siv, is_t, salg, sattrs, ealg, tsig;
+  NTSTATUS status = STATUS_INVALID_IMAGE_HASH_;
+  PUCHAR tspki = nullptr;
+  ULONG tspki_sz = 0;
+  if (der_take(&si_d, 0x30, &si)) {
+    si_d = der_of(&si);
+    if (der_take(&si_d, 0x02, &siv) && der_take(&si_d, 0x30, &is_t) &&
+        der_take(&si_d, 0x30, &salg) && der_take(&si_d, 0xa0, &sattrs) &&
+        der_take(&si_d, 0x30, &ealg) && der_take(&si_d, 0x04, &tsig)) {
+      DER isd = der_of(&is_t);
+      TLV iss, ser;
+      CERT *tleaf = nullptr;
+      const MimeHashAlg *salgo = hash_of(&salg);
+      if (salgo && der_take(&isd, 0x30, &iss) && der_take(&isd, 0x02, &ser)) {
+        for (ULONG i = 0; i < tcount && !tleaf; i++) {
+          if (same(&tcerts[i].Issuer, &iss) && same(&tcerts[i].Serial, &ser))
+            tleaf = &tcerts[i];
+        }
+      }
+      if (tleaf) {
+        UCHAR chash[MIME_HASH_MAX_DIGEST];
+        mime_hash(salgo, ec_oct.Content, ec_oct.Length, chash);
+        BOOLEAN m = FALSE;
+        DER sa = der_of(&sattrs);
+        TLV a;
+        while (der_take(&sa, 0x30, &a)) {
+          DER aad = der_of(&a);
+          TLV aoid2, aset2, aval2;
+          if (!der_take(&aad, 0x06, &aoid2) ||
+              !oid_is(&aoid2, OID_MESSAGE_DIGEST, sizeof(OID_MESSAGE_DIGEST)) ||
+              !der_take(&aad, 0x31, &aset2))
+            continue;
+          DER avd = der_of(&aset2);
+          m = der_take(&avd, 0x04, &aval2) &&
+              aval2.Length == salgo->digest_size &&
+              !memcmp(aval2.Content, chash, aval2.Length);
+        }
+        if (m) {
+          UCHAR *sbuf = ExAllocatePool2(POOL_FLAG_PAGED, sattrs.Total, 'giSM');
+          if (sbuf) {
+            memcpy(sbuf, sattrs.Start, sattrs.Total);
+            sbuf[0] = 0x31;
+            BOOLEAN v = verify(&tleaf->KeyInfo, &ealg, sbuf, sattrs.Total,
+                               tsig.Content, tsig.Length, salgo);
+            ExFreePool(sbuf);
+            if (v) {
+              CERT *tchain[16];
+              ULONG tcc = 0, tflags = 0, trpol = 1;
+              if (build_trusted_chain(tcerts, tcount, tleaf, tchain, 16, &tcc,
+                                      &tspki, &tspki_sz, &tflags, &trpol)) {
+                LARGE_INTEGER st_time = {};
+                if (!parse_x509_time(&gen_time, &st_time))
+                  st_time.QuadPart = 0;
+                if (tsa_policy_out) {
+                  status = build_policy_info(tchain, tcc, tspki, tspki_sz,
+                                             tflags, trpol, tsa_policy_out);
+                }
+                else {
+                  status = STATUS_SUCCESS;
+                }
+                if (NT_SUCCESS(status) && signing_time)
+                  *signing_time = st_time;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if (!NT_SUCCESS(status))
+    *fail_flags |= 0x40000u;
+  if (tspki)
+    ExFreePool(tspki);
+  ExFreePool(tcerts);
+  return status;
+}
+
+static NTSTATUS verify_timestamp(const TLV *uattrs, const TLV *outer_sig,
+                                 CERT *outer_certs, ULONG outer_cert_count,
+                                 PVOID tsa_policy_out,
+                                 PLARGE_INTEGER signing_time)
+{
+  if (tsa_policy_out)
+    memset(tsa_policy_out, 0, sizeof(CI_POLICY_INFO_));
+  if (signing_time)
+    signing_time->QuadPart = 0;
+
+  NTSTATUS status = STATUS_NOT_FOUND;
+  ULONG fail_flags = 0;
+  BOOLEAN found = FALSE;
+
+  if (uattrs && uattrs->Start) {
     DER ua = der_of(uattrs);
     TLV attr;
-    while (der_take(&ua, 0x30, &attr)) {
-        DER ad = der_of(&attr);
-        TLV aoid, aset;
-        if (!der_take(&ad, 0x06, &aoid) || !oid_is(&aoid, OID_RFC3161_COUNTERSIGN, sizeof(OID_RFC3161_COUNTERSIGN)) ||
-            !der_take(&ad, 0x31, &aset))
-            continue;
-        DER sv = der_of(&aset);
-        TLV ci, coid, cexp, sd, ver, algs, cont, t, certs_t = {}, signers_t = {};
-        if (!der_take(&sv, 0x30, &ci))
-            continue;
-        DER cid = der_of(&ci);
-        if (!der_take(&cid, 0x06, &coid) || !der_take(&cid, 0xa0, &cexp))
-            continue;
-        DER sdd = der_of(&cexp);
-        if (!der_take(&sdd, 0x30, &sd))
-            continue;
-        sdd = der_of(&sd);
-        if (!der_take(&sdd, 0x02, &ver) || !der_take(&sdd, 0x31, &algs) || !der_take(&sdd, 0x30, &cont))
-            continue;
-        while (der_next(&sdd, &t)) {
-            if (t.Tag == 0xa0)
-                certs_t = t;
-            else if (t.Tag == 0x31)
-                signers_t = t;
-        }
-        if (!certs_t.Start || signers_t.Tag != 0x31)
-            continue;
-
-        /* encapContentInfo: OID + [0] EXPLICIT OCTET STRING containing TSTInfo. */
-        DER ec = der_of(&cont);
-        TLV ec_oid, ec_exp, ec_oct;
-        if (!der_take(&ec, 0x06, &ec_oid) || !der_take(&ec, 0xa0, &ec_exp))
-            continue;
-        ec = der_of(&ec_exp);
-        if (!der_take(&ec, 0x04, &ec_oct))
-            continue;
-        DER tst_d = der_of(&ec_oct);
-        TLV tst, tst_ver, tst_pol, mi, mi_alg, mi_hash, tst_ser, gen_time;
-        if (!der_take(&tst_d, 0x30, &tst))
-            continue;
-        tst_d = der_of(&tst);
-        if (!der_take(&tst_d, 0x02, &tst_ver) || !der_take(&tst_d, 0x06, &tst_pol) || !der_take(&tst_d, 0x30, &mi) ||
-            !der_take(&tst_d, 0x02, &tst_ser) || !der_next(&tst_d, &gen_time))
-            continue;
-        DER mi_d = der_of(&mi);
-        if (!der_take(&mi_d, 0x30, &mi_alg) || !der_take(&mi_d, 0x04, &mi_hash))
-            continue;
-        const MimeHashAlg *malg = hash_of(&mi_alg);
-        UCHAR sig_digest[MIME_HASH_MAX_DIGEST];
-        if (!malg || mi_hash.Length != malg->digest_size)
-            continue;
-        mime_hash(malg, outer_sig->Content, outer_sig->Length, sig_digest);
-        if (memcmp(sig_digest, mi_hash.Content, mi_hash.Length))
-            continue;
-
-        CERT *tcerts = ExAllocatePool2(POOL_FLAG_PAGED, 16 * sizeof(CERT), 'giSM');
-        if (!tcerts)
-            continue;
-        ULONG tcount = 0;
-        DER cl = der_of(&certs_t);
-        while (tcount < 16 && der_next(&cl, &t))
-            if (t.Tag == 0x30 && cert_parse(t.Start, t.Total, &tcerts[tcount]))
-                tcount++;
-
-        DER si_d = der_of(&signers_t);
-        TLV si, siv, is_t, salg, sattrs, ealg, tsig;
-        BOOLEAN ok = FALSE;
-        PUCHAR tspki = nullptr;
-        ULONG tspki_sz = 0;
-        if (der_take(&si_d, 0x30, &si)) {
-            si_d = der_of(&si);
-            if (der_take(&si_d, 0x02, &siv) && der_take(&si_d, 0x30, &is_t) && der_take(&si_d, 0x30, &salg) &&
-                der_take(&si_d, 0xa0, &sattrs) && der_take(&si_d, 0x30, &ealg) && der_take(&si_d, 0x04, &tsig)) {
-                DER isd = der_of(&is_t);
-                TLV iss, ser;
-                CERT *tleaf = nullptr;
-                const MimeHashAlg *salgo = hash_of(&salg);
-                if (salgo && der_take(&isd, 0x30, &iss) && der_take(&isd, 0x02, &ser)) {
-                    for (ULONG i = 0; i < tcount && !tleaf; i++)
-                        if (same(&tcerts[i].Issuer, &iss) && same(&tcerts[i].Serial, &ser))
-                            tleaf = &tcerts[i];
-                }
-                if (tleaf) {
-                    UCHAR chash[MIME_HASH_MAX_DIGEST];
-                    mime_hash(salgo, ec_oct.Content, ec_oct.Length, chash);
-                    BOOLEAN m = FALSE;
-                    DER sa = der_of(&sattrs);
-                    TLV a;
-                    while (der_take(&sa, 0x30, &a)) {
-                        DER aad = der_of(&a);
-                        TLV aoid2, aset2, aval2;
-                        if (!der_take(&aad, 0x06, &aoid2) ||
-                            !oid_is(&aoid2, OID_MESSAGE_DIGEST, sizeof(OID_MESSAGE_DIGEST)) ||
-                            !der_take(&aad, 0x31, &aset2))
-                            continue;
-                        DER avd = der_of(&aset2);
-                        m = der_take(&avd, 0x04, &aval2) && aval2.Length == salgo->digest_size &&
-                            !memcmp(aval2.Content, chash, aval2.Length);
-                    }
-                    if (m) {
-                        UCHAR *sbuf = ExAllocatePool2(POOL_FLAG_PAGED, sattrs.Total, 'giSM');
-                        if (sbuf) {
-                            memcpy(sbuf, sattrs.Start, sattrs.Total);
-                            sbuf[0] = 0x31;
-                            BOOLEAN v = verify(&tleaf->KeyInfo, &ealg, sbuf, sattrs.Total, tsig.Content, tsig.Length,
-                                               salgo);
-                            ExFreePool(sbuf);
-                            if (v) {
-                                CERT *tchain[16];
-                                ULONG tcc = 0, tflags = 0, trpol = 1;
-                                if (build_trusted_chain(tcerts, tcount, tleaf, tchain, 16, &tcc, &tspki, &tspki_sz,
-                                                        &tflags, &trpol)) {
-                                    LARGE_INTEGER st_time = {};
-                                    if (parse_x509_time(&gen_time, &st_time)) {
-                                        if (signing_time)
-                                            *signing_time = st_time;
-                                        if (!tsa_policy_out ||
-                                            NT_SUCCESS(build_policy_info(tchain, tcc, tspki, tspki_sz, tflags, trpol,
-                                                                         tsa_policy_out)))
-                                            ok = TRUE;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (tspki)
-            ExFreePool(tspki);
-        ExFreePool(tcerts);
-        if (ok)
-            return TRUE;
+    while (!found && der_take(&ua, 0x30, &attr)) {
+      DER ad = der_of(&attr);
+      TLV aoid, aset, val;
+      if (!der_take(&ad, 0x06, &aoid) ||
+          !oid_is(&aoid, OID_PKCS9_COUNTERSIGN,
+                  sizeof(OID_PKCS9_COUNTERSIGN)) ||
+          !der_take(&ad, 0x31, &aset))
+        continue;
+      DER sv = der_of(&aset);
+      if (der_take(&sv, 0x30, &val)) {
+        found = TRUE;
+        status = verify_pkcs9_countersign(&val, outer_sig, outer_certs,
+                                          outer_cert_count, tsa_policy_out,
+                                          signing_time, &fail_flags);
+      }
     }
-    return FALSE;
+
+    if (!found) {
+      ua = der_of(uattrs);
+      while (!found && der_take(&ua, 0x30, &attr)) {
+        DER ad = der_of(&attr);
+        TLV aoid, aset, val;
+        if (!der_take(&ad, 0x06, &aoid) ||
+            !oid_is(&aoid, OID_RFC3161_COUNTERSIGN,
+                    sizeof(OID_RFC3161_COUNTERSIGN)) ||
+            !der_take(&ad, 0x31, &aset))
+          continue;
+        DER sv = der_of(&aset);
+        if (der_take(&sv, 0x30, &val)) {
+          found = TRUE;
+          status = verify_rfc3161_token(&val, outer_sig, tsa_policy_out,
+                                        signing_time, &fail_flags);
+        }
+      }
+    }
+  }
+
+  if (!found)
+    fail_flags = 0x04000000u;
+
+  if (!NT_SUCCESS(status) && tsa_policy_out) {
+    CI_POLICY_INFO_ *tp = (CI_POLICY_INFO_ *)tsa_policy_out;
+    if (!tp->StructSize) {
+      memset(tp, 0, sizeof(*tp));
+      tp->StructSize = sizeof(*tp);
+      tp->VerificationStatus = status;
+      tp->Flags = fail_flags ? fail_flags : 0x10000000u;
+    }
+  }
+  return status;
 }
 
 /*
  * verifies a WIN_CERTIFICATE (PKCS#7 Authenticode SignedData) against either an expected file hash (CiCheckSignedFile)
  * or an opened PE IMAGE (CiValidateFileObject). populates signer PolicyInfo, RFC 3161 TSA PolicyInfo, SigningTime,
- * and file digest outputs matching Windows 11 26300 ci.dll.
+ * and file digest outputs matching Windows 11 ci.dll.
  */
 /*
  * verifies one DER PKCS#7 ContentInfo (Authenticode SignedData) against either an expected file hash or an opened PE
@@ -1440,7 +1640,9 @@ static NTSTATUS verify_authenticode_pkcs7(const UCHAR *der_bytes, ULONG der_size
                                       &pi_flags, &root_policy);
     if (!level)
         goto try_nested;
-    if (level == LEVEL_MICROSOFT && has_usage(leaf, OID_WINDOWS_COMPONENT, sizeof(OID_WINDOWS_COMPONENT)))
+    if (level == LEVEL_MICROSOFT && has_usage(leaf, OID_WINDOWS_TCB, sizeof(OID_WINDOWS_TCB)))
+        level = LEVEL_WINDOWS_TCB;
+    else if (level == LEVEL_MICROSOFT && has_usage(leaf, OID_WINDOWS_COMPONENT, sizeof(OID_WINDOWS_COMPONENT)))
         level = LEVEL_WINDOWS;
     if (requested_level && level < requested_level)
         goto try_nested;
@@ -1456,12 +1658,8 @@ static NTSTATUS verify_authenticode_pkcs7(const UCHAR *der_bytes, ULONG der_size
         if (!NT_SUCCESS(status))
             goto done;
     }
-    if (tsa_policy_out)
-        memset(tsa_policy_out, 0, sizeof(CI_POLICY_INFO_));
-    if (signing_time)
-        signing_time->QuadPart = 0;
-    if (uattrs.Start)
-        verify_rfc3161_timestamp(&uattrs, &signature, tsa_policy_out, signing_time);
+    verify_timestamp(uattrs.Start ? &uattrs : nullptr, &signature, certs,
+                     cert_count, tsa_policy_out, signing_time);
     if (out_alg)
         *out_alg = calg_of(alg);
     if (out_hash_size) {
@@ -1643,7 +1841,9 @@ static NTSTATUS verify_catalog_blob(const UCHAR *der_bytes, ULONG der_size, cons
                                       &pi_flags, &root_policy);
     if (!level)
         goto done;
-    if (level == LEVEL_MICROSOFT && has_usage(leaf, OID_WINDOWS_COMPONENT, sizeof(OID_WINDOWS_COMPONENT)))
+    if (level == LEVEL_MICROSOFT && has_usage(leaf, OID_WINDOWS_TCB, sizeof(OID_WINDOWS_TCB)))
+        level = LEVEL_WINDOWS_TCB;
+    else if (level == LEVEL_MICROSOFT && has_usage(leaf, OID_WINDOWS_COMPONENT, sizeof(OID_WINDOWS_COMPONENT)))
         level = LEVEL_WINDOWS;
     if (requested_level && level < requested_level)
         goto done;
@@ -1659,12 +1859,8 @@ static NTSTATUS verify_catalog_blob(const UCHAR *der_bytes, ULONG der_size, cons
         if (!NT_SUCCESS(status))
             goto done;
     }
-    if (tsa_policy_out)
-        memset(tsa_policy_out, 0, sizeof(CI_POLICY_INFO_));
-    if (signing_time)
-        signing_time->QuadPart = 0;
-    if (uattrs.Start)
-        verify_rfc3161_timestamp(&uattrs, &signature, tsa_policy_out, signing_time);
+    verify_timestamp(uattrs.Start ? &uattrs : nullptr, &signature, certs,
+                     cert_count, tsa_policy_out, signing_time);
     status = STATUS_SUCCESS;
 
 done:
@@ -2001,11 +2197,145 @@ NTSTATUS NTAPI SeCiCheckSignedFile(PVOID hash, SIZE_T hash_size, ULONG algorithm
     return status;
 }
 
+#define STATUS_MAPPED_ALIGNMENT_ ((NTSTATUS)0xC0000220L)
+
+static USHORT hvci_rd16(const UCHAR *p)
+{
+  USHORT v;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static ULONG hvci_rd32(const UCHAR *p)
+{
+  ULONG v;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+/* Matches ci.dll CiCheckNtHeaderForHvciCompliance and
+ * CiCreateHvciComplianceStatusCode.
+ */
+NTSTATUS SeCiCheckHvciCompliance(const UCHAR *image, ULONG size)
+{
+  if (!image || size < 0x40u)
+    return STATUS_INVALID_IMAGE_FORMAT;
+  if (hvci_rd16(image) != IMAGE_DOS_SIGNATURE)
+    return STATUS_INVALID_IMAGE_FORMAT;
+  ULONG lfanew = hvci_rd32(image + 0x3Cu);
+  if (lfanew < 0x40u || lfanew > size || size - lfanew < 0x1Au)
+    return STATUS_INVALID_IMAGE_FORMAT;
+  const UCHAR *nt = image + lfanew;
+  ULONG nt_avail = size - lfanew;
+  if (hvci_rd32(nt) != IMAGE_NT_SIGNATURE)
+    return STATUS_INVALID_IMAGE_FORMAT;
+
+  USHORT num_sections = hvci_rd16(nt + 6u);
+  USHORT opt_size = hvci_rd16(nt + 20u);
+  USHORT magic = hvci_rd16(nt + 24u);
+  ULONG flags = 0;
+  ULONG iat_off = 0;
+  ULONG rva_count_off = 0;
+  ULONG min_opt = 0;
+  if (magic == 0x20Bu) {
+    iat_off = 232u;
+    rva_count_off = 132u;
+    min_opt = 112u;
+  }
+  else if (magic == 0x10Bu) {
+    flags = 0x001u;
+    iat_off = 216u;
+    rva_count_off = 116u;
+    min_opt = 96u;
+  }
+  else {
+    return STATUS_INVALID_IMAGE_FORMAT;
+  }
+  if (opt_size < min_opt || (ULONG64)24u + opt_size > nt_avail)
+    return STATUS_INVALID_IMAGE_FORMAT;
+  ULONG sec_off = 24u + opt_size;
+  if ((ULONG64)sec_off + (ULONG64)num_sections * 40u > nt_avail)
+    return STATUS_INVALID_IMAGE_FORMAT;
+
+  ULONG sec_align = hvci_rd32(nt + 56u);
+  ULONG size_of_headers = hvci_rd32(nt + 84u);
+  if (sec_align == 0 || (sec_align & 0xFFFu) != 0)
+    flags |= 0x002u;
+
+  ULONG iat_va = 0;
+  ULONG iat_end = 0;
+  ULONG rva_count = hvci_rd32(nt + rva_count_off);
+  if (rva_count > IMAGE_DIRECTORY_ENTRY_IAT &&
+      (ULONG64)iat_off + 8u <= (ULONG64)24u + opt_size) {
+    iat_va = hvci_rd32(nt + iat_off);
+    if (iat_va != 0) {
+      ULONG iat_sz = hvci_rd32(nt + iat_off + 4u);
+      if (iat_sz != 0) {
+        iat_end = iat_va + iat_sz - 1u;
+        if (iat_end < iat_va) {
+          flags |= 0x040u;
+          iat_end = 0;
+        }
+      }
+    }
+  }
+
+  ULONG prev_end_page =
+    (size_of_headers >> 12) + ((size_of_headers & 0xFFFu) != 0);
+  ULONG raw_cursor = size_of_headers;
+  ULONG align_mask = sec_align - 1u;
+  for (USHORT i = 0; i < num_sections; i++) {
+    const UCHAR *sec = nt + sec_off + (ULONG)i * 40u;
+    ULONG vsize = hvci_rd32(sec + 8u);
+    ULONG va = hvci_rd32(sec + 12u);
+    ULONG raw_sz = hvci_rd32(sec + 16u);
+    ULONG raw_ptr = hvci_rd32(sec + 20u);
+    ULONG ch = hvci_rd32(sec + 36u);
+
+    if ((va & align_mask) != 0)
+      flags |= 0x004u;
+    ULONG sec_page = va >> 12;
+    if (sec_page < prev_end_page)
+      flags |= 0x200u;
+    prev_end_page = sec_page + (vsize >> 12) + ((vsize & 0xFFFu) != 0);
+
+    if ((ch & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)) ==
+        (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)) {
+      if (!(ch & IMAGE_SCN_MEM_DISCARDABLE))
+        flags |= 0x008u;
+      if (ch & IMAGE_SCN_MEM_SHARED)
+        flags |= 0x010u;
+    }
+
+    if (raw_sz != 0) {
+      if (raw_ptr != raw_cursor)
+        flags |= 0x100u;
+      ULONG raw_end = raw_ptr + raw_sz;
+      raw_cursor = raw_end;
+      if (raw_end < raw_ptr)
+        flags |= 0x400u;
+    }
+
+    if (iat_end != 0 && (ch & IMAGE_SCN_MEM_EXECUTE) != 0) {
+      if ((iat_va >= va && iat_va < va + vsize) ||
+          (iat_end >= va && iat_va < va))
+        flags |= 0x020u;
+    }
+  }
+
+  if (!flags)
+    return STATUS_SUCCESS;
+  if (flags & 0x006u)
+    return STATUS_MAPPED_ALIGNMENT_;
+  if (flags & 0x018u)
+    return STATUS_SECTION_PROTECTION;
+  return STATUS_NOT_SUPPORTED;
+}
+
 NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCHAR requested_level,
                                       PVOID signer_policy_out, PVOID tsa_policy_out, PLARGE_INTEGER signing_time,
                                       PUCHAR thumbprint, PULONG thumbprint_size, PULONG thumbprint_algorithm)
 {
-    (void)policy_flags;
     if (!file)
         return STATUS_INVALID_PARAMETER;
     if (thumbprint_size && *thumbprint_size < 64) {
@@ -2033,57 +2363,71 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
         status = STATUS_INVALID_IMAGE_HASH_;
         goto done;
     }
-    UCHAR level = 0;
-    if (!m.SignatureSize) {
-        /* catalog-signed PE (e.g., wldap32.dll, uxtheme.dll): compute Authenticode hash and verify in CatRoot. */
-        UCHAR img_hash[MIME_HASH_MAX_DIGEST];
-        const MimeHashAlg *algs[2] = {&mime_sha256, &mime_sha1};
-        status = STATUS_INVALID_IMAGE_HASH_;
-        for (ULONG a = 0; a < 2; a++) {
-            if (!image_hash(&m, algs[a], img_hash))
-                continue;
-            status = lookup_hash_in_catalogs(img_hash, (ULONG)algs[a]->digest_size, FALSE, requested_level,
-                                             signer_policy_out, nullptr, signing_time, tsa_policy_out, &level,
-                                             st.Thumbprint);
-            if (NT_SUCCESS(status)) {
-                if (thumbprint_algorithm)
-                    *thumbprint_algorithm = calg_of(algs[a]);
-                if (thumbprint_size) {
-                    *thumbprint_size = (ULONG)algs[a]->digest_size;
-                    if (thumbprint)
-                        memcpy(thumbprint, img_hash, algs[a]->digest_size);
-                }
-                st.Level = level;
-                st.HasThumbprint = TRUE;
-                cache_signing_entry(&st);
-                break;
-            }
-        }
-        if (!NT_SUCCESS(status))
-            status = STATUS_INVALID_IMAGE_HASH_;
-        goto done;
-    }
-    if (m.SignatureSize > MAX_SIGNATURE || m.SignatureSize < 8 ||
-        (LONG64)m.SignatureAt + m.SignatureSize > m.Size) {
-        status = STATUS_INVALID_IMAGE_HASH_;
-        goto done;
-    }
-    table = ExAllocatePool2(POOL_FLAG_PAGED, m.SignatureSize, 'giSM');
-    if (!table) {
+    if (VslIsHvciEnabled() && (policy_flags & 1u)) {
+      ULONG hdr_len = m.Size < 0x4000 ? (ULONG)m.Size : 0x4000u;
+      UCHAR *hdr = ExAllocatePool2(POOL_FLAG_PAGED, hdr_len, 'giSM');
+      if (!hdr) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto done;
-    }
-    if (!NT_SUCCESS(read_at(m.File, m.SignatureAt, table, m.SignatureSize))) {
-        status = STATUS_INVALID_IMAGE_HASH_;
+      }
+      status = read_at(m.File, 0, hdr, hdr_len);
+      if (NT_SUCCESS(status))
+        status = SeCiCheckHvciCompliance(hdr, hdr_len);
+      ExFreePool(hdr);
+      if (!NT_SUCCESS(status))
         goto done;
     }
-    status = verify_authenticode_blob(table, m.SignatureSize, nullptr, 0, 0, &m, requested_level, signer_policy_out,
-                                      tsa_policy_out, signing_time, thumbprint, thumbprint_size, thumbprint_algorithm,
-                                      &level, st.Thumbprint);
+    UCHAR level = 0;
+    UCHAR sig_type = 0;
+    status = STATUS_INVALID_IMAGE_HASH_;
+    if (m.SignatureSize && m.SignatureSize <= MAX_SIGNATURE &&
+        m.SignatureSize >= 8 &&
+        (LONG64)m.SignatureAt + m.SignatureSize <= m.Size) {
+      table = ExAllocatePool2(POOL_FLAG_PAGED, m.SignatureSize, 'giSM');
+      if (!table) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto done;
+      }
+      if (NT_SUCCESS(read_at(m.File, m.SignatureAt, table, m.SignatureSize))) {
+        status = verify_authenticode_blob(
+            table, m.SignatureSize, nullptr, 0, 0, &m, requested_level,
+            signer_policy_out, tsa_policy_out, signing_time, thumbprint,
+            thumbprint_size, thumbprint_algorithm, &level, st.Thumbprint);
+        if (NT_SUCCESS(status))
+          sig_type = 1; /* SeImageSignatureEmbedded */
+      }
+    }
+    if (!NT_SUCCESS(status)) {
+      UCHAR img_hash[MIME_HASH_MAX_DIGEST];
+      const MimeHashAlg *algs[2] = {&mime_sha256, &mime_sha1};
+      status = STATUS_INVALID_IMAGE_HASH_;
+      for (ULONG a = 0; a < 2; a++) {
+        if (!image_hash(&m, algs[a], img_hash))
+          continue;
+        status = lookup_hash_in_catalogs(
+            img_hash, (ULONG)algs[a]->digest_size, FALSE, requested_level,
+            signer_policy_out, nullptr, signing_time, tsa_policy_out, &level,
+            st.Thumbprint);
+        if (NT_SUCCESS(status)) {
+          sig_type = level >= LEVEL_WINDOWS ? 7 : 3; /* CatRoot / CatalogCached */
+          if (thumbprint_algorithm)
+            *thumbprint_algorithm = calg_of(algs[a]);
+          if (thumbprint_size) {
+            *thumbprint_size = (ULONG)algs[a]->digest_size;
+            if (thumbprint)
+              memcpy(thumbprint, img_hash, algs[a]->digest_size);
+          }
+          break;
+        }
+      }
+      if (!NT_SUCCESS(status))
+        status = STATUS_INVALID_IMAGE_HASH_;
+    }
     if (NT_SUCCESS(status)) {
-        st.Level = level;
-        st.HasThumbprint = TRUE;
-        cache_signing_entry(&st);
+      st.Level = level;
+      st.SignatureType = sig_type;
+      st.HasThumbprint = TRUE;
+      cache_signing_entry(&st);
     }
 
 done:
@@ -2092,4 +2436,542 @@ done:
     thread->PreviousMode = old_mode;
     ZwClose(h);
     return status;
+}
+
+BOOLEAN SeGetFileSignatureInfo(PFILE_OBJECT file, PUCHAR level_out,
+                               PUCHAR type_out)
+{
+  if (level_out)
+    *level_out = 0;
+  if (type_out)
+    *type_out = 0;
+  if (!file)
+    return FALSE;
+  HANDLE h = nullptr;
+  if (!NT_SUCCESS(ObOpenObjectByPointer(file, OBJ_KERNEL_HANDLE, nullptr, 0,
+                                        IoFileObjectTypeObject, KernelMode,
+                                        &h)))
+    return FALSE;
+  SIGNING_ENTRY found = {};
+  NTSTATUS st = cached_level(h, &found);
+  if (!NT_SUCCESS(st) && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+    if (NT_SUCCESS(SeCiValidateFileObject(file, 0, 0, nullptr, nullptr,
+                                          nullptr, nullptr, nullptr, nullptr)))
+      st = cached_level(h, &found);
+  }
+  ZwClose(h);
+  if (!NT_SUCCESS(st))
+    return FALSE;
+  UCHAR lvl = found.Level;
+  UCHAR typ = found.SignatureType;
+  if (lvl == LEVEL_UNSIGNED_CACHED) {
+    lvl = 1; /* SE_SIGNING_LEVEL_UNSIGNED */
+    typ = 0;
+  }
+  else if (lvl >= LEVEL_AUTHENTICODE && typ == 0) {
+    typ = lvl >= LEVEL_WINDOWS ? 7 : 1;
+  }
+  if (level_out)
+    *level_out = lvl & 0x0Fu;
+  if (type_out)
+    *type_out = typ & 0x07u;
+  return TRUE;
+}
+
+UCHAR SeGetFileSigningLevel(PFILE_OBJECT file)
+{
+  if (!file)
+    return 0;
+  UCHAR thumb[64] = {};
+  ULONG thumb_size = sizeof(thumb), thumb_alg = 0;
+  NTSTATUS st = SeCiValidateFileObject(file, 0, LEVEL_AUTHENTICODE, nullptr,
+                                       nullptr, nullptr, thumb, &thumb_size,
+                                       &thumb_alg);
+  if (!NT_SUCCESS(st))
+    return 0;
+  HANDLE h = nullptr;
+  if (!NT_SUCCESS(ObOpenObjectByPointer(file, OBJ_KERNEL_HANDLE, nullptr, 0,
+                                        IoFileObjectTypeObject, KernelMode,
+                                        &h)))
+    return LEVEL_AUTHENTICODE;
+  SIGNING_ENTRY found = {};
+  UCHAR level = NT_SUCCESS(cached_level(h, &found)) ? found.Level
+                                                    : LEVEL_AUTHENTICODE;
+  ZwClose(h);
+  return level;
+}
+
+static UCHAR verify_system_binary(PCWSTR path, UCHAR min_level)
+{
+  UNICODE_STRING u;
+  RtlInitUnicodeString(&u, path);
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                             nullptr, nullptr);
+  HANDLE h = nullptr;
+  IO_STATUS_BLOCK io = {};
+  NTSTATUS st = ZwOpenFile(&h, FILE_READ_DATA_ | SYNCHRONIZE, &oa, &io,
+                           FILE_SHARE_READ | FILE_SHARE_DELETE,
+                           FILE_SYNCHRONOUS_IO_NONALERT);
+  if (!NT_SUCCESS(st))
+    return 0;
+  PFILE_OBJECT file = nullptr;
+  st = ObReferenceObjectByHandle(h, 0, IoFileObjectTypeObject, KernelMode,
+                                 (PVOID *)&file, nullptr);
+  UCHAR level = 0;
+  if (NT_SUCCESS(st) && file) {
+    UCHAR thumb[64] = {};
+    ULONG thumb_size = sizeof(thumb), thumb_alg = 0;
+    st = SeCiValidateFileObject(file, 0, min_level, nullptr, nullptr, nullptr,
+                                thumb, &thumb_size, &thumb_alg);
+    if (NT_SUCCESS(st)) {
+      SIGNING_ENTRY found = {};
+      if (NT_SUCCESS(cached_level(h, &found)))
+        level = found.Level;
+      else
+        level = min_level;
+    }
+    ObDereferenceObject(file);
+  }
+  ZwClose(h);
+  return level;
+}
+
+void SepVerifyKernelSignature(void)
+{
+  UCHAR level = verify_system_binary(L"\\SystemRoot\\System32\\ntoskrnl.exe",
+                                     LEVEL_WINDOWS);
+  PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
+  PKLDR_DATA_TABLE_ENTRY bk = MiBackingKernelModule();
+  if (level >= LEVEL_WINDOWS) {
+    HalBootInfo->kernel_signed = 1;
+    HalBootInfo->kernel_sig_level = level;
+    HalBootInfo->kernel_sig_type = 1;
+    USHORT sig_info = (USHORT)((1u << 4) | (level & 0xFu));
+    if (km)
+      km->SignatureInfo = sig_info;
+    if (bk && bk != km)
+      bk->SignatureInfo = sig_info;
+  }
+  else if (HalBootInfo->kernel_signed) {
+    KiLogPrintf("kernel signature verification warning: ntoskrnl.exe failed crypto check");
+  }
+
+  UCHAR ci_level = verify_system_binary(L"\\SystemRoot\\System32\\ci.dll",
+                                        LEVEL_WINDOWS);
+  if (ci_level >= LEVEL_WINDOWS) {
+    PKLDR_DATA_TABLE_ENTRY ci = MiFindLoadedImage("CI.DLL");
+    if (ci)
+      ci->SignatureInfo = (USHORT)((1u << 4) | (ci_level & 0xFu));
+  }
+}
+
+typedef struct SI_POLICY_CACHED_ {
+  PUCHAR Data;
+  ULONG Size;
+  ULONG InnerOffset;
+  ULONG InnerSize;
+  UCHAR PolicyId[16];
+  ULONG64 SigningFlags;
+  ULONG OptionFlags;
+  ULONG HvciOptions;
+} SI_POLICY_CACHED_;
+
+typedef struct SI_POLICY_FULL_HEADER_ {
+  ULONG HeaderSize;
+  ULONG PolicyCount;
+} SI_POLICY_FULL_HEADER_;
+MIME_STATIC_ASSERT(sizeof(SI_POLICY_FULL_HEADER_) == 8,
+                   "SI_POLICY_FULL_HEADER_");
+
+typedef struct SI_POLICY_DESCRIPTOR_ {
+  ULONG DescriptorSize;
+  ULONG PayloadSize;
+  ULONG64 SigningFlags;
+  ULONG InnerOffset;
+  ULONG InnerSize;
+  UCHAR PolicyId[16];
+} SI_POLICY_DESCRIPTOR_;
+MIME_STATIC_ASSERT(sizeof(SI_POLICY_DESCRIPTOR_) == 40,
+                   "SI_POLICY_DESCRIPTOR_");
+
+static const UCHAR OID_PKCS7_SIGNED_DATA[] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02};
+
+static const UCHAR k_si_default_policy_id[16] = {
+    0xf8, 0x87, 0xfd, 0x60, 0x93, 0x45, 0xa0, 0x44,
+    0x91, 0xb0, 0x2e, 0x0d, 0xa0, 0x22, 0xf2, 0x48};
+
+static const PCWSTR g_si_policy_paths[] = {
+    L"\\SystemRoot\\System32\\CodeIntegrity\\CIPolicies\\Active\\"
+    L"{60FD87F8-4593-44A0-91B0-2E0DA022F248}.cip",
+    L"\\SystemRoot\\System32\\CodeIntegrity\\driversipolicy.p7b",
+    L"\\SystemRoot\\System32\\CodeIntegrity\\CIPolicies\\Active\\"
+    L"{784C4414-79F4-4C32-A6A5-F0FB42A51D0D}.cip",
+    L"\\SystemRoot\\System32\\CodeIntegrity\\CIPolicies\\Active\\"
+    L"{1283AC0F-FFF1-49AE-ADA1-8A933130CAD6}.cip",
+    L"\\SystemRoot\\System32\\CodeIntegrity\\CIPolicies\\Active\\"
+    L"{0283AC0F-FFF1-49AE-ADA1-8A933130CAD6}.cip",
+    L"\\SystemRoot\\System32\\CodeIntegrity\\VbsSiPolicy.p7b",
+};
+
+static FAST_MUTEX g_si_policy_lock;
+static volatile LONG g_si_policy_lock_state;
+static volatile BOOLEAN g_si_policies_loaded;
+static SI_POLICY_CACHED_ g_si_policies[RTL_NUMBER_OF(g_si_policy_paths)];
+static ULONG g_si_policy_count;
+
+typedef struct SI_POLICY_READER_ {
+  const UCHAR *Data;
+  ULONG Size;
+  ULONG Offset;
+} SI_POLICY_READER_;
+
+static BOOLEAN si_read_u32(SI_POLICY_READER_ *r, ULONG *out)
+{
+  if (r->Size - r->Offset < sizeof(ULONG))
+    return FALSE;
+  memcpy(out, r->Data + r->Offset, sizeof(ULONG));
+  r->Offset += sizeof(ULONG);
+  return TRUE;
+}
+
+static BOOLEAN si_skip(SI_POLICY_READER_ *r, ULONG n)
+{
+  if (r->Size - r->Offset < n)
+    return FALSE;
+  r->Offset += n;
+  return TRUE;
+}
+
+static BOOLEAN si_skip_bytes(SI_POLICY_READER_ *r)
+{
+  ULONG n = 0;
+  if (!si_read_u32(r, &n))
+    return FALSE;
+  ULONG pad = (0u - n) & 3u;
+  if (n > r->Size - r->Offset || pad > r->Size - r->Offset - n)
+    return FALSE;
+  r->Offset += n + pad;
+  return TRUE;
+}
+
+static BOOLEAN si_skip_wstr(SI_POLICY_READER_ *r)
+{
+  ULONG n = 0;
+  if (!si_read_u32(r, &n) || n > 0xfffeu)
+    return FALSE;
+  ULONG tail = ((0u - n) & 3u) + 4u;
+  if (n > r->Size - r->Offset || tail > r->Size - r->Offset - n)
+    return FALSE;
+  r->Offset += n + tail;
+  return TRUE;
+}
+
+static BOOLEAN si_skip_u32_array(SI_POLICY_READER_ *r)
+{
+  ULONG n = 0;
+  if (!si_read_u32(r, &n) || n > (r->Size - r->Offset) / sizeof(ULONG))
+    return FALSE;
+  r->Offset += n * sizeof(ULONG);
+  return TRUE;
+}
+
+static BOOLEAN si_skip_signer_group(SI_POLICY_READER_ *r)
+{
+  ULONG n = 0;
+  if (!si_read_u32(r, &n))
+    return FALSE;
+  for (ULONG i = 0; i < n; i++) {
+    ULONG idx = 0;
+    if (!si_read_u32(r, &idx) || !si_skip_u32_array(r))
+      return FALSE;
+  }
+  return TRUE;
+}
+
+static BOOLEAN parse_si_policy_fields(const UCHAR *buf, ULONG size,
+                                      ULONG *out_opts, ULONG *out_hvci)
+{
+  SI_POLICY_READER_ r = {buf, size, 0};
+  ULONG fmt = 0;
+  ULONG opts = 0;
+  ULONG eku_cnt = 0;
+  ULONG rule_cnt = 0;
+  ULONG signer_cnt = 0;
+  ULONG scen_cnt = 0;
+  ULONG hdr_len = 0;
+  if (!si_read_u32(&r, &fmt) || !si_skip(&r, 32) || !si_read_u32(&r, &opts) ||
+      !si_read_u32(&r, &eku_cnt) || !si_read_u32(&r, &rule_cnt) ||
+      !si_read_u32(&r, &signer_cnt) || !si_read_u32(&r, &scen_cnt) ||
+      !si_skip(&r, 8) || !si_read_u32(&r, &hdr_len) ||
+      hdr_len != r.Offset - 4u)
+    return FALSE;
+  *out_opts = opts;
+  for (ULONG i = 0; i < eku_cnt; i++) {
+    if (!si_skip_bytes(&r))
+      return FALSE;
+  }
+  for (ULONG i = 0; i < rule_cnt; i++) {
+    ULONG rtype = 0;
+    if (!si_read_u32(&r, &rtype) || !si_skip_wstr(&r) || !si_skip(&r, 8) ||
+        !si_skip_bytes(&r))
+      return FALSE;
+  }
+  for (ULONG i = 0; i < signer_cnt; i++) {
+    ULONG ind = 0;
+    if (!si_read_u32(&r, &ind))
+      return FALSE;
+    if (ind == 0) {
+      if (!si_skip_bytes(&r))
+        return FALSE;
+    }
+    else {
+      ULONG root = 0;
+      if (!si_read_u32(&r, &root))
+        return FALSE;
+    }
+    if (!si_skip_u32_array(&r) || !si_skip_wstr(&r) || !si_skip_wstr(&r) ||
+        !si_skip_wstr(&r) || !si_skip_u32_array(&r))
+      return FALSE;
+  }
+  if (!si_skip_u32_array(&r) || !si_skip_u32_array(&r))
+    return FALSE;
+  for (ULONG i = 0; i < scen_cnt; i++) {
+    ULONG val = 0;
+    ULONG hash_alg = 0;
+    if (!si_read_u32(&r, &val) || !si_skip_u32_array(&r) ||
+        !si_read_u32(&r, &hash_alg))
+      return FALSE;
+    for (ULONG g = 0; g < 3; g++) {
+      if (!si_skip_signer_group(&r) || !si_skip_signer_group(&r) ||
+          !si_skip_u32_array(&r))
+        return FALSE;
+    }
+  }
+  return si_read_u32(&r, out_hvci);
+}
+
+static BOOLEAN unwrap_si_policy_pkcs7(const UCHAR *blob, ULONG size,
+                                      ULONG *inner_off, ULONG *inner_size)
+{
+  DER d = {blob, size};
+  TLV outer, oid, ctx0, sd, skip, encap, e_oid, e_ctx0, oct;
+  if (!der_take(&d, 0x30, &outer))
+    return FALSE;
+  DER o = der_of(&outer);
+  if (!der_take(&o, 0x06, &oid) ||
+      !oid_is(&oid, OID_PKCS7_SIGNED_DATA, sizeof(OID_PKCS7_SIGNED_DATA)) ||
+      !der_take(&o, 0xa0, &ctx0))
+    return FALSE;
+  DER c0 = der_of(&ctx0);
+  if (!der_take(&c0, 0x30, &sd))
+    return FALSE;
+  DER s = der_of(&sd);
+  if (!der_next(&s, &skip) || !der_next(&s, &skip) ||
+      !der_take(&s, 0x30, &encap))
+    return FALSE;
+  DER e = der_of(&encap);
+  if (!der_take(&e, 0x06, &e_oid) || !der_take(&e, 0xa0, &e_ctx0))
+    return FALSE;
+  DER ec = der_of(&e_ctx0);
+  if (!der_take(&ec, 0x04, &oct) || oct.Length < 44)
+    return FALSE;
+  *inner_off = (ULONG)(oct.Content - blob);
+  *inner_size = (ULONG)oct.Length;
+  return TRUE;
+}
+
+static BOOLEAN load_si_policy_file(PCWSTR path, SI_POLICY_CACHED_ *out)
+{
+  UNICODE_STRING name;
+  RtlInitUnicodeString(&name, path);
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &name,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr,
+                             nullptr);
+  IO_STATUS_BLOCK io = {};
+  HANDLE fh = nullptr;
+  NTSTATUS st = ZwCreateFile(&fh, FILE_READ_DATA | SYNCHRONIZE, &oa, &io,
+                             nullptr, 0,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                 FILE_SHARE_DELETE,
+                             FILE_OPEN,
+                             FILE_NON_DIRECTORY_FILE |
+                                 FILE_SYNCHRONOUS_IO_NONALERT,
+                             nullptr, 0);
+  if (!NT_SUCCESS(st))
+    return FALSE;
+  FILE_STANDARD_INFORMATION fsi = {};
+  st = ZwQueryInformationFile(fh, &io, &fsi, sizeof(fsi),
+                              FileStandardInformation);
+  if (!NT_SUCCESS(st) || fsi.EndOfFile.QuadPart < 44 ||
+      fsi.EndOfFile.QuadPart > (4ll << 20)) {
+    ZwClose(fh);
+    return FALSE;
+  }
+  ULONG fsz = (ULONG)fsi.EndOfFile.QuadPart;
+  PUCHAR buf = ExAllocatePool2(POOL_FLAG_PAGED, fsz,
+                               KI_TAG('S', 'i', 'P', 'o'));
+  if (!buf) {
+    ZwClose(fh);
+    return FALSE;
+  }
+  st = read_at(fh, 0, buf, fsz);
+  ZwClose(fh);
+  if (!NT_SUCCESS(st)) {
+    ExFreePool(buf);
+    return FALSE;
+  }
+  memset(out, 0, sizeof(*out));
+  out->Data = buf;
+  out->Size = fsz;
+  ULONG ioff = 0;
+  ULONG isz = 0;
+  if (unwrap_si_policy_pkcs7(buf, fsz, &ioff, &isz)) {
+    out->InnerOffset = ioff;
+    out->InnerSize = isz;
+    out->SigningFlags = 0x0000000500000001ull;
+    memcpy(out->PolicyId, buf + ioff + 4, sizeof(out->PolicyId));
+    parse_si_policy_fields(buf + ioff, isz, &out->OptionFlags,
+                           &out->HvciOptions);
+  }
+  else {
+    out->InnerOffset = 0;
+    out->InnerSize = fsz;
+    out->SigningFlags = 0ull;
+    memcpy(out->PolicyId, buf + 4, sizeof(out->PolicyId));
+    parse_si_policy_fields(buf, fsz, &out->OptionFlags, &out->HvciOptions);
+  }
+  return TRUE;
+}
+
+static void ensure_si_policies_loaded(void)
+{
+  if (__atomic_load_n(&g_si_policies_loaded, __ATOMIC_ACQUIRE))
+    return;
+  if (__atomic_load_n(&g_si_policy_lock_state, __ATOMIC_ACQUIRE) != 2) {
+    LONG expected = 0;
+    if (__atomic_compare_exchange_n(&g_si_policy_lock_state, &expected, 1,
+                                    FALSE, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+      ExInitializeFastMutex(&g_si_policy_lock);
+      __atomic_store_n(&g_si_policy_lock_state, 2, __ATOMIC_RELEASE);
+    }
+    else {
+      while (__atomic_load_n(&g_si_policy_lock_state, __ATOMIC_ACQUIRE) != 2)
+        KiPause();
+    }
+  }
+  ExAcquireFastMutex(&g_si_policy_lock);
+  if (!__atomic_load_n(&g_si_policies_loaded, __ATOMIC_RELAXED)) {
+    PKTHREAD thread = KiCurrentThread();
+    KPROCESSOR_MODE old_mode = thread->PreviousMode;
+    thread->PreviousMode = KernelMode;
+    ULONG limit = RTL_NUMBER_OF(g_si_policy_paths);
+    if (!VslIsVsmEnabled() && limit > 0)
+      limit--;
+    ULONG loaded = 0;
+    for (ULONG i = 0; i < limit; i++) {
+      if (load_si_policy_file(g_si_policy_paths[i], &g_si_policies[loaded]))
+        loaded++;
+    }
+    thread->PreviousMode = old_mode;
+    g_si_policy_count = loaded;
+    if (loaded > 0)
+      __atomic_store_n(&g_si_policies_loaded, TRUE, __ATOMIC_RELEASE);
+  }
+  ExReleaseFastMutex(&g_si_policy_lock);
+}
+
+NTSTATUS SeCiQueryPoliciesFull(BOOLEAN signed_only, PVOID buffer, ULONG length,
+                               PULONG returned)
+{
+  ensure_si_policies_loaded();
+  ULONG count = g_si_policy_count;
+  if (!count) {
+    ULONG zero = 0;
+    if (returned) {
+      NTSTATUS st = KiCopyToUser(returned, &zero, sizeof(zero));
+      if (!NT_SUCCESS(st))
+        return st;
+    }
+    return STATUS_SUCCESS;
+  }
+
+  ULONG total = sizeof(SI_POLICY_FULL_HEADER_);
+  for (ULONG i = 0; i < count; i++) {
+    const SI_POLICY_CACHED_ *p = &g_si_policies[i];
+    ULONG payload = (signed_only && p->SigningFlags) ? p->Size : p->InnerSize;
+    total += sizeof(SI_POLICY_DESCRIPTOR_) + payload;
+  }
+
+  if (length < total) {
+    if (returned)
+      KiCopyToUser(returned, &total, sizeof(total));
+    return STATUS_INFO_LENGTH_MISMATCH;
+  }
+
+  SI_POLICY_FULL_HEADER_ hdr = {sizeof(SI_POLICY_FULL_HEADER_), count};
+  NTSTATUS st = KiCopyToUser(buffer, &hdr, sizeof(hdr));
+  if (!NT_SUCCESS(st))
+    return st;
+
+  ULONG pos = sizeof(hdr);
+  for (ULONG i = 0; i < count; i++) {
+    const SI_POLICY_CACHED_ *p = &g_si_policies[i];
+    BOOLEAN use_signed = signed_only && p->SigningFlags != 0;
+    ULONG payload = use_signed ? p->Size : p->InnerSize;
+    const UCHAR *src = use_signed ? p->Data : (p->Data + p->InnerOffset);
+    SI_POLICY_DESCRIPTOR_ desc = {};
+    desc.DescriptorSize = sizeof(SI_POLICY_DESCRIPTOR_);
+    desc.PayloadSize = payload;
+    desc.SigningFlags = p->SigningFlags;
+    if (use_signed && p->InnerOffset) {
+      desc.InnerOffset = p->InnerOffset;
+      desc.InnerSize = p->InnerSize;
+    }
+    memcpy(desc.PolicyId, p->PolicyId, sizeof(desc.PolicyId));
+    st = KiCopyToUser((PUCHAR)buffer + pos, &desc, sizeof(desc));
+    if (!NT_SUCCESS(st))
+      return st;
+    pos += sizeof(desc);
+    st = KiCopyToUser((PUCHAR)buffer + pos, src, payload);
+    if (!NT_SUCCESS(st))
+      return st;
+    pos += payload;
+  }
+
+  if (returned) {
+    st = KiCopyToUser(returned, &total, sizeof(total));
+    if (!NT_SUCCESS(st))
+      return st;
+  }
+  return STATUS_SUCCESS;
+}
+
+ULONG SeCiQueryHvciPolicyOptions(void)
+{
+  ensure_si_policies_loaded();
+  ULONG result = 0;
+  ULONG count = g_si_policy_count;
+  for (ULONG i = 0; i < count; i++) {
+    const SI_POLICY_CACHED_ *p = &g_si_policies[i];
+    if (memcmp(p->PolicyId, k_si_default_policy_id, sizeof(p->PolicyId)) == 0)
+      continue;
+    if (p->OptionFlags & 0x40000000u)
+      continue;
+    ULONG hvci = p->HvciOptions;
+    ULONG mode = hvci & 3u;
+    if (!mode)
+      continue;
+    if (!(result & 3u))
+      result = hvci;
+    if (!(hvci & 4u))
+      result &= ~4u;
+    if (!(hvci & 8u))
+      result &= ~8u;
+    result |= mode;
+  }
+  return result;
 }

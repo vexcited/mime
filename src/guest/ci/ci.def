@@ -1,12 +1,17 @@
 LIBRARY CI.dll
 EXPORTS
-    CiCheckSignedFile
-    CiFindPageHashesInCatalog
-    CiFindPageHashesInSignedFile
-    CiFreePolicyInfo
-    CiGetPKCS7DigestIdx
-    CiInitialize
-    CiValidateFileObject
-    CiVerifyHashInCatalog
+    CiValidateFileAsImageType @1 NONAME
+    CiRegisterSigningInformation @2 NONAME
+    CiUnregisterSigningInformation @3 NONAME
+    CiCheckSignedFile @4
+    CiFindPageHashesInCatalog @5
+    CiFindPageHashesInSignedFile @6
+    CiFreePolicyInfo @7
+    CiGetCertPublisherName @8
+    CiGetPEInformation @9
+    CiInitialize @10
+    CiSetTrustedOriginClaimId @11
+    CiValidateFileObject @12
+    CiVerifyHashInCatalog @13
     DllInitialize PRIVATE
     DllUnload PRIVATE

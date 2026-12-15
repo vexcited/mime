@@ -3,7 +3,6 @@
 
 /* the token routines of drivers, impersonation through ps, the client contexts of servers, and SeExports. */
 #define SE_TAG KI_TAG('S', 'e', 'i', 'S')
-#define STATUS_NO_IMPERSONATION_TOKEN_ ((NTSTATUS)0xC000005CL)
 #define STATUS_BAD_IMPERSONATION_LEVEL_ ((NTSTATUS)0xC00000A5L)
 #define SECURITY_QOS_V1_SIZE 12
 
@@ -210,7 +209,7 @@ static PSID make_sid(PUCHAR *cursor, const SID_SPEC *spec)
     return sid;
 }
 
-/* SepVariableInitialization: the privilege luids and the well known sids of windows 26300, in one block of pool. */
+/* SepVariableInitialization: the privilege luids and the well known sids of windows, in one block of pool. */
 void SepInitializeExports(void)
 {
     static const SID_SPEC specs[] = {
@@ -307,8 +306,12 @@ void SepInitializeExports(void)
     static const ACCESS_MASK system_masks[] = {GENERIC_ALL, GENERIC_READ | GENERIC_EXECUTE | READ_CONTROL};
     PSID system_sids[] = {e->SeLocalSystemSid, e->SeAliasAdminsSid};
     SeSystemDefaultDacl = system_dacl(2, system_masks, system_sids);
-    static SECURITY_DESCRIPTOR system_sd;
-    RtlCreateSecurityDescriptor(&system_sd, SECURITY_DESCRIPTOR_REVISION);
-    RtlSetDaclSecurityDescriptor(&system_sd, TRUE, SeSystemDefaultDacl, FALSE);
-    SeSystemDefaultSd = &system_sd;
+    PSECURITY_DESCRIPTOR system_sd = ExAllocatePool2(
+      POOL_FLAG_NON_PAGED, sizeof(SECURITY_DESCRIPTOR),
+      KI_TAG('S', 'e', 'S', 'd'));
+    if (system_sd) {
+      RtlCreateSecurityDescriptor(system_sd, SECURITY_DESCRIPTOR_REVISION);
+      RtlSetDaclSecurityDescriptor(system_sd, TRUE, SeSystemDefaultDacl, FALSE);
+      SeSystemDefaultSd = system_sd;
+    }
 }
