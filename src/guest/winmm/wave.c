@@ -51,6 +51,8 @@ typedef struct WAVE_OUT {
     BOOL paused;
     UINT64 base;                 /* the stream frame position zero is at. */
     WORD left, right;            /* volume. */
+    DWORD pitch, rate;           /* 16.16 fixed-point multipliers. */
+    UINT32 phase;                /* 16.16 resampling phase accumulator. */
     HANDLE thread, wake;
     volatile BOOL quit;
 } WAVE_OUT;
@@ -182,7 +184,6 @@ static BOOL load_acm(void)
     return TRUE;
 }
 
-#define ACMERR_NOTPOSSIBLE 512
 #define ACM_FORMATSUGGESTF_WFORMATTAG 0x00010000
 #define ACM_STREAMCONVERTF_BLOCKALIGN 0x00000004
 #define ACM_STREAMSIZEF_SOURCE 0x00000000
@@ -278,6 +279,37 @@ static void convert(WAVE_OUT *w, BYTE *dst, const BYTE *src, UINT32 frames, UINT
     }
 }
 
+static UINT32 convert_resampled(WAVE_OUT *w, BYTE *dst, const BYTE *src,
+                                UINT32 avail_in, UINT32 room_out,
+                                UINT32 in_bits, BOOL is_float,
+                                UINT32 *consumed)
+{
+  UINT64 step64 = ((UINT64)w->rate * (UINT64)w->pitch) >> 16;
+  if (step64 < 0x1000u)
+    step64 = 0x1000u;
+  else if (step64 > 0x100000u)
+    step64 = 0x100000u;
+  UINT32 step = (UINT32)step64;
+  UINT32 out_frame = w->widen8 ? w->format.Format.nChannels * 2u : w->in_frame;
+  UINT32 written = 0;
+  UINT32 phase = w->phase;
+  while (written < room_out) {
+    UINT32 idx = phase >> 16;
+    if (idx >= avail_in)
+      break;
+    convert(w, dst + (SIZE_T)written * out_frame,
+            src + (SIZE_T)idx * w->in_frame, 1, in_bits, is_float);
+    written++;
+    phase += step;
+  }
+  UINT32 used = phase >> 16;
+  if (used > avail_in)
+    used = avail_in;
+  w->phase = phase - (used << 16);
+  *consumed = used;
+  return written;
+}
+
 static void push_done(WAVE_OUT *w, WAVEHDR *h, UINT64 end)
 {
     if (w->done_count == w->done_cap) {
@@ -344,12 +376,22 @@ static void feed(WAVE_OUT *w)
         BYTE *dst = MimeOutputBegin(&w->out, &room);
         if (!room)
             break;
+        BOOL resample = w->pitch != 0x00010000u || w->rate != 0x00010000u;
         if (w->mapped) {
             ACM *a = &w->acm;
             if (a->out_offset < a->out_ready) {
-                UINT32 frames = (a->out_ready - a->out_offset) / w->in_frame;
-                if (frames > room)
-                    frames = room;
+                UINT32 avail = (a->out_ready - a->out_offset) / w->in_frame;
+                if (resample && avail) {
+                  UINT32 consumed = 0;
+                  UINT32 written = convert_resampled(
+                      w, dst, a->out + a->out_offset, avail, room, in_bits,
+                      FALSE, &consumed);
+                  if (written)
+                    MimeOutputCommit(&w->out, written);
+                  a->out_offset += consumed * w->in_frame;
+                  continue;
+                }
+                UINT32 frames = avail > room ? room : avail;
                 convert(w, dst, a->out + a->out_offset, frames, in_bits, FALSE);
                 MimeOutputCommit(&w->out, frames);
                 a->out_offset += frames * w->in_frame;
@@ -369,13 +411,24 @@ static void feed(WAVE_OUT *w)
                 break;
             continue;
         }
-        UINT32 frames = (h->dwBufferLength - w->offset) / w->in_frame;
-        if (frames > room)
-            frames = room;
-        if (frames) {
-            convert(w, dst, (const BYTE *)h->lpData + w->offset, frames, in_bits, is_float);
+        UINT32 avail = (h->dwBufferLength - w->offset) / w->in_frame;
+        if (resample && avail) {
+          UINT32 consumed = 0;
+          UINT32 written = convert_resampled(
+              w, dst, (const BYTE *)h->lpData + w->offset, avail, room, in_bits,
+              is_float, &consumed);
+          if (written)
+            MimeOutputCommit(&w->out, written);
+          w->offset += consumed * w->in_frame;
+        }
+        else {
+          UINT32 frames = avail > room ? room : avail;
+          if (frames) {
+            convert(w, dst, (const BYTE *)h->lpData + w->offset, frames,
+                    in_bits, is_float);
             MimeOutputCommit(&w->out, frames);
             w->offset += frames * w->in_frame;
+          }
         }
         if (w->offset + w->in_frame > h->dwBufferLength)
             header_finished(w);
@@ -464,7 +517,8 @@ static void fill_caps(const WCHAR *name, WAVEOUTCAPSW *c)
     lstrcpynW(c->szPname, name ? name : MAPPER_NAME, MAXPNAMELEN);
     c->dwFormats = 0x000FFFFF;
     c->wChannels = 2;
-    c->dwSupport = WAVECAPS_VOLUME | WAVECAPS_LRVOLUME | WAVECAPS_SAMPLEACCURATE;
+    c->dwSupport = WAVECAPS_PITCH | WAVECAPS_PLAYBACKRATE | WAVECAPS_VOLUME |
+                   WAVECAPS_LRVOLUME | WAVECAPS_SAMPLEACCURATE;
 }
 
 WINMMAPI UINT WINAPI waveOutGetNumDevs(void)
@@ -604,6 +658,8 @@ WINMMAPI MMRESULT WINAPI waveOutOpen(LPHWAVEOUT out, UINT id, LPCWAVEFORMATEX fo
     w->target = callback;
     w->instance = instance;
     w->left = w->right = 0xFFFF;
+    w->pitch = 0x00010000u;
+    w->rate = 0x00010000u;
     RtlInitializeCriticalSection(&w->lock);
     w->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     w->thread = CreateThread(nullptr, 0, feed_thread, w, 0, nullptr);
@@ -752,6 +808,7 @@ WINMMAPI MMRESULT WINAPI waveOutReset(HWAVEOUT handle)
         push_done(w, h, 0);
     w->head = w->tail = nullptr;
     w->offset = 0;
+    w->phase = 0;
     w->loop = nullptr;
     w->break_loop = FALSE;
     if (w->mapped)
@@ -862,22 +919,54 @@ WINMMAPI MMRESULT WINAPI waveOutSetVolume(HWAVEOUT handle, DWORD volume)
 
 WINMMAPI MMRESULT WINAPI waveOutGetPitch(HWAVEOUT handle, LPDWORD pitch)
 {
-    return find_out(handle) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+  if (!pitch)
+    return MMSYSERR_INVALPARAM;
+  WAVE_OUT *w = find_out(handle);
+  if (!w)
+    return MMSYSERR_INVALHANDLE;
+  RtlEnterCriticalSection(&w->lock);
+  *pitch = w->pitch;
+  RtlLeaveCriticalSection(&w->lock);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI waveOutSetPitch(HWAVEOUT handle, DWORD pitch)
 {
-    return find_out(handle) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+  WAVE_OUT *w = find_out(handle);
+  if (!w)
+    return MMSYSERR_INVALHANDLE;
+  if (!pitch)
+    return MMSYSERR_INVALPARAM;
+  RtlEnterCriticalSection(&w->lock);
+  w->pitch = pitch;
+  RtlLeaveCriticalSection(&w->lock);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI waveOutGetPlaybackRate(HWAVEOUT handle, LPDWORD rate)
 {
-    return find_out(handle) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+  if (!rate)
+    return MMSYSERR_INVALPARAM;
+  WAVE_OUT *w = find_out(handle);
+  if (!w)
+    return MMSYSERR_INVALHANDLE;
+  RtlEnterCriticalSection(&w->lock);
+  *rate = w->rate;
+  RtlLeaveCriticalSection(&w->lock);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI waveOutSetPlaybackRate(HWAVEOUT handle, DWORD rate)
 {
-    return find_out(handle) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+  WAVE_OUT *w = find_out(handle);
+  if (!w)
+    return MMSYSERR_INVALHANDLE;
+  if (!rate)
+    return MMSYSERR_INVALPARAM;
+  RtlEnterCriticalSection(&w->lock);
+  w->rate = rate;
+  RtlLeaveCriticalSection(&w->lock);
+  return MMSYSERR_NOERROR;
 }
 
 WINMMAPI MMRESULT WINAPI waveOutGetID(HWAVEOUT handle, LPUINT id)
@@ -905,7 +994,7 @@ static MMRESULT endpoint_message(BOOL capture, UINT_PTR handle, BOOL open, UINT 
         return MMSYSERR_INVALHANDLE;
     WCHAR id[ENDPOINT_ID_CHARS], path[INTERFACE_CHARS];
     MimeAudioEndpointId(capture, &e.guid, id);
-    lstrcpyW(path, L"\\?\SWD#MMDEVAPI#");
+    lstrcpyW(path, L"\\\\?\\SWD#MMDEVAPI#");
     lstrcatW(path, id);
     lstrcatW(path, capture ? L"#{2eef81be-33fa-4800-9670-1cd474972c3f}" : L"#{e6327cad-dcec-4949-ae8a-991e976a79d2}");
     const WCHAR *text = message == DRV_QUERYDEVICEINTERFACESIZE || message == DRV_QUERYDEVICEINTERFACE ? path : id;
@@ -952,7 +1041,6 @@ WINMMAPI MMRESULT WINAPI waveOutGetErrorTextA(MMRESULT error, LPSTR text, UINT s
 }
 
 /* ------------------------------------------------------------------ input */
-
 
 typedef struct WAVE_IN {
     struct WAVE_IN *next;

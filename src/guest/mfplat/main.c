@@ -1,5 +1,6 @@
-/* mfplat.dll, the media foundation platform: startup, time, frame rate conversions and transform enumeration. */
 #include "mfplat_private.h"
+#include <mime/ntapi.h>
+#include <mime/win32/d3d11.h>
 
 /* floating point code references it and there is no crt to define it. */
 int _fltused = 0x9875;
@@ -196,41 +197,985 @@ HRESULT WINAPI MFAverageTimePerFrameToFrameRate(UINT64 time, UINT32 *numerator, 
     return S_OK;
 }
 
-/* mime registers no transforms, so every enumeration is empty. */
-HRESULT WINAPI MFTEnumEx(GUID category, UINT32 flags, const MFT_REGISTER_TYPE_INFO *input,
-                         const MFT_REGISTER_TYPE_INFO *output, IMFActivate ***activates, UINT32 *count)
+static const GUID MFT_TRANSFORM_CLSID_ATTR = {
+    0x6821C42B,
+    0x65A4,
+    0x4E82,
+    {0x99, 0xBC, 0x9A, 0x88, 0x20, 0x5E, 0xCD, 0x0C},
+};
+static const GUID MF_TRANSFORM_FLAGS_ATTR = {
+    0x9359BB7E,
+    0x6275,
+    0x46C4,
+    {0xA0, 0x25, 0x1C, 0x01, 0xE4, 0x5F, 0x1A, 0x86},
+};
+static const GUID MFT_FRIENDLY_NAME_ATTR = {
+    0x314FFBAE,
+    0x5B41,
+    0x4C95,
+    {0x9C, 0x19, 0x4E, 0x7D, 0x58, 0x6F, 0xAC, 0xE3},
+};
+static const GUID MFT_INPUT_TYPES_ATTR = {
+    0x4276C9B1,
+    0x759D,
+    0x4BF3,
+    {0x9C, 0xD0, 0x0D, 0x72, 0x3D, 0x13, 0x8F, 0x96},
+};
+static const GUID MFT_OUTPUT_TYPES_ATTR = {
+    0x8EAE8CF3,
+    0xA44F,
+    0x4306,
+    {0xBA, 0x5C, 0xBF, 0x5D, 0xDA, 0x24, 0x28, 0x18},
+};
+
+typedef struct MftActivate {
+  MfObject base;
+  CLSID clsid;
+  IUnknown *instance;
+} MftActivate;
+
+typedef struct MftActivateVtbl {
+  IMFAttributesVtbl base;
+  HRESULT(STDMETHODCALLTYPE *ActivateObject)(IMFActivate *This, REFIID riid,
+                                             void **object);
+  HRESULT(STDMETHODCALLTYPE *ShutdownObject)(IMFActivate *This);
+  HRESULT(STDMETHODCALLTYPE *DetachObject)(IMFActivate *This);
+} MftActivateVtbl;
+MIME_STATIC_ASSERT(sizeof(MftActivateVtbl) == sizeof(IMFActivateVtbl),
+                   "MftActivateVtbl size");
+
+static MftActivate *mft_activate(IMFActivate *iface)
 {
-    if (!activates || !count)
-        return E_POINTER;
-    *count = 0;
-    *activates = nullptr;
-    if (flags & 0xEFFFF800)
-        return HRESULT_FROM_WIN32(ERROR_INVALID_FLAGS);
-    return S_OK;
+  return (MftActivate *)iface;
 }
 
-HRESULT WINAPI MFTEnum2(GUID category, UINT32 flags, const MFT_REGISTER_TYPE_INFO *input,
-                        const MFT_REGISTER_TYPE_INFO *output, IMFAttributes *attributes, IMFActivate ***activates,
+static void mft_activate_destroy(MfObject *obj)
+{
+  MftActivate *act = (MftActivate *)obj;
+  if (act->instance) {
+    act->instance->lpVtbl->Release(act->instance);
+    act->instance = nullptr;
+  }
+}
+
+static HRESULT STDMETHODCALLTYPE mft_activate_object(IMFActivate *iface,
+                                                     REFIID riid,
+                                                     void **object)
+{
+  if (!object)
+    return E_POINTER;
+  *object = nullptr;
+  MftActivate *act = mft_activate(iface);
+  EnterCriticalSection(&act->base.store.lock);
+  IUnknown *existing = act->instance;
+  if (existing)
+    existing->lpVtbl->AddRef(existing);
+  LeaveCriticalSection(&act->base.store.lock);
+  if (existing) {
+    HRESULT hr = existing->lpVtbl->QueryInterface(existing, riid, object);
+    existing->lpVtbl->Release(existing);
+    return hr;
+  }
+  HRESULT hr =
+      CoCreateInstance(&act->clsid, nullptr, CLSCTX_INPROC_SERVER, riid,
+                       object);
+  if (FAILED(hr) || !*object)
+    return hr;
+  IUnknown *unk = nullptr;
+  if (SUCCEEDED(((IUnknown *)*object)
+                    ->lpVtbl->QueryInterface((IUnknown *)*object, &IID_IUnknown,
+                                             (void **)&unk))) {
+    EnterCriticalSection(&act->base.store.lock);
+    if (!act->instance) {
+      act->instance = unk;
+      unk = nullptr;
+    }
+    LeaveCriticalSection(&act->base.store.lock);
+    if (unk)
+      unk->lpVtbl->Release(unk);
+  }
+  return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE mft_release_instance(IMFActivate *iface)
+{
+  MftActivate *act = mft_activate(iface);
+  EnterCriticalSection(&act->base.store.lock);
+  IUnknown *inst = act->instance;
+  act->instance = nullptr;
+  LeaveCriticalSection(&act->base.store.lock);
+  if (inst)
+    inst->lpVtbl->Release(inst);
+  return S_OK;
+}
+
+static const GUID *const MFT_ACTIVATE_IIDS[] = {&IID_IMFActivate, nullptr};
+static const MfClass MFT_ACTIVATE_CLASS = {
+    MFT_ACTIVATE_IIDS,
+    mft_activate_destroy,
+};
+static const MftActivateVtbl MFT_ACTIVATE_VTBL = {
+    MF_ATTRIBUTES_VTBL,
+    mft_activate_object,
+    mft_release_instance,
+    mft_release_instance,
+};
+
+static void init_ustr(UNICODE_STRING *u, const WCHAR *s)
+{
+  ULONG len = 0;
+  while (s[len])
+    len++;
+  u->Length = (USHORT)(len * sizeof(WCHAR));
+  u->MaximumLength = (USHORT)((len + 1) * sizeof(WCHAR));
+  u->Buffer = (PWCHAR)s;
+}
+
+static void put_hex(WCHAR *dst, ULONG val, ULONG digits)
+{
+  static const WCHAR HEX[] = L"0123456789abcdef";
+  for (ULONG i = 0; i < digits; i++)
+    dst[digits - 1 - i] = HEX[(val >> (i * 4)) & 0xFu];
+}
+
+static void format_guid(const GUID *g, WCHAR out[40])
+{
+  put_hex(out + 0, g->Data1, 8);
+  out[8] = L'-';
+  put_hex(out + 9, g->Data2, 4);
+  out[13] = L'-';
+  put_hex(out + 14, g->Data3, 4);
+  out[18] = L'-';
+  put_hex(out + 19, g->Data4[0], 2);
+  put_hex(out + 21, g->Data4[1], 2);
+  out[23] = L'-';
+  for (ULONG i = 0; i < 6; i++)
+    put_hex(out + 24 + i * 2, g->Data4[2 + i], 2);
+  out[36] = 0;
+}
+
+static int hex_val(WCHAR c)
+{
+  if (c >= L'0' && c <= L'9')
+    return c - L'0';
+  if (c >= L'a' && c <= L'f')
+    return 10 + (c - L'a');
+  if (c >= L'A' && c <= L'F')
+    return 10 + (c - L'A');
+  return -1;
+}
+
+static BOOL parse_hex(const WCHAR *s, ULONG digits, ULONG *out)
+{
+  ULONG v = 0;
+  for (ULONG i = 0; i < digits; i++) {
+    int d = hex_val(s[i]);
+    if (d < 0)
+      return FALSE;
+    v = (v << 4) | (ULONG)d;
+  }
+  *out = v;
+  return TRUE;
+}
+
+static BOOL parse_guid(const WCHAR *s, ULONG chars, GUID *out)
+{
+  if (chars == 38 && s[0] == L'{' && s[37] == L'}') {
+    s++;
+    chars = 36;
+  }
+  if (chars != 36 || s[8] != L'-' || s[13] != L'-' || s[18] != L'-' ||
+      s[23] != L'-')
+    return FALSE;
+  ULONG d1, d2, d3, b;
+  if (!parse_hex(s + 0, 8, &d1) || !parse_hex(s + 9, 4, &d2) ||
+      !parse_hex(s + 14, 4, &d3))
+    return FALSE;
+  out->Data1 = d1;
+  out->Data2 = (USHORT)d2;
+  out->Data3 = (USHORT)d3;
+  static const ULONG POS[8] = {19, 21, 24, 26, 28, 30, 32, 34};
+  for (ULONG i = 0; i < 8; i++) {
+    if (!parse_hex(s + POS[i], 2, &b))
+      return FALSE;
+    out->Data4[i] = (BYTE)b;
+  }
+  return TRUE;
+}
+
+static HANDLE reg_open_key(const WCHAR *path, ACCESS_MASK access)
+{
+  UNICODE_STRING u;
+  OBJECT_ATTRIBUTES oa;
+  HANDLE h = nullptr;
+  init_ustr(&u, path);
+  InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+  if (!NT_SUCCESS(NtOpenKey(&h, access, &oa)))
+    return nullptr;
+  return h;
+}
+
+static BOOL reg_query_value(HANDLE key, const WCHAR *name, ULONG *type,
+                            UINT8 **data, ULONG *size)
+{
+  UNICODE_STRING u;
+  init_ustr(&u, name);
+  UCHAR probe[256];
+  ULONG got = 0;
+  NTSTATUS st = NtQueryValueKey(key, &u, 2, probe, sizeof(probe), &got);
+  UCHAR *src = probe;
+  UCHAR *heap = nullptr;
+  if (st == STATUS_BUFFER_OVERFLOW || st == STATUS_BUFFER_TOO_SMALL) {
+    if (got < 12 || got > 65536)
+      return FALSE;
+    heap = MfAlloc(got);
+    if (!heap)
+      return FALSE;
+    ULONG full = 0;
+    st = NtQueryValueKey(key, &u, 2, heap, got, &full);
+    src = heap;
+  }
+  if (!NT_SUCCESS(st)) {
+    MfFree(heap);
+    return FALSE;
+  }
+  ULONG vtype = *(ULONG *)(src + 4);
+  ULONG vsize = *(ULONG *)(src + 8);
+  UINT8 *copy = MfAllocZero(vsize + sizeof(WCHAR));
+  if (!copy) {
+    MfFree(heap);
+    return FALSE;
+  }
+  if (vsize)
+    memcpy(copy, src + 12, vsize);
+  MfFree(heap);
+  *type = vtype;
+  *data = copy;
+  *size = vsize;
+  return TRUE;
+}
+
+static BOOL mft_type_matches(const UINT8 *buf, ULONG size,
+                             const MFT_REGISTER_TYPE_INFO *want)
+{
+  if (!buf || size < sizeof(MFT_REGISTER_TYPE_INFO))
+    return FALSE;
+  ULONG count = size / sizeof(MFT_REGISTER_TYPE_INFO);
+  for (ULONG i = 0; i < count; i++) {
+    MFT_REGISTER_TYPE_INFO entry;
+    memcpy(&entry, buf + i * sizeof(entry), sizeof(entry));
+    BOOL major_ok = IsEqualGUID(&want->guidMajorType, &GUID_NULL) ||
+                    IsEqualGUID(&entry.guidMajorType, &GUID_NULL) ||
+                    IsEqualGUID(&entry.guidMajorType, &want->guidMajorType);
+    BOOL sub_ok = IsEqualGUID(&want->guidSubtype, &GUID_NULL) ||
+                  IsEqualGUID(&entry.guidSubtype, &GUID_NULL) ||
+                  IsEqualGUID(&entry.guidSubtype, &want->guidSubtype);
+    if (major_ok && sub_ok)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static HRESULT create_mft_activate(const GUID *clsid, const GUID *category,
+                                   UINT32 mft_flags, const WCHAR *friendly,
+                                   const UINT8 *in_types, ULONG in_size,
+                                   const UINT8 *out_types, ULONG out_size,
+                                   IMFActivate **out)
+{
+  MftActivate *act = MfAllocZero(sizeof(*act));
+  if (!act)
+    return E_OUTOFMEMORY;
+  HRESULT hr = MfObjectInit(&act->base, &MFT_ACTIVATE_VTBL,
+                            &MFT_ACTIVATE_CLASS, 8);
+  if (FAILED(hr)) {
+    MfFree(act);
+    return hr;
+  }
+  act->clsid = *clsid;
+  IMFAttributes *attr = (IMFAttributes *)&act->base;
+  hr = MfAttrSetGuid(attr, &MFT_TRANSFORM_CLSID_ATTR, clsid);
+  if (SUCCEEDED(hr))
+    hr = MfAttrSetGuid(attr, &MF_TRANSFORM_CATEGORY_Attribute, category);
+  if (SUCCEEDED(hr))
+    hr = MfAttrSetUint32(attr, &MF_TRANSFORM_FLAGS_ATTR, mft_flags);
+  if (SUCCEEDED(hr) && friendly && friendly[0])
+    hr = MfAttrSetString(attr, &MFT_FRIENDLY_NAME_ATTR, friendly);
+  if (SUCCEEDED(hr) && in_types && in_size)
+    hr = MfAttrSetBlob(attr, &MFT_INPUT_TYPES_ATTR, in_types, in_size);
+  if (SUCCEEDED(hr) && out_types && out_size)
+    hr = MfAttrSetBlob(attr, &MFT_OUTPUT_TYPES_ATTR, out_types, out_size);
+  if (FAILED(hr)) {
+    MfObjectRelease(attr);
+    return hr;
+  }
+  *out = (IMFActivate *)&act->base;
+  return S_OK;
+}
+
+static void append_wstr(WCHAR *dst, ULONG cap, const WCHAR *src)
+{
+  ULONG n = 0;
+  while (n < cap && dst[n])
+    n++;
+  for (ULONG i = 0; src[i] && n + 1 < cap; i++)
+    dst[n++] = src[i];
+  if (n < cap)
+    dst[n] = 0;
+}
+
+HRESULT WINAPI MFTEnumEx(GUID category, UINT32 flags,
+                         const MFT_REGISTER_TYPE_INFO *input,
+                         const MFT_REGISTER_TYPE_INFO *output,
+                         IMFActivate ***activates, UINT32 *count)
+{
+  if (!activates || !count)
+    return E_POINTER;
+  *count = 0;
+  *activates = nullptr;
+  if (flags & 0xEFFFF800u)
+    return HRESULT_FROM_WIN32(ERROR_INVALID_FLAGS);
+
+  static const WCHAR CAT_PREFIX[] =
+      L"\\REGISTRY\\MACHINE\\SOFTWARE\\Classes\\MediaFoundation\\"
+      L"Transforms\\Categories\\";
+  static const WCHAR XFORM_PREFIX[] =
+      L"\\REGISTRY\\MACHINE\\SOFTWARE\\Classes\\MediaFoundation\\Transforms\\";
+
+  WCHAR cat_guid[40];
+  format_guid(&category, cat_guid);
+  WCHAR cat_path[200];
+  cat_path[0] = 0;
+  append_wstr(cat_path, RTL_NUMBER_OF(cat_path), CAT_PREFIX);
+  append_wstr(cat_path, RTL_NUMBER_OF(cat_path), cat_guid);
+
+  HANDLE cat_key = reg_open_key(cat_path, KEY_ENUMERATE_SUB_KEYS);
+  if (!cat_key)
+    return S_OK;
+
+  UINT32 type_mask = (flags & 0x3Fu) ? (flags & 0x3Fu) : MFT_ENUM_FLAG_SYNCMFT;
+  IMFActivate **list = nullptr;
+  CLSID *seen = nullptr;
+  UINT32 found = 0;
+  UINT32 cap = 0;
+  HRESULT hr = S_OK;
+
+  for (ULONG idx = 0;; idx++) {
+    struct {
+      LARGE_INTEGER last_write;
+      ULONG title;
+      ULONG name_len;
+      WCHAR name[64];
+    } kbi;
+    ULONG ret = 0;
+    NTSTATUS st = NtEnumerateKey(cat_key, idx, 0, &kbi, sizeof(kbi), &ret);
+    if (st == STATUS_NO_MORE_ENTRIES)
+      break;
+    if (!NT_SUCCESS(st))
+      continue;
+    ULONG chars = kbi.name_len / sizeof(WCHAR);
+    if (chars >= RTL_NUMBER_OF(kbi.name))
+      continue;
+    kbi.name[chars] = 0;
+
+    CLSID clsid;
+    if (!parse_guid(kbi.name, chars, &clsid))
+      continue;
+
+    BOOL dup = FALSE;
+    for (UINT32 j = 0; j < found; j++) {
+      if (IsEqualGUID(&seen[j], &clsid)) {
+        dup = TRUE;
+        break;
+      }
+    }
+    if (dup)
+      continue;
+
+    WCHAR clsid_str[40];
+    format_guid(&clsid, clsid_str);
+    WCHAR xform_path[200];
+    xform_path[0] = 0;
+    append_wstr(xform_path, RTL_NUMBER_OF(xform_path), XFORM_PREFIX);
+    append_wstr(xform_path, RTL_NUMBER_OF(xform_path), clsid_str);
+
+    HANDLE xkey = reg_open_key(xform_path, KEY_QUERY_VALUE);
+    if (!xkey) {
+      xform_path[0] = 0;
+      append_wstr(xform_path, RTL_NUMBER_OF(xform_path), XFORM_PREFIX);
+      append_wstr(xform_path, RTL_NUMBER_OF(xform_path), kbi.name);
+      xkey = reg_open_key(xform_path, KEY_QUERY_VALUE);
+    }
+
+    UINT32 mft_flags = MFT_ENUM_FLAG_SYNCMFT;
+    UINT8 *in_buf = nullptr;
+    UINT8 *out_buf = nullptr;
+    UINT8 *name_buf = nullptr;
+    ULONG in_size = 0, out_size = 0, name_size = 0;
+
+    if (xkey) {
+      ULONG vtype = 0, fsize = 0;
+      UINT8 *fbuf = nullptr;
+      if (reg_query_value(xkey, L"MFTFlags", &vtype, &fbuf, &fsize)) {
+        if (vtype == REG_DWORD && fsize == sizeof(UINT32))
+          memcpy(&mft_flags, fbuf, sizeof(mft_flags));
+        MfFree(fbuf);
+      }
+      if (reg_query_value(xkey, L"InputTypes", &vtype, &in_buf, &in_size) &&
+          vtype != REG_BINARY) {
+        MfFree(in_buf);
+        in_buf = nullptr;
+        in_size = 0;
+      }
+      if (reg_query_value(xkey, L"OutputTypes", &vtype, &out_buf, &out_size) &&
+          vtype != REG_BINARY) {
+        MfFree(out_buf);
+        out_buf = nullptr;
+        out_size = 0;
+      }
+      if (reg_query_value(xkey, L"", &vtype, &name_buf, &name_size) &&
+          vtype != REG_SZ) {
+        MfFree(name_buf);
+        name_buf = nullptr;
+        name_size = 0;
+      }
+      NtClose(xkey);
+    }
+
+    BOOL match = TRUE;
+    if ((mft_flags & MFT_ENUM_FLAG_TRANSCODE_ONLY) &&
+        !(flags & MFT_ENUM_FLAG_TRANSCODE_ONLY))
+      match = FALSE;
+    if (!(mft_flags & type_mask))
+      match = FALSE;
+    if (match && input && !mft_type_matches(in_buf, in_size, input))
+      match = FALSE;
+    if (match && output && !mft_type_matches(out_buf, out_size, output))
+      match = FALSE;
+
+    if (match) {
+      if (found == cap) {
+        UINT32 next = cap ? cap * 2 : 8;
+        IMFActivate **nl = MfAlloc(next * sizeof(*nl));
+        CLSID *ns = MfAlloc(next * sizeof(*ns));
+        if (!nl || !ns) {
+          MfFree(nl);
+          MfFree(ns);
+          hr = E_OUTOFMEMORY;
+        }
+        else {
+          if (found) {
+            memcpy(nl, list, found * sizeof(*nl));
+            memcpy(ns, seen, found * sizeof(*ns));
+          }
+          MfFree(list);
+          MfFree(seen);
+          list = nl;
+          seen = ns;
+          cap = next;
+        }
+      }
+      if (SUCCEEDED(hr)) {
+        IMFActivate *act = nullptr;
+        hr = create_mft_activate(&clsid, &category, mft_flags,
+                                 (const WCHAR *)name_buf, in_buf, in_size,
+                                 out_buf, out_size, &act);
+        if (SUCCEEDED(hr)) {
+          list[found] = act;
+          seen[found] = clsid;
+          found++;
+        }
+      }
+    }
+
+    MfFree(in_buf);
+    MfFree(out_buf);
+    MfFree(name_buf);
+    if (FAILED(hr))
+      break;
+  }
+
+  NtClose(cat_key);
+  MfFree(seen);
+
+  if (SUCCEEDED(hr) && found) {
+    IMFActivate **out_arr = CoTaskMemAlloc(found * sizeof(*out_arr));
+    if (!out_arr) {
+      hr = E_OUTOFMEMORY;
+    }
+    else {
+      memcpy(out_arr, list, found * sizeof(*out_arr));
+      *activates = out_arr;
+      *count = found;
+    }
+  }
+  if (FAILED(hr)) {
+    for (UINT32 i = 0; i < found; i++)
+      list[i]->lpVtbl->Release(list[i]);
+  }
+  MfFree(list);
+  return hr;
+}
+
+HRESULT WINAPI MFTEnum2(GUID category, UINT32 flags,
+                        const MFT_REGISTER_TYPE_INFO *input,
+                        const MFT_REGISTER_TYPE_INFO *output,
+                        IMFAttributes *attributes, IMFActivate ***activates,
                         UINT32 *count)
 {
-    return MFTEnumEx(category, flags, input, output, activates, count);
+  (void)attributes;
+  return MFTEnumEx(category, flags, input, output, activates, count);
 }
 
-HRESULT WINAPI MFTEnum(GUID category, UINT32 flags, MFT_REGISTER_TYPE_INFO *input, MFT_REGISTER_TYPE_INFO *output,
-                       IMFAttributes *attributes, CLSID **clsids, UINT32 *count)
+HRESULT WINAPI MFTEnum(GUID category, UINT32 flags,
+                       MFT_REGISTER_TYPE_INFO *input,
+                       MFT_REGISTER_TYPE_INFO *output,
+                       IMFAttributes *attributes, CLSID **clsids,
+                       UINT32 *count)
 {
-    if (!clsids || !count)
-        return E_POINTER;
-    *count = 0;
-    *clsids = nullptr;
-    return S_OK;
+  (void)attributes;
+  if (!clsids || !count)
+    return E_POINTER;
+  *count = 0;
+  *clsids = nullptr;
+  UINT32 enum_flags =
+      flags ? flags
+            : (MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT |
+               MFT_ENUM_FLAG_SORTANDFILTER);
+  IMFActivate **acts = nullptr;
+  UINT32 n = 0;
+  HRESULT hr = MFTEnumEx(category, enum_flags, input, output, &acts, &n);
+  if (FAILED(hr))
+    return hr;
+  if (n) {
+    CLSID *out = CoTaskMemAlloc(n * sizeof(*out));
+    if (!out) {
+      hr = E_OUTOFMEMORY;
+    }
+    else {
+      UINT32 copied = 0;
+      for (UINT32 i = 0; i < n; i++) {
+        if (SUCCEEDED(acts[i]->lpVtbl->GetGUID(acts[i],
+                                               &MFT_TRANSFORM_CLSID_ATTR,
+                                               &out[copied])))
+          copied++;
+      }
+      *clsids = out;
+      *count = copied;
+    }
+  }
+  for (UINT32 i = 0; i < n; i++)
+    acts[i]->lpVtbl->Release(acts[i]);
+  if (acts)
+    CoTaskMemFree(acts);
+  return hr;
 }
 
-/* samples of video surfaces are allocated against a graphics device manager that is not here. */
+static const GUID IID_MFVideoSampleAllocator = {
+    0x86CBC910,
+    0xE533,
+    0x4751,
+    {0x8E, 0x3B, 0xF1, 0x9B, 0x5B, 0x80, 0x6A, 0x03},
+};
+static const GUID IID_MFVideoSampleAllocatorEx = {
+    0x545B3A48,
+    0x3283,
+    0x4F62,
+    {0x86, 0x6F, 0xA6, 0x2D, 0x8F, 0x59, 0x8F, 0x9F},
+};
+static const GUID IID_MFVideoSampleAllocatorCallback = {
+    0x992388B4,
+    0x3372,
+    0x4F67,
+    {0x8B, 0x6F, 0xC8, 0x4C, 0x07, 0x1F, 0x47, 0x51},
+};
+
+typedef struct MfVideoSampleAllocatorEx MfVideoSampleAllocatorEx;
+typedef struct MfVideoSampleAllocatorCb MfVideoSampleAllocatorCb;
+
+typedef struct MfVideoSampleAllocatorExVtbl {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(MfVideoSampleAllocatorEx *This,
+                                             REFIID riid, void **out);
+  ULONG(STDMETHODCALLTYPE *AddRef)(MfVideoSampleAllocatorEx *This);
+  ULONG(STDMETHODCALLTYPE *Release)(MfVideoSampleAllocatorEx *This);
+  HRESULT(STDMETHODCALLTYPE *SetDirectXManager)(MfVideoSampleAllocatorEx *This,
+                                                IUnknown *manager);
+  HRESULT(STDMETHODCALLTYPE *UninitializeSampleAllocator)(
+      MfVideoSampleAllocatorEx *This);
+  HRESULT(STDMETHODCALLTYPE *InitializeSampleAllocator)(
+      MfVideoSampleAllocatorEx *This, DWORD count, IMFMediaType *type);
+  HRESULT(STDMETHODCALLTYPE *AllocateSample)(MfVideoSampleAllocatorEx *This,
+                                             IMFSample **sample);
+  HRESULT(STDMETHODCALLTYPE *InitializeSampleAllocatorEx)(
+      MfVideoSampleAllocatorEx *This, DWORD initial_samples, DWORD max_samples,
+      IMFAttributes *attributes, IMFMediaType *type);
+} MfVideoSampleAllocatorExVtbl;
+
+typedef struct MfVideoSampleAllocatorCbVtbl {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(MfVideoSampleAllocatorCb *This,
+                                             REFIID riid, void **out);
+  ULONG(STDMETHODCALLTYPE *AddRef)(MfVideoSampleAllocatorCb *This);
+  ULONG(STDMETHODCALLTYPE *Release)(MfVideoSampleAllocatorCb *This);
+  HRESULT(STDMETHODCALLTYPE *SetCallback)(MfVideoSampleAllocatorCb *This,
+                                          IUnknown *notify);
+  HRESULT(STDMETHODCALLTYPE *GetFreeSampleCount)(MfVideoSampleAllocatorCb *This,
+                                                 LONG *count);
+} MfVideoSampleAllocatorCbVtbl;
+
+struct MfVideoSampleAllocatorEx {
+  const MfVideoSampleAllocatorExVtbl *lpVtbl;
+};
+
+struct MfVideoSampleAllocatorCb {
+  const MfVideoSampleAllocatorCbVtbl *lpVtbl;
+};
+
+typedef struct VideoSampleAllocator {
+  MfVideoSampleAllocatorEx iface;
+  MfVideoSampleAllocatorCb cb_iface;
+  LONG refs;
+  CRITICAL_SECTION lock;
+  IMFDXGIDeviceManager *dxgi;
+  IUnknown *notify;
+  BOOL initialized;
+  UINT32 width;
+  UINT32 height;
+  DWORD max_samples;
+  DXGI_FORMAT dxgi_format;
+  UINT bind_flags;
+  DWORD frame_bytes;
+} VideoSampleAllocator;
+
+static VideoSampleAllocator *vsa_impl(MfVideoSampleAllocatorEx *iface)
+{
+  return CONTAINING_RECORD(iface, VideoSampleAllocator, iface);
+}
+
+static VideoSampleAllocator *vsa_cb_impl(MfVideoSampleAllocatorCb *iface)
+{
+  return CONTAINING_RECORD(iface, VideoSampleAllocator, cb_iface);
+}
+
+static DXGI_FORMAT subtype_to_dxgi(const GUID *sub, UINT32 width, UINT32 height,
+                                   DWORD *bytes)
+{
+  UINT64 pixels = (UINT64)width * height;
+  if (IsEqualGUID(sub, &MFVideoFormat_NV12)) {
+    *bytes = (DWORD)(pixels * 3 / 2);
+    return DXGI_FORMAT_NV12;
+  }
+  if (IsEqualGUID(sub, &MFVideoFormat_P010)) {
+    *bytes = (DWORD)(pixels * 3);
+    return DXGI_FORMAT_P010;
+  }
+  if (IsEqualGUID(sub, &MFVideoFormat_YUY2)) {
+    *bytes = (DWORD)(pixels * 2);
+    return DXGI_FORMAT_YUY2;
+  }
+  if (IsEqualGUID(sub, &MFVideoFormat_ARGB32) ||
+      IsEqualGUID(sub, &MFVideoFormat_RGB32)) {
+    *bytes = (DWORD)(pixels * 4);
+    return DXGI_FORMAT_B8G8R8A8_UNORM;
+  }
+  if (IsEqualGUID(sub, &MFVideoFormat_RGB24)) {
+    *bytes = (DWORD)(pixels * 3);
+    return DXGI_FORMAT_UNKNOWN;
+  }
+  if (IsEqualGUID(sub, &MFVideoFormat_I420) ||
+      IsEqualGUID(sub, &MFVideoFormat_IYUV) ||
+      IsEqualGUID(sub, &MFVideoFormat_YV12)) {
+    *bytes = (DWORD)(pixels * 3 / 2);
+    return DXGI_FORMAT_UNKNOWN;
+  }
+  *bytes = (DWORD)(pixels * 4);
+  return DXGI_FORMAT_B8G8R8A8_UNORM;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_query(MfVideoSampleAllocatorEx *iface,
+                                           REFIID riid, void **out)
+{
+  if (!out)
+    return E_POINTER;
+  VideoSampleAllocator *a = vsa_impl(iface);
+  if (IsEqualGUID(riid, &IID_IUnknown) ||
+      IsEqualGUID(riid, &IID_MFVideoSampleAllocator) ||
+      IsEqualGUID(riid, &IID_MFVideoSampleAllocatorEx)) {
+    InterlockedIncrement(&a->refs);
+    *out = &a->iface;
+    return S_OK;
+  }
+  if (IsEqualGUID(riid, &IID_MFVideoSampleAllocatorCallback)) {
+    InterlockedIncrement(&a->refs);
+    *out = &a->cb_iface;
+    return S_OK;
+  }
+  *out = nullptr;
+  return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE vsa_add_ref(MfVideoSampleAllocatorEx *iface)
+{
+  return InterlockedIncrement(&vsa_impl(iface)->refs);
+}
+
+static ULONG STDMETHODCALLTYPE vsa_release(MfVideoSampleAllocatorEx *iface)
+{
+  VideoSampleAllocator *a = vsa_impl(iface);
+  ULONG refs = InterlockedDecrement(&a->refs);
+  if (!refs) {
+    if (a->dxgi)
+      a->dxgi->lpVtbl->Release(a->dxgi);
+    if (a->notify)
+      a->notify->lpVtbl->Release(a->notify);
+    DeleteCriticalSection(&a->lock);
+    MfFree(a);
+  }
+  return refs;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_set_dx_manager(
+    MfVideoSampleAllocatorEx *iface, IUnknown *manager)
+{
+  VideoSampleAllocator *a = vsa_impl(iface);
+  IMFDXGIDeviceManager *dxgi = nullptr;
+  if (manager) {
+    HRESULT hr = manager->lpVtbl->QueryInterface(
+        manager, &IID_IMFDXGIDeviceManager, (void **)&dxgi);
+    if (FAILED(hr))
+      return hr;
+  }
+  EnterCriticalSection(&a->lock);
+  IMFDXGIDeviceManager *old = a->dxgi;
+  a->dxgi = dxgi;
+  LeaveCriticalSection(&a->lock);
+  if (old)
+    old->lpVtbl->Release(old);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_uninit(MfVideoSampleAllocatorEx *iface)
+{
+  VideoSampleAllocator *a = vsa_impl(iface);
+  EnterCriticalSection(&a->lock);
+  a->initialized = FALSE;
+  a->width = 0;
+  a->height = 0;
+  a->max_samples = 0;
+  a->dxgi_format = DXGI_FORMAT_UNKNOWN;
+  a->frame_bytes = 0;
+  LeaveCriticalSection(&a->lock);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_init_ex(MfVideoSampleAllocatorEx *iface,
+                                             DWORD initial_samples,
+                                             DWORD max_samples,
+                                             IMFAttributes *attributes,
+                                             IMFMediaType *type)
+{
+  if (!type)
+    return E_INVALIDARG;
+  if (max_samples && initial_samples > max_samples)
+    return E_INVALIDARG;
+  UINT64 frame_size = 0;
+  if (FAILED(type->lpVtbl->GetUINT64(type, &MF_MT_FRAME_SIZE, &frame_size)))
+    return MF_E_INVALIDMEDIATYPE;
+  UINT32 width = (UINT32)(frame_size >> 32);
+  UINT32 height = (UINT32)frame_size;
+  if (!width || !height)
+    return MF_E_INVALIDMEDIATYPE;
+  GUID subtype = {};
+  if (FAILED(type->lpVtbl->GetGUID(type, &MF_MT_SUBTYPE, &subtype)))
+    return MF_E_INVALIDMEDIATYPE;
+
+  UINT32 bind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+  if (attributes) {
+    UINT32 custom = 0;
+    if (SUCCEEDED(attributes->lpVtbl->GetUINT32(attributes,
+                                                &MF_SA_D3D11_BINDFLAGS,
+                                                &custom)) &&
+        custom)
+      bind = custom;
+  }
+  DWORD bytes = 0;
+  DXGI_FORMAT fmt = subtype_to_dxgi(&subtype, width, height, &bytes);
+  if (!bytes)
+    return MF_E_INVALIDMEDIATYPE;
+
+  VideoSampleAllocator *a = vsa_impl(iface);
+  EnterCriticalSection(&a->lock);
+  a->width = width;
+  a->height = height;
+  a->max_samples = max_samples ? max_samples
+                               : (initial_samples ? initial_samples : 1);
+  a->dxgi_format = fmt;
+  a->bind_flags = bind;
+  a->frame_bytes = bytes;
+  a->initialized = TRUE;
+  LeaveCriticalSection(&a->lock);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_init(MfVideoSampleAllocatorEx *iface,
+                                          DWORD count, IMFMediaType *type)
+{
+  return vsa_init_ex(iface, count, count, nullptr, type);
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_allocate(MfVideoSampleAllocatorEx *iface,
+                                              IMFSample **out)
+{
+  if (!out)
+    return E_POINTER;
+  *out = nullptr;
+  VideoSampleAllocator *a = vsa_impl(iface);
+  EnterCriticalSection(&a->lock);
+  BOOL init = a->initialized;
+  UINT32 width = a->width;
+  UINT32 height = a->height;
+  DXGI_FORMAT fmt = a->dxgi_format;
+  UINT bind = a->bind_flags;
+  DWORD bytes = a->frame_bytes;
+  IMFDXGIDeviceManager *dxgi = a->dxgi;
+  if (dxgi)
+    dxgi->lpVtbl->AddRef(dxgi);
+  LeaveCriticalSection(&a->lock);
+  if (!init) {
+    if (dxgi)
+      dxgi->lpVtbl->Release(dxgi);
+    return MF_E_NOT_INITIALIZED;
+  }
+
+  IMFMediaBuffer *buf = nullptr;
+  HRESULT hr = E_FAIL;
+  if (dxgi && fmt != DXGI_FORMAT_UNKNOWN) {
+    HANDLE dev_handle = nullptr;
+    if (SUCCEEDED(dxgi->lpVtbl->OpenDeviceHandle(dxgi, &dev_handle))) {
+      ID3D11Device *d3d = nullptr;
+      if (SUCCEEDED(dxgi->lpVtbl->LockDevice(dxgi, dev_handle,
+                                             &IID_ID3D11Device, (void **)&d3d,
+                                             TRUE))) {
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = width;
+        td.Height = height;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = fmt;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = bind;
+        ID3D11Texture2D *tex = nullptr;
+        hr = d3d->lpVtbl->CreateTexture2D(d3d, &td, nullptr, &tex);
+        if (SUCCEEDED(hr)) {
+          hr = MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D, (IUnknown *)tex,
+                                         0, FALSE, &buf);
+          tex->lpVtbl->Release(tex);
+        }
+        d3d->lpVtbl->Release(d3d);
+        dxgi->lpVtbl->UnlockDevice(dxgi, dev_handle, FALSE);
+      }
+      dxgi->lpVtbl->CloseDeviceHandle(dxgi, dev_handle);
+    }
+  }
+  if (dxgi)
+    dxgi->lpVtbl->Release(dxgi);
+
+  if (FAILED(hr))
+    hr = MFCreateMemoryBuffer(bytes, &buf);
+  if (FAILED(hr))
+    return hr;
+
+  IMFSample *sample = nullptr;
+  hr = MFCreateSample(&sample);
+  if (SUCCEEDED(hr)) {
+    hr = sample->lpVtbl->AddBuffer(sample, buf);
+    if (FAILED(hr)) {
+      sample->lpVtbl->Release(sample);
+      sample = nullptr;
+    }
+  }
+  buf->lpVtbl->Release(buf);
+  if (SUCCEEDED(hr))
+    *out = sample;
+  return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_cb_query(MfVideoSampleAllocatorCb *iface,
+                                              REFIID riid, void **out)
+{
+  return vsa_query(&vsa_cb_impl(iface)->iface, riid, out);
+}
+
+static ULONG STDMETHODCALLTYPE vsa_cb_add_ref(MfVideoSampleAllocatorCb *iface)
+{
+  return vsa_add_ref(&vsa_cb_impl(iface)->iface);
+}
+
+static ULONG STDMETHODCALLTYPE vsa_cb_release(MfVideoSampleAllocatorCb *iface)
+{
+  return vsa_release(&vsa_cb_impl(iface)->iface);
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_cb_set(MfVideoSampleAllocatorCb *iface,
+                                            IUnknown *notify)
+{
+  VideoSampleAllocator *a = vsa_cb_impl(iface);
+  if (notify)
+    notify->lpVtbl->AddRef(notify);
+  EnterCriticalSection(&a->lock);
+  IUnknown *old = a->notify;
+  a->notify = notify;
+  LeaveCriticalSection(&a->lock);
+  if (old)
+    old->lpVtbl->Release(old);
+  return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE vsa_cb_free_count(
+    MfVideoSampleAllocatorCb *iface, LONG *count)
+{
+  if (!count)
+    return E_POINTER;
+  VideoSampleAllocator *a = vsa_cb_impl(iface);
+  EnterCriticalSection(&a->lock);
+  *count = a->initialized ? (LONG)a->max_samples : 0;
+  LeaveCriticalSection(&a->lock);
+  return S_OK;
+}
+
+static const MfVideoSampleAllocatorExVtbl VSA_VTBL = {
+    vsa_query,
+    vsa_add_ref,
+    vsa_release,
+    vsa_set_dx_manager,
+    vsa_uninit,
+    vsa_init,
+    vsa_allocate,
+    vsa_init_ex,
+};
+
+static const MfVideoSampleAllocatorCbVtbl VSA_CB_VTBL = {
+    vsa_cb_query,
+    vsa_cb_add_ref,
+    vsa_cb_release,
+    vsa_cb_set,
+    vsa_cb_free_count,
+};
+
 HRESULT WINAPI MFCreateVideoSampleAllocatorEx(REFIID iid, void **allocator)
 {
-    if (!allocator)
-        return E_POINTER;
-    *allocator = nullptr;
-    return E_NOTIMPL;
+  if (!allocator)
+    return E_POINTER;
+  *allocator = nullptr;
+  if (!iid)
+    return E_POINTER;
+  VideoSampleAllocator *a = MfAllocZero(sizeof(*a));
+  if (!a)
+    return E_OUTOFMEMORY;
+  a->iface.lpVtbl = &VSA_VTBL;
+  a->cb_iface.lpVtbl = &VSA_CB_VTBL;
+  a->refs = 1;
+  InitializeCriticalSection(&a->lock);
+  HRESULT hr = vsa_query(&a->iface, iid, allocator);
+  vsa_release(&a->iface);
+  return hr;
 }
