@@ -269,8 +269,11 @@ bool mime_pci_io(MimeVm *vm, uint16_t port, uint32_t size, bool write, uint8_t *
                     data[i] = 0xFF;
                 continue;
             }
-            access_byte(b, 0, b->address >> 16 & 0xFF, b->address >> 8 & 0xFF, (b->address & 0xFC) + (at - PCI_DATA),
-                        &data[i], write);
+            uint32_t offset =
+                (((b->address >> 16) & 0xF00u) | (b->address & 0xFCu)) +
+                (at - PCI_DATA);
+            access_byte(b, 0, (b->address >> 16) & 0xFFu,
+                        (b->address >> 8) & 0xFFu, offset, &data[i], write);
         }
     } else if (port == PCI_RESET && size == 1) {
         /* the reset control register: a reset is the machine's to make, the guest gets none. */

@@ -18,10 +18,14 @@
 #define MIME_LAYOUT_BOOT_INFO 0x1000ull
 #define MIME_LAYOUT_SBKEYS 0x10000ull
 #define MIME_LAYOUT_SBKEYS_MAX 0x40000ull
+#define MIME_LAYOUT_WBCL 0x50000ull
+#define MIME_LAYOUT_WBCL_MAX 0x40000ull
 #define MIME_LAYOUT_BOOT_STACK 0x100000ull
 #define MIME_LAYOUT_BOOT_STACK_SIZE 0x10000ull
 /* the host's firmware, in the gap between the boot stack and the kernel at 0x200000. */
 #define MIME_LAYOUT_FIRMWARE 0x110000ull
+_Static_assert(MIME_LAYOUT_FIRMWARE + MIME_FIRMWARE_MAX <= 0x200000ull,
+               "firmware region overlaps kernel");
 
 typedef struct MimeVm MimeVm;
 
@@ -43,6 +47,39 @@ typedef struct MimeVcpu {
     int fd;
     struct kvm_run *run;
     volatile bool running; /* in KVM_RUN, where a signal kicks it out. */
+    uint64_t msr_debugctl;
+    uint64_t msr_misc_enable;
+    uint64_t msr_vm_cr;
+    uint64_t msr_hsave_pa;
+    uint64_t msr_umwait_ctl;
+    uint64_t msr_mperf_delta;
+    uint64_t msr_aperf_delta;
+    uint64_t msr_mperf_last_tsc;
+    uint64_t msr_aperf_accum;
+    uint64_t msr_aperf_last_cpu_ns;
+    uint64_t msr_aperf_last_mono_ns;
+    uint64_t msr_aperf_cached_num;
+    uint64_t msr_aperf_cached_den;
+    uint64_t msr_aperf_freq_ns;
+    uint64_t msr_lbr_tos;
+    uint64_t msr_lbr_last_rip;
+    uint64_t msr_lbr_from[32];
+    uint64_t msr_lbr_to[32];
+    uint64_t msr_mtrr_def_type;
+    uint64_t msr_mtrr_var[16];
+    uint64_t msr_lstar;
+    uint64_t msr_cstar;
+    bool msr_lstar_valid;
+    bool msr_cstar_valid;
+    bool msr_debugctl_hw_synced;
+    uint32_t host_cpu;
+    uint32_t apic_id;
+    uint32_t core_id;
+    uint32_t cluster_id;
+    uint32_t package_id;
+    uint32_t node_id;
+    uint32_t threads_per_core;
+    uint32_t module_threads;
 #else
     uint64_t handle; /* hv_vcpu_t */
     void *exit_info; /* hv_vcpu_exit_t */
@@ -53,7 +90,23 @@ typedef struct MimeVcpu {
     bool started;
     uint64_t start_pc, start_x0, start_sp;
     /* the guest-visible microsoft hypervisor state of this processor. */
-    uint64_t hv_assist_page, hv_reference_tsc, hv_crash_ctl, hv_crash[5];
+    uint64_t hv_assist_page, hv_crash_ctl, hv_crash[5];
+    uint64_t hv_apic_assist_page;
+    uint64_t hv_root_assist_page;
+    uint64_t hv_npiep_config;
+    uint64_t hv_scontrol;
+    uint64_t hv_siefp;
+    uint64_t hv_simp;
+    uint64_t hv_sint[16];
+    uint64_t hv_stimer_cfg[4];
+    uint64_t hv_stimer_cnt[4];
+    uint64_t hv_watchdog_cfg;
+    uint64_t hv_watchdog_cnt;
+    uint64_t hv_watchdog_sts;
+    uint64_t hv_vsm_vina;
+    uint64_t hv_vsm_vp_secure_cfg_vtl0;
+    uint8_t hv_vtl_active;
+    uint8_t hv_vtl_enabled_mask;
 } MimeVcpu;
 
 /* a queued control message waiting for MIME_HC_CTRL_RECV. */
@@ -67,7 +120,8 @@ typedef struct MimeFsHandle {
     int fd;
     uint32_t volume;
     bool is_dir;
-    bool is_link; /* opened as the symbolic link or junction itself, see fsreparse.c. */
+    bool is_user_profile;
+    bool is_link;
     bool delete_on_close;
     char *host_path;
     void *dir_entries; /* cached directory listing. */
@@ -121,6 +175,31 @@ typedef struct MimeFileWindow {
 } MimeFileWindow;
 #endif
 
+typedef struct MimeHvProtRange {
+  uint64_t start_pfn;
+  uint64_t page_count;
+  uint32_t perms;
+  uint32_t pad;
+} MimeHvProtRange;
+
+typedef struct MimeTpmCrb {
+  uint64_t base;
+  uint64_t ctrl_area;
+  uint32_t intf_id;
+  uint32_t intf_id_hi;
+  uint32_t loc_state;
+  uint32_t loc_sts;
+  uint32_t ctrl_sts;
+  uint32_t ctrl_cancel;
+  uint32_t ctrl_start;
+  uint32_t cmd_size;
+  uint64_t cmd_addr;
+  uint32_t rsp_size;
+  uint64_t rsp_addr;
+  uint8_t data[0x0F80];
+  bool initialized;
+} MimeTpmCrb;
+
 struct MimeVm {
     const MimePaths *paths;
     uint8_t *ram;
@@ -143,6 +222,10 @@ struct MimeVm {
     uint32_t free_slot_count;
     uint64_t tsc_hz;
     bool huge_pages; /* RAM is backed by transparent huge pages. */
+    uint32_t max_apic_id;
+    uint32_t nodes_per_pkg;
+    bool has_module_level;
+    uint32_t module_shift;
 #endif
     /* the framework fixes the topology once a vCPU runs: every one is created before the first runs. */
     pthread_cond_t vcpu_cond;
@@ -163,8 +246,20 @@ struct MimeVm {
 
     pthread_mutex_t fs_lock;
     pthread_mutex_t window_lock; /* separate Linux window lock for slow memory map changes. */
-    int tpm_fd;                  /* inherited /dev/tpmrm0 descriptor, or -1 without a hardware TPM 2.0. */
+    int tpm_fd;
     pthread_mutex_t tpm_lock;
+    MimeTpmCrb tpm_crb;
+    uint64_t hpet_base;
+    uint64_t hpet_start_ns;
+    uint32_t hpet_block_id;
+    uint16_t pm_tmr_port;
+    bool pm_tmr_32bit;
+    uint64_t pm_tmr_start_ns;
+    uint64_t ioapic_base;
+    bool bios_rom_ready;
+    uint8_t bios_rom[0x20000];
+    uint32_t ioapic_sel;
+    uint32_t ioapic_id;
     MimeFsHandle **fs_handles[MIME_VMM_FS_CHUNKS];
     uint32_t fs_handle_slots; /* in the chunks made so far. */
     uint32_t fs_handle_next;  /* where the search for a free slot starts. */
@@ -187,9 +282,50 @@ struct MimeVm {
 
     struct MimePciBus *pci; /* the host's pci functions as the guest sees them, see pci.h. */
 
-    /* the emulated microsoft hypervisor arm64 guests see. */
+    pthread_mutex_t hv_lock;
+    bool hv_vbs_active;
+    bool hv_host_iommu;
+    bool hv_host_apicv;
+    bool hv_host_pmu;
+    uint8_t hv_phys_bits;
     uint64_t hv_guest_os_id;
+    uint64_t hv_hypercall_msr;
+    uint64_t hv_hypercall_gpa;
+    uint64_t hv_reference_tsc;
     uint64_t hv_boot_ns;
+    uint64_t hv_cpu_mgmt_ver;
+    uint64_t hv_vsm_partition_cfg;
+    uint64_t hv_vsm_enabled_vtls;
+    uint64_t hv_vsm_mbec_vtls;
+    uint64_t hv_isolation_state;
+    MimeHvProtRange *hv_prot_ranges;
+    uint32_t hv_prot_count;
+    uint32_t hv_prot_cap;
+    uint64_t hv_kernel_text_start;
+    uint64_t hv_kernel_text_end;
+    uint64_t hv_kernel_text_phys_start;
+    uint64_t hv_kernel_text_phys_end;
+    bool hv_kernel_text_locked;
+
+#ifdef __linux__
+    pthread_mutex_t exec_trap_lock;
+    pthread_cond_t exec_trap_cond;
+    volatile uint32_t exec_trap_park_req;
+    volatile bool exec_trap_active;
+    bool lstar_msr_virt;
+    uint64_t exec_trap_lstar_va;
+    uint64_t exec_trap_lstar_target;
+    uint64_t exec_trap_cstar_va;
+    uint64_t exec_trap_cstar_target;
+    uint32_t exec_trap_page_count;
+    uint64_t exec_trap_gpa[MIME_EXEC_TRAP_MAX_PAGES];
+    uint8_t *exec_trap_shadow;
+    uint64_t exec_trap_va_min;
+    uint64_t exec_trap_va_max;
+    uint32_t exec_trap_entry_count;
+    MimeExecTrapEntry exec_trap_entries[MIME_EXEC_TRAP_MAX_ENTRIES];
+    uint16_t exec_trap_hash[1024];
+#endif
 };
 
 /* fs_lock held, index below fs_handle_slots. */
@@ -201,16 +337,26 @@ static inline MimeFsHandle **mime_fs_handle_slot(MimeVm *vm, uint32_t index)
 /* machine.c, shared by every host. */
 uint64_t mime_unix_to_filetime(struct timespec ts);
 bool mime_vm_init_boot(MimeVm *vm);
+void mime_vm_record_kernel_text(MimeVm *vm);
+void mime_tpm_crb_init(MimeVm *vm);
+bool mime_tpm_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool write,
+                   uint8_t *data);
+void mime_platform_timers_init(MimeVm *vm);
+bool mime_platform_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool write,
+                        uint8_t *data);
+bool mime_platform_io(MimeVm *vm, uint16_t port, uint32_t size, bool write,
+                      uint8_t *data);
 /* the guest's boot record, see MIME_HC_BOOT_STATUS. */
 void mime_vm_boot_status(MimeVm *vm, uint64_t what, const char *key, size_t length);
 
 /* vm.c on macOS, linux/kvm.c on linux. */
 void mime_host_volume_label(char *out, size_t size);
 void mime_host_drive_info(const char *path, MimeBootDrive *out);
-void mime_host_sb_vars(uint8_t *ram, uint64_t ram_base, MimeBootEfiVar out[4]);
+void mime_host_sb_vars(uint8_t *ram, uint64_t ram_base,
+                       MimeBootEfiVar out[MIME_BOOT_EFI_VARS]);
+void mime_host_tpm_wbcl(uint8_t *ram, uint64_t ram_base, MimeBootInfo *boot);
 void mime_host_uefi_state(MimeBootInfo *boot);
-/* linux/pci.c fills in what the pci configuration space holds of each gpu, vm.c has no pci to read. */
-uint32_t mime_host_gpu_pci(MimeBootGpu *gpus, uint32_t count);
+uint32_t mime_host_gpu_pci(MimeBootGpu *gpus, uint32_t *vendors);
 /* sleeps while the guest word at host address word holds value, at most timeout_ns; wakes every sleeper. */
 void mime_host_wait_word(uint32_t *word, uint32_t value, uint64_t timeout_ns);
 void mime_host_wake_word(uint32_t *word);
@@ -223,6 +369,7 @@ void mime_vm_destroy(MimeVm *vm);
 /* releases host references to guest memory after the machine stops. */
 void mime_vm_shutdown(MimeVm *vm);
 void *mime_vm_phys(MimeVm *vm, uint64_t pa, uint64_t len);
+void *mime_vm_phys_write(MimeVm *vm, uint64_t pa, uint64_t len);
 void mime_vm_discard(MimeVm *vm, uint64_t pa, uint64_t len);
 void mime_vm_advise(MimeVm *vm, uint64_t pa, uint64_t len, uint32_t advice);
 #ifdef __linux__
@@ -231,11 +378,7 @@ bool mime_kvm_prefault(MimeVm *vm, uint64_t gpa, uint64_t size);
 void mime_vm_raise_irq(MimeVm *vm, uint32_t bits);
 /* starts the thread that asks the guest for memory back when the host runs short; linux/memory.c, nothing on macOS. */
 void mime_memory_monitor_start(MimeVm *vm);
-/*
- * genuine.c: opens every Windows system file of the manifest from the host cache and keeps them open, false when one
- * is missing, which mime setup gets. mime_genuine_dup gives a new descriptor of entry index and its path, for
- * MIME_HC_GENUINE_OPEN, -1 past the last.
- */
+/* Only files selected for this boot have a descriptor. */
 bool mime_genuine_open_all(MimeVm *vm);
 int mime_genuine_dup(uint32_t index, char *path, size_t size);
 /* host memory for guest RAM it has not used yet: what the host grants of want bytes, and what it could still grant. */
@@ -272,7 +415,26 @@ bool mime_vcpu_start_secondary(MimeVm *vm, uint32_t index, uint64_t pc, uint64_t
 
 /* hcall.c */
 void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8]);
+void mime_hv_init(MimeVm *vm);
+void mime_hv_destroy(MimeVm *vm);
+void mime_hv_cpuid_leaf(MimeVm *vm, uint32_t leaf, uint32_t out[4]);
+bool mime_hv_msr_read(MimeVcpu *vcpu, uint32_t idx, uint64_t *val);
+bool mime_hv_msr_write(MimeVcpu *vcpu, uint32_t idx, uint64_t val);
 void mime_hv_dispatch(MimeVcpu *vcpu, bool legacy, uint64_t regs[18]);
+void mime_hv_dispatch_x64(MimeVcpu *vcpu, uint64_t control,
+                          uint64_t *rdx_io, uint64_t *r8_io,
+                          uint8_t xmm[6][16], bool *xmm_dirty,
+                          uint64_t *rax_out);
+bool mime_hv_is_gpa_protected(MimeVm *vm, uint64_t gpa, uint64_t len);
+bool mime_vm_vtl_protect(MimeVm *vm, uint64_t gpa, uint64_t len,
+                         bool writable);
+bool mime_vcpu_get_cr3(MimeVcpu *vcpu, uint64_t *cr3_out);
+#ifdef __linux__
+bool mime_vcpu_vtl_call_allowed(MimeVcpu *vcpu);
+bool mime_vm_exec_trap_install(MimeVm *vm, uint64_t cfg_gpa, uint64_t cfg_len);
+bool mime_vm_is_exec_trap_gpa(MimeVm *vm, uint64_t gpa, uint64_t len);
+const uint8_t *mime_vm_exec_trap_shadow(MimeVm *vm, uint64_t gpa, uint64_t len);
+#endif
 #ifndef __linux__
 uint64_t mime_vcpu_sysreg(MimeVcpu *vcpu, uint32_t reg);
 #endif
@@ -282,7 +444,6 @@ uint64_t mime_fs_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8]);
 /* fsdrives.c, the host drives the guest has as letters, followed while the machine runs. */
 void mime_fs_drives_start(MimeVm *vm);
 void mime_fs_drives_stop(void);
-/* the host directory a volume begins at, "" for Z:; false for a drive that is gone. */
 bool mime_fs_volume_root(MimeVm *vm, uint32_t volume, char *out, size_t size);
 uint64_t mime_fs_drives(MimeVm *vm, uint64_t pa, uint64_t capacity, uint64_t *count);
 /* the host directory of a drive letter of the guest. */

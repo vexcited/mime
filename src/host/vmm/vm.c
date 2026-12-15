@@ -46,11 +46,18 @@ void mime_host_drive_info(const char *path, MimeBootDrive *out)
     (void)out;
 }
 
-void mime_host_sb_vars(uint8_t *ram, uint64_t ram_base, MimeBootEfiVar out[4])
-{
-    (void)ram;
-    (void)ram_base;
-    memset(out, 0, 4 * sizeof(*out));
+void mime_host_sb_vars(uint8_t *ram, uint64_t ram_base,
+                       MimeBootEfiVar out[MIME_BOOT_EFI_VARS]) {
+  (void)ram;
+  (void)ram_base;
+  memset(out, 0, MIME_BOOT_EFI_VARS * sizeof(*out));
+}
+
+void mime_host_tpm_wbcl(uint8_t *ram, uint64_t ram_base, MimeBootInfo *boot) {
+  (void)ram;
+  (void)ram_base;
+  boot->tpm_wbcl_phys = 0;
+  boot->tpm_wbcl_size = 0;
 }
 
 void mime_host_uefi_state(MimeBootInfo *boot)
@@ -65,10 +72,10 @@ void mime_host_uefi_state(MimeBootInfo *boot)
     boot->host_ac_online = 1;
 }
 
-uint32_t mime_host_gpu_pci(MimeBootGpu *gpus, uint32_t count)
-{
-    (void)gpus;
-    return count;
+uint32_t mime_host_gpu_pci(MimeBootGpu *gpus, uint32_t *vendors) {
+  (void)gpus;
+  *vendors = 0;
+  return 0;
 }
 
 void mime_host_wait_word(uint32_t *word, uint32_t value, uint64_t timeout_ns)

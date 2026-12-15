@@ -46,10 +46,12 @@
 #define MIME_WINDOW_ALIGN 0x10000ull
 /* the host's own firmware tables, in the ram the loader keeps free, see MimeFirmware. */
 #define MIME_FIRMWARE_MAX 0xF0000ull
+#define MIME_FIRMWARE_PHYS_BASE (MIME_RAM_BASE + 0x110000ull)
 #define MIME_PAGE_SIZE 4096ull
 
 /* x64: the i/o port of hypercalls and the apic vector of the host's interrupt. */
 #define MIME_HC_PORT 0x5E
+#define MIME_HV_PORT 0x5Fu
 /* x64: `outl %eax` of a vulkan connection is MIME_HC_VK_KICK with no reply, which kvm takes without leaving the kernel. */
 #define MIME_VK_KICK_PORT 0x5A
 /* x64: `outl %eax` of a gpu channel is MIME_HC_GPU_KICK with no reply, taken in-kernel via ioeventfd. */
@@ -384,7 +386,8 @@ typedef struct MimeBootDrive {
     uint8_t rotational;
     uint8_t trim_supported;
     uint8_t temp_alarm;
-    uint8_t pad[3];
+    uint8_t bus_type;
+    uint8_t pad[2];
     uint32_t sector_size;
     uint32_t physical_sector_size;
     uint32_t temp_kelvin;
@@ -397,6 +400,24 @@ typedef struct MimeBootDrive {
     uint8_t has_part_uuid;
     uint8_t has_host_part_uuid;
     uint8_t pad2[2];
+    uint8_t smart_valid;
+    uint8_t smart_critical_warning;
+    uint8_t smart_avail_spare;
+    uint8_t smart_avail_spare_thresh;
+    uint8_t smart_percentage_used;
+    uint8_t smart_pad[3];
+    uint64_t smart_data_units_read;
+    uint64_t smart_data_units_written;
+    uint64_t smart_host_reads;
+    uint64_t smart_host_writes;
+    uint64_t smart_power_cycles;
+    uint64_t smart_power_on_hours;
+    uint64_t smart_unsafe_shutdowns;
+    uint64_t smart_media_errors;
+    uint64_t smart_err_log_entries;
+    uint16_t smart_temp_kelvin;
+    uint16_t smart_temp_sensors[8];
+    uint16_t smart_pad2[3];
 } MimeBootDrive;
 
 typedef struct MimeBootEfiVar {
@@ -404,6 +425,30 @@ typedef struct MimeBootEfiVar {
     uint32_t size;
     uint32_t attributes;
 } MimeBootEfiVar;
+
+#define MIME_BOOT_EDIDS 8
+#define MIME_FIRMWARE_EDIDS_MAGIC 0x53444945u
+
+typedef struct MimeBootEdid {
+  char connector[32];
+  uint32_t size;
+  uint8_t data[256];
+} MimeBootEdid;
+
+typedef struct MimeBootHid {
+  uint16_t bus;
+  uint16_t vendor_id;
+  uint16_t product_id;
+  uint8_t present;
+  uint8_t pad;
+  char name[64];
+} MimeBootHid;
+
+typedef struct MimeFirmwareEdids {
+  uint32_t magic;
+  uint32_t count;
+  MimeBootEdid entries[];
+} MimeFirmwareEdids;
 
 typedef struct MimeBootInfo {
     uint64_t magic;
@@ -471,7 +516,7 @@ typedef struct MimeBootInfo {
     char system_serial[24];     /* of this installation, drawn once. */
     uint8_t system_uuid[16];    /* of this installation, drawn once. */
     uint32_t pad1;
-    char host_volume_label[32]; /* name of the host root volume, the Z: label. */
+    char host_volume_label[32];
 
     uint32_t reserved_count;
     /*
@@ -511,13 +556,20 @@ typedef struct MimeBootInfo {
     MimeBootGpu gpus[MIME_BOOT_GPUS];
     /* the last boot of this machine stopped before the guest accepted it, as a driver that broke the kernel does. */
     uint32_t last_boot_failed;
-    uint32_t pad2;
+    uint32_t rom_hardware;
     /* the drivers a boot broke in while they started, "service:timestamp:size" lines the kernel leaves out. */
     char blocked_drivers[1024];
     /* identity of the host block device backing C:, zeroed when unavailable. */
     MimeBootDrive drive;
-    /* host UEFI Secure Boot databases in order: PK, KEK, db, dbx; size == 0 when unavailable. */
-    MimeBootEfiVar sb_vars[4];
+    /* identity of the host block device backing Z:, zeroed when unavailable. */
+    MimeBootDrive host_drive;
+    /* host UEFI variables for PK, KEK, db, dbx, defaults, boot, and MOR. */
+#define MIME_BOOT_EFI_VARS 13
+    MimeBootEfiVar sb_vars[MIME_BOOT_EFI_VARS];
+    /* host TPM 2.0 WBCL from /sys/kernel/security/tpm0. */
+    uint64_t tpm_wbcl_phys;
+    uint32_t tpm_wbcl_size;
+    uint32_t tpm_wbcl_pad;
     /* host UEFI firmware and Secure Boot runtime state from /sys/firmware/efi/efivars. */
     uint8_t host_uefi;
     uint8_t sb_enabled;
@@ -539,6 +591,24 @@ typedef struct MimeBootInfo {
     uint32_t host_battery_voltage_mv;
     uint32_t host_battery_rate_mw;
     char host_tpm_hid[16];
+    MimeBootEdid monitor_edids[MIME_BOOT_EDIDS];
+    uint32_t monitor_edid_count;
+    uint32_t monitor_edid_pad;
+    uint64_t tpm_crb_phys;
+    uint64_t pte_base;
+    MimeBootHid hid_kbd;
+    MimeBootHid hid_mou;
+    uint8_t vbs_enabled;
+    uint8_t hvci_enabled;
+    uint8_t host_apicv;
+    uint8_t kernel_signed;
+    uint8_t kernel_sig_level;
+    uint8_t kernel_sig_type;
+    uint8_t vbs_pad[2];
+    uint32_t kernel_sec_dir_off;
+    uint32_t kernel_sec_dir_size;
+    uint64_t kernel_cookie;
+    uint64_t boot_entropy[2];
 } MimeBootInfo;
 
 /* MIME_HC_TPM operations. */
@@ -603,21 +673,20 @@ enum {
 #define MIME_ROM_MAGIC 0x004D4F52454D494Dull /* "MIMEROM". */
 
 /* the entries of data/genuine-<arch>.manifest the rom and the host can know. */
-#define MIME_GENUINE_MAX 1024
+#define MIME_GENUINE_MAX 4096
 
 typedef struct MimeRomEntry {
     char path[128]; /* relative to C:, e.g. \Windows\System32\ntdll.dll, NUL padded: a file of the driver store has a long one. */
     uint64_t offset; /* from the rom header, page aligned. */
     uint64_t size; /* 0 for a file of the manifest. */
-    /*
-     * a file listed in data/genuine-<arch>.manifest has 1 + its index there and its size, and no bytes here: size is 0.
-     * it is always microsoft's copy, which the host holds, and the machine starts only when the host has every one:
-     * reads, sizes, data sections and images of the file are that copy, see MIME_HC_GENUINE_OPEN.
-     */
     uint64_t genuine_size;
-    uint32_t genuine;
-    uint32_t reserved;
+    uint32_t genuine; /* One plus the original manifest index, or zero. */
+    uint32_t hardware; /* Zero for shared files. */
 } MimeRomEntry;
+
+static inline int mime_rom_visible(const MimeRomEntry *entry, uint32_t hardware) {
+  return !entry->hardware || (entry->hardware & hardware);
+}
 
 typedef struct MimeRomHeader {
     uint64_t magic;
@@ -644,14 +713,49 @@ typedef struct MimeFirmwareTable {
     uint32_t length;
 } MimeFirmwareTable;
 
+#define MIME_FIRMWARE_SMARTS 8
+
+typedef struct MimeFirmwareSmartEntry {
+  char serial[32];
+  char model[48];
+  uint8_t valid;
+  uint8_t critical_warning;
+  uint8_t avail_spare;
+  uint8_t avail_spare_thresh;
+  uint8_t percentage_used;
+  uint8_t pad[3];
+  uint64_t data_units_read;
+  uint64_t data_units_written;
+  uint64_t host_reads;
+  uint64_t host_writes;
+  uint64_t power_cycles;
+  uint64_t power_on_hours;
+  uint64_t unsafe_shutdowns;
+  uint64_t media_errors;
+  uint64_t err_log_entries;
+  uint16_t temp_kelvin;
+  uint16_t temp_sensors[8];
+  uint16_t pad2[3];
+} MimeFirmwareSmartEntry;
+
+typedef struct MimeFirmwareSmarts {
+  uint32_t count;
+  uint32_t pad;
+  MimeFirmwareSmartEntry entries[];
+} MimeFirmwareSmarts;
+
 typedef struct MimeFirmware {
-    uint32_t magic;
-    uint32_t count; /* acpi tables */
-    uint32_t smbios_offset; /* RAW_SMBIOS_DATA: the header windows builds, then the dmi table. */
-    uint32_t smbios_length;
-    uint32_t edid_offset; /* the edid of a monitor of this machine, as the panel wrote it. */
-    uint32_t edid_length;
-    MimeFirmwareTable tables[];
+  uint32_t magic;
+  uint32_t count;
+  uint32_t smbios_offset;
+  uint32_t smbios_length;
+  uint32_t edid_offset;
+  uint32_t edid_length;
+  uint32_t wbcl_offset;
+  uint32_t wbcl_length;
+  uint32_t smart_offset;
+  uint32_t smart_length;
+  MimeFirmwareTable tables[];
 } MimeFirmware;
 
 /*
@@ -693,6 +797,7 @@ typedef struct MimeSharedPage {
     volatile uint64_t memory_swap_limit; /* host swap counted toward commit limit, updated as page files grow. */
     /* the processes a run started and their descendants, kept by the guest so the host knows whether a restart ends a program. */
     volatile uint32_t user_processes;
+    volatile uint32_t input_serial;
 } MimeSharedPage;
 
 /* one run of free guest pages in a MIME_HC_MEM_REPORT list. */
@@ -759,6 +864,7 @@ enum {
     MIME_HC_FS_WINDOW_LOST = 0xA0, /* (pa of MimeWindowLost) the next range of window pages whose file lost them, after MIME_IRQ_WINDOW */
     MIME_HC_TPM = 0xA1,            /* (MIME_TPM_OP_*, in_pa, in_len, out_pa, out_cap) host TPM 2.0 passthrough (/dev/tpmrm0 + WBCL) */
     MIME_HC_CODEC = 0xA2,          /* (MIME_CODEC_OP_*, ...) host H.264 / AAC codec decode for Media Foundation MFTs */
+    MIME_HC_EXEC_TRAP = 0xA3,      /* MimeExecTrapConfig pa, size: host EPT execute-only trap registration */
 
     MIME_HC_WIN_CREATE = 0x20,  /* (window_id) */
     MIME_HC_WIN_DESTROY = 0x21, /* (window_id) */
@@ -808,10 +914,7 @@ enum {
     MIME_HC_PAD_RUMBLE = 0x45,  /* (pad, low frequency motor, high frequency motor) from 0 to 65535 */
     MIME_HC_GAMMA = 0x46,       /* (pa of three channels of 256 values, red first, or 0 for the identity) */
     MIME_HC_NET_CONFIG = 0x47,  /* (MimeNetConfig pa, size) -> bytes written, as many entries as fit */
-    /*
-     * index and probe: a stream to the host's discord-ipc-<index> socket, where Discord serves its pipe. a probe only
-     * tells whether the socket is there and returns no socket.
-     */
+    /* A probe checks the indexed host socket without opening a stream. */
     MIME_HC_NET_IPC = 0x57,
     /*
      * an icmp echo on a socket of its own, MimeNetEcho at pa and the payload: the socket to watch for reading, then
@@ -872,6 +975,27 @@ typedef struct MimeDragIcon {
 #define MIME_DRAG_ICON_MAX 512 /* pixels each way. */
 
 /* MIME_HC_IME_CONTROL probes host protocol support with 1 or 0, or ends composition. */
+
+#define MIME_EXEC_TRAP_MAX_PAGES 32u
+#define MIME_EXEC_TRAP_MAX_ENTRIES 320u
+
+typedef struct MimeExecTrapEntry {
+  uint64_t guest_va;
+  uint64_t target_va;
+} MimeExecTrapEntry;
+
+typedef struct MimeExecTrapConfig {
+  uint32_t page_count;
+  uint32_t entry_count;
+  uint64_t lstar_va;
+  uint64_t lstar_target;
+  uint64_t lstar_page_gpa;
+  uint64_t cstar_va;
+  uint64_t cstar_target;
+  uint64_t cstar_page_gpa;
+  uint64_t pages_gpa[MIME_EXEC_TRAP_MAX_PAGES];
+  MimeExecTrapEntry entries[MIME_EXEC_TRAP_MAX_ENTRIES];
+} MimeExecTrapConfig;
 enum {
     MIME_IME_QUERY = 1,
     MIME_IME_CANCEL = 2,
@@ -1031,7 +1155,8 @@ typedef struct MimeNetLink {
     uint64_t speed; /* bits per second, 0 when unknown. */
     uint8_t mac_length;
     uint8_t mac[8];
-    uint8_t pad[7];
+    uint8_t duplex; /* 0 unknown, 1 half, 2 full. */
+    uint8_t pad[6];
     /* what the link received and sent since the host started it. packets count every kind, multicast included. */
     uint64_t rx_bytes;
     uint64_t rx_packets;
@@ -1235,7 +1360,7 @@ typedef struct MimeCtrlConsole {
  */
 enum {
     MIME_FS_VOLUME_SYSTEM = 0, /* C:, the drive_c directory. */
-    MIME_FS_VOLUME_HOST = 1,   /* Z:, the host root. */
+    MIME_FS_VOLUME_HOST = 1,
     MIME_FS_VOLUME_GENUINE = 2, /* the copies of MIME_HC_GENUINE_OPEN, which no drive of the guest shows. */
     MIME_FS_VOLUME_DRIVE = 0x40, /* plus the letter's index from A: a drive the host mounted, D: to Y:. */
 };
@@ -1251,11 +1376,12 @@ enum {
 };
 
 typedef struct MimeFsDrive {
-    uint32_t volume; /* MIME_FS_VOLUME_DRIVE + letter - 'A'. */
+    uint32_t volume;
     uint32_t serial;
-    uint32_t flags;  /* MIME_FS_DRIVE_*. */
-    uint32_t reserved;
-    char label[32];  /* UTF-8. */
+    uint32_t flags;
+    uint32_t has_drive;
+    char label[32];
+    MimeBootDrive drive;
 } MimeFsDrive;
 
 enum {

@@ -5,11 +5,17 @@
 #include "../vmm/vmm.h"
 
 #include "../rom.h"
+#include "../vmm/kernel_image.h"
 
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
+#include <unistd.h>
 
 #define LAYOUT_KERNEL 0x200000ull
+#define KERNEL_KASLR_MIN 0x400000ull
+#define KERNEL_KASLR_WINDOW 0x800000000ull
 
 #define PTE_P (1ull << 0)
 #define PTE_RW (1ull << 1)
@@ -19,21 +25,6 @@
 #define PTE_A (1ull << 5)
 #define PTE_D (1ull << 6)
 #define PTE_ADDR_MASK 0x000FFFFFFFFFF000ull
-
-#define IMAGE_SCN_CNT_UNINITIALIZED_DATA 0x00000080u
-#define IMAGE_SCN_MEM_DISCARDABLE 0x02000000u
-#define IMAGE_SCN_MEM_EXECUTE 0x20000000u
-#define IMAGE_SCN_MEM_WRITE 0x80000000u
-
-/*
- * the kernel of windows has sections that only pad the next one to a large page, Pad1 to Pad4, with nothing in the
- * file and marked to be discarded: MiFreeKernelPadSections of ntoskrnl 26300 frees them while the system starts, so
- * their addresses are not mapped on a running machine. they are never mapped here.
- */
-static bool is_padding(uint32_t chars)
-{
-    return (chars & IMAGE_SCN_CNT_UNINITIALIZED_DATA) && (chars & IMAGE_SCN_MEM_DISCARDABLE);
-}
 
 typedef struct TableAlloc {
     MimeVm *vm;
@@ -102,43 +93,95 @@ static void map_rom(TableAlloc *ta, uint64_t root, uint64_t pa, uint64_t size)
         map_page(ta, root, MIME_KVA_PHYSMAP + pa + off, pa + off, PTE_G | PTE_NX);
 }
 
-static inline uint16_t rd16(const uint8_t *p)
+static uint64_t host_random_u64(void)
 {
-    return (uint16_t)(p[0] | p[1] << 8);
+  uint64_t v = 0;
+  if (getrandom(&v, sizeof(v), 0) == (ssize_t)sizeof(v))
+    return v;
+  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    ssize_t r = read(fd, &v, sizeof(v));
+    close(fd);
+    if (r == (ssize_t)sizeof(v))
+      return v;
+  }
+  return 0x5A3C9E17B4D20819ull ^ (uintptr_t)&v;
 }
 
-static inline uint32_t rd32(const uint8_t *p)
+static int pick_self_map_slot(void)
 {
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+  /* Windows keeps the self map at fixed slot 493, and its MmPteBase constant is compiled in. */
+  return 493;
 }
 
-static inline uint64_t rd64(const uint8_t *p)
+static uint64_t pick_kernel_virt(uint64_t span, uint32_t reloc_size)
 {
-    return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32;
+  if (!reloc_size)
+    return MIME_KVA_KERNEL + LAYOUT_KERNEL;
+  uint64_t aligned = MIME_ALIGN_UP(span, 1ull << 21);
+  if (aligned + KERNEL_KASLR_MIN >= KERNEL_KASLR_WINDOW)
+    return MIME_KVA_KERNEL + LAYOUT_KERNEL;
+  uint64_t slots = (KERNEL_KASLR_WINDOW - KERNEL_KASLR_MIN - aligned) >> 21;
+  if (!slots)
+    return MIME_KVA_KERNEL + LAYOUT_KERNEL;
+  uint64_t slot = host_random_u64() % slots;
+  return MIME_KVA_KERNEL + KERNEL_KASLR_MIN + (slot << 21);
 }
 
-static bool apply_relocations(uint8_t *image, uint32_t image_size, uint32_t reloc_rva, uint32_t reloc_size, int64_t delta)
+static bool verify_genuine_kernel_signature(const MimeRomEntry *entry,
+                                            uint8_t *image, uint32_t pe,
+                                            uint16_t opt_size,
+                                            MimeBootInfo *boot)
 {
-    uint32_t off = 0;
-    while (off + 8 <= reloc_size) {
-        uint32_t page = rd32(image + reloc_rva + off);
-        uint32_t block = rd32(image + reloc_rva + off + 4);
-        if (block < 8 || off + block > reloc_size)
-            return false;
-        for (uint32_t i = 8; i + 2 <= block; i += 2) {
-            uint16_t entry = rd16(image + reloc_rva + off + i);
-            uint32_t type = entry >> 12;
-            uint32_t rva = page + (entry & 0xFFF);
-            if (type == 0)
-                continue;
-            if (type != 10 || rva + 8 > image_size)
-                return false; /* only IMAGE_REL_BASED_DIR64 on x64. */
-            uint64_t v = rd64(image + rva) + (uint64_t)delta;
-            memcpy(image + rva, &v, 8);
-        }
-        off += block;
-    }
+  boot->kernel_signed = 0;
+  boot->kernel_sig_level = 0;
+  boot->kernel_sig_type = 0;
+  boot->kernel_sec_dir_off = 0;
+  boot->kernel_sec_dir_size = 0;
+  if (!entry->genuine)
     return true;
+  int fd = mime_genuine_dup(entry->genuine - 1, nullptr, 0);
+  if (fd < 0)
+    return false;
+  uint8_t hdr[1024];
+  ssize_t got = pread(fd, hdr, sizeof(hdr), 0);
+  bool ok = false;
+  if (got >= 0x200 && rd16(hdr) == 0x5A4D) {
+    uint32_t gpe = rd32(hdr + 0x3C);
+    if (gpe + 24 + 112 + 5 * 8 <= (size_t)got &&
+        rd32(hdr + gpe) == 0x00004550 &&
+        rd16(hdr + gpe + 4) == 0x8664 &&
+        rd16(hdr + gpe + 24) == 0x20B) {
+      uint32_t sec_off = rd32(hdr + gpe + 24 + 112 + 4 * 8);
+      uint32_t sec_sz = rd32(hdr + gpe + 24 + 112 + 4 * 8 + 4);
+      off_t fsize = lseek(fd, 0, SEEK_END);
+      if (sec_off && sec_sz >= 16 && fsize > 0 &&
+          (uint64_t)sec_off + sec_sz <= (uint64_t)fsize) {
+        uint8_t wincert[12];
+        if (pread(fd, wincert, sizeof(wincert), (off_t)sec_off) ==
+            (ssize_t)sizeof(wincert)) {
+          uint32_t cert_len = rd32(wincert);
+          uint16_t cert_type = rd16(wincert + 6);
+          if (cert_len >= 12 && cert_len <= sec_sz && cert_type == 2 &&
+              wincert[8] == 0x30) {
+            if (opt_size >= 112 + 5 * 8) {
+              memcpy(image + pe + 24 + 112 + 4 * 8, &sec_off, sizeof(sec_off));
+              memcpy(image + pe + 24 + 112 + 4 * 8 + 4, &sec_sz,
+                     sizeof(sec_sz));
+            }
+            boot->kernel_signed = 1;
+            boot->kernel_sig_level = 12;
+            boot->kernel_sig_type = 1;
+            boot->kernel_sec_dir_off = sec_off;
+            boot->kernel_sec_dir_size = sec_sz;
+            ok = true;
+          }
+        }
+      }
+    }
+  }
+  close(fd);
+  return ok;
 }
 
 bool mime_vm_load_kernel(MimeVm *vm)
@@ -175,11 +218,11 @@ bool mime_vm_load_kernel(MimeVm *vm)
     if ((size_t)(sections - file) + (size_t)nsections * 40 > file_size)
         goto out;
 
-    MimeBootInfo *boot = vm->boot;
-    uint64_t kernel_phys = MIME_RAM_BASE + LAYOUT_KERNEL;
-    uint64_t kernel_virt = MIME_KVA_KERNEL + LAYOUT_KERNEL;
-    uint64_t span = MIME_ALIGN_UP((uint64_t)image_size, MIME_PAGE_SIZE);
-    uint8_t *image = mime_vm_phys(vm, kernel_phys, span);
+  MimeBootInfo *boot = vm->boot;
+  uint64_t span = MIME_ALIGN_UP((uint64_t)image_size, MIME_PAGE_SIZE);
+  uint64_t kernel_phys = MIME_RAM_BASE + LAYOUT_KERNEL;
+  uint64_t kernel_virt = pick_kernel_virt(span, reloc_size);
+  uint8_t *image = mime_vm_phys(vm, kernel_phys, span);
     if (!image)
         goto out;
     memset(image, 0, MIME_ALIGN_UP((uint64_t)headers_size, MIME_PAGE_SIZE));
@@ -207,26 +250,37 @@ bool mime_vm_load_kernel(MimeVm *vm)
         memcpy(image + rva, file + raw_ptr, copy);
     }
 
-    int64_t delta = (int64_t)(kernel_virt - image_base);
-    if (delta && reloc_size && !apply_relocations(image, (uint32_t)span, reloc_rva, reloc_size, delta)) {
-        mime_error("bad relocations in kernel image");
-        goto out;
+  int64_t delta = (int64_t)(kernel_virt - image_base);
+  if (delta) {
+    if (!reloc_size ||
+        !apply_relocations(image, (uint32_t)span, reloc_rva, reloc_size,
+                           delta)) {
+      mime_error("bad relocations in kernel image");
+      goto out;
     }
+    memcpy(image + pe + 24 + 24, &kernel_virt, sizeof(kernel_virt));
+  }
+  boot->boot_entropy[0] = host_random_u64();
+  boot->boot_entropy[1] = host_random_u64();
+  init_kernel_security_cookie(image, span, kernel_virt, opt, opt_size,
+                              &boot->kernel_cookie);
+  if (!verify_genuine_kernel_signature(entry, image, pe, opt_size, boot)) {
+    mime_error("genuine kernel image failed boot signature check");
+    goto out;
+  }
 
-    /*
-     * page tables follow the kernel: pre-populate only the kernel PML4 slots Mime actually maps (physmap, self-map,
-     * KUSER_SHARED_DATA, kernel, system VA), leaving unused kernel PML4 slots unmapped as on Windows.
-     */
-    uint64_t tables = MIME_ALIGN_UP(kernel_phys + span, 1ull << 21);
-    uint64_t table_pages = 1 + 16 + (vm->ram_size >> 30) + 2 + (boot->rom_size >> 21) + 2 + (span >> 21) + 10;
-    TableAlloc ta = {vm, tables, tables + table_pages * MIME_PAGE_SIZE};
-    uint64_t root = alloc_table(&ta);
-    uint64_t *root_table = table_ptr(&ta, root);
-    static const int kernel_slots[] = {256, 495, 496, 498, 499, 501};
-    for (size_t i = 0; i < sizeof(kernel_slots) / sizeof(kernel_slots[0]); i++)
-        root_table[kernel_slots[i]] = alloc_table(&ta) | PTE_P | PTE_RW | PTE_A;
-    /* slot 493 (0x1ED) is the recursive self-map PML4 entry (PTE_BASE = 0xFFFFF68000000000), as on Windows. */
-    root_table[493] = root | PTE_P | PTE_RW | PTE_A | PTE_D | PTE_NX;
+  uint64_t tables = MIME_ALIGN_UP(kernel_phys + span, 1ull << 21);
+  uint64_t table_pages = 1 + 16 + (vm->ram_size >> 30) + 2 +
+                         (boot->rom_size >> 21) + 2 + (span >> 21) + 16;
+  TableAlloc ta = {vm, tables, tables + table_pages * MIME_PAGE_SIZE};
+  uint64_t root = alloc_table(&ta);
+  uint64_t *root_table = table_ptr(&ta, root);
+  static const int kernel_slots[] = {256, 444, 495, 496, 498, 499, 501};
+  for (size_t i = 0; i < sizeof(kernel_slots) / sizeof(kernel_slots[0]); i++)
+    root_table[kernel_slots[i]] = alloc_table(&ta) | PTE_P | PTE_RW | PTE_A;
+  int self_slot = pick_self_map_slot();
+  uint64_t pte_base = 0xFFFF000000000000ull | ((uint64_t)self_slot << 39);
+  root_table[self_slot] = root | PTE_P | PTE_RW | PTE_A | PTE_D | PTE_NX;
     map_physmap(&ta, root, boot->ram_base, boot->ram_size);
     map_rom(&ta, root, boot->rom_phys, MIME_ALIGN_UP(boot->rom_size, MIME_PAGE_SIZE));
     map_windows(&ta, root);
@@ -239,24 +293,27 @@ bool mime_vm_load_kernel(MimeVm *vm)
         const uint8_t *s = sections + i * 40;
         uint32_t vsize = rd32(s + 8);
         uint32_t rva = rd32(s + 12);
+        uint32_t raw_size = rd32(s + 16);
         uint32_t chars = rd32(s + 36);
         if (is_padding(chars))
             continue;
-        uint64_t attrs = PTE_G | PTE_D;
+        uint32_t map_size = vsize ? vsize : raw_size;
+        uint64_t attrs = PTE_G;
         if (!(chars & IMAGE_SCN_MEM_EXECUTE))
             attrs |= PTE_NX;
         if (chars & IMAGE_SCN_MEM_WRITE)
-            attrs |= PTE_RW;
-        uint64_t end = MIME_ALIGN_UP((uint64_t)rva + vsize, MIME_PAGE_SIZE);
+            attrs |= PTE_RW | PTE_D;
+        uint64_t end = MIME_ALIGN_UP((uint64_t)rva + map_size, MIME_PAGE_SIZE);
         for (uint64_t off = MIME_ALIGN_DOWN((uint64_t)rva, MIME_PAGE_SIZE); off < end; off += MIME_PAGE_SIZE)
             map_page(&ta, root, kernel_virt + off, kernel_phys + off, attrs);
     }
 
-    boot->kernel_phys = kernel_phys;
-    boot->kernel_virt = kernel_virt;
-    boot->kernel_size = span;
-    boot->ttbr1_phys = root;
-    boot->first_free_phys = MIME_ALIGN_UP(ta.next, 1ull << 21);
+  boot->kernel_phys = kernel_phys;
+  boot->kernel_virt = kernel_virt;
+  boot->kernel_size = span;
+  boot->ttbr1_phys = root;
+  boot->pte_base = pte_base;
+  boot->first_free_phys = MIME_ALIGN_UP(ta.next, 1ull << 21);
     boot->reserved_count = 0;
     vm->kernel_entry = kernel_virt + entry_rva;
     ok = true;
