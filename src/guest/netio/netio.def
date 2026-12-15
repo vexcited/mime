@@ -1,7 +1,18 @@
 LIBRARY netio.sys
 EXPORTS
+    ConvertInterfaceAliasToLuid
+    ConvertInterfaceGuidToLuid
+    ConvertInterfaceIndexToLuid
+    ConvertInterfaceLuidToAlias
+    ConvertInterfaceLuidToGuid
+    ConvertInterfaceLuidToIndex
     DllInitialize PRIVATE
     DllUnload PRIVATE
+    FreeMibTable
+    GetIfEntry2
+    GetIfEntry2Ex
+    GetIfTable2
+    GetIfTable2Ex
     WskCaptureProviderNPI
     WskDeregister
     WskRegister

@@ -581,13 +581,32 @@ int WSAAPI WSAConnect(SOCKET s, const struct sockaddr *name, int namelen, LPWSAB
     return connect(s, name, namelen);
 }
 
-/* an accepted socket takes over the listener's selection, like windows. */
+/* an accepted socket takes over the listener's properties, like windows. */
 static void inherit(WS_SOCKET *listener, SOCKET s)
 {
-    if (listener->select_event)
-        WSAEventSelect(s, listener->select_event, listener->select_events);
-    else if (listener->hwnd)
-        WSAAsyncSelect(s, listener->hwnd, listener->msg, listener->select_events);
+  int error;
+  WS_SOCKET *accepted = acquire(s, &error);
+  if (accepted) {
+    accepted->linger = listener->linger;
+    accepted->rcvtimeo = listener->rcvtimeo;
+    accepted->sndtimeo = listener->sndtimeo;
+    accepted->sndbuf = listener->sndbuf;
+    accepted->rcvbuf = listener->rcvbuf;
+    accepted->reuseaddr = listener->reuseaddr;
+
+    ULONG nb = 0;
+    if (!host_option(listener, MIME_AFD_OPTION_NONBLOCKING, FALSE, 0, &nb)
+        && nb) {
+      host_option(accepted, MIME_AFD_OPTION_NONBLOCKING, TRUE, 1, nullptr);
+    }
+
+    release(accepted);
+  }
+
+  if (listener->select_event)
+    WSAEventSelect(s, listener->select_event, listener->select_events);
+  else if (listener->hwnd)
+    WSAAsyncSelect(s, listener->hwnd, listener->msg, listener->select_events);
 }
 
 SOCKET WSAAPI accept(SOCKET s, struct sockaddr *addr, int *addrlen)
@@ -1129,7 +1148,7 @@ static const GUID guid_disconnect_ex = {0x7FDA2E11, 0x8630, 0x436F, {0xA0, 0x31,
 /*
  * datagram WSARecvMsg and WSASendMsg carry addresses. a receive gets the control data of the socket's receive options,
  * written by the driver when it completes; a send ignores its control data, the type of service among it. measured
- * on windows 11 26100: a control length without a buffer is WSAEFAULT, and the datagram stays.
+ * on windows 11: a control length without a buffer is WSAEFAULT, and the datagram stays.
  */
 static int WSAAPI wsa_recv_msg(SOCKET s, LPWSAMSG msg, LPDWORD received, LPWSAOVERLAPPED overlapped,
                                LPWSAOVERLAPPED_COMPLETION_ROUTINE routine)
@@ -1166,7 +1185,7 @@ static int WSAAPI wsa_send_msg(SOCKET s, LPWSAMSG msg, DWORD flags, LPDWORD sent
         return WsFail(error);
     BOOL stream = sock->type == SOCK_STREAM;
     release(sock);
-    /* measured on windows 26100: a stream socket in any state answers WSAEINVAL, and so does a datagram socket that is
+    /* measured on windows: a stream socket in any state answers WSAEINVAL, and so does a datagram socket that is
        not connected when the message names no destination. */
     if (stream)
         return WsFail(WSAEINVAL);
@@ -1787,7 +1806,7 @@ int WSAAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in, DWORD in_size, LPVOID out, 
         break;
     case SIO_UDP_CONNRESET:
     case SIO_UDP_NETRESET:
-        /* read from WSPIoctl of mswsock 26300: one byte of input is enough, and only the first is read. */
+        /* one byte of input is enough, and only the first is read. */
         if (!in || !in_size)
             error = WSAEFAULT;
         else if (sock->type != SOCK_DGRAM)
@@ -1845,7 +1864,7 @@ int WSAAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in, DWORD in_size, LPVOID out, 
         break;
     case SIO_IDEAL_SEND_BACKLOG_QUERY: {
         /*
-         * measured on windows 26100: a datagram socket has no ideal send backlog, WSAEOPNOTSUPP, a stream that is
+         * measured on windows: a datagram socket has no ideal send backlog, WSAEOPNOTSUPP, a stream that is
          * not connected answers WSAENOTCONN, and a new connection 65536. windows moves the value with the
          * connection afterwards, here it stays.
          */
@@ -2183,8 +2202,7 @@ static ULONG host_option_id(const WS_SOCKET *sock, int level, int name, int *err
     if ((level == IPPROTO_IP || level == IPPROTO_IPV6) && name == IP_TTL)
         return MIME_AFD_OPT_TTL;
     /*
-     * the receive options of a datagram socket, which WSARecvMsg answers with control data. measured on windows 11
-     * 26100: a stream socket refuses them, and an IPv4 socket takes the IPv6 ones for the IPv4 ones.
+     * the receive options of a datagram socket, which WSARecvMsg answers with control data. a stream socket refuses them, and an IPv4 socket takes the IPv6 ones for the IPv4 ones.
      */
     if (level == IPPROTO_IP || level == IPPROTO_IPV6) {
         BOOL v6 = level == IPPROTO_IPV6 && sock->family == AF_INET6;
@@ -2242,11 +2260,29 @@ int WSAAPI setsockopt(SOCKET s, int level, int name, const char *value, int leng
         memcpy(&sock->linger, value, sizeof(LINGER));
         return succeed(sock);
     }
-    /* the context updates of AcceptEx and ConnectEx take no value. */
     if (level == SOL_SOCKET && name == SO_UPDATE_CONNECT_CONTEXT)
         return succeed(sock);
-    if (level == SOL_SOCKET && name == SO_UPDATE_ACCEPT_CONTEXT)
-        return value && length >= (int)sizeof(SOCKET) ? succeed(sock) : fail(sock, WSAEFAULT);
+    if (level == SOL_SOCKET && name == SO_UPDATE_ACCEPT_CONTEXT) {
+      if (!value || length < (int)sizeof(SOCKET))
+        return fail(sock, WSAEFAULT);
+
+      SOCKET listener_handle;
+      memcpy(&listener_handle, value, sizeof(SOCKET));
+      WS_SOCKET *listener = acquire(listener_handle, &error);
+      if (!listener)
+        return fail(sock, error);
+
+      MIME_AFD_STATE state;
+      if (sock->type != SOCK_STREAM || !afd_state(s, &state) ||
+          state.State != MIME_AFD_STATE_CONNECTED) {
+        release(listener);
+        return fail(sock, WSAENOTCONN);
+      }
+
+      inherit(listener, s);
+      release(listener);
+      return succeed(sock);
+    }
     if ((error = read_int(value, length, &v)))
         return fail(sock, error);
     ULONG option = host_option_id(sock, level, name, &error);
