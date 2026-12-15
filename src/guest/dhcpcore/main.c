@@ -6,6 +6,7 @@
 static SERVICE_STATUS_HANDLE g_handle;
 static SERVICE_STATUS g_status;
 static BOOL g_rpc_registered;
+static BOOL g_rpc4_registered;
 static HANDLE g_stop_event;
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
@@ -20,7 +21,7 @@ static void update_status(void)
 }
 
 /*
- * the dhcpv6 half of the service, which dhcpcore6.dll is on windows 11 26300: its interface on the endpoint dhcpcsvc6
+ * the dhcpv6 half of the service, which dhcpcore6.dll is on windows 11: its interface on the endpoint dhcpcsvc6
  * of ncalrpc. dhcpcsvc6.dll authenticates with the security package of the machine, or with package 20 when a
  * feature of the build says so, and asks for privacy.
  */
@@ -30,7 +31,13 @@ static RPC_STATUS start_rpc(void)
     if (status)
         return status;
     g_rpc_registered = TRUE;
+    status = RpcServerRegisterIfEx(Dhcpv4_s_ifspec, nullptr, nullptr, RPC_IF_AUTOLISTEN, 1234, nullptr);
+    if (status)
+        return status;
+    g_rpc4_registered = TRUE;
     status = RpcServerUseProtseqEpW((RPC_WSTR)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT, (RPC_WSTR)L"dhcpcsvc6", nullptr);
+    if (!status)
+        status = RpcServerUseProtseqEpW((RPC_WSTR)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT, (RPC_WSTR)L"dhcpcsvc", nullptr);
     RPC_WSTR principal = nullptr;
     if (!status)
         status = RpcServerInqDefaultPrincNameW(RPC_C_AUTHN_WINNT, &principal);
@@ -45,6 +52,9 @@ static RPC_STATUS start_rpc(void)
 
 static void stopped(DWORD error)
 {
+    if (g_rpc4_registered)
+        RpcServerUnregisterIf(Dhcpv4_s_ifspec, nullptr, 1);
+    g_rpc4_registered = FALSE;
     if (g_rpc_registered)
         RpcServerUnregisterIf(Dhcpv6_s_ifspec, nullptr, 1);
     g_rpc_registered = FALSE;

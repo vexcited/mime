@@ -1,5 +1,5 @@
 ; the network list service: Mime's own netprofmsvc.dll in svchost -k netprofm. Its class is served by the service
-; and its interfaces are marshaled by the genuine npmproxy.dll, as on windows 11 26100. The public NetworkListManager
+; and its interfaces are marshaled by the genuine npmproxy.dll. The public NetworkListManager
 ; is the genuine netprofm.dll in process, a client of the service, with its type library marshaling its interfaces.
 [HKLM\SYSTEM\CurrentControlSet\Services\netprofm]
 "DependOnService"=multi:"NSI","RpcSs","TcpIp"
@@ -39,6 +39,10 @@
 @="Network List Manager"
 "AppID"="{C96887DA-A652-4426-905E-4A37546F847C}"
 
+[HKCR\Wow6432Node\CLSID\{A47979D2-C419-11D9-A5B4-001185AD2B89}]
+@="Network List Manager"
+"AppID"="{C96887DA-A652-4426-905E-4A37546F847C}"
+
 [HKCR\AppID\{C96887DA-A652-4426-905E-4A37546F847C}]
 @="netprofm"
 "LaunchPermission"=hex:01,00,14,80,64,00,00,00,74,00,00,00,14,00,00,00,30,00,00,00,02,00,1c,00,01,00,00,00,11,00,14,00,04,00,00,00,01,01,00,00,00,00,00,10,00,10,00,00,02,00,34,00,02,00,00,00,00,00,14,00,0b,00,00,00,01,01,00,00,00,00,00,01,00,00,00,00,00,00,18,00,0b,00,00,00,01,02,00,00,00,00,00,0f,02,00,00,00,01,00,00,00,01,02,00,00,00,00,00,05,20,00,00,00,20,02,00,00,01,02,00,00,00,00,00,05,20,00,00,00,20,02,00,00
@@ -49,6 +53,13 @@
 @="PSFactoryBuffer"
 
 [HKCR\CLSID\{1299CF18-C4F5-4B6A-BB0F-2299F0398E27}\InProcServer32]
+@=expand:"%SystemRoot%\\System32\\npmproxy.dll"
+"ThreadingModel"="Both"
+
+[HKCR\Wow6432Node\CLSID\{1299CF18-C4F5-4B6A-BB0F-2299F0398E27}]
+@="PSFactoryBuffer"
+
+[HKCR\Wow6432Node\CLSID\{1299CF18-C4F5-4B6A-BB0F-2299F0398E27}\InProcServer32]
 @=expand:"%SystemRoot%\\System32\\npmproxy.dll"
 "ThreadingModel"="Both"
 
