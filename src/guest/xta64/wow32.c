@@ -110,7 +110,7 @@ BOOLEAN MxFillPeb32(PVOID memory)
     peb->SessionId = native->SessionId;
     *(USHORT *)((PUCHAR)peb + MIME_PEB32_ACTIVE_CODE_PAGE) = native->ActiveCodePage;
     *(USHORT *)((PUCHAR)peb + MIME_PEB32_OEM_CODE_PAGE) = native->OemCodePage;
-    /* measured on windows 11 26300: the word that makes the system dll ask for the case tables is the native one. */
+    /* the word that makes the system dll ask for the case tables is the native one. */
     *(USHORT *)((PUCHAR)peb + MIME_PEB32_USE_CASE_MAPPING) = native->UseCaseMapping;
     /* the memory csrss shares is one view for both pebs, with pointers of 8 bytes in it. */
     peb->ReadOnlySharedMemoryBase = (ULONG)(ULONG_PTR)native->ReadOnlySharedMemoryBase;
@@ -775,7 +775,7 @@ static NTSTATUS too_high32(HANDLE process, PVOID base)
 }
 
 /*
- * the services the 32-bit system dll of windows 11 26300 has past the native table, which the 64-bit layer answers
+ * the services the 32-bit system dll of windows 11 has past the native table, which the 64-bit layer answers
  * itself. the ones of the client of csrss, the debugger call and the call of a 64-bit function are not served.
  */
 #define WOW64_SVC_FIRST 0x1E9
@@ -1398,6 +1398,10 @@ NTSTATUS Mx32SystemCall(ULONG number, const ULONG *a)
         oa = attributes32(a[2], &name);
         status = NtCreateWaitCompletionPacket(&handle, a[1], a[2] ? &oa : nullptr);
         return handle_out(status, a[0], handle);
+    case MIME_SVC_NtAllocateReserveObject:
+        oa = attributes32(a[1], &name);
+        status = NtAllocateReserveObject(&handle, a[1] ? &oa : nullptr, a[2]);
+        return handle_out(status, a[0], handle);
     case MIME_SVC_NtAssociateWaitCompletionPacket:
         return NtAssociateWaitCompletionPacket(handle32(a[0]), handle32(a[1]), handle32(a[2]), pointer32(a[3]),
                                                pointer32(a[4]), a[5], a[6], pointer32(a[7]));
@@ -1760,7 +1764,7 @@ NTSTATUS Mx32SystemCall(ULONG number, const ULONG *a)
         return NtQueryLicenseValue(a[0] ? &name : nullptr, pointer32(a[1]), pointer32(a[2]), a[3], pointer32(a[4]));
 
     /*
-     * the nls services, measured from a 32-bit program on windows 11 26300: the views are the same files, with a
+     * the nls services, measured from a 32-bit program on windows 11: the views are the same files, with a
      * pointer and a size of 32 bits, and a pointer that cannot take the answer is an access violation.
      */
     case MIME_SVC_NtGetNlsSectionPtr: {

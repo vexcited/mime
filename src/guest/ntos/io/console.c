@@ -204,7 +204,7 @@ static ULONG attached_count(MIME_CONSOLE *c)
 {
     ULONG total = 0;
     ULONG64 s = KiAcquireDispatcherLock();
-    for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead; e = e->Flink) {
+    for (PLIST_ENTRY e = PsActiveProcessList()->Flink; e != PsActiveProcessList(); e = e->Flink) {
         PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
         if (p->Console == c && !p->Exited)
             total++;
@@ -853,7 +853,7 @@ ULONG ConDispatchEvent(MIME_CONSOLE *c, ULONG event, ULONG group)
     ULONG n = 0;
     ExAcquireFastMutex(&g_con_lock);
     ULONG64 s = KiAcquireDispatcherLock();
-    for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead && n < MAX_TARGETS; e = e->Flink) {
+    for (PLIST_ENTRY e = PsActiveProcessList()->Flink; e != PsActiveProcessList() && n < MAX_TARGETS; e = e->Flink) {
         PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
         if (p->Console != c || p->Terminating || p->Exited || (group && p->ConsoleGroup != group))
             continue;
@@ -885,7 +885,7 @@ static void NTAPI close_watchdog(PVOID context)
     ULONG n = 0;
     ExAcquireFastMutex(&g_con_lock);
     ULONG64 s = KiAcquireDispatcherLock();
-    for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead && n < MAX_TARGETS; e = e->Flink) {
+    for (PLIST_ENTRY e = PsActiveProcessList()->Flink; e != PsActiveProcessList() && n < MAX_TARGETS; e = e->Flink) {
         PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
         if (p->Console == c && !p->Terminating && !p->Exited) {
             ObReferenceObject(p);
@@ -1062,7 +1062,7 @@ ULONG ConListProcesses(MIME_CONSOLE *c, PULONG out, ULONG max)
     ExAcquireFastMutex(&g_con_lock);
     ULONG64 s = KiAcquireDispatcherLock();
     /* newest first, as windows lists them. */
-    for (PLIST_ENTRY e = PsActiveProcessHead.Blink; e != &PsActiveProcessHead; e = e->Blink) {
+    for (PLIST_ENTRY e = PsActiveProcessList()->Blink; e != PsActiveProcessList(); e = e->Blink) {
         PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
         if (p->Console != c || p->Exited)
             continue;

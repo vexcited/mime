@@ -19,7 +19,6 @@
 #define STATUS_PIPE_CLOSING ((NTSTATUS)0xC00000B1L)
 #define STATUS_PIPE_CONNECTED ((NTSTATUS)0xC00000B2L)
 #define STATUS_PIPE_LISTENING ((NTSTATUS)0xC00000B3L)
-#define STATUS_INVALID_READ_MODE ((NTSTATUS)0xC00000B4L)
 #define STATUS_PIPE_EMPTY ((NTSTATUS)0xC00000D9L)
 #define STATUS_PIPE_BROKEN ((NTSTATUS)0xC000014BL)
 #define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5L)
@@ -148,7 +147,7 @@ static PDEVICE_OBJECT g_device;
 static FAST_MUTEX g_lock; /* almost always uncontended, since the kernel lock is held. */
 static KMUTEX g_create_lock;
 static LIST_ENTRY g_pipes;
-static LIST_ENTRY g_host_pipes; /* the pipes to discord on the host, one instance each, not found by name. */
+static LIST_ENTRY g_host_pipes;
 /* host arguments live in the kernel image, which is physically contiguous. */
 static UCHAR g_host_buffer[16384] __attribute__((aligned(64)));
 static MimeNetPoll g_host_poll __attribute__((aligned(16)));
@@ -651,16 +650,10 @@ static NTSTATUS create_server(PFILE_OBJECT file, const NP_CREATE *c, SD_BLOB *cr
     return STATUS_SUCCESS;
 }
 
-/* ------------------------------------------------------------ discord on the host */
-
 #define WSAEWOULDBLOCK 10035
 
-/*
- * a client of \\.\pipe\discord-ipc-N that no program of the machine serves reaches the host's discord-ipc-N socket,
- * so games talk to the Discord the user runs. the host stands for the server end: what the client writes is sent
- * to it and what it answers is queued for the client.
- */
-static BOOLEAN discord_index(PCUNICODE_STRING name, ULONG *index)
+/* A local pipe takes precedence over the matching host socket. */
+static BOOLEAN host_pipe_index(PCUNICODE_STRING name, ULONG *index)
 {
     static const char prefix[] = "discord-ipc-";
     ULONG n = sizeof(prefix) - 1;
@@ -841,7 +834,7 @@ static NTSTATUS open_client(PFILE_OBJECT file, PIO_STACK_LOCATION stack)
     }
     NP_PIPE *p = below ? below->Pipe : find_pipe(&name);
     ULONG index;
-    if (!p && discord_index(&name, &index))
+    if (!p && host_pipe_index(&name, &index))
         return open_host(file, &name, index);
     if (!p)
         return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -1490,9 +1483,8 @@ static NTSTATUS wait_pipe(const FILE_PIPE_WAIT_FOR_BUFFER *w, ULONG in_len)
             have_timeout = TRUE;
         }
         unlock();
-        /* a pipe to discord is there whenever the host serves it. */
         ULONG index;
-        if (!p && discord_index(&name, &index))
+        if (!p && host_pipe_index(&name, &index))
             return host_call(MIME_HC_NET_IPC, index, 1, 0, nullptr) ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_SUCCESS;
         if (!p)
             return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -1586,7 +1578,7 @@ NTSTATUS NpfsFsControl(PFILE_OBJECT file, HANDLE event, PVOID apc_routine, PVOID
         } else {
             ULONG level = in->ClientLevel;
             struct _TOKEN *copy = SepDuplicateForPipe(client, level, in->ClientEffectiveOnly);
-            status = copy ? SepImpersonateClient(PsCurrentThread(), copy, FALSE, in->ClientEffectiveOnly, level)
+            status = copy ? SepImpersonateClient(PsCurrentThread(), copy, TRUE, in->ClientEffectiveOnly, level)
                           : STATUS_INSUFFICIENT_RESOURCES;
             if (copy)
                 ObDereferenceObject(copy);

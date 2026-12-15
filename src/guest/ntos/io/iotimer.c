@@ -22,8 +22,8 @@ static KSPIN_LOCK g_lock;
 static LIST_ENTRY g_timers = {&g_timers, &g_timers};
 static ULONG g_enabled;
 static BOOLEAN g_ready;
-static KTIMER g_timer;
-static KDPC g_dpc;
+static PKTIMER g_timer;
+static PKDPC g_dpc;
 
 static void NTAPI timer_dispatch(PKDPC dpc, PVOID context, PVOID argument1, PVOID argument2)
 {
@@ -72,13 +72,22 @@ void NTAPI IoStartTimer(PDEVICE_OBJECT device)
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_lock);
     if (!timer->TimerFlag) {
         if (!g_ready) {
-            KeInitializeTimer(&g_timer);
-            KeInitializeDpc(&g_dpc, timer_dispatch, nullptr);
+          g_timer = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*g_timer),
+                                    KI_TAG('I', 'o', 'T', 'm'));
+          g_dpc = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*g_dpc),
+                                  KI_TAG('I', 'o', 'T', 'd'));
+          if (g_timer && g_dpc) {
+            PKDEFERRED_ROUTINE dpc_fn =
+              (PKDEFERRED_ROUTINE)MiBindKernelDpcRoutine(
+                1u, (PVOID)timer_dispatch);
+            KeInitializeTimer(g_timer);
+            KeInitializeDpc(g_dpc, dpc_fn, nullptr);
             g_ready = TRUE;
+          }
         }
-        if (!g_enabled) {
-            LARGE_INTEGER due = {.QuadPart = -10000000LL};
-            KeSetTimerEx(&g_timer, due, 1000, &g_dpc);
+        if (g_ready && !g_enabled) {
+          LARGE_INTEGER due = {.QuadPart = -10000000LL};
+          KeSetTimerEx(g_timer, due, 1000, g_dpc);
         }
         g_enabled++;
         timer->TimerFlag = 1;
@@ -96,8 +105,8 @@ void NTAPI IoStopTimer(PDEVICE_OBJECT device)
         last = --g_enabled == 0;
     }
     KeReleaseSpinLock(&g_lock, irql);
-    if (last)
-        KeCancelTimer(&g_timer);
+    if (last && g_timer)
+      KeCancelTimer(g_timer);
 }
 
 /* IopRemoveTimerFromTimerList, for the deletion of a device that has a timer. */

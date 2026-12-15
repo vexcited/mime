@@ -12,7 +12,7 @@
 #define IO_WRITE_TO_END (-1LL)
 /* the longest scatter or gather request, in pages. */
 #define IO_MAX_SEGMENTS (64 * 1024)
-/* Windows IO_NO_PARAMETER_CHECKING (bit 8): IoCreateFileEx sets it unconditionally (verified in 26300). */
+/* Windows IO_NO_PARAMETER_CHECKING (bit 8): IoCreateFileEx sets it unconditionally. */
 #define IO_NO_PARAMETER_CHECKING_ 0x0100
 
 static NTSTATUS store_iosb(PIO_STATUS_BLOCK user, const IO_STATUS_BLOCK *iosb)
@@ -964,8 +964,8 @@ NTSTATUS NTAPI IoSetInformation(PFILE_OBJECT file, FILE_INFORMATION_CLASS klass,
     case 73: /* FileLinkInformationExBypassAccessCheck. */
         klass = FileLinkInformationEx;
         break;
-    case 75: /* FileCaseSensitiveInformationForceAccessCheck. */
-        klass = 71;
+    case FileCaseSensitiveInformationForceAccessCheck:
+        klass = FileCaseSensitiveInformation;
         break;
     default:
         break;
@@ -1244,7 +1244,8 @@ static NTSTATUS buffered_control(PFILE_OBJECT file, ACCESS_MASK rights, UCHAR ma
         params.Parameters.DeviceIoControl.IoControlCode = code;
         params.Parameters.DeviceIoControl.InputBufferLength = in_len;
         params.Parameters.DeviceIoControl.OutputBufferLength = out_len;
-        status = IopSynchronousRequest(file, major, 0, buf, size, &params, &io);
+        status = IopSynchronousRequestMode(file, major, 0, buf, size, &params,
+                                           KeGetPreviousMode(), &io);
         /* an overflow is a partial answer, copied like a whole one. */
         if ((NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) && out_len && io.Information)
             KiCopyToUser(output, buf, (ULONG)(io.Information < out_len ? io.Information : out_len));

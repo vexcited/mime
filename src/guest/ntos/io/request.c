@@ -64,7 +64,7 @@ NTSTATUS IopCopyToProcess(PEPROCESS process, PVOID dst, const void *src, SIZE_T 
     SIZE_T done = MmCopyToProcessFast(process, dst, src, length);
     if (done == length)
         return STATUS_SUCCESS;
-    PKPROCESS state;
+    KAPC_STATE state;
     KeStackAttachProcess(&process->Pcb, &state);
     NTSTATUS status = MimeCopyToUser((PUCHAR)dst + done, (const UCHAR *)src + done, length - done);
     KeUnstackDetachProcess(&state);

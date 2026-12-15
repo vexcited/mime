@@ -10,7 +10,6 @@
 #define STATUS_TOO_LATE_ ((NTSTATUS)0xC0000189L)
 #define STATUS_INVALID_PARAMETER_MIX_ ((NTSTATUS)0xC0000030L)
 #define STATUS_OBJECT_TYPE_MISMATCH_ ((NTSTATUS)0xC0000024L)
-#define STATUS_INVALID_DEVICE_STATE_ ((NTSTATUS)0xC0000184L)
 #define STATUS_NOT_SUPPORTED_ ((NTSTATUS)0xC00000BBL)
 #define STATUS_ALREADY_COMMITTED_ ((NTSTATUS)0xC0000021L)
 #define STATUS_OBJECT_NAME_NOT_FOUND_ ((NTSTATUS)0xC0000034L)
@@ -48,20 +47,28 @@ NTSTATUS NTAPI ObDuplicateObject(PEPROCESS source_process, HANDLE source, PEPROC
  */
 NTSTATUS NTAPI IoCreateArcName(PDEVICE_OBJECT device)
 {
-    ULONG number[3] = {};
-    KEVENT done;
-    IO_STATUS_BLOCK iosb = {};
-    KeInitializeEvent(&done, NotificationEvent, FALSE);
-    PIRP irp = IoBuildDeviceIoControlRequest(IOCTL_STORAGE_GET_DEVICE_NUMBER, device, nullptr, 0, number,
-                                             sizeof(number), FALSE, &done, &iosb);
-    if (!irp)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    NTSTATUS status = IofCallDriver(device, irp);
-    if (status == STATUS_PENDING) {
-        KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
-        status = iosb.Status;
-    }
-    return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED_ : status;
+  ULONG number[3] = {};
+  KEVENT done;
+  IO_STATUS_BLOCK iosb = {};
+  KeInitializeEvent(&done, NotificationEvent, FALSE);
+  PIRP irp = IoBuildDeviceIoControlRequest(
+    IOCTL_STORAGE_GET_DEVICE_NUMBER, device, nullptr, 0, number,
+    sizeof(number), FALSE, &done, &iosb);
+  if (!irp)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  NTSTATUS status = IofCallDriver(device, irp);
+  if (status == STATUS_PENDING) {
+    KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
+    status = iosb.Status;
+  }
+  if (!NT_SUCCESS(status))
+    return status;
+  if (number[0] == FILE_DEVICE_DISK && number[1] == 0) {
+    ObCreateSymbolicLink(L"\\ArcName\\multi(0)disk(0)rdisk(0)",
+                         L"\\Device\\Harddisk0\\DR0");
+    return STATUS_SUCCESS;
+  }
+  return STATUS_NOT_SUPPORTED_;
 }
 
 typedef struct {

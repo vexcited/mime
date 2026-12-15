@@ -11,7 +11,7 @@
 #define STATUS_DATATYPE_MISALIGNMENT_ ((NTSTATUS)0x80000002L)
 #define STATUS_INVALID_DEVICE_STATE_ ((NTSTATUS)0xC0000718L)
 
-/* IopQueryOperationLength, IopSetOperationLength and the file system ones, as windows 11 26300 has them. */
+/* IopQueryOperationLength, IopSetOperationLength and the file system ones, as windows 11 has them. */
 static const UCHAR g_query_length[0x54] = {
     0, 0, 0, 0, 40, 24, 8, 4, 4, 8, 0, 0, 0, 0, 8, 0, 4, 4, 104, 0, 0, 8, 32, 8, 40, 16, 24, 0,
     16, 72, 0, 0, 56, 16, 56, 8, 0, 0, 0, 0, 0, 4, 0, 4, 20, 12, 32, 16, 8, 8, 0, 1, 0, 2, 12, 116,
@@ -172,10 +172,9 @@ NTSTATUS NTAPI IoCheckQuotaBufferValidity(FILE_QUOTA_INFORMATION_ *quota, ULONG 
     return STATUS_QUOTA_LIST_INCONSISTENT_;
 }
 
-/* an irp a driver sends for the current thread; mime keeps no list of a thread's irps to cancel at its exit. */
 void NTAPI IoQueueThreadIrp(PIRP irp)
 {
-    InitializeListHead(&irp->ThreadListEntry);
+  IopLinkThreadIrp(irp);
 }
 
 /* a device that wants an extension with each irp gets two stack locations' room for it. */

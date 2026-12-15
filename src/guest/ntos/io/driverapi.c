@@ -138,30 +138,31 @@ NTSTATUS NTAPI IoAttachDeviceToDeviceStackSafe(PDEVICE_OBJECT source, PDEVICE_OB
     return below ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
 }
 
-/* the devices of a driver, each referenced, or how many there are when the array is too small. */
-NTSTATUS NTAPI IoEnumerateDeviceObjectList(PDRIVER_OBJECT driver, PDEVICE_OBJECT *list, ULONG size, PULONG count)
+NTSTATUS NTAPI IoEnumerateDeviceObjectList(PDRIVER_OBJECT driver,
+                                           PDEVICE_OBJECT *list, ULONG size,
+                                           PULONG count)
 {
-    ULONG n = 0;
-    for (PDEVICE_OBJECT d = driver->DeviceObject; d; d = d->NextDevice)
-        n++;
-    *count = n;
-    if (size < n * sizeof(PDEVICE_OBJECT))
-        return STATUS_BUFFER_TOO_SMALL;
-    ULONG i = 0;
-    for (PDEVICE_OBJECT d = driver->DeviceObject; d; d = d->NextDevice) {
-        ObReferenceObject(d);
-        list[i++] = d;
-    }
-    return STATUS_SUCCESS;
+  KIRQL irql;
+  KeAcquireSpinLock(&IopDatabaseLock, &irql);
+  ULONG n = 0;
+  for (PDEVICE_OBJECT d = driver->DeviceObject; d; d = d->NextDevice)
+    n++;
+  *count = n;
+  ULONG slots = size / sizeof(PDEVICE_OBJECT);
+  NTSTATUS status = slots < n ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+  PDEVICE_OBJECT d = driver->DeviceObject;
+  for (ULONG i = 0; i < slots && d; i++, d = d->NextDevice) {
+    ObReferenceObject(d);
+    list[i] = d;
+  }
+  KeReleaseSpinLock(&IopDatabaseLock, irql);
+  return status;
 }
 
-/* mime's devices are not enumerated by a bus driver, so none is a physical device object a property is kept for. */
-NTSTATUS NTAPI IoGetDeviceProperty(PDEVICE_OBJECT device, ULONG property, ULONG length, PVOID buffer, PULONG result)
+NTSTATUS NTAPI IoGetDeviceProperty(PDEVICE_OBJECT device, ULONG property,
+                                   ULONG length, PVOID buffer, PULONG result)
 {
-    (void)device, (void)property, (void)length, (void)buffer;
-    if (result)
-        *result = 0;
-    return STATUS_INVALID_DEVICE_REQUEST;
+  return IopPnpGetDeviceProperty(device, property, length, buffer, result);
 }
 
 void NTAPI PoStartNextPowerIrp(PIRP irp)

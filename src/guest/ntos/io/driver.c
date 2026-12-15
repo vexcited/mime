@@ -584,7 +584,7 @@ NTSTATUS IopCreateDriverObject(PCUNICODE_STRING name, PCUNICODE_STRING registry,
     driver->DriverInit = (PDRIVER_INITIALIZE)module->EntryPoint;
     driver->HardwareDatabase = &g_hardware_database;
     for (int i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
-        driver->MajorFunction[i] = IopInvalidDeviceRequest;
+        driver->MajorFunction[i] = MiKernelInvalidDeviceRequest();
     PWSTR text = (PWSTR)(driver->DriverExtension + 1);
     PCUNICODE_STRING sources[] = {name, service, registry};
     UNICODE_STRING copies[3];
@@ -605,7 +605,18 @@ NTSTATUS IopCreateDriverObject(PCUNICODE_STRING name, PCUNICODE_STRING registry,
         ObDereferenceObject(driver);
         return status;
     }
+#ifdef __x86_64__
+    ULONG_PTR genuine_ret = MiKernelDriverEntryReturn();
+    if (genuine_ret) {
+      status = KiCallDriverEntry(driver, &registry_path, driver->DriverInit,
+                                 genuine_ret);
+    }
+    else {
+      status = driver->DriverInit(driver, &registry_path);
+    }
+#else
     status = driver->DriverInit(driver, &registry_path);
+#endif
     if (!NT_SUCCESS(status)) {
         /* what DriverEntry left is torn down without its unload routine, as windows does. */
         while (driver->DeviceObject)

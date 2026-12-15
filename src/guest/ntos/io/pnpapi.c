@@ -60,16 +60,16 @@ typedef struct _PNP_CHANGE {
 static LIST_ENTRY g_entries = {&g_entries, &g_entries};
 static KSPIN_LOCK g_lock;
 
-/* the device node behind a device object, which no mime device has. */
 static BOOLEAN is_pdo(PDEVICE_OBJECT device)
 {
-    return device && device->DeviceObjectExtension && ((PDEVOBJ_EXTENSION)device->DeviceObjectExtension)->DeviceNode;
+  return device && device->DeviceObjectExtension &&
+         ((PDEVOBJ_EXTENSION)device->DeviceObjectExtension)->DeviceNode;
 }
 
-static void require_pdo(PDEVICE_OBJECT device)
+static void require_valid_device(PDEVICE_OBJECT device)
 {
-    if (!is_pdo(device))
-        KeBugCheckEx(PNP_DETECTED_FATAL_ERROR, 2, (ULONG_PTR)device, 0, 0); /* invalid physical device object. */
+  if (!device || !device->DeviceObjectExtension)
+    KeBugCheckEx(PNP_DETECTED_FATAL_ERROR, 2, (ULONG_PTR)device, 0, 0);
 }
 
 static void release(PNP_ENTRY *e)
@@ -279,23 +279,28 @@ NTSTATUS NTAPI IoUnregisterPlugPlayNotificationEx(PVOID entry)
     return unregister(entry, TRUE);
 }
 
-/* the interfaces of a class as \??\ paths in a list ending with an empty one, in paged pool the caller frees. */
-NTSTATUS NTAPI IoGetDeviceInterfaces(const GUID *klass, PDEVICE_OBJECT pdo, ULONG flags, PWSTR *list)
+NTSTATUS NTAPI IoGetDeviceInterfaces(const GUID *klass, PDEVICE_OBJECT pdo,
+                                     ULONG flags, PWSTR *list)
 {
-    *list = nullptr;
-    if (pdo && !is_pdo(pdo))
-        return STATUS_INVALID_DEVICE_REQUEST_;
-    for (;;) {
-        ULONG needed = IopPnpInterfaceList(klass, nullptr, 0);
-        PWSTR buffer = ExAllocatePool2(POOL_FLAG_PAGED, (needed + 1) * sizeof(WCHAR), PNP_TAG);
-        if (!buffer)
-            return STATUS_INSUFFICIENT_RESOURCES;
-        if (IopPnpInterfaceList(klass, buffer, needed + 1) <= needed) {
-            *list = buffer;
-            return STATUS_SUCCESS;
-        }
-        ExFreePoolWithTag(buffer, PNP_TAG);
+  (void)flags;
+  *list = nullptr;
+  if (pdo && !is_pdo(pdo))
+    return STATUS_INVALID_DEVICE_REQUEST_;
+  for (;;) {
+    ULONG needed = pdo ? IopPnpInterfaceListForPdo(klass, pdo, nullptr, 0)
+                       : IopPnpInterfaceList(klass, nullptr, 0);
+    PWSTR buffer = ExAllocatePool2(POOL_FLAG_PAGED,
+                                   (needed + 1) * sizeof(WCHAR), PNP_TAG);
+    if (!buffer)
+      return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG got = pdo ? IopPnpInterfaceListForPdo(klass, pdo, buffer, needed + 1)
+                    : IopPnpInterfaceList(klass, buffer, needed + 1);
+    if (got <= needed) {
+      *list = buffer;
+      return STATUS_SUCCESS;
     }
+    ExFreePoolWithTag(buffer, PNP_TAG);
+  }
 }
 
 NTSTATUS NTAPI IoRegisterDeviceInterface(PDEVICE_OBJECT pdo, const GUID *klass, PUNICODE_STRING reference,
@@ -326,40 +331,55 @@ NTSTATUS NTAPI IoOpenDeviceInterfaceRegistryKey(PUNICODE_STRING link, ACCESS_MAS
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
-NTSTATUS NTAPI IoGetDevicePropertyData(PDEVICE_OBJECT pdo, const void *key, ULONG lcid, ULONG flags, ULONG size,
+NTSTATUS NTAPI IoGetDevicePropertyData(PDEVICE_OBJECT pdo, const void *key,
+                                       ULONG lcid, ULONG flags, ULONG size,
                                        PVOID data, PULONG required, PULONG type)
 {
-    require_pdo(pdo);
-    return STATUS_INVALID_DEVICE_REQUEST_;
+  require_valid_device(pdo);
+  return IopPnpGetDevicePropertyData(pdo, key, lcid, flags, size, data,
+                                     required, type);
 }
 
-NTSTATUS NTAPI IoSetDevicePropertyData(PDEVICE_OBJECT pdo, const void *key, ULONG lcid, ULONG flags, ULONG type,
+NTSTATUS NTAPI IoSetDevicePropertyData(PDEVICE_OBJECT pdo, const void *key,
+                                       ULONG lcid, ULONG flags, ULONG type,
                                        ULONG size, PVOID data)
 {
-    require_pdo(pdo);
-    return STATUS_INVALID_DEVICE_REQUEST_;
+  (void)key;
+  (void)lcid;
+  (void)flags;
+  (void)type;
+  (void)size;
+  (void)data;
+  require_valid_device(pdo);
+  return STATUS_INVALID_DEVICE_REQUEST_;
 }
 
 void NTAPI IoInvalidateDeviceRelations(PDEVICE_OBJECT pdo, ULONG type)
 {
-    require_pdo(pdo);
+  (void)type;
+  require_valid_device(pdo);
 }
 
 void NTAPI IoInvalidateDeviceState(PDEVICE_OBJECT pdo)
 {
-    require_pdo(pdo);
+  require_valid_device(pdo);
 }
 
 void NTAPI IoRequestDeviceEject(PDEVICE_OBJECT pdo)
 {
-    require_pdo(pdo);
+  require_valid_device(pdo);
 }
 
-NTSTATUS NTAPI IoReportTargetDeviceChangeAsynchronous(PDEVICE_OBJECT pdo, PVOID notification, PVOID callback,
+NTSTATUS NTAPI IoReportTargetDeviceChangeAsynchronous(PDEVICE_OBJECT pdo,
+                                                      PVOID notification,
+                                                      PVOID callback,
                                                       PVOID context)
 {
-    require_pdo(pdo);
-    return STATUS_INVALID_DEVICE_REQUEST_;
+  (void)notification;
+  (void)callback;
+  (void)context;
+  require_valid_device(pdo);
+  return STATUS_INVALID_DEVICE_REQUEST_;
 }
 
 NTSTATUS NTAPI IoGetDeviceInterfacePropertyData(PUNICODE_STRING link, const void *key, ULONG lcid, ULONG flags,

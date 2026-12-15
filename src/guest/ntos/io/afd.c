@@ -280,7 +280,7 @@ static NTSTATUS attach_copy(PEPROCESS process, PVOID dst, const void *src, SIZE_
         return to_user ? MimeCopyToUser(dst, src, length) : MimeCopyFromUser(dst, src, length);
     if (to_user)
         return IopCopyToProcess(process, dst, src, length);
-    PKPROCESS state;
+    KAPC_STATE state;
     KeStackAttachProcess(&process->Pcb, &state);
     NTSTATUS status = to_user ? MimeCopyToUser(dst, src, length) : MimeCopyFromUser(dst, src, length);
     KeUnstackDetachProcess(&state);
@@ -591,7 +591,7 @@ static ULONG put_record(PUCHAR out, ULONG at, BOOLEAN narrow, INT level, INT typ
 }
 
 /*
- * the control data of WSARecvMsg, measured on windows 11 26100: a record for each receive option the socket asked
+ * the control data of WSARecvMsg: a record for each receive option the socket asked
  * of the datagram's family, packet information, ecn, hop limit then type of service, each value an INT. what does
  * not fit is cut, at the byte for a 64-bit program and for a 32-bit one after the last header or value that fits
  * whole, the length is what all of it takes and MSG_CTRUNC tells, and the receive fails with WSAEMSGSIZE though the

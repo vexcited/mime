@@ -22,6 +22,8 @@ typedef struct DEVNODE {
     struct DEVNODE *Parent;
     WCHAR Instance[INSTANCE_CHARS];
     WCHAR Class[CLASS_CHARS]; /* the setup class, a guid in braces. */
+    WCHAR DevicePath[128];
+    PDEVICE_OBJECT Pdo;
     LIST_ENTRY Interfaces;
 } DEVNODE;
 
@@ -250,6 +252,9 @@ void NTAPI MimePnpRemoveDevice(PCWSTR instance)
             if (c->Parent == d)
                 c->Parent = nullptr;
         }
+        if (d->Pdo && d->Pdo->DeviceObjectExtension &&
+            ((PDEVOBJ_EXTENSION)d->Pdo->DeviceObjectExtension)->DeviceNode == d)
+            ((PDEVOBJ_EXTENSION)d->Pdo->DeviceObjectExtension)->DeviceNode = nullptr;
         while (!IsListEmpty(&d->Interfaces))
             remove_interface(CONTAINING_RECORD(d->Interfaces.Flink, DEVINTERFACE, Links));
         RemoveEntryList(&d->Links);
@@ -295,14 +300,38 @@ NTSTATUS NTAPI MimePnpAddInterfaceRef(PCWSTR instance, const GUID *klass, PCWSTR
     RtlInitUnicodeString(&link, path);
     RtlInitUnicodeString(&target, device);
     NTSTATUS status = IoCreateSymbolicLink(&link, &target);
+    BOOLEAN bind_now = FALSE;
     if (NT_SUCCESS(status)) {
+        if (device && _wcsicmp(device, L"\\Device\\Null") != 0 &&
+            !d->DevicePath[0] && wcslen(device) < RTL_NUMBER_OF(d->DevicePath)) {
+            wcscpy(d->DevicePath, device);
+            bind_now = TRUE;
+        }
         InsertTailList(&d->Interfaces, &i->Links);
         notify(i, TRUE);
         changed();
-    } else {
+    }
+    else {
         ExFreePool(i);
     }
     unlock();
+    if (bind_now) {
+        PVOID obj = nullptr;
+        if (NT_SUCCESS(ObReferenceObjectByName(&target, OBJ_CASE_INSENSITIVE,
+                                               nullptr, 0, IoDeviceObjectType,
+                                               KernelMode, nullptr, &obj))) {
+            PDEVICE_OBJECT dev = (PDEVICE_OBJECT)obj;
+            lock();
+            DEVNODE *node = find(instance);
+            if (node && dev->DeviceObjectExtension &&
+                !((PDEVOBJ_EXTENSION)dev->DeviceObjectExtension)->DeviceNode) {
+                ((PDEVOBJ_EXTENSION)dev->DeviceObjectExtension)->DeviceNode = node;
+                node->Pdo = dev;
+            }
+            unlock();
+            ObDereferenceObject(dev);
+        }
+    }
     return status;
 }
 
@@ -313,14 +342,24 @@ NTSTATUS NTAPI MimePnpAddInterface(PCWSTR instance, const GUID *klass, PCWSTR de
 
 static BOOLEAN path_matches(const DEVINTERFACE *i, PCWSTR path);
 
-/* \\??\\ and the path of each interface of the class, then an empty string; the characters it takes. */
 ULONG IopPnpInterfaceList(const GUID *klass, PWSTR out, ULONG capacity)
 {
+    return IopPnpInterfaceListForPdo(klass, nullptr, out, capacity);
+}
+
+ULONG IopPnpInterfaceListForPdo(const GUID *klass, PDEVICE_OBJECT pdo,
+                                PWSTR out, ULONG capacity)
+{
+    DEVNODE *filter = pdo && pdo->DeviceObjectExtension
+                          ? ((PDEVOBJ_EXTENSION)pdo->DeviceObjectExtension)->DeviceNode
+                          : nullptr;
     ULONG at = 0;
     WCHAR path[LINK_CHARS + REFERENCE_CHARS + 2];
     lock();
     for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
         DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
+        if (filter && d != filter)
+            continue;
         for (LIST_ENTRY *f = d->Interfaces.Flink; f != &d->Interfaces; f = f->Flink) {
             DEVINTERFACE *i = CONTAINING_RECORD(f, DEVINTERFACE, Links);
             if (memcmp(&i->Class, klass, sizeof(GUID)))
@@ -338,6 +377,368 @@ ULONG IopPnpInterfaceList(const GUID *klass, PWSTR out, ULONG capacity)
     if (at < capacity)
         out[at] = 0;
     return at + 1;
+}
+
+void IopPnpAttachDeviceNode(PDEVICE_OBJECT device, PCUNICODE_STRING name)
+{
+    if (!device || !device->DeviceObjectExtension || !name || !name->Buffer ||
+        !name->Length)
+        return;
+    WCHAR buf[128];
+    ULONG chars = name->Length / sizeof(WCHAR);
+    if (chars >= RTL_NUMBER_OF(buf))
+        return;
+    memcpy(buf, name->Buffer, chars * sizeof(WCHAR));
+    buf[chars] = 0;
+    if (_wcsicmp(buf, L"\\Device\\Null") == 0)
+        return;
+    lock();
+    for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
+        DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
+        if (d->DevicePath[0] && same(d->DevicePath, buf)) {
+            if (!((PDEVOBJ_EXTENSION)device->DeviceObjectExtension)->DeviceNode) {
+                ((PDEVOBJ_EXTENSION)device->DeviceObjectExtension)->DeviceNode = d;
+                d->Pdo = device;
+            }
+            break;
+        }
+    }
+    unlock();
+}
+
+void IopPnpDetachDeviceNode(PDEVICE_OBJECT device)
+{
+    if (!device || !device->DeviceObjectExtension)
+        return;
+    PDEVOBJ_EXTENSION ext = (PDEVOBJ_EXTENSION)device->DeviceObjectExtension;
+    if (!ext->DeviceNode)
+        return;
+    lock();
+    DEVNODE *d = (DEVNODE *)ext->DeviceNode;
+    for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
+        if (CONTAINING_RECORD(e, DEVNODE, Links) == d) {
+            if (d->Pdo == device)
+                d->Pdo = nullptr;
+            break;
+        }
+    }
+    ext->DeviceNode = nullptr;
+    unlock();
+}
+
+void IopPnpBindInstanceToDevice(PCWSTR instance, PDEVICE_OBJECT device)
+{
+    if (!instance || !device || !device->DeviceObjectExtension)
+        return;
+    lock();
+    DEVNODE *d = find(instance);
+    if (d && !((PDEVOBJ_EXTENSION)device->DeviceObjectExtension)->DeviceNode) {
+        ((PDEVOBJ_EXTENSION)device->DeviceObjectExtension)->DeviceNode = d;
+        d->Pdo = device;
+    }
+    unlock();
+}
+
+static BOOLEAN lookup_devnode_instance(PDEVICE_OBJECT pdo, WCHAR *instance,
+                                       ULONG inst_chars, WCHAR *devpath,
+                                       ULONG path_chars)
+{
+    if (!pdo || !pdo->DeviceObjectExtension)
+        return FALSE;
+    PVOID node = ((PDEVOBJ_EXTENSION)pdo->DeviceObjectExtension)->DeviceNode;
+    if (!node)
+        return FALSE;
+    BOOLEAN ok = FALSE;
+    lock();
+    for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
+        DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
+        if (d == node) {
+            SIZE_T n = wcslen(d->Instance);
+            if (n >= inst_chars)
+                n = inst_chars - 1;
+            memcpy(instance, d->Instance, n * sizeof(WCHAR));
+            instance[n] = 0;
+            if (devpath && path_chars) {
+                SIZE_T pn = wcslen(d->DevicePath);
+                if (pn >= path_chars)
+                    pn = path_chars - 1;
+                memcpy(devpath, d->DevicePath, pn * sizeof(WCHAR));
+                devpath[pn] = 0;
+            }
+            ok = TRUE;
+            break;
+        }
+    }
+    unlock();
+    return ok;
+}
+
+static NTSTATUS copy_prop_bytes(const void *src, ULONG need, ULONG length,
+                                PVOID buffer, PULONG result)
+{
+    if (result)
+        *result = need;
+    if (length < need)
+        return STATUS_BUFFER_TOO_SMALL;
+    if (need && buffer)
+        memcpy(buffer, src, need);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS query_enum_value(PCWSTR instance, PCWSTR value_name,
+                                 PULONG reg_type, PVOID buffer, ULONG length,
+                                 PULONG result)
+{
+    WCHAR key[INSTANCE_CHARS + 64] =
+        L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\";
+    wcscat(key, instance);
+    ULONG need = length;
+    NTSTATUS status = CmQueryValue(key, value_name, reg_type, buffer, &need);
+    if (result)
+        *result = NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW ? need : 0;
+    if (status == STATUS_BUFFER_OVERFLOW)
+        return STATUS_BUFFER_TOO_SMALL;
+    return status;
+}
+
+static BOOLEAN parse_guid_string(PCWSTR s, GUID *out)
+{
+    if (!s || s[0] != L'{' || wcslen(s) < 38 || s[37] != L'}')
+        return FALSE;
+    ULONG d1 = 0, d2 = 0, d3 = 0;
+    UCHAR d4[8] = {};
+    static const int pos[16] = {1,  3,  5,  7,  10, 12, 15, 17,
+                                20, 22, 25, 27, 29, 31, 33, 35};
+    UCHAR bytes[16];
+    for (int i = 0; i < 16; i++) {
+        WCHAR hi = s[pos[i]], lo = s[pos[i] + 1];
+        ULONG a = (hi >= L'0' && hi <= L'9') ? (ULONG)(hi - L'0')
+                  : (hi >= L'a' && hi <= L'f') ? (ULONG)(hi - L'a' + 10)
+                  : (hi >= L'A' && hi <= L'F') ? (ULONG)(hi - L'A' + 10)
+                                               : 16;
+        ULONG b = (lo >= L'0' && lo <= L'9') ? (ULONG)(lo - L'0')
+                  : (lo >= L'a' && lo <= L'f') ? (ULONG)(lo - L'a' + 10)
+                  : (lo >= L'A' && lo <= L'F') ? (ULONG)(lo - L'A' + 10)
+                                               : 16;
+        if (a > 15 || b > 15)
+            return FALSE;
+        bytes[i] = (UCHAR)((a << 4) | b);
+    }
+    d1 = ((ULONG)bytes[0] << 24) | ((ULONG)bytes[1] << 16) |
+         ((ULONG)bytes[2] << 8) | bytes[3];
+    d2 = ((ULONG)bytes[4] << 8) | bytes[5];
+    d3 = ((ULONG)bytes[6] << 8) | bytes[7];
+    memcpy(d4, bytes + 8, 8);
+    out->Data1 = d1;
+    out->Data2 = (USHORT)d2;
+    out->Data3 = (USHORT)d3;
+    memcpy(out->Data4, d4, 8);
+    return TRUE;
+}
+
+NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property,
+                                 ULONG length, PVOID buffer, PULONG result)
+{
+    if (result)
+        *result = 0;
+    WCHAR instance[INSTANCE_CHARS];
+    WCHAR devpath[128];
+    if (!lookup_devnode_instance(pdo, instance, RTL_NUMBER_OF(instance),
+                                 devpath, RTL_NUMBER_OF(devpath)))
+        return STATUS_INVALID_DEVICE_REQUEST;
+    ULONG reg_type = 0;
+    switch (property & 0xFFFu) {
+    case 0: /* DevicePropertyDeviceDescription */
+        return query_enum_value(instance, L"DeviceDesc", &reg_type, buffer,
+                                length, result);
+    case 1: /* DevicePropertyHardwareID */
+        return query_enum_value(instance, L"HardwareID", &reg_type, buffer,
+                                length, result);
+    case 2: /* DevicePropertyCompatibleIDs */
+        return query_enum_value(instance, L"CompatibleIDs", &reg_type, buffer,
+                                length, result);
+    case 4: /* DevicePropertyService */
+        return query_enum_value(instance, L"Service", &reg_type, buffer, length,
+                                result);
+    case 7: /* DevicePropertyClassName */
+        return query_enum_value(instance, L"Class", &reg_type, buffer, length,
+                                result);
+    case 8: /* DevicePropertyClassGuid */
+        return query_enum_value(instance, L"ClassGUID", &reg_type, buffer,
+                                length, result);
+    case 9: /* DevicePropertyDriverKeyName */
+        return query_enum_value(instance, L"Driver", &reg_type, buffer, length,
+                                result);
+    case 10: /* DevicePropertyManufacturer */
+        return query_enum_value(instance, L"Mfg", &reg_type, buffer, length,
+                                result);
+    case 11: /* DevicePropertyFriendlyName */
+        return query_enum_value(instance, L"FriendlyName", &reg_type, buffer,
+                                length, result);
+    case 12: /* DevicePropertyLocationInformation */
+        return query_enum_value(instance, L"LocationInformation", &reg_type,
+                                buffer, length, result);
+    case 13: { /* DevicePropertyPhysicalDeviceObjectName */
+        if (!devpath[0])
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        ULONG need = (ULONG)((wcslen(devpath) + 1) * sizeof(WCHAR));
+        return copy_prop_bytes(devpath, need, length, buffer, result);
+    }
+    case 14: { /* DevicePropertyBusTypeGuid */
+        static const GUID guid_pci = {
+            0xc8ebdfb0, 0xb510, 0x11d0,
+            {0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3}};
+        static const GUID guid_acpi = {
+            0x9d7debbc, 0xc85d, 0x11d1,
+            {0x9e, 0xb4, 0x00, 0x60, 0x08, 0xc3, 0xa1, 0x9a}};
+        static const GUID guid_usb = {
+            0x9d7debbc, 0xc85d, 0x11d1,
+            {0x9e, 0xb4, 0x00, 0x60, 0x08, 0xc3, 0xa1, 0x9a}};
+        const GUID *g = !_wcsnicmp(instance, L"PCI\\", 4) ? &guid_pci
+                        : !_wcsnicmp(instance, L"USB\\", 4) ? &guid_usb
+                                                            : &guid_acpi;
+        return copy_prop_bytes(g, sizeof(GUID), length, buffer, result);
+    }
+    case 15: { /* DevicePropertyLegacyBusType */
+        ULONG bus = !_wcsnicmp(instance, L"PCI\\", 4) ? 5u : 15u;
+        return copy_prop_bytes(&bus, sizeof(bus), length, buffer, result);
+    }
+    case 16: { /* DevicePropertyBusNumber */
+        ULONG bus_num = 0;
+        return copy_prop_bytes(&bus_num, sizeof(bus_num), length, buffer,
+                               result);
+    }
+    case 17: { /* DevicePropertyEnumeratorName */
+        WCHAR en[32] = {};
+        ULONG n = 0;
+        while (instance[n] && instance[n] != L'\\' &&
+               n < RTL_NUMBER_OF(en) - 1) {
+            en[n] = instance[n];
+            n++;
+        }
+        en[n] = 0;
+        return copy_prop_bytes(en, (n + 1) * sizeof(WCHAR), length, buffer,
+                               result);
+    }
+    case 18: /* DevicePropertyAddress */
+        return query_enum_value(instance, L"Address", &reg_type, buffer, length,
+                                result);
+    case 19: /* DevicePropertyUINumber */
+        return query_enum_value(instance, L"UINumber", &reg_type, buffer,
+                                length, result);
+    case 22: { /* DevicePropertyDeviceCharacteristics */
+        ULONG ch = pdo->Characteristics;
+        return copy_prop_bytes(&ch, sizeof(ch), length, buffer, result);
+    }
+    case 23: { /* DevicePropertyDeviceType */
+        ULONG dt = pdo->DeviceType;
+        return copy_prop_bytes(&dt, sizeof(dt), length, buffer, result);
+    }
+    default:
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+}
+
+NTSTATUS IopPnpGetDevicePropertyData(PDEVICE_OBJECT pdo, const void *key,
+                                     ULONG lcid, ULONG flags, ULONG size,
+                                     PVOID data, PULONG required, PULONG type)
+{
+    (void)lcid;
+    (void)flags;
+    if (required)
+        *required = 0;
+    if (type)
+        *type = 0;
+    if (!key)
+        return STATUS_INVALID_PARAMETER;
+    WCHAR instance[INSTANCE_CHARS];
+    WCHAR devpath[128];
+    if (!lookup_devnode_instance(pdo, instance, RTL_NUMBER_OF(instance),
+                                 devpath, RTL_NUMBER_OF(devpath)))
+        return STATUS_INVALID_DEVICE_REQUEST;
+    typedef struct DEVPROPKEY_ {
+        GUID Fmtid;
+        ULONG Pid;
+    } DEVPROPKEY_;
+    const DEVPROPKEY_ *pk = (const DEVPROPKEY_ *)key;
+    static const GUID devpkey_device = {
+        0xa45c254e, 0xdf1c, 0x4efd,
+        {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}};
+    static const GUID devpkey_instance = {
+        0x78c34fc8, 0x104a, 0x4aca,
+        {0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57}};
+    if (!memcmp(&pk->Fmtid, &devpkey_instance, sizeof(GUID)) &&
+        pk->Pid == 256) {
+        if (type)
+            *type = 18; /* DEVPROP_TYPE_STRING */
+        ULONG need = (ULONG)((wcslen(instance) + 1) * sizeof(WCHAR));
+        return copy_prop_bytes(instance, need, size, data, required);
+    }
+    if (memcmp(&pk->Fmtid, &devpkey_device, sizeof(GUID)))
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    ULONG prop = 0xFFFFu;
+    ULONG out_type = 18; /* DEVPROP_TYPE_STRING */
+    switch (pk->Pid) {
+    case 2:
+        prop = 0;
+        break;
+    case 3:
+        prop = 1;
+        out_type = 0x2012;
+        break;
+    case 4:
+        prop = 2;
+        out_type = 0x2012;
+        break;
+    case 6:
+        prop = 4;
+        break;
+    case 9:
+        prop = 7;
+        break;
+    case 10: {
+        WCHAR gstr[64] = {};
+        ULONG need = sizeof(gstr), reg_type = 0;
+        NTSTATUS st = query_enum_value(instance, L"ClassGUID", &reg_type, gstr,
+                                       sizeof(gstr), &need);
+        if (!NT_SUCCESS(st))
+            return st;
+        GUID g = {};
+        if (!parse_guid_string(gstr, &g))
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        if (type)
+            *type = 13; /* DEVPROP_TYPE_GUID */
+        return copy_prop_bytes(&g, sizeof(g), size, data, required);
+    }
+    case 11:
+        prop = 9;
+        break;
+    case 13:
+        prop = 10;
+        break;
+    case 14:
+        prop = 11;
+        break;
+    case 15:
+        prop = 12;
+        break;
+    case 16:
+        prop = 13;
+        break;
+    case 24:
+        prop = 17;
+        break;
+    case 30:
+        prop = 18;
+        out_type = 7; /* DEVPROP_TYPE_UINT32 */
+        break;
+    default:
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    NTSTATUS status = IopPnpGetDeviceProperty(pdo, prop, size, data, required);
+    if (type && (NT_SUCCESS(status) || status == STATUS_BUFFER_TOO_SMALL))
+        *type = out_type;
+    return status;
 }
 
 /* calls back for each interface of the class, from a copy taken under the lock. */

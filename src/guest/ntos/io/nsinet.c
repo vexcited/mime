@@ -2,7 +2,7 @@
  * what the network store tells: the tables of the ndis, ipv4, ipv6, tcp and udp modules, filled from the host's
  * network configuration and the socket driver's sockets, plus the software loopback every windows machine has.
  * interfaces are the host's links, their addresses the host's, routes the ones the stack makes for the addresses and
- * the host's gateways. the values no host can tell are those windows 11 26100 reports on a machine with one ethernet
+ * the host's gateways. the values no host can tell are those windows 11 reports on a machine with one ethernet
  * adapter, see docs/nsi.md.
  */
 #include "nsi_p.h"
@@ -48,7 +48,19 @@ static const UCHAR loopback6[16] = {[15] = 1};
 static const UCHAR loopback4[4] = {127, 0, 0, 1};
 static const UCHAR zero16[16];
 
+typedef struct NSI_NEIGHBOR {
+  UCHAR Family;
+  UCHAR State;
+  UCHAR Flags;
+  UCHAR MacLength;
+  UCHAR Mac[8];
+  UCHAR Bytes[16];
+  ULONG If;
+} NSI_NEIGHBOR;
+
 static NSI_NET g_net;
+static NSI_NEIGHBOR *g_neighbors;
+static ULONG g_neighbor_count;
 static BOOLEAN g_built;
 static ULONG64 g_boot_time;
 
@@ -474,109 +486,209 @@ static void *zeroed(SIZE_T size)
     return p;
 }
 
-static BOOLEAN build(NSI_NET *n)
+static BOOLEAN build(
+  NSI_NET *n, NSI_NEIGHBOR **nb_out, ULONG *nb_count_out)
 {
-    MIME_AFD_CONFIG *c = AfdCopyConfig();
-    const MIME_AFD_LINK *links = c ? (const MIME_AFD_LINK *)(c + 1) : nullptr;
-    ULONG link_count = c ? c->Links : 0, address_count = c ? c->Addresses : 0, route_count = c ? c->Routes : 0;
-    /* what did not fit the host's answer is not there. */
+  MIME_AFD_CONFIG *c = AfdCopyConfig();
+  const MIME_AFD_LINK *links = c ? (const MIME_AFD_LINK *)(c + 1) : nullptr;
+  ULONG link_count = c ? c->Links : 0;
+  ULONG address_count = c ? c->Addresses : 0;
+  ULONG route_count = c ? c->Routes : 0;
+  ULONG neighbor_count = c ? c->Neighbors : 0;
+  if (c) {
+    SIZE_T room = c->Size > sizeof(*c) ? c->Size - sizeof(*c) : 0;
+    if (link_count > room / sizeof(MIME_AFD_LINK)) {
+      link_count = (ULONG)(room / sizeof(MIME_AFD_LINK));
+    }
+    room -= link_count * sizeof(MIME_AFD_LINK);
+    if (address_count > room / sizeof(MIME_AFD_LINK_ADDRESS)) {
+      address_count = (ULONG)(room / sizeof(MIME_AFD_LINK_ADDRESS));
+    }
+    room -= address_count * sizeof(MIME_AFD_LINK_ADDRESS);
+    if (route_count > room / sizeof(MIME_AFD_ROUTE)) {
+      route_count = (ULONG)(room / sizeof(MIME_AFD_ROUTE));
+    }
+    room -= route_count * sizeof(MIME_AFD_ROUTE);
+    if (neighbor_count > room / sizeof(MIME_AFD_NEIGHBOR)) {
+      neighbor_count = (ULONG)(room / sizeof(MIME_AFD_NEIGHBOR));
+    }
+    c->Links = link_count;
+    c->Addresses = address_count;
+    c->Routes = route_count;
+    c->Neighbors = neighbor_count;
+  }
+  const MIME_AFD_LINK_ADDRESS *addresses =
+    c ? (const MIME_AFD_LINK_ADDRESS *)(links + link_count) : nullptr;
+  const MIME_AFD_ROUTE *routes =
+    c ? (const MIME_AFD_ROUTE *)(addresses + address_count) : nullptr;
+  const MIME_AFD_NEIGHBOR *neighbors =
+    c ? (const MIME_AFD_NEIGHBOR *)(routes + route_count) : nullptr;
+  memset(n, 0, sizeof(*n));
+  *nb_out = nullptr;
+  *nb_count_out = 0;
+  n->Ifs = zeroed((link_count + 1) * sizeof(NSI_IF));
+  n->Addresses = zeroed((address_count + 2) * sizeof(NSI_ADDRESS));
+  n->Routes = zeroed(
+    (route_count + address_count * 3 + (link_count + 1) * 4 + 8) *
+    sizeof(NSI_ROUTE));
+  n->Groups = zeroed(
+    (address_count + (link_count + 1) * 10) * sizeof(NSI_GROUP));
+  if (!n->Ifs || !n->Addresses || !n->Routes || !n->Groups) {
+    release(n);
     if (c) {
-        SIZE_T room = c->Size > sizeof(*c) ? c->Size - sizeof(*c) : 0;
-        if (link_count > room / sizeof(MIME_AFD_LINK))
-            link_count = (ULONG)(room / sizeof(MIME_AFD_LINK));
-        room -= link_count * sizeof(MIME_AFD_LINK);
-        if (address_count > room / sizeof(MIME_AFD_LINK_ADDRESS))
-            address_count = (ULONG)(room / sizeof(MIME_AFD_LINK_ADDRESS));
-        room -= address_count * sizeof(MIME_AFD_LINK_ADDRESS);
-        if (route_count > room / sizeof(MIME_AFD_ROUTE))
-            route_count = (ULONG)(room / sizeof(MIME_AFD_ROUTE));
-        c->Links = link_count;
-        c->Addresses = address_count;
-        c->Routes = route_count;
+      ExFreePool(c);
     }
-    const MIME_AFD_LINK_ADDRESS *addresses = c ? (const MIME_AFD_LINK_ADDRESS *)(links + link_count) : nullptr;
-    const MIME_AFD_ROUTE *routes = c ? (const MIME_AFD_ROUTE *)(addresses + address_count) : nullptr;
-    memset(n, 0, sizeof(*n));
-    n->Ifs = zeroed((link_count + 1) * sizeof(NSI_IF));
-    n->Addresses = zeroed((address_count + 2) * sizeof(NSI_ADDRESS));
-    /* 3 routes for an ipv4 address, 2 for an ipv6 one, 4 for an interface and the loopback's 7. */
-    n->Routes = zeroed((route_count + address_count * 3 + (link_count + 1) * 4 + 8) * sizeof(NSI_ROUTE));
-    n->Groups = zeroed((address_count + (link_count + 1) * 10) * sizeof(NSI_GROUP));
-    if (!n->Ifs || !n->Addresses || !n->Routes || !n->Groups) {
-        release(n);
-        if (c)
-            ExFreePool(c);
-        return FALSE;
+    return FALSE;
+  }
+  add_loopback(n);
+  ULONG ethernet = 0, wireless = 0;
+  for (ULONG i = 0; i < link_count; i++) {
+    const MIME_AFD_LINK *l = &links[i];
+    if ((l->Flags & MIME_AFD_IF_LOOPBACK) ||
+        l->Type == MIME_AFD_LINK_LOOPBACK || l->Index <= LOOPBACK_INDEX ||
+        if_by_index(n, l->Index, nullptr)) {
+      continue;
     }
-    add_loopback(n);
-    ULONG ethernet = 0, wireless = 0;
-    for (ULONG i = 0; i < link_count; i++) {
-        const MIME_AFD_LINK *l = &links[i];
-        if ((l->Flags & MIME_AFD_IF_LOOPBACK) || l->Type == MIME_AFD_LINK_LOOPBACK || l->Index <= LOOPBACK_INDEX ||
-            if_by_index(n, l->Index, nullptr))
-            continue;
-        add_link(n, c, l, addresses, &ethernet, &wireless);
+    add_link(n, c, l, addresses, &ethernet, &wireless);
+  }
+  for (ULONG i = 0; i < route_count; i++) {
+    const MIME_AFD_ROUTE *r = &routes[i];
+    ULONG at;
+    const NSI_IF *a = if_by_index(n, r->Index, &at);
+    if (!a || !a->Up || a->Loopback) {
+      continue;
     }
-    /* the host's gateway routes, for interfaces that are up. */
-    for (ULONG i = 0; i < route_count; i++) {
-        const MIME_AFD_ROUTE *r = &routes[i];
-        ULONG at;
-        const NSI_IF *a = if_by_index(n, r->Index, &at);
-        if (!a || !a->Up || a->Loopback)
-            continue;
-        ULONG family = r->Destination.Family;
-        if (family != NSI_AF_INET && family != NSI_AF_INET6)
-            continue;
-        const UCHAR *destination = family == NSI_AF_INET ? r->Destination.Data + 2 : r->Destination.Data + 6;
-        const UCHAR *gateway = family == NSI_AF_INET ? r->Gateway.Data + 2 : r->Gateway.Data + 6;
-        ULONG protocol = r->Origin == MIME_AFD_ROUTE_RA ? PROTOCOL_ICMP : PROTOCOL_NETMGMT;
-        /* windows tells a leased gateway as a manual one, 0, and only a router's advertisement apart. */
-        ULONG origin = r->Origin == MIME_AFD_ROUTE_RA ? ORIGIN_ROUTER_ADVERTISEMENT : ORIGIN_MANUAL;
-        add_route(n, at, family, destination, r->Prefix, gateway, r->Metric, protocol, origin, FALSE);
+    ULONG family = r->Destination.Family;
+    if (family != NSI_AF_INET && family != NSI_AF_INET6) {
+      continue;
     }
-    if (c)
-        ExFreePool(c);
-    /* ndis lists interfaces by luid. positions change, so the references to them follow. */
-    for (ULONG i = 1; i < n->IfCount; i++) {
-        for (ULONG j = i; j && compare_ifs(&n->Ifs[j - 1], &n->Ifs[j]) > 0; j--) {
-            NSI_IF t = n->Ifs[j];
-            n->Ifs[j] = n->Ifs[j - 1];
-            n->Ifs[j - 1] = t;
-            for (ULONG k = 0; k < n->AddressCount; k++)
-                n->Addresses[k].If = n->Addresses[k].If == j ? j - 1 : n->Addresses[k].If == j - 1 ? j : n->Addresses[k].If;
-            for (ULONG k = 0; k < n->RouteCount; k++)
-                n->Routes[k].If = n->Routes[k].If == j ? j - 1 : n->Routes[k].If == j - 1 ? j : n->Routes[k].If;
-            for (ULONG k = 0; k < n->GroupCount; k++)
-                n->Groups[k].If = n->Groups[k].If == j ? j - 1 : n->Groups[k].If == j - 1 ? j : n->Groups[k].If;
+    const UCHAR *destination =
+      family == NSI_AF_INET ? r->Destination.Data + 2 : r->Destination.Data + 6;
+    const UCHAR *gateway =
+      family == NSI_AF_INET ? r->Gateway.Data + 2 : r->Gateway.Data + 6;
+    ULONG protocol =
+      r->Origin == MIME_AFD_ROUTE_RA ? PROTOCOL_ICMP : PROTOCOL_NETMGMT;
+    ULONG origin = r->Origin == MIME_AFD_ROUTE_RA
+      ? ORIGIN_ROUTER_ADVERTISEMENT
+      : ORIGIN_MANUAL;
+    add_route(
+      n, at, family, destination, r->Prefix, gateway, r->Metric, protocol,
+      origin, FALSE);
+  }
+  for (ULONG i = 1; i < n->IfCount; i++) {
+    for (ULONG j = i; j && compare_ifs(&n->Ifs[j - 1], &n->Ifs[j]) > 0; j--) {
+      NSI_IF t = n->Ifs[j];
+      n->Ifs[j] = n->Ifs[j - 1];
+      n->Ifs[j - 1] = t;
+      for (ULONG k = 0; k < n->AddressCount; k++) {
+        n->Addresses[k].If = n->Addresses[k].If == j ? j - 1
+          : n->Addresses[k].If == j - 1 ? j
+          : n->Addresses[k].If;
+      }
+      for (ULONG k = 0; k < n->RouteCount; k++) {
+        n->Routes[k].If = n->Routes[k].If == j ? j - 1
+          : n->Routes[k].If == j - 1 ? j
+          : n->Routes[k].If;
+      }
+      for (ULONG k = 0; k < n->GroupCount; k++) {
+        n->Groups[k].If = n->Groups[k].If == j ? j - 1
+          : n->Groups[k].If == j - 1 ? j
+          : n->Groups[k].If;
+      }
+    }
+  }
+  if (neighbor_count) {
+    NSI_NEIGHBOR *nb_list = zeroed(neighbor_count * sizeof(NSI_NEIGHBOR));
+    ULONG nb_count = 0;
+    for (ULONG i = 0; nb_list && i < neighbor_count; i++) {
+      const MIME_AFD_NEIGHBOR *h = &neighbors[i];
+      ULONG at = 0;
+      const NSI_IF *a = if_by_index(n, h->Index, &at);
+      if (!a || a->Loopback || !h->MacLength || h->MacLength > 8) {
+        continue;
+      }
+      ULONG family = h->Address.Family;
+      if (family != NSI_AF_INET && family != NSI_AF_INET6) {
+        continue;
+      }
+      ULONG len = length_of(family);
+      const UCHAR *bytes =
+        family == NSI_AF_INET ? h->Address.Data + 2 : h->Address.Data + 6;
+      BOOLEAN dup = FALSE;
+      for (ULONG k = 0; k < nb_count; k++) {
+        if (nb_list[k].If == at && nb_list[k].Family == family &&
+            !memcmp(nb_list[k].Bytes, bytes, len)) {
+          dup = TRUE;
+          break;
         }
+      }
+      if (dup) {
+        continue;
+      }
+      UCHAR state = h->State;
+      /* host netconfig.c encodes probe..permanent as 3..7 vs windows 2..6. */
+      if (state >= 3 && state <= 7) {
+        state--;
+      }
+      else if (state > 6) {
+        state = 5;
+      }
+      NSI_NEIGHBOR *dst = &nb_list[nb_count++];
+      dst->Family = (UCHAR)family;
+      dst->State = state;
+      dst->Flags = h->Flags;
+      dst->MacLength = h->MacLength;
+      memcpy(dst->Mac, h->Mac, h->MacLength);
+      memcpy(dst->Bytes, bytes, len);
+      dst->If = at;
     }
-    for (ULONG i = 0; i < n->AddressCount; i++)
-        n->Addresses[i].Scope = zone_of(&n->Ifs[n->Addresses[i].If], n->Addresses[i].Family, n->Addresses[i].Bytes);
-    n->Taken = KeQueryInterruptTime();
-    return TRUE;
+    if (nb_list && !nb_count) {
+      ExFreePool(nb_list);
+      nb_list = nullptr;
+    }
+    *nb_out = nb_list;
+    *nb_count_out = nb_count;
+  }
+  if (c) {
+    ExFreePool(c);
+  }
+  for (ULONG i = 0; i < n->AddressCount; i++) {
+    n->Addresses[i].Scope = zone_of(
+      &n->Ifs[n->Addresses[i].If], n->Addresses[i].Family,
+      n->Addresses[i].Bytes);
+  }
+  n->Taken = KeQueryInterruptTime();
+  return TRUE;
 }
 
 const NSI_NET *NsiNetCurrent(BOOLEAN fresh, ULONG module)
 {
-    if (!g_built || fresh || KeQueryInterruptTime() - g_net.Taken > 5000000) {
-        NSI_NET next;
-        if (build(&next)) {
-            if (g_built)
-                release(&g_net);
-            g_net = next;
-            g_built = TRUE;
-            NetbtSync(&g_net);
-            NdisSync(&g_net);
-        }
+  if (!g_built || fresh || KeQueryInterruptTime() - g_net.Taken > 5000000) {
+    NSI_NET next;
+    NSI_NEIGHBOR *next_nb = nullptr;
+    ULONG next_nb_count = 0;
+    if (build(&next, &next_nb, &next_nb_count)) {
+      if (g_built) {
+        release(&g_net);
+      }
+      if (g_neighbors) {
+        ExFreePool(g_neighbors);
+      }
+      g_net = next;
+      g_neighbors = next_nb;
+      g_neighbor_count = next_nb_count;
+      g_built = TRUE;
+      NetbtSync(&g_net);
+      NdisSync(&g_net);
     }
-    /* the sockets are read for the modules that tell them, and at each request: a program looks for the socket it
-       has just bound. */
-    if (g_built && (module == NSI_MODULE_TCP || module == NSI_MODULE_UDP)) {
-        if (g_net.Sockets)
-            ExFreePool(g_net.Sockets);
-        g_net.SocketCount = AfdCopySockets(&g_net.Sockets);
+  }
+  if (g_built && (module == NSI_MODULE_TCP || module == NSI_MODULE_UDP)) {
+    if (g_net.Sockets) {
+      ExFreePool(g_net.Sockets);
     }
-    return g_built ? &g_net : nullptr;
+    g_net.SocketCount = AfdCopySockets(&g_net.Sockets);
+  }
+  return g_built ? &g_net : nullptr;
 }
 
 BOOLEAN NsiNetAdapterInfoByGuid(const GUID *guid, NSI_ADAPTER_INFO *out)
@@ -1303,32 +1415,115 @@ static NTSTATUS best_route(const NSI_NET *net, ULONG module, ULONG table, const 
     return STATUS_SUCCESS;
 }
 
-/*
- * a neighbor asked for by address, which windows resolves on the link. the link is the host's and its neighbors out of
- * reach: an address of the interface itself is permanent with the interface's hardware address, any other is as
- * unreachable as after requests nobody answered.
- */
-static NTSTATUS resolve_neighbor(const NSI_NET *net, ULONG module, ULONG table, const UCHAR *key, PUCHAR rw,
-                                 PUCHAR dynamic, PUCHAR fixed)
+static void neighbor_fill(
+  const NSI_NET *net, const NSI_NEIGHBOR *nb, PUCHAR key, PUCHAR rw,
+  PUCHAR dynamic, PUCHAR fixed)
 {
-    ULONG family = family_of(module);
-    ULONG64 luid;
-    memcpy(&luid, key, 8);
-    const NSI_IF *a = if_by_luid(net, luid);
-    if (!a)
-        return STATUS_NSI_NOT_FOUND;
+  const NSI_IF *a = &net->Ifs[nb->If];
+  if (key) {
+    memcpy(key, &a->Luid, 8);
+    memcpy(key + 8, &a->Luid, 8);
+    memcpy(key + 16, nb->Bytes, length_of(nb->Family));
+  }
+  if (rw) {
+    memcpy(rw, nb->Mac, nb->MacLength);
+  }
+  if (dynamic) {
+    USHORT mac_len = nb->MacLength;
+    put32(dynamic, 0, nb->State);
+    put32(dynamic, 4, 0);
+    dynamic[8] = (nb->Flags & 1) ? 1 : 0;
+    dynamic[9] = ((nb->Flags & 2) || nb->State == 0) ? 1 : 0;
+    memcpy(dynamic + 10, &mac_len, sizeof(mac_len));
+    put32(dynamic, 12, 1);
+  }
+  if (fixed) {
     put32(fixed, 0, a->Index);
-    for (ULONG i = 0; i < net->AddressCount; i++) {
-        const NSI_ADDRESS *e = &net->Addresses[i];
-        if (&net->Ifs[e->If] != a || e->Family != family || memcmp(e->Bytes, key + 16, length_of(family)))
-            continue;
-        memcpy(rw, a->Mac, a->MacLength);
-        put32(dynamic, 0, 6);
-        dynamic[10] = (UCHAR)a->MacLength;
-        return STATUS_SUCCESS;
+  }
+}
+
+static ULONG neighbor_count(const NSI_NET *net, ULONG module, ULONG table)
+{
+  ULONG family = family_of(module);
+  ULONG count = 0;
+  for (ULONG i = 0; i < g_neighbor_count; i++) {
+    count += g_neighbors[i].Family == family;
+  }
+  return count;
+}
+
+static void neighbor_object(
+  const NSI_NET *net, ULONG module, ULONG table, ULONG i, PUCHAR key,
+  PUCHAR rw, PUCHAR dynamic, PUCHAR fixed)
+{
+  ULONG family = family_of(module);
+  for (ULONG k = 0; k < g_neighbor_count; k++) {
+    if (g_neighbors[k].Family == family && !i--) {
+      neighbor_fill(net, &g_neighbors[k], key, rw, dynamic, fixed);
+      return;
     }
-    dynamic[9] = 1;
+  }
+}
+
+static NTSTATUS neighbor_get(
+  const NSI_NET *net, ULONG module, ULONG table, const UCHAR *key, PUCHAR rw,
+  PUCHAR dynamic, PUCHAR fixed)
+{
+  ULONG family = family_of(module);
+  ULONG len = length_of(family);
+  ULONG64 luid;
+  memcpy(&luid, key, 8);
+  const NSI_IF *a = if_by_luid(net, luid);
+  if (!a) {
+    return STATUS_NSI_NOT_FOUND;
+  }
+  for (ULONG i = 0; i < g_neighbor_count; i++) {
+    const NSI_NEIGHBOR *nb = &g_neighbors[i];
+    if (&net->Ifs[nb->If] == a && nb->Family == family &&
+        !memcmp(nb->Bytes, key + 16, len)) {
+      neighbor_fill(net, nb, nullptr, rw, dynamic, fixed);
+      return STATUS_SUCCESS;
+    }
+  }
+  return STATUS_NSI_NOT_FOUND;
+}
+
+static NTSTATUS resolve_neighbor(
+  const NSI_NET *net, ULONG module, ULONG table, const UCHAR *key, PUCHAR rw,
+  PUCHAR dynamic, PUCHAR fixed)
+{
+  ULONG family = family_of(module);
+  ULONG len = length_of(family);
+  ULONG64 luid;
+  memcpy(&luid, key, 8);
+  const NSI_IF *a = if_by_luid(net, luid);
+  if (!a) {
+    return STATUS_NSI_NOT_FOUND;
+  }
+  for (ULONG i = 0; i < g_neighbor_count; i++) {
+    const NSI_NEIGHBOR *nb = &g_neighbors[i];
+    if (&net->Ifs[nb->If] == a && nb->Family == family &&
+        !memcmp(nb->Bytes, key + 16, len)) {
+      neighbor_fill(net, nb, nullptr, rw, dynamic, fixed);
+      return STATUS_SUCCESS;
+    }
+  }
+  put32(fixed, 0, a->Index);
+  put32(dynamic, 12, 1);
+  for (ULONG i = 0; i < net->AddressCount; i++) {
+    const NSI_ADDRESS *e = &net->Addresses[i];
+    if (&net->Ifs[e->If] != a || e->Family != family ||
+        memcmp(e->Bytes, key + 16, len)) {
+      continue;
+    }
+    USHORT mac_len = (USHORT)a->MacLength;
+    memcpy(rw, a->Mac, a->MacLength);
+    put32(dynamic, 0, 6);
+    memcpy(dynamic + 10, &mac_len, sizeof(mac_len));
     return STATUS_SUCCESS;
+  }
+  dynamic[9] = 1;
+  return STATUS_SUCCESS;
 }
 
 /*
@@ -1398,7 +1593,9 @@ static NTSTATUS ip_stats(const NSI_NET *net, ULONG module, ULONG table, const UC
     [NSI_IP_ANYCAST] = {key_address, 0, 0, 0, NSI_T_SORT, none, no_object},                                          \
     [NSI_IP_MULTICAST] = {key_address, 0, 12, 4, NSI_T_SORT, group_count, group_object},                             \
     [NSI_IP_UNICAST] = {key_address, 28, 8, 8, NSI_T_SORT, address_count, address_object},                           \
-    [NSI_IP_NEIGHBOR] = {key_address + 8, 32, 16, 4, NSI_T_SORT, none, no_object, nullptr, neighbor_set},            \
+    [NSI_IP_NEIGHBOR] = {key_address + 8, 32, 16, 4, NSI_T_SORT,             \
+                         neighbor_count, neighbor_object, neighbor_get,      \
+                         neighbor_set},                                      \
     [NSI_IP_PATH] = {path_key, 8, path_dynamic, 0, NSI_T_SORT, none, no_object},                                     \
     [15] = {key_address, 0, 0, 0, 0, none, no_object},                                                               \
     [NSI_IP_FORWARD] = {key_route, 32, v4 ? 20 : 32, 8, NSI_T_SORT, route_count, route_object},                      \
@@ -1487,25 +1684,37 @@ static void socket_object(const NSI_NET *net, ULONG module, ULONG table, ULONG i
         }
     }
     endpoint(key, &k->Local, k->Family);
-    /* windows tells the creation of the endpoint; the connection's start is the nearest the socket driver keeps. */
-    ULONG64 created = g_boot_time + k->ConnectTime;
-    if (module == NSI_MODULE_UDP) {
-        NSI_UDP_STATIC *s = (NSI_UDP_STATIC *)fixed_bytes;
-        s->ProcessId = k->ProcessId;
-        s->CreateTime = created;
-        s->Flags = 1;
-        return;
+  ULONG64 created = g_boot_time + k->ConnectTime;
+  ULONG64 module_info = 0;
+  if (k->ProcessId) {
+    PEPROCESS proc = nullptr;
+    if (NT_SUCCESS(PsLookupProcessByProcessId(
+          (HANDLE)(ULONG_PTR)k->ProcessId, &proc))) {
+      if (!k->ConnectTime && proc->CreateTime) {
+        created = proc->CreateTime;
+      }
+      ObDereferenceObject(proc);
     }
-    endpoint(key + 28, &k->Remote, k->Family);
-    NSI_TCP_DYNAMIC *d = (NSI_TCP_DYNAMIC *)dynamic_bytes;
-    d->State = tcp_state(k);
-    if (d->State == TCP_STATE_LISTEN) {
-        d->Unknown[0] = 1;
-        d->Unknown[2] = 6;
-    }
-    NSI_TCP_STATIC *s = (NSI_TCP_STATIC *)fixed_bytes;
+  }
+  if (module == NSI_MODULE_UDP) {
+    NSI_UDP_STATIC *s = (NSI_UDP_STATIC *)fixed_bytes;
     s->ProcessId = k->ProcessId;
     s->CreateTime = created;
+    s->Flags = 1;
+    s->ModuleInfo = module_info;
+    return;
+  }
+  endpoint(key + 28, &k->Remote, k->Family);
+  NSI_TCP_DYNAMIC *d = (NSI_TCP_DYNAMIC *)dynamic_bytes;
+  d->State = tcp_state(k);
+  if (d->State == TCP_STATE_LISTEN) {
+    d->Unknown[0] = 1;
+    d->Unknown[2] = 6;
+  }
+  NSI_TCP_STATIC *s = (NSI_TCP_STATIC *)fixed_bytes;
+  s->ProcessId = k->ProcessId;
+  s->CreateTime = created;
+  s->ModuleInfo = module_info;
 }
 
 /* the retransmission algorithm and its bounds as windows tells them, then the open connections. */

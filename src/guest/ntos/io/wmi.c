@@ -1,4 +1,5 @@
 #include "../ntos.h"
+#include "../ex/firmware.h"
 
 /*
  * the wmi of kernel mode: drivers register their devices as data providers, the i/o manager asks each for the guids
@@ -34,13 +35,13 @@
 #define WNODE_FLAG_ALL_DATA 0x00000001
 #define WNODE_FLAG_SINGLE_INSTANCE 0x00000002
 #define WNODE_FLAG_SINGLE_ITEM 0x00000004
+#define WNODE_FLAG_FIXED_INSTANCE_SIZE 0x00000010
 #define WNODE_FLAG_TOO_SMALL 0x00000020
 #define WNODE_FLAG_INTERNAL 0x00000100
 #define WNODE_FLAG_METHOD_ITEM 0x00008000
 #define WNODE_FLAG_TRACED_GUID 0x00020000
 #define WNODE_FLAG_LOG_WNODE 0x00040000
 
-#define WMIGUID_QUERY 0x0001
 #define WMIGUID_NOTIFICATION 0x0004
 #define STATUS_WMI_GUID_NOT_FOUND_ ((NTSTATUS)0xC0000295L)
 #define STATUS_WMI_INSTANCE_NOT_FOUND_ ((NTSTATUS)0xC0000296L)
@@ -536,8 +537,537 @@ static POBJECT_TYPE guid_type(void)
  * WmipOpenBlock: a block for events may be opened before any provider serves its guid; one for queries needs a
  * provider that serves the guid with data.
  */
+static const GUID g_smbios_raw_guid = {
+  0x8f680850u, 0xa584u, 0x11d1u,
+  {0xbf, 0x38, 0x00, 0xa0, 0xc9, 0x06, 0x29, 0x10},
+};
+static const GUID g_smbios_sysinfo_guid = {
+  0x98a2b9d7u, 0x94ddu, 0x496au,
+  {0x84, 0x7e, 0x67, 0xa5, 0x55, 0x7a, 0x59, 0xf2},
+};
+static const GUID g_wmi_monitor_id_guid = {
+  0x671a8285u, 0x4edbu, 0x4caeu,
+  {0x99, 0xfe, 0x69, 0xa1, 0x5c, 0x48, 0xc0, 0xbc},
+};
+static volatile LONG g_builtin_wmi_state;
+
+typedef struct _WNODE_ALL_DATA_FIXED {
+  WNODE_HEADER WnodeHeader;
+  ULONG DataBlockOffset;
+  ULONG InstanceCount;
+  ULONG OffsetInstanceNameOffsets;
+  ULONG FixedInstanceSize;
+} WNODE_ALL_DATA_FIXED;
+MIME_STATIC_ASSERT(sizeof(WNODE_ALL_DATA_FIXED) == 0x40, "WNODE_ALL_DATA");
+
+typedef struct _OFFSETINSTANCEDATAANDLENGTH {
+  ULONG OffsetInstanceData;
+  ULONG LengthInstanceData;
+} OFFSETINSTANCEDATAANDLENGTH;
+
+typedef struct _WNODE_ALL_DATA_VAR {
+  WNODE_HEADER WnodeHeader;
+  ULONG DataBlockOffset;
+  ULONG InstanceCount;
+  ULONG OffsetInstanceNameOffsets;
+  OFFSETINSTANCEDATAANDLENGTH OffsetInstanceDataAndLength[];
+} WNODE_ALL_DATA_VAR;
+MIME_FIELD_AT(WNODE_ALL_DATA_VAR, OffsetInstanceDataAndLength, 0x3c);
+
+typedef struct _WMI_MONITOR_ID {
+  USHORT ProductCodeID[16];
+  USHORT SerialNumberID[16];
+  USHORT ManufacturerName[16];
+  UCHAR WeekOfManufacture;
+  UCHAR Reserved;
+  USHORT YearOfManufacture;
+  USHORT UserFriendlyNameLength;
+  USHORT UserFriendlyName[14];
+} __attribute__((packed)) WMI_MONITOR_ID;
+MIME_STATIC_ASSERT(sizeof(WMI_MONITOR_ID) == 0x82, "WMI_MONITOR_ID");
+
+static const UCHAR *smbios_raw_data(PULONG length_out)
+{
+  if (!HalBootInfo->firmware_phys ||
+      HalBootInfo->firmware_size < sizeof(MimeFirmware))
+    return nullptr;
+  const MimeFirmware *fw =
+    (const MimeFirmware *)HalPhysmap(HalBootInfo->firmware_phys);
+  if (!fw || fw->magic != MIME_FIRMWARE_MAGIC ||
+      fw->smbios_length <= sizeof(MimeFirmwareSmbios) ||
+      (ULONG64)fw->smbios_offset + fw->smbios_length >
+        HalBootInfo->firmware_size)
+    return nullptr;
+  *length_out = fw->smbios_length;
+  return (const UCHAR *)fw + fw->smbios_offset;
+}
+
+static const char *smbios_get_str(const UCHAR *entry, const UCHAR *end,
+                                  UCHAR idx, PULONG out_len)
+{
+  *out_len = 0;
+  if (!idx || entry + 2 > end)
+    return nullptr;
+  const UCHAR *p = entry + entry[1];
+  for (UCHAR cur = 1; p < end && *p; cur++) {
+    const char *start = (const char *)p;
+    while (p < end && *p)
+      p++;
+    if (cur == idx) {
+      ULONG len = (ULONG)((const char *)p - start);
+      while (len && start[len - 1] == ' ')
+        len--;
+      *out_len = len;
+      return start;
+    }
+    if (p < end)
+      p++;
+  }
+  return nullptr;
+}
+
+/*
+ * MS_SystemInformation stores 11 counted UTF-16LE strings followed by four
+ * BIOS and EC release bytes. Each length includes the null terminator.
+ */
+static ULONG smbios_build_sysinfo(const UCHAR *raw, ULONG raw_len,
+                                  PUCHAR out, ULONG cap)
+{
+  if (raw_len <= sizeof(MimeFirmwareSmbios))
+    return 0;
+  const UCHAR *p = raw + sizeof(MimeFirmwareSmbios);
+  const UCHAR *end = raw + raw_len;
+
+  const char *strs[11] = {};
+  ULONG lens[11] = {};
+  UCHAR versions[4] = {};
+
+  while (p + 4 <= end) {
+    UCHAR type = p[0];
+    UCHAR flen = p[1];
+    if (flen < 4 || p + flen > end)
+      break;
+    const UCHAR *next = p + flen;
+    while (next + 1 < end && (next[0] || next[1]))
+      next++;
+    const UCHAR *entry_end = (next + 2 <= end) ? next + 2 : end;
+
+    if (type == 0) {
+      if (flen > 0x08)
+        strs[3] = smbios_get_str(p, entry_end, p[0x08], &lens[3]);
+      if (flen > 0x04)
+        strs[4] = smbios_get_str(p, entry_end, p[0x04], &lens[4]);
+      if (flen > 0x05)
+        strs[5] = smbios_get_str(p, entry_end, p[0x05], &lens[5]);
+      if (flen > 0x17) {
+        versions[0] = p[0x14];
+        versions[1] = p[0x15];
+        versions[2] = p[0x16];
+        versions[3] = p[0x17];
+      }
+    }
+    else if (type == 1) {
+      if (flen > 0x1a)
+        strs[6] = smbios_get_str(p, entry_end, p[0x1a], &lens[6]);
+      if (flen > 0x04)
+        strs[7] = smbios_get_str(p, entry_end, p[0x04], &lens[7]);
+      if (flen > 0x05)
+        strs[8] = smbios_get_str(p, entry_end, p[0x05], &lens[8]);
+      if (flen > 0x19)
+        strs[9] = smbios_get_str(p, entry_end, p[0x19], &lens[9]);
+      if (flen > 0x06)
+        strs[10] = smbios_get_str(p, entry_end, p[0x06], &lens[10]);
+    }
+    else if (type == 2) {
+      if (flen > 0x04)
+        strs[0] = smbios_get_str(p, entry_end, p[0x04], &lens[0]);
+      if (flen > 0x05)
+        strs[1] = smbios_get_str(p, entry_end, p[0x05], &lens[1]);
+      if (flen > 0x06)
+        strs[2] = smbios_get_str(p, entry_end, p[0x06], &lens[2]);
+    }
+    else if (type == 127) {
+      break;
+    }
+
+    p = entry_end;
+  }
+
+  ULONG total = 4;
+  for (ULONG i = 0; i < 11; i++)
+    total += sizeof(USHORT) + (lens[i] + 1u) * sizeof(WCHAR);
+
+  if (!out || cap < total)
+    return total;
+
+  ULONG at = 0;
+  for (ULONG i = 0; i < 11; i++) {
+    USHORT blen = (USHORT)((lens[i] + 1u) * sizeof(WCHAR));
+    *(PUSHORT)(out + at) = blen;
+    at += sizeof(USHORT);
+    for (ULONG j = 0; j < lens[i]; j++) {
+      *(PUSHORT)(out + at) = (USHORT)(UCHAR)strs[i][j];
+      at += sizeof(WCHAR);
+    }
+    *(PUSHORT)(out + at) = 0;
+    at += sizeof(WCHAR);
+  }
+  memcpy(out + at, versions, sizeof(versions));
+  return total;
+}
+
+static NTSTATUS NTAPI smbios_wmi_entry(UCHAR action, PVOID data_path,
+                                       ULONG size, PVOID buffer, PVOID context,
+                                       PULONG returned)
+{
+  (void)context;
+  *returned = 0;
+
+  if (action == IRP_MN_REGINFO_EX || action == IRP_MN_REGINFO) {
+    ULONG need = sizeof(WMIREGINFOW) + 2 * sizeof(WMIREGGUIDW);
+    if (size < need) {
+      if (size >= sizeof(ULONG))
+        *(PULONG)buffer = need;
+      *returned = sizeof(ULONG);
+      return STATUS_BUFFER_TOO_SMALL;
+    }
+    WMIREGINFOW *reg = buffer;
+    memset(reg, 0, need);
+    reg->BufferSize = need;
+    reg->GuidCount = 2;
+    reg->WmiRegGuid[0].Guid = g_smbios_raw_guid;
+    reg->WmiRegGuid[0].InstanceCount = 1;
+    reg->WmiRegGuid[1].Guid = g_smbios_sysinfo_guid;
+    reg->WmiRegGuid[1].InstanceCount = 1;
+    *returned = need;
+    return STATUS_SUCCESS;
+  }
+
+  if (!data_path)
+    return STATUS_WMI_GUID_NOT_FOUND_;
+  BOOLEAN is_raw = !memcmp(data_path, &g_smbios_raw_guid, sizeof(GUID));
+  BOOLEAN is_sysinfo = !memcmp(data_path, &g_smbios_sysinfo_guid, sizeof(GUID));
+  if (!is_raw && !is_sysinfo)
+    return STATUS_WMI_GUID_NOT_FOUND_;
+
+  ULONG raw_len = 0;
+  const UCHAR *raw = smbios_raw_data(&raw_len);
+  if (!raw)
+    return STATUS_WMI_GUID_NOT_FOUND_;
+
+  ULONG data_len = is_raw ? raw_len : smbios_build_sysinfo(raw, raw_len, nullptr, 0);
+  if (!data_len)
+    return STATUS_WMI_GUID_NOT_FOUND_;
+
+  if (action == IRP_MN_QUERY_ALL_DATA) {
+    static const WCHAR inst_name[] = L"SMBiosData";
+    ULONG name_bytes = (ULONG)(sizeof(inst_name) - sizeof(WCHAR));
+    ULONG data_off = 0x48u;
+    ULONG offs_at = (data_off + data_len + 3u) & ~3u;
+    ULONG name_at = offs_at + sizeof(ULONG);
+    ULONG need = name_at + sizeof(USHORT) + name_bytes;
+    PWNODE_HEADER w = buffer;
+
+    if (size < need) {
+      w->BufferSize = sizeof(WNODE_TOO_SMALL);
+      w->Flags |= WNODE_FLAG_TOO_SMALL;
+      ((WNODE_TOO_SMALL *)w)->SizeNeeded = need;
+      *returned = sizeof(WNODE_TOO_SMALL);
+      return STATUS_SUCCESS;
+    }
+
+    WNODE_ALL_DATA_FIXED *ad = buffer;
+    memset((PUCHAR)ad + sizeof(WNODE_HEADER), 0, need - sizeof(WNODE_HEADER));
+    ad->WnodeHeader.BufferSize = need;
+    ad->WnodeHeader.Flags = WNODE_FLAG_ALL_DATA |
+      WNODE_FLAG_FIXED_INSTANCE_SIZE;
+    ad->DataBlockOffset = data_off;
+    ad->InstanceCount = 1;
+    ad->OffsetInstanceNameOffsets = offs_at;
+    ad->FixedInstanceSize = data_len;
+    if (is_raw)
+      memcpy((PUCHAR)ad + data_off, raw, data_len);
+    else
+      smbios_build_sysinfo(raw, raw_len, (PUCHAR)ad + data_off, data_len);
+    *(PULONG)((PUCHAR)ad + offs_at) = name_at;
+    *(PUSHORT)((PUCHAR)ad + name_at) = (USHORT)name_bytes;
+    memcpy((PUCHAR)ad + name_at + sizeof(USHORT), inst_name, name_bytes);
+    *returned = need;
+    return STATUS_SUCCESS;
+  }
+
+  if (action == IRP_MN_QUERY_SINGLE_INSTANCE) {
+    PWNODE_HEADER w = buffer;
+    PULONG fields = (PULONG)(w + 1);
+    ULONG data_off = fields[2];
+    ULONG need = data_off + data_len;
+    if (size < need) {
+      w->BufferSize = sizeof(WNODE_TOO_SMALL);
+      w->Flags |= WNODE_FLAG_TOO_SMALL;
+      ((WNODE_TOO_SMALL *)w)->SizeNeeded = need;
+      *returned = sizeof(WNODE_TOO_SMALL);
+      return STATUS_SUCCESS;
+    }
+    fields[3] = data_len;
+    if (is_raw)
+      memcpy((PUCHAR)w + data_off, raw, data_len);
+    else
+      smbios_build_sysinfo(raw, raw_len, (PUCHAR)w + data_off, data_len);
+    w->BufferSize = need;
+    *returned = need;
+    return STATUS_SUCCESS;
+  }
+
+  return STATUS_NOT_SUPPORTED;
+}
+
+static ULONG monitor_edid_count(void)
+{
+  if (HalBootInfo->monitor_edid_count > 0) {
+    ULONG n = HalBootInfo->monitor_edid_count;
+    return n > MIME_BOOT_EDIDS ? MIME_BOOT_EDIDS : n;
+  }
+  if (HalBootInfo->monitor_edid_size >= 128)
+    return 1;
+  return 0;
+}
+
+static const UCHAR *monitor_edid_at(ULONG index)
+{
+  if (HalBootInfo->monitor_edid_count > 0) {
+    if (index >= HalBootInfo->monitor_edid_count || index >= MIME_BOOT_EDIDS)
+      return nullptr;
+    if (HalBootInfo->monitor_edids[index].size < 128)
+      return nullptr;
+    return HalBootInfo->monitor_edids[index].data;
+  }
+  if (index == 0 && HalBootInfo->monitor_edid_size >= 128)
+    return HalBootInfo->monitor_edid;
+  return nullptr;
+}
+
+static void monitor_fill_id(const UCHAR *edid, WMI_MONITOR_ID *out,
+                            WCHAR pnp_id[8])
+{
+  static const WCHAR hex[] = L"0123456789ABCDEF";
+  memset(out, 0, sizeof(*out));
+
+  ULONG maker = ((ULONG)edid[8] << 8) | edid[9];
+  WCHAR m0 = (WCHAR)('@' + ((maker >> 10) & 0x1Fu));
+  WCHAR m1 = (WCHAR)('@' + ((maker >> 5) & 0x1Fu));
+  WCHAR m2 = (WCHAR)('@' + (maker & 0x1Fu));
+  out->ManufacturerName[0] = m0;
+  out->ManufacturerName[1] = m1;
+  out->ManufacturerName[2] = m2;
+
+  ULONG prod = (ULONG)edid[10] | ((ULONG)edid[11] << 8);
+  out->ProductCodeID[0] = hex[(prod >> 12) & 0xFu];
+  out->ProductCodeID[1] = hex[(prod >> 8) & 0xFu];
+  out->ProductCodeID[2] = hex[(prod >> 4) & 0xFu];
+  out->ProductCodeID[3] = hex[prod & 0xFu];
+
+  if (pnp_id) {
+    pnp_id[0] = m0;
+    pnp_id[1] = m1;
+    pnp_id[2] = m2;
+    pnp_id[3] = out->ProductCodeID[0];
+    pnp_id[4] = out->ProductCodeID[1];
+    pnp_id[5] = out->ProductCodeID[2];
+    pnp_id[6] = out->ProductCodeID[3];
+    pnp_id[7] = 0;
+  }
+
+  BOOLEAN have_serial = FALSE;
+  for (ULONG at = 0x36; at + 18 <= 0x7E; at += 18) {
+    if (edid[at] || edid[at + 1] || edid[at + 2] || edid[at + 4])
+      continue;
+    if (edid[at + 3] == 0xFF && !have_serial) {
+      ULONG n = 0;
+      for (; n < 13 && edid[at + 5 + n] && edid[at + 5 + n] != '\n'; n++)
+        out->SerialNumberID[n] = edid[at + 5 + n];
+      while (n && out->SerialNumberID[n - 1] == ' ')
+        out->SerialNumberID[--n] = 0;
+      have_serial = n > 0;
+    }
+    else if (edid[at + 3] == 0xFC && !out->UserFriendlyNameLength) {
+      ULONG n = 0;
+      for (; n < 13 && edid[at + 5 + n] && edid[at + 5 + n] != '\n'; n++)
+        out->UserFriendlyName[n] = edid[at + 5 + n];
+      while (n && out->UserFriendlyName[n - 1] == ' ')
+        out->UserFriendlyName[--n] = 0;
+      if (n)
+        out->UserFriendlyNameLength = 13;
+    }
+  }
+
+  if (!have_serial) {
+    ULONG num = (ULONG)edid[12] | ((ULONG)edid[13] << 8) |
+      ((ULONG)edid[14] << 16) | ((ULONG)edid[15] << 24);
+    if (num) {
+      WCHAR rev[16];
+      ULONG n = 0;
+      while (num && n < 15) {
+        rev[n++] = (WCHAR)('0' + (num % 10u));
+        num /= 10u;
+      }
+      for (ULONG i = 0; i < n; i++)
+        out->SerialNumberID[i] = rev[n - 1 - i];
+    }
+  }
+
+  out->WeekOfManufacture = edid[16];
+  out->YearOfManufacture = (USHORT)(1990u + edid[17]);
+}
+
+static NTSTATUS NTAPI monitor_wmi_entry(UCHAR action, PVOID data_path,
+                                        ULONG size, PVOID buffer, PVOID context,
+                                        PULONG returned)
+{
+  (void)context;
+  *returned = 0;
+
+  ULONG count = monitor_edid_count();
+  if (!count)
+    return STATUS_WMI_GUID_NOT_FOUND_;
+
+  if (action == IRP_MN_REGINFO_EX || action == IRP_MN_REGINFO) {
+    ULONG need = sizeof(WMIREGINFOW) + sizeof(WMIREGGUIDW);
+    if (size < need) {
+      if (size >= sizeof(ULONG))
+        *(PULONG)buffer = need;
+      *returned = sizeof(ULONG);
+      return STATUS_BUFFER_TOO_SMALL;
+    }
+    WMIREGINFOW *reg = buffer;
+    memset(reg, 0, need);
+    reg->BufferSize = need;
+    reg->GuidCount = 1;
+    reg->WmiRegGuid[0].Guid = g_wmi_monitor_id_guid;
+    reg->WmiRegGuid[0].InstanceCount = count;
+    *returned = need;
+    return STATUS_SUCCESS;
+  }
+
+  if (!data_path || memcmp(data_path, &g_wmi_monitor_id_guid, sizeof(GUID)) != 0)
+    return STATUS_WMI_GUID_NOT_FOUND_;
+
+  if (action == IRP_MN_QUERY_ALL_DATA) {
+    WMI_MONITOR_ID ids[MIME_BOOT_EDIDS];
+    WCHAR names[MIME_BOOT_EDIDS][64];
+    ULONG name_lens[MIME_BOOT_EDIDS];
+    ULONG valid = 0;
+
+    for (ULONG i = 0; i < count && valid < MIME_BOOT_EDIDS; i++) {
+      const UCHAR *edid = monitor_edid_at(i);
+      if (!edid)
+        continue;
+      WCHAR pnp[8] = {};
+      monitor_fill_id(edid, &ids[valid], pnp);
+      int n = _snwprintf(names[valid], 63,
+                         L"DISPLAY\\%ls\\4&10000000&0&UID%u_0", pnp, valid);
+      if (n < 0)
+        n = 0;
+      name_lens[valid] = (ULONG)n * sizeof(WCHAR);
+      valid++;
+    }
+    if (!valid)
+      return STATUS_WMI_GUID_NOT_FOUND_;
+
+    ULONG hdr_end = sizeof(WNODE_ALL_DATA_VAR) +
+      valid * sizeof(OFFSETINSTANCEDATAANDLENGTH);
+    ULONG data_off = (hdr_end + 7u) & ~7u;
+    ULONG stride = (sizeof(WMI_MONITOR_ID) + 7u) & ~7u;
+    ULONG offs_at = data_off + valid * stride;
+    ULONG names_at = offs_at + valid * sizeof(ULONG);
+    ULONG cursor = names_at;
+    for (ULONG i = 0; i < valid; i++)
+      cursor += sizeof(USHORT) + name_lens[i];
+    ULONG need = cursor;
+    PWNODE_HEADER w = buffer;
+
+    if (size < need) {
+      w->BufferSize = sizeof(WNODE_TOO_SMALL);
+      w->Flags |= WNODE_FLAG_TOO_SMALL;
+      ((WNODE_TOO_SMALL *)w)->SizeNeeded = need;
+      *returned = sizeof(WNODE_TOO_SMALL);
+      return STATUS_SUCCESS;
+    }
+
+    WNODE_ALL_DATA_VAR *ad = buffer;
+    memset((PUCHAR)ad + sizeof(WNODE_HEADER), 0, need - sizeof(WNODE_HEADER));
+    ad->WnodeHeader.BufferSize = need;
+    ad->WnodeHeader.Flags = WNODE_FLAG_ALL_DATA;
+    ad->DataBlockOffset = data_off;
+    ad->InstanceCount = valid;
+    ad->OffsetInstanceNameOffsets = offs_at;
+
+    PULONG name_offs = (PULONG)((PUCHAR)ad + offs_at);
+    cursor = names_at;
+    for (ULONG i = 0; i < valid; i++) {
+      ULONG inst_off = data_off + i * stride;
+      ad->OffsetInstanceDataAndLength[i].OffsetInstanceData = inst_off;
+      ad->OffsetInstanceDataAndLength[i].LengthInstanceData =
+        sizeof(WMI_MONITOR_ID);
+      memcpy((PUCHAR)ad + inst_off, &ids[i], sizeof(WMI_MONITOR_ID));
+      name_offs[i] = cursor;
+      *(PUSHORT)((PUCHAR)ad + cursor) = (USHORT)name_lens[i];
+      memcpy((PUCHAR)ad + cursor + sizeof(USHORT), names[i], name_lens[i]);
+      cursor += sizeof(USHORT) + name_lens[i];
+    }
+    *returned = need;
+    return STATUS_SUCCESS;
+  }
+
+  if (action == IRP_MN_QUERY_SINGLE_INSTANCE) {
+    const UCHAR *edid = monitor_edid_at(0);
+    if (!edid)
+      return STATUS_WMI_INSTANCE_NOT_FOUND_;
+    PWNODE_HEADER w = buffer;
+    PULONG fields = (PULONG)(w + 1);
+    ULONG data_off = fields[2];
+    ULONG need = data_off + sizeof(WMI_MONITOR_ID);
+    if (size < need) {
+      w->BufferSize = sizeof(WNODE_TOO_SMALL);
+      w->Flags |= WNODE_FLAG_TOO_SMALL;
+      ((WNODE_TOO_SMALL *)w)->SizeNeeded = need;
+      *returned = sizeof(WNODE_TOO_SMALL);
+      return STATUS_SUCCESS;
+    }
+    WMI_MONITOR_ID id;
+    monitor_fill_id(edid, &id, nullptr);
+    fields[3] = sizeof(WMI_MONITOR_ID);
+    memcpy((PUCHAR)w + data_off, &id, sizeof(WMI_MONITOR_ID));
+    w->BufferSize = need;
+    *returned = need;
+    return STATUS_SUCCESS;
+  }
+
+  return STATUS_NOT_SUPPORTED;
+}
+
+static void ensure_builtin_wmi(void)
+{
+  if (__atomic_load_n(&g_builtin_wmi_state, __ATOMIC_ACQUIRE) == 2)
+    return;
+  LONG expected = 0;
+  if (__atomic_compare_exchange_n(&g_builtin_wmi_state, &expected, 1, FALSE,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    ULONG len = 0;
+    if (smbios_raw_data(&len))
+      IoWMIRegistrationControl((PDEVICE_OBJECT)(PVOID)smbios_wmi_entry,
+                               WMIREG_ACTION_REGISTER | WMIREG_FLAG_CALLBACK);
+    if (monitor_edid_count())
+      IoWMIRegistrationControl((PDEVICE_OBJECT)(PVOID)monitor_wmi_entry,
+                               WMIREG_ACTION_REGISTER | WMIREG_FLAG_CALLBACK);
+    __atomic_store_n(&g_builtin_wmi_state, 2, __ATOMIC_RELEASE);
+  }
+  while (__atomic_load_n(&g_builtin_wmi_state, __ATOMIC_ACQUIRE) != 2)
+    KiPause();
+}
+
 NTSTATUS NTAPI IoWMIOpenBlock(const GUID *guid, ULONG access, PVOID *object)
 {
+    ensure_builtin_wmi();
     POBJECT_TYPE type = guid_type();
     if (!type)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1032,7 +1562,6 @@ NTSTATUS NTAPI IoWMIAllocateInstanceIds(const GUID *guid, ULONG count, PULONG fi
 #define MAXLOGGERS 64
 #define STATUS_NOT_FOUND_ ((NTSTATUS)0xC0000225L)
 #define STATUS_INVALID_DEVICE_STATE_ ((NTSTATUS)0xC00000A3L)
-#define STATUS_INVALID_INFO_CLASS_ ((NTSTATUS)0xC0000003L)
 
 typedef enum _TRACE_INFORMATION_CLASS {
     TraceIdClass,

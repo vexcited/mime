@@ -1,11 +1,12 @@
 /*
  * what \GLOBAL?? holds on windows besides the drive letters: the interfaces of the hardware, each a link named by the
  * instance of its device and the class of the interface, and the names drivers give their control devices. measured
- * on windows 11 26300, where the directory lists 146 links and most are interfaces. the classes below are the ones
+ * on windows 11, where the directory lists 146 links and most are interfaces. the classes below are the ones
  * windows' own drivers register for each kind of device there.
  */
 #define MIME_KERNEL_PNP
 #include "../ntos.h"
+#include "../processor.h"
 #include <mime/pnp.h>
 
 #define SYSTEM_CLASS L"{4d36e97d-e325-11ce-bfc1-08002be10318}"
@@ -130,7 +131,7 @@ static void processors(void)
         *stepping = 0;
     underscores(model);
     underscores(brand);
-    BOOLEAN amd = !wcscmp(vendor, L"AuthenticAMD");
+    KI_PROCESSOR_DEVICE processor = KiProcessorDevice();
     /* the ids go from the model to the architecture, each with the bus and as a bare one. */
     ULONG at = 0;
     WCHAR id[128] = {};
@@ -148,9 +149,9 @@ static void processors(void)
     for (ULONG cpu = 0; cpu < HalBootInfo->cpu_count; cpu++) {
         WCHAR instance[200] = {}, target[32];
         _snwprintf(instance, RTL_NUMBER_OF(instance) - 1, L"ACPI\\%ls_-_%ls_-_%ls\\_%u", vendor, model, brand, cpu);
-        device(instance, L"ACPI_HAL\\PNP0C08\\0", amd ? L"AMD Processor" : L"Intel Processor", hardware,
-               L"ACPI\\Processor\0", L"Processor", PROCESSOR_CLASS, amd ? L"Advanced Micro Devices" : L"Intel",
-               amd ? L"AmdPPM" : L"intelppm", friendly);
+        device(instance, L"ACPI_HAL\\PNP0C08\\0", processor.description,
+               hardware, L"ACPI\\Processor\0", L"Processor", PROCESSOR_CLASS,
+               processor.manufacturer, processor.service, friendly);
         pdo(cpu < 4 ? 0x1b + cpu : 0x40 + cpu, target, RTL_NUMBER_OF(target));
         interfaces(instance, target, IF_PROCESSOR, IF_COOLING, nullptr, nullptr);
     }
@@ -290,10 +291,21 @@ static void storage(void)
 
     const IOP_PCI_DEVICE *controller = disk_controller();
     PCWSTR parent = L"ACPI\\PNP0A08\\0";
-    WCHAR prefix[32] = L"5&2f0c7c9c&0";
+    WCHAR prefix[32] = {};
     if (controller) {
-        parent = controller->Instance;
-        IopParentIdPrefix(parent, controller->Level, prefix, RTL_NUMBER_OF(prefix));
+      parent = controller->Instance;
+      IopParentIdPrefix(parent, controller->Level, prefix,
+                        RTL_NUMBER_OF(prefix));
+    }
+    else {
+      ULONG64 h = 0xCBF29CE484222325ull ^ HalBootInfo->install_filetime;
+      for (ULONG i = 0; i < sizeof(d->serial) && d->serial[i]; i++)
+        h = (h ^ (UCHAR)d->serial[i]) * 0x100000001B3ull;
+      for (ULONG i = 0; i < sizeof(d->model) && d->model[i]; i++)
+        h = (h ^ (UCHAR)d->model[i]) * 0x100000001B3ull;
+      ULONG pid = (ULONG)(h ^ (h >> 32));
+      _snwprintf(prefix, RTL_NUMBER_OF(prefix) - 1, L"5&%08x&0",
+                 pid ? pid : 0x10000001u);
     }
     WCHAR disk[160] = {};
     _snwprintf(disk, RTL_NUMBER_OF(disk) - 1, L"SCSI\\Disk&Ven_%ls&Prod_%ls\\%ls&000000", ven, prod, prefix);
@@ -314,40 +326,57 @@ static void storage(void)
            L"(Standard disk drives)", L"disk", friendly);
     interfaces(disk, L"\\Device\\Harddisk0", IF_DISK, nullptr, nullptr, nullptr);
     GUID disk_guid;
-    {
-        UCHAR b[16];
-        memcpy(b, HalBootInfo->system_uuid, 16);
-        b[6] = (UCHAR)((b[6] & 0x0Fu) | 0x40u);
-        b[8] = (UCHAR)((b[8] & 0x3Fu) | 0x80u);
-        memcpy(&disk_guid, b, 16);
-    }
+    MimeGptDiskGuid(d, (uint8_t *)&disk_guid);
     for (ULONG n = 1; n <= 2; n++) {
-        WCHAR instance[96] = {}, target[40] = {}, name[80] = {};
-        _snwprintf(target, RTL_NUMBER_OF(target) - 1, L"\\Device\\HarddiskVolume%u", n);
-        if (!exists(target))
-            continue;
-        _snwprintf(instance, RTL_NUMBER_OF(instance) - 1,
-                   L"STORAGE\\Volume\\{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}#%016llX", disk_guid.Data1,
-                   disk_guid.Data2, disk_guid.Data3, disk_guid.Data4[0], disk_guid.Data4[1], disk_guid.Data4[2],
-                   disk_guid.Data4[3], disk_guid.Data4[4], disk_guid.Data4[5], disk_guid.Data4[6], disk_guid.Data4[7],
-                   (ULONG64)n << 20);
-        device(instance, disk, L"Volume", L"STORAGE\\Volume\0", nullptr, L"Volume", VOLUME_CLASS, L"Microsoft", L"volume",
-               nullptr);
-        interfaces(instance, target, IF_VOLUME, nullptr, nullptr, nullptr);
-        /* the names of the volume: its number, its partition, and its mount manager guid. */
-        _snwprintf(name, RTL_NUMBER_OF(name) - 1, L"\\GLOBAL??\\HarddiskVolume%u", n);
-        ObCreateSymbolicLink(name, target);
-        _snwprintf(name, RTL_NUMBER_OF(name) - 1, L"\\GLOBAL??\\Harddisk0Partition%u", n);
-        ObCreateSymbolicLink(name, target);
-        WCHAR letter = n == 1 ? L'C' : L'Z';
-        GUID vg;
-        MountVolumeGuid(letter, &vg);
-        _snwprintf(name, RTL_NUMBER_OF(name) - 1,
-                   L"\\GLOBAL??\\Volume{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", vg.Data1, vg.Data2,
-                   vg.Data3, vg.Data4[0], vg.Data4[1], vg.Data4[2], vg.Data4[3], vg.Data4[4], vg.Data4[5], vg.Data4[6],
-                   vg.Data4[7]);
-        ObCreateSymbolicLink(name, target);
+      WCHAR instance[96] = {}, target[40] = {}, name[80] = {};
+      _snwprintf(target, RTL_NUMBER_OF(target) - 1,
+                 L"\\Device\\HarddiskVolume%u", n);
+      if (!exists(target))
+        continue;
+      ULONG64 part_off = n == 1 ? 411648ull * 512ull : 208896ull * 512ull;
+      ULONG part_num = n == 1 ? 4u : 2u;
+      _snwprintf(
+        instance, RTL_NUMBER_OF(instance) - 1,
+        L"STORAGE\\Volume\\"
+        L"{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}#%016llX",
+        disk_guid.Data1, disk_guid.Data2, disk_guid.Data3, disk_guid.Data4[0],
+        disk_guid.Data4[1], disk_guid.Data4[2], disk_guid.Data4[3],
+        disk_guid.Data4[4], disk_guid.Data4[5], disk_guid.Data4[6],
+        disk_guid.Data4[7], part_off);
+      device(instance, disk, L"Volume", L"STORAGE\\Volume\0", nullptr,
+             L"Volume", VOLUME_CLASS, L"Microsoft", L"volume", nullptr);
+      interfaces(instance, target, IF_VOLUME, nullptr, nullptr, nullptr);
+      _snwprintf(name, RTL_NUMBER_OF(name) - 1,
+                 L"\\GLOBAL??\\HarddiskVolume%u", n);
+      ObCreateSymbolicLink(name, target);
+      _snwprintf(name, RTL_NUMBER_OF(name) - 1,
+                 L"\\GLOBAL??\\Harddisk0Partition%u", part_num);
+      ObCreateSymbolicLink(name, target);
+      GUID vg;
+      if (n == 1)
+        MountVolumeGuid(L'C', &vg);
+      else
+        MimeGptPartGuid(d, 2, (uint8_t *)&vg);
+      _snwprintf(
+        name, RTL_NUMBER_OF(name) - 1,
+        L"\\GLOBAL??\\Volume"
+        L"{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+        vg.Data1, vg.Data2, vg.Data3, vg.Data4[0], vg.Data4[1], vg.Data4[2],
+        vg.Data4[3], vg.Data4[4], vg.Data4[5], vg.Data4[6], vg.Data4[7]);
+      ObCreateSymbolicLink(name, target);
     }
+    ObCreateSymbolicLink(L"\\Device\\Harddisk0\\Partition2",
+                         L"\\Device\\HarddiskVolume2");
+    ObCreateSymbolicLink(L"\\Device\\Harddisk0\\Partition4",
+                         L"\\Device\\HarddiskVolume1");
+    ObCreateSymbolicLink(L"\\ArcName\\multi(0)disk(0)rdisk(0)",
+                         L"\\Device\\Harddisk0\\DR0");
+    ObCreateSymbolicLink(L"\\ArcName\\multi(0)disk(0)rdisk(0)partition(1)",
+                         L"\\Device\\Harddisk0\\Partition1");
+    ObCreateSymbolicLink(L"\\ArcName\\multi(0)disk(0)rdisk(0)partition(2)",
+                         L"\\Device\\HarddiskVolume2");
+    ObCreateSymbolicLink(L"\\ArcName\\multi(0)disk(0)rdisk(0)partition(4)",
+                         L"\\Device\\HarddiskVolume1");
 }
 
 /* the number pci.sys gave the device object of a function, in the order it found them; -1 without a bus. */
@@ -449,7 +478,7 @@ static void names(void)
         {L"Scsi0:", L"\\Device\\RaidPort0"},
         {L"Spaceport", L"\\Device\\Spaceport"},
         {L"SrpDevice", L"\\Device\\SrpDevice"},
-        {L"SystemPartition", L"\\Device\\HarddiskVolume1"},
+        {L"SystemPartition", L"\\Device\\HarddiskVolume2"},
         {L"Tcp", L"\\Device\\Tcp"},
         {L"UNC", L"\\Device\\Mup"},
         {L"VDRVROOT", L"\\Device\\00000005"},

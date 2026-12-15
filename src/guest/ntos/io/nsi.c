@@ -71,7 +71,7 @@ static void unlock(void)
 
 static BOOLEAN narrow(void)
 {
-    return PspIsWow64Process(PsCurrentProcess());
+    return KiCurrentThread()->PreviousMode != KernelMode && PspIsWow64Process(PsCurrentProcess());
 }
 
 static ULONG64 field(const UCHAR *request, ULONG at64, ULONG at32, BOOLEAN pointer)
@@ -841,6 +841,8 @@ static NTSTATUS NTAPI nsi_cleanup(PDEVICE_OBJECT device, PIRP irp)
  * hardware addresses of the adapter and the values of its driver.
  */
 #define IOCTL_NDIS_QUERY_GLOBAL_STATS 0x00170002u
+#define IOCTL_NDIS_QUERY_ALL_STATS 0x00170006u
+#define IOCTL_NDIS_QUERY_SELECTED_STATS 0x0017000Eu
 #define OID_GEN_HARDWARE_STATUS 0x00010102u
 #define OID_GEN_MEDIA_SUPPORTED 0x00010103u
 #define OID_GEN_MEDIA_IN_USE 0x00010104u
@@ -851,160 +853,423 @@ static NTSTATUS NTAPI nsi_cleanup(PDEVICE_OBJECT device, PIRP irp)
 #define OID_GEN_RECEIVE_BUFFER_SPACE 0x00010109u
 #define OID_GEN_VENDOR_ID 0x0001010Cu
 #define OID_GEN_VENDOR_DESCRIPTION 0x0001010Du
+#define OID_GEN_CURRENT_PACKET_FILTER 0x0001010Eu
 #define OID_GEN_DRIVER_VERSION 0x00010110u
 #define OID_GEN_MAXIMUM_TOTAL_SIZE 0x00010111u
 #define OID_GEN_MAC_OPTIONS 0x00010113u
 #define OID_GEN_MEDIA_CONNECT_STATUS 0x00010114u
 #define OID_GEN_VENDOR_DRIVER_VERSION 0x00010116u
 #define OID_GEN_PHYSICAL_MEDIUM 0x00010202u
+#define OID_GEN_MAX_LINK_SPEED 0x00010206u
+#define OID_GEN_LINK_STATE 0x00010207u
 #define OID_GEN_PHYSICAL_MEDIUM_EX 0x00010213u
+#define OID_GEN_PROMISCUOUS_MODE 0x00010280u
 #define OID_GEN_MEDIA_CONNECT_STATUS_EX 0x0001028Au
+#define OID_GEN_MEDIA_DUPLEX_STATE 0x0001028Cu
+#define OID_GEN_XMIT_OK 0x00020101u
+#define OID_GEN_RCV_OK 0x00020102u
+#define OID_GEN_STATISTICS 0x00020106u
 #define OID_GEN_FRIENDLY_NAME 0x00020216u
 #define OID_802_3_PERMANENT_ADDRESS 0x01010101u
 #define OID_802_3_CURRENT_ADDRESS 0x01010102u
+#define OID_802_3_MULTICAST_LIST 0x01010103u
 #define OID_802_3_MAXIMUM_LIST_SIZE 0x01010104u
 #define OID_802_11_MAC_ADDRESS 0x0D01011Cu
+
+typedef struct MIME_NDIS_LINK_STATE {
+  UCHAR Type;
+  UCHAR Revision;
+  USHORT Size;
+  ULONG MediaConnectState;
+  ULONG MediaDuplexState;
+  ULONG Reserved;
+  ULONG64 XmitLinkSpeed;
+  ULONG64 RcvLinkSpeed;
+  ULONG PauseFunctions;
+  ULONG AutoNegotiationFlags;
+} MIME_NDIS_LINK_STATE;
+
+typedef struct MIME_NDIS_STATISTICS_INFO {
+  UCHAR Type;
+  UCHAR Revision;
+  USHORT Size;
+  ULONG SupportedStatistics;
+  ULONG64 Counters[18];
+} MIME_NDIS_STATISTICS_INFO;
 
 static GUID g_ndis_links[16];
 static ULONG g_ndis_link_count;
 
 void NdisSync(const NSI_NET *net)
 {
-    if (!g_ndis || !net)
-        return;
-    for (ULONG i = 0; i < net->IfCount; i++) {
-        const NSI_IF *a = &net->Ifs[i];
-        if (a->Loopback || !a->MacLength)
-            continue;
-        BOOLEAN exists = FALSE;
-        for (ULONG j = 0; j < g_ndis_link_count && !exists; j++)
-            exists = !memcmp(&g_ndis_links[j], &a->Guid, sizeof(GUID));
-        if (exists || g_ndis_link_count >= RTL_NUMBER_OF(g_ndis_links))
-            continue;
-        WCHAR link[80], devname[48];
-        _snwprintf(devname, RTL_NUMBER_OF(devname) - 1, L"\\Device\\NdisAdapter%u", g_ndis_link_count);
-        devname[RTL_NUMBER_OF(devname) - 1] = 0;
-        UNICODE_STRING dn;
-        RtlInitUnicodeString(&dn, devname);
-        PDEVICE_OBJECT ad = nullptr;
-        PCWSTR target = L"\\Device\\Ndis";
-        if (NT_SUCCESS(IoCreateDevice(g_ndis->DriverObject, sizeof(GUID), &dn, FILE_DEVICE_NETWORK, 0, FALSE, &ad))) {
-            *(GUID *)ad->DeviceExtension = a->Guid;
-            ad->Flags |= DO_BUFFERED_IO;
-            ad->Flags &= ~DO_DEVICE_INITIALIZING;
-            target = devname;
-        }
-        _snwprintf(link, RTL_NUMBER_OF(link) - 1,
-                   L"\\GLOBAL??\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", a->Guid.Data1, a->Guid.Data2,
-                   a->Guid.Data3, a->Guid.Data4[0], a->Guid.Data4[1], a->Guid.Data4[2], a->Guid.Data4[3],
-                   a->Guid.Data4[4], a->Guid.Data4[5], a->Guid.Data4[6], a->Guid.Data4[7]);
-        link[RTL_NUMBER_OF(link) - 1] = 0;
-        ObCreateSymbolicLink(link, target);
-        g_ndis_links[g_ndis_link_count++] = a->Guid;
+  if (!g_ndis || !net)
+    return;
+  for (ULONG i = 0; i < net->IfCount; i++) {
+    const NSI_IF *a = &net->Ifs[i];
+    if (a->Loopback || !a->MacLength)
+      continue;
+    BOOLEAN exists = FALSE;
+    for (ULONG j = 0; j < g_ndis_link_count && !exists; j++)
+      exists = !memcmp(&g_ndis_links[j], &a->Guid, sizeof(GUID));
+    if (exists || g_ndis_link_count >= RTL_NUMBER_OF(g_ndis_links))
+      continue;
+    WCHAR guid[48], devname[64], link[64];
+    _snwprintf(guid, RTL_NUMBER_OF(guid) - 1,
+               L"{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+               a->Guid.Data1, a->Guid.Data2, a->Guid.Data3,
+               a->Guid.Data4[0], a->Guid.Data4[1], a->Guid.Data4[2],
+               a->Guid.Data4[3], a->Guid.Data4[4], a->Guid.Data4[5],
+               a->Guid.Data4[6], a->Guid.Data4[7]);
+    guid[RTL_NUMBER_OF(guid) - 1] = 0;
+    _snwprintf(devname, RTL_NUMBER_OF(devname) - 1, L"\\Device\\%ls", guid);
+    devname[RTL_NUMBER_OF(devname) - 1] = 0;
+    UNICODE_STRING dn;
+    RtlInitUnicodeString(&dn, devname);
+    PDEVICE_OBJECT ad = nullptr;
+    PCWSTR target = L"\\Device\\Ndis";
+    if (NT_SUCCESS(IoCreateDevice(g_ndis->DriverObject, sizeof(GUID), &dn,
+                                  FILE_DEVICE_NETWORK, 0, FALSE, &ad))) {
+      *(GUID *)ad->DeviceExtension = a->Guid;
+      ad->Flags |= DO_BUFFERED_IO;
+      ad->Flags &= ~DO_DEVICE_INITIALIZING;
+      target = devname;
     }
+    _snwprintf(link, RTL_NUMBER_OF(link) - 1, L"\\GLOBAL??\\%ls", guid);
+    link[RTL_NUMBER_OF(link) - 1] = 0;
+    ObCreateSymbolicLink(link, target);
+    g_ndis_links[g_ndis_link_count++] = a->Guid;
+  }
 }
 
-static NTSTATUS complete_irp_info(PIRP irp, NTSTATUS status, ULONG_PTR information)
+static NTSTATUS complete_irp_info(PIRP irp, NTSTATUS status,
+                                  ULONG_PTR information)
 {
-    irp->IoStatus.Status = status;
-    irp->IoStatus.Information = information;
-    IofCompleteRequest(irp, IO_NO_INCREMENT);
-    return status;
+  irp->IoStatus.Status = status;
+  irp->IoStatus.Information = information;
+  IofCompleteRequest(irp, IO_NO_INCREMENT);
+  return status;
+}
+
+static BOOLEAN ndis_find_if(const GUID *guid, NSI_IF *out)
+{
+  lock();
+  const NSI_NET *net = NsiNetCurrent(TRUE, NSI_MODULE_NDIS);
+  const NSI_IF *best = nullptr;
+  if (net) {
+    if (guid) {
+      for (ULONG i = 0; i < net->IfCount; i++) {
+        const NSI_IF *a = &net->Ifs[i];
+        if (!a->Loopback && a->MacLength &&
+            !memcmp(&a->Guid, guid, sizeof(GUID))) {
+          best = a;
+          break;
+        }
+      }
+    }
+    for (ULONG pass = 0; pass < 3 && !best; pass++) {
+      for (ULONG i = 0; i < net->IfCount; i++) {
+        const NSI_IF *a = &net->Ifs[i];
+        if (a->Loopback || !a->MacLength)
+          continue;
+        if (pass == 0 && !(a->Up && a->Hardware))
+          continue;
+        if (pass == 1 && !a->Hardware)
+          continue;
+        best = a;
+        break;
+      }
+    }
+    if (best)
+      *out = *best;
+  }
+  unlock();
+  return best != nullptr;
+}
+
+static BOOLEAN ndis_query_oid(const NSI_ADAPTER_INFO *info,
+                              const NSI_IF *iface, ULONG oid, ULONG max_out,
+                              UCHAR reply[256], const void **out_src,
+                              ULONG *out_need)
+{
+  memset(reply, 0, 256);
+  const void *src = reply;
+  ULONG need = sizeof(ULONG);
+
+  switch (oid) {
+  case OID_802_3_PERMANENT_ADDRESS:
+  case OID_802_3_CURRENT_ADDRESS:
+  case OID_802_11_MAC_ADDRESS:
+    src = info->Mac;
+    need = info->MacLength;
+    break;
+  case OID_802_3_MULTICAST_LIST:
+    need = 0;
+    break;
+  case OID_802_3_MAXIMUM_LIST_SIZE:
+    *(ULONG *)reply = 32u;
+    break;
+  case OID_GEN_HARDWARE_STATUS:
+    *(ULONG *)reply = 0u;
+    break;
+  case OID_GEN_MEDIA_SUPPORTED:
+  case OID_GEN_MEDIA_IN_USE:
+    *(ULONG *)reply = 0u;
+    break;
+  case OID_GEN_MAXIMUM_LOOKAHEAD:
+  case OID_GEN_MAXIMUM_FRAME_SIZE:
+    *(ULONG *)reply = info->Mtu;
+    break;
+  case OID_GEN_MAXIMUM_TOTAL_SIZE:
+    *(ULONG *)reply = info->Mtu + 14u;
+    break;
+  case OID_GEN_LINK_SPEED: {
+    ULONG64 units = info->Speed / 100ull;
+    *(ULONG *)reply = units > 0xFFFFFFFFull ? 0xFFFFFFFFu : (ULONG)units;
+    break;
+  }
+  case OID_GEN_MAX_LINK_SPEED: {
+    ULONG64 speeds[2] = {info->Speed, info->Speed};
+    memcpy(reply, speeds, sizeof(speeds));
+    need = sizeof(speeds);
+    break;
+  }
+  case OID_GEN_LINK_STATE: {
+    MIME_NDIS_LINK_STATE ls = {};
+    ls.Type = 0x80;
+    ls.Revision = 1;
+    ls.Size = sizeof(ls);
+    ls.MediaConnectState = info->Connected ? 1u : 2u;
+    ls.MediaDuplexState = info->Connected ? 2u : 0u;
+    ls.XmitLinkSpeed = info->Connected ? info->Speed : ~0ull;
+    ls.RcvLinkSpeed = info->Connected ? info->Speed : ~0ull;
+    ls.PauseFunctions = 0u;
+    ls.AutoNegotiationFlags = 0x0000000Fu;
+    memcpy(reply, &ls, sizeof(ls));
+    need = sizeof(ls);
+    break;
+  }
+  case OID_GEN_TRANSMIT_BUFFER_SPACE:
+  case OID_GEN_RECEIVE_BUFFER_SPACE:
+    *(ULONG *)reply = 65536u;
+    break;
+  case OID_GEN_VENDOR_ID:
+    reply[0] = info->Mac[0];
+    reply[1] = info->Mac[1];
+    reply[2] = info->Mac[2];
+    reply[3] = 0;
+    break;
+  case OID_GEN_VENDOR_DESCRIPTION:
+    src = info->Description;
+    need = (ULONG)strlen(info->Description) + 1;
+    break;
+  case OID_GEN_CURRENT_PACKET_FILTER:
+    *(ULONG *)reply = 0x0000000Bu;
+    break;
+  case OID_GEN_FRIENDLY_NAME:
+    src = info->FriendlyName;
+    need = (ULONG)(wcslen(info->FriendlyName) + 1) * sizeof(WCHAR);
+    break;
+  case OID_GEN_DRIVER_VERSION:
+    *(USHORT *)reply = 0x0650u;
+    need = sizeof(USHORT);
+    break;
+  case OID_GEN_VENDOR_DRIVER_VERSION:
+    *(ULONG *)reply = 0x00010000u;
+    break;
+  case OID_GEN_MAC_OPTIONS:
+    *(ULONG *)reply = 0x0000003Du;
+    break;
+  case OID_GEN_PHYSICAL_MEDIUM:
+  case OID_GEN_PHYSICAL_MEDIUM_EX:
+    *(ULONG *)reply = info->PhysicalMedium;
+    break;
+  case OID_GEN_PROMISCUOUS_MODE:
+    reply[0] = 0;
+    need = 1;
+    break;
+  case OID_GEN_MEDIA_CONNECT_STATUS:
+    *(ULONG *)reply = info->Connected ? 0u : 1u;
+    break;
+  case OID_GEN_MEDIA_CONNECT_STATUS_EX:
+    *(ULONG *)reply = info->Connected ? 1u : 2u;
+    break;
+  case OID_GEN_MEDIA_DUPLEX_STATE:
+    *(ULONG *)reply = info->Connected ? 2u : 0u;
+    break;
+  case OID_GEN_XMIT_OK: {
+    ULONG64 tx = iface->TxPackets;
+    if (max_out >= sizeof(ULONG64)) {
+      memcpy(reply, &tx, sizeof(tx));
+      need = sizeof(ULONG64);
+    }
+    else {
+      ULONG tx32 = (ULONG)tx;
+      memcpy(reply, &tx32, sizeof(tx32));
+      need = sizeof(ULONG);
+    }
+    break;
+  }
+  case OID_GEN_RCV_OK: {
+    ULONG64 rx = iface->RxPackets;
+    if (max_out >= sizeof(ULONG64)) {
+      memcpy(reply, &rx, sizeof(rx));
+      need = sizeof(ULONG64);
+    }
+    else {
+      ULONG rx32 = (ULONG)rx;
+      memcpy(reply, &rx32, sizeof(rx32));
+      need = sizeof(ULONG);
+    }
+    break;
+  }
+  case OID_GEN_STATISTICS: {
+    MIME_NDIS_STATISTICS_INFO st = {};
+    st.Type = 0x80;
+    st.Revision = 1;
+    st.Size = sizeof(st);
+    st.SupportedStatistics = 0x0003FFFFu;
+    st.Counters[0] = iface->RxDropped;
+    st.Counters[1] = iface->RxErrors;
+    st.Counters[2] = iface->RxBytes;
+    st.Counters[3] = iface->RxPackets > iface->RxMulticast
+                         ? iface->RxPackets - iface->RxMulticast
+                         : 0ull;
+    st.Counters[4] = iface->RxMulticast;
+    st.Counters[6] = iface->TxBytes;
+    st.Counters[7] = iface->TxPackets;
+    st.Counters[10] = iface->TxErrors;
+    st.Counters[11] = iface->TxDropped;
+    st.Counters[12] = iface->RxBytes;
+    st.Counters[15] = iface->TxBytes;
+    memcpy(reply, &st, sizeof(st));
+    need = sizeof(st);
+    break;
+  }
+  default:
+    return FALSE;
+  }
+
+  *out_src = src;
+  *out_need = need;
+  return TRUE;
 }
 
 static NTSTATUS NTAPI ndis_device_control(PDEVICE_OBJECT device, PIRP irp)
 {
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
-    if (stack->Parameters.DeviceIoControl.IoControlCode != IOCTL_NDIS_QUERY_GLOBAL_STATS)
-        return complete_irp(irp, STATUS_NOT_SUPPORTED);
-    ULONG in = stack->Parameters.DeviceIoControl.InputBufferLength;
-    ULONG out = stack->Parameters.DeviceIoControl.OutputBufferLength;
-    PUCHAR buffer = irp->AssociatedIrp.SystemBuffer;
-    if (in < sizeof(ULONG) || !buffer)
-        return complete_irp(irp, STATUS_INVALID_PARAMETER);
-    ULONG oid = *(ULONG *)buffer;
-    const GUID *adapter_guid = device != g_ndis ? (const GUID *)device->DeviceExtension : nullptr;
-    NSI_ADAPTER_INFO info;
-    if (!NsiNetAdapterInfoByGuid(adapter_guid, &info))
-        return complete_irp(irp, STATUS_DEVICE_NOT_READY);
-    ULONG desc_len = (ULONG)strlen(info.Description) + 1;
-    ULONG friendly_len = (ULONG)(wcslen(info.FriendlyName) + 1) * sizeof(WCHAR);
-    ULONG need = 4;
-    if (oid == OID_802_3_PERMANENT_ADDRESS || oid == OID_802_3_CURRENT_ADDRESS || oid == OID_802_11_MAC_ADDRESS)
-        need = info.MacLength;
-    else if (oid == OID_GEN_VENDOR_DESCRIPTION)
-        need = desc_len;
-    else if (oid == OID_GEN_FRIENDLY_NAME)
-        need = friendly_len;
-    else if (oid == OID_GEN_DRIVER_VERSION)
-        need = sizeof(USHORT);
-    if (out < need)
-        return complete_irp_info(irp, STATUS_BUFFER_TOO_SMALL, need);
-    switch (oid) {
-    case OID_802_3_PERMANENT_ADDRESS:
-    case OID_802_3_CURRENT_ADDRESS:
-    case OID_802_11_MAC_ADDRESS:
-        memcpy(buffer, info.Mac, info.MacLength);
-        return complete_irp_info(irp, STATUS_SUCCESS, info.MacLength);
-    case OID_802_3_MAXIMUM_LIST_SIZE:
-        *(ULONG *)buffer = 32u;
-        break;
-    case OID_GEN_HARDWARE_STATUS:
-        *(ULONG *)buffer = 0u; /* NdisHardwareStatusReady */
-        break;
-    case OID_GEN_MEDIA_SUPPORTED:
-    case OID_GEN_MEDIA_IN_USE:
-        *(ULONG *)buffer = 0u; /* NdisMedium802_3 */
-        break;
-    case OID_GEN_MAXIMUM_LOOKAHEAD:
-    case OID_GEN_MAXIMUM_FRAME_SIZE:
-        *(ULONG *)buffer = info.Mtu;
-        break;
-    case OID_GEN_MAXIMUM_TOTAL_SIZE:
-        *(ULONG *)buffer = info.Mtu + 14u;
-        break;
-    case OID_GEN_LINK_SPEED: {
-        ULONG64 units = info.Speed / 100ull;
-        *(ULONG *)buffer = units > 0xFFFFFFFFull ? 0xFFFFFFFFu : (ULONG)units;
-        break;
-    }
-    case OID_GEN_TRANSMIT_BUFFER_SPACE:
-    case OID_GEN_RECEIVE_BUFFER_SPACE:
-        *(ULONG *)buffer = 65536u;
-        break;
-    case OID_GEN_VENDOR_ID:
-        buffer[0] = info.Mac[0];
-        buffer[1] = info.Mac[1];
-        buffer[2] = info.Mac[2];
-        buffer[3] = 0;
-        break;
-    case OID_GEN_VENDOR_DESCRIPTION:
-        memcpy(buffer, info.Description, desc_len);
-        break;
-    case OID_GEN_FRIENDLY_NAME:
-        memcpy(buffer, info.FriendlyName, friendly_len);
-        break;
-    case OID_GEN_DRIVER_VERSION:
-        *(USHORT *)buffer = 0x0650u; /* NDIS 6.80 */
-        break;
-    case OID_GEN_VENDOR_DRIVER_VERSION:
-        *(ULONG *)buffer = 0x00010000u;
-        break;
-    case OID_GEN_MAC_OPTIONS:
-        *(ULONG *)buffer = 0x0000003Du;
-        break;
-    case OID_GEN_PHYSICAL_MEDIUM:
-    case OID_GEN_PHYSICAL_MEDIUM_EX:
-        *(ULONG *)buffer = info.PhysicalMedium;
-        break;
-    case OID_GEN_MEDIA_CONNECT_STATUS:
-    case OID_GEN_MEDIA_CONNECT_STATUS_EX:
-        *(ULONG *)buffer = info.Connected ? 0u : 1u;
-        break;
-    default:
-        return complete_irp(irp, STATUS_NOT_SUPPORTED);
-    }
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
+  if (code != IOCTL_NDIS_QUERY_GLOBAL_STATS &&
+      code != IOCTL_NDIS_QUERY_SELECTED_STATS &&
+      code != IOCTL_NDIS_QUERY_ALL_STATS)
+    return complete_irp(irp, STATUS_NOT_SUPPORTED);
+
+  ULONG in = stack->Parameters.DeviceIoControl.InputBufferLength;
+  ULONG out = stack->Parameters.DeviceIoControl.OutputBufferLength;
+  PUCHAR in_buf = irp->AssociatedIrp.SystemBuffer;
+
+  const GUID *adapter_guid =
+      device != g_ndis ? (const GUID *)device->DeviceExtension : nullptr;
+  NSI_IF iface;
+  if (!ndis_find_if(adapter_guid, &iface))
+    return complete_irp(irp, STATUS_DEVICE_NOT_READY);
+
+  NSI_ADAPTER_INFO info = {};
+  ULONG mac_bytes = iface.MacLength > 8 ? 8 : iface.MacLength;
+  memcpy(info.Mac, iface.Mac, mac_bytes);
+  info.MacLength = mac_bytes;
+  ULONG di = 0;
+  while (di < 63 && iface.Description[di]) {
+    info.Description[di] =
+        iface.Description[di] < 0x80 ? (char)iface.Description[di] : '?';
+    di++;
+  }
+  info.Description[di] = 0;
+  memcpy(info.FriendlyName, iface.Description, sizeof(info.FriendlyName));
+  info.FriendlyName[95] = 0;
+  info.PhysicalMedium = iface.Type == 71u ? 9u : 14u;
+  info.Mtu = iface.Mtu;
+  info.Speed = iface.Speed;
+  info.Connected = iface.Up ? TRUE : FALSE;
+
+  PMDL mdl = irp->MdlAddress;
+  PUCHAR dst = nullptr;
+  if (out) {
+    if (!mdl || mdl->ByteCount < out)
+      return complete_irp_info(irp, STATUS_BUFFER_OVERFLOW, 0);
+    dst = (mdl->MdlFlags &
+           (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL))
+              ? mdl->MappedSystemVa
+              : MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached,
+                                             nullptr, FALSE, 16);
+    if (!dst)
+      return complete_irp(irp, STATUS_INSUFFICIENT_RESOURCES);
+  }
+
+  if (code == IOCTL_NDIS_QUERY_GLOBAL_STATS) {
+    if (in < sizeof(ULONG) || !in_buf)
+      return complete_irp(irp, STATUS_INVALID_PARAMETER);
+    ULONG oid = *(ULONG *)in_buf;
+    UCHAR reply[256];
+    const void *src = nullptr;
+    ULONG need = 0;
+    if (!ndis_query_oid(&info, &iface, oid, out, reply, &src, &need))
+      return complete_irp(irp, STATUS_NOT_SUPPORTED);
+    if (!need)
+      return complete_irp_info(irp, STATUS_SUCCESS, 0);
+    if (out < need || !dst)
+      return complete_irp_info(irp, STATUS_BUFFER_OVERFLOW, 0);
+    memcpy(dst, src, need);
     return complete_irp_info(irp, STATUS_SUCCESS, need);
+  }
+
+  static const ULONG all_oids[] = {
+      OID_GEN_HARDWARE_STATUS,      OID_GEN_MEDIA_SUPPORTED,
+      OID_GEN_MEDIA_IN_USE,         OID_GEN_MAXIMUM_LOOKAHEAD,
+      OID_GEN_MAXIMUM_FRAME_SIZE,   OID_GEN_LINK_SPEED,
+      OID_GEN_TRANSMIT_BUFFER_SPACE, OID_GEN_RECEIVE_BUFFER_SPACE,
+      OID_GEN_VENDOR_ID,            OID_GEN_VENDOR_DESCRIPTION,
+      OID_GEN_CURRENT_PACKET_FILTER, OID_GEN_DRIVER_VERSION,
+      OID_GEN_MAXIMUM_TOTAL_SIZE,   OID_GEN_MAC_OPTIONS,
+      OID_GEN_MEDIA_CONNECT_STATUS, OID_GEN_VENDOR_DRIVER_VERSION,
+      OID_GEN_PHYSICAL_MEDIUM,      OID_GEN_MAX_LINK_SPEED,
+      OID_GEN_LINK_STATE,           OID_GEN_XMIT_OK,
+      OID_GEN_RCV_OK,               OID_GEN_STATISTICS,
+      OID_802_3_PERMANENT_ADDRESS,  OID_802_3_CURRENT_ADDRESS,
+  };
+  const ULONG *oids = all_oids;
+  ULONG oid_count = RTL_NUMBER_OF(all_oids);
+  if (code == IOCTL_NDIS_QUERY_SELECTED_STATS) {
+    if (in < sizeof(ULONG) || (in & 3u) || !in_buf)
+      return complete_irp(irp, STATUS_INVALID_PARAMETER);
+    oids = (const ULONG *)in_buf;
+    oid_count = in / sizeof(ULONG);
+  }
+
+  ULONG pos = 0;
+  BOOLEAN overflow = FALSE;
+  for (ULONG i = 0; i < oid_count; i++) {
+    UCHAR reply[256];
+    const void *src = nullptr;
+    ULONG need = 0;
+    if (!ndis_query_oid(&info, &iface, oids[i], sizeof(ULONG64), reply, &src,
+                        &need))
+      continue;
+    ULONG entry = 8u + need;
+    ULONG aligned = (entry + 3u) & ~3u;
+    if (pos + entry > out || !dst) {
+      overflow = TRUE;
+      break;
+    }
+    *(ULONG *)(dst + pos) = oids[i];
+    *(ULONG *)(dst + pos + 4u) = need;
+    if (need)
+      memcpy(dst + pos + 8u, src, need);
+    if (aligned > entry && pos + aligned <= out)
+      memset(dst + pos + entry, 0, aligned - entry);
+    pos += (pos + aligned <= out) ? aligned : entry;
+  }
+  return complete_irp_info(
+      irp, overflow ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS, pos);
 }
 
 static NTSTATUS NTAPI NdisDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)

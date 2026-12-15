@@ -3,6 +3,7 @@
  * that turns object namespace lookups into IRP_MJ_CREATE requests.
  */
 #include "../ntos.h"
+#include <mime/ntse.h>
 
 KI_ALMOSTRO POBJECT_TYPE IoDeviceObjectType;
 KI_ALMOSTRO POBJECT_TYPE IoDriverObjectType;
@@ -21,6 +22,7 @@ typedef struct _OPEN_PACKET {
     BOOLEAN StatOnly; /* only the attributes of the name are wanted, see SL_OPEN_STAT_ONLY. */
     SD_BLOB *Creator; /* the creator's descriptor, given to a file the open creates. */
     BOOLEAN UserMode; /* a program asked, so the file system enforces the descriptors. */
+    KPROCESSOR_MODE RequestorMode;
     BOOLEAN Checked;  /* the file system checked access and GrantedAccess is what the handle gets. */
     ACCESS_MASK GrantedAccess;
 } OPEN_PACKET, *POPEN_PACKET;
@@ -42,51 +44,84 @@ NTSTATUS IoCreateDriver(PCWSTR name, PDRIVER_INITIALIZE init, PDRIVER_OBJECT *ou
                                      sizeof(DRIVER_OBJECT) + sizeof(DRIVER_EXTENSION), (PVOID *)&driver);
     if (!NT_SUCCESS(status))
         return status;
-    memset(driver, 0, sizeof(DRIVER_OBJECT) + sizeof(DRIVER_EXTENSION));
-    driver->Type = IO_TYPE_DRIVER;
-    driver->Size = sizeof(DRIVER_OBJECT);
-    driver->DriverExtension = (PDRIVER_EXTENSION)(driver + 1);
-    driver->DriverExtension->DriverObject = driver;
-    driver->DriverInit = init;
-    for (int i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
-        driver->MajorFunction[i] = IopInvalidDeviceRequest;
-    /* a driver without a name owns devices and is neither in \Driver nor among the built in ones. */
-    if (!name) {
-        status = init(driver, nullptr);
-        if (!NT_SUCCESS(status)) {
-            ObDereferenceObject(driver);
-            return status;
-        }
-        if (out)
-            *out = driver;
-        return STATUS_SUCCESS;
-    }
-    UNICODE_STRING n;
-    RtlInitUnicodeString(&n, name);
-    driver->DriverName.Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, n.Length + sizeof(WCHAR), KI_TAG('I', 'o', 'D', 'n'));
-    if (driver->DriverName.Buffer) {
-        memcpy(driver->DriverName.Buffer, n.Buffer, n.Length + sizeof(WCHAR));
-        driver->DriverName.Length = n.Length;
-        driver->DriverName.MaximumLength = (USHORT)(n.Length + sizeof(WCHAR));
-    }
-    OBJECT_ATTRIBUTES oa;
-    InitializeObjectAttributes(&oa, &n, OBJ_PERMANENT | OBJ_KERNEL_HANDLE, nullptr, nullptr);
-    ObReferenceObject(driver);
-    status = ObInsertObjectNamed(driver, &oa, 0, KernelMode, nullptr);
-    UNICODE_STRING registry = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services");
-    status = init(driver, &registry);
+  memset(driver, 0, sizeof(DRIVER_OBJECT) + sizeof(DRIVER_EXTENSION));
+  driver->Type = IO_TYPE_DRIVER;
+  driver->Size = sizeof(DRIVER_OBJECT);
+  driver->Flags = DRVO_BUILTIN_DRIVER;
+  driver->DriverExtension = (PDRIVER_EXTENSION)(driver + 1);
+  driver->DriverExtension->DriverObject = driver;
+  driver->DriverInit = init;
+  for (int i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
+    driver->MajorFunction[i] = MiKernelInvalidDeviceRequest();
+  if (!name) {
+    MiBindDriverObject(driver);
+    status = init(driver, nullptr);
     if (!NT_SUCCESS(status)) {
-        ObDereferenceObject(driver);
-        return status;
+      ObDereferenceObject(driver);
+      return status;
     }
     if (out)
-        *out = driver;
-    else
-        ObDereferenceObject(driver);
+      *out = driver;
     return STATUS_SUCCESS;
+  }
+  UNICODE_STRING n;
+  RtlInitUnicodeString(&n, name);
+  driver->DriverName.Buffer = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, n.Length + sizeof(WCHAR), KI_TAG('I', 'o', 'D', 'n'));
+  if (driver->DriverName.Buffer) {
+    memcpy(driver->DriverName.Buffer, n.Buffer, n.Length + sizeof(WCHAR));
+    driver->DriverName.Length = n.Length;
+    driver->DriverName.MaximumLength = (USHORT)(n.Length + sizeof(WCHAR));
+  }
+  PCWSTR svc = name;
+  for (PCWSTR p = name; *p; p++) {
+    if (*p == L'\\')
+      svc = p + 1;
+  }
+  UNICODE_STRING svc_name;
+  RtlInitUnicodeString(&svc_name, svc);
+  driver->DriverExtension->ServiceKeyName.Buffer = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, svc_name.Length + sizeof(WCHAR),
+    KI_TAG('I', 'o', 'D', 'n'));
+  if (driver->DriverExtension->ServiceKeyName.Buffer) {
+    memcpy(driver->DriverExtension->ServiceKeyName.Buffer, svc_name.Buffer,
+           svc_name.Length + sizeof(WCHAR));
+    driver->DriverExtension->ServiceKeyName.Length = svc_name.Length;
+    driver->DriverExtension->ServiceKeyName.MaximumLength =
+      (USHORT)(svc_name.Length + sizeof(WCHAR));
+  }
+  MiBindDriverObject(driver);
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &n, OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
+                             nullptr, nullptr);
+  ObReferenceObject(driver);
+  status = ObInsertObjectNamed(driver, &oa, 0, KernelMode, nullptr);
+  WCHAR reg_buf[160];
+  static const WCHAR reg_prefix[] =
+    L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
+  ULONG plen = (ULONG)(RTL_NUMBER_OF(reg_prefix) - 1);
+  ULONG slen = svc_name.Length / sizeof(WCHAR);
+  if (plen + slen >= RTL_NUMBER_OF(reg_buf))
+    slen = RTL_NUMBER_OF(reg_buf) - 1 - plen;
+  memcpy(reg_buf, reg_prefix, plen * sizeof(WCHAR));
+  memcpy(reg_buf + plen, svc_name.Buffer, slen * sizeof(WCHAR));
+  reg_buf[plen + slen] = 0;
+  UNICODE_STRING registry;
+  RtlInitUnicodeString(&registry, reg_buf);
+  status = init(driver, &registry);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(driver);
+    return status;
+  }
+  MiBindDriverObject(driver);
+  if (out)
+    *out = driver;
+  else
+    ObDereferenceObject(driver);
+  return STATUS_SUCCESS;
 }
 
-static KSPIN_LOCK g_io_database_lock;
+KSPIN_LOCK IopDatabaseLock;
 
 static PDEVOBJ_EXTENSION device_extension_of(PDEVICE_OBJECT device)
 {
@@ -112,9 +147,9 @@ static BOOLEAN driver_ready_to_unload_locked(PDRIVER_OBJECT driver)
 BOOLEAN IopCheckUnloadDriver(PDRIVER_OBJECT driver)
 {
     KIRQL irql;
-    KeAcquireSpinLock(&g_io_database_lock, &irql);
+    KeAcquireSpinLock(&IopDatabaseLock, &irql);
     if (driver->Flags & DRVO_UNLOAD_INVOKED) {
-        KeReleaseSpinLock(&g_io_database_lock, irql);
+        KeReleaseSpinLock(&IopDatabaseLock, irql);
         return FALSE;
     }
     for (PDEVICE_OBJECT d = driver->DeviceObject; d; d = d->NextDevice) {
@@ -125,14 +160,14 @@ BOOLEAN IopCheckUnloadDriver(PDRIVER_OBJECT driver)
     BOOLEAN unload_now = driver_ready_to_unload_locked(driver);
     if (unload_now)
         driver->Flags |= DRVO_UNLOAD_INVOKED;
-    KeReleaseSpinLock(&g_io_database_lock, irql);
+    KeReleaseSpinLock(&IopDatabaseLock, irql);
     return unload_now;
 }
 
 static void complete_unload_or_delete(PDEVICE_OBJECT device)
 {
     KIRQL irql;
-    KeAcquireSpinLock(&g_io_database_lock, &irql);
+    KeAcquireSpinLock(&IopDatabaseLock, &irql);
     PDEVOBJ_EXTENSION ext = device_extension_of(device);
     PDRIVER_OBJECT driver = device->DriverObject;
     BOOLEAN do_delete = ext && (ext->ExtensionFlags & DOE_DELETE_PENDING) && device->ReferenceCount == 0 &&
@@ -149,7 +184,7 @@ static void complete_unload_or_delete(PDEVICE_OBJECT device)
     }
     if (driver && (do_delete || had_unload_pending))
         ObReferenceObject(driver);
-    KeReleaseSpinLock(&g_io_database_lock, irql);
+    KeReleaseSpinLock(&IopDatabaseLock, irql);
 
     if (do_delete) {
         PoRunDownDeviceObject(device);
@@ -161,12 +196,12 @@ static void complete_unload_or_delete(PDEVICE_OBJECT device)
 
     BOOLEAN do_unload = FALSE;
     if (had_unload_pending) {
-        KeAcquireSpinLock(&g_io_database_lock, &irql);
+        KeAcquireSpinLock(&IopDatabaseLock, &irql);
         if (driver_ready_to_unload_locked(driver)) {
             driver->Flags |= DRVO_UNLOAD_INVOKED;
             do_unload = TRUE;
         }
-        KeReleaseSpinLock(&g_io_database_lock, irql);
+        KeReleaseSpinLock(&IopDatabaseLock, irql);
     }
     if (do_unload)
         IopCompleteDriverUnload(driver);
@@ -177,13 +212,13 @@ static void complete_unload_or_delete(PDEVICE_OBJECT device)
 static void decrement_device_ref(PDEVICE_OBJECT device)
 {
     KIRQL irql;
-    KeAcquireSpinLock(&g_io_database_lock, &irql);
+    KeAcquireSpinLock(&IopDatabaseLock, &irql);
     if (device->ReferenceCount > 0)
         device->ReferenceCount--;
     PDEVOBJ_EXTENSION ext = device_extension_of(device);
     BOOLEAN check = device->ReferenceCount == 0 && ext &&
                     (ext->ExtensionFlags & (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING));
-    KeReleaseSpinLock(&g_io_database_lock, irql);
+    KeReleaseSpinLock(&IopDatabaseLock, irql);
     if (check)
         complete_unload_or_delete(device);
 }
@@ -205,7 +240,8 @@ NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT driver, ULONG extension_size, PUNIC
     device->DeviceType = type;
     device->Characteristics = characteristics;
     device->StackSize = 1;
-    device->Flags = DO_DEVICE_INITIALIZING | (exclusive ? DO_EXCLUSIVE : 0);
+    device->Flags = DO_DEVICE_INITIALIZING | (exclusive ? DO_EXCLUSIVE : 0) |
+                    (name && name->Length ? DO_DEVICE_HAS_NAME : 0);
     device->AlignmentRequirement = 0;
     device->SectorSize = 512;
     if (extension_size)
@@ -217,19 +253,30 @@ NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT driver, ULONG extension_size, PUNIC
     device->DeviceObjectExtension = ext;
     KeInitializeEvent(&device->DeviceLock, SynchronizationEvent, TRUE);
     KIRQL irql;
-    KeAcquireSpinLock(&g_io_database_lock, &irql);
+    KeAcquireSpinLock(&IopDatabaseLock, &irql);
     device->NextDevice = driver->DeviceObject;
     driver->DeviceObject = device;
-    KeReleaseSpinLock(&g_io_database_lock, irql);
+    KeReleaseSpinLock(&IopDatabaseLock, irql);
     if (name && name->Length) {
         OBJECT_ATTRIBUTES oa;
         InitializeObjectAttributes(&oa, name, OBJ_PERMANENT | OBJ_KERNEL_HANDLE, nullptr, nullptr);
         ObReferenceObject(device);
         status = ObInsertObjectNamed(device, &oa, 0, KernelMode, nullptr);
         if (!NT_SUCCESS(status)) {
+            KeAcquireSpinLock(&IopDatabaseLock, &irql);
+            for (PDEVICE_OBJECT *link = &driver->DeviceObject; *link;
+                 link = &(*link)->NextDevice) {
+              if (*link == device) {
+                *link = device->NextDevice;
+                device->NextDevice = nullptr;
+                break;
+              }
+            }
+            KeReleaseSpinLock(&IopDatabaseLock, irql);
             ObDereferenceObject(device);
             return status;
         }
+        IopPnpAttachDeviceNode(device, name);
     }
     *out = device;
     return STATUS_SUCCESS;
@@ -237,13 +284,14 @@ NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT driver, ULONG extension_size, PUNIC
 
 void NTAPI IoDeleteDevice(PDEVICE_OBJECT device)
 {
+    IopPnpDetachDeviceNode(device);
     KIRQL irql;
-    KeAcquireSpinLock(&g_io_database_lock, &irql);
+    KeAcquireSpinLock(&IopDatabaseLock, &irql);
     PDEVOBJ_EXTENSION ext = device_extension_of(device);
     if (ext)
         ext->ExtensionFlags |= DOE_DELETE_PENDING;
     BOOLEAN ready = device->ReferenceCount == 0 && !device->AttachedDevice;
-    KeReleaseSpinLock(&g_io_database_lock, irql);
+    KeReleaseSpinLock(&IopDatabaseLock, irql);
     if (ready)
         complete_unload_or_delete(device);
 }
@@ -258,20 +306,20 @@ PDEVICE_OBJECT NTAPI IoGetAttachedDevice(PDEVICE_OBJECT device)
 PDEVICE_OBJECT NTAPI IoAttachDeviceToDeviceStack(PDEVICE_OBJECT source, PDEVICE_OBJECT target)
 {
     KIRQL irql;
-    KeAcquireSpinLock(&g_io_database_lock, &irql);
+    KeAcquireSpinLock(&IopDatabaseLock, &irql);
     PDEVICE_OBJECT top = IoGetAttachedDevice(target);
     top->AttachedDevice = source;
     source->StackSize = (CCHAR)(top->StackSize + 1);
     if (device_extension_of(source))
         device_extension_of(source)->AttachedTo = top;
-    KeReleaseSpinLock(&g_io_database_lock, irql);
+    KeReleaseSpinLock(&IopDatabaseLock, irql);
     return top;
 }
 
 void NTAPI IoDetachDevice(PDEVICE_OBJECT target)
 {
     KIRQL irql;
-    KeAcquireSpinLock(&g_io_database_lock, &irql);
+    KeAcquireSpinLock(&IopDatabaseLock, &irql);
     PDEVICE_OBJECT above = target->AttachedDevice;
     if (above && device_extension_of(above))
         device_extension_of(above)->AttachedTo = nullptr;
@@ -279,29 +327,39 @@ void NTAPI IoDetachDevice(PDEVICE_OBJECT target)
     PDEVOBJ_EXTENSION ext = device_extension_of(target);
     BOOLEAN check = target->ReferenceCount == 0 && ext &&
                     (ext->ExtensionFlags & (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING));
-    KeReleaseSpinLock(&g_io_database_lock, irql);
+    KeReleaseSpinLock(&IopDatabaseLock, irql);
     if (check)
         complete_unload_or_delete(target);
 }
 
-/* the next device down the stack, referenced. */
 PDEVICE_OBJECT NTAPI IoGetLowerDeviceObject(PDEVICE_OBJECT device)
 {
-    PDEVOBJ_EXTENSION ext = device_extension_of(device);
-    PDEVICE_OBJECT lower = ext ? ext->AttachedTo : nullptr;
-    if (lower)
+  KIRQL irql;
+  PDEVICE_OBJECT lower = nullptr;
+  KeAcquireSpinLock(&IopDatabaseLock, &irql);
+  PDEVOBJ_EXTENSION ext = device_extension_of(device);
+  if (ext) {
+    ULONG flags = ext->ExtensionFlags;
+    if ((flags & 0x0Fu) == 0 || ((flags & 0x0Eu) == 0 && ext->AttachedTo)) {
+      lower = ext->AttachedTo;
+      if (lower)
         ObReferenceObject(lower);
-    return lower;
+    }
+  }
+  KeReleaseSpinLock(&IopDatabaseLock, irql);
+  return lower;
 }
 
-/* the device at the bottom of the stack, referenced. */
 PDEVICE_OBJECT NTAPI IoGetDeviceAttachmentBaseRef(PDEVICE_OBJECT device)
 {
-    PDEVOBJ_EXTENSION ext;
-    while ((ext = device_extension_of(device)) && ext->AttachedTo)
-        device = ext->AttachedTo;
-    ObReferenceObject(device);
-    return device;
+  KIRQL irql;
+  KeAcquireSpinLock(&IopDatabaseLock, &irql);
+  PDEVOBJ_EXTENSION ext;
+  while ((ext = device_extension_of(device)) && ext->AttachedTo)
+    device = ext->AttachedTo;
+  ObReferenceObject(device);
+  KeReleaseSpinLock(&IopDatabaseLock, irql);
+  return device;
 }
 
 PDEVICE_OBJECT NTAPI IoGetRelatedDeviceObject(PFILE_OBJECT file)
@@ -324,22 +382,55 @@ PIRP NTAPI IoAllocateIrp(CCHAR stack_size, BOOLEAN charge_quota)
     return irp;
 }
 
+static volatile LONG g_irp_list_lock;
+
+void IopLinkThreadIrp(PIRP irp)
+{
+  if (!irp)
+    return;
+  PETHREAD thread = irp->Tail.Overlay.Thread
+                      ? (PETHREAD)irp->Tail.Overlay.Thread
+                      : PsCurrentThread();
+  if (!thread || !thread->IrpList.Flink)
+    return;
+  ULONG64 state = KiAcquireRawLock(&g_irp_list_lock);
+  if (!irp->ThreadListEntry.Flink || IsListEmpty(&irp->ThreadListEntry))
+    InsertTailList(&thread->IrpList, &irp->ThreadListEntry);
+  KiReleaseRawLock(&g_irp_list_lock, state);
+}
+
+void IopUnlinkThreadIrp(PIRP irp)
+{
+  if (!irp)
+    return;
+  ULONG64 state = KiAcquireRawLock(&g_irp_list_lock);
+  if (irp->ThreadListEntry.Flink && irp->ThreadListEntry.Blink &&
+      !IsListEmpty(&irp->ThreadListEntry)) {
+    RemoveEntryList(&irp->ThreadListEntry);
+    InitializeListHead(&irp->ThreadListEntry);
+  }
+  KiReleaseRawLock(&g_irp_list_lock, state);
+}
+
 void NTAPI IoFreeIrp(PIRP irp)
 {
-    /* an extension too big for the irp's own field came from the pool. */
-    if ((irp->AllocationFlags & IRP_EXTENSION_POOL) && irp->Tail.Overlay.IrpExtension)
-        ExFreePool(irp->Tail.Overlay.IrpExtension);
-    ExFreePool(irp);
+  IopUnlinkThreadIrp(irp);
+  if ((irp->AllocationFlags & IRP_EXTENSION_POOL) &&
+      irp->Tail.Overlay.IrpExtension)
+    ExFreePool(irp->Tail.Overlay.IrpExtension);
+  ExFreePool(irp);
 }
 
 NTSTATUS FASTCALL IofCallDriver(PDEVICE_OBJECT device, PIRP irp)
 {
-    irp->CurrentLocation--;
-    if (irp->CurrentLocation <= 0)
-        KeBugCheckEx(0x00000035, (ULONG_PTR)irp, 0, 0, 0); /* NO_MORE_IRP_STACK_LOCATIONS. */
-    PIO_STACK_LOCATION stack = --irp->Tail.Overlay.CurrentStackLocation;
-    stack->DeviceObject = device;
-    return device->DriverObject->MajorFunction[stack->MajorFunction](device, irp);
+  irp->CurrentLocation--;
+  if (irp->CurrentLocation <= 0)
+    KeBugCheckEx(0x00000035, (ULONG_PTR)irp, 0, 0, 0);
+  PIO_STACK_LOCATION stack = --irp->Tail.Overlay.CurrentStackLocation;
+  stack->DeviceObject = device;
+  if (irp->Tail.Overlay.Thread && !(irp->Flags & IRP_ASSOCIATED_IRP))
+    IopLinkThreadIrp(irp);
+  return device->DriverObject->MajorFunction[stack->MajorFunction](device, irp);
 }
 
 #define STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xC0000016L)
@@ -363,6 +454,7 @@ void FASTCALL IofCompleteRequest(PIRP irp, CCHAR boost)
                 return;
         }
     }
+    IopUnlinkThreadIrp(irp);
     /* an associated irp goes with its mdls, and the last one to finish completes its master. */
     if (irp->Flags & IRP_ASSOCIATED_IRP) {
         PIRP master = irp->AssociatedIrp.MasterIrp;
@@ -385,8 +477,10 @@ void FASTCALL IofCompleteRequest(PIRP irp, CCHAR boost)
         KeSetEvent(irp->UserEvent, boost, FALSE);
 }
 
-NTSTATUS IopSynchronousRequest(PFILE_OBJECT file, UCHAR major, UCHAR minor, PVOID buffer, ULONG length,
-                               PIO_STACK_LOCATION params, PIO_STATUS_BLOCK iosb)
+NTSTATUS IopSynchronousRequestMode(PFILE_OBJECT file, UCHAR major, UCHAR minor,
+                                   PVOID buffer, ULONG length,
+                                   PIO_STACK_LOCATION params,
+                                   KPROCESSOR_MODE mode, PIO_STATUS_BLOCK iosb)
 {
     PDEVICE_OBJECT device = IoGetRelatedDeviceObject(file);
     PIRP irp = IoAllocateIrp(device->StackSize, FALSE);
@@ -399,7 +493,7 @@ NTSTATUS IopSynchronousRequest(PFILE_OBJECT file, UCHAR major, UCHAR minor, PVOI
     irp->UserIosb = &local;
     irp->UserBuffer = buffer;
     irp->AssociatedIrp.SystemBuffer = buffer;
-    irp->RequestorMode = KernelMode;
+    irp->RequestorMode = mode;
     irp->Tail.Overlay.Thread = PsCurrentThread();
     irp->Tail.Overlay.OriginalFileObject = file;
     irp->Flags = IRP_SYNCHRONOUS_API;
@@ -425,14 +519,25 @@ NTSTATUS IopSynchronousRequest(PFILE_OBJECT file, UCHAR major, UCHAR minor, PVOI
     return status;
 }
 
+NTSTATUS IopSynchronousRequest(PFILE_OBJECT file, UCHAR major, UCHAR minor, PVOID buffer, ULONG length,
+                               PIO_STACK_LOCATION params, PIO_STATUS_BLOCK iosb)
+{
+    return IopSynchronousRequestMode(file, major, minor, buffer, length, params,
+                                     KernelMode, iosb);
+}
+
 /* a device of a driver loaded from a file, which gets its buffers the way windows hands them over. */
 BOOLEAN IopIsLoadedDriverDevice(PFILE_OBJECT file)
 {
-    PDEVICE_OBJECT device = IoGetRelatedDeviceObject(file);
-    PKLDR_DATA_TABLE_ENTRY m = device && device->DriverObject && device->DriverObject->DriverStart
-                                   ? MiLookupModule((ULONG_PTR)device->DriverObject->DriverStart)
-                                   : nullptr;
-    return m && m != MiKernelModule();
+  PDEVICE_OBJECT device = IoGetRelatedDeviceObject(file);
+  if (!device || !device->DriverObject || !device->DriverObject->DriverStart)
+    return FALSE;
+  if (device->DriverObject->Flags & DRVO_BUILTIN_DRIVER)
+    return FALSE;
+  PKLDR_DATA_TABLE_ENTRY m =
+    MiLookupModule((ULONG_PTR)device->DriverObject->DriverStart);
+  return m && m != MiKernelModule() && !MiIsBackingModule(m) &&
+         !MiIsSystemImageRecord(m);
 }
 
 /*
@@ -664,14 +769,37 @@ static NTSTATUS parse_device(PVOID object, PVOID type, ULONG attributes, PUNICOD
         return STATUS_SUCCESS;
     }
     KIRQL irql;
-    KeAcquireSpinLock(&g_io_database_lock, &irql);
+    KeAcquireSpinLock(&IopDatabaseLock, &irql);
     PDEVOBJ_EXTENSION ext = device_extension_of(device);
     if (ext && (ext->ExtensionFlags & (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING))) {
-        KeReleaseSpinLock(&g_io_database_lock, irql);
+        KeReleaseSpinLock(&IopDatabaseLock, irql);
         return STATUS_NO_SUCH_DEVICE;
     }
+    if ((device->Flags & DO_EXCLUSIVE) && device->ReferenceCount > 0 &&
+        op->RequestorMode == UserMode) {
+        KeReleaseSpinLock(&IopDatabaseLock, irql);
+        return STATUS_ACCESS_DENIED;
+    }
     device->ReferenceCount++;
-    KeReleaseSpinLock(&g_io_database_lock, irql);
+    KeReleaseSpinLock(&IopDatabaseLock, irql);
+
+    if (op->UserMode &&
+        ((device->Characteristics & FILE_DEVICE_SECURE_OPEN) ||
+         !remaining->Length)) {
+        SD_BLOB *dev_sd = nullptr;
+        ObReferenceSecurity(device, &dev_sd);
+        if (dev_sd) {
+            ACCESS_MASK dev_granted = 0;
+            NTSTATUS sec_status = SeCheckAccess(
+                dev_sd, IoFileObjectTypeObject->Init.GenericMapping,
+                op->DesiredAccess, 0, 0, &dev_granted);
+            SeSdDereference(dev_sd);
+            if (!NT_SUCCESS(sec_status)) {
+                decrement_device_ref(device);
+                return sec_status;
+            }
+        }
+    }
 
     PFILE_OBJECT file;
     NTSTATUS status = ObCreateObject(IoFileObjectTypeObject, nullptr, KernelMode, sizeof(FILE_OBJECT), (PVOID *)&file);
@@ -697,6 +825,11 @@ static NTSTATUS parse_device(PVOID object, PVOID type, ULONG attributes, PUNICOD
     file->ReadAccess = (op->DesiredAccess & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED)) != 0;
     file->WriteAccess = (op->DesiredAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL)) != 0;
     file->DeleteAccess = (op->DesiredAccess & DELETE) != 0;
+    if (file->ReadAccess || file->WriteAccess || file->DeleteAccess) {
+        file->SharedRead = (op->ShareAccess & FILE_SHARE_READ) != 0;
+        file->SharedWrite = (op->ShareAccess & FILE_SHARE_WRITE) != 0;
+        file->SharedDelete = (op->ShareAccess & FILE_SHARE_DELETE) != 0;
+    }
     /* an append-only handle writes at the end of the file, whatever offset the write names. */
     if ((op->DesiredAccess & FILE_APPEND_DATA) &&
         !(op->DesiredAccess & (FILE_WRITE_DATA | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED)))
@@ -715,7 +848,12 @@ static NTSTATUS parse_device(PVOID object, PVOID type, ULONG attributes, PUNICOD
         file->FileName.MaximumLength = (USHORT)(remaining->Length + sizeof(WCHAR));
     }
 
+    ACCESS_STATE access_state;
+    AUX_ACCESS_DATA aux_access;
+    SeCreateAccessState(&access_state, &aux_access, op->DesiredAccess,
+                        (PGENERIC_MAPPING)IoFileObjectTypeObject->Init.GenericMapping);
     IO_SECURITY_CONTEXT security = {};
+    security.AccessState = &access_state;
     security.DesiredAccess = op->DesiredAccess;
     security.SecurityDescriptor = op->Creator;
     IO_STACK_LOCATION params;
@@ -731,8 +869,11 @@ static NTSTATUS parse_device(PVOID object, PVOID type, ULONG attributes, PUNICOD
     /* extended attributes travel as the system buffer of the request, the way they do in windows. */
     PETHREAD creator_thread = PsCurrentThread();
     params.Parameters.Create.EaLength = creator_thread->CreateEaLength;
-    status = IopSynchronousRequest(file, IRP_MJ_CREATE, 0, creator_thread->CreateEa, creator_thread->CreateEaLength, &params,
-                                   &op->Iosb);
+    status = IopSynchronousRequestMode(file, IRP_MJ_CREATE, 0,
+                                       creator_thread->CreateEa,
+                                       creator_thread->CreateEaLength,
+                                       &params, op->RequestorMode, &op->Iosb);
+    SeDeleteAccessState(&access_state);
     op->Checked = security.Checked;
     op->GrantedAccess = security.GrantedAccess;
     if (status == STATUS_REPARSE) {
@@ -850,6 +991,7 @@ static NTSTATUS create_file(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUT
     op.FileAttributes = file_attributes;
     op.ShareAccess = share;
     op.UserMode = mode == UserMode || force_check;
+    op.RequestorMode = mode;
     PFILE_OBJECT related = nullptr;
     if (attributes->RootDirectory) {
         NTSTATUS st = ObReferenceHandle(attributes->RootDirectory, nullptr, mode, (PVOID *)&related, nullptr);
@@ -915,8 +1057,7 @@ static NTSTATUS create_file(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUT
     if (!NT_SUCCESS(status))
         return status;
     if (OBJECT_TO_HEADER(found)->Type != IoFileObjectTypeObject) {
-        /* a query of attributes at a directory of the object namespace, such as \??\, names no file: the programs that
-           walk a path up to its root, as the sandbox of chromium does, expect a name error from it. */
+        /* Object directories have no file attributes. */
         NTSTATUS mismatch = stat_only && OBJECT_TO_HEADER(found)->Type == ObDirectoryType ? STATUS_OBJECT_NAME_INVALID
                                                                                           : STATUS_OBJECT_TYPE_MISMATCH;
         ObDereferenceObject(found);
@@ -1023,6 +1164,7 @@ void IoInitialize(void)
     ExInitializeWorkerFactory();
     IopInitializeNull();
     IopInitializeTpm();
+    IopInitializeFwp();
     IopInitializeNamedPipes();
     IopInitializeConsole();
     IopInitializeKsec();
@@ -1034,12 +1176,15 @@ void IoInitialize(void)
     IopInitializeRedirector();
     IopInitializePads();
     IopInitializeCameras();
+    extern void IoCreateMmcssDevice(void);
+    IoCreateMmcssDevice();
+    extern void ExInitializePcwDevice(void);
+    ExInitializePcwDevice();
 
     NTSTATUS status = IoCreateDriver(L"\\FileSystem\\Ntfs", MimeFsDriverEntry, nullptr);
     if (!NT_SUCCESS(status))
         KiLogPrintf("file system failed to start: %08x", status);
     ObCreateSymbolicLink(L"\\GLOBAL??\\C:", L"\\Device\\HarddiskVolume1");
-    ObCreateSymbolicLink(L"\\GLOBAL??\\Z:", L"\\Device\\HarddiskVolume2");
     ObCreateSymbolicLink(L"\\GLOBAL??\\PhysicalDrive0", L"\\Device\\Harddisk0");
     ObCreateSymbolicLink(L"\\GLOBAL??\\SystemRoot", L"\\Device\\HarddiskVolume1\\Windows");
     IopInitializeDrives();
