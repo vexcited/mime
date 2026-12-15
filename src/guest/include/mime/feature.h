@@ -40,13 +40,10 @@ typedef DWORD (*MIME_FEATURE_INSTALL)(PCWSTR package, PCWSTR root, MIME_FEATURE_
  */
 DWORD NetfxInstallFromPackage(PCWSTR package, PCWSTR root, MIME_FEATURE_PROGRESS progress, void *context);
 
-/*
- * The Windows PowerShell 5.1 handler. The package is the update of the Windows Management Framework 5.1 for Windows 8.1,
- * Win8.1AndW2K12R2-KB3191564-x64.msu. It holds the files as patches of each other, which guest/lib/msdelta applies, and
- * every file is checked against the hash of the index of the package. It writes the shell, its engine and its modules under
- * Root. Only for x64, ERROR_NOT_SUPPORTED on another processor.
- */
-DWORD PowerShellInstallFromPackage(PCWSTR package, PCWSTR root, MIME_FEATURE_PROGRESS progress, void *context);
+DWORD PowerShellInstallFromPackage(PCWSTR package, PCWSTR root,
+                                   const char *version,
+                                   MIME_FEATURE_PROGRESS progress,
+                                   void *context);
 
 /* What OptionalFeatures.exe ends with when a font a program asked for is still missing and the user was told the program is ended. */
 #define MIME_FEATURE_FONT_MISSING 0x20004D01
