@@ -82,6 +82,7 @@ typedef struct Props {
     VkPhysicalDeviceVulkan13Properties p13;
     VkPhysicalDeviceSubgroupProperties sub;
     VkPhysicalDevicePushDescriptorPropertiesKHR push_desc;
+    VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR derivatives;
 } Props;
 
 /*
@@ -432,6 +433,8 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
         PSET(props.as, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR);
     if (p->has_push_descriptor)
         PSET(props.push_desc, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR);
+    if (p->has_compute_derivatives)
+        PSET(props.derivatives, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_PROPERTIES_KHR);
 #undef PSET
     props.base = (VkPhysicalDeviceProperties2){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, chain};
     fn->properties2(physical, &props.base);
@@ -464,6 +467,8 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     /* shader objects want both stages bound when either feature is on, so both go off together. */
     if (!p->has_mesh)
         r->mesh.meshShader = r->mesh.taskShader = FALSE;
+    p->has_mesh_derivatives = p->has_mesh && p->has_compute_derivatives &&
+                              props.derivatives.meshAndTaskShaderDerivatives;
 
     /*
      * variable rate shading: tier 1 is a rate per draw. tier 2 adds per primitive rates and a rate image with square

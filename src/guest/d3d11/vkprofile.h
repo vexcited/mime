@@ -14,8 +14,8 @@
 
 /* size of the push constants holding direct3d 12 root arguments. */
 #define MIME_VK_D3D12_PUSH_SIZE 256
-/* queues when direct3d 12 is loaded: one for direct3d 11 and three to spread direct3d 12 queues over. */
-#define MIME_VK_D3D12_QUEUES 4
+/* queues when direct3d 12 is loaded: d3d11, d3d12 init, and three user queues. */
+#define MIME_VK_D3D12_QUEUES 5
 
 /* the device's creation settings and the gpu's capabilities. an api whose requirements the gpu lacks is not offered. */
 typedef struct MimeVkProfile {
@@ -34,7 +34,7 @@ typedef struct MimeVkProfile {
     BOOL has_native16, has_waves, has_mesh;
     /* 64-bit atomics on typed views and on shared memory. */
     BOOL has_atomic64, has_shared_atomic64;
-    BOOL has_barycentrics, has_maintenance5, has_maintenance8, has_compute_derivatives, has_msaa_storage;
+    BOOL has_barycentrics, has_maintenance5, has_maintenance8, has_compute_derivatives, has_mesh_derivatives, has_msaa_storage;
     /* float widths whose nans, infinities and signed zeros shaders can keep: 1 for 16, 2 for 32, 4 for 64 bits. */
     UINT inf_nan_widths;
     /* when on, shader objects want a shading rate before every draw. */

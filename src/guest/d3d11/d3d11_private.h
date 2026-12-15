@@ -60,6 +60,7 @@
     X(vkDestroyDescriptorPool)                                                                                         \
     X(vkAllocateCommandBuffers)                                                                                        \
     X(vkResetCommandBuffer)                                                                                            \
+    X(vkResetCommandPool)                                                                                              \
     X(vkBeginCommandBuffer)                                                                                            \
     X(vkEndCommandBuffer)                                                                                              \
     X(vkCreateSemaphore)                                                                                               \
@@ -772,6 +773,13 @@ struct D3dDevice {
     SRWLOCK garbage_lock;
     D3dGarbage *garbage;
     UINT garbage_count, garbage_capacity;
+#define D3D_LIST_POOL_CACHE 16
+    struct {
+        VkCommandPool pool;
+        VkCommandBuffer cmd;
+        UINT64 serial;
+    } list_pools[D3D_LIST_POOL_CACHE];
+    UINT list_pool_count;
 
     /* like direct3d, one state object per distinct description. */
     CRITICAL_SECTION state_lock;
@@ -829,9 +837,13 @@ HRESULT D3dAllocImageShared(D3dDevice *device, VkImage image, UINT64 import_id, 
                             D3dAllocation *out, UINT *type_index);
 void D3dFree(D3dDevice *device, D3dAllocation *alloc);
 BOOL D3dRingAlloc(D3dDevice *device, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out);
+BOOL D3dRingAllocReserved(D3dDevice *device, VkDeviceSize reserved, VkDeviceSize used, VkDeviceSize align,
+                          D3dRingSlice *out);
 /* chunks owned by command lists, made like the ring's and returned to it when the list is done. */
 D3dRingChunk *D3dRingChunkNew(D3dDevice *device, VkDeviceSize size);
 BOOL D3dRingChunkAlloc(D3dRingChunk *chunk, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out);
+BOOL D3dRingChunkAllocReserved(D3dRingChunk *chunk, VkDeviceSize reserved, VkDeviceSize used, VkDeviceSize align,
+                               D3dRingSlice *out);
 void D3dRingTrim(D3dDevice *device, const D3dRingSlice *slice, VkDeviceSize reserved, VkDeviceSize used);
 void D3dRingChunkRelease(D3dDevice *device, D3dRingChunk *chunk, UINT64 serial);
 void D3dRingRetire(D3dDevice *device, UINT64 serial);
@@ -854,6 +866,8 @@ typedef struct D3dCbSlice {
 } D3dCbSlice;
 /* *retired says the previous chunk was retired, and the caller must submit. */
 BOOL D3dCbAlloc(D3dDevice *device, VkDeviceSize size, D3dCbSlice *out, BOOL *retired);
+BOOL D3dCbReplace(D3dDevice *device, D3dCbChunk *old_chunk, UINT64 old_serial, VkDeviceSize size, D3dCbSlice *out,
+                  BOOL *retired);
 void D3dCbUnpin(D3dDevice *device, D3dCbChunk *chunk, UINT64 serial);
 
 /* for CheckFormatSupport. */
@@ -916,6 +930,8 @@ struct D3dContext {
     } hazards[D3D_HAZARD_SLOTS];
     USHORT hazard_active[D3D_HAZARD_SLOTS];
     UINT hazard_count;
+    UINT hazard_write_count;
+    BOOL draw_hazards_clean;
     BOOL rp_wrote_dsv;
     BOOL rp_wrote_uav;
     BOOL rp_wrote_so;

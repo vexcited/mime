@@ -32,6 +32,7 @@ struct D3dSwapChain {
     BOOL fullscreen_state;
     /* the output a fullscreen swap chain owns and controls the gamma of. */
     IDXGIOutput *owned;
+    IDXGIOutput *restrict_to;
     /* window placement saved before going fullscreen. */
     BOOL windowed_saved;
     RECT windowed_rect;
@@ -446,6 +447,22 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
                                                                                         : device->max_frame_latency;
     sc->frame_serials[sc->present_count % 16] = serial;
     sc->present_count++;
+    MIME_VBLANK vblank;
+    MimeVblankInfo(&vblank);
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    UINT64 blank = MimeVblankIndex(&vblank, (UINT64)counter.QuadPart);
+    if (interval && sc->present_count > 1) {
+      UINT64 held = sc->last_blank + interval;
+      if (held > blank)
+        blank = held;
+    }
+    UINT shown_idx = sc->present_count % SHOWN_FRAMES;
+    sc->shown[shown_idx].blank = blank;
+    __atomic_store_n(&sc->shown[shown_idx].id, sc->present_count,
+                     __ATOMIC_RELEASE);
+    sc->last_blank = blank;
+    sc->last_interval = interval;
     latency = D3D_MAX(1, D3D_MIN(latency, 15));
     if (sc->present_count > latency)
         D3dWaitSerial(device, sc->frame_serials[(sc->present_count - latency - 1) % 16]);
@@ -598,8 +615,10 @@ static HRESULT present_composition(D3dSwapChain *sc, UINT interval, UINT flags, 
 
     UINT64 slot = schedule(sc, &vblank, interval, now);
     sc->present_count++;
-    sc->shown[sc->present_count % SHOWN_FRAMES].id = sc->present_count;
-    sc->shown[sc->present_count % SHOWN_FRAMES].blank = slot;
+    UINT shown_idx = sc->present_count % SHOWN_FRAMES;
+    sc->shown[shown_idx].blank = slot;
+    __atomic_store_n(&sc->shown[shown_idx].id, sc->present_count,
+                     __ATOMIC_RELEASE);
     sc->last_blank = slot;
     sc->last_interval = interval;
     EnterCriticalSection(&sc->frame_lock);
@@ -687,6 +706,10 @@ static void sc_destroy(D3dSwapChain *sc)
         CloseHandle(sc->surface_handle);
     if (sc->latency)
         CloseHandle(sc->latency);
+    if (sc->restrict_to) {
+      sc->restrict_to->lpVtbl->Release(sc->restrict_to);
+      sc->restrict_to = nullptr;
+    }
     MimePrivateClear(&sc->data);
     sc->factory->lpVtbl->Release(sc->factory);
     device->iface.lpVtbl->Release(&device->iface);
@@ -984,15 +1007,18 @@ static HRESULT frame_statistics(D3dSwapChain *sc, UINT *present_count, UINT *pre
     UINT64 current = MimeVblankIndex(&vblank, (UINT64)counter.QuadPart);
     UINT found = 0;
     UINT64 blank = 0;
-    for (UINT i = 0; i < SHOWN_FRAMES; i++)
-        if (sc->shown[i].id && sc->shown[i].blank <= current && sc->shown[i].id > found) {
-            found = sc->shown[i].id;
-            blank = sc->shown[i].blank;
-        }
+    for (UINT i = 0; i < SHOWN_FRAMES; i++) {
+      UINT id = __atomic_load_n(&sc->shown[i].id, __ATOMIC_ACQUIRE);
+      UINT64 b = sc->shown[i].blank;
+      if (id && b <= current && id > found) {
+        found = id;
+        blank = b;
+      }
+    }
     *present_count = *present_refresh = *sync_refresh = 0;
     sync_time->QuadPart = 0;
-    if (!sc->composition || !found)
-        return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
+    if (!found)
+      return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
     *present_count = found;
     *present_refresh = (UINT)blank;
     *sync_refresh = (UINT)current;
@@ -1061,12 +1087,27 @@ static HRESULT STDMETHODCALLTYPE sc_present1(IDXGISwapChain4 *iface, UINT interv
 
 static BOOL STDMETHODCALLTYPE sc_is_temporary_mono_supported(IDXGISwapChain4 *iface) { return FALSE; }
 
-static HRESULT STDMETHODCALLTYPE sc_get_restrict_to_output(IDXGISwapChain4 *iface, IDXGIOutput **output)
+void D3dSwapChainSetRestrictToOutput(IDXGISwapChain1 *swapchain,
+                                     IDXGIOutput *output)
 {
-    if (!output)
-        return E_INVALIDARG;
-    *output = nullptr;
-    return S_OK;
+  D3dSwapChain *sc = impl((IDXGISwapChain4 *)swapchain);
+  if (sc->restrict_to)
+    sc->restrict_to->lpVtbl->Release(sc->restrict_to);
+  sc->restrict_to = output;
+  if (output)
+    output->lpVtbl->AddRef(output);
+}
+
+static HRESULT STDMETHODCALLTYPE sc_get_restrict_to_output(
+    IDXGISwapChain4 *iface, IDXGIOutput **output)
+{
+  if (!output)
+    return E_INVALIDARG;
+  D3dSwapChain *sc = impl(iface);
+  *output = sc->restrict_to;
+  if (sc->restrict_to)
+    sc->restrict_to->lpVtbl->AddRef(sc->restrict_to);
+  return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE sc_set_background_color(IDXGISwapChain4 *iface, const DXGI_RGBA *color)

@@ -249,8 +249,11 @@ static void update_texture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_
         D3dRingSlice packed;
         if (!D3dContextRingAlloc(c, (VkDeviceSize)row * total_rows, 16, &packed))
             return;
-        for (UINT y = 0; y < total_rows; y++)
-            memcpy(packed.mapped + (SIZE_T)y * row, (const BYTE *)data + (SIZE_T)y * row_pitch, row);
+        if (row_pitch == row)
+            memcpy(packed.mapped, data, (SIZE_T)row * total_rows);
+        else
+            for (UINT y = 0; y < total_rows; y++)
+                memcpy(packed.mapped + (SIZE_T)y * row, (const BYTE *)data + (SIZE_T)y * row_pitch, row);
         VkBufferImageCopy copies[2] = {
             {packed.offset, row / f->block_bytes, 0, {VK_IMAGE_ASPECT_PLANE_0_BIT, mip, layer, 1}, {0, 0, 0}, {width, height, 1}},
             {packed.offset + (VkDeviceSize)row * rows, row / (2 * f->block_bytes), 0,
@@ -267,10 +270,18 @@ static void update_texture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_
     D3dRingSlice slice;
     if (!D3dContextRingAlloc(c, (VkDeviceSize)row * rows * depth, D3D_MAX(f->block_bytes, 16), &slice))
         return;
-    for (UINT z = 0; z < depth; z++)
-        for (UINT y = 0; y < rows; y++)
-            memcpy(slice.mapped + (SIZE_T)z * row * rows + (SIZE_T)y * row,
-                   (const BYTE *)data + (SIZE_T)z * depth_pitch + (SIZE_T)y * row_pitch, row);
+    if (row_pitch == row && (depth == 1 || depth_pitch == row * rows)) {
+        memcpy(slice.mapped, data, (SIZE_T)row * rows * depth);
+    } else if (row_pitch == row) {
+        for (UINT z = 0; z < depth; z++)
+            memcpy(slice.mapped + (SIZE_T)z * row * rows, (const BYTE *)data + (SIZE_T)z * depth_pitch,
+                   (SIZE_T)row * rows);
+    } else {
+        for (UINT z = 0; z < depth; z++)
+            for (UINT y = 0; y < rows; y++)
+                memcpy(slice.mapped + (SIZE_T)z * row * rows + (SIZE_T)y * row,
+                       (const BYTE *)data + (SIZE_T)z * depth_pitch + (SIZE_T)y * row_pitch, row);
+    }
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;

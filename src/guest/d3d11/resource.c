@@ -102,9 +102,8 @@ BOOL D3dBufferDiscardCb(D3dDevice *device, D3dResource *r, BOOL *retired)
     if (r->usage != D3D11_USAGE_DYNAMIC || !(r->bind & D3D11_BIND_CONSTANT_BUFFER) || r->buf.spares)
         return FALSE;
     D3dCbSlice slice;
-    if (!D3dCbAlloc(device, r->buf.size, &slice, retired))
+    if (!D3dCbReplace(device, r->buf.cb_chunk, D3D_MAX(r->last_use, device->next_serial), r->buf.size, &slice, retired))
         return FALSE;
-    D3dCbUnpin(device, r->buf.cb_chunk, D3D_MAX(r->last_use, device->next_serial));
     r->buf.cb_chunk = slice.chunk;
     r->buf.cb_cbv = slice.cbv;
     r->buf.buffer = slice.buffer;
@@ -962,11 +961,7 @@ static HRESULT make_image(D3dDevice *device, D3dResource *r, const D3dImport *im
     return S_OK;
 }
 
-/*
- * a texture that is only ever read and comes with its texels keeps them, and its image waits for the first use of the
- * texture. a game makes every texture of a level and draws with a part of them, 2 of 10 GiB measured in a unity
- * scene, and the video memory of an integrated gpu is memory of the host that never pages out, where these bytes do.
- */
+/* Keep immutable texels pageable until the first draw needs the image. */
 #define KEPT_MIN (64u << 10)
 
 static BOOL sampled_format(D3dDevice *device, VkFormat format)
