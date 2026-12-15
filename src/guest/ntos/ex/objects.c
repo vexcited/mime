@@ -33,14 +33,20 @@ typedef struct ETIMER {
 static void init_shared_data(void)
 {
     ULONG64 pa = MmAllocatePage();
+    /* windows keeps the fixed address read only and writes through another mapping, here the direct map. */
     SharedUserData = HalPhysmap(pa);
-    MiMapPage(MiKernelRoot(), MIME_KVA_KUSER_SHARED, pa, MM_KERNEL_RW);
+#ifdef __x86_64__
+    MiMapPage(MiKernelRoot(), MIME_KVA_KUSER_SHARED, pa,
+              MM_KERNEL_RO | MM_PTE_GLOBAL);
+#else
+    MiMapPage(MiKernelRoot(), MIME_KVA_KUSER_SHARED, pa, MM_KERNEL_RO);
+#endif
     MiSetKuserPage(pa);
     KUSER_SHARED_DATA *k = SharedUserData;
     k->TickCountMultiplier = 0x0FA00000; /* 15.625 ms in 24.8 fixed point, as on windows */
     k->ImageNumberLow = MIME_NATIVE_MACHINE;
     k->ImageNumberHigh = MIME_NATIVE_MACHINE;
-    static const WCHAR root[] = L"C:\\Windows"; /* the case of the boot entry, measured on windows 11 26300 */
+    static const WCHAR root[] = L"C:\\Windows"; /* the case of the boot entry, measured on windows 11 */
     memcpy(k->NtSystemRoot, root, sizeof(root));
     k->MaxStackTraceDepth = 0;
     k->TimeZoneId = 0;
@@ -58,6 +64,8 @@ static void init_shared_data(void)
     KiSetExtendedState(&k->XState);
     k->CyclesPerYield = KiMeasureCyclesPerYield();
     k->VirtualizationFlags = KiVirtualizationFlags();
+    if (VslIsVsmEnabled() && !(VslGetNestedPageProtectionFlags() & 0x1000u))
+      k->EnclaveFeatureMask[0] |= 0x100u;
 #endif
     /* the low halves of the highest user address and of the start of the system range, kept from 32 bit windows. */
     k->Reserved1 = 0x7FFEFFFF;
@@ -65,7 +73,7 @@ static void init_shared_data(void)
     k->SuiteMask = 0x110;            /* VER_SUITE_SINGLEUSERTS | VER_SUITE_TERMINAL */
     k->MitigationPolicies = 0x0A;    /* NXSupportPolicy and SEHValidationPolicy both opt in, as an x64 machine boots */
     k->ComPlusPackage = 0xFFFFFFFF;  /* unknown until SystemComPlusPackage is asked for */
-    k->SharedDataFlags = 0x180;      /* DbgSecureBootEnabled | DbgMultiSessionSku */
+    k->SharedDataFlags = HalBootInfo->sb_enabled ? 0x80u : 0u;
     k->TestRetInstruction = 0xC3;
     k->TelemetryCoverageRound = 1;
     k->LangGenerationCount = 1;
@@ -155,6 +163,12 @@ void ExInitialize(void)
     ExpInitializeFirmware();
     ExpInitializePower();
     ExpInitializeCallbacks();
+    static const PCWSTR root_dirs[] = {
+        L"\\DriverStore", L"\\KernelObjects", L"\\ArcName",
+        L"\\FileSystem",  L"\\Security",
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(root_dirs); i++)
+      ObCreateDirectory(root_dirs[i], nullptr);
     KeInitializeEvent(&MimeInputReadyEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&MimeGpuEvent, NotificationEvent, FALSE);
     OBJECT_TYPE_INITIALIZER init = {};
@@ -433,7 +447,7 @@ NTSTATUS NTAPI NtQueryEvent(HANDLE handle, ULONG klass, PVOID info, ULONG length
 }
 
 /*
- * as windows 11 26300 answers it: class 0 is the count, whether the caller owns the mutant and whether it was abandoned,
+ * as windows 11 answers it: class 0 is the count, whether the caller owns the mutant and whether it was abandoned,
  * in 8 bytes, class 1 the client id of its owner, none when free, in 16. each class takes that length only.
  */
 NTSTATUS NTAPI NtQueryMutant(HANDLE handle, ULONG klass, PVOID info, ULONG length, PULONG returned)
@@ -520,7 +534,9 @@ NTSTATUS NTAPI NtSetTimer(HANDLE handle, PLARGE_INTEGER due, PVOID apc, PVOID ap
         t->ApcRoutine = apc;
         t->ApcContext = apc_context;
         KeReleaseSpinLock(&t->ApcLock, irql);
-        KeInitializeDpc(&t->Dpc, timer_dpc, t);
+        PKDEFERRED_ROUTINE dpc_fn =
+          (PKDEFERRED_ROUTINE)MiBindKernelDpcRoutine(0u, (PVOID)timer_dpc);
+        KeInitializeDpc(&t->Dpc, dpc_fn, t);
     }
     KeSetTimerEx(&t->Timer, d, period, apc ? &t->Dpc : nullptr);
     ObDereferenceObject(t);
@@ -530,7 +546,7 @@ NTSTATUS NTAPI NtSetTimer(HANDLE handle, PLARGE_INTEGER due, PVOID apc, PVOID ap
 }
 
 /*
- * the timers of the thread pool, measured on windows 11 26300. they are of a type of their own, IRTimer, have no name,
+ * the timers of the thread pool. they are of a type of their own, IRTimer, have no name,
  * and are waited on: bit 31 of the attributes makes one that stays signaled, bits 2 and 3 are taken, bit 1 is refused,
  * and any other bit or bit 1 with bit 2 or 3 is an invalid fourth parameter. the second parameter must be null, and so
  * must the attributes of the object.

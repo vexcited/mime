@@ -1,5 +1,5 @@
 /*
- * the side of csrss a process of windows 11 26300 talks to while it starts, measured there. mime has no csrss: the
+ * the side of csrss a process of windows 11 talks to while it starts, measured there. mime has no csrss: the
  * kernel names the section and the port of each session and answers the port itself, on the thread of the caller.
  *
  * a process opens \Sessions\n\Windows\SharedSection for SECTION_MAP_READ, makes a reserved section of 64 KB, and
@@ -207,7 +207,12 @@ NTSTATUS NTAPI NtConnectPort(PHANDLE handle, PUNICODE_STRING name, PVOID qos, CS
         view.ViewRemoteBase = (PVOID)end->RemoteBase;
         info.SharedBase = server;
         info.StaticData = static_data;
-        info.ServerProcess = (ULONG64)PsInitialSystemProcess->UniqueProcessId;
+        PEPROCESS csr = port->Session == 0 && PsCsrssSession0Process
+                            ? PsCsrssSession0Process
+                            : PsSubsystemProcess;
+        info.ServerProcess =
+            (ULONG64)(csr ? csr->UniqueProcessId
+                          : PsInitialSystemProcess->UniqueProcessId);
         ULONG longest = CSR_MESSAGE_MAXIMUM;
         HANDLE h = nullptr;
         if (!NT_SUCCESS(KiCopyToUser(client_view, &view, sizeof(view))) ||

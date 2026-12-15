@@ -13,7 +13,6 @@ NTSTATUS NTAPI NtOpenSymbolicLinkObject(PHANDLE handle, ACCESS_MASK access, POBJ
 NTSTATUS NTAPI NtQuerySymbolicLinkObject(HANDLE handle, PUNICODE_STRING target, PULONG returned);
 
 #define MM_COPY_MEMORY_PHYSICAL 0x1
-#define MM_COPY_MEMORY_VIRTUAL 0x2
 
 /* the free build marker over the build number, as windows exports it. */
 ULONG NtBuildNumber = 0xF0000000u | MIME_NT_BUILD_NUMBER;
@@ -106,14 +105,13 @@ ULONG NTAPI RtlWalkFrameChain(PVOID *callers, ULONG count, ULONG flags)
         if (!context.Rip || context.Rsp >= top || !MiIsCodeAddress(context.Rip))
             break;
         if (depth)
-            callers[n++] = (PVOID)context.Rip;
+            callers[n++] = MiSysImageTranslateAddress((PVOID)context.Rip);
     }
     return n;
 #else
     return 0;
 #endif
 }
-
 
 PEPROCESS NTAPI IoGetCurrentProcess(void)
 {
@@ -496,51 +494,174 @@ void NTAPI IoSetTopLevelIrp(PIRP irp)
 }
 
 /* a copy that a missing page ends, from a physical address of the machine's ram or a mapped virtual one. */
-NTSTATUS NTAPI MmCopyMemory(PVOID target, ULONG64 source, SIZE_T size, ULONG flags, PSIZE_T copied)
+#define STATUS_INVALID_PARAMETER_4_ ((NTSTATUS)0xC00000F2L)
+
+static BOOLEAN physical_range_safe_mmio(ULONG64 pa)
 {
-    if (!copied || (!target && size))
-        return STATUS_INVALID_PARAMETER;
-    *copied = 0;
-    if (flags == MM_COPY_MEMORY_PHYSICAL) {
-        if (!size)
-            return STATUS_SUCCESS;
-        ULONG64 ram_end = HalBootInfo->ram_base + HalBootInfo->ram_size;
-        if (source < HalBootInfo->ram_base || source >= ram_end)
-            return STATUS_INVALID_ADDRESS;
-        SIZE_T avail = (SIZE_T)(ram_end - source);
-        SIZE_T to_copy = size <= avail ? size : avail;
-        for (SIZE_T done = 0; done < to_copy;) {
-            ULONG64 pa = source + done;
-            SIZE_T chunk = PAGE_SIZE - (pa & (PAGE_SIZE - 1));
-            if (chunk > to_copy - done)
-                chunk = to_copy - done;
-            memcpy((PUCHAR)target + done, HalPhysmap(pa), chunk);
-            done += chunk;
-            *copied = done;
+  if (IopIsPciEcamAddress(pa))
+    return TRUE;
+  if (pa >= 0xFED40000ULL && pa < 0xFED45000ULL)
+    return TRUE;
+  if ((pa & ~0x100FFFULL) == 0xFEC00000ULL)
+    return TRUE;
+  if (pa < 0x100000ULL)
+    return TRUE;
+  if ((pa & ~0xFFFULL) == 0xFEE00000ULL)
+    return TRUE;
+  if (!HalBootInfo)
+    return FALSE;
+  if (HalBootInfo->tpm_crb_phys) {
+    ULONG64 base = HalBootInfo->tpm_crb_phys & ~0xFFFULL;
+    if (pa >= base && pa < base + 0x5000ULL)
+      return TRUE;
+  }
+  if (HalBootInfo->firmware_phys && HalBootInfo->firmware_size >= sizeof(MimeFirmware)) {
+    const MimeFirmware *fw = (const MimeFirmware *)HalPhysmap(HalBootInfo->firmware_phys);
+    if (fw->magic == MIME_FIRMWARE_MAGIC && fw->count &&
+        sizeof(MimeFirmware) + (ULONG64)fw->count * sizeof(MimeFirmwareTable) <=
+          HalBootInfo->firmware_size) {
+      const MimeFirmwareTable *t = (const MimeFirmwareTable *)(fw + 1);
+      ULONG64 ram_base = HalBootInfo->ram_base;
+      ULONG64 ram_end = ram_base + HalBootInfo->ram_size;
+      for (ULONG i = 0; i < fw->count; i++) {
+        if ((ULONG64)t[i].offset + t[i].length > HalBootInfo->firmware_size)
+          continue;
+        if (t[i].signature == 0x324d5054u && t[i].length >= 0x34u) {
+          ULONG64 ctrl = 0;
+          memcpy(&ctrl, (const UCHAR *)fw + t[i].offset + 0x28u, sizeof(ctrl));
+          if (ctrl >= 0x100000ULL && ctrl <= (1ULL << 48) - 0x5000ULL &&
+              (ctrl + 0x5000ULL <= ram_base || ctrl >= ram_end)) {
+            ULONG64 base = ctrl & ~0xFFFULL;
+            if (pa >= base && pa < base + 0x5000ULL)
+              return TRUE;
+          }
         }
-        return to_copy == size ? STATUS_SUCCESS : STATUS_PARTIAL_COPY;
+        else if (t[i].signature == 0x54455048u && t[i].length >= 0x34u) {
+          ULONG64 hpet = 0;
+          memcpy(&hpet, (const UCHAR *)fw + t[i].offset + 0x2Cu, sizeof(hpet));
+          if (hpet >= 0x100000ULL && hpet <= (1ULL << 48) - 0x1000ULL &&
+              (hpet + 0x1000ULL <= ram_base || hpet >= ram_end)) {
+            ULONG64 base = hpet & ~0xFFFULL;
+            if (pa >= base && pa < base + 0x1000ULL)
+              return TRUE;
+          }
+        }
+      }
     }
-    if (flags != MM_COPY_MEMORY_VIRTUAL)
-        return STATUS_INVALID_PARAMETER;
+  }
+  return FALSE;
+}
+
+static void copy_mmio(PUCHAR dst, const volatile UCHAR *src, SIZE_T len)
+{
+  SIZE_T i = 0;
+  while (i < len && (((ULONG_PTR)(src + i) & 3u) != 0 || len - i < 4)) {
+    dst[i] = src[i];
+    i++;
+  }
+  while (len - i >= 4) {
+    ULONG v = *(const volatile ULONG *)(src + i);
+    memcpy(dst + i, &v, 4);
+    i += 4;
+  }
+  while (i < len) {
+    dst[i] = src[i];
+    i++;
+  }
+}
+
+PVOID NTAPI MmMapIoSpace(ULONG64 address, SIZE_T size,
+                         MEMORY_CACHING_TYPE cache);
+void NTAPI MmUnmapIoSpace(PVOID base, SIZE_T size);
+BOOLEAN MiUserShadowIsHiddenVa(PEPROCESS process, ULONG_PTR va);
+void MiUserShadowSanitizeUserStackRead(PEPROCESS process, ULONG_PTR base_va,
+                                       PVOID kernel_buf, SIZE_T size);
+
+static NTSTATUS mm_copy_memory_impl(PVOID target, ULONG64 source, SIZE_T size,
+                                    ULONG flags, PSIZE_T copied)
+{
+  if (!copied || (!target && size))
+    return STATUS_INVALID_PARAMETER;
+  *copied = 0;
+  if (flags == 0 || (flags & ~3u) != 0 || ((flags - 1) & flags) != 0 ||
+      KeGetCurrentIrql() > APC_LEVEL)
+    return STATUS_INVALID_PARAMETER_4_;
+  if (flags == MM_COPY_MEMORY_PHYSICAL) {
     if (!size)
-        return STATUS_SUCCESS;
+      return STATUS_SUCCESS;
+    if (source + size < source || source + size > (1ULL << 48))
+      return STATUS_INVALID_ADDRESS;
+    if (source < 0x10000000000ULL && source + size > 0xFD00000000ULL)
+      return STATUS_INVALID_ADDRESS;
+    ULONG64 ram_base = HalBootInfo->ram_base;
+    ULONG64 ram_end = ram_base + HalBootInfo->ram_size;
     for (SIZE_T done = 0; done < size;) {
-        ULONG_PTR va = (ULONG_PTR)source + done;
-        SIZE_T chunk = PAGE_SIZE - (va & (PAGE_SIZE - 1));
-        if (chunk > size - done)
-            chunk = size - done;
-        if (va <= MIME_USER_ADDRESS_LIMIT) {
-            if (!NT_SUCCESS(KiCopyFromUser((PUCHAR)target + done, (PVOID)va, chunk)))
-                return done ? STATUS_PARTIAL_COPY : STATUS_ACCESS_VIOLATION;
-        } else {
-            if (!MmIsAddressValid((PVOID)va))
-                return done ? STATUS_PARTIAL_COPY : STATUS_ACCESS_VIOLATION;
-            memcpy((PUCHAR)target + done, (PVOID)va, chunk);
-        }
-        done += chunk;
-        *copied = done;
+      ULONG64 pa = source + done;
+      SIZE_T chunk = PAGE_SIZE - (pa & (PAGE_SIZE - 1));
+      if (chunk > size - done)
+        chunk = size - done;
+      if (pa >= ram_base && pa < ram_end) {
+        if (pa + chunk > ram_end)
+          chunk = (SIZE_T)(ram_end - pa);
+        memcpy((PUCHAR)target + done, HalPhysmap(pa), chunk);
+      }
+      else if (HalIsRomPhysical(pa)) {
+        ULONG64 rom_end = HalBootInfo->rom_phys + HalBootInfo->rom_size;
+        if (pa + chunk > rom_end)
+          chunk = (SIZE_T)(rom_end - pa);
+        memcpy((PUCHAR)target + done, HalPhysmap(pa), chunk);
+      }
+      else if (physical_range_safe_mmio(pa)) {
+        PVOID mapped = MmMapIoSpace(pa & ~(ULONG64)(PAGE_SIZE - 1), PAGE_SIZE,
+                                    MmNonCached);
+        if (!mapped)
+          return done ? STATUS_PARTIAL_COPY : STATUS_INSUFFICIENT_RESOURCES;
+        copy_mmio((PUCHAR)target + done,
+                  (const volatile UCHAR *)mapped + (pa & (PAGE_SIZE - 1)),
+                  chunk);
+        MmUnmapIoSpace(mapped, PAGE_SIZE);
+      }
+      else {
+        return done ? STATUS_PARTIAL_COPY : STATUS_INVALID_ADDRESS;
+      }
+      done += chunk;
+      *copied = done;
     }
     return STATUS_SUCCESS;
+  }
+  if (!size)
+    return STATUS_SUCCESS;
+  if (source + size < source)
+    return STATUS_ACCESS_VIOLATION;
+  for (SIZE_T done = 0; done < size;) {
+    ULONG_PTR va = (ULONG_PTR)source + done;
+    SIZE_T chunk = PAGE_SIZE - (va & (PAGE_SIZE - 1));
+    if (chunk > size - done)
+      chunk = size - done;
+    if (va <= MIME_USER_ADDRESS_LIMIT) {
+      PEPROCESS proc = (PEPROCESS)KiCurrentThread()->ApcStateProcess;
+      if (MiUserShadowIsHiddenVa(proc, va))
+        return done ? STATUS_PARTIAL_COPY : STATUS_ACCESS_VIOLATION;
+      if (!NT_SUCCESS(KiCopyFromUser((PUCHAR)target + done, (PVOID)va, chunk)))
+        return done ? STATUS_PARTIAL_COPY : STATUS_ACCESS_VIOLATION;
+      MiUserShadowSanitizeUserStackRead(proc, va, (PUCHAR)target + done, chunk);
+    }
+    else {
+      if (!MmIsAddressValid((PVOID)va) &&
+          !(va >= MIME_KVA_KERNEL && MiSystemImageFault(va)))
+        return done ? STATUS_PARTIAL_COPY : STATUS_ACCESS_VIOLATION;
+      memcpy((PUCHAR)target + done, (PVOID)va, chunk);
+    }
+    done += chunk;
+    *copied = done;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MmCopyMemory(PVOID target, ULONG64 source, SIZE_T size,
+                            ULONG flags, PSIZE_T copied)
+{
+  return mm_copy_memory_impl(target, source, size, flags, copied);
 }
 
 static PVOID map_io_attrs(ULONG64 address, SIZE_T size, ULONG64 attrs)
@@ -568,17 +689,21 @@ PVOID NTAPI MmMapIoSpace(ULONG64 address, SIZE_T size, MEMORY_CACHING_TYPE cache
 
 PVOID NTAPI MmMapIoSpaceEx(ULONG64 address, SIZE_T size, ULONG protect)
 {
-    ULONG base = protect & 0xFF;
-    ULONG64 attrs = base == PAGE_READONLY ? MM_KERNEL_RO
-                  : base == PAGE_READWRITE ? MM_KERNEL_RW
-                  : base == PAGE_EXECUTE_READ ? MM_KERNEL_RX
+  ULONG base = protect & 0xFFu;
+  if (VslIsHvciEnabled() &&
+      (base == PAGE_EXECUTE || base == PAGE_EXECUTE_READ ||
+       base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY))
+    return nullptr;
+  ULONG64 attrs = base == PAGE_READONLY            ? MM_KERNEL_RO
+                  : base == PAGE_READWRITE         ? MM_KERNEL_RW
+                  : base == PAGE_EXECUTE_READ      ? MM_KERNEL_RX
                   : base == PAGE_EXECUTE_READWRITE ? MM_KERNEL_RWX
                                                    : 0;
-    if (!attrs)
-        return nullptr;
-    if (protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE))
-        attrs |= MM_PTE_UNCACHED;
-    return map_io_attrs(address, size, attrs);
+  if (!attrs)
+    return nullptr;
+  if (protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE))
+    attrs |= MM_PTE_UNCACHED;
+  return map_io_attrs(address, size, attrs);
 }
 
 void NTAPI MmUnmapIoSpace(PVOID base, SIZE_T size)
@@ -609,13 +734,17 @@ typedef struct _PHYSICAL_MEMORY_RANGE {
 /* the ram of the machine as one range, and the empty one that ends the list, in pool the caller frees. */
 PPHYSICAL_MEMORY_RANGE NTAPI MmGetPhysicalMemoryRanges(void)
 {
-    PPHYSICAL_MEMORY_RANGE ranges =
-        ExAllocatePool2(POOL_FLAG_NON_PAGED, 2 * sizeof(*ranges), KI_TAG('M', 'm', 'P', 'h'));
-    if (!ranges)
-        return nullptr;
-    ranges[0].BaseAddress.QuadPart = (LONGLONG)HalBootInfo->ram_base;
-    ranges[0].NumberOfBytes.QuadPart = (LONGLONG)HalBootInfo->ram_size;
-    return ranges;
+  PPHYSICAL_MEMORY_RANGE ranges = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, 2 * sizeof(*ranges), KI_TAG('M', 'm', 'P', 'h'));
+  if (!ranges)
+    return nullptr;
+  ULONG64 phys_ram = (HalBootInfo->phys_ram_size &&
+                      HalBootInfo->phys_ram_size <= HalBootInfo->ram_size)
+                       ? HalBootInfo->phys_ram_size
+                       : HalBootInfo->ram_size;
+  ranges[0].BaseAddress.QuadPart = (LONGLONG)HalBootInfo->ram_base;
+  ranges[0].NumberOfBytes.QuadPart = (LONGLONG)phys_ram;
+  return ranges;
 }
 
 PPHYSICAL_MEMORY_RANGE NTAPI MmGetPhysicalMemoryRangesEx(PVOID partition)
@@ -628,13 +757,24 @@ PPHYSICAL_MEMORY_RANGE NTAPI MmGetPhysicalMemoryRangesEx2(PVOID partition, ULONG
     return partition || (flags & ~3u) ? nullptr : MmGetPhysicalMemoryRanges();
 }
 
-/* ram is mapped whole in system space, the address of which a physical one has. */
+/* the va a physical page is mapped at, from the pte address of its pfn entry, as windows does. */
 PVOID NTAPI MmGetVirtualForPhysical(LARGE_INTEGER address)
 {
-    ULONG64 pa = (ULONG64)address.QuadPart;
-    if (pa < HalBootInfo->ram_base || pa - HalBootInfo->ram_base >= HalBootInfo->ram_size)
-        return nullptr;
+  ULONG64 pa = (ULONG64)address.QuadPart;
+  PMMPFN pfn = MiGetPfn(pa);
+  /* the entry of a free or cached page holds list links or no live mapping. */
+#ifdef __x86_64__
+  if (pfn && !(pfn->Flags & (MM_PFN_FREE | MM_PFN_CACHED)) &&
+      pfn->PteAddress >= MmPteBase &&
+      pfn->PteAddress < MmPteBase + 0x8000000000ull &&
+      (pfn->PteAddress & 7ull) == 0) {
+    ULONG64 off = pfn->PteAddress - MmPteBase;
+    return (PVOID)((ULONG64)(((LONG64)(off << 25)) >> 16) + (pa & 0xFFF));
+  }
+#endif
+  if (pfn || HalIsRomPhysical(pa))
     return HalPhysmap(pa);
+  return nullptr;
 }
 
 BOOLEAN NTAPI MmIsNonPagedSystemAddressValid(PVOID address)
@@ -830,6 +970,11 @@ NTSTATUS NTAPI RtlDuplicateUnicodeString(ULONG flags, PCUNICODE_STRING source, P
 PVOID NTAPI RtlPcToFileHeader(PVOID pc, PVOID *base)
 {
     PKLDR_DATA_TABLE_ENTRY m = MiLookupModule((ULONG64)pc);
+    if (m) {
+        PKLDR_DATA_TABLE_ENTRY shadow = MiShadowForBackingModule(m);
+        if (shadow)
+            m = shadow;
+    }
     *base = m ? m->DllBase : nullptr;
     return *base;
 }
@@ -934,13 +1079,22 @@ static struct {
     volatile LONG Running;
 } g_generic;
 
+/* set once every processor has its area: HalHypercall marks the processor away from then on. */
+UCHAR KiHostAwayReady;
+
+#define GENERIC_PENDING 1
+/* the caller counted the processor in while it was in the host, which may wait for what the others do. */
+#define GENERIC_EXCUSED 2
+
 /* interrupts off. */
 void KiJoinGenericCall(void)
 {
     PKPCR pcr = KeGetPcr();
-    if (!__atomic_exchange_n(&pcr->GenericPending, 0, __ATOMIC_ACQ_REL))
+    UCHAR state = __atomic_exchange_n(&pcr->GenericPending, 0, __ATOMIC_ACQ_REL);
+    if (!state)
         return;
-    __atomic_sub_fetch(&g_generic.Arrived, 1, __ATOMIC_ACQ_REL);
+    if (state == GENERIC_PENDING)
+        __atomic_sub_fetch(&g_generic.Arrived, 1, __ATOMIC_ACQ_REL);
     while (__atomic_load_n(&g_generic.Arrived, __ATOMIC_ACQUIRE))
         KiPause();
     KIRQL old = pcr->Irql;
@@ -957,12 +1111,20 @@ static BOOLEAN generic_areas(void)
         PKPCR pcr = CONTAINING_RECORD(KiProcessorBlock[i], KPCR, Prcb);
         if (pcr->GenericXSave)
             continue;
+        if (KiCurrentIrql() > DISPATCH_LEVEL)
+            return FALSE;
         PUCHAR area = ExAllocatePool2(POOL_FLAG_NON_PAGED, KiXsaveSize + 64, KI_TAG('K', 'i', 'G', 'x'));
         if (!area)
             return FALSE;
         pcr->GenericXSave = (PVOID)(((ULONG_PTR)area + 63) & ~(ULONG_PTR)63);
     }
     return TRUE;
+}
+
+void KiInitGenericCallAreas(void)
+{
+    if (KeNumberProcessors >= 2 && generic_areas())
+        KiHostAwayReady = 1;
 }
 
 ULONG_PTR NTAPI KeIpiGenericCall(PKIPI_BROADCAST_WORKER worker, ULONG_PTR argument)
@@ -994,8 +1156,23 @@ ULONG_PTR NTAPI KeIpiGenericCall(PKIPI_BROADCAST_WORKER worker, ULONG_PTR argume
     }
     if (targets)
         HalSendGenericIpi(targets);
-    while (__atomic_load_n(&g_generic.Arrived, __ATOMIC_ACQUIRE) != 1)
+    /* a processor in the host is held already: it joins when it is back, and the others are not kept for it. */
+    while (__atomic_load_n(&g_generic.Arrived, __ATOMIC_ACQUIRE) != 1) {
+        for (ULONG64 left = targets; left; left &= left - 1) {
+            ULONG i = (ULONG)__builtin_ctzll(left);
+            PKPCR target = CONTAINING_RECORD(KiProcessorBlock[i], KPCR, Prcb);
+            UCHAR pending = GENERIC_PENDING;
+            if (__atomic_load_n(&target->GenericPending, __ATOMIC_ACQUIRE) != GENERIC_PENDING)
+                targets &= ~(1ull << i);
+            else if (__atomic_load_n(&target->HostAway, __ATOMIC_ACQUIRE) &&
+                     __atomic_compare_exchange_n(&target->GenericPending, &pending, GENERIC_EXCUSED, FALSE,
+                                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_sub_fetch(&g_generic.Arrived, 1, __ATOMIC_ACQ_REL);
+                targets &= ~(1ull << i);
+            }
+        }
         KiPause();
+    }
     KIRQL saved_irql = pcr->Irql;
     pcr->Irql = IPI_LEVEL;
     __atomic_store_n(&g_generic.Arrived, 0, __ATOMIC_RELEASE);
@@ -1252,7 +1429,6 @@ void NTAPI KeFlushQueuedDpcs(void)
     KiSetAffinityThread(thread, saved);
 }
 
-
 #define BUFFER_EMPTY 0
 #define BUFFER_INSERTED 1
 
@@ -1262,35 +1438,76 @@ void NTAPI KeFlushQueuedDpcs(void)
  */
 static KSPIN_LOCK g_reason_lock;
 static LIST_ENTRY g_reason_callbacks = {&g_reason_callbacks, &g_reason_callbacks};
+static PKSPIN_LOCK g_reason_lock_ptr = &g_reason_lock;
+static PLIST_ENTRY g_reason_head = &g_reason_callbacks;
+static PLIST_ENTRY g_add_remove_pages_head = &g_reason_callbacks;
+
+void KeAdoptBugCheckReasonLists(PKSPIN_LOCK lock, PLIST_ENTRY reason_head,
+                                PLIST_ENTRY pages_head)
+{
+    if (!lock || !reason_head || !pages_head || g_reason_head == reason_head)
+        return;
+    KIRQL irql = KfRaiseIrql(HIGH_LEVEL);
+    KeAcquireSpinLockAtDpcLevel(&g_reason_lock);
+    KeAcquireSpinLockAtDpcLevel(lock);
+    while (!IsListEmpty(&g_reason_callbacks)) {
+        PLIST_ENTRY e = RemoveHeadList(&g_reason_callbacks);
+        PKBUGCHECK_REASON_CALLBACK_RECORD rec =
+          CONTAINING_RECORD(e, KBUGCHECK_REASON_CALLBACK_RECORD, Entry);
+        PLIST_ENTRY dst = (rec->Reason == KbCallbackAddPages ||
+                           (ULONG)rec->Reason == 6u)
+                            ? pages_head
+                            : reason_head;
+        InsertTailList(dst, e);
+    }
+    g_reason_lock_ptr = lock;
+    g_reason_head = reason_head;
+    g_add_remove_pages_head = pages_head;
+    KeReleaseSpinLockFromDpcLevel(lock);
+    KeReleaseSpinLockFromDpcLevel(&g_reason_lock);
+    KeLowerIrql(irql);
+}
 
 BOOLEAN NTAPI KeRegisterBugCheckReasonCallback(PKBUGCHECK_REASON_CALLBACK_RECORD record, PVOID routine,
                                                KBUGCHECK_CALLBACK_REASON reason, PUCHAR component)
 {
-    KIRQL irql;
-    KeAcquireSpinLock(&g_reason_lock, &irql);
+    KIRQL irql = KfRaiseIrql(HIGH_LEVEL);
+    PKSPIN_LOCK lock = g_reason_lock_ptr;
+    PLIST_ENTRY head = (reason == KbCallbackAddPages || (ULONG)reason == 6u)
+                         ? g_add_remove_pages_head
+                         : g_reason_head;
+    KeAcquireSpinLockAtDpcLevel(lock);
     BOOLEAN added = record->State == BUFFER_EMPTY || record->State > BUFFER_INSERTED;
+    for (PLIST_ENTRY e = head->Flink; added && e != head; e = e->Flink)
+        added = e != &record->Entry;
     if (added) {
         record->CallbackRoutine = routine;
         record->Reason = reason;
         record->Component = component;
         record->Checksum = (ULONG_PTR)routine + (ULONG_PTR)reason + (ULONG_PTR)component;
         record->State = BUFFER_INSERTED;
-        InsertTailList(&g_reason_callbacks, &record->Entry);
+        if ((ULONG)reason == 7u)
+            InsertTailList(head, &record->Entry);
+        else
+            InsertHeadList(head, &record->Entry);
     }
-    KeReleaseSpinLock(&g_reason_lock, irql);
+    KeReleaseSpinLockFromDpcLevel(lock);
+    KeLowerIrql(irql);
     return added;
 }
 
 BOOLEAN NTAPI KeDeregisterBugCheckReasonCallback(PKBUGCHECK_REASON_CALLBACK_RECORD record)
 {
-    KIRQL irql;
-    KeAcquireSpinLock(&g_reason_lock, &irql);
+    KIRQL irql = KfRaiseIrql(HIGH_LEVEL);
+    PKSPIN_LOCK lock = g_reason_lock_ptr;
+    KeAcquireSpinLockAtDpcLevel(lock);
     BOOLEAN removed = record->State == BUFFER_INSERTED;
     if (removed) {
         RemoveEntryList(&record->Entry);
         record->State = BUFFER_EMPTY;
     }
-    KeReleaseSpinLock(&g_reason_lock, irql);
+    KeReleaseSpinLockFromDpcLevel(lock);
+    KeLowerIrql(irql);
     return removed;
 }
 
@@ -1311,7 +1528,19 @@ typedef BOOLEAN(NTAPI *PNMI_CALLBACK_)(PVOID context, BOOLEAN handled);
 
 static KSPIN_LOCK g_nmi_lock;
 static KNMI_HANDLER_CALLBACK *g_nmi_callbacks;
+static PVOID *g_genuine_nmi_head;
 static volatile LONG g_nmi_active;
+
+void KeAdoptNmiCallbackHead(PVOID *head)
+{
+    if (!head)
+        return;
+    KIRQL irql;
+    KeAcquireSpinLock(&g_nmi_lock, &irql);
+    g_genuine_nmi_head = head;
+    *head = g_nmi_callbacks;
+    KeReleaseSpinLock(&g_nmi_lock, irql);
+}
 
 PVOID NTAPI KeRegisterNmiCallback(PVOID routine, PVOID context)
 {
@@ -1327,6 +1556,8 @@ PVOID NTAPI KeRegisterNmiCallback(PVOID routine, PVOID context)
     KeAcquireSpinLock(&g_nmi_lock, &irql);
     c->Next = g_nmi_callbacks;
     __atomic_store_n(&g_nmi_callbacks, c, __ATOMIC_RELEASE);
+    if (g_genuine_nmi_head)
+        *g_genuine_nmi_head = c;
     KeReleaseSpinLock(&g_nmi_lock, irql);
     return c->Handle;
 }
@@ -1341,6 +1572,8 @@ NTSTATUS NTAPI KeDeregisterNmiCallback(PVOID handle)
     KNMI_HANDLER_CALLBACK *c = *at;
     if (c)
         __atomic_store_n(at, c->Next, __ATOMIC_SEQ_CST);
+    if (g_genuine_nmi_head)
+        *g_genuine_nmi_head = g_nmi_callbacks;
     KeReleaseSpinLock(&g_nmi_lock, irql);
     if (!c)
         return STATUS_INVALID_HANDLE;
@@ -1352,7 +1585,19 @@ NTSTATUS NTAPI KeDeregisterNmiCallback(PVOID handle)
 
 void KiHandleNmi(PKTRAP_FRAME frame)
 {
-    (void)frame;
+    PKPCR pcr = KeGetPcr();
+    KIRQL saved_irql = pcr->Irql;
+    pcr->Irql = HIGH_LEVEL;
+    ULONG64 saved_rip = 0;
+    BOOLEAN restored = TRUE;
+    if (frame && !KI_TRAP_FROM_USER(frame)) {
+        saved_rip = frame->Rip;
+        ULONG64 canon = MiCanonicalizeKernelFrame(saved_rip);
+        if (canon && canon != saved_rip) {
+            frame->Rip = canon;
+            restored = FALSE;
+        }
+    }
     __atomic_fetch_add(&g_nmi_active, 1, __ATOMIC_SEQ_CST);
     BOOLEAN handled = FALSE;
     for (KNMI_HANDLER_CALLBACK *c = __atomic_load_n(&g_nmi_callbacks, __ATOMIC_ACQUIRE); c;
@@ -1361,6 +1606,9 @@ void KiHandleNmi(PKTRAP_FRAME frame)
             handled = TRUE;
     }
     __atomic_fetch_sub(&g_nmi_active, 1, __ATOMIC_RELEASE);
+    if (!restored)
+        frame->Rip = saved_rip;
+    pcr->Irql = saved_irql;
 }
 
 /*

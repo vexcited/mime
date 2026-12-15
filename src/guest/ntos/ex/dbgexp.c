@@ -18,6 +18,83 @@ void NTAPI DbgBreakPointWithStatus(ULONG status)
     __debugbreak();
 }
 
+#define DEBUG_PRINT_CALLBACK_MAX 16
+
+typedef void(NTAPI *PDEBUG_PRINT_CALLBACK)(PSTRING output, ULONG component_id,
+                                           ULONG level);
+
+static PDEBUG_PRINT_CALLBACK g_dbg_callbacks[DEBUG_PRINT_CALLBACK_MAX];
+static KSPIN_LOCK g_dbg_callback_lock;
+static volatile LONG g_dbg_callback_active[MAXIMUM_PROCESSORS];
+
+NTSTATUS NTAPI DbgSetDebugPrintCallback(PVOID callback, BOOLEAN enable)
+{
+  if (!callback)
+    return STATUS_INVALID_PARAMETER;
+  PDEBUG_PRINT_CALLBACK fn = (PDEBUG_PRINT_CALLBACK)callback;
+  KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_dbg_callback_lock);
+  NTSTATUS status = STATUS_SUCCESS;
+  if (enable) {
+    ULONG empty = DEBUG_PRINT_CALLBACK_MAX;
+    BOOLEAN exists = FALSE;
+    for (ULONG i = 0; i < DEBUG_PRINT_CALLBACK_MAX; i++) {
+      if (g_dbg_callbacks[i] == fn) {
+        exists = TRUE;
+        break;
+      }
+      if (!g_dbg_callbacks[i] && empty == DEBUG_PRINT_CALLBACK_MAX)
+        empty = i;
+    }
+    if (!exists) {
+      if (empty < DEBUG_PRINT_CALLBACK_MAX)
+        g_dbg_callbacks[empty] = fn;
+      else
+        status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+  }
+  else {
+    BOOLEAN removed = FALSE;
+    for (ULONG i = 0; i < DEBUG_PRINT_CALLBACK_MAX; i++) {
+      if (g_dbg_callbacks[i] == fn) {
+        g_dbg_callbacks[i] = nullptr;
+        removed = TRUE;
+        break;
+      }
+    }
+    if (!removed)
+      status = STATUS_UNSUCCESSFUL;
+  }
+  KeReleaseSpinLock(&g_dbg_callback_lock, irql);
+  return status;
+}
+
+void KiNotifyDebugPrintCallbacks(PCSTR text, SIZE_T length, ULONG component,
+                                 ULONG level)
+{
+  if (!text || !length)
+    return;
+  ULONG cpu = KeGetCurrentPrcb()->Number;
+  if (cpu >= MAXIMUM_PROCESSORS)
+    return;
+  if (__atomic_exchange_n(&g_dbg_callback_active[cpu], 1, __ATOMIC_ACQUIRE))
+    return;
+  PDEBUG_PRINT_CALLBACK list[DEBUG_PRINT_CALLBACK_MAX];
+  ULONG count = 0;
+  KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_dbg_callback_lock);
+  for (ULONG i = 0; i < DEBUG_PRINT_CALLBACK_MAX; i++) {
+    if (g_dbg_callbacks[i])
+      list[count++] = g_dbg_callbacks[i];
+  }
+  KeReleaseSpinLock(&g_dbg_callback_lock, irql);
+  if (count) {
+    USHORT n = length > 0xFFFFu ? 0xFFFFu : (USHORT)length;
+    STRING s = {n, n, (PCHAR)text};
+    for (ULONG i = 0; i < count; i++)
+      list[i](&s, component, level);
+  }
+  __atomic_store_n(&g_dbg_callback_active[cpu], 0, __ATOMIC_RELEASE);
+}
+
 NTSTATUS NTAPI DbgQueryDebugFilterState(ULONG component, ULONG level)
 {
     return NtQueryDebugFilterState(component, level);

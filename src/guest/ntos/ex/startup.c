@@ -100,6 +100,8 @@ static BOOLEAN has_values(PCWSTR key)
     return count != 0;
 }
 
+HANDLE PsShellProcessId;
+
 static void run_and_wait(PCWSTR command, BOOLEAN elevated)
 {
     UNICODE_STRING image = RTL_CONSTANT_STRING(L"C:\\Windows\\System32\\runonce.exe");
@@ -111,6 +113,10 @@ static void run_and_wait(PCWSTR command, BOOLEAN elevated)
         KiLogPrintf("startup: cannot start %ls: %08x", command, status);
         return;
     }
+    if (PsShellProcessId &&
+        process->InheritedFromUniqueProcessId ==
+            PsInitialSystemProcess->UniqueProcessId)
+      process->InheritedFromUniqueProcessId = PsShellProcessId;
     MimeSessionAdoptUserProgram(process);
     KeWaitForSingleObject(&process->Pcb, Executive, KernelMode, FALSE, nullptr);
     ObDereferenceObject(process);
@@ -164,11 +170,20 @@ void ExStartupShell(void)
     UNICODE_STRING image, command, directory = RTL_CONSTANT_STRING(L"C:\\Windows\\System32");
     RtlInitUnicodeString(&image, path);
     RtlInitUnicodeString(&command, line);
+    HANDLE parent_pid = nullptr;
+    if (NT_SUCCESS(PspAllocateId(PsInitialSystemProcess, &parent_pid))) {
+      PspFreeId(parent_pid);
+      PspReserveId(parent_pid);
+    }
     PEPROCESS process;
     NTSTATUS status = PsCreateUserProcess(&image, &command, &directory, 0, nullptr, FALSE, &process);
     if (!NT_SUCCESS(status)) {
         KiLogPrintf("startup: cannot start the shell %ls: %08x", line, status);
         return;
     }
+    if (parent_pid)
+      process->InheritedFromUniqueProcessId = parent_pid;
+    PsShellProcessId = process->UniqueProcessId;
+    ExPopulateProcessHandles(process, 3000);
     ObDereferenceObject(process);
 }

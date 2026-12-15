@@ -136,8 +136,7 @@ static BOOLEAN cancel_timer2(PKI_TIMER2 t)
 {
     BOOLEAN cancelled = FALSE;
     if (timer2_set(t)) {
-        RemoveEntryList(&t->Timer.TimerListEntry);
-        t->Timer.TimerListEntry.Flink = nullptr;
+        KiRemoveTimer(&t->Timer);
         cancelled = TRUE;
     }
     if (timer2_pending(t)) {

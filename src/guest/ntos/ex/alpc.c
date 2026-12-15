@@ -1,7 +1,6 @@
 /*
  * advanced local procedure calls, the transport of ncalrpc: connection ports with a name, the pair of communication
- * ports a connection makes, and the messages between them with their attributes. what a message carries and how it is
- * told to the receiver was measured on windows 11 26300, the use rpcrt4 makes of it read from its 26300 build.
+ * ports a connection makes, and the messages between them with their attributes.
  *
  * a client sends on its communication port, and the message lands in the queue of the connection port, where the
  * server receives every client's messages with the context it gave the connection. what the server sends on its
@@ -22,7 +21,6 @@
 #define STATUS_SERVER_SID_MISMATCH ((NTSTATUS)0xC00002A0L)
 /* a reply to a message that waits for none, measured. */
 #define STATUS_ALPC_REPLY_MISMATCH ((NTSTATUS)0xC0000702L)
-#define STATUS_PORT_CLOSED ((NTSTATUS)0xC0000700L)
 
 #define LPC_REQUEST 1
 #define LPC_REPLY 2
@@ -31,7 +29,6 @@
 #define LPC_KERNELMODE_MESSAGE 0x8000
 #define LPC_CONNECTION_REQUEST 10
 #define LPC_CONNECTION_REPLY 11
-#define LPC_CANCELED 12
 #define LPC_CONTINUATION_REQUIRED 0x2000
 
 #define ALPC_MSGFLG_SYNC_REQUEST 0x20000
@@ -210,7 +207,7 @@ static NTSTATUS write_caller(void *dst, const void *src, SIZE_T length)
 #define ALPC_MSGFLG_WOW64_CALL 0x80000000u
 
 /*
- * AlpcpProbeAndCaptureMessageHeader of ntoskrnl 26300: a wow64 call without 0x40000000 carries the PORT_MESSAGE of a
+ * AlpcpProbeAndCaptureMessageHeader of ntoskrnl: a wow64 call without 0x40000000 carries the PORT_MESSAGE of a
  * 32-bit program, 0x18 bytes with the data after it, as the 32-bit ntdll sends windows error reporting its reports.
  * rpcrt4 of SysWOW64 sets the bit and sends the 64-bit header.
  */
@@ -1363,6 +1360,7 @@ static NTSTATUS attach(ALPC_MESSAGE *m, ALPC_PORT *port, PVOID user, BOOLEAN wow
             m->Token = c->Token;
             if (m->Token)
                 ObReferenceObject(m->Token);
+            token_ids(m->Token, m->TokenIds);
             m->Level = c->Level;
             m->EffectiveOnly = c->EffectiveOnly;
         } else if (sa.QoS) {
@@ -1666,14 +1664,15 @@ NTSTATUS NTAPI NtAlpcSendWaitReceivePort(HANDLE handle, ULONG flags, PVOID send,
         ObDereferenceObject(port);
         return status;
     }
-    ALPC_PORT *peer = port->Peer;
-    if ((port->Kind != ALPC_KIND_CLIENT && port->Kind != ALPC_KIND_SERVER) || port->State != PORT_CONNECTED ||
-        !peer) {
+    BOOLEAN self_send = port->Kind == ALPC_KIND_CONNECTION;
+    ALPC_PORT *peer = self_send ? port : port->Peer;
+    if (!self_send &&
+        ((port->Kind != ALPC_KIND_CLIENT && port->Kind != ALPC_KIND_SERVER) ||
+         port->State != PORT_CONNECTED || !peer)) {
         if (data)
             ExFreePool(data);
-        status = port->Kind == ALPC_KIND_CONNECTION ? STATUS_INVALID_PARAMETER : STATUS_PORT_DISCONNECTED;
         ObDereferenceObject(port);
-        return status;
+        return STATUS_PORT_DISCONNECTED;
     }
     ALPC_MESSAGE *m = message_new();
     if (!m) {
@@ -1684,8 +1683,10 @@ NTSTATUS NTAPI NtAlpcSendWaitReceivePort(HANDLE handle, ULONG flags, PVOID send,
     }
     m->Data = data;
     m->DataLength = header.DataLength;
-    /* every message waits for an answer but one sent as a datagram. */
-    m->Type = (header.Type & 0xFF) == LPC_DATAGRAM ? LPC_DATAGRAM : LPC_REQUEST | LPC_CONTINUATION_REQUIRED;
+    /* every message waits for an answer but one sent as a datagram or queued to a connection port itself. */
+    m->Type = ((header.Type & 0xFF) == LPC_DATAGRAM || (self_send && !(flags & ALPC_MSGFLG_SYNC_REQUEST)))
+                  ? LPC_DATAGRAM
+                  : LPC_REQUEST | LPC_CONTINUATION_REQUIRED;
     /* the kernel tells its own kind, as DbgkpSendErrorMessage sends LPC_EXCEPTION with LPC_KERNELMODE_MESSAGE. */
     if (KeGetPreviousMode() == KernelMode && (header.Type & LPC_KERNELMODE_MESSAGE))
         m->Type = (header.Type & (LPC_KERNELMODE_MESSAGE | 0xFF)) | LPC_CONTINUATION_REQUIRED;
@@ -1835,7 +1836,7 @@ static NTSTATUS impersonate(HANDLE port_handle, PVOID message, BOOLEAN container
     if (NT_SUCCESS(status)) {
         ULONG level = container ? SecurityImpersonation : m->Level;
         PTOKEN copy = SepDuplicateForPipe(token, level, m->EffectiveOnly);
-        status = copy ? SepImpersonateClient(PsCurrentThread(), copy, FALSE, m->EffectiveOnly, level)
+        status = copy ? SepImpersonateClient(PsCurrentThread(), copy, TRUE, m->EffectiveOnly, level)
                       : STATUS_INSUFFICIENT_RESOURCES;
         if (copy)
             ObDereferenceObject(copy);

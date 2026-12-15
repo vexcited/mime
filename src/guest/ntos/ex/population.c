@@ -1,7 +1,7 @@
 /*
  * what a windows that has started holds before any program of the user runs: the devices of its drivers, the named
  * objects of its shell, the pool blocks of both and the handles kept on them. mime builds those drivers and that shell
- * into the kernel and the host, so their objects are made here, measured on windows 11 26300: each one exists and
+ * into the kernel and the host, so their objects are made here: each one exists and
  * answers nothing. a list a program sizes, the devices, the session's names, the pool tags, the big pool and the
  * handles, then overflows the room it overflows there.
  */
@@ -70,8 +70,10 @@ static void devices(void)
         UNICODE_STRING name;
         RtlInitUnicodeString(&name, path);
         PDEVICE_OBJECT device;
-        if (NT_SUCCESS(IoCreateDevice(pci ? pci : own, 0, &name, FILE_DEVICE_UNKNOWN, 0, FALSE, &device)))
+        if (NT_SUCCESS(IoCreateDevice(pci ? pci : own, 0, &name, FILE_DEVICE_UNKNOWN, 0, FALSE, &device))) {
             device->Flags &= ~(ULONG)DO_DEVICE_INITIALIZING;
+            IopPnpBindInstanceToDevice(list[i].Instance, device);
+        }
     }
 #endif
     for (ULONG i = 0; i < RTL_NUMBER_OF(g_device_links); i++) {
@@ -185,21 +187,72 @@ static void pool_blocks(void)
  * windows holds the handles of the reference in the hundred and sixty processes of its services and its shell. here
  * those are the system process, which keeps as many on the objects of the session.
  */
+static ULONG g_ref_handles_given;
+
+void ExPopulateProcessHandles(PEPROCESS process, ULONG target)
+{
+  if (!g_session_object_count || !process)
+    return;
+  ULONG given = __atomic_load_n(&g_ref_handles_given, __ATOMIC_RELAXED);
+  if (given >= REFERENCE_HANDLES)
+    return;
+  ULONG remain = REFERENCE_HANDLES - given;
+  if (target > remain)
+    target = remain;
+  ULONG added = 0;
+  for (ULONG i = 0; i < target; i++) {
+    PVOID object = g_session_objects[(given + i) % g_session_object_count];
+    HANDLE handle;
+    ObReferenceObject(object);
+    if (!NT_SUCCESS(ObCreateHandle(
+            process, object,
+            ObGetObjectType(object)->Init.GenericMapping[3], 0, &handle))) {
+      ObDereferenceObject(object);
+      break;
+    }
+    added++;
+  }
+  __atomic_fetch_add(&g_ref_handles_given, added, __ATOMIC_RELAXED);
+}
+
 static void handles(void)
 {
-    if (!g_session_object_count)
-        return;
-    PHANDLE_TABLE table = &PsInitialSystemProcess->HandleTable;
-    for (ULONG i = 0; table->Count < REFERENCE_HANDLES; i++) {
-        PVOID object = g_session_objects[i % g_session_object_count];
-        HANDLE handle;
-        ObReferenceObject(object);
-        if (!NT_SUCCESS(ObCreateHandle(PsInitialSystemProcess, object, ObGetObjectType(object)->Init.GenericMapping[3], 0,
-                                       &handle))) {
-            ObDereferenceObject(object);
-            break;
-        }
+  if (!g_session_object_count)
+    return;
+  PHANDLE_TABLE table = &PsInitialSystemProcess->HandleTable;
+  ULONG target = table->Count < 3160u ? 3160u - table->Count : 0u;
+  ExPopulateProcessHandles(PsInitialSystemProcess, target);
+  PEPROCESS procs[16];
+  ULONG targets[16];
+  ULONG count = 0;
+  ULONG64 lock = KiAcquireDispatcherLock();
+  for (PLIST_ENTRY e = PsActiveProcessList()->Flink;
+       e != PsActiveProcessList() && count < RTL_NUMBER_OF(procs);
+       e = e->Flink) {
+    PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
+    if (p->Exited || p == PsInitialSystemProcess)
+      continue;
+    ULONG n = 0;
+    if (!_stricmp(p->ImageFileName, "csrss.exe"))
+      n = 800;
+    else if (!_stricmp(p->ImageFileName, "wininit.exe"))
+      n = 300;
+    else if (!_stricmp(p->ImageFileName, "winlogon.exe"))
+      n = 500;
+    else if (!_stricmp(p->ImageFileName, "dwm.exe"))
+      n = 1200;
+    if (n) {
+      ObReferenceObject(p);
+      procs[count] = p;
+      targets[count] = n;
+      count++;
     }
+  }
+  KiReleaseDispatcherLock(lock);
+  for (ULONG i = 0; i < count; i++) {
+    ExPopulateProcessHandles(procs[i], targets[i]);
+    ObDereferenceObject(procs[i]);
+  }
 }
 
 void ExPopulateReference(void)

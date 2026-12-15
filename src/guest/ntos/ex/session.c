@@ -238,6 +238,10 @@ static void handle_run(const MimeCtrlRun *run, ULONG size)
         send_process_event(MIME_EVT_RUN_FAILED, run->request_id, (ULONG)status, 0);
         return;
     }
+    if (PsShellProcessId &&
+        process->InheritedFromUniqueProcessId ==
+            PsInitialSystemProcess->UniqueProcessId)
+      process->InheritedFromUniqueProcessId = PsShellProcessId;
     send_process_event(MIME_EVT_PROCESS_STARTED, run->request_id, process->Subsystem,
                        (ULONG)(ULONG_PTR)process->UniqueProcessId);
     ObDereferenceObject(process);
@@ -318,6 +322,8 @@ void MiSessionInitialize(void)
     ExInitializeFastMutex(&g_console_lock);
     KeInitializeDpc(&g_irq_dpc, irq_dpc, nullptr);
     MmWindowLostInitialize();
+    extern void MiInitializePhysicalMemorySection(void);
+    MiInitializePhysicalMemorySection();
     MmTrimInitialize();
     IopStartDrives();
     IopStartPnpHostChanges();

@@ -94,6 +94,18 @@ static NTSTATUS efi_to_status(EFI_STATUS efi)
 static const GUID g_efi_global = {0x8be4df61, 0x93ca, 0x11d2, {0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c}};
 static const GUID g_efi_security = {0xd719b2cb, 0x3d3a, 0x4596, {0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f}};
 static const GUID g_efi_hardware_error = {0x414e6bdd, 0xe47b, 0x47cc, {0xb2, 0x44, 0xbb, 0x61, 0x02, 0x0c, 0xf5, 0x16}};
+static const GUID g_efi_mor_lock = {
+  0xbb983ccf,
+  0x151d,
+  0x40e1,
+  {0xa0, 0x7b, 0x4a, 0x17, 0xbe, 0x16, 0x82, 0x92},
+};
+static const GUID g_efi_mor = {
+  0xe20939be,
+  0x32d4,
+  0x41be,
+  {0xa1, 0x50, 0x89, 0x7f, 0x85, 0xd4, 0x98, 0x29},
+};
 /* the vendor of the kernel's own variables, which the system calls keep away from callers. */
 static const GUID g_secure_boot_vendor = {0x77fa9abd, 0x0359, 0x4d32, {0xbd, 0x60, 0x28, 0xf4, 0xe7, 0x8f, 0x78, 0x4b}};
 
@@ -108,6 +120,7 @@ typedef struct EFI_VAR {
     ULONG Attributes;
     ULONG DataSize;
     ULONG NameChars;
+    BOOLEAN HostMirrored;
     PWCHAR Name;
     PUCHAR Data;
 } EFI_VAR;
@@ -237,7 +250,7 @@ static ULONG serialize(PUCHAR out)
     ULONG at = 0;
     for (PLIST_ENTRY e = g_variables.Flink; e != &g_variables; e = e->Flink) {
         EFI_VAR *var = CONTAINING_RECORD(e, EFI_VAR, Link);
-        if (!(var->Attributes & EFI_VARIABLE_NON_VOLATILE))
+        if (var->HostMirrored || !(var->Attributes & EFI_VARIABLE_NON_VOLATILE))
             continue;
         ULONG name_bytes = (var->NameChars + 1) * sizeof(WCHAR);
         if (out) {
@@ -316,6 +329,9 @@ static PUCHAR nv_read_slot(PFILE_OBJECT file, ULONG64 file_size, ULONG slot, NV_
     return payload;
 }
 
+static BOOLEAN read_only(PCWSTR name, const GUID *guid);
+static BOOLEAN authenticated(PCWSTR name, const GUID *guid);
+
 static void nv_parse(const UCHAR *p, ULONG length)
 {
     ULONG at = 0;
@@ -337,6 +353,10 @@ static void nv_parse(const UCHAR *p, ULONG length)
         ULONG chars = name_bytes / sizeof(WCHAR) - 1;
         if (name[chars] || wide_length(name) != chars)
             break;
+        if (authenticated(name, &guid) || read_only(name, &guid)) {
+            at += NV_RECORD_HEADER + align4(name_bytes) + align4(data_size);
+            continue;
+        }
         EFI_VAR *var = variable_allocate(name, chars, &guid, attributes, data_size);
         if (!var)
             break;
@@ -418,25 +438,158 @@ static void store_populate(void)
     static const struct {
         PCWSTR Name;
         const GUID *Guid;
-    } keys[4] = {
-        {L"PK", &g_efi_global},
-        {L"KEK", &g_efi_global},
-        {L"db", &g_efi_security},
-        {L"dbx", &g_efi_security},
+        ULONG DefaultAttrs;
+    } host_vars[MIME_BOOT_EFI_VARS] = {
+        {L"PK", &g_efi_global,
+         EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+             EFI_VARIABLE_RUNTIME_ACCESS |
+             EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS},
+        {L"KEK", &g_efi_global,
+         EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+             EFI_VARIABLE_RUNTIME_ACCESS |
+             EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS},
+        {L"db", &g_efi_security,
+         EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+             EFI_VARIABLE_RUNTIME_ACCESS |
+             EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS},
+        {L"dbx", &g_efi_security,
+         EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+             EFI_VARIABLE_RUNTIME_ACCESS |
+             EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS},
+        {L"PKDefault", &g_efi_global,
+         EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS},
+        {L"KEKDefault", &g_efi_global,
+         EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS},
+        {L"dbDefault", &g_efi_global,
+         EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS},
+        {L"dbxDefault", &g_efi_global,
+         EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS},
+        {L"SignatureSupport", &g_efi_global,
+         EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS},
+        {L"BootCurrent", &g_efi_global,
+         EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS},
+        {L"BootOrder", &g_efi_global,
+         EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+             EFI_VARIABLE_RUNTIME_ACCESS},
+        {L"MemoryOverwriteRequestControlLock", &g_efi_mor_lock,
+         EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+             EFI_VARIABLE_RUNTIME_ACCESS},
+        {L"MemoryOverwriteRequestControl", &g_efi_mor,
+         EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+             EFI_VARIABLE_RUNTIME_ACCESS},
     };
-    for (ULONG i = 0; i < RTL_NUMBER_OF(keys); i++) {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(host_vars); i++) {
         const MimeBootEfiVar *src = &HalBootInfo->sb_vars[i];
         if (!src->phys || !src->size)
             continue;
-        ULONG attrs = src->attributes
-                          ? src->attributes
-                          : (EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS |
-                             EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS);
-        EFI_VAR *var = variable_allocate(keys[i].Name, wide_length(keys[i].Name), keys[i].Guid, attrs, src->size);
+        ULONG attrs = src->attributes ? src->attributes : host_vars[i].DefaultAttrs;
+        EFI_VAR *var = variable_allocate(host_vars[i].Name,
+                                         wide_length(host_vars[i].Name),
+                                         host_vars[i].Guid, attrs, src->size);
         if (!var)
             continue;
+        var->HostMirrored = TRUE;
         memcpy(var->Data, HalPhysmap(src->phys), src->size);
         InsertTailList(&g_variables, &var->Link);
+    }
+    if (HalBootInfo->host_uefi) {
+      static const WCHAR desc[] = L"Windows Boot Manager";
+      static const WCHAR loader[] = L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+      static const WCHAR bcd_opt[] =
+        L"BCDOBJECT={9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+      UCHAR esp_guid[16];
+      MimeGptPartGuid(&HalBootInfo->drive, 2, esp_guid);
+      ULONG hd_len = 42u;
+      ULONG fp_len = 4u + (ULONG)sizeof(loader);
+      ULONG end_len = 4u;
+      USHORT dp_len = (USHORT)(hd_len + fp_len + end_len);
+      ULONG opt_len = 0x88u;
+      ULONG total = 6u + (ULONG)sizeof(desc) + dp_len + opt_len;
+      ULONG attrs = EFI_VARIABLE_NON_VOLATILE |
+                    EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                    EFI_VARIABLE_RUNTIME_ACCESS;
+      EFI_VAR *var = variable_allocate(L"Boot0001", 8, &g_efi_global, attrs,
+                                       total);
+      if (var) {
+        UCHAR *buf = var->Data;
+        ULONG at = 0;
+        ULONG load_attrs = 1u;
+        memcpy(buf + at, &load_attrs, sizeof(load_attrs));
+        at += 4;
+        memcpy(buf + at, &dp_len, sizeof(dp_len));
+        at += 2;
+        memcpy(buf + at, desc, sizeof(desc));
+        at += (ULONG)sizeof(desc);
+        buf[at + 0] = 0x04;
+        buf[at + 1] = 0x01;
+        buf[at + 2] = (UCHAR)hd_len;
+        buf[at + 3] = 0;
+        ULONG part_num = 2u;
+        ULONG64 part_start = 208896ull;
+        ULONG64 part_size = 186368ull;
+        memcpy(buf + at + 4, &part_num, sizeof(part_num));
+        memcpy(buf + at + 8, &part_start, sizeof(part_start));
+        memcpy(buf + at + 16, &part_size, sizeof(part_size));
+        memcpy(buf + at + 24, esp_guid, 16);
+        buf[at + 40] = 0x02;
+        buf[at + 41] = 0x02;
+        at += hd_len;
+        buf[at + 0] = 0x04;
+        buf[at + 1] = 0x04;
+        buf[at + 2] = (UCHAR)(fp_len & 0xFFu);
+        buf[at + 3] = (UCHAR)(fp_len >> 8);
+        memcpy(buf + at + 4, loader, sizeof(loader));
+        at += fp_len;
+        buf[at + 0] = 0x7F;
+        buf[at + 1] = 0xFF;
+        buf[at + 2] = 0x04;
+        buf[at + 3] = 0x00;
+        at += end_len;
+
+        UCHAR *opt = buf + at;
+        memset(opt, 0, opt_len);
+        memcpy(opt, "WINDOWS", 8);
+        ULONG v1 = 1u, vlen = opt_len, voff = 0x78u;
+        memcpy(opt + 8, &v1, 4);
+        memcpy(opt + 12, &vlen, 4);
+        memcpy(opt + 20, &voff, 4);
+        memcpy(opt + 24, bcd_opt, sizeof(bcd_opt));
+        ULONG tail[3] = {1u, 0x10u, 4u};
+        memcpy(opt + 0x7Cu, tail, sizeof(tail));
+
+        var->HostMirrored = TRUE;
+        InsertTailList(&g_variables, &var->Link);
+      }
+
+      EFI_VAR *bc = variable_find(L"BootCurrent", &g_efi_global);
+      if (bc) {
+        RemoveEntryList(&bc->Link);
+        ExFreePool(bc);
+      }
+      ULONG bc_attrs = EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                       EFI_VARIABLE_RUNTIME_ACCESS;
+      bc = variable_allocate(L"BootCurrent", 11, &g_efi_global, bc_attrs,
+                             sizeof(USHORT));
+      if (bc) {
+        USHORT cur = 0x0001u;
+        memcpy(bc->Data, &cur, sizeof(cur));
+        bc->HostMirrored = TRUE;
+        InsertTailList(&g_variables, &bc->Link);
+      }
+
+      EFI_VAR *bo = variable_find(L"BootOrder", &g_efi_global);
+      if (bo) {
+        RemoveEntryList(&bo->Link);
+        ExFreePool(bo);
+      }
+      bo = variable_allocate(L"BootOrder", 9, &g_efi_global, attrs,
+                             sizeof(USHORT));
+      if (bo) {
+        USHORT order = 0x0001u;
+        memcpy(bo->Data, &order, sizeof(order));
+        bo->HostMirrored = TRUE;
+        InsertTailList(&g_variables, &bo->Link);
+      }
     }
 }
 
@@ -448,14 +601,20 @@ static void store_ready(void)
     nv_load();
 }
 
-static BOOLEAN read_only(PCWSTR name, const GUID *guid)
-{
-    if (memcmp(guid, &g_efi_global, sizeof(GUID)))
-        return FALSE;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_firmware_variables); i++)
-        if (name_equals(name, g_firmware_variables[i].Name))
-            return TRUE;
+static BOOLEAN read_only(PCWSTR name, const GUID *guid) {
+  static const PCWSTR extra_ro[] = {
+      L"PKDefault", L"KEKDefault",       L"dbDefault",
+      L"dbxDefault", L"SignatureSupport", L"BootCurrent",
+  };
+  if (memcmp(guid, &g_efi_global, sizeof(GUID)))
     return FALSE;
+  for (ULONG i = 0; i < RTL_NUMBER_OF(g_firmware_variables); i++)
+    if (name_equals(name, g_firmware_variables[i].Name))
+      return TRUE;
+  for (ULONG i = 0; i < RTL_NUMBER_OF(extra_ro); i++)
+    if (name_equals(name, extra_ro[i]))
+      return TRUE;
+  return FALSE;
 }
 
 /* the keys of secure boot take only writes signed by a key above them, which no caller of ours can make. */
@@ -495,7 +654,8 @@ static ULONG nv_used(const EFI_VAR *except)
     ULONG used = 0;
     for (PLIST_ENTRY e = g_variables.Flink; e != &g_variables; e = e->Flink) {
         EFI_VAR *var = CONTAINING_RECORD(e, EFI_VAR, Link);
-        if (var != except && (var->Attributes & EFI_VARIABLE_NON_VOLATILE))
+        if (var != except && !var->HostMirrored &&
+            (var->Attributes & EFI_VARIABLE_NON_VOLATILE))
             used += variable_cost(var);
     }
     return used;

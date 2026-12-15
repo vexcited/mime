@@ -1,5 +1,5 @@
 /*
- * the worker factory the thread pool of the system dll stands on, measured on windows 11 26300. a factory is bound to a
+ * the worker factory the thread pool of the system dll stands on. a factory is bound to a
  * completion port and a process, and starts the threads that wait on the port: up to its minimum at once, one more when
  * a packet comes while the binding count is not zero and no worker waits, and one for a release that finds no waiter. a
  * worker counts as pending until it says it is ready, a waiter over the minimum leaves with STATUS_TIMEOUT once idle,
@@ -8,6 +8,14 @@
 #include "../ntos.h"
 
 POBJECT_TYPE ExWorkerFactoryType;
+
+typedef struct _EX_RUNDOWN_REF {
+  ULONG_PTR Count;
+} EX_RUNDOWN_REF, *PEX_RUNDOWN_REF;
+void NTAPI ExInitializeRundownProtection(PEX_RUNDOWN_REF ref);
+BOOLEAN FASTCALL ExAcquireRundownProtection(PEX_RUNDOWN_REF ref);
+void FASTCALL ExReleaseRundownProtection(PEX_RUNDOWN_REF ref);
+void FASTCALL ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF ref);
 
 #define WORKER_FACTORY_RELEASE_WORKER 0x01
 #define WORKER_FACTORY_WAIT 0x02
@@ -25,6 +33,7 @@ POBJECT_TYPE ExWorkerFactoryType;
 
 typedef struct WORKER_FACTORY {
     volatile LONG Lock;
+    EX_RUNDOWN_REF Creation;
     volatile LONG CheckQueued; /* on the list of the balancer. */
     LIST_ENTRY CheckLinks;
     PVOID Port;
@@ -113,7 +122,8 @@ static void balance(WORKER_FACTORY *factory)
 {
     for (;;) {
         ULONG64 state = KiAcquireRawLock(&factory->Lock);
-        BOOLEAN start = wants_worker(factory);
+        BOOLEAN start = wants_worker(factory) &&
+                        ExAcquireRundownProtection(&factory->Creation);
         if (start) {
             factory->Pending++;
             factory->Starting++;
@@ -144,6 +154,7 @@ static void balance(WORKER_FACTORY *factory)
             factory->Starting--;
         }
         KiReleaseRawLock(&factory->Lock, state);
+        ExReleaseRundownProtection(&factory->Creation);
         if (!NT_SUCCESS(status))
             return;
     }
@@ -257,6 +268,7 @@ NTSTATUS NTAPI NtCreateWorkerFactory(PHANDLE handle, ACCESS_MASK access, POBJECT
         return status;
     }
     memset(factory, 0, sizeof(*factory));
+    ExInitializeRundownProtection(&factory->Creation);
     factory->Port = port;
     factory->Process = process;
     factory->StartRoutine = start;
@@ -385,7 +397,7 @@ NTSTATUS NTAPI NtSetInformationWorkerFactory(HANDLE handle, ULONG klass, PVOID i
         break;
     case 9:
         /*
-         * the goal of the pool, as NtSetInformationWorkerFactory of ntoskrnl 26300 takes it: 1 asks for a worker now,
+         * the goal of the pool, as NtSetInformationWorkerFactory of ntoskrnl takes it: 1 asks for a worker now,
          * made by the caller while the workers and the pending ones stay under the maximum, whether others wait or
          * start; 2 and 3 tell of a worker that leaves its work, which makes none.
          */
@@ -412,23 +424,46 @@ NTSTATUS NTAPI NtSetInformationWorkerFactory(HANDLE handle, ULONG klass, PVOID i
     return status;
 }
 
-/* the count of pending workers is a pointer that must hold, and is left as it is. */
-NTSTATUS NTAPI NtShutdownWorkerFactory(HANDLE handle, volatile LONG *pending)
+static NTSTATUS add_pending(volatile LONG *references, ULONG pending)
 {
-    if (KeGetPreviousMode() == UserMode) {
-        if (pending && ((ULONG_PTR)pending & 3))
-            return STATUS_DATATYPE_MISALIGNMENT;
-        if (!NT_SUCCESS(probe_write((PVOID)pending, sizeof(*pending))))
-            return STATUS_ACCESS_VIOLATION;
-    }
-    WORKER_FACTORY *factory;
-    NTSTATUS status = ObReferenceHandleFor(handle, WORKER_FACTORY_SHUTDOWN, ExWorkerFactoryType, KeGetPreviousMode(),
-                                           &factory);
-    if (!NT_SUCCESS(status))
-        return status;
-    shut_down(factory);
-    ObDereferenceObject(factory);
-    return STATUS_SUCCESS;
+  KJUMP_BUFFER jb;
+  if (!KI_TRY_USER(jb))
+    return KiFaultResult();
+  __atomic_fetch_add(references, pending, __ATOMIC_SEQ_CST);
+  KI_END_TRY_USER(jb);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtShutdownWorkerFactory(HANDLE handle, volatile LONG *references)
+{
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (mode == UserMode && ((ULONG_PTR)references & 3))
+    return STATUS_DATATYPE_MISALIGNMENT;
+  if (mode == UserMode && !KiIsUserRange((PVOID)references, sizeof(LONG)))
+    return STATUS_ACCESS_VIOLATION;
+
+  WORKER_FACTORY *factory;
+  NTSTATUS status = ObReferenceHandleFor(
+    handle, WORKER_FACTORY_SHUTDOWN, ExWorkerFactoryType, mode, &factory);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  /* Workers still starting will release a pool reference without taking one. */
+  shut_down(factory);
+  ExWaitForRundownProtectionRelease(&factory->Creation);
+  ULONG64 state = KiAcquireRawLock(&factory->Lock);
+  ULONG pending = factory->Pending;
+  factory->Pending = 0;
+  KiReleaseRawLock(&factory->Lock, state);
+
+  status = add_pending(references, pending);
+  if (!NT_SUCCESS(status)) {
+    state = KiAcquireRawLock(&factory->Lock);
+    factory->Pending += pending;
+    KiReleaseRawLock(&factory->Lock, state);
+  }
+  ObDereferenceObject(factory);
+  return status;
 }
 
 /* an empty packet for a worker, and a worker for the packet when none waits. */
@@ -466,11 +501,15 @@ NTSTATUS NTAPI NtWorkerFactoryWorkerReady(HANDLE handle)
     ULONG64 state = KiAcquireRawLock(&factory->Lock);
     if (thread->WorkerFactory != factory || thread->WorkerReady) {
         status = STATUS_UNSUCCESSFUL;
-    } else {
+    }
+    else if (!factory->Pending) {
+      status = STATUS_PROCESS_IS_TERMINATING;
+    }
+    else {
         thread->WorkerReady = TRUE;
         factory->Pending--;
         factory->Total++;
-        /* as NtWorkerFactoryWorkerReady of ntoskrnl 26300: the creation in progress ends here, so another may start. */
+        /* as NtWorkerFactoryWorkerReady of ntoskrnl: the creation in progress ends here, so another may start. */
         if (!thread->WorkerWaited) {
             thread->WorkerWaited = TRUE;
             factory->Starting--;

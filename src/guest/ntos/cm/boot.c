@@ -5,9 +5,11 @@
  */
 #include "cm.h"
 #define MIME_KERNEL_PNP
+#include <crypto/crypto.h>
 #include <mime/pnp.h>
 #include <mime/gpu_identity.h>
 #include "../ex/firmware.h"
+#include "../processor.h"
 
 #define NT_CURRENT_VERSION L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
 #define NT_CURRENT_VERSION_32 L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion"
@@ -72,33 +74,133 @@ static void native_names(void)
 }
 #endif
 
-/* the version of the system, in the key of each view, as 32-bit programs read it from their own. */
+static ULONG crc32_ieee(const UCHAR *data, ULONG len)
+{
+  ULONG crc = 0xFFFFFFFFu;
+  for (ULONG i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (ULONG b = 0; b < 8; b++) {
+      crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+  }
+  return ~crc;
+}
+
 static void version_data(PCWSTR user)
 {
-    static const PCWSTR keys[] = {NT_CURRENT_VERSION, NT_CURRENT_VERSION_32};
-    WCHAR build[16] = {};
-    _snwprintf(build, RTL_NUMBER_OF(build) - 1, L"%u", MIME_NT_BUILD_NUMBER);
-    ULONG64 installed = HalBootInfo->install_filetime;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(keys); i++) {
-        PCWSTR key = keys[i];
-        set_sz(key, L"SystemRoot", REG_SZ, L"C:\\Windows");
-        set_sz(key, L"PathName", REG_SZ, L"C:\\Windows");
-        set_sz(key, L"CurrentType", REG_SZ, L"Multiprocessor Free");
-        set_sz(key, L"CurrentBuild", REG_SZ, build);
-        set_sz(key, L"CurrentBuildNumber", REG_SZ, build);
-        set_dword(key, L"CurrentMajorVersionNumber", MIME_NT_MAJOR_VERSION);
-        set_dword(key, L"CurrentMinorVersionNumber", MIME_NT_MINOR_VERSION);
-        set_dword(key, L"InstallDate", (ULONG)(installed / 10000000ull - 11644473600ull));
-        set_qword(key, L"InstallTime", installed);
-        set_sz(key, L"RegisteredOwner", REG_SZ, user);
-        set_sz(key, L"RegisteredOrganization", REG_SZ, L"");
-        ULONG tail = 100u + (((ULONG)HalBootInfo->system_uuid[14] << 8 | HalBootInfo->system_uuid[15]) % 900u);
-        WCHAR product_id[32] = {};
-        _snwprintf(product_id, RTL_NUMBER_OF(product_id) - 1, L"00330-80000-00000-AA%03u", tail);
-        set_sz(key, L"ProductId", REG_SZ, product_id);
+  static const PCWSTR keys[] = {NT_CURRENT_VERSION, NT_CURRENT_VERSION_32};
+  WCHAR build[16] = {};
+  _snwprintf(build, RTL_NUMBER_OF(build) - 1, L"%u", MIME_NT_BUILD_NUMBER);
+  ULONG64 installed = HalBootInfo->install_filetime;
+  ULONG install_unix = (ULONG)(installed / 10000000ull - 11644473600ull);
+
+  WCHAR product_id[32] = {};
+  UCHAR dpid[164] = {};
+  BOOLEAN have_pid = FALSE;
+  BOOLEAN have_dpid = FALSE;
+  CM_NODE *cv = CmpOpenPath(NT_CURRENT_VERSION, FALSE);
+  if (cv && NT_SUCCESS(CmpLoadValues(cv))) {
+    CM_VALUE *pv = CmpFindValue(cv, L"ProductId", 9);
+    if (pv && pv->Type == REG_SZ && pv->DataLength >= 23 * sizeof(WCHAR) &&
+        pv->DataLength <= sizeof(product_id)) {
+      memcpy(product_id, pv->Data, pv->DataLength);
+      product_id[RTL_NUMBER_OF(product_id) - 1] = 0;
+      if (wcslen(product_id) == 23 &&
+          wcsncmp(product_id, L"00330-80000-00000-AA", 20) != 0) {
+        have_pid = TRUE;
+      }
     }
+    CM_VALUE *dv = CmpFindValue(cv, L"DigitalProductId", 16);
+    if (have_pid && dv && dv->Type == REG_BINARY &&
+        dv->DataLength == sizeof(dpid)) {
+      memcpy(dpid, dv->Data, sizeof(dpid));
+      ULONG sz = 0;
+      memcpy(&sz, dpid, sizeof(sz));
+      if (sz == sizeof(dpid)) {
+        have_dpid = TRUE;
+      }
+    }
+  }
+  if (!have_pid || !have_dpid) {
+    MimeHashCtx ctx;
+    UCHAR digest[32];
+    mime_sha256.init(&ctx);
+    mime_sha256.update(&ctx, "MimeProductId", 13);
+    mime_sha256.update(&ctx, HalBootInfo->system_uuid, 16);
+    mime_sha256.update(&ctx, &installed, sizeof(installed));
+    mime_sha256.update(&ctx, &HalBootInfo->volume_serial,
+                       sizeof(HalBootInfo->volume_serial));
+    mime_sha256.update(&ctx, HalBootInfo->user_sid,
+                       sizeof(HalBootInfo->user_sid));
+    mime_sha256.final(&ctx, digest);
+    if (!have_pid) {
+      ULONG seg2 = 50000u + (((ULONG)digest[0] << 16 |
+                              (ULONG)digest[1] << 8 | digest[2]) % 30000u);
+      ULONG seg3 = 10000u + (((ULONG)digest[3] << 16 |
+                              (ULONG)digest[4] << 8 | digest[5]) % 90000u);
+      ULONG seg4 = (((ULONG)digest[6] << 8 | digest[7]) % 1000u);
+      _snwprintf(
+        product_id, RTL_NUMBER_OF(product_id) - 1,
+        L"00330-%05u-%05u-AA%03u", seg2, seg3, seg4);
+    }
+    memset(dpid, 0, sizeof(dpid));
+    ULONG dpid_sz = sizeof(dpid);
+    USHORT major_v = 3u;
+    USHORT minor_v = 0u;
+    ULONG key_idx = 0x100u + (digest[8] & 0xFFu);
+    ULONG rnd = 0;
+    memcpy(&rnd, digest + 24, sizeof(rnd));
+    ULONG64 phys_ram = HalBootInfo->phys_ram_size
+      ? HalBootInfo->phys_ram_size
+      : HalBootInfo->ram_size;
+    ULONG ram_mb = (ULONG)(phys_ram >> 20);
+    memcpy(dpid + 0, &dpid_sz, 4);
+    memcpy(dpid + 4, &major_v, 2);
+    memcpy(dpid + 6, &minor_v, 2);
+    for (ULONG j = 0; j < 23 && product_id[j]; j++) {
+      dpid[8 + j] = (UCHAR)product_id[j];
+    }
+    memcpy(dpid + 32, &key_idx, 4);
+    memcpy(dpid + 36, "Professional", 12);
+    memcpy(dpid + 52, digest + 9, 15);
+    dpid[66] = (UCHAR)((dpid[66] & 0xF7u) | 0x08u);
+    memcpy(dpid + 72, &install_unix, 4);
+    memcpy(dpid + 76, &rnd, 4);
+    memcpy(dpid + 112, &HalBootInfo->volume_serial, 4);
+    memcpy(dpid + 116, &ram_mb, 4);
+    memcpy(dpid + 148, &HalBootInfo->volume_serial, 4);
+    memcpy(dpid + 152, &ram_mb, 4);
+    ULONG crc = crc32_ieee(dpid, 160);
+    memcpy(dpid + 160, &crc, 4);
+  }
+
+  for (ULONG i = 0; i < RTL_NUMBER_OF(keys); i++) {
+    PCWSTR key = keys[i];
+    set_sz(key, L"SystemRoot", REG_SZ, L"C:\\Windows");
+    set_sz(key, L"PathName", REG_SZ, L"C:\\Windows");
+    set_sz(key, L"CurrentType", REG_SZ, L"Multiprocessor Free");
+    set_sz(key, L"CurrentBuild", REG_SZ, build);
+    set_sz(key, L"CurrentBuildNumber", REG_SZ, build);
+    set_dword(key, L"CurrentMajorVersionNumber", MIME_NT_MAJOR_VERSION);
+    set_dword(key, L"CurrentMinorVersionNumber", MIME_NT_MINOR_VERSION);
+    set_dword(key, L"InstallDate", install_unix);
+    set_qword(key, L"InstallTime", installed);
+    set_sz(key, L"RegisteredOwner", REG_SZ, user);
+    set_sz(key, L"RegisteredOrganization", REG_SZ, L"");
+    set_sz(key, L"ProductId", REG_SZ, product_id);
+    set(key, L"DigitalProductId", REG_BINARY, dpid, sizeof(dpid));
+  }
+  set_sz(
+    NT_CURRENT_VERSION L"\\SoftwareLicensingProduct",
+    L"ProductKeyID", REG_SZ, product_id
+  );
+  set_sz(
+    NT_CURRENT_VERSION
+      L"\\SoftwareLicensingProduct\\4de7cb65-cdf1-4de9-8ae8-e3cce27b9f2c",
+    L"ProductKeyID", REG_SZ, product_id
+  );
 #ifdef __aarch64__
-    native_names();
+  native_names();
 #endif
 }
 
@@ -247,26 +349,61 @@ static void shell_state(PCWSTR sid)
     open_key(path);
 }
 
-/* HARDWARE\DESCRIPTION, rebuilt by the kernel at every boot. */
 static void hardware(void)
 {
-    WCHAR identifier[96] = {}, vendor[48], name[64];
-    widen(vendor, RTL_NUMBER_OF(vendor), KiProcessorVendor());
-    widen(name, RTL_NUMBER_OF(name), KiProcessorBrand());
-    KiFormatProcessorIdentifier(identifier, RTL_NUMBER_OF(identifier) - 1);
-    for (ULONG cpu = 0; cpu < HalBootInfo->cpu_count; cpu++) {
-        WCHAR path[128] = {};
-        _snwprintf(path, RTL_NUMBER_OF(path) - 1,
-                   L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%u", cpu);
-        if (!CmpOpenPath(path, TRUE))
-            return;
-        set_sz(path, L"Identifier", REG_SZ, identifier);
-        set_sz(path, L"VendorIdentifier", REG_SZ, vendor);
-        set_sz(path, L"ProcessorNameString", REG_SZ, name);
-        if (KiProcessorMhz())
-            set_dword(path, L"~MHz", KiProcessorMhz());
-        KiSetProcessorRegistryValues(path, set);
+  WCHAR identifier[96] = {}, vendor[48], name[64];
+  PCSTR brand = KiProcessorBrand();
+  while (*brand == ' ')
+    brand++;
+  widen(vendor, RTL_NUMBER_OF(vendor), KiProcessorVendor());
+  widen(name, RTL_NUMBER_OF(name), brand);
+  KiFormatProcessorIdentifier(identifier, RTL_NUMBER_OF(identifier) - 1);
+  struct {
+    ULONG InterfaceType;
+    ULONG BusNumber;
+    USHORT Version;
+    USHORT Revision;
+    ULONG Count;
+  } __attribute__((packed)) empty_cfg = {0, 0, 1, 1, 0};
+  for (ULONG cpu = 0; cpu < HalBootInfo->cpu_count; cpu++) {
+    WCHAR path[128] = {};
+    ULONG comp[4] = {0, 0, cpu, 1u << (cpu & 31)};
+    _snwprintf(path, RTL_NUMBER_OF(path) - 1,
+               L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System"
+               L"\\CentralProcessor\\%u",
+               cpu);
+    if (!CmpOpenPath(path, TRUE))
+      return;
+    set_sz(path, L"Identifier", REG_SZ, identifier);
+    set_sz(path, L"VendorIdentifier", REG_SZ, vendor);
+    set_sz(path, L"ProcessorNameString", REG_SZ, name);
+    set(path, L"Component Information", REG_BINARY, comp, sizeof(comp));
+    set(path, L"Configuration Data", 9, &empty_cfg, sizeof(empty_cfg));
+    if (KiProcessorMhz())
+      set_dword(path, L"~MHz", KiProcessorMhz());
+    KiSetProcessorRegistryValues(path, set);
+
+    _snwprintf(path, RTL_NUMBER_OF(path) - 1,
+               L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System"
+               L"\\FloatingPointProcessor\\%u",
+               cpu);
+    if (CmpOpenPath(path, TRUE)) {
+      set_sz(path, L"Identifier", REG_SZ, identifier);
+      set(path, L"Component Information", REG_BINARY, comp, sizeof(comp));
+      set(path, L"Configuration Data", 9, &empty_cfg, sizeof(empty_cfg));
     }
+  }
+  {
+    static const PCWSTR mfa =
+        L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System"
+        L"\\MultifunctionAdapter\\0";
+    ULONG comp[4] = {0, 0, 0, 0xFFFFFFFFu};
+    set_sz(mfa, L"Identifier", REG_SZ, L"ACPI BIOS");
+    set(mfa, L"Component Information", REG_BINARY, comp, sizeof(comp));
+    set(mfa, L"Configuration Data", 9, &empty_cfg, sizeof(empty_cfg));
+  }
+  set_dword(CONTROL L"\\Session Manager\\Memory Management",
+            L"PhysicalAddressExtension", 1);
     /* HARDWARE\RESOURCEMAP\System Resources\Physical Memory\.Translated: REG_RESOURCE_LIST of guest RAM. */
     {
         extern NTSTATUS NTAPI RtlCmEncodeMemIoResource(PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor, UCHAR type,
@@ -279,7 +416,7 @@ static void hardware(void)
             USHORT Revision;
             ULONG PartialCount;
             CM_PARTIAL_RESOURCE_DESCRIPTOR Desc;
-        } __attribute__((packed)) list = {
+        } list = {
             .Count = 1,
             .InterfaceType = 0, /* Internal */
             .BusNumber = 0,
@@ -287,13 +424,49 @@ static void hardware(void)
             .Revision = 1,
             .PartialCount = 1,
         };
+        static_assert(offsetof(typeof(list), Desc) == 20);
         list.Desc.ShareDisposition = 1; /* CmResourceShareDeviceExclusive */
         list.Desc.Flags = 0;            /* CM_RESOURCE_MEMORY_READ_WRITE */
-        if (NT_SUCCESS(RtlCmEncodeMemIoResource(&list.Desc, CmResourceTypeMemory, HalBootInfo->ram_size,
-                                                HalBootInfo->ram_base))) {
+        ULONG64 phys_ram = (HalBootInfo->phys_ram_size &&
+                            HalBootInfo->phys_ram_size <= HalBootInfo->ram_size)
+          ? HalBootInfo->phys_ram_size
+          : HalBootInfo->ram_size;
+        if (NT_SUCCESS(RtlCmEncodeMemIoResource(
+              &list.Desc, CmResourceTypeMemory, phys_ram,
+              HalBootInfo->ram_base))) {
             set(L"\\REGISTRY\\MACHINE\\HARDWARE\\RESOURCEMAP\\System Resources\\Physical Memory", L".Translated",
                 8 /* REG_RESOURCE_LIST */, &list, sizeof(list));
         }
+        if (NT_SUCCESS(RtlCmEncodeMemIoResource(
+              &list.Desc, CmResourceTypeMemory, PAGE_SIZE, 0))) {
+            set(L"\\REGISTRY\\MACHINE\\HARDWARE\\RESOURCEMAP\\System Resources\\Loader Reserved",
+                L".Raw", 8 /* REG_RESOURCE_LIST */, &list, sizeof(list));
+            set(L"\\REGISTRY\\MACHINE\\HARDWARE\\RESOURCEMAP\\System Resources\\Loader Reserved",
+                L".Translated", 8 /* REG_RESOURCE_LIST */, &list, sizeof(list));
+        }
+    }
+    {
+        static const PCWSTR scsi_port =
+          L"\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP\\Scsi\\Scsi Port 0";
+        static const PCWSTR scsi_lun =
+          L"\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP\\Scsi\\Scsi Port 0\\"
+          L"Scsi Bus 0\\Target Id 0\\Logical Unit Id 0";
+        set_sz(scsi_port, L"Driver", REG_SZ,
+               HalBootInfo->drive.is_nvme ? L"stornvme" : L"storahci");
+        set_dword(scsi_port, L"FirstBusTimeScanInMs", 1);
+        set_dword(scsi_port, L"DMAEnabled", 1);
+        WCHAR ident[48] = {};
+        WCHAR serial[32] = {};
+        for (ULONG i = 0; i < 47 && HalBootInfo->drive.model[i]; i++)
+          ident[i] = (WCHAR)(UCHAR)HalBootInfo->drive.model[i];
+        for (ULONG i = 0; i < 31 && HalBootInfo->drive.serial[i]; i++)
+          serial[i] = (WCHAR)(UCHAR)HalBootInfo->drive.serial[i];
+        set_sz(scsi_lun, L"Identifier", REG_SZ,
+               ident[0] ? ident : L"NVMe    SSD");
+        if (serial[0])
+          set_sz(scsi_lun, L"SerialNumber", REG_SZ, serial);
+        set_sz(scsi_lun, L"Type", REG_SZ, L"DiskPeripheral");
+        set_sz(scsi_lun, L"DeviceName", REG_SZ, L"PhysicalDrive0");
     }
 }
 
@@ -320,12 +493,302 @@ static void smbios_copy_w(PWCHAR out, ULONG count, const char *src)
         widen(out, count, src);
 }
 
+static void format_guid_hex(
+  const UCHAR g[16], BOOLEAN braced, BOOLEAN upper, WCHAR out[44])
+{
+  const WCHAR *hex = upper ? L"0123456789ABCDEF" : L"0123456789abcdef";
+  ULONG pos = 0;
+  if (braced) {
+    out[pos++] = L'{';
+  }
+  for (ULONG i = 0; i < 16 && pos + 3 < 44; i++) {
+    if (i == 4 || i == 6 || i == 8 || i == 10) {
+      out[pos++] = L'-';
+    }
+    out[pos++] = hex[g[i] >> 4];
+    out[pos++] = hex[g[i] & 0xFu];
+  }
+  if (braced) {
+    out[pos++] = L'}';
+  }
+  out[pos] = 0;
+}
+
+static void persist_unique_braced_guid(
+  PCWSTR key_path, PCWSTR val_name, const char *tag, BOOLEAN upper,
+  PCWSTR avoid1, PCWSTR avoid2, PCWSTR avoid3, WCHAR out[44])
+{
+  WCHAR smbios_braced[44] = {};
+  format_guid_hex(HalBootInfo->system_uuid, TRUE, upper, smbios_braced);
+  memset(out, 0, 44 * sizeof(WCHAR));
+  BOOLEAN keep = FALSE;
+  CM_NODE *node = CmpOpenPath(key_path, FALSE);
+  if (node && NT_SUCCESS(CmpLoadValues(node))) {
+    CM_VALUE *v = CmpFindValue(node, val_name, (ULONG)wcslen(val_name));
+    if (v && v->Type == REG_SZ && v->DataLength >= 38 * sizeof(WCHAR) &&
+        v->DataLength <= 44 * sizeof(WCHAR)) {
+      memcpy(out, v->Data, v->DataLength);
+      out[43] = 0;
+      if (wcslen(out) == 38 && out[0] == L'{' && out[37] == L'}' &&
+          _wcsicmp(out, smbios_braced) != 0 &&
+          (!avoid1 || !avoid1[0] || _wcsicmp(out, avoid1) != 0) &&
+          (!avoid2 || !avoid2[0] || _wcsicmp(out, avoid2) != 0) &&
+          (!avoid3 || !avoid3[0] || _wcsicmp(out, avoid3) != 0)) {
+        keep = TRUE;
+      }
+    }
+  }
+  if (!keep) {
+    UCHAR g[16];
+    MimeHashCtx ctx;
+    UCHAR digest[32];
+    mime_sha256.init(&ctx);
+    mime_sha256.update(&ctx, tag, strlen(tag));
+    mime_sha256.update(&ctx, HalBootInfo->system_uuid, 16);
+    mime_sha256.update(&ctx, &HalBootInfo->install_filetime,
+                       sizeof(HalBootInfo->install_filetime));
+    mime_sha256.update(&ctx, &HalBootInfo->volume_serial,
+                       sizeof(HalBootInfo->volume_serial));
+    mime_sha256.update(&ctx, HalBootInfo->user_sid,
+                       sizeof(HalBootInfo->user_sid));
+    mime_sha256.final(&ctx, digest);
+    memcpy(g, digest, 16);
+    g[6] = (UCHAR)((g[6] & 0x0Fu) | 0x40u);
+    g[8] = (UCHAR)((g[8] & 0x3Fu) | 0x80u);
+    if (!memcmp(g, HalBootInfo->system_uuid, 16)) {
+      g[0] ^= 0x5Au;
+    }
+    format_guid_hex(g, TRUE, upper, out);
+  }
+  set_sz(key_path, val_name, REG_SZ, out);
+}
+
+static void trim_wstr(PCWSTR src, WCHAR *out, ULONG cap)
+{
+  if (!src || !cap) {
+    return;
+  }
+  while (*src == L' ' || *src == L'\t') {
+    src++;
+  }
+  ULONG len = (ULONG)wcslen(src);
+  while (len && (src[len - 1] == L' ' || src[len - 1] == L'\t')) {
+    len--;
+  }
+  if (len >= cap) {
+    len = cap - 1;
+  }
+  memcpy(out, src, len * sizeof(WCHAR));
+  out[len] = 0;
+}
+
+static void chid_uuidv5(PCWSTR joined, WCHAR out[44])
+{
+  static const UCHAR NS[16] = {
+    0x70, 0xFF, 0xD8, 0x12, 0x4C, 0x7F, 0x4C, 0x7D,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  MimeHashCtx ctx;
+  UCHAR digest[20];
+  mime_sha1.init(&ctx);
+  mime_sha1.update(&ctx, NS, sizeof(NS));
+  mime_sha1.update(&ctx, joined, wcslen(joined) * sizeof(WCHAR));
+  mime_sha1.final(&ctx, digest);
+  digest[6] = (UCHAR)((digest[6] & 0x0Fu) | 0x50u);
+  digest[8] = (UCHAR)((digest[8] & 0x3Fu) | 0x80u);
+  format_guid_hex(digest, TRUE, FALSE, out);
+}
+
+static void emit_chids(
+  PCWSTR sysinfo, PCWSTR mfg_in, PCWSTR fam_in, PCWSTR prod_in, PCWSTR sku_in,
+  PCWSTR bvend_in, PCWSTR bver_in, ULONG bmaj, ULONG bmin, PCWSTR bbmfg_in,
+  PCWSTR bbprod_in, ULONG encl)
+{
+  WCHAR mfg[64] = {}, fam[64] = {}, prod[64] = {}, sku[48] = {};
+  WCHAR bvend[64] = {}, bver[64] = {}, bbmfg[64] = {}, bbprod[64] = {};
+  WCHAR smaj[8] = {}, smin[8] = {}, sencl[8] = {};
+  trim_wstr(mfg_in, mfg, RTL_NUMBER_OF(mfg));
+  trim_wstr(fam_in, fam, RTL_NUMBER_OF(fam));
+  trim_wstr(prod_in, prod, RTL_NUMBER_OF(prod));
+  trim_wstr(sku_in, sku, RTL_NUMBER_OF(sku));
+  trim_wstr(bvend_in, bvend, RTL_NUMBER_OF(bvend));
+  trim_wstr(bver_in, bver, RTL_NUMBER_OF(bver));
+  trim_wstr(bbmfg_in, bbmfg, RTL_NUMBER_OF(bbmfg));
+  trim_wstr(bbprod_in, bbprod, RTL_NUMBER_OF(bbprod));
+  if (bmaj != 0xFFu) {
+    _snwprintf(smaj, RTL_NUMBER_OF(smaj) - 1, L"%02x", bmaj & 0xFFu);
+  }
+  if (bmin != 0xFFu) {
+    _snwprintf(smin, RTL_NUMBER_OF(smin) - 1, L"%02x", bmin & 0xFFu);
+  }
+  if (encl) {
+    _snwprintf(sencl, RTL_NUMBER_OF(sencl) - 1, L"%x", encl);
+  }
+
+  PCWSTR fields[11] = {
+    mfg, fam, prod, sku, bvend, bver, smaj, smin, bbmfg, bbprod, sencl};
+  static const UCHAR combos[15][8] = {
+    {1, 2, 3, 4, 5, 6, 7, 8},
+    {1, 2, 3, 5, 6, 7, 8, 0},
+    {1, 3, 5, 6, 7, 8, 0, 0},
+    {1, 2, 3, 4, 9, 10, 0, 0},
+    {1, 2, 3, 4, 0, 0, 0, 0},
+    {1, 2, 3, 0, 0, 0, 0, 0},
+    {1, 4, 9, 10, 0, 0, 0, 0},
+    {1, 4, 0, 0, 0, 0, 0, 0},
+    {1, 3, 9, 10, 0, 0, 0, 0},
+    {1, 3, 0, 0, 0, 0, 0, 0},
+    {1, 2, 9, 10, 0, 0, 0, 0},
+    {1, 2, 0, 0, 0, 0, 0, 0},
+    {1, 11, 0, 0, 0, 0, 0, 0},
+    {1, 9, 10, 0, 0, 0, 0, 0},
+    {1, 0, 0, 0, 0, 0, 0, 0},
+  };
+
+  WCHAR chids[15][44];
+  ULONG count = 0;
+  for (ULONG c = 0; c < RTL_NUMBER_OF(combos); c++) {
+    WCHAR joined[384] = {};
+    ULONG pos = 0;
+    BOOLEAN ok = TRUE;
+    for (ULONG k = 0; k < 8 && combos[c][k]; k++) {
+      PCWSTR f = fields[combos[c][k] - 1];
+      if (!f[0]) {
+        ok = FALSE;
+        break;
+      }
+      ULONG flen = (ULONG)wcslen(f);
+      if (pos + flen + 2 >= RTL_NUMBER_OF(joined)) {
+        ok = FALSE;
+        break;
+      }
+      if (pos) {
+        joined[pos++] = L'&';
+      }
+      memcpy(joined + pos, f, flen * sizeof(WCHAR));
+      pos += flen;
+    }
+    if (!ok || !pos) {
+      continue;
+    }
+    joined[pos] = 0;
+    WCHAR id[44] = {};
+    chid_uuidv5(joined, id);
+    BOOLEAN dup = FALSE;
+    for (ULONG j = 0; j < count; j++) {
+      if (!_wcsicmp(chids[j], id)) {
+        dup = TRUE;
+        break;
+      }
+    }
+    if (!dup) {
+      wcscpy(chids[count++], id);
+    }
+  }
+  if (!count) {
+    return;
+  }
+  set_sz(sysinfo, L"ComputerHardwareId", REG_SZ, chids[0]);
+  WCHAR multi[15 * 40 + 2] = {};
+  ULONG mp = 0;
+  for (ULONG i = 0; i < count; i++) {
+    ULONG len = (ULONG)wcslen(chids[i]);
+    if (mp + len + 2 >= RTL_NUMBER_OF(multi)) {
+      break;
+    }
+    memcpy(multi + mp, chids[i], (len + 1) * sizeof(WCHAR));
+    mp += len + 1;
+  }
+  multi[mp++] = 0;
+  set(sysinfo, L"ComputerHardwareIds", REG_MULTI_SZ, multi, mp * sizeof(WCHAR));
+}
+
+static void hardware_identities(
+  PCWSTR manufacturer, PCWSTR product, PCWSTR family, PCWSTR sku,
+  PCWSTR sys_version, PCWSTR vendor, PCWSTR version, PCWSTR date,
+  ULONG bios_major, ULONG bios_minor, ULONG ec_major, ULONG ec_minor,
+  PCWSTR board_vendor, PCWSTR board_product, PCWSTR board_version,
+  ULONG enclosure, const WCHAR *bios_multi, ULONG bios_multi_chars)
+{
+  WCHAR mg_braced[44] = {};
+  CM_NODE *cn = CmpOpenPath(
+    L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Cryptography", FALSE);
+  if (cn && NT_SUCCESS(CmpLoadValues(cn))) {
+    CM_VALUE *v = CmpFindValue(cn, L"MachineGuid", 11);
+    if (v && v->Type == REG_SZ && v->DataLength >= 36 * sizeof(WCHAR)) {
+      WCHAR mg[40] = {};
+      ULONG n = v->DataLength / sizeof(WCHAR);
+      if (n > 36) {
+        n = 36;
+      }
+      memcpy(mg, v->Data, n * sizeof(WCHAR));
+      mg[n] = 0;
+      _snwprintf(mg_braced, RTL_NUMBER_OF(mg_braced) - 1, L"{%ls}", mg);
+    }
+  }
+
+  static const WCHAR idcfg[] = CONTROL L"\\IDConfigDB";
+  static const WCHAR dock_key[] = CONTROL L"\\IDConfigDB\\CurrentDockInfo";
+  static const WCHAR prof_key[] =
+    CONTROL L"\\IDConfigDB\\Hardware Profiles\\0001";
+  WCHAR hw_prof[44] = {};
+  set_dword(idcfg, L"CurrentConfig", 1u);
+  set_dword(dock_key, L"DockingState", 1u);
+  set_dword(prof_key, L"DockState", 1u);
+  set_sz(prof_key, L"FriendlyName", REG_SZ, L"Undocked Profile");
+  persist_unique_braced_guid(
+    prof_key, L"HwProfileGuid", "MimeHwProfileGuid", FALSE, mg_braced,
+    nullptr, nullptr, hw_prof);
+
+  static const WCHAR sqm_key[] =
+    L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\SQMClient";
+  WCHAR sqm_id[44] = {};
+  persist_unique_braced_guid(
+    sqm_key, L"MachineId", "MimeSqmMachineId", TRUE, mg_braced, hw_prof,
+    nullptr, sqm_id);
+
+  static const WCHAR hwcfg_root[] =
+    L"\\REGISTRY\\MACHINE\\SYSTEM\\HardwareConfig";
+  WCHAR hwcfg_guid[44] = {};
+  persist_unique_braced_guid(
+    hwcfg_root, L"LastConfig", "MimeHardwareConfigGuid", FALSE, mg_braced,
+    hw_prof, sqm_id, hwcfg_guid);
+
+  WCHAR hwcfg_sub[160] = {};
+  _snwprintf(
+    hwcfg_sub, RTL_NUMBER_OF(hwcfg_sub) - 1, L"%ls\\%ls", hwcfg_root,
+    hwcfg_guid);
+  set_sz(hwcfg_sub, L"BIOSReleaseDate", REG_SZ, date);
+  set_sz(hwcfg_sub, L"BIOSVendor", REG_SZ, vendor);
+  set_sz(hwcfg_sub, L"BIOSVersion", REG_SZ, version);
+  set_sz(hwcfg_sub, L"BaseBoardManufacturer", REG_SZ, board_vendor);
+  set_sz(hwcfg_sub, L"BaseBoardProduct", REG_SZ, board_product);
+  set_sz(hwcfg_sub, L"BaseBoardVersion", REG_SZ, board_version);
+  set_dword(hwcfg_sub, L"BiosMajorRelease", bios_major);
+  set_dword(hwcfg_sub, L"BiosMinorRelease", bios_minor);
+  set_dword(hwcfg_sub, L"ECFirmwareMajorRelease", ec_major);
+  set_dword(hwcfg_sub, L"ECFirmwareMinorRelease", ec_minor);
+  if (enclosure) {
+    set_dword(hwcfg_sub, L"EnclosureType", enclosure);
+  }
+  if (bios_multi && bios_multi_chars > 1) {
+    set(hwcfg_sub, L"SystemBiosVersion", REG_MULTI_SZ, bios_multi,
+        bios_multi_chars * sizeof(WCHAR));
+  }
+  set_sz(hwcfg_sub, L"SystemFamily", REG_SZ, family);
+  set_sz(hwcfg_sub, L"SystemManufacturer", REG_SZ, manufacturer);
+  set_sz(hwcfg_sub, L"SystemProductName", REG_SZ, product);
+  set_sz(hwcfg_sub, L"SystemSKU", REG_SZ, sku);
+  set_sz(hwcfg_sub, L"SystemVersion", REG_SZ, sys_version);
+}
+
 /* the smbios data, as the kernel fills the volatile hardware key from the firmware tables at boot. */
 static void firmware(void)
 {
     static const PCWSTR bios = L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System\\BIOS";
     WCHAR manufacturer[64], product[64], family[64], sku[48], vendor[64], version[64], date[16], serial[64];
-    WCHAR sys_version[64] = L"", board_vendor[64] = L"", board_product[64] = L"", board_version[64] = L"";
+    WCHAR sys_version[64] = L"", board_vendor[64] = L"",
+          board_product[64] = L"", board_version[64] = L"",
+          board_serial[64] = L"";
     ULONG bios_major = 0xFF, bios_minor = 0xFF, ec_major = 0xFF, ec_minor = 0xFF, enclosure = 0;
 
     widen(manufacturer, RTL_NUMBER_OF(manufacturer), HalBootInfo->system_manufacturer);
@@ -343,6 +806,12 @@ static void firmware(void)
         const MimeFirmware *fw = (const MimeFirmware *)HalPhysmap(HalBootInfo->firmware_phys);
         if (fw->magic == MIME_FIRMWARE_MAGIC && fw->smbios_length > sizeof(MimeFirmwareSmbios) &&
             (ULONG64)fw->smbios_offset + fw->smbios_length <= HalBootInfo->firmware_size) {
+            static const PCWSTR mssmbios =
+                L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Services"
+                L"\\mssmbios\\Data";
+            open_key(mssmbios);
+            set(mssmbios, L"SMBiosData", REG_BINARY,
+                (const UCHAR *)fw + fw->smbios_offset, fw->smbios_length);
             const UCHAR *base = (const UCHAR *)fw + fw->smbios_offset + sizeof(MimeFirmwareSmbios);
             ULONG dmi_len = fw->smbios_length - sizeof(MimeFirmwareSmbios);
             const UCHAR *p = base;
@@ -395,6 +864,10 @@ static void firmware(void)
                         smbios_copy_w(board_product, RTL_NUMBER_OF(board_product), smbios_string(strings, next, p[5]));
                     if (len > 6)
                         smbios_copy_w(board_version, RTL_NUMBER_OF(board_version), smbios_string(strings, next, p[6]));
+                    if (len > 7) {
+                      smbios_copy_w(board_serial, RTL_NUMBER_OF(board_serial),
+                                    smbios_string(strings, next, p[7]));
+                    }
                 } else if (type == 3 && len > 5) {
                     enclosure = p[5] & 0x7Fu;
                 } else if (type == 127) {
@@ -420,14 +893,44 @@ static void firmware(void)
     set_sz(bios, L"BaseBoardManufacturer", REG_SZ, board_vendor);
     set_sz(bios, L"BaseBoardProduct", REG_SZ, board_product);
     set_sz(bios, L"BaseBoardVersion", REG_SZ, board_version);
+    if (board_serial[0])
+        set_sz(bios, L"BaseBoardSerialNumber", REG_SZ, board_serial);
     set_sz(bios, L"SystemSerialNumber", REG_SZ, serial);
     if (enclosure)
         set_dword(bios, L"EnclosureType", enclosure);
 
-    static const PCWSTR hw_sys = L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System";
+    static const PCWSTR hw_sys =
+        L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System";
     set_sz(hw_sys, L"Identifier", REG_SZ, L"AT/AT COMPATIBLE");
-    WCHAR short_date[16];
-    if (wcslen(date) == 10 && date[2] == L'/' && date[5] == L'/') {
+    {
+      const UCHAR *acpi_ver_tbl = nullptr;
+      ULONG acpi_ver_rank = 99;
+      for (ULONG i = 0; i < KiFirmwareAcpiCount(); i++) {
+        ULONG sig = 0, sz = 0;
+        const UCHAR *tbl = KiFirmwareAcpi(i, &sig, &sz);
+        if (!tbl || sz < 36)
+          continue;
+        if (sig == 0x50434146u && sz >= 116 && tbl[8] > 1) {
+          USHORT boot_arch = 0;
+          ULONG caps = 0;
+          memcpy(&boot_arch, tbl + 109, sizeof(boot_arch));
+          memcpy(&caps, tbl + 112, sizeof(caps));
+          set_dword(hw_sys, L"BootArchitecture", boot_arch);
+          set_dword(hw_sys, L"PreferredProfile", tbl[45]);
+          set_dword(hw_sys, L"Capabilities", caps);
+        }
+        ULONG rank = sig == 0x54445352u   ? 0
+                     : sig == 0x54445358u ? 1
+                     : sig == 0x50434146u ? 2
+                     : sig == 0x54445344u ? 3
+                                          : 99;
+        if (rank < acpi_ver_rank) {
+          acpi_ver_rank = rank;
+          acpi_ver_tbl = tbl;
+        }
+      }
+      WCHAR short_date[16];
+      if (wcslen(date) == 10 && date[2] == L'/' && date[5] == L'/') {
         short_date[0] = date[0];
         short_date[1] = date[1];
         short_date[2] = L'/';
@@ -437,39 +940,133 @@ static void firmware(void)
         short_date[6] = date[8];
         short_date[7] = date[9];
         short_date[8] = 0;
-    } else {
+      }
+      else {
         wcscpy(short_date, date);
-    }
-    set_sz(hw_sys, L"SystemBiosDate", REG_SZ, short_date);
-    WCHAR bios_multi[160];
-    ULONG bm = 0;
-    ULONG vlen = (ULONG)wcslen(version);
-    if (vlen && bm + vlen + 2 < RTL_NUMBER_OF(bios_multi)) {
+      }
+      set_sz(hw_sys, L"SystemBiosDate", REG_SZ, short_date);
+      WCHAR bios_multi[200];
+      ULONG bm = 0;
+      if (acpi_ver_tbl) {
+        WCHAR acpi_str[32] = {};
+        char oem6[7] = {};
+        for (ULONG k = 0; k < 6 && acpi_ver_tbl[10 + k]; k++)
+          oem6[k] = (char)acpi_ver_tbl[10 + k];
+        ULONG oem_rev = 0;
+        memcpy(&oem_rev, acpi_ver_tbl + 24, sizeof(oem_rev));
+        WCHAR woem[8] = {};
+        widen(woem, RTL_NUMBER_OF(woem), oem6);
+        int an = _snwprintf(acpi_str, RTL_NUMBER_OF(acpi_str) - 1,
+                            L"%ls - %x", woem, oem_rev);
+        if (an > 0 && bm + (ULONG)an + 2 < RTL_NUMBER_OF(bios_multi)) {
+          memcpy(bios_multi + bm, acpi_str, ((ULONG)an + 1) * sizeof(WCHAR));
+          bm += (ULONG)an + 1;
+        }
+      }
+      ULONG vlen = (ULONG)wcslen(version);
+      if (vlen && bm + vlen + 2 < RTL_NUMBER_OF(bios_multi)) {
         memcpy(bios_multi + bm, version, (vlen + 1) * sizeof(WCHAR));
         bm += vlen + 1;
-    }
-    ULONG mlen = (ULONG)wcslen(vendor);
-    if (mlen && bm + mlen + 2 < RTL_NUMBER_OF(bios_multi)) {
+      }
+      ULONG mlen = (ULONG)wcslen(vendor);
+      if (mlen && bm + mlen + 2 < RTL_NUMBER_OF(bios_multi)) {
         memcpy(bios_multi + bm, vendor, (mlen + 1) * sizeof(WCHAR));
         bm += mlen + 1;
+      }
+      bios_multi[bm++] = 0;
+      set(hw_sys, L"SystemBiosVersion", REG_MULTI_SZ, bios_multi,
+          bm * sizeof(WCHAR));
+
+      static const PCWSTR sysinfo =
+          L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control"
+          L"\\SystemInformation";
+      set_sz(sysinfo, L"SystemManufacturer", REG_SZ, manufacturer);
+      set_sz(sysinfo, L"SystemProductName", REG_SZ, product);
+      set_sz(sysinfo, L"SystemFamily", REG_SZ, family);
+      set_sz(sysinfo, L"SystemSKU", REG_SZ, sku);
+      set_sz(sysinfo, L"SystemVersion", REG_SZ, sys_version);
+      set_sz(sysinfo, L"BIOSVersion", REG_SZ, version);
+      set_sz(sysinfo, L"BIOSReleaseDate", REG_SZ, date);
+      set_sz(sysinfo, L"BaseBoardManufacturer", REG_SZ, board_vendor);
+      set_sz(sysinfo, L"BaseBoardProduct", REG_SZ, board_product);
+      emit_chids(
+        sysinfo, manufacturer, family, product, sku, vendor, version,
+        bios_major, bios_minor, board_vendor, board_product, enclosure);
+      hardware_identities(
+        manufacturer, product, family, sku, sys_version, vendor, version,
+        date, bios_major, bios_minor, ec_major, ec_minor, board_vendor,
+        board_product, board_version, enclosure, bios_multi, bm);
     }
-    bios_multi[bm++] = 0;
-    set(hw_sys, L"SystemBiosVersion", REG_MULTI_SZ, bios_multi, bm * sizeof(WCHAR));
-    static const WCHAR video_bios[] = L"Video BIOS\0";
-    set(hw_sys, L"VideoBiosVersion", REG_MULTI_SZ, video_bios, sizeof(video_bios));
 
-    /* the model, which win32_computersystem also reads. */
-    static const PCWSTR sysinfo = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SystemInformation";
-    set_sz(sysinfo, L"SystemManufacturer", REG_SZ, manufacturer);
-    set_sz(sysinfo, L"SystemProductName", REG_SZ, product);
-    set_sz(sysinfo, L"SystemSKU", REG_SZ, sku);
-    set_sz(sysinfo, L"SystemVersion", REG_SZ, sys_version);
-    set_sz(sysinfo, L"BIOSVersion", REG_SZ, version);
-    set_sz(sysinfo, L"BIOSReleaseDate", REG_SZ, date);
-
-    PCWSTR sb_state = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State";
+    PCWSTR sb_root =
+        L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot";
+    set_dword(sb_root, L"AvailableUpdates", 0x402u);
+    PCWSTR sb_state =
+        L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control"
+        L"\\SecureBoot\\State";
     open_key(sb_state);
-    set_dword(sb_state, L"UEFISecureBootEnabled", HalBootInfo->sb_enabled ? 1u : 0u);
+    set_dword(sb_state, L"UEFISecureBootEnabled",
+              HalBootInfo->sb_enabled ? 1u : 0u);
+    PCWSTR dg_root =
+      L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control"
+      L"\\DeviceGuard";
+    BOOLEAN vbs_on = HalBootInfo->vbs_enabled != 0;
+    BOOLEAN hvci_on = HalBootInfo->hvci_enabled != 0;
+    BOOLEAN has_iommu = FALSE;
+    for (ULONG i = 0; i < KiFirmwareAcpiCount(); i++) {
+      ULONG sig = 0, sz = 0;
+      if (KiFirmwareAcpi(i, &sig, &sz) &&
+          (sig == 0x52414D44u || sig == 0x53525649u)) {
+        has_iommu = TRUE;
+        break;
+      }
+    }
+    ULONG req_sec = 0u;
+    if (vbs_on && HalBootInfo->sb_enabled) {
+      req_sec = has_iommu ? 3u : 1u;
+    }
+    set_dword(dg_root, L"EnableVirtualizationBasedSecurity",
+              vbs_on ? 1u : 0u);
+    set_dword(dg_root, L"RequirePlatformSecurityFeatures", req_sec);
+    set_dword(dg_root, L"RequireMicrosoftSignedBootChain", 1u);
+    set_dword(dg_root, L"CachedDrtmAuthIndex", 0u);
+    set_dword(dg_root, L"Locked", 0u);
+
+    PCWSTR dg_hvci =
+      L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control"
+      L"\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity";
+    set_dword(dg_hvci, L"Enabled", hvci_on ? 1u : 0u);
+    set_dword(dg_hvci, L"WasEnabledBy", hvci_on ? 2u : 0u);
+    set_dword(dg_hvci, L"Locked", 0u);
+
+    PCWSTR dg_sg =
+      L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control"
+      L"\\DeviceGuard\\Scenarios\\SystemGuard";
+    set_dword(dg_sg, L"Enabled", 0u);
+
+    PCWSTR dg_kss =
+      L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control"
+      L"\\DeviceGuard\\Scenarios\\KernelShadowStacks";
+    set_dword(dg_kss, L"Enabled", 0u);
+    set_dword(dg_kss, L"AuditModeEnabled", 0u);
+
+    if (hvci_on) {
+      PCWSTR ci_root =
+        L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\CI";
+      CM_NODE *ci = CmpOpenPath(ci_root, TRUE);
+      if (ci) {
+        CM_NODE *state = CmpFindChild(ci, L"State", 5);
+        if (!state) {
+          state = CmpCreateChild(ci, L"State", 5, CM_NODE_VOLATILE);
+        }
+        if (state) {
+          PCWSTR ci_state =
+            L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control"
+            L"\\CI\\State";
+          set_dword(ci_state, L"HVCIEnabled", 1u);
+        }
+      }
+    }
 }
 
 /*
@@ -477,9 +1074,16 @@ static void firmware(void)
  * elements (format 5) as an 8-byte little-endian REG_BINARY, and string elements (format 2) as REG_SZ.
  */
 #define BCD L"\\REGISTRY\\MACHINE\\BCD00000000"
+#define BCD_FWBOOTMGR BCD L"\\Objects\\{a5a30fa2-3d06-4e9f-b5f4-a01df9d1fcba}"
 #define BCD_BOOTMGR BCD L"\\Objects\\{9dea862c-5cdd-4e70-acc1-f32b344d4795}"
 #define BCD_GLOBAL BCD L"\\Objects\\{7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e}"
 #define BCD_LOADER_SETTINGS BCD L"\\Objects\\{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}"
+#define BCD_RESUME_SETTINGS BCD L"\\Objects\\{1afa9c49-16ab-4a5c-901b-212802da9460}"
+#define BCD_DBG_SETTINGS BCD L"\\Objects\\{4636856e-540f-4170-a130-a84776f4c654}"
+#define BCD_EMS_SETTINGS BCD L"\\Objects\\{0ce4991b-e6b3-4b16-b23c-5e0d9250e5d9}"
+#define BCD_BADMEMORY BCD L"\\Objects\\{5189b25c-5558-4bf2-bca4-289b11bd29e2}"
+#define BCD_HV_SETTINGS BCD L"\\Objects\\{7ff607e0-4395-11db-b0de-0800200c9a66}"
+#define BCD_MEMDIAG BCD L"\\Objects\\{b2721d73-1db4-4c62-bf78-c548a880142d}"
 
 static void bcd_element(PCWSTR obj, ULONG id, ULONGLONG value)
 {
@@ -497,77 +1101,259 @@ static void bcd_element(PCWSTR obj, ULONG id, ULONGLONG value)
 
 static void bcd_element_sz(PCWSTR obj, ULONG id, PCWSTR text)
 {
-    WCHAR path[180];
-    _snwprintf(path, RTL_NUMBER_OF(path) - 1, L"%ls\\Elements\\%08X", obj, id);
-    open_key(path);
-    set_sz(path, L"Element", REG_SZ, text);
+  WCHAR path[180];
+  _snwprintf(path, RTL_NUMBER_OF(path) - 1, L"%ls\\Elements\\%08X", obj, id);
+  open_key(path);
+  set_sz(path, L"Element", REG_SZ, text);
+}
+
+static void bcd_element_multi_list(PCWSTR obj, ULONG id, const PCWSTR *items,
+                                   ULONG count)
+{
+  WCHAR path[180];
+  _snwprintf(path, RTL_NUMBER_OF(path) - 1, L"%ls\\Elements\\%08X", obj, id);
+  open_key(path);
+  WCHAR multi[256] = {};
+  ULONG at = 0;
+  for (ULONG i = 0; i < count; i++) {
+    ULONG chars = (ULONG)wcslen(items[i]);
+    if (at + chars + 2 > RTL_NUMBER_OF(multi))
+      return;
+    memcpy(multi + at, items[i], chars * sizeof(WCHAR));
+    at += chars + 1;
+  }
+  multi[at++] = 0;
+  set(path, L"Element", REG_MULTI_SZ, multi, at * sizeof(WCHAR));
+}
+
+static void bcd_element_multi(PCWSTR obj, ULONG id, PCWSTR text)
+{
+  bcd_element_multi_list(obj, id, &text, 1);
 }
 
 static void bcd_object(PCWSTR obj, ULONG type)
 {
-    WCHAR desc[180], elems[180];
-    open_key(obj);
-    _snwprintf(desc, RTL_NUMBER_OF(desc) - 1, L"%ls\\Description", obj);
-    set_dword(desc, L"Type", type);
-    _snwprintf(elems, RTL_NUMBER_OF(elems) - 1, L"%ls\\Elements", obj);
-    open_key(elems);
+  WCHAR desc[180], elems[180];
+  open_key(obj);
+  _snwprintf(desc, RTL_NUMBER_OF(desc) - 1, L"%ls\\Description", obj);
+  set_dword(desc, L"Type", type);
+  _snwprintf(elems, RTL_NUMBER_OF(elems) - 1, L"%ls\\Elements", obj);
+  open_key(elems);
+}
+
+static void bcd_derive_guid(UCHAR out[16], const char *tag, UCHAR index)
+{
+  MimeHashCtx ctx;
+  UCHAR digest[32];
+  mime_sha256.init(&ctx);
+  mime_sha256.update(&ctx, tag, strlen(tag));
+  mime_sha256.update(&ctx, &HalBootInfo->install_filetime,
+                     sizeof(HalBootInfo->install_filetime));
+  mime_sha256.update(&ctx, &HalBootInfo->volume_serial,
+                     sizeof(HalBootInfo->volume_serial));
+  mime_sha256.update(&ctx, HalBootInfo->user_sid,
+                     sizeof(HalBootInfo->user_sid));
+  mime_sha256.update(&ctx, &index, sizeof(index));
+  mime_sha256.final(&ctx, digest);
+  memcpy(out, digest, 16);
+  out[6] = (UCHAR)((out[6] & 0x0Fu) | 0x40u);
+  out[8] = (UCHAR)((out[8] & 0x3Fu) | 0x80u);
+}
+
+static void bcd_element_device(PCWSTR obj, ULONG id, const UCHAR disk_guid[16],
+                               const UCHAR part_guid[16])
+{
+  WCHAR path[180];
+  _snwprintf(path, RTL_NUMBER_OF(path) - 1, L"%ls\\Elements\\%08X", obj, id);
+  open_key(path);
+  UCHAR dev[88] = {};
+  ULONG dev_type = 6u;
+  ULONG dev_size = 72u;
+  memcpy(dev + 16, &dev_type, sizeof(dev_type));
+  memcpy(dev + 24, &dev_size, sizeof(dev_size));
+  memcpy(dev + 32, part_guid, 16);
+  memcpy(dev + 56, disk_guid, 16);
+  set(path, L"Element", REG_BINARY, dev, sizeof(dev));
 }
 
 static void boot_configuration(void)
 {
-    open_key(BCD);
-    set_sz(BCD L"\\Description", L"KeyName", REG_SZ, L"BCD00000000");
-    set_dword(BCD L"\\Description", L"System", 1);
-    set_dword(BCD L"\\Description", L"TreatAsSystem", 1);
-    open_key(BCD L"\\Objects");
+  set_sz(CONTROL, L"SystemBootDevice", REG_SZ,
+         L"multi(0)disk(0)rdisk(0)partition(4)");
+  set_sz(CONTROL, L"FirmwareBootDevice", REG_SZ,
+         L"multi(0)disk(0)rdisk(0)partition(2)");
+  set_sz(CONTROL, L"OsBootstatPath", REG_SZ,
+         L"\\Device\\HarddiskVolume2\\EFI\\Microsoft\\Boot\\BOOTSTAT.DAT");
 
-    GUID boot_id;
-    KiBootIdentifier(&boot_id);
-    WCHAR current_guid[48], current_obj[160];
-    _snwprintf(current_guid, RTL_NUMBER_OF(current_guid) - 1,
-               L"{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", boot_id.Data1, boot_id.Data2, boot_id.Data3,
-               boot_id.Data4[0], boot_id.Data4[1], boot_id.Data4[2], boot_id.Data4[3], boot_id.Data4[4],
-               boot_id.Data4[5], boot_id.Data4[6], boot_id.Data4[7]);
-    current_guid[RTL_NUMBER_OF(current_guid) - 1] = 0;
-    _snwprintf(current_obj, RTL_NUMBER_OF(current_obj) - 1, BCD L"\\Objects\\%ls", current_guid);
-    current_obj[RTL_NUMBER_OF(current_obj) - 1] = 0;
+  open_key(BCD);
+  set_sz(BCD L"\\Description", L"KeyName", REG_SZ, L"BCD00000000");
+  set_dword(BCD L"\\Description", L"System", 1);
+  set_dword(BCD L"\\Description", L"TreatAsSystem", 1);
+  open_key(BCD L"\\Objects");
 
-    bcd_object(BCD_BOOTMGR, 0x10100002u);
-    bcd_object(BCD_GLOBAL, 0x20100000u);
-    bcd_object(BCD_LOADER_SETTINGS, 0x20200003u);
-    bcd_object(current_obj, 0x10200003u);
+  GUID boot_id;
+  KiBootIdentifier(&boot_id);
+  WCHAR current_guid[48], current_obj[160];
+  _snwprintf(current_guid, RTL_NUMBER_OF(current_guid) - 1,
+             L"{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+             boot_id.Data1, boot_id.Data2, boot_id.Data3, boot_id.Data4[0],
+             boot_id.Data4[1], boot_id.Data4[2], boot_id.Data4[3],
+             boot_id.Data4[4], boot_id.Data4[5], boot_id.Data4[6],
+             boot_id.Data4[7]);
+  current_guid[RTL_NUMBER_OF(current_guid) - 1] = 0;
+  _snwprintf(current_obj, RTL_NUMBER_OF(current_obj) - 1, BCD L"\\Objects\\%ls",
+             current_guid);
+  current_obj[RTL_NUMBER_OF(current_obj) - 1] = 0;
 
-    static const struct {
-        ULONG Id;
-        ULONGLONG Value;
-    } clean_flags[] = {
-        {0x16000010, 0}, /* DebuggerEnabled */
-        {0x16000020, 0}, /* EmsEnabled */
-        {0x16000045, 0}, /* AllowBadMemoryAccess */
-        {0x16000048, 0}, /* DisableIntegrityChecks */
-        {0x16000049, 0}, /* AllowPrereleaseSignatures (testsigning) */
-        {0x26000090, 0}, /* BootLogInitialization */
-        {0x250000C0, 0}, /* BootStatusPolicy */
-        {0x250000F0, 0}, /* HypervisorLaunchType (Off) */
-    };
-    PCWSTR targets[3] = {BCD_BOOTMGR, BCD_GLOBAL, current_obj};
-    for (ULONG t = 0; t < RTL_NUMBER_OF(targets); t++) {
-        for (ULONG i = 0; i < RTL_NUMBER_OF(clean_flags); i++)
-            bcd_element(targets[t], clean_flags[i].Id, clean_flags[i].Value);
+  UCHAR resume_raw[16];
+  GUID resume_id;
+  bcd_derive_guid(resume_raw, "MimeBcdResume", 1);
+  memcpy(&resume_id, resume_raw, sizeof(resume_id));
+  WCHAR resume_guid[48], resume_obj[160];
+  _snwprintf(resume_guid, RTL_NUMBER_OF(resume_guid) - 1,
+             L"{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+             resume_id.Data1, resume_id.Data2, resume_id.Data3,
+             resume_id.Data4[0], resume_id.Data4[1], resume_id.Data4[2],
+             resume_id.Data4[3], resume_id.Data4[4], resume_id.Data4[5],
+             resume_id.Data4[6], resume_id.Data4[7]);
+  resume_guid[RTL_NUMBER_OF(resume_guid) - 1] = 0;
+  _snwprintf(resume_obj, RTL_NUMBER_OF(resume_obj) - 1, BCD L"\\Objects\\%ls",
+             resume_guid);
+  resume_obj[RTL_NUMBER_OF(resume_obj) - 1] = 0;
+
+  bcd_object(BCD_FWBOOTMGR, 0x10100001u);
+  bcd_object(BCD_BOOTMGR, 0x10100002u);
+  bcd_object(BCD_GLOBAL, 0x20100000u);
+  bcd_object(BCD_LOADER_SETTINGS, 0x20200003u);
+  bcd_object(BCD_RESUME_SETTINGS, 0x20200004u);
+  bcd_object(BCD_DBG_SETTINGS, 0x20100000u);
+  bcd_object(BCD_EMS_SETTINGS, 0x20100000u);
+  bcd_object(BCD_BADMEMORY, 0x20100000u);
+  bcd_object(BCD_HV_SETTINGS, 0x20200003u);
+  bcd_object(BCD_MEMDIAG, 0x10200005u);
+  bcd_object(resume_obj, 0x10200004u);
+  bcd_object(current_obj, 0x10200003u);
+
+  static const struct {
+    ULONG Id;
+    ULONGLONG Value;
+  } library_flags[] = {
+    {0x1600000B, 0},
+    {0x16000010, 0},
+    {0x16000020, 0},
+    {0x16000048, 0},
+    {0x16000049, 0},
+    {0x16000060, 1},
+    {0x1600007E, 0},
+  };
+  PCWSTR lib_targets[3] = {BCD_BOOTMGR, BCD_GLOBAL, current_obj};
+  for (ULONG t = 0; t < RTL_NUMBER_OF(lib_targets); t++) {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(library_flags); i++) {
+      bcd_element(lib_targets[t], library_flags[i].Id, library_flags[i].Value);
     }
-    bcd_element_sz(BCD_BOOTMGR, 0x12000004, L"Windows Boot Manager");
-    bcd_element_sz(BCD_BOOTMGR, 0x12000002, L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
-    bcd_element_sz(BCD_BOOTMGR, 0x23000003, current_guid);
-    bcd_element_sz(current_obj, 0x12000004, L"Windows 11");
-    bcd_element_sz(current_obj, 0x12000002, L"\\Windows\\system32\\winload.efi");
-    bcd_element_sz(current_obj, 0x22000002, L"\\Windows");
+  }
+  bcd_element(BCD_EMS_SETTINGS, 0x16000022u, 0);
+
+  ULONG hv_launch = HalBootInfo->vbs_enabled ? 1u : 0u;
+  struct {
+    ULONG Id;
+    ULONGLONG Value;
+  } loader_flags[] = {
+    {0x25000020, 0},
+    {0x250000C2, 1},
+    {0x250000E0, 0},
+    {0x250000F0, hv_launch},
+    {0x25000142, hv_launch},
+    {0x26000090, 0},
+    {0x260000A0, 0},
+    {0x260000B0, 0},
+    {0x260000F2, 0},
+  };
+  PCWSTR loader_targets[2] = {BCD_LOADER_SETTINGS, current_obj};
+  for (ULONG t = 0; t < RTL_NUMBER_OF(loader_targets); t++) {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(loader_flags); i++) {
+      bcd_element(loader_targets[t], loader_flags[i].Id,
+                  loader_flags[i].Value);
+    }
+    if (hv_launch) {
+      bcd_element(loader_targets[t], 0x250000F4, 4);
+    }
+  }
+
+  UCHAR disk_guid[16], esp_guid[16], os_guid[16];
+  MimeGptDiskGuid(&HalBootInfo->drive, disk_guid);
+  MimeGptPartGuid(&HalBootInfo->drive, 2, esp_guid);
+  MimeGptPartGuid(&HalBootInfo->drive, 4, os_guid);
+
+  bcd_element_multi(BCD_FWBOOTMGR, 0x24000001u,
+                    L"{9dea862c-5cdd-4e70-acc1-f32b344d4795}");
+  bcd_element(BCD_FWBOOTMGR, 0x25000004u, 0);
+
+  bcd_element_device(BCD_BOOTMGR, 0x11000001u, disk_guid, esp_guid);
+  bcd_element_sz(BCD_BOOTMGR, 0x12000004u, L"Windows Boot Manager");
+  bcd_element_sz(BCD_BOOTMGR, 0x12000002u,
+                 L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
+  bcd_element_sz(BCD_BOOTMGR, 0x12000005u, L"en-US");
+  bcd_element(BCD_BOOTMGR, 0x25000004u, 30);
+  bcd_element_sz(BCD_BOOTMGR, 0x23000003u, current_guid);
+  bcd_element_sz(BCD_BOOTMGR, 0x23000006u, resume_guid);
+  bcd_element_multi(BCD_BOOTMGR, 0x24000001u, current_guid);
+  bcd_element_multi(BCD_BOOTMGR, 0x24000010u,
+                    L"{b2721d73-1db4-4c62-bf78-c548a880142d}");
+  bcd_element_multi(BCD_BOOTMGR, 0x14000006u,
+                    L"{7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e}");
+
+  static const PCWSTR global_inherit[] = {
+    L"{4636856e-540f-4170-a130-a84776f4c654}",
+    L"{0ce4991b-e6b3-4b16-b23c-5e0d9250e5d9}",
+    L"{5189b25c-5558-4bf2-bca4-289b11bd29e2}",
+  };
+  bcd_element_multi_list(BCD_GLOBAL, 0x14000006u, global_inherit,
+                         RTL_NUMBER_OF(global_inherit));
+
+  static const PCWSTR loader_inherit[] = {
+    L"{7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e}",
+    L"{7ff607e0-4395-11db-b0de-0800200c9a66}",
+  };
+  bcd_element_multi_list(BCD_LOADER_SETTINGS, 0x14000006u, loader_inherit,
+                         RTL_NUMBER_OF(loader_inherit));
+  bcd_element_multi(BCD_RESUME_SETTINGS, 0x14000006u,
+                    L"{7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e}");
+
+  bcd_element_device(BCD_MEMDIAG, 0x11000001u, disk_guid, esp_guid);
+  bcd_element_sz(BCD_MEMDIAG, 0x12000002u,
+                 L"\\EFI\\Microsoft\\Boot\\memtest.efi");
+  bcd_element_sz(BCD_MEMDIAG, 0x12000004u, L"Windows Memory Diagnostic");
+  bcd_element_sz(BCD_MEMDIAG, 0x12000005u, L"en-US");
+  bcd_element_multi(BCD_MEMDIAG, 0x14000006u,
+                    L"{7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e}");
+  bcd_element(BCD_MEMDIAG, 0x1600000Bu, 1);
+
+  bcd_element_device(resume_obj, 0x11000001u, disk_guid, os_guid);
+  bcd_element_sz(resume_obj, 0x12000002u, L"\\Windows\\system32\\winresume.efi");
+  bcd_element_sz(resume_obj, 0x12000004u, L"Windows Resume Application");
+  bcd_element_sz(resume_obj, 0x12000005u, L"en-US");
+  bcd_element_multi(resume_obj, 0x14000006u,
+                    L"{1afa9c49-16ab-4a5c-901b-212802da9460}");
+  bcd_element_device(resume_obj, 0x21000001u, disk_guid, os_guid);
+  bcd_element_sz(resume_obj, 0x22000002u, L"\\hiberfil.sys");
+  bcd_element(resume_obj, 0x25000008u, 1);
+
+  bcd_element_device(current_obj, 0x11000001u, disk_guid, os_guid);
+  bcd_element_device(current_obj, 0x21000001u, disk_guid, os_guid);
+  bcd_element_multi(current_obj, 0x14000006u,
+                    L"{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}");
+  bcd_element_sz(current_obj, 0x12000004u, L"Windows 11");
+  bcd_element_sz(current_obj, 0x12000005u, L"en-US");
+  bcd_element_sz(current_obj, 0x12000002u, L"\\Windows\\system32\\winload.efi");
+  bcd_element_sz(current_obj, 0x22000002u, L"\\Windows");
+  bcd_element_sz(current_obj, 0x23000003u, resume_guid);
 }
 
 #define DISPLAY_DRIVER L"{4d36e968-e325-11ce-bfc1-08002be10318}\\0000"
 
 #if !defined(__aarch64__)
 
-/* the pnp identifiers of a host gpu, PCI\VEN_10DE&DEV_28A1&SUBSYS_0B6F1028&REV_A1. */
 static void gpu_hardware_id(const MimeBootGpu *gpu, PWCHAR out, ULONG count)
 {
     memset(out, 0, count * sizeof(WCHAR));
@@ -575,24 +1361,34 @@ static void gpu_hardware_id(const MimeBootGpu *gpu, PWCHAR out, ULONG count)
                gpu->subsystem, gpu->revision & 0xFF);
 }
 
-/* the device key of a host gpu, where its pci location names the instance. */
 static void gpu_instance(const MimeBootGpu *gpu, PWCHAR out, ULONG count)
 {
-    WCHAR hardware[96];
-    gpu_hardware_id(gpu, hardware, RTL_NUMBER_OF(hardware));
-    memset(out, 0, count * sizeof(WCHAR));
-    _snwprintf(out, count - 1, L"%ls\\3&11583659&0&%02X", hardware, gpu->slot & 0xFF);
+  WCHAR hardware[96], prefix[32] = {};
+  gpu_hardware_id(gpu, hardware, RTL_NUMBER_OF(hardware));
+  IopParentIdPrefix(L"ACPI\\PNP0A08\\0", 3, prefix, RTL_NUMBER_OF(prefix));
+  memset(out, 0, count * sizeof(WCHAR));
+  _snwprintf(
+    out, count - 1, L"%ls\\%ls&%02X", hardware, prefix, gpu->slot & 0xFF);
 }
 
-/* the inf section and kernel driver of the vendor's windows package. */
-static PCWSTR gpu_inf_section(ULONG vendor)
-{
-    return vendor == 0x10DE ? L"Section048" : vendor == 0x1002 ? L"ati2mtag_R7000" : L"iigd_dch";
-}
+typedef struct {
+  PCWSTR service;
+  PCWSTR section;
+  PCWSTR icd;
+  PCWSTR inf;
+} GPU_DRIVER;
 
-static PCWSTR gpu_service(ULONG vendor)
-{
-    return vendor == 0x10DE ? L"nvlddmkm" : vendor == 0x1002 ? L"amdkmdag" : L"igdkmd64";
+static GPU_DRIVER gpu_driver(ULONG vendor) {
+  switch (vendor) {
+    case 0x10DE:
+      return (GPU_DRIVER){L"nvlddmkm", L"Section048", L"nv-vk"};
+    case 0x1002:
+      return (GPU_DRIVER){L"amdkmdag", L"ati2mtag_R7000", L"amd-vulkan"};
+    case 0x8086:
+      return (GPU_DRIVER){L"igdkmd64", L"iigd_dch", L"igvk"};
+    default:
+      return (GPU_DRIVER){L"BasicDisplay", L"MSBDA", L"vk-icd", L"display.inf"};
+  }
 }
 #endif
 
@@ -600,24 +1396,65 @@ static PCWSTR gpu_service(ULONG vendor)
 #define ENUM L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\"
 #define DISPLAY_CLASS_KEY CONTROL L"\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}"
 #define MONITOR_CLASS_KEY CONTROL L"\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}"
-/* the video keys: of the adapter that drives the display, which user32 reads, of the two root drivers and of the indirect display. */
-#define VIDEO_ID L"{b3f36b7e-6a4d-5a41-9e2c-4d8fa1c7e903}"
-#define BASIC_DISPLAY_VIDEO_ID L"{b3f36b6e-6a4d-5a41-9e2c-4d8fa1c7e903}"
-#define BASIC_RENDER_VIDEO_ID L"{b3f36b70-6a4d-5a41-9e2c-4d8fa1c7e903}"
 #define BASIC_DISPLAY_INSTANCE L"ROOT\\BasicDisplay\\0000"
 #define set_multi(path, name, text) set(path, name, REG_MULTI_SZ, text, sizeof(text))
+#define WARP_DRIVER_VERSION 0x000A000065F4265Aull
 
-/*
- * what drives the display: the host gpu, with the driver package of its vendor. a machine with no gpu is as the
- * windows reference machine: its vga device runs windows' basic display adapter and direct3d is the basic render
- * driver.
- */
+static void derive_braced_guid(const char *tag, UCHAR index, WCHAR out[40])
+{
+  static const WCHAR hex[] = L"0123456789abcdef";
+  UCHAR g[16];
+  bcd_derive_guid(g, tag, index);
+  ULONG pos = 0;
+  out[pos++] = L'{';
+  for (ULONG i = 0; i < 16 && pos + 2 < 39; i++) {
+    if (i == 4 || i == 6 || i == 8 || i == 10) {
+      out[pos++] = L'-';
+    }
+    out[pos++] = hex[g[i] >> 4];
+    out[pos++] = hex[g[i] & 0xFu];
+  }
+  out[pos++] = L'}';
+  out[pos] = 0;
+}
+
+static PCWSTR video_id_str(ULONG slot)
+{
+  static WCHAR ids[3][40];
+  if (slot >= 3) {
+    slot = 0;
+  }
+  if (!ids[slot][0]) {
+    derive_braced_guid("MimeVideoId", (UCHAR)slot, ids[slot]);
+  }
+  return ids[slot];
+}
+
+static ULONG boot_luid_base(void)
+{
+  ULONG64 mix = 0xCBF29CE484222325ull;
+  if (HalBootInfo) {
+    mix ^= HalBootInfo->boot_counter ^ HalBootInfo->boot_filetime ^
+      HalBootInfo->install_filetime;
+    for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
+      mix ^= ((ULONG64)HalBootInfo->gpus[i].vendor << 32) |
+        HalBootInfo->gpus[i].device;
+      mix = (mix * 0x9E3779B97F4A7C15ull) ^ HalBootInfo->gpus[i].slot;
+    }
+  }
+  mix ^= mix >> 33;
+  mix *= 0xFF51AFD7ED558CCDull;
+  mix ^= mix >> 33;
+  return (((ULONG)mix & 0x000EFF00u) + 0x00010000u) |
+    ((ULONG)(mix >> 16) & 0xF0u);
+}
+
 static BOOLEAN display_basic(void)
 {
 #if defined(__aarch64__)
-    return FALSE;
+  return TRUE;
 #else
-    return !HalBootInfo->gpu_count;
+  return !HalBootInfo->gpu_count;
 #endif
 }
 
@@ -701,15 +1538,26 @@ static void video_key(PCWSTR id, PCWSTR service, PCWSTR desc, ULONG score, PCWST
  */
 static void video_device_map(void)
 {
-    static const PCWSTR map = L"\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP\\VIDEO";
-    static const ULONG numbers[2] = {0, 1};
-    ULONG last = 1;
-    set_sz(map, L"\\Device\\Video0", REG_SZ,
-           L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\" VIDEO_ID L"\\0000");
-    set_dword(map, L"MaxObjectNumber", last);
-    set(map, L"ObjectNumberList", REG_BINARY, numbers, (last + 1) * sizeof(ULONG));
-    set_sz(map, L"\\Device\\Video1", REG_SZ, L"\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Services\\BasicDisplay");
-    set_sz(map, L"\\Device\\Disc", REG_SZ, L"\\REGISTRY\\Machine\\System\\CurrentControlSet\\Services\\TSDDD\\Device0");
+  static const PCWSTR map = L"\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP\\VIDEO";
+  static const ULONG numbers[2] = {0, 1};
+  ULONG last = 1;
+  WCHAR video0[180] = {};
+  _snwprintf(
+    video0, RTL_NUMBER_OF(video0) - 1,
+    L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\"
+    L"Video\\%ls\\0000",
+    video_id_str(0));
+  set_sz(map, L"\\Device\\Video0", REG_SZ, video0);
+  set_dword(map, L"MaxObjectNumber", last);
+  set(
+    map, L"ObjectNumberList", REG_BINARY, numbers, (last + 1) * sizeof(ULONG));
+  set_sz(
+    map, L"\\Device\\Video1", REG_SZ,
+    L"\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Services\\BasicDisplay");
+  set_sz(
+    map, L"\\Device\\Disc", REG_SZ,
+    L"\\REGISTRY\\Machine\\System\\CurrentControlSet\\"
+    L"Services\\TSDDD\\Device0");
 }
 
 /* a kernel driver's service key, with the devices it runs. */
@@ -736,39 +1584,63 @@ static void driver_service(PCWSTR name, PCWSTR image, ULONG start, PCWSTR group,
     set_dword(sub, L"NextInstance", count);
 }
 
-/* an adapter as dxgkrnl records it for the directx database, under its video id. */
-static void directx_adapter(PCWSTR id, ULONG type, ULONG luid)
+static void directx_adapter(
+  PCWSTR id, PCWSTR desc, ULONG vendor, ULONG device, ULONG64 drv_ver,
+  ULONG type, ULONG luid, ULONG64 dedicated_vram)
 {
-    WCHAR path[160] = L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\DirectX\\";
-    wcscat(path, id);
-    /* the version of d3d10warp.dll, 10.0.26100.9818. */
-    set_qword(path, L"DriverVersion", 0x000A000065F4265A);
-    set_qword(path, L"UMDVersion", 0x000A000065F4265A);
-    set_dword(path, L"AdapterType", type);
-    set_dword(path, L"SchemaVersion", 2);
-    set_sz(path, L"Description", REG_SZ, L"Microsoft Basic Render Driver");
-    set_qword(path, L"AdapterLuid", luid);
-    set_dword(path, L"VendorId", 0x1414);
-    set_dword(path, L"DeviceId", 0x8C);
-    set_qword(path, L"DedicatedVideoMemory", 0);
-    set_qword(path, L"DedicatedSystemMemory", 0);
-    ULONG64 phys_ram = HalBootInfo->phys_ram_size ? HalBootInfo->phys_ram_size : HalBootInfo->ram_size;
-    set_qword(path, L"SharedSystemMemory", phys_ram / 2);
-    set_dword(path, L"MaxD3D11FeatureLevel", 0xC100);
-    set_dword(path, L"MaxD3D12FeatureLevel", 0xC100);
+  WCHAR path[160] = L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\DirectX\\";
+  wcscat(path, id);
+  set_qword(path, L"DriverVersion", drv_ver);
+  set_qword(path, L"UMDVersion", drv_ver);
+  set_dword(path, L"AdapterType", type);
+  set_dword(path, L"SchemaVersion", 2);
+  set_sz(path, L"Description", REG_SZ, desc);
+  set_qword(path, L"AdapterLuid", luid);
+  set_dword(path, L"VendorId", vendor);
+  set_dword(path, L"DeviceId", device);
+  set_qword(path, L"DedicatedVideoMemory", dedicated_vram);
+  set_qword(path, L"DedicatedSystemMemory", 0);
+  ULONG64 phys_ram = HalBootInfo->phys_ram_size
+    ? HalBootInfo->phys_ram_size
+    : HalBootInfo->ram_size;
+  set_qword(path, L"SharedSystemMemory", phys_ram / 2);
+  set_dword(path, L"MaxD3D11FeatureLevel", 0xC100);
+  set_dword(path, L"MaxD3D12FeatureLevel", 0xC100);
 }
 
-/* a monitor: its driver key in the monitor class and its device under the display enumerator. */
-static void monitor(PCWSTR number, PCWSTR instance, PCWSTR desc, PCWSTR section, PCWSTR matching, PCWSTR hardware,
-                    ULONG hardware_size, PCWSTR friendly, ULONG address, PCWSTR container, PCWSTR parent,
-                    const UCHAR *edid, ULONG edid_size)
+static void monitor_max_res(const UCHAR *edid, ULONG edid_size, ULONG width,
+                            ULONG height, WCHAR out[24])
+{
+  if (edid && edid_size >= 128 && (edid[54] || edid[55])) {
+    ULONG ew = (ULONG)edid[56] | (((ULONG)edid[58] & 0xF0u) << 4);
+    ULONG eh = (ULONG)edid[59] | (((ULONG)edid[61] & 0xF0u) << 4);
+    if (ew >= 640 && eh >= 480) {
+      width = ew;
+      height = eh;
+    }
+  }
+  if (!width || !height) {
+    width = HalBootInfo->display.width ? HalBootInfo->display.width : 1920;
+    height = HalBootInfo->display.height ? HalBootInfo->display.height : 1080;
+  }
+  _snwprintf(out, 23, L"%u,%u", width, height);
+  out[23] = 0;
+}
+
+static void monitor(PCWSTR number, PCWSTR instance, PCWSTR desc, PCWSTR section,
+                    PCWSTR matching, PCWSTR hardware, ULONG hardware_size,
+                    PCWSTR friendly, ULONG address, PCWSTR container,
+                    PCWSTR parent, const UCHAR *edid, ULONG edid_size,
+                    ULONG width, ULONG height)
 {
     WCHAR key[200] = MONITOR_CLASS_KEY L"\\", driver[64] = L"{4d36e96e-e325-11ce-bfc1-08002be10318}\\", path[220] = ENUM;
     wcscat(key, number);
     wcscat(driver, number);
-    driver_key(key, desc, L"Microsoft", L"6-21-2006", 0x01C694C5A38C8000, L"10.0.26100.9818", L"monitor.inf", section,
-               matching, 0);
-    set_sz(key, L"MaxResolution", REG_SZ, L"1600,1200");
+    driver_key(key, desc, L"Microsoft", L"6-21-2006", 0x01C694C5A38C8000,
+               L"10.0.26100.1", L"monitor.inf", section, matching, 0);
+    WCHAR max_res[24] = {};
+    monitor_max_res(edid, edid_size, width, height, max_res);
+    set_sz(key, L"MaxResolution", REG_SZ, max_res);
     /* monitor.inf writes it as text for a plug and play monitor, and as a number for one that is not. */
     if (!wcscmp(section, L"PnPMonitor.Install"))
         set_sz(key, L"DPMS", REG_SZ, L"1");
@@ -803,17 +1675,13 @@ static void monitor(PCWSTR number, PCWSTR instance, PCWSTR desc, PCWSTR section,
     open_key(path);
 }
 
-/*
- * the edid of a host monitor, as a displayport panel of its size tells it: the identifiers user32 names the monitor
- * by, MS_0025, one detailed timing for its mode with the reduced blanking of the cvt standard, its range and its name.
- */
 static void monitor_edid(ULONG index, ULONG width, ULONG height, ULONG hz, ULONG width_mm, ULONG height_mm,
                          const USHORT *name, UCHAR edid[128])
 {
     static const UCHAR head[] = {
         0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
-        0x36, 0x7F,             /* "MS_", five bits a letter. */
-        0x25, 0x00,             /* the product, 0025. */
+        0x41, 0xD0,             /* "PNP", five bits a letter. */
+        0xFF, 0x09,             /* the product, 09FF. */
         0x00, 0x00, 0x00, 0x00, /* the serial number, the monitor's index below. */
         0x01, 0x22,             /* the first week of 2024. */
         0x01, 0x04,             /* edid 1.4. */
@@ -912,6 +1780,41 @@ static void monitor_edid(ULONG index, ULONG width, ULONG height, ULONG hz, ULONG
 static void monitor_friendly(const UCHAR *edid, WCHAR out[32]);
 static void monitor_name(const UCHAR *edid, WCHAR name[16]);
 
+static const MimeBootEdid *find_monitor_edid(const MimeMonitor *m, ULONG index)
+{
+  ULONG count = HalBootInfo->monitor_edid_count;
+  if (count > MIME_BOOT_EDIDS)
+    count = MIME_BOOT_EDIDS;
+  if (m && m->name[0]) {
+    for (ULONG j = 0; j < count; j++) {
+      const MimeBootEdid *e = &HalBootInfo->monitor_edids[j];
+      if (!e->connector[0] || e->size < 128 || e->size > sizeof(e->data))
+        continue;
+      ULONG k = 0;
+      BOOLEAN match = TRUE;
+      while (k < 31 && (m->name[k] || e->connector[k])) {
+        WCHAR a = m->name[k];
+        WCHAR b = (UCHAR)e->connector[k];
+        if (a >= L'A' && a <= L'Z')
+          a = (WCHAR)(a - L'A' + L'a');
+        if (b >= L'A' && b <= L'Z')
+          b = (WCHAR)(b - L'A' + L'a');
+        if (a != b) {
+          match = FALSE;
+          break;
+        }
+        k++;
+      }
+      if (match)
+        return e;
+    }
+  }
+  if (index < count && HalBootInfo->monitor_edids[index].size >= 128 &&
+      HalBootInfo->monitor_edids[index].size <= 256)
+    return &HalBootInfo->monitor_edids[index];
+  return nullptr;
+}
+
 static ULONG host_monitors(PCWSTR parent, ULONG level)
 {
     WCHAR prefix[32];
@@ -939,33 +1842,58 @@ static ULONG host_monitors(PCWSTR parent, ULONG level)
         UCHAR edid[256] = {};
         ULONG edid_len = 128;
         WCHAR number[8] = {}, instance[64] = {};
-        monitor_edid(i, (ULONG)(m->rect.right - m->rect.left), (ULONG)(m->rect.bottom - m->rect.top), m->refresh_hz,
-                     m->width_mm, m->height_mm, m->name, edid);
+        ULONG mw = (ULONG)(m->rect.right - m->rect.left);
+        ULONG mh = (ULONG)(m->rect.bottom - m->rect.top);
+        WCHAR container[40] = {};
+        derive_braced_guid("MimeMonitorContainer", (UCHAR)i, container);
         _snwprintf(number, RTL_NUMBER_OF(number) - 1, L"%04u", i);
-        /* the instance ends with the target of the adapter, a plain number, after the prefix of its parent. */
         if (display_plain_monitor()) {
-            _snwprintf(instance, RTL_NUMBER_OF(instance) - 1, L"DISPLAY\\Default_Monitor\\%ls&UID%u", prefix, i);
-            monitor(number, instance, L"Generic Non-PnP Monitor", L"NonPnPMonitor.Install", L"MONITOR\\Default_Monitor",
-                    L"MONITOR\\Default_Monitor\0", sizeof(L"MONITOR\\Default_Monitor\0"), L"Generic Monitor", i,
-                    L"{376ddafa-71e0-5880-a232-a4a16069cc71}", parent, nullptr, 0);
+            _snwprintf(instance, RTL_NUMBER_OF(instance) - 1,
+                       L"DISPLAY\\Default_Monitor\\%ls&UID%u", prefix, i);
+            monitor(number, instance, L"Generic Non-PnP Monitor",
+                    L"NonPnPMonitor.Install", L"MONITOR\\Default_Monitor",
+                    L"MONITOR\\Default_Monitor\0",
+                    sizeof(L"MONITOR\\Default_Monitor\0"), L"Generic Monitor",
+                    i, container, parent, nullptr, 0, mw, mh);
             continue;
         }
-        /* the panel of the host names the monitor, when the host had one to read. */
-        WCHAR name[16] = L"MS_0025", class[24] = L"MONITOR\\MS_0025", friendly[32] = L"Generic PnP Monitor";
-        if (HalBootInfo->monitor_edid_size >= 128 && HalBootInfo->monitor_edid_size <= sizeof(edid) && i == 0) {
-            edid_len = HalBootInfo->monitor_edid_size;
-            memcpy(edid, HalBootInfo->monitor_edid, edid_len);
-            monitor_name(edid, name);
-            _snwprintf(class, RTL_NUMBER_OF(class) - 1, L"MONITOR\\%ls", name);
-            monitor_friendly(edid, friendly);
-            if (!friendly[0])
-                memcpy(friendly, L"Generic PnP Monitor", sizeof(L"Generic PnP Monitor"));
+        WCHAR name[16] = L"PNP09FF", class[24] = L"MONITOR\\PNP09FF",
+              friendly[32] = L"Generic PnP Monitor";
+        const MimeBootEdid *host_edid = find_monitor_edid(m, i);
+        if (host_edid) {
+          edid_len = host_edid->size;
+          memcpy(edid, host_edid->data, edid_len);
+          monitor_name(edid, name);
+          _snwprintf(class, RTL_NUMBER_OF(class) - 1, L"MONITOR\\%ls", name);
+          monitor_friendly(edid, friendly);
+          if (!friendly[0]) {
+            memcpy(friendly, L"Generic PnP Monitor",
+                   sizeof(L"Generic PnP Monitor"));
+          }
+        }
+        else if (HalBootInfo->monitor_edid_size >= 128 &&
+                 HalBootInfo->monitor_edid_size <= sizeof(edid) && i == 0) {
+          edid_len = HalBootInfo->monitor_edid_size;
+          memcpy(edid, HalBootInfo->monitor_edid, edid_len);
+          monitor_name(edid, name);
+          _snwprintf(class, RTL_NUMBER_OF(class) - 1, L"MONITOR\\%ls", name);
+          monitor_friendly(edid, friendly);
+          if (!friendly[0]) {
+            memcpy(friendly, L"Generic PnP Monitor",
+                   sizeof(L"Generic PnP Monitor"));
+          }
+        }
+        else {
+          monitor_edid(i, mw, mh, m->refresh_hz, m->width_mm, m->height_mm,
+                       m->name, edid);
         }
         WCHAR cls[26] = {};
         memcpy(cls, class, sizeof(cls));
-        _snwprintf(instance, RTL_NUMBER_OF(instance) - 1, L"DISPLAY\\%ls\\%ls&UID%u", name, prefix, i);
-        monitor(number, instance, friendly, L"PnPMonitor.Install", L"*PNP09FF", cls, sizeof(cls), L"Generic Monitor", i,
-                L"{376ddafa-71e0-5880-a232-a4a16069cc71}", parent, edid, edid_len);
+        _snwprintf(instance, RTL_NUMBER_OF(instance) - 1,
+                   L"DISPLAY\\%ls\\%ls&UID%u", name, prefix, i);
+        monitor(number, instance, friendly, L"PnPMonitor.Install", L"*PNP09FF",
+                cls, sizeof(cls), L"Generic Monitor", i, container, parent,
+                edid, edid_len, mw, mh);
     }
     if (list)
         MmFreeContiguousPages(list, 4096);
@@ -1002,17 +1930,19 @@ static void monitor_friendly(const UCHAR *edid, WCHAR out[32])
 /* the two drivers windows always runs on the root bus, whatever drives the display: its fallback and warp's kernel half. */
 static void root_display_drivers(void)
 {
+    PCWSTR root_vids[2] = {video_id_str(1), video_id_str(2)};
     static const struct {
-        PCWSTR instance, hardware, service, desc, mfg, driver, video;
+        PCWSTR instance, hardware, service, desc, mfg, driver;
         ULONG hardware_size;
     } roots[] = {
         {L"ROOT\\BasicDisplay\\0000", L"ROOT\\BasicDisplay\0", L"BasicDisplay",
          L"@basicdisplay.inf,%msbddfallbackname%;Microsoft Basic Display Driver",
          L"@basicdisplay.inf,%std%;(Standard display types)", L"{4d36e97d-e325-11ce-bfc1-08002be10318}\\0021",
-         BASIC_DISPLAY_VIDEO_ID, sizeof(L"ROOT\\BasicDisplay\0")},
+         sizeof(L"ROOT\\BasicDisplay\0")},
         {L"ROOT\\BasicRender\\0000", L"ROOT\\BasicRender\0", L"BasicRender",
          L"@basicrender.inf,%basicrender%;Microsoft Basic Render Driver", L"@basicrender.inf,%ms%;Microsoft",
-         L"{4d36e97d-e325-11ce-bfc1-08002be10318}\\0022", BASIC_RENDER_VIDEO_ID, sizeof(L"ROOT\\BasicRender\0")},
+         L"{4d36e97d-e325-11ce-bfc1-08002be10318}\\0022",
+         sizeof(L"ROOT\\BasicRender\0")},
     };
     for (ULONG i = 0; i < RTL_NUMBER_OF(roots); i++) {
         MIME_DEVICE_PROPERTIES p = {roots[i].desc, roots[i].hardware, nullptr, L"System",
@@ -1027,7 +1957,7 @@ static void root_display_drivers(void)
         set_dword(path, L"Capabilities", 0);
         set_sz(path, L"Driver", REG_SZ, roots[i].driver);
         wcscat(path, L"\\Device Parameters");
-        set_sz(path, L"VideoID", REG_SZ, roots[i].video);
+        set_sz(path, L"VideoID", REG_SZ, root_vids[i]);
     }
     driver_service(L"BasicDisplay",
                    L"\\SystemRoot\\System32\\DriverStore\\FileRepository\\basicdisplay.inf_amd64_9f34636ebdd89def\\BasicDisplay.sys",
@@ -1035,7 +1965,9 @@ static void root_display_drivers(void)
     set_multi(SERVICES L"BasicDisplay", L"Owners", L"display.inf\0basicdisplay.inf\0");
     set_dword(SERVICES L"BasicDisplay\\Parameters", L"SingleDeviceInstall", 1);
     driver_service(L"BasicRender",
-                   L"\\SystemRoot\\System32\\DriverStore\\FileRepository\\basicrender.inf_amd64_ff9364d9eff240c3\\BasicRender.sys",
+                   L"\\SystemRoot\\System32\\DriverStore\\FileRepository"
+                   L"\\basicrender.inf_amd64_cf45ae7c2c82746d"
+                   L"\\BasicRender.sys",
                    1, L"Video", 2, L"ROOT\\BasicRender\\0000", nullptr);
     set_multi(SERVICES L"BasicRender", L"Owners", L"basicrender.inf\0");
     set_dword(SERVICES L"BasicRender\\Parameters", L"SingleDeviceInstall", 1);
@@ -1069,31 +2001,50 @@ static void root_display_drivers(void)
     set_sz(monitors, L"Default Service", REG_SZ, L"monitor");
 }
 
-/* windows' basic display adapter on the machine's vga device, its monitor, and the adapters of the directx database. */
 static void basic_display(void)
 {
-    static const PCWSTR keys[] = {DISPLAY_CLASS_KEY L"\\0000", CONTROL L"\\Video\\" VIDEO_ID L"\\0000"};
-    for (ULONG i = 0; i < RTL_NUMBER_OF(keys); i++) {
-        driver_key(keys[i], L"Microsoft Basic Display Adapter", L"Microsoft", L"6-21-2006", 0x01C694C5A38C8000,
-                   L"10.0.26100.1", L"display.inf", L"MSBDA", L"PCI\\CC_0300", 0xFB);
-        set_multi(keys[i], L"IncludedInfs", L"basicdisplay.inf\0");
-        set_sz(keys[i], L"HardwareInformation.ChipType", REG_SZ, L"");
-        set_sz(keys[i], L"HardwareInformation.DacType", REG_SZ, L"");
-        set_sz(keys[i], L"HardwareInformation.AdapterString", REG_SZ, L"Microsoft Basic Display Adapter");
-        set_sz(keys[i], L"HardwareInformation.BiosString", REG_SZ, L"");
-        set_dword(keys[i], L"HardwareInformation.MemorySize", 0);
-    }
-    video_key(VIDEO_ID, L"BasicDisplay", L"@display.inf,%msbdaname%;Microsoft Basic Display Adapter", 0xFB, DISPLAY_DRIVER);
-    static const PCWSTR service_video = SERVICES L"BasicDisplay\\Video";
-    set_sz(service_video, L"Service", REG_SZ, L"BasicDisplay");
-    set_sz(service_video, L"DeviceDesc", REG_SZ, L"@display.inf,%msbdaname%;Microsoft Basic Display Adapter");
-    set_dword(service_video, L"FeatureScore", 0xFB);
-    set_sz(service_video, L"VideoID", REG_SZ, VIDEO_ID);
-    set_dword(CONTROL L"\\GraphicsDrivers\\BasicDisplay", L"BasicDisplayUserNotified", 1);
-    video_device_map();
-    /* the luids dxgi gives these adapters, see its main.c. */
-    directx_adapter(VIDEO_ID, 0x10A, 0xD3D9);
-    directx_adapter(BASIC_RENDER_VIDEO_ID, 0x105, 0xD3D8);
+  PCWSTR vid = video_id_str(0);
+  PCWSTR render_vid = video_id_str(2);
+  WCHAR video_sub[180] = {};
+  _snwprintf(
+    video_sub, RTL_NUMBER_OF(video_sub) - 1, CONTROL L"\\Video\\%ls\\0000",
+    vid);
+  PCWSTR keys[] = {DISPLAY_CLASS_KEY L"\\0000", video_sub};
+  for (ULONG i = 0; i < RTL_NUMBER_OF(keys); i++) {
+    driver_key(
+      keys[i], L"Microsoft Basic Display Adapter", L"Microsoft", L"6-21-2006",
+      0x01C694C5A38C8000, L"10.0.26100.1", L"display.inf", L"MSBDA",
+      L"PCI\\CC_0300", 0xFB);
+    set_multi(keys[i], L"IncludedInfs", L"basicdisplay.inf\0");
+    set_sz(keys[i], L"HardwareInformation.ChipType", REG_SZ, L"");
+    set_sz(keys[i], L"HardwareInformation.DacType", REG_SZ, L"");
+    set_sz(
+      keys[i], L"HardwareInformation.AdapterString", REG_SZ,
+      L"Microsoft Basic Display Adapter");
+    set_sz(keys[i], L"HardwareInformation.BiosString", REG_SZ, L"");
+    set_dword(keys[i], L"HardwareInformation.MemorySize", 0);
+  }
+  video_key(
+    vid, L"BasicDisplay",
+    L"@display.inf,%msbdaname%;Microsoft Basic Display Adapter", 0xFB,
+    DISPLAY_DRIVER);
+  static const PCWSTR service_video = SERVICES L"BasicDisplay\\Video";
+  set_sz(service_video, L"Service", REG_SZ, L"BasicDisplay");
+  set_sz(
+    service_video, L"DeviceDesc", REG_SZ,
+    L"@display.inf,%msbdaname%;Microsoft Basic Display Adapter");
+  set_dword(service_video, L"FeatureScore", 0xFB);
+  set_sz(service_video, L"VideoID", REG_SZ, vid);
+  set_dword(
+    CONTROL L"\\GraphicsDrivers\\BasicDisplay", L"BasicDisplayUserNotified", 1);
+  video_device_map();
+  ULONG luid_base = boot_luid_base();
+  directx_adapter(
+    vid, L"Microsoft Basic Display Adapter", 0x1414, 0x8C, WARP_DRIVER_VERSION,
+    0x10A, luid_base + MIME_BOOT_GPUS + 1, 0);
+  directx_adapter(
+    render_vid, L"Microsoft Basic Render Driver", 0x1414, 0x8C,
+    WARP_DRIVER_VERSION, 0x105, luid_base + MIME_BOOT_GPUS, 0);
 }
 
 /*
@@ -1101,76 +2052,184 @@ static void basic_display(void)
  * the identifiers a device reader of the class finds. on x64 that is the host gpu dxgi lists first, and windows'
  * basic display adapter on a host without one.
  */
+#if !defined(__aarch64__)
+static void format_driver_date(ULONG64 filetime, WCHAR out[24],
+                               ULONG64 *date_data)
+{
+  ULONG64 day_num = filetime / 864000000000ull;
+  *date_data = day_num * 864000000000ull;
+  LONG64 days = (LONG64)day_num - 134774 + 719468;
+  LONG64 era = (days >= 0 ? days : days - 146096) / 146097;
+  LONG64 doe = days - era * 146097;
+  LONG64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  LONG64 y = yoe + era * 400;
+  LONG64 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  LONG64 mp = (5 * doy + 2) / 153;
+  LONG64 d = doy - (153 * mp + 2) / 5 + 1;
+  LONG64 m = mp + (mp < 10 ? 3 : -9);
+  y += (m <= 2);
+  _snwprintf(out, 23, L"%u-%u-%u", (ULONG)m, (ULONG)d, (ULONG)y);
+}
+#endif
+
 static void display_adapter(void)
 {
+  root_display_drivers();
+  if (display_basic()) {
+    basic_display();
+    return;
+  }
 #if !defined(__aarch64__)
-    root_display_drivers();
-    if (display_basic()) {
-        basic_display();
-        return;
-    }
-#endif
-    static const WCHAR class_key[] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Class"
-                                    L"\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
-    static const WCHAR driver_video_key[] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Video"
-                                    L"\\{b3f36b7e-6a4d-5a41-9e2c-4d8fa1c7e903}\\0000";
-    static const PCWSTR keys[] = {class_key, driver_video_key};
-#if !defined(__aarch64__)
-    const MimeBootGpu *gpu = &HalBootInfo->gpus[0];
-    WCHAR name[128], version[48] = {}, hardware[96];
+  PCWSTR vid = video_id_str(0);
+  PCWSTR render_vid = video_id_str(2);
+  WCHAR video_sub[180] = {};
+  _snwprintf(
+    video_sub, RTL_NUMBER_OF(video_sub) - 1, CONTROL L"\\Video\\%ls\\0000",
+    vid);
+  ULONG luid_base = boot_luid_base();
+  ULONG64 drv_ft = HalBootInfo->install_filetime
+    ? HalBootInfo->install_filetime
+    : KeBootFiletime;
+  WCHAR drv_date[24] = {};
+  ULONG64 drv_date_data = 0;
+  format_driver_date(drv_ft, drv_date, &drv_date_data);
+  ULONG gpu_n = HalBootInfo->gpu_count < MIME_BOOT_GPUS
+    ? HalBootInfo->gpu_count
+    : MIME_BOOT_GPUS;
+  for (ULONG g = 0; g < gpu_n; g++) {
+    const MimeBootGpu *gpu = &HalBootInfo->gpus[g];
+    WCHAR name[128], version[48] = {}, hardware[96], ckey[180] = {};
+    WCHAR inf[24] = {};
     USHORT parts[4];
     MimeGpuName(gpu->name, name, RTL_NUMBER_OF(name));
     MimeGpuDriverVersion(gpu->vendor, gpu->driver_version, parts);
-    _snwprintf(version, RTL_NUMBER_OF(version) - 1, L"%u.%u.%u.%u", parts[0], parts[1], parts[2], parts[3]);
+    _snwprintf(
+      version, RTL_NUMBER_OF(version) - 1, L"%u.%u.%u.%u", parts[0], parts[1],
+      parts[2], parts[3]);
+    GPU_DRIVER driver = gpu_driver(gpu->vendor);
+    if (driver.inf)
+      wcscpy(inf, driver.inf);
+    else
+      _snwprintf(inf, RTL_NUMBER_OF(inf) - 1, L"oem%u.inf", 4u + g);
     gpu_hardware_id(gpu, hardware, RTL_NUMBER_OF(hardware));
-    /* what every adapter of the reference machine has beside its driver key: the Video key of its id and its place in the map. */
-    video_key(VIDEO_ID, gpu_service(gpu->vendor), name, 0, DISPLAY_DRIVER);
-    video_device_map();
-#endif
-    for (ULONG i = 0; i < RTL_NUMBER_OF(keys); i++) {
-        if (!CmpOpenPath(keys[i], TRUE))
-            continue;
-#if defined(__aarch64__)
-        set_sz(keys[i], L"DriverDesc", REG_SZ, L"Qualcomm(R) Adreno(TM) X1-85 GPU");
-        set_sz(keys[i], L"ProviderName", REG_SZ, L"Qualcomm");
-        set_sz(keys[i], L"DriverVersion", REG_SZ, L"31.0.63.7");
-        set_sz(keys[i], L"DriverDate", REG_SZ, L"6-12-2025");
-        set_sz(keys[i], L"MatchingDeviceId", REG_SZ, L"ACPI\\VEN_QCOM&DEV_0C36&SUBSYS_10280C69&REV_0086");
-        set_sz(keys[i], L"InfPath", REG_SZ, L"oem12.inf");
-        set_sz(keys[i], L"InfSection", REG_SZ, L"qcdx8380_DevDesc");
-#else
-        set_sz(keys[i], L"DriverDesc", REG_SZ, name);
-        set_sz(keys[i], L"ProviderName", REG_SZ, MimeGpuProvider(gpu->vendor));
-        set_sz(keys[i], L"DriverVersion", REG_SZ, version);
-        set_sz(keys[i], L"DriverDate", REG_SZ, L"6-12-2025");
-        set_sz(keys[i], L"MatchingDeviceId", REG_SZ, hardware);
-        set_sz(keys[i], L"InfPath", REG_SZ, L"oem4.inf");
-        set_sz(keys[i], L"InfSection", REG_SZ, gpu_inf_section(gpu->vendor));
-        set_qword(keys[i], L"HardwareInformation.qwMemorySize", gpu->memory);
-        set(keys[i], L"HardwareInformation.AdapterString", REG_BINARY, name, (ULONG)(wcslen(name) + 1) * sizeof(WCHAR));
-#endif
-        /* the manifests of the vulkan driver, where the khronos loader a program ships looks for them. */
-        static const WCHAR icd[] = L"C:\\Windows\\System32\\vulkan-icd.json\0";
-        static const WCHAR icd_wow[] = L"C:\\Windows\\SysWOW64\\vulkan-icd.json\0";
-        set(keys[i], L"VulkanDriverName", REG_MULTI_SZ, icd, sizeof(icd));
-        set(keys[i], L"VulkanDriverNameWoW", REG_MULTI_SZ, icd_wow, sizeof(icd_wow));
+    _snwprintf(ckey, RTL_NUMBER_OF(ckey) - 1, L"%ls\\%04u",
+               DISPLAY_CLASS_KEY, g);
+    if (g == 0) {
+      ULONG64 ver64 = ((ULONG64)parts[0] << 48) | ((ULONG64)parts[1] << 32) |
+        ((ULONG64)parts[2] << 16) | (ULONG64)parts[3];
+      video_key(vid, driver.service, name, 0, DISPLAY_DRIVER);
+      video_device_map();
+      directx_adapter(
+        vid, name, gpu->vendor, gpu->device, ver64, 0x1, luid_base,
+        gpu->memory);
+      directx_adapter(
+        render_vid, L"Microsoft Basic Render Driver", 0x1414, 0x8C,
+        WARP_DRIVER_VERSION, 0x105, luid_base + MIME_BOOT_GPUS, 0);
     }
+    WCHAR icd[64] = {}, icd_wow[64] = {};
+    _snwprintf(icd, RTL_NUMBER_OF(icd) - 2,
+               L"C:\\Windows\\System32\\%ls64.json", driver.icd);
+    _snwprintf(icd_wow, RTL_NUMBER_OF(icd_wow) - 2,
+               L"C:\\Windows\\SysWOW64\\%ls32.json", driver.icd);
+    PCWSTR targets[2] = {ckey, g == 0 ? video_sub : nullptr};
+    for (ULONG i = 0; i < 2; i++) {
+      if (!targets[i] || !CmpOpenPath(targets[i], TRUE)) {
+        continue;
+      }
+      set_sz(targets[i], L"DriverDesc", REG_SZ, name);
+      set_sz(targets[i], L"ProviderName", REG_SZ,
+             MimeGpuProvider(gpu->vendor));
+      set_sz(targets[i], L"DriverVersion", REG_SZ, version);
+      set_sz(targets[i], L"DriverDate", REG_SZ, drv_date);
+      set(targets[i], L"DriverDateData", REG_BINARY, &drv_date_data,
+          sizeof(drv_date_data));
+      set_sz(targets[i], L"MatchingDeviceId", REG_SZ, hardware);
+      set_sz(targets[i], L"InfPath", REG_SZ, inf);
+      set_sz(targets[i], L"InfSection", REG_SZ, driver.section);
+      set_qword(targets[i], L"HardwareInformation.qwMemorySize", gpu->memory);
+      set(targets[i], L"HardwareInformation.AdapterString", REG_BINARY, name,
+          (ULONG)(wcslen(name) + 1) * sizeof(WCHAR));
+      set(targets[i], L"VulkanDriverName", REG_MULTI_SZ, icd,
+          (ULONG)(wcslen(icd) + 2) * sizeof(WCHAR));
+      set(targets[i], L"VulkanDriverNameWoW", REG_MULTI_SZ, icd_wow,
+          (ULONG)(wcslen(icd_wow) + 2) * sizeof(WCHAR));
+    }
+  }
+#endif
 }
 
-/* windows setup draws this guid at install time. */
+static void format_guid_lower(const UCHAR g[16], WCHAR out[40])
+{
+  static const WCHAR hex[] = L"0123456789abcdef";
+  ULONG pos = 0;
+  for (ULONG i = 0; i < 16 && pos + 2 < 40; i++) {
+    if (i == 4 || i == 6 || i == 8 || i == 10)
+      out[pos++] = L'-';
+    out[pos++] = hex[g[i] >> 4];
+    out[pos++] = hex[g[i] & 0xF];
+  }
+  out[pos] = 0;
+}
+
+static void format_guid_braced_upper(const UCHAR g[16], WCHAR out[44])
+{
+  static const WCHAR hex[] = L"0123456789ABCDEF";
+  ULONG pos = 0;
+  out[pos++] = L'{';
+  for (ULONG i = 0; i < 16 && pos + 3 < 44; i++) {
+    if (i == 4 || i == 6 || i == 8 || i == 10)
+      out[pos++] = L'-';
+    out[pos++] = hex[g[i] >> 4];
+    out[pos++] = hex[g[i] & 0xF];
+  }
+  out[pos++] = L'}';
+  out[pos] = 0;
+}
+
 static void machine_guid(void)
 {
-    static const WCHAR hex[] = L"0123456789abcdef";
-    WCHAR text[40] = {};
-    ULONG pos = 0;
-    for (ULONG i = 0; i < 16 && pos + 2 < RTL_NUMBER_OF(text); i++) {
-        if (i == 4 || i == 6 || i == 8 || i == 10)
-            text[pos++] = L'-';
-        text[pos++] = hex[HalBootInfo->system_uuid[i] >> 4];
-        text[pos++] = hex[HalBootInfo->system_uuid[i] & 0xF];
+  static const WCHAR crypto_key[] =
+      L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Cryptography";
+  static const WCHAR wow_key[] =
+      L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Cryptography";
+  WCHAR smbios_text[40] = {};
+  format_guid_lower(HalBootInfo->system_uuid, smbios_text);
+  WCHAR text[40] = {};
+  BOOLEAN keep = FALSE;
+  CM_NODE *node = CmpOpenPath(crypto_key, FALSE);
+  if (node && NT_SUCCESS(CmpLoadValues(node))) {
+    CM_VALUE *v = CmpFindValue(node, L"MachineGuid", 11);
+    if (v && v->Type == REG_SZ && v->DataLength >= 36 * sizeof(WCHAR) &&
+        v->DataLength <= sizeof(text)) {
+      memcpy(text, v->Data, v->DataLength);
+      text[RTL_NUMBER_OF(text) - 1] = 0;
+      if (wcslen(text) == 36 && _wcsicmp(text, smbios_text) != 0)
+        keep = TRUE;
     }
-    set_sz(L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Cryptography", L"MachineGuid", REG_SZ, text);
-    set_sz(L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Cryptography", L"MachineGuid", REG_SZ, text);
+  }
+  if (!keep) {
+    UCHAR guid[16];
+    MimeHashCtx ctx;
+    UCHAR digest[32];
+    mime_sha256.init(&ctx);
+    mime_sha256.update(&ctx, "MimeMachineGuid", 15);
+    mime_sha256.update(&ctx, HalBootInfo->system_uuid, 16);
+    mime_sha256.update(&ctx, &HalBootInfo->install_filetime,
+                       sizeof(HalBootInfo->install_filetime));
+    mime_sha256.update(&ctx, &HalBootInfo->volume_serial,
+                       sizeof(HalBootInfo->volume_serial));
+    mime_sha256.update(&ctx, HalBootInfo->user_sid,
+                       sizeof(HalBootInfo->user_sid));
+    mime_sha256.final(&ctx, digest);
+    memcpy(guid, digest, 16);
+    guid[6] = (UCHAR)((guid[6] & 0x0Fu) | 0x40u);
+    guid[8] = (UCHAR)((guid[8] & 0x3Fu) | 0x80u);
+    if (memcmp(guid, HalBootInfo->system_uuid, 16) == 0)
+      guid[0] ^= 0x5Au;
+    format_guid_lower(guid, text);
+  }
+  set_sz(crypto_key, L"MachineGuid", REG_SZ, text);
+  set_sz(wow_key, L"MachineGuid", REG_SZ, text);
 }
 
 /* in the proleptic Gregorian calendar. */
@@ -1294,57 +2353,81 @@ static void processor_environment(void)
     set_sz(ENVIRONMENT, L"NUMBER_OF_PROCESSORS", REG_SZ, text);
 }
 
-/* the table headers of the firmware, under HARDWARE\ACPI as acpi.sys keeps them, one key for each table and
- * the four byte words of its header, so a reader of the registry finds the same oem ids as the tables. */
+static void trim_spaces(PWSTR s)
+{
+  SIZE_T n = wcslen(s);
+  while (n && s[n - 1] == L' ')
+    s[--n] = 0;
+}
+
 static void acpi_description(void)
 {
-    static const WCHAR root[] = L"\\REGISTRY\\MACHINE\\HARDWARE\\ACPI";
-    CmpOpenPath(root, TRUE);
-    for (ULONG i = 0; i < KiFirmwareAcpiCount(); i++) {
-        ULONG signature_word, size;
-        const UCHAR *data = KiFirmwareAcpi(i, &signature_word, &size);
-        if (!data || size < 36)
-            continue;
-        char signature[5] = {};
-        memcpy(signature, &signature_word, 4);
-        WCHAR wide_sig[5], oem[7], table_id[9];
-        widen(wide_sig, RTL_NUMBER_OF(wide_sig), signature);
-        widen(oem, RTL_NUMBER_OF(oem), (const char *)data + 10);
-        widen(table_id, RTL_NUMBER_OF(table_id), (const char *)data + 16);
-        /* the instance, then the data key, where the four byte words of the header are named by their offset. */
-        WCHAR instance[180] = {};
-        _snwprintf(instance, RTL_NUMBER_OF(instance) - 1, L"%ls\\%ls\\%ls\\%ls\\00000001", root, wide_sig, oem, table_id);
-        WCHAR path[200] = {};
-        _snwprintf(path, RTL_NUMBER_OF(path) - 1, L"%ls\\00000000", instance);
-        if (!CmpOpenPath(path, TRUE))
-            continue;
-        for (ULONG at = 0; at + 4 <= 36; at += 4) {
-            WCHAR name[9];
-            _snwprintf(name, RTL_NUMBER_OF(name), L"%08x", at);
-            ULONG word;
-            memcpy(&word, data + at, sizeof(word));
-            set_dword(path, name, word);
-        }
+  static const WCHAR root[] = L"\\REGISTRY\\MACHINE\\HARDWARE\\ACPI";
+  CmpOpenPath(root, TRUE);
+  for (ULONG i = 0; i < KiFirmwareAcpiCount(); i++) {
+    ULONG signature_word, size;
+    const UCHAR *data = KiFirmwareAcpi(i, &signature_word, &size);
+    if (!data || size < 36)
+      continue;
+    char signature[5] = {};
+    memcpy(signature, &signature_word, 4);
+    if (!memcmp(signature, "FACP", 4))
+      memcpy(signature, "FADT", 4);
+    WCHAR wide_sig[5], oem[7], table_id[9];
+    widen(wide_sig, RTL_NUMBER_OF(wide_sig), signature);
+    widen(oem, RTL_NUMBER_OF(oem), (const char *)data + 10);
+    widen(table_id, RTL_NUMBER_OF(table_id), (const char *)data + 16);
+    trim_spaces(oem);
+    trim_spaces(table_id);
+    if (!oem[0])
+      wcscpy(oem, L"OEMID");
+    if (!table_id[0])
+      wcscpy(table_id, L"TABLEID");
+    ULONG oem_rev = 0;
+    memcpy(&oem_rev, data + 24, sizeof(oem_rev));
+    WCHAR path[200] = {};
+    _snwprintf(path, RTL_NUMBER_OF(path) - 1, L"%ls\\%ls\\%ls\\%ls\\%08x",
+               root, wide_sig, oem, table_id, oem_rev);
+    CM_NODE *node = CmpOpenPath(path, TRUE);
+    if (!node)
+      continue;
+    CmpLoadValues(node);
+    WCHAR val_name[12] = L"00000000";
+    for (ULONG n = 0; n < 256; n++) {
+      _snwprintf(val_name, RTL_NUMBER_OF(val_name) - 1, L"%08x", n);
+      if (!CmpFindValue(node, val_name, 8))
+        break;
     }
+    set(path, val_name, REG_BINARY, data, size);
+  }
 }
 
 #define SYSTEM_CLASS L"{4d36e97d-e325-11ce-bfc1-08002be10318}"
 #define DISPLAY_CLASS L"{4d36e968-e325-11ce-bfc1-08002be10318}"
-#define DISK_CLASS L"{4d36e967-e325-11ce-bfc1-08002be10318}"
-#define MEDIA_CLASS L"{4d36e96c-e325-11ce-bfc1-08002be10318}"
-#define NET_CLASS L"{4d36e972-e325-11ce-bfc1-08002be10318}"
 #define BATTERY_CLASS L"{72631e54-78a4-11d0-bcf7-00aa00b7b32a}"
 #define KEYBOARD_CLASS L"{4d36e96b-e325-11ce-bfc1-08002be10318}"
 #define MOUSE_CLASS L"{4d36e96f-e325-11ce-bfc1-08002be10318}"
+#define USB_CLASS L"{36fc9e60-c465-11cf-8056-444553540000}"
 
-/* the instances raw input names its keyboard and mouse by, see win32k's rawinput.c. */
-#define KEYBOARD_INSTANCE L"ACPI\\PNP0303\\4&38a0320a&0"
-#define MOUSE_INSTANCE L"ACPI\\PNP0F13\\4&38a0320a&0"
+static WCHAR g_hid_kbd_instance[80];
+static WCHAR g_hid_mou_instance[80];
+
+static ULONG hid_instance_hash(USHORT vid, USHORT pid, BOOLEAN is_mouse)
+{
+  ULONG64 h = 0xCBF29CE484222325ull ^ HalBootInfo->install_filetime;
+  for (ULONG i = 0; i < 16; i++) {
+    h = (h ^ HalBootInfo->system_uuid[i]) * 0x100000001B3ull;
+  }
+  h = (h ^ vid) * 0x100000001B3ull;
+  h = (h ^ pid) * 0x100000001B3ull;
+  h = (h ^ (is_mouse ? 1u : 0u)) * 0x100000001B3ull;
+  ULONG id = (ULONG)(h ^ (h >> 32));
+  return id ? id : 0x10000001u;
+}
 static const GUID GUID_DEVINTERFACE_KEYBOARD = {0x884b96c3, 0x56ef, 0x11d1, {0xbc, 0x8c, 0x00, 0xa0, 0xc9, 0x14, 0x05, 0xdd}};
 static const GUID GUID_DEVINTERFACE_MOUSE = {0x378de44c, 0x56ef, 0x11d1, {0xbc, 0x8c, 0x00, 0xa0, 0xc9, 0x14, 0x05, 0xdd}};
 /* the class a firmware tpm of a modern machine enrolls under, and the interface its driver publishes. */
 #define SECURITY_DEVICES_CLASS L"{d94ee5d8-d189-4994-83d2-f68d7d41b0e6}"
-#define TPM_INSTANCE L"ACPI\\MSFT0101\\1"
 static const GUID GUID_DEVINTERFACE_TPM = {0xd45b4e28, 0xb3f5, 0x4a1f, {0x8b, 0xc1, 0xe0, 0xc1, 0x4d, 0xb9, 0xe1, 0x2d}};
 
 static void pnp(PCWSTR instance, PCWSTR parent, PCWSTR desc, PCWSTR hardware, PCWSTR klass, PCWSTR guid,
@@ -1356,58 +2439,159 @@ static void pnp(PCWSTR instance, PCWSTR parent, PCWSTR desc, PCWSTR hardware, PC
 }
 
 #if !defined(__aarch64__)
-/*
- * a function of the host's pci, under the bridge it is behind. a host gpu has the driver package of its vendor and
- * the first one the display key's, the basic display adapter drives the vga controller of a host without one, and
- * every other function has what the inbox inf of its class installs, or nothing.
- */
-static void pci_device(const IOP_PCI_DEVICE *list, const IOP_PCI_DEVICE *d, PCWSTR root)
+static struct {
+  WCHAR Guid[48];
+  ULONG Next;
+} g_class_slots[16];
+static ULONG g_class_slot_count;
+
+static void bind_class_driver(PCWSTR enum_path, PCWSTR guid, PCWSTR desc,
+                              PCWSTR provider)
 {
-    WCHAR location[64] = {}, name[128];
-    _snwprintf(location, RTL_NUMBER_OF(location) - 1, L"PCI bus %u, device %u, function %u", d->Bus, d->Devfn >> 3,
-               d->Devfn & 7);
-    MIME_DEVICE_PROPERTIES p = {d->Desc, d->HardwareIds, d->CompatibleIds, d->ClassName, d->ClassGuid,
-                                d->Manufacturer, d->Service, location, L"{00000000-0000-0000-ffff-ffffffffffff}",
-                                nullptr};
-    const MimeBootGpu *gpu = pci_gpu(d);
-    BOOLEAN basic = d == pci_basic_display();
-    if (gpu) {
-        MimeGpuName(gpu->name, name, RTL_NUMBER_OF(name));
-        p.DeviceDesc = p.FriendlyName = name;
-        p.Manufacturer = MimeGpuProvider(gpu->vendor);
-        p.Service = gpu_service(gpu->vendor);
-    } else if (basic) {
-        p.DeviceDesc = L"Microsoft Basic Display Adapter";
-        p.Manufacturer = L"(Standard display types)";
-        p.Service = L"BasicDisplay";
+  if (!guid || !guid[0] || wcslen(guid) >= 48)
+    return;
+  ULONG idx = 0;
+  BOOLEAN found = FALSE;
+  for (ULONG i = 0; i < g_class_slot_count; i++) {
+    if (!_wcsicmp(g_class_slots[i].Guid, guid)) {
+      idx = g_class_slots[i].Next++;
+      found = TRUE;
+      break;
     }
-    if (gpu || basic) {
-        p.Class = L"Display";
-        p.ClassGuid = DISPLAY_CLASS;
+  }
+  if (!found) {
+    if (g_class_slot_count >= RTL_NUMBER_OF(g_class_slots))
+      return;
+    wcscpy(g_class_slots[g_class_slot_count].Guid, guid);
+    g_class_slots[g_class_slot_count].Next = 1;
+    g_class_slot_count++;
+  }
+  WCHAR drv[64] = {};
+  _snwprintf(drv, RTL_NUMBER_OF(drv) - 1, L"%ls\\%04u", guid, idx);
+  set_sz(enum_path, L"Driver", REG_SZ, drv);
+  WCHAR cls[160] = {};
+  _snwprintf(cls, RTL_NUMBER_OF(cls) - 1, CONTROL L"\\Class\\%ls", drv);
+  open_key(cls);
+  if (desc && desc[0])
+    set_sz(cls, L"DriverDesc", REG_SZ, desc);
+  if (provider && provider[0])
+    set_sz(cls, L"ProviderName", REG_SZ, provider);
+}
+
+static void pci_device(const IOP_PCI_DEVICE *list, const IOP_PCI_DEVICE *d,
+                       PCWSTR root)
+{
+  WCHAR location[64] = {}, name[128];
+  _snwprintf(location, RTL_NUMBER_OF(location) - 1,
+             L"PCI bus %u, device %u, function %u", d->Bus, d->Devfn >> 3,
+             d->Devfn & 7);
+  MIME_DEVICE_PROPERTIES p = {
+    d->Desc,
+    d->HardwareIds,
+    d->CompatibleIds,
+    d->ClassName,
+    d->ClassGuid,
+    d->Manufacturer,
+    d->Service,
+    location,
+    L"{00000000-0000-0000-ffff-ffffffffffff}",
+    nullptr,
+  };
+  const MimeBootGpu *gpu = pci_gpu(d);
+  BOOLEAN basic = d == pci_basic_display();
+  if (gpu) {
+    MimeGpuName(gpu->name, name, RTL_NUMBER_OF(name));
+    p.DeviceDesc = p.FriendlyName = name;
+    p.Manufacturer = MimeGpuProvider(gpu->vendor);
+    p.Service = gpu_driver(gpu->vendor).service;
+  }
+  else if (basic) {
+    p.DeviceDesc = L"Microsoft Basic Display Adapter";
+    p.Manufacturer = L"(Standard display types)";
+    p.Service = L"BasicDisplay";
+  }
+  if (gpu || basic) {
+    p.Class = L"Display";
+    p.ClassGuid = DISPLAY_CLASS;
+  }
+  MimePnpAddDevice(d->Instance,
+                   d->Parent >= 0 ? list[d->Parent].Instance : root, &p);
+  WCHAR path[240] = ENUM;
+  wcscat(path, d->Instance);
+  set_dword(path, L"Address", (ULONG)(d->Devfn >> 3) << 16 | (d->Devfn & 7));
+  set_dword(path, L"Capabilities", 0);
+  set_dword(path, L"ConfigFlags", p.ClassGuid ? 0 : 0x40);
+  WCHAR intr[280] = {};
+  _snwprintf(intr, RTL_NUMBER_OF(intr) - 1,
+             L"%ls\\Device Parameters\\Interrupt Management", path);
+  open_key(intr);
+  if (gpu || basic) {
+    ULONG idx = gpu ? (ULONG)(gpu - HalBootInfo->gpus) : 0;
+    WCHAR drv[64] = {};
+    _snwprintf(drv, RTL_NUMBER_OF(drv) - 1, L"%ls\\%04u", DISPLAY_CLASS, idx);
+    set_sz(path, L"Driver", REG_SZ, drv);
+    if (gpu == HalBootInfo->gpus || basic) {
+      wcscat(path, L"\\Device Parameters");
+      set_sz(path, L"VideoID", REG_SZ, video_id_str(0));
+      host_monitors(d->Instance, d->Level);
     }
-    MimePnpAddDevice(d->Instance, d->Parent >= 0 ? list[d->Parent].Instance : root, &p);
-    WCHAR path[220] = ENUM;
-    wcscat(path, d->Instance);
-    set_dword(path, L"Address", (ULONG)(d->Devfn >> 3) << 16 | (d->Devfn & 7));
-    set_dword(path, L"Capabilities", 0);
-    /* what windows leaves on a device it found no driver for. */
-    set_dword(path, L"ConfigFlags", p.ClassGuid ? 0 : 0x40);
-    if (gpu != HalBootInfo->gpus && !basic)
-        return;
-    set_sz(path, L"Driver", REG_SZ, DISPLAY_DRIVER);
-    wcscat(path, L"\\Device Parameters");
-    set_sz(path, L"VideoID", REG_SZ, VIDEO_ID);
-    host_monitors(d->Instance, d->Level);
+    return;
+  }
+  if (p.ClassGuid && p.ClassGuid[0])
+    bind_class_driver(path, p.ClassGuid, p.DeviceDesc, p.Manufacturer);
+}
+
+static void usb_root_hubs(const IOP_PCI_DEVICE *list, ULONG count)
+{
+  for (ULONG i = 0; i < count; i++) {
+    const IOP_PCI_DEVICE *d = &list[i];
+    if (d->Class != 0x0C || d->Subclass != 0x03 || d->Interface != 0x30)
+      continue;
+    WCHAR prefix[32] = L"4&1a2b3c4d&0";
+    IopParentIdPrefix(d->Instance, d->Level, prefix, RTL_NUMBER_OF(prefix));
+    WCHAR instance[160] = {};
+    _snwprintf(instance, RTL_NUMBER_OF(instance) - 1,
+               L"USB\\ROOT_HUB30\\%ls&0", prefix);
+    WCHAR hwids[256] = {};
+    ULONG at = 0;
+    at += (ULONG)_snwprintf(hwids + at, RTL_NUMBER_OF(hwids) - at - 2,
+                            L"USB\\ROOT_HUB30&VID%04X&PID%04X&REV%04X",
+                            d->Vendor, d->Device, d->Revision) + 1;
+    at += (ULONG)_snwprintf(hwids + at, RTL_NUMBER_OF(hwids) - at - 2,
+                            L"USB\\ROOT_HUB30&VID%04X&PID%04X",
+                            d->Vendor, d->Device) + 1;
+    at += (ULONG)_snwprintf(hwids + at, RTL_NUMBER_OF(hwids) - at - 2,
+                            L"USB\\ROOT_HUB30") + 1;
+    hwids[at] = 0;
+    MIME_DEVICE_PROPERTIES p = {
+      L"USB Root Hub (USB 3.0)",
+      hwids,
+      nullptr,
+      L"USB",
+      USB_CLASS,
+      L"(Standard USB HUBs)",
+      L"USBHUB3",
+      nullptr,
+      L"{00000000-0000-0000-ffff-ffffffffffff}",
+      nullptr,
+    };
+    MimePnpAddDevice(instance, d->Instance, &p);
+    WCHAR path[240] = ENUM;
+    wcscat(path, instance);
+    set_dword(path, L"Capabilities", 0x80);
+    set_dword(path, L"ConfigFlags", 0);
+    bind_class_driver(path, USB_CLASS, p.DeviceDesc, p.Manufacturer);
+  }
 }
 
 static BOOLEAN gpu_on_bus(const MimeBootGpu *gpu)
 {
-    const IOP_PCI_DEVICE *list;
-    ULONG count = IopPciDevices(&list);
-    for (ULONG i = 0; i < count; i++)
-        if (pci_gpu(&list[i]) == gpu)
-            return TRUE;
-    return FALSE;
+  const IOP_PCI_DEVICE *list;
+  ULONG count = IopPciDevices(&list);
+  for (ULONG i = 0; i < count; i++)
+    if (pci_gpu(&list[i]) == gpu)
+      return TRUE;
+  return FALSE;
 }
 #endif
 
@@ -1415,29 +2599,33 @@ static BOOLEAN gpu_on_bus(const MimeBootGpu *gpu)
 static void host_gpus(PCWSTR root)
 {
 #if !defined(__aarch64__)
-    if (display_basic())
-        return;
-    for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
-        const MimeBootGpu *gpu = &HalBootInfo->gpus[i];
-        if (gpu_on_bus(gpu))
-            continue;
-        WCHAR instance[160], hardware[100] = {}, name[128], location[64] = {};
-        gpu_instance(gpu, instance, RTL_NUMBER_OF(instance));
-        gpu_hardware_id(gpu, hardware, RTL_NUMBER_OF(hardware) - 1);
-        MimeGpuName(gpu->name, name, RTL_NUMBER_OF(name));
-        _snwprintf(location, RTL_NUMBER_OF(location) - 1, L"PCI bus %u, device %u, function %u", gpu->bus,
-                   gpu->slot >> 3, gpu->slot & 7);
-        pnp(instance, root, name, hardware, L"Display", DISPLAY_CLASS, MimeGpuProvider(gpu->vendor),
-            gpu_service(gpu->vendor), location);
-        if (i == 0) {
-            host_monitors(instance, 4);
-            WCHAR path[220] = ENUM;
-            wcscat(path, instance);
-            set_sz(path, L"Driver", REG_SZ, L"{4d36e968-e325-11ce-bfc1-08002be10318}\\0000");
-            wcscat(path, L"\\Device Parameters");
-            set_sz(path, L"VideoID", REG_SZ, VIDEO_ID);
-        }
+  if (display_basic())
+    return;
+  for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
+    const MimeBootGpu *gpu = &HalBootInfo->gpus[i];
+    if (gpu_on_bus(gpu))
+      continue;
+    WCHAR instance[160], hardware[100] = {}, name[128], location[64] = {};
+    gpu_instance(gpu, instance, RTL_NUMBER_OF(instance));
+    gpu_hardware_id(gpu, hardware, RTL_NUMBER_OF(hardware) - 1);
+    MimeGpuName(gpu->name, name, RTL_NUMBER_OF(name));
+    _snwprintf(location, RTL_NUMBER_OF(location) - 1,
+               L"PCI bus %u, device %u, function %u", gpu->bus,
+               gpu->slot >> 3, gpu->slot & 7);
+    pnp(instance, root, name, hardware, L"Display", DISPLAY_CLASS,
+        MimeGpuProvider(gpu->vendor), gpu_driver(gpu->vendor).service,
+        location);
+    WCHAR path[220] = ENUM;
+    wcscat(path, instance);
+    WCHAR drv[64] = {};
+    _snwprintf(drv, RTL_NUMBER_OF(drv) - 1, L"%ls\\%04u", DISPLAY_CLASS, i);
+    set_sz(path, L"Driver", REG_SZ, drv);
+    if (i == 0) {
+      host_monitors(instance, 4);
+      wcscat(path, L"\\Device Parameters");
+      set_sz(path, L"VideoID", REG_SZ, video_id_str(0));
     }
+  }
 #endif
 }
 
@@ -1462,7 +2650,9 @@ static void basic_display_devices(PCWSTR root)
     set_dword(path, L"Capabilities", 0);
     set_dword(path, L"ConfigFlags", 0);
     set_sz(path, L"Driver", REG_SZ, DISPLAY_DRIVER);
-    set_sz(ENUM BASIC_DISPLAY_INSTANCE L"\\Device Parameters", L"VideoID", REG_SZ, VIDEO_ID);
+    set_sz(
+      ENUM BASIC_DISPLAY_INSTANCE L"\\Device Parameters", L"VideoID", REG_SZ,
+      video_id_str(0));
     host_monitors(BASIC_DISPLAY_INSTANCE, 4);
 #endif
 }
@@ -1501,43 +2691,258 @@ static void delete_key_tree(PCWSTR path)
     ZwClose(key);
 }
 
+static USHORT tpm_be16(const UCHAR *p)
+{
+  return (USHORT)((ULONG)p[0] << 8 | p[1]);
+}
+
+static ULONG tpm_be32(const UCHAR *p)
+{
+  return (ULONG)p[0] << 24 | (ULONG)p[1] << 16 | (ULONG)p[2] << 8 | p[3];
+}
+
+static void tpm_put32(UCHAR *p, ULONG v)
+{
+  p[0] = (UCHAR)(v >> 24);
+  p[1] = (UCHAR)(v >> 16);
+  p[2] = (UCHAR)(v >> 8);
+  p[3] = (UCHAR)v;
+}
+
+static BOOLEAN tpm_submit(ULONG64 in_page, ULONG64 out_page, const UCHAR *cmd,
+                          ULONG cmd_len, UCHAR *resp, ULONG resp_cap,
+                          ULONG *resp_len)
+{
+  memcpy(HalPhysmap(in_page), cmd, cmd_len);
+  ULONG64 got = 0;
+  ULONG64 hc = HalHypercall(MIME_HC_TPM, MIME_TPM_OP_SUBMIT, in_page, cmd_len,
+                            out_page, resp_cap, 0, &got);
+  if (hc != MIME_HC_STATUS_OK || got < 10 || got > resp_cap)
+    return FALSE;
+  memcpy(resp, HalPhysmap(out_page), (SIZE_T)got);
+  *resp_len = (ULONG)got;
+  return tpm_be32(resp + 6) == 0;
+}
+
+static BOOLEAN tpm_read_rsa_pub(ULONG64 in_page, ULONG64 out_page,
+                                ULONG handle, UCHAR *blob, ULONG blob_cap,
+                                ULONG *blob_len, UCHAR hash[32])
+{
+  UCHAR cmd[14] = {0x80, 0x01, 0, 0, 0, 14, 0, 0, 0x01, 0x73, 0, 0, 0, 0};
+  tpm_put32(cmd + 10, handle);
+  UCHAR resp[1024];
+  ULONG got = 0;
+  if (!tpm_submit(in_page, out_page, cmd, sizeof(cmd), resp, sizeof(resp),
+                  &got))
+    return FALSE;
+  if (got < 12)
+    return FALSE;
+  ULONG pub_size = tpm_be16(resp + 10);
+  if (pub_size < 16 || 12 + pub_size > got)
+    return FALSE;
+  const UCHAR *pub = resp + 12;
+  if (tpm_be16(pub) != 0x0001)
+    return FALSE;
+  ULONG off = 8;
+  ULONG policy_len = tpm_be16(pub + off);
+  off += 2 + policy_len;
+  if (off + 2 > pub_size)
+    return FALSE;
+  USHORT sym = tpm_be16(pub + off);
+  off += (sym == 0x0010) ? 2 : 6;
+  if (off + 2 > pub_size)
+    return FALSE;
+  USHORT scheme = tpm_be16(pub + off);
+  off += (scheme == 0x0010 || scheme == 0x0015) ? 2 : 4;
+  if (off + 8 > pub_size)
+    return FALSE;
+  ULONG key_bits = tpm_be16(pub + off);
+  ULONG exp = tpm_be32(pub + off + 2);
+  off += 6;
+  if (!exp)
+    exp = 65537;
+  ULONG mod_len = tpm_be16(pub + off);
+  off += 2;
+  if (mod_len < 64 || mod_len > 512 || off + mod_len > pub_size)
+    return FALSE;
+  const UCHAR *mod = pub + off;
+  UCHAR exp_be[4];
+  tpm_put32(exp_be, exp);
+  ULONG exp_start = 0;
+  while (exp_start < 3 && exp_be[exp_start] == 0)
+    exp_start++;
+  ULONG exp_len = 4 - exp_start;
+  ULONG total = 24 + exp_len + mod_len;
+  if (total > blob_cap)
+    return FALSE;
+  ULONG hdr[6] = {
+    0x31415352u,
+    key_bits ? key_bits : mod_len * 8,
+    exp_len,
+    mod_len,
+    0,
+    0,
+  };
+  memcpy(blob, hdr, sizeof(hdr));
+  memcpy(blob + 24, exp_be + exp_start, exp_len);
+  memcpy(blob + 24 + exp_len, mod, mod_len);
+  *blob_len = total;
+  mime_hash(&mime_sha256, blob, total, hash);
+  return TRUE;
+}
+
+static void tpm_populate_wmi(void)
+{
+  ULONG64 in_page = MmAllocatePage();
+  ULONG64 out_page = MmAllocatePage();
+  if (!in_page || !out_page) {
+    if (in_page)
+      MmFreePage(in_page);
+    if (out_page)
+      MmFreePage(out_page);
+    return;
+  }
+  UCHAR ek_blob[600], ek_hash[32];
+  ULONG ek_len = 0;
+  BOOLEAN have_ek = tpm_read_rsa_pub(in_page, out_page, 0x81010001u, ek_blob,
+                                     sizeof(ek_blob), &ek_len, ek_hash);
+  if (have_ek) {
+    set(SERVICES L"TPM\\WMI\\Endorsement", L"EKPub", REG_BINARY, ek_blob,
+        ek_len);
+    set_dword(SERVICES L"TPM\\WMI", L"TpmBackedDeviceID", 1);
+  }
+  UCHAR aik_blob[600], aik_hash[32];
+  ULONG aik_len = 0;
+  BOOLEAN have_aik = tpm_read_rsa_pub(in_page, out_page, 0x81000001u, aik_blob,
+                                      sizeof(aik_blob), &aik_len, aik_hash);
+  if (!have_aik) {
+    have_aik = tpm_read_rsa_pub(in_page, out_page, 0x81000002u, aik_blob,
+                                sizeof(aik_blob), &aik_len, aik_hash);
+  }
+  if (have_aik &&
+      (!have_ek || aik_len != ek_len || memcmp(aik_blob, ek_blob, ek_len))) {
+    set(SERVICES L"TPM\\WMI", L"WindowsAIKPub", REG_BINARY, aik_blob, aik_len);
+    set(SERVICES L"TPM\\WMI", L"WindowsAIKHash", REG_BINARY, aik_hash,
+        sizeof(aik_hash));
+    set_dword(SERVICES L"TPM\\WMI", L"TpmBackedDeviceID", 1);
+  }
+  else {
+    CM_NODE *wmi = CmpOpenPath(SERVICES L"TPM\\WMI", FALSE);
+    if (wmi && NT_SUCCESS(CmpLoadValues(wmi))) {
+      CM_VALUE *cur = CmpFindValue(wmi, L"WindowsAIKPub", 13);
+      if (cur && have_ek && cur->DataLength == ek_len &&
+          memcmp(cur->Data, ek_blob, ek_len) == 0) {
+        CmpDeleteValue(wmi, L"WindowsAIKPub", 13);
+        CmpDeleteValue(wmi, L"WindowsAIKHash", 14);
+      }
+    }
+    if (!have_ek) {
+      UCHAR cmd[22] = {
+        0x80, 0x01, 0, 0, 0, 22, 0, 0, 0x01, 0x7A,
+        0, 0, 0, 6, 0, 0, 0x01, 0x05, 0, 0, 0, 8,
+      };
+      UCHAR resp[256];
+      ULONG got = 0;
+      if (tpm_submit(in_page, out_page, cmd, sizeof(cmd), resp, sizeof(resp),
+                     &got) && got >= 19)
+        set_dword(SERVICES L"TPM\\WMI", L"TpmBackedDeviceID", 1);
+    }
+  }
+  MmFreePage(in_page);
+  MmFreePage(out_page);
+}
+
+static void hid_input_register(
+  const MimeBootHid *hid, BOOLEAN is_mouse, PCWSTR parent, WCHAR inst_out[80])
+{
+  USHORT vid = hid->vendor_id ? hid->vendor_id : 0x045Eu;
+  USHORT pid = hid->product_id
+    ? hid->product_id
+    : (is_mouse ? 0x0040u : 0x0750u);
+  ULONG id = hid_instance_hash(vid, pid, is_mouse);
+  _snwprintf(
+    inst_out, 79, L"HID\\VID_%04X&PID_%04X\\7&%08x&0&%04u",
+    vid, pid, id, is_mouse ? 1u : 0u);
+  inst_out[79] = 0;
+
+  WCHAR desc[64] = {};
+  if (hid->name[0]) {
+    widen(desc, RTL_NUMBER_OF(desc), hid->name);
+  }
+  else {
+    wcscpy(
+      desc, is_mouse ? L"HID-compliant mouse" : L"HID Keyboard Device");
+  }
+
+  WCHAR hwids[192] = {};
+  ULONG at = 0;
+  at += (ULONG)_snwprintf(
+    hwids + at, RTL_NUMBER_OF(hwids) - at - 2,
+    L"HID\\VID_%04X&PID_%04X", vid, pid) + 1;
+  at += (ULONG)_snwprintf(
+    hwids + at, RTL_NUMBER_OF(hwids) - at - 2,
+    L"%ls", is_mouse ? L"HID_DEVICE_SYSTEM_MOUSE"
+                     : L"HID_DEVICE_SYSTEM_KEYBOARD") + 1;
+  at += (ULONG)_snwprintf(
+    hwids + at, RTL_NUMBER_OF(hwids) - at - 2,
+    L"%ls", is_mouse ? L"HID_DEVICE_UP:0001_U:0002"
+                     : L"HID_DEVICE_UP:0001_U:0006") + 1;
+  at += (ULONG)_snwprintf(
+    hwids + at, RTL_NUMBER_OF(hwids) - at - 2, L"HID_DEVICE") + 1;
+  hwids[at] = 0;
+
+  PCWSTR klass = is_mouse ? L"Mouse" : L"Keyboard";
+  PCWSTR guid = is_mouse ? MOUSE_CLASS : KEYBOARD_CLASS;
+  PCWSTR mfg = is_mouse ? L"(Standard mouse types)" : L"(Standard keyboards)";
+  PCWSTR svc = is_mouse ? L"mouhid" : L"kbdhid";
+  pnp(inst_out, parent, desc, hwids, klass, guid, mfg, svc, L"");
+
+  WCHAR path[240] = ENUM;
+  wcscat(path, inst_out);
+  set_dword(path, L"Capabilities", 0x80u);
+  set_dword(path, L"ConfigFlags", 0u);
+#if !defined(__aarch64__)
+  bind_class_driver(path, guid, desc, L"Microsoft");
+#endif
+  MimePnpAddInterface(
+    inst_out,
+    is_mouse ? &GUID_DEVINTERFACE_MOUSE : &GUID_DEVINTERFACE_KEYBOARD,
+    is_mouse ? L"\\Device\\PointerClass0" : L"\\Device\\KeyboardClass0");
+}
+
 static void devices(void)
 {
-    static const WCHAR root[] = L"ACPI\\PNP0A08\\0";
-    pnp(root, nullptr, L"PCI Express Root Complex", L"ACPI\\PNP0A08\0ACPI\\PNP0A03\0", L"System", SYSTEM_CLASS,
-        L"Microsoft", L"pci", L"PCI bus 0");
+  static const WCHAR root[] = L"ACPI\\PNP0A08\\0";
+  pnp(root, nullptr, L"PCI Express Root Complex",
+      L"ACPI\\PNP0A08\0ACPI\\PNP0A03\0", L"System", SYSTEM_CLASS, L"Microsoft",
+      L"pci", L"PCI bus 0");
 #if !defined(__aarch64__)
-    const IOP_PCI_DEVICE *list;
-    ULONG count = IopPciDevices(&list);
-    for (ULONG i = 0; i < count; i++)
-        pci_device(list, &list[i], root);
-    basic_display_devices(root);
-    host_gpus(root);
-#else
-    pnp(L"PCI\\VEN_8086&DEV_7E00&SUBSYS_00000000&REV_01\\3&11583659&0&00", root, L"Intel(R) Host Bridge",
-        L"PCI\\VEN_8086&DEV_7E00&SUBSYS_00000000&REV_01\0", L"System", SYSTEM_CLASS, L"Intel", L"", L"PCI bus 0, device 0, function 0");
-    pnp(L"PCI\\VEN_8086&DEV_7E28&SUBSYS_00000000&REV_01\\3&11583659&0&1F", root, L"Intel(R) LPC Controller",
-        L"PCI\\VEN_8086&DEV_7E28&SUBSYS_00000000&REV_01\0", L"System", SYSTEM_CLASS, L"Intel", L"msisadrv",
-        L"PCI bus 0, device 31, function 0");
-    pnp(L"PCI\\VEN_8086&DEV_7E22&SUBSYS_00000000&REV_01\\3&11583659&0&1F4", root, L"Intel(R) SMBus Controller",
-        L"PCI\\VEN_8086&DEV_7E22&SUBSYS_00000000&REV_01\0", L"System", SYSTEM_CLASS, L"Intel", L"", L"PCI bus 0, device 31, function 4");
-    pnp(L"PCI\\VEN_8086&DEV_7E40&SUBSYS_00000000&REV_01\\3&11583659&0&14", root, L"Intel(R) Wi-Fi 7 BE200 320MHz",
-        L"PCI\\VEN_8086&DEV_7E40&SUBSYS_00000000&REV_01\0", L"Net", NET_CLASS, L"Intel Corporation", L"netwtw",
-        L"PCI bus 0, device 20, function 0");
-    pnp(L"PCI\\VEN_8086&DEV_7E28&SUBSYS_00000000&REV_01\\3&11583659&0&1F3", root, L"Intel(R) Smart Sound Technology Audio Controller",
-        L"PCI\\VEN_8086&DEV_7E28&SUBSYS_00000000&REV_01\0", L"Media", MEDIA_CLASS, L"Intel", L"IntcAudioBus",
-        L"PCI bus 0, device 31, function 3");
-    pnp(L"PCI\\VEN_144D&DEV_A80A&SUBSYS_00000000&REV_00\\3&11583659&0&1D", root, L"Samsung NVMe Controller",
-        L"PCI\\VEN_144D&DEV_A80A&SUBSYS_00000000&REV_00\0", L"DiskDrive", DISK_CLASS, L"Samsung",
-        L"stornvme", L"PCI bus 0, device 29, function 0");
+  g_class_slot_count = 0;
+  const IOP_PCI_DEVICE *list;
+  ULONG count = IopPciDevices(&list);
+  for (ULONG i = 0; i < count; i++)
+    pci_device(list, &list[i], root);
+  usb_root_hubs(list, count);
+  basic_display_devices(root);
+  host_gpus(root);
 #endif
-    /* the keyboard and mouse every pc has, whose interfaces lead to the class devices the raw input names open. */
-    pnp(KEYBOARD_INSTANCE, root, L"Standard PS/2 Keyboard", L"ACPI\\PNP0303\0*PNP0303\0", L"Keyboard", KEYBOARD_CLASS,
-        L"(Standard keyboards)", L"i8042prt", L"plugged into keyboard port");
-    MimePnpAddInterface(KEYBOARD_INSTANCE, &GUID_DEVINTERFACE_KEYBOARD, L"\\Device\\KeyboardClass0");
-    pnp(MOUSE_INSTANCE, root, L"PS/2 Compatible Mouse", L"ACPI\\PNP0F13\0*PNP0F13\0", L"Mouse", MOUSE_CLASS,
-        L"(Standard mouse types)", L"i8042prt", L"plugged into PS/2 mouse port");
-    MimePnpAddInterface(MOUSE_INSTANCE, &GUID_DEVINTERFACE_MOUSE, L"\\Device\\PointerClass0");
+  pnp(L"ACPI\\PNP0C01\\0", root, L"System board",
+      L"ACPI\\PNP0C01\0*PNP0C01\0", L"System", SYSTEM_CLASS,
+      L"(Standard system devices)", L"", L"");
+  pnp(L"ACPI\\PNP0C02\\0", root, L"Motherboard resources",
+      L"ACPI\\PNP0C02\0*PNP0C02\0", L"System", SYSTEM_CLASS,
+      L"(Standard system devices)", L"", L"");
+  pnp(L"ACPI\\PNP0103\\0", root, L"High precision event timer",
+      L"ACPI\\PNP0103\0*PNP0103\0", L"System", SYSTEM_CLASS,
+      L"(Standard system devices)", L"", L"");
+  pnp(L"ACPI\\PNP0B00\\0", root, L"System CMOS/real time clock",
+      L"ACPI\\PNP0B00\0*PNP0B00\0", L"System", SYSTEM_CLASS,
+      L"(Standard system devices)", L"", L"");
+  pnp(L"ACPI\\PNP0C0C\\2&daba3ff&0", root, L"ACPI Power Button",
+      L"ACPI\\PNP0C0C\0*PNP0C0C\0", L"System", SYSTEM_CLASS,
+      L"(Standard system devices)", L"", L"");
+  hid_input_register(&HalBootInfo->hid_kbd, FALSE, root, g_hid_kbd_instance);
+  hid_input_register(&HalBootInfo->hid_mou, TRUE, root, g_hid_mou_instance);
     if (HalBootInfo->host_battery_present) {
         pnp(L"ACPI\\PNP0C0A\\1", root, L"Microsoft ACPI-Compliant Control Method Battery", L"ACPI\\PNP0C0A\0",
             L"Battery", BATTERY_CLASS, L"Microsoft", L"CmBatt", L"");
@@ -1599,10 +3004,62 @@ static void devices(void)
                L"@tpm.inf,%TPM.SVCDESC%;Trusted Platform Module 2.0 Services");
         set_sz(SERVICES L"TPM", L"Description", REG_SZ, L"@tpm.inf,%TPM.SVCDESC%;Trusted Platform Module 2.0 Services");
         set_multi(SERVICES L"TPM", L"Owners", L"tpm.inf\0");
-        set_dword(SERVICES L"TPM\\Parameters", L"UseNullDerivedOwnerAuth", 1);
+        ULONG boot_count = 1;
+        CM_NODE *tpm_svc = CmpOpenPath(SERVICES L"TPM", FALSE);
+        if (tpm_svc && NT_SUCCESS(CmpLoadValues(tpm_svc))) {
+          CM_VALUE *v = CmpFindValue(tpm_svc, L"OsBootCount", 11);
+          if (v && v->Type == REG_DWORD && v->DataLength >= 4) {
+            ULONG prev = 0;
+            memcpy(&prev, v->Data, sizeof(prev));
+            boot_count = prev + 1;
+          }
+        }
+        set_dword(SERVICES L"TPM", L"OsBootCount", boot_count);
+        set_dword(SERVICES L"TPM", L"BootFlags", 0x20);
+        open_key(SERVICES L"TPM\\ProvisionInfo");
+        WCHAR ksr_text[44] = {};
+        BOOLEAN keep_ksr = FALSE;
+        CM_NODE *tpm_params = CmpOpenPath(SERVICES L"TPM\\Parameters", FALSE);
+        if (tpm_params && NT_SUCCESS(CmpLoadValues(tpm_params))) {
+          CM_VALUE *kv = CmpFindValue(tpm_params, L"KsrGuid", 7);
+          if (kv && kv->Type == REG_SZ &&
+              kv->DataLength >= 38 * sizeof(WCHAR) &&
+              kv->DataLength <= sizeof(ksr_text)) {
+            memcpy(ksr_text, kv->Data, kv->DataLength);
+            ksr_text[RTL_NUMBER_OF(ksr_text) - 1] = 0;
+            if (wcslen(ksr_text) == 38 &&
+                _wcsicmp(ksr_text,
+                         L"{F141DC89-3D00-450A-B2D2-AD995267F8FC}") != 0)
+              keep_ksr = TRUE;
+          }
+        }
+        if (!keep_ksr) {
+          UCHAR ksr_bytes[16];
+          bcd_derive_guid(ksr_bytes, "MimeTpmKsrGuid", 1);
+          format_guid_braced_upper(ksr_bytes, ksr_text);
+        }
+        set_sz(SERVICES L"TPM\\Parameters", L"KsrGuid", REG_SZ, ksr_text);
         set_dword(SERVICES L"TPM\\WMI", L"TaskVersion", 1);
-        set_dword(SERVICES L"TPM\\WMI\\AdminTpmActions", L"TpmPhysicalPresenceEnabled", 1);
+        set_dword(SERVICES L"TPM\\WMI", L"UseNullDerivedOwnerAuth", 1);
+        open_key(SERVICES L"TPM\\WMI\\Admin");
+        open_key(SERVICES L"TPM\\WMI\\Endorsement");
+        open_key(SERVICES L"TPM\\WMI\\HealthCert");
+        open_key(SERVICES L"TPM\\WMI\\HealthCert\\Store\\"
+                 L"has.spserv.microsoft.com");
+        open_key(SERVICES L"TPM\\WMI\\ProvisionInfo");
+        open_key(SERVICES L"TPM\\WMI\\User");
+        set_dword(SERVICES L"TPM\\WMI\\AdminTpmActions",
+                  L"TpmPhysicalPresenceEnabled", 1);
         set_dword(SERVICES L"TPM\\WMI\\AdminTpmActions", L"TpmEnabledState", 1);
+        tpm_populate_wmi();
+        PCWSTR integrity = CONTROL L"\\IntegrityServices";
+        open_key(integrity);
+        if (HalBootInfo->tpm_wbcl_phys && HalBootInfo->tpm_wbcl_size) {
+          const void *wbcl = HalPhysmap(HalBootInfo->tpm_wbcl_phys);
+          set(integrity, L"WBCL", REG_BINARY, wbcl, HalBootInfo->tpm_wbcl_size);
+          set(integrity, L"WBCLColdboot", REG_BINARY, wbcl,
+              HalBootInfo->tpm_wbcl_size);
+        }
     }
 }
 
@@ -1646,7 +3103,7 @@ static NTSTATUS NTAPI keyboard_control(PDEVICE_OBJECT device, PIRP irp)
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
             *(PKEYBOARD_ATTRIBUTES)irp->AssociatedIrp.SystemBuffer = (KEYBOARD_ATTRIBUTES){
-                .KeyboardIdentifier = {4, 0},
+                .KeyboardIdentifier = {81, 0},
                 .KeyboardMode = 1,
                 .NumberOfFunctionKeys = 12,
                 .NumberOfIndicators = 3,
@@ -1665,71 +3122,177 @@ static NTSTATUS NTAPI keyboard_control(PDEVICE_OBJECT device, PIRP irp)
     return status;
 }
 
-static NTSTATUS class_driver(PDRIVER_OBJECT driver, PCWSTR device_name, ULONG type)
+static PDEVICE_OBJECT g_hid_kbd_pdo;
+static PDEVICE_OBJECT g_hid_mou_pdo;
+static PDEVICE_OBJECT g_kbdhid_dev;
+static PDEVICE_OBJECT g_mouhid_dev;
+
+static NTSTATUS class_driver(PDRIVER_OBJECT driver, PCWSTR device_name,
+                             ULONG type, ULONG flags, PDEVICE_OBJECT lower,
+                             PCWSTR pnp_instance, PDEVICE_OBJECT *out)
 {
-    for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
-        driver->MajorFunction[i] = class_refuse;
-    driver->MajorFunction[IRP_MJ_CREATE] = class_open;
-    driver->MajorFunction[IRP_MJ_CLEANUP] = class_open;
-    driver->MajorFunction[IRP_MJ_CLOSE] = class_open;
-    UNICODE_STRING name;
+  for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) {
+    driver->MajorFunction[i] = class_refuse;
+  }
+  driver->MajorFunction[IRP_MJ_CREATE] = class_open;
+  driver->MajorFunction[IRP_MJ_CLEANUP] = class_open;
+  driver->MajorFunction[IRP_MJ_CLOSE] = class_open;
+  UNICODE_STRING name;
+  PUNICODE_STRING name_ptr = nullptr;
+  if (device_name) {
     RtlInitUnicodeString(&name, device_name);
-    PDEVICE_OBJECT device;
-    return IoCreateDevice(driver, 0, &name, type, 0, FALSE, &device);
+    name_ptr = &name;
+  }
+  PDEVICE_OBJECT device = nullptr;
+  NTSTATUS status = IoCreateDevice(
+    driver, 64, name_ptr, type, 0, FALSE, &device);
+  if (NT_SUCCESS(status)) {
+    if (lower) {
+      IoAttachDeviceToDeviceStack(device, lower);
+    }
+    if (pnp_instance && pnp_instance[0]) {
+      IopPnpBindInstanceToDevice(pnp_instance, device);
+    }
+    device->Flags |= flags;
+    device->Flags &= ~(ULONG)DO_DEVICE_INITIALIZING;
+    if (out) {
+      *out = device;
+    }
+  }
+  return status;
 }
 
-static NTSTATUS NTAPI kbdclass_entry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
+static NTSTATUS NTAPI mouse_control(PDEVICE_OBJECT device, PIRP irp)
 {
-    NTSTATUS status = class_driver(driver, L"\\Device\\KeyboardClass0", 0x0b /* FILE_DEVICE_KEYBOARD */);
-    driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = keyboard_control;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+  ULONG_PTR information = 0;
+  if (stack->Parameters.DeviceIoControl.IoControlCode == 0x000F0000u) {
+    struct {
+      USHORT MouseIdentifier;
+      USHORT NumberOfButtons;
+      USHORT SampleRate;
+      ULONG InputDataQueueLength;
+    } attrs = {0x0180, 5, 0, 100};
+    if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(attrs)) {
+      status = STATUS_BUFFER_TOO_SMALL;
+    }
+    else {
+      memcpy(irp->AssociatedIrp.SystemBuffer, &attrs, sizeof(attrs));
+      status = STATUS_SUCCESS;
+      information = sizeof(attrs);
+    }
+  }
+  irp->IoStatus.Status = status;
+  irp->IoStatus.Information = information;
+  IofCompleteRequest(irp, IO_NO_INCREMENT);
+  return status;
+}
+
+static NTSTATUS NTAPI hidclass_entry(PDRIVER_OBJECT driver,
+                                     PUNICODE_STRING registry)
+{
+  NTSTATUS status = class_driver(
+    driver, nullptr, FILE_DEVICE_UNKNOWN, DO_BUS_ENUMERATED_DEVICE,
+    nullptr, g_hid_kbd_instance, &g_hid_kbd_pdo);
+  if (!NT_SUCCESS(status)) {
     return status;
+  }
+  return class_driver(
+    driver, nullptr, FILE_DEVICE_UNKNOWN, DO_BUS_ENUMERATED_DEVICE,
+    nullptr, g_hid_mou_instance, &g_hid_mou_pdo);
 }
 
-static NTSTATUS NTAPI mouclass_entry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
+static NTSTATUS NTAPI kbdhid_entry(PDRIVER_OBJECT driver,
+                                   PUNICODE_STRING registry)
 {
-    return class_driver(driver, L"\\Device\\PointerClass0", 0x0f /* FILE_DEVICE_MOUSE */);
+  NTSTATUS status = class_driver(
+    driver, nullptr, 0x0b, DO_BUFFERED_IO | DO_POWER_PAGABLE,
+    g_hid_kbd_pdo, nullptr, &g_kbdhid_dev);
+  driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = keyboard_control;
+  return status;
+}
+
+static NTSTATUS NTAPI mouhid_entry(PDRIVER_OBJECT driver,
+                                   PUNICODE_STRING registry)
+{
+  NTSTATUS status = class_driver(
+    driver, nullptr, 0x0f, DO_BUFFERED_IO | DO_POWER_PAGABLE,
+    g_hid_mou_pdo, nullptr, &g_mouhid_dev);
+  driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = mouse_control;
+  return status;
+}
+
+static NTSTATUS NTAPI kbdclass_entry(PDRIVER_OBJECT driver,
+                                     PUNICODE_STRING registry)
+{
+  NTSTATUS status = class_driver(
+    driver, L"\\Device\\KeyboardClass0", 0x0b,
+    DO_BUFFERED_IO | DO_POWER_PAGABLE, g_kbdhid_dev, nullptr, nullptr);
+  driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = keyboard_control;
+  return status;
+}
+
+static NTSTATUS NTAPI mouclass_entry(PDRIVER_OBJECT driver,
+                                     PUNICODE_STRING registry)
+{
+  NTSTATUS status = class_driver(
+    driver, L"\\Device\\PointerClass0", 0x0f,
+    DO_BUFFERED_IO | DO_POWER_PAGABLE, g_mouhid_dev, nullptr, nullptr);
+  driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = mouse_control;
+  return status;
 }
 
 static void drivers(void)
 {
+    IoCreateDriver(L"\\Driver\\hidclass", hidclass_entry, nullptr);
+    IoCreateDriver(L"\\Driver\\kbdhid", kbdhid_entry, nullptr);
+    IoCreateDriver(L"\\Driver\\mouhid", mouhid_entry, nullptr);
     IoCreateDriver(L"\\Driver\\kbdclass", kbdclass_entry, nullptr);
     IoCreateDriver(L"\\Driver\\mouclass", mouclass_entry, nullptr);
     static const PCWSTR names[] = {
-        L"\\Driver\\ACPI", L"\\Driver\\pci", L"\\Driver\\disk", L"\\Driver\\partmgr", L"\\Driver\\volmgr",
-        L"\\Driver\\volsnap", L"\\Driver\\mountmgr", L"\\Driver\\stornvme", L"\\Driver\\CmBatt",
-        L"\\Driver\\i8042prt", L"\\FileSystem\\FltMgr",
+      L"\\Driver\\ACPI", L"\\Driver\\pci", L"\\Driver\\disk",
+      L"\\Driver\\partmgr", L"\\Driver\\volmgr", L"\\Driver\\volsnap",
+      L"\\Driver\\mountmgr", L"\\Driver\\stornvme", L"\\Driver\\CmBatt",
+      L"\\FileSystem\\FltMgr",
     };
-    for (ULONG i = 0; i < RTL_NUMBER_OF(names); i++)
-        IoCreateDriver(names[i], empty_driver, nullptr);
-#if defined(__aarch64__)
-    static const PCWSTR chipset[] = {L"\\Driver\\msisadrv", L"\\Driver\\netwtw", L"\\Driver\\IntcAudioBus"};
-    for (ULONG i = 0; i < RTL_NUMBER_OF(chipset); i++)
-        IoCreateDriver(chipset[i], empty_driver, nullptr);
-#else
-    /* the drivers the inbox infs install on the functions of the bus, once each. */
+    for (ULONG i = 0; i < RTL_NUMBER_OF(names); i++) {
+      IoCreateDriver(names[i], empty_driver, nullptr);
+    }
+    if (!g_hid_kbd_pdo && !g_hid_mou_pdo) {
+      IoCreateDriver(L"\\Driver\\i8042prt", empty_driver, nullptr);
+    }
+#if !defined(__aarch64__)
+    WCHAR driver[32];
+    _snwprintf(driver, RTL_NUMBER_OF(driver), L"\\Driver\\%ls",
+               KiProcessorDevice().service);
+    IoCreateDriver(driver, empty_driver, nullptr);
     const IOP_PCI_DEVICE *list;
     ULONG count = IopPciDevices(&list);
+    BOOLEAN have_xhci = FALSE;
     for (ULONG i = 0; i < count; i++) {
-        BOOLEAN made = !list[i].Service || pci_gpu(&list[i]) || !_wcsicmp(list[i].Service, L"pci") ||
-                       !_wcsicmp(list[i].Service, L"stornvme") || !_wcsicmp(list[i].Service, L"BasicDisplay");
-        for (ULONG j = 0; j < i && !made; j++)
-            made = list[j].Service && !_wcsicmp(list[j].Service, list[i].Service);
-        if (made)
-            continue;
-        WCHAR name[48] = L"\\Driver\\";
-        wcscat(name, list[i].Service);
-        IoCreateDriver(name, empty_driver, nullptr);
+      if (list[i].Class == 0x0C && list[i].Subclass == 0x03 &&
+          list[i].Interface == 0x30)
+        have_xhci = TRUE;
+      BOOLEAN made = !list[i].Service || pci_gpu(&list[i]) ||
+                     !_wcsicmp(list[i].Service, L"pci") ||
+                     !_wcsicmp(list[i].Service, L"stornvme") ||
+                     !_wcsicmp(list[i].Service, L"BasicDisplay");
+      for (ULONG j = 0; j < i && !made; j++)
+        made = list[j].Service && !_wcsicmp(list[j].Service, list[i].Service);
+      if (made)
+        continue;
+      WCHAR name[48] = L"\\Driver\\";
+      wcscat(name, list[i].Service);
+      IoCreateDriver(name, empty_driver, nullptr);
     }
+    if (have_xhci)
+      IoCreateDriver(L"\\Driver\\USBHUB3", empty_driver, nullptr);
 #endif
-#if defined(__aarch64__)
-    static const PCWSTR vendors[] = {L"\\Driver\\nvlddmkm", L"\\Driver\\amdkmdag", L"\\Driver\\igdkmd64"};
-    for (ULONG i = 0; i < RTL_NUMBER_OF(vendors); i++)
-        IoCreateDriver(vendors[i], empty_driver, nullptr);
-#else
-    /* the display drivers: windows' own two plus monitor and only the actual host GPU vendor drivers. */
     IoCreateDriver(L"\\Driver\\BasicDisplay", empty_driver, nullptr);
     IoCreateDriver(L"\\Driver\\BasicRender", empty_driver, nullptr);
     IoCreateDriver(L"\\Driver\\monitor", empty_driver, nullptr);
+#if !defined(__aarch64__)
     if (!display_basic()) {
         BOOLEAN have_nv = FALSE, have_amd = FALSE, have_intel = FALSE;
         for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
@@ -1758,7 +3321,7 @@ static void mounted_devices(void)
         while (node->Values)
             CmpDeleteValue(node, node->Values->Name, node->Values->NameLength);
     }
-    static const WCHAR letters[] = {L'C', L'Z'};
+    static const WCHAR letters[] = {L'C'};
     for (ULONG i = 0; i < RTL_NUMBER_OF(letters); i++) {
         WCHAR letter = letters[i];
         UCHAR uid[24];
@@ -1775,6 +3338,22 @@ static void mounted_devices(void)
                    vg.Data4[7]);
         set(md, vol, REG_BINARY, uid, uid_len);
     }
+    UCHAR esp_guid[16];
+    MimeGptPartGuid(&HalBootInfo->drive, 2, esp_guid);
+    UCHAR esp_uid[24];
+    memcpy(esp_uid, "DMIO:ID:", 8);
+    memcpy(esp_uid + 8, esp_guid, 16);
+    GUID evg;
+    memcpy(&evg, esp_guid, sizeof(evg));
+    WCHAR evol[64];
+    _snwprintf(
+      evol, RTL_NUMBER_OF(evol) - 1,
+      L"\\??\\Volume{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+      evg.Data1, evg.Data2, evg.Data3, evg.Data4[0], evg.Data4[1],
+      evg.Data4[2], evg.Data4[3], evg.Data4[4], evg.Data4[5], evg.Data4[6],
+      evg.Data4[7]);
+    evol[RTL_NUMBER_OF(evol) - 1] = 0;
+    set(md, evol, REG_BINARY, esp_uid, sizeof(esp_uid));
 }
 
 void CmpSpecialize(void)
@@ -1801,11 +3380,11 @@ void CmpSpecialize(void)
                    L"\\REGISTRY\\USER\\%ls\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers", sid);
         open_key(layers);
     }
+    machine_guid();
     firmware();
     boot_configuration();
     acpi_description();
     display_adapter();
-    machine_guid();
     time_zone();
     locale(sid);
     hardware();
@@ -1814,8 +3393,16 @@ void CmpSpecialize(void)
     mounted_devices();
     processor_environment();
     CmpUnlock();
+    UNICODE_STRING z_link = RTL_CONSTANT_STRING(L"\\GLOBAL??\\Z:");
+    IoDeleteSymbolicLink(&z_link);
+    delete_key_tree(ENUM L"ACPI\\PNP0303");
+    delete_key_tree(ENUM L"ACPI\\PNP0F13");
     if (!HalBootInfo->host_battery_present)
         delete_key_tree(ENUM L"ACPI\\PNP0C0A");
+    if (!HalBootInfo->hvci_enabled) {
+      delete_key_tree(
+        L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\CI\\State");
+    }
     ULONG64 tpm_present = 0;
     HalHypercall(MIME_HC_TPM, MIME_TPM_OP_PRESENT, 0, 0, 0, 0, 0, &tpm_present);
     if (!tpm_present || (HalBootInfo->host_tpm_hid[0] && _stricmp(HalBootInfo->host_tpm_hid, "MSFT0101") != 0))

@@ -1144,7 +1144,9 @@ static uint32_t write_key(Writer *w, Key *key, uint32_t parent, bool root)
 }
 
 static const char g_default_security[] =
-    "O:BAG:SYD:P(A;CI;KR;;;BU)(A;CI;KA;;;BA)(A;CI;KA;;;SY)(A;CIIO;GA;;;CO)(A;CI;KR;;;AC)";
+    "O:BAG:SYD:P(A;CI;KR;;;BU)(A;CI;KA;;;BA)(A;CI;KA;;;SY)(A;CIIO;GA;;;CO)"
+    "(A;CI;KR;;;AC)(A;CI;KR;;;S-1-15-3-1024-1065365936-1281604716-3511738428-"
+    "1654721687-432734479-3232135806-4053264122-3456934681)";
 
 static void write_hive(Hive *hive, const char *directory, uint64_t time)
 {

@@ -8,6 +8,164 @@
 #include "../se/se.h"
 #include <mime/ntrtlsec.h>
 
+#undef REG_NT_PRE_DELETE_KEY
+#undef REG_NT_PRE_SET_VALUE_KEY
+#undef REG_NT_PRE_DELETE_VALUE_KEY
+#undef REG_NT_PRE_QUERY_KEY
+#undef REG_NT_PRE_QUERY_VALUE_KEY
+#undef REG_NT_KEY_HANDLE_CLOSE
+#undef REG_NT_POST_DELETE_KEY
+#undef REG_NT_POST_SET_VALUE_KEY
+#undef REG_NT_POST_DELETE_VALUE_KEY
+#undef REG_NT_POST_QUERY_KEY
+#undef REG_NT_POST_QUERY_VALUE_KEY
+#undef REG_NT_POST_KEY_HANDLE_CLOSE
+#undef REG_NT_PRE_CREATE_KEY_EX
+#undef REG_NT_PRE_OPEN_KEY_EX
+#undef REG_NT_POST_CREATE_KEY_EX
+#undef REG_NT_POST_OPEN_KEY_EX
+
+#define REG_NT_PRE_DELETE_KEY 0u
+#define REG_NT_PRE_SET_VALUE_KEY 1u
+#define REG_NT_PRE_DELETE_VALUE_KEY 2u
+#define REG_NT_PRE_SET_INFORMATION_KEY 3u
+#define REG_NT_PRE_ENUMERATE_KEY 5u
+#define REG_NT_PRE_ENUMERATE_VALUE_KEY 6u
+#define REG_NT_PRE_QUERY_KEY 7u
+#define REG_NT_PRE_QUERY_VALUE_KEY 8u
+#define REG_NT_PRE_QUERY_MULTIPLE_VALUE_KEY 9u
+#define REG_NT_KEY_HANDLE_CLOSE 14u
+#define REG_NT_POST_DELETE_KEY 15u
+#define REG_NT_POST_SET_VALUE_KEY 16u
+#define REG_NT_POST_DELETE_VALUE_KEY 17u
+#define REG_NT_POST_SET_INFORMATION_KEY 18u
+#define REG_NT_POST_ENUMERATE_KEY 20u
+#define REG_NT_POST_ENUMERATE_VALUE_KEY 21u
+#define REG_NT_POST_QUERY_KEY 22u
+#define REG_NT_POST_QUERY_VALUE_KEY 23u
+#define REG_NT_POST_QUERY_MULTIPLE_VALUE_KEY 24u
+#define REG_NT_POST_KEY_HANDLE_CLOSE 25u
+#define REG_NT_PRE_CREATE_KEY_EX 26u
+#define REG_NT_POST_CREATE_KEY_EX 27u
+#define REG_NT_PRE_OPEN_KEY_EX 28u
+#define REG_NT_POST_OPEN_KEY_EX 29u
+#define REG_NT_PRE_FLUSH_KEY 30u
+#define REG_NT_POST_FLUSH_KEY 31u
+#define REG_NT_PRE_LOAD_KEY 32u
+#define REG_NT_POST_LOAD_KEY 33u
+#define REG_NT_PRE_UNLOAD_KEY 34u
+#define REG_NT_POST_UNLOAD_KEY 35u
+#define REG_NT_PRE_QUERY_KEY_SECURITY 36u
+#define REG_NT_POST_QUERY_KEY_SECURITY 37u
+#define REG_NT_PRE_SET_KEY_SECURITY 38u
+#define REG_NT_POST_SET_KEY_SECURITY 39u
+#define REG_NT_PRE_QUERY_KEY_NAME 47u
+#define REG_NT_POST_QUERY_KEY_NAME 48u
+
+typedef struct REG_SET_INFO_KEY_INFO {
+  PVOID Object;
+  ULONG KeySetInformationClass;
+  PVOID KeySetInformation;
+  ULONG KeySetInformationLength;
+  PVOID CallContext;
+  PVOID ObjectContext;
+  PVOID Reserved;
+} REG_SET_INFO_KEY_INFO;
+
+typedef struct REG_ENUMERATE_KEY_INFO {
+  PVOID Object;
+  ULONG Index;
+  ULONG KeyInformationClass;
+  PVOID KeyInformation;
+  ULONG Length;
+  PULONG ResultLength;
+  PVOID CallContext;
+  PVOID ObjectContext;
+  PVOID Reserved;
+} REG_ENUMERATE_KEY_INFO;
+
+typedef struct REG_ENUMERATE_VALUE_KEY_INFO {
+  PVOID Object;
+  ULONG Index;
+  ULONG KeyValueInformationClass;
+  PVOID KeyValueInformation;
+  ULONG Length;
+  PULONG ResultLength;
+  PVOID CallContext;
+  PVOID ObjectContext;
+  PVOID Reserved;
+} REG_ENUMERATE_VALUE_KEY_INFO;
+
+typedef struct REG_QUERY_MULTIPLE_VALUE_KEY_INFO {
+  PVOID Object;
+  PVOID ValueEntries;
+  ULONG EntryCount;
+  PVOID ValueBuffer;
+  PULONG BufferLength;
+  PULONG RequiredBufferLength;
+  PVOID CallContext;
+  PVOID ObjectContext;
+  PVOID Reserved;
+} REG_QUERY_MULTIPLE_VALUE_KEY_INFO;
+
+typedef struct REG_FLUSH_KEY_INFO {
+  PVOID Object;
+  PVOID CallContext;
+  PVOID ObjectContext;
+  PVOID Reserved;
+} REG_FLUSH_KEY_INFO;
+
+typedef struct REG_LOAD_KEY_INFO {
+  PVOID Object;
+  PUNICODE_STRING KeyName;
+  PUNICODE_STRING SourceFile;
+  ULONG Flags;
+  PVOID TrustClassObject;
+  PVOID UserEvent;
+  ACCESS_MASK DesiredAccess;
+  PHANDLE RootHandle;
+  PVOID CallContext;
+  PVOID ObjectContext;
+  PVOID Reserved;
+} REG_LOAD_KEY_INFO;
+
+typedef struct REG_UNLOAD_KEY_INFO {
+  PVOID Object;
+  PVOID UserEvent;
+  PVOID CallContext;
+  PVOID ObjectContext;
+  PVOID Reserved;
+} REG_UNLOAD_KEY_INFO;
+
+typedef struct REG_QUERY_KEY_SECURITY_INFO {
+  PVOID Object;
+  PULONG SecurityInformation;
+  PVOID SecurityDescriptor;
+  PULONG Length;
+  PVOID CallContext;
+  PVOID ObjectContext;
+  PVOID Reserved;
+} REG_QUERY_KEY_SECURITY_INFO;
+
+typedef struct REG_SET_KEY_SECURITY_INFO {
+  PVOID Object;
+  PULONG SecurityInformation;
+  PVOID SecurityDescriptor;
+  PVOID CallContext;
+  PVOID ObjectContext;
+  PVOID Reserved;
+} REG_SET_KEY_SECURITY_INFO;
+
+typedef struct REG_QUERY_KEY_NAME_INFO {
+  PVOID Object;
+  PVOID ObjectNameInfo;
+  ULONG Length;
+  PULONG ReturnLength;
+  PVOID CallContext;
+  PVOID ObjectContext;
+  PVOID Reserved;
+} REG_QUERY_KEY_NAME_INFO;
+
 #define MAX_REPARSE 16
 #define MAX_PATH_CHARS 2048
 
@@ -351,7 +509,6 @@ static BOOLEAN link_target(CM_NODE *node, PWCHAR *target, ULONG *chars)
         (*chars)--;
     return TRUE;
 }
-
 
 /* ------------------------------------------------------------------ security */
 
@@ -746,20 +903,84 @@ NTSTATUS CmpReferenceKeyByName(POBJECT_ATTRIBUTES attributes, KPROCESSOR_MODE mo
 
 static NTSTATUS key_get_security(PVOID object, PVOID *blob)
 {
-    CM_NODE *node = ((CM_KEY_BODY *)object)->Node;
-    ExAcquireFastMutex(&CmpLock);
-    NTSTATUS status = (node->Flags & CM_NODE_DELETED) ? STATUS_KEY_DELETED : effective_sd(node, (SD_BLOB **)blob);
-    CmpUnlock();
-    return status;
+  BOOLEAN do_cb = CmpCallbacksPresent() && CmpLock.Owner != KiCurrentThread();
+  ULONG sec_info = 0x7u;
+  ULONG sd_len = 0;
+  REG_QUERY_KEY_SECURITY_INFO pre = {
+    .Object = object,
+    .SecurityInformation = &sec_info,
+    .SecurityDescriptor = nullptr,
+    .Length = &sd_len,
+  };
+  CM_CALL_STATE cb_state = {};
+  if (do_cb) {
+    NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_QUERY_KEY_SECURITY, &pre,
+                                         &pre.CallContext, object,
+                                         &pre.ObjectContext, &cb_state);
+    if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+      if (pre.SecurityDescriptor && sd_len) {
+        NTSTATUS cap = SeSdCapture(pre.SecurityDescriptor, KernelMode,
+                                   (SD_BLOB **)blob);
+        if (!NT_SUCCESS(cap))
+          return cap;
+      }
+      return STATUS_SUCCESS;
+    }
+    if (!NT_SUCCESS(cb_pre))
+      return cb_pre;
+  }
+  CM_NODE *node = ((CM_KEY_BODY *)object)->Node;
+  ExAcquireFastMutex(&CmpLock);
+  NTSTATUS status = (node->Flags & CM_NODE_DELETED)
+                        ? STATUS_KEY_DELETED
+                        : effective_sd(node, (SD_BLOB **)blob);
+  CmpUnlock();
+  if (do_cb) {
+    if (NT_SUCCESS(status) && *blob) {
+      SD_BLOB *sd = *blob;
+      pre.SecurityDescriptor = sd->Data;
+      sd_len = sd->Length;
+    }
+    NTSTATUS post = CmpCallPostCallback(REG_NT_POST_QUERY_KEY_SECURITY, object,
+                                        status, &pre, &cb_state);
+    if (NT_SUCCESS(status) && !NT_SUCCESS(post) && *blob) {
+      SeSdDereference(*blob);
+      *blob = nullptr;
+    }
+    status = post;
+  }
+  return status;
 }
 
 static NTSTATUS key_put_security(PVOID object, PVOID blob)
 {
-    CM_NODE *node = ((CM_KEY_BODY *)object)->Node;
-    ExAcquireFastMutex(&CmpLock);
-    NTSTATUS status = (node->Flags & CM_NODE_DELETED) ? STATUS_KEY_DELETED : store_sd(node, blob);
-    CmpUnlock();
-    return status;
+  BOOLEAN do_cb = CmpCallbacksPresent() && CmpLock.Owner != KiCurrentThread();
+  ULONG sec_info = 0x7u;
+  SD_BLOB *sd = blob;
+  REG_SET_KEY_SECURITY_INFO pre = {
+    .Object = object,
+    .SecurityInformation = &sec_info,
+    .SecurityDescriptor = sd ? sd->Data : nullptr,
+  };
+  CM_CALL_STATE cb_state = {};
+  if (do_cb) {
+    NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_SET_KEY_SECURITY, &pre,
+                                         &pre.CallContext, object,
+                                         &pre.ObjectContext, &cb_state);
+    if (cb_pre == STATUS_CALLBACK_BYPASS_)
+      return STATUS_SUCCESS;
+    if (!NT_SUCCESS(cb_pre))
+      return cb_pre;
+  }
+  CM_NODE *node = ((CM_KEY_BODY *)object)->Node;
+  ExAcquireFastMutex(&CmpLock);
+  NTSTATUS status = (node->Flags & CM_NODE_DELETED) ? STATUS_KEY_DELETED
+                                                    : store_sd(node, blob);
+  CmpUnlock();
+  if (do_cb)
+    status = CmpCallPostCallback(REG_NT_POST_SET_KEY_SECURITY, object, status,
+                                 &pre, &cb_state);
+  return status;
 }
 
 /* refuses deleted keys and handles without the rights. takes the lock on success. */
@@ -848,11 +1069,70 @@ ULONG CmpFullPath(CM_NODE *node, PWCHAR out, ULONG capacity)
     return len;
 }
 
-/* the name of an open key as the object manager spells it, \REGISTRY\MACHINE\..., and its length in characters. */
 ULONG CmQueryKeyObjectName(PVOID key, PWCHAR out, ULONG capacity)
 {
-    CM_KEY_BODY *body = key;
-    return body && body->Node ? CmpFullPath(body->Node, out, capacity) : 0;
+  CM_KEY_BODY *body = key;
+  if (!body || !body->Node)
+    return 0;
+  BOOLEAN do_cb = CmpCallbacksPresent() &&
+                  CmpLock.Owner != KiCurrentThread() && out && capacity &&
+                  capacity <= 0x7FFFu;
+  PUNICODE_STRING name_info = nullptr;
+  ULONG buf_len = 0;
+  ULONG ret_len = 0;
+  if (do_cb) {
+    buf_len = sizeof(UNICODE_STRING) + capacity * sizeof(WCHAR);
+    name_info = ExAllocatePool2(POOL_FLAG_PAGED, buf_len,
+                                KI_TAG('C', 'm', 'Q', 'n'));
+    if (name_info) {
+      name_info->Length = 0;
+      name_info->MaximumLength = (USHORT)(capacity * sizeof(WCHAR));
+      name_info->Buffer = (PWCHAR)(name_info + 1);
+    }
+    else {
+      do_cb = FALSE;
+    }
+  }
+  REG_QUERY_KEY_NAME_INFO pre = {
+    .Object = key,
+    .ObjectNameInfo = name_info,
+    .Length = buf_len,
+    .ReturnLength = &ret_len,
+  };
+  CM_CALL_STATE cb_state = {};
+  if (do_cb) {
+    NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_QUERY_KEY_NAME, &pre,
+                                         &pre.CallContext, key,
+                                         &pre.ObjectContext, &cb_state);
+    if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+      ULONG chars = name_info->Length / sizeof(WCHAR);
+      ULONG copy = chars < capacity ? chars : capacity;
+      if (copy && name_info->Buffer)
+        memcpy(out, name_info->Buffer, copy * sizeof(WCHAR));
+      ExFreePool(name_info);
+      return chars;
+    }
+    if (!NT_SUCCESS(cb_pre)) {
+      ExFreePool(name_info);
+      return 0;
+    }
+  }
+  ULONG chars = CmpFullPath(body->Node, out, capacity);
+  if (do_cb) {
+    ULONG copy = chars < capacity ? chars : capacity;
+    if (copy)
+      memcpy(name_info->Buffer, out, copy * sizeof(WCHAR));
+    name_info->Length = (USHORT)(copy * sizeof(WCHAR));
+    ret_len = sizeof(UNICODE_STRING) + (chars + 1) * sizeof(WCHAR);
+    NTSTATUS post = CmpCallPostCallback(
+        REG_NT_POST_QUERY_KEY_NAME, key,
+        chars <= capacity ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW, &pre,
+        &cb_state);
+    ExFreePool(name_info);
+    if (!NT_SUCCESS(post))
+      return 0;
+  }
+  return chars;
 }
 
 typedef struct KEY_STATS {
@@ -1097,8 +1377,18 @@ NTSTATUS NTAPI NtCreateKey(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTE
                              : STATUS_SUCCESS;
     HANDLE h = nullptr;
     if (cb_pre == STATUS_CALLBACK_BYPASS_) {
-        status = STATUS_SUCCESS;
         ctx.Disposition = cb_disp;
+        if (cb_result) {
+            ACCESS_MASK granted = pre.DesiredAccess &
+                                  ~(ACCESS_MASK)(KEY_WOW64_32KEY_ | KEY_WOW64_64KEY_);
+            ULONG attrs = oa.Attributes;
+            if (ctx.Mode == UserMode)
+                attrs &= ~OBJ_KERNEL_HANDLE;
+            status = ObInsertObject(cb_result, granted, attrs, &h);
+        }
+        else {
+            status = STATUS_SUCCESS;
+        }
     } else if (!NT_SUCCESS(cb_pre)) {
         status = cb_pre;
     } else {
@@ -1157,7 +1447,17 @@ NTSTATUS NTAPI NtOpenKeyEx(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTE
                              : STATUS_SUCCESS;
     HANDLE h = nullptr;
     if (cb_pre == STATUS_CALLBACK_BYPASS_) {
-        status = STATUS_SUCCESS;
+        if (cb_result) {
+            ACCESS_MASK granted = pre.DesiredAccess &
+                                  ~(ACCESS_MASK)(KEY_WOW64_32KEY_ | KEY_WOW64_64KEY_);
+            ULONG attrs = oa.Attributes;
+            if (mode == UserMode)
+                attrs &= ~OBJ_KERNEL_HANDLE;
+            status = ObInsertObject(cb_result, granted, attrs, &h);
+        }
+        else {
+            status = STATUS_SUCCESS;
+        }
     } else if (!NT_SUCCESS(cb_pre)) {
         status = cb_pre;
     } else {
@@ -1263,53 +1563,121 @@ NTSTATUS NTAPI NtQueryKey(HANDLE key, ULONG klass, PVOID info, ULONG length, PUL
  * the handle tags need no right and keep their low sixteen bits, the rest need the right to set values, and the wow64
  * flags are refused even then.
  */
-NTSTATUS NTAPI NtSetInformationKey(HANDLE key, ULONG klass, PVOID info, ULONG length)
+NTSTATUS NTAPI NtSetInformationKey(HANDLE key, ULONG klass, PVOID info,
+                                   ULONG length)
 {
-    if (klass > 5)
-        return STATUS_INVALID_INFO_CLASS;
-    if (length != (klass ? 4u : 8u))
-        return STATUS_INFO_LENGTH_MISMATCH;
-    UCHAR data[8];
-    NTSTATUS status = KiCopyFromUser(data, info, length);
-    if (!NT_SUCCESS(status))
-        return status;
-    CM_KEY_BODY *body;
-    CM_NODE *node;
-    status = lock_key(key, klass == 5 ? 0 : KEY_SET_VALUE, &body, &node);
-    if (!NT_SUCCESS(status))
-        return status;
+  if (klass > 5)
+    return STATUS_INVALID_INFO_CLASS;
+  if (length != (klass ? 4u : 8u))
+    return STATUS_INFO_LENGTH_MISMATCH;
+  UCHAR data[8];
+  NTSTATUS status = KiCopyFromUser(data, info, length);
+  if (!NT_SUCCESS(status))
+    return status;
+  PVOID cb_obj = ref_key_for_cb(key);
+  REG_SET_INFO_KEY_INFO pre = {
+    .Object = cb_obj,
+    .KeySetInformationClass = klass,
+    .KeySetInformation = data,
+    .KeySetInformationLength = length,
+  };
+  CM_CALL_STATE cb_state = {};
+  if (cb_obj) {
+    NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_SET_INFORMATION_KEY, &pre,
+                                         &pre.CallContext, cb_obj,
+                                         &pre.ObjectContext, &cb_state);
+    if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+      ObDereferenceObject(cb_obj);
+      return STATUS_SUCCESS;
+    }
+    if (!NT_SUCCESS(cb_pre)) {
+      ObDereferenceObject(cb_obj);
+      return cb_pre;
+    }
+  }
+  CM_KEY_BODY *body;
+  CM_NODE *node;
+  status = lock_key(key, klass == 5 ? 0 : KEY_SET_VALUE, &body, &node);
+  if (NT_SUCCESS(status)) {
     if (klass == 5) {
-        ULONG tags;
-        memcpy(&tags, data, 4);
-        body->HandleTags = (USHORT)tags;
-        body->RegistryView = tags & KEY_WOW64_32KEY_ ? 32 : tags & KEY_WOW64_64KEY_ ? 64 : 0;
-    } else if (klass == 0) {
-        memcpy(&node->LastWrite, data, 8);
-    } else if (klass == 1) {
-        status = STATUS_INVALID_PARAMETER;
+      ULONG tags;
+      memcpy(&tags, data, 4);
+      body->HandleTags = (USHORT)tags;
+      body->RegistryView = tags & KEY_WOW64_32KEY_   ? 32
+                           : tags & KEY_WOW64_64KEY_ ? 64
+                                                     : 0;
+    }
+    else if (klass == 0) {
+      memcpy(&node->LastWrite, data, 8);
+    }
+    else if (klass == 1) {
+      status = STATUS_INVALID_PARAMETER;
     }
     unlock_key(body);
-    return status;
+  }
+  if (cb_obj) {
+    status = CmpCallPostCallback(REG_NT_POST_SET_INFORMATION_KEY, cb_obj,
+                                 status, &pre, &cb_state);
+    ObDereferenceObject(cb_obj);
+  }
+  return status;
 }
 
-NTSTATUS NTAPI NtEnumerateKey(HANDLE key, ULONG index, ULONG klass, PVOID info, ULONG length, PULONG returned)
+NTSTATUS NTAPI NtEnumerateKey(HANDLE key, ULONG index, ULONG klass, PVOID info,
+                              ULONG length, PULONG returned)
 {
-    CM_KEY_BODY *body;
-    CM_NODE *node;
-    NTSTATUS status = lock_key(key, KEY_ENUMERATE_SUB_KEYS, &body, &node);
-    if (!NT_SUCCESS(status))
-        return status;
-    CmpLoadChildren(node);
-    CM_NODE *child = node->Child;
-    for (ULONG i = 0; child && i < index; i++)
-        child = child->Next;
-    OUT_BUFFER o;
-    ULONG fixed;
-    /* the flags are told of an open key only. */
-    status = !child ? STATUS_NO_MORE_ENTRIES
-                    : klass == KeyFlagsInformation ? STATUS_INVALID_PARAMETER : key_info(child, klass, &o, &fixed);
-    unlock_key(body);
-    return NT_SUCCESS(status) ? out_finish(&o, fixed, info, length, returned) : status;
+  PVOID cb_obj = ref_key_for_cb(key);
+  REG_ENUMERATE_KEY_INFO pre = {
+    .Object = cb_obj,
+    .Index = index,
+    .KeyInformationClass = klass,
+    .KeyInformation = info,
+    .Length = length,
+    .ResultLength = returned,
+  };
+  CM_CALL_STATE cb_state = {};
+  if (cb_obj) {
+    NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_ENUMERATE_KEY, &pre,
+                                         &pre.CallContext, cb_obj,
+                                         &pre.ObjectContext, &cb_state);
+    if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+      ObDereferenceObject(cb_obj);
+      return STATUS_SUCCESS;
+    }
+    if (!NT_SUCCESS(cb_pre)) {
+      ObDereferenceObject(cb_obj);
+      return cb_pre;
+    }
+  }
+  CM_KEY_BODY *body;
+  CM_NODE *node;
+  NTSTATUS status = lock_key(key, KEY_ENUMERATE_SUB_KEYS, &body, &node);
+  if (!NT_SUCCESS(status)) {
+    if (cb_obj) {
+      status = CmpCallPostCallback(REG_NT_POST_ENUMERATE_KEY, cb_obj, status,
+                                   &pre, &cb_state);
+      ObDereferenceObject(cb_obj);
+    }
+    return status;
+  }
+  CmpLoadChildren(node);
+  CM_NODE *child = node->Child;
+  for (ULONG i = 0; child && i < index; i++)
+    child = child->Next;
+  OUT_BUFFER o;
+  ULONG fixed;
+  status = !child                          ? STATUS_NO_MORE_ENTRIES
+           : klass == KeyFlagsInformation  ? STATUS_INVALID_PARAMETER
+                                           : key_info(child, klass, &o, &fixed);
+  unlock_key(body);
+  if (NT_SUCCESS(status))
+    status = out_finish(&o, fixed, info, length, returned);
+  if (cb_obj) {
+    status = CmpCallPostCallback(REG_NT_POST_ENUMERATE_KEY, cb_obj, status,
+                                 &pre, &cb_state);
+    ObDereferenceObject(cb_obj);
+  }
+  return status;
 }
 
 NTSTATUS NTAPI NtQueryValueKey(HANDLE key, PUNICODE_STRING name, ULONG klass, PVOID info, ULONG length,
@@ -1370,23 +1738,59 @@ NTSTATUS NTAPI NtQueryValueKey(HANDLE key, PUNICODE_STRING name, ULONG klass, PV
     return status;
 }
 
-NTSTATUS NTAPI NtEnumerateValueKey(HANDLE key, ULONG index, ULONG klass, PVOID info, ULONG length,
-                                   PULONG returned)
+NTSTATUS NTAPI NtEnumerateValueKey(HANDLE key, ULONG index, ULONG klass,
+                                   PVOID info, ULONG length, PULONG returned)
 {
-    CM_KEY_BODY *body;
-    CM_NODE *node;
-    NTSTATUS status = lock_key(key, KEY_QUERY_VALUE, &body, &node);
-    if (!NT_SUCCESS(status))
-        return status;
-    CmpLoadValues(node);
-    CM_VALUE *v = node->Values;
-    for (ULONG i = 0; v && i < index; i++)
-        v = v->Next;
-    OUT_BUFFER o;
-    ULONG fixed;
-    status = v ? value_info(v, klass, &o, &fixed) : STATUS_NO_MORE_ENTRIES;
-    unlock_key(body);
-    return NT_SUCCESS(status) ? out_finish(&o, fixed, info, length, returned) : status;
+  PVOID cb_obj = ref_key_for_cb(key);
+  REG_ENUMERATE_VALUE_KEY_INFO pre = {
+    .Object = cb_obj,
+    .Index = index,
+    .KeyValueInformationClass = klass,
+    .KeyValueInformation = info,
+    .Length = length,
+    .ResultLength = returned,
+  };
+  CM_CALL_STATE cb_state = {};
+  if (cb_obj) {
+    NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_ENUMERATE_VALUE_KEY, &pre,
+                                         &pre.CallContext, cb_obj,
+                                         &pre.ObjectContext, &cb_state);
+    if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+      ObDereferenceObject(cb_obj);
+      return STATUS_SUCCESS;
+    }
+    if (!NT_SUCCESS(cb_pre)) {
+      ObDereferenceObject(cb_obj);
+      return cb_pre;
+    }
+  }
+  CM_KEY_BODY *body;
+  CM_NODE *node;
+  NTSTATUS status = lock_key(key, KEY_QUERY_VALUE, &body, &node);
+  if (!NT_SUCCESS(status)) {
+    if (cb_obj) {
+      status = CmpCallPostCallback(REG_NT_POST_ENUMERATE_VALUE_KEY, cb_obj,
+                                   status, &pre, &cb_state);
+      ObDereferenceObject(cb_obj);
+    }
+    return status;
+  }
+  CmpLoadValues(node);
+  CM_VALUE *v = node->Values;
+  for (ULONG i = 0; v && i < index; i++)
+    v = v->Next;
+  OUT_BUFFER o;
+  ULONG fixed;
+  status = v ? value_info(v, klass, &o, &fixed) : STATUS_NO_MORE_ENTRIES;
+  unlock_key(body);
+  if (NT_SUCCESS(status))
+    status = out_finish(&o, fixed, info, length, returned);
+  if (cb_obj) {
+    status = CmpCallPostCallback(REG_NT_POST_ENUMERATE_VALUE_KEY, cb_obj,
+                                 status, &pre, &cb_state);
+    ObDereferenceObject(cb_obj);
+  }
+  return status;
 }
 
 typedef struct KEY_VALUE_ENTRY {
@@ -1457,16 +1861,42 @@ NTSTATUS NTAPI NtQueryMultipleValueKey(HANDLE key, KEY_VALUE_ENTRY *entries, ULO
             status = STATUS_INVALID_PARAMETER;
         if (NT_SUCCESS(status))
             status = KiCaptureUnicodeStringValue(&names[i], name);
+        if (NT_SUCCESS(status))
+            copy[i].ValueName = &names[i];
         if (!NT_SUCCESS(status))
             count = i;
     }
+    PVOID cb_obj = NT_SUCCESS(status) ? ref_key_for_cb(key) : nullptr;
+    REG_QUERY_MULTIPLE_VALUE_KEY_INFO pre = {
+      .Object = cb_obj,
+      .ValueEntries = copy ? copy : entries,
+      .EntryCount = count,
+      .ValueBuffer = buffer,
+      .BufferLength = &length,
+      .RequiredBufferLength = required_length,
+    };
+    CM_CALL_STATE cb_state = {};
+    BOOLEAN do_op = NT_SUCCESS(status);
+    if (cb_obj) {
+      NTSTATUS cb_pre = CmpCallPreCallback(
+          REG_NT_PRE_QUERY_MULTIPLE_VALUE_KEY, &pre, &pre.CallContext, cb_obj,
+          &pre.ObjectContext, &cb_state);
+      if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+        do_op = FALSE;
+        status = KiCopyToUser(buffer_length, &length, sizeof(length));
+      }
+      else if (!NT_SUCCESS(cb_pre)) {
+        do_op = FALSE;
+        status = cb_pre;
+      }
+    }
     CM_KEY_BODY *body;
     CM_NODE *node;
-    if (NT_SUCCESS(status))
+    if (do_op)
         status = lock_key(key, KEY_QUERY_VALUE, &body, &node);
     PUCHAR data = nullptr;
     ULONG used = 0;
-    if (NT_SUCCESS(status)) {
+    if (do_op && NT_SUCCESS(status)) {
         CmpLoadValues(node);
         required = 0;
         CM_VALUE **found = count ? ExAllocatePool2(POOL_FLAG_PAGED, count * sizeof(CM_VALUE *), KI_TAG('C', 'm', 'M', 'f'))
@@ -1480,7 +1910,9 @@ NTSTATUS NTAPI NtQueryMultipleValueKey(HANDLE key, KEY_VALUE_ENTRY *entries, ULO
                 break;
             }
             ULONG offset = (required + 3) & ~3u;
-            memset(&copy[i], 0, sizeof(copy[i]));
+            copy[i].DataLength = 0;
+            copy[i].DataOffset = 0;
+            copy[i].Type = 0;
             if (offset + (ULONG64)found[i]->DataLength <= length) {
                 copy[i].Type = found[i]->Type;
                 copy[i].DataLength = found[i]->DataLength;
@@ -1519,6 +1951,11 @@ NTSTATUS NTAPI NtQueryMultipleValueKey(HANDLE key, KEY_VALUE_ENTRY *entries, ULO
                 status = STATUS_BUFFER_OVERFLOW;
         }
     }
+    if (do_op && cb_obj)
+      status = CmpCallPostCallback(REG_NT_POST_QUERY_MULTIPLE_VALUE_KEY, cb_obj,
+                                   status, &pre, &cb_state);
+    if (cb_obj)
+      ObDereferenceObject(cb_obj);
     if (data)
         ExFreePool(data);
     for (ULONG i = 0; names && i < count; i++)
@@ -1785,14 +2222,36 @@ NTSTATUS NTAPI NtInitializeRegistry(USHORT flag)
 
 NTSTATUS NTAPI NtFlushKey(HANDLE key)
 {
-    CM_KEY_BODY *body;
-    CM_NODE *node;
-    NTSTATUS status = lock_key(key, 0, &body, &node);
-    if (!NT_SUCCESS(status))
-        return status;
+  PVOID cb_obj = ref_key_for_cb(key);
+  REG_FLUSH_KEY_INFO pre = {.Object = cb_obj};
+  CM_CALL_STATE cb_state = {};
+  if (cb_obj) {
+    NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_FLUSH_KEY, &pre,
+                                         &pre.CallContext, cb_obj,
+                                         &pre.ObjectContext, &cb_state);
+    if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+      ObDereferenceObject(cb_obj);
+      return STATUS_SUCCESS;
+    }
+    if (!NT_SUCCESS(cb_pre)) {
+      ObDereferenceObject(cb_obj);
+      return cb_pre;
+    }
+  }
+  CM_KEY_BODY *body;
+  CM_NODE *node;
+  NTSTATUS status = lock_key(key, 0, &body, &node);
+  if (NT_SUCCESS(status)) {
     BOOLEAN is_volatile = (node->Flags & (CM_NODE_VOLATILE | CM_NODE_APP_HIVE)) != 0;
     unlock_key(body);
-    return CmpJournalFlush(is_volatile);
+    status = CmpJournalFlush(is_volatile);
+  }
+  if (cb_obj) {
+    status = CmpCallPostCallback(REG_NT_POST_FLUSH_KEY, cb_obj, status, &pre,
+                                 &cb_state);
+    ObDereferenceObject(cb_obj);
+  }
+  return status;
 }
 
 #define ZW_WRAP(call)                                                                                             \
@@ -1991,7 +2450,7 @@ static void link_key(PCWSTR path, PCWSTR target)
 }
 
 /*
- * the files of the hive of the user in its profile. measured on windows 11 26100: NTUSER.DAT and its two logs are
+ * the files of the hive of the user in its profile. NTUSER.DAT and its two logs are
  * there, hidden, and the registry holds them open and shares nothing, so that a program opens them for their attributes
  * and gets STATUS_SHARING_VIOLATION when it asks to read. mime keeps the hive of the user as the default one and the
  * journal, so the file is a copy of the default hive that is made once and never read back.
@@ -2196,38 +2655,74 @@ NTSTATUS NTAPI NtLoadKeyEx(POBJECT_ATTRIBUTES target, POBJECT_ATTRIBUTES source,
     PWSTR source_path = source_oa.ObjectName ? terminated_name(source_oa.ObjectName) : nullptr;
     static const WCHAR below[] = L"\\REGISTRY\\A\\";
     CM_HIVE *hive = nullptr;
-    if (!target_path || !source_path)
+    BOOLEAN has_cb = CmpCallbacksPresent();
+    REG_LOAD_KEY_INFO pre = {
+      .Object = nullptr,
+      .KeyName = target_oa.ObjectName,
+      .SourceFile = source_oa.ObjectName,
+      .Flags = flags,
+      .TrustClassObject = nullptr,
+      .UserEvent = nullptr,
+      .DesiredAccess = access,
+      .RootHandle = root,
+    };
+    CM_CALL_STATE cb_state = {};
+    BOOLEAN do_op = TRUE;
+    if (has_cb) {
+      NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_LOAD_KEY, &pre,
+                                           &pre.CallContext, nullptr,
+                                           &pre.ObjectContext, &cb_state);
+      if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+        do_op = FALSE;
+        status = STATUS_SUCCESS;
+      }
+      else if (!NT_SUCCESS(cb_pre)) {
+        do_op = FALSE;
+        status = cb_pre;
+      }
+    }
+    if (do_op) {
+      if (!target_path || !source_path)
         status = STATUS_INSUFFICIENT_RESOURCES;
-    else if (target_oa.RootDirectory || wcslen(target_path) <= RTL_NUMBER_OF(below) - 1 ||
-             compare_names(target_path, RTL_NUMBER_OF(below) - 1, below, RTL_NUMBER_OF(below) - 1) != 0 ||
-             wcschr(target_path + RTL_NUMBER_OF(below) - 1, L'\\'))
+      else if (target_oa.RootDirectory ||
+               wcslen(target_path) <= RTL_NUMBER_OF(below) - 1 ||
+               compare_names(target_path, RTL_NUMBER_OF(below) - 1, below,
+                             RTL_NUMBER_OF(below) - 1) != 0 ||
+               wcschr(target_path + RTL_NUMBER_OF(below) - 1, L'\\'))
         status = STATUS_INVALID_PARAMETER;
-    else
+      else
         status = CmpOpenHive(source_path, &hive);
-    if (NT_SUCCESS(status)) {
+      if (NT_SUCCESS(status)) {
         ExAcquireFastMutex(&CmpLock);
         CM_NODE *node = CmpOpenPath(target_path, FALSE);
         if (node || !(node = CmpOpenPath(target_path, TRUE))) {
-            status = node ? STATUS_OBJECT_NAME_COLLISION : STATUS_INSUFFICIENT_RESOURCES;
-            ObDereferenceObject(hive->File);
-            ExFreePool(hive);
-        } else {
-            CM_HIVE_KEY key;
-            if (NT_SUCCESS(CmpReadKey(hive, hive->RootCell, &key)))
-                node->LastWrite = key.LastWrite;
-            node->Hive = hive;
-            node->Cell = hive->RootCell;
-            node->Flags = CM_NODE_APP_HIVE;
+          status = node ? STATUS_OBJECT_NAME_COLLISION
+                        : STATUS_INSUFFICIENT_RESOURCES;
+          ObDereferenceObject(hive->File);
+          ExFreePool(hive);
+        }
+        else {
+          CM_HIVE_KEY key;
+          if (NT_SUCCESS(CmpReadKey(hive, hive->RootCell, &key)))
+            node->LastWrite = key.LastWrite;
+          node->Hive = hive;
+          node->Cell = hive->RootCell;
+          node->Flags = CM_NODE_APP_HIVE;
         }
         PVOID body = nullptr;
         if (NT_SUCCESS(status))
-            status = new_body(node, &body);
+          status = new_body(node, &body);
         CmpUnlock();
-        HANDLE h;
+        HANDLE h = nullptr;
         if (NT_SUCCESS(status))
-            status = ObInsertObject(body, access ? access : KEY_ALL_ACCESS_, 0, &h);
+          status = ObInsertObject(body, access ? access : KEY_ALL_ACCESS_, 0,
+                                  &h);
         if (NT_SUCCESS(status))
-            status = ObStoreHandle(root, h);
+          status = ObStoreHandle(root, h);
+      }
+      if (has_cb)
+        status = CmpCallPostCallback(REG_NT_POST_LOAD_KEY, nullptr, status,
+                                     &pre, &cb_state);
     }
     if (target_path)
         ExFreePool(target_path);
@@ -2238,17 +2733,44 @@ NTSTATUS NTAPI NtLoadKeyEx(POBJECT_ATTRIBUTES target, POBJECT_ATTRIBUTES source,
     return status;
 }
 
+static NTSTATUS unload_key_notify(POBJECT_ATTRIBUTES target, HANDLE event)
+{
+  (void)event;
+  if (!CmpCallbacksPresent() || !target)
+    return STATUS_PRIVILEGE_NOT_HELD;
+  CM_KEY_BODY *body = nullptr;
+  NTSTATUS ref = CmpReferenceKeyByName(target, KeGetPreviousMode(), 0, &body);
+  if (!NT_SUCCESS(ref) || !body)
+    return STATUS_PRIVILEGE_NOT_HELD;
+  REG_UNLOAD_KEY_INFO pre = {.Object = body, .UserEvent = nullptr};
+  CM_CALL_STATE cb_state = {};
+  NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_UNLOAD_KEY, &pre,
+                                       &pre.CallContext, body,
+                                       &pre.ObjectContext, &cb_state);
+  NTSTATUS status = STATUS_PRIVILEGE_NOT_HELD;
+  if (cb_pre == STATUS_CALLBACK_BYPASS_)
+    status = STATUS_SUCCESS;
+  else if (!NT_SUCCESS(cb_pre))
+    status = cb_pre;
+  else
+    status = CmpCallPostCallback(REG_NT_POST_UNLOAD_KEY, body, status, &pre,
+                                 &cb_state);
+  ObDereferenceObject(body);
+  return status;
+}
+
 NTSTATUS NTAPI NtUnloadKey(POBJECT_ATTRIBUTES target)
 {
-    return STATUS_PRIVILEGE_NOT_HELD;
+  return unload_key_notify(target, nullptr);
 }
 
 NTSTATUS NTAPI NtUnloadKey2(POBJECT_ATTRIBUTES target, ULONG flags)
 {
-    return STATUS_PRIVILEGE_NOT_HELD;
+  (void)flags;
+  return unload_key_notify(target, nullptr);
 }
 
 NTSTATUS NTAPI NtUnloadKeyEx(POBJECT_ATTRIBUTES target, HANDLE event)
 {
-    return STATUS_PRIVILEGE_NOT_HELD;
+  return unload_key_notify(target, event);
 }

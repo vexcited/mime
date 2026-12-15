@@ -40,18 +40,25 @@ static struct {
 } KdpContext = {20, FALSE, nullptr};
 
 /*
- * the block code integrity fills with its checks, SeCiCallbacks of ntoskrnl 26300: 0x110 bytes, its size first and a
+ * the block code integrity fills with its checks, SeCiCallbacks of ntoskrnl: 0x110 bytes, its size first and a
  * version stamp last, as SepInitializeCodeIntegrity sets them. the kernel decides signing levels itself, in
  * se/siglevel.c, and calls none of the checks.
  */
 static ULONG64 SeCiCallbacks[0x110 / sizeof(ULONG64)];
 static PVOID SeCiPrivateApis[16];
 
-/* the table client licensing takes, 51 entries of 26300: four the kernel fills, the rest by its engine. the kernel
+/* the table client licensing takes, 51 entries: four the kernel fills, the rest by its engine. the kernel
  * routines are none here, so it is empty and sized as clipsp writes it. */
 static PVOID ExpClipCallbacks[0x1A0 / sizeof(PVOID)];
 
 static ULONG IopAutoReboot = 1;
+
+const ULONG64 *SeGetCiCallbacks(PULONG size_out)
+{
+  if (size_out)
+    *size_out = sizeof(SeCiCallbacks);
+  return SeCiCallbacks;
+}
 
 void ExpInitializeLibraries(void)
 {
@@ -143,6 +150,13 @@ void ExpCompleteLibraries(void)
 }
 
 #else
+
+const ULONG64 *SeGetCiCallbacks(PULONG size_out)
+{
+  if (size_out)
+    *size_out = 0;
+  return nullptr;
+}
 
 void ExpInitializeLibraries(void)
 {

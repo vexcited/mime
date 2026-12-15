@@ -4,6 +4,7 @@
 #define SYSTEM_BATTERY_STATE_LEVEL 5
 #define LAST_WAKE_TIME_LEVEL 14
 #define LAST_SLEEP_TIME_LEVEL 15
+#define SYSTEM_EXECUTION_STATE_LEVEL 16
 #define POWER_REQUEST_CREATE 43
 #define POWER_REQUEST_ACTION 44
 #define POWER_INFORMATION_INTERNAL 87
@@ -27,11 +28,13 @@ typedef struct POWER_REQUEST_ACTION_INPUT {
 
 static POBJECT_TYPE g_power_request_type;
 static KSPIN_LOCK g_power_lock;
+static LONG g_power_totals[POWER_REQUEST_KINDS];
 
 void ExpInitializePower(void)
 {
     OBJECT_TYPE_INITIALIZER init = {};
     init.ValidAccessMask = 0x1F0000;
+    init.DeleteProcedure = PopClosePowerRequest;
     ObSetGenericMapping(&init, 0x20000, 0x20000, 0x20000, 0x1F0000);
     g_power_request_type = ObCreateObjectType(L"PowerRequest", &init);
     KeInitializeSpinLock(&g_power_lock);
@@ -88,14 +91,21 @@ NTSTATUS PopChangePowerRequest(PVOID request, ULONG kind, BOOLEAN set)
     NTSTATUS status = STATUS_SUCCESS;
     KIRQL irql;
     KeAcquireSpinLock(&g_power_lock, &irql);
-    if (set && r->Counts[kind] == -1)
+    if (set && r->Counts[kind] == -1) {
         status = STATUS_INTEGER_OVERFLOW;
-    else if (set)
+    }
+    else if (set) {
         r->Counts[kind]++;
-    else if (r->Counts[kind])
+        g_power_totals[kind]++;
+    }
+    else if (r->Counts[kind]) {
         r->Counts[kind]--;
-    else
+        if (g_power_totals[kind] > 0)
+            g_power_totals[kind]--;
+    }
+    else {
         status = STATUS_NOT_SUPPORTED;
+    }
     KeReleaseSpinLock(&g_power_lock, irql);
     return status;
 }
@@ -115,9 +125,18 @@ NTSTATUS PopCreatePowerRequest(PVOID *request)
 /* what a closed request held goes with it. */
 void PopClosePowerRequest(PVOID request)
 {
+    POWER_REQUEST *r = request;
     KIRQL irql;
     KeAcquireSpinLock(&g_power_lock, &irql);
-    memset(request, 0, sizeof(POWER_REQUEST));
+    for (ULONG i = 0; i < POWER_REQUEST_KINDS; i++) {
+        if (r->Counts[i] > 0) {
+            if (g_power_totals[i] >= r->Counts[i])
+                g_power_totals[i] -= r->Counts[i];
+            else
+                g_power_totals[i] = 0;
+        }
+    }
+    memset(r, 0, sizeof(POWER_REQUEST));
     KeReleaseSpinLock(&g_power_lock, irql);
 }
 
@@ -181,6 +200,32 @@ static NTSTATUS last_sleep_wake_time(PVOID input, PVOID output, ULONG output_len
                                            : (memcpy(output, &time, sizeof(time)), STATUS_SUCCESS);
 }
 
+static NTSTATUS execution_state(PVOID input, ULONG input_length, PVOID output,
+                                ULONG output_length)
+{
+  if (input && input_length) {
+    if (!SepSinglePrivilegeCheck(SHUTDOWN_PRIVILEGE, KeGetPreviousMode()))
+      return STATUS_PRIVILEGE_NOT_HELD;
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (!output || !output_length)
+    return STATUS_INVALID_PARAMETER;
+  if (output_length < sizeof(ULONG))
+    return STATUS_BUFFER_TOO_SMALL;
+  ULONG state = 0;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_power_lock, &irql);
+  if (g_power_totals[1] > 0 || g_power_totals[3] > 0)
+    state |= 0x00000001u;
+  if (g_power_totals[0] > 0)
+    state |= 0x00000002u;
+  KeReleaseSpinLock(&g_power_lock, irql);
+  if (KeGetPreviousMode() == UserMode)
+    return KiCopyToUser(output, &state, sizeof(state));
+  memcpy(output, &state, sizeof(state));
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS power_internal(PVOID input, ULONG input_length, PVOID output, ULONG output_length)
 {
     ULONG hdr[2];
@@ -220,6 +265,8 @@ NTSTATUS NTAPI NtPowerInformation(ULONG level, PVOID input, ULONG input_length, 
     case LAST_WAKE_TIME_LEVEL:
     case LAST_SLEEP_TIME_LEVEL:
         return last_sleep_wake_time(input, output, output_length);
+    case SYSTEM_EXECUTION_STATE_LEVEL:
+        return execution_state(input, input_length, output, output_length);
     case POWER_REQUEST_CREATE:
         return create_request(input, input_length, output, output_length);
     case POWER_REQUEST_ACTION:

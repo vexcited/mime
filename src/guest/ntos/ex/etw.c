@@ -6,23 +6,52 @@
 #define ETW_QUERY_LOGGER 3
 #define ETW_UPDATE_LOGGER 4
 #define ETW_FLUSH_LOGGER 5
+#define ETW_INCREMENT_TRACE_FILE 6
+#define ETW_TRANSITION_TO_REALTIME 7
 #define ETW_REALTIME_CONNECT 11
+#define ETW_CREATE_ACTIVITY_ID 12
+#define ETW_WDI_DISPATCH_CONTROL 13
 #define ETW_REALTIME_DISCONNECT 14
 #define ETW_REGISTER_PROVIDER 15
 #define ETW_RECEIVE_NOTIFICATION 16
 #define ETW_SEND_DATA_BLOCK 17
+#define ETW_SEND_REPLY_DATA_BLOCK 18
+#define ETW_RECEIVE_REPLY_DATA_BLOCK 19
+#define ETW_WDI_UPDATE_SEM 20
 #define ETW_TRACE_GUID_LIST 21
 #define ETW_TRACE_GUID_INFO 22
 #define ETW_ENUMERATE_TRACE_GUIDS 23
+#define ETW_REGISTER_SECURITY_PROVIDER 24
 #define ETW_REFERENCE_TIME 25
+#define ETW_TRACK_PROVIDER_BINARY 26
 #define ETW_SET_NOTIFICATION_EVENT 27
+#define ETW_UPDATE_DISALLOW_LIST 28
+#define ETW_SET_PROVIDER_TRAITS 30
+#define ETW_USE_DESCRIPTOR_TYPE 31
+#define ETW_TRACE_GROUP_LIST 32
+#define ETW_TRACE_GROUP_INFO 33
+#define ETW_GET_DISALLOW_LIST 34
+#define ETW_SET_COMPRESSION_SETTINGS 35
+#define ETW_GET_COMPRESSION_SETTINGS 36
+#define ETW_UPDATE_PERIODIC_CAPTURE_STATE 37
+#define ETW_GET_PRIVATE_SESSION_HANDLE 38
+#define ETW_REGISTER_PRIVATE_SESSION 39
+#define ETW_QUERY_SESSION_DEMUX_OBJECT 40
+#define ETW_SET_PROVIDER_BINARY_TRACKING 41
 #define ETW_MAX_LOGGERS_CODE 42
+#define ETW_MAX_PMC_COUNTER 43
 #define ETW_USED_PROCESSOR_COUNT 44
+#define ETW_GET_PMC_OWNERSHIP 45
+#define ETW_GET_PMC_SESSIONS 46
+#define ETW_TRACK_PROVIDER_BINARY_V2 47
 #define ETW_WOW64_CALLER 0x80000000u
 #define ETW_REGISTRATION_SIZE 160
 #define ETW_REGISTRATION_HANDLE 24
 #define ETW_REGISTRATION_ALL_ACCESS 0x0804
 #define ETW_CONSUMER_ALL_ACCESS 0x0400
+#define ETW_DEMUX_ALL_ACCESS 0x0100
+#define ETW_MAX_PENDING_REPLIES 4
+#define STATUS_ETW_INVALID_TRAITS ((NTSTATUS)0xC0000102L)
 
 /* a provider of an enable that does not ignore keyword 0 is told keyword 0 is enabled, ntdll tests that bit. */
 #define EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0 0x10
@@ -30,6 +59,8 @@
 
 #define STATUS_WMI_INSTANCE_NOT_FOUND_ ((NTSTATUS)0xC0000296L)
 #define STATUS_WMI_GUID_NOT_FOUND_ ((NTSTATUS)0xC0000295L)
+#define STATUS_WMI_ALREADY_ENABLED_ ((NTSTATUS)0xC0000303L)
+#define STATUS_DRIVER_UNABLE_TO_LOAD_ ((NTSTATUS)0xC000026CL)
 
 /* the logger ids windows hands out start at 4, the ones below are the kernel's own. */
 #define ETW_MAX_LOGGERS 64
@@ -42,7 +73,6 @@
 #define LI_HANDLE 0x08
 #define LI_GUID 0x18
 #define LI_CLIENT_CONTEXT 0x28
-#define LI_FLAGS 0x2C
 #define LI_BUFFER_SIZE 0x30
 #define LI_MIN_BUFFERS 0x34
 #define LI_MAX_BUFFERS 0x38
@@ -69,12 +99,15 @@
 #define MODE_BUFFERING 0x400
 #define MODE_PRIVATE_LOGGER 0x800
 #define MODE_REAL_TIME 0x100
+#define MODE_BUFFER_INTERFACE 0x40000
 #define MODE_PERSIST_ON_HYBRID_SHUTDOWN 0x800000
+#define MODE_SYSTEM_LOGGER 0x2000000
 
 /* the notification packet of an enable, ETWP_NOTIFICATION_HEADER and TRACE_ENABLE_INFO after it. */
 #define NP_TYPE 0
 #define NP_SIZE 4
 #define NP_REPLY_REQUESTED 12
+#define NP_REPLY_INDEX 16
 #define NP_NOTIFYEE_COUNT 20
 #define NP_REG_INDEX 24
 #define NP_TARGET_PID 32
@@ -91,19 +124,30 @@
 #define NP_FILTERS 120
 #define NP_ENABLE_SIZE 0x78
 #define NP_HEADER_SIZE 0x48
+#define NP_PRIVATE_LOGGER_MIN 0xF8
 #define NOTIFICATION_ENABLE 3
+#define NOTIFICATION_PRIVATE_LOGGER 4
+#define NOTIFICATION_PRIVATE_LOGGER2 11
 
+#define EVENT_FILTER_TYPE_SCHEMATIZED 0x80000000u
 #define EVENT_FILTER_TYPE_PID 0x80000004u
 #define EVENT_FILTER_TYPE_EXECUTABLE_NAME 0x80000008u
 #define EVENT_FILTER_TYPE_PACKAGE_ID 0x80000010u
 #define EVENT_FILTER_TYPE_PACKAGE_APP_ID 0x80000020u
+#define EVENT_FILTER_TYPE_PAYLOAD 0x80000100u
 #define EVENT_FILTER_TYPE_EVENT_ID 0x80000200u
+#define EVENT_FILTER_TYPE_EVENT_NAME 0x80000400u
 #define EVENT_FILTER_TYPE_STACKWALK 0x80001000u
+#define EVENT_FILTER_TYPE_STACKWALK_NAME 0x80002000u
+#define EVENT_FILTER_TYPE_STACKWALK_LEVEL_KW 0x80004000u
+#define EVENT_FILTER_TYPE_CONTAINER 0x80008000u
 #define ETW_MAX_PIDS 8
 #define ETW_MAX_EVENT_IDS 64
+#define ETW_MAX_STACK_TRACE_IDS 256
+#define ETW_MAX_PMC_SOURCES 32
 #define ETW_IMAGE_CHARS 64
+#define MODE_FLUSH_TIMER_MS 0x10u
 
-/* the block of NtTraceEvent for EventWrite, read from ntdll and ntoskrnl 26300. */
 #define TE_PROPERTY 6
 #define TE_DESCRIPTOR 40
 #define TE_LEVEL 44
@@ -182,24 +226,34 @@ typedef struct ETW_GUID_ENTRY {
 } ETW_GUID_ENTRY;
 
 typedef struct ETW_REGISTRATION {
-    GUID Provider;
-    ULONG Kind;
-    ULONG64 Callback;
-    USHORT Index;
-    BOOLEAN Wow64;
-    HANDLE ProcessId;
-    WCHAR Image[ETW_IMAGE_CHARS];
-    ETW_GUID_ENTRY *Guid;
-    LIST_ENTRY GuidLink;
-    PVOID Kernel; /* the registration of EtwRegister this one stands for, see etwkm.c. */
+  GUID Provider;
+  ULONG Kind;
+  ULONG64 Callback;
+  USHORT Index;
+  BOOLEAN Wow64;
+  BOOLEAN IsReply;
+  BOOLEAN UseDescriptorType;
+  BOOLEAN TrackBinary;
+  BOOLEAN HasGroup;
+  GUID GroupGuid;
+  PUCHAR Traits;
+  USHORT TraitsSize;
+  HANDLE ProcessId;
+  WCHAR Image[ETW_IMAGE_CHARS];
+  ETW_GUID_ENTRY *Guid;
+  LIST_ENTRY GuidLink;
+  PVOID Kernel;
+  struct ETW_REGISTRATION *PendingReplies[ETW_MAX_PENDING_REPLIES];
+  LIST_ENTRY ReplyQueue;
+  KEVENT ReplyEvent;
 } ETW_REGISTRATION;
 
 typedef struct ETW_NOTIFICATION {
-    LIST_ENTRY Link;
-    ETW_REGISTRATION *Target;
-    BOOLEAN Wow64;
-    ULONG Size;
-    UCHAR Data[NP_ENABLE_SIZE];
+  LIST_ENTRY Link;
+  ETW_REGISTRATION *Target;
+  BOOLEAN Wow64;
+  ULONG Size;
+  UCHAR Data[];
 } ETW_NOTIFICATION;
 
 /* what the kernel keeps of a process for its providers: the event of its notification thread and what waits for it. */
@@ -250,6 +304,23 @@ typedef struct ETW_SESSION {
     BOOLEAN Appended;
     ULONG HeaderMode, HeaderClock, HeaderMax;
     ULONG64 HeaderStart;
+    GUID *DisallowedGuids;
+    USHORT DisallowedCount;
+    ULONG CompressionResumption, CompressionTarget, CompressionMode;
+    BOOLEAN TrackProviderBinary;
+    ULONG GroupMasks[8];
+    ULONG SystemEventFlags;
+    BOOLEAN StackCaching;
+    USHORT PoolTagCount;
+    ULONG PoolTags[4];
+    USHORT ObjectTypeCount;
+    ULONG ObjectTypes[4];
+    ULONG LbrOptions;
+    USHORT LbrEventCount;
+    USHORT LbrEvents[4];
+    USHORT StackTraceCount;
+    USHORT StackTraceIds[ETW_MAX_STACK_TRACE_IDS];
+    SD_BLOB *SecurityDescriptor;
 } ETW_SESSION;
 
 typedef struct ETW_CONSUMER {
@@ -263,12 +334,70 @@ typedef struct ETW_CONSUMER {
     ULONG SpaceSize;
 } ETW_CONSUMER;
 
-static POBJECT_TYPE g_registration_type, g_consumer_type;
-static KGUARDED_MUTEX g_lock;
-static LIST_ENTRY g_guids, g_processes;
+typedef struct ETW_DEMUX_ENTRY {
+  LIST_ENTRY Link;
+  ULONG ProcessId;
+  USHORT SessionId;
+  USHORT TraceHandle;
+  USHORT Cookie;
+} ETW_DEMUX_ENTRY;
+
+static POBJECT_TYPE g_registration_type, g_consumer_type, g_demux_type;
+static KGUARDED_MUTEX g_lock, g_autologger_lock;
+static LONG g_autologgers_started;
+static LIST_ENTRY g_guids, g_processes, g_demux_entries;
+static SD_BLOB *g_etw_default_sd;
+
+static SD_BLOB *etw_default_sd(void)
+{
+  if (!g_etw_default_sd) {
+    static const UCHAR local_svc[12] = {1, 1, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0};
+    static const UCHAR net_svc[12] = {1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0};
+    const SD_ACE aces[5] = {
+      {0, 0x001FFFFFu, SeSidSystem},
+      {0, 0x00000800u, SeSidUsers},
+      {0, 0x011FFFFFu, SeSidAdministrators},
+      {0, 0x001FFFFFu, local_svc},
+      {0, 0x001FFFFFu, net_svc},
+    };
+    SeSdBuild(SeSidAdministrators, SeSidAdministrators, 0, aces, 5,
+              &g_etw_default_sd);
+  }
+  return g_etw_default_sd;
+}
+
 static ETW_SESSION *g_sessions[ETW_SESSION_SLOTS];
 static KEVENT g_wake;
 static HANDLE g_logger_thread;
+static HANDLE g_security_provider_pid;
+static USHORT g_demux_cookie;
+static USHORT g_private_handle_next = 0x40;
+static ULONG g_profile_interval = 10000;
+static ULONG g_spinlock_spin = 1;
+static ULONG g_spinlock_acquire = 1000;
+static ULONG g_spinlock_contention = 1;
+static ULONG g_spinlock_hold = 0;
+static ULONG g_eresource_release = 1000;
+static ULONG g_eresource_contention = 1;
+static ULONG g_eresource_timeout = 1;
+static ULONG g_pmc_profile_count;
+static ULONG g_pmc_profile_sources[ETW_MAX_PMC_SOURCES];
+
+static const GUID g_system_trace_guid = {
+  0x9e814aad, 0x3204, 0x11d2, {0x9a, 0x82, 0x00, 0x60, 0x08, 0xa8, 0x69, 0x39}
+};
+static const GUID g_global_logger_guid = {
+  0xe8908abc, 0xaa84, 0x11d2, {0x9a, 0x93, 0x00, 0x80, 0x5f, 0x85, 0xd7, 0xc6}
+};
+static const GUID g_ckcl_guid = {
+  0x54dea73a, 0xed1f, 0x42a4, {0xaf, 0x71, 0x3e, 0x63, 0xd0, 0x56, 0xf1, 0x74}
+};
+static const GUID g_security_logger_guid = {
+  0x0e66e20b, 0xb802, 0xba6a, {0x92, 0x72, 0x31, 0x19, 0x9d, 0x0e, 0xd2, 0x95}
+};
+static const GUID g_private_logger_guid = {
+  0x3595ab5c, 0x042a, 0x4c8e, {0xb9, 0x42, 0x2d, 0x05, 0x9b, 0xfe, 0xb1, 0xb1}
+};
 
 static void lock(void)
 {
@@ -514,26 +643,37 @@ static ETW_PROCESS *find_process(HANDLE pid, BOOLEAN create)
     return p;
 }
 
-/* queues the packet for the notification thread of the process of the registration, and wakes it. */
-static void notify(ETW_REGISTRATION *r, const UCHAR *packet)
-{
-    if (r->Kernel) {
-        EtwpQueueKernelEnable(r->Kernel, (const GUID *)(packet + NP_SOURCE), get32(packet, NP_IS_ENABLED),
-                              get16(packet, NP_LOGGER), packet[NP_LEVEL], get32(packet, NP_PROPERTY),
-                              get64(packet, NP_ANY), get64(packet, NP_ALL));
-        return;
+static BOOLEAN queue_packet(ETW_REGISTRATION *r, const UCHAR *packet,
+                            ULONG size) {
+  if (r->Kernel) {
+    if (size >= NP_ENABLE_SIZE &&
+        get32(packet, NP_TYPE) == NOTIFICATION_ENABLE) {
+      EtwpQueueKernelEnable(r->Kernel, (const GUID *)(packet + NP_SOURCE),
+                            get32(packet, NP_IS_ENABLED),
+                            get16(packet, NP_LOGGER), packet[NP_LEVEL],
+                            get32(packet, NP_PROPERTY), get64(packet, NP_ANY),
+                            get64(packet, NP_ALL));
     }
-    ETW_PROCESS *p = find_process(r->ProcessId, TRUE);
-    ETW_NOTIFICATION *n = p ? ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*n), ETW_TAG) : nullptr;
-    if (!n)
-        return;
-    n->Target = r;
-    n->Wow64 = r->Wow64;
-    n->Size = NP_ENABLE_SIZE;
-    memcpy(n->Data, packet, NP_ENABLE_SIZE);
-    InsertTailList(&p->Queue, &n->Link);
-    if (p->Event)
-        KeSetEvent(p->Event, 0, FALSE);
+    return TRUE;
+  }
+  ETW_PROCESS *p = find_process(r->ProcessId, TRUE);
+  ETW_NOTIFICATION *n = p ? ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                            sizeof(*n) + size, ETW_TAG)
+                          : nullptr;
+  if (!n)
+    return FALSE;
+  n->Target = r;
+  n->Wow64 = r->Wow64;
+  n->Size = size;
+  memcpy(n->Data, packet, size);
+  InsertTailList(&p->Queue, &n->Link);
+  if (p->Event)
+    KeSetEvent(p->Event, 0, FALSE);
+  return TRUE;
+}
+
+static void notify(ETW_REGISTRATION *r, const UCHAR *packet) {
+  queue_packet(r, packet, NP_ENABLE_SIZE);
 }
 
 /* tells every registration of the provider in the processes the enable reaches what it is enabled for now. */
@@ -551,24 +691,43 @@ static void notify_guid(ETW_GUID_ENTRY *g, USHORT logger, ULONG control, const G
     }
 }
 
-static void registration_delete(PVOID object)
-{
-    ETW_REGISTRATION *r = object;
-    if (!r->Guid)
-        return;
-    lock();
-    RemoveEntryList(&r->GuidLink);
-    ETW_PROCESS *p = find_process(r->ProcessId, FALSE);
-    for (LIST_ENTRY *e = p ? p->Queue.Flink : nullptr; p && e != &p->Queue;) {
+static void registration_delete(PVOID object) {
+  ETW_REGISTRATION *r = object;
+  ETW_REGISTRATION *pending[ETW_MAX_PENDING_REPLIES] = {};
+  lock();
+  if (r->IsReply) {
+    while (!IsListEmpty(&r->ReplyQueue)) {
+      ETW_NOTIFICATION *n = CONTAINING_RECORD(RemoveHeadList(&r->ReplyQueue),
+                                              ETW_NOTIFICATION, Link);
+      ExFreePool(n);
+    }
+  }
+  else {
+    for (ULONG i = 0; i < ETW_MAX_PENDING_REPLIES; i++) {
+      pending[i] = r->PendingReplies[i];
+      r->PendingReplies[i] = nullptr;
+    }
+    if (r->Guid) {
+      RemoveEntryList(&r->GuidLink);
+      ETW_PROCESS *p = find_process(r->ProcessId, FALSE);
+      for (LIST_ENTRY *e = p ? p->Queue.Flink : nullptr; p && e != &p->Queue;) {
         ETW_NOTIFICATION *n = CONTAINING_RECORD(e, ETW_NOTIFICATION, Link);
         e = e->Flink;
         if (n->Target == r) {
-            RemoveEntryList(&n->Link);
-            ExFreePool(n);
+          RemoveEntryList(&n->Link);
+          ExFreePool(n);
         }
+      }
+      drop_guid_if_unused(r->Guid);
     }
-    drop_guid_if_unused(r->Guid);
-    unlock();
+  }
+  unlock();
+  for (ULONG i = 0; i < ETW_MAX_PENDING_REPLIES; i++) {
+    if (pending[i])
+      ObDereferenceObject(pending[i]);
+  }
+  if (r->Traits)
+    ExFreePool(r->Traits);
 }
 
 /*
@@ -659,65 +818,68 @@ static NTSTATUS set_notification_event(PVOID in, ULONG in_len)
     return STATUS_SUCCESS;
 }
 
-/*
- * EtwpReceiveNotification: the oldest packet for a registration of the calling kind, 32 or 64 bit, with the index of
- * its registration at 24. STATUS_MORE_ENTRIES when others wait, STATUS_BUFFER_TOO_SMALL with the size when it does not
- * fit, STATUS_NO_MORE_ENTRIES when none waits.
- */
-static NTSTATUS receive_notification(PVOID out, ULONG out_len, PULONG returned, BOOLEAN wow64)
-{
-    UCHAR packet[NP_ENABLE_SIZE];
-    ULONG size = 0;
-    BOOLEAN more = FALSE;
-    lock();
-    ETW_PROCESS *p = find_process(PsGetCurrentProcessId(), FALSE);
-    ETW_NOTIFICATION *found = nullptr;
-    for (LIST_ENTRY *e = p ? p->Queue.Flink : nullptr; p && e != &p->Queue; e = e->Flink) {
-        ETW_NOTIFICATION *n = CONTAINING_RECORD(e, ETW_NOTIFICATION, Link);
-        if (n->Wow64 != wow64)
-            continue;
-        if (!found)
-            found = n;
-        else
-            more = TRUE;
-    }
-    if (found) {
-        size = found->Size;
-        if (size <= out_len) {
-            memcpy(packet, found->Data, size);
-            RemoveEntryList(&found->Link);
-            ExFreePool(found);
-        }
-    }
-    unlock();
+static NTSTATUS receive_notification(PVOID out, ULONG out_len, PULONG returned,
+                                     BOOLEAN wow64) {
+  ULONG size = 0;
+  BOOLEAN more = FALSE;
+  ETW_NOTIFICATION *taken = nullptr;
+  lock();
+  ETW_PROCESS *p = find_process(PsGetCurrentProcessId(), FALSE);
+  ETW_NOTIFICATION *found = nullptr;
+  for (LIST_ENTRY *e = p ? p->Queue.Flink : nullptr; p && e != &p->Queue;
+       e = e->Flink) {
+    ETW_NOTIFICATION *n = CONTAINING_RECORD(e, ETW_NOTIFICATION, Link);
+    if (n->Wow64 != wow64)
+      continue;
     if (!found)
-        return STATUS_NO_MORE_ENTRIES;
-    if (returned && !NT_SUCCESS(KiCopyToUser(returned, &size, sizeof(size))))
-        return STATUS_ACCESS_VIOLATION;
-    if (size > out_len)
-        return STATUS_BUFFER_TOO_SMALL;
-    if (!NT_SUCCESS(KiCopyToUser(out, packet, size)))
-        return STATUS_ACCESS_VIOLATION;
-    return more ? STATUS_MORE_ENTRIES : STATUS_SUCCESS;
+      found = n;
+    else
+      more = TRUE;
+  }
+  if (found) {
+    size = found->Size;
+    if (size <= out_len) {
+      RemoveEntryList(&found->Link);
+      taken = found;
+    }
+  }
+  unlock();
+  if (!found)
+    return STATUS_NO_MORE_ENTRIES;
+  if (returned && !NT_SUCCESS(KiCopyToUser(returned, &size, sizeof(size)))) {
+    if (taken)
+      ExFreePool(taken);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  if (!taken)
+    return STATUS_BUFFER_TOO_SMALL;
+  NTSTATUS status = KiCopyToUser(out, taken->Data, size);
+  ExFreePool(taken);
+  if (!NT_SUCCESS(status))
+    return STATUS_ACCESS_VIOLATION;
+  return more ? STATUS_MORE_ENTRIES : STATUS_SUCCESS;
 }
 
-static void process_notify(HANDLE parent, HANDLE pid, BOOLEAN create)
-{
-    if (create)
-        return;
-    lock();
-    ETW_PROCESS *p = find_process(pid, FALSE);
-    if (p) {
-        RemoveEntryList(&p->Link);
-        while (!IsListEmpty(&p->Queue))
-            ExFreePool(CONTAINING_RECORD(RemoveHeadList(&p->Queue), ETW_NOTIFICATION, Link));
+static void process_notify(HANDLE parent, HANDLE pid, BOOLEAN create) {
+  if (create)
+    return;
+  lock();
+  if (g_security_provider_pid == pid)
+    g_security_provider_pid = nullptr;
+  ETW_PROCESS *p = find_process(pid, FALSE);
+  if (p) {
+    RemoveEntryList(&p->Link);
+    while (!IsListEmpty(&p->Queue)) {
+      ExFreePool(
+          CONTAINING_RECORD(RemoveHeadList(&p->Queue), ETW_NOTIFICATION, Link));
     }
-    unlock();
-    if (p) {
-        if (p->Event)
-            ObDereferenceObject(p->Event);
-        ExFreePool(p);
-    }
+  }
+  unlock();
+  if (p) {
+    if (p->Event)
+      ObDereferenceObject(p->Event);
+    ExFreePool(p);
+  }
 }
 
 /* ------------------------------------------------------------------ sessions */
@@ -729,7 +891,9 @@ static WCHAR upcase(WCHAR c)
 
 static ETW_SESSION *session_by_id(ULONG id)
 {
-    return id < ETW_SESSION_SLOTS ? g_sessions[id] : nullptr;
+  if (id == 0xFFFFu)
+    id = 0;
+  return id < ETW_SESSION_SLOTS ? g_sessions[id] : nullptr;
 }
 
 static ETW_SESSION *session_by_name(const WCHAR *name, USHORT length)
@@ -761,7 +925,6 @@ static ETW_BUFFER *new_buffer(ETW_SESSION *s)
 
 /* ------------------------------------------------------------------ log files */
 
-#define BH_PROCESSOR 40
 #define BH_STATE 44
 #define BUFFER_TYPE_HEADER 4
 #define SYSTEM_HEADER_SIZE 32
@@ -895,7 +1058,7 @@ static void query_time_zone(UCHAR *tz)
 }
 
 /*
- * the first buffer of a log file, measured on windows 11 26300: the TRACE_LOGFILE_HEADER as a system event of
+ * the first buffer of a log file: the TRACE_LOGFILE_HEADER as a system event of
  * EventTraceGuid with the names of the session and the file after it, then an extension event of 48 bytes of zeros.
  */
 static void write_header(ETW_SESSION *s, ULONG64 end_time)
@@ -1270,6 +1433,8 @@ static void NTAPI logger_thread(PVOID context)
     for (;;) {
         LARGE_INTEGER timeout = {.QuadPart = -wait};
         KeWaitForSingleObject(&g_wake, Executive, KernelMode, FALSE, &timeout);
+        if (!__atomic_load_n(&g_autologgers_started, __ATOMIC_ACQUIRE))
+          EtwStartAutoLoggers();
         EtwpDrainKernelEvents();
         lock();
         ULONG64 now = qpc(), f = frequency(), next = f / 4;
@@ -1277,7 +1442,9 @@ static void NTAPI logger_thread(PVOID context)
             ETW_SESSION *s = g_sessions[i];
             if (!s)
                 continue;
-            ULONG64 age = (ULONG64)s->FlushTimer * 2 * f;
+            ULONG64 age = (s->LogFileMode & MODE_FLUSH_TIMER_MS)
+                            ? (ULONG64)s->FlushTimer * f / 1000ULL
+                            : (ULONG64)s->FlushTimer * 2 * f;
             if (age && s->Current && s->Current->Offset > BUFFER_HEADER_SIZE && now - s->Current->First >= age) {
                 seal(s, s->Current);
                 s->Current = nullptr;
@@ -1298,27 +1465,73 @@ static void NTAPI logger_thread(PVOID context)
     }
 }
 
+static const ULONG g_enable_flag_map[8][2] = {
+  {0x00000010u, 0x20000004u},
+  {0x00000020u, 0x20000080u},
+  {0x00000040u, 0x20004000u},
+  {0x00000080u, 0x40000040u},
+  {0x00800000u, 0x20000010u},
+  {0x01000000u, 0x20000002u},
+  {0x00004000u, 0x20008000u},
+  {0x00000800u, 0x20000200u},
+};
+
+static void apply_enable_flag_map_forward(ULONG masks[8])
+{
+  for (ULONG i = 0; i < 8; i++) {
+    ULONG src = g_enable_flag_map[i][0];
+    ULONG dst = g_enable_flag_map[i][1];
+    if (masks[src >> 29] & src & 0x1FFFFFFFu)
+      masks[dst >> 29] |= dst & 0x1FFFFFFFu;
+  }
+  if (masks[1] & 0x11u)
+    masks[0] |= 0x200u;
+}
+
+static void apply_enable_flag_map_reverse(ULONG masks[8])
+{
+  for (ULONG i = 0; i < 8; i++) {
+    ULONG dst = g_enable_flag_map[i][1];
+    ULONG src = g_enable_flag_map[i][0];
+    if (masks[dst >> 29] & dst & 0x1FFFFFFFu)
+      masks[src >> 29] |= src & 0x1FFFFFFFu;
+  }
+}
+
 static void fill_info(ETW_SESSION *s, UCHAR *info)
 {
-    put64(info, LI_HANDLE, s->Id);
-    memcpy(info + LI_GUID, &s->Guid, sizeof(GUID));
-    put32(info, LI_CLIENT_CONTEXT, s->ClientContext);
-    put32(info, LI_BUFFER_SIZE, s->BufferKb);
-    put32(info, LI_MIN_BUFFERS, s->MinimumBuffers);
-    put32(info, LI_MAX_BUFFERS, s->MaximumBuffers);
-    put32(info, LI_MAX_FILE_SIZE, s->MaximumFileSize);
-    put32(info, LI_MODE, s->LogFileMode);
-    put32(info, LI_FLUSH_TIMER, s->FlushTimer);
-    put32(info, LI_ENABLE_FLAGS, s->EnableFlags);
-    put32(info, LI_AGE_LIMIT, (ULONG)s->AgeLimit);
-    put32(info, LI_NUMBER_OF_BUFFERS, s->MinimumBuffers);
-    put32(info, LI_FREE_BUFFERS, s->MinimumBuffers - (s->Current ? 1 : 0));
-    put32(info, LI_EVENTS_LOST, s->EventsLost);
-    put32(info, LI_BUFFERS_WRITTEN, s->BuffersWritten);
-    put32(info, LI_LOG_BUFFERS_LOST, 0);
-    put32(info, LI_REALTIME_LOST, s->RealTimeBuffersLost);
-    put64(info, LI_THREAD_ID, g_logger_thread ? (ULONG64)(ULONG_PTR)PsGetThreadId((PETHREAD)g_logger_thread) : 0);
-    put32(info, LI_CONSUMER_COUNT, s->ConsumerCount);
+  ULONG enable_flags = 0;
+  if (s->LogFileMode & MODE_SYSTEM_LOGGER) {
+    ULONG masks[8];
+    memcpy(masks, s->GroupMasks, sizeof(masks));
+    apply_enable_flag_map_reverse(masks);
+    enable_flags = masks[0];
+  }
+  else {
+    enable_flags = s->EnableFlags;
+  }
+  put64(info, LI_HANDLE, s->Id ? (ULONG64)s->Id : 0xFFFFull);
+  memcpy(info + LI_GUID, &s->Guid, sizeof(GUID));
+  put32(info, LI_CLIENT_CONTEXT, s->ClientContext);
+  put32(info, LI_BUFFER_SIZE, s->BufferKb);
+  put32(info, LI_MIN_BUFFERS, s->MinimumBuffers);
+  put32(info, LI_MAX_BUFFERS, s->MaximumBuffers);
+  put32(info, LI_MAX_FILE_SIZE, s->MaximumFileSize);
+  put32(info, LI_MODE, s->LogFileMode);
+  put32(info, LI_FLUSH_TIMER, s->FlushTimer);
+  put32(info, LI_ENABLE_FLAGS, enable_flags);
+  put32(info, LI_AGE_LIMIT, (ULONG)s->AgeLimit);
+  put32(info, LI_NUMBER_OF_BUFFERS, s->MinimumBuffers);
+  put32(info, LI_FREE_BUFFERS, s->MinimumBuffers - (s->Current ? 1 : 0));
+  put32(info, LI_EVENTS_LOST, s->EventsLost);
+  put32(info, LI_BUFFERS_WRITTEN, s->BuffersWritten);
+  put32(info, LI_LOG_BUFFERS_LOST, 0);
+  put32(info, LI_REALTIME_LOST, s->RealTimeBuffersLost);
+  put64(info, LI_THREAD_ID,
+        g_logger_thread
+          ? (ULONG64)(ULONG_PTR)PsGetThreadId((PETHREAD)g_logger_thread)
+          : 0);
+  put32(info, LI_CONSUMER_COUNT, s->ConsumerCount);
 }
 
 /* the name of a UNICODE_STRING of the block of the caller, whose buffer points in its memory. */
@@ -1342,22 +1555,35 @@ static NTSTATUS read_name(const UCHAR *info, ULONG at, WCHAR *name, USHORT *leng
 /* writes the name of the session into the LoggerName of the block, BUFFER_OVERFLOW with the room needed when short. */
 static NTSTATUS write_name(ETW_SESSION *s, UCHAR *info)
 {
-    USHORT room = get16(info, LI_LOGGER_NAME + 2);
-    ULONG64 buffer = get64(info, LI_LOGGER_NAME + 8);
-    USHORT bytes = s->NameLength * 2;
-    put16(info, LI_LOG_FILE_NAME, 0);
-    if (!buffer || room < bytes + 2) {
-        put16(info, LI_LOGGER_NAME, 0);
-        put16(info, LI_LOGGER_NAME + 2, bytes + 2);
-        return STATUS_BUFFER_OVERFLOW;
-    }
-    WCHAR text[257];
-    memcpy(text, s->Name, bytes);
-    text[s->NameLength] = 0;
-    if (!NT_SUCCESS(KiCopyToUser((PVOID)(ULONG_PTR)buffer, text, bytes + 2)))
+  USHORT room = get16(info, LI_LOGGER_NAME + 2);
+  ULONG64 buffer = get64(info, LI_LOGGER_NAME + 8);
+  USHORT bytes = s->NameLength * 2;
+  put16(info, LI_LOG_FILE_NAME, 0);
+  if (s->FileNameLength) {
+    USHORT froom = get16(info, LI_LOG_FILE_NAME + 2);
+    ULONG64 fbuf = get64(info, LI_LOG_FILE_NAME + 8);
+    USHORT fbytes = s->FileNameLength * 2;
+    if (fbuf && froom >= fbytes + 2) {
+      WCHAR ftext[261];
+      memcpy(ftext, s->FileName, fbytes);
+      ftext[s->FileNameLength] = 0;
+      if (!NT_SUCCESS(KiCopyToUser((PVOID)(ULONG_PTR)fbuf, ftext, fbytes + 2)))
         return STATUS_ACCESS_VIOLATION;
-    put16(info, LI_LOGGER_NAME, bytes);
-    return STATUS_SUCCESS;
+      put16(info, LI_LOG_FILE_NAME, fbytes);
+    }
+  }
+  if (!buffer || room < bytes + 2) {
+    put16(info, LI_LOGGER_NAME, 0);
+    put16(info, LI_LOGGER_NAME + 2, bytes + 2);
+    return STATUS_BUFFER_OVERFLOW;
+  }
+  WCHAR text[257];
+  memcpy(text, s->Name, bytes);
+  text[s->NameLength] = 0;
+  if (!NT_SUCCESS(KiCopyToUser((PVOID)(ULONG_PTR)buffer, text, bytes + 2)))
+    return STATUS_ACCESS_VIOLATION;
+  put16(info, LI_LOGGER_NAME, bytes);
+  return STATUS_SUCCESS;
 }
 
 static void disable_all(ETW_SESSION *s)
@@ -1390,281 +1616,903 @@ static void detach_consumers(ETW_SESSION *s)
     s->ConsumerCount = 0;
 }
 
-static NTSTATUS logger_control(ULONG code, PVOID in, ULONG in_len, PVOID out, ULONG out_len, PULONG returned,
-                               BOOLEAN wow64)
-{
-    if (in_len < LI_SIZE || out_len < LI_SIZE || !in || !out)
-        return STATUS_INVALID_PARAMETER;
-    UCHAR info[LI_SIZE];
-    if (!NT_SUCCESS(KiCopyFromUser(info, in, LI_SIZE)))
-        return STATUS_ACCESS_VIOLATION;
-    WCHAR name[256], file[256];
-    USHORT name_length, file_length = 0;
-    NTSTATUS status = read_name(info, LI_LOGGER_NAME, name, &name_length);
-    if (NT_SUCCESS(status) && (code == ETW_START_LOGGER || code == ETW_UPDATE_LOGGER))
-        status = read_name(info, LI_LOG_FILE_NAME, file, &file_length);
-    if (!NT_SUCCESS(status))
-        return status;
-    USHORT id = (USHORT)get64(info, LI_HANDLE);
-    if (code != ETW_QUERY_LOGGER && !control_allowed())
-        return STATUS_ACCESS_DENIED;
-    lock();
-    ETW_SESSION *s = nullptr;
-    if (code == ETW_START_LOGGER) {
-        ULONG mode = get32(info, LI_MODE);
-        if (!name_length) {
-            status = STATUS_INVALID_PARAMETER;
-        } else if (session_by_name(name, name_length)) {
-            status = STATUS_OBJECT_NAME_COLLISION;
-        } else if (!(mode & (MODE_REAL_TIME | MODE_BUFFERING)) && !file_length) {
-            /* measured on windows 11: a session that keeps nothing in memory needs a file to log to. */
-            status = STATUS_OBJECT_PATH_SYNTAX_BAD;
-        } else if (((mode & MODE_FILE_SEQUENTIAL) && (mode & MODE_FILE_CIRCULAR)) ||
-                   ((mode & (MODE_FILE_CIRCULAR | MODE_FILE_NEWFILE)) && !get32(info, LI_MAX_FILE_SIZE)) ||
-                   ((mode & MODE_BUFFERING) && file_length) ||
-                   ((mode & MODE_FILE_APPEND) && (mode & (MODE_REAL_TIME | MODE_FILE_CIRCULAR | MODE_FILE_NEWFILE))) ||
-                   ((mode & MODE_FILE_NEWFILE) && (mode & MODE_FILE_CIRCULAR))) {
-            status = STATUS_INVALID_PARAMETER;
-        } else {
-            /* measured on windows 11: a renewed file is a sequential one. */
-            if (mode & MODE_FILE_NEWFILE)
-                mode |= MODE_FILE_SEQUENTIAL;
-            /* a buffered session keeps its buffers in memory and is no real-time one. */
-            if (mode & MODE_BUFFERING)
-                mode &= ~MODE_REAL_TIME;
-            BOOLEAN private_logger = (mode & MODE_PRIVATE_LOGGER) != 0;
-            ULONG first = private_logger ? ETW_MAX_LOGGERS : ETW_FIRST_LOGGER;
-            ULONG last = private_logger ? ETW_SESSION_SLOTS : ETW_MAX_LOGGERS;
-            ULONG free_id = first;
-            while (free_id < last && g_sessions[free_id])
-                free_id++;
-            s = free_id < last ? ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*s), ETW_TAG) : nullptr;
-            if (!s) {
-                status = free_id < last ? STATUS_NO_MEMORY : STATUS_NO_MORE_ENTRIES;
-            } else {
-                ULONG cpus = KeNumberProcessors ? KeNumberProcessors : 1;
-                s->Id = (USHORT)free_id;
-                s->NameLength = name_length;
-                memcpy(s->Name, name, name_length * 2);
-                memcpy(&s->Guid, info + LI_GUID, sizeof(GUID));
-                /* measured on windows 11: the buffers of a private logger are of 4 KB, it keeps its mode as given. */
-                s->BufferKb = get32(info, LI_BUFFER_SIZE) ? get32(info, LI_BUFFER_SIZE) : private_logger ? 4 : 64;
-                if (s->BufferKb < 4)
-                    s->BufferKb = 4;
-                if (s->BufferKb > 1024)
-                    s->BufferKb = 1024;
-                s->MinimumBuffers = get32(info, LI_MIN_BUFFERS) > 2 * cpus ? get32(info, LI_MIN_BUFFERS) : 2 * cpus;
-                s->MaximumBuffers = get32(info, LI_MAX_BUFFERS) > s->MinimumBuffers ? get32(info, LI_MAX_BUFFERS)
-                                                                                     : s->MinimumBuffers + 22;
-                s->MaximumFileSize = get32(info, LI_MAX_FILE_SIZE);
-                s->LogFileMode = private_logger ? mode : mode | MODE_PERSIST_ON_HYBRID_SHUTDOWN;
-                /* measured on windows 11: a real-time session flushes every second, one to a file only when full. */
-                s->FlushTimer = get32(info, LI_FLUSH_TIMER) ? get32(info, LI_FLUSH_TIMER) : (mode & MODE_REAL_TIME) ? 1 : 0;
-                s->Wow64 = wow64 || PspIsWow64Process(PsCurrentProcess());
-                s->StarterThread = PsGetCurrentThreadId();
-                s->StarterProcess = PsGetCurrentProcessId();
-                s->StartQpc = qpc();
-                LARGE_INTEGER now;
-                KeQuerySystemTime(&now);
-                s->StartTime = (ULONG64)now.QuadPart;
-                memcpy(s->FileName, file, file_length * sizeof(WCHAR));
-                s->FileNameLength = file_length;
-                s->FileNumber = 1;
-                s->EnableFlags = get32(info, LI_ENABLE_FLAGS);
-                s->ClientContext = get32(info, LI_CLIENT_CONTEXT) ? get32(info, LI_CLIENT_CONTEXT) : 1;
-                s->AgeLimit = (LONG)get32(info, LI_AGE_LIMIT);
-                s->LastFlush = qpc();
-                InitializeListHead(&s->Ready);
-                InitializeListHead(&s->Consumers);
-                if (file_length && !(mode & MODE_BUFFERING))
-                    status = open_log_file(s);
-                if (NT_SUCCESS(status)) {
-                    g_sessions[free_id] = s;
-                } else {
-                    ExFreePool(s);
-                    s = nullptr;
-                }
-            }
-        }
-    } else {
-        s = id && id != 0xFFFF ? session_by_id(id) : name_length ? session_by_name(name, name_length) : nullptr;
-        if (!s)
-            status = STATUS_WMI_INSTANCE_NOT_FOUND_;
-    }
-    /* measured on windows 11: a buffered session keeps its buffers, it neither flushes them nor takes a file. */
-    if (s && (s->LogFileMode & MODE_BUFFERING) && code == ETW_FLUSH_LOGGER) {
-        status = STATUS_OBJECT_NAME_NOT_FOUND;
-        s = nullptr;
-    } else if (s && (s->LogFileMode & MODE_BUFFERING) && code == ETW_UPDATE_LOGGER && file_length) {
-        status = STATUS_INVALID_PARAMETER;
-        s = nullptr;
-    }
-    if (s) {
-        /* UpdateTrace changes the flush timer, the most buffers and the kernel flags of a session when it gives them. */
-        if (code == ETW_UPDATE_LOGGER) {
-            if (get32(info, LI_FLUSH_TIMER))
-                s->FlushTimer = get32(info, LI_FLUSH_TIMER);
-            if (get32(info, LI_MAX_BUFFERS) >= s->MinimumBuffers)
-                s->MaximumBuffers = get32(info, LI_MAX_BUFFERS);
-            if (get32(info, LI_ENABLE_FLAGS))
-                s->EnableFlags = get32(info, LI_ENABLE_FLAGS);
-        }
-        /*
-         * measured on windows 11: a stopping session writes what it holds to its file, then makes the next file of a
-         * renewed one that was full, and tells the buffers of that one.
-         */
-        s->Stopping = code == ETW_STOP_LOGGER;
-        if (code == ETW_FLUSH_LOGGER || code == ETW_STOP_LOGGER)
-            flush(s);
-        if (s->Stopping && s->SwitchPending && s->File)
-            switch_log_file(s);
-        fill_info(s, info);
-        status = write_name(s, info);
-        if (code == ETW_STOP_LOGGER) {
-            disable_all(s);
-            detach_consumers(s);
-            close_log_file(s);
-            g_sessions[s->Id] = nullptr;
-            while (!IsListEmpty(&s->Ready))
-                ExFreePool(CONTAINING_RECORD(RemoveHeadList(&s->Ready), ETW_BUFFER, Link));
-            if (s->Current)
-                ExFreePool(s->Current);
-            ExFreePool(s);
-            status = STATUS_SUCCESS;
-        }
-    }
-    unlock();
-    if (NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) {
-        if (!NT_SUCCESS(KiCopyToUser(out, info, LI_SIZE)))
-            return STATUS_ACCESS_VIOLATION;
-        ULONG size = LI_SIZE;
-        if (returned)
-            KiCopyToUser(returned, &size, sizeof(size));
-    }
-    return status;
+static BOOLEAN names_equal_ci(const WCHAR *a, USHORT a_len, const WCHAR *b) {
+  USHORT i = 0;
+  while (i < a_len && b[i]) {
+    if (upcase(a[i]) != upcase(b[i]))
+      return FALSE;
+    i++;
+  }
+  return i == a_len && !b[i];
 }
 
-/*
- * EnableTraceEx2 sends the packet of an enable: the provider at 40, the code at 72, the level at 76, the session at 78,
- * the properties at 80, the keywords at 88 and 96, then the filters, their data an offset from the packet. the kernel
- * keeps the filter of process ids itself and tells the registrations in those processes.
- */
-static NTSTATUS send_data_block(PVOID in, ULONG in_len, PVOID out, ULONG out_len, PULONG returned)
+typedef struct ETW_FLAG_EXT_PARSED {
+  BOOLEAN HasMasks;
+  ULONG Masks[8];
+  BOOLEAN HasStack;
+  USHORT StackCount;
+  USHORT StackIds[ETW_MAX_STACK_TRACE_IDS];
+  BOOLEAN HasPoolTags;
+  USHORT PoolTagCount;
+  ULONG PoolTags[4];
+  BOOLEAN StackCaching;
+} ETW_FLAG_EXT_PARSED;
+
+static void update_tag_filter(const ULONG *tags, ULONG count, USHORT *out_count,
+                              ULONG out_tags[4]);
+
+static NTSTATUS parse_flag_extension(PVOID in, ULONG in_len, ULONG enable_flags,
+                                     ETW_FLAG_EXT_PARSED *ext)
 {
-    if (in_len < NP_FILTERS || in_len > 0x10000)
-        return STATUS_INVALID_PARAMETER;
-    UCHAR *packet = ExAllocatePool2(POOL_FLAG_PAGED, in_len, ETW_TAG);
-    if (!packet)
-        return STATUS_NO_MEMORY;
-    NTSTATUS status = KiCopyFromUser(packet, in, in_len);
-    if (!NT_SUCCESS(status) || get32(packet, NP_TYPE) != NOTIFICATION_ENABLE) {
-        ExFreePool(packet);
-        return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : STATUS_ACCESS_VIOLATION;
+  memset(ext, 0, sizeof(*ext));
+  if (!(enable_flags & 0x80000000u))
+    return STATUS_SUCCESS;
+  if (((enable_flags >> 16) & 0xFFu) != 0xFFu)
+    return STATUS_INVALID_PARAMETER;
+  USHORT off = (USHORT)enable_flags;
+  if (off < LI_SIZE || (off & 1u) || (ULONG)off + 4u > in_len)
+    return STATUS_INVALID_PARAMETER;
+  USHORT hdr[2] = {};
+  if (!NT_SUCCESS(KiCopyFromUser(hdr, (PUCHAR)in + off, sizeof(hdr))))
+    return STATUS_ACCESS_VIOLATION;
+  ULONG total_bytes = (ULONG)hdr[0] * 4u;
+  if (!hdr[0] || total_bytes > 0x10000u || (ULONG)off + total_bytes > in_len)
+    return STATUS_INVALID_PARAMETER;
+  UCHAR *buf = ExAllocatePool2(POOL_FLAG_PAGED, total_bytes, ETW_TAG);
+  if (!buf)
+    return STATUS_NO_MEMORY;
+  if (!NT_SUCCESS(KiCopyFromUser(buf, (PUCHAR)in + off, total_bytes))) {
+    ExFreePool(buf);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  ULONG rem = hdr[0] - 1u;
+  ULONG pos = 4;
+  NTSTATUS status = STATUS_SUCCESS;
+  for (USHORT i = 0; i < hdr[1] && NT_SUCCESS(status); i++) {
+    if (!rem) {
+      status = STATUS_INVALID_PARAMETER;
+      break;
     }
-    ULONG control = get32(packet, NP_IS_ENABLED);
-    USHORT logger = get16(packet, NP_LOGGER);
-    GUID provider, source;
-    memcpy(&provider, packet + NP_DESTINATION, sizeof(GUID));
-    memcpy(&source, packet + NP_SOURCE, sizeof(GUID));
-    ETW_ENABLE wanted = {.Logger = logger, .Level = packet[NP_LEVEL], .Property = get32(packet, NP_PROPERTY),
-                         .Any = get64(packet, NP_ANY), .All = get64(packet, NP_ALL)};
-    ULONG filters = get32(packet, NP_FILTER_COUNT), seen = 0;
-    for (ULONG i = 0; NT_SUCCESS(status) && i < filters; i++) {
-        if (NP_FILTERS + (i + 1) * 16 > in_len) {
-            status = STATUS_INVALID_PARAMETER;
+    USHORT item_dwords = get16(buf, pos);
+    USHORT item_type = get16(buf, pos + 2);
+    if (!item_dwords || item_dwords > rem) {
+      status = STATUS_INVALID_PARAMETER;
+      break;
+    }
+    ULONG payload = ((ULONG)item_dwords - 1u) * 4u;
+    if (item_type == 1) {
+      if (payload > sizeof(ext->Masks)) {
+        status = STATUS_INVALID_PARAMETER;
+        break;
+      }
+      memset(ext->Masks, 0, sizeof(ext->Masks));
+      memcpy(ext->Masks, buf + pos + 4, payload);
+      ext->HasMasks = TRUE;
+    }
+    else if (item_type == 3) {
+      ULONG count = payload / 4u;
+      if (count > ETW_MAX_STACK_TRACE_IDS) {
+        status = STATUS_INVALID_PARAMETER;
+        break;
+      }
+      ext->HasStack = TRUE;
+      ext->StackCount = (USHORT)count;
+      for (ULONG k = 0; k < count; k++)
+        ext->StackIds[k] = (USHORT)get32(buf, pos + 4 + k * 4);
+    }
+    else if (item_type == 4) {
+      ULONG count = payload / 4u;
+      if (count > 4) {
+        status = STATUS_INVALID_PARAMETER;
+        break;
+      }
+      ext->HasPoolTags = TRUE;
+      ext->PoolTagCount = (USHORT)count;
+      for (ULONG k = 0; k < count; k++)
+        ext->PoolTags[k] = get32(buf, pos + 4 + k * 4);
+    }
+    else if (item_type == 5 || item_type == 7) {
+      if (payload != 8) {
+        status = STATUS_INVALID_PARAMETER;
+        break;
+      }
+      ext->StackCaching = TRUE;
+    }
+    pos += (ULONG)item_dwords * 4u;
+    rem -= item_dwords;
+  }
+  if (NT_SUCCESS(status) && rem != 0)
+    status = STATUS_INVALID_PARAMETER;
+  ExFreePool(buf);
+  return status;
+}
+
+static NTSTATUS logger_control(ULONG code, PVOID in, ULONG in_len, PVOID out,
+                               ULONG out_len, PULONG returned, BOOLEAN wow64) {
+  if (in_len < LI_SIZE || out_len < LI_SIZE || !in || !out)
+    return STATUS_INVALID_PARAMETER;
+  UCHAR info[LI_SIZE];
+  if (!NT_SUCCESS(KiCopyFromUser(info, in, LI_SIZE)))
+    return STATUS_ACCESS_VIOLATION;
+  WCHAR name[256], file[256];
+  USHORT name_length, file_length = 0;
+  NTSTATUS status = read_name(info, LI_LOGGER_NAME, name, &name_length);
+  if (NT_SUCCESS(status) &&
+      (code == ETW_START_LOGGER || code == ETW_UPDATE_LOGGER)) {
+    status = read_name(info, LI_LOG_FILE_NAME, file, &file_length);
+  }
+  ETW_FLAG_EXT_PARSED *ext = nullptr;
+  if (NT_SUCCESS(status) &&
+      (code == ETW_START_LOGGER || code == ETW_UPDATE_LOGGER) &&
+      (get32(info, LI_ENABLE_FLAGS) & 0x80000000u)) {
+    ext = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*ext), ETW_TAG);
+    if (!ext)
+      status = STATUS_NO_MEMORY;
+    else
+      status = parse_flag_extension(in, in_len, get32(info, LI_ENABLE_FLAGS),
+                                    ext);
+  }
+  if (!NT_SUCCESS(status)) {
+    if (ext)
+      ExFreePool(ext);
+    return status;
+  }
+  USHORT id = (USHORT)get64(info, LI_HANDLE);
+  if (code != ETW_QUERY_LOGGER && !control_allowed()) {
+    if (ext)
+      ExFreePool(ext);
+    return STATUS_ACCESS_DENIED;
+  }
+  lock();
+  ETW_SESSION *s = nullptr;
+  if (code == ETW_START_LOGGER) {
+    ULONG mode = get32(info, LI_MODE);
+    ULONG reserved = ETW_SESSION_SLOTS;
+    if (!memcmp(info + LI_GUID, &g_system_trace_guid, sizeof(GUID)) ||
+        names_equal_ci(name, name_length, L"NT Kernel Logger")) {
+      static const WCHAR k_ntkl[] = L"NT Kernel Logger";
+      reserved = 0;
+      name_length = RTL_NUMBER_OF(k_ntkl) - 1;
+      memcpy(name, k_ntkl, name_length * sizeof(WCHAR));
+      memcpy(info + LI_GUID, &g_system_trace_guid, sizeof(GUID));
+    }
+    else if (!memcmp(info + LI_GUID, &g_global_logger_guid, sizeof(GUID))) {
+      reserved = 1;
+    }
+    else if (!memcmp(info + LI_GUID, &g_ckcl_guid, sizeof(GUID)) ||
+             names_equal_ci(name, name_length,
+                            L"Circular Kernel Context Logger")) {
+      static const WCHAR k_ckcl[] = L"Circular Kernel Context Logger";
+      reserved = 2;
+      name_length = RTL_NUMBER_OF(k_ckcl) - 1;
+      memcpy(name, k_ckcl, name_length * sizeof(WCHAR));
+      memcpy(info + LI_GUID, &g_ckcl_guid, sizeof(GUID));
+    }
+    else if (!memcmp(info + LI_GUID, &g_security_logger_guid, sizeof(GUID)) ||
+             names_equal_ci(name, name_length, L"Eventlog-Security")) {
+      static const WCHAR k_sec[] = L"Eventlog-Security";
+      reserved = 3;
+      name_length = RTL_NUMBER_OF(k_sec) - 1;
+      memcpy(name, k_sec, name_length * sizeof(WCHAR));
+    }
+    if (!name_length) {
+      status = STATUS_INVALID_PARAMETER;
+    }
+    else if (session_by_name(name, name_length) ||
+             (reserved < ETW_FIRST_LOGGER && g_sessions[reserved])) {
+      status = STATUS_OBJECT_NAME_COLLISION;
+    }
+    else if (!(mode & (MODE_REAL_TIME | MODE_BUFFERING)) && !file_length) {
+      status = STATUS_OBJECT_PATH_SYNTAX_BAD;
+    }
+    else if (((mode & MODE_FILE_SEQUENTIAL) && (mode & MODE_FILE_CIRCULAR)) ||
+             ((mode & (MODE_FILE_CIRCULAR | MODE_FILE_NEWFILE)) &&
+              !get32(info, LI_MAX_FILE_SIZE)) ||
+             ((mode & MODE_BUFFERING) && file_length) ||
+             ((mode & MODE_FILE_APPEND) &&
+              (mode &
+               (MODE_REAL_TIME | MODE_FILE_CIRCULAR | MODE_FILE_NEWFILE))) ||
+             ((mode & MODE_FILE_NEWFILE) && (mode & MODE_FILE_CIRCULAR))) {
+      status = STATUS_INVALID_PARAMETER;
+    }
+    else {
+      if (reserved == 0 || reserved == 2)
+        mode |= MODE_SYSTEM_LOGGER;
+      if (mode & MODE_FILE_NEWFILE)
+        mode |= MODE_FILE_SEQUENTIAL;
+      if (mode & MODE_BUFFERING)
+        mode &= ~MODE_REAL_TIME;
+      BOOLEAN private_logger = (mode & MODE_PRIVATE_LOGGER) != 0;
+      ULONG free_id;
+      ULONG last;
+      if (reserved < ETW_FIRST_LOGGER) {
+        free_id = reserved;
+        last = reserved + 1;
+      }
+      else {
+        ULONG first = private_logger ? ETW_MAX_LOGGERS : ETW_FIRST_LOGGER;
+        last = private_logger ? ETW_SESSION_SLOTS : ETW_MAX_LOGGERS;
+        free_id = first;
+        while (free_id < last && g_sessions[free_id])
+          free_id++;
+      }
+      s = free_id < last
+              ? ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*s), ETW_TAG)
+              : nullptr;
+      if (!s) {
+        status = free_id < last ? STATUS_NO_MEMORY : STATUS_NO_MORE_ENTRIES;
+      }
+      else {
+        ULONG cpus = KeNumberProcessors ? KeNumberProcessors : 1;
+        s->Id = (USHORT)free_id;
+        s->NameLength = name_length;
+        memcpy(s->Name, name, name_length * 2);
+        memcpy(&s->Guid, info + LI_GUID, sizeof(GUID));
+        s->BufferKb = get32(info, LI_BUFFER_SIZE)
+                          ? get32(info, LI_BUFFER_SIZE)
+                          : private_logger ? 4 : 64;
+        if (s->BufferKb < 4)
+          s->BufferKb = 4;
+        if (s->BufferKb > 1024)
+          s->BufferKb = 1024;
+        s->MinimumBuffers = get32(info, LI_MIN_BUFFERS) > 2 * cpus
+                                ? get32(info, LI_MIN_BUFFERS)
+                                : 2 * cpus;
+        s->MaximumBuffers = get32(info, LI_MAX_BUFFERS) > s->MinimumBuffers
+                                ? get32(info, LI_MAX_BUFFERS)
+                                : s->MinimumBuffers + 22;
+        s->MaximumFileSize = get32(info, LI_MAX_FILE_SIZE);
+        s->LogFileMode = (private_logger || (mode & 0xC00000u))
+                           ? mode
+                           : mode | MODE_PERSIST_ON_HYBRID_SHUTDOWN;
+        ULONG req_timer = get32(info, LI_FLUSH_TIMER);
+        s->FlushTimer = req_timer
+                          ? req_timer
+                          : (mode & MODE_REAL_TIME)
+                              ? ((mode & MODE_FLUSH_TIMER_MS) ? 1000u : 1u)
+                              : 0u;
+        s->Wow64 = wow64 || PspIsWow64Process(PsCurrentProcess());
+        s->StarterThread = PsGetCurrentThreadId();
+        s->StarterProcess = PsGetCurrentProcessId();
+        s->StartQpc = qpc();
+        LARGE_INTEGER now;
+        KeQuerySystemTime(&now);
+        s->StartTime = (ULONG64)now.QuadPart;
+        memcpy(s->FileName, file, file_length * sizeof(WCHAR));
+        s->FileNameLength = file_length;
+        s->FileNumber = 1;
+        if (ext && ext->HasMasks) {
+          memcpy(s->GroupMasks, ext->Masks, sizeof(s->GroupMasks));
+          apply_enable_flag_map_forward(s->GroupMasks);
+          s->EnableFlags = s->GroupMasks[0];
+        }
+        else if (!(get32(info, LI_ENABLE_FLAGS) & 0x80000000u)) {
+          s->EnableFlags = get32(info, LI_ENABLE_FLAGS);
+          s->GroupMasks[0] = s->EnableFlags;
+          if (s->LogFileMode & MODE_SYSTEM_LOGGER)
+            apply_enable_flag_map_forward(s->GroupMasks);
+        }
+        if (ext && ext->HasStack) {
+          s->StackTraceCount = ext->StackCount;
+          memcpy(s->StackTraceIds, ext->StackIds,
+                 ext->StackCount * sizeof(USHORT));
+        }
+        if (ext && ext->HasPoolTags) {
+          update_tag_filter(ext->PoolTags, ext->PoolTagCount,
+                            &s->PoolTagCount, s->PoolTags);
+        }
+        if (ext && ext->StackCaching)
+          s->StackCaching = TRUE;
+        s->ClientContext =
+            get32(info, LI_CLIENT_CONTEXT) ? get32(info, LI_CLIENT_CONTEXT) : 1;
+        s->AgeLimit = (LONG)get32(info, LI_AGE_LIMIT);
+        s->LastFlush = qpc();
+        InitializeListHead(&s->Ready);
+        InitializeListHead(&s->Consumers);
+        if (file_length && !(mode & MODE_BUFFERING))
+          status = open_log_file(s);
+        if (NT_SUCCESS(status)) {
+          SD_BLOB *def_sd = etw_default_sd();
+          if (def_sd)
+            s->SecurityDescriptor = SeSdReference(def_sd);
+          g_sessions[free_id] = s;
+        }
+        else {
+          ExFreePool(s);
+          s = nullptr;
+        }
+      }
+    }
+  }
+  else {
+    if (!memcmp(info + LI_GUID, &g_system_trace_guid, sizeof(GUID))) {
+      s = session_by_id(0);
+    }
+    else if (!name_length) {
+      USHORT lookup = id == 0xFFFF ? 0 : id;
+      if (lookup >= ETW_SESSION_SLOTS)
+        status = STATUS_INVALID_HANDLE;
+      else
+        s = session_by_id(lookup);
+    }
+    else {
+      s = session_by_name(name, name_length);
+    }
+    if (NT_SUCCESS(status) && !s)
+      status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+  }
+  if (s && (s->LogFileMode & MODE_BUFFERING) && code == ETW_FLUSH_LOGGER) {
+    status = STATUS_OBJECT_NAME_NOT_FOUND;
+    s = nullptr;
+  }
+  else if (s && (s->LogFileMode & MODE_BUFFERING) &&
+           code == ETW_UPDATE_LOGGER && file_length) {
+    status = STATUS_INVALID_PARAMETER;
+    s = nullptr;
+  }
+  else if (s && code == ETW_INCREMENT_TRACE_FILE &&
+           !(s->LogFileMode & MODE_FILE_NEWFILE)) {
+    status = STATUS_INVALID_PARAMETER;
+    s = nullptr;
+  }
+  else if (s && code == ETW_TRANSITION_TO_REALTIME &&
+           (s->LogFileMode & 0x540u)) {
+    status = STATUS_NOT_SUPPORTED;
+    s = nullptr;
+  }
+  if (s) {
+    if (code == ETW_UPDATE_LOGGER) {
+      ULONG req_mode = get32(info, LI_MODE);
+      if (req_mode & MODE_REAL_TIME) {
+        s->LogFileMode |= MODE_REAL_TIME;
+        if (!s->FlushTimer)
+          s->FlushTimer = (s->LogFileMode & MODE_FLUSH_TIMER_MS) ? 1000u : 1u;
+      }
+      else if ((s->LogFileMode & MODE_REAL_TIME) && s->File) {
+        s->LogFileMode &= ~MODE_REAL_TIME;
+        detach_consumers(s);
+      }
+      if (get32(info, LI_FLUSH_TIMER))
+        s->FlushTimer = get32(info, LI_FLUSH_TIMER);
+      if (get32(info, LI_MAX_BUFFERS) >= s->MinimumBuffers)
+        s->MaximumBuffers = get32(info, LI_MAX_BUFFERS);
+      if (ext && ext->HasMasks) {
+        memcpy(s->GroupMasks, ext->Masks, sizeof(s->GroupMasks));
+        apply_enable_flag_map_forward(s->GroupMasks);
+        s->EnableFlags = s->GroupMasks[0];
+      }
+      else if (!(get32(info, LI_ENABLE_FLAGS) & 0x80000000u)) {
+        ULONG ef = get32(info, LI_ENABLE_FLAGS);
+        if (ef) {
+          s->EnableFlags = ef;
+          s->GroupMasks[0] = ef;
+          if (s->LogFileMode & MODE_SYSTEM_LOGGER)
+            apply_enable_flag_map_forward(s->GroupMasks);
+        }
+      }
+      if (ext && ext->HasStack) {
+        s->StackTraceCount = ext->StackCount;
+        memcpy(s->StackTraceIds, ext->StackIds,
+               ext->StackCount * sizeof(USHORT));
+      }
+      if (ext && ext->HasPoolTags) {
+        update_tag_filter(ext->PoolTags, ext->PoolTagCount,
+                          &s->PoolTagCount, s->PoolTags);
+      }
+      if (ext && ext->StackCaching)
+        s->StackCaching = TRUE;
+    }
+    else if (code == ETW_INCREMENT_TRACE_FILE) {
+      flush(s);
+      if (s->File)
+        switch_log_file(s);
+    }
+    else if (code == ETW_TRANSITION_TO_REALTIME) {
+      flush(s);
+      close_log_file(s);
+      s->FileNameLength = 0;
+      s->FilePathLength = 0;
+      ULONG req_mode = get32(info, LI_MODE);
+      s->LogFileMode = (s->LogFileMode & 0xFBFFFCC0u) | MODE_REAL_TIME |
+                       (req_mode & 0x10u);
+      ULONG timer = get32(info, LI_FLUSH_TIMER);
+      if (timer)
+        s->FlushTimer = timer;
+      else if (!s->FlushTimer)
+        s->FlushTimer = (s->LogFileMode & 0x10u) ? 1000 : 1;
+    }
+    s->Stopping = code == ETW_STOP_LOGGER;
+    if (code == ETW_FLUSH_LOGGER || code == ETW_STOP_LOGGER)
+      flush(s);
+    if (s->Stopping && s->SwitchPending && s->File)
+      switch_log_file(s);
+    fill_info(s, info);
+    status = write_name(s, info);
+    if (code == ETW_STOP_LOGGER) {
+      disable_all(s);
+      detach_consumers(s);
+      close_log_file(s);
+      g_sessions[s->Id] = nullptr;
+      while (!IsListEmpty(&s->Ready)) {
+        ExFreePool(
+            CONTAINING_RECORD(RemoveHeadList(&s->Ready), ETW_BUFFER, Link));
+      }
+      if (s->Current)
+        ExFreePool(s->Current);
+      if (s->DisallowedGuids)
+        ExFreePool(s->DisallowedGuids);
+      if (s->SecurityDescriptor)
+        SeSdDereference(s->SecurityDescriptor);
+      ExFreePool(s);
+      status = STATUS_SUCCESS;
+    }
+  }
+  unlock();
+  if (ext)
+    ExFreePool(ext);
+  if (NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) {
+    if (!NT_SUCCESS(KiCopyToUser(out, info, LI_SIZE)))
+      return STATUS_ACCESS_VIOLATION;
+    ULONG size = LI_SIZE;
+    if (returned)
+      KiCopyToUser(returned, &size, sizeof(size));
+  }
+  return status;
+}
+
+static NTSTATUS create_reply_object(HANDLE *out_handle,
+                                    ETW_REGISTRATION **out_reply) {
+  PVOID object = nullptr;
+  NTSTATUS status = ObCreateObject(g_registration_type, nullptr,
+                                   KeGetPreviousMode(),
+                                   sizeof(ETW_REGISTRATION), &object);
+  if (!NT_SUCCESS(status))
+    return status;
+  ETW_REGISTRATION *reply = object;
+  memset(reply, 0, sizeof(*reply));
+  reply->IsReply = TRUE;
+  reply->ProcessId = PsGetCurrentProcessId();
+  InitializeListHead(&reply->ReplyQueue);
+  KeInitializeEvent(&reply->ReplyEvent, NotificationEvent, FALSE);
+  ObReferenceObject(reply);
+  HANDLE handle = nullptr;
+  status = ObInsertObjectNamed(object, nullptr, ETW_REGISTRATION_ALL_ACCESS,
+                               KeGetPreviousMode(), &handle);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(reply);
+    return status;
+  }
+  *out_handle = handle;
+  *out_reply = reply;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS notify_guid_packet(UCHAR *packet, ULONG in_len, PVOID out,
+                                   ULONG out_len, PULONG returned) {
+  ULONG type = get32(packet, NP_TYPE);
+  if (type == NOTIFICATION_PRIVATE_LOGGER2) {
+    if (in_len < NP_ENABLE_SIZE)
+      return STATUS_BUFFER_OVERFLOW;
+    put32(packet, NP_TYPE, NOTIFICATION_PRIVATE_LOGGER);
+    type = NOTIFICATION_PRIVATE_LOGGER;
+  }
+  put32(packet, NP_SOURCE_PID, (ULONG)(ULONG_PTR)PsGetCurrentProcessId());
+  if (type == NOTIFICATION_PRIVATE_LOGGER) {
+    if (in_len < NP_PRIVATE_LOGGER_MIN)
+      return STATUS_BUFFER_TOO_SMALL;
+    memcpy(packet + NP_DESTINATION, &g_private_logger_guid, sizeof(GUID));
+  }
+  ULONG target_pid = get32(packet, NP_TARGET_PID);
+  BOOLEAN want_reply = packet[NP_REPLY_REQUESTED] != 0;
+  GUID dest;
+  memcpy(&dest, packet + NP_DESTINATION, sizeof(GUID));
+  HANDLE reply_handle = nullptr;
+  ETW_REGISTRATION *reply_obj = nullptr;
+  if (want_reply) {
+    NTSTATUS status = create_reply_object(&reply_handle, &reply_obj);
+    if (!NT_SUCCESS(status))
+      return status;
+  }
+  ULONG notifyees = 0;
+  NTSTATUS status = STATUS_SUCCESS;
+  lock();
+  ETW_GUID_ENTRY *g = find_guid(&dest, FALSE);
+  if (!g) {
+    status = STATUS_WMI_GUID_NOT_FOUND_;
+  }
+  else if (IsListEmpty(&g->Registrations)) {
+    status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+  }
+  else {
+    for (LIST_ENTRY *e = g->Registrations.Flink; e != &g->Registrations;
+         e = e->Flink) {
+      ETW_REGISTRATION *r = CONTAINING_RECORD(e, ETW_REGISTRATION, GuidLink);
+      if (r->Kernel || r->IsReply)
+        continue;
+      if (target_pid && (ULONG)(ULONG_PTR)r->ProcessId != target_pid)
+        continue;
+      ULONG slot = ETW_MAX_PENDING_REPLIES;
+      if (reply_obj) {
+        for (ULONG i = 0; i < ETW_MAX_PENDING_REPLIES; i++) {
+          if (!r->PendingReplies[i]) {
+            slot = i;
             break;
+          }
         }
-        ULONG64 offset = get64(packet, NP_FILTERS + i * 16);
-        ULONG size = get32(packet, NP_FILTERS + i * 16 + 8), type = get32(packet, NP_FILTERS + i * 16 + 12);
-        /* measured on windows 11: a type given twice, one the kernel does not know and a size that does not fit it fail. */
-        ULONG bit = type == EVENT_FILTER_TYPE_PID ? 1 : type == EVENT_FILTER_TYPE_EXECUTABLE_NAME ? 2
-                    : type == EVENT_FILTER_TYPE_PACKAGE_ID ? 4 : type == EVENT_FILTER_TYPE_PACKAGE_APP_ID ? 8
-                    : type == EVENT_FILTER_TYPE_EVENT_ID ? 16 : type == EVENT_FILTER_TYPE_STACKWALK ? 32 : 0;
-        if (!bit || (seen & bit) || !size || offset + size > in_len) {
-            status = STATUS_INVALID_PARAMETER;
-            break;
-        }
-        seen |= bit;
-        const UCHAR *data = packet + offset;
-        if (type == EVENT_FILTER_TYPE_PID) {
-            if (size % 4 || size / 4 > ETW_MAX_PIDS)
-                status = STATUS_INVALID_PARAMETER;
-            for (ULONG k = 0; NT_SUCCESS(status) && k < size / 4; k++)
-                wanted.Pids[wanted.PidCount++] = get32(packet, (ULONG)offset + k * 4);
-        } else if (type == EVENT_FILTER_TYPE_EXECUTABLE_NAME) {
-            ULONG chars = size / sizeof(WCHAR);
-            if (chars >= RTL_NUMBER_OF(wanted.Executables))
-                chars = RTL_NUMBER_OF(wanted.Executables) - 1;
-            memcpy(wanted.Executables, data, chars * sizeof(WCHAR));
-            wanted.Executables[chars] = 0;
-        } else if (type == EVENT_FILTER_TYPE_PACKAGE_ID || type == EVENT_FILTER_TYPE_PACKAGE_APP_ID) {
-            wanted.Packages = TRUE;
-        } else if (type == EVENT_FILTER_TYPE_EVENT_ID) {
-            USHORT count = size >= 4 ? get16(packet, (ULONG)offset + 2) : 0;
-            if (!count || count > ETW_MAX_EVENT_IDS || size != 4u + 2u * count) {
-                status = STATUS_INVALID_PARAMETER;
-            } else {
-                wanted.IdFilter = TRUE;
-                wanted.IdIn = data[0] != 0;
-                wanted.IdCount = count;
-                for (USHORT k = 0; k < count; k++)
-                    wanted.Ids[k] = get16(packet, (ULONG)offset + 4 + 2 * k);
-            }
-        }
+        if (slot == ETW_MAX_PENDING_REPLIES)
+          continue;
+        ObReferenceObject(reply_obj);
+        r->PendingReplies[slot] = reply_obj;
+        put32(packet, NP_REPLY_INDEX, slot);
+      }
+      put32(packet, NP_REG_INDEX, r->Index);
+      if (queue_packet(r, packet, in_len)) {
+        notifyees++;
+      }
+      else if (reply_obj && slot < ETW_MAX_PENDING_REPLIES) {
+        r->PendingReplies[slot] = nullptr;
+        ObDereferenceObject(reply_obj);
+      }
     }
-    if (!NT_SUCCESS(status)) {
-        ExFreePool(packet);
-        return status;
+    if (!notifyees)
+      status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+  }
+  unlock();
+  if (reply_obj)
+    ObDereferenceObject(reply_obj);
+  if (!NT_SUCCESS(status)) {
+    if (reply_handle)
+      NtClose(reply_handle);
+    return status;
+  }
+  put32(packet, NP_NOTIFYEE_COUNT, notifyees);
+  put64(packet, NP_REG_INDEX, (ULONG64)(ULONG_PTR)reply_handle);
+  if (out && out_len >= NP_HEADER_SIZE) {
+    status = KiCopyToUser(out, packet, NP_HEADER_SIZE);
+    ULONG size = NP_HEADER_SIZE;
+    if (NT_SUCCESS(status) && returned)
+      KiCopyToUser(returned, &size, sizeof(size));
+    if (!NT_SUCCESS(status) && reply_handle)
+      NtClose(reply_handle);
+  }
+  return status;
+}
+
+static NTSTATUS send_data_block(PVOID in, ULONG in_len, PVOID out,
+                                ULONG out_len, PULONG returned)
+{
+  if (in_len < NP_HEADER_SIZE || in_len > 0x10000 ||
+      out_len != NP_HEADER_SIZE || !in || !out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  UCHAR *packet = ExAllocatePool2(POOL_FLAG_PAGED, in_len, ETW_TAG);
+  if (!packet)
+    return STATUS_NO_MEMORY;
+  NTSTATUS status = KiCopyFromUser(packet, in, in_len);
+  if (!NT_SUCCESS(status)) {
+    ExFreePool(packet);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  if (get32(packet, NP_SIZE) != in_len) {
+    ExFreePool(packet);
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (get32(packet, NP_TYPE) != NOTIFICATION_ENABLE) {
+    status = notify_guid_packet(packet, in_len, out, out_len, returned);
+    ExFreePool(packet);
+    return status;
+  }
+  if (in_len < NP_FILTERS) {
+    ExFreePool(packet);
+    return STATUS_INVALID_PARAMETER;
+  }
+  ULONG control = get32(packet, NP_IS_ENABLED);
+  USHORT logger = get16(packet, NP_LOGGER);
+  GUID provider, source;
+  memcpy(&provider, packet + NP_DESTINATION, sizeof(GUID));
+  memcpy(&source, packet + NP_SOURCE, sizeof(GUID));
+  ETW_ENABLE wanted = {
+    .Logger = logger,
+    .Level = packet[NP_LEVEL],
+    .Property = get32(packet, NP_PROPERTY),
+    .Any = get64(packet, NP_ANY),
+    .All = get64(packet, NP_ALL),
+  };
+  ULONG filters = get32(packet, NP_FILTER_COUNT), seen = 0;
+  for (ULONG i = 0; NT_SUCCESS(status) && i < filters; i++) {
+    if (NP_FILTERS + (i + 1) * 16 > in_len) {
+      status = STATUS_INVALID_PARAMETER;
+      break;
     }
-    if (control > 2 || (logger & 0x8000)) {
-        ExFreePool(packet);
-        return STATUS_NOT_SUPPORTED;
+    ULONG64 offset = get64(packet, NP_FILTERS + i * 16);
+    ULONG size = get32(packet, NP_FILTERS + i * 16 + 8);
+    ULONG type = get32(packet, NP_FILTERS + i * 16 + 12);
+    ULONG bit = type == EVENT_FILTER_TYPE_PID                  ? 1u
+                : type == EVENT_FILTER_TYPE_EXECUTABLE_NAME    ? 2u
+                : type == EVENT_FILTER_TYPE_PACKAGE_ID         ? 4u
+                : type == EVENT_FILTER_TYPE_PACKAGE_APP_ID     ? 8u
+                : type == EVENT_FILTER_TYPE_EVENT_ID           ? 16u
+                : type == EVENT_FILTER_TYPE_STACKWALK          ? 32u
+                : type == EVENT_FILTER_TYPE_SCHEMATIZED        ? 64u
+                : type == EVENT_FILTER_TYPE_PAYLOAD            ? 128u
+                : type == EVENT_FILTER_TYPE_EVENT_NAME         ? 256u
+                : type == EVENT_FILTER_TYPE_STACKWALK_NAME     ? 512u
+                : type == EVENT_FILTER_TYPE_STACKWALK_LEVEL_KW ? 1024u
+                : type == EVENT_FILTER_TYPE_CONTAINER          ? 2048u
+                                                               : 0u;
+    if (!bit || (seen & bit) || !size || offset + size > in_len) {
+      status = STATUS_INVALID_PARAMETER;
+      break;
     }
-    if (!control_allowed()) {
-        ExFreePool(packet);
-        return STATUS_ACCESS_DENIED;
+    seen |= bit;
+    const UCHAR *data = packet + offset;
+    if (type == EVENT_FILTER_TYPE_PID) {
+      if (size % 4 || size / 4 > ETW_MAX_PIDS)
+        status = STATUS_INVALID_PARAMETER;
+      for (ULONG k = 0; NT_SUCCESS(status) && k < size / 4; k++)
+        wanted.Pids[wanted.PidCount++] = get32(packet, (ULONG)offset + k * 4);
     }
+    else if (type == EVENT_FILTER_TYPE_EXECUTABLE_NAME) {
+      ULONG chars = size / sizeof(WCHAR);
+      if (chars >= RTL_NUMBER_OF(wanted.Executables))
+        chars = RTL_NUMBER_OF(wanted.Executables) - 1;
+      memcpy(wanted.Executables, data, chars * sizeof(WCHAR));
+      wanted.Executables[chars] = 0;
+    }
+    else if (type == EVENT_FILTER_TYPE_PACKAGE_ID ||
+             type == EVENT_FILTER_TYPE_PACKAGE_APP_ID) {
+      wanted.Packages = TRUE;
+    }
+    else if (type == EVENT_FILTER_TYPE_EVENT_ID) {
+      USHORT count = size >= 4 ? get16(packet, (ULONG)offset + 2) : 0;
+      if (!count || count > ETW_MAX_EVENT_IDS || size != 4u + 2u * count) {
+        status = STATUS_INVALID_PARAMETER;
+      }
+      else {
+        wanted.IdFilter = TRUE;
+        wanted.IdIn = data[0] != 0;
+        wanted.IdCount = count;
+        for (USHORT k = 0; k < count; k++)
+          wanted.Ids[k] = get16(packet, (ULONG)offset + 4 + 2 * k);
+      }
+    }
+  }
+  if (!NT_SUCCESS(status)) {
+    ExFreePool(packet);
+    return status;
+  }
+  if (control > 2) {
+    ExFreePool(packet);
+    return STATUS_INVALID_PARAMETER;
+  }
+  if ((logger & 0x8000u) && logger != 0xFFFFu) {
+    if (wanted.Property & (0x20u | 0x400u)) {
+      ExFreePool(packet);
+      return STATUS_INVALID_PARAMETER;
+    }
+    ULONG prop = wanted.Property;
+    if (prop & EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0)
+      prop &= ~EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0;
+    else
+      prop |= EVENT_ENABLE_PROPERTY_ENABLE_KEYWORD_0;
+    put32(packet, NP_SOURCE_PID, (ULONG)(ULONG_PTR)PsGetCurrentProcessId());
+    put32(packet, NP_PROPERTY, prop);
+    put16(packet, 104, logger & 0x7FFF);
+    packet[106] = packet[NP_LEVEL];
+    packet[107] = 1;
+    put32(packet, 108, (ULONG)wanted.Any);
+    put32(packet, 112, control);
+    if (!wanted.Any)
+      put64(packet, NP_ANY, ~0ULL);
+    if (!packet[NP_LEVEL])
+      packet[NP_LEVEL] = 0xFF;
+    ULONG notifyees = 0;
     lock();
-    if (!session_by_id(logger)) {
-        status = STATUS_WMI_INSTANCE_NOT_FOUND_;
-    } else {
-        ETW_GUID_ENTRY *g = find_guid(&provider, control == 1);
-        ETW_ENABLE *current = nullptr;
-        for (LIST_ENTRY *e = g ? g->Enables.Flink : nullptr; g && e != &g->Enables && !current; e = e->Flink)
-            if (CONTAINING_RECORD(e, ETW_ENABLE, Link)->Logger == logger)
-                current = CONTAINING_RECORD(e, ETW_ENABLE, Link);
-        if (control == 1 && g) {
-            if (!current && (current = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*current), ETW_TAG)))
-                InsertTailList(&g->Enables, &current->Link);
-            if (current) {
-                LIST_ENTRY link = current->Link;
-                *current = wanted;
-                current->Link = link;
-                notify_guid(g, logger, 1, &source, current);
-            } else {
-                status = STATUS_NO_MEMORY;
-            }
-        } else if (control == 0 && current) {
-            ETW_ENABLE gone = *current;
-            RemoveEntryList(&current->Link);
-            ExFreePool(current);
-            notify_guid(g, logger, 0, &source, &gone);
-            drop_guid_if_unused(g);
-        } else if (control == 2 && current) {
-            notify_guid(g, logger, 2, &source, current);
-        }
+    ETW_GUID_ENTRY *g = find_guid(&g_private_logger_guid, FALSE);
+    if (!g) {
+      status = STATUS_WMI_GUID_NOT_FOUND_;
+    }
+    else {
+      for (LIST_ENTRY *e = g->Registrations.Flink; e != &g->Registrations;
+           e = e->Flink) {
+        ETW_REGISTRATION *r = CONTAINING_RECORD(e, ETW_REGISTRATION, GuidLink);
+        if (r->Kernel || r->IsReply)
+          continue;
+        put32(packet, NP_REG_INDEX, r->Index);
+        if (queue_packet(r, packet, in_len))
+          notifyees++;
+      }
     }
     unlock();
-    if (NT_SUCCESS(status) && out && out_len >= NP_HEADER_SIZE) {
-        put32(packet, NP_NOTIFYEE_COUNT, 0);
-        put64(packet, NP_REG_INDEX, 0);
-        status = KiCopyToUser(out, packet, NP_HEADER_SIZE);
-        ULONG size = NP_HEADER_SIZE;
-        if (NT_SUCCESS(status) && returned)
-            KiCopyToUser(returned, &size, sizeof(size));
+    if (NT_SUCCESS(status)) {
+      put32(packet, NP_NOTIFYEE_COUNT, notifyees);
+      put64(packet, NP_REG_INDEX, 0);
+      status = KiCopyToUser(out, packet, NP_HEADER_SIZE);
+      ULONG size = NP_HEADER_SIZE;
+      if (NT_SUCCESS(status) && returned)
+        KiCopyToUser(returned, &size, sizeof(size));
     }
     ExFreePool(packet);
     return status;
+  }
+  if (logger == 0xFFFFu)
+    logger = 0;
+  wanted.Logger = logger;
+  if (logger == 3) {
+    ExFreePool(packet);
+    return STATUS_ACCESS_DENIED;
+  }
+  if (!control_allowed()) {
+    ExFreePool(packet);
+    return STATUS_ACCESS_DENIED;
+  }
+  lock();
+  if (!session_by_id(logger)) {
+    status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+  }
+  else {
+    ETW_GUID_ENTRY *g = find_guid(&provider, control == 1);
+    ETW_ENABLE *current = nullptr;
+    for (LIST_ENTRY *e = g ? g->Enables.Flink : nullptr;
+         g && e != &g->Enables && !current; e = e->Flink) {
+      if (CONTAINING_RECORD(e, ETW_ENABLE, Link)->Logger == logger)
+        current = CONTAINING_RECORD(e, ETW_ENABLE, Link);
+    }
+    if (control == 1 && g) {
+      if (!current && (current = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                 sizeof(*current), ETW_TAG))) {
+        InsertTailList(&g->Enables, &current->Link);
+      }
+      if (current) {
+        LIST_ENTRY link = current->Link;
+        *current = wanted;
+        current->Link = link;
+        notify_guid(g, logger, 1, &source, current);
+      }
+      else {
+        status = STATUS_NO_MEMORY;
+      }
+    }
+    else if (control == 0 && current) {
+      ETW_ENABLE gone = *current;
+      RemoveEntryList(&current->Link);
+      ExFreePool(current);
+      notify_guid(g, logger, 0, &source, &gone);
+      drop_guid_if_unused(g);
+    }
+    else if (control == 2 && current) {
+      notify_guid(g, logger, 2, &source, current);
+    }
+  }
+  unlock();
+  if (NT_SUCCESS(status)) {
+    put32(packet, NP_NOTIFYEE_COUNT, 0);
+    put64(packet, NP_REG_INDEX, 0);
+    status = KiCopyToUser(out, packet, NP_HEADER_SIZE);
+    ULONG size = NP_HEADER_SIZE;
+    if (NT_SUCCESS(status) && returned)
+      KiCopyToUser(returned, &size, sizeof(size));
+  }
+  ExFreePool(packet);
+  return status;
+}
+
+static NTSTATUS send_reply_data_block(PVOID in, ULONG in_len) {
+  if (in_len < NP_HEADER_SIZE || in_len > 0x10000 || !in)
+    return STATUS_INVALID_PARAMETER;
+  UCHAR *packet = ExAllocatePool2(POOL_FLAG_PAGED, in_len, ETW_TAG);
+  if (!packet)
+    return STATUS_NO_MEMORY;
+  if (!NT_SUCCESS(KiCopyFromUser(packet, in, in_len))) {
+    ExFreePool(packet);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  if (get32(packet, NP_SIZE) != in_len) {
+    ExFreePool(packet);
+    return STATUS_INVALID_PARAMETER;
+  }
+  put32(packet, NP_SOURCE_PID, (ULONG)(ULONG_PTR)PsGetCurrentProcessId());
+  HANDLE reg_handle = (HANDLE)(ULONG_PTR)get64(packet, NP_REG_INDEX);
+  ULONG slot = get32(packet, NP_REPLY_INDEX);
+  PVOID object = nullptr;
+  NTSTATUS status = ObReferenceObjectByHandle(reg_handle, 4,
+                                              g_registration_type,
+                                              KeGetPreviousMode(), &object,
+                                              nullptr);
+  if (!NT_SUCCESS(status)) {
+    ExFreePool(packet);
+    return status;
+  }
+  ETW_REGISTRATION *r = object;
+  if (r->IsReply) {
+    status = STATUS_INVALID_HANDLE;
+  }
+  else if (slot >= ETW_MAX_PENDING_REPLIES) {
+    status = STATUS_INVALID_PARAMETER;
+  }
+  else {
+    ETW_REGISTRATION *reply = nullptr;
+    lock();
+    reply = r->PendingReplies[slot];
+    r->PendingReplies[slot] = nullptr;
+    if (reply) {
+      ETW_NOTIFICATION *n =
+          ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*n) + in_len, ETW_TAG);
+      if (n) {
+        n->Target = reply;
+        n->Wow64 = FALSE;
+        n->Size = in_len;
+        memcpy(n->Data, packet, in_len);
+        InsertTailList(&reply->ReplyQueue, &n->Link);
+        KeSetEvent(&reply->ReplyEvent, 0, FALSE);
+      }
+      else {
+        status = STATUS_NO_MEMORY;
+      }
+    }
+    else {
+      status = STATUS_INVALID_PARAMETER;
+    }
+    unlock();
+    if (reply)
+      ObDereferenceObject(reply);
+  }
+  ObDereferenceObject(object);
+  ExFreePool(packet);
+  return status;
+}
+
+static NTSTATUS receive_reply_data_block(PVOID in, ULONG in_len, PVOID out,
+                                         ULONG out_len, PULONG returned) {
+  if (in_len != 8 || !in)
+    return STATUS_INVALID_PARAMETER;
+  ULONG req[2];
+  if (!NT_SUCCESS(KiCopyFromUser(req, in, sizeof(req))))
+    return STATUS_ACCESS_VIOLATION;
+  PVOID object = nullptr;
+  NTSTATUS status = ObReferenceObjectByHandle(
+      (HANDLE)(ULONG_PTR)req[0], 4, g_registration_type, KeGetPreviousMode(),
+      &object, nullptr);
+  if (!NT_SUCCESS(status))
+    return status;
+  ETW_REGISTRATION *reply = object;
+  if (!reply->IsReply) {
+    ObDereferenceObject(object);
+    return STATUS_INVALID_HANDLE;
+  }
+  LARGE_INTEGER timeout = {.QuadPart = -10000LL * (LONGLONG)req[1]};
+  status = KeWaitForSingleObject(&reply->ReplyEvent, Executive,
+                                 KeGetPreviousMode(), FALSE, &timeout);
+  if (status == STATUS_TIMEOUT || status == STATUS_USER_APC) {
+    ULONG zero = 0;
+    if (returned)
+      KiCopyToUser(returned, &zero, sizeof(zero));
+    ObDereferenceObject(object);
+    return status;
+  }
+  ETW_NOTIFICATION *taken = nullptr;
+  ULONG size = 0;
+  lock();
+  if (!IsListEmpty(&reply->ReplyQueue)) {
+    taken = CONTAINING_RECORD(RemoveHeadList(&reply->ReplyQueue),
+                              ETW_NOTIFICATION, Link);
+    size = taken->Size;
+    if (IsListEmpty(&reply->ReplyQueue))
+      KeResetEvent(&reply->ReplyEvent);
+  }
+  unlock();
+  ObDereferenceObject(object);
+  if (!taken)
+    return STATUS_TIMEOUT;
+  if (returned)
+    KiCopyToUser(returned, &size, sizeof(size));
+  if (size > out_len || !out) {
+    ExFreePool(taken);
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+  status = KiCopyToUser(out, taken->Data, size);
+  ExFreePool(taken);
+  return NT_SUCCESS(status) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
 }
 
 /* ------------------------------------------------------------------ consumers */
@@ -1709,8 +2557,11 @@ static NTSTATUS realtime_connect(PVOID in, ULONG in_len, PVOID out, ULONG out_le
         memset(object, 0, sizeof(ETW_CONSUMER));
     HANDLE process_handle = nullptr;
     if (NT_SUCCESS(status))
-        status = ObOpenObjectByPointer(PsGetCurrentProcess(), OBJ_KERNEL_HANDLE, nullptr, PROCESS_VM_OPERATION,
-                                       PsProcessTypeObject, KernelMode, &process_handle);
+      status = ObOpenObjectByPointer(PsGetCurrentProcess(), OBJ_KERNEL_HANDLE,
+                                     nullptr,
+                                     PROCESS_VM_OPERATION | PROCESS_VM_WRITE,
+                                     PsProcessTypeObject, KernelMode,
+                                     &process_handle);
     if (!NT_SUCCESS(status)) {
         if (object)
             ObDereferenceObject(object);
@@ -1815,24 +2666,27 @@ static NTSTATUS reference_time(PVOID out, ULONG out_len, PULONG returned)
  * a session of mime fills one buffer at a time whatever processor writes, so it uses one processor's worth of buffers,
  * as a session without per processor buffering does on windows. a consumer then waits for no other stream.
  */
-static NTSTATUS used_processor_count(PVOID in, ULONG in_len, PVOID out, ULONG out_len, PULONG returned)
-{
-    ULONG64 handle;
-    if (in_len < sizeof(handle) || out_len < sizeof(ULONG))
-        return STATUS_INVALID_PARAMETER;
-    if (!NT_SUCCESS(KiCopyFromUser(&handle, in, sizeof(handle))))
-        return STATUS_ACCESS_VIOLATION;
-    lock();
-    BOOLEAN found = session_by_id((USHORT)handle) != nullptr;
-    unlock();
-    if (!found)
-        return STATUS_WMI_INSTANCE_NOT_FOUND_;
-    ULONG count = 1, size = sizeof(count);
-    if (!NT_SUCCESS(KiCopyToUser(out, &count, sizeof(count))))
-        return STATUS_ACCESS_VIOLATION;
-    if (returned)
-        KiCopyToUser(returned, &size, sizeof(size));
-    return STATUS_SUCCESS;
+static NTSTATUS used_processor_count(PVOID in, ULONG in_len, PVOID out,
+                                     ULONG out_len, PULONG returned) {
+  ULONG64 handle;
+  if (in_len < sizeof(handle) || out_len < sizeof(ULONG))
+    return STATUS_INVALID_PARAMETER;
+  if (!NT_SUCCESS(KiCopyFromUser(&handle, in, sizeof(handle))))
+    return STATUS_ACCESS_VIOLATION;
+  USHORT id = (USHORT)handle;
+  if (id == 0xFFFF)
+    id = 0;
+  lock();
+  BOOLEAN found = session_by_id(id) != nullptr;
+  unlock();
+  if (!found)
+    return STATUS_WMI_INSTANCE_NOT_FOUND_;
+  ULONG count = 1, size = sizeof(count);
+  if (!NT_SUCCESS(KiCopyToUser(out, &count, sizeof(count))))
+    return STATUS_ACCESS_VIOLATION;
+  if (returned)
+    KiCopyToUser(returned, &size, sizeof(size));
+  return STATUS_SUCCESS;
 }
 
 /* ------------------------------------------------------------------ the providers listed */
@@ -2276,16 +3130,60 @@ void EtwpWakeLogger(void)
 }
 
 /* enables, disables, or captures state for a provider on a logger session from kernel mode (EtwEnableTrace). */
-NTSTATUS EtwpEnableProvider(USHORT logger, const GUID *provider, ULONG control, UCHAR level, ULONG64 match_any,
-                            ULONG64 match_all, ULONG property)
-{
-    if (!provider || control > 2)
-        return STATUS_INVALID_PARAMETER;
-    if (logger & 0x8000)
-        return STATUS_NOT_SUPPORTED;
+NTSTATUS EtwpEnableProvider(USHORT logger, const GUID *provider, ULONG control,
+                            UCHAR level, ULONG64 match_any, ULONG64 match_all,
+                            ULONG property) {
+  if (!provider || control > 2)
+    return STATUS_INVALID_PARAMETER;
+  if ((logger & 0x8000u) && logger != 0xFFFFu) {
+    if (property & (0x20u | 0x400u))
+      return STATUS_INVALID_PARAMETER;
+    UCHAR packet[NP_ENABLE_SIZE];
+    memset(packet, 0, sizeof(packet));
+    ULONG prop = property;
+    if (prop & EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0)
+      prop &= ~EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0;
+    else
+      prop |= EVENT_ENABLE_PROPERTY_ENABLE_KEYWORD_0;
+    put32(packet, NP_TYPE, NOTIFICATION_ENABLE);
+    put32(packet, NP_SIZE, NP_ENABLE_SIZE);
+    put32(packet, NP_SOURCE_PID, (ULONG)(ULONG_PTR)PsGetCurrentProcessId());
+    memcpy(packet + NP_DESTINATION, provider, sizeof(GUID));
+    put32(packet, NP_IS_ENABLED, control);
+    packet[NP_LEVEL] = level ? level : 0xFF;
+    put16(packet, NP_LOGGER, logger);
+    put32(packet, NP_PROPERTY, prop);
+    put64(packet, NP_ANY, match_any ? match_any : ~0ULL);
+    put64(packet, NP_ALL, match_all);
+    put16(packet, 104, logger & 0x7FFF);
+    packet[106] = level;
+    packet[107] = 1;
+    put32(packet, 108, (ULONG)match_any);
+    put32(packet, 112, control);
     NTSTATUS status = STATUS_SUCCESS;
-    ETW_ENABLE wanted = {
-        .Logger = logger,
+    lock();
+    ETW_GUID_ENTRY *g = find_guid(&g_private_logger_guid, FALSE);
+    if (!g) {
+      status = STATUS_WMI_GUID_NOT_FOUND_;
+    }
+    else {
+      for (LIST_ENTRY *e = g->Registrations.Flink; e != &g->Registrations;
+           e = e->Flink) {
+        ETW_REGISTRATION *r = CONTAINING_RECORD(e, ETW_REGISTRATION, GuidLink);
+        if (r->Kernel || r->IsReply)
+          continue;
+        put32(packet, NP_REG_INDEX, r->Index);
+        queue_packet(r, packet, sizeof(packet));
+      }
+    }
+    unlock();
+    return status;
+  }
+  if (logger == 0xFFFFu)
+    logger = 0;
+  NTSTATUS status = STATUS_SUCCESS;
+  ETW_ENABLE wanted = {
+    .Logger = logger,
         .Level = level,
         .Property = property,
         .Any = match_any,
@@ -2327,8 +3225,10 @@ NTSTATUS EtwpEnableProvider(USHORT logger, const GUID *provider, ULONG control, 
 
 BOOLEAN EtwpHasSession(USHORT logger)
 {
-    return logger && logger < ETW_SESSION_SLOTS &&
-           __atomic_load_n(&g_sessions[logger], __ATOMIC_ACQUIRE) != nullptr;
+  if (logger == 0xFFFFu)
+    logger = 0;
+  return logger < ETW_SESSION_SLOTS &&
+         __atomic_load_n(&g_sessions[logger], __ATOMIC_ACQUIRE) != nullptr;
 }
 
 /* routes a trace message record directly to a specific logger session (WmiTraceMessageVa). */
@@ -2347,6 +3247,16 @@ NTSTATUS EtwpLogSessionEvent(USHORT logger, const UCHAR *record)
 
 /* ------------------------------------------------------------------ */
 
+static void demux_delete(PVOID object) {
+  ETW_DEMUX_ENTRY *d = object;
+  lock();
+  if (d->Link.Flink && !IsListEmpty(&d->Link)) {
+    RemoveEntryList(&d->Link);
+    InitializeListHead(&d->Link);
+  }
+  unlock();
+}
+
 void ExpInitializeEtw(void)
 {
     OBJECT_TYPE_INITIALIZER init = {};
@@ -2359,10 +3269,324 @@ void ExpInitializeEtw(void)
     consumer.DeleteProcedure = consumer_delete;
     ObSetGenericMapping(&consumer, 0, ETW_CONSUMER_ALL_ACCESS, 0, ETW_CONSUMER_ALL_ACCESS);
     g_consumer_type = ObCreateObjectType(L"EtwConsumer", &consumer);
+    OBJECT_TYPE_INITIALIZER demux = {};
+    demux.ValidAccessMask = ETW_DEMUX_ALL_ACCESS;
+    demux.DeleteProcedure = demux_delete;
+    ObSetGenericMapping(&demux, 0, ETW_DEMUX_ALL_ACCESS, 0,
+                        ETW_DEMUX_ALL_ACCESS);
+    g_demux_type = ObCreateObjectType(L"EtwSessionDemuxEntry", &demux);
     KeInitializeGuardedMutex(&g_lock);
+    KeInitializeGuardedMutex(&g_autologger_lock);
     InitializeListHead(&g_guids);
     InitializeListHead(&g_processes);
+    InitializeListHead(&g_demux_entries);
     KeInitializeEvent(&g_wake, SynchronizationEvent, FALSE);
+}
+
+typedef struct ETW_KEY_BASIC {
+  LARGE_INTEGER LastWriteTime;
+  ULONG TitleIndex;
+  ULONG NameLength;
+  WCHAR Name[256];
+} ETW_KEY_BASIC;
+
+typedef struct ETW_AUTOLOGGER_SCRATCH {
+  ETW_KEY_BASIC Key;
+  WCHAR Path[384];
+  WCHAR Name[256];
+  WCHAR FileName[260];
+  WCHAR GuidText[64];
+} ETW_AUTOLOGGER_SCRATCH;
+
+static BOOLEAN parse_hex_run(PCWSTR s, ULONG count, ULONG64 *out)
+{
+  ULONG64 v = 0;
+  for (ULONG i = 0; i < count; i++) {
+    WCHAR c = s[i];
+    ULONG d;
+    if (c >= L'0' && c <= L'9')
+      d = (ULONG)(c - L'0');
+    else if (c >= L'a' && c <= L'f')
+      d = (ULONG)(c - L'a' + 10);
+    else if (c >= L'A' && c <= L'F')
+      d = (ULONG)(c - L'A' + 10);
+    else
+      return FALSE;
+    v = (v << 4) | d;
+  }
+  *out = v;
+  return TRUE;
+}
+
+static BOOLEAN parse_guid_text(PCWSTR s, GUID *out)
+{
+  if (*s == L'{')
+    s++;
+  if (s[8] != L'-' || s[13] != L'-' || s[18] != L'-' || s[23] != L'-')
+    return FALSE;
+  ULONG64 d1 = 0;
+  ULONG64 d2 = 0;
+  ULONG64 d3 = 0;
+  ULONG64 d4a = 0;
+  ULONG64 d4b = 0;
+  if (!parse_hex_run(s, 8, &d1) || !parse_hex_run(s + 9, 4, &d2) ||
+      !parse_hex_run(s + 14, 4, &d3) || !parse_hex_run(s + 19, 4, &d4a) ||
+      !parse_hex_run(s + 24, 12, &d4b)) {
+    return FALSE;
+  }
+  out->Data1 = (ULONG)d1;
+  out->Data2 = (USHORT)d2;
+  out->Data3 = (USHORT)d3;
+  out->Data4[0] = (UCHAR)(d4a >> 8);
+  out->Data4[1] = (UCHAR)(d4a & 0xFFu);
+  for (ULONG i = 0; i < 6; i++)
+    out->Data4[2 + i] = (UCHAR)(d4b >> ((5u - i) * 8u));
+  return TRUE;
+}
+
+static BOOLEAN autologger_dword(PCWSTR key_path, PCWSTR value_name, PULONG out)
+{
+  ULONG type = 0;
+  ULONG val = 0;
+  ULONG len = sizeof(val);
+  if (!NT_SUCCESS(CmQueryValue(key_path, value_name, &type, &val, &len)) ||
+      type != 4u || len != sizeof(val)) {
+    return FALSE;
+  }
+  *out = val;
+  return TRUE;
+}
+
+static void start_autologger_entry(ETW_AUTOLOGGER_SCRATCH *sc, USHORT name_len)
+{
+  ULONG start = 0;
+  if (!autologger_dword(sc->Path, L"Start", &start) || !start)
+    return;
+
+  GUID guid = {};
+  ULONG type = 0;
+  ULONG glen = sizeof(sc->GuidText) - sizeof(WCHAR);
+  memset(sc->GuidText, 0, sizeof(sc->GuidText));
+  if (NT_SUCCESS(CmQueryValue(sc->Path, L"Guid", &type, sc->GuidText, &glen)) &&
+      (type == 1u || type == 2u) && glen >= 36u * sizeof(WCHAR)) {
+    parse_guid_text(sc->GuidText, &guid);
+  }
+
+  ULONG buf_kb = 0;
+  ULONG min_buf = 0;
+  ULONG max_buf = 0;
+  ULONG max_file = 0;
+  ULONG mode = 0;
+  ULONG flush_timer = 0;
+  ULONG clock_type = 0;
+  ULONG enable_flags = 0;
+  autologger_dword(sc->Path, L"BufferSize", &buf_kb);
+  autologger_dword(sc->Path, L"MinimumBuffers", &min_buf);
+  autologger_dword(sc->Path, L"MaximumBuffers", &max_buf);
+  autologger_dword(sc->Path, L"MaxFileSize", &max_file);
+  autologger_dword(sc->Path, L"LogFileMode", &mode);
+  autologger_dword(sc->Path, L"FlushTimer", &flush_timer);
+  autologger_dword(sc->Path, L"ClockType", &clock_type);
+  autologger_dword(sc->Path, L"EnableFlags", &enable_flags);
+
+  USHORT file_len = 0;
+  ULONG flen = sizeof(sc->FileName) - sizeof(WCHAR);
+  memset(sc->FileName, 0, sizeof(sc->FileName));
+  if (NT_SUCCESS(
+          CmQueryValue(sc->Path, L"FileName", &type, sc->FileName, &flen)) &&
+      (type == 1u || type == 2u) && flen >= sizeof(WCHAR)) {
+    file_len = (USHORT)(flen / sizeof(WCHAR));
+    while (file_len && !sc->FileName[file_len - 1])
+      file_len--;
+    if (file_len > 259u)
+      file_len = 259u;
+  }
+
+  static const GUID zero_guid = {};
+  lock();
+  ULONG reserved = ETW_SESSION_SLOTS;
+  if (!memcmp(&guid, &g_system_trace_guid, sizeof(GUID)) ||
+      names_equal_ci(sc->Name, name_len, L"NT Kernel Logger")) {
+    static const WCHAR k_ntkl[] = L"NT Kernel Logger";
+    reserved = 0;
+    name_len = RTL_NUMBER_OF(k_ntkl) - 1;
+    memcpy(sc->Name, k_ntkl, name_len * sizeof(WCHAR));
+    guid = g_system_trace_guid;
+  }
+  else if (!memcmp(&guid, &g_global_logger_guid, sizeof(GUID)) ||
+           names_equal_ci(sc->Name, name_len, L"GlobalLogger")) {
+    reserved = 1;
+    guid = g_global_logger_guid;
+  }
+  else if (!memcmp(&guid, &g_ckcl_guid, sizeof(GUID)) ||
+           names_equal_ci(sc->Name, name_len,
+                          L"Circular Kernel Context Logger")) {
+    static const WCHAR k_ckcl[] = L"Circular Kernel Context Logger";
+    reserved = 2;
+    name_len = RTL_NUMBER_OF(k_ckcl) - 1;
+    memcpy(sc->Name, k_ckcl, name_len * sizeof(WCHAR));
+    guid = g_ckcl_guid;
+  }
+  else if (!memcmp(&guid, &g_security_logger_guid, sizeof(GUID)) ||
+           names_equal_ci(sc->Name, name_len, L"Eventlog-Security")) {
+    static const WCHAR k_sec[] = L"Eventlog-Security";
+    reserved = 3;
+    name_len = RTL_NUMBER_OF(k_sec) - 1;
+    memcpy(sc->Name, k_sec, name_len * sizeof(WCHAR));
+    if (!memcmp(&guid, &zero_guid, sizeof(GUID)))
+      guid = g_security_logger_guid;
+  }
+
+  if (session_by_name(sc->Name, name_len) ||
+      (reserved < ETW_FIRST_LOGGER && g_sessions[reserved])) {
+    unlock();
+    return;
+  }
+
+  ULONG free_id;
+  ULONG last;
+  if (reserved < ETW_FIRST_LOGGER) {
+    free_id = reserved;
+    last = reserved + 1;
+  }
+  else {
+    free_id = ETW_FIRST_LOGGER;
+    last = ETW_MAX_LOGGERS;
+    while (free_id < last && g_sessions[free_id])
+      free_id++;
+  }
+  if (free_id >= last) {
+    unlock();
+    return;
+  }
+
+  ETW_SESSION *s = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*s), ETW_TAG);
+  if (!s) {
+    unlock();
+    return;
+  }
+
+  if (reserved == 0 || reserved == 2)
+    mode |= MODE_SYSTEM_LOGGER;
+  if (!mode)
+    mode = MODE_REAL_TIME;
+  if (mode & MODE_BUFFERING)
+    mode &= ~MODE_REAL_TIME;
+
+  ULONG cpus = KeNumberProcessors ? KeNumberProcessors : 1;
+  s->Id = (USHORT)free_id;
+  s->NameLength = name_len;
+  memcpy(s->Name, sc->Name, name_len * sizeof(WCHAR));
+  s->Guid = guid;
+  s->BufferKb = buf_kb ? buf_kb : 64u;
+  if (s->BufferKb < 4u)
+    s->BufferKb = 4u;
+  if (s->BufferKb > 1024u)
+    s->BufferKb = 1024u;
+  s->MinimumBuffers = min_buf > 2u * cpus ? min_buf : 2u * cpus;
+  s->MaximumBuffers =
+      max_buf > s->MinimumBuffers ? max_buf : s->MinimumBuffers + 22u;
+  s->MaximumFileSize = max_file;
+  s->LogFileMode =
+      (mode & 0xC00000u) ? mode : (mode | MODE_PERSIST_ON_HYBRID_SHUTDOWN);
+  s->FlushTimer = flush_timer
+                      ? flush_timer
+                      : ((s->LogFileMode & MODE_REAL_TIME)
+                             ? ((s->LogFileMode & MODE_FLUSH_TIMER_MS) ? 1000u
+                                                                       : 1u)
+                             : 0u);
+  s->StarterThread = PsGetCurrentThreadId();
+  s->StarterProcess = (HANDLE)4;
+  s->StartQpc = qpc();
+  LARGE_INTEGER now;
+  KeQuerySystemTime(&now);
+  s->StartTime = (ULONG64)now.QuadPart;
+  s->LastFlush = s->StartQpc;
+  if (file_len) {
+    memcpy(s->FileName, sc->FileName, file_len * sizeof(WCHAR));
+    s->FileNameLength = file_len;
+  }
+  s->FileNumber = 1;
+  if (!(enable_flags & 0x80000000u)) {
+    s->EnableFlags = enable_flags;
+    s->GroupMasks[0] = enable_flags;
+    if (s->LogFileMode & MODE_SYSTEM_LOGGER)
+      apply_enable_flag_map_forward(s->GroupMasks);
+  }
+  s->ClientContext = clock_type ? clock_type : 1u;
+  InitializeListHead(&s->Ready);
+  InitializeListHead(&s->Consumers);
+  SD_BLOB *def_sd = etw_default_sd();
+  if (def_sd)
+    s->SecurityDescriptor = SeSdReference(def_sd);
+  g_sessions[free_id] = s;
+  unlock();
+}
+
+void EtwStartAutoLoggers(void)
+{
+  if (__atomic_load_n(&g_autologgers_started, __ATOMIC_ACQUIRE) ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    return;
+  }
+
+  KeAcquireGuardedMutex(&g_autologger_lock);
+  if (!__atomic_load_n(&g_autologgers_started, __ATOMIC_RELAXED)) {
+    UNICODE_STRING ctrl_name = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Control");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &ctrl_name,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               nullptr, nullptr);
+    HANDLE ctrl = nullptr;
+    if (!NT_SUCCESS(ZwOpenKey(&ctrl, 0x00020019u, &oa))) {
+      KeReleaseGuardedMutex(&g_autologger_lock);
+      return;
+    }
+    ZwClose(ctrl);
+
+    static const WCHAR base[] =
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\WMI\\"
+        L"Autologger";
+    UNICODE_STRING root_name = RTL_CONSTANT_STRING(base);
+    InitializeObjectAttributes(&oa, &root_name,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               nullptr, nullptr);
+    HANDLE root = nullptr;
+    if (NT_SUCCESS(ZwOpenKey(&root, 0x00020019u, &oa))) {
+      ETW_AUTOLOGGER_SCRATCH *sc = ExAllocatePool2(
+          POOL_FLAG_PAGED, sizeof(*sc), ETW_TAG);
+      if (sc) {
+        ULONG base_chars = RTL_NUMBER_OF(base) - 1;
+        for (ULONG index = 0;; index++) {
+          ULONG returned = 0;
+          NTSTATUS st = ZwEnumerateKey(
+              root, index, 0, &sc->Key,
+              sizeof(sc->Key) - sizeof(WCHAR), &returned);
+          if (st == STATUS_NO_MORE_ENTRIES)
+            break;
+          if (!NT_SUCCESS(st))
+            continue;
+          ULONG chars = sc->Key.NameLength / sizeof(WCHAR);
+          if (!chars || chars > 255u ||
+              base_chars + 1u + chars >= RTL_NUMBER_OF(sc->Path)) {
+            continue;
+          }
+          memcpy(sc->Name, sc->Key.Name, chars * sizeof(WCHAR));
+          sc->Name[chars] = 0;
+          memcpy(sc->Path, base, base_chars * sizeof(WCHAR));
+          sc->Path[base_chars] = L'\\';
+          memcpy(sc->Path + base_chars + 1, sc->Name, chars * sizeof(WCHAR));
+          sc->Path[base_chars + 1 + chars] = 0;
+          start_autologger_entry(sc, (USHORT)chars);
+        }
+        ExFreePool(sc);
+      }
+      ZwClose(root);
+    }
+    __atomic_store_n(&g_autologgers_started, 1, __ATOMIC_RELEASE);
+  }
+  KeReleaseGuardedMutex(&g_autologger_lock);
 }
 
 /* the logger thread and the cleanup of exiting processes start once threads can be made. */
@@ -2378,63 +3602,1460 @@ void ExpStartEtw(void)
     }
 }
 
-NTSTATUS NTAPI NtTraceControl(ULONG code, PVOID in, ULONG in_len, PVOID out, ULONG out_len, PULONG returned)
-{
-    /* wow64 marks the calls of 32-bit programs with the high bit. */
-    BOOLEAN wow64 = (code & ETW_WOW64_CALLER) != 0;
-    switch (code & ~ETW_WOW64_CALLER) {
-    case ETW_START_LOGGER:
-    case ETW_STOP_LOGGER:
-    case ETW_QUERY_LOGGER:
-    case ETW_UPDATE_LOGGER:
-    case ETW_FLUSH_LOGGER:
-        return logger_control(code & ~ETW_WOW64_CALLER, in, in_len, out, out_len, returned, wow64);
-    case ETW_REALTIME_CONNECT:
-        return realtime_connect(in, in_len, out, out_len, returned);
-    case ETW_REALTIME_DISCONNECT:
-        return realtime_disconnect(in, in_len);
-    case ETW_REGISTER_PROVIDER:
-        return register_provider(in, in_len, out, out_len, returned, wow64);
-    case ETW_RECEIVE_NOTIFICATION:
-        return receive_notification(out, out_len, returned, wow64);
-    case ETW_SEND_DATA_BLOCK:
-        return send_data_block(in, in_len, out, out_len, returned);
-    case ETW_REFERENCE_TIME:
-        return reference_time(out, out_len, returned);
-    case ETW_TRACE_GUID_LIST:
-        return trace_guid_list(out, out_len, returned);
-    case ETW_TRACE_GUID_INFO:
-        return trace_guid_info(in, in_len, out, out_len, returned);
-    case ETW_ENUMERATE_TRACE_GUIDS:
-        return enumerate_trace_guids(out, out_len, returned);
-    case ETW_SET_NOTIFICATION_EVENT:
-        return set_notification_event(in, in_len);
-    case ETW_USED_PROCESSOR_COUNT:
-        return used_processor_count(in, in_len, out, out_len, returned);
-    case ETW_MAX_LOGGERS_CODE: {
-        ULONG max = ETW_MAX_LOGGERS, size = sizeof(max);
-        if (out_len < sizeof(max))
-            return STATUS_BUFFER_TOO_SMALL;
-        if (!NT_SUCCESS(KiCopyToUser(out, &max, sizeof(max))))
-            return STATUS_ACCESS_VIOLATION;
-        if (returned)
-            KiCopyToUser(returned, &size, sizeof(size));
-        return STATUS_SUCCESS;
-    }
-    default:
-        return STATUS_NOT_SUPPORTED;
-    }
+static NTSTATUS create_activity_id(PVOID out, ULONG out_len, PULONG returned) {
+  if (out_len != sizeof(GUID) || !out)
+    return STATUS_INVALID_PARAMETER;
+  GUID id;
+  EtwpCreateActivityId(&id);
+  if (!NT_SUCCESS(KiCopyToUser(out, &id, sizeof(id))))
+    return STATUS_ACCESS_VIOLATION;
+  ULONG zero = 0;
+  if (returned)
+    KiCopyToUser(returned, &zero, sizeof(zero));
+  return STATUS_SUCCESS;
 }
 
-/*
- * a buffer a driver filled itself, handed to a session that takes such buffers. mime's sessions fill their own and
- * take none from outside.
- */
-NTSTATUS NTAPI EtwSendTraceBuffer(USHORT logger, PVOID buffer, ULONG lost, ULONG64 context1, ULONG64 context2)
+static NTSTATUS register_security_provider(ULONG in_len, ULONG out_len,
+                                           PULONG returned) {
+  if (in_len || out_len)
+    return STATUS_INVALID_PARAMETER;
+  NTSTATUS status = STATUS_SUCCESS;
+  lock();
+  if (g_security_provider_pid)
+    status = STATUS_ACCESS_DENIED;
+  else
+    g_security_provider_pid = PsGetCurrentProcessId();
+  unlock();
+  ULONG zero = 0;
+  if (NT_SUCCESS(status) && returned)
+    KiCopyToUser(returned, &zero, sizeof(zero));
+  return status;
+}
+
+static NTSTATUS track_provider_binary(PVOID in, ULONG in_len, PULONG returned) {
+  if (in_len != sizeof(ULONG64) || !in)
+    return STATUS_INVALID_PARAMETER;
+  ULONG64 raw;
+  if (!NT_SUCCESS(KiCopyFromUser(&raw, in, sizeof(raw))))
+    return STATUS_ACCESS_VIOLATION;
+  PVOID object = nullptr;
+  NTSTATUS status = ObReferenceObjectByHandle(
+      (HANDLE)(ULONG_PTR)raw, 0x800, g_registration_type, KeGetPreviousMode(),
+      &object, nullptr);
+  if (!NT_SUCCESS(status))
+    return status;
+  ETW_REGISTRATION *r = object;
+  if (r->IsReply)
+    status = STATUS_INVALID_HANDLE;
+  else
+    r->TrackBinary = TRUE;
+  ObDereferenceObject(object);
+  ULONG zero = 0;
+  if (NT_SUCCESS(status) && returned)
+    KiCopyToUser(returned, &zero, sizeof(zero));
+  return status;
+}
+
+static BOOLEAN validate_traits(const UCHAR *traits, USHORT len,
+                               BOOLEAN *has_group, GUID *group_out) {
+  *has_group = FALSE;
+  if (len < 3 || get16(traits, 0) != len)
+    return FALSE;
+  ULONG pos = 2;
+  while (pos < len && traits[pos] != 0)
+    pos++;
+  if (pos >= len)
+    return FALSE;
+  pos++;
+  while (pos < len) {
+    if (pos + 2 > len)
+      return FALSE;
+    USHORT sub = get16(traits, pos);
+    if (sub < 3 || pos + sub > len)
+      return FALSE;
+    if (traits[pos + 2] == 1 && sub == 3 + sizeof(GUID)) {
+      memcpy(group_out, traits + pos + 3, sizeof(GUID));
+      *has_group = TRUE;
+    }
+    pos += sub;
+  }
+  return pos == len;
+}
+
+static NTSTATUS set_provider_traits(PVOID in, ULONG in_len, PVOID out,
+                                    ULONG out_len, PULONG returned) {
+  if (in_len != 24 || out_len < NP_ENABLE_SIZE || out_len > 0x10000 || !in ||
+      !out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  UCHAR req[24];
+  if (!NT_SUCCESS(KiCopyFromUser(req, in, sizeof(req))))
+    return STATUS_ACCESS_VIOLATION;
+  ULONG64 reg_raw = get64(req, 0);
+  ULONG64 traits_ptr = get64(req, 8);
+  USHORT traits_size = get16(req, 16);
+  if (!traits_ptr || !traits_size)
+    return STATUS_INVALID_PARAMETER;
+  PVOID object = nullptr;
+  NTSTATUS status = ObReferenceObjectByHandle(
+      (HANDLE)(ULONG_PTR)reg_raw, 0x800, g_registration_type,
+      KeGetPreviousMode(), &object, nullptr);
+  if (!NT_SUCCESS(status))
+    return status;
+  ETW_REGISTRATION *r = object;
+  if (r->IsReply || r->Kernel) {
+    ObDereferenceObject(object);
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (traits_size < 3) {
+    ObDereferenceObject(object);
+    return STATUS_ETW_INVALID_TRAITS;
+  }
+  PUCHAR copy = ExAllocatePool2(POOL_FLAG_PAGED, traits_size, ETW_TAG);
+  if (!copy) {
+    ObDereferenceObject(object);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  if (!NT_SUCCESS(
+          KiCopyFromUser(copy, (PVOID)(ULONG_PTR)traits_ptr, traits_size))) {
+    ExFreePool(copy);
+    ObDereferenceObject(object);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  BOOLEAN has_group = FALSE;
+  GUID group_guid = {};
+  if (!validate_traits(copy, traits_size, &has_group, &group_guid)) {
+    ExFreePool(copy);
+    ObDereferenceObject(object);
+    return STATUS_ETW_INVALID_TRAITS;
+  }
+  ULONG out_size = 0;
+  UCHAR packet[NP_ENABLE_SIZE];
+  lock();
+  if (r->Traits) {
+    status = STATUS_UNSUCCESSFUL;
+  }
+  else {
+    r->Traits = copy;
+    r->TraitsSize = traits_size;
+    r->UseDescriptorType = TRUE;
+    r->HasGroup = has_group;
+    if (has_group) {
+      r->GroupGuid = group_guid;
+      ETW_GUID_ENTRY *g = find_guid(&group_guid, FALSE);
+      if (g && !IsListEmpty(&g->Enables)) {
+        ETW_REGISTRATION tmp = *r;
+        tmp.Guid = g;
+        tmp.Provider = group_guid;
+        if (build_enable_packet(&tmp, 0, 1, nullptr, packet))
+          out_size = NP_ENABLE_SIZE;
+      }
+    }
+    copy = nullptr;
+  }
+  unlock();
+  if (copy)
+    ExFreePool(copy);
+  ObDereferenceObject(object);
+  if (!NT_SUCCESS(status))
+    return status;
+  if (out_size && !NT_SUCCESS(KiCopyToUser(out, packet, out_size)))
+    return STATUS_ACCESS_VIOLATION;
+  if (returned)
+    KiCopyToUser(returned, &out_size, sizeof(out_size));
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS use_descriptor_type(PVOID in, ULONG in_len, ULONG out_len,
+                                    PULONG returned) {
+  if (in_len != 16 || out_len != 0 || !in)
+    return STATUS_INVALID_PARAMETER;
+  UCHAR req[16];
+  if (!NT_SUCCESS(KiCopyFromUser(req, in, sizeof(req))))
+    return STATUS_ACCESS_VIOLATION;
+  UCHAR flag = req[8];
+  if (flag > 1)
+    return STATUS_INVALID_PARAMETER;
+  PVOID object = nullptr;
+  NTSTATUS status = ObReferenceObjectByHandle(
+      (HANDLE)(ULONG_PTR)get64(req, 0), 0x800, g_registration_type,
+      KeGetPreviousMode(), &object, nullptr);
+  if (!NT_SUCCESS(status))
+    return status;
+  ETW_REGISTRATION *r = object;
+  if (r->IsReply)
+    status = STATUS_INVALID_HANDLE;
+  else
+    r->UseDescriptorType = flag != 0;
+  ObDereferenceObject(object);
+  ULONG zero = 0;
+  if (NT_SUCCESS(status) && returned)
+    KiCopyToUser(returned, &zero, sizeof(zero));
+  return status;
+}
+
+static NTSTATUS update_disallow_list(PVOID in, ULONG in_len, PULONG returned) {
+  if (in_len < 8 || !in)
+    return STATUS_INVALID_PARAMETER;
+  ULONG header[2];
+  if (!NT_SUCCESS(KiCopyFromUser(header, in, sizeof(header))))
+    return STATUS_ACCESS_VIOLATION;
+  ULONG logger = header[0], count = header[1];
+  if (count > 0xFFFF || 8ull + 16ull * count != in_len)
+    return STATUS_INVALID_PARAMETER;
+  GUID *guids = nullptr;
+  if (count) {
+    guids = ExAllocatePool2(POOL_FLAG_PAGED, count * sizeof(GUID), ETW_TAG);
+    if (!guids)
+      return STATUS_NO_MEMORY;
+    if (!NT_SUCCESS(
+            KiCopyFromUser(guids, (PUCHAR)in + 8, count * sizeof(GUID)))) {
+      ExFreePool(guids);
+      return STATUS_ACCESS_VIOLATION;
+    }
+  }
+  GUID *old = nullptr;
+  NTSTATUS status = STATUS_SUCCESS;
+  lock();
+  ETW_SESSION *s = session_by_id((USHORT)logger);
+  if (!s) {
+    status = STATUS_INVALID_PARAMETER;
+  }
+  else {
+    old = s->DisallowedGuids;
+    s->DisallowedGuids = guids;
+    s->DisallowedCount = (USHORT)count;
+    guids = nullptr;
+  }
+  unlock();
+  if (old)
+    ExFreePool(old);
+  if (guids)
+    ExFreePool(guids);
+  ULONG zero = 0;
+  if (NT_SUCCESS(status) && returned)
+    KiCopyToUser(returned, &zero, sizeof(zero));
+  return status;
+}
+
+static NTSTATUS get_disallow_list(PVOID in, ULONG in_len, PVOID out,
+                                  ULONG out_len, PULONG returned) {
+  if (in_len != 8 || !in)
+    return STATUS_INVALID_PARAMETER;
+  USHORT logger;
+  if (!NT_SUCCESS(KiCopyFromUser(&logger, in, sizeof(logger))))
+    return STATUS_ACCESS_VIOLATION;
+  GUID *copy = nullptr;
+  ULONG bytes = 0;
+  NTSTATUS status = STATUS_SUCCESS;
+  lock();
+  ETW_SESSION *s = session_by_id(logger);
+  if (!s) {
+    status = STATUS_INVALID_PARAMETER;
+  }
+  else {
+    bytes = (ULONG)s->DisallowedCount * sizeof(GUID);
+    if (bytes && bytes <= out_len) {
+      copy = ExAllocatePool2(POOL_FLAG_PAGED, bytes, ETW_TAG);
+      if (copy)
+        memcpy(copy, s->DisallowedGuids, bytes);
+      else
+        status = STATUS_NO_MEMORY;
+    }
+  }
+  unlock();
+  if (!NT_SUCCESS(status))
+    return status;
+  status = answer_list(out, out_len, returned, (const UCHAR *)copy, bytes);
+  if (copy)
+    ExFreePool(copy);
+  return status;
+}
+
+static NTSTATUS set_compression_settings(PVOID in, ULONG in_len, ULONG out_len,
+                                         PULONG returned) {
+  if (in_len != 16 || out_len != 0 || !in)
+    return STATUS_INVALID_PARAMETER;
+  ULONG req[4];
+  if (!NT_SUCCESS(KiCopyFromUser(req, in, sizeof(req))))
+    return STATUS_ACCESS_VIOLATION;
+  NTSTATUS status = STATUS_SUCCESS;
+  lock();
+  ETW_SESSION *s = session_by_id((USHORT)req[0]);
+  if (!s) {
+    status = STATUS_INVALID_PARAMETER;
+  }
+  else {
+    s->CompressionResumption = req[1];
+    s->CompressionTarget = req[2];
+    s->CompressionMode = req[3];
+  }
+  unlock();
+  ULONG zero = 0;
+  if (NT_SUCCESS(status) && returned)
+    KiCopyToUser(returned, &zero, sizeof(zero));
+  return status;
+}
+
+static NTSTATUS get_compression_settings(PVOID in, ULONG in_len, PVOID out,
+                                         ULONG out_len, PULONG returned) {
+  if (in_len != 8 || out_len != 16 || !in || !out)
+    return STATUS_INVALID_PARAMETER;
+  USHORT logger;
+  if (!NT_SUCCESS(KiCopyFromUser(&logger, in, sizeof(logger))))
+    return STATUS_ACCESS_VIOLATION;
+  ULONG resp[4] = {};
+  NTSTATUS status = STATUS_SUCCESS;
+  lock();
+  ETW_SESSION *s = session_by_id(logger);
+  if (!s) {
+    status = STATUS_INVALID_PARAMETER;
+  }
+  else {
+    resp[0] = logger;
+    resp[1] = s->CompressionResumption;
+    resp[2] = s->CompressionTarget;
+    resp[3] = s->CompressionMode;
+  }
+  unlock();
+  if (!NT_SUCCESS(status))
+    return status;
+  if (!NT_SUCCESS(KiCopyToUser(out, resp, sizeof(resp))))
+    return STATUS_ACCESS_VIOLATION;
+  ULONG size = sizeof(resp);
+  if (returned)
+    KiCopyToUser(returned, &size, sizeof(size));
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS update_periodic_capture_state(PVOID in, ULONG in_len,
+                                              PULONG returned) {
+  if (in_len < 12 || !in)
+    return STATUS_INVALID_PARAMETER;
+  UCHAR header[12];
+  if (!NT_SUCCESS(KiCopyFromUser(header, in, sizeof(header))))
+    return STATUS_ACCESS_VIOLATION;
+  ULONG logger = get32(header, 0);
+  ULONG interval = get32(header, 4);
+  USHORT count = get16(header, 8);
+  if (count > 16 || (interval >= 1 && interval <= 4) ||
+      ((count == 0) != (interval == 0)) || 12u + 16u * count != in_len) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  NTSTATUS status = STATUS_SUCCESS;
+  lock();
+  if (!session_by_id((USHORT)logger))
+    status = STATUS_INVALID_PARAMETER;
+  unlock();
+  ULONG zero = 0;
+  if (NT_SUCCESS(status) && returned)
+    KiCopyToUser(returned, &zero, sizeof(zero));
+  return status;
+}
+
+static NTSTATUS register_private_session(PVOID in, ULONG in_len, PVOID out,
+                                         ULONG out_len, PULONG returned) {
+  if (in_len < 2 || out_len < 8 || !in || !out)
+    return STATUS_INVALID_PARAMETER;
+  if (KeGetPreviousMode() != UserMode)
+    return STATUS_NOT_SUPPORTED;
+  USHORT session_id = 0;
+  if (!NT_SUCCESS(KiCopyFromUser(&session_id, in, sizeof(session_id))))
+    return STATUS_ACCESS_VIOLATION;
+  if (session_id > 8)
+    return STATUS_INVALID_PARAMETER;
+  ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+  PVOID object = nullptr;
+  NTSTATUS status = ObCreateObject(g_demux_type, nullptr, UserMode,
+                                   sizeof(ETW_DEMUX_ENTRY), &object);
+  if (!NT_SUCCESS(status))
+    return status;
+  ETW_DEMUX_ENTRY *d = object;
+  memset(d, 0, sizeof(*d));
+  InitializeListHead(&d->Link);
+  d->ProcessId = pid;
+  d->SessionId = session_id;
+  lock();
+  for (LIST_ENTRY *e = g_demux_entries.Flink; e != &g_demux_entries;
+       e = e->Flink) {
+    ETW_DEMUX_ENTRY *cur = CONTAINING_RECORD(e, ETW_DEMUX_ENTRY, Link);
+    if (cur->ProcessId == pid && cur->SessionId == session_id) {
+      status = STATUS_INVALID_PARAMETER;
+      break;
+    }
+  }
+  USHORT cookie = 0;
+  if (NT_SUCCESS(status)) {
+    cookie = ++g_demux_cookie;
+    d->Cookie = cookie;
+    InsertTailList(&g_demux_entries, &d->Link);
+  }
+  unlock();
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(object);
+    return status;
+  }
+  HANDLE handle = nullptr;
+  status = ObInsertObjectNamed(object, nullptr, ETW_DEMUX_ALL_ACCESS, UserMode,
+                               &handle);
+  if (!NT_SUCCESS(status))
+    return status;
+  UCHAR resp[8];
+  memset(resp, 0, sizeof(resp));
+  put32(resp, 0, (ULONG)(ULONG_PTR)handle);
+  put16(resp, 4, cookie);
+  if (!NT_SUCCESS(KiCopyToUser(out, resp, sizeof(resp)))) {
+    NtClose(handle);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  ULONG size = sizeof(resp);
+  if (returned)
+    KiCopyToUser(returned, &size, sizeof(size));
+  return STATUS_SUCCESS;
+}
+
+static BOOLEAN demux_handle_in_use(const ULONG *pairs, ULONG count,
+                                   USHORT candidate) {
+  for (ULONG i = 0; i < count; i++) {
+    ULONG pid = pairs[2 * i];
+    if (!pid)
+      continue;
+    for (LIST_ENTRY *e = g_demux_entries.Flink; e != &g_demux_entries;
+         e = e->Flink) {
+      ETW_DEMUX_ENTRY *cur = CONTAINING_RECORD(e, ETW_DEMUX_ENTRY, Link);
+      if (cur->ProcessId == pid && cur->TraceHandle == candidate)
+        return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static NTSTATUS get_private_session_trace_handle(PVOID in, ULONG in_len,
+                                                 PVOID out, ULONG out_len,
+                                                 PULONG returned) {
+  if (in_len < 8 || (in_len & 7) != 0 || in_len > 0x10000 || out_len < 2 ||
+      !in || !out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  ULONG count = in_len / 8;
+  ULONG *pairs = ExAllocatePool2(POOL_FLAG_PAGED, in_len, ETW_TAG);
+  if (!pairs)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  if (!NT_SUCCESS(KiCopyFromUser(pairs, in, in_len))) {
+    ExFreePool(pairs);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  for (ULONG i = 0; i < count; i++) {
+    PEPROCESS proc = nullptr;
+    if (!NT_SUCCESS(PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pairs[2 * i],
+                                               &proc))) {
+      pairs[2 * i] = 0;
+    }
+    else {
+      ObDereferenceObject(proc);
+    }
+  }
+  BOOLEAN matched = FALSE;
+  USHORT chosen = 0;
+  lock();
+  for (ULONG tries = 0; tries < 0x7FBE; tries++) {
+    USHORT cand = g_private_handle_next++;
+    if (g_private_handle_next < 0x40 || g_private_handle_next > 0x7FFE)
+      g_private_handle_next = 0x40;
+    if (cand < 0x40 || cand > 0x7FFE)
+      cand = 0x40;
+    if (!demux_handle_in_use(pairs, count, cand)) {
+      chosen = cand;
+      break;
+    }
+  }
+  if (chosen) {
+    for (ULONG i = 0; i < count; i++) {
+      ULONG pid = pairs[2 * i];
+      if (!pid)
+        continue;
+      USHORT session_id = (USHORT)(pairs[2 * i + 1] & 0xFFFF);
+      USHORT cookie = (USHORT)(pairs[2 * i + 1] >> 16);
+      for (LIST_ENTRY *e = g_demux_entries.Flink; e != &g_demux_entries;
+           e = e->Flink) {
+        ETW_DEMUX_ENTRY *cur = CONTAINING_RECORD(e, ETW_DEMUX_ENTRY, Link);
+        if (cur->ProcessId == pid && cur->SessionId == session_id) {
+          if (cur->Cookie == cookie) {
+            cur->TraceHandle = chosen;
+            matched = TRUE;
+          }
+          break;
+        }
+      }
+    }
+  }
+  unlock();
+  ExFreePool(pairs);
+  if (!matched)
+    return STATUS_NOT_FOUND;
+  if (!NT_SUCCESS(KiCopyToUser(out, &chosen, sizeof(chosen))))
+    return STATUS_ACCESS_VIOLATION;
+  ULONG size = sizeof(chosen);
+  if (returned)
+    KiCopyToUser(returned, &size, sizeof(size));
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS query_session_demux_object(PVOID in, ULONG in_len, PVOID out,
+                                           ULONG out_len, PULONG returned) {
+  if (in_len < 8 || out_len < 2 || !in || !out)
+    return STATUS_INVALID_PARAMETER;
+  ULONG64 raw = 0;
+  if (!NT_SUCCESS(KiCopyFromUser(&raw, in, sizeof(raw))))
+    return STATUS_ACCESS_VIOLATION;
+  PVOID object = nullptr;
+  NTSTATUS status = ObReferenceObjectByHandle((HANDLE)(ULONG_PTR)raw, 0,
+                                              g_demux_type, KeGetPreviousMode(),
+                                              &object, nullptr);
+  if (!NT_SUCCESS(status))
+    return status;
+  ETW_DEMUX_ENTRY *d = object;
+  lock();
+  USHORT handle_id = d->TraceHandle;
+  unlock();
+  ObDereferenceObject(object);
+  if (!handle_id)
+    return STATUS_WMI_INSTANCE_NOT_FOUND_;
+  if (!NT_SUCCESS(KiCopyToUser(out, &handle_id, sizeof(handle_id))))
+    return STATUS_ACCESS_VIOLATION;
+  ULONG size = sizeof(handle_id);
+  if (returned)
+    KiCopyToUser(returned, &size, sizeof(size));
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS set_provider_binary_tracking(PVOID in, ULONG in_len,
+                                             PULONG returned) {
+  if (in_len < 8 || !in)
+    return STATUS_INVALID_PARAMETER;
+  UCHAR req[8];
+  if (!NT_SUCCESS(KiCopyFromUser(req, in, sizeof(req))))
+    return STATUS_ACCESS_VIOLATION;
+  NTSTATUS status = STATUS_SUCCESS;
+  lock();
+  ETW_SESSION *s = session_by_id((USHORT)get32(req, 0));
+  if (!s)
+    status = STATUS_INVALID_PARAMETER;
+  else
+    s->TrackProviderBinary = req[4] != 0;
+  unlock();
+  ULONG zero = 0;
+  if (NT_SUCCESS(status) && returned)
+    KiCopyToUser(returned, &zero, sizeof(zero));
+  return status;
+}
+
+static NTSTATUS trace_group_list(PVOID out, ULONG out_len, PULONG returned) {
+  return answer_list(out, out_len, returned, nullptr, 0);
+}
+
+static NTSTATUS get_pmc_ownership(PVOID in, ULONG in_len, PVOID out,
+                                  ULONG out_len, PULONG returned) {
+  if (out_len < 8 || !out)
+    return STATUS_BUFFER_TOO_SMALL;
+  ULONG proc = 0;
+  if (in && in_len >= 4 && !NT_SUCCESS(KiCopyFromUser(&proc, in, sizeof(proc))))
+    return STATUS_ACCESS_VIOLATION;
+  ULONG cpus = KeNumberProcessors ? KeNumberProcessors : 1;
+  if (proc > cpus)
+    return STATUS_INVALID_PARAMETER;
+  ULONG resp[2] = {proc, 0};
+  ULONG size = sizeof(resp);
+  if (!NT_SUCCESS(KiCopyToUser(out, resp, sizeof(resp))))
+    return STATUS_ACCESS_VIOLATION;
+  if (returned)
+    KiCopyToUser(returned, &size, sizeof(size));
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS get_pmc_sessions(PULONG returned) {
+  ULONG zero = 0;
+  if (returned)
+    KiCopyToUser(returned, &zero, sizeof(zero));
+  return STATUS_SUCCESS;
+}
+
+static ULONG etw_max_pmc_counter(void);
+
+NTSTATUS NTAPI NtTraceControl(ULONG code, PVOID in, ULONG in_len, PVOID out,
+                              ULONG out_len, PULONG returned)
 {
-    if (logger >= ETW_MAX_LOGGERS)
-        return STATUS_INVALID_HANDLE;
-    if (!session_by_id(logger))
-        return (NTSTATUS)0xC0000296L; /* STATUS_WMI_INSTANCE_NOT_FOUND. */
+  if (!__atomic_load_n(&g_autologgers_started, __ATOMIC_ACQUIRE))
+    EtwStartAutoLoggers();
+  BOOLEAN wow64 = (code & ETW_WOW64_CALLER) != 0;
+  ULONG op = code & ~ETW_WOW64_CALLER;
+  switch (op) {
+  case ETW_START_LOGGER:
+  case ETW_STOP_LOGGER:
+  case ETW_QUERY_LOGGER:
+  case ETW_UPDATE_LOGGER:
+  case ETW_FLUSH_LOGGER:
+  case ETW_INCREMENT_TRACE_FILE:
+  case ETW_TRANSITION_TO_REALTIME:
+    return logger_control(op, in, in_len, out, out_len, returned, wow64);
+  case ETW_REALTIME_CONNECT:
+    return realtime_connect(in, in_len, out, out_len, returned);
+  case ETW_CREATE_ACTIVITY_ID:
+    return create_activity_id(out, out_len, returned);
+  case ETW_WDI_DISPATCH_CONTROL:
+    return in_len == 48 && out_len == 0 ? STATUS_SUCCESS
+                                        : STATUS_INVALID_PARAMETER;
+  case ETW_REALTIME_DISCONNECT:
+    return realtime_disconnect(in, in_len);
+  case ETW_REGISTER_PROVIDER:
+    return register_provider(in, in_len, out, out_len, returned, wow64);
+  case ETW_RECEIVE_NOTIFICATION:
+    return receive_notification(out, out_len, returned, wow64);
+  case ETW_SEND_DATA_BLOCK:
+    return send_data_block(in, in_len, out, out_len, returned);
+  case ETW_SEND_REPLY_DATA_BLOCK:
+    return send_reply_data_block(in, in_len);
+  case ETW_RECEIVE_REPLY_DATA_BLOCK:
+    return receive_reply_data_block(in, in_len, out, out_len, returned);
+  case ETW_WDI_UPDATE_SEM:
+    return in_len == 0 && out_len == 0 ? STATUS_SUCCESS
+                                       : STATUS_INVALID_PARAMETER;
+  case ETW_TRACE_GUID_LIST:
+    return trace_guid_list(out, out_len, returned);
+  case ETW_TRACE_GUID_INFO:
+  case ETW_TRACE_GROUP_INFO:
+    return trace_guid_info(in, in_len, out, out_len, returned);
+  case ETW_ENUMERATE_TRACE_GUIDS:
+    return enumerate_trace_guids(out, out_len, returned);
+  case ETW_REGISTER_SECURITY_PROVIDER:
+    return register_security_provider(in_len, out_len, returned);
+  case ETW_REFERENCE_TIME:
+    return reference_time(out, out_len, returned);
+  case ETW_TRACK_PROVIDER_BINARY:
+  case ETW_TRACK_PROVIDER_BINARY_V2:
+    return track_provider_binary(in, in_len, returned);
+  case ETW_SET_NOTIFICATION_EVENT:
+    return set_notification_event(in, in_len);
+  case ETW_UPDATE_DISALLOW_LIST:
+    return update_disallow_list(in, in_len, returned);
+  case ETW_SET_PROVIDER_TRAITS:
+    return set_provider_traits(in, in_len, out, out_len, returned);
+  case ETW_USE_DESCRIPTOR_TYPE:
+    return use_descriptor_type(in, in_len, out_len, returned);
+  case ETW_TRACE_GROUP_LIST:
+    return trace_group_list(out, out_len, returned);
+  case ETW_GET_DISALLOW_LIST:
+    return get_disallow_list(in, in_len, out, out_len, returned);
+  case ETW_SET_COMPRESSION_SETTINGS:
+    return set_compression_settings(in, in_len, out_len, returned);
+  case ETW_GET_COMPRESSION_SETTINGS:
+    return get_compression_settings(in, in_len, out, out_len, returned);
+  case ETW_UPDATE_PERIODIC_CAPTURE_STATE:
+    return update_periodic_capture_state(in, in_len, returned);
+  case ETW_GET_PRIVATE_SESSION_HANDLE:
+    return get_private_session_trace_handle(in, in_len, out, out_len, returned);
+  case ETW_REGISTER_PRIVATE_SESSION:
+    return register_private_session(in, in_len, out, out_len, returned);
+  case ETW_QUERY_SESSION_DEMUX_OBJECT:
+    return query_session_demux_object(in, in_len, out, out_len, returned);
+  case ETW_SET_PROVIDER_BINARY_TRACKING:
+    return set_provider_binary_tracking(in, in_len, returned);
+  case ETW_MAX_LOGGERS_CODE:
+  case ETW_MAX_PMC_COUNTER: {
+    ULONG val = op == ETW_MAX_LOGGERS_CODE ? ETW_MAX_LOGGERS
+                                           : etw_max_pmc_counter();
+    ULONG size = sizeof(val);
+    if (out_len < sizeof(val))
+      return STATUS_BUFFER_TOO_SMALL;
+    if (!NT_SUCCESS(KiCopyToUser(out, &val, sizeof(val))))
+      return STATUS_ACCESS_VIOLATION;
+    if (returned)
+      KiCopyToUser(returned, &size, sizeof(size));
+    return STATUS_SUCCESS;
+  }
+  case ETW_USED_PROCESSOR_COUNT:
+    return used_processor_count(in, in_len, out, out_len, returned);
+  case ETW_GET_PMC_OWNERSHIP:
+    return get_pmc_ownership(in, in_len, out, out_len, returned);
+  case ETW_GET_PMC_SESSIONS:
+    return get_pmc_sessions(returned);
+  default:
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+}
+
+NTSTATUS NTAPI EtwSendTraceBuffer(USHORT logger, PVOID buffer, ULONG lost,
+                                  ULONG64 context1, ULONG64 context2)
+{
+  if (logger == 0xFFFFu)
+    logger = 0;
+  if (logger >= ETW_MAX_LOGGERS || !buffer)
     return STATUS_INVALID_HANDLE;
+  NTSTATUS status = STATUS_SUCCESS;
+  lock();
+  ETW_SESSION *s = session_by_id(logger);
+  if (!s) {
+    status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+  }
+  else if (!(s->LogFileMode & MODE_BUFFER_INTERFACE)) {
+    status = STATUS_INVALID_HANDLE;
+  }
+  else {
+    s->EventsLost += lost;
+    UCHAR *hdr = (UCHAR *)buffer;
+    ULONG buf_size = get32(hdr, BH_SIZE);
+    ULONG used = get32(hdr, BH_OFFSET);
+    put32(hdr, BH_SAVED_OFFSET, used);
+    put32(hdr, BH_CURRENT_OFFSET, buf_size + used);
+    put32(hdr, BH_STATE, 3);
+    put16(hdr, BH_TYPE, 5);
+    put64(hdr, BH_TIMESTAMP, qpc());
+    put64(hdr, 56, context1);
+    put64(hdr, 64, context2);
+    ULONG room = s->BufferKb * 1024;
+    if (used > BUFFER_HEADER_SIZE && used <= room) {
+      ETW_BUFFER *b = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                      sizeof(ETW_BUFFER) + room, ETW_TAG);
+      if (b) {
+        b->Offset = used;
+        b->First = qpc();
+        memcpy(b->Data, hdr, used);
+        seal(s, b);
+        KeSetEvent(&g_wake, 0, FALSE);
+      }
+      else {
+        s->EventsLost++;
+      }
+    }
+  }
+  unlock();
+  return status;
+}
+
+static ULONG etw_max_pmc_counter(void)
+{
+  ULONG count = 0;
+#ifdef __x86_64__
+  PKPRCB prcb = KeGetCurrentPrcb();
+  UCHAR vendor = prcb ? prcb->CpuVendor : 0;
+  if (vendor == 2) {
+    ULONG leaf0[4] = {};
+    KiCpuid(0, 0, leaf0);
+    if (leaf0[0] >= 0xAu) {
+      ULONG leafa[4] = {};
+      KiCpuid(0xAu, 0, leafa);
+      ULONG ver = leafa[0] & 0xFFu;
+      ULONG gp = (leafa[0] >> 8) & 0xFFu;
+      ULONG fixed = ver >= 2 ? (leafa[3] & 0xFu) : 0;
+      count = gp + fixed;
+    }
+    return count;
+  }
+  else if (vendor == 1) {
+    ULONG ext0[4] = {};
+    KiCpuid(0x80000000u, 0, ext0);
+    ULONG core = 4;
+    if (ext0[0] >= 0x80000001u) {
+      ULONG ext1[4] = {};
+      KiCpuid(0x80000001u, 0, ext1);
+      if (ext1[2] & 0x800000u)
+        core = 6;
+      if (ext0[0] >= 0x80000022u) {
+        ULONG ext22[4] = {};
+        KiCpuid(0x80000022u, 0, ext22);
+        if ((ext22[0] & 1u) && (ext22[1] & 0xFu))
+          core = ext22[1] & 0xFu;
+      }
+      count = core;
+      if ((ext1[2] & 0x1000000u) && (ext1[2] & 0x400000u))
+        count += 4;
+      if ((ext1[2] & 0x10000000u) && (ext1[2] & 0x400000u))
+        count += (prcb && prcb->CpuType == 22) ? 4 : 6;
+    }
+  }
+#endif
+  return count;
+}
+
+void EtwQueryLastBranchInfo(PULONG stack_size, PULONG supported_options)
+{
+  ULONG depth = 0;
+  ULONG opts = 0;
+#ifdef __x86_64__
+  PKPRCB prcb = KeGetCurrentPrcb();
+  UCHAR vendor = prcb ? prcb->CpuVendor : 0;
+  if (vendor == 1) {
+    ULONG ext0[4] = {};
+    KiCpuid(0x80000000u, 0, ext0);
+    if (ext0[0] >= 0x80000022u) {
+      ULONG ext22[4] = {};
+      KiCpuid(0x80000022u, 0, ext22);
+      if (ext22[0] & 2u) {
+        depth = (ext22[1] >> 4) & 0x3Fu;
+        if (depth)
+          opts = 0x1FFu;
+      }
+    }
+  }
+  else if (vendor == 2) {
+    ULONG leaf0[4] = {};
+    KiCpuid(0, 0, leaf0);
+    if (leaf0[0] >= 7u) {
+      ULONG leaf7[4] = {};
+      KiCpuid(7, 0, leaf7);
+      if (leaf7[3] & 0x80000u) {
+        ULONG leaf1c[4] = {};
+        KiCpuid(0x1Cu, 0, leaf1c);
+        ULONG bits = leaf1c[0] & 0xFFu;
+        if (bits) {
+          ULONG msb = 31u - (ULONG)__builtin_clz(bits);
+          ULONG caps = leaf1c[1];
+          depth = 8u * msb + 8u;
+          opts = ((caps & 1u) ? 0x3FFu : 0x3FCu) & 0x603u;
+          if (caps & 2u)
+            opts = (caps & 1u) ? 0x3FFu : 0x3FCu;
+          if (!(caps & 4u))
+            opts &= ~0x200u;
+        }
+      }
+    }
+    if (!depth && prcb && prcb->CpuType == 6) {
+      UCHAR model = (UCHAR)(prcb->CpuStep >> 8);
+      if (model == 0x1Au || model == 0x1Eu || model == 0x1Fu ||
+          model == 0x25u || model == 0x2Au || model == 0x2Cu ||
+          model == 0x2Du || model == 0x2Eu || model == 0x3Au ||
+          model == 0x3Cu || model == 0x3Du || model == 0x3Eu ||
+          model == 0x3Fu || model == 0x45u || model == 0x46u ||
+          model == 0x47u || model == 0x4Fu || model == 0x56u) {
+        depth = 16;
+      }
+      else if (model == 0x4Eu || model == 0x55u || model == 0x5Cu ||
+               model == 0x5Eu || model == 0x5Fu || model == 0x66u ||
+               model == 0x67u || model == 0x6Au || model == 0x6Cu ||
+               model == 0x7Au || model == 0x7Du || model == 0x7Eu ||
+               model == 0x8Cu || model == 0x8Du || model == 0x8Eu ||
+               model == 0x9Eu || model == 0xA5u || model == 0xA6u ||
+               model == 0xA7u || model == 0xA8u) {
+        depth = 32;
+      }
+      if (depth)
+        opts = 0x3FFu;
+    }
+  }
+#endif
+  if (stack_size)
+    *stack_size = depth;
+  if (supported_options)
+    *supported_options = opts;
+}
+
+static USHORT perf_logger_id(ULONG64 handle)
+{
+  USHORT id = (USHORT)handle;
+  return id == 0xFFFF ? 0 : id;
+}
+
+static void update_tag_filter(const ULONG *tags, ULONG count, USHORT *out_count,
+                              ULONG out_tags[4])
+{
+  if (!count) {
+    out_tags[0] = '*';
+    *out_count = 1;
+    return;
+  }
+
+  for (ULONG i = 0; i < count; i++) {
+    if ((tags[i] & 0xFFu) == '*' || tags[i] == 0x3F3F3F3Fu) {
+      out_tags[0] = '*';
+      *out_count = 1;
+      return;
+    }
+    out_tags[i] = tags[i];
+  }
+  *out_count = (USHORT)count;
+}
+
+NTSTATUS EtwQueryPerformanceGroupMasks(USHORT logger, ULONG masks[8])
+{
+  USHORT id = logger == 0xFFFF ? 0 : logger;
+  NTSTATUS status = STATUS_SUCCESS;
+
+  lock();
+  ETW_SESSION *s = session_by_id(id);
+  if (!s) {
+    status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+  }
+  else if (!(s->LogFileMode & MODE_SYSTEM_LOGGER)) {
+    status = STATUS_INVALID_PARAMETER;
+  }
+  else {
+    memcpy(masks, s->GroupMasks, sizeof(s->GroupMasks));
+    for (ULONG i = 0; i < 8; i++) {
+      ULONG dst = g_enable_flag_map[i][1];
+      ULONG src = g_enable_flag_map[i][0];
+      if (masks[dst >> 29] & dst & 0x1FFFFFFFu)
+        masks[src >> 29] |= src & 0x1FFFFFFFu;
+    }
+  }
+  unlock();
+  return status;
+}
+
+NTSTATUS EtwQueryStackTracing(USHORT logger, PULONG out_ids, ULONG cap,
+                              PULONG out_count)
+{
+  USHORT id = logger == 0xFFFF ? 0 : logger;
+  NTSTATUS status = STATUS_SUCCESS;
+  ULONG count = 0;
+
+  lock();
+  ETW_SESSION *s = session_by_id(id);
+  if (!s) {
+    status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+  }
+  else if (!control_allowed()) {
+    status = STATUS_ACCESS_DENIED;
+  }
+  else {
+    count = s->StackTraceCount;
+    if (count > cap) {
+      status = STATUS_BUFFER_TOO_SMALL;
+    }
+    else {
+      for (ULONG i = 0; i < count; i++)
+        out_ids[i] = s->StackTraceIds[i];
+    }
+  }
+  unlock();
+  if (out_count)
+    *out_count = count;
+  return status;
+}
+
+NTSTATUS EtwQueryPoolTagFilter(USHORT logger, PULONG out_tags, ULONG cap,
+                               PULONG out_count)
+{
+  USHORT id = logger == 0xFFFF ? 0 : logger;
+  NTSTATUS status = STATUS_SUCCESS;
+  ULONG count = 0;
+
+  lock();
+  ETW_SESSION *s = session_by_id(id);
+  if (!s) {
+    status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+  }
+  else if (!(s->LogFileMode & MODE_SYSTEM_LOGGER)) {
+    status = STATUS_INVALID_PARAMETER;
+  }
+  else if (!control_allowed()) {
+    status = STATUS_ACCESS_DENIED;
+  }
+  else {
+    count = s->PoolTagCount;
+    if (count > cap) {
+      status = STATUS_BUFFER_TOO_SMALL;
+    }
+    else if (count) {
+      memcpy(out_tags, s->PoolTags, count * sizeof(ULONG));
+    }
+  }
+  unlock();
+  if (out_count)
+    *out_count = count;
+  return status;
+}
+
+ULONG EtwQueryPmcProfileSources(PULONG out_sources, ULONG cap)
+{
+  lock();
+  ULONG count = g_pmc_profile_count;
+  if (out_sources && count <= cap && count)
+    memcpy(out_sources, g_pmc_profile_sources, count * sizeof(ULONG));
+  unlock();
+  return count;
+}
+
+NTSTATUS EtwQueryLoggerSecurity(USHORT logger, ULONG sec_info, PVOID out,
+                                PULONG length)
+{
+  USHORT id = logger == 0xFFFFu ? 0 : logger;
+  lock();
+  ETW_SESSION *s = session_by_id(id);
+  SD_BLOB *sd = s && s->SecurityDescriptor
+                    ? SeSdReference(s->SecurityDescriptor)
+                    : nullptr;
+  BOOLEAN found = s != nullptr;
+  unlock();
+  if (!found)
+    return STATUS_WMI_INSTANCE_NOT_FOUND_;
+
+  ULONG cap = *length;
+  ULONG need = 0;
+  SeSdQuery(sec_info, sd, nullptr, &need);
+  *length = need;
+  if (need > cap) {
+    if (sd)
+      SeSdDereference(sd);
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+
+  UCHAR stack_buf[256];
+  PUCHAR buf = need <= sizeof(stack_buf)
+                   ? stack_buf
+                   : ExAllocatePool2(POOL_FLAG_PAGED, need, ETW_TAG);
+  NTSTATUS status = buf ? SeSdQuery(sec_info, sd, buf, &need)
+                        : STATUS_INSUFFICIENT_RESOURCES;
+  if (sd)
+    SeSdDereference(sd);
+  if (NT_SUCCESS(status) && need)
+    status = KiCopyToUser(out, buf, need);
+  if (buf && buf != stack_buf)
+    ExFreePool(buf);
+  return status;
+}
+
+void EtwQueryPerformanceTraceDefaults(ULONG *profile_interval,
+                                      ULONG spinlock[4], ULONG eresource[3])
+{
+  lock();
+  if (profile_interval)
+    *profile_interval = g_profile_interval;
+  if (spinlock) {
+    spinlock[0] = g_spinlock_spin;
+    spinlock[1] = g_spinlock_acquire;
+    spinlock[2] = g_spinlock_contention;
+    spinlock[3] = g_spinlock_hold;
+  }
+  if (eresource) {
+    eresource[0] = g_eresource_release;
+    eresource[1] = g_eresource_contention;
+    eresource[2] = g_eresource_timeout;
+  }
+  unlock();
+}
+
+NTSTATUS EtwSetPerformanceTraceInformation(PVOID info, ULONG length)
+{
+  if (length < 4)
+    return STATUS_INVALID_PARAMETER;
+
+  ULONG sub_class = 0;
+  NTSTATUS status = KiCopyFromUser(&sub_class, info, sizeof(sub_class));
+  if (!NT_SUCCESS(status))
+    return status;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+
+  switch (sub_class) {
+  case 1: {
+    if (length != 48)
+      return STATUS_INFO_LENGTH_MISMATCH;
+    UCHAR buf[48];
+    status = KiCopyFromUser(buf, info, sizeof(buf));
+    if (!NT_SUCCESS(status))
+      return status;
+
+    USHORT id = perf_logger_id(get64(buf, 8));
+    ULONG masks[8];
+    memcpy(masks, buf + 16, sizeof(masks));
+    for (ULONG i = 0; i < 8; i++) {
+      ULONG src = g_enable_flag_map[i][0];
+      ULONG dst = g_enable_flag_map[i][1];
+      if (masks[src >> 29] & src & 0x1FFFFFFFu)
+        masks[dst >> 29] |= dst & 0x1FFFFFFFu;
+    }
+    if (masks[1] & 0x11u)
+      masks[0] |= 0x200u;
+
+    lock();
+    ETW_SESSION *s = session_by_id(id);
+    if (!s) {
+      status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+    }
+    else if (!(s->LogFileMode & MODE_SYSTEM_LOGGER)) {
+      status = STATUS_INVALID_PARAMETER;
+    }
+    else if (!control_allowed()) {
+      status = STATUS_ACCESS_DENIED;
+    }
+    else if ((masks[1] & 0x402u) &&
+             !SepSinglePrivilegeCheck(SE_SYSTEM_PROFILE_PRIVILEGE, mode)) {
+      status = STATUS_PRIVILEGE_NOT_HELD;
+    }
+    else {
+      memcpy(s->GroupMasks, masks, sizeof(masks));
+      s->EnableFlags = masks[0];
+      status = STATUS_SUCCESS;
+    }
+    unlock();
+    return status;
+  }
+  case 3: {
+    if (length != 8)
+      return STATUS_INFO_LENGTH_MISMATCH;
+    ULONG d[2];
+    status = KiCopyFromUser(d, info, sizeof(d));
+    if (!NT_SUCCESS(status))
+      return status;
+    if (!SepSinglePrivilegeCheck(SE_SYSTEM_PROFILE_PRIVILEGE, mode))
+      return STATUS_PRIVILEGE_NOT_HELD;
+    lock();
+    g_profile_interval = d[1];
+    unlock();
+    return STATUS_SUCCESS;
+  }
+  case 5: {
+    if (length != 16 && length != 20)
+      return STATUS_INFO_LENGTH_MISMATCH;
+    if (!control_allowed())
+      return STATUS_ACCESS_DENIED;
+    ULONG d[5] = {};
+    status = KiCopyFromUser(d, info, length);
+    if (!NT_SUCCESS(status))
+      return status;
+    if (!d[1] || d[2] < 1000 || !d[3])
+      return STATUS_INVALID_PARAMETER;
+    if (length == 20 && (d[4] - 1u) <= 0xF423Eu)
+      return STATUS_INVALID_PARAMETER;
+    lock();
+    g_spinlock_spin = d[1];
+    g_spinlock_acquire = d[2];
+    g_spinlock_contention = d[3];
+    if (length == 20)
+      g_spinlock_hold = d[4];
+    unlock();
+    return STATUS_SUCCESS;
+  }
+  case 6:
+  case 14:
+  case 15:
+  case 20:
+  case 24: {
+    if (length < 16)
+      return STATUS_INFO_LENGTH_MISMATCH;
+    ULONG rem = length - 16;
+    if (rem & 3)
+      return STATUS_INVALID_PARAMETER;
+    UCHAR hdr[16];
+    status = KiCopyFromUser(hdr, info, sizeof(hdr));
+    if (!NT_SUCCESS(status))
+      return status;
+    ULONG count = rem >> 2;
+    ULONG lbr_ev[4] = {};
+    USHORT stack_ids[ETW_MAX_STACK_TRACE_IDS];
+    if (sub_class == 20 && count && count <= 4) {
+      status = KiCopyFromUser(lbr_ev, (PUCHAR)info + 16, count * sizeof(ULONG));
+      if (!NT_SUCCESS(status))
+        return status;
+    }
+    if (sub_class == 6 && count && count <= ETW_MAX_STACK_TRACE_IDS) {
+      for (ULONG i = 0; i < count; i++) {
+        ULONG val = 0;
+        status = KiCopyFromUser(&val, (PUCHAR)info + 16 + i * 4, sizeof(val));
+        if (!NT_SUCCESS(status))
+          return status;
+        stack_ids[i] = (USHORT)val;
+      }
+    }
+    USHORT id = perf_logger_id(get64(hdr, 8));
+
+    lock();
+    ETW_SESSION *s = session_by_id(id);
+    if (!s) {
+      status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+    }
+    else if (!control_allowed()) {
+      status = STATUS_ACCESS_DENIED;
+    }
+    else if (sub_class == 6) {
+      if (count <= ETW_MAX_STACK_TRACE_IDS) {
+        s->StackTraceCount = (USHORT)count;
+        if (count)
+          memcpy(s->StackTraceIds, stack_ids, count * sizeof(USHORT));
+        status = STATUS_SUCCESS;
+      }
+      else {
+        status = STATUS_INVALID_PARAMETER;
+      }
+    }
+    else if (sub_class == 14) {
+      status = (count && count <= 4) ? STATUS_SUCCESS
+                                     : STATUS_INVALID_PARAMETER;
+    }
+    else if (sub_class == 15) {
+      ULONG max_pmc = etw_max_pmc_counter();
+      status = (count && count <= max_pmc) ? STATUS_SUCCESS
+                                           : STATUS_INVALID_PARAMETER;
+    }
+    else if (sub_class == 20) {
+      ULONG lbr_opts = 0;
+      EtwQueryLastBranchInfo(nullptr, &lbr_opts);
+      if (!lbr_opts) {
+        status = STATUS_NOT_SUPPORTED;
+      }
+      else if (count > 4) {
+        status = STATUS_INVALID_PARAMETER;
+      }
+      else {
+        for (ULONG i = 0; i < count; i++)
+          s->LbrEvents[i] = (USHORT)lbr_ev[i];
+        s->LbrEventCount = (USHORT)count;
+        status = STATUS_SUCCESS;
+      }
+    }
+    else {
+      status = STATUS_INVALID_PARAMETER;
+    }
+    unlock();
+    return status;
+  }
+  case 7: {
+    if (length != 16)
+      return STATUS_INFO_LENGTH_MISMATCH;
+    if (!control_allowed())
+      return STATUS_ACCESS_DENIED;
+    ULONG d[4];
+    status = KiCopyFromUser(d, info, sizeof(d));
+    if (!NT_SUCCESS(status))
+      return status;
+    lock();
+    g_eresource_release = d[1];
+    g_eresource_contention = d[2];
+    g_eresource_timeout = d[3];
+    unlock();
+    return STATUS_SUCCESS;
+  }
+  case 10:
+  case 17: {
+    if (length < 16)
+      return STATUS_INFO_LENGTH_MISMATCH;
+    ULONG rem = length - 16;
+    if (rem & 3)
+      return STATUS_INVALID_PARAMETER;
+    ULONG count = rem >> 2;
+    if (count > 4)
+      return STATUS_INVALID_PARAMETER;
+    UCHAR buf[32] = {};
+    status = KiCopyFromUser(buf, info, length);
+    if (!NT_SUCCESS(status))
+      return status;
+    USHORT id = perf_logger_id(get64(buf, 8));
+    ULONG tags[4] = {};
+    if (count)
+      memcpy(tags, buf + 16, count * sizeof(ULONG));
+
+    lock();
+    ETW_SESSION *s = session_by_id(id);
+    if (!s) {
+      status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+    }
+    else if (!(s->LogFileMode & MODE_SYSTEM_LOGGER)) {
+      status = STATUS_INVALID_PARAMETER;
+    }
+    else if (!control_allowed()) {
+      status = STATUS_ACCESS_DENIED;
+    }
+    else {
+      if (sub_class == 10)
+        update_tag_filter(tags, count, &s->PoolTagCount, s->PoolTags);
+      else
+        update_tag_filter(tags, count, &s->ObjectTypeCount, s->ObjectTypes);
+      status = STATUS_SUCCESS;
+    }
+    unlock();
+    return status;
+  }
+  case 11: {
+    if (length < 16)
+      return STATUS_INFO_LENGTH_MISMATCH;
+    ULONG rem = length - 16;
+    if (rem & 3)
+      return STATUS_INVALID_PARAMETER;
+    ULONG count = rem >> 2;
+    if (count > 1)
+      return STATUS_INVALID_PARAMETER;
+    UCHAR buf[20] = {};
+    status = KiCopyFromUser(buf, info, length);
+    if (!NT_SUCCESS(status))
+      return status;
+    BOOLEAN enable = FALSE;
+    if (count) {
+      if (get32(buf, 16) != 1316)
+        return STATUS_INVALID_PARAMETER;
+      enable = TRUE;
+    }
+    if (!SepSinglePrivilegeCheck(SE_SYSTEM_PROFILE_PRIVILEGE, mode))
+      return STATUS_PRIVILEGE_NOT_HELD;
+    USHORT id = perf_logger_id(get64(buf, 8));
+
+    lock();
+    ETW_SESSION *s = session_by_id(id);
+    if (!s) {
+      status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+    }
+    else if (!control_allowed()) {
+      status = STATUS_ACCESS_DENIED;
+    }
+    else {
+      if (enable)
+        s->SystemEventFlags |= 0x400u;
+      else
+        s->SystemEventFlags &= ~0x400u;
+      status = STATUS_SUCCESS;
+    }
+    unlock();
+    return status;
+  }
+  case 12: {
+    if (length < 16)
+      return STATUS_INFO_LENGTH_MISMATCH;
+    if (!control_allowed())
+      return STATUS_ACCESS_DENIED;
+    if (!SepSinglePrivilegeCheck(SE_SYSTEM_PROFILE_PRIVILEGE, mode))
+      return STATUS_PRIVILEGE_NOT_HELD;
+    ULONG rem = length - 16;
+    ULONG count = rem >> 2;
+    ULONG max_pmc = etw_max_pmc_counter();
+    if (max_pmc > ETW_MAX_PMC_SOURCES)
+      max_pmc = ETW_MAX_PMC_SOURCES;
+    if (count > max_pmc)
+      return STATUS_INVALID_PARAMETER;
+    ULONG sources[ETW_MAX_PMC_SOURCES] = {};
+    if (count) {
+      status = KiCopyFromUser(sources, (PUCHAR)info + 16,
+                              count * sizeof(ULONG));
+      if (!NT_SUCCESS(status))
+        return status;
+    }
+    lock();
+    g_pmc_profile_count = count;
+    if (count)
+      memcpy(g_pmc_profile_sources, sources, count * sizeof(ULONG));
+    unlock();
+    return STATUS_SUCCESS;
+  }
+  case 16:
+  case 26: {
+    if (length != 32)
+      return STATUS_INFO_LENGTH_MISMATCH;
+    UCHAR buf[32];
+    status = KiCopyFromUser(buf, info, sizeof(buf));
+    if (!NT_SUCCESS(status))
+      return status;
+    if (!buf[16])
+      return STATUS_NOT_SUPPORTED;
+    USHORT id = perf_logger_id(get64(buf, 8));
+
+    lock();
+    ETW_SESSION *s = session_by_id(id);
+    if (!s) {
+      status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+    }
+    else if (!control_allowed()) {
+      status = STATUS_ACCESS_DENIED;
+    }
+    else if (s->StackCaching) {
+      status = STATUS_WMI_ALREADY_ENABLED_;
+    }
+    else {
+      s->StackCaching = TRUE;
+      status = STATUS_SUCCESS;
+    }
+    unlock();
+    return status;
+  }
+  case 18:
+    return STATUS_NOT_SUPPORTED;
+  case 19:
+  case 23: {
+    if (length < 24)
+      return STATUS_INFO_LENGTH_MISMATCH;
+    UCHAR buf[24];
+    status = KiCopyFromUser(buf, info, sizeof(buf));
+    if (!NT_SUCCESS(status))
+      return status;
+    USHORT id = perf_logger_id(get64(buf, 8));
+
+    lock();
+    ETW_SESSION *s = session_by_id(id);
+    if (!s) {
+      status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+    }
+    else if (!control_allowed()) {
+      status = STATUS_ACCESS_DENIED;
+    }
+    else if (sub_class == 19) {
+      ULONG lbr_opts = 0;
+      ULONG opts = get32(buf, 16);
+      EtwQueryLastBranchInfo(nullptr, &lbr_opts);
+      if (!lbr_opts) {
+        status = STATUS_NOT_SUPPORTED;
+      }
+      else if ((~lbr_opts & opts) != 0 || (opts & 3u) == 3u) {
+        status = STATUS_INVALID_PARAMETER;
+      }
+      else {
+        s->LbrOptions = opts;
+        status = STATUS_SUCCESS;
+      }
+    }
+    else {
+      status = STATUS_DRIVER_UNABLE_TO_LOAD_;
+    }
+    unlock();
+    return status;
+  }
+  case 25: {
+    if (length < 16)
+      return STATUS_INFO_LENGTH_MISMATCH;
+    UCHAR buf[16];
+    status = KiCopyFromUser(buf, info, sizeof(buf));
+    if (!NT_SUCCESS(status))
+      return status;
+    if (buf[5] != 0xCFu)
+      return STATUS_NOT_SUPPORTED;
+    if (buf[4] == 0) {
+      if (mode == KernelMode)
+        return STATUS_NOT_SUPPORTED;
+      return length < 0x488 ? STATUS_INFO_LENGTH_MISMATCH :
+                              STATUS_NOT_SUPPORTED;
+    }
+    if (buf[4] == 2)
+      return length != 40 ? STATUS_INFO_LENGTH_MISMATCH : STATUS_NOT_SUPPORTED;
+    if (buf[4] == 3)
+      return STATUS_NOT_SUPPORTED;
+    return STATUS_INVALID_INFO_CLASS;
+  }
+  case 27: {
+    if (length < 20)
+      return STATUS_INFO_LENGTH_MISMATCH;
+    ULONG rem = length - 20;
+    if (rem & 3)
+      return STATUS_INVALID_PARAMETER;
+    if (!SepSinglePrivilegeCheck(SE_SYSTEM_PROFILE_PRIVILEGE, mode))
+      return STATUS_PRIVILEGE_NOT_HELD;
+    UCHAR hdr[20];
+    status = KiCopyFromUser(hdr, info, sizeof(hdr));
+    if (!NT_SUCCESS(status))
+      return status;
+    ULONG count = rem >> 2;
+    ULONG flags = get32(hdr, 16);
+    USHORT id = perf_logger_id(get64(hdr, 8));
+
+    lock();
+    ETW_SESSION *s = session_by_id(id);
+    if (!s)
+      status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+    else if (!control_allowed())
+      status = STATUS_ACCESS_DENIED;
+    else if (count > 8 || flags != 3)
+      status = STATUS_INVALID_PARAMETER;
+    else
+      status = STATUS_SUCCESS;
+    unlock();
+    return status;
+  }
+  default:
+    return STATUS_NOT_IMPLEMENTED;
+  }
 }

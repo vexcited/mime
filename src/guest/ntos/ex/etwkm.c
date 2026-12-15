@@ -74,9 +74,10 @@ typedef struct ETW_KM_ENABLE {
 } ETW_KM_ENABLE;
 
 typedef struct ETW_KM_EVENT {
-    LIST_ENTRY Link;
-    USHORT Logger; /* 0 = route by provider enables; non-zero = direct to session id (WmiTraceMessageVa). */
-    UCHAR Record[];
+  LIST_ENTRY Link;
+  USHORT Logger;
+  BOOLEAN Direct;
+  UCHAR Record[];
 } ETW_KM_EVENT;
 
 static KSPIN_LOCK g_enable_lock, g_event_lock;
@@ -319,10 +320,10 @@ void EtwpDrainKernelEvents(void)
         KeReleaseSpinLock(&g_event_lock, irql);
         if (!event)
             return;
-        if (event->Logger)
-            EtwpLogSessionEvent(event->Logger, event->Record);
+        if (event->Direct)
+          EtwpLogSessionEvent(event->Logger, event->Record);
         else
-            EtwpLogKernelEvent(event->Record);
+          EtwpLogKernelEvent(event->Record);
         ExFreePool(event);
     }
 }
@@ -337,6 +338,7 @@ NTSTATUS EtwpWriteTraceMessage(USHORT logger, const GUID *guid, USHORT number, c
     if (!event)
         return STATUS_NO_MEMORY;
     event->Logger = logger;
+    event->Direct = TRUE;
     UCHAR *record = event->Record;
     memset(record, 0, EVENT_HEADER_SIZE);
     put16(record, 0, (USHORT)total);
@@ -389,6 +391,7 @@ static NTSTATUS write_event(ETW_KM_REGISTRATION *km, PCEVENT_DESCRIPTOR descript
     if (!event)
         return STATUS_NO_MEMORY;
     event->Logger = 0;
+    event->Direct = FALSE;
     UCHAR *record = event->Record;
     memset(record, 0, header);
     put16(record, 0, (USHORT)total);
@@ -499,19 +502,24 @@ NTSTATUS NTAPI EtwSetInformation(REGHANDLE handle, EVENT_INFO_CLASS klass, PVOID
 
 /* ------------------------------------------------------------------ activities */
 
-/* an id no other activity has: a seed of the boot in the first half, a count in the second. */
-static void create_activity(GUID *id)
-{
-    if (!g_activity_seed) {
-        LARGE_INTEGER now;
-        KeQuerySystemTime(&now);
-        LONG64 seed = (LONG64)((ULONG64)now.QuadPart ^ ((ULONG64)KeQueryPerformanceCounter(nullptr).QuadPart << 17));
-        __atomic_compare_exchange_n(&g_activity_seed, &(LONG64){0}, seed | 1, FALSE, __ATOMIC_ACQ_REL,
-                                    __ATOMIC_ACQUIRE);
-    }
-    LONG64 seed = g_activity_seed, count = __atomic_add_fetch(&g_activity_count, 1, __ATOMIC_ACQ_REL);
-    memcpy(id, &seed, 8);
-    memcpy(id->Data4, &count, 8);
+void EtwpCreateActivityId(GUID *id) {
+  if (!g_activity_seed) {
+    LARGE_INTEGER now;
+    KeQuerySystemTime(&now);
+    LONG64 seed = (LONG64)((ULONG64)now.QuadPart ^
+                           ((ULONG64)KeQueryPerformanceCounter(nullptr)
+                                .QuadPart << 17));
+    __atomic_compare_exchange_n(&g_activity_seed, &(LONG64){0}, seed | 1,
+                                FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  }
+  LONG64 seed = g_activity_seed;
+  LONG64 count = __atomic_add_fetch(&g_activity_count, 1, __ATOMIC_ACQ_REL);
+  memcpy(id, &seed, 8);
+  memcpy(id->Data4, &count, 8);
+}
+
+static void create_activity(GUID *id) {
+  EtwpCreateActivityId(id);
 }
 
 /*

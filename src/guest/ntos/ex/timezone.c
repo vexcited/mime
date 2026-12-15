@@ -23,9 +23,7 @@ typedef struct TZ_RULES {
     TZ_DATE StandardDate, DaylightDate;
 } TZ_RULES;
 
-static KTIMER g_timer;
-static KDPC g_dpc;
-static KEVENT g_event;
+static PKTIMER g_timer;
 static TZ_RULES g_rules;
 static ULONG g_rules_year;
 static LONG g_bias_minutes; /* of the current period, utc = local + bias */
@@ -217,43 +215,43 @@ static BOOLEAN refresh(BOOLEAN boot)
     write_page(bias, id, since ? since : now.QuadPart, next ? next - 10000 : 0);
     if (changed && !boot)
         CmSetValue(KEY_TIME_ZONE, L"ActiveTimeBias", REG_DWORD, &(ULONG){(ULONG)bias}, sizeof(ULONG));
-    if (next) {
-        LARGE_INTEGER due = {.QuadPart = next};
-        KeSetTimer(&g_timer, due, &g_dpc);
+    if (next && g_timer) {
+      LARGE_INTEGER due = {.QuadPart = next};
+      KeSetTimer(g_timer, due, nullptr);
     }
     return changed;
 }
 
-static void NTAPI timer_dpc(PKDPC dpc, PVOID context, PVOID a1, PVOID a2)
-{
-    KeSetEvent(&g_event, IO_NO_INCREMENT, FALSE);
-}
-
 static void NTAPI worker(PVOID context)
 {
-    for (;;) {
-        KeWaitForSingleObject(&g_event, Executive, KernelMode, FALSE, nullptr);
-        if (refresh(FALSE))
-            PsWin32TimeChange();
-    }
+  (void)context;
+  for (;;) {
+    KeWaitForSingleObject(g_timer, Executive, KernelMode, FALSE, nullptr);
+    if (refresh(FALSE))
+      PsWin32TimeChange();
+  }
 }
 
 void ExInitializeTimeZone(void)
 {
-    KeInitializeTimer(&g_timer);
-    KeInitializeDpc(&g_dpc, timer_dpc, nullptr);
-    KeInitializeEvent(&g_event, SynchronizationEvent, FALSE);
-    g_bias_minutes = HalBootInfo->timezone_bias;
-    refresh(TRUE);
-    CmSetValue(KEY_TIME_ZONE, L"ActiveTimeBias", REG_DWORD, &(ULONG){(ULONG)g_bias_minutes}, sizeof(ULONG));
-    if (!NT_SUCCESS(PsCreateSystemThread(nullptr, 0, nullptr, nullptr, nullptr, worker, nullptr)))
-        KiLogPrintf("time zone: no thread to follow daylight time");
+  g_timer = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*g_timer),
+                            KI_TAG('E', 'x', 'T', 'z'));
+  if (g_timer)
+    KeInitializeTimerEx(g_timer, SynchronizationTimer);
+  g_bias_minutes = HalBootInfo->timezone_bias;
+  refresh(TRUE);
+  CmSetValue(KEY_TIME_ZONE, L"ActiveTimeBias", REG_DWORD,
+             &(ULONG){(ULONG)g_bias_minutes}, sizeof(ULONG));
+  if (g_timer &&
+      !NT_SUCCESS(PsCreateSystemThread(nullptr, 0, nullptr, nullptr, nullptr,
+                                       worker, nullptr)))
+    KiLogPrintf("time zone: no thread to follow daylight time");
 }
 
 /*
  * SystemCurrentTimeZoneInformation: windows' RTL_TIME_ZONE_INFORMATION, the bias, the two names and the two rules of
  * TimeZoneInformation as the kernel loaded them, each rule as TIME_FIELDS. the dynamic form, SystemDynamicTimeZoneInformation, follows them
- * with the name of the zone's key and whether its daylight time is off. measured on windows 11 26300: either block
+ * with the name of the zone's key and whether its daylight time is off. either block
  * is told whole to any room that holds it.
  */
 /* a rule as the registry keeps it, a SYSTEMTIME, in the TIME_FIELDS the answer has: the weekday comes last. */

@@ -2,6 +2,7 @@
 #include "../ntos.h"
 #include "../se/se.h"
 #include "firmware.h"
+#include <crypto/crypto.h>
 #include <mime/harderror.h>
 #ifdef __aarch64__
 #include "acpi_tables.h"
@@ -46,7 +47,7 @@ static NTSTATUS probe_user_quad(PULONG64 user, BOOLEAN write)
 }
 
 /*
- * the auxiliary counter is a timer of the platform that few machines have: windows 11 26300 checks the pointers,
+ * the auxiliary counter is a timer of the platform that few machines have: windows 11 checks the pointers,
  * the value read, the two results written, then answers that it is not supported.
  */
 NTSTATUS NTAPI NtQueryAuxiliaryCounterFrequency(PULONG64 frequency)
@@ -86,7 +87,7 @@ static ULONG current_resolution(void)
     ULONG best = g_kernel_resolution_count && g_kernel_resolution < KI_CLOCK_TICK_HNS ? g_kernel_resolution
                                                                                       : KI_CLOCK_TICK_HNS;
     ULONG64 s = KiAcquireDispatcherLock();
-    for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead; e = e->Flink) {
+    for (PLIST_ENTRY e = PsActiveProcessList()->Flink; e != PsActiveProcessList(); e = e->Flink) {
         PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
         if (p->TimerResolution && p->TimerResolution < best)
             best = p->TimerResolution;
@@ -458,34 +459,72 @@ static ULONG smb_build(PUCHAR buffer, ULONG capacity)
  * APIC entries are enabled with the APIC ids the processors report in CPUID, the index of each, the others disabled,
  * and the checksum is made again.
  */
+static ULONG madt_apic_id(ULONG index)
+{
+#ifdef __x86_64__
+  if (index < MAXIMUM_PROCESSORS && KiProcessorBlock[index])
+    return KiProcessorBlock[index]->InitialApicId;
+#endif
+  return index;
+}
+
 static void fit_madt(UCHAR *madt, ULONG size)
 {
-    ULONG cpus = HalBootInfo->cpu_count, n = 0, enabled = 0;
-    for (ULONG at = 44; at + 2 <= size && madt[at + 1] >= 2 && at + madt[at + 1] <= size; at += madt[at + 1])
-        if (madt[at] == 0 && madt[at + 1] >= 8 && (madt[at + 4] & 1))
-            enabled++;
-    /* a table that already has as many processors as the machine is the host's own and stands as it is. */
-    if (enabled == cpus)
-        return;
-    for (ULONG at = 44; at + 2 <= size && madt[at + 1] >= 2 && at + madt[at + 1] <= size; at += madt[at + 1]) {
-        if (madt[at] != 0 || madt[at + 1] < 8)
-            continue;
-        ULONG flags;
-        memcpy(&flags, madt + at + 4, sizeof(flags));
-        if (n < cpus) {
-            madt[at + 3] = (UCHAR)n;
-            flags |= 1;
-        } else {
-            flags &= ~1u;
+  ULONG cpus = HalBootInfo->cpu_count;
+  ULONG n = 0;
+  ULONG enabled = 0;
+  for (ULONG at = 44; at + 2 <= size && madt[at + 1] >= 2 &&
+       at + madt[at + 1] <= size; at += madt[at + 1]) {
+    if (madt[at] == 0 && madt[at + 1] >= 8 && (madt[at + 4] & 1))
+      enabled++;
+    else if (madt[at] == 9 && madt[at + 1] >= 16 && (madt[at + 8] & 1))
+      enabled++;
+  }
+  if (enabled == cpus)
+    return;
+  for (ULONG at = 44; at + 2 <= size && madt[at + 1] >= 2 &&
+       at + madt[at + 1] <= size; at += madt[at + 1]) {
+    if (madt[at] == 0 && madt[at + 1] >= 8) {
+      ULONG flags;
+      memcpy(&flags, madt + at + 4, sizeof(flags));
+      if (n < cpus) {
+        ULONG apic_id = madt_apic_id(n);
+        if (apic_id < 0xFFu) {
+          madt[at + 3] = (UCHAR)apic_id;
+          flags |= 1u;
+          n++;
         }
-        memcpy(madt + at + 4, &flags, sizeof(flags));
-        n++;
+        else {
+          flags &= ~1u;
+        }
+      }
+      else {
+        flags &= ~1u;
+      }
+      memcpy(madt + at + 4, &flags, sizeof(flags));
     }
+    else if (madt[at] == 9 && madt[at + 1] >= 16) {
+      ULONG flags;
+      memcpy(&flags, madt + at + 8, sizeof(flags));
+      if (n < cpus) {
+        ULONG apic_id = madt_apic_id(n);
+        memcpy(madt + at + 4, &apic_id, sizeof(apic_id));
+        flags |= 1u;
+        n++;
+      }
+      else {
+        flags &= ~1u;
+      }
+      memcpy(madt + at + 8, &flags, sizeof(flags));
+    }
+  }
+  if (size > 9) {
     UCHAR sum = 0;
     madt[9] = 0;
     for (ULONG i = 0; i < size; i++)
-        sum += madt[i];
+      sum += madt[i];
     madt[9] = (UCHAR)-sum;
+  }
 }
 
 #ifdef __aarch64__
@@ -566,11 +605,29 @@ PVOID NTAPI HalAcpiGetTableEx(PVOID loader_block, ULONG signature, PCSTR oem_id,
 
 void KiBootIdentifier(GUID *out)
 {
-    memcpy(out, HalBootInfo->system_uuid, sizeof(*out));
-    out->Data1 ^= 0x2C419486;
-    out->Data2 ^= 0xE063;
-    out->Data3 = (USHORT)((out->Data3 & 0x0FFF) | 0x1000);
-    out->Data4[0] = (UCHAR)((out->Data4[0] & 0x3F) | 0x80);
+  static GUID boot_id;
+  static BOOLEAN ready;
+  if (!ready) {
+    MimeHashCtx ctx;
+    UCHAR digest[32];
+    static const char tag[] = "MimeBootId";
+    mime_sha256.init(&ctx);
+    mime_sha256.update(&ctx, tag, sizeof(tag) - 1);
+    mime_sha256.update(&ctx, &HalBootInfo->install_filetime,
+                       sizeof(HalBootInfo->install_filetime));
+    mime_sha256.update(&ctx, &HalBootInfo->volume_serial,
+                       sizeof(HalBootInfo->volume_serial));
+    mime_sha256.update(&ctx, HalBootInfo->user_sid,
+                       sizeof(HalBootInfo->user_sid));
+    mime_sha256.update(&ctx, HalBootInfo->system_uuid,
+                       sizeof(HalBootInfo->system_uuid));
+    mime_sha256.final(&ctx, digest);
+    memcpy(&boot_id, digest, sizeof(boot_id));
+    boot_id.Data3 = (USHORT)((boot_id.Data3 & 0x0FFFu) | 0x4000u);
+    boot_id.Data4[0] = (UCHAR)((boot_id.Data4[0] & 0x3Fu) | 0x80u);
+    ready = TRUE;
+  }
+  *out = boot_id;
 }
 
 /* what a provider refuses: the length that comes back is the header's. */
@@ -650,7 +707,7 @@ static NTSTATUS query_acpi_tables(PVOID info, ULONG length, ULONG header_size, S
 /*
  * SystemFirmwareTableInformation: the RSMB provider, the raw smbios data, and the ACPI one, the acpi tables. on x64
  * both are the host's own, on arm64 those of the reference machine. like wdm, a too small buffer gets the required
- * size in TableBufferLength. measured on windows 11 26300 on uefi firmware: no other provider is there, FIRM and RSDT
+ * size in TableBufferLength. measured on windows 11 on uefi firmware: no other provider is there, FIRM and RSDT
  * included, and asking one is STATUS_NOT_IMPLEMENTED, as is an action a provider does not know. a table acpi does not
  * have is STATUS_NOT_FOUND.
  */
@@ -748,17 +805,20 @@ static PCWSTR process_leaf(PEPROCESS p, ULONG *chars)
 }
 
 /*
- * a record of the process list as windows 11 26300 lays it out: the process, its threads, 0x170 bytes of
+ * a record of the process list as windows 11 lays it out: the process, its threads, 0x170 bytes of
  * SYSTEM_PROCESS_INFORMATION_EXTENSION, then the name in a room rounded up to 8 bytes. the extended class has longer
  * thread records.
  */
 #define PROCESS_EXTENSION_SIZE 0x170
 #define EXTENDED_THREAD_SIZE 0x88
 
-static ULONG process_record_size(ULONG threads, ULONG thread_size, ULONG chars)
+static ULONG process_record_size(ULONG threads, ULONG thread_size, ULONG chars,
+                                 ULONG sid_bytes)
 {
-    return sizeof(SYSTEM_PROCESS_INFORMATION) + threads * thread_size + PROCESS_EXTENSION_SIZE +
-           (chars ? ((chars + 1) * sizeof(WCHAR) + 7) & ~7u : 0);
+  ULONG sid_room = sid_bytes ? (sid_bytes + 7) & ~7u : 0;
+  return sizeof(SYSTEM_PROCESS_INFORMATION) + threads * thread_size +
+         PROCESS_EXTENSION_SIZE + sid_room +
+         (chars ? ((chars + 1) * sizeof(WCHAR) + 7) & ~7u : 0);
 }
 
 static ULONG process_thread_count(PEPROCESS p)
@@ -789,182 +849,378 @@ static ULONG64 time_cycles(ULONG64 time)
 /* the memory counters of the processes listed, which the address spaces give outside the dispatcher lock. */
 typedef struct VM_FILL {
     SYSTEM_PROCESS_INFORMATION *Info;
+    PUCHAR Ext;
     PEPROCESS Process;
 } VM_FILL;
 
-static ULONG fill_processes(PUCHAR buffer, ULONG capacity, PUCHAR user_base, BOOLEAN extended)
+static ULONG fill_processes_filtered(PUCHAR buffer, ULONG capacity,
+                                     PUCHAR user_base, ULONG mode,
+                                     BOOLEAN filter_session, ULONG session_id)
 {
-    ULONG used = 0;
-    VM_FILL *vm = capacity ? ExAllocatePool2(POOL_FLAG_NON_PAGED, VM_FILL_MAX * sizeof(*vm), KI_TAG('P', 's', 'V', 'm'))
-                           : nullptr;
-    ULONG vm_count = 0;
-    ULONG thread_size = extended ? EXTENDED_THREAD_SIZE : sizeof(SYSTEM_THREAD_INFORMATION);
-    SYSTEM_PROCESS_INFORMATION *last = nullptr;
-    /* measured without the debug privilege, elevated or not: the start addresses read zero. */
-    BOOLEAN addresses = SeThreadHasPrivilege(SE_DEBUG_PRIVILEGE);
-    PETHREAD current = (PETHREAD)KiCurrentThread();
-    static const WCHAR system_name[] = L"System";
-    ULONG64 lock = KiAcquireDispatcherLock();
-    /* the list opens with the idle process: no name, a running thread for each processor. */
-    ULONG idle_size = process_record_size(HalBootInfo->cpu_count, thread_size, 0);
+  BOOLEAN extended = mode != 0;
+  BOOLEAN full = mode == 2;
+  ULONG used = 0;
+  VM_FILL *vm = capacity ? ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                           VM_FILL_MAX * sizeof(*vm),
+                                           KI_TAG('P', 's', 'V', 'm'))
+                         : nullptr;
+  ULONG vm_count = 0;
+  ULONG thread_size = extended ? EXTENDED_THREAD_SIZE
+                               : sizeof(SYSTEM_THREAD_INFORMATION);
+  SYSTEM_PROCESS_INFORMATION *last = nullptr;
+  BOOLEAN addresses = KeGetPreviousMode() == KernelMode ||
+                      SeThreadHasPrivilege(SE_DEBUG_PRIVILEGE);
+  PETHREAD current = (PETHREAD)KiCurrentThread();
+  static const WCHAR system_name[] = L"System";
+  static const WCHAR secure_name[] = L"Secure System";
+  static const WCHAR registry_name[] = L"Registry";
+  static const WCHAR memcomp_name[] = L"Memory Compression";
+  static const UCHAR system_sid[12] = {1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0};
+  if (full)
+    ExAcquireFastMutex(&SeLock);
+  ULONG64 lock = KiAcquireDispatcherLock();
+  if (!filter_session || session_id == 0) {
+    ULONG idle_sid_bytes = full ? sizeof(system_sid) : 0;
+    ULONG idle_size = process_record_size(HalBootInfo->cpu_count, thread_size,
+                                          0, idle_sid_bytes);
     if (idle_size <= capacity) {
-        SYSTEM_PROCESS_INFORMATION *info = (SYSTEM_PROCESS_INFORMATION *)buffer;
-        memset(info, 0, idle_size);
-        info->NumberOfThreads = HalBootInfo->cpu_count;
-        info->CreateTime.QuadPart = (LONGLONG)KeBootFiletime;
-        PUCHAR t = (PUCHAR)(info + 1);
-        ULONG64 idle = 0;
-        for (ULONG i = 0; i < HalBootInfo->cpu_count; i++, t += thread_size) {
-            ((SYSTEM_THREAD_INFORMATION *)t)->Priority = 1;
-            ((SYSTEM_THREAD_INFORMATION *)t)->ThreadState = Running;
-            ULONG64 time = KiProcessorBlock[i] ? processor_idle_time(KiProcessorBlock[i]) : 0;
-            ((SYSTEM_THREAD_INFORMATION *)t)->KernelTime.QuadPart = (LONGLONG)(time - time % KI_CLOCK_TICK_HNS);
-            idle += time - time % KI_CLOCK_TICK_HNS;
+      SYSTEM_PROCESS_INFORMATION *info = (SYSTEM_PROCESS_INFORMATION *)buffer;
+      memset(info, 0, idle_size);
+      info->NumberOfThreads = HalBootInfo->cpu_count;
+      info->CreateTime.QuadPart = (LONGLONG)KeBootFiletime;
+      info->PeakVirtualSize = 2u * PAGE_SIZE;
+      info->VirtualSize = 2u * PAGE_SIZE;
+      info->PeakWorkingSetSize = 2u * PAGE_SIZE;
+      info->WorkingSetSize = 2u * PAGE_SIZE;
+      info->QuotaPeakNonPagedPoolUsage = 272;
+      info->QuotaNonPagedPoolUsage = 272;
+      PUCHAR t = (PUCHAR)(info + 1);
+      ULONG64 idle = 0;
+      ULONG64 idle_switches = 0;
+      for (ULONG i = 0; i < HalBootInfo->cpu_count; i++, t += thread_size) {
+        SYSTEM_THREAD_INFORMATION *ti = (SYSTEM_THREAD_INFORMATION *)t;
+        PKPRCB prcb = KiProcessorBlock[i];
+        PETHREAD idle_t = prcb ? (PETHREAD)prcb->IdleThread : nullptr;
+        ti->Priority = 1;
+        ti->BasePriority = 0;
+        if (idle_t) {
+          ti->ClientId.UniqueProcess = nullptr;
+          ti->ClientId.UniqueThread = PsIdleSynthesizedTid(i);
+          ti->ContextSwitches = (ULONG)idle_t->Tcb.ContextSwitches;
+          ti->ThreadState =
+              prcb->CurrentThread == &idle_t->Tcb ? Running : Standby;
+          if (addresses)
+            ti->StartAddress = idle_t->StartAddress;
+          if (extended) {
+            PVOID *more = (PVOID *)(ti + 1);
+            if (addresses) {
+              more[0] = idle_t->Tcb.StackBase;
+              more[1] = idle_t->Tcb.StackLimit;
+              more[2] = idle_t->Win32StartAddress;
+            }
+            more[3] = nullptr;
+          }
+          idle_switches += idle_t->Tcb.ContextSwitches;
         }
-        /* the idle process is as old as the boot and its threads ran the idle time of the processors. */
-        info->KernelTime.QuadPart = (LONGLONG)idle;
-        info->CycleTime = time_cycles(idle);
-        last = info;
+        else {
+          ti->ThreadState = Running;
+        }
+        ULONG64 time = prcb ? processor_idle_time(prcb) : 0;
+        ti->KernelTime.QuadPart = (LONGLONG)(time - time % KI_CLOCK_TICK_HNS);
+        idle += time - time % KI_CLOCK_TICK_HNS;
+      }
+      ULONG64 idle_cycles = time_cycles(idle);
+      memcpy(t + 0x28, &idle_switches, sizeof(idle_switches));
+      memcpy(t + 0x70, &idle_cycles, sizeof(idle_cycles));
+      memcpy(t + 0x78, &idle_cycles, sizeof(idle_cycles));
+      if (full) {
+        *(PULONG)(t + 0x34) = PROCESS_EXTENSION_SIZE;
+        memcpy(t + PROCESS_EXTENSION_SIZE, system_sid, sizeof(system_sid));
+      }
+      info->KernelTime.QuadPart = (LONGLONG)idle;
+      info->CycleTime = idle_cycles;
+      last = info;
     }
     used += idle_size;
-    for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead; e = e->Flink) {
-        PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
-        if (p->Exited)
-            continue;
-        ULONG threads = process_thread_count(p);
-        ULONG chars;
-        PCWSTR leaf = process_leaf(p, &chars);
-        if (!chars && (ULONG_PTR)p->UniqueProcessId == 4) {
-            leaf = system_name;
-            chars = RTL_NUMBER_OF(system_name) - 1;
-        }
-        ULONG size = process_record_size(threads, thread_size, chars);
-        if (used + size <= capacity) {
-            SYSTEM_PROCESS_INFORMATION *info = (SYSTEM_PROCESS_INFORMATION *)(buffer + used);
-            memset(info, 0, size);
-            info->NumberOfThreads = threads;
-            info->NumberOfThreadsHighWatermark = threads;
-            info->CreateTime.QuadPart = (LONGLONG)p->CreateTime;
-            info->BasePriority = p->Pcb.BasePriority ? p->Pcb.BasePriority : 8;
-            info->UniqueProcessId = p->UniqueProcessId;
-            info->InheritedFromUniqueProcessId = p->InheritedFromUniqueProcessId;
-            info->HandleCount = p->HandleTable.Count;
-            info->SessionId = p->SessionId;
-            /* the key is the identifier in the extended class and zero in the plain one. */
-            info->UniqueProcessKey = extended ? (ULONG_PTR)p->UniqueProcessId : 0;
-            for (int i = 0; i < 3; i++) {
-                (&info->ReadOperationCount)[i].QuadPart = __atomic_load_n(&p->IoCounts[i], __ATOMIC_RELAXED);
-                (&info->ReadTransferCount)[i].QuadPart = __atomic_load_n(&p->IoCounts[3 + i], __ATOMIC_RELAXED);
-            }
-            ULONG64 kernel = p->GoneKernelTime, user = p->GoneUserTime, run = p->GoneKernelTime + p->GoneUserTime;
-            PUCHAR at = (PUCHAR)(info + 1);
-            ULONG64 switches = 0;
-            for (PLIST_ENTRY te = p->ThreadListHead.Flink; te != &p->ThreadListHead; te = te->Flink) {
-                ETHREAD *thread = CONTAINING_RECORD(te, ETHREAD, ThreadListEntry);
-                if (thread->HasTerminated)
-                    continue;
-                SYSTEM_THREAD_INFORMATION *t = (SYSTEM_THREAD_INFORMATION *)at;
-                t->CreateTime.QuadPart = (LONGLONG)thread->CreateTime;
-                if (addresses)
-                    t->StartAddress = thread->Win32StartAddress ? thread->Win32StartAddress : thread->StartAddress;
-                t->ClientId = thread->Cid;
-                t->Priority = thread->Tcb.Priority;
-                t->BasePriority = thread->Tcb.BasePriority;
-                t->ContextSwitches = (ULONG)thread->Tcb.ContextSwitches;
-                t->WaitTime = thread->Tcb.WaitTime;
-                t->ThreadState = thread == current ? Running : thread->Tcb.State;
-                t->WaitReason = thread->Tcb.WaitReason;
-                switches += thread->Tcb.ContextSwitches;
-                /* windows charges whole clock ticks to each thread. */
-                run += thread->Tcb.KernelTime + thread->Tcb.UserTime;
-                kernel += thread->Tcb.KernelTime - thread->Tcb.KernelTime % KI_CLOCK_TICK_HNS;
-                user += thread->Tcb.UserTime - thread->Tcb.UserTime % KI_CLOCK_TICK_HNS;
-                t->KernelTime.QuadPart = (LONGLONG)(thread->Tcb.KernelTime - thread->Tcb.KernelTime % KI_CLOCK_TICK_HNS);
-                t->UserTime.QuadPart = (LONGLONG)(thread->Tcb.UserTime - thread->Tcb.UserTime % KI_CLOCK_TICK_HNS);
-                if (extended) {
-                    /* with SeDebugPrivilege, windows 11 26300 fills StackBase, StackLimit, Win32StartAddress and TebBase. */
-                    PVOID *more = (PVOID *)(t + 1);
-                    if (addresses) {
-                        more[0] = thread->Tcb.StackBase;
-                        more[1] = thread->Tcb.StackLimit;
-                        more[2] = thread->Win32StartAddress ? thread->Win32StartAddress : thread->StartAddress;
-                    }
-                    more[3] = thread->SystemThread ? nullptr : thread->Tcb.Teb;
-                }
-                at += thread_size;
-            }
-            /* of the extension: the context switches at 0x28 and the sequence number of the process at 0x168. */
-            memcpy(at + 0x28, &switches, sizeof(switches));
-            memcpy(at + 0x168, &p->SequenceNumber, sizeof(p->SequenceNumber));
-            at += PROCESS_EXTENSION_SIZE;
-            if (chars) {
-                memcpy(at, leaf, chars * sizeof(WCHAR));
-                info->ImageName.Length = (USHORT)(chars * sizeof(WCHAR));
-                info->ImageName.MaximumLength = (USHORT)(((chars + 1) * sizeof(WCHAR) + 7) & ~7u);
-                info->ImageName.Buffer = (PWSTR)(user_base + (at - buffer));
-            }
-            info->KernelTime.QuadPart = (LONGLONG)kernel;
-            info->UserTime.QuadPart = (LONGLONG)user;
-            info->CycleTime = time_cycles(run);
-            if (vm && vm_count < VM_FILL_MAX) {
-                ObReferenceObject(p);
-                vm[vm_count++] = (VM_FILL){info, p};
-            }
-            if (last)
-                last->NextEntryOffset = (ULONG)((PUCHAR)info - (PUCHAR)last);
-            last = info;
-        }
-        used += size;
+  }
+  for (PLIST_ENTRY e = PsActiveProcessList()->Flink;
+       e != PsActiveProcessList(); e = e->Flink) {
+    PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
+    if (p->Exited)
+      continue;
+    if (filter_session && p->SessionId != session_id)
+      continue;
+    ULONG threads = process_thread_count(p);
+    WCHAR full_path[MIME_IMAGE_NAME_CHARS + 64];
+    ULONG chars;
+    PCWSTR leaf;
+    if (full) {
+      ULONG bytes = PsGetDeviceImagePath(p, full_path, sizeof(full_path));
+      leaf = bytes ? full_path : nullptr;
+      chars = bytes / sizeof(WCHAR);
     }
-    KiReleaseDispatcherLock(lock);
-    for (ULONG i = 0; i < vm_count; i++) {
-        SIZE_T v[14] = {};
-        MmQueryVmCounters(vm[i].Process, v, sizeof(v));
-        SYSTEM_PROCESS_INFORMATION *info = vm[i].Info;
-        info->PeakVirtualSize = v[0];
-        info->VirtualSize = v[1];
-        info->PageFaultCount = (ULONG)v[2];
-        info->PeakWorkingSetSize = v[3];
-        info->WorkingSetSize = v[4];
-        info->QuotaPeakPagedPoolUsage = v[5];
-        info->QuotaPagedPoolUsage = v[6];
-        info->QuotaPeakNonPagedPoolUsage = v[7];
-        info->QuotaNonPagedPoolUsage = v[8];
-        info->PagefileUsage = v[9];
-        info->PeakPagefileUsage = v[10];
-        info->PrivatePageCount = v[11];
-        info->WorkingSetPrivateSize.QuadPart = (LONGLONG)v[12];
-        ObDereferenceObject(vm[i].Process);
+    else {
+      leaf = process_leaf(p, &chars);
     }
-    if (vm)
-        ExFreePool(vm);
-    return used;
+    if (!chars && (ULONG_PTR)p->UniqueProcessId == 4) {
+      leaf = system_name;
+      chars = RTL_NUMBER_OF(system_name) - 1;
+    }
+    else if (!chars && p == PsSecureSystemProcess) {
+      leaf = secure_name;
+      chars = RTL_NUMBER_OF(secure_name) - 1;
+    }
+    else if (!chars && p == PsRegistryProcess) {
+      leaf = registry_name;
+      chars = RTL_NUMBER_OF(registry_name) - 1;
+    }
+    else if (!chars && p == PsMemCompressionProcess) {
+      leaf = memcomp_name;
+      chars = RTL_NUMBER_OF(memcomp_name) - 1;
+    }
+    const UCHAR *sid_ptr = system_sid;
+    ULONG sid_bytes = 0;
+    if (full) {
+      PTOKEN tok = p->Token;
+      if (tok && tok->GroupCount && tok->Groups)
+        sid_ptr = tok->Groups[0].Sid;
+      sid_bytes = SepSidLength(sid_ptr);
+      if (!sid_bytes || sid_bytes > SEP_SID_MAX) {
+        sid_ptr = system_sid;
+        sid_bytes = sizeof(system_sid);
+      }
+    }
+    ULONG size = process_record_size(threads, thread_size, chars, sid_bytes);
+    if (used + size <= capacity) {
+      SYSTEM_PROCESS_INFORMATION *info =
+          (SYSTEM_PROCESS_INFORMATION *)(buffer + used);
+      memset(info, 0, size);
+      info->NumberOfThreads = threads;
+      info->NumberOfThreadsHighWatermark = threads;
+      info->CreateTime.QuadPart = (LONGLONG)p->CreateTime;
+      info->BasePriority = p->Pcb.BasePriority ? p->Pcb.BasePriority : 8;
+      info->UniqueProcessId = p->UniqueProcessId;
+      info->InheritedFromUniqueProcessId = p->InheritedFromUniqueProcessId;
+      info->HandleCount = p->HandleTable.Count;
+      info->SessionId = p->SessionId;
+      info->UniqueProcessKey = extended ? (ULONG_PTR)p->UniqueProcessId : 0;
+      for (int i = 0; i < 3; i++) {
+        (&info->ReadOperationCount)[i].QuadPart =
+            __atomic_load_n(&p->IoCounts[i], __ATOMIC_RELAXED);
+        (&info->ReadTransferCount)[i].QuadPart =
+            __atomic_load_n(&p->IoCounts[3 + i], __ATOMIC_RELAXED);
+      }
+      ULONG64 kernel = p->GoneKernelTime;
+      ULONG64 user = p->GoneUserTime;
+      ULONG64 run = p->GoneKernelTime + p->GoneUserTime;
+      ULONG64 cyc = p->GoneCycleTime;
+      ULONG64 now_tsc = HalReadCounter();
+      PUCHAR at = (PUCHAR)(info + 1);
+      ULONG64 switches = 0;
+      for (PLIST_ENTRY te = p->ThreadListHead.Flink; te != &p->ThreadListHead;
+           te = te->Flink) {
+        ETHREAD *thread = CONTAINING_RECORD(te, ETHREAD, ThreadListEntry);
+        if (thread->HasTerminated)
+          continue;
+        SYSTEM_THREAD_INFORMATION *t = (SYSTEM_THREAD_INFORMATION *)at;
+        t->CreateTime.QuadPart = (LONGLONG)thread->CreateTime;
+        if (addresses) {
+          t->StartAddress = thread->SystemThread ? thread->Win32StartAddress
+                                                 : thread->StartAddress;
+        }
+        t->ClientId = thread->Cid;
+        t->Priority = thread->Tcb.Priority;
+        t->BasePriority = thread->Tcb.BasePriority;
+        t->ContextSwitches = (ULONG)thread->Tcb.ContextSwitches;
+        t->WaitTime = thread->Tcb.WaitTime;
+        t->ThreadState = thread == current ? Running : thread->Tcb.State;
+        t->WaitReason = thread->Tcb.WaitReason;
+        switches += thread->Tcb.ContextSwitches;
+        cyc += thread->Tcb.CycleTime;
+        if (thread->Tcb.State == Running &&
+            thread->Tcb.Processor < KeNumberProcessors) {
+          PKPRCB prcb = KiProcessorBlock[thread->Tcb.Processor];
+          if (prcb && prcb->CurrentThread == &thread->Tcb &&
+              prcb->StartCycles && now_tsc > prcb->StartCycles)
+            cyc += now_tsc - prcb->StartCycles;
+        }
+        run += thread->Tcb.KernelTime + thread->Tcb.UserTime;
+        kernel += thread->Tcb.KernelTime -
+                  thread->Tcb.KernelTime % KI_CLOCK_TICK_HNS;
+        user += thread->Tcb.UserTime -
+                thread->Tcb.UserTime % KI_CLOCK_TICK_HNS;
+        t->KernelTime.QuadPart =
+            (LONGLONG)(thread->Tcb.KernelTime -
+                       thread->Tcb.KernelTime % KI_CLOCK_TICK_HNS);
+        t->UserTime.QuadPart =
+            (LONGLONG)(thread->Tcb.UserTime -
+                       thread->Tcb.UserTime % KI_CLOCK_TICK_HNS);
+        if (extended) {
+          PVOID *more = (PVOID *)(t + 1);
+          if (addresses) {
+            more[0] = thread->Tcb.StackBase;
+            more[1] = thread->Tcb.StackLimit;
+            more[2] = thread->Win32StartAddress;
+          }
+          more[3] = thread->SystemThread ? nullptr : thread->Tcb.Teb;
+        }
+        at += thread_size;
+      }
+      PUCHAR ext = at;
+      if (!cyc && run)
+        cyc = time_cycles(run);
+      memcpy(ext + 0x00, &info->ReadTransferCount.QuadPart, sizeof(ULONG64));
+      memcpy(ext + 0x08, &info->WriteTransferCount.QuadPart, sizeof(ULONG64));
+      memcpy(ext + 0x10, &info->ReadOperationCount.QuadPart, sizeof(ULONG64));
+      memcpy(ext + 0x18, &info->WriteOperationCount.QuadPart, sizeof(ULONG64));
+      memcpy(ext + 0x28, &switches, sizeof(switches));
+      ULONG ext_flags = 0;
+      if (p == PsSecureSystemProcess)
+        ext_flags = 4;
+      else if (p == PsRegistryProcess)
+        ext_flags = 8;
+      else if (p == PsMemCompressionProcess)
+        ext_flags = 2;
+      memcpy(ext + 0x30, &ext_flags, sizeof(ext_flags));
+      if (full)
+        *(PULONG)(ext + 0x34) = PROCESS_EXTENSION_SIZE;
+      memcpy(ext + 0x70, &cyc, sizeof(cyc));
+      memcpy(ext + 0x78, &cyc, sizeof(cyc));
+      memcpy(ext + 0x168, &p->SequenceNumber, sizeof(p->SequenceNumber));
+      at += PROCESS_EXTENSION_SIZE;
+      if (full && sid_bytes) {
+        memcpy(at, sid_ptr, sid_bytes);
+        at += (sid_bytes + 7) & ~7u;
+      }
+      if (chars) {
+        memcpy(at, leaf, chars * sizeof(WCHAR));
+        info->ImageName.Length = (USHORT)(chars * sizeof(WCHAR));
+        info->ImageName.MaximumLength =
+            (USHORT)(((chars + 1) * sizeof(WCHAR) + 7) & ~7u);
+        info->ImageName.Buffer = (PWSTR)(user_base + (at - buffer));
+      }
+      info->KernelTime.QuadPart = (LONGLONG)kernel;
+      info->UserTime.QuadPart = (LONGLONG)user;
+      info->CycleTime = cyc;
+      if (vm && vm_count < VM_FILL_MAX) {
+        ObReferenceObject(p);
+        vm[vm_count++] = (VM_FILL){info, ext, p};
+      }
+      if (last)
+        last->NextEntryOffset = (ULONG)((PUCHAR)info - (PUCHAR)last);
+      last = info;
+    }
+    used += size;
+  }
+  KiReleaseDispatcherLock(lock);
+  if (full)
+    ExReleaseFastMutex(&SeLock);
+  for (ULONG i = 0; i < vm_count; i++) {
+    SIZE_T v[14] = {};
+    MmQueryVmCounters(vm[i].Process, v, sizeof(v));
+    SYSTEM_PROCESS_INFORMATION *info = vm[i].Info;
+    info->PeakVirtualSize = v[0];
+    info->VirtualSize = v[1];
+    info->PageFaultCount = (ULONG)v[2];
+    info->PeakWorkingSetSize = v[3];
+    info->WorkingSetSize = v[4];
+    info->QuotaPeakPagedPoolUsage = v[5];
+    info->QuotaPagedPoolUsage = v[6];
+    info->QuotaPeakNonPagedPoolUsage = v[7];
+    info->QuotaNonPagedPoolUsage = v[8];
+    info->PagefileUsage = v[9];
+    info->PeakPagefileUsage = v[10];
+    info->PrivatePageCount = v[11];
+    info->WorkingSetPrivateSize.QuadPart = (LONGLONG)v[12];
+    if (vm[i].Process == PsSecureSystemProcess && VslSecureKernelPages) {
+      SIZE_T ws = (SIZE_T)(VslSecureKernelPages << PAGE_SHIFT);
+      info->PeakWorkingSetSize = ws;
+      info->WorkingSetSize = ws;
+      info->WorkingSetPrivateSize.QuadPart = (LONGLONG)ws;
+    }
+    else if (vm[i].Process == PsRegistryProcess && PsRegistryWorkingSetPages) {
+      SIZE_T ws = (SIZE_T)(PsRegistryWorkingSetPages << PAGE_SHIFT);
+      SIZE_T priv = (SIZE_T)((PsRegistryWorkingSetPages >> 1) << PAGE_SHIFT);
+      info->PeakWorkingSetSize = ws;
+      info->WorkingSetSize = ws;
+      info->PagefileUsage = priv;
+      info->PeakPagefileUsage = priv;
+      info->PrivatePageCount = priv;
+      info->WorkingSetPrivateSize.QuadPart = (LONGLONG)priv;
+    }
+    else if (vm[i].Process == PsMemCompressionProcess) {
+      SIZE_T ws = 4096u * 1024u;
+      info->PeakWorkingSetSize = ws;
+      info->WorkingSetSize = ws;
+      info->PagefileUsage = ws;
+      info->PeakPagefileUsage = ws;
+      info->PrivatePageCount = ws;
+      info->WorkingSetPrivateSize.QuadPart = (LONGLONG)ws;
+    }
+    if (vm[i].Ext) {
+      ULONG64 shared = info->WorkingSetSize > info->PrivatePageCount
+                           ? (ULONG64)(info->WorkingSetSize - info->PrivatePageCount)
+                           : (info->WorkingSetSize ? (ULONG64)PAGE_SIZE * 16u : 0ull);
+      memcpy(vm[i].Ext + 0x158, &shared, sizeof(shared));
+    }
+    ObDereferenceObject(vm[i].Process);
+  }
+  if (vm)
+    ExFreePool(vm);
+  return used;
 }
 
-static NTSTATUS query_processes(BOOLEAN extended, PVOID info, ULONG length, PULONG returned)
+static NTSTATUS query_processes_filtered(ULONG mode, PVOID info, ULONG length,
+                                         PULONG returned,
+                                         BOOLEAN filter_session,
+                                         ULONG session_id)
 {
-    /* buffers larger than any process list needs are filled only up to this bound. */
-    ULONG capacity = length < 0x100000 ? length : 0x100000;
-    PUCHAR buffer = capacity ? ExAllocatePool2(POOL_FLAG_NON_PAGED, capacity, KI_TAG('P', 's', 'I', 'n')) : nullptr;
+  ULONG need = fill_processes_filtered(nullptr, 0, nullptr, mode,
+                                       filter_session, session_id);
+  if (need > length) {
+    if (returned)
+      KiCopyToUser(returned, &need, sizeof(need));
+    return STATUS_INFO_LENGTH_MISMATCH;
+  }
+
+  for (ULONG attempt = 0; attempt < 3; attempt++) {
+    ULONG capacity = need + 0x10000u;
+    if (capacity < need || capacity > length)
+      capacity = length;
+    PUCHAR buffer = capacity ? ExAllocatePool2(POOL_FLAG_NON_PAGED, capacity,
+                                               KI_TAG('P', 's', 'I', 'n'))
+                             : nullptr;
     if (capacity && !buffer)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    ULONG need = fill_processes(buffer, capacity, info, extended);
-    NTSTATUS status;
+      return STATUS_INSUFFICIENT_RESOURCES;
+
+    need = fill_processes_filtered(buffer, capacity, info, mode,
+                                   filter_session, session_id);
     if (need <= capacity) {
-        status = copy_info(info, buffer, need, length, returned);
-    } else {
-        if (returned)
-            KiCopyToUser(returned, &need, sizeof(need));
-        status = STATUS_INFO_LENGTH_MISMATCH;
+      NTSTATUS status = copy_info(info, buffer, need, length, returned);
+      if (buffer)
+        ExFreePool(buffer);
+      return status;
     }
     if (buffer)
-        ExFreePool(buffer);
-    return status;
+      ExFreePool(buffer);
+    if (need > length)
+      break;
+  }
+
+  if (returned)
+    KiCopyToUser(returned, &need, sizeof(need));
+  return STATUS_INFO_LENGTH_MISMATCH;
+}
+
+static NTSTATUS query_processes(ULONG mode, PVOID info, ULONG length,
+                                PULONG returned)
+{
+  return query_processes_filtered(mode, info, length, returned, FALSE, 0);
 }
 
 /*
  * SystemBasicProcessInformation, which EnumProcesses reads since windows 11 24h2: the identifiers, the sequence
- * number and the name of every process. measured on windows 11 26300: a record is 0x30 bytes and its name follows in a
+ * number and the name of every process. a record is 0x30 bytes and its name follows in a
  * room rounded up to 8 bytes, the idle process opens the list with no name, the four bytes after the offset and after
  * the two lengths are not written, nor is the room past the end of the name. a room too small gets the records that
  * fit whole and the size of the list.
@@ -978,6 +1234,9 @@ static NTSTATUS query_basic_processes(PVOID info, ULONG length, PULONG returned)
     if (capacity && !buffer)
         return STATUS_INSUFFICIENT_RESOURCES;
     static const WCHAR system_name[] = L"System";
+    static const WCHAR secure_name[] = L"Secure System";
+    static const WCHAR registry_name[] = L"Registry";
+    static const WCHAR memcomp_name[] = L"Memory Compression";
     ULONG need = BASIC_PROCESS_SIZE, fit = 0;
     PUCHAR last = nullptr;
     if (need <= capacity) {
@@ -986,15 +1245,27 @@ static NTSTATUS query_basic_processes(PVOID info, ULONG length, PULONG returned)
         fit = need;
     }
     ULONG64 lock = KiAcquireDispatcherLock();
-    for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead; e = e->Flink) {
+    for (PLIST_ENTRY e = PsActiveProcessList()->Flink; e != PsActiveProcessList(); e = e->Flink) {
         PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
         if (p->Exited)
             continue;
         ULONG chars;
         PCWSTR leaf = process_leaf(p, &chars);
         if (!chars && (ULONG_PTR)p->UniqueProcessId == 4) {
-            leaf = system_name;
-            chars = RTL_NUMBER_OF(system_name) - 1;
+          leaf = system_name;
+          chars = RTL_NUMBER_OF(system_name) - 1;
+        }
+        else if (!chars && p == PsSecureSystemProcess) {
+          leaf = secure_name;
+          chars = RTL_NUMBER_OF(secure_name) - 1;
+        }
+        else if (!chars && p == PsRegistryProcess) {
+          leaf = registry_name;
+          chars = RTL_NUMBER_OF(registry_name) - 1;
+        }
+        else if (!chars && p == PsMemCompressionProcess) {
+          leaf = memcomp_name;
+          chars = RTL_NUMBER_OF(memcomp_name) - 1;
         }
         USHORT room = chars ? (USHORT)(((chars + 1) * sizeof(WCHAR) + 7) & ~7u) : 0;
         ULONG size = BASIC_PROCESS_SIZE + room;
@@ -1049,12 +1320,28 @@ static NTSTATUS query_basic_processes(PVOID info, ULONG length, PULONG returned)
  * SystemHandleInformation and SystemExtendedHandleInformation: every open handle of every process. the
  * short form keeps identifiers in 16 bits, like the original.
  */
+static BOOLEAN ex_is_restricted_caller(KPROCESSOR_MODE mode)
+{
+  if (mode == KernelMode)
+    return FALSE;
+  PTOKEN tok = SepReferenceEffectiveToken(PsCurrentThread());
+  if (!tok)
+    return FALSE;
+  ExAcquireFastMutex(&SeLock);
+  BOOLEAN restricted = SepIntegrityRid(tok) < 0x2000u;
+  ExReleaseFastMutex(&SeLock);
+  ObDereferenceObject(tok);
+  return restricted;
+}
+
 static NTSTATUS query_handles(BOOLEAN extended, PVOID info, ULONG length, PULONG returned)
 {
+    if (ex_is_restricted_caller(KeGetPreviousMode()))
+      return STATUS_ACCESS_DENIED;
     PEPROCESS processes[SYSTEM_HANDLE_PROCESSES_MAX];
     ULONG n = 0;
     ULONG64 lock = KiAcquireDispatcherLock();
-    for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead && n < SYSTEM_HANDLE_PROCESSES_MAX; e = e->Flink) {
+    for (PLIST_ENTRY e = PsActiveProcessList()->Flink; e != PsActiveProcessList() && n < SYSTEM_HANDLE_PROCESSES_MAX; e = e->Flink) {
         PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
         if (p->Exited || !ObReferenceObjectSafe(p))
             continue;
@@ -1128,7 +1415,7 @@ static NTSTATUS query_handles(BOOLEAN extended, PVOID info, ULONG length, PULONG
     else
         *(PULONG)buffer = (ULONG)count;
     /*
-     * measured on windows 11 26300: the count and the handles that fit are written even when the room is short, and
+     * the count and the handles that fit are written even when the room is short, and
      * neither the bytes after the count nor the last four of a handle are.
      */
     ULONG size = (ULONG)(header + count * entry_size);
@@ -1148,7 +1435,7 @@ static NTSTATUS query_handles(BOOLEAN extended, PVOID info, ULONG length, PULONG
 
 /*
  * windows builds this list from PsLoadedModuleList alone, the images loaded into the kernel in their load order, the
- * kernel first: measured on windows 11 26300, no image of a process is in it, in either class. here too, see
+ * kernel first: measured on windows 11, no image of a process is in it, in either class. here too, see
  * mm/sysimage.c for what the list holds.
  */
 typedef struct {
@@ -1198,16 +1485,18 @@ static NTSTATUS collect_system_modules(MODULE_LIST *list)
 }
 
 /*
- * measured on windows 11 26300 with a buffer of ee bytes. class b: nothing is written under 8 bytes, then the count
+ * measured on windows 11 with a buffer of ee bytes. class b: nothing is written under 8 bytes, then the count
  * alone, then each module whose whole 0x128 bytes fit, of which only the bytes from the base to the nul of the path
  * are written. class 4d has no count: each module that fits before a last zero word is written, its word of offset,
  * then from the mapped base to the nul of the path, then its last 16 bytes, and the zero word ends the list. both
  * tell the full size. the bases and the timestamp are zero without the debug privilege, the mapped base and the
- * section always. measured on windows 11 26100 with the privilege: the base the image was built for is zero too, in
+ * section always. measured on windows 11 with the privilege: the base the image was built for is zero too, in
  * every row.
  */
 static NTSTATUS query_modules(BOOLEAN extended, PVOID info, ULONG length, PULONG returned)
 {
+    if (ex_is_restricted_caller(KeGetPreviousMode()))
+      return STATUS_ACCESS_DENIED;
     MODULE_LIST list = {};
     NTSTATUS status = collect_system_modules(&list);
     if (!NT_SUCCESS(status))
@@ -1269,6 +1558,77 @@ static NTSTATUS query_modules(BOOLEAN extended, PVOID info, ULONG length, PULONG
     return status;
 }
 
+static NTSTATUS query_single_module(PVOID info, ULONG length, PULONG returned)
+{
+  ULONG out_len = 0;
+  if (returned)
+    KiCopyToUser(returned, &out_len, sizeof(out_len));
+  if (KeGetPreviousMode() != KernelMode)
+    return STATUS_ACCESS_DENIED;
+  if (length < 0x148u)
+    return STATUS_INFO_LENGTH_MISMATCH;
+  if (!info)
+    return STATUS_ACCESS_VIOLATION;
+
+  ULONG_PTR target = 0;
+  NTSTATUS status = KiCopyFromUser(&target, info, sizeof(target));
+  if (!NT_SUCCESS(status))
+    return status;
+
+  MODULE_LIST list = {};
+  status = collect_system_modules(&list);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  const SYSTEM_MODULE *found = nullptr;
+  for (ULONG i = 0; i < list.Count; i++) {
+    const SYSTEM_MODULE *m = &list.Modules[i];
+    ULONG_PTR base = (ULONG_PTR)m->Base;
+    if (base && target >= base && target - base < (ULONG_PTR)m->Size) {
+      found = m;
+      break;
+    }
+  }
+  if (!found) {
+    ExFreePool(list.Modules);
+    return STATUS_NOT_FOUND;
+  }
+
+  struct {
+    PVOID MappedBase;
+    PVOID ImageBase;
+    ULONG ImageSize;
+    ULONG Flags;
+    USHORT LoadOrderIndex, InitOrderIndex, LoadCount, OffsetToFileName;
+    CHAR Path[256];
+  } e = {};
+  e.ImageBase = found->Base;
+  e.ImageSize = found->Size;
+  e.Flags = found->Flags;
+  e.LoadCount = found->LoadCount;
+  e.OffsetToFileName = found->NameOffset;
+  memcpy(e.Path, found->Path, found->PathLength);
+  ULONG path_bytes = 0x20u + found->PathLength + 1u;
+  struct {
+    ULONG ImageChecksum, TimeDateStamp;
+    PVOID DefaultBase;
+  } stamp = {found->CheckSum, found->TimeDateStamp, nullptr};
+  ExFreePool(list.Modules);
+
+  PUCHAR at = (PUCHAR)info + 8;
+  USHORT next = 0;
+  status = KiCopyToUser(at, &next, sizeof(next));
+  if (NT_SUCCESS(status))
+    status = KiCopyToUser(at + 0x10, &e, path_bytes);
+  if (NT_SUCCESS(status))
+    status = KiCopyToUser(at + 0x130, &stamp, sizeof(stamp));
+  if (NT_SUCCESS(status) && returned) {
+    out_len = 0x148u;
+    status = KiCopyToUser(returned, &out_len, sizeof(out_len));
+  }
+  return status;
+}
+
 /*
  * SystemProcessIdInformation, like windows: the caller names the process and lends an empty, even sized string; the
  * device path of its image goes there with its nul. a buffer too small gets the size needed in MaximumLength.
@@ -1280,7 +1640,7 @@ static NTSTATUS query_process_id(PVOID info, ULONG length, PULONG returned)
         UNICODE_STRING ImageName;
     } in;
     /*
-     * measured on windows 11 26100: the length is told when it is not the one, and again once the process is found,
+     * the length is told when it is not the one, and again once the process is found,
      * whether its name fits or not. a process that does not exist leaves it alone.
      */
     if (length != sizeof(in)) {
@@ -1326,13 +1686,15 @@ static BOOLEAN user_readable(PVOID at)
 }
 
 /*
- * the three lists of a count and its entries, measured on windows 11 26300: a room that does not hold one entry is
+ * the three lists of a count and its entries: a room that does not hold one entry is
  * told the room of one; any other is told the room of all of them and gets the count and the entries that fit, short
  * or not. the bytes that pad the count and the entries are never written, nor are the entry and recursion counts of
  * a lock, so each entry is written in its spans. the address of a lock or of a block is kept from the caller.
  */
 static NTSTATUS query_counted_list(ULONG klass, PVOID info, ULONG length, PULONG returned)
 {
+    if (ex_is_restricted_caller(KeGetPreviousMode()))
+      return STATUS_ACCESS_DENIED;
     static const struct {
         UCHAR At, End;
     } spans[3][3] = {
@@ -1395,8 +1757,9 @@ static NTSTATUS refuse_sized(ULONG need, NTSTATUS refusal, ULONG refused_length,
  */
 static ULONG highest_physical_page(void)
 {
-    ULONG pages = ((ULONG)MmGetTotalPages() + 0xFFFF) & ~0xFFFFu;
-    return pages > 0x80000 ? pages + 0x80000 - 1 : pages - 1;
+  ULONG64 base = HalBootInfo ? (HalBootInfo->ram_base >> PAGE_SHIFT) : 0;
+  ULONG64 pages = MmGetTotalPages();
+  return pages ? (ULONG)(base + pages - 1) : 0;
 }
 
 /* 100ns a processor has not run a thread for. */
@@ -1406,13 +1769,7 @@ static ULONG64 processor_idle_time(PKPRCB prcb)
     return now > busy ? now - busy : 0;
 }
 
-/*
- * the small blocks of NtQuerySystemInformation, each as windows 11 26300 lays it out. a caller that sweeps the
- * classes asks each of them with no room and then with the room it was told, so every one of these answers its
- * size and then its data. what the kernel counts is reported from its counters; what describes hardware or policy
- * this machine does not model is the state of the reference machine, an amd zen 3 laptop with no debugger, no
- * verifier and no hypervisor. FALSE when the class is not one of them.
- */
+/* Size queries must work even for classes with no live counters. */
 static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG returned, NTSTATUS *status)
 {
     ULONG count = HalBootInfo->cpu_count;
@@ -1438,13 +1795,49 @@ static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG r
         b.Quads[1] = (ULONG64)MmGetAvailablePages() << PAGE_SHIFT;
         size = length < 0x10 ? 4 : 0x10;
         break;
-    case 117: /* SystemTpmBootEntropyInformation: its one length is taken, and then kept from a caller without the privilege. */
-        if (length == 0x448 && !SeThreadHasPrivilege(SE_TCB_PRIVILEGE)) {
-            *status = STATUS_ACCESS_DENIED;
-            return TRUE;
-        }
-        *status = refuse_sized(0x448, STATUS_INFO_LENGTH_MISMATCH, 0x448, length, returned);
+    case 117: { /* SystemBootEntropyInformation */
+      ULONG need = 0x448;
+      if (length != need) {
+        if (returned)
+          KiCopyToUser(returned, &need, sizeof(need));
+        *status = STATUS_INFO_LENGTH_MISMATCH;
         return TRUE;
+      }
+      if (!SeThreadHasPrivilege(SE_TCB_PRIVILEGE)) {
+        *status = STATUS_ACCESS_DENIED;
+        return TRUE;
+      }
+      PUCHAR ent = ExAllocatePool2(POOL_FLAG_NON_PAGED, need,
+                                   KI_TAG('S', 'y', 'B', 'e'));
+      if (!ent) {
+        *status = STATUS_INSUFFICIENT_RESOURCES;
+        return TRUE;
+      }
+      memset(ent, 0, need);
+      *(PULONG)ent = 10u;
+      ULONG64 tpm_present = 0;
+      HalHypercall(MIME_HC_TPM, MIME_TPM_OP_PRESENT, 0, 0, 0, 0, 0,
+                   &tpm_present);
+      static const ULONG src_ids[3] = {1u, 4u, 5u};
+      for (ULONG i = 0; i < 3; i++) {
+        if (src_ids[i] == 4u && !tpm_present)
+          continue;
+        PUCHAR s = ent + 8 + i * 0x68;
+        *(PULONG)(s + 0x00) = src_ids[i];
+        *(PULONG64)(s + 0x08) = 1ull;
+        *(PULONG)(s + 0x10) = 1u;
+        *(PULONG)(s + 0x14) = 0u;
+        *(PULONG)(s + 0x20) = 64u;
+        for (ULONG k = 0; k < 8; k++)
+          ((PULONG64)(s + 0x28))[k] = MiRandom();
+      }
+      NTSTATUS st = KiCopyToUser(info, ent, need);
+      ExFreePool(ent);
+      if (NT_SUCCESS(st) && returned)
+        st = KiCopyToUser(returned, &need, sizeof(need));
+      *status = st;
+      return TRUE;
+    }
     case 118: { /* SystemVerifierCountersInformation: no driver is verified, so nothing is told once there is room. */
         ULONG none = length < 0x110 ? 0x110 : 0;
         if (returned)
@@ -1484,7 +1877,7 @@ static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG r
         b.Longs[2] = TRUE;
         size = 0xC;
         if (length == 0x18) { /* the precise form, with its two values as quads. */
-            /* measured on windows 11 26300: the precise values are those of a second, not of a tick. */
+            /* the precise values are those of a second, not of a tick. */
             b.Quads[0] = b.Quads[1] = 10000000;
             b.Quads[2] = TRUE;
             size = 0x18;
@@ -1599,9 +1992,53 @@ static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG r
         return TRUE;
     }
     case 195: /* SystemWriteConstraintInformation: no policy. */
-    case 213: /* a zero quad on the reference machine. */
         size = 8;
         break;
+    case 213: { /* SystemSecureSpeculationControlInformation */
+      ULONG need = 8;
+      if (returned)
+        KiCopyToUser(returned, &need, sizeof(need));
+      if (length < 4) {
+        *status = STATUS_INFO_LENGTH_MISMATCH;
+        return TRUE;
+      }
+      ULONG64 val = 0;
+      if (VslIsSecureKernelRunning()) {
+        ULONG spec[2] = {};
+        KiSpeculationControlFlags(spec);
+        ULONG out = 0;
+        if (spec[0] & 1u)
+          out |= 1u;
+        if (spec[0] & 2u)
+          out |= 2u;
+        if (spec[0] & 4u)
+          out |= 4u;
+        if (spec[0] & (1u << 5))
+          out |= 0x40u;
+        if (spec[0] & (1u << 6))
+          out |= 0x80u;
+        if (spec[0] & (1u << 7))
+          out |= 0x100u;
+        if (spec[0] & (1u << 9))
+          out |= 0x1000u;
+        if (spec[0] & (1u << 12))
+          out |= 0x2000u;
+        val = out;
+      }
+      ULONG copy = length < sizeof(val) ? length : sizeof(val);
+      NTSTATUS st = KiCopyToUser(info, &val, copy);
+      if (NT_SUCCESS(st) && length > sizeof(val)) {
+        UCHAR zeros[64] = {};
+        ULONG at = sizeof(val);
+        while (at < length && NT_SUCCESS(st)) {
+          ULONG chunk = length - at < sizeof(zeros) ? length - at : sizeof(zeros);
+          st = KiCopyToUser((PUCHAR)info + at, zeros, chunk);
+          at += chunk;
+        }
+      }
+      *status = st;
+      return TRUE;
+    }
     case 105: { /* SystemProcessorBrandString: the 48 characters of cpuid and their nul. */
         const char *name = KiProcessorBrand();
         for (ULONG i = 0; i < 48 && name[i]; i++)
@@ -1757,7 +2194,7 @@ static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG r
     }
     case 184: /* SystemPhysicalMemoryInformation: the total, and the lowest and highest addresses. */
         b.Quads[0] = (ULONG64)MmGetTotalPages() << PAGE_SHIFT;
-        b.Quads[1] = PAGE_SIZE;
+        b.Quads[1] = HalBootInfo ? HalBootInfo->ram_base : PAGE_SIZE;
         b.Quads[2] = (((ULONG64)highest_physical_page() + 1) << PAGE_SHIFT) - 1;
         size = 0x18;
         break;
@@ -1775,14 +2212,22 @@ static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG r
         b.Longs[0] = KiKernelVaShadowFlags();
         size = 4;
         break;
-    case 197: /* SystemHypervisorSharedPageInformation: where the page of the counter is. */
-        b.Quads[0] = MmHypervisorSharedPageVa();
+    case 197: /* SystemHypervisorSharedPageInformation: the shared page, zero when no hypervisor runs. */
+      b.Quads[0] = MmHypervisorSharedPageVa();
+      size = 8;
+      break;
+    case 201: { /* SystemSpeculationControlInformation */
+      KiSpeculationControlFlags(b.Longs);
+      if (length < 4) {
         size = 8;
         break;
-    case 201: /* SystemSpeculationControlInformation */
-        KiSpeculationControlFlags(b.Longs);
-        size = 8;
-        break;
+      }
+      ULONG out = length >= 8 ? 8 : length;
+      if (returned)
+        KiCopyToUser(returned, &out, sizeof(out));
+      *status = KiCopyToUser(info, &b, out);
+      return TRUE;
+    }
     case 206: /* SystemLeapSecondInformation: leap seconds enabled, flags zero. */
         b.Longs[0] = 1;
         size = 8;
@@ -1790,67 +2235,121 @@ static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG r
     case 216: /* fails on the reference machine once it has its room. */
         *status = refuse_sized(0x20, STATUS_UNSUCCESSFUL, 0x20, length, returned);
         return TRUE;
-    case 221: /* 3 on the reference machine. */
-        b.Longs[0] = 3;
-        size = 4;
-        break;
+    case 221: { /* SystemShadowStackInformation */
+#ifdef __x86_64__
+      ULONG regs[4] = {};
+      KiCpuid(7, 0, regs);
+      b.Longs[0] = (regs[2] & (1u << 7)) ? 3u : 0u;
+#else
+      b.Longs[0] = 0;
+#endif
+      size = 4;
+      break;
+    }
     case 243: /* a block of zeros on the reference machine. */
     case 250:
         size = 0x10;
         break;
-    case 253: /* three counters that start at zero. */
-        size = 0xC;
-        break;
+    case 253: { /* SystemProcessCountInformation */
+      ULONG procs = 1u;
+      ULONG threads = HalBootInfo->cpu_count;
+      ULONG handles = 0u;
+      ULONG64 lock = KiAcquireDispatcherLock();
+      for (PLIST_ENTRY e = PsActiveProcessList()->Flink;
+           e != PsActiveProcessList(); e = e->Flink) {
+        PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
+        if (p->Exited)
+          continue;
+        procs++;
+        threads += process_thread_count(p);
+        handles += p->HandleTable.Count;
+      }
+      KiReleaseDispatcherLock(lock);
+      b.Longs[0] = procs;
+      b.Longs[1] = threads;
+      b.Longs[2] = handles;
+      size = 0xC;
+      break;
+    }
     case 12:   /* SystemLocksInformation */
     case 22:   /* SystemPoolTagInformation */
     case 66:   /* SystemBigPoolInformation */
         *status = query_counted_list(klass, info, length, returned);
         return TRUE;
-    case 53: { /* SystemSessionProcessInformation: a session, then the room and the address of the list it fills. */
-        struct {
-            ULONG SessionId, SizeOfBuf;
-            PVOID Buffer;
-        } session;
-        /* measured on windows 11 26300: the list is held to a dword boundary before its room is, and no length is told. */
-        if (length >= sizeof(session) && NT_SUCCESS(KiCopyFromUser(&session, info, sizeof(session))) &&
-            ((ULONG_PTR)session.Buffer & 3)) {
-            *status = STATUS_DATATYPE_MISALIGNMENT;
-            return TRUE;
-        }
-        *status = refuse_sized(0x10, STATUS_INFO_LENGTH_MISMATCH, 0x4000, length, returned);
+    case 53: { /* SystemSessionProcessInformation */
+      struct {
+        ULONG SessionId, SizeOfBuf;
+        PVOID Buffer;
+      } session;
+      if (length != sizeof(session)) {
+        ULONG need = sizeof(session);
+        if (returned)
+          KiCopyToUser(returned, &need, sizeof(need));
+        *status = STATUS_INFO_LENGTH_MISMATCH;
         return TRUE;
+      }
+      NTSTATUS st = KiCopyFromUser(&session, info, sizeof(session));
+      if (!NT_SUCCESS(st)) {
+        *status = st;
+        return TRUE;
+      }
+      if ((ULONG_PTR)session.Buffer & 3) {
+        *status = STATUS_DATATYPE_MISALIGNMENT;
+        return TRUE;
+      }
+      *status = query_processes_filtered(0, session.Buffer, session.SizeOfBuf,
+                                         returned, TRUE, session.SessionId);
+      return TRUE;
     }
     case 83:    /* SystemProcessorIdleCycleTimeInformation, a count of cycles for each processor. */
     case 108: { /* SystemProcessorCycleTimeInformation */
-        ULONG64 hz = KiProcessorMhz() ? (ULONG64)KiProcessorMhz() * 1000000 : 3000000000ull;
-        for (ULONG i = 0; i < count && i < RTL_NUMBER_OF(b.Quads); i++) {
-            PKPRCB prcb = KiProcessorBlock[i];
-            ULONG64 time = !prcb ? 0 : klass == 83 ? processor_idle_time(prcb) : KiQueryInterruptTime();
-            b.Quads[i] = time / 10000000 * hz + time % 10000000 * hz / 10000000;
+      ULONG64 now = HalReadCounter();
+      for (ULONG i = 0; i < count && i < RTL_NUMBER_OF(b.Quads); i++) {
+        PKPRCB prcb = KiProcessorBlock[i];
+        if (!prcb) {
+          b.Quads[i] = 0;
+          continue;
         }
-        size = count * sizeof(ULONG64);
-        /* measured on windows 11 26300: no room for one count is a buffer too small; a room short of them all gets the
-           counts that fit and a length mismatch. */
-        small = STATUS_BUFFER_TOO_SMALL;
-        if (length >= sizeof(ULONG64) && length < size) {
-            if (returned)
-                KiCopyToUser(returned, &size, sizeof(size));
-            *status = KiCopyToUser(info, &b, length / sizeof(ULONG64) * sizeof(ULONG64));
-            if (NT_SUCCESS(*status))
-                *status = STATUS_INFO_LENGTH_MISMATCH;
-            return TRUE;
+        ULONG64 idle_c = 0;
+        if (prcb->IdleThread) {
+          idle_c = prcb->IdleThread->CycleTime;
+          if (prcb->CurrentThread == prcb->IdleThread && prcb->StartCycles &&
+              now > prcb->StartCycles)
+            idle_c += now - prcb->StartCycles;
         }
-        break;
+        if (!idle_c)
+          idle_c = time_cycles(processor_idle_time(prcb));
+        if (klass == 83) {
+          b.Quads[i] = idle_c;
+        }
+        else {
+          ULONG64 total_c = time_cycles(KiQueryInterruptTime());
+          b.Quads[i] = total_c > idle_c ? total_c : idle_c;
+        }
+      }
+      size = count * sizeof(ULONG64);
+      small = STATUS_BUFFER_TOO_SMALL;
+      if (length >= sizeof(ULONG64) && length < size) {
+        if (returned)
+          KiCopyToUser(returned, &size, sizeof(size));
+        *status = KiCopyToUser(
+            info, &b, length / sizeof(ULONG64) * sizeof(ULONG64));
+        if (NT_SUCCESS(*status))
+          *status = STATUS_INFO_LENGTH_MISMATCH;
+        return TRUE;
+      }
+      break;
     }
-    case 98:    /* SystemSystemPartitionInformation: a string in the caller's block, its characters after it. */
-    case 99:    /* SystemSystemDiskInformation */
-    case 200: { /* the system partition again. */
-        static const WCHAR partition[] = L"\\Device\\HarddiskVolume1", disk[] = L"\\Device\\Harddisk0\\DR0";
+    case 98:
+    case 99:
+    case 200: {
+      static const WCHAR partition[] = L"\\Device\\HarddiskVolume2";
+      static const WCHAR disk[] = L"\\Device\\Harddisk0\\DR0";
         const WCHAR *text = klass == 99 ? disk : partition;
         USHORT bytes = (USHORT)(klass == 99 ? sizeof(disk) : sizeof(partition));
         UNICODE_STRING *string = (UNICODE_STRING *)b.Bytes;
         string->Length = (USHORT)(bytes - sizeof(WCHAR));
-        /* measured on windows 11 26300: the room of the string is the caller's block past its header. */
+        /* the room of the string is the caller's block past its header. */
         string->MaximumLength = (USHORT)(length - sizeof(UNICODE_STRING));
         string->Buffer = (PWSTR)((PUCHAR)info + sizeof(UNICODE_STRING));
         memcpy(b.Bytes + sizeof(UNICODE_STRING), text, bytes);
@@ -1880,14 +2379,6 @@ static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG r
         *status = length < 4 ? STATUS_INFO_LENGTH_MISMATCH : KiCopyToUser(info, &b, 4);
         return TRUE;
     }
-    case 228: /* the two below want more than the four bytes they say, whatever they get. */
-    case 229: {
-        ULONG said = length < 4 ? 0 : 4;
-        if (returned)
-            KiCopyToUser(returned, &said, sizeof(said));
-        *status = STATUS_INFO_LENGTH_MISMATCH;
-        return TRUE;
-    }
     default:
         return FALSE;
     }
@@ -1913,7 +2404,7 @@ static NTSTATUS probe_pages(PVOID info, ULONG length)
 }
 
 /*
- * the classes d8 to f7, each as windows 11 26300 answers a caller with a limited token: measured with a ladder of
+ * the classes d8 to f7, each as windows 11 answers a caller with a limited token: measured with a ladder of
  * lengths, a null buffer, a buffer off its boundary and one that is not there. five of them are refused before the
  * buffer is looked at; the others have it probed first, then the returned length. several take one length only.
  */
@@ -1952,6 +2443,12 @@ static NTSTATUS query_late_class(ULONG klass, PVOID info, ULONG length, PULONG r
         b.Longs[0] = KiHasCetShadowStack() ? 1 : 0;
         size = 4;
         break;
+    case 0xe1: /* SystemAcpiAuditInformation */
+        b.Longs[0] = 1u;
+        b.Longs[1] = 1u;
+        size = 8;
+        exact = FALSE;
+        break;
     case 0xe3: /* SystemPoolZeroingInformation: on. */
         b.Bytes[0] = 1;
         size = 1;
@@ -1967,11 +2464,8 @@ static NTSTATUS query_late_class(ULONG klass, PVOID info, ULONG length, PULONG r
         size = 0x4298;
         exact = FALSE;
         break;
-    case 0xf1: /* the signed policies of code integrity: the machine keeps none, so only their length is told. */
-        size = 0x8336d;
-        if (returned)
-            KiCopyToUser(returned, &size, sizeof(size));
-        return STATUS_INFO_LENGTH_MISMATCH;
+    case 0xf1: /* SystemCodeIntegritySignedPoliciesFullInformation */
+      return SeCiQueryPoliciesFull(TRUE, info, length, returned);
     case 0xf3: /* a block of zeros on the reference machine. */
         size = 0x10;
         exact = FALSE;
@@ -2014,8 +2508,7 @@ static NTSTATUS query_late_class(ULONG klass, PVOID info, ULONG length, PULONG r
 /*
  * the machine as cpuid presents it: one package in one group and one numa node. the apic id of a processor is its
  * index, so the thread bits of leaf 0xB tell which processors are one core and the sharing field of a cache which
- * processors have it. the layouts and the order of the records are the ones windows 11 gives, measured on 26300 for
- * four single thread processors and on 26100 for four cores of two threads.
+ * processors have it.
  */
 #define TOPO_MAX_CACHES 8
 
@@ -2025,15 +2518,51 @@ static ULONG64 topo_all(void)
     return n >= 64 ? ~0ull : (1ull << n) - 1;
 }
 
-/* the processors whose apic ids differ from i's in the low bits only. */
+static ULONG topo_apic_id(ULONG i)
+{
+#ifdef __x86_64__
+  if (i < MAXIMUM_PROCESSORS && KiProcessorBlock[i])
+    return KiProcessorBlock[i]->InitialApicId;
+#endif
+  return i;
+}
+
+static UCHAR topo_efficiency_class(ULONG i)
+{
+  if (i < MAXIMUM_PROCESSORS && KiProcessorBlock[i])
+    return KiProcessorBlock[i]->EfficiencyClass;
+  return 0;
+}
+
+static ULONG topo_cpu_caches(ULONG i, KI_CACHE *caches, ULONG room)
+{
+  PKPRCB prcb = i < MAXIMUM_PROCESSORS ? KiProcessorBlock[i] : nullptr;
+  if (prcb && prcb->CacheCount) {
+    ULONG n = prcb->CacheCount < room ? prcb->CacheCount : room;
+    for (ULONG k = 0; k < n; k++) {
+      caches[k].Level = prcb->Cache[k].Level;
+      caches[k].Associativity = prcb->Cache[k].Associativity;
+      caches[k].LineSize = prcb->Cache[k].LineSize;
+      caches[k].Size = prcb->Cache[k].Size;
+      caches[k].Type = prcb->Cache[k].Type;
+      caches[k].Shared = prcb->CacheShared[k];
+      caches[k].ShareBits = prcb->CacheShareBits[k];
+    }
+    return n;
+  }
+  return KiQueryCaches(caches, room);
+}
+
 static ULONG64 topo_sharing(ULONG i, ULONG bits)
 {
-    ULONG count = HalBootInfo->cpu_count;
-    ULONG64 mask = 0;
-    for (ULONG j = 0; j < count && j < 64; j++)
-        if (bits >= 32 || j >> bits == i >> bits)
-            mask |= 1ull << j;
-    return mask;
+  ULONG count = HalBootInfo->cpu_count;
+  ULONG apic_i = topo_apic_id(i);
+  ULONG64 mask = 0;
+  for (ULONG j = 0; j < count && j < 64; j++) {
+    if (bits >= 32 || (topo_apic_id(j) >> bits) == (apic_i >> bits))
+      mask |= 1ull << j;
+  }
+  return mask;
 }
 
 static ULONG64 topo_cache_mask(ULONG i, const KI_CACHE *cache)
@@ -2069,35 +2598,41 @@ static PUCHAR topo_old_record(PUCHAR at, ULONG64 mask, ULONG relationship, const
  * class 73. each core with the caches that are its own, the package before the records of the last core, then the
  * caches several cores share, and the node closes the list.
  */
-static NTSTATUS query_logical_processors(PVOID info, ULONG length, PULONG returned)
+static NTSTATUS query_logical_processors(PVOID info, ULONG length,
+                                         PULONG returned)
 {
-    KI_CACHE caches[TOPO_MAX_CACHES];
-    ULONG count = HalBootInfo->cpu_count, cache_count = KiQueryCaches(caches, TOPO_MAX_CACHES);
-    ULONG smt = KiProcessorSmtBits();
-    ULONG need = (count * (1 + 2 * cache_count) + 2) * 32;
-    PUCHAR out = ExAllocatePool2(POOL_FLAG_NON_PAGED, need, KI_TAG('T', 'o', 'p', 'o'));
-    if (!out)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    PUCHAR at = out;
-    for (ULONG i = 0; i < count; i++) {
-        ULONG64 core = topo_sharing(i, smt);
-        if (!topo_first(i, core))
-            continue;
-        if (!(topo_all() & ~core & ~((1ull << i) - 1)))
-            at = topo_old_record(at, topo_all(), 3, nullptr);
-        PUCHAR record = at;
-        at = topo_old_record(at, core, 0, nullptr);
-        record[16] = (core & (core - 1)) != 0; /* LTP_PC_SMT */
-        for (ULONG k = 0; k < cache_count; k++)
-            if (!(topo_cache_mask(i, &caches[k]) & ~core))
-                at = topo_old_record(at, core, 2, &caches[k]);
+  KI_CACHE caches[TOPO_MAX_CACHES];
+  ULONG count = HalBootInfo->cpu_count;
+  ULONG smt = KiProcessorSmtBits();
+  ULONG need = (count * (1 + 2 * TOPO_MAX_CACHES) + 2) * 32;
+  PUCHAR out = ExAllocatePool2(POOL_FLAG_NON_PAGED, need,
+                               KI_TAG('T', 'o', 'p', 'o'));
+  if (!out)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  PUCHAR at = out;
+  for (ULONG i = 0; i < count; i++) {
+    ULONG64 core = topo_sharing(i, smt);
+    if (!topo_first(i, core))
+      continue;
+    if (!(topo_all() & ~core & ~((1ull << i) - 1)))
+      at = topo_old_record(at, topo_all(), 3, nullptr);
+    PUCHAR record = at;
+    at = topo_old_record(at, core, 0, nullptr);
+    record[16] = (core & (core - 1)) != 0;
+    ULONG cache_count = topo_cpu_caches(i, caches, TOPO_MAX_CACHES);
+    for (ULONG k = 0; k < cache_count; k++) {
+      if (!(topo_cache_mask(i, &caches[k]) & ~core))
+        at = topo_old_record(at, core, 2, &caches[k]);
     }
-    for (ULONG i = 0; i < count; i++)
-        for (ULONG k = 0; k < cache_count; k++) {
-            ULONG64 mask = topo_cache_mask(i, &caches[k]);
-            if ((mask & ~topo_sharing(i, smt)) && topo_first(i, mask))
-                at = topo_old_record(at, mask, 2, &caches[k]);
-        }
+  }
+  for (ULONG i = 0; i < count; i++) {
+    ULONG cache_count = topo_cpu_caches(i, caches, TOPO_MAX_CACHES);
+    for (ULONG k = 0; k < cache_count; k++) {
+      ULONG64 mask = topo_cache_mask(i, &caches[k]);
+      if ((mask & ~topo_sharing(i, smt)) && topo_first(i, mask))
+        at = topo_old_record(at, mask, 2, &caches[k]);
+    }
+  }
     at = topo_old_record(at, topo_all(), 1, nullptr);
     need = (ULONG)(at - out);
     if (returned)
@@ -2105,7 +2640,7 @@ static NTSTATUS query_logical_processors(PVOID info, ULONG length, PULONG return
     /* a buffer too short still gets the records that fit whole. */
     ULONG fit = length < need ? length / 32 * 32 : need;
     NTSTATUS status = STATUS_SUCCESS;
-    /* measured on windows 11 26300: the four bytes that pad the relationship are not written. */
+    /* the four bytes that pad the relationship are not written. */
     for (ULONG at = 0; at < fit && NT_SUCCESS(status); at += 32) {
         status = KiCopyToUser((PUCHAR)info + at, out + at, 12);
         if (NT_SUCCESS(status))
@@ -2155,35 +2690,40 @@ static NTSTATUS query_logical_processors_ex(ULONG relationship, PVOID info, ULON
         return STATUS_UNSUCCESSFUL;
     }
     KI_CACHE caches[TOPO_MAX_CACHES];
-    ULONG count = HalBootInfo->cpu_count, cache_count = KiQueryCaches(caches, TOPO_MAX_CACHES);
+    ULONG count = HalBootInfo->cpu_count;
     ULONG smt = KiProcessorSmtBits();
-    ULONG need = count * (0x60 + cache_count * 0x38) + cache_count * 0x38 + 0x100;
-    PUCHAR out = ExAllocatePool2(POOL_FLAG_NON_PAGED, need, KI_TAG('T', 'o', 'p', 'o'));
+    ULONG need = count * (0x60 + TOPO_MAX_CACHES * 0x38) +
+                 TOPO_MAX_CACHES * 0x38 + 0x100;
+    PUCHAR out = ExAllocatePool2(POOL_FLAG_NON_PAGED, need,
+                                 KI_TAG('T', 'o', 'p', 'o'));
     if (!out)
-        return STATUS_INSUFFICIENT_RESOURCES;
+      return STATUS_INSUFFICIENT_RESOURCES;
     BOOLEAN all = relationship == ALL;
     ULONG64 everyone = topo_all();
     PUCHAR at = out;
     if (all || relationship == PACKAGE)
-        at = topo_ex_record(at, PACKAGE, 0x30, 30, everyone);
+      at = topo_ex_record(at, PACKAGE, 0x30, 30, everyone);
     if (relationship == DIE)
-        at = topo_ex_record(at, DIE, 0x30, 30, everyone);
+      at = topo_ex_record(at, DIE, 0x30, 30, everyone);
     for (ULONG i = 0; i < count; i++) {
-        ULONG64 core = topo_sharing(i, smt);
-        if (topo_first(i, core)) {
-            if (all || relationship == CORE) {
-                PUCHAR record = at;
-                at = topo_ex_record(at, CORE, 0x30, 30, core);
-                record[8] = (core & (core - 1)) != 0; /* LTP_PC_SMT */
-            }
-            if (all || relationship == MODULE)
-                at = topo_ex_record(at, MODULE, 0x30, 30, core);
+      ULONG64 core = topo_sharing(i, smt);
+      if (topo_first(i, core)) {
+        if (all || relationship == CORE) {
+          PUCHAR record = at;
+          at = topo_ex_record(at, CORE, 0x30, 30, core);
+          record[8] = (core & (core - 1)) != 0;
+          record[9] = topo_efficiency_class(i);
         }
-        for (ULONG k = 0; k < cache_count && (all || relationship == CACHE); k++) {
-            ULONG64 mask = topo_cache_mask(i, &caches[k]);
-            if (topo_first(i, mask))
-                at = topo_ex_cache(at, &caches[k], mask);
-        }
+        if (all || relationship == MODULE)
+          at = topo_ex_record(at, MODULE, 0x30, 30, core);
+      }
+      ULONG cache_count = topo_cpu_caches(i, caches, TOPO_MAX_CACHES);
+      for (ULONG k = 0; k < cache_count && (all || relationship == CACHE);
+           k++) {
+        ULONG64 mask = topo_cache_mask(i, &caches[k]);
+        if (topo_first(i, mask))
+          at = topo_ex_cache(at, &caches[k], mask);
+      }
     }
     if (all || relationship == NODE || relationship == NODE_EX)
         at = topo_ex_record(at, NODE, 0x30, 30, everyone);
@@ -2214,16 +2754,21 @@ static NTSTATUS query_cpu_sets(PVOID info, ULONG length, PULONG returned)
         ULONG64 AllocationTag;
     } sets[MAXIMUM_PROCESSORS] = {};
     KI_CACHE caches[TOPO_MAX_CACHES];
-    ULONG count = HalBootInfo->cpu_count, need = count * sizeof(sets[0]);
-    ULONG cache_count = KiQueryCaches(caches, TOPO_MAX_CACHES), smt = KiProcessorSmtBits();
+    ULONG count = HalBootInfo->cpu_count;
+    ULONG need = count * sizeof(sets[0]);
+    ULONG smt = KiProcessorSmtBits();
     for (ULONG i = 0; i < count; i++) {
-        ULONG64 core = topo_sharing(i, smt);
-        ULONG64 last = cache_count ? topo_cache_mask(i, &caches[cache_count - 1]) : 1ull << i;
-        sets[i].Size = sizeof(sets[0]);
-        sets[i].Id = 0x100 + i;
-        sets[i].LogicalProcessorIndex = (UCHAR)i;
-        sets[i].CoreIndex = (UCHAR)__builtin_ctzll(core);
-        sets[i].LastLevelCacheIndex = (UCHAR)__builtin_ctzll(last);
+      ULONG64 core = topo_sharing(i, smt);
+      ULONG cache_count = topo_cpu_caches(i, caches, TOPO_MAX_CACHES);
+      ULONG64 last = cache_count
+                         ? topo_cache_mask(i, &caches[cache_count - 1])
+                         : 1ull << i;
+      sets[i].Size = sizeof(sets[0]);
+      sets[i].Id = 0x100 + i;
+      sets[i].LogicalProcessorIndex = (UCHAR)i;
+      sets[i].CoreIndex = (UCHAR)__builtin_ctzll(core);
+      sets[i].LastLevelCacheIndex = (UCHAR)__builtin_ctzll(last);
+      sets[i].EfficiencyClass = topo_efficiency_class(i);
     }
     if (returned)
         KiCopyToUser(returned, &need, sizeof(need));
@@ -2231,7 +2776,7 @@ static NTSTATUS query_cpu_sets(PVOID info, ULONG length, PULONG returned)
 }
 
 /*
- * SystemLookasideInformation, measured on windows 11 26300: the lists that fit whole in the room, and the length of
+ * SystemLookasideInformation: the lists that fit whole in the room, and the length of
  * what was told. windows opens the list with the lookasides of the general pool of each processor, one for each of the
  * 32 block sizes in the nonpaged, the nonpaged no-execute and the paged pool, every one four deep; the lists its
  * drivers make follow. this kernel keeps no lookaside of its own, so the pool's are told and no count of theirs moves.
@@ -2257,7 +2802,7 @@ static NTSTATUS query_lookaside(PVOID info, ULONG length, PULONG returned)
 }
 
 /*
- * SystemProcessorPowerInformation, a block of 0x50 bytes for each processor, measured on windows 11 26300: the blocks
+ * SystemProcessorPowerInformation, a block of 0x50 bytes for each processor: the blocks
  * are told to a room that holds them all. the reference machine keeps no frequency states, so a block is the time
  * its processor has run and the time it has idled.
  */
@@ -2276,13 +2821,13 @@ static NTSTATUS query_processor_power(PVOID info, ULONG length, PULONG returned)
 
 /*
  * SystemPerformanceTraceInformation: the caller's block opens with the class of what it asks of event tracing. measured
- * on windows 11 26300 with a limited token, class by class: the lengths each takes, what it tells, and how it refuses.
+ * on windows 11 with a limited token, class by class: the lengths each takes, what it tells, and how it refuses.
  * no session traces the kernel here, so the ones that ask about a session find none, as on the reference machine.
  */
 static NTSTATUS query_trace(PVOID info, ULONG length, PULONG returned)
 {
     ULONG klass, told = 0;
-    ULONG block[4] = {};
+    ULONG block[5] = {};
     NTSTATUS status = STATUS_INFO_LENGTH_MISMATCH;
     if (length < sizeof(klass)) {
         if (returned)
@@ -2302,45 +2847,101 @@ static NTSTATUS query_trace(PVOID info, ULONG length, PULONG returned)
         if (length == 8)
             status = STATUS_SUCCESS, write_end = 8;
         break;
-    case 1: /* the three below ask about a logger, and none is found. */
+    case 1: {
         told = 0x30;
-        if (length == 0x30)
-            status = (NTSTATUS)0xC0000296;
+        if (length == 0x30) {
+            ULONG64 handle = 0;
+            status = KiCopyFromUser(&handle, (PUCHAR)info + 8, sizeof(handle));
+            if (NT_SUCCESS(status)) {
+                ULONG masks[8] = {};
+                status = EtwQueryPerformanceGroupMasks((USHORT)handle, masks);
+                if (NT_SUCCESS(status))
+                    status = KiCopyToUser((PUCHAR)info + 16, masks,
+                                          sizeof(masks));
+            }
+        }
         break;
-    case 4:
-        told = 0x18;
-        if (length >= 0x18)
-            status = (NTSTATUS)0xC0000296;
+    }
+    case 4: {
+      told = 0x18;
+      if (length >= 0x18) {
+        ULONG sec_info = 0;
+        ULONG64 handle = 0;
+        status = KiCopyFromUser(&sec_info, (PUCHAR)info + 4, sizeof(sec_info));
+        if (NT_SUCCESS(status))
+          status = KiCopyFromUser(&handle, (PUCHAR)info + 8, sizeof(handle));
+        if (NT_SUCCESS(status)) {
+          ULONG sd_len = length - 16;
+          status = EtwQueryLoggerSecurity((USHORT)handle, sec_info,
+                                          (PUCHAR)info + 16, &sd_len);
+          if (status == STATUS_SUCCESS || status == STATUS_BUFFER_TOO_SMALL)
+            told = 16 + sd_len;
+        }
+      }
+      break;
+    }
+    case 6: {
+      if (length < 0x10)
         break;
-    case 6:
-    case 10:
-        if (length >= 0x10)
-            status = (NTSTATUS)0xC0000296;
+      ULONG64 handle = 0;
+      status = KiCopyFromUser(&handle, (PUCHAR)info + 8, sizeof(handle));
+      if (!NT_SUCCESS(status))
         break;
+      ULONG ids[256] = {};
+      ULONG count = 0;
+      ULONG cap = (length - 0x10) >> 2;
+      if (cap > RTL_NUMBER_OF(ids))
+        cap = RTL_NUMBER_OF(ids);
+      status = EtwQueryStackTracing((USHORT)handle, ids, cap, &count);
+      if (status == STATUS_SUCCESS || status == STATUS_BUFFER_TOO_SMALL) {
+        told = 0x10 + count * sizeof(ULONG);
+        if (status == STATUS_SUCCESS && count)
+          status = KiCopyToUser((PUCHAR)info + 0x10, ids,
+                                count * sizeof(ULONG));
+      }
+      break;
+    }
+    case 10: {
+      if (length < 0x10)
+        break;
+      ULONG64 handle = 0;
+      status = KiCopyFromUser(&handle, (PUCHAR)info + 8, sizeof(handle));
+      if (!NT_SUCCESS(status))
+        break;
+      ULONG tags[4] = {};
+      ULONG count = 0;
+      ULONG cap = (length - 0x10) >> 2;
+      if (cap > RTL_NUMBER_OF(tags))
+        cap = RTL_NUMBER_OF(tags);
+      status = EtwQueryPoolTagFilter((USHORT)handle, tags, cap, &count);
+      if (status == STATUS_SUCCESS || status == STATUS_BUFFER_TOO_SMALL) {
+        told = 0x10 + count * sizeof(ULONG);
+        if (status == STATUS_SUCCESS && count)
+          status = KiCopyToUser((PUCHAR)info + 0x10, tags,
+                                count * sizeof(ULONG));
+      }
+      break;
+    }
     case 2: /* EventTracePerformanceInformation: the bytes the loggers wrote, past four bytes left alone. */
         told = 0x10;
         if (length == 0x10)
             status = STATUS_SUCCESS, write_at = 8, write_end = 0x10;
         break;
-    case 3: /* EventTraceTimeProfileInformation: the interval of the profile. */
+    case 3:
         told = 8;
-        block[1] = 10000;
+        EtwQueryPerformanceTraceDefaults(&block[1], nullptr, nullptr);
         if (length == 8)
             status = STATUS_SUCCESS, write_end = 8;
         break;
-    case 5: /* the two below: a count of 1000, and two flags set. */
+    case 5:
         told = 0x14;
-        block[1] = 1;
-        block[2] = 1000;
-        block[3] = 1;
-        if (length == 0x10)
-            status = STATUS_SUCCESS, write_end = 0x10;
+        EtwQueryPerformanceTraceDefaults(nullptr, &block[1], nullptr);
+        if (length == 0x10 || length == 0x14)
+            status = STATUS_SUCCESS, write_end = length;
         break;
     case 7:
         told = 0x10;
-        block[1] = 1000;
-        block[2] = 1;
-        block[3] = 1;
+        EtwQueryPerformanceTraceDefaults(nullptr, nullptr, &block[1]);
         if (length == 0x10)
             status = STATUS_SUCCESS, write_end = 0x10;
         break;
@@ -2353,7 +2954,7 @@ static NTSTATUS query_trace(PVOID info, ULONG length, PULONG returned)
             break;
         ULONG ids[1024], count = 0;
         ULONG64 lock = KiAcquireDispatcherLock();
-        for (PLIST_ENTRY e = PsActiveProcessHead.Flink; e != &PsActiveProcessHead && count < RTL_NUMBER_OF(ids); e = e->Flink) {
+        for (PLIST_ENTRY e = PsActiveProcessList()->Flink; e != PsActiveProcessList() && count < RTL_NUMBER_OF(ids); e = e->Flink) {
             PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
             if (!p->Exited)
                 ids[count++] = (ULONG)(ULONG_PTR)p->UniqueProcessId;
@@ -2366,10 +2967,21 @@ static NTSTATUS query_trace(PVOID info, ULONG length, PULONG returned)
             status = STATUS_BUFFER_TOO_SMALL;
         break;
     }
-    case 12: /* takes a room up to 0x10 bytes and tells nothing, and finds a longer one too small. */
-        told = 0x10;
-        status = length <= 0x10 ? STATUS_SUCCESS : STATUS_BUFFER_TOO_SMALL;
-        break;
+    case 12: {
+      ULONG sources[32] = {};
+      ULONG count = EtwQueryPmcProfileSources(sources, RTL_NUMBER_OF(sources));
+      told = 0x10 + count * sizeof(ULONG);
+      if (length > told || (count && length < told)) {
+        status = STATUS_BUFFER_TOO_SMALL;
+      }
+      else {
+        status = STATUS_SUCCESS;
+        if (count)
+          status = KiCopyToUser((PUCHAR)info + 0x10, sources,
+                                count * sizeof(ULONG));
+      }
+      break;
+    }
     case 13: { /* the profile source: its interval limits and its name, which runs past the length it tells. */
         static const struct {
             ULONG Pad[2], Minimum, Maximum;
@@ -2390,11 +3002,15 @@ static NTSTATUS query_trace(PVOID info, ULONG length, PULONG returned)
         if (length >= 0x10)
             status = STATUS_NOT_SUPPORTED;
         break;
-    case 28: /* a block of zeros at its one length. */
-        told = 0xC;
-        if (length == 0xC)
-            status = STATUS_SUCCESS, write_at = 4, write_end = 0xC;
-        break;
+    case 28:
+      told = 0xC;
+      if (length == 0xC) {
+        EtwQueryLastBranchInfo(&block[1], &block[2]);
+        status = STATUS_SUCCESS;
+        write_at = 4;
+        write_end = 0xC;
+      }
+      break;
     default:
         status = STATUS_NOT_IMPLEMENTED;
         break;
@@ -2404,6 +3020,44 @@ static NTSTATUS query_trace(PVOID info, ULONG length, PULONG returned)
     if (returned)
         KiCopyToUser(returned, &told, sizeof(told));
     return status;
+}
+
+static NTSTATUS query_isolated_user_mode(BOOLEAN has_trustlet,
+                                         ULONG64 trustlet_id, PVOID info,
+                                         ULONG length, PULONG returned)
+{
+  (void)has_trustlet;
+  (void)trustlet_id;
+  UCHAR data[16] = {};
+  ULONG npp = VslGetNestedPageProtectionFlags();
+  if (VslIsSecureKernelRunning())
+    data[0] |= 0x01u;
+  if (npp & 0x00000002u)
+    data[0] |= 0x02u;
+  if (npp & 0x00000020u)
+    data[0] |= 0x04u;
+  if (npp & 0x00000010u)
+    data[0] |= 0x08u;
+  if (HalBootInfo && HalBootInfo->host_uefi)
+    data[0] |= 0x10u;
+  if (VslIsEncryptionKeyAvailable())
+    data[0] |= 0x20u;
+  if (npp & 0x00000200u)
+    data[1] |= 0x02u;
+  if (npp & 0x00000800u)
+    data[1] |= 0x04u;
+  if (npp & 0x00001000u)
+    data[1] |= 0x08u;
+  if (npp & 0x00002000u)
+    data[1] |= 0x10u;
+  if (npp & 0x00010000u)
+    data[1] |= 0x20u;
+  if (npp & 0x00040000u)
+    data[1] |= 0x40u;
+  if (npp & 0x00080000u)
+    data[2] |= 0x01u;
+  return copy_info(info, data, sizeof(data),
+                   length == sizeof(data) ? length : 0, returned);
 }
 
 static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID info, ULONG length, PULONG returned)
@@ -2416,9 +3070,35 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
     case SystemExtendedHandleInformation:
         return query_handles(TRUE, info, length, returned);
     case SystemProcessInformation:
-        return query_processes(FALSE, info, length, returned);
+      return query_processes(0, info, length, returned);
     case 57: /* SystemExtendedProcessInformation */
-        return query_processes(TRUE, info, length, returned);
+      return query_processes(1, info, length, returned);
+    case 148: { /* SystemFullProcessInformation */
+      if (KeGetPreviousMode() == UserMode) {
+        PTOKEN tok = SepReferenceEffectiveToken(PsCurrentThread());
+        BOOLEAN allowed = FALSE;
+        if (tok) {
+          ExAcquireFastMutex(&SeLock);
+          allowed = SepIsSystemToken(tok) ||
+                    SepElevated(tok) == SEP_ELEVATION_FULL;
+          ExReleaseFastMutex(&SeLock);
+          ObDereferenceObject(tok);
+        }
+        if (!allowed)
+          return STATUS_ACCESS_DENIED;
+      }
+      return query_processes(2, info, length, returned);
+    }
+    case 166: { /* SystemHardwareSecurityTestInterfaceResultsInformation */
+      ULONG zero = 0;
+      if (returned)
+        KiCopyToUser(returned, &zero, sizeof(zero));
+      return STATUS_NOT_FOUND;
+    }
+    case 167: /* SystemSingleModuleInformation */
+      return query_single_module(info, length, returned);
+    case 189: /* SystemCodeIntegrityPoliciesFullInformation */
+      return SeCiQueryPoliciesFull(FALSE, info, length, returned);
     case 0xfc: /* SystemBasicProcessInformation */
         return query_basic_processes(info, length, returned);
     case SystemModuleInformation:
@@ -2436,12 +3116,13 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         b.TimerResolution = KI_CLOCK_TICK_HNS;
         b.PageSize = PAGE_SIZE;
         b.NumberOfPhysicalPages = (ULONG)MmGetTotalPages();
-        b.LowestPhysicalPageNumber = 1;
+        b.LowestPhysicalPageNumber =
+          HalBootInfo ? (ULONG)(HalBootInfo->ram_base >> PAGE_SHIFT) : 1u;
         b.HighestPhysicalPageNumber = highest_physical_page();
         b.AllocationGranularity = 0x10000;
         b.MinimumUserModeAddress = 0x10000;
         b.MaximumUserModeAddress = 0x7FFFFFFEFFFF;
-        /* measured on windows 11 26300: the emulation class gives a 32-bit program the end of its own address space,
+        /* the emulation class gives a 32-bit program the end of its own address space,
            which the 64-bit system dll sizes its tables of the address space from. */
         ULONG_PTR limit = PsCurrentProcess()->AddressSpace.AllocationLimit;
         if ((ULONG)klass == SystemEmulationBasicInformation && limit)
@@ -2500,7 +3181,7 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
             p[i].InterruptTime.QuadPart = (LONGLONG)prcb->InterruptTime;
             p[i].InterruptCount = (ULONG)prcb->InterruptCount;
         }
-        /* measured on windows 11 26300: the blocks are taken whole, so a room that is not a number of them is told the
+        /* the blocks are taken whole, so a room that is not a number of them is told the
            size of all; a shorter one gets the processors that fit, and the four bytes that pad a block are not written. */
         if (length < sizeof(PERFORMANCE) || length % sizeof(PERFORMANCE)) {
             if (returned)
@@ -2542,7 +3223,7 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         t.TimeZoneBias.QuadPart = (LONGLONG)SharedUserData->TimeZoneBias.LowPart |
                                   (LONGLONG)SharedUserData->TimeZoneBias.High1Time << 32;
         t.TimeZoneId = SharedUserData->TimeZoneId;
-        /* measured on windows 11 26300: a shorter buffer gets its length of the block and success, a longer one fails. */
+        /* a shorter buffer gets its length of the block and success, a longer one fails. */
         if (length > sizeof(t))
             return copy_info(info, &t, sizeof(t), 0, returned);
         return copy_info(info, &t, length, length, returned);
@@ -2550,7 +3231,6 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
     case 45:
         return query_lookaside(info, length, returned);
     case 128: /* SystemBadPageInformation: no page went bad. */
-    case 244: /* an empty list on 26300, whatever the room. */
         return copy_info(info, nullptr, 0, length, returned);
     case SystemPerformanceInformation: {
         UCHAR perf[0x178] = {};
@@ -2575,7 +3255,7 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         *(PULONG)(perf + 0x50) = (ULONG)MmGetCommittedPages();
         *(PULONG)(perf + 0x54) = (ULONG)MmGetCommitLimitPages();
         *(PULONG)(perf + 0x58) = (ULONG)MmGetPeakCommittedPages();
-        /* 0x178 bytes on 26300, 0x138 before: a caller with the room of an older build gets what its room holds. */
+        /* 0x178 bytes now, 0x138 on older builds: a caller with the room of an older build gets what its room holds. */
         return copy_info(info, perf, length >= 0x138 && length < sizeof(perf) ? length : sizeof(perf), length, returned);
     }
     case SystemFileCacheInformation:
@@ -2624,6 +3304,12 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         } boot = {};
         boot.FirmwareType = ExpFirmwareType;
         KiBootIdentifier(&boot.BootIdentifier);
+        if (HalBootInfo->tpm_wbcl_size) {
+          boot.BootFlags = 0x18ull;
+        }
+        else if (HalBootInfo->host_tpm_version >= 2) {
+          boot.BootFlags = 0x10ull;
+        }
         ULONG need = sizeof(boot);
         if (returned)
             KiCopyToUser(returned, &need, sizeof(need));
@@ -2633,7 +3319,7 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         if (!NT_SUCCESS(status))
             return status;
         if (length < need) {
-            /* measured on windows 11 26300: a room short of the flags holds the identifier and the type, and says so. */
+            /* a room short of the flags holds the identifier and the type, and says so. */
             need = 0x14;
             if (returned)
                 KiCopyToUser(returned, &need, sizeof(need));
@@ -2641,32 +3327,12 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         }
         return KiCopyToUser((PUCHAR)info + 0x18, &boot.BootFlags, sizeof(boot.BootFlags));
     }
-    case 143: { /* SystemSecureBootPolicyInformation */
-        struct {
-            GUID PolicyPublisher;
-            ULONG PolicyVersion;
-            ULONG PolicyOptions;
-        } policy = {
-            .PolicyPublisher = {0x77fa9abd, 0x0359, 0x4d32, {0xbd, 0x60, 0x28, 0xf4, 0xe7, 0x8f, 0x78, 0x4b}},
-            .PolicyVersion = 1,
-            .PolicyOptions = 0,
-        };
-        return copy_info(info, &policy, sizeof(policy), length, returned);
-    }
-    case 171: { /* SystemSecureBootPolicyFullInformation */
-        struct {
-            GUID PolicyPublisher;
-            ULONG PolicyVersion;
-            ULONG PolicyOptions;
-            ULONG PolicySize;
-        } policy = {
-            .PolicyPublisher = {0x77fa9abd, 0x0359, 0x4d32, {0xbd, 0x60, 0x28, 0xf4, 0xe7, 0x8f, 0x78, 0x4b}},
-            .PolicyVersion = 1,
-            .PolicyOptions = 0,
-            .PolicySize = 0,
-        };
-        return copy_info(info, &policy, sizeof(policy), length, returned);
-    }
+    case 143: /* SystemSecureBootPolicyInformation */
+    case 171: /* SystemSecureBootPolicyFullInformation */
+      /* SeSecureBootQueryInformation returns 0x80430006 without a signed policy blob. */
+      return (NTSTATUS)0x80430006;
+    case 179: /* SystemSecureBootPlatformManifestInformation */
+      return (NTSTATUS)0xC0EB0006;
     case SystemSecureBootInformation: {
         /* SecureBootEnabled and SecureBootCapable from host UEFI runtime state. */
         UCHAR secure[2] = {
@@ -2702,17 +3368,20 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
                 KiCopyToUser(returned, &need, sizeof(need));
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        ci[1] = 0x00000005; /* CODEINTEGRITY_OPTION_ENABLED | CODEINTEGRITY_OPTION_UMCI_ENABLED, as windows 11 26300 answers. */
+        ULONG opts = 0x00000005u;
+        ULONG npp = VslGetNestedPageProtectionFlags();
+        if (npp & 0x00000002u)
+          opts |= 0x00000400u;
+        if (npp & 0x00000020u)
+          opts |= 0x00001000u;
+        if (npp & 0x00000004u)
+          opts |= 0x00002000u;
+        if (npp & 0x00000040u)
+          opts |= 0x00010000u;
+        ci[1] = opts;
         return copy_info(info, ci, sizeof(ci), length, returned);
     }
     case 183: {
-        /*
-         * SystemCodeIntegrityCertificateInformation, measured on windows 11 26100: a handle of a file
-         * and a kind in a block of 16 bytes, which stays as it was, and a returned length of 0. kind 0 asks whether
-         * windows itself signed the file: 0 for a file of the system, c0000428 for any other image, signed or not,
-         * c000007b for a file that is no image. kind 1 is refused and kind 2 succeeds whatever the file. no signature
-         * is checked here: the files the system came with are the ones windows signs.
-         */
         struct {
             HANDLE File;
             ULONG Kind, Pad;
@@ -2728,61 +3397,125 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         if (cert.Kind > 2)
             return STATUS_INVALID_PARAMETER;
         PFILE_OBJECT file;
-        status = ObReferenceHandleFor(cert.File, FILE_READ_DATA, IoFileObjectTypeObject, KeGetPreviousMode(), &file);
+        status = ObReferenceHandleFor(cert.File, FILE_READ_DATA,
+                                      IoFileObjectTypeObject,
+                                      KeGetPreviousMode(), &file);
         if (!NT_SUCCESS(status))
             return status;
-        if (cert.Kind == 1) {
+        if (file->WriteAccess || file->SharedWrite) {
+            status = STATUS_SHARING_VIOLATION;
+        }
+        else if (cert.Kind == 1) {
             status = (NTSTATUS)0xC0E90002;
-        } else if (cert.Kind == 0) {
-            PUCHAR headers = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, KI_TAG('C', 'i', 'H', 'd'));
+        }
+        else if (cert.Kind == 0) {
+            PUCHAR headers = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE,
+                                             KI_TAG('C', 'i', 'H', 'd'));
             MI_IMAGE_INFO image;
             ULONG got = 0;
-            if (!headers)
+            if (!headers) {
                 status = STATUS_INSUFFICIENT_RESOURCES;
-            else if (!NT_SUCCESS(IoReadFileObject(file, headers, PAGE_SIZE, 0, &got)) ||
-                     !NT_SUCCESS(MiParseImageHeaders(headers, got, &image)))
+            }
+            else if (!NT_SUCCESS(IoReadFileObject(file, headers, PAGE_SIZE, 0,
+                                                  &got)) ||
+                     !NT_SUCCESS(MiParseImageHeaders(headers, got, &image))) {
                 status = STATUS_INVALID_IMAGE_FORMAT;
-            else
-                status = IoGetRomFile(file) ? STATUS_SUCCESS : STATUS_INVALID_IMAGE_HASH;
+            }
+            else {
+                status = SeCiValidateFileObject(file, 1, 8, nullptr, nullptr,
+                                                nullptr, nullptr, nullptr,
+                                                nullptr);
+            }
             if (headers)
                 ExFreePool(headers);
         }
         ObDereferenceObject(file);
         return status;
     }
-    case 164: {
-        /* SystemCodeIntegrityPolicyInformation as windows 11 26300 has it with no policy of the owner: its options,
-           no hypervisor enforcement, the version of the policy, and no policy guid. */
-        ULONG state[8] = {0x40001631, 0, 0, 0x000A73AB};
-        /* windows takes this block at its exact size only. */
-        return copy_info(info, state, sizeof(state), length == sizeof(state) ? length : 0, returned);
+    case 162: { /* SystemTpmInformation */
+      if (KeGetPreviousMode() != KernelMode)
+        return STATUS_ACCESS_DENIED;
+      ULONG64 present = 0;
+      HalHypercall(MIME_HC_TPM, MIME_TPM_OP_PRESENT, 0, 0, 0, 0, 0, &present);
+      ULONG flags = (present ? 1u : 0u) | 2u;
+      ULONG need = sizeof(flags);
+      if (length < need) {
+        if (returned)
+          KiCopyToUser(returned, &need, sizeof(need));
+        return STATUS_INFO_LENGTH_MISMATCH;
+      }
+      NTSTATUS st = KiCopyToUser(info, &flags, need);
+      if (NT_SUCCESS(st) && returned)
+        st = KiCopyToUser(returned, &need, sizeof(need));
+      return st;
     }
-    case SystemIsolatedUserModeInformation: {
-        /* 16-byte SYSTEM_ISOLATED_USER_MODE_INFORMATION: VBS, SecureKernel and HVCI are not running. */
-        UCHAR data[16] = {};
-        return copy_info(info, data, sizeof(data), length, returned);
+    case 172: { /* SystemCodeIntegrityPolicyFullInformation */
+      ULONG zero = 0;
+      if (returned)
+        return KiCopyToUser(returned, &zero, sizeof(zero));
+      return STATUS_SUCCESS;
+    }
+    case 164: {
+      ULONG hvci_opts = SeCiQueryHvciPolicyOptions();
+      ULONG state[8] = {0x40001631u, hvci_opts, 0, 0x000A73ABu};
+      return copy_info(info, state, sizeof(state),
+                       length == sizeof(state) ? length : 0, returned);
+    }
+    case SystemIsolatedUserModeInformation:
+      return query_isolated_user_mode(FALSE, 0, info, length, returned);
+    case 169: {
+      if (length < 3) {
+        ULONG zero = 0;
+        if (returned)
+          KiCopyToUser(returned, &zero, sizeof(zero));
+        return STATUS_INVALID_PARAMETER_2;
+      }
+      UCHAR vsm_info[4] = {};
+      HvlQueryVsmProtectionInfo(vsm_info);
+      ULONG copy = length < sizeof(vsm_info) ? length : sizeof(vsm_info);
+      NTSTATUS status = KiCopyToUser(info, vsm_info, copy);
+      if (NT_SUCCESS(status) && returned)
+        status = KiCopyToUser(returned, &copy, sizeof(copy));
+      return status;
+    }
+    case 190: {
+      UCHAR unlock[36] = {};
+      ULONG need = sizeof(unlock);
+      if (length < need) {
+        if (returned)
+          KiCopyToUser(returned, &need, sizeof(need));
+        return STATUS_INFO_LENGTH_MISMATCH;
+      }
+      NTSTATUS status = KiCopyToUser(info, unlock, need);
+      if (NT_SUCCESS(status) && returned)
+        status = KiCopyToUser(returned, &need, sizeof(need));
+      return status;
     }
     case SystemHypervisorInformation: {
-        /* a physical machine answers, with nothing present; a root partition is connected to its hypervisor. */
-        ULONG leaves[1][4];
-        SYSTEM_HYPERVISOR_QUERY_INFORMATION hypervisor = {};
-        if (KiQueryHypervisorLeaves(leaves, 1))
-            hypervisor.HypervisorConnected = hypervisor.HypervisorPresent = TRUE;
-        return copy_info(info, &hypervisor, sizeof(hypervisor), length, returned);
+      SYSTEM_HYPERVISOR_QUERY_INFORMATION hypervisor = {};
+      if (length != sizeof(hypervisor)) {
+        ULONG zero = 0;
+        if (returned)
+          KiCopyToUser(returned, &zero, sizeof(zero));
+        return STATUS_INVALID_PARAMETER_2;
+      }
+      HvlQueryEnlightenmentInfo(&hypervisor);
+      return copy_info(info, &hypervisor, sizeof(hypervisor), length, returned);
     }
     case SystemHypervisorDetailInformation: {
-        /*
-         * the hypervisor leaves in windows' order: vendor and maximum, interface,
-         * version, features, hardware features, enlightenments, limits. without
-         * microsoft's hypervisor windows reports none.
-         */
-        ULONG leaves[7][4] = {}, out[7][4] = {};
-        if (!KiQueryHypervisorLeaves(leaves, 7))
-            return copy_info(info, out, sizeof(out), length, returned);
-        static const UCHAR order[7] = {0, 1, 2, 3, 6, 4, 5};
-        for (ULONG i = 0; i < 7; i++)
-            memcpy(out[i], leaves[order[i]], sizeof(out[i]));
+      ULONG leaves[7][4] = {}, out[7][4] = {};
+      if (length != sizeof(out)) {
+        ULONG zero = 0;
+        if (returned)
+          KiCopyToUser(returned, &zero, sizeof(zero));
+        return STATUS_INVALID_PARAMETER_2;
+      }
+      if (!KiQueryHypervisorLeaves(leaves, 7))
         return copy_info(info, out, sizeof(out), length, returned);
+      static const UCHAR order[7] = {0, 1, 2, 3, 6, 4, 5};
+      for (ULONG i = 0; i < 7; i++)
+        memcpy(out[i], leaves[order[i]], sizeof(out[i]));
+      return copy_info(info, out, sizeof(out), length, returned);
     }
     default: {
         NTSTATUS small;
@@ -2939,7 +3672,6 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
 {0x91, 0xc0000004, 0x2},
 {0x92, 0xc0000003, 0x0},
 {0x93, 0xc0000004, 0x1},
-{0x94, 0xc0000004, 0x4044c},
 {0x95, 0xc0000004, 0x3},
 {0x96, 0xc0000061, 0x0},
 {0x97, 0xc0000004, 0x4},
@@ -2957,8 +3689,6 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
 {0xa3, 0xc0000004, 0x1},
 {0xa4, 0xc0000004, 0x20},
 {0xa5, 0xc0000004, 0x10},
-{0xa6, 0xc0000004, 0x228},
-{0xa7, 0xc0000022, 0x0},
 {0xa8, 0xc0000003, 0x0},
 {0xa9, 0xc00000f0, 0x0},
 {0xaa, 0xc0000003, 0x0},
@@ -2980,7 +3710,6 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
 {0xba, 0x80430006, 0x0},
 {0xbb, 0xc0000003, 0x0},
 {0xbc, 0xc0000004, 0x0},
-{0xbd, 0xc0000004, 0x7f144},
 {0xbe, 0xc0000004, 0x0},
 {0xbf, 0xc0000003, 0x0},
 {0xc0, 0xc0000004, 0x20},
@@ -3016,7 +3745,7 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
 {0xde, 0xc0000003, 0x0},
 {0xdf, 0xc0000003, 0x0},
 {0xe0, 0xc0000003, 0x0},
-{0xe1, 0xc0000003, 0x0},
+{0xe1, 0xc0000004, 0x8},
 {0xe2, 0xc0000003, 0x0},
 {0xe3, 0xc0000004, 0x1},
 {0xe4, 0xc0000004, 0x0},
@@ -3032,7 +3761,6 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
 {0xee, 0xc0000003, 0x0},
 {0xef, 0xc0000003, 0x0},
 {0xf0, 0xc0000003, 0x0},
-{0xf1, 0xc0000004, 0x8336d},
 {0xf2, 0xc0000003, 0x0},
 {0xf3, 0xc0000004, 0x10},
 {0xf5, 0xc0000003, 0x0},
@@ -3062,7 +3790,7 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
 
 #ifndef __aarch64__
 /*
- * a user caller's query, answered the way windows 11 26300 answers the class at that length: the buffer is probed on
+ * a user caller's query, answered the way windows 11 answers the class at that length: the buffer is probed on
  * the boundary the class asks, then the returned length; a length the class does not take is refused with the status
  * and the returned length windows gives, and a class of one length returns that length. the classes sized by the
  * machine and the ones that read a request out of the buffer are not in the table and answer by themselves.
@@ -3076,9 +3804,12 @@ static NTSTATUS query_as_windows(ULONG klass, PVOID info, ULONG length, PULONG r
      * the boot entropy has one length the ladder of the reference did not ask, so it answers by itself. the code
      * integrity information reads its length out of the buffer, which the ladder left clear, and so does it.
      */
-    BOOLEAN known = klass != SystemFirmwareTableInformation && klass != 117 && klass != 103 &&
-                    klass != 143 && klass != 171 &&
-                    PspClassAnswer(ExpSystemClassRuns, RTL_NUMBER_OF(ExpSystemClassRuns), klass, length, &reference);
+    BOOLEAN known = klass != SystemFirmwareTableInformation && klass != 117 &&
+                    klass != 103 && klass != 143 && klass != 148 &&
+                    klass != 166 && klass != 171 &&
+                    PspClassAnswer(ExpSystemClassRuns,
+                                   RTL_NUMBER_OF(ExpSystemClassRuns), klass,
+                                   length, &reference);
     ULONG alignment = ExpSystemClassAlignment[klass];
     if (!alignment)
         return known ? reference.Status : STATUS_INVALID_INFO_CLASS;
@@ -3149,9 +3880,264 @@ NTSTATUS NTAPI NtQuerySystemInformation(SYSTEM_INFORMATION_CLASS klass, PVOID in
 
 /*
  * the classes that take a request: a relationship for the logical processors, a process for the cpu sets, a group
- * for the ones told processor by processor. any other class is refused, as on windows 11 26300.
+ * for the ones told processor by processor. any other class is refused, as on windows 11.
  */
 NTSTATUS NTAPI ZwQuerySystemInformation(SYSTEM_INFORMATION_CLASS klass, PVOID info, ULONG length, PULONG returned);
+NTSTATUS NTAPI NtCreateWnfStateName(PWNF_STATE_NAME state_name,
+                                    WNF_STATE_NAME_LIFETIME lifetime,
+                                    WNF_DATA_SCOPE scope, BOOLEAN persistent,
+                                    PCWNF_TYPE_ID type_id, ULONG maximum_size,
+                                    PVOID descriptor);
+
+typedef struct EX_POOL_LIMIT_ENTRY {
+  LIST_ENTRY Link;
+  ULONG Tag;
+  ULONG64 Limits[4];
+  ULONG64 NotificationState;
+} EX_POOL_LIMIT_ENTRY;
+
+static KSPIN_LOCK g_pool_limits_lock;
+static LIST_ENTRY g_pool_limits = {&g_pool_limits, &g_pool_limits};
+
+static EX_POOL_LIMIT_ENTRY *find_pool_limit(ULONG tag) {
+  for (LIST_ENTRY *e = g_pool_limits.Flink; e != &g_pool_limits; e = e->Flink) {
+    EX_POOL_LIMIT_ENTRY *entry =
+        CONTAINING_RECORD(e, EX_POOL_LIMIT_ENTRY, Link);
+    if (entry->Tag == tag)
+      return entry;
+  }
+  return nullptr;
+}
+
+static ULONG64 create_pool_limit_wnf(void) {
+  PKTHREAD t = KiCurrentThread();
+  KPROCESSOR_MODE old = t->PreviousMode;
+  t->PreviousMode = KernelMode;
+  WNF_STATE_NAME name = {};
+  NTSTATUS st = NtCreateWnfStateName(&name, WnfTemporaryStateName,
+                                     WnfDataScopeSystem, FALSE, nullptr,
+                                     0x1000, nullptr);
+  t->PreviousMode = old;
+  if (!NT_SUCCESS(st))
+    return 0;
+  ULONG64 raw = 0;
+  memcpy(&raw, &name, sizeof(raw));
+  return raw;
+}
+
+static NTSTATUS ExpQueryPoolLimits(PVOID input, ULONG input_length, PVOID info,
+                                   ULONG length, PULONG returned) {
+  if (!input)
+    return STATUS_INVALID_INFO_CLASS;
+  if (KeGetPreviousMode() != KernelMode &&
+      !SepSinglePrivilegeCheck(5, KeGetPreviousMode())) {
+    return STATUS_PRIVILEGE_NOT_HELD;
+  }
+  if (input_length < 0x38)
+    return STATUS_INFO_LENGTH_MISMATCH;
+  if (input_length > length || !info)
+    return STATUS_INVALID_PARAMETER;
+  ULONG *buf = ExAllocatePool2(POOL_FLAG_PAGED, input_length,
+                               KI_TAG('P', 'o', 'o', 'l'));
+  if (!buf)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  NTSTATUS status = KiCopyFromUser(buf, input, input_length);
+  if (NT_SUCCESS(status)) {
+    ULONG version = buf[0];
+    ULONG count = buf[1];
+    if (version != 1 || count == 0) {
+      status = STATUS_INVALID_PARAMETER;
+    }
+    else if ((ULONG64)(count - 1) > (0xFFFFFFFFFFFFFFC8ULL / 0x30ULL)) {
+      status = STATUS_INTEGER_OVERFLOW;
+    }
+    else if (0x38ULL + (ULONG64)(count - 1) * 0x30ULL > input_length) {
+      status = STATUS_INFO_LENGTH_MISMATCH;
+    }
+    else {
+      KIRQL irql;
+      KeAcquireSpinLock(&g_pool_limits_lock, &irql);
+      for (ULONG i = 0; i < count; i++) {
+        EX_POOL_LIMIT_ENTRY *e = find_pool_limit(buf[12 * i + 2]);
+        if (e) {
+          memcpy(&buf[12 * i + 4], e->Limits, sizeof(e->Limits));
+          memcpy(&buf[12 * i + 12], &e->NotificationState,
+                 sizeof(e->NotificationState));
+        }
+        else {
+          memset(&buf[12 * i + 4], 0, 40);
+        }
+      }
+      KeReleaseSpinLock(&g_pool_limits_lock, irql);
+      status = KiCopyToUser(info, buf, input_length);
+      if (NT_SUCCESS(status) && returned)
+        status = KiCopyToUser(returned, &input_length, sizeof(input_length));
+    }
+  }
+  ExFreePool(buf);
+  return status;
+}
+
+NTSTATUS ExpSetPoolLimits(PVOID info, ULONG length) {
+  if (KeGetPreviousMode() != KernelMode &&
+      !SepSinglePrivilegeCheck(5, KeGetPreviousMode())) {
+    return STATUS_PRIVILEGE_NOT_HELD;
+  }
+  if (length < 0x38)
+    return STATUS_INFO_LENGTH_MISMATCH;
+  if (!info)
+    return STATUS_ACCESS_VIOLATION;
+  ULONG *buf = ExAllocatePool2(POOL_FLAG_PAGED, length,
+                               KI_TAG('P', 'o', 'o', 'l'));
+  if (!buf)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  NTSTATUS status = KiCopyFromUser(buf, info, length);
+  if (!NT_SUCCESS(status)) {
+    ExFreePool(buf);
+    return status;
+  }
+  ULONG version = buf[0];
+  ULONG count = buf[1];
+  if (version != 1 || count == 0) {
+    status = STATUS_INVALID_PARAMETER;
+  }
+  else if ((ULONG64)(count - 1) > (0xFFFFFFFFFFFFFFC8ULL / 0x30ULL)) {
+    status = STATUS_INTEGER_OVERFLOW;
+  }
+  else if (0x38ULL + (ULONG64)(count - 1) * 0x30ULL > length) {
+    status = STATUS_INFO_LENGTH_MISMATCH;
+  }
+  else {
+    for (ULONG i = 0; i < count; i++) {
+      ULONG tag = buf[12 * i + 2];
+      if (tag == 0 || tag == 0x6C6F6F50u || (buf[12 * i + 4] & 0xFu) != 0 ||
+          (buf[12 * i + 6] & 0xFu) != 0 || (buf[12 * i + 8] & 0xFu) != 0 ||
+          (buf[12 * i + 10] & 0xFu) != 0) {
+        status = STATUS_INVALID_PARAMETER;
+        break;
+      }
+    }
+  }
+  if (!NT_SUCCESS(status)) {
+    ExFreePool(buf);
+    return status;
+  }
+  EX_POOL_LIMIT_ENTRY **nodes = ExAllocatePool2(
+      POOL_FLAG_NON_PAGED, count * sizeof(*nodes), KI_TAG('P', 'o', 'o', 'l'));
+  if (!nodes) {
+    ExFreePool(buf);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  for (ULONG i = 0; i < count; i++) {
+    nodes[i] = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*nodes[i]),
+                               KI_TAG('P', 'o', 'o', 'l'));
+    if (!nodes[i]) {
+      for (ULONG j = 0; j < i; j++)
+        ExFreePool(nodes[j]);
+      ExFreePool(nodes);
+      ExFreePool(buf);
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    nodes[i]->Tag = buf[12 * i + 2];
+    memcpy(nodes[i]->Limits, &buf[12 * i + 4], sizeof(nodes[i]->Limits));
+    nodes[i]->NotificationState = create_pool_limit_wnf();
+  }
+  KIRQL irql;
+  KeAcquireSpinLock(&g_pool_limits_lock, &irql);
+  for (ULONG i = 0; i < count; i++) {
+    EX_POOL_LIMIT_ENTRY *existing = find_pool_limit(nodes[i]->Tag);
+    if (existing) {
+      memcpy(existing->Limits, nodes[i]->Limits, sizeof(existing->Limits));
+    }
+    else {
+      InsertTailList(&g_pool_limits, &nodes[i]->Link);
+      nodes[i] = nullptr;
+    }
+  }
+  KeReleaseSpinLock(&g_pool_limits_lock, irql);
+  for (ULONG i = 0; i < count; i++) {
+    if (nodes[i])
+      ExFreePool(nodes[i]);
+  }
+  ExFreePool(nodes);
+  ExFreePool(buf);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS ExpQueryElamCertInfo(HANDLE file_handle)
+{
+  extern NTSTATUS NTAPI LdrResSearchResource(PVOID image,
+                                             const ULONG_PTR *path,
+                                             ULONG count, ULONG flags,
+                                             PVOID *resource, PSIZE_T size,
+                                             PVOID reserved, PVOID reserved2);
+  PVOID obj = nullptr;
+  NTSTATUS status = ObReferenceObjectByHandle(
+      file_handle, FILE_READ_DATA, IoFileObjectTypeObject,
+      KeGetPreviousMode(), &obj, nullptr);
+  if (!NT_SUCCESS(status))
+    return status;
+  PFILE_OBJECT file = (PFILE_OBJECT)obj;
+  if (file->WriteAccess || file->DeleteAccess) {
+    ObDereferenceObject(file);
+    return STATUS_SHARING_VIOLATION;
+  }
+  HANDLE kh = nullptr;
+  status = ObOpenObjectByPointer(file, OBJ_KERNEL_HANDLE, nullptr,
+                                 FILE_READ_DATA | SYNCHRONIZE,
+                                 IoFileObjectTypeObject, KernelMode, &kh);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(file);
+    return status;
+  }
+  PKTHREAD thread = KiCurrentThread();
+  KPROCESSOR_MODE old_mode = thread->PreviousMode;
+  thread->PreviousMode = KernelMode;
+  IO_STATUS_BLOCK iosb = {};
+  FILE_STANDARD_INFORMATION fsi = {};
+  UCHAR *buf = nullptr;
+  status = ZwQueryInformationFile(kh, &iosb, &fsi, sizeof(fsi),
+                                  FileStandardInformation);
+  if (NT_SUCCESS(status)) {
+    if (fsi.EndOfFile.QuadPart <= 0 ||
+        fsi.EndOfFile.QuadPart > (64LL << 20)) {
+      status = STATUS_INVALID_IMAGE_FORMAT;
+    }
+    else {
+      ULONG fsz = (ULONG)fsi.EndOfFile.QuadPart;
+      buf = ExAllocatePool2(POOL_FLAG_PAGED, fsz, KI_TAG('E', 'L', 'A', 'M'));
+      if (!buf) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+      }
+      else {
+        LARGE_INTEGER off = {};
+        status = ZwReadFile(kh, nullptr, nullptr, nullptr, &iosb, buf, fsz,
+                            &off, nullptr);
+        if (NT_SUCCESS(status)) {
+          status = SeCiValidateFileObject(file, 0, 0, nullptr, nullptr,
+                                          nullptr, nullptr, nullptr, nullptr);
+          if (NT_SUCCESS(status)) {
+            ULONG_PTR path[3] = {
+                (ULONG_PTR)L"MSELAMCERTINFOID",
+                (ULONG_PTR)L"MICROSOFTELAMCERTIFICATEINFO",
+                0,
+            };
+            PVOID res = nullptr;
+            SIZE_T res_size = 0;
+            status = LdrResSearchResource((PVOID)((ULONG_PTR)buf | 1), path, 3,
+                                          0, &res, &res_size, nullptr, nullptr);
+          }
+        }
+      }
+    }
+  }
+  if (buf)
+    ExFreePool(buf);
+  thread->PreviousMode = old_mode;
+  ZwClose(kh);
+  ObDereferenceObject(file);
+  return status;
+}
 
 NTSTATUS NTAPI NtQuerySystemInformationEx(SYSTEM_INFORMATION_CLASS klass, PVOID input, ULONG input_length, PVOID info,
                                           ULONG length, PULONG returned)
@@ -3163,6 +4149,17 @@ NTSTATUS NTAPI NtQuerySystemInformationEx(SYSTEM_INFORMATION_CLASS klass, PVOID 
             return STATUS_INVALID_PARAMETER;
         NTSTATUS status = KiCopyFromUser(&relationship, input, sizeof(relationship));
         return NT_SUCCESS(status) ? query_logical_processors_ex(relationship, info, length, returned) : status;
+    }
+    case SystemIsolatedUserModeInformation: {
+      if (input_length == 0)
+        return query_isolated_user_mode(FALSE, 0, info, length, returned);
+      if (!input || input_length != sizeof(ULONG64))
+        return STATUS_INVALID_PARAMETER;
+      ULONG64 trustlet = 0;
+      NTSTATUS status = KiCopyFromUser(&trustlet, input, sizeof(trustlet));
+      if (!NT_SUCCESS(status))
+        return status;
+      return query_isolated_user_mode(TRUE, trustlet, info, length, returned);
     }
     case 175:
         if (!input || input_length != sizeof(HANDLE))
@@ -3211,7 +4208,7 @@ NTSTATUS NTAPI NtQuerySystemInformationEx(SYSTEM_INFORMATION_CLASS klass, PVOID 
     case 23:
     case 42:
     case 61:
-    case 73: /* SystemLogicalProcessorInformation of a group, what GetLogicalProcessorInformation of 26100 asks. */
+    case 73: /* SystemLogicalProcessorInformation of a group, what GetLogicalProcessorInformation asks. */
     case 83:
     case 100:
     case 108:
@@ -3243,6 +4240,96 @@ NTSTATUS NTAPI NtQuerySystemInformationEx(SYSTEM_INFORMATION_CLASS klass, PVOID 
         }
         return status;
     }
+    case 160: {
+      USHORT group;
+      if (!input || input_length != sizeof(group))
+        return STATUS_INVALID_PARAMETER;
+      NTSTATUS st = KiCopyFromUser(&group, input, sizeof(group));
+      if (!NT_SUCCESS(st))
+        return st;
+      if (group)
+        return STATUS_INVALID_PARAMETER;
+      ULONG count = HalBootInfo->cpu_count;
+      ULONG need = count * 64u;
+      if (returned)
+        KiCopyToUser(returned, &need, sizeof(need));
+      if (length < 64u)
+        return STATUS_INFO_LENGTH_MISMATCH;
+      ULONG fit = length < need ? length / 64u : count;
+      ULONG64 now = HalReadCounter();
+      for (ULONG i = 0; i < fit; i++) {
+        ULONG64 stats[8] = {};
+        PKPRCB prcb = KiProcessorBlock[i];
+        if (prcb && prcb->IdleThread) {
+          ULONG64 idle_c = prcb->IdleThread->CycleTime;
+          if (prcb->CurrentThread == prcb->IdleThread && prcb->StartCycles &&
+              now > prcb->StartCycles)
+            idle_c += now - prcb->StartCycles;
+          stats[0] = idle_c;
+        }
+        stats[1] = time_cycles(KiQueryInterruptTime());
+        st = KiCopyToUser((PUCHAR)info + i * 64u, stats, sizeof(stats));
+        if (!NT_SUCCESS(st))
+          return st;
+      }
+      return length < need ? STATUS_INFO_LENGTH_MISMATCH : STATUS_SUCCESS;
+    }
+    case 0xDE: {
+      if (!input || input_length != sizeof(ULONG) || length < 0x244u) {
+        ULONG zero = 0;
+        if (returned)
+          KiCopyToUser(returned, &zero, sizeof(zero));
+        return STATUS_INFO_LENGTH_MISMATCH;
+      }
+      ULONG layer = 0;
+      NTSTATUS st = KiCopyFromUser(&layer, input, sizeof(layer));
+      if (!NT_SUCCESS(st))
+        return st;
+      if (layer >= 1u) {
+        ULONG zero = 0;
+        if (returned)
+          KiCopyToUser(returned, &zero, sizeof(zero));
+        return STATUS_NO_MORE_ENTRIES;
+      }
+      UCHAR buf[0x244] = {};
+      USHORT layer_num = 0;
+      USHORT layer_cnt = 1;
+      ULONG major = MIME_NT_MAJOR_VERSION;
+      ULONG minor = MIME_NT_MINOR_VERSION;
+      ULONG build = MIME_NT_BUILD_NUMBER;
+      ULONG qfe = 1;
+      memcpy(buf + 0x000, &layer_num, sizeof(layer_num));
+      memcpy(buf + 0x002, &layer_cnt, sizeof(layer_cnt));
+      memcpy(buf + 0x004, &major, sizeof(major));
+      memcpy(buf + 0x008, &minor, sizeof(minor));
+      memcpy(buf + 0x00C, &build, sizeof(build));
+      memcpy(buf + 0x010, &qfe, sizeof(qfe));
+#ifdef __aarch64__
+      const CHAR *arch = "arm64fre";
+#else
+      const CHAR *arch = "amd64fre";
+#endif
+      memcpy(buf + 0x014, "OS", 3);
+      memcpy(buf + 0x094, "ge_release", 11);
+      _snprintf((CHAR *)(buf + 0x114), 127, "%u.ge_release.240331-1435",
+                MIME_NT_BUILD_NUMBER);
+      _snprintf((CHAR *)(buf + 0x194), 127,
+                "%u.1.%s.ge_release.240331-1435", MIME_NT_BUILD_NUMBER, arch);
+      memcpy(buf + 0x214, "240331-1435", 12);
+      memcpy(buf + 0x22E, arch, strlen(arch) + 1);
+      st = KiCopyToUser(info, buf, sizeof(buf));
+      if (!NT_SUCCESS(st))
+        return st;
+      ULONG out_len = sizeof(buf);
+      if (returned) {
+        st = KiCopyToUser(returned, &out_len, sizeof(out_len));
+        if (!NT_SUCCESS(st))
+          return st;
+      }
+      return STATUS_SUCCESS;
+    }
+    case 0xDF:
+      return ExpQueryPoolLimits(input, input_length, info, length, returned);
     default:
         return STATUS_INVALID_INFO_CLASS;
     }
@@ -3422,6 +4509,56 @@ void ExpRaiseInformationalHardError(NTSTATUS status, PCUNICODE_STRING string)
     hard_error(PsInitialSystemProcess, status | HARDERROR_OVERRIDE_ERRORMODE, 1, 1, values, strings, OPTION_OK_NO_WAIT);
 }
 
+static void log_hard_error(PEPROCESS process, NTSTATUS status, ULONG count,
+                           ULONG string_mask, const ULONG_PTR *values,
+                           const UNICODE_STRING *strings, ULONG option)
+{
+  char text[512];
+  ULONG used =
+    (ULONG)_snprintf(text, sizeof(text), "hard error %08x", (ULONG)status);
+  for (ULONG i = 0; i < count && used < sizeof(text) - 8; i++) {
+    if (string_mask >> i & 1) {
+      ULONG n = 0;
+      text[used++] = ' ';
+      text[used++] = '"';
+      RtlUnicodeToUTF8N(text + used, sizeof(text) - used - 2, &n,
+                        strings[i].Buffer, strings[i].Length);
+      used += n;
+      text[used++] = '"';
+    }
+    else {
+      used += (ULONG)_snprintf(text + used, sizeof(text) - used, " %llx",
+                               (ULONG64)values[i]);
+    }
+  }
+  if (used > sizeof(text) - 1)
+    used = sizeof(text) - 1;
+  text[used] = 0;
+  KiLogPrintf("%s from %s, option %u", text, process->ImageFileName, option);
+}
+
+NTSTATUS NTAPI ExRaiseHardError(NTSTATUS status, ULONG count, ULONG string_mask, PULONG_PTR parameters, ULONG option,
+                                PULONG response)
+{
+    if (count > MAXIMUM_HARDERROR_PARAMETERS || !parameters != !count)
+        return STATUS_INVALID_PARAMETER_2;
+    if (option > OPTION_CANCEL_TRY_CONTINUE)
+        return STATUS_INVALID_PARAMETER_4;
+    if (!response)
+        return STATUS_INVALID_PARAMETER;
+    ULONG_PTR values[MAXIMUM_HARDERROR_PARAMETERS] = {};
+    UNICODE_STRING strings[MAXIMUM_HARDERROR_PARAMETERS] = {};
+    for (ULONG i = 0; i < count; i++) {
+        values[i] = parameters[i];
+        if ((string_mask >> i & 1) && values[i])
+            strings[i] = *(PCUNICODE_STRING)values[i];
+    }
+    PEPROCESS process = PsCurrentProcess();
+    log_hard_error(process, status, count, string_mask, values, strings, option);
+    *response = hard_error(process, status, count, string_mask, values, strings, option);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS NTAPI NtRaiseHardError(NTSTATUS status, ULONG count, ULONG string_mask, PULONG_PTR parameters, ULONG option,
                                 PULONG response)
 {
@@ -3451,24 +4588,7 @@ NTSTATUS NTAPI NtRaiseHardError(NTSTATUS status, ULONG count, ULONG string_mask,
         result = STATUS_PRIVILEGE_NOT_HELD;
     if (NT_SUCCESS(result)) {
         PEPROCESS process = PsCurrentProcess();
-        char text[512];
-        ULONG used = (ULONG)_snprintf(text, sizeof(text), "hard error %08x", (ULONG)status);
-        for (ULONG i = 0; i < count && used < sizeof(text) - 8; i++) {
-            if (string_mask >> i & 1) {
-                ULONG n = 0;
-                text[used++] = ' ';
-                text[used++] = '"';
-                RtlUnicodeToUTF8N(text + used, sizeof(text) - used - 2, &n, strings[i].Buffer, strings[i].Length);
-                used += n;
-                text[used++] = '"';
-            } else {
-                used += (ULONG)_snprintf(text + used, sizeof(text) - used, " %llx", (ULONG64)values[i]);
-            }
-        }
-        if (used > sizeof(text) - 1)
-            used = sizeof(text) - 1;
-        text[used] = 0;
-        KiLogPrintf("%s from %s, option %u", text, process->ImageFileName, option);
+        log_hard_error(process, status, count, string_mask, values, strings, option);
         ULONG answer = hard_error(process, status, count, string_mask, values, strings, option);
         result = KiCopyToUser(response, &answer, sizeof(answer));
     }
@@ -3479,15 +4599,18 @@ NTSTATUS NTAPI NtRaiseHardError(NTSTATUS status, ULONG count, ULONG string_mask,
 
 /*
  * the product policy values a program reads. windows keeps them in a signed blob, here they are the ones of windows 11
- * pro 26300: the edition GetProductInfo answers and the languages the edition may show, which the mui cache is made of.
+ * pro: the edition GetProductInfo answers and the languages the edition may show, which the mui cache is made of.
  */
 /* the registry types of the values. */
 #define LICENCE_SZ 1
+#define LICENCE_BINARY 3
 #define LICENCE_DWORD 4
 static const ULONG g_licence_product = 0x30; /* PRODUCT_PROFESSIONAL */
 static const ULONG g_licence_languages = 1000;
 static const ULONG g_licence_no_override = 0;
 static const ULONG g_licence_enabled = 1;
+static const ULONG g_licence_family_desktop = 3;
+static const ULONG g_licence_legacy[] = {6, 3, 0, 0, 0x30};
 static const WCHAR g_licence_empty[] = L"EMPTY";
 static const WCHAR g_licence_sku[] =
         L"en-US;en-AU;en-CA;en-GB;en-HK;en-IE;en-NZ;en-SG;ar-SA;pt-BR;zh-TW;zh-CN;zh-HK;zh-SG;cs-CZ;da-DK;"
@@ -3502,15 +4625,20 @@ static const struct {
     ULONG Size;
 } g_licence_values[] = {
     {L"Kernel-ProductInfo", LICENCE_DWORD, &g_licence_product, sizeof(g_licence_product)},
+    {L"Kernel-ProductInfoLegacyMapping", LICENCE_BINARY, g_licence_legacy, sizeof(g_licence_legacy)},
+    {L"TerminalServices-RemoteConnectionManager-AllowAppServerMode", LICENCE_DWORD, &g_licence_no_override, sizeof(g_licence_no_override)},
     {L"Kernel-BrandingInfo", LICENCE_DWORD, &g_licence_product, sizeof(g_licence_product)},
     {L"Security-SPP-AllowBrandingOverride", LICENCE_DWORD, &g_licence_no_override, sizeof(g_licence_no_override)},
+    {L"Security-SPP-GenuineLocalStatus", LICENCE_DWORD, &g_licence_enabled, sizeof(g_licence_enabled)},
     {L"Kernel-MUI-Number-Allowed", LICENCE_DWORD, &g_licence_languages, sizeof(g_licence_languages)},
+    {L"Kernel-OneCore-DeviceFamilyID", LICENCE_DWORD, &g_licence_family_desktop, sizeof(g_licence_family_desktop)},
     {L"Kernel-MUI-Language-Allowed", LICENCE_SZ, g_licence_empty, sizeof(g_licence_empty)},
     {L"Kernel-MUI-Language-Disallowed", LICENCE_SZ, g_licence_empty, sizeof(g_licence_empty)},
     {L"Kernel-MUI-Language-SKU", LICENCE_SZ, g_licence_sku, sizeof(g_licence_sku)},
     {L"MSAudDecMFT-AACDecoderV3InSKU", LICENCE_DWORD, &g_licence_enabled, sizeof(g_licence_enabled)},
     {L"MSAudDecMFT-AACDecoderV3AddInEnable", LICENCE_DWORD, &g_licence_enabled, sizeof(g_licence_enabled)},
     {L"MSAudDecMFT-AACDecoderV3AddIn", LICENCE_DWORD, &g_licence_enabled, sizeof(g_licence_enabled)},
+    {L"CodeIntegrity-AllowConfigurablePolicy-CustomKernelSigners", LICENCE_DWORD, &g_licence_no_override, sizeof(g_licence_no_override)},
 };
 
 BOOLEAN ExQueryLicenseValue(PCUNICODE_STRING name, PULONG type, const void **data, PULONG size)
@@ -3555,7 +4683,7 @@ NTSTATUS NTAPI NtQueryLicenseValue(PUNICODE_STRING name, PULONG type, PVOID data
 
 /*
  * the secure settings of the security policies, which a device with virtualization based security keeps. measured on
- * windows 11 26300: no setting is there whatever its names, the size is read and must not be 0, and the value and the
+ * windows 11: no setting is there whatever its names, the size is read and must not be 0, and the value and the
  * type are left as they were.
  */
 NTSTATUS NTAPI NtQuerySecurityPolicy(PCUNICODE_STRING policy, PCUNICODE_STRING key, PCUNICODE_STRING value, PULONG type,
@@ -3564,12 +4692,109 @@ NTSTATUS NTAPI NtQuerySecurityPolicy(PCUNICODE_STRING policy, PCUNICODE_STRING k
     ULONG room;
     if (!size || !NT_SUCCESS(KiCopyFromUser(&room, size, sizeof(room))))
         return STATUS_ACCESS_VIOLATION;
-    return room ? STATUS_NOT_FOUND : STATUS_INVALID_PARAMETER;
+    NTSTATUS status = room ? STATUS_NOT_FOUND : STATUS_INVALID_PARAMETER;
+    return status;
+}
+
+static NTSTATUS ahc_cache_query_hwid(PVOID data)
+{
+  if (KeGetPreviousMode() != UserMode)
+    return STATUS_NOT_IMPLEMENTED;
+
+  UCHAR buf[0x188];
+  if (!NT_SUCCESS(KiCopyFromUser(buf, data, sizeof(buf))))
+    return STATUS_ACCESS_VIOLATION;
+
+  UNICODE_STRING src;
+  memcpy(&src, buf + 0x148, sizeof(src));
+  if (!src.MaximumLength || !src.Length || !src.Buffer ||
+      ((src.MaximumLength | src.Length) & 1u) != 0 ||
+      src.Length > src.MaximumLength || src.Length > 0xFFFCu) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if ((ULONG_PTR)src.Buffer & 1u)
+    return STATUS_DATATYPE_MISALIGNMENT;
+
+  PWCHAR text = ExAllocatePool2(POOL_FLAG_PAGED, src.Length + sizeof(WCHAR),
+                                KI_TAG('a', 'p', 'c', 'o'));
+  if (!text)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  NTSTATUS status = KiCopyFromUser(text, src.Buffer, src.Length);
+  if (!NT_SUCCESS(status)) {
+    ExFreePool(text);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  text[src.Length / sizeof(WCHAR)] = 0;
+
+  BOOLEAN match = FALSE;
+  status = KiCopyToUser((PUCHAR)data + 0x140, &match, sizeof(match));
+  ExFreePool(text);
+  return NT_SUCCESS(status) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
 }
 
 NTSTATUS NTAPI NtApphelpCacheControl(ULONG type, PVOID data)
 {
-    return STATUS_NOT_SUPPORTED;
+  if (type >= 12)
+    return STATUS_INVALID_PARAMETER;
+  if (type == 9)
+    return ahc_cache_query_hwid(data);
+
+  NTSTATUS fallback;
+  switch (type) {
+  case 0:
+  case 6:
+    fallback = STATUS_NOT_FOUND;
+    break;
+  case 1:
+  case 2:
+  case 3:
+  case 7:
+  case 10:
+    fallback = STATUS_SUCCESS;
+    break;
+  default:
+    fallback = STATUS_UNSUCCESSFUL;
+    break;
+  }
+
+  static PDEVICE_OBJECT g_ahc_device;
+  PDEVICE_OBJECT dev = __atomic_load_n(&g_ahc_device, __ATOMIC_ACQUIRE);
+  if (!dev) {
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Device\\ahcache");
+    PFILE_OBJECT file = nullptr;
+    PDEVICE_OBJECT found = nullptr;
+    if (NT_SUCCESS(IoGetDeviceObjectPointer(
+            &name, GENERIC_READ | GENERIC_WRITE, &file, &found))) {
+      PDEVICE_OBJECT expected = nullptr;
+      if (!__atomic_compare_exchange_n(&g_ahc_device, &expected, found, FALSE,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        ObDereferenceObject(file);
+        dev = expected;
+      }
+      else {
+        dev = found;
+      }
+    }
+  }
+  if (!dev)
+    return fallback;
+
+  KEVENT done;
+  IO_STATUS_BLOCK iosb = {};
+  KeInitializeEvent(&done, SynchronizationEvent, FALSE);
+  ULONG ioctl = (4u * type) | 0x220003u;
+  PIRP irp = IoBuildDeviceIoControlRequest(ioctl, dev, data, 0x188u, nullptr, 0,
+                                           FALSE, &done, &iosb);
+  if (!irp)
+    return STATUS_UNSUCCESSFUL;
+  irp->RequestorMode = KeGetPreviousMode();
+  NTSTATUS status = IofCallDriver(dev, irp);
+  if (status == STATUS_PENDING) {
+    KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
+    status = iosb.Status;
+  }
+  return status;
 }
 
 /*

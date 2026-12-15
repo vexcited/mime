@@ -2,7 +2,7 @@
 
 typedef void(NTAPI *PCALLBACK_FUNCTION)(PVOID context, PVOID argument1, PVOID argument2);
 
-/* the callback object and its registrations as windows 26300 lays them out, which drivers find through the name. */
+/* the callback object and its registrations as windows lays them out, which drivers find through the name. */
 typedef struct _CALLBACK_OBJECT {
     ULONG Signature;
     KSPIN_LOCK Lock;
@@ -187,6 +187,11 @@ void ExpCreateCallbacks(void)
         {nullptr, L"\\Callback\\Phase1InitComplete"},
         {&ExCbSeImageVerificationDriverInfo, L"\\Callback\\SeImageVerificationDriverInfo"},
         {&ExCbSeImageVerificationBlockInfo, L"\\Callback\\SeImageVerificationBlockInfo"},
+        {nullptr, L"\\Callback\\IoSessionNotifications"},
+        {nullptr, L"\\Callback\\IoExternalDmaUnblock"},
+        {nullptr, L"\\Callback\\LicensingData"},
+        {nullptr, L"\\Callback\\NdisBindUnbind"},
+        {nullptr, L"\\Callback\\AfdTdxCallback"},
     };
     for (ULONG i = 0; i < RTL_NUMBER_OF(boot); i++) {
         UNICODE_STRING name;

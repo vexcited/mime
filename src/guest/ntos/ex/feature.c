@@ -67,10 +67,136 @@ static BOOLEAN netfx_present(void)
 }
 
 #define POWERSHELL_PROGRAM L"\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+#define POWERSHELL_WOW64 \
+  L"\\Windows\\SysWOW64\\WindowsPowerShell\\v1.0\\powershell.exe"
+
+static ULONG pe_u32(const UCHAR *p)
+{
+  ULONG v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static USHORT pe_u16(const UCHAR *p)
+{
+  USHORT v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static BOOLEAN pe_read_exact(PFILE_OBJECT file, ULONG64 off, PVOID buf,
+                             ULONG len)
+{
+  ULONG done = 0;
+  while (done < len) {
+    ULONG got = 0;
+    if (!NT_SUCCESS(IoReadFileObject(file, (PUCHAR)buf + done, len - done,
+                                     off + done, &got)) ||
+        !got)
+      return FALSE;
+    done += got;
+  }
+  return TRUE;
+}
+
+static BOOLEAN pe_version_at_least(PCWSTR path, USHORT min_maj, USHORT min_min,
+                                   USHORT min_build)
+{
+  UNICODE_STRING name;
+  RtlInitUnicodeString(&name, path);
+  PFILE_OBJECT file = nullptr;
+  if (!NT_SUCCESS(IopOpenFileObject(&name, FILE_READ_DATA | SYNCHRONIZE,
+                                    FILE_NON_DIRECTORY_FILE, &file)))
+    return FALSE;
+  BOOLEAN ok = FALSE;
+  ULONG64 fsize = 0;
+  PUCHAR hdr = nullptr;
+  PUCHAR rsrc = nullptr;
+  if (!NT_SUCCESS(IoQueryFileSize(file, &fsize)) || fsize < 0x100)
+    goto out;
+  ULONG hlen = fsize < 0x1000 ? (ULONG)fsize : 0x1000u;
+  hdr = ExAllocatePool2(POOL_FLAG_PAGED, hlen, KI_TAG('F', 't', 'P', 'e'));
+  if (!hdr || !pe_read_exact(file, 0, hdr, hlen))
+    goto out;
+  if (pe_u16(hdr) != 0x5A4Du)
+    goto out;
+  ULONG lf = pe_u32(hdr + 0x3C);
+  if (lf > hlen - 24u || pe_u32(hdr + lf) != 0x00004550u)
+    goto out;
+  USHORT nsec = pe_u16(hdr + lf + 6);
+  USHORT opt_size = pe_u16(hdr + lf + 20);
+  ULONG opt_off = lf + 24u;
+  if (opt_off + opt_size > hlen || opt_size < 112u)
+    goto out;
+  USHORT magic = pe_u16(hdr + opt_off);
+  ULONG dd_off = magic == 0x020Bu ? opt_off + 112u
+                                  : (magic == 0x010Bu ? opt_off + 96u : 0u);
+  if (!dd_off || dd_off + 24u > opt_off + opt_size)
+    goto out;
+  ULONG rsrc_rva = pe_u32(hdr + dd_off + 16u);
+  ULONG rsrc_size = pe_u32(hdr + dd_off + 20u);
+  if (!rsrc_rva || !rsrc_size)
+    goto out;
+  ULONG sec_off = opt_off + opt_size;
+  ULONG raw_off = 0, raw_len = 0;
+  for (USHORT i = 0; i < nsec; i++) {
+    ULONG s = sec_off + (ULONG)i * 40u;
+    if (s + 40u > hlen)
+      break;
+    ULONG va = pe_u32(hdr + s + 12u);
+    ULONG vs = pe_u32(hdr + s + 8u);
+    ULONG rs = pe_u32(hdr + s + 16u);
+    ULONG rp = pe_u32(hdr + s + 20u);
+    ULONG span = vs > rs ? vs : rs;
+    if (rsrc_rva >= va && rsrc_rva - va < span) {
+      ULONG delta = rsrc_rva - va;
+      if (delta < rs) {
+        raw_off = rp + delta;
+        raw_len = rs - delta;
+        if (raw_len > rsrc_size)
+          raw_len = rsrc_size;
+      }
+      break;
+    }
+  }
+  if (!raw_len || (ULONG64)raw_off + raw_len > fsize)
+    goto out;
+  if (raw_len > 0x80000u)
+    raw_len = 0x80000u;
+  rsrc = ExAllocatePool2(POOL_FLAG_PAGED, raw_len, KI_TAG('F', 't', 'R', 's'));
+  if (!rsrc || !pe_read_exact(file, raw_off, rsrc, raw_len))
+    goto out;
+  for (ULONG pos = 0; pos + 52u <= raw_len; pos += 4u) {
+    if (pe_u32(rsrc + pos) != 0xFEEF04BDu ||
+        pe_u32(rsrc + pos + 4u) != 0x00010000u)
+      continue;
+    ULONG ms = pe_u32(rsrc + pos + 8u);
+    ULONG ls = pe_u32(rsrc + pos + 12u);
+    USHORT maj = (USHORT)(ms >> 16);
+    USHORT min = (USHORT)(ms & 0xFFFFu);
+    USHORT bld = (USHORT)(ls >> 16);
+    ok = maj > min_maj ||
+         (maj == min_maj &&
+          (min > min_min || (min == min_min && bld >= min_build)));
+    break;
+  }
+out:
+  if (rsrc)
+    ExFreePool(rsrc);
+  if (hdr)
+    ExFreePool(hdr);
+  ObDereferenceObject(file);
+  return ok;
+}
 
 static BOOLEAN powershell_present(void)
 {
-    return file_exists(L"\\??\\C:" POWERSHELL_PROGRAM);
+  if (!pe_version_at_least(L"\\??\\C:" POWERSHELL_PROGRAM, 10, 0, 26100))
+    return FALSE;
+  if (file_exists(L"\\??\\C:" POWERSHELL_WOW64) &&
+      !pe_version_at_least(L"\\??\\C:" POWERSHELL_WOW64, 10, 0, 26100))
+    return FALSE;
+  return TRUE;
 }
 
 #define SYSTEM_FOLDER L"\\Windows\\System32\\"
@@ -108,19 +234,19 @@ static const FEATURE g_features[] = {
     [FEATURE_VCRUNTIME] = {L"VCRuntime.x64", vcruntime_present},
 };
 
-/* the folders programs look into for what a feature holds. the shell comes before the folders it shares. */
 static const FOLDER g_folders[] = {
-    {L"\\Windows\\System32\\WindowsPowerShell\\", FEATURE_POWERSHELL},
-    {L"\\Windows\\SysWOW64\\WindowsPowerShell\\", FEATURE_POWERSHELL},
-    {L"\\Program Files (x86)\\Microsoft\\EdgeWebView\\", FEATURE_WEBVIEW2},
-    {L"\\Windows\\Microsoft.NET\\", FEATURE_NETFX},
-    {L"\\Windows\\assembly\\", FEATURE_NETFX},
+  {L"\\Program Files (x86)\\Microsoft\\EdgeWebView\\", FEATURE_WEBVIEW2},
+  {L"\\Windows\\Microsoft.NET\\", FEATURE_NETFX},
+  {L"\\Windows\\assembly\\", FEATURE_NETFX},
 };
 
-/* the programs a feature is started by: a search for one looks at its attributes and opens nothing. */
 static const FOLDER g_programs[] = {
-    {POWERSHELL_PROGRAM, FEATURE_POWERSHELL},
-    {L"\\Windows\\SysWOW64\\WindowsPowerShell\\v1.0\\powershell.exe", FEATURE_POWERSHELL},
+  {POWERSHELL_PROGRAM, FEATURE_POWERSHELL},
+  {POWERSHELL_WOW64, FEATURE_POWERSHELL},
+  {L"\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell_ise.exe",
+   FEATURE_POWERSHELL},
+  {L"\\Windows\\SysWOW64\\WindowsPowerShell\\v1.0\\powershell_ise.exe",
+   FEATURE_POWERSHELL},
 };
 
 /*
@@ -257,15 +383,15 @@ BOOLEAN ExFeatureFileFault(PCUNICODE_STRING name, BOOLEAN look)
             if (chars - wcslen(SYSTEM_FOLDER) == wcslen(g_vcruntime[i]) && ends_with(text, chars, g_vcruntime[i]))
                 return ask(FEATURE_VCRUNTIME);
 #endif
-    if (look) {
-        for (ULONG i = 0; i < RTL_NUMBER_OF(g_programs); i++)
-            if (chars == wcslen(g_programs[i].Path) && starts_with(text, chars, g_programs[i].Path))
-                return ask(g_programs[i].Feature);
-        return FALSE;
-    }
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_programs); i++)
+      if (chars == wcslen(g_programs[i].Path) &&
+          starts_with(text, chars, g_programs[i].Path))
+        return ask(g_programs[i].Feature);
+    if (look)
+      return FALSE;
     for (ULONG i = 0; i < RTL_NUMBER_OF(g_folders); i++)
-        if (starts_with(text, chars, g_folders[i].Path))
-            return ask(g_folders[i].Feature);
+      if (starts_with(text, chars, g_folders[i].Path))
+        return ask(g_folders[i].Feature);
     return FALSE;
 }
 

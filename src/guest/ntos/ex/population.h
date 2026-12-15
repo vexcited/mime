@@ -143,7 +143,7 @@ static const struct {
     {L"Ip6", L"\\Device\\Tdx"},
     {L"LanmanRedirector", L"\\Device\\Mup\\;LanmanRedirector"},
     {L"MailslotRedirector", L"\\Device\\Mup\\;MailslotRedirector"},
-    {L"SystemPartition", L"\\Device\\HarddiskVolume1"},
+    {L"SystemPartition", L"\\Device\\HarddiskVolume2"},
     {L"BootPartition", L"\\Device\\HarddiskVolume1"},
     {L"Csc", L"\\Device\\Mup\\;Csc"},
     {L"ScsiPort0", L"\\Device\\RaidPort0"},
