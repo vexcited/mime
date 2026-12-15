@@ -536,6 +536,8 @@ static DWORD WINAPI broker_thread(void *unused)
     return 0;
 }
 
+void ShellStartStartup(HWND tray_window);
+
 /* the explorer.exe that starts with the session is its shell and owns the taskbar, which the machine does not show. */
 void ShellRun(void)
 {
@@ -558,6 +560,7 @@ void ShellRun(void)
         CloseHandle(broker);
     /* programs put their icons back when a taskbar appears. */
     SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(L"TaskbarCreated"), 0, 0);
+    ShellStartStartup(window);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
         DispatchMessageW(&msg);
