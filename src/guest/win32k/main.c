@@ -6,10 +6,12 @@
 
 #define W32K_TAG W32_TAG('W', '3', '2', 'k')
 
+#ifndef __x86_64__
 void Win32kInitializeServices(PKSERVICE_DESCRIPTOR table);
 extern ULONG Win32kServiceCount;
 
 static KSERVICE_DESCRIPTOR g_services[2048];
+#endif
 
 /* x64 code using floating point refers to it, as with msvc. */
 #ifdef __x86_64__
@@ -78,7 +80,7 @@ NTSTATUS W32CaptureString(PUNICODE_STRING user, PWSTR *out, SIZE_T *chars)
 }
 
 /*
- * UserSetLastError of win32kbase 26300: the error goes in the teb, and for a 32-bit program in the teb of its 32-bit
+ * UserSetLastError of win32kbase: the error goes in the teb, and for a 32-bit program in the teb of its 32-bit
  * code too, 0x2000 further, where its LastErrorValue is at 0x34.
  */
 void W32SetLastError(ULONG error)
@@ -102,6 +104,77 @@ static KEVENT g_lock_event;
 static PKTHREAD volatile g_lock_owner;
 static ULONG g_lock_depth;
 static volatile LONG g_lock_waiters;
+
+#ifdef __x86_64__
+NTKERNELAPI PVOID *NTAPI
+MiGetWin32kLeaveCritCallback(PVOID base_api_set_table);
+NTKERNELAPI ULONG NTAPI PsGetProcessSessionIdEx(PEPROCESS process);
+PVOID NTAPI W32GetSessionStateForSession(ULONG session);
+
+static PVOID g_base_apiset_table;
+static PKTHREAD volatile g_leave_cb_active[16];
+
+static void init_base_apiset_table(void)
+{
+  PUCHAR tbl = W32Alloc(0x60u);
+  PVOID sub18 = W32Alloc(0x1000u);
+  PVOID sub30 = W32Alloc(0x2000u);
+  if (!tbl || !sub18 || !sub30)
+    return;
+  *(PVOID *)(tbl + 0x18u) = sub18;
+  *(PVOID *)(tbl + 0x30u) = sub30;
+  __atomic_store_n(&g_base_apiset_table, tbl, __ATOMIC_RELEASE);
+  for (ULONG s = 0; s < 2u; s++) {
+    PUCHAR state = (PUCHAR)W32GetSessionStateForSession(s);
+    if (state)
+      __atomic_store_n((PVOID *)(state + 0x98u), tbl, __ATOMIC_RELEASE);
+  }
+}
+
+static PVOID current_base_apiset_table(void)
+{
+  ULONG session = PsGetProcessSessionIdEx(PsGetCurrentProcess());
+  if (session < 2u) {
+    PUCHAR state = (PUCHAR)W32GetSessionStateForSession(session);
+    if (state) {
+      PVOID tbl = __atomic_load_n((PVOID *)(state + 0x98u), __ATOMIC_ACQUIRE);
+      if (tbl)
+        return tbl;
+    }
+  }
+  return __atomic_load_n(&g_base_apiset_table, __ATOMIC_ACQUIRE);
+}
+
+static void dispatch_leave_crit_callback(PKTHREAD self)
+{
+  if (KeGetCurrentIrql() >= DISPATCH_LEVEL)
+    return;
+  PVOID *slot = MiGetWin32kLeaveCritCallback(current_base_apiset_table());
+  if (!slot)
+    return;
+  PVOID fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+  if (!fn || (ULONG_PTR)fn <= 0xFFFF800000000000ull || !MmIsAddressValid(fn))
+    return;
+  for (ULONG i = 0; i < RTL_NUMBER_OF(g_leave_cb_active); i++) {
+    if (__atomic_load_n(&g_leave_cb_active[i], __ATOMIC_ACQUIRE) == self)
+      return;
+  }
+  ULONG claimed = RTL_NUMBER_OF(g_leave_cb_active);
+  for (ULONG i = 0; i < RTL_NUMBER_OF(g_leave_cb_active); i++) {
+    PKTHREAD expected = nullptr;
+    if (__atomic_compare_exchange_n(&g_leave_cb_active[i], &expected, self,
+                                    FALSE, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED)) {
+      claimed = i;
+      break;
+    }
+  }
+  if (claimed == RTL_NUMBER_OF(g_leave_cb_active))
+    return;
+  ((void(NTAPI *)(void))fn)();
+  __atomic_store_n(&g_leave_cb_active[claimed], nullptr, __ATOMIC_RELEASE);
+}
+#endif
 
 void UserEnter(void)
 {
@@ -129,17 +202,21 @@ void UserEnter(void)
 
 void UserLeave(void)
 {
-    if (g_lock_owner != KeGetCurrentThread())
-        KeBugCheckEx(0x000000E3, 0x55534552, 0, 0, 0); /* RESOURCE_NOT_OWNED */
-    if (g_lock_depth == 1) {
-        DcAttrFlush();
-        DeskSync();
-    }
-    if (--g_lock_depth)
-        return;
-    __atomic_store_n(&g_lock_owner, nullptr, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&g_lock_waiters, __ATOMIC_RELAXED))
-        KeSetEvent(&g_lock_event, 0, FALSE);
+  PKTHREAD self = KeGetCurrentThread();
+  if (g_lock_owner != self)
+    KeBugCheckEx(0x000000E3, 0x55534552, 0, 0, 0);
+  if (g_lock_depth == 1) {
+    DcAttrFlush();
+    DeskSync();
+  }
+  if (--g_lock_depth)
+    return;
+  __atomic_store_n(&g_lock_owner, nullptr, __ATOMIC_RELEASE);
+  if (__atomic_load_n(&g_lock_waiters, __ATOMIC_RELAXED))
+    KeSetEvent(&g_lock_event, 0, FALSE);
+#ifdef __x86_64__
+  dispatch_leave_crit_callback(self);
+#endif
 }
 
 ULONG UserLeaveAll(void)
@@ -543,6 +620,7 @@ static NTSTATUS NTAPI thread_callout(PETHREAD thread, BOOLEAN initialize)
     MenuThreadGone(t);
     HotkeyRemoveThread(t);
     HookRemoveThread(t);
+    CoreMsgDestroyThread(t);
     WndPosThreadGone(t);
     leave_group(t);
     free_message_list(&t->Posted);
@@ -805,7 +883,9 @@ ULONG NTAPI NtUserWaitForInputIdle(ULONG_PTR process_id, DWORD timeout, BOOL rem
 
 /* ------------------------------------------------------------------ driver entry */
 
+#ifndef __x86_64__
 ULONG Win32kServiceCount = 2048;
+#endif
 
 /*
  * runs before every service of a thread of the window manager. a thread that connected through csr is one before its
@@ -824,16 +904,34 @@ static void NTAPI service_enter(void)
 
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 {
-    KeInitializeEvent(&g_lock_event, SynchronizationEvent, FALSE);
-    ShellInitialize();
-    Win32kInitializeServices(g_services);
-    if (!KeAddSystemServiceTable(g_services, nullptr, Win32kServiceCount, nullptr, 1)) {
-        DbgPrint("win32k: cannot register the system service table\n");
-        return STATUS_UNSUCCESSFUL;
-    }
-    static WIN32_CALLOUTS callouts = {process_callout, thread_callout, W32ShutdownProcess, W32TimeChange, W32FastService,
-                                      service_enter, process_starting};
-    PsEstablishWin32Callouts(&callouts);
+  (void)driver, (void)registry;
+  KeInitializeEvent(&g_lock_event, SynchronizationEvent, FALSE);
+  ShellInitialize();
+  static WIN32_CALLOUTS callouts = {
+    process_callout, thread_callout, W32ShutdownProcess, W32TimeChange,
+    W32FastService,  service_enter,  process_starting,   nullptr,
+    0,               nullptr,        0,                  0,
+    nullptr,         0,              nullptr,            nullptr,
+    nullptr,         0,              nullptr,            nullptr,
+    nullptr,
+  };
+#ifdef __x86_64__
+  if (!W32DispatchInitialize(&callouts)) {
+    DbgPrint("win32k: cannot register the system service table\n");
+    return STATUS_UNSUCCESSFUL;
+  }
+  init_base_apiset_table();
+#else
+  Win32kInitializeServices(g_services);
+  if (!KeAddSystemServiceTable(g_services, nullptr, Win32kServiceCount, nullptr,
+                               1)) {
+    DbgPrint("win32k: cannot register the system service table\n");
+    return STATUS_UNSUCCESSFUL;
+  }
+#endif
+  callouts.SystemImageCalls =
+      KmtSystemImageCalls(&callouts.SystemImageCallCount);
+  PsEstablishWin32Callouts(&callouts);
     UserSharedInitialize();
 
     UserEnter();

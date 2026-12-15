@@ -113,7 +113,7 @@ BOOL NTAPI NtUserGetGUIThreadInfo(DWORD thread_id, GUITHREADINFO *user_info)
 }
 
 /*
- * SetCursorPos and SetPhysicalCursorPos of user32 26300, the point in the units of the caller: kept inside the clip of
+ * SetCursorPos and SetPhysicalCursorPos of user32, the point in the units of the caller: kept inside the clip of
  * the cursor and the screen, and followed by a mouse move that the hardware did not make, as zzzSetCursorPos does.
  * measured on windows.
  */
@@ -135,7 +135,7 @@ BOOL NTAPI NtUserSetCursorPos(int x, int y)
     return TRUE;
 }
 
-/* ReleaseCapture of user32 26300, which SetCapture of no window was before. */
+/* ReleaseCapture of user32, which SetCapture of no window was before. */
 BOOL NTAPI NtUserReleaseCapture(void)
 {
     UserEnter();
@@ -198,13 +198,16 @@ BOOLEAN NTAPI W32FastService(ULONG number, ULONG64 argument, ULONG64 *result)
     if (number == MIME_SVC_NtGdiMimeGpuKick)
         return GpuFastKick(result);
     if (number == MIME_SVC_NtUserGetAsyncKeyState) {
+        if (!W32DispatchFastAllowed(number))
+            return FALSE;
         int key = (int)argument;
         *result = (key >= 0 && key < 256 && (InputAsyncKeys[key] & 0x80)) ? (ULONG64)(SHORT)0x8000 : 0;
         return TRUE;
     }
     W32THREAD *t = PsGetCurrentThreadWin32Thread();
     ULONG key = (ULONG)argument;
-    if (number != MIME_SVC_NtUserGetKeyState || !t || key >= 256 ||
+    if (number != MIME_SVC_NtUserGetKeyState ||
+        !W32DispatchFastAllowed(number) || !t || key >= 256 ||
         t->KeyCacheGeneration != __atomic_load_n(&InputKeyGeneration, __ATOMIC_SEQ_CST) ||
         !(t->KeyCacheValid[key >> 5] & 1u << (key & 31)))
         return FALSE;
@@ -516,7 +519,7 @@ static BOOLEAN low_level_mouse(const MimeInputEvent *ev, BOOLEAN injected, ULONG
 #define FUNCTION_KEY 256  /* a flag of a key event the procedures of the layout have seen, kept inside the guest. */
 
 /*
- * where a turn of the wheel goes, as ComputeAndDeliverMouseWheel and ProcessMouseWheel of win32kbase 26300 decide
+ * where a turn of the wheel goes, as ComputeAndDeliverMouseWheel and ProcessMouseWheel of win32kbase decide
  * and as measured on windows. the foreground process that asked for the focus gets every turn in its focus window.
  * else the window under the pointer gets it when the system routes by the pointer, which is mode 2, or when the
  * foreground process asked for that: its own windows only where the system routes by the focus. modes 0 and 1 give
@@ -1515,7 +1518,7 @@ static BOOLEAN translate_key(W32THREAD *t, QUEUED_MESSAGE *qm, MSG *out, HWND fi
     }
     BOOLEAN alt = (ev->modifiers & MIME_MOD_ALT) != 0;
     /*
-     * as xxxUpdateGlobalsAndSendKeyEvent of win32kbase 26300 has it: a key is a system key while alt is down and
+     * as xxxUpdateGlobalsAndSendKeyEvent of win32kbase has it: a key is a system key while alt is down and
      * control is not, but VK_JUNJA never is. the release of alt is one when alt last came down as a system key and
      * no other system key went by since: alt alone ends with WM_SYSKEYUP, alt with a letter with WM_KEYUP.
      */
@@ -1865,7 +1868,7 @@ BOOLEAN InputTranslate(W32THREAD *t, QUEUED_MESSAGE *qm, MSG *out, HWND filter, 
 }
 
 /*
- * RegisterPointerDeviceNotifications and GetPointerDevices, as win32kfull 26300 does them. the pointer devices of
+ * RegisterPointerDeviceNotifications and GetPointerDevices, as win32kfull does them. the pointer devices of
  * windows are digitizers: pens, touch screens and touchpads, never a mouse. mime has none, so a window is registered
  * for messages that do not come and the list of devices is empty, as on a machine with a mouse and a keyboard.
  */

@@ -1,0 +1,10 @@
+LIBRARY ext-ms-win-core-win32k-tokenmgr-l1-1-0.dll
+EXPORTS
+    NtTokenManagerConfirmOutstandingAnalogToken DATA
+    NtTokenManagerCreateCompositionTokenHandle DATA
+    NtTokenManagerCreateFlipObjectReturnTokenHandle DATA
+    NtTokenManagerCreateFlipObjectTokenHandle DATA
+    NtTokenManagerGetAnalogExclusiveSurfaceUpdates DATA
+    NtTokenManagerGetAnalogExclusiveTokenEvent DATA
+    NtTokenManagerOpenSectionAndEvents DATA
+    NtTokenManagerThread DATA

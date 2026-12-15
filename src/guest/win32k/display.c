@@ -5,7 +5,7 @@
  * process that set it ends.
  *
  * the displays are the host monitors, then the adapters of the video map that drive none of them. what a display
- * lists follows its driver, as measured on windows 11 26300: the basic display adapter has the one mode it booted
+ * lists follows its driver: the basic display adapter has the one mode it booted
  * in at 64 hz, and an indirect display has the modes of its driver.
  */
 #include "win32k.h"
@@ -587,7 +587,7 @@ static BOOLEAN monitor_device(ULONG display, BOOLEAN by_interface, DISPLAY_DEVIC
 
 /*
  * one display per host monitor, each with one monitor, all on the first adapter of the video map. the further
- * adapters of the map follow them with a display of their own. measured on windows 11 26100: no device names the
+ * adapters of the map follow them with a display of their own. no device names the
  * adapters by index, a display's name its one monitor at index 0, in any case. every failure is STATUS_UNSUCCESSFUL,
  * a bad pointer too. only the fields the size holds whole are filled, the size comes back cut to them, and the
  * bytes of a field cut short are cleared. an adapter has no id when the interface name is asked.
@@ -828,11 +828,11 @@ LONG NTAPI NtUserChangeDisplaySettings(PUNICODE_STRING device, DEVMODEW *user_mo
 
 /*
  * QueryDisplayConfig: win32k answers a record of 216 bytes for each path, which
- * QdcCompat::ConvertPathModalityToDisplayConfig of user32 26300 turns into the paths and modes a program sees. the
- * fields it reads, from IDA: the flags, the adapter, the source and the target, the video signal of the target, its
+ * QdcCompat::ConvertPathModalityToDisplayConfig of user32 turns into the paths and modes a program sees. the
+ * fields it reads include the flags, the adapter, the source and the target, the video signal of the target, its
  * technology, its scaling for the active paths and for the database, the position and the size of the source, the
  * size of the desktop image, and a status that keeps the path. mime has one path a monitor, all on the adapter of the
- * gpu, source n to target n, as the instances of the monitors end with UIDn. measured on windows 11 26100.
+ * gpu, source n to target n, as the instances of the monitors end with UIDn.
  */
 #define QDC_RECORD 216
 #define QDC_ACTIVE_PATH (1ull << 63)
@@ -860,8 +860,8 @@ LONG NTAPI NtUserChangeDisplaySettings(PUNICODE_STRING device, DEVMODEW *user_mo
 #define DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL 10
 #define DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED 11
 
-/* the luid dxgi gives its first gpu, guest/dxgi/main.c. */
-#define QDC_ADAPTER_LUID 0x0000D3D0u
+ULONG KmtPrimaryAdapterLuid(void);
+#define QDC_ADAPTER_LUID KmtPrimaryAdapterLuid()
 
 typedef struct QDC_SIGNAL {
     ULONG64 PixelRate;
@@ -1013,30 +1013,50 @@ NTSTATUS NTAPI NtUserQueryDisplayConfig(ULONG flags, PUINT user_paths, PVOID use
 /* the edid the registry keeps for the monitor of a display, written by ntos/cm/boot.c. */
 static BOOLEAN monitor_edid(ULONG display, UCHAR edid[128])
 {
-    WCHAR value[12], instance[128], path[300];
-    _snwprintf(value, RTL_NUMBER_OF(value) - 1, L"%u", display);
-    value[RTL_NUMBER_OF(value) - 1] = 0;
-    if (!machine_text(MACHINE_KEY L"System\\CurrentControlSet\\Services\\monitor\\Enum", value, instance,
-                      RTL_NUMBER_OF(instance)))
-        return FALSE;
-    _snwprintf(path, RTL_NUMBER_OF(path) - 1, ENUM_KEY L"%ls\\Device Parameters", instance);
-    path[RTL_NUMBER_OF(path) - 1] = 0;
-    HANDLE key = machine_open(path);
-    if (!key)
-        return FALSE;
-    struct {
-        ULONG title, type, size;
-        UCHAR data[128];
-    } info;
-    UNICODE_STRING name;
-    ULONG got = 0;
-    RtlInitUnicodeString(&name, L"EDID");
-    NTSTATUS status = ZwQueryValueKey(key, &name, 2, &info, sizeof(info), &got);
+  WCHAR value[12], instance[128], path[300];
+  _snwprintf(value, RTL_NUMBER_OF(value) - 1, L"%u", display);
+  value[RTL_NUMBER_OF(value) - 1] = 0;
+  if (!machine_text(
+          MACHINE_KEY L"System\\CurrentControlSet\\Services\\monitor\\Enum",
+          value, instance, RTL_NUMBER_OF(instance)))
+    return FALSE;
+  _snwprintf(path, RTL_NUMBER_OF(path) - 1,
+             ENUM_KEY L"%ls\\Device Parameters", instance);
+  path[RTL_NUMBER_OF(path) - 1] = 0;
+  HANDLE key = machine_open(path);
+  if (!key)
+    return FALSE;
+  struct {
+    ULONG title, type, size;
+    UCHAR data[512];
+  } info;
+  UNICODE_STRING name;
+  ULONG got = 0;
+  RtlInitUnicodeString(&name, L"EDID");
+  NTSTATUS status = ZwQueryValueKey(key, &name, 2, &info, sizeof(info), &got);
+  if (NT_SUCCESS(status) && info.type == REG_BINARY && info.size >= 128) {
     ZwClose(key);
-    if (!NT_SUCCESS(status) || info.type != REG_BINARY || info.size < 128)
-        return FALSE;
     memcpy(edid, info.data, 128);
     return TRUE;
+  }
+  BOOLEAN ok = FALSE;
+  if (status == STATUS_BUFFER_OVERFLOW && got >= 12 + 128 &&
+      got <= 12 + 4096) {
+    UCHAR *buf = ExAllocatePool2(POOL_FLAG_PAGED, got, 'didE');
+    if (buf) {
+      ULONG full = 0;
+      status = ZwQueryValueKey(key, &name, 2, buf, got, &full);
+      ULONG type = *(ULONG *)(buf + 4);
+      ULONG size = *(ULONG *)(buf + 8);
+      if (NT_SUCCESS(status) && type == REG_BINARY && size >= 128) {
+        memcpy(edid, buf + 12, 128);
+        ok = TRUE;
+      }
+      ExFreePool(buf);
+    }
+  }
+  ZwClose(key);
+  return ok;
 }
 
 /* the name a monitor gives in the descriptor 0xfc of its edid. */
@@ -1074,7 +1094,7 @@ typedef struct QDC_HEADER {
 } QDC_HEADER;
 
 /*
- * DisplayConfigGetDeviceInfo, measured on windows 11 26100: a size other than the one of the type is
+ * DisplayConfigGetDeviceInfo: a size other than the one of the type is
  * STATUS_INVALID_PARAMETER, a header that cannot be read or is shorter than itself STATUS_UNSUCCESSFUL. a source
  * of another adapter or number is STATUS_UNSUCCESSFUL, a target or an adapter STATUS_INVALID_PARAMETER, and so is a
  * type that is not asked for, a setting among them.

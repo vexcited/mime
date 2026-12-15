@@ -654,6 +654,35 @@ void NtUserSetProcessLaunchForegroundPolicy(void);
 void NtUserSetWindowDisplayAffinity(void);
 void NtUserThreadMessageQueueAttached(void);
 void NtUserZapActiveAndFocus(void);
+void NtGdiConfigureOPMProtectedOutput(void);
+void NtGdiCreateOPMProtectedOutput(void);
+void NtGdiCreateOPMProtectedOutputs(void);
+void NtGdiDDCCIGetCapabilitiesString(void);
+void NtGdiDDCCIGetCapabilitiesStringLength(void);
+void NtGdiDDCCIGetTimingReport(void);
+void NtGdiDDCCIGetVCPFeature(void);
+void NtGdiDDCCISaveCurrentSettings(void);
+void NtGdiDDCCISetVCPFeature(void);
+void NtGdiDestroyOPMProtectedOutput(void);
+void NtGdiDestroyPhysicalMonitor(void);
+void NtGdiGetCOPPCompatibleOPMInformation(void);
+void NtGdiGetCertificate(void);
+void NtGdiGetCertificateByHandle(void);
+void NtGdiGetCertificateSize(void);
+void NtGdiGetCertificateSizeByHandle(void);
+void NtGdiGetNumberOfPhysicalMonitors(void);
+void NtGdiGetOPMInformation(void);
+void NtGdiGetOPMRandomNumber(void);
+void NtGdiGetPhysicalMonitorDescription(void);
+void NtGdiGetPhysicalMonitorFromTarget(void);
+void NtGdiGetPhysicalMonitors(void);
+void NtGdiGetSuggestedOPMProtectedOutputArraySize(void);
+void NtGdiSetOPMSigningKeyAndSequenceNumbers(void);
+void NtUserDrainThreadCoreMessagingCompletions(void);
+void NtUserDrainThreadCoreMessagingCompletions2(void);
+void NtUserInitThreadCoreMessagingIocp(void);
+void NtUserInitThreadCoreMessagingIocp2(void);
+void NtUserScheduleDispatchNotification(void);
 
 void Win32kInitializeServices(SERVICE *table)
 {
@@ -3890,5 +3919,150 @@ void Win32kInitializeServices(SERVICE *table)
     table[MIME_SVC_NtUnBindCompositionSurface & 0xFFF] = (SERVICE){(void *)NtUnBindCompositionSurface, STACK_ARGS(2), 1, 0};
 #else
 #warning "NtUnBindCompositionSurface has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiConfigureOPMProtectedOutput
+    table[MIME_SVC_NtGdiConfigureOPMProtectedOutput & 0xFFF] = (SERVICE){(void *)NtGdiConfigureOPMProtectedOutput, STACK_ARGS(4), 1, 0};
+#else
+#warning "NtGdiConfigureOPMProtectedOutput has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiCreateOPMProtectedOutput
+    table[MIME_SVC_NtGdiCreateOPMProtectedOutput & 0xFFF] = (SERVICE){(void *)NtGdiCreateOPMProtectedOutput, STACK_ARGS(2), 1, 0};
+#else
+#warning "NtGdiCreateOPMProtectedOutput has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiCreateOPMProtectedOutputs
+    table[MIME_SVC_NtGdiCreateOPMProtectedOutputs & 0xFFF] = (SERVICE){(void *)NtGdiCreateOPMProtectedOutputs, STACK_ARGS(5), 1, 0};
+#else
+#warning "NtGdiCreateOPMProtectedOutputs has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiDDCCIGetCapabilitiesString
+    table[MIME_SVC_NtGdiDDCCIGetCapabilitiesString & 0xFFF] = (SERVICE){(void *)NtGdiDDCCIGetCapabilitiesString, STACK_ARGS(3), 1, 0};
+#else
+#warning "NtGdiDDCCIGetCapabilitiesString has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiDDCCIGetCapabilitiesStringLength
+    table[MIME_SVC_NtGdiDDCCIGetCapabilitiesStringLength & 0xFFF] = (SERVICE){(void *)NtGdiDDCCIGetCapabilitiesStringLength, STACK_ARGS(2), 1, 0};
+#else
+#warning "NtGdiDDCCIGetCapabilitiesStringLength has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiDDCCIGetTimingReport
+    table[MIME_SVC_NtGdiDDCCIGetTimingReport & 0xFFF] = (SERVICE){(void *)NtGdiDDCCIGetTimingReport, STACK_ARGS(2), 1, 0};
+#else
+#warning "NtGdiDDCCIGetTimingReport has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiDDCCIGetVCPFeature
+    table[MIME_SVC_NtGdiDDCCIGetVCPFeature & 0xFFF] = (SERVICE){(void *)NtGdiDDCCIGetVCPFeature, STACK_ARGS(5), 1, 0};
+#else
+#warning "NtGdiDDCCIGetVCPFeature has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiDDCCISaveCurrentSettings
+    table[MIME_SVC_NtGdiDDCCISaveCurrentSettings & 0xFFF] = (SERVICE){(void *)NtGdiDDCCISaveCurrentSettings, STACK_ARGS(1), 1, 0};
+#else
+#warning "NtGdiDDCCISaveCurrentSettings has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiDDCCISetVCPFeature
+    table[MIME_SVC_NtGdiDDCCISetVCPFeature & 0xFFF] = (SERVICE){(void *)NtGdiDDCCISetVCPFeature, STACK_ARGS(3), 1, 0};
+#else
+#warning "NtGdiDDCCISetVCPFeature has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiDestroyOPMProtectedOutput
+    table[MIME_SVC_NtGdiDestroyOPMProtectedOutput & 0xFFF] = (SERVICE){(void *)NtGdiDestroyOPMProtectedOutput, STACK_ARGS(1), 1, 0};
+#else
+#warning "NtGdiDestroyOPMProtectedOutput has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiDestroyPhysicalMonitor
+    table[MIME_SVC_NtGdiDestroyPhysicalMonitor & 0xFFF] = (SERVICE){(void *)NtGdiDestroyPhysicalMonitor, STACK_ARGS(1), 1, 0};
+#else
+#warning "NtGdiDestroyPhysicalMonitor has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiGetCOPPCompatibleOPMInformation
+    table[MIME_SVC_NtGdiGetCOPPCompatibleOPMInformation & 0xFFF] = (SERVICE){(void *)NtGdiGetCOPPCompatibleOPMInformation, STACK_ARGS(3), 1, 0};
+#else
+#warning "NtGdiGetCOPPCompatibleOPMInformation has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiGetCertificate
+    table[MIME_SVC_NtGdiGetCertificate & 0xFFF] = (SERVICE){(void *)NtGdiGetCertificate, STACK_ARGS(4), 1, 0};
+#else
+#warning "NtGdiGetCertificate has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiGetCertificateByHandle
+    table[MIME_SVC_NtGdiGetCertificateByHandle & 0xFFF] = (SERVICE){(void *)NtGdiGetCertificateByHandle, STACK_ARGS(4), 1, 0};
+#else
+#warning "NtGdiGetCertificateByHandle has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiGetCertificateSize
+    table[MIME_SVC_NtGdiGetCertificateSize & 0xFFF] = (SERVICE){(void *)NtGdiGetCertificateSize, STACK_ARGS(3), 1, 0};
+#else
+#warning "NtGdiGetCertificateSize has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiGetCertificateSizeByHandle
+    table[MIME_SVC_NtGdiGetCertificateSizeByHandle & 0xFFF] = (SERVICE){(void *)NtGdiGetCertificateSizeByHandle, STACK_ARGS(3), 1, 0};
+#else
+#warning "NtGdiGetCertificateSizeByHandle has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiGetNumberOfPhysicalMonitors
+    table[MIME_SVC_NtGdiGetNumberOfPhysicalMonitors & 0xFFF] = (SERVICE){(void *)NtGdiGetNumberOfPhysicalMonitors, STACK_ARGS(2), 1, 0};
+#else
+#warning "NtGdiGetNumberOfPhysicalMonitors has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiGetOPMInformation
+    table[MIME_SVC_NtGdiGetOPMInformation & 0xFFF] = (SERVICE){(void *)NtGdiGetOPMInformation, STACK_ARGS(3), 1, 0};
+#else
+#warning "NtGdiGetOPMInformation has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiGetOPMRandomNumber
+    table[MIME_SVC_NtGdiGetOPMRandomNumber & 0xFFF] = (SERVICE){(void *)NtGdiGetOPMRandomNumber, STACK_ARGS(2), 1, 0};
+#else
+#warning "NtGdiGetOPMRandomNumber has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiGetPhysicalMonitorDescription
+    table[MIME_SVC_NtGdiGetPhysicalMonitorDescription & 0xFFF] = (SERVICE){(void *)NtGdiGetPhysicalMonitorDescription, STACK_ARGS(3), 1, 0};
+#else
+#warning "NtGdiGetPhysicalMonitorDescription has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiGetPhysicalMonitorFromTarget
+    table[MIME_SVC_NtGdiGetPhysicalMonitorFromTarget & 0xFFF] = (SERVICE){(void *)NtGdiGetPhysicalMonitorFromTarget, STACK_ARGS(3), 1, 0};
+#else
+#warning "NtGdiGetPhysicalMonitorFromTarget has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiGetPhysicalMonitors
+    table[MIME_SVC_NtGdiGetPhysicalMonitors & 0xFFF] = (SERVICE){(void *)NtGdiGetPhysicalMonitors, STACK_ARGS(4), 1, 0};
+#else
+#warning "NtGdiGetPhysicalMonitors has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiGetSuggestedOPMProtectedOutputArraySize
+    table[MIME_SVC_NtGdiGetSuggestedOPMProtectedOutputArraySize & 0xFFF] = (SERVICE){(void *)NtGdiGetSuggestedOPMProtectedOutputArraySize, STACK_ARGS(2), 1, 0};
+#else
+#warning "NtGdiGetSuggestedOPMProtectedOutputArraySize has no syscall number"
+#endif
+#ifdef MIME_SVC_NtGdiSetOPMSigningKeyAndSequenceNumbers
+    table[MIME_SVC_NtGdiSetOPMSigningKeyAndSequenceNumbers & 0xFFF] = (SERVICE){(void *)NtGdiSetOPMSigningKeyAndSequenceNumbers, STACK_ARGS(2), 1, 0};
+#else
+#warning "NtGdiSetOPMSigningKeyAndSequenceNumbers has no syscall number"
+#endif
+#ifdef MIME_SVC_NtUserDrainThreadCoreMessagingCompletions
+    table[MIME_SVC_NtUserDrainThreadCoreMessagingCompletions & 0xFFF] = (SERVICE){(void *)NtUserDrainThreadCoreMessagingCompletions, STACK_ARGS(0), 1, 0};
+#else
+#warning "NtUserDrainThreadCoreMessagingCompletions has no syscall number"
+#endif
+#ifdef MIME_SVC_NtUserDrainThreadCoreMessagingCompletions2
+    table[MIME_SVC_NtUserDrainThreadCoreMessagingCompletions2 & 0xFFF] = (SERVICE){(void *)NtUserDrainThreadCoreMessagingCompletions2, STACK_ARGS(1), 1, 0};
+#else
+#warning "NtUserDrainThreadCoreMessagingCompletions2 has no syscall number"
+#endif
+#ifdef MIME_SVC_NtUserInitThreadCoreMessagingIocp
+    table[MIME_SVC_NtUserInitThreadCoreMessagingIocp & 0xFFF] = (SERVICE){(void *)NtUserInitThreadCoreMessagingIocp, STACK_ARGS(1), 1, 0};
+#else
+#warning "NtUserInitThreadCoreMessagingIocp has no syscall number"
+#endif
+#ifdef MIME_SVC_NtUserInitThreadCoreMessagingIocp2
+    table[MIME_SVC_NtUserInitThreadCoreMessagingIocp2 & 0xFFF] = (SERVICE){(void *)NtUserInitThreadCoreMessagingIocp2, STACK_ARGS(2), 1, 0};
+#else
+#warning "NtUserInitThreadCoreMessagingIocp2 has no syscall number"
+#endif
+#ifdef MIME_SVC_NtUserScheduleDispatchNotification
+    table[MIME_SVC_NtUserScheduleDispatchNotification & 0xFFF] = (SERVICE){(void *)NtUserScheduleDispatchNotification, STACK_ARGS(1), 1, 0};
+#else
+#warning "NtUserScheduleDispatchNotification has no syscall number"
 #endif
 }

@@ -9,11 +9,12 @@
 
 void QueueWake(W32THREAD *t, ULONG bits)
 {
-    if (!t)
-        return;
-    t->WakeBits |= bits;
-    t->ChangeBits |= bits;
-    KeSetEvent(&t->Event, 0, FALSE);
+  if (!t)
+    return;
+  t->WakeBits |= bits;
+  t->ChangeBits |= bits;
+  KeSetEvent(&t->Event, 0, FALSE);
+  CoreMsgWakeThread(t);
 }
 
 BOOLEAN QueuePost(W32THREAD *t, HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -360,7 +361,7 @@ static LRESULT send_to_thread(W32THREAD *target, WND *w, UINT msg, WPARAM wparam
 }
 
 /*
- * the window a thread waits on in a send, which the wait chain traversal of advapi32 follows. like win32kfull 26300, a
+ * the window a thread waits on in a send, which the wait chain traversal of advapi32 follows. like win32kfull, a
  * thread that is not one of the window manager is ERROR_INVALID_PARAMETER, and one that sends nothing has none.
  */
 HWND NTAPI NtUserGetSendMessageReceiver(DWORD thread_id)
@@ -773,6 +774,8 @@ static BOOLEAN peek(W32THREAD *t, MSG *out, HWND hwnd, UINT min, UINT max, UINT 
         MsgProcessSent(t);
         WinEventRunPending(t);
         ShellRunPending(t);
+        if (kinds & QS_POSTMESSAGE)
+          CoreMsgDrain(t, COREMSG_CALLER_ANY);
         t->WakeBits = 0;
 
 scan_posted:
@@ -860,7 +863,7 @@ scan_posted:
         if (rescan)
             continue;
 
-        /* as win32kfull 26300 does it: the quit comes once no posted message is left, whatever the filters ask. */
+        /* as win32kfull does it: the quit comes once no posted message is left, whatever the filters ask. */
         if ((kinds & QS_POSTMESSAGE) && t->QuitPosted && IsListEmpty(&t->Posted)) {
             out->hwnd = nullptr;
             out->message = WM_QUIT;
@@ -911,11 +914,17 @@ scan_posted:
             pt = &timeout;
         }
         t->InWait = TRUE;
+        PVOID wait_obj = t->CoreMsgIocpObj ? t->CoreMsgIocpObj : (PVOID)&t->Event;
         ULONG depth = UserLeaveAll();
-        NTSTATUS status = KeWaitForSingleObject(&t->Event, UserRequest, UserMode, FALSE, pt);
+        NTSTATUS status = KeWaitForSingleObject(wait_obj, UserRequest, UserMode,
+                                                FALSE, pt);
+        if (status == STATUS_WAIT_0 && wait_obj != (PVOID)&t->Event)
+          KeReleaseSemaphore((PRKSEMAPHORE)wait_obj, 0, 1, FALSE);
         UserReenter(depth);
         t->InWait = FALSE;
         t->LastRead = W32TickCount();
+        if (status == STATUS_WAIT_0 && wait_obj != (PVOID)&t->Event)
+          CoreMsgDrain(t, COREMSG_CALLER_ANY);
         if (status == STATUS_THREAD_IS_TERMINATING) {
             out->hwnd = nullptr;
             out->message = WM_QUIT;
@@ -969,7 +978,7 @@ static void get_message_hook(W32THREAD *t, MSG *m, UINT flags)
 }
 
 /*
- * the window filter of GetMessage and PeekMessage, as win32kfull 26300 reads it: -1, 0xFFFF and 1 ask for the messages
+ * the window filter of GetMessage and PeekMessage, as win32kfull reads it: -1, 0xFFFF and 1 ask for the messages
  * of the thread alone, 0 for all, anything else must be a window. FALSE with ERROR_INVALID_WINDOW_HANDLE otherwise.
  */
 static BOOLEAN filter_window(HWND *hwnd)
@@ -1016,7 +1025,7 @@ BOOL NTAPI NtUserGetMessage(MSG *user_msg, HWND hwnd, UINT min, UINT max)
 
 BOOL NTAPI NtUserPeekMessage(MSG *user_msg, HWND hwnd, UINT min, UINT max, UINT flags)
 {
-    /* the flags win32kfull 26300 takes: PM_REMOVE, PM_NOYIELD and the PM_QS_ kinds. */
+    /* the flags win32kfull takes: PM_REMOVE, PM_NOYIELD and the PM_QS_ kinds. */
     if (flags & 0xE300FFFC) {
         W32SetLastError(ERROR_INVALID_FLAGS);
         return FALSE;
@@ -1052,23 +1061,30 @@ BOOL NTAPI NtUserWaitMessage(void)
         t->LastRead = W32TickCount();
         MsgProcessSent(t);
         WinEventRunPending(t);
+        CoreMsgDrain(t, COREMSG_CALLER_ANY);
         if (!(t->ChangeBits & (QS_ALLINPUT))) {
-            PaintFlushThread(t);
-            LONG64 due = TimerNextDue(t);
-            LARGE_INTEGER timeout, *pt = nullptr;
-            if (due >= 0) {
-                LONG64 delta = due - (LONG64)now_ms();
-                timeout.QuadPart = -(delta < 0 ? 0 : delta) * 10000;
-                pt = &timeout;
-            }
-            t->InWait = TRUE;
-            ULONG depth = UserLeaveAll();
-            KeWaitForSingleObject(&t->Event, UserRequest, UserMode, FALSE, pt);
-            UserReenter(depth);
-            t->InWait = FALSE;
-            t->LastRead = W32TickCount();
-            MsgProcessSent(t);
-            WinEventRunPending(t);
+          PaintFlushThread(t);
+          LONG64 due = TimerNextDue(t);
+          LARGE_INTEGER timeout, *pt = nullptr;
+          if (due >= 0) {
+            LONG64 delta = due - (LONG64)now_ms();
+            timeout.QuadPart = -(delta < 0 ? 0 : delta) * 10000;
+            pt = &timeout;
+          }
+          t->InWait = TRUE;
+          PVOID wait_obj =
+            t->CoreMsgIocpObj ? t->CoreMsgIocpObj : (PVOID)&t->Event;
+          ULONG depth = UserLeaveAll();
+          NTSTATUS status = KeWaitForSingleObject(wait_obj, UserRequest,
+                                                  UserMode, FALSE, pt);
+          if (status == STATUS_WAIT_0 && wait_obj != (PVOID)&t->Event)
+            KeReleaseSemaphore((PRKSEMAPHORE)wait_obj, 0, 1, FALSE);
+          UserReenter(depth);
+          t->InWait = FALSE;
+          t->LastRead = W32TickCount();
+          MsgProcessSent(t);
+          WinEventRunPending(t);
+          CoreMsgDrain(t, COREMSG_CALLER_ANY);
         }
         t->ChangeBits = 0;
     }
@@ -1166,6 +1182,8 @@ DWORD NTAPI NtUserMsgWaitForMultipleObjectsEx(DWORD count, const HANDLE *user_ha
         t->LastRead = W32TickCount();
         MsgProcessSent(t);
         WinEventRunPending(t);
+        if (mask & QS_POSTMESSAGE)
+          CoreMsgDrain(t, COREMSG_CALLER_ANY);
         ULONG ready = (flags & MWMO_INPUTAVAILABLE) ? pending_bits(t) | t->ChangeBits : t->ChangeBits;
         if (ready & mask) {
             t->ChangeBits &= ~mask;
@@ -1192,12 +1210,23 @@ DWORD NTAPI NtUserMsgWaitForMultipleObjectsEx(DWORD count, const HANDLE *user_ha
         }
         PaintFlushThread(t);
         t->InWait = TRUE;
+        PKEVENT wait_obj =
+          t->CoreMsgIocpObj ? (PKEVENT)t->CoreMsgIocpObj : &t->Event;
         ULONG depth = UserLeaveAll();
-        NTSTATUS status = ExWaitHandlesAndObject(count, handles, WaitAny, (flags & MWMO_ALERTABLE) != 0, pw, UserMode,
-                                                 &t->Event);
+        NTSTATUS status = ExWaitHandlesAndObject(
+          count, handles, WaitAny, (flags & MWMO_ALERTABLE) != 0, pw, UserMode,
+          wait_obj);
+        if (status == (NTSTATUS)(STATUS_WAIT_0 + count) &&
+            wait_obj != &t->Event) {
+          KeReleaseSemaphore((PRKSEMAPHORE)wait_obj, 0, 1, FALSE);
+        }
         UserReenter(depth);
         t->InWait = FALSE;
         t->LastRead = W32TickCount();
+        if (status == (NTSTATUS)(STATUS_WAIT_0 + count) &&
+            wait_obj != &t->Event) {
+          CoreMsgDrain(t, COREMSG_CALLER_ANY);
+        }
         if (status == STATUS_USER_APC || status == STATUS_ALERTED) {
             result = WAIT_IO;
             break;
@@ -1739,7 +1768,7 @@ LRESULT NTAPI NtUserMessageCall(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
         return 0;
     }
     /*
-     * the kinds user32 of 26300.9457 gives, by the procedure of win32kfull that answers them: the procedures of the
+     * the kinds user32 gives, by the procedure of win32kfull that answers them: the procedures of the
      * window, the desktop and the menu run in the kernel, SendMessageFF is a send to every top level window through
      * the desktop, with the times of SendMessageTimeout when there are some.
      */

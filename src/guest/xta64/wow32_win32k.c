@@ -429,29 +429,10 @@ ULONG Mx32Win32kCall(ULONG number, const ULONG *a)
         v[0] = a[0] | (ULONG64)a[1] << 32;
         v[1] = a[2];
         return (ULONG)MxCallService(number, v);
-    case MIME_SVC_NtGdiMimeGpuGetSurface: {
-        /* MIME_GPU_SURFACE is a window handle and the longs after it. */
-        MIME_GPU_SURFACE surface = {};
+    case MIME_SVC_NtGdiMimeGpuGetSurface:
         v[0] = a[0];
-        v[1] = (ULONG_PTR)&surface;
-        ULONG ok = (ULONG)MxCallService(number, v);
-        PULONG out = ptr32(a[1]);
-        if (ok && out) {
-            out[0] = (ULONG)(ULONG_PTR)surface.Window;
-            out[1] = surface.HostWindow;
-            out[2] = (ULONG)surface.X;
-            out[3] = (ULONG)surface.Y;
-            out[4] = surface.Width;
-            out[5] = surface.Height;
-            out[6] = surface.Order;
-            out[7] = (ULONG)surface.Visible.left;
-            out[8] = (ULONG)surface.Visible.top;
-            out[9] = (ULONG)surface.Visible.right;
-            out[10] = (ULONG)surface.Visible.bottom;
-            out[11] = surface.Stamp;
-        }
-        return ok;
-    }
+        v[1] = a[1];
+        return (ULONG)MxCallService(number, v);
     case MIME_SVC_NtGdiMimeAudioCreate: {
         PVOID base = nullptr;
         ULONG index = 0;

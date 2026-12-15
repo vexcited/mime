@@ -1,0 +1,23 @@
+LIBRARY ext-ms-win-core-win32k-flipmgr-l1-1-1.dll
+EXPORTS
+    NtFlipObjectAddContent DATA
+    NtFlipObjectAddPoolBuffer DATA
+    NtFlipObjectConsumerAcquirePresent DATA
+    NtFlipObjectConsumerAdjustUsageReference DATA
+    NtFlipObjectConsumerBeginProcessPresent DATA
+    NtFlipObjectConsumerEndProcessPresent DATA
+    NtFlipObjectConsumerPostMessage DATA
+    NtFlipObjectConsumerQueryBufferInfo DATA
+    NtFlipObjectCreate DATA
+    NtFlipObjectDisconnectEndpoint DATA
+    NtFlipObjectEnablePresentStatisticsType DATA
+    NtFlipObjectOpen DATA
+    NtFlipObjectPresentCancel DATA
+    NtFlipObjectQueryBufferAvailableEvent DATA
+    NtFlipObjectQueryEndpointConnected DATA
+    NtFlipObjectQueryLostEvent DATA
+    NtFlipObjectQueryNextMessageToProducer DATA
+    NtFlipObjectReadNextMessageToProducer DATA
+    NtFlipObjectRemoveContent DATA
+    NtFlipObjectRemovePoolBuffer DATA
+    NtFlipObjectSetContent DATA

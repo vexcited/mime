@@ -876,6 +876,11 @@ typedef struct W32THREAD {
     ULONG DpiHosting;      /* the DPI hosting behavior of the thread, 0 default and 1 mixed. */
     KEYBOARD_LAYOUT *Layout; /* the keyboard layout that is active in the thread, null for the one of the host. */
     WCHAR DeadChar;          /* the dead key typed last under a layout with tables, which waits for its letter. */
+    HANDLE CoreMsgIocp;
+    HANDLE CoreMsgUserIocp;
+    PVOID CoreMsgIocpObj;
+    HWND CoreMsgHwnd[2];
+    volatile LONG CoreMsgWakePosted;
 } W32THREAD;
 
 /* caller job restrictions, JOB_OBJECT_UILIMIT_*. */
@@ -980,6 +985,10 @@ static inline W32THREAD *W32InputOwner(W32THREAD *t)
     return t->InputShare ? t->InputShare : t;
 }
 void QueueWake(W32THREAD *t, ULONG bits);
+#define COREMSG_CALLER_ANY 0x80000000u
+void CoreMsgDrain(W32THREAD *t, ULONG caller_slot);
+void CoreMsgWakeThread(W32THREAD *t);
+void CoreMsgDestroyThread(W32THREAD *t);
 BOOLEAN QueuePost(W32THREAD *t, HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 /* the clock's offset changed: every top level window is told with WM_TIMECHANGE. */
 void NTAPI W32TimeChange(void);
@@ -1825,5 +1834,8 @@ void AtomDelete(ATOM atom);
 /* user mode pointer helpers. */
 NTSTATUS W32CaptureString(PUNICODE_STRING user, PWSTR *out, SIZE_T *chars);
 #define W32Probe(...) ((void)0)
+const MIME_SYSIMAGE_CALL *KmtSystemImageCalls(ULONG *count);
+BOOLEAN W32DispatchInitialize(WIN32_CALLOUTS *callouts);
+BOOLEAN W32DispatchFastAllowed(ULONG number);
 
 #endif

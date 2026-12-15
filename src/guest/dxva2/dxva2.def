@@ -1,6 +1,6 @@
-; the exports of dxva2.dll of windows with their ordinals, less the one that is not documented.
 LIBRARY dxva2.dll
 EXPORTS
+    GetPhysicalMonitorFromTarget @1
     CapabilitiesRequestAndCapabilitiesReply @2
     DXVA2CreateDirect3DDeviceManager9 @3
     DXVA2CreateVideoService @4

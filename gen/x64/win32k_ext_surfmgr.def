@@ -1,0 +1,21 @@
+LIBRARY ext-ms-win-core-win32k-surfmgr-l1-1-1.dll
+EXPORTS
+    NtBindCompositionSurface DATA
+    NtConfirmCompositionSurfaceIndependentFlipEntry DATA
+    NtCreateCompositionSurfaceHandle DATA
+    NtNotifyPresentToCompositionSurface DATA
+    NtOpenCompositionSurfaceDirtyRegion DATA
+    NtOpenCompositionSurfaceRealizationInfo DATA
+    NtOpenCompositionSurfaceSectionInfo DATA
+    NtQueryCompositionSurfaceBinding DATA
+    NtQueryCompositionSurfaceFrameRate DATA
+    NtQueryCompositionSurfaceHDRMetaData DATA
+    NtQueryCompositionSurfaceRenderingRealization DATA
+    NtQueryCompositionSurfaceStatistics DATA
+    NtSetCompositionSurfaceAnalogExclusive DATA
+    NtSetCompositionSurfaceBufferUsage DATA
+    NtSetCompositionSurfaceDirectFlipState DATA
+    NtSetCompositionSurfaceIndependentFlipInfo DATA
+    NtSetCompositionSurfaceStatistics DATA
+    NtUnBindCompositionSurface DATA
+    NtValidateCompositionSurfaceHandle DATA

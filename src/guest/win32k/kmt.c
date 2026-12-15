@@ -10,6 +10,12 @@ NTKERNELAPI extern MimeBootInfo *HalBootInfo;
 #ifndef KEY_QUERY_VALUE
 #define KEY_QUERY_VALUE 0x0001
 #endif
+#ifndef REG_SZ
+#define REG_SZ 1
+#endif
+#ifndef REG_MULTI_SZ
+#define REG_MULTI_SZ 7
+#endif
 
 #define KMTQAITYPE_UMDRIVERPRIVATE 0
 #define KMTQAITYPE_UMDRIVERNAME 1
@@ -74,11 +80,123 @@ NTKERNELAPI extern MimeBootInfo *HalBootInfo;
 /* KMT_DRIVERVERSION_WDDM_3_2 for every adapter but the basic display, which windows keeps at 1.3. */
 #define WDDM_3_2 3200
 #define WDDM_1_3 1300
-/* the version of d3d10warp.dll, 10.0.26100.9818. */
-#define WARP_VERSION 0x000A000065F4265Aull
-#define LUID_GPU 0xD3D0u
-#define LUID_WARP 0xD3D8u
-#define LUID_BASIC_DISPLAY 0xD3D9u
+static ULONG64 g_warp_version;
+
+static ULONG64 kmt_warp_version(void)
+{
+  ULONG64 cached = __atomic_load_n(&g_warp_version, __ATOMIC_ACQUIRE);
+  if (cached)
+    return cached;
+  ULONG64 ver = 0;
+  UNICODE_STRING path;
+  RtlInitUnicodeString(&path, L"\\SystemRoot\\System32\\d3d10warp.dll");
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &path,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                             nullptr, nullptr);
+  IO_STATUS_BLOCK iosb = {};
+  HANDLE h = nullptr;
+  if (NT_SUCCESS(ZwCreateFile(&h, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb,
+                              nullptr, 0, FILE_SHARE_READ, FILE_OPEN,
+                              FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0))) {
+    PUCHAR hdr = ExAllocatePool2(POOL_FLAG_PAGED, 4096, 'prwM');
+    if (hdr) {
+      LARGE_INTEGER off = {};
+      if (NT_SUCCESS(ZwReadFile(h, nullptr, nullptr, nullptr, &iosb, hdr, 4096,
+                                &off, nullptr)) &&
+          iosb.Information >= 0x40 && hdr[0] == 'M' && hdr[1] == 'Z') {
+        ULONG lfanew = *(ULONG *)(hdr + 0x3C);
+        if (lfanew + 24 <= iosb.Information &&
+            *(ULONG *)(hdr + lfanew) == 0x00004550u) {
+          USHORT nsec = *(USHORT *)(hdr + lfanew + 6);
+          USHORT opt = *(USHORT *)(hdr + lfanew + 20);
+          ULONG sec_off = lfanew + 24 + opt;
+          for (USHORT i = 0; i < nsec && sec_off + 40 <= iosb.Information;
+               i++, sec_off += 40) {
+            if (memcmp(hdr + sec_off, ".rsrc\0", 6))
+              continue;
+            ULONG rsize = *(ULONG *)(hdr + sec_off + 16);
+            ULONG roff = *(ULONG *)(hdr + sec_off + 20);
+            if (rsize >= 52 && rsize <= 256 * 1024) {
+              PUCHAR rsrc = ExAllocatePool2(POOL_FLAG_PAGED, rsize, 'prwM');
+              if (rsrc) {
+                LARGE_INTEGER ro = {.QuadPart = (LONGLONG)roff};
+                if (NT_SUCCESS(ZwReadFile(h, nullptr, nullptr, nullptr, &iosb,
+                                          rsrc, rsize, &ro, nullptr))) {
+                  for (ULONG p = 0; p + 52 <= iosb.Information; p += 4) {
+                    if (*(ULONG *)(rsrc + p) == 0xFEEF04BDu) {
+                      ULONG ms = *(ULONG *)(rsrc + p + 8);
+                      ULONG ls = *(ULONG *)(rsrc + p + 12);
+                      if (ms || ls) {
+                        ver = ((ULONG64)ms << 32) | ls;
+                        break;
+                      }
+                    }
+                  }
+                }
+                ExFreePool(rsrc);
+              }
+            }
+            break;
+          }
+        }
+      }
+      ExFreePool(hdr);
+    }
+    ZwClose(h);
+  }
+  if (!ver)
+    ver = MimeDefaultWarpVersion();
+  ULONG64 expected = 0;
+  if (__atomic_compare_exchange_n(&g_warp_version, &expected, ver, FALSE,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return ver;
+  return expected;
+}
+
+static ULONG g_luid_base;
+
+static ULONG kmt_luid_base(void)
+{
+  ULONG base = __atomic_load_n(&g_luid_base, __ATOMIC_ACQUIRE);
+  if (base)
+    return base;
+  ULONG64 mix = 0xCBF29CE484222325ull;
+  if (HalBootInfo) {
+    mix ^= HalBootInfo->boot_counter ^ HalBootInfo->boot_filetime ^
+      HalBootInfo->install_filetime;
+    for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
+      mix ^= ((ULONG64)HalBootInfo->gpus[i].vendor << 32) |
+        HalBootInfo->gpus[i].device;
+      mix = (mix * 0x9E3779B97F4A7C15ull) ^ HalBootInfo->gpus[i].slot;
+    }
+  }
+  mix ^= mix >> 33;
+  mix *= 0xFF51AFD7ED558CCDull;
+  mix ^= mix >> 33;
+  ULONG chosen = (((ULONG)mix & 0x000EFF00u) + 0x00010000u) |
+    ((ULONG)(mix >> 16) & 0xF0u);
+  ULONG expected = 0;
+  if (__atomic_compare_exchange_n(&g_luid_base, &expected, chosen, FALSE,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return chosen;
+  return expected;
+}
+
+static ULONG kmt_luid_gpu(ULONG index)
+{
+  return kmt_luid_base() + index;
+}
+
+static ULONG kmt_luid_warp(void)
+{
+  return kmt_luid_base() + MIME_BOOT_GPUS;
+}
+
+static ULONG kmt_luid_basic(void)
+{
+  return kmt_luid_base() + MIME_BOOT_GPUS + 1;
+}
 
 typedef struct KMT_ADAPTER {
     ULONG Luid;
@@ -115,6 +233,26 @@ typedef struct KMT_QUERYADAPTERINFO {
     UINT Size;
 } KMT_QUERYADAPTERINFO;
 
+static const WCHAR *gpu_umd_name(ULONG vendor, ULONG version, BOOLEAN wow64)
+{
+  switch (vendor) {
+  case 0x10DE:
+    return wow64 ? L"nvldumd.dll" : L"nvldumdx.dll";
+  case 0x1002:
+    if (version == 3)
+      return wow64 ? L"amdxc32.dll" : L"amdxc64.dll";
+    return wow64 ? L"aticfx32.dll" : L"aticfx64.dll";
+  case 0x8086:
+    if (version == 0)
+      return wow64 ? L"igdumdim32.dll" : L"igdumdim64.dll";
+    if (version == 3)
+      return wow64 ? L"igd12umd32.dll" : L"igd12umd64.dll";
+    return wow64 ? L"igd10iumd32.dll" : L"igd10iumd64.dll";
+  default:
+    return L"d3d10warp.dll";
+  }
+}
+
 static void basic(KMT_ADAPTER *a, ULONG luid, ULONG type, ULONG wddm, const WCHAR *name)
 {
     memset(a, 0, sizeof(*a));
@@ -124,7 +262,7 @@ static void basic(KMT_ADAPTER *a, ULONG luid, ULONG type, ULONG wddm, const WCHA
     a->Device = 0x8C;
     a->Bus = 3;
     a->Wddm = wddm;
-    a->UmdVersion = WARP_VERSION;
+    a->UmdVersion = kmt_warp_version();
     a->Umd = L"d3d10warp.dll";
     a->Place[0] = ~0u;
     a->Place[1] = a->Place[2] = 0xFFFF;
@@ -140,60 +278,45 @@ static void basic(KMT_ADAPTER *a, ULONG luid, ULONG type, ULONG wddm, const WCHA
  */
 static ULONG adapters(KMT_ADAPTER *list)
 {
-    ULONG n = 0;
-#if defined(__aarch64__)
+  ULONG n = 0;
+  if (!HalBootInfo->gpu_count) {
+    basic(&list[n], kmt_luid_basic(),
+          ADAPTER_DISPLAY | ADAPTER_POST | ADAPTER_ACG, WDDM_1_3,
+          L"Microsoft Basic Render Driver");
+    list[n].Place[0] = 0;
+    list[n].Place[1] = 3;
+    list[n].Place[2] = 0;
+    list[n++].Key = 0;
+  }
+  for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
+    const MimeBootGpu *gpu = &HalBootInfo->gpus[i];
     KMT_ADAPTER *a = &list[n++];
     memset(a, 0, sizeof(*a));
-    a->Luid = LUID_GPU;
-    a->Type = ADAPTER_RENDER | ADAPTER_DISPLAY | ADAPTER_ACG;
-    a->Vendor = 0x4D4F4351; /* "QCOM" */
-    a->Device = 0x36334330;
-    a->SubVendor = 0x0C69;
-    a->SubSystem = 0x1028;
-    a->Revision = 0x86;
+    a->Luid = kmt_luid_gpu(i);
+    a->Type = ADAPTER_RENDER | ADAPTER_ACG | (i ? 0 : ADAPTER_DISPLAY);
+    a->Vendor = gpu->vendor;
+    a->Device = gpu->device;
+    a->SubVendor = gpu->subsystem & 0xFFFF;
+    a->SubSystem = gpu->subsystem >> 16;
+    a->Revision = gpu->revision;
+    a->Bus = 3;
+    a->Place[0] = gpu->bus;
+    a->Place[1] = gpu->slot >> 3;
+    a->Place[2] = gpu->slot & 7;
+    a->Key = (LONG)i;
     a->Wddm = WDDM_3_2;
-    a->UmdVersion = (31ull << 48) | (63ull << 16) | 7;
-    a->Umd = L"qcdx11arm64xum.dll";
-    a->Place[0] = ~0u;
-    a->Place[1] = a->Place[2] = 0xFFFF;
-    wcscpy(a->Name, L"Qualcomm(R) Adreno(TM) X1-85 GPU");
-#else
-    if (!HalBootInfo->gpu_count) {
-        basic(&list[n], LUID_BASIC_DISPLAY, ADAPTER_DISPLAY | ADAPTER_POST | ADAPTER_ACG, WDDM_1_3,
-              L"Microsoft Basic Render Driver");
-        /* the vga device of the machine, at device 3 of bus 0. */
-        list[n].Place[0] = 0;
-        list[n].Place[1] = 3;
-        list[n].Place[2] = 0;
-        list[n++].Key = 0;
-    }
-    for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
-        const MimeBootGpu *gpu = &HalBootInfo->gpus[i];
-        KMT_ADAPTER *a = &list[n++];
-        memset(a, 0, sizeof(*a));
-        a->Luid = LUID_GPU + i;
-        a->Type = ADAPTER_RENDER | ADAPTER_ACG | (i ? 0 : ADAPTER_DISPLAY);
-        a->Vendor = gpu->vendor;
-        a->Device = gpu->device;
-        a->SubVendor = gpu->subsystem & 0xFFFF;
-        a->SubSystem = gpu->subsystem >> 16;
-        a->Revision = gpu->revision;
-        a->Bus = 3;
-        a->Place[0] = gpu->bus;
-        a->Place[1] = gpu->slot >> 3;
-        a->Place[2] = gpu->slot & 7;
-        a->Key = (LONG)i;
-        a->Wddm = WDDM_3_2;
-        USHORT parts[4];
-        MimeGpuDriverVersion(gpu->vendor, gpu->driver_version, parts);
-        a->UmdVersion = (ULONG64)parts[0] << 48 | (ULONG64)parts[1] << 32 | (ULONG64)parts[2] << 16 | parts[3];
-        a->Dedicated = gpu->memory;
-        MimeGpuName(gpu->name, a->Name, RTL_NUMBER_OF(a->Name));
-    }
-#endif
-    basic(&list[n++], LUID_WARP, ADAPTER_RENDER | ADAPTER_SOFTWARE | ADAPTER_ACG, WDDM_3_2,
-          L"Microsoft Basic Render Driver");
-    return n;
+    USHORT parts[4];
+    MimeGpuDriverVersion(gpu->vendor, gpu->driver_version, parts);
+    a->UmdVersion = (ULONG64)parts[0] << 48 | (ULONG64)parts[1] << 32 |
+      (ULONG64)parts[2] << 16 | parts[3];
+    a->Umd = gpu_umd_name(gpu->vendor, 2, FALSE);
+    a->Dedicated = gpu->memory;
+    MimeGpuName(gpu->name, a->Name, RTL_NUMBER_OF(a->Name));
+  }
+  basic(&list[n++], kmt_luid_warp(),
+        ADAPTER_RENDER | ADAPTER_SOFTWARE | ADAPTER_ACG, WDDM_3_2,
+        L"Microsoft Basic Render Driver");
+  return n;
 }
 
 static UINT handle_of(ULONG index)
@@ -233,6 +356,12 @@ UINT KmtDefaultAdapterHandle(void)
     return handle_of(0);
 }
 
+ULONG KmtPrimaryAdapterLuid(void)
+{
+  return HalBootInfo && HalBootInfo->gpu_count ? kmt_luid_gpu(0) :
+    kmt_luid_basic();
+}
+
 BOOLEAN KmtAdapterInfoByLuid(ULONG luid, ULONG ids[6], WCHAR name[128], BOOLEAN *software)
 {
     KMT_ADAPTER list[KMT_ADAPTERS];
@@ -269,7 +398,7 @@ typedef struct KMT_ENUMADAPTERS2 {
 } KMT_ENUMADAPTERS2;
 
 /*
- * DxgkEnumAdapters2Impl and DxgkEnumAdapters3Impl of dxgkrnl 26300: no list is told the most adapters a session has,
+ * DxgkEnumAdapters2Impl and DxgkEnumAdapters3Impl of dxgkrnl: no list is told the most adapters a session has,
  * 34, a list too short fails with STATUS_BUFFER_TOO_SMALL and is left as it was, its count too, and a longer one than
  * 34 counts as 34. enum2 lists every adapter with its video sources, one for an adapter that displays. enum3 tells no
  * sources and leaves out the adapters that only display unless its filter asks for them.
@@ -289,41 +418,87 @@ static UINT adapter_infos(KMT_ADAPTERINFO *infos, ULONG64 filter, BOOLEAN source
     return count;
 }
 
-static NTSTATUS enum_adapters(UINT *user_count, KMT_ADAPTERINFO *user_list, UINT room, ULONG64 filter,
-                              BOOLEAN sources)
+static NTSTATUS kmt_copy_in(void *dst, const void *src, SIZE_T len,
+                            BOOLEAN user_mode)
 {
-    UINT count = KMT_SESSION_ADAPTERS;
-    if (user_list) {
-        KMT_ADAPTERINFO infos[KMT_ADAPTERS];
-        count = adapter_infos(infos, filter, sources);
-        if ((room < KMT_SESSION_ADAPTERS ? room : KMT_SESSION_ADAPTERS) < count)
-            return STATUS_BUFFER_TOO_SMALL;
-        if (!NT_SUCCESS(MimeCopyToUser(user_list, infos, count * sizeof(KMT_ADAPTERINFO))))
-            return STATUS_ACCESS_VIOLATION;
-    }
-    return NT_SUCCESS(MimeCopyToUser(user_count, &count, sizeof(count))) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+  if (user_mode)
+    return MimeCopyFromUser(dst, src, len);
+  if (!src && len)
+    return STATUS_ACCESS_VIOLATION;
+  memcpy(dst, src, len);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS kmt_copy_out(void *dst, const void *src, SIZE_T len,
+                             BOOLEAN user_mode)
+{
+  if (user_mode)
+    return MimeCopyToUser(dst, src, len);
+  if (!dst && len)
+    return STATUS_ACCESS_VIOLATION;
+  memcpy(dst, src, len);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS enum_adapters(UINT *out_count, KMT_ADAPTERINFO *out_list,
+                              UINT room, ULONG64 filter, BOOLEAN sources,
+                              BOOLEAN user_mode)
+{
+  UINT count = KMT_SESSION_ADAPTERS;
+  if (out_list) {
+    KMT_ADAPTERINFO infos[KMT_ADAPTERS];
+    count = adapter_infos(infos, filter, sources);
+    if ((room < KMT_SESSION_ADAPTERS ? room : KMT_SESSION_ADAPTERS) < count)
+      return STATUS_BUFFER_TOO_SMALL;
+    if (!NT_SUCCESS(kmt_copy_out(out_list, infos,
+                                 count * sizeof(KMT_ADAPTERINFO), user_mode)))
+      return STATUS_ACCESS_VIOLATION;
+  }
+  return NT_SUCCESS(kmt_copy_out(out_count, &count, sizeof(count), user_mode))
+             ? STATUS_SUCCESS
+             : STATUS_ACCESS_VIOLATION;
+}
+
+static NTSTATUS NTAPI kmt_enum_adapters3_impl(KMT_ENUMADAPTERS3 *arg,
+                                              BOOLEAN user_mode, BOOLEAN a3,
+                                              ULONG wait_reason)
+{
+  (void)a3;
+  (void)wait_reason;
+  KMT_ENUMADAPTERS3 e;
+  if (!arg)
+    return STATUS_INVALID_PARAMETER;
+  if (!NT_SUCCESS(kmt_copy_in(&e, arg, sizeof(e), user_mode)))
+    return STATUS_ACCESS_VIOLATION;
+  if (e.Filter & ~FILTER_BITS)
+    return STATUS_INVALID_PARAMETER;
+  return enum_adapters(&arg->NumAdapters, e.Adapters, e.NumAdapters, e.Filter,
+                       FALSE, user_mode);
 }
 
 NTSTATUS NTAPI NtDxgkEnumAdapters3(KMT_ENUMADAPTERS3 *user)
 {
-    KMT_ENUMADAPTERS3 e;
-    if (!user)
-        return STATUS_INVALID_PARAMETER;
-    if (!NT_SUCCESS(MimeCopyFromUser(&e, user, sizeof(e))))
-        return STATUS_ACCESS_VIOLATION;
-    if (e.Filter & ~FILTER_BITS)
-        return STATUS_INVALID_PARAMETER;
-    return enum_adapters(&user->NumAdapters, e.Adapters, e.NumAdapters, e.Filter, FALSE);
+  return kmt_enum_adapters3_impl(user, TRUE, TRUE, 6);
+}
+
+static NTSTATUS NTAPI kmt_enum_adapters2_impl(KMT_ENUMADAPTERS2 *arg,
+                                              BOOLEAN user_mode, BOOLEAN a3,
+                                              ULONG wait_reason)
+{
+  (void)a3;
+  (void)wait_reason;
+  KMT_ENUMADAPTERS2 e;
+  if (!arg)
+    return STATUS_INVALID_PARAMETER;
+  if (!NT_SUCCESS(kmt_copy_in(&e, arg, sizeof(e), user_mode)))
+    return STATUS_ACCESS_VIOLATION;
+  return enum_adapters(&arg->NumAdapters, e.Adapters, e.NumAdapters,
+                       FILTER_DISPLAY_ONLY, TRUE, user_mode);
 }
 
 NTSTATUS NTAPI NtGdiDdDDIEnumAdapters2(KMT_ENUMADAPTERS2 *user)
 {
-    KMT_ENUMADAPTERS2 e;
-    if (!user)
-        return STATUS_INVALID_PARAMETER;
-    if (!NT_SUCCESS(MimeCopyFromUser(&e, user, sizeof(e))))
-        return STATUS_ACCESS_VIOLATION;
-    return enum_adapters(&user->NumAdapters, e.Adapters, e.NumAdapters, FILTER_DISPLAY_ONLY, TRUE);
+  return kmt_enum_adapters2_impl(user, TRUE, TRUE, 6);
 }
 
 #define KMT_ENUM_ADAPTERS 16
@@ -335,35 +510,53 @@ typedef struct KMT_ENUMADAPTERS {
 MIME_STATIC_ASSERT(KMT_ADAPTERS <= KMT_ENUM_ADAPTERS, "adapters of the first list");
 
 /*
- * DxgkEnumAdaptersImpl of dxgkrnl 26300: the adapters of the second list in sixteen places written whole, the unused
+ * DxgkEnumAdaptersImpl of dxgkrnl: the adapters of the second list in sixteen places written whole, the unused
  * ones as zeros. a list that cannot be written is a wrong parameter.
  */
 NTSTATUS NTAPI NtGdiDdDDIEnumAdapters(KMT_ENUMADAPTERS *user)
 {
-    KMT_ENUMADAPTERS e = {0};
-    if (!user)
-        return STATUS_INVALID_PARAMETER;
-    e.NumAdapters = adapter_infos(e.Adapters, FILTER_DISPLAY_ONLY, TRUE);
-    return NT_SUCCESS(MimeCopyToUser(user, &e, sizeof(e))) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+  KMT_ENUMADAPTERS e = {0};
+  if (!user)
+    return STATUS_INVALID_PARAMETER;
+  e.NumAdapters = adapter_infos(e.Adapters, FILTER_DISPLAY_ONLY, TRUE);
+  return NT_SUCCESS(MimeCopyToUser(user, &e, sizeof(e)))
+             ? STATUS_SUCCESS
+             : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI kmt_open_adapter_from_luid_impl(PVOID arg,
+                                                      BOOLEAN user_mode)
+{
+  struct {
+    LUID AdapterLuid;
+    UINT Adapter;
+  } open;
+  if (!arg)
+    return STATUS_INVALID_PARAMETER;
+  if (!NT_SUCCESS(kmt_copy_in(&open, arg, sizeof(open), user_mode)))
+    return STATUS_ACCESS_VIOLATION;
+  KMT_ADAPTER list[KMT_ADAPTERS];
+  ULONG count = adapters(list);
+  for (ULONG i = 0; i < count; i++) {
+    if (open.AdapterLuid.LowPart == list[i].Luid &&
+        !open.AdapterLuid.HighPart) {
+      open.Adapter = handle_of(i);
+      return NT_SUCCESS(kmt_copy_out(arg, &open, sizeof(open), user_mode))
+                 ? STATUS_SUCCESS
+                 : STATUS_ACCESS_VIOLATION;
+    }
+  }
+  return STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI kmt_open_adapter_from_luid_internal(PVOID arg)
+{
+  return kmt_open_adapter_from_luid_impl(arg, FALSE);
 }
 
 NTSTATUS NTAPI NtGdiDdDDIOpenAdapterFromLuid(PVOID user)
 {
-    struct {
-        LUID AdapterLuid;
-        UINT Adapter;
-    } open;
-    if (!NT_SUCCESS(MimeCopyFromUser(&open, user, sizeof(open))))
-        return STATUS_ACCESS_VIOLATION;
-    KMT_ADAPTER list[KMT_ADAPTERS];
-    ULONG count = adapters(list);
-    for (ULONG i = 0; i < count; i++) {
-        if (open.AdapterLuid.LowPart == list[i].Luid && !open.AdapterLuid.HighPart) {
-            open.Adapter = handle_of(i);
-            return NT_SUCCESS(MimeCopyToUser(user, &open, sizeof(open))) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
-        }
-    }
-    return STATUS_INVALID_PARAMETER;
+  return kmt_open_adapter_from_luid_impl(user, TRUE);
 }
 
 #define COMPUTE_ARRIVAL L"#{1024e4c9-47c9-48d3-b4a8-f9df78523b53}"
@@ -400,34 +593,40 @@ static BOOLEAN instance_slot(PCWSTR instance, ULONG chars, ULONG slot)
  * the adapter the device of an instance runs: warp on the root device of the basic render driver, the basic display
  * adapter on the pci vga device when the host gives no gpu, else the gpu whose hardware id begins the instance.
  */
-static LONG adapter_of_instance(PCWSTR instance, ULONG chars, const KMT_ADAPTER *list, ULONG count)
+static LONG adapter_of_instance(PCWSTR instance, ULONG chars,
+                                const KMT_ADAPTER *list, ULONG count)
 {
-    for (ULONG i = 0; i < count; i++)
-        if (list[i].Luid == LUID_WARP && instance_starts(instance, chars, L"ROOT\\BasicRender\\"))
-            return (LONG)i;
-    if (!instance_starts(instance, chars, L"PCI\\"))
-        return -1;
-#if !defined(__aarch64__)
-    if (!HalBootInfo->gpu_count)
-        return list[0].Luid == LUID_BASIC_DISPLAY ? 0 : -1;
-    LONG found = -1;
-    ULONG matches = 0;
-    for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
-        const MimeBootGpu *gpu = &HalBootInfo->gpus[i];
-        WCHAR id[64];
-        _snwprintf(id, RTL_NUMBER_OF(id), L"PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X\\", gpu->vendor, gpu->device,
-                   gpu->subsystem, gpu->revision & 0xFF);
-        if (!instance_starts(instance, chars, id))
-            continue;
-        /* two gpus of one model are told apart by their slot. */
-        if (!matches++ || instance_slot(instance, chars, gpu->slot))
-            found = (LONG)i;
-    }
-    for (ULONG i = 0; found >= 0 && i < count; i++)
-        if (list[i].Luid == LUID_GPU + (ULONG)found)
-            return (LONG)i;
-#endif
+  ULONG warp_luid = kmt_luid_warp();
+  for (ULONG i = 0; i < count; i++) {
+    if (list[i].Luid == warp_luid &&
+        instance_starts(instance, chars, L"ROOT\\BasicRender\\"))
+      return (LONG)i;
+  }
+  if (!instance_starts(instance, chars, L"PCI\\"))
     return -1;
+  if (!HalBootInfo->gpu_count)
+    return list[0].Luid == kmt_luid_basic() ? 0 : -1;
+  LONG found = -1;
+  ULONG matches = 0;
+  for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
+    const MimeBootGpu *gpu = &HalBootInfo->gpus[i];
+    WCHAR id[64];
+    _snwprintf(id, RTL_NUMBER_OF(id),
+               L"PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X\\",
+               gpu->vendor, gpu->device, gpu->subsystem, gpu->revision & 0xFF);
+    if (!instance_starts(instance, chars, id))
+      continue;
+    if (!matches++ || instance_slot(instance, chars, gpu->slot))
+      found = (LONG)i;
+  }
+  if (found >= 0) {
+    ULONG target_luid = kmt_luid_gpu((ULONG)found);
+    for (ULONG i = 0; i < count; i++) {
+      if (list[i].Luid == target_luid)
+        return (LONG)i;
+    }
+  }
+  return -1;
 }
 
 /* the handle at 8 and the luid at 12 of D3DKMT_OPENADAPTERFROMDEVICENAME, written one after the other as dxgkrnl does. */
@@ -438,7 +637,7 @@ static NTSTATUS write_open(PVOID user, const UINT *adapter, const LUID *luid)
 }
 
 /*
- * D3DKMTOpenAdapterFromDeviceName, as DxgkOpenAdapterFromDeviceName of dxgkrnl 26300 answers it: a name of at most 255
+ * D3DKMTOpenAdapterFromDeviceName, as DxgkOpenAdapterFromDeviceName of dxgkrnl answers it: a name of at most 255
  * characters, \\?\ taken as \??\, that is the compute or display arrival interface of an adapter, ignoring case, opens
  * that adapter. any other name is STATUS_INVALID_PARAMETER with the request left as it was; an empty one passes, as it
  * equals the partition interfaces no adapter here has, and fails to open with both outputs zeroed. measured on windows.
@@ -490,17 +689,29 @@ NTSTATUS NTAPI NtGdiDdDDIOpenAdapterFromDeviceName(PVOID user)
     return write_open(user, &open.Adapter, &open.AdapterLuid);
 }
 
+static NTSTATUS NTAPI kmt_close_adapter_impl(const UINT *arg, BOOLEAN user_mode)
+{
+  UINT handle;
+  KMT_ADAPTER a;
+  if (!arg)
+    return STATUS_INVALID_PARAMETER;
+  if (!NT_SUCCESS(kmt_copy_in(&handle, arg, sizeof(handle), user_mode)))
+    return STATUS_ACCESS_VIOLATION;
+  return lookup(handle, &a) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI kmt_close_adapter_internal(const UINT *arg)
+{
+  return kmt_close_adapter_impl(arg, FALSE);
+}
+
 NTSTATUS NTAPI NtGdiDdDDICloseAdapter(const UINT *user)
 {
-    UINT handle;
-    KMT_ADAPTER a;
-    if (!NT_SUCCESS(MimeCopyFromUser(&handle, user, sizeof(handle))))
-        return STATUS_ACCESS_VIOLATION;
-    return lookup(handle, &a) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+  return kmt_close_adapter_impl(user, TRUE);
 }
 
 /*
- * D3DKMTIsFeatureEnabled, as dxgkrnl 26300 answers it on a desktop with no overrides: {adapter, feature, result}, of
+ * D3DKMTIsFeatureEnabled, as dxgkrnl answers it on a desktop with no overrides: {adapter, feature, result}, of
  * which only the result is written. the top four bits of a feature are its category. adapter 0 asks the features of
  * the system, and a feature known only to adapters is a wrong parameter then. an adapter answers like a driver with
  * none of the feature interface, hardware scheduling or a flip queue. a feature nobody knows is 0, and no error.
@@ -512,8 +723,13 @@ NTSTATUS NTAPI NtGdiDdDDICloseAdapter(const UINT *user)
 #define FEATURE_ADAPTER_ONLY 0xFFFFFFFFu /* known to adapters alone: a wrong parameter for the system. */
 
 static const ULONG g_driver_features[50] = {
-    [0 ... 49] = FEATURE_KNOWN, [3] = FEATURE_DRIVER_ON, [5] = FEATURE_DRIVER_ON,
-    [34] = FEATURE_ON,          [35] = FEATURE_ON,       [36] = FEATURE_ON,
+  [0 ... 2] = FEATURE_KNOWN,
+  [3] = FEATURE_DRIVER_ON,
+  [4] = FEATURE_KNOWN,
+  [5] = FEATURE_DRIVER_ON,
+  [6 ... 33] = FEATURE_KNOWN,
+  [34 ... 36] = FEATURE_ON,
+  [37 ... 49] = FEATURE_KNOWN,
 };
 static const ULONG g_os_features[10] = {FEATURE_ON,        FEATURE_KNOWN, FEATURE_KNOWN, FEATURE_ON,    FEATURE_SUPPORTED,
                                         FEATURE_ON,        FEATURE_ON,    FEATURE_KNOWN, FEATURE_KNOWN, FEATURE_KNOWN};
@@ -560,19 +776,25 @@ NTSTATUS NTAPI NtDxgkIsFeatureEnabled(UINT *user)
     return NT_SUCCESS(MimeCopyToUser(&user[2], &result, sizeof(result))) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
-static NTSTATUS answer_q(UINT type, PVOID data, UINT size, const void *value, UINT length)
+static NTSTATUS answer_q(UINT type, PVOID data, UINT size, const void *value,
+                         UINT length, BOOLEAN user_mode)
 {
-    (void)type;
-    if (size != length)
-        return STATUS_INVALID_PARAMETER;
-    return NT_SUCCESS(MimeCopyToUser(data, value, length)) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+  (void)type;
+  if (size != length)
+    return STATUS_INVALID_PARAMETER;
+  return NT_SUCCESS(kmt_copy_out(data, value, length, user_mode))
+             ? STATUS_SUCCESS
+             : STATUS_ACCESS_VIOLATION;
 }
 
-static NTSTATUS answer(PVOID data, UINT size, const void *value, UINT length)
+static NTSTATUS answer(PVOID data, UINT size, const void *value, UINT length,
+                       BOOLEAN user_mode)
 {
-    if (size != length)
-        return STATUS_INVALID_PARAMETER;
-    return NT_SUCCESS(MimeCopyToUser(data, value, length)) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+  if (size != length)
+    return STATUS_INVALID_PARAMETER;
+  return NT_SUCCESS(kmt_copy_out(data, value, length, user_mode))
+             ? STATUS_SUCCESS
+             : STATUS_ACCESS_VIOLATION;
 }
 
 NTKERNELAPI NTSTATUS NTAPI ZwOpenKey(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes);
@@ -616,7 +838,7 @@ static NTSTATUS registry_value(const KMT_ADAPTER *a, PCWSTR value, WCHAR *out)
 }
 
 /*
- * DpiQueryAdapterRegistryInfo of dxgkrnl 26300: the adapter, bios, dac and chip strings of the driver key. a string
+ * DpiQueryAdapterRegistryInfo of dxgkrnl: the adapter, bios, dac and chip strings of the driver key. a string
  * that is not there stays empty, and with none of them the answer is that nothing was found.
  */
 static NTSTATUS registry_info(const KMT_ADAPTER *a, WCHAR *info)
@@ -637,22 +859,95 @@ static NTSTATUS registry_info(const KMT_ADAPTER *a, WCHAR *info)
     return status == STATUS_OBJECT_NAME_NOT_FOUND && found ? STATUS_SUCCESS : status;
 }
 
-static NTSTATUS engine_query(const KMT_ADAPTER *a, ULONG type, PVOID data, UINT size);
+static BOOLEAN registry_umd_name(const KMT_ADAPTER *a, ULONG version,
+                                 BOOLEAN wow64, WCHAR out[260])
+{
+  if (a->Key < 0)
+    return FALSE;
+  WCHAR path[160];
+  _snwprintf(
+      path, RTL_NUMBER_OF(path) - 1,
+      L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Class\\"
+      L"{4d36e968-e325-11ce-bfc1-08002be10318}\\%04d",
+      (int)a->Key);
+  path[RTL_NUMBER_OF(path) - 1] = 0;
+  UNICODE_STRING name;
+  OBJECT_ATTRIBUTES oa;
+  HANDLE key;
+  RtlInitUnicodeString(&name, path);
+  InitializeObjectAttributes(&oa, &name,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr,
+                             nullptr);
+  if (!NT_SUCCESS(ZwOpenKey(&key, KEY_QUERY_VALUE, &oa)))
+    return FALSE;
+  struct {
+    ULONG title, type, size;
+    WCHAR data[512];
+  } info;
+  ULONG got = 0;
+  RtlInitUnicodeString(&name,
+                       wow64 ? L"UserModeDriverNameWow"
+                             : L"UserModeDriverName");
+  NTSTATUS status = ZwQueryValueKey(key, &name, 2, &info, sizeof(info), &got);
+  ZwClose(key);
+  if (!NT_SUCCESS(status) ||
+      (info.type != REG_MULTI_SZ && info.type != REG_SZ) ||
+      info.size < sizeof(WCHAR))
+    return FALSE;
+  ULONG chars = info.size / sizeof(WCHAR);
+  if (chars > RTL_NUMBER_OF(info.data))
+    chars = RTL_NUMBER_OF(info.data);
+  ULONG pos = 0;
+  for (ULONG idx = 0; idx < version && pos < chars; idx++) {
+    while (pos < chars && info.data[pos])
+      pos++;
+    if (pos < chars)
+      pos++;
+  }
+  if (pos >= chars || !info.data[pos])
+    return FALSE;
+  ULONG len = 0;
+  while (pos + len < chars && info.data[pos + len])
+    len++;
+  if (!len || len >= 260 ||
+      (len == 2 && info.data[pos] == L'<' && info.data[pos + 1] == L'>'))
+    return FALSE;
+  memcpy(out, info.data + pos, len * sizeof(WCHAR));
+  out[len] = 0;
+  return TRUE;
+}
 
-static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const KMT_ADAPTER *a_in);
+static NTSTATUS engine_query(const KMT_ADAPTER *a, ULONG type, PVOID data,
+                             UINT size, BOOLEAN user_mode);
+
+static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in,
+                                        const KMT_ADAPTER *a_in,
+                                        BOOLEAN user_mode);
+
+static NTSTATUS NTAPI kmt_query_adapter_info_impl(
+    const KMT_QUERYADAPTERINFO *arg, BOOLEAN user_mode, PVOID adapter)
+{
+  if (!arg || (adapter && user_mode))
+    return STATUS_INVALID_PARAMETER;
+  KMT_QUERYADAPTERINFO q;
+  KMT_ADAPTER a;
+  if (!NT_SUCCESS(kmt_copy_in(&q, arg, sizeof(q), user_mode)))
+    return STATUS_ACCESS_VIOLATION;
+  if (!q.Data || !q.Size)
+    return STATUS_INVALID_PARAMETER;
+  if (!lookup(q.Adapter, &a))
+    return STATUS_INVALID_PARAMETER;
+  return query_adapter_info_impl(&q, &a, user_mode);
+}
 
 NTSTATUS NTAPI NtGdiDdDDIQueryAdapterInfo(const KMT_QUERYADAPTERINFO *user)
 {
-    KMT_QUERYADAPTERINFO q;
-    KMT_ADAPTER a;
-    if (!NT_SUCCESS(MimeCopyFromUser(&q, user, sizeof(q))))
-        return STATUS_ACCESS_VIOLATION;
-    if (!lookup(q.Adapter, &a))
-        return STATUS_INVALID_PARAMETER;
-    return query_adapter_info_impl(&q, &a);
+  return kmt_query_adapter_info_impl(user, TRUE, nullptr);
 }
 
-static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const KMT_ADAPTER *a_in)
+static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in,
+                                        const KMT_ADAPTER *a_in,
+                                        BOOLEAN user_mode)
 {
     KMT_QUERYADAPTERINFO q = *q_in;
     KMT_ADAPTER a = *a_in;
@@ -664,7 +959,9 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const 
         if (!zero)
             return STATUS_NO_MEMORY;
         memset(zero, 0, q.Size);
-        NTSTATUS st = NT_SUCCESS(MimeCopyToUser(q.Data, zero, q.Size)) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+        NTSTATUS st = NT_SUCCESS(kmt_copy_out(q.Data, zero, q.Size, user_mode))
+                          ? STATUS_SUCCESS
+                          : STATUS_ACCESS_VIOLATION;
         ExFreePool(zero);
         return st;
     }
@@ -683,11 +980,11 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const 
         }
         b[6] = (UCHAR)((b[6] & 0x0Fu) | 0x40u);
         b[8] = (UCHAR)((b[8] & 0x3Fu) | 0x80u);
-        return answer(q.Data, q.Size, b, sizeof(b));
+        return answer(q.Data, q.Size, b, sizeof(b), user_mode);
     }
     case KMTQAITYPE_FLIPQUEUEINFO: {
         ULONG fq[3] = {3, 0, 0};
-        return answer(q.Data, q.Size, fq, sizeof(fq));
+        return answer(q.Data, q.Size, fq, sizeof(fq), user_mode);
     }
     case KMTQAITYPE_CURRENTDISPLAYMODE: {
         struct {
@@ -695,7 +992,9 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const 
             UINT Width, Height, Format, IntegerRefreshRate, RefreshNum, RefreshDen;
             UINT ScanLineOrdering, Orientation, FixedOutput, Flags, Flags2;
         } dm = {};
-        if (q.Size != sizeof(dm) || !NT_SUCCESS(MimeCopyFromUser(&dm.VidPnSourceId, q.Data, sizeof(UINT))))
+        if (q.Size != sizeof(dm) ||
+            !NT_SUCCESS(kmt_copy_in(&dm.VidPnSourceId, q.Data, sizeof(UINT),
+                                    user_mode)))
             return STATUS_INVALID_PARAMETER;
         SURFACE *disp = GdiDisplayBitmap();
         MIME_MONITOR_INFO mon = {};
@@ -716,24 +1015,24 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const 
         dm.ScanLineOrdering = 1;
         dm.Orientation = 1;
         dm.Flags = 1;
-        return answer_q(q.Type, q.Data, q.Size, &dm, sizeof(dm));
+        return answer_q(q.Type, q.Data, q.Size, &dm, sizeof(dm), user_mode);
     }
     case KMTQAITYPE_VIRTUALADDRESSINFO: {
         ULONG va = 1; /* VirtualAddressSupported = 1 */
-        return answer(q.Data, q.Size, &va, sizeof(va));
+        return answer(q.Data, q.Size, &va, sizeof(va), user_mode);
     }
     case KMTQAITYPE_WDDM_1_2_CAPS: {
         ULONG caps[3] = {0, 0, 0}; /* PreemptionCaps (8) + Flags (4) = 12 bytes */
-        return answer_q(q.Type, q.Data, q.Size, caps, sizeof(caps));
+        return answer_q(q.Type, q.Data, q.Size, caps, sizeof(caps), user_mode);
     }
     case KMTQAITYPE_WDDM_1_3_CAPS: {
         ULONG caps = 0;
-        return answer(q.Data, q.Size, &caps, sizeof(caps));
+        return answer(q.Data, q.Size, &caps, sizeof(caps), user_mode);
     }
     case KMTQAITYPE_WDDM_2_0_CAPS: {
         /* Support64BitAtomics(0x1) | GpuMmuSupported(0x2) | SupportContextlessPresent(0x10) | SupportSurfaceless(0x20) */
         ULONG caps = 0x33u;
-        return answer(q.Data, q.Size, &caps, sizeof(caps));
+        return answer(q.Data, q.Size, &caps, sizeof(caps), user_mode);
     }
     case KMTQAITYPE_WDDM_2_7_CAPS:
     case KMTQAITYPE_WDDM_2_9_CAPS:
@@ -755,45 +1054,48 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const 
     case KMTQAITYPE_MPOKERNELCAPS_SUPPORT:
     case KMTQAITYPE_MULTIPLANEOVERLAY_STRETCH_SUPPORT: {
         ULONG zero = 0;
-        return answer_q(q.Type, q.Data, q.Size, &zero, sizeof(zero));
+        return answer_q(q.Type, q.Data, q.Size, &zero, sizeof(zero), user_mode);
     }
     case KMTQAITYPE_WDDM_3_0_CAPS: {
         if (q.Size == 1) {
             UCHAR z = 0;
-            return answer_q(q.Type, q.Data, q.Size, &z, 1);
+            return answer_q(q.Type, q.Data, q.Size, &z, 1, user_mode);
         }
         ULONG zero = 0;
-        return answer_q(q.Type, q.Data, q.Size, &zero, sizeof(zero));
+        return answer_q(q.Type, q.Data, q.Size, &zero, sizeof(zero), user_mode);
     }
     case KMTQAITYPE_HYBRID_DLIST_DLL_SUPPORT: {
         if (q.Size == 80) {
             UCHAR z[80] = {};
-            return answer_q(q.Type, q.Data, q.Size, z, sizeof(z));
+            return answer_q(q.Type, q.Data, q.Size, z, sizeof(z), user_mode);
         }
         ULONG zero = 0;
-        return answer_q(q.Type, q.Data, q.Size, &zero, sizeof(zero));
+        return answer_q(q.Type, q.Data, q.Size, &zero, sizeof(zero), user_mode);
     }
     case KMTQAITYPE_MULTIPLANEOVERLAY_HUD_SUPPORT: {
         ULONG hud[3] = {0, 0, 0};
-        return answer(q.Data, q.Size, hud, sizeof(hud));
+        return answer(q.Data, q.Size, hud, sizeof(hud), user_mode);
     }
     case KMTQAITYPE_CROSSADAPTERRESOURCE_SUPPORT: {
         ULONG tier[2] = {2, 0}; /* D3DKMT_CROSSADAPTERRESOURCE_SUPPORT_TIER_TEXTURE */
-        return answer_q(q.Type, q.Data, q.Size, tier, sizeof(tier));
+        return answer_q(q.Type, q.Data, q.Size, tier, sizeof(tier), user_mode);
     }
     case KMTQAITYPE_KMD_DRIVER_VERSION:
-        return answer(q.Data, q.Size, &a.UmdVersion, sizeof(a.UmdVersion));
+        return answer(q.Data, q.Size, &a.UmdVersion, sizeof(a.UmdVersion),
+                      user_mode);
     case KMTQAITYPE_QUERY_GPUMMU_CAPS: {
         struct {
             UINT PhysicalAdapterIndex;
             UINT Flags;
             UINT VirtualAddressBitCount;
         } mmu = {};
-        if (q.Size != sizeof(mmu) || !NT_SUCCESS(MimeCopyFromUser(&mmu.PhysicalAdapterIndex, q.Data, sizeof(UINT))))
+        if (q.Size != sizeof(mmu) ||
+            !NT_SUCCESS(kmt_copy_in(&mmu.PhysicalAdapterIndex, q.Data,
+                                    sizeof(UINT), user_mode)))
             return STATUS_INVALID_PARAMETER;
         mmu.Flags = 0x7u; /* ReadOnlyMemorySupported | NoExecuteMemorySupported | CacheCoherentMemorySupported */
         mmu.VirtualAddressBitCount = 40;
-        return answer(q.Data, q.Size, &mmu, sizeof(mmu));
+        return answer(q.Data, q.Size, &mmu, sizeof(mmu), user_mode);
     }
     case KMTQAITYPE_GETSEGMENTGROUPSIZE: {
         struct {
@@ -806,7 +1108,9 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const 
             ULONG64 NonLocalMemory;
             ULONG64 NonBudgetMemory;
         } sg = {};
-        if (q.Size != sizeof(sg) || !NT_SUCCESS(MimeCopyFromUser(&sg.PhysicalAdapterIndex, q.Data, sizeof(UINT))))
+        if (q.Size != sizeof(sg) ||
+            !NT_SUCCESS(kmt_copy_in(&sg.PhysicalAdapterIndex, q.Data,
+                                    sizeof(UINT), user_mode)))
             return STATUS_INVALID_PARAMETER;
         ULONG64 phys_ram = HalBootInfo->phys_ram_size ? HalBootInfo->phys_ram_size : HalBootInfo->ram_size;
         ULONG64 shared = phys_ram / 2;
@@ -814,14 +1118,14 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const 
         sg.LegacySharedSystem = shared;
         sg.LocalMemory = a.Dedicated ? a.Dedicated : shared;
         sg.NonLocalMemory = shared;
-        return answer(q.Data, q.Size, &sg, sizeof(sg));
+        return answer(q.Data, q.Size, &sg, sizeof(sg), user_mode);
     }
     case KMTQAITYPE_ADAPTERTYPE:
     case KMTQAITYPE_ADAPTERTYPE_RENDER:
-        return answer(q.Data, q.Size, &a.Type, sizeof(ULONG));
+        return answer(q.Data, q.Size, &a.Type, sizeof(ULONG), user_mode);
     case KMTQAITYPE_ADAPTERADDRESS:
     case KMTQAITYPE_ADAPTERADDRESS_RENDER:
-        return answer(q.Data, q.Size, a.Place, sizeof(a.Place));
+        return answer(q.Data, q.Size, a.Place, sizeof(a.Place), user_mode);
     case KMTQAITYPE_ADAPTERREGISTRYINFO: {
         if (q.Size != REGISTRY_INFO_BYTES || !q.Data)
             return STATUS_INVALID_PARAMETER;
@@ -830,21 +1134,23 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const 
             return STATUS_NO_MEMORY;
         NTSTATUS status = registry_info(&a, strings);
         if (NT_SUCCESS(status))
-            status = answer(q.Data, q.Size, strings, REGISTRY_INFO_BYTES);
+            status = answer(q.Data, q.Size, strings, REGISTRY_INFO_BYTES,
+                            user_mode);
         ExFreePool(strings);
         return status;
     }
     case KMTQAITYPE_NODEMETADATA:
     case KMTQAITYPE_NODEPERFDATA:
     case KMTQAITYPE_ADAPTERPERFDATA:
-        return engine_query(&a, q.Type, q.Data, q.Size);
+        return engine_query(&a, q.Type, q.Data, q.Size, user_mode);
     case KMTQAITYPE_PHYSICALADAPTERCOUNT: {
         ULONG one = 1;
-        return answer(q.Data, q.Size, &one, sizeof(one));
+        return answer(q.Data, q.Size, &one, sizeof(one), user_mode);
     }
     case KMTQAITYPE_PHYSICALADAPTERDEVICEIDS: {
         ULONG ids[7];
-        if (q.Size != sizeof(ids) || !NT_SUCCESS(MimeCopyFromUser(ids, q.Data, sizeof(ULONG))))
+        if (q.Size != sizeof(ids) ||
+            !NT_SUCCESS(kmt_copy_in(ids, q.Data, sizeof(ULONG), user_mode)))
             return STATUS_INVALID_PARAMETER;
         if (ids[0])
             return STATUS_INVALID_PARAMETER;
@@ -854,44 +1160,57 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const 
         ids[4] = a.SubSystem;
         ids[5] = a.Revision;
         ids[6] = a.Bus;
-        return answer(q.Data, q.Size, ids, sizeof(ids));
+        return answer(q.Data, q.Size, ids, sizeof(ids), user_mode);
     }
     case KMTQAITYPE_UMD_DRIVER_VERSION:
-        return answer(q.Data, q.Size, &a.UmdVersion, sizeof(a.UmdVersion));
+        return answer(q.Data, q.Size, &a.UmdVersion, sizeof(a.UmdVersion),
+                      user_mode);
     case KMTQAITYPE_GETSEGMENTSIZE: {
         ULONG64 phys_ram = HalBootInfo->phys_ram_size ? HalBootInfo->phys_ram_size : HalBootInfo->ram_size;
         ULONG64 sizes[3] = {a.Dedicated, 0, phys_ram / 2};
-        return answer(q.Data, q.Size, sizes, sizeof(sizes));
+        return answer(q.Data, q.Size, sizes, sizeof(sizes), user_mode);
     }
     case KMTQAITYPE_DRIVERVERSION:
     case KMTQAITYPE_DRIVERVERSION_RENDER: {
         ULONG version = q.Type == KMTQAITYPE_DRIVERVERSION_RENDER ? WDDM_3_2 : a.Wddm;
-        return answer(q.Data, q.Size, &version, sizeof(version));
+        return answer(q.Data, q.Size, &version, sizeof(version), user_mode);
     }
     case KMTQAITYPE_CHECKDRIVERUPDATESTATUS:
     case KMTQAITYPE_CHECKDRIVERUPDATESTATUS_RENDER: {
         ULONG none = 0;
-        return answer(q.Data, q.Size, &none, sizeof(none));
+        return answer(q.Data, q.Size, &none, sizeof(none), user_mode);
     }
     case KMTQAITYPE_DRIVER_DESCRIPTION: {
         WCHAR name[128] = {};
         if (q.Size < sizeof(name))
             return STATUS_INVALID_PARAMETER;
         wcscpy(name, (a.Type & ADAPTER_SOFTWARE) || a.Vendor == 0x1414 ? L"Microsoft Basic Render Driver" : a.Name);
-        return NT_SUCCESS(MimeCopyToUser(q.Data, name, sizeof(name))) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+        return NT_SUCCESS(kmt_copy_out(q.Data, name, sizeof(name), user_mode))
+                   ? STATUS_SUCCESS
+                   : STATUS_ACCESS_VIOLATION;
     }
     case KMTQAITYPE_UMDRIVERNAME: {
-        struct {
-            ULONG Version;
-            WCHAR File[260];
-        } umd;
-        /* the gpus have no user mode driver of their own, mime's runtimes are theirs. */
-        if (!a.Umd || q.Size != sizeof(umd) || !NT_SUCCESS(MimeCopyFromUser(&umd.Version, q.Data, sizeof(ULONG))) ||
-            umd.Version > 3)
-            return STATUS_INVALID_PARAMETER;
-        memset(umd.File, 0, sizeof(umd.File));
-        wcscpy(umd.File, a.Umd);
-        return answer(q.Data, q.Size, &umd, sizeof(umd));
+      struct {
+        ULONG Version;
+        WCHAR File[260];
+      } umd;
+      if (q.Size != sizeof(umd) ||
+          !NT_SUCCESS(kmt_copy_in(&umd.Version, q.Data, sizeof(ULONG),
+                                  user_mode)) ||
+          umd.Version > 3)
+        return STATUS_INVALID_PARAMETER;
+      memset(umd.File, 0, sizeof(umd.File));
+      BOOLEAN wow64 =
+          PsGetProcessWow64Process(PsGetCurrentProcess()) != nullptr;
+      if (!registry_umd_name(&a, umd.Version, wow64, umd.File)) {
+        const WCHAR *name = (a.Key >= 0 && a.Vendor != 0x1414)
+                                ? gpu_umd_name(a.Vendor, umd.Version, wow64)
+                                : a.Umd;
+        if (!name)
+          return STATUS_INVALID_PARAMETER;
+        wcscpy(umd.File, name);
+      }
+      return answer(q.Data, q.Size, &umd, sizeof(umd), user_mode);
     }
     default:
         /* as windows refuses a type an adapter has no answer for. */
@@ -900,14 +1219,14 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in, const 
 }
 
 /*
- * D3DKMTQueryStatistics, as dxgkrnl 26300 and dxgmms2 answer it. the request is 0x328 bytes, the result the 0x308 at
+ * D3DKMTQueryStatistics, as dxgkrnl and dxgmms2 answer it. the request is 0x328 bytes, the result the 0x308 at
  * +0x18, written back only on success. Mime has no video memory manager or scheduler, so every counter is 0 and only
  * the shape of each adapter shows. no process
  * creates a dxgkrnl device here, so the queries about a process on an adapter fail as they do on windows without one.
  */
 #define QS_SIZE 0x328
 #define QS_RESULT 0x18
-#define QS_INPUT 0x320
+#define QS_INPUT_OFFSET 0x320
 
 enum {
     QS_ADAPTER, QS_PROCESS, QS_PROCESS_ADAPTER, QS_SEGMENT, QS_PROCESS_SEGMENT, QS_NODE, QS_PROCESS_NODE,
@@ -968,19 +1287,20 @@ static void shape_of(const KMT_ADAPTER *a, KMT_SHAPE *s)
 #define ENGINE_3D 1
 
 /*
- * what dxgkrnl 26300 tells of the engines: every node is a 3d engine named 3DNode and its number, under an io mmu,
+ * what dxgkrnl tells of the engines: every node is a 3d engine named 3DNode and its number, under an io mmu,
  * where the driver names none. the frequencies, voltages, fan and temperature are the driver's: the basic drivers
  * have none and refuse, and a gpu's are zeros, Mime reads none of them from the host. an adapter that only displays
  * is answered by the basic render driver, as for the statistics. measured on windows 11 for the basic adapters.
  */
-static NTSTATUS engine_query(const KMT_ADAPTER *a, ULONG type, PVOID data, UINT size)
+static NTSTATUS engine_query(const KMT_ADAPTER *a, ULONG type, PVOID data,
+                             UINT size, BOOLEAN user_mode)
 {
     KMT_ADAPTER list[KMT_ADAPTERS];
     KMT_SHAPE s;
     UCHAR in[NODEMETADATA_SIZE];
     UINT wanted = type == KMTQAITYPE_NODEMETADATA ? NODEMETADATA_SIZE
                   : type == KMTQAITYPE_NODEPERFDATA ? NODEPERFDATA_SIZE : ADAPTERPERFDATA_SIZE;
-    if (size != wanted || !NT_SUCCESS(MimeCopyFromUser(in, data, wanted)))
+    if (size != wanted || !NT_SUCCESS(kmt_copy_in(in, data, wanted, user_mode)))
         return STATUS_INVALID_PARAMETER;
     if (!(a->Type & ADAPTER_RENDER))
         a = &list[adapters(list) - 1];
@@ -1009,7 +1329,7 @@ static NTSTATUS engine_query(const KMT_ADAPTER *a, ULONG type, PVOID data, UINT 
         memset(in + 4, 0, wanted - 4);
         break;
     }
-    return answer(data, size, in, wanted);
+    return answer(data, size, in, wanted, user_mode);
 }
 
 static const KMT_ADAPTER *adapter_by_luid(const KMT_ADAPTER *list, ULONG count, LUID luid)
@@ -1025,8 +1345,8 @@ static NTSTATUS query_statistics(const UCHAR *in, const KMT_ADAPTER *a, PUCHAR o
     KMT_SHAPE s;
     shape_of(a, &s);
     ULONG type = *(const ULONG *)in;
-    ULONG id = *(const ULONG *)(in + QS_INPUT);
-    USHORT physical = *(const USHORT *)(in + QS_INPUT), second = *(const USHORT *)(in + QS_INPUT + 2);
+    ULONG id = *(const ULONG *)(in + QS_INPUT_OFFSET);
+    USHORT physical = *(const USHORT *)(in + QS_INPUT_OFFSET), second = *(const USHORT *)(in + QS_INPUT_OFFSET + 2);
     switch (type) {
     case QS_ADAPTER:
     case QS_ADAPTER2:
@@ -1088,37 +1408,78 @@ static NTSTATUS query_statistics(const UCHAR *in, const KMT_ADAPTER *a, PUCHAR o
     }
 }
 
+static NTSTATUS NTAPI kmt_query_statistics_internal(PVOID arg,
+                                                    BOOLEAN user_mode)
+{
+  UCHAR request[QS_SIZE];
+  if (!arg ||
+      !NT_SUCCESS(kmt_copy_in(request, arg, sizeof(request), user_mode)))
+    return STATUS_INVALID_PARAMETER;
+  UCHAR result[QS_INPUT_OFFSET - QS_RESULT];
+  memset(result, 0, sizeof(result));
+  KMT_ADAPTER list[KMT_ADAPTERS];
+  ULONG count = adapters(list);
+  LUID luid;
+  memcpy(&luid, request + 4, sizeof(luid));
+  const KMT_ADAPTER *a = adapter_by_luid(list, count, luid);
+  if (!a)
+    return STATUS_INVALID_PARAMETER;
+  HANDLE process = *(HANDLE *)(request + 0x10);
+  if (process) {
+    PEPROCESS target;
+    KPROCESSOR_MODE mode = user_mode ? UserMode : KernelMode;
+    if (!NT_SUCCESS(ObReferenceObjectByHandle(
+            process, PROCESS_QUERY_INFORMATION, PsProcessType, mode,
+            (PVOID *)&target, nullptr)))
+      return STATUS_INVALID_PARAMETER;
+    BOOLEAN exiting = PsGetProcessExitStatus(target) != STATUS_PENDING;
+    ObDereferenceObject(target);
+    if (exiting)
+      return STATUS_INVALID_PARAMETER;
+  }
+  if (!(a->Type & ADAPTER_RENDER))
+    a = &list[count - 1];
+  NTSTATUS status = query_statistics(request, a, result);
+  if (!NT_SUCCESS(status))
+    return status;
+  return NT_SUCCESS(kmt_copy_out((PUCHAR)arg + QS_RESULT, result,
+                                 sizeof(result), user_mode))
+             ? STATUS_SUCCESS
+             : STATUS_INVALID_PARAMETER;
+}
+
 NTSTATUS NTAPI NtGdiDdDDIQueryStatistics(PVOID user)
 {
-    UCHAR request[QS_SIZE];
-    if (!NT_SUCCESS(MimeCopyFromUser(request, user, sizeof(request))))
-        return STATUS_INVALID_PARAMETER;
-    UCHAR result[QS_INPUT - QS_RESULT];
-    memset(result, 0, sizeof(result));
-    KMT_ADAPTER list[KMT_ADAPTERS];
-    ULONG count = adapters(list);
-    LUID luid;
-    memcpy(&luid, request + 4, sizeof(luid));
-    const KMT_ADAPTER *a = adapter_by_luid(list, count, luid);
-    if (!a)
-        return STATUS_INVALID_PARAMETER;
-    HANDLE process = *(HANDLE *)(request + 0x10);
-    if (process) {
-        PEPROCESS target;
-        if (!NT_SUCCESS(ObReferenceObjectByHandle(process, PROCESS_QUERY_INFORMATION, PsProcessType, UserMode,
-                                                  (PVOID *)&target, nullptr)))
-            return STATUS_INVALID_PARAMETER;
-        BOOLEAN exiting = PsGetProcessExitStatus(target) != STATUS_PENDING;
-        ObDereferenceObject(target);
-        if (exiting)
-            return STATUS_INVALID_PARAMETER;
-    }
-    /* a display adapter with no render engine is answered by the basic render driver it is paired with. */
-    if (!(a->Type & ADAPTER_RENDER))
-        a = &list[count - 1];
-    NTSTATUS status = query_statistics(request, a, result);
-    if (!NT_SUCCESS(status))
-        return status;
-    return NT_SUCCESS(MimeCopyToUser((PUCHAR)user + QS_RESULT, result, sizeof(result))) ? STATUS_SUCCESS
-                                                                                         : STATUS_INVALID_PARAMETER;
+  return kmt_query_statistics_internal(user, TRUE);
+}
+
+static const MIME_SYSIMAGE_CALL g_dxgkrnl_calls[] = {
+  {"dxgkrnl.sys", "NtGdiDdDDIEnumAdapters", NtGdiDdDDIEnumAdapters,
+   NtGdiDdDDIEnumAdapters},
+  {"dxgkrnl.sys", "NtGdiDdDDIEnumAdapters2", NtGdiDdDDIEnumAdapters2,
+   kmt_enum_adapters2_impl},
+  {"dxgkrnl.sys", "NtDxgkEnumAdapters3", NtDxgkEnumAdapters3,
+   kmt_enum_adapters3_impl},
+  {"dxgkrnl.sys", "NtGdiDdDDIQueryAdapterInfo", NtGdiDdDDIQueryAdapterInfo,
+   kmt_query_adapter_info_impl},
+  {"dxgkrnl.sys", "NtGdiDdDDICloseAdapter", NtGdiDdDDICloseAdapter,
+   kmt_close_adapter_impl},
+  {"dxgkrnl.sys", "DxgkCloseAdapterInternal", kmt_close_adapter_internal,
+   kmt_close_adapter_impl},
+  {"dxgkrnl.sys", "NtGdiDdDDIOpenAdapterFromLuid",
+   NtGdiDdDDIOpenAdapterFromLuid, kmt_open_adapter_from_luid_impl},
+  {"dxgkrnl.sys", "DxgkOpenAdapterFromLuidInternal",
+   kmt_open_adapter_from_luid_internal, kmt_open_adapter_from_luid_impl},
+  {"dxgkrnl.sys", "NtGdiDdDDIQueryStatistics", NtGdiDdDDIQueryStatistics,
+   kmt_query_statistics_internal},
+  {"dxgkrnl.sys", "NtGdiDdDDIOpenAdapterFromDeviceName",
+   NtGdiDdDDIOpenAdapterFromDeviceName, nullptr},
+  {"dxgkrnl.sys", "NtDxgkIsFeatureEnabled", NtDxgkIsFeatureEnabled, nullptr},
+};
+
+const MIME_SYSIMAGE_CALL *KmtSystemImageCalls(ULONG *count)
+{
+  if (count)
+    *count = RTL_NUMBER_OF(g_dxgkrnl_calls);
+  return g_dxgkrnl_calls;
 }

@@ -1,10 +1,3 @@
-/*
- * WDDM (Windows Display Driver Model) kernel subsystem for win32k.sys.
- *
- * Implements the NtGdiDdDDI* and NtDxgk* kernel thunks consumed by genuine Windows 11
- * dxgi.dll, d3d11.dll, and d3d10warp.dll (via gdi32.dll -> gdi32full.dll -> win32u.dll).
- * Struct layouts and sizes are verified against Windows 11 26300.9457 dxgkrnl.sys.
- */
 #include "win32k.h"
 
 NTKERNELAPI extern MimeBootInfo *HalBootInfo;
@@ -36,7 +29,7 @@ BOOLEAN KmtLookupAdapter(UINT handle, LUID *luid, ULONG *type, ULONG64 *dedicate
 UINT KmtDefaultAdapterHandle(void);
 
 /* -------------------------------------------------------------------------
- * Windows 11 26300.9457 x64 D3DKMT ABI structures (with size assertions).
+ * Windows 11 x64 D3DKMT ABI structures (with size assertions).
  * ------------------------------------------------------------------------- */
 
 typedef UINT D3DKMT_HANDLE;
@@ -166,7 +159,6 @@ MIME_STATIC_ASSERT(sizeof(WDDM_CREATEALLOCATION) == 0x48, "D3DKMT_CREATEALLOCATI
 
 #define WDDM_CA_CREATE_RESOURCE      0x00000001u
 #define WDDM_CA_CREATE_SHARED        0x00000002u
-#define WDDM_CA_NON_SECURE           0x00000004u
 #define WDDM_CA_NT_SECURITY_SHARING  0x00000800u
 #define WDDM_CA_STANDARD_ALLOCATION  0x00010000u
 #define WDDM_CA_EXISTING_SYSMEM      0x00020000u
@@ -259,8 +251,6 @@ typedef struct WDDM_SYNCOBJECTINFO2 {
 } WDDM_SYNCOBJECTINFO2;
 MIME_STATIC_ASSERT(sizeof(WDDM_SYNCOBJECTINFO2) == 0x50, "D3DDDI_SYNCHRONIZATIONOBJECTINFO2");
 
-#define WDDM_SYNC_MUTEX                    1u
-#define WDDM_SYNC_SEMAPHORE                2u
 #define WDDM_SYNC_FENCE                    3u
 #define WDDM_SYNC_CPU_NOTIFICATION         4u
 #define WDDM_SYNC_MONITORED_FENCE          5u
@@ -3034,11 +3024,15 @@ NTSTATUS NTAPI NtGdiDdDDIEscape(PVOID user)
     return STATUS_SUCCESS;
 }
 
-static void wddm_wait_vblank_60hz(void)
+static void wddm_wait_vblank(UINT source)
 {
-    /* Pace callers to 60Hz (~16.667ms) so VSync threads (e.g. Chromium) do not busy-spin. */
-    LARGE_INTEGER interval = {.QuadPart = -166667ll};
-    KeDelayExecutionThread(UserMode, FALSE, &interval);
+  MIME_MONITOR_INFO monitor;
+  UINT hz = MonitorGet(source, &monitor) && monitor.RefreshHz
+    ? monitor.RefreshHz : W32Display.RefreshHz;
+  if (!hz)
+    hz = 60;
+  LARGE_INTEGER interval = {.QuadPart = -((10000000ll + hz / 2) / hz)};
+  KeDelayExecutionThread(UserMode, FALSE, &interval);
 }
 
 NTSTATUS NTAPI NtGdiDdDDIWaitForVerticalBlankEvent(PVOID user)
@@ -3046,7 +3040,7 @@ NTSTATUS NTAPI NtGdiDdDDIWaitForVerticalBlankEvent(PVOID user)
     WDDM_WAITVBLANK req;
     if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
         return STATUS_INVALID_PARAMETER;
-    wddm_wait_vblank_60hz();
+    wddm_wait_vblank(req.VidPnSourceId);
     return STATUS_SUCCESS;
 }
 
@@ -3055,7 +3049,7 @@ NTSTATUS NTAPI NtGdiDdDDIWaitForVerticalBlankEvent2(PVOID user)
     WDDM_WAITVBLANK2 req;
     if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
         return STATUS_INVALID_PARAMETER;
-    wddm_wait_vblank_60hz();
+    wddm_wait_vblank(req.VidPnSourceId);
     return STATUS_SUCCESS;
 }
 

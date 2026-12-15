@@ -224,7 +224,7 @@ BOOL NTAPI NtGdiMimeGpuGetSurface(HDC hdc, MIME_GPU_SURFACE *user_surface)
     DC *dc = DcLookup(hdc);
     WND *w = dc ? dc->Window : nullptr;
     if (w) {
-        s.Window = WndHandle(w);
+        s.Window = (ULONG)(ULONG_PTR)WndHandle(w);
         s.Width = (ULONG)(w->ClientRect.right - w->ClientRect.left);
         s.Height = (ULONG)(w->ClientRect.bottom - w->ClientRect.top);
         *WndEdit(w, Flags) |= WNDF_PRESENTS;

@@ -467,7 +467,7 @@ enum {
 };
 
 /*
- * what user32 hands NtUserSetCursorIconDataEx, read from the pinned user32 of 26300 and the win32kfull of 26100.
+ * what user32 hands NtUserSetCursorIconDataEx.
  * an animated cursor sets CURSORF_ACON and points Frames at one buffer: the handles of its frames, then at
  * RateOffset bytes the jiffies of each step, then at SequenceOffset bytes the frame of each step.
  */
@@ -779,7 +779,7 @@ typedef struct MIME_PRESENT_LAYER {
 
 /* where a window dc renders in its host window, see mime/gpu.h. */
 typedef struct MIME_GPU_SURFACE {
-    HWND Window;
+    ULONG Window;
     ULONG HostWindow; /* 0 while the window is hidden. */
     LONG X, Y;        /* the client area in the host window's surface. */
     ULONG Width, Height;
@@ -787,6 +787,8 @@ typedef struct MIME_GPU_SURFACE {
     RECT Visible;     /* the part of the client area that shows, in the host window's surface. */
     ULONG Stamp;      /* counts what is told of the places of windows: the later has the greater. */
 } MIME_GPU_SURFACE;
+
+static_assert(sizeof(MIME_GPU_SURFACE) == 48);
 
 W32KAPI NTSTATUS NTAPI NtGdiMimeGpuOpen(PVOID *base, PULONG size);
 W32KAPI NTSTATUS NTAPI NtGdiMimeGpuAddBlock(ULONG size, PVOID *base, PULONG index);

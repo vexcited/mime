@@ -6,23 +6,30 @@
 /* what GetQueueStatus answers: the kinds that arrived since the last call in the high word, those waiting in the low. */
 static ULONG queue_status(W32THREAD *t, ULONG flags, BOOL clear)
 {
-    t->LastRead = W32TickCount();
+  t->LastRead = W32TickCount();
+  if (clear) {
     MsgProcessSent(t);
-    ULONG pending = 0;
-    for (PLIST_ENTRY e = t->Posted.Flink; e != &t->Posted; e = e->Flink)
-        pending |= MsgPostedBits(CONTAINING_RECORD(e, QUEUED_MESSAGE, Links));
-    if (t->QuitPosted)
-        pending |= QS_POSTMESSAGE | QS_ALLPOSTMESSAGE;
-    if (!IsListEmpty(&t->Input))
-        pending |= QS_MOUSE | QS_KEY;
-    if (WndFindNeedsPaint(t, nullptr))
-        pending |= QS_PAINT;
-    if (TimerNextDue(t) >= 0 && (LONG64)(KeQueryInterruptTime() / 10000) >= TimerNextDue(t))
-        pending |= QS_TIMER;
-    ULONG r = MAKELONG(t->ChangeBits & flags, pending & flags);
-    if (clear)
-        t->ChangeBits &= ~flags;
-    return r;
+    if (flags & QS_POSTMESSAGE)
+      CoreMsgDrain(t, COREMSG_CALLER_ANY);
+  }
+  ULONG pending = 0;
+  if (!clear && !IsListEmpty(&t->Sent))
+    pending |= QS_SENDMESSAGE;
+  for (PLIST_ENTRY e = t->Posted.Flink; e != &t->Posted; e = e->Flink)
+    pending |= MsgPostedBits(CONTAINING_RECORD(e, QUEUED_MESSAGE, Links));
+  if (t->QuitPosted)
+    pending |= QS_POSTMESSAGE | QS_ALLPOSTMESSAGE;
+  if (!IsListEmpty(&t->Input))
+    pending |= QS_MOUSE | QS_KEY;
+  if (WndFindNeedsPaint(t, nullptr))
+    pending |= QS_PAINT;
+  if (TimerNextDue(t) >= 0 &&
+      (LONG64)(KeQueryInterruptTime() / 10000) >= TimerNextDue(t))
+    pending |= QS_TIMER;
+  ULONG r = MAKELONG(t->ChangeBits & flags, pending & flags);
+  if (clear)
+    t->ChangeBits &= ~flags;
+  return r;
 }
 
 /* the kinds GetQueueStatus takes, measured on windows 11: bits 0 to 8, 10 to 12 and 14; the others are
@@ -57,7 +64,7 @@ DWORD NTAPI NtUserGetQueueStatusReadonly(UINT flags)
 }
 
 /*
- * the routines of NtUserGetThreadState in win32kfull 26300 that user32 asks for: GetInputState is 5,
+ * the routines of NtUserGetThreadState in win32kfull that user32 asks for: GetInputState is 5,
  * GetMessageExtraInfo 7, InSendMessageEx 8, GetMessageTime 9, the foreground check of dialogs 10,
  * HasDeferredKeyboardInput 15 and GetSendMessageThread 16.
  */
@@ -362,7 +369,7 @@ void NTAPI NtUserDisableProcessWindowsGhosting(void)
 {
 }
 
-/* SetProcessMousewheelRoutingMode of win32kbase 26300: 0 follows the system, 1 asks for the focus, 2 for the pointer. */
+/* SetProcessMousewheelRoutingMode of win32kbase: 0 follows the system, 1 asks for the focus, 2 for the pointer. */
 BOOL NTAPI NtUserSetProcessMousewheelRoutingMode(int mode)
 {
     UserEnter();
@@ -435,7 +442,7 @@ BOOL NTAPI NtUserAttachThreadInput(DWORD attach, DWORD to, BOOL do_attach)
 }
 
 /*
- * IsThreadMessageQueueAttached, as win32kfull 26300 answers it: whether the thread shares the caller's input, or with
+ * IsThreadMessageQueueAttached, as win32kfull answers it: whether the thread shares the caller's input, or with
  * no thread whether any other thread shares it. a thread that is not a gui thread is a wrong parameter.
  */
 BOOL NTAPI NtUserThreadMessageQueueAttached(DWORD tid)
@@ -464,7 +471,7 @@ BOOL NTAPI NtUserThreadMessageQueueAttached(DWORD tid)
 }
 
 /*
- * PostQuitMessage, as win32kfull 26300 does it: no message is queued, the thread keeps a quit and its code, a second
+ * PostQuitMessage, as win32kfull does it: no message is queued, the thread keeps a quit and its code, a second
  * call only changes the code. the answer is always TRUE.
  */
 BOOL NTAPI NtUserPostQuitMessage(int code)

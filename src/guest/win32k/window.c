@@ -89,7 +89,7 @@ BOOLEAN WndCoversMonitor(WND *w)
 
 /* coordinates between the awareness of a window and the one of the calling thread. */
 /*
- * NeedsWindowEdge of win32kfull 26300: a modal dialog frame, a thick frame, a dialog frame or a caption raise the edge
+ * NeedsWindowEdge of win32kfull: a modal dialog frame, a thick frame, a dialog frame or a caption raise the edge
  * of a window, unless it has a static edge. the caption counts for programs made for windows 4 and later, which mime
  * takes every program for.
  */
@@ -434,7 +434,7 @@ static void zorder_top_level(WND *w, HWND after)
             WND *above = target;
             for (ULONG pass = 0; pass < 2; pass++)
                 for (ULONG i = 0; i < n; i++)
-                    if (!(list[i]->ExStyle & WS_EX_TOPMOST) == pass) {
+                    if (((list[i]->ExStyle & WS_EX_TOPMOST) == 0) == pass) {
                         link_after(g_desktop, list[i], above);
                         above = list[i];
                     }
@@ -1861,7 +1861,7 @@ void WndCheckMonitorDpi(WND *w)
 
 /*
  * NtUserInheritWindowMonitor: a window takes the monitor of another and follows it from then on, as the list of a
- * combo box takes the monitor of its box, or its own again for none. xxxInheritWindowMonitor of win32kfull 26300
+ * combo box takes the monitor of its box, or its own again for none. xxxInheritWindowMonitor of win32kfull
  * keeps the other window in a property of the window; the desktop and message windows are left alone.
  */
 BOOL NTAPI NtUserInheritWindowMonitor(HWND hwnd, HWND from)
@@ -2105,11 +2105,7 @@ void WndHostSize(WND *w, LONG width, LONG height)
      */
     if (alive(w))
         PaintUpdateNow(w);
-    /*
-     * a maximized window that keeps the size of the work area, as FL Studio's does, overflows a smaller place the
-     * compositor gave it, a tile. it is restored there, as a maximized window dragged off the top of the screen is.
-     * one clamped smaller by its own ptMaxTrackSize fits inside the maximized area and stays maximized.
-     */
+    /* Restore a maximized window only when it overflows its tile. */
     if (alive(w) && (w->Style & WS_MAXIMIZE) && overflows(w, cx, cy)) {
         MsgSend(w, WM_SYSCOMMAND, SC_RESTORE, 0);
         if (alive(w) && !(w->Style & (WS_MAXIMIZE | WS_MINIMIZE)) && !fits(w, cx, cy)) {
@@ -2438,10 +2434,7 @@ void WndFullscreen(WND *w, BOOLEAN enter, const RECT *rect)
         w->FullscreenExStyle = w->ExStyle;
         w->FullscreenRestoreFlags = w->Flags & WNDF_RESTORETOMAX;
         *WndEdit(w, Flags) |= WNDF_FULLSCREEN;
-        /*
-         * preserve application-managed fullscreen styles and bounds. Godot leaves fullscreen if its window no longer
-         * matches the screen.
-         */
+        /* Keep the application's fullscreen bounds and styles. */
         if ((w->Style & WS_CAPTION) != WS_CAPTION && !(w->Style & WS_THICKFRAME)) {
             *WndEdit(w, Flags) |= WNDF_APP_FULLSCREEN;
             if (WndCoversMonitor(w)) {
@@ -2691,7 +2684,7 @@ WND *WndFromPoint(WND *top, POINT pt)
 }
 
 /*
- * ChildWindowFromPoint and ChildWindowFromPointEx, as win32kfull 26300 does it. the point is in the client area of the
+ * ChildWindowFromPoint and ChildWindowFromPointEx, as win32kfull does it. the point is in the client area of the
  * parent, packed in one argument like the one of WindowFromPoint. outside that area or the shape of the parent there
  * is no window. inside, the answer is the first direct child from the top whose window rectangle holds the point and
  * the flags let through, else the parent itself.
@@ -2732,7 +2725,7 @@ HWND NTAPI NtUserChildWindowFromPointEx(HWND hwnd, ULONG_PTR point, UINT flags)
 }
 
 /*
- * RealChildWindowFromPoint, as win32kfull 26300 does it. the point is in the client area of the parent and outside
+ * RealChildWindowFromPoint, as win32kfull does it. the point is in the client area of the parent and outside
  * that area or the shape of the parent there is no window. inside, the answer is the first visible direct child from
  * the top whose window rectangle holds the point, disabled and transparent ones included. a group box, which is a
  * window of the Button class with that style, only answers when no other child is there, and the parent when no
@@ -3172,7 +3165,7 @@ static BOOLEAN cbt_create(WND *w, LPVOID param, HWND parent, int placed[4], PCWS
 }
 
 /*
- * the creation as user32 of 26300.9457 asks for it: the class as the caller named it and the name user32 found for
+ * the creation as user32 asks for it: the class as the caller named it and the name user32 found for
  * its version in the activation context, each a LARGE_STRING or an atom, the name of the window, the usual
  * parameters, then the band of the window, the version of windows the caller was made for with the flags of
  * CreateWindowInternal in its top bits, a value user32 always gives as 0 and the activation context. bit 31 of the
@@ -3241,7 +3234,7 @@ static HWND create_window(DWORD ex_style, PWSTR class_name, ATOM atom, PWSTR ver
     cls->Windows++;
     *WndEdit(w, Proc) = ClassProc(cls, t->Process);
     /*
-     * the list of a combo box has a class of its own, yet ListBoxWndProcWorker of user32 26300 takes a window of
+     * the list of a combo box has a class of its own, yet ListBoxWndProcWorker of user32 takes a window of
      * no kind or a list box alone, and refuses WM_NCCREATE for any other.
      */
     *WndEdit(w, Fnid) = (USHORT)(cls->Fnid == FNID_COMBOLISTBOX ? FNID_LISTBOX : cls->Fnid);
@@ -3592,9 +3585,8 @@ static BOOLEAN follows(LONG moved, LONG pointer)
 }
 
 /*
- * a program that draws its own frame moves and sizes its window by placing it at each move of the mouse while the
- * button is held, as FL Studio does. a host whose compositor alone places windows, as on Wayland, takes the drag over
- * once a step of the window is the step of the pointer, and the button is released for the program. TRUE when it did.
+ * Hand the drag to the compositor when a custom frame tracks the pointer.
+ * Release the button so the application stops moving the window.
  */
 static BOOLEAN host_takes_drag(WND *w, POINT at, POINT size, UINT flags)
 {
@@ -3674,7 +3666,7 @@ BOOL NTAPI NtUserMoveWindow(HWND hwnd, int x, int y, int cx, int cy, BOOL repain
 }
 
 /*
- * BeginDeferWindowPos, DeferWindowPos and EndDeferWindowPos, like win32kfull 26300: a list of positions a thread
+ * BeginDeferWindowPos, DeferWindowPos and EndDeferWindowPos, like win32kfull: a list of positions a thread
  * owns, which the end applies in the order they came and frees. the end answers TRUE whatever it applied. a
  * position for a window band is for the shell alone, as a program has no access to bands.
  */
@@ -3821,7 +3813,7 @@ BOOL NTAPI NtUserEndDeferWindowPosEx(HANDLE hdwp, BOOL async)
 }
 
 /*
- * LockWindowUpdate, like zzzLockWindowUpdate2 of win32kfull 26300: one window of the screen at a time, locked by one
+ * LockWindowUpdate, like zzzLockWindowUpdate2 of win32kfull: one window of the screen at a time, locked by one
  * thread, and a lock or an unlock that changes nothing fails with ERROR_INVALID_PARAMETER. drawing goes on while it is
  * locked, so the unlock paints the window and its children again, which is what windows does with what was drawn.
  */
@@ -3944,7 +3936,7 @@ BOOL NTAPI NtUserClearWindowState(HWND hwnd, DWORD flag)
 }
 
 /*
- * AlterWindowStyle of user32 26300: the scroll bar bits and the low control bits of the style, 0x30023f, change by
+ * AlterWindowStyle of user32: the scroll bar bits and the low control bits of the style, 0x30023f, change by
  * the mask with no message. a window of another process stays as it is and the call still succeeds.
  */
 BOOL NTAPI NtUserAlterWindowStyle(HWND hwnd, DWORD mask, DWORD flags)
@@ -4390,7 +4382,7 @@ HWND NTAPI NtUserFindWindowEx(HWND parent_h, HWND after_h, PUNICODE_STRING user_
     UserEnter();
     HWND result = nullptr;
     WND *parent = parent_h ? WndLookup(parent_h) : WndDesktop();
-    BOOLEAN message = parent_h == HWND_MESSAGE;
+    BOOLEAN message = parent_h == HWND_MESSAGE || (ULONG_PTR)parent_h == 0xFFFFFFFDull;
     if (message)
         parent = WndDesktop();
     if (parent) {
@@ -4409,7 +4401,7 @@ HWND NTAPI NtUserFindWindowEx(HWND parent_h, HWND after_h, PUNICODE_STRING user_
                 continue;
             if (have_name) {
                 PCWSTR text = c->Text ? c->Text : L"";
-                if (wcscmp(text, name))
+                if (_wcsicmp(text, name))
                     continue;
             }
             result = WndHandle(c);
@@ -4424,7 +4416,7 @@ HWND NTAPI NtUserFindWindowEx(HWND parent_h, HWND after_h, PUNICODE_STRING user_
 }
 
 /*
- * NtUserBuildHwndList and InternalBuildHwndList of win32kfull 26300: with no window the top level windows, else with
+ * NtUserBuildHwndList and InternalBuildHwndList of win32kfull: with no window the top level windows, else with
  * children asked the windows under it depth first, and without them the window itself and the siblings after it. a
  * thread or a desktop given starts from the window of the desktop. the flag that leaves out immersive windows has none
  * to leave out in mime. the list is the z order from the top, hidden, disabled and owned windows included, message
@@ -4448,12 +4440,12 @@ NTSTATUS NTAPI NtUserBuildHwndList(HDESK desktop, HWND parent_h, BOOL children, 
         UserLeave();
         return STATUS_INVALID_PARAMETER;
     }
-    if (thread || desktop)
-        root = WndDesktop();
+    BOOLEAN from_desktop = !root || thread || desktop;
     WND *c;
     BOOLEAN recurse = FALSE;
-    if (!root) {
+    if (from_desktop) {
         c = WndDesktop() ? WndDesktop()->FirstChild : nullptr;
+        recurse = children != 0;
     } else if (children) {
         c = root->FirstChild;
         recurse = TRUE;
@@ -4633,7 +4625,7 @@ HWND NTAPI NtUserSetFocus(HWND hwnd)
     return old;
 }
 
-/* SetForegroundWindow, which user32 26300 passes straight through. the rule is the one MIME_HWND_SETFOREGROUND had. */
+/* SetForegroundWindow, which user32 passes straight through. the rule is the one MIME_HWND_SETFOREGROUND had. */
 BOOL NTAPI NtUserSetForegroundWindow(HWND hwnd)
 {
     UserEnter();
@@ -4654,8 +4646,8 @@ BOOL NTAPI NtUserSetForegroundWindow(HWND hwnd)
 }
 
 /*
- * AllowSetForegroundWindow and LockSetForegroundWindow, which user32 26300 passes straight through. every process may
- * take the foreground here, so what is left is the answers windows 11 26300 gives a caller that may, measured on
+ * AllowSetForegroundWindow and LockSetForegroundWindow, which user32 passes straight through. every process may
+ * take the foreground here, so what is left is the answers windows 11 gives a caller that may, measured on
  * windows: any process or one that has windows, and a lock that is taken or given once.
  */
 #define ASFW_ANY ((DWORD)-1)
@@ -4691,7 +4683,7 @@ BOOL NTAPI NtUserLockSetForegroundWindow(UINT code)
 }
 
 /*
- * SetProcessLaunchForegroundPolicy, as win32kbase 26300 checks it. 0 keeps the rule of a program a click launched, 1
+ * SetProcessLaunchForegroundPolicy, as win32kbase checks it. 0 keeps the rule of a program a click launched, 1
  * refuses the process the foreground and 2 grants it, and 4 added keeps the entry past the first start. the caller
  * needs PROCESS_SET_INFORMATION and the process must not have started its windows. windows keeps ten entries for the
  * start of the windows of their processes; every process may take the foreground here, so an entry only waits for
@@ -4763,7 +4755,7 @@ void WndLaunchPolicyDone(PEPROCESS process, BOOLEAN exited)
 }
 
 /*
- * SetAdditionalForegroundBoostProcesses, as win32kbase 26300 checks it: a top level window of the caller names up to 32
+ * SetAdditionalForegroundBoostProcesses, as win32kbase checks it: a top level window of the caller names up to 32
  * processes that share its foreground boost, each opened for PROCESS_SET_INFORMATION, and any failure is a wrong
  * parameter. a new list replaces the old one and an empty list clears it, which fails when there was none. mime gives
  * no process a foreground boost, so the list is only kept.
@@ -4840,7 +4832,7 @@ BOOL NTAPI NtUserSetAdditionalForegroundBoostProcesses(HWND hwnd, DWORD count, H
 }
 
 /*
- * SetWindowDisplayAffinity and GetWindowDisplayAffinity, as win32kfull 26300 checks them. a top level window of the
+ * SetWindowDisplayAffinity and GetWindowDisplayAffinity, as win32kfull checks them. a top level window of the
  * caller's process takes 0 or a value with WDA_MONITOR or the bit of WDA_EXCLUDEFROMCAPTURE, and keeps it whole.
  * windows also needs the window composed, which every top level window is here. any process may read the value of a
  * top level window.
@@ -4880,14 +4872,14 @@ BOOL NTAPI NtUserGetWindowDisplayAffinity(HWND hwnd, DWORD *user_affinity)
 }
 
 /*
- * ChangeWindowMessageFilterEx, as win32kfull 26300 checks it. a window of the caller's process lets a message in from
+ * ChangeWindowMessageFilterEx, as win32kfull checks it. a window of the caller's process lets a message in from
  * a process of lower integrity, stops letting it in, or forgets every message it let in. a caller of low integrity may
  * not. the answer's status tells what the window already did, and when a message is refused but still comes in by a
  * rule of the system. mime does not hold messages back between integrities, so the list is only kept.
  */
 #define SECURITY_MANDATORY_LOW_RID 0x1000
 
-/* the messages every process may send across integrities, IsMessageAlwaysAllowedAcrossIL of win32kfull 26300. */
+/* the messages every process may send across integrities, IsMessageAlwaysAllowedAcrossIL of win32kfull. */
 static BOOLEAN always_allowed(UINT msg)
 {
     static const USHORT list[] = {WM_NULL, WM_MOVE, WM_SIZE, WM_GETTEXT, WM_GETTEXTLENGTH, WM_GETHOTKEY, WM_GETICON,
@@ -5004,7 +4996,7 @@ static BOOLEAN transparent_to(WND *w, POINT at)
 }
 
 /*
- * WindowFromPoint, which user32 26300 passes straight through: the point comes by value, both halves in the first
+ * WindowFromPoint, which user32 passes straight through: the point comes by value, both halves in the first
  * argument of a 64-bit caller. the answer is the deepest visible window there, in the units of the caller. as
  * xxxDCEWindowHitTestIndirect does, the windows of the calling thread are asked with WM_NCHITTEST, and one that answers
  * HTTRANSPARENT passes the point to the sibling under it, or to its parent, top level windows included. measured on
@@ -5047,7 +5039,7 @@ HWND NTAPI NtUserWindowFromPoint(ULONG_PTR point, ULONG_PTR second)
     return found;
 }
 
-/* DWP_GetIcon of win32kfull 26300: the window's own icons, ICON_SMALL without the copy win32k made. */
+/* DWP_GetIcon of win32kfull: the window's own icons, ICON_SMALL without the copy win32k made. */
 HICON WndGetIcon(WND *w, WPARAM kind)
 {
     if (kind > 2) {
@@ -5084,7 +5076,7 @@ static void make_small_copy(WND *w)
 }
 
 /*
- * xxxDWP_SetIcon of win32kfull 26300: ICON_SMALL sets the small icon and the others the large one. a large icon
+ * xxxDWP_SetIcon of win32kfull: ICON_SMALL sets the small icon and the others the large one. a large icon
  * without a small one gets a copy at the small size, which the window owns; 3 makes both copies again.
  */
 HICON WndSetIcon(WND *w, WPARAM kind, HICON icon, BOOLEAN *redraw)
@@ -5119,7 +5111,7 @@ HICON WndSetIcon(WND *w, WPARAM kind, HICON icon, BOOLEAN *redraw)
     return old;
 }
 
-/* HasCaptionIcon of win32kfull 26300: any caption but a tool window's, a dialog frame only with an icon of its own. */
+/* HasCaptionIcon of win32kfull: any caption but a tool window's, a dialog frame only with an icon of its own. */
 static BOOLEAN caption_icon(const WND *w)
 {
     if (w->ExStyle & WS_EX_TOOLWINDOW)
@@ -5130,7 +5122,7 @@ static BOOLEAN caption_icon(const WND *w)
 }
 
 /*
- * GetTitleBarInfo, as NtUserGetTitleBarInfo and xxxCommonGetTitleBarInfo of win32kfull 26300: the 44 bytes of
+ * GetTitleBarInfo, as NtUserGetTitleBarInfo and xxxCommonGetTitleBarInfo of win32kfull: the 44 bytes of
  * TITLEBARINFO, ERROR_INVALID_PARAMETER for another size. the title bar is the window less its border, one caption
  * high, after the icon, in the units of the caller. a button the style has not is invisible, or unavailable when the
  * other one of minimize and maximize is there. measured on windows.
@@ -5182,7 +5174,7 @@ BOOL NTAPI NtUserGetTitleBarInfo(HWND hwnd, TITLEBARINFO *user)
 }
 
 /*
- * SetShellWindow and SetShellWindowEx, as NtUserSetShellWindowEx and RegisterShell of win32kfull 26300 do them: a window
+ * SetShellWindow and SetShellWindowEx, as NtUserSetShellWindowEx and RegisterShell of win32kfull do them: a window
  * of the calling process becomes the shell window of the desktop if there is none, top level, without an owner and not
  * topmost, and goes to the bottom for good. GetShellWindow of user32 reads it from the desktop information, see
  * deskheap.c. the desktop is what the machine shows, so the shell window has no surface and no window of the host.
@@ -5244,7 +5236,7 @@ HWND NTAPI NtUserSetActiveWindow(HWND hwnd)
 }
 
 /*
- * what EndDialog calls once an ownerless dialog is hidden, as win32kfull 26300 does it: the input of the caller, and so
+ * what EndDialog calls once an ownerless dialog is hidden, as win32kfull does it: the input of the caller, and so
  * every thread attached to it, has no active window and no focus any more, and no window is told.
  */
 BOOL NTAPI NtUserZapActiveAndFocus(void)
@@ -6032,7 +6024,7 @@ BOOL NTAPI NtUserIsTopLevelWindow(HWND hwnd)
 }
 
 /*
- * SetDialogControlDpiChangeBehavior, as win32kfull 26300 does it: the bits of the mask take the values, for a window of
+ * SetDialogControlDpiChangeBehavior, as win32kfull does it: the bits of the mask take the values, for a window of
  * the caller.
  */
 BOOL NTAPI NtUserSetDialogControlDpiChangeBehavior(HWND hwnd, UINT mask, UINT values)

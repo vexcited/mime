@@ -6,11 +6,22 @@
  */
 #include "win32k.h"
 
-/* guessed keyboard and mouse handles and names; Windows values depend on hardware. */
+NTKERNELAPI extern MimeBootInfo *HalBootInfo;
+
 #define KEYBOARD_HANDLE ((HANDLE)(ULONG_PTR)0x10041)
 #define MOUSE_HANDLE ((HANDLE)(ULONG_PTR)0x10043)
-static const WCHAR KEYBOARD_NAME[] = L"\\\\?\\ACPI#PNP0303#4&38a0320a&0#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}";
-static const WCHAR MOUSE_NAME[] = L"\\\\?\\ACPI#PNP0F13#4&38a0320a&0#{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
+
+static ULONG ps2_instance_id(void)
+{
+  ULONG64 h = 0xCBF29CE484222325ull;
+  if (HalBootInfo) {
+    h ^= HalBootInfo->install_filetime;
+    for (ULONG i = 0; i < 16; i++)
+      h = (h ^ HalBootInfo->system_uuid[i]) * 0x100000001B3ull;
+  }
+  ULONG id = (ULONG)(h ^ (h >> 32));
+  return id ? id : 0x10000001u;
+}
 
 #define MAX_REGISTRATIONS 64
 #define RING 1024
@@ -720,18 +731,27 @@ UINT NTAPI NtUserGetRawInputDeviceInfo(HANDLE device, UINT command, PVOID user_d
     BOOLEAN keyboard = device == KEYBOARD_HANDLE;
     const void *data;
     UINT need, units;
+    WCHAR ps2_name[80] = {};
     RID_DEVICE_INFO info = {sizeof(info)};
     switch (command) {
     case RIDI_DEVICENAME:
-        if (hid) {
-            data = copy.Info.Path;
-            units = (UINT)wcslen(copy.Info.Path) + 1;
-        } else {
-            data = keyboard ? KEYBOARD_NAME : MOUSE_NAME;
-            units = keyboard ? RTL_NUMBER_OF(KEYBOARD_NAME) : RTL_NUMBER_OF(MOUSE_NAME);
-        }
-        need = units * sizeof(WCHAR);
-        break;
+      if (hid) {
+        data = copy.Info.Path;
+        units = (UINT)wcslen(copy.Info.Path) + 1;
+      }
+      else {
+        PCWSTR fmt = keyboard
+          ? L"\\\\?\\ACPI#PNP0303#4&%08x&0#"
+            L"{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"
+          : L"\\\\?\\ACPI#PNP0F13#4&%08x&0#"
+            L"{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
+        _snwprintf(ps2_name, RTL_NUMBER_OF(ps2_name) - 1, fmt,
+                   ps2_instance_id());
+        data = ps2_name;
+        units = (UINT)wcslen(ps2_name) + 1;
+      }
+      need = units * sizeof(WCHAR);
+      break;
     case RIDI_DEVICEINFO:
         if (hid) {
             info.dwType = RIM_TYPEHID;
