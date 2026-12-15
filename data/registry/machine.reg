@@ -10,15 +10,18 @@
 [HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion]
 "BuildLab"="26100.ge_release.240331-1435"
 "BuildLabEx"="26100.1.amd64fre.ge_release.240331-1435"
+"CompositionEditionID"="Enterprise"
 "CurrentVersion"="6.3"
 "DisplayVersion"="26H2"
 "EditionID"="Professional"
 "InstallationType"="Client"
 "ProductName"="Windows 10 Pro"
+"ReleaseId"="2009"
 "UBR"=dword:000024f1
 
 [HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion]
 "BuildLabEx"="26100.1.x86fre.ge_release.240331-1435"
+"ReleaseId"="2009"
 
 ; the shell that starts with the session, which userinit reads on windows.
 [HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon]
@@ -63,6 +66,54 @@
 "UserOperations"=dword:00000000
 "VLActivationInterval"=dword:00000078
 "VLRenewalInterval"=dword:00002760
+
+[HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform\Activation]
+"Manual"=dword:00000000
+"NotificationDisabled"=dword:00000000
+
+[HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform\55c92734-d682-4d71-983e-d6ec3f16059f]
+"ActionState"=dword:00000000
+
+[HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform\55c92734-d682-4d71-983e-d6ec3f16059f\4de7cb65-cdf1-4de9-8ae8-e3cce27b9f2c]
+"PartialProductKey"="3V66T"
+"ProductKeyChannel"="Retail"
+
+[HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareLicensingService]
+"KeyManagementServiceCurrentCount"=dword:ffffffff
+"OA3xOriginalProductKeyDescription"=""
+"RemainingWindowsReArmCount"=dword:000003e9
+"RequiredClientCount"=dword:ffffffff
+"VLActivationInterval"=dword:00000078
+"VLRenewalInterval"=dword:00002760
+"Version"="10.0.26300.9457"
+
+[HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareLicensingProduct]
+"ApplicationID"="55c92734-d682-4d71-983e-d6ec3f16059f"
+"Description"="Windows(R) Operating System, RETAIL channel"
+"EditionID"="Professional"
+"GenuineStatus"=dword:00000000
+"GracePeriodRemaining"=dword:00000000
+"ID"="4de7cb65-cdf1-4de9-8ae8-e3cce27b9f2c"
+"LicenseFamily"="Professional"
+"LicenseStatus"=dword:00000001
+"LicenseStatusReason"=dword:00000000
+"Name"="Windows(R), Professional edition"
+"PartialProductKey"="3V66T"
+"ProductKeyChannel"="Retail"
+
+[HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareLicensingProduct\4de7cb65-cdf1-4de9-8ae8-e3cce27b9f2c]
+"ApplicationID"="55c92734-d682-4d71-983e-d6ec3f16059f"
+"Description"="Windows(R) Operating System, RETAIL channel"
+"EditionID"="Professional"
+"GenuineStatus"=dword:00000000
+"GracePeriodRemaining"=dword:00000000
+"ID"="4de7cb65-cdf1-4de9-8ae8-e3cce27b9f2c"
+"LicenseFamily"="Professional"
+"LicenseStatus"=dword:00000001
+"LicenseStatusReason"=dword:00000000
+"Name"="Windows(R), Professional edition"
+"PartialProductKey"="3V66T"
+"ProductKeyChannel"="Retail"
 
 ; the files of the stock fonts, those of 120 dpi above 108 and those of 96 otherwise.
 [HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Gre_Initialize\LargeFont]
@@ -138,7 +189,6 @@
 "CoInitializeSecurityParam"=dword:00000001
 "COM_UnmarshalingPolicy"=dword:00000001
 
-; the settings of windows error reporting a new machine has, from windows 11 26300.
 [HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting]
 "ChangeDumpTypeByTelemetryLevel"=dword:00000001
 "EnableZip"=dword:00000001
@@ -321,7 +371,6 @@
 "FuncName"="CryptSIPVerifyIndirectData"
 
 
-; wintrust trust providers and subject interface packages, as windows 11 26300 registers them.
 [HKLM\SOFTWARE\Microsoft\Cryptography\Providers\Trust\CertCheck\{00AAC56B-CD44-11D0-8CC2-00C04FC295EE}]
 "$DLL"="WINTRUST.DLL"
 "$Function"="SoftpubCheckCert"
@@ -1120,7 +1169,6 @@
 "FuncName"="CryptSIPVerifyIndirectData"
 
 
-; wintrust and crypt32 ASN.1 OID encoders/decoders (EncodingType 1), as windows 11 26300 registers them.
 [HKLM\SOFTWARE\Microsoft\Cryptography\OID\EncodingType 1\CertDllVerifyCTLUsage\DEFAULT]
 [HKLM\SOFTWARE\WOW6432Node\Microsoft\Cryptography\OID\EncodingType 1\CertDllVerifyCTLUsage\DEFAULT]
 [HKLM\SOFTWARE\Microsoft\Cryptography\OID\EncodingType 1\CertDllVerifyRevocation\DEFAULT]
@@ -1542,14 +1590,12 @@
 [HKLM\SOFTWARE\Microsoft\Command Processor]
 "EnableExtensions"=dword:00000001
 
-; the catalog of the Windows runtime belongs to TrustedInstaller, everyone else reads it, as on windows 11 26300.
 [HKLM\SOFTWARE\Microsoft\WindowsRuntime]
 #security O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464G:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:PAI(A;;KA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)(A;CIIO;GA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)(A;;KR;;;SY)(A;CIIO;GR;;;SY)(A;;KR;;;BA)(A;CIIO;GR;;;BA)(A;;KR;;;BU)(A;CIIO;GR;;;BU)(A;;KR;;;AC)(A;CIIO;GR;;;AC)(A;;KR;;;S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681)(A;CIIO;GR;;;S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681)S:AINO_ACCESS_CONTROL
 
 [HKLM\SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId]
 #security O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464G:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:PAI(A;;KA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)(A;CIIO;GA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)(A;;KR;;;SY)(A;CIIO;GR;;;SY)(A;;KR;;;BA)(A;CIIO;GR;;;BA)(A;;KR;;;BU)(A;CIIO;GR;;;BU)(A;;KR;;;AC)(A;CIIO;GR;;;AC)(A;;KR;;;S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681)(A;CIIO;GR;;;S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681)S:AINO_ACCESS_CONTROL
 
-; the contract of the Windows runtime that chrome checks for.
 [HKLM\SOFTWARE\Microsoft\WindowsRuntime\WellKnownContracts]
 "Windows.Foundation.UniversalApiContract"=dword:00130000
 
@@ -1640,4 +1686,7 @@
 "SWAPDISK"="SYS:MICROSOFT\\\\WINDOWS NT\\\\CURRENTVERSION\\\\WINDOWS"
 "SwapMouseButtons"="#USR:Control Panel\\Mouse"
 "TRANSMISSIONRETRYTIMEOUT"="#SYS:MICROSOFT\\\\WINDOWS NT\\\\CURRENTVERSION\\\\WINDOWS"
+
+[HKLM\SOFTWARE\Microsoft\SecurityManager\TransientObjects\%5C%5C.%5CAlpcPort%5CWM_RegistrarServer]
+"SecurityDescriptor"=hex:01,00,04,80,70,00,00,00,70,00,00,00,00,00,00,00,14,00,00,00,02,00,5c,00,04,00,00,00,00,00,14,00,00,00,00,10,01,01,00,00,00,00,00,05,12,00,00,00,00,00,14,00,00,00,00,10,01,01,00,00,00,00,00,05,13,00,00,00,00,00,14,00,00,00,00,10,01,01,00,00,00,00,00,01,00,00,00,00,00,00,18,00,00,00,00,10,01,02,00,00,00,00,00,0f,02,00,00,00,01,00,00,00,01,01,00,00,00,00,00,05,12,00,00,00
 

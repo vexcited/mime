@@ -1,0 +1,5 @@
+LIBRARY slwga.dll
+EXPORTS
+    SLIsGenuineLocal@12 @1
+    SLIsGenuineLocalEx@12 @2
+    SLIsWindowsGenuineLocal@4 @3

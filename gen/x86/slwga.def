@@ -1,0 +1,5 @@
+LIBRARY slwga.dll
+EXPORTS
+    SLIsGenuineLocal=slc.SLIsGenuineLocal @1
+    SLIsGenuineLocalEx=slc.SLIsGenuineLocalEx @2
+    SLIsWindowsGenuineLocal=slc.SLIsWindowsGenuineLocal @3

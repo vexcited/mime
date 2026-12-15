@@ -1,0 +1,17 @@
+LIBRARY slc.dll
+EXPORTS
+    SLClose=_SLClose@4 @1
+    SLFireEvent=_SLFireEvent@12 @2
+    SLGetApplicationInformation=_SLGetApplicationInformation@24 @3
+    SLGetInstalledProductKeyIds=_SLGetInstalledProductKeyIds@16 @4
+    SLGetLicensingStatusInformation=_SLGetLicensingStatusInformation@24 @5
+    SLGetPKeyInformation=_SLGetPKeyInformation@24 @6
+    SLGetProductSkuInformation=_SLGetProductSkuInformation@24 @7
+    SLGetSLIDList=_SLGetSLIDList@24 @8
+    SLGetServiceInformation=_SLGetServiceInformation@20 @9
+    SLGetWindowsInformation=_SLGetWindowsInformation@16 @10
+    SLGetWindowsInformationDWORD=_SLGetWindowsInformationDWORD@8 @11
+    SLIsGenuineLocal=_SLIsGenuineLocal@12 @12
+    SLIsGenuineLocalEx=_SLIsGenuineLocalEx@12 @13
+    SLIsWindowsGenuineLocal=_SLIsWindowsGenuineLocal@4 @14
+    SLOpen=_SLOpen@4 @15
