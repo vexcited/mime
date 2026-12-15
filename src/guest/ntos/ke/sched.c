@@ -11,6 +11,7 @@ PKPRCB KiProcessorBlock[MAXIMUM_PROCESSORS];
 KI_ALMOSTRO ULONG KeNumberProcessors = 1;
 volatile ULONG KiKernelLock[32] __attribute__((aligned(64))) = {[KI_LOCK_OWNER] = ~0u};
 ULONG64 KiKernelLockPhys;
+UCHAR KiUseMwaitx;
 
 #ifdef __x86_64__
 /* a cache line to itself: the waiters read it while they spin. */
@@ -161,17 +162,13 @@ void KiInitializeThread(PKTHREAD thread, PKPROCESS process, PVOID stack_top, PVO
 
     /* the user trap frame, if any, sits at the top and the switch frame below it. */
     KiInitializeSwitchFrame(thread, routine, context);
-
-    ULONG64 s = KiAcquireDispatcherLock();
-    InsertTailList(&process->ThreadListHead, &thread->ThreadListEntry);
-    process->ActiveThreads++;
-    KiReleaseDispatcherLock(s);
 }
 
 /* first c code of every thread; interrupts are still masked by the switch. */
 void KiThreadStartupC(PKSTART_ROUTINE routine, PVOID context)
 {
 #ifdef __x86_64__
+    KiCompleteContextSwitch();
     /* the switch came with the dispatcher lock held, which a thread that ran before lets go of in KiSwapThread's caller. */
     KiReleaseDispatcherLock(0);
     /* a processor that was idle comes without the kernel lock, and one left by a fast service has UserMode set. */
@@ -201,8 +198,6 @@ void KiInsertReadyThread(PKTHREAD thread)
     thread->State = Ready;
     InsertTailList(&KiReadyListHead[prio], &thread->ReadyListEntry);
     KiReadySummary |= 1u << prio;
-    if (SharedUserData)
-        SharedUserData->MimeReadyThreads = KiReadySummary;
 }
 
 /*
@@ -308,11 +303,8 @@ static void set_priority(PKTHREAD thread, int priority)
     if (thread->State == Ready && !thread->IdleThread) {
         RemoveEntryList(&thread->ReadyListEntry);
         InitializeListHead(&thread->ReadyListEntry);
-        if (IsListEmpty(&KiReadyListHead[old])) {
+        if (IsListEmpty(&KiReadyListHead[old]))
             KiReadySummary &= ~(1u << old);
-            if (SharedUserData)
-                SharedUserData->MimeReadyThreads = KiReadySummary;
-        }
         thread->Priority = (SCHAR)priority;
         KiReadyThread(thread);
         return;
@@ -440,9 +432,10 @@ void KiSetAffinityProcess(PKPROCESS process, ULONG64 mask)
 
 void KiStartThread(PKTHREAD thread)
 {
-    ULONG64 s = KiAcquireDispatcherLock();
+  ULONG64 s = KiAcquireDispatcherLock();
+  if (thread->State == Initialized)
     KiReadyThread(thread);
-    KiReleaseDispatcherLock(s);
+  KiReleaseDispatcherLock(s);
 }
 
 /*
@@ -474,12 +467,8 @@ static PKTHREAD select_next(PKPRCB prcb)
     int prio = thread->Priority;
     RemoveEntryList(&thread->ReadyListEntry);
     InitializeListHead(&thread->ReadyListEntry);
-    if (IsListEmpty(&KiReadyListHead[prio])) {
+    if (IsListEmpty(&KiReadyListHead[prio]))
         KiReadySummary &= ~(1u << prio);
-        /* user mode skips yields that would find no other thread to run. */
-        if (SharedUserData)
-            SharedUserData->MimeReadyThreads = KiReadySummary;
-    }
     return thread;
 }
 
@@ -528,6 +517,10 @@ void KiSwapThread(void)
 #endif
     prcb->ContextSwitches++;
     next->ContextSwitches++;
+    ULONG64 now_cycles = HalReadCounter();
+    if (prcb->StartCycles && now_cycles > prcb->StartCycles)
+      old->CycleTime += now_cycles - prcb->StartCycles;
+    prcb->StartCycles = now_cycles;
     /* a busy processor ticks for its quanta, an idle one sleeps until its next timer. */
     if ((old == prcb->IdleThread) != (next == prcb->IdleThread)) {
         if (old == prcb->IdleThread) {
@@ -537,8 +530,14 @@ void KiSwapThread(void)
         }
         KiProgramNextTimer();
     }
+#ifdef __x86_64__
+    /* keep the previous user cr3 across idle waits so waking the same process avoids a full tlb flush. */
+    if (next != prcb->IdleThread && next->ApcStateProcess->DirectoryTableBase)
+        KiSwitchAddressSpace(next->ApcStateProcess);
+#else
     if (next->ApcStateProcess != old->ApcStateProcess && next->ApcStateProcess->DirectoryTableBase)
         KiSwitchAddressSpace(next->ApcStateProcess);
+#endif
     /* the level is the thread's while it runs: the next thread finds its own when it resumes, as windows keeps a wait irql. */
     KIRQL irql = KeGetPcr()->Irql;
 #ifdef __x86_64__
@@ -687,6 +686,9 @@ BOOLEAN NTAPI KeInsertQueueDpc(PRKDPC dpc, PVOID arg1, PVOID arg2)
         link = &(*link)->Next;
     *link = &dpc->DpcListEntry;
     prcb->DpcPending = TRUE;
+#ifdef __x86_64__
+    __atomic_or_fetch(&prcb->DpcRequestSummary, 1u, __ATOMIC_RELEASE);
+#endif
     /* another processor runs it as soon as it looks: an idle one that has not halted looks by itself. */
     if (prcb != KeGetCurrentPrcb()) {
         KiMemoryBarrierFull();
@@ -707,6 +709,13 @@ BOOLEAN NTAPI KeRemoveQueueDpc(PRKDPC dpc)
             if (*link == &dpc->DpcListEntry) {
                 *link = dpc->DpcListEntry.Next;
                 dpc->Inserted = 0;
+                if (!prcb->DpcHead.Next) {
+                  prcb->DpcPending = FALSE;
+#ifdef __x86_64__
+                  __atomic_and_fetch(&prcb->DpcRequestSummary, (USHORT)~1u,
+                                     __ATOMIC_RELEASE);
+#endif
+                }
                 removed = TRUE;
                 break;
             }
@@ -719,20 +728,31 @@ BOOLEAN NTAPI KeRemoveQueueDpc(PRKDPC dpc)
 /* dispatcher lock held, irql DISPATCH_LEVEL. */
 void KiDeliverDpcs(void)
 {
-    PKPRCB prcb = KeGetCurrentPrcb();
-    ULONG64 start = HalReadCounter();
-    while (prcb->DpcHead.Next) {
-        PSINGLE_LIST_ENTRY e = prcb->DpcHead.Next;
-        prcb->DpcHead.Next = e->Next;
-        PKDPC dpc = CONTAINING_RECORD(e, KDPC, DpcListEntry);
-        dpc->Inserted = 0;
-        prcb->DpcCount++;
-        PKDEFERRED_ROUTINE routine = dpc->DeferredRoutine;
-        PVOID ctx = dpc->DeferredContext, a1 = dpc->SystemArgument1, a2 = dpc->SystemArgument2;
-        routine(dpc, ctx, a1, a2);
-    }
-    prcb->DpcPending = FALSE;
-    KiChargeServiceTime(prcb, start, TRUE);
+  PKPRCB prcb = KeGetCurrentPrcb();
+  ULONG64 start = HalReadCounter();
+  prcb->InDpc = TRUE;
+#ifdef __x86_64__
+  __atomic_store_n(&prcb->DpcRoutineActive, TRUE, __ATOMIC_RELEASE);
+#endif
+  while (prcb->DpcHead.Next) {
+    PSINGLE_LIST_ENTRY e = prcb->DpcHead.Next;
+    prcb->DpcHead.Next = e->Next;
+    PKDPC dpc = CONTAINING_RECORD(e, KDPC, DpcListEntry);
+    dpc->Inserted = 0;
+    prcb->DpcCount++;
+    PKDEFERRED_ROUTINE routine = dpc->DeferredRoutine;
+    PVOID ctx = dpc->DeferredContext;
+    PVOID a1 = dpc->SystemArgument1;
+    PVOID a2 = dpc->SystemArgument2;
+    routine(dpc, ctx, a1, a2);
+  }
+  prcb->DpcPending = FALSE;
+  prcb->InDpc = FALSE;
+#ifdef __x86_64__
+  __atomic_store_n(&prcb->DpcRoutineActive, FALSE, __ATOMIC_RELEASE);
+  __atomic_and_fetch(&prcb->DpcRequestSummary, (USHORT)~1u, __ATOMIC_RELEASE);
+#endif
+  KiChargeServiceTime(prcb, start, TRUE);
 }
 
 ULONG NTAPI KeGetCurrentProcessorNumber(void)

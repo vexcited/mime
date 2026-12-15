@@ -24,92 +24,184 @@ void KeInitializeApc(PKAPC apc, PKTHREAD thread, KAPC_ENVIRONMENT env, PKKERNEL_
     apc->ApcMode = normal ? mode : KernelMode;
 }
 
+void NTAPI KeSpecialUserApcKernelRoutine(PKAPC apc, PKNORMAL_ROUTINE *normal,
+                                         PVOID *context, PVOID *arg1,
+                                         PVOID *arg2)
+{
+  PKRUNDOWN_ROUTINE rundown = apc->RundownRoutine;
+  if (apc->ApcMode == UserMode) {
+    if (rundown)
+      rundown(apc);
+    return;
+  }
+  PKNORMAL_ROUTINE routine = *normal;
+  UCHAR spare = apc->SpareByte0;
+  *normal = nullptr;
+  KeInitializeApc(apc, KiCurrentThread(), OriginalApcEnvironment,
+                  KeSpecialUserApcKernelRoutine, rundown, routine, UserMode,
+                  *context);
+  if (spare & 1u)
+    apc->SpareByte0 |= 1u;
+  if (!KeInsertQueueApc(apc, *arg1, *arg2, 0)) {
+    if (rundown)
+      rundown(apc);
+  }
+}
+
 BOOLEAN KeInsertQueueApc(PKAPC apc, PVOID arg1, PVOID arg2, KPRIORITY increment)
 {
-    PKTHREAD thread = apc->Thread;
-    ULONG64 s = KiAcquireDispatcherLock();
-    if (apc->Inserted || thread->State == Terminated) {
-        KiReleaseDispatcherLock(s);
-        return FALSE;
-    }
-    apc->SystemArgument1 = arg1;
-    apc->SystemArgument2 = arg2;
-    apc->Inserted = TRUE;
-    if (apc->ApcMode == KernelMode) {
-        if (!apc->NormalRoutine)
-            InsertHeadList(&thread->ApcListHead[KernelMode], &apc->ApcListEntry);
-        else
-            InsertTailList(&thread->ApcListHead[KernelMode], &apc->ApcListEntry);
-        thread->KernelApcPending = TRUE;
-        BOOLEAN special = !apc->NormalRoutine;
-        BOOLEAN deliverable = !thread->SpecialApcDisable && (special || !thread->KernelApcDisable);
-        if (thread->State == Waiting && deliverable)
-            KiUnwaitThread(thread, STATUS_KERNEL_APC);
-        else if (deliverable)
-            KiInterruptThread(thread);
-    } else {
-        InsertTailList(&thread->ApcListHead[UserMode], &apc->ApcListEntry);
-        if (thread->State == Waiting && thread->WaitMode == UserMode && thread->Alertable) {
-            thread->UserApcPending = TRUE;
-            KiUnwaitThread(thread, STATUS_USER_APC);
-        }
-    }
+  PKTHREAD thread = apc->Thread;
+  ULONG64 s = KiAcquireDispatcherLock();
+  if (apc->Inserted || thread->State == Terminated) {
     KiReleaseDispatcherLock(s);
-    return TRUE;
+    return FALSE;
+  }
+  apc->SystemArgument1 = arg1;
+  apc->SystemArgument2 = arg2;
+  apc->Inserted = TRUE;
+  if (apc->ApcMode == KernelMode) {
+    if (!apc->NormalRoutine)
+      InsertHeadList(&thread->ApcListHead[KernelMode], &apc->ApcListEntry);
+    else
+      InsertTailList(&thread->ApcListHead[KernelMode], &apc->ApcListEntry);
+    thread->KernelApcPending = TRUE;
+    BOOLEAN special = !apc->NormalRoutine;
+    BOOLEAN deliverable = !thread->SpecialApcDisable &&
+                          (special || !thread->KernelApcDisable);
+    if (thread->State == Waiting && deliverable)
+      KiUnwaitThread(thread, STATUS_KERNEL_APC);
+    else if (deliverable)
+      KiInterruptThread(thread);
+  }
+  else {
+    if (apc->KernelRoutine == KeSpecialUserApcKernelRoutine) {
+      PLIST_ENTRY head = &thread->ApcListHead[UserMode];
+      PLIST_ENTRY at = head->Flink;
+      while (at != head) {
+        PKAPC cur = CONTAINING_RECORD(at, KAPC, ApcListEntry);
+        if (cur->KernelRoutine != KeSpecialUserApcKernelRoutine)
+          break;
+        at = at->Flink;
+      }
+      InsertTailList(at, &apc->ApcListEntry);
+      thread->UserApcPending |= KI_USER_APC_SPECIAL;
+    }
+    else {
+      InsertTailList(&thread->ApcListHead[UserMode], &apc->ApcListEntry);
+    }
+    if (thread->State == Waiting && thread->WaitMode == UserMode &&
+        thread->Alertable) {
+      thread->UserApcPending |= KI_USER_APC_NORMAL;
+      KiUnwaitThread(thread, STATUS_USER_APC);
+    }
+  }
+  KiReleaseDispatcherLock(s);
+  return TRUE;
 }
 
 void KiDeliverApcs(KPROCESSOR_MODE mode, PKTRAP_FRAME frame)
 {
-    PKTHREAD thread = KiCurrentThread();
-    for (;;) {
-        ULONG64 s = KiAcquireDispatcherLock();
-        if (thread->SpecialApcDisable) {
-            KiReleaseDispatcherLock(s);
-            return;
-        }
-        if (IsListEmpty(&thread->ApcListHead[KernelMode])) {
-            thread->KernelApcPending = FALSE;
-            KiReleaseDispatcherLock(s);
-            break;
-        }
-        PKAPC apc = CONTAINING_RECORD(thread->ApcListHead[KernelMode].Flink, KAPC, ApcListEntry);
-        if (apc->NormalRoutine && thread->KernelApcDisable) {
-            KiReleaseDispatcherLock(s);
-            break;
-        }
-        RemoveEntryList(&apc->ApcListEntry);
-        apc->Inserted = FALSE;
-        if (IsListEmpty(&thread->ApcListHead[KernelMode]))
-            thread->KernelApcPending = FALSE;
-        KiReleaseDispatcherLock(s);
-        PKNORMAL_ROUTINE normal = apc->NormalRoutine;
-        PVOID ctx = apc->NormalContext, a1 = apc->SystemArgument1, a2 = apc->SystemArgument2;
-        apc->KernelRoutine(apc, &normal, &ctx, &a1, &a2);
-        if (normal)
-            normal(ctx, a1, a2);
-    }
-    if (mode != UserMode || !frame || thread->SpecialApcDisable || thread->KernelApcDisable)
-        return;
+  PKTHREAD thread = KiCurrentThread();
+  for (;;) {
     ULONG64 s = KiAcquireDispatcherLock();
-    thread->UserApcPending = FALSE;
-    if (IsListEmpty(&thread->ApcListHead[UserMode])) {
-        KiReleaseDispatcherLock(s);
-        return;
+    if (thread->SpecialApcDisable) {
+      KiReleaseDispatcherLock(s);
+      return;
     }
-    PKAPC apc = CONTAINING_RECORD(RemoveHeadList(&thread->ApcListHead[UserMode]), KAPC, ApcListEntry);
+    if (IsListEmpty(&thread->ApcListHead[KernelMode])) {
+      thread->KernelApcPending = FALSE;
+      KiReleaseDispatcherLock(s);
+      break;
+    }
+    PKAPC apc = CONTAINING_RECORD(thread->ApcListHead[KernelMode].Flink, KAPC,
+                                  ApcListEntry);
+    if (apc->NormalRoutine && thread->KernelApcDisable) {
+      KiReleaseDispatcherLock(s);
+      break;
+    }
+    RemoveEntryList(&apc->ApcListEntry);
     apc->Inserted = FALSE;
+    if (IsListEmpty(&thread->ApcListHead[KernelMode]))
+      thread->KernelApcPending = FALSE;
     KiReleaseDispatcherLock(s);
     PKNORMAL_ROUTINE normal = apc->NormalRoutine;
-    PVOID ctx = apc->NormalContext, a1 = apc->SystemArgument1, a2 = apc->SystemArgument2;
+    PVOID ctx = apc->NormalContext;
+    PVOID a1 = apc->SystemArgument1;
+    PVOID a2 = apc->SystemArgument2;
     apc->KernelRoutine(apc, &normal, &ctx, &a1, &a2);
-    if (normal && current_system_dll() && current_system_dll()->KiUserApcDispatcher &&
-        !KiSetupUserApc(frame, current_system_dll()->KiUserApcDispatcher, normal, ctx, a1, a2))
-        PspTerminateProcess(PsCurrentProcess(), STATUS_ACCESS_VIOLATION);
+    if (normal)
+      normal(ctx, a1, a2);
+  }
+  if (mode != UserMode || !frame || thread->SpecialApcDisable ||
+      thread->KernelApcDisable) {
+    return;
+  }
+  ULONG64 s = KiAcquireDispatcherLock();
+  UCHAR pending = thread->UserApcPending;
+  thread->UserApcPending = pending & (UCHAR)~KI_USER_APC_NORMAL;
+  PLIST_ENTRY head = &thread->ApcListHead[UserMode];
+  PKAPC apc = nullptr;
+  for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+    PKAPC cur = CONTAINING_RECORD(e, KAPC, ApcListEntry);
+    if (cur->KernelRoutine == KeSpecialUserApcKernelRoutine ||
+        (pending & KI_USER_APC_NORMAL)) {
+      apc = cur;
+      break;
+    }
+  }
+  if (!apc && (pending & KI_USER_APC_SPECIAL) && !IsListEmpty(head)) {
+    apc = CONTAINING_RECORD(head->Flink, KAPC, ApcListEntry);
+  }
+  if (!apc) {
+    thread->UserApcPending &= (UCHAR)~KI_USER_APC_SPECIAL;
+    KiReleaseDispatcherLock(s);
+    return;
+  }
+  BOOLEAN is_special =
+      apc->KernelRoutine == KeSpecialUserApcKernelRoutine ||
+      (!(pending & KI_USER_APC_NORMAL) && (pending & KI_USER_APC_SPECIAL));
+  ULONG apc_flags = 0;
+  if (pending & KI_USER_APC_NORMAL)
+    apc_flags |= KI_USER_APC_FLAG_TEST_ALERT;
+  if (is_special)
+    apc_flags |= KI_USER_APC_FLAG_SPECIAL;
+  if (apc->SpareByte0 & 1u)
+    apc_flags |= KI_USER_APC_FLAG_CALLBACK_DATA;
+  RemoveEntryList(&apc->ApcListEntry);
+  apc->Inserted = FALSE;
+  if (thread->UserApcPending & KI_USER_APC_SPECIAL) {
+    BOOLEAN more_special = FALSE;
+    for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+      PKAPC cur = CONTAINING_RECORD(e, KAPC, ApcListEntry);
+      if (cur->KernelRoutine == KeSpecialUserApcKernelRoutine) {
+        more_special = TRUE;
+        break;
+      }
+    }
+    if (!more_special)
+      thread->UserApcPending &= (UCHAR)~KI_USER_APC_SPECIAL;
+  }
+  KiReleaseDispatcherLock(s);
+  PKNORMAL_ROUTINE normal = apc->NormalRoutine;
+  PVOID ctx = apc->NormalContext;
+  PVOID a1 = apc->SystemArgument1;
+  PVOID a2 = apc->SystemArgument2;
+  apc->KernelRoutine(apc, &normal, &ctx, &a1, &a2);
+  if (normal && current_system_dll() &&
+      current_system_dll()->KiUserApcDispatcher &&
+      !KiSetupUserApc(frame, current_system_dll()->KiUserApcDispatcher, normal,
+                      ctx, a1, a2, apc_flags)) {
+    PspTerminateProcess(PsCurrentProcess(), STATUS_ACCESS_VIOLATION);
+  }
 }
 
 #ifdef __x86_64__
+void MiUserShadowSanitizeThreadContext64(PETHREAD thread, PCONTEXT ctx);
+ULONG_PTR MiUserShadowRestoreRip64(PETHREAD thread, ULONG_PTR current_rip,
+                                   ULONG_PTR requested_rip);
+
 /*
- * the x64 contexts follow windows 11 26300 field by field, measured across threads: see KiContextRequest,
+ * the x64 contexts follow windows 11 field by field, measured across threads: see KiContextRequest,
  * KiCaptureThreadContext and KiApplyThreadContext.
  */
 NTSTATUS NTAPI NtContinue(PCONTEXT context, BOOLEAN test_alert)
@@ -147,7 +239,7 @@ NTSTATUS NTAPI NtContinue(PCONTEXT context, BOOLEAN test_alert)
             KiRestoreXstate(thread, state);
     }
     if (test_alert && !IsListEmpty(&thread->ApcListHead[UserMode]))
-        thread->UserApcPending = TRUE;
+        thread->UserApcPending |= KI_USER_APC_NORMAL;
     /* a continue resumes the context as it is, without the instrumentation callback. */
     thread->InstrumentReturn = FALSE;
     KiExitToUserMode(frame);
@@ -180,7 +272,14 @@ static void apply_context(PETHREAD thread, PKTRAP_FRAME frame, const CONTEXT *ct
 {
     /* the caller's own frame is that of this service: it returns with its status and what a service leaves. */
     BOOLEAN in_service = frame_in_service(thread, frame);
+    ULONG64 orig_rip = frame->Rip;
     KiApplyThreadContext(&thread->Tcb, frame, in_service, ctx, parts);
+    if ((parts & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
+      ULONG_PTR restored = MiUserShadowRestoreRip64(
+        thread, (ULONG_PTR)orig_rip, (ULONG_PTR)ctx->Rip);
+      if (restored)
+        frame->Rip = restored;
+    }
     if (in_service)
         thread->Tcb.ContextSetInService |= KI_CONTEXT_SET_ANY;
 }
@@ -197,7 +296,15 @@ static void NTAPI context_apc(PKAPC apc, PKNORMAL_ROUTINE *normal, PVOID *contex
         r->InService = frame_in_service((PETHREAD)thread, frame);
         if (r->Set) {
             /* the thread itself is in the service, so its frame is marked like one another thread wrote. */
+            ULONG64 orig_rip = frame->Rip;
             KiApplyThreadContext(thread, frame, r->InService, r->Context, r->Parts);
+            if ((r->Parts & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
+              ULONG_PTR restored = MiUserShadowRestoreRip64(
+                (PETHREAD)thread, (ULONG_PTR)orig_rip,
+                (ULONG_PTR)r->Context->Rip);
+              if (restored)
+                frame->Rip = restored;
+            }
             if (r->InService)
                 thread->ContextSetInService |= KI_CONTEXT_SET_ANY;
             if (r->Xstate)
@@ -296,6 +403,7 @@ static NTSTATUS get_context(PETHREAD thread, PCONTEXT context)
     if (request.Report)
         out.ContextFlags |= CONTEXT_EXCEPTION_REPORTING |
                             (never_ran ? CONTEXT_EXCEPTION_ACTIVE : in_service ? CONTEXT_SERVICE_ACTIVE : 0);
+    MiUserShadowSanitizeThreadContext64(thread, &out);
     status = KiCopyToUser(context, &out, sizeof(out));
     if (NT_SUCCESS(status) && xstate)
         status = KiStoreUserXstate(&where, xstate);
@@ -374,7 +482,7 @@ NTSTATUS NTAPI NtSetContextThread(HANDLE handle, PCONTEXT context)
     if (!NT_SUCCESS(status))
         return status;
     /*
-     * the caller's own context is the frame of this service, measured on windows 11 26300: it returns there with its
+     * the caller's own context is the frame of this service: it returns there with its
      * status in rax and what a service leaves in the volatile registers, through the instrumentation callback, and a
      * trap flag steps at once.
      */
@@ -436,7 +544,7 @@ NTSTATUS NTAPI NtContinue(PCONTEXT context, BOOLEAN test_alert)
     if ((ctx.ContextFlags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS)
         KiSetThreadDebug(thread, &ctx);
     if (test_alert && !IsListEmpty(&thread->ApcListHead[UserMode]))
-        thread->UserApcPending = TRUE;
+        thread->UserApcPending |= KI_USER_APC_NORMAL;
     /* a continue resumes the context as it is, without the instrumentation callback. */
     thread->InstrumentReturn = FALSE;
     KiExitToUserMode(frame);
@@ -632,7 +740,7 @@ BOOLEAN NTAPI KeTestAlertThread(KPROCESSOR_MODE mode)
     if (alerted)
         thread->Alerted[mode] = FALSE;
     else if (mode == UserMode && !IsListEmpty(&thread->ApcListHead[UserMode]))
-        thread->UserApcPending = TRUE;
+        thread->UserApcPending |= KI_USER_APC_NORMAL;
     KiReleaseDispatcherLock(s);
     return alerted;
 }
@@ -664,7 +772,7 @@ NTSTATUS NTAPI NtTestAlert(void)
     PspCheckForSuspendApc(thread);
     BOOLEAN apcs = !IsListEmpty(&thread->ApcListHead[UserMode]);
     if (apcs)
-        thread->UserApcPending = TRUE;
+        thread->UserApcPending |= KI_USER_APC_NORMAL;
     if (thread->Alerted[UserMode]) {
         thread->Alerted[UserMode] = FALSE;
         return STATUS_ALERTED;
@@ -681,7 +789,7 @@ BOOLEAN KiDispatchUserException(PEXCEPTION_RECORD record, PKTRAP_FRAME frame)
 {
     __atomic_add_fetch(&KeExceptionDispatchCount, 1, __ATOMIC_RELAXED);
     /*
-     * a debugger hears of it before the handlers. measured on windows 11 26300: at an int3 it sees the address after
+     * a debugger hears of it before the handlers. at an int3 it sees the address after
      * the breakpoint and the thread goes on from there when it continues; the handlers see the breakpoint itself.
      */
     if (PsCurrentProcess()->DebugPort) {

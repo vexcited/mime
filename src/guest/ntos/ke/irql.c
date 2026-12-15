@@ -119,11 +119,26 @@ BOOLEAN FASTCALL KeTestSpinLock(PKSPIN_LOCK lock)
 
 /*
  * the locks windows points every processor's lock queue at, KSPIN_LOCK_QUEUE_NUMBER for KeAcquireQueuedSpinLock.
- * the other numbers have no lock on windows 26300 either.
+ * the other numbers have no lock on windows either.
  */
-static struct {
-    KSPIN_LOCK Lock;
-} __attribute__((aligned(64))) g_queued_locks[LockQueueMaximumLock];
+typedef struct __attribute__((aligned(64))) _KI_QUEUED_LOCK {
+  KSPIN_LOCK Lock;
+} KI_QUEUED_LOCK;
+
+static KI_QUEUED_LOCK g_queued_locks[LockQueueMaximumLock];
+static KI_QUEUED_LOCK *g_queued_locks_ptr = g_queued_locks;
+
+void KiAdoptQueuedLocks(void)
+{
+  if (g_queued_locks_ptr != g_queued_locks)
+    return;
+  KI_QUEUED_LOCK *pool = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(g_queued_locks), KI_TAG('K', 'q', 'L', 'k'));
+  if (!pool)
+    return;
+  memcpy(pool, g_queued_locks, sizeof(g_queued_locks));
+  g_queued_locks_ptr = pool;
+}
 
 void KiInitializeLockQueue(PKSPIN_LOCK_QUEUE queue)
 {
@@ -134,7 +149,7 @@ void KiInitializeLockQueue(PKSPIN_LOCK_QUEUE queue)
     };
     memset(queue, 0, sizeof(KSPIN_LOCK_QUEUE) * LockQueueMaximumLock);
     for (ULONG i = 0; i < RTL_NUMBER_OF(numbers); i++)
-        queue[numbers[i]].Lock = &g_queued_locks[numbers[i]].Lock;
+        queue[numbers[i]].Lock = &g_queued_locks_ptr[numbers[i]].Lock;
 }
 
 /* the lock word holds the last queue entry as on windows, which the kernel lock keeps from ever being contended. */

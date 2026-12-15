@@ -123,8 +123,19 @@ ULONG NTAPI KeQueryRuntimeThread(PKTHREAD thread, PULONG user_time)
 /* the counter runs at the processor's clock on x64; the thread's cycles are its run time in counts of it. */
 ULONG64 NTAPI KeQueryTotalCycleTimeThread(PKTHREAD thread, PULONG64 timestamp)
 {
-    *timestamp = HalReadCounter();
-    return HalHnsToCounter(thread->KernelTime + thread->UserTime);
+  ULONG64 now = HalReadCounter();
+  if (timestamp)
+    *timestamp = now;
+  ULONG64 cycles = thread->CycleTime;
+  if (thread->State == Running && thread->Processor < KeNumberProcessors) {
+    PKPRCB prcb = KiProcessorBlock[thread->Processor];
+    if (prcb && prcb->CurrentThread == thread && prcb->StartCycles &&
+        now > prcb->StartCycles)
+      cycles += now - prcb->StartCycles;
+  }
+  if (!cycles && (thread->KernelTime || thread->UserTime))
+    cycles = HalHnsToCounter(thread->KernelTime + thread->UserTime);
+  return cycles;
 }
 
 BOOLEAN NTAPI KeSetKernelStackSwapEnable(BOOLEAN enable)
@@ -155,11 +166,25 @@ BOOLEAN NTAPI KeRemoveQueueApc(PKAPC apc)
     if (inserted) {
         apc->Inserted = FALSE;
         RemoveEntryList(&apc->ApcListEntry);
-        if (IsListEmpty(&thread->ApcListHead[apc->ApcMode])) {
-            if (apc->ApcMode == KernelMode)
+        if (apc->ApcMode == KernelMode) {
+            if (IsListEmpty(&thread->ApcListHead[KernelMode]))
                 thread->KernelApcPending = FALSE;
-            else
-                thread->UserApcPending = FALSE;
+        }
+        else if (IsListEmpty(&thread->ApcListHead[UserMode])) {
+            thread->UserApcPending = 0;
+        }
+        else if (apc->KernelRoutine == KeSpecialUserApcKernelRoutine) {
+            BOOLEAN more_special = FALSE;
+            PLIST_ENTRY head = &thread->ApcListHead[UserMode];
+            for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+                if (CONTAINING_RECORD(e, KAPC, ApcListEntry)->KernelRoutine ==
+                    KeSpecialUserApcKernelRoutine) {
+                    more_special = TRUE;
+                    break;
+                }
+            }
+            if (!more_special)
+                thread->UserApcPending &= (UCHAR)~KI_USER_APC_SPECIAL;
         }
     }
     KiReleaseDispatcherLock(s);

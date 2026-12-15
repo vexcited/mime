@@ -35,14 +35,19 @@ ULONG DbgPrint(PCSTR format, ...)
     return STATUS_SUCCESS;
 }
 
+void KiNotifyDebugPrintCallbacks(PCSTR text, SIZE_T length, ULONG component,
+                                 ULONG level);
+
 ULONG vDbgPrintEx(ULONG component, ULONG level, PCSTR format, va_list ap)
 {
     char buf[512];
     int n = mime_vformat(buf, sizeof(buf), format, ap);
     if (n > (int)sizeof(buf) - 1)
         n = (int)sizeof(buf) - 1;
-    if (n > 0)
+    if (n > 0) {
         HalLog(buf, (SIZE_T)n);
+        KiNotifyDebugPrintCallbacks(buf, (SIZE_T)n, component, level);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -57,8 +62,10 @@ ULONG vDbgPrintExWithPrefix(PCSTR prefix, ULONG component, ULONG level, PCSTR fo
         m = (int)(sizeof(buf) - n) - 1;
     if (m > 0)
         n += (SIZE_T)m;
-    if (n)
+    if (n) {
         HalLog(buf, n);
+        KiNotifyDebugPrintCallbacks(buf, n, component, level);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -164,14 +171,14 @@ static DECLSPEC_NORETURN void idle_loop(void)
 }
 #endif
 
+PVOID KiIdleLoopAddress(void)
+{
+  return (PVOID)idle_loop;
+}
+
 /* the host starts each secondary processor on its idle thread's stack. */
 void KiStartProcessors(void)
 {
-#ifdef __x86_64__
-    PVOID nmi_stack = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192, KI_TAG('N', 'm', 'i', 'S'));
-    if (nmi_stack)
-        *(ULONG64 *)(KiBootPcr.Tss + 0x34) = ((ULONG64)nmi_stack + 8192) & ~15ull;
-#endif
     ULONG count = HalBootInfo->cpu_count;
     if (count > MAXIMUM_PROCESSORS)
         count = MAXIMUM_PROCESSORS;
@@ -185,6 +192,7 @@ void KiStartProcessors(void)
         pcr->CurrentPrcb = &pcr->Prcb;
         pcr->Irql = PASSIVE_LEVEL;
         pcr->Prcb.Number = i;
+        KiInitializeProcessorTimerTable(&pcr->Prcb);
         PVOID stack = PsCreateIdleThread(&pcr->Prcb);
         if (!stack)
             break;
@@ -233,14 +241,15 @@ void KiInitializeKernel(MimeBootInfo *boot)
 
     HalInitialize(boot);
     KiKernelLockPhys = HalPhysicalOf((const void *)KiKernelLock);
+    KiUseMwaitx = boot->idle_mwaitx != 0;
     if (boot->magic != MIME_BOOT_MAGIC || boot->version != MIME_ABI_VERSION)
         HalPanic("boot information mismatch between the vmm and the kernel");
-    ULONG64 phys_ram = boot->phys_ram_size ? boot->phys_ram_size : boot->ram_size;
-    KiLogPrintf("Windows NT kernel %u.%u build %u (%s), %llu MiB of memory (%llu MiB backing)", MIME_NT_MAJOR_VERSION,
-                MIME_NT_MINOR_VERSION, MIME_NT_BUILD_NUMBER, MIME_ARCH_NAME, phys_ram >> 20, boot->ram_size >> 20);
 
     MmInitialize(boot);
     ExInitializePool();
+#ifdef __x86_64__
+    KiMigrateBootProcessor();
+#endif
     KiInitializeScheduler();
     ObInitialize();
     ExInitialize();
@@ -258,6 +267,7 @@ void KiInitializeKernel(MimeBootInfo *boot)
     KiStartThread(&phase1->Tcb);
     ObDereferenceObject(phase1);
     KiStartProcessors();
+    KiInitGenericCallAreas();
 
 #ifndef __x86_64__
     KiEnableInterrupts();
@@ -284,13 +294,17 @@ static void KiPhase1Initialization(PVOID context)
     ExCreateKnownDlls();
     MiBindKernelImports();
     ExpInitializeLibraries();
+    SepVerifyKernelSignature();
+    MiSyncSystemGlobals();
+    MiInstallKernelTraps();
     /* boot export drivers loaded before any third-party driver or system image list sync. */
     MmLoadExportDriver("FLTMGR.SYS");
+    MmLoadExportDriver("msrpc.sys");
     MmLoadExportDriver("cng.sys");
     MmLoadExportDriver("WDFLDR.SYS");
     MmLoadExportDriver("NETIO.SYS");
 
-    /* win32k is part of the base system image set (before third-party boot/system drivers in 26300's load order). */
+    /* win32k is part of the base system image set (before third-party boot/system drivers's load order). */
     UNICODE_STRING win32k = RTL_CONSTANT_STRING(L"\\SystemRoot\\System32\\win32k.sys");
     PKLDR_DATA_TABLE_ENTRY module;
     status = MmLoadSystemImage(&win32k, &module);
@@ -306,16 +320,19 @@ static void KiPhase1Initialization(PVOID context)
     /* IoInitSystem: the drivers of the services, boot first. */
     IopInitializeSystemDrivers();
 
+    ExInitializeCsr();
     /* On Windows, user-mode subsystem processes (smss/csrss) start after Phase 1 system drivers finish initializing. */
     extern void PspCreateSubsystemProcess(void);
     PspCreateSubsystemProcess();
 
     extern void ExPopulateReference(void);
     ExPopulateReference();
-    ExInitializeCsr();
     IopPublishDeviceLinks();
+    MiInitializePartitions();
+    MiSyncSystemImages();
 #ifdef MIME_KERNEL_LAYOUT
     MiFreeKernelInitialization();
 #endif
+    KiInitializePatchGuard();
     MiSessionInitialize();
 }

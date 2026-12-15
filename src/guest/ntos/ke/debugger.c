@@ -53,7 +53,7 @@ ULONG NTAPI DbgPrompt(PCSTR prompt, PSTR response, ULONG length)
 }
 
 /*
- * KDDEBUGGER_DATA64 as KdCopyDataBlock hands it out on windows 26300: the debugger's view of the kernel, the
+ * KDDEBUGGER_DATA64 as KdCopyDataBlock hands it out on windows: the debugger's view of the kernel, the
  * structure offsets of that build, which mime's thread, process and processor regions follow, and the addresses of
  * the kernel's lists. what this kernel keeps in another shape than windows, the pfn database, the cid table and the
  * page table self map, is left out as a kernel without them would.
@@ -78,6 +78,29 @@ typedef struct _MM_UNLOADED_DRIVER {
 static MM_UNLOADED_DRIVER g_unloaded_drivers[MM_UNLOADED_DRIVERS_MAX];
 PMM_UNLOADED_DRIVER MmUnloadedDrivers = g_unloaded_drivers;
 ULONG MmLastUnloadedDriver;
+static PMM_UNLOADED_DRIVER *g_genuine_unloaded_drivers;
+static PULONG g_genuine_last_unloaded_driver;
+
+void MiAdoptUnloadedDrivers(PVOID *drivers_slot, PULONG last_slot)
+{
+  if (MmUnloadedDrivers == g_unloaded_drivers) {
+    PMM_UNLOADED_DRIVER pool = ExAllocatePool2(
+      POOL_FLAG_NON_PAGED, sizeof(g_unloaded_drivers),
+      KI_TAG('M', 'm', 'U', 'n'));
+    if (pool) {
+      memcpy(pool, g_unloaded_drivers, sizeof(g_unloaded_drivers));
+      MmUnloadedDrivers = pool;
+    }
+  }
+  if (drivers_slot) {
+    *drivers_slot = MmUnloadedDrivers;
+    g_genuine_unloaded_drivers = (PMM_UNLOADED_DRIVER *)drivers_slot;
+  }
+  if (last_slot) {
+    *last_slot = MmLastUnloadedDriver;
+    g_genuine_last_unloaded_driver = last_slot;
+  }
+}
 
 void MiRememberUnloadedDriver(PCUNICODE_STRING name, PVOID base, ULONG size)
 {
@@ -85,6 +108,8 @@ void MiRememberUnloadedDriver(PCUNICODE_STRING name, PVOID base, ULONG size)
         return;
     ULONG slot = MmLastUnloadedDriver < MM_UNLOADED_DRIVERS_MAX ? MmLastUnloadedDriver++
                                                                 : (MmLastUnloadedDriver++ % MM_UNLOADED_DRIVERS_MAX);
+    if (g_genuine_last_unloaded_driver)
+        *g_genuine_last_unloaded_driver = MmLastUnloadedDriver;
     PMM_UNLOADED_DRIVER entry = &MmUnloadedDrivers[slot];
     if (entry->Name.Buffer)
         ExFreePool(entry->Name.Buffer);
@@ -103,16 +128,56 @@ void MiRememberUnloadedDriver(PCUNICODE_STRING name, PVOID base, ULONG size)
 }
 
 static ULONG g_ke_time_increment = 156250;
-static LIST_ENTRY g_bugcheck_callbacks = {&g_bugcheck_callbacks, &g_bugcheck_callbacks};
+static LIST_ENTRY g_bugcheck_callbacks = {&g_bugcheck_callbacks,
+                                          &g_bugcheck_callbacks};
 static LIST_ENTRY g_error_log_head = {&g_error_log_head, &g_error_log_head};
+static LIST_ENTRY g_exp_system_resources_list = {
+  &g_exp_system_resources_list,
+  &g_exp_system_resources_list,
+};
+static PVOID g_psp_cid_table;
+static ULONG64 g_mm_nonpaged_pool_start;
+static SIZE_T g_mm_max_nonpaged_pool;
+static struct {
+  ULONG NumberOfRuns;
+  ULONG Pad;
+  ULONG_PTR NumberOfPages;
+  ULONG_PTR BasePage;
+  ULONG_PTR PageCount;
+} g_mm_phys_mem_desc;
+static PVOID g_mm_physical_memory_block = &g_mm_phys_mem_desc;
+static PVOID g_pool_track_table;
+static ULONG g_mm_number_of_paging_files;
+static SIZE_T g_mm_peak_commitment;
+static ULONG_PTR g_mm_lowest_physical_page;
+static ULONG_PTR g_mm_highest_physical_page;
+static ULONG_PTR g_mm_number_of_physical_pages;
 static SIZE_T g_paged_pool_size = 0x10000000;
-static const CHAR g_nt_build_lab_ex[] = "26300.9457.amd64fre.ge_release_svc_prod1.260101-1200";
+static const CHAR g_nt_build_lab_ex[] =
+  "26100.1.amd64fre.ge_release.240331-1435";
 static ULONG g_verifier_triage;
 static ULONG g_special_pool_tag;
 static ULONG g_kernel_verifier;
 static ULONG g_csd_version;
 static BOOLEAN g_kernel_cet_enabled;
-static ULONG64 g_mm_pfn_database = 0xFFFFFA8000000000ull;
+
+#ifdef __x86_64__
+static ULONG64 g_mm_pfn_database;
+
+static ULONG64 pfn_database_base(void)
+{
+  if (!g_mm_pfn_database && HalBootInfo && HalBootInfo->ram_size) {
+
+    g_mm_pfn_database = 0xFFFFDE0000000000ull;
+  }
+  return g_mm_pfn_database;
+}
+
+ULONG64 MiPfnDatabaseAddress(void)
+{
+  return pfn_database_base();
+}
+#endif
 
 static const struct {
     USHORT Offset;
@@ -157,30 +222,148 @@ void KdInitializeDataBlock(void)
     put64(out, 8, (ULONG64)&KdpDebuggerDataListHead);
     put32(out, 0x10, KDBG_TAG);
     put32(out, 0x14, KDBG_SIZE);
-    put64(out, 0x18, (ULONG64)MiKernelModule()->DllBase);
-    put64(out, 0x20, (ULONG64)DbgBreakPointWithStatus);
-    put64(out, 0x48, (ULONG64)&PsLoadedModuleList);
-    put64(out, 0x50, (ULONG64)&PsActiveProcessHead);
-    put64(out, 0x78, (ULONG64)&g_ke_time_increment);
-    put64(out, 0x80, (ULONG64)&g_bugcheck_callbacks);
-    put64(out, 0x88, (ULONG64)KiBugCheckData);
-    put64(out, 0x90, (ULONG64)&g_error_log_head);
+  ULONG64 phys_ram = HalBootInfo && HalBootInfo->phys_ram_size &&
+                             HalBootInfo->phys_ram_size <= HalBootInfo->ram_size
+                       ? HalBootInfo->phys_ram_size
+                       : (HalBootInfo ? HalBootInfo->ram_size : 0);
+  ULONG_PTR page_count = MmGetTotalPages();
+  if (!page_count && phys_ram >= PAGE_SIZE)
+    page_count = (ULONG_PTR)(phys_ram >> PAGE_SHIFT);
+  ULONG_PTR base_page =
+    HalBootInfo ? (ULONG_PTR)(HalBootInfo->ram_base >> PAGE_SHIFT) : 0;
+  g_mm_nonpaged_pool_start = MIME_KVA_SYSTEM;
+  g_mm_max_nonpaged_pool = (SIZE_T)phys_ram;
+  g_mm_phys_mem_desc.NumberOfRuns = page_count ? 1u : 0u;
+  g_mm_phys_mem_desc.NumberOfPages = page_count;
+  g_mm_phys_mem_desc.BasePage = base_page;
+  g_mm_phys_mem_desc.PageCount = page_count;
+  g_mm_peak_commitment = page_count;
+  g_mm_lowest_physical_page = page_count ? base_page : 0;
+  g_mm_highest_physical_page = page_count ? base_page + page_count - 1 : 0;
+  g_mm_number_of_physical_pages = page_count;
+
+  PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
+  BOOLEAN gen26300 = km && km->DllBase && km->TimeDateStamp == 0xFDA9ED74u &&
+                     km->SizeOfImage > 0x0FD0000u;
+  PUCHAR kbase = gen26300 ? (PUCHAR)km->DllBase : nullptr;
+
+  if (kbase) {
+    put64(out, 0, (ULONG64)(kbase + 0x00F592F0u));
+    put64(out, 8, (ULONG64)(kbase + 0x00F592F0u));
+  }
+  PVOID dbg_bp = MiKernelGenuineExport("DbgBreakPointWithStatus");
+  PVOID mm_highest = MiKernelGenuineExport("MmHighestUserAddress");
+  PVOID mm_sys_start = MiKernelGenuineExport("MmSystemRangeStart");
+  PVOID mm_user_probe = MiKernelGenuineExport("MmUserProbeAddress");
+  put64(out, 0x18, (ULONG64)km->DllBase);
+  put64(out, 0x20, (ULONG64)(dbg_bp ? dbg_bp : (PVOID)DbgBreakPointWithStatus));
+  put64(out, 0x38,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x6AEEA0u) : (PVOID)KiCallUserMode));
+  put64(out, 0x48, (ULONG64)MiLoadedModuleList());
+  put64(out, 0x50,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x00F05DC0u)
+                        : (PVOID)PsActiveProcessList()));
+  put64(out, 0x58,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x00FC6CE8u)
+                        : (PVOID)&g_psp_cid_table));
+  put64(out, 0x60,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x00EFAAA0u)
+                        : (PVOID)&g_exp_system_resources_list));
+  put64(out, 0x78,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x0FC6BBCu)
+                        : (PVOID)&g_ke_time_increment));
+  put64(out, 0x80,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x0F22AE0u)
+                        : (PVOID)&g_bugcheck_callbacks));
+  put64(out, 0x88,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x0F46BE0u)
+                        : (PVOID)KiBugCheckData));
+  put64(out, 0x90,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x00F8CCF0u)
+                        : (PVOID)&g_error_log_head));
+  put64(out, 0x98,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x00F0F498u)
+                        : (PVOID)&ObRootDirectory));
+  put64(out, 0xa0,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x00F0F490u)
+                        : (PVOID)&ObTypeType));
 #ifdef __x86_64__
-    put64(out, 0xc0, (ULONG64)&g_mm_pfn_database);
+  pfn_database_base();
+  put64(out, 0xc0,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x0FC6C78u)
+                        : (PVOID)&g_mm_pfn_database));
+  put64(out, 0x360, MmPteBase);
 #endif
-    put64(out, 0x140, (ULONG64)&g_paged_pool_size);
-    put64(out, 0x1c8, (ULONG64)&MmHighestUserAddress);
-    put64(out, 0x1d0, (ULONG64)&MmSystemRangeStart);
-    put64(out, 0x1d8, (ULONG64)&MmUserProbeAddress);
-    put64(out, 0x208, (ULONG64)g_nt_build_lab_ex);
-    put64(out, 0x218, (ULONG64)KiProcessorBlock);
-    put64(out, 0x220, (ULONG64)&MmUnloadedDrivers);
-    put64(out, 0x228, (ULONG64)&MmLastUnloadedDriver);
-    put64(out, 0x230, (ULONG64)&g_verifier_triage);
-    put64(out, 0x238, (ULONG64)&g_special_pool_tag);
-    put64(out, 0x240, (ULONG64)&g_kernel_verifier);
-    put64(out, 0x268, (ULONG64)&g_csd_version);
-    put64(out, 0x388, (ULONG64)&g_kernel_cet_enabled);
+  if (!kbase) {
+    put64(out, 0xe0, (ULONG64)&g_mm_number_of_paging_files);
+    put64(out, 0xe8, (ULONG64)&g_mm_lowest_physical_page);
+    put64(out, 0xf0, (ULONG64)&g_mm_highest_physical_page);
+    put64(out, 0xf8, (ULONG64)&g_mm_number_of_physical_pages);
+    put64(out, 0x100, (ULONG64)&g_mm_max_nonpaged_pool);
+    put64(out, 0x110, (ULONG64)&g_mm_nonpaged_pool_start);
+    put64(out, 0x258, (ULONG64)&g_mm_peak_commitment);
+  }
+  put64(out, 0x140,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x00FC6F50u)
+                        : (PVOID)&g_paged_pool_size));
+  put64(out, 0x1b8,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x00EFEBB8u)
+                        : (PVOID)&g_pool_track_table));
+  put64(out, 0x1c8,
+        (ULONG64)(mm_highest ? mm_highest : (PVOID)&MmHighestUserAddress));
+  put64(out, 0x1d0,
+        (ULONG64)(mm_sys_start ? mm_sys_start : (PVOID)&MmSystemRangeStart));
+  put64(out, 0x1d8,
+        (ULONG64)(mm_user_probe ? mm_user_probe : (PVOID)&MmUserProbeAddress));
+  if (kbase) {
+    put64(out, 0x1e0, (ULONG64)(kbase + 0x00F46C80u));
+    put64(out, 0x1e8, (ULONG64)(kbase + 0x00F47C80u));
+    put64(out, 0x1f0, (ULONG64)(kbase + 0x00E07078u));
+    put64(out, 0x1f8, (ULONG64)(kbase + 0x00F47C80u));
+  }
+  put64(out, 0x208,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x0FC3820u)
+                        : (PVOID)g_nt_build_lab_ex));
+  put64(out, 0x218,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x0FC8C80u)
+                        : (PVOID)KiProcessorBlock));
+  put64(out, 0x220,
+        (ULONG64)(g_genuine_unloaded_drivers
+                    ? (PVOID)g_genuine_unloaded_drivers
+                    : (PVOID)&MmUnloadedDrivers));
+  put64(out, 0x228,
+        (ULONG64)(g_genuine_last_unloaded_driver
+                    ? (PVOID)g_genuine_last_unloaded_driver
+                    : (PVOID)&MmLastUnloadedDriver));
+  put64(out, 0x230,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x00F04834u)
+                        : (PVOID)&g_verifier_triage));
+  put64(out, 0x238,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x00FC6C68u)
+                        : (PVOID)&g_special_pool_tag));
+  put64(out, 0x240,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x00F04830u)
+                        : (PVOID)&g_kernel_verifier));
+  if (kbase)
+    put64(out, 0x248, (ULONG64)(kbase + 0x00F04840u));
+  put64(out, 0x268,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x00FC3800u)
+                        : (PVOID)&g_csd_version));
+  put64(out, 0x270,
+        (ULONG64)(kbase ? (PVOID)(kbase + 0x00FC6BC8u)
+                        : (PVOID)&g_mm_physical_memory_block));
+  if (kbase) {
+    put64(out, 0x2c8, (ULONG64)(kbase + 0x00E07070u));
+    put64(out, 0x2d0, (ULONG64)(kbase + 0x00E0AA58u));
+    put64(out, 0x2d8, (ULONG64)(kbase + 0x00FC6B60u));
+    put64(out, 0x308, (ULONG64)(kbase + 0x0F8DFE0u));
+    put64(out, 0x310, (ULONG64)(kbase + 0x0F8CFE0u));
+    put64(out, 0x330, (ULONG64)(kbase + 0x00E0EBC8u));
+  }
+  put64(out, 0x388,
+        (ULONG64)(kbase && km->SizeOfImage > 0x01201848u
+                    ? (PVOID)(kbase + 0x01201841u)
+                    : (PVOID)&g_kernel_cet_enabled));
     KdpDataBlockEncoded = TRUE;
     PULONG64 q = (PULONG64)out;
     for (ULONG i = 0; i < KDBG_SIZE / 8; i++)
@@ -233,9 +416,13 @@ ULONG NTAPI KeCapturePersistentThreadState(PCONTEXT context, PKTHREAD thread, UL
     put32(out, 8, 0xF);
     put32(out, 12, MIME_NT_BUILD_NUMBER & 0xFFFF);
     put64(out, 16, (ULONG64)thread->ApcStateProcess->DirectoryTableBase & ~0xFFFull);
+#ifdef __x86_64__
+    put64(out, 24, pfn_database_base());
+#else
     put64(out, 24, 0);
-    put64(out, 32, (ULONG64)&PsLoadedModuleList);
-    put64(out, 40, (ULONG64)&PsActiveProcessHead);
+#endif
+    put64(out, 32, (ULONG64)MiLoadedModuleList());
+    put64(out, 40, (ULONG64)PsActiveProcessList());
     put32(out, 48, IMAGE_FILE_MACHINE_AMD64);
     put32(out, 52, KeNumberProcessors);
     put32(out, 56, code);
@@ -243,7 +430,13 @@ ULONG NTAPI KeCapturePersistentThreadState(PCONTEXT context, PKTHREAD thread, UL
     put64(out, 72, p2);
     put64(out, 80, p3);
     put64(out, 88, p4);
-    put64(out, 128, (ULONG64)KdDebuggerDataBlock);
+    PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
+    ULONG64 kdbg_va = (ULONG64)KdDebuggerDataBlock;
+    if (km && km->DllBase && km->TimeDateStamp == 0xFDA9ED74u &&
+        km->SizeOfImage > 0x0E02000u) {
+      kdbg_va = (ULONG64)((PUCHAR)km->DllBase + 0x0E01040u);
+    }
+    put64(out, 128, kdbg_va);
     memset(out + 0xF00, 0, 0x98);
     put32(out, 0xF00, STATUS_BREAKPOINT);
     put32(out, 0xF04, 1);
@@ -301,4 +494,90 @@ ULONG NTAPI KeCapturePersistentThreadState(PCONTEXT context, PKTHREAD thread, UL
     put32(out, 0x1038, flags);
     put32(out, DUMP_SIZE - 4, DUMP_END);
     return DUMP_SIZE;
+}
+
+#define DUMP_HEADER_SIZE 0x2000
+
+static void io_fill_dump_header(PUCHAR out, ULONG dump_type, ULONG code,
+                                ULONG_PTR p1, ULONG_PTR p2, ULONG_PTR p3,
+                                ULONG_PTR p4, PKTHREAD thread) {
+  for (ULONG i = 0; i < DUMP_HEADER_SIZE; i += 4)
+    put32(out, i, DUMP_PAGE);
+  put32(out, 0x04, DUMP_VALID);
+  put32(out, 0x08, 0xF);
+  put32(out, 0x0C, MIME_NT_BUILD_NUMBER & 0xFFFF);
+  ULONG64 dtb = thread ? (ULONG64)thread->ApcStateProcess->DirectoryTableBase
+                       : 0;
+  put64(out, 0x10, dtb & ~0xFFFull);
+#ifdef __x86_64__
+  put64(out, 0x18, pfn_database_base());
+#else
+  put64(out, 0x18, 0);
+#endif
+  put64(out, 0x20, (ULONG64)MiLoadedModuleList());
+  put64(out, 0x28, (ULONG64)PsActiveProcessList());
+#ifdef __aarch64__
+  put32(out, 0x30, IMAGE_FILE_MACHINE_ARM64);
+#else
+  put32(out, 0x30, IMAGE_FILE_MACHINE_AMD64);
+#endif
+  put32(out, 0x34, KeNumberProcessors);
+  put32(out, 0x38, code);
+  put64(out, 0x40, p1);
+  put64(out, 0x48, p2);
+  put64(out, 0x50, p3);
+  put64(out, 0x58, p4);
+  PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
+  ULONG64 kdbg_va = (ULONG64)KdDebuggerDataBlock;
+  if (km && km->DllBase && km->TimeDateStamp == 0xFDA9ED74u &&
+      km->SizeOfImage > 0x0E02000u) {
+    kdbg_va = (ULONG64)((PUCHAR)km->DllBase + 0x0E01040u);
+  }
+  put64(out, 0x80, kdbg_va);
+  memset(out + 0x88, 0, 0x2BC);
+  ULONG64 phys_ram = HalBootInfo->phys_ram_size &&
+                             HalBootInfo->phys_ram_size <= HalBootInfo->ram_size
+                       ? HalBootInfo->phys_ram_size
+                       : HalBootInfo->ram_size;
+  if (phys_ram >= PAGE_SIZE) {
+    ULONG64 base_page = HalBootInfo->ram_base >> 12;
+    ULONG64 page_count = MmGetTotalPages();
+    if (!page_count)
+      page_count = phys_ram >> 12;
+    put32(out, 0x88, 1);
+    put64(out, 0x90, page_count);
+    put64(out, 0x98, base_page);
+    put64(out, 0xA0, page_count);
+  }
+  memset(out + 0x348, 0, 0xBB8);
+  memset(out + 0xF00, 0, 0x98);
+  put32(out, 0xF00, STATUS_BREAKPOINT);
+  put32(out, 0xF04, 1);
+  put32(out, 0xF98, dump_type);
+  put32(out, 0xFA8, SharedUserData->SystemTime.LowPart);
+  put32(out, 0xFAC, (ULONG)SharedUserData->SystemTime.High1Time);
+  put32(out, 0x1030, SharedUserData->InterruptTime.LowPart);
+  put32(out, 0x1034, (ULONG)SharedUserData->InterruptTime.High1Time);
+  put32(out, 0x1040, SharedUserData->NtProductType);
+  put32(out, 0x1044, SharedUserData->SuiteMask);
+  out[0x104E] = 4;
+  put32(out, 0x1050, 0);
+  put32(out, 0x1054, *(PULONG)((PUCHAR)SharedUserData + 0x2C4));
+}
+
+NTSTATUS NTAPI KeInitializeCrashDumpHeader(ULONG dump_type, ULONG flags,
+                                           PVOID buffer, ULONG buffer_size,
+                                           PULONG buffer_needed) {
+  if (buffer_needed)
+    *buffer_needed = DUMP_HEADER_SIZE;
+  if (dump_type != 1)
+    return (NTSTATUS)0xC00000EFL;
+  if (flags != 0)
+    return (NTSTATUS)0xC00000F0L;
+  if (buffer_size < DUMP_HEADER_SIZE)
+    return (NTSTATUS)0xC00000F2L;
+  if (!buffer)
+    return (NTSTATUS)0xC00000F1L;
+  io_fill_dump_header(buffer, dump_type, 0, 0, 0, 0, 0, KiCurrentThread());
+  return STATUS_SUCCESS;
 }

@@ -1,6 +1,3 @@
-/*
- * system service dispatch and user memory access.
- */
 #include "../ntos.h"
 
 #define MIME_NT_SERVICES_DEFINE_NAMES
@@ -46,13 +43,107 @@ static void ssdt_set_nt(ULONG number, PVOID routine, UCHAR stack_args)
 {
     LONG64 delta = (LONG64)((ULONG_PTR)routine - (ULONG_PTR)KiServiceTable);
     KiServiceTable[number] = (LONG)((delta << 4) | (stack_args & 0xF));
-    KiArgumentTable[number] = (UCHAR)(stack_args * 8);
+    KiArgumentTable[number] = (UCHAR)(stack_args * 4);
+}
+#endif
+
+#ifdef __x86_64__
+static void set_kernel_range_attrs(PVOID start, SIZE_T length, ULONG64 attrs)
+{
+  ULONG_PTR first = (ULONG_PTR)start & ~(ULONG_PTR)(PAGE_SIZE - 1);
+  ULONG_PTR last = ((ULONG_PTR)start + length + PAGE_SIZE - 1) &
+                   ~(ULONG_PTR)(PAGE_SIZE - 1);
+  ULONG64 *root = MiKernelRoot();
+  for (ULONG_PTR va = first; va < last; va += PAGE_SIZE) {
+    ULONG64 pte = MiReadPte(root, va);
+    if (pte & MM_PTE_VALID)
+      MiMapPage(root, va, pte & MM_PTE_ADDR_MASK, attrs);
+  }
+  MiFlushTlbAll();
+}
+
+static PVOID find_ext_bind(const MIME_WIN32K_EXT_BIND *binds, ULONG count,
+                           const char *name)
+{
+  LONG lo = 0;
+  LONG hi = (LONG)count - 1;
+  while (lo <= hi) {
+    LONG mid = (lo + hi) / 2;
+    int cmp = strcmp(name, binds[mid].Name);
+    if (cmp == 0)
+      return binds[mid].Routine;
+    if (cmp < 0)
+      hi = mid - 1;
+    else
+      lo = mid + 1;
+  }
+  return nullptr;
+}
+
+static void bind_win32k_ext_imports(const WIN32_CALLOUTS *callouts)
+{
+  if (!callouts->ProcessCallout || !callouts->ExtBinds ||
+      !callouts->ExtBindCount)
+    return;
+  PKLDR_DATA_TABLE_ENTRY m =
+      MiLookupModule((ULONG_PTR)callouts->ProcessCallout);
+  if (!m || !m->DllBase)
+    return;
+  PUCHAR base = m->DllBase;
+  PIMAGE_NT_HEADERS64 nt =
+      (PIMAGE_NT_HEADERS64)(base + ((PIMAGE_DOS_HEADER)base)->e_lfanew);
+  IMAGE_DATA_DIRECTORY imp =
+      nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+  if (!imp.VirtualAddress)
+    return;
+  PIMAGE_IMPORT_DESCRIPTOR d =
+      (PIMAGE_IMPORT_DESCRIPTOR)(base + imp.VirtualAddress);
+  for (; d->Name; d++) {
+    const char *dll = (const char *)(base + d->Name);
+    if (_strnicmp(dll, "ext-ms-win-core-win32k-", 23))
+      continue;
+    BOOLEAN is_dxgk = !_strnicmp(dll, "ext-ms-win-core-win32k-dxgk-", 28);
+    PVOID fallback =
+        is_dxgk ? callouts->ExtDxgkDefault : callouts->ExtOtherDefault;
+    PIMAGE_THUNK_DATA64 names =
+        (PIMAGE_THUNK_DATA64)(base + (d->OriginalFirstThunk
+                                          ? d->OriginalFirstThunk
+                                          : d->FirstThunk));
+    PIMAGE_THUNK_DATA64 iat = (PIMAGE_THUNK_DATA64)(base + d->FirstThunk);
+    ULONG n = 0;
+    while (names[n].u1.AddressOfData)
+      n++;
+    if (!n)
+      continue;
+    set_kernel_range_attrs(iat, n * sizeof(IMAGE_THUNK_DATA64), MM_KERNEL_RW);
+    for (ULONG k = 0; k < n; k++) {
+      PVOID target = fallback;
+      if (!IMAGE_SNAP_BY_ORDINAL64(names[k].u1.Ordinal)) {
+        PIMAGE_IMPORT_BY_NAME bn =
+            (PIMAGE_IMPORT_BY_NAME)(base + names[k].u1.AddressOfData);
+        PVOID found =
+            find_ext_bind(callouts->ExtBinds, callouts->ExtBindCount, bn->Name);
+        if (found)
+          target = found;
+      }
+      iat[k].u1.Function = (ULONG64)target;
+    }
+    set_kernel_range_attrs(iat, n * sizeof(IMAGE_THUNK_DATA64), MM_KERNEL_RO);
+  }
 }
 #endif
 
 void NTAPI PsEstablishWin32Callouts(WIN32_CALLOUTS *callouts)
 {
-    g_win32 = *callouts;
+  g_win32 = *callouts;
+#ifdef __x86_64__
+  bind_win32k_ext_imports(callouts);
+#endif
+  if (callouts->SystemImageCalls && callouts->SystemImageCallCount) {
+    MiRegisterSystemImageCalls(callouts->SystemImageCalls,
+                               callouts->SystemImageCallCount);
+  }
+  MiRegisterWin32kState(callouts);
 }
 
 NTSTATUS PsWin32ProcessCallout(PEPROCESS process, BOOLEAN initialize)
@@ -110,30 +201,97 @@ NTSTATUS KeRegisterSystemServices(ULONG table, PKSERVICE_DESCRIPTOR services, UL
     return STATUS_SUCCESS;
 }
 
-BOOLEAN NTAPI KeAddSystemServiceTable(PKSERVICE_DESCRIPTOR table, PVOID unused, ULONG count, PVOID arguments,
-                                      ULONG index)
-{
-    (void)unused, (void)arguments;
-    if (index != 1 || g_tables[1].Table)
-        return FALSE;
-    g_tables[1].Table = table;
-    g_tables[1].Count = count;
 #ifdef __x86_64__
-    SIZE_T table_bytes = count * sizeof(LONG);
-    PLONG w32 = MmAllocateIndependentPages(table_bytes, (ULONG)-1);
-    PUCHAR w32_args = ExAllocatePool2(POOL_FLAG_NON_PAGED, count, KI_TAG('W', '3', '2', 'S'));
-    if (w32 && w32_args) {
-        for (ULONG i = 0; i < count; i++) {
-            PVOID fn = table[i].Implemented && table[i].Routine ? table[i].Routine : (PVOID)zw_not_implemented;
-            LONG64 delta = (LONG64)((ULONG_PTR)fn - (ULONG_PTR)w32);
-            w32[i] = (LONG)((delta << 4) | (table[i].StackArgs & 0xF));
-            w32_args[i] = (UCHAR)(table[i].StackArgs * 8);
-        }
-        KeServiceDescriptorTableShadow[1] = (KI_SERVICE_DESCRIPTOR_ENTRY){w32, nullptr, count, w32_args};
-        KeServiceDescriptorTableFilter[1] = KeServiceDescriptorTableShadow[1];
-    }
+// Turns the addresses of a service table into what the dispatcher reads:
+// the offset of each routine from the table, shifted over its count of stack
+// arguments. The loader calls it once on the tables of win32k, as Windows
+// does, while the pages of the image are still writable.
+void KeCompactServiceTable(PLONG table, const UCHAR *arguments, ULONG count,
+                           ULONG_PTR image_base)
+{
+  for (ULONG i = 0; i < count; i++) {
+    ULONG rva = (ULONG)table[i];
+    LONG64 delta = (LONG64)((image_base + rva) - (ULONG_PTR)table);
+    UCHAR stack_args = (UCHAR)((arguments[i] >> 2) & 0xFu);
+
+    table[i] = (LONG)((delta << 4) | stack_args);
+  }
+}
 #endif
+
+BOOLEAN NTAPI KeAddSystemServiceTable(PVOID table, PVOID unused, ULONG count,
+                                      PVOID arguments, ULONG index)
+{
+  (void)unused;
+#ifdef __x86_64__
+  // The table came compacted from the loader. This only records it.
+  if (arguments && (index == 1 || index == 2)) {
+    KI_SERVICE_DESCRIPTOR_ENTRY *slot =
+        index == 1 ? &KeServiceDescriptorTableShadow[1]
+                   : &KeServiceDescriptorTableFilter[1];
+    if (slot->Base || !table || !count)
+      return FALSE;
+    *slot = (KI_SERVICE_DESCRIPTOR_ENTRY){(PLONG)table, nullptr, count,
+                                          (PUCHAR)arguments};
     return TRUE;
+  }
+#endif
+  if (index != 1 || g_tables[1].Table)
+    return FALSE;
+  g_tables[1].Table = (PKSERVICE_DESCRIPTOR)table;
+  g_tables[1].Count = count;
+#ifdef __x86_64__
+  PKSERVICE_DESCRIPTOR desc = (PKSERVICE_DESCRIPTOR)table;
+  SIZE_T table_bytes = count * sizeof(LONG);
+  PLONG w32 = MmAllocateIndependentPages(table_bytes, (ULONG)-1);
+  PUCHAR w32_args =
+      ExAllocatePool2(POOL_FLAG_NON_PAGED, count, KI_TAG('W', '3', '2', 'S'));
+  if (w32 && w32_args) {
+    for (ULONG i = 0; i < count; i++) {
+      PVOID fn = desc[i].Implemented && desc[i].Routine
+                     ? desc[i].Routine
+                     : (PVOID)zw_not_implemented;
+      LONG64 delta = (LONG64)((ULONG_PTR)fn - (ULONG_PTR)w32);
+      w32[i] = (LONG)((delta << 4) | (desc[i].StackArgs & 0xF));
+      w32_args[i] = (UCHAR)(desc[i].StackArgs * 4);
+    }
+    KeServiceDescriptorTableShadow[1] =
+        (KI_SERVICE_DESCRIPTOR_ENTRY){w32, nullptr, count, w32_args};
+    KeServiceDescriptorTableFilter[1] = KeServiceDescriptorTableShadow[1];
+  }
+#endif
+  return TRUE;
+}
+
+ULONG KiGetNtServiceCount(void)
+{
+  return MIME_NT_SERVICES_COUNT;
+}
+
+PVOID KiGetNtServiceRoutine(ULONG number, PCSTR *name_out)
+{
+  if (number >= MIME_NT_SERVICES_COUNT || !g_nt_services[number].Implemented)
+    return nullptr;
+  if (name_out)
+    *name_out = MIME_NT_SERVICES_NAMES[number];
+  return g_nt_services[number].Routine;
+}
+
+PVOID KiGetWin32kServiceRoutine(ULONG index, BOOLEAN filter)
+{
+#ifdef __x86_64__
+  const KI_SERVICE_DESCRIPTOR_ENTRY *tbl =
+      filter ? &KeServiceDescriptorTableFilter[1]
+             : &KeServiceDescriptorTableShadow[1];
+  if (!tbl->Base || index >= tbl->Limit)
+    return nullptr;
+  LONG entry = tbl->Base[index];
+  return (PVOID)((PUCHAR)tbl->Base + (entry >> 4));
+#else
+  (void)index;
+  (void)filter;
+  return nullptr;
+#endif
 }
 
 void KiRegisterService(ULONG number, PVOID routine, UCHAR stack_args)
@@ -148,6 +306,50 @@ void KiRegisterService(ULONG number, PVOID routine, UCHAR stack_args)
     }
 }
 
+#ifdef __x86_64__
+typedef struct _KI_TP_SYSCALL_ENTRY {
+  ULONG NameHash;
+  ULONG ArgCount;
+  PVOID Routine;
+} KI_TP_SYSCALL_ENTRY;
+
+typedef struct _NT_IMAGE_INFO_BLOCK {
+  ULONG Header[6];
+  KI_TP_SYSCALL_ENTRY Entries[MIME_NT_SERVICES_COUNT];
+} NT_IMAGE_INFO_BLOCK;
+
+#define KI_STRING_INNER(value) #value
+#define KI_STRING(value) KI_STRING_INNER(value)
+static_assert(sizeof(KI_TP_SYSCALL_ENTRY) == 16);
+__asm__(
+  ".section PAGE,\"xr\"\n"
+  ".p2align 3\n"
+  ".globl NtImageInfo\n"
+  "NtImageInfo:\n"
+  ".long 0x0, 0xA, 0x0, 0x0A000010, 0x170, 0x1130\n"
+  ".zero " KI_STRING(MIME_NT_SERVICES_COUNT) " * 16\n"
+  ".text\n"
+);
+
+#undef KI_STRING
+#undef KI_STRING_INNER
+
+extern const NT_IMAGE_INFO_BLOCK NtImageInfo;
+
+typedef struct _KI_TP_SYSCALL_INIT {
+  ULONG NameHash;
+  USHORT ArgCount;
+  USHORT Number;
+} KI_TP_SYSCALL_INIT;
+
+static const KI_TP_SYSCALL_INIT g_tp_syscalls[] = {
+#define MIME_TP_SYSCALL(hash, args, num) {hash, args, num},
+#include "tp_syscalls.inc"
+#undef MIME_TP_SYSCALL
+};
+static_assert(RTL_NUMBER_OF(g_tp_syscalls) == MIME_NT_SERVICES_COUNT);
+#endif
+
 /* the services the generated list does not carry yet. */
 void KiRegisterLateServices(void)
 {
@@ -159,6 +361,21 @@ void KiRegisterLateServices(void)
         if (!g_nt_services[i].Implemented)
             ssdt_set_nt(i, (PVOID)zw_not_implemented, 0);
     }
+    for (ULONG i = 0; i < MIME_NT_SERVICES_COUNT; i++) {
+        ULONG num = g_tp_syscalls[i].Number;
+        ULONG64 key = (ULONG64)g_tp_syscalls[i].NameHash |
+                      ((ULONG64)g_tp_syscalls[i].ArgCount << 32);
+        PVOID fn = (num < MIME_NT_SERVICES_COUNT && g_nt_services[num].Implemented)
+                       ? g_nt_services[num].Routine
+                       : (PVOID)zw_not_implemented;
+        *(PULONG64)HalPhysmap(HalPhysicalOf(&NtImageInfo.Entries[i].NameHash)) = key;
+        *(PVOID *)HalPhysmap(HalPhysicalOf(&NtImageInfo.Entries[i].Routine)) = fn;
+    }
+    /* Windows 11 PiDDBCacheList and PiDDBCacheTable sit in unused PAGEDATA padding. */
+    PLIST_ENTRY piddb_list = (PLIST_ENTRY)(HalBootInfo->kernel_virt + 0xFDA078ull);
+    InitializeListHead(piddb_list);
+    PVOID *piddb_avl_root = (PVOID *)(HalBootInfo->kernel_virt + 0xFDA480ull);
+    *piddb_avl_root = (PVOID)piddb_avl_root;
 #endif
 }
 
@@ -169,7 +386,6 @@ static NTSTATUS NTAPI zw_not_implemented(void)
 }
 
 /* arch/x64/zw.S: the routine of a service for a Zw call, the previous mode it replaces and its stack arguments. */
-static const char *service_name(ULONG table, ULONG index);
 PVOID KiZwBegin(ULONG number, ULONG64 *state)
 {
     PKTHREAD thread = KiCurrentThread();
@@ -266,6 +482,8 @@ enum {
     FAST_TEST_ALERT,
     FAST_QUERY,
     FAST_RESOLUTION,
+    FAST_QPC,
+    FAST_SYS_TIME,
 };
 
 /* a wait on more objects than this is left to the usual way: the wait blocks are on the stack. */
@@ -421,6 +639,12 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
     case MIME_SVC_NtSetTimerResolution:
         kind = FAST_RESOLUTION;
         break;
+    case MIME_SVC_NtQueryPerformanceCounter:
+        kind = FAST_QPC;
+        break;
+    case MIME_SVC_NtQuerySystemTime:
+        kind = FAST_SYS_TIME;
+        break;
     default:
         return 0;
     }
@@ -553,6 +777,15 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
         if (!fast_probe(a2, sizeof(ULONG)))
             return 0;
         break;
+    case FAST_QPC:
+        if (!a0 || !KiIsUserRange((PVOID)a0, sizeof(LARGE_INTEGER)) ||
+            (a1 && !KiIsUserRange((PVOID)a1, sizeof(LARGE_INTEGER))))
+            return 0;
+        break;
+    case FAST_SYS_TIME:
+        if (!a0 || !KiIsUserRange((PVOID)a0, sizeof(LARGE_INTEGER)))
+            return 0;
+        break;
     default: {
         /* the suspension of an emulated thread, a suspension, an apc and an alert are the usual way's. */
         if (thread->UserSuspendGate)
@@ -642,6 +875,20 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
         if (a5)
             outputs[output_count++] = (FAST_OUTPUT){(PVOID)a5, sizeof(region), sizeof(ULONG64)};
         break;
+    case FAST_QPC: {
+        LARGE_INTEGER freq;
+        LARGE_INTEGER cnt = KeQueryPerformanceCounter(&freq);
+        outputs[output_count++] = (FAST_OUTPUT){(PVOID)a0, (ULONG64)cnt.QuadPart, sizeof(ULONG64)};
+        if (a1)
+            outputs[output_count++] = (FAST_OUTPUT){(PVOID)a1, (ULONG64)freq.QuadPart, sizeof(ULONG64)};
+        break;
+    }
+    case FAST_SYS_TIME: {
+        LARGE_INTEGER sys;
+        KeQuerySystemTime(&sys);
+        outputs[output_count++] = (FAST_OUTPUT){(PVOID)a0, (ULONG64)sys.QuadPart, sizeof(ULONG64)};
+        break;
+    }
     default:
         break;
     }
@@ -675,7 +922,8 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
                  * the processor a thread resumes on was not in user mode for those that change the address space.
                  * the order is that of the return to user mode: either this one flushes or the other one waits.
                  */
-                __atomic_store_n(&pcr->UserMode, 1, __ATOMIC_SEQ_CST);
+                if (!__atomic_load_n(&pcr->UserMode, __ATOMIC_RELAXED))
+                    __atomic_store_n(&pcr->UserMode, 1, __ATOMIC_SEQ_CST);
                 if (pcr->FlushPending)
                     KiSettleTlbFlush();
                 /* a write that would fault is made again with the kernel lock. */
@@ -709,7 +957,8 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
         ObDereferenceObject(objects[--held]);
     for (; written < output_count; written++) {
         FAST_OUTPUT *o = &outputs[written];
-        if (NT_SUCCESS(KiCopyToUser(o->Address, &o->Value, o->Size)))
+        NTSTATUS copy_st = KiCopyToUser(o->Address, &o->Value, o->Size);
+        if (NT_SUCCESS(copy_st))
             continue;
         if (kind == FAST_QUERY) {
             /* the length is stored whatever became of the region. */
@@ -718,6 +967,10 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
                 written = sizeof(region) / sizeof(ULONG64) - 1;
             }
             continue;
+        }
+        if (kind == FAST_QPC || kind == FAST_SYS_TIME) {
+            result = (ULONG)copy_st;
+            break;
         }
         /* a packet whose values cannot be stored is lost, and the previous state of an object is not asked for again. */
         if (kind == FAST_REMOVE)
@@ -756,33 +1009,62 @@ void KiSystemService(PKTRAP_FRAME frame)
     if (table == 1 && !locked && thread->Win32Thread && g_win32.FlushUserBatch)
         g_win32.FlushUserBatch();
     if (locked) {
-        result = (ULONG)STATUS_INVALID_SYSTEM_SERVICE;
-    } else if (table == 0 && (index >= MIME_NT_SERVICES_COUNT || !MIME_NT_SERVICES_NAMES[index])) {
-        /* a number past the end of the table of windows. */
-        result = (ULONG)STATUS_INVALID_SYSTEM_SERVICE;
-    } else if (!t || !t->Table || index >= t->Count || !t->Table[index].Routine) {
-        /*
-         * most services of win32k answer a value that is zero when they fail. those of the graphics kernel answer a
-         * status, where zero would say the adapters and devices they did not make are there.
-         */
+      result = (ULONG)STATUS_INVALID_SYSTEM_SERVICE;
+    }
+    else if (table == 0 && (index >= MIME_NT_SERVICES_COUNT ||
+                            !MIME_NT_SERVICES_NAMES[index])) {
+      result = (ULONG)STATUS_INVALID_SYSTEM_SERVICE;
+    }
+    else {
+      PVOID routine = nullptr;
+      ULONG stack = 0;
+#ifdef __x86_64__
+      if (table == 1 && KeServiceDescriptorTableShadow[1].Base) {
+        if (index < KeServiceDescriptorTableShadow[1].Limit) {
+          PLONG base = KeServiceDescriptorTableShadow[1].Base;
+          LONG entry = base[index];
+          routine = (PVOID)((PUCHAR)base + (entry >> 4));
+          stack = (ULONG)(entry & 0xFu);
+        }
+        else if (g_win32.PrivateServices &&
+                 index >= g_win32.PrivateServiceBase &&
+                 index - g_win32.PrivateServiceBase <
+                     g_win32.PrivateServiceCount) {
+          ULONG off = index - g_win32.PrivateServiceBase;
+          routine = g_win32.PrivateServices[off].Routine;
+          stack = g_win32.PrivateServices[off].StackArgs;
+        }
+      }
+      else
+#endif
+      if (t && t->Table && index < t->Count && t->Table[index].Routine) {
+        routine = t->Table[index].Routine;
+        stack = t->Table[index].StackArgs;
+      }
+
+      if (!routine) {
         const char *name = service_name(table, index);
-        BOOLEAN status_result = table != 1 || !strncmp(name, "NtGdiDdDDI", 10) || !strncmp(name, "NtDxgk", 6);
+        BOOLEAN status_result =
+            table != 1 || !strncmp(name, "NtGdiDdDDI", 10) ||
+            !strncmp(name, "NtDxgk", 6);
         result = status_result ? (ULONG)STATUS_NOT_IMPLEMENTED : 0;
-    } else {
-        /* NtUserCreateWindowEx takes 17 arguments, the most of any service. */
+      }
+      else {
         ULONG64 args[20];
         for (int i = 0; i < KI_SERVICE_REGISTER_ARGS; i++)
-            args[i] = KI_SERVICE_REGISTER_ARG(frame, i);
-        ULONG stack = t->Table[index].StackArgs;
+          args[i] = KI_SERVICE_REGISTER_ARG(frame, i);
         if (stack > RTL_NUMBER_OF(args) - KI_SERVICE_REGISTER_ARGS)
-            stack = RTL_NUMBER_OF(args) - KI_SERVICE_REGISTER_ARGS;
-        BOOLEAN copied = !stack || NT_SUCCESS(KiCopyFromUser(&args[KI_SERVICE_REGISTER_ARGS],
-                                                             (PVOID)KI_SERVICE_STACK_ARGS(frame),
-                                                             stack * sizeof(ULONG64)));
+          stack = RTL_NUMBER_OF(args) - KI_SERVICE_REGISTER_ARGS;
+        BOOLEAN copied =
+            !stack ||
+            NT_SUCCESS(KiCopyFromUser(&args[KI_SERVICE_REGISTER_ARGS],
+                                      (PVOID)KI_SERVICE_STACK_ARGS(frame),
+                                      stack * sizeof(ULONG64)));
         if (!copied)
-            result = (ULONG)STATUS_ACCESS_VIOLATION;
+          result = (ULONG)STATUS_ACCESS_VIOLATION;
         else
-            result = KiCallService(t->Table[index].Routine, args, stack);
+          result = KiCallService(routine, args, stack);
+      }
     }
     finish_service(thread, frame, table, index, result, entry_pc);
 }

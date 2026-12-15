@@ -240,9 +240,14 @@ void KiUnwaitThread(PKTHREAD thread, LONG_PTR status)
         if (b->BlockState) {
             RemoveEntryList(&b->WaitListEntry);
             b->BlockState = 0;
+            b->WaitListEntry.Flink = nullptr;
+            b->WaitListEntry.Blink = nullptr;
+            b->Object = nullptr;
         }
     }
     cancel_thread_timer(thread);
+    thread->Alertable = FALSE;
+    thread->MiscFlags &= ~(1u << 4);
     thread->WaitBlockList = nullptr;
     thread->WaitBlockCount = 0;
     thread->WaitTimed = FALSE;
@@ -286,10 +291,8 @@ void KiSignalWaiters(PDISPATCHER_HEADER object, KPRIORITY increment)
 
 static void cancel_thread_timer(PKTHREAD thread)
 {
-    if (thread->Timer.TimerListEntry.Flink) {
-        RemoveEntryList(&thread->Timer.TimerListEntry);
-        thread->Timer.TimerListEntry.Flink = nullptr;
-    }
+  if (thread->Timer.TimerListEntry.Flink)
+    KiRemoveTimer(&thread->Timer);
 }
 
 void KiInsertTimer(PKTIMER timer, ULONG64 due_interrupt_time);
@@ -301,9 +304,12 @@ void KiInsertTimer(PKTIMER timer, ULONG64 due_interrupt_time);
  */
 static ULONG64 round_to_tick(PKTHREAD thread, KPROCESSOR_MODE mode, ULONG64 due)
 {
-    if (mode != UserMode || !due || ((PEPROCESS)thread->Process)->TimerResolution)
-        return due;
-    return (due + KI_CLOCK_TICK_HNS - 1) / KI_CLOCK_TICK_HNS * KI_CLOCK_TICK_HNS;
+  if (mode != UserMode || !due)
+    return due;
+  ULONG res = ((PEPROCESS)thread->Process)->TimerResolution;
+  if (!res)
+    res = KI_CLOCK_TICK_HNS;
+  return (due + res - 1) / res * res;
 }
 
 NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASON reason, KPROCESSOR_MODE mode,
@@ -367,7 +373,7 @@ NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASO
 
         /* user apcs queued while the thread was running are delivered by the first alertable wait. */
         if (mode == UserMode && alertable && !IsListEmpty(&thread->ApcListHead[UserMode]))
-            thread->UserApcPending = TRUE;
+            thread->UserApcPending |= KI_USER_APC_NORMAL;
         if (mode == UserMode && alertable && (thread->UserApcPending || thread->Alerted[UserMode])) {
             thread->Alerted[UserMode] = FALSE;
             KiReleaseDispatcherLock(s);
@@ -408,6 +414,10 @@ NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASO
 
         thread->WaitMode = mode;
         thread->Alertable = alertable;
+        if (alertable)
+          thread->MiscFlags |= (1u << 4);
+        else
+          thread->MiscFlags &= ~(1u << 4);
         thread->WaitReason = (UCHAR)reason;
         thread->WaitStatus = 0;
         thread->WaitTime = (ULONG)(KiQueryInterruptTime() / KI_CLOCK_TICK_HNS);
@@ -447,7 +457,7 @@ NTSTATUS NTAPI KeDelayExecutionThread(KPROCESSOR_MODE mode, BOOLEAN alertable, P
         if (mode == UserMode && alertable && (!IsListEmpty(&thread->ApcListHead[UserMode]) || thread->Alerted[UserMode])) {
             BOOLEAN apc = !IsListEmpty(&thread->ApcListHead[UserMode]);
             if (apc)
-                thread->UserApcPending = TRUE;
+                thread->UserApcPending |= KI_USER_APC_NORMAL;
             thread->Alerted[UserMode] = FALSE;
             KiReleaseDispatcherLock(s);
             return apc ? STATUS_USER_APC : STATUS_ALERTED;

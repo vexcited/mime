@@ -26,15 +26,37 @@ MIME_FIELD_AT(KBUGCHECK_CALLBACK_RECORD, State, 0x38);
 /* the callbacks a bug check calls with the buffer of their dump. mime writes no dump, so they are kept for the driver. */
 static KSPIN_LOCK g_callback_lock;
 static LIST_ENTRY g_callbacks = {&g_callbacks, &g_callbacks};
+static PKSPIN_LOCK g_callback_lock_ptr = &g_callback_lock;
+static PLIST_ENTRY g_callbacks_head = &g_callbacks;
+
+void KeAdoptBugCheckCallbackList(PKSPIN_LOCK lock, PLIST_ENTRY head)
+{
+    if (!lock || !head || g_callbacks_head == head)
+        return;
+    KIRQL irql = KfRaiseIrql(HIGH_LEVEL);
+    KeAcquireSpinLockAtDpcLevel(&g_callback_lock);
+    KeAcquireSpinLockAtDpcLevel(lock);
+    while (!IsListEmpty(&g_callbacks)) {
+        PLIST_ENTRY e = RemoveHeadList(&g_callbacks);
+        InsertTailList(head, e);
+    }
+    g_callback_lock_ptr = lock;
+    g_callbacks_head = head;
+    KeReleaseSpinLockFromDpcLevel(lock);
+    KeReleaseSpinLockFromDpcLevel(&g_callback_lock);
+    KeLowerIrql(irql);
+}
 
 BOOLEAN NTAPI KeRegisterBugCheckCallback(PKBUGCHECK_CALLBACK_RECORD record, PKBUGCHECK_CALLBACK_ROUTINE routine,
                                          PVOID buffer, ULONG length, PUCHAR component)
 {
     KIRQL irql = KfRaiseIrql(HIGH_LEVEL);
-    KeAcquireSpinLockAtDpcLevel(&g_callback_lock);
+    PKSPIN_LOCK lock = g_callback_lock_ptr;
+    PLIST_ENTRY head = g_callbacks_head;
+    KeAcquireSpinLockAtDpcLevel(lock);
     BOOLEAN added = record->State == BUFFER_EMPTY;
     /* a record already on the list, as windows checks, is not added twice. */
-    for (PLIST_ENTRY e = g_callbacks.Flink; added && e != &g_callbacks; e = e->Flink)
+    for (PLIST_ENTRY e = head->Flink; added && e != head; e = e->Flink)
         added = e != &record->Entry;
     if (added) {
         record->CallbackRoutine = routine;
@@ -43,9 +65,9 @@ BOOLEAN NTAPI KeRegisterBugCheckCallback(PKBUGCHECK_CALLBACK_RECORD record, PKBU
         record->Component = component;
         record->Checksum = (ULONG_PTR)routine + (ULONG_PTR)buffer + length + (ULONG_PTR)component;
         record->State = BUFFER_INSERTED;
-        InsertHeadList(&g_callbacks, &record->Entry);
+        InsertHeadList(head, &record->Entry);
     }
-    KeReleaseSpinLockFromDpcLevel(&g_callback_lock);
+    KeReleaseSpinLockFromDpcLevel(lock);
     KeLowerIrql(irql);
     return added;
 }
@@ -53,13 +75,14 @@ BOOLEAN NTAPI KeRegisterBugCheckCallback(PKBUGCHECK_CALLBACK_RECORD record, PKBU
 BOOLEAN NTAPI KeDeregisterBugCheckCallback(PKBUGCHECK_CALLBACK_RECORD record)
 {
     KIRQL irql = KfRaiseIrql(HIGH_LEVEL);
-    KeAcquireSpinLockAtDpcLevel(&g_callback_lock);
+    PKSPIN_LOCK lock = g_callback_lock_ptr;
+    KeAcquireSpinLockAtDpcLevel(lock);
     BOOLEAN removed = record->State == BUFFER_INSERTED;
     if (removed) {
         record->State = BUFFER_EMPTY;
         RemoveEntryList(&record->Entry);
     }
-    KeReleaseSpinLockFromDpcLevel(&g_callback_lock);
+    KeReleaseSpinLockFromDpcLevel(lock);
     KeLowerIrql(irql);
     return removed;
 }

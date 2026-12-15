@@ -260,6 +260,7 @@ void KiTraceUserFrames(PKTRAP_FRAME frame)
 void KiExitToUserMode(PKTRAP_FRAME frame)
 {
     PKTHREAD thread = KiCurrentThread();
+    BOOLEAN user_apc_delivered = FALSE;
     for (;;) {
         KiDisableInterrupts();
         if (KiHasDeliverableKernelApc(thread)) {
@@ -271,7 +272,8 @@ void KiExitToUserMode(PKTRAP_FRAME frame)
             KiEnableInterrupts();
             PspExitThread(((PETHREAD)thread)->ExitStatus);
         }
-        if (thread->UserApcPending) {
+        if (thread->UserApcPending && !user_apc_delivered) {
+            user_apc_delivered = TRUE;
             KiEnableInterrupts();
             KiDeliverApcs(UserMode, frame);
             continue;
@@ -282,7 +284,7 @@ void KiExitToUserMode(PKTRAP_FRAME frame)
         }
 #ifdef __x86_64__
         /*
-         * the end of a system service, measured on windows 11 26300: the volatile registers are those of the frame
+         * the end of a system service: the volatile registers are those of the frame
          * it returns with, an apc's included, then comes the instrumentation callback when the process had one as
          * the service was entered, and the single step is raised on that frame, at the callback.
          */
