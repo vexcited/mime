@@ -47,7 +47,7 @@ typedef struct MIME_PARAMETERS32 {
     MIME_STRING32 RedirectionDllName, HeapPartitionName;
     ULONG DefaultThreadpoolCpuSetMasks, DefaultThreadpoolCpuSetMaskCount, DefaultThreadpoolThreadMaximum;
     ULONG HeapMemoryTypeMask;
-    /* the list of attributes the process was made with, which the loader of 26300 reads when it is not null. */
+    /* the list of attributes the process was made with, which the loader reads when it is not null. */
     ULONG AttributeList;
 } MIME_PARAMETERS32;
 MIME_FIELD_AT(MIME_PARAMETERS32, ImagePathName, 0x38);

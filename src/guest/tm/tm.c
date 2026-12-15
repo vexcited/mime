@@ -37,7 +37,7 @@ NTKERNELAPI NTSTATUS SeSdBuild(const UCHAR *owner, const UCHAR *group, USHORT co
 NTKERNELAPI NTSTATUS SeCheckAccess(PVOID sd, const ULONG *mapping, ACCESS_MASK desired, ACCESS_MASK previous,
                                    ULONG flags, ACCESS_MASK *granted);
 
-/* TmpInitializeKtmRmSecurityDescriptor of tm.sys 26300: all rights of a resource manager for KtmRm. */
+/* TmpInitializeKtmRmSecurityDescriptor of tm.sys: all rights of a resource manager for KtmRm. */
 static BOOLEAN initialize_ktmrm_descriptor(void)
 {
     SD_ACE ace = {0, RESOURCEMANAGER_ALL_ACCESS, g_ktmrm_sid};
@@ -164,7 +164,7 @@ static NTSTATUS open_log(PCUNICODE_STRING name)
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
-/* TmpCreateOrOpenLogTransactionManager of tm.sys 26300. */
+/* TmpCreateOrOpenLogTransactionManager of tm.sys. */
 static NTSTATUS create_or_open_log(PKTM tm)
 {
     tm->State = KKtmRecovering;
@@ -508,7 +508,7 @@ NTSTATUS NTAPI NtQueryInformationTransactionManager(HANDLE handle, ULONG klass, 
     return status;
 }
 
-/* TmpIsLogWritableTransactionManager of tm.sys 26300, which class 3 asks for: a record written to prove the log. */
+/* TmpIsLogWritableTransactionManager of tm.sys, which class 3 asks for: a record written to prove the log. */
 NTSTATUS NTAPI NtSetInformationTransactionManager(HANDLE handle, ULONG klass, PVOID information, ULONG length)
 {
     (void)information;
@@ -814,7 +814,7 @@ static void initialize_tm_type(void)
     TmTransactionManagerObjectType = ObCreateObjectType(L"TmTm", &init);
 }
 
-/* TmInitSystem of tm.sys 26300: the four types, handed to the kernel, and what all transaction managers share. */
+/* TmInitSystem of tm.sys: the four types, handed to the kernel, and what all transaction managers share. */
 NTSTATUS NTAPI TmInitSystem(POBJECT_TYPE *rm_type, POBJECT_TYPE *enlistment_type, POBJECT_TYPE *tm_type,
                             POBJECT_TYPE *tx_type)
 {

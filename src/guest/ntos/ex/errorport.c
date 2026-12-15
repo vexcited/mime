@@ -1,6 +1,6 @@
 /*
  * the error port of windows error reporting. the kernel makes \KernelObjects\SystemErrorPortReady, a notification event
- * as DbgkpInitializePhase1SiloState of 26300 does; WerSvc names its port through SystemErrorPortInformation once it
+ * as DbgkpInitializePhase1SiloState does; WerSvc names its port through SystemErrorPortInformation once it
  * listens and sets the event, and ntdll's SendMessageToWERService waits on it before it connects.
  */
 #include "../ntos.h"

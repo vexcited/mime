@@ -219,7 +219,7 @@ ULONG WINAPI BaseSetLastNTError(NTSTATUS status)
 /* the mode lives in the process, where a job can force bits on. */
 /*
  * the kernel keeps SEM_FAILCRITICALERRORS inverted: its bit 0 set means the box of a hard error is raised. measured
- * on windows 11 26300, where SetErrorMode(4) over a kernel mode of 0 returns 1 and leaves 5.
+ * on windows 11, where SetErrorMode(4) over a kernel mode of 0 returns 1 and leaves 5.
  */
 UINT WINAPI GetErrorMode(void)
 {

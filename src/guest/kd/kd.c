@@ -3,7 +3,7 @@
 #define KD_PACKET_TIMED_OUT 1
 
 /*
- * KdInitialize of kd 26300, the transport of a machine started without a debugger: the three phases of the start
+ * KdInitialize of kd, the transport of a machine started without a debugger: the three phases of the start
  * fail, which tells the kernel nothing is on the other end. the phases after them are not known to it.
  */
 NTSTATUS NTAPI KdInitialize(ULONG phase, PVOID loader_block, PVOID context)

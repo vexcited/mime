@@ -15,7 +15,7 @@ static KTMOBJECT_NAMESPACE_LINK *link_of(const KTMOBJECT_NAMESPACE *ns, PVOID ob
     return (KTMOBJECT_NAMESPACE_LINK *)((UCHAR *)object + ns->LinksOffset);
 }
 
-/* TmpNamespaceCompareGuids of tm.sys 26300 orders the identifiers as bytes. */
+/* TmpNamespaceCompareGuids of tm.sys orders the identifiers as bytes. */
 static int compare(const GUID *a, const GUID *b)
 {
     return memcmp(a, b, sizeof(GUID));
@@ -330,7 +330,7 @@ NTSTATUS TmpNamespaceForEach(KTMOBJECT_NAMESPACE *ns, TM_NAMESPACE_ROUTINE routi
     return status;
 }
 
-/* TmpNamespaceEnumerate of tm.sys 26300: the identifiers after a given one, as many as fit. */
+/* TmpNamespaceEnumerate of tm.sys: the identifiers after a given one, as many as fit. */
 NTSTATUS TmpNamespaceEnumerate(KTMOBJECT_NAMESPACE *ns, const GUID *after, GUID *ids, ULONG capacity, ULONG *count)
 {
     *count = 0;

@@ -870,7 +870,7 @@ static const struct {
 };
 
 /*
- * read from shlwapi.dll of build 26300: the built in extensions come before the registry, then the PerceivedType of the
+ * the built in extensions come before the registry, then the PerceivedType of the
  * extension's key, then that of its SystemFileAssociations key. a kind shlwapi has no name for is a custom one. shortcuts
  * and saved searches are held to no kind at all, which is E_FAIL.
  */

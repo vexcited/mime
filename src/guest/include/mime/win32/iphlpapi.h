@@ -373,7 +373,7 @@ typedef struct _IP_ADAPTER_INFO {
     BOOL HaveWins;
     IP_ADDR_STRING PrimaryWinsServer;
     IP_ADDR_STRING SecondaryWinsServer;
-    /* a time_t. the 32-bit iphlpapi.dll of windows writes it with 32 bits, records of 640 bytes, measured on 26100. */
+    /* a time_t. the 32-bit iphlpapi.dll of windows writes it with 32 bits, records of 640 bytes, measured. */
 #ifdef _WIN64
     LONGLONG LeaseObtained;
     LONGLONG LeaseExpires;

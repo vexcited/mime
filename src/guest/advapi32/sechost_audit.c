@@ -5,10 +5,8 @@
  * accounts, the security descriptor that guards the audit functions and the global sacls of files and keys.
  *
  * a caller needs the security privilege, or the access the descriptor of the audit functions gives: by default
- * administrators and the system may query the policies, nobody may change them without the privilege. the tables, the
- * checks and the default descriptor were read from lsaadt.dll, build 26300.
+ * administrators and the system may query the policies, nobody may change them without the privilege.
  */
-#define MIME_BUILD_ADVAPI32 1
 #include "advapi32_private.h"
 #include <mime/ntapi.h>
 
@@ -43,8 +41,6 @@ ADVAPI BOOL WINAPI ConvertStringSecurityDescriptorToSecurityDescriptorW(LPCWSTR 
 #define STATUS_INVALID_SID_ ((int)0xC0000078)
 #define STATUS_NONE_MAPPED_ ((int)0xC0000073)
 #define STATUS_PATH_SYNTAX_BAD_ ((int)0xC000003B)
-#define STATUS_NOT_FOUND_AUDIT ((int)0xC0000225)
-#define STATUS_ACCESS_DENIED_ ((int)0xC0000022)
 
 typedef struct AUDIT_POLICY_INFORMATION_ {
     GUID AuditSubCategoryGuid;

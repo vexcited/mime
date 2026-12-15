@@ -1,4 +1,3 @@
-; the exports of httpapi.dll of windows with their ordinals.
 LIBRARY httpapi.dll
 EXPORTS
     HttpAddFragmentToCache @1

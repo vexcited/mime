@@ -1,4 +1,3 @@
-; the exports of hlink.dll of windows with their ordinals, less the ones that are not here yet.
 LIBRARY hlink.dll
 EXPORTS
     HlinkCreateFromMoniker @3

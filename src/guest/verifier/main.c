@@ -1,7 +1,7 @@
 /*
  * verifier.dll: the standard provider of the application verifier. the loader brings it into a process whose global
  * flag asks for verification (FLG_APPLICATION_VERIFIER); programs also load it by hand to look at it. no process
- * here is verified, so every export gives the answer of windows 11 26300 in a process that is not.
+ * here is verified, so every export gives the answer of windows 11 in a process that is not.
  */
 #include <mime/nt.h>
 #include <mime/ntrtl.h>

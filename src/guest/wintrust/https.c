@@ -1,7 +1,7 @@
 #include "trust_private.h"
 
 /*
- * the action wininet verifies the certificate of a server with, as the steps of wintrust 26300 run it: the
+ * the action wininet verifies the certificate of a server with, as the steps of wintrust run it: the
  * certificate comes in a WINTRUST_CERT_INFO with the stores the server sent, the policy data is the
  * HTTPSPolicyCallbackData the chain policy of crypt32 takes as it is.
  */

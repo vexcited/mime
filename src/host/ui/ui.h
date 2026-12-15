@@ -22,7 +22,7 @@ uint32_t mime_ui_wheel_lines(void);
 void mime_ui_alert(const char *text);
 /* a process of mime that shows a host dialog, -1 when the arguments are not for one. Linux has none. */
 int mime_ui_dialog_helper(int argc, char **argv);
-/* the idle process Discord detects a guest program by: blocks until the machine lets it go, -1 when not one. */
+/* Returns -1 outside the presence helper. Otherwise waits for shutdown. */
 int mime_ui_presence_helper(int argc, char **argv);
 /*
  * asks the compositor to move with edge 0 or resize with a WMSZ_* edge while the pointer button remains held.

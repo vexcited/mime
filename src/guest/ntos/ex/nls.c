@@ -1,5 +1,5 @@
 /*
- * the national language services of the kernel, measured on windows 11 26300. the system dll has no tables of its own:
+ * the national language services of the kernel. the system dll has no tables of its own:
  * it asks for the code pages, the case tables and the normalization forms with NtGetNlsSectionPtr and for the locales
  * with NtInitializeNlsFiles, and each answer is a new read-only view of a file of System32. the languages of the
  * interface come as one block of NtGetMUIRegistryInfo, made of the registry and the licence.
@@ -122,7 +122,7 @@ NTSTATUS NTAPI NtManageHotPatch(ULONG klass, PVOID data, ULONG length, PULONG re
  * the block is a header of 0xa8 bytes whose pointers are offsets, then the installed languages, the pool of their
  * names, the list of language configurations and the languages of the licence, each on 8 bytes. the system dll turns
  * the offsets back into pointers and makes the same block from the registry itself when the kernel gives none. measured
- * on windows 11 26300: the list has room for a number of languages that is a multiple of 4, the pool for 4 names or as
+ * on windows 11: the list has room for a number of languages that is a multiple of 4, the pool for 4 names or as
  * many as it holds, and for 40 characters or one less than it uses, since a name sits one character after the one
  * before.
  */

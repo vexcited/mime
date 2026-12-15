@@ -55,7 +55,7 @@ static ULONG g_next_key = 1;
 static UINT_PTR g_next_cookie = 1;
 
 /*
- * the activatable class id of the ComWinRTActivationPropertiesData of combase 26300, as its type pickling writes it:
+ * the activatable class id of the ComWinRTActivationPropertiesData of combase, as its type pickling writes it:
  * the 64 bytes of the flat part, whose first field is the user marshal marker of the HSTRING, then that HSTRING first
  * of the deferred data, the HSTRING_UserMarshal form of a magic, the size in bytes and the characters.
  */

@@ -1,12 +1,3 @@
-/*
- * the software device: what D3D11CreateDevice gives for warp when the machine has no gpu, as on a mac, where the
- * other driver types fail. windows always has warp, and programs such as Chromium's software compositor count on
- * it to put cpu drawn frames on screen through a composition swap chain.
- *
- * it keeps 32-bit textures in memory and does what such programs ask of them: Map, copies and updates, and
- * composition swap chains whose frames dcomp.dll composes with the cpu. it cannot draw or run shaders; those calls
- * fail with E_NOTIMPL, or do nothing when they return nothing.
- */
 #include "d3d11_private.h"
 
 #define MAX_LISTENERS 4

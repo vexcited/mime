@@ -1,7 +1,7 @@
 #include "ole32_private.h"
 
 /*
- * the names of the ole 1 programs windows knows, read from rgentMap of combase 26300. the class of the entry n is
+ * the names of the ole 1 programs windows knows. the class of the entry n is
  * {000300nn-0000-0000-C000-000000000046}, and 0x24 has none.
  */
 static const WCHAR *const g_ole1_names[] = {
@@ -136,7 +136,7 @@ static HRESULT class_of_program(LPCWSTR name, CLSID *clsid, BOOL force, ULONG de
     return assign_class(name, clsid, force);
 }
 
-/* clbcatq of windows asks for it. after CLSIDFromOle1Class and wCLSIDFromOle1Class of combase 26300. */
+/* clbcatq of windows asks for it. after CLSIDFromOle1Class and wCLSIDFromOle1Class of combase. */
 WINOLEAPI HRESULT WINAPI CLSIDFromOle1Class(LPCWSTR name, LPCLSID clsid, BOOL force)
 {
     if (!name || !clsid)
@@ -154,7 +154,7 @@ static HRESULT last_error(void)
     return (LONG)error > 0 ? HRESULT_FROM_WIN32(error) : (HRESULT)error;
 }
 
-/* 0 unknown, 1 for a 32-bit module and 2 for a 64-bit one, after CoGetModuleType of combase 26300. */
+/* 0 unknown, 1 for a 32-bit module and 2 for a 64-bit one, after CoGetModuleType of combase. */
 WINOLEAPI HRESULT WINAPI CoGetModuleType(LPCWSTR module, ULONG *type)
 {
     if (!type)

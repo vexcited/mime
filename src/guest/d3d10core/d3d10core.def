@@ -1,4 +1,3 @@
-; the ordinals of windows' d3d10core.dll.
 LIBRARY d3d10core.dll
 EXPORTS
     D3DKMTCloseAdapter @1

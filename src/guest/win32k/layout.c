@@ -2,7 +2,7 @@
  * the keyboard layouts a session has loaded: the one of the host, which is always there, and the ones programs load
  * from layout files. each thread has one of them active, and the layout of the foreground thread is the one whose
  * tables answer for the keyboard. LoadKeyboardLayout of user32 opens the file and names the place of its tables, and
- * the tables are read here out of the file, as win32kbase 26300 does.
+ * the tables are read here out of the file, as win32kbase does.
  */
 #define KBD_FILE_VIEW
 #include "win32k.h"
@@ -737,7 +737,7 @@ const LAYOUT_TABLES *LayoutForegroundTables(BOOLEAN primary)
 }
 
 /*
- * a key came from the keyboard, for the layout of a thread. as SearchAndSetKbdTbl of win32kbase 26300: a layout
+ * a key came from the keyboard, for the layout of a thread. as SearchAndSetKbdTbl of win32kbase: a layout
  * with files for several keyboards goes to the one of the type and subtype of the keyboard that types, and back to
  * its own when none is. a type the registry forces stops this.
  */
@@ -1283,7 +1283,7 @@ static IME_HOT_KEY *hot_key_by_key(UINT modifiers, UINT sides, UINT vk, USHORT l
 }
 
 /*
- * ImmSetHotKey and the hot keys user32 sets when a layout loads, as SetImeHotKey of win32kfull 26300 keeps them: a
+ * ImmSetHotKey and the hot keys user32 sets when a layout loads, as SetImeHotKey of win32kfull keeps them: a
  * list in the order they were added, one hot key per identifier, and a key no two of one language share.
  */
 BOOL NTAPI NtUserSetImeHotKey(ULONG id, UINT modifiers, UINT vk, HKL layout, ULONG action)

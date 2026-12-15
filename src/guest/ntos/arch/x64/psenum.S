@@ -1,6 +1,6 @@
 /*
  * EtwpProcessEnumCallback, PsEnumProcessThreads and ExSwapinWorkerThreads in PAGE: drivers find PsEnumProcessThreads
- * and PsGetNextProcessThread by their call sites here, so these keep the instruction encodings of windows 26300.
+ * and PsGetNextProcessThread by their call sites here, so these keep the instruction encodings of windows.
  */
     .section PAGE,"xr"
     .p2align 4

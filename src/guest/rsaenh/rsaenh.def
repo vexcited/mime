@@ -1,4 +1,3 @@
-; the exports of rsaenh.dll of windows.
 LIBRARY rsaenh.dll
 EXPORTS
     CPAcquireContext

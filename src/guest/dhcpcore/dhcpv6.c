@@ -9,7 +9,7 @@
 #define DUID_MAX 130
 /* the seconds the link layer and time identifier of dhcpcore6.dll counts from, which is not midnight of 2000. */
 #define DUID_EPOCH 946751400ll
-/* what an adapter that found no dhcpv6 server holds, measured on windows 11 26100. */
+/* what an adapter that found no dhcpv6 server holds. */
 #define STATE_NO_SERVER 2
 #define OPTIONS_VERSION 1
 #define OPTIONS_LIMIT 128

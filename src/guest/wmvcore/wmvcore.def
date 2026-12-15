@@ -1,4 +1,3 @@
-; the exports of WMVCORE.DLL of windows with their ordinals, less the ones that are not here yet.
 LIBRARY WMVCORE.DLL
 EXPORTS
     WMCreateProfileManager @8

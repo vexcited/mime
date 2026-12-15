@@ -116,7 +116,7 @@ static void NTAPI write_samples_worker(PVOID parameter)
 }
 
 /*
- * SymCryptEntropyAccumulatorDpcRoutine of symcryptk 26300: the batch that just filled is checked, a word left at
+ * SymCryptEntropyAccumulatorDpcRoutine of symcryptk: the batch that just filled is checked, a word left at
  * zero or all ones makes it worth nothing, handed to whoever takes the entropy, and wiped. the first argument is
  * the count of samples when the batch filled.
  */

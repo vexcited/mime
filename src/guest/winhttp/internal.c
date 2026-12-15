@@ -67,7 +67,7 @@ typedef struct {
     DWORD Count;
 } WH_POLICY_LIST;
 
-/* WxIsSidBufferParamsValid of winhttp 26300. Its failure is ERROR_INVALID_SID. */
+/* WxIsSidBufferParamsValid of winhttp. Its failure is ERROR_INVALID_SID. */
 static BOOL SidBufferValid(DWORD length, PSID sid)
 {
     return length >= 8 && sid && RtlLengthSid(sid) == length && RtlValidSid(sid);
@@ -88,7 +88,7 @@ static DWORD Session(HINTERNET handle)
 
 /*
  * the service has the DNS client delete the rules, DnsConnectionManager::ConnectionDeletePolicyEntriesRegistry of
- * dnsapi 26300: the key of the rules is made and opened for writing, then each rule with the tag goes, a rule
+ * dnsapi: the key of the rules is made and opened for writing, then each rule with the tag goes, a rule
  * without a tag counting as one with it, and the default tag 0 takes them all. the last failure is the answer.
  */
 DWORD WINAPI WinHttpConnectionDeletePolicyEntries(HINTERNET handle, DWORD tag)
@@ -172,7 +172,7 @@ typedef struct {
 /*
  * the table is a reference pointer of the interface, so the call without one ends in the stub with
  * RPC_X_NULL_REF_POINTER. the service has the DNS client replace its table,
- * DnsConnectionManager::WriteConnectionIfIndexTable of dnsapi 26300: a volatile key for each connection and interface.
+ * DnsConnectionManager::WriteConnectionIfIndexTable of dnsapi: a volatile key for each connection and interface.
  */
 DWORD WINAPI WinHttpConnectionUpdateIfIndexTable(HINTERNET handle, WH_INTERFACE_LIST *table)
 {

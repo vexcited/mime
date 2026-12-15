@@ -1,4 +1,3 @@
-; the ordinals of windows' msacm32.dll.
 LIBRARY msacm32.dll
 EXPORTS
     acmDriverAddA @1

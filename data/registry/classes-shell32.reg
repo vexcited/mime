@@ -1,6 +1,3 @@
-; the classes of the microsoft file shell32.dll, with every key below them, as the SOFTWARE hive of the pinned image
-; has them. the 32-bit side is made by regc.
-
 [HKCR\CLSID\{0010890e-8789-413c-adbc-48f5b511b3af}]
 @="User Notification"
 "AppID"="{0010890e-8789-413c-adbc-48f5b511b3af}"

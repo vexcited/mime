@@ -802,7 +802,7 @@ typedef struct RunBox {
 } RunBox;
 
 /*
- * the transitions of a line as the font driver of Windows keeps them, LookForDropouts and its helpers in DWrite 26300:
+ * the transitions of a line as the font driver of Windows keeps them, LookForDropouts and its helpers in DWrite:
  * where each crossing falls between samples, the index of the sample after it, in a list of the on crossings and one
  * of the off ones, and where the crossings are for the smart rule.
  */
@@ -874,7 +874,7 @@ static Transitions *transitions_build(const MimeAllocator *alloc, const Seg *seg
 }
 
 /*
- * the dropout control of the font driver of Windows, DoHorizDropout and DoVertDropout of DWrite 26300. a dropout is an
+ * the dropout control of the font driver of Windows, DoHorizDropout and DoVertDropout of DWrite. a dropout is an
  * on and an off transition at the same place: the contour passes between two samples without a centre. the rows are
  * looked at from the top, then the columns from the left, each from its first transition. without stubs, the cell
  * on either side of the dropout must hold two crossings of the lines around it, or the contour ends there. a sample

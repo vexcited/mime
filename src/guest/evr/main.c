@@ -1,6 +1,6 @@
 /*
  * evr.dll, the enhanced video renderer. The format helpers are mfplat's, as in Windows, where evr.dll only hands the
- * call on. The answers were read from evr.dll of Windows 11 with test programs.
+ * call on.
  */
 #include "evr_private.h"
 

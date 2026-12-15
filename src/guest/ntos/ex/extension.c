@@ -17,7 +17,7 @@ void FASTCALL ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF ref);
  * the extension hosts of the executive: a part of the kernel offers a host under an id with the interfaces it gives,
  * and one driver registers the extension, its table of functions, which the kernel then calls through. the ids,
  * checks and order of the notifications are those of ExRegisterHost, ExRegisterExtension and ExUnregisterExtension
- * of ntoskrnl 26300. a host this kernel does not offer is not found, as on windows without the part behind it.
+ * of ntoskrnl. a host this kernel does not offer is not found, as on windows without the part behind it.
  */
 typedef struct EX_HOST_INTERFACE {
     USHORT Version;

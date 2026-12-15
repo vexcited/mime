@@ -1363,7 +1363,7 @@ static LONG regular_distance(FONT_FACE *f)
 }
 
 /*
- * the ENUMFONTDATAW records gdi32full walks in EnumFontsInternalW, as cjCopyFontDataW of win32kfull 26300 writes
+ * the ENUMFONTDATAW records gdi32full walks in EnumFontsInternalW, as cjCopyFontDataW of win32kfull writes
  * them: the size of the record, where its NTMW_INTERNAL is, the font type, the ENUMLOGFONTEXDVW with a design vector
  * of no axes, then the TMDIFF of the ansi characters, the ENUMTEXTMETRICW and an axes list of none. the callback
  * gets the logical font at 12 and the metrics 8 bytes into the NTMW_INTERNAL.
@@ -1540,7 +1540,7 @@ ULONG NTAPI NtGdiEnumFonts(HDC hdc, ULONG type, ULONG flags, ULONG face_chars, L
 #define FR_NOT_ENUM_FLAG 0x20
 
 /*
- * the cookie of the public table of fonts, as win32kfull 26300 keeps it: it starts at 0 and goes up each time a file is
+ * the cookie of the public table of fonts, as win32kfull keeps it: it starts at 0 and goes up each time a file is
  * added to the table or taken out of it after the fonts of the start, and gdi32full compares it around AddFontResource
  * and RemoveFontResource to tell DirectWrite. private and memory fonts are in another table and do not move it.
  */

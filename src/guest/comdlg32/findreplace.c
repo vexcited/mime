@@ -1,8 +1,7 @@
 /*
  * FindText and ReplaceText, the modeless find and replace dialogs. The dialog keeps the text and the options in the
  * program's FINDREPLACE structure and tells the owner window about every button with the registered message
- * "commdlg_FindReplace", whose lParam is the structure, the flags saying which button it was. Read from the
- * comdlg32 of Windows 11 (build 26300): CreateFindReplaceDlg, FindReplaceDlgProc and what they call.
+ * "commdlg_FindReplace", whose lParam is the structure, the flags saying which button it was.
  */
 #include "dlgbase.h"
 #include "dlgids.h"

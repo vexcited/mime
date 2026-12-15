@@ -135,7 +135,7 @@ static DWORD write_info(HKEY key, const BYTE *hashes, DWORD count)
 
 /*
  * the key ProtectedRoots crypt32 asks for at its first look at the root store of a user. its descriptor and its value
- * are those of windows 11 26300: crypt32 checks that only the service may change the key, that the label is high, and
+ * are those of windows 11: crypt32 checks that only the service may change the key, that the label is high, and
  * that the value is a header of 24 bytes followed by the sha1 hash of each protected root. the key is made by the
  * caller, whose hive it is, owned by it and read only to it. the label is set by the service itself, as a caller of
  * medium integrity may not label anything high.
@@ -198,7 +198,7 @@ typedef DWORD(WINAPI *SRV_PROTECT)(handle_t h, DWORD id, DWORD flags, LPCWSTR in
                                    void(WINAPI *free)(void *));
 
 /*
- * like cryptsvc.dll of windows 26300, the functions below 1000 go to crypt32's own server side: the roots of the
+ * like cryptsvc.dll of windows, the functions below 1000 go to crypt32's own server side: the roots of the
  * machine, the protected roots and the auto update of AuthRoot. a root found in the AuthRoot list is added to the
  * machine by function 7, and a service without it makes crypt32 write it to the user's roots, which the next look
  * at that store deletes again, endlessly. the functions above 1000 have no answer: the notification of a change of

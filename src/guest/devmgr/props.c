@@ -32,7 +32,6 @@
 #define IDC_EVENTS_LIST 263
 #define IDC_EVENTS_VIEW 265
 #define PAGE_STYLE 0x48c00040
-#define DN_DISABLEABLE_ 0x00002000
 #define DN_HAS_PROBLEM_ 0x00000400
 #define CR_SUCCESS_ 0
 #define MAX_KEYS 512
@@ -47,7 +46,6 @@ typedef struct DEVICE {
     ULONG KeyCount, ClassKeyCount;
 } DEVICE;
 
-/* the four pages of a device of windows 11 26300, dialogs 103, 106, 372 and 260 of devmgr.dll.mui. */
 static const DM_ITEM g_general[] = {
     {IDC_GENERAL_ICON, DM_STATIC, 0x50000003, 7, 7, 20, 20, L""},
     {IDC_GENERAL_NAME, DM_STATIC, 0x50020080, 37, 9, 208, 17, L""},
@@ -488,11 +486,6 @@ static void sort_keys(DEVPROPKEY *keys, ULONG count)
     }
 }
 
-/*
- * the keys of the details page: those of the head list of devmgr.dll the device has, in its order, then the other
- * keys of the device by name, then the keys of its class by name. names come from the table of devmgr.dll; a key
- * without one shows as its guid and number.
- */
 static void read_keys(DEVICE *d)
 {
     ULONG count = 0, class_count = 0;

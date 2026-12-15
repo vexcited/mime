@@ -3,7 +3,7 @@
  * GetAdaptersAddresses, and the machine and interface settings of GetDnsSettings and GetInterfaceDnsSettings. the
  * resolver's configuration is the host's, which the socket driver tells; the adapters that carry it are those with a
  * default route, or with an address wider than the link when no adapter has one. shapes and codes are those of
- * dnsapi of windows 11 26100, measured through iphlpapi's own calls.
+ * dnsapi of windows 11, measured through iphlpapi's own calls.
  */
 #include "dns_private.h"
 #include <mime/afd.h>

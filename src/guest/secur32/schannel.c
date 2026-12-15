@@ -329,7 +329,7 @@ SECURITY_STATUS SchEncrypt(TLS *t, PSecBufferDesc message)
             header = b;
             break;
         case SECBUFFER_TOKEN:
-            /* as schannel 26300 picks them: a token is the header, and the next one the trailer, as wininet passes them. */
+            /* as schannel picks them: a token is the header, and the next one the trailer, as wininet passes them. */
             if (!header)
                 header = b;
             else if (!trailer)

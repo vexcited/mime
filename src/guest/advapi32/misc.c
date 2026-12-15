@@ -370,7 +370,7 @@ ADVAPI LSTATUS WINAPI RegDisablePredefinedCache(void)
 
 /*
  * a predefined key stands for another key from now on, or for itself again with none: an installer registers its
- * classes under a key of its own this way. as advapi32 of windows 11 26300 does it: the first handle must be a
+ * classes under a key of its own this way. as advapi32 of windows 11 does it: the first handle must be a
  * predefined one and the second must not, and kernelbase, which keeps the table of the predefined keys, remaps it.
  */
 static BOOL predefined_key(HKEY key)
@@ -579,7 +579,6 @@ ADVAPI LSTATUS WINAPI RegQueryValueA(HKEY key, LPCSTR subkey, LPSTR data, PLONG 
 #define IS_TEXT_UNICODE_UNICODE_MASK 0x000F
 #define IS_TEXT_UNICODE_REVERSE_MASK 0x00F0
 #define IS_TEXT_UNICODE_NOT_UNICODE_MASK 0x0F00
-#define IS_TEXT_UNICODE_NOT_ASCII_MASK 0xF000
 
 static BOOL is_control(WCHAR c)
 {

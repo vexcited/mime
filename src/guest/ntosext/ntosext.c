@@ -147,7 +147,7 @@ static NTSTATUS unload_image(PVOID image)
     return unload ? unload(image) : STATUS_PROCEDURE_NOT_FOUND_;
 }
 
-/* ExpLoadMicrocodeImage of ntosext 26300. an image that is not on the disk is no error. */
+/* ExpLoadMicrocodeImage of ntosext. an image that is not on the disk is no error. */
 static NTSTATUS load_microcode_image(void)
 {
     if (g_image)

@@ -540,7 +540,7 @@ static HRESULT add_header_fields(IMFMediaType *type, const RECT *source, const B
                 hr = type->lpVtbl->SetBlob(type, &MF_MT_MINIMUM_DISPLAY_APERTURE, (const UINT8 *)&area, sizeof(area));
                 if (FAILED(hr))
                     return hr;
-                /* read from mfplat: a 540 wide source in a 768 wide frame is called 720 wide. */
+                /* a 540 wide source in a 768 wide frame is called 720 wide. */
                 if (header_width == 768 && source_width == 540)
                     width = 720;
             } else {

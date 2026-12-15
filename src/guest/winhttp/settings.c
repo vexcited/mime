@@ -759,7 +759,7 @@ static DWORD IntegrityLevel(void)
 
 /*
  * the settings go to the service as they are and nothing comes back: the structure of the caller keeps its version,
- * and winhttp 26300 does not look at what the service answered, so a write the service refused answers success too.
+ * and winhttp does not look at what the service answered, so a write the service refused answers success too.
  * measured on Windows 11: a stale write that is not forced and the write of a token that may not change the machine's
  * settings both answer 0 and change nothing. the service refuses a caller below the medium integrity level.
  */

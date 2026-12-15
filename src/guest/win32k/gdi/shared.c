@@ -1,5 +1,5 @@
 /*
- * the memory gdi32 shares with win32k, as windows 11 26300 lays it out, measured there. the peb of a process names a
+ * the memory gdi32 shares with win32k, as windows 11 lays it out, measured there. the peb of a process names a
  * read-only view of 0x181000 bytes in GdiSharedHandleTable:
  *
  *   65536 entries of 0x18 bytes, one for each index of a handle. the first 8 bytes stand for the object in the

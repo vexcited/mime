@@ -1,14 +1,12 @@
 /*
  * the sample allocator of MFCreateVideoSampleAllocator, evr's CMFVideoSampleAllocator: samples in system memory, or on
- * surfaces made through the video processor service of a direct3d 9 device manager. Read from evr.dll of windows 11
- * and measured on windows.
+ * surfaces made through the video processor service of a direct3d 9 device manager.
  */
 #include "evr_private.h"
 
 #define MF_E_NOT_INITIALIZED_ ((HRESULT)0xC00D36B6L)
 #define MF_E_INVALIDMEDIATYPE_ ((HRESULT)0xC00D36B4L)
 #define MF_E_SAMPLEALLOCATOR_EMPTY_ ((HRESULT)0xC00D4A3EL)
-#define D3DERR_DEVICELOST_ ((HRESULT)0x88760868L)
 #define FCC(a, b, c, d) ((DWORD)(BYTE)(a) | (DWORD)(BYTE)(b) << 8 | (DWORD)(BYTE)(c) << 16 | (DWORD)(BYTE)(d) << 24)
 
 MIME_DEFINE_GUID(IID_IMFAsyncCallback_, 0xA27003CF, 0x2354, 0x4F2A, 0x8D, 0x6A, 0xAB, 0x7C, 0xFF, 0x15, 0x43, 0x7E);

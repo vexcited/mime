@@ -290,7 +290,7 @@ SECURITYAPI SECURITY_STATUS SEC_ENTRY QueryContextAttributesA(PCtxtHandle contex
 }
 
 /*
- * as sspicli 26300: QueryContextAttributes is this call with a size of zero. the size only serves a protected
+ * as sspicli: QueryContextAttributes is this call with a size of zero. the size only serves a protected
  * process, which tells lsa where its buffer is.
  */
 SECURITYAPI SECURITY_STATUS SEC_ENTRY QueryContextAttributesExW(PCtxtHandle context, ULONG attribute, void *buffer,

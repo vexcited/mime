@@ -1,4 +1,3 @@
-; the exports of RstrtMgr.dll of windows with their ordinals, less the ones that are not here yet.
 LIBRARY RstrtMgr.dll
 EXPORTS
     RmStartSession @12

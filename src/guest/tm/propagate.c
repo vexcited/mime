@@ -32,7 +32,7 @@ void TmpDeleteProtocolsResourceManager(PKRESOURCEMANAGER rm)
 }
 
 /*
- * TmRegisterProtocolAddressInformation of tm.sys 26300: a resource manager that is online registers a protocol once
+ * TmRegisterProtocolAddressInformation of tm.sys: a resource manager that is online registers a protocol once
  * for the whole system, with the address information other managers are told. the protocol keeps the manager.
  */
 static NTSTATUS register_protocol(PKRESOURCEMANAGER rm, const GUID *id, ULONG length, PVOID information)
@@ -68,7 +68,7 @@ static NTSTATUS register_protocol(PKRESOURCEMANAGER rm, const GUID *id, ULONG le
     return status;
 }
 
-/* the options name forms of registration tm.sys 26300 refuses too: STATUS_NOT_SUPPORTED. */
+/* the options name forms of registration tm.sys refuses too: STATUS_NOT_SUPPORTED. */
 NTSTATUS NTAPI NtRegisterProtocolAddressInformation(HANDLE handle, GUID *id, ULONG length, PVOID information,
                                                     ULONG options)
 {
@@ -107,7 +107,7 @@ NTSTATUS NTAPI NtRegisterProtocolAddressInformation(HANDLE handle, GUID *id, ULO
 /*
  * a propagation request is made when a transaction is pushed to another transaction manager, which nothing here
  * does yet. so no resource manager has one pending, and a cookie names none: TmpFindPropagationRequest of tm.sys
- * 26300 answers STATUS_OBJECT_NAME_NOT_FOUND for that.
+ * answers STATUS_OBJECT_NAME_NOT_FOUND for that.
  */
 NTSTATUS NTAPI TmPropagationComplete(PKRESOURCEMANAGER rm, ULONG cookie, ULONG length, PVOID buffer)
 {

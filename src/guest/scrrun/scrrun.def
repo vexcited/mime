@@ -1,4 +1,3 @@
-; the exports of scrrun.dll of windows with their ordinals.
 LIBRARY scrrun.dll
 EXPORTS
     DLLGetDocumentation @1

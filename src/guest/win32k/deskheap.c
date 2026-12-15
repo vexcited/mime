@@ -1,5 +1,5 @@
 /*
- * the heap of the desktop, which user32 reads instead of asking: measured on windows 11 26100. win32k maps it read-only
+ * the heap of the desktop, which user32 reads instead of asking: measured on windows 11. win32k maps it read-only
  * in every program of the desktop, 0x1400000 bytes of which the head has pages, and a thread of the window manager
  * holds in its teb the desktop information at 0x1040 of it, the base of the view, and its own id as its thread
  * information. what points inside the heap is an offset from its start. the desktop information starts with the id of
@@ -29,10 +29,9 @@
 #define DESK_RESERVED 0x1400000
 #define DESK_COMMITTED 0x200000
 #define DESK_INFO 0x1040
-#define DESK_INFO_SIZE 0xa0
 #define DESK_FIRST 0x1100
 /*
- * the CLIENTTHREADINFO a thread's client information points at, at 0x60 of it, where user32 26300 reads without a
+ * the CLIENTTHREADINFO a thread's client information points at, at 0x60 of it, where user32 reads without a
  * call: GetFocus is the window at 0x20, GetActiveWindow the one at 0x28, and the wake bits are at 4 and 8.
  * PeekMessage answers no message when no bit it wants is set, and GetRawInputBuffer answers no input unless
  * QS_RAWINPUT is set at +8. mime keeps no wake bits per thread there yet: all of them read as set, so user32 always
@@ -67,7 +66,7 @@
 #define WND_TEXT 0xc0
 #define WND_EXTRA_SIZE 0xc8
 #define WND_USER_DATA 0xd8
-#define WND_ACTCTX 0xe0 /* read from user32 of 26300: what DispatchMessage makes current around the procedure. */
+#define WND_ACTCTX 0xe0 /* what DispatchMessage makes current around the procedure. */
 #define WND_CLASS_BLOCK 0x80
 #define WND_UPDATE 0x88
 #define WND_SCROLL 0x90
@@ -81,7 +80,7 @@
 #define WND_PID 0x14c
 
 /*
- * a class is read by GetClassLongPtr, GetClassNameA and DefWindowProc of user32 26300.9457, which name these fields:
+ * a class is read by GetClassLongPtr, GetClassNameA and DefWindowProc of user32, which name these fields:
  * the atom of the name of its version and the one of its name, the number of its procedure, the CSF flags it was
  * registered with, of which 1 says the procedure runs in the kernel and 2 that it is ansi, the style, the size of its extra bytes, the procedure, the menu name, the ansi name, the small icon, the
  * module, the brush, the size of the extra bytes of its windows, and its own extra bytes at 0x58.
@@ -134,7 +133,7 @@
 
 /*
  * a menu, read by GetMenuItemCount, GetMenuItemID, GetMenuState, GetSubMenu, GetMenuInfo, GetMenuDefaultItem,
- * GetMenuItemInfoInternalW, EnableMenuItem and CheckMenuItem of user32 26300.9457, the last two only calling the
+ * GetMenuItemInfoInternalW, EnableMenuItem and CheckMenuItem of user32, the last two only calling the
  * kernel when the state they read differs: the handle, its own offset, the data, the brush, the offset of the items,
  * the flags, whose top six bits are the MNS style, the number of items, the help id and the largest height. an item
  * is 0x70 bytes: type, state, id, the offset of its submenu, the two check bitmaps, the offset of its text and its
@@ -162,7 +161,6 @@
 #define ITEM_TEXT_LENGTH 0x30
 #define ITEM_DATA 0x38
 #define ITEM_BITMAP 0x60
-
 
 #define ENTRY_SIZE 0x20
 #define ENTRY_OBJECT 0x00

@@ -5,7 +5,6 @@
 #define STATUS_LOG_BLOCKS_EXHAUSTED ((NTSTATUS)0xC01A0006L)
 #define STATUS_LOG_RESTART_INVALID ((NTSTATUS)0xC01A0008L)
 #define STATUS_LOG_BLOCK_INVALID ((NTSTATUS)0xC01A000AL)
-#define STATUS_LOG_READ_MODE_INVALID ((NTSTATUS)0xC01A000BL)
 #define STATUS_LOG_NO_RESTART ((NTSTATUS)0x401A000CL)
 #define STATUS_LOG_METADATA_CORRUPT ((NTSTATUS)0xC01A000DL)
 #define STATUS_LOG_RESERVATION_INVALID ((NTSTATUS)0xC01A0010L)
@@ -1486,7 +1485,7 @@ static void area_dereference(AREA *area)
 /*
  * what a record of a size takes of a log on Windows: its header and that of a block, the two bytes each sector gives
  * up for its signature, rounded to sectors. reservations are counted in these. CalculateReservationForRecord of
- * CLFS 26300.
+ * CLFS.
  */
 static NTSTATUS record_reservation(const AREA *area, ULONGLONG size, ULONGLONG *reservation)
 {
@@ -2224,7 +2223,7 @@ enum {
     POLICY_NEW_CONTAINER_EXTENSION,
 };
 
-/* CClfsManagedLog::ValidatePolicy of CLFS 26300. */
+/* CClfsManagedLog::ValidatePolicy of CLFS. */
 static NTSTATUS policy_validate(const CLFS_MGMT_POLICY *policy)
 {
     ULONG first = policy->Parameters.Numbers.First, second = policy->Parameters.Numbers.Second;
@@ -2319,7 +2318,7 @@ NTSTATUS NTAPI DllUnload(void)
     return STATUS_SUCCESS;
 }
 
-/* the device of the logs, and the name LOG: that leads to it, as DriverEntry of CLFS 26300 makes them. */
+/* the device of the logs, and the name LOG: that leads to it, as DriverEntry of CLFS makes them. */
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 {
     (void)registry;

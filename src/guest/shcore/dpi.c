@@ -4,8 +4,6 @@
  */
 #include "shcore_private.h"
 
-#define ERROR_BAD_ARGUMENTS 160L
-
 /* set once per process, whether by the manifest or by a call, win32k keeps it. */
 HRESULT WINAPI SetProcessDpiAwareness(PROCESS_DPI_AWARENESS value)
 {
@@ -57,7 +55,7 @@ static UINT monitor_dpi(HMONITOR monitor)
     return ok ? x : 0;
 }
 
-/* the error user32 and win32k leave, measured on windows 11 26100: 160 for a bad type, 6 for a bad monitor. */
+/* the error user32 and win32k leave: 160 for a bad type, 6 for a bad monitor. */
 HRESULT WINAPI GetDpiForMonitor(HMONITOR monitor, MONITOR_DPI_TYPE type, UINT *x, UINT *y)
 {
     DPI_FOR_MONITOR f = dpi_for_monitor();

@@ -1,6 +1,6 @@
 /*
  * writes the nls files of System32 that the kernel maps for NtGetNlsSectionPtr and NtInitializeNlsFiles, in the
- * layout of windows 11 26300, from the tables of gen: C_<page>.NLS of every single and double byte code page,
+ * layout of windows 11, from the tables of gen: C_<page>.NLS of every single and double byte code page,
  * l_intl.nls, the case tables, and locale.nls and the norm*.nls of the normalization forms, whole.
  */
 #include <stdint.h>
@@ -22,7 +22,7 @@ typedef const wchar_t *PCWSTR;
 #include "nls_files.h"
 
 static const char *g_directory;
-/* set by --plain: the files as the tables of nls_cpdata.h alone give them, which tools/nls/gencpfit.py compares. */
+/* --plain skips the code page corrections. */
 static int g_plain;
 
 static void write_file(const char *name, const void *data, size_t size)

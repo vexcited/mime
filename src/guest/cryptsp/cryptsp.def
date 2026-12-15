@@ -1,4 +1,3 @@
-; the exports of cryptsp.dll of windows with their ordinals, which this dll implements as windows does.
 LIBRARY cryptsp.dll
 EXPORTS
     CryptAcquireContextA @2

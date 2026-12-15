@@ -2,7 +2,7 @@
 
 /*
  * the strip of the system bitmaps, which user32 draws check boxes, radio buttons and scroll bar arrows from:
- * NtUserGetOemBitmapSize gives the size of one and NtUserBitBltSysBmp copies it. win32kfull 26300 has 93 of them,
+ * NtUserGetOemBitmapSize gives the size of one and NtUserBitBltSysBmp copies it. win32kfull has 93 of them,
  * drawn each with DrawFrameControl when the metrics change, see CreateGlobalDpiBitmapStrip. the arrows of the scroll
  * bars, 46 to 61, and the buttons, 71 to 86, are drawn here. the caption and menu ones keep their place in the strip
  * but have no size yet.
@@ -31,7 +31,6 @@
 #define DFCS_CHECKED 0x0400
 #define DFCS_HOT 0x1000
 
-/* the type and state of each bitmap, the table of win32kfull 26300 at 0x140370920. */
 static const USHORT g_table[OEM_BITMAPS][2] = {
     {1, 0x0000}, {1, 0x0200}, {1, 0x1000}, {1, 0x0100}, {1, 0x0001}, {1, 0x0201}, {1, 0x1001}, {1, 0x0101},
     {1, 0x0003}, {1, 0x0203}, {1, 0x1003}, {1, 0x0004}, {1, 0x0204}, {1, 0x1004}, {1, 0x0002}, {1, 0x0202},
@@ -134,7 +133,7 @@ static void frame(DC *dc, RECT r, COLORREF top_left, COLORREF bottom_right)
 }
 
 /*
- * an arrow of a scroll bar as RealDrawFrameControl of user32 26300 draws DFC_SCROLL: DrawPushButton, raised or a
+ * an arrow of a scroll bar as RealDrawFrameControl of user32 draws DFC_SCROLL: DrawPushButton, raised or a
  * flat frame when pushed, which leaves the rectangle two pixels smaller on each side, then DrawScrollArrow, the glyph
  * of marlett for the direction in a square of the smaller side of what is left (DrawIt). it moves a pixel down and right when pushed or inactive, takes the color of hot text when hot, and
  * an inactive one is the shadow color over a highlight one pixel down and right.

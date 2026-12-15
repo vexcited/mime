@@ -1,4 +1,3 @@
-; the ordinals of windows' d3d9.dll.
 LIBRARY d3d9.dll
 EXPORTS
     Direct3DCreate9On12 @20

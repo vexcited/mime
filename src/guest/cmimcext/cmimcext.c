@@ -15,7 +15,7 @@
 #define REG_DWORD_ 4
 #define REG_MULTI_SZ_ 7
 
-/* where the loader block of 26300 tells of an error it had with the hive of the initial configuration. */
+/* where the loader block tells of an error it had with the hive of the initial configuration. */
 #define LOADER_EXTENSION 240
 #define EXTENSION_IMC_ERROR 2680
 #define EXTENSION_IMC_CODEPOINT 2696
@@ -58,7 +58,7 @@ typedef struct VALUE_DWORD_INFO {
 
 /*
  * the hives the initial configuration may change. the first entry stands for the whole and carries the policy
- * for errors of the loader. the policies are the defaults of 26300, read again from the registry.
+ * for errors of the loader. the policies are the defaults, read again from the registry.
  */
 typedef struct IMC_HIVE {
     PCWSTR FullName;
@@ -304,7 +304,7 @@ static void close_frames(COPY_FRAME *frame)
 }
 
 /*
- * ImpApplyMachineConfiguration of cmimcext 26300: the tree under a key of the configuration hive is laid over
+ * ImpApplyMachineConfiguration of cmimcext: the tree under a key of the configuration hive is laid over
  * the target, values first, then each subkey in turn, depth first and without recursion. a hive that has no
  * such key changes nothing.
  */
@@ -633,7 +633,7 @@ static void unload_configuration_hive(void)
 }
 
 /*
- * CmSetInitMachineConfig of cmimcext 26300, called once the system hive is there. the loader may have loaded a
+ * CmSetInitMachineConfig of cmimcext, called once the system hive is there. the loader may have loaded a
  * hive at \REGISTRY\MACHINE\INITIALMACHINECONFIG. its Sequence value is compared with the one the system hive
  * keeps under CurrentControlSet\Control\InitialMachineConfig: a new sequence, or ForceImcUpdate in the hive, has
  * its SYSTEM key laid over the system hive, and the sequence is written back. errors are kept for the bugcheck

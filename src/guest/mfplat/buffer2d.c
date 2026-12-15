@@ -1,8 +1,3 @@
-/*
- * mfplat's 2D buffers: CMFDX9SurfaceBuffer over a direct3d 9 surface from MFCreateDXSurfaceBuffer, and
- * CMF2DMemMediaBuffer over memory from MFCreate2DMediaBuffer. Both share CMF2DMediaBuffer, whose lock rules, lengths
- * and copies were read from mfplat of windows 11 and measured on windows.
- */
 #include "mfplat_private.h"
 #include <mime/win32/evr.h>
 
@@ -235,7 +230,7 @@ static HRESULT query_interface(Buffer2D *b, REFIID riid, void **out)
 {
     if (!out)
         return E_POINTER;
-    /* read from mfplat: IUnknown is the IMF2DBuffer2 part, not the IMFMediaBuffer one. */
+    /* IUnknown is the IMF2DBuffer2 part, not the IMFMediaBuffer one. */
     if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IMF2DBuffer) || IsEqualGUID(riid, &IID_IMF2DBuffer2))
         *out = &b->buffer2d;
     else if (IsEqualGUID(riid, &IID_IMFMediaBuffer))
@@ -728,7 +723,7 @@ HRESULT WINAPI MFCreate2DMediaBuffer(DWORD width, DWORD height, DWORD format, BO
 {
     if (!out)
         return E_POINTER;
-    /* read from mfplat: NV24 wants a height that is a multiple of 32. */
+    /* NV24 wants a height that is a multiple of 32. */
     if (format == FCC('N', 'V', '2', '4') && height != ((height + 31) & ~31u)) {
         *out = nullptr;
         return E_INVALIDARG;

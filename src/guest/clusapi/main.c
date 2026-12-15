@@ -1,9 +1,3 @@
-/*
- * clusapi.dll, the client of the cluster service. this system has no cluster service and failover clustering is not
- * installed, so the node says so when asked for its state, and every call that wants a cluster fails the way a call does
- * when the service of a cluster cannot be reached. generated from the export table of windows by the list of names in
- * the definitions, one function for each name.
- */
 #include <mime/win32/winbase.h>
 
 #define CLUSAPI_EXPORT DECLSPEC_EXPORT

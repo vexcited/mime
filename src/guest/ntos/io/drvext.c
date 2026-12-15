@@ -309,7 +309,7 @@ NTSTATUS NTAPI IoLoadCrashDumpDriver(PVOID a, PVOID b, PVOID c)
     return STATUS_NOT_IMPLEMENTED;
 }
 
-/* ------------------------------------------------------------------ driver proxies, which windows 26300 lacks too */
+/* ------------------------------------------------------------------ driver proxies, which windows lacks too */
 
 NTSTATUS NTAPI IoCreateDriverProxyExtension(PVOID driver, PVOID parameters, PVOID *extension)
 {

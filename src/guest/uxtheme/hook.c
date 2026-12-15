@@ -3,7 +3,7 @@
 
 /*
  * the api hook of the themes, which user32 asks win32k to load into every program and initializes through
- * ThemeInitApiHook, as it does with the uxtheme of windows. the table is tagUSERAPIHOOK of user32 26300, 232 bytes
+ * ThemeInitApiHook, as it does with the uxtheme of windows. the table is tagUSERAPIHOOK of user32, 232 bytes
  * on x64 and 116 on x86; user32 fills it with its own functions first, and keeps the hook only if the size is set
  * and ForceResetUserApiHook is left in place.
  *

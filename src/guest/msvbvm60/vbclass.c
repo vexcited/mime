@@ -1,4 +1,3 @@
-/* made from the runtime of Windows: do not edit. */
 #include "vbclass.h"
 
 static const VBPROP props_0[] = {

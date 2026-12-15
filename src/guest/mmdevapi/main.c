@@ -499,9 +499,8 @@ typedef struct CHANGE {
 enum { CHANGE_ADDED, CHANGE_STATE, CHANGE_FORMAT, CHANGE_DEFAULT };
 
 /*
- * windows takes no reference on a client. FL Studio's driver registers an object whose count starts at zero, so a
- * reference given back would free it. a client is called without the list lock, which a callback takes when it
- * registers or unregisters, and unregistering waits for the call under way.
+ * Clients can register with a zero reference count. Releasing a borrowed
+ * reference would free them. Callbacks can unregister under the list lock.
  */
 static SRWLOCK g_telling;
 static DWORD g_teller;

@@ -1,4 +1,3 @@
-; the exports of CertEnroll.dll of windows that are served, with their ordinals.
 LIBRARY CertEnroll.dll
 EXPORTS
     DllCanUnloadNow @17 PRIVATE

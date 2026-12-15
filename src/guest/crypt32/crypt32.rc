@@ -1,5 +1,5 @@
 // the descriptions of private key operations, which rsaenh.dll and dssenh.dll load from crypt32.dll by number and
-// refuse to make or use a key without. the text is that of crypt32.dll.mui of windows 11.
+// refuse to make or use a key without.
 LANGUAGE 9, 1
 STRINGTABLE
 BEGIN

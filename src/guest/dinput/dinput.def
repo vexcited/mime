@@ -1,4 +1,3 @@
-; the ordinals of windows' dinput.dll.
 LIBRARY dinput.dll
 EXPORTS
     DirectInputCreateA @1

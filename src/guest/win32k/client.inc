@@ -1,5 +1,5 @@
 /* the procedure of win32kfull that sends each message below WM_USER to a window of user mode, by its number in
- * gapfnScSendMessage: the low seven bits of MessageTable, read from win32kfull 10.0.26100.9974. */
+ * gapfnScSendMessage: the low seven bits of MessageTable. */
 static const UCHAR g_message_fn[0x400] = {
     0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 4, 46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 5, 0, 0, 0, 0,
     0, 0, 0, 0, 6, 72, 0, 0, 0, 0, 0, 7, 8, 9, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 11, 12, 43, 0, 43, 0, 72, 0,

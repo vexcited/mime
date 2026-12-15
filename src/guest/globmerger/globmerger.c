@@ -10,7 +10,7 @@
 #define KEY_VALUE_PARTIAL 2
 #define REG_DWORD_ 4
 
-/* the fields of the loader block of 26300 this module reads. */
+/* the fields of the loader block this module reads. */
 #define LOADER_LOAD_OPTIONS 184
 #define LOADER_EXTENSION 240
 #define EXTENSION_CIM_VOLUME_ID 3816
@@ -254,7 +254,7 @@ static NTSTATUS open_mounted_volume(const GUID *id)
 }
 
 /*
- * MountMergedCim of globmerger 26300, the path without a filter: the request is the volume id, the mount flags, the
+ * MountMergedCim of globmerger, the path without a filter: the request is the volume id, the mount flags, the
  * count of images, then each image as its length in bytes and its full path, the parent volume followed by the name
  * the loader gave. it goes to the control device of cimfs.
  */

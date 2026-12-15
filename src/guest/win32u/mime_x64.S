@@ -26,7 +26,7 @@ __imp_\name:
     .quad \name
 .endm
 
-/* win32u 26300 still exports these, as a fast fail with no system call: mime's own multiplexed requests. */
+/* win32u still exports these, as a fast fail with no system call: mime's own multiplexed requests. */
 service NtUserCallHwndParam, MIME_SVC_NtUserCallHwndParam
 service NtUserCallOneParam, MIME_SVC_NtUserCallOneParam
 service NtUserCallTwoParam, MIME_SVC_NtUserCallTwoParam

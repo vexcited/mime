@@ -66,7 +66,7 @@ static void build_seeds(void)
     SeSdBuild(SeSidSystem, SeSidSystem, SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED, root, 5, &g_root);
 
     /*
-     * the three below are the lists of windows 11 26300, read with Get-Acl. the entry of \Users for the capability
+     * the three below are the lists of windows 11, read with Get-Acl. the entry of \Users for the capability
      * sid of its app container is left out.
      */
     SD_ACE users[] = {{ACE_INHERIT_ONLY, GENERIC_RX, SeSidEveryone},
@@ -134,7 +134,7 @@ static void build_seeds(void)
                         {ACE_OI_CI, FILE_ALL, SeSidAdministrators},
                         {ACE_OI_CI, FILE_ALL, user}};
     /*
-     * measured on windows 11 26100: the profile belongs to the system and its list is protected and not marked as
+     * the profile belongs to the system and its list is protected and not marked as
      * inherited automatically. what the profile was made with, the hive of the user and its logs, AppData, Local, Temp
      * and the desktop, belongs to the user and carries the same three entries as its own, not as inherited ones. the
      * entry of the profile for the capability sid of an app container is left out.
@@ -172,7 +172,7 @@ static void build_seeds(void)
               &g_network_service_profile);
 
     /*
-     * the list of nearly every file of System32, SysWOW64 and Boot on windows 11 26300 and in its image: protected, its
+     * the list of nearly every file of System32, SysWOW64 and Boot on windows 11 and in its image: protected, its
      * own entries in this order.
      */
     SD_ACE rom[] = {{0, FILE_ALL, SeSidTrustedInstaller},

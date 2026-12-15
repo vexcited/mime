@@ -1,5 +1,5 @@
 ; delivery optimization: Mime's own dosvc.dll in svchost -k NetworkService, downloading over http only. The class is
-; served by the service and its interfaces are marshaled by onecorecommonproxystub.dll, as on windows 11 26300.
+; served by the service and its interfaces are marshaled by onecorecommonproxystub.dll.
 [HKLM\SYSTEM\CurrentControlSet\Services\DoSvc]
 "DependOnService"=multi:"RpcSs"
 "Description"="Performs content delivery optimization tasks"

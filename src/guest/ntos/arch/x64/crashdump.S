@@ -1,7 +1,7 @@
 /*
  * HvlpInitializeHvCrashdump(areas): maps the hypervisor's crash dump area and makes the scratch page, then
  * ke/hvcrash.c does the rest. drivers find this routine by its code in .text, so up to the scratch page it keeps the
- * instructions of windows 26300 in their order and their encodings, and the block they look for stays 0x6c bytes in.
+ * instructions of windows in their order and their encodings, and the block they look for stays 0x6c bytes in.
  */
 #define SIGNATURE_OFFSET 0x6c
 

@@ -1,5 +1,5 @@
 ; background intelligent transfer: Mime's own qmgr.dll in netsvcs, downloading and uploading over http. Its classes
-; are served by the service and its interfaces are marshaled by the genuine BitsProxy.dll, as on windows 11 26300.
+; are served by the service and its interfaces are marshaled by the genuine BitsProxy.dll.
 [HKLM\SYSTEM\CurrentControlSet\Services\BITS]
 "DependOnService"=multi:"RpcSs"
 "Description"="@%SystemRoot%\\system32\\qmgr.dll,-1001"

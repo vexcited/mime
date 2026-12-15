@@ -180,7 +180,7 @@ ULONG HostBorderColor(WND *w)
     COLORREF frame = MetricsSysColor(COLOR_WINDOWFRAME);
     /*
      * windows 11 draws the line over what is behind the window, the same grey at 40% for an active or an inactive
-     * window, light or dark, whatever the style holds: 0x2f over black. measured on windows 11 26100.
+     * window, light or dark, whatever the style holds: 0x2f over black.
      */
     if (MetricsHighContrast())
         color = 0xFF000000u | ((frame & 0xFF) << 16) | (frame & 0xFF00) | ((frame >> 16) & 0xFF);
@@ -232,11 +232,7 @@ void HostConfigure(WND *w, BOOLEAN activate)
         c->flags |= MIME_WIN_MAXIMIZABLE;
     if ((w->ExStyle & WS_EX_APPWINDOW) || (!w->Owner && !(w->ExStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))))
         c->flags |= MIME_WIN_APPWINDOW;
-    /*
-     * a thin border, as on Godot fullscreen windows, does not imply a title bar. a window with a maximize box is one
-     * its user maximizes and restores, whatever it covers: FL Studio draws its own frame and fills the work area, which
-     * is the monitor on a host that tells of no bar.
-     */
+    /* A maximizable window can fill the monitor without being fullscreen. */
     BOOLEAN fullscreen = (w->Flags & WNDF_FULLSCREEN) ||
                          ((w->Style & WS_CAPTION) != WS_CAPTION &&
                           !(w->Style & (WS_THICKFRAME | WS_MINIMIZE | WS_MAXIMIZEBOX)) && WndCoversMonitor(w));
@@ -767,7 +763,7 @@ void PaintSendNcPaint(WND *w)
         GdiDeleteObject(o);
 }
 
-/* user32 26300.9457 gives the device context alone. */
+/* user32 gives the device context alone. */
 int NTAPI NtUserReleaseDC(HDC hdc)
 {
     UserEnter();
@@ -982,7 +978,7 @@ BOOL NTAPI NtUserValidateRect(HWND hwnd, const RECT *rect)
     return NtUserRedrawWindow(hwnd, rect, nullptr, RDW_VALIDATE);
 }
 
-/* like win32kfull 26300, a region of the client area, or all of it, without a window for the whole screen. */
+/* like win32kfull, a region of the client area, or all of it, without a window for the whole screen. */
 BOOL NTAPI NtUserInvalidateRgn(HWND hwnd, HRGN region, BOOL erase)
 {
     return hwnd && NtUserRedrawWindow(hwnd, nullptr, region, RDW_INVALIDATE | (erase ? RDW_ERASE : 0));
@@ -1107,7 +1103,7 @@ BOOL NTAPI NtUserUpdateWindow(HWND hwnd)
     WND *w = WndLookup(hwnd);
     if (w && w->Thread == W32GetThread()) {
         /*
-         * measured on windows 11 26300: what a child is about to paint is taken out of the update regions of its
+         * what a child is about to paint is taken out of the update regions of its
          * parents that do not clip their children, so a parent that erases later leaves what the child drew. a child
          * that is only validated is drawn over.
          */

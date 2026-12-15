@@ -2,7 +2,7 @@
 
 /*
  * KdCopyDataBlock(buffer): the debugger data block for the caller, decoded when the kernel keeps it encoded. drivers
- * that need the block find this routine by its code, so it keeps the instructions of windows 26300 in their order.
+ * that need the block find this routine by its code, so it keeps the instructions of windows in their order.
  */
     .p2align 4
     .globl  KdCopyDataBlock

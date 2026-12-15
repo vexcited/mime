@@ -1,4 +1,3 @@
-; the exports of evr.dll of windows 11 with their ordinals.
 LIBRARY evr.dll
 EXPORTS
     MFGetUncompressedVideoFormat=EvrGetUncompressedVideoFormat @1

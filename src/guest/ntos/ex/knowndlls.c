@@ -1,5 +1,5 @@
 /*
- * \KnownDlls and \KnownDlls32 as the session manager leaves them, measured on windows 11 26300: a permanent section of
+ * \KnownDlls and \KnownDlls32 as the session manager leaves them: a permanent section of
  * each known dll under the name the session manager gave it, and the link KnownDllPath to the directory of their files.
  * the loader opens the link when a process starts and the sections when it loads one of those dlls. the 32-bit
  * directory holds the same names less the dlls of wow64 itself.

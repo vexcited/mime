@@ -17,7 +17,7 @@
 #define STATUS_FT_READ_FROM_COPY_ 0x40000035
 #define STATUS_VERIFY_REQUIRED_ ((NTSTATUS)0x80000016L)
 
-/* IOP_IRP_EXTENSION, as the kernel of 26300 keeps it behind Tail.Overlay.IrpExtension. */
+/* IOP_IRP_EXTENSION, as the kernel keeps it behind Tail.Overlay.IrpExtension. */
 typedef struct _IRP_EXTENSION {
     USHORT Flags;
     USHORT TypesAllocated;

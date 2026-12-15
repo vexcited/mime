@@ -237,7 +237,7 @@ WNDPROC ClassProc(const WND_CLASS *c, W32PROCESS *p)
 
 #define CSF_CACHEDSMICON 0x0020
 
-/* DestroyClassSmIcon of win32kfull 26300: only the copy win32k made goes. */
+/* DestroyClassSmIcon of win32kfull: only the copy win32k made goes. */
 static BOOLEAN destroy_small_icon(WND_CLASS *c)
 {
     if (!(c->CsfFlags & CSF_CACHEDSMICON))
@@ -249,7 +249,7 @@ static BOOLEAN destroy_small_icon(WND_CLASS *c)
     return TRUE;
 }
 
-/* xxxCreateClassSmIcon of win32kfull 26300: a class with only a large icon gets a small copy of it. */
+/* xxxCreateClassSmIcon of win32kfull: a class with only a large icon gets a small copy of it. */
 void ClassMakeSmallIcon(WND_CLASS *c)
 {
     if (!c->Icon || c->IconSmall)
@@ -424,7 +424,7 @@ static NTSTATUS capture_class(PUNICODE_STRING user, PWSTR *name, SIZE_T *chars, 
 }
 
 /*
- * RegisterClassExWOWW and RegisterClassExWOWA of user32 26300.9457: the WNDCLASSEXW, the name of the class and the
+ * RegisterClassExWOWW and RegisterClassExWOWA of user32: the WNDCLASSEXW, the name of the class and the
  * name of its version in the activation context, each a UNICODE_STRING or an atom, the menu names, the procedure
  * number of a class of user32, CSF flags of which 2 says the procedure is ansi, and a pointer for wow data that
  * user32 gives as 0. a class of user32 has no procedure in the structure: it gets the one ntdll keeps for its
@@ -569,7 +569,7 @@ BOOL NTAPI NtUserGetClassInfoEx(HINSTANCE instance, PUNICODE_STRING user_name, L
     }
     UserEnter();
     /*
-     * measured on windows 11 26300: no instance stands for user32, so a class local to another module is not found
+     * no instance stands for user32, so a class local to another module is not found
      * without its instance, and the instance told is the one asked with, none for user32.
      */
     W32PROCESS *p = W32GetProcess();

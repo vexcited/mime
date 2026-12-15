@@ -16,9 +16,9 @@
 
 #define NATIVE_ARCHITECTURE 0x7FFE026A /* KUSER_SHARED_DATA.NativeProcessorArchitecture */
 #define SYSTEM_CALL 0x7FFE0308         /* KUSER_SHARED_DATA.SystemCall */
-#define CPU_ESP 0x48                   /* Esp in the context wow64cpu 26300 has in r13, see CpupReturnFromSimulatedCode */
+#define CPU_ESP 0x48                   /* Esp in the context wow64cpu has in r13, see CpupReturnFromSimulatedCode */
 
-/* win32u 26300 still exports these, as a fast fail with no system call: mime's own multiplexed requests. */
+/* win32u still exports these, as a fast fail with no system call: mime's own multiplexed requests. */
     .section .text$NtUserCallHwndParam, "xr", one_only, "_NtUserCallHwndParam@12"
     .code32
     .globl "_NtUserCallHwndParam@12"

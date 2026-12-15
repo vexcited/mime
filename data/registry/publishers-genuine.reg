@@ -1,6 +1,3 @@
-; the event publishers of the image 26300 that genuine files of the manifest carry, made from the SOFTWARE hive of the
-; image. tdh reads the templates of their events from the file a publisher names.
-
 ; bcrypt.dll
 [HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Publishers\{c7e089ac-ba2a-11e0-9af7-68384824019b}]
 @="Microsoft-Windows-Crypto-BCrypt"

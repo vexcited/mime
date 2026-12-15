@@ -15,7 +15,7 @@
 #define WALK_DEPTH_QUEUED 65
 
 /*
- * the pointees that wait go out depth first, as rpcrt4 of Windows 26300 writes them: what a pointee queues follows
+ * the pointees that wait go out depth first, as rpcrt4 of Windows writes them: what a pointee queues follows
  * it at once, before the pointees that waited beside it. a kernel stack does not grow under a walk, and this way
  * the stack a walk takes depends on how deep the type nests, not on the data.
  */

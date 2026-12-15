@@ -1,4 +1,3 @@
-/* generated from the schema of genuine iertutil 26300: the settings, keys, files and features wininet asks for. */
 static const IE_DEFAULT g_ie_defaults[] = {
     {0x1E01FFFF, 0, "\x1a\x37\x61\x59\x23\x52\x35\x0c\x7a\x5f\x20\x17\x2f\x1e\x1a\x19\x0e\x2b\x01\x73\x13\x37\x13\x12\x14\x1a\x15\x2a", 28},
     {0x1F01FFFF, 1, nullptr, 0},

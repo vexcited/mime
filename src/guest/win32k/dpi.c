@@ -473,7 +473,7 @@ UINT NTAPI NtUserGetDpiForCurrentProcess(void)
 }
 
 /*
- * the dpi awareness contexts as win32k keeps them, which ValidateDpiAwarenessContextEx of user32 26300 makes from the
+ * the dpi awareness contexts as win32k keeps them, which ValidateDpiAwarenessContextEx of user32 makes from the
  * handles: the awareness in the low nibble, the dpi of an unaware or system aware one in bits 8 to 16, 0x10 for the
  * first version, 0x20 for the second of per monitor, 0x40000000 for gdi scaling.
  */
@@ -511,7 +511,7 @@ static W32PROCESS *process_of(HANDLE process)
 
 /*
  * SetProcessDpiAwarenessContext. user32 refuses a second call itself unless it forced per monitor awareness on the
- * process, which is when forced is set. an unaware context is taken and changes nothing, measured on windows 11 26100.
+ * process, which is when forced is set. an unaware context is taken and changes nothing.
  */
 BOOL NTAPI NtUserSetProcessDpiAwarenessContext(ULONG context, ULONG forced)
 {

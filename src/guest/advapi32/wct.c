@@ -1,5 +1,5 @@
 /*
- * the wait chain traversal of advapi32 26300, walked the way it walks it: the thread asked about, what it waits on, the
+ * the wait chain traversal of advapi32, walked the way it walks it: the thread asked about, what it waits on, the
  * thread that owns that, and on, to sixteen nodes, until a thread runs, belongs to another process or was met before,
  * which is a cycle. what a blocked thread waits on comes from the service it waits in, which ThreadLastSystemCall tells
  * with its first argument; the numbers of NtWaitForSingleObject and of the wait of a critical section are learnt when a
@@ -705,7 +705,6 @@ static DWORD CALLBACK query_worker(PVOID param)
     return 0;
 }
 
-/* measured on windows 11 26100, in both widths. */
 ADVAPI HANDLE WINAPI OpenThreadWaitChainSession(DWORD flags, PWAITCHAINCALLBACK callback)
 {
     if ((flags & ~WCT_ASYNC_OPEN_FLAG) || ((flags & WCT_ASYNC_OPEN_FLAG) && !callback)) {

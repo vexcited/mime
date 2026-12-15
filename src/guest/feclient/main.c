@@ -124,7 +124,7 @@ EFS_TABLE_ONLY(EfsClientUsePinForEncryptedFiles, (ULONG_PTR a0, ULONG_PTR a1, UL
 EFS_TABLE_ONLY(EfsClientAddUsersEx, (ULONG_PTR a0, ULONG_PTR a1, ULONG_PTR a2))
 EFS_TABLE_ONLY(EfsClientFlushEfsCache, (ULONG_PTR a0))
 
-/* The dispatch table of feclient 26300, advapi32 calls its file encryption exports through it by slot. */
+/* The dispatch table of feclient, advapi32 calls its file encryption exports through it by slot. */
 static const void *const dispatch_table[] = {
     EfsClientEncryptFile,
     EfsClientDecryptFile,

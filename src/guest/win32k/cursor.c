@@ -1,6 +1,5 @@
 /*
- * cursor and icon objects as win32kfull keeps them, read from its 26100 build and the user32 of 26300 and measured on
- * windows. user32 decodes the resources, then hands the kernel a mask, a picture and their sizes. the kernel keeps the
+ * user32 decodes the resources, then hands the kernel a mask, a picture and their sizes. the kernel keeps the
  * bitmaps as public objects, finds shared objects again by module, resource and size, and draws them. mime also keeps a
  * premultiplied picture for the host.
  */
@@ -1493,7 +1492,7 @@ HICON CursorSystemIcon(ULONG idi)
 }
 
 /*
- * xxxCreateClassSmIcon and xxxCreateWindowSmIcon of win32kfull 26300: user32 copies an icon at the small size of the
+ * xxxCreateClassSmIcon and xxxCreateWindowSmIcon of win32kfull: user32 copies an icon at the small size of the
  * system dpi, from its resource when it has one. the copy of a window is marked as the one win32k made.
  */
 HICON CursorSmallCopy(HICON icon, BOOLEAN window)
@@ -1791,7 +1790,7 @@ static HICON duplicate(CURICON *from)
 
 /*
  * a copy of the icon of a window, which the caller owns: 0 the small one, 1 the big one, 2 the small one or the one
- * of the class. measured on windows 11 26100: every call gives a new handle, another kind is
+ * of the class. every call gives a new handle, another kind is
  * ERROR_INVALID_PARAMETER and no window ERROR_INVALID_WINDOW_HANDLE. windows gives a copy of the icon of programs
  * to a window that has none, the desktop too.
  */
@@ -1967,7 +1966,7 @@ static void queue_set_cursor(W32THREAD *q, HCURSOR cursor)
 }
 
 /*
- * the processes that start, the list of zzzCalcStartCursorHide of win32kfull 26300. CreateProcess asks for the feedback
+ * the processes that start, the list of zzzCalcStartCursorHide of win32kfull. CreateProcess asks for the feedback
  * of the start, which basesrv hands to UserNotifyProcessCreate: the screen then shows the starting cursor in place of
  * the arrow for 2 s, for 5 s from the first gui thread of the process and from a window it shows before it activates
  * one. the process reading its messages, or ending, ends it. measured on windows, where a daemon timer of a second ends
@@ -2152,7 +2151,7 @@ static void show(HCURSOR cursor)
 }
 
 /*
- * zzzUpdateCursorImage of win32kfull 26300: the screen has the cursor of the queue the mouse goes to, and none while
+ * zzzUpdateCursorImage of win32kfull: the screen has the cursor of the queue the mouse goes to, and none while
  * the count of that queue is below zero. the foreground queue hides it whatever the mouse is over when its program
  * registered the mouse for raw input with RIDEV_CAPTUREMOUSE. with no queue yet nothing changes. while a process
  * starts, the arrow and the starting cursor are shown as the starting cursor.

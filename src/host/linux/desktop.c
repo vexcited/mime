@@ -1007,10 +1007,7 @@ bool mime_desktop_protocols(uint32_t count, const char (*scheme)[40], const char
 
 /* ------------------------------------------------------------------ start */
 
-/*
- * the mime on PATH when it is this one, as wine writes its menu entries, so an entry outlives the binary an update
- * replaces: a store path of nix goes away, /run/current-system/sw/bin/mime stays.
- */
+/* Prefer the stable path so menu entries survive upgrades. */
 bool mime_desktop_exe(char *out, size_t size)
 {
     char self[MIME_PATH_MAX];

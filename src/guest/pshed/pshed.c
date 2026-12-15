@@ -683,7 +683,7 @@ static void *find_section(PWHEA_ERROR_RECORD record, const GUID *type)
 }
 
 /*
- * PshedpPopulateRecoverySection of PSHED 26300: what the machine check handler recorded of its recovery, kept in the
+ * PshedpPopulateRecoverySection of PSHED: what the machine check handler recorded of its recovery, kept in the
  * section the packet points at, goes to the section of the record and to the recovery section a reader looks at.
  */
 static void populate_recovery_section(PWHEA_ERROR_RECORD record)
@@ -934,7 +934,7 @@ static BOOLEAN entry_valid(const HEST_ENTRY *entry)
 }
 
 /*
- * PshedpProcessHEST of PSHED 26300. a first walk finds the machine check sources a generic source assists, a second
+ * PshedpProcessHEST of PSHED. a first walk finds the machine check sources a generic source assists, a second
  * builds the sources. a generic source that assists one is skipped, and the walk then steps by the size of the entry
  * before it, as windows does. one bad entry drops the whole table.
  */
@@ -1054,7 +1054,7 @@ static BOOLEAN source_appended(ULONG type)
 }
 
 /*
- * PshedpInitializeErrorSourceInfo of PSHED 26300: the four default sources, then what the firmware named. its
+ * PshedpInitializeErrorSourceInfo of PSHED: the four default sources, then what the firmware named. its
  * machine check, corrected machine check and nmi take the place of the defaults, bus and generic sources follow.
  */
 static void initialize_error_sources(void)
@@ -1138,7 +1138,7 @@ static void fill_from_global(PWHEA_ERROR_SOURCE_DESCRIPTOR source)
 }
 
 /*
- * PshedpGetErrorSourceInfo of PSHED 26300: the first source of the type, where a bus source also has to sit on the
+ * PshedpGetErrorSourceInfo of PSHED: the first source of the type, where a bus source also has to sit on the
  * bus and slot asked for, and a generic one to carry the platform id asked for.
  */
 static NTSTATUS get_error_source(ULONG type, PWHEA_ERROR_SOURCE_DESCRIPTOR source)
@@ -1176,7 +1176,7 @@ NTSTATUS NTAPI PshedGetErrorSourceInfo(ULONG type, PWHEA_ERROR_SOURCE_DESCRIPTOR
     return STATUS_NOT_SUPPORTED;
 }
 
-/* PshedpValidateErrorSource of PSHED 26300. */
+/* PshedpValidateErrorSource of PSHED. */
 static NTSTATUS validate_sources(ULONG count, const WHEA_ERROR_SOURCE_DESCRIPTOR *sources, ULONG length)
 {
     if (length != count * sizeof(*sources))
@@ -1460,7 +1460,7 @@ static BOOLEAN take_area(PULONG mask, ULONG area, BOOLEAN all, BOOLEAN any)
     return TRUE;
 }
 
-/* PshedpPublishPluginPresence of PSHED 26300: the areas of the plugin, for tools, in a volatile key. */
+/* PshedpPublishPluginPresence of PSHED: the areas of the plugin, for tools, in a volatile key. */
 static void publish_plugin(void)
 {
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\WHEA");
@@ -1482,7 +1482,7 @@ static void publish_plugin(void)
 }
 
 /*
- * PshedRegisterPlugin of PSHED 26300. one plugin at a time. discovery is open to packets of the first version only,
+ * PshedRegisterPlugin of PSHED. one plugin at a time. discovery is open to packets of the first version only,
  * the last three areas to the packet windows' own plugins use. a packet from version 2 on gets a handle back.
  */
 NTSTATUS NTAPI PshedRegisterPlugin(PWHEA_PSHED_PLUGIN_REGISTRATION_PACKET packet)
@@ -1584,7 +1584,7 @@ NTSTATUS NTAPI PshedRegisterPlugin(PWHEA_PSHED_PLUGIN_REGISTRATION_PACKET packet
 }
 
 /*
- * PshedpSetAllProcessorAffinity of PSHED 26300: the thread runs on each processor in turn. a plugin routine runs at
+ * PshedpSetAllProcessorAffinity of PSHED: the thread runs on each processor in turn. a plugin routine runs at
  * dispatch level or above, so once the thread has run on a processor, no call that began there is still inside.
  */
 static void visit_processors(void)
@@ -1603,7 +1603,7 @@ static void visit_processors(void)
 }
 
 /*
- * PshedUnregisterPlugin of PSHED 26300, for the plugin whose handle the registration gave. the areas go first, then
+ * PshedUnregisterPlugin of PSHED, for the plugin whose handle the registration gave. the areas go first, then
  * every processor is visited so the calls already inside have left, then the control routine is waited out. windows
  * checks the handle before it takes the lock. here the check is under the lock, so two calls cannot both free.
  */
@@ -1646,7 +1646,7 @@ static NTSTATUS query_dword(HANDLE key, PCWSTR name, PULONG value)
 }
 
 /*
- * PshedpIsWheaOscImplemented of PSHED 26300: whether the firmware handed error handling to the system, which the
+ * PshedpIsWheaOscImplemented of PSHED: whether the firmware handed error handling to the system, which the
  * acpi driver writes down once it has run the _OSC method. a test value stands in when that one is absent or zero.
  */
 static ULONG osc_implemented(void)
@@ -1690,7 +1690,7 @@ static void map_boot_error_region(void)
 }
 
 /*
- * PshedInitialize of PSHED 26300. the kernel calls it in both phases of its start. the first sets the default sources
+ * PshedInitialize of PSHED. the kernel calls it in both phases of its start. the first sets the default sources
  * up. the second, when the firmware handed error handling over, reads the tables of the firmware. windows also takes
  * the firmware type and the error log range from the loader block, for the two record stores this library lacks.
  */

@@ -1,4 +1,3 @@
-; the exports of avicap32.dll of windows with their ordinals, less the ones that are not here yet.
 LIBRARY avicap32.dll
 EXPORTS
     capCreateCaptureWindowA @2

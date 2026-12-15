@@ -1241,9 +1241,6 @@ static uint64_t net_interfaces(MimeVm *vm, uint64_t pa, uint64_t max, uint64_t *
     return MIME_HC_STATUS_OK;
 }
 
-/* ------------------------------------------------------------ discord. */
-
-/* where Discord, its Flatpak and Snap packages and the clients built like it serve discord-ipc-N. */
 static const char *const g_ipc_dirs[] = {"", "/app/com.discordapp.Discord", "/app/com.discordapp.DiscordCanary",
                                          "/app/com.discordapp.DiscordPTB", "/app/dev.vencord.Vesktop",
                                          "/snap.discord", "/snap.discord-canary"};
@@ -1258,7 +1255,7 @@ static int ipc_connect(unsigned index, bool probe)
     }
     char darwin[256] = "";
 #ifdef __APPLE__
-    /* Discord serves its socket in the user's temporary folder, which the machine's environment may not name. */
+    /* The host temporary directory can differ from the guest environment. */
     if (confstr(_CS_DARWIN_USER_TEMP_DIR, darwin, sizeof(darwin)) > sizeof(darwin))
         darwin[0] = 0;
 #endif

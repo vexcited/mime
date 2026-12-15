@@ -1,4 +1,3 @@
-/* the xslt and xpath messages of msxml3r.dll and msxml6r.dll: id, the text in msxml3 and in msxml6, null for none. */
     {0xC00CE200u, L"The ID '%1' is duplicated.\r\n",
      L"The ID '%1' is duplicated.\r\n"},
     {0xC00CE201u, L"Error parsing '%1' as %2 datatype.\r\n",

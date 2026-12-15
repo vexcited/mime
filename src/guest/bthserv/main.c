@@ -34,7 +34,7 @@ static RPC_STATUS endpoints(BOOL add)
 }
 
 /*
- * as BthServStartRPC of windows 11 26300: the interface listens by itself, on a dynamic endpoint of ncalrpc the
+ * as BthServStartRPC of windows 11: the interface listens by itself, on a dynamic endpoint of ncalrpc the
  * endpoint mapper tells, and the clients authenticate with the security package of the machine. each call checks the
  * level itself.
  */

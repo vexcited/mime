@@ -248,10 +248,7 @@ HRESULT D3dHeapInit(D3dDevice *device)
         p12.maxDescriptorSetUpdateAfterBindSamplers,      p12.maxDescriptorSetUpdateAfterBindUniformBuffers,
         p12.maxDescriptorSetUpdateAfterBindStorageBuffers,
     };
-    /*
-     * the constant buffer ring takes 98304 uniform buffers for itself. the rest is one per range a program binds:
-     * a unity scene binds about 40000 windows of its big buffers, and each spare of a renamed buffer has its own.
-     */
+    /* Each renamed buffer range needs its own descriptor. */
     static const UINT wanted[D3D_HEAP_KINDS] = {1 << 18, 1 << 16, 1 << 16, 1 << 16, 4096 + 1, 1 << 18, 1 << 16};
     VkDescriptorSetLayoutBinding bindings[D3D_HEAP_KINDS];
     VkDescriptorBindingFlags flags[D3D_HEAP_KINDS];

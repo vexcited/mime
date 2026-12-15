@@ -1,6 +1,6 @@
 /*
  * the load configuration of the kernel, IMAGE_LOAD_CONFIG_DIRECTORY64 of 0x148 bytes, with the fields the kernel of
- * windows 11 26300 fills: the cookie, the guard pointers, which stand in the import section, and the tables the
+ * windows 11 fills: the cookie, the guard pointers, which stand in the import section, and the tables the
  * linker makes of the routines an indirect call may reach. the linker finds it by its name.
  */
     .section .rdata,"dr"

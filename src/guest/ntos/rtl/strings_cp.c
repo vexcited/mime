@@ -616,7 +616,7 @@ NTSTATUS NTAPI RtlUpcaseUnicodeStringToAnsiString(PANSI_STRING dst, PCUNICODE_ST
 
 /* ------------------------------------------------------------------ oem */
 
-/* windows 26300 converts to the oem page with the ansi table, and from it with the oem table. */
+/* windows converts to the oem page with the ansi table, and from it with the oem table. */
 NTSTATUS NTAPI RtlUnicodeToOemN(PCHAR oem, ULONG max_oem_bytes, PULONG oem_bytes, PCWCH unicode, ULONG unicode_bytes)
 {
     PCPTABLEINFO table = RtlpIsUtf8Process(FALSE) ? (PCPTABLEINFO)&g_utf8_table : RtlpStringsAnsiTable();

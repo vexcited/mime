@@ -156,7 +156,7 @@ static BOOLEAN memory_manager_offload_disabled(void)
 }
 
 /*
- * AccelInitializeOffloadWorkspace of WinAccel 26300. the accelerators it knows are those of intel processors: on
+ * AccelInitializeOffloadWorkspace of WinAccel. the accelerators it knows are those of intel processors: on
  * any other processor the answer is STATUS_NOT_SUPPORTED. the memory manager, which names itself by this guid, is
  * also refused when the registry turns its offload off.
  */

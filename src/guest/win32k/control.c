@@ -1,7 +1,7 @@
 /*
- * the state win32k keeps for user32 26300.9457 that the old user32 of mime kept itself: the caret of a thread, the
+ * the state win32k keeps for user32 that the old user32 of mime kept itself: the caret of a thread, the
  * scroll bars of a window, accelerator tables, the keyboard layout a thread reads and the flags of the startup
- * information. the services take the arguments user32 gives, read in IDA from user32 and win32kfull.
+ * information.
  */
 #include "win32k.h"
 
@@ -506,7 +506,7 @@ int NTAPI NtUserTranslateAccelerator(HWND hwnd, HACCEL h, const MSG *user_msg)
 /* ------------------------------------------------------------------ keyboard layouts */
 
 /*
- * GetKeyboardLayoutNameW, as win32kfull 26300 does it: the identifier of the active layout, eight hexadecimal digits
+ * GetKeyboardLayoutNameW, as win32kfull does it: the identifier of the active layout, eight hexadecimal digits
  * and a null, written in the buffer of the string the caller gives. the length the caller has stays as it was. a
  * string that cannot be read or written is ERROR_NOACCESS, one shorter than nine characters a wrong parameter. the
  * layout of an input method writes its handle instead, and a buffer too small for it leaves it unwritten.
@@ -689,7 +689,7 @@ HBRUSH NTAPI NtUserGetControlBrush(HWND hwnd, HDC hdc, UINT msg)
 /* ------------------------------------------------------------------ combo boxes */
 
 /*
- * GetComboBoxInfo, which the combo box of user32 26300 also answers CB_GETCOMBOBOXINFO with. the control keeps its
+ * GetComboBoxInfo, which the combo box of user32 also answers CB_GETCOMBOBOXINFO with. the control keeps its
  * state in a tagCBox of its own memory, named by the first of its extra bytes: the box and its parent as their
  * mirrors in the desktop heap, the rectangles of the field at 0x10 and of the button at 0x20, the edit at 0x40 and
  * the list at 0x48, then the flags at 0x50, of which the two low bits are the kind of box, 1 a simple one, and 0x20

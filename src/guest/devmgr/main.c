@@ -35,7 +35,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 }
 
 /*
- * dialog 1410 of devmgr.dll.mui of windows 11 26300: a child dialog of 210 by 147 units in MS Shell Dlg 8, with the
+ * dialog 1410 of devmgr.dll.mui of windows 11: a child dialog of 210 by 147 units in MS Shell Dlg 8, with the
  * list of the devices, and a group with the manufacturer, the location and the status of the selected one.
  */
 static const DM_ITEM g_items[] = {

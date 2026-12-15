@@ -484,7 +484,7 @@ static LIST_ENTRY g_event_hooks = {&g_event_hooks, &g_event_hooks};
 static PENDING_WINEVENT g_event_pending[WINEVENT_PENDING_MAX];
 static ULONG g_event_pending_count;
 
-/* matches CategoryMaskFromEventRange of win32kfull 26300, read by user32!IsWinEventHookInstalled at gpsi+0x764. */
+/* matches CategoryMaskFromEventRange of win32kfull, read by user32!IsWinEventHookInstalled at gpsi+0x764. */
 static ULONG win_event_range_mask(DWORD lo, DWORD hi)
 {
     static const struct {

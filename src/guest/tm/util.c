@@ -131,7 +131,7 @@ NTSTATUS TmpCaptureValue(KPROCESSOR_MODE mode, const void *user, PVOID copy, ULO
     return MimeCopyFromUser(copy, user, length);
 }
 
-/* TmpProbeAndCaptureBuffer of tm.sys 26300: a copy in pool of what a user mode caller passed. */
+/* TmpProbeAndCaptureBuffer of tm.sys: a copy in pool of what a user mode caller passed. */
 NTSTATUS TmpCaptureBuffer(KPROCESSOR_MODE mode, const void *user, ULONG length, ULONG alignment, PVOID *copy)
 {
     *copy = nullptr;

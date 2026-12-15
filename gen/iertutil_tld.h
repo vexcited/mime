@@ -1,4 +1,3 @@
-/* the public suffixes genuine iertutil 26300 knows, in utf-8 and in the order of their code points. */
 static const char *const g_ie_tld_rules[] = {
     "0.bg", "001www.com", "0e.vc", "0emm.com", "1.azurestaticapps.net", "1.bg", "12hp.at", "12hp.ch", "12hp.de",
     "1337.pictures", "16-b.it", "1kapp.com", "2.bg", "2000.hu", "2038.io", "2ix.at", "2ix.ch", "2ix.de", "3.bg",

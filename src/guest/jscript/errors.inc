@@ -1,4 +1,3 @@
-/* the texts of the errors of jscript.dll, by number. */
     {5, L"Invalid procedure call or argument"},
     {6, L"Overflow"},
     {7, L"Out of memory"},

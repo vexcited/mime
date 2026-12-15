@@ -1,4 +1,3 @@
-; the exports of wlanapi.dll of windows with their ordinals, less the ones that are not here yet.
 LIBRARY wlanapi.dll
 EXPORTS
     WlanOpenHandle @205

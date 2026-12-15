@@ -1051,7 +1051,7 @@ static ULONG normal(LONG num, LONG den)
 }
 
 /*
- * the shadow windows 11 draws under a window with a thick frame or a caption, measured on windows 11 26100 at 96 dpi.
+ * the shadow windows 11 draws under a window with a thick frame or a caption at 96 dpi.
  * the dwm makes it once as an image: two blurred shadows of a box of 64 pixels, the one lower and wider than the
  * other, and stretches the image along each edge of the window as a nine grid, so the shadow keeps its width out of
  * the frame and follows the length of the window along it. a layer is its alpha out of 65536, its blur and how much

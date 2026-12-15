@@ -1,7 +1,7 @@
 #include "../ntos.h"
 
 /*
- * the dispatch tables ntoskrnl exports for its hal, as windows 26300 lays them out with the routines its image starts
+ * the dispatch tables ntoskrnl exports for its hal, as windows lays them out with the routines its image starts
  * them with: the hal of a machine puts its own in some later, a hal mime does not have keeps these. drivers read the
  * version and call through them.
  */

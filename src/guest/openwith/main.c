@@ -323,7 +323,6 @@ typedef struct MENU {
     UINT Count, Capacity;
 } MENU;
 
-/* lowercase words joined by dashes, folders by slashes: "Discord Inc\Discord" is discord-inc/discord. */
 static void make_id(const WCHAR *text, WCHAR *id, SIZE_T chars)
 {
     SIZE_T n = 0;

@@ -15,7 +15,6 @@
 #define SC_MANAGER_CONNECT_ 0x0001
 #define SC_MANAGER_CREATE_SERVICE_ 0x0002
 #define SC_MANAGER_ENUMERATE_SERVICE_ 0x0004
-#define SC_MANAGER_LOCK_ 0x0008
 #define SC_MANAGER_QUERY_LOCK_STATUS_ 0x0010
 
 #define SERVICE_QUERY_CONFIG_ 0x0001
@@ -33,7 +32,6 @@
 #define ACCESS_SYSTEM_SECURITY_ 0x01000000
 #define GENERIC_WRITE_ 0x40000000
 
-#define SERVICE_CONFIG_MANAGED_ACCOUNT_ 11
 #define SERVICE_CONFIG_LAUNCH_PROTECTED_ 12
 
 #define SE_SECURITY_PRIVILEGE_ 8
@@ -1204,7 +1202,7 @@ static BOOL same_guid(const GUID *g, DWORD a, WORD b, WORD c, const char *d)
 }
 
 /*
- * the trigger list as sc.exe of windows 11 26300 prints it: the action, then the type with the subtype in lower case
+ * the trigger list as sc.exe of windows 11 prints it: the action, then the type with the subtype in lower case
  * and what the subtype is called, then each data item. A subtype that the type does not know prints no line. A string
  * of two bytes or less is skipped, the strings of a firewall trigger are joined with semicolons, a level and a keyword
  * print their number and the data type. The note follows when the service is disabled.

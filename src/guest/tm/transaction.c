@@ -87,7 +87,7 @@ static void finalize_transaction(PKTRANSACTION tx)
     ObDereferenceObject(tx);
 }
 
-/* TmpFinalizeTransactionForcefully of tm.sys 26300, for a transaction manager that goes offline. */
+/* TmpFinalizeTransactionForcefully of tm.sys, for a transaction manager that goes offline. */
 static void finalize_transaction_forcefully(PKTRANSACTION tx)
 {
     TmpAcquireTransactionMutex(tx);
@@ -411,7 +411,7 @@ static void NTAPI rollback_dpc(PKDPC dpc, PVOID context, PVOID argument1, PVOID 
     ExQueueWorkItem(&tx->RollbackWorkItem, 1);
 }
 
-/* TmpScheduleRollback of tm.sys 26300: the timer holds a reference to the transaction while it is set. */
+/* TmpScheduleRollback of tm.sys: the timer holds a reference to the transaction while it is set. */
 static NTSTATUS schedule_rollback(PKTRANSACTION tx)
 {
     if (tx->Timeout.QuadPart) {
@@ -473,7 +473,7 @@ NTSTATUS TmpFreezeThawTransaction(PVOID object, PVOID context)
 
 /* ------------------------------------------------------------ the object */
 
-/* TmInitializeTransaction of tm.sys 26300. the object is clear but for its state. */
+/* TmInitializeTransaction of tm.sys. the object is clear but for its state. */
 static NTSTATUS initialize_transaction(PKTRANSACTION tx, PKTM tm, const GUID *uow, ULONG options,
                                        ULONG isolation_level, ULONG isolation_flags, const LARGE_INTEGER *timeout,
                                        PCUNICODE_STRING description)
@@ -859,7 +859,7 @@ NTSTATUS NTAPI NtQueryInformationTransaction(HANDLE handle, ULONG klass, PVOID i
     return status;
 }
 
-/* TmpSetTransactionProperties of tm.sys 26300. a level, flags or timeout of zero leave what was there. */
+/* TmpSetTransactionProperties of tm.sys. a level, flags or timeout of zero leave what was there. */
 static NTSTATUS set_properties(PKTRANSACTION tx, const TRANSACTION_PROPERTIES *properties, ULONG length)
 {
     if (length < sizeof(*properties))

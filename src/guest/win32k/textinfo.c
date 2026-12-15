@@ -1,6 +1,6 @@
 /*
  * the questions of gdi32full about the font of a device context that its text calls ask before they draw, as the
- * genuine gdi32full of 26300.9457 makes them.
+ * genuine gdi32full makes them.
  */
 #include "win32k.h"
 

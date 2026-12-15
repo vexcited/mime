@@ -2,8 +2,7 @@
  * the network store interface, \Device\Nsi. nsi.dll sends it one request structure per call with a device control of
  * method neither, the structures the kernel reads and writes in the caller's memory. each module of the store has
  * tables, an object of a table has a key and up to three structures: the parameters that can be set, the dynamic ones
- * and the static ones. sizes and layouts are those of windows 11 26100, read in nsiproxy.sys, netio.sys and
- * iphlpapi.dll and measured through nsi.dll.
+ * and the static ones.
  */
 #ifndef MIME_NSI_H
 #define MIME_NSI_H

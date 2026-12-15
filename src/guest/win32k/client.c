@@ -1,7 +1,7 @@
 /*
- * the calls of win32k into user32, as win32kfull of windows 11 makes them and the genuine user32 of 26300.9457 takes
+ * the calls of win32k into user32, as win32kfull of windows 11 makes them and the genuine user32 takes
  * them: KeUserModeCallback with an index of the apfnDispatch table user32 puts in the peb, and a message laid out for
- * the function at that index. read in IDA from user32 of 26300.9457 and win32kfull of 26100.9974.
+ * the function at that index.
  *
  * a window procedure is called through the dispatcher of the client procedures ntdll keeps, DispatchClientMessage
  * of user32, with the procedure as the extra parameter. it finds the handle of the window in the callback window
@@ -25,7 +25,7 @@
 #define CI_CALLBACK_WND 0x40
 #define CI_INITTHREAD 0x8u
 /*
- * what SetThreadDpiAwarenessContext and SetThreadDpiHostingBehavior of user32 26300 write, each a value and then a word
+ * what SetThreadDpiAwarenessContext and SetThreadDpiHostingBehavior of user32 write, each a value and then a word
  * that it was set. a context of 0 is the one of the process.
  */
 #define CI_DPI_CONTEXT 0xe8
@@ -390,7 +390,7 @@ static void capture_end(CAPTURE *c)
 /* ------------------------------------------------------------------ libraries */
 
 /*
- * ClientLoadLibrary of win32kfull 26300: user32 loads a library and, given the name of a function, calls it as the
+ * ClientLoadLibrary of win32kfull: user32 loads a library and, given the name of a function, calls it as the
  * initialization of an api hook. two counted strings follow the capture buffer, the path of the library and the name
  * of the function; the answer is the module, or 0 when the library or the hook failed.
  */
@@ -416,7 +416,7 @@ HMODULE ClientLoadLibrary(PCWSTR library, PCWSTR init)
 }
 
 /*
- * xxxClientLoadMenu of win32kfull 26300: user32 loads the menu a class names from the module. the module and a counted
+ * xxxClientLoadMenu of win32kfull: user32 loads the menu a class names from the module. the module and a counted
  * string follow the capture buffer, the string a resource number when it has no length.
  */
 HMENU ClientLoadMenu(HINSTANCE module, PCWSTR name)

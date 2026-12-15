@@ -1,4 +1,3 @@
-; the exports of wldp.dll of windows that this one has, with their ordinals.
 LIBRARY wldp.dll
 EXPORTS
     WldpGetLockdownPolicy @4

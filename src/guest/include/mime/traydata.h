@@ -2,7 +2,7 @@
 #include <mime/win32/winbase.h>
 
 /*
- * what shell32 26300 sends the taskbar window, class Shell_TrayWnd, in a WM_COPYDATA: Shell_NotifyIconW with
+ * what shell32 sends the taskbar window, class Shell_TrayWnd, in a WM_COPYDATA: Shell_NotifyIconW with
  * dwData 1 and Shell_NotifyIconGetRect with dwData 3. the icon data is the NOTIFYICONDATAW of a 32-bit program
  * whatever the program is, so its handles are 32 bits wide.
  */

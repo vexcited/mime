@@ -8,10 +8,8 @@
  * session on windows.
  *
  * a target name is stored in its canonical form, namespace:attribute=name, with the namespace Domain for domain
- * credentials and LegacyGeneric for the others. the layout of the marshaled credential and the rules of validation
- * were read from lsasrv.dll, build 26300.
+ * credentials and LegacyGeneric for the others.
  */
-#define MIME_BUILD_ADVAPI32 1
 #include "advapi32_private.h"
 #include <mime/ntapi.h>
 #include <mime/win32/dpapi.h>
@@ -29,7 +27,6 @@ enum { CRED_TYPE_GENERIC = 1, CRED_TYPE_DOMAIN_PASSWORD, CRED_TYPE_DOMAIN_CERTIF
 #define CRED_FLAGS_USERNAME_TARGET 0x04
 #define CRED_FLAGS_OWF_CRED_BLOB 0x08
 #define CRED_FLAGS_REQUIRE_CONFIRMATION 0x10
-#define CRED_FLAGS_WILDCARD_MATCH 0x20
 #define CRED_FLAGS_NGC_CERT 0x80
 
 #define CRED_PRESERVE_CREDENTIAL_BLOB 0x1
@@ -53,9 +50,7 @@ enum { CRED_TYPE_GENERIC = 1, CRED_TYPE_DOMAIN_PASSWORD, CRED_TYPE_DOMAIN_CERTIF
 #define STATUS_INVALID_ACCOUNT_NAME__ ((int)0xC0000062)
 #define STATUS_NO_SUCH_LOGON_SESSION_ ((int)0xC000005F)
 #define STATUS_NOT_FOUND_ ((int)0xC0000225)
-#define STATUS_ACCESS_DENIED_ ((int)0xC0000022)
 #define STATUS_NO_MEMORY_ ((int)0xC0000017)
-#define STATUS_BUFFER_TOO_SMALL_ ((int)0xC0000023)
 #define STATUS_INVALID_PARAMETER__ ((int)0xC000000D)
 
 typedef struct CREDENTIAL_ATTRIBUTEW_ {

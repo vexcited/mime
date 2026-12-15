@@ -130,7 +130,7 @@ static void copy_to_process(PEPROCESS process, PVOID address, const void *source
 
 /*
  * an answer with a routine waits for the thread: the status block is written and the event set when the thread takes
- * the apc, as CmpPostApc of ntoskrnl 26300 does. measured on windows: the event stays clear until an alertable wait.
+ * the apc, as CmpPostApc of ntoskrnl does. measured on windows: the event stays clear until an alertable wait.
  */
 typedef struct CM_POST_APC {
     KAPC Apc;

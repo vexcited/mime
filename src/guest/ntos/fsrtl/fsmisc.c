@@ -3,7 +3,6 @@
 /* the small routines of the file system runtime: status classes, reparse buffers, cancellable waits, volume events. */
 #define STATUS_IO_REPARSE_TAG_INVALID_ ((NTSTATUS)0xC0000276L)
 #define STATUS_IO_REPARSE_DATA_INVALID_ ((NTSTATUS)0xC0000278L)
-#define STATUS_IO_REPARSE_TAG_MISMATCH_ ((NTSTATUS)0xC0000277L)
 #define STATUS_INVALID_DEVICE_REQUEST_ ((NTSTATUS)0xC0000010L)
 #define STATUS_CANCELLED_ ((NTSTATUS)0xC0000120L)
 #define STATUS_THREAD_IS_TERMINATING_ ((NTSTATUS)0xC000004BL)
@@ -50,7 +49,7 @@ BOOLEAN NTAPI FsRtlIsTotalDeviceFailure(NTSTATUS status)
            status != (NTSTATUS)0xC0000470;
 }
 
-/* FsRtlValidateReparsePointBuffer of 26300, the checks and their statuses in its order. */
+/* FsRtlValidateReparsePointBuffer, the checks and their statuses in its order. */
 NTSTATUS NTAPI FsRtlValidateReparsePointBuffer(ULONG length, PVOID buffer)
 {
     const UCHAR *b = buffer;

@@ -134,7 +134,7 @@ static BOOLEAN hand_to_request(PKRESOURCEMANAGER rm, KTMNOTIFICATION_PACKET *pac
 /* ------------------------------------------------------------ notifications */
 
 /*
- * TmpSetNotificationResourceManager of tm.sys 26300. a resource manager of the kernel is called at once and its
+ * TmpSetNotificationResourceManager of tm.sys. a resource manager of the kernel is called at once and its
  * answer returned. any other gets the notification in its queue, and the answer is STATUS_PENDING.
  */
 NTSTATUS TmpSetNotificationResourceManager(PKRESOURCEMANAGER rm, PKENLISTMENT enlistment, PVOID key, ULONG notification,
@@ -367,7 +367,7 @@ NTSTATUS NTAPI TmEnableCallbacks(PKRESOURCEMANAGER rm, PTM_RM_NOTIFICATION routi
 
 /* ------------------------------------------------------------ the object */
 
-/* TmInitializeResourceManager of tm.sys 26300. the object is clear. */
+/* TmInitializeResourceManager of tm.sys. the object is clear. */
 static NTSTATUS initialize_rm(PKRESOURCEMANAGER rm, const GUID *id, ULONG options, PKTM tm,
                               PCUNICODE_STRING description)
 {

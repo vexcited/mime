@@ -1,6 +1,3 @@
-/* the tables of the script encoder, in the order of jscript.dll: the pattern of the three alphabets over a block of 64
-   characters, the alphabets that turn a character into its encoded one (3 rows) and back (3 rows) and the values of
-   the characters of base 64. */
 static const unsigned char g_encoder_pattern[64] = {
     0, 2, 1, 0, 2, 1, 2, 1, 1, 2, 1, 2, 0, 1, 2, 1,
     0, 1, 2, 1, 0, 0, 2, 1, 1, 2, 0, 1, 2, 1, 1, 2,

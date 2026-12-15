@@ -1,4 +1,3 @@
-; the exports of rasapi32.dll of windows with their ordinals, less the ones that are not here yet.
 LIBRARY rasapi32.dll
 EXPORTS
     RasConnectionNotificationA @68

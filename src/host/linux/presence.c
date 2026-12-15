@@ -58,10 +58,7 @@ static bool system_image(const uint16_t *image, uint32_t chars)
     return true;
 }
 
-/*
- * Discord finds games in the command lines of /proc and matches the end of the first argument, backslashes and all,
- * as it does for Wine. a guest process with a window gets an idle host process named after its Windows path.
- */
+/* Presence clients match the guest path in argv[0], including backslashes. */
 static void start_shadow(Shadow *s, const uint16_t *image, uint32_t chars)
 {
     char path[1536];
@@ -83,7 +80,7 @@ static void start_shadow(Shadow *s, const uint16_t *image, uint32_t chars)
     close(fds[0]);
     if (r != 0) {
         close(fds[1]);
-        mime_warn("cannot show %s to Discord: %s", path, strerror(r));
+        mime_warn("cannot start presence helper for %s: %s", path, strerror(r));
         return;
     }
     s->host = pid;

@@ -3,7 +3,7 @@
  * are rows of a table the processes share, described in mime/etwshare.h, and the providers of ntdll write to the
  * sessions that enable them. real time sessions are read from their ring, file sessions from their log file, which holds the same
  * records, not the format of windows event trace logs. the kernel loggers and the sessions of other machines are not
- * available. the checks of the arguments, the modes and the errors were read from sechost.dll, build 26300.
+ * available.
  */
 #define MIME_BUILD_ADVAPI32 1
 #include "advapi32_private.h"

@@ -1,4 +1,3 @@
-; the ordinals of windows' d3d12.dll.
 LIBRARY d3d12.dll
 EXPORTS
     D3D12CreateAdditionalDevice @99 NONAME

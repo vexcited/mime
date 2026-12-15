@@ -1,4 +1,3 @@
-; the exports of vbscript.dll of windows with their ordinals.
 LIBRARY vbscript.dll
 EXPORTS
     DllCanUnloadNow @1

@@ -1,5 +1,5 @@
 ; the providers and the algorithm configuration of cng, which bcrypt resolves for itself and for the key storage
-; router of ncrypt. as on windows 11 26300.
+; router of ncrypt.
 
 [HKLM\SYSTEM\CurrentControlSet\Control\Cryptography]
 

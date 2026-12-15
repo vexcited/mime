@@ -1,8 +1,3 @@
-/*
- * groups guest Windows by AppUserModelID using mime's id, a dot and a filename-safe ID, matching desktop.c entries.
- * Windows without IDs use mime's id alone. com.canonical.Unity.LauncherEntry signals publish taskbar progress, badge
- * counts and attention requests to compatible desktops; attention also flashes the window.
- */
 #include "ui_internal.h"
 
 #include <ctype.h>

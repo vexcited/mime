@@ -1,5 +1,3 @@
-; the property system and the kinds of file types, as the SOFTWARE hive of the image 26300 has them.
-
 [HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PropertySystem]
 @="Microsoft Windows Property System"
 "FormatForDisplayHelper"="{82c588e7-e54b-408c-9f8c-6af9adf6f1e9}"

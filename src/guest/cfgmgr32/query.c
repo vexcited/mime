@@ -3,8 +3,6 @@
  * the kernel's device query driver, here the objects are the ones the other calls of this library know and the
  * filter runs in the caller.
  *
- * measured on windows 11 26100 for all of this unless a comment says read:
- *
  * - the objects of a device are every device with the root, of an interface every link, of the two class types the
  *   class keys by their guid in lower case, of a container the container ids of the devices. the type 0 and types
  *   past the last one give no object and no error.

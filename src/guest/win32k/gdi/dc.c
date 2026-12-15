@@ -110,7 +110,7 @@ void DcSelectDefaults(DC *dc)
  * gdi32 keeps the attributes of a device context in the memory of the program that owns it, 0x170 bytes the entry of
  * the handle points to, see gdi/shared.c. it reads them there, and writes most of them there without a call: the
  * colours, the modes, the brush, the pen and the font, the current position, the origins and the extents. measured on
- * windows 11 26100, and the offsets gdi32full 26300 reads agree:
+ * windows 11, and the offsets gdi32full reads agree:
  *
  *   0x10 the colour space          0x20 the transform, as floats  0x68 the mapping mode       0x6c the layout
  *   0x80 the size of the bitmap    0x98 what gdi32 changed        0xa0 the brush              0xa8 the pen
@@ -1965,7 +1965,7 @@ static RECT ordered(LONG left, LONG top, LONG right, LONG bottom)
 }
 
 /*
- * GrepSetBoundsRect of win32kfull 26300: the answer is the state before, enabled or not and empty or not, then
+ * GrepSetBoundsRect of win32kfull: the answer is the state before, enabled or not and empty or not, then
  * DCB_RESET empties the bounds, DCB_ACCUMULATE adds the rectangle in logical units, and DCB_ENABLE or DCB_DISABLE turn
  * the accumulation of what is drawn on or off. measured on windows.
  */

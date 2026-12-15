@@ -1,4 +1,3 @@
-; the exports of windows' d3d8.dll, with their ordinals. no 64-bit d3d8 exists to take them from.
 LIBRARY d3d8.dll
 EXPORTS
     Direct3D8EnableMaximizedWindowedModeShim=_Direct3D8EnableMaximizedWindowedModeShim@4 @1

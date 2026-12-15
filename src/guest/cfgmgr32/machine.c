@@ -2,7 +2,7 @@
  * machine handles and the calls that take one, and the devices and interfaces a program makes itself, which are keys
  * of the registry until a driver starts them.
  *
- * measured on windows 11 26100: CM_Connect_MachineW gives a handle for no name, an empty name and the computer's
+ * CM_Connect_MachineW gives a handle for no name, an empty name and the computer's
  * name with or without the leading backslashes, and CR_CALL_NOT_IMPLEMENTED for any other name, localhost and
  * addresses included. a call with such a handle or with none is the plain call.
  */

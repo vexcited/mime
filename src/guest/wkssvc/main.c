@@ -2,7 +2,7 @@
  * wkssvc.dll: the workstation service, LanmanWorkstation. It answers the calls of wkscli.dll over the named pipe
  * \PIPE\wkssvc, the interface of [MS-WKST], for the name and workgroup of the machine, its users, transports and
  * connections. Windows' service also drives the redirector, which Mime has no use for; the states, the controls and
- * the order of the start and the stop are those of wkssvc.dll of build 26300.
+ * the order of the start and the stop are those of wkssvc.dll.
  */
 #include "wkssvc_private.h"
 

@@ -124,7 +124,7 @@ const KEYBOARD_ATTRIBUTES *KeyboardAttributes(void)
  * maker its file would have, KBDNLSTABLES. the host gives the keys of its layout and no file. the layout files of
  * windows hold zero in both fields and no such table, but the japanese and korean ones: these two languages name the
  * file of the keyboard in the parameters of the port driver, and each such file has its own fields, listed here as
- * the files of windows 26300 carry them. a layout a program loads answers with the fields of its own file, layout.c.
+ * the files of windows carry them. a layout a program loads answers with the fields of its own file, layout.c.
  */
 typedef struct LAYOUT_FIELDS {
     PCWSTR File;
@@ -207,7 +207,7 @@ static LAYOUT_FIELDS layout_fields(HKL layout)
 }
 
 /*
- * GetKeyboardType, as win32kbase 26300 does it. the layout is the one of the foreground thread, whatever thread
+ * GetKeyboardType, as win32kbase does it. the layout is the one of the foreground thread, whatever thread
  * asks. 0 is the type of the keyboard: the one of that layout, or the
  * device's when the layout has none or has 81. 1 is the subtype of the layout in its low four bits under the
  * identifier of the maker, unless the table of the maker says 0 or 2 outright. 2 is the count of function keys of

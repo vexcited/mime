@@ -75,7 +75,6 @@
 
 [HKCU\Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings\{5.0\Cache,Cache}]
 
-; chrome and the shell read whether windows are translucent.
 [HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize]
 "EnableTransparency"=dword:00000001
 

@@ -1,8 +1,3 @@
-/*
- * resutils.dll, the helpers of the dlls that run resources of a cluster. there are no clusters here, so what the helpers
- * would work on is not there: a call that gives back a block or a handle gives none, a test is false, and the others say
- * they are not implemented. generated from the export table of windows, one function for each name.
- */
 #include <mime/win32/winbase.h>
 
 #define RESUTILS_EXPORT DECLSPEC_EXPORT

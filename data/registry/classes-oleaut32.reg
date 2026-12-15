@@ -1,6 +1,3 @@
-; the classes oleaut32 serves that mime did not list, the record info and the standard font and picture, as the
-; SOFTWARE hive of the image 26300 has them.
-
 [HKCR\CLSID\{0000002F-0000-0000-C000-000000000046}]
 @="CLSID_RecordInfo"
 [HKCR\CLSID\{0000002F-0000-0000-C000-000000000046}\InprocServer32]

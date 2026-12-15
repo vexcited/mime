@@ -1,4 +1,3 @@
-; the exports of atl.dll of windows with their ordinals.
 LIBRARY atl.dll
 EXPORTS
     AtlAdvise @10

@@ -1,5 +1,5 @@
 /*
- * palette objects, as gdi32 of 26300 asks for them and measured on windows. the display is true color: a palette
+ * palette objects, as gdi32 asks for them and measured on windows. the display is true color: a palette
  * selected into a dc only decides what PALETTEINDEX colors are, realizing maps nothing and the system palette is not
  * the device's.
  */

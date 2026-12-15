@@ -491,7 +491,7 @@ done:
 
 /*
  * the data crosses sealed by RtlEncryptMemory for the caller's logon session, padded to eight bytes with the count of
- * the padding in each of its bytes, read in CryptProtectDataNoUI of dpapi.dll. the session is the caller's, so the
+ * the padding in each of its bytes. the session is the caller's, so the
  * server opens and seals as the caller.
  */
 static DWORD session_crypt(BYTE *data, DWORD size, BOOL seal)

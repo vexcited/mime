@@ -1,4 +1,3 @@
-; the ordinals of windows' d3dcompiler_47.dll.
 LIBRARY d3dcompiler_47.dll
 EXPORTS
     D3DAssemble @1

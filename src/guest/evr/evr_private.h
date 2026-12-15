@@ -162,7 +162,7 @@ void EvrReferenceSourceRect(const MFVIDEOFORMAT *stream, const MFVIDEOFORMAT *re
 void EvrSourceAndDestRects(const MFVIDEOFORMAT *in, const MFVIDEOFORMAT *out, const MFVIDEOFORMAT *presentation,
                            const MFVideoNormalizedRect *zoom, const MFVideoNormalizedRect *rect, RECT *src, RECT *dst);
 /*
- * evr's own interfaces, read from evr.dll: the tearless window presenter the presenters hand their pictures to, and
+ * evr's own interfaces: the tearless window presenter the presenters hand their pictures to, and
  * the statistics of both.
  */
 typedef struct IEVRTearlessWindowPresenter9 IEVRTearlessWindowPresenter9;

@@ -74,7 +74,6 @@ static void start_workers(void)
 
 void NTAPI ExQueueWorkItem(PWORK_QUEUE_ITEM item, ULONG type)
 {
-    (void)type;
     if (__atomic_load_n(&g_started, __ATOMIC_ACQUIRE) != 2)
         start_workers();
     KIRQL irql;

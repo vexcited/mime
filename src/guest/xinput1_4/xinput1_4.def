@@ -1,4 +1,3 @@
-; the ordinals of xinput1_4.dll.
 LIBRARY xinput1_4.dll
 EXPORTS
     DllMain @1 PRIVATE

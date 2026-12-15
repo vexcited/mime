@@ -4,8 +4,7 @@
  *
  * a task is kept as windows keeps it: its xml, in the form taskxml.c writes, in a file of System32\Tasks named by its
  * path, and the keys of the task cache, the tree of its path with the id and the descriptor, the task's own key with
- * its path, its uri and DynamicInfo, which holds the time it was registered, the time it last ran and the result. what
- * the caller may do and what it reads back were measured, on windows 11 26300.
+ * its path, its uri and DynamicInfo, which holds the time it was registered, the time it last ran and the result.
  */
 #include "services.h"
 #include <mime/win32/rpc.h>
@@ -23,10 +22,8 @@
 #define TASK_ENUM_HIDDEN 0x1
 #define TASK_RUN_IGNORE_CONSTRAINTS 0x2
 
-#define TASK_LOGON_NONE 0
 #define TASK_LOGON_PASSWORD 1
 #define TASK_LOGON_S4U 2
-#define TASK_LOGON_INTERACTIVE_TOKEN 3
 #define TASK_LOGON_GROUP 4
 #define TASK_LOGON_SERVICE_ACCOUNT 5
 #define TASK_LOGON_INTERACTIVE_TOKEN_OR_PASSWORD 6

@@ -366,7 +366,7 @@ static BOOLEAN is_path_value(const VALUE_INFO *info)
 }
 
 /*
- * WerpInitRootPath of werkernel 26300. LiveKernelReportsQueueRoot names the registry key the reports are queued
+ * WerpInitRootPath of werkernel. LiveKernelReportsQueueRoot names the registry key the reports are queued
  * under, LiveKernelReportsPath the directory they are written to. \SystemRoot\LiveKernelReports stands for a path
  * that is not set.
  */
@@ -856,7 +856,7 @@ static BOOLEAN full_space_available(HANDLE full)
 /*
  * the key of a report: queue root, LiveKernelReports or FullLiveKernelReports, the component, the report id. a
  * volatile Busy key below it marks a report still being written, and a volatile LiveReportPending key under the
- * root tells the service of it, the default of the staged feature of 26300 that replaced a flush of the key.
+ * root tells the service of it, the default of the staged feature that replaced a flush of the key.
  */
 static NTSTATUS create_report_key(PCWSTR kind, BOOLEAN is_full, PCWSTR component, PCWSTR id, PHANDLE report)
 {
@@ -1122,7 +1122,7 @@ static NTSTATUS wait_for_system_error_handler(LONG milliseconds)
 }
 
 /*
- * WerpSubmitReport of werkernel 26300: the Busy key goes, the service is started and waited for with the timeouts
+ * WerpSubmitReport of werkernel: the Busy key goes, the service is started and waited for with the timeouts
  * of SystemErrorPortTimeouts, and the component and the report id are sent to its port, which only the system
  * account may serve. STATUS_TIMEOUT stands for a service that did not start or did not take the report.
  */

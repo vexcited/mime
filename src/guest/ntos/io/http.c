@@ -3,7 +3,6 @@
  * makes server sessions and url groups and puts url prefixes in them, a request queue handle receives requests and
  * sends responses. the connections, the parser and the responses are in httpnet.c, the prefixes in httpurl.c.
  *
- * the layouts of what the controls carry are Windows' own, learned from httpapi.dll and http.sys, in both widths.
  * a 32-bit process is told by the machine of its process.
  */
 #include "http_p.h"

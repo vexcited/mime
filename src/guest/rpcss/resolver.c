@@ -6,7 +6,6 @@
 /* the resolver's statuses, winerror's OR_ codes. */
 #define OR_INVALID_OXID 1910
 #define OR_INVALID_OID 1911
-#define OR_INVALID_SET 1912
 
 /* the bits of OXID_INFO.dwFlags rpcss checks: which apartment the oxid belongs to. */
 #define OXIDF_STA 0x00800000
@@ -52,7 +51,7 @@ struct RS_PROCESS {
 
 #define PROCESS_MAGIC 0x43505352 /* "RSPC" */
 
-/* the period combase pings at, in seconds, as rpcss of 26300 answers Connect. */
+/* the period combase pings at, in seconds, as rpcss answers Connect. */
 #define BASE_TIMEOUT 360
 #define MAX_RESERVED_IDS 10
 
@@ -85,7 +84,7 @@ static const struct {
 /*
  * the descriptors Connect hands a process, in rpcss's order: the launch and access permissions rpcss uses when the
  * registry has none, then the machine launch and access restrictions and the default access restrictions, which come
- * from HKLM\SOFTWARE\Microsoft\Ole. the first two are the bytes rpcss of 26300 answers.
+ * from HKLM\SOFTWARE\Microsoft\Ole. the first two are the bytes rpcss answers.
  */
 static const BYTE g_noreg_launch_permissions[] = {
     0x01, 0x00, 0x04, 0x80, 0x5c, 0x00, 0x00, 0x00, 0x6c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00,
@@ -794,7 +793,6 @@ BOOL RsOxidBinding(UINT64 oxid, WCHAR *out, SIZE_T chars)
     return found;
 }
 
-/* the checks rpcss makes of what a server says of an apartment, read from _ServerAllocateOXIDAndOIDs of 26300. */
 static BOOL info_valid(const OXID_INFO *info)
 {
     ULONG kind = info->dwFlags & OXIDF_KINDS;

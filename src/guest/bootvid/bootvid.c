@@ -25,7 +25,7 @@
 #define GRAPH_COLOR_DONT_CARE 0x0007
 #define GRAPH_MODE 5
 
-/* the hal routines the library asks, by their place in the private dispatch table of windows 26300. */
+/* the hal routines the library asks, by their place in the private dispatch table of windows. */
 #define HAL_FIND_BUS_ADDRESS_TRANSLATION 9
 #define HAL_RESET_DISPLAY 10
 #define HAL_QUERY_IO_PORT_ACCESS_SUPPORTED 44
@@ -211,7 +211,6 @@ static BOOLEAN hal_boolean(ULONG routine)
     return ask && ask();
 }
 
-/* VgaInterpretCmdStream of BOOTVID 26300. */
 static BOOLEAN run_program(const USHORT *at)
 {
     for (USHORT command = *at; command != END_PROGRAM; command = *at) {
@@ -270,7 +269,7 @@ static BOOLEAN run_program(const USHORT *at)
 }
 
 /*
- * VgaIsPresent of BOOTVID 26300: an adapter is there when the read map and bit mask registers of the graphics
+ * VgaIsPresent of BOOTVID: an adapter is there when the read map and bit mask registers of the graphics
  * controller and the memory mode of the sequencer keep what is written to them. what was in them is put back. a
  * machine without the adapter reads all ones from these ports and fails the first test.
  */
@@ -342,7 +341,7 @@ static PVOID map_translated(PHYSICAL_ADDRESS address, ULONG space, SIZE_T size)
 }
 
 /*
- * VidInitialize of BOOTVID 26300. phase 0 and the hibernation resume, phase -1, look for the adapter at the ports
+ * VidInitialize of BOOTVID. phase 0 and the hibernation resume, phase -1, look for the adapter at the ports
  * and the memory every pc has them at. later phases ask the hal for each bus that translates them. without an
  * adapter the answer is no, and the kernel then leaves every other routine here alone.
  */
@@ -547,7 +546,7 @@ static void blit(ULONG x, ULONG y, ULONG width, ULONG height, const UCHAR *buffe
 }
 
 /*
- * RleBitBlt of BOOTVID 26300: a run length coded picture of four bits a pixel, drawn from its bottom row up. a
+ * RleBitBlt of BOOTVID: a run length coded picture of four bits a pixel, drawn from its bottom row up. a
  * count and a byte of two colors is a run, a zero count leads an end of row, the end of the picture, a move, or
  * pixels given one by one and padded to a word.
  */

@@ -353,7 +353,7 @@ static int WSPAPI wsp_ioctl(SOCKET s, DWORD code, LPVOID in, DWORD in_size, LPVO
         return 0;
     }
     /*
-     * ws2_32's WSASendMsg is this control on the base provider. read from WSPIoctl of mswsock 26100: the output is
+     * ws2_32's WSASendMsg is this control on the base provider. the output is
      * zeroed first, a missing input is WSAEFAULT, and a failed send is not a failed control, its error is the output
      * and the control succeeds with 4 bytes.
      */

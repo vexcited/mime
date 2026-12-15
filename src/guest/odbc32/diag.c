@@ -70,7 +70,7 @@ int OdbcMessage(enum OdbcError error, PWSTR buffer, int size)
     return _snwprintf(buffer, size, L"%ls%ls", g_prefix, g_errors[error].text);
 }
 
-/* the class and subclass origin of a record, read from odbc32's string table. */
+/* the class and subclass origin of a record. */
 static PCWSTR OdbcOrigin(PCWSTR state)
 {
     return state[0] == 'I' && state[1] == 'M' ? L"ODBC 3.0" : L"ISO 9075";

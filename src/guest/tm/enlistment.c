@@ -44,7 +44,7 @@ static void remove_enlistment_counts(PKENLISTMENT enlistment)
 }
 
 /*
- * TmpFinalizeEnlistment of tm.sys 26300: the enlistment has nothing more to hear and leaves its transaction and
+ * TmpFinalizeEnlistment of tm.sys: the enlistment has nothing more to hear and leaves its transaction and
  * its resource manager. called with its mutex held, which is let go of meanwhile and held again on return.
  */
 void TmpFinalizeEnlistment(PKENLISTMENT enlistment)
@@ -169,7 +169,7 @@ typedef struct TM_RESPONSE {
     ULONG Finalize;
 } TM_RESPONSE;
 
-/* TmpProcessNotificationResponse of tm.sys 26300. the action runs once every enlistment that was told answered. */
+/* TmpProcessNotificationResponse of tm.sys. the action runs once every enlistment that was told answered. */
 static NTSTATUS process_response(PKENLISTMENT enlistment, PLARGE_INTEGER clock, const TM_RESPONSE *responses,
                                  ULONG count)
 {
@@ -538,7 +538,7 @@ static void delegate_disconnect(PKENLISTMENT enlistment)
 }
 
 /*
- * TmpRmDisconnectTransaction of tm.sys 26300: the enlistment lost its resource manager. a transaction whose
+ * TmpRmDisconnectTransaction of tm.sys: the enlistment lost its resource manager. a transaction whose
  * superior goes after the prepare is in doubt. any other is rolled back when that is still possible.
  */
 void TmpRmDisconnectTransaction(PKENLISTMENT enlistment)
@@ -625,7 +625,7 @@ static BOOLEAN mask_is_valid(ULONG options, ULONG mask)
 }
 
 /*
- * TmpInitializeEnlistment of tm.sys 26300. the transaction joins the transaction manager of the first resource
+ * TmpInitializeEnlistment of tm.sys. the transaction joins the transaction manager of the first resource
  * manager that enlists in it. the object is clear, and its state stays clear until it holds its references.
  */
 static NTSTATUS initialize_enlistment(PKENLISTMENT enlistment, PKRESOURCEMANAGER rm, PKTRANSACTION tx, ULONG options,

@@ -1,4 +1,3 @@
-; the exports of avifil32.dll of windows with their ordinals.
 LIBRARY AVIFIL32.dll
 EXPORTS
     AVIBuildFilter=AVIBuildFilterA @1

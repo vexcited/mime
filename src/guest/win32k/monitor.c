@@ -321,7 +321,7 @@ enum { MDT_EFFECTIVE_DPI, MDT_ANGULAR_DPI, MDT_RAW_DPI };
 
 /*
  * the dcs xxxEnumDisplayMonitors takes are the ones of its cache, from GetDC, GetWindowDC, BeginPaint or
- * CreateDC of DISPLAY. a memory dc or one of a single monitor fails it, measured on windows 11 26100.
+ * CreateDC of DISPLAY. a memory dc or one of a single monitor fails it.
  */
 static DC *enum_dc(HDC hdc)
 {
@@ -460,11 +460,11 @@ BOOL NTAPI NtUserGetHDevName(HMONITOR monitor, PWSTR user_name)
 /*
  * NtUserGetDpiForMonitor. the effective dpi is the monitor's for a per monitor aware thread, the system's for a
  * system aware one and 96 for the others. the raw and the angular dpi come from the size in the edid, and are scaled
- * to what the thread sees unless it is per monitor aware. measured on windows 11 26100: an 800 by 600 panel whose
+ * to what the thread sees unless it is per monitor aware. an 800 by 600 panel whose
  * edid says 500 by 310 mm in its timing and 50 by 30 cm in its basic block has a raw dpi of 40 by 49, cut from the
  * millimetres, and an angular one of 39 by 49, rounded from the centimetres and taken to 96 of 100. a monitor
  * without an edid fails the raw dpi with ERROR_NOT_SUPPORTED and has 96 as its angular one, but every monitor of
- * mime has one. win32kbase 26300 has FillDpiInfo derive the angular dpi from the raw one by 20000 over 26880
+ * mime has one. win32kbase has FillDpiInfo derive the angular dpi from the raw one by 20000 over 26880
  * instead, which the reference machine does not show.
  */
 BOOL NTAPI NtUserGetDpiForMonitor(HMONITOR monitor, ULONG type, UINT *user_x, UINT *user_y)

@@ -624,8 +624,7 @@ static BOOL digest_emit(DIGEST *d, const BYTE *data, DWORD length)
 }
 
 /*
- * the digest of a program as the authenticode hash of the certificate stores takes it (read from imagehlp.dll of
- * build 26300). The bytes go out in this order: everything before the NT headers, a copy of the NT headers in
+ * the digest of a program as the authenticode hash of the certificate stores takes it. The bytes go out in this order: everything before the NT headers, a copy of the NT headers in
  * which the checksum, the certificate entry, and unless the level asks for them the resource entry, the size of
  * the image and of the initialized data are zeroed, the section table with the entries that depend on what
  * was left out zeroed, and the data of the sections in the order of the table.

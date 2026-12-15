@@ -141,7 +141,7 @@ HANDLE NTAPI NtUserGetProp(HWND hwnd, ATOM atom)
 }
 
 /*
- * SetPropW and GetPropW of user32 26300 pass a name as it is, and the kernel finds or makes its global atom: the
+ * SetPropW and GetPropW of user32 pass a name as it is, and the kernel finds or makes its global atom: the
  * same one GlobalFindAtom gives RemoveProp.
  */
 BOOL NTAPI NtUserSetProp2(HWND hwnd, PUNICODE_STRING user_name, HANDLE data)

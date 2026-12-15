@@ -1,4 +1,3 @@
-; the exports of Wldap32.dll of windows with their ordinals, less the ones that are not here yet.
 LIBRARY Wldap32.dll
 EXPORTS
     LdapGetLastError @16

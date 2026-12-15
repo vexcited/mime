@@ -14,7 +14,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 }
 
 /*
- * measured on windows 11 26100, the same in both widths: any flag is ERROR_INVALID_FLAGS and leaves the reboot answer
+ * measured on windows 11, the same in both widths: any flag is ERROR_INVALID_FLAGS and leaves the reboot answer
  * alone, which is then cleared, a set that is none is ERROR_INVALID_HANDLE and a device that is not of the set
  * ERROR_INVALID_PARAMETER. what follows is documented and not measured, as it needs a device to remove: a caller that
  * is no administrator gets ERROR_ACCESS_DENIED, a 32-bit one on a 64-bit system ERROR_IN_WOW64, and the device goes
@@ -76,7 +76,7 @@ static BOOL device_with_id(PCWSTR id)
 }
 
 /*
- * measured on windows 11 26100: a 32-bit caller gets ERROR_IN_WOW64 before anything is looked at, a flag that is none
+ * a 32-bit caller gets ERROR_IN_WOW64 before anything is looked at, a flag that is none
  * ERROR_INVALID_FLAGS, a missing or empty id or no inf ERROR_INVALID_PARAMETER, all three leaving the reboot answer
  * alone, and an inf that is not there ERROR_FILE_NOT_FOUND. no present device with the id is ERROR_NO_SUCH_DEVINST with
  * the reboot answer cleared. a device that has the id gets no driver: no driver package installs here, which windows

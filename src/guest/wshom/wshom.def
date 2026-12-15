@@ -1,4 +1,3 @@
-; the exports of wshom.ocx of windows with their ordinals.
 LIBRARY wshom.ocx
 EXPORTS
     DllCanUnloadNow @1

@@ -33,7 +33,7 @@ static RPC_STATUS endpoints(BOOL add)
 }
 
 /*
- * as NgcServiceStartRpcServer of windows 11 26300 for the key storage interface: local callers that authenticated,
+ * as NgcServiceStartRpcServer of windows 11 for the key storage interface: local callers that authenticated,
  * 1234 calls at most, a dynamic endpoint of ncalrpc the endpoint mapper tells, and a descriptor that lets everyone
  * and the application packages call. windows makes an interface group of this and seven other interfaces, which
  * mime does not serve.

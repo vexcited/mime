@@ -488,7 +488,6 @@ static void remove_toasts(const MimeShellToast *c)
     }
 }
 
-/* publishes launcher properties through Unity-compatible signals used by Plasma and other docks. */
 static void run_launcher(const MimeLauncherUpdate *u)
 {
     sd_bus_message *m;

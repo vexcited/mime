@@ -25,7 +25,6 @@ static const DEVPROPKEY g_first[] = {
     {{0xA45C254E, 0xDF1C, 0x4EFD, {0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0}}, 20},
 };
 
-/* the names of the keys, from the table of devmgr.dll of windows 11 26300 and its strings. */
 static const struct {
     DEVPROPKEY Key;
     const WCHAR *Name;

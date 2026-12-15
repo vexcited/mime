@@ -37,7 +37,7 @@ static LONG scale(LONG v, UINT dpi)
 /* ------------------------------------------------------------------ metrics */
 
 /*
- * ThemeGetSystemMetricsForDpi of uxtheme 26300: a themed program sees SM_CXSIZE as the height of a caption button in
+ * ThemeGetSystemMetricsForDpi of uxtheme: a themed program sees SM_CXSIZE as the height of a caption button in
  * the ratio of the buttons of the style, 36 to 22. a small button stays square.
  */
 LONG FrameThemedButtonWidth(UINT dpi)
@@ -66,7 +66,7 @@ void FrameGetMetrics(DWORD style, DWORD ex_style, UINT dpi, FRAME_METRICS *m)
         /*
          * any caption window gets the sizing border and the padded border, sizable or not, a thick frame alone one pixel
          * less, the border it has not. only those have an invisible band out of the frame the dwm shows. measured on
-         * windows 11 26100, as AdjustWindowRectEx of user32 has it.
+         * windows 11, as AdjustWindowRectEx of user32 has it.
          */
         if (caption)
             m->Border = MetricsGet(SM_CXFRAME, dpi) + MetricsGet(SM_CXPADDEDBORDER, dpi);
@@ -82,14 +82,14 @@ void FrameGetMetrics(DWORD style, DWORD ex_style, UINT dpi, FRAME_METRICS *m)
         /* the dwm makes the buttons of a tool window square, 21/22 of its caption. */
         m->ButtonWidth = (ex_style & WS_EX_TOOLWINDOW) ? (m->Caption * 21 + 11) / 22 : scale(46, dpi);
         /*
-         * GetEffectiveCornerStyle and GetRadiusFromCornerStyle of udwm 26100: a window with a frame is round by 8 pixels
+         * GetEffectiveCornerStyle and GetRadiusFromCornerStyle of udwm: a window with a frame is round by 8 pixels
          * at 96 dpi, a tool window with a caption by 4. windows draws them square without a gpu.
          */
         m->CornerRadius = scale((ex_style & WS_EX_TOOLWINDOW) && caption ? 4 : 8, dpi);
         return;
     }
     /*
-     * a child window has the frame of a top level one, measured on windows 11 26100, and the edges of
+     * a child window has the frame of a top level one, and the edges of
      * WS_EX_CLIENTEDGE and WS_EX_STATICEDGE inside it. a top level window without a frame keeps the edges too.
      */
     if (caption)
@@ -289,7 +289,7 @@ static LONG caption_buttons_left(WND *w)
 }
 
 /*
- * the icon uxtheme shows in the caption of a child window, AcquireFrameIcon and _GetWindowIcon of uxtheme 26300: its
+ * the icon uxtheme shows in the caption of a child window, AcquireFrameIcon and _GetWindowIcon of uxtheme: its
  * own, then its class's, then the logo of windows unless it has a modal dialog frame.
  */
 static HICON child_icon(WND *w)
@@ -336,7 +336,7 @@ ULONG FrameGetDragRects(WND *w, RECT *rects, ULONG max)
 }
 
 /*
- * CThemeWnd::GetTitleBarInfoEx of uxtheme 26300 answers for a child window with a caption. it clears the first four
+ * CThemeWnd::GetTitleBarInfoEx of uxtheme answers for a child window with a caption. it clears the first four
  * states after it set the one of the title bar, and calls a button that is neither empty nor disabled pressed.
  */
 static void child_title_bar_info(WND *w, const FRAME_METRICS *m, TITLEBARINFOEX *info)
@@ -369,7 +369,7 @@ static void child_title_bar_info(WND *w, const FRAME_METRICS *m, TITLEBARINFOEX 
 }
 
 /*
- * a window without a caption, xxxGetTitleBarInfoEx and xxxCalcCaptionButton of win32kfull 26300: the title bar is
+ * a window without a caption, xxxGetTitleBarInfoEx and xxxCalcCaptionButton of win32kfull: the title bar is
  * invisible and empty, and each button gets the place a caption would give it inside the borders of the window, the
  * help button without WS_EX_CONTEXTHELP the window inside its borders. the dwm answers a top level window with a
  * thick frame with no buttons.
@@ -452,7 +452,7 @@ void FrameGetTitleBarInfo(WND *w, TITLEBARINFOEX *info)
 /* ------------------------------------------------------------------ hit testing */
 
 /*
- * the buttons of the caption of a child window, _GetNcBtnHitTestRect of uxtheme 26300: from the frame to the last line
+ * the buttons of the caption of a child window, _GetNcBtnHitTestRect of uxtheme: from the frame to the last line
  * of the caption, the close button out to the frame, the minimize and help buttons a pixel to the left, the maximize
  * and help buttons one to the right, and the system menu from the frame through the icon. HTNOWHERE off them.
  */
@@ -837,7 +837,7 @@ BOOLEAN FrameDrawScrollPart(SURFACE *s, const REGION *clip, const RECT *r, int p
 /* ------------------------------------------------------------------ painting */
 
 /*
- * what the frame draws when the style has no value: the caption of windows 11, measured on windows 11 26100. the text
+ * what the frame draws when the style has no value: the caption of windows 11. the text
  * of an inactive window is 40% of the active one over the caption.
  */
 #define CAPTION_COLOR RGB(0xF3, 0xF3, 0xF3)
@@ -1211,7 +1211,7 @@ static LONG grid_source(LONG d, LONG size, LONG from, LONG to, LONG a, LONG b, B
 }
 
 /*
- * HitTest9Grid of uxtheme 26300 for a fixed frame: on the border of a box less its margins, inclusive at the left
+ * HitTest9Grid of uxtheme for a fixed frame: on the border of a box less its margins, inclusive at the left
  * and the top. a left margin of 0 beside a right one, or a top margin of 0 above a bottom one, has no edge.
  */
 static BOOLEAN grid_border(POINT p, LONG width, LONG height, const MimeMsstylesMargins *mm)
@@ -1226,7 +1226,7 @@ static BOOLEAN grid_border(POINT p, LONG width, LONG height, const MimeMsstylesM
 }
 
 /*
- * a sizable caption, HitTestTemplate and _HitTestResizingTemplate of uxtheme 26300: the opaque pixels of the sizing
+ * a sizable caption, HitTestTemplate and _HitTestResizingTemplate of uxtheme: the opaque pixels of the sizing
  * template of the style, laid over the caption as it is drawn, resize the window, by the content margins of the
  * template from its edges, inclusive at the left and the top. anywhere else is the caption.
  */
@@ -1256,7 +1256,7 @@ static LRESULT caption_template_hit(POINT wp, LONG width, LONG top, BOOLEAN tool
 }
 
 /*
- * CThemeWnd::NcHitTest and NcBackgroundHitTest of uxtheme 26300 for a child window with a caption: the buttons and the
+ * CThemeWnd::NcHitTest and NcBackgroundHitTest of uxtheme for a child window with a caption: the buttons and the
  * system menu, then the part of the frame under the point. a sizable caption follows its template, the sides are
  * the edges whole and the bottom has corners as wide as a scroll bar. a fixed frame is a border on the sizing
  * margins of its part laid over the window and a client area inside them, and its caption is the caption all over.
@@ -1293,8 +1293,8 @@ static LRESULT themed_child_hit(WND *w, POINT wp, const FRAME_METRICS *m, UINT d
 }
 
 /*
- * the frame uxtheme draws around a child window with a caption, CThemeWnd::NcPaint and NcPaintCaption of uxtheme
- * 26300: the frame parts, the caption over them, the caption buttons, the title and the icon. FALSE without the style.
+ * the frame uxtheme draws around a child window with a caption, CThemeWnd::NcPaint and NcPaintCaption of uxtheme:
+ * the frame parts, the caption over them, the caption buttons, the title and the icon. FALSE without the style.
  */
 static BOOLEAN paint_child_caption(WND *w, SURFACE *s, const REGION *clip, POINT origin, const FRAME_METRICS *m,
                                    UINT dpi, BOOLEAN active)
@@ -1404,7 +1404,7 @@ static void paint_client_edge(WND *w, SURFACE *s, const REGION *clip, RECT r)
 }
 
 /*
- * the frame win32k draws around a child window that uxtheme does not theme, measured on windows 11 26100: the raised
+ * the frame win32k draws around a child window that uxtheme does not theme: the raised
  * edge of a window edge, then the active or inactive border of a thick frame or the face of a dialog frame. a border
  * alone is a line of the window frame color.
  */
@@ -1794,7 +1794,7 @@ void FrameCompose(WND *w, SURFACE *dst, const RECT *area)
     BOOLEAN sheet = with_margins && (margins[0] < 0 || margins[1] < 0 || margins[2] < 0 || margins[3] < 0);
     FRAME_COLORS colors;
     frame_colors(w, &colors);
-    /* glass is white in light mode, where the caption is a grey. measured on windows 11 26100. */
+    /* glass is white in light mode, where the caption is a grey. */
     ULONG custom;
     BOOLEAN white = !dark_frame(w) && !dwm_color(w, L"DwmCaptionColor", &custom);
     ULONG frame = (white ? 0xFFFFFFu : ColorToPixel(colors.Caption)) | 0xFF000000u;

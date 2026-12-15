@@ -1,5 +1,5 @@
 /*
- * what win32k shares with user32, as windows 11 26300 does, measured there. user32 connects to server dll 3 of csrss
+ * what win32k shares with user32, as windows 11 does, measured there. user32 connects to server dll 3 of csrss
  * when it loads, with 0x248 bytes: a version, then the 0x240 bytes it keeps as gSharedInfo. on windows winsrv passes
  * them to NtUserProcessConnect, and win32k maps two sections read-only in the client during that call and fills the
  * bytes with addresses in them:
@@ -47,7 +47,7 @@ typedef struct USER_CELL {
 /*
  * the display information and the monitors, as user32 reads them for MonitorFromPoint, MonitorFromRect,
  * MonitorFromWindow, GetMonitorInfo and the screen metrics without a call, laid out after SetMonitorData and
- * zzzUpdateUserScreen of win32kbase 26300: the count of visible monitors, the primary, the first, the virtual
+ * zzzUpdateUserScreen of win32kbase: the count of visible monitors, the primary, the first, the virtual
  * screen. a monitor is its handle, itself, the next, MONF_* flags, its rectangle and work area, its dpi, the
  * largest dpi of all monitors, the dpi again and its rectangle on the device. what points is an offset in the
  * section. the reference had its monitors at 0x6ff0, 0x7060 and 0x70d0, mime keeps its own after the heap.
@@ -99,13 +99,13 @@ static void cells(PUCHAR base, const USER_CELL *cell, ULONG count)
 }
 
 /*
- * dwKeyCache and dwAsyncKeyCache of the server information, at 0x1b48 and 0x1b4c in 26300. GetKeyState and
+ * dwKeyCache and dwAsyncKeyCache of the server information, at 0x1b48 and 0x1b4c. GetKeyState and
  * GetAsyncKeyState of user32 answer the keys below 0x20, the mouse buttons and the modifiers among them, from a
  * cache in the client information of the thread while its own counter there equals this one, with no call. win32k
  * does not fill that cache, whose counters stay zero: these are never zero, so user32 always asks.
  */
 /*
- * the foreground window at 0x1de0 of the server information, which GetForegroundWindow of user32 26300 reads through
+ * the foreground window at 0x1de0 of the server information, which GetForegroundWindow of user32 reads through
  * ABI_Get_ForegroundWindow of win32u with no call. it stayed null, so no program ever saw itself in the foreground.
  */
 void UserSharedForeground(HWND window)
@@ -121,7 +121,7 @@ void UserSharedEventHooks(ULONG mask)
 }
 
 /*
- * the metrics that depend on the dpi, which user32 26300 answers GetSystemMetrics and GetSystemMetricsForDpi from
+ * the metrics that depend on the dpi, which user32 answers GetSystemMetrics and GetSystemMetricsForDpi from
  * with no call: 30 of them for each of 18 dpis, the system dpi first, then 96 to 480 by steps of 24, see
  * GetDpiCacheIndex. an entry of -1 makes user32 call NtUserEnsureDpiDepSysMetCacheForPlateau. win32kbase fills them
  * with ScaleSystemMetricForDPIWithoutCache, which is what MetricsGetFor follows. the reference machine had no
@@ -344,7 +344,7 @@ void UserSharedInitialize(void)
 
 /*
  * user32 asks for the library of the registered api hook before it calls a hooked function, while the server
- * information says one is registered, xxxLoadUserApiHook of win32kfull 26300. the hook is the one of the themes,
+ * information says one is registered, xxxLoadUserApiHook of win32kfull. the hook is the one of the themes,
  * ThemeInitApiHook of uxtheme in the system directory, which ClientLoadLibrary has user32 load and call. a process
  * is asked once: a second thread that asks while the first loads it gets FALSE and calls the functions unhooked.
  */

@@ -231,7 +231,7 @@ BRUSH *GdiCreateSystemBrush(COLORREF color, int sys_color)
     return b;
 }
 
-/* hbrGray of LW_BrushInit in win32kfull 26300: a monochrome 8 by 8 pattern of rows 0x55 and 0xaa, public. */
+/* hbrGray of LW_BrushInit in win32kfull: a monochrome 8 by 8 pattern of rows 0x55 and 0xaa, public. */
 BRUSH *GdiCreateGrayBrush(void)
 {
     SURFACE *pattern = SurfaceCreate(8, 8, 1, 0);

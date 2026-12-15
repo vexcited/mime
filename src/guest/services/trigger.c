@@ -1,5 +1,5 @@
 /*
- * the start triggers of services that fire when a client asks for a network endpoint. read from windows 11 26300: a
+ * the start triggers of services that fire when a client asks for a network endpoint. a
  * trigger is a key TriggerInfo\<n> of the service with the values Type, Action, GUID, Data<i> and DataType<i>. the
  * manager lists the ones of type 6 as keys named by their data below
  * HKLM\Software\Microsoft\Windows\CurrentVersion\NetworkServiceTriggers\Triggers\<GUID>, where the endpoint mapper
@@ -15,9 +15,8 @@
  * and the broker answered with a wnf state name the manager waits on through EACreateAggregateEvent of
  * EventAggregation.dll. dab.dll, the server of dabrpc, consumes the providers in a real time tracing session of its
  * own, StartTraceW, EnableTraceEx2 and ProcessTrace, and publishes the state when an event matches. the
- * pending call completes once the started service registers its endpoint. mime has neither real time sessions nor
- * the broker, so the mapper raises the event over the interface of trigger_idl.py instead: one call over
- * ncalrpc:[sctrigger] that returns when the services the trigger starts are running.
+ * pending call completes once the started service registers its endpoint.
+ * Mime uses ncalrpc:[sctrigger] to wait for the triggered services.
  */
 #include "services.h"
 #include <mime/win32/rpc.h>
@@ -43,7 +42,7 @@ typedef struct TRIGGER {
 static TRIGGER *g_triggers;
 
 /*
- * the custom triggers, each an etw provider whose events start the service. as UBPM of windows 11 26300, which keeps the
+ * the custom triggers, each an etw provider whose events start the service. as UBPM of windows 11, which keeps the
  * real-time session "UBPM" with every such provider enabled at all levels and keywords, the manager reads them in a
  * session of that name. a provider ntdll also publishes through a wnf name is followed there too: WNF_WER_SERVICE_START
  * has subscribers on windows while WerSvc is stopped, and SignalStartWerSvc updates it before it writes its event.

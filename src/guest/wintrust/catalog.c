@@ -307,7 +307,7 @@ static BOOL file_hash(const BYTE *bytes, DWORD size, BYTE *hash, DWORD hash_size
 }
 
 /*
- * measured on windows 11 26100: with no buffer the size comes back, the call succeeds and the last error says the
+ * with no buffer the size comes back, the call succeeds and the last error says the
  * buffer is too small. a buffer that is too small fails with that error and the size. a context acquired for sha256
  * hashes with it, 32 bytes, and no context or the older call hashes with sha1.
  */

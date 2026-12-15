@@ -15,7 +15,7 @@ typedef struct NETBT_DEVICE {
     BOOLEAN Export;
 } NETBT_DEVICE;
 
-/* The answer of IOCTL_NETBT_GET_WINS_ADDR, as NbtQueryWinsSettings of netbt.sys 26300 fills it. */
+/* The answer of IOCTL_NETBT_GET_WINS_ADDR, as NbtQueryWinsSettings of netbt.sys fills it. */
 typedef struct NETBT_WINS_SETTINGS {
     ULONG Primary;
     ULONG Secondary;
@@ -38,7 +38,7 @@ BOOLEAN IopIsNetbt(PFILE_OBJECT file)
 }
 
 /*
- * Measured on Windows 11 26100. The control is of method out direct and the driver writes through the mdl, so the
+ * The control is of method out direct and the driver writes through the mdl, so the
  * caller is told a length of zero whatever was written. A buffer shorter than the two servers of the first version is
  * an invalid device request. One shorter than 60 bytes gets those two only. The three bytes after the netbios flag are
  * left as they were. A failure does not reach the status block.

@@ -1,5 +1,5 @@
 /*
- * Windows.Foundation.Metadata.ApiInformation. contracts are present up to the versions windows 11 build 26300 has,
+ * Windows.Foundation.Metadata.ApiInformation. contracts are present up to the versions windows 11 has,
  * types when combase activates them, and members only where the class here has them.
  */
 #include "combase_private.h"
@@ -35,7 +35,7 @@ static BOOL same(HSTRING string, LPCWSTR text)
     return length == wcslen(text) && !memcmp(raw, text, length * sizeof(WCHAR));
 }
 
-/* the highest version windows 11 build 26300 has, 0 for a contract it lacks. */
+/* the highest version windows 11 has, 0 for a contract it lacks. */
 static UINT16 contract_version(HSTRING contract)
 {
     static const struct {

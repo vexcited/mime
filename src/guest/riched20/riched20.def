@@ -1,4 +1,3 @@
-; the exports of windows' riched20.dll, with their ordinals.
 LIBRARY riched20.dll
 EXPORTS
     IID_IRichEditOle @2 DATA

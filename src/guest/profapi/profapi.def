@@ -1,4 +1,3 @@
-; the exports of profapi.dll of windows, which has ordinals only.
 LIBRARY profapi.dll
 EXPORTS
     CreateEnvBlock @101 NONAME

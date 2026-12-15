@@ -108,7 +108,6 @@ WINOLEAPI HRESULT WINAPI CoInitializeEx(void *reserved, DWORD flags)
     }
     t->Sta = sta;
     t->ComInits = 1;
-    /* windows marks every multithreaded apartment thread with both 0x100 and 0x40, Chromium tells them apart so. */
     t->ApartmentFlags |= OLE_TLS_LOCALTID;
     if (!sta)
         t->ApartmentFlags |= OLE_TLS_MULTITHREADED | OLE_TLS_DISABLE_OLE1DDE;

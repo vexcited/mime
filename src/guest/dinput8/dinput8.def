@@ -1,4 +1,3 @@
-; the ordinals of windows' dinput8.dll.
 LIBRARY dinput8.dll
 EXPORTS
     DirectInput8Create @1

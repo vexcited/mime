@@ -40,7 +40,7 @@ static BOOL balloon_icon_fits(const NOTIFYICONDATAW *data)
 }
 
 /*
- * Shell_NotifyIconW of shell32 26300: the request goes to the taskbar of the shell, and the answer is whether it
+ * Shell_NotifyIconW of shell32: the request goes to the taskbar of the shell, and the answer is whether it
  * took it. a size that is none of the known ones is the first one, and the flags a size cannot carry are dropped.
  * every refusal leaves E_FAIL as the last error.
  */

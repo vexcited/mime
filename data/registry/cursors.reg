@@ -1,7 +1,3 @@
-; the cursor scheme of a new account and the schemes windows offers, as the hives of the 26300.9457 image have them.
-; win32k loads the files the user's values name into the system cursors, see guest/win32k/cursor.c. an empty value keeps the
-; cursor of user32.
-
 [HKCU\Control Panel\Cursors]
 "AppStarting"=expand:"%SystemRoot%\\cursors\\aero_working.ani"
 "Arrow"=expand:"%SystemRoot%\\cursors\\aero_arrow.cur"

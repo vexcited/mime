@@ -2,7 +2,7 @@
 #include <mime/win32/winbase.h>
 
 /*
- * GlobalsStartup of uxtheme 26300 keeps the file name of the program when the library loads. the first window call
+ * GlobalsStartup of uxtheme keeps the file name of the program when the library loads. the first window call
  * of a process loads this library as the api hook, and GetModuleFileNameW leaves no error behind: that call returns
  * with a last error of 0 on windows, whatever it was before. measured there with a write breakpoint on the field.
  */

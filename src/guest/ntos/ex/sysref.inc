@@ -1,4 +1,3 @@
-/* generated from the answers of windows 11 26300. */
 [[maybe_unused]] static const PS_CLASS_RUN ExpSystemClassRuns[] = {
     {0x00, 0x0, 0x38, 0xc0000004, 0x40},
     {0x00, 0x40, 0x40, 0x00000000, 0x40},

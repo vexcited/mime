@@ -1,7 +1,3 @@
-/*
- * msdmo.dll: the registry of DirectX media objects and the helpers for their media types. What each call writes,
- * answers and refuses was read from msdmo.dll of Windows 11 with a test program, the odd parts included.
- */
 #include <mime/win32/winbase.h>
 #include <mime/win32/objbase.h>
 #include <rtl.h>

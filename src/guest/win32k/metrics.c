@@ -259,7 +259,7 @@ static int cursor_size(UINT dpi)
 
 /*
  * a metric at a dpi, with screen sizes in the pixels of an awareness. the ones that depend on the dpi follow
- * ScaleSystemMetricForDPIWithoutCache of win32kfull 26300. the caption buttons are the square ones of windows without
+ * ScaleSystemMetricForDPIWithoutCache of win32kfull. the caption buttons are the square ones of windows without
  * a theme: the api hook of uxtheme widens them for the programs it themes, see FrameThemedButtonWidth.
  */
 int MetricsGetFor(int index, UINT dpi, ULONG awareness)
@@ -488,7 +488,7 @@ BOOLEAN MetricsKeyboardCues(void)
 
 static BOOLEAN g_font_smoothing = TRUE;
 /*
- * the user preferences of win32kbase 26300 that are one value each: action 0x2000 + 2n reads value n into the
+ * the user preferences of win32kbase that are one value each: action 0x2000 + 2n reads value n into the
  * buffer and the action after it takes the new value in place of the buffer. these are the values of a new account,
  * the wheel routing among them: 2 gives the wheel to the window under the pointer. the first is the foreground lock
  * timeout, which LoadCPUserPreferences of win32kfull sets to the largest time whatever the account says.
@@ -574,7 +574,7 @@ BOOL MetricsParametersInfo(UINT action, UINT param, PVOID data, UINT ini, UINT d
             return result;
     }
     if (action >= PREFERENCE_FIRST && action <= PREFERENCE_LAST) {
-        /* NtUserSystemParametersInfo of win32kbase 26300 refuses a second parameter and the values out of range. */
+        /* NtUserSystemParametersInfo of win32kbase refuses a second parameter and the values out of range. */
         ULONG_PTR value = (ULONG_PTR)data;
         if (param || (action == SPI_SETFONTSMOOTHINGTYPE && (value & ~(ULONG_PTR)3)) ||
             (action == SPI_SETFONTSMOOTHINGORIENTATION && (value & ~(ULONG_PTR)1)) ||
@@ -789,7 +789,7 @@ BOOL MetricsParametersInfo(UINT action, UINT param, PVOID data, UINT ini, UINT d
 
 /* from 0x1000 on the odd actions set. the older ones follow no rule, and these are the ones that set. */
 /*
- * SetSysColors of user32, xxxSetSysColors and SetSysColor of win32kbase 26300: each index below 31 takes its
+ * SetSysColors of user32, xxxSetSysColors and SetSysColor of win32kbase: each index below 31 takes its
  * colour, the system brush with it, and nothing is saved. with SSCF_NOTIFY the strip is drawn again, the top level
  * windows get WM_SYSCOLORCHANGE and everything is repainted. it succeeds whatever the indices are.
  */

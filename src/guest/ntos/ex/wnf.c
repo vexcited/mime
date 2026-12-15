@@ -7,7 +7,7 @@
  * a subscribed process has the event it gave NtSetWnfProcessNotificationEvent set whenever a name it subscribed to
  * has something to tell, and asks NtGetCompleteWnfStateSubscription for its notifications one at a time. the states
  * of a subscription and the order of its steps are those of ExpWnfNotifyNameSubscribers,
- * ExpWnfDeliverThreadNotifications and ExpWnfCompleteThreadSubscriptions of ntoskrnl 26300. only the data event is
+ * ExpWnfDeliverThreadNotifications and ExpWnfCompleteThreadSubscriptions of ntoskrnl. only the data event is
  * told: the events about the subscribers of a name and about its end are not.
  */
 #include "../ntos.h"
@@ -332,7 +332,7 @@ static void NTAPI process_notify(HANDLE parent, HANDLE pid, BOOLEAN create)
 }
 
 /*
- * the states an installed machine holds from its first run on, read on windows 11 26300: the first run experience is
+ * the states an installed machine holds from its first run on, the first run experience is
  * over and its user has logged on, each a dword of one. OOBEComplete of kernel32 answers from them.
  */
 static void publish_installed_state(void)

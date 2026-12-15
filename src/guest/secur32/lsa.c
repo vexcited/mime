@@ -107,7 +107,7 @@ SECURITYAPI NTSTATUS NTAPI GetSecurityUserInfo(PSSPI_LUID logon_id, ULONG flags,
 }
 
 /*
- * what a thread tells lsa about its next call, kept until SeciFreeCallContext. sspicli 26300 keeps 48 bytes: the
+ * what a thread tells lsa about its next call, kept until SeciFreeCallContext. sspicli keeps 48 bytes: the
  * socket address of the peer in the first 32, then the flags, then the name of the target.
  */
 typedef struct SEC_CALL_DATA {
@@ -147,7 +147,7 @@ SECURITYAPI SECURITY_STATUS SEC_ENTRY SeciAllocateAndSetCallFlags(ULONG flags, P
 }
 
 /*
- * as sspicli 26300: an address or a name is needed, an address longer than its 32 bytes is answered as no memory,
+ * as sspicli: an address or a name is needed, an address longer than its 32 bytes is answered as no memory,
  * the name replaces the one kept and the address is left alone when none comes. wininet calls it with the peer
  * and the host before each step of a handshake.
  */

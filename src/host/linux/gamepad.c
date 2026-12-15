@@ -15,8 +15,8 @@
 #define MAX_PADS 16
 #define DEVICES "/dev/input"
 #define VALVE 0x28DE
-#define STEAM_DECK 0x1205    /* the deck's own controls, as the kernel reads them. */
-#define STEAM_VIRTUAL 0x11FF /* the pad Steam makes for a game out of what it reads itself. */
+#define VALVE_BUILTIN_PAD 0x1205
+#define VALVE_VIRTUAL_PAD 0x11FF
 
 #define BITS(n) (((n) + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long)))
 
@@ -114,7 +114,6 @@ static void emit_pad(Pad *p, uint32_t type)
     mime_ui_emit(&ev);
 }
 
-/* a list Steam gives the programs it starts, of the pads it wraps in one of its own: 0xVVVV/0xPPPP, with commas. */
 static bool ignored(uint16_t vendor, uint16_t product)
 {
     const char *list = getenv("SDL_GAMECONTROLLER_IGNORE_DEVICES");
@@ -129,20 +128,23 @@ static bool ignored(uint16_t vendor, uint16_t product)
     return false;
 }
 
-/*
- * while Steam runs it reads the deck's controls itself, and the kernel's pad for them stays there and tells nothing: a
- * game would take it for the first player. it is hidden as long as a pad of Steam's own is there. with the lock.
- */
+/* A virtual pad leaves the built-in controls visible but silent. */
 static void hide_shadowed(void)
 {
-    bool steam = false;
-    for (int i = 0; i < MAX_PADS; i++)
-        steam = steam || (g_pads[i].fd >= 0 && g_pads[i].vendor == VALVE && g_pads[i].product == STEAM_VIRTUAL);
+    bool virtual_pad = false;
+    for (int i = 0; i < MAX_PADS; i++) {
+      if (g_pads[i].fd >= 0 && g_pads[i].vendor == VALVE &&
+          g_pads[i].product == VALVE_VIRTUAL_PAD) {
+        virtual_pad = true;
+        break;
+      }
+    }
     for (int i = 0; i < MAX_PADS; i++) {
         Pad *p = &g_pads[i];
         if (p->fd < 0)
             continue;
-        p->hidden = steam && p->vendor == VALVE && p->product == STEAM_DECK;
+        p->hidden = virtual_pad && p->vendor == VALVE &&
+                    p->product == VALVE_BUILTIN_PAD;
         if (p->hidden && p->told) {
             p->told = false;
             emit_pad(p, MIME_INPUT_PAD_REMOVED);
@@ -192,10 +194,7 @@ static void pad_open(const char *name)
     Pad made = {.fd = fd, .vendor = id.vendor, .product = id.product, .rumble = -1};
     mime_strlcpy(made.node, name, sizeof(made.node));
     made.by_place = id.vendor == 0x054C || id.vendor == 0x057E;
-    /*
-     * hid-steam has the directions as buttons and the left trackpad on the first hat, which is no direction pad then.
-     * its triggers are on the third hat, the left one on Y.
-     */
+    /* A separate D-pad can leave the first hat to a trackpad. */
     made.hat = bit(axes, ABS_HAT0X) && bit(axes, ABS_HAT0Y) && !bit(keys, BTN_DPAD_UP);
     if (bit(axes, ABS_Z) && bit(axes, ABS_RZ))
         made.left_trigger = ABS_Z, made.right_trigger = ABS_RZ;

@@ -159,7 +159,7 @@ typedef enum _KENLISTMENT_STATE {
     KEnlistmentInitialized,
 } KENLISTMENT_STATE;
 
-/* the flags of a transaction manager, as tm.sys 26300 uses them. */
+/* the flags of a transaction manager, as tm.sys uses them. */
 #define KTM_FLAG_VOLATILE 0x00000001
 #define KTM_FLAG_SYSTEM_VOLUME 0x00000002
 #define KTM_FLAG_SYSTEM_HIVES 0x00000004

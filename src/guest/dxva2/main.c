@@ -1,7 +1,7 @@
 /*
  * dxva2.dll: the device manager that shares a Direct3D 9 device between video components, and the monitor
  * configuration calls. No monitor answers DDC/CI, so the monitor settings are refused the way Windows refuses them on
- * such hardware. The video services are in vp.c. The answers were read from dxva2.dll of Windows 11 with a test program.
+ * such hardware. The video services are in vp.c.
  */
 #include <mime/win32/winbase.h>
 #include <mime/win32/winuser.h>

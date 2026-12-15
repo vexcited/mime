@@ -1,4 +1,3 @@
-; the ordinals of windows' ddraw.dll.
 LIBRARY ddraw.dll
 EXPORTS
     AcquireDDThreadLock @1

@@ -29,8 +29,7 @@ WINUSERAPI DWORD WINAPI MsgWaitForMultipleObjects(DWORD count, const HANDLE *han
 
 /* per thread COM and ole state. */
 typedef struct _OLE_THREAD {
-    /* the first fields mirror the block windows keeps in the TEB's OLE slot. programs such as Chromium read the
-       apartment flags there: 0x80 single threaded, 0x140 multithreaded. */
+    /* The TEB exposes 0x80 for STA and 0x140 for MTA. */
     PVOID ThreadBase, SmAllocator;
     DWORD ApartmentId, ApartmentFlags;
     LONG TlsMapIndex;

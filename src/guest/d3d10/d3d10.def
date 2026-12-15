@@ -1,4 +1,3 @@
-; the ordinals of windows' d3d10.dll.
 LIBRARY d3d10.dll
 EXPORTS
     D3D10CompileEffectFromMemory @1

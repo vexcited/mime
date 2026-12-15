@@ -1,4 +1,3 @@
-; the exports of normaliz.dll of windows with their ordinals.
 LIBRARY normaliz.dll
 EXPORTS
     IdnToAscii=NormIdnToAscii @1

@@ -1,6 +1,3 @@
-; the windows runtime classes of the image 26300 that genuine files of the manifest serve, made from the SOFTWARE hive
-; of the image.
-
 ; combase.dll
 [HKLM\SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Foundation.ActivationContext]
 "ActivationType"=dword:00000000

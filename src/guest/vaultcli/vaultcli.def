@@ -1,4 +1,3 @@
-; the exports of vaultcli.dll of windows that are served, with their ordinals.
 LIBRARY vaultcli.dll
 EXPORTS
     GetSettingUnit @101 NONAME

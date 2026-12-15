@@ -1,4 +1,3 @@
-; the exports of jscript.dll of windows with their ordinals.
 LIBRARY jscript.dll
 EXPORTS
     DllCanUnloadNow @1

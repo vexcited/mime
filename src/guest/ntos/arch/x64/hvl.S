@@ -1,6 +1,6 @@
 /*
  * HvlDeleteProcessor(prcb): releases a processor's hypervisor overlay pages and cached hypercall pages. drivers find
- * MmFreeIndependentPages through this routine in PAGE, so it keeps the instructions of windows 26300 in their order
+ * MmFreeIndependentPages through this routine in PAGE, so it keeps the instructions of windows in their order
  * and their encodings, with the call at +0x90.
  */
 #define SIGNATURE_OFFSET 0x90

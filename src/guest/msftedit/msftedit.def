@@ -1,4 +1,3 @@
-; the exports of windows' msftedit.dll, with their ordinals.
 LIBRARY msftedit.dll
 EXPORTS
     IID_IRichEditOle @2 DATA

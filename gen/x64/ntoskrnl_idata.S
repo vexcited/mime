@@ -1,5 +1,3 @@
-/* generated from ntoskrnl.exe of windows 11 26300.9457: its import section, byte for byte. */
-
 /*
  * what the file binds an import of an extension that may be missing to, and what the guard pointers name while
  * nothing enforces control flow guard.

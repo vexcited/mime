@@ -6,7 +6,7 @@
  */
 ULONG_PTR __security_cookie = 0x2B992DDFA232;
 
-/* IMAGE_LOAD_CONFIG_DIRECTORY64 as windows 11 26300 links it, 0x148 bytes. only the size and the cookie are told. */
+/* IMAGE_LOAD_CONFIG_DIRECTORY64 as windows 11 links it, 0x148 bytes. only the size and the cookie are told. */
 const struct {
     ULONG Size;
     UCHAR Before[0x54];

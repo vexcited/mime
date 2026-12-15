@@ -59,7 +59,7 @@ static void to_wide(WCHAR *out, int out_chars, const CHAR *in, int in_chars)
 }
 
 /*
- * Shell_NotifyIconA of shell32 26300: the wide structure of the size that matches, the first one for a size that is
+ * Shell_NotifyIconA of shell32: the wide structure of the size that matches, the first one for a size that is
  * none of the known ones, with the texts the flags of that size name.
  */
 SHSTDAPI BOOL WINAPI Shell_NotifyIconA(DWORD message, PNOTIFYICONDATAA data)

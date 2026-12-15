@@ -31,7 +31,7 @@ typedef struct MvkD12Stage {
     uint32_t binding_count;
     uint32_t binding_stride;
     uint32_t sample_count;
-    uint32_t flags; /* bit0=dual_source, bit1=nonconstant_offsets, bit2=compute_derivatives, bit3=residency */
+    uint32_t flags; /* bit0=dual_source, bit1=nonconstant_offsets, bit2=compute_derivatives, bit3=residency, bit4=mesh_derivatives */
     uint32_t inf_nan_widths;
     uint32_t wave_size;
     uint32_t wave_min;

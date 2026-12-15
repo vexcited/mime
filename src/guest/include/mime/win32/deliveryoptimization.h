@@ -92,7 +92,7 @@ typedef enum _DODownloadProperty {
     DODownloadProperty_HttpStatusCode = 29,
 } DODownloadProperty;
 
-/* the ids of IDODownloadInternal, measured against 26300: 1 is a correlation vector, 4 and 6 are flags. */
+/* the ids of IDODownloadInternal: 1 is a correlation vector, 4 and 6 are flags. */
 typedef enum _DODownloadPropertyEx {
     DODownloadPropertyEx_Count = 7,
 } DODownloadPropertyEx;
