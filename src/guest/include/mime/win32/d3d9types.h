@@ -7,6 +7,10 @@
 #include <mime/win32/objbase.h>
 #include <mime/win32/wingdi.h>
 
+#ifdef __i386__
+#pragma pack(push, 4)
+#endif
+
 typedef DWORD D3DCOLOR;
 
 #define D3DCOLOR_ARGB(a, r, g, b)                                                                                     \
@@ -1000,5 +1004,11 @@ typedef struct _D3DPRESENTSTATS {
     UINT PresentCount, PresentRefreshCount, SyncRefreshCount;
     LARGE_INTEGER SyncQPCTime, SyncGPUTime;
 } D3DPRESENTSTATS;
+
+#ifdef __i386__
+#pragma pack(pop)
+static_assert(sizeof(D3DADAPTER_IDENTIFIER9) == 1100);
+static_assert(sizeof(D3DPRESENTSTATS) == 28);
+#endif
 
 #endif

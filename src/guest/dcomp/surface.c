@@ -1014,7 +1014,7 @@ BOOL DcContentFrame(DcContent *c, ID3D11Device *d3d, DcFrame *f)
             f->width = frame.Width;
             f->height = frame.Height;
             f->source = frame.Source;
-            f->alpha = frame.AlphaMode;
+            f->alpha = frame.AlphaMode ? frame.AlphaMode : DXGI_ALPHA_MODE_IGNORE;
             memcpy(f->matrix, &frame.Matrix, sizeof(f->matrix));
             f->has_matrix = frame.Matrix._11 != 1.0f || frame.Matrix._22 != 1.0f || frame.Matrix._31 != 0.0f ||
                             frame.Matrix._32 != 0.0f;

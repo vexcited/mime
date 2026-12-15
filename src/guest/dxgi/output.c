@@ -7,6 +7,7 @@
 #include <mime/vblank.h>
 #include <mime/display_modes.h>
 #include <mime/ntuser.h>
+#include <mime/win32/d3d11.h>
 
 static const GUID IID_D3D12Device = {0x189819F1, 0x1DB6, 0x4B57, {0xBE, 0x54, 0x18, 0x21, 0x33, 0x9B, 0x85, 0xF7}};
 
@@ -391,9 +392,182 @@ static HRESULT STDMETHODCALLTYPE output_set_display_surface(IDXGIOutput6 *iface,
     return DXGI_ERROR_UNSUPPORTED;
 }
 
-static HRESULT STDMETHODCALLTYPE output_get_display_surface_data(IDXGIOutput6 *iface, IDXGISurface *surface)
+static BOOL format_supported_capture(DXGI_FORMAT fmt)
 {
-    return DXGI_ERROR_UNSUPPORTED;
+  switch (fmt) {
+  case DXGI_FORMAT_B8G8R8A8_UNORM:
+  case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+  case DXGI_FORMAT_B8G8R8X8_UNORM:
+  case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+  case DXGI_FORMAT_R8G8B8A8_UNORM:
+  case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+  case DXGI_FORMAT_R10G10B10A2_UNORM:
+    return TRUE;
+  default:
+    return FALSE;
+  }
+}
+
+static void convert_capture_row(BYTE *dst, const BYTE *src, UINT dst_w,
+                                UINT src_w, DXGI_FORMAT fmt)
+{
+  BOOL swap_rb = fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                 fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+  BOOL opaque = fmt == DXGI_FORMAT_B8G8R8X8_UNORM ||
+                fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+  BOOL rgb10 = fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
+  if (dst_w == src_w && !swap_rb && !opaque && !rgb10) {
+    memcpy(dst, src, (SIZE_T)dst_w * 4);
+    return;
+  }
+  for (UINT x = 0; x < dst_w; x++) {
+    UINT sx = dst_w == src_w ? x : (UINT)((UINT64)x * src_w / dst_w);
+    const BYTE *p = src + (SIZE_T)sx * 4;
+    if (rgb10) {
+      UINT32 r = (UINT32)p[2] << 2 | (p[2] >> 6);
+      UINT32 g = (UINT32)p[1] << 2 | (p[1] >> 6);
+      UINT32 b = (UINT32)p[0] << 2 | (p[0] >> 6);
+      UINT32 v = r | (g << 10) | (b << 20) | (3u << 30);
+      memcpy(dst + (SIZE_T)x * 4, &v, 4);
+    }
+    else if (swap_rb) {
+      BYTE *q = dst + (SIZE_T)x * 4;
+      q[0] = p[2];
+      q[1] = p[1];
+      q[2] = p[0];
+      q[3] = p[3];
+    }
+    else {
+      BYTE *q = dst + (SIZE_T)x * 4;
+      q[0] = p[0];
+      q[1] = p[1];
+      q[2] = p[2];
+      q[3] = opaque ? 0xFF : p[3];
+    }
+  }
+}
+
+static HRESULT capture_to_texture(DxgiOutput *output, ID3D11Texture2D *tex,
+                                  BOOL require_staging)
+{
+  D3D11_TEXTURE2D_DESC td;
+  tex->lpVtbl->GetDesc(tex, &td);
+  if (td.SampleDesc.Count != 1 || td.ArraySize != 1 || !td.Width ||
+      !td.Height || !format_supported_capture(td.Format))
+    return E_INVALIDARG;
+  if (require_staging && td.Usage != D3D11_USAGE_STAGING)
+    return E_INVALIDARG;
+
+  UINT index;
+  if (!DxgiMonitorNumber(output->monitor, &index))
+    return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+
+  MIME_CAPTURE_OPEN open = {};
+  open.Monitor = index - 1;
+  LONG status = NtUserMimeCapture(MIME_CAPOP_OPEN, 0, (PUCHAR)&open, nullptr,
+                                  0);
+  if (status < 0 || !open.Width || !open.Height)
+    return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+
+  SIZE_T src_bytes = (SIZE_T)open.Width * open.Height * 4;
+  BYTE *src = HeapAlloc(GetProcessHeap(), 0, src_bytes);
+  if (!src) {
+    NtUserMimeCapture(MIME_CAPOP_CLOSE, open.Handle, nullptr, nullptr, 0);
+    return E_OUTOFMEMORY;
+  }
+  MIME_CAPTURE_FRAME frame = {};
+  status = NtUserMimeCapture(MIME_CAPOP_FRAME, open.Handle, (PUCHAR)&frame,
+                             src, (ULONG)src_bytes);
+  NtUserMimeCapture(MIME_CAPOP_CLOSE, open.Handle, nullptr, nullptr, 0);
+  if (status < 0) {
+    HeapFree(GetProcessHeap(), 0, src);
+    return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+  }
+
+  IDXGISurface *surf = nullptr;
+  HRESULT hr = tex->lpVtbl->QueryInterface(tex, &IID_IDXGISurface,
+                                           (void **)&surf);
+  if (SUCCEEDED(hr)) {
+    DXGI_MAPPED_RECT mapped = {};
+    hr = surf->lpVtbl->Map(surf, &mapped, DXGI_MAP_WRITE);
+    if (SUCCEEDED(hr)) {
+      for (UINT y = 0; y < td.Height; y++) {
+        UINT sy = td.Height == open.Height
+                      ? y
+                      : (UINT)((UINT64)y * open.Height / td.Height);
+        convert_capture_row(mapped.pBits + (SIZE_T)y * (UINT)mapped.Pitch,
+                            src + (SIZE_T)sy * open.Width * 4, td.Width,
+                            open.Width, td.Format);
+      }
+      surf->lpVtbl->Unmap(surf);
+      surf->lpVtbl->Release(surf);
+      HeapFree(GetProcessHeap(), 0, src);
+      return S_OK;
+    }
+    surf->lpVtbl->Release(surf);
+  }
+
+  SIZE_T dst_stride = (SIZE_T)td.Width * 4;
+  BYTE *conv = HeapAlloc(GetProcessHeap(), 0, dst_stride * td.Height);
+  if (!conv) {
+    HeapFree(GetProcessHeap(), 0, src);
+    return E_OUTOFMEMORY;
+  }
+  for (UINT y = 0; y < td.Height; y++) {
+    UINT sy = td.Height == open.Height
+                  ? y
+                  : (UINT)((UINT64)y * open.Height / td.Height);
+    convert_capture_row(conv + (SIZE_T)y * dst_stride,
+                        src + (SIZE_T)sy * open.Width * 4, td.Width,
+                        open.Width, td.Format);
+  }
+  HeapFree(GetProcessHeap(), 0, src);
+
+  ID3D11Device *d3d = nullptr;
+  tex->lpVtbl->GetDevice(tex, &d3d);
+  if (!d3d) {
+    HeapFree(GetProcessHeap(), 0, conv);
+    return E_FAIL;
+  }
+  D3D11_TEXTURE2D_DESC tmp_desc = {};
+  tmp_desc.Width = td.Width;
+  tmp_desc.Height = td.Height;
+  tmp_desc.MipLevels = 1;
+  tmp_desc.ArraySize = 1;
+  tmp_desc.Format = td.Format;
+  tmp_desc.SampleDesc.Count = 1;
+  tmp_desc.Usage = D3D11_USAGE_DEFAULT;
+  D3D11_SUBRESOURCE_DATA init = {conv, (UINT)dst_stride, 0};
+  ID3D11Texture2D *tmp = nullptr;
+  hr = d3d->lpVtbl->CreateTexture2D(d3d, &tmp_desc, &init, &tmp);
+  HeapFree(GetProcessHeap(), 0, conv);
+  if (SUCCEEDED(hr)) {
+    ID3D11DeviceContext *ctx = nullptr;
+    d3d->lpVtbl->GetImmediateContext(d3d, &ctx);
+    if (ctx) {
+      ctx->lpVtbl->CopySubresourceRegion(ctx, (ID3D11Resource *)tex, 0, 0, 0,
+                                         0, (ID3D11Resource *)tmp, 0, nullptr);
+      ctx->lpVtbl->Release(ctx);
+    }
+    tmp->lpVtbl->Release(tmp);
+  }
+  d3d->lpVtbl->Release(d3d);
+  return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE output_get_display_surface_data(
+    IDXGIOutput6 *iface, IDXGISurface *surface)
+{
+  if (!surface)
+    return E_INVALIDARG;
+  ID3D11Texture2D *tex = nullptr;
+  HRESULT hr = surface->lpVtbl->QueryInterface(surface, &IID_ID3D11Texture2D,
+                                               (void **)&tex);
+  if (FAILED(hr))
+    return E_INVALIDARG;
+  hr = capture_to_texture(impl(iface), tex, FALSE);
+  tex->lpVtbl->Release(tex);
+  return hr;
 }
 
 /* the count of refreshes since boot, as of the last one. */
@@ -413,9 +587,19 @@ static HRESULT STDMETHODCALLTYPE output_get_frame_statistics(IDXGIOutput6 *iface
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE output_get_display_surface_data1(IDXGIOutput6 *iface, IDXGIResource *resource)
+static HRESULT STDMETHODCALLTYPE output_get_display_surface_data1(
+    IDXGIOutput6 *iface, IDXGIResource *resource)
 {
-    return DXGI_ERROR_UNSUPPORTED;
+  if (!resource)
+    return E_INVALIDARG;
+  ID3D11Texture2D *tex = nullptr;
+  HRESULT hr = resource->lpVtbl->QueryInterface(resource, &IID_ID3D11Texture2D,
+                                                (void **)&tex);
+  if (FAILED(hr))
+    return E_INVALIDARG;
+  hr = capture_to_texture(impl(iface), tex, TRUE);
+  tex->lpVtbl->Release(tex);
+  return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE output_duplicate_output(IDXGIOutput6 *iface, IUnknown *device,

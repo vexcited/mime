@@ -1,0 +1,18 @@
+EXPORTS
+  ADL_Main_Control_Create
+  ADL_Main_Control_Destroy
+  ADL_Adapter_NumberOfAdapters_Get
+  ADL_Adapter_AdapterInfo_Get
+  ADL_Adapter_Active_Get
+  ADL_Adapter_ID_Get
+  ADL_Adapter_MemoryInfo_Get
+  ADL_Graphics_Versions_Get
+  ADL2_Main_Control_Create
+  ADL2_Main_Control_Destroy
+  ADL2_Adapter_NumberOfAdapters_Get
+  ADL2_Adapter_AdapterInfo_Get
+  ADL2_Adapter_Active_Get
+  ADL2_Adapter_ID_Get
+  ADL2_Adapter_MemoryInfo_Get
+  ADL2_Graphics_Versions_Get
+  ADL2_Graphics_VersionsX2_Get

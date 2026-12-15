@@ -3,6 +3,8 @@
  * and swap chains, which the given device makes.
  */
 #include "dxgi_private.h"
+#include <mime/ntuser.h>
+#include "../d3d11/gfxshare.h"
 
 static DxgiFactory *impl(IDXGIFactory7 *iface) { return CONTAINING_RECORD(iface, DxgiFactory, iface); }
 static DxgiFactory *media_impl(IDXGIFactoryMedia *iface) { return CONTAINING_RECORD(iface, DxgiFactory, media); }
@@ -177,10 +179,35 @@ static HRESULT STDMETHODCALLTYPE factory_create_swap_chain_for_core_window(IDXGI
     return DXGI_ERROR_INVALID_CALL;
 }
 
-static HRESULT STDMETHODCALLTYPE factory_get_shared_resource_adapter_luid(IDXGIFactory7 *iface, HANDLE resource,
-                                                                          LUID *luid)
+static HRESULT STDMETHODCALLTYPE factory_get_shared_resource_adapter_luid(
+    IDXGIFactory7 *iface, HANDLE resource, LUID *luid)
 {
+  (void)iface;
+  if (!luid || !resource || resource == INVALID_HANDLE_VALUE)
     return DXGI_ERROR_INVALID_CALL;
+  HANDLE target = resource;
+  HANDLE owned = nullptr;
+  if ((ULONG_PTR)resource & MIME_LEGACY_HANDLE_BIT) {
+    MimeGfxShare leg = {};
+    leg.Legacy = MimeLegacyNumber(resource);
+    if (!NT_SUCCESS(NtGdiMimeGfxShare(MIME_GFXSHARE_OPEN_LEGACY, &leg)))
+      return DXGI_ERROR_INVALID_CALL;
+    owned = (HANDLE)(ULONG_PTR)leg.Handle;
+    target = owned;
+  }
+  MimeShareBlob blob = {};
+  MimeGfxShare open = {};
+  open.Handle = (ULONG_PTR)target;
+  open.Data = (ULONG_PTR)&blob;
+  open.Size = sizeof(blob);
+  NTSTATUS st = NtGdiMimeGfxShare(MIME_GFXSHARE_OPEN, &open);
+  if (owned)
+    CloseHandle(owned);
+  if (!NT_SUCCESS(st) || open.Size != sizeof(blob) ||
+      blob.magic != MIME_SHARE_MAGIC)
+    return DXGI_ERROR_INVALID_CALL;
+  *luid = blob.adapter;
+  return S_OK;
 }
 
 static DWORD next_cookie(void)

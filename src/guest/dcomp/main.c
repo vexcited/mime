@@ -214,10 +214,63 @@ DCOMPAPI HRESULT WINAPI DCompositionGetFrameId(COMPOSITION_FRAME_ID_TYPE type, C
     return S_OK;
 }
 
+static INIT_ONCE g_adapter_luid_once = INIT_ONCE_STATIC_INIT;
+static LUID g_adapter_luid;
+
+static BOOL CALLBACK init_adapter_luid(INIT_ONCE *once, void *param,
+                                       void **context)
+{
+  typedef LONG(WINAPI *ENUM_FN)(void *);
+  typedef LONG(WINAPI *CLOSE_FN)(void *);
+  HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+  if (!gdi)
+    gdi = LoadLibraryW(L"gdi32.dll");
+  if (gdi) {
+    ENUM_FN enum_fn = (ENUM_FN)GetProcAddress(gdi, "D3DKMTEnumAdapters");
+    CLOSE_FN close_fn = (CLOSE_FN)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+    if (enum_fn) {
+      struct {
+        UINT NumAdapters;
+        struct {
+          UINT Handle;
+          LUID AdapterLuid;
+          ULONG NumOfSources;
+          BOOL PrecisePresentRegionsPreferred;
+        } Adapters[16];
+      } e = {};
+      if (enum_fn(&e) == 0 && e.NumAdapters) {
+        g_adapter_luid = e.Adapters[0].AdapterLuid;
+        UINT count = e.NumAdapters < 16 ? e.NumAdapters : 16;
+        for (UINT i = 0; close_fn && i < count; i++) {
+          if (e.Adapters[i].Handle) {
+            struct {
+              UINT hAdapter;
+            } close_arg = {e.Adapters[i].Handle};
+            close_fn(&close_arg);
+          }
+        }
+        return TRUE;
+      }
+    }
+  }
+  LARGE_INTEGER cnt = {};
+  QueryPerformanceCounter(&cnt);
+  ULONG64 mix = (ULONG64)cnt.QuadPart ^ (ULONG64)GetTickCount64();
+  mix ^= mix >> 33;
+  mix *= 0xFF51AFD7ED558CCDull;
+  mix ^= mix >> 33;
+  g_adapter_luid.LowPart = (((UINT)mix & 0x000EFF00u) + 0x00010000u) |
+    ((UINT)(mix >> 16) & 0xF0u);
+  g_adapter_luid.HighPart = 0;
+  return TRUE;
+}
+
 static void target_id(COMPOSITION_TARGET_ID *id)
 {
-    memset(id, 0, sizeof(*id));
-    id->adapterLuid.LowPart = 0xD3D0;
+  memset(id, 0, sizeof(*id));
+  InitOnceExecuteOnce(&g_adapter_luid_once, init_adapter_luid, nullptr,
+                      nullptr);
+  id->adapterLuid = g_adapter_luid;
 }
 
 DCOMPAPI HRESULT WINAPI DCompositionGetStatistics(COMPOSITION_FRAME_ID frame_id, COMPOSITION_FRAME_STATS *stats,
@@ -256,8 +309,10 @@ DCOMPAPI HRESULT WINAPI DCompositionGetTargetStatistics(COMPOSITION_FRAME_ID fra
         return E_INVALIDARG;
     COMPOSITION_TARGET_ID only;
     target_id(&only);
-    if (target->adapterLuid.LowPart != only.adapterLuid.LowPart || target->vidPnSourceId || target->uniqueId)
-        return E_INVALIDARG;
+    if (target->adapterLuid.LowPart != only.adapterLuid.LowPart ||
+        target->adapterLuid.HighPart != only.adapterLuid.HighPart ||
+        target->vidPnSourceId || target->uniqueId)
+      return E_INVALIDARG;
     memset(stats, 0, sizeof(*stats));
     UINT64 time = MimeVblankTime(&vblank, frame_id);
     stats->presentTime = time;

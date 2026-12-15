@@ -1,6 +1,11 @@
 #pragma once
 
-/* how windows names a gpu and numbers its driver, shared by the kernel's display key and dxgi's adapters. */
+static inline ULONG64 MimeDefaultWarpVersion(void)
+{
+  return ((ULONG64)MIME_NT_MAJOR_VERSION << 48) |
+         ((ULONG64)MIME_NT_MINOR_VERSION << 32) |
+         ((ULONG64)MIME_NT_BUILD_NUMBER << 16);
+}
 
 static inline BOOL MimeGpuCodename(const char *text, ULONG length)
 {
@@ -15,55 +20,68 @@ static inline BOOL MimeGpuCodename(const char *text, ULONG length)
     return length != 0;
 }
 
-/*
- * vulkan's device name as the windows driver gives it. mesa ends it with its driver and the chip, so "AMD Custom
- * GPU 0932 (RADV VANGOGH)" is "AMD Custom GPU 0932", and writes "(tm)" where windows writes "(TM)".
- */
 static inline void MimeGpuName(const char *name, WCHAR *out, ULONG count)
 {
-    ULONG length = 0;
-    while (name[length])
-        length++;
-    if (length > 3 && name[length - 1] == ')') {
-        ULONG open = length - 1;
-        while (open && name[open] != '(')
-            open--;
-        if (open > 1 && name[open - 1] == ' ' && MimeGpuCodename(name + open + 1, length - open - 2))
-            length = open - 1;
+  ULONG length = 0;
+  while (name[length])
+    length++;
+  if (length > 5 && !memcmp(name, "Mesa ", 5)) {
+    name += 5;
+    length -= 5;
+  }
+  if (length > 3 && name[length - 1] == ')') {
+    ULONG open = length - 1;
+    while (open && name[open] != '(')
+      open--;
+    if (open > 1 && name[open - 1] == ' ' &&
+        MimeGpuCodename(name + open + 1, length - open - 2))
+      length = open - 1;
+  }
+  ULONG n = 0;
+  for (; n < length && n + 1 < count; n++)
+    out[n] = (WCHAR)(unsigned char)name[n];
+  out[n] = 0;
+  for (ULONG i = 0; i + 2 < n; i++) {
+    if (out[i] != '(')
+      continue;
+    if (out[i + 1] == 'r' && out[i + 2] == ')') {
+      out[i + 1] = 'R';
     }
-    ULONG n = 0;
-    for (; n < length && n + 1 < count; n++)
-        out[n] = (WCHAR)(unsigned char)name[n];
-    out[n] = 0;
-    for (ULONG i = 0; i + 2 < n; i++) {
-        if (out[i] != '(')
-            continue;
-        if (out[i + 1] == 'r' && out[i + 2] == ')') {
-            out[i + 1] = 'R';
-        } else if (i + 3 < n && out[i + 1] == 't' && out[i + 2] == 'm' && out[i + 3] == ')') {
-            out[i + 1] = 'T';
-            out[i + 2] = 'M';
-        }
+    else if (i + 3 < n && out[i + 1] == 't' && out[i + 2] == 'm' &&
+             out[i + 3] == ')') {
+      out[i + 1] = 'T';
+      out[i + 2] = 'M';
     }
+  }
 }
 
-/*
- * the driver version as windows numbers the package: nvidia's in the last digit of the third part and the fourth,
- * so 580.95 is 32.0.15.8095, the others from vulkan's major, minor and patch, mesa 26.1.99 being 31.0.2601.99.
- */
-static inline void MimeGpuDriverVersion(ULONG vendor, ULONG driver, USHORT version[4])
+static inline void MimeGpuDriverVersion(ULONG vendor, ULONG driver,
+                                        USHORT version[4])
 {
-    version[1] = 0;
-    if (vendor == 0x10DE) {
-        ULONG n = (driver >> 22) * 100 + ((driver >> 14) & 0xFF);
-        version[0] = 32;
-        version[2] = (USHORT)(10 + n / 10000);
-        version[3] = (USHORT)(n % 10000);
-    } else {
-        version[0] = 31;
-        version[2] = (USHORT)(((driver >> 22) & 0x7F) * 100 + ((driver >> 12) & 0x3FF));
-        version[3] = (USHORT)(driver & 0xFFF);
-    }
+  version[0] = 32;
+  version[1] = 0;
+  if (vendor == 0x10DE) {
+    ULONG n = (driver >> 22) * 100 + ((driver >> 14) & 0xFF);
+    version[2] = (USHORT)(10 + n / 10000);
+    version[3] = (USHORT)(n % 10000);
+    return;
+  }
+  ULONG major = (driver >> 22) & 0x7Fu;
+  ULONG minor = (driver >> 12) & 0x3FFu;
+  ULONG patch = driver & 0xFFFu;
+  if (vendor == 0x1002) {
+    version[2] = (USHORT)(10000u + (major % 50u) * 400u +
+      (minor % 30u) * 10u + (patch % 10u));
+    version[3] = (USHORT)(1000u + (patch * 10u) % 8000u);
+  }
+  else if (vendor == 0x8086) {
+    version[2] = 101;
+    version[3] = (USHORT)(5000u + (major * 100u + minor * 10u + patch) % 4000u);
+  }
+  else {
+    version[2] = (USHORT)(100u + major);
+    version[3] = (USHORT)(1000u + (minor * 100u + patch) % 8000u);
+  }
 }
 
 /* the company that ships the vendor's windows driver, as its package names itself. */

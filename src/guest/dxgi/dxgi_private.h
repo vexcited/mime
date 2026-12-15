@@ -41,12 +41,12 @@ typedef struct DxgiVulkan {
     PFN_vkGetPhysicalDeviceMemoryProperties2 get_memory2;
     UINT api_version;
     UINT count;
-    DxgiGpu gpus[8];
+    DxgiGpu gpus[MIME_DXGI_MAX_GPUS];
     DxgiGpu warp;
     DxgiGpu basic;
     DxgiGpu indirect;
     UINT listed;
-    const DxgiGpu *list[11];
+    const DxgiGpu *list[MIME_DXGI_MAX_GPUS + 3];
 } DxgiVulkan;
 
 const DxgiVulkan *DxgiGetVulkan(void);

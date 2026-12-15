@@ -765,7 +765,8 @@ static void draw_software(DcBuild *c, const DcVisualState *s, const DcWalk *walk
         return;
     }
     BOOL rgba = frame.ViewFormat == DXGI_FORMAT_R8G8B8A8_UNORM;
-    BOOL opaque = frame.AlphaMode == DXGI_ALPHA_MODE_IGNORE || frame.ViewFormat == DXGI_FORMAT_B8G8R8X8_UNORM;
+    BOOL opaque = frame.AlphaMode == DXGI_ALPHA_MODE_IGNORE || frame.AlphaMode == DXGI_ALPHA_MODE_UNSPECIFIED ||
+                  frame.ViewFormat == DXGI_FORMAT_B8G8R8X8_UNORM;
     const BYTE *bits;
     UINT pitch;
     if (left < right && top < bottom && SUCCEEDED(texture->lpVtbl->Lock(texture, &bits, &pitch))) {

@@ -252,8 +252,9 @@ uint32_t gl_mtl_format(GLenum internal, GLenum format, GLenum type, uint32_t *sw
         return 10;
     case GL_ALPHA:
     case GL_ALPHA8:
-        *swizzle = SWIZZLE(SW_ZERO, SW_ZERO, SW_ZERO, SW_R);
-        return 10;
+        /* Framebuffer copies ignore sampling swizzles. Keep alpha in A. */
+        *swizzle = SWIZZLE(SW_ZERO, SW_ZERO, SW_ZERO, SW_A);
+        return 70;
     case 2:
     case GL_LUMINANCE_ALPHA:
     case GL_LUMINANCE8_ALPHA8:

@@ -1,0 +1,5 @@
+EXPORTS
+  ctlInit
+  ctlClose
+  ctlEnumerateDevices
+  ctlGetDeviceProperties

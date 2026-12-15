@@ -9,12 +9,15 @@
 #include <mime/win32/winbase.h>
 #include <mime/win32/dxgi.h>
 
+#define MIME_DXGI_MAX_GPUS 8
+
 /* an adapter's vulkan objects: raw handles and vkGetInstanceProcAddr. */
 typedef struct MIME_DXGI_VULKAN {
     void *Instance;
     void *PhysicalDevice;
     void *GetInstanceProcAddr;
     UINT ApiVersion;
+    BOOL Integrated;
 } MIME_DXGI_VULKAN;
 
 /* the adreno's vendor as dxgi gives it, the four characters of the acpi VEN_QCOM. */

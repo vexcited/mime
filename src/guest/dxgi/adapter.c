@@ -96,8 +96,10 @@ static HRESULT STDMETHODCALLTYPE adapter_enum_outputs(IDXGIAdapter4 *iface, UINT
         return DXGI_ERROR_INVALID_CALL;
     *output = nullptr;
     DxgiAdapter *adapter = impl(iface);
-    if (adapter->gpu != DxgiGpuAt(0))
-        return DXGI_ERROR_NOT_FOUND;
+    if (adapter->gpu->desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+      return DXGI_ERROR_NOT_FOUND;
+    if (!DxgiHostGpu(adapter->gpu) && adapter->gpu != DxgiGpuAt(0))
+      return DXGI_ERROR_NOT_FOUND;
     FIND_MONITOR find = {index, nullptr};
     EnumDisplayMonitors(nullptr, nullptr, find_monitor, (LPARAM)&find);
     if (!find.monitor)
@@ -376,6 +378,8 @@ static HRESULT STDMETHODCALLTYPE mime_get_vulkan(IMimeDXGIAdapter *iface, MIME_D
     out->PhysicalDevice = mime_impl(iface)->gpu->physical;
     out->GetInstanceProcAddr = (void *)vk->get_instance_proc;
     out->ApiVersion = vk->api_version;
+    out->Integrated = mime_impl(iface)->gpu->properties.deviceType ==
+      VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     return S_OK;
 }
 

@@ -375,7 +375,7 @@ GLuint gl_name_new(GlNames *n);
 
 typedef struct GlSurface {
     struct GlSurface *next;
-    HWND hwnd;
+    ULONG hwnd;
     HDC memory; /* the memory dc of a surface that no window shows. */
     uint32_t id;
     MIME_GPU_SURFACE info;

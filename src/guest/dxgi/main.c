@@ -64,74 +64,173 @@ static void identify(const VkPhysicalDeviceProperties *p, DXGI_ADAPTER_DESC3 *de
     desc->SubSysId = 0;
 }
 
-static void query_pci_ids(LUID luid, UINT *subsys_out, UINT *rev_out)
+typedef struct KmtAdapterSlot {
+  LUID luid;
+  UINT type;
+  UINT vendor;
+  UINT device;
+  UINT subsys;
+  UINT rev;
+  BOOL queried;
+  BOOL used;
+} KmtAdapterSlot;
+
+static UINT kmt_load_adapters(KmtAdapterSlot *out, UINT cap,
+                              LARGE_INTEGER *warp_version)
 {
-    typedef LONG(WINAPI *OPEN_LUID_FN)(void *);
-    typedef LONG(WINAPI *QUERY_INFO_FN)(void *);
-    typedef LONG(WINAPI *CLOSE_FN)(void *);
-    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
-    if (!gdi)
-        gdi = LoadLibraryW(L"gdi32.dll");
-    if (!gdi)
-        return;
-    OPEN_LUID_FN open_fn = (OPEN_LUID_FN)GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid");
-    QUERY_INFO_FN query_fn = (QUERY_INFO_FN)GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
-    CLOSE_FN close_fn = (CLOSE_FN)GetProcAddress(gdi, "D3DKMTCloseAdapter");
-    if (!open_fn || !query_fn || !close_fn)
-        return;
+  typedef LONG(WINAPI *ENUM_FN)(void *);
+  typedef LONG(WINAPI *QUERY_INFO_FN)(void *);
+  typedef LONG(WINAPI *CLOSE_FN)(void *);
+  HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+  if (!gdi)
+    gdi = LoadLibraryW(L"gdi32.dll");
+  if (!gdi)
+    return 0;
+  ENUM_FN enum_fn = (ENUM_FN)GetProcAddress(gdi, "D3DKMTEnumAdapters");
+  QUERY_INFO_FN query_fn =
+    (QUERY_INFO_FN)GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
+  CLOSE_FN close_fn = (CLOSE_FN)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+  if (!enum_fn)
+    return 0;
+  struct {
+    UINT NumAdapters;
     struct {
-        LUID AdapterLuid;
-        UINT hAdapter;
-    } open_arg = {.AdapterLuid = luid};
-    if (open_fn(&open_arg) != 0 || !open_arg.hAdapter)
-        return;
-    UINT ids[7] = {};
-    struct {
+      UINT Handle;
+      LUID AdapterLuid;
+      ULONG NumOfSources;
+      BOOL PrecisePresentRegionsPreferred;
+    } Adapters[16];
+  } e = {};
+  if (enum_fn(&e) != 0)
+    return 0;
+  UINT count = e.NumAdapters;
+  if (count > RTL_NUMBER_OF(e.Adapters))
+    count = RTL_NUMBER_OF(e.Adapters);
+  if (count > cap)
+    count = cap;
+  for (UINT i = 0; i < count; i++) {
+    memset(&out[i], 0, sizeof(out[i]));
+    out[i].luid = e.Adapters[i].AdapterLuid;
+    UINT h = e.Adapters[i].Handle;
+    if (query_fn && h) {
+      enum { ADAPTER_TYPE = 15, UMD_VERSION = 18, PHYSICAL_IDS = 31 };
+      UINT type = 0;
+      struct {
         UINT hAdapter;
         UINT Type;
         void *PrivateDriverData;
         UINT PrivateDriverDataSize;
-    } q = {open_arg.hAdapter, 31 /* KMTQAITYPE_PHYSICALADAPTERDEVICEIDS */, ids, sizeof(ids)};
-    if (query_fn(&q) == 0) {
-        *subsys_out = (ids[4] << 16) | (ids[3] & 0xFFFFu);
-        *rev_out = ids[5];
+      } qt = {h, ADAPTER_TYPE, &type, sizeof(type)};
+      if (query_fn(&qt) == 0) {
+        out[i].type = type;
+        out[i].queried = TRUE;
+        if (type & 0x4u) {
+          qt.Type = UMD_VERSION;
+          qt.PrivateDriverData = warp_version;
+          qt.PrivateDriverDataSize = sizeof(*warp_version);
+          query_fn(&qt);
+        }
+      }
+      UINT ids[7] = {};
+      qt.Type = PHYSICAL_IDS;
+      qt.PrivateDriverData = ids;
+      qt.PrivateDriverDataSize = sizeof(ids);
+      if (query_fn(&qt) == 0) {
+        out[i].vendor = ids[1];
+        out[i].device = ids[2];
+        out[i].subsys = (ids[4] << 16) | (ids[3] & 0xFFFFu);
+        out[i].rev = ids[5];
+      }
     }
-    struct {
+    if (close_fn && h) {
+      struct {
         UINT hAdapter;
-    } close_arg = {open_arg.hAdapter};
-    close_fn(&close_arg);
+      } close_arg = {h};
+      close_fn(&close_arg);
+    }
+  }
+  return count;
 }
 
-static void describe(DxgiGpu *gpu, UINT index)
+static UINT fallback_luid_base(void)
 {
-    DXGI_ADAPTER_DESC3 *desc = &gpu->desc;
-    memset(desc, 0, sizeof(*desc));
-    identify(&gpu->properties, desc);
-    for (UINT i = 0; i < gpu->memory.memoryHeapCount; i++) {
-        const VkMemoryHeap *heap = &gpu->memory.memoryHeaps[i];
-        if (heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-            desc->DedicatedVideoMemory += heap->size;
-        else
-            desc->SharedSystemMemory += heap->size;
+  LARGE_INTEGER cnt = {};
+  QueryPerformanceCounter(&cnt);
+  ULONG64 mix = (ULONG64)cnt.QuadPart ^ (ULONG64)GetTickCount64();
+  mix ^= mix >> 33;
+  mix *= 0xFF51AFD7ED558CCDull;
+  mix ^= mix >> 33;
+  return (((UINT)mix & 0x000EFF00u) + 0x00010000u) |
+    ((UINT)(mix >> 16) & 0xF0u);
+}
+
+static KmtAdapterSlot *pick_gpu_slot(KmtAdapterSlot *kmt, UINT kmt_count,
+                                     UINT vendor, UINT device)
+{
+  for (UINT i = 0; i < kmt_count; i++) {
+    if (kmt[i].used)
+      continue;
+    if (kmt[i].queried && ((kmt[i].type & 0x4u) || kmt[i].vendor == 0x1414u))
+      continue;
+    if (kmt[i].vendor == vendor && kmt[i].device == device) {
+      kmt[i].used = TRUE;
+      return &kmt[i];
     }
-    /* like windows, an integrated gpu's memory counts as shared system memory. */
-    if (gpu->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
-        desc->SharedSystemMemory += desc->DedicatedVideoMemory;
-        desc->DedicatedVideoMemory = 128 << 20;
+  }
+  for (UINT i = 0; i < kmt_count; i++) {
+    if (kmt[i].used)
+      continue;
+    if (kmt[i].queried && ((kmt[i].type & 0x4u) || kmt[i].vendor == 0x1414u))
+      continue;
+    if (!kmt[i].queried && kmt_count > 1 && i + 1 == kmt_count)
+      continue;
+    kmt[i].used = TRUE;
+    return &kmt[i];
+  }
+  return nullptr;
+}
+
+static void describe(DxgiGpu *gpu, UINT index, KmtAdapterSlot *kmt,
+                     UINT kmt_count, UINT fallback_base)
+{
+  DXGI_ADAPTER_DESC3 *desc = &gpu->desc;
+  memset(desc, 0, sizeof(*desc));
+  identify(&gpu->properties, desc);
+  for (UINT i = 0; i < gpu->memory.memoryHeapCount; i++) {
+    const VkMemoryHeap *heap = &gpu->memory.memoryHeaps[i];
+    if (heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+      desc->DedicatedVideoMemory += heap->size;
+    else
+      desc->SharedSystemMemory += heap->size;
+  }
+  if (gpu->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+    desc->SharedSystemMemory += desc->DedicatedVideoMemory;
+    desc->DedicatedVideoMemory = 128 << 20;
+  }
+  MEMORYSTATUSEX status = {sizeof(status)};
+  if (GlobalMemoryStatusEx(&status))
+    desc->SharedSystemMemory = (SIZE_T)(status.ullTotalPhys / 2);
+  KmtAdapterSlot *slot =
+    pick_gpu_slot(kmt, kmt_count, desc->VendorId, desc->DeviceId);
+  if (slot) {
+    desc->AdapterLuid = slot->luid;
+    if (!MimeArm64Machine()) {
+      desc->SubSysId = slot->subsys;
+      desc->Revision = slot->rev;
     }
-    /* windows gives every adapter half of the physical memory as its shared segment, whatever the driver could map. */
-    MEMORYSTATUSEX status = {sizeof(status)};
-    if (GlobalMemoryStatusEx(&status))
-        desc->SharedSystemMemory = (SIZE_T)(status.ullTotalPhys / 2);
-    /* adapters keep their luid across processes: shared resources name them by it. */
-    desc->AdapterLuid.LowPart = 0x0000D3D0 + index;
-    if (!MimeArm64Machine())
-        query_pci_ids(desc->AdapterLuid, &desc->SubSysId, &desc->Revision);
-    desc->Flags = DXGI_ADAPTER_FLAG3_SUPPORT_MONITORED_FENCES | DXGI_ADAPTER_FLAG3_SUPPORT_NON_MONITORED_FENCES |
-                  DXGI_ADAPTER_FLAG3_KEYED_MUTEX_CONFORMANCE;
-    desc->GraphicsPreemptionGranularity = DXGI_GRAPHICS_PREEMPTION_PIXEL_BOUNDARY;
-    desc->ComputePreemptionGranularity = DXGI_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
-    gpu->umd_version = umd_version(&gpu->properties);
+  }
+  else {
+    desc->AdapterLuid.LowPart = fallback_base + index;
+    desc->AdapterLuid.HighPart = 0;
+  }
+  desc->Flags = DXGI_ADAPTER_FLAG3_SUPPORT_MONITORED_FENCES |
+    DXGI_ADAPTER_FLAG3_SUPPORT_NON_MONITORED_FENCES |
+    DXGI_ADAPTER_FLAG3_KEYED_MUTEX_CONFORMANCE;
+  desc->GraphicsPreemptionGranularity =
+    DXGI_GRAPHICS_PREEMPTION_PIXEL_BOUNDARY;
+  desc->ComputePreemptionGranularity =
+    DXGI_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
+  gpu->umd_version = umd_version(&gpu->properties);
 }
 
 /* discrete gpus first, like windows lists the one driving the display, since games pick the first. */
@@ -147,7 +246,8 @@ static int rank(const DxgiGpu *gpu)
     }
 }
 
-static void find_gpus(DxgiVulkan *vk)
+static void find_gpus(DxgiVulkan *vk, KmtAdapterSlot *kmt, UINT kmt_count,
+                      UINT fallback_base)
 {
     vk->get_instance_proc = vkGetInstanceProcAddr;
     if (!vk->get_instance_proc)
@@ -200,90 +300,220 @@ static void find_gpus(DxgiVulkan *vk)
         vk->count++;
     }
     for (UINT i = 0; i < vk->count; i++)
-        describe(&vk->gpus[i], i);
+      describe(&vk->gpus[i], i, kmt, kmt_count, fallback_base);
 }
 
-/*
- * the basic render driver, windows' warp adapter, and the adapters that render with it: the basic display adapter's,
- * which is not software by its flags, and an indirect display's. with a gpu, their devices run on the first gpu's
- * vulkan device: warp is complete there and fast, and only its identity tells it apart. a cpu vulkan driver like
- * lavapipe is never used for it, being slower than the gpu. without a gpu they have no vulkan device, and d3d11 makes
- * the software device of warp.c on them.
- */
-static void describe_warp(DxgiVulkan *vk, DxgiGpu *gpu, UINT luid, UINT flags)
+static void query_warp_version(LARGE_INTEGER *out)
 {
-    DXGI_ADAPTER_DESC3 *desc = &gpu->desc;
-    if (vk->count) {
-        gpu->physical = vk->gpus[0].physical;
-        gpu->properties = vk->gpus[0].properties;
-        gpu->memory = vk->gpus[0].memory;
+  out->QuadPart = MimeDefaultWarpVersion();
+  HMODULE mod = LoadLibraryExW(L"d3d10warp.dll", nullptr,
+                               LOAD_LIBRARY_AS_DATAFILE);
+  if (!mod)
+    return;
+  HRSRC res = FindResourceW(mod, (LPCWSTR)(ULONG_PTR)1,
+                            (LPCWSTR)(ULONG_PTR)16);
+  if (res) {
+    DWORD size = SizeofResource(mod, res);
+    HGLOBAL loaded = LoadResource(mod, res);
+    const BYTE *raw = loaded ? (const BYTE *)LockResource(loaded) : nullptr;
+    if (raw && size >= 52) {
+      for (DWORD off = 0; off + 16 <= size; off += 4) {
+        DWORD sig;
+        memcpy(&sig, raw + off, sizeof(sig));
+        if (sig == 0xFEEF04BDu) {
+          DWORD ms, ls;
+          memcpy(&ms, raw + off + 8, sizeof(ms));
+          memcpy(&ls, raw + off + 12, sizeof(ls));
+          if (ms || ls) {
+            out->HighPart = (LONG)ms;
+            out->LowPart = ls;
+          }
+          break;
+        }
+      }
     }
-    static const WCHAR name[] = L"Microsoft Basic Render Driver";
-    memcpy(desc->Description, name, sizeof(name));
-    desc->VendorId = 0x1414;
-    desc->DeviceId = 0x8C;
-    /* windows gives the software adapter half of the physical memory as its shared segment. */
-    MEMORYSTATUSEX status = {sizeof(status)};
-    if (GlobalMemoryStatusEx(&status))
-        desc->SharedSystemMemory = (SIZE_T)(status.ullTotalPhys / 2);
-    desc->AdapterLuid.LowPart = luid;
-    desc->Flags = flags;
-    desc->GraphicsPreemptionGranularity = DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
-    desc->ComputePreemptionGranularity = DXGI_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
-    /* the version of d3d10warp.dll. */
-    gpu->umd_version.HighPart = (10 << 16) | 0;
-    gpu->umd_version.LowPart = (26100 << 16) | 9278;
+  }
+  FreeLibrary(mod);
 }
 
-#define DISPLAY_CLASS_KEY L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}"
+static void describe_warp(DxgiVulkan *vk, DxgiGpu *gpu, LUID luid, UINT flags,
+                          LARGE_INTEGER version)
+{
+  DXGI_ADAPTER_DESC3 *desc = &gpu->desc;
+  if (vk->count) {
+    gpu->physical = vk->gpus[0].physical;
+    gpu->properties = vk->gpus[0].properties;
+    gpu->memory = vk->gpus[0].memory;
+  }
+  static const WCHAR name[] = L"Microsoft Basic Render Driver";
+  memcpy(desc->Description, name, sizeof(name));
+  desc->VendorId = 0x1414;
+  desc->DeviceId = 0x8C;
+  MEMORYSTATUSEX status = {sizeof(status)};
+  if (GlobalMemoryStatusEx(&status))
+    desc->SharedSystemMemory = (SIZE_T)(status.ullTotalPhys / 2);
+  desc->AdapterLuid = luid;
+  desc->Flags = flags;
+  desc->GraphicsPreemptionGranularity =
+    DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
+  desc->ComputePreemptionGranularity =
+    DXGI_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
+  gpu->umd_version = version;
+}
 
-/* what the kernel's registry tells of the display: the service of its adapter, an indirect display, gpus with a driver. */
+#define DISPLAY_CLASS_KEY \
+  L"SYSTEM\\CurrentControlSet\\Control\\Class\\" \
+  L"{4d36e968-e325-11ce-bfc1-08002be10318}"
+
+static BOOL starts_with_ci(const WCHAR *s, const WCHAR *prefix, UINT *len_out)
+{
+  UINT i = 0;
+  while (prefix[i]) {
+    WCHAR a = s[i];
+    WCHAR b = prefix[i];
+    if (a >= L'A' && a <= L'Z')
+      a += L'a' - L'A';
+    if (b >= L'A' && b <= L'Z')
+      b += L'a' - L'A';
+    if (a != b)
+      return FALSE;
+    i++;
+  }
+  if (len_out)
+    *len_out = i;
+  return TRUE;
+}
+
+static BOOL resolve_video_key(WCHAR out[256])
+{
+  WCHAR raw[256] = {};
+  DWORD size = sizeof(raw);
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DEVICEMAP\\VIDEO",
+                   L"\\Device\\Video0", RRF_RT_REG_SZ, nullptr, raw, &size))
+    return FALSE;
+  UINT skip = 0;
+  const WCHAR *sub = raw;
+  if (starts_with_ci(raw, L"\\Registry\\Machine\\", &skip))
+    sub = raw + skip;
+  UINT len = 0;
+  LONG last_sep = -1;
+  while (sub[len] && len < 248) {
+    if (sub[len] == L'\\')
+      last_sep = (LONG)len;
+    len++;
+  }
+  if (last_sep <= 0 || last_sep + 7 >= 256)
+    return FALSE;
+  memcpy(out, sub, (SIZE_T)last_sep * sizeof(WCHAR));
+  static const WCHAR suffix[] = L"\\Video";
+  memcpy(out + last_sep, suffix, sizeof(suffix));
+  return TRUE;
+}
+
 static BOOL basic_display(BOOL *indirect, BOOL *gpus)
 {
-    WCHAR text[96];
-    DWORD size = sizeof(text), count = 0;
-    *indirect = *gpus = FALSE;
-    if (RegGetValueW(HKEY_LOCAL_MACHINE,
-                     L"SYSTEM\\CurrentControlSet\\Control\\Video\\{b3f36b7e-6a4d-5a41-9e2c-4d8fa1c7e903}\\Video",
-                     L"Service", RRF_RT_REG_SZ, nullptr, text, &size) ||
-        lstrcmpiW(text, L"BasicDisplay"))
-        return FALSE;
-    size = sizeof(count);
-    *indirect = !RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\IndirectKmd\\Enum", L"Count",
-                              RRF_RT_REG_DWORD, nullptr, &count, &size) && count;
-    static const PCWSTR drivers[] = {DISPLAY_CLASS_KEY L"\\0001", DISPLAY_CLASS_KEY L"\\0002"};
-    for (UINT i = 0; i < RTL_NUMBER_OF(drivers); i++) {
-        size = sizeof(text);
-        if (!RegGetValueW(HKEY_LOCAL_MACHINE, drivers[i], L"MatchingDeviceId", RRF_RT_REG_SZ, nullptr, text, &size) &&
-            !memcmp(text, L"PCI\\VEN_", 8 * sizeof(WCHAR)))
-            *gpus = TRUE;
+  WCHAR video_key[256] = {};
+  WCHAR text[96];
+  DWORD size = sizeof(text), count = 0;
+  *indirect = *gpus = FALSE;
+  if (!resolve_video_key(video_key))
+    return FALSE;
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, video_key, L"Service", RRF_RT_REG_SZ,
+                   nullptr, text, &size) ||
+      lstrcmpiW(text, L"BasicDisplay"))
+    return FALSE;
+  size = sizeof(count);
+  *indirect =
+    !RegGetValueW(HKEY_LOCAL_MACHINE,
+                  L"SYSTEM\\CurrentControlSet\\Services\\IndirectKmd\\Enum",
+                  L"Count", RRF_RT_REG_DWORD, nullptr, &count, &size) &&
+    count;
+  HKEY drivers;
+  if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, DISPLAY_CLASS_KEY, 0, KEY_READ,
+                     &drivers)) {
+    for (DWORD i = 0; ; i++) {
+      WCHAR name[256];
+      DWORD len = RTL_NUMBER_OF(name);
+      if (RegEnumKeyExW(drivers, i, name, &len, nullptr, nullptr, nullptr,
+                        nullptr))
+        break;
+      size = sizeof(text);
+      if (!RegGetValueW(drivers, name, L"MatchingDeviceId", RRF_RT_REG_SZ,
+                        nullptr, text, &size) &&
+          starts_with_ci(text, L"PCI\\VEN_", nullptr)) {
+        *gpus = TRUE;
+        break;
+      }
     }
-    return TRUE;
+    RegCloseKey(drivers);
+  }
+  return TRUE;
+}
+
+static LUID pick_warp_luid(KmtAdapterSlot *kmt, UINT kmt_count,
+                           UINT fallback_low)
+{
+  for (UINT i = 0; i < kmt_count; i++) {
+    if (!kmt[i].used && kmt[i].queried && (kmt[i].type & 0x4u)) {
+      kmt[i].used = TRUE;
+      return kmt[i].luid;
+    }
+  }
+  if (kmt_count && !kmt[kmt_count - 1].used && !kmt[kmt_count - 1].queried) {
+    kmt[kmt_count - 1].used = TRUE;
+    return kmt[kmt_count - 1].luid;
+  }
+  LUID luid = {fallback_low, 0};
+  return luid;
+}
+
+static LUID pick_basic_luid(KmtAdapterSlot *kmt, UINT kmt_count,
+                            LUID warp_luid)
+{
+  for (UINT i = 0; i < kmt_count; i++) {
+    if (!kmt[i].used && kmt[i].queried && !(kmt[i].type & 0x4u) &&
+        kmt[i].vendor == 0x1414u) {
+      kmt[i].used = TRUE;
+      return kmt[i].luid;
+    }
+  }
+  LUID luid = {warp_luid.LowPart + 1, warp_luid.HighPart};
+  return luid;
 }
 
 static BOOL CALLBACK init_vulkan(INIT_ONCE *once, void *param, void **context)
 {
-    DxgiVulkan *vk = &g_vulkan;
-    find_gpus(vk);
-    /* adapters keep their luid across processes, the kernel tells the same ones in the directx key. */
-    UINT luid = 0x0000D3D0 + RTL_NUMBER_OF(vk->gpus);
-    describe_warp(vk, &vk->warp, luid, DXGI_ADAPTER_FLAG3_SOFTWARE);
-    describe_warp(vk, &vk->basic, luid + 1, 0);
-    describe_warp(vk, &vk->indirect, luid + 2, 0);
-    BOOL indirect, gpus;
-    if (basic_display(&indirect, &gpus)) {
-        vk->list[vk->listed++] = &vk->basic;
-        vk->list[vk->listed++] = &vk->warp;
-        if (indirect)
-            vk->list[vk->listed++] = &vk->indirect;
-        for (UINT i = 0; gpus && i < vk->count; i++)
-            vk->list[vk->listed++] = &vk->gpus[i];
-    } else {
-        for (UINT i = 0; i < vk->count; i++)
-            vk->list[vk->listed++] = &vk->gpus[i];
-        vk->list[vk->listed++] = &vk->warp;
-    }
-    return TRUE;
+  DxgiVulkan *vk = &g_vulkan;
+  KmtAdapterSlot kmt[16];
+  LARGE_INTEGER version = {};
+  UINT kmt_count = kmt_load_adapters(kmt, RTL_NUMBER_OF(kmt), &version);
+  if (!version.QuadPart)
+    query_warp_version(&version);
+  UINT fallback_base = fallback_luid_base();
+  find_gpus(vk, kmt, kmt_count, fallback_base);
+  LUID warp_luid =
+    pick_warp_luid(kmt, kmt_count, fallback_base + RTL_NUMBER_OF(vk->gpus));
+  LUID basic_luid = pick_basic_luid(kmt, kmt_count, warp_luid);
+  LUID indirect_luid = {basic_luid.LowPart + 1, basic_luid.HighPart};
+  describe_warp(vk, &vk->warp, warp_luid, DXGI_ADAPTER_FLAG3_SOFTWARE,
+                version);
+  describe_warp(vk, &vk->basic, basic_luid, 0, version);
+  describe_warp(vk, &vk->indirect, indirect_luid, 0, version);
+  BOOL indirect, gpus;
+  if (basic_display(&indirect, &gpus)) {
+    vk->list[vk->listed++] = &vk->basic;
+    vk->list[vk->listed++] = &vk->warp;
+    if (indirect)
+      vk->list[vk->listed++] = &vk->indirect;
+    for (UINT i = 0; gpus && i < vk->count; i++)
+      vk->list[vk->listed++] = &vk->gpus[i];
+  }
+  else {
+    for (UINT i = 0; i < vk->count; i++)
+      vk->list[vk->listed++] = &vk->gpus[i];
+    vk->list[vk->listed++] = &vk->warp;
+  }
+  return TRUE;
 }
 
 const DxgiVulkan *DxgiGetVulkan(void)

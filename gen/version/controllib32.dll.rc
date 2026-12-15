@@ -1,0 +1,28 @@
+1 VERSIONINFO
+FILEVERSION 1, 3, 306, 0
+PRODUCTVERSION 1, 3, 0, 0
+FILEFLAGSMASK 0x3F
+FILEFLAGS 0x0
+FILEOS 0x40004
+FILETYPE 2
+FILESUBTYPE 0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Intel Corporation"
+      VALUE "FileDescription",
+        "Intel Graphics Control Lib Loader for Intel Graphics"
+      VALUE "FileVersion", "1.3.306.0"
+      VALUE "InternalName", "ControlLib32.dll"
+      VALUE "OriginalFilename", "ControlLib32.dll"
+      VALUE "ProductName", "Intel Graphics Control Lib Loader for Windows(R)"
+      VALUE "ProductVersion", "1.3.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

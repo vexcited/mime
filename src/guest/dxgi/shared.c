@@ -25,7 +25,7 @@ struct DxgiSemaphore {
     LONG refs;
 };
 
-static DxgiShared *g_shared[8];
+static DxgiShared *g_shared[MIME_DXGI_MAX_GPUS];
 static SRWLOCK g_shared_lock = SRWLOCK_INIT;
 
 HRESULT DxgiAcquireShared(const DxgiGpu *gpu, const void *create_info, const void *profile, UINT profile_size,
