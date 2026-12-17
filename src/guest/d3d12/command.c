@@ -292,12 +292,6 @@ VkCommandBuffer D12CommandListBuffer(ID3D12CommandList *iface)
     return list->open || FAILED(list->error) ? VK_NULL_HANDLE : list->cmd;
 }
 
-BOOL D12CommandListNeedsBoundary(ID3D12CommandList *iface)
-{
-    D12CommandList *list = D12CommandListFrom(iface);
-    return list && list->copied;
-}
-
 static D12Vk *vk_of(D12CommandList *list) { return &list->child.device->vk; }
 
 static void end_stream_output(D12CommandList *list);
@@ -356,6 +350,16 @@ static void flush_barriers_only(D12CommandList *list)
     if (list->has_pending_mem) {
         VkPipelineStageFlags2 ss = list->pending_mem.srcStageMask, ds = list->pending_mem.dstStageMask;
         VkAccessFlags2 sa = list->pending_mem.srcAccessMask;
+        if (list->copy_range_count) {
+          VkPipelineStageFlags2 transfers =
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+          VkAccessFlags2 writes = VK_ACCESS_2_TRANSFER_WRITE_BIT |
+            VK_ACCESS_2_MEMORY_WRITE_BIT;
+          if ((ss & transfers) && (ds & transfers) && (sa & writes) &&
+              (list->pending_mem.dstAccessMask & writes))
+            list->copy_range_count = 0;
+        }
         if ((ss & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT) && (sa & VK_ACCESS_2_TRANSFER_WRITE_BIT) &&
             ((ds & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) ||
              ((ds & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) && (ds & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT))))
@@ -1314,17 +1318,25 @@ static BOOL prepare_draw(D12CommandList *list)
         D12FlushBarriers(list);
     }
     if (list->bound_graphics != p) {
-        BOOL was_mesh = list->bound_graphics && list->bound_graphics->mesh;
-        BOOL strip_changed = !list->bound_graphics || list->bound_graphics->strip_cut != p->strip_cut;
-        vk->vkCmdBindPipeline(list->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline);
-        list->bound_graphics = p;
-        list->state_dirty = TRUE;
-        if (was_mesh && !p->mesh) {
-            list->topology_dirty = TRUE;
-            list->dyn_topo_valid = FALSE;
-        } else if (strip_changed && !p->mesh) {
-            list->topology_dirty = TRUE;
-        }
+      BOOL was_mesh = list->bound_graphics && list->bound_graphics->mesh;
+      BOOL stride_disturbed = list->bound_graphics &&
+        (list->bound_graphics->mesh || !list->bound_graphics->slot_mask);
+      BOOL strip_changed = !list->bound_graphics ||
+        list->bound_graphics->strip_cut != p->strip_cut;
+      vk->vkCmdBindPipeline(
+        list->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline
+      );
+      list->bound_graphics = p;
+      list->state_dirty = TRUE;
+      if (stride_disturbed && !p->mesh && p->slot_mask)
+        list->vb_dirty |= ~0u;
+      if (was_mesh && !p->mesh) {
+        list->topology_dirty = TRUE;
+        list->dyn_topo_valid = FALSE;
+      }
+      else if (strip_changed && !p->mesh) {
+        list->topology_dirty = TRUE;
+      }
     }
     BOOL first_dyn = !list->dyn_valid;
     /* mesh pipelines have no topology or vertex buffers, those wait for the next vertex pipeline. */
@@ -1491,27 +1503,53 @@ static D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE list_get_type(ID3D12GraphicsCom
 
 static HRESULT STDMETHODCALLTYPE list_close(ID3D12GraphicsCommandList10 *iface)
 {
-    D12CommandList *list = impl(iface);
-    if (!list->open)
-        return E_FAIL;
-    end_rendering(list);
-    if (list->cs_uav_needs_gfx) {
-        queue_mem_barrier(list, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                          VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-                          VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
-        list->cs_uav_needs_gfx = FALSE;
+  D12CommandList *list = impl(iface);
+  if (!list->open)
+    return E_FAIL;
+
+  end_rendering(list);
+  if (list->pending_clear_count)
+    flush_pending_clears(list);
+  if (list->cs_uav_needs_gfx) {
+    queue_mem_barrier(
+      list,
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      VK_ACCESS_2_SHADER_WRITE_BIT,
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT
+    );
+    list->cs_uav_needs_gfx = FALSE;
+  }
+  if (list->copied) {
+    VkAccessFlags2 full_rw = VK_ACCESS_2_MEMORY_READ_BIT |
+      VK_ACCESS_2_MEMORY_WRITE_BIT;
+    BOOL covered = list->has_pending_mem &&
+      (list->pending_mem.srcStageMask & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT) &&
+      (list->pending_mem.srcAccessMask & VK_ACCESS_2_TRANSFER_WRITE_BIT) &&
+      (list->pending_mem.dstStageMask & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) &&
+      (list->pending_mem.dstAccessMask & full_rw) == full_rw;
+    if (!covered) {
+      queue_mem_barrier(
+        list,
+        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+        VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        full_rw
+      );
     }
-    D12FlushBarriers(list);
-    if (list->predicated) {
-        vk_of(list)->vkCmdEndConditionalRenderingEXT(list->cmd);
-        list->predicated = FALSE;
-    }
-    if (vk_of(list)->vkEndCommandBuffer(list->cmd) != VK_SUCCESS && SUCCEEDED(list->error))
-        list->error = E_OUTOFMEMORY;
-    list->open = FALSE;
-    if (list->allocator)
-        list->allocator->recording = nullptr;
-    return list->error;
+  }
+  D12FlushBarriers(list);
+  if (list->predicated) {
+    vk_of(list)->vkCmdEndConditionalRenderingEXT(list->cmd);
+    list->predicated = FALSE;
+  }
+  if (vk_of(list)->vkEndCommandBuffer(list->cmd) != VK_SUCCESS &&
+      SUCCEEDED(list->error))
+    list->error = E_OUTOFMEMORY;
+  list->open = FALSE;
+  if (list->allocator)
+    list->allocator->recording = nullptr;
+  return list->error;
 }
 
 static HRESULT begin(D12CommandList *list, D12CommandAllocator *allocator, D12PipelineState *initial)
@@ -1524,7 +1562,6 @@ static HRESULT begin(D12CommandList *list, D12CommandAllocator *allocator, D12Pi
     if (!cmd)
         return E_OUTOFMEMORY;
     VkCommandBufferBeginInfo info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vk_of(list)->vkBeginCommandBuffer(cmd, &info) != VK_SUCCESS)
         return E_OUTOFMEMORY;
     if (list->allocator != allocator) {
@@ -1540,6 +1577,7 @@ static HRESULT begin(D12CommandList *list, D12CommandAllocator *allocator, D12Pi
     list->render_samples = 0;
     list->written_count = 0;
     list->copied = FALSE;
+    list->copy_range_count = 0;
     list->has_pending_mem = FALSE;
     list->pending_mem = (VkMemoryBarrier2){VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     list->pending_img_count = 0;
@@ -1564,6 +1602,124 @@ static void STDMETHODCALLTYPE list_clear_state(ID3D12GraphicsCommandList10 *ifac
 
 /* ------------------------------------------------------------------ copies */
 
+static void flush_buffer_copy_ranges(D12CommandList *list)
+{
+  queue_mem_barrier(
+    list,
+    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+    VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT
+  );
+  flush_barriers_only(list);
+}
+
+static void track_buffer_copy_read(
+  D12CommandList *list, VkBuffer src, VkDeviceSize first, VkDeviceSize end
+)
+{
+  if (!src || end <= first)
+    return;
+
+  for (UINT i = 0; i < list->copy_range_count; i++) {
+    const D12CopyRange *range = &list->copy_ranges[i];
+    if (range->buffer == src && first < range->end && range->first < end) {
+      flush_buffer_copy_ranges(list);
+      return;
+    }
+  }
+}
+
+/* D3D orders overlapping buffer transfers. Keep disjoint writes batched. */
+static void track_buffer_copy_write(
+  D12CommandList *list, VkBuffer dst, VkDeviceSize first, VkDeviceSize end
+)
+{
+  if (!dst || end <= first)
+    return;
+
+  for (UINT i = 0; i < list->copy_range_count; i++) {
+    const D12CopyRange *range = &list->copy_ranges[i];
+    if (range->buffer == dst && first < range->end && range->first < end) {
+      flush_buffer_copy_ranges(list);
+      break;
+    }
+  }
+
+  for (UINT i = 0; i < list->copy_range_count; i++) {
+    D12CopyRange *range = &list->copy_ranges[i];
+    if (range->buffer != dst)
+      continue;
+    if (first == range->end) {
+      range->end = end;
+      for (UINT j = i + 1; j < list->copy_range_count; j++) {
+        if (list->copy_ranges[j].buffer == dst &&
+            list->copy_ranges[j].first == range->end) {
+          range->end = list->copy_ranges[j].end;
+          list->copy_ranges[j] = list->copy_ranges[--list->copy_range_count];
+          break;
+        }
+      }
+      return;
+    }
+    if (end == range->first) {
+      range->first = first;
+      for (UINT j = i + 1; j < list->copy_range_count; j++) {
+        if (list->copy_ranges[j].buffer == dst &&
+            list->copy_ranges[j].end == range->first) {
+          range->first = list->copy_ranges[j].first;
+          list->copy_ranges[j] = list->copy_ranges[--list->copy_range_count];
+          break;
+        }
+      }
+      return;
+    }
+  }
+
+  if (list->copy_range_count == RTL_NUMBER_OF(list->copy_ranges))
+    flush_buffer_copy_ranges(list);
+  list->copy_ranges[list->copy_range_count++] = (D12CopyRange){
+    dst, first, end
+  };
+}
+
+static UINT64 footprint_span(
+  const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp,
+  VkExtent3D extent,
+  UINT block,
+  UINT block_bytes
+)
+{
+  if (!extent.width || !extent.height || !extent.depth)
+    return 0;
+  UINT64 rows = ((UINT64)extent.height + block - 1) / block;
+  UINT64 cols = ((UINT64)extent.width + block - 1) / block;
+  UINT64 fp_rows = ((UINT64)fp->Footprint.Height + block - 1) / block;
+  UINT64 slice = (UINT64)fp->Footprint.RowPitch * D12_MAX(rows, fp_rows);
+  return (UINT64)(extent.depth - 1) * slice +
+    (rows - 1) * (UINT64)fp->Footprint.RowPitch +
+    cols * (UINT64)block_bytes;
+}
+
+static void copy_buffer(
+  D12CommandList *list,
+  VkBuffer src,
+  VkBuffer dst,
+  const VkBufferCopy *region
+)
+{
+  if (!region->size)
+    return;
+  track_buffer_copy_read(
+    list, src, region->srcOffset, region->srcOffset + region->size
+  );
+  track_buffer_copy_write(
+    list, dst, region->dstOffset, region->dstOffset + region->size
+  );
+  list->copied = TRUE;
+  vk_of(list)->vkCmdCopyBuffer(list->cmd, src, dst, 1, region);
+}
+
 static void STDMETHODCALLTYPE list_copy_buffer_region(ID3D12GraphicsCommandList10 *iface, ID3D12Resource *dst,
                                                       UINT64 dst_offset, ID3D12Resource *src, UINT64 src_offset,
                                                       UINT64 bytes)
@@ -1575,8 +1731,7 @@ static void STDMETHODCALLTYPE list_copy_buffer_region(ID3D12GraphicsCommandList1
     end_rendering(list);
     D12FlushBarriers(list);
     VkBufferCopy region = {s->offset + src_offset, d->offset + dst_offset, bytes};
-    list->copied = TRUE;
-    vk_of(list)->vkCmdCopyBuffer(list->cmd, s->buffer, d->buffer, 1, &region);
+    copy_buffer(list, s->buffer, d->buffer, &region);
 }
 
 /* only the aspect of the subresource's plane. */
@@ -1641,6 +1796,7 @@ static void transfer_barrier(D12CommandList *list)
     dep.memoryBarrierCount = 1;
     dep.pMemoryBarriers = &b;
     vk_of(list)->vkCmdPipelineBarrier2(list->cmd, &dep);
+    list->copy_range_count = 0;
 }
 
 /* bytes per texel of one aspect in a buffer. */
@@ -1703,24 +1859,40 @@ static void STDMETHODCALLTYPE list_copy_texture_region(ID3D12GraphicsCommandList
         src->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
         if (!d->image || !s->buffer)
             return;
-        VkBufferImageCopy region = footprint_region(s, &src->PlacedFootprint, d, dst->SubresourceIndex, at, box, TRUE);
-        list->copied = TRUE;
-        if (region.imageExtent.width && region.imageExtent.height && region.imageExtent.depth)
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = src->PlacedFootprint;
+        VkBufferImageCopy region = footprint_region(s, &fp, d, dst->SubresourceIndex, at, box, TRUE);
+        if (region.imageExtent.width && region.imageExtent.height && region.imageExtent.depth) {
+            const D3dFormat *f = D3dGetFormat(fp.Footprint.Format);
+            UINT block = f->vk != VK_FORMAT_UNDEFINED ? f->block : 1;
+            UINT block_bytes = f->vk != VK_FORMAT_UNDEFINED ? f->block_bytes : 4;
+            UINT64 span = footprint_span(&fp, region.imageExtent, block, block_bytes);
+            track_buffer_copy_read(
+              list, s->buffer, region.bufferOffset, region.bufferOffset + span
+            );
+            list->copied = TRUE;
             vk->vkCmdCopyBufferToImage(list->cmd, s->buffer, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-    } else if (dst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
-               src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+        }
+    }
+    else if (dst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
+             src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
         if (!s->image || !d->buffer)
             return;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = dst->PlacedFootprint;
         VkBufferImageCopy region = footprint_region(d, &fp, s, src->SubresourceIndex, (VkOffset3D){0}, box, FALSE);
         /* the destination point offsets into the buffer, in blocks. */
         const D3dFormat *f = D3dGetFormat(fp.Footprint.Format);
-        UINT block = f->vk != VK_FORMAT_UNDEFINED ? f->block : 1, block_bytes = f->vk != VK_FORMAT_UNDEFINED ? f->block_bytes : 4;
+        UINT block = f->vk != VK_FORMAT_UNDEFINED ? f->block : 1;
+        UINT block_bytes = f->vk != VK_FORMAT_UNDEFINED ? f->block_bytes : 4;
         region.bufferOffset += (UINT64)z * fp.Footprint.RowPitch * (fp.Footprint.Height / block) +
                                (UINT64)(y / block) * fp.Footprint.RowPitch + (UINT64)(x / block) * block_bytes;
-        list->copied = TRUE;
-        if (region.imageExtent.width && region.imageExtent.height && region.imageExtent.depth)
+        if (region.imageExtent.width && region.imageExtent.height && region.imageExtent.depth) {
+            UINT64 span = footprint_span(&fp, region.imageExtent, block, block_bytes);
+            track_buffer_copy_write(
+              list, d->buffer, region.bufferOffset, region.bufferOffset + span
+            );
+            list->copied = TRUE;
             vk->vkCmdCopyImageToBuffer(list->cmd, s->image, VK_IMAGE_LAYOUT_GENERAL, d->buffer, 1, &region);
+        }
     } else if (dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
                src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
         if (!s->image || !d->image)
@@ -1756,11 +1928,9 @@ static void STDMETHODCALLTYPE list_copy_resource(ID3D12GraphicsCommandList10 *if
         return;
     end_rendering(list);
     D12FlushBarriers(list);
-    D12Vk *vk = vk_of(list);
     if (d->buffer && s->buffer) {
         VkBufferCopy region = {s->offset, d->offset, D12_MIN(s->desc.Width, d->desc.Width)};
-        list->copied = TRUE;
-        vk->vkCmdCopyBuffer(list->cmd, s->buffer, d->buffer, 1, &region);
+        copy_buffer(list, s->buffer, d->buffer, &region);
         return;
     }
     if (!d->image || !s->image)
@@ -1804,9 +1974,8 @@ static void STDMETHODCALLTYPE list_copy_tiles(ID3D12GraphicsCommandList10 *iface
         VkDeviceSize at = b->offset + buffer_offset + (VkDeviceSize)i * 65536;
         if (!r->image) {
             VkBufferCopy region = {to_buffer ? place.opaque : at, to_buffer ? at : place.opaque, 65536};
-            list->copied = TRUE;
-            vk->vkCmdCopyBuffer(list->cmd, to_buffer ? r->buffer : b->buffer, to_buffer ? b->buffer : r->buffer, 1,
-                                &region);
+            copy_buffer(list, to_buffer ? r->buffer : b->buffer,
+                        to_buffer ? b->buffer : r->buffer, &region);
             continue;
         }
         /* direct3d defines no layout for packed mips, so their tiles do not copy. */
@@ -1814,11 +1983,16 @@ static void STDMETHODCALLTYPE list_copy_tiles(ID3D12GraphicsCommandList10 *iface
             continue;
         VkBufferImageCopy region = {at, r->tile_shape.width, r->tile_shape.height,
                                     {VK_IMAGE_ASPECT_COLOR_BIT, place.mip, place.layer, 1}, place.at, place.extent};
-        list->copied = TRUE;
-        if (to_buffer)
+        if (to_buffer) {
+            track_buffer_copy_write(list, b->buffer, at, at + 65536);
+            list->copied = TRUE;
             vk->vkCmdCopyImageToBuffer(list->cmd, r->image, VK_IMAGE_LAYOUT_GENERAL, b->buffer, 1, &region);
-        else
+        }
+        else {
+            track_buffer_copy_read(list, b->buffer, at, at + 65536);
+            list->copied = TRUE;
             vk->vkCmdCopyBufferToImage(list->cmd, b->buffer, r->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        }
     }
     HeapFree(GetProcessHeap(), 0, tiles);
 }
@@ -2361,32 +2535,44 @@ static void STDMETHODCALLTYPE list_clear_depth_stencil_view(ID3D12GraphicsComman
 }
 
 /* patterns of up to 16 bytes, filled a word at a time when the pattern fits in one. */
-static void fill_pattern(D12CommandList *list, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
-                         const BYTE *pattern, UINT pattern_size)
+static void fill_pattern(
+  D12CommandList *list,
+  VkBuffer buffer,
+  VkDeviceSize offset,
+  VkDeviceSize size,
+  const BYTE *pattern,
+  UINT pattern_size
+)
 {
-    D12Vk *vk = vk_of(list);
-    UINT word;
-    if (pattern_size <= 4 && 4 % pattern_size == 0) {
-        BYTE w[4];
-        for (UINT i = 0; i < 4; i++)
-            w[i] = pattern[i % pattern_size];
-        memcpy(&word, w, 4);
-        list->copied = TRUE;
-        vk->vkCmdFillBuffer(list->cmd, buffer, offset, size & ~3ull, word);
-        return;
-    }
-    BYTE chunk[4096];
-    UINT chunk_size = sizeof(chunk) / pattern_size * pattern_size;
-    for (UINT i = 0; i < chunk_size; i += pattern_size)
-        memcpy(chunk + i, pattern, pattern_size);
-    for (VkDeviceSize done = 0; done < size;) {
-        VkDeviceSize n = D12_MIN((VkDeviceSize)chunk_size, size - done) & ~3ull;
-        if (!n)
-            break;
-        list->copied = TRUE;
-        vk->vkCmdUpdateBuffer(list->cmd, buffer, offset + done, n, chunk);
-        done += n;
-    }
+  D12Vk *vk = vk_of(list);
+  VkDeviceSize aligned = size & ~3ull;
+  if (!aligned)
+    return;
+
+  track_buffer_copy_write(list, buffer, offset, offset + aligned);
+  UINT word;
+  if (pattern_size <= 4 && 4 % pattern_size == 0) {
+    BYTE w[4];
+    for (UINT i = 0; i < 4; i++)
+      w[i] = pattern[i % pattern_size];
+    memcpy(&word, w, 4);
+    list->copied = TRUE;
+    vk->vkCmdFillBuffer(list->cmd, buffer, offset, aligned, word);
+    return;
+  }
+
+  BYTE chunk[4096];
+  UINT chunk_size = sizeof(chunk) / pattern_size * pattern_size;
+  for (UINT i = 0; i < chunk_size; i += pattern_size)
+    memcpy(chunk + i, pattern, pattern_size);
+  for (VkDeviceSize done = 0; done < aligned;) {
+    VkDeviceSize n = D12_MIN((VkDeviceSize)chunk_size, aligned - done) & ~3ull;
+    if (!n)
+      break;
+    list->copied = TRUE;
+    vk->vkCmdUpdateBuffer(list->cmd, buffer, offset + done, n, chunk);
+    done += n;
+  }
 }
 
 /*
@@ -2725,6 +2911,8 @@ static void STDMETHODCALLTYPE list_resource_barrier(ID3D12GraphicsCommandList10 
         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
         VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT |
         VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    /* Queuing this barrier emits outstanding clears as transfers. */
+    BOOL transfers = list->copied || list->pending_clear_count;
     for (UINT i = 0; i < count; i++) {
         const D3D12_RESOURCE_BARRIER *r = &barriers[i];
         if (r->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
@@ -2754,32 +2942,35 @@ static void STDMETHODCALLTYPE list_resource_barrier(ID3D12GraphicsCommandList10 
             if (before_ro && !after)
                 break;
             if (!before && after_ro) {
-                if (list->copied || !is_img) {
-                    b.srcStageMask |= list->copied ? (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
-                                                   : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                if (transfers || !is_img) {
+                    b.srcStageMask |= transfers
+                      ? (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
+                      : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
                     b.srcAccessMask |= !is_img ? VK_ACCESS_2_MEMORY_WRITE_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT;
                     state_scope_ex(device, after, is_img, FALSE, &b.dstStageMask, &b.dstAccessMask);
                 }
                 break;
             }
             if (!before && !after_ro) {
-                if (list->copied || !is_img) {
+                if (transfers || !is_img) {
                     b.srcStageMask |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
                     b.srcAccessMask |= !is_img ? VK_ACCESS_2_MEMORY_WRITE_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT;
-                } else {
+                }
+                else {
                     b.srcStageMask |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
                 }
                 state_scope_ex(device, after, is_img, TRUE, &b.dstStageMask, &b.dstAccessMask);
                 break;
             }
-            state_scope_ex(device, before, is_img, list->copied, &b.srcStageMask, &b.srcAccessMask);
+            state_scope_ex(device, before, is_img, transfers, &b.srcStageMask,
+                           &b.srcAccessMask);
             state_scope_ex(device, after, is_img, TRUE, &b.dstStageMask, &b.dstAccessMask);
             break;
         }
         case D3D12_RESOURCE_BARRIER_TYPE_UAV: {
             D12Resource *res = D12ResourceFrom(r->UAV.pResource);
             BOOL is_img = res && res->image != VK_NULL_HANDLE;
-            if (!list->gfx_uav_dirty && !list->copied) {
+            if (!list->gfx_uav_dirty && !transfers) {
                 /* consecutive compute UAV barriers need only a fast compute-to-compute memory barrier;
                  * visibility to any subsequent graphics/RT draw is deferred until prepare_draw/list_close. */
                 b.srcStageMask |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -2788,10 +2979,11 @@ static void STDMETHODCALLTYPE list_resource_barrier(ID3D12GraphicsCommandList10 
                 b.dstAccessMask |= VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
                 if (list->type == D3D12_COMMAND_LIST_TYPE_DIRECT)
                     list->cs_uav_needs_gfx = TRUE;
-            } else {
+            }
+            else {
                 UINT mask = D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
                             (is_img ? 0 : D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
-                state_scope_ex(device, mask, is_img, list->copied, &b.srcStageMask, &b.srcAccessMask);
+                state_scope_ex(device, mask, is_img, transfers, &b.srcStageMask, &b.srcAccessMask);
                 state_scope_ex(device, mask, is_img, TRUE, &b.dstStageMask, &b.dstAccessMask);
             }
             break;
@@ -3044,15 +3236,37 @@ static void STDMETHODCALLTYPE list_end_query(ID3D12GraphicsCommandList10 *iface,
         D12EndQuery(list, D12QueryHeapFrom(heap), type, index);
 }
 
-static void STDMETHODCALLTYPE list_resolve_query_data(ID3D12GraphicsCommandList10 *iface, ID3D12QueryHeap *heap,
-                                                      D3D12_QUERY_TYPE type, UINT start, UINT count,
-                                                      ID3D12Resource *dst, UINT64 offset)
+static void STDMETHODCALLTYPE list_resolve_query_data(
+  ID3D12GraphicsCommandList10 *iface,
+  ID3D12QueryHeap *heap,
+  D3D12_QUERY_TYPE type,
+  UINT start,
+  UINT count,
+  ID3D12Resource *dst,
+  UINT64 offset
+)
 {
-    D12CommandList *list = impl(iface);
-    if (!list->open || !heap || !dst || !count)
-        return;
-    end_rendering(list);
-    D12ResolveQueries(list, D12QueryHeapFrom(heap), type, start, count, D12ResourceFrom(dst), offset);
+  D12CommandList *list = impl(iface);
+  D12Resource *d = D12ResourceFrom(dst);
+  if (!list->open || !heap || !d || !count)
+    return;
+  end_rendering(list);
+  if (d->buffer) {
+    UINT stride = 8;
+    if (type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS)
+      stride = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+    else if (type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 &&
+             type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3)
+      stride = sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
+    D12FlushBarriers(list);
+    track_buffer_copy_write(
+      list,
+      d->buffer,
+      d->offset + offset,
+      d->offset + offset + (VkDeviceSize)count * stride
+    );
+  }
+  D12ResolveQueries(list, D12QueryHeapFrom(heap), type, start, count, d, offset);
 }
 
 /* uses vulkan conditional rendering, which reads the predicate's low 32 bits. */
@@ -3243,8 +3457,7 @@ static void atomic_copy(D12CommandList *list, ID3D12Resource *dst, UINT64 dst_of
     end_rendering(list);
     D12FlushBarriers(list);
     VkBufferCopy region = {s->offset + src_offset, d->offset + dst_offset, size};
-    list->copied = TRUE;
-    vk_of(list)->vkCmdCopyBuffer(list->cmd, s->buffer, d->buffer, 1, &region);
+    copy_buffer(list, s->buffer, d->buffer, &region);
 }
 
 static void STDMETHODCALLTYPE list_atomic_copy_uint(ID3D12GraphicsCommandList10 *iface, ID3D12Resource *dst,
@@ -3287,9 +3500,11 @@ static void STDMETHODCALLTYPE list_write_buffer_immediate(ID3D12GraphicsCommandL
         memcpy(&value, p + 8, 4);
         VkBuffer buffer;
         VkDeviceSize offset;
-        list->copied = TRUE;
-        if (D12AddressLookup(list->child.device, address, &buffer, &offset, nullptr))
+        if (D12AddressLookup(list->child.device, address, &buffer, &offset, nullptr)) {
+            track_buffer_copy_write(list, buffer, offset, offset + 4);
+            list->copied = TRUE;
             vk_of(list)->vkCmdUpdateBuffer(list->cmd, buffer, offset, 4, &value);
+        }
     }
 }
 
@@ -3395,6 +3610,28 @@ static void STDMETHODCALLTYPE list_meta_command(ID3D12GraphicsCommandList10 *ifa
 {
 }
 
+static void track_postbuild_info_write(
+  D12CommandList *list,
+  const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *desc,
+  UINT count
+)
+{
+  if (!desc || !count)
+    return;
+  UINT stride = desc->InfoType ==
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION
+    ? 16 : 8;
+  VkBuffer buffer;
+  VkDeviceSize offset;
+  if (D12AddressLookup(
+    list->child.device, desc->DestBuffer, &buffer, &offset, nullptr
+  )) {
+    track_buffer_copy_write(
+      list, buffer, offset, offset + (VkDeviceSize)count * stride
+    );
+  }
+}
+
 static void STDMETHODCALLTYPE list_build_acceleration_structure(
     ID3D12GraphicsCommandList10 *iface, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *desc, UINT count,
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *postbuild)
@@ -3417,8 +3654,11 @@ static void STDMETHODCALLTYPE list_build_acceleration_structure(
         return;
     /* postbuild info needs the finished build. */
     barrier(list);
-    for (UINT i = 0; i < count; i++)
+    list->copied = TRUE;
+    for (UINT i = 0; i < count; i++) {
+        track_postbuild_info_write(list, &postbuild[i], 1);
         D12EmitPostbuildInfo(list->allocator, list->cmd, &postbuild[i], 1, &desc->DestAccelerationStructureData);
+    }
 }
 
 static void STDMETHODCALLTYPE list_emit_postbuild_info(
@@ -3430,7 +3670,9 @@ static void STDMETHODCALLTYPE list_emit_postbuild_info(
         return;
     end_rendering(list);
     D12FlushBarriers(list);
+    track_postbuild_info_write(list, desc, count);
     D12EmitPostbuildInfo(list->allocator, list->cmd, desc, count, src);
+    list->copied = TRUE;
 }
 
 static void STDMETHODCALLTYPE list_copy_acceleration_structure(ID3D12GraphicsCommandList10 *iface,

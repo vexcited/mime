@@ -339,6 +339,8 @@ static HRESULT create_vulkan_device(D12Device *device, IDXGIAdapter *adapter, co
 #define X(name) vk->name = (PFN_##name)vk->vkGetDeviceProcAddr(vk->device, #name);
     D12_VK_DEVICE_FUNCS(X)
 #undef X
+    vk->vkMxPollSemaphore = (PFN_vkMxPollSemaphore)
+      vk->vkGetDeviceProcAddr(vk->device, "vkMxPollSemaphore");
     vk->vkMxShareExportMemory = (PFN_vkMxShareExportMemory)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareExportMemory");
     vk->vkMxShareImportMemory = (PFN_vkMxShareImportMemory)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareImportMemory");
     vk->vkMxShareExportSemaphore =

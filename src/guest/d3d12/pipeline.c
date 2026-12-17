@@ -357,6 +357,10 @@ static void shader_cache_key(const D12Device *device, D12Stage stage, const void
         (UINT)device->has_barycentrics,
     };
     hash_mix(&h0, &h1, meta, sizeof(meta));
+    if (stage == D12_CS) {
+      UINT32 revision = DXIL_COMPUTE_REVISION;
+      hash_mix(&h0, &h1, &revision, sizeof(revision));
+    }
     if (count)
         hash_mix(&h0, &h1, bindings, count * sizeof(*bindings));
     if (options->linked_inputs || options->per_primitive) {
@@ -853,6 +857,10 @@ static void host_stage_hash(const MvkD12Stage *s, UINT64 *o0, UINT64 *o1)
     UINT64 h0 = 0xcbf29ce484222325ull, h1 = 0x84222325cbf29ce4ull;
     UINT32 meta[6] = {s->stage, s->dxil_size, s->binding_count, s->sample_count, s->flags, s->inf_nan_widths};
     hash_mix(&h0, &h1, meta, sizeof(meta));
+    if (s->stage == D12_CS) {
+      UINT32 revision = DXIL_COMPUTE_REVISION;
+      hash_mix(&h0, &h1, &revision, sizeof(revision));
+    }
     if (s->binding_count && s->bindings)
         hash_mix(&h0, &h1, s->bindings, (SIZE_T)s->binding_count * sizeof(DxbcRootBinding));
     if (s->dxil_size && s->dxil) {
@@ -1538,7 +1546,8 @@ static HRESULT build_graphics(D12Device *device, D12PipelineState *state, const 
     if (!state->mesh) {
         dynamic[dyn_count++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY;
         dynamic[dyn_count++] = VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE;
-        dynamic[dyn_count++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+        if (binding_count)
+          dynamic[dyn_count++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
         if (device->has_patch_points)
             dynamic[dyn_count++] = VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT;
     }

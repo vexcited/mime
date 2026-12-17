@@ -828,107 +828,214 @@ static int memory_type(D12Device *device, UINT allowed, VkMemoryPropertyFlags wa
     return -1;
 }
 
-/* a buffer bound to memory of its own, of a type with the wanted flags; *type is -1 when none allows it. */
-static HRESULT bound_buffer(D12Device *device, UINT64 size, VkBufferUsageFlags usage, VkMemoryPropertyFlags wanted,
-                            VkBuffer *buffer, VkDeviceMemory *memory, int *type)
+static HRESULT bound_buffer(
+  D12Device *device,
+  UINT64 size,
+  VkBufferUsageFlags usage,
+  VkMemoryPropertyFlags wanted,
+  VkBuffer *buffer,
+  VkDeviceMemory *memory,
+  int *type
+)
 {
-    D12Vk *vk = &device->vk;
-    *type = -1;
-    VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    info.size = size;
-    info.usage = usage;
-    if (vk->vkCreateBuffer(vk->device, &info, nullptr, buffer) != VK_SUCCESS)
-        return E_OUTOFMEMORY;
-    VkMemoryRequirements req;
-    vk->vkGetBufferMemoryRequirements(vk->device, *buffer, &req);
-    *type = memory_type(device, req.memoryTypeBits, wanted);
-    if (*type < 0 && wanted == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-        *type = memory_type(device, req.memoryTypeBits, 0);
-    if (*type < 0)
-        return E_OUTOFMEMORY;
-    VkMemoryAllocateFlagsInfo flags = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
-    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-    VkMemoryAllocateInfo alloc = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
-    alloc.allocationSize = req.size;
-    alloc.memoryTypeIndex = (UINT)*type;
-    if (vk->vkAllocateMemory(vk->device, &alloc, nullptr, memory) != VK_SUCCESS ||
-        vk->vkBindBufferMemory(vk->device, *buffer, *memory, 0) != VK_SUCCESS)
-        return E_OUTOFMEMORY;
-    return S_OK;
+  D12Vk *vk = &device->vk;
+  *type = -1;
+  *buffer = VK_NULL_HANDLE;
+  *memory = VK_NULL_HANDLE;
+
+  VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  info.size = size;
+  info.usage = usage;
+  if (vk->vkCreateBuffer(vk->device, &info, nullptr, buffer) != VK_SUCCESS)
+    return E_OUTOFMEMORY;
+
+  VkMemoryRequirements req;
+  vk->vkGetBufferMemoryRequirements(vk->device, *buffer, &req);
+  *type = memory_type(device, req.memoryTypeBits, wanted);
+  if (*type < 0 && wanted == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+    *type = memory_type(device, req.memoryTypeBits, 0);
+  if (*type < 0) {
+    vk->vkDestroyBuffer(vk->device, *buffer, nullptr);
+    *buffer = VK_NULL_HANDLE;
+    return E_OUTOFMEMORY;
+  }
+
+  VkMemoryAllocateFlagsInfo flags = {
+    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO
+  };
+  flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+  VkMemoryAllocateInfo alloc = {
+    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags
+  };
+  alloc.allocationSize = req.size;
+  alloc.memoryTypeIndex = (UINT)*type;
+  if (vk->vkAllocateMemory(vk->device, &alloc, nullptr, memory) != VK_SUCCESS) {
+    vk->vkDestroyBuffer(vk->device, *buffer, nullptr);
+    *buffer = VK_NULL_HANDLE;
+    *memory = VK_NULL_HANDLE;
+    return E_OUTOFMEMORY;
+  }
+  if (vk->vkBindBufferMemory(vk->device, *buffer, *memory, 0) != VK_SUCCESS) {
+    vk->vkDestroyBuffer(vk->device, *buffer, nullptr);
+    vk->vkFreeMemory(vk->device, *memory, nullptr);
+    *buffer = VK_NULL_HANDLE;
+    *memory = VK_NULL_HANDLE;
+    return E_OUTOFMEMORY;
+  }
+  return S_OK;
 }
 
-static const VkMemoryPropertyFlags g_mapped = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+static const VkMemoryPropertyFlags g_mapped =
+  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
-/*
- * guest memory the gpu reads descriptors from, with a buffer over it whose address shaders know. a gpu that keeps
- * descriptor buffers where the guest cannot map gets a staged heap: the buffer in memory only the gpu sees, and a
- * copy in guest ram the cpu writes.
- */
-static HRESULT descriptor_buffer(D12Device *device, D12DescriptorHeap *heap, UINT64 size, BOOL samplers)
+static HRESULT alloc_staged(
+  D12Device *device,
+  D12DescriptorHeap *heap,
+  UINT64 size,
+  VkBufferUsageFlags usage,
+  BOOL prefer_cached
+)
 {
+  int type = -1;
+  HRESULT hr = bound_buffer(
+    device,
+    size,
+    usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    &heap->buffer,
+    &heap->memory,
+    &type
+  );
+  if (FAILED(hr))
+    return hr;
+
+  if (prefer_cached) {
+    hr = bound_buffer(
+      device,
+      size,
+      VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      g_mapped | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+      &heap->shadow,
+      &heap->shadow_memory,
+      &type
+    );
+  }
+  else {
+    hr = E_FAIL;
+  }
+  if (FAILED(hr)) {
+    hr = bound_buffer(
+      device,
+      size,
+      VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      g_mapped,
+      &heap->shadow,
+      &heap->shadow_memory,
+      &type
+    );
+  }
+  if (FAILED(hr)) {
     D12Vk *vk = &device->vk;
-    VkBufferUsageFlags usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                               (samplers ? VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT
-                                         : VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    int type = -1;
-    HRESULT hr = E_FAIL;
-    /* on discrete GPUs, keep shader-visible descriptor buffers in DEVICE_LOCAL VRAM with a cached RAM shadow
-     * so shaders read descriptors and records at full VRAM bandwidth instead of traversing PCIe to system RAM. */
-    if (device->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-        hr = bound_buffer(device, size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                          &heap->buffer, &heap->memory, &type);
-        if (SUCCEEDED(hr)) {
-            hr = bound_buffer(device, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                              g_mapped | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &heap->shadow, &heap->shadow_memory,
-                              &type);
-            if (FAILED(hr) && type < 0 && heap->shadow) {
-                vk->vkDestroyBuffer(vk->device, heap->shadow, nullptr);
-                heap->shadow = VK_NULL_HANDLE;
-                hr = bound_buffer(device, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, g_mapped, &heap->shadow,
-                                  &heap->shadow_memory, &type);
-            }
-            if (FAILED(hr))
-                return hr;
-            heap->size = size;
-            heap->dirty_words = (UINT)((size + STAGE_PAGE * 64 - 1) / (STAGE_PAGE * 64));
-            heap->dirty = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-                                    (SIZE_T)D12_STAGE_SLOTS * heap->dirty_words * sizeof(*heap->dirty));
-            if (!heap->dirty)
-                return E_OUTOFMEMORY;
-        } else if (heap->buffer) {
-            vk->vkDestroyBuffer(vk->device, heap->buffer, nullptr);
-            heap->buffer = VK_NULL_HANDLE;
-        }
-    }
+    vk->vkDestroyBuffer(vk->device, heap->buffer, nullptr);
+    vk->vkFreeMemory(vk->device, heap->memory, nullptr);
+    heap->buffer = VK_NULL_HANDLE;
+    heap->memory = VK_NULL_HANDLE;
+    return hr;
+  }
+
+  heap->size = size;
+  heap->dirty_words = (UINT)((size + STAGE_PAGE * 64 - 1) / (STAGE_PAGE * 64));
+  heap->dirty = HeapAlloc(
+    GetProcessHeap(),
+    HEAP_ZERO_MEMORY,
+    (SIZE_T)D12_STAGE_SLOTS * heap->dirty_words * sizeof(*heap->dirty)
+  );
+  if (!heap->dirty) {
+    D12Vk *vk = &device->vk;
+    vk->vkDestroyBuffer(vk->device, heap->shadow, nullptr);
+    vk->vkFreeMemory(vk->device, heap->shadow_memory, nullptr);
+    vk->vkDestroyBuffer(vk->device, heap->buffer, nullptr);
+    vk->vkFreeMemory(vk->device, heap->memory, nullptr);
+    heap->shadow = VK_NULL_HANDLE;
+    heap->shadow_memory = VK_NULL_HANDLE;
+    heap->buffer = VK_NULL_HANDLE;
+    heap->memory = VK_NULL_HANDLE;
+    return E_OUTOFMEMORY;
+  }
+  return S_OK;
+}
+
+/* Prefer directly mapped device local memory to avoid per submit staging. */
+static HRESULT descriptor_buffer(
+  D12Device *device, D12DescriptorHeap *heap, UINT64 size, BOOL samplers
+)
+{
+  D12Vk *vk = &device->vk;
+  VkBufferUsageFlags usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+    (samplers
+      ? VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT
+      : VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+  const VkMemoryPropertyFlags direct_flags =
+    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | g_mapped;
+  int type = -1;
+
+  HRESULT hr = bound_buffer(
+    device,
+    size,
+    usage,
+    direct_flags | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+    &heap->buffer,
+    &heap->memory,
+    &type
+  );
+  if (FAILED(hr)) {
+    hr = bound_buffer(
+      device, size, usage, direct_flags, &heap->buffer, &heap->memory, &type
+    );
+  }
+  if (SUCCEEDED(hr)) {
+    heap->direct = TRUE;
+  }
+  else if (
+    device->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+  ) {
+    hr = alloc_staged(device, heap, size, usage, TRUE);
     if (FAILED(hr)) {
-        hr = bound_buffer(device, size, usage, g_mapped, &heap->buffer, &heap->memory, &type);
-        if (FAILED(hr) && type < 0 && heap->buffer) {
-            vk->vkDestroyBuffer(vk->device, heap->buffer, nullptr);
-            heap->buffer = VK_NULL_HANDLE;
-            hr = bound_buffer(device, size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &heap->buffer, &heap->memory, &type);
-            if (SUCCEEDED(hr))
-                hr = bound_buffer(device, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, g_mapped, &heap->shadow,
-                                  &heap->shadow_memory, &type);
-            if (FAILED(hr))
-                return hr;
-            heap->size = size;
-            heap->dirty_words = (UINT)((size + STAGE_PAGE * 64 - 1) / (STAGE_PAGE * 64));
-            heap->dirty = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-                                    (SIZE_T)D12_STAGE_SLOTS * heap->dirty_words * sizeof(*heap->dirty));
-            if (!heap->dirty)
-                return E_OUTOFMEMORY;
-        } else if (FAILED(hr)) {
-            return hr;
-        }
+      hr = bound_buffer(
+        device, size, usage, g_mapped, &heap->buffer, &heap->memory, &type
+      );
+      if (SUCCEEDED(hr))
+        heap->direct = TRUE;
     }
-    VkDeviceMemory mapped = heap->shadow_memory ? heap->shadow_memory : heap->memory;
-    if (vk->vkMapMemory(vk->device, mapped, 0, VK_WHOLE_SIZE, 0, (void **)&heap->base) != VK_SUCCESS)
-        return E_OUTOFMEMORY;
-    VkBufferDeviceAddressInfo address = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-    address.buffer = heap->buffer;
-    heap->address = vk->vkGetBufferDeviceAddress(vk->device, &address);
-    return S_OK;
+  }
+  else {
+    hr = bound_buffer(
+      device, size, usage, g_mapped, &heap->buffer, &heap->memory, &type
+    );
+    if (SUCCEEDED(hr)) {
+      heap->direct = TRUE;
+    }
+    else if (type < 0) {
+      hr = alloc_staged(device, heap, size, usage, FALSE);
+    }
+  }
+  if (FAILED(hr))
+    return hr;
+
+  VkDeviceMemory mapped = heap->shadow_memory
+    ? heap->shadow_memory : heap->memory;
+  if (vk->vkMapMemory(
+    vk->device, mapped, 0, VK_WHOLE_SIZE, 0, (void **)&heap->base
+  ) != VK_SUCCESS)
+    return E_OUTOFMEMORY;
+
+  VkBufferDeviceAddressInfo address = {
+    VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO
+  };
+  address.buffer = heap->buffer;
+  heap->address = vk->vkGetBufferDeviceAddress(vk->device, &address);
+  return S_OK;
 }
 
 /* marks the pages of a staged heap the cpu wrote, from at for size bytes, for every queue. */
@@ -981,6 +1088,17 @@ static VkCommandBuffer upload_commands(D12Queue *queue, UINT64 serial)
             }
     }
     if (at == queue->upload_count) {
+        if (!queue->upload_pool) {
+            VkCommandPoolCreateInfo pool = {
+              VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO
+            };
+            pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            pool.queueFamilyIndex = queue->family;
+            if (vk->vkCreateCommandPool(
+              vk->device, &pool, nullptr, &queue->upload_pool
+            ) != VK_SUCCESS)
+                return VK_NULL_HANDLE;
+        }
         if (at == queue->upload_capacity) {
             UINT capacity = at ? at * 2 : 4;
             D12Upload *grown = at ? HeapReAlloc(GetProcessHeap(), 0, queue->uploads, capacity * sizeof(*grown))
@@ -1000,7 +1118,6 @@ static VkCommandBuffer upload_commands(D12Queue *queue, UINT64 serial)
     }
     D12Upload *upload = &queue->uploads[at];
     upload->serial = serial;
-    vk->vkResetCommandBuffer(upload->cmd, 0);
     VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk->vkBeginCommandBuffer(upload->cmd, &begin);
@@ -1017,17 +1134,47 @@ static VkCommandBuffer upload_commands(D12Queue *queue, UINT64 serial)
     return upload->cmd;
 }
 
-static BOOL record_copies(D12Queue *queue, D12DescriptorHeap *heap, UINT64 serial, VkCommandBuffer *cmd,
-                          const VkBufferCopy *copies, UINT *count)
+static BOOL record_copies(
+  D12Queue *queue,
+  D12DescriptorHeap *heap,
+  UINT64 serial,
+  VkCommandBuffer *cmd,
+  const VkBufferCopy *copies,
+  UINT *count
+)
 {
-    if (!*count)
-        return TRUE;
-    if (!*cmd && !(*cmd = upload_commands(queue, serial)))
-        return FALSE;
-    queue->child.device->vk.vkCmdCopyBuffer(*cmd, heap->shadow, heap->buffer, *count, copies);
-    heap->upload_serials[queue->stage_slot] = serial;
-    *count = 0;
+  if (!*count)
     return TRUE;
+  if (!*cmd && !(*cmd = upload_commands(queue, serial)))
+    return FALSE;
+
+  D12Vk *vk = &queue->child.device->vk;
+  VkBufferCopy large[64];
+  UINT large_count = 0;
+
+  for (UINT i = 0; i < *count; i++) {
+    const VkBufferCopy *c = &copies[i];
+    if (c->size <= 4096 && !(c->dstOffset & 3) && !(c->size & 3)) {
+      vk->vkCmdUpdateBuffer(
+        *cmd,
+        heap->buffer,
+        c->dstOffset,
+        c->size,
+        heap->base + (SIZE_T)c->srcOffset
+      );
+    }
+    else {
+      large[large_count++] = *c;
+    }
+  }
+  if (large_count) {
+    vk->vkCmdCopyBuffer(
+      *cmd, heap->shadow, heap->buffer, large_count, large
+    );
+  }
+  heap->upload_serials[queue->stage_slot] = serial;
+  *count = 0;
+  return TRUE;
 }
 
 /* the runs of a staged heap's pages the queue slot has not copied, the last page cut at the end of the heap. */
@@ -1103,11 +1250,6 @@ void D12DescriptorsAddQueue(D12Queue *queue)
 {
     D12Device *device = queue->child.device;
     queue->stage_slot = -1;
-    VkCommandPoolCreateInfo pool = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    pool.queueFamilyIndex = queue->family;
-    if (device->vk.vkCreateCommandPool(device->vk.device, &pool, nullptr, &queue->upload_pool) != VK_SUCCESS)
-        return;
     AcquireSRWLockExclusive(&device->staged_lock);
     if (~device->stage_slots) {
         int slot = __builtin_ctz(~device->stage_slots);

@@ -221,6 +221,7 @@ typedef struct D12Vk {
     D12_VK_DEVICE_FUNCS(X)
 #undef X
     /* mime's vulkan-1.dll extensions to share memory and semaphores with other processes. */
+    PFN_vkMxPollSemaphore vkMxPollSemaphore;
     PFN_vkMxShareExportMemory vkMxShareExportMemory;
     PFN_vkMxShareImportMemory vkMxShareImportMemory;
     PFN_vkMxShareExportSemaphore vkMxShareExportSemaphore;
@@ -505,6 +506,7 @@ typedef struct D12DescriptorHeap {
     VkDeviceMemory memory;
     VkBuffer buffer;
     VkDeviceAddress address;
+    BOOL direct;
     /*
      * a staged heap's descriptor buffer is memory the cpu cannot map, as radv keeps descriptor buffers in memory
      * types that cannot take guest ram. the cpu writes a copy in guest ram and marks the pages it wrote for every
@@ -685,28 +687,31 @@ typedef struct D12FenceWait {
 } D12FenceWait;
 
 typedef struct D12Fence {
-    ID3D12Fence1 iface;
-    D12Child child;
-    D3D12_FENCE_FLAGS flags;
-    VkSemaphore semaphore;
-    /* the highest value seen completed, and the pending cpu waits. */
-    volatile UINT64 completed;
-    /* the highest value a submission or the cpu signals, so waits up to it only wait for the gpu. */
-    volatile UINT64 queued;
-    /* the highest value a gpu submission signals and the vulkan queue that signaled it. */
-    UINT64 gpu_queued;
-    UINT64 gpu_overflow;
-    VkQueue last_signal_queue;
-    UINT64 *gpu_signals;
-    UINT gpu_signal_count, gpu_signal_capacity;
-    SRWLOCK lock;
-    D12FenceWait *waits;
-    UINT wait_count, wait_capacity;
-    struct D12Fence *next_waiting;
-    /* the kernel object of a shared fence, once it has a handle or was opened from one. */
-    MimeShare share;
-    /* the process table entry holding the semaphore when other fences share it, see d3d11's share.c. */
-    void *entry;
+  ID3D12Fence1 iface;
+  D12Child child;
+  D3D12_FENCE_FLAGS flags;
+  VkSemaphore semaphore;
+  volatile UINT64 completed;
+  /* Includes both CPU signals and submitted GPU signals. */
+  volatile UINT64 queued;
+  UINT remaining_queries;
+  BOOL streaming;
+  UINT64 last_signal_qpc;
+  UINT64 gpu_queued;
+  UINT64 gpu_overflow;
+  VkQueue last_signal_queue;
+  UINT64 *gpu_signals;
+  UINT gpu_signal_count, gpu_signal_capacity;
+
+  SRWLOCK lock;
+  D12FenceWait *waits;
+  UINT wait_count, wait_capacity;
+  UINT64 waiter_target;
+  struct D12Fence *next_waiting;
+
+  MimeShare share;
+  /* The process table owns the semaphore when other fences share it. */
+  void *entry;
 } D12Fence;
 
 HRESULT D12CreateFence(D12Device *device, UINT64 value, D3D12_FENCE_FLAGS flags, D12Fence **out);
@@ -735,7 +740,6 @@ typedef struct D12Queue {
     /* what the queue got after a wait for a value nothing signals yet, see queue.c. */
     struct D12QueueOp *held, **held_tail;
     /* pending waits and command buffers coalesced into the next submission under submit_lock. */
-    BOOL need_boundary;
     VkSemaphoreSubmitInfo pending_waits[8];
     UINT pending_wait_count;
     VkCommandBuffer pending_cmds[64];
@@ -832,6 +836,11 @@ typedef struct D12RootState {
     BOOL sets_dirty;
 } D12RootState;
 
+typedef struct D12CopyRange {
+  VkBuffer buffer;
+  VkDeviceSize first, end;
+} D12CopyRange;
+
 typedef struct D12CommandList {
     ID3D12GraphicsCommandList10 iface;
     /* the ray tracing pipeline set, and the one bound. */
@@ -863,6 +872,8 @@ typedef struct D12CommandList {
     BOOL heaps_dirty;
     /* a copy, fill or clear was recorded since the last draw, dispatch or barrier the list made after one. */
     BOOL copied;
+    UINT copy_range_count;
+    D12CopyRange copy_ranges[16];
 
     /* the input assembler. */
     D3D_PRIMITIVE_TOPOLOGY topology;
