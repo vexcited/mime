@@ -97,7 +97,7 @@ typedef struct ClientEntry {
     GLuint array_buffer;
     GLuint client_unit;
     BOOL unused[4];
-    GLint pack[3], unpack[5], pack_alignment, unpack_alignment;
+    GLint pack[5], unpack[5], pack_alignment, unpack_alignment;
 } ClientEntry;
 
 static void save(GlContext *ctx, AttribEntry *e, GLbitfield mask)
@@ -404,6 +404,8 @@ GLAPI void APIENTRY glPushClientAttrib(GLbitfield mask)
     e->pack[0] = ctx->pack_row_length;
     e->pack[1] = ctx->pack_skip_rows;
     e->pack[2] = ctx->pack_skip_pixels;
+    e->pack[3] = ctx->pack_image_height;
+    e->pack[4] = ctx->pack_skip_images;
     e->unpack[0] = ctx->unpack_row_length;
     e->unpack[1] = ctx->unpack_skip_rows;
     e->unpack[2] = ctx->unpack_skip_pixels;
@@ -435,6 +437,8 @@ GLAPI void APIENTRY glPopClientAttrib(void)
         ctx->pack_row_length = e->pack[0];
         ctx->pack_skip_rows = e->pack[1];
         ctx->pack_skip_pixels = e->pack[2];
+        ctx->pack_image_height = e->pack[3];
+        ctx->pack_skip_images = e->pack[4];
         ctx->unpack_row_length = e->unpack[0];
         ctx->unpack_skip_rows = e->unpack[1];
         ctx->unpack_skip_pixels = e->unpack[2];
