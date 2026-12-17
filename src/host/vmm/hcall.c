@@ -376,11 +376,27 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
         value = mime_memory_grant(vm, regs[1]);
         break;
     case MIME_HC_MEM_ADVISE:
-        if (regs[1] < MIME_RAM_BASE || regs[1] + regs[2] > MIME_RAM_BASE + vm->ram_size || regs[1] + regs[2] < regs[1])
-            status = MIME_HC_STATUS_INVALID;
+      if (regs[1] < MIME_RAM_BASE ||
+          regs[1] + regs[2] > MIME_RAM_BASE + vm->ram_size ||
+          regs[1] + regs[2] < regs[1]) {
+        status = MIME_HC_STATUS_INVALID;
+      }
+      else if (regs[2]) {
+        uint64_t start = MIME_ALIGN_DOWN(regs[1], (uint64_t)MIME_HOST_PAGE);
+        uint64_t end = MIME_ALIGN_UP(regs[1] + regs[2],
+                                     (uint64_t)MIME_HOST_PAGE);
+        uint64_t len = end - start;
+        bool blocked = mime_hv_is_gpa_protected(vm, start, len);
+#ifdef __linux__
+        if (!blocked && mime_vm_is_exec_trap_gpa(vm, start, len))
+          blocked = true;
+#endif
+        if (blocked)
+          status = MIME_HC_STATUS_INVALID;
         else
-            mime_vm_advise(vm, regs[1], regs[2], (uint32_t)regs[3]);
-        break;
+          mime_vm_advise(vm, regs[1], regs[2], (uint32_t)regs[3]);
+      }
+      break;
     case MIME_HC_WIN_CREATE:
         mime_ui_window_create((uint32_t)regs[1]);
         break;
