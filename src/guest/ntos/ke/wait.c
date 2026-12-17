@@ -305,19 +305,32 @@ static void cancel_thread_timer(PKTHREAD thread)
 
 void KiInsertTimer(PKTIMER timer, ULONG64 due_interrupt_time);
 
-/*
- * a process that never asked for a finer timer resolution has the waits of its user mode threads end on the clock
- * tick, 15.625 ms, whatever the other processes asked for. a one millisecond sleep lasts until the next tick, as on
- * Windows since version 2004, where the resolution a process asked for is its own and not the system's.
- */
-static ULONG64 round_to_tick(PKTHREAD thread, KPROCESSOR_MODE mode, ULONG64 due)
+static ULONG64 wait_deadline(PKTHREAD thread, KPROCESSOR_MODE mode,
+                             LONGLONG timeout)
 {
-  if (mode != UserMode || !due)
-    return due;
+  ULONG64 start = 0;
+  ULONG64 due;
+  if (timeout < 0) {
+    start = KiQueryInterruptTime();
+    due = 0 - (ULONG64)timeout;
+  }
+  else {
+    due = (ULONG64)timeout > KeBootFiletime ?
+        (ULONG64)timeout - KeBootFiletime : 1;
+  }
+
+  if (mode != UserMode)
+    return start + due;
+
+  /* Default waits end on a clock tick. With a finer resolution, round the
+   * relative interval so work between waits does not cost another tick. */
   ULONG res = ((PEPROCESS)thread->Process)->TimerResolution;
-  if (!res)
+  if (!res || res == KI_CLOCK_TICK_HNS) {
     res = KI_CLOCK_TICK_HNS;
-  return (due + res - 1) / res * res;
+    due += start;
+    start = 0;
+  }
+  return start + (due + res - 1) / res * res;
 }
 
 NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASON reason, KPROCESSOR_MODE mode,
@@ -335,13 +348,8 @@ NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASO
     thread->WaitReason = (UCHAR)reason;
 
     ULONG64 due = 0;
-    if (timeout && timeout->QuadPart != 0) {
-        if (timeout->QuadPart < 0)
-            due = KiQueryInterruptTime() + (ULONG64)(-timeout->QuadPart);
-        else
-            due = (ULONG64)timeout->QuadPart > KeBootFiletime ? (ULONG64)timeout->QuadPart - KeBootFiletime : 1;
-        due = round_to_tick(thread, mode, due);
-    }
+    if (timeout && timeout->QuadPart != 0)
+      due = wait_deadline(thread, mode, timeout->QuadPart);
 
     for (;;) {
         ULONG64 s = KiAcquireDispatcherLock();
