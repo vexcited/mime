@@ -339,7 +339,8 @@ void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base,
       sig_level = cached & 0x0Fu;
       sig_type = (cached >> 4) & 0x07u;
     }
-    else if (SeGetFileSignatureInfo(file, &sig_level, &sig_type) && seg) {
+    else if (SeGetFileSignatureInfo(file, &sig_level, &sig_type, nullptr) &&
+             seg) {
       ULONG sig_byte = (ULONG)(sig_level & 0x0Fu) |
                        ((ULONG)(sig_type & 0x07u) << 4);
       seg->SegmentFlags =

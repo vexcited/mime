@@ -56,7 +56,8 @@ static void bind_section_control_area(PSECTION s, PFILE_OBJECT file,
   if (image && ((s->Segment.SegmentFlags >> 24) & 0x7Fu) == 0) {
     PFILE_OBJECT f = s->File ? s->File : file;
     UCHAR sig_level = 0, sig_type = 0;
-    if (f && SeGetFileSignatureInfo(f, &sig_level, &sig_type)) {
+    PBOOLEAN miss = s->SourcePa ? &s->SignatureMiss : nullptr;
+    if (f && SeGetFileSignatureInfo(f, &sig_level, &sig_type, miss)) {
       ULONG sig_byte = (ULONG)(sig_level & 0x0Fu) |
                        ((ULONG)(sig_type & 0x07u) << 4);
       s->Segment.SegmentFlags =

@@ -1466,6 +1466,7 @@ typedef struct _SECTION {
     ULONG_PTR BasedAddress;
     BOOLEAN SystemImage; /* images: of a file the system came with, which windows signs itself. */
     BOOLEAN BaseBelow4gb; /* images: the base was drawn below 4 GiB for a 64-bit dll, see MI_IMAGE_BASE_BELOW_4GB. */
+    BOOLEAN SignatureMiss;
     const void *SourceRom; /* images: the entry of that file, which names the one image all its opens share. */
     ULONG BaseRange; /* one plus the range of dll bases BaseSlot counts in, 0 when the base holds no slots. */
     ULONG BaseSlot;
@@ -1776,7 +1777,7 @@ void MiFreeKernelInitialization(void);
 void MiInitializePartitions(void);
 UCHAR SeGetFileSigningLevel(PFILE_OBJECT file);
 BOOLEAN SeGetFileSignatureInfo(PFILE_OBJECT file, PUCHAR level_out,
-                               PUCHAR type_out);
+                               PUCHAR type_out, PBOOLEAN section_miss);
 void SepVerifyKernelSignature(void);
 const ULONG64 *SeGetCiCallbacks(PULONG size_out);
 void KiInitializePatchGuard(void);

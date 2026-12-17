@@ -2439,7 +2439,7 @@ done:
 }
 
 BOOLEAN SeGetFileSignatureInfo(PFILE_OBJECT file, PUCHAR level_out,
-                               PUCHAR type_out)
+                               PUCHAR type_out, PBOOLEAN section_miss)
 {
   if (level_out)
     *level_out = 0;
@@ -2454,10 +2454,17 @@ BOOLEAN SeGetFileSignatureInfo(PFILE_OBJECT file, PUCHAR level_out,
     return FALSE;
   SIGNING_ENTRY found = {};
   NTSTATUS st = cached_level(h, &found);
-  if (!NT_SUCCESS(st) && KeGetCurrentIrql() == PASSIVE_LEVEL) {
-    if (NT_SUCCESS(SeCiValidateFileObject(file, 0, 0, nullptr, nullptr,
-                                          nullptr, nullptr, nullptr, nullptr)))
+  /* A shared image keeps the same bytes across opens. Remember a metadata
+   * miss only for that section and still pick up new cached levels. */
+  if (!NT_SUCCESS(st) && KeGetCurrentIrql() == PASSIVE_LEVEL &&
+      !(section_miss && __atomic_load_n(section_miss, __ATOMIC_ACQUIRE))) {
+    NTSTATUS result = SeCiValidateFileObject(
+      file, 0, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+    );
+    if (NT_SUCCESS(result))
       st = cached_level(h, &found);
+    else if (section_miss && result == STATUS_INVALID_IMAGE_HASH_)
+      __atomic_store_n(section_miss, TRUE, __ATOMIC_RELEASE);
   }
   ZwClose(h);
   if (!NT_SUCCESS(st))
