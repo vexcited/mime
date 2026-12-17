@@ -1,0 +1,1854 @@
+#include "msr.h"
+#include "../microcode.h"
+#include "../vmm/pci.h"
+#include "../vmm/vmm.h"
+
+#include <errno.h>
+#include <linux/kvm.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#if defined(__x86_64__)
+#include <x86intrin.h>
+#endif
+
+#define MSR_IA32_TSC 0x10u
+#define MSR_IA32_FEATURE_CONTROL 0x3Au
+#define MSR_IA32_BIOS_SIGN_ID 0x8Bu
+#define MSR_IA32_PLATFORM_INFO 0xCEu
+#define MSR_IA32_UMWAIT_CONTROL 0xE1u
+#define MSR_IA32_MTRRCAP 0xFEu
+#define MSR_IA32_ARCH_CAPABILITIES 0x10Au
+#define MSR_IA32_TSX_CTRL 0x122u
+#define MSR_IA32_MISC_ENABLE 0x1A0u
+#define MSR_IA32_DEBUGCTL 0x1D9u
+#define MSR_IA32_PAT 0x277u
+#define MSR_IA32_MTRR_DEF_TYPE 0x2FFu
+#define MSR_IA32_PERF_CAPABILITIES 0x345u
+#define MSR_K7_HWCR 0xC0010015u
+#define MSR_AMD_VM_CR 0xC0010114u
+#define MSR_AMD_VM_HSAVE_PA 0xC0010117u
+#define MSR_AMD_DE_CFG 0xC0011029u
+
+static void host_cpuid_raw(uint32_t leaf, uint32_t subleaf, uint32_t out[4])
+{
+#if defined(__x86_64__)
+  __asm__ volatile("cpuid"
+                   : "=a"(out[0]), "=b"(out[1]), "=c"(out[2]), "=d"(out[3])
+                   : "a"(leaf), "c"(subleaf));
+#else
+  (void)leaf;
+  (void)subleaf;
+  out[0] = out[1] = out[2] = out[3] = 0;
+#endif
+}
+
+static uint64_t read_host_tsc(void)
+{
+#if defined(__x86_64__)
+  return __rdtsc();
+#else
+  return 0;
+#endif
+}
+
+static bool read_sysfs_str(const char *path, char *out, size_t size)
+{
+  FILE *f = fopen(path, "r");
+  if (!f)
+    return false;
+  bool ok = fgets(out, (int)size, f) != nullptr;
+  fclose(f);
+  if (!ok)
+    return false;
+  size_t len = strlen(out);
+  while (len && (out[len - 1] == '\n' || out[len - 1] == '\r' ||
+                 out[len - 1] == ' ' || out[len - 1] == '\t'))
+    out[--len] = 0;
+  return len > 0;
+}
+
+static bool read_sysfs_u64(const char *path, int base, uint64_t *out)
+{
+  char buf[64] = {};
+  if (!read_sysfs_str(path, buf, sizeof(buf)))
+    return false;
+  char *end = nullptr;
+  unsigned long long v = strtoull(buf, &end, base);
+  if (end == buf)
+    return false;
+  *out = (uint64_t)v;
+  return true;
+}
+
+static bool read_sysfs_flag(const char *path)
+{
+  char buf[16] = {};
+  if (!read_sysfs_str(path, buf, sizeof(buf)))
+    return false;
+  return buf[0] == 'Y' || buf[0] == 'y' || buf[0] == '1';
+}
+
+static uint64_t monotonic_ns(clockid_t clk)
+{
+  struct timespec ts = {};
+  if (clock_gettime(clk, &ts) != 0)
+    return 0;
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t phy_addr_mask(const MimeMsrVmConfig *cfg)
+{
+  uint8_t bits = cfg->max_phy_bits;
+  if (bits == 0u)
+    bits = 40u;
+  if (bits >= 64u)
+    return ~0ull;
+  return (1ull << bits) - 1ull;
+}
+
+static uint32_t effective_lbr_depth(const MimeMsrVmConfig *cfg)
+{
+  uint32_t depth = cfg->intel_lbr_depth ? cfg->intel_lbr_depth : 32u;
+  if (depth > 32u)
+    depth = 32u;
+  return depth;
+}
+
+static uint32_t intel_lbr_depth_for_model(uint32_t family, uint32_t model)
+{
+  if (family != 6u)
+    return 32u;
+  switch (model) {
+    case 0x0Fu:
+    case 0x16u:
+    case 0x17u:
+    case 0x1Cu:
+    case 0x1Du:
+    case 0x26u:
+    case 0x27u:
+    case 0x35u:
+    case 0x36u:
+    case 0x37u:
+    case 0x4Au:
+    case 0x4Cu:
+    case 0x4Du:
+    case 0x5Au:
+    case 0x5Du:
+      return 8u;
+    case 0x1Au:
+    case 0x1Eu:
+    case 0x1Fu:
+    case 0x25u:
+    case 0x2Au:
+    case 0x2Cu:
+    case 0x2Du:
+    case 0x2Eu:
+    case 0x2Fu:
+    case 0x3Au:
+    case 0x3Cu:
+    case 0x3Du:
+    case 0x3Eu:
+    case 0x3Fu:
+    case 0x45u:
+    case 0x46u:
+    case 0x47u:
+    case 0x4Fu:
+    case 0x56u:
+      return 16u;
+    default:
+      return 32u;
+  }
+}
+
+MimeCpuVendor mime_cpu_vendor_from_string(const char *vendor)
+{
+  if (!vendor)
+    return MIME_CPU_VENDOR_OTHER;
+  if (strcmp(vendor, "GenuineIntel") == 0)
+    return MIME_CPU_VENDOR_INTEL;
+  if (strcmp(vendor, "AuthenticAMD") == 0)
+    return MIME_CPU_VENDOR_AMD;
+  if (strcmp(vendor, "HygonGenuine") == 0)
+    return MIME_CPU_VENDOR_HYGON;
+  if (strcmp(vendor, "CentaurHauls") == 0 ||
+      strcmp(vendor, "  Shanghai  ") == 0)
+    return MIME_CPU_VENDOR_ZHAOXIN;
+  return MIME_CPU_VENDOR_OTHER;
+}
+
+MimeCpuVendor mime_cpu_detect_host_vendor(void)
+{
+#if defined(__x86_64__)
+  uint32_t regs[4] = {};
+  host_cpuid_raw(0u, 0u, regs);
+  char vendor[13] = {};
+  memcpy(vendor + 0, &regs[1], 4);
+  memcpy(vendor + 4, &regs[3], 4);
+  memcpy(vendor + 8, &regs[2], 4);
+  return mime_cpu_vendor_from_string(vendor);
+#else
+  return MIME_CPU_VENDOR_OTHER;
+#endif
+}
+
+bool mime_msr_is_canonical(uint64_t val, uint8_t virt_bits)
+{
+  if (virt_bits < 48u)
+    virt_bits = 48u;
+  else if (virt_bits > 57u)
+    virt_bits = 57u;
+  uint64_t sign = (val >> (virt_bits - 1u)) & 1ull;
+  uint64_t upper = val >> virt_bits;
+  uint64_t mask = (1ull << (64u - virt_bits)) - 1ull;
+  return upper == (sign ? mask : 0ull);
+}
+
+bool mime_msr_is_valid_mem_type(uint8_t type)
+{
+  return type == 0u || type == 1u || type == 4u || type == 5u || type == 6u;
+}
+
+uint64_t mime_msr_derive_intel_misc_enable(const MimeMsrVmConfig *cfg)
+{
+  if (!cfg)
+    return 1ull;
+  uint64_t v = 1ull;
+  if (cfg->has_tm1)
+    v |= 1ull << 3;
+  if (cfg->enable_pmu && cfg->intel_pmu_ver > 0u)
+    v |= 1ull << 7;
+  if (!cfg->has_ds)
+    v |= (1ull << 11) | (1ull << 12);
+  if (cfg->has_eist)
+    v |= 1ull << 16;
+  if (cfg->mwait_enabled)
+    v |= 1ull << 18;
+  if (cfg->has_xtpr)
+    v |= 1ull << 23;
+  return v;
+}
+
+static bool is_intel_rapl_msr(uint32_t idx)
+{
+  switch (idx) {
+    case 0x606u:
+    case 0x610u:
+    case 0x611u:
+    case 0x613u:
+    case 0x614u:
+    case 0x619u:
+    case 0x639u:
+    case 0x641u:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static bool is_intel_pmu_msr(uint32_t idx)
+{
+  return (idx >= 0xC1u && idx <= 0xC8u) ||
+         (idx >= 0x186u && idx <= 0x18Du) ||
+         (idx >= 0x309u && idx <= 0x30Cu) ||
+         (idx >= 0x38Du && idx <= 0x390u);
+}
+
+MimeMsrAction mime_msr_classify(const MimeMsrVmConfig *cfg, bool hv_vbs_active,
+                                uint32_t idx, bool is_write)
+{
+  if (!cfg)
+    return MIME_MSR_ACTION_FAULT;
+
+  if (idx == 0x11u || idx == 0x12u)
+    return MIME_MSR_ACTION_FAULT;
+  if (idx >= 0x4B564D00u && idx <= 0x4B564D3Fu)
+    return MIME_MSR_ACTION_FAULT;
+  if (idx >= 0x40000000u && idx <= 0x40000FFFu) {
+    if (hv_vbs_active && idx <= 0x400001FFu)
+      return MIME_MSR_ACTION_EMULATE;
+    return MIME_MSR_ACTION_FAULT;
+  }
+
+  MimeCpuVendor v = cfg->vendor;
+  bool is_intel = v == MIME_CPU_VENDOR_INTEL;
+  bool is_intel_like = mime_cpu_vendor_is_intel_like(v);
+  bool is_amd_like = mime_cpu_vendor_is_amd_like(v);
+
+  if (idx >= 0xC0010000u && idx <= 0xC0011FFFu) {
+    if (!is_amd_like)
+      return MIME_MSR_ACTION_FAULT;
+    if ((idx >= 0xC0010000u && idx <= 0xC0010007u) ||
+        (idx >= 0xC0010200u && idx <= 0xC001020Bu))
+      return cfg->enable_pmu ? MIME_MSR_ACTION_PASSTHROUGH
+                             : MIME_MSR_ACTION_FAULT;
+    if (idx == 0xC0010010u || idx == 0xC001001Au || idx == 0xC001001Du ||
+        idx == 0xC0010058u || idx == 0xC0010114u || idx == 0xC0010115u)
+      return MIME_MSR_ACTION_EMULATE;
+    if (idx == 0xC0010015u)
+      return MIME_MSR_ACTION_PASSTHROUGH;
+    if (idx == 0xC001001Bu || idx == 0xC001001Cu || idx == 0xC0010116u ||
+        (idx >= 0xC0010118u && idx <= 0xC001011Du) || idx == 0xC001011Fu)
+      return MIME_MSR_ACTION_FAULT;
+    if (idx == 0xC0010117u)
+      return cfg->host_svm_enabled ? MIME_MSR_ACTION_EMULATE
+                                   : MIME_MSR_ACTION_FAULT;
+    if (idx >= 0xC0010061u && idx <= 0xC001006Bu)
+      return cfg->has_hw_pstate ? MIME_MSR_ACTION_EMULATE
+                                : MIME_MSR_ACTION_FAULT;
+    if (idx >= 0xC0010299u && idx <= 0xC001029Bu)
+      return cfg->family >= 0x17u ? MIME_MSR_ACTION_EMULATE
+                                  : MIME_MSR_ACTION_FAULT;
+    if (idx >= 0xC0011020u && idx <= 0xC001102Cu)
+      return cfg->family >= 0x15u ? MIME_MSR_ACTION_EMULATE
+                                  : MIME_MSR_ACTION_FAULT;
+    return MIME_MSR_ACTION_PASSTHROUGH;
+  }
+
+  switch (idx) {
+    case 0x17u:
+    case 0x34u:
+    case 0xCEu:
+    case 0x1A0u:
+    case 0x1FCu:
+      return is_intel ? MIME_MSR_ACTION_EMULATE : MIME_MSR_ACTION_FAULT;
+    case 0x3Au:
+      return is_intel_like ? MIME_MSR_ACTION_PASSTHROUGH
+                           : MIME_MSR_ACTION_FAULT;
+    case 0x3Bu:
+      return cfg->has_tsc_adjust ? MIME_MSR_ACTION_PASSTHROUGH
+                                 : MIME_MSR_ACTION_FAULT;
+    case 0x48u:
+      return cfg->has_spec_ctrl ? MIME_MSR_ACTION_PASSTHROUGH
+                                : MIME_MSR_ACTION_FAULT;
+    case 0x49u:
+      return (cfg->has_pred_cmd && is_write) ? MIME_MSR_ACTION_PASSTHROUGH
+                                             : MIME_MSR_ACTION_FAULT;
+    case 0x79u:
+      return (is_intel && is_write) ? MIME_MSR_ACTION_PASSTHROUGH
+                                    : MIME_MSR_ACTION_FAULT;
+    case 0x8Bu:
+      if (!is_write || is_intel_like)
+        return MIME_MSR_ACTION_PASSTHROUGH;
+      return MIME_MSR_ACTION_FAULT;
+    case 0xE1u:
+      return (is_intel_like && cfg->intel_waitpkg) ? MIME_MSR_ACTION_EMULATE
+                                                   : MIME_MSR_ACTION_FAULT;
+    case 0xE7u:
+    case 0xE8u:
+      return cfg->has_aperf_mperf ? MIME_MSR_ACTION_EMULATE
+                                  : MIME_MSR_ACTION_FAULT;
+    case 0xFEu:
+    case 0x2FFu:
+      return MIME_MSR_ACTION_EMULATE;
+    case 0x10Au:
+      return cfg->has_arch_caps ? MIME_MSR_ACTION_EMULATE
+                                : MIME_MSR_ACTION_FAULT;
+    case 0x122u:
+      return (is_intel && cfg->has_arch_caps &&
+              (cfg->arch_caps & (1ull << 7)))
+                 ? MIME_MSR_ACTION_EMULATE
+                 : MIME_MSR_ACTION_FAULT;
+    case 0x140u:
+      return (is_intel && (cfg->platform_info & (1ull << 31)))
+                 ? MIME_MSR_ACTION_PASSTHROUGH
+                 : MIME_MSR_ACTION_FAULT;
+    case 0x19Cu:
+      return (is_intel && cfg->has_dts) ? MIME_MSR_ACTION_EMULATE
+                                        : MIME_MSR_ACTION_FAULT;
+    case 0x1B0u:
+      return (is_intel && cfg->has_epb) ? MIME_MSR_ACTION_EMULATE
+                                        : MIME_MSR_ACTION_FAULT;
+    case 0x1B1u:
+      return (is_intel && cfg->has_ptm) ? MIME_MSR_ACTION_EMULATE
+                                        : MIME_MSR_ACTION_FAULT;
+    case 0x345u:
+      return (is_intel && cfg->intel_pdcm) ? MIME_MSR_ACTION_EMULATE
+                                           : MIME_MSR_ACTION_FAULT;
+    case 0x6E0u:
+      return cfg->has_tsc_deadline ? MIME_MSR_ACTION_PASSTHROUGH
+                                   : MIME_MSR_ACTION_FAULT;
+    case 0x1D9u:
+      return cfg->hw_lbr ? MIME_MSR_ACTION_PASSTHROUGH
+                         : MIME_MSR_ACTION_EMULATE;
+    case 0x1C9u:
+      if (!is_intel || cfg->intel_arch_lbr)
+        return MIME_MSR_ACTION_FAULT;
+      return cfg->hw_lbr ? MIME_MSR_ACTION_PASSTHROUGH
+                         : MIME_MSR_ACTION_EMULATE;
+    case 0x1DBu:
+    case 0x1DCu:
+      if (is_amd_like ||
+          (is_intel && !cfg->intel_arch_lbr &&
+           !(cfg->family == 6u && cfg->model >= 0x1Au)))
+        return cfg->hw_lbr ? MIME_MSR_ACTION_PASSTHROUGH
+                           : MIME_MSR_ACTION_EMULATE;
+      return MIME_MSR_ACTION_FAULT;
+    case 0x1DDu:
+    case 0x1DEu:
+      if (is_amd_like || (is_intel && !cfg->intel_arch_lbr))
+        return cfg->hw_lbr ? MIME_MSR_ACTION_PASSTHROUGH
+                           : MIME_MSR_ACTION_EMULATE;
+      return MIME_MSR_ACTION_FAULT;
+    case 0xC0000082u:
+    case 0xC0000083u:
+      return cfg->lstar_msr_virt ? MIME_MSR_ACTION_EMULATE
+                                 : MIME_MSR_ACTION_PASSTHROUGH;
+    case 0xC0000103u:
+      return cfg->has_rdtscp_or_rdpid ? MIME_MSR_ACTION_PASSTHROUGH
+                                      : MIME_MSR_ACTION_FAULT;
+    case 0xC0000104u:
+      return (is_amd_like && cfg->has_tsc_rate_msr)
+                 ? MIME_MSR_ACTION_PASSTHROUGH
+                 : MIME_MSR_ACTION_FAULT;
+    default:
+      break;
+  }
+
+  if (idx >= 0x200u && idx <= 0x20Fu)
+    return MIME_MSR_ACTION_EMULATE;
+  if (idx >= 0x480u && idx <= 0x493u)
+    return (is_intel_like && cfg->intel_vmx) ? MIME_MSR_ACTION_PASSTHROUGH
+                                             : MIME_MSR_ACTION_FAULT;
+  if (is_intel_rapl_msr(idx))
+    return is_intel ? MIME_MSR_ACTION_EMULATE : MIME_MSR_ACTION_FAULT;
+  if (idx >= 0x6A0u && idx <= 0x6A8u)
+    return cfg->has_cet ? MIME_MSR_ACTION_PASSTHROUGH : MIME_MSR_ACTION_FAULT;
+  if ((idx >= 0x680u && idx <= 0x69Fu) || (idx >= 0x6C0u && idx <= 0x6DFu)) {
+    if (!is_intel || cfg->intel_arch_lbr)
+      return MIME_MSR_ACTION_FAULT;
+    uint32_t slot = idx <= 0x69Fu ? (idx - 0x680u) : (idx - 0x6C0u);
+    if (slot >= effective_lbr_depth(cfg))
+      return MIME_MSR_ACTION_FAULT;
+    return cfg->hw_lbr ? MIME_MSR_ACTION_PASSTHROUGH
+                       : MIME_MSR_ACTION_EMULATE;
+  }
+  if (idx >= 0xDC0u && idx <= 0xDDFu) {
+    if (!is_intel || cfg->intel_arch_lbr)
+      return MIME_MSR_ACTION_FAULT;
+    if ((cfg->perf_caps & 0x3Fu) < 5u)
+      return MIME_MSR_ACTION_FAULT;
+    uint32_t slot = idx - 0xDC0u;
+    if (slot >= effective_lbr_depth(cfg))
+      return MIME_MSR_ACTION_FAULT;
+    return cfg->hw_lbr ? MIME_MSR_ACTION_PASSTHROUGH
+                       : MIME_MSR_ACTION_EMULATE;
+  }
+  if (is_intel_pmu_msr(idx)) {
+    return (is_intel_like && cfg->enable_pmu && cfg->intel_pmu_ver > 0u)
+               ? MIME_MSR_ACTION_PASSTHROUGH
+               : MIME_MSR_ACTION_FAULT;
+  }
+
+  return MIME_MSR_ACTION_PASSTHROUGH;
+}
+
+static void deny_bit(uint64_t *bm, uint32_t base, uint32_t nmsrs, uint32_t idx)
+{
+  if (idx < base)
+    return;
+  uint32_t off = idx - base;
+  if (off >= nmsrs)
+    return;
+  bm[off >> 6] &= ~(1ull << (off & 63u));
+}
+
+static bool idx_in_filter_windows(uint32_t idx)
+{
+  return idx < 0x2000u ||
+         (idx >= 0x40000000u && idx < 0x40001000u) ||
+         (idx >= 0x4B564D00u && idx < 0x4B564D40u) ||
+         (idx >= 0xC0000000u && idx < 0xC0000200u) ||
+         (idx >= 0xC0010000u && idx < 0xC0012000u);
+}
+
+void mime_msr_build_filter_bitmaps(const MimeMsrVmConfig *cfg,
+                                   bool hv_vbs_active,
+                                   const uint32_t *kvm_msrs,
+                                   uint32_t kvm_msr_count,
+                                   MimeMsrFilterBitmaps *out)
+{
+  if (!out)
+    return;
+  memset(out, 0xFF, sizeof(*out));
+  if (!cfg)
+    return;
+
+  if (!cfg->umsr_ok) {
+    deny_bit(out->low_r, 0x0000u, 0x2000u, 0x11u);
+    deny_bit(out->low_w, 0x0000u, 0x2000u, 0x11u);
+    deny_bit(out->low_r, 0x0000u, 0x2000u, 0x12u);
+    deny_bit(out->low_w, 0x0000u, 0x2000u, 0x12u);
+    memset(out->kvm_rw, 0, sizeof(out->kvm_rw));
+    if (!hv_vbs_active)
+      memset(out->hv_rw, 0, sizeof(out->hv_rw));
+    return;
+  }
+
+  for (uint32_t idx = 0x0000u; idx < 0x2000u; idx++) {
+    if (mime_msr_classify(cfg, hv_vbs_active, idx, false) !=
+        MIME_MSR_ACTION_PASSTHROUGH)
+      deny_bit(out->low_r, 0x0000u, 0x2000u, idx);
+    if (mime_msr_classify(cfg, hv_vbs_active, idx, true) !=
+        MIME_MSR_ACTION_PASSTHROUGH)
+      deny_bit(out->low_w, 0x0000u, 0x2000u, idx);
+  }
+
+  memset(out->hv_rw, 0, sizeof(out->hv_rw));
+  memset(out->kvm_rw, 0, sizeof(out->kvm_rw));
+
+  for (uint32_t idx = 0xC0000000u; idx < 0xC0000200u; idx++) {
+    if (mime_msr_classify(cfg, hv_vbs_active, idx, false) !=
+        MIME_MSR_ACTION_PASSTHROUGH)
+      deny_bit(out->ext_r, 0xC0000000u, 0x200u, idx);
+    if (mime_msr_classify(cfg, hv_vbs_active, idx, true) !=
+        MIME_MSR_ACTION_PASSTHROUGH)
+      deny_bit(out->ext_w, 0xC0000000u, 0x200u, idx);
+  }
+
+  for (uint32_t idx = 0xC0010000u; idx < 0xC0012000u; idx++) {
+    if (mime_msr_classify(cfg, hv_vbs_active, idx, false) !=
+        MIME_MSR_ACTION_PASSTHROUGH)
+      deny_bit(out->amd_r, 0xC0010000u, 0x2000u, idx);
+    if (mime_msr_classify(cfg, hv_vbs_active, idx, true) !=
+        MIME_MSR_ACTION_PASSTHROUGH)
+      deny_bit(out->amd_w, 0xC0010000u, 0x2000u, idx);
+  }
+
+  if (kvm_msrs) {
+    for (uint32_t i = 0; i < kvm_msr_count; i++) {
+      uint32_t idx = kvm_msrs[i];
+      if (idx_in_filter_windows(idx))
+        continue;
+      if (mime_msr_classify(cfg, hv_vbs_active, idx, false) !=
+              MIME_MSR_ACTION_PASSTHROUGH ||
+          mime_msr_classify(cfg, hv_vbs_active, idx, true) !=
+              MIME_MSR_ACTION_PASSTHROUGH) {
+        mime_warn("msr 0x%x falls outside filter windows", idx);
+      }
+    }
+  }
+}
+
+void mime_msr_init_vcpu_state_pure(const MimeMsrVmConfig *cfg,
+                                   MimeMsrVcpuState *st)
+{
+  if (!st)
+    return;
+  memset(st, 0, sizeof(*st));
+  if (!cfg)
+    return;
+
+  st->mtrr_def_type = 0xC06ull;
+  st->epb = 6ull;
+
+  if (cfg->vendor == MIME_CPU_VENDOR_INTEL) {
+    st->misc_enable = mime_msr_derive_intel_misc_enable(cfg);
+    st->power_ctl = 0x40050ull;
+  }
+
+  if (mime_cpu_vendor_is_amd_like(cfg->vendor)) {
+    st->vm_cr = cfg->host_svm_enabled ? 0ull : 0x18ull;
+    st->top_mem = cfg->top_mem ? cfg->top_mem : 0x80000000ull;
+    st->top_mem2 = cfg->top_mem2;
+    st->mmio_conf_base = cfg->mmio_conf_base;
+    st->syscfg =
+        (st->top_mem2 > 0x100000000ull) ? 0x00740000ull : 0x00140000ull;
+
+    if (cfg->family >= 0x19u) {
+      st->amd_cfg[0] = 0x0004480000000000ull;
+      st->amd_cfg[8] = 0x00000200248020C0ull;
+      st->amd_cfg[11] = 0x000000002000CC15ull;
+    }
+    if (cfg->family >= 0x15u) {
+      uint64_t de_cfg = cfg->amd_de_cfg;
+      if (!de_cfg && cfg->family >= 0x17u)
+        de_cfg = 0x2ull;
+      st->amd_cfg[9] = de_cfg;
+    }
+  }
+}
+
+static void lbr_record_pure(const MimeMsrVmConfig *cfg, MimeMsrVcpuState *st,
+                            const MimeMsrSyncOps *ops)
+{
+  uint64_t rip = (ops && ops->read_rip) ? ops->read_rip(ops->ctx) : 0ull;
+  if (!rip)
+    return;
+  uint32_t depth =
+      cfg->vendor == MIME_CPU_VENDOR_INTEL ? effective_lbr_depth(cfg) : 32u;
+  if (st->lbr_last_rip && st->lbr_last_rip != rip) {
+    uint32_t tos = (uint32_t)((st->lbr_tos + 1u) % depth);
+    st->lbr_tos = tos;
+    st->lbr_from[tos] = st->lbr_last_rip;
+    st->lbr_to[tos] = rip;
+    st->lbr_info[tos] = 1ull;
+  }
+  st->lbr_last_rip = rip;
+}
+
+static bool handle_amd_msr_pure(const MimeMsrVmConfig *cfg,
+                                MimeMsrVcpuState *st,
+                                const MimeMsrSyncOps *ops, uint32_t idx,
+                                bool is_write, uint64_t *data)
+{
+  if (!mime_cpu_vendor_is_amd_like(cfg->vendor))
+    return false;
+
+  uint64_t val = *data;
+  uint64_t phy_mask = phy_addr_mask(cfg);
+
+  switch (idx) {
+    case 0xC0010010u:
+      if (is_write) {
+        if (val & ~0x7FFFFFull)
+          return false;
+        st->syscfg = val;
+      }
+      else {
+        *data = st->syscfg;
+      }
+      return true;
+    case 0xC001001Au:
+    case 0xC001001Du: {
+      uint64_t *slot = idx == 0xC001001Au ? &st->top_mem : &st->top_mem2;
+      if (is_write) {
+        if ((val & 0x7FFFFFull) || (val & ~phy_mask))
+          return false;
+        *slot = val;
+      }
+      else {
+        *data = *slot;
+      }
+      return true;
+    }
+    case 0xC0010058u:
+      if (is_write) {
+        if ((val & 0xFFFC2ull) || (val & ~phy_mask))
+          return false;
+        st->mmio_conf_base = val;
+      }
+      else {
+        *data = st->mmio_conf_base;
+      }
+      return true;
+    case 0xC0010061u:
+      if (!cfg->has_hw_pstate || is_write)
+        return false;
+      *data = 0;
+      return true;
+    case 0xC0010062u:
+      if (!cfg->has_hw_pstate)
+        return false;
+      if (is_write) {
+        if (val & ~7ull)
+          return false;
+        st->pstate_ctl = val;
+      }
+      else {
+        *data = st->pstate_ctl;
+      }
+      return true;
+    case 0xC0010063u:
+      if (!cfg->has_hw_pstate || is_write)
+        return false;
+      *data = st->pstate_ctl & 7ull;
+      return true;
+    case 0xC0010114u:
+      if (is_write) {
+        if (val & ~0x1Full)
+          return false;
+        if ((st->vm_cr & 0x8ull) && ((val ^ st->vm_cr) & 0x18ull))
+          return false;
+        st->vm_cr = val;
+        if (cfg->host_svm_enabled && ops && ops->set_msr)
+          (void)ops->set_msr(ops->ctx, MSR_AMD_VM_CR, val);
+      }
+      else {
+        *data = st->vm_cr;
+      }
+      return true;
+    case 0xC0010115u:
+      if (is_write) {
+        if (val & ~1ull)
+          return false;
+      }
+      else {
+        *data = 0;
+      }
+      return true;
+    case 0xC0010117u:
+      if (!cfg->host_svm_enabled)
+        return false;
+      if (is_write) {
+        if ((val & 0xFFFull) || (val & ~phy_mask))
+          return false;
+        st->hsave_pa = val;
+        if (ops && ops->set_msr)
+          (void)ops->set_msr(ops->ctx, MSR_AMD_VM_HSAVE_PA, val);
+      }
+      else {
+        *data = st->hsave_pa;
+      }
+      return true;
+    default:
+      break;
+  }
+
+  if (idx >= 0xC0010064u && idx <= 0xC001006Bu) {
+    if (!cfg->has_hw_pstate || is_write)
+      return false;
+    if (idx == 0xC0010064u) {
+      uint64_t mhz = cfg->nominal_mhz ? cfg->nominal_mhz : 2500ull;
+      if (cfg->family >= 0x1Au) {
+        uint64_t fid = mhz / 5ull;
+        if (fid < 1ull)
+          fid = 1ull;
+        if (fid > 0xFFFull)
+          fid = 0xFFFull;
+        *data = (1ull << 63) | fid;
+      }
+      else if (cfg->family >= 0x17u) {
+        uint64_t fid = mhz / 25ull;
+        if (fid < 16ull)
+          fid = 16ull;
+        if (fid > 255ull)
+          fid = 255ull;
+        *data = (1ull << 63) | (8ull << 8) | fid;
+      }
+      else {
+        uint64_t fid = mhz >= 1600ull ? (mhz / 100ull) - 16ull : 0ull;
+        if (fid > 0x3Full)
+          fid = 0x3Full;
+        *data = (1ull << 63) | fid;
+      }
+    }
+    else {
+      *data = 0;
+    }
+    return true;
+  }
+
+  if (idx >= 0xC0010299u && idx <= 0xC001029Bu) {
+    if (cfg->family < 0x17u || is_write)
+      return false;
+    if (idx == 0xC0010299u) {
+      *data = 0x000A1003ull;
+    }
+    else {
+      uint64_t tsc = (ops && ops->read_tsc) ? ops->read_tsc(ops->ctx) : 0ull;
+      *data = idx == 0xC001029Au ? ((tsc >> 19) & 0xFFFFFFFFull)
+                                 : ((tsc >> 18) & 0xFFFFFFFFull);
+    }
+    return true;
+  }
+
+  if (idx >= 0xC0011020u && idx <= 0xC001102Cu) {
+    if (cfg->family < 0x15u)
+      return false;
+    uint32_t off = idx - 0xC0011020u;
+    if (is_write)
+      st->amd_cfg[off] = val;
+    else
+      *data = st->amd_cfg[off];
+    return true;
+  }
+
+  return false;
+}
+
+bool mime_msr_access_pure(const MimeMsrVmConfig *cfg, bool hv_vbs_active,
+                          MimeMsrVcpuState *st, const MimeMsrSyncOps *ops,
+                          uint32_t idx, bool is_write, uint64_t *data)
+{
+  if (!cfg || !st || !data)
+    return false;
+
+  uint64_t val = *data;
+
+  if (idx == 0xC0000082u || idx == 0xC0000083u) {
+    bool is_lstar = idx == 0xC0000082u;
+    uint64_t *cached = is_lstar ? &st->lstar : &st->cstar;
+    bool *valid = is_lstar ? &st->lstar_valid : &st->cstar_valid;
+    if (is_write) {
+      uint8_t vbits = (ops && ops->active_virt_bits)
+                          ? ops->active_virt_bits(ops->ctx)
+                          : cfg->max_virt_bits;
+      if (!mime_msr_is_canonical(val, vbits))
+        return false;
+      uint64_t hw = val;
+      if (ops && ops->exec_trap_redirect) {
+        uint64_t redir = hw;
+        if (ops->exec_trap_redirect(ops->ctx, is_lstar, val, &redir))
+          hw = redir;
+      }
+      if (ops && ops->set_msr && !ops->set_msr(ops->ctx, idx, hw))
+        return false;
+      *cached = val;
+      *valid = true;
+    }
+    else {
+      if (!*valid) {
+        uint64_t hw = 0;
+        if (ops && ops->get_msr) {
+          if (!ops->get_msr(ops->ctx, idx, &hw))
+            return false;
+        }
+        *cached = hw;
+        *valid = true;
+      }
+      *data = *cached;
+    }
+    return true;
+  }
+
+  if (idx >= 0x40000000u && idx <= 0x400001FFu) {
+    if (!hv_vbs_active)
+      return false;
+    if (is_write)
+      return ops && ops->hv_write && ops->hv_write(ops->ctx, idx, val);
+    return ops && ops->hv_read && ops->hv_read(ops->ctx, idx, data);
+  }
+
+  if (idx >= 0xC0010000u && idx <= 0xC0011FFFu)
+    return handle_amd_msr_pure(cfg, st, ops, idx, is_write, data);
+
+  bool is_intel = cfg->vendor == MIME_CPU_VENDOR_INTEL;
+  bool is_intel_like = mime_cpu_vendor_is_intel_like(cfg->vendor);
+  bool is_amd_like = mime_cpu_vendor_is_amd_like(cfg->vendor);
+
+  switch (idx) {
+    case 0x17u:
+      if (!is_intel || is_write)
+        return false;
+      *data = (cfg->platform_id & 7ull) << 50;
+      return true;
+    case 0x34u:
+      if (!is_intel || is_write)
+        return false;
+      *data = 0;
+      return true;
+    case 0xCEu:
+      if (!is_intel || is_write)
+        return false;
+      *data = cfg->platform_info;
+      return true;
+    case 0xE1u:
+      if (!is_intel_like || !cfg->intel_waitpkg)
+        return false;
+      if (is_write) {
+        if (val & 0xFFFFFFFF00000002ull)
+          return false;
+        st->umwait_ctl = val;
+        if (ops && ops->set_msr)
+          (void)ops->set_msr(ops->ctx, MSR_IA32_UMWAIT_CONTROL, val);
+      }
+      else {
+        *data = st->umwait_ctl;
+      }
+      return true;
+    case 0xE7u:
+    case 0xE8u: {
+      if (!cfg->has_aperf_mperf)
+        return false;
+      uint64_t tsc = (ops && ops->read_tsc) ? ops->read_tsc(ops->ctx) : 0ull;
+      uint64_t raw = tsc;
+      if (idx == 0xE8u && ops && ops->read_aperf)
+        raw = ops->read_aperf(ops->ctx, tsc);
+      uint64_t *delta = idx == 0xE7u ? &st->mperf_delta : &st->aperf_delta;
+      if (is_write)
+        *delta = val - raw;
+      else
+        *data = raw + *delta;
+      return true;
+    }
+    case 0xFEu:
+      if (is_write)
+        return false;
+      *data = cfg->mtrr_cap ? cfg->mtrr_cap : 0x0508ull;
+      return true;
+    case 0x10Au:
+      if (!cfg->has_arch_caps || is_write)
+        return false;
+      *data = cfg->arch_caps;
+      return true;
+    case 0x122u:
+      if (!is_intel || !cfg->has_arch_caps ||
+          !(cfg->arch_caps & (1ull << 7)))
+        return false;
+      if (is_write) {
+        if (val & ~3ull)
+          return false;
+        st->tsx_ctrl = val;
+        if (ops && ops->set_msr)
+          (void)ops->set_msr(ops->ctx, MSR_IA32_TSX_CTRL, val);
+      }
+      else {
+        *data = st->tsx_ctrl;
+      }
+      return true;
+    case 0x19Cu:
+      if (!is_intel || !cfg->has_dts || is_write)
+        return false;
+      *data = 0x88320000ull;
+      return true;
+    case 0x1A0u: {
+      if (!is_intel)
+        return false;
+      if (is_write) {
+        uint64_t ro_mask = (1ull << 7) | (1ull << 11) | (1ull << 12);
+        uint64_t writable = (1ull << 0) | (1ull << 10) | (1ull << 22);
+        if (cfg->has_tm1)
+          writable |= 1ull << 3;
+        if (cfg->has_eist)
+          writable |= (1ull << 16) | (1ull << 20);
+        if (cfg->mwait_enabled)
+          writable |= 1ull << 18;
+        if (cfg->has_xtpr)
+          writable |= 1ull << 23;
+        if (cfg->has_nx)
+          writable |= 1ull << 34;
+        if (cfg->has_turbo)
+          writable |= 1ull << 38;
+        if (val & ~(writable | ro_mask))
+          return false;
+        uint64_t next = (val & writable) | (st->misc_enable & ro_mask) |
+                        (st->misc_enable & (1ull << 20));
+        st->misc_enable = next;
+        if (ops && ops->set_msr)
+          (void)ops->set_msr(ops->ctx, MSR_IA32_MISC_ENABLE, next);
+      }
+      else {
+        *data = st->misc_enable;
+      }
+      return true;
+    }
+    case 0x1B0u:
+      if (!is_intel || !cfg->has_epb)
+        return false;
+      if (is_write) {
+        if (val & ~0xFull)
+          return false;
+        st->epb = val;
+      }
+      else {
+        *data = st->epb;
+      }
+      return true;
+    case 0x1B1u:
+      if (!is_intel || !cfg->has_ptm || is_write)
+        return false;
+      *data = 0x88320000ull;
+      return true;
+    case 0x1FCu:
+      if (!is_intel)
+        return false;
+      if (is_write) {
+        if (val & 0xFFFFFFFF00000000ull)
+          return false;
+        st->power_ctl = val;
+      }
+      else {
+        *data = st->power_ctl;
+      }
+      return true;
+    case 0x2FFu:
+      if (is_write) {
+        if (val & ~0xCFFull)
+          return false;
+        if (!mime_msr_is_valid_mem_type((uint8_t)(val & 0xFFu)))
+          return false;
+        st->mtrr_def_type = val;
+        if (ops && ops->set_msr)
+          (void)ops->set_msr(ops->ctx, MSR_IA32_MTRR_DEF_TYPE, val);
+      }
+      else {
+        *data = st->mtrr_def_type;
+      }
+      return true;
+    case 0x345u:
+      if (!is_intel || !cfg->intel_pdcm || is_write)
+        return false;
+      *data = cfg->perf_caps;
+      return true;
+    case 0x1D9u:
+      if (cfg->hw_lbr)
+        return false;
+      if (is_write) {
+        uint64_t allowed = 0x3ull;
+        if (is_intel && cfg->intel_bus_lock_detect)
+          allowed |= 0x4ull;
+        if (val & ~allowed)
+          return false;
+        uint64_t hw = val & ~1ull;
+        if (ops && ops->set_msr) {
+          if (!ops->set_msr(ops->ctx, MSR_IA32_DEBUGCTL, hw))
+            return false;
+          uint64_t rb = 0;
+          st->debugctl_hw_synced = hw != 0 && ops->get_msr &&
+                                   ops->get_msr(ops->ctx, MSR_IA32_DEBUGCTL,
+                                                &rb) &&
+                                   (rb & ~1ull) == hw;
+        }
+        else {
+          st->debugctl_hw_synced = false;
+        }
+        uint64_t prev = st->debugctl;
+        if ((prev & 1ull) && !(val & 1ull))
+          lbr_record_pure(cfg, st, ops);
+        st->debugctl = val;
+        if ((val & 1ull) && !(prev & 1ull)) {
+          st->lbr_last_rip =
+              (ops && ops->read_rip) ? ops->read_rip(ops->ctx) : 0ull;
+        }
+        else if (!(val & 1ull)) {
+          st->lbr_last_rip = 0;
+        }
+      }
+      else {
+        if (st->debugctl_hw_synced && ops && ops->get_msr) {
+          uint64_t hw = 0;
+          if (ops->get_msr(ops->ctx, MSR_IA32_DEBUGCTL, &hw)) {
+            st->debugctl = (st->debugctl & 1ull) | (hw & ~1ull);
+            if ((hw & ~1ull) == 0)
+              st->debugctl_hw_synced = false;
+          }
+        }
+        *data = st->debugctl;
+      }
+      return true;
+    case 0x1C9u: {
+      if (cfg->hw_lbr || !is_intel || cfg->intel_arch_lbr)
+        return false;
+      uint32_t depth = effective_lbr_depth(cfg);
+      if (is_write) {
+        if ((val & ~((uint64_t)(depth - 1u))) || val >= depth)
+          return false;
+        st->lbr_tos = val;
+      }
+      else {
+        if (st->debugctl & 1ull)
+          lbr_record_pure(cfg, st, ops);
+        *data = st->lbr_tos & ((uint64_t)(depth - 1u));
+      }
+      return true;
+    }
+    case 0x1DBu:
+    case 0x1DCu: {
+      if (cfg->hw_lbr)
+        return false;
+      if (!is_amd_like &&
+          !(is_intel && !cfg->intel_arch_lbr &&
+            !(cfg->family == 6u && cfg->model >= 0x1Au)))
+        return false;
+      if (is_write && is_amd_like)
+        return false;
+      if ((st->debugctl & 1ull) && !is_write)
+        lbr_record_pure(cfg, st, ops);
+      uint32_t tos = (uint32_t)(st->lbr_tos & 31u);
+      if (is_write) {
+        if (idx == 0x1DBu)
+          st->lbr_from[tos] = val;
+        else
+          st->lbr_to[tos] = val;
+      }
+      else {
+        *data = idx == 0x1DBu ? st->lbr_from[tos] : st->lbr_to[tos];
+      }
+      return true;
+    }
+    case 0x1DDu:
+    case 0x1DEu: {
+      if (cfg->hw_lbr || is_write)
+        return false;
+      if (!is_amd_like && !(is_intel && !cfg->intel_arch_lbr))
+        return false;
+      uint32_t tos = (uint32_t)(st->lbr_tos & 31u);
+      *data = idx == 0x1DDu ? st->lbr_from[tos] : st->lbr_to[tos];
+      return true;
+    }
+    default:
+      break;
+  }
+
+  if (idx >= 0x200u && idx <= 0x20Fu) {
+    uint64_t cap = cfg->mtrr_cap ? cfg->mtrr_cap : 0x0508ull;
+    uint32_t vcnt = (uint32_t)(cap & 0xFFu);
+    if (vcnt > 8u)
+      vcnt = 8u;
+    uint32_t k = idx - 0x200u;
+    if (k >= vcnt * 2u)
+      return false;
+    if (is_write) {
+      uint64_t phy_mask = phy_addr_mask(cfg);
+      if ((k & 1u) == 0u) {
+        if (!mime_msr_is_valid_mem_type((uint8_t)(val & 0xFFu)))
+          return false;
+        if ((val & 0xF00ull) || (val & ~phy_mask))
+          return false;
+      }
+      else {
+        if ((val & 0x7FFull) || (val & ~phy_mask))
+          return false;
+      }
+      st->mtrr_var[k] = val;
+      if (ops && ops->set_msr)
+        (void)ops->set_msr(ops->ctx, idx, val);
+    }
+    else {
+      *data = st->mtrr_var[k];
+    }
+    return true;
+  }
+
+  if (is_intel_rapl_msr(idx)) {
+    if (!is_intel || is_write)
+      return false;
+    if (idx == 0x606u) {
+      *data = 0x000A0E03ull;
+    }
+    else if (idx == 0x614u) {
+      *data = 0x00000000000001E0ull;
+    }
+    else if (idx == 0x610u || idx == 0x613u) {
+      *data = 0;
+    }
+    else {
+      uint64_t tsc = (ops && ops->read_tsc) ? ops->read_tsc(ops->ctx) : 0ull;
+      uint32_t shift = idx == 0x611u ? 18u : (idx == 0x639u ? 19u : 20u);
+      *data = (tsc >> shift) & 0xFFFFFFFFull;
+    }
+    return true;
+  }
+
+  if ((idx >= 0x680u && idx <= 0x69Fu) || (idx >= 0x6C0u && idx <= 0x6DFu)) {
+    if (cfg->hw_lbr || !is_intel || cfg->intel_arch_lbr)
+      return false;
+    bool is_from = idx <= 0x69Fu;
+    uint32_t slot = is_from ? (idx - 0x680u) : (idx - 0x6C0u);
+    if (slot >= effective_lbr_depth(cfg))
+      return false;
+    if (is_write) {
+      if (is_from)
+        st->lbr_from[slot] = val;
+      else
+        st->lbr_to[slot] = val;
+    }
+    else {
+      if (st->debugctl & 1ull)
+        lbr_record_pure(cfg, st, ops);
+      *data = is_from ? st->lbr_from[slot] : st->lbr_to[slot];
+    }
+    return true;
+  }
+
+  if (idx >= 0xDC0u && idx <= 0xDDFu) {
+    if (cfg->hw_lbr || !is_intel || cfg->intel_arch_lbr)
+      return false;
+    if ((cfg->perf_caps & 0x3Fu) < 5u)
+      return false;
+    uint32_t slot = idx - 0xDC0u;
+    if (slot >= effective_lbr_depth(cfg))
+      return false;
+    if (is_write) {
+      st->lbr_info[slot] = val;
+    }
+    else {
+      if (st->debugctl & 1ull)
+        lbr_record_pure(cfg, st, ops);
+      *data = st->lbr_info[slot];
+    }
+    return true;
+  }
+
+  return false;
+}
+
+static const struct kvm_cpuid_entry2 *cpuid_find(
+    const struct kvm_cpuid2 *cpuid, uint32_t fn, uint32_t idx)
+{
+  for (uint32_t i = 0; i < cpuid->nent; i++) {
+    const struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
+    if (e->function == fn && e->index == idx)
+      return e;
+  }
+  return nullptr;
+}
+
+static uint32_t cpuid_reg(const struct kvm_cpuid2 *cpuid, uint32_t fn,
+                          uint32_t idx, int reg)
+{
+  const struct kvm_cpuid_entry2 *e = cpuid_find(cpuid, fn, idx);
+  if (!e)
+    return 0u;
+  if (reg == 0)
+    return e->eax;
+  if (reg == 1)
+    return e->ebx;
+  if (reg == 2)
+    return e->ecx;
+  return e->edx;
+}
+
+static bool cpuid_bit(const struct kvm_cpuid2 *cpuid, uint32_t fn,
+                      uint32_t idx, int reg, int bit)
+{
+  return (cpuid_reg(cpuid, fn, idx, reg) & (1u << bit)) != 0u;
+}
+
+static bool kvm_get_feature_msr(int kvm_fd, uint32_t idx, uint64_t *out)
+{
+  _Alignas(struct kvm_msrs) uint8_t buf[sizeof(struct kvm_msrs) +
+                                        sizeof(struct kvm_msr_entry)] = {};
+  struct kvm_msrs *m = (struct kvm_msrs *)buf;
+  m->nmsrs = 1;
+  m->entries[0].index = idx;
+  if (ioctl(kvm_fd, KVM_GET_MSRS, m) != 1)
+    return false;
+  *out = m->entries[0].data;
+  return true;
+}
+
+static uint32_t *kvm_query_msr_list(int kvm_fd, unsigned long req,
+                                    uint32_t *count_out)
+{
+  *count_out = 0;
+  struct kvm_msr_list probe = {.nmsrs = 0};
+  int r = ioctl(kvm_fd, req, &probe);
+  if (r < 0 && errno != E2BIG)
+    return nullptr;
+  if (probe.nmsrs == 0)
+    return nullptr;
+  size_t sz = sizeof(struct kvm_msr_list) + probe.nmsrs * sizeof(uint32_t);
+  struct kvm_msr_list *list = calloc(1, sz);
+  if (!list)
+    return nullptr;
+  list->nmsrs = probe.nmsrs;
+  if (ioctl(kvm_fd, req, list) != 0) {
+    free(list);
+    return nullptr;
+  }
+  uint32_t *indices = calloc(list->nmsrs, sizeof(uint32_t));
+  if (!indices) {
+    free(list);
+    return nullptr;
+  }
+  memcpy(indices, list->indices, list->nmsrs * sizeof(uint32_t));
+  *count_out = list->nmsrs;
+  free(list);
+  return indices;
+}
+
+static bool msr_list_contains(const uint32_t *list, uint32_t count,
+                              uint32_t idx)
+{
+  for (uint32_t i = 0; i < count; i++) {
+    if (list[i] == idx)
+      return true;
+  }
+  return false;
+}
+
+static uint64_t detect_nominal_mhz(const struct kvm_cpuid2 *cpuid)
+{
+  const struct kvm_cpuid_entry2 *e16 = cpuid_find(cpuid, 0x16u, 0u);
+  if (e16 && (e16->eax & 0xFFFFu))
+    return (uint64_t)(e16->eax & 0xFFFFu);
+  uint64_t khz = 0;
+  if (read_sysfs_u64("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency", 10,
+                     &khz) &&
+      khz >= 100000ull)
+    return khz / 1000ull;
+  if (read_sysfs_u64("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq",
+                     10, &khz) &&
+      khz >= 100000ull)
+    return khz / 1000ull;
+  return 2500ull;
+}
+
+bool mime_msr_init_vm(MimeVm *vm, const struct kvm_cpuid2 *cpuid,
+                      uint64_t phys_ram, bool umsr_ok, bool enable_pmu,
+                      bool intel_vmx, bool intel_waitpkg, bool intel_arch_lbr,
+                      bool host_svm_enabled, bool mwait_enabled)
+{
+  if (!vm || !cpuid)
+    return false;
+
+  MimeMsrVmConfig *cfg = &vm->msr_cfg;
+  memset(cfg, 0, sizeof(*cfg));
+
+  const struct kvm_cpuid_entry2 *e0 = cpuid_find(cpuid, 0u, 0u);
+  if (e0) {
+    char vendor[13] = {};
+    memcpy(vendor + 0, &e0->ebx, 4);
+    memcpy(vendor + 4, &e0->edx, 4);
+    memcpy(vendor + 8, &e0->ecx, 4);
+    cfg->vendor = mime_cpu_vendor_from_string(vendor);
+  }
+  if (cfg->vendor == MIME_CPU_VENDOR_OTHER)
+    cfg->vendor = mime_cpu_detect_host_vendor();
+
+  uint32_t sig = 0;
+  const struct kvm_cpuid_entry2 *e1 = cpuid_find(cpuid, 1u, 0u);
+  if (e1) {
+    sig = e1->eax;
+  }
+  else {
+    uint32_t h1[4] = {};
+    host_cpuid_raw(1u, 0u, h1);
+    sig = h1[0];
+  }
+  uint32_t base_fam = (sig >> 8) & 0xFu;
+  uint32_t base_mod = (sig >> 4) & 0xFu;
+  uint32_t ext_fam = (sig >> 20) & 0xFFu;
+  uint32_t ext_mod = (sig >> 16) & 0xFu;
+  cfg->stepping = sig & 0xFu;
+  cfg->family = base_fam == 0xFu ? (base_fam + ext_fam) : base_fam;
+  cfg->model = (base_fam == 0x6u || base_fam == 0xFu)
+                   ? ((ext_mod << 4) | base_mod)
+                   : base_mod;
+
+  uint32_t addr_sizes = 0;
+  const struct kvm_cpuid_entry2 *e8 = cpuid_find(cpuid, 0x80000008u, 0u);
+  if (e8) {
+    addr_sizes = e8->eax;
+  }
+  else {
+    uint32_t h8[4] = {};
+    host_cpuid_raw(0x80000008u, 0u, h8);
+    addr_sizes = h8[0];
+  }
+  uint8_t phy = (uint8_t)(addr_sizes & 0xFFu);
+  uint8_t virt = (uint8_t)((addr_sizes >> 8) & 0xFFu);
+  if (phy == 0u)
+    phy = 40u;
+  else if (phy > 52u)
+    phy = 52u;
+  if (virt < 48u)
+    virt = 48u;
+  else if (virt > 57u)
+    virt = 57u;
+  cfg->max_phy_bits = phy;
+  cfg->max_virt_bits = virt;
+
+  cfg->umsr_ok = umsr_ok;
+  cfg->enable_pmu = enable_pmu;
+  cfg->intel_vmx = intel_vmx;
+  cfg->intel_waitpkg = intel_waitpkg;
+  cfg->intel_arch_lbr = intel_arch_lbr;
+  cfg->host_svm_enabled = host_svm_enabled;
+  cfg->mwait_enabled = mwait_enabled;
+
+  cfg->intel_pdcm = cpuid_bit(cpuid, 1u, 0u, 2, 15);
+  cfg->intel_bus_lock_detect = cpuid_bit(cpuid, 7u, 0u, 2, 24);
+  cfg->has_tsc_deadline = cpuid_bit(cpuid, 1u, 0u, 2, 24);
+  cfg->has_tsc_adjust = cpuid_bit(cpuid, 7u, 0u, 1, 1);
+  cfg->has_aperf_mperf = cpuid_bit(cpuid, 6u, 0u, 2, 0);
+  cfg->has_arch_caps = cpuid_bit(cpuid, 7u, 0u, 3, 29);
+  cfg->has_cet = cpuid_bit(cpuid, 7u, 0u, 2, 7) ||
+                 cpuid_bit(cpuid, 7u, 0u, 3, 20);
+  cfg->has_rdtscp_or_rdpid = cpuid_bit(cpuid, 0x80000001u, 0u, 3, 27) ||
+                             cpuid_bit(cpuid, 7u, 0u, 2, 22);
+  cfg->has_spec_ctrl = cpuid_bit(cpuid, 7u, 0u, 3, 26) ||
+                       cpuid_bit(cpuid, 7u, 0u, 3, 27) ||
+                       cpuid_bit(cpuid, 7u, 0u, 3, 31) ||
+                       (cpuid_reg(cpuid, 7u, 2u, 3) & 0x1Fu) != 0u ||
+                       cpuid_bit(cpuid, 0x80000008u, 0u, 1, 14) ||
+                       cpuid_bit(cpuid, 0x80000008u, 0u, 1, 15) ||
+                       cpuid_bit(cpuid, 0x80000008u, 0u, 1, 24) ||
+                       cpuid_bit(cpuid, 0x80000008u, 0u, 1, 28);
+  cfg->has_pred_cmd = cpuid_bit(cpuid, 7u, 0u, 3, 26) ||
+                      cpuid_bit(cpuid, 0x80000008u, 0u, 1, 12);
+  cfg->has_epb = cpuid_bit(cpuid, 6u, 0u, 2, 3);
+  cfg->has_dts = cpuid_bit(cpuid, 6u, 0u, 0, 0);
+  cfg->has_ptm = cpuid_bit(cpuid, 6u, 0u, 0, 6);
+  cfg->has_eist = cpuid_bit(cpuid, 1u, 0u, 2, 7);
+  cfg->has_tm1 = cpuid_bit(cpuid, 1u, 0u, 3, 29);
+  cfg->has_xtpr = cpuid_bit(cpuid, 1u, 0u, 2, 14);
+  cfg->has_ds = cpuid_bit(cpuid, 1u, 0u, 3, 21);
+  cfg->has_nx = cpuid_bit(cpuid, 0x80000001u, 0u, 3, 20);
+  cfg->has_turbo = cpuid_bit(cpuid, 6u, 0u, 0, 1);
+  cfg->has_hw_pstate = cpuid_bit(cpuid, 0x80000007u, 0u, 3, 7);
+  cfg->has_tsc_rate_msr = cpuid_bit(cpuid, 0x8000000Au, 0u, 3, 4);
+
+  if (mime_cpu_vendor_is_intel_like(cfg->vendor)) {
+    const struct kvm_cpuid_entry2 *ea = cpuid_find(cpuid, 0xAu, 0u);
+    if (ea)
+      cfg->intel_pmu_ver = ea->eax & 0xFFu;
+  }
+  if (cfg->vendor == MIME_CPU_VENDOR_INTEL)
+    cfg->intel_lbr_depth = intel_lbr_depth_for_model(cfg->family, cfg->model);
+
+  cfg->nominal_mhz = detect_nominal_mhz(cpuid);
+  cfg->mtrr_cap = 0x0508ull;
+  cfg->top_mem = 0x80000000ull;
+
+  uint64_t ram_span = phys_ram ? phys_ram : vm->ram_size;
+  uint64_t top2 = MIME_RAM_BASE + ram_span;
+  top2 = (top2 + 0x7FFFFFull) & ~0x7FFFFFull;
+  uint64_t phy_max = phy_addr_mask(cfg) & ~0x7FFFFFull;
+  if (top2 > phy_max)
+    top2 = phy_max;
+  cfg->top_mem2 = top2;
+
+  uint64_t host_ucode = mime_host_microcode();
+  uint64_t raw_ucode = (host_ucode >> 32) ? (host_ucode >> 32)
+                                          : (host_ucode & 0xFFFFFFFFull);
+  if (!raw_ucode)
+    (void)read_sysfs_u64("/sys/devices/system/cpu/cpu0/microcode/version", 0,
+                         &raw_ucode);
+  if (!raw_ucode) {
+    raw_ucode = mime_cpu_vendor_is_intel_like(cfg->vendor) ? 0x0000001Cull
+                                                           : 0x0A001001ull;
+  }
+  cfg->microcode_rev = mime_cpu_vendor_is_intel_like(cfg->vendor)
+                           ? (raw_ucode << 32)
+                           : (raw_ucode & 0xFFFFFFFFull);
+
+  uint32_t pf = mime_host_platform();
+  cfg->platform_id = pf ? (uint64_t)__builtin_ctz(pf) : 0ull;
+
+#ifdef KVM_GET_MSR_FEATURE_INDEX_LIST
+  uint32_t feat_count = 0;
+  uint32_t *feat_msrs =
+      kvm_query_msr_list(vm->kvm_fd, KVM_GET_MSR_FEATURE_INDEX_LIST,
+                         &feat_count);
+  if (feat_msrs) {
+    if (msr_list_contains(feat_msrs, feat_count, MSR_IA32_PLATFORM_INFO))
+      (void)kvm_get_feature_msr(vm->kvm_fd, MSR_IA32_PLATFORM_INFO,
+                                &cfg->platform_info);
+    if (msr_list_contains(feat_msrs, feat_count, MSR_IA32_ARCH_CAPABILITIES))
+      (void)kvm_get_feature_msr(vm->kvm_fd, MSR_IA32_ARCH_CAPABILITIES,
+                                &cfg->arch_caps);
+    if (cfg->intel_pdcm &&
+        msr_list_contains(feat_msrs, feat_count, MSR_IA32_PERF_CAPABILITIES))
+      (void)kvm_get_feature_msr(vm->kvm_fd, MSR_IA32_PERF_CAPABILITIES,
+                                &cfg->perf_caps);
+    if (msr_list_contains(feat_msrs, feat_count, MSR_AMD_DE_CFG))
+      (void)kvm_get_feature_msr(vm->kvm_fd, MSR_AMD_DE_CFG, &cfg->amd_de_cfg);
+    free(feat_msrs);
+  }
+#endif
+
+  if (cfg->vendor == MIME_CPU_VENDOR_INTEL) {
+    cfg->hw_lbr = enable_pmu &&
+                  (intel_arch_lbr ||
+                   (cfg->intel_pmu_ver >= 2u && cfg->intel_pdcm &&
+                    (cfg->perf_caps & 0x3Fu) != 0));
+  }
+  else if (mime_cpu_vendor_is_amd_like(cfg->vendor)) {
+    cfg->hw_lbr = read_sysfs_flag("/sys/module/kvm_amd/parameters/lbrv");
+  }
+
+  if (cfg->vendor == MIME_CPU_VENDOR_INTEL && !cfg->platform_info) {
+    uint64_t ratio = cfg->nominal_mhz / 100ull;
+    if (ratio < 8ull)
+      ratio = 8ull;
+    if (ratio > 60ull)
+      ratio = 60ull;
+    cfg->platform_info = (ratio << 8) | (8ull << 40);
+  }
+  if (mime_cpu_vendor_is_amd_like(cfg->vendor) && !cfg->amd_de_cfg &&
+      cfg->family >= 0x17u)
+    cfg->amd_de_cfg = 0x2ull;
+
+  uint32_t kvm_msr_count = 0;
+  uint32_t *kvm_msrs =
+      kvm_query_msr_list(vm->kvm_fd, KVM_GET_MSR_INDEX_LIST, &kvm_msr_count);
+
+  vm->lstar_msr_virt = false;
+#ifdef KVM_X86_SET_MSR_FILTER
+#ifdef KVM_EXIT_X86_RDMSR
+  cfg->lstar_msr_virt = umsr_ok;
+#endif
+  MimeMsrFilterBitmaps *bm = calloc(1, sizeof(*bm));
+  if (!bm) {
+    free(kvm_msrs);
+    return false;
+  }
+  mime_msr_build_filter_bitmaps(cfg, vm->hv_vbs_active, kvm_msrs,
+                                kvm_msr_count, bm);
+
+  struct kvm_msr_filter filter = {
+    .flags = KVM_MSR_FILTER_DEFAULT_ALLOW,
+  };
+  uint32_t rw = KVM_MSR_FILTER_READ | KVM_MSR_FILTER_WRITE;
+  filter.ranges[0] = (struct kvm_msr_filter_range){
+    .flags = KVM_MSR_FILTER_READ,
+    .nmsrs = 0x2000u,
+    .base = 0x00000000u,
+    .bitmap = (uint8_t *)bm->low_r,
+  };
+  filter.ranges[1] = (struct kvm_msr_filter_range){
+    .flags = KVM_MSR_FILTER_WRITE,
+    .nmsrs = 0x2000u,
+    .base = 0x00000000u,
+    .bitmap = (uint8_t *)bm->low_w,
+  };
+  filter.ranges[2] = (struct kvm_msr_filter_range){
+    .flags = rw,
+    .nmsrs = 0x1000u,
+    .base = 0x40000000u,
+    .bitmap = (uint8_t *)bm->hv_rw,
+  };
+  filter.ranges[3] = (struct kvm_msr_filter_range){
+    .flags = rw,
+    .nmsrs = 0x40u,
+    .base = 0x4B564D00u,
+    .bitmap = (uint8_t *)bm->kvm_rw,
+  };
+  filter.ranges[4] = (struct kvm_msr_filter_range){
+    .flags = KVM_MSR_FILTER_READ,
+    .nmsrs = 0x200u,
+    .base = 0xC0000000u,
+    .bitmap = (uint8_t *)bm->ext_r,
+  };
+  filter.ranges[5] = (struct kvm_msr_filter_range){
+    .flags = KVM_MSR_FILTER_WRITE,
+    .nmsrs = 0x200u,
+    .base = 0xC0000000u,
+    .bitmap = (uint8_t *)bm->ext_w,
+  };
+  filter.ranges[6] = (struct kvm_msr_filter_range){
+    .flags = KVM_MSR_FILTER_READ,
+    .nmsrs = 0x2000u,
+    .base = 0xC0010000u,
+    .bitmap = (uint8_t *)bm->amd_r,
+  };
+  filter.ranges[7] = (struct kvm_msr_filter_range){
+    .flags = KVM_MSR_FILTER_WRITE,
+    .nmsrs = 0x2000u,
+    .base = 0xC0010000u,
+    .bitmap = (uint8_t *)bm->amd_w,
+  };
+
+  if (ioctl(vm->vm_fd, KVM_X86_SET_MSR_FILTER, &filter) != 0) {
+    mime_warn("KVM_X86_SET_MSR_FILTER failed: %s", strerror(errno));
+    cfg->lstar_msr_virt = false;
+  }
+  else {
+    vm->lstar_msr_virt = cfg->lstar_msr_virt;
+  }
+  free(bm);
+#endif
+
+  free(kvm_msrs);
+  return true;
+}
+
+static bool vcpu_get_msr(MimeVcpu *vcpu, uint32_t index, uint64_t *out)
+{
+  _Alignas(struct kvm_msrs) uint8_t buf[sizeof(struct kvm_msrs) +
+                                        sizeof(struct kvm_msr_entry)] = {};
+  struct kvm_msrs *m = (struct kvm_msrs *)buf;
+  m->nmsrs = 1;
+  m->entries[0].index = index;
+  if (ioctl(vcpu->fd, KVM_GET_MSRS, m) != 1)
+    return false;
+  *out = m->entries[0].data;
+  return true;
+}
+
+static bool vcpu_set_msr(MimeVcpu *vcpu, uint32_t index, uint64_t val)
+{
+  _Alignas(struct kvm_msrs) uint8_t buf[sizeof(struct kvm_msrs) +
+                                        sizeof(struct kvm_msr_entry)] = {};
+  struct kvm_msrs *m = (struct kvm_msrs *)buf;
+  m->nmsrs = 1;
+  m->entries[0].index = index;
+  m->entries[0].data = val;
+  return ioctl(vcpu->fd, KVM_SET_MSRS, m) == 1;
+}
+
+static uint64_t vcpu_read_tsc(MimeVcpu *vcpu)
+{
+  if (vcpu->msr.tsc_offset_zero)
+    return read_host_tsc();
+  uint64_t tsc = 0;
+  if (vcpu_get_msr(vcpu, MSR_IA32_TSC, &tsc))
+    return tsc;
+  return read_host_tsc();
+}
+
+static void refresh_vcpu_aperf_ratio(MimeVcpu *vcpu, uint64_t now_mono)
+{
+  MimeMsrVcpuState *st = &vcpu->msr;
+  uint64_t cur = 0, base = 0;
+  char path[128];
+  snprintf(path, sizeof(path),
+           "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_cur_freq",
+           vcpu->host_cpu);
+  read_sysfs_u64(path, 10, &cur);
+  snprintf(path, sizeof(path),
+           "/sys/devices/system/cpu/cpu%u/cpufreq/base_frequency",
+           vcpu->host_cpu);
+  if (!read_sysfs_u64(path, 10, &base) || !base) {
+    snprintf(path, sizeof(path),
+             "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq",
+             vcpu->host_cpu);
+    read_sysfs_u64(path, 10, &base);
+  }
+  uint64_t now_cpu = monotonic_ns(CLOCK_THREAD_CPUTIME_ID);
+  uint64_t busy_pct = 95ull;
+  if (now_mono > st->aperf_last_mono_ns &&
+      now_cpu >= st->aperf_last_cpu_ns) {
+    uint64_t dmono = now_mono - st->aperf_last_mono_ns;
+    uint64_t dcpu = now_cpu - st->aperf_last_cpu_ns;
+    busy_pct = dcpu * 100ull / dmono;
+    if (busy_pct > 100ull)
+      busy_pct = 100ull;
+  }
+  st->aperf_last_mono_ns = now_mono;
+  st->aperf_last_cpu_ns = now_cpu;
+  st->aperf_freq_ns = now_mono;
+  if (cur && base) {
+    if (cur * 2ull < base)
+      cur = base / 2ull;
+    if (cur > base + base / 2ull)
+      cur = base + base / 2ull;
+    st->aperf_cached_num = cur;
+    st->aperf_cached_den = base;
+  }
+  else {
+    st->aperf_cached_num = 50ull + (busy_pct / 2ull);
+    st->aperf_cached_den = 100ull;
+  }
+}
+
+static uint64_t advance_vcpu_aperf(MimeVcpu *vcpu, uint64_t tsc)
+{
+  MimeMsrVcpuState *st = &vcpu->msr;
+  uint64_t now_mono = monotonic_ns(CLOCK_MONOTONIC);
+  if (!st->aperf_cached_den ||
+      now_mono - st->aperf_freq_ns >= 50000000ull)
+    refresh_vcpu_aperf_ratio(vcpu, now_mono);
+  if (tsc > st->mperf_last_tsc) {
+    uint64_t dtsc = tsc - st->mperf_last_tsc;
+    uint64_t num = st->aperf_cached_num ? st->aperf_cached_num : 98ull;
+    uint64_t den = st->aperf_cached_den ? st->aperf_cached_den : 100ull;
+    st->aperf_accum += (uint64_t)(((__uint128_t)dtsc * num) / den);
+    st->mperf_last_tsc = tsc;
+  }
+  return st->aperf_accum;
+}
+
+bool mime_msr_init_vcpu(MimeVcpu *vcpu)
+{
+  if (!vcpu || !vcpu->vm)
+    return false;
+
+  MimeVm *vm = vcpu->vm;
+  MimeMsrVmConfig *cfg = &vm->msr_cfg;
+  MimeMsrVcpuState *st = &vcpu->msr;
+
+  bool same_tsc = false;
+#if defined(__x86_64__) && defined(KVM_VCPU_TSC_CTRL)
+  uint64_t tsc_offset = 0;
+  struct kvm_device_attr tsc_attr = {
+    .group = KVM_VCPU_TSC_CTRL,
+    .attr = KVM_VCPU_TSC_OFFSET,
+    .addr = (uint64_t)&tsc_offset,
+  };
+  same_tsc = ioctl(vcpu->fd, KVM_SET_DEVICE_ATTR, &tsc_attr) == 0;
+#endif
+  if (!same_tsc)
+    (void)vcpu_set_msr(vcpu, MSR_IA32_TSC, read_host_tsc());
+
+  uint64_t ucode = cfg->microcode_rev;
+  if (!ucode) {
+    ucode = mime_cpu_vendor_is_intel_like(cfg->vendor) ? (0x0000001Cull << 32)
+                                                       : 0x0A001001ull;
+  }
+  (void)vcpu_set_msr(vcpu, MSR_IA32_BIOS_SIGN_ID, ucode);
+  (void)vcpu_set_msr(vcpu, MSR_IA32_PAT, 0x0007010600070106ull);
+  if (mime_cpu_vendor_is_intel_like(cfg->vendor)) {
+    uint64_t fc = cfg->intel_vmx ? 5ull : 1ull;
+    (void)vcpu_set_msr(vcpu, MSR_IA32_FEATURE_CONTROL, fc);
+  }
+  if (cfg->vendor == MIME_CPU_VENDOR_INTEL && cfg->intel_pdcm &&
+      cfg->perf_caps)
+    (void)vcpu_set_msr(vcpu, MSR_IA32_PERF_CAPABILITIES, cfg->perf_caps);
+  if (mime_cpu_vendor_is_amd_like(cfg->vendor)) {
+    uint64_t hwcr = 0;
+    (void)vcpu_get_msr(vcpu, MSR_K7_HWCR, &hwcr);
+    (void)vcpu_set_msr(vcpu, MSR_K7_HWCR, hwcr | (1ull << 24));
+  }
+
+  pthread_mutex_lock(&vm->lock);
+  if (!cfg->vcpu0_probed) {
+    uint64_t cap = 0;
+    if (vcpu_get_msr(vcpu, MSR_IA32_MTRRCAP, &cap) && cap) {
+      if ((cap & 0xFFu) > 8u)
+        cap = (cap & ~0xFFull) | 8ull;
+      cap &= ~((1ull << 11) | (1ull << 12));
+      cfg->mtrr_cap = cap;
+    }
+    if (cfg->has_arch_caps && !cfg->arch_caps) {
+      uint64_t ac = 0;
+      if (vcpu_get_msr(vcpu, MSR_IA32_ARCH_CAPABILITIES, &ac))
+        cfg->arch_caps = ac;
+    }
+    if (mime_cpu_vendor_is_amd_like(cfg->vendor) && !cfg->mmio_conf_base) {
+      uint64_t ecam_base = 0;
+      uint32_t ecam_buses = 0;
+      if (mime_pci_ecam_info(vm, &ecam_base, &ecam_buses) && ecam_base &&
+          (ecam_base & 0xFFFFFull) == 0 &&
+          (ecam_base & ~phy_addr_mask(cfg)) == 0) {
+        uint32_t bus_range = 0;
+        while (bus_range < 8u && (1u << bus_range) < ecam_buses)
+          bus_range++;
+        cfg->mmio_conf_base =
+            (ecam_base & ~0xFFFFFull) | ((uint64_t)bus_range << 2) | 1ull;
+      }
+    }
+    cfg->vcpu0_probed = true;
+  }
+  pthread_mutex_unlock(&vm->lock);
+
+  mime_msr_init_vcpu_state_pure(cfg, st);
+  st->tsc_offset_zero = same_tsc;
+
+  uint64_t def = 0;
+  if (vcpu_get_msr(vcpu, MSR_IA32_MTRR_DEF_TYPE, &def) && def &&
+      !(def & ~0xCFFull) &&
+      mime_msr_is_valid_mem_type((uint8_t)(def & 0xFFu)))
+    st->mtrr_def_type = def;
+
+  for (uint32_t m = 0; m < 16u; m++) {
+    uint64_t val = 0;
+    if (vcpu_get_msr(vcpu, 0x200u + m, &val))
+      st->mtrr_var[m] = val;
+  }
+
+  uint64_t tsc = vcpu_read_tsc(vcpu);
+  st->mperf_last_tsc = tsc;
+  st->aperf_accum = tsc;
+  st->aperf_last_mono_ns = monotonic_ns(CLOCK_MONOTONIC);
+  st->aperf_last_cpu_ns = monotonic_ns(CLOCK_THREAD_CPUTIME_ID);
+  st->aperf_cached_num = 0;
+  st->aperf_cached_den = 0;
+  st->aperf_freq_ns = 0;
+
+  if (cfg->vendor == MIME_CPU_VENDOR_INTEL) {
+    uint64_t derived = mime_msr_derive_intel_misc_enable(cfg);
+    uint64_t kvm_val = 0;
+    if (vcpu_get_msr(vcpu, MSR_IA32_MISC_ENABLE, &kvm_val) && kvm_val) {
+      uint64_t keep = 1ull << 22;
+      if (cfg->has_nx)
+        keep |= 1ull << 34;
+      if (cfg->has_turbo)
+        keep |= 1ull << 38;
+      st->misc_enable = derived | (kvm_val & keep);
+    }
+    else {
+      st->misc_enable = derived;
+    }
+  }
+
+  return true;
+}
+
+#ifdef KVM_EXIT_X86_RDMSR
+static bool sync_get_msr(void *ctx, uint32_t idx, uint64_t *out)
+{
+  return vcpu_get_msr((MimeVcpu *)ctx, idx, out);
+}
+
+static bool sync_set_msr(void *ctx, uint32_t idx, uint64_t val)
+{
+  return vcpu_set_msr((MimeVcpu *)ctx, idx, val);
+}
+
+static uint64_t sync_read_tsc(void *ctx)
+{
+  return vcpu_read_tsc((MimeVcpu *)ctx);
+}
+
+static uint64_t sync_read_aperf(void *ctx, uint64_t tsc)
+{
+  return advance_vcpu_aperf((MimeVcpu *)ctx, tsc);
+}
+
+static uint64_t sync_read_rip(void *ctx)
+{
+  return ((MimeVcpu *)ctx)->run->s.regs.regs.rip;
+}
+
+static bool sync_hv_read(void *ctx, uint32_t idx, uint64_t *out)
+{
+  return mime_hv_msr_read((MimeVcpu *)ctx, idx, out);
+}
+
+static bool sync_hv_write(void *ctx, uint32_t idx, uint64_t val)
+{
+  return mime_hv_msr_write((MimeVcpu *)ctx, idx, val);
+}
+
+static bool sync_exec_trap_redirect(void *ctx, bool is_lstar,
+                                    uint64_t guest_va, uint64_t *hw_out)
+{
+  MimeVcpu *vcpu = ctx;
+  MimeVm *vm = vcpu->vm;
+  if (!__atomic_load_n(&vm->exec_trap_active, __ATOMIC_ACQUIRE))
+    return false;
+  uint64_t trap_va =
+      is_lstar ? vm->exec_trap_lstar_va : vm->exec_trap_cstar_va;
+  uint64_t trap_target =
+      is_lstar ? vm->exec_trap_lstar_target : vm->exec_trap_cstar_target;
+  if (trap_va && trap_target && guest_va == trap_va) {
+    *hw_out = trap_target;
+    return true;
+  }
+  return false;
+}
+
+static uint8_t sync_active_virt_bits(void *ctx)
+{
+  MimeVcpu *vcpu = ctx;
+  uint8_t max_vb = vcpu->vm->msr_cfg.max_virt_bits;
+  if (max_vb <= 48u)
+    return 48u;
+#ifdef KVM_SYNC_X86_SREGS
+  if (vcpu->run && (vcpu->run->kvm_valid_regs & KVM_SYNC_X86_SREGS)) {
+    uint64_t cr4 = vcpu->run->s.regs.sregs.cr4;
+    return (cr4 & (1ull << 12)) ? max_vb : 48u;
+  }
+#endif
+  struct kvm_sregs sregs = {};
+  if (ioctl(vcpu->fd, KVM_GET_SREGS, &sregs) == 0)
+    return (sregs.cr4 & (1ull << 12)) ? max_vb : 48u;
+  return max_vb;
+}
+#endif
+
+void mime_msr_handle(MimeVcpu *vcpu, bool is_write)
+{
+#ifdef KVM_EXIT_X86_RDMSR
+  if (!vcpu || !vcpu->vm || !vcpu->run)
+    return;
+  uint32_t idx = vcpu->run->msr.index;
+  uint64_t val = vcpu->run->msr.data;
+  MimeMsrSyncOps ops = {
+    .ctx = vcpu,
+    .get_msr = sync_get_msr,
+    .set_msr = sync_set_msr,
+    .read_tsc = sync_read_tsc,
+    .read_aperf = sync_read_aperf,
+    .read_rip = sync_read_rip,
+    .hv_read = sync_hv_read,
+    .hv_write = sync_hv_write,
+    .exec_trap_redirect = sync_exec_trap_redirect,
+    .active_virt_bits = sync_active_virt_bits,
+  };
+  bool ok = mime_msr_access_pure(&vcpu->vm->msr_cfg, vcpu->vm->hv_vbs_active,
+                                 &vcpu->msr, &ops, idx, is_write, &val);
+  if (ok && !is_write)
+    vcpu->run->msr.data = val;
+  vcpu->run->msr.error = ok ? 0 : 1;
+#else
+  (void)vcpu;
+  (void)is_write;
+#endif
+}

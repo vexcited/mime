@@ -4,6 +4,9 @@
 
 #include "../mime_host.h"
 #include "../../include/mime/abi.h"
+#ifdef __linux__
+#include "../linux/msr.h"
+#endif
 
 #include <pthread.h>
 #include <sys/stat.h>
@@ -47,31 +50,7 @@ typedef struct MimeVcpu {
     int fd;
     struct kvm_run *run;
     volatile bool running; /* in KVM_RUN, where a signal kicks it out. */
-    uint64_t msr_debugctl;
-    uint64_t msr_misc_enable;
-    uint64_t msr_vm_cr;
-    uint64_t msr_hsave_pa;
-    uint64_t msr_umwait_ctl;
-    uint64_t msr_mperf_delta;
-    uint64_t msr_aperf_delta;
-    uint64_t msr_mperf_last_tsc;
-    uint64_t msr_aperf_accum;
-    uint64_t msr_aperf_last_cpu_ns;
-    uint64_t msr_aperf_last_mono_ns;
-    uint64_t msr_aperf_cached_num;
-    uint64_t msr_aperf_cached_den;
-    uint64_t msr_aperf_freq_ns;
-    uint64_t msr_lbr_tos;
-    uint64_t msr_lbr_last_rip;
-    uint64_t msr_lbr_from[32];
-    uint64_t msr_lbr_to[32];
-    uint64_t msr_mtrr_def_type;
-    uint64_t msr_mtrr_var[16];
-    uint64_t msr_lstar;
-    uint64_t msr_cstar;
-    bool msr_lstar_valid;
-    bool msr_cstar_valid;
-    bool msr_debugctl_hw_synced;
+    MimeMsrVcpuState msr;
     uint32_t host_cpu;
     uint32_t apic_id;
     uint32_t core_id;
@@ -311,6 +290,7 @@ struct MimeVm {
     bool hv_kernel_text_locked;
 
 #ifdef __linux__
+    MimeMsrVmConfig msr_cfg;
     pthread_mutex_t exec_trap_lock;
     pthread_cond_t exec_trap_cond;
     volatile uint32_t exec_trap_park_req;

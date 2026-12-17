@@ -2,6 +2,7 @@
  * x64 KVM backend with split irqchip. local APICs, timers, IPIs and HLT never leave the kernel. host interrupts use
  * an irqfd routed as MSI; port-write hypercalls exchange registers through kvm_run.
  */
+#include "msr.h"
 #include "../vmm/vmm.h"
 #include "../codec.h"
 #include "../vmm/pci.h"
@@ -11,7 +12,6 @@
 #include "../camera/camera.h"
 #include "../gpu/gpu.h"
 #include "../identity.h"
-#include "../microcode.h"
 
 #include <mime/hyperv.h>
 
@@ -42,7 +42,6 @@
 #define KVM_EXIT_TRIPLE_FAULT 18
 #endif
 #define IRQ_GSI 24 /* past the routes KVM keeps for a userspace ioapic, which mime has none of. */
-#define MSR_IA32_TSC 0x10
 
 #define CR0_PE (1ull << 0)
 #define CR0_MP (1ull << 1)
@@ -68,14 +67,11 @@ static int g_vcpu_mmap_size;
 static size_t g_xsave_size = sizeof(struct kvm_xsave);
 static struct kvm_cpuid2 *g_cpuid;
 static uint32_t g_cpuid_room;
-static bool g_intel;
+static MimeCpuVendor g_vendor;
 static bool g_intel_vmx;
 static bool g_intel_waitpkg;
 static bool g_intel_arch_lbr;
 static bool g_enable_pmu;
-static bool g_hw_lbr;
-static bool g_has_arch_caps;
-static bool g_has_aperf_mperf;
 static bool g_xapic;
 static bool g_mwaitx;
 static bool g_mwait_enabled;
@@ -83,9 +79,22 @@ static bool g_host_svm_enabled;
 static uint32_t g_threads_per_core = 1;
 static uint32_t g_smt_shift;
 static uint32_t g_pkg_shift;
-static uint64_t g_arch_caps;
-static uint64_t g_mtrr_cap = 0x0508ull;
 static volatile bool g_dump_requested;
+
+static bool vendor_is_intel(void)
+{
+  return g_vendor == MIME_CPU_VENDOR_INTEL;
+}
+
+static bool vendor_is_amd_like(void)
+{
+  return mime_cpu_vendor_is_amd_like(g_vendor);
+}
+
+static bool vendor_is_intel_like(void)
+{
+  return mime_cpu_vendor_is_intel_like(g_vendor);
+}
 
 static bool mount_source_dev(const char *target, dev_t *out);
 
@@ -965,21 +974,39 @@ bool mime_kvm_set_slot(MimeVm *vm, uint32_t slot, uint64_t ipa, uint64_t size, v
     return set_slot(vm, slot, ipa, size, host, readonly);
 }
 
-static void set_leaf(uint32_t function, uint32_t index, bool indexed, uint32_t eax, uint32_t ebx, uint32_t ecx,
-                     uint32_t edx)
+static void set_leaf(uint32_t function, uint32_t index, bool indexed,
+                     uint32_t eax, uint32_t ebx, uint32_t ecx, uint32_t edx)
 {
-    struct kvm_cpuid_entry2 *e = nullptr;
-    for (uint32_t i = 0; i < g_cpuid->nent && !e; i++)
-        if (g_cpuid->entries[i].function == function && g_cpuid->entries[i].index == index)
-            e = &g_cpuid->entries[i];
-    if (!e) {
-        if (g_cpuid->nent >= g_cpuid_room)
-            return;
-        e = &g_cpuid->entries[g_cpuid->nent++];
+  struct kvm_cpuid_entry2 *e = nullptr;
+  for (uint32_t i = 0; i < g_cpuid->nent && !e; i++) {
+    if (g_cpuid->entries[i].function == function &&
+        g_cpuid->entries[i].index == index)
+      e = &g_cpuid->entries[i];
+  }
+  if (!e) {
+    if (g_cpuid->nent >= g_cpuid_room) {
+      uint32_t new_room = g_cpuid_room ? g_cpuid_room * 2u : 64u;
+      size_t sz = sizeof(*g_cpuid) +
+                  (size_t)new_room * sizeof(struct kvm_cpuid_entry2);
+      struct kvm_cpuid2 *grown = realloc(g_cpuid, sz);
+      if (!grown) {
+        mime_warn("cannot grow cpuid table for leaf %#x:%u", function, index);
+        return;
+      }
+      g_cpuid = grown;
+      g_cpuid_room = new_room;
     }
-    *e = (struct kvm_cpuid_entry2){.function = function, .index = index,
-                                   .flags = indexed ? KVM_CPUID_FLAG_SIGNIFCANT_INDEX : 0,
-                                   .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx};
+    e = &g_cpuid->entries[g_cpuid->nent++];
+  }
+  *e = (struct kvm_cpuid_entry2){
+    .function = function,
+    .index = index,
+    .flags = indexed ? KVM_CPUID_FLAG_SIGNIFCANT_INDEX : 0,
+    .eax = eax,
+    .ebx = ebx,
+    .ecx = ecx,
+    .edx = edx,
+  };
 }
 
 static void host_cpuid(uint32_t function, uint32_t index, uint32_t out[4])
@@ -1178,7 +1205,7 @@ static void compute_guest_topology(MimeVm *vm)
   for (uint32_t i = 0; i < n; i++) {
     MimeVcpu *vc = &vm->vcpus[i];
     vc->host_cpu = allowed[i];
-    vc->core_id = raw_core[i];
+    vc->core_id = core_rank[i];
     vc->package_id = raw_pkg[i];
     vc->cluster_id = raw_cluster[i];
     vc->node_id = raw_node[i];
@@ -1305,419 +1332,418 @@ static void detect_host_vbs_policy(MimeVm *vm)
 
 static bool load_cpuid(MimeVm *vm)
 {
-    int n = 256;
-    for (;;) {
-        g_cpuid = calloc(1, sizeof(*g_cpuid) + (size_t)n * sizeof(struct kvm_cpuid_entry2));
-        g_cpuid->nent = (uint32_t)n;
-        if (ioctl(vm->kvm_fd, KVM_GET_SUPPORTED_CPUID, g_cpuid) == 0)
-            break;
-        free(g_cpuid);
-        g_cpuid = nullptr;
-        if (errno != E2BIG || n > 4096) {
-            mime_error("KVM_GET_SUPPORTED_CPUID failed: %s", strerror(errno));
-            return false;
-        }
-        n *= 2;
+  free(g_cpuid);
+  g_cpuid = nullptr;
+  g_cpuid_room = 0;
+
+  int n = 256;
+  for (;;) {
+    size_t sz = sizeof(*g_cpuid) + (size_t)n * sizeof(struct kvm_cpuid_entry2);
+    g_cpuid = calloc(1, sz);
+    g_cpuid->nent = (uint32_t)n;
+    if (ioctl(vm->kvm_fd, KVM_GET_SUPPORTED_CPUID, g_cpuid) == 0)
+      break;
+    free(g_cpuid);
+    g_cpuid = nullptr;
+    if (errno != E2BIG || n > 4096) {
+      mime_error("KVM_GET_SUPPORTED_CPUID failed: %s", strerror(errno));
+      return false;
     }
-    g_cpuid_room = (uint32_t)n;
-    const MimeHardwareProfile *model = mime_hardware_profile();
-    bool intel = !model || !model->cpu_vendor ||
-                 !strcmp(model->cpu_vendor, "GenuineIntel");
-    g_intel = intel;
-    compute_guest_topology(vm);
-    g_enable_pmu = read_sysfs_flag("/sys/module/kvm/parameters/enable_pmu");
-    vm->hv_host_pmu = false;
-    g_intel_waitpkg = false;
-    g_intel_arch_lbr = false;
-    g_host_svm_enabled = false;
-    uint32_t host[4] = {};
-    if (!intel && !vm->hv_vbs_active) {
-      uint32_t he0[4] = {}, he1[4] = {};
-      host_cpuid(0x80000000u, 0, he0);
-      if (he0[0] >= 0x80000001u) {
-        host_cpuid(0x80000001u, 0, he1);
-        for (uint32_t j = 0; j < g_cpuid->nent; j++) {
-          if (g_cpuid->entries[j].function == 0x80000001u) {
-            g_host_svm_enabled =
-                ((g_cpuid->entries[j].ecx & he1[2]) & (1u << 2)) != 0;
-            break;
-          }
+    n *= 2;
+  }
+  g_cpuid_room = (uint32_t)n;
+
+  const MimeHardwareProfile *model = mime_hardware_profile();
+  g_vendor = mime_cpu_detect_host_vendor();
+  if (model && model->cpu_vendor && model->cpu_vendor[0]) {
+    MimeCpuVendor ov = mime_cpu_vendor_from_string(model->cpu_vendor);
+    if (ov != MIME_CPU_VENDOR_OTHER)
+      g_vendor = ov;
+  }
+
+  compute_guest_topology(vm);
+  g_enable_pmu = read_sysfs_flag("/sys/module/kvm/parameters/enable_pmu");
+  vm->hv_host_pmu = false;
+  g_intel_vmx = false;
+  g_intel_waitpkg = false;
+  g_intel_arch_lbr = false;
+  g_host_svm_enabled = false;
+
+  uint32_t host[4] = {};
+  if (vendor_is_amd_like() && !vm->hv_vbs_active) {
+    uint32_t he0[4] = {}, he1[4] = {};
+    host_cpuid(0x80000000u, 0, he0);
+    if (he0[0] >= 0x80000001u) {
+      host_cpuid(0x80000001u, 0, he1);
+      for (uint32_t j = 0; j < g_cpuid->nent; j++) {
+        if (g_cpuid->entries[j].function == 0x80000001u) {
+          g_host_svm_enabled =
+              ((g_cpuid->entries[j].ecx & he1[2]) & (1u << 2)) != 0;
+          break;
         }
       }
     }
-    if (intel && g_enable_pmu) {
-      uint32_t h0[4] = {}, h7[4] = {};
-      host_cpuid(0, 0, h0);
-      if (h0[0] >= 7u) {
-        host_cpuid(7, 0, h7);
-        for (uint32_t j = 0; j < g_cpuid->nent; j++) {
-          if (g_cpuid->entries[j].function == 7u &&
-              g_cpuid->entries[j].index == 0u) {
-            g_intel_arch_lbr =
-                ((g_cpuid->entries[j].edx & h7[3]) & (1u << 19)) != 0;
-            break;
-          }
+  }
+  if (vendor_is_intel() && g_enable_pmu) {
+    uint32_t h0[4] = {}, h7[4] = {};
+    host_cpuid(0, 0, h0);
+    if (h0[0] >= 7u) {
+      host_cpuid(7, 0, h7);
+      for (uint32_t j = 0; j < g_cpuid->nent; j++) {
+        if (g_cpuid->entries[j].function == 7u &&
+            g_cpuid->entries[j].index == 0u) {
+          g_intel_arch_lbr =
+              ((g_cpuid->entries[j].edx & h7[3]) & (1u << 19)) != 0;
+          break;
         }
       }
     }
-    uint32_t top_std = 0;
-    uint32_t out = 0;
-    for (uint32_t i = 0; i < g_cpuid->nent; i++) {
-        struct kvm_cpuid_entry2 *e = &g_cpuid->entries[i];
-        if (e->function >= 0x40000000 && e->function < 0x40010000)
-          continue;
-        if (intel && (e->function == 4 || e->function == 0x8000000A ||
-                      (e->function >= 0x8000001E &&
-                       e->function <= 0x80000026)))
-          continue;
-        if (!intel && e->function == 0x8000000A) {
-          if (!g_host_svm_enabled)
-            continue;
-          host_cpuid(0x8000000Au, 0, host);
-          e->eax = host[0];
-          e->ebx = host[1];
-          e->ecx = host[2];
-          e->edx = host[3];
-        }
-        if (!intel && e->function == 0x80000026u)
-          continue;
-        if (intel && e->function == 0x1Cu && !g_intel_arch_lbr)
-          continue;
-        if (e->function == 0x80000000) {
-          host_cpuid(0x80000000, 0, host);
-          e->eax = host[0];
-        }
-        if (e->function == 1) {
-          host_cpuid(1, 0, host);
-          uint32_t max_logical = 1u << g_pkg_shift;
-          if (max_logical < vm->vcpu_count)
-            max_logical = vm->vcpu_count;
-          if (max_logical > 255u)
-            max_logical = 255u;
-          e->ebx = (host[1] & 0x0000FFFFu) | (max_logical << 16);
-          if (!g_xapic)
-            e->ecx |= (1u << 21);
-          else
-            e->ecx &= ~(1u << 21);
-          if (host[2] & (1u << 24))
-            e->ecx |= (1u << 24);
-          else
-            e->ecx &= ~(1u << 24);
-          if (vm->vcpu_count > 1)
-            e->edx |= (1u << 28);
-          else
-            e->edx &= ~(1u << 28);
-          if (g_mwait_enabled && (host[2] & (1u << 3)))
-            e->ecx |= (1u << 3);
-          else
-            e->ecx &= ~(1u << 3);
-          if (vm->hv_vbs_active) {
-            e->ecx |= (1u << 31);
-            e->ecx &= ~(1u << 5);
-            g_intel_vmx = false;
-          }
-          else {
-            e->ecx &= ~(1u << 31);
-            g_intel_vmx = intel && (e->ecx & (1u << 5)) != 0 &&
-                          (host[2] & (1u << 5)) != 0;
-            if (!g_intel_vmx)
-              e->ecx &= ~(1u << 5);
-          }
-        }
-        if (e->function == 6) {
-          host_cpuid(6, 0, host);
-          e->eax |= host[0] & (1u << 2);
-          e->ecx |= host[2] & 1u;
-        }
-        if (e->function == 7) {
-          host_cpuid(7, e->index, host);
-          if (e->index == 0)
-            e->eax = host[0] < e->eax ? host[0] : e->eax;
-          e->ebx &= host[1];
-          e->ecx &= host[2];
-          e->edx &= host[3];
-          if (e->index == 0) {
-            /* rdt: e->ebx |= host[1] & ((1u << 12) | (1u << 15)); */
-            g_intel_waitpkg = intel && (e->ecx & (1u << 5)) != 0;
-            if (intel && !g_enable_pmu)
-              e->edx &= ~(1u << 19);
-          }
-        }
-        if (intel && e->function == 0xAu) {
-          if (!g_enable_pmu) {
-            e->eax = 0;
-            e->ebx = 0;
-            e->ecx = 0;
-            e->edx = 0;
-          }
-          else {
-            if ((e->eax & 0xFFu) > 0u)
-              vm->hv_host_pmu = true;
-            if (top_std < 0xAu)
-              top_std = 0xAu;
-          }
-        }
-        if (intel && e->function == 0x1Cu && g_intel_arch_lbr) {
-          host_cpuid(0x1Cu, 0, host);
-          e->eax &= host[0];
-          e->ebx &= host[1];
-          e->ecx &= host[2];
-          e->edx &= host[3];
-          if (top_std < 0x1Cu)
-            top_std = 0x1Cu;
-        }
-        if (e->function == 5) {
-          if (g_mwait_enabled) {
-            host_cpuid(5, 0, host);
-            e->eax = host[0];
-            e->ebx = host[1];
-            e->ecx = host[2];
-            e->edx = host[3];
-          }
-          else {
-            e->eax = 0;
-            e->ebx = 0;
-            e->ecx = 0;
-            e->edx = 0;
-          }
-        }
-        if (e->function == 0x80000007) {
-          host_cpuid(0x80000007, 0, host);
-          if (!intel) {
-            e->ebx = host[1];
-            e->edx = host[3];
-          }
-          else {
-            e->edx |= host[3] & (1u << 8);
-          }
-        }
-        if (!intel && e->function == 0x8000001Du && (e->eax & 0x1Fu) != 0) {
-          uint32_t share = ((e->eax >> 14) & 0xFFFu) + 1u;
-          if (share > vm->vcpu_count)
-            share = vm->vcpu_count;
-          e->eax = (e->eax & ~(0xFFFu << 14)) | ((share - 1u) << 14);
-        }
-        if (!intel && (e->function == 0x80000021u ||
-                       e->function == 0x80000022u)) {
-          host_cpuid(e->function, 0, host);
-          if (e->function == 0x80000021u) {
-            e->eax = host[0];
-            e->ebx = host[1];
-            e->ecx = host[2];
-            e->edx = host[3];
-          }
-          else {
-            e->eax &= host[0];
-            e->ebx &= host[1];
-            e->ecx &= host[2];
-            e->edx &= host[3];
-          }
-          if (e->function == 0x80000022u) {
-            if (!g_enable_pmu)
-              e->eax &= ~1u;
-            else if (e->eax & 1u)
-              vm->hv_host_pmu = true;
-          }
-        }
-        if (e->function == 0x80000001) {
-          host_cpuid(0x80000001, 0, host);
-          e->ecx &= host[2];
-          e->edx &= host[3];
-          if (intel) {
-            e->ecx &= ~((1u << 2) | (1u << 6) | (1u << 7) | (1u << 22));
-            e->edx &= ~((1u << 22) | (1u << 30) | (1u << 31));
-          }
-          else {
-            e->ecx |= host[2] & ~((1u << 2) | (1u << 23) | (1u << 29));
-            if (g_mwaitx && (host[2] & (1u << 29)))
-              e->ecx |= (1u << 29);
-            if (!g_host_svm_enabled)
-              e->ecx &= ~(1u << 2);
-            if (!g_enable_pmu)
-              e->ecx &= ~(1u << 23);
-            else if (e->ecx & (1u << 23))
-              vm->hv_host_pmu = true;
-          }
-        }
-        if (e->function == 0x80000008) {
-          host_cpuid(0x80000008, 0, host);
-          e->eax &= 0xFF00FFFF;
-          e->ebx &= host[1];
-          e->edx = host[3];
-          if (!intel) {
-            uint32_t nc = vm->vcpu_count ? vm->vcpu_count - 1u : 0u;
-            uint32_t perf = host[2] & 0x00030000u;
-            e->ecx = (nc & 0xFFu) | ((g_pkg_shift & 0xFu) << 12) | perf;
-          }
-        }
-        g_cpuid->entries[out++] = *e;
+  }
+
+  uint32_t top_std = 0;
+  uint32_t out = 0;
+  for (uint32_t i = 0; i < g_cpuid->nent; i++) {
+    struct kvm_cpuid_entry2 *e = &g_cpuid->entries[i];
+    if (e->function >= 0x40000000u && e->function < 0x50000000u)
+      continue;
+    if (e->function == 0xBu || e->function == 0x1Fu)
+      continue;
+    if (e->function == 0x8000001Fu)
+      continue;
+    if (!vendor_is_amd_like() &&
+        (e->function == 0x8000000Au ||
+         (e->function >= 0x8000001Eu && e->function <= 0x80000026u)))
+      continue;
+    if (vendor_is_intel_like() && e->function == 4u)
+      continue;
+    if (vendor_is_amd_like() && e->function == 0x8000000Au) {
+      if (!g_host_svm_enabled)
+        continue;
+      host_cpuid(0x8000000Au, 0, host);
+      e->eax &= host[0];
+      e->ebx = e->ebx < host[1] ? e->ebx : host[1];
+      e->edx &= host[3];
     }
-    g_cpuid->nent = out;
-    uint32_t max_std[4] = {};
-    host_cpuid(0, 0, max_std);
-    if (max_std[0] >= 0xB) {
-      set_leaf(0xB, 0, true, g_smt_shift, g_threads_per_core,
-               (1u << 8) | 0u, 0);
-      set_leaf(0xB, 1, true, g_pkg_shift, vm->vcpu_count, (2u << 8) | 1u, 0);
-      set_leaf(0xB, 2, true, 0, 0, 2u, 0);
-      if (top_std < 0xB)
-        top_std = 0xB;
+    if (vendor_is_amd_like() && e->function == 0x80000026u)
+      continue;
+    if (e->function == 0x1Cu && (!vendor_is_intel() || !g_intel_arch_lbr))
+      continue;
+    if (e->function == 0x80000000u) {
+      host_cpuid(0x80000000u, 0, host);
+      e->eax = host[0];
     }
-    if (0 && max_std[0] >= 0xF) {
-      host_cpuid(0xF, 0, host);
-      if (host[0] || host[1] || host[2] || host[3]) {
-        set_leaf(0xF, 0, true, host[0], host[1], host[2], host[3]);
-        for (uint32_t sub = 1; sub < 32; sub++) {
-          if (host[3] & (1u << sub)) {
-            uint32_t subh[4] = {};
-            host_cpuid(0xF, sub, subh);
-            set_leaf(0xF, sub, true, subh[0], subh[1], subh[2], subh[3]);
-          }
-        }
-        if (top_std < 0xF)
-          top_std = 0xF;
+    if (e->function == 1u) {
+      host_cpuid(1, 0, host);
+      uint32_t max_logical = 1u << g_pkg_shift;
+      if (max_logical < vm->vcpu_count)
+        max_logical = vm->vcpu_count;
+      if (max_logical > 255u)
+        max_logical = 255u;
+      e->ebx = (host[1] & 0x0000FFFFu) | (max_logical << 16);
+      if (!g_xapic)
+        e->ecx |= (1u << 21);
+      else
+        e->ecx &= ~(1u << 21);
+      if (host[2] & (1u << 24))
+        e->ecx |= (1u << 24);
+      else
+        e->ecx &= ~(1u << 24);
+      if (vm->vcpu_count > 1)
+        e->edx |= (1u << 28);
+      else
+        e->edx &= ~(1u << 28);
+      if (g_mwait_enabled && (host[2] & (1u << 3)))
+        e->ecx |= (1u << 3);
+      else
+        e->ecx &= ~(1u << 3);
+      if (!g_enable_pmu)
+        e->ecx &= ~(1u << 15);
+      if (vm->hv_vbs_active) {
+        e->ecx |= (1u << 31);
+        e->ecx &= ~(1u << 5);
+        g_intel_vmx = false;
+      }
+      else {
+        e->ecx &= ~(1u << 31);
+        g_intel_vmx = vendor_is_intel_like() &&
+                      (e->ecx & (1u << 5)) != 0 &&
+                      (host[2] & (1u << 5)) != 0;
+        if (!g_intel_vmx)
+          e->ecx &= ~(1u << 5);
       }
     }
-    if (0 && max_std[0] >= 0x10) {
-      host_cpuid(0x10, 0, host);
-      if (host[0] || host[1] || host[2] || host[3]) {
-        set_leaf(0x10, 0, true, host[0], host[1], host[2], host[3]);
-        for (uint32_t sub = 1; sub < 32; sub++) {
-          if (host[1] & (1u << sub)) {
-            uint32_t subh[4] = {};
-            host_cpuid(0x10, sub, subh);
-            set_leaf(0x10, sub, true, subh[0], subh[1], subh[2], subh[3]);
-          }
-        }
-        if (top_std < 0x10)
-          top_std = 0x10;
+    if (e->function == 6u) {
+      host_cpuid(6, 0, host);
+      e->eax |= host[0] & (1u << 2);
+      e->ecx |= host[2] & 1u;
+    }
+    if (e->function == 7u) {
+      host_cpuid(7, e->index, host);
+      if (e->index == 0)
+        e->eax = host[0] < e->eax ? host[0] : e->eax;
+      e->ebx &= host[1];
+      e->ecx &= host[2];
+      e->edx &= host[3];
+      if (e->index == 0) {
+        g_intel_waitpkg =
+            vendor_is_intel_like() && (e->ecx & (1u << 5)) != 0;
+        if (vendor_is_intel() && !g_enable_pmu)
+          e->edx &= ~(1u << 19);
       }
     }
-    if (intel) {
-      if (max_std[0] >= 4) {
-        uint32_t tpc = g_threads_per_core ? g_threads_per_core : 1u;
-        uint32_t max_cores = vm->vcpu_count / tpc;
-        if (!max_cores)
-          max_cores = 1;
-        for (uint32_t sub = 0; sub < 16; sub++) {
-          host_cpuid_pinned(vm->vcpus[0].host_cpu, 4, sub, host);
-          if ((host[0] & 0x1Fu) == 0) {
-            set_leaf(4, sub, true, 0, 0, 0, 0);
-            break;
-          }
-          uint32_t share = ((host[0] >> 14) & 0xFFFu) + 1u;
-          if (share > vm->vcpu_count)
-            share = vm->vcpu_count;
-          uint32_t cores = ((host[0] >> 26) & 0x3Fu) + 1u;
-          if (cores > max_cores)
-            cores = max_cores;
-          uint32_t eax = (host[0] & 0x3FFFu) | ((share - 1u) << 14) |
-                         ((cores - 1u) << 26);
-          set_leaf(4, sub, true, eax, host[1], host[2], host[3]);
+    if (vendor_is_intel_like() && e->function == 0xAu) {
+      if (!g_enable_pmu) {
+        e->eax = 0;
+        e->ebx = 0;
+        e->ecx = 0;
+        e->edx = 0;
+      }
+      else {
+        if ((e->eax & 0xFFu) > 0u)
+          vm->hv_host_pmu = true;
+        if (top_std < 0xAu)
+          top_std = 0xAu;
+      }
+    }
+    if (vendor_is_intel() && e->function == 0x1Cu && g_intel_arch_lbr) {
+      host_cpuid(0x1Cu, 0, host);
+      e->eax &= host[0];
+      e->ebx &= host[1];
+      e->ecx &= host[2];
+      e->edx &= host[3];
+      if (top_std < 0x1Cu)
+        top_std = 0x1Cu;
+    }
+    if (e->function == 5u) {
+      if (g_mwait_enabled) {
+        host_cpuid(5, 0, host);
+        e->eax = host[0];
+        e->ebx = host[1];
+        e->ecx = host[2];
+        e->edx = host[3];
+      }
+      else {
+        e->eax = 0;
+        e->ebx = 0;
+        e->ecx = 0;
+        e->edx = 0;
+      }
+    }
+    if (e->function == 0x80000007u) {
+      host_cpuid(0x80000007u, 0, host);
+      e->ebx &= host[1];
+      e->ebx &= ~(1u << 3);
+      e->edx &= host[3];
+      if (vendor_is_amd_like())
+        e->edx |= host[3] & ((1u << 8) | (1u << 7));
+      else
+        e->edx |= host[3] & (1u << 8);
+    }
+    if (vendor_is_amd_like() && e->function == 0x8000001Du &&
+        (e->eax & 0x1Fu) != 0) {
+      uint32_t share = ((e->eax >> 14) & 0xFFFu) + 1u;
+      if (share > vm->vcpu_count)
+        share = vm->vcpu_count;
+      e->eax = (e->eax & ~(0xFFFu << 14)) | ((share - 1u) << 14);
+    }
+    if (vendor_is_amd_like() &&
+        (e->function == 0x80000021u || e->function == 0x80000022u)) {
+      host_cpuid(e->function, 0, host);
+      e->eax &= host[0];
+      e->ebx &= host[1];
+      e->ecx &= host[2];
+      e->edx &= host[3];
+      if (e->function == 0x80000022u) {
+        if (!g_enable_pmu) {
+          e->eax = 0;
+          e->ebx = 0;
+          e->ecx = 0;
+          e->edx = 0;
+        }
+        else if (e->eax & 1u) {
+          vm->hv_host_pmu = true;
         }
       }
-      if (max_std[0] >= 0x15) {
-        host_cpuid(0x15, 0, host);
-        if (host[0] || host[1] || host[2]) {
-          set_leaf(0x15, 0, false, host[0], host[1], host[2], host[3]);
-          if (top_std < 0x15)
-            top_std = 0x15;
-        }
+    }
+    if (e->function == 0x80000001u) {
+      host_cpuid(0x80000001u, 0, host);
+      e->ecx &= host[2];
+      e->edx &= host[3];
+      if (vendor_is_amd_like()) {
+        uint32_t safe_ecx = (1u << 0) | (1u << 1) | (1u << 4) | (1u << 5) |
+                            (1u << 6) | (1u << 7) | (1u << 8) | (1u << 22);
+        e->ecx |= host[2] & safe_ecx;
+        e->ecx &= ~(1u << 3);
+        if (g_mwaitx && (host[2] & (1u << 29)))
+          e->ecx |= (1u << 29);
+        else
+          e->ecx &= ~(1u << 29);
+        if (!g_host_svm_enabled)
+          e->ecx &= ~(1u << 2);
+        if (!g_enable_pmu)
+          e->ecx &= ~(1u << 23);
+        else if (e->ecx & (1u << 23))
+          vm->hv_host_pmu = true;
       }
-      if (max_std[0] >= 0x16) {
-        host_cpuid(0x16, 0, host);
-        if (host[0] || host[1] || host[2]) {
-          set_leaf(0x16, 0, false, host[0], host[1], host[2], host[3]);
-          if (top_std < 0x16)
-            top_std = 0x16;
-        }
+      else {
+        uint32_t amd_ecx = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) |
+                           (1u << 6) | (1u << 7) | (1u << 9) | (1u << 10) |
+                           (1u << 12) | (1u << 13) | (1u << 15) | (1u << 17) |
+                           (1u << 19) | (1u << 22) | (1u << 23) | (1u << 24) |
+                           (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29) |
+                           (1u << 30);
+        e->ecx &= ~amd_ecx;
+        e->edx &= ~((1u << 22) | (1u << 30) | (1u << 31));
       }
-      if (max_std[0] >= 0x1A) {
-        host_cpuid_pinned(vm->vcpus[0].host_cpu, 0x1A, 0, host);
+    }
+    if (e->function == 0x80000008u) {
+      host_cpuid(0x80000008u, 0, host);
+      e->eax &= 0xFF00FFFFu;
+      e->ebx &= host[1];
+      e->edx = host[3];
+      if (vendor_is_amd_like()) {
+        uint32_t nc = vm->vcpu_count ? vm->vcpu_count - 1u : 0u;
+        uint32_t perf = host[2] & 0x00030000u;
+        e->ecx = (nc & 0xFFu) | ((g_pkg_shift & 0xFu) << 12) | perf;
+      }
+      uint8_t guest_pb = (uint8_t)(e->eax & 0xFFu);
+      if (guest_pb && guest_pb < vm->hv_phys_bits)
+        vm->hv_phys_bits = guest_pb;
+    }
+    g_cpuid->entries[out++] = *e;
+  }
+  g_cpuid->nent = out;
+
+  uint32_t max_std[4] = {};
+  host_cpuid(0, 0, max_std);
+  if (max_std[0] >= 0xBu) {
+    set_leaf(0xB, 0, true, g_smt_shift, g_threads_per_core, (1u << 8) | 0u, 0);
+    set_leaf(0xB, 1, true, g_pkg_shift, vm->vcpu_count, (2u << 8) | 1u, 0);
+    set_leaf(0xB, 2, true, 0, 0, 2u, 0);
+    if (top_std < 0xBu)
+      top_std = 0xBu;
+  }
+
+  if (vendor_is_intel_like()) {
+    if (max_std[0] >= 4u) {
+      uint32_t tpc = g_threads_per_core ? g_threads_per_core : 1u;
+      uint32_t max_cores = vm->vcpu_count / tpc;
+      if (!max_cores)
+        max_cores = 1;
+      for (uint32_t sub = 0; sub < 16u; sub++) {
+        host_cpuid_pinned(vm->vcpus[0].host_cpu, 4, sub, host);
+        if ((host[0] & 0x1Fu) == 0) {
+          set_leaf(4, sub, true, 0, 0, 0, 0);
+          break;
+        }
+        uint32_t share = ((host[0] >> 14) & 0xFFFu) + 1u;
+        if (share > vm->vcpu_count)
+          share = vm->vcpu_count;
+        uint32_t cores = ((host[0] >> 26) & 0x3Fu) + 1u;
+        if (cores > max_cores)
+          cores = max_cores;
+        uint32_t eax = (host[0] & 0x3FFFu) | ((share - 1u) << 14) |
+                       ((cores - 1u) << 26);
+        set_leaf(4, sub, true, eax, host[1], host[2], host[3]);
+      }
+    }
+    if (max_std[0] >= 0x15u) {
+      host_cpuid(0x15u, 0, host);
+      if (host[0] || host[1] || host[2]) {
+        set_leaf(0x15u, 0, false, host[0], host[1], host[2], host[3]);
+        if (top_std < 0x15u)
+          top_std = 0x15u;
+      }
+    }
+    if (max_std[0] >= 0x16u) {
+      host_cpuid(0x16u, 0, host);
+      if (host[0] || host[1] || host[2]) {
+        set_leaf(0x16u, 0, false, host[0], host[1], host[2], host[3]);
+        if (top_std < 0x16u)
+          top_std = 0x16u;
+      }
+    }
+    if (vendor_is_intel()) {
+      if (max_std[0] >= 0x1Au) {
+        host_cpuid_pinned(vm->vcpus[0].host_cpu, 0x1Au, 0, host);
         if (host[0]) {
-          set_leaf(0x1A, 0, false, host[0], host[1], host[2], host[3]);
-          if (top_std < 0x1A)
-            top_std = 0x1A;
+          set_leaf(0x1Au, 0, false, host[0], host[1], host[2], host[3]);
+          if (top_std < 0x1Au)
+            top_std = 0x1Au;
         }
       }
-      if (max_std[0] >= 0x1F) {
+      if (max_std[0] >= 0x1Fu) {
+        /* Each 0x1F subleaf holds the shift and thread count for the next
+         * domain. Core type 2 targets Module when present, and Module type 3
+         * targets Package. */
         bool has_mod = vm->has_module_level &&
                        vm->module_shift > g_smt_shift &&
                        vm->module_shift < g_pkg_shift;
         uint32_t s = 0;
-        set_leaf(0x1F, s, true, g_smt_shift, g_threads_per_core,
+        set_leaf(0x1Fu, s, true, g_smt_shift, g_threads_per_core,
                  (1u << 8) | s, 0);
         s++;
         if (has_mod) {
           uint32_t mthr = vm->vcpus[0].module_threads
                               ? vm->vcpus[0].module_threads
                               : g_threads_per_core;
-          set_leaf(0x1F, s, true, vm->module_shift, mthr, (2u << 8) | s, 0);
+          set_leaf(0x1Fu, s, true, vm->module_shift, mthr, (2u << 8) | s, 0);
           s++;
-          set_leaf(0x1F, s, true, g_pkg_shift, vm->vcpu_count, (3u << 8) | s,
+          set_leaf(0x1Fu, s, true, g_pkg_shift, vm->vcpu_count, (3u << 8) | s,
                    0);
           s++;
         }
         else {
-          set_leaf(0x1F, s, true, g_pkg_shift, vm->vcpu_count, (2u << 8) | s,
+          set_leaf(0x1Fu, s, true, g_pkg_shift, vm->vcpu_count, (2u << 8) | s,
                    0);
           s++;
         }
-        set_leaf(0x1F, s, true, 0, 0, s, 0);
-        if (top_std < 0x1F)
-          top_std = 0x1F;
+        set_leaf(0x1Fu, s, true, 0, 0, s, 0);
+        if (top_std < 0x1Fu)
+          top_std = 0x1Fu;
       }
     }
-    else {
-      uint32_t max_ext[4] = {};
-      host_cpuid(0x80000000, 0, max_ext);
-      static const uint32_t amd_ext_leaves[] = {
-        0x8000001Bu, 0x8000001Fu, 0x80000020u,
-      };
-      for (uint32_t k = 0; k < 0; k++) {
-        uint32_t leaf = amd_ext_leaves[k];
-        if (max_ext[0] >= leaf) {
-          host_cpuid(leaf, 0, host);
-          if (host[0] || host[1] || host[2] || host[3])
-            set_leaf(leaf, 0, false, host[0], host[1], host[2], host[3]);
-        }
-      }
-      if (max_ext[0] >= 0x8000001E) {
-        host_cpuid(0x8000001E, 0, host);
-        set_leaf(0x8000001E, 0, false, host[0], host[1], host[2], host[3]);
-      }
-      if (max_ext[0] >= 0x80000026u) {
-        host_cpuid(0x80000026u, 0, host);
-        if (host[1] & 0xFFFFu) {
-          uint32_t s = 0;
-          set_leaf(0x80000026u, s, true, g_smt_shift, g_threads_per_core,
-                   (1u << 8) | s, 0);
-          s++;
-          set_leaf(0x80000026u, s, true, g_pkg_shift, vm->vcpu_count,
-                   (4u << 8) | s, 0);
-          s++;
-          set_leaf(0x80000026u, s, true, 0, 0, s, 0);
-        }
+  }
+  else if (vendor_is_amd_like()) {
+    uint32_t max_ext[4] = {};
+    host_cpuid(0x80000000u, 0, max_ext);
+    if (max_ext[0] >= 0x8000001Eu) {
+      host_cpuid(0x8000001Eu, 0, host);
+      set_leaf(0x8000001Eu, 0, false, host[0], host[1], host[2], host[3]);
+    }
+    if (max_ext[0] >= 0x80000026u) {
+      host_cpuid(0x80000026u, 0, host);
+      if (host[1] & 0xFFFFu) {
+        uint32_t s = 0;
+        set_leaf(0x80000026u, s, true, g_smt_shift, g_threads_per_core,
+                 (1u << 8) | s, 0);
+        s++;
+        set_leaf(0x80000026u, s, true, g_pkg_shift, vm->vcpu_count,
+                 (4u << 8) | s, 0);
+        s++;
+        set_leaf(0x80000026u, s, true, 0, 0, s, 0);
       }
     }
-    if (top_std) {
-        for (uint32_t i = 0; i < g_cpuid->nent; i++) {
-            if (g_cpuid->entries[i].function == 0 &&
-                g_cpuid->entries[i].eax < top_std) {
-                g_cpuid->entries[i].eax = top_std;
-                break;
-            }
-        }
-    }
-    brand_leaves();
-    if (vm->hv_vbs_active) {
-      for (uint32_t leaf = 0x40000000u; leaf <= 0x4000000Bu; leaf++) {
-        uint32_t hv[4];
-        mime_hv_cpuid_leaf(vm, leaf, hv);
-        set_leaf(leaf, 0, false, hv[0], hv[1], hv[2], hv[3]);
+  }
+
+  if (top_std) {
+    for (uint32_t i = 0; i < g_cpuid->nent; i++) {
+      if (g_cpuid->entries[i].function == 0 &&
+          g_cpuid->entries[i].eax < top_std) {
+        g_cpuid->entries[i].eax = top_std;
+        break;
       }
     }
-    return true;
+  }
+  brand_leaves();
+  if (vm->hv_vbs_active) {
+    for (uint32_t leaf = 0x40000000u; leaf <= 0x4000000Bu; leaf++) {
+      uint32_t hv[4];
+      mime_hv_cpuid_leaf(vm, leaf, hv);
+      set_leaf(leaf, 0, false, hv[0], hv[1], hv[2], hv[3]);
+    }
+  }
+  return true;
 }
 
 static bool cpuid_has(uint32_t function, int reg, int bit)
@@ -1829,7 +1855,8 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
           .cap = KVM_CAP_DISABLE_QUIRKS2,
           .args = {mask},
         };
-        ioctl(vm->vm_fd, KVM_ENABLE_CAP, &dq);
+        if (ioctl(vm->vm_fd, KVM_ENABLE_CAP, &dq) != 0)
+          mime_warn("KVM_CAP_DISABLE_QUIRKS2 failed: %s", strerror(errno));
       }
     }
 #endif
@@ -1847,6 +1874,10 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
     g_xapic = host_wants_xapic(vm->vcpu_count);
     g_mwaitx = guest_runs_mwaitx(vm);
     detect_host_vbs_policy(vm);
+    if (!umsr_ok && vm->hv_vbs_active) {
+      mime_warn("disabling Hyper-V VBS without KVM userspace MSR support");
+      vm->hv_vbs_active = false;
+    }
 #ifdef KVM_CAP_XSAVE2
     int xsz = ioctl(vm->vm_fd, KVM_CHECK_EXTENSION, KVM_CAP_XSAVE2);
     if (xsz > (int)sizeof(struct kvm_xsave))
@@ -1854,133 +1885,11 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
 #endif
     if (!load_cpuid(vm))
         return false;
-#ifdef KVM_X86_SET_MSR_FILTER
-    g_has_arch_caps = cpuid_has(7, 3, 29);
-    g_has_aperf_mperf = cpuid_has(6, 2, 0);
-    if (g_intel) {
-      uint32_t pmu_ver = 0;
-      for (uint32_t i = 0; i < g_cpuid->nent; i++) {
-        if (g_cpuid->entries[i].function == 0xAu &&
-            g_cpuid->entries[i].index == 0u) {
-          pmu_ver = g_cpuid->entries[i].eax & 0xFFu;
-          break;
-        }
-      }
-      g_hw_lbr = g_enable_pmu && (pmu_ver >= 2u || g_intel_arch_lbr);
+    if (!mime_msr_init_vm(vm, g_cpuid, phys_ram, umsr_ok, g_enable_pmu,
+                          g_intel_vmx, g_intel_waitpkg, g_intel_arch_lbr,
+                          g_host_svm_enabled, g_mwait_enabled)) {
+      mime_warn("x86 msr subsystem initialization failed");
     }
-    else {
-      g_hw_lbr = read_sysfs_flag("/sys/module/kvm_amd/parameters/lbrv");
-    }
-
-    static uint8_t msr_deny_bitmap[0x200 / 8];
-    static uint8_t msr_lbr_ctl_bitmap[4] = {0xFEu, 0xFFu, 0xC2u, 0xFFu};
-    static uint8_t msr_amd_lbr_bitmap[1] = {0x02u};
-    static uint8_t msr_lbr_pair_bitmap[12] = {
-      0x00u, 0x00u, 0x00u, 0x00u,
-      0xFFu, 0xFFu, 0xFFu, 0xFFu,
-      0x00u, 0x00u, 0x00u, 0x00u,
-    };
-    struct kvm_msr_filter msr_filter = {
-      .flags = KVM_MSR_FILTER_DEFAULT_ALLOW,
-    };
-    uint32_t nr = 0;
-    uint32_t rw = KVM_MSR_FILTER_READ | KVM_MSR_FILTER_WRITE;
-    msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-      .flags = rw, .nmsrs = 0x200, .base = 0x40000000u,
-      .bitmap = msr_deny_bitmap,
-    };
-    msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-      .flags = rw, .nmsrs = 0x10, .base = 0x4b564d00u,
-      .bitmap = msr_deny_bitmap,
-    };
-    msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-      .flags = rw, .nmsrs = 2, .base = 0x11u, .bitmap = msr_deny_bitmap,
-    };
-    if (g_has_aperf_mperf) {
-      msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-        .flags = rw, .nmsrs = 2, .base = 0xE7u, .bitmap = msr_deny_bitmap,
-      };
-    }
-    msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-      .flags = rw, .nmsrs = 1, .base = 0xFEu, .bitmap = msr_deny_bitmap,
-    };
-    if (g_has_arch_caps) {
-      msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-        .flags = rw, .nmsrs = 1, .base = 0x10Au, .bitmap = msr_deny_bitmap,
-      };
-    }
-    msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-      .flags = rw, .nmsrs = 1, .base = 0x1A0u, .bitmap = msr_deny_bitmap,
-    };
-    msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-      .flags = rw, .nmsrs = 1, .base = 0x6E0u, .bitmap = msr_deny_bitmap,
-    };
-    if (!g_intel) {
-      /* the amd registers this processor answers and kvm does not, or the other
-         way: kvm's table is not the processor's. adjacent registers share a
-         range, the handler faults the ones of the host. */
-      msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-        .flags = rw, .nmsrs = 4, .base = 0xC001001Au,
-        .bitmap = msr_deny_bitmap,
-      };
-      msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-        .flags = rw, .nmsrs = 0xAu, .base = 0xC0010114u,
-        .bitmap = msr_deny_bitmap,
-      };
-      msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-        .flags = rw, .nmsrs = 0xDu, .base = 0xC0011020u,
-        .bitmap = msr_deny_bitmap,
-      };
-    }
-    msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-      .flags = rw, .nmsrs = 0x10, .base = 0x200u, .bitmap = msr_deny_bitmap,
-    };
-    msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-      .flags = rw, .nmsrs = 1, .base = 0x2FFu, .bitmap = msr_deny_bitmap,
-    };
-
-    if (g_intel_waitpkg) {
-      msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-        .flags = rw, .nmsrs = 1, .base = 0xE1u, .bitmap = msr_deny_bitmap,
-      };
-    }
-    if (!g_hw_lbr) {
-      if (g_intel) {
-        msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-          .flags = rw, .nmsrs = 0x20, .base = 0x1C9u,
-          .bitmap = msr_lbr_ctl_bitmap,
-        };
-        msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-          .flags = rw, .nmsrs = 0x60, .base = 0x680u,
-          .bitmap = msr_lbr_pair_bitmap,
-        };
-      }
-      else {
-        msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-          .flags = rw, .nmsrs = 6, .base = 0x1D9u,
-          .bitmap = msr_amd_lbr_bitmap,
-        };
-      }
-    }
-    bool filter_lstar = false;
-#ifdef KVM_EXIT_X86_RDMSR
-    if (umsr_ok && nr < KVM_MSR_FILTER_MAX_RANGES) {
-      msr_filter.ranges[nr++] = (struct kvm_msr_filter_range){
-        .flags = rw, .nmsrs = 2, .base = 0xC0000082u,
-        .bitmap = msr_deny_bitmap,
-      };
-      filter_lstar = true;
-    }
-#else
-    (void)umsr_ok;
-#endif
-    if (ioctl(vm->vm_fd, KVM_X86_SET_MSR_FILTER, &msr_filter) != 0)
-      mime_warn("KVM_X86_SET_MSR_FILTER failed: %s", strerror(errno));
-    else if (filter_lstar)
-      vm->lstar_msr_virt = true;
-#else
-    (void)umsr_ok;
-#endif
     if (!cpuid_has(0x80000001, 3, 26)) {
         mime_error("the processor has no 1 GiB pages, which the guest's file windows need");
         return false;
@@ -2488,99 +2397,6 @@ static void set_segment(struct kvm_segment *s, uint16_t selector, uint8_t type, 
     s->db = !code;
 }
 
-static uint64_t derive_intel_misc_enable(void)
-{
-  uint32_t h0[4] = {}, h1[4] = {}, ha[4] = {};
-  host_cpuid(0, 0, h0);
-  host_cpuid(1, 0, h1);
-  if (h0[0] >= 0xA)
-    host_cpuid(0xA, 0, ha);
-  uint64_t v = 1ull;
-  if (h1[3] & (1u << 29))
-    v |= 1ull << 3;
-  if (ha[0] & 0xFFu)
-    v |= 1ull << 7;
-  if (!(h1[3] & (1u << 21)))
-    v |= (1ull << 11) | (1ull << 12);
-  if (h1[2] & (1u << 7))
-    v |= 1ull << 16;
-  if (g_mwait_enabled)
-    v |= 1ull << 18;
-  if (h1[2] & (1u << 14))
-    v |= 1ull << 23;
-  return v;
-}
-
-static uint64_t monotonic_ns(clockid_t clk)
-{
-  struct timespec ts = {};
-  if (clock_gettime(clk, &ts) != 0)
-    return 0;
-  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
-static void refresh_vcpu_aperf_ratio(MimeVcpu *vcpu, uint64_t now_mono)
-{
-  uint64_t cur = 0, base = 0;
-  char path[128];
-  snprintf(path, sizeof(path),
-           "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_cur_freq",
-           vcpu->host_cpu);
-  read_sysfs_u64(path, 10, &cur);
-  snprintf(path, sizeof(path),
-           "/sys/devices/system/cpu/cpu%u/cpufreq/base_frequency",
-           vcpu->host_cpu);
-  if (!read_sysfs_u64(path, 10, &base) || !base) {
-    snprintf(path, sizeof(path),
-             "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq",
-             vcpu->host_cpu);
-    read_sysfs_u64(path, 10, &base);
-  }
-  uint64_t now_cpu = monotonic_ns(CLOCK_THREAD_CPUTIME_ID);
-  uint64_t busy_pct = 95ull;
-  if (now_mono > vcpu->msr_aperf_last_mono_ns &&
-      now_cpu >= vcpu->msr_aperf_last_cpu_ns) {
-    uint64_t dmono = now_mono - vcpu->msr_aperf_last_mono_ns;
-    uint64_t dcpu = now_cpu - vcpu->msr_aperf_last_cpu_ns;
-    busy_pct = dcpu * 100ull / dmono;
-    if (busy_pct > 100ull)
-      busy_pct = 100ull;
-  }
-  vcpu->msr_aperf_last_mono_ns = now_mono;
-  vcpu->msr_aperf_last_cpu_ns = now_cpu;
-  vcpu->msr_aperf_freq_ns = now_mono;
-  if (cur && base) {
-    if (cur * 2ull < base)
-      cur = base / 2ull;
-    if (cur > base + base / 2ull)
-      cur = base + base / 2ull;
-    vcpu->msr_aperf_cached_num = cur;
-    vcpu->msr_aperf_cached_den = base;
-  }
-  else {
-    vcpu->msr_aperf_cached_num = 50ull + (busy_pct / 2ull);
-    vcpu->msr_aperf_cached_den = 100ull;
-  }
-}
-
-static uint64_t advance_vcpu_aperf(MimeVcpu *vcpu, uint64_t tsc)
-{
-  uint64_t now_mono = monotonic_ns(CLOCK_MONOTONIC);
-  if (!vcpu->msr_aperf_cached_den ||
-      now_mono - vcpu->msr_aperf_freq_ns >= 50000000ull)
-    refresh_vcpu_aperf_ratio(vcpu, now_mono);
-  if (tsc > vcpu->msr_mperf_last_tsc) {
-    uint64_t dtsc = tsc - vcpu->msr_mperf_last_tsc;
-    uint64_t num =
-        vcpu->msr_aperf_cached_num ? vcpu->msr_aperf_cached_num : 98ull;
-    uint64_t den =
-        vcpu->msr_aperf_cached_den ? vcpu->msr_aperf_cached_den : 100ull;
-    vcpu->msr_aperf_accum += (uint64_t)(((__uint128_t)dtsc * num) / den);
-    vcpu->msr_mperf_last_tsc = tsc;
-  }
-  return vcpu->msr_aperf_accum;
-}
-
 static bool setup_vcpu(MimeVcpu *vcpu)
 {
     MimeVm *vm = vcpu->vm;
@@ -2607,7 +2423,7 @@ static bool setup_vcpu(MimeVcpu *vcpu)
           e->ebx = vcpu->module_threads ? vcpu->module_threads : tpc;
         }
       }
-      if (g_intel && e->function == 4u) {
+      if (vendor_is_intel_like() && e->function == 4u) {
         uint32_t h4[4] = {};
         host_cpuid_pinned(vcpu->host_cpu, 4u, e->index, h4);
         if ((h4[0] & 0x1Fu) == 0u) {
@@ -2627,9 +2443,9 @@ static bool setup_vcpu(MimeVcpu *vcpu)
           e->edx = h4[3];
         }
       }
-      if (g_intel && e->function == 0x1A) {
+      if (vendor_is_intel() && e->function == 0x1Au) {
         uint32_t h1a[4] = {};
-        host_cpuid_pinned(vcpu->host_cpu, 0x1A, 0, h1a);
+        host_cpuid_pinned(vcpu->host_cpu, 0x1Au, 0, h1a);
         if (h1a[0]) {
           e->eax = h1a[0];
           e->ebx = h1a[1];
@@ -2637,14 +2453,14 @@ static bool setup_vcpu(MimeVcpu *vcpu)
           e->edx = h1a[3];
         }
       }
-      if (e->function == 0x8000001E) {
+      if (vendor_is_amd_like() && e->function == 0x8000001Eu) {
         uint32_t npp = vm->nodes_per_pkg ? vm->nodes_per_pkg - 1u : 0u;
         e->eax = vcpu->apic_id;
         e->ebx = (((tpc - 1u) & 0xFFu) << 8) | (vcpu->core_id & 0xFFu);
         e->ecx = ((npp & 0x7u) << 8) | (vcpu->node_id & 0xFFu);
         e->edx = 0;
       }
-      if (e->function == 0x80000026u) {
+      if (vendor_is_amd_like() && e->function == 0x80000026u) {
         e->edx = vcpu->apic_id;
         if (((e->ecx >> 8) & 0xFFu) == 1u) {
           e->eax = g_smt_shift;
@@ -2665,8 +2481,14 @@ static bool setup_vcpu(MimeVcpu *vcpu)
      * that runs vmcall or vmmcall and sees it return without a fault has found a hypervisor otherwise.
      */
 #ifdef KVM_CAP_ENFORCE_PV_FEATURE_CPUID
-    struct kvm_enable_cap enforce = {.cap = KVM_CAP_ENFORCE_PV_FEATURE_CPUID, .args = {1}};
-    ioctl(vcpu->fd, KVM_ENABLE_CAP, &enforce);
+    struct kvm_enable_cap enforce = {
+      .cap = KVM_CAP_ENFORCE_PV_FEATURE_CPUID,
+      .args = {1},
+    };
+    if (ioctl(vcpu->fd, KVM_ENABLE_CAP, &enforce) != 0) {
+      mime_warn("vcpu %u: KVM_CAP_ENFORCE_PV_FEATURE_CPUID failed: %s",
+                vcpu->index, strerror(errno));
+    }
 #endif
 
     struct kvm_sregs sregs;
@@ -2700,102 +2522,7 @@ static bool setup_vcpu(MimeVcpu *vcpu)
         return false;
     }
 
-    /*
-     * the guest's TSC runs with the host's, so both read the same clock: no offset at all. a value written
-     * instead lands late by the time the write took, and kvm gives a processor written after another one was
-     * made an offset of its own, so the processors of a guest read tens of microseconds apart.
-     */
-    struct kvm_msrs *msrs = calloc(1, sizeof(*msrs) +
-                                   4 * sizeof(struct kvm_msr_entry));
-    bool same_tsc = false;
-#ifdef KVM_VCPU_TSC_CTRL
-    uint64_t tsc_offset = 0;
-    struct kvm_device_attr tsc = {.group = KVM_VCPU_TSC_CTRL, .attr = KVM_VCPU_TSC_OFFSET, .addr = (uint64_t)&tsc_offset};
-    same_tsc = ioctl(vcpu->fd, KVM_SET_DEVICE_ATTR, &tsc) == 0;
-#endif
-    if (!same_tsc) {
-        msrs->entries[msrs->nmsrs].index = MSR_IA32_TSC;
-        msrs->entries[msrs->nmsrs++].data = __rdtsc();
-    }
-    if (mime_host_microcode()) {
-      msrs->entries[msrs->nmsrs].index = 0x8B;
-      msrs->entries[msrs->nmsrs++].data = mime_host_microcode();
-    }
-    msrs->entries[msrs->nmsrs].index = 0x277;
-    msrs->entries[msrs->nmsrs++].data = 0x0007010600070106ull;
-    if (msrs->nmsrs)
-      ioctl(vcpu->fd, KVM_SET_MSRS, msrs);
-    if (g_intel) {
-      msrs->nmsrs = 1;
-      msrs->entries[0].index = 0x3A;
-      msrs->entries[0].data = g_intel_vmx ? 5ull : 1ull;
-      ioctl(vcpu->fd, KVM_SET_MSRS, msrs);
-    }
-    if (vcpu->index == 0) {
-      if (g_has_arch_caps) {
-        msrs->nmsrs = 1;
-        msrs->entries[0].index = 0x10A;
-        msrs->entries[0].data = 0;
-        if (ioctl(vcpu->fd, KVM_GET_MSRS, msrs) == 1)
-          g_arch_caps = msrs->entries[0].data;
-      }
-      msrs->nmsrs = 1;
-      msrs->entries[0].index = 0xFE;
-      msrs->entries[0].data = 0;
-      if (ioctl(vcpu->fd, KVM_GET_MSRS, msrs) == 1 && msrs->entries[0].data) {
-        uint64_t cap = msrs->entries[0].data;
-        if ((cap & 0xFFu) > 8u)
-          cap = (cap & ~0xFFull) | 8ull;
-        g_mtrr_cap = cap;
-      }
-    }
-    vcpu->msr_debugctl = 0;
-    vcpu->msr_debugctl_hw_synced = false;
-    vcpu->msr_vm_cr = g_host_svm_enabled ? 0ull : 0x18ull;
-    vcpu->msr_umwait_ctl = 0;
-    vcpu->msr_mperf_delta = 0;
-    vcpu->msr_aperf_delta = 0;
-    vcpu->msr_mperf_last_tsc = __rdtsc();
-    vcpu->msr_aperf_accum = vcpu->msr_mperf_last_tsc;
-    vcpu->msr_aperf_last_mono_ns = monotonic_ns(CLOCK_MONOTONIC);
-    vcpu->msr_aperf_last_cpu_ns = monotonic_ns(CLOCK_THREAD_CPUTIME_ID);
-    vcpu->msr_aperf_cached_num = 0;
-    vcpu->msr_aperf_cached_den = 0;
-    vcpu->msr_aperf_freq_ns = 0;
-    vcpu->msr_lbr_tos = 0;
-    vcpu->msr_lbr_last_rip = 0;
-    memset(vcpu->msr_lbr_from, 0, sizeof(vcpu->msr_lbr_from));
-    memset(vcpu->msr_lbr_to, 0, sizeof(vcpu->msr_lbr_to));
-    vcpu->msr_misc_enable = 0;
-    if (g_intel) {
-      msrs->nmsrs = 1;
-      msrs->entries[0].index = 0x1A0;
-      msrs->entries[0].data = 0;
-      if (ioctl(vcpu->fd, KVM_GET_MSRS, msrs) == 1 && msrs->entries[0].data)
-        vcpu->msr_misc_enable = msrs->entries[0].data;
-      else
-        vcpu->msr_misc_enable = derive_intel_misc_enable();
-    }
-    vcpu->msr_lstar = 0;
-    vcpu->msr_cstar = 0;
-    vcpu->msr_lstar_valid = false;
-    vcpu->msr_cstar_valid = false;
-    vcpu->msr_mtrr_def_type = 0xC06ull;
-    msrs->nmsrs = 1;
-    msrs->entries[0].index = 0x2FF;
-    msrs->entries[0].data = 0;
-    if (ioctl(vcpu->fd, KVM_GET_MSRS, msrs) == 1 && msrs->entries[0].data)
-      vcpu->msr_mtrr_def_type = msrs->entries[0].data;
-    memset(vcpu->msr_mtrr_var, 0, sizeof(vcpu->msr_mtrr_var));
-    for (uint32_t m = 0; m < 16; m++) {
-      msrs->nmsrs = 1;
-      msrs->entries[0].index = 0x200u + m;
-      msrs->entries[0].data = 0;
-      if (ioctl(vcpu->fd, KVM_GET_MSRS, msrs) == 1)
-        vcpu->msr_mtrr_var[m] = msrs->entries[0].data;
-    }
-    free(msrs);
-    return true;
+    return mime_msr_init_vcpu(vcpu);
 }
 
 static void set_entry_regs(MimeVcpu *vcpu, uint64_t pc, uint64_t arg, uint64_t sp)
@@ -2808,346 +2535,6 @@ static void set_entry_regs(MimeVcpu *vcpu, uint64_t pc, uint64_t arg, uint64_t s
     regs->rflags = 0x2;
     vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
 }
-
-#ifdef KVM_EXIT_X86_RDMSR
-static void lbr_record(MimeVcpu *vcpu)
-{
-  uint64_t rip = vcpu->run->s.regs.regs.rip;
-  if (!rip)
-    return;
-  if (vcpu->msr_lbr_last_rip && vcpu->msr_lbr_last_rip != rip) {
-    uint32_t tos = (uint32_t)((vcpu->msr_lbr_tos + 1u) & 31u);
-    vcpu->msr_lbr_tos = tos;
-    vcpu->msr_lbr_from[tos] = vcpu->msr_lbr_last_rip;
-    vcpu->msr_lbr_to[tos] = rip;
-  }
-  vcpu->msr_lbr_last_rip = rip;
-}
-
-static bool vcpu_get_msr(MimeVcpu *vcpu, uint32_t index, uint64_t *out)
-{
-  _Alignas(struct kvm_msrs) uint8_t buf[sizeof(struct kvm_msrs) +
-                                       sizeof(struct kvm_msr_entry)] = {};
-  struct kvm_msrs *m = (struct kvm_msrs *)buf;
-  m->nmsrs = 1;
-  m->entries[0].index = index;
-  if (ioctl(vcpu->fd, KVM_GET_MSRS, m) != 1)
-    return false;
-  *out = m->entries[0].data;
-  return true;
-}
-
-static bool vcpu_set_msr(MimeVcpu *vcpu, uint32_t index, uint64_t val)
-{
-  _Alignas(struct kvm_msrs) uint8_t buf[sizeof(struct kvm_msrs) +
-                                       sizeof(struct kvm_msr_entry)] = {};
-  struct kvm_msrs *m = (struct kvm_msrs *)buf;
-  m->nmsrs = 1;
-  m->entries[0].index = index;
-  m->entries[0].data = val;
-  return ioctl(vcpu->fd, KVM_SET_MSRS, m) == 1;
-}
-
-static void handle_msr(MimeVcpu *vcpu, bool is_write)
-{
-  uint32_t idx = vcpu->run->msr.index;
-  uint64_t val = vcpu->run->msr.data;
-  vcpu->run->msr.error = 1;
-  if (idx == 0xC0000082u || idx == 0xC0000083u) {
-    bool is_lstar = (idx == 0xC0000082u);
-    uint64_t *cached = is_lstar ? &vcpu->msr_lstar : &vcpu->msr_cstar;
-    bool *valid = is_lstar ? &vcpu->msr_lstar_valid : &vcpu->msr_cstar_valid;
-    if (is_write) {
-      if (!exec_trap_is_canonical(val))
-        return;
-      uint64_t hw = val;
-      MimeVm *vm = vcpu->vm;
-      if (__atomic_load_n(&vm->exec_trap_active, __ATOMIC_ACQUIRE)) {
-        uint64_t trap_va =
-            is_lstar ? vm->exec_trap_lstar_va : vm->exec_trap_cstar_va;
-        uint64_t trap_target =
-            is_lstar ? vm->exec_trap_lstar_target : vm->exec_trap_cstar_target;
-        if (trap_va && trap_target && val == trap_va)
-          hw = trap_target;
-      }
-      if (!vcpu_set_msr(vcpu, idx, hw))
-        return;
-      *cached = val;
-      *valid = true;
-    }
-    else {
-      if (!*valid) {
-        uint64_t hw = 0;
-        if (!vcpu_get_msr(vcpu, idx, &hw))
-          return;
-        *cached = hw;
-        *valid = true;
-      }
-      vcpu->run->msr.data = *cached;
-    }
-    vcpu->run->msr.error = 0;
-    return;
-  }
-  if (idx >= 0x40000000u && idx <= 0x400001FFu) {
-    /* without the leaf range an msr of it faults, as it does on bare metal. */
-    if (!vcpu->vm->hv_vbs_active)
-      return;
-    if (is_write) {
-      vcpu->run->msr.error = mime_hv_msr_write(vcpu, idx, val) ? 0 : 1;
-    }
-    else {
-      uint64_t out = 0;
-      if (mime_hv_msr_read(vcpu, idx, &out)) {
-        vcpu->run->msr.data = out;
-        vcpu->run->msr.error = 0;
-      }
-    }
-    return;
-  }
-  switch (idx) {
-  case 0x1D9:
-    if (g_hw_lbr)
-      return;
-    if (is_write) {
-      uint64_t allowed = 0x3ull;
-      if (g_intel && cpuid_has(7, 2, 24))
-        allowed |= 0x4ull;
-      if (val & ~allowed)
-        return;
-      uint64_t hw = val & ~1ull;
-      if (!vcpu_set_msr(vcpu, 0x1D9u, hw))
-        return;
-      uint64_t rb = 0;
-      vcpu->msr_debugctl_hw_synced =
-          hw != 0 && vcpu_get_msr(vcpu, 0x1D9u, &rb) && (rb & ~1ull) == hw;
-      uint64_t prev = vcpu->msr_debugctl;
-      if ((prev & 1ull) && !(val & 1ull))
-        lbr_record(vcpu);
-      vcpu->msr_debugctl = val;
-      if ((val & 1ull) && !(prev & 1ull))
-        vcpu->msr_lbr_last_rip = vcpu->run->s.regs.regs.rip;
-      else if (!(val & 1ull))
-        vcpu->msr_lbr_last_rip = 0;
-    }
-    else {
-      if (vcpu->msr_debugctl_hw_synced) {
-        uint64_t hw = 0;
-        if (vcpu_get_msr(vcpu, 0x1D9u, &hw)) {
-          vcpu->msr_debugctl = (vcpu->msr_debugctl & 1ull) | (hw & ~1ull);
-          if ((hw & ~1ull) == 0)
-            vcpu->msr_debugctl_hw_synced = false;
-        }
-      }
-      vcpu->run->msr.data = vcpu->msr_debugctl;
-    }
-    vcpu->run->msr.error = 0;
-    return;
-  case 0xE1:
-    if (!g_intel_waitpkg)
-      return;
-    if (is_write) {
-      if (val & 0x2ull)
-        return;
-      vcpu->msr_umwait_ctl = val & 0xFFFFFFFFull;
-    }
-    else {
-      vcpu->run->msr.data = vcpu->msr_umwait_ctl;
-    }
-    vcpu->run->msr.error = 0;
-    return;
-  case 0xE7:
-  case 0xE8: {
-    if (!g_has_aperf_mperf)
-      return;
-    uint64_t tsc = __rdtsc();
-    uint64_t raw = idx == 0xE7 ? tsc : advance_vcpu_aperf(vcpu, tsc);
-    uint64_t *delta =
-        idx == 0xE7 ? &vcpu->msr_mperf_delta : &vcpu->msr_aperf_delta;
-    if (is_write)
-      *delta = val - raw;
-    else
-      vcpu->run->msr.data = raw + *delta;
-    vcpu->run->msr.error = 0;
-    return;
-  }
-  case 0x10A:
-    if (!g_has_arch_caps || is_write)
-      return;
-    vcpu->run->msr.data = g_arch_caps;
-    vcpu->run->msr.error = 0;
-    return;
-  case 0x1A0:
-    if (!g_intel)
-      return;
-    if (is_write)
-      vcpu->msr_misc_enable = val;
-    else
-      vcpu->run->msr.data = vcpu->msr_misc_enable;
-    vcpu->run->msr.error = 0;
-    return;
-  case 0xFE:
-    if (!is_write) {
-      vcpu->run->msr.data = g_mtrr_cap;
-      vcpu->run->msr.error = 0;
-    }
-    return;
-  case 0x2FF:
-    if (is_write)
-      vcpu->msr_mtrr_def_type = val & 0xCFFull;
-    else
-      vcpu->run->msr.data = vcpu->msr_mtrr_def_type;
-    vcpu->run->msr.error = 0;
-    return;
-  /*
-   * the amd registers of the ranges kvm is made to fault. the host has some of
-   * them and not others; a value answered where the host faults is a tell, and
-   * so is a fault where it answers. 0x116 and 0x118..0x11a, 0x11b..0x11d are
-   * not on this family and fall through to the fault.
-   */
-  case 0xC001001A:
-  case 0xC001001D:
-  case 0xC0010115:
-  case 0xC0011020 ... 0xC001102C:
-    if (g_intel || idx == 0xC001001B || idx == 0xC001001C)
-      return;
-    if (idx == 0xC001001A) {
-      if (!is_write)
-        vcpu->run->msr.data = 0x80000000ull;
-    }
-    else if (idx == 0xC001001D) {
-      if (!is_write)
-        vcpu->run->msr.data = 0x480000000ull;
-    }
-    else if (idx == 0xC0010115) {
-      if (!is_write)
-        vcpu->run->msr.data = 0;
-    }
-    else if (idx == 0xC0011020) {
-      if (!is_write)
-        vcpu->run->msr.data = 0x0004480000000000ull;
-    }
-    else if (idx == 0xC0011028) {
-      if (!is_write)
-        vcpu->run->msr.data = 0x00000200248020c0ull;
-    }
-    else if (idx == 0xC001102B) {
-      if (!is_write)
-        vcpu->run->msr.data = 0x000000002000cc15ull;
-    }
-    else if (!is_write) {
-      vcpu->run->msr.data = 0;
-    }
-    vcpu->run->msr.error = 0;
-    return;
-  case 0xC0010114:
-    if (g_intel)
-      return;
-    if (is_write) {
-      if ((vcpu->msr_vm_cr & 0x8ull) || (val & ~0x1Full))
-        return;
-      vcpu->msr_vm_cr = val & 0x1Full;
-    }
-    else {
-      vcpu->run->msr.data = vcpu->msr_vm_cr;
-    }
-    vcpu->run->msr.error = 0;
-    return;
-  case 0xC0010117:
-    /* the hsave area of svm, which kvm no longer keeps once the msr is filtered. */
-    if (g_intel)
-      return;
-    if (is_write)
-      vcpu->msr_hsave_pa = val;
-    else
-      vcpu->run->msr.data = vcpu->msr_hsave_pa;
-    vcpu->run->msr.error = 0;
-    return;
-  case 0xC0010116:
-  case 0xC0010118:
-  case 0xC0010119:
-  case 0xC001011A:
-  case 0xC001011B:
-  case 0xC001011C:
-  case 0xC001011D:
-    if (g_intel)
-      return;
-    return;
-  case 0x1C9:
-    if (!g_intel)
-      return;
-    if (is_write) {
-      vcpu->msr_lbr_tos = val & 31ull;
-    }
-    else {
-      if (vcpu->msr_debugctl & 1ull)
-        lbr_record(vcpu);
-      vcpu->run->msr.data = vcpu->msr_lbr_tos & 31ull;
-    }
-    vcpu->run->msr.error = 0;
-    return;
-  case 0x1DB:
-  case 0x1DC: {
-    if (is_write && !g_intel)
-      return;
-    if ((vcpu->msr_debugctl & 1ull) && !is_write)
-      lbr_record(vcpu);
-    uint32_t tos = (uint32_t)(vcpu->msr_lbr_tos & 31u);
-    if (is_write) {
-      if (idx == 0x1DB)
-        vcpu->msr_lbr_from[tos] = val;
-      else
-        vcpu->msr_lbr_to[tos] = val;
-    }
-    else {
-      vcpu->run->msr.data =
-          idx == 0x1DB ? vcpu->msr_lbr_from[tos] : vcpu->msr_lbr_to[tos];
-    }
-    vcpu->run->msr.error = 0;
-    return;
-  }
-  case 0x1DD:
-  case 0x1DE:
-    if (is_write)
-      return;
-    {
-      uint32_t tos = (uint32_t)(vcpu->msr_lbr_tos & 31u);
-      vcpu->run->msr.data =
-          idx == 0x1DD ? vcpu->msr_lbr_from[tos] : vcpu->msr_lbr_to[tos];
-    }
-    vcpu->run->msr.error = 0;
-    return;
-  default:
-    if (idx >= 0x200u && idx < 0x200u + (uint32_t)(g_mtrr_cap & 0xFFu) * 2u) {
-      uint32_t k = idx - 0x200u;
-      if (is_write)
-        vcpu->msr_mtrr_var[k] = val;
-      else
-        vcpu->run->msr.data = vcpu->msr_mtrr_var[k];
-      vcpu->run->msr.error = 0;
-      return;
-    }
-    if (g_intel && ((idx >= 0x680 && idx <= 0x69F) ||
-                    (idx >= 0x6C0 && idx <= 0x6DF))) {
-      bool is_from = idx <= 0x69F;
-      uint32_t slot = is_from ? idx - 0x680u : idx - 0x6C0u;
-      if (is_write) {
-        if (is_from)
-          vcpu->msr_lbr_from[slot] = val;
-        else
-          vcpu->msr_lbr_to[slot] = val;
-      }
-      else {
-        if (vcpu->msr_debugctl & 1ull)
-          lbr_record(vcpu);
-        vcpu->run->msr.data =
-            is_from ? vcpu->msr_lbr_from[slot] : vcpu->msr_lbr_to[slot];
-      }
-      vcpu->run->msr.error = 0;
-    }
-    return;
-  }
-}
-#endif
 
 static void handle_hv_io(MimeVcpu *vcpu)
 {
@@ -4384,11 +3771,11 @@ static void *vcpu_main(void *arg)
             break;
 #ifdef KVM_EXIT_X86_RDMSR
         case KVM_EXIT_X86_RDMSR:
-            handle_msr(vcpu, false);
-            break;
+          mime_msr_handle(vcpu, false);
+          break;
         case KVM_EXIT_X86_WRMSR:
-            handle_msr(vcpu, true);
-            break;
+          mime_msr_handle(vcpu, true);
+          break;
 #endif
         case KVM_EXIT_TRIPLE_FAULT:
         case KVM_EXIT_SHUTDOWN: {
