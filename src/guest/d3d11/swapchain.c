@@ -71,6 +71,7 @@ struct D3dSwapChain {
     HANDLE surface_handle;
     CRITICAL_SECTION frame_lock;
     D3dResource *front;
+    BOOL front_valid;
     UINT64 frame_serial;
     DXGI_MATRIX_3X2_F matrix;
     struct {
@@ -82,8 +83,9 @@ struct D3dSwapChain {
         UINT id;
         UINT64 blank;
     } shown[SHOWN_FRAMES];
-    UINT64 last_blank;
-    UINT last_interval;
+  UINT shown_index;
+  UINT64 last_blank;
+  UINT last_interval;
     UINT present_duration;
 };
 
@@ -103,8 +105,12 @@ static void destroy_swapchain(D3dSwapChain *sc)
         return;
     D3dContextFlush(sc->device->immediate);
     vk->vkDeviceWaitIdle(vk->device);
-    for (UINT i = 0; i < sc->image_count; i++)
+    for (UINT i = 0; i < sc->image_count; i++) {
+      if (sc->present[i]) {
         vk->vkDestroySemaphore(vk->device, sc->present[i], nullptr);
+        sc->present[i] = VK_NULL_HANDLE;
+      }
+    }
     vk->vkDestroySwapchainKHR(vk->device, sc->swapchain, nullptr);
     sc->swapchain = VK_NULL_HANDLE;
     sc->image_count = 0;
@@ -269,10 +275,14 @@ static VkResult create_swapchain(D3dSwapChain *sc, VkPresentModeKHR mode)
     sc->mode = mode;
     UINT images = MAX_IMAGES;
     vk->vkGetSwapchainImagesKHR(vk->device, swapchain, &images, sc->images);
+    if (images > MAX_IMAGES)
+      images = MAX_IMAGES;
     sc->image_count = images;
     VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    for (UINT i = 0; i < images; i++)
-        vk->vkCreateSemaphore(vk->device, &sem, nullptr, &sc->present[i]);
+    for (UINT i = 0; i < images; i++) {
+      sc->present[i] = VK_NULL_HANDLE;
+      vk->vkCreateSemaphore(vk->device, &sem, nullptr, &sc->present[i]);
+    }
     if (sc->has_metadata)
         send_metadata(sc);
     return VK_SUCCESS;
@@ -388,6 +398,8 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
             if (FAILED(D3dCreateTexture(device, D3D11_RESOURCE_DIMENSION_TEXTURE2D, &desc, nullptr, &sc->resolved)))
                 return E_OUTOFMEMORY;
         }
+        D3dContextSyncTransfer(c, cmd, nullptr, sc->resolved, ~0u,
+                               VK_PIPELINE_STAGE_2_RESOLVE_BIT);
         VkImageResolve resolve = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                   {0, 0, 0}, {sc->back->tex.width, sc->back->tex.height, 1}};
         vk->vkCmdResolveImage(cmd, source, VK_IMAGE_LAYOUT_GENERAL, sc->resolved->tex.image, VK_IMAGE_LAYOUT_GENERAL,
@@ -412,6 +424,11 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
         vk->vkCmdBlitImage(cmd, source, VK_IMAGE_LAYOUT_GENERAL, sc->images[index],
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     }
+    D3dContextMarkTransfer(c, sc->back, nullptr, ~0u,
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
+    if (sc->back->tex.samples > 1)
+      D3dContextMarkTransfer(c, sc->resolved, nullptr, ~0u,
+                             VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
@@ -424,15 +441,19 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
     VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     wait.semaphore = sc->acquire[slot];
     wait.stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    VkSemaphore present_sem =
+      index < sc->image_count ? sc->present[index] : VK_NULL_HANDLE;
     VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    signal.semaphore = sc->present[index];
+    signal.semaphore = present_sem;
     signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    UINT64 serial = D3dContextSubmit(c, &wait, &signal);
+    UINT64 serial = D3dContextSubmit(c, &wait, present_sem ? &signal : nullptr);
     sc->acquire_serial[slot] = serial;
 
     VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    info.waitSemaphoreCount = 1;
-    info.pWaitSemaphores = &sc->present[index];
+    if (present_sem) {
+      info.waitSemaphoreCount = 1;
+      info.pWaitSemaphores = &present_sem;
+    }
     info.swapchainCount = 1;
     info.pSwapchains = &sc->swapchain;
     info.pImageIndices = &index;
@@ -464,8 +485,13 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
     sc->last_blank = blank;
     sc->last_interval = interval;
     latency = D3D_MAX(1, D3D_MIN(latency, 15));
-    if (sc->present_count > latency)
-        D3dWaitSerial(device, sc->frame_serials[(sc->present_count - latency - 1) % 16]);
+    if (sc->present_count > latency) {
+      UINT64 wait_serial =
+        sc->frame_serials[(sc->present_count - latency - 1) % 16];
+      LeaveCriticalSection(&c->lock);
+      D3dWaitSerial(device, wait_serial);
+      EnterCriticalSection(&c->lock);
+    }
     if (sc->latency)
         ReleaseSemaphore(sc->latency, 1, nullptr);
     return device->removed != S_OK ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
@@ -516,117 +542,216 @@ static HRESULT create_front(D3dSwapChain *sc)
     EnterCriticalSection(&sc->frame_lock);
     D3dResource *old = sc->front;
     sc->front = front;
+    sc->front_valid = FALSE;
     LeaveCriticalSection(&sc->frame_lock);
     if (old)
         D3dResourceRelease(old);
     return S_OK;
 }
 
-/* the blank for the next present: once the previous frame had its intervals, and never before the coming blank. */
-static UINT64 schedule(D3dSwapChain *sc, const MIME_VBLANK *vblank, UINT interval, UINT64 now)
+static void copy_dirty_rects(D3dContext *c, D3dResource *dst, D3dResource *src,
+                             const DXGI_PRESENT_PARAMETERS *params)
 {
-    UINT64 slot = MimeVblankIndex(vblank, now) + 1;
-    if (sc->present_count) {
-        UINT64 held = sc->last_blank + D3D_MAX(sc->last_interval, 1);
-        if (held > slot)
-            slot = held;
+  if (!params || !params->DirtyRectsCount || params->DirtyRectsCount > 32 ||
+      params->pScrollRect || params->pScrollOffset ||
+      ((src->tex.fmt->flags | dst->tex.fmt->flags) & D3D_FORMAT_PLANAR) ||
+      FAILED(D3dTextureRealize(dst)) || FAILED(D3dTextureRealize(src)) ||
+      !dst->tex.image || !src->tex.image) {
+    D3dCtxCopyResource(c, dst->iface, src->iface);
+    return;
+  }
+
+  UINT64 total = (UINT64)dst->tex.width * (UINT64)dst->tex.height;
+  UINT64 dirty = 0;
+  VkImageCopy copies[32];
+  VkImageAspectFlags aspect = src->tex.aspect & dst->tex.aspect;
+  if (!aspect)
+    aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+  for (UINT i = 0; i < params->DirtyRectsCount; i++) {
+    RECT r = params->pDirtyRects[i];
+    if (r.left < 0 || r.top < 0 || (UINT)r.right > dst->tex.width ||
+        (UINT)r.bottom > dst->tex.height) {
+      D3dCtxCopyResource(c, dst->iface, src->iface);
+      return;
     }
-    return slot;
+    UINT w = (UINT)(r.right - r.left);
+    UINT h = (UINT)(r.bottom - r.top);
+    dirty += (UINT64)w * (UINT64)h;
+    if (dirty * 4 >= total * 3) {
+      D3dCtxCopyResource(c, dst->iface, src->iface);
+      return;
+    }
+    copies[i] = (VkImageCopy){
+      {aspect, 0, 0, 1}, {r.left, r.top, 0},
+      {aspect, 0, 0, 1}, {r.left, r.top, 0},
+      {w, h, 1}
+    };
+  }
+
+  VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
+  if (!cmd)
+    return;
+  D3dContextSyncTransfer(c, cmd, src, dst, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
+  c->child.device->vk.vkCmdCopyImage(
+    cmd, src->tex.image, VK_IMAGE_LAYOUT_GENERAL, dst->tex.image,
+    VK_IMAGE_LAYOUT_GENERAL, params->DirtyRectsCount, copies
+  );
+  D3dContextMarkTransfer(c, src, dst, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
+  D3dContextUse(c, src);
+  D3dContextUse(c, dst);
 }
 
-/* publishes the back buffer as the frame, paced to the display. */
-static HRESULT present_composition(D3dSwapChain *sc, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS *params)
+static HRESULT wait_for_frame(D3dSwapChain *sc, const MIME_VBLANK *clock,
+                              UINT flags)
 {
-    D3dDevice *device = sc->device;
-    D3dContext *c = device->immediate;
-    const UINT known = DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_SEQUENCE | DXGI_PRESENT_RESTART |
-                       DXGI_PRESENT_DO_NOT_WAIT | 0x10 | 0x20 | 0x40 | 0x100 | DXGI_PRESENT_ALLOW_TEARING;
-    if (interval > 4 || (flags & ~known))
-        return DXGI_ERROR_INVALID_CALL;
-    if ((flags & DXGI_PRESENT_TEST) && flags != DXGI_PRESENT_TEST)
-        return DXGI_ERROR_INVALID_CALL;
-    if ((flags & DXGI_PRESENT_ALLOW_TEARING) && (interval || !(sc->desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)))
-        return DXGI_ERROR_INVALID_CALL;
-    if (device->removed != S_OK)
+  D3dDevice *device = sc->device;
+  D3dContext *c = device->immediate;
+  BOOL waitable = sc->desc.Flags &
+                  DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+  UINT latency = waitable ? sc->max_latency : device->max_frame_latency;
+  latency = D3D_MAX(1, D3D_MIN(latency, ARRAYSIZE(sc->frame_serials)));
+
+  /* Replacing a pending frame still consumes GPU time. */
+  if (sc->present_count >= latency) {
+    UINT slot = (sc->present_count - latency) % ARRAYSIZE(sc->frame_serials);
+    UINT64 serial = sc->frame_serials[slot];
+    UINT64 done = __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
+    if (serial > done && serial > D3dCompleted(device)) {
+      if (flags & DXGI_PRESENT_DO_NOT_WAIT)
+        return DXGI_ERROR_WAS_STILL_DRAWING;
+      LeaveCriticalSection(&c->lock);
+      D3dWaitSerial(device, serial);
+      EnterCriticalSection(&c->lock);
+      if (device->removed != S_OK)
         return DXGI_ERROR_DEVICE_REMOVED;
-    if (params) {
-        /* dirty rects must be non-empty and inside the buffer. a scroll needs dirty rects and a scroll rect. */
-        RECT buffer = {0, 0, (LONG)sc->desc.Width, (LONG)sc->desc.Height};
-        if (params->DirtyRectsCount && !params->pDirtyRects)
-            return DXGI_ERROR_INVALID_CALL;
-        for (UINT i = 0; i < params->DirtyRectsCount; i++) {
-            RECT r = params->pDirtyRects[i], clipped;
-            if (r.left >= r.right || r.top >= r.bottom || !IntersectRect(&clipped, &r, &buffer) ||
-                !EqualRect(&clipped, &r))
-                return DXGI_ERROR_INVALID_CALL;
-        }
-        if (params->pScrollRect || params->pScrollOffset) {
-            if (!params->DirtyRectsCount || !params->pScrollRect)
-                return DXGI_ERROR_INVALID_CALL;
-            RECT r = *params->pScrollRect, clipped, moved = r;
-            if (r.left >= r.right || r.top >= r.bottom || !IntersectRect(&clipped, &r, &buffer) ||
-                !EqualRect(&clipped, &r))
-                return DXGI_ERROR_INVALID_CALL;
-            if (params->pScrollOffset) {
-                OffsetRect(&moved, params->pScrollOffset->x, params->pScrollOffset->y);
-                if (!IntersectRect(&clipped, &moved, &buffer) || !EqualRect(&clipped, &moved))
-                    return DXGI_ERROR_INVALID_CALL;
-            }
-        }
     }
-    if (flags & DXGI_PRESENT_TEST)
-        return S_OK;
+  }
 
-    /* keep the display at most the latency's worth of frames behind. */
-    MIME_VBLANK vblank;
-    MimeVblankInfo(&vblank);
-    LARGE_INTEGER counter;
-    QueryPerformanceCounter(&counter);
-    UINT64 now = (UINT64)counter.QuadPart;
-    UINT latency = sc->desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT ? sc->max_latency
-                                                                                        : device->max_frame_latency;
-    latency = D3D_MAX(1, D3D_MIN(latency, 15));
-    for (;;) {
-        UINT64 current = MimeVblankIndex(&vblank, now), oldest = 0;
-        UINT ahead = 0;
-        for (UINT i = 0; i < SHOWN_FRAMES; i++)
-            if (sc->shown[i].id && sc->shown[i].blank > current) {
-                if (!ahead++ || sc->shown[i].blank < oldest)
-                    oldest = sc->shown[i].blank;
-            }
-        if (ahead < latency)
-            break;
-        if (flags & DXGI_PRESENT_DO_NOT_WAIT)
-            return DXGI_ERROR_WAS_STILL_DRAWING;
-        /* wait for the oldest pending frame to show to make room. */
-        UINT64 until = MimeVblankTime(&vblank, oldest);
-        MimeSleepUntil(until);
-        QueryPerformanceCounter(&counter);
-        now = (UINT64)counter.QuadPart;
-    }
+  /* An unsynchronized frame can be replaced until its blank arrives. */
+  if (!sc->last_interval)
+    return S_OK;
 
-    if (!sc->front || sc->front->tex.width != sc->back->tex.width || sc->front->tex.height != sc->back->tex.height) {
-        HRESULT hr = create_front(sc);
-        if (FAILED(hr))
-            return hr;
+  for (;;) {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    UINT64 current = MimeVblankIndex(clock, (UINT64)now.QuadPart);
+    UINT64 oldest = UINT64_MAX;
+    UINT ahead = 0;
+    for (UINT i = 0; i < SHOWN_FRAMES; i++) {
+      if (sc->shown[i].blank > current) {
+        oldest = D3D_MIN(oldest, sc->shown[i].blank);
+        ahead++;
+      }
     }
+    if (ahead < latency)
+      return S_OK;
+    if (flags & DXGI_PRESENT_DO_NOT_WAIT)
+      return DXGI_ERROR_WAS_STILL_DRAWING;
+    UINT64 wake = MimeVblankTime(clock, oldest);
+    LeaveCriticalSection(&c->lock);
+    MimeSleepUntil(wake);
+    EnterCriticalSection(&c->lock);
+    if (device->removed != S_OK)
+      return DXGI_ERROR_DEVICE_REMOVED;
+  }
+}
+
+static void queue_frame(D3dSwapChain *sc, const MIME_VBLANK *clock,
+                        UINT interval, UINT64 serial)
+{
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  UINT64 slot = MimeVblankIndex(clock, (UINT64)now.QuadPart) + 1;
+
+  /* A zero interval ends the prior frame after its first blank. */
+  UINT hold = interval ? sc->last_interval : D3D_MIN(sc->last_interval, 1u);
+  slot = D3D_MAX(slot, sc->last_blank + hold);
+  if (slot != sc->last_blank)
+    sc->shown_index = (sc->shown_index + 1) % SHOWN_FRAMES;
+
+  sc->frame_serials[sc->present_count % ARRAYSIZE(sc->frame_serials)] = serial;
+  sc->present_count++;
+  sc->last_blank = slot;
+  sc->last_interval = interval;
+
+  EnterCriticalSection(&sc->frame_lock);
+  sc->shown[sc->shown_index].blank = slot;
+  sc->shown[sc->shown_index].id = sc->present_count;
+  sc->frame_serial++;
+  LeaveCriticalSection(&sc->frame_lock);
+}
+
+static HRESULT present_composition(D3dSwapChain *sc, UINT interval, UINT flags,
+                                   const DXGI_PRESENT_PARAMETERS *params)
+{
+  D3dDevice *device = sc->device;
+  D3dContext *c = device->immediate;
+  const UINT known = DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_SEQUENCE |
+                     DXGI_PRESENT_RESTART | DXGI_PRESENT_DO_NOT_WAIT | 0x10 |
+                     0x20 | 0x40 | 0x100 | DXGI_PRESENT_ALLOW_TEARING;
+  if (interval > 4 || (flags & ~known))
+    return DXGI_ERROR_INVALID_CALL;
+  if ((flags & DXGI_PRESENT_TEST) && flags != DXGI_PRESENT_TEST)
+    return DXGI_ERROR_INVALID_CALL;
+  if ((flags & DXGI_PRESENT_ALLOW_TEARING) &&
+      (interval || !(sc->desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)))
+    return DXGI_ERROR_INVALID_CALL;
+  if (device->removed != S_OK)
+    return DXGI_ERROR_DEVICE_REMOVED;
+  if (params) {
+    RECT buffer = {0, 0, (LONG)sc->desc.Width, (LONG)sc->desc.Height};
+    if (params->DirtyRectsCount && !params->pDirtyRects)
+      return DXGI_ERROR_INVALID_CALL;
+    for (UINT i = 0; i < params->DirtyRectsCount; i++) {
+      RECT r = params->pDirtyRects[i], clipped;
+      if (r.left >= r.right || r.top >= r.bottom ||
+          !IntersectRect(&clipped, &r, &buffer) || !EqualRect(&clipped, &r))
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    if (params->pScrollRect || params->pScrollOffset) {
+      if (!params->DirtyRectsCount || !params->pScrollRect)
+        return DXGI_ERROR_INVALID_CALL;
+      RECT r = *params->pScrollRect, clipped, moved = r;
+      if (r.left >= r.right || r.top >= r.bottom ||
+          !IntersectRect(&clipped, &r, &buffer) || !EqualRect(&clipped, &r))
+        return DXGI_ERROR_INVALID_CALL;
+      if (params->pScrollOffset) {
+        OffsetRect(&moved, params->pScrollOffset->x, params->pScrollOffset->y);
+        if (!IntersectRect(&clipped, &moved, &buffer) ||
+            !EqualRect(&clipped, &moved))
+          return DXGI_ERROR_INVALID_CALL;
+      }
+    }
+  }
+  if (flags & DXGI_PRESENT_TEST)
+    return S_OK;
+
+  MIME_VBLANK vblank;
+  MimeVblankInfo(&vblank);
+  HRESULT ready = wait_for_frame(sc, &vblank, flags);
+  if (FAILED(ready))
+    return ready;
+
+  if (!sc->back)
+    return DXGI_ERROR_INVALID_CALL;
+  if (!sc->front || sc->front->tex.width != sc->back->tex.width ||
+      sc->front->tex.height != sc->back->tex.height) {
+    HRESULT hr = create_front(sc);
+    if (FAILED(hr))
+      return hr;
+  }
+  if (sc->front_valid &&
+      sc->desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL &&
+      params && params->DirtyRectsCount)
+    copy_dirty_rects(c, sc->front, sc->back, params);
+  else
     D3dCtxCopyResource(c, sc->front->iface, sc->back->iface);
-    D3dContextSubmit(c, nullptr, nullptr);
-
-    UINT64 slot = schedule(sc, &vblank, interval, now);
-    sc->present_count++;
-    UINT shown_idx = sc->present_count % SHOWN_FRAMES;
-    sc->shown[shown_idx].blank = slot;
-    __atomic_store_n(&sc->shown[shown_idx].id, sc->present_count,
-                     __ATOMIC_RELEASE);
-    sc->last_blank = slot;
-    sc->last_interval = interval;
-    EnterCriticalSection(&sc->frame_lock);
-    sc->frame_serial++;
-    LeaveCriticalSection(&sc->frame_lock);
-    if (sc->latency)
-        ReleaseSemaphore(sc->latency, 1, nullptr);
-    return device->removed != S_OK ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
+  sc->front_valid = TRUE;
+  UINT64 serial = D3dContextSubmit(c, nullptr, nullptr);
+  queue_frame(sc, &vblank, interval, serial);
+  if (sc->latency)
+    ReleaseSemaphore(sc->latency, 1, nullptr);
+  return device->removed != S_OK ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
 }
 
 /* called after the device lock is released, so listeners may draw with the device. */
@@ -961,6 +1086,7 @@ static HRESULT STDMETHODCALLTYPE sc_resize_buffers(IDXGISwapChain4 *iface, UINT 
         return hr;
     }
     attach_back_buffer(sc);
+    sc->front_valid = FALSE;
     if (old)
         D3dResourceRelease(old);
     if (sc->resolved) {
@@ -997,33 +1123,38 @@ static HRESULT STDMETHODCALLTYPE sc_resize_target(IDXGISwapChain4 *iface, const 
  * the last present that reached the display, the blank it showed at and the latest blank. until a frame has shown
  * the statistics are disjoint, like dxgi's.
  */
-static HRESULT frame_statistics(D3dSwapChain *sc, UINT *present_count, UINT *present_refresh, UINT *sync_refresh,
+static HRESULT frame_statistics(D3dSwapChain *sc, UINT *present_count,
+                                UINT *present_refresh, UINT *sync_refresh,
                                 LARGE_INTEGER *sync_time)
 {
-    MIME_VBLANK vblank;
-    MimeVblankInfo(&vblank);
-    LARGE_INTEGER counter;
-    QueryPerformanceCounter(&counter);
-    UINT64 current = MimeVblankIndex(&vblank, (UINT64)counter.QuadPart);
-    UINT found = 0;
-    UINT64 blank = 0;
-    for (UINT i = 0; i < SHOWN_FRAMES; i++) {
-      UINT id = __atomic_load_n(&sc->shown[i].id, __ATOMIC_ACQUIRE);
-      UINT64 b = sc->shown[i].blank;
-      if (id && b <= current && id > found) {
-        found = id;
-        blank = b;
-      }
+  MIME_VBLANK vblank;
+  MimeVblankInfo(&vblank);
+  LARGE_INTEGER counter;
+  QueryPerformanceCounter(&counter);
+  UINT64 current = MimeVblankIndex(&vblank, (UINT64)counter.QuadPart);
+  UINT found = 0;
+  UINT64 blank = 0;
+  if (sc->composition)
+    EnterCriticalSection(&sc->frame_lock);
+  for (UINT i = 0; i < SHOWN_FRAMES; i++) {
+    UINT id = __atomic_load_n(&sc->shown[i].id, __ATOMIC_ACQUIRE);
+    UINT64 b = sc->shown[i].blank;
+    if (id && b <= current && id > found) {
+      found = id;
+      blank = b;
     }
-    *present_count = *present_refresh = *sync_refresh = 0;
-    sync_time->QuadPart = 0;
-    if (!found)
-      return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
-    *present_count = found;
-    *present_refresh = (UINT)blank;
-    *sync_refresh = (UINT)current;
-    sync_time->QuadPart = (LONGLONG)MimeVblankTime(&vblank, current);
-    return S_OK;
+  }
+  if (sc->composition)
+    LeaveCriticalSection(&sc->frame_lock);
+  *present_count = *present_refresh = *sync_refresh = 0;
+  sync_time->QuadPart = 0;
+  if (!found)
+    return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
+  *present_count = found;
+  *present_refresh = (UINT)blank;
+  *sync_refresh = (UINT)current;
+  sync_time->QuadPart = (LONGLONG)MimeVblankTime(&vblank, current);
+  return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE sc_get_frame_statistics(IDXGISwapChain4 *iface, DXGI_FRAME_STATISTICS *stats)
