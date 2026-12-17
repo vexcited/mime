@@ -80,6 +80,8 @@ static uint32_t g_threads_per_core = 1;
 static uint32_t g_smt_shift;
 static uint32_t g_pkg_shift;
 static volatile bool g_dump_requested;
+static int g_prefault_fd = -1;
+static pthread_mutex_t g_prefault_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static bool vendor_is_intel(void)
 {
@@ -2281,6 +2283,12 @@ void mime_vm_destroy(MimeVm *vm)
         if (vm->vcpus[i].fd > 0)
             close(vm->vcpus[i].fd);
     }
+    pthread_mutex_lock(&g_prefault_lock);
+    if (g_prefault_fd >= 0) {
+      close(g_prefault_fd);
+      g_prefault_fd = -1;
+    }
+    pthread_mutex_unlock(&g_prefault_lock);
     if (vm->irq_fd >= 0)
         close(vm->irq_fd);
     if (vm->vm_fd >= 0)
@@ -3831,14 +3839,6 @@ bool mime_vcpu_start(MimeVcpu *vcpu)
     return r == 0;
 }
 
-/*
- * uses a vCPU that never runs for KVM prefault ioctls because running CPUs hold their ioctl context. prefaulting
- * avoids first-read exits and page-cache lookups, 3 to 4 microseconds per page; Helium startup reads 30 thousand
- * such pages.
- */
-static int g_prefault_fd = -1;
-static pthread_mutex_t g_prefault_lock = PTHREAD_MUTEX_INITIALIZER;
-
 void mime_kvm_prefault_open(MimeVm *vm)
 {
   if (ioctl(vm->vm_fd, KVM_CHECK_EXTENSION, KVM_CAP_PRE_FAULT_MEMORY) <= 0)
@@ -3846,7 +3846,9 @@ void mime_kvm_prefault_open(MimeVm *vm)
   uint32_t id = vm->max_apic_id + 1u;
   if (id < vm->vcpu_count)
     id = vm->vcpu_count;
+  pthread_mutex_lock(&g_prefault_lock);
   g_prefault_fd = ioctl(vm->vm_fd, KVM_CREATE_VCPU, (unsigned long)id);
+  pthread_mutex_unlock(&g_prefault_lock);
 }
 
 /* maps [gpa, gpa + size) into the tables of the guest. false when KVM cannot. */
