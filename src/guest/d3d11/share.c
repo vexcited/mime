@@ -468,60 +468,67 @@ static UINT64 fence_value(D3dFence *f)
 
 static UINT64 STDMETHODCALLTYPE fence_get_completed_value(ID3D11Fence *iface) { return fence_value(fence_impl(iface)); }
 
-/* event waits run on a thread pool thread that sets the event. */
+WINBASEAPI BOOL WINAPI TrySubmitThreadpoolCallback(
+  void (WINAPI *callback)(void *, void *), void *context, void *environment
+);
+WINBASEAPI BOOL WINAPI CallbackMayRunLong(void *instance);
+
 typedef struct FenceWait {
-    D3dFence *fence;
-    UINT64 value;
-    HANDLE event;
+  D3dFence *fence;
+  UINT64 value;
+  HANDLE event;
 } FenceWait;
 
-static DWORD WINAPI fence_waiter(void *context)
+static void wait_for_fence(D3dFence *fence, UINT64 value)
 {
-    FenceWait *w = context;
-    D3dDevice *device = w->fence->child.device;
-    VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-    wait.semaphoreCount = 1;
-    wait.pSemaphores = &w->fence->semaphore;
-    wait.pValues = &w->value;
-    if (device->vk.vkWaitSemaphores(device->vk.device, &wait, UINT64_MAX) == VK_SUCCESS)
-        fence_observe(w->fence, w->value);
-    SetEvent(w->event);
-    fence_release(&w->fence->iface);
-    HeapFree(GetProcessHeap(), 0, w);
-    return 0;
+  D3dDevice *device = fence->child.device;
+  VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+  wait.semaphoreCount = 1;
+  wait.pSemaphores = &fence->semaphore;
+  wait.pValues = &value;
+
+  VkResult r = device->vk.vkWaitSemaphores(
+    device->vk.device, &wait, UINT64_MAX
+  );
+  if (r == VK_SUCCESS)
+    fence_observe(fence, value);
 }
 
-static HRESULT STDMETHODCALLTYPE fence_set_event_on_completion(ID3D11Fence *iface, UINT64 value, HANDLE event)
+static void WINAPI fence_waiter(void *instance, void *context)
 {
-    D3dFence *f = fence_impl(iface);
-    D3dDevice *device = f->child.device;
-    if (fence_value(f) >= value) {
-        if (event)
-            SetEvent(event);
-        return S_OK;
-    }
-    if (!event) {
-        VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-        wait.semaphoreCount = 1;
-        wait.pSemaphores = &f->semaphore;
-        wait.pValues = &value;
-        if (device->vk.vkWaitSemaphores(device->vk.device, &wait, UINT64_MAX) == VK_SUCCESS)
-            fence_observe(f, value);
-        return S_OK;
-    }
-    FenceWait *w = HeapAlloc(GetProcessHeap(), 0, sizeof(*w));
-    if (!w)
-        return E_OUTOFMEMORY;
-    w->fence = f;
-    w->value = value;
-    w->event = event;
-    InterlockedIncrement(&f->child.refs);
-    if (!QueueUserWorkItem(fence_waiter, w, WT_EXECUTELONGFUNCTION)) {
-        InterlockedDecrement(&f->child.refs);
-        HeapFree(GetProcessHeap(), 0, w);
-        return E_FAIL;
-    }
+  FenceWait *w = context;
+  CallbackMayRunLong(instance);
+  wait_for_fence(w->fence, w->value);
+  SetEvent(w->event);
+  fence_release(&w->fence->iface);
+  HeapFree(GetProcessHeap(), 0, w);
+}
+
+static HRESULT STDMETHODCALLTYPE fence_set_event_on_completion(
+  ID3D11Fence *iface, UINT64 value, HANDLE event)
+{
+  D3dFence *f = fence_impl(iface);
+  if (fence_value(f) >= value) {
+    if (event)
+      SetEvent(event);
     return S_OK;
+  }
+  if (!event) {
+    wait_for_fence(f, value);
+    return S_OK;
+  }
+
+  FenceWait *w = HeapAlloc(GetProcessHeap(), 0, sizeof(*w));
+  if (!w)
+    return E_OUTOFMEMORY;
+  *w = (FenceWait){f, value, event};
+  InterlockedIncrement(&f->child.refs);
+  if (!TrySubmitThreadpoolCallback(fence_waiter, w, nullptr)) {
+    fence_release(iface);
+    HeapFree(GetProcessHeap(), 0, w);
+    return E_FAIL;
+  }
+  return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE fence_create_shared_handle(ID3D11Fence *iface, const SECURITY_ATTRIBUTES *attributes,
