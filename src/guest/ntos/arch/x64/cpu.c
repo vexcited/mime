@@ -326,10 +326,15 @@ void KiPrepareHypervisor(void)
   ULONG leaves[1][4];
   if (!KiQueryHypervisorLeaves(leaves, 1))
     return;
-  KiWriteMsr(MIME_HV_MSR_GUEST_OS_ID,
-             0x0001040A00000000ull | MIME_NT_BUILD_NUMBER);
-  if (g_hypercall_page)
-    KiWriteMsr(MIME_HV_MSR_HYPERCALL, hypercall_msr_value(g_hypercall_page));
+  if (!KiReadMsr(MIME_HV_MSR_GUEST_OS_ID)) {
+    KiWriteMsr(MIME_HV_MSR_GUEST_OS_ID,
+               0x0001040A00000000ull | MIME_NT_BUILD_NUMBER);
+  }
+  if (g_hypercall_page) {
+    ULONG64 cur = KiReadMsr(MIME_HV_MSR_HYPERCALL);
+    if ((cur & 3ull) == 0)
+      KiWriteMsr(MIME_HV_MSR_HYPERCALL, hypercall_msr_value(g_hypercall_page));
+  }
 }
 
 void KiIdentifyToHypervisor(void)

@@ -90,8 +90,7 @@ typedef struct MimeVcpu {
     bool started;
     uint64_t start_pc, start_x0, start_sp;
     /* the guest-visible microsoft hypervisor state of this processor. */
-    uint64_t hv_assist_page, hv_crash_ctl, hv_crash[5];
-    uint64_t hv_apic_assist_page;
+    uint64_t hv_assist_page;
     uint64_t hv_root_assist_page;
     uint64_t hv_npiep_config;
     uint64_t hv_scontrol;
@@ -100,9 +99,6 @@ typedef struct MimeVcpu {
     uint64_t hv_sint[16];
     uint64_t hv_stimer_cfg[4];
     uint64_t hv_stimer_cnt[4];
-    uint64_t hv_watchdog_cfg;
-    uint64_t hv_watchdog_cnt;
-    uint64_t hv_watchdog_sts;
     uint64_t hv_vsm_vina;
     uint64_t hv_vsm_vp_secure_cfg_vtl0;
     uint8_t hv_vtl_active;
@@ -292,6 +288,13 @@ struct MimeVm {
     uint64_t hv_hypercall_msr;
     uint64_t hv_hypercall_gpa;
     uint64_t hv_reference_tsc;
+    uint64_t hv_crash_ctl;
+    uint64_t hv_crash[5];
+    uint64_t hv_reenlightenment_ctl;
+    uint64_t hv_tsc_emulation_ctl;
+    uint64_t hv_tsc_emulation_status;
+    uint64_t hv_stats_pages[4];
+    uint64_t hv_syndbg[6];
     uint64_t hv_boot_ns;
     uint64_t hv_cpu_mgmt_ver;
     uint64_t hv_vsm_partition_cfg;
