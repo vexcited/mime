@@ -559,3 +559,12 @@ IMMAPI BOOL WINAPI ImmGenerateMessage(HIMC himc)
     unlock();
     return ok;
 }
+
+/*
+ * user32 hands its shared info over when it starts up with imm32 loaded. windows keeps a copy for its handle checks,
+ * the contexts here keep their own state.
+ */
+IMMAPI BOOL WINAPI ImmRegisterClient(PVOID shared, HINSTANCE instance)
+{
+  return TRUE;
+}
