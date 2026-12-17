@@ -146,7 +146,9 @@ static void warn_refused(const BudgetDevice *d, uint32_t heap, VkDeviceSize size
  * resources the gpu has take, -1 when none fits them all. promote is the type of video memory without host access
  * that the same resources take.
  */
-static void place_types(MvkConnection *c, const VkPhysicalDeviceMemoryProperties *memory, int32_t *spill, int32_t *promote)
+static void place_types(MvkConnection *c,
+                        const VkPhysicalDeviceMemoryProperties *memory,
+                        bool addresses, int32_t *spill, int32_t *promote)
 {
     *spill = *promote = -1;
     if (!c->fn.vkCreateImage || !c->fn.vkGetImageMemoryRequirements || !c->fn.vkDestroyImage || !c->fn.vkCreateBuffer ||
@@ -185,10 +187,14 @@ static void place_types(MvkConnection *c, const VkPhysicalDeviceMemoryProperties
                                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                                    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                                 VK_SHARING_MODE_EXCLUSIVE};
+    if (addresses)
+        binfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     VkBuffer buffer;
     if (c->fn.vkCreateBuffer(c->device, &binfo, nullptr, &buffer) != VK_SUCCESS) {
+        if (!addresses)
+            return;
         binfo.usage &= ~VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         if (c->fn.vkCreateBuffer(c->device, &binfo, nullptr, &buffer) != VK_SUCCESS)
             return;
@@ -381,7 +387,34 @@ static VKAPI_ATTR void VKAPI_CALL memory_properties2(VkPhysicalDevice physical, 
     lower_budgets(props);
 }
 
-void mvk_budget_hook(MvkConnection *c)
+static bool uses_addresses(const VkDeviceCreateInfo *info)
+{
+  const VkBaseInStructure *s = info ? info->pNext : nullptr;
+  for (; s; s = s->pNext) {
+    switch (s->sType) {
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
+        if (((const VkPhysicalDeviceVulkan12Features *)s)
+              ->bufferDeviceAddress)
+          return true;
+        break;
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES:
+        if (((const VkPhysicalDeviceBufferDeviceAddressFeatures *)s)
+              ->bufferDeviceAddress)
+          return true;
+        break;
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT:
+        if (((const VkPhysicalDeviceBufferDeviceAddressFeaturesEXT *)s)
+              ->bufferDeviceAddress)
+          return true;
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
+void mvk_budget_hook(MvkConnection *c, const VkDeviceCreateInfo *info)
 {
     pthread_mutex_lock(&g_lock);
     if (c->fn.vkGetPhysicalDeviceMemoryProperties2 && c->fn.vkGetPhysicalDeviceMemoryProperties2 != memory_properties2) {
@@ -400,7 +433,7 @@ void mvk_budget_hook(MvkConnection *c)
     c->fn.vkGetPhysicalDeviceMemoryProperties(c->physical_device, &d.memory);
     d.budgets = has_budget_extension(c->physical_device);
     d.pageable = pageable_memory(c);
-    place_types(c, &d.memory, &d.spill, &d.promote);
+    place_types(c, &d.memory, uses_addresses(info), &d.spill, &d.promote);
     pthread_mutex_lock(&g_lock);
     BudgetDevice *slot = find_device(c->device);
     if (!slot)
