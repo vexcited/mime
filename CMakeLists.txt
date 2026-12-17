@@ -471,14 +471,15 @@ if(EXISTS ${MIME_KERNEL_LAYOUT})
         src/guest/ntos/arch/${MIME_GUEST_ARCH}/layout/loadconfig.S)
 endif()
 
+# the x86 decoder of the processor reads the ret of genuine functions for the shadows of 32-bit images.
 mime_objects(kernel-ntos kernel SOURCES ${ntos_common} ${ntos_arch} ${ntos_asm} ${ntos_layout_sources}
-    src/guest/lib/crypto/hash.c src/guest/lib/crypto/bignum.c src/guest/lib/crypto/rsa.c
+    src/guest/lib/crypto/hash.c src/guest/lib/crypto/bignum.c src/guest/lib/crypto/rsa.c src/guest/xta64/decode.c
     OPTIONS ${ntos_options} ${ntos_layout_options} INCLUDES src/guest/ntos src/guest/lib)
 target_precompile_headers(kernel-ntos PRIVATE src/guest/ntos/ntos.h)
 set(ntos_no_pch ${ntos_common})
 list(FILTER ntos_no_pch INCLUDE REGEX "/guest/ntos/sxs/")
 set_source_files_properties(${ntos_no_pch} src/guest/lib/crypto/hash.c src/guest/lib/crypto/bignum.c src/guest/lib/crypto/rsa.c
-    PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    src/guest/xta64/decode.c PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 mime_objects(kernel-rtl kernel SOURCES ${rtl_sources} OPTIONS ${ntos_options} ${ntos_layout_options}
     INCLUDES src/guest/ntos)
 mime_objects(kernel-crt kernel SOURCES ${crt_sources} ${crt_kernel_asm} OPTIONS -fno-builtin ${ntos_layout_options})

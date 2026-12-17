@@ -1,4 +1,5 @@
 #include "../ntos.h"
+#include "../../xta64/x86.h"
 #include <mime/wow32.h>
 
 #ifdef __x86_64__
@@ -18,6 +19,10 @@
 #define STUB_OFF_X64_LDR_TRAMP 0x80u
 #define STUB_OFF_X86_LDR_TRAMP 0x100u
 #define STUB_OFF_X64_CALL3_TRAMP 0x180u
+/* x86 E_NOTIMPL stubs popping 0, 4, ... STUB_X86_POP_MAX bytes of arguments. */
+#define STUB_OFF_X86_POP_NOTIMPL 0x400u
+#define STUB_X86_POP_STRIDE 8u
+#define STUB_X86_POP_MAX 0xFCu
 
 #define MI_SHADOW_KIND_BACKING 1u
 #define MI_SHADOW_KIND_RET_TRUE 2u
@@ -1054,6 +1059,9 @@ static BOOLEAN ensure_shadow_stubs(PEPROCESS process)
     };
     static const UCHAR x86_ret_void[] = {0xC2, 0x0C, 0x00};
     static const UCHAR x86_ret_notimpl[] = {0xB8, 0x01, 0x40, 0x00, 0x80, 0xC3};
+    static const UCHAR x86_pop_notimpl[] = {
+      0xB8, 0x01, 0x40, 0x00, 0x80, 0xC2, 0x00, 0x00,
+    };
     static const UCHAR x64_ldr_tramp[] = {
       0x31, 0xC9, 0x31, 0xD2, 0x4C, 0x8D, 0x84, 0x24, 0xE0, 0x00, 0x00, 0x00,
       0x4C, 0x8D, 0x8C, 0x24, 0xD8, 0x00, 0x00, 0x00, 0xFF, 0x94, 0x24, 0xC0,
@@ -1099,6 +1107,12 @@ static BOOLEAN ensure_shadow_stubs(PEPROCESS process)
     memcpy(page + STUB_OFF_X86_LDR_TRAMP, x86_ldr_tramp, sizeof(x86_ldr_tramp));
     memcpy(page + STUB_OFF_X64_CALL3_TRAMP, x64_call3_tramp,
            sizeof(x64_call3_tramp));
+    for (ULONG pop = 0; pop <= STUB_X86_POP_MAX; pop += 4u) {
+      UCHAR *stub = page + STUB_OFF_X86_POP_NOTIMPL +
+        pop / 4u * STUB_X86_POP_STRIDE;
+      memcpy(stub, x86_pop_notimpl, sizeof(x86_pop_notimpl));
+      stub[6] = (UCHAR)pop;
+    }
     if (!NT_SUCCESS(KiCopyToUser((PVOID)stub_va, page, sizeof(page))))
       return FALSE;
     PVOID pb = (PVOID)stub_va;
@@ -2437,6 +2451,93 @@ static BOOLEAN resolve_meta_forwarder(PEPROCESS process, PKTRAP_FRAME frame,
   return TRUE;
 }
 
+/*
+ * the bytes of arguments an x86 function of the genuine file takes off the
+ * stack, from the first ret its code reaches. jumps are followed both ways
+ * from the entry, so the filters of its exception handlers, which only the
+ * handler table reaches, are not taken for its own ret.
+ */
+static BOOLEAN x86_genuine_pop(const SECTION *sec, ULONG rva, ULONG *pop)
+{
+  const UCHAR *file = HalPhysmap(sec->SourcePa);
+  ULONG64 size = sec->SourceSize;
+  if (size < sizeof(IMAGE_DOS_HEADER))
+    return FALSE;
+  ULONG lfanew = (ULONG)((const IMAGE_DOS_HEADER *)file)->e_lfanew;
+  if ((ULONG64)lfanew + sizeof(IMAGE_NT_HEADERS32) > size)
+    return FALSE;
+  const IMAGE_NT_HEADERS64 *nt = (const void *)(file + lfanew);
+
+  ULONG blocks[64];
+  ULONG queued = 0;
+  blocks[queued++] = rva;
+  ULONG budget = 4096u;
+  for (ULONG walked = 0; walked < queued && budget; walked++) {
+    ULONG at = blocks[walked];
+    for (BOOLEAN ends = FALSE; !ends && budget; budget--) {
+      UCHAR code[16];
+      ULONG have = sizeof(code);
+      while (have && !pe_read(file, size, nt, at, code, have))
+        have--;
+      if (!have)
+        break;
+      memset(code + have, 0, sizeof(code) - have);
+
+      X86Insn insn;
+      if (!x86_decode(&insn, code, at, 0) || insn.len > have)
+        break;
+      ULONG next = at + insn.len;
+      BOOLEAN branch = x86_is_jcc(&insn);
+      if (insn.map == 0) {
+        switch (insn.opcode) {
+          case 0xC3:
+            *pop = 0;
+            return TRUE;
+          case 0xC2:
+            *pop = (ULONG)insn.imm;
+            return TRUE;
+          case 0xCA:
+          case 0xCB:
+          case 0xCC:
+          case 0xCF:
+            ends = TRUE;
+            break;
+          case 0xE0:
+          case 0xE1:
+          case 0xE2:
+          case 0xE3:
+            branch = TRUE;
+            break;
+          case 0xE9:
+          case 0xEB:
+            branch = TRUE;
+            ends = TRUE;
+            break;
+          case 0xFF:
+            ends = insn.reg == 4 || insn.reg == 5;
+            break;
+          case 0x62:
+          case 0xC4:
+          case 0xC5:
+            /* evex and vex, the decoder takes them for bound, les, lds. */
+            ends = insn.mod == 3;
+            break;
+        }
+      }
+      if (branch && queued < ARRAYSIZE(blocks)) {
+        ULONG target = next + (ULONG)insn.imm;
+        BOOLEAN seen = FALSE;
+        for (ULONG i = 0; i < queued && !seen; i++)
+          seen = blocks[i] == target;
+        if (!seen)
+          blocks[queued++] = target;
+      }
+      at = next;
+    }
+  }
+  return FALSE;
+}
+
 BOOLEAN MiUserShadowFault(PKTRAP_FRAME frame)
 {
   ULONG_PTR pc = (ULONG_PTR)frame->Rip;
@@ -2514,8 +2615,16 @@ BOOLEAN MiUserShadowFault(PKTRAP_FRAME frame)
   }
 
   if (is_genuine_export_rva(genuine_base, meta, rva)) {
-    ULONG_PTR notimpl = stub_va_of(
-      as, meta->IsWow64 ? STUB_OFF_X86_RET_NOTIMPL : STUB_OFF_X64_RET_NOTIMPL);
+    ULONG_PTR notimpl = stub_va_of(as, STUB_OFF_X64_RET_NOTIMPL);
+    if (meta->IsWow64) {
+      /* stdcall callees pop their arguments, a plain ret would not. */
+      ULONG pop = 0;
+      if (!x86_genuine_pop(gen_sec, rva, &pop) || pop > STUB_X86_POP_MAX ||
+          (pop & 3u))
+        pop = 0;
+      notimpl = stub_va_of(as, STUB_OFF_X86_POP_NOTIMPL +
+                                 pop / 4u * STUB_X86_POP_STRIDE);
+    }
     MiLockAddressSpace(as);
     shadow_table_insert(as, pc, notimpl);
     MiUnlockAddressSpace(as);
