@@ -1,8 +1,3 @@
-/*
- * the vulkan device d3d11.dll and d3d12.dll share in a process. the host serves one device per process, so both ask
- * for the same thing: the extensions and features either needs, and every queue of the family. dxgi.dll keeps it
- * for the adapter, and whichever dll needs it first describes it here.
- */
 #ifndef MIME_VKPROFILE_H
 #define MIME_VKPROFILE_H
 

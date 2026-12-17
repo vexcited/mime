@@ -235,10 +235,6 @@ void D3dBarrier(VkCommandBuffer cmd, D3dDevice *device)
 
 /* ------------------------------------------------------------------ creation */
 
-/*
- * the host serves one vulkan device per process, so a process's direct3d 11 and 12 devices share it and take turns
- * on its queues. the first to ask creates it, see vkprofile.h, and the last one releases it.
- */
 static HRESULT acquire_vulkan_device(D3dDevice *device, IDXGIAdapter *adapter, const MIME_DXGI_VULKAN *v)
 {
     MimeVkShared shared;
