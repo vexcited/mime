@@ -221,6 +221,8 @@ static volatile LONG64 g_list_ids;
 
 /* ------------------------------------------------------------------ recording */
 
+static void reset_hazards(D3dContext *c);
+
 /* records into a command buffer from a pool of its own, which the command list takes over. */
 static BOOL begin_list(D3dContext *c)
 {
@@ -228,7 +230,7 @@ static BOOL begin_list(D3dContext *c)
     D3dVk *vk = &device->vk;
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    UINT64 completed = device->completed;
+    UINT64 completed = __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
     for (UINT pass = 0; pass < 2 && !pool; pass++) {
         AcquireSRWLockExclusive(&device->garbage_lock);
         for (UINT i = 0; i < device->list_pool_count; i++) {
@@ -284,7 +286,7 @@ static void begin_commands(D3dContext *c)
             return;
         goto fresh;
     }
-    UINT64 completed = device->completed;
+    UINT64 completed = __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
     D3dCommandBuffer *cmd = nullptr;
     for (UINT pass = 0; pass < 2 && !cmd; pass++) {
         for (UINT i = 0; i < c->buffer_count && !cmd; i++)
@@ -319,6 +321,46 @@ static void begin_commands(D3dContext *c)
     vk->vkBeginCommandBuffer(cmd->buffer, &begin);
     cmd->serial = UINT64_MAX;
     c->cmd = cmd;
+    /* Prune hazards from finished submissions and flush their writes once. */
+    if (c->hazard_count && c->hazard_oldest_serial &&
+        c->hazard_oldest_serial <= completed) {
+      VkPipelineStageFlags2 src_s = 0;
+      VkAccessFlags2 src_a = 0;
+      UINT64 next_oldest = 0;
+      UINT active = 0;
+      for (UINT i = 0; i < c->hazard_count; i++) {
+        struct D3dHazardEntry *e = &c->hazards[c->hazard_active[i]];
+        if (!e->write_stages && !e->read_stages)
+          continue;
+        if (e->serial <= completed) {
+          if (e->write_stages) {
+            src_s |= e->write_stages;
+            src_a |= e->write_access;
+            c->hazard_write_count--;
+          }
+          e->write_stages = 0;
+          e->write_access = 0;
+          e->visible_to = 0;
+          e->read_stages = 0;
+          e->serial = 0;
+        }
+        else {
+          active++;
+          if (!next_oldest || e->serial < next_oldest)
+            next_oldest = e->serial;
+        }
+      }
+      if (src_s) {
+        D3dBarrierScoped(cmd->buffer, device, src_s, src_a,
+                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                         VK_ACCESS_2_MEMORY_READ_BIT |
+                         VK_ACCESS_2_MEMORY_WRITE_BIT);
+      }
+      if (!active)
+        reset_hazards(c);
+      else
+        c->hazard_oldest_serial = next_oldest;
+    }
 fresh:
     /* a new command buffer has no state: set everything and upload the tables again. */
     c->state_dirty = TRUE;
@@ -333,10 +375,6 @@ fresh:
     c->table_chunk = nullptr;
     for (UINT i = 0; i < D3D_STAGES; i++)
         c->stages[i].table_valid = FALSE;
-    for (UINT i = 0; i < c->hazard_count; i++)
-        c->hazards[c->hazard_active[i]].id = 0;
-    c->hazard_count = 0;
-    c->hazard_write_count = 0;
     c->draw_hazards_clean = FALSE;
 }
 
@@ -348,6 +386,8 @@ static void reset_hazards(D3dContext *c)
         c->hazards[c->hazard_active[i]].id = 0;
     c->hazard_count = 0;
     c->hazard_write_count = 0;
+    c->hazard_oldest_serial = 0;
+    c->touched_shared = FALSE;
     c->draw_hazards_clean = FALSE;
 }
 
@@ -475,8 +515,15 @@ static void mark_read(D3dContext *c, const D3dResource *r, VkPipelineStageFlags2
     if (r->usage == D3D11_USAGE_IMMUTABLE || r->buf.cb_chunk)
         return;
     struct D3dHazardEntry *e = hazard_get(c, r->id);
-    if (e)
-        e->read_stages |= stage;
+    if (e) {
+      e->read_stages |= stage;
+      UINT64 serial = c->child.device->next_serial;
+      e->serial = serial;
+      if (!c->hazard_oldest_serial || serial < c->hazard_oldest_serial)
+        c->hazard_oldest_serial = serial;
+      if (r->misc & D3D_SHARE_MISC)
+        c->touched_shared = TRUE;
+    }
 }
 
 static void mark_write(D3dContext *c, const D3dResource *r, UINT sub, VkPipelineStageFlags2 stage,
@@ -497,6 +544,12 @@ static void mark_write(D3dContext *c, const D3dResource *r, UINT sub, VkPipeline
     e->write_access = access;
     e->visible_to = 0;
     e->read_stages = 0;
+    UINT64 serial = c->child.device->next_serial;
+    e->serial = serial;
+    if (!c->hazard_oldest_serial || serial < c->hazard_oldest_serial)
+      c->hazard_oldest_serial = serial;
+    if (r->misc & D3D_SHARE_MISC)
+      c->touched_shared = TRUE;
     c->draw_hazards_clean = FALSE;
 }
 
@@ -524,8 +577,13 @@ void D3dContextMarkTransfer(D3dContext *c, D3dResource *src, D3dResource *dst, U
     }
     if (src)
         mark_read(c, src, stage);
-    if (dst)
-        mark_write(c, dst, dst_sub, stage, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (dst) {
+      /* ClearAttachments writes through the attachment stages. */
+      VkAccessFlags2 writes = VK_ACCESS_2_TRANSFER_WRITE_BIT |
+        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+      mark_write(c, dst, dst_sub, stage, stage_access(stage) & writes);
+    }
 }
 
 static void end_stream_output(D3dContext *c, VkCommandBuffer cmd);
@@ -545,10 +603,16 @@ static void end_rendering(D3dContext *c)
             if (c->rtv[i])
                 mark_write(c, c->rtv[i]->resource, ~0u, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        if (c->dsv && c->rp_wrote_dsv)
-            mark_write(c, c->dsv->resource, ~0u,
-                       VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+        if (c->dsv) {
+          VkPipelineStageFlags2 ds_st =
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+          if (c->rp_dsv_store)
+            mark_write(c, c->dsv->resource, ~0u, ds_st,
                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+          else
+            mark_read(c, c->dsv->resource, ds_st);
+        }
         if (c->rp_wrote_uav)
             for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
                 if (c->om_uav[i])
@@ -560,7 +624,7 @@ static void end_rendering(D3dContext *c)
                     mark_write(c, c->so[i], ~0u, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
                                VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
                                    VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT);
-        c->rp_wrote_dsv = c->rp_wrote_uav = c->rp_wrote_so = FALSE;
+        c->rp_dsv_store = c->rp_wrote_uav = c->rp_wrote_so = FALSE;
     } else {
         c->pending_barrier = TRUE;
     }
@@ -707,9 +771,11 @@ UINT64 D3dContextSubmit(D3dContext *c, const VkSemaphoreSubmitInfo *wait, const 
          * between two render pass instances keeps a tile based gpu from drawing them as one.
          */
         D3dQueriesCopy(c, c->cmd->buffer);
-        D3dBarrier(c->cmd->buffer, device);
-        c->pending_barrier = FALSE;
-        reset_hazards(c);
+        if (c->pending_barrier || c->touched_shared) {
+          D3dBarrier(c->cmd->buffer, device);
+          c->pending_barrier = FALSE;
+          reset_hazards(c);
+        }
         device->vk.vkEndCommandBuffer(c->cmd->buffer);
         cmd = c->cmd->buffer;
     }
@@ -1244,11 +1310,10 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
 {
     count = D3D_MIN(count, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
     D3dView *d = D3dViewFrom(depth, D3D_VIEW_DSV);
-    /*
-     * the same targets again change nothing, and the rendering to them goes on. without targets, the rendering takes
-     * the extent of the viewport, so it starts again.
-     */
+    /* Finish the pass while its writes still refer to the old views. */
     BOOL same = c->rtv_count == count && c->dsv == d;
+    if (!same)
+      end_rendering(c);
     BOOL bound = d != nullptr;
     for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
         D3dView *v = i < count && views ? D3dViewFrom(views[i], D3D_VIEW_RTV) : nullptr;
@@ -1256,17 +1321,22 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
             unbind_inputs(c, v->resource);
             bound = TRUE;
         }
-        same = same && c->rtv[i] == v;
+        if (same && c->rtv[i] != v) {
+          end_rendering(c);
+          same = FALSE;
+        }
         ref_view(c, &c->rtv[i], v);
     }
     c->rtv_count = count;
     if (d)
         unbind_inputs(c, d->resource);
     ref_view(c, &c->dsv, d);
+    /* Without attachments the viewport supplies the render area. */
     if (same && bound)
         return;
     c->targets_dirty = TRUE;
     c->outputs_dirty = TRUE;
+    c->draw_hazards_clean = FALSE;
 }
 
 /*
@@ -1277,6 +1347,8 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
 void D3dContextUnbindResource(D3dContext *c, D3dResource *r)
 {
     D3D_SYNC(c);
+    if (c->rendering && bound_as_output(c, r))
+      end_rendering(c);
     unbind_inputs(c, r);
     BOOL outputs = FALSE;
     for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
@@ -1303,6 +1375,7 @@ void D3dContextUnbindResource(D3dContext *c, D3dResource *r)
     if (outputs) {
         c->targets_dirty = TRUE;
         c->outputs_dirty = TRUE;
+        c->draw_hazards_clean = FALSE;
     }
 }
 
@@ -1314,8 +1387,10 @@ static void set_om_uavs(D3dContext *c, UINT start, UINT count, ID3D11UnorderedAc
         D3dView *v = i >= start && i < start + count && views ? D3dViewFrom(views[i - start], D3D_VIEW_UAV) : nullptr;
         if (v)
             unbind_inputs(c, v->resource);
-        if (c->om_uav[i] != v)
-            same = FALSE;
+        if (c->om_uav[i] != v) {
+          end_rendering(c);
+          same = FALSE;
+        }
         ref_view(c, &c->om_uav[i], v);
     }
     c->om_uav_start = start;
@@ -1324,6 +1399,7 @@ static void set_om_uavs(D3dContext *c, UINT start, UINT count, ID3D11UnorderedAc
     c->stages[D3D_PS].table_valid = FALSE;
     c->targets_dirty = TRUE;
     c->outputs_dirty = TRUE;
+    c->draw_hazards_clean = FALSE;
 }
 
 static void STDMETHODCALLTYPE om_set_render_targets(ID3D11DeviceContext4 *iface, UINT count,
@@ -1457,8 +1533,9 @@ static void STDMETHODCALLTYPE so_set_targets(ID3D11DeviceContext4 *iface, UINT c
     D3D_SYNC(impl(iface));
     D3dContext *c = impl(iface);
     D3dDevice *device = c->child.device;
-    if (c->xfb_active)
+    if (c->xfb_active || c->rp_wrote_so)
         end_rendering(c);
+    c->draw_hazards_clean = FALSE;
     for (UINT i = 0; i < D3D11_SO_BUFFER_SLOT_COUNT; i++) {
         D3dResource *r = i < count && buffers ? D3dResourceFrom((ID3D11Resource *)buffers[i]) : nullptr;
         if (r && !r->buf.so_counter)
@@ -1471,10 +1548,11 @@ static void STDMETHODCALLTYPE so_set_targets(ID3D11DeviceContext4 *iface, UINT c
             VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
             if (!cmd)
                 continue;
-            D3dContextSyncTransfer(c, cmd, nullptr, r, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
+            VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+            D3dContextSyncTransfer(c, cmd, nullptr, r, ~0u, stage);
             device->vk.vkCmdUpdateBuffer(cmd, r->buf.buffer, r->buf.offset + r->buf.so_counter, 4, &c->so_offset[i]);
             D3dContextUse(c, r);
-            D3dContextMarkTransfer(c, nullptr, r, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
+            D3dContextMarkTransfer(c, nullptr, r, ~0u, stage);
         }
     }
 }
@@ -1718,17 +1796,21 @@ static void emit_output_merger(D3dContext *c, VkCommandBuffer cmd)
         vk->vkCmdSetDepthBoundsTestEnable(cmd, FALSE);
     if (DYN_CHANGED(stencil_test, (UINT)(ds->StencilEnable && has_stencil)))
         vk->vkCmdSetStencilTestEnable(cmd, c->dyn.stencil_test);
+    BOOL stencil_writes = !(c->dsv && (c->dsv->desc.dsv.Flags & D3D11_DSV_READ_ONLY_STENCIL));
     const D3D11_DEPTH_STENCILOP_DESC *faces[2] = {&ds->FrontFace, &ds->BackFace};
     for (UINT i = 0; i < 2; i++) {
-        UINT ops[4] = {stencil_op(faces[i]->StencilFailOp), stencil_op(faces[i]->StencilPassOp),
-                       stencil_op(faces[i]->StencilDepthFailOp), faces[i]->StencilFunc - 1};
+        UINT ops[4] = {
+            stencil_writes ? stencil_op(faces[i]->StencilFailOp) : VK_STENCIL_OP_KEEP,
+            stencil_writes ? stencil_op(faces[i]->StencilPassOp) : VK_STENCIL_OP_KEEP,
+            stencil_writes ? stencil_op(faces[i]->StencilDepthFailOp) : VK_STENCIL_OP_KEEP,
+            faces[i]->StencilFunc - 1
+        };
         if (dyn_changed_bytes(c, c->dyn.stencil_ops[i], ops, sizeof(ops)))
             vk->vkCmdSetStencilOp(cmd, i ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT, (VkStencilOp)ops[0],
                                   (VkStencilOp)ops[1], (VkStencilOp)ops[2], (VkCompareOp)ops[3]);
     }
     if (DYN_CHANGED(compare_mask, (UINT)ds->StencilReadMask))
         vk->vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, c->dyn.compare_mask);
-    BOOL stencil_writes = !(c->dsv && (c->dsv->desc.dsv.Flags & D3D11_DSV_READ_ONLY_STENCIL));
     if (DYN_CHANGED(write_mask, (UINT)(stencil_writes ? ds->StencilWriteMask : 0)))
         vk->vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, c->dyn.write_mask);
     if (DYN_CHANGED(reference, c->stencil_ref & 0xFF))
@@ -2152,7 +2234,7 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
     UINT layers;
     VkExtent2D area = render_area(c, &layers);
     UINT samples = 0;
-    c->rp_wrote_dsv = c->rp_wrote_uav = c->rp_wrote_so = FALSE;
+    c->rp_wrote_uav = c->rp_wrote_so = FALSE;
     for (UINT i = 0; i < c->rtv_count; i++) {
         colors[i] = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         D3dView *v = c->rtv[i];
@@ -2200,7 +2282,6 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
                         stencil.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                         stencil.clearValue.depthStencil.stencil = pc->value.depthStencil.stencil;
                     }
-                    c->rp_wrote_dsv = TRUE;
                     used = TRUE;
                 } else {
                     for (UINT i = 0; i < c->rtv_count; i++)
@@ -2217,6 +2298,23 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
                 c->pending_clears[left++] = *pc;
         }
         c->pending_clear_count = left;
+    }
+    if (c->dsv) {
+      UINT ro = c->dsv->desc.dsv.Flags;
+      if ((ro & D3D11_DSV_READ_ONLY_DEPTH) &&
+          depth.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
+        depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+      if ((ro & D3D11_DSV_READ_ONLY_STENCIL) &&
+          stencil.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
+        stencil.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+      c->rp_dsv_store =
+        (info.pDepthAttachment &&
+         depth.storeOp == VK_ATTACHMENT_STORE_OP_STORE) ||
+        (info.pStencilAttachment &&
+         stencil.storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+    }
+    else {
+      c->rp_dsv_store = FALSE;
     }
     if (!samples)
         samples = c->rasterizer && c->rasterizer->desc.ForcedSampleCount ? c->rasterizer->desc.ForcedSampleCount : 1;
@@ -2363,6 +2461,25 @@ static void check_stage_hazards(D3dContext *c, D3dStage stage, BOOL include_uav,
     }
 }
 
+static BOOL dsv_read_only(const D3dContext *c)
+{
+  if (!c->dsv)
+    return FALSE;
+  VkImageAspectFlags aspect = c->dsv->range.aspectMask;
+  UINT flags = c->dsv->desc.dsv.Flags;
+  if ((aspect & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+      !(flags & D3D11_DSV_READ_ONLY_DEPTH))
+    return FALSE;
+  if ((aspect & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+      !(flags & D3D11_DSV_READ_ONLY_STENCIL))
+    return FALSE;
+  for (UINT i = 0; i < c->pending_clear_count; i++) {
+    if (c->pending_clears[i].view == c->dsv)
+      return FALSE;
+  }
+  return TRUE;
+}
+
 /* FALSE when the draw cannot happen. */
 static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
 {
@@ -2393,6 +2510,7 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
     if (!c->rendering && c->pending_clear_count)
         flush_other_clears(c);
     if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE && c->hazard_count &&
+        (!c->draw_hazards_clean || indirect) &&
         (!c->rendering || c->hazard_write_count)) {
         VkPipelineStageFlags2 src_s = 0, dst_s = 0;
         VkAccessFlags2 src_a = 0;
@@ -2415,7 +2533,8 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
                 VkPipelineStageFlags2 ds_st =
                     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
                 check_read_hazard(c, c->dsv->resource, ds_st, &src_s, &src_a, &dst_s);
-                check_write_hazard(c, c->dsv->resource, ~0u, ds_st, &src_s, &src_a, &dst_s);
+                if (!dsv_read_only(c))
+                    check_write_hazard(c, c->dsv->resource, ~0u, ds_st, &src_s, &src_a, &dst_s);
             }
             if (so)
                 for (UINT i = 0; i < D3D11_SO_BUFFER_SLOT_COUNT; i++)
@@ -2437,7 +2556,8 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
                     VkPipelineStageFlags2 ds_st =
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
                     check_read_hazard(c, c->dsv->resource, ds_st, &src_s, &src_a, &dst_s);
-                    check_write_hazard(c, c->dsv->resource, ~0u, ds_st, &src_s, &src_a, &dst_s);
+                    if (!dsv_read_only(c))
+                        check_write_hazard(c, c->dsv->resource, ~0u, ds_st, &src_s, &src_a, &dst_s);
                 }
             }
             emit_scoped_barrier(c, cmd, src_s, src_a, dst_s);
@@ -2513,37 +2633,37 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
     if (so && !c->xfb_active)
         begin_stream_output(c, cmd);
     emit_buffers(c, cmd);
-    for (UINT i = 0; i < c->vb_high; i++) {
+    if (!c->draw_hazards_clean || indirect) {
+      for (UINT i = 0; i < c->vb_high; i++) {
         D3dContextUse(c, c->vb[i]);
         mark_read(c, c->vb[i], VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT);
-    }
-    D3dContextUse(c, c->ib);
-    mark_read(c, c->ib, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT);
-    if (indirect)
+      }
+      D3dContextUse(c, c->ib);
+      mark_read(c, c->ib, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT);
+      if (indirect)
         mark_read(c, indirect, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
-    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+      if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
         for (UINT st = D3D_VS; st <= D3D_PS; st++) {
-            D3dStageState *s = &c->stages[st];
-            if (!s->shader)
-                continue;
-            VkPipelineStageFlags2 vkst = STAGE_VK[st];
-            UINT cb_mask = s->shader->info.direct_cb_mask;
-            while (cb_mask) {
-                UINT slot = (UINT)__builtin_ctz(cb_mask);
-                cb_mask &= cb_mask - 1;
-                mark_read(c, s->cb[slot], vkst);
-            }
-            for (UINT k = 0; k < s->shader->info.table_count; k++)
-                mark_read(c, s->table_resources[k], vkst);
+          D3dStageState *s = &c->stages[st];
+          if (!s->shader)
+            continue;
+          VkPipelineStageFlags2 vkst = STAGE_VK[st];
+          UINT cb_mask = s->shader->info.direct_cb_mask;
+          while (cb_mask) {
+            UINT slot = (UINT)__builtin_ctz(cb_mask);
+            cb_mask &= cb_mask - 1;
+            mark_read(c, s->cb[slot], vkst);
+          }
+          for (UINT k = 0; k < s->shader->info.table_count; k++)
+            mark_read(c, s->table_resources[k], vkst);
         }
-        if (c->dsv && (c->dyn.depth_write || (c->dyn.stencil_test && c->dyn.write_mask)))
-            c->rp_wrote_dsv = TRUE;
         if (writes_views(c))
-            c->rp_wrote_uav = TRUE;
+          c->rp_wrote_uav = TRUE;
         if (so)
-            c->rp_wrote_so = TRUE;
+          c->rp_wrote_so = TRUE;
         if (c->rendering && !indirect)
-            c->draw_hazards_clean = TRUE;
+          c->draw_hazards_clean = TRUE;
+      }
     }
     return TRUE;
 }
@@ -3010,6 +3130,7 @@ static void STDMETHODCALLTYPE execute_command_list(ID3D11DeviceContext4 *iface, 
         return;
     D3dContextFlush(c);
     UINT64 serial = D3dSubmit(c->child.device, list->cmd, nullptr, nullptr);
+    reset_hazards(c);
     list->last_serial = serial;
     for (UINT i = 0; i < list->resource_count; i++)
         if (list->resources[i]->last_use < serial)
@@ -3063,10 +3184,12 @@ static void clear_state(D3dContext *c)
     c->outputs_dirty = TRUE;
     c->targets_dirty = c->shaders_dirty = c->ia_dirty = c->vertex_input_dirty = TRUE;
     c->rs_dirty = c->om_dirty = c->viewports_dirty = TRUE;
+    c->draw_hazards_clean = FALSE;
 }
 
 static void STDMETHODCALLTYPE context_clear_state(ID3D11DeviceContext4 *iface) {
     D3D_SYNC(impl(iface));
+    end_rendering(impl(iface));
     clear_state(impl(iface));
 }
 

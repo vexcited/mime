@@ -922,6 +922,7 @@ struct D3dContext {
 #define D3D_PENDING_CLEARS 16
     struct D3dHazardEntry {
         UINT64 id;
+        UINT64 serial;
         VkPipelineStageFlags2 write_stages;
         VkAccessFlags2 write_access;
         VkPipelineStageFlags2 visible_to;
@@ -931,8 +932,10 @@ struct D3dContext {
     USHORT hazard_active[D3D_HAZARD_SLOTS];
     UINT hazard_count;
     UINT hazard_write_count;
+    UINT64 hazard_oldest_serial;
+    BOOL touched_shared;
     BOOL draw_hazards_clean;
-    BOOL rp_wrote_dsv;
+    BOOL rp_dsv_store;
     BOOL rp_wrote_uav;
     BOOL rp_wrote_so;
     struct D3dPendingClear {

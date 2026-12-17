@@ -11,7 +11,7 @@
 static HRESULT wait_idle(D3dContext *c, D3dResource *r, UINT flags)
 {
     D3dDevice *device = c->child.device;
-    if (r->last_use <= device->completed)
+    if (r->last_use <= __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE))
         return S_OK;
     if (r->last_use >= device->next_serial)
         D3dContextFlush(c);
@@ -71,7 +71,9 @@ HRESULT D3dCtxMap(D3dContext *c, ID3D11Resource *resource, UINT sub, D3D11_MAP t
                     D3dContextFlush(c);
             } else {
                 renaming(c);
-                if (r->last_use > device->completed && !D3dBufferRename(device, r))
+                UINT64 done =
+                  __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
+                if (r->last_use > done && !D3dBufferRename(device, r))
                     hr = wait_idle(c, r, flags);
             }
         } else if (type != D3D11_MAP_WRITE_NO_OVERWRITE) {
@@ -180,7 +182,7 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
     size = D3D_MIN(size, r->buf.size - offset);
     if (r->buf.mapped) {
         /* the gpu may be reading the mapped memory: take a new range and carry the old bytes over. */
-        if (r->last_use > device->completed) {
+        if (r->last_use > __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE)) {
             renaming(c);
             BYTE *old = r->buf.mapped;
             if (D3dBufferRename(device, r)) {
@@ -196,11 +198,15 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
-    D3dContextSyncTransfer(c, cmd, nullptr, r, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
-    if (!(offset % 4) && !(size % 4) && size <= 65536) {
+    BOOL update = !(offset % 4) && !(size % 4) && size <= 65536;
+    VkPipelineStageFlags2 stage = update ? VK_PIPELINE_STAGE_2_CLEAR_BIT :
+                                          VK_PIPELINE_STAGE_2_COPY_BIT;
+    D3dContextSyncTransfer(c, cmd, nullptr, r, ~0u, stage);
+    if (update) {
         /* small updates travel in the command stream itself. */
         device->vk.vkCmdUpdateBuffer(cmd, r->buf.buffer, r->buf.offset + offset, size, data);
-    } else {
+    }
+    else {
         D3dRingSlice slice;
         if (!D3dContextRingAlloc(c, size, 16, &slice))
             return;
@@ -208,7 +214,7 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
         VkBufferCopy copy = {slice.offset, r->buf.offset + offset, size};
         device->vk.vkCmdCopyBuffer(cmd, slice.buffer, r->buf.buffer, 1, &copy);
     }
-    D3dContextMarkTransfer(c, nullptr, r, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
+    D3dContextMarkTransfer(c, nullptr, r, ~0u, stage);
     D3dContextUse(c, r);
 }
 
@@ -585,8 +591,15 @@ static void clear_attachment(D3dContext *c, D3dView *view, const VkClearValue *v
         for (UINT i = 0; i < c->rtv_count; i++)
             if (c->rtv[i] == view)
                 bound = TRUE, index = i;
-        if (c->dsv == view)
+        if (c->dsv == view) {
+          UINT ro = view->desc.dsv.Flags;
+          BOOL ro_hit = ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+                         (ro & D3D11_DSV_READ_ONLY_DEPTH)) ||
+                        ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+                         (ro & D3D11_DSV_READ_ONLY_STENCIL));
+          if (!ro_hit)
             bound = TRUE;
+        }
     }
     if (!bound && !rects && !rect_count && D3dContextQueueClear(c, view, aspects, value))
         return;
@@ -613,8 +626,6 @@ static void clear_attachment(D3dContext *c, D3dView *view, const VkClearValue *v
     VkClearAttachment attachment = {aspects, index, *value};
     if (bound) {
         vk->vkCmdClearAttachments(cmd, 1, &attachment, count, clear_rects);
-        if (view->kind == D3D_VIEW_DSV)
-            c->rp_wrote_dsv = TRUE;
         return;
     }
     VkPipelineStageFlags2 st =
