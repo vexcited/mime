@@ -2074,16 +2074,60 @@ static BOOLEAN demand_zero(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page, ULON
     return TRUE;
 }
 
-/*
- * first touch of a shared view page, without the kernel lock. the prototype page is built if needed and
- * published with a compare and swap, so two processors building it do no harm. neighbours in the same
- * 16-page window whose prototype already exists are mapped along with it. a writable image page is
- * private from the start and gets its copy here, alone.
- */
-#define SECTION_FAULT_WINDOW (64 * PAGE_SIZE)
+#define SECTION_FAULT_PAGES 64
+#define SECTION_FAULT_WINDOW (SECTION_FAULT_PAGES * PAGE_SIZE)
 
-static BOOLEAN fast_section_fault(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page, ULONG64 *pte, ULONG64 v,
-                                  ULONG protect)
+/* Keep short, sparse writes on demand. A run of committed anonymous pages
+ * usually means a producer is filling a shared buffer. */
+static void prepare_section_write(PMMVAD vad, ULONG_PTR page, ULONG64 *pte,
+                                  ULONG_PTR end)
+{
+  const ULONG history = 8;
+  PSECTION s = vad->Section;
+  if (vad->Type != MiVadMapped || s->Flags != SEC_COMMIT || s->File ||
+      s->SourcePa || !s->Pages || page - vad->StartVa < history * PAGE_SIZE ||
+      __atomic_load_n(&s->Redirect, __ATOMIC_ACQUIRE))
+    return;
+
+  ULONG64 index = (vad->SectionOffset + page - vad->StartVa) >> PAGE_SHIFT;
+  for (ULONG i = 1; i <= history; i++) {
+    if (!__atomic_load_n(&s->Pages[index - i], __ATOMIC_ACQUIRE))
+      return;
+  }
+
+  ULONG64 vacant = MiSectionSwPte(PAGE_READWRITE);
+  ULONG count = 0;
+  for (ULONG i = 1; i < (end - page) >> PAGE_SHIFT; i++) {
+    if (index + i >= s->PageCount ||
+        __atomic_load_n(pte + i, __ATOMIC_RELAXED) != vacant ||
+        __atomic_load_n(&s->Pages[index + i], __ATOMIC_ACQUIRE))
+      break;
+    count++;
+  }
+  if (!count || MmGetAvailablePages() <= MmGetTotalPages() / 16 ||
+      __atomic_load_n(&HalSharedPage->memory_pressure, __ATOMIC_ACQUIRE) !=
+        MIME_MEMORY_NORMAL)
+    return;
+
+  ULONG64 pages[SECTION_FAULT_PAGES];
+  ULONG got = MmAllocateZeroedPages(count, pages, TRUE);
+  ULONG unused = 0;
+  /* Other views can fault the same pages while we zero the batch. */
+  for (ULONG i = 0; i < got; i++) {
+    ULONG64 empty = 0;
+    if (!__atomic_compare_exchange_n(&s->Pages[index + 1 + i], &empty,
+                                     pages[i], FALSE, __ATOMIC_RELEASE,
+                                     __ATOMIC_RELAXED))
+      pages[unused++] = pages[i];
+  }
+  if (unused)
+    MmFreeZeroedPagesQuiet(pages, unused);
+}
+
+static BOOLEAN fast_section_fault(
+  PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page, ULONG64 *pte,
+  ULONG64 v, ULONG protect, BOOLEAN write
+)
 {
     PSECTION section = vad->Section;
     ULONG64 pa;
@@ -2107,12 +2151,13 @@ static BOOLEAN fast_section_fault(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR pag
     }
     __atomic_add_fetch(&as->PageFaults, 1, __ATOMIC_RELAXED);
 
-    /* map only the neighbours whose page is ready already. */
     ULONG_PTR start = page & ~(ULONG_PTR)(SECTION_FAULT_WINDOW - 1), end = start + SECTION_FAULT_WINDOW;
     if (start < vad->StartVa)
         start = vad->StartVa;
     if (end > vad->EndVa)
         end = vad->EndVa;
+    if (write && protect == PAGE_READWRITE)
+      prepare_section_write(vad, page, pte, end);
     ULONG64 *first = pte - ((page - start) >> PAGE_SHIFT);
     for (ULONG_PTR va = start; va < end; va += PAGE_SIZE) {
         ULONG64 *p = first + ((va - start) >> PAGE_SHIFT), w = __atomic_load_n(p, __ATOMIC_RELAXED);
@@ -2129,7 +2174,6 @@ static BOOLEAN fast_section_fault(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR pag
         ULONG64 neighbour = ready | MiSectionPteAttrs(section, wp, ready, TRUE) | MM_PTE_VALID | MM_PTE_PAGE;
         __atomic_compare_exchange_n(p, &w, neighbour, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     }
-    (void)section;
     return TRUE;
 }
 
@@ -2189,8 +2233,11 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
     ULONG protect = (ULONG)((v & MM_SWPTE_PROT_MASK) >> MM_SWPTE_PROT_SHIFT);
     if (!(v & MM_SWPTE_COMMITTED) || (protect & 0xFF) == PAGE_NOACCESS || (protect & PAGE_GUARD))
         return FALSE;
-    if (v & MM_SWPTE_SECTION)
-        return vad->Section && fast_section_fault(as, vad, page, pte, v, image_touch_protect(vad, protect, write));
+    if (v & MM_SWPTE_SECTION) {
+      ULONG prot = image_touch_protect(vad, protect, write);
+      return vad->Section && fast_section_fault(as, vad, page, pte, v,
+                                                prot, write);
+    }
 
     BOOLEAN watch = (vad->Flags & MM_VAD_WRITE_WATCH) != 0;
     ULONG stream = (ULONG)-1;
@@ -2226,7 +2273,7 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
         count++;
     }
     ULONG64 pages[MM_BATCH_PAGES];
-    ULONG got = MmAllocateZeroedPages(count, pages);
+    ULONG got = MmAllocateZeroedPages(count, pages, write);
     if (!got)
         return FALSE;
 

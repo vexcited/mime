@@ -1539,7 +1539,7 @@ void MmFreePages(const ULONG64 *pages, ULONG count);
 void MmFreePagesQuiet(const ULONG64 *pages, ULONG count);
 void MmFreeZeroedPagesQuiet(const ULONG64 *pages, ULONG count);
 #define MM_BATCH_PAGES 128
-ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages); /* up to MM_BATCH_PAGES, returns how many. */
+ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages, BOOLEAN write);
 ULONG64 MmAllocateContiguous(SIZE_T pages); /* zeroed run. */
 void MmFreeContiguous(ULONG64 pa, SIZE_T pages);
 PVOID MiAllocateContiguousMemory(SIZE_T size, PHYSICAL_ADDRESS lowest,
