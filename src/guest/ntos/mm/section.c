@@ -1245,7 +1245,7 @@ static NTSTATUS create_image_section_inner(PFILE_OBJECT file, ULONG flags,
     }
     return status;
   }
-  if (!no_exec && rom && rom->size && rom->genuine) {
+  if (!no_exec && rom && rom->size && rom->genuine && !rom->rom_exports) {
     PSECTION shadowed = nullptr;
     if (NT_SUCCESS(MiTryCreateShadowImageSection(file, rom, flags, &shadowed)) &&
         shadowed) {

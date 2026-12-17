@@ -526,10 +526,17 @@ static void emit_rom_entry(Buf *text, size_t *count, const char *path,
       buf_putc(text, path[i]);
     }
   }
+  /* OpenGL exposes more entry points than the system 1.1 export table.
+   * Keep the publisher's file for reads and use the renderer for imports. */
+  static_assert(MIME_GENUINE_MAX <= UINT16_MAX);
+  const char *leaf = strrchr(path, '\\');
+  unsigned rom_exports =
+    genuine && leaf && !strcasecmp(leaf + 1, "opengl32.dll");
+
   char tail[256];
   int n = snprintf(tail, sizeof(tail),
-    "\"\n.space %zu\n.quad %s, %s, %s\n.long %zu, %u\n",
-    pad, offset, size, genuine_size, genuine, rom_hardware(path));
+    "\"\n.space %zu\n.quad %s, %s, %s\n.short %zu, %u\n.long %u\n",
+    pad, offset, size, genuine_size, genuine, rom_exports, rom_hardware(path));
   if (n < 0 || (size_t)n >= sizeof(tail)) {
     die("rom entry buffer overflow");
   }

@@ -680,7 +680,8 @@ typedef struct MimeRomEntry {
     uint64_t offset; /* from the rom header, page aligned. */
     uint64_t size; /* 0 for a file of the manifest. */
     uint64_t genuine_size;
-    uint32_t genuine; /* One plus the original manifest index, or zero. */
+    uint16_t genuine; /* One plus the original manifest index, or zero. */
+    uint16_t rom_exports; /* Use the ROM image for executable mappings. */
     uint32_t hardware; /* Zero for shared files. */
 } MimeRomEntry;
 
