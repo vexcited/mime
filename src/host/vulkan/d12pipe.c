@@ -455,6 +455,8 @@ static void stage_key(const MvkD12HostStage *s, uint64_t *o0, uint64_t *o1)
     uint64_t h0 = 0xcbf29ce484222325ull, h1 = 0x84222325cbf29ce4ull;
     uint32_t meta[6] = {s->stage, s->dxil_size, s->binding_count, s->sample_count, s->flags, s->inf_nan_widths};
     hash_mix(&h0, &h1, meta, sizeof(meta));
+    if (s->vk_stage == VK_SHADER_STAGE_COMPUTE_BIT)
+      hash_u32(&h0, &h1, DXIL_COMPUTE_REVISION);
     if (s->binding_count && s->bindings)
         hash_mix(&h0, &h1, s->bindings, (size_t)s->binding_count * sizeof(DxbcRootBinding));
     if (s->dxil_size && s->dxil)

@@ -753,10 +753,8 @@ bool video_mirror(MvkConnection *c, VideoSession *s, VideoPicture *p)
     info.usage = VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (v->independent)
-        info.flags |= VK_IMAGE_CREATE_VIDEO_PROFILE_INDEPENDENT_BIT_KHR;
-    else
-        info.pNext = &list;
+    /* A reference-only image must name its decode profile. */
+    info.pNext = &list;
     /* the picture is never accessed by another queue. */
     if (g_create_image(c->device, &info, nullptr, &p->mirror_image) != VK_SUCCESS)
         return false;
@@ -782,6 +780,17 @@ bool video_mirror(MvkConnection *c, VideoSession *s, VideoPicture *p)
     return true;
 }
 
+void video_clear_parameters(MvkConnection *c, VideoSession *s)
+{
+  MvkVideo *v = c->video;
+  if (s->params) {
+    wait_decodes(c);
+    v->fn.destroy_parameters(c->device, s->params, nullptr);
+    s->params = VK_NULL_HANDLE;
+  }
+  s->key_size = 0;
+}
+
 bool video_set_parameters(MvkConnection *c, VideoSession *s, const void *key, uint32_t key_size,
                           const VkVideoSessionParametersCreateInfoKHR *info)
 {
@@ -790,11 +799,7 @@ bool video_set_parameters(MvkConnection *c, VideoSession *s, const void *key, ui
         return true;
     if (key_size > sizeof(s->key))
         return false;
-    if (s->params) {
-        wait_decodes(c);
-        v->fn.destroy_parameters(c->device, s->params, nullptr);
-        s->params = VK_NULL_HANDLE;
-    }
+    video_clear_parameters(c, s);
     VkVideoSessionParametersCreateInfoKHR copy = *info;
     copy.videoSession = s->session;
     if (v->fn.create_parameters(c->device, &copy, nullptr, &s->params) != VK_SUCCESS) {
