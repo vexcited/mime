@@ -46,5 +46,6 @@ void mime_pci_destroy(MimeVm *vm);
 /* one access of a vcpu, false when it is not the bus's. data holds size bytes, read into or written from. */
 bool mime_pci_io(MimeVm *vm, uint16_t port, uint32_t size, bool write, uint8_t *data);
 bool mime_pci_mmio(MimeVm *vm, uint64_t address, uint32_t size, bool write, uint8_t *data);
+bool mime_pci_ecam_info(const MimeVm *vm, uint64_t *base_out, uint32_t *buses_out);
 
 #endif

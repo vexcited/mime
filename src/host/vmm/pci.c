@@ -497,3 +497,32 @@ void mime_pci_destroy(MimeVm *vm)
     free(vm->pci);
     vm->pci = nullptr;
 }
+
+bool mime_pci_ecam_info(const MimeVm *vm, uint64_t *base_out,
+                        uint32_t *buses_out)
+{
+#if defined(__x86_64__)
+  if (!vm || !vm->pci)
+    return false;
+  const MimePciBus *b = vm->pci;
+  for (uint32_t i = 0; i < b->ecam_count; i++) {
+    if (b->ecams[i].segment != 0)
+      continue;
+    uint64_t span = b->ecams[i].end - b->ecams[i].base;
+    uint32_t buses = (uint32_t)(span >> 20);
+    if (!buses)
+      continue;
+    if (base_out)
+      *base_out = b->ecams[i].base;
+    if (buses_out)
+      *buses_out = buses;
+    return true;
+  }
+  return false;
+#else
+  (void)vm;
+  (void)base_out;
+  (void)buses_out;
+  return false;
+#endif
+}
