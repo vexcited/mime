@@ -23,6 +23,7 @@ typedef struct W32VK {
     MvkHeader *Header;
     VK_BLOCK Main;
     VK_BLOCK *Blocks;
+    struct W32VK *Secondary;
 } W32VK;
 
 /* skip unmapping after the process address space is gone. */
@@ -60,7 +61,7 @@ static NTSTATUS alloc_block(VK_BLOCK *b, SIZE_T size)
 static W32VK *process_vk(void)
 {
     W32PROCESS *p = PsGetProcessWin32Process(PsGetCurrentProcess());
-    return p ? p->Vk : nullptr;
+    return p ? __atomic_load_n(&p->Vk, __ATOMIC_ACQUIRE) : nullptr;
 }
 
 static NTSTATUS copy_user_ptr(PVOID *dst, PVOID value)
@@ -72,55 +73,55 @@ static NTSTATUS copy_user_ptr(PVOID *dst, PVOID value)
     return MimeCopyToUser(dst, &value, sizeof(value));
 }
 
+/* DXGI embeds a second Vulkan driver with its own serials and object IDs. */
 NTSTATUS NTAPI NtGdiMimeVkOpen(PVOID *base)
 {
-    NTSTATUS status = STATUS_SUCCESS;
-    UserEnter();
-    W32PROCESS *p = W32GetProcess();
-    W32VK *v = p ? p->Vk : nullptr, *made = nullptr;
-    if (p && !v) {
-        UserLeave();
-        made = W32Alloc(sizeof(W32VK));
-        NTSTATUS allocated = made ? alloc_block(&made->Main, MVK_CONNECTION_SIZE) : STATUS_NO_MEMORY;
-        UserEnter();
-        v = p->Vk;
-        /* another thread of the process connected meanwhile. */
-        if (v || !NT_SUCCESS(allocated)) {
-            if (made && NT_SUCCESS(allocated))
-                free_block(&made->Main, TRUE);
-            if (made)
-                W32Free(made);
-            made = nullptr;
-            if (!v)
-                status = allocated;
-        } else {
-            v = made;
-        }
+  NTSTATUS status = copy_user_ptr(base, nullptr);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  W32VK *v = W32Alloc(sizeof(W32VK));
+  if (!v)
+    return STATUS_NO_MEMORY;
+
+  status = alloc_block(&v->Main, MVK_CONNECTION_SIZE);
+  if (!NT_SUCCESS(status)) {
+    W32Free(v);
+    return status;
+  }
+
+  PVOID user = v->Main.User;
+  UserEnter();
+  W32PROCESS *p = W32GetProcess();
+  W32VK *first = p ? p->Vk : nullptr;
+  ULONG64 connection = 0;
+  if (!p)
+    status = STATUS_NO_MEMORY;
+  else if (first && first->Secondary)
+    status = STATUS_INVALID_DEVICE_STATE;
+  else if (HalMimeHypercall(MIME_HC_VK_OPEN, v->Main.Pa, MVK_CONNECTION_SIZE,
+                            0, 0, 0, 0, &connection) != MIME_HC_STATUS_OK)
+    status = STATUS_DEVICE_NOT_READY;
+
+  if (NT_SUCCESS(status)) {
+    v->Connection = (ULONG)connection;
+    v->Header = v->Main.Kernel;
+    v->Header->secondary = first != nullptr;
+    if (first)
+      __atomic_store_n(&first->Secondary, v, __ATOMIC_RELEASE);
+    else {
+      __atomic_store_n(&p->Vk, v, __ATOMIC_RELEASE);
+      __atomic_add_fetch(&VkProcessCount, 1, __ATOMIC_RELAXED);
     }
-    if (made) {
-        ULONG64 connection = 0;
-        if (HalMimeHypercall(MIME_HC_VK_OPEN, v->Main.Pa, MVK_CONNECTION_SIZE, 0, 0, 0, 0, &connection) !=
-            MIME_HC_STATUS_OK)
-            status = STATUS_DEVICE_NOT_READY;
-        if (NT_SUCCESS(status)) {
-            v->Connection = (ULONG)connection;
-            v->Header = v->Main.Kernel;
-            /* the kick reads it without any lock, see VkFastKick. */
-            __atomic_store_n(&p->Vk, v, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&VkProcessCount, 1, __ATOMIC_RELAXED);
-        } else if (v) {
-            free_block(&v->Main, TRUE);
-            W32Free(v);
-            v = nullptr;
-        }
-    } else if (!p) {
-        status = STATUS_NO_MEMORY;
-    }
-    PVOID user = v ? v->Main.User : nullptr;
-    UserLeave();
-    if (!NT_SUCCESS(status))
-        return status;
-    return copy_user_ptr(base, user);
+  }
+  UserLeave();
+
+  if (!NT_SUCCESS(status)) {
+    free_block(&v->Main, TRUE);
+    W32Free(v);
+    return status;
+  }
+  return copy_user_ptr(base, user);
 }
 
 /* shared process memory for mapped buffers or command streams. */
@@ -176,94 +177,108 @@ NTSTATUS NTAPI NtGdiMimeVkFree(PVOID base)
     return status;
 }
 
-/*
- * the kick only wakes the host's thread for the connection, so the kernel asks for it before it takes any lock, with
- * interrupts off. the connection outlives every thread of its process.
- */
+/* Both connections outlive every thread in the process. */
+static void kick(W32VK *v, BOOLEAN fast)
+{
+  for (; v; v = __atomic_load_n(&v->Secondary, __ATOMIC_ACQUIRE)) {
+    MvkHeader *h = v->Header;
+    if (!__atomic_load_n(&h->host_idle, __ATOMIC_ACQUIRE))
+      continue;
+    if (__atomic_load_n(&h->put, __ATOMIC_ACQUIRE) ==
+        __atomic_load_n(&h->get, __ATOMIC_ACQUIRE))
+      continue;
+    if (fast)
+      HalMimeHypercall(MIME_HC_VK_KICK, v->Connection, 0, 0, 0, 0, 0, nullptr);
+    else
+      HalMimeHypercallUnlocked(MIME_HC_VK_KICK, v->Connection, 0, 0, 0, 0, 0,
+                               nullptr);
+  }
+}
+
 BOOLEAN VkFastKick(ULONG64 *result)
 {
-    W32PROCESS *p = PsGetProcessWin32Process(PsGetCurrentProcess());
-    W32VK *v = p ? __atomic_load_n(&p->Vk, __ATOMIC_ACQUIRE) : nullptr;
-    if (!v)
-        return FALSE;
-    if (__atomic_load_n(&v->Header->host_idle, __ATOMIC_ACQUIRE))
-        HalMimeHypercall(MIME_HC_VK_KICK, v->Connection, 0, 0, 0, 0, 0, nullptr);
-    *result = STATUS_SUCCESS;
-    return TRUE;
+  W32VK *v = process_vk();
+  if (!v)
+    return FALSE;
+  kick(v, TRUE);
+  *result = STATUS_SUCCESS;
+  return TRUE;
 }
 
 NTSTATUS NTAPI NtGdiMimeVkKick(void)
 {
-    W32VK *v = process_vk();
-    if (!v)
-        return STATUS_INVALID_DEVICE_STATE;
-    /* the host only wakes its thread for the connection, which needs nothing the kernel lock guards. */
-    if (__atomic_load_n(&v->Header->host_idle, __ATOMIC_ACQUIRE))
-        HalMimeHypercallUnlocked(MIME_HC_VK_KICK, v->Connection, 0, 0, 0, 0, 0, nullptr);
-    return STATUS_SUCCESS;
+  W32VK *v = process_vk();
+  if (!v)
+    return STATUS_INVALID_DEVICE_STATE;
+  kick(v, FALSE);
+  return STATUS_SUCCESS;
 }
 
 /* wait for the host count of reached semaphore values to change. */
-static NTSTATUS wait_events(MvkHeader *h, ULONG64 seen, ULONG timeout_ms)
+static NTSTATUS wait_events(MvkHeader *h, ULONG64 seen, ULONG timeout_100ns)
 {
-    PKEVENT event = HalMimeGetGpuEvent();
-    ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_ms * 10000;
-    ULONG sleeps = 0;
-    for (;;) {
-        if (__atomic_load_n(&h->events, __ATOMIC_ACQUIRE) != seen)
-            return STATUS_SUCCESS;
-        if (h->lost)
-            return STATUS_DEVICE_REMOVED;
-        KeClearEvent(event);
-        if (__atomic_load_n(&h->events, __ATOMIC_SEQ_CST) != seen)
-            return STATUS_SUCCESS;
-        if (timeout_ms != 0xFFFFFFFF && KeQueryInterruptTime() >= deadline)
-            return STATUS_TIMEOUT;
-        LARGE_INTEGER t = {.QuadPart = sleeps < 4 ? -5000 : -100000};
-        NTSTATUS s = KeWaitForSingleObject(event, UserRequest, UserMode, FALSE, &t);
-        if (s != STATUS_SUCCESS && s != STATUS_TIMEOUT)
-            return s;
-        if (s == STATUS_TIMEOUT)
-            sleeps++;
-    }
+  PKEVENT event = HalMimeGetGpuEvent();
+  ULONG64 deadline = timeout_100ns == 0xFFFFFFFF ? UINT64_MAX
+    : KeQueryInterruptTime() + timeout_100ns;
+  ULONG sleeps = 0;
+  for (;;) {
+    if (__atomic_load_n(&h->events, __ATOMIC_ACQUIRE) != seen)
+      return STATUS_SUCCESS;
+    if (h->lost)
+      return STATUS_DEVICE_REMOVED;
+    KeClearEvent(event);
+    if (__atomic_load_n(&h->events, __ATOMIC_SEQ_CST) != seen)
+      return STATUS_SUCCESS;
+
+    NTSTATUS s = GpuWaitEvent(event, deadline, &sleeps);
+    if (s != STATUS_SUCCESS)
+      return s;
+  }
 }
 
 /*
- * wait for the host to execute serial. it interrupts when done passes wait_serial; a short timeout covers another
- * thread clearing the shared event. MVK_WAIT_EVENTS instead waits for the reached-semaphore count.
+ * Wait for the host to execute serial. It interrupts when done passes
+ * wait_serial. MVK_WAIT_EVENTS waits for the reached-semaphore count.
  */
-NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_ms)
+NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_100ns)
 {
-    W32VK *v = process_vk();
-    if (!v)
-        return STATUS_INVALID_DEVICE_STATE;
-    MvkHeader *h = v->Header;
-    if (serial & MVK_WAIT_EVENTS)
-        return wait_events(h, serial & ~MVK_WAIT_EVENTS, timeout_ms);
-    PKEVENT event = HalMimeGetGpuEvent();
-    ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_ms * 10000;
-    ULONG sleeps = 0;
-    for (;;) {
-        if (__atomic_load_n(&h->done, __ATOMIC_ACQUIRE) >= serial)
-            break;
-        if (h->lost)
-            return STATUS_DEVICE_REMOVED;
-        KeClearEvent(event);
-        __atomic_store_n(&h->wait_serial, serial, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&h->done, __ATOMIC_SEQ_CST) >= serial)
-            break;
-        if (timeout_ms != 0xFFFFFFFF && KeQueryInterruptTime() >= deadline)
-            return STATUS_TIMEOUT;
-        LARGE_INTEGER t = {.QuadPart = sleeps < 4 ? -2500 : -10000};
-        NTSTATUS s = KeWaitForSingleObject(event, UserRequest, UserMode, FALSE, &t);
-        if (s != STATUS_SUCCESS && s != STATUS_TIMEOUT)
-            return s;
-        if (s == STATUS_TIMEOUT)
-            sleeps++;
+  W32VK *v = process_vk();
+  if (v && (serial & MVK_WAIT_SECONDARY)) {
+    v = __atomic_load_n(&v->Secondary, __ATOMIC_ACQUIRE);
+    serial &= ~MVK_WAIT_SECONDARY;
+  }
+  if (!v)
+    return STATUS_INVALID_DEVICE_STATE;
+
+  MvkHeader *h = v->Header;
+  if (serial & MVK_WAIT_EVENTS)
+    return wait_events(h, serial & ~MVK_WAIT_EVENTS, timeout_100ns);
+
+  PKEVENT event = HalMimeGetGpuEvent();
+  ULONG64 deadline = timeout_100ns == 0xFFFFFFFF ? UINT64_MAX
+    : KeQueryInterruptTime() + timeout_100ns;
+  ULONG sleeps = 0;
+  NTSTATUS status = STATUS_SUCCESS;
+  for (;;) {
+    if (__atomic_load_n(&h->done, __ATOMIC_ACQUIRE) >= serial)
+      break;
+    if (h->lost) {
+      status = STATUS_DEVICE_REMOVED;
+      break;
     }
-    ULONG64 expected = serial;
-    __atomic_compare_exchange_n(&h->wait_serial, &expected, 0, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    return STATUS_SUCCESS;
+    KeClearEvent(event);
+    __atomic_store_n(&h->wait_serial, serial, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&h->done, __ATOMIC_SEQ_CST) >= serial)
+      break;
+
+    status = GpuWaitEvent(event, deadline, &sleeps);
+    if (status != STATUS_SUCCESS)
+      break;
+  }
+  ULONG64 expected = serial;
+  __atomic_compare_exchange_n(&h->wait_serial, &expected, 0, FALSE,
+                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+  return status;
 }
 
 /* close returns only after the host stops using the memory. */
@@ -272,6 +287,13 @@ void VkFreeProcess(W32PROCESS *p)
     W32VK *v = p->Vk;
     if (!v)
         return;
+    if (v->Secondary) {
+        W32VK *other = v->Secondary;
+        HalMimeHypercallUnlocked(MIME_HC_VK_CLOSE, other->Connection,
+                                 0, 0, 0, 0, 0, nullptr);
+        free_block(&other->Main, FALSE);
+        W32Free(other);
+    }
     HalMimeHypercallUnlocked(MIME_HC_VK_CLOSE, v->Connection, 0, 0, 0, 0, 0, nullptr);
     while (v->Blocks) {
         VK_BLOCK *b = v->Blocks;

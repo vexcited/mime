@@ -181,38 +181,61 @@ NTSTATUS NTAPI NtGdiMimeGpuKick(void)
     return STATUS_SUCCESS;
 }
 
-/*
- * the host raises its interrupt when done_fence passes wait_fence. the short timeout covers a wakeup lost to
- * another thread clearing the shared event.
- */
-NTSTATUS NTAPI NtGdiMimeGpuWait(ULONG64 fence, ULONG timeout_ms)
+NTSTATUS GpuWaitEvent(PKEVENT event, ULONG64 deadline, ULONG *sleeps)
 {
-    W32GPU *g = process_gpu();
-    if (!g)
-        return STATUS_INVALID_DEVICE_STATE;
-    MimeGpuHeader *h = g->Header;
-    PKEVENT event = HalMimeGetGpuEvent();
-    ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_ms * 10000;
-    for (;;) {
-        if (__atomic_load_n(&h->done_fence, __ATOMIC_ACQUIRE) >= fence)
-            break;
-        if (h->lost)
-            return STATUS_DEVICE_REMOVED;
-        KeClearEvent(event);
-        __atomic_store_n(&h->wait_fence, fence, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&h->done_fence, __ATOMIC_SEQ_CST) >= fence)
-            break;
-        ULONGLONG now = KeQueryInterruptTime();
-        if (timeout_ms != 0xFFFFFFFF && now >= deadline)
-            return STATUS_TIMEOUT;
-        LARGE_INTEGER t = {.QuadPart = -100000}; /* 10 ms. */
-        NTSTATUS s = KeWaitForSingleObject(event, UserRequest, UserMode, FALSE, &t);
-        if (s != STATUS_SUCCESS && s != STATUS_TIMEOUT)
-            return s;
-    }
-    ULONG64 expected = fence;
-    __atomic_compare_exchange_n(&h->wait_fence, &expected, 0, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+  ULONG64 now = KeQueryInterruptTime();
+  if (now >= deadline)
+    return STATUS_TIMEOUT;
+
+  /* Another thread can clear the shared event before this wait starts. */
+  ULONG64 delay = *sleeps < 4 ? 5000 : 100000;
+  if (delay > deadline - now)
+    delay = deadline - now;
+
+  /* A user wait rounds this internal GPU timeout to a process clock tick. */
+  if (PsIsThreadTerminating(PsGetCurrentThread()))
+    return STATUS_THREAD_IS_TERMINATING;
+
+  LARGE_INTEGER t = {.QuadPart = -(LONGLONG)delay};
+  NTSTATUS s = KeWaitForSingleObject(event, Executive, KernelMode, FALSE, &t);
+  if (s == STATUS_TIMEOUT) {
+    (*sleeps)++;
     return STATUS_SUCCESS;
+  }
+  return s;
+}
+
+NTSTATUS NTAPI NtGdiMimeGpuWait(ULONG64 fence, ULONG timeout_100ns)
+{
+  W32GPU *g = process_gpu();
+  if (!g)
+    return STATUS_INVALID_DEVICE_STATE;
+
+  MimeGpuHeader *h = g->Header;
+  PKEVENT event = HalMimeGetGpuEvent();
+  ULONG64 deadline = KeQueryInterruptTime() + timeout_100ns;
+  ULONG sleeps = 0;
+  NTSTATUS status = STATUS_SUCCESS;
+
+  while (__atomic_load_n(&h->done_fence, __ATOMIC_ACQUIRE) < fence) {
+    if (h->lost) {
+      status = STATUS_DEVICE_REMOVED;
+      break;
+    }
+    KeClearEvent(event);
+    __atomic_store_n(&h->wait_fence, fence, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&h->done_fence, __ATOMIC_SEQ_CST) >= fence)
+      break;
+
+    status = GpuWaitEvent(event, deadline, &sleeps);
+    if (status != STATUS_SUCCESS)
+      break;
+  }
+
+  ULONG64 expected = fence;
+  __atomic_compare_exchange_n(&h->wait_fence, &expected, 0, FALSE,
+                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+  return status;
 }
 
 /* the host window and the part of its surface the dc's window covers, nothing while hidden. */
