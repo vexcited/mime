@@ -1497,7 +1497,8 @@ void WndSetPos(WND *w, WND *after_wnd, LONG x, LONG y, LONG cx, LONG cy, UINT fl
         BOOLEAN changed = moved || sized || (pos.flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW | SWP_FRAMECHANGED)) ||
                           !(pos.flags & SWP_NOZORDER);
         WND *top = WndTopLevel(w);
-        if (changed && copy_bits && visible && top->Surface && top->Surface->Bpp == 32) {
+        if (changed && copy_bits && (pos.flags & SWP_NOZORDER) && visible &&
+            top->Surface && top->Surface->Bpp == 32) {
             LONG dx = w->WindowRect.left - old_screen.left, dy = w->WindowRect.top - old_screen.top;
             REGION new_vis, kept;
             RgnInit(&new_vis);
@@ -1524,12 +1525,10 @@ void WndSetPos(WND *w, WND *after_wnd, LONG x, LONG y, LONG cx, LONG cy, UINT fl
             RgnFree(&kept);
             RgnFree(&new_vis);
         } else if (changed) {
-            /*
-             * the parent draws again what the window uncovered, not what it still covers: a combo box of user32
-             * takes the height of its field, draws itself at once with UpdateWindow, and is not drawn again after
-             * its parent.
-             */
-            if (was_visible && visible && !(w->ExStyle & WS_EX_TRANSPARENT) && w->Parent && w->Parent != g_desktop) {
+            /* Lowering a child can expose siblings inside its new bounds. */
+            if (was_visible && visible && (pos.flags & SWP_NOZORDER) &&
+                !(w->ExStyle & WS_EX_TRANSPARENT) && w->Parent &&
+                w->Parent != g_desktop) {
                 REGION left;
                 RgnInit(&left);
                 RgnSetRect(&left, &old_screen);

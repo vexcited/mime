@@ -1367,8 +1367,10 @@ static void hold_area(WND *top, WND *w, MIME_PRESENT_LAYER *out)
     shown.bottom = W32Min(shown.bottom, height);
     BOOLEAN shrank = !RectEmpty(&now) && now.left == shown.left && now.top == shown.top && now.right <= shown.right &&
                      now.bottom <= shown.bottom && !same_rect(&now, &shown);
-    BOOLEAN grew = !RectEmpty(&now) && !RectEmpty(&shown) && now.left == shown.left && now.top == shown.top &&
-                   now.right >= shown.right && now.bottom >= shown.bottom && !same_rect(&now, &shown);
+    BOOLEAN grew = w != top && !RectEmpty(&now) && !RectEmpty(&shown) &&
+      now.left == shown.left && now.top == shown.top &&
+      now.right >= shown.right && now.bottom >= shown.bottom &&
+      !same_rect(&now, &shown);
     ULONGLONG time = KeQueryInterruptTime();
     if (h && h->Grew && time >= h->Until)
         grew = FALSE;
