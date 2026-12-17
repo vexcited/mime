@@ -11,7 +11,7 @@ NTSYSCALLAPI NTSTATUS NTAPI NtGdiMimeVkOpen(PVOID *base);
 NTSYSCALLAPI NTSTATUS NTAPI NtGdiMimeVkAlloc(SIZE_T size, PVOID *base, PULONG64 pa);
 NTSYSCALLAPI NTSTATUS NTAPI NtGdiMimeVkFree(PVOID base);
 NTSYSCALLAPI NTSTATUS NTAPI NtGdiMimeVkKick(void);
-NTSYSCALLAPI NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_ms);
+NTSYSCALLAPI NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_100ns);
 
 #ifndef MVK_EMBEDDED
 int _fltused = 0x9875;
@@ -24,6 +24,7 @@ static SRWLOCK g_connect_lock = SRWLOCK_INIT;
 static SRWLOCK g_ring_lock = SRWLOCK_INIT;
 static SRWLOCK g_reply_lock = SRWLOCK_INIT;
 static uint64_t g_serial;
+static uint64_t g_wait_flags;
 static DWORD g_tls = TLS_OUT_OF_INDEXES;
 
 void mvk_log(const char *fmt, ...)
@@ -42,8 +43,18 @@ void mvk_log(const char *fmt, ...)
 
 BOOL mvk_connect(void)
 {
-    if (g_header)
+    if (__atomic_load_n(&g_header, __ATOMIC_ACQUIRE))
         return TRUE;
+    /* The ring and its object IDs live until process exit. */
+    HMODULE self;
+#ifdef MVK_EMBEDDED
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"dxgi.dll", &self))
+#else
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            (PCWSTR)mvk_connect, &self))
+#endif
+        return FALSE;
     AcquireSRWLockExclusive(&g_connect_lock);
     if (!g_header) {
         PVOID base = nullptr;
@@ -51,6 +62,9 @@ BOOL mvk_connect(void)
             g_base = base;
             g_ring = g_base + MVK_RING_OFFSET;
             g_reply = g_base + MVK_REPLY_OFFSET;
+            if (((MvkHeader *)base)->secondary)
+                g_wait_flags = MVK_WAIT_SECONDARY;
+            ((MvkHeader *)base)->reader_slots = MVK_STREAM_READERS;
             g_tls = TlsAlloc();
             __atomic_store_n(&g_header, (MvkHeader *)g_base, __ATOMIC_RELEASE);
         }
@@ -212,18 +226,18 @@ MvkEncoder *mvk_call_begin(uint32_t op)
     s->enc = (MvkEncoder){s->buffer, s->buffer, s->buffer + s->size, 0, nullptr, grow};
     MvkCallHeader *h = mvk_reserve(&s->enc, sizeof(MvkCallHeader), 8);
     h->op = op;
+    h->device = 0;
     return &s->enc;
 }
 
 /* waits for room in the ring, and wakes the host when it sleeps. */
-static uint64_t submit(MvkEncoder *e, uint32_t reply, uint32_t reply_size)
+static uint64_t submit(MvkEncoder *e, uint32_t reply)
 {
     mvk_align(e, 8);
     uint32_t size = (uint32_t)(e->p - e->start);
     MvkCallHeader *h = (MvkCallHeader *)e->start;
     h->size = size;
     h->reply = reply;
-    h->reply_size = reply_size;
     AcquireSRWLockExclusive(&g_ring_lock);
     uint64_t serial = ++g_serial;
     h->serial = serial;
@@ -262,17 +276,18 @@ static uint64_t submit(MvkEncoder *e, uint32_t reply, uint32_t reply_size)
     return serial;
 }
 
-void mvk_call_end(MvkEncoder *e)
+uint64_t mvk_call_end(MvkEncoder *e)
 {
-    if (!e)
-        return;
-    if (e->overflow) {
-        mvk_log("vulkan: call too large for the ring");
-        return;
-    }
-    submit(e, MVK_NO_REPLY, 0);
-    if (g_deferred)
-        release_deferred(FALSE);
+  if (!e)
+    return 0;
+  if (e->overflow) {
+    mvk_log("vulkan: call too large for the ring");
+    return 0;
+  }
+  uint64_t serial = submit(e, MVK_NO_REPLY);
+  if (g_deferred)
+    release_deferred(FALSE);
+  return serial;
 }
 
 uint64_t mvk_last_serial(void)
@@ -289,7 +304,7 @@ void mvk_wait_serial(uint64_t serial)
         mvk_spin(i);
     }
     while (__atomic_load_n(&g_header->done, __ATOMIC_ACQUIRE) < serial && !g_header->lost)
-        NtGdiMimeVkWait(serial, 0xFFFFFFFF);
+        NtGdiMimeVkWait(g_wait_flags | serial, 0xFFFFFFFF);
 }
 
 /* how many watched semaphores the host saw reach their values. */
@@ -310,29 +325,62 @@ void mvk_wait_events_leave(void)
         __atomic_sub_fetch(&g_header->wait_events, 1, __ATOMIC_RELEASE);
 }
 
-/* FALSE when no event ended the wait: the time ran out or the connection is lost. */
-BOOL mvk_wait_events(uint64_t seen, ULONG timeout_ms, BOOL spin)
+/* GetTickCount64 can stay unchanged for an entire display frame. */
+static uint64_t counter_100ns(void)
 {
-    /* a short spin catches work about to finish without sleeping. */
-    for (unsigned i = 0; i < (spin ? 20000u : 1u); i++) {
-        if (g_header->lost)
-            return FALSE;
-        if (__atomic_load_n(&g_header->events, __ATOMIC_ACQUIRE) != seen)
-            return TRUE;
-        mvk_spin(i);
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  uint64_t ticks = now.QuadPart;
+  uint64_t freq = USER_SHARED_DATA->QpcFrequency;
+  if (freq == 10000000)
+    return ticks;
+  return ticks / freq * 10000000 + (ticks % freq) * 10000000 / freq;
+}
+
+uint64_t mvk_deadline(uint64_t timeout_ns)
+{
+  if (!timeout_ns || timeout_ns == UINT64_MAX)
+    return timeout_ns;
+  return counter_100ns() + timeout_ns / 100 + (timeout_ns % 100 != 0);
+}
+
+uint64_t mvk_remaining(uint64_t deadline)
+{
+  if (!deadline || deadline == UINT64_MAX)
+    return deadline;
+  uint64_t now = counter_100ns();
+  return now < deadline ? deadline - now : 0;
+}
+
+BOOL mvk_wait_events(uint64_t seen, uint64_t deadline, ULONG max_ms, BOOL spin)
+{
+  for (unsigned i = 0;; i++) {
+    if (g_header->lost)
+      return FALSE;
+    if (__atomic_load_n(&g_header->events, __ATOMIC_ACQUIRE) != seen)
+      return TRUE;
+
+    if (!(i & 31)) {
+      uint64_t left = mvk_remaining(deadline);
+      if (!left)
+        return FALSE;
+      /* Keep only very short tails here and recheck for a lost device. */
+      if (left >= 500 && (!spin || i >= 20000)) {
+        uint64_t cap = (uint64_t)max_ms * 10000;
+        ULONG ticks = left > cap ? (ULONG)cap : (ULONG)left;
+        uint64_t wait = g_wait_flags | MVK_WAIT_EVENTS | seen;
+        return NtGdiMimeVkWait(wait, ticks) == STATUS_SUCCESS;
+      }
     }
-    return NtGdiMimeVkWait(MVK_WAIT_EVENTS | seen, timeout_ms) == STATUS_SUCCESS;
+    mvk_spin(i);
+  }
 }
 
 static MvkDecoder g_reply_decoder;
 
-/* there is one reply slot: a thread holds it from its query until it read the reply. */
-MvkDecoder *mvk_call_wait(MvkEncoder *e)
+static MvkDecoder *read_reply(MvkEncoder *e)
 {
-    if (!e || e->overflow)
-        return nullptr;
-    AcquireSRWLockExclusive(&g_reply_lock);
-    uint64_t serial = submit(e, 0, MVK_REPLY_SIZE);
+    uint64_t serial = submit(e, 0);
     mvk_wait_serial(serial);
     uint32_t status = 1;
     memcpy(&status, g_reply, 4);
@@ -342,6 +390,23 @@ MvkDecoder *mvk_call_wait(MvkEncoder *e)
     }
     g_reply_decoder = (MvkDecoder){g_reply, g_reply + 8, g_reply + MVK_REPLY_SIZE, 0, nullptr, nullptr, 0, 0};
     return &g_reply_decoder;
+}
+
+/* The caller holds the reply slot until it has read the reply. */
+MvkDecoder *mvk_call_wait(MvkEncoder *e)
+{
+  if (!e || e->overflow)
+    return nullptr;
+  AcquireSRWLockExclusive(&g_reply_lock);
+  return read_reply(e);
+}
+
+/* A fence poll must not queue behind a blocking device wait. */
+MvkDecoder *mvk_call_try_wait(MvkEncoder *e)
+{
+  if (!e || e->overflow || !TryAcquireSRWLockExclusive(&g_reply_lock))
+    return nullptr;
+  return read_reply(e);
 }
 
 void mvk_call_done(MvkDecoder *d)
@@ -428,6 +493,20 @@ volatile uint64_t *mvk_mirrors(void) { return g_header ? g_header->mirror : null
 uint64_t mvk_done_serial(void)
 {
     return g_header ? __atomic_load_n(&g_header->done, __ATOMIC_ACQUIRE) : 0;
+}
+
+BOOL mvk_can_segment(void)
+{
+  return g_header->segmented_recording != 0;
+}
+
+BOOL mvk_stream_ready(uint64_t serial, uint64_t done)
+{
+  /* The host publishes the reader before acknowledging the ring call. */
+  if (serial > done)
+    return FALSE;
+  volatile uint64_t *slot = &g_header->reading[serial % MVK_STREAM_READERS];
+  return __atomic_load_n(slot, __ATOMIC_ACQUIRE) != serial;
 }
 
 BOOL mvk_lost(void)

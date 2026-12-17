@@ -10,7 +10,7 @@
 VKAPI_ATTR VkResult VKAPI_CALL vkMxVideoGetCaps(VkDevice device, uint32_t *count, MvkVideoCaps *caps, uint32_t capacity)
 {
     *count = 0;
-    MvkEncoder *e = mvk_call_begin(MVK_OP_VIDEO_CAPS);
+    MvkEncoder *e = mvk_device_begin(device, MVK_OP_VIDEO_CAPS);
     MvkDecoder *d = mvk_call_wait(e);
     if (!d)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -30,7 +30,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxVideoGetCaps(VkDevice device, uint32_t *count
 VKAPI_ATTR VkResult VKAPI_CALL vkMxVideoCreateSession(VkDevice device, const MvkVideoSessionInfo *info, uint64_t *session)
 {
     uint64_t id = mvk_new_id();
-    MvkEncoder *e = mvk_call_begin(MVK_OP_VIDEO_CREATE);
+    MvkEncoder *e = mvk_device_begin(device, MVK_OP_VIDEO_CREATE);
     mvk_put_u64(e, id);
     mvk_put_u32(e, info->codec);
     mvk_put_u32(e, info->profile);
@@ -50,7 +50,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxVideoCreateSession(VkDevice device, const Mvk
 
 VKAPI_ATTR void VKAPI_CALL vkMxVideoDestroySession(VkDevice device, uint64_t session)
 {
-    MvkEncoder *e = mvk_call_begin(MVK_OP_VIDEO_DESTROY);
+    MvkEncoder *e = mvk_device_begin(device, MVK_OP_VIDEO_DESTROY);
     mvk_put_u64(e, session);
     mvk_call_end(e);
     mvk_free_id(session);
@@ -60,7 +60,7 @@ VKAPI_ATTR void VKAPI_CALL vkMxVideoDestroySession(VkDevice device, uint64_t ses
 VKAPI_ATTR VkResult VKAPI_CALL vkMxVideoDecode(VkDevice device, const MvkVideoDecodeInfo *info, uint64_t picture_image,
                                                  uint32_t picture_layer)
 {
-    MvkEncoder *e = mvk_call_begin(MVK_OP_VIDEO_DECODE);
+    MvkEncoder *e = mvk_device_begin(device, MVK_OP_VIDEO_DECODE);
     if (!e)
         return VK_ERROR_INITIALIZATION_FAILED;
     mvk_put_u64(e, info->session);

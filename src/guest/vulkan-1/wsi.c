@@ -243,7 +243,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwa
         if (x->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
             list = (const VkImageFormatListCreateInfo *)x;
 
-    MvkEncoder *e = mvk_call_begin(MVK_OP_CREATE_SWAPCHAIN);
+    MvkEncoder *e = mvk_device_begin(device, MVK_OP_CREATE_SWAPCHAIN);
     mvk_put_u64(e, device->obj.id);
     mvk_put_u64(e, s->id);
     mvk_put_u32(e, info->flags);
@@ -287,7 +287,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR
     MvkSwapchain *s = swapchain_of(swapchain);
     if (!s)
         return;
-    MvkEncoder *e = mvk_call_begin(MVK_OP_DESTROY_SWAPCHAIN);
+    MvkEncoder *e = mvk_device_begin(device, MVK_OP_DESTROY_SWAPCHAIN);
     mvk_put_u64(e, s->id);
     mvk_call_end(e);
     for (uint32_t i = 0; i < s->count; i++)
@@ -335,7 +335,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice device, VkSwapchai
     }
     s->acquired[i] = TRUE;
     s->next = (i + 1) % s->count;
-    MvkEncoder *e = mvk_call_begin(MVK_OP_ACQUIRE_IMAGE);
+    MvkEncoder *e = mvk_device_begin(device, MVK_OP_ACQUIRE_IMAGE);
     mvk_put_u64(e, s->id);
     mvk_put_u32(e, i);
     mvk_put_u64(e, (uint64_t)semaphore);
@@ -361,7 +361,7 @@ static void target(HWND hwnd, MIME_PRESENT_LAYER *layer)
 
 VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info)
 {
-    MvkEncoder *e = mvk_call_begin(MVK_OP_PRESENT);
+    MvkEncoder *e = mvk_device_begin(queue->device, MVK_OP_PRESENT);
     mvk_put_u64(e, queue->obj.id);
     mvk_put_u32(e, info->waitSemaphoreCount);
     for (uint32_t i = 0; i < info->waitSemaphoreCount; i++)
@@ -410,7 +410,7 @@ VKAPI_ATTR void VKAPI_CALL vkSetHdrMetadataEXT(VkDevice device, uint32_t count, 
                        m->displayPrimaryGreen.y, m->displayPrimaryBlue.x, m->displayPrimaryBlue.y,
                        m->whitePoint.x,          m->whitePoint.y,         m->maxLuminance,
                        m->minLuminance,          m->maxContentLightLevel, m->maxFrameAverageLightLevel};
-        MvkEncoder *e = mvk_call_begin(MVK_OP_HDR_METADATA);
+        MvkEncoder *e = mvk_device_begin(device, MVK_OP_HDR_METADATA);
         mvk_put_u64(e, swapchain_of(swapchains[i])->id);
         mvk_put_bytes(e, v, sizeof(v));
         mvk_call_end(e);

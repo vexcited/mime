@@ -1,12 +1,3 @@
-/*
- * Vulkan wire protocol shared by guest vulkan-1.dll and the host. each process has a contiguous guest-memory
- * connection with a header, call ring and reply space, accessed directly by the host. calls run in ring
- * order. guest-assigned object ids mean creations never wait for the host; queries wait for replies. command
- * buffers are transferred as complete streams when ended.
- *
- * items use natural alignment: scalars at their width, handles as 64-bit ids, structs member by member,
- * pointed data after a presence word. pNext chains use sType tags and end with zero sType.
- */
 #ifndef MIME_MVK_WIRE_H
 #define MIME_MVK_WIRE_H
 
@@ -27,7 +18,14 @@ size_t strlen(const char *s);
 #endif
 #include <vulkan/vulkan_core.h>
 
-#define MVK_CONNECTION_SIZE (32u << 20) /* the header, the call ring, then reply space. */
+/* Each driver has a private ring and reply slot in shared memory.
+ * Calls run in ring order. Guest IDs let creation proceed without waiting
+ * for a reply. Large command buffers can stream while recording continues.
+ *
+ * Scalars use natural alignment. Handles are 64-bit IDs. Structures
+ * travel member by member. A presence word precedes pointed data.
+ * Each pNext chain ends with a zero sType. */
+#define MVK_CONNECTION_SIZE (32u << 20)
 #define MVK_HEADER_SIZE 4096u
 #define MVK_RING_OFFSET MVK_HEADER_SIZE
 #define MVK_RING_SIZE (16u << 20)
@@ -36,40 +34,46 @@ size_t strlen(const char *s);
 #define MVK_MAX_CALL (MVK_RING_SIZE / 2)
 
 #define MVK_MIRRORS 384
+#define MVK_STREAM_READERS 64
 
 typedef struct MvkHeader {
     /* written by the guest. */
     volatile uint64_t put;         /* bytes written to the ring since creation. */
     volatile uint64_t wait_serial; /* a thread sleeps until done reaches this, 0 when none. */
     volatile uint32_t wait_events; /* threads sleeping on mirrored semaphore progress. */
-    uint32_t guest_pad_lo;
-    uint64_t guest_pad[5];
+    uint32_t secondary;
+    uint64_t reader_slots;
+    uint64_t guest_pad[4];
     /* written by the host. */
     volatile uint64_t get;         /* bytes run. */
     volatile uint64_t done;        /* serial of the last call run. */
     volatile uint32_t host_idle;   /* the host sleeps until kicked. */
     volatile uint32_t lost;        /* the host stopped running this connection after an error. */
     volatile uint64_t events;      /* counts the watched semaphores that reached their values. */
-    uint64_t host_pad[4];
+    uint64_t segmented_recording;
+    uint64_t host_pad[3];
     /* mirrored timeline values advance with the host and never run ahead. */
     volatile uint64_t mirror[MVK_MIRRORS];
+    /* Recording workers can still be reading a stream after done advances. */
+    volatile uint64_t reading[MVK_STREAM_READERS];
 } MvkHeader;
 
 _Static_assert(sizeof(MvkHeader) <= MVK_HEADER_SIZE, "the header fits its page");
 
 /* NtGdiMimeVkWait with this serial bit waits for events to differ from the remaining bits. */
 #define MVK_WAIT_EVENTS (1ull << 63)
+#define MVK_WAIT_SECONDARY (1ull << 62)
 
 /*
- * calls contain a header followed by arguments. serial counts calls; reply_offset locates any expected result
- * in reply space.
+ * Generated calls start with their Vulkan dispatch handle. Handwritten calls
+ * carry the device in the header since their first argument can be omitted.
  */
 typedef struct MvkCallHeader {
     uint32_t op;
     uint32_t size;      /* bytes, header included, multiple of 8. */
     uint64_t serial;
     uint32_t reply;     /* offset in the reply space, or MVK_NO_REPLY. */
-    uint32_t reply_size;
+    uint32_t device;    /* Device ID for calls without a dispatch handle. */
 } MvkCallHeader;
 
 #define MVK_NO_REPLY 0xFFFFFFFFu
@@ -141,14 +145,20 @@ enum {
     MVK_OP_HAND_END,
 };
 
-/* the stream of a command buffer: chunks of guest memory linked by guest physical address. */
+/* Chunks are linked by guest physical address. */
 #define MVK_STREAM_CHUNK (64u << 10)
+#define MVK_STREAM_MAX (1ull << 31)
 #define MVK_RECORD_PARALLEL_BIT (1ull << 63)
+#define MVK_RECORD_MORE_BIT (1ull << 62)
+#define MVK_RECORD_CONTINUE_BIT (1ull << 61)
+#define MVK_RECORD_ABORT_BIT (1ull << 60)
+#define MVK_RECORD_SEGMENTS \
+  (MVK_RECORD_MORE_BIT | MVK_RECORD_CONTINUE_BIT | MVK_RECORD_ABORT_BIT)
 #define MVK_CHUNK_SPANNED 1u
 typedef struct MvkStreamChunk {
-    uint64_t next_pa; /* 0 at the end. */
-    uint32_t used;    /* bytes of commands after this header. */
-    uint32_t pad;
+  uint64_t next_pa;
+  uint32_t used;
+  uint32_t flags;
 } MvkStreamChunk;
 
 /* stream command opcode and byte size, including this header, aligned to 8 bytes. */
@@ -156,6 +166,114 @@ typedef struct MvkStreamCommand {
     uint32_t op;
     uint32_t size;
 } MvkStreamCommand;
+
+typedef struct MvkPushConstants {
+  uint64_t layout;
+  uint32_t stages;
+  uint32_t offset;
+  uint32_t size;
+  uint32_t pad;
+  uint64_t blob_size;
+} MvkPushConstants;
+
+_Static_assert(sizeof(MvkPushConstants) == 32, "push constant wire size");
+
+/* One binding with all four arrays present. Only handles align to 8. */
+typedef struct MvkVertexBinding {
+  uint32_t first, count;
+  uint32_t has_buffers, pad;
+  uint64_t buffer;
+  uint32_t has_offsets;
+  uint64_t offset;
+  uint32_t has_sizes;
+  uint64_t size;
+  uint32_t has_strides;
+  uint64_t stride;
+  uint32_t tail;
+} __attribute__((packed)) MvkVertexBinding;
+
+_Static_assert(sizeof(MvkVertexBinding) == 64, "vertex binding wire size");
+
+/* A push descriptor for one uniform or storage buffer. */
+typedef struct MvkPushBuffer {
+  uint32_t point, pad;
+  uint64_t layout;
+  uint32_t set, writes, has_writes, chain;
+  uint64_t dst_set;
+  uint32_t binding, element, count, type;
+  uint32_t has_images, has_buffers;
+  uint64_t buffer, offset, range;
+  uint32_t has_views, tail;
+} MvkPushBuffer;
+
+_Static_assert(sizeof(MvkPushBuffer) == 96, "push buffer wire size");
+
+/* One memory barrier without extension chains or resource barriers. */
+typedef struct MvkMemoryBarrier {
+  uint32_t has_info, info_chain;
+  uint32_t flags, count;
+  uint32_t has_barriers, barrier_chain;
+  uint64_t src_stage, src_access;
+  uint64_t dst_stage, dst_access;
+  uint32_t buffer_count, has_buffers;
+  uint32_t image_count, has_images;
+} MvkMemoryBarrier;
+
+_Static_assert(sizeof(MvkMemoryBarrier) == 72, "memory barrier wire size");
+
+typedef struct MvkBindPipeline {
+  uint32_t point, pad;
+  uint64_t pipeline;
+} MvkBindPipeline;
+
+_Static_assert(sizeof(MvkBindPipeline) == 16, "bind pipeline wire size");
+
+typedef struct MvkBindIndex {
+  uint64_t buffer;
+  uint64_t offset;
+  uint32_t type, pad;
+} MvkBindIndex;
+
+_Static_assert(sizeof(MvkBindIndex) == 24, "bind index wire size");
+
+/* One binding with buffers and offsets present. Only handles align to 8. */
+typedef struct MvkVertexBuffer {
+  uint32_t first, count;
+  uint32_t has_buffers, pad;
+  uint64_t buffer;
+  uint32_t has_offsets;
+  uint64_t offset;
+  uint32_t tail;
+} __attribute__((packed)) MvkVertexBuffer;
+
+_Static_assert(sizeof(MvkVertexBuffer) == 40, "vertex buffer wire size");
+
+typedef struct MvkViewport1 {
+  uint32_t first, count, has_viewports;
+  VkViewport viewport;
+  uint32_t tail;
+} MvkViewport1;
+
+_Static_assert(sizeof(VkViewport) == 24, "VkViewport size");
+_Static_assert(sizeof(MvkViewport1) == 40, "viewport wire size");
+
+typedef struct MvkScissor1 {
+  uint32_t first, count, has_scissors;
+  VkRect2D scissor;
+  uint32_t tail;
+} MvkScissor1;
+
+_Static_assert(sizeof(VkRect2D) == 16, "VkRect2D size");
+_Static_assert(sizeof(MvkScissor1) == 32, "scissor wire size");
+
+typedef struct MvkBindSets {
+  uint32_t point, pad0;
+  uint64_t layout;
+  uint32_t first, count;
+  uint32_t has_sets, pad1;
+} MvkBindSets;
+
+_Static_assert(sizeof(MvkBindSets) == 32, "bind sets wire size");
 
 /* ------------------------------------------------------------------ items. */
 

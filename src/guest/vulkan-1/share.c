@@ -10,7 +10,7 @@ VkResult mvk_memory_imported(VkDeviceMemory memory, VkDeviceSize size);
 
 VKAPI_ATTR VkResult VKAPI_CALL vkMxShareExportMemory(VkDevice device, VkDeviceMemory memory, uint64_t id)
 {
-    MvkEncoder *e = mvk_call_begin(MVK_OP_SHARE_EXPORT_MEMORY);
+    MvkEncoder *e = mvk_device_begin(device, MVK_OP_SHARE_EXPORT_MEMORY);
     mvk_put_u64(e, (uint64_t)memory);
     mvk_put_u64(e, id);
     MvkDecoder *d = mvk_call_wait(e);
@@ -23,7 +23,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxShareImportMemory(VkDevice device, uint64_t i
                                                        VkDeviceSize size, uint32_t type_index, VkDeviceMemory *memory)
 {
     uint64_t memory_id = mvk_new_id();
-    MvkEncoder *e = mvk_call_begin(MVK_OP_SHARE_IMPORT_MEMORY);
+    MvkEncoder *e = mvk_device_begin(device, MVK_OP_SHARE_IMPORT_MEMORY);
     mvk_put_u64(e, memory_id);
     mvk_put_u64(e, id);
     mvk_put_u64(e, (uint64_t)dedicated);
@@ -45,7 +45,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxShareImportMemory(VkDevice device, uint64_t i
 
 VKAPI_ATTR VkResult VKAPI_CALL vkMxShareExportSemaphore(VkDevice device, VkSemaphore semaphore, uint64_t id)
 {
-    MvkEncoder *e = mvk_call_begin(MVK_OP_SHARE_EXPORT_SEMAPHORE);
+    MvkEncoder *e = mvk_device_begin(device, MVK_OP_SHARE_EXPORT_SEMAPHORE);
     mvk_put_u64(e, (uint64_t)semaphore);
     mvk_put_u64(e, id);
     MvkDecoder *d = mvk_call_wait(e);
@@ -56,7 +56,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxShareExportSemaphore(VkDevice device, VkSemap
 
 VKAPI_ATTR VkResult VKAPI_CALL vkMxShareImportSemaphore(VkDevice device, VkSemaphore semaphore, uint64_t id)
 {
-    MvkEncoder *e = mvk_call_begin(MVK_OP_SHARE_IMPORT_SEMAPHORE);
+    MvkEncoder *e = mvk_device_begin(device, MVK_OP_SHARE_IMPORT_SEMAPHORE);
     mvk_put_u64(e, (uint64_t)semaphore);
     mvk_put_u64(e, id);
     MvkDecoder *d = mvk_call_wait(e);
@@ -93,7 +93,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxCreateD12GraphicsPipeline(VkDevice device, Vk
                                                              VkPipeline *pipeline)
 {
     uint64_t id = mvk_new_id();
-    MvkEncoder *e = mvk_call_begin(MVK_OP_D12_CREATE_GRAPHICS_PIPELINE);
+    MvkEncoder *e = mvk_device_begin(
+      device, MVK_OP_D12_CREATE_GRAPHICS_PIPELINE
+    );
     if (!e) {
         mvk_free_id(id);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -119,7 +121,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxCreateD12ComputePipeline(VkDevice device, VkP
                                                             const MvkD12Stage *stage, VkPipeline *pipeline)
 {
     uint64_t id = mvk_new_id();
-    MvkEncoder *e = mvk_call_begin(MVK_OP_D12_CREATE_COMPUTE_PIPELINE);
+    MvkEncoder *e = mvk_device_begin(
+      device, MVK_OP_D12_CREATE_COMPUTE_PIPELINE
+    );
     if (!e) {
         mvk_free_id(id);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -139,6 +143,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxCreateD12ComputePipeline(VkDevice device, VkP
 }
 
 const MvkProc mvk_share_procs[] = {
+    {"vkMxPollSemaphore", (PFN_vkVoidFunction)vkMxPollSemaphore},
     {"vkMxShareExportMemory", (PFN_vkVoidFunction)vkMxShareExportMemory},
     {"vkMxShareImportMemory", (PFN_vkVoidFunction)vkMxShareImportMemory},
     {"vkMxShareExportSemaphore", (PFN_vkVoidFunction)vkMxShareExportSemaphore},

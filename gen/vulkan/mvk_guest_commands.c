@@ -376,18 +376,6 @@ VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(VkCommandBuffer commandBuffer,
     mvk_cmd_end(commandBuffer, e);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkCmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSize dstOffset, VkDeviceSize dataSize, const void * pData)
-{
-    MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdUpdateBuffer);
-    if (!e)
-        return;
-    mvk_put_handle(e, 0, (uint64_t)(dstBuffer));
-    mvk_put_u64(e, (uint64_t)(dstOffset));
-    mvk_put_u64(e, (uint64_t)(dataSize));
-    mvk_put_blob(e, pData, dataSize);
-    mvk_cmd_end(commandBuffer, e);
-}
-
 VKAPI_ATTR void VKAPI_CALL vkCmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSize dstOffset, VkDeviceSize size, uint32_t data)
 {
     MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdFillBuffer);
@@ -727,17 +715,12 @@ VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(VkDevice device, uint32_t desc
     mvk_call_end(e);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline)
-{
-    MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdBindPipeline);
-    if (!e)
-        return;
-    mvk_put_u32(e, (uint32_t)(pipelineBindPoint));
-    mvk_put_handle(e, 0, (uint64_t)(pipeline));
-    mvk_cmd_end(commandBuffer, e);
-}
-
-VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet * pDescriptorSets, uint32_t dynamicOffsetCount, const uint32_t * pDynamicOffsets)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkCmdBindDescriptorSets(
+  VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
+  VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount,
+  const VkDescriptorSet *pDescriptorSets, uint32_t dynamicOffsetCount,
+  const uint32_t *pDynamicOffsets
+)
 {
     MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdBindDescriptorSets);
     if (!e)
@@ -776,17 +759,6 @@ VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(VkCommandBuffer commandBuffer, V
         for (uint32_t i = 0; i < (uint32_t)(rangeCount); i++)
             mvk_put_VkImageSubresourceRange(e, &pRanges[i]);
     }
-    mvk_cmd_end(commandBuffer, e);
-}
-
-VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
-{
-    MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdDispatch);
-    if (!e)
-        return;
-    mvk_put_u32(e, (uint32_t)(groupCountX));
-    mvk_put_u32(e, (uint32_t)(groupCountY));
-    mvk_put_u32(e, (uint32_t)(groupCountZ));
     mvk_cmd_end(commandBuffer, e);
 }
 
@@ -854,7 +826,11 @@ VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents(VkCommandBuffer commandBuffer, uint32
     mvk_cmd_end(commandBuffer, e);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size, const void * pValues)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkCmdPushConstants(
+  VkCommandBuffer commandBuffer, VkPipelineLayout layout,
+  VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size,
+  const void *pValues
+)
 {
     MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdPushConstants);
     if (!e)
@@ -947,7 +923,10 @@ VKAPI_ATTR void VKAPI_CALL mvk_raw_vkGetRenderAreaGranularity(VkDevice device, V
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport * pViewports)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkCmdSetViewport(
+  VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount,
+  const VkViewport *pViewports
+)
 {
     MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdSetViewport);
     if (!e)
@@ -962,7 +941,10 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer commandBuffer, uint3
     mvk_cmd_end(commandBuffer, e);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkCmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D * pScissors)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkCmdSetScissor(
+  VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount,
+  const VkRect2D *pScissors
+)
 {
     MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdSetScissor);
     if (!e)
@@ -1046,18 +1028,10 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilReference(VkCommandBuffer commandBuffe
     mvk_cmd_end(commandBuffer, e);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType)
-{
-    MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdBindIndexBuffer);
-    if (!e)
-        return;
-    mvk_put_handle(e, 0, (uint64_t)(buffer));
-    mvk_put_u64(e, (uint64_t)(offset));
-    mvk_put_u32(e, (uint32_t)(indexType));
-    mvk_cmd_end(commandBuffer, e);
-}
-
-VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBuffer * pBuffers, const VkDeviceSize * pOffsets)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkCmdBindVertexBuffers(
+  VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+  const VkBuffer *pBuffers, const VkDeviceSize *pOffsets
+)
 {
     MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdBindVertexBuffers);
     if (!e)
@@ -1073,31 +1047,6 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(VkCommandBuffer commandBuffer,
     if (pOffsets) {
         mvk_put_bytes(e, pOffsets, (size_t)(bindingCount) * 8);
     }
-    mvk_cmd_end(commandBuffer, e);
-}
-
-VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
-{
-    MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdDraw);
-    if (!e)
-        return;
-    mvk_put_u32(e, (uint32_t)(vertexCount));
-    mvk_put_u32(e, (uint32_t)(instanceCount));
-    mvk_put_u32(e, (uint32_t)(firstVertex));
-    mvk_put_u32(e, (uint32_t)(firstInstance));
-    mvk_cmd_end(commandBuffer, e);
-}
-
-VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
-{
-    MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdDrawIndexed);
-    if (!e)
-        return;
-    mvk_put_u32(e, (uint32_t)(indexCount));
-    mvk_put_u32(e, (uint32_t)(instanceCount));
-    mvk_put_u32(e, (uint32_t)(firstIndex));
-    mvk_put_u32(e, (uint32_t)(vertexOffset));
-    mvk_put_u32(e, (uint32_t)(firstInstance));
     mvk_cmd_end(commandBuffer, e);
 }
 
@@ -1842,7 +1791,9 @@ VKAPI_ATTR void VKAPI_CALL vkGetPrivateData(VkDevice device, VkObjectType object
     mvk_call_done(d);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo * pDependencyInfo)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkCmdPipelineBarrier2(
+  VkCommandBuffer commandBuffer, const VkDependencyInfo *pDependencyInfo
+)
 {
     MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdPipelineBarrier2);
     if (!e)
@@ -2126,7 +2077,11 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetScissorWithCount(VkCommandBuffer commandBuffe
     mvk_cmd_end(commandBuffer, e);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBuffer * pBuffers, const VkDeviceSize * pOffsets, const VkDeviceSize * pSizes, const VkDeviceSize * pStrides)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkCmdBindVertexBuffers2(
+  VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+  const VkBuffer *pBuffers, const VkDeviceSize *pOffsets,
+  const VkDeviceSize *pSizes, const VkDeviceSize *pStrides
+)
 {
     MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdBindVertexBuffers2);
     if (!e)
@@ -2302,7 +2257,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkTransitionImageLayout(VkDevice device, uint32_t
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSet(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet * pDescriptorWrites)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkCmdPushDescriptorSet(
+  VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
+  VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount,
+  const VkWriteDescriptorSet *pDescriptorWrites
+)
 {
     MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdPushDescriptorSet);
     if (!e)

@@ -8,6 +8,10 @@
 
 #include <vulkan/vulkan_core.h>
 
+typedef VkResult(VKAPI_PTR *PFN_vkMxPollSemaphore)(
+  VkDevice device, VkSemaphore semaphore, uint64_t target, uint64_t *value
+);
+
 /* keeps memory allocated with VkExportMemoryAllocateInfo for opaque descriptors under the id. */
 typedef VkResult(VKAPI_PTR *PFN_vkMxShareExportMemory)(VkDevice device, VkDeviceMemory memory, uint64_t id);
 /* new device memory from the one kept under the id, with the exporter's size and type. */

@@ -1168,15 +1168,18 @@ void mvk_get_VkDescriptorSetLayoutCreateInfo(MvkDecoder *d, VkDescriptorSetLayou
 
 void mvk_put_VkDescriptorSetLayoutBinding(MvkEncoder *e, const VkDescriptorSetLayoutBinding *s)
 {
-    mvk_put_u32(e, (uint32_t)(s->binding));
-    mvk_put_u32(e, (uint32_t)(s->descriptorType));
-    mvk_put_u32(e, (uint32_t)(s->descriptorCount));
-    mvk_put_u32(e, (uint32_t)(s->stageFlags));
-    mvk_put_u32(e, s->pImmutableSamplers ? 1 : 0);
-    if (s->pImmutableSamplers) {
-        for (uint32_t i = 0; i < (uint32_t)(s->descriptorCount); i++)
-            mvk_put_handle(e, 0, (uint64_t)(s->pImmutableSamplers[i]));
-    }
+  mvk_put_u32(e, (uint32_t)(s->binding));
+  mvk_put_u32(e, (uint32_t)(s->descriptorType));
+  mvk_put_u32(e, (uint32_t)(s->descriptorCount));
+  mvk_put_u32(e, (uint32_t)(s->stageFlags));
+  int sampler = s->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                s->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  int immutable = sampler && s->pImmutableSamplers;
+  mvk_put_u32(e, immutable);
+  if (immutable) {
+    for (uint32_t i = 0; i < s->descriptorCount; i++)
+      mvk_put_handle(e, 0, (uint64_t)s->pImmutableSamplers[i]);
+  }
 }
 
 void mvk_get_VkDescriptorSetLayoutBinding(MvkDecoder *d, VkDescriptorSetLayoutBinding *s)
@@ -1197,27 +1200,58 @@ void mvk_get_VkDescriptorSetLayoutBinding(MvkDecoder *d, VkDescriptorSetLayoutBi
 
 void mvk_put_VkWriteDescriptorSet(MvkEncoder *e, const VkWriteDescriptorSet *s)
 {
-    mvk_put_chain(e, s->pNext);
-    mvk_put_handle(e, 0, (uint64_t)(s->dstSet));
-    mvk_put_u32(e, (uint32_t)(s->dstBinding));
-    mvk_put_u32(e, (uint32_t)(s->dstArrayElement));
-    mvk_put_u32(e, (uint32_t)(s->descriptorCount));
-    mvk_put_u32(e, (uint32_t)(s->descriptorType));
-    mvk_put_u32(e, s->pImageInfo ? 1 : 0);
-    if (s->pImageInfo) {
-        for (uint32_t i = 0; i < (uint32_t)(s->descriptorCount); i++)
-            mvk_put_VkDescriptorImageInfo(e, &s->pImageInfo[i]);
+  mvk_put_chain(e, s->pNext);
+  mvk_put_handle(e, 0, (uint64_t)(s->dstSet));
+  mvk_put_u32(e, (uint32_t)(s->dstBinding));
+  mvk_put_u32(e, (uint32_t)(s->dstArrayElement));
+  mvk_put_u32(e, (uint32_t)(s->descriptorCount));
+  mvk_put_u32(e, (uint32_t)(s->descriptorType));
+
+  /* Only the array selected by descriptorType is valid. */
+  VkDescriptorType type = s->descriptorType;
+  int sampler = type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  int image = sampler || type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+              type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+              type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
+              type == VK_DESCRIPTOR_TYPE_SAMPLE_WEIGHT_IMAGE_QCOM ||
+              type == VK_DESCRIPTOR_TYPE_BLOCK_MATCH_IMAGE_QCOM;
+  int buffer = type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+               type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+               type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+               type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+  int texel = type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+              type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+
+  const VkDescriptorImageInfo *images = image ? s->pImageInfo : NULL;
+  mvk_put_u32(e, images != NULL);
+  if (images) {
+    for (uint32_t i = 0; i < s->descriptorCount; i++) {
+      const VkDescriptorImageInfo *info = &images[i];
+      VkDescriptorImageInfo active = {0};
+      if (sampler)
+        active.sampler = info->sampler;
+      if (type != VK_DESCRIPTOR_TYPE_SAMPLER) {
+        active.imageView = info->imageView;
+        active.imageLayout = info->imageLayout;
+      }
+      mvk_put_VkDescriptorImageInfo(e, &active);
     }
-    mvk_put_u32(e, s->pBufferInfo ? 1 : 0);
-    if (s->pBufferInfo) {
-        for (uint32_t i = 0; i < (uint32_t)(s->descriptorCount); i++)
-            mvk_put_VkDescriptorBufferInfo(e, &s->pBufferInfo[i]);
-    }
-    mvk_put_u32(e, s->pTexelBufferView ? 1 : 0);
-    if (s->pTexelBufferView) {
-        for (uint32_t i = 0; i < (uint32_t)(s->descriptorCount); i++)
-            mvk_put_handle(e, 0, (uint64_t)(s->pTexelBufferView[i]));
-    }
+  }
+
+  const VkDescriptorBufferInfo *buffers = buffer ? s->pBufferInfo : NULL;
+  mvk_put_u32(e, buffers != NULL);
+  if (buffers) {
+    for (uint32_t i = 0; i < s->descriptorCount; i++)
+      mvk_put_VkDescriptorBufferInfo(e, &buffers[i]);
+  }
+
+  const VkBufferView *views = texel ? s->pTexelBufferView : NULL;
+  mvk_put_u32(e, views != NULL);
+  if (views) {
+    for (uint32_t i = 0; i < s->descriptorCount; i++)
+      mvk_put_handle(e, 0, (uint64_t)views[i]);
+  }
 }
 
 void mvk_get_VkWriteDescriptorSet(MvkDecoder *d, VkWriteDescriptorSet *s)
@@ -25874,6 +25908,7 @@ const char *const mvk_supported_extensions[] = {
     "VK_KHR_external_memory",
     "VK_KHR_external_semaphore_capabilities",
     "VK_KHR_external_semaphore",
+    "VK_KHR_push_descriptor",
     "VK_EXT_conditional_rendering",
     "VK_KHR_shader_float16_int8",
     "VK_KHR_16bit_storage",
