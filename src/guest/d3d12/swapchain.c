@@ -75,8 +75,12 @@ static void destroy_swapchain(D12SwapChain *sc)
     if (!sc->swapchain)
         return;
     D12QueueWaitIdle(sc->queue);
-    for (UINT i = 0; i < sc->image_count; i++)
+    for (UINT i = 0; i < sc->image_count; i++) {
+      if (sc->present[i]) {
         vk->vkDestroySemaphore(vk->device, sc->present[i], nullptr);
+        sc->present[i] = VK_NULL_HANDLE;
+      }
+    }
     vk->vkDestroySwapchainKHR(vk->device, sc->swapchain, nullptr);
     sc->swapchain = VK_NULL_HANDLE;
     sc->image_count = 0;
@@ -213,10 +217,14 @@ static BOOL create_swapchain(D12SwapChain *sc, VkPresentModeKHR mode)
     sc->mode = mode;
     UINT images = MAX_IMAGES;
     vk->vkGetSwapchainImagesKHR(vk->device, swapchain, &images, sc->images);
+    if (images > MAX_IMAGES)
+      images = MAX_IMAGES;
     sc->image_count = images;
     VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    for (UINT i = 0; i < images; i++)
-        vk->vkCreateSemaphore(vk->device, &sem, nullptr, &sc->present[i]);
+    for (UINT i = 0; i < images; i++) {
+      sc->present[i] = VK_NULL_HANDLE;
+      vk->vkCreateSemaphore(vk->device, &sem, nullptr, &sc->present[i]);
+    }
     if (sc->has_metadata)
         send_metadata(sc);
     return TRUE;
@@ -371,12 +379,16 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
     VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     signal.semaphore = sc->present[index];
     signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    UINT64 serial = D12QueueSubmit(sc->queue, &cmd, 1, &wait, 1, &signal, 1);
+    UINT64 serial = D12QueueSubmit(
+      sc->queue, &cmd, 1, &wait, 1, &signal, signal.semaphore ? 1 : 0
+    );
     sc->slot_serial[slot] = serial;
 
     VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    info.waitSemaphoreCount = 1;
-    info.pWaitSemaphores = &sc->present[index];
+    if (signal.semaphore) {
+      info.waitSemaphoreCount = 1;
+      info.pWaitSemaphores = &sc->present[index];
+    }
     info.swapchainCount = 1;
     info.pSwapchains = &sc->swapchain;
     info.pImageIndices = &index;
