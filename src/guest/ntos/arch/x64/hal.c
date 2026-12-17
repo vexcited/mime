@@ -239,7 +239,26 @@ void HalInitializeProcessor(void)
         apic_write(MSR_X2APIC_LVT_TIMER, KI_VECTOR_CLOCK);
         apic_write(MSR_X2APIC_TMICT, 0);
     }
-    /* user mode reads its processor number with rdtscp or rdpid, as on windows. */
+  ULONG max_leaf[4] = {};
+  KiCpuid(0, 0, max_leaf);
+  BOOLEAN has_tsc_aux = FALSE;
+  if (max_leaf[0] >= 7u) {
+    ULONG leaf7[4] = {};
+    KiCpuid(7, 0, leaf7);
+    if (leaf7[2] & (1u << 22))
+      has_tsc_aux = TRUE;
+  }
+  if (!has_tsc_aux) {
+    ULONG ext0[4] = {};
+    KiCpuid(0x80000000u, 0, ext0);
+    if (ext0[0] >= 0x80000001u) {
+      ULONG ext1[4] = {};
+      KiCpuid(0x80000001u, 0, ext1);
+      if (ext1[3] & (1u << 27))
+        has_tsc_aux = TRUE;
+    }
+  }
+  if (has_tsc_aux)
     KiWriteMsr(MSR_TSC_AUX, KeGetCurrentPrcb()->Number);
 }
 
