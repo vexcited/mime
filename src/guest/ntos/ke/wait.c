@@ -258,35 +258,43 @@ void KiUnwaitThread(PKTHREAD thread, LONG_PTR status)
 /* dispatcher lock held. wakes threads whose wait the object now satisfies. */
 void KiSignalWaiters(PDISPATCHER_HEADER object, KPRIORITY increment)
 {
-    PLIST_ENTRY e = object->WaitListHead.Flink;
-    while (e != &object->WaitListHead && object->SignalState > 0) {
-        PKWAIT_BLOCK b = CONTAINING_RECORD(e, KWAIT_BLOCK, WaitListEntry);
-        e = e->Flink;
-        /* a dpc that waits for the object, see ExQueueDpcEventWait: its block holds the dpc where a thread would be. */
-        if (b->WaitType == WaitDpc) {
-            acquire_object(object, nullptr);
-            RemoveEntryList(&b->WaitListEntry);
-            b->BlockState = KI_WAIT_BLOCK_INACTIVE;
-            KeInsertQueueDpc((PKDPC)b->Thread, object, b);
-            continue;
-        }
-        PKTHREAD thread = b->Thread;
-        if (thread->State != Waiting)
-            continue;
-        if (b->WaitType == WaitAny) {
-            LONG_PTR status = b->WaitKey;
-            if (b->WaitKey != STATUS_TIMEOUT && acquire_object(object, thread))
-                status += STATUS_ABANDONED;
-            KiUnwaitThread(thread, status);
-        } else if (thread_all_signaled(thread)) {
-            LONG_PTR status = STATUS_WAIT_0;
-            PKWAIT_BLOCK w;
-            for (ULONG i = 0; (w = wait_block(thread, i)); i++)
-                if (w->WaitKey != STATUS_TIMEOUT && acquire_object(w->Object, thread))
-                    status = STATUS_ABANDONED;
-            KiUnwaitThread(thread, status);
-        }
+  /* Waking one thread can unlink several waits on the same object.
+   * Keep the predecessor so the next link survives the wake. */
+  PLIST_ENTRY head = &object->WaitListHead;
+  PLIST_ENTRY prev = head;
+  while (prev->Flink != head && object->SignalState > 0) {
+    PKWAIT_BLOCK b = CONTAINING_RECORD(prev->Flink, KWAIT_BLOCK, WaitListEntry);
+
+    if (b->WaitType == WaitDpc) {
+      acquire_object(object, nullptr);
+      RemoveEntryList(&b->WaitListEntry);
+      b->BlockState = KI_WAIT_BLOCK_INACTIVE;
+      KeInsertQueueDpc((PKDPC)b->Thread, object, b);
+      continue;
     }
+
+    PKTHREAD thread = b->Thread;
+    if (thread->State != Waiting ||
+        (b->WaitType != WaitAny && !thread_all_signaled(thread))) {
+      prev = &b->WaitListEntry;
+      continue;
+    }
+
+    LONG_PTR status = STATUS_WAIT_0;
+    if (b->WaitType == WaitAny) {
+      status = b->WaitKey;
+      if (b->WaitKey != STATUS_TIMEOUT && acquire_object(object, thread))
+        status += STATUS_ABANDONED;
+    }
+    else {
+      PKWAIT_BLOCK w;
+      for (ULONG i = 0; (w = wait_block(thread, i)); i++) {
+        if (w->WaitKey != STATUS_TIMEOUT && acquire_object(w->Object, thread))
+          status = STATUS_ABANDONED;
+      }
+    }
+    KiUnwaitThread(thread, status);
+  }
 }
 
 static void cancel_thread_timer(PKTHREAD thread)
