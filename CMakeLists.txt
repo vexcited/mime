@@ -1559,6 +1559,10 @@ mime_glob(MIME_MMDEVAPI_SOURCES src/guest/mmdevapi/*.c)
 mime_glob(MIME_OPENGL32_SOURCES src/guest/opengl32/*.c)
 
 set(opengl32_options -Wno-ignored-attributes -DNTSYSCALLAPI= -DW32KAPI=)
+if(MIME_GUEST_ARCH STREQUAL "x64" AND
+    CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
+  list(APPEND opengl32_options -flto=thin)
+endif()
 set(opengl32_includes src/guest/opengl32 third_party/khronos ${MIME_GEN}/opengl32)
 if(MIME_GUEST_ARCH STREQUAL "arm64")
     mime_dll(opengl32 arm64 BASE 0x7FF550000000 ENTRY /noentry
@@ -2670,7 +2674,7 @@ else()
     file(MAKE_DIRECTORY ${wayland_gen})
     foreach(protocol xdg-shell viewporter tablet-v2 fractional-scale-v1 cursor-shape-v1 xdg-toplevel-icon-v1
             text-input-unstable-v3 pointer-constraints-unstable-v1 relative-pointer-unstable-v1 xdg-output-unstable-v1
-            ext-background-effect-v1 wlr-layer-shell-unstable-v1)
+            ext-background-effect-v1 wlr-layer-shell-unstable-v1 linux-dmabuf-v1)
         set(xml ${CMAKE_SOURCE_DIR}/third_party/wayland-protocols/${protocol}.xml)
         add_custom_command(OUTPUT ${wayland_gen}/${protocol}.h ${wayland_gen}/${protocol}.c
             COMMAND ${WAYLAND_SCANNER} client-header ${xml} ${wayland_gen}/${protocol}.h
@@ -2684,9 +2688,15 @@ else()
         $<TARGET_OBJECTS:dxil-host> $<TARGET_OBJECTS:shaderc-glslang> $<TARGET_OBJECTS:shaderc-spirv-cross>)
     set_source_files_properties(src/host/gpu/shader.c PROPERTIES
         INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party;${CMAKE_SOURCE_DIR}/third_party/glslang")
+    set_source_files_properties(src/host/linux/spirv_patch.c PROPERTIES
+      INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party")
     set_source_files_properties(src/host/linux/gpu.c PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers
         INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/khronos;${vulkan_gen};${CMAKE_SOURCE_DIR}/third_party/glslang")
-    set_source_files_properties(src/host/linux/wayland.c PROPERTIES OBJECT_DEPENDS "${wayland_headers}")
+    set_source_files_properties(src/host/linux/dmabuf.c PROPERTIES
+      COMPILE_OPTIONS -Wno-missing-field-initializers
+      INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/khronos;${vulkan_gen}")
+    set_source_files_properties(src/host/linux/wayland.c src/host/linux/dmabuf.c
+      PROPERTIES OBJECT_DEPENDS "${wayland_headers}")
     target_include_directories(mime PRIVATE ${wayland_gen} src/guest/lib)
     target_compile_definitions(mime PRIVATE _GNU_SOURCE)
     target_link_libraries(mime PRIVATE PkgConfig::HOST_LIBS Threads::Threads m)
