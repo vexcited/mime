@@ -82,11 +82,13 @@ static MI_SHADOW_CTX_SLOT *alloc_slot_locked(PETHREAD thread,
 
   if (victim->Valid64) {
     victim->Valid64 = FALSE;
-    g_ctx_cache_valid_count--;
+    __atomic_store_n(&g_ctx_cache_valid_count, g_ctx_cache_valid_count - 1,
+                     __ATOMIC_RELEASE);
   }
   if (victim->Valid32) {
     victim->Valid32 = FALSE;
-    g_ctx_cache_valid_count--;
+    __atomic_store_n(&g_ctx_cache_valid_count, g_ctx_cache_valid_count - 1,
+                     __ATOMIC_RELEASE);
   }
   victim->Thread = thread;
   victim->Process = process;
@@ -105,7 +107,8 @@ static void ctx_cache_record_64(PETHREAD thread, PEPROCESS process,
   MI_SHADOW_CTX_SLOT *s = alloc_slot_locked(thread, process);
   if (!s->Valid64) {
     s->Valid64 = TRUE;
-    g_ctx_cache_valid_count++;
+    __atomic_store_n(&g_ctx_cache_valid_count, g_ctx_cache_valid_count + 1,
+                     __ATOMIC_RELEASE);
   }
   s->OriginalBackingRip = orig_rip;
   s->SanitizedGenuineRip = genuine_rip;
@@ -115,7 +118,7 @@ static void ctx_cache_record_64(PETHREAD thread, PEPROCESS process,
 
 static void ctx_cache_clear_64(PETHREAD thread, PEPROCESS process)
 {
-  if (!__atomic_load_n(&g_ctx_cache_valid_count, __ATOMIC_RELAXED))
+  if (!__atomic_load_n(&g_ctx_cache_valid_count, __ATOMIC_ACQUIRE))
     return;
   ULONG64 state = ctx_cache_lock();
   MI_SHADOW_CTX_SLOT *s = find_slot_locked(thread, process);
@@ -123,7 +126,8 @@ static void ctx_cache_clear_64(PETHREAD thread, PEPROCESS process)
     s->Valid64 = FALSE;
     s->OriginalBackingRip = 0;
     s->SanitizedGenuineRip = 0;
-    g_ctx_cache_valid_count--;
+    __atomic_store_n(&g_ctx_cache_valid_count, g_ctx_cache_valid_count - 1,
+                     __ATOMIC_RELEASE);
   }
   ctx_cache_unlock(state);
 }
@@ -135,7 +139,8 @@ static void ctx_cache_record_32(PETHREAD thread, PEPROCESS process,
   MI_SHADOW_CTX_SLOT *s = alloc_slot_locked(thread, process);
   if (!s->Valid32) {
     s->Valid32 = TRUE;
-    g_ctx_cache_valid_count++;
+    __atomic_store_n(&g_ctx_cache_valid_count, g_ctx_cache_valid_count + 1,
+                     __ATOMIC_RELEASE);
   }
   s->OriginalBackingEip = orig_eip;
   s->SanitizedGenuineEip = genuine_eip;
@@ -145,7 +150,7 @@ static void ctx_cache_record_32(PETHREAD thread, PEPROCESS process,
 
 static void ctx_cache_clear_32(PETHREAD thread, PEPROCESS process)
 {
-  if (!__atomic_load_n(&g_ctx_cache_valid_count, __ATOMIC_RELAXED))
+  if (!__atomic_load_n(&g_ctx_cache_valid_count, __ATOMIC_ACQUIRE))
     return;
   ULONG64 state = ctx_cache_lock();
   MI_SHADOW_CTX_SLOT *s = find_slot_locked(thread, process);
@@ -153,7 +158,8 @@ static void ctx_cache_clear_32(PETHREAD thread, PEPROCESS process)
     s->Valid32 = FALSE;
     s->OriginalBackingEip = 0;
     s->SanitizedGenuineEip = 0;
-    g_ctx_cache_valid_count--;
+    __atomic_store_n(&g_ctx_cache_valid_count, g_ctx_cache_valid_count - 1,
+                     __ATOMIC_RELEASE);
   }
   ctx_cache_unlock(state);
 }
@@ -179,6 +185,11 @@ void MiUserShadowSanitizeThreadContext64(PETHREAD thread, PCONTEXT ctx)
   if ((ctx->ContextFlags & CONTEXT_CONTROL) != CONTEXT_CONTROL)
     return;
   PEPROCESS process = (PEPROCESS)thread->Tcb.Process;
+  /* Local profilers unwind against the backing image's function table. */
+  if (process && process == PsCurrentProcess() && !PspIsWow64Process(process)) {
+    ctx_cache_clear_64(thread, process);
+    return;
+  }
   if (!process_has_shadow(process)) {
     if (process)
       ctx_cache_clear_64(thread, process);
@@ -199,7 +210,7 @@ void MiUserShadowSanitizeThreadContext64(PETHREAD thread, PCONTEXT ctx)
 ULONG_PTR MiUserShadowRestoreRip64(PETHREAD thread, ULONG_PTR current_rip,
                                    ULONG_PTR requested_rip)
 {
-  if (!thread || !__atomic_load_n(&g_ctx_cache_valid_count, __ATOMIC_RELAXED))
+  if (!thread || !__atomic_load_n(&g_ctx_cache_valid_count, __ATOMIC_ACQUIRE))
     return 0;
   PEPROCESS process = (PEPROCESS)thread->Tcb.Process;
   if (!process)
@@ -218,7 +229,8 @@ ULONG_PTR MiUserShadowRestoreRip64(PETHREAD thread, ULONG_PTR current_rip,
       s->Valid64 = FALSE;
       s->OriginalBackingRip = 0;
       s->SanitizedGenuineRip = 0;
-      g_ctx_cache_valid_count--;
+      __atomic_store_n(&g_ctx_cache_valid_count, g_ctx_cache_valid_count - 1,
+                       __ATOMIC_RELEASE);
     }
   }
   ctx_cache_unlock(state);
@@ -255,7 +267,7 @@ void MiUserShadowSanitizeContext32(PEPROCESS process, PETHREAD thread,
 ULONG MiUserShadowRestoreEip32(PETHREAD thread, ULONG current_eip,
                                ULONG requested_eip)
 {
-  if (!thread || !__atomic_load_n(&g_ctx_cache_valid_count, __ATOMIC_RELAXED))
+  if (!thread || !__atomic_load_n(&g_ctx_cache_valid_count, __ATOMIC_ACQUIRE))
     return 0;
   PEPROCESS process = (PEPROCESS)thread->Tcb.Process;
   if (!process)
@@ -274,7 +286,8 @@ ULONG MiUserShadowRestoreEip32(PETHREAD thread, ULONG current_eip,
       s->Valid32 = FALSE;
       s->OriginalBackingEip = 0;
       s->SanitizedGenuineEip = 0;
-      g_ctx_cache_valid_count--;
+      __atomic_store_n(&g_ctx_cache_valid_count, g_ctx_cache_valid_count - 1,
+                       __ATOMIC_RELEASE);
     }
   }
   ctx_cache_unlock(state);
