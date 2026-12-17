@@ -14,6 +14,11 @@
 #include "mvk_host.h"
 #include "display.h"
 #include "gamma.h"
+#ifdef __linux__
+#include "../linux/dmabuf.h"
+#include <sys/eventfd.h>
+#include <unistd.h>
+#endif
 
 struct wl_display;
 struct wl_surface;
@@ -46,6 +51,9 @@ typedef unsigned long VisualID;
 
 const char *const mvk_wsi_instance_extensions[] = {
     VK_KHR_SURFACE_EXTENSION_NAME,
+    VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
+    VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
+    VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
     VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME,
 #ifdef __APPLE__
     VK_EXT_METAL_SURFACE_EXTENSION_NAME,
@@ -66,6 +74,11 @@ enum { SPACE_SDR, SPACE_SCRGB, SPACE_PQ };
 
 typedef struct Presenter Presenter;
 
+typedef struct PresentPoint {
+  VkSemaphore timeline;
+  uint64_t value;
+} PresentPoint;
+
 typedef struct Swapchain {
     struct Swapchain *next;
     uint64_t id;
@@ -80,8 +93,9 @@ typedef struct Swapchain {
     VkDeviceMemory memory[MAX_IMAGES];
     VkSemaphore released[MAX_IMAGES]; /* signaled by the last present of the image. */
     bool pending[MAX_IMAGES];
+    PresentPoint replaced[MAX_IMAGES];
     uint32_t queued[MAX_IMAGES]; /* presents of the image the presenting thread did not submit yet. */
-    bool flip; /* bottom-first rows, as OpenGL stores them. */
+    bool host_image; /* OpenGL renders bottom first on this queue. */
     bool premultiplied; /* the alpha of the images shows what is behind the window. */
     uint32_t space;
     /* what draws the images of one of high dynamic range as another space. */
@@ -95,8 +109,12 @@ typedef struct Swapchain {
 
 typedef struct Frame {
     VkCommandBuffer cmd;
-    VkFence fence;
+    VkFence fences[2]; /* Rendering can finish before presentation lets go. */
+    uint32_t pending;
     VkSemaphore acquired;
+#ifdef __linux__
+    MvkDmaSync sync;
+#endif
 } Frame;
 
 /* display gamma: compose the frame into an image, then draw it through the ramp. */
@@ -164,11 +182,20 @@ struct Presenter {
     uint32_t last_source; /* the window the last image was made for. */
     MvkTarget placed; /* the last the guest told of its layer, under g_presenters_lock. */
     MvkConnection *conn;
-    int refs;
+    unsigned owners, users;
     pthread_mutex_t lock;
     uint32_t generation;
     bool attached;
 
+    struct wl_surface *wayland;
+    struct MvkDmaImages *shared;
+    bool shared_broken;
+    bool shared_failed_exact;
+    VkExtent2D shared_failed_extent;
+    VkFormat shared_failed_format;
+    VkFormat shared_want;
+    bool sync_fence_tried;
+    uint32_t interrupt;
     VkSurfaceKHR surface;
     uint32_t checked_family;
     bool supported;
@@ -254,7 +281,7 @@ typedef struct PresentJob {
     MvkTarget target;
     VkQueue queue;
     uint32_t family;
-    uint64_t ready; /* the value of the ready timeline the guest's semaphores signal, 0 for none. */
+    PresentPoint ready;
 } PresentJob;
 
 typedef struct MvkWsi {
@@ -262,11 +289,13 @@ typedef struct MvkWsi {
     /* the presenting thread and its presents, under lock. */
     pthread_t thread;
     bool running, busy, stop;
+    uint32_t draining;
+    uint32_t acquiring;
+    bool wake_armed;
+    int wake_fd;
     pthread_mutex_t lock;
     pthread_cond_t cond;
     PresentJob *first, *last;
-    VkSemaphore ready;
-    uint64_t ready_value;
     /* presenters whose swapchain went, each with a reference until its time, and the thread that lets them go. */
     pthread_t park_thread;
     bool park_running, park_stop;
@@ -302,9 +331,12 @@ typedef struct MvkWsi {
         VkRenderPass pass;
         VkPipeline pipeline;
     } convert[3];
+    /* Signals on different queues can finish out of submission order. */
+    PresentPoint ready[];
 } MvkWsi;
 
 static pthread_mutex_t g_presenters_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_presenters_idle = PTHREAD_COND_INITIALIZER;
 /*
  * the NVIDIA driver frees a state of the whole GPU when a device gets its second swapchain, and a present of any device
  * that tested the state before the driver's lock reads it after, through null. presents hold this shared, a creation
@@ -322,11 +354,15 @@ static MvkWsi *wsi_of(MvkConnection *c)
 {
     if (c->wsi)
         return c->wsi;
-    MvkWsi *w = calloc(1, sizeof(*w));
+    MvkWsi *w = calloc(1, sizeof(*w) + c->queue_count * sizeof(*w->ready));
     if (!w)
         return nullptr;
     pthread_mutex_init(&w->lock, nullptr);
     pthread_cond_init(&w->cond, nullptr);
+    w->wake_fd = -1;
+#ifdef __linux__
+    w->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+#endif
     pthread_mutex_init(&w->convert_lock, nullptr);
     pthread_mutex_init(&w->park_lock, nullptr);
     pthread_cond_init(&w->park_cond, nullptr);
@@ -355,6 +391,40 @@ static MvkWsi *wsi_of(MvkConnection *c)
     c->wsi = w;
     return w;
 }
+
+static void wsi_wake(MvkWsi *w)
+{
+  pthread_cond_broadcast(&w->cond);
+#ifdef __linux__
+  if (w->wake_armed && w->wake_fd >= 0) {
+    uint64_t one = 1;
+    if (write(w->wake_fd, &one, sizeof(one)) < 0) {
+    }
+  }
+#endif
+}
+
+#ifdef __linux__
+static void wsi_drain_wake(MvkWsi *w)
+{
+  if (w->wake_fd >= 0) {
+    uint64_t count;
+    if (read(w->wake_fd, &count, sizeof(count)) < 0) {
+    }
+  }
+}
+
+static void wsi_interrupt(Presenter *p)
+{
+  __atomic_add_fetch(&p->interrupt, 1, __ATOMIC_SEQ_CST);
+  MvkWsi *w = p->conn ? p->conn->wsi : nullptr;
+  if (w && w->wake_fd >= 0) {
+    uint64_t one = 1;
+    if (write(w->wake_fd, &one, sizeof(one)) < 0) {
+    }
+  }
+}
+#endif
 
 static bool can_present(const MvkWsi *w)
 {
@@ -395,17 +465,6 @@ static int32_t system_memory_type(MvkConnection *c, uint32_t bits)
             !(props.memoryHeaps[props.memoryTypes[i].heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
             return (int32_t)i;
     return -1;
-}
-
-static VkQueue queue_family(MvkConnection *c, VkQueue queue, uint32_t *family)
-{
-    for (uint32_t i = 0; i < c->queue_count; i++) {
-        if (c->queues[i].queue == queue) {
-            *family = c->queues[i].family;
-            return queue;
-        }
-    }
-    return VK_NULL_HANDLE;
 }
 
 static bool family_graphics(MvkConnection *c, uint32_t family)
@@ -581,11 +640,35 @@ void mvk_wsi_create_swapchain(MvkCall *call)
 
 /* ------------------------------------------------------------------ presenters. */
 
+static void wait_frame(MvkConnection *c, Frame *f)
+{
+#ifdef __linux__
+  mvk_dma_wait(c, &f->sync);
+#endif
+  if (!f->pending)
+    return;
+
+  c->fn.vkWaitForFences(c->device, f->pending, f->fences, VK_TRUE, UINT64_MAX);
+  f->pending = 0;
+}
+
 static void wait_frames(MvkConnection *c, Presenter *p)
 {
-    for (uint32_t i = 0; i < FRAMES; i++)
-        if (p->frames[i].fence)
-            c->fn.vkWaitForFences(c->device, 1, &p->frames[i].fence, VK_TRUE, UINT64_MAX);
+  for (uint32_t i = 0; i < FRAMES; i++)
+    wait_frame(c, &p->frames[i]);
+}
+
+static void wait_without_present_fences(MvkConnection *c, VkQueue queue)
+{
+  if (c->present_fences)
+    return;
+
+  pthread_mutex_lock(&c->queue_lock);
+  if (queue)
+    c->fn.vkQueueWaitIdle(queue);
+  else
+    c->fn.vkDeviceWaitIdle(c->device);
+  pthread_mutex_unlock(&c->queue_lock);
 }
 
 static void mask_drop_views(MvkConnection *c, Presenter *p)
@@ -635,6 +718,13 @@ static void drop_swapchain(MvkConnection *c, Presenter *p)
     MvkWsi *w = c->wsi;
     gamma_drop_views(c, p);
     mask_drop_views(c, p);
+#ifdef __linux__
+    if (p->shared) {
+      mvk_dma_destroy(c, p->shared);
+      p->shared = nullptr;
+      p->count = 0;
+    }
+#endif
     for (uint32_t i = 0; i < p->count; i++) {
         if (p->done[i])
             c->fn.vkDestroySemaphore(c->device, p->done[i], nullptr);
@@ -701,29 +791,36 @@ static void drop_window_images(MvkConnection *c, Presenter *p)
 
 static bool has_window_images(const Presenter *p)
 {
-    return p->swapchain || p->last || p->gdi || p->gamma.compose || p->convert.image || p->standard.image;
+    return p->shared || p->swapchain || p->last || p->gdi ||
+      p->gamma.compose || p->convert.image || p->standard.image;
 }
 
 static void drop_surface(MvkConnection *c, Presenter *p)
 {
-    wait_frames(c, p);
     drop_window_images(c, p);
     if (p->surface)
         c->wsi->DestroySurface(c->instance, p->surface, nullptr);
+    p->wayland = nullptr;
+    p->shared_broken = false;
+    p->shared_failed_exact = false;
+    p->shared_failed_extent = (VkExtent2D){0, 0};
+    p->shared_failed_format = VK_FORMAT_UNDEFINED;
+    p->shared_want = VK_FORMAT_UNDEFINED;
     p->surface = VK_NULL_HANDLE;
     p->checked_family = UINT32_MAX;
 }
 
 static void gamma_destroy(MvkConnection *c, Presenter *p);
 
-/* the device must be idle before destroying the presenter. */
 static void destroy_presenter(MvkConnection *c, Presenter *p)
 {
     pthread_mutex_lock(&p->lock);
     drop_surface(c, p);
     for (uint32_t i = 0; i < FRAMES; i++) {
-        if (p->frames[i].fence)
-            c->fn.vkDestroyFence(c->device, p->frames[i].fence, nullptr);
+        for (int j = 0; j < 2; j++) {
+          if (p->frames[i].fences[j])
+            c->fn.vkDestroyFence(c->device, p->frames[i].fences[j], nullptr);
+        }
         if (p->frames[i].acquired)
             c->fn.vkDestroySemaphore(c->device, p->frames[i].acquired, nullptr);
     }
@@ -765,28 +862,40 @@ static Presenter *presenter_get(MvkConnection *c, uint32_t window, uint32_t sour
         *slot = p;
     }
     if (p)
-        p->refs++;
+        p->owners++;
     pthread_mutex_unlock(&g_presenters_lock);
     return p;
 }
 
+/* Layer updates and readbacks can race device teardown. The last owner
+ * must destroy the presenter while its Vulkan connection is still alive. */
 static void presenter_put(MvkConnection *c, Presenter *p)
 {
-    if (!p)
-        return;
-    pthread_mutex_lock(&g_presenters_lock);
-    bool last = --p->refs == 0;
-    if (last)
-        for (int i = 0; i < MAX_PRESENTERS; i++)
-            if (g_presenters[i] == p)
-                g_presenters[i] = nullptr;
+  if (!p)
+    return;
+  pthread_mutex_lock(&g_presenters_lock);
+  if (--p->owners) {
     pthread_mutex_unlock(&g_presenters_lock);
-    if (last) {
-        pthread_mutex_lock(&c->queue_lock);
-        c->fn.vkDeviceWaitIdle(c->device);
-        pthread_mutex_unlock(&c->queue_lock);
-        destroy_presenter(c, p);
-    }
+    return;
+  }
+  for (int i = 0; i < MAX_PRESENTERS; i++) {
+    if (g_presenters[i] == p)
+      g_presenters[i] = nullptr;
+  }
+  while (p->users)
+    pthread_cond_wait(&g_presenters_idle, &g_presenters_lock);
+  pthread_mutex_unlock(&g_presenters_lock);
+
+  wait_without_present_fences(c, VK_NULL_HANDLE);
+  destroy_presenter(c, p);
+}
+
+static void presenter_done(Presenter *p)
+{
+  pthread_mutex_lock(&g_presenters_lock);
+  if (!--p->users && !p->owners)
+    pthread_cond_broadcast(&g_presenters_idle);
+  pthread_mutex_unlock(&g_presenters_lock);
 }
 
 static void *parking_main(void *arg)
@@ -882,6 +991,9 @@ void mime_vk_window_lost(uint32_t id)
         Presenter *p = g_presenters[i];
         if (!p || p->window != id)
             continue;
+#ifdef __linux__
+        wsi_interrupt(p);
+#endif
         pthread_mutex_lock(&p->lock);
         p->generation++;
         p->attached = false;
@@ -890,6 +1002,9 @@ void mime_vk_window_lost(uint32_t id)
         if (p->surface || has_window_images(p))
             drop_surface(p->conn, p);
         pthread_mutex_unlock(&p->lock);
+#ifdef __linux__
+        __atomic_sub_fetch(&p->interrupt, 1, __ATOMIC_RELEASE);
+#endif
     }
     pthread_mutex_unlock(&g_presenters_lock);
 }
@@ -901,15 +1016,19 @@ void mime_vk_window_hidden(uint32_t id)
         Presenter *p = g_presenters[i];
         if (!p || p->window != id)
             continue;
+#ifdef __linux__
+        wsi_interrupt(p);
+#endif
         pthread_mutex_lock(&p->lock);
         if (has_window_images(p)) {
             MvkConnection *c = p->conn;
-            pthread_mutex_lock(&c->queue_lock);
-            c->fn.vkDeviceWaitIdle(c->device);
-            pthread_mutex_unlock(&c->queue_lock);
+            wait_without_present_fences(c, VK_NULL_HANDLE);
             drop_window_images(c, p);
         }
         pthread_mutex_unlock(&p->lock);
+#ifdef __linux__
+        __atomic_sub_fetch(&p->interrupt, 1, __ATOMIC_RELEASE);
+#endif
     }
     pthread_mutex_unlock(&g_presenters_lock);
 }
@@ -949,6 +1068,8 @@ static void presenter_attach(MvkConnection *c, Presenter *p, MimeRect area, uint
             VkWaylandSurfaceCreateInfoKHR info = {VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, nullptr, 0,
                                                   native.display, native.surface};
             r = w->CreateWaylandSurface(c->instance, &info, nullptr, &p->surface);
+            if (r == VK_SUCCESS)
+              p->wayland = native.surface;
         }
         if (r != VK_SUCCESS) {
             mime_warn("vulkan: cannot make a surface on window %#x (%d)", p->window, (int)r);
@@ -999,7 +1120,8 @@ static VkPresentModeKHR pick_mode(MvkConnection *c, Presenter *p, VkPresentModeK
 }
 
 static bool make_swapchain(MvkConnection *c, Presenter *p, VkQueue queue, VkExtent2D want, bool srgb,
-                           VkPresentModeKHR mode, bool premultiplied, bool deep)
+                           VkPresentModeKHR mode, bool premultiplied, bool deep,
+                           bool host_image)
 {
     MvkWsi *w = c->wsi;
     VkSurfaceCapabilitiesKHR caps;
@@ -1036,13 +1158,18 @@ static bool make_swapchain(MvkConnection *c, Presenter *p, VkQueue queue, VkExte
     VkDeviceSize bytes = (VkDeviceSize)count * extent.width * extent.height *
                          (format.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4);
     if (p->swapchain && !mvk_budget_fits(c, bytes)) {
-        pthread_mutex_lock(&c->queue_lock);
-        c->fn.vkQueueWaitIdle(queue);
-        pthread_mutex_unlock(&c->queue_lock);
+        wait_without_present_fences(c, queue);
         drop_swapchain(c, p);
     }
     if (!p->swapchain && !mvk_budget_fits(c, bytes))
         return false;
+    VkPresentModeKHR actual = pick_mode(c, p, mode);
+    /* Leave a spare image while the compositor holds the last frame. */
+    if (host_image && actual == VK_PRESENT_MODE_IMMEDIATE_KHR &&
+        count == FRAMES && count < MAX_HOST_IMAGES &&
+        (!caps.maxImageCount || count < caps.maxImageCount) &&
+        mvk_budget_fits(c, bytes + bytes / count))
+      count++;
     VkSwapchainCreateInfoKHR info = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
         .surface = p->surface,
@@ -1055,21 +1182,21 @@ static bool make_swapchain(MvkConnection *c, Presenter *p, VkQueue queue, VkExte
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform,
         .compositeAlpha = alpha,
-        .presentMode = pick_mode(c, p, mode),
+        .presentMode = actual,
         .clipped = VK_TRUE,
         .oldSwapchain = p->swapchain,
     };
     VkSwapchainKHR swapchain;
+    pthread_mutex_lock(&c->queue_lock);
     pthread_rwlock_wrlock(&g_swapchain_lock);
     VkResult r = w->CreateSwapchain(c->device, &info, nullptr, &swapchain);
     pthread_rwlock_unlock(&g_swapchain_lock);
-    /* the old swapchain, retired by the new one, goes once no work uses it, even if replacement failed. */
-    if (p->swapchain) {
-        pthread_mutex_lock(&c->queue_lock);
+    /* even a failed replacement retires the old swapchain. */
+    if (p->swapchain && !c->present_fences)
         c->fn.vkQueueWaitIdle(queue);
-        pthread_mutex_unlock(&c->queue_lock);
+    pthread_mutex_unlock(&c->queue_lock);
+    if (p->swapchain)
         drop_swapchain(c, p);
-    }
     if (r != VK_SUCCESS) {
         mime_warn("vulkan: cannot make a %ux%u swapchain on window %#x (%d)", extent.width, extent.height, p->window,
                   (int)r);
@@ -1092,10 +1219,48 @@ static bool make_swapchain(MvkConnection *c, Presenter *p, VkQueue queue, VkExte
     return true;
 }
 
+#ifdef __linux__
+/* Replace plain fences made while hidden with sync-fd exportable ones. */
+static void upgrade_sync_fences(MvkConnection *c, Presenter *p)
+{
+  if (!c->dmabuf || !p->wayland || p->sync_fence_tried)
+    return;
+
+  p->sync_fence_tried = true;
+  bool need = false;
+  for (uint32_t i = 0; i < FRAMES; i++) {
+    if (!p->frames[i].sync.export_fd)
+      need = true;
+  }
+  if (!need)
+    return;
+
+  wait_frames(c, p);
+  for (uint32_t i = 0; i < FRAMES; i++) {
+    Frame *f = &p->frames[i];
+    if (f->sync.export_fd)
+      continue;
+    VkFence exported = VK_NULL_HANDLE;
+    MvkDmaSync sync = {};
+    mvk_dma_fence(c, &sync, &exported);
+    if (!exported)
+      return;
+    if (f->fences[0])
+      c->fn.vkDestroyFence(c->device, f->fences[0], nullptr);
+    f->fences[0] = exported;
+    f->sync = sync;
+  }
+}
+#endif
+
 static bool make_frames(MvkConnection *c, Presenter *p, uint32_t family)
 {
-    if (p->pool && p->pool_family == family)
-        return true;
+    if (p->pool && p->pool_family == family) {
+#ifdef __linux__
+      upgrade_sync_fences(c, p);
+#endif
+      return true;
+    }
     wait_frames(c, p);
     if (p->pool)
         c->fn.vkDestroyCommandPool(c->device, p->pool, nullptr);
@@ -1111,14 +1276,23 @@ static bool make_frames(MvkConnection *c, Presenter *p, uint32_t family)
                                              VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
         if (c->fn.vkAllocateCommandBuffers(c->device, &alloc, &f->cmd) != VK_SUCCESS)
             return false;
-        if (!f->fence) {
-            VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
-            if (c->fn.vkCreateFence(c->device, &fi, nullptr, &f->fence) != VK_SUCCESS)
-                return false;
+        VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+#ifdef __linux__
+        if (c->dmabuf && p->wayland && !f->fences[0])
+          mvk_dma_fence(c, &f->sync, &f->fences[0]);
+#endif
+        for (int j = 0; j < 1 + c->present_fences; j++) {
+          if (!f->fences[j] &&
+              c->fn.vkCreateFence(c->device, &fi, nullptr, &f->fences[j]) !=
+                  VK_SUCCESS)
+            return false;
         }
         if (!f->acquired && !(f->acquired = new_semaphore(c)))
             return false;
     }
+#ifdef __linux__
+    upgrade_sync_fences(c, p);
+#endif
     return true;
 }
 
@@ -1858,7 +2032,10 @@ static void convert_draw(MvkConnection *c, VkCommandBuffer cmd, Swapchain *s, ui
     c->fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, w->convert[t->space].pipeline);
     c->fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, w->convert_layout, 0, 1, &s->sets[index], 0,
                                   nullptr);
-    ConvertPush push = {s->space, t->space, tone.white, tone.roll, s->flip ? (int32_t)s->extent.height : 0};
+    ConvertPush push = {
+      s->space, t->space, tone.white, tone.roll,
+      s->host_image ? (int32_t)s->extent.height : 0
+    };
     c->fn.vkCmdPushConstants(cmd, w->convert_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
     VkViewport viewport = {0, 0, (float)t->extent.width, (float)t->extent.height, 0, 1};
     VkRect2D scissor = {{0, 0}, t->extent};
@@ -1871,16 +2048,43 @@ static void convert_draw(MvkConnection *c, VkCommandBuffer cmd, Swapchain *s, ui
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 }
 
-/* the guest's image goes back to the layout it presents in, from the one it was read in. */
-static void release_source(MvkConnection *c, VkCommandBuffer cmd, VkImage src, bool sampled)
+static void acquire_source(MvkConnection *c, VkCommandBuffer cmd, Swapchain *s,
+                           uint32_t index, bool sampled, bool waited)
 {
-    if (sampled)
-        barrier(c, cmd, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                VK_ACCESS_SHADER_READ_BIT, 0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-    else
-        barrier(c, cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                VK_ACCESS_TRANSFER_READ_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+  VkImageLayout layout = sampled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL :
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  VkAccessFlags access = sampled ? VK_ACCESS_SHADER_READ_BIT :
+                                   VK_ACCESS_TRANSFER_READ_BIT;
+  VkPipelineStageFlags stage = sampled ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT :
+                                         VK_PIPELINE_STAGE_TRANSFER_BIT;
+  VkImageLayout from = s->host_image ? VK_IMAGE_LAYOUT_GENERAL :
+                                       VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  VkAccessFlags src_access = VK_ACCESS_MEMORY_WRITE_BIT;
+  VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  if (!s->host_image && waited) {
+    src_access = 0;
+    src_stage = stage;
+  }
+  barrier(c, cmd, s->images[index], from, layout, src_access, access,
+          src_stage, stage);
+}
+
+static void release_source(MvkConnection *c, VkCommandBuffer cmd, Swapchain *s,
+                           uint32_t index, bool sampled)
+{
+  VkImageLayout layout = sampled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL :
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  VkAccessFlags access = sampled ? VK_ACCESS_SHADER_READ_BIT :
+                                   VK_ACCESS_TRANSFER_READ_BIT;
+  VkPipelineStageFlags stage = sampled ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT :
+                                         VK_PIPELINE_STAGE_TRANSFER_BIT;
+  if (s->host_image)
+    barrier(c, cmd, s->images[index], layout, VK_IMAGE_LAYOUT_GENERAL, access,
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, stage,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+  else
+    barrier(c, cmd, s->images[index], layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            access, 0, stage, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 }
 
 /* whether a monitor shows high dynamic range, which is what the guest was told, and what that one can show. */
@@ -2058,8 +2262,31 @@ static Box to_pixels(const MimeUiFrame *f, MimeRect r)
                  f->origin_x + (r.right - f->host.left) * s, f->origin_y + (r.bottom - f->host.top) * s};
 }
 
+static void shared_barrier(MvkConnection *c, VkCommandBuffer cmd,
+                           VkImage image, uint32_t family, bool acquire)
+{
+  VkImageMemoryBarrier b = {
+    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+    .srcAccessMask = acquire ? 0 : VK_ACCESS_TRANSFER_WRITE_BIT,
+    .dstAccessMask = acquire ? VK_ACCESS_TRANSFER_WRITE_BIT : 0,
+    .oldLayout = acquire ? VK_IMAGE_LAYOUT_UNDEFINED
+                         : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    .newLayout = acquire ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                         : VK_IMAGE_LAYOUT_GENERAL,
+    .srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_FOREIGN_EXT : family,
+    .dstQueueFamilyIndex = acquire ? family : VK_QUEUE_FAMILY_FOREIGN_EXT,
+    .image = image,
+    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+  };
+  VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+  c->fn.vkCmdPipelineBarrier(cmd,
+    acquire ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : stage,
+    acquire ? stage : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+    0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
 static void record(MvkConnection *c, Presenter *p, Frame *f, uint32_t target, Swapchain *s, uint32_t index,
-                   const MimeUiFrame *frame, MimeRect client, bool upload, bool gamma, bool mask)
+                   const MimeUiFrame *frame, MimeRect client, bool upload, bool gamma, bool mask, bool waited)
 {
     VkCommandBuffer cmd = f->cmd;
     /* through the ramp, the frame is composed first, after the last frame's pass read it. */
@@ -2068,11 +2295,18 @@ static void record(MvkConnection *c, Presenter *p, Frame *f, uint32_t target, Sw
     VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                       VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     c->fn.vkBeginCommandBuffer(cmd, &begin);
-    barrier(c, cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-            VK_ACCESS_TRANSFER_WRITE_BIT,
-            gamma ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
-                  : VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT);
+    if (p->shared) {
+      shared_barrier(c, cmd, dst, p->pool_family, true);
+    }
+    else {
+      VkPipelineStageFlags src = VK_PIPELINE_STAGE_TRANSFER_BIT;
+      if (gamma)
+        src |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+      barrier(c, cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED,
+              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+              VK_ACCESS_TRANSFER_WRITE_BIT, src,
+              VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }
     /* a subsurface is the client area alone; the whole window has its border and frame around it. */
     if (!frame->subsurface) {
         VkClearColorValue black = {{0, 0, 0, 1}};
@@ -2113,11 +2347,10 @@ static void record(MvkConnection *c, Presenter *p, Frame *f, uint32_t target, Sw
 
     /* the guest's image over the client area. */
     VkImage src = s->images[index], from = src, kept = src;
-    bool flip = s->flip;
+    bool flip = s->host_image;
+    acquire_source(c, cmd, s, index, p->tone.on, waited);
     if (p->tone.on) {
         /* one of high dynamic range is drawn as what the window shows, and as standard range for the copy. */
-        barrier(c, cmd, src, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
-                VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         convert_draw(c, cmd, s, index, &p->convert, p->tone);
         from = kept = p->convert.image;
         if (p->space && p->last) {
@@ -2125,9 +2358,6 @@ static void record(MvkConnection *c, Presenter *p, Frame *f, uint32_t target, Sw
             kept = p->standard.image;
         }
         flip = false;
-    } else {
-        barrier(c, cmd, src, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
-                VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     }
     Box crop = {0, 0, s->extent.width, s->extent.height}, area;
     Box whole = {0, 0, p->extent.width, p->extent.height}, lit = whole;
@@ -2179,7 +2409,10 @@ static void record(MvkConnection *c, Presenter *p, Frame *f, uint32_t target, Sw
     } else {
         area = to_pixels(frame, frame->client);
     }
-    bool direct_copy = !flip && !p->tone.on && s->format == p->format &&
+    bool same_format = s->format == p->format ||
+      (unorm_of(s->format) != VK_FORMAT_UNDEFINED &&
+       unorm_of(s->format) == unorm_of(p->format));
+    bool direct_copy = !flip && !p->tone.on && same_format &&
                        s->extent.width == p->extent.width && s->extent.height == p->extent.height &&
                        area.left > -0.5 && area.left < 0.5 && area.top > -0.5 && area.top < 0.5 &&
                        area.right > p->extent.width - 0.5 && area.right < p->extent.width + 0.5 &&
@@ -2222,10 +2455,12 @@ static void record(MvkConnection *c, Presenter *p, Frame *f, uint32_t target, Sw
     p->info_client = client;
     p->info_serial = p->last_serial;
     pthread_mutex_unlock(&p->info_lock);
-    release_source(c, cmd, src, p->tone.on);
+    release_source(c, cmd, s, index, p->tone.on);
     VkRect2D part = {{(int32_t)lit.left, (int32_t)lit.top},
                      {(uint32_t)(lit.right - lit.left), (uint32_t)(lit.bottom - lit.top)}};
-    if (gamma)
+    if (p->shared)
+      shared_barrier(c, cmd, dst, p->pool_family, false);
+    else if (gamma)
         gamma_record(c, p, cmd, target, part);
     else if (mask)
         mask_record(c, p, cmd, target, part);
@@ -2256,6 +2491,8 @@ static VkResult submit_locked(MvkConnection *c, VkQueue queue, const VkSubmitInf
 /* a present that shows nothing: the guest's waits, and the image released. */
 static void release_only(MvkConnection *c, VkQueue queue, const Waits *waits, Swapchain *s, uint32_t index)
 {
+    if (s->host_image)
+      return;
     uint64_t none = 0;
     VkTimelineSemaphoreSubmitInfo values = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, waits->count,
                                             waits->values, 1, &none};
@@ -2294,7 +2531,146 @@ static void refresh_shadow(Presenter *p, const MimeUiFrame *frame)
     }
 }
 
-/* under the presenter lock: returns false if the window will show nothing. */
+#ifdef __linux__
+static_assert(MVK_DMA_IMAGES <= MAX_HOST_IMAGES);
+
+static bool exact_frame(const Swapchain *s, const MimeUiFrame *frame,
+                        VkExtent2D want)
+{
+  return !s->host_image &&
+    s->extent.width == want.width &&
+    s->extent.height == want.height &&
+    frame->client.left == frame->area.left &&
+    frame->client.top == frame->area.top &&
+    frame->client.right == frame->area.right &&
+    frame->client.bottom == frame->area.bottom;
+}
+
+static bool share_frame(MvkConnection *c, Presenter *p, const Swapchain *s,
+                        const MimeUiFrame *frame, VkExtent2D want)
+{
+  /* Wayland keeps the latest committed buffer for the next refresh. */
+  if (s->mode != VK_PRESENT_MODE_IMMEDIATE_KHR &&
+      s->mode != VK_PRESENT_MODE_MAILBOX_KHR)
+    return false;
+
+  if (!c->dmabuf || !p->wayland || p->shared_broken || s->space ||
+      s->premultiplied || !frame->subsurface ||
+      (s->format != VK_FORMAT_B8G8R8A8_UNORM &&
+       s->format != VK_FORMAT_R8G8B8A8_UNORM &&
+       s->format != VK_FORMAT_B8G8R8A8_SRGB &&
+       s->format != VK_FORMAT_R8G8B8A8_SRGB))
+    return false;
+
+  bool exact = exact_frame(s, frame, want);
+  if (p->shared_failed_extent.width == want.width &&
+      p->shared_failed_extent.height == want.height &&
+      p->shared_failed_format == s->format &&
+      (p->shared_failed_exact || !exact))
+    return false;
+
+  /* XRGB has no transparent border. Keep the masked pass for clipped
+   * layers and the driver's swapchain for gamma correction and FIFO. */
+  MimeRect a = frame->area;
+  MimeRect o = frame->opaque;
+  if (o.right > o.left && o.bottom > o.top &&
+      (o.left > a.left || o.top > a.top ||
+       o.right < a.right || o.bottom < a.bottom))
+    return false;
+
+  return !mime_gamma_ramp(nullptr, nullptr);
+}
+
+static void prepare_shared(MvkConnection *c, Presenter *p, VkQueue queue,
+                           const Swapchain *s, const MimeUiFrame *frame,
+                           VkExtent2D want, bool share)
+{
+  bool exact = exact_frame(s, frame, want);
+  if (p->shared) {
+    bool srgb_ok = is_srgb(s->format) == p->srgb ||
+      (exact && unorm_of(s->format) != VK_FORMAT_UNDEFINED &&
+       unorm_of(s->format) == unorm_of(p->format));
+    if (share && want.width == p->extent.width &&
+        want.height == p->extent.height &&
+        s->format == p->shared_want && srgb_ok) {
+      upgrade_sync_fences(c, p);
+      return;
+    }
+    wait_frames(c, p);
+    drop_swapchain(c, p);
+  }
+
+  if (!share)
+    return;
+  if (want.width > INT32_MAX || want.height > INT32_MAX) {
+    p->shared_failed_extent = want;
+    p->shared_failed_format = s->format;
+    p->shared_failed_exact = exact;
+    return;
+  }
+  VkDeviceSize bytes = (VkDeviceSize)want.width * want.height * 4;
+  if (bytes > UINT64_MAX / MVK_DMA_IMAGES) {
+    p->shared_failed_extent = want;
+    p->shared_failed_format = s->format;
+    p->shared_failed_exact = exact;
+    return;
+  }
+  if (p->swapchain) {
+    wait_frames(c, p);
+    wait_without_present_fences(c, queue);
+    drop_swapchain(c, p);
+  }
+  if (!mvk_budget_fits(c, bytes * MVK_DMA_IMAGES)) {
+    p->shared_failed_extent = want;
+    p->shared_failed_format = s->format;
+    p->shared_failed_exact = exact;
+    return;
+  }
+  VkFormat actual = VK_FORMAT_UNDEFINED;
+  p->shared = mvk_dma_create(c, p->wayland, want, s->format, exact, &actual,
+                             p->images);
+  if (!p->shared) {
+    p->shared_failed_extent = want;
+    p->shared_failed_format = s->format;
+    p->shared_failed_exact = exact;
+    return;
+  }
+
+  upgrade_sync_fences(c, p);
+  p->shared_failed_extent = (VkExtent2D){0, 0};
+  p->shared_failed_format = VK_FORMAT_UNDEFINED;
+  p->shared_failed_exact = false;
+  p->shared_want = s->format;
+  p->count = MVK_DMA_IMAGES;
+  p->format = actual;
+  p->srgb = is_srgb(actual);
+  p->masked = p->premultiplied = false;
+  p->space = 0;
+  p->extent = want;
+  p->stale = false;
+}
+
+static bool present_shared(MvkConnection *c, Presenter *p, Frame *f,
+                           uint32_t target, const MimeUiFrame *frame)
+{
+  if (!mvk_dma_signal(c, p->shared, target, &f->sync, f->fences[0])) {
+    /* With no writer fence, finish the copy before the compositor reads. */
+    if (c->fn.vkWaitForFences(c->device, 1, f->fences, VK_TRUE,
+                              UINT64_MAX) != VK_SUCCESS)
+      return false;
+  }
+  f->pending = 0;
+
+  bool landing = mime_ui_vk_landing(frame, p->source);
+  bool mailbox = p->wanted_mode == VK_PRESENT_MODE_MAILBOX_KHR;
+  bool shown = mvk_dma_present(p->shared, target, mailbox);
+  if (landing)
+    mime_ui_vk_landed(frame);
+  return shown;
+}
+#endif
+
+/* The presenter lock is held until the surface commit. */
 static bool show(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t family, const Waits *waits, Swapchain *s,
                  uint32_t index, const MimeUiFrame *frame, MimeRect client)
 {
@@ -2303,9 +2679,7 @@ static bool show(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t family,
         return false;
     if (!frame->shown || !frame->pixel_width || !frame->pixel_height) {
         if (has_window_images(p)) {
-            pthread_mutex_lock(&c->queue_lock);
-            c->fn.vkQueueWaitIdle(queue);
-            pthread_mutex_unlock(&c->queue_lock);
+            wait_without_present_fences(c, queue);
             drop_window_images(c, p);
         }
         return false;
@@ -2331,24 +2705,48 @@ static bool show(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t family,
         p->owner = s->serial;
         p->owner_seen = now;
     }
+#ifdef __linux__
+    bool share = owner && share_frame(c, p, s, frame, want);
+    if (p->shared || share)
+      prepare_shared(c, p, queue, s, frame, want, share);
+    if (p->shared)
+      p->wanted_mode = s->mode;
+#endif
     for (int attempt = 0; attempt < 2; attempt++) {
         bool settings = !p->swapchain || (owner && (p->srgb != srgb || p->wanted_mode != s->mode ||
                                                     p->premultiplied_wanted != s->premultiplied ||
                                                     p->deep_wanted != deep));
-        if (settings || p->stale || p->extent.width != want.width || p->extent.height != want.height) {
+        if (!p->shared && (settings || p->stale ||
+            p->extent.width != want.width || p->extent.height != want.height)) {
             wait_frames(c, p);
             bool mine = owner || !p->swapchain;
             bool encoded = mine ? srgb : p->srgb, premultiplied = mine ? s->premultiplied : p->premultiplied_wanted;
             VkPresentModeKHR mode = mine ? s->mode : p->wanted_mode;
             p->premultiplied_wanted = premultiplied;
-            if (!make_swapchain(c, p, queue, want, encoded, mode, premultiplied, mine ? deep : p->deep_wanted))
+            if (!make_swapchain(c, p, queue, want, encoded, mode,
+                                premultiplied, mine ? deep : p->deep_wanted,
+                                s->host_image))
                 return false;
         }
         Frame *f = &p->frames[p->frame];
-        c->fn.vkWaitForFences(c->device, 1, &f->fence, VK_TRUE, UINT64_MAX);
+        wait_frame(c, f);
         uint32_t target;
-        VkResult r = w->AcquireNextImage(c->device, p->swapchain, ACQUIRE_TIMEOUT_NS, f->acquired, VK_NULL_HANDLE,
-                                         &target);
+        VkResult r = VK_SUCCESS;
+#ifdef __linux__
+        if (p->shared) {
+          int slot = mvk_dma_acquire(p->shared);
+          if (slot < 0) {
+            wait_frames(c, p);
+            drop_swapchain(c, p);
+            p->shared_broken = true;
+            continue;
+          }
+          target = (uint32_t)slot;
+        }
+        else
+#endif
+          r = w->AcquireNextImage(c->device, p->swapchain, ACQUIRE_TIMEOUT_NS,
+                                  f->acquired, VK_NULL_HANDLE, &target);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             p->stale = true;
             continue;
@@ -2404,39 +2802,73 @@ static bool show(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t family,
         }
         if (p->tone.on)
             show_metadata(c, p, s, &color);
-        bool gamma = gamma_prepare(c, p);
-        record(c, p, f, target, s, index, frame, client, upload, gamma, mask_prepare(c, p));
+        bool gamma = !p->shared && gamma_prepare(c, p);
+        record(c, p, f, target, s, index, frame, client, upload, gamma,
+               mask_prepare(c, p), waits->count > 0);
 
         Waits all = *waits;
-        all.semaphores[all.count] = f->acquired;
-        all.values[all.count] = 0;
-        all.stages[all.count++] = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        VkSemaphore signals[2] = {p->done[target], s->released[index]};
+        if (!p->shared) {
+          all.semaphores[all.count] = f->acquired;
+          all.values[all.count] = 0;
+          all.stages[all.count++] =
+            VK_PIPELINE_STAGE_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        }
+        VkSemaphore signals[2];
+        uint32_t count = 0;
+        if (!p->shared)
+          signals[count++] = p->done[target];
+        if (!s->host_image)
+          signals[count++] = s->released[index];
         uint64_t signal_values[2] = {0, 0};
-        VkTimelineSemaphoreSubmitInfo values = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, all.count,
-                                                all.values, 2, signal_values};
-        VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO, c->timelines ? &values : nullptr, all.count, all.semaphores,
-                               all.stages, 1, &f->cmd, 2, signals};
-        c->fn.vkResetFences(c->device, 1, &f->fence);
+        VkTimelineSemaphoreSubmitInfo values = {
+          VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
+          all.count, all.values, count, signal_values
+        };
+        VkSubmitInfo submit = {
+          VK_STRUCTURE_TYPE_SUBMIT_INFO, c->timelines ? &values : nullptr,
+          all.count, all.semaphores, all.stages, 1, &f->cmd, count, signals
+        };
+        uint32_t fences = p->shared ? 1 : 1 + c->present_fences;
+        c->fn.vkResetFences(c->device, fences, f->fences);
         /* what the surface shows of the image is set while nothing else commits it, until the driver has. */
-        bool landing = mime_ui_vk_landing(frame, p->source);
+        bool landing = !p->shared && mime_ui_vk_landing(frame, p->source);
         pthread_mutex_lock(&c->queue_lock);
-        if (c->fn.vkQueueSubmit(queue, 1, &submit, f->fence) != VK_SUCCESS) {
-            /* the fence stays unsignaled: a submit that only signals it keeps the next wait from hanging. */
-            VkSubmitInfo none = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            c->fn.vkQueueSubmit(queue, 1, &none, f->fence);
+        r = c->fn.vkQueueSubmit(queue, 1, &submit, f->fences[0]);
+        if (r != VK_SUCCESS) {
             pthread_mutex_unlock(&c->queue_lock);
             if (landing)
                 mime_ui_vk_landed(frame);
             return false;
         }
-        s->pending[index] = true;
-        VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &p->done[target], 1, &p->swapchain,
-                                 &target, nullptr};
+        s->pending[index] = !s->host_image;
+        f->pending = 1;
+#ifdef __linux__
+        if (p->shared) {
+          pthread_mutex_unlock(&c->queue_lock);
+          if (!present_shared(c, p, f, target, frame))
+            p->shared_broken = true;
+          /* The submission already consumed the guest's wait semaphores. */
+          return true;
+        }
+#endif
+        VkSwapchainPresentFenceInfoKHR finish = {
+          VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR,
+          nullptr, 1, &f->fences[1]
+        };
+        VkPresentInfoKHR info = {
+          VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+          c->present_fences ? &finish : nullptr,
+          1, &p->done[target], 1, &p->swapchain, &target, nullptr
+        };
         pthread_rwlock_rdlock(&g_swapchain_lock);
         r = w->QueuePresent(queue, &info);
         pthread_rwlock_unlock(&g_swapchain_lock);
         pthread_mutex_unlock(&c->queue_lock);
+        /* An obsolete or lost surface still enqueues the presentation. */
+        if (c->present_fences && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR ||
+            r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR))
+          f->pending = 2;
         if (landing)
             mime_ui_vk_landed(frame);
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
@@ -2476,25 +2908,19 @@ static bool keep_hidden(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t 
                 convert_drop(c, &p->convert);
             }
             Frame *f = &p->frames[p->frame];
-            c->fn.vkWaitForFences(c->device, 1, &f->fence, VK_TRUE, UINT64_MAX);
+            wait_frame(c, f);
             p->frame = (p->frame + 1) % FRAMES;
             VkCommandBuffer cmd = f->cmd;
             VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                               VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
             c->fn.vkBeginCommandBuffer(cmd, &begin);
             VkImage src = s->images[index], kept = src;
-            bool flip = s->flip;
+            bool flip = s->host_image;
+            acquire_source(c, cmd, s, index, p->tone.on, waits->count > 0);
             if (p->tone.on) {
-                barrier(c, cmd, src, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
-                        VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
                 convert_draw(c, cmd, s, index, &p->convert, p->tone);
                 kept = p->convert.image;
                 flip = false;
-            } else {
-                barrier(c, cmd, src, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
-                        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT);
             }
             barrier(c, cmd, p->last, p->last_valid ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -2505,11 +2931,14 @@ static bool keep_hidden(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t 
             barrier(c, cmd, p->last, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT);
-            release_source(c, cmd, src, p->tone.on);
+            release_source(c, cmd, s, index, p->tone.on);
             c->fn.vkEndCommandBuffer(cmd);
+            uint32_t count = s->host_image ? 0 : 1;
             uint64_t none = 0;
-            VkTimelineSemaphoreSubmitInfo values = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
-                                                    waits->count, waits->values, 1, &none};
+            VkTimelineSemaphoreSubmitInfo values = {
+              VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
+              waits->count, waits->values, count, &none
+            };
             VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO,
                                    c->timelines ? &values : nullptr,
                                    waits->count,
@@ -2517,16 +2946,15 @@ static bool keep_hidden(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t 
                                    waits->stages,
                                    1,
                                    &cmd,
-                                   1,
+                                   count,
                                    &s->released[index]};
-            c->fn.vkResetFences(c->device, 1, &f->fence);
-            if (submit_locked(c, queue, &submit, f->fence) == VK_SUCCESS) {
-                s->pending[index] = true;
+            c->fn.vkResetFences(c->device, 1, f->fences);
+            if (submit_locked(c, queue, &submit, f->fences[0]) == VK_SUCCESS) {
+                f->pending = 1;
+                s->pending[index] = !s->host_image;
                 p->last_valid = true;
                 submitted = true;
             } else {
-                VkSubmitInfo empty = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-                submit_locked(c, queue, &empty, f->fence);
                 p->last_valid = false;
             }
         } else {
@@ -2618,50 +3046,138 @@ static void present_one(MvkConnection *c, VkQueue queue, uint32_t family, const 
     }
 }
 
+#ifdef __linux__
+/* Hold the newest complete mailbox frame until the compositor can use it.
+ * Only the presenting thread removes jobs. The producer may append while
+ * this thread waits on the frame callback or the next image. */
+static bool mailbox_replaced(MvkConnection *c, MvkWsi *w, PresentJob *job)
+{
+  Swapchain *s = job->s;
+  Presenter *p = s->presenter;
+  if (s->mode != VK_PRESENT_MODE_MAILBOX_KHR || !p || w->wake_fd < 0)
+    return false;
+
+  while (!w->stop && !w->draining && !w->acquiring) {
+    PresentJob *next = job->next;
+    if (!next) {
+      if (__atomic_load_n(&p->interrupt, __ATOMIC_ACQUIRE))
+        return false;
+      w->wake_armed = true;
+      pthread_mutex_unlock(&w->lock);
+      pthread_mutex_lock(&p->lock);
+      bool pending = !__atomic_load_n(&p->interrupt, __ATOMIC_ACQUIRE) &&
+                     p->shared && p->owner == s->serial &&
+                     mvk_dma_wait_frame(p->shared, w->wake_fd);
+      pthread_mutex_unlock(&p->lock);
+      pthread_mutex_lock(&w->lock);
+      w->wake_armed = false;
+      wsi_drain_wake(w);
+      if (!pending)
+        return false;
+      continue;
+    }
+
+    pthread_mutex_unlock(&w->lock);
+    pthread_mutex_lock(&p->lock);
+    bool pending = p->shared && p->owner == s->serial &&
+                   mvk_dma_pending(p->shared);
+    pthread_mutex_unlock(&p->lock);
+    pthread_mutex_lock(&w->lock);
+    if (!pending || w->stop || w->draining || w->acquiring)
+      return false;
+
+    if (next->s != s || next->queue != job->queue ||
+        next->target.window != job->target.window ||
+        next->target.source != job->target.source)
+      return false;
+
+    if (!job->ready.value || !next->ready.value)
+      return false;
+
+    VkSemaphore signals[] = {job->ready.timeline, next->ready.timeline};
+    uint64_t values[] = {job->ready.value, next->ready.value};
+    uint32_t count = 2;
+    if (signals[0] == signals[1]) {
+      values[0] = MIME_MAX(values[0], values[1]);
+      count = 1;
+    }
+    VkSemaphoreWaitInfo wait = {
+      VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, count, signals, values
+    };
+    pthread_mutex_unlock(&w->lock);
+    /* Shorter waits can leave the driver spinning for an entire frame. */
+    VkResult r = c->fn.vkWaitSemaphores(c->device, &wait, 1200000);
+    pthread_mutex_lock(&w->lock);
+    if (r != VK_TIMEOUT)
+      return r == VK_SUCCESS;
+  }
+  return false;
+}
+#endif
+
 static void *presenting_main(void *arg)
 {
-    MvkConnection *c = arg;
-    MvkWsi *w = c->wsi;
-    mime_set_thread_name("mime-vk-present");
-    pthread_mutex_lock(&w->lock);
-    for (;;) {
-        while (!w->first && !w->stop)
-            pthread_cond_wait(&w->cond, &w->lock);
-        if (!w->first)
-            break;
-        PresentJob *job = w->first;
-        w->first = job->next;
-        if (!w->first)
-            w->last = nullptr;
-        w->busy = true;
-        pthread_mutex_unlock(&w->lock);
-        Waits waits = {};
-        if (job->ready) {
-            waits.semaphores[0] = w->ready;
-            waits.stages[0] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-            waits.values[0] = job->ready;
-            waits.count = 1;
-        }
-        present_one(c, job->queue, job->family, &waits, job->s, job->index, &job->target);
-        pthread_mutex_lock(&w->lock);
-        job->s->queued[job->index]--;
-        w->busy = false;
-        pthread_cond_broadcast(&w->cond);
-        free(job);
+  MvkConnection *c = arg;
+  MvkWsi *w = c->wsi;
+  mime_set_thread_name("mime-vk-present");
+  pthread_mutex_lock(&w->lock);
+  for (;;) {
+    while (!w->first && !w->stop)
+      pthread_cond_wait(&w->cond, &w->lock);
+    if (!w->first)
+      break;
+
+    PresentJob *job = w->first;
+    bool replaced = false;
+#ifdef __linux__
+    replaced = mailbox_replaced(c, w, job);
+#endif
+    w->first = job->next;
+    if (!w->first)
+      w->last = nullptr;
+
+    if (replaced) {
+      job->s->replaced[job->index] = job->ready;
+      job->s->pending[job->index] = job->ready.value != 0;
     }
-    pthread_mutex_unlock(&w->lock);
-    return nullptr;
+    else {
+      w->busy = true;
+      pthread_mutex_unlock(&w->lock);
+      Waits waits = {};
+      if (job->ready.value) {
+        waits.semaphores[0] = job->ready.timeline;
+        waits.stages[0] = VK_PIPELINE_STAGE_TRANSFER_BIT |
+                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        waits.values[0] = job->ready.value;
+        waits.count = 1;
+      }
+      present_one(c, job->queue, job->family, &waits, job->s,
+                  job->index, &job->target);
+      pthread_mutex_lock(&w->lock);
+      w->busy = false;
+    }
+
+    job->s->queued[job->index]--;
+    pthread_cond_broadcast(&w->cond);
+    free(job);
+  }
+  pthread_mutex_unlock(&w->lock);
+  return nullptr;
 }
 
 void mvk_wsi_drain(MvkConnection *c)
 {
-    MvkWsi *w = c->wsi;
-    if (!w || !w->running)
-        return;
-    pthread_mutex_lock(&w->lock);
-    while (w->first || w->busy)
-        pthread_cond_wait(&w->cond, &w->lock);
-    pthread_mutex_unlock(&w->lock);
+  MvkWsi *w = c->wsi;
+  if (!w || !w->running)
+    return;
+
+  pthread_mutex_lock(&w->lock);
+  w->draining++;
+  wsi_wake(w);
+  while (w->first || w->busy)
+    pthread_cond_wait(&w->cond, &w->lock);
+  w->draining--;
+  pthread_mutex_unlock(&w->lock);
 }
 
 static void stop_presenting(MvkConnection *c)
@@ -2671,40 +3187,53 @@ static void stop_presenting(MvkConnection *c)
         return;
     pthread_mutex_lock(&w->lock);
     w->stop = true;
-    pthread_cond_broadcast(&w->cond);
+    wsi_wake(w);
     pthread_mutex_unlock(&w->lock);
     pthread_join(w->thread, nullptr);
     w->running = false;
-    if (w->ready) {
-        /* submissions still in flight signal it. */
-        pthread_mutex_lock(&c->queue_lock);
-        c->fn.vkDeviceWaitIdle(c->device);
-        pthread_mutex_unlock(&c->queue_lock);
-        c->fn.vkDestroySemaphore(c->device, w->ready, nullptr);
+    /* Pending submissions can still reference the timelines. */
+    pthread_mutex_lock(&c->queue_lock);
+    c->fn.vkDeviceWaitIdle(c->device);
+    pthread_mutex_unlock(&c->queue_lock);
+    for (uint32_t i = 0; i < c->queue_count; i++) {
+      if (w->ready[i].timeline)
+        c->fn.vkDestroySemaphore(c->device, w->ready[i].timeline, nullptr);
     }
-    w->ready = VK_NULL_HANDLE;
 }
 
-/* the presenting thread and its ready timeline, made at the first present. */
-static bool start_presenting(MvkConnection *c, MvkWsi *w)
+static bool start_presenting(MvkConnection *c, MvkWsi *w, uint32_t slot)
 {
-    if (w->running)
-        return true;
-    if (!c->timelines)
-        return false;
-    VkSemaphoreTypeCreateInfo type = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
-    VkSemaphoreCreateInfo info = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
-    if (c->fn.vkCreateSemaphore(c->device, &info, nullptr, &w->ready) != VK_SUCCESS)
-        return false;
-    w->ready_value = 0;
-    w->stop = false;
-    if (pthread_create(&w->thread, nullptr, presenting_main, c)) {
-        c->fn.vkDestroySemaphore(c->device, w->ready, nullptr);
-        w->ready = VK_NULL_HANDLE;
-        return false;
+  if (!c->timelines)
+    return false;
+
+  PresentPoint *point = &w->ready[slot];
+  if (!point->timeline) {
+    VkSemaphoreTypeCreateInfo type = {
+      VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr,
+      VK_SEMAPHORE_TYPE_TIMELINE, 0
+    };
+    VkSemaphoreCreateInfo info = {
+      VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type
+    };
+    VkSemaphore semaphore;
+    if (c->fn.vkCreateSemaphore(c->device, &info, nullptr, &semaphore) !=
+        VK_SUCCESS) {
+      mvk_wsi_drain(c);
+      return false;
     }
-    w->running = true;
+    point->timeline = semaphore;
+  }
+  if (w->running)
     return true;
+
+  w->stop = false;
+  if (pthread_create(&w->thread, nullptr, presenting_main, c)) {
+    c->fn.vkDestroySemaphore(c->device, point->timeline, nullptr);
+    point->timeline = VK_NULL_HANDLE;
+    return false;
+  }
+  w->running = true;
+  return true;
 }
 
 /* (queue id, wait count, semaphore ids, count, then (swapchain id, index, window, client rect) each) */
@@ -2723,30 +3252,50 @@ void mvk_wsi_present(MvkCall *call)
         }
     }
     uint32_t count = mvk_get_u32(d);
-    uint32_t family = 0;
-    if (d->error || !queue || !queue_family(c, queue, &family))
-        return;
+    uint32_t slot = 0;
+    while (slot < c->queue_count && c->queues[slot].queue != queue)
+      slot++;
+    if (d->error || !queue || slot == c->queue_count)
+      return;
+    uint32_t family = c->queues[slot].family;
     MvkWsi *w = wsi_of(c);
-    bool aside = w && start_presenting(c, w);
-    /*
-     * consume guest semaphores once in ring order, before the guest may signal them again. process multiple
-     * swapchains sequentially, or signal the next ready timeline value for the presenter thread.
-     */
-    uint64_t ready = 0;
-    if (waits.count && (aside || count > 1)) {
-        uint64_t value = aside ? ++w->ready_value : 0;
-        VkTimelineSemaphoreSubmitInfo values = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, waits.count,
-                                                waits.values, 1, &value};
-        VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO, aside ? &values : nullptr, waits.count, waits.semaphores,
-                               waits.stages, 0, nullptr, aside ? 1 : 0, aside ? &w->ready : nullptr};
-        submit_locked(c, queue, &submit, VK_NULL_HANDLE);
-        if (!aside) {
-            pthread_mutex_lock(&c->queue_lock);
-            c->fn.vkQueueWaitIdle(queue);
-            pthread_mutex_unlock(&c->queue_lock);
-        }
-        ready = value;
-        waits.count = 0;
+    bool aside = w && start_presenting(c, w, slot);
+
+    /* Each family uses one queue for display and capture image writes.
+     * Application waits stay on their original queue. */
+    VkQueue display = queue;
+    for (uint32_t i = 0; i < slot; i++) {
+      if (c->queues[i].family == family) {
+        display = c->queues[i].queue;
+        break;
+      }
+    }
+
+    /* Consume binary semaphores before the guest can signal them again. */
+    PresentPoint ready = {};
+    if (aside)
+      ready.timeline = w->ready[slot].timeline;
+    if ((aside && (count || waits.count)) || (waits.count && count > 1) ||
+        display != queue) {
+      if (aside)
+        ready.value = ++w->ready[slot].value;
+      VkTimelineSemaphoreSubmitInfo values = {
+        VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
+        waits.count, waits.values, 1, &ready.value
+      };
+      VkSubmitInfo submit = {
+        VK_STRUCTURE_TYPE_SUBMIT_INFO, aside ? &values : nullptr,
+        waits.count, waits.semaphores, waits.stages, 0, nullptr,
+        aside ? 1 : 0, aside ? &ready.timeline : nullptr
+      };
+      if (submit_locked(c, queue, &submit, VK_NULL_HANDLE) != VK_SUCCESS)
+        return;
+      if (!aside) {
+        pthread_mutex_lock(&c->queue_lock);
+        c->fn.vkQueueWaitIdle(queue);
+        pthread_mutex_unlock(&c->queue_lock);
+      }
+      waits.count = 0;
     }
     for (uint32_t i = 0; i < count; i++) {
         Swapchain *s = (Swapchain *)(uintptr_t)mvk_get_handle(d, 0);
@@ -2771,14 +3320,16 @@ void mvk_wsi_present(MvkCall *call)
             continue;
         }
         if (!aside) {
-            present_one(c, queue, family, &waits, s, index, &target);
+            present_one(c, display, family, &waits, s, index, &target);
             waits.count = 0;
             continue;
         }
         PresentJob *job = calloc(1, sizeof(*job));
         if (!job)
             break;
-        *job = (PresentJob){nullptr, s, index, target, queue, family, ready};
+        *job = (PresentJob){
+          nullptr, s, index, target, display, family, ready
+        };
         s->pending[index] = true;
         pthread_mutex_lock(&w->lock);
         s->queued[index]++;
@@ -2787,7 +3338,7 @@ void mvk_wsi_present(MvkCall *call)
         else
             w->first = job;
         w->last = job;
-        pthread_cond_broadcast(&w->cond);
+        wsi_wake(w);
         pthread_mutex_unlock(&w->lock);
     }
 }
@@ -2806,17 +3357,40 @@ void mvk_wsi_acquire(MvkCall *call)
     /* the present that releases the image must be submitted before its semaphore is waited for. */
     MvkWsi *w = c->wsi;
     if (w && w->running) {
-        pthread_mutex_lock(&w->lock);
+      pthread_mutex_lock(&w->lock);
+      if (s->queued[index]) {
+        w->acquiring++;
+        wsi_wake(w);
         while (s->queued[index])
-            pthread_cond_wait(&w->cond, &w->lock);
-        pthread_mutex_unlock(&w->lock);
+          pthread_cond_wait(&w->cond, &w->lock);
+        w->acquiring--;
+      }
+      pthread_mutex_unlock(&w->lock);
     }
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    /* A replaced image only waits for the application's own rendering.
+     * Its ready value already carries all of the present's waits. */
     bool wait = s->pending[index];
+    PresentPoint ready = s->replaced[index];
+    if (wait && ready.value) {
+      uint64_t done = 0;
+      if (c->fn.vkGetSemaphoreCounterValue(c->device, ready.timeline,
+                                           &done) == VK_SUCCESS &&
+          done >= ready.value && !semaphore && !fence) {
+        s->pending[index] = false;
+        s->replaced[index] = (PresentPoint){};
+        return;
+      }
+    }
+    uint64_t zero = 0;
+    VkTimelineSemaphoreSubmitInfo values = {
+      VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
+      1, &ready.value, semaphore != VK_NULL_HANDLE, &zero
+    };
     VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                           nullptr,
+                           ready.value ? &values : nullptr,
                            wait,
-                           &s->released[index],
+                           ready.value ? &ready.timeline : &s->released[index],
                            &stage,
                            0,
                            nullptr,
@@ -2824,8 +3398,10 @@ void mvk_wsi_acquire(MvkCall *call)
                            &semaphore};
     if (!wait && !semaphore && !fence)
         return;
-    if (submit_locked(c, c->queues[0].queue, &submit, fence) == VK_SUCCESS)
-        s->pending[index] = false;
+    if (submit_locked(c, c->queues[0].queue, &submit, fence) == VK_SUCCESS) {
+      s->pending[index] = false;
+      s->replaced[index] = (PresentPoint){};
+    }
 }
 
 /* no presenter keeps the images of a swapchain that goes. */
@@ -2901,6 +3477,10 @@ void mvk_wsi_close(MvkConnection *c)
     pthread_mutex_destroy(&w->convert_lock);
     pthread_mutex_destroy(&w->lock);
     pthread_cond_destroy(&w->cond);
+#ifdef __linux__
+    if (w->wake_fd >= 0)
+      close(w->wake_fd);
+#endif
     free(w);
     c->wsi = nullptr;
 }
@@ -2920,72 +3500,16 @@ MvkImageChain *mvk_wsi_chain_create(MvkConnection *c, VkImage image, VkFormat fo
     s->mode = VK_PRESENT_MODE_FIFO_KHR;
     s->count = 1;
     s->images[0] = image;
-    s->flip = true;
-    s->released[0] = new_semaphore(c);
-    if (!s->released[0]) {
-        free(s);
-        return nullptr;
-    }
+    s->host_image = true;
     return s;
 }
 
-/* presents a host-owned image after waiting for rendered. */
-void mvk_wsi_chain_present(MvkConnection *c, MvkImageChain *s, VkQueue queue, uint32_t family, VkSemaphore rendered,
-                           const MvkTarget *target, bool sync)
+void mvk_wsi_chain_present(MvkConnection *c, MvkImageChain *s, VkQueue queue,
+                           uint32_t family, const MvkTarget *target, bool sync)
 {
-    MvkWsi *w = wsi_of(c);
-    if (!w || s->pending[0])
-        return;
-    s->mode = sync ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
-    Waits waits = {};
-    if (rendered) {
-        waits.semaphores[0] = rendered;
-        waits.stages[0] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        waits.count = 1;
-    }
-    if (!start_presenting(c, w)) {
-        present_one(c, queue, family, &waits, s, 0, target);
-        return;
-    }
-    uint64_t ready = 0;
-    if (waits.count) {
-        ready = ++w->ready_value;
-        VkTimelineSemaphoreSubmitInfo values = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, waits.count,
-                                                waits.values, 1, &ready};
-        VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &values, waits.count, waits.semaphores, waits.stages,
-                               0, nullptr, 1, &w->ready};
-        submit_locked(c, queue, &submit, VK_NULL_HANDLE);
-    }
-    PresentJob *job = calloc(1, sizeof(*job));
-    if (!job)
-        return;
-    *job = (PresentJob){nullptr, s, 0, *target, queue, family, ready};
-    s->pending[0] = true;
-    pthread_mutex_lock(&w->lock);
-    s->queued[0]++;
-    if (w->last)
-        w->last->next = job;
-    else
-        w->first = job;
-    w->last = job;
-    pthread_cond_broadcast(&w->cond);
-    pthread_mutex_unlock(&w->lock);
-}
-
-/* returns the semaphore for the next render after its present is submitted, or null. */
-VkSemaphore mvk_wsi_chain_acquire(MvkConnection *c, MvkImageChain *s)
-{
-    MvkWsi *w = c->wsi;
-    if (w && w->running) {
-        pthread_mutex_lock(&w->lock);
-        while (s->queued[0])
-            pthread_cond_wait(&w->cond, &w->lock);
-        pthread_mutex_unlock(&w->lock);
-    }
-    if (!s->pending[0])
-        return VK_NULL_HANDLE;
-    s->pending[0] = false;
-    return s->released[0];
+  s->mode = sync ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
+  Waits waits = {};
+  present_one(c, queue, family, &waits, s, 0, target);
 }
 
 /* the image stays the caller's. */
@@ -3059,17 +3583,13 @@ static void copy_shown(MvkConnection *c, Presenter *p, VkCommandBuffer cmd)
     Swapchain *s = p->shown_from;
     VkImage src = s->images[p->shown_index], from = src;
     VkExtent2D e = p->shown_extent;
-    bool flip = s->flip;
+    bool flip = s->host_image;
+    acquire_source(c, cmd, s, p->shown_index, p->tone.on, false);
     if (p->tone.on) {
         ConvertTarget *t = p->space ? &p->standard : &p->convert;
-        barrier(c, cmd, src, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
-                VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         convert_draw(c, cmd, s, p->shown_index, t, p->tone);
         from = t->image;
         flip = false;
-    } else {
-        barrier(c, cmd, src, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
-                VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     }
     barrier(c, cmd, p->last, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -3078,7 +3598,7 @@ static void copy_shown(MvkConnection *c, Presenter *p, VkCommandBuffer cmd)
     barrier(c, cmd, p->last, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT);
-    release_source(c, cmd, src, p->tone.on);
+    release_source(c, cmd, s, p->shown_index, p->tone.on);
 }
 
 /* the first capture of a window that keeps no copy takes the guest image it last presented, still as it was shown. */
@@ -3132,7 +3652,7 @@ bool mvk_wsi_readback(uint32_t window, uint32_t source, void *pixels, uint32_t c
         Presenter *q = g_presenters[i];
         if (q && q->window == window && (layers ? q->source == source : (!source || q->last_source == source))) {
             p = q;
-            p->refs++;
+            p->users++;
             break;
         }
     }
@@ -3152,7 +3672,7 @@ bool mvk_wsi_readback(uint32_t window, uint32_t source, void *pixels, uint32_t c
             *serial = p->info_serial;
         }
         pthread_mutex_unlock(&p->info_lock);
-        presenter_put(c, p);
+        presenter_done(p);
         return ok;
     }
     pthread_mutex_lock(&p->lock);
@@ -3222,7 +3742,7 @@ bool mvk_wsi_readback(uint32_t window, uint32_t source, void *pixels, uint32_t c
     }
 out:
     pthread_mutex_unlock(&p->lock);
-    presenter_put(c, p);
+    presenter_done(p);
     return ok;
 }
 
@@ -3238,7 +3758,7 @@ void mime_vk_layer(const MimeWinLayer *layer)
             p = g_presenters[i];
     MvkTarget t = {layer->window_id, layer->source, layer->order, layer->client, layer->visible, layer->stamp};
     if (p) {
-        p->refs++;
+        p->users++;
         p->placed = t;
     }
     pthread_mutex_unlock(&g_presenters_lock);
@@ -3247,5 +3767,5 @@ void mime_vk_layer(const MimeWinLayer *layer)
     MimeUiPlace place = {t.client, t.visible, t.order, t.stamp, layer->follows != 0, layer->hidden,
                          MIME_MIN(layer->hidden_count, MIME_LAYER_HIDDEN_MAX)};
     mime_ui_vk_place(t.window, t.source, &place);
-    presenter_put(p->conn, p);
+    presenter_done(p);
 }

@@ -38,12 +38,17 @@ struct MvkConnection {
     PFN_vkGetInstanceProcAddr gipa;
     VkInstance instance;
     struct HostInstance *host_instance; /* the instance above when the guest's request for it is shared, see vulkan.c. */
+    pthread_mutex_t devices_lock;
+    MvkConnection *next_device;
+    uint32_t device_id;
     VkDevice device;
     VkPhysicalDevice physical_device;
     MvkDispatch fn;
     bool host_import; /* the device imports guest memory. */
     bool timelines;   /* the device has timeline semaphores, whether the guest asked for them or not. */
     bool hdr_metadata; /* and VK_EXT_hdr_metadata. */
+    bool present_fences;
+    bool dmabuf;
     bool gpl;          /* VK_EXT_graphics_pipeline_library with fast linking. */
     struct MvkD12PipeCache *d12pipe; /* host-side DXIL stage cache and GPL library cache; see d12pipe.c. */
     pthread_mutex_t queue_lock; /* the queues, which the presenting thread submits to as well. */
@@ -51,6 +56,7 @@ struct MvkConnection {
     struct {
         VkQueue queue;
         uint32_t family;
+        uint32_t id;
     } queues[64];
     struct MvkWsi *wsi; /* vkwsi.c. */
     struct MvkVideo *video; /* video.c. */
@@ -69,14 +75,11 @@ struct MvkConnection {
     uint32_t record_free_count;
     uint32_t records_pending;
     uint32_t record_waiters;
-    bool has_secondary;
+    uint32_t secondary_count;
     pthread_mutex_t record_lock;
     pthread_cond_t record_done;
     /* the command pool of each command buffer, open addressing. */
-    struct {
-        VkCommandBuffer buffer;
-        VkCommandPool pool;
-    } *buffer_pools;
+    struct MvkBufferPool *buffer_pools;
     size_t buffer_pool_size, buffer_pool_used;
 
     /* timeline values the guest waits for, see vulkan.c. */
@@ -122,6 +125,7 @@ typedef struct MvkCall {
     VkCommandBuffer command_buffer; /* while a recorded stream is replayed. */
     MvkCallHeader header;
     MvkEncoder out;
+    uint64_t ring_end;
     int replying;
     bool submit_follows;
     bool record_follows;
@@ -134,6 +138,7 @@ extern const char *const mvk_generated_names[MVK_OP_GENERATED_COUNT];
 
 uint64_t mvk_get_handle(MvkDecoder *d, int dispatchable);
 void mvk_bind_id(MvkCall *c, uint64_t id, uint64_t handle);
+void mvk_prefault(void *host, uint64_t span);
 uint64_t mvk_host_id(MvkEncoder *e, uint64_t handle);
 void mvk_check(MvkCall *c, VkResult result, const char *what);
 void mvk_unsupported(MvkCall *c, const char *what);
@@ -158,7 +163,7 @@ void mvk_internal_device(MvkConnection *c, VkPhysicalDevice physical, VkDevice d
 
 /* budget.c: device local memory is refused once it would leave the desktop less than its margin. */
 /* after the dispatch table is loaded: allocations of the device go through the budget, and the guest sees it. */
-void mvk_budget_hook(MvkConnection *c);
+void mvk_budget_hook(MvkConnection *c, const VkDeviceCreateInfo *info);
 void mvk_budget_forget(VkDevice device);
 /* whether size bytes of device local memory fit now, for what the driver allocates itself. */
 bool mvk_budget_fits(MvkConnection *c, VkDeviceSize size);
@@ -224,15 +229,12 @@ void mvk_wsi_drain(MvkConnection *c);
 /* every guest process's calls posted so far run and their presents shown or kept, for a read of what a window presented. */
 void mime_vk_sync(void);
 
-/*
- * presents a bottom-first host-rendered image on a guest window, like a single-image swapchain. presentation
- * requires VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; rendering resumes after waiting on the semaphore returned by acquire.
- */
+/* Host images stay in GENERAL between uses on the rendering queue. */
 typedef struct Swapchain MvkImageChain;
-MvkImageChain *mvk_wsi_chain_create(MvkConnection *c, VkImage image, VkFormat format, VkExtent2D extent);
-void mvk_wsi_chain_present(MvkConnection *c, MvkImageChain *s, VkQueue queue, uint32_t family, VkSemaphore rendered,
-                           const MvkTarget *target, bool sync);
-VkSemaphore mvk_wsi_chain_acquire(MvkConnection *c, MvkImageChain *s);
+MvkImageChain *mvk_wsi_chain_create(MvkConnection *c, VkImage image,
+                                   VkFormat format, VkExtent2D extent);
+void mvk_wsi_chain_present(MvkConnection *c, MvkImageChain *s, VkQueue queue,
+                           uint32_t family, const MvkTarget *target, bool sync);
 void mvk_wsi_chain_destroy(MvkConnection *c, MvkImageChain *s);
 
 
