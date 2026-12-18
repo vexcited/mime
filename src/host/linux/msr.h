@@ -53,6 +53,7 @@ typedef struct MimeMsrVmConfig {
   bool has_tm1;
   bool has_xtpr;
   bool has_ds;
+  bool has_rtm;
   bool has_nx;
   bool has_turbo;
   bool has_hw_pstate;
