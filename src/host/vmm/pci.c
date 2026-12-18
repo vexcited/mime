@@ -24,7 +24,7 @@ typedef struct PciFunction {
     uint8_t clear[MIME_PCI_CONFIG];    /* bits a write of one clears. */
 } PciFunction;
 
-#define MIME_PCI_ECAMS 8
+#define MIME_PCI_ECAMS 32
 
 typedef struct PciEcam {
     uint16_t segment;
@@ -56,6 +56,57 @@ static uint32_t get32(const uint8_t *p)
     uint32_t v;
     memcpy(&v, p, sizeof(v));
     return v;
+}
+
+static void put16(uint8_t *p, uint16_t v)
+{
+  memcpy(p, &v, sizeof(v));
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+  memcpy(p, &v, sizeof(v));
+}
+
+static void synthesize_fallback_caps(PciFunction *f)
+{
+  uint8_t hdr = f->config[0x0E] & 0x7Fu;
+  if (hdr > 1) {
+    f->config[0x06] &= ~0x10;
+    return;
+  }
+  uint8_t cls = f->config[0x0B];
+  uint8_t sub = f->config[0x0A];
+  bool is_root = f->parent < 0;
+
+  f->config[0x34] = 0x40;
+
+  f->config[0x40] = 0x01;
+  f->config[0x41] = 0x50;
+  put16(f->config + 0x42, 0x0003u);
+  put16(f->config + 0x44, 0x0008u);
+
+  f->config[0x50] = 0x05;
+  f->config[0x51] = 0x70;
+  put16(f->config + 0x52, 0x0080u);
+
+  uint16_t port_type = 0;
+  if (hdr == 1)
+    port_type = is_root ? 4u : 6u;
+  else
+    port_type = is_root ? 9u : 0u;
+  f->config[0x70] = 0x10;
+  f->config[0x71] = 0x00;
+  put16(f->config + 0x72, (uint16_t)(0x0002u | (port_type << 4)));
+  put32(f->config + 0x74, 0x00008001u);
+  if (port_type != 9u) {
+    uint8_t spd = (cls == 0x03 || (cls == 0x01 && sub == 0x08)) ? 3u : 2u;
+    uint8_t wid = cls == 0x03 ? 16u : (cls == 0x01 && sub == 0x08) ? 4u : 1u;
+    uint32_t lcap = (uint32_t)spd | ((uint32_t)wid << 4);
+    uint16_t lsta = (uint16_t)(spd | ((uint16_t)wid << 4));
+    put32(f->config + 0x7C, lcap);
+    put16(f->config + 0x82, lsta);
+  }
 }
 
 static void writable(PciFunction *f, uint32_t at, uint32_t bits, uint32_t bytes)
@@ -462,11 +513,6 @@ bool mime_pci_init(MimeVm *vm)
         f->parent = -1;
         memcpy(f->sizes, h->sizes, sizeof(f->sizes));
         memcpy(f->config, h->config, MIME_MIN(h->length, (uint32_t)MIME_PCI_CONFIG));
-        /* a user reads the header alone, so the list of capabilities would point at nothing. */
-        if (h->length < 256) {
-            f->config[0x06] &= ~0x10;
-            f->config[0x34] = 0;
-        }
     }
     for (uint32_t i = 0; i < b->count; i++) {
         uint16_t parent = capture->functions[i].parent;
@@ -474,11 +520,22 @@ bool mime_pci_init(MimeVm *vm)
             if (j != i && b->functions[j].domain == b->functions[i].domain &&
                 (b->functions[j].bus << 8 | b->functions[j].devfn) == parent && bridge(&b->functions[j]))
                 b->functions[i].parent = (int32_t)j;
+        if (capture->functions[i].length < 256) {
+          if (b->functions[i].config[0x06] & 0x10)
+            synthesize_fallback_caps(&b->functions[i]);
+          else
+            b->functions[i].config[0x34] = 0;
+        }
         masks(&b->functions[i]);
     }
     free(capture);
-    /* amd latches the extended register number in bits 24 to 27, intel keeps them zero. */
+    /* AMD latches extended register bits 24 to 27 while Intel keeps zero. */
     const PciFunction *host = find(b, 0, 0, 0);
+    for (uint32_t i = 0; !host && i < b->count; i++) {
+      const PciFunction *f = &b->functions[i];
+      if (f->config[0x0B] == 0x06 && f->config[0x0A] == 0x00)
+        host = f;
+    }
     b->address_bits = host && get16(host->config) == 0x1022 ? 0x8FFFFFFCu : 0x80FFFFFCu;
     pthread_mutex_init(&b->lock, nullptr);
     find_ecam(vm, b);
@@ -505,20 +562,41 @@ bool mime_pci_ecam_info(const MimeVm *vm, uint64_t *base_out,
   if (!vm || !vm->pci)
     return false;
   const MimePciBus *b = vm->pci;
-  for (uint32_t i = 0; i < b->ecam_count; i++) {
-    if (b->ecams[i].segment != 0)
-      continue;
-    uint64_t span = b->ecams[i].end - b->ecams[i].base;
-    uint32_t buses = (uint32_t)(span >> 20);
-    if (!buses)
-      continue;
-    if (base_out)
-      *base_out = b->ecams[i].base;
-    if (buses_out)
-      *buses_out = buses;
-    return true;
+  bool found = false;
+  uint16_t chosen_seg = 0;
+  uint64_t chosen_base = 0;
+  uint64_t max_end = 0;
+  for (int pass = 0; pass < 2 && !found; pass++) {
+    for (uint32_t i = 0; i < b->ecam_count; i++) {
+      if (pass == 0 && b->ecams[i].segment != 0)
+        continue;
+      if (b->ecams[i].end <= b->ecams[i].start)
+        continue;
+      if (!found) {
+        chosen_seg = b->ecams[i].segment;
+        chosen_base = b->ecams[i].base;
+        max_end = b->ecams[i].end;
+        found = true;
+      }
+      else if (b->ecams[i].segment == chosen_seg &&
+               b->ecams[i].base == chosen_base &&
+               b->ecams[i].end > max_end) {
+        max_end = b->ecams[i].end;
+      }
+    }
   }
-  return false;
+  if (!found || max_end <= chosen_base)
+    return false;
+  uint32_t buses = (uint32_t)((max_end - chosen_base) >> 20);
+  if (!buses)
+    return false;
+  if (buses > 256u)
+    buses = 256u;
+  if (base_out)
+    *base_out = chosen_base;
+  if (buses_out)
+    *buses_out = buses;
+  return true;
 #else
   (void)vm;
   (void)base_out;
