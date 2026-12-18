@@ -388,41 +388,136 @@
 "Start"=dword:00000000
 "ErrorControl"=dword:00000001
 "Group"="Boot Bus Extender"
+"ImagePath"=expand:"System32\\drivers\\pci.sys"
 [HKLM\SYSTEM\CurrentControlSet\Services\msisadrv]
 "Type"=dword:00000001
 "Start"=dword:00000000
 "ErrorControl"=dword:00000003
 "Group"="Boot Bus Extender"
-[HKLM\SYSTEM\CurrentControlSet\Services\stornvme]
+"ImagePath"=expand:"System32\\drivers\\msisadrv.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\disk]
+"DisplayName"="Disk Driver"
+"Type"=dword:00000001
+"Start"=dword:00000000
+"ErrorControl"=dword:00000001
+"Group"="SCSI Class"
+"ImagePath"=expand:"System32\\drivers\\disk.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\partmgr]
+"DisplayName"="Partition driver"
+"Type"=dword:00000001
+"Start"=dword:00000000
+"ErrorControl"=dword:00000003
+"Group"="Boot Bus Extender"
+"ImagePath"=expand:"System32\\drivers\\partmgr.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\volmgr]
+"DisplayName"="Volume Manager Driver"
+"Type"=dword:00000001
+"Start"=dword:00000000
+"ErrorControl"=dword:00000003
+"Group"="System Bus Extender"
+"ImagePath"=expand:"System32\\drivers\\volmgr.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\volsnap]
+"DisplayName"="Volume Shadow Copy driver"
+"Type"=dword:00000001
+"Start"=dword:00000000
+"ErrorControl"=dword:00000003
+"Group"="Primary Disk"
+"ImagePath"=expand:"System32\\drivers\\volsnap.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\Ntfs]
+"DisplayName"="Ntfs"
+"Type"=dword:00000002
+"Start"=dword:00000003
+"ErrorControl"=dword:00000001
+"Group"="Boot File System"
+"ImagePath"=expand:"System32\\drivers\\ntfs.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\FltMgr]
+"DisplayName"="@%SystemRoot%\\system32\\drivers\\fltmgr.sys,-10001"
+"Type"=dword:00000002
+"Start"=dword:00000000
+"ErrorControl"=dword:00000003
+"Group"="FSFilter Infrastructure"
+"ImagePath"=expand:"system32\\drivers\\fltmgr.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\storahci]
+"DisplayName"="Microsoft Standard SATA AHCI Driver"
 "Type"=dword:00000001
 "Start"=dword:00000000
 "ErrorControl"=dword:00000003
 "Group"="SCSI miniport"
-[HKLM\SYSTEM\CurrentControlSet\Services\CmBatt]
+"ImagePath"=expand:"System32\\drivers\\storahci.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\storport]
 "Type"=dword:00000001
 "Start"=dword:00000000
 "ErrorControl"=dword:00000003
-"Group"="Extended Base"
-[HKLM\SYSTEM\CurrentControlSet\Services\netwtw]
+"Group"="SCSI miniport"
+"ImagePath"=expand:"System32\\drivers\\storport.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\mountmgr]
+"DisplayName"="Mount Point Manager"
 "Type"=dword:00000001
-"Start"=dword:00000002
-"ErrorControl"=dword:00000001
-"Group"="NDIS"
-[HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm]
+"Start"=dword:00000000
+"ErrorControl"=dword:00000003
+"Group"="System Bus Extender"
+"ImagePath"=expand:"System32\\drivers\\mountmgr.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\NDIS]
+"DisplayName"="NDIS System Driver"
 "Type"=dword:00000001
-"Start"=dword:00000002
+"Start"=dword:00000000
 "ErrorControl"=dword:00000001
+"Group"="NDIS Wrapper"
+"ImagePath"=expand:"system32\\drivers\\ndis.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\BasicDisplay]
+"Type"=dword:00000001
+"Start"=dword:00000001
+"ErrorControl"=dword:00000000
 "Group"="Video"
-[HKLM\SYSTEM\CurrentControlSet\Services\igdkmd64]
+"ImagePath"=expand:"System32\\drivers\\BasicDisplay.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\DXGKrnl]
+"DisplayName"="LDDM Graphics Subsystem"
 "Type"=dword:00000001
-"Start"=dword:00000002
-"ErrorControl"=dword:00000001
-"Group"="Video"
-[HKLM\SYSTEM\CurrentControlSet\Services\IntcAudioBus]
+"Start"=dword:00000000
+"ErrorControl"=dword:00000000
+"Group"="Video Init"
+"ImagePath"=expand:"System32\\drivers\\dxgkrnl.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\USBHUB3]
+"DisplayName"="SuperSpeed Hub"
 "Type"=dword:00000001
 "Start"=dword:00000003
 "ErrorControl"=dword:00000001
-"Group"="AudioGroup"
+"ImagePath"=expand:"System32\\drivers\\USBHUB3.SYS"
+[HKLM\SYSTEM\CurrentControlSet\Services\hidusb]
+"DisplayName"="Microsoft HID Class Driver"
+"Type"=dword:00000001
+"Start"=dword:00000003
+"ErrorControl"=dword:00000001
+"Group"="Extended Base"
+"ImagePath"=expand:"System32\\drivers\\hidusb.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\kbdclass]
+"DisplayName"="Keyboard Class Driver"
+"Type"=dword:00000001
+"Start"=dword:00000001
+"ErrorControl"=dword:00000001
+"Group"="Keyboard Class"
+"ImagePath"=expand:"System32\\drivers\\kbdclass.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\mouclass]
+"DisplayName"="Mouse Class Driver"
+"Type"=dword:00000001
+"Start"=dword:00000001
+"ErrorControl"=dword:00000001
+"Group"="Pointer Class"
+"ImagePath"=expand:"System32\\drivers\\mouclass.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\kbdhid]
+"DisplayName"="Keyboard HID Driver"
+"Type"=dword:00000001
+"Start"=dword:00000003
+"ErrorControl"=dword:00000001
+"Group"="Keyboard Port"
+"ImagePath"=expand:"System32\\drivers\\kbdhid.sys"
+[HKLM\SYSTEM\CurrentControlSet\Services\mouhid]
+"DisplayName"="Mouse HID Driver"
+"Type"=dword:00000001
+"Start"=dword:00000003
+"ErrorControl"=dword:00000001
+"Group"="Pointer Port"
+"ImagePath"=expand:"System32\\drivers\\mouhid.sys"
 
 ; the bluetooth support service, mime's own bthserv.dll in svchost -k LocalService, as windows 11 registers it: started
 ; on demand by the arrival of a radio or by a client that asks the endpoint mapper for its rpc interface.
@@ -715,21 +810,46 @@
 "Start"=dword:00000002
 "Type"=dword:00000010
 
-; The key store must exist even when the service is stopped.
-[HKLM\SYSTEM\CurrentControlSet\Services\Tpm]
-"Description"="@%SystemRoot%\\System32\\tpm.sys,-101"
-"DisplayName"="@%SystemRoot%\\System32\\tpm.sys,-100"
+[HKLM\SYSTEM\CurrentControlSet\Services\TPM]
+"Description"="@tpm.inf,%TPM.SVCDESC%;Trusted Platform Module 2.0 Services"
+"DisplayName"="@tpm.inf,%TPM.SVCDESC%;Trusted Platform Module 2.0 Services"
 "ErrorControl"=dword:00000001
-"Group"="TPM"
-"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k LocalService -p"
+"Group"="Boot Bus Extender"
+"ImagePath"=expand:"\\SystemRoot\\System32\\drivers\\tpm.sys"
+"Start"=dword:00000000
+"Type"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\TPM\PlatformQuoteKeys]
+
+[HKLM\SYSTEM\CurrentControlSet\Services\TBS]
+"Description"="Enables access to the Trusted Platform Module, which provides hardware-based cryptographic services to system components and applications."
+"DisplayName"="TPM Base Services"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k LocalServiceAndNoImpersonation -p"
 "ObjectName"="NT AUTHORITY\\LocalService"
-"ServiceDll"=expand:"%SystemRoot%\\System32\\tpmcoreservice.dll"
-"ServiceDllUnloadOnStop"=dword:00000001
 "ServiceSidType"=dword:00000001
 "Start"=dword:00000003
 "Type"=dword:00000020
 
-[HKLM\SYSTEM\CurrentControlSet\Services\Tpm\PlatformQuoteKeys]
+[HKLM\SYSTEM\CurrentControlSet\Services\TBS\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\tbs.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\wscsvc]
+"DependOnService"=multi:"RpcSs"
+"Description"="Monitors and reports security health settings on the computer."
+"DisplayName"="Security Center"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p"
+"ObjectName"="NT AUTHORITY\\LocalService"
+"RequiredPrivileges"=multi:"SeChangeNotifyPrivilege","SeImpersonatePrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000003
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\wscsvc\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\wscsvc.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
 
 [HKLM\SYSTEM\CurrentControlSet\Services\MMCSS]
 "Description"="Enables relative prioritization of work based on system-wide task priorities. This is intended mainly for multimedia applications. If this service is stopped, individual tasks resort to their default priority."

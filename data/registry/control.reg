@@ -29,7 +29,7 @@
 "EarlyStartServices"=multi:"RpcSs","Power","BrokerInfrastructure","SystemEventsBroker","DcomLaunch","RpcEpMapper","LSM","AppIdSvc","AppxSvc"
 "PreshutdownOrder"=multi:
 ; the options the boot loader started the system with, as read on windows 11.
-"SystemStartOptions"=" NOEXECUTE=OPTIN  FVEBOOT=2666496  NOVGA"
+"SystemStartOptions"=" NOEXECUTE=OPTIN  NOVGA"
 
 ; the groups services start in, as the install image has them. services.exe starts the automatic services by this order.
 [HKLM\SYSTEM\CurrentControlSet\Control\ServiceGroupOrder]
@@ -362,13 +362,12 @@
 "Enabled"=dword:00000000
 "AuditModeEnabled"=dword:00000000
 
+[HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power]
+"HiberbootEnabled"=dword:00000001
+
 [HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs]
 "*kernel32"="kernel32.dll"
 "_wow64cpu"="wow64cpu.dll"
-"_wowarmhw"="wowarmhw.dll"
-"_xtajit"="xtajit.dll"
-"_xtajitf"="xtajitf.dll"
-"_xtajitse"="xtajitse.dll"
 "advapi32"="advapi32.dll"
 "clbcatq"="clbcatq.dll"
 "combase"="combase.dll"
@@ -398,8 +397,6 @@
 "wow64con"="wow64con.dll"
 "wow64win"="wow64win.dll"
 "WS2_32"="WS2_32.dll"
-"xtajit64"="xtajit64.dll"
-"xtajit64se"="xtajit64se.dll"
 
 [HKLM\SYSTEM\CurrentControlSet\Control\CrashControl]
 "AutoReboot"=dword:00000001

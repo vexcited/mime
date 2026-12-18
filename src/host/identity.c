@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -50,43 +51,170 @@ static void make_computer_name(char *out, size_t size)
     snprintf(out, size, "DESKTOP-%s", suffix);
 }
 
-/* serial number of the case, like the one printed under a real machine. */
-static void make_machine_serial(char *out, size_t size)
+#ifdef __linux__
+static void read_dmi_field(const char *name, char *out, size_t size)
 {
-    size = MIME_MIN(size, 15);
-    for (size_t i = 0; i + 1 < size; i++)
-        out[i] = (char)('0' + arc4random_uniform(10));
-    out[size - 1] = 0;
+  char path[96];
+  snprintf(path, sizeof(path), "/sys/class/dmi/id/%s", name);
+  out[0] = 0;
+  FILE *f = fopen(path, "r");
+  if (!f) {
+    return;
+  }
+  if (!fgets(out, (int)size, f)) {
+    out[0] = 0;
+  }
+  fclose(f);
+  out[strcspn(out, "\r\n")] = 0;
 }
 
-/* prefers host /etc/machine-id formatted as a UUID, falling back to random UUIDv4. */
+static bool dmi_serial_usable(const char *s)
+{
+  if (!s || !s[0]) {
+    return false;
+  }
+  static const char *const bad[] = {
+    "To Be Filled By O.E.M.",
+    "Default string",
+    "System Serial Number",
+    "Chassis Serial Number",
+    "None",
+    "N/A",
+    "Not Specified",
+    "Not Applicable",
+    "0",
+    "00000000",
+    "123456789",
+  };
+  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    if (strcasecmp(s, bad[i]) == 0) {
+      return false;
+    }
+  }
+  bool has_alnum = false;
+  for (const char *p = s; *p; p++) {
+    unsigned char c = (unsigned char)*p;
+    if (c < 0x20 || c >= 0x7F) {
+      return false;
+    }
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z')) {
+      has_alnum = true;
+    }
+  }
+  return has_alnum;
+}
+
+static bool dmi_uuid_usable(const char *raw, char *out, size_t size)
+{
+  if (strlen(raw) != 36 || size < 37) {
+    return false;
+  }
+  char tmp[37];
+  bool all_zero = true;
+  bool all_ff = true;
+  for (int i = 0; i < 36; i++) {
+    char c = raw[i];
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (c != '-') {
+        return false;
+      }
+      tmp[i] = '-';
+      continue;
+    }
+    if (c >= 'a' && c <= 'f') {
+      c = (char)(c - 'a' + 'A');
+    }
+    if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) {
+      return false;
+    }
+    if (c != '0') {
+      all_zero = false;
+    }
+    if (c != 'F') {
+      all_ff = false;
+    }
+    tmp[i] = c;
+  }
+  tmp[36] = 0;
+  if (all_zero || all_ff) {
+    return false;
+  }
+  mime_strlcpy(out, tmp, size);
+  return true;
+}
+#endif
+
+static void make_machine_serial(char *out, size_t size)
+{
+#ifdef __linux__
+  static const char *const fields[] = {
+    "product_serial",
+    "board_serial",
+    "chassis_serial",
+  };
+  for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+    char buf[64];
+    read_dmi_field(fields[i], buf, sizeof(buf));
+    char *start = buf;
+    while (*start == ' ' || *start == '\t') {
+      start++;
+    }
+    size_t len = strlen(start);
+    while (len && (start[len - 1] == ' ' || start[len - 1] == '\t')) {
+      start[--len] = 0;
+    }
+    if (dmi_serial_usable(start)) {
+      mime_strlcpy(out, start, size);
+      return;
+    }
+  }
+#endif
+  size = MIME_MIN(size, 15);
+  for (size_t i = 0; i + 1 < size; i++) {
+    out[i] = (char)('0' + arc4random_uniform(10));
+  }
+  out[size - 1] = 0;
+}
+
 static void make_machine_uuid(char *out, size_t size)
 {
 #ifdef __linux__
-    FILE *f = fopen("/etc/machine-id", "r");
-    if (f) {
-        char hex[40] = {};
-        if (fgets(hex, sizeof(hex), f)) {
-            hex[strcspn(hex, "\r\n")] = 0;
-            if (strlen(hex) == 32) {
-                for (int i = 0; i < 32; i++)
-                    if (hex[i] >= 'a' && hex[i] <= 'f')
-                        hex[i] = (char)(hex[i] - 'a' + 'A');
-                snprintf(out, size, "%.8s-%.4s-%.4s-%.4s-%.12s", hex, hex + 8, hex + 12, hex + 16, hex + 20);
-                fclose(f);
-                return;
-            }
+  char dmi[64];
+  read_dmi_field("product_uuid", dmi, sizeof(dmi));
+  if (dmi_uuid_usable(dmi, out, size)) {
+    return;
+  }
+  FILE *f = fopen("/etc/machine-id", "r");
+  if (f) {
+    char hex[40] = {};
+    if (fgets(hex, sizeof(hex), f)) {
+      hex[strcspn(hex, "\r\n")] = 0;
+      if (strlen(hex) == 32) {
+        for (int i = 0; i < 32; i++) {
+          if (hex[i] >= 'a' && hex[i] <= 'f') {
+            hex[i] = (char)(hex[i] - 'a' + 'A');
+          }
         }
+        snprintf(
+          out, size, "%.8s-%.4s-%.4s-%.4s-%.12s", hex, hex + 8, hex + 12,
+          hex + 16, hex + 20);
         fclose(f);
+        return;
+      }
     }
+    fclose(f);
+  }
 #endif
-    uint32_t r[4];
-    for (int i = 0; i < 4; i++)
-        r[i] = arc4random();
-    r[1] = (r[1] & 0xFFFF0FFF) | 0x00004000; /* version 4. */
-    r[2] = (r[2] & 0x3FFFFFFF) | 0x80000000; /* the RFC 4122 variant. */
-    snprintf(out, size, "%08X-%04X-%04X-%04X-%04X%08X", r[0], r[1] >> 16, r[1] & 0xFFFF, r[2] >> 16,
-             r[2] & 0xFFFF, r[3]);
+  uint32_t r[4];
+  for (int i = 0; i < 4; i++) {
+    r[i] = arc4random();
+  }
+  r[1] = (r[1] & 0xFFFF0FFF) | 0x00004000;
+  r[2] = (r[2] & 0x3FFFFFFF) | 0x80000000;
+  snprintf(
+    out, size, "%08X-%04X-%04X-%04X-%04X%08X", r[0], r[1] >> 16,
+    r[1] & 0xFFFF, r[2] >> 16, r[2] & 0xFFFF, r[3]);
 }
 
 #ifdef __linux__
