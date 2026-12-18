@@ -420,3 +420,80 @@ DECLSPEC_EXPORT HRESULT WINAPI CreateAsyncBindCtxEx(IBindCtx *original, DWORD op
     }
     return S_OK;
 }
+
+DECLSPEC_EXPORT HRESULT WINAPI BindAsyncMoniker(
+  LPMONIKER moniker, DWORD opt, IBindStatusCallback *callback, REFIID iid,
+  LPVOID *result)
+{
+  if (!result) {
+    return E_INVALIDARG;
+  }
+
+  *result = nullptr;
+  if (!moniker || !iid) {
+    return E_INVALIDARG;
+  }
+
+  IBindCtx *ctx = nullptr;
+  HRESULT hr = CreateAsyncBindCtxEx(
+    nullptr, opt, callback, nullptr, &ctx, 0);
+  if (FAILED(hr)) {
+    return hr;
+  }
+
+  if (IsEqualIID(iid, &IID_IStream)) {
+    hr = moniker->lpVtbl->BindToStorage(moniker, ctx, nullptr, iid, result);
+  }
+  else {
+    hr = moniker->lpVtbl->BindToObject(moniker, ctx, nullptr, iid, result);
+    if (hr == E_NOTIMPL) {
+      hr = moniker->lpVtbl->BindToStorage(moniker, ctx, nullptr, iid, result);
+    }
+  }
+
+  ctx->lpVtbl->Release(ctx);
+  return hr;
+}
+
+DECLSPEC_EXPORT HRESULT WINAPI MkParseDisplayNameEx(
+  IBindCtx *context, LPCWSTR name, ULONG *eaten, LPMONIKER *moniker)
+{
+  if (eaten) {
+    *eaten = 0;
+  }
+  if (moniker) {
+    *moniker = nullptr;
+  }
+
+  if (!context || !name || !eaten || !moniker) {
+    return E_INVALIDARG;
+  }
+
+  if (!*name) {
+    return MK_E_SYNTAX;
+  }
+
+  LPCWSTR colon = wcschr(name, L':');
+  BOOL has_scheme = colon && (colon - name >= 2);
+  if (has_scheme) {
+    for (LPCWSTR p = name; p < colon; p++) {
+      WCHAR c = *p;
+      BOOL ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+        (c >= L'0' && c <= L'9') || c == L'+' || c == L'-' || c == L'.';
+      if (!ok) {
+        has_scheme = FALSE;
+        break;
+      }
+    }
+  }
+
+  if (has_scheme) {
+    HRESULT hr = CreateURLMoniker(nullptr, name, moniker);
+    if (SUCCEEDED(hr)) {
+      *eaten = (ULONG)lstrlenW(name);
+    }
+    return hr;
+  }
+
+  return MkParseDisplayName(context, name, eaten, moniker);
+}

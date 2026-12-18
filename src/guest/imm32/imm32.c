@@ -182,7 +182,18 @@ IMMAPI HIMC WINAPI ImmGetContext(HWND hwnd)
 
 IMMAPI BOOL WINAPI ImmReleaseContext(HWND hwnd, HIMC himc)
 {
+  if (!hwnd || !IsWindow(hwnd)) {
+    return FALSE;
+  }
+
+  if (!himc) {
     return TRUE;
+  }
+
+  lock();
+  BOOL ok = from_handle(himc) != nullptr;
+  unlock();
+  return ok;
 }
 
 static void set_window_context(HWND hwnd, HIMC himc)
@@ -276,10 +287,22 @@ IMMAPI LONG WINAPI ImmGetCompositionStringA(HIMC himc, DWORD index, LPVOID buffe
     return n;
 }
 
-IMMAPI BOOL WINAPI ImmSetCompositionStringW(HIMC himc, DWORD index, LPVOID comp, DWORD comp_size, LPVOID read,
-                                            DWORD read_size)
+IMMAPI BOOL WINAPI ImmSetCompositionStringW(
+  HIMC himc, DWORD index, LPVOID comp, DWORD comp_size, LPVOID read,
+  DWORD read_size)
 {
+  (void)read;
+  (void)read_size;
+
+  if (!own_context(himc)) {
     return FALSE;
+  }
+
+  if (!index || (comp_size && !comp)) {
+    return FALSE;
+  }
+
+  return NtUserMimeIme(MIME_IME_NOTIFY, CPS_CANCEL, 0, nullptr, 0) != 0;
 }
 
 IMMAPI BOOL WINAPI ImmGetCompositionWindow(HIMC himc, LPCOMPOSITIONFORM form)
@@ -388,6 +411,33 @@ IMMAPI BOOL WINAPI ImmSetCompositionFontW(HIMC himc, LPLOGFONTW font)
     return ok;
 }
 
+IMMAPI BOOL WINAPI ImmSetCompositionFontA(HIMC himc, LPLOGFONTA font)
+{
+  if (!font) {
+    return FALSE;
+  }
+
+  LOGFONTW wide = {0};
+  wide.lfHeight = font->lfHeight;
+  wide.lfWidth = font->lfWidth;
+  wide.lfEscapement = font->lfEscapement;
+  wide.lfOrientation = font->lfOrientation;
+  wide.lfWeight = font->lfWeight;
+  wide.lfItalic = font->lfItalic;
+  wide.lfUnderline = font->lfUnderline;
+  wide.lfStrikeOut = font->lfStrikeOut;
+  wide.lfCharSet = font->lfCharSet;
+  wide.lfOutPrecision = font->lfOutPrecision;
+  wide.lfClipPrecision = font->lfClipPrecision;
+  wide.lfQuality = font->lfQuality;
+  wide.lfPitchAndFamily = font->lfPitchAndFamily;
+  MultiByteToWideChar(
+    CP_ACP, 0, font->lfFaceName, -1, wide.lfFaceName, LF_FACESIZE);
+  wide.lfFaceName[LF_FACESIZE - 1] = 0;
+
+  return ImmSetCompositionFontW(himc, &wide);
+}
+
 IMMAPI BOOL WINAPI ImmGetOpenStatus(HIMC himc)
 {
     lock();
@@ -443,128 +493,321 @@ IMMAPI BOOL WINAPI ImmNotifyIME(HIMC himc, DWORD action, DWORD index, DWORD valu
     return NtUserMimeIme(MIME_IME_NOTIFY, index, 0, nullptr, 0) != 0;
 }
 
-/* no ime processed the key, which Windows reports as VK_PROCESSKEY. */
+static BOOL g_imm_disabled_all;
+static DWORD g_imm_disabled_threads[32];
+static SIZE_T g_imm_disabled_count;
+static PVOID g_imm_shared_info;
+static HINSTANCE g_imm_client_inst;
+
+static BOOL is_ime_ui_msg(UINT msg)
+{
+  return (msg >= 0x010Du && msg <= 0x010Fu) ||
+         (msg >= 0x0281u && msg <= 0x0288u);
+}
+
 IMMAPI UINT WINAPI ImmGetVirtualKey(HWND hwnd)
 {
+  if (!hwnd || !IsWindow(hwnd)) {
     return VK_PROCESSKEY;
+  }
+
+  HIMC himc = ImmGetContext(hwnd);
+  return himc ? VK_PROCESSKEY : 0;
 }
 
-/* Windows creates an "IME" class window per thread. mime has none, and callers handle NULL. */
 IMMAPI HWND WINAPI ImmGetDefaultIMEWnd(HWND hwnd)
 {
+  if (!hwnd || !IsWindow(hwnd)) {
     return nullptr;
+  }
+
+  return GetAncestor(hwnd, GA_ROOT);
 }
 
-/* the layout has an input method when the desktop does. */
 IMMAPI BOOL WINAPI ImmIsIME(HKL hkl)
 {
-    return NtUserMimeIme(MIME_IME_AVAILABLE, 0, 0, nullptr, 0) != 0;
+  (void)hkl;
+
+  if (g_imm_disabled_all) {
+    return FALSE;
+  }
+
+  return NtUserMimeIme(MIME_IME_AVAILABLE, 0, 0, nullptr, 0) != 0;
 }
 
 IMMAPI DWORD WINAPI ImmGetProperty(HKL hkl, DWORD index)
 {
+  if (!ImmIsIME(hkl)) {
     return 0;
+  }
+
+  switch (index) {
+    case 4:
+      return 0x00080000u;
+    case 8:
+    case 12:
+    case 16:
+    case 20:
+    case 24:
+      return 0;
+    default:
+      return 0;
+  }
 }
 
 IMMAPI BOOL WINAPI ImmDisableIME(DWORD thread)
 {
-    return TRUE;
+  lock();
+
+  if (thread == (DWORD)-1) {
+    g_imm_disabled_all = TRUE;
+  }
+  else {
+    DWORD tid = thread ? thread : GetCurrentThreadId();
+    BOOL found = FALSE;
+
+    for (SIZE_T i = 0; i < g_imm_disabled_count; i++) {
+      if (g_imm_disabled_threads[i] == tid) {
+        found = TRUE;
+        break;
+      }
+    }
+
+    SIZE_T limit = RTL_NUMBER_OF(g_imm_disabled_threads);
+
+    if (!found && g_imm_disabled_count < limit) {
+      g_imm_disabled_threads[g_imm_disabled_count++] = tid;
+    }
+  }
+
+  unlock();
+  return TRUE;
 }
 
-IMMAPI BOOL WINAPI ImmIsUIMessageW(HWND ime, UINT msg, WPARAM wparam, LPARAM lparam)
+IMMAPI BOOL WINAPI ImmIsUIMessageW(
+  HWND ime, UINT msg, WPARAM wparam, LPARAM lparam)
 {
+  if (!is_ime_ui_msg(msg)) {
     return FALSE;
+  }
+
+  if (ime && IsWindow(ime)) {
+    SendMessageW(ime, msg, wparam, lparam);
+  }
+
+  return TRUE;
 }
 
-IMMAPI BOOL WINAPI ImmIsUIMessageA(HWND ime, UINT msg, WPARAM wparam, LPARAM lparam)
+IMMAPI BOOL WINAPI ImmIsUIMessageA(
+  HWND ime, UINT msg, WPARAM wparam, LPARAM lparam)
 {
-    return ImmIsUIMessageW(ime, msg, wparam, lparam);
+  if (!is_ime_ui_msg(msg)) {
+    return FALSE;
+  }
+
+  if (ime && IsWindow(ime)) {
+    SendMessageA(ime, msg, wparam, lparam);
+  }
+
+  return TRUE;
 }
 
-/* a layout without an input method has no description: 0, and the buffer is left as it was, measured on windows 11. */
 IMMAPI UINT WINAPI ImmGetDescriptionW(HKL hkl, LPWSTR buffer, UINT size)
 {
+  if (!ImmIsIME(hkl)) {
     return 0;
+  }
+
+  static const WCHAR desc[] = L"Microsoft IME";
+  UINT len = (UINT)(RTL_NUMBER_OF(desc) - 1);
+
+  if (!buffer || !size) {
+    return len;
+  }
+
+  UINT copy = len < size - 1 ? len : size - 1;
+  memcpy(buffer, desc, copy * sizeof(WCHAR));
+  buffer[copy] = 0;
+  return copy;
 }
 
 IMMAPI UINT WINAPI ImmGetDescriptionA(HKL hkl, LPSTR buffer, UINT size)
 {
+  WCHAR wide[64];
+  UINT wlen = ImmGetDescriptionW(hkl, wide, RTL_NUMBER_OF(wide));
+
+  if (!wlen) {
     return 0;
+  }
+
+  int bytes = WideCharToMultiByte(
+    CP_ACP, 0, wide, (int)wlen, nullptr, 0, nullptr, nullptr);
+
+  if (!buffer || !size) {
+    return (UINT)bytes;
+  }
+
+  int out = WideCharToMultiByte(
+    CP_ACP, 0, wide, (int)wlen, buffer, (int)(size - 1), nullptr, nullptr);
+  buffer[out] = 0;
+  return (UINT)out;
 }
 
 IMMAPI UINT WINAPI ImmGetIMEFileNameW(HKL hkl, LPWSTR buffer, UINT size)
 {
-    if (buffer && size)
-        buffer[0] = 0;
-    return 0;
+  (void)hkl;
+
+  if (buffer && size) {
+    buffer[0] = 0;
+  }
+
+  return 0;
 }
 
-/* no layout has an editor here, so the name is empty. */
 IMMAPI UINT WINAPI ImmGetIMEFileNameA(HKL hkl, LPSTR buffer, UINT size)
 {
-    WCHAR wide[MAX_PATH];
-    UINT length = ImmGetIMEFileNameW(hkl, wide, MAX_PATH);
-    if (!length || !size) {
-        if (buffer && size)
-            buffer[0] = 0;
-        return 0;
+  WCHAR wide[MAX_PATH];
+  UINT length = ImmGetIMEFileNameW(hkl, wide, MAX_PATH);
+
+  if (!length || !size) {
+    if (buffer && size) {
+      buffer[0] = 0;
     }
-    int bytes = WideCharToMultiByte(CP_ACP, 0, wide, (int)length, buffer, size > 1 ? (int)size - 1 : 0, nullptr, nullptr);
-    if (buffer)
-        buffer[bytes] = 0;
-    return (UINT)bytes;
+
+    return 0;
+  }
+
+  int bytes = WideCharToMultiByte(
+    CP_ACP, 0, wide, (int)length, buffer, size > 1 ? (int)size - 1 : 0,
+    nullptr, nullptr);
+
+  if (buffer) {
+    buffer[bytes] = 0;
+  }
+
+  return (UINT)bytes;
 }
 
-IMMAPI LRESULT WINAPI ImmEscapeW(HKL hkl, HIMC himc, UINT escape, LPVOID data)
+IMMAPI LRESULT WINAPI ImmEscapeW(
+  HKL hkl, HIMC himc, UINT escape, LPVOID data)
 {
+  if (!ImmIsIME(hkl) || !own_context(himc)) {
     return 0;
+  }
+
+  if (escape == 0x0003u && data) {
+    DWORD query = *(const DWORD *)data;
+    return query == 0x0003u || query == 0x1005u ? 1 : 0;
+  }
+
+  if (escape == 0x1005u) {
+    return 64;
+  }
+
+  return 0;
 }
 
-IMMAPI DWORD WINAPI ImmGetCandidateListW(HIMC himc, DWORD index, LPCANDIDATELIST list, DWORD size)
+IMMAPI DWORD WINAPI ImmGetCandidateListW(
+  HIMC himc, DWORD index, LPCANDIDATELIST list, DWORD size)
 {
+  if (!own_context(himc) || index != 0) {
     return 0;
+  }
+
+  if (list && size >= sizeof(CANDIDATELIST)) {
+    memset(list, 0, sizeof(CANDIDATELIST));
+    list->dwSize = sizeof(CANDIDATELIST);
+  }
+
+  return 0;
 }
 
 IMMAPI DWORD WINAPI ImmGetCandidateListCountW(HIMC himc, LPDWORD count)
 {
-    if (count)
-        *count = 0;
-    return 0;
+  if (count) {
+    *count = 0;
+  }
+
+  return own_context(himc) ? 0 : 0;
 }
 
-IMMAPI DWORD WINAPI ImmGetGuideLineW(HIMC himc, DWORD index, LPWSTR buffer, DWORD size)
+IMMAPI DWORD WINAPI ImmGetGuideLineW(
+  HIMC himc, DWORD index, LPWSTR buffer, DWORD size)
 {
+  (void)index;
+
+  if (!own_context(himc)) {
     return 0;
+  }
+
+  if (buffer && size) {
+    buffer[0] = 0;
+  }
+
+  return 0;
 }
 
-IMMAPI BOOL WINAPI ImmConfigureIMEW(HKL hkl, HWND hwnd, DWORD mode, LPVOID data)
+IMMAPI BOOL WINAPI ImmConfigureIMEW(
+  HKL hkl, HWND hwnd, DWORD mode, LPVOID data)
 {
+  (void)mode;
+  (void)data;
+
+  if (!hwnd || !IsWindow(hwnd) || !ImmIsIME(hkl)) {
     return FALSE;
+  }
+
+  return FALSE;
 }
 
 IMMAPI BOOL WINAPI ImmSimulateHotKey(HWND hwnd, DWORD id)
 {
+  (void)id;
+
+  if (!hwnd || !IsWindow(hwnd)) {
     return FALSE;
+  }
+
+  HIMC himc = ImmGetContext(hwnd);
+  return himc != nullptr;
 }
 
-IMMAPI LRESULT WINAPI ImmRequestMessageW(HIMC himc, WPARAM wparam, LPARAM lparam)
+IMMAPI LRESULT WINAPI ImmRequestMessageW(
+  HIMC himc, WPARAM wparam, LPARAM lparam)
 {
+  if (!own_context(himc)) {
     return 0;
+  }
+
+  if (wparam == 0x0001u && lparam) {
+    return ImmGetCompositionWindow(himc, (LPCOMPOSITIONFORM)lparam) ? 1 : 0;
+  }
+
+  if (wparam == 0x0003u && lparam) {
+    return ImmGetCompositionFontW(himc, (LPLOGFONTW)lparam) ? 1 : 0;
+  }
+
+  return 0;
 }
 
 IMMAPI BOOL WINAPI ImmGenerateMessage(HIMC himc)
 {
-    lock();
-    BOOL ok = from_handle(himc) != nullptr;
-    unlock();
-    return ok;
+  lock();
+  BOOL ok = from_handle(himc) != nullptr;
+  unlock();
+  return ok;
 }
 
-/*
- * user32 hands its shared info over when it starts up with imm32 loaded. windows keeps a copy for its handle checks,
- * the contexts here keep their own state.
- */
 IMMAPI BOOL WINAPI ImmRegisterClient(PVOID shared, HINSTANCE instance)
 {
-  return TRUE;
+  if (!shared || !instance) {
+    return FALSE;
+  }
+
+  lock();
+  g_imm_shared_info = shared;
+  g_imm_client_inst = instance;
+  BOOL ok = g_imm_shared_info != nullptr && g_imm_client_inst != nullptr;
+  unlock();
+  return ok;
 }

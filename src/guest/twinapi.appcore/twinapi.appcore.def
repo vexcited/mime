@@ -1,7 +1,11 @@
 LIBRARY twinapi.appcore.dll
 EXPORTS
+    GetViewServiceForWindow @2 NONAME
+    RevokeViewServiceForWindow @3 NONAME
+    IsImmersiveWindow @12 NONAME
+    PsmRegisterAppStateChangeNotification @114
+    PsmUnregisterAppStateChangeNotification @138
     RegisterAppConstrainedChangeNotification @140
     RegisterAppStateChangeNotification @141
     UnregisterAppConstrainedChangeNotification @142
     UnregisterAppStateChangeNotification @143
-    IsImmersiveWindow @12 NONAME

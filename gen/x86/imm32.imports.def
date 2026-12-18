@@ -34,6 +34,7 @@ EXPORTS
     ImmReleaseContext@8
     ImmRequestMessageW@12
     ImmSetCandidateWindow@8
+    ImmSetCompositionFontA@8
     ImmSetCompositionFontW@8
     ImmSetCompositionStringW@24
     ImmSetCompositionWindow@8
