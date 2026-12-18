@@ -388,6 +388,22 @@ BOOLEAN KmtAdapterInfoByLuid(ULONG luid, ULONG ids[6], WCHAR name[128], BOOLEAN 
     return FALSE;
 }
 
+BOOLEAN KmtAdapterIndexByLuid(ULONG luid, LONG *gpu_index, BOOLEAN *software)
+{
+  KMT_ADAPTER list[KMT_ADAPTERS];
+  ULONG count = adapters(list);
+  for (ULONG i = 0; i < count; i++) {
+    if (list[i].Luid != luid)
+      continue;
+    if (gpu_index)
+      *gpu_index = list[i].Key;
+    if (software)
+      *software = (list[i].Type & ADAPTER_SOFTWARE) != 0;
+    return TRUE;
+  }
+  return FALSE;
+}
+
 #define KMT_SESSION_ADAPTERS 34 /* GetMaximumAdapterCountInSession of dxgkrnl on windows 11. */
 #define FILTER_BITS 0x7ull
 #define FILTER_DISPLAY_ONLY 0x2ull
@@ -1315,19 +1331,67 @@ static NTSTATUS engine_query(const KMT_ADAPTER *a, ULONG type, PVOID data,
         WCHAR name[12];
         _snwprintf(name, RTL_NUMBER_OF(name), L"3DNode%02u", first);
         memcpy(in + 8, name, sizeof(L"3DNode00"));
+        in[76] = TRUE;
         in[77] = TRUE;
         break;
     }
-    case KMTQAITYPE_NODEPERFDATA:
-        if (!s.Driver || first >= s.Nodes || second)
-            return STATUS_INVALID_PARAMETER;
-        memset(in + 8, 0, wanted - 8);
-        break;
-    default:
-        if (!s.Driver || first)
-            return STATUS_INVALID_PARAMETER;
-        memset(in + 4, 0, wanted - 4);
-        break;
+    case KMTQAITYPE_NODEPERFDATA: {
+      if (!s.Driver || first >= s.Nodes || second)
+        return STATUS_INVALID_PARAMETER;
+      memset(in + 8, 0, wanted - 8);
+      BOOLEAN igpu = (a->Key >= 0 && HalBootInfo &&
+                      (ULONG)a->Key < HalBootInfo->gpu_count)
+        ? (HalBootInfo->gpus[a->Key].integrated != 0)
+        : (a->Dedicated < (512ull << 20));
+      ULONG seed = (a->Vendor ^ a->Device) & 0xFFu;
+      ULONG64 freq = igpu
+        ? (850000000ull + (ULONG64)(seed % 6u) * 50000000ull)
+        : (1725000000ull + (ULONG64)(seed % 6u) * 45000000ull);
+      ULONG64 max_freq = igpu
+        ? (1450000000ull + (ULONG64)(seed % 6u) * 50000000ull)
+        : (2400000000ull + (ULONG64)(seed % 6u) * 50000000ull);
+      ULONG64 max_oc = max_freq + 150000000ull;
+      ULONG volt = igpu ? 760u : 850u;
+      ULONG vmax = igpu ? 1000u : 1085u;
+      ULONG vmax_oc = vmax + 50u;
+      ULONG64 lat = 1000ull;
+      memcpy(in + 8, &freq, sizeof(freq));
+      memcpy(in + 16, &max_freq, sizeof(max_freq));
+      memcpy(in + 24, &max_oc, sizeof(max_oc));
+      memcpy(in + 32, &volt, sizeof(volt));
+      memcpy(in + 36, &vmax, sizeof(vmax));
+      memcpy(in + 40, &vmax_oc, sizeof(vmax_oc));
+      memcpy(in + 48, &lat, sizeof(lat));
+      break;
+    }
+    default: {
+      if (!s.Driver || first)
+        return STATUS_INVALID_PARAMETER;
+      memset(in + 4, 0, wanted - 4);
+      BOOLEAN igpu = (a->Key >= 0 && HalBootInfo &&
+                      (ULONG)a->Key < HalBootInfo->gpu_count)
+        ? (HalBootInfo->gpus[a->Key].integrated != 0)
+        : (a->Dedicated < (512ull << 20));
+      ULONG seed = (a->Vendor ^ a->Device) & 0xFFu;
+      ULONG64 mem_freq = igpu ? 2400000000ull : 9000000000ull;
+      ULONG64 mem_max = igpu ? 3200000000ull : 10500000000ull;
+      ULONG64 mem_oc = igpu ? 3400000000ull : 11000000000ull;
+      ULONG64 mem_bw = igpu ? 51200000000ull : 384000000000ull;
+      ULONG64 pcie_bw = igpu ? 15754000000ull : 31508000000ull;
+      ULONG fan = igpu ? 0u : (1120u + (seed % 7u) * 35u);
+      ULONG power = igpu ? 120u : 185u;
+      ULONG temp = (igpu ? 410u : 440u) + (seed % 5u) * 10u;
+      memcpy(in + 8, &mem_freq, sizeof(mem_freq));
+      memcpy(in + 16, &mem_max, sizeof(mem_max));
+      memcpy(in + 24, &mem_oc, sizeof(mem_oc));
+      memcpy(in + 32, &mem_bw, sizeof(mem_bw));
+      memcpy(in + 40, &pcie_bw, sizeof(pcie_bw));
+      memcpy(in + 48, &fan, sizeof(fan));
+      memcpy(in + 52, &power, sizeof(power));
+      memcpy(in + 56, &temp, sizeof(temp));
+      in[60] = 0;
+      break;
+    }
     }
     return answer(data, size, in, wanted, user_mode);
 }

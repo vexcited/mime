@@ -7,11 +7,26 @@
 #include "win32k.h"
 
 NTKERNELAPI extern MimeBootInfo *HalBootInfo;
+NTKERNELAPI NTSTATUS NTAPI IoGetDeviceInterfaces(
+  const GUID *klass,
+  PVOID pdo,
+  ULONG flags,
+  PWSTR *list
+);
 
 #define KEYBOARD_HANDLE ((HANDLE)(ULONG_PTR)0x10041)
 #define MOUSE_HANDLE ((HANDLE)(ULONG_PTR)0x10043)
 
-static ULONG ps2_instance_id(void)
+static const GUID GUID_DEVINTERFACE_KEYBOARD = {
+  0x884b96c3, 0x56ef, 0x11d1,
+  {0xbc, 0x8c, 0x00, 0xa0, 0xc9, 0x14, 0x05, 0xdd}
+};
+static const GUID GUID_DEVINTERFACE_MOUSE = {
+  0x378de44c, 0x56ef, 0x11d1,
+  {0xbc, 0x8c, 0x00, 0xa0, 0xc9, 0x14, 0x05, 0xdd}
+};
+
+static ULONG hid_input_hash(USHORT vid, USHORT pid, BOOLEAN is_mouse)
 {
   ULONG64 h = 0xCBF29CE484222325ull;
   if (HalBootInfo) {
@@ -19,8 +34,54 @@ static ULONG ps2_instance_id(void)
     for (ULONG i = 0; i < 16; i++)
       h = (h ^ HalBootInfo->system_uuid[i]) * 0x100000001B3ull;
   }
+  h = (h ^ vid) * 0x100000001B3ull;
+  h = (h ^ pid) * 0x100000001B3ull;
+  h = (h ^ (is_mouse ? 1u : 0u)) * 0x100000001B3ull;
   ULONG id = (ULONG)(h ^ (h >> 32));
   return id ? id : 0x10000001u;
+}
+
+static void input_device_name(BOOLEAN keyboard, WCHAR *out, ULONG chars)
+{
+  PWSTR list = nullptr;
+  const GUID *guid = keyboard
+    ? &GUID_DEVINTERFACE_KEYBOARD
+    : &GUID_DEVINTERFACE_MOUSE;
+  if (NT_SUCCESS(IoGetDeviceInterfaces(guid, nullptr, 0, &list)) && list) {
+    if (list[0]) {
+      ULONG n = (ULONG)wcslen(list);
+      if (n >= chars)
+        n = chars - 1;
+      memcpy(out, list, n * sizeof(WCHAR));
+      out[n] = 0;
+      if (n >= 4 && out[0] == L'\\' && out[1] == L'?' &&
+          out[2] == L'?' && out[3] == L'\\') {
+        out[1] = L'\\';
+        out[2] = L'?';
+      }
+      ExFreePool(list);
+      return;
+    }
+    ExFreePool(list);
+  }
+
+  BOOLEAN is_mouse = !keyboard;
+  const MimeBootHid *hid = HalBootInfo
+    ? (is_mouse ? &HalBootInfo->hid_mou : &HalBootInfo->hid_kbd)
+    : nullptr;
+  USHORT vid = hid && hid->vendor_id ? hid->vendor_id : 0x045Eu;
+  USHORT pid = hid && hid->product_id
+    ? hid->product_id
+    : (is_mouse ? 0x0040u : 0x0750u);
+  ULONG id = hid_input_hash(vid, pid, is_mouse);
+  PCWSTR suffix = keyboard
+    ? L"{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"
+    : L"{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
+  _snwprintf(
+    out, chars - 1, L"\\\\?\\HID#VID_%04X&PID_%04X#7&%08x&0&%04u#%ls",
+    vid, pid, id, is_mouse ? 1u : 0u, suffix
+  );
+  out[chars - 1] = 0;
 }
 
 #define MAX_REGISTRATIONS 64
@@ -731,7 +792,7 @@ UINT NTAPI NtUserGetRawInputDeviceInfo(HANDLE device, UINT command, PVOID user_d
     BOOLEAN keyboard = device == KEYBOARD_HANDLE;
     const void *data;
     UINT need, units;
-    WCHAR ps2_name[80] = {};
+    WCHAR dev_name[160] = {};
     RID_DEVICE_INFO info = {sizeof(info)};
     switch (command) {
     case RIDI_DEVICENAME:
@@ -740,15 +801,9 @@ UINT NTAPI NtUserGetRawInputDeviceInfo(HANDLE device, UINT command, PVOID user_d
         units = (UINT)wcslen(copy.Info.Path) + 1;
       }
       else {
-        PCWSTR fmt = keyboard
-          ? L"\\\\?\\ACPI#PNP0303#4&%08x&0#"
-            L"{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"
-          : L"\\\\?\\ACPI#PNP0F13#4&%08x&0#"
-            L"{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
-        _snwprintf(ps2_name, RTL_NUMBER_OF(ps2_name) - 1, fmt,
-                   ps2_instance_id());
-        data = ps2_name;
-        units = (UINT)wcslen(ps2_name) + 1;
+        input_device_name(keyboard, dev_name, RTL_NUMBER_OF(dev_name));
+        data = dev_name;
+        units = (UINT)wcslen(dev_name) + 1;
       }
       need = units * sizeof(WCHAR);
       break;

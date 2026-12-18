@@ -861,7 +861,65 @@ LONG NTAPI NtUserChangeDisplaySettings(PUNICODE_STRING device, DEVMODEW *user_mo
 #define DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED 11
 
 ULONG KmtPrimaryAdapterLuid(void);
+BOOLEAN KmtAdapterIndexByLuid(ULONG luid, LONG *gpu_index, BOOLEAN *software);
+BOOLEAN KmtAdapterInfoByLuid(
+  ULONG luid,
+  ULONG ids[6],
+  WCHAR name[128],
+  BOOLEAN *software
+);
 #define QDC_ADAPTER_LUID KmtPrimaryAdapterLuid()
+
+static BOOLEAN pci_instance_for_ids(
+  const ULONG ids[6],
+  WCHAR *instance_path,
+  ULONG chars
+)
+{
+  WCHAR path[400], device[128], instance[128];
+  WCHAR exact[64], prefix[32];
+  _snwprintf(
+    exact, RTL_NUMBER_OF(exact) - 1,
+    L"VEN_%04X&DEV_%04X&SUBSYS_%04X%04X&REV_%02X",
+    ids[1] & 0xFFFFu, ids[2] & 0xFFFFu,
+    ids[4] & 0xFFFFu, ids[3] & 0xFFFFu, ids[5] & 0xFFu
+  );
+  exact[RTL_NUMBER_OF(exact) - 1] = 0;
+  _snwprintf(
+    prefix, RTL_NUMBER_OF(prefix) - 1, L"VEN_%04X&DEV_%04X",
+    ids[1] & 0xFFFFu, ids[2] & 0xFFFFu
+  );
+  prefix[RTL_NUMBER_OF(prefix) - 1] = 0;
+
+  HANDLE root = machine_open(ENUM_KEY L"PCI");
+  if (!root)
+    return FALSE;
+
+  BOOLEAN ok = FALSE;
+  for (ULONG pass = 0; pass < 2 && !ok; pass++) {
+    PCWSTR match = pass == 0 ? exact : prefix;
+    SIZE_T mlen = wcslen(match);
+    for (ULONG i = 0; !ok && machine_subkey(root, i, device,
+                                            RTL_NUMBER_OF(device)); i++) {
+      if (_wcsnicmp(device, match, mlen) != 0)
+        continue;
+      _snwprintf(path, RTL_NUMBER_OF(path) - 1, ENUM_KEY L"PCI\\%ls", device);
+      path[RTL_NUMBER_OF(path) - 1] = 0;
+      HANDLE dev = machine_open(path);
+      if (!dev)
+        continue;
+      if (machine_subkey(dev, 0, instance, RTL_NUMBER_OF(instance))) {
+        _snwprintf(instance_path, chars - 1, L"PCI\\%ls\\%ls",
+                   device, instance);
+        instance_path[chars - 1] = 0;
+        ok = TRUE;
+      }
+      ZwClose(dev);
+    }
+  }
+  ZwClose(root);
+  return ok;
+}
 
 typedef struct QDC_SIGNAL {
     ULONG64 PixelRate;
@@ -1246,6 +1304,10 @@ NTSTATUS NTAPI NtUserDisplayConfigGetDeviceInfo(PVOID user_packet)
         return st;
     }
     BOOLEAN ours = h.AdapterLow == QDC_ADAPTER_LUID && !h.AdapterHigh;
+    LONG gpu_index = -1;
+    BOOLEAN is_sw = FALSE;
+    BOOLEAN valid_gpu = !h.AdapterHigh &&
+      KmtAdapterIndexByLuid(h.AdapterLow, &gpu_index, &is_sw) && !is_sw;
     video_read();
     UserEnter();
     ULONG count = config_paths();
@@ -1261,7 +1323,9 @@ NTSTATUS NTAPI NtUserDisplayConfigGetDeviceInfo(PVOID user_packet)
     UserLeave();
     if (h.Type == DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME && !known)
         return STATUS_UNSUCCESSFUL;
-    if (h.Type == DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME ? !ours : !known)
+    if (h.Type == DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME
+          ? (!ours && !valid_gpu)
+          : !known)
         return STATUS_INVALID_PARAMETER;
     memcpy(packet, &h, sizeof(h));
     PUCHAR body = packet + sizeof(h);
@@ -1302,23 +1366,41 @@ NTSTATUS NTAPI NtUserDisplayConfigGetDeviceInfo(PVOID user_packet)
         break;
     }
     case DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME: {
-        WCHAR id[64] = {}, key[128], hardware[128], instance[200];
-        static const WCHAR video[] = MACHINE_KEY L"System\\CurrentControlSet\\Control\\Video\\";
-        if (!machine_text(MACHINE_KEY L"HARDWARE\\DEVICEMAP\\VIDEO", L"\\Device\\Video0", key, RTL_NUMBER_OF(key)) ||
-            _wcsnicmp(key, video, RTL_NUMBER_OF(video) - 1))
-            return STATUS_INVALID_PARAMETER;
-        PCWSTR start = wcschr(key, L'{'), end = start ? wcschr(start, L'}') : nullptr;
+      WCHAR id[64] = {}, key[128], hardware[128], instance[200] = {};
+      WCHAR vname[24];
+      ULONG vidx = gpu_index >= 0 ? (ULONG)gpu_index : 0u;
+      static const WCHAR video[] =
+        MACHINE_KEY L"System\\CurrentControlSet\\Control\\Video\\";
+      BOOLEAN found = FALSE;
+      _snwprintf(vname, RTL_NUMBER_OF(vname) - 1, L"\\Device\\Video%u", vidx);
+      vname[RTL_NUMBER_OF(vname) - 1] = 0;
+      if (machine_text(MACHINE_KEY L"HARDWARE\\DEVICEMAP\\VIDEO", vname,
+                       key, RTL_NUMBER_OF(key)) &&
+          !_wcsnicmp(key, video, RTL_NUMBER_OF(video) - 1)) {
+        PCWSTR start = wcschr(key, L'{');
+        PCWSTR end = start ? wcschr(start, L'}') : nullptr;
         if (end && (SIZE_T)(end - start) + 1 < RTL_NUMBER_OF(id))
-            memcpy(id, start, (SIZE_T)(end - start + 1) * sizeof(WCHAR));
-        if (!adapter_hardware(L"PCI", id, hardware, instance, RTL_NUMBER_OF(instance)) &&
-            !adapter_hardware(L"ROOT", id, hardware, instance, RTL_NUMBER_OF(instance)))
-            return STATUS_INVALID_PARAMETER;
-        /* the interface of the adapter: \\?\ and the instance with # for \, then GUID_DISPLAY_DEVICE_ARRIVAL. */
-        for (WCHAR *c = instance; *c; c++)
-            if (*c == L'\\')
-                *c = L'#';
-        _snwprintf((PWCHAR)body, 127, L"\\\\?\\%ls#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}", instance);
-        break;
+          memcpy(id, start, (SIZE_T)(end - start + 1) * sizeof(WCHAR));
+        found = adapter_hardware(L"PCI", id, hardware, instance,
+                                 RTL_NUMBER_OF(instance)) ||
+                adapter_hardware(L"ROOT", id, hardware, instance,
+                                 RTL_NUMBER_OF(instance));
+      }
+      if (!found) {
+        ULONG ids[6] = {};
+        if (!KmtAdapterInfoByLuid(h.AdapterLow, ids, nullptr, nullptr) ||
+            !pci_instance_for_ids(ids, instance, RTL_NUMBER_OF(instance)))
+          return STATUS_INVALID_PARAMETER;
+      }
+      for (WCHAR *c = instance; *c; c++) {
+        if (*c == L'\\')
+          *c = L'#';
+      }
+      _snwprintf(
+        (PWCHAR)body, 127,
+        L"\\\\?\\%ls#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}", instance
+      );
+      break;
     }
     case DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE:
         *(PULONG)body = output_technology(info.Name);
