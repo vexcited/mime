@@ -812,7 +812,7 @@ set(MIME_DUAL_ENTRY_X64
     setupapi.dll setx.exe sfc_os.dll slc.dll slwga.dll snmpapi.dll sppsvc.exe
     sspicli.dll svchost.exe taskkill.exe tasklist.exe timeout.exe
     twinapi.appcore.dll uianimation.dll unlodctr.exe vaultsvc.dll vbscript.dll
-    verifier.dll vssapi.dll wbem/mofcomp.exe webservices.dll
+    verifier.dll vssapi.dll wbem/mofcomp.exe wbemcore.dll webservices.dll
     werfault.exe wersvc.dll where.exe whoami.exe winbrand.dll
     windows.devices.enumeration.dll windows.globalization.dll
     windows.graphics.dll windows.media.devices.dll
