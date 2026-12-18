@@ -998,3 +998,206 @@ BOOL NTAPI NtUserSetMenuContextHelpId(HMENU menu, DWORD id)
     UserLeave();
     return m != nullptr;
 }
+
+BOOL NTAPI NtUserSetSystemMenu(HWND hwnd, HMENU menu)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  MENU *m = menu ? menu_lookup(menu) : nullptr;
+  ULONG error = 0;
+
+  if (!w) {
+    error = ERROR_INVALID_WINDOW_HANDLE;
+  }
+  else if (!m) {
+    error = ERROR_INVALID_MENU_HANDLE;
+  }
+  else {
+    MENU *old = system_menu(w, FALSE);
+    if (old && old != m) {
+      old->SystemOf = nullptr;
+      menu_destroy(old);
+    }
+
+    w->SystemMenu = menu;
+    m->SystemOf = w;
+    sync_close_button(m);
+  }
+
+  UserLeave();
+  if (error) {
+    W32SetLastError(error);
+  }
+  return !error;
+}
+
+BOOL NTAPI NtUserCalculatePopupWindowPosition(const POINT *user_anchor,
+                                              const SIZE *user_size, UINT flags,
+                                              const RECT *user_exclude,
+                                              RECT *user_out)
+{
+  POINT anchor;
+  SIZE size;
+  RECT exclude = {0, 0, 0, 0};
+  BOOLEAN has_exclude = FALSE;
+
+  if (!user_anchor || !user_size || !user_out ||
+      !NT_SUCCESS(MimeCopyFromUser(&anchor, user_anchor, sizeof(anchor))) ||
+      !NT_SUCCESS(MimeCopyFromUser(&size, user_size, sizeof(size)))) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  if (size.cx < 0 || size.cy < 0) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  if (user_exclude) {
+    NTSTATUS st = MimeCopyFromUser(&exclude, user_exclude, sizeof(exclude));
+    if (!NT_SUCCESS(st)) {
+      W32SetLastError(ERROR_NOACCESS);
+      return FALSE;
+    }
+    has_exclude = !RectEmpty(&exclude);
+  }
+
+  UserEnter();
+  RECT bounds = {0, 0, 0, 0};
+  if (!ScreenMonitorRect(0, &bounds)) {
+    bounds = (RECT){0, 0, MetricsGet(SM_CXSCREEN, 96),
+                    MetricsGet(SM_CYSCREEN, 96)};
+  }
+  UserLeave();
+
+  LONG x = anchor.x;
+  if ((flags & TPM_RIGHTALIGN) == TPM_RIGHTALIGN) {
+    x -= size.cx;
+  }
+  else if ((flags & TPM_CENTERALIGN) == TPM_CENTERALIGN) {
+    x -= size.cx / 2;
+  }
+
+  LONG y = anchor.y;
+  if ((flags & TPM_BOTTOMALIGN) == TPM_BOTTOMALIGN) {
+    y -= size.cy;
+  }
+  else if ((flags & TPM_VCENTERALIGN) == TPM_VCENTERALIGN) {
+    y -= size.cy / 2;
+  }
+
+  RECT r = {x, y, x + size.cx, y + size.cy};
+
+  if (has_exclude) {
+    RECT overlap;
+    if (RectIntersect(&overlap, &r, &exclude)) {
+      if (flags & TPM_VERTICAL) {
+        if (exclude.bottom + size.cy <= bounds.bottom) {
+          r.top = exclude.bottom;
+        }
+        else if (exclude.top - size.cy >= bounds.top) {
+          r.top = exclude.top - size.cy;
+        }
+        r.bottom = r.top + size.cy;
+      }
+      else {
+        if (exclude.right + size.cx <= bounds.right) {
+          r.left = exclude.right;
+        }
+        else if (exclude.left - size.cx >= bounds.left) {
+          r.left = exclude.left - size.cx;
+        }
+        r.right = r.left + size.cx;
+      }
+    }
+  }
+
+  if (r.right > bounds.right) {
+    r.left = bounds.right - size.cx;
+    r.right = bounds.right;
+  }
+  if (r.left < bounds.left) {
+    r.left = bounds.left;
+    r.right = bounds.left + size.cx;
+  }
+  if (r.bottom > bounds.bottom) {
+    r.top = bounds.bottom - size.cy;
+    r.bottom = bounds.bottom;
+  }
+  if (r.top < bounds.top) {
+    r.top = bounds.top;
+    r.bottom = bounds.top + size.cy;
+  }
+
+  if (!NT_SUCCESS(MimeCopyToUser(user_out, &r, sizeof(r)))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+ULONG_PTR NTAPI NtUserDoMenuOperation(PVOID param)
+{
+  ULONG op[2];
+  if (!param || !NT_SUCCESS(MimeCopyFromUser(op, param, sizeof(op)))) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  return op[0] != 0;
+}
+
+BOOL NTAPI NtUserSetSysMenu(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  BOOL ok = FALSE;
+
+  if (w) {
+    MENU *m = system_menu(w, TRUE);
+    ok = m != nullptr;
+  }
+  else {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+  }
+
+  UserLeave();
+  return ok;
+}
+
+ULONG NTAPI NtUserGetSysMenuOffset(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  ULONG off = 0;
+
+  if (w) {
+    MENU *m = system_menu(w, FALSE);
+    if (m) {
+      off = m->Header.DeskOffset;
+    }
+  }
+
+  UserLeave();
+  return off;
+}
+
+int NTAPI NtUserGetMenuIndex(HMENU menu, HMENU sub)
+{
+  UserEnter();
+  MENU *m = menu_lookup(menu);
+  int idx = -1;
+
+  if (m) {
+    for (ULONG i = 0; i < m->Count; i++) {
+      if (m->Items[i].SubMenu == sub) {
+        idx = (int)i;
+        break;
+      }
+    }
+  }
+
+  UserLeave();
+  return idx;
+}

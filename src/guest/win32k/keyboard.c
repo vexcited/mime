@@ -592,3 +592,84 @@ HKL KeyboardHostLayout(void)
 {
     return current_layout();
 }
+
+BOOL NTAPI NtUserGetInputLocaleInfo(HKL hkl, PVOID user_info)
+{
+  if (!user_info) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  HKL use = hkl ? hkl : current_layout();
+  UserLeave();
+
+  ULONG info[2] = {(ULONG)(ULONG_PTR)use & 0xFFFFu,
+                   ((ULONG)(ULONG_PTR)use >> 16) & 0xFFFFu};
+  return NT_SUCCESS(MimeCopyToUser(user_info, info, sizeof(info)));
+}
+
+int NTAPI NtUserInternalToUnicode(UINT vk, UINT scan, const BYTE *user_state,
+                                  int chars, PWSTR user_out, PVOID user_flags)
+{
+  BYTE state[256];
+  if (!user_state || !user_out || chars <= 0 ||
+      !NT_SUCCESS(MimeCopyFromUser(state, user_state, sizeof(state)))) {
+    return 0;
+  }
+
+  WCHAR out[16];
+  int max = chars < (int)RTL_NUMBER_OF(out) ? chars : (int)RTL_NUMBER_OF(out);
+  int count = 0;
+
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  const LAYOUT_TABLES *tables = LayoutThreadTables(t);
+  if (tables) {
+    WCHAR pending = t ? t->DeadChar : 0;
+    count = LayoutToUnicode(tables, vk, state, &pending, out, max, FALSE);
+    if (t) {
+      t->DeadChar = pending;
+    }
+  }
+  else {
+    UINT ch = map_virtual_key(vk, MAPVK_VK_TO_CHAR);
+    if (ch) {
+      out[0] = (WCHAR)ch;
+      count = 1;
+    }
+  }
+  UserLeave();
+
+  if (count > 0 &&
+      !NT_SUCCESS(
+          MimeCopyToUser(user_out, out, (SIZE_T)count * sizeof(WCHAR)))) {
+    return 0;
+  }
+
+  if (user_flags) {
+    ULONG zero = 0;
+    MimeCopyToUser(user_flags, &zero, sizeof(zero));
+  }
+
+  return count;
+}
+
+BOOL NTAPI NtUserSetThreadLayoutHandles(HKL new_hkl, HKL old_hkl)
+{
+  (void)old_hkl;
+  if (!new_hkl) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  const LAYOUT_TABLES *tables = nullptr;
+  BOOL ok = t && LayoutTablesOf(t, new_hkl, FALSE, &tables);
+  if (!ok) {
+    ok = t != nullptr;
+  }
+  UserLeave();
+  return ok;
+}

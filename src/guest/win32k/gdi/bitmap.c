@@ -1610,3 +1610,2210 @@ PUCHAR GdiPackedDibFromBitmap(HBITMAP bitmap, SIZE_T *size_out)
     *size_out = total;
     return dib;
 }
+
+NTKERNELAPI BOOLEAN NTAPI
+ExIsResourceAcquiredExclusiveLite(PERESOURCE resource);
+NTKERNELAPI ULONG NTAPI ExIsResourceAcquiredSharedLite(PERESOURCE resource);
+
+#define ENG_SURF_HANDLE_TAG 0x55000000u
+#define MS_CDDDEVICEBITMAP 0x00000004u
+
+static ENG_SURFACE **g_eng_surf_ht;
+static ULONG g_eng_surf_count;
+static ULONG g_eng_surf_cap;
+static volatile LONG g_eng_surface_uniq = 1;
+static ULONG g_eng_surface_next_id = 1;
+
+static ENG_SURFACE **g_eng_pend_ht;
+static ULONG g_eng_pend_count;
+static ULONG g_eng_pend_cap;
+
+static ULONG bmp_hash_u64(ULONG64 k)
+{
+  k ^= k >> 33;
+  k *= 0xFF51AFD7ED558CCDULL;
+  k ^= k >> 33;
+  k *= 0xC4CEB9FE1A85EC53ULL;
+  k ^= k >> 33;
+  return (ULONG)k;
+}
+
+static ULONG eng_format_bpp(ULONG fmt)
+{
+  switch (fmt) {
+    case BMF_1BPP:
+      return 1;
+    case BMF_4BPP:
+      return 4;
+    case BMF_8BPP:
+      return 8;
+    case BMF_16BPP:
+      return 16;
+    case BMF_24BPP:
+      return 24;
+    case BMF_32BPP:
+      return 32;
+    default:
+      return 0;
+  }
+}
+
+static ULONG eng_bpp_format(UCHAR bpp)
+{
+  switch (bpp) {
+    case 1:
+      return BMF_1BPP;
+    case 4:
+      return BMF_4BPP;
+    case 8:
+      return BMF_8BPP;
+    case 16:
+      return BMF_16BPP;
+    case 24:
+      return BMF_24BPP;
+    case 32:
+      return BMF_32BPP;
+    default:
+      return BMF_32BPP;
+  }
+}
+
+static BOOLEAN eng_surf_ht_grow(ULONG new_cap)
+{
+  ENG_SURFACE **next = W32Alloc((SIZE_T)new_cap * sizeof(ENG_SURFACE *));
+  if (!next) {
+    return FALSE;
+  }
+
+  ULONG mask = new_cap - 1u;
+  for (ULONG i = 0; i < g_eng_surf_cap; i++) {
+    ENG_SURFACE *es = g_eng_surf_ht[i];
+    if (!es) {
+      continue;
+    }
+
+    ULONG idx = bmp_hash_u64((ULONG_PTR)es->Surf.hsurf) & mask;
+    while (next[idx]) {
+      idx = (idx + 1u) & mask;
+    }
+
+    next[idx] = es;
+  }
+
+  W32Free(g_eng_surf_ht);
+  g_eng_surf_ht = next;
+  g_eng_surf_cap = new_cap;
+  return TRUE;
+}
+
+static BOOLEAN eng_surf_ht_insert(ENG_SURFACE *es)
+{
+  if (!g_eng_surf_cap || (g_eng_surf_count + 1u) * 4u >= g_eng_surf_cap * 3u) {
+    ULONG cap = g_eng_surf_cap ? g_eng_surf_cap * 2u : 64u;
+    if (!eng_surf_ht_grow(cap)) {
+      return FALSE;
+    }
+  }
+
+  ULONG mask = g_eng_surf_cap - 1u;
+  ULONG idx = bmp_hash_u64((ULONG_PTR)es->Surf.hsurf) & mask;
+  while (g_eng_surf_ht[idx]) {
+    idx = (idx + 1u) & mask;
+  }
+
+  g_eng_surf_ht[idx] = es;
+  g_eng_surf_count++;
+  return TRUE;
+}
+
+static ENG_SURFACE *eng_surf_find_handle(HSURF hsurf)
+{
+  if (!hsurf || !g_eng_surf_ht || !g_eng_surf_cap) {
+    return nullptr;
+  }
+
+  ULONG mask = g_eng_surf_cap - 1u;
+  ULONG idx = bmp_hash_u64((ULONG_PTR)hsurf) & mask;
+  for (ULONG step = 0; step < g_eng_surf_cap; step++) {
+    ENG_SURFACE *es = g_eng_surf_ht[idx];
+    if (!es) {
+      return nullptr;
+    }
+
+    if (es->Surf.hsurf == hsurf) {
+      return es;
+    }
+
+    idx = (idx + 1u) & mask;
+  }
+
+  return nullptr;
+}
+
+static ENG_SURFACE *eng_surf_ht_remove(HSURF hsurf)
+{
+  if (!hsurf || !g_eng_surf_ht || !g_eng_surf_cap) {
+    return nullptr;
+  }
+
+  ULONG mask = g_eng_surf_cap - 1u;
+  ULONG idx = bmp_hash_u64((ULONG_PTR)hsurf) & mask;
+  for (ULONG step = 0; step < g_eng_surf_cap; step++) {
+    ENG_SURFACE *es = g_eng_surf_ht[idx];
+    if (!es) {
+      return nullptr;
+    }
+
+    if (es->Surf.hsurf == hsurf) {
+      g_eng_surf_count--;
+      ULONG hole = idx;
+      ULONG cur = (hole + 1u) & mask;
+      while (g_eng_surf_ht[cur]) {
+        ULONG home = bmp_hash_u64((ULONG_PTR)g_eng_surf_ht[cur]->Surf.hsurf) &
+                     mask;
+        ULONG dist_cur = (cur - home) & mask;
+        ULONG dist_hole = (cur - hole) & mask;
+        if (dist_cur >= dist_hole) {
+          g_eng_surf_ht[hole] = g_eng_surf_ht[cur];
+          hole = cur;
+        }
+
+        cur = (cur + 1u) & mask;
+      }
+
+      g_eng_surf_ht[hole] = nullptr;
+      return es;
+    }
+
+    idx = (idx + 1u) & mask;
+  }
+
+  return nullptr;
+}
+
+static BOOLEAN eng_pend_ht_grow(ULONG new_cap)
+{
+  ENG_SURFACE **next = W32Alloc((SIZE_T)new_cap * sizeof(ENG_SURFACE *));
+  if (!next) {
+    return FALSE;
+  }
+
+  ULONG mask = new_cap - 1u;
+  for (ULONG i = 0; i < g_eng_pend_cap; i++) {
+    ENG_SURFACE *es = g_eng_pend_ht[i];
+    if (!es) {
+      continue;
+    }
+
+    ULONG idx = bmp_hash_u64((ULONG_PTR)&es->Surf) & mask;
+    while (next[idx]) {
+      idx = (idx + 1u) & mask;
+    }
+
+    next[idx] = es;
+  }
+
+  W32Free(g_eng_pend_ht);
+  g_eng_pend_ht = next;
+  g_eng_pend_cap = new_cap;
+  return TRUE;
+}
+
+static BOOLEAN eng_pend_ht_insert(ENG_SURFACE *es)
+{
+  if (!g_eng_pend_cap || (g_eng_pend_count + 1u) * 4u >= g_eng_pend_cap * 3u) {
+    ULONG cap = g_eng_pend_cap ? g_eng_pend_cap * 2u : 32u;
+    if (!eng_pend_ht_grow(cap)) {
+      return FALSE;
+    }
+  }
+
+  ULONG mask = g_eng_pend_cap - 1u;
+  ULONG idx = bmp_hash_u64((ULONG_PTR)&es->Surf) & mask;
+  while (g_eng_pend_ht[idx]) {
+    idx = (idx + 1u) & mask;
+  }
+
+  g_eng_pend_ht[idx] = es;
+  g_eng_pend_count++;
+  return TRUE;
+}
+
+static ENG_SURFACE *eng_pend_ht_find(SURFOBJ *pso, ULONG *out_idx)
+{
+  if (!pso || !g_eng_pend_ht || !g_eng_pend_cap) {
+    return nullptr;
+  }
+
+  ULONG mask = g_eng_pend_cap - 1u;
+  ULONG idx = bmp_hash_u64((ULONG_PTR)pso) & mask;
+  for (ULONG step = 0; step < g_eng_pend_cap; step++) {
+    ENG_SURFACE *es = g_eng_pend_ht[idx];
+    if (!es) {
+      return nullptr;
+    }
+
+    if (&es->Surf == pso) {
+      if (out_idx) {
+        *out_idx = idx;
+      }
+
+      return es;
+    }
+
+    idx = (idx + 1u) & mask;
+  }
+
+  return nullptr;
+}
+
+static void eng_pend_ht_remove_at(ULONG pos)
+{
+  if (!g_eng_pend_ht || pos >= g_eng_pend_cap || !g_eng_pend_ht[pos]) {
+    return;
+  }
+
+  ULONG mask = g_eng_pend_cap - 1u;
+  g_eng_pend_count--;
+  ULONG hole = pos;
+  ULONG cur = (hole + 1u) & mask;
+  while (g_eng_pend_ht[cur]) {
+    ULONG home = bmp_hash_u64((ULONG_PTR)&g_eng_pend_ht[cur]->Surf) & mask;
+    ULONG dist_cur = (cur - home) & mask;
+    ULONG dist_hole = (cur - hole) & mask;
+    if (dist_cur >= dist_hole) {
+      g_eng_pend_ht[hole] = g_eng_pend_ht[cur];
+      hole = cur;
+    }
+
+    cur = (cur + 1u) & mask;
+  }
+
+  g_eng_pend_ht[hole] = nullptr;
+}
+
+static ENG_SURFACE *eng_surf_find_ptr(SURFOBJ *pso, BOOLEAN *in_pending,
+                                      ULONG *out_idx)
+{
+  if (!pso) {
+    return nullptr;
+  }
+
+  if (pso->hsurf) {
+    ENG_SURFACE *es = eng_surf_find_handle(pso->hsurf);
+    if (es && &es->Surf == pso) {
+      if (in_pending) {
+        *in_pending = FALSE;
+      }
+
+      if (out_idx) {
+        *out_idx = 0;
+      }
+
+      return es;
+    }
+  }
+
+  ULONG pidx = 0;
+  ENG_SURFACE *pend = eng_pend_ht_find(pso, &pidx);
+  if (pend) {
+    if (in_pending) {
+      *in_pending = TRUE;
+    }
+
+    if (out_idx) {
+      *out_idx = pidx;
+    }
+
+    return pend;
+  }
+
+  return nullptr;
+}
+
+static void eng_surf_free(ENG_SURFACE *es)
+{
+  if (!es) {
+    return;
+  }
+
+  if (es->OwnsBits && es->Surf.pvBits) {
+    ExFreePool(es->Surf.pvBits);
+  }
+
+  W32Free(es);
+}
+
+PVOID NTAPI EngAllocMem(ULONG fl, ULONG cj, ULONG tag)
+{
+  if (!cj) {
+    return nullptr;
+  }
+
+  ULONG pool_tag = tag ? tag : W32_TAG('G', 'd', 'i', 'E');
+  PVOID pv = ExAllocatePoolWithTag(NonPagedPoolNx, cj, pool_tag);
+  if (pv && (fl & FL_ZERO_MEMORY)) {
+    memset(pv, 0, cj);
+  }
+
+  return pv;
+}
+
+VOID NTAPI EngFreeMem(PVOID pv)
+{
+  if (pv) {
+    ExFreePool(pv);
+  }
+}
+
+HSEMAPHORE NTAPI EngCreateSemaphore(void)
+{
+  PERESOURCE res = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(ERESOURCE),
+                                         W32_TAG('G', 'S', 'e', 'm'));
+  if (!res) {
+    return nullptr;
+  }
+
+  memset(res, 0, sizeof(ERESOURCE));
+  if (!NT_SUCCESS(ExInitializeResourceLite(res))) {
+    ExFreePool(res);
+    return nullptr;
+  }
+
+  return (HSEMAPHORE)res;
+}
+
+VOID NTAPI EngDeleteSemaphore(HSEMAPHORE hsem)
+{
+  if (!hsem) {
+    return;
+  }
+
+  ExDeleteResourceLite((PERESOURCE)hsem);
+  ExFreePool(hsem);
+}
+
+VOID NTAPI EngAcquireSemaphore(HSEMAPHORE hsem)
+{
+  if (!hsem) {
+    return;
+  }
+
+  KeEnterCriticalRegion();
+  ExAcquireResourceExclusiveLite((PERESOURCE)hsem, TRUE);
+}
+
+BOOL NTAPI EngAcquireSemaphoreNoWait(HSEMAPHORE hsem)
+{
+  if (!hsem) {
+    return FALSE;
+  }
+
+  KeEnterCriticalRegion();
+  if (!ExAcquireResourceExclusiveLite((PERESOURCE)hsem, FALSE)) {
+    KeLeaveCriticalRegion();
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI EngAcquireSemaphoreSharedNoWait(HSEMAPHORE hsem)
+{
+  if (!hsem) {
+    return FALSE;
+  }
+
+  KeEnterCriticalRegion();
+  if (!ExAcquireResourceSharedLite((PERESOURCE)hsem, FALSE)) {
+    KeLeaveCriticalRegion();
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+VOID NTAPI EngReleaseSemaphore(HSEMAPHORE hsem)
+{
+  if (!hsem) {
+    return;
+  }
+
+  ExReleaseResourceLite((PERESOURCE)hsem);
+  KeLeaveCriticalRegion();
+}
+
+BOOL NTAPI EngIsSemaphoreOwned(HSEMAPHORE hsem)
+{
+  if (!hsem) {
+    return FALSE;
+  }
+
+  PERESOURCE res = (PERESOURCE)hsem;
+  return (res->ActiveCount > 0 || res->ActiveEntries > 0) ? TRUE : FALSE;
+}
+
+BOOL NTAPI EngIsSemaphoreOwnedByCurrentThread(HSEMAPHORE hsem)
+{
+  if (!hsem) {
+    return FALSE;
+  }
+
+  return ExIsResourceAcquiredExclusiveLite((PERESOURCE)hsem) ? TRUE : FALSE;
+}
+
+BOOL NTAPI EngIsSemaphoreSharedByCurrentThread(HSEMAPHORE hsem)
+{
+  if (!hsem) {
+    return FALSE;
+  }
+
+  return ExIsResourceAcquiredSharedLite((PERESOURCE)hsem) != 0 ? TRUE : FALSE;
+}
+
+ENG_SURFACE *EngSurfaceFromHandle(HSURF hsurf)
+{
+  if (!hsurf) {
+    return nullptr;
+  }
+
+  ENG_SURFACE *es = eng_surf_find_handle(hsurf);
+  if (es) {
+    return es;
+  }
+
+  SURFACE *s = SurfaceLookup((HBITMAP)hsurf);
+  if (!s) {
+    return nullptr;
+  }
+
+  es = W32Alloc(sizeof(ENG_SURFACE));
+  if (!es) {
+    return nullptr;
+  }
+
+  es->Surf.hsurf = hsurf;
+  es->Surf.sizlBitmap = (SIZEL){s->Width, s->Height};
+  es->Surf.pvScan0 = s->Bits;
+  es->Surf.lDelta = s->Stride;
+  if (s->Stride >= 0) {
+    es->Surf.pvBits = s->Bits;
+    es->Surf.fjBitmap = BMF_TOPDOWN;
+  }
+  else {
+    es->Surf.pvBits = s->Bits + (LONG_PTR)(s->Height - 1) * s->Stride;
+    es->Surf.fjBitmap = 0;
+  }
+
+  LONG abs_stride = s->Stride >= 0 ? s->Stride : -s->Stride;
+  es->Surf.cjBits = (ULONG)((SIZE_T)abs_stride * (SIZE_T)s->Height);
+  es->Surf.iUniq = (ULONG)__atomic_add_fetch(&g_eng_surface_uniq, 1,
+                                             __ATOMIC_RELAXED);
+  es->Surf.iBitmapFormat = eng_bpp_format(s->Bpp);
+  es->Surf.iType = (s->Flags & SURF_DEVICE) ? STYPE_DEVICE : STYPE_BITMAP;
+  es->GdiSurface = s;
+
+  if (!eng_surf_ht_insert(es)) {
+    W32Free(es);
+    return nullptr;
+  }
+
+  return es;
+}
+
+static HSURF eng_alloc_hsurf(void)
+{
+  ULONG id = g_eng_surface_next_id++;
+  if (!id) {
+    id = g_eng_surface_next_id++;
+  }
+
+  return (HSURF)(ULONG_PTR)(ENG_SURF_HANDLE_TAG | (id & 0x00FFFFFFu));
+}
+
+HBITMAP NTAPI EngCreateBitmap(SIZEL sizl, LONG lWidth, ULONG iFormat,
+                              FLONG fl, PVOID pvBits)
+{
+  if (sizl.cx <= 0 || sizl.cy <= 0) {
+    return nullptr;
+  }
+
+  ULONG bpp = eng_format_bpp(iFormat);
+  if (!bpp) {
+    return nullptr;
+  }
+
+  SIZE_T min_stride = (((SIZE_T)sizl.cx * bpp + 31) / 32) * 4;
+  SIZE_T abs_delta = lWidth > 0 ? (SIZE_T)lWidth : min_stride;
+  if (abs_delta < min_stride) {
+    abs_delta = min_stride;
+  }
+
+  SIZE_T total = abs_delta * (SIZE_T)sizl.cy;
+  if (total / (SIZE_T)sizl.cy != abs_delta || total > 0x7FFFFFFFu) {
+    return nullptr;
+  }
+
+  ENG_SURFACE *es = W32Alloc(sizeof(ENG_SURFACE));
+  if (!es) {
+    return nullptr;
+  }
+
+  PVOID bits = pvBits;
+  if (!bits) {
+    bits = ExAllocatePoolWithTag(NonPagedPoolNx, total,
+                                 W32_TAG('G', 'B', 'm', 'p'));
+    if (!bits) {
+      W32Free(es);
+      return nullptr;
+    }
+
+    if (!(fl & BMF_NOZEROINIT)) {
+      memset(bits, 0, total);
+    }
+
+    es->OwnsBits = TRUE;
+  }
+
+  es->Surf.sizlBitmap = sizl;
+  es->Surf.cjBits = (ULONG)total;
+  es->Surf.pvBits = bits;
+  if (fl & BMF_TOPDOWN) {
+    es->Surf.pvScan0 = bits;
+    es->Surf.lDelta = (LONG)abs_delta;
+    es->Surf.fjBitmap = BMF_TOPDOWN;
+  }
+  else {
+    es->Surf.pvScan0 = (PUCHAR)bits + (SIZE_T)(sizl.cy - 1) * abs_delta;
+    es->Surf.lDelta = -(LONG)abs_delta;
+    es->Surf.fjBitmap = 0;
+  }
+
+  es->Surf.iUniq = (ULONG)__atomic_add_fetch(&g_eng_surface_uniq, 1,
+                                             __ATOMIC_RELAXED);
+  es->Surf.iBitmapFormat = iFormat;
+  es->Surf.iType = STYPE_BITMAP;
+
+  UserEnter();
+  es->Surf.hsurf = eng_alloc_hsurf();
+  if (!eng_surf_ht_insert(es)) {
+    UserLeave();
+    eng_surf_free(es);
+    return nullptr;
+  }
+
+  HBITMAP hbm = (HBITMAP)es->Surf.hsurf;
+  UserLeave();
+  return hbm;
+}
+
+static HSURF eng_create_dev_surface(DHSURF dhsurf, SIZEL sizl,
+                                    ULONG iFormatCompatible, USHORT type,
+                                    ULONG cdd_flags)
+{
+  if (sizl.cx < 0 || sizl.cy < 0) {
+    return nullptr;
+  }
+
+  ENG_SURFACE *es = W32Alloc(sizeof(ENG_SURFACE));
+  if (!es) {
+    return nullptr;
+  }
+
+  es->Surf.dhsurf = dhsurf;
+  es->Surf.sizlBitmap = sizl;
+  es->Surf.iBitmapFormat = iFormatCompatible;
+  es->Surf.iType = type;
+  es->Surf.iUniq = (ULONG)__atomic_add_fetch(&g_eng_surface_uniq, 1,
+                                             __ATOMIC_RELAXED);
+  es->CddFlags = cdd_flags;
+
+  UserEnter();
+  es->Surf.hsurf = eng_alloc_hsurf();
+  if (!eng_surf_ht_insert(es)) {
+    UserLeave();
+    W32Free(es);
+    return nullptr;
+  }
+
+  HSURF h = es->Surf.hsurf;
+  UserLeave();
+  return h;
+}
+
+HBITMAP NTAPI EngCreateDeviceBitmap(DHSURF dhsurf, SIZEL sizl,
+                                    ULONG iFormatCompatible)
+{
+  return (HBITMAP)eng_create_dev_surface(dhsurf, sizl, iFormatCompatible,
+                                         STYPE_DEVBITMAP, 0);
+}
+
+HSURF NTAPI EngCreateDeviceSurface(DHSURF dhsurf, SIZEL sizl,
+                                   ULONG iFormatCompatible)
+{
+  return eng_create_dev_surface(dhsurf, sizl, iFormatCompatible,
+                                STYPE_DEVICE, 0);
+}
+
+HBITMAP NTAPI EngCreateRedirectionDeviceBitmap(DHSURF dhsurf, SIZEL sizl,
+                                               ULONG iFormatCompatible)
+{
+  return (HBITMAP)eng_create_dev_surface(dhsurf, sizl, iFormatCompatible,
+                                         STYPE_DEVBITMAP, 0x100u);
+}
+
+BOOL NTAPI EngAssociateSurface(HSURF hsurf, HDEV hdev, FLONG flHooks)
+{
+  UserEnter();
+  ENG_SURFACE *es = EngSurfaceFromHandle(hsurf);
+  BOOL ok = es != nullptr;
+  if (es) {
+    es->Surf.hdev = hdev;
+    es->Hooks = flHooks;
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI EngModifySurface(HSURF hsurf, HDEV hdev, FLONG flHooks,
+                            FLONG flSurface, DHSURF dhsurf, PVOID pvScan0,
+                            LONG lDelta, PVOID pvReserved)
+{
+  (void)pvReserved;
+  UserEnter();
+  ENG_SURFACE *es = EngSurfaceFromHandle(hsurf);
+  BOOL ok = es != nullptr;
+  if (es) {
+    es->Surf.hdev = hdev;
+    es->Hooks = flHooks;
+    es->Surf.dhsurf = dhsurf;
+    if (pvScan0) {
+      es->Surf.pvScan0 = pvScan0;
+      es->Surf.lDelta = lDelta;
+      if (lDelta >= 0) {
+        es->Surf.pvBits = pvScan0;
+        es->Surf.fjBitmap = BMF_TOPDOWN;
+      }
+      else {
+        es->Surf.pvBits = (PUCHAR)pvScan0 +
+                          (LONG_PTR)(es->Surf.sizlBitmap.cy - 1) * lDelta;
+        es->Surf.fjBitmap = 0;
+      }
+
+      LONG abs_d = lDelta >= 0 ? lDelta : -lDelta;
+      es->Surf.cjBits = (ULONG)((SIZE_T)abs_d *
+                                (SIZE_T)es->Surf.sizlBitmap.cy);
+    }
+
+    if (flSurface & MS_CDDDEVICEBITMAP) {
+      es->CddFlags |= 0x100u;
+    }
+
+    es->Surf.iUniq = (ULONG)__atomic_add_fetch(&g_eng_surface_uniq, 1,
+                                               __ATOMIC_RELAXED);
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI EngUpdateDeviceSurface(SURFOBJ *pso, CLIPOBJ **ppco)
+{
+  if (!pso) {
+    return FALSE;
+  }
+
+  pso->iUniq = (ULONG)__atomic_add_fetch(&g_eng_surface_uniq, 1,
+                                         __ATOMIC_RELAXED);
+  if (ppco && *ppco) {
+    (*ppco)->iUniq++;
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI EngDeleteSurface(HSURF hsurf)
+{
+  if (!hsurf) {
+    return FALSE;
+  }
+
+  UserEnter();
+  ENG_SURFACE *es = eng_surf_ht_remove(hsurf);
+  BOOL ok = es != nullptr;
+  if (es) {
+    if (es->LockCount > 0) {
+      es->DeletePending = TRUE;
+      eng_pend_ht_insert(es);
+    }
+    else {
+      eng_surf_free(es);
+    }
+  }
+
+  UserLeave();
+  return ok;
+}
+
+SURFOBJ *NTAPI EngLockSurface(HSURF hsurf)
+{
+  if (!hsurf) {
+    return nullptr;
+  }
+
+  UserEnter();
+  ENG_SURFACE *es = EngSurfaceFromHandle(hsurf);
+  if (es) {
+    es->LockCount++;
+  }
+
+  UserLeave();
+  return es ? &es->Surf : nullptr;
+}
+
+VOID NTAPI EngUnlockSurface(SURFOBJ *pso)
+{
+  if (!pso) {
+    return;
+  }
+
+  UserEnter();
+  BOOLEAN pending = FALSE;
+  ULONG idx = 0;
+  ENG_SURFACE *es = eng_surf_find_ptr(pso, &pending, &idx);
+  if (es) {
+    if (es->LockCount > 0) {
+      es->LockCount--;
+    }
+
+    if (es->LockCount == 0 && es->DeletePending) {
+      if (pending) {
+        eng_pend_ht_remove_at(idx);
+      }
+
+      eng_surf_free(es);
+    }
+  }
+
+  UserLeave();
+}
+
+BOOL NTAPI EngIsCddDeviceBitmap(SURFOBJ *pso)
+{
+  if (!pso) {
+    return FALSE;
+  }
+
+  return (((const ENG_SURFACE *)pso)->CddFlags & 0x100u) != 0 ? TRUE : FALSE;
+}
+
+#define HDEV_GAMMA_HT_SIZE 32u
+#define HDEV_GAMMA_HT_MASK (HDEV_GAMMA_HT_SIZE - 1u)
+
+typedef struct HDEV_GAMMA_ENTRY {
+  HDEV Dev;
+  ULONG Gamma;
+} HDEV_GAMMA_ENTRY;
+
+static HDEV_GAMMA_ENTRY g_hdev_gammas[HDEV_GAMMA_HT_SIZE];
+
+ULONG NTAPI EngCTGetCurrentGamma(HDEV hdev)
+{
+  if (hdev) {
+    ULONG idx = bmp_hash_u64((ULONG_PTR)hdev) & HDEV_GAMMA_HT_MASK;
+    for (ULONG step = 0; step < HDEV_GAMMA_HT_SIZE; step++) {
+      HDEV_GAMMA_ENTRY *e = &g_hdev_gammas[idx];
+      if (!e->Dev) {
+        break;
+      }
+
+      if (e->Dev == hdev) {
+        if (e->Gamma >= 1000u && e->Gamma <= 2200u) {
+          return e->Gamma;
+        }
+
+        break;
+      }
+
+      idx = (idx + 1u) & HDEV_GAMMA_HT_MASK;
+    }
+  }
+
+  UINT type = 0;
+  UINT contrast = 0;
+  UINT orient = 0;
+  MetricsFontSmoothing(&type, &contrast, &orient);
+  if (contrast >= 1000u && contrast <= 2200u) {
+    return (ULONG)contrast;
+  }
+
+  return 1200u;
+}
+
+static UCHAR g_ct_gamma[13][256];
+static UCHAR g_ct_inv_gamma[13][256];
+static BOOLEAN g_ct_gamma_ready;
+
+static UCHAR ct_pow_byte(UCHAR v, double exp_val)
+{
+  if (v == 0 || v == 255) {
+    return v;
+  }
+
+  double x = (double)v / 255.0;
+  int e = 0;
+  while (x < 0.7071067811865475) {
+    x *= 2.0;
+    e--;
+  }
+
+  double t = (x - 1.0) / (x + 1.0);
+  double t2 = t * t;
+  double lnx = 2.0 * t * (1.0 + t2 / 3.0 + t2 * t2 / 5.0 +
+                          t2 * t2 * t2 / 7.0) +
+               (double)e * 0.6931471805599453;
+  double y = exp_val * lnx;
+  int k = (int)(y / 0.6931471805599453 - 0.5);
+  double r = y - (double)k * 0.6931471805599453;
+  double p = 1.0;
+  double term = 1.0;
+  for (int i = 1; i <= 10; i++) {
+    term *= r / (double)i;
+    p += term;
+  }
+
+  while (k < 0) {
+    p *= 0.5;
+    k++;
+  }
+
+  while (k > 0) {
+    p *= 2.0;
+    k--;
+  }
+
+  if (p < 0.0) {
+    p = 0.0;
+  }
+  else if (p > 1.0) {
+    p = 1.0;
+  }
+
+  LONG out = (LONG)(p * 255.0 + 0.5);
+  return (UCHAR)(out < 0 ? 0 : (out > 255 ? 255 : out));
+}
+
+static void ct_init_gamma_tables(void)
+{
+  if (g_ct_gamma_ready) {
+    return;
+  }
+
+  for (ULONG b = 0; b < 13; b++) {
+    double g = 1.0 + (double)b * 0.1;
+    double inv_g = 1.0 / g;
+    for (ULONG i = 0; i < 256; i++) {
+      g_ct_gamma[b][i] = ct_pow_byte((UCHAR)i, g);
+      g_ct_inv_gamma[b][i] = ct_pow_byte((UCHAR)i, inv_g);
+    }
+  }
+
+  g_ct_gamma_ready = TRUE;
+}
+
+VOID NTAPI EngCTGetGammaTable(ULONG gamma, const UCHAR **inv_gamma,
+                              const UCHAR **gamma_tbl)
+{
+  ct_init_gamma_tables();
+  ULONG bucket = 0;
+  if (gamma >= 1100) {
+    bucket = (gamma - 1000) / 100;
+    if (bucket > 12) {
+      bucket = 12;
+    }
+  }
+
+  if (inv_gamma) {
+    *inv_gamma = g_ct_inv_gamma[bucket];
+  }
+
+  if (gamma_tbl) {
+    *gamma_tbl = g_ct_gamma[bucket];
+  }
+}
+
+static NTSTATUS NTAPI cdd_w32k_noop_status(void)
+{
+  return STATUS_SUCCESS;
+}
+
+static BOOL NTAPI cdd_w32k_noop_true(void)
+{
+  return TRUE;
+}
+
+NTSTATUS NTAPI EngQueryW32kCddInterface(HDEV hdev, PVOID cdd_iface,
+                                        PVOID w32k_iface, PVOID *out_adapter,
+                                        ULONG *out_source_id,
+                                        ULONG *out_session_id)
+{
+  (void)cdd_iface;
+  if (!w32k_iface) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  ULONG *hdr = (ULONG *)w32k_iface;
+  if (hdr[0] != 0xA0u || hdr[1] != 4u) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PVOID *fns = (PVOID *)((PUCHAR)w32k_iface + 0x08);
+  for (ULONG i = 0; i < 13; i++) {
+    fns[i] = (i == 0 || i == 2) ? (PVOID)cdd_w32k_noop_true
+                                : (PVOID)cdd_w32k_noop_status;
+  }
+
+  if (out_adapter) {
+    *out_adapter = hdev;
+  }
+
+  if (out_source_id) {
+    *out_source_id = 0;
+  }
+
+  if (out_session_id) {
+    *out_session_id = 0;
+  }
+
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtGdiGetBitmapDimension(HBITMAP hbm, SIZE *user_dim)
+{
+  if (!user_dim) {
+    return FALSE;
+  }
+
+  UserEnter();
+  SURFACE *s = SurfaceLookup(hbm);
+  SIZE dim = {0, 0};
+  BOOL ok = s != nullptr;
+  if (s) {
+    dim = s->Dimension;
+  }
+
+  UserLeave();
+  if (!ok) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  return NT_SUCCESS(MimeCopyToUser(user_dim, &dim, sizeof(dim))) ? TRUE
+                                                                 : FALSE;
+}
+
+BOOL NTAPI NtGdiSetBitmapDimension(HBITMAP hbm, int cx, int cy,
+                                   SIZE *user_prev)
+{
+  UserEnter();
+  SURFACE *s = SurfaceLookup(hbm);
+  SIZE prev = {0, 0};
+  BOOL ok = s != nullptr;
+  if (s) {
+    prev = s->Dimension;
+    s->Dimension = (SIZE){cx, cy};
+  }
+
+  UserLeave();
+  if (!ok) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  if (user_prev &&
+      !NT_SUCCESS(MimeCopyToUser(user_prev, &prev, sizeof(prev)))) {
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+DWORD NTAPI NtGdiGetBitmapDpiScaleValue(HBITMAP hbm)
+{
+  UserEnter();
+  SURFACE *s = SurfaceLookup(hbm);
+  DWORD scale = s ? 1u : 1u;
+  UserLeave();
+  return scale;
+}
+
+BOOL NTAPI NtGdiMonoBitmap(HBITMAP hbm)
+{
+  UserEnter();
+  SURFACE *s = SurfaceLookup(hbm);
+  BOOL mono = s && s->Bpp == 1 ? TRUE : FALSE;
+  UserLeave();
+  return mono;
+}
+
+HBITMAP NTAPI NtGdiSetBitmapAttributes(HBITMAP hbm, DWORD flags)
+{
+  UserEnter();
+  SURFACE *s = SurfaceLookup(hbm);
+  if (s) {
+    s->Attributes |= flags;
+  }
+
+  UserLeave();
+  return s ? hbm : nullptr;
+}
+
+HBITMAP NTAPI NtGdiClearBitmapAttributes(HBITMAP hbm, DWORD flags)
+{
+  UserEnter();
+  SURFACE *s = SurfaceLookup(hbm);
+  if (s) {
+    s->Attributes &= ~flags;
+  }
+
+  UserLeave();
+  return s ? hbm : nullptr;
+}
+
+HBITMAP NTAPI NtGdiGetObjectBitmapHandle(HBRUSH hbr, UINT *user_usage)
+{
+  UCHAR type = GdiHandleType(hbr);
+  if (type != GDI_TYPE_BRUSH && type != GDI_TYPE_EXTPEN) {
+    return (HBITMAP)hbr;
+  }
+
+  UserEnter();
+  BRUSH *b = (BRUSH *)GdiLookup(hbr, GDI_TYPE_BRUSH);
+  HBITMAP out = nullptr;
+  UINT usage = DIB_RGB_COLORS;
+  if (b && b->Pattern) {
+    out = (HBITMAP)b->Pattern->Header.Handle;
+  }
+
+  UserLeave();
+  if (out && user_usage) {
+    if (!NT_SUCCESS(MimeCopyToUser(user_usage, &usage, sizeof(usage)))) {
+      return nullptr;
+    }
+  }
+
+  return out;
+}
+
+HBITMAP NTAPI NtGdiEngCreateBitmap(SIZEL sizl, LONG lWidth, ULONG iFormat,
+                                   FLONG fl, PVOID user_bits, PVOID reserved)
+{
+  (void)reserved;
+  HBITMAP hbm = EngCreateBitmap(sizl, lWidth, iFormat, fl, nullptr);
+  if (!hbm) {
+    return nullptr;
+  }
+
+  if (user_bits) {
+    UserEnter();
+    ENG_SURFACE *es = EngSurfaceFromHandle((HSURF)hbm);
+    PVOID dst = es ? es->Surf.pvBits : nullptr;
+    ULONG cj = es ? es->Surf.cjBits : 0;
+    UserLeave();
+    if (dst && cj && !NT_SUCCESS(MimeCopyFromUser(dst, user_bits, cj))) {
+      EngDeleteSurface((HSURF)hbm);
+      return nullptr;
+    }
+  }
+
+  return hbm;
+}
+
+HBITMAP NTAPI NtGdiEngCreateDeviceBitmap(DHSURF dhsurf, SIZEL sizl,
+                                         ULONG iFormatCompatible)
+{
+  return EngCreateDeviceBitmap(dhsurf, sizl, iFormatCompatible);
+}
+
+HSURF NTAPI NtGdiEngCreateDeviceSurface(DHSURF dhsurf, SIZEL sizl,
+                                        ULONG iFormatCompatible)
+{
+  return EngCreateDeviceSurface(dhsurf, sizl, iFormatCompatible);
+}
+
+BOOL NTAPI NtGdiEngAssociateSurface(HSURF hsurf, HDEV hdev, FLONG flHooks)
+{
+  return EngAssociateSurface(hsurf, hdev, flHooks);
+}
+
+BOOL NTAPI NtGdiEngDeleteSurface(HSURF hsurf)
+{
+  return EngDeleteSurface(hsurf);
+}
+
+SURFOBJ *NTAPI NtGdiEngLockSurface(HSURF hsurf)
+{
+  return EngLockSurface(hsurf);
+}
+
+BOOL NTAPI NtGdiEngUnlockSurface(SURFOBJ *pso)
+{
+  EngUnlockSurface(pso);
+  return TRUE;
+}
+
+BOOL NTAPI EngMarkBandingSurface(HSURF hsurf)
+{
+  if (!hsurf) {
+    return FALSE;
+  }
+
+  UserEnter();
+  ENG_SURFACE *es = EngSurfaceFromHandle(hsurf);
+  BOOL ok = es != nullptr;
+  if (es) {
+    es->CddFlags |= 0x200u;
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI EngCheckAbort(SURFOBJ *pso)
+{
+  if (!pso || !pso->hsurf) {
+    return FALSE;
+  }
+
+  UserEnter();
+  ENG_SURFACE *es = EngSurfaceFromHandle(pso->hsurf);
+  BOOL aborted = (es && (es->CddFlags & 0x400u) != 0) ? TRUE : FALSE;
+  UserLeave();
+  return aborted;
+}
+
+BOOL NTAPI NtGdiEngMarkBandingSurface(HSURF hsurf)
+{
+  return EngMarkBandingSurface(hsurf);
+}
+
+BOOL NTAPI NtGdiEngCheckAbort(SURFOBJ *pso)
+{
+  return EngCheckAbort(pso);
+}
+
+#define SPS_ERROR 0u
+#define SPS_DECLINE 1u
+#define SPS_ACCEPT_NOEXCLUDE 2u
+#define SPS_ACCEPT_EXCLUDE 3u
+
+#define ECS_TEARDOWN 0x00000001u
+#define ECS_REDRAW 0x00000002u
+
+#define PTR_STATE_HT_SIZE 32u
+#define PTR_STATE_HT_MASK (PTR_STATE_HT_SIZE - 1u)
+#define SPRITE_CTRL_HT_SIZE 32u
+#define SPRITE_CTRL_HT_MASK (SPRITE_CTRL_HT_SIZE - 1u)
+
+typedef struct ENG_POINTER_STATE {
+  PVOID Key;
+  LONG X;
+  LONG Y;
+  LONG HotX;
+  LONG HotY;
+  LONG Width;
+  LONG Height;
+  FLONG Flags;
+  BOOLEAN Visible;
+} ENG_POINTER_STATE;
+
+typedef struct ENG_SPRITE_CTRL {
+  HDEV Dev;
+  FLONG Flags;
+  BOOLEAN TornDown;
+} ENG_SPRITE_CTRL;
+
+static ENG_POINTER_STATE g_ptr_states[PTR_STATE_HT_SIZE];
+static ULONG g_ptr_state_count;
+static ENG_SPRITE_CTRL g_sprite_ctrls[SPRITE_CTRL_HT_SIZE];
+static ULONG g_sprite_ctrl_count;
+
+static ENG_POINTER_STATE *ptr_state_get(PVOID key, BOOLEAN create)
+{
+  if (!key) {
+    return nullptr;
+  }
+
+  ULONG idx = bmp_hash_u64((ULONG_PTR)key) & PTR_STATE_HT_MASK;
+  for (ULONG step = 0; step < PTR_STATE_HT_SIZE; step++) {
+    ENG_POINTER_STATE *st = &g_ptr_states[idx];
+    if (!st->Key) {
+      if (!create || g_ptr_state_count >= PTR_STATE_HT_SIZE - 4u) {
+        return nullptr;
+      }
+
+      st->Key = key;
+      g_ptr_state_count++;
+      return st;
+    }
+
+    if (st->Key == key) {
+      return st;
+    }
+
+    idx = (idx + 1u) & PTR_STATE_HT_MASK;
+  }
+
+  return nullptr;
+}
+
+static RECTL ptr_compute_rect(const SURFOBJ *pso, const ENG_POINTER_STATE *st)
+{
+  LONG l = st->X - st->HotX;
+  LONG t = st->Y - st->HotY;
+  LONG r = l + st->Width;
+  LONG b = t + st->Height;
+  if (pso && pso->sizlBitmap.cx > 0 && pso->sizlBitmap.cy > 0) {
+    if (l < 0) {
+      l = 0;
+    }
+
+    if (t < 0) {
+      t = 0;
+    }
+
+    if (r > pso->sizlBitmap.cx) {
+      r = pso->sizlBitmap.cx;
+    }
+
+    if (b > pso->sizlBitmap.cy) {
+      b = pso->sizlBitmap.cy;
+    }
+  }
+
+  if (l >= r || t >= b) {
+    return (RECTL){0, 0, 0, 0};
+  }
+
+  return (RECTL){l, t, r, b};
+}
+
+VOID NTAPI EngMovePointer(SURFOBJ *pso, LONG x, LONG y, RECTL *prcl)
+{
+  if (!pso) {
+    if (prcl) {
+      *prcl = (RECTL){0, 0, 0, 0};
+    }
+
+    return;
+  }
+
+  PVOID key = pso->hdev ? (PVOID)pso->hdev : (PVOID)pso;
+  UserEnter();
+  ENG_POINTER_STATE *st = ptr_state_get(key, TRUE);
+  RECTL bounds = {0, 0, 0, 0};
+  if (st) {
+    RECTL old_r = st->Visible ? ptr_compute_rect(pso, st) : (RECTL){0, 0, 0, 0};
+    if (x == -1) {
+      st->Visible = FALSE;
+    }
+    else {
+      st->X = x;
+      st->Y = y;
+      st->Visible = st->Width > 0 && st->Height > 0;
+      if (st->Visible) {
+        bounds = ptr_compute_rect(pso, st);
+      }
+    }
+
+    ENG_SURFACE *es = pso->hsurf ? eng_surf_find_handle(pso->hsurf) : nullptr;
+    if (es && es->GdiSurface) {
+      if (old_r.left < old_r.right && old_r.top < old_r.bottom) {
+        RECT dirty_old = {old_r.left, old_r.top, old_r.right, old_r.bottom};
+        SurfaceMarkDirty(es->GdiSurface, &dirty_old);
+      }
+
+      if (bounds.left < bounds.right && bounds.top < bounds.bottom) {
+        RECT dirty_new = {bounds.left, bounds.top, bounds.right, bounds.bottom};
+        SurfaceMarkDirty(es->GdiSurface, &dirty_new);
+      }
+    }
+  }
+
+  UserLeave();
+  if (prcl) {
+    *prcl = bounds;
+  }
+}
+
+ULONG NTAPI EngSetPointerShape(SURFOBJ *pso, SURFOBJ *psoMask,
+                               SURFOBJ *psoColor, XLATEOBJ *pxlo, LONG xHot,
+                               LONG yHot, LONG x, LONG y, RECTL *prcl, FLONG fl)
+{
+  (void)pxlo;
+  if (!pso) {
+    return SPS_ERROR;
+  }
+
+  LONG w = 0;
+  LONG h = 0;
+  if (psoColor) {
+    w = psoColor->sizlBitmap.cx;
+    h = psoColor->sizlBitmap.cy;
+  }
+  else if (psoMask) {
+    w = psoMask->sizlBitmap.cx;
+    h = psoMask->sizlBitmap.cy / 2;
+  }
+
+  PVOID key = pso->hdev ? (PVOID)pso->hdev : (PVOID)pso;
+  RECTL bounds = {0, 0, 0, 0};
+  UserEnter();
+  ENG_POINTER_STATE *st = ptr_state_get(key, TRUE);
+  if (st) {
+    st->HotX = xHot;
+    st->HotY = yHot;
+    st->Width = w > 0 ? w : 0;
+    st->Height = h > 0 ? h : 0;
+    st->Flags = fl;
+    if (x == -1 || st->Width == 0 || st->Height == 0) {
+      st->Visible = FALSE;
+    }
+    else {
+      st->X = x;
+      st->Y = y;
+      st->Visible = TRUE;
+      bounds = ptr_compute_rect(pso, st);
+    }
+
+    ENG_SURFACE *es = pso->hsurf ? eng_surf_find_handle(pso->hsurf) : nullptr;
+    if (es && es->GdiSurface && bounds.left < bounds.right &&
+        bounds.top < bounds.bottom) {
+      RECT dirty = {bounds.left, bounds.top, bounds.right, bounds.bottom};
+      SurfaceMarkDirty(es->GdiSurface, &dirty);
+    }
+  }
+
+  pso->iUniq = (ULONG)__atomic_add_fetch(&g_eng_surface_uniq, 1,
+                                         __ATOMIC_RELAXED);
+  UserLeave();
+  if (prcl) {
+    *prcl = bounds;
+  }
+
+  return SPS_ACCEPT_NOEXCLUDE;
+}
+
+BOOL NTAPI EngSetPointerTag(HDEV hdev, SURFOBJ *psoMask, SURFOBJ *psoColor,
+                            XLATEOBJ *pxlo, FLONG fl)
+{
+  (void)pxlo;
+  if (!hdev) {
+    return FALSE;
+  }
+
+  UserEnter();
+  ENG_POINTER_STATE *st = ptr_state_get(hdev, TRUE);
+  if (st) {
+    st->Flags = fl;
+    if (psoColor) {
+      st->Width = psoColor->sizlBitmap.cx;
+      st->Height = psoColor->sizlBitmap.cy;
+    }
+    else if (psoMask) {
+      st->Width = psoMask->sizlBitmap.cx;
+      st->Height = psoMask->sizlBitmap.cy / 2;
+    }
+  }
+  UserLeave();
+  return FALSE;
+}
+
+static volatile ULONG g_visrgn_uniqueness = 1;
+
+BOOL NTAPI EngControlSprites(HDEV hdev, FLONG fl)
+{
+  if (!hdev) {
+    return FALSE;
+  }
+
+  UserEnter();
+  ULONG idx = bmp_hash_u64((ULONG_PTR)hdev) & SPRITE_CTRL_HT_MASK;
+  ENG_SPRITE_CTRL *sc = nullptr;
+  for (ULONG step = 0; step < SPRITE_CTRL_HT_SIZE; step++) {
+    ENG_SPRITE_CTRL *e = &g_sprite_ctrls[idx];
+    if (!e->Dev) {
+      if (g_sprite_ctrl_count < SPRITE_CTRL_HT_SIZE - 4u) {
+        e->Dev = hdev;
+        g_sprite_ctrl_count++;
+        sc = e;
+      }
+
+      break;
+    }
+
+    if (e->Dev == hdev) {
+      sc = e;
+      break;
+    }
+
+    idx = (idx + 1u) & SPRITE_CTRL_HT_MASK;
+  }
+
+  if (sc) {
+    if (fl & ECS_TEARDOWN) {
+      sc->TornDown = TRUE;
+      sc->Flags = (sc->Flags | ECS_TEARDOWN) & ~ECS_REDRAW;
+    }
+    else if (fl & ECS_REDRAW) {
+      sc->TornDown = FALSE;
+      sc->Flags = (sc->Flags | ECS_REDRAW) & ~ECS_TEARDOWN;
+      __atomic_add_fetch(&g_visrgn_uniqueness, 1, __ATOMIC_RELEASE);
+    }
+    else {
+      sc->Flags = fl;
+    }
+  }
+
+  UserLeave();
+  return TRUE;
+}
+
+#define DX_SURFACE_HT_SIZE 512u
+#define DX_SURFACE_HT_MASK (DX_SURFACE_HT_SIZE - 1u)
+#define DX_SURFACE_MAX_LOAD 384u
+
+#define SPRITE_HT_SIZE 64u
+#define SPRITE_HT_MASK (SPRITE_HT_SIZE - 1u)
+#define MAX_FULLSCREEN_SPRITES 32u
+
+#define HLSURF_HT_SIZE 256u
+#define HLSURF_HT_MASK (HLSURF_HT_SIZE - 1u)
+#define HLSURF_MAX_LOAD 192u
+
+typedef struct DX_SURFACE_META {
+  HBITMAP Bitmap;
+  HANDLE DxSurface;
+  DWORD Format;
+  DWORD Subresource;
+  BOOLEAN Shared;
+  BOOLEAN GdiRendering;
+} DX_SURFACE_META;
+
+typedef struct FULLSCREEN_SPRITE {
+  HANDLE Handle;
+  HANDLE OwnerPid;
+  HDC TargetDc;
+  HDC SpriteDc;
+  HBITMAP Bitmap;
+  COLORREF ColorKey;
+} FULLSCREEN_SPRITE;
+
+typedef struct HLSURF_INFO_ENTRY {
+  HSURF Surf;
+  ULONG InfoClass;
+  ULONG Size;
+  BYTE *Data;
+} HLSURF_INFO_ENTRY;
+
+static DX_SURFACE_META g_dx_surfaces[DX_SURFACE_HT_SIZE];
+static ULONG g_dx_surface_count;
+static FULLSCREEN_SPRITE g_sprites[SPRITE_HT_SIZE];
+static ULONG g_sprite_count;
+static HLSURF_INFO_ENTRY g_hlsurf_infos[HLSURF_HT_SIZE];
+static ULONG g_hlsurf_info_count;
+static ULONG g_sprite_seq;
+
+static UCHAR dx_format_bpp(DWORD fmt)
+{
+  switch (fmt) {
+    case 23:
+    case 24:
+    case 25:
+    case 85:
+    case 86:
+      return 16;
+    case 61:
+    case 65:
+      return 8;
+    default:
+      return 32;
+  }
+}
+
+static DX_SURFACE_META *dx_meta_find(HBITMAP hbm)
+{
+  if (!hbm || !g_dx_surface_count) {
+    return nullptr;
+  }
+
+  ULONG idx = bmp_hash_u64((ULONG_PTR)hbm) & DX_SURFACE_HT_MASK;
+  for (ULONG step = 0; step < DX_SURFACE_HT_SIZE; step++) {
+    DX_SURFACE_META *m = &g_dx_surfaces[idx];
+    if (!m->Bitmap) {
+      return nullptr;
+    }
+
+    if (m->Bitmap == hbm) {
+      return m;
+    }
+
+    idx = (idx + 1u) & DX_SURFACE_HT_MASK;
+  }
+
+  return nullptr;
+}
+
+static void dx_meta_remove_slot(ULONG pos)
+{
+  if (pos >= DX_SURFACE_HT_SIZE || !g_dx_surfaces[pos].Bitmap) {
+    return;
+  }
+
+  g_dx_surface_count--;
+  ULONG hole = pos;
+  ULONG cur = (hole + 1u) & DX_SURFACE_HT_MASK;
+  while (g_dx_surfaces[cur].Bitmap) {
+    ULONG home = bmp_hash_u64((ULONG_PTR)g_dx_surfaces[cur].Bitmap) &
+                 DX_SURFACE_HT_MASK;
+    ULONG dist_cur = (cur - home) & DX_SURFACE_HT_MASK;
+    ULONG dist_hole = (cur - hole) & DX_SURFACE_HT_MASK;
+    if (dist_cur >= dist_hole) {
+      g_dx_surfaces[hole] = g_dx_surfaces[cur];
+      hole = cur;
+    }
+
+    cur = (cur + 1u) & DX_SURFACE_HT_MASK;
+  }
+
+  memset(&g_dx_surfaces[hole], 0, sizeof(g_dx_surfaces[hole]));
+}
+
+static void dx_meta_sweep_stale(void)
+{
+  ULONG i = 0;
+  while (i < DX_SURFACE_HT_SIZE) {
+    if (g_dx_surfaces[i].Bitmap && !SurfaceLookup(g_dx_surfaces[i].Bitmap)) {
+      dx_meta_remove_slot(i);
+      continue;
+    }
+
+    i++;
+  }
+}
+
+static void dx_meta_insert(HBITMAP hbm, HANDLE dx_surf, DWORD format,
+                           DWORD subresource, BOOLEAN shared)
+{
+  if (g_dx_surface_count >= DX_SURFACE_MAX_LOAD) {
+    dx_meta_sweep_stale();
+  }
+
+  if (g_dx_surface_count >= DX_SURFACE_MAX_LOAD) {
+    return;
+  }
+
+  ULONG idx = bmp_hash_u64((ULONG_PTR)hbm) & DX_SURFACE_HT_MASK;
+  for (ULONG step = 0; step < DX_SURFACE_HT_SIZE; step++) {
+    DX_SURFACE_META *m = &g_dx_surfaces[idx];
+    if (!m->Bitmap || m->Bitmap == hbm) {
+      if (!m->Bitmap) {
+        g_dx_surface_count++;
+      }
+
+      m->Bitmap = hbm;
+      m->DxSurface = dx_surf;
+      m->Format = format;
+      m->Subresource = subresource;
+      m->Shared = shared;
+      m->GdiRendering = FALSE;
+      return;
+    }
+
+    idx = (idx + 1u) & DX_SURFACE_HT_MASK;
+  }
+}
+
+static HBITMAP create_dx_bitmap_internal(HDC hdc, UINT width, UINT height,
+                                         DWORD format, DWORD subresource,
+                                         BOOL shared, HANDLE hsurf)
+{
+  if (!width || !height || width > 32768 || height > 32768) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+
+  UCHAR bpp = dx_format_bpp(format);
+  UserEnter();
+  if (hdc && !DcLookup(hdc)) {
+    UserLeave();
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return nullptr;
+  }
+
+  SURFACE *s = SurfaceCreate((LONG)width, (LONG)height, bpp,
+                             SURF_OWNS_BITS | SURF_TOPDOWN);
+  HBITMAP h = nullptr;
+  if (s) {
+    if (GdiCreateHandle(&s->Header, GDI_TYPE_BITMAP)) {
+      h = (HBITMAP)s->Header.Handle;
+      dx_meta_insert(h, hsurf, format, subresource, shared ? TRUE : FALSE);
+    }
+    else {
+      SurfaceDestroy(s);
+    }
+  }
+
+  UserLeave();
+  if (!h) {
+    W32SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+  }
+
+  return h;
+}
+
+HBITMAP NTAPI NtGdiCreateBitmapFromDxSurface(HDC hdc, UINT width, UINT height,
+                                             DWORD format, HANDLE hsurf)
+{
+  return create_dx_bitmap_internal(hdc, width, height, format, 0, FALSE, hsurf);
+}
+
+HBITMAP NTAPI NtGdiCreateBitmapFromDxSurface2(HDC hdc, UINT width, UINT height,
+                                              DWORD format, DWORD subresource,
+                                              BOOL shared, HANDLE hsurf)
+{
+  return create_dx_bitmap_internal(hdc, width, height, format, subresource,
+                                   shared, hsurf);
+}
+
+HBITMAP NTAPI NtGdiCreateSessionMappedDIBSection(HDC hdc, HANDLE section,
+                                                 DWORD offset,
+                                                 const BITMAPINFO *user_info,
+                                                 UINT usage, UINT header_size,
+                                                 ULONG flags,
+                                                 ULONG_PTR color_space)
+{
+  return NtGdiCreateDIBSection(hdc, section, offset, user_info, usage,
+                               header_size, flags, color_space, nullptr);
+}
+
+BOOL NTAPI NtGdiBeginGdiRendering(HBITMAP hbm, BOOL discard,
+                                  HANDLE *user_sync)
+{
+  (void)user_sync;
+  UserEnter();
+  SURFACE *s = SurfaceLookup(hbm);
+  if (!s) {
+    UserLeave();
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  DX_SURFACE_META *m = dx_meta_find(hbm);
+  if (m) {
+    m->GdiRendering = TRUE;
+  }
+
+  if (discard && s->Bits && s->Height > 0) {
+    LONG stride = s->Stride < 0 ? -s->Stride : s->Stride;
+    PUCHAR base = s->Stride < 0
+                      ? s->Bits + (LONG_PTR)(s->Height - 1) * s->Stride
+                      : s->Bits;
+    memset(base, 0, (SIZE_T)stride * (SIZE_T)s->Height);
+  }
+
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtGdiEndGdiRendering(HBITMAP hbm, BOOL discard,
+                                BOOL *user_device_lost, HANDLE sync)
+{
+  (void)discard;
+  (void)sync;
+  UserEnter();
+  SURFACE *s = SurfaceLookup(hbm);
+  if (!s) {
+    UserLeave();
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  DX_SURFACE_META *m = dx_meta_find(hbm);
+  if (m) {
+    m->GdiRendering = FALSE;
+  }
+
+  RECT all = {0, 0, s->Width, s->Height};
+  SurfaceMarkDirty(s, &all);
+  UserLeave();
+
+  if (user_device_lost) {
+    BOOL lost = FALSE;
+    if (!NT_SUCCESS(MimeCopyToUser(user_device_lost, &lost, sizeof(lost)))) {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtGdiDwmCreatedBitmapRemotingOutput(void)
+{
+  return TRUE;
+}
+
+static ULONG sprite_find_slot(HANDLE hsprite)
+{
+  if (!hsprite || !g_sprite_count) {
+    return SPRITE_HT_SIZE;
+  }
+
+  ULONG idx = bmp_hash_u64((ULONG_PTR)hsprite) & SPRITE_HT_MASK;
+  for (ULONG step = 0; step < SPRITE_HT_SIZE; step++) {
+    if (!g_sprites[idx].Handle) {
+      return SPRITE_HT_SIZE;
+    }
+
+    if (g_sprites[idx].Handle == hsprite) {
+      return idx;
+    }
+
+    idx = (idx + 1u) & SPRITE_HT_MASK;
+  }
+
+  return SPRITE_HT_SIZE;
+}
+
+static void sprite_remove_slot(ULONG pos)
+{
+  if (pos >= SPRITE_HT_SIZE || !g_sprites[pos].Handle) {
+    return;
+  }
+
+  g_sprite_count--;
+  ULONG hole = pos;
+  ULONG cur = (hole + 1u) & SPRITE_HT_MASK;
+  while (g_sprites[cur].Handle) {
+    ULONG home = bmp_hash_u64((ULONG_PTR)g_sprites[cur].Handle) &
+                 SPRITE_HT_MASK;
+    ULONG dist_cur = (cur - home) & SPRITE_HT_MASK;
+    ULONG dist_hole = (cur - hole) & SPRITE_HT_MASK;
+    if (dist_cur >= dist_hole) {
+      g_sprites[hole] = g_sprites[cur];
+      hole = cur;
+    }
+
+    cur = (cur + 1u) & SPRITE_HT_MASK;
+  }
+
+  memset(&g_sprites[hole], 0, sizeof(g_sprites[hole]));
+}
+
+NTSTATUS NTAPI NtGdiDdDestroyFullscreenSprite(HDC hdc, HANDLE hsprite);
+
+NTSTATUS NTAPI NtGdiDdCreateFullscreenSprite(HDC hdc, COLORREF cr_key,
+                                             HANDLE *user_sprite,
+                                             HDC *user_sprite_dc)
+{
+  if (!user_sprite || !user_sprite_dc) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UserEnter();
+  DC *target = DcLookup(hdc);
+  if (!target) {
+    UserLeave();
+    return STATUS_INVALID_HANDLE;
+  }
+
+  if (g_sprite_count >= MAX_FULLSCREEN_SPRITES) {
+    UserLeave();
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  LONG w = target->Surface ? target->Surface->Width : W32Display.Width;
+  LONG h = target->Surface ? target->Surface->Height : W32Display.Height;
+  if (w <= 0) {
+    w = 640;
+  }
+
+  if (h <= 0) {
+    h = 480;
+  }
+
+  DC *sdc = DcCreate(DC_MEMORY);
+  SURFACE *s = sdc ? SurfaceCreate(w, h, 32, SURF_OWNS_BITS | SURF_TOPDOWN)
+                   : nullptr;
+  HBITMAP hbm = nullptr;
+  if (s && GdiCreateHandle(&s->Header, GDI_TYPE_BITMAP)) {
+    hbm = (HBITMAP)s->Header.Handle;
+    DcSetSurface(sdc, s);
+  }
+  else {
+    if (s) {
+      SurfaceDestroy(s);
+    }
+
+    if (sdc) {
+      GdiDeleteObject(&sdc->Header);
+    }
+
+    UserLeave();
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  ULONG id = (++g_sprite_seq & 0x7FFFu) + 1u;
+  HANDLE hs = (HANDLE)(ULONG_PTR)(0x53500000u | id);
+  HDC hsdc = (HDC)sdc->Header.Handle;
+  ULONG slot = bmp_hash_u64((ULONG_PTR)hs) & SPRITE_HT_MASK;
+  while (g_sprites[slot].Handle) {
+    slot = (slot + 1u) & SPRITE_HT_MASK;
+  }
+
+  g_sprites[slot].Handle = hs;
+  g_sprites[slot].OwnerPid = PsGetCurrentProcessId();
+  g_sprites[slot].TargetDc = hdc;
+  g_sprites[slot].SpriteDc = hsdc;
+  g_sprites[slot].Bitmap = hbm;
+  g_sprites[slot].ColorKey = cr_key;
+  g_sprite_count++;
+  __atomic_add_fetch(&g_visrgn_uniqueness, 1, __ATOMIC_RELEASE);
+  UserLeave();
+
+  if (!NT_SUCCESS(MimeCopyToUser(user_sprite, &hs, sizeof(hs))) ||
+      !NT_SUCCESS(MimeCopyToUser(user_sprite_dc, &hsdc, sizeof(hsdc)))) {
+    NtGdiDdDestroyFullscreenSprite(hdc, hs);
+    return STATUS_ACCESS_VIOLATION;
+  }
+
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDestroyFullscreenSprite(HDC hdc, HANDLE hsprite)
+{
+  (void)hdc;
+  UserEnter();
+  NTSTATUS st = STATUS_INVALID_HANDLE;
+  ULONG slot = sprite_find_slot(hsprite);
+  if (slot < SPRITE_HT_SIZE) {
+    DC *sdc = DcLookup(g_sprites[slot].SpriteDc);
+    if (sdc) {
+      GdiDeleteObject(&sdc->Header);
+    }
+
+    SURFACE *s = SurfaceLookup(g_sprites[slot].Bitmap);
+    if (s) {
+      GdiDeleteObject(&s->Header);
+    }
+
+    sprite_remove_slot(slot);
+    __atomic_add_fetch(&g_visrgn_uniqueness, 1, __ATOMIC_RELEASE);
+    st = STATUS_SUCCESS;
+  }
+
+  UserLeave();
+  return st;
+}
+
+NTSTATUS NTAPI NtGdiDdNotifyFullscreenSpriteUpdate(HDC hdc, HANDLE hsprite)
+{
+  (void)hdc;
+  UserEnter();
+  NTSTATUS st = STATUS_INVALID_HANDLE;
+  ULONG slot = sprite_find_slot(hsprite);
+  if (slot < SPRITE_HT_SIZE) {
+    SURFACE *s = SurfaceLookup(g_sprites[slot].Bitmap);
+    if (s) {
+      RECT all = {0, 0, s->Width, s->Height};
+      SurfaceMarkDirty(s, &all);
+    }
+
+    __atomic_add_fetch(&g_visrgn_uniqueness, 1, __ATOMIC_RELEASE);
+    st = STATUS_SUCCESS;
+  }
+
+  UserLeave();
+  return st;
+}
+
+ULONG NTAPI NtGdiDdQueryVisRgnUniqueness(void)
+{
+  ULONG u = __atomic_load_n(&g_visrgn_uniqueness, __ATOMIC_ACQUIRE);
+  return MetricsDisplayUniqueness() + u;
+}
+
+NTSTATUS NTAPI NtGdiFullscreenControl(ULONG cmd, PVOID user_in, ULONG in_len,
+                                      PVOID user_out, ULONG *user_out_len)
+{
+  (void)cmd;
+  if (in_len > 65536 || (in_len && !user_in)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (in_len) {
+    BYTE probe = 0;
+    if (!NT_SUCCESS(MimeCopyFromUser(&probe, user_in, 1))) {
+      return STATUS_ACCESS_VIOLATION;
+    }
+  }
+
+  if (user_out_len) {
+    ULONG out_cap = 0;
+    if (!NT_SUCCESS(MimeCopyFromUser(&out_cap, user_out_len,
+                                     sizeof(out_cap)))) {
+      return STATUS_ACCESS_VIOLATION;
+    }
+
+    if (out_cap && !user_out) {
+      return STATUS_INVALID_PARAMETER;
+    }
+
+    ULONG written = 0;
+    if (!NT_SUCCESS(MimeCopyToUser(user_out_len, &written, sizeof(written)))) {
+      return STATUS_ACCESS_VIOLATION;
+    }
+  }
+
+  return STATUS_SUCCESS;
+}
+
+static ULONG hlsurf_hash(HSURF hsurf, ULONG info_class)
+{
+  ULONG64 k = (ULONG_PTR)hsurf ^ ((ULONG64)info_class * 0x9E3779B97F4A7C15ULL);
+  return bmp_hash_u64(k);
+}
+
+static HLSURF_INFO_ENTRY *hlsurf_find(HSURF hsurf, ULONG info_class)
+{
+  if (!hsurf || !g_hlsurf_info_count) {
+    return nullptr;
+  }
+
+  ULONG idx = hlsurf_hash(hsurf, info_class) & HLSURF_HT_MASK;
+  for (ULONG step = 0; step < HLSURF_HT_SIZE; step++) {
+    HLSURF_INFO_ENTRY *e = &g_hlsurf_infos[idx];
+    if (!e->Surf) {
+      return nullptr;
+    }
+
+    if (e->Surf == hsurf && e->InfoClass == info_class) {
+      return e;
+    }
+
+    idx = (idx + 1u) & HLSURF_HT_MASK;
+  }
+
+  return nullptr;
+}
+
+static void hlsurf_remove_slot(ULONG pos)
+{
+  if (pos >= HLSURF_HT_SIZE || !g_hlsurf_infos[pos].Surf) {
+    return;
+  }
+
+  W32Free(g_hlsurf_infos[pos].Data);
+  g_hlsurf_info_count--;
+  ULONG hole = pos;
+  ULONG cur = (hole + 1u) & HLSURF_HT_MASK;
+  while (g_hlsurf_infos[cur].Surf) {
+    ULONG home = hlsurf_hash(g_hlsurf_infos[cur].Surf,
+                             g_hlsurf_infos[cur].InfoClass) &
+                 HLSURF_HT_MASK;
+    ULONG dist_cur = (cur - home) & HLSURF_HT_MASK;
+    ULONG dist_hole = (cur - hole) & HLSURF_HT_MASK;
+    if (dist_cur >= dist_hole) {
+      g_hlsurf_infos[hole] = g_hlsurf_infos[cur];
+      hole = cur;
+    }
+
+    cur = (cur + 1u) & HLSURF_HT_MASK;
+  }
+
+  memset(&g_hlsurf_infos[hole], 0, sizeof(g_hlsurf_infos[hole]));
+}
+
+static void hlsurf_sweep_stale(void)
+{
+  ULONG i = 0;
+  while (i < HLSURF_HT_SIZE) {
+    HSURF hs = g_hlsurf_infos[i].Surf;
+    if (hs && !SurfaceLookup((HBITMAP)hs) && !EngSurfaceFromHandle(hs)) {
+      hlsurf_remove_slot(i);
+      continue;
+    }
+
+    i++;
+  }
+}
+
+static HLSURF_INFO_ENTRY *hlsurf_upsert(HSURF hsurf, ULONG info_class)
+{
+  HLSURF_INFO_ENTRY *e = hlsurf_find(hsurf, info_class);
+  if (e) {
+    return e;
+  }
+
+  if (g_hlsurf_info_count >= HLSURF_MAX_LOAD) {
+    hlsurf_sweep_stale();
+  }
+
+  if (g_hlsurf_info_count >= HLSURF_MAX_LOAD) {
+    return nullptr;
+  }
+
+  ULONG idx = hlsurf_hash(hsurf, info_class) & HLSURF_HT_MASK;
+  while (g_hlsurf_infos[idx].Surf) {
+    idx = (idx + 1u) & HLSURF_HT_MASK;
+  }
+
+  g_hlsurf_info_count++;
+  return &g_hlsurf_infos[idx];
+}
+
+NTSTATUS NTAPI NtGdiHLSurfGetInformation(HSURF hsurf, ULONG info_class,
+                                         PVOID user_buf, ULONG *user_size)
+{
+  if (!user_size) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  ULONG avail = 0;
+  if (!NT_SUCCESS(MimeCopyFromUser(&avail, user_size, sizeof(avail)))) {
+    return STATUS_ACCESS_VIOLATION;
+  }
+
+  UserEnter();
+  SURFACE *s = SurfaceLookup((HBITMAP)hsurf);
+  ENG_SURFACE *es = s ? nullptr : EngSurfaceFromHandle(hsurf);
+  if (!s && !es) {
+    UserLeave();
+    return STATUS_INVALID_HANDLE;
+  }
+
+  HLSURF_INFO_ENTRY *e = hlsurf_find(hsurf, info_class);
+  ULONG needed = 0;
+  BYTE *tmp = nullptr;
+  if (e && e->Size && e->Data) {
+    needed = e->Size;
+    if (user_buf && avail >= needed) {
+      tmp = W32Alloc(needed);
+      if (tmp) {
+        memcpy(tmp, e->Data, needed);
+      }
+    }
+  }
+  else if (info_class == 0) {
+    needed = sizeof(ULONG);
+    if (user_buf && avail >= needed) {
+      tmp = W32Alloc(needed);
+      if (tmp) {
+        *(ULONG *)tmp = 0;
+      }
+    }
+  }
+  else if (info_class == 2) {
+    needed = sizeof(RECT);
+    if (user_buf && avail >= needed) {
+      tmp = W32Alloc(needed);
+      if (tmp) {
+        RECT r = s ? s->Dirty
+                   : (RECT){0, 0, es->Surf.sizlBitmap.cx,
+                            es->Surf.sizlBitmap.cy};
+        memcpy(tmp, &r, sizeof(r));
+      }
+    }
+  }
+  else {
+    struct {
+      LONG Width;
+      LONG Height;
+      ULONG Format;
+      ULONG Flags;
+    } basic;
+    basic.Width = s ? s->Width : es->Surf.sizlBitmap.cx;
+    basic.Height = s ? s->Height : es->Surf.sizlBitmap.cy;
+    basic.Format = s ? (ULONG)s->Bpp : es->Surf.iBitmapFormat;
+    basic.Flags = s ? (ULONG)s->Flags : es->CddFlags;
+    needed = sizeof(basic);
+    if (user_buf && avail >= needed) {
+      tmp = W32Alloc(needed);
+      if (tmp) {
+        memcpy(tmp, &basic, sizeof(basic));
+      }
+    }
+  }
+
+  UserLeave();
+
+  if (!NT_SUCCESS(MimeCopyToUser(user_size, &needed, sizeof(needed)))) {
+    W32Free(tmp);
+    return STATUS_ACCESS_VIOLATION;
+  }
+
+  if (!user_buf || avail < needed) {
+    W32Free(tmp);
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+
+  if (!tmp) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  NTSTATUS st = MimeCopyToUser(user_buf, tmp, needed);
+  W32Free(tmp);
+  return NT_SUCCESS(st) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiHLSurfSetInformation(HSURF hsurf, ULONG info_class,
+                                         PVOID user_buf, ULONG size)
+{
+  if (size > 4096 || (size && !user_buf)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  BYTE *copy = nullptr;
+  if (size) {
+    copy = W32Alloc(size);
+    if (!copy) {
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    if (!NT_SUCCESS(MimeCopyFromUser(copy, user_buf, size))) {
+      W32Free(copy);
+      return STATUS_ACCESS_VIOLATION;
+    }
+  }
+
+  UserEnter();
+  SURFACE *s = SurfaceLookup((HBITMAP)hsurf);
+  ENG_SURFACE *es = s ? nullptr : EngSurfaceFromHandle(hsurf);
+  if (!s && !es) {
+    UserLeave();
+    W32Free(copy);
+    return STATUS_INVALID_HANDLE;
+  }
+
+  if (info_class == 2 && s && copy && size >= sizeof(RECT)) {
+    RECT r;
+    memcpy(&r, copy, sizeof(r));
+    SurfaceMarkDirty(s, &r);
+  }
+
+  HLSURF_INFO_ENTRY *e = hlsurf_upsert(hsurf, info_class);
+  if (!e) {
+    UserLeave();
+    W32Free(copy);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  W32Free(e->Data);
+  e->Surf = hsurf;
+  e->InfoClass = info_class;
+  e->Size = size;
+  e->Data = copy;
+  UserLeave();
+  return STATUS_SUCCESS;
+}

@@ -277,189 +277,438 @@ BOOLEAN BltSurface(SURFACE *dst, const REGION *clip, LONG dx, LONG dy, LONG widt
     return TRUE;
 }
 
-BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, SURFACE *src, const RECT *src_rect,
-                       DWORD rop, int mode)
+BOOLEAN StretchSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect,
+                       SURFACE *src, const RECT *src_rect, DWORD rop, int mode)
 {
-    LONG dw = dst_rect->right - dst_rect->left, dh = dst_rect->bottom - dst_rect->top;
-    LONG sw = src_rect->right - src_rect->left, sh = src_rect->bottom - src_rect->top;
-    if (!dw || !dh || !sw || !sh)
-        return TRUE;
-    UCHAR code = (UCHAR)(rop >> 16);
-    RECT target = {W32Min(dst_rect->left, dst_rect->right), W32Min(dst_rect->top, dst_rect->bottom),
-                   W32Max(dst_rect->left, dst_rect->right), W32Max(dst_rect->top, dst_rect->bottom)};
-    for (ULONG i = 0; i < clip->Count; i++) {
-        RECT r;
-        if (!RectIntersect(&r, &clip->Rects[i], &target))
-            continue;
-        for (LONG y = r.top; y < r.bottom; y++) {
-            /* nearest sample at the destination pixel center; negative extents mirror. */
-            LONG64 fy = ((LONG64)(2 * (y - dst_rect->top) + 1) * sh) / (2 * (LONG64)dh);
-            LONG syy = src_rect->top + (LONG)fy;
-            if (syy < 0 || syy >= src->Height)
-                continue;
-            for (LONG x = r.left; x < r.right; x++) {
-                LONG64 fx = ((LONG64)(2 * (x - dst_rect->left) + 1) * sw) / (2 * (LONG64)dw);
-                LONG sxx = src_rect->left + (LONG)fx;
-                if (sxx < 0 || sxx >= src->Width)
-                    continue;
-                ULONG s = SurfaceGetPixel(src, sxx, syy);
-                ULONG d = code == 0xCC ? 0 : SurfaceGetPixel(dst, x, y);
-                SurfacePutPixel(dst, x, y, rop3(code, 0, s, d));
-            }
-        }
-    }
+  (void)mode;
+  LONG dw = dst_rect->right - dst_rect->left;
+  LONG dh = dst_rect->bottom - dst_rect->top;
+  LONG sw = src_rect->right - src_rect->left;
+  LONG sh = src_rect->bottom - src_rect->top;
+  if (!dw || !dh || !sw || !sh) {
     return TRUE;
+  }
+
+  UCHAR code = (UCHAR)(rop >> 16);
+  RECT target = {
+    W32Min(dst_rect->left, dst_rect->right),
+    W32Min(dst_rect->top, dst_rect->bottom),
+    W32Max(dst_rect->left, dst_rect->right),
+    W32Max(dst_rect->top, dst_rect->bottom),
+  };
+  BOOLEAN fast32 = code == 0xCC && dst->Bpp == 32 && src->Bpp == 32 &&
+                   dst->Bits && src->Bits &&
+                   !((dst->Flags | src->Flags) & SURF_DEVICE) &&
+                   dw > 0 && dh > 0 && sw > 0 && sh > 0 &&
+                   src_rect->left >= 0 && src_rect->top >= 0 &&
+                   src_rect->right <= src->Width &&
+                   src_rect->bottom <= src->Height;
+
+  for (ULONG i = 0; i < clip->Count; i++) {
+    RECT r;
+    if (!RectIntersect(&r, &clip->Rects[i], &target)) {
+      continue;
+    }
+
+    if (fast32) {
+      if (dw == sw && dh == sh) {
+        LONG dx_off = src_rect->left - dst_rect->left;
+        LONG dy_off = src_rect->top - dst_rect->top;
+        SIZE_T bytes = (SIZE_T)(r.right - r.left) * 4u;
+        for (LONG y = r.top; y < r.bottom; y++) {
+          PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride) +
+                         r.left;
+          const ULONG *s_row =
+              (const ULONG *)(src->Bits + (LONG_PTR)(y + dy_off) *
+                                              src->Stride) +
+              (r.left + dx_off);
+          memmove(d_row, s_row, bytes);
+        }
+        continue;
+      }
+
+      ULONG64 sx_step = ((ULONG64)(ULONG)sw << 32) / (ULONG64)(ULONG)dw;
+      ULONG64 sx_base = ((ULONG64)(ULONG)src_rect->left << 32) +
+                        (((ULONG64)(2 * (r.left - dst_rect->left) + 1) *
+                          (ULONG64)(ULONG)sw) << 31) / (ULONG64)(ULONG)dw;
+      for (LONG y = r.top; y < r.bottom; y++) {
+        LONG64 fy = ((LONG64)(2 * (y - dst_rect->top) + 1) * sh) /
+                    (2 * (LONG64)dh);
+        LONG syy = src_rect->top + (LONG)fy;
+        PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride);
+        const ULONG *s_row =
+            (const ULONG *)(src->Bits + (LONG_PTR)syy * src->Stride);
+        ULONG64 sx_fp = sx_base;
+        for (LONG x = r.left; x < r.right; x++) {
+          d_row[x] = s_row[sx_fp >> 32];
+          sx_fp += sx_step;
+        }
+      }
+      continue;
+    }
+
+    for (LONG y = r.top; y < r.bottom; y++) {
+      LONG64 fy = ((LONG64)(2 * (y - dst_rect->top) + 1) * sh) /
+                  (2 * (LONG64)dh);
+      LONG syy = src_rect->top + (LONG)fy;
+      if (syy < 0 || syy >= src->Height) {
+        continue;
+      }
+
+      for (LONG x = r.left; x < r.right; x++) {
+        LONG64 fx = ((LONG64)(2 * (x - dst_rect->left) + 1) * sw) /
+                    (2 * (LONG64)dw);
+        LONG sxx = src_rect->left + (LONG)fx;
+        if (sxx < 0 || sxx >= src->Width) {
+          continue;
+        }
+
+        ULONG s = SurfaceGetPixel(src, sxx, syy);
+        ULONG d = code == 0xCC ? 0 : SurfaceGetPixel(dst, x, y);
+        SurfacePutPixel(dst, x, y, rop3(code, 0, s, d));
+      }
+    }
+  }
+
+  return TRUE;
 }
 
 static inline UCHAR div255(ULONG v)
 {
-    return (UCHAR)((v + 1 + (v >> 8)) >> 8);
+  return (UCHAR)((v + 1 + (v >> 8)) >> 8);
 }
 
-/* v / 255 to the nearest. */
 static inline UCHAR div255_round(ULONG v)
 {
-    v += 128;
-    return (UCHAR)((v + (v >> 8)) >> 8);
+  v += 128;
+  return (UCHAR)((v + (v >> 8)) >> 8);
 }
 
-BOOLEAN AlphaBlendSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect, SURFACE *src, const RECT *src_rect,
-                          BLENDFUNCTION blend)
+static inline ULONG blend_pixel_over(ULONG d, ULONG sb, ULONG sg, ULONG sr,
+                                     ULONG sa)
 {
-    LONG dw = dst_rect->right - dst_rect->left, dh = dst_rect->bottom - dst_rect->top;
-    LONG sw = src_rect->right - src_rect->left, sh = src_rect->bottom - src_rect->top;
-    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
-        return FALSE;
-    BOOLEAN per_pixel = (blend.AlphaFormat & AC_SRC_ALPHA) && src->Bpp == 32;
-    ULONG constant = blend.SourceConstantAlpha;
-    for (ULONG i = 0; i < clip->Count; i++) {
-        RECT r;
-        if (!RectIntersect(&r, &clip->Rects[i], dst_rect))
-            continue;
-        for (LONG y = r.top; y < r.bottom; y++) {
-            LONG syy = src_rect->top + (LONG)(((LONG64)(2 * (y - dst_rect->top) + 1) * sh) / (2 * (LONG64)dh));
-            for (LONG x = r.left; x < r.right; x++) {
-                LONG sxx = src_rect->left + (LONG)(((LONG64)(2 * (x - dst_rect->left) + 1) * sw) / (2 * (LONG64)dw));
-                ULONG s = SurfaceGetPixel(src, sxx, syy);
-                ULONG sb = s & 0xFF, sg = (s >> 8) & 0xFF, sr = (s >> 16) & 0xFF, sa = per_pixel ? s >> 24 : 255;
-                if (constant != 255) {
-                    sb = div255(sb * constant);
-                    sg = div255(sg * constant);
-                    sr = div255(sr * constant);
-                    sa = div255(sa * constant);
-                } else if (!per_pixel) {
-                    sa = 255;
-                }
-                if (sa == 0 && per_pixel)
-                    continue;
-                ULONG d = SurfaceGetPixel(dst, x, y);
-                ULONG inv = 255 - sa;
-                /* the destination's share is rounded: measured on windows. */
-                ULONG ob = sb + div255_round((d & 0xFF) * inv);
-                ULONG og = sg + div255_round(((d >> 8) & 0xFF) * inv);
-                ULONG orr = sr + div255_round(((d >> 16) & 0xFF) * inv);
-                ULONG oa = sa + div255_round((d >> 24) * inv);
-                SurfacePutPixel(dst, x, y, (oa << 24) | (W32Min((LONG)orr, 255) << 16) | (W32Min((LONG)og, 255) << 8) |
-                                               W32Min((LONG)ob, 255));
-            }
-        }
-    }
+  ULONG inv = 255u - sa;
+  ULONG ob = sb + div255_round((d & 0xFFu) * inv);
+  ULONG og = sg + div255_round(((d >> 8) & 0xFFu) * inv);
+  ULONG orr = sr + div255_round(((d >> 16) & 0xFFu) * inv);
+  ULONG oa = sa + div255_round((d >> 24) * inv);
+  if (ob > 255u) {
+    ob = 255u;
+  }
+  if (og > 255u) {
+    og = 255u;
+  }
+  if (orr > 255u) {
+    orr = 255u;
+  }
+  if (oa > 255u) {
+    oa = 255u;
+  }
+
+  return (oa << 24) | (orr << 16) | (og << 8) | ob;
+}
+
+BOOLEAN AlphaBlendSurface(SURFACE *dst, const REGION *clip,
+                          const RECT *dst_rect, SURFACE *src,
+                          const RECT *src_rect, BLENDFUNCTION blend)
+{
+  LONG dw = dst_rect->right - dst_rect->left;
+  LONG dh = dst_rect->bottom - dst_rect->top;
+  LONG sw = src_rect->right - src_rect->left;
+  LONG sh = src_rect->bottom - src_rect->top;
+  if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) {
+    return FALSE;
+  }
+
+  BOOLEAN per_pixel = (blend.AlphaFormat & AC_SRC_ALPHA) && src->Bpp == 32;
+  ULONG constant = blend.SourceConstantAlpha;
+  if (constant == 0 && per_pixel) {
     return TRUE;
-}
+  }
 
-/* blends an 8 bit coverage mask in a solid color. */
-void DrawCoverage(SURFACE *s, const REGION *clip, LONG x, LONG y, const UCHAR *coverage, LONG width, LONG height,
-                  LONG stride, ULONG pixel)
-{
-    RECT box = {x, y, x + width, y + height};
-    ULONG cr = (pixel >> 16) & 0xFF, cg = (pixel >> 8) & 0xFF, cb = pixel & 0xFF;
-    for (ULONG i = 0; i < clip->Count; i++) {
-        RECT r;
-        if (!RectIntersect(&r, &clip->Rects[i], &box))
-            continue;
-        for (LONG yy = r.top; yy < r.bottom; yy++) {
-            const UCHAR *cov = coverage + (yy - y) * stride;
-            for (LONG xx = r.left; xx < r.right; xx++) {
-                ULONG a = cov[xx - x];
-                if (!a)
-                    continue;
-                if (a == 255) {
-                    SurfacePutPixel(s, xx, yy, pixel);
-                    continue;
-                }
-                ULONG d = SurfaceGetPixel(s, xx, yy);
-                ULONG inv = 255 - a;
-                ULONG nb = div255(cb * a + (d & 0xFF) * inv);
-                ULONG ng = div255(cg * a + ((d >> 8) & 0xFF) * inv);
-                ULONG nr = div255(cr * a + ((d >> 16) & 0xFF) * inv);
-                SurfacePutPixel(s, xx, yy, (d & 0xFF000000u) | (nr << 16) | (ng << 8) | nb);
-            }
-        }
+  BOOLEAN fast32 = dst->Bpp == 32 && src->Bpp == 32 && dst->Bits && src->Bits &&
+                   !((dst->Flags | src->Flags) & SURF_DEVICE) &&
+                   src_rect->left >= 0 && src_rect->top >= 0 &&
+                   src_rect->right <= src->Width &&
+                   src_rect->bottom <= src->Height;
+
+  for (ULONG i = 0; i < clip->Count; i++) {
+    RECT r;
+    if (!RectIntersect(&r, &clip->Rects[i], dst_rect)) {
+      continue;
     }
+
+    if (fast32 && dw == sw && dh == sh) {
+      LONG dx_off = src_rect->left - dst_rect->left;
+      LONG dy_off = src_rect->top - dst_rect->top;
+      if (per_pixel && constant == 255u) {
+        for (LONG y = r.top; y < r.bottom; y++) {
+          PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride);
+          const ULONG *s_row =
+              (const ULONG *)(src->Bits + (LONG_PTR)(y + dy_off) *
+                                              src->Stride);
+          for (LONG x = r.left; x < r.right; x++) {
+            ULONG s = s_row[x + dx_off];
+            ULONG sa = s >> 24;
+            if (!sa) {
+              continue;
+            }
+            if (sa == 255u) {
+              d_row[x] = s;
+              continue;
+            }
+
+            d_row[x] = blend_pixel_over(d_row[x], s & 0xFFu, (s >> 8) & 0xFFu,
+                                        (s >> 16) & 0xFFu, sa);
+          }
+        }
+        continue;
+      }
+
+      if (!per_pixel && constant == 255u) {
+        for (LONG y = r.top; y < r.bottom; y++) {
+          PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride);
+          const ULONG *s_row =
+              (const ULONG *)(src->Bits + (LONG_PTR)(y + dy_off) *
+                                              src->Stride);
+          for (LONG x = r.left; x < r.right; x++) {
+            d_row[x] = s_row[x + dx_off] | 0xFF000000u;
+          }
+        }
+        continue;
+      }
+
+      for (LONG y = r.top; y < r.bottom; y++) {
+        PULONG d_row = (PULONG)(dst->Bits + (LONG_PTR)y * dst->Stride);
+        const ULONG *s_row =
+            (const ULONG *)(src->Bits + (LONG_PTR)(y + dy_off) * src->Stride);
+        for (LONG x = r.left; x < r.right; x++) {
+          ULONG s = s_row[x + dx_off];
+          ULONG sb = div255((s & 0xFFu) * constant);
+          ULONG sg = div255(((s >> 8) & 0xFFu) * constant);
+          ULONG sr = div255(((s >> 16) & 0xFFu) * constant);
+          ULONG sa = per_pixel ? div255((s >> 24) * constant) : constant;
+          if (!sa && per_pixel) {
+            continue;
+          }
+
+          d_row[x] = blend_pixel_over(d_row[x], sb, sg, sr, sa);
+        }
+      }
+      continue;
+    }
+
+    for (LONG y = r.top; y < r.bottom; y++) {
+      LONG syy = src_rect->top +
+                 (LONG)(((LONG64)(2 * (y - dst_rect->top) + 1) * sh) /
+                        (2 * (LONG64)dh));
+      for (LONG x = r.left; x < r.right; x++) {
+        LONG sxx = src_rect->left +
+                   (LONG)(((LONG64)(2 * (x - dst_rect->left) + 1) * sw) /
+                          (2 * (LONG64)dw));
+        ULONG s = SurfaceGetPixel(src, sxx, syy);
+        ULONG sb = s & 0xFFu;
+        ULONG sg = (s >> 8) & 0xFFu;
+        ULONG sr = (s >> 16) & 0xFFu;
+        ULONG sa = per_pixel ? (s >> 24) : 255u;
+        if (constant != 255u) {
+          sb = div255(sb * constant);
+          sg = div255(sg * constant);
+          sr = div255(sr * constant);
+          sa = div255(sa * constant);
+        }
+        else if (!per_pixel) {
+          sa = 255u;
+        }
+
+        if (sa == 0 && per_pixel) {
+          continue;
+        }
+
+        ULONG d = SurfaceGetPixel(dst, x, y);
+        SurfacePutPixel(dst, x, y, blend_pixel_over(d, sb, sg, sr, sa));
+      }
+    }
+  }
+
+  return TRUE;
 }
 
-/*
- * ClearType: every channel of a pixel has its own coverage, a level from 0 to 6. the blend happens in a space made
- * with the font smoothing gamma, as windows does it: the destination and the color go through the table, are mixed
- * by the level in twenty bit fractions of a sixth, and come back through the inverse table.
- */
+void DrawCoverage(SURFACE *s, const REGION *clip, LONG x, LONG y,
+                  const UCHAR *coverage, LONG width, LONG height, LONG stride,
+                  ULONG pixel)
+{
+  RECT box = {x, y, x + width, y + height};
+  ULONG cr = (pixel >> 16) & 0xFFu;
+  ULONG cg = (pixel >> 8) & 0xFFu;
+  ULONG cb = pixel & 0xFFu;
+  BOOLEAN fast32 = s->Bpp == 32 && s->Bits && !(s->Flags & SURF_DEVICE);
+
+  for (ULONG i = 0; i < clip->Count; i++) {
+    RECT r;
+    if (!RectIntersect(&r, &clip->Rects[i], &box)) {
+      continue;
+    }
+
+    if (fast32) {
+      for (LONG yy = r.top; yy < r.bottom; yy++) {
+        const UCHAR *cov = coverage + (yy - y) * stride;
+        PULONG d_row = (PULONG)(s->Bits + (LONG_PTR)yy * s->Stride);
+        for (LONG xx = r.left; xx < r.right; xx++) {
+          ULONG a = cov[xx - x];
+          if (!a) {
+            continue;
+          }
+          if (a == 255u) {
+            d_row[xx] = pixel;
+            continue;
+          }
+
+          ULONG d = d_row[xx];
+          ULONG inv = 255u - a;
+          ULONG nb = div255(cb * a + (d & 0xFFu) * inv);
+          ULONG ng = div255(cg * a + ((d >> 8) & 0xFFu) * inv);
+          ULONG nr = div255(cr * a + ((d >> 16) & 0xFFu) * inv);
+          d_row[xx] = (d & 0xFF000000u) | (nr << 16) | (ng << 8) | nb;
+        }
+      }
+      continue;
+    }
+
+    for (LONG yy = r.top; yy < r.bottom; yy++) {
+      const UCHAR *cov = coverage + (yy - y) * stride;
+      for (LONG xx = r.left; xx < r.right; xx++) {
+        ULONG a = cov[xx - x];
+        if (!a) {
+          continue;
+        }
+        if (a == 255u) {
+          SurfacePutPixel(s, xx, yy, pixel);
+          continue;
+        }
+
+        ULONG d = SurfaceGetPixel(s, xx, yy);
+        ULONG inv = 255u - a;
+        ULONG nb = div255(cb * a + (d & 0xFFu) * inv);
+        ULONG ng = div255(cg * a + ((d >> 8) & 0xFFu) * inv);
+        ULONG nr = div255(cr * a + ((d >> 16) & 0xFFu) * inv);
+        SurfacePutPixel(s, xx, yy,
+                        (d & 0xFF000000u) | (nr << 16) | (ng << 8) | nb);
+      }
+    }
+  }
+}
+
 static UINT g_ct_gamma;
 static UCHAR g_ct_linear[256], g_ct_encoded[256];
 
 static void clear_type_tables(UINT gamma)
 {
-    if (g_ct_gamma != gamma) {
-        mime_ttf_gamma_tables(gamma, g_ct_linear, g_ct_encoded);
-        g_ct_gamma = gamma;
-    }
+  if (g_ct_gamma != gamma) {
+    mime_ttf_gamma_tables(gamma, g_ct_linear, g_ct_encoded);
+    g_ct_gamma = gamma;
+  }
 }
 
 static BOOLEAN surface_takes_clear_type(const SURFACE *s)
 {
-    if (s->Bpp < 16)
-        return FALSE;
-    /* the pixels of a layered window carry alpha that stripes of color would break. */
-    if (s->Window && s->Window->LayerFlags)
-        return FALSE;
-    return TRUE;
+  if (s->Bpp < 16) {
+    return FALSE;
+  }
+  if (s->Window && s->Window->LayerFlags) {
+    return FALSE;
+  }
+  return TRUE;
 }
 
-static void draw_subpixel(SURFACE *s, const REGION *clip, LONG x, LONG y, const UCHAR *levels, LONG width, LONG height,
+static void draw_subpixel(SURFACE *s, const REGION *clip, LONG x, LONG y,
+                          const UCHAR *levels, LONG width, LONG height,
                           ULONG pixel)
 {
-    static const LONG weight[7] = {0, 0x2AAAB, 0x55555, 0x80000, 0xAAAAB, 0xD5555, 0x100000};
-    UINT type, gamma, orientation;
-    MetricsFontSmoothing(&type, &gamma, &orientation);
-    clear_type_tables(gamma);
-    LONG fg[3] = {g_ct_linear[(pixel >> 16) & 0xFF], g_ct_linear[(pixel >> 8) & 0xFF], g_ct_linear[pixel & 0xFF]};
-    /* the stripes run left to right, red first unless the panel is the other way round. */
-    int stripe_r = orientation ? 0 : 2, stripe_b = orientation ? 2 : 0;
-    RECT box = {x, y, x + width, y + height};
-    for (ULONG i = 0; i < clip->Count; i++) {
-        RECT r;
-        if (!RectIntersect(&r, &clip->Rects[i], &box))
-            continue;
-        for (LONG yy = r.top; yy < r.bottom; yy++) {
-            const UCHAR *row = levels + (SIZE_T)(yy - y) * (SIZE_T)width * 3;
-            for (LONG xx = r.left; xx < r.right; xx++) {
-                const UCHAR *k = row + (SIZE_T)(xx - x) * 3;
-                if (!(k[0] | k[1] | k[2]))
-                    continue;
-                ULONG d = SurfaceGetPixel(s, xx, yy);
-                if (k[0] == 6 && k[1] == 6 && k[2] == 6) {
-                    SurfacePutPixel(s, xx, yy, (d & 0xFF000000u) | (pixel & 0xFFFFFF));
-                    continue;
-                }
-                LONG dr = g_ct_linear[(d >> 16) & 0xFF], dg = g_ct_linear[(d >> 8) & 0xFF], db = g_ct_linear[d & 0xFF];
-                LONG nr = dr + (LONG)(((LONG64)weight[k[stripe_r]] * (fg[0] - dr) + 0x80000) >> 20);
-                LONG ng = dg + (LONG)(((LONG64)weight[k[1]] * (fg[1] - dg) + 0x80000) >> 20);
-                LONG nb = db + (LONG)(((LONG64)weight[k[stripe_b]] * (fg[2] - db) + 0x80000) >> 20);
-                SurfacePutPixel(s, xx, yy,
-                                (d & 0xFF000000u) | ((ULONG)g_ct_encoded[nr] << 16) | ((ULONG)g_ct_encoded[ng] << 8) |
-                                    g_ct_encoded[nb]);
-            }
-        }
+  static const LONG weight[7] = {
+    0, 0x2AAAB, 0x55555, 0x80000, 0xAAAAB, 0xD5555, 0x100000,
+  };
+  UINT type, gamma, orientation;
+  MetricsFontSmoothing(&type, &gamma, &orientation);
+  clear_type_tables(gamma);
+  LONG fg[3] = {
+    g_ct_linear[(pixel >> 16) & 0xFFu],
+    g_ct_linear[(pixel >> 8) & 0xFFu],
+    g_ct_linear[pixel & 0xFFu],
+  };
+  int stripe_r = orientation ? 0 : 2;
+  int stripe_b = orientation ? 2 : 0;
+  RECT box = {x, y, x + width, y + height};
+  BOOLEAN fast32 = s->Bpp == 32 && s->Bits != nullptr;
+  ULONG pix_rgb = pixel & 0x00FFFFFFu;
+
+  for (ULONG i = 0; i < clip->Count; i++) {
+    RECT r;
+    if (!RectIntersect(&r, &clip->Rects[i], &box)) {
+      continue;
     }
+
+    if (fast32) {
+      for (LONG yy = r.top; yy < r.bottom; yy++) {
+        const UCHAR *row = levels + (SIZE_T)(yy - y) * (SIZE_T)width * 3u;
+        PULONG d_row = (PULONG)(s->Bits + (LONG_PTR)yy * s->Stride);
+        for (LONG xx = r.left; xx < r.right; xx++) {
+          const UCHAR *k = row + (SIZE_T)(xx - x) * 3u;
+          if (!(k[0] | k[1] | k[2])) {
+            continue;
+          }
+
+          ULONG d = d_row[xx];
+          if (k[0] == 6 && k[1] == 6 && k[2] == 6) {
+            d_row[xx] = (d & 0xFF000000u) | pix_rgb;
+            continue;
+          }
+
+          LONG dr = g_ct_linear[(d >> 16) & 0xFFu];
+          LONG dg = g_ct_linear[(d >> 8) & 0xFFu];
+          LONG db = g_ct_linear[d & 0xFFu];
+          LONG nr = dr + (LONG)(((LONG64)weight[k[stripe_r]] * (fg[0] - dr) +
+                                 0x80000) >> 20);
+          LONG ng = dg + (LONG)(((LONG64)weight[k[1]] * (fg[1] - dg) +
+                                 0x80000) >> 20);
+          LONG nb = db + (LONG)(((LONG64)weight[k[stripe_b]] * (fg[2] - db) +
+                                 0x80000) >> 20);
+          d_row[xx] = (d & 0xFF000000u) | ((ULONG)g_ct_encoded[nr] << 16) |
+                      ((ULONG)g_ct_encoded[ng] << 8) | g_ct_encoded[nb];
+        }
+      }
+      continue;
+    }
+
+    for (LONG yy = r.top; yy < r.bottom; yy++) {
+      const UCHAR *row = levels + (SIZE_T)(yy - y) * (SIZE_T)width * 3u;
+      for (LONG xx = r.left; xx < r.right; xx++) {
+        const UCHAR *k = row + (SIZE_T)(xx - x) * 3u;
+        if (!(k[0] | k[1] | k[2])) {
+          continue;
+        }
+
+        ULONG d = SurfaceGetPixel(s, xx, yy);
+        if (k[0] == 6 && k[1] == 6 && k[2] == 6) {
+          SurfacePutPixel(s, xx, yy, (d & 0xFF000000u) | pix_rgb);
+          continue;
+        }
+
+        LONG dr = g_ct_linear[(d >> 16) & 0xFFu];
+        LONG dg = g_ct_linear[(d >> 8) & 0xFFu];
+        LONG db = g_ct_linear[d & 0xFFu];
+        LONG nr = dr + (LONG)(((LONG64)weight[k[stripe_r]] * (fg[0] - dr) +
+                               0x80000) >> 20);
+        LONG ng = dg + (LONG)(((LONG64)weight[k[1]] * (fg[1] - dg) +
+                               0x80000) >> 20);
+        LONG nb = db + (LONG)(((LONG64)weight[k[stripe_b]] * (fg[2] - db) +
+                               0x80000) >> 20);
+        SurfacePutPixel(s, xx, yy,
+                        (d & 0xFF000000u) | ((ULONG)g_ct_encoded[nr] << 16) |
+                        ((ULONG)g_ct_encoded[ng] << 8) | g_ct_encoded[nb]);
+      }
+    }
+  }
 }
 
 /*
@@ -1908,4 +2157,2093 @@ BOOL NTAPI NtGdiFrameRgn(HDC hdc, HRGN region, HBRUSH brush, int width, int heig
 BOOL NTAPI NtGdiInvertRgn(HDC hdc, HRGN region)
 {
     return fill_region(hdc, region, nullptr, 0, 0, TRUE);
+}
+
+static BOOLEAN eng_is_kernel_ptr(const void *p)
+{
+  return (ULONG_PTR)p >= 0xFFFF800000000000ULL;
+}
+
+static BOOLEAN eng_copy_in(void *dst, const void *src, SIZE_T size)
+{
+  if (!src) {
+    return FALSE;
+  }
+
+  if (eng_is_kernel_ptr(src)) {
+    memcpy(dst, src, size);
+    return TRUE;
+  }
+
+  return NT_SUCCESS(MimeCopyFromUser(dst, src, size));
+}
+
+static BOOLEAN eng_rectl_empty(const RECTL *r)
+{
+  return r->left >= r->right || r->top >= r->bottom;
+}
+
+static ULONG eng_surf_get_raw(const SURFOBJ *pso, LONG x, LONG y)
+{
+  if (!pso || !pso->pvScan0 || x < 0 || y < 0 ||
+      x >= pso->sizlBitmap.cx || y >= pso->sizlBitmap.cy) {
+    return 0;
+  }
+
+  const UCHAR *row = (const UCHAR *)pso->pvScan0 + (LONG_PTR)y * pso->lDelta;
+  switch (pso->iBitmapFormat) {
+    case BMF_1BPP:
+      return (row[x >> 3] >> (7 - (x & 7))) & 1u;
+    case BMF_4BPP:
+      return (x & 1) ? (row[x >> 1] & 0x0Fu) : ((row[x >> 1] >> 4) & 0x0Fu);
+    case BMF_8BPP:
+      return row[x];
+    case BMF_16BPP:
+      return ((const USHORT *)row)[x];
+    case BMF_24BPP: {
+      const UCHAR *p = row + (LONG_PTR)x * 3;
+      return (ULONG)p[0] | ((ULONG)p[1] << 8) | ((ULONG)p[2] << 16);
+    }
+    case BMF_32BPP:
+      return ((const ULONG *)row)[x];
+    default:
+      return 0;
+  }
+}
+
+static void eng_surf_put_raw(SURFOBJ *pso, LONG x, LONG y, ULONG raw)
+{
+  if (!pso || !pso->pvScan0 || x < 0 || y < 0 ||
+      x >= pso->sizlBitmap.cx || y >= pso->sizlBitmap.cy) {
+    return;
+  }
+
+  UCHAR *row = (UCHAR *)pso->pvScan0 + (LONG_PTR)y * pso->lDelta;
+  switch (pso->iBitmapFormat) {
+    case BMF_1BPP: {
+      UCHAR mask = (UCHAR)(1u << (7 - (x & 7)));
+      if (raw & 1u) {
+        row[x >> 3] |= mask;
+      }
+      else {
+        row[x >> 3] &= (UCHAR)~mask;
+      }
+      break;
+    }
+    case BMF_4BPP:
+      if (x & 1) {
+        row[x >> 1] = (UCHAR)((row[x >> 1] & 0xF0u) | (raw & 0x0Fu));
+      }
+      else {
+        row[x >> 1] = (UCHAR)((row[x >> 1] & 0x0Fu) | ((raw & 0x0Fu) << 4));
+      }
+      break;
+    case BMF_8BPP:
+      row[x] = (UCHAR)raw;
+      break;
+    case BMF_16BPP:
+      ((USHORT *)row)[x] = (USHORT)raw;
+      break;
+    case BMF_24BPP: {
+      UCHAR *p = row + (LONG_PTR)x * 3;
+      p[0] = (UCHAR)(raw & 0xFFu);
+      p[1] = (UCHAR)((raw >> 8) & 0xFFu);
+      p[2] = (UCHAR)((raw >> 16) & 0xFFu);
+      break;
+    }
+    case BMF_32BPP:
+      ((ULONG *)row)[x] = raw;
+      break;
+    default:
+      break;
+  }
+}
+
+static ULONG eng_raw_to_bgra(ULONG fmt, ULONG raw)
+{
+  switch (fmt) {
+    case BMF_1BPP:
+      return (raw & 1u) ? 0xFFFFFFFFu : 0xFF000000u;
+    case BMF_16BPP: {
+      ULONG r = ((raw >> 10) & 0x1Fu);
+      ULONG g = ((raw >> 5) & 0x1Fu);
+      ULONG b = (raw & 0x1Fu);
+      r = (r << 3) | (r >> 2);
+      g = (g << 3) | (g >> 2);
+      b = (b << 3) | (b >> 2);
+      return 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
+    case BMF_24BPP:
+      return 0xFF000000u | (raw & 0x00FFFFFFu);
+    case BMF_32BPP:
+      return raw;
+    default:
+      return 0xFF000000u | (raw & 0x00FFFFFFu);
+  }
+}
+
+static ULONG eng_bgra_to_raw(ULONG fmt, ULONG bgra)
+{
+  switch (fmt) {
+    case BMF_1BPP: {
+      ULONG r = (bgra >> 16) & 0xFFu;
+      ULONG g = (bgra >> 8) & 0xFFu;
+      ULONG b = bgra & 0xFFu;
+      return ((r * 77 + g * 150 + b * 29) >> 8) >= 128 ? 1u : 0u;
+    }
+    case BMF_16BPP: {
+      ULONG r = (bgra >> 19) & 0x1Fu;
+      ULONG g = (bgra >> 11) & 0x1Fu;
+      ULONG b = (bgra >> 3) & 0x1Fu;
+      return (r << 10) | (g << 5) | b;
+    }
+    case BMF_24BPP:
+      return bgra & 0x00FFFFFFu;
+    case BMF_32BPP:
+      return bgra;
+    default:
+      return bgra & 0xFFu;
+  }
+}
+
+static ULONG eng_rop3(BYTE rop3, ULONG d, ULONG s, ULONG p)
+{
+  if (rop3 == 0xCC) {
+    return s;
+  }
+
+  if (rop3 == 0xF0) {
+    return p;
+  }
+
+  if (rop3 == 0x00) {
+    return 0;
+  }
+
+  if (rop3 == 0xFF) {
+    return 0xFFFFFFFFu;
+  }
+
+  if (rop3 == 0xAA) {
+    return d;
+  }
+
+  ULONG out = 0;
+  if (rop3 & 0x01) {
+    out |= (~p & ~s & ~d);
+  }
+
+  if (rop3 & 0x02) {
+    out |= (~p & ~s & d);
+  }
+
+  if (rop3 & 0x04) {
+    out |= (~p & s & ~d);
+  }
+
+  if (rop3 & 0x08) {
+    out |= (~p & s & d);
+  }
+
+  if (rop3 & 0x10) {
+    out |= (p & ~s & ~d);
+  }
+
+  if (rop3 & 0x20) {
+    out |= (p & ~s & d);
+  }
+
+  if (rop3 & 0x40) {
+    out |= (p & s & ~d);
+  }
+
+  if (rop3 & 0x80) {
+    out |= (p & s & d);
+  }
+
+  return out;
+}
+
+static ULONG eng_rop2(BYTE rop2, ULONG d, ULONG p)
+{
+  switch (rop2) {
+    case R2_BLACK:
+      return 0;
+    case R2_NOTMERGEPEN:
+      return ~(d | p);
+    case R2_MASKNOTPEN:
+      return d & ~p;
+    case R2_NOTCOPYPEN:
+      return ~p;
+    case R2_MASKPENNOT:
+      return p & ~d;
+    case R2_NOT:
+      return ~d;
+    case R2_XORPEN:
+      return d ^ p;
+    case R2_NOTMASKPEN:
+      return ~(d & p);
+    case R2_MASKPEN:
+      return d & p;
+    case R2_NOTXORPEN:
+      return ~(d ^ p);
+    case R2_NOP:
+      return d;
+    case R2_MERGENOTPEN:
+      return d | ~p;
+    case R2_COPYPEN:
+      return p;
+    case R2_MERGEPENNOT:
+      return p | ~d;
+    case R2_MERGEPEN:
+      return d | p;
+    case R2_WHITE:
+      return 0xFFFFFFFFu;
+    default:
+      return p;
+  }
+}
+
+static BOOLEAN eng_rop3_uses_src(BYTE rop3)
+{
+  return ((rop3 & 0x0Fu) != ((rop3 >> 4) & 0x0Fu)) ||
+         (((rop3 & 0x33u) << 2) != (rop3 & 0xCCu));
+}
+
+typedef struct ENG_CLIP_LIST {
+  RECT Inline;
+  const RECT *Rects;
+  ULONG Count;
+  RECT Extents;
+  REGION Owned;
+  BOOLEAN HasOwned;
+} ENG_CLIP_LIST;
+
+static void eng_clip_free(ENG_CLIP_LIST *cl)
+{
+  if (cl->HasOwned) {
+    RgnFree(&cl->Owned);
+    cl->HasOwned = FALSE;
+  }
+}
+
+static BOOLEAN eng_build_clip(CLIPOBJ *pco, const SURFOBJ *pso,
+                              const RECTL *dst_rcl, ENG_CLIP_LIST *out)
+{
+  out->Count = 0;
+  out->Rects = nullptr;
+  out->Extents = (RECT){0, 0, 0, 0};
+  out->HasOwned = FALSE;
+
+  RECT surf_rc = {0, 0, pso->sizlBitmap.cx, pso->sizlBitmap.cy};
+  RECT area = surf_rc;
+  if (dst_rcl) {
+    RECT req = {
+      W32Min(dst_rcl->left, dst_rcl->right),
+      W32Min(dst_rcl->top, dst_rcl->bottom),
+      W32Max(dst_rcl->left, dst_rcl->right),
+      W32Max(dst_rcl->top, dst_rcl->bottom),
+    };
+    if (!RectIntersect(&area, &surf_rc, &req)) {
+      return FALSE;
+    }
+  }
+
+  if (!pco || pco->iDComplexity == DC_TRIVIAL) {
+    if (RectEmpty(&area)) {
+      return FALSE;
+    }
+    out->Inline = area;
+    out->Rects = &out->Inline;
+    out->Count = 1;
+    out->Extents = area;
+    return TRUE;
+  }
+
+  if (pco->iDComplexity == DC_RECT) {
+    RECT cb = {pco->rclBounds.left, pco->rclBounds.top,
+               pco->rclBounds.right, pco->rclBounds.bottom};
+    RECT inter;
+    if (!RectIntersect(&inter, &area, &cb)) {
+      return FALSE;
+    }
+
+    out->Inline = inter;
+    out->Rects = &out->Inline;
+    out->Count = 1;
+    out->Extents = inter;
+    return TRUE;
+  }
+
+  RgnInit(&out->Owned);
+  out->HasOwned = TRUE;
+  CLIPOBJ_cEnumStart(pco, FALSE, CT_RECTANGLES, 0, 0);
+  struct {
+    ULONG c;
+    RECTL arcl[64];
+  } buf;
+  BOOL more;
+  do {
+    more = CLIPOBJ_bEnum(pco, sizeof(buf), (ULONG *)&buf);
+    for (ULONG i = 0; i < buf.c; i++) {
+      RECT r = {buf.arcl[i].left, buf.arcl[i].top,
+                buf.arcl[i].right, buf.arcl[i].bottom};
+      RECT inter;
+      if (RectIntersect(&inter, &area, &r)) {
+        RgnCombineRect(&out->Owned, &out->Owned, &inter, RGN_OR);
+      }
+    }
+  } while (more);
+
+  if (RgnIsEmpty(&out->Owned)) {
+    RgnFree(&out->Owned);
+    out->HasOwned = FALSE;
+    return FALSE;
+  }
+
+  out->Rects = out->Owned.Rects;
+  out->Count = out->Owned.Count;
+  out->Extents = out->Owned.Extents;
+  return TRUE;
+}
+
+static BOOLEAN eng_clip_pt_in(const ENG_CLIP_LIST *cl, LONG x, LONG y)
+{
+  if (cl->Count == 1) {
+    const RECT *r = &cl->Inline;
+    return x >= r->left && x < r->right && y >= r->top && y < r->bottom;
+  }
+
+  return cl->HasOwned ? RgnPtIn(&cl->Owned, x, y) : FALSE;
+}
+
+static inline ULONG eng_bpp_bytes(ULONG fmt)
+{
+  switch (fmt) {
+    case BMF_8BPP:
+      return 1u;
+    case BMF_16BPP:
+      return 2u;
+    case BMF_24BPP:
+      return 3u;
+    case BMF_32BPP:
+      return 4u;
+    default:
+      return 0u;
+  }
+}
+
+static inline void eng_fill_u32(ULONG *dst, LONG count, ULONG val)
+{
+  LONG x = 0;
+  ULONG64 pair = ((ULONG64)val << 32) | (ULONG64)val;
+  if (((ULONG_PTR)dst & 7u) && count > 0) {
+    dst[x++] = val;
+  }
+  for (; x + 1 < count; x += 2) {
+    *(ULONG64 *)(dst + x) = pair;
+  }
+  if (x < count) {
+    dst[x] = val;
+  }
+}
+
+static inline ULONG eng_div255_127(ULONG v)
+{
+  v += 127u;
+  return (v + 1u + (v >> 8)) >> 8;
+}
+
+static void eng_surf_dirty(SURFOBJ *pso, const RECT *dirty)
+{
+  pso->iUniq++;
+  ENG_SURFACE *es = EngSurfaceFromHandle(pso->hsurf);
+  if (es && &es->Surf == pso && es->GdiSurface && dirty && !RectEmpty(dirty)) {
+    SurfaceMarkDirty(es->GdiSurface, dirty);
+  }
+}
+
+BOOL NTAPI EngCopyBits(SURFOBJ *psoDest, SURFOBJ *psoSrc, CLIPOBJ *pco,
+                       XLATEOBJ *pxlo, RECTL *prclDest, POINTL *pptlSrc)
+{
+  if (!psoDest || !psoSrc || !prclDest || !pptlSrc) {
+    return FALSE;
+  }
+
+  if (eng_rectl_empty(prclDest)) {
+    return TRUE;
+  }
+
+  ENG_CLIP_LIST clip;
+  if (!eng_build_clip(pco, psoDest, prclDest, &clip)) {
+    return TRUE;
+  }
+
+  LONG dx_off = pptlSrc->x - prclDest->left;
+  LONG dy_off = pptlSrc->y - prclDest->top;
+  BOOLEAN same_surf = psoDest == psoSrc ||
+                      (psoDest->pvScan0 && psoDest->pvScan0 == psoSrc->pvScan0);
+  BOOLEAN rev_y = same_surf && dy_off < 0;
+  BOOLEAN rev_x = same_surf && dy_off == 0 && dx_off < 0;
+  BOOLEAN trivial_xlo = !pxlo || (pxlo->flXlate & XO_TRIVIAL) != 0;
+  ULONG bpp_bytes = psoDest->iBitmapFormat == psoSrc->iBitmapFormat
+                        ? eng_bpp_bytes(psoDest->iBitmapFormat)
+                        : 0u;
+  BOOLEAN direct_copy = trivial_xlo && bpp_bytes != 0 &&
+                        psoDest->pvScan0 != nullptr &&
+                        psoSrc->pvScan0 != nullptr;
+
+  for (ULONG i = 0; i < clip.Count; i++) {
+    ULONG idx = rev_y ? (clip.Count - 1u - i) : i;
+    RECT r = clip.Rects[idx];
+    LONG y_start = rev_y ? (r.bottom - 1) : r.top;
+    LONG y_end = rev_y ? (r.top - 1) : r.bottom;
+    LONG y_step = rev_y ? -1 : 1;
+
+    if (direct_copy &&
+        r.left + dx_off >= 0 && r.right + dx_off <= psoSrc->sizlBitmap.cx &&
+        r.top + dy_off >= 0 && r.bottom + dy_off <= psoSrc->sizlBitmap.cy) {
+      SIZE_T row_bytes = (SIZE_T)(r.right - r.left) * (SIZE_T)bpp_bytes;
+      SIZE_T dst_xoff = (SIZE_T)r.left * (SIZE_T)bpp_bytes;
+      SIZE_T src_xoff = (SIZE_T)(r.left + dx_off) * (SIZE_T)bpp_bytes;
+      for (LONG y = y_start; y != y_end; y += y_step) {
+        UCHAR *d_row = (UCHAR *)psoDest->pvScan0 +
+                       (LONG_PTR)y * psoDest->lDelta + dst_xoff;
+        const UCHAR *s_row = (const UCHAR *)psoSrc->pvScan0 +
+                             (LONG_PTR)(y + dy_off) * psoSrc->lDelta + src_xoff;
+        if (same_surf) {
+          memmove(d_row, s_row, row_bytes);
+        }
+        else {
+          memcpy(d_row, s_row, row_bytes);
+        }
+      }
+      continue;
+    }
+
+    for (LONG y = y_start; y != y_end; y += y_step) {
+      LONG x_start = rev_x ? (r.right - 1) : r.left;
+      LONG x_end = rev_x ? (r.left - 1) : r.right;
+      LONG x_step = rev_x ? -1 : 1;
+
+      for (LONG x = x_start; x != x_end; x += x_step) {
+        ULONG raw = eng_surf_get_raw(psoSrc, x + dx_off, y + dy_off);
+        if (!trivial_xlo) {
+          raw = XLATEOBJ_iXlate(pxlo, raw);
+        }
+        else if (psoSrc->iBitmapFormat != psoDest->iBitmapFormat) {
+          ULONG bgra = eng_raw_to_bgra(psoSrc->iBitmapFormat, raw);
+          raw = eng_bgra_to_raw(psoDest->iBitmapFormat, bgra);
+        }
+
+        eng_surf_put_raw(psoDest, x, y, raw);
+      }
+    }
+  }
+
+  eng_surf_dirty(psoDest, &clip.Extents);
+  eng_clip_free(&clip);
+  return TRUE;
+}
+
+BOOL NTAPI EngBitBlt(SURFOBJ *psoTrg, SURFOBJ *psoSrc, SURFOBJ *psoMask,
+                     CLIPOBJ *pco, XLATEOBJ *pxlo, RECTL *prclTrg,
+                     POINTL *pptlSrc, POINTL *pptlMask, BRUSHOBJ *pbo,
+                     POINTL *pptlBrush, ROP4 rop4)
+{
+  (void)pptlBrush;
+  if (!psoTrg || !prclTrg) {
+    return FALSE;
+  }
+
+  if (eng_rectl_empty(prclTrg)) {
+    return TRUE;
+  }
+
+  BYTE fore_rop = (BYTE)(rop4 & 0xFFu);
+  BYTE back_rop = (BYTE)((rop4 >> 8) & 0xFFu);
+  if (!psoMask && fore_rop == 0xAA) {
+    return TRUE;
+  }
+
+  if (fore_rop == 0xCC && back_rop == 0xCC && !psoMask && psoSrc && pptlSrc) {
+    return EngCopyBits(psoTrg, psoSrc, pco, pxlo, prclTrg, pptlSrc);
+  }
+
+  ENG_CLIP_LIST clip;
+  if (!eng_build_clip(pco, psoTrg, prclTrg, &clip)) {
+    return TRUE;
+  }
+
+  ULONG pat = pbo ? pbo->iSolidColor : 0;
+  if (!psoMask && psoTrg->pvScan0 && psoTrg->iBitmapFormat == BMF_32BPP &&
+      (fore_rop == 0x00 || fore_rop == 0xFF || fore_rop == 0xF0 ||
+       fore_rop == 0x55 || fore_rop == 0x5A)) {
+    ULONG fill = fore_rop == 0x00 ? 0u
+                                  : (fore_rop == 0xFF ? 0xFFFFFFFFu : pat);
+    for (ULONG i = 0; i < clip.Count; i++) {
+      RECT r = clip.Rects[i];
+      LONG w = r.right - r.left;
+      for (LONG y = r.top; y < r.bottom; y++) {
+        ULONG *dst = (ULONG *)((UCHAR *)psoTrg->pvScan0 +
+                               (LONG_PTR)y * psoTrg->lDelta) +
+                     r.left;
+        if (fore_rop == 0x00 || fore_rop == 0xFF || fore_rop == 0xF0) {
+          eng_fill_u32(dst, w, fill);
+        }
+        else if (fore_rop == 0x55) {
+          for (LONG x = 0; x < w; x++) {
+            dst[x] = ~dst[x];
+          }
+        }
+        else {
+          for (LONG x = 0; x < w; x++) {
+            dst[x] ^= pat;
+          }
+        }
+      }
+    }
+
+    eng_surf_dirty(psoTrg, &clip.Extents);
+    eng_clip_free(&clip);
+    return TRUE;
+  }
+
+  BOOLEAN need_src = psoSrc && pptlSrc &&
+                     (eng_rop3_uses_src(fore_rop) ||
+                      (psoMask && eng_rop3_uses_src(back_rop)));
+  LONG sx_off = (psoSrc && pptlSrc) ? (pptlSrc->x - prclTrg->left) : 0;
+  LONG sy_off = (psoSrc && pptlSrc) ? (pptlSrc->y - prclTrg->top) : 0;
+  LONG mx_off = (psoMask && pptlMask) ? (pptlMask->x - prclTrg->left) : 0;
+  LONG my_off = (psoMask && pptlMask) ? (pptlMask->y - prclTrg->top) : 0;
+  BOOLEAN trivial_xlo = !pxlo || (pxlo->flXlate & XO_TRIVIAL) != 0;
+
+  BOOLEAN same_surf = need_src &&
+                      (psoTrg == psoSrc ||
+                       (psoTrg->pvScan0 && psoTrg->pvScan0 == psoSrc->pvScan0));
+  BOOLEAN rev_y = same_surf && sy_off < 0;
+  BOOLEAN rev_x = same_surf && sy_off == 0 && sx_off < 0;
+  BOOLEAN fast_bin32 = !psoMask && need_src && trivial_xlo && !rev_x &&
+                       psoTrg->pvScan0 && psoSrc->pvScan0 &&
+                       psoTrg->iBitmapFormat == BMF_32BPP &&
+                       psoSrc->iBitmapFormat == BMF_32BPP &&
+                       (fore_rop == 0xEE || fore_rop == 0x88 ||
+                        fore_rop == 0x66);
+
+  for (ULONG i = 0; i < clip.Count; i++) {
+    ULONG idx = rev_y ? (clip.Count - 1u - i) : i;
+    RECT r = clip.Rects[idx];
+    LONG y_start = rev_y ? (r.bottom - 1) : r.top;
+    LONG y_end = rev_y ? (r.top - 1) : r.bottom;
+    LONG y_step = rev_y ? -1 : 1;
+
+    if (fast_bin32 &&
+        r.left + sx_off >= 0 && r.right + sx_off <= psoSrc->sizlBitmap.cx &&
+        r.top + sy_off >= 0 && r.bottom + sy_off <= psoSrc->sizlBitmap.cy) {
+      LONG w = r.right - r.left;
+      for (LONG y = y_start; y != y_end; y += y_step) {
+        ULONG *dst = (ULONG *)((UCHAR *)psoTrg->pvScan0 +
+                               (LONG_PTR)y * psoTrg->lDelta) +
+                     r.left;
+        const ULONG *src =
+            (const ULONG *)((const UCHAR *)psoSrc->pvScan0 +
+                            (LONG_PTR)(y + sy_off) * psoSrc->lDelta) +
+            (r.left + sx_off);
+        if (fore_rop == 0xEE) {
+          for (LONG x = 0; x < w; x++) {
+            dst[x] |= src[x];
+          }
+        }
+        else if (fore_rop == 0x88) {
+          for (LONG x = 0; x < w; x++) {
+            dst[x] &= src[x];
+          }
+        }
+        else {
+          for (LONG x = 0; x < w; x++) {
+            dst[x] ^= src[x];
+          }
+        }
+      }
+      continue;
+    }
+
+    for (LONG y = y_start; y != y_end; y += y_step) {
+      LONG x_start = rev_x ? (r.right - 1) : r.left;
+      LONG x_end = rev_x ? (r.left - 1) : r.right;
+      LONG x_step = rev_x ? -1 : 1;
+
+      for (LONG x = x_start; x != x_end; x += x_step) {
+        BYTE rop3 = fore_rop;
+        if (psoMask) {
+          ULONG m = eng_surf_get_raw(psoMask, x + mx_off, y + my_off);
+          rop3 = m ? fore_rop : back_rop;
+        }
+
+        if (rop3 == 0xAA) {
+          continue;
+        }
+
+        ULONG d = eng_surf_get_raw(psoTrg, x, y);
+        ULONG s = 0;
+        if (need_src) {
+          s = eng_surf_get_raw(psoSrc, x + sx_off, y + sy_off);
+          if (!trivial_xlo) {
+            s = XLATEOBJ_iXlate(pxlo, s);
+          }
+          else if (psoSrc->iBitmapFormat != psoTrg->iBitmapFormat) {
+            s = eng_bgra_to_raw(psoTrg->iBitmapFormat,
+                                eng_raw_to_bgra(psoSrc->iBitmapFormat, s));
+          }
+        }
+
+        ULONG res = eng_rop3(rop3, d, s, pat);
+        eng_surf_put_raw(psoTrg, x, y, res);
+      }
+    }
+  }
+
+  eng_surf_dirty(psoTrg, &clip.Extents);
+  eng_clip_free(&clip);
+  return TRUE;
+}
+
+static inline ULONG eng_alpha_over_32(ULONG dbgra, ULONG sbgra, ULONG sca,
+                                      BOOLEAN use_src_alpha)
+{
+  ULONG sa = use_src_alpha ? ((sbgra >> 24) & 0xFFu) : 255u;
+  ULONG sr = (sbgra >> 16) & 0xFFu;
+  ULONG sg = (sbgra >> 8) & 0xFFu;
+  ULONG sb = sbgra & 0xFFu;
+
+  if (sca != 255u) {
+    sr = eng_div255_127(sr * sca);
+    sg = eng_div255_127(sg * sca);
+    sb = eng_div255_127(sb * sca);
+    sa = use_src_alpha ? eng_div255_127(sa * sca) : sca;
+  }
+
+  if (!sa) {
+    return dbgra;
+  }
+  if (sa == 255u && sca == 255u) {
+    return use_src_alpha ? sbgra : (sbgra | 0xFF000000u);
+  }
+
+  ULONG inv = 255u - sa;
+  ULONG da = (dbgra >> 24) & 0xFFu;
+  ULONG dr = (dbgra >> 16) & 0xFFu;
+  ULONG dg = (dbgra >> 8) & 0xFFu;
+  ULONG db = dbgra & 0xFFu;
+
+  ULONG oa = sa + eng_div255_127(da * inv);
+  ULONG or_ = sr + eng_div255_127(dr * inv);
+  ULONG og = sg + eng_div255_127(dg * inv);
+  ULONG ob = sb + eng_div255_127(db * inv);
+  if (oa > 255u) {
+    oa = 255u;
+  }
+  if (or_ > 255u) {
+    or_ = 255u;
+  }
+  if (og > 255u) {
+    og = 255u;
+  }
+  if (ob > 255u) {
+    ob = 255u;
+  }
+
+  return (oa << 24) | (or_ << 16) | (og << 8) | ob;
+}
+
+BOOL NTAPI EngAlphaBlend(SURFOBJ *psoDest, SURFOBJ *psoSrc, CLIPOBJ *pco,
+                         XLATEOBJ *pxlo, RECTL *prclDest, RECTL *prclSrc,
+                         BLENDOBJ *pBlendObj)
+{
+  if (!psoDest || !psoSrc || !prclDest || !prclSrc || !pBlendObj) {
+    return FALSE;
+  }
+
+  LONG dw = prclDest->right - prclDest->left;
+  LONG dh = prclDest->bottom - prclDest->top;
+  LONG sw = prclSrc->right - prclSrc->left;
+  LONG sh = prclSrc->bottom - prclSrc->top;
+  if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) {
+    return TRUE;
+  }
+
+  BLENDFUNCTION bf = pBlendObj->BlendFunction;
+  if (bf.BlendOp != AC_SRC_OVER) {
+    return FALSE;
+  }
+
+  ULONG sca = bf.SourceConstantAlpha;
+  if (!sca) {
+    return TRUE;
+  }
+
+  ENG_CLIP_LIST clip;
+  if (!eng_build_clip(pco, psoDest, prclDest, &clip)) {
+    return TRUE;
+  }
+
+  BOOLEAN use_src_alpha = (bf.AlphaFormat & AC_SRC_ALPHA) != 0;
+  BOOLEAN trivial_xlo = !pxlo || (pxlo->flXlate & XO_TRIVIAL) != 0;
+  BOOLEAN fast32 = trivial_xlo &&
+                   psoDest->iBitmapFormat == BMF_32BPP &&
+                   psoSrc->iBitmapFormat == BMF_32BPP &&
+                   psoDest->pvScan0 != nullptr &&
+                   psoSrc->pvScan0 != nullptr &&
+                   prclSrc->left >= 0 && prclSrc->top >= 0 &&
+                   prclSrc->right <= psoSrc->sizlBitmap.cx &&
+                   prclSrc->bottom <= psoSrc->sizlBitmap.cy;
+
+  for (ULONG i = 0; i < clip.Count; i++) {
+    RECT r = clip.Rects[i];
+    if (fast32 && dw == sw && dh == sh) {
+      LONG dx_off = prclSrc->left - prclDest->left;
+      LONG dy_off = prclSrc->top - prclDest->top;
+      for (LONG y = r.top; y < r.bottom; y++) {
+        ULONG *d_row = (ULONG *)((UCHAR *)psoDest->pvScan0 +
+                                 (LONG_PTR)y * psoDest->lDelta);
+        const ULONG *s_row =
+            (const ULONG *)((const UCHAR *)psoSrc->pvScan0 +
+                            (LONG_PTR)(y + dy_off) * psoSrc->lDelta);
+        for (LONG x = r.left; x < r.right; x++) {
+          ULONG sbgra = s_row[x + dx_off];
+          if (use_src_alpha && !(sbgra >> 24)) {
+            continue;
+          }
+          d_row[x] = eng_alpha_over_32(d_row[x], sbgra, sca, use_src_alpha);
+        }
+      }
+      continue;
+    }
+
+    ULONG64 sx_step = ((ULONG64)(ULONG)sw << 32) / (ULONG64)(ULONG)dw;
+    ULONG64 sx_base = ((ULONG64)(ULONG)(r.left - prclDest->left) *
+                       (ULONG64)(ULONG)sw << 32) /
+                      (ULONG64)(ULONG)dw;
+    if (fast32) {
+      for (LONG y = r.top; y < r.bottom; y++) {
+        LONG sy = prclSrc->top +
+                  (LONG)(((LONG64)(y - prclDest->top) * sh) / dh);
+        ULONG *d_row = (ULONG *)((UCHAR *)psoDest->pvScan0 +
+                                 (LONG_PTR)y * psoDest->lDelta);
+        const ULONG *s_row =
+            (const ULONG *)((const UCHAR *)psoSrc->pvScan0 +
+                            (LONG_PTR)sy * psoSrc->lDelta) +
+            prclSrc->left;
+        ULONG64 sx_fp = sx_base;
+        for (LONG x = r.left; x < r.right; x++) {
+          ULONG sbgra = s_row[sx_fp >> 32];
+          sx_fp += sx_step;
+          if (use_src_alpha && !(sbgra >> 24)) {
+            continue;
+          }
+          d_row[x] = eng_alpha_over_32(d_row[x], sbgra, sca, use_src_alpha);
+        }
+      }
+      continue;
+    }
+
+    for (LONG y = r.top; y < r.bottom; y++) {
+      LONG sy = prclSrc->top + (LONG)(((LONG64)(y - prclDest->top) * sh) / dh);
+      ULONG64 sx_fp = sx_base;
+      for (LONG x = r.left; x < r.right; x++) {
+        LONG sx = prclSrc->left + (LONG)(sx_fp >> 32);
+        sx_fp += sx_step;
+        ULONG sraw = eng_surf_get_raw(psoSrc, sx, sy);
+        if (!trivial_xlo) {
+          sraw = XLATEOBJ_iXlate(pxlo, sraw);
+        }
+
+        ULONG sbgra = eng_raw_to_bgra(psoSrc->iBitmapFormat, sraw);
+        ULONG dbgra = eng_raw_to_bgra(psoDest->iBitmapFormat,
+                                      eng_surf_get_raw(psoDest, x, y));
+        ULONG out = eng_alpha_over_32(dbgra, sbgra, sca, use_src_alpha);
+        eng_surf_put_raw(psoDest, x, y,
+                         eng_bgra_to_raw(psoDest->iBitmapFormat, out));
+      }
+    }
+  }
+
+  eng_surf_dirty(psoDest, &clip.Extents);
+  eng_clip_free(&clip);
+  return TRUE;
+}
+
+BOOL NTAPI EngStretchBltROP(SURFOBJ *psoDest, SURFOBJ *psoSrc,
+                            SURFOBJ *psoMask, CLIPOBJ *pco, XLATEOBJ *pxlo,
+                            COLORADJUSTMENT *pca, POINTL *pptlHTOrg,
+                            RECTL *prclDest, RECTL *prclSrc, POINTL *pptlMask,
+                            ULONG iMode, BRUSHOBJ *pbo, DWORD rop4)
+{
+  (void)pca;
+  (void)pptlHTOrg;
+  (void)iMode;
+  if (!psoDest || !psoSrc || !prclDest || !prclSrc) {
+    return FALSE;
+  }
+
+  LONG dw = prclDest->right - prclDest->left;
+  LONG dh = prclDest->bottom - prclDest->top;
+  LONG sw = prclSrc->right - prclSrc->left;
+  LONG sh = prclSrc->bottom - prclSrc->top;
+  if (!dw || !dh || !sw || !sh) {
+    return TRUE;
+  }
+
+  if (dw == sw && dh == sh && dw > 0 && dh > 0) {
+    POINTL src_pt = {prclSrc->left, prclSrc->top};
+    return EngBitBlt(psoDest, psoSrc, psoMask, pco, pxlo, prclDest, &src_pt,
+                     pptlMask, pbo, nullptr, rop4);
+  }
+
+  ENG_CLIP_LIST clip;
+  if (!eng_build_clip(pco, psoDest, prclDest, &clip)) {
+    return TRUE;
+  }
+
+  BYTE fore_rop = (BYTE)(rop4 & 0xFFu);
+  BYTE back_rop = (BYTE)((rop4 >> 8) & 0xFFu);
+  ULONG pat = pbo ? pbo->iSolidColor : 0;
+  LONG dleft = W32Min(prclDest->left, prclDest->right);
+  LONG dtop = W32Min(prclDest->top, prclDest->bottom);
+  LONG adw = dw < 0 ? -dw : dw;
+  LONG adh = dh < 0 ? -dh : dh;
+  BOOLEAN flip_x = (dw < 0) != (sw < 0);
+  BOOLEAN flip_y = (dh < 0) != (sh < 0);
+  LONG sleft = W32Min(prclSrc->left, prclSrc->right);
+  LONG stop = W32Min(prclSrc->top, prclSrc->bottom);
+  LONG asw = sw < 0 ? -sw : sw;
+  LONG ash = sh < 0 ? -sh : sh;
+  BOOLEAN trivial_xlo = !pxlo || (pxlo->flXlate & XO_TRIVIAL) != 0;
+  BOOLEAN fast32_copy = !psoMask && fore_rop == 0xCC && trivial_xlo &&
+                        !flip_x && psoDest->pvScan0 && psoSrc->pvScan0 &&
+                        psoDest->iBitmapFormat == BMF_32BPP &&
+                        psoSrc->iBitmapFormat == BMF_32BPP &&
+                        sleft >= 0 && stop >= 0 &&
+                        sleft + asw <= psoSrc->sizlBitmap.cx &&
+                        stop + ash <= psoSrc->sizlBitmap.cy;
+  ULONG64 sx_step = ((ULONG64)(ULONG)asw << 32) / (ULONG64)(ULONG)adw;
+
+  for (ULONG i = 0; i < clip.Count; i++) {
+    RECT r = clip.Rects[i];
+    if (fast32_copy) {
+      ULONG64 sx_base = ((ULONG64)(ULONG)(r.left - dleft) *
+                         (ULONG64)(ULONG)asw << 32) /
+                        (ULONG64)(ULONG)adw;
+      for (LONG y = r.top; y < r.bottom; y++) {
+        LONG dy = flip_y ? (adh - 1 - (y - dtop)) : (y - dtop);
+        LONG sy = stop + (LONG)(((LONG64)dy * ash) / adh);
+        ULONG *d_row = (ULONG *)((UCHAR *)psoDest->pvScan0 +
+                                 (LONG_PTR)y * psoDest->lDelta);
+        const ULONG *s_row =
+            (const ULONG *)((const UCHAR *)psoSrc->pvScan0 +
+                            (LONG_PTR)sy * psoSrc->lDelta) +
+            sleft;
+        ULONG64 sx_fp = sx_base;
+        for (LONG x = r.left; x < r.right; x++) {
+          d_row[x] = s_row[sx_fp >> 32];
+          sx_fp += sx_step;
+        }
+      }
+      continue;
+    }
+
+    for (LONG y = r.top; y < r.bottom; y++) {
+      LONG dy = flip_y ? (adh - 1 - (y - dtop)) : (y - dtop);
+      LONG sy = stop + (LONG)(((LONG64)dy * ash) / adh);
+      for (LONG x = r.left; x < r.right; x++) {
+        LONG dx = flip_x ? (adw - 1 - (x - dleft)) : (x - dleft);
+        LONG sx = sleft + (LONG)(((LONG64)dx * asw) / adw);
+
+        BYTE rop3 = fore_rop;
+        if (psoMask && pptlMask) {
+          ULONG m = eng_surf_get_raw(psoMask,
+                                     pptlMask->x + (sx - sleft),
+                                     pptlMask->y + (sy - stop));
+          rop3 = m ? fore_rop : back_rop;
+        }
+
+        if (rop3 == 0xAA) {
+          continue;
+        }
+
+        ULONG s = eng_surf_get_raw(psoSrc, sx, sy);
+        if (!trivial_xlo) {
+          s = XLATEOBJ_iXlate(pxlo, s);
+        }
+        else if (psoSrc->iBitmapFormat != psoDest->iBitmapFormat) {
+          s = eng_bgra_to_raw(psoDest->iBitmapFormat,
+                              eng_raw_to_bgra(psoSrc->iBitmapFormat, s));
+        }
+
+        ULONG d = eng_surf_get_raw(psoDest, x, y);
+        eng_surf_put_raw(psoDest, x, y, eng_rop3(rop3, d, s, pat));
+      }
+    }
+  }
+
+  eng_surf_dirty(psoDest, &clip.Extents);
+  eng_clip_free(&clip);
+  return TRUE;
+}
+
+BOOL NTAPI EngStretchBlt(SURFOBJ *psoDest, SURFOBJ *psoSrc, SURFOBJ *psoMask,
+                         CLIPOBJ *pco, XLATEOBJ *pxlo, COLORADJUSTMENT *pca,
+                         POINTL *pptlHTOrg, RECTL *prclDest, RECTL *prclSrc,
+                         POINTL *pptlMask, ULONG iMode)
+{
+  return EngStretchBltROP(psoDest, psoSrc, psoMask, pco, pxlo, pca, pptlHTOrg,
+                          prclDest, prclSrc, pptlMask, iMode, nullptr,
+                          0x0000CCCCu);
+}
+
+BOOL NTAPI EngTransparentBlt(SURFOBJ *psoDst, SURFOBJ *psoSrc, CLIPOBJ *pco,
+                             XLATEOBJ *pxlo, RECTL *prclDst, RECTL *prclSrc,
+                             ULONG iTransColor, ULONG ulReserved)
+{
+  (void)ulReserved;
+  if (!psoDst || !psoSrc || !prclDst || !prclSrc) {
+    return FALSE;
+  }
+
+  LONG dw = prclDst->right - prclDst->left;
+  LONG dh = prclDst->bottom - prclDst->top;
+  LONG sw = prclSrc->right - prclSrc->left;
+  LONG sh = prclSrc->bottom - prclSrc->top;
+  if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) {
+    return TRUE;
+  }
+
+  ENG_CLIP_LIST clip;
+  if (!eng_build_clip(pco, psoDst, prclDst, &clip)) {
+    return TRUE;
+  }
+
+  ULONG mask = psoSrc->iBitmapFormat == BMF_32BPP ? 0x00FFFFFFu : 0xFFFFFFFFu;
+  ULONG trans = iTransColor & mask;
+  BOOLEAN trivial_xlo = !pxlo || (pxlo->flXlate & XO_TRIVIAL) != 0;
+  BOOLEAN fast32 = trivial_xlo &&
+                   psoDst->iBitmapFormat == BMF_32BPP &&
+                   psoSrc->iBitmapFormat == BMF_32BPP &&
+                   psoDst->pvScan0 != nullptr &&
+                   psoSrc->pvScan0 != nullptr &&
+                   prclSrc->left >= 0 && prclSrc->top >= 0 &&
+                   prclSrc->right <= psoSrc->sizlBitmap.cx &&
+                   prclSrc->bottom <= psoSrc->sizlBitmap.cy;
+  ULONG64 sx_step = ((ULONG64)(ULONG)sw << 32) / (ULONG64)(ULONG)dw;
+
+  for (ULONG i = 0; i < clip.Count; i++) {
+    RECT r = clip.Rects[i];
+    if (fast32 && dw == sw && dh == sh) {
+      LONG dx_off = prclSrc->left - prclDst->left;
+      LONG dy_off = prclSrc->top - prclDst->top;
+      for (LONG y = r.top; y < r.bottom; y++) {
+        ULONG *d_row = (ULONG *)((UCHAR *)psoDst->pvScan0 +
+                                 (LONG_PTR)y * psoDst->lDelta);
+        const ULONG *s_row =
+            (const ULONG *)((const UCHAR *)psoSrc->pvScan0 +
+                            (LONG_PTR)(y + dy_off) * psoSrc->lDelta);
+        for (LONG x = r.left; x < r.right; x++) {
+          ULONG s = s_row[x + dx_off];
+          if ((s & 0x00FFFFFFu) != trans) {
+            d_row[x] = s;
+          }
+        }
+      }
+      continue;
+    }
+
+    ULONG64 sx_base = ((ULONG64)(ULONG)(r.left - prclDst->left) *
+                       (ULONG64)(ULONG)sw << 32) /
+                      (ULONG64)(ULONG)dw;
+    if (fast32) {
+      for (LONG y = r.top; y < r.bottom; y++) {
+        LONG sy = prclSrc->top + (LONG)(((LONG64)(y - prclDst->top) * sh) / dh);
+        ULONG *d_row = (ULONG *)((UCHAR *)psoDst->pvScan0 +
+                                 (LONG_PTR)y * psoDst->lDelta);
+        const ULONG *s_row =
+            (const ULONG *)((const UCHAR *)psoSrc->pvScan0 +
+                            (LONG_PTR)sy * psoSrc->lDelta) +
+            prclSrc->left;
+        ULONG64 sx_fp = sx_base;
+        for (LONG x = r.left; x < r.right; x++) {
+          ULONG s = s_row[sx_fp >> 32];
+          sx_fp += sx_step;
+          if ((s & 0x00FFFFFFu) != trans) {
+            d_row[x] = s;
+          }
+        }
+      }
+      continue;
+    }
+
+    for (LONG y = r.top; y < r.bottom; y++) {
+      LONG sy = prclSrc->top + (LONG)(((LONG64)(y - prclDst->top) * sh) / dh);
+      ULONG64 sx_fp = sx_base;
+      for (LONG x = r.left; x < r.right; x++) {
+        LONG sx = prclSrc->left + (LONG)(sx_fp >> 32);
+        sx_fp += sx_step;
+        ULONG s = eng_surf_get_raw(psoSrc, sx, sy);
+        if ((s & mask) == trans) {
+          continue;
+        }
+
+        if (!trivial_xlo) {
+          s = XLATEOBJ_iXlate(pxlo, s);
+        }
+        else if (psoSrc->iBitmapFormat != psoDst->iBitmapFormat) {
+          s = eng_bgra_to_raw(psoDst->iBitmapFormat,
+                              eng_raw_to_bgra(psoSrc->iBitmapFormat, s));
+        }
+
+        eng_surf_put_raw(psoDst, x, y, s);
+      }
+    }
+  }
+
+  eng_surf_dirty(psoDst, &clip.Extents);
+  eng_clip_free(&clip);
+  return TRUE;
+}
+
+BOOL NTAPI EngPlgBlt(SURFOBJ *psoTrg, SURFOBJ *psoSrc, SURFOBJ *psoMsk,
+                     CLIPOBJ *pco, XLATEOBJ *pxlo, COLORADJUSTMENT *pca,
+                     POINTL *pptlBrushOrg, POINTFIX *pptfx, RECTL *prcl,
+                     POINTL *pptl, ULONG iMode)
+{
+  (void)pca;
+  (void)pptlBrushOrg;
+  (void)iMode;
+  if (!psoTrg || !psoSrc || !pptfx || !prcl) {
+    return FALSE;
+  }
+
+  LONG sw = prcl->right - prcl->left;
+  LONG sh = prcl->bottom - prcl->top;
+  if (sw <= 0 || sh <= 0) {
+    return TRUE;
+  }
+
+  double ax = (double)pptfx[0].x / 16.0;
+  double ay = (double)pptfx[0].y / 16.0;
+  double bx = (double)pptfx[1].x / 16.0;
+  double by = (double)pptfx[1].y / 16.0;
+  double cx = (double)pptfx[2].x / 16.0;
+  double cy = (double)pptfx[2].y / 16.0;
+  double dx = bx + cx - ax;
+  double dy = by + cy - ay;
+
+  double ux = bx - ax;
+  double uy = by - ay;
+  double vx = cx - ax;
+  double vy = cy - ay;
+  double det = ux * vy - uy * vx;
+  if (det == 0.0) {
+    return TRUE;
+  }
+
+  double minx = ax;
+  double maxx = ax;
+  double miny = ay;
+  double maxy = ay;
+  double xs[3] = {bx, cx, dx};
+  double ys[3] = {by, cy, dy};
+  for (int k = 0; k < 3; k++) {
+    if (xs[k] < minx) {
+      minx = xs[k];
+    }
+    if (xs[k] > maxx) {
+      maxx = xs[k];
+    }
+    if (ys[k] < miny) {
+      miny = ys[k];
+    }
+    if (ys[k] > maxy) {
+      maxy = ys[k];
+    }
+  }
+
+  RECTL bounds = {(LONG)minx - 1, (LONG)miny - 1,
+                  (LONG)maxx + 2, (LONG)maxy + 2};
+  ENG_CLIP_LIST clip;
+  if (!eng_build_clip(pco, psoTrg, &bounds, &clip)) {
+    return TRUE;
+  }
+
+  double inv_det = 1.0 / det;
+  BOOLEAN trivial_xlo = !pxlo || (pxlo->flXlate & XO_TRIVIAL) != 0;
+  for (ULONG i = 0; i < clip.Count; i++) {
+    RECT r = clip.Rects[i];
+    for (LONG y = r.top; y < r.bottom; y++) {
+      double py = (double)y + 0.5 - ay;
+      for (LONG x = r.left; x < r.right; x++) {
+        double px = (double)x + 0.5 - ax;
+        double u = (px * vy - py * vx) * inv_det;
+        double v = (ux * py - uy * px) * inv_det;
+        if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) {
+          continue;
+        }
+
+        LONG sx = prcl->left + (LONG)(u * (double)sw);
+        LONG sy = prcl->top + (LONG)(v * (double)sh);
+        if (psoMsk && pptl) {
+          if (!eng_surf_get_raw(psoMsk, pptl->x + (sx - prcl->left),
+                                pptl->y + (sy - prcl->top))) {
+            continue;
+          }
+        }
+
+        ULONG s = eng_surf_get_raw(psoSrc, sx, sy);
+        if (!trivial_xlo) {
+          s = XLATEOBJ_iXlate(pxlo, s);
+        }
+        else if (psoSrc->iBitmapFormat != psoTrg->iBitmapFormat) {
+          s = eng_bgra_to_raw(psoTrg->iBitmapFormat,
+                              eng_raw_to_bgra(psoSrc->iBitmapFormat, s));
+        }
+
+        eng_surf_put_raw(psoTrg, x, y, s);
+      }
+    }
+  }
+
+  eng_surf_dirty(psoTrg, &clip.Extents);
+  eng_clip_free(&clip);
+  return TRUE;
+}
+
+static LONG64 eng_edge(LONG ax, LONG ay, LONG bx, LONG by, LONG px, LONG py)
+{
+  return (LONG64)(px - ax) * (by - ay) - (LONG64)(py - ay) * (bx - ax);
+}
+
+BOOL NTAPI EngGradientFill(SURFOBJ *psoDest, CLIPOBJ *pco, XLATEOBJ *pxlo,
+                           TRIVERTEX *pVertex, ULONG nVertex, PVOID pMesh,
+                           ULONG nMesh, RECTL *prclExtents,
+                           POINTL *pptlDitherOrg, ULONG ulMode)
+{
+  (void)pxlo;
+  (void)pptlDitherOrg;
+  if (!psoDest || !pVertex || !pMesh || !nVertex || !nMesh) {
+    return FALSE;
+  }
+
+  ENG_CLIP_LIST clip;
+  if (!eng_build_clip(pco, psoDest, prclExtents, &clip)) {
+    return TRUE;
+  }
+
+  BOOLEAN fast32 = psoDest->iBitmapFormat == BMF_32BPP &&
+                   psoDest->pvScan0 != nullptr;
+
+  if (ulMode == GRADIENT_FILL_RECT_H || ulMode == GRADIENT_FILL_RECT_V) {
+    const GRADIENT_RECT *rects = (const GRADIENT_RECT *)pMesh;
+    for (ULONG m = 0; m < nMesh; m++) {
+      if (rects[m].UpperLeft >= nVertex || rects[m].LowerRight >= nVertex) {
+        continue;
+      }
+
+      TRIVERTEX v0 = pVertex[rects[m].UpperLeft];
+      TRIVERTEX v1 = pVertex[rects[m].LowerRight];
+      RECT g = {
+        W32Min(v0.x, v1.x), W32Min(v0.y, v1.y),
+        W32Max(v0.x, v1.x), W32Max(v0.y, v1.y),
+      };
+      if (RectEmpty(&g)) {
+        continue;
+      }
+
+      LONG span = ulMode == GRADIENT_FILL_RECT_H ? (v1.x - v0.x)
+                                                 : (v1.y - v0.y);
+      if (!span) {
+        continue;
+      }
+
+      for (ULONG c = 0; c < clip.Count; c++) {
+        RECT r;
+        if (!RectIntersect(&r, &clip.Rects[c], &g)) {
+          continue;
+        }
+
+        if (fast32 && ulMode == GRADIENT_FILL_RECT_V) {
+          LONG w = r.right - r.left;
+          for (LONG y = r.top; y < r.bottom; y++) {
+            LONG64 pos = y - v0.y;
+            LONG64 r16 = v0.Red + ((LONG64)(v1.Red - v0.Red) * pos) / span;
+            LONG64 g16 = v0.Green +
+                         ((LONG64)(v1.Green - v0.Green) * pos) / span;
+            LONG64 b16 = v0.Blue + ((LONG64)(v1.Blue - v0.Blue) * pos) / span;
+            ULONG bgra = 0xFF000000u | (((ULONG)(r16 >> 8) & 0xFFu) << 16) |
+                         (((ULONG)(g16 >> 8) & 0xFFu) << 8) |
+                         ((ULONG)(b16 >> 8) & 0xFFu);
+            ULONG *dst = (ULONG *)((UCHAR *)psoDest->pvScan0 +
+                                   (LONG_PTR)y * psoDest->lDelta) +
+                         r.left;
+            eng_fill_u32(dst, w, bgra);
+          }
+          continue;
+        }
+
+        if (fast32 && ulMode == GRADIENT_FILL_RECT_H) {
+          LONG w = r.right - r.left;
+          ULONG *first = (ULONG *)((UCHAR *)psoDest->pvScan0 +
+                                   (LONG_PTR)r.top * psoDest->lDelta) +
+                         r.left;
+          for (LONG x = r.left; x < r.right; x++) {
+            LONG64 pos = x - v0.x;
+            LONG64 r16 = v0.Red + ((LONG64)(v1.Red - v0.Red) * pos) / span;
+            LONG64 g16 = v0.Green +
+                         ((LONG64)(v1.Green - v0.Green) * pos) / span;
+            LONG64 b16 = v0.Blue + ((LONG64)(v1.Blue - v0.Blue) * pos) / span;
+            first[x - r.left] = 0xFF000000u |
+                                (((ULONG)(r16 >> 8) & 0xFFu) << 16) |
+                                (((ULONG)(g16 >> 8) & 0xFFu) << 8) |
+                                ((ULONG)(b16 >> 8) & 0xFFu);
+          }
+          SIZE_T bytes = (SIZE_T)w * 4u;
+          for (LONG y = r.top + 1; y < r.bottom; y++) {
+            ULONG *dst = (ULONG *)((UCHAR *)psoDest->pvScan0 +
+                                   (LONG_PTR)y * psoDest->lDelta) +
+                         r.left;
+            memcpy(dst, first, bytes);
+          }
+          continue;
+        }
+
+        for (LONG y = r.top; y < r.bottom; y++) {
+          for (LONG x = r.left; x < r.right; x++) {
+            LONG64 pos = ulMode == GRADIENT_FILL_RECT_H ? (x - v0.x)
+                                                        : (y - v0.y);
+            LONG64 r16 = v0.Red + ((LONG64)(v1.Red - v0.Red) * pos) / span;
+            LONG64 g16 = v0.Green +
+                         ((LONG64)(v1.Green - v0.Green) * pos) / span;
+            LONG64 b16 = v0.Blue + ((LONG64)(v1.Blue - v0.Blue) * pos) / span;
+            ULONG bgra = 0xFF000000u | (((ULONG)(r16 >> 8) & 0xFFu) << 16) |
+                         (((ULONG)(g16 >> 8) & 0xFFu) << 8) |
+                         ((ULONG)(b16 >> 8) & 0xFFu);
+            eng_surf_put_raw(psoDest, x, y,
+                             eng_bgra_to_raw(psoDest->iBitmapFormat, bgra));
+          }
+        }
+      }
+    }
+  }
+  else if (ulMode == GRADIENT_FILL_TRIANGLE) {
+    const GRADIENT_TRIANGLE *tris = (const GRADIENT_TRIANGLE *)pMesh;
+    for (ULONG m = 0; m < nMesh; m++) {
+      if (tris[m].Vertex1 >= nVertex || tris[m].Vertex2 >= nVertex ||
+          tris[m].Vertex3 >= nVertex) {
+        continue;
+      }
+
+      TRIVERTEX v0 = pVertex[tris[m].Vertex1];
+      TRIVERTEX v1 = pVertex[tris[m].Vertex2];
+      TRIVERTEX v2 = pVertex[tris[m].Vertex3];
+      LONG64 area = eng_edge(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y);
+      if (!area) {
+        continue;
+      }
+
+      if (area < 0) {
+        TRIVERTEX tmp = v1;
+        v1 = v2;
+        v2 = tmp;
+        area = -area;
+      }
+
+      RECT g = {
+        W32Min(v0.x, W32Min(v1.x, v2.x)),
+        W32Min(v0.y, W32Min(v1.y, v2.y)),
+        W32Max(v0.x, W32Max(v1.x, v2.x)),
+        W32Max(v0.y, W32Max(v1.y, v2.y)),
+      };
+      for (ULONG c = 0; c < clip.Count; c++) {
+        RECT r;
+        if (!RectIntersect(&r, &clip.Rects[c], &g)) {
+          continue;
+        }
+
+        for (LONG y = r.top; y < r.bottom; y++) {
+          for (LONG x = r.left; x < r.right; x++) {
+            LONG64 w0 = eng_edge(v1.x, v1.y, v2.x, v2.y, x, y);
+            LONG64 w1 = eng_edge(v2.x, v2.y, v0.x, v0.y, x, y);
+            LONG64 w2 = eng_edge(v0.x, v0.y, v1.x, v1.y, x, y);
+            if (w0 < 0 || w1 < 0 || w2 < 0) {
+              continue;
+            }
+
+            LONG64 r16 = (w0 * v0.Red + w1 * v1.Red + w2 * v2.Red) / area;
+            LONG64 g16 = (w0 * v0.Green + w1 * v1.Green + w2 * v2.Green) / area;
+            LONG64 b16 = (w0 * v0.Blue + w1 * v1.Blue + w2 * v2.Blue) / area;
+            ULONG bgra = 0xFF000000u | (((ULONG)(r16 >> 8) & 0xFFu) << 16) |
+                         (((ULONG)(g16 >> 8) & 0xFFu) << 8) |
+                         ((ULONG)(b16 >> 8) & 0xFFu);
+            eng_surf_put_raw(psoDest, x, y,
+                             eng_bgra_to_raw(psoDest->iBitmapFormat, bgra));
+          }
+        }
+      }
+    }
+  }
+  else {
+    eng_clip_free(&clip);
+    return FALSE;
+  }
+
+  eng_surf_dirty(psoDest, &clip.Extents);
+  eng_clip_free(&clip);
+  return TRUE;
+}
+
+BOOL NTAPI EngLineTo(SURFOBJ *pso, CLIPOBJ *pco, BRUSHOBJ *pbo, LONG x1,
+                     LONG y1, LONG x2, LONG y2, RECTL *prclBounds, MIX mix)
+{
+  if (!pso) {
+    return FALSE;
+  }
+
+  ENG_CLIP_LIST clip;
+  if (!eng_build_clip(pco, pso, prclBounds, &clip)) {
+    return TRUE;
+  }
+
+  BYTE rop2 = (BYTE)(mix & 0xFFu);
+  ULONG color = pbo ? pbo->iSolidColor : 0;
+  LONG dx = x2 > x1 ? (x2 - x1) : (x1 - x2);
+  LONG dy = y2 > y1 ? (y2 - y1) : (y1 - y2);
+  LONG sx = x1 < x2 ? 1 : -1;
+  LONG sy = y1 < y2 ? 1 : -1;
+  LONG err = dx - dy;
+  LONG x = x1;
+  LONG y = y1;
+
+  for (;;) {
+    if (x == x2 && y == y2) {
+      break;
+    }
+
+    if (eng_clip_pt_in(&clip, x, y)) {
+      ULONG d = eng_surf_get_raw(pso, x, y);
+      eng_surf_put_raw(pso, x, y, eng_rop2(rop2, d, color));
+    }
+
+    LONG e2 = 2 * err;
+    if (e2 > -dy) {
+      err -= dy;
+      x += sx;
+    }
+
+    if (e2 < dx) {
+      err += dx;
+      y += sy;
+    }
+  }
+
+  eng_surf_dirty(pso, &clip.Extents);
+  eng_clip_free(&clip);
+  return TRUE;
+}
+
+BOOL NTAPI EngEraseSurface(SURFOBJ *pso, RECTL *prcl, ULONG iColor)
+{
+  if (!pso || !prcl) {
+    return FALSE;
+  }
+
+  BRUSHOBJ bo = {iColor, nullptr, 0};
+  return EngBitBlt(pso, nullptr, nullptr, nullptr, nullptr, prcl, nullptr,
+                   nullptr, &bo, nullptr, 0x0000F0F0u);
+}
+
+BOOL NTAPI EngPaint(SURFOBJ *pso, CLIPOBJ *pco, BRUSHOBJ *pbo,
+                    POINTL *pptlBrushOrg, MIX mix)
+{
+  (void)pptlBrushOrg;
+  if (!pso) {
+    return FALSE;
+  }
+
+  BYTE rop2 = (BYTE)(mix & 0xFFu);
+  if (rop2 == R2_NOP) {
+    return TRUE;
+  }
+
+  if (rop2 == R2_COPYPEN || rop2 == R2_BLACK || rop2 == R2_WHITE ||
+      rop2 == R2_NOT || rop2 == R2_XORPEN) {
+    RECTL full = {0, 0, pso->sizlBitmap.cx, pso->sizlBitmap.cy};
+    ULONG rop4 = rop2 == R2_COPYPEN ? 0x0000F0F0u
+                 : rop2 == R2_BLACK ? 0x00000000u
+                 : rop2 == R2_WHITE ? 0x0000FFFFu
+                 : rop2 == R2_NOT   ? 0x00005555u
+                                    : 0x00005A5Au;
+    return EngBitBlt(pso, nullptr, nullptr, pco, nullptr, &full, nullptr,
+                     nullptr, pbo, nullptr, rop4);
+  }
+
+  ENG_CLIP_LIST clip;
+  if (!eng_build_clip(pco, pso, nullptr, &clip)) {
+    return TRUE;
+  }
+
+  ULONG color = pbo ? pbo->iSolidColor : 0u;
+  for (ULONG i = 0; i < clip.Count; i++) {
+    RECT r = clip.Rects[i];
+    for (LONG y = r.top; y < r.bottom; y++) {
+      for (LONG x = r.left; x < r.right; x++) {
+        ULONG d = eng_surf_get_raw(pso, x, y);
+        eng_surf_put_raw(pso, x, y, eng_rop2(rop2, d, color));
+      }
+    }
+  }
+
+  eng_surf_dirty(pso, &clip.Extents);
+  eng_clip_free(&clip);
+  return TRUE;
+}
+
+typedef struct _ENG_NINEGRID {
+  FLONG flFlags;
+  LONG ulLeftWidth;
+  LONG ulRightWidth;
+  LONG ulTopHeight;
+  LONG ulBottomHeight;
+  COLORREF crTransparent;
+} ENG_NINEGRID;
+
+static BOOL eng_ninegrid_cell(SURFOBJ *psoDst, SURFOBJ *psoSrc, CLIPOBJ *pco,
+                              XLATEOBJ *pxlo, const RECTL *dst_rc,
+                              const RECTL *src_rc, FLONG flags,
+                              COLORREF trans_color, BLENDOBJ *pBlendObj)
+{
+  if (dst_rc->right <= dst_rc->left || dst_rc->bottom <= dst_rc->top ||
+      src_rc->right <= src_rc->left || src_rc->bottom <= src_rc->top) {
+    return TRUE;
+  }
+
+  RECTL dr = *dst_rc;
+  RECTL sr = *src_rc;
+  if (flags & 0x0004u) {
+    BLENDOBJ bo;
+    if (pBlendObj) {
+      bo = *pBlendObj;
+    }
+    else {
+      bo.BlendFunction = (BLENDFUNCTION){AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    }
+    return EngAlphaBlend(psoDst, psoSrc, pco, pxlo, &dr, &sr, &bo);
+  }
+
+  if (flags & 0x0008u) {
+    return EngTransparentBlt(psoDst, psoSrc, pco, pxlo, &dr, &sr,
+                             ColorToPixel(trans_color), 0);
+  }
+
+  if (pBlendObj && pBlendObj->BlendFunction.SourceConstantAlpha != 255u) {
+    return EngAlphaBlend(psoDst, psoSrc, pco, pxlo, &dr, &sr, pBlendObj);
+  }
+
+  return EngStretchBlt(psoDst, psoSrc, nullptr, pco, pxlo, nullptr, nullptr,
+                       &dr, &sr, nullptr, COLORONCOLOR);
+}
+
+BOOL NTAPI EngNineGrid(SURFOBJ *psoDst, SURFOBJ *psoSrc, CLIPOBJ *pco,
+                       XLATEOBJ *pxlo, RECTL *prclDst, RECTL *prclSrc,
+                       PVOID png_ptr, BLENDOBJ *pBlendObj, PVOID pvReserved)
+{
+  (void)pvReserved;
+  if (!psoDst || !psoSrc || !prclDst || !prclSrc || !png_ptr) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  if (psoSrc->iType != STYPE_BITMAP || psoSrc->iBitmapFormat != BMF_32BPP) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  const ENG_NINEGRID *ng = (const ENG_NINEGRID *)png_ptr;
+  LONG sw = prclSrc->right - prclSrc->left;
+  LONG sh = prclSrc->bottom - prclSrc->top;
+  LONG dw = prclDst->right - prclDst->left;
+  LONG dh = prclDst->bottom - prclDst->top;
+  if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) {
+    return TRUE;
+  }
+
+  if (ng->flFlags & 0x0001u) {
+    RECTL dr = *prclDst;
+    if (dw > sw) {
+      dr.left += (dw - sw) / 2;
+      dr.right = dr.left + sw;
+    }
+    if (dh > sh) {
+      dr.top += (dh - sh) / 2;
+      dr.bottom = dr.top + sh;
+    }
+    return eng_ninegrid_cell(psoDst, psoSrc, pco, pxlo, &dr, prclSrc,
+                             ng->flFlags, ng->crTransparent, pBlendObj);
+  }
+
+  LONG lw = ng->ulLeftWidth > 0 ? ng->ulLeftWidth : 0;
+  LONG rw = ng->ulRightWidth > 0 ? ng->ulRightWidth : 0;
+  LONG th = ng->ulTopHeight > 0 ? ng->ulTopHeight : 0;
+  LONG bh = ng->ulBottomHeight > 0 ? ng->ulBottomHeight : 0;
+  if (lw + rw > sw) {
+    lw = (LONG)(((LONG64)lw * sw) / (lw + rw));
+    rw = sw - lw;
+  }
+  if (th + bh > sh) {
+    th = (LONG)(((LONG64)th * sh) / (th + bh));
+    bh = sh - th;
+  }
+
+  LONG dlw = lw;
+  LONG drw = rw;
+  LONG dth = th;
+  LONG dbh = bh;
+  if (dlw + drw > dw) {
+    dlw = (LONG)(((LONG64)dlw * dw) / (dlw + drw));
+    drw = dw - dlw;
+  }
+  if (dth + dbh > dh) {
+    dth = (LONG)(((LONG64)dth * dh) / (dth + dbh));
+    dbh = dh - dth;
+  }
+
+  LONG sx[4] = {
+    prclSrc->left, prclSrc->left + lw, prclSrc->right - rw, prclSrc->right,
+  };
+  LONG sy[4] = {
+    prclSrc->top, prclSrc->top + th, prclSrc->bottom - bh, prclSrc->bottom,
+  };
+  LONG dx[4] = {
+    prclDst->left, prclDst->left + dlw, prclDst->right - drw, prclDst->right,
+  };
+  LONG dy[4] = {
+    prclDst->top, prclDst->top + dth, prclDst->bottom - dbh, prclDst->bottom,
+  };
+
+  for (int row = 0; row < 3; row++) {
+    for (int col = 0; col < 3; col++) {
+      RECTL sr = {sx[col], sy[row], sx[col + 1], sy[row + 1]};
+      RECTL dr = {dx[col], dy[row], dx[col + 1], dy[row + 1]};
+      if ((ng->flFlags & 0x0002u) && (row == 1 || col == 1) &&
+          sr.right > sr.left && sr.bottom > sr.top &&
+          dr.right > dr.left && dr.bottom > dr.top) {
+        LONG tw = sr.right - sr.left;
+        LONG th_cell = sr.bottom - sr.top;
+        for (LONG ty = dr.top; ty < dr.bottom; ty += th_cell) {
+          LONG ch = W32Min(th_cell, dr.bottom - ty);
+          for (LONG tx = dr.left; tx < dr.right; tx += tw) {
+            LONG cw = W32Min(tw, dr.right - tx);
+            RECTL tdr = {tx, ty, tx + cw, ty + ch};
+            RECTL tsr = {sr.left, sr.top, sr.left + cw, sr.top + ch};
+            if (!eng_ninegrid_cell(psoDst, psoSrc, pco, pxlo, &tdr, &tsr,
+                                   ng->flFlags, ng->crTransparent, pBlendObj)) {
+              return FALSE;
+            }
+          }
+        }
+      }
+      else if (!eng_ninegrid_cell(psoDst, psoSrc, pco, pxlo, &dr, &sr,
+                                  ng->flFlags, ng->crTransparent, pBlendObj)) {
+        return FALSE;
+      }
+    }
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtGdiEngCopyBits(SURFOBJ *psoDest, SURFOBJ *psoSrc, CLIPOBJ *pco,
+                            XLATEOBJ *pxlo, RECTL *prclDest, POINTL *pptlSrc)
+{
+  if (!eng_is_kernel_ptr(psoDest) || !eng_is_kernel_ptr(psoSrc)) {
+    return FALSE;
+  }
+
+  RECTL dst_rcl;
+  POINTL src_pt;
+  if (!eng_copy_in(&dst_rcl, prclDest, sizeof(dst_rcl)) ||
+      !eng_copy_in(&src_pt, pptlSrc, sizeof(src_pt))) {
+    return FALSE;
+  }
+
+  XLATEOBJ xlo;
+  XLATEOBJ *px = nullptr;
+  if (pxlo) {
+    if (!eng_copy_in(&xlo, pxlo, sizeof(xlo))) {
+      return FALSE;
+    }
+
+    px = &xlo;
+  }
+
+  CLIPOBJ *pc = (pco && eng_is_kernel_ptr(pco)) ? pco : nullptr;
+  return EngCopyBits(psoDest, psoSrc, pc, px, &dst_rcl, &src_pt);
+}
+
+BOOL NTAPI NtGdiEngBitBlt(SURFOBJ *psoTrg, SURFOBJ *psoSrc, SURFOBJ *psoMask,
+                          CLIPOBJ *pco, XLATEOBJ *pxlo, RECTL *prclTrg,
+                          POINTL *pptlSrc, POINTL *pptlMask, BRUSHOBJ *pbo,
+                          POINTL *pptlBrush, ROP4 rop4)
+{
+  if (!eng_is_kernel_ptr(psoTrg)) {
+    return FALSE;
+  }
+
+  RECTL trg_rcl;
+  if (!eng_copy_in(&trg_rcl, prclTrg, sizeof(trg_rcl))) {
+    return FALSE;
+  }
+
+  POINTL src_pt, mask_pt, brush_pt;
+  POINTL *psrc = nullptr;
+  POINTL *pmask = nullptr;
+  POINTL *pbrush = nullptr;
+  if (pptlSrc && eng_copy_in(&src_pt, pptlSrc, sizeof(src_pt))) {
+    psrc = &src_pt;
+  }
+
+  if (pptlMask && eng_copy_in(&mask_pt, pptlMask, sizeof(mask_pt))) {
+    pmask = &mask_pt;
+  }
+
+  if (pptlBrush && eng_copy_in(&brush_pt, pptlBrush, sizeof(brush_pt))) {
+    pbrush = &brush_pt;
+  }
+
+  BRUSHOBJ bo;
+  BRUSHOBJ *pb = nullptr;
+  if (pbo && eng_copy_in(&bo, pbo, sizeof(bo))) {
+    pb = &bo;
+  }
+
+  XLATEOBJ xlo;
+  XLATEOBJ *px = nullptr;
+  if (pxlo && eng_copy_in(&xlo, pxlo, sizeof(xlo))) {
+    px = &xlo;
+  }
+
+  SURFOBJ *src = (psoSrc && eng_is_kernel_ptr(psoSrc)) ? psoSrc : nullptr;
+  SURFOBJ *msk = (psoMask && eng_is_kernel_ptr(psoMask)) ? psoMask : nullptr;
+  CLIPOBJ *pc = (pco && eng_is_kernel_ptr(pco)) ? pco : nullptr;
+  return EngBitBlt(psoTrg, src, msk, pc, px, &trg_rcl, psrc, pmask, pb, pbrush,
+                   rop4);
+}
+
+BOOL NTAPI NtGdiEngAlphaBlend(SURFOBJ *psoDest, SURFOBJ *psoSrc, CLIPOBJ *pco,
+                              XLATEOBJ *pxlo, RECTL *prclDest, RECTL *prclSrc,
+                              BLENDOBJ *pBlendObj)
+{
+  if (!eng_is_kernel_ptr(psoDest) || !eng_is_kernel_ptr(psoSrc)) {
+    return FALSE;
+  }
+
+  RECTL dst_rcl, src_rcl;
+  BLENDOBJ bo;
+  if (!eng_copy_in(&dst_rcl, prclDest, sizeof(dst_rcl)) ||
+      !eng_copy_in(&src_rcl, prclSrc, sizeof(src_rcl)) ||
+      !eng_copy_in(&bo, pBlendObj, sizeof(bo))) {
+    return FALSE;
+  }
+
+  XLATEOBJ xlo;
+  XLATEOBJ *px = (pxlo && eng_copy_in(&xlo, pxlo, sizeof(xlo))) ? &xlo
+                                                                : nullptr;
+  CLIPOBJ *pc = (pco && eng_is_kernel_ptr(pco)) ? pco : nullptr;
+  return EngAlphaBlend(psoDest, psoSrc, pc, px, &dst_rcl, &src_rcl, &bo);
+}
+
+BOOL NTAPI NtGdiEngStretchBltROP(SURFOBJ *psoDest, SURFOBJ *psoSrc,
+                                 SURFOBJ *psoMask, CLIPOBJ *pco,
+                                 XLATEOBJ *pxlo, COLORADJUSTMENT *pca,
+                                 POINTL *pptlHTOrg, RECTL *prclDest,
+                                 RECTL *prclSrc, POINTL *pptlMask, ULONG iMode,
+                                 BRUSHOBJ *pbo, DWORD rop4)
+{
+  if (!eng_is_kernel_ptr(psoDest) || !eng_is_kernel_ptr(psoSrc)) {
+    return FALSE;
+  }
+
+  RECTL dst_rcl, src_rcl;
+  if (!eng_copy_in(&dst_rcl, prclDest, sizeof(dst_rcl)) ||
+      !eng_copy_in(&src_rcl, prclSrc, sizeof(src_rcl))) {
+    return FALSE;
+  }
+
+  COLORADJUSTMENT ca;
+  COLORADJUSTMENT *pca_k = (pca && eng_copy_in(&ca, pca, sizeof(ca))) ? &ca
+                                                                      : nullptr;
+  POINTL ht_pt, mask_pt;
+  POINTL *pht = (pptlHTOrg && eng_copy_in(&ht_pt, pptlHTOrg, sizeof(ht_pt)))
+                    ? &ht_pt
+                    : nullptr;
+  POINTL *pmask = (pptlMask && eng_copy_in(&mask_pt, pptlMask, sizeof(mask_pt)))
+                      ? &mask_pt
+                      : nullptr;
+  BRUSHOBJ bo;
+  BRUSHOBJ *pb = (pbo && eng_copy_in(&bo, pbo, sizeof(bo))) ? &bo : nullptr;
+  XLATEOBJ xlo;
+  XLATEOBJ *px = (pxlo && eng_copy_in(&xlo, pxlo, sizeof(xlo))) ? &xlo
+                                                                : nullptr;
+  SURFOBJ *msk = (psoMask && eng_is_kernel_ptr(psoMask)) ? psoMask : nullptr;
+  CLIPOBJ *pc = (pco && eng_is_kernel_ptr(pco)) ? pco : nullptr;
+  return EngStretchBltROP(psoDest, psoSrc, msk, pc, px, pca_k, pht, &dst_rcl,
+                          &src_rcl, pmask, iMode, pb, rop4);
+}
+
+BOOL NTAPI NtGdiEngStretchBlt(SURFOBJ *psoDest, SURFOBJ *psoSrc,
+                              SURFOBJ *psoMask, CLIPOBJ *pco, XLATEOBJ *pxlo,
+                              COLORADJUSTMENT *pca, POINTL *pptlHTOrg,
+                              RECTL *prclDest, RECTL *prclSrc, POINTL *pptlMask,
+                              ULONG iMode)
+{
+  return NtGdiEngStretchBltROP(psoDest, psoSrc, psoMask, pco, pxlo, pca,
+                               pptlHTOrg, prclDest, prclSrc, pptlMask, iMode,
+                               nullptr, 0x0000CCCCu);
+}
+
+BOOL NTAPI NtGdiEngTransparentBlt(SURFOBJ *psoDst, SURFOBJ *psoSrc,
+                                  CLIPOBJ *pco, XLATEOBJ *pxlo, RECTL *prclDst,
+                                  RECTL *prclSrc, ULONG iTransColor,
+                                  ULONG ulReserved)
+{
+  if (!eng_is_kernel_ptr(psoDst) || !eng_is_kernel_ptr(psoSrc)) {
+    return FALSE;
+  }
+
+  RECTL dst_rcl, src_rcl;
+  if (!eng_copy_in(&dst_rcl, prclDst, sizeof(dst_rcl)) ||
+      !eng_copy_in(&src_rcl, prclSrc, sizeof(src_rcl))) {
+    return FALSE;
+  }
+
+  XLATEOBJ xlo;
+  XLATEOBJ *px = (pxlo && eng_copy_in(&xlo, pxlo, sizeof(xlo))) ? &xlo
+                                                                : nullptr;
+  CLIPOBJ *pc = (pco && eng_is_kernel_ptr(pco)) ? pco : nullptr;
+  return EngTransparentBlt(psoDst, psoSrc, pc, px, &dst_rcl, &src_rcl,
+                           iTransColor, ulReserved);
+}
+
+BOOL NTAPI NtGdiEngPlgBlt(SURFOBJ *psoTrg, SURFOBJ *psoSrc, SURFOBJ *psoMsk,
+                          CLIPOBJ *pco, XLATEOBJ *pxlo, COLORADJUSTMENT *pca,
+                          POINTL *pptlBrushOrg, POINTFIX *pptfx, RECTL *prcl,
+                          POINTL *pptl, ULONG iMode)
+{
+  if (!eng_is_kernel_ptr(psoTrg) || !eng_is_kernel_ptr(psoSrc)) {
+    return FALSE;
+  }
+
+  POINTFIX pts[3];
+  RECTL src_rcl;
+  if (!eng_copy_in(pts, pptfx, sizeof(pts)) ||
+      !eng_copy_in(&src_rcl, prcl, sizeof(src_rcl))) {
+    return FALSE;
+  }
+
+  COLORADJUSTMENT ca;
+  COLORADJUSTMENT *pca_k = (pca && eng_copy_in(&ca, pca, sizeof(ca))) ? &ca
+                                                                      : nullptr;
+  POINTL brush_pt, mask_pt;
+  POINTL *pb = (pptlBrushOrg &&
+                eng_copy_in(&brush_pt, pptlBrushOrg, sizeof(brush_pt)))
+                   ? &brush_pt
+                   : nullptr;
+  POINTL *pm = (pptl && eng_copy_in(&mask_pt, pptl, sizeof(mask_pt)))
+                   ? &mask_pt
+                   : nullptr;
+  XLATEOBJ xlo;
+  XLATEOBJ *px = (pxlo && eng_copy_in(&xlo, pxlo, sizeof(xlo))) ? &xlo
+                                                                : nullptr;
+  SURFOBJ *msk = (psoMsk && eng_is_kernel_ptr(psoMsk)) ? psoMsk : nullptr;
+  CLIPOBJ *pc = (pco && eng_is_kernel_ptr(pco)) ? pco : nullptr;
+  return EngPlgBlt(psoTrg, psoSrc, msk, pc, px, pca_k, pb, pts, &src_rcl, pm,
+                   iMode);
+}
+
+BOOL NTAPI NtGdiEngGradientFill(SURFOBJ *psoDest, CLIPOBJ *pco, XLATEOBJ *pxlo,
+                                TRIVERTEX *pVertex, ULONG nVertex, PVOID pMesh,
+                                ULONG nMesh, RECTL *prclExtents,
+                                POINTL *pptlDitherOrg, ULONG ulMode)
+{
+  if (!eng_is_kernel_ptr(psoDest) || !pVertex || !pMesh || !nVertex || !nMesh ||
+      nVertex > 65536 || nMesh > 65536) {
+    return FALSE;
+  }
+
+  SIZE_T mesh_elem = ulMode == GRADIENT_FILL_TRIANGLE
+                         ? sizeof(GRADIENT_TRIANGLE)
+                         : sizeof(GRADIENT_RECT);
+  TRIVERTEX *verts = W32Alloc((SIZE_T)nVertex * sizeof(TRIVERTEX));
+  PVOID mesh = W32Alloc((SIZE_T)nMesh * mesh_elem);
+  if (!verts || !mesh) {
+    W32Free(verts);
+    W32Free(mesh);
+    return FALSE;
+  }
+
+  RECTL ext;
+  RECTL *pext = nullptr;
+  POINTL dither;
+  POINTL *pd = nullptr;
+  BOOL ok = eng_copy_in(verts, pVertex, (SIZE_T)nVertex * sizeof(TRIVERTEX)) &&
+            eng_copy_in(mesh, pMesh, (SIZE_T)nMesh * mesh_elem);
+  if (ok) {
+    if (prclExtents && eng_copy_in(&ext, prclExtents, sizeof(ext))) {
+      pext = &ext;
+    }
+
+    if (pptlDitherOrg && eng_copy_in(&dither, pptlDitherOrg, sizeof(dither))) {
+      pd = &dither;
+    }
+
+    XLATEOBJ xlo;
+    XLATEOBJ *px = (pxlo && eng_copy_in(&xlo, pxlo, sizeof(xlo))) ? &xlo
+                                                                  : nullptr;
+    CLIPOBJ *pc = (pco && eng_is_kernel_ptr(pco)) ? pco : nullptr;
+    ok = EngGradientFill(psoDest, pc, px, verts, nVertex, mesh, nMesh, pext,
+                         pd, ulMode);
+  }
+
+  W32Free(verts);
+  W32Free(mesh);
+  return ok;
+}
+
+BOOL NTAPI NtGdiEngLineTo(SURFOBJ *pso, CLIPOBJ *pco, BRUSHOBJ *pbo, LONG x1,
+                          LONG y1, LONG x2, LONG y2, RECTL *prclBounds,
+                          MIX mix)
+{
+  if (!eng_is_kernel_ptr(pso)) {
+    return FALSE;
+  }
+
+  RECTL bounds;
+  RECTL *pbnd = (prclBounds && eng_copy_in(&bounds, prclBounds, sizeof(bounds)))
+                    ? &bounds
+                    : nullptr;
+  BRUSHOBJ bo;
+  BRUSHOBJ *pb = (pbo && eng_copy_in(&bo, pbo, sizeof(bo))) ? &bo : nullptr;
+  CLIPOBJ *pc = (pco && eng_is_kernel_ptr(pco)) ? pco : nullptr;
+  return EngLineTo(pso, pc, pb, x1, y1, x2, y2, pbnd, mix);
+}
+
+BOOL NTAPI NtGdiEngEraseSurface(SURFOBJ *pso, RECTL *prcl, ULONG iColor)
+{
+  if (!eng_is_kernel_ptr(pso)) {
+    return FALSE;
+  }
+
+  RECTL rcl;
+  if (!eng_copy_in(&rcl, prcl, sizeof(rcl))) {
+    return FALSE;
+  }
+
+  return EngEraseSurface(pso, &rcl, iColor);
+}
+
+BOOL NTAPI NtGdiEngPaint(SURFOBJ *pso, CLIPOBJ *pco, BRUSHOBJ *pbo,
+                         POINTL *pptlBrushOrg, MIX mix)
+{
+  if (!eng_is_kernel_ptr(pso)) {
+    return FALSE;
+  }
+
+  BRUSHOBJ bo = {0, nullptr, 0};
+  BRUSHOBJ *pb = nullptr;
+  if (pbo) {
+    if (!eng_copy_in(&bo, pbo, sizeof(bo))) {
+      return FALSE;
+    }
+    pb = &bo;
+  }
+
+  POINTL pt = {0, 0};
+  POINTL *ppt = (pptlBrushOrg && eng_copy_in(&pt, pptlBrushOrg, sizeof(pt)))
+                    ? &pt
+                    : nullptr;
+  CLIPOBJ *pc = (pco && eng_is_kernel_ptr(pco)) ? pco : nullptr;
+  return EngPaint(pso, pc, pb, ppt, mix);
+}
+
+static void draw_stream_cell(DC *dc, const REGION *clip, SURFACE *src,
+                             const RECT *dst_rc, const RECT *src_rc,
+                             ULONG flags, ULONG trans_color)
+{
+  if (RectEmpty(dst_rc) || RectEmpty(src_rc)) {
+    return;
+  }
+
+  LONG x0 = dst_rc->left;
+  LONG y0 = dst_rc->top;
+  LONG x1 = dst_rc->right;
+  LONG y1 = dst_rc->bottom;
+  DcLogicalToSurface(dc, &x0, &y0);
+  DcLogicalToSurface(dc, &x1, &y1);
+  RECT surf_dst = {x0, y0, x1, y1};
+
+  if (flags & 0x04u) {
+    BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    AlphaBlendSurface(dc->Surface, clip, &surf_dst, src, src_rc, bf);
+  }
+  else if (flags & 0x02u) {
+    LONG dw = surf_dst.right - surf_dst.left;
+    LONG dh = surf_dst.bottom - surf_dst.top;
+    LONG sw = src_rc->right - src_rc->left;
+    LONG sh = src_rc->bottom - src_rc->top;
+    ULONG key = ColorToPixel(trans_color) & 0x00FFFFFFu;
+    if (dw > 0 && dh > 0 && sw > 0 && sh > 0) {
+      for (ULONG i = 0; i < clip->Count; i++) {
+        RECT r;
+        if (!RectIntersect(&r, &clip->Rects[i], &surf_dst)) {
+          continue;
+        }
+
+        for (LONG y = r.top; y < r.bottom; y++) {
+          LONG sy = src_rc->top +
+                    (LONG)(((LONG64)(y - surf_dst.top) * sh) / dh);
+          for (LONG x = r.left; x < r.right; x++) {
+            LONG sx = src_rc->left +
+                      (LONG)(((LONG64)(x - surf_dst.left) * sw) / dw);
+            ULONG px = SurfaceGetPixel(src, sx, sy);
+            if ((px & 0x00FFFFFFu) != key) {
+              SurfacePutPixel(dc->Surface, x, y, px);
+            }
+          }
+        }
+      }
+    }
+  }
+  else {
+    StretchSurface(dc->Surface, clip, &surf_dst, src, src_rc, SRCCOPY,
+                   dc->State.StretchMode);
+  }
+}
+
+BOOL NTAPI NtGdiDrawStream(HDC hdc, ULONG cjIn, PVOID pvIn)
+{
+  if (!pvIn || cjIn < 4 || cjIn > 0x2710000u) {
+    return FALSE;
+  }
+
+  PUCHAR buf = W32Alloc(cjIn);
+  if (!buf) {
+    return FALSE;
+  }
+
+  if (!NT_SUCCESS(MimeCopyFromUser(buf, pvIn, cjIn))) {
+    W32Free(buf);
+    return FALSE;
+  }
+
+  ULONG magic;
+  memcpy(&magic, buf, 4);
+  if (magic != 0x44727753u) {
+    W32Free(buf);
+    return FALSE;
+  }
+
+  UserEnter();
+  DRAW_CONTEXT ctx;
+  BOOL ok = FALSE;
+  RECT dirty = {0, 0, 0, 0};
+  if (begin_draw(hdc, &ctx)) {
+    SURFACE *src = nullptr;
+    ULONG pos = 4;
+    ok = TRUE;
+    while (pos + 4 <= cjIn && ok) {
+      ULONG cmd;
+      memcpy(&cmd, buf + pos, 4);
+      if (cmd == 0) {
+        if (pos + 0x18 > cjIn) {
+          ok = FALSE;
+          break;
+        }
+
+        pos += 0x18;
+      }
+      else if (cmd == 1) {
+        if (pos + 8 > cjIn) {
+          ok = FALSE;
+          break;
+        }
+
+        LONG hbm_lo;
+        memcpy(&hbm_lo, buf + pos + 4, 4);
+        HBITMAP hbm = (HBITMAP)(LONG_PTR)hbm_lo;
+        src = SurfaceLookup(hbm);
+        if (!src) {
+          ok = FALSE;
+          break;
+        }
+
+        pos += 8;
+      }
+      else if (cmd == 9) {
+        if (pos + 0x3C > cjIn || !src) {
+          ok = FALSE;
+          break;
+        }
+
+        RECT dst_rc, src_rc;
+        ULONG flags, trans_color;
+        LONG ml, mr, mt, mb;
+        memcpy(&dst_rc, buf + pos + 0x04, sizeof(RECT));
+        memcpy(&src_rc, buf + pos + 0x14, sizeof(RECT));
+        memcpy(&flags, buf + pos + 0x24, 4);
+        memcpy(&ml, buf + pos + 0x28, 4);
+        memcpy(&mr, buf + pos + 0x2C, 4);
+        memcpy(&mt, buf + pos + 0x30, 4);
+        memcpy(&mb, buf + pos + 0x34, 4);
+        memcpy(&trans_color, buf + pos + 0x38, 4);
+
+        if ((flags & 0x20u) || (!ml && !mr && !mt && !mb)) {
+          draw_stream_cell(ctx.Dc, &ctx.Clip, src, &dst_rc, &src_rc, flags,
+                           trans_color);
+        }
+        else {
+          LONG dx[4] = {dst_rc.left, dst_rc.left + ml, dst_rc.right - mr,
+                        dst_rc.right};
+          LONG dy[4] = {dst_rc.top, dst_rc.top + mt, dst_rc.bottom - mb,
+                        dst_rc.bottom};
+          LONG sx[4] = {src_rc.left, src_rc.left + ml, src_rc.right - mr,
+                        src_rc.right};
+          LONG sy[4] = {src_rc.top, src_rc.top + mt, src_rc.bottom - mb,
+                        src_rc.bottom};
+          for (int gy = 0; gy < 3; gy++) {
+            for (int gx = 0; gx < 3; gx++) {
+              if ((flags & 0x08u) && gx == 1 && gy == 1) {
+                continue;
+              }
+
+              RECT cd = {dx[gx], dy[gy], dx[gx + 1], dy[gy + 1]};
+              RECT cs = {sx[gx], sy[gy], sx[gx + 1], sy[gy + 1]};
+              draw_stream_cell(ctx.Dc, &ctx.Clip, src, &cd, &cs, flags,
+                               trans_color);
+            }
+          }
+        }
+
+        RECT sdst = DcRectToSurface(ctx.Dc, dst_rc.left, dst_rc.top,
+                                    dst_rc.right, dst_rc.bottom);
+        RectUnion(&dirty, &dirty, &sdst);
+        pos += 0x3C;
+      }
+      else {
+        ok = FALSE;
+        break;
+      }
+    }
+  }
+
+  end_draw(&ctx, !RectEmpty(&dirty) ? &dirty : nullptr);
+  UserLeave();
+  W32Free(buf);
+  return ok;
 }

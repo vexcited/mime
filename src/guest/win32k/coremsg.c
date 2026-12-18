@@ -487,3 +487,34 @@ ULONG NTAPI NtUserScheduleDispatchNotification(HWND hwnd)
   /* Windows returns 2 on scheduled dispatch, 1 on UIPI block, 0 on failure. */
   return 2;
 }
+
+BOOL NTAPI NtUserRegisterCoreMessagingEndPoint(ULONG flags, PVOID info)
+{
+  (void)flags;
+  (void)info;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserCancelQueueEventCompletionPacket(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtUserReassociateQueueEventCompletionPacket(void)
+{
+  return TRUE;
+}
+
+HANDLE NTAPI NtUserGetQueueIocp(void)
+{
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  HANDLE h = t ? t->CoreMsgUserIocp : nullptr;
+  UserLeave();
+  return h;
+}
+
+BOOL NTAPI NtUserRemoveQueueCompletion(void)
+{
+  return TRUE;
+}

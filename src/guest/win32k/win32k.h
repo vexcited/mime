@@ -211,6 +211,8 @@ typedef struct SURFACE {
      */
     REGION *Unpainted;
     PUCHAR Alpha;
+    SIZE Dimension;
+    ULONG Attributes;
 } SURFACE;
 
 SURFACE *SurfaceCreate(LONG width, LONG height, UCHAR bpp, ULONG flags);
@@ -239,6 +241,7 @@ typedef struct BRUSH {
     ULONG_PTR Hatch;
     SURFACE *Pattern;
     int SysColor; /* system color brushes follow color changes, -1 otherwise. */
+    ULONG Attributes;
 } BRUSH;
 
 /* ExtCreatePen preserves the pen type, end cap and join. */
@@ -376,6 +379,11 @@ typedef struct DC {
     ULONG AttrCharSet; /* what NtGdiGetCharSet answered, for the attributes at the next flush; 0 when none. */
     LONG MirrorWidth;  /* of the area of a window dc, which LAYOUT_RTL mirrors. */
     LONG LayoutWidth;  /* SetLayoutWidth: the width plus one that the dc is mirrored across, 0 for its own. */
+    COLORADJUSTMENT ColorAdj;
+    BOOLEAN HasColorAdj;
+    BOOLEAN Printing;
+    BOOLEAN InPage;
+    int DocJobId;
 } DC;
 
 BOOL GdiPatBltDc(DC *dc, int x, int y, int width, int height, DWORD rop, BRUSH *brush);
@@ -669,6 +677,8 @@ typedef struct W32PROCESS {
     ULONG SmallAttrFreeCount;
     PVOID DeskBase;               /* its view of the heap of the desktop, deskheap.c. */
     struct CURICON *Cursors;      /* its shared cursors and icons, which NtUserFindExistingCursorIcon looks through. */
+    ULONG AppImeLevel;
+    BOOLEAN WindowFilterDisabled;
 } W32PROCESS;
 
 typedef struct QUEUED_MESSAGE {
@@ -881,6 +891,10 @@ typedef struct W32THREAD {
     PVOID CoreMsgIocpObj;
     HWND CoreMsgHwnd[2];
     volatile LONG CoreMsgWakePosted;
+    HWND DefaultImeWnd;
+    HANDLE DefaultImc;
+    BOOLEAN ImeDisabled;
+    HANDLE InputEvent;
 } W32THREAD;
 
 /* caller job restrictions, JOB_OBJECT_UILIMIT_*. */
@@ -1838,5 +1852,229 @@ NTSTATUS W32CaptureString(PUNICODE_STRING user, PWSTR *out, SIZE_T *chars);
 const MIME_SYSIMAGE_CALL *KmtSystemImageCalls(ULONG *count);
 BOOLEAN W32DispatchInitialize(WIN32_CALLOUTS *callouts);
 BOOLEAN W32DispatchFastAllowed(ULONG number);
+
+typedef HANDLE HSURF;
+typedef HANDLE DHSURF;
+typedef HANDLE HDEV;
+typedef HANDLE DHPDEV;
+typedef PVOID HSEMAPHORE;
+typedef ULONG FLONG;
+typedef ULONG MIX;
+typedef ULONG ROP4;
+typedef LONG FIX;
+
+#define BMF_1BPP 1u
+#define BMF_4BPP 2u
+#define BMF_8BPP 3u
+#define BMF_16BPP 4u
+#define BMF_24BPP 5u
+#define BMF_32BPP 6u
+#define BMF_4RLE 7u
+#define BMF_8RLE 8u
+
+#define STYPE_BITMAP 0u
+#define STYPE_DEVICE 1u
+#define STYPE_DEVBITMAP 3u
+
+#define BMF_TOPDOWN 0x0001u
+#define BMF_NOZEROINIT 0x0002u
+#define BMF_DONTCACHE 0x0004u
+#define BMF_USERMEM 0x0008u
+
+#define DC_TRIVIAL 0u
+#define DC_RECT 1u
+#define DC_COMPLEX 3u
+#define FC_RECT 1u
+#define FC_RECT4 2u
+#define FC_COMPLEX 3u
+#define TC_RECTANGLES 0u
+#define TC_PATHOBJ 2u
+#define CT_RECTANGLES 0u
+
+#define PAL_INDEXED 1u
+#define PAL_BITFIELDS 2u
+#define PAL_RGB 4u
+#define PAL_BGR 8u
+
+#define XO_TRIVIAL 0x00000001u
+#define XO_TABLE 0x00000002u
+#define XO_TO_MONO 0x00000004u
+
+#define FL_ZERO_MEMORY 0x00000001u
+
+typedef struct _POINTFIX {
+  FIX x;
+  FIX y;
+} POINTFIX, *PPOINTFIX;
+
+typedef struct _RECTFX {
+  FIX xLeft;
+  FIX yTop;
+  FIX xRight;
+  FIX yBottom;
+} RECTFX, *PRECTFX;
+
+typedef struct _SURFOBJ {
+  DHSURF dhsurf;
+  HSURF hsurf;
+  DHPDEV dhpdev;
+  HDEV hdev;
+  SIZEL sizlBitmap;
+  ULONG cjBits;
+  PVOID pvBits;
+  PVOID pvScan0;
+  LONG lDelta;
+  ULONG iUniq;
+  ULONG iBitmapFormat;
+  USHORT iType;
+  USHORT fjBitmap;
+} SURFOBJ, *PSURFOBJ;
+
+typedef struct ENG_SURFACE {
+  SURFOBJ Surf;
+  ULONG Pad50;
+  ULONG Pad54;
+  ULONG Pad58;
+  ULONG CddFlags;
+  ULONG Hooks;
+  LONG LockCount;
+  BOOLEAN OwnsBits;
+  BOOLEAN DeletePending;
+  SURFACE *GdiSurface;
+} ENG_SURFACE;
+
+MIME_STATIC_ASSERT(offsetof(SURFOBJ, iType) == 0x4C, "SURFOBJ iType");
+MIME_STATIC_ASSERT(offsetof(ENG_SURFACE, CddFlags) == 0x5C,
+                   "ENG_SURFACE CddFlags");
+
+typedef struct _CLIPOBJ {
+  ULONG iUniq;
+  RECTL rclBounds;
+  BYTE iDComplexity;
+  BYTE iFComplexity;
+  BYTE iMode;
+  BYTE fjOptions;
+} CLIPOBJ, *PCLIPOBJ;
+
+typedef struct _ENUMRECTS {
+  ULONG c;
+  RECTL arcl[1];
+} ENUMRECTS, *PENUMRECTS;
+
+typedef struct _PALOBJ {
+  ULONG ulReserved;
+} PALOBJ, *PPALOBJ;
+
+typedef struct _XLATEOBJ {
+  ULONG iUniq;
+  FLONG flXlate;
+  USHORT iSrcType;
+  USHORT iDstType;
+  ULONG cEntries;
+  ULONG *pulXlate;
+} XLATEOBJ, *PXLATEOBJ;
+
+typedef struct _BRUSHOBJ {
+  ULONG iSolidColor;
+  PVOID pvRbrush;
+  FLONG flColorType;
+} BRUSHOBJ, *PBRUSHOBJ;
+
+typedef struct _PATHOBJ {
+  FLONG fl;
+  ULONG cCurves;
+} PATHOBJ, *PPATHOBJ;
+
+typedef struct _PATHDATA {
+  FLONG flags;
+  ULONG count;
+  POINTFIX *pptfx;
+} PATHDATA, *PPATHDATA;
+
+typedef union _FLOAT_LONG {
+  float e;
+  LONG l;
+} FLOAT_LONG, *PFLOAT_LONG;
+
+typedef struct _LINEATTRS {
+  FLONG fl;
+  ULONG iJoin;
+  ULONG iEndCap;
+  FLOAT_LONG elWidth;
+  float eMiterLimit;
+  ULONG cstyle;
+  PFLOAT_LONG pstyle;
+  FLOAT_LONG elStyleState;
+} LINEATTRS, *PLINEATTRS;
+
+typedef struct _BLENDOBJ {
+  BLENDFUNCTION BlendFunction;
+} BLENDOBJ, *PBLENDOBJ;
+
+typedef struct _XFORMOBJ {
+  ULONG ulReserved;
+} XFORMOBJ, *PXFORMOBJ;
+
+typedef struct _FONTOBJ {
+  ULONG iUniq;
+  ULONG iFace;
+  ULONG cxMax;
+  FLONG flFontType;
+  ULONG_PTR iTTUniq;
+  ULONG_PTR iFile;
+  SIZE sizLogResPpi;
+  ULONG ulStyleSize;
+  PVOID pvConsumer;
+  PVOID pvProducer;
+} FONTOBJ, *PFONTOBJ;
+
+typedef struct _STROBJ {
+  ULONG cGlyphs;
+  FLONG flAccel;
+  ULONG ulCharInc;
+  RECTL rclBkGround;
+  PVOID pgp;
+  LPWSTR pwszOrg;
+} STROBJ, *PSTROBJ;
+
+typedef struct _GRADIENT_TRIANGLE {
+  ULONG Vertex1;
+  ULONG Vertex2;
+  ULONG Vertex3;
+} GRADIENT_TRIANGLE, *PGRADIENT_TRIANGLE;
+
+typedef struct CDD_REGION {
+  UCHAR Reserved[0x1C];
+  RECT Bounds;
+  ULONG Pad;
+  REGION Region;
+} CDD_REGION;
+
+MIME_STATIC_ASSERT(offsetof(CDD_REGION, Bounds) == 0x1C, "CDD_REGION Bounds");
+
+typedef struct ENG_CLIP {
+  CLIPOBJ Clip;
+  REGION Region;
+  ULONG EnumIndex;
+  ULONG EnumDirection;
+  ULONG EnumMax;
+} ENG_CLIP;
+
+typedef struct ENG_PATH {
+  PATHOBJ Path;
+  GDI_PATH Data;
+  ULONG EnumPos;
+} ENG_PATH;
+
+ULONG NTAPI CLIPOBJ_cEnumStart(CLIPOBJ *pco, BOOL bAll, ULONG iType,
+                               ULONG iDirection, ULONG cLimit);
+BOOL NTAPI CLIPOBJ_bEnum(CLIPOBJ *pco, ULONG cj, ULONG *pul);
+ULONG NTAPI PALOBJ_cGetColors(PALOBJ *ppalo, ULONG iStart, ULONG cColors,
+                              ULONG *pulColors);
+ULONG NTAPI XLATEOBJ_iXlate(XLATEOBJ *pxlo, ULONG iColor);
+VOID NTAPI PATHOBJ_vGetBounds(PATHOBJ *ppo, PRECTFX prectfx);
+ENG_SURFACE *EngSurfaceFromHandle(HSURF hsurf);
+SURFOBJ *NTAPI EngLockSurface(HSURF hsurf);
+VOID NTAPI EngUnlockSurface(SURFOBJ *pso);
 
 #endif

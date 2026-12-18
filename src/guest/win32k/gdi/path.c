@@ -1035,3 +1035,900 @@ int NTAPI NtGdiGetPath(HDC hdc, POINT *user_points, BYTE *user_types, int count)
     W32Free(types);
     return result;
 }
+
+#define PD_BEGINSUBPATH 0x00000001u
+#define PD_ENDSUBPATH 0x00000002u
+#define PD_RESETSTYLE 0x00000004u
+#define PD_CLOSEFIGURE 0x00000008u
+#define PD_BEZIERS 0x00000010u
+
+#define PO_BEZIERS 0x00000001u
+
+#define FP_ALTERNATEMODE 0x00000001u
+#define FP_WINDINGMODE 0x00000002u
+
+#define LA_GEOMETRIC 0x00000001u
+
+MIME_STATIC_ASSERT(sizeof(POINT) == sizeof(POINTFIX), "POINTFIX size");
+
+extern BOOL NTAPI EngLineTo(SURFOBJ *pso, CLIPOBJ *pco, BRUSHOBJ *pbo, LONG x1,
+                            LONG y1, LONG x2, LONG y2, RECTL *prclBounds,
+                            MIX mix);
+extern BOOL NTAPI EngBitBlt(SURFOBJ *psoTrg, SURFOBJ *psoSrc, SURFOBJ *psoMask,
+                            CLIPOBJ *pco, XLATEOBJ *pxlo, RECTL *prclTrg,
+                            POINTL *pptlSrc, POINTL *pptlMask, BRUSHOBJ *pbo,
+                            POINTL *pptlBrush, ROP4 rop4);
+
+typedef struct ENG_RUN {
+  LONG iStart;
+  LONG iStop;
+} ENG_RUN;
+
+typedef struct ENG_CLIPLINE {
+  POINTFIX ptfxA;
+  POINTFIX ptfxB;
+  LONG lStyleState;
+  ULONG c;
+  ENG_RUN arun[1];
+} ENG_CLIPLINE, CLIPLINE;
+
+static ENG_PATH **g_eng_path_ht;
+static ULONG g_eng_path_count;
+static ULONG g_eng_path_cap;
+
+static ULONG eng_path_hash(const PATHOBJ *ppo)
+{
+  ULONG_PTR h = (ULONG_PTR)ppo;
+  h ^= h >> 33;
+  h *= 0xFF51AFD7ED558CCDULL;
+  h ^= h >> 33;
+  h *= 0xC4CEB9FE1A85EC53ULL;
+  h ^= h >> 33;
+  return (ULONG)h;
+}
+
+static BOOLEAN path_is_kernel_ptr(const void *p)
+{
+  return (ULONG_PTR)p >= 0xFFFF800000000000ULL;
+}
+
+static BOOLEAN path_copy_in(void *dst, const void *src, SIZE_T sz)
+{
+  if (!src) {
+    return FALSE;
+  }
+
+  if (path_is_kernel_ptr(src)) {
+    memcpy(dst, src, sz);
+    return TRUE;
+  }
+
+  return NT_SUCCESS(MimeCopyFromUser(dst, src, sz));
+}
+
+static ENG_PATH *eng_path_find(PATHOBJ *ppo)
+{
+  if (!ppo || !g_eng_path_ht || !g_eng_path_cap) {
+    return nullptr;
+  }
+
+  ULONG mask = g_eng_path_cap - 1u;
+  ULONG idx = eng_path_hash(ppo) & mask;
+  for (ULONG step = 0; step < g_eng_path_cap; step++) {
+    ENG_PATH *ep = g_eng_path_ht[idx];
+    if (!ep) {
+      return nullptr;
+    }
+
+    if (&ep->Path == ppo) {
+      return ep;
+    }
+
+    idx = (idx + 1u) & mask;
+  }
+
+  return nullptr;
+}
+
+static BOOLEAN eng_path_grow(ULONG new_cap)
+{
+  ENG_PATH **next = W32Alloc((SIZE_T)new_cap * sizeof(ENG_PATH *));
+  if (!next) {
+    return FALSE;
+  }
+
+  ULONG mask = new_cap - 1u;
+  for (ULONG i = 0; i < g_eng_path_cap; i++) {
+    ENG_PATH *ep = g_eng_path_ht[i];
+    if (!ep) {
+      continue;
+    }
+
+    ULONG idx = eng_path_hash(&ep->Path) & mask;
+    while (next[idx]) {
+      idx = (idx + 1u) & mask;
+    }
+
+    next[idx] = ep;
+  }
+
+  W32Free(g_eng_path_ht);
+  g_eng_path_ht = next;
+  g_eng_path_cap = new_cap;
+  return TRUE;
+}
+
+static BOOLEAN eng_path_register(ENG_PATH *ep)
+{
+  if (!g_eng_path_cap || (g_eng_path_count + 1u) * 4u >= g_eng_path_cap * 3u) {
+    ULONG cap = g_eng_path_cap ? g_eng_path_cap * 2u : 64u;
+    if (!eng_path_grow(cap)) {
+      return FALSE;
+    }
+  }
+
+  ULONG mask = g_eng_path_cap - 1u;
+  ULONG idx = eng_path_hash(&ep->Path) & mask;
+  while (g_eng_path_ht[idx]) {
+    idx = (idx + 1u) & mask;
+  }
+
+  g_eng_path_ht[idx] = ep;
+  g_eng_path_count++;
+  return TRUE;
+}
+
+static BOOLEAN eng_path_unregister(PATHOBJ *ppo, ENG_PATH **out)
+{
+  if (!ppo || !g_eng_path_ht || !g_eng_path_cap) {
+    return FALSE;
+  }
+
+  ULONG mask = g_eng_path_cap - 1u;
+  ULONG idx = eng_path_hash(ppo) & mask;
+  for (ULONG step = 0; step < g_eng_path_cap; step++) {
+    ENG_PATH *ep = g_eng_path_ht[idx];
+    if (!ep) {
+      return FALSE;
+    }
+
+    if (&ep->Path == ppo) {
+      *out = ep;
+      g_eng_path_count--;
+
+      ULONG hole = idx;
+      ULONG cur = (hole + 1u) & mask;
+      while (g_eng_path_ht[cur]) {
+        ULONG home = eng_path_hash(&g_eng_path_ht[cur]->Path) & mask;
+        ULONG dist_cur = (cur - home) & mask;
+        ULONG dist_hole = (cur - hole) & mask;
+        if (dist_cur >= dist_hole) {
+          g_eng_path_ht[hole] = g_eng_path_ht[cur];
+          hole = cur;
+        }
+
+        cur = (cur + 1u) & mask;
+      }
+
+      g_eng_path_ht[hole] = nullptr;
+      return TRUE;
+    }
+
+    idx = (idx + 1u) & mask;
+  }
+
+  return FALSE;
+}
+
+PATHOBJ *NTAPI EngCreatePath(void)
+{
+  ENG_PATH *ep = W32Alloc(sizeof(ENG_PATH));
+  if (!ep) {
+    return nullptr;
+  }
+
+  ep->Data.NewFigure = TRUE;
+  UserEnter();
+  BOOLEAN ok = eng_path_register(ep);
+  UserLeave();
+  if (!ok) {
+    W32Free(ep);
+    return nullptr;
+  }
+
+  return &ep->Path;
+}
+
+static BOOLEAN eng_delete_path_impl(PATHOBJ *ppo)
+{
+  if (!ppo) {
+    return FALSE;
+  }
+
+  UserEnter();
+  ENG_PATH *ep = nullptr;
+  BOOLEAN found = eng_path_unregister(ppo, &ep);
+  if (found && ep) {
+    PathFree(&ep->Data);
+    W32Free(ep);
+  }
+
+  UserLeave();
+  return found;
+}
+
+VOID NTAPI EngDeletePath(PATHOBJ *ppo)
+{
+  eng_delete_path_impl(ppo);
+}
+
+BOOL NTAPI PATHOBJ_bMoveTo(PATHOBJ *ppo, POINTFIX ptfx)
+{
+  if (!ppo) {
+    return FALSE;
+  }
+
+  UserEnter();
+  ENG_PATH *ep = eng_path_find(ppo);
+  BOOL ok = FALSE;
+  if (ep) {
+    if (ep->Data.Count &&
+        ep->Data.Types[ep->Data.Count - 1] == PT_MOVETO) {
+      ep->Data.Points[ep->Data.Count - 1] = (POINT){ptfx.x, ptfx.y};
+      ok = TRUE;
+    }
+    else {
+      ok = path_add(&ep->Data, ptfx.x, ptfx.y, PT_MOVETO) ? TRUE : FALSE;
+    }
+
+    if (ok) {
+      ep->Data.NewFigure = FALSE;
+    }
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI PATHOBJ_bPolyLineTo(PATHOBJ *ppo, POINTFIX *pptfx, ULONG cptfx)
+{
+  if (!ppo || (cptfx && !pptfx)) {
+    return FALSE;
+  }
+
+  if (!cptfx) {
+    return TRUE;
+  }
+
+  UserEnter();
+  ENG_PATH *ep = eng_path_find(ppo);
+  BOOL ok = FALSE;
+  if (ep) {
+    ok = TRUE;
+    if (!ep->Data.Count || ep->Data.NewFigure) {
+      ok = path_add(&ep->Data, 0, 0, PT_MOVETO) ? TRUE : FALSE;
+      ep->Data.NewFigure = FALSE;
+    }
+
+    for (ULONG i = 0; i < cptfx && ok; i++) {
+      ok = path_add(&ep->Data, pptfx[i].x, pptfx[i].y, PT_LINETO) ? TRUE
+                                                                  : FALSE;
+    }
+
+    if (ok) {
+      ep->Path.cCurves += cptfx;
+    }
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI PATHOBJ_bPolyBezierTo(PATHOBJ *ppo, POINTFIX *pptfx, ULONG cptfx)
+{
+  if (!ppo || (cptfx % 3u) != 0 || (cptfx && !pptfx)) {
+    return FALSE;
+  }
+
+  if (!cptfx) {
+    return TRUE;
+  }
+
+  UserEnter();
+  ENG_PATH *ep = eng_path_find(ppo);
+  BOOL ok = FALSE;
+  if (ep) {
+    ok = TRUE;
+    if (!ep->Data.Count || ep->Data.NewFigure) {
+      ok = path_add(&ep->Data, 0, 0, PT_MOVETO) ? TRUE : FALSE;
+      ep->Data.NewFigure = FALSE;
+    }
+
+    for (ULONG i = 0; i < cptfx && ok; i++) {
+      ok = path_add(&ep->Data, pptfx[i].x, pptfx[i].y, PT_BEZIERTO) ? TRUE
+                                                                    : FALSE;
+    }
+
+    if (ok) {
+      ep->Path.cCurves += cptfx / 3u;
+      ep->Path.fl |= PO_BEZIERS;
+    }
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI PATHOBJ_bCloseFigure(PATHOBJ *ppo)
+{
+  if (!ppo) {
+    return FALSE;
+  }
+
+  UserEnter();
+  ENG_PATH *ep = eng_path_find(ppo);
+  BOOL ok = ep != nullptr;
+  if (ep) {
+    if (ep->Data.Count) {
+      BYTE *last = &ep->Data.Types[ep->Data.Count - 1];
+      if ((*last & ~PT_CLOSEFIGURE) != PT_MOVETO) {
+        *last |= PT_CLOSEFIGURE;
+        ep->Path.cCurves++;
+      }
+    }
+
+    ep->Data.NewFigure = TRUE;
+  }
+
+  UserLeave();
+  return ok;
+}
+
+PATHOBJ *EngPathFromRegion(const REGION *r)
+{
+  if (!r) {
+    return nullptr;
+  }
+
+  ENG_PATH *ep = W32Alloc(sizeof(ENG_PATH));
+  if (!ep) {
+    return nullptr;
+  }
+
+  BOOLEAN ok = TRUE;
+  for (ULONG i = 0; i < r->Count && ok; i++) {
+    RECT rc = r->Rects[i];
+    ok = path_add(&ep->Data, rc.left << 4, rc.top << 4, PT_MOVETO) &&
+         path_add(&ep->Data, rc.right << 4, rc.top << 4, PT_LINETO) &&
+         path_add(&ep->Data, rc.right << 4, rc.bottom << 4, PT_LINETO) &&
+         path_add(&ep->Data, rc.left << 4, rc.bottom << 4,
+                  PT_LINETO | PT_CLOSEFIGURE);
+  }
+
+  if (!ok || !eng_path_register(ep)) {
+    PathFree(&ep->Data);
+    W32Free(ep);
+    return nullptr;
+  }
+
+  ep->Path.cCurves = r->Count * 4;
+  ep->Path.fl = 0;
+  ep->EnumPos = 0;
+  return &ep->Path;
+}
+
+VOID NTAPI PATHOBJ_vGetBounds(PATHOBJ *ppo, PRECTFX prectfx)
+{
+  if (!prectfx) {
+    return;
+  }
+
+  *prectfx = (RECTFX){0, 0, 0, 0};
+  ENG_PATH *ep = eng_path_find(ppo);
+  if (!ep || !ep->Data.Count) {
+    return;
+  }
+
+  FIX minx = ep->Data.Points[0].x;
+  FIX maxx = minx;
+  FIX miny = ep->Data.Points[0].y;
+  FIX maxy = miny;
+  for (ULONG i = 1; i < ep->Data.Count; i++) {
+    FIX x = ep->Data.Points[i].x;
+    FIX y = ep->Data.Points[i].y;
+    if (x < minx) {
+      minx = x;
+    }
+    if (x > maxx) {
+      maxx = x;
+    }
+    if (y < miny) {
+      miny = y;
+    }
+    if (y > maxy) {
+      maxy = y;
+    }
+  }
+
+  prectfx->xLeft = minx;
+  prectfx->yTop = miny;
+  prectfx->xRight = maxx;
+  prectfx->yBottom = maxy;
+}
+
+static ROP4 eng_mix_to_pat_rop4(MIX mix)
+{
+  BYTE r2 = (BYTE)(mix & 0xFFu);
+  BYTE rop3;
+  switch (r2) {
+    case R2_BLACK:
+      rop3 = 0x00;
+      break;
+    case R2_NOTMERGEPEN:
+      rop3 = 0x05;
+      break;
+    case R2_MASKNOTPEN:
+      rop3 = 0x0A;
+      break;
+    case R2_NOTCOPYPEN:
+      rop3 = 0x0F;
+      break;
+    case R2_MASKPENNOT:
+      rop3 = 0x50;
+      break;
+    case R2_NOT:
+      rop3 = 0x55;
+      break;
+    case R2_XORPEN:
+      rop3 = 0x5A;
+      break;
+    case R2_NOTMASKPEN:
+      rop3 = 0x5F;
+      break;
+    case R2_MASKPEN:
+      rop3 = 0xA0;
+      break;
+    case R2_NOTXORPEN:
+      rop3 = 0xA5;
+      break;
+    case R2_NOP:
+      rop3 = 0xAA;
+      break;
+    case R2_MERGENOTPEN:
+      rop3 = 0xAF;
+      break;
+    case R2_COPYPEN:
+      rop3 = 0xF0;
+      break;
+    case R2_MERGEPENNOT:
+      rop3 = 0xF5;
+      break;
+    case R2_MERGEPEN:
+      rop3 = 0xFA;
+      break;
+    case R2_WHITE:
+      rop3 = 0xFF;
+      break;
+    default:
+      rop3 = 0xF0;
+      break;
+  }
+
+  return (ROP4)rop3 | ((ROP4)rop3 << 8);
+}
+
+BOOL NTAPI EngFillPath(SURFOBJ *pso, PATHOBJ *ppo, CLIPOBJ *pco, BRUSHOBJ *pbo,
+                       POINTL *pptlBrushOrg, MIX mix, FLONG flOptions)
+{
+  if (!pso || !ppo) {
+    return FALSE;
+  }
+
+  ENG_PATH *ep = eng_path_find(ppo);
+  if (!ep || !ep->Data.Count) {
+    return TRUE;
+  }
+
+  POLYGONS pg;
+  if (!flatten(&ep->Data, &pg)) {
+    return FALSE;
+  }
+
+  for (ULONG i = 0; i < pg.PointCount; i++) {
+    pg.Points[i].x = (pg.Points[i].x + 8) >> 4;
+    pg.Points[i].y = (pg.Points[i].y + 8) >> 4;
+  }
+
+  REGION rgn;
+  RgnInit(&rgn);
+  int fill_mode = (flOptions & FP_WINDINGMODE) ? WINDING : ALTERNATE;
+  BOOLEAN ok = RgnFromPolygons(&rgn, pg.Points, pg.Counts, pg.PolygonCount,
+                               fill_mode);
+  poly_free(&pg);
+  if (!ok) {
+    RgnFree(&rgn);
+    return FALSE;
+  }
+
+  ROP4 rop4 = eng_mix_to_pat_rop4(mix);
+  for (ULONG i = 0; i < rgn.Count; i++) {
+    RECTL rcl = {rgn.Rects[i].left, rgn.Rects[i].top,
+                 rgn.Rects[i].right, rgn.Rects[i].bottom};
+    EngBitBlt(pso, nullptr, nullptr, pco, nullptr, &rcl, nullptr, nullptr,
+              pbo, pptlBrushOrg, rop4);
+  }
+
+  RgnFree(&rgn);
+  return TRUE;
+}
+
+BOOL NTAPI EngStrokePath(SURFOBJ *pso, PATHOBJ *ppo, CLIPOBJ *pco,
+                         XFORMOBJ *pxo, BRUSHOBJ *pbo, POINTL *pptlBrushOrg,
+                         LINEATTRS *plineattrs, MIX mix)
+{
+  (void)pxo;
+  (void)pptlBrushOrg;
+  if (!pso || !ppo) {
+    return FALSE;
+  }
+
+  ENG_PATH *ep = eng_path_find(ppo);
+  if (!ep || !ep->Data.Count) {
+    return TRUE;
+  }
+
+  POLYGONS pg;
+  if (!flatten(&ep->Data, &pg)) {
+    return FALSE;
+  }
+
+  LONG width = 1;
+  if (plineattrs && (plineattrs->fl & LA_GEOMETRIC) &&
+      plineattrs->elWidth.e > 1.0f) {
+    width = (LONG)(plineattrs->elWidth.e + 0.5f);
+    if (width > 64) {
+      width = 64;
+    }
+  }
+
+  ULONG base = 0;
+  for (ULONG p = 0; p < pg.PolygonCount; p++) {
+    ULONG n = pg.Counts[p];
+    if (n >= 2) {
+      ULONG segs = pg.Closed[p] ? n : (n - 1);
+      for (ULONG k = 0; k < segs; k++) {
+        POINT a = pg.Points[base + k];
+        POINT b = pg.Points[base + ((k + 1) % n)];
+        LONG x0 = (a.x + 8) >> 4;
+        LONG y0 = (a.y + 8) >> 4;
+        LONG x1 = (b.x + 8) >> 4;
+        LONG y1 = (b.y + 8) >> 4;
+        if (width <= 1) {
+          EngLineTo(pso, pco, pbo, x0, y0, x1, y1, nullptr, mix);
+        }
+        else {
+          LONG half = width / 2;
+          for (LONG oy = -half; oy <= half; oy++) {
+            for (LONG ox = -half; ox <= half; ox++) {
+              if (ox * ox + oy * oy <= half * half + half) {
+                EngLineTo(pso, pco, pbo, x0 + ox, y0 + oy, x1 + ox, y1 + oy,
+                          nullptr, mix);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    base += n;
+  }
+
+  poly_free(&pg);
+  return TRUE;
+}
+
+BOOL NTAPI EngStrokeAndFillPath(SURFOBJ *pso, PATHOBJ *ppo, CLIPOBJ *pco,
+                                XFORMOBJ *pxo, BRUSHOBJ *pboStroke,
+                                LINEATTRS *plineattrs, BRUSHOBJ *pboFill,
+                                POINTL *pptlBrushOrg, MIX mixFill,
+                                FLONG flOptions)
+{
+  if (!EngFillPath(pso, ppo, pco, pboFill, pptlBrushOrg, mixFill, flOptions)) {
+    return FALSE;
+  }
+
+  return EngStrokePath(pso, ppo, pco, pxo, pboStroke, pptlBrushOrg, plineattrs,
+                       mixFill);
+}
+
+BOOL NTAPI NtGdiPATHOBJ_vGetBounds(PATHOBJ *ppo, PRECTFX user_rectfx)
+{
+  if (!user_rectfx) {
+    return FALSE;
+  }
+
+  RECTFX rfx = {0, 0, 0, 0};
+  UserEnter();
+  ENG_PATH *ep = eng_path_find(ppo);
+  if (ep) {
+    PATHOBJ_vGetBounds(&ep->Path, &rfx);
+  }
+
+  UserLeave();
+  if (!ep) {
+    return FALSE;
+  }
+
+  return NT_SUCCESS(MimeCopyToUser(user_rectfx, &rfx, sizeof(rfx))) ? TRUE
+                                                                    : FALSE;
+}
+
+static BOOLEAN pathobj_enum_start_impl(PATHOBJ *ppo)
+{
+  if (!ppo) {
+    return FALSE;
+  }
+
+  UserEnter();
+  ENG_PATH *ep = eng_path_find(ppo);
+  if (ep) {
+    ep->EnumPos = 0;
+  }
+
+  UserLeave();
+  return ep != nullptr;
+}
+
+static BOOL pathobj_enum_next(PATHOBJ *ppo, PATHDATA *out_pd)
+{
+  *out_pd = (PATHDATA){0, 0, nullptr};
+  if (!ppo) {
+    return FALSE;
+  }
+
+  UserEnter();
+  ENG_PATH *ep = eng_path_find(ppo);
+  BOOL more = FALSE;
+  if (ep && ep->EnumPos < ep->Data.Count) {
+    ULONG start = ep->EnumPos;
+    ULONG end = start + 1;
+    while (end < ep->Data.Count &&
+           (ep->Data.Types[end] & ~PT_CLOSEFIGURE) != PT_MOVETO) {
+      end++;
+    }
+
+    out_pd->flags = PD_BEGINSUBPATH | PD_ENDSUBPATH;
+    if (ep->Data.Types[end - 1] & PT_CLOSEFIGURE) {
+      out_pd->flags |= PD_CLOSEFIGURE;
+    }
+
+    for (ULONG i = start; i < end; i++) {
+      if ((ep->Data.Types[i] & ~PT_CLOSEFIGURE) == PT_BEZIERTO) {
+        out_pd->flags |= PD_BEZIERS;
+        break;
+      }
+    }
+
+    out_pd->count = end - start;
+    out_pd->pptfx = (POINTFIX *)(ep->Data.Points + start);
+    ep->EnumPos = end;
+    more = ep->EnumPos < ep->Data.Count ? TRUE : FALSE;
+  }
+
+  UserLeave();
+  return more;
+}
+
+static BOOL pathobj_enum_clipline_next(PATHOBJ *ppo, ENG_CLIPLINE *cl,
+                                       BOOLEAN *emitted)
+{
+  memset(cl, 0, sizeof(*cl));
+  *emitted = FALSE;
+  if (!ppo) {
+    return FALSE;
+  }
+
+  UserEnter();
+  ENG_PATH *ep = eng_path_find(ppo);
+  BOOL more = FALSE;
+  if (ep) {
+    while (ep->EnumPos + 1 < ep->Data.Count) {
+      ULONG idx = ep->EnumPos++;
+      if ((ep->Data.Types[idx + 1] & ~PT_CLOSEFIGURE) == PT_MOVETO) {
+        continue;
+      }
+
+      POINT a = ep->Data.Points[idx];
+      POINT b = ep->Data.Points[idx + 1];
+      cl->ptfxA = (POINTFIX){a.x, a.y};
+      cl->ptfxB = (POINTFIX){b.x, b.y};
+      cl->lStyleState = 0;
+      LONG dx = (b.x > a.x ? b.x - a.x : a.x - b.x) >> 4;
+      LONG dy = (b.y > a.y ? b.y - a.y : a.y - b.y) >> 4;
+      LONG len = dx > dy ? dx : dy;
+      if (len > 0) {
+        cl->c = 1;
+        cl->arun[0].iStart = 0;
+        cl->arun[0].iStop = len;
+      }
+
+      *emitted = TRUE;
+      more = (ep->EnumPos + 1 < ep->Data.Count) ? TRUE : FALSE;
+      break;
+    }
+  }
+
+  UserLeave();
+  return more;
+}
+
+VOID NTAPI PATHOBJ_vEnumStart(PATHOBJ *ppo)
+{
+  pathobj_enum_start_impl(ppo);
+}
+
+BOOL NTAPI PATHOBJ_bEnum(PATHOBJ *ppo, PATHDATA *ppd)
+{
+  if (!ppd) {
+    return FALSE;
+  }
+
+  return pathobj_enum_next(ppo, ppd);
+}
+
+VOID NTAPI PATHOBJ_vEnumStartClipLines(PATHOBJ *ppo, CLIPOBJ *pco,
+                                       SURFOBJ *pso, LINEATTRS *pla)
+{
+  (void)pco;
+  (void)pso;
+  (void)pla;
+  pathobj_enum_start_impl(ppo);
+}
+
+BOOL NTAPI PATHOBJ_bEnumClipLines(PATHOBJ *ppo, ULONG cb, CLIPLINE *pcl)
+{
+  if (!pcl || cb < sizeof(CLIPLINE)) {
+    return FALSE;
+  }
+
+  ENG_CLIPLINE cl;
+  BOOLEAN emitted = FALSE;
+  BOOL more = pathobj_enum_clipline_next(ppo, &cl, &emitted);
+  if (emitted) {
+    *pcl = cl;
+  }
+
+  return more;
+}
+
+BOOL NTAPI NtGdiPATHOBJ_vEnumStart(PATHOBJ *ppo)
+{
+  return pathobj_enum_start_impl(ppo) ? TRUE : FALSE;
+}
+
+BOOL NTAPI NtGdiPATHOBJ_bEnum(PATHOBJ *ppo, PATHDATA *user_pd)
+{
+  if (!user_pd) {
+    return FALSE;
+  }
+
+  PATHDATA pd;
+  BOOL more = pathobj_enum_next(ppo, &pd);
+  if (!NT_SUCCESS(MimeCopyToUser(user_pd, &pd, sizeof(pd)))) {
+    return FALSE;
+  }
+
+  return more;
+}
+
+BOOL NTAPI NtGdiPATHOBJ_vEnumStartClipLines(PATHOBJ *ppo, CLIPOBJ *pco,
+                                            SURFOBJ *pso, LINEATTRS *pla)
+{
+  (void)pco;
+  (void)pso;
+  (void)pla;
+  return pathobj_enum_start_impl(ppo) ? TRUE : FALSE;
+}
+
+BOOL NTAPI NtGdiPATHOBJ_bEnumClipLines(PATHOBJ *ppo, ULONG cb, PVOID user_pcl)
+{
+  if (!user_pcl || cb < sizeof(ENG_CLIPLINE)) {
+    return FALSE;
+  }
+
+  ENG_CLIPLINE cl;
+  BOOLEAN emitted = FALSE;
+  BOOL more = pathobj_enum_clipline_next(ppo, &cl, &emitted);
+  if (emitted && !NT_SUCCESS(MimeCopyToUser(user_pcl, &cl, sizeof(cl)))) {
+    return FALSE;
+  }
+
+  return more;
+}
+
+BOOL NTAPI NtGdiEngFillPath(SURFOBJ *pso, PATHOBJ *ppo, CLIPOBJ *pco,
+                            BRUSHOBJ *pbo, POINTL *pptlBrushOrg, MIX mix,
+                            FLONG flOptions)
+{
+  if (!path_is_kernel_ptr(pso)) {
+    return FALSE;
+  }
+
+  BRUSHOBJ bo;
+  BRUSHOBJ *pb = (pbo && path_copy_in(&bo, pbo, sizeof(bo))) ? &bo : nullptr;
+  POINTL org;
+  POINTL *porg = (pptlBrushOrg && path_copy_in(&org, pptlBrushOrg, sizeof(org)))
+                     ? &org
+                     : nullptr;
+  CLIPOBJ *pc = (pco && path_is_kernel_ptr(pco)) ? pco : nullptr;
+  UserEnter();
+  BOOL ok = EngFillPath(pso, ppo, pc, pb, porg, mix, flOptions);
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtGdiEngStrokePath(SURFOBJ *pso, PATHOBJ *ppo, CLIPOBJ *pco,
+                              XFORMOBJ *pxo, BRUSHOBJ *pbo,
+                              POINTL *pptlBrushOrg, LINEATTRS *plineattrs,
+                              MIX mix)
+{
+  if (!path_is_kernel_ptr(pso)) {
+    return FALSE;
+  }
+
+  BRUSHOBJ bo;
+  BRUSHOBJ *pb = (pbo && path_copy_in(&bo, pbo, sizeof(bo))) ? &bo : nullptr;
+  POINTL org;
+  POINTL *porg = (pptlBrushOrg && path_copy_in(&org, pptlBrushOrg, sizeof(org)))
+                     ? &org
+                     : nullptr;
+  LINEATTRS la;
+  LINEATTRS *pla = (plineattrs && path_copy_in(&la, plineattrs, sizeof(la)))
+                       ? &la
+                       : nullptr;
+  CLIPOBJ *pc = (pco && path_is_kernel_ptr(pco)) ? pco : nullptr;
+  XFORMOBJ *px = (pxo && path_is_kernel_ptr(pxo)) ? pxo : nullptr;
+  UserEnter();
+  BOOL ok = EngStrokePath(pso, ppo, pc, px, pb, porg, pla, mix);
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtGdiEngStrokeAndFillPath(SURFOBJ *pso, PATHOBJ *ppo, CLIPOBJ *pco,
+                                     XFORMOBJ *pxo, BRUSHOBJ *pboStroke,
+                                     LINEATTRS *plineattrs, BRUSHOBJ *pboFill,
+                                     POINTL *pptlBrushOrg, MIX mixFill,
+                                     FLONG flOptions)
+{
+  if (!path_is_kernel_ptr(pso)) {
+    return FALSE;
+  }
+
+  BRUSHOBJ bo_s, bo_f;
+  BRUSHOBJ *pbs = (pboStroke && path_copy_in(&bo_s, pboStroke, sizeof(bo_s)))
+                      ? &bo_s
+                      : nullptr;
+  BRUSHOBJ *pbf = (pboFill && path_copy_in(&bo_f, pboFill, sizeof(bo_f)))
+                      ? &bo_f
+                      : nullptr;
+  POINTL org;
+  POINTL *porg = (pptlBrushOrg && path_copy_in(&org, pptlBrushOrg, sizeof(org)))
+                     ? &org
+                     : nullptr;
+  LINEATTRS la;
+  LINEATTRS *pla = (plineattrs && path_copy_in(&la, plineattrs, sizeof(la)))
+                       ? &la
+                       : nullptr;
+  CLIPOBJ *pc = (pco && path_is_kernel_ptr(pco)) ? pco : nullptr;
+  XFORMOBJ *px = (pxo && path_is_kernel_ptr(pxo)) ? pxo : nullptr;
+  UserEnter();
+  BOOL ok = EngStrokeAndFillPath(pso, ppo, pc, px, pbs, pla, pbf, porg,
+                                 mixFill, flOptions);
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtGdiEngDeletePath(PATHOBJ *ppo)
+{
+  return eng_delete_path_impl(ppo) ? TRUE : FALSE;
+}

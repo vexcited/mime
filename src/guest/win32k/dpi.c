@@ -689,3 +689,116 @@ BOOL NTAPI NtUserLogicalToPhysicalPoint(HWND hwnd, POINT *point)
 {
     return window_point(hwnd, point, FALSE);
 }
+
+BOOL NTAPI NtUserGetCurrentDpiInfoForWindow(HWND hwnd, PVOID user_info)
+{
+  if (!user_info) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UINT dpi = w ? WndFrameDpi(w) : W32SystemDpi();
+  UserLeave();
+
+  if (!w) {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+    return FALSE;
+  }
+
+  struct {
+    ULONG Dpi;
+    ULONG ScaleFactor;
+    UCHAR Reserved[0x58];
+  } info;
+  memset(&info, 0, sizeof(info));
+  info.Dpi = dpi;
+  info.ScaleFactor = W32MulDiv(dpi, 100, 96);
+
+  if (!NT_SUCCESS(MimeCopyToUser(user_info, &info, sizeof(info)))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtUserEnsureDpiMetricsForDpi(USHORT dpi)
+{
+  if (dpi < 48 || dpi > 960) {
+    return FALSE;
+  }
+
+  UserEnter();
+  MetricsGet(SM_CYCAPTION, dpi);
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtUserEnsureDpiServerInfoForDpi(USHORT dpi)
+{
+  if (dpi < 48 || dpi > 960) {
+    return FALSE;
+  }
+
+  UserEnter();
+  MetricsGet(SM_CXBORDER, dpi);
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtUserEnsureOemBitmapInfoForDpi(USHORT dpi)
+{
+  return dpi >= 48 && dpi <= 960;
+}
+
+ULONG NTAPI NtUserGetActiveProcessesDpis(void)
+{
+  UserEnter();
+  UINT dpi = W32SystemDpi();
+  UserLeave();
+  return dpi;
+}
+
+BOOL NTAPI NtUserIsNonClientDpiScalingEnabled(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  BOOL enabled = w && WndIsTopLevel(w) &&
+                 ((w->Flags & WNDF_NCDPI) ||
+                  w->Awareness == DPI_AWARE_PER_MONITOR_V2);
+  UserLeave();
+  return enabled;
+}
+
+BOOL NTAPI NtUserEnableWindowGDIScaledDpiMessage(HWND hwnd, BOOL enable)
+{
+  (void)enable;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  if (!w) {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+BOOL NTAPI NtUserIsWindowGDIScaledDpiMessageEnabled(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  BOOL ok = w && w->Thread && w->Thread->Process &&
+            w->Thread->Process->DpiGdiScaled;
+  UserLeave();
+  return ok;
+}
+
+int NTAPI NtUserScaleSystemMetricForDPIWithoutCache(int index, UINT dpi)
+{
+  UserEnter();
+  int v = MetricsGet(index, dpi ? dpi : 96u);
+  UserLeave();
+  return v;
+}

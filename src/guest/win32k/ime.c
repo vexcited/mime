@@ -435,3 +435,313 @@ done:
     UserLeave();
     return result;
 }
+
+typedef struct IMC_OBJECT {
+  HANDLE Handle;
+  W32THREAD *Thread;
+  W32PROCESS *Process;
+  ULONG_PTR ClientImc;
+  HWND OwnerWnd;
+  BOOLEAN InUse;
+} IMC_OBJECT;
+
+#define IME_MAX_IMCS 256u
+static IMC_OBJECT g_imcs[IME_MAX_IMCS];
+static ULONG g_imc_seq = 1u;
+static BOOLEAN g_ime_show_status;
+static UCHAR g_ime_info_ex[0x180];
+static BOOLEAN g_ime_info_ex_valid;
+
+static IMC_OBJECT *imc_lookup(HANDLE himc)
+{
+  ULONG_PTR v = (ULONG_PTR)himc;
+  if (!v) {
+    return nullptr;
+  }
+
+  for (ULONG i = 0; i < IME_MAX_IMCS; i++) {
+    if (g_imcs[i].InUse && g_imcs[i].Handle == himc) {
+      return &g_imcs[i];
+    }
+  }
+
+  return nullptr;
+}
+
+HANDLE NTAPI NtUserCreateInputContext(ULONG_PTR client_imc)
+{
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  HANDLE h = nullptr;
+
+  if (t) {
+    for (ULONG i = 0; i < IME_MAX_IMCS; i++) {
+      if (!g_imcs[i].InUse) {
+        ULONG idx = i + 1u;
+        g_imcs[i].InUse = TRUE;
+        g_imcs[i].Handle =
+            (HANDLE)(ULONG_PTR)((g_imc_seq++ << 16) | (idx & 0xFFFFu));
+        g_imcs[i].Thread = t;
+        g_imcs[i].Process = t->Process;
+        g_imcs[i].ClientImc = client_imc;
+        g_imcs[i].OwnerWnd = nullptr;
+        h = g_imcs[i].Handle;
+        if (!t->DefaultImc) {
+          t->DefaultImc = h;
+        }
+        break;
+      }
+    }
+  }
+
+  UserLeave();
+  return h;
+}
+
+BOOL NTAPI NtUserDestroyInputContext(HANDLE himc)
+{
+  UserEnter();
+  IMC_OBJECT *obj = imc_lookup(himc);
+  BOOL ok = FALSE;
+
+  if (obj) {
+    if (obj->Thread && obj->Thread->DefaultImc == himc) {
+      obj->Thread->DefaultImc = nullptr;
+    }
+    memset(obj, 0, sizeof(*obj));
+    ok = TRUE;
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserUpdateInputContext(HANDLE himc, ULONG type, ULONG_PTR value)
+{
+  UserEnter();
+  IMC_OBJECT *obj = imc_lookup(himc);
+  BOOL ok = FALSE;
+
+  if (obj) {
+    if (type == 0u) {
+      obj->ClientImc = value;
+      ok = TRUE;
+    }
+    else if (type == 1u) {
+      obj->OwnerWnd = (HWND)value;
+      ok = TRUE;
+    }
+    else {
+      ok = TRUE;
+    }
+  }
+
+  UserLeave();
+  return ok;
+}
+
+ULONG_PTR NTAPI NtUserQueryInputContext(HANDLE himc, ULONG info)
+{
+  UserEnter();
+  IMC_OBJECT *obj = imc_lookup(himc);
+  ULONG_PTR res = 0;
+
+  if (obj) {
+    switch (info) {
+      case 0:
+        res = obj->Process ? (ULONG_PTR)obj->Process->Pid : 0;
+        break;
+      case 1:
+        res = obj->Thread ? (ULONG_PTR)obj->Thread->Tid : 0;
+        break;
+      case 2:
+        res = obj->Thread ? (ULONG_PTR)obj->Thread->DefaultImc : 0;
+        break;
+      case 3:
+        res = obj->ClientImc;
+        break;
+    }
+  }
+
+  UserLeave();
+  return res;
+}
+
+extern BOOL NTAPI NtUserSetProp(HWND hwnd, ATOM atom, HANDLE data);
+
+DWORD NTAPI NtUserAssociateInputContext(HWND hwnd, HANDLE himc, ULONG flags)
+{
+  (void)flags;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  ATOM atom = w ? AtomAdd(L"ImmContext") : 0;
+  UserLeave();
+
+  if (!w) {
+    return 2u;
+  }
+
+  if (atom) {
+    NtUserSetProp(hwnd, atom, himc ? himc : (HANDLE)1);
+  }
+
+  return 0u;
+}
+
+NTSTATUS NTAPI NtUserBuildHimcList(DWORD tid, ULONG count, HANDLE *user_out,
+                                   ULONG *user_needed)
+{
+  UserEnter();
+  W32THREAD *self = W32GetThread();
+  W32THREAD *target =
+      tid ? W32LookupThread((HANDLE)(ULONG_PTR)tid) : self;
+  ULONG found = 0;
+  HANDLE list[IME_MAX_IMCS];
+
+  for (ULONG i = 0; i < IME_MAX_IMCS; i++) {
+    if (!g_imcs[i].InUse) {
+      continue;
+    }
+    if (tid && g_imcs[i].Thread != target) {
+      continue;
+    }
+    if (!tid && self && g_imcs[i].Process != self->Process) {
+      continue;
+    }
+    list[found++] = g_imcs[i].Handle;
+  }
+
+  UserLeave();
+
+  if (user_needed &&
+      !NT_SUCCESS(MimeCopyToUser(user_needed, &found, sizeof(found)))) {
+    return STATUS_ACCESS_VIOLATION;
+  }
+
+  if (found > count) {
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+
+  if (found && user_out &&
+      !NT_SUCCESS(MimeCopyToUser(user_out, list, found * sizeof(HANDLE)))) {
+    return STATUS_ACCESS_VIOLATION;
+  }
+
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtUserDisableThreadIme(DWORD tid)
+{
+  UserEnter();
+  if (tid == 0xFFFFFFFFu) {
+    W32PROCESS *p = W32GetProcess();
+    for (W32THREAD *t = W32NextThread(nullptr); t; t = W32NextThread(t)) {
+      if (t->Process == p) {
+        t->ImeDisabled = TRUE;
+      }
+    }
+  }
+  else {
+    W32THREAD *t =
+        tid ? W32LookupThread((HANDLE)(ULONG_PTR)tid) : W32GetThread();
+    if (t) {
+      t->ImeDisabled = TRUE;
+    }
+  }
+  UserLeave();
+  return TRUE;
+}
+
+DWORD NTAPI NtUserGetAppImeLevel(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  DWORD level = (w && w->Thread && w->Thread->Process)
+                    ? w->Thread->Process->AppImeLevel
+                    : 0;
+  UserLeave();
+  return level;
+}
+
+BOOL NTAPI NtUserSetAppImeLevel(HWND hwnd, DWORD level)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  BOOL ok = FALSE;
+
+  if (w && w->Thread && w->Thread->Process) {
+    w->Thread->Process->AppImeLevel = level;
+    ok = TRUE;
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserGetIMEShowStatus(void)
+{
+  return g_ime_show_status;
+}
+
+BOOL NTAPI NtUserCheckImeShowStatusInThread(HWND hwnd)
+{
+  (void)hwnd;
+  return g_ime_show_status;
+}
+
+BOOL NTAPI NtUserBroadcastImeShowStatusChange(HWND hwnd, BOOL show)
+{
+  (void)hwnd;
+  g_ime_show_status = show != FALSE;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserGetImeInfoEx(PVOID user_info, ULONG type)
+{
+  (void)type;
+  if (!user_info || !g_ime_info_ex_valid) {
+    return FALSE;
+  }
+
+  return NT_SUCCESS(MimeCopyToUser(user_info, g_ime_info_ex,
+                                   sizeof(g_ime_info_ex)));
+}
+
+BOOL NTAPI NtUserSetImeInfoEx(const PVOID user_info)
+{
+  if (!user_info) {
+    return FALSE;
+  }
+
+  if (!NT_SUCCESS(MimeCopyFromUser(g_ime_info_ex, user_info,
+                                   sizeof(g_ime_info_ex)))) {
+    return FALSE;
+  }
+
+  g_ime_info_ex_valid = TRUE;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetImeOwnerWindow(HWND ime_wnd, HWND owner_wnd)
+{
+  UserEnter();
+  WND *ime = WndLookup(ime_wnd);
+  WND *owner = owner_wnd ? WndLookup(owner_wnd) : nullptr;
+  BOOL ok = FALSE;
+
+  if (ime) {
+    *WndEdit(ime, Owner) = owner;
+    if (ime->Thread) {
+      ime->Thread->DefaultImeWnd = ime_wnd;
+    }
+    ok = TRUE;
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserUpdatePerUserImmEnabling(void)
+{
+  return TRUE;
+}

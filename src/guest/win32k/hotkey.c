@@ -131,3 +131,29 @@ BOOLEAN HotkeyInput(const MimeInputEvent *ev)
     }
     return FALSE;
 }
+
+BOOL NTAPI NtUserUnregisterHotKey(HWND hwnd, int id)
+{
+  UserEnter();
+  BOOL ok = HotkeyUnregister(W32GetThread(), hwnd, id);
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserShellRegisterHotKey(HWND hwnd, int id, UINT modifiers, UINT vk,
+                                     PVOID reserved)
+{
+  (void)reserved;
+  UserEnter();
+  BOOL ok = HotkeyRegister(W32GetThread(), hwnd, id, modifiers, vk);
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserRegisterHotKey(HWND hwnd, int id, UINT modifiers, UINT vk)
+{
+  UserEnter();
+  BOOL ok = HotkeyRegister(W32GetThread(), hwnd, id, modifiers, vk);
+  UserLeave();
+  return ok;
+}

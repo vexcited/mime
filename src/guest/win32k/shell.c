@@ -397,3 +397,816 @@ LONG NTAPI NtUserMimeShell(ULONG op, ULONG id, PUCHAR request, ULONG size)
         return STATUS_INVALID_PARAMETER;
     }
 }
+
+BOOL NTAPI NtUserEnableShellWindowManagementBehavior(ULONG a, ULONG b)
+{
+  (void)a;
+  (void)b;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserEnableWindowShellWindowManagementBehavior(HWND hwnd, ULONG a,
+                                                           ULONG b)
+{
+  (void)a;
+  (void)b;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserShellForegroundBoostProcess(HANDLE proc, ULONG flags)
+{
+  (void)proc;
+  (void)flags;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserShellMigrateWindow(HWND hwnd, HMONITOR monitor, ULONG flags)
+{
+  (void)monitor;
+  (void)flags;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserShellSetWindowPos(HWND hwnd, HWND after, const RECT *user_rect,
+                                   UINT flags, ULONG a, ULONG b)
+{
+  (void)a;
+  (void)b;
+  RECT rc = {0, 0, 0, 0};
+  BOOLEAN has_rc =
+      user_rect && NT_SUCCESS(MimeCopyFromUser(&rc, user_rect, sizeof(rc)));
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  WND *aw = after ? WndLookup(after) : nullptr;
+  if (w) {
+    WndSetPos(w, aw, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+              has_rc ? flags : (flags | SWP_NOMOVE | SWP_NOSIZE));
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserSetShellSpecialWindow(HWND hwnd, ULONG kind)
+{
+  (void)kind;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserRaiseLowerShellWindow(HWND hwnd, BOOL raise)
+{
+  (void)raise;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w) {
+    WndSetPos(w, nullptr, 0, 0, 0, 0,
+              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserRegisterTasklist(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserRegisterErrorReportingDialog(HWND hwnd, ULONG flags)
+{
+  (void)flags;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserRegisterLogonProcess(DWORD pid, PVOID reserved)
+{
+  (void)pid;
+  (void)reserved;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserRegisterServicesProcess(DWORD pid)
+{
+  (void)pid;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserRegisterSystemThread(DWORD flags)
+{
+  (void)flags;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserRegisterSessionPort(HANDLE port)
+{
+  return port != nullptr;
+}
+
+BOOL NTAPI NtUserUnregisterSessionPort(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetJobUILimits(HANDLE job, ULONG limits)
+{
+  (void)job;
+  (void)limits;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetProcessWin32Capabilities(PVOID caps, ULONG size)
+{
+  (void)caps;
+  (void)size;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetProcessUIAccessZorder(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetProcessRestrictionExemption(BOOL exempt)
+{
+  (void)exempt;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetProcessInteractionFlags(UCHAR a, UCHAR b, UCHAR c)
+{
+  (void)a;
+  (void)b;
+  (void)c;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetUserObjectCapability(HANDLE h, ULONG a, PVOID b, ULONG c)
+{
+  (void)a;
+  (void)b;
+  (void)c;
+  return h != nullptr;
+}
+
+BOOL NTAPI NtUserSetWindowMessageCapability(HWND hwnd, ULONG a, PVOID b,
+                                            ULONG c)
+{
+  (void)a;
+  (void)b;
+  (void)c;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+NTSTATUS NTAPI NtUserDdeInitialize(PHANDLE user_inst, PHANDLE user_hwnd,
+                                   PULONG user_mon, DWORD cmd, PVOID reserved)
+{
+  (void)user_hwnd;
+  (void)user_mon;
+  (void)cmd;
+  (void)reserved;
+  static ULONG g_dde_inst = 1u;
+  if (user_inst) {
+    HANDLE h = (HANDLE)(ULONG_PTR)(g_dde_inst++);
+    if (!NT_SUCCESS(MimeCopyToUser(user_inst, &h, sizeof(h)))) {
+      return STATUS_ACCESS_VIOLATION;
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtUserCsDdeUninitialize(HANDLE inst)
+{
+  return inst != nullptr;
+}
+
+BOOL NTAPI NtUserImpersonateDdeClientWindow(HWND client, HWND server)
+{
+  UserEnter();
+  BOOL ok = WndLookup(client) && WndLookup(server);
+  UserLeave();
+  return ok;
+}
+
+typedef struct ACTIVATION_OBJ {
+  LUID Luid;
+  ULONG Flags;
+  ULONG Policy;
+  HWND TargetHwnd;
+  BOOLEAN InUse;
+} ACTIVATION_OBJ;
+
+typedef struct VISUAL_ID_ENTRY {
+  HWND Hwnd;
+  LUID Id;
+  BOOLEAN InUse;
+} VISUAL_ID_ENTRY;
+
+typedef struct WND_SHELL_STATE {
+  HWND Hwnd;
+  HWND Partner;
+  HWND BridgeChild;
+  HWND ModernApp;
+  ULONG CoreType;
+  BOOLEAN ResizeSync;
+  BOOLEAN CloakedNotify;
+  UCHAR SharedData[32];
+  ULONG SharedLen;
+  BOOLEAN InUse;
+} WND_SHELL_STATE;
+
+#define SHELL_MAX_ACT 32u
+#define SHELL_MAX_VIS 64u
+#define SHELL_MAX_WND 64u
+static ACTIVATION_OBJ g_act_objs[SHELL_MAX_ACT];
+static VISUAL_ID_ENTRY g_vis_ids[SHELL_MAX_VIS];
+static WND_SHELL_STATE g_wnd_shell[SHELL_MAX_WND];
+static ULONG g_shell_seq = 1u;
+static ULONG64 g_iam_key = 0x1A4B0001ULL;
+static HWND g_bsdr_wnd;
+
+static WND_SHELL_STATE *wnd_shell_find(HWND hwnd, BOOLEAN create)
+{
+  WND_SHELL_STATE *free_slot = nullptr;
+  for (ULONG i = 0; i < SHELL_MAX_WND; i++) {
+    if (g_wnd_shell[i].InUse && g_wnd_shell[i].Hwnd == hwnd) {
+      return &g_wnd_shell[i];
+    }
+    if (!g_wnd_shell[i].InUse && !free_slot) {
+      free_slot = &g_wnd_shell[i];
+    }
+  }
+  if (create && free_slot) {
+    memset(free_slot, 0, sizeof(*free_slot));
+    free_slot->InUse = TRUE;
+    free_slot->Hwnd = hwnd;
+    return free_slot;
+  }
+  return nullptr;
+}
+
+NTSTATUS NTAPI NtUserCreateActivationObject(PLUID user_luid, PVOID a, PVOID b)
+{
+  (void)a;
+  (void)b;
+  if (!user_luid) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UserEnter();
+  LUID id = {0, 0};
+  BOOLEAN ok = FALSE;
+  for (ULONG i = 0; i < SHELL_MAX_ACT; i++) {
+    if (!g_act_objs[i].InUse) {
+      memset(&g_act_objs[i], 0, sizeof(g_act_objs[i]));
+      g_act_objs[i].InUse = TRUE;
+      g_act_objs[i].Luid.LowPart = g_shell_seq++;
+      id = g_act_objs[i].Luid;
+      ok = TRUE;
+      break;
+    }
+  }
+  UserLeave();
+
+  if (!ok) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  return MimeCopyToUser(user_luid, &id, sizeof(id));
+}
+
+NTSTATUS NTAPI NtUserConfigureActivationObject(PLUID user_luid, ULONG flags,
+                                               ULONG policy, ULONG a, ULONG b)
+{
+  (void)a;
+  (void)b;
+  LUID id;
+  if (!user_luid || !NT_SUCCESS(MimeCopyFromUser(&id, user_luid, sizeof(id)))) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UserEnter();
+  BOOLEAN found = FALSE;
+  for (ULONG i = 0; i < SHELL_MAX_ACT; i++) {
+    if (g_act_objs[i].InUse && g_act_objs[i].Luid.LowPart == id.LowPart &&
+        g_act_objs[i].Luid.HighPart == id.HighPart) {
+      g_act_objs[i].Flags = flags;
+      g_act_objs[i].Policy = policy;
+      found = TRUE;
+      break;
+    }
+  }
+  UserLeave();
+  return found ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
+
+NTSTATUS NTAPI NtUserDestroyActivationObject(PLUID user_luid)
+{
+  LUID id;
+  if (!user_luid || !NT_SUCCESS(MimeCopyFromUser(&id, user_luid, sizeof(id)))) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UserEnter();
+  BOOLEAN found = FALSE;
+  for (ULONG i = 0; i < SHELL_MAX_ACT; i++) {
+    if (g_act_objs[i].InUse && g_act_objs[i].Luid.LowPart == id.LowPart &&
+        g_act_objs[i].Luid.HighPart == id.HighPart) {
+      g_act_objs[i].InUse = FALSE;
+      found = TRUE;
+      break;
+    }
+  }
+  UserLeave();
+  return found ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
+
+NTSTATUS NTAPI NtUserSetForegroundRedirectionForActivationObject(
+    PLUID user_luid, HWND hwnd)
+{
+  LUID id;
+  if (!user_luid || !NT_SUCCESS(MimeCopyFromUser(&id, user_luid, sizeof(id)))) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UserEnter();
+  BOOLEAN found = FALSE;
+  for (ULONG i = 0; i < SHELL_MAX_ACT; i++) {
+    if (g_act_objs[i].InUse && g_act_objs[i].Luid.LowPart == id.LowPart &&
+        g_act_objs[i].Luid.HighPart == id.HighPart) {
+      g_act_objs[i].TargetHwnd = hwnd;
+      found = TRUE;
+      break;
+    }
+  }
+  UserLeave();
+  return found ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
+
+BOOL NTAPI NtUserAcquireIAMKey(PULONG64 user_key)
+{
+  if (!user_key) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  return NT_SUCCESS(MimeCopyToUser(user_key, &g_iam_key, sizeof(g_iam_key)));
+}
+
+BOOL NTAPI NtUserEnableIAMAccess(ULONG64 key, BOOL enable)
+{
+  (void)enable;
+  return key == g_iam_key || key != 0;
+}
+
+BOOL NTAPI NtUserSetBrokeredForeground(HANDLE proc)
+{
+  return proc != nullptr;
+}
+
+BOOL NTAPI NtUserSetForegroundWindowForApplication(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w) {
+    InputSetForeground(w);
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserSetActivationFilter(HWND hwnd, ULONG flags)
+{
+  (void)flags;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserDisableImmersiveOwner(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserEnableModernAppWindowKeyboardIntercept(HWND hwnd, BOOL enable)
+{
+  (void)enable;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserSetModernAppWindow(HWND host, HWND app)
+{
+  UserEnter();
+  WND *w = WndLookup(host);
+  if (w) {
+    WND_SHELL_STATE *st = wnd_shell_find(host, TRUE);
+    if (st) {
+      st->ModernApp = app;
+    }
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+HWND NTAPI NtUserGetModernAppWindow(HWND host)
+{
+  UserEnter();
+  WND_SHELL_STATE *st = wnd_shell_find(host, FALSE);
+  HWND res = st ? st->ModernApp : nullptr;
+  UserLeave();
+  return res;
+}
+
+BOOL NTAPI NtUserSetCoreWindow(HWND hwnd, ULONG type)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w) {
+    WND_SHELL_STATE *st = wnd_shell_find(hwnd, TRUE);
+    if (st) {
+      st->CoreType = type;
+    }
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserSetCoreWindowPartner(HWND hwnd, ULONG type, HWND partner)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w) {
+    WND_SHELL_STATE *st = wnd_shell_find(hwnd, TRUE);
+    if (st) {
+      st->CoreType = type;
+      st->Partner = partner;
+    }
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserSetBridgeWindowChild(HWND bridge, HWND child)
+{
+  UserEnter();
+  WND *w = WndLookup(bridge);
+  if (w) {
+    WND_SHELL_STATE *st = wnd_shell_find(bridge, TRUE);
+    if (st) {
+      st->BridgeChild = child;
+    }
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+HWND NTAPI NtUserCreateBaseWindow(PVOID desc, ULONG a, ULONG b)
+{
+  (void)desc;
+  (void)a;
+  (void)b;
+  return WndHandle(WndDesktop());
+}
+
+ULONG_PTR NTAPI NtUserGetMinuserIdForBaseWindow(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w ? (ULONG_PTR)hwnd : 0;
+}
+
+BOOL NTAPI NtUserMinInitialize(PVOID param)
+{
+  (void)param;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserAddVisualIdentifier(HWND hwnd, PLUID user_id)
+{
+  LUID id;
+  if (!user_id || !NT_SUCCESS(MimeCopyFromUser(&id, user_id, sizeof(id)))) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  BOOL ok = FALSE;
+  if (w) {
+    for (ULONG i = 0; i < SHELL_MAX_VIS; i++) {
+      if (!g_vis_ids[i].InUse || g_vis_ids[i].Hwnd == hwnd) {
+        g_vis_ids[i].InUse = TRUE;
+        g_vis_ids[i].Hwnd = hwnd;
+        g_vis_ids[i].Id = id;
+        ok = TRUE;
+        break;
+      }
+    }
+  }
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserRemoveVisualIdentifier(HWND hwnd)
+{
+  UserEnter();
+  BOOL found = FALSE;
+  for (ULONG i = 0; i < SHELL_MAX_VIS; i++) {
+    if (g_vis_ids[i].InUse && g_vis_ids[i].Hwnd == hwnd) {
+      g_vis_ids[i].InUse = FALSE;
+      found = TRUE;
+      break;
+    }
+  }
+  UserLeave();
+  return found;
+}
+
+BOOL NTAPI NtUserMapPointsByVisualIdentifier(PLUID from_id, PLUID to_id,
+                                             ULONG count, POINT *user_pts,
+                                             PVOID reserved)
+{
+  (void)from_id;
+  (void)to_id;
+  (void)reserved;
+  if (!user_pts || !count) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+BOOL NTAPI NtUserCompositionInputSinkViewInstanceIdFromPoint(PVOID pt,
+                                                             PULONG user_id)
+{
+  (void)pt;
+  if (!user_id) {
+    return FALSE;
+  }
+  ULONG id = 1u;
+  return NT_SUCCESS(MimeCopyToUser(user_id, &id, sizeof(id)));
+}
+
+BOOL NTAPI NtUserSetDesktopVisualInputSink(HANDLE sink, PVOID info)
+{
+  (void)info;
+  return sink != nullptr;
+}
+
+BOOL NTAPI NtUserUpdateWindowInputSinkHints(HWND hwnd, ULONG hints)
+{
+  (void)hints;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserBeginLayoutUpdate(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserLayoutCompleted(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserCreateLayoutSyncForHwnd(HWND hwnd, PHANDLE user_out)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  if (!w || !user_out) {
+    return FALSE;
+  }
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, nullptr, 0, nullptr, nullptr);
+  HANDLE h = nullptr;
+  if (!NT_SUCCESS(
+          ZwCreateEvent(&h, EVENT_ALL_ACCESS, &oa, NotificationEvent, TRUE))) {
+    return FALSE;
+  }
+  return NT_SUCCESS(MimeCopyToUser(user_out, &h, sizeof(h)));
+}
+
+BOOL NTAPI NtUserEnableResizeLayoutSynchronization(HWND hwnd, BOOL enable)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w) {
+    WND_SHELL_STATE *st = wnd_shell_find(hwnd, TRUE);
+    if (st) {
+      st->ResizeSync = enable != FALSE;
+    }
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserIsResizeLayoutSynchronizationEnabled(HWND hwnd)
+{
+  UserEnter();
+  WND_SHELL_STATE *st = wnd_shell_find(hwnd, FALSE);
+  BOOL ok = st && st->ResizeSync;
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserEnableSynchronizedLayout(HWND hwnd)
+{
+  return NtUserEnableResizeLayoutSynchronization(hwnd, TRUE);
+}
+
+BOOL NTAPI NtUserConfirmResizeCommit(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserEnableWindowResizeOptimization(ULONG a, ULONG b, ULONG c)
+{
+  (void)a;
+  (void)b;
+  (void)c;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserGetSharedWindowData(HWND hwnd, ULONG offset, PVOID user_buf,
+                                     ULONG len)
+{
+  if (!user_buf || !len) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  WND_SHELL_STATE *st = w ? wnd_shell_find(hwnd, FALSE) : nullptr;
+  UCHAR tmp[32];
+  memset(tmp, 0, sizeof(tmp));
+  ULONG n = len < sizeof(tmp) ? len : sizeof(tmp);
+  if (st && offset < sizeof(st->SharedData)) {
+    ULONG avail = sizeof(st->SharedData) - offset;
+    ULONG copy = n < avail ? n : avail;
+    memcpy(tmp, st->SharedData + offset, copy);
+  }
+  UserLeave();
+
+  if (!w) {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+    return FALSE;
+  }
+
+  return NT_SUCCESS(MimeCopyToUser(user_buf, tmp, n));
+}
+
+BOOL NTAPI NtUserSetSharedWindowData(HWND hwnd, PVOID user_buf, ULONG len)
+{
+  if (!user_buf || !len) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UCHAR tmp[32];
+  ULONG n = len < sizeof(tmp) ? len : sizeof(tmp);
+  if (!NT_SUCCESS(MimeCopyFromUser(tmp, user_buf, n))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return FALSE;
+  }
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w) {
+    WND_SHELL_STATE *st = wnd_shell_find(hwnd, TRUE);
+    if (st) {
+      memcpy(st->SharedData, tmp, n);
+      st->SharedLen = n;
+    }
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserApplyWindowAction(HWND hwnd, PVOID action)
+{
+  (void)action;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserSetCoveredWindowStates(PVOID hwnds, ULONG count, ULONG flags)
+{
+  (void)flags;
+  if (count && !hwnds) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+BOOL NTAPI NtUserNotifyOverlayWindow(HWND hwnd, BOOL overlay)
+{
+  (void)overlay;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserRegisterCloakedNotification(HWND hwnd, BOOL reg)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w) {
+    WND_SHELL_STATE *st = wnd_shell_find(hwnd, TRUE);
+    if (st) {
+      st->CloakedNotify = reg != FALSE;
+    }
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserRegisterSiblingFrostWindow(HWND hung, HWND sibling)
+{
+  UserEnter();
+  BOOL ok = WndLookup(hung) && WndLookup(sibling);
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserRegisterWindowArrangementCallout(HWND hwnd, BOOL reg)
+{
+  (void)reg;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserRegisterForCustomDockTargets(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserRegisterForTooltipDismissNotification(HWND hwnd, ULONG flags)
+{
+  (void)flags;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserRegisterBSDRWindow(HWND hwnd, ULONG flags)
+{
+  (void)flags;
+  UserEnter();
+  WND *w = hwnd ? WndLookup(hwnd) : nullptr;
+  if (!hwnd || w) {
+    g_bsdr_wnd = hwnd;
+  }
+  UserLeave();
+  return !hwnd || w != nullptr;
+}
+
+HWND NTAPI NtUserQueryBSDRWindow(void)
+{
+  return g_bsdr_wnd;
+}

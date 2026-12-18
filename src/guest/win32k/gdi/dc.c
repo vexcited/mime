@@ -2296,3 +2296,929 @@ BOOL NTAPI NtGdiSetIcmMode(HDC hdc, ULONG kind, ULONG mode)
     UserLeave();
     return ok;
 }
+
+#define GETPRINTINGOFFSET_ESC 13
+#define GETSCALINGFACTOR_ESC 14
+
+static volatile LONG g_next_doc_job_id = 1;
+
+HBRUSH NTAPI NtGdiSetBrushAttributes(HBRUSH hbr, DWORD flags)
+{
+  UserEnter();
+  BRUSH *b = (BRUSH *)GdiLookup(hbr, GDI_TYPE_BRUSH);
+  if (b) {
+    b->Attributes |= flags;
+  }
+
+  UserLeave();
+  return b ? hbr : nullptr;
+}
+
+HBRUSH NTAPI NtGdiClearBrushAttributes(HBRUSH hbr, DWORD flags)
+{
+  UserEnter();
+  BRUSH *b = (BRUSH *)GdiLookup(hbr, GDI_TYPE_BRUSH);
+  if (b) {
+    b->Attributes &= ~flags;
+  }
+
+  UserLeave();
+  return b ? hbr : nullptr;
+}
+
+BOOL NTAPI NtGdiGetColorAdjustment(HDC hdc, COLORADJUSTMENT *user_ca)
+{
+  if (!user_ca) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  COLORADJUSTMENT ca;
+  memset(&ca, 0, sizeof(ca));
+  BOOL ok = dc != nullptr;
+  if (dc) {
+    if (dc->HasColorAdj) {
+      ca = dc->ColorAdj;
+    }
+    else {
+      ca.caSize = sizeof(COLORADJUSTMENT);
+      ca.caFlags = 0;
+      ca.caIlluminantIndex = 0;
+      ca.caRedGamma = 10000;
+      ca.caGreenGamma = 10000;
+      ca.caBlueGamma = 10000;
+      ca.caReferenceBlack = 0;
+      ca.caReferenceWhite = 10000;
+      ca.caContrast = 0;
+      ca.caBrightness = 0;
+      ca.caColorfulness = 0;
+      ca.caRedGreenTint = 0;
+    }
+  }
+
+  UserLeave();
+  if (!ok) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  return NT_SUCCESS(MimeCopyToUser(user_ca, &ca, sizeof(ca))) ? TRUE : FALSE;
+}
+
+BOOL NTAPI NtGdiSetColorAdjustment(HDC hdc, const COLORADJUSTMENT *user_ca)
+{
+  COLORADJUSTMENT ca;
+  if (!user_ca || !NT_SUCCESS(MimeCopyFromUser(&ca, user_ca, sizeof(ca)))) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  if (ca.caSize != sizeof(COLORADJUSTMENT) ||
+      ca.caRedGamma < 2500 || ca.caRedGamma > 65000 ||
+      ca.caGreenGamma < 2500 || ca.caGreenGamma > 65000 ||
+      ca.caBlueGamma < 2500 || ca.caBlueGamma > 65000 ||
+      ca.caReferenceBlack > 4000 ||
+      ca.caReferenceWhite < 6000 || ca.caReferenceWhite > 10000 ||
+      ca.caContrast < -100 || ca.caContrast > 100 ||
+      ca.caBrightness < -100 || ca.caBrightness > 100 ||
+      ca.caColorfulness < -100 || ca.caColorfulness > 100 ||
+      ca.caRedGreenTint < -100 || ca.caRedGreenTint > 100) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  if (dc) {
+    dc->ColorAdj = ca;
+    dc->HasColorAdj = TRUE;
+  }
+
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtGdiCancelDC(HDC hdc)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  if (dc) {
+    dc->Printing = FALSE;
+    dc->InPage = FALSE;
+  }
+
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+ULONG NTAPI NtGdiEnumObjects(HDC hdc, int type, ULONG cj_buf, PVOID user_buf)
+{
+  if ((user_buf == nullptr) != (cj_buf == 0)) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  if (type != OBJ_PEN && type != OBJ_BRUSH) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return 0;
+  }
+
+  if (type == OBJ_PEN) {
+    static const LOGPEN pens[6] = {
+      {PS_SOLID, {1, 0}, RGB(0, 0, 0)},
+      {PS_DASH, {1, 0}, RGB(0, 0, 0)},
+      {PS_DOT, {1, 0}, RGB(0, 0, 0)},
+      {PS_DASHDOT, {1, 0}, RGB(0, 0, 0)},
+      {PS_DASHDOTDOT, {1, 0}, RGB(0, 0, 0)},
+      {PS_SOLID, {1, 0}, RGB(255, 255, 255)},
+    };
+    if (!user_buf) {
+      return 6;
+    }
+
+    ULONG max_n = cj_buf / (ULONG)sizeof(LOGPEN);
+    ULONG n = max_n < 6 ? max_n : 6;
+    if (n && !NT_SUCCESS(MimeCopyToUser(user_buf, pens,
+                                        (SIZE_T)n * sizeof(LOGPEN)))) {
+      return 0;
+    }
+
+    return n;
+  }
+
+  static const LOGBRUSH brushes[11] = {
+    {BS_SOLID, RGB(0, 0, 0), 0},
+    {BS_SOLID, RGB(64, 64, 64), 0},
+    {BS_SOLID, RGB(128, 128, 128), 0},
+    {BS_SOLID, RGB(192, 192, 192), 0},
+    {BS_SOLID, RGB(255, 255, 255), 0},
+    {BS_HATCHED, RGB(0, 0, 0), 0},
+    {BS_HATCHED, RGB(0, 0, 0), 1},
+    {BS_HATCHED, RGB(0, 0, 0), 2},
+    {BS_HATCHED, RGB(0, 0, 0), 3},
+    {BS_HATCHED, RGB(0, 0, 0), 4},
+    {BS_HATCHED, RGB(0, 0, 0), 5},
+  };
+  if (!user_buf) {
+    return 11;
+  }
+
+  ULONG max_n = cj_buf / (ULONG)sizeof(LOGBRUSH);
+  ULONG n = max_n < 11 ? max_n : 11;
+  if (n && !NT_SUCCESS(MimeCopyToUser(user_buf, brushes,
+                                      (SIZE_T)n * sizeof(LOGBRUSH)))) {
+    return 0;
+  }
+
+  return n;
+}
+
+BOOL NTAPI NtGdiMakeInfoDC(HDC hdc, BOOL set)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  if (dc) {
+    if (set) {
+      dc->Flags |= DC_INFO;
+    }
+    else {
+      dc->Flags &= ~DC_INFO;
+    }
+  }
+
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtGdiResetDC(HDC hdc, const void *user_dm, BOOL *user_banding,
+                        PVOID driver_info, PVOID umpd)
+{
+  (void)user_dm;
+  (void)driver_info;
+  (void)umpd;
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  if (dc) {
+    DcResetState(dc);
+    DcSelectDefaults(dc);
+    DcAttrDirty(dc);
+  }
+
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  if (user_banding) {
+    BOOL banding = FALSE;
+    if (!NT_SUCCESS(MimeCopyToUser(user_banding, &banding, sizeof(banding)))) {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+int NTAPI NtGdiStartDoc(HDC hdc, const DOCINFOW *user_di, BOOL *user_banding,
+                        int job)
+{
+  if (user_di) {
+    DOCINFOW di;
+    if (!NT_SUCCESS(MimeCopyFromUser(&di, user_di, sizeof(di)))) {
+      W32SetLastError(ERROR_INVALID_PARAMETER);
+      return SP_ERROR;
+    }
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  int job_id = SP_ERROR;
+  if (dc) {
+    job_id = job > 0 ? job
+                     : (int)__atomic_add_fetch(&g_next_doc_job_id, 1,
+                                               __ATOMIC_RELAXED);
+    dc->DocJobId = job_id;
+    dc->Printing = TRUE;
+    dc->InPage = FALSE;
+  }
+
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return SP_ERROR;
+  }
+
+  if (user_banding) {
+    BOOL banding = FALSE;
+    if (!NT_SUCCESS(MimeCopyToUser(user_banding, &banding, sizeof(banding)))) {
+      return SP_ERROR;
+    }
+  }
+
+  return job_id;
+}
+
+int NTAPI NtGdiEndDoc(HDC hdc)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  int res = SP_ERROR;
+  if (dc) {
+    dc->Printing = FALSE;
+    dc->InPage = FALSE;
+    res = 1;
+  }
+
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+  }
+
+  return res;
+}
+
+int NTAPI NtGdiStartPage(HDC hdc)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  int res = SP_ERROR;
+  if (dc) {
+    dc->InPage = TRUE;
+    res = 1;
+  }
+
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+  }
+
+  return res;
+}
+
+int NTAPI NtGdiEndPage(HDC hdc)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  int res = SP_ERROR;
+  if (dc) {
+    dc->InPage = FALSE;
+    res = 1;
+  }
+
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+  }
+
+  return res;
+}
+
+int NTAPI NtGdiAbortDoc(HDC hdc)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  int res = SP_ERROR;
+  if (dc) {
+    dc->Printing = FALSE;
+    dc->InPage = FALSE;
+    dc->DocJobId = 0;
+    res = 1;
+  }
+
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+  }
+
+  return res;
+}
+
+int NTAPI NtGdiExtEscape(HDC hdc, PWCHAR driver, int driver_chars, int escape,
+                         int in_size, LPCSTR user_in, int out_size,
+                         LPSTR user_out)
+{
+  (void)driver;
+  (void)driver_chars;
+  UserEnter();
+  DC *dc = hdc ? DcLookup(hdc) : nullptr;
+  LONG w = W32Display.Width;
+  LONG h = W32Display.Height;
+  if (dc && dc->Surface) {
+    w = dc->Surface->Width;
+    h = dc->Surface->Height;
+  }
+
+  UserLeave();
+  if (hdc && !dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return 0;
+  }
+
+  if (escape == QUERYESCSUPPORT) {
+    int query = 0;
+    if (in_size < (int)sizeof(int) || !user_in ||
+        !NT_SUCCESS(MimeCopyFromUser(&query, user_in, sizeof(query)))) {
+      return 0;
+    }
+
+    if (query == QUERYESCSUPPORT || query == GETPHYSPAGESIZE ||
+        query == GETPRINTINGOFFSET_ESC || query == GETSCALINGFACTOR_ESC) {
+      return 1;
+    }
+
+    return 0;
+  }
+
+  if (escape == GETPHYSPAGESIZE) {
+    if (out_size < (int)sizeof(POINT) || !user_out) {
+      return 0;
+    }
+
+    POINT pt = {w, h};
+    return NT_SUCCESS(MimeCopyToUser(user_out, &pt, sizeof(pt))) ? 1 : 0;
+  }
+
+  if (escape == GETPRINTINGOFFSET_ESC || escape == GETSCALINGFACTOR_ESC) {
+    if (out_size < (int)sizeof(POINT) || !user_out) {
+      return 0;
+    }
+
+    POINT pt = {0, 0};
+    return NT_SUCCESS(MimeCopyToUser(user_out, &pt, sizeof(pt))) ? 1 : 0;
+  }
+
+  return 0;
+}
+
+int NTAPI NtGdiDrawEscape(HDC hdc, int escape, int in_size, LPCSTR user_in)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return 0;
+  }
+
+  if (escape == QUERYESCSUPPORT) {
+    int query = 0;
+    if (in_size < (int)sizeof(int) || !user_in ||
+        !NT_SUCCESS(MimeCopyFromUser(&query, user_in, sizeof(query)))) {
+      return 0;
+    }
+
+    return query == QUERYESCSUPPORT ? 1 : 0;
+  }
+
+  return 0;
+}
+
+int NTAPI NtGdiDescribePixelFormat(HDC hdc, int ipfd, UINT cjpfd,
+                                   PIXELFORMATDESCRIPTOR *user_pfd)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return 0;
+  }
+
+  const int max_pfd = 2;
+  if (!user_pfd) {
+    return max_pfd;
+  }
+
+  if (cjpfd < sizeof(PIXELFORMATDESCRIPTOR) || ipfd < 1 || ipfd > max_pfd) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  PIXELFORMATDESCRIPTOR pfd;
+  memset(&pfd, 0, sizeof(pfd));
+  pfd.nSize = sizeof(PIXELFORMATDESCRIPTOR);
+  pfd.nVersion = 1;
+  pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_DRAW_TO_BITMAP | PFD_SUPPORT_GDI |
+                PFD_SUPPORT_OPENGL | PFD_GENERIC_FORMAT;
+  if (ipfd == 1) {
+    pfd.dwFlags |= PFD_DOUBLEBUFFER;
+  }
+
+  pfd.iPixelType = PFD_TYPE_RGBA;
+  pfd.cColorBits = 32;
+  pfd.cRedBits = 8;
+  pfd.cRedShift = 16;
+  pfd.cGreenBits = 8;
+  pfd.cGreenShift = 8;
+  pfd.cBlueBits = 8;
+  pfd.cBlueShift = 0;
+  pfd.cAlphaBits = 8;
+  pfd.cAlphaShift = 24;
+  pfd.cDepthBits = 24;
+  pfd.cStencilBits = 8;
+  pfd.iLayerType = PFD_MAIN_PLANE;
+
+  if (!NT_SUCCESS(MimeCopyToUser(user_pfd, &pfd, sizeof(pfd)))) {
+    return 0;
+  }
+
+  return max_pfd;
+}
+
+BOOL NTAPI NtGdiSwapBuffers(HDC hdc)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  if (dc && dc->Window) {
+    WND *top = WndTopLevel(dc->Window);
+    if (top && top->Surface) {
+      RECT all = {0, 0, top->Surface->Width, top->Surface->Height};
+      SurfaceMarkDirty(top->Surface, &all);
+      PaintPresent(top);
+    }
+  }
+
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+typedef struct W32_DPI_INFO {
+  ULONG RawDpiX;
+  ULONG RawDpiY;
+  ULONG EffectiveDpi;
+  ULONG ScaleFactor;
+  ULONG RecommendedScale;
+  ULONG MinScale;
+  ULONG MaxScale;
+  ULONG Reserved[17];
+} W32_DPI_INFO;
+
+MIME_STATIC_ASSERT(sizeof(W32_DPI_INFO) == 0x60, "W32_DPI_INFO size");
+
+NTSTATUS NTAPI NtGdiGetCurrentDpiInfo(HMONITOR hmon, PVOID user_info)
+{
+  if (!user_info) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UserEnter();
+  UINT dpi = W32Display.Dpi ? W32Display.Dpi : 96;
+  BOOLEAN ok = TRUE;
+  if (hmon) {
+    LONG idx = MonitorIndexOfHandle(hmon);
+    if (idx < 0) {
+      ok = FALSE;
+    }
+    else {
+      MIME_MONITOR_INFO mi;
+      if (MonitorGet((ULONG)idx, &mi) && mi.Dpi) {
+        dpi = mi.Dpi;
+      }
+    }
+  }
+
+  UserLeave();
+  if (!ok) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  W32_DPI_INFO info;
+  memset(&info, 0, sizeof(info));
+  ULONG scale = (dpi * 100u + 48u) / 96u;
+  if (scale < 100u) {
+    scale = 100u;
+  }
+
+  info.RawDpiX = dpi;
+  info.RawDpiY = dpi;
+  info.EffectiveDpi = dpi;
+  info.ScaleFactor = scale;
+  info.RecommendedScale = scale;
+  info.MinScale = 100u;
+  info.MaxScale = scale > 100u ? scale : 100u;
+
+  if (!NT_SUCCESS(MimeCopyToUser(user_info, &info, sizeof(info)))) {
+    return STATUS_ACCESS_VIOLATION;
+  }
+
+  return STATUS_SUCCESS;
+}
+
+extern ULONG GdiCountProcessObjects(HANDLE pid);
+
+#define MAX_BANDING_DCS 64
+#define MAX_PUMPD_THREADS 128
+#define MAX_UMPD_PROCS 64
+
+typedef struct DC_BAND_STATE {
+  HDC Hdc;
+  BOOLEAN Active;
+} DC_BAND_STATE;
+
+typedef struct THREAD_PUMPD {
+  HANDLE Tid;
+  HANDLE Humpd;
+} THREAD_PUMPD;
+
+typedef struct PROC_UMPD_SANDBOX {
+  HANDLE Pid;
+  BOOLEAN Enabled;
+} PROC_UMPD_SANDBOX;
+
+typedef struct GDI_PERBANDINFO {
+  BOOL bRepeatThisBand;
+  SIZEL szlBand;
+  ULONG ulHorzRes;
+  ULONG ulVertRes;
+} GDI_PERBANDINFO;
+
+MIME_STATIC_ASSERT(sizeof(GDI_PERBANDINFO) == 20, "GDI_PERBANDINFO size");
+
+static DC_BAND_STATE g_band_dcs[MAX_BANDING_DCS];
+static THREAD_PUMPD g_thread_pumpd[MAX_PUMPD_THREADS];
+static PROC_UMPD_SANDBOX g_umpd_sandbox[MAX_UMPD_PROCS];
+static volatile ULONG g_spool_init;
+
+DHPDEV NTAPI NtGdiGetDhpdev(HDEV hdev)
+{
+  if (!hdev) {
+    return nullptr;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup((HDC)hdev);
+  DHPDEV res = dc ? (DHPDEV)dc : (DHPDEV)hdev;
+  UserLeave();
+  return res;
+}
+
+NTSTATUS NTAPI NtGdiGetStats(HANDLE hproc, int index, int pid_type,
+                             PVOID user_results, UINT result_size)
+{
+  (void)index;
+  (void)pid_type;
+  if (!user_results || !result_size || result_size > 65536) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  BYTE *out = W32Alloc(result_size);
+  if (!out) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  HANDLE pid = hproc ? hproc : PsGetCurrentProcessId();
+  UserEnter();
+  ULONG count = GdiCountProcessObjects(pid);
+  UserLeave();
+
+  if (result_size >= sizeof(ULONG)) {
+    memcpy(out, &count, sizeof(count));
+  }
+
+  NTSTATUS st = MimeCopyToUser(user_results, out, result_size);
+  W32Free(out);
+  return NT_SUCCESS(st) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+BOOL NTAPI NtGdiInit(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtGdiDoBanding(HDC hdc, BOOL start, POINTL *user_pptl,
+                          PSIZE user_size)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  if (!dc) {
+    UserLeave();
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  LONG w = dc->Surface ? dc->Surface->Width : W32Display.Width;
+  LONG h = dc->Surface ? dc->Surface->Height : W32Display.Height;
+  if (w <= 0) {
+    w = 640;
+  }
+
+  if (h <= 0) {
+    h = 480;
+  }
+
+  ULONG_PTR hv = (ULONG_PTR)hdc;
+  ULONG hstart = (ULONG)(((hv >> 2) ^ (hv >> 8)) & (MAX_BANDING_DCS - 1u));
+  DC_BAND_STATE *slot = nullptr;
+  DC_BAND_STATE *free_slot = nullptr;
+  for (ULONG p = 0; p < MAX_BANDING_DCS; p++) {
+    ULONG idx = (hstart + p) & (MAX_BANDING_DCS - 1u);
+    if (g_band_dcs[idx].Hdc == hdc) {
+      slot = &g_band_dcs[idx];
+      break;
+    }
+    if (!free_slot &&
+        (!g_band_dcs[idx].Hdc || !DcLookup(g_band_dcs[idx].Hdc))) {
+      free_slot = &g_band_dcs[idx];
+    }
+  }
+
+  if (!slot && free_slot) {
+    slot = free_slot;
+    slot->Hdc = hdc;
+    slot->Active = FALSE;
+  }
+
+  POINTL pt;
+  SIZE sz;
+  if (start) {
+    if (slot) {
+      slot->Active = TRUE;
+    }
+
+    pt.x = 0;
+    pt.y = 0;
+    sz.cx = w;
+    sz.cy = h;
+  }
+  else {
+    if (slot) {
+      slot->Active = FALSE;
+    }
+
+    pt.x = -1;
+    pt.y = -1;
+    sz.cx = 0;
+    sz.cy = 0;
+  }
+
+  UserLeave();
+  if (user_pptl && !NT_SUCCESS(MimeCopyToUser(user_pptl, &pt, sizeof(pt)))) {
+    return FALSE;
+  }
+
+  if (user_size && !NT_SUCCESS(MimeCopyToUser(user_size, &sz, sizeof(sz)))) {
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+ULONG NTAPI NtGdiGetPerBandInfo(HDC hdc, PVOID user_pbi)
+{
+  if (!user_pbi) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  if (!dc) {
+    UserLeave();
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return 0;
+  }
+
+  LONG w = dc->Surface ? dc->Surface->Width : W32Display.Width;
+  LONG h = dc->Surface ? dc->Surface->Height : W32Display.Height;
+  UserLeave();
+
+  if (w <= 0) {
+    w = 640;
+  }
+
+  if (h <= 0) {
+    h = 480;
+  }
+
+  GDI_PERBANDINFO pbi;
+  pbi.bRepeatThisBand = FALSE;
+  pbi.szlBand.cx = w;
+  pbi.szlBand.cy = h;
+  pbi.ulHorzRes = (ULONG)w;
+  pbi.ulVertRes = (ULONG)h;
+  if (!NT_SUCCESS(MimeCopyToUser(user_pbi, &pbi, sizeof(pbi)))) {
+    return 0;
+  }
+
+  return 1;
+}
+
+BOOL NTAPI NtGdiInitSpool(void)
+{
+  __atomic_store_n(&g_spool_init, 1u, __ATOMIC_RELEASE);
+  return TRUE;
+}
+
+ULONG NTAPI NtGdiGetSpoolMessage(PVOID user_msg, DWORD flags, PVOID user_buf,
+                                 DWORD buf_size)
+{
+  (void)flags;
+  if (buf_size && !user_buf) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  if (user_msg) {
+    BYTE probe = 0;
+    if (!NT_SUCCESS(MimeCopyFromUser(&probe, user_msg, 1))) {
+      W32SetLastError(ERROR_NOACCESS);
+      return 0;
+    }
+  }
+
+  return 0;
+}
+
+BOOL NTAPI NtGdiSetPUMPDOBJ(HANDLE hum, BOOL store_umd, HANDLE *user_prev_hum,
+                            BOOL *user_wow64)
+{
+  HANDLE tid = PsGetCurrentThreadId();
+  UserEnter();
+  W32PROCESS *proc = W32GetProcess();
+  BOOL wow = proc && proc->Wow ? TRUE : FALSE;
+
+  ULONG_PTR hv = (ULONG_PTR)tid;
+  ULONG start = (ULONG)(((hv >> 2) ^ (hv >> 8)) & (MAX_PUMPD_THREADS - 1u));
+  THREAD_PUMPD *slot = nullptr;
+  THREAD_PUMPD *free_slot = nullptr;
+  for (ULONG p = 0; p < MAX_PUMPD_THREADS; p++) {
+    ULONG idx = (start + p) & (MAX_PUMPD_THREADS - 1u);
+    if (g_thread_pumpd[idx].Tid == tid) {
+      slot = &g_thread_pumpd[idx];
+      break;
+    }
+    if (!g_thread_pumpd[idx].Tid && !free_slot) {
+      free_slot = &g_thread_pumpd[idx];
+    }
+  }
+
+  HANDLE prev = slot ? slot->Humpd : nullptr;
+  if (!slot && store_umd && hum && free_slot) {
+    slot = free_slot;
+    slot->Tid = tid;
+  }
+
+  if (slot) {
+    if (store_umd) {
+      slot->Humpd = hum;
+    }
+    else {
+      slot->Tid = nullptr;
+      slot->Humpd = nullptr;
+    }
+  }
+
+  UserLeave();
+
+  if (user_prev_hum &&
+      !NT_SUCCESS(MimeCopyToUser(user_prev_hum, &prev, sizeof(prev)))) {
+    return FALSE;
+  }
+
+  if (user_wow64 &&
+      !NT_SUCCESS(MimeCopyToUser(user_wow64, &wow, sizeof(wow)))) {
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+static void set_umpd_sandbox_for_pid(HANDLE pid, BOOLEAN enabled)
+{
+  ULONG_PTR hv = (ULONG_PTR)pid;
+  ULONG start = (ULONG)(((hv >> 2) ^ (hv >> 8)) & (MAX_UMPD_PROCS - 1u));
+  PROC_UMPD_SANDBOX *free_slot = nullptr;
+  for (ULONG p = 0; p < MAX_UMPD_PROCS; p++) {
+    ULONG idx = (start + p) & (MAX_UMPD_PROCS - 1u);
+    if (g_umpd_sandbox[idx].Pid == pid) {
+      g_umpd_sandbox[idx].Enabled = enabled;
+      return;
+    }
+    if (!g_umpd_sandbox[idx].Pid && !free_slot) {
+      free_slot = &g_umpd_sandbox[idx];
+    }
+  }
+
+  if (free_slot) {
+    free_slot->Pid = pid;
+    free_slot->Enabled = enabled;
+  }
+}
+
+BOOL NTAPI NtGdiDisableUMPDSandboxing(void)
+{
+  UserEnter();
+  set_umpd_sandbox_for_pid(PsGetCurrentProcessId(), FALSE);
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtGdiSetUMPDSandboxState(BOOL enabled)
+{
+  UserEnter();
+  set_umpd_sandbox_for_pid(PsGetCurrentProcessId(), enabled ? TRUE : FALSE);
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtGdiUMPDEngFreeUserMem(PVOID user_ptr)
+{
+  if (!user_ptr) {
+    return TRUE;
+  }
+
+  if ((ULONG_PTR)user_ptr < 0xFFFF800000000000ULL) {
+    PVOID base = user_ptr;
+    SIZE_T zero = 0;
+    ZwFreeVirtualMemory(NtCurrentProcess(), &base, &zero, MEM_RELEASE);
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtGdiUnloadPrinterDriver(LPWSTR user_name, ULONG name_bytes)
+{
+  if (!user_name || name_bytes < sizeof(WCHAR) || name_bytes > 65536) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  WCHAR probe = 0;
+  if (!NT_SUCCESS(MimeCopyFromUser(&probe, user_name, sizeof(probe)))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return FALSE;
+  }
+
+  return TRUE;
+}

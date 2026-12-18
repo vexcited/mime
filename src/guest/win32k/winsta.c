@@ -909,3 +909,342 @@ DWORD NTAPI NtUserGetGuiResources(HANDLE process, DWORD flags)
     UserLeave();
     return n;
 }
+
+HDESK NTAPI NtUserGetInputDesktop(void)
+{
+  types();
+  interactive();
+  W32DESKTOP *d = g_default;
+  if (!d) {
+    return nullptr;
+  }
+
+  HANDLE h = nullptr;
+  if (!NT_SUCCESS(ObOpenObjectByPointer(d, 0, nullptr, DESKTOP_ALL_ACCESS,
+                                        g_desktop_type, UserMode, &h))) {
+    return nullptr;
+  }
+
+  return (HDESK)h;
+}
+
+BOOL NTAPI NtUserGetDesktopID(DWORD sid, ULONG_PTR *user_id)
+{
+  (void)sid;
+  if (!user_id) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  types();
+  interactive();
+  ULONG_PTR id = (ULONG_PTR)g_default;
+  return NT_SUCCESS(MimeCopyToUser(user_id, &id, sizeof(id)));
+}
+
+BOOL NTAPI NtUserLockWindowStation(HWINSTA handle)
+{
+  types();
+  W32WINSTA *w = nullptr;
+  if (!NT_SUCCESS(ObReferenceHandle(handle, g_winsta_type, UserMode,
+                                    (PVOID *)&w, nullptr))) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  w->Flags |= 0x8000u;
+  ObDereferenceObject(w);
+  return TRUE;
+}
+
+BOOL NTAPI NtUserUnlockWindowStation(HWINSTA handle)
+{
+  types();
+  W32WINSTA *w = nullptr;
+  if (!NT_SUCCESS(ObReferenceHandle(handle, g_winsta_type, UserMode,
+                                    (PVOID *)&w, nullptr))) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  w->Flags &= ~0x8000u;
+  ObDereferenceObject(w);
+  return TRUE;
+}
+
+HDESK NTAPI NtUserOpenThreadDesktop(DWORD tid, DWORD flags, BOOL inherit,
+                                    ACCESS_MASK access)
+{
+  (void)flags;
+  types();
+  interactive();
+
+  UserEnter();
+  W32THREAD *t =
+      tid ? W32LookupThread((HANDLE)(ULONG_PTR)tid) : W32GetThread();
+  W32DESKTOP *d = t && t->Desktop ? t->Desktop : g_default;
+  if (d) {
+    ObReferenceObject(d);
+  }
+  UserLeave();
+
+  if (!d) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+
+  HANDLE h = nullptr;
+  NTSTATUS st = ObOpenObjectByPointer(d, inherit ? OBJ_INHERIT : 0, nullptr,
+                                      access ? access : DESKTOP_ALL_ACCESS,
+                                      g_desktop_type, UserMode, &h);
+  ObDereferenceObject(d);
+  if (!NT_SUCCESS(st)) {
+    W32SetLastError(ERROR_ACCESS_DENIED);
+    return nullptr;
+  }
+
+  return (HDESK)h;
+}
+
+BOOL NTAPI NtUserGetWinStationInfo(PVOID user_info)
+{
+  if (!user_info) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  ULONG info[8] = {0};
+  return NT_SUCCESS(MimeCopyToUser(user_info, info, sizeof(info)));
+}
+
+BOOL NTAPI NtUserLockWorkStation(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtUserIsUtilitySession(void)
+{
+  return FALSE;
+}
+
+static BOOLEAN g_remote_connected;
+static BOOLEAN g_remote_passthru;
+static BOOLEAN g_remote_shadowing;
+static BOOLEAN g_screen_updates_stopped;
+static ULONG g_remote_redraws;
+static UCHAR g_winsta_user_sid[64];
+ULONG g_winsta_user_sid_len;
+
+NTSTATUS NTAPI NtUserRemoteConnect(PVOID user_info, ULONG len, PVOID user_out)
+{
+  (void)user_info;
+  (void)len;
+  g_remote_connected = TRUE;
+  if (user_out) {
+    ULONG zero = 0u;
+    MimeCopyToUser(user_out, &zero, sizeof(zero));
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtUserRemoteDisconnect(void)
+{
+  g_remote_connected = FALSE;
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtUserRemoteReconnect(PVOID user_info)
+{
+  (void)user_info;
+  g_remote_connected = TRUE;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserRemoteNotify(PVOID user_info)
+{
+  if (!user_info) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+NTSTATUS NTAPI NtUserRemotePassthruEnable(void)
+{
+  g_remote_passthru = TRUE;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtUserRemotePassthruDisable(void)
+{
+  g_remote_passthru = FALSE;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtUserRemoteRedrawRectangle(ULONG left, ULONG top, ULONG right,
+                                           ULONG bottom)
+{
+  (void)left;
+  (void)top;
+  (void)right;
+  (void)bottom;
+  g_remote_redraws++;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtUserRemoteRedrawScreen(void)
+{
+  g_remote_redraws++;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtUserRemoteShadowSetup(void)
+{
+  g_remote_shadowing = TRUE;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtUserRemoteShadowStart(PVOID buf, ULONG len)
+{
+  (void)buf;
+  (void)len;
+  g_remote_shadowing = TRUE;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtUserRemoteShadowStop(void)
+{
+  g_remote_shadowing = FALSE;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtUserRemoteShadowCleanup(PVOID buf, ULONG len)
+{
+  (void)buf;
+  (void)len;
+  g_remote_shadowing = FALSE;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtUserRemoteConsoleShadowStop(void)
+{
+  g_remote_shadowing = FALSE;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtUserRemoteStopScreenUpdates(void)
+{
+  g_screen_updates_stopped = TRUE;
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtUserRemoteThinwireStats(PVOID user_stats)
+{
+  if (!user_stats) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  ULONG stats[4] = {g_remote_connected, g_remote_passthru, g_remote_shadowing,
+                    g_remote_redraws + g_screen_updates_stopped};
+  return NT_SUCCESS(MimeCopyToUser(user_stats, stats, sizeof(stats)));
+}
+
+NTSTATUS NTAPI NtUserCtxDisplayIOCtl(ULONG flags, PVOID buf, ULONG len)
+{
+  (void)flags;
+  if (len && !buf) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtUserSetWindowStationUser(HWINSTA winsta, PLUID user_luid,
+                                      PVOID user_sid, ULONG sid_len)
+{
+  (void)user_luid;
+  types();
+  W32WINSTA *w = nullptr;
+  if (!NT_SUCCESS(ObReferenceHandle(winsta, g_winsta_type, UserMode,
+                                    (PVOID *)&w, nullptr))) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  if (user_sid && sid_len && sid_len <= sizeof(g_winsta_user_sid)) {
+    if (NT_SUCCESS(MimeCopyFromUser(g_winsta_user_sid, user_sid, sid_len))) {
+      g_winsta_user_sid_len = sid_len;
+    }
+  }
+  else if (!user_sid) {
+    g_winsta_user_sid_len = 0u;
+  }
+
+  ObDereferenceObject(w);
+  return TRUE;
+}
+
+NTSTATUS NTAPI NtUserResolveDesktopForWOW(PUNICODE_STRING desktop_name)
+{
+  if (!desktop_name) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  return STATUS_SUCCESS;
+}
+
+PVOID NTAPI NtUserGetWOWClass(HINSTANCE inst, PUNICODE_STRING name)
+{
+  (void)inst;
+  (void)name;
+  return nullptr;
+}
+
+static ULONG g_user_init_version;
+static HANDLE g_user_power_event;
+
+BOOL NTAPI NtUserInitialize(ULONG version, HANDLE power_event)
+{
+  UserEnter();
+  if (version && g_user_init_version != version) {
+    g_user_init_version = version;
+  }
+  if (power_event && g_user_power_event != power_event) {
+    g_user_power_event = power_event;
+  }
+  BOOL ok = g_user_init_version != 0 || version == 0;
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserInitAnsiOem(PVOID ansi_tbl, PVOID oem_tbl)
+{
+  (void)ansi_tbl;
+  (void)oem_tbl;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserCreateSystemThreads(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtUserHandleSystemThreadCreationFailure(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtUserLW_LoadFonts(BOOL remote)
+{
+  (void)remote;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserLoadCursorsAndIcons(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtUserInitializeUserModeMenus(void)
+{
+  return TRUE;
+}

@@ -102,6 +102,19 @@ void GdiForEachRegionOf(HANDLE pid, void (*fn)(GDI_OBJECT *object))
     }
 }
 
+#define GDI_TYPE_SERVER_METAFILE 0x15
+#define GDI_FLAG_UNXFERABLE 0x08
+
+typedef struct GDI_SERVER_METAFILE {
+  GDI_OBJECT Header;
+  DWORD Type;
+  DWORD Mm;
+  DWORD XExt;
+  DWORD YExt;
+  ULONG Size;
+  BYTE *Data;
+} GDI_SERVER_METAFILE;
+
 static void destroy_object(GDI_OBJECT *o)
 {
     if (o->User) {
@@ -122,6 +135,9 @@ static void destroy_object(GDI_OBJECT *o)
     case GDI_TYPE_BRUSH:
         if (((BRUSH *)o)->Pattern)
             SurfaceDestroy(((BRUSH *)o)->Pattern);
+        break;
+    case GDI_TYPE_SERVER_METAFILE:
+        W32Free(((GDI_SERVER_METAFILE *)o)->Data);
         break;
     case GDI_TYPE_DC:
         DcFree((DC *)o);
@@ -890,4 +906,630 @@ DWORD NTAPI NtGdiGetRegionData(HRGN region, DWORD size, LPRGNDATA data)
     }
     UserLeave();
     return needed;
+}
+
+#define RBRUSH_HT_SIZE 512u
+#define RBRUSH_HT_MASK (RBRUSH_HT_SIZE - 1u)
+#define RBRUSH_MAX_COUNT 256u
+
+typedef struct RBRUSH_ENTRY {
+  BRUSHOBJ *Key;
+  HANDLE ScopePid;
+  PVOID Ptr;
+  ULONG Size;
+  BOOLEAN UserAlloc;
+  HANDLE OwnerPid;
+  HANDLE ColorTransform;
+} RBRUSH_ENTRY;
+
+static RBRUSH_ENTRY g_rbrushes[RBRUSH_HT_SIZE];
+static ULONG g_rbrush_count;
+
+static BOOLEAN obj_is_kernel_ptr(const void *p)
+{
+  return (ULONG_PTR)p >= 0xFFFF800000000000ULL;
+}
+
+static ULONG rbrush_hash(const BRUSHOBJ *pbo, HANDLE scope_pid)
+{
+  ULONG_PTR h = (ULONG_PTR)pbo ^ ((ULONG_PTR)scope_pid * 0x9E3779B97F4A7C15ULL);
+  h ^= h >> 33;
+  h *= 0xFF51AFD7ED558CCDULL;
+  h ^= h >> 33;
+  h *= 0xC4CEB9FE1A85EC53ULL;
+  h ^= h >> 33;
+  return (ULONG)h;
+}
+
+static BOOLEAN obj_copy_in(void *dst, const void *src, SIZE_T sz)
+{
+  if (!src) {
+    return FALSE;
+  }
+
+  if (obj_is_kernel_ptr(src)) {
+    memcpy(dst, src, sz);
+    return TRUE;
+  }
+
+  return NT_SUCCESS(MimeCopyFromUser(dst, src, sz));
+}
+
+static BOOLEAN obj_copy_out(void *dst, const void *src, SIZE_T sz)
+{
+  if (!dst) {
+    return FALSE;
+  }
+
+  if (obj_is_kernel_ptr(dst)) {
+    memcpy(dst, src, sz);
+    return TRUE;
+  }
+
+  return NT_SUCCESS(MimeCopyToUser(dst, src, sz));
+}
+
+static void rbrush_release_mem(RBRUSH_ENTRY *e)
+{
+  if (!e->Ptr) {
+    return;
+  }
+
+  if (e->UserAlloc) {
+    if (e->OwnerPid == PsGetCurrentProcessId()) {
+      PVOID base = e->Ptr;
+      SIZE_T zero = 0;
+      ZwFreeVirtualMemory(NtCurrentProcess(), &base, &zero, MEM_RELEASE);
+    }
+  }
+  else {
+    W32Free(e->Ptr);
+  }
+
+  e->Ptr = nullptr;
+}
+
+static ULONG rbrush_find_slot(BRUSHOBJ *pbo)
+{
+  if (!pbo || !g_rbrush_count) {
+    return RBRUSH_HT_SIZE;
+  }
+
+  HANDLE scope = obj_is_kernel_ptr(pbo) ? nullptr : PsGetCurrentProcessId();
+  ULONG idx = rbrush_hash(pbo, scope) & RBRUSH_HT_MASK;
+  for (ULONG step = 0; step < RBRUSH_HT_SIZE; step++) {
+    RBRUSH_ENTRY *e = &g_rbrushes[idx];
+    if (!e->Key) {
+      return RBRUSH_HT_SIZE;
+    }
+
+    if (e->Key == pbo && e->ScopePid == scope) {
+      return idx;
+    }
+
+    idx = (idx + 1u) & RBRUSH_HT_MASK;
+  }
+
+  return RBRUSH_HT_SIZE;
+}
+
+static RBRUSH_ENTRY *rbrush_find(BRUSHOBJ *pbo)
+{
+  ULONG idx = rbrush_find_slot(pbo);
+  return idx < RBRUSH_HT_SIZE ? &g_rbrushes[idx] : nullptr;
+}
+
+static RBRUSH_ENTRY *rbrush_upsert_slot(BRUSHOBJ *pbo, BOOLEAN *existed)
+{
+  HANDLE scope = obj_is_kernel_ptr(pbo) ? nullptr : PsGetCurrentProcessId();
+  ULONG idx = rbrush_hash(pbo, scope) & RBRUSH_HT_MASK;
+  for (ULONG step = 0; step < RBRUSH_HT_SIZE; step++) {
+    RBRUSH_ENTRY *e = &g_rbrushes[idx];
+    if (!e->Key) {
+      if (g_rbrush_count >= RBRUSH_MAX_COUNT) {
+        return nullptr;
+      }
+
+      *existed = FALSE;
+      return e;
+    }
+
+    if (e->Key == pbo && e->ScopePid == scope) {
+      *existed = TRUE;
+      return e;
+    }
+
+    idx = (idx + 1u) & RBRUSH_HT_MASK;
+  }
+
+  return nullptr;
+}
+
+static void rbrush_remove_slot(ULONG pos)
+{
+  if (pos >= RBRUSH_HT_SIZE || !g_rbrushes[pos].Key) {
+    return;
+  }
+
+  rbrush_release_mem(&g_rbrushes[pos]);
+  g_rbrush_count--;
+
+  ULONG hole = pos;
+  ULONG cur = (hole + 1u) & RBRUSH_HT_MASK;
+  while (g_rbrushes[cur].Key) {
+    ULONG home = rbrush_hash(g_rbrushes[cur].Key, g_rbrushes[cur].ScopePid) &
+                 RBRUSH_HT_MASK;
+    ULONG dist_cur = (cur - home) & RBRUSH_HT_MASK;
+    ULONG dist_hole = (cur - hole) & RBRUSH_HT_MASK;
+    if (dist_cur >= dist_hole) {
+      g_rbrushes[hole] = g_rbrushes[cur];
+      hole = cur;
+    }
+
+    cur = (cur + 1u) & RBRUSH_HT_MASK;
+  }
+
+  memset(&g_rbrushes[hole], 0, sizeof(g_rbrushes[hole]));
+}
+
+static PVOID rbrush_alloc_impl(BRUSHOBJ *pbo, ULONG cj)
+{
+  if (!pbo || !cj || cj > 64 * 1024 * 1024) {
+    return nullptr;
+  }
+
+  BRUSHOBJ bo;
+  if (!obj_copy_in(&bo, pbo, sizeof(bo))) {
+    return nullptr;
+  }
+
+  BOOLEAN user_alloc = !obj_is_kernel_ptr(pbo);
+  PVOID mem = nullptr;
+  if (user_alloc) {
+    SIZE_T alloc = cj;
+    NTSTATUS st = ZwAllocateVirtualMemory(NtCurrentProcess(), &mem, 0, &alloc,
+                                          MEM_RESERVE | MEM_COMMIT,
+                                          PAGE_READWRITE);
+    if (!NT_SUCCESS(st)) {
+      return nullptr;
+    }
+  }
+  else {
+    mem = W32Alloc(cj);
+    if (!mem) {
+      return nullptr;
+    }
+  }
+
+  UserEnter();
+  BOOLEAN existed = FALSE;
+  RBRUSH_ENTRY *slot = rbrush_upsert_slot(pbo, &existed);
+  if (!slot) {
+    UserLeave();
+    if (user_alloc) {
+      PVOID base = mem;
+      SIZE_T zero = 0;
+      ZwFreeVirtualMemory(NtCurrentProcess(), &base, &zero, MEM_RELEASE);
+    }
+    else {
+      W32Free(mem);
+    }
+
+    return nullptr;
+  }
+
+  if (existed) {
+    rbrush_release_mem(slot);
+  }
+  else {
+    g_rbrush_count++;
+  }
+
+  HANDLE pid = PsGetCurrentProcessId();
+  slot->Key = pbo;
+  slot->ScopePid = user_alloc ? pid : nullptr;
+  slot->Ptr = mem;
+  slot->Size = cj;
+  slot->UserAlloc = user_alloc;
+  slot->OwnerPid = pid;
+  slot->ColorTransform = nullptr;
+  UserLeave();
+
+  obj_copy_out(&pbo->pvRbrush, &mem, sizeof(mem));
+  return mem;
+}
+
+static PVOID rbrush_get_impl(BRUSHOBJ *pbo)
+{
+  if (!pbo) {
+    return nullptr;
+  }
+
+  if (obj_is_kernel_ptr(pbo) && pbo->pvRbrush) {
+    return pbo->pvRbrush;
+  }
+
+  UserEnter();
+  RBRUSH_ENTRY *e = rbrush_find(pbo);
+  PVOID ptr = e ? e->Ptr : nullptr;
+  UserLeave();
+  if (ptr) {
+    return ptr;
+  }
+
+  BRUSHOBJ bo;
+  if (!obj_copy_in(&bo, pbo, sizeof(bo))) {
+    return nullptr;
+  }
+
+  return bo.pvRbrush;
+}
+
+static ULONG rbrush_color_impl(BRUSHOBJ *pbo)
+{
+  if (!pbo) {
+    return 0xFFFFFFFFu;
+  }
+
+  BRUSHOBJ bo;
+  if (!obj_copy_in(&bo, pbo, sizeof(bo))) {
+    return 0xFFFFFFFFu;
+  }
+
+  return bo.iSolidColor;
+}
+
+static HANDLE rbrush_color_xform_impl(BRUSHOBJ *pbo)
+{
+  if (!pbo) {
+    return nullptr;
+  }
+
+  UserEnter();
+  RBRUSH_ENTRY *e = rbrush_find(pbo);
+  HANDLE h = e ? e->ColorTransform : nullptr;
+  UserLeave();
+  return h;
+}
+
+PVOID NTAPI BRUSHOBJ_pvAllocRbrush(BRUSHOBJ *pbo, ULONG cj)
+{
+  return rbrush_alloc_impl(pbo, cj);
+}
+
+PVOID NTAPI BRUSHOBJ_pvGetRbrush(BRUSHOBJ *pbo)
+{
+  return rbrush_get_impl(pbo);
+}
+
+ULONG NTAPI BRUSHOBJ_ulGetBrushColor(BRUSHOBJ *pbo)
+{
+  return rbrush_color_impl(pbo);
+}
+
+HANDLE NTAPI BRUSHOBJ_hGetColorTransform(BRUSHOBJ *pbo)
+{
+  return rbrush_color_xform_impl(pbo);
+}
+
+PVOID NTAPI NtGdiBRUSHOBJ_pvAllocRbrush(BRUSHOBJ *pbo, ULONG cj)
+{
+  return rbrush_alloc_impl(pbo, cj);
+}
+
+PVOID NTAPI NtGdiBRUSHOBJ_pvGetRbrush(BRUSHOBJ *pbo)
+{
+  return rbrush_get_impl(pbo);
+}
+
+static void delete_one_rbrush(BRUSHOBJ *pbo)
+{
+  if (!pbo) {
+    return;
+  }
+
+  UserEnter();
+  ULONG idx = rbrush_find_slot(pbo);
+  if (idx < RBRUSH_HT_SIZE) {
+    rbrush_remove_slot(idx);
+  }
+
+  UserLeave();
+  PVOID zero = nullptr;
+  obj_copy_out(&pbo->pvRbrush, &zero, sizeof(zero));
+}
+
+BOOL NTAPI NtGdiBRUSHOBJ_DeleteRbrush(BRUSHOBJ *pbo, BRUSHOBJ *pboB)
+{
+  if (!pbo && !pboB) {
+    return FALSE;
+  }
+
+  delete_one_rbrush(pbo);
+  if (pboB && pboB != pbo) {
+    delete_one_rbrush(pboB);
+  }
+
+  return TRUE;
+}
+
+ULONG NTAPI NtGdiBRUSHOBJ_ulGetBrushColor(BRUSHOBJ *pbo)
+{
+  return rbrush_color_impl(pbo);
+}
+
+HANDLE NTAPI NtGdiBRUSHOBJ_hGetColorTransform(BRUSHOBJ *pbo)
+{
+  return rbrush_color_xform_impl(pbo);
+}
+
+BOOL NTAPI NtGdiIcmBrushInfo(HDC hdc, HBRUSH hbrush, BITMAPINFO *user_bmi,
+                             PVOID user_bits, ULONG *user_bits_size,
+                             ULONG *user_usage, BOOL *user_icm, ULONG cmd)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  BRUSH *b = (BRUSH *)GdiLookup(hbrush, GDI_TYPE_BRUSH);
+  if (!dc || !b) {
+    UserLeave();
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  SURFACE *pat = b->Pattern;
+  if (!pat) {
+    UserLeave();
+    if (cmd == 1) {
+      ULONG zero = 0;
+      ULONG usage = DIB_RGB_COLORS;
+      BOOL icm = FALSE;
+      if (user_bits_size) {
+        MimeCopyToUser(user_bits_size, &zero, sizeof(zero));
+      }
+
+      if (user_usage) {
+        MimeCopyToUser(user_usage, &usage, sizeof(usage));
+      }
+
+      if (user_icm) {
+        MimeCopyToUser(user_icm, &icm, sizeof(icm));
+      }
+    }
+
+    return TRUE;
+  }
+
+  LONG w = pat->Width;
+  LONG h = pat->Height;
+  UCHAR bpp = pat->Bpp ? pat->Bpp : 32;
+  LONG stride = (LONG)(((ULONG)w * bpp + 31u) >> 5) * 4;
+  ULONG needed = (ULONG)((SIZE_T)stride * (SIZE_T)h);
+
+  BITMAPINFOHEADER bih;
+  memset(&bih, 0, sizeof(bih));
+  bih.biSize = sizeof(bih);
+  bih.biWidth = w;
+  bih.biHeight = h;
+  bih.biPlanes = 1;
+  bih.biBitCount = bpp;
+  bih.biCompression = BI_RGB;
+  bih.biSizeImage = needed;
+
+  if (cmd == 1) {
+    ULONG avail = 0;
+    if (user_bits_size) {
+      MimeCopyFromUser(&avail, user_bits_size, sizeof(avail));
+    }
+
+    PUCHAR copy = nullptr;
+    if (user_bits && avail >= needed && needed && pat->Bits) {
+      copy = W32Alloc(needed);
+      if (copy) {
+        for (LONG y = 0; y < h; y++) {
+          LONG_PTR off = (LONG_PTR)(h - 1 - y) * pat->Stride;
+          const UCHAR *src_row = pat->Bits + off;
+          memcpy(copy + (SIZE_T)y * (SIZE_T)stride, src_row, (SIZE_T)stride);
+        }
+      }
+    }
+
+    UserLeave();
+    if (user_bmi &&
+        !NT_SUCCESS(MimeCopyToUser(&user_bmi->bmiHeader, &bih, sizeof(bih)))) {
+      W32Free(copy);
+      return FALSE;
+    }
+
+    if (user_bits_size &&
+        !NT_SUCCESS(MimeCopyToUser(user_bits_size, &needed, sizeof(needed)))) {
+      W32Free(copy);
+      return FALSE;
+    }
+
+    ULONG usage = DIB_RGB_COLORS;
+    if (user_usage &&
+        !NT_SUCCESS(MimeCopyToUser(user_usage, &usage, sizeof(usage)))) {
+      W32Free(copy);
+      return FALSE;
+    }
+
+    BOOL icm = FALSE;
+    if (user_icm && !NT_SUCCESS(MimeCopyToUser(user_icm, &icm, sizeof(icm)))) {
+      W32Free(copy);
+      return FALSE;
+    }
+
+    if (copy) {
+      BOOL ok = NT_SUCCESS(MimeCopyToUser(user_bits, copy, needed));
+      W32Free(copy);
+      return ok;
+    }
+
+    return TRUE;
+  }
+
+  if (cmd == 2) {
+    ULONG in_sz = 0;
+    if (user_bits_size) {
+      MimeCopyFromUser(&in_sz, user_bits_size, sizeof(in_sz));
+    }
+
+    if (user_bits && in_sz >= needed && needed && pat->Bits) {
+      PUCHAR copy = W32Alloc(needed);
+      if (copy) {
+        if (NT_SUCCESS(MimeCopyFromUser(copy, user_bits, needed))) {
+          for (LONG y = 0; y < h; y++) {
+            UCHAR *dst_row = pat->Bits + (LONG_PTR)(h - 1 - y) * pat->Stride;
+            memcpy(dst_row, copy + (SIZE_T)y * (SIZE_T)stride, (SIZE_T)stride);
+          }
+        }
+
+        W32Free(copy);
+      }
+    }
+
+    UserLeave();
+    return TRUE;
+  }
+
+  UserLeave();
+  return FALSE;
+}
+
+BOOL NTAPI NtGdiMakeObjectUnXferable(HANDLE handle)
+{
+  UserEnter();
+  GDI_OBJECT *o = GdiLookup(handle, 0);
+  BOOL ok = o != nullptr;
+  if (ok) {
+    o->Flags |= GDI_FLAG_UNXFERABLE;
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtGdiMakeObjectXferable(HANDLE handle, DWORD pid)
+{
+  UserEnter();
+  GDI_OBJECT *o = GdiLookup(handle, 0);
+  BOOL ok = o && !(o->Flags & (GDI_FLAG_STOCK | GDI_FLAG_SYSTEM));
+  if (ok) {
+    o->Flags &= (UCHAR)~GDI_FLAG_UNXFERABLE;
+    o->OwnerPid = (HANDLE)(ULONG_PTR)pid;
+    GdiSharedSet(o);
+  }
+
+  UserLeave();
+  return ok;
+}
+
+HANDLE NTAPI NtGdiCreateServerMetaFile(DWORD type, ULONG data_size,
+                                       const BYTE *user_data, DWORD mm,
+                                       DWORD x_ext, DWORD y_ext)
+{
+  if (!data_size || data_size > 64 * 1024 * 1024 || !user_data) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+
+  BYTE *copy = W32Alloc(data_size);
+  if (!copy) {
+    W32SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return nullptr;
+  }
+
+  if (!NT_SUCCESS(MimeCopyFromUser(copy, user_data, data_size))) {
+    W32Free(copy);
+    W32SetLastError(ERROR_NOACCESS);
+    return nullptr;
+  }
+
+  GDI_SERVER_METAFILE *mf = W32Alloc(sizeof(*mf));
+  if (!mf) {
+    W32Free(copy);
+    W32SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return nullptr;
+  }
+
+  mf->Type = type;
+  mf->Mm = mm;
+  mf->XExt = x_ext;
+  mf->YExt = y_ext;
+  mf->Size = data_size;
+  mf->Data = copy;
+
+  UserEnter();
+  HANDLE h = GdiCreateHandle(&mf->Header, GDI_TYPE_SERVER_METAFILE);
+  UserLeave();
+  if (!h) {
+    W32Free(copy);
+    W32Free(mf);
+    return nullptr;
+  }
+
+  return h;
+}
+
+ULONG NTAPI NtGdiGetServerMetaFileBits(HANDLE hmo, ULONG data_size,
+                                       BYTE *user_data, DWORD *user_type,
+                                       DWORD *user_mm, DWORD *user_x_ext,
+                                       DWORD *user_y_ext)
+{
+  UserEnter();
+  GDI_SERVER_METAFILE *mf =
+      (GDI_SERVER_METAFILE *)GdiLookup(hmo, GDI_TYPE_SERVER_METAFILE);
+  if (!mf) {
+    UserLeave();
+    return 0;
+  }
+
+  ULONG total = mf->Size;
+  DWORD type = mf->Type;
+  DWORD mm = mf->Mm;
+  DWORD x_ext = mf->XExt;
+  DWORD y_ext = mf->YExt;
+  ULONG copy_sz = 0;
+  BYTE *tmp = nullptr;
+  if (user_data && data_size) {
+    copy_sz = data_size < total ? data_size : total;
+    tmp = W32Alloc(copy_sz);
+    if (tmp) {
+      memcpy(tmp, mf->Data, copy_sz);
+    }
+  }
+
+  UserLeave();
+
+  if (!user_data) {
+    return total;
+  }
+
+  if (!tmp) {
+    return 0;
+  }
+
+  BOOL ok = NT_SUCCESS(MimeCopyToUser(user_data, tmp, copy_sz));
+  W32Free(tmp);
+  if (!ok) {
+    return 0;
+  }
+
+  if (user_type) {
+    MimeCopyToUser(user_type, &type, sizeof(type));
+  }
+
+  if (user_mm) {
+    MimeCopyToUser(user_mm, &mm, sizeof(mm));
+  }
+
+  if (user_x_ext) {
+    MimeCopyToUser(user_x_ext, &x_ext, sizeof(x_ext));
+  }
+
+  if (user_y_ext) {
+    MimeCopyToUser(user_y_ext, &y_ext, sizeof(y_ext));
+  }
+
+  return copy_sz;
 }

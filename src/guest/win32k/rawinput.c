@@ -919,3 +919,1105 @@ void RawPadEvent(const MimeInputEvent *ev)
     }
 }
 
+BOOL NTAPI NtUserGetPointerDevice(HANDLE device, PVOID user_info)
+{
+  (void)device;
+  (void)user_info;
+  W32SetLastError(ERROR_INVALID_HANDLE);
+  return FALSE;
+}
+
+BOOL NTAPI NtUserGetPointerDeviceProperties(HANDLE device, PULONG count,
+                                            PVOID props)
+{
+  (void)device;
+  (void)props;
+  if (!count) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  ULONG zero = 0u;
+  return NT_SUCCESS(MimeCopyToUser(count, &zero, sizeof(zero)));
+}
+
+BOOL NTAPI NtUserGetPointerDeviceCursors(HANDLE device, PULONG count,
+                                         PVOID cursors)
+{
+  (void)device;
+  (void)cursors;
+  if (!count) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  ULONG zero = 0u;
+  return NT_SUCCESS(MimeCopyToUser(count, &zero, sizeof(zero)));
+}
+
+BOOL NTAPI NtUserGetPointerDeviceOrientation(HANDLE device, PULONG user_orient)
+{
+  (void)device;
+  if (!user_orient) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  ULONG orient = 0u;
+  return NT_SUCCESS(MimeCopyToUser(user_orient, &orient, sizeof(orient)));
+}
+
+BOOL NTAPI NtUserGetRawPointerDeviceData(UINT id, UINT history, UINT props,
+                                         PVOID prop_desc, PVOID values)
+{
+  (void)id;
+  (void)history;
+  (void)props;
+  (void)prop_desc;
+  (void)values;
+  W32SetLastError(ERROR_INVALID_PARAMETER);
+  return FALSE;
+}
+
+BOOL NTAPI NtUserGetPointerFrameTimes(UINT id, UINT count, PVOID times)
+{
+  (void)id;
+  (void)count;
+  (void)times;
+  W32SetLastError(ERROR_INVALID_PARAMETER);
+  return FALSE;
+}
+
+BOOL NTAPI NtUserDiscardPointerFrameMessages(UINT id)
+{
+  return id == 1u;
+}
+
+UINT NTAPI NtUserGetPointerIdForPromotion(void)
+{
+  return 0u;
+}
+
+BOOL NTAPI NtUserGetPointerProprietaryId(UINT id, PVOID out)
+{
+  (void)id;
+  (void)out;
+  W32SetLastError(ERROR_NO_DATA);
+  return FALSE;
+}
+
+BOOL NTAPI NtUserGetExtendedPointerDeviceProperty(HANDLE device, PVOID prop)
+{
+  (void)device;
+  (void)prop;
+  W32SetLastError(ERROR_INVALID_HANDLE);
+  return FALSE;
+}
+
+BOOL NTAPI NtUserEnableMouseInPointerForThread(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtUserEnableMouseInPointerForWindow(HWND hwnd, BOOL enable)
+{
+  (void)enable;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserAutoPromoteMouseInPointer(BOOL enable)
+{
+  (void)enable;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserPromoteMouseInPointer(BOOL promote)
+{
+  (void)promote;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserEnableMouseInputForCursorSuppression(BOOL enable)
+{
+  (void)enable;
+  return TRUE;
+}
+
+ULONG NTAPI NtUserGetDeviceChangeInfo(void)
+{
+  return 0u;
+}
+
+BOOL NTAPI NtUserGetInputContainerId(PVOID a, PVOID b, PVOID c, PVOID d)
+{
+  (void)a;
+  (void)b;
+  (void)c;
+  (void)d;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserGetLatestInputMessageData(PVOID user_data)
+{
+  if (!user_data) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  ULONG zero[4] = {0};
+  return NT_SUCCESS(MimeCopyToUser(user_data, zero, sizeof(zero)));
+}
+
+BOOL NTAPI NtUserGetTouchValidationStatus(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+typedef struct RIM_OBJECT {
+  HANDLE Handle;
+  ULONG TypeMask;
+  HANDLE PnpEvent;
+  BOOLEAN InUse;
+  BOOLEAN TestMode;
+  ULONG DeadzoneRotation;
+} RIM_OBJECT;
+
+typedef struct RIM_OBSERVER {
+  HANDLE Handle;
+  PVOID Buffer;
+  ULONG BufferSize;
+  ULONG Msg;
+  BOOLEAN InUse;
+} RIM_OBSERVER;
+
+#define RIM_MAX_OBJECTS 32u
+#define RIM_MAX_OBSERVERS 32u
+static RIM_OBJECT g_rim_objects[RIM_MAX_OBJECTS];
+static RIM_OBSERVER g_rim_observers[RIM_MAX_OBSERVERS];
+static ULONG g_rim_seq = 1u;
+
+static HANDLE rim_make_handle(ULONG tag, ULONG seq, ULONG slot)
+{
+  return (HANDLE)(ULONG_PTR)(tag | ((seq & 0xFFFFu) << 5) | slot);
+}
+
+static RIM_OBJECT *rim_lookup(HANDLE h)
+{
+  ULONG_PTR v = (ULONG_PTR)h;
+  if (!v) {
+    return nullptr;
+  }
+
+  ULONG idx = (ULONG)(v & (RIM_MAX_OBJECTS - 1u));
+  if (g_rim_objects[idx].InUse && g_rim_objects[idx].Handle == h) {
+    return &g_rim_objects[idx];
+  }
+
+  return nullptr;
+}
+
+static RIM_OBSERVER *rim_obs_lookup(HANDLE h)
+{
+  ULONG_PTR v = (ULONG_PTR)h;
+  if (!v) {
+    return nullptr;
+  }
+
+  ULONG idx = (ULONG)(v & (RIM_MAX_OBSERVERS - 1u));
+  if (g_rim_observers[idx].InUse && g_rim_observers[idx].Handle == h) {
+    return &g_rim_observers[idx];
+  }
+
+  return nullptr;
+}
+
+NTSTATUS NTAPI NtRIMRegisterForInputEx(ULONG type_mask, PVOID pnp_list,
+                                       ULONG list_count, HANDLE pnp_event,
+                                       PVOID a, PVOID b, PVOID c, PVOID d,
+                                       PHANDLE user_out, PVOID e)
+{
+  (void)pnp_list;
+  (void)list_count;
+  (void)a;
+  (void)b;
+  (void)c;
+  (void)d;
+  (void)e;
+
+  if (!user_out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UserEnter();
+  HANDLE h = nullptr;
+  for (ULONG i = 0; i < RIM_MAX_OBJECTS; i++) {
+    if (!g_rim_objects[i].InUse) {
+      g_rim_objects[i].InUse = TRUE;
+      g_rim_objects[i].TypeMask = type_mask;
+      g_rim_objects[i].PnpEvent = pnp_event;
+      g_rim_objects[i].Handle = rim_make_handle(0x52000000u, g_rim_seq++, i);
+      h = g_rim_objects[i].Handle;
+      break;
+    }
+  }
+  UserLeave();
+
+  if (!h) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  return MimeCopyToUser(user_out, &h, sizeof(h));
+}
+
+NTSTATUS NTAPI NtRIMUnregisterForInput(HANDLE rim)
+{
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  if (obj) {
+    memset(obj, 0, sizeof(*obj));
+  }
+  UserLeave();
+  return obj ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI NtRIMAddInputObserver(PVOID buf, ULONG buf_size, HANDLE event,
+                                     ULONG msg, ULONG flags, ULONG a, ULONG b,
+                                     PHANDLE user_out)
+{
+  (void)event;
+  (void)flags;
+  (void)a;
+  (void)b;
+
+  if (!user_out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UserEnter();
+  HANDLE h = nullptr;
+  for (ULONG i = 0; i < RIM_MAX_OBSERVERS; i++) {
+    if (!g_rim_observers[i].InUse) {
+      g_rim_observers[i].InUse = TRUE;
+      g_rim_observers[i].Buffer = buf;
+      g_rim_observers[i].BufferSize = buf_size;
+      g_rim_observers[i].Msg = msg;
+      g_rim_observers[i].Handle = rim_make_handle(0x53000000u, g_rim_seq++, i);
+      h = g_rim_observers[i].Handle;
+      break;
+    }
+  }
+  UserLeave();
+
+  if (!h) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  return MimeCopyToUser(user_out, &h, sizeof(h));
+}
+
+NTSTATUS NTAPI NtRIMRemoveInputObserver(HANDLE obs)
+{
+  UserEnter();
+  RIM_OBSERVER *o = rim_obs_lookup(obs);
+  if (o) {
+    memset(o, 0, sizeof(*o));
+  }
+  UserLeave();
+  return o ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI NtRIMUpdateInputObserverRegistration(HANDLE obs, ULONG flags,
+                                                    PVOID buf, ULONG size)
+{
+  (void)flags;
+  UserEnter();
+  RIM_OBSERVER *o = rim_obs_lookup(obs);
+  if (o) {
+    o->Buffer = buf;
+    o->BufferSize = size;
+  }
+  UserLeave();
+  return o ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI NtRIMObserveNextInput(HANDLE obs)
+{
+  UserEnter();
+  RIM_OBSERVER *o = rim_obs_lookup(obs);
+  UserLeave();
+  return o ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI NtRIMReadInput(HANDLE rim, PVOID buf, ULONG size, HANDLE event,
+                              PVOID a, PVOID b, PVOID c)
+{
+  (void)buf;
+  (void)size;
+  (void)event;
+  (void)a;
+  (void)b;
+  (void)c;
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  UserLeave();
+  return obj ? STATUS_PENDING : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI NtRIMFreeInputBuffer(HANDLE rim, PVOID buf)
+{
+  (void)buf;
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  UserLeave();
+  return obj ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI NtRIMOnPnpNotification(HANDLE rim)
+{
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  UserLeave();
+  return obj ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI NtRIMOnAsyncPnpWorkNotification(HANDLE rim)
+{
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  UserLeave();
+  return obj ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI NtRIMOnTimerNotification(HANDLE rim)
+{
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  UserLeave();
+  return obj ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI NtRIMAreSiblingDevices(HANDLE rim, HANDLE dev1, HANDLE dev2)
+{
+  (void)dev1;
+  (void)dev2;
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  UserLeave();
+  return obj ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI NtRIMDeviceIoControl(HANDLE rim, HANDLE dev, ULONG code,
+                                    PVOID in_buf, ULONG in_len, PVOID out_buf,
+                                    ULONG out_len, PULONG user_ret, ULONG flags)
+{
+  (void)dev;
+  (void)code;
+  (void)in_buf;
+  (void)in_len;
+  (void)out_buf;
+  (void)out_len;
+  (void)flags;
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  UserLeave();
+
+  if (!obj) {
+    return STATUS_INVALID_HANDLE;
+  }
+
+  if (user_ret) {
+    ULONG zero = 0u;
+    MimeCopyToUser(user_ret, &zero, sizeof(zero));
+  }
+
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtRIMEnableMonitorMappingForDevice(HANDLE rim, HANDLE dev,
+                                                  PVOID map)
+{
+  (void)dev;
+  (void)map;
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  UserLeave();
+  return obj ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI NtRIMGetDevicePreparsedData(HANDLE rim, HANDLE dev, PVOID buf,
+                                           PULONG user_size)
+{
+  (void)dev;
+  (void)buf;
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  UserLeave();
+
+  if (!obj) {
+    return STATUS_INVALID_HANDLE;
+  }
+
+  if (user_size) {
+    ULONG zero = 0u;
+    MimeCopyToUser(user_size, &zero, sizeof(zero));
+  }
+
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtRIMGetDevicePreparsedDataLockfree(HANDLE dev, PVOID buf,
+                                                   PULONG user_size)
+{
+  (void)dev;
+  (void)buf;
+  if (user_size) {
+    ULONG zero = 0u;
+    MimeCopyToUser(user_size, &zero, sizeof(zero));
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtRIMGetDeviceProperties(HANDLE rim, HANDLE dev, PVOID props)
+{
+  (void)dev;
+  (void)props;
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  UserLeave();
+  return obj ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI NtRIMGetDevicePropertiesLockfree(HANDLE dev, PVOID props)
+{
+  (void)dev;
+  (void)props;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtRIMGetPhysicalDeviceRect(HANDLE rim, HANDLE dev,
+                                          RECT *user_rect)
+{
+  (void)dev;
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  RECT r = {0, 0, 0, 0};
+  if (obj) {
+    ScreenMonitorRect(0, &r);
+  }
+  UserLeave();
+
+  if (!obj) {
+    return STATUS_INVALID_HANDLE;
+  }
+
+  if (!user_rect) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  return MimeCopyToUser(user_rect, &r, sizeof(r));
+}
+
+NTSTATUS NTAPI NtRIMGetSourceProcessId(HANDLE rim, HANDLE dev, PULONG user_pid)
+{
+  (void)dev;
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  UserLeave();
+
+  if (!obj) {
+    return STATUS_INVALID_HANDLE;
+  }
+
+  if (user_pid) {
+    ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+    return MimeCopyToUser(user_pid, &pid, sizeof(pid));
+  }
+
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtRIMQueryDevicePath(HANDLE dev, PVOID user_path)
+{
+  (void)dev;
+  if (!user_path) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  WCHAR zero = 0;
+  return MimeCopyToUser(user_path, &zero, sizeof(zero));
+}
+
+ULONG g_rim_deadzone_rot;
+BOOLEAN g_rim_test_mode;
+
+NTSTATUS NTAPI NtRIMSetDeadzoneRotation(ULONG rot)
+{
+  UserEnter();
+  g_rim_deadzone_rot = rot;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtRIMSetExtendedDeviceProperty(HANDLE rim, PVOID prop,
+                                              ULONG size)
+{
+  (void)prop;
+  (void)size;
+  UserEnter();
+  RIM_OBJECT *obj = rim_lookup(rim);
+  UserLeave();
+  return obj ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI NtRIMSetTestModeStatus(BOOL enabled)
+{
+  UserEnter();
+  g_rim_test_mode = enabled != FALSE;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+typedef struct MIT_TRANSFORM_OFFSET {
+  HWND Hwnd;
+  LONG Dx;
+  LONG Dy;
+  BOOLEAN InUse;
+} MIT_TRANSFORM_OFFSET;
+
+typedef struct MIT_TOUCHPAD {
+  HANDLE Handle;
+  UCHAR Config[64];
+  BOOLEAN InUse;
+} MIT_TOUCHPAD;
+
+#define MIT_MAX_OFFSETS 64u
+#define MIT_MAX_TOUCHPADS 16u
+
+typedef struct MIT_STATE {
+  BOOLEAN Active;
+  BOOLEAN MinuserInit;
+  BOOLEAN MouseIntercept;
+  ULONG MouseInterceptFlags;
+  HANDLE ActiveThread;
+  HANDLE CursorUpdateEvent;
+  ULONG DelegationMode;
+  ULONG DelegationFlags;
+  ULONG DelegationPid;
+  ULONG DelegationTid;
+  ULONG ObservationState;
+  ULONG ObservationFlags;
+  ULONG ObservationTarget;
+  ULONG KeyboardRoutingPolicy;
+  ULONG KeyboardOverriderState;
+  ULONG LastInputRecipient;
+  ULONG LastTimerId;
+  ULONG InputGlobalsA;
+  ULONG InputGlobalsB;
+  USHORT InputGlobalsC;
+  ULONG InputGlobalsD;
+  ULONG InputGlobalsE;
+  UCHAR Callbacks[64];
+  BOOLEAN HasCallbacks;
+  ULONG DispatchCount;
+  ULONG DelegateCount;
+  MIT_TRANSFORM_OFFSET Offsets[MIT_MAX_OFFSETS];
+  MIT_TOUCHPAD Touchpads[MIT_MAX_TOUCHPADS];
+} MIT_STATE;
+
+static MIT_STATE g_mit;
+
+BOOL NTAPI NtMITAccessibilityTimerNotification(ULONG timer_id)
+{
+  UserEnter();
+  g_mit.LastTimerId = timer_id;
+  UserLeave();
+  return TRUE;
+}
+
+NTSTATUS NTAPI NtMITActivateInputProcessing(HANDLE thread_handle, PVOID config)
+{
+  (void)config;
+
+  UserEnter();
+  g_mit.Active = TRUE;
+  g_mit.ActiveThread = thread_handle ? thread_handle : PsGetCurrentThreadId();
+  UserLeave();
+
+  return STATUS_SUCCESS;
+}
+
+static MIT_TOUCHPAD *mit_touchpad_find_or_add(HANDLE touchpad)
+{
+  ULONG_PTR hv = (ULONG_PTR)touchpad;
+  ULONG start = (ULONG)(((hv >> 2) ^ (hv >> 6)) & (MIT_MAX_TOUCHPADS - 1u));
+  ULONG free_idx = MIT_MAX_TOUCHPADS;
+
+  for (ULONG p = 0; p < MIT_MAX_TOUCHPADS; p++) {
+    ULONG idx = (start + p) & (MIT_MAX_TOUCHPADS - 1u);
+    if (g_mit.Touchpads[idx].InUse) {
+      if (g_mit.Touchpads[idx].Handle == touchpad) {
+        return &g_mit.Touchpads[idx];
+      }
+    }
+    else if (free_idx == MIT_MAX_TOUCHPADS) {
+      free_idx = idx;
+    }
+  }
+
+  if (free_idx == MIT_MAX_TOUCHPADS) {
+    return nullptr;
+  }
+
+  MIT_TOUCHPAD *slot = &g_mit.Touchpads[free_idx];
+  memset(slot, 0, sizeof(*slot));
+  slot->InUse = TRUE;
+  slot->Handle = touchpad;
+  return slot;
+}
+
+static MIT_TRANSFORM_OFFSET *mit_offset_find(HWND hwnd, BOOLEAN create)
+{
+  ULONG_PTR hv = (ULONG_PTR)hwnd;
+  ULONG start = (ULONG)(((hv >> 2) ^ (hv >> 8) ^ (hv >> 14)) &
+                        (MIT_MAX_OFFSETS - 1u));
+  ULONG free_idx = MIT_MAX_OFFSETS;
+
+  for (ULONG p = 0; p < MIT_MAX_OFFSETS; p++) {
+    ULONG idx = (start + p) & (MIT_MAX_OFFSETS - 1u);
+    if (g_mit.Offsets[idx].InUse) {
+      if (g_mit.Offsets[idx].Hwnd == hwnd) {
+        return &g_mit.Offsets[idx];
+      }
+    }
+    else if (free_idx == MIT_MAX_OFFSETS) {
+      free_idx = idx;
+    }
+  }
+
+  if (!create || free_idx == MIT_MAX_OFFSETS) {
+    return nullptr;
+  }
+
+  MIT_TRANSFORM_OFFSET *slot = &g_mit.Offsets[free_idx];
+  memset(slot, 0, sizeof(*slot));
+  slot->InUse = TRUE;
+  slot->Hwnd = hwnd;
+  return slot;
+}
+
+BOOL NTAPI NtMITConfigureVirtualTouchpad(HANDLE touchpad, PVOID config)
+{
+  UCHAR buf[64];
+  memset(buf, 0, sizeof(buf));
+  if (config && !NT_SUCCESS(MimeCopyFromUser(buf, config, sizeof(buf)))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return FALSE;
+  }
+
+  UserEnter();
+  MIT_TOUCHPAD *slot = mit_touchpad_find_or_add(touchpad);
+  if (slot && config) {
+    memcpy(slot->Config, buf, sizeof(buf));
+  }
+  UserLeave();
+
+  return slot != nullptr;
+}
+
+NTSTATUS NTAPI NtMITCoreMsgKOpenConnectionTo(ULONG endpoint, PHANDLE user_port)
+{
+  (void)endpoint;
+  if (!user_port) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, nullptr, 0, nullptr, nullptr);
+  HANDLE ev = nullptr;
+  NTSTATUS st =
+      ZwCreateEvent(&ev, EVENT_ALL_ACCESS, &oa, NotificationEvent, FALSE);
+  if (!NT_SUCCESS(st)) {
+    return st;
+  }
+
+  return MimeCopyToUser(user_port, &ev, sizeof(ev));
+}
+
+NTSTATUS NTAPI NtMITDeactivateInputProcessing(void)
+{
+  UserEnter();
+  g_mit.Active = FALSE;
+  g_mit.ActiveThread = nullptr;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtMITDisableMouseIntercept(void)
+{
+  UserEnter();
+  g_mit.MouseIntercept = FALSE;
+  g_mit.MouseInterceptFlags = 0u;
+  UserLeave();
+  return TRUE;
+}
+
+NTSTATUS NTAPI NtMITDispatchCompletion(PVOID msg, PVOID info)
+{
+  (void)msg;
+  (void)info;
+
+  UserEnter();
+  g_mit.DispatchCount++;
+  UserLeave();
+
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtMITEnableMouseIntercept(ULONG flags)
+{
+  UserEnter();
+  g_mit.MouseIntercept = TRUE;
+  g_mit.MouseInterceptFlags = flags;
+  UserLeave();
+  return TRUE;
+}
+
+HANDLE NTAPI NtMITGetCursorUpdateHandle(void)
+{
+  UserEnter();
+  HANDLE ev = g_mit.CursorUpdateEvent;
+  UserLeave();
+
+  if (!ev) {
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, nullptr, 0, nullptr, nullptr);
+    NTSTATUS st =
+        ZwCreateEvent(&ev, EVENT_ALL_ACCESS, &oa, NotificationEvent, FALSE);
+    if (!NT_SUCCESS(st)) {
+      return (HANDLE)(LONG_PTR)-1;
+    }
+
+    HANDLE dup = nullptr;
+    UserEnter();
+    if (!g_mit.CursorUpdateEvent) {
+      g_mit.CursorUpdateEvent = ev;
+    }
+    else {
+      dup = ev;
+      ev = g_mit.CursorUpdateEvent;
+    }
+    UserLeave();
+    if (dup) {
+      ZwClose(dup);
+    }
+  }
+
+  return ev;
+}
+
+NTSTATUS NTAPI NtMITInitMinuserThread(PVOID config)
+{
+  (void)config;
+
+  UserEnter();
+  g_mit.MinuserInit = TRUE;
+  UserLeave();
+
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtMITMinuserSetInputTransformOffset(HWND hwnd, LONG dx, LONG dy)
+{
+  if (!hwnd) {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+    return FALSE;
+  }
+
+  UserEnter();
+  MIT_TRANSFORM_OFFSET *slot = mit_offset_find(hwnd, TRUE);
+  if (slot) {
+    slot->Dx = dx;
+    slot->Dy = dy;
+  }
+  UserLeave();
+
+  return slot != nullptr;
+}
+
+NTSTATUS NTAPI NtMITMinuserWindowDestroyed(HWND hwnd)
+{
+  if (!hwnd) {
+    return STATUS_SUCCESS;
+  }
+
+  UserEnter();
+  MIT_TRANSFORM_OFFSET *slot = mit_offset_find(hwnd, FALSE);
+  if (slot) {
+    memset(slot, 0, sizeof(*slot));
+  }
+  UserLeave();
+
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtMITPostMouseInputMessage(HWND hwnd, ULONG flags, PVOID input_data,
+                                      PVOID extra)
+{
+  (void)input_data;
+  (void)extra;
+
+  UserEnter();
+  BOOL ok = TRUE;
+  if (hwnd) {
+    WND *w = WndLookup(hwnd);
+    if (w && w->Thread) {
+      QueuePost(w->Thread, hwnd, WM_MOUSEMOVE, flags, 0);
+    }
+    else {
+      W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+      ok = FALSE;
+    }
+  }
+  UserLeave();
+
+  return ok;
+}
+
+BOOL NTAPI NtMITPostThreadEventMessage(ULONG tid, PVOID event_data, ULONG msg,
+                                       ULONG wparam, ULONG lparam)
+{
+  (void)event_data;
+
+  UserEnter();
+  W32THREAD *t =
+      tid ? W32LookupThread((HANDLE)(ULONG_PTR)tid) : W32GetThread();
+  BOOL ok = FALSE;
+  if (t) {
+    ok = QueuePost(t, nullptr, msg, wparam, lparam);
+  }
+  else {
+    W32SetLastError(ERROR_INVALID_THREAD_ID);
+  }
+  UserLeave();
+
+  return ok;
+}
+
+BOOL NTAPI NtMITPostWindowEventMessage(HWND hwnd, PVOID event_data, ULONG msg,
+                                       ULONG wparam, ULONG lparam)
+{
+  (void)event_data;
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  BOOL ok = FALSE;
+  if (w && w->Thread) {
+    ok = QueuePost(w->Thread, hwnd, msg, wparam, lparam);
+  }
+  else {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+  }
+  UserLeave();
+
+  return ok;
+}
+
+NTSTATUS NTAPI NtMITPrepareReceiveInputMessage(HANDLE channel, PVOID msg_buf,
+                                               ULONG buf_size, PVOID a, PVOID b,
+                                               PVOID c)
+{
+  (void)channel;
+  (void)a;
+  (void)b;
+  (void)c;
+
+  if (msg_buf && buf_size) {
+    UCHAR zero[64];
+    memset(zero, 0, sizeof(zero));
+    ULONG n = buf_size < sizeof(zero) ? buf_size : sizeof(zero);
+    if (!NT_SUCCESS(MimeCopyToUser(msg_buf, zero, n))) {
+      return STATUS_ACCESS_VIOLATION;
+    }
+  }
+
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtMITPrepareSendInputMessage(HANDLE channel, ULONG flags,
+                                            PVOID msg_buf)
+{
+  (void)channel;
+  (void)flags;
+  (void)msg_buf;
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtMITProcessDelegateCapturedPointers(PVOID info)
+{
+  (void)info;
+
+  UserEnter();
+  g_mit.DelegateCount++;
+  UserLeave();
+
+  return TRUE;
+}
+
+NTSTATUS NTAPI NtMITSetInputCallbacks(PVOID user_callbacks)
+{
+  UCHAR buf[64];
+  memset(buf, 0, sizeof(buf));
+  if (user_callbacks &&
+      !NT_SUCCESS(MimeCopyFromUser(buf, user_callbacks, sizeof(buf)))) {
+    return STATUS_ACCESS_VIOLATION;
+  }
+
+  UserEnter();
+  if (user_callbacks) {
+    memcpy(g_mit.Callbacks, buf, sizeof(buf));
+    g_mit.HasCallbacks = TRUE;
+  }
+  else {
+    memset(g_mit.Callbacks, 0, sizeof(g_mit.Callbacks));
+    g_mit.HasCallbacks = FALSE;
+  }
+  UserLeave();
+
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtMITSetInputDelegationMode(ULONG mode, ULONG flags,
+                                       ULONG target_pid, ULONG target_tid)
+{
+  UserEnter();
+  g_mit.DelegationMode = mode;
+  g_mit.DelegationFlags = flags;
+  g_mit.DelegationPid = target_pid;
+  g_mit.DelegationTid = target_tid;
+  UserLeave();
+  return TRUE;
+}
+
+NTSTATUS NTAPI NtMITSetInputObservationState(ULONG state, ULONG flags,
+                                             ULONG target)
+{
+  UserEnter();
+  g_mit.ObservationState = state;
+  g_mit.ObservationFlags = flags;
+  g_mit.ObservationTarget = target;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtMITSetKeyboardInputRoutingPolicy(ULONG policy)
+{
+  UserEnter();
+  g_mit.KeyboardRoutingPolicy = policy;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtMITSetKeyboardOverriderState(ULONG state)
+{
+  UserEnter();
+  g_mit.KeyboardOverriderState = state;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtMITSetLastInputRecipient(ULONG tid)
+{
+  UserEnter();
+  g_mit.LastInputRecipient = tid;
+  UserLeave();
+  return TRUE;
+}
+
+NTSTATUS NTAPI NtMITSynthesizeKeyboardInput(ULONG flags, PVOID user_key,
+                                            PVOID extra)
+{
+  (void)extra;
+
+  USHORT kinfo[2] = {0u, 0u};
+  if (user_key &&
+      !NT_SUCCESS(MimeCopyFromUser(kinfo, user_key, sizeof(kinfo)))) {
+    return STATUS_ACCESS_VIOLATION;
+  }
+
+  MimeInputEvent ev;
+  memset(&ev, 0, sizeof(ev));
+  ev.type = (flags & 2u) ? MIME_INPUT_KEY_UP : MIME_INPUT_KEY_DOWN;
+  ev.vk = kinfo[0];
+  ev.scancode = kinfo[1];
+
+  UserEnter();
+  RawInputEvent(&ev, TRUE);
+  UserLeave();
+
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtMITSynthesizeMouseInput(PVOID user_mouse, ULONG flags, PVOID extra)
+{
+  (void)flags;
+  (void)extra;
+
+  LONG delta[2] = {0, 0};
+  if (user_mouse &&
+      !NT_SUCCESS(MimeCopyFromUser(delta, user_mouse, sizeof(delta)))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return FALSE;
+  }
+
+  MimeInputEvent ev;
+  memset(&ev, 0, sizeof(ev));
+  ev.type = MIME_INPUT_MOUSE_MOVE;
+  ev.dx = delta[0];
+  ev.dy = delta[1];
+
+  UserEnter();
+  RawInputEvent(&ev, TRUE);
+  UserLeave();
+
+  return TRUE;
+}
+
+BOOL NTAPI NtMITSynthesizeTouchInput(PVOID user_touch)
+{
+  if (user_touch) {
+    ULONG hdr = 0u;
+    if (!NT_SUCCESS(MimeCopyFromUser(&hdr, user_touch, sizeof(hdr)))) {
+      W32SetLastError(ERROR_NOACCESS);
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+NTSTATUS NTAPI NtMITUninitMinuserThread(void)
+{
+  UserEnter();
+  g_mit.MinuserInit = FALSE;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtMITUpdateInputGlobals(ULONG a, ULONG b, USHORT c, ULONG d, ULONG e)
+{
+  UserEnter();
+  g_mit.InputGlobalsA = a;
+  g_mit.InputGlobalsB = b;
+  g_mit.InputGlobalsC = c;
+  g_mit.InputGlobalsD = d;
+  g_mit.InputGlobalsE = e;
+  UserLeave();
+  return TRUE;
+}
+

@@ -502,3 +502,66 @@ BOOL NTAPI NtUserGetDpiForMonitor(HMONITOR monitor, ULONG type, UINT *user_x, UI
     }
     return TRUE;
 }
+
+BOOL NTAPI NtUserSetMonitorWorkArea(HMONITOR monitor, const RECT *user_rect)
+{
+  RECT r;
+  if (!user_rect || !NT_SUCCESS(MimeCopyFromUser(&r, user_rect, sizeof(r)))) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  LONG idx = MonitorIndexOfHandle(monitor);
+  UserLeave();
+
+  if (idx < 0) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetActiveProcessForMonitor(DWORD pid, HMONITOR monitor)
+{
+  (void)pid;
+  UserEnter();
+  LONG idx = monitor ? MonitorIndexOfHandle(monitor) : 0;
+  UserLeave();
+  return idx >= 0;
+}
+
+BOOL NTAPI NtUserGetPhysicalDeviceRect(HANDLE device, RECT *user_rect)
+{
+  (void)device;
+  if (!user_rect) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  RECT r = {0, 0, 0, 0};
+  BOOL ok = ScreenMonitorRect(0, &r);
+  UserLeave();
+
+  return ok && NT_SUCCESS(MimeCopyToUser(user_rect, &r, sizeof(r)));
+}
+
+BOOL NTAPI NtUserGetHimetricScaleFactorFromPixelLocation(
+    PVOID pt_user, PVOID a, PVOID b, PVOID c, PVOID d)
+{
+  (void)pt_user;
+  (void)a;
+  (void)b;
+  (void)c;
+  (void)d;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserGetUniformSpaceMapping(PVOID a, PVOID b)
+{
+  (void)a;
+  (void)b;
+  return TRUE;
+}

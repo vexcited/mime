@@ -344,3 +344,1049 @@ BOOL NTAPI NtGdiUnrealizeObject(HGDIOBJ object)
     UserLeave();
     return ok;
 }
+
+#define XO_SRCPALETTE 1u
+#define XO_DESTPALETTE 2u
+#define XO_DESTDCPALETTE 3u
+#define XO_SRCBITFIELDS 4u
+#define XO_DESTBITFIELDS 5u
+
+typedef struct ENG_PAL_META {
+  HPALETTE Handle;
+  PALOBJ Pal;
+  ULONG Mode;
+  ULONG Count;
+  FLONG RedMask;
+  FLONG GreenMask;
+  FLONG BlueMask;
+  ULONG *Colors;
+} ENG_PAL_META;
+
+static ENG_PAL_META **g_eng_pals;
+static ULONG g_eng_pal_count;
+static ULONG g_eng_pal_cap;
+
+static ENG_PAL_META *eng_pal_find_handle(HPALETTE hpal)
+{
+  if (!hpal || !g_eng_pals) {
+    return nullptr;
+  }
+
+  for (ULONG i = 0; i < g_eng_pal_count; i++) {
+    if (g_eng_pals[i]->Handle == hpal) {
+      return g_eng_pals[i];
+    }
+  }
+
+  return nullptr;
+}
+
+static ENG_PAL_META *eng_pal_find_obj(PALOBJ *ppalo)
+{
+  if (!ppalo || !g_eng_pals) {
+    return nullptr;
+  }
+
+  for (ULONG i = 0; i < g_eng_pal_count; i++) {
+    if (&g_eng_pals[i]->Pal == ppalo) {
+      return g_eng_pals[i];
+    }
+  }
+
+  return nullptr;
+}
+
+static BOOLEAN eng_pal_register(ENG_PAL_META *meta)
+{
+  if (g_eng_pal_count == g_eng_pal_cap) {
+    ULONG cap = g_eng_pal_cap ? g_eng_pal_cap * 2 : 32;
+    ENG_PAL_META **next = W32Alloc(cap * sizeof(ENG_PAL_META *));
+    if (!next) {
+      return FALSE;
+    }
+
+    if (g_eng_pal_count) {
+      memcpy(next, g_eng_pals, g_eng_pal_count * sizeof(ENG_PAL_META *));
+    }
+
+    W32Free(g_eng_pals);
+    g_eng_pals = next;
+    g_eng_pal_cap = cap;
+  }
+
+  g_eng_pals[g_eng_pal_count++] = meta;
+  return TRUE;
+}
+
+static void eng_pal_remove(HPALETTE hpal)
+{
+  if (!hpal || !g_eng_pals) {
+    return;
+  }
+
+  for (ULONG i = 0; i < g_eng_pal_count; i++) {
+    if (g_eng_pals[i]->Handle == hpal) {
+      ENG_PAL_META *meta = g_eng_pals[i];
+      g_eng_pals[i] = g_eng_pals[--g_eng_pal_count];
+      W32Free(meta->Colors);
+      W32Free(meta);
+      return;
+    }
+  }
+}
+
+HPALETTE NTAPI EngCreatePalette(ULONG iMode, ULONG cColors, ULONG *pulColors,
+                                FLONG flRed, FLONG flGreen, FLONG flBlue)
+{
+  if (iMode != PAL_INDEXED && iMode != PAL_BITFIELDS && iMode != PAL_RGB &&
+      iMode != PAL_BGR) {
+    return nullptr;
+  }
+
+  if (iMode == PAL_INDEXED && cColors > 65536) {
+    return nullptr;
+  }
+
+  ULONG count = iMode == PAL_INDEXED ? cColors : 0;
+  ULONG alloc_entries = count ? count : 1;
+
+  UserEnter();
+  PALETTE *p = palette_create(alloc_entries);
+  if (!p) {
+    UserLeave();
+    return nullptr;
+  }
+
+  p->Count = count;
+  if (count && pulColors) {
+    for (ULONG i = 0; i < count; i++) {
+      ULONG c = pulColors[i];
+      p->Entries[i].peRed = (BYTE)(c & 0xFF);
+      p->Entries[i].peGreen = (BYTE)((c >> 8) & 0xFF);
+      p->Entries[i].peBlue = (BYTE)((c >> 16) & 0xFF);
+      p->Entries[i].peFlags = (BYTE)((c >> 24) & 0xFF);
+    }
+  }
+
+  ENG_PAL_META *meta = W32Alloc(sizeof(ENG_PAL_META));
+  if (!meta) {
+    PaletteFree(p);
+    UserLeave();
+    return nullptr;
+  }
+
+  meta->Handle = (HPALETTE)p->Header.Handle;
+  meta->Mode = iMode;
+  meta->Count = count;
+  meta->RedMask = flRed;
+  meta->GreenMask = flGreen;
+  meta->BlueMask = flBlue;
+  if (count) {
+    meta->Colors = W32Alloc((SIZE_T)count * sizeof(ULONG));
+    if (!meta->Colors) {
+      W32Free(meta);
+      PaletteFree(p);
+      UserLeave();
+      return nullptr;
+    }
+
+    if (pulColors) {
+      memcpy(meta->Colors, pulColors, (SIZE_T)count * sizeof(ULONG));
+    }
+  }
+
+  if (!eng_pal_register(meta)) {
+    W32Free(meta->Colors);
+    W32Free(meta);
+    PaletteFree(p);
+    UserLeave();
+    return nullptr;
+  }
+
+  HPALETTE h = meta->Handle;
+  UserLeave();
+  return h;
+}
+
+BOOL NTAPI EngDeletePalette(HPALETTE hpal)
+{
+  if (!hpal) {
+    return FALSE;
+  }
+
+  UserEnter();
+  PALETTE *p = PaletteLookup(hpal);
+  BOOL ok = FALSE;
+  if (p && !(p->Header.Flags & (GDI_FLAG_STOCK | GDI_FLAG_SYSTEM))) {
+    eng_pal_remove(hpal);
+    GdiDeleteObject(&p->Header);
+    ok = TRUE;
+  }
+  else {
+    ENG_PAL_META *meta = eng_pal_find_handle(hpal);
+    if (meta) {
+      eng_pal_remove(hpal);
+      ok = TRUE;
+    }
+  }
+
+  UserLeave();
+  return ok;
+}
+
+ULONG NTAPI EngQueryPalette(HPALETTE hpal, ULONG *piMode, ULONG cColors,
+                            ULONG *pulColors)
+{
+  if (!hpal) {
+    return 0;
+  }
+
+  UserEnter();
+  ENG_PAL_META *meta = eng_pal_find_handle(hpal);
+  ULONG out = 0;
+  if (meta) {
+    if (piMode) {
+      *piMode = meta->Mode;
+    }
+
+    if (meta->Mode == PAL_INDEXED) {
+      if (!pulColors) {
+        out = meta->Count;
+      }
+      else if (meta->Colors && meta->Count) {
+        out = cColors < meta->Count ? cColors : meta->Count;
+        if (out) {
+          memcpy(pulColors, meta->Colors, (SIZE_T)out * sizeof(ULONG));
+        }
+      }
+    }
+    else if (meta->Mode == PAL_BITFIELDS) {
+      out = 3;
+      if (pulColors && cColors >= 3) {
+        pulColors[0] = meta->RedMask;
+        pulColors[1] = meta->GreenMask;
+        pulColors[2] = meta->BlueMask;
+      }
+    }
+  }
+  else {
+    PALETTE *p = PaletteLookup(hpal);
+    if (p) {
+      if (piMode) {
+        *piMode = PAL_INDEXED;
+      }
+
+      if (!pulColors) {
+        out = p->Count;
+      }
+      else if (p->Entries && p->Count) {
+        out = cColors < p->Count ? cColors : p->Count;
+        for (ULONG i = 0; i < out; i++) {
+          pulColors[i] = entry_rgb(&p->Entries[i]);
+        }
+      }
+    }
+  }
+
+  UserLeave();
+  return out;
+}
+
+ULONG NTAPI PALOBJ_cGetColors(PALOBJ *ppalo, ULONG iStart, ULONG cColors,
+                              ULONG *pulColors)
+{
+  if (!ppalo) {
+    return 0;
+  }
+
+  UserEnter();
+  ENG_PAL_META *meta = eng_pal_find_obj(ppalo);
+  ULONG out = 0;
+  if (meta) {
+    if (!pulColors) {
+      out = meta->Count;
+    }
+    else if (iStart < meta->Count && meta->Colors) {
+      ULONG avail = meta->Count - iStart;
+      out = cColors < avail ? cColors : avail;
+      if (out) {
+        memcpy(pulColors, meta->Colors + iStart, (SIZE_T)out * sizeof(ULONG));
+      }
+    }
+  }
+
+  UserLeave();
+  return out;
+}
+
+static ULONG g_xlate_identity[256];
+static BOOLEAN g_xlate_identity_ready;
+
+ULONG *NTAPI XLATEOBJ_piVector(XLATEOBJ *pxlo)
+{
+  if (!pxlo) {
+    return nullptr;
+  }
+
+  if (pxlo->pulXlate) {
+    return pxlo->pulXlate;
+  }
+
+  if ((pxlo->flXlate & XO_TRIVIAL) && pxlo->iSrcType == PAL_INDEXED) {
+    if (!g_xlate_identity_ready) {
+      for (ULONG i = 0; i < 256; i++) {
+        g_xlate_identity[i] = i;
+      }
+
+      g_xlate_identity_ready = TRUE;
+    }
+
+    return g_xlate_identity;
+  }
+
+  return nullptr;
+}
+
+ULONG NTAPI XLATEOBJ_cGetPalette(XLATEOBJ *pxlo, ULONG iPal, ULONG cPal,
+                                 ULONG *pPal)
+{
+  if (!pxlo) {
+    return 0;
+  }
+
+  if (iPal == XO_SRCBITFIELDS || iPal == XO_DESTBITFIELDS) {
+    if (!pPal) {
+      return 3;
+    }
+
+    if (cPal < 3) {
+      return 0;
+    }
+
+    USHORT ptype = iPal == XO_SRCBITFIELDS ? pxlo->iSrcType : pxlo->iDstType;
+    if (ptype == PAL_RGB) {
+      pPal[0] = 0x000000FFu;
+      pPal[1] = 0x0000FF00u;
+      pPal[2] = 0x00FF0000u;
+    }
+    else {
+      pPal[0] = 0x00FF0000u;
+      pPal[1] = 0x0000FF00u;
+      pPal[2] = 0x000000FFu;
+    }
+
+    return 3;
+  }
+
+  if (iPal != XO_SRCPALETTE && iPal != XO_DESTPALETTE &&
+      iPal != XO_DESTDCPALETTE) {
+    return 0;
+  }
+
+  if (pxlo->pulXlate && pxlo->cEntries) {
+    ULONG total = pxlo->cEntries <= 65536 ? pxlo->cEntries : 65536;
+    if (!pPal) {
+      return total;
+    }
+
+    ULONG n = cPal < total ? cPal : total;
+    if (n) {
+      memcpy(pPal, pxlo->pulXlate, (SIZE_T)n * sizeof(ULONG));
+    }
+
+    return n;
+  }
+
+  if (iPal == XO_DESTDCPALETTE) {
+    if (!pPal) {
+      return 20;
+    }
+
+    ULONG n = cPal < 20 ? cPal : 20;
+    for (ULONG i = 0; i < n; i++) {
+      pPal[i] = g_halftone[i < 10 ? i : 236 + i] & 0x00FFFFFFu;
+    }
+
+    return n;
+  }
+
+  return 0;
+}
+
+typedef struct XLATE_CT_ENTRY {
+  XLATEOBJ *Xlo;
+  HANDLE Transform;
+} XLATE_CT_ENTRY;
+
+#define XLATE_CT_HT_SIZE 64u
+#define XLATE_CT_HT_MASK (XLATE_CT_HT_SIZE - 1u)
+static XLATE_CT_ENTRY g_xlate_ct[XLATE_CT_HT_SIZE];
+
+VOID XlateSetColorTransform(XLATEOBJ *pxlo, HANDLE hct)
+{
+  if (!pxlo) {
+    return;
+  }
+
+  UserEnter();
+  ULONG_PTR hv = (ULONG_PTR)pxlo;
+  ULONG idx = (ULONG)(((hv >> 3) ^ (hv >> 9)) & XLATE_CT_HT_MASK);
+  for (ULONG step = 0; step < XLATE_CT_HT_SIZE; step++) {
+    XLATE_CT_ENTRY *e = &g_xlate_ct[idx];
+    if (!e->Xlo || e->Xlo == pxlo) {
+      e->Xlo = pxlo;
+      e->Transform = hct;
+      break;
+    }
+    idx = (idx + 1u) & XLATE_CT_HT_MASK;
+  }
+  UserLeave();
+}
+
+HANDLE NTAPI XLATEOBJ_hGetColorTransform(XLATEOBJ *pxlo)
+{
+  if (!pxlo) {
+    return nullptr;
+  }
+
+  UserEnter();
+  HANDLE out = nullptr;
+  ULONG_PTR hv = (ULONG_PTR)pxlo;
+  ULONG idx = (ULONG)(((hv >> 3) ^ (hv >> 9)) & XLATE_CT_HT_MASK);
+  for (ULONG step = 0; step < XLATE_CT_HT_SIZE; step++) {
+    XLATE_CT_ENTRY *e = &g_xlate_ct[idx];
+    if (!e->Xlo) {
+      break;
+    }
+    if (e->Xlo == pxlo) {
+      out = e->Transform;
+      break;
+    }
+    idx = (idx + 1u) & XLATE_CT_HT_MASK;
+  }
+  UserLeave();
+  return out;
+}
+
+ULONG NTAPI XLATEOBJ_iXlate(XLATEOBJ *pxlo, ULONG iColor)
+{
+  if (!pxlo || (pxlo->flXlate & XO_TRIVIAL)) {
+    return iColor;
+  }
+
+  if ((pxlo->flXlate & XO_TABLE) && pxlo->pulXlate) {
+    if (iColor < pxlo->cEntries) {
+      return pxlo->pulXlate[iColor];
+    }
+
+    return pxlo->cEntries ? pxlo->pulXlate[0] : iColor;
+  }
+
+  if (pxlo->flXlate & XO_TO_MONO) {
+    ULONG r = iColor & 0xFF;
+    ULONG g = (iColor >> 8) & 0xFF;
+    ULONG b = (iColor >> 16) & 0xFF;
+    ULONG lum = (r * 77 + g * 150 + b * 29) >> 8;
+    return lum >= 128 ? 1u : 0u;
+  }
+
+  if ((pxlo->iSrcType == PAL_RGB && pxlo->iDstType == PAL_BGR) ||
+      (pxlo->iSrcType == PAL_BGR && pxlo->iDstType == PAL_RGB)) {
+    return (iColor & 0xFF000000u) | ((iColor & 0xFFu) << 16) |
+           (iColor & 0xFF00u) | ((iColor >> 16) & 0xFFu);
+  }
+
+  return iColor;
+}
+
+#define DM_DEFAULT 1u
+#define DM_MONOCHROME 2u
+#define DCR_SOLID 0u
+#define DCR_DRIVER 1u
+#define DCR_HALFTONE 2u
+
+static const BYTE g_bayer8[8][8] = {
+    {0, 32, 8, 40, 2, 34, 10, 42},
+    {48, 16, 56, 24, 50, 18, 58, 26},
+    {12, 44, 4, 36, 14, 46, 6, 38},
+    {60, 28, 52, 20, 62, 30, 54, 22},
+    {3, 35, 11, 43, 1, 33, 9, 41},
+    {51, 19, 59, 27, 49, 17, 57, 25},
+    {15, 47, 7, 39, 13, 45, 5, 37},
+    {63, 31, 55, 23, 61, 29, 53, 21},
+};
+
+static const ULONG g_vga16[16] = {
+    0x000000u, 0x000080u, 0x008000u, 0x008080u,
+    0x800000u, 0x800080u, 0x808000u, 0xC0C0C0u,
+    0x808080u, 0x0000FFu, 0x00FF00u, 0x00FFFFu,
+    0xFF0000u, 0xFF00FFu, 0xFFFF00u, 0xFFFFFFu,
+};
+
+static BYTE clamp_byte(LONG v)
+{
+  return (BYTE)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+static ULONG nearest_vga16(LONG r, LONG g, LONG b)
+{
+  ULONG best = 0;
+  ULONG best_d = 0xFFFFFFFFu;
+  for (ULONG i = 0; i < 16; i++) {
+    LONG vr = (LONG)(g_vga16[i] & 0xFFu);
+    LONG vg = (LONG)((g_vga16[i] >> 8) & 0xFFu);
+    LONG vb = (LONG)((g_vga16[i] >> 16) & 0xFFu);
+    LONG dr = r - vr;
+    LONG dg = g - vg;
+    LONG db = b - vb;
+    ULONG d = (ULONG)(dr * dr + dg * dg + db * db);
+    if (d < best_d) {
+      best_d = d;
+      best = i;
+      if (!d) {
+        break;
+      }
+    }
+  }
+
+  return best;
+}
+
+ULONG NTAPI EngDitherColor(HDEV hdev, ULONG iMode, ULONG rgb, ULONG *pul)
+{
+  (void)hdev;
+  if (!pul) {
+    return DCR_SOLID;
+  }
+
+  ULONG c = rgb & 0x00FFFFFFu;
+  LONG r = (LONG)(c & 0xFFu);
+  LONG g = (LONG)((c >> 8) & 0xFFu);
+  LONG b = (LONG)((c >> 16) & 0xFFu);
+
+  if (iMode == DM_MONOCHROME) {
+    ULONG lum = (ULONG)((r * 77 + g * 150 + b * 29) >> 8);
+    ULONG level = (lum * 64u + 127u) / 255u;
+    if (level == 0 || level >= 64u) {
+      ULONG fill = level ? 0xFFFFFFFFu : 0u;
+      for (ULONG y = 0; y < 8; y++) {
+        pul[y] = fill;
+      }
+
+      return DCR_SOLID;
+    }
+
+    for (ULONG y = 0; y < 8; y++) {
+      BYTE row = 0;
+      for (ULONG x = 0; x < 8; x++) {
+        if (level > g_bayer8[y][x]) {
+          row |= (BYTE)(0x80u >> x);
+        }
+      }
+
+      pul[y] = (ULONG)row * 0x01010101u;
+    }
+
+    return DCR_DRIVER;
+  }
+
+  for (ULONG i = 0; i < 16; i++) {
+    if (g_vga16[i] == c) {
+      ULONG fill = i * 0x11111111u;
+      for (ULONG y = 0; y < 8; y++) {
+        pul[y] = fill;
+      }
+
+      return DCR_SOLID;
+    }
+  }
+
+  BYTE *out = (BYTE *)pul;
+  for (ULONG y = 0; y < 8; y++) {
+    for (ULONG x = 0; x < 8; x += 2) {
+      LONG d0 = ((LONG)g_bayer8[y][x] - 32) * 2;
+      LONG d1 = ((LONG)g_bayer8[y][x + 1] - 32) * 2;
+      ULONG idx0 = nearest_vga16(clamp_byte(r + d0), clamp_byte(g + d0),
+                                 clamp_byte(b + d0));
+      ULONG idx1 = nearest_vga16(clamp_byte(r + d1), clamp_byte(g + d1),
+                                 clamp_byte(b + d1));
+      out[y * 4 + (x >> 1)] = (BYTE)((idx0 << 4) | (idx1 & 0x0Fu));
+    }
+  }
+
+  return DCR_DRIVER;
+}
+
+HPALETTE NTAPI NtGdiEngCreatePalette(ULONG iMode, ULONG cColors,
+                                     ULONG *user_colors, FLONG flRed,
+                                     FLONG flGreen, FLONG flBlue)
+{
+  ULONG *colors = nullptr;
+  if (iMode == PAL_INDEXED && cColors && user_colors) {
+    if (cColors > 65536) {
+      return nullptr;
+    }
+
+    colors = W32Alloc((SIZE_T)cColors * sizeof(ULONG));
+    if (!colors) {
+      return nullptr;
+    }
+
+    if (!NT_SUCCESS(MimeCopyFromUser(colors, user_colors,
+                                     (SIZE_T)cColors * sizeof(ULONG)))) {
+      W32Free(colors);
+      return nullptr;
+    }
+  }
+
+  HPALETTE h = EngCreatePalette(iMode, cColors, colors, flRed, flGreen, flBlue);
+  W32Free(colors);
+  return h;
+}
+
+BOOL NTAPI NtGdiEngDeletePalette(HPALETTE hpal)
+{
+  return EngDeletePalette(hpal);
+}
+
+ULONG NTAPI NtGdiXLATEOBJ_iXlate(XLATEOBJ *user_pxlo, ULONG iColor)
+{
+  if (!user_pxlo) {
+    return iColor;
+  }
+
+  XLATEOBJ xlo;
+  if (!NT_SUCCESS(MimeCopyFromUser(&xlo, user_pxlo, sizeof(xlo)))) {
+    return iColor;
+  }
+
+  ULONG *table = nullptr;
+  if ((xlo.flXlate & XO_TABLE) && xlo.pulXlate && xlo.cEntries) {
+    ULONG n = xlo.cEntries <= 65536 ? xlo.cEntries : 65536;
+    table = W32Alloc((SIZE_T)n * sizeof(ULONG));
+    if (!table ||
+        !NT_SUCCESS(MimeCopyFromUser(table, xlo.pulXlate,
+                                     (SIZE_T)n * sizeof(ULONG)))) {
+      W32Free(table);
+      return iColor;
+    }
+
+    xlo.cEntries = n;
+    xlo.pulXlate = table;
+  }
+  else {
+    xlo.pulXlate = nullptr;
+  }
+
+  ULONG res = XLATEOBJ_iXlate(&xlo, iColor);
+  W32Free(table);
+  return res;
+}
+
+ULONG NTAPI NtGdiXLATEOBJ_cGetPalette(XLATEOBJ *user_pxlo, ULONG iPal,
+                                      ULONG cPal, ULONG *user_pal)
+{
+  if (!user_pxlo) {
+    return 0;
+  }
+
+  XLATEOBJ xlo;
+  if (!NT_SUCCESS(MimeCopyFromUser(&xlo, user_pxlo, sizeof(xlo)))) {
+    return 0;
+  }
+
+  ULONG *table = nullptr;
+  if (xlo.pulXlate && xlo.cEntries &&
+      (iPal == XO_SRCPALETTE || iPal == XO_DESTPALETTE ||
+       iPal == XO_DESTDCPALETTE)) {
+    ULONG total = xlo.cEntries <= 65536 ? xlo.cEntries : 65536;
+    xlo.cEntries = total;
+    if (user_pal) {
+      ULONG n = cPal < total ? cPal : total;
+      if (n) {
+        table = W32Alloc((SIZE_T)n * sizeof(ULONG));
+        if (!table ||
+            !NT_SUCCESS(MimeCopyFromUser(table, xlo.pulXlate,
+                                         (SIZE_T)n * sizeof(ULONG)))) {
+          W32Free(table);
+          return 0;
+        }
+
+        xlo.pulXlate = table;
+        xlo.cEntries = n;
+      }
+      else {
+        xlo.pulXlate = nullptr;
+        xlo.cEntries = 0;
+      }
+    }
+  }
+  else {
+    xlo.pulXlate = nullptr;
+  }
+
+  if (!user_pal) {
+    ULONG needed = XLATEOBJ_cGetPalette(&xlo, iPal, cPal, nullptr);
+    W32Free(table);
+    return needed;
+  }
+
+  ULONG cap = cPal <= 65536 ? cPal : 65536;
+  ULONG *buf = cap ? W32Alloc((SIZE_T)cap * sizeof(ULONG)) : nullptr;
+  if (cap && !buf) {
+    W32Free(table);
+    return 0;
+  }
+
+  ULONG written = XLATEOBJ_cGetPalette(&xlo, iPal, cap, buf);
+  W32Free(table);
+  if (written &&
+      !NT_SUCCESS(MimeCopyToUser(user_pal, buf,
+                                 (SIZE_T)written * sizeof(ULONG)))) {
+    written = 0;
+  }
+
+  W32Free(buf);
+  return written;
+}
+
+HANDLE NTAPI NtGdiXLATEOBJ_hGetColorTransform(XLATEOBJ *pxlo)
+{
+  return XLATEOBJ_hGetColorTransform(pxlo);
+}
+
+static BYTE ht_gamma_norm(double x, USHORT gamma_10000)
+{
+  if (x <= 0.0) {
+    return 0;
+  }
+
+  if (x >= 1.0) {
+    return 255;
+  }
+
+  if (gamma_10000 == 0 || gamma_10000 == 10000) {
+    LONG linear = (LONG)(x * 255.0 + 0.5);
+    return clamp_byte(linear);
+  }
+
+  ULONG g = gamma_10000 < 2500 ? 2500
+                               : (gamma_10000 > 65000 ? 65000 : gamma_10000);
+  int e = 0;
+  while (x < 0.7071067811865475) {
+    x *= 2.0;
+    e--;
+  }
+
+  double t = (x - 1.0) / (x + 1.0);
+  double t2 = t * t;
+  double lnx = 2.0 * t * (1.0 + t2 / 3.0 + t2 * t2 / 5.0 +
+                          t2 * t2 * t2 / 7.0) +
+               (double)e * 0.6931471805599453;
+  double y = (10000.0 / (double)g) * lnx;
+  int k = (int)(y / 0.6931471805599453 - 0.5);
+  double r = y - (double)k * 0.6931471805599453;
+  double p = 1.0;
+  double term = 1.0;
+  for (int i = 1; i <= 10; i++) {
+    term *= r / (double)i;
+    p += term;
+  }
+
+  while (k < 0) {
+    p *= 0.5;
+    k++;
+  }
+
+  while (k > 0) {
+    p *= 2.0;
+    k--;
+  }
+
+  if (p < 0.0) {
+    p = 0.0;
+  }
+  else if (p > 1.0) {
+    p = 1.0;
+  }
+
+  LONG out = (LONG)(p * 255.0 + 0.5);
+  return clamp_byte(out);
+}
+
+static BYTE ht_gamma_byte(BYTE v, USHORT gamma_10000)
+{
+  if (gamma_10000 == 0 || gamma_10000 == 10000 || v == 0 || v == 255) {
+    return v;
+  }
+
+  return ht_gamma_norm((double)v / 255.0, gamma_10000);
+}
+
+LONG NTAPI HT_ComputeRGBGammaTable(USHORT GammaTableEntries,
+                                   USHORT GammaTableType, USHORT RedGamma,
+                                   USHORT GreenGamma, USHORT BlueGamma,
+                                   LPBYTE pGammaTable)
+{
+  if (!pGammaTable || GammaTableEntries < 2 || GammaTableEntries > 256 ||
+      GammaTableType > 1) {
+    return 0;
+  }
+
+  ULONG n = GammaTableEntries;
+  double denom = (double)(n - 1u);
+  for (ULONG i = 0; i < n; i++) {
+    double x = (double)i / denom;
+    BYTE r = ht_gamma_norm(x, RedGamma);
+    BYTE g = ht_gamma_norm(x, GreenGamma);
+    BYTE b = ht_gamma_norm(x, BlueGamma);
+    if (GammaTableType == 0) {
+      pGammaTable[i * 3u] = r;
+      pGammaTable[i * 3u + 1u] = g;
+      pGammaTable[i * 3u + 2u] = b;
+    }
+    else {
+      pGammaTable[i] = r;
+      pGammaTable[n + i] = g;
+      pGammaTable[2u * n + i] = b;
+    }
+  }
+
+  return (LONG)n;
+}
+
+LONG NTAPI HT_Get8BPPFormatPalette(LPPALETTEENTRY pPaletteEntry,
+                                   USHORT RedGamma, USHORT GreenGamma,
+                                   USHORT BlueGamma)
+{
+  if (!pPaletteEntry) {
+    return 256;
+  }
+
+  for (ULONG i = 0; i < 256; i++) {
+    ULONG c = g_halftone[i];
+    pPaletteEntry[i].peRed = ht_gamma_byte((BYTE)(c & 0xFFu), RedGamma);
+    pPaletteEntry[i].peGreen =
+        ht_gamma_byte((BYTE)((c >> 8) & 0xFFu), GreenGamma);
+    pPaletteEntry[i].peBlue =
+        ht_gamma_byte((BYTE)((c >> 16) & 0xFFu), BlueGamma);
+    pPaletteEntry[i].peFlags = 0;
+  }
+
+  return 256;
+}
+
+LONG NTAPI HT_Get8BPPMaskPalette(LPPALETTEENTRY pPaletteEntry,
+                                 BOOL Use8BPPMaskPal, BYTE CMYMask,
+                                 USHORT RedGamma, USHORT GreenGamma,
+                                 USHORT BlueGamma)
+{
+  if (!Use8BPPMaskPal) {
+    return HT_Get8BPPFormatPalette(pPaletteEntry, RedGamma, GreenGamma,
+                                   BlueGamma);
+  }
+
+  if (!pPaletteEntry) {
+    return 256;
+  }
+
+  for (ULONG i = 0; i < 256; i++) {
+    ULONG c = g_halftone[i];
+    BYTE r = (BYTE)(c & 0xFFu);
+    BYTE g = (BYTE)((c >> 8) & 0xFFu);
+    BYTE b = (BYTE)((c >> 16) & 0xFFu);
+    if (CMYMask) {
+      if (!(CMYMask & 0x01u)) {
+        r = 255;
+      }
+
+      if (!(CMYMask & 0x02u)) {
+        g = 255;
+      }
+
+      if (!(CMYMask & 0x04u)) {
+        b = 255;
+      }
+    }
+
+    pPaletteEntry[i].peRed = ht_gamma_byte(r, RedGamma);
+    pPaletteEntry[i].peGreen = ht_gamma_byte(g, GreenGamma);
+    pPaletteEntry[i].peBlue = ht_gamma_byte(b, BlueGamma);
+    pPaletteEntry[i].peFlags = 0;
+  }
+
+  return 256;
+}
+
+LONG NTAPI NtGdiHT_Get8BPPFormatPalette(PALETTEENTRY *user_entries,
+                                        USHORT red_gamma, USHORT green_gamma,
+                                        USHORT blue_gamma)
+{
+  if (!user_entries) {
+    return 256;
+  }
+
+  PALETTEENTRY out[256];
+  LONG count = HT_Get8BPPFormatPalette(out, red_gamma, green_gamma, blue_gamma);
+  if (!NT_SUCCESS(MimeCopyToUser(user_entries, out, sizeof(out)))) {
+    return 0;
+  }
+
+  return count;
+}
+
+LONG NTAPI NtGdiHT_Get8BPPMaskPalette(PALETTEENTRY *user_entries,
+                                      BOOL use_8bpp_cmy_mask, BYTE cmy_mask,
+                                      USHORT red_gamma, USHORT green_gamma,
+                                      USHORT blue_gamma)
+{
+  if (!user_entries) {
+    return 256;
+  }
+
+  PALETTEENTRY out[256];
+  LONG count = HT_Get8BPPMaskPalette(out, use_8bpp_cmy_mask, cmy_mask,
+                                     red_gamma, green_gamma, blue_gamma);
+  if (!NT_SUCCESS(MimeCopyToUser(user_entries, out, sizeof(out)))) {
+    return 0;
+  }
+
+  return count;
+}
+
+BOOL NTAPI NtGdiUpdateColors(HDC hdc)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+static PALETTEENTRY g_magic_colors[4] = {
+    {0xC0, 0xDC, 0xC0, 0},
+    {0xA6, 0xCA, 0xF0, 0},
+    {0xFF, 0xFB, 0xF0, 0},
+    {0xA0, 0xA0, 0xA4, 0},
+};
+
+BOOL NTAPI NtGdiColorCorrectPalette(HDC hdc, HPALETTE hpal, ULONG first,
+                                    ULONG count, PALETTEENTRY *user_entries,
+                                    ULONG cmd)
+{
+  if (!count || count > 65536) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  PALETTE *p = PaletteLookup(hpal);
+  if (!dc || !p) {
+    UserLeave();
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  if (first >= p->Count) {
+    UserLeave();
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  ULONG n = p->Count - first < count ? p->Count - first : count;
+  if (cmd == 1) {
+    if (!user_entries) {
+      UserLeave();
+      return TRUE;
+    }
+
+    PALETTEENTRY *copy = W32Alloc((SIZE_T)n * sizeof(PALETTEENTRY));
+    if (!copy) {
+      UserLeave();
+      return FALSE;
+    }
+
+    memcpy(copy, p->Entries + first, (SIZE_T)n * sizeof(PALETTEENTRY));
+    UserLeave();
+    BOOL ok = NT_SUCCESS(MimeCopyToUser(user_entries, copy,
+                                        (SIZE_T)n * sizeof(PALETTEENTRY)));
+    W32Free(copy);
+    return ok;
+  }
+
+  if (cmd == 2) {
+    if (!user_entries ||
+        (p->Header.Flags & (GDI_FLAG_STOCK | GDI_FLAG_SYSTEM))) {
+      UserLeave();
+      return FALSE;
+    }
+
+    PALETTEENTRY *copy = W32Alloc((SIZE_T)n * sizeof(PALETTEENTRY));
+    if (!copy) {
+      UserLeave();
+      return FALSE;
+    }
+
+    if (!NT_SUCCESS(MimeCopyFromUser(copy, user_entries,
+                                     (SIZE_T)n * sizeof(PALETTEENTRY)))) {
+      W32Free(copy);
+      UserLeave();
+      return FALSE;
+    }
+
+    memcpy(p->Entries + first, copy, (SIZE_T)n * sizeof(PALETTEENTRY));
+    W32Free(copy);
+    UserLeave();
+    return TRUE;
+  }
+
+  UserLeave();
+  return FALSE;
+}
+
+BOOL NTAPI NtGdiSetMagicColors(HDC hdc, ULONG color, ULONG index)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  if (!dc) {
+    UserLeave();
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  PALETTEENTRY pe;
+  pe.peRed = (BYTE)(color & 0xFFu);
+  pe.peGreen = (BYTE)((color >> 8) & 0xFFu);
+  pe.peBlue = (BYTE)((color >> 16) & 0xFFu);
+  pe.peFlags = (BYTE)((color >> 24) & 0xFFu);
+
+  if (index == 8) {
+    g_magic_colors[0] = pe;
+  }
+  else if (index == 9) {
+    g_magic_colors[1] = pe;
+  }
+  else if (index == 246) {
+    g_magic_colors[2] = pe;
+  }
+  else if (index == 247) {
+    g_magic_colors[3] = pe;
+  }
+  else if (index < 4) {
+    g_magic_colors[index] = pe;
+  }
+
+  if (dc->Palette &&
+      !(dc->Palette->Header.Flags & (GDI_FLAG_STOCK | GDI_FLAG_SYSTEM)) &&
+      index < dc->Palette->Count) {
+    dc->Palette->Entries[index] = pe;
+  }
+
+  UserLeave();
+  return TRUE;
+}

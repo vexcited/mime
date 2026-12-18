@@ -376,3 +376,30 @@ LONG NTAPI NtUserMimeExitWindows(ULONG flags, ULONG reason)
         return STATUS_CANT_WAIT;
     return MimeShutdownStart(flags, reason, 0, 0, 0, FALSE, TRUE);
 }
+
+NTSTATUS NTAPI NtUserHardErrorControl(ULONG cmd, HANDLE thread, PVOID param)
+{
+  (void)cmd;
+  (void)thread;
+  (void)param;
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtUserUserPowerCalloutWorker(void)
+{
+  return TRUE;
+}
+
+NTSTATUS NTAPI NtUserWakeRITForShutdown(void)
+{
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtUserSetAdditionalPowerThrottlingProcess(HANDLE proc, ULONG flags,
+                                                     PVOID info)
+{
+  (void)proc;
+  (void)flags;
+  (void)info;
+  return TRUE;
+}

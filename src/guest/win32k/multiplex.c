@@ -70,52 +70,78 @@ DWORD NTAPI NtUserGetQueueStatusReadonly(UINT flags)
  */
 ULONG_PTR NTAPI NtUserGetThreadState(ULONG routine)
 {
-    UserEnter();
-    W32THREAD *t = W32GetThread();
-    ULONG_PTR v = 0;
-    if (t) {
-        switch (routine) {
-        case 0: /* focus */
-            v = (ULONG_PTR)W32SharedWindow(t, offsetof(W32THREAD, Focus));
-            break;
-        case 1: /* active */
-            v = (ULONG_PTR)W32SharedWindow(t, offsetof(W32THREAD, Active));
-            break;
-        case 2: /* capture */
-            v = (ULONG_PTR)W32SharedWindow(t, offsetof(W32THREAD, Capture));
-            break;
-        case 5: /* keys or buttons arrived since the last look, which takes every change bit with it. */
-            v = (queue_status(t, 0x1C7F, TRUE) & (QS_KEY | QS_MOUSEBUTTON)) != 0;
-            break;
-        case 7:
-            v = t->ExtraInfo;
-            break;
-        case 8:
-            v = MsgInSendFlags(t);
-            break;
-        case 9:
-            v = (ULONG_PTR)(LONG_PTR)(LONG)t->MessageTime;
-            break;
-        case 10:
-            v = InputForeground && InputForeground->Thread && W32InputOwner(InputForeground->Thread) == W32InputOwner(t);
-            break;
-        case 14: /* thread has a queue */
-            v = 1;
-            break;
-        case 15: /* HasDeferredKeyboardInput: no key waits on a text input service here. */
-            break;
-        case 16:
-            if (!t->Receiving)
-                W32SetLastError(ERROR_INVALID_STATE);
-            else if (!t->Receiving->Sender)
-                W32SetLastError(ERROR_NOT_SUPPORTED);
-            else
-                v = (ULONG_PTR)t->Receiving->Sender->Tid;
-            break;
+  if (routine == 14) {
+    return 1;
+  }
+
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  ULONG_PTR v = 0;
+
+  if (t) {
+    switch (routine) {
+      case 0:
+        v = (ULONG_PTR)W32SharedWindow(t, offsetof(W32THREAD, Focus));
+        break;
+      case 1:
+        v = (ULONG_PTR)W32SharedWindow(t, offsetof(W32THREAD, Active));
+        break;
+      case 2:
+        v = (ULONG_PTR)W32SharedWindow(t, offsetof(W32THREAD, Capture));
+        break;
+      case 3:
+        v = (ULONG_PTR)t->DefaultImeWnd;
+        break;
+      case 4:
+        v = (ULONG_PTR)t->DefaultImc;
+        break;
+      case 5:
+        v = (queue_status(t, 0x1C7F, TRUE) & (QS_KEY | QS_MOUSEBUTTON)) != 0;
+        break;
+      case 6:
+        v = (ULONG_PTR)(LONG_PTR)(LONG)t->ChangeBits;
+        break;
+      case 7:
+        v = t->ExtraInfo;
+        break;
+      case 8:
+        v = MsgInSendFlags(t);
+        break;
+      case 9:
+        v = (ULONG_PTR)(LONG_PTR)(LONG)t->MessageTime;
+        break;
+      case 10:
+        v = InputForeground && InputForeground->Thread &&
+            W32InputOwner(InputForeground->Thread) == W32InputOwner(t);
+        break;
+      case 11:
+        v = t->Process ? t->Process->AppImeLevel : 0;
+        break;
+      case 12:
+        v = (ULONG_PTR)KeyboardCurrentLayout();
+        break;
+      case 13:
+        v = WinStaOnInputDesktop() ? 1 : 0;
+        break;
+      case 15:
+        v = 0;
+        break;
+      case 16:
+        if (!t->Receiving) {
+          W32SetLastError(ERROR_INVALID_STATE);
         }
+        else if (!t->Receiving->Sender) {
+          W32SetLastError(ERROR_NOT_SUPPORTED);
+        }
+        else {
+          v = (ULONG_PTR)t->Receiving->Sender->Tid;
+        }
+        break;
     }
-    UserLeave();
-    return v;
+  }
+
+  UserLeave();
+  return v;
 }
 
 ULONG_PTR NTAPI NtUserCallNoParam(ULONG routine)

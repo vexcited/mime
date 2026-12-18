@@ -26,6 +26,7 @@ static struct {
 } g_last_click;
 
 #define DOUBLE_CLICK_MS 500
+static UINT g_dblclk_time = DOUBLE_CLICK_MS;
 
 void InputSetForeground(WND *w)
 {
@@ -1282,8 +1283,10 @@ static BOOLEAN translate_mouse(W32THREAD *t, QUEUED_MESSAGE *qm, MSG *out, HWND 
         BOOLEAN class_dbl = nc || (w->Class && (w->Class->Style & CS_DBLCLKS));
         LONG dx = MetricsGetFor(SM_CXDOUBLECLK, 0, w->Awareness) / 2,
              dy = MetricsGetFor(SM_CYDOUBLECLK, 0, w->Awareness) / 2;
-        if (class_dbl && g_last_click.Hwnd == WndHandle(w) && g_last_click.Message == msg &&
-            (DWORD)ev->time_ms - g_last_click.Time <= DOUBLE_CLICK_MS && g_last_click.Hit == hit &&
+        if (class_dbl && g_last_click.Hwnd == WndHandle(w) &&
+            g_last_click.Message == msg &&
+            (DWORD)ev->time_ms - g_last_click.Time <= g_dblclk_time &&
+            g_last_click.Hit == hit &&
             pt.x >= g_last_click.Pt.x - dx && pt.x <= g_last_click.Pt.x + dx && pt.y >= g_last_click.Pt.y - dy &&
             pt.y <= g_last_click.Pt.y + dy)
             dbl = TRUE;
@@ -2144,4 +2147,720 @@ BOOL NTAPI NtUserGetPointerInputTransform(ULONG id, ULONG count, INPUT_TRANSFORM
     }
     W32SetLastError(id == 1 ? ERROR_NO_DATA : ERROR_INVALID_PARAMETER);
     return FALSE;
+}
+
+static BOOLEAN g_mouse_buttons_swapped;
+
+BOOL NTAPI NtUserSwapMouseButton(BOOL swap)
+{
+  UserEnter();
+  BOOL prev = g_mouse_buttons_swapped;
+  g_mouse_buttons_swapped = swap != FALSE;
+  UserLeave();
+  return prev;
+}
+
+DWORD NTAPI NtUserDragObject(HWND parent, HWND from, UINT fmt, ULONG_PTR data,
+                             HCURSOR hcur)
+{
+  (void)fmt;
+  (void)data;
+  (void)hcur;
+  UserEnter();
+  WND *p = parent ? WndLookup(parent) : WndDesktop();
+  WND *w = from ? WndLookup(from) : nullptr;
+  UserLeave();
+  return (p && w) ? 1u : 0u;
+}
+
+BOOL NTAPI NtUserEnterMoveSizeLoop(HWND hwnd, ULONG64 packed_pt, ULONG hit)
+{
+  (void)packed_pt;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  BOOL ok = w && WndIsTopLevel(w) && HostMoveSize(w, hit, FALSE);
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserSetDoubleClickTime(UINT ms)
+{
+  UserEnter();
+  g_dblclk_time = ms ? (ms > 5000u ? 5000u : ms) : 500u;
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtUserResetDblClk(void)
+{
+  UserEnter();
+  memset(&g_last_click, 0, sizeof(g_last_click));
+  UserLeave();
+  return TRUE;
+}
+
+typedef struct MOUSEMOVEPOINT_W32 {
+  int x;
+  int y;
+  DWORD time;
+  ULONG_PTR dwExtraInfo;
+} MOUSEMOVEPOINT_W32;
+
+int NTAPI NtUserGetMouseMovePointsEx(UINT size, const MOUSEMOVEPOINT_W32 *in,
+                                     MOUSEMOVEPOINT_W32 *out, int count,
+                                     DWORD res)
+{
+  if (size != sizeof(MOUSEMOVEPOINT_W32) || !in || !out || count <= 0 ||
+      count > 64 || (res != 1u && res != 2u)) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return -1;
+  }
+
+  MOUSEMOVEPOINT_W32 pt;
+  if (!NT_SUCCESS(MimeCopyFromUser(&pt, in, sizeof(pt)))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return -1;
+  }
+
+  UserEnter();
+  MOUSEMOVEPOINT_W32 cur;
+  cur.x = InputCursorPos.x;
+  cur.y = InputCursorPos.y;
+  cur.time = InputLastTime;
+  cur.dwExtraInfo = 0;
+  UserLeave();
+
+  if (!NT_SUCCESS(MimeCopyToUser(out, &cur, sizeof(cur)))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return -1;
+  }
+
+  return 1;
+}
+
+DWORD NTAPI NtUserGetUnpredictedMessagePos(void)
+{
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  POINT pt = t ? t->MessagePos : InputCursorPos;
+  UserLeave();
+  return (DWORD)MAKELONG((SHORT)pt.x, (SHORT)pt.y);
+}
+
+DWORD NTAPI NtUserGetKeyboardInputThreadId(void)
+{
+  UserEnter();
+  DWORD tid = (InputForeground && InputForeground->Thread)
+                  ? (DWORD)(ULONG_PTR)InputForeground->Thread->Tid
+                  : 0;
+  UserLeave();
+  return tid;
+}
+
+BOOL NTAPI NtUserIsMouseInputEnabled(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtUserMarkWindowForRawMouse(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserGetPointerType(UINT id, PULONG user_type)
+{
+  if (!user_type || id != 1u) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  ULONG type = 4u; /* PT_MOUSE */
+  return NT_SUCCESS(MimeCopyToUser(user_type, &type, sizeof(type)));
+}
+
+BOOL NTAPI NtUserGetPointerCursorId(UINT id, PULONG user_cursor)
+{
+  if (!user_cursor || id != 1u) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  ULONG cid = 0u;
+  return NT_SUCCESS(MimeCopyToUser(user_cursor, &cid, sizeof(cid)));
+}
+
+BOOL NTAPI NtUserGetTouchInputInfo(HANDLE touch, UINT count, PVOID user_inputs,
+                                   int size)
+{
+  (void)touch;
+  (void)count;
+  (void)user_inputs;
+  (void)size;
+  W32SetLastError(ERROR_INVALID_HANDLE);
+  return FALSE;
+}
+
+BOOL NTAPI NtUserGetGestureInfo(HANDLE gesture, PVOID user_info)
+{
+  (void)gesture;
+  (void)user_info;
+  W32SetLastError(ERROR_INVALID_HANDLE);
+  return FALSE;
+}
+
+BOOL NTAPI NtUserGetGestureConfig(HWND hwnd, DWORD reserved, DWORD flags,
+                                  PULONG count, PVOID config, UINT size)
+{
+  (void)reserved;
+  (void)flags;
+  (void)size;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+
+  if (!w || !count || !config) {
+    W32SetLastError(w ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtUserGetCIMSSM(PVOID user_info)
+{
+  if (!user_info) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  ULONG out[2] = {t ? (ULONG)t->InputDevice : 0u,
+                  t ? (ULONG)t->InputOrigin : 0u};
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user_info, out, sizeof(out)));
+}
+
+BOOL NTAPI NtUserSetThreadInputBlocked(DWORD tid, BOOL blocked)
+{
+  (void)blocked;
+  UserEnter();
+  W32THREAD *t =
+      tid ? W32LookupThread((HANDLE)(ULONG_PTR)tid) : W32GetThread();
+  UserLeave();
+  return t != nullptr;
+}
+
+typedef struct INJ_DEVICE {
+  HANDLE Handle;
+  ULONG Type;
+  ULONG MaxCount;
+  BOOLEAN InUse;
+} INJ_DEVICE;
+
+#define INJ_MAX_DEVICES 32u
+static INJ_DEVICE g_inj_devices[INJ_MAX_DEVICES];
+static ULONG g_inj_seq = 1u;
+static ULONG g_palm_zone_seq = 1u;
+static ULONG g_touchpad_sens = 2u;
+static BOOLEAN g_touchpad_enabled = TRUE;
+static BOOLEAN g_touch_injected;
+static HANDLE g_ic_focus_dev;
+
+static INJ_DEVICE *inj_lookup(HANDLE h)
+{
+  if (!h) {
+    return nullptr;
+  }
+  for (ULONG i = 0; i < INJ_MAX_DEVICES; i++) {
+    if (g_inj_devices[i].InUse && g_inj_devices[i].Handle == h) {
+      return &g_inj_devices[i];
+    }
+  }
+  return nullptr;
+}
+
+static HANDLE inj_alloc(ULONG type, ULONG max_count)
+{
+  for (ULONG i = 0; i < INJ_MAX_DEVICES; i++) {
+    if (!g_inj_devices[i].InUse) {
+      g_inj_devices[i].InUse = TRUE;
+      g_inj_devices[i].Type = type;
+      g_inj_devices[i].MaxCount = max_count;
+      g_inj_devices[i].Handle = (HANDLE)(ULONG_PTR)(0x71000u + g_inj_seq++);
+      return g_inj_devices[i].Handle;
+    }
+  }
+  return nullptr;
+}
+
+HANDLE NTAPI NtUserCreateSyntheticPointerDevice2(PVOID desc, PVOID reserved)
+{
+  (void)reserved;
+  if (!desc) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+  UserEnter();
+  HANDLE h = inj_alloc(2u, 10u);
+  UserLeave();
+  return h;
+}
+
+HANDLE NTAPI NtUserInitializeInputDeviceInjection(USHORT page, USHORT usage,
+                                                  PVOID infos, ULONG count,
+                                                  HANDLE root, ULONG flags,
+                                                  PVOID reserved)
+{
+  (void)page;
+  (void)usage;
+  (void)infos;
+  (void)root;
+  (void)flags;
+  (void)reserved;
+  UserEnter();
+  HANDLE h = inj_alloc(1u, count ? count : 1u);
+  UserLeave();
+  return h;
+}
+
+HANDLE NTAPI NtUserInitializeGenericHidInjection(PVOID desc, PVOID reserved)
+{
+  (void)reserved;
+  if (!desc) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+  UserEnter();
+  HANDLE h = inj_alloc(3u, 1u);
+  UserLeave();
+  return h;
+}
+
+BOOL NTAPI NtUserInitializeTouchInjection(ULONG max_count, ULONG feedback)
+{
+  (void)feedback;
+  if (max_count == 0u || max_count > 256u) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  g_touch_injected = TRUE;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserRemoveInjectionDevice(HANDLE dev)
+{
+  UserEnter();
+  INJ_DEVICE *d = inj_lookup(dev);
+  if (d) {
+    memset(d, 0, sizeof(*d));
+  }
+  UserLeave();
+  return d != nullptr;
+}
+
+BOOL NTAPI NtUserInjectDeviceInput(HANDLE dev, PVOID infos, ULONG count)
+{
+  (void)infos;
+  UserEnter();
+  INJ_DEVICE *d = inj_lookup(dev);
+  UserLeave();
+  return d != nullptr && count > 0u;
+}
+
+BOOL NTAPI NtUserInjectGenericHidInput(HANDLE dev, PVOID report, ULONG size)
+{
+  (void)report;
+  UserEnter();
+  INJ_DEVICE *d = inj_lookup(dev);
+  UserLeave();
+  return d != nullptr && size > 0u;
+}
+
+BOOL NTAPI NtUserInjectKeyboardInput(PVOID user_inputs, ULONG count)
+{
+  if (!user_inputs || !count) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+BOOL NTAPI NtUserInjectMouseInput(PVOID user_inputs, ULONG count)
+{
+  if (!user_inputs || !count) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+BOOL NTAPI NtUserInjectPointerInput(HANDLE dev, PVOID user_infos, ULONG count)
+{
+  (void)user_infos;
+  UserEnter();
+  INJ_DEVICE *d = inj_lookup(dev);
+  UserLeave();
+  return d != nullptr && count > 0u;
+}
+
+BOOL NTAPI NtUserInjectTouchInput(ULONG count, PVOID user_contacts)
+{
+  if (!g_touch_injected || !count || !user_contacts) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+BOOL NTAPI NtUserInjectGesture(HANDLE dev, ULONG a, PVOID b, PVOID c, PVOID d)
+{
+  (void)a;
+  (void)b;
+  (void)c;
+  (void)d;
+  UserEnter();
+  INJ_DEVICE *id = inj_lookup(dev);
+  UserLeave();
+  return id != nullptr;
+}
+
+BOOL NTAPI NtUserInjectTouchpadAction(PVOID action, ULONG count)
+{
+  return action != nullptr && count > 0u;
+}
+
+BOOL NTAPI NtUserSetFeatureReportResponse(HANDLE dev, PVOID report, ULONG size)
+{
+  (void)report;
+  UserEnter();
+  INJ_DEVICE *d = inj_lookup(dev);
+  UserLeave();
+  return d != nullptr && size > 0u;
+}
+
+BOOL NTAPI NtUserAcquireInteractiveControlBackgroundAccess(ULONG a, ULONG b,
+                                                           PVOID c)
+{
+  (void)a;
+  (void)b;
+  (void)c;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserGetInteractiveControlDeviceInfo(ULONG id, PVOID user_info)
+{
+  (void)id;
+  if (!user_info) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  ULONG zero[8] = {0};
+  return NT_SUCCESS(MimeCopyToUser(user_info, zero, sizeof(zero)));
+}
+
+BOOL NTAPI NtUserGetInteractiveControlInfo(ULONG id, PVOID user_info)
+{
+  (void)id;
+  if (!user_info) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  ULONG zero[8] = {0};
+  return NT_SUCCESS(MimeCopyToUser(user_info, zero, sizeof(zero)));
+}
+
+BOOL NTAPI NtUserGetInteractiveCtrlSupportedWaveforms(ULONG id, PVOID user_buf,
+                                                      PULONG user_count)
+{
+  (void)id;
+  (void)user_buf;
+  if (user_count) {
+    ULONG zero = 0u;
+    return NT_SUCCESS(MimeCopyToUser(user_count, &zero, sizeof(zero)));
+  }
+  return TRUE;
+}
+
+BOOL NTAPI NtUserInteractiveControlQueryUsage(ULONG id, USHORT page,
+                                              USHORT usage, USHORT idx,
+                                              PULONG user_val)
+{
+  (void)id;
+  (void)page;
+  (void)usage;
+  (void)idx;
+  if (user_val) {
+    ULONG zero = 0u;
+    return NT_SUCCESS(MimeCopyToUser(user_val, &zero, sizeof(zero)));
+  }
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSendInteractiveControlHapticsReport(ULONG id, ULONG size,
+                                                     PVOID report)
+{
+  (void)id;
+  return report != nullptr && size > 0u;
+}
+
+BOOL NTAPI NtUserSetInteractiveControlFocus(ULONG id, ULONG flags, HWND hwnd)
+{
+  (void)id;
+  (void)flags;
+  g_ic_focus_dev = hwnd;
+  return g_ic_focus_dev == hwnd;
+}
+
+BOOL NTAPI NtUserSetInteractiveCtrlRotationAngle(ULONG id, ULONG a, ULONG b,
+                                                 ULONG c, ULONG d)
+{
+  (void)id;
+  (void)a;
+  (void)b;
+  (void)c;
+  (void)d;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserConvertPrimaryPointerToMouseDrag(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtUserPromotePointer(ULONG id, ULONG flags)
+{
+  (void)flags;
+  return id != 0u;
+}
+
+BOOL NTAPI NtUserHidePointerContactVisualization(BOOL hide)
+{
+  (void)hide;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserGetPointerDeviceInputSpace(HANDLE dev, PULONG64 user_space)
+{
+  (void)dev;
+  if (!user_space) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  ULONG64 zero = 0u;
+  return NT_SUCCESS(MimeCopyToUser(user_space, &zero, sizeof(zero)));
+}
+
+BOOL NTAPI NtUserRegisterPointerInputTarget(HWND hwnd, HWND target, ULONG type,
+                                            ULONG flags)
+{
+  (void)target;
+  (void)type;
+  (void)flags;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserRegisterTouchHitTestingWindow(HWND hwnd, ULONG value)
+{
+  (void)value;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserRegisterTouchPadCapable(BOOL capable)
+{
+  (void)capable;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserRegisterTouchpadCapableWindow(HWND hwnd, BOOL capable)
+{
+  (void)capable;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserEnableTouchPad(BOOL enable)
+{
+  g_touchpad_enabled = enable != FALSE;
+  return g_touchpad_enabled || !enable;
+}
+
+BOOL NTAPI NtUserDownlevelTouchpad(ULONG op, PVOID data)
+{
+  (void)op;
+  (void)data;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetMaxTouchpadSensitivity(ULONG sens)
+{
+  g_touchpad_sens = sens;
+  return g_touchpad_sens == sens;
+}
+
+BOOL NTAPI NtUserSetCalibrationData(HANDLE dev, ULONG count, PVOID data,
+                                    ULONG flags)
+{
+  (void)dev;
+  (void)flags;
+  return !count || data != nullptr;
+}
+
+ULONG NTAPI NtUserCreatePalmRejectionDelayZone(HWND hwnd, PVOID rect1,
+                                               PVOID rect2, PVOID rect3,
+                                               ULONG flags)
+{
+  (void)rect1;
+  (void)rect2;
+  (void)rect3;
+  (void)flags;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  ULONG id = w ? g_palm_zone_seq++ : 0u;
+  UserLeave();
+  return id;
+}
+
+BOOL NTAPI NtUserDestroyPalmRejectionDelayZone(ULONG id)
+{
+  return id != 0u;
+}
+
+BOOL NTAPI NtUserDelegateCapturePointers(ULONG count, PVOID ids, PVOID target)
+{
+  (void)target;
+  return !count || ids != nullptr;
+}
+
+BOOL NTAPI NtUserDelegateInput(ULONG a, PVOID b, PVOID c, PVOID d, ULONG e,
+                               ULONG f)
+{
+  (void)a;
+  (void)b;
+  (void)c;
+  (void)d;
+  (void)e;
+  (void)f;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserUndelegateInput(PVOID a, ULONG b)
+{
+  (void)a;
+  (void)b;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserHandleDelegatedInput(PVOID a, ULONG b)
+{
+  (void)a;
+  (void)b;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserShellHandwritingDelegateInput(ULONG a, PVOID b, PVOID c)
+{
+  (void)a;
+  (void)b;
+  (void)c;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserShellHandwritingHandleDelegatedInput(PVOID a, ULONG b)
+{
+  (void)a;
+  (void)b;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserShellHandwritingUndelegateInput(ULONG a, ULONG b)
+{
+  (void)a;
+  (void)b;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserRegisterManipulationThread(HANDLE thread)
+{
+  return thread != nullptr;
+}
+
+BOOL NTAPI NtUserSetManipulationInputTarget(ULONG id, HWND hwnd, ULONG a,
+                                            PVOID b, PVOID c, ULONG d)
+{
+  (void)id;
+  (void)a;
+  (void)b;
+  (void)c;
+  (void)d;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserRegisterDManipHook(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtUserGetDManipHookInitFunction(PVOID a, PVOID b)
+{
+  (void)a;
+  (void)b;
+  return FALSE;
+}
+
+BOOL NTAPI NtUserReportInertia(ULONG64 a, ULONG b, PVOID c, PVOID d, PVOID e,
+                               PVOID f)
+{
+  (void)a;
+  (void)b;
+  (void)c;
+  (void)d;
+  (void)e;
+  (void)f;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserStopAndEndInertia(HWND hwnd, ULONG flags)
+{
+  (void)flags;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserGetGestureExtArgs(HANDLE gesture, ULONG size, PVOID user_buf)
+{
+  (void)gesture;
+  if (!user_buf || !size) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  UCHAR zero[32];
+  ULONG n = size < sizeof(zero) ? size : sizeof(zero);
+  memset(zero, 0, n);
+  return NT_SUCCESS(MimeCopyToUser(user_buf, zero, n));
+}
+
+BOOL NTAPI NtUserProcessInkFeedbackCommand(ULONG a, PVOID b, ULONG c)
+{
+  (void)a;
+  (void)b;
+  (void)c;
+  return TRUE;
 }

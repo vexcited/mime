@@ -2276,3 +2276,44 @@ HCURSOR NTAPI NtUserSetCursor(HCURSOR cursor)
     UserLeave();
     return old;
 }
+
+void NTAPI NtUserShowSystemCursor(BOOL show)
+{
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  if (t) {
+    CursorShow(t, show != FALSE);
+  }
+  UserLeave();
+}
+
+BOOL NTAPI NtUserSetSystemCursor(HCURSOR cursor, DWORD id)
+{
+  (void)id;
+  UserEnter();
+  BOOL ok = cursor && lookup(cursor) != nullptr;
+  if (!ok) {
+    W32SetLastError(ERROR_INVALID_CURSOR_HANDLE);
+  }
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserLockCursor(HCURSOR cursor)
+{
+  UserEnter();
+  BOOL ok = !cursor || lookup(cursor) != nullptr;
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserHideCursorNoCapture(void)
+{
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  if (t && !t->Capture) {
+    CursorSet(nullptr);
+  }
+  UserLeave();
+  return TRUE;
+}

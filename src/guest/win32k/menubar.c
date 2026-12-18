@@ -651,3 +651,79 @@ ULONG_PTR MenuBarCall(WND *w, PVOID user_request)
         return 0;
     return result;
 }
+
+LONG NTAPI NtUserCalcMenuBar(HWND hwnd, LONG left, LONG width, LONG top,
+                             RECT *user_rect)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  LONG height = 0;
+
+  if (w) {
+    height = MenuBarCompute(w, left, top, width);
+    w->MenuBarHeight = height;
+  }
+  else {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+  }
+
+  UserLeave();
+
+  if (w && user_rect) {
+    RECT r = {left, top, left + width, top + height};
+    MimeCopyToUser(user_rect, &r, sizeof(r));
+  }
+
+  return height;
+}
+
+BOOL NTAPI NtUserPaintMenuBar(HWND hwnd, HDC hdc, LONG left, LONG width,
+                              LONG top, BOOL active)
+{
+  (void)active;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  DC *dc = DcLookup(hdc);
+  BOOL ok = FALSE;
+
+  if (w && dc && dc->Surface) {
+    MenuBarCompute(w, left, top, width);
+    POINT origin = dc->Origin;
+    MenuBarPaint(w, dc->Surface, nullptr, origin);
+    ok = TRUE;
+  }
+
+  UserLeave();
+  return ok;
+}
+
+LONG NTAPI NtUserDrawMenuBarTemp(HWND hwnd, HDC hdc, const RECT *user_rect,
+                                 HMENU menu, HFONT font)
+{
+  (void)font;
+  RECT rect;
+  if (!user_rect ||
+      !NT_SUCCESS(MimeCopyFromUser(&rect, user_rect, sizeof(rect)))) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  DC *dc = DcLookup(hdc);
+  LONG height = 0;
+
+  if (w && dc && dc->Surface) {
+    MENU *m = menu ? MenuLookup(menu) : bar_menu(w);
+    if (m && m->Count) {
+      UserReference(&m->Header);
+      layout(w, m, rect.left, rect.top, rect.right - rect.left);
+      UserDereference(&m->Header);
+      height = w->MenuBar && w->MenuBar->Rows ? w->MenuBar->Rows + 1 : 0;
+      MenuBarPaint(w, dc->Surface, nullptr, dc->Origin);
+    }
+  }
+
+  UserLeave();
+  return height;
+}

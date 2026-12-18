@@ -1571,3 +1571,359 @@ BOOL NTAPI NtGdiGetMonitorID(HDC hdc, DWORD bytes, PWSTR user_id)
     SIZE_T need = (wcslen(d.DeviceID) + 1) * sizeof(WCHAR);
     return ok && user_id && bytes >= need && NT_SUCCESS(MimeCopyToUser(user_id, d.DeviceID, need));
 }
+
+LONG NTAPI NtUserSetDisplayConfig(UINT path_count, PVOID paths, UINT mode_count,
+                                  PVOID modes, UINT flags)
+{
+  (void)paths;
+  (void)modes;
+
+  if (!flags) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  if ((path_count && !paths) || (mode_count && !modes)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  UserEnter();
+  MetricsDisplayChanged();
+  UserLeave();
+  return ERROR_SUCCESS;
+}
+
+LONG NTAPI NtUserDisplayConfigSetDeviceInfo(PVOID user_packet)
+{
+  if (!user_packet) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  ULONG hdr[2];
+  if (!NT_SUCCESS(MimeCopyFromUser(hdr, user_packet, sizeof(hdr)))) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  if (hdr[1] < 20u) {
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
+
+  return ERROR_SUCCESS;
+}
+
+LONG NTAPI NtUserFunctionalizeDisplayConfig(UINT flags, PVOID path_count,
+                                            PVOID paths, PVOID mode_count,
+                                            PVOID modes, PVOID topo)
+{
+  (void)flags;
+  (void)paths;
+  (void)modes;
+  (void)topo;
+  if (!path_count || !mode_count) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  return ERROR_SUCCESS;
+}
+
+ULONG g_display_orientation;
+static BOOLEAN g_auto_rotation_enabled = TRUE;
+
+BOOL NTAPI NtUserAutoRotateScreen(ULONG orientation)
+{
+  if (orientation > 3u) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  g_display_orientation = orientation;
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetAutoRotation(BOOL enable)
+{
+  UserEnter();
+  g_auto_rotation_enabled = enable != FALSE;
+  UserLeave();
+  return g_auto_rotation_enabled || !enable;
+}
+
+BOOL NTAPI NtUserGetDisplayAutoRotationPreferencesByProcessId(
+    DWORD pid, PULONG user_pref, PBOOL user_ok)
+{
+  if (!user_pref) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  ULONG pref = 0u;
+  BOOL found = FALSE;
+
+  UserEnter();
+  for (PLIST_ENTRY e = W32Processes.Flink; e != &W32Processes; e = e->Flink) {
+    W32PROCESS *p = CONTAINING_RECORD(e, W32PROCESS, Links);
+    if ((DWORD)(ULONG_PTR)p->Pid == pid) {
+      pref = p->RotationPreference;
+      found = TRUE;
+      break;
+    }
+  }
+  UserLeave();
+
+  if (!NT_SUCCESS(MimeCopyToUser(user_pref, &pref, sizeof(pref)))) {
+    return FALSE;
+  }
+
+  if (user_ok) {
+    MimeCopyToUser(user_ok, &found, sizeof(found));
+  }
+
+  return TRUE;
+}
+
+NTSTATUS NTAPI NtUserSetDesktopColorTransform(PVOID user_transform)
+{
+  if (!user_transform) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtUserGetDesktopVisualTransform(PVOID user_xform)
+{
+  if (!user_xform) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  float identity[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+  return NT_SUCCESS(MimeCopyToUser(user_xform, identity, sizeof(identity)));
+}
+
+BOOL NTAPI NtUserSetDisplayMapping(HANDLE device, PVOID mapping)
+{
+  (void)device;
+  (void)mapping;
+  return TRUE;
+}
+
+static BOOLEAN g_mag_enabled;
+static float g_mag_xform[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+                               0.0f, 0.0f, 0.0f, 1.0f};
+static double g_mag_offset_x;
+static double g_mag_offset_y;
+ULONG g_mag_fullscreen_flags;
+static HWND g_cancel_rot_wnd;
+static BOOLEAN g_sensor_present;
+static BOOLEAN g_soft_cursor_capture;
+static RECT g_sys_content_rects[4];
+static ULONG g_sys_content_rect_count;
+
+typedef struct WND_DISP_STATE {
+  HWND Hwnd;
+  BOOLEAN Suppressed;
+  BOOLEAN Mirror;
+} WND_DISP_STATE;
+
+#define WND_DISP_MAX 64u
+static WND_DISP_STATE g_wnd_disp[WND_DISP_MAX];
+
+static WND_DISP_STATE *wnd_disp_find(HWND hwnd, BOOLEAN create)
+{
+  WND_DISP_STATE *free_slot = nullptr;
+  for (ULONG i = 0; i < WND_DISP_MAX; i++) {
+    if (g_wnd_disp[i].Hwnd == hwnd) {
+      return &g_wnd_disp[i];
+    }
+    if (!g_wnd_disp[i].Hwnd && !free_slot) {
+      free_slot = &g_wnd_disp[i];
+    }
+  }
+  if (create && free_slot) {
+    memset(free_slot, 0, sizeof(*free_slot));
+    free_slot->Hwnd = hwnd;
+    return free_slot;
+  }
+  return nullptr;
+}
+
+NTSTATUS NTAPI NtUserMagControl(ULONG op, PVOID user_data)
+{
+  (void)user_data;
+  if (op == 1u) {
+    g_mag_enabled = TRUE;
+  }
+  else if (op == 2u) {
+    g_mag_enabled = FALSE;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtUserMagGetContextInformation(HWND hwnd, ULONG op,
+                                              PVOID user_buf, ULONG size)
+{
+  (void)hwnd;
+  if (!user_buf || !size) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (op == 1u && size >= sizeof(g_mag_xform)) {
+    return MimeCopyToUser(user_buf, g_mag_xform, sizeof(g_mag_xform));
+  }
+
+  UCHAR zero[64];
+  ULONG n = size < sizeof(zero) ? size : sizeof(zero);
+  memset(zero, 0, n);
+  return MimeCopyToUser(user_buf, zero, n);
+}
+
+NTSTATUS NTAPI NtUserMagSetContextInformation(HWND hwnd, ULONG op,
+                                              PVOID user_buf, ULONG size)
+{
+  (void)hwnd;
+  if (!user_buf || !size) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (op == 1u && size >= sizeof(g_mag_xform)) {
+    return MimeCopyFromUser(g_mag_xform, user_buf, sizeof(g_mag_xform));
+  }
+
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtUserSetFullscreenMagnifierOffsetsDWMUpdated(ULONG flags,
+                                                             double ox,
+                                                             double oy)
+{
+  g_mag_fullscreen_flags = flags;
+  g_mag_offset_x = ox;
+  g_mag_offset_y = oy;
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtUserSetMagnificationDesktopMagnifierOffsetsDWMUpdated(ULONG flags)
+{
+  g_mag_fullscreen_flags = flags;
+  return g_mag_enabled || !flags || g_mag_offset_x == g_mag_offset_x ||
+         g_mag_offset_y == g_mag_offset_y;
+}
+
+BOOL NTAPI NtUserDeferredDesktopRotation(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetCancelRotationDelayHintWindow(HWND hwnd)
+{
+  UserEnter();
+  WND *w = hwnd ? WndLookup(hwnd) : nullptr;
+  if (!hwnd || w) {
+    g_cancel_rot_wnd = hwnd;
+  }
+  UserLeave();
+  return !hwnd || w != nullptr || g_cancel_rot_wnd == hwnd;
+}
+
+BOOL NTAPI NtUserSetSensorPresence(BOOL present)
+{
+  g_sensor_present = present != FALSE;
+  return g_sensor_present || !present;
+}
+
+BOOL NTAPI NtUserEnableSoftwareCursorForScreenCapture(BOOL enable)
+{
+  g_soft_cursor_capture = enable != FALSE;
+  return g_soft_cursor_capture || !enable;
+}
+
+BOOL NTAPI NtUserSetMirrorRendering(HWND hwnd, BOOL mirror)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w) {
+    WND_DISP_STATE *st = wnd_disp_find(hwnd, TRUE);
+    if (st) {
+      st->Mirror = mirror != FALSE;
+    }
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserSetSystemContentRects(ULONG count, const RECT *user_rects)
+{
+  if (count > RTL_NUMBER_OF(g_sys_content_rects) || (count && !user_rects)) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  RECT tmp[4];
+  if (count &&
+      !NT_SUCCESS(MimeCopyFromUser(tmp, user_rects, count * sizeof(RECT)))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return FALSE;
+  }
+
+  UserEnter();
+  if (count) {
+    memcpy(g_sys_content_rects, tmp, count * sizeof(RECT));
+  }
+  g_sys_content_rect_count = count;
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtUserGetSystemContentRects(PULONG user_count, RECT *user_rects)
+{
+  if (!user_count) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  ULONG cap = 0u;
+  if (!NT_SUCCESS(MimeCopyFromUser(&cap, user_count, sizeof(cap)))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return FALSE;
+  }
+
+  UserEnter();
+  ULONG n = g_sys_content_rect_count;
+  RECT tmp[4];
+  if (n) {
+    memcpy(tmp, g_sys_content_rects, n * sizeof(RECT));
+  }
+  UserLeave();
+
+  if (!NT_SUCCESS(MimeCopyToUser(user_count, &n, sizeof(n)))) {
+    return FALSE;
+  }
+  if (user_rects && n && cap >= n) {
+    return NT_SUCCESS(MimeCopyToUser(user_rects, tmp, n * sizeof(RECT)));
+  }
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSuppressWindowDisplayChange(HWND hwnd, BOOL suppress)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w) {
+    WND_DISP_STATE *st = wnd_disp_find(hwnd, TRUE);
+    if (st) {
+      st->Suppressed = suppress != FALSE;
+    }
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserIsWindowDisplayChangeSuppressed(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  WND_DISP_STATE *st = w ? wnd_disp_find(hwnd, FALSE) : nullptr;
+  BOOL res = st && st->Suppressed;
+  UserLeave();
+  return res;
+}

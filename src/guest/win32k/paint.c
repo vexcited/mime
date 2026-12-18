@@ -1170,3 +1170,62 @@ BOOL NTAPI NtUserPrintWindow(HWND hwnd, HDC hdc, UINT flags)
     UserLeave();
     return ok;
 }
+
+BOOL NTAPI NtUserPaintDesktop(HDC hdc)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  BOOL ok = FALSE;
+
+  if (dc && dc->Surface) {
+    RECT r = {0, 0, dc->Surface->Width, dc->Surface->Height};
+    HBRUSH br = MetricsSysColorBrush(COLOR_BACKGROUND);
+    BRUSH *b = (BRUSH *)GdiLookup(br, GDI_TYPE_BRUSH);
+    ok = GdiPatBltDc(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     PATCOPY, b);
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserDrawAnimatedRects(HWND hwnd, int id_ani, const RECT *user_from,
+                                   const RECT *user_to)
+{
+  (void)hwnd;
+  RECT from, to;
+
+  if (id_ani != 3 || !user_from || !user_to ||
+      !NT_SUCCESS(MimeCopyFromUser(&from, user_from, sizeof(from))) ||
+      !NT_SUCCESS(MimeCopyFromUser(&to, user_to, sizeof(to)))) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtUserPaintMonitor(HWND hwnd, HDC hdc, const RECT *user_rect)
+{
+  (void)hwnd;
+  RECT r;
+  BOOLEAN has_rect =
+      user_rect && NT_SUCCESS(MimeCopyFromUser(&r, user_rect, sizeof(r)));
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  BOOL ok = FALSE;
+
+  if (dc && dc->Surface) {
+    if (!has_rect) {
+      r = (RECT){0, 0, dc->Surface->Width, dc->Surface->Height};
+    }
+    HBRUSH br = MetricsSysColorBrush(COLOR_BACKGROUND);
+    BRUSH *b = (BRUSH *)GdiLookup(br, GDI_TYPE_BRUSH);
+    ok = GdiPatBltDc(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     PATCOPY, b);
+  }
+
+  UserLeave();
+  return ok;
+}

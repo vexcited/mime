@@ -370,7 +370,8 @@ static void zorder_top_level(WND *w, HWND after)
     ULONG max = 0;
     for (WND *c = g_desktop->FirstChild; c; c = c->Next)
         max++;
-    WND **list = W32Alloc(2 * max * sizeof(WND *));
+    WND *local[64];
+    WND **list = max <= 32 ? local : W32Alloc(2 * max * sizeof(WND *));
     if (!list) {
         zorder_alone(w, after);
         return;
@@ -440,7 +441,9 @@ static void zorder_top_level(WND *w, HWND after)
                     }
         }
     }
-    W32Free(list);
+    if (list != local) {
+        W32Free(list);
+    }
 }
 
 /* a fingerprint of the order of the children and of their topmost bits. */
@@ -1202,7 +1205,9 @@ static void sync_paint(WND *w)
         ULONG count = 0;
         for (WND *c = w->FirstChild; c; c = c->Next)
             count++;
-        HWND *list = count ? W32Alloc(count * sizeof(HWND)) : nullptr;
+        HWND local[32];
+        HWND *list = count == 0 ? nullptr
+                     : (count <= 32 ? local : W32Alloc(count * sizeof(HWND)));
         if (list) {
             count = 0;
             for (WND *c = w->FirstChild; c; c = c->Next)
@@ -1212,7 +1217,9 @@ static void sync_paint(WND *w)
                 if (c && c->Parent == w)
                     sync_paint(c);
             }
-            W32Free(list);
+            if (list != local) {
+                W32Free(list);
+            }
         }
     }
     UserDereference(&w->Header);
@@ -1256,16 +1263,28 @@ static void zgroup_begin(ZGROUP *g, WND *w, HWND after, UINT flags)
     ULONG max = 0;
     for (WND *c = g_desktop->FirstChild; c; c = c->Next)
         max++;
-    WND **list = W32Alloc(2 * max * sizeof(WND *));
-    if (!list)
+    WND *local[64];
+    WND **scratch = max <= 32 ? local : W32Alloc(2 * max * sizeof(WND *));
+    if (!scratch)
         return;
-    ULONG n = zorder_members(w, after, list, max), kept = 0;
+    ULONG n = zorder_members(w, after, scratch, max), kept = 0;
     for (ULONG i = 0; i < n; i++)
-        if (list[i] == w || list[i]->Thread == w->Thread)
-            list[kept++] = list[i];
+        if (scratch[i] == w || scratch[i]->Thread == w->Thread)
+            scratch[kept++] = scratch[i];
     if (kept < 2) {
-        W32Free(list);
+        if (scratch != local) {
+            W32Free(scratch);
+        }
         return;
+    }
+    WND **list = scratch;
+    if (scratch == local) {
+        list = W32Alloc(2 * kept * sizeof(WND *));
+        if (!list) {
+            return;
+        }
+        memcpy(list, local, kept * sizeof(WND *));
+        max = kept;
     }
     g->list = list;
     g->prev = list + max;
@@ -2171,9 +2190,12 @@ void WndShowOwned(WND *owner, UINT cmd)
     ULONG count = 0;
     for (WND *c = g_desktop->FirstChild; c; c = c->Next)
         count++;
-    HWND *list = count ? W32Alloc(count * sizeof(HWND)) : nullptr;
-    if (!list)
+    HWND local[32];
+    HWND *list = count == 0 ? nullptr
+                 : (count <= 32 ? local : W32Alloc(count * sizeof(HWND)));
+    if (!list) {
         return;
+    }
     count = 0;
     for (WND *c = g_desktop->FirstChild; c; c = c->Next)
         list[count++] = WndHandle(c);
@@ -2197,7 +2219,9 @@ void WndShowOwned(WND *owner, UINT cmd)
             MsgSend(c, WM_SHOWWINDOW, show, cmd);
     }
     UserDereference(&owner->Header);
-    W32Free(list);
+    if (list != local) {
+        W32Free(list);
+    }
 }
 
 /* xxxActivateWindow with AW_SKIP: the activation goes to the owner or the next visible window of the thread. */
@@ -5938,15 +5962,19 @@ BOOL NTAPI NtUserRestoreWindowDpiChanges(HWND hwnd)
     return r;
 }
 
-/* the window decides its dpi in a later Windows, here nothing can be set. */
 BOOL NTAPI NtUserSetDpiForWindow(HWND hwnd, UINT dpi)
 {
-    UserEnter();
-    WND *w = WndLookup(hwnd);
-    if (w)
-        W32SetLastError(ERROR_NOT_SUPPORTED);
-    UserLeave();
-    return FALSE;
+  (void)dpi;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w && w != WndDesktop() && !is_message_window(w)) {
+    W32SetLastError(ERROR_NOT_SUPPORTED);
+  }
+  else if (!w) {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+  }
+  UserLeave();
+  return FALSE;
 }
 
 /* a per monitor top level window decides whether its children hear of the dpi, and the frame follows. */
@@ -6041,4 +6069,701 @@ BOOL NTAPI NtUserSetDialogControlDpiChangeBehavior(HWND hwnd, UINT mask, UINT va
     }
     UserLeave();
     return ok;
+}
+
+UINT NTAPI NtUserArrangeIconicWindows(HWND hwnd)
+{
+  UserEnter();
+  WND *parent = WndLookup(hwnd);
+  UINT row_height = 0;
+
+  if (parent) {
+    UINT dpi = WndFrameDpi(parent);
+    LONG sx = MetricsGet(SM_CXICONSPACING, dpi);
+    LONG sy = MetricsGet(SM_CYICONSPACING, dpi);
+    if (sx <= 0) {
+      sx = 75;
+    }
+    if (sy <= 0) {
+      sy = 75;
+    }
+
+    LONG x = 0;
+    LONG y = parent->ClientRect.bottom - parent->ClientRect.top - sy;
+    if (y < 0) {
+      y = 0;
+    }
+
+    for (WND *c = parent->FirstChild; c; c = c->Next) {
+      if ((c->Style & WS_MINIMIZE) && (c->Style & WS_VISIBLE)) {
+        WndSetPos(c, nullptr, x, y, sx, sy, SWP_NOZORDER | SWP_NOACTIVATE);
+        row_height = (UINT)sy;
+        x += sx;
+        if (x + sx > parent->ClientRect.right - parent->ClientRect.left) {
+          x = 0;
+          y -= sy;
+          if (y < 0) {
+            y = 0;
+          }
+        }
+      }
+    }
+  }
+  else {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+  }
+
+  UserLeave();
+  return row_height;
+}
+
+void NTAPI NtUserSwitchToThisWindow(HWND hwnd, BOOL alt_tab)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w && !w->Header.Destroyed) {
+    if (alt_tab && (w->Style & WS_MINIMIZE)) {
+      WndShow(w, SW_RESTORE);
+    }
+    WndSetPos(w, nullptr, 0, 0, 0, 0,
+              SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    InputSetForeground(w);
+  }
+  UserLeave();
+}
+
+BOOL NTAPI NtUserCanCurrentThreadChangeForeground(void)
+{
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  BOOL ok = t && (!InputForeground || !InputForeground->Thread ||
+                  InputForeground->Thread->Process == t->Process ||
+                  W32InputOwner(InputForeground->Thread) == W32InputOwner(t));
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserClearForeground(void)
+{
+  UserEnter();
+  InputSetForeground(nullptr);
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtUserUpdateClientRect(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w && !w->Header.Destroyed) {
+    WndSetPos(w, nullptr, 0, 0, 0, 0,
+              SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                  SWP_FRAMECHANGED);
+  }
+  else if (!w) {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserUpdateWindows(HWND hwnd, PVOID unused)
+{
+  (void)unused;
+  UserEnter();
+  WND *w = hwnd ? WndLookup(hwnd) : WndDesktop();
+  BOOL ok = FALSE;
+
+  if (w) {
+    WndInvalidateRegion(w, nullptr,
+                        RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    ok = TRUE;
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserValidateHandleSecure(HANDLE h)
+{
+  UserEnter();
+  BOOL ok = UserLookup(h, 0) != nullptr;
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserUserHandleGrantAccess(HANDLE h, HANDLE job, BOOL grant)
+{
+  (void)job;
+  (void)grant;
+  UserEnter();
+  BOOL ok = UserLookup(h, 0) != nullptr;
+  UserLeave();
+  if (!ok) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+  }
+  return ok;
+}
+
+BOOL NTAPI NtUserCheckWindowThreadDesktop(HWND hwnd, DWORD tid)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  W32THREAD *t =
+      tid ? W32LookupThread((HANDLE)(ULONG_PTR)tid) : W32GetThread();
+  BOOL ok = w && t && (!w->Thread || w->Thread->Desktop == t->Desktop);
+  UserLeave();
+  return ok;
+}
+
+ULONG NTAPI NtUserDWP_GetEnabledPopupOffset(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  ULONG off = 0;
+
+  if (w) {
+    WND *desktop = WndDesktop();
+    for (WND *c = desktop ? desktop->FirstChild : nullptr; c; c = c->Next) {
+      if (c->Owner == w && (c->Style & WS_VISIBLE) &&
+          !(c->Style & WS_DISABLED)) {
+        off = c->Header.DeskOffset;
+        break;
+      }
+    }
+  }
+
+  UserLeave();
+  return off;
+}
+
+BOOL NTAPI NtUserFrostCrashedWindow(HWND hwnd, HWND ghost)
+{
+  (void)ghost;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserDisableProcessWindowFiltering(void)
+{
+  UserEnter();
+  W32PROCESS *p = W32GetProcess();
+  if (p) {
+    p->WindowFilterDisabled = TRUE;
+  }
+  UserLeave();
+  return TRUE;
+}
+
+HWND NTAPI NtUserWindowFromPhysicalPoint(ULONG64 packed_pt)
+{
+  POINT pt = {(LONG)(packed_pt & 0xFFFFFFFFu), (LONG)(packed_pt >> 32)};
+  UserEnter();
+  WND *desktop = WndDesktop();
+  HWND found = nullptr;
+
+  for (WND *c = desktop ? desktop->FirstChild : nullptr; c; c = c->Next) {
+    POINT at = pt;
+    DpiPixelConvert(&at, DPI_PHYSICAL, c->Awareness);
+    if (!(c->Style & WS_VISIBLE) || (c->Style & WS_MINIMIZE) ||
+        (c->ExStyle & WS_EX_TRANSPARENT) || (c->ExStyle & 0x80000000u) ||
+        !RectContains(&c->WindowRect, at.x, at.y) || !LayerHitTest(c, at)) {
+      continue;
+    }
+    found = WndHandle(WndFromPoint(c, at));
+    break;
+  }
+
+  UserLeave();
+  return found;
+}
+
+BOOL NTAPI NtUserGetOwnerTransformedMonitorRect(HWND hwnd, HMONITOR monitor,
+                                                UINT flags, RECT *user_out)
+{
+  (void)flags;
+  if (!user_out) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  LONG idx = monitor ? MonitorIndexOfHandle(monitor) : 0;
+  if (idx < 0) {
+    idx = 0;
+  }
+
+  RECT r = {0, 0, 0, 0};
+  BOOL ok = ScreenMonitorRect((ULONG)idx, &r);
+  if (ok && w) {
+    DpiRectConvert(&r, DPI_PHYSICAL, w->Awareness);
+  }
+  UserLeave();
+
+  if (!ok) {
+    return FALSE;
+  }
+
+  return NT_SUCCESS(MimeCopyToUser(user_out, &r, sizeof(r)));
+}
+
+HWND g_progman_wnd;
+HWND g_taskman_wnd;
+HWND g_shell_notify_wnd;
+
+DWORD NTAPI NtUserGetWindowThreadProcessId(HWND hwnd, LPDWORD user_pid)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  DWORD tid = 0;
+  DWORD pid = 0;
+
+  if (w && w->Thread) {
+    tid = (DWORD)(ULONG_PTR)w->Thread->Tid;
+    if (w->Thread->Process) {
+      pid = (DWORD)(ULONG_PTR)w->Thread->Process->Pid;
+    }
+  }
+  else if (!w) {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+  }
+
+  UserLeave();
+
+  if (w && user_pid) {
+    MimeCopyToUser(user_pid, &pid, sizeof(pid));
+  }
+
+  return tid;
+}
+
+HWND NTAPI NtUserGetTopLevelWindow(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  HWND top = w ? WndHandle(WndTopLevel(w)) : nullptr;
+  UserLeave();
+  return top;
+}
+
+HANDLE NTAPI NtUserGetWindowProcessHandle(HWND hwnd, DWORD access)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  PEPROCESS proc = (w && w->Thread && w->Thread->Process)
+                       ? w->Thread->Process->Process
+                       : nullptr;
+  if (proc) {
+    ObReferenceObject(proc);
+  }
+  UserLeave();
+
+  if (!proc) {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+    return nullptr;
+  }
+
+  HANDLE h = nullptr;
+  NTSTATUS st = ObOpenObjectByPointer(proc, 0, nullptr, access, PsProcessType,
+                                      UserMode, &h);
+  ObDereferenceObject(proc);
+  if (!NT_SUCCESS(st)) {
+    W32SetLastError(ERROR_ACCESS_DENIED);
+    return nullptr;
+  }
+
+  return h;
+}
+
+typedef struct WND_EXTRA_STATE {
+  HWND Hwnd;
+  ULONG Band;
+  ULONG Cloaked;
+  ULONG DarkMode;
+} WND_EXTRA_STATE;
+
+#define WND_EXTRA_MAX 128u
+static WND_EXTRA_STATE g_wnd_extra[WND_EXTRA_MAX];
+
+static WND_EXTRA_STATE *wnd_extra_find(HWND hwnd, BOOLEAN create)
+{
+  WND_EXTRA_STATE *free_slot = nullptr;
+
+  for (ULONG i = 0; i < WND_EXTRA_MAX; i++) {
+    if (g_wnd_extra[i].Hwnd == hwnd) {
+      return &g_wnd_extra[i];
+    }
+    if (!g_wnd_extra[i].Hwnd && !free_slot) {
+      free_slot = &g_wnd_extra[i];
+    }
+  }
+
+  if (create && free_slot) {
+    free_slot->Hwnd = hwnd;
+    free_slot->Band = 1u;
+    free_slot->Cloaked = 0u;
+    free_slot->DarkMode = 0u;
+    return free_slot;
+  }
+
+  return nullptr;
+}
+
+BOOL NTAPI NtUserGetWindowBand(HWND hwnd, PULONG user_band)
+{
+  if (!user_band) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  WND_EXTRA_STATE *st = w ? wnd_extra_find(hwnd, FALSE) : nullptr;
+  ULONG band = st ? st->Band : (w ? 1u : 0u);
+  UserLeave();
+
+  if (!w) {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+    return FALSE;
+  }
+
+  return NT_SUCCESS(MimeCopyToUser(user_band, &band, sizeof(band)));
+}
+
+BOOL NTAPI NtUserSetWindowBand(HWND hwnd, HWND insert_after, ULONG band)
+{
+  (void)insert_after;
+  if (band == 0u || band > 18u) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w) {
+    WND_EXTRA_STATE *st = wnd_extra_find(hwnd, TRUE);
+    if (st) {
+      st->Band = band;
+    }
+  }
+  UserLeave();
+  if (!w) {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+typedef struct WINCOMPATTRDATA {
+  ULONG Attribute;
+  PVOID Data;
+  ULONG Size;
+} WINCOMPATTRDATA;
+
+BOOL NTAPI NtUserGetWindowCompositionAttribute(HWND hwnd, PVOID user_data)
+{
+  WINCOMPATTRDATA req;
+  if (!user_data ||
+      !NT_SUCCESS(MimeCopyFromUser(&req, user_data, sizeof(req)))) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  WND_EXTRA_STATE *st = w ? wnd_extra_find(hwnd, FALSE) : nullptr;
+  ULONG val = 0u;
+  if (st && req.Attribute == 14u) {
+    val = st->Cloaked;
+  }
+  else if (st && req.Attribute == 26u) {
+    val = st->DarkMode;
+  }
+  UserLeave();
+
+  if (!w) {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+    return FALSE;
+  }
+
+  if (req.Data && req.Size) {
+    if ((req.Attribute == 14u || req.Attribute == 26u) &&
+        req.Size >= sizeof(ULONG)) {
+      if (!NT_SUCCESS(MimeCopyToUser(req.Data, &val, sizeof(val)))) {
+        W32SetLastError(ERROR_NOACCESS);
+        return FALSE;
+      }
+    }
+    else {
+      UCHAR zero[64];
+      ULONG n = req.Size < sizeof(zero) ? req.Size : sizeof(zero);
+      memset(zero, 0, n);
+      if (!NT_SUCCESS(MimeCopyToUser(req.Data, zero, n))) {
+        W32SetLastError(ERROR_NOACCESS);
+        return FALSE;
+      }
+    }
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetWindowCompositionAttribute(HWND hwnd, PVOID user_data)
+{
+  WINCOMPATTRDATA req;
+  if (!user_data ||
+      !NT_SUCCESS(MimeCopyFromUser(&req, user_data, sizeof(req)))) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  ULONG val = 0u;
+  if (req.Data && req.Size >= sizeof(ULONG)) {
+    MimeCopyFromUser(&val, req.Data, sizeof(val));
+  }
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w) {
+    WND_EXTRA_STATE *st = wnd_extra_find(hwnd, TRUE);
+    if (st && req.Attribute == 14u) {
+      st->Cloaked = val;
+    }
+    else if (st && req.Attribute == 26u) {
+      st->DarkMode = val;
+    }
+  }
+  UserLeave();
+
+  if (!w) {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtUserGetWindowMinimizeRect(HWND hwnd, RECT *user_rect)
+{
+  if (!user_rect) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  RECT r = {0, 0, 0, 0};
+  if (w) {
+    r = w->WindowRect;
+  }
+  UserLeave();
+
+  if (!w) {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+    return FALSE;
+  }
+
+  return NT_SUCCESS(MimeCopyToUser(user_rect, &r, sizeof(r)));
+}
+
+int NTAPI NtUserSetWindowRgnEx(HWND hwnd, HRGN rgn, BOOL redraw)
+{
+  return NtUserSetWindowRgn(hwnd, rgn, redraw);
+}
+
+BOOL NTAPI NtUserSetInternalWindowPos(HWND hwnd, UINT cmd, const RECT *user_rc,
+                                      const POINT *user_min)
+{
+  RECT rc;
+  POINT pt;
+  BOOLEAN has_rc =
+      user_rc && NT_SUCCESS(MimeCopyFromUser(&rc, user_rc, sizeof(rc)));
+  BOOLEAN has_pt =
+      user_min && NT_SUCCESS(MimeCopyFromUser(&pt, user_min, sizeof(pt)));
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  BOOL ok = FALSE;
+
+  if (w) {
+    if (has_rc) {
+      WndSetPos(w, nullptr, rc.left, rc.top, rc.right - rc.left,
+                rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (has_pt) {
+      w->MinPosition = pt;
+    }
+    WndShow(w, (int)cmd);
+    ok = TRUE;
+  }
+  else {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserSetWindowShowState(HWND hwnd, UINT cmd, ULONG flags,
+                                    const RECT *user_rect)
+{
+  (void)flags;
+  RECT rc;
+  BOOLEAN has_rc =
+      user_rect && NT_SUCCESS(MimeCopyFromUser(&rc, user_rect, sizeof(rc)));
+
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  BOOL ok = FALSE;
+
+  if (w) {
+    if (has_rc) {
+      WndSetPos(w, nullptr, rc.left, rc.top, rc.right - rc.left,
+                rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    WndShow(w, (int)cmd);
+    ok = TRUE;
+  }
+  else {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserSetVisible(HWND hwnd, BOOL visible)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  BOOL ok = FALSE;
+
+  if (w) {
+    if (visible) {
+      *WndEdit(w, Style) |= WS_VISIBLE;
+    }
+    else {
+      *WndEdit(w, Style) &= ~WS_VISIBLE;
+    }
+    ok = TRUE;
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserMinMaximize(HWND hwnd, UINT cmd, BOOL keep_hidden)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  BOOL ok = FALSE;
+
+  if (w) {
+    int show = (int)cmd;
+    if (keep_hidden && show == SW_MINIMIZE) {
+      show = SW_SHOWMINNOACTIVE;
+    }
+    WndShow(w, show);
+    ok = TRUE;
+  }
+  else {
+    W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserRedrawFrame(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w) {
+    WndInvalidateRegion(w, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW);
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserRedrawFrameAndHook(HWND hwnd)
+{
+  return NtUserRedrawFrame(hwnd);
+}
+
+BOOL NTAPI NtUserRedrawTitle(HWND hwnd, UINT flags)
+{
+  (void)flags;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w && FrameHasCaption(w->Style, w->ExStyle)) {
+    WndInvalidateRegion(w, nullptr, RDW_FRAME | RDW_INVALIDATE);
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+DWORD NTAPI NtUserGetListBoxInfo(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  DWORD res = w ? (DWORD)MsgSend(w, 0x01B2 /* LB_GETLISTBOXINFO */, 0, 0) : 0;
+  UserLeave();
+  return res;
+}
+
+HWND NTAPI NtUserGhostWindowFromHungWindow(HWND hwnd)
+{
+  (void)hwnd;
+  return nullptr;
+}
+
+HWND NTAPI NtUserHungWindowFromGhostWindow(HWND hwnd)
+{
+  (void)hwnd;
+  return nullptr;
+}
+
+BOOL NTAPI NtUserRegisterGhostWindow(HWND hung, HWND ghost)
+{
+  (void)hung;
+  (void)ghost;
+  return FALSE;
+}
+
+BOOL NTAPI NtUserSetChildWindowNoActivate(HWND hwnd)
+{
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  if (w) {
+    *WndEdit(w, ExStyle) |= WS_EX_NOACTIVATE;
+  }
+  UserLeave();
+  return w != nullptr;
+}
+
+BOOL NTAPI NtUserSetProgmanWindow(HWND hwnd)
+{
+  UserEnter();
+  g_progman_wnd = hwnd;
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetTaskmanWindow(HWND hwnd)
+{
+  UserEnter();
+  g_taskman_wnd = hwnd;
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtUserSetShellChangeNotifyHWND(HWND hwnd)
+{
+  UserEnter();
+  g_shell_notify_wnd = hwnd;
+  UserLeave();
+  return TRUE;
 }

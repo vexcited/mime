@@ -1349,3 +1349,95 @@ BOOL NTAPI NtUserRemoveClipboardFormatListener(HWND hwnd)
         W32SetLastError(ERROR_INVALID_PARAMETER);
     return ok;
 }
+
+BOOL NTAPI NtUserCheckProcessForClipboardAccess(DWORD pid, PULONG user_result)
+{
+  (void)pid;
+  ULONG access = 1u;
+  if (user_result &&
+      !NT_SUCCESS(MimeCopyToUser(user_result, &access, sizeof(access)))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtUserGetClipboardAccessToken(PHANDLE user_token, DWORD access)
+{
+  (void)access;
+  if (!user_token) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  HANDLE tok = nullptr;
+  if (!NT_SUCCESS(MimeCopyToUser(user_token, &tok, sizeof(tok)))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtUserGetClipboardMetadata(UINT format, PVOID user_meta)
+{
+  if (!user_meta) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  BOOLEAN found = FALSE;
+  for (ULONG i = 0; i < g_format_count; i++) {
+    if (g_formats[i].Format == format) {
+      found = TRUE;
+      break;
+    }
+  }
+  UserLeave();
+
+  if (!found) {
+    W32SetLastError(ERROR_CLIPBOARD_NOT_OPEN);
+    return FALSE;
+  }
+
+  ULONG zero[4] = {0, 0, 0, 0};
+  return NT_SUCCESS(MimeCopyToUser(user_meta, zero, sizeof(zero)));
+}
+
+int NTAPI NtUserGetPriorityClipboardFormat(UINT *user_list, int count)
+{
+  if (count <= 0 || !user_list) {
+    return 0;
+  }
+
+  if (count > 256) {
+    count = 256;
+  }
+
+  UINT list[256];
+  SIZE_T bytes = (SIZE_T)count * sizeof(UINT);
+  if (!NT_SUCCESS(MimeCopyFromUser(list, user_list, bytes))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return -1;
+  }
+
+  UserEnter();
+  int found = g_format_count ? -1 : 0;
+
+  if (g_format_count) {
+    for (int i = 0; i < count; i++) {
+      for (ULONG j = 0; j < g_format_count; j++) {
+        if (g_formats[j].Format == list[i]) {
+          found = (int)list[i];
+          goto done;
+        }
+      }
+    }
+  }
+
+done:
+  UserLeave();
+  return found;
+}

@@ -711,3 +711,92 @@ void NTAPI NtUserNotifyWinEvent(DWORD event, HWND hwnd, LONG object, LONG child)
     WinEventNotify(event, hwnd, object, child, self ? (DWORD)(ULONG_PTR)self->Tid : 0);
     UserLeave();
 }
+
+HHOOK NTAPI NtUserSetWindowsHookAW(int id, HOOKPROC proc, BOOL ansi)
+{
+  DWORD tid = (DWORD)(ULONG_PTR)PsGetCurrentThreadId();
+  return NtUserSetWindowsHookEx(nullptr, nullptr, tid, id, proc, ansi);
+}
+
+BOOL NTAPI NtUserUnhookWindowsHook(int id, HOOKPROC proc)
+{
+  if (id < WH_MIN || id > WH_MAX || !proc) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  BOOL ok = FALSE;
+  UserEnter();
+  W32THREAD *self = W32GetThread();
+  PLIST_ENTRY head = chain(id);
+
+  for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+    HOOK *h = CONTAINING_RECORD(e, HOOK, Links);
+    if (!h->Header.Destroyed && h->Proc == proc &&
+        (!self || h->Process == self->Process)) {
+      destroy_hook(h);
+      ok = TRUE;
+      break;
+    }
+  }
+
+  UserLeave();
+  if (!ok) {
+    W32SetLastError(ERROR_INVALID_HOOK_HANDLE);
+  }
+  return ok;
+}
+
+static BOOLEAN g_user_api_hook_active;
+static LONG g_msg_pump_hook_count;
+
+BOOL NTAPI NtUserRegisterUserApiHook(PUNICODE_STRING dll1, PUNICODE_STRING fn1,
+                                     PUNICODE_STRING dll2, PUNICODE_STRING fn2)
+{
+  (void)dll2;
+  (void)fn2;
+
+  if (!dll1 || !fn1) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  if (g_user_api_hook_active) {
+    UserLeave();
+    W32SetLastError(ERROR_ACCESS_DENIED);
+    return FALSE;
+  }
+
+  g_user_api_hook_active = TRUE;
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtUserUnregisterUserApiHook(void)
+{
+  UserEnter();
+  BOOL ok = g_user_api_hook_active;
+  g_user_api_hook_active = FALSE;
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserDoInitMessagePumpHook(void)
+{
+  UserEnter();
+  g_msg_pump_hook_count++;
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtUserDoUninitMessagePumpHook(void)
+{
+  UserEnter();
+  BOOL ok = g_msg_pump_hook_count > 0;
+  if (ok) {
+    g_msg_pump_hook_count--;
+  }
+  UserLeave();
+  return ok;
+}

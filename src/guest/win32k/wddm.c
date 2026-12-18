@@ -4,6 +4,14 @@ NTKERNELAPI extern MimeBootInfo *HalBootInfo;
 NTKERNELAPI NTSTATUS NTAPI KeDelayExecutionThread(KPROCESSOR_MODE mode, BOOLEAN alertable, PLARGE_INTEGER interval);
 NTKERNELAPI LARGE_INTEGER NTAPI KeQueryPerformanceCounter(PLARGE_INTEGER freq);
 NTKERNELAPI NTSTATUS NTAPI ZwClose(HANDLE handle);
+NTKERNELAPI NTSTATUS NTAPI ZwDuplicateObject(
+  HANDLE source_process,
+  HANDLE source_handle,
+  HANDLE target_process,
+  PHANDLE target_handle,
+  ACCESS_MASK desired_access,
+  ULONG handle_attributes,
+  ULONG options);
 
 #define WDDM_TAG 'mddW'
 
@@ -15,6 +23,13 @@ NTKERNELAPI NTSTATUS NTAPI ZwClose(HANDLE handle);
 #define WDDM_H_ALLOC_BASE 0x40050000u
 #define WDDM_H_SYNC_BASE  0x40060000u
 #define WDDM_H_KM_BASE    0x40070000u
+#define WDDM_H_HWCTX_BASE 0x40080000u
+#define WDDM_H_HWQ_BASE   0x40090000u
+#define WDDM_H_DB_BASE    0x400A0000u
+#define WDDM_H_OVL_BASE   0x400B0000u
+#define WDDM_H_PSESS_BASE 0x400C0000u
+#define WDDM_H_TW_BASE    0x400D0000u
+#define WDDM_H_SWAP_BASE  0x400E0000u
 #define WDDM_H_SHARE_BASE 0x80000000u
 #define WDDM_H_STEP       0x40u
 
@@ -255,6 +270,7 @@ MIME_STATIC_ASSERT(sizeof(WDDM_SYNCOBJECTINFO2) == 0x50, "D3DDDI_SYNCHRONIZATION
 #define WDDM_SYNC_CPU_NOTIFICATION         4u
 #define WDDM_SYNC_MONITORED_FENCE          5u
 #define WDDM_SYNC_PERIODIC_MONITORED_FENCE 7u
+#define WDDM_SYNC_NATIVE_FENCE             8u
 
 typedef struct WDDM_CREATESYNCOBJECT2 {
     D3DKMT_HANDLE hDevice;
@@ -791,6 +807,8 @@ typedef struct WDDM_SYNC {
     ULONG64 FenceValue;
     PVOID CpuVa;         /* user-mode 4KB page holding monitored fence ULONG64 */
     ULONG64 GpuVa;
+    ULONG64 MonitoredGpuVa;
+    BOOLEAN IsNativeFence;
     KEVENT Event;        /* kernel notification event woken on fence advance */
     HANDLE AsyncEvent;   /* optional user event for CPU notification */
 } WDDM_SYNC;
@@ -840,7 +858,116 @@ typedef struct WDDM_KEYED_MUTEX {
     D3DKMT_HANDLE SharedHandle;
     ULONG64 Value;
     BOOLEAN Acquired;
+    PVOID RuntimeData;
+    UINT RuntimeSize;
 } WDDM_KEYED_MUTEX;
+
+typedef struct WDDM_HWCONTEXT {
+    LIST_ENTRY Link;
+    D3DKMT_HANDLE Handle;
+    D3DKMT_HANDLE Device;
+    UINT NodeOrdinal;
+    UINT EngineAffinity;
+    UINT Flags;
+} WDDM_HWCONTEXT;
+
+typedef struct WDDM_HWQUEUE {
+    LIST_ENTRY Link;
+    D3DKMT_HANDLE Handle;
+    D3DKMT_HANDLE HwContext;
+    D3DKMT_HANDLE Device;
+    UINT Flags;
+    WDDM_SYNC *ProgressFence;
+} WDDM_HWQUEUE;
+
+typedef struct WDDM_DOORBELL {
+    LIST_ENTRY Link;
+    D3DKMT_HANDLE Handle;
+    D3DKMT_HANDLE HwQueue;
+    UINT Flags;
+    PVOID CpuVa;
+    PVOID SecondaryCpuVa;
+    PVOID StatusCpuVa;
+    PVOID LastQueuedCpuVa;
+    BOOLEAN Connected;
+} WDDM_DOORBELL;
+
+typedef struct WDDM_OVERLAY {
+    LIST_ENTRY Link;
+    D3DKMT_HANDLE Handle;
+    D3DKMT_HANDLE Device;
+    D3DKMT_HANDLE Allocation;
+    UINT VidPnSourceId;
+    RECT DstRect;
+    RECT SrcRect;
+    UINT Flags;
+    BOOLEAN Enabled;
+} WDDM_OVERLAY;
+
+typedef struct WDDM_OUTPUT_DUPL {
+    LIST_ENTRY Link;
+    D3DKMT_HANDLE Adapter;
+    UINT VidPnSourceId;
+    D3DKMT_HANDLE KeyedMutexes[4];
+    UINT KeyedMutexCount;
+    BOOLEAN FrameAcquired;
+    ULONG64 LastPresentTime;
+    ULONG64 LastMouseTime;
+    UINT AccumulatedFrames;
+} WDDM_OUTPUT_DUPL;
+
+typedef struct WDDM_PROTECTED_SESSION {
+    LIST_ENTRY Link;
+    D3DKMT_HANDLE Handle;
+    D3DKMT_HANDLE Device;
+    D3DKMT_HANDLE SharedHandle;
+    UINT Status;
+    PVOID RuntimeData;
+    UINT RuntimeSize;
+    PVOID DriverData;
+    UINT DriverSize;
+} WDDM_PROTECTED_SESSION;
+
+typedef struct WDDM_TRACKED_WORKLOAD {
+    LIST_ENTRY Link;
+    D3DKMT_HANDLE Handle;
+    D3DKMT_HANDLE Device;
+    UINT MaxInstances;
+    UINT NextIndex;
+    ULONG64 CompletedCount;
+    ULONG64 TotalDurationUs;
+    ULONG64 MinDurationUs;
+    ULONG64 MaxDurationUs;
+} WDDM_TRACKED_WORKLOAD;
+
+typedef struct WDDM_DEBUG_BLOB {
+    LIST_ENTRY Link;
+    UINT TargetPid;
+    PVOID MappedVa;
+    SIZE_T Size;
+} WDDM_DEBUG_BLOB;
+
+enum {
+  WDDM_HT_DEV = 1,
+  WDDM_HT_CTX = 2,
+  WDDM_HT_PQ = 3,
+  WDDM_HT_RES = 4,
+  WDDM_HT_ALLOC = 5,
+  WDDM_HT_SYNC = 6,
+  WDDM_HT_KM = 7,
+  WDDM_HT_HWCTX = 8,
+  WDDM_HT_HWQ = 9,
+  WDDM_HT_DB = 10,
+  WDDM_HT_OVL = 11,
+  WDDM_HT_PSESS = 12,
+  WDDM_HT_TW = 13,
+};
+
+typedef struct WDDM_HT_ENTRY {
+  D3DKMT_HANDLE Handle;
+  UCHAR Kind;
+  PVOID Obj;
+} WDDM_HT_ENTRY;
 
 typedef struct WDDM_PROCESS {
     LIST_ENTRY Link;
@@ -852,6 +979,14 @@ typedef struct WDDM_PROCESS {
     LIST_ENTRY Allocs;
     LIST_ENTRY Syncs;
     LIST_ENTRY KeyedMutexes;
+    LIST_ENTRY HwContexts;
+    LIST_ENTRY HwQueues;
+    LIST_ENTRY Doorbells;
+    LIST_ENTRY Overlays;
+    LIST_ENTRY OutputDupls;
+    LIST_ENTRY ProtectedSessions;
+    LIST_ENTRY TrackedWorkloads;
+    LIST_ENTRY DebugBlobs;
     UINT NextDevId;
     UINT NextCtxId;
     UINT NextPqId;
@@ -859,7 +994,30 @@ typedef struct WDDM_PROCESS {
     UINT NextAllocId;
     UINT NextSyncId;
     UINT NextKmId;
+    UINT NextHwCtxId;
+    UINT NextHwQId;
+    UINT NextDbId;
+    UINT NextOvlId;
+    UINT NextPsessId;
+    UINT NextTwId;
     ULONG64 NextGpuVa;
+    UINT BudgetTargetFg;
+    UINT BudgetTargetBg;
+    UINT YieldPctFg;
+    UINT YieldPctBg;
+    BOOLEAN DebugBlobEnabled;
+    BOOLEAN VailConnected;
+    LUID VailSessionLuid;
+    BOOLEAN HasExclusiveEngine;
+    D3DKMT_HANDLE ExclusiveEngineAdapter;
+    UINT ExclusiveEngineNode;
+    WDDM_HT_ENTRY *HtEntries;
+    ULONG HtCap;
+    ULONG HtCount;
+    BOOLEAN HtFallback;
+    BOOLEAN FseBlockActive;
+    LUID FseBlockLuid;
+    UINT FseBlockSource;
 } WDDM_PROCESS;
 
 /* Global shared resource/sync registry (supports legacy GlobalShare & NT handles). */
@@ -877,7 +1035,11 @@ typedef struct WDDM_SHARED_OBJ {
     LIST_ENTRY Link;
     D3DKMT_HANDLE GlobalHandle;
     PVOID NtObject; /* referenced PKEVENT when shared via NtGdiDdDDIShareObjects */
+    PWSTR Name;
     BOOLEAN IsSync;
+    BOOLEAN IsKeyedMutex;
+    BOOLEAN IsProtectedSession;
+    BOOLEAN IsNativeFence;
     LUID AdapterLuid;
     PEPROCESS OwnerProcess;
     WDDM_ALLOC *OwnerAlloc;
@@ -888,13 +1050,59 @@ typedef struct WDDM_SHARED_OBJ {
     UINT ResPrivSize;
     UINT NumAllocations;
     WDDM_SHARED_ALLOC_DATA *Allocs;
-    /* Sync payload */
+    /* Sync / KeyedMutex / ProtectedSession payload */
     UINT SyncType;
     ULONG64 FenceValue;
+    ULONG64 KeyedMutexValue;
+    UINT ProtectedStatus;
 } WDDM_SHARED_OBJ;
 
+typedef struct WDDM_SWAPCHAIN_SURF {
+    HANDLE NtSurface;
+    ULONG64 PhysicalAddress;
+    UINT Attributes;
+    BOOLEAN InUse;
+} WDDM_SWAPCHAIN_SURF;
+
+typedef struct WDDM_SWAPCHAIN {
+    LIST_ENTRY Link;
+    PVOID NtObject;
+    LUID AdapterLuid;
+    UINT Flags;
+    BOOLEAN Abandoned;
+    UINT SurfaceCount;
+    UINT SurfaceCap;
+    WDDM_SWAPCHAIN_SURF *Surfaces;
+    UINT NextAcquireIdx;
+    ULONG64 PresentId;
+    PVOID MetaData;
+    UINT MetaDataSize;
+    PVOID GlobalMetaData;
+    UINT GlobalMetaDataSize;
+} WDDM_SWAPCHAIN;
+
+typedef struct WDDM_BUNDLE {
+    LIST_ENTRY Link;
+    PVOID NtObject;
+    PWSTR Name;
+    UINT Count;
+    PVOID *Objects;
+} WDDM_BUNDLE;
+
+typedef struct WDDM_DISPMGR {
+    LIST_ENTRY Link;
+    PVOID NtObject;
+    UINT Flags;
+    UINT SourceOwnerPid;
+    BOOLEAN TargetAcquired;
+} WDDM_DISPMGR;
+
 static LIST_ENTRY g_wddm_procs = {&g_wddm_procs, &g_wddm_procs};
+static WDDM_PROCESS *g_wddm_proc_mru;
 static LIST_ENTRY g_wddm_shared = {&g_wddm_shared, &g_wddm_shared};
+static LIST_ENTRY g_wddm_swapchains = {&g_wddm_swapchains, &g_wddm_swapchains};
+static LIST_ENTRY g_wddm_bundles = {&g_wddm_bundles, &g_wddm_bundles};
+static LIST_ENTRY g_wddm_dispmgrs = {&g_wddm_dispmgrs, &g_wddm_dispmgrs};
 static UINT g_wddm_next_share_id = 1;
 
 static PVOID wddm_alloc(SIZE_T size)
@@ -931,107 +1139,501 @@ static void wddm_free_user(PVOID base)
     ZwFreeVirtualMemory(NtCurrentProcess(), &base, &zero, MEM_RELEASE);
 }
 
+static inline ULONG wddm_ht_hash(D3DKMT_HANDLE h, UCHAR kind, ULONG mask)
+{
+  ULONG v = (h ^ ((ULONG)kind * 0x9E3779B1u)) * 0x85EBCA6Bu;
+  return (v ^ (v >> 16)) & mask;
+}
+
+static BOOLEAN wddm_ht_grow(WDDM_PROCESS *wp)
+{
+  ULONG new_cap = wp->HtCap ? (wp->HtCap * 2u) : 128u;
+  WDDM_HT_ENTRY *arr = wddm_alloc((SIZE_T)new_cap * sizeof(WDDM_HT_ENTRY));
+  if (!arr) {
+    wp->HtFallback = TRUE;
+    return FALSE;
+  }
+
+  ULONG mask = new_cap - 1u;
+  for (ULONG i = 0; i < wp->HtCap; i++) {
+    if (!wp->HtEntries[i].Obj) {
+      continue;
+    }
+    ULONG idx = wddm_ht_hash(wp->HtEntries[i].Handle, wp->HtEntries[i].Kind,
+                             mask);
+    while (arr[idx].Obj) {
+      idx = (idx + 1u) & mask;
+    }
+    arr[idx] = wp->HtEntries[i];
+  }
+
+  wddm_free(wp->HtEntries);
+  wp->HtEntries = arr;
+  wp->HtCap = new_cap;
+  return TRUE;
+}
+
+static void wddm_ht_put(WDDM_PROCESS *wp, D3DKMT_HANDLE h, UCHAR kind,
+                        PVOID obj)
+{
+  if (!wp || !h || !obj) {
+    return;
+  }
+
+  if (!wp->HtCap || (wp->HtCount + 1u) * 10u >= wp->HtCap * 6u) {
+    if (!wddm_ht_grow(wp)) {
+      return;
+    }
+  }
+
+  ULONG mask = wp->HtCap - 1u;
+  ULONG idx = wddm_ht_hash(h, kind, mask);
+  while (wp->HtEntries[idx].Obj) {
+    if (wp->HtEntries[idx].Handle == h && wp->HtEntries[idx].Kind == kind) {
+      wp->HtEntries[idx].Obj = obj;
+      return;
+    }
+    idx = (idx + 1u) & mask;
+  }
+
+  wp->HtEntries[idx].Handle = h;
+  wp->HtEntries[idx].Kind = kind;
+  wp->HtEntries[idx].Obj = obj;
+  wp->HtCount++;
+}
+
+static void wddm_ht_del(WDDM_PROCESS *wp, D3DKMT_HANDLE h, UCHAR kind)
+{
+  if (!wp || !wp->HtEntries || !wp->HtCap || !h) {
+    return;
+  }
+
+  ULONG mask = wp->HtCap - 1u;
+  ULONG idx = wddm_ht_hash(h, kind, mask);
+  while (wp->HtEntries[idx].Obj) {
+    if (wp->HtEntries[idx].Handle == h && wp->HtEntries[idx].Kind == kind) {
+      ULONG hole = idx;
+      ULONG cur = (hole + 1u) & mask;
+      while (wp->HtEntries[cur].Obj) {
+        ULONG home = wddm_ht_hash(wp->HtEntries[cur].Handle,
+                                  wp->HtEntries[cur].Kind, mask);
+        if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+          wp->HtEntries[hole] = wp->HtEntries[cur];
+          hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+      }
+      wp->HtEntries[hole].Obj = nullptr;
+      wp->HtEntries[hole].Handle = 0;
+      wp->HtEntries[hole].Kind = 0;
+      wp->HtCount--;
+      return;
+    }
+    idx = (idx + 1u) & mask;
+  }
+}
+
+static PVOID wddm_ht_get(WDDM_PROCESS *wp, D3DKMT_HANDLE h, UCHAR kind)
+{
+  if (!wp || !wp->HtEntries || !wp->HtCap || !h) {
+    return nullptr;
+  }
+
+  ULONG mask = wp->HtCap - 1u;
+  ULONG idx = wddm_ht_hash(h, kind, mask);
+  while (wp->HtEntries[idx].Obj) {
+    if (wp->HtEntries[idx].Handle == h && wp->HtEntries[idx].Kind == kind) {
+      return wp->HtEntries[idx].Obj;
+    }
+    idx = (idx + 1u) & mask;
+  }
+
+  return nullptr;
+}
+
 static WDDM_PROCESS *wddm_proc(BOOLEAN create)
 {
-    PEPROCESS cur = PsGetCurrentProcess();
-    for (LIST_ENTRY *e = g_wddm_procs.Flink; e != &g_wddm_procs; e = e->Flink) {
-        WDDM_PROCESS *wp = CONTAINING_RECORD(e, WDDM_PROCESS, Link);
-        if (wp->Process == cur)
-            return wp;
+  PEPROCESS cur = PsGetCurrentProcess();
+  if (g_wddm_proc_mru && g_wddm_proc_mru->Process == cur) {
+    return g_wddm_proc_mru;
+  }
+
+  for (LIST_ENTRY *e = g_wddm_procs.Flink; e != &g_wddm_procs; e = e->Flink) {
+    WDDM_PROCESS *wp = CONTAINING_RECORD(e, WDDM_PROCESS, Link);
+    if (wp->Process == cur) {
+      g_wddm_proc_mru = wp;
+      return wp;
     }
-    if (!create)
-        return nullptr;
-    WDDM_PROCESS *wp = wddm_alloc(sizeof(*wp));
-    if (!wp)
-        return nullptr;
-    wp->Process = cur;
-    InitializeListHead(&wp->Devices);
-    InitializeListHead(&wp->Contexts);
-    InitializeListHead(&wp->PagingQueues);
-    InitializeListHead(&wp->Resources);
-    InitializeListHead(&wp->Allocs);
-    InitializeListHead(&wp->Syncs);
-    InitializeListHead(&wp->KeyedMutexes);
-    wp->NextDevId = 1;
-    wp->NextCtxId = 1;
-    wp->NextPqId = 1;
-    wp->NextResId = 1;
-    wp->NextAllocId = 1;
-    wp->NextSyncId = 1;
-    wp->NextKmId = 1;
-    wp->NextGpuVa = 0x0000010000000000ull;
-    InsertTailList(&g_wddm_procs, &wp->Link);
-    return wp;
+  }
+  if (!create) {
+    return nullptr;
+  }
+
+  WDDM_PROCESS *wp = wddm_alloc(sizeof(*wp));
+  if (!wp) {
+    return nullptr;
+  }
+  wp->Process = cur;
+  InitializeListHead(&wp->Devices);
+  InitializeListHead(&wp->Contexts);
+  InitializeListHead(&wp->PagingQueues);
+  InitializeListHead(&wp->Resources);
+  InitializeListHead(&wp->Allocs);
+  InitializeListHead(&wp->Syncs);
+  InitializeListHead(&wp->KeyedMutexes);
+  InitializeListHead(&wp->HwContexts);
+  InitializeListHead(&wp->HwQueues);
+  InitializeListHead(&wp->Doorbells);
+  InitializeListHead(&wp->Overlays);
+  InitializeListHead(&wp->OutputDupls);
+  InitializeListHead(&wp->ProtectedSessions);
+  InitializeListHead(&wp->TrackedWorkloads);
+  InitializeListHead(&wp->DebugBlobs);
+  wp->NextDevId = 1;
+  wp->NextCtxId = 1;
+  wp->NextPqId = 1;
+  wp->NextResId = 1;
+  wp->NextAllocId = 1;
+  wp->NextSyncId = 1;
+  wp->NextKmId = 1;
+  wp->NextHwCtxId = 1;
+  wp->NextHwQId = 1;
+  wp->NextDbId = 1;
+  wp->NextOvlId = 1;
+  wp->NextPsessId = 1;
+  wp->NextTwId = 1;
+  wp->NextGpuVa = 0x0000010000000000ull;
+  wp->BudgetTargetFg = 100;
+  wp->BudgetTargetBg = 100;
+  wp->YieldPctFg = 0;
+  wp->YieldPctBg = 0;
+  InsertTailList(&g_wddm_procs, &wp->Link);
+  g_wddm_proc_mru = wp;
+  return wp;
 }
 
 static WDDM_DEVICE *find_device(WDDM_PROCESS *wp, D3DKMT_HANDLE h)
 {
-    for (LIST_ENTRY *e = wp->Devices.Flink; e != &wp->Devices; e = e->Flink) {
-        WDDM_DEVICE *d = CONTAINING_RECORD(e, WDDM_DEVICE, Link);
-        if (d->Handle == h)
-            return d;
+  PVOID obj = wddm_ht_get(wp, h, WDDM_HT_DEV);
+  if (obj || !wp->HtFallback) {
+    return (WDDM_DEVICE *)obj;
+  }
+  for (LIST_ENTRY *e = wp->Devices.Flink; e != &wp->Devices; e = e->Flink) {
+    WDDM_DEVICE *d = CONTAINING_RECORD(e, WDDM_DEVICE, Link);
+    if (d->Handle == h) {
+      return d;
     }
-    return nullptr;
+  }
+  return nullptr;
 }
 
 static WDDM_CONTEXT *find_context(WDDM_PROCESS *wp, D3DKMT_HANDLE h)
 {
-    for (LIST_ENTRY *e = wp->Contexts.Flink; e != &wp->Contexts; e = e->Flink) {
-        WDDM_CONTEXT *c = CONTAINING_RECORD(e, WDDM_CONTEXT, Link);
-        if (c->Handle == h)
-            return c;
+  PVOID obj = wddm_ht_get(wp, h, WDDM_HT_CTX);
+  if (obj || !wp->HtFallback) {
+    return (WDDM_CONTEXT *)obj;
+  }
+  for (LIST_ENTRY *e = wp->Contexts.Flink; e != &wp->Contexts; e = e->Flink) {
+    WDDM_CONTEXT *c = CONTAINING_RECORD(e, WDDM_CONTEXT, Link);
+    if (c->Handle == h) {
+      return c;
     }
-    return nullptr;
+  }
+  return nullptr;
 }
 
 static WDDM_PAGING_QUEUE *find_pq(WDDM_PROCESS *wp, D3DKMT_HANDLE h)
 {
-    for (LIST_ENTRY *e = wp->PagingQueues.Flink; e != &wp->PagingQueues; e = e->Flink) {
-        WDDM_PAGING_QUEUE *pq = CONTAINING_RECORD(e, WDDM_PAGING_QUEUE, Link);
-        if (pq->Handle == h)
-            return pq;
+  PVOID obj = wddm_ht_get(wp, h, WDDM_HT_PQ);
+  if (obj || !wp->HtFallback) {
+    return (WDDM_PAGING_QUEUE *)obj;
+  }
+  for (LIST_ENTRY *e = wp->PagingQueues.Flink; e != &wp->PagingQueues;
+       e = e->Flink) {
+    WDDM_PAGING_QUEUE *pq = CONTAINING_RECORD(e, WDDM_PAGING_QUEUE, Link);
+    if (pq->Handle == h) {
+      return pq;
     }
-    return nullptr;
+  }
+  return nullptr;
 }
 
 static WDDM_RESOURCE *find_resource(WDDM_PROCESS *wp, D3DKMT_HANDLE h)
 {
-    for (LIST_ENTRY *e = wp->Resources.Flink; e != &wp->Resources; e = e->Flink) {
-        WDDM_RESOURCE *r = CONTAINING_RECORD(e, WDDM_RESOURCE, Link);
-        if (r->Handle == h)
-            return r;
+  PVOID obj = wddm_ht_get(wp, h, WDDM_HT_RES);
+  if (obj || !wp->HtFallback) {
+    return (WDDM_RESOURCE *)obj;
+  }
+  for (LIST_ENTRY *e = wp->Resources.Flink; e != &wp->Resources; e = e->Flink) {
+    WDDM_RESOURCE *r = CONTAINING_RECORD(e, WDDM_RESOURCE, Link);
+    if (r->Handle == h) {
+      return r;
     }
-    return nullptr;
+  }
+  return nullptr;
 }
 
 static WDDM_ALLOC *find_alloc(WDDM_PROCESS *wp, D3DKMT_HANDLE h)
 {
-    for (LIST_ENTRY *e = wp->Allocs.Flink; e != &wp->Allocs; e = e->Flink) {
-        WDDM_ALLOC *a = CONTAINING_RECORD(e, WDDM_ALLOC, Link);
-        if (a->Handle == h)
-            return a;
+  PVOID obj = wddm_ht_get(wp, h, WDDM_HT_ALLOC);
+  if (obj || !wp->HtFallback) {
+    return (WDDM_ALLOC *)obj;
+  }
+  for (LIST_ENTRY *e = wp->Allocs.Flink; e != &wp->Allocs; e = e->Flink) {
+    WDDM_ALLOC *a = CONTAINING_RECORD(e, WDDM_ALLOC, Link);
+    if (a->Handle == h) {
+      return a;
     }
-    return nullptr;
+  }
+  return nullptr;
 }
 
 static WDDM_SYNC *find_sync(WDDM_PROCESS *wp, D3DKMT_HANDLE h)
 {
-    for (LIST_ENTRY *e = wp->Syncs.Flink; e != &wp->Syncs; e = e->Flink) {
-        WDDM_SYNC *s = CONTAINING_RECORD(e, WDDM_SYNC, Link);
-        if (s->Handle == h)
-            return s;
+  PVOID obj = wddm_ht_get(wp, h, WDDM_HT_SYNC);
+  if (obj || !wp->HtFallback) {
+    return (WDDM_SYNC *)obj;
+  }
+  for (LIST_ENTRY *e = wp->Syncs.Flink; e != &wp->Syncs; e = e->Flink) {
+    WDDM_SYNC *s = CONTAINING_RECORD(e, WDDM_SYNC, Link);
+    if (s->Handle == h) {
+      return s;
     }
-    return nullptr;
+  }
+  return nullptr;
 }
 
 static WDDM_KEYED_MUTEX *find_km(WDDM_PROCESS *wp, D3DKMT_HANDLE h)
 {
-    for (LIST_ENTRY *e = wp->KeyedMutexes.Flink; e != &wp->KeyedMutexes; e = e->Flink) {
-        WDDM_KEYED_MUTEX *km = CONTAINING_RECORD(e, WDDM_KEYED_MUTEX, Link);
-        if (km->Handle == h)
-            return km;
+  PVOID obj = wddm_ht_get(wp, h, WDDM_HT_KM);
+  if (obj || !wp->HtFallback) {
+    return (WDDM_KEYED_MUTEX *)obj;
+  }
+  for (LIST_ENTRY *e = wp->KeyedMutexes.Flink; e != &wp->KeyedMutexes;
+       e = e->Flink) {
+    WDDM_KEYED_MUTEX *km = CONTAINING_RECORD(e, WDDM_KEYED_MUTEX, Link);
+    if (km->Handle == h) {
+      return km;
     }
+  }
+  return nullptr;
+}
+
+static WDDM_HWCONTEXT *find_hwctx(WDDM_PROCESS *wp, D3DKMT_HANDLE h)
+{
+  PVOID obj = wddm_ht_get(wp, h, WDDM_HT_HWCTX);
+  if (obj || !wp->HtFallback) {
+    return (WDDM_HWCONTEXT *)obj;
+  }
+  for (LIST_ENTRY *e = wp->HwContexts.Flink; e != &wp->HwContexts;
+       e = e->Flink) {
+    WDDM_HWCONTEXT *hc = CONTAINING_RECORD(e, WDDM_HWCONTEXT, Link);
+    if (hc->Handle == h) {
+      return hc;
+    }
+  }
+  return nullptr;
+}
+
+static WDDM_HWQUEUE *find_hwq(WDDM_PROCESS *wp, D3DKMT_HANDLE h)
+{
+  PVOID obj = wddm_ht_get(wp, h, WDDM_HT_HWQ);
+  if (obj || !wp->HtFallback) {
+    return (WDDM_HWQUEUE *)obj;
+  }
+  for (LIST_ENTRY *e = wp->HwQueues.Flink; e != &wp->HwQueues; e = e->Flink) {
+    WDDM_HWQUEUE *hq = CONTAINING_RECORD(e, WDDM_HWQUEUE, Link);
+    if (hq->Handle == h) {
+      return hq;
+    }
+  }
+  return nullptr;
+}
+
+static WDDM_DOORBELL *find_doorbell(WDDM_PROCESS *wp, D3DKMT_HANDLE h)
+{
+  PVOID obj = wddm_ht_get(wp, h, WDDM_HT_DB);
+  if (obj || !wp->HtFallback) {
+    return (WDDM_DOORBELL *)obj;
+  }
+  for (LIST_ENTRY *e = wp->Doorbells.Flink; e != &wp->Doorbells; e = e->Flink) {
+    WDDM_DOORBELL *db = CONTAINING_RECORD(e, WDDM_DOORBELL, Link);
+    if (db->Handle == h) {
+      return db;
+    }
+  }
+  return nullptr;
+}
+
+static WDDM_OVERLAY *find_overlay(WDDM_PROCESS *wp, D3DKMT_HANDLE h)
+{
+  PVOID obj = wddm_ht_get(wp, h, WDDM_HT_OVL);
+  if (obj || !wp->HtFallback) {
+    return (WDDM_OVERLAY *)obj;
+  }
+  for (LIST_ENTRY *e = wp->Overlays.Flink; e != &wp->Overlays; e = e->Flink) {
+    WDDM_OVERLAY *ov = CONTAINING_RECORD(e, WDDM_OVERLAY, Link);
+    if (ov->Handle == h) {
+      return ov;
+    }
+  }
+  return nullptr;
+}
+
+static WDDM_OUTPUT_DUPL *find_output_dupl(
+  WDDM_PROCESS *wp,
+  D3DKMT_HANDLE adapter,
+  UINT vidpn_source)
+{
+  for (LIST_ENTRY *e = wp->OutputDupls.Flink; e != &wp->OutputDupls;
+       e = e->Flink) {
+    WDDM_OUTPUT_DUPL *od = CONTAINING_RECORD(e, WDDM_OUTPUT_DUPL, Link);
+    if (od->Adapter == adapter && od->VidPnSourceId == vidpn_source) {
+      return od;
+    }
+  }
+  return nullptr;
+}
+
+static WDDM_PROTECTED_SESSION *find_psess(WDDM_PROCESS *wp, D3DKMT_HANDLE h)
+{
+  PVOID obj = wddm_ht_get(wp, h, WDDM_HT_PSESS);
+  if (obj || !wp->HtFallback) {
+    return (WDDM_PROTECTED_SESSION *)obj;
+  }
+  for (LIST_ENTRY *e = wp->ProtectedSessions.Flink;
+       e != &wp->ProtectedSessions; e = e->Flink) {
+    WDDM_PROTECTED_SESSION *ps =
+        CONTAINING_RECORD(e, WDDM_PROTECTED_SESSION, Link);
+    if (ps->Handle == h) {
+      return ps;
+    }
+  }
+  return nullptr;
+}
+
+static WDDM_TRACKED_WORKLOAD *find_tw(WDDM_PROCESS *wp, D3DKMT_HANDLE h)
+{
+  PVOID obj = wddm_ht_get(wp, h, WDDM_HT_TW);
+  if (obj || !wp->HtFallback) {
+    return (WDDM_TRACKED_WORKLOAD *)obj;
+  }
+  for (LIST_ENTRY *e = wp->TrackedWorkloads.Flink;
+       e != &wp->TrackedWorkloads; e = e->Flink) {
+    WDDM_TRACKED_WORKLOAD *tw =
+        CONTAINING_RECORD(e, WDDM_TRACKED_WORKLOAD, Link);
+    if (tw->Handle == h) {
+      return tw;
+    }
+  }
+  return nullptr;
+}
+
+static WDDM_SWAPCHAIN *find_swapchain_by_nt(HANDLE nt_handle)
+{
+  PVOID obj = nullptr;
+  if (!nt_handle ||
+      !NT_SUCCESS(ObReferenceObjectByHandle(
+        nt_handle, 0, nullptr, UserMode, &obj, nullptr)))
     return nullptr;
+  WDDM_SWAPCHAIN *found = nullptr;
+  for (LIST_ENTRY *e = g_wddm_swapchains.Flink; e != &g_wddm_swapchains;
+       e = e->Flink) {
+    WDDM_SWAPCHAIN *sc = CONTAINING_RECORD(e, WDDM_SWAPCHAIN, Link);
+    if (sc->NtObject == obj) {
+      found = sc;
+      break;
+    }
+  }
+  ObDereferenceObject(obj);
+  return found;
+}
+
+static WDDM_BUNDLE *find_bundle_by_nt(HANDLE nt_handle)
+{
+  PVOID obj = nullptr;
+  if (!nt_handle ||
+      !NT_SUCCESS(ObReferenceObjectByHandle(
+        nt_handle, 0, nullptr, UserMode, &obj, nullptr)))
+    return nullptr;
+  WDDM_BUNDLE *found = nullptr;
+  for (LIST_ENTRY *e = g_wddm_bundles.Flink; e != &g_wddm_bundles;
+       e = e->Flink) {
+    WDDM_BUNDLE *b = CONTAINING_RECORD(e, WDDM_BUNDLE, Link);
+    if (b->NtObject == obj) {
+      found = b;
+      break;
+    }
+  }
+  ObDereferenceObject(obj);
+  return found;
+}
+
+static WDDM_DISPMGR *find_dispmgr_by_nt(HANDLE nt_handle)
+{
+  PVOID obj = nullptr;
+  if (!nt_handle ||
+      !NT_SUCCESS(ObReferenceObjectByHandle(
+        nt_handle, 0, nullptr, UserMode, &obj, nullptr)))
+    return nullptr;
+  WDDM_DISPMGR *found = nullptr;
+  for (LIST_ENTRY *e = g_wddm_dispmgrs.Flink; e != &g_wddm_dispmgrs;
+       e = e->Flink) {
+    WDDM_DISPMGR *dm = CONTAINING_RECORD(e, WDDM_DISPMGR, Link);
+    if (dm->NtObject == obj) {
+      found = dm;
+      break;
+    }
+  }
+  ObDereferenceObject(obj);
+  return found;
+}
+
+static PWSTR wddm_copy_user_oa_name(POBJECT_ATTRIBUTES user_oa)
+{
+  if (!user_oa)
+    return nullptr;
+  OBJECT_ATTRIBUTES oa = {};
+  if (!NT_SUCCESS(MimeCopyFromUser(&oa, user_oa, sizeof(oa))) ||
+      !oa.ObjectName)
+    return nullptr;
+  UNICODE_STRING us = {};
+  if (!NT_SUCCESS(MimeCopyFromUser(&us, oa.ObjectName, sizeof(us))) ||
+      !us.Buffer || !us.Length || us.Length > 1024)
+    return nullptr;
+  SIZE_T chars = us.Length / sizeof(WCHAR);
+  PWSTR buf = wddm_alloc((chars + 1) * sizeof(WCHAR));
+  if (!buf)
+    return nullptr;
+  if (!NT_SUCCESS(MimeCopyFromUser(buf, us.Buffer, chars * sizeof(WCHAR)))) {
+    wddm_free(buf);
+    return nullptr;
+  }
+  buf[chars] = 0;
+  return buf;
+}
+
+static NTSTATUS wddm_create_nt_event_obj(
+  ACCESS_MASK access,
+  HANDLE *out_handle,
+  PVOID *out_obj)
+{
+  OBJECT_ATTRIBUTES oa = {};
+  InitializeObjectAttributes(&oa, nullptr, 0, nullptr, nullptr);
+  HANDLE h = nullptr;
+  NTSTATUS st = ZwCreateEvent(
+    &h, access ? access : EVENT_ALL_ACCESS, &oa, NotificationEvent, FALSE);
+  if (!NT_SUCCESS(st))
+    return st;
+  PVOID obj = nullptr;
+  st = ObReferenceObjectByHandle(h, 0, nullptr, KernelMode, &obj, nullptr);
+  if (!NT_SUCCESS(st)) {
+    ZwClose(h);
+    return st;
+  }
+  *out_handle = h;
+  *out_obj = obj;
+  return STATUS_SUCCESS;
 }
 
 static WDDM_SHARED_OBJ *find_shared_by_global(D3DKMT_HANDLE gh)
@@ -1101,7 +1703,10 @@ static WDDM_SYNC *create_sync_internal(WDDM_PROCESS *wp, D3DKMT_HANDLE dev, UINT
     s->FenceValue = initial_fence;
     s->AsyncEvent = cpu_event;
     KeInitializeEvent(&s->Event, NotificationEvent, FALSE);
-    if (type == WDDM_SYNC_MONITORED_FENCE || type == WDDM_SYNC_PERIODIC_MONITORED_FENCE || type == WDDM_SYNC_FENCE) {
+    if (type == WDDM_SYNC_MONITORED_FENCE ||
+        type == WDDM_SYNC_PERIODIC_MONITORED_FENCE ||
+        type == WDDM_SYNC_FENCE ||
+        type == WDDM_SYNC_NATIVE_FENCE) {
         s->CpuVa = wddm_alloc_user(0x1000);
         if (!s->CpuVa) {
             wddm_free(s);
@@ -1109,8 +1714,13 @@ static WDDM_SYNC *create_sync_internal(WDDM_PROCESS *wp, D3DKMT_HANDLE dev, UINT
         }
         MimeCopyToUser(s->CpuVa, &s->FenceValue, sizeof(ULONG64));
         s->GpuVa = alloc_gpu_va(wp, 0, 0, 0, 0x10000);
+        if (type == WDDM_SYNC_NATIVE_FENCE) {
+            s->IsNativeFence = TRUE;
+            s->MonitoredGpuVa = alloc_gpu_va(wp, 0, 0, 0, 0x10000);
+        }
     }
     InsertTailList(&wp->Syncs, &s->Link);
+    wddm_ht_put(wp, s->Handle, WDDM_HT_SYNC, s);
     return s;
 }
 
@@ -1125,6 +1735,13 @@ void WddmFreeProcess(W32PROCESS *p)
         if (wp->Process != p->Process)
             continue;
         RemoveEntryList(&wp->Link);
+        if (g_wddm_proc_mru == wp) {
+            g_wddm_proc_mru = nullptr;
+        }
+        wddm_free(wp->HtEntries);
+        wp->HtEntries = nullptr;
+        wp->HtCap = 0;
+        wp->HtCount = 0;
         while (!IsListEmpty(&wp->Devices)) {
             WDDM_DEVICE *d = CONTAINING_RECORD(RemoveHeadList(&wp->Devices), WDDM_DEVICE, Link);
             wddm_free(d);
@@ -1145,10 +1762,15 @@ void WddmFreeProcess(W32PROCESS *p)
         }
         while (!IsListEmpty(&wp->Allocs)) {
             WDDM_ALLOC *a = CONTAINING_RECORD(RemoveHeadList(&wp->Allocs), WDDM_ALLOC, Link);
-            for (LIST_ENTRY *se = g_wddm_shared.Flink; se != &g_wddm_shared; se = se->Flink) {
-                WDDM_SHARED_OBJ *sh = CONTAINING_RECORD(se, WDDM_SHARED_OBJ, Link);
-                if (sh->OwnerAlloc == a)
-                    sh->OwnerAlloc = nullptr;
+            if (!IsListEmpty(&g_wddm_shared)) {
+                for (LIST_ENTRY *se = g_wddm_shared.Flink;
+                     se != &g_wddm_shared; se = se->Flink) {
+                    WDDM_SHARED_OBJ *sh =
+                        CONTAINING_RECORD(se, WDDM_SHARED_OBJ, Link);
+                    if (sh->OwnerAlloc == a) {
+                        sh->OwnerAlloc = nullptr;
+                    }
+                }
             }
             wddm_free(a->PrivData);
             wddm_free(a);
@@ -1159,7 +1781,52 @@ void WddmFreeProcess(W32PROCESS *p)
         }
         while (!IsListEmpty(&wp->KeyedMutexes)) {
             WDDM_KEYED_MUTEX *km = CONTAINING_RECORD(RemoveHeadList(&wp->KeyedMutexes), WDDM_KEYED_MUTEX, Link);
+            wddm_free(km->RuntimeData);
             wddm_free(km);
+        }
+        while (!IsListEmpty(&wp->HwContexts)) {
+          PLIST_ENTRY e = RemoveHeadList(&wp->HwContexts);
+          WDDM_HWCONTEXT *hc = CONTAINING_RECORD(e, WDDM_HWCONTEXT, Link);
+          wddm_free(hc);
+        }
+        while (!IsListEmpty(&wp->HwQueues)) {
+          PLIST_ENTRY e = RemoveHeadList(&wp->HwQueues);
+          WDDM_HWQUEUE *hq = CONTAINING_RECORD(e, WDDM_HWQUEUE, Link);
+          wddm_free(hq);
+        }
+        while (!IsListEmpty(&wp->Doorbells)) {
+          PLIST_ENTRY e = RemoveHeadList(&wp->Doorbells);
+          WDDM_DOORBELL *db = CONTAINING_RECORD(e, WDDM_DOORBELL, Link);
+          wddm_free(db);
+        }
+        while (!IsListEmpty(&wp->Overlays)) {
+          PLIST_ENTRY e = RemoveHeadList(&wp->Overlays);
+          WDDM_OVERLAY *ov = CONTAINING_RECORD(e, WDDM_OVERLAY, Link);
+          wddm_free(ov);
+        }
+        while (!IsListEmpty(&wp->OutputDupls)) {
+          PLIST_ENTRY e = RemoveHeadList(&wp->OutputDupls);
+          WDDM_OUTPUT_DUPL *od = CONTAINING_RECORD(e, WDDM_OUTPUT_DUPL, Link);
+          wddm_free(od);
+        }
+        while (!IsListEmpty(&wp->ProtectedSessions)) {
+          PLIST_ENTRY e = RemoveHeadList(&wp->ProtectedSessions);
+          WDDM_PROTECTED_SESSION *ps =
+              CONTAINING_RECORD(e, WDDM_PROTECTED_SESSION, Link);
+          wddm_free(ps->RuntimeData);
+          wddm_free(ps->DriverData);
+          wddm_free(ps);
+        }
+        while (!IsListEmpty(&wp->TrackedWorkloads)) {
+          PLIST_ENTRY e = RemoveHeadList(&wp->TrackedWorkloads);
+          WDDM_TRACKED_WORKLOAD *tw =
+              CONTAINING_RECORD(e, WDDM_TRACKED_WORKLOAD, Link);
+          wddm_free(tw);
+        }
+        while (!IsListEmpty(&wp->DebugBlobs)) {
+          PLIST_ENTRY e = RemoveHeadList(&wp->DebugBlobs);
+          WDDM_DEBUG_BLOB *bl = CONTAINING_RECORD(e, WDDM_DEBUG_BLOB, Link);
+          wddm_free(bl);
         }
         wddm_free(wp);
         break;
@@ -1211,6 +1878,7 @@ NTSTATUS NTAPI NtGdiDdDDICreateDevice(PVOID user)
         return STATUS_NO_MEMORY;
     }
     InsertTailList(&wp->Devices, &d->Link);
+    wddm_ht_put(wp, d->Handle, WDDM_HT_DEV, d);
 
     req.hDevice = d->Handle;
     req.pCommandBuffer = d->CmdBuf;
@@ -1241,6 +1909,7 @@ NTSTATUS NTAPI NtGdiDdDDIDestroyDevice(PVOID user)
         return STATUS_INVALID_PARAMETER;
     }
     RemoveEntryList(&d->Link);
+    wddm_ht_del(wp, d->Handle, WDDM_HT_DEV);
     PVOID cmd = d->CmdBuf, al = d->AllocList, pl = d->PatchList;
     wddm_free(d);
     UserLeave();
@@ -1280,6 +1949,7 @@ NTSTATUS NTAPI NtGdiDdDDICreateContext(PVOID user)
         return STATUS_NO_MEMORY;
     }
     InsertTailList(&wp->Contexts, &c->Link);
+    wddm_ht_put(wp, c->Handle, WDDM_HT_CTX, c);
 
     req.hContext = c->Handle;
     req.pCommandBuffer = c->CmdBuf;
@@ -1313,6 +1983,7 @@ NTSTATUS NTAPI NtGdiDdDDICreateContextVirtual(PVOID user)
     c->Handle = WDDM_H_CTX_BASE + (wp->NextCtxId++) * WDDM_H_STEP;
     c->Device = req.hDevice;
     InsertTailList(&wp->Contexts, &c->Link);
+    wddm_ht_put(wp, c->Handle, WDDM_HT_CTX, c);
     req.hContext = c->Handle;
     UserLeave();
 
@@ -1336,6 +2007,7 @@ NTSTATUS NTAPI NtGdiDdDDIDestroyContext(PVOID user)
         return STATUS_INVALID_PARAMETER;
     }
     RemoveEntryList(&c->Link);
+    wddm_ht_del(wp, c->Handle, WDDM_HT_CTX);
     PVOID cmd = c->CmdBuf, al = c->AllocList, pl = c->PatchList;
     wddm_free(c);
     UserLeave();
@@ -1371,6 +2043,7 @@ NTSTATUS NTAPI NtGdiDdDDICreatePagingQueue(PVOID user)
     pq->SyncHandle = s->Handle;
     pq->Sync = s;
     InsertTailList(&wp->PagingQueues, &pq->Link);
+    wddm_ht_put(wp, pq->Handle, WDDM_HT_PQ, pq);
 
     req.hPagingQueue = pq->Handle;
     req.hSyncObject = s->Handle;
@@ -1397,6 +2070,7 @@ NTSTATUS NTAPI NtGdiDdDDIDestroyPagingQueue(PVOID user)
         return STATUS_INVALID_PARAMETER;
     }
     RemoveEntryList(&pq->Link);
+    wddm_ht_del(wp, pq->Handle, WDDM_HT_PQ);
     wddm_free(pq);
     UserLeave();
     return STATUS_SUCCESS;
@@ -1519,6 +2193,7 @@ NTSTATUS NTAPI NtGdiDdDDICreateAllocation(PVOID user)
             }
         }
         InsertTailList(&wp->Resources, &res->Link);
+        wddm_ht_put(wp, res->Handle, WDDM_HT_RES, res);
         req.hResource = res->Handle;
     }
 
@@ -1571,6 +2246,7 @@ NTSTATUS NTAPI NtGdiDdDDICreateAllocation(PVOID user)
             }
         }
         InsertTailList(&wp->Allocs, &a->Link);
+        wddm_ht_put(wp, a->Handle, WDDM_HT_ALLOC, a);
 
         info.hAllocation = a->Handle;
         info.GpuVirtualAddress = a->GpuVa;
@@ -1597,6 +2273,7 @@ static NTSTATUS destroy_allocations_common(D3DKMT_HANDLE hDevice, D3DKMT_HANDLE 
         WDDM_RESOURCE *r = find_resource(wp, hResource);
         if (r) {
             RemoveEntryList(&r->Link);
+            wddm_ht_del(wp, r->Handle, WDDM_HT_RES);
             wddm_free(r->RuntimeData);
             wddm_free(r->ResPrivData);
             wddm_free(r);
@@ -1606,6 +2283,7 @@ static NTSTATUS destroy_allocations_common(D3DKMT_HANDLE hDevice, D3DKMT_HANDLE 
             WDDM_ALLOC *a = CONTAINING_RECORD(e, WDDM_ALLOC, Link);
             if (a->Resource == hResource) {
                 RemoveEntryList(&a->Link);
+                wddm_ht_del(wp, a->Handle, WDDM_HT_ALLOC);
                 for (LIST_ENTRY *se = g_wddm_shared.Flink; se != &g_wddm_shared; se = se->Flink) {
                     WDDM_SHARED_OBJ *sh = CONTAINING_RECORD(se, WDDM_SHARED_OBJ, Link);
                     if (sh->OwnerAlloc == a)
@@ -1626,6 +2304,7 @@ static NTSTATUS destroy_allocations_common(D3DKMT_HANDLE hDevice, D3DKMT_HANDLE 
         WDDM_ALLOC *a = find_alloc(wp, ha);
         if (a) {
             RemoveEntryList(&a->Link);
+            wddm_ht_del(wp, a->Handle, WDDM_HT_ALLOC);
             for (LIST_ENTRY *se = g_wddm_shared.Flink; se != &g_wddm_shared; se = se->Flink) {
                 WDDM_SHARED_OBJ *sh = CONTAINING_RECORD(se, WDDM_SHARED_OBJ, Link);
                 if (sh->OwnerAlloc == a)
@@ -1872,7 +2551,8 @@ NTSTATUS NTAPI NtGdiDdDDICreateSynchronizationObject(PVOID user)
     if (req.Info.Flags & 0x1u) {
         WDDM_SHARED_OBJ *sh = wddm_alloc(sizeof(*sh));
         if (sh) {
-            sh->GlobalHandle = WDDM_H_SHARE_BASE + (g_wddm_next_share_id++) * WDDM_H_STEP;
+            sh->GlobalHandle = WDDM_H_SHARE_BASE +
+      (g_wddm_next_share_id++) * WDDM_H_STEP;
             sh->IsSync = TRUE;
             sh->AdapterLuid = dev->AdapterLuid;
             sh->SyncType = s->Type;
@@ -1905,6 +2585,7 @@ NTSTATUS NTAPI NtGdiDdDDIDestroySynchronizationObject(PVOID user)
         return STATUS_INVALID_PARAMETER;
     }
     RemoveEntryList(&s->Link);
+    wddm_ht_del(wp, s->Handle, WDDM_HT_SYNC);
     PVOID va = s->CpuVa;
     wddm_free(s);
     UserLeave();
@@ -2328,15 +3009,8 @@ static HWND find_proc_visible_hwnd(UINT want_w, UINT want_h)
     return exact ? exact : fallback;
 }
 
-NTSTATUS NTAPI NtGdiDdDDIPresent(PVOID user)
+static NTSTATUS wddm_present_internal(WDDM_PRESENT *req)
 {
-    WDDM_PRESENT *req = wddm_alloc(sizeof(*req));
-    if (!req)
-        return STATUS_NO_MEMORY;
-    if (!user || !NT_SUCCESS(MimeCopyFromUser(req, user, sizeof(*req)))) {
-        wddm_free(req);
-        return STATUS_INVALID_PARAMETER;
-    }
     UserEnter();
     WDDM_PROCESS *wp = wddm_proc(FALSE);
     WDDM_ALLOC *src = (wp && req->hSource) ? find_alloc(wp, req->hSource) : nullptr;
@@ -2386,8 +3060,21 @@ NTSTATUS NTAPI NtGdiDdDDIPresent(PVOID user)
     }
     if (src && target)
         wddm_blit_to_window(target, src, &req->SrcRect, &req->DstRect);
-    wddm_free(req);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIPresent(PVOID user)
+{
+    WDDM_PRESENT *req = wddm_alloc(sizeof(*req));
+    if (!req)
+        return STATUS_NO_MEMORY;
+    if (!user || !NT_SUCCESS(MimeCopyFromUser(req, user, sizeof(*req)))) {
+        wddm_free(req);
+        return STATUS_INVALID_PARAMETER;
+    }
+    NTSTATUS st = wddm_present_internal(req);
+    wddm_free(req);
+    return st;
 }
 
 NTSTATUS NTAPI NtGdiDdDDIPresentMultiPlaneOverlay(PVOID user)
@@ -2428,24 +3115,13 @@ NTSTATUS NTAPI NtGdiDdDDIShareObjects(UINT cObjects, const D3DKMT_HANDLE *user_o
         return STATUS_ACCESS_VIOLATION;
 
     /* Create a real NT event object so DuplicateHandle / CloseHandle / cross-process sharing work natively. */
-    OBJECT_ATTRIBUTES oa = {};
-    POBJECT_ATTRIBUTES oa_ptr = nullptr;
-    if (user_oa) {
-        if (!NT_SUCCESS(MimeCopyFromUser(&oa, user_oa, sizeof(oa))))
-            return STATUS_ACCESS_VIOLATION;
-        oa_ptr = &oa;
-    } else {
-        InitializeObjectAttributes(&oa, nullptr, 0, nullptr, nullptr);
-        oa_ptr = &oa;
-    }
+    PWSTR obj_name = wddm_copy_user_oa_name(user_oa);
     HANDLE h_nt = nullptr;
-    NTSTATUS st = ZwCreateEvent(&h_nt, access ? access : EVENT_ALL_ACCESS, oa_ptr, NotificationEvent, FALSE);
-    if (!NT_SUCCESS(st))
-        return st;
     PVOID nt_obj = nullptr;
-    if (!NT_SUCCESS(ObReferenceObjectByHandle(h_nt, 0, nullptr, KernelMode, &nt_obj, nullptr))) {
-        ZwClose(h_nt);
-        return STATUS_INVALID_HANDLE;
+    NTSTATUS st = wddm_create_nt_event_obj(access, &h_nt, &nt_obj);
+    if (!NT_SUCCESS(st)) {
+        wddm_free(obj_name);
+        return st;
     }
 
     UserEnter();
@@ -2460,13 +3136,29 @@ NTSTATUS NTAPI NtGdiDdDDIShareObjects(UINT cObjects, const D3DKMT_HANDLE *user_o
             if (s && s->SharedHandle)
                 sh = find_shared_by_global(s->SharedHandle);
         }
+        if (!sh) {
+            WDDM_KEYED_MUTEX *km = find_km(wp, first);
+            if (km && km->SharedHandle)
+                sh = find_shared_by_global(km->SharedHandle);
+        }
+        if (!sh) {
+            WDDM_PROTECTED_SESSION *ps = find_psess(wp, first);
+            if (ps && ps->SharedHandle)
+                sh = find_shared_by_global(ps->SharedHandle);
+        }
     }
     if (sh) {
         sh->NtObject = nt_obj; /* keeps the reference alive */
+        if (obj_name) {
+            wddm_free(sh->Name);
+            sh->Name = obj_name;
+            obj_name = nullptr;
+        }
     } else {
         ObDereferenceObject(nt_obj);
     }
     UserLeave();
+    wddm_free(obj_name);
 
     if (!NT_SUCCESS(MimeCopyToUser(user_out, &h_nt, sizeof(h_nt)))) {
         ZwClose(h_nt);
@@ -2543,6 +3235,7 @@ static NTSTATUS open_shared_resource_common(WDDM_PROCESS *wp, D3DKMT_HANDLE hDev
     r->GlobalShare = sh->GlobalHandle;
     r->NumAllocations = sh->NumAllocations;
     InsertTailList(&wp->Resources, &r->Link);
+    wddm_ht_put(wp, r->Handle, WDDM_HT_RES, r);
 
     if (user_rt && sh->RuntimeData && sh->RuntimeSize && rt_sz >= sh->RuntimeSize)
         MimeCopyToUser(user_rt, sh->RuntimeData, sh->RuntimeSize);
@@ -2566,6 +3259,7 @@ static NTSTATUS open_shared_resource_common(WDDM_PROCESS *wp, D3DKMT_HANDLE hDev
         a->Format = sh->Allocs ? sh->Allocs[i].Format : 0;
         a->GpuVa = alloc_gpu_va(wp, 0, 0, 0, a->Size);
         InsertTailList(&wp->Allocs, &a->Link);
+        wddm_ht_put(wp, a->Handle, WDDM_HT_ALLOC, a);
 
         WDDM_OPENALLOCATIONINFO2 oi = {};
         oi.hAllocation = a->Handle;
@@ -2735,7 +3429,15 @@ NTSTATUS NTAPI NtGdiDdDDICreateKeyedMutex(PVOID user)
     km->Handle = WDDM_H_KM_BASE + (wp->NextKmId++) * WDDM_H_STEP;
     km->SharedHandle = WDDM_H_SHARE_BASE + (g_wddm_next_share_id++) * WDDM_H_STEP;
     km->Value = req.InitialValue;
+    WDDM_SHARED_OBJ *sh = wddm_alloc(sizeof(*sh));
+    if (sh) {
+        sh->GlobalHandle = km->SharedHandle;
+        sh->IsKeyedMutex = TRUE;
+        sh->KeyedMutexValue = km->Value;
+        InsertTailList(&g_wddm_shared, &sh->Link);
+    }
     InsertTailList(&wp->KeyedMutexes, &km->Link);
+    wddm_ht_put(wp, km->Handle, WDDM_HT_KM, km);
     req.hKeyedMutex = km->Handle;
     req.hSharedHandle = km->SharedHandle;
     UserLeave();
@@ -2761,7 +3463,31 @@ NTSTATUS NTAPI NtGdiDdDDICreateKeyedMutex2(PVOID user)
     km->Handle = WDDM_H_KM_BASE + (wp->NextKmId++) * WDDM_H_STEP;
     km->SharedHandle = WDDM_H_SHARE_BASE + (g_wddm_next_share_id++) * WDDM_H_STEP;
     km->Value = req.InitialValue;
+    if (req.pPrivateRuntimeData && req.PrivateRuntimeDataSize &&
+        req.PrivateRuntimeDataSize <= 1024 * 1024) {
+        km->RuntimeData = wddm_alloc(req.PrivateRuntimeDataSize);
+        if (km->RuntimeData &&
+            NT_SUCCESS(MimeCopyFromUser(km->RuntimeData,
+                                        req.pPrivateRuntimeData,
+                                        req.PrivateRuntimeDataSize)))
+            km->RuntimeSize = req.PrivateRuntimeDataSize;
+    }
+    WDDM_SHARED_OBJ *sh = wddm_alloc(sizeof(*sh));
+    if (sh) {
+        sh->GlobalHandle = km->SharedHandle;
+        sh->IsKeyedMutex = TRUE;
+        sh->KeyedMutexValue = km->Value;
+        if (km->RuntimeData && km->RuntimeSize) {
+            sh->RuntimeData = wddm_alloc(km->RuntimeSize);
+            if (sh->RuntimeData) {
+                memcpy(sh->RuntimeData, km->RuntimeData, km->RuntimeSize);
+                sh->RuntimeSize = km->RuntimeSize;
+            }
+        }
+        InsertTailList(&g_wddm_shared, &sh->Link);
+    }
     InsertTailList(&wp->KeyedMutexes, &km->Link);
+    wddm_ht_put(wp, km->Handle, WDDM_HT_KM, km);
     req.hKeyedMutex = km->Handle;
     req.hSharedHandle = (req.Flags & 0x1u) ? 0 : km->SharedHandle;
     UserLeave();
@@ -2778,6 +3504,8 @@ NTSTATUS NTAPI NtGdiDdDDIDestroyKeyedMutex(PVOID user)
     WDDM_KEYED_MUTEX *km = wp ? find_km(wp, h) : nullptr;
     if (km) {
         RemoveEntryList(&km->Link);
+        wddm_ht_del(wp, km->Handle, WDDM_HT_KM);
+        wddm_free(km->RuntimeData);
         wddm_free(km);
     }
     UserLeave();
@@ -3575,4 +4303,3547 @@ NTSTATUS NTAPI NtUnBindCompositionSurface(HANDLE surface, ULONG64 luid)
     (void)surface;
     (void)luid;
     return STATUS_SUCCESS;
+}
+
+typedef struct WDDM_CREATEHWCONTEXT {
+  D3DKMT_HANDLE hDevice;
+  UINT NodeOrdinal;
+  UINT EngineAffinity;
+  UINT Flags;
+  UINT PrivateDriverDataSize;
+  UINT _pad0;
+  VOID *pPrivateDriverData;
+  D3DKMT_HANDLE hHwContext;
+  UINT _pad1;
+} WDDM_CREATEHWCONTEXT;
+MIME_STATIC_ASSERT(sizeof(WDDM_CREATEHWCONTEXT) == 0x28, "CREATEHWCONTEXT");
+
+typedef struct WDDM_CREATEHWQUEUE {
+  D3DKMT_HANDLE hHwContext;
+  UINT Flags;
+  UINT PrivateDriverDataSize;
+  UINT _pad0;
+  VOID *pPrivateDriverData;
+  D3DKMT_HANDLE hHwQueue;
+  D3DKMT_HANDLE hHwQueueProgressFence;
+  VOID *HwQueueProgressFenceCPUVirtualAddress;
+  D3DGPU_VIRTUAL_ADDRESS HwQueueProgressFenceGPUVirtualAddress;
+} WDDM_CREATEHWQUEUE;
+MIME_STATIC_ASSERT(sizeof(WDDM_CREATEHWQUEUE) == 0x30, "CREATEHWQUEUE");
+
+typedef struct WDDM_SUBMITCMD_HWQ {
+  D3DKMT_HANDLE hHwQueue;
+  UINT _pad0;
+  ULONG64 HwQueueProgressFenceId;
+  D3DGPU_VIRTUAL_ADDRESS CommandBuffer;
+  UINT CommandLength;
+  UINT PrivateDriverDataSize;
+  VOID *pPrivateDriverData;
+  UINT NumPrimaries;
+  UINT _pad1;
+  const D3DKMT_HANDLE *WrittenPrimaries;
+} WDDM_SUBMITCMD_HWQ;
+MIME_STATIC_ASSERT(sizeof(WDDM_SUBMITCMD_HWQ) == 0x38, "SUBMITCMD_HWQ");
+
+typedef struct WDDM_SUBMITSIGNAL_HWQ {
+  UINT Flags;
+  UINT BroadcastHwQueueCount;
+  const D3DKMT_HANDLE *BroadcastHwQueueArray;
+  UINT ObjectCount;
+  UINT _pad0;
+  const D3DKMT_HANDLE *ObjectHandleArray;
+  const ULONG64 *FenceValueArray;
+} WDDM_SUBMITSIGNAL_HWQ;
+MIME_STATIC_ASSERT(sizeof(WDDM_SUBMITSIGNAL_HWQ) == 0x28, "SUBMITSIGNAL_HWQ");
+
+typedef struct WDDM_SUBMITWAIT_HWQ {
+  D3DKMT_HANDLE hHwQueue;
+  UINT ObjectCount;
+  const D3DKMT_HANDLE *ObjectHandleArray;
+  const ULONG64 *FenceValueArray;
+} WDDM_SUBMITWAIT_HWQ;
+MIME_STATIC_ASSERT(sizeof(WDDM_SUBMITWAIT_HWQ) == 0x18, "SUBMITWAIT_HWQ");
+
+typedef struct WDDM_SUBMITPRESENT_HWQ {
+  D3DKMT_HANDLE *hHwQueues;
+  WDDM_PRESENT PrivatePresentData;
+} WDDM_SUBMITPRESENT_HWQ;
+MIME_STATIC_ASSERT(sizeof(WDDM_SUBMITPRESENT_HWQ) == 0x5E0,
+                   "SUBMITPRESENT_HWQ");
+
+typedef struct WDDM_SUBMITPRESENTBLT_HWQ {
+  D3DKMT_HANDLE hHwQueue;
+  UINT _pad0;
+  ULONG64 HwQueueProgressFenceId;
+  WDDM_PRESENT PrivatePresentData;
+} WDDM_SUBMITPRESENTBLT_HWQ;
+MIME_STATIC_ASSERT(sizeof(WDDM_SUBMITPRESENTBLT_HWQ) == 0x5E8,
+                   "SUBMITPRESENTBLT_HWQ");
+
+typedef struct WDDM_OUTPUTDUPL_PRESENT_HWQ {
+  D3DKMT_HANDLE hSource;
+  UINT VidPnSourceId;
+  UINT BroadcastHwQueueCount;
+  UINT _pad0;
+  D3DKMT_HANDLE *hHwQueues;
+  UINT Flags;
+  UINT _pad1;
+  VOID *pPresentRegions;
+  UINT PresentFlags;
+  UINT _pad2;
+  D3DKMT_HANDLE *BroadcastSrcAllocation;
+  ULONG64 Reserved;
+} WDDM_OUTPUTDUPL_PRESENT_HWQ;
+MIME_STATIC_ASSERT(sizeof(WDDM_OUTPUTDUPL_PRESENT_HWQ) == 0x40,
+                   "OUTPUTDUPL_PRESENT_HWQ");
+
+typedef struct WDDM_CANCEL_PRESENTS {
+  UINT cbSize;
+  D3DKMT_HANDLE hDevice;
+  UINT Flags;
+  UINT Operation;
+  ULONG64 CancelFromPresentId;
+  LUID CompSurfaceLuid;
+  ULONG64 BindId;
+} WDDM_CANCEL_PRESENTS;
+MIME_STATIC_ASSERT(sizeof(WDDM_CANCEL_PRESENTS) == 0x28, "CANCEL_PRESENTS");
+
+typedef struct WDDM_NATIVEFENCE_MAP {
+  VOID *CurrentValueCpuVa;
+  D3DGPU_VIRTUAL_ADDRESS CurrentValueGpuVa;
+  D3DGPU_VIRTUAL_ADDRESS MonitoredValueGpuVa;
+  ULONG64 Reserved;
+} WDDM_NATIVEFENCE_MAP;
+MIME_STATIC_ASSERT(sizeof(WDDM_NATIVEFENCE_MAP) == 0x20, "NATIVEFENCE_MAP");
+
+typedef struct WDDM_NATIVEFENCE_INFO {
+  ULONG64 InitialFenceValue;
+  UINT EngineAffinity;
+  UINT Flags;
+  WDDM_NATIVEFENCE_MAP NativeFenceMapping;
+  ULONG64 Reserved[8];
+} WDDM_NATIVEFENCE_INFO;
+MIME_STATIC_ASSERT(sizeof(WDDM_NATIVEFENCE_INFO) == 0x70, "NATIVEFENCE_INFO");
+
+typedef struct WDDM_CREATENATIVEFENCE {
+  D3DKMT_HANDLE hDevice;
+  D3DKMT_HANDLE hSyncObject;
+  UCHAR PrivateDriverData[64];
+  WDDM_NATIVEFENCE_INFO Info;
+  UCHAR Reserved[32];
+} WDDM_CREATENATIVEFENCE;
+MIME_STATIC_ASSERT(sizeof(WDDM_CREATENATIVEFENCE) == 0xD8, "CREATENATIVEFENCE");
+
+typedef struct WDDM_OPENNATIVEFENCE_NT {
+  HANDLE hNtHandle;
+  D3DKMT_HANDLE hDevice;
+  UINT EngineAffinity;
+  UINT Flags;
+  D3DKMT_HANDLE hSyncObject;
+  WDDM_NATIVEFENCE_MAP NativeFenceMapping;
+  UCHAR PrivateDriverData[64];
+  UCHAR Reserved[56];
+} WDDM_OPENNATIVEFENCE_NT;
+MIME_STATIC_ASSERT(sizeof(WDDM_OPENNATIVEFENCE_NT) == 0xB0,
+                   "OPENNATIVEFENCE_NT");
+
+typedef struct WDDM_NATIVEFENCE_LOGDETAIL {
+  D3DKMT_HANDLE hDevice;
+  UINT Flags;
+  ULONG64 Reserved[11];
+} WDDM_NATIVEFENCE_LOGDETAIL;
+MIME_STATIC_ASSERT(sizeof(WDDM_NATIVEFENCE_LOGDETAIL) == 0x60,
+                   "NATIVEFENCE_LOGDETAIL");
+
+typedef struct WDDM_CREATEDOORBELL {
+  D3DKMT_HANDLE hHwQueue;
+  D3DKMT_HANDLE hRingBuffer;
+  D3DKMT_HANDLE hRingBufferControl;
+  UINT Flags;
+  UINT PrivateDriverDataSize;
+  UINT _pad0;
+  VOID *PrivateDriverData;
+  VOID *DoorbellCPUVirtualAddress;
+  VOID *DoorbellSecondaryCPUVirtualAddress;
+  VOID *DoorbellStatusCPUVirtualAddress;
+  VOID *HwQueueProgressFenceLastQueuedValueCPUVirtualAddress;
+  D3DKMT_HANDLE hDoorbell;
+  UINT _pad1;
+} WDDM_CREATEDOORBELL;
+MIME_STATIC_ASSERT(sizeof(WDDM_CREATEDOORBELL) == 0x48, "CREATEDOORBELL");
+
+typedef struct WDDM_DOORBELL_OP {
+  D3DKMT_HANDLE hDoorbell;
+  UINT Flags;
+} WDDM_DOORBELL_OP;
+MIME_STATIC_ASSERT(sizeof(WDDM_DOORBELL_OP) == 0x08, "DOORBELL_OP");
+
+NTSTATUS NTAPI NtGdiDdDDICreateHwContext(PVOID user)
+{
+  WDDM_CREATEHWCONTEXT req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  if (!wp || !find_device(wp, req.hDevice)) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  WDDM_HWCONTEXT *hc = wddm_alloc(sizeof(*hc));
+  if (!hc) {
+    UserLeave();
+    return STATUS_NO_MEMORY;
+  }
+
+  hc->Handle = WDDM_H_HWCTX_BASE + (wp->NextHwCtxId++) * WDDM_H_STEP;
+  hc->Device = req.hDevice;
+  hc->NodeOrdinal = req.NodeOrdinal;
+  hc->EngineAffinity = req.EngineAffinity;
+  hc->Flags = req.Flags;
+  InsertTailList(&wp->HwContexts, &hc->Link);
+  wddm_ht_put(wp, hc->Handle, WDDM_HT_HWCTX, hc);
+  req.hHwContext = hc->Handle;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIDestroyHwContext(PVOID user)
+{
+  D3DKMT_HANDLE h = 0;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&h, user, sizeof(h))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_HWCONTEXT *hc = wp ? find_hwctx(wp, h) : nullptr;
+  if (!hc) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  RemoveEntryList(&hc->Link);
+  wddm_ht_del(wp, hc->Handle, WDDM_HT_HWCTX);
+  wddm_free(hc);
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDICreateHwQueue(PVOID user)
+{
+  WDDM_CREATEHWQUEUE req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  if (!wp) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  WDDM_HWCONTEXT *hc = find_hwctx(wp, req.hHwContext);
+  WDDM_CONTEXT *ctx = hc ? nullptr : find_context(wp, req.hHwContext);
+  if (!hc && !ctx) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  D3DKMT_HANDLE dev = hc ? hc->Device : ctx->Device;
+  WDDM_SYNC *s = create_sync_internal(
+    wp, dev, WDDM_SYNC_MONITORED_FENCE, 0, 0, nullptr);
+  if (!s) {
+    UserLeave();
+    return STATUS_NO_MEMORY;
+  }
+
+  WDDM_HWQUEUE *hq = wddm_alloc(sizeof(*hq));
+  if (!hq) {
+    UserLeave();
+    return STATUS_NO_MEMORY;
+  }
+
+  hq->Handle = WDDM_H_HWQ_BASE + (wp->NextHwQId++) * WDDM_H_STEP;
+  hq->HwContext = req.hHwContext;
+  hq->Device = dev;
+  hq->Flags = req.Flags;
+  hq->ProgressFence = s;
+  InsertTailList(&wp->HwQueues, &hq->Link);
+  wddm_ht_put(wp, hq->Handle, WDDM_HT_HWQ, hq);
+
+  req.hHwQueue = hq->Handle;
+  req.hHwQueueProgressFence = s->Handle;
+  req.HwQueueProgressFenceCPUVirtualAddress = s->CpuVa;
+  req.HwQueueProgressFenceGPUVirtualAddress = s->GpuVa;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIDestroyHwQueue(PVOID user)
+{
+  D3DKMT_HANDLE h = 0;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&h, user, sizeof(h))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_HWQUEUE *hq = wp ? find_hwq(wp, h) : nullptr;
+  if (!hq) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  RemoveEntryList(&hq->Link);
+  wddm_ht_del(wp, hq->Handle, WDDM_HT_HWQ);
+  wddm_free(hq);
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDISubmitCommandToHwQueue(PVOID user)
+{
+  WDDM_SUBMITCMD_HWQ req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_HWQUEUE *hq = wp ? find_hwq(wp, req.hHwQueue) : nullptr;
+  if (!hq) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (hq->ProgressFence)
+    sync_advance_fence(hq->ProgressFence, req.HwQueueProgressFenceId);
+  UserLeave();
+
+  if (req.pPrivateDriverData && req.PrivateDriverDataSize == 304)
+    wddm_process_warp_sync_cmd(
+      (PUCHAR)req.pPrivateDriverData + 280, FALSE, nullptr);
+
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDISubmitSignalSyncObjectsToHwQueue(PVOID user)
+{
+  WDDM_SUBMITSIGNAL_HWQ req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  HANDLE events[64];
+  UINT n_events = 0;
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  for (UINT i = 0; wp && i < req.ObjectCount; i++) {
+    D3DKMT_HANDLE h = 0;
+    ULONG64 val = 0;
+    if (!req.ObjectHandleArray ||
+        !NT_SUCCESS(MimeCopyFromUser(&h, req.ObjectHandleArray + i, sizeof(h))))
+      break;
+    WDDM_SYNC *s = find_sync(wp, h);
+    if (!s)
+      continue;
+    if (s->Type == WDDM_SYNC_CPU_NOTIFICATION) {
+      if (s->AsyncEvent && n_events < 64)
+        events[n_events++] = s->AsyncEvent;
+    }
+    else {
+      if (req.FenceValueArray)
+        MimeCopyFromUser(&val, req.FenceValueArray + i, sizeof(val));
+      sync_advance_fence(s, val);
+    }
+  }
+  UserLeave();
+
+  for (UINT i = 0; i < n_events; i++)
+    wddm_signal_user_event(events[i]);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDISubmitWaitForSyncObjectsToHwQueue(PVOID user)
+{
+  WDDM_SUBMITWAIT_HWQ req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_HWQUEUE *hq = wp ? find_hwq(wp, req.hHwQueue) : nullptr;
+  UserLeave();
+  return hq ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS NTAPI NtDxgkSubmitPresentToHwQueue(PVOID user)
+{
+  WDDM_SUBMITPRESENT_HWQ *req = wddm_alloc(sizeof(*req));
+  if (!req)
+    return STATUS_NO_MEMORY;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(req, user, sizeof(*req)))) {
+    wddm_free(req);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  NTSTATUS st = wddm_present_internal(&req->PrivatePresentData);
+  wddm_free(req);
+  return st;
+}
+
+NTSTATUS NTAPI NtDxgkSubmitPresentBltToHwQueue(PVOID user)
+{
+  WDDM_SUBMITPRESENTBLT_HWQ *req = wddm_alloc(sizeof(*req));
+  if (!req)
+    return STATUS_NO_MEMORY;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(req, user, sizeof(*req)))) {
+    wddm_free(req);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_HWQUEUE *hq = wp ? find_hwq(wp, req->hHwQueue) : nullptr;
+  if (hq && hq->ProgressFence)
+    sync_advance_fence(hq->ProgressFence, req->HwQueueProgressFenceId);
+  UserLeave();
+
+  NTSTATUS st = wddm_present_internal(&req->PrivatePresentData);
+  wddm_free(req);
+  return st;
+}
+
+NTSTATUS NTAPI NtDxgkOutputDuplPresentToHwQueue(PVOID user)
+{
+  WDDM_OUTPUTDUPL_PRESENT_HWQ req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  if (wp) {
+    LARGE_INTEGER now = KeQueryPerformanceCounter(nullptr);
+    for (LIST_ENTRY *e = wp->OutputDupls.Flink; e != &wp->OutputDupls;
+         e = e->Flink) {
+      WDDM_OUTPUT_DUPL *od = CONTAINING_RECORD(e, WDDM_OUTPUT_DUPL, Link);
+      if (od->VidPnSourceId == req.VidPnSourceId) {
+        od->LastPresentTime = (ULONG64)now.QuadPart;
+        od->AccumulatedFrames++;
+      }
+    }
+  }
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkCancelPresents(PVOID user)
+{
+  UINT cb_size = 0;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&cb_size, user, sizeof(cb_size))))
+    return STATUS_INVALID_PARAMETER;
+  if (cb_size < 0x10 || cb_size > 0x100)
+    return STATUS_INVALID_PARAMETER;
+
+  WDDM_CANCEL_PRESENTS req = {};
+  SIZE_T copy_sz = cb_size < sizeof(req) ? cb_size : sizeof(req);
+  if (!NT_SUCCESS(MimeCopyFromUser(&req, user, copy_sz)))
+    return STATUS_ACCESS_VIOLATION;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  BOOLEAN ok = !req.hDevice || (wp && find_device(wp, req.hDevice) != nullptr);
+  UserLeave();
+  return ok ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS NTAPI NtDxgkCreateNativeFence(PVOID user)
+{
+  WDDM_CREATENATIVEFENCE req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_DEVICE *dev = wp ? find_device(wp, req.hDevice) : nullptr;
+  if (!dev) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  WDDM_SYNC *s = create_sync_internal(
+    wp, req.hDevice, WDDM_SYNC_NATIVE_FENCE, req.Info.Flags,
+    req.Info.InitialFenceValue, nullptr);
+  if (!s) {
+    UserLeave();
+    return STATUS_NO_MEMORY;
+  }
+
+  WDDM_SHARED_OBJ *sh = wddm_alloc(sizeof(*sh));
+  if (sh) {
+    sh->GlobalHandle = WDDM_H_SHARE_BASE +
+      (g_wddm_next_share_id++) * WDDM_H_STEP;
+    sh->IsSync = TRUE;
+    sh->IsNativeFence = TRUE;
+    sh->AdapterLuid = dev->AdapterLuid;
+    sh->SyncType = WDDM_SYNC_NATIVE_FENCE;
+    sh->FenceValue = s->FenceValue;
+    InsertTailList(&g_wddm_shared, &sh->Link);
+    s->SharedHandle = sh->GlobalHandle;
+  }
+
+  req.hSyncObject = s->Handle;
+  req.Info.NativeFenceMapping.CurrentValueCpuVa = s->CpuVa;
+  req.Info.NativeFenceMapping.CurrentValueGpuVa = s->GpuVa;
+  req.Info.NativeFenceMapping.MonitoredValueGpuVa = s->MonitoredGpuVa;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtDxgkOpenNativeFenceFromNtHandle(PVOID user)
+{
+  WDDM_OPENNATIVEFENCE_NT req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_SHARED_OBJ *sh = find_shared_by_nt(req.hNtHandle);
+  if (!wp || !find_device(wp, req.hDevice) || !sh || !sh->IsSync) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  WDDM_SYNC *s = create_sync_internal(
+    wp, req.hDevice, WDDM_SYNC_NATIVE_FENCE, req.Flags, sh->FenceValue,
+    nullptr);
+  if (!s) {
+    UserLeave();
+    return STATUS_NO_MEMORY;
+  }
+
+  req.hSyncObject = s->Handle;
+  req.NativeFenceMapping.CurrentValueCpuVa = s->CpuVa;
+  req.NativeFenceMapping.CurrentValueGpuVa = s->GpuVa;
+  req.NativeFenceMapping.MonitoredValueGpuVa = s->MonitoredGpuVa;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtDxgkGetNativeFenceLogDetail(PVOID user)
+{
+  WDDM_NATIVEFENCE_LOGDETAIL req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  memset(req.Reserved, 0, sizeof(req.Reserved));
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtDxgkCreateDoorbell(PVOID user)
+{
+  WDDM_CREATEDOORBELL req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_HWQUEUE *hq = wp ? find_hwq(wp, req.hHwQueue) : nullptr;
+  if (!hq) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  WDDM_DOORBELL *db = wddm_alloc(sizeof(*db));
+  if (!db) {
+    UserLeave();
+    return STATUS_NO_MEMORY;
+  }
+
+  db->CpuVa = wddm_alloc_user(0x1000);
+  db->StatusCpuVa = wddm_alloc_user(0x1000);
+  db->LastQueuedCpuVa = wddm_alloc_user(0x1000);
+  if (!db->CpuVa || !db->StatusCpuVa || !db->LastQueuedCpuVa) {
+    wddm_free_user(db->CpuVa);
+    wddm_free_user(db->StatusCpuVa);
+    wddm_free_user(db->LastQueuedCpuVa);
+    wddm_free(db);
+    UserLeave();
+    return STATUS_NO_MEMORY;
+  }
+
+  UINT status_val = 0;
+  MimeCopyToUser(db->StatusCpuVa, &status_val, sizeof(status_val));
+  db->Handle = WDDM_H_DB_BASE + (wp->NextDbId++) * WDDM_H_STEP;
+  db->HwQueue = req.hHwQueue;
+  db->Flags = req.Flags;
+  InsertTailList(&wp->Doorbells, &db->Link);
+  wddm_ht_put(wp, db->Handle, WDDM_HT_DB, db);
+
+  req.hDoorbell = db->Handle;
+  req.DoorbellCPUVirtualAddress = db->CpuVa;
+  req.DoorbellSecondaryCPUVirtualAddress = db->SecondaryCpuVa;
+  req.DoorbellStatusCPUVirtualAddress = db->StatusCpuVa;
+  req.HwQueueProgressFenceLastQueuedValueCPUVirtualAddress =
+    db->LastQueuedCpuVa;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtDxgkConnectDoorbell(PVOID user)
+{
+  WDDM_DOORBELL_OP req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_DOORBELL *db = wp ? find_doorbell(wp, req.hDoorbell) : nullptr;
+  if (!db) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  db->Connected = TRUE;
+  UINT connected_status = 0;
+  if (db->StatusCpuVa)
+    MimeCopyToUser(
+      db->StatusCpuVa, &connected_status, sizeof(connected_status));
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkDestroyDoorbell(PVOID user)
+{
+  D3DKMT_HANDLE h = 0;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&h, user, sizeof(h))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_DOORBELL *db = wp ? find_doorbell(wp, h) : nullptr;
+  if (!db) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  RemoveEntryList(&db->Link);
+  wddm_ht_del(wp, db->Handle, WDDM_HT_DB);
+  PVOID cpu = db->CpuVa;
+  PVOID sec = db->SecondaryCpuVa;
+  PVOID st = db->StatusCpuVa;
+  PVOID lq = db->LastQueuedCpuVa;
+  wddm_free(db);
+  UserLeave();
+
+  wddm_free_user(cpu);
+  wddm_free_user(sec);
+  wddm_free_user(st);
+  wddm_free_user(lq);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkNotifyWorkSubmission(PVOID user)
+{
+  WDDM_DOORBELL_OP req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_DOORBELL *db = wp ? find_doorbell(wp, req.hDoorbell) : nullptr;
+  if (!db) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  WDDM_HWQUEUE *hq = find_hwq(wp, db->HwQueue);
+  if (hq && hq->ProgressFence && db->LastQueuedCpuVa) {
+    ULONG64 queued = 0;
+    if (NT_SUCCESS(MimeCopyFromUser(&queued, db->LastQueuedCpuVa,
+                                    sizeof(queued))))
+      sync_advance_fence(hq->ProgressFence, queued);
+  }
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+typedef struct WDDM_CREATESWAPCHAIN {
+  UINT NewSurfaceCount;
+  UINT _pad0;
+  VOID *pNewSurfaces;
+  UINT MetaDataSize;
+  UINT _pad1;
+  VOID *pMetaData;
+  BOOL bProducer;
+  BOOL bCanUseForTearing;
+  HANDLE hEvent;
+  HANDLE hNtSwapChain;
+  UINT Flags;
+  UINT _pad2;
+} WDDM_CREATESWAPCHAIN;
+MIME_STATIC_ASSERT(sizeof(WDDM_CREATESWAPCHAIN) == 0x40, "CREATESWAPCHAIN");
+
+typedef struct WDDM_OPENSWAPCHAIN {
+  HANDLE hNtSwapChain;
+  HANDLE hEvent;
+  BOOL bProducer;
+  UINT _pad0;
+  LUID AdapterLuid;
+  UINT SurfaceCount;
+  UINT _pad1;
+  VOID *pSurfaces;
+  UINT MetaDataSize;
+  UINT _pad2;
+  VOID *pMetaData;
+  UINT Flags;
+  UINT _pad3;
+  ULONG64 Reserved;
+} WDDM_OPENSWAPCHAIN;
+MIME_STATIC_ASSERT(sizeof(WDDM_OPENSWAPCHAIN) == 0x50, "OPENSWAPCHAIN");
+
+typedef struct WDDM_ACQUIRESWAPCHAIN {
+  HANDLE hNtSwapChain;
+  BOOL bProducer;
+  BOOL bDeferred;
+  UINT WaitTimeout;
+  UINT _pad0;
+  VOID *pMetaData;
+  UINT MetaDataSize;
+  UINT _pad1;
+  UINT SurfaceIdx;
+  UINT _pad2;
+  ULONG64 Reserved0[2];
+  UINT AcquiredStatus;
+  UINT _pad3;
+  ULONG64 Reserved1;
+  UINT SurfaceAttributes;
+  UINT _pad4;
+  LUID Luid;
+  UINT PresentCount;
+  UINT _pad5;
+  ULONG64 PresentId;
+  ULONG64 Reserved2;
+  ULONG64 Reserved3;
+} WDDM_ACQUIRESWAPCHAIN;
+MIME_STATIC_ASSERT(sizeof(WDDM_ACQUIRESWAPCHAIN) == 0x80, "ACQUIRESWAPCHAIN");
+
+typedef struct WDDM_RELEASESWAPCHAIN {
+  HANDLE hNtSwapChain;
+  BOOL bProducer;
+  UINT ReleaseSurfaceIdx;
+  LUID Luid;
+  ULONG64 PresentId;
+  VOID *pMetaData;
+  UINT MetaDataSize;
+  UINT _pad0;
+  BOOL bDeferred;
+  UINT _pad1;
+  ULONG64 Reserved;
+} WDDM_RELEASESWAPCHAIN;
+MIME_STATIC_ASSERT(sizeof(WDDM_RELEASESWAPCHAIN) == 0x40, "RELEASESWAPCHAIN");
+
+typedef struct WDDM_ABANDONSWAPCHAIN {
+  HANDLE hNtSwapChain;
+} WDDM_ABANDONSWAPCHAIN;
+MIME_STATIC_ASSERT(sizeof(WDDM_ABANDONSWAPCHAIN) == 0x08, "ABANDONSWAPCHAIN");
+
+typedef struct WDDM_ADDSURFACETOSWAPCHAIN {
+  HANDLE hNtSwapChain;
+  HANDLE hNtSurface;
+  UINT SurfaceAttributes;
+  UINT _pad0;
+  UINT NewSurfaceIdx;
+  UINT _pad1;
+} WDDM_ADDSURFACETOSWAPCHAIN;
+MIME_STATIC_ASSERT(sizeof(WDDM_ADDSURFACETOSWAPCHAIN) == 0x20,
+                   "ADDSURFACETOSWAPCHAIN");
+
+typedef struct WDDM_REMOVESURFACEFROMSWAPCHAIN {
+  HANDLE hNtSwapChain;
+  HANDLE hNtSurface;
+  UINT SurfaceIdx;
+  UINT Flags;
+  ULONG64 Reserved;
+} WDDM_REMOVESURFACEFROMSWAPCHAIN;
+MIME_STATIC_ASSERT(sizeof(WDDM_REMOVESURFACEFROMSWAPCHAIN) == 0x20,
+                   "REMOVESURFACEFROMSWAPCHAIN");
+
+typedef struct WDDM_GETSETSWAPCHAINMETADATA {
+  HANDLE hNtSwapChain;
+  VOID *pBuffer;
+  UINT BufferSize;
+  BOOL bSetMetaData;
+  BOOL bGlobalMetaData;
+  UINT _pad0;
+  UINT DataCopied;
+  UINT _pad1;
+} WDDM_GETSETSWAPCHAINMETADATA;
+MIME_STATIC_ASSERT(sizeof(WDDM_GETSETSWAPCHAINMETADATA) == 0x28,
+                   "GETSETSWAPCHAINMETADATA");
+
+typedef struct WDDM_GETSWAPCHAINSURFPHYS {
+  HANDLE hNtSwapChain;
+  ULONG64 PhysicalAddress;
+} WDDM_GETSWAPCHAINSURFPHYS;
+MIME_STATIC_ASSERT(sizeof(WDDM_GETSWAPCHAINSURFPHYS) == 0x10,
+                   "GETSWAPCHAINSURFPHYS");
+
+typedef struct WDDM_UNORDEREDPRESENTSWAPCHAIN {
+  HANDLE hNtSwapChain;
+  UINT SurfaceIdx;
+  UINT _pad0;
+  LUID Luid;
+  ULONG64 PresentId;
+  VOID *pMetaData;
+  UINT MetaDataSize;
+  UINT Flags;
+  ULONG64 Reserved;
+} WDDM_UNORDEREDPRESENTSWAPCHAIN;
+MIME_STATIC_ASSERT(sizeof(WDDM_UNORDEREDPRESENTSWAPCHAIN) == 0x38,
+                   "UNORDEREDPRESENTSWAPCHAIN");
+
+typedef struct WDDM_SETDODINDIRECTSWAPCHAIN {
+  LUID AdapterLuid;
+  UINT VidPnSourceId;
+  UINT Flags;
+  HANDLE hNtSwapChain;
+  ULONG64 Reserved;
+} WDDM_SETDODINDIRECTSWAPCHAIN;
+MIME_STATIC_ASSERT(sizeof(WDDM_SETDODINDIRECTSWAPCHAIN) == 0x20,
+                   "SETDODINDIRECTSWAPCHAIN");
+
+typedef struct WDDM_GETSHAREDRESLUID_FLIPMGR {
+  HANDLE hNtSurface;
+  LUID AdapterLuid;
+  ULONG64 Reserved;
+} WDDM_GETSHAREDRESLUID_FLIPMGR;
+MIME_STATIC_ASSERT(sizeof(WDDM_GETSHAREDRESLUID_FLIPMGR) == 0x18,
+                   "GETSHAREDRESLUID_FLIPMGR");
+
+typedef struct WDDM_OVERLAYINFO {
+  D3DKMT_HANDLE hAllocation;
+  UINT _pad0;
+  ULONG64 PrivateDriverDataSize;
+  VOID *pPrivateDriverData;
+  RECT DstRect;
+  RECT SrcRect;
+  UINT Flags;
+  UINT ColorKey;
+} WDDM_OVERLAYINFO;
+MIME_STATIC_ASSERT(sizeof(WDDM_OVERLAYINFO) == 0x40, "OVERLAYINFO");
+
+typedef struct WDDM_CREATEOVERLAY {
+  UINT VidPnSourceId;
+  D3DKMT_HANDLE hDevice;
+  WDDM_OVERLAYINFO OverlayInfo;
+  D3DKMT_HANDLE hOverlay;
+  UINT _pad0;
+} WDDM_CREATEOVERLAY;
+MIME_STATIC_ASSERT(sizeof(WDDM_CREATEOVERLAY) == 0x50, "CREATEOVERLAY");
+
+typedef struct WDDM_UPDATEOVERLAY {
+  D3DKMT_HANDLE hDevice;
+  D3DKMT_HANDLE hOverlay;
+  UCHAR OverlayInfo[0x38];
+} WDDM_UPDATEOVERLAY;
+MIME_STATIC_ASSERT(sizeof(WDDM_UPDATEOVERLAY) == 0x40, "UPDATEOVERLAY");
+
+typedef struct WDDM_FLIPOVERLAY {
+  D3DKMT_HANDLE hDevice;
+  D3DKMT_HANDLE hOverlay;
+  D3DKMT_HANDLE hSource;
+  UINT _pad0;
+  VOID *pPrivateDriverData;
+  UINT PrivateDriverDataSize;
+  UINT _pad1;
+} WDDM_FLIPOVERLAY;
+MIME_STATIC_ASSERT(sizeof(WDDM_FLIPOVERLAY) == 0x20, "FLIPOVERLAY");
+
+typedef struct WDDM_DESTROYOVERLAY {
+  D3DKMT_HANDLE hDevice;
+  D3DKMT_HANDLE hOverlay;
+} WDDM_DESTROYOVERLAY;
+MIME_STATIC_ASSERT(sizeof(WDDM_DESTROYOVERLAY) == 0x08, "DESTROYOVERLAY");
+
+typedef struct WDDM_GETOVERLAYSTATE {
+  D3DKMT_HANDLE hDevice;
+  D3DKMT_HANDLE hOverlay;
+  BOOLEAN OverlayEnabled;
+  UCHAR _pad0[3];
+} WDDM_GETOVERLAYSTATE;
+MIME_STATIC_ASSERT(sizeof(WDDM_GETOVERLAYSTATE) == 0x0C, "GETOVERLAYSTATE");
+
+typedef struct WDDM_CREATEOUTPUTDUPL {
+  D3DKMT_HANDLE hAdapter;
+  UINT VidPnSourceId;
+  UINT KeyedMutexCount;
+  UINT RequiredKeyedMutexCount;
+  D3DKMT_HANDLE KeyedMutexes[4];
+  UINT Flags;
+  UINT _pad0;
+  ULONG64 Reserved;
+} WDDM_CREATEOUTPUTDUPL;
+MIME_STATIC_ASSERT(sizeof(WDDM_CREATEOUTPUTDUPL) == 0x30, "CREATEOUTPUTDUPL");
+
+typedef struct WDDM_DESTROYOUTPUTDUPL {
+  D3DKMT_HANDLE hAdapter;
+  UINT VidPnSourceId;
+  BOOL bDestroyAllContexts;
+} WDDM_DESTROYOUTPUTDUPL;
+MIME_STATIC_ASSERT(sizeof(WDDM_DESTROYOUTPUTDUPL) == 0x0C, "DESTROYOUTPUTDUPL");
+
+typedef struct WDDM_OUTPUTDUPL_FRAMEINFO {
+  D3DKMT_HANDLE hAdapter;
+  UINT VidPnSourceId;
+  ULONG64 LastPresentTime;
+  ULONG64 LastMouseUpdateTime;
+  UINT AccumulatedFrames;
+  BOOL RectsCoalesced;
+  BOOL ProtectedContentMaskedOut;
+  POINT PointerPosition;
+  BOOL PointerVisible;
+  UINT TotalMetadataBufferSize;
+  UINT PointerShapeBufferSize;
+} WDDM_OUTPUTDUPL_FRAMEINFO;
+MIME_STATIC_ASSERT(sizeof(WDDM_OUTPUTDUPL_FRAMEINFO) == 0x38,
+                   "OUTPUTDUPL_FRAMEINFO");
+
+typedef struct WDDM_OUTPUTDUPL_METADATA {
+  D3DKMT_HANDLE hAdapter;
+  UINT VidPnSourceId;
+  UINT BufferSize;
+  UINT _pad0;
+  VOID *pBuffer;
+  UINT BufferSizeRequired;
+  UINT Type;
+} WDDM_OUTPUTDUPL_METADATA;
+MIME_STATIC_ASSERT(sizeof(WDDM_OUTPUTDUPL_METADATA) == 0x20,
+                   "OUTPUTDUPL_METADATA");
+
+typedef struct WDDM_OUTPUTDUPL_POINTERSHAPE {
+  D3DKMT_HANDLE hAdapter;
+  UINT VidPnSourceId;
+  UINT BufferSize;
+  UINT _pad0;
+  VOID *pBuffer;
+  UINT BufferSizeRequired;
+  UINT Type;
+  UINT Width;
+  UINT Height;
+  UINT Pitch;
+  POINT HotSpot;
+  UINT _pad1;
+} WDDM_OUTPUTDUPL_POINTERSHAPE;
+MIME_STATIC_ASSERT(sizeof(WDDM_OUTPUTDUPL_POINTERSHAPE) == 0x38,
+                   "OUTPUTDUPL_POINTERSHAPE");
+
+typedef struct WDDM_OUTPUTDUPL_PRESENT {
+  D3DKMT_HANDLE hContext;
+  D3DKMT_HANDLE hSource;
+  UINT VidPnSourceId;
+  UINT BroadcastContextCount;
+  D3DKMT_HANDLE BroadcastContext[64];
+  UINT PresentInstance;
+  UINT Flags;
+  VOID *pPresentRegions;
+  D3DKMT_HANDLE *BroadcastSrcAllocation;
+  UINT PresentFlags;
+  UINT _pad0;
+  ULONG64 Reserved;
+} WDDM_OUTPUTDUPL_PRESENT;
+MIME_STATIC_ASSERT(sizeof(WDDM_OUTPUTDUPL_PRESENT) == 0x138,
+                   "OUTPUTDUPL_PRESENT");
+
+typedef struct WDDM_OUTPUTDUPL_RELEASE {
+  D3DKMT_HANDLE hAdapter;
+  UINT VidPnSourceId;
+  UINT NextKeyMutexIdx;
+} WDDM_OUTPUTDUPL_RELEASE;
+MIME_STATIC_ASSERT(sizeof(WDDM_OUTPUTDUPL_RELEASE) == 0x0C,
+                   "OUTPUTDUPL_RELEASE");
+
+typedef struct WDDM_DISPMGR_CREATE {
+  UINT Flags;
+  UINT _pad0;
+  POBJECT_ATTRIBUTES pObjectAttributes;
+  HANDLE hDispMgr;
+} WDDM_DISPMGR_CREATE;
+MIME_STATIC_ASSERT(sizeof(WDDM_DISPMGR_CREATE) == 0x18, "DISPMGR_CREATE");
+
+typedef struct WDDM_DISPMGR_SOURCE_OP {
+  HANDLE hDispMgr;
+  UINT OpCode;
+  UINT VidPnSourceId;
+  UINT Flags;
+  UINT _pad0;
+} WDDM_DISPMGR_SOURCE_OP;
+MIME_STATIC_ASSERT(sizeof(WDDM_DISPMGR_SOURCE_OP) == 0x18, "DISPMGR_SOURCE_OP");
+
+typedef struct WDDM_DISPMGR_TARGET_OP {
+  HANDLE hDispMgr;
+  UINT OpCode;
+  UINT TargetId;
+  LUID AdapterLuid;
+  UINT Flags;
+  UINT _pad0;
+  VOID *pData;
+  UINT DataSize;
+  UINT _pad1;
+  ULONG64 Reserved;
+} WDDM_DISPMGR_TARGET_OP;
+MIME_STATIC_ASSERT(sizeof(WDDM_DISPMGR_TARGET_OP) == 0x38, "DISPMGR_TARGET_OP");
+
+typedef struct WDDM_DISPMGR_OP {
+  UINT OpCode;
+  UINT Flags;
+  HANDLE hDispMgr;
+  LUID AdapterLuid;
+  UINT TargetId;
+  UINT _pad0;
+} WDDM_DISPMGR_OP;
+MIME_STATIC_ASSERT(sizeof(WDDM_DISPMGR_OP) == 0x20, "DISPMGR_OP");
+
+typedef struct WDDM_DDISPLAY_ENUM {
+  UINT Flags;
+  UINT Count;
+  VOID *pDevices;
+  UINT Size;
+  UINT _pad0;
+  ULONG64 Reserved;
+} WDDM_DDISPLAY_ENUM;
+MIME_STATIC_ASSERT(sizeof(WDDM_DDISPLAY_ENUM) == 0x20, "DDISPLAY_ENUM");
+
+typedef struct WDDM_DISPLAYPORT_OP {
+  LUID AdapterLuid;
+  UINT TargetId;
+  UINT OpCode;
+} WDDM_DISPLAYPORT_OP;
+MIME_STATIC_ASSERT(sizeof(WDDM_DISPLAYPORT_OP) == 0x10, "DISPLAYPORT_OP");
+
+typedef struct WDDM_MUX_PREPARE {
+  UCHAR Raw[0xF8];
+} WDDM_MUX_PREPARE;
+MIME_STATIC_ASSERT(sizeof(WDDM_MUX_PREPARE) == 0xF8, "MUX_PREPARE");
+
+typedef struct WDDM_MUX_EXECUTE {
+  UCHAR Raw[0xE8];
+} WDDM_MUX_EXECUTE;
+MIME_STATIC_ASSERT(sizeof(WDDM_MUX_EXECUTE) == 0xE8, "MUX_EXECUTE");
+
+typedef struct WDDM_MUX_FINISH {
+  UCHAR Raw[0xE0];
+} WDDM_MUX_FINISH;
+MIME_STATIC_ASSERT(sizeof(WDDM_MUX_FINISH) == 0xE0, "MUX_FINISH");
+
+NTSTATUS NTAPI NtGdiDdDDICreateSwapChain(PVOID user)
+{
+  WDDM_CREATESWAPCHAIN req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+  if (req.NewSurfaceCount > 64 || req.MetaDataSize > 1024 * 1024)
+    return STATUS_INVALID_PARAMETER;
+
+  HANDLE h_nt = nullptr;
+  PVOID nt_obj = nullptr;
+  NTSTATUS st = wddm_create_nt_event_obj(EVENT_ALL_ACCESS, &h_nt, &nt_obj);
+  if (!NT_SUCCESS(st))
+    return st;
+
+  WDDM_SWAPCHAIN *sc = wddm_alloc(sizeof(*sc));
+  if (!sc) {
+    ObDereferenceObject(nt_obj);
+    ZwClose(h_nt);
+    return STATUS_NO_MEMORY;
+  }
+
+  UINT h_def = KmtDefaultAdapterHandle();
+  KmtLookupAdapter(h_def, &sc->AdapterLuid, nullptr, nullptr);
+  sc->NtObject = nt_obj;
+  sc->Flags = req.Flags;
+  sc->SurfaceCap = req.NewSurfaceCount > 8 ? req.NewSurfaceCount : 8;
+  sc->Surfaces = wddm_alloc(sizeof(WDDM_SWAPCHAIN_SURF) * sc->SurfaceCap);
+  if (!sc->Surfaces) {
+    ObDereferenceObject(nt_obj);
+    ZwClose(h_nt);
+    wddm_free(sc);
+    return STATUS_NO_MEMORY;
+  }
+
+  for (UINT i = 0; i < req.NewSurfaceCount; i++) {
+    sc->Surfaces[i].PhysicalAddress = 0x100000000ull + ((ULONG64)i << 20);
+    sc->SurfaceCount++;
+  }
+
+  if (req.pMetaData && req.MetaDataSize) {
+    sc->MetaData = wddm_alloc(req.MetaDataSize);
+    if (sc->MetaData &&
+        NT_SUCCESS(MimeCopyFromUser(sc->MetaData, req.pMetaData,
+                                    req.MetaDataSize)))
+      sc->MetaDataSize = req.MetaDataSize;
+  }
+
+  UserEnter();
+  InsertTailList(&g_wddm_swapchains, &sc->Link);
+  UserLeave();
+
+  req.hNtSwapChain = h_nt;
+  if (!NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))) {
+    ZwClose(h_nt);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIOpenSwapChain(PVOID user)
+{
+  WDDM_OPENSWAPCHAIN req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SWAPCHAIN *sc = find_swapchain_by_nt(req.hNtSwapChain);
+  if (!sc || sc->Abandoned) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  req.AdapterLuid = sc->AdapterLuid;
+  req.SurfaceCount = sc->SurfaceCount;
+  req.Flags = sc->Flags;
+  if (req.pMetaData && sc->MetaData && sc->MetaDataSize &&
+      req.MetaDataSize >= sc->MetaDataSize) {
+    MimeCopyToUser(req.pMetaData, sc->MetaData, sc->MetaDataSize);
+    req.MetaDataSize = sc->MetaDataSize;
+  }
+  else {
+    req.MetaDataSize = sc->MetaDataSize;
+  }
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIAcquireSwapChain(PVOID user)
+{
+  WDDM_ACQUIRESWAPCHAIN req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SWAPCHAIN *sc = find_swapchain_by_nt(req.hNtSwapChain);
+  if (!sc || sc->Abandoned) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UINT idx = sc->SurfaceCount ? (sc->NextAcquireIdx % sc->SurfaceCount) : 0;
+  sc->NextAcquireIdx++;
+  if (idx < sc->SurfaceCount)
+    sc->Surfaces[idx].InUse = TRUE;
+
+  req.SurfaceIdx = idx;
+  req.Luid = sc->AdapterLuid;
+  req.PresentId = sc->PresentId;
+  req.AcquiredStatus = 0;
+  if (req.pMetaData && sc->MetaData && sc->MetaDataSize) {
+    UINT copy = req.MetaDataSize < sc->MetaDataSize
+      ? req.MetaDataSize : sc->MetaDataSize;
+    if (copy)
+      MimeCopyToUser(req.pMetaData, sc->MetaData, copy);
+    req.MetaDataSize = copy;
+  }
+  else {
+    req.MetaDataSize = 0;
+  }
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIReleaseSwapChain(PVOID user)
+{
+  WDDM_RELEASESWAPCHAIN req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SWAPCHAIN *sc = find_swapchain_by_nt(req.hNtSwapChain);
+  if (!sc || sc->Abandoned) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (req.ReleaseSurfaceIdx < sc->SurfaceCount)
+    sc->Surfaces[req.ReleaseSurfaceIdx].InUse = FALSE;
+  sc->PresentId++;
+
+  if (req.pMetaData && req.MetaDataSize && req.MetaDataSize <= 1024 * 1024) {
+    PVOID buf = wddm_alloc(req.MetaDataSize);
+    if (buf && NT_SUCCESS(MimeCopyFromUser(buf, req.pMetaData,
+                                           req.MetaDataSize))) {
+      wddm_free(sc->MetaData);
+      sc->MetaData = buf;
+      sc->MetaDataSize = req.MetaDataSize;
+    }
+    else {
+      wddm_free(buf);
+    }
+  }
+
+  req.Luid = sc->AdapterLuid;
+  req.PresentId = sc->PresentId;
+  req.bDeferred = FALSE;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIAbandonSwapChain(PVOID user)
+{
+  WDDM_ABANDONSWAPCHAIN req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SWAPCHAIN *sc = find_swapchain_by_nt(req.hNtSwapChain);
+  if (sc)
+    sc->Abandoned = TRUE;
+  UserLeave();
+  return sc ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIAddSurfaceToSwapChain(PVOID user)
+{
+  WDDM_ADDSURFACETOSWAPCHAIN req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SWAPCHAIN *sc = find_swapchain_by_nt(req.hNtSwapChain);
+  if (!sc || sc->Abandoned) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (sc->SurfaceCount >= sc->SurfaceCap) {
+    UINT new_cap = sc->SurfaceCap ? sc->SurfaceCap * 2 : 8;
+    if (new_cap > 256) {
+      UserLeave();
+      return STATUS_NO_MEMORY;
+    }
+    WDDM_SWAPCHAIN_SURF *arr = wddm_alloc(sizeof(*arr) * new_cap);
+    if (!arr) {
+      UserLeave();
+      return STATUS_NO_MEMORY;
+    }
+    if (sc->Surfaces && sc->SurfaceCount)
+      memcpy(arr, sc->Surfaces, sizeof(*arr) * sc->SurfaceCount);
+    wddm_free(sc->Surfaces);
+    sc->Surfaces = arr;
+    sc->SurfaceCap = new_cap;
+  }
+
+  UINT idx = sc->SurfaceCount++;
+  sc->Surfaces[idx].NtSurface = req.hNtSurface;
+  sc->Surfaces[idx].Attributes = req.SurfaceAttributes;
+  sc->Surfaces[idx].PhysicalAddress = 0x100000000ull + ((ULONG64)idx << 20);
+  req.NewSurfaceIdx = idx;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIRemoveSurfaceFromSwapChain(PVOID user)
+{
+  WDDM_REMOVESURFACEFROMSWAPCHAIN req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SWAPCHAIN *sc = find_swapchain_by_nt(req.hNtSwapChain);
+  if (!sc) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (req.SurfaceIdx < sc->SurfaceCount) {
+    for (UINT i = req.SurfaceIdx + 1; i < sc->SurfaceCount; i++)
+      sc->Surfaces[i - 1] = sc->Surfaces[i];
+    sc->SurfaceCount--;
+  }
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIGetSetSwapChainMetadata(PVOID user)
+{
+  WDDM_GETSETSWAPCHAINMETADATA req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SWAPCHAIN *sc = find_swapchain_by_nt(req.hNtSwapChain);
+  if (!sc) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PVOID *slot = req.bGlobalMetaData ? &sc->GlobalMetaData : &sc->MetaData;
+  UINT *slot_sz = req.bGlobalMetaData
+    ? &sc->GlobalMetaDataSize : &sc->MetaDataSize;
+
+  if (req.bSetMetaData) {
+    if (req.BufferSize > 1024 * 1024) {
+      UserLeave();
+      return STATUS_INVALID_PARAMETER;
+    }
+    PVOID buf = req.BufferSize ? wddm_alloc(req.BufferSize) : nullptr;
+    if (req.BufferSize && (!buf || !req.pBuffer ||
+        !NT_SUCCESS(MimeCopyFromUser(buf, req.pBuffer, req.BufferSize)))) {
+      wddm_free(buf);
+      UserLeave();
+      return STATUS_ACCESS_VIOLATION;
+    }
+    wddm_free(*slot);
+    *slot = buf;
+    *slot_sz = req.BufferSize;
+    req.DataCopied = req.BufferSize;
+  }
+  else {
+    UINT avail = *slot_sz;
+    UINT copy = req.BufferSize < avail ? req.BufferSize : avail;
+    if (copy && req.pBuffer && *slot) {
+      if (!NT_SUCCESS(MimeCopyToUser(req.pBuffer, *slot, copy))) {
+        UserLeave();
+        return STATUS_ACCESS_VIOLATION;
+      }
+    }
+    req.DataCopied = copy;
+  }
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIGetSwapChainSurfacePhysicalAddress(PVOID user)
+{
+  WDDM_GETSWAPCHAINSURFPHYS req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SWAPCHAIN *sc = find_swapchain_by_nt(req.hNtSwapChain);
+  if (!sc) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  req.PhysicalAddress = sc->SurfaceCount
+    ? sc->Surfaces[0].PhysicalAddress : 0x100000000ull;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIUnOrderedPresentSwapChain(PVOID user)
+{
+  WDDM_UNORDEREDPRESENTSWAPCHAIN req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SWAPCHAIN *sc = find_swapchain_by_nt(req.hNtSwapChain);
+  if (!sc || sc->Abandoned) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  sc->PresentId++;
+  req.Luid = sc->AdapterLuid;
+  req.PresentId = sc->PresentId;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDISetDodIndirectSwapchain(PVOID user)
+{
+  WDDM_SETDODINDIRECTSWAPCHAIN req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SWAPCHAIN *sc = req.hNtSwapChain
+    ? find_swapchain_by_nt(req.hNtSwapChain) : nullptr;
+  if (sc && (req.AdapterLuid.LowPart || req.AdapterLuid.HighPart))
+    sc->AdapterLuid = req.AdapterLuid;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIGetSharedResourceAdapterLuidFlipManager(PVOID user)
+{
+  WDDM_GETSHAREDRESLUID_FLIPMGR req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SHARED_OBJ *sh = find_shared_by_nt(req.hNtSurface);
+  if (sh) {
+    req.AdapterLuid = sh->AdapterLuid;
+  }
+  else {
+    UINT h_def = KmtDefaultAdapterHandle();
+    if (!KmtLookupAdapter(h_def, &req.AdapterLuid, nullptr, nullptr)) {
+      UserLeave();
+      return STATUS_INVALID_PARAMETER;
+    }
+  }
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDICreateOverlay(PVOID user)
+{
+  struct {
+    UINT VidPnSourceId;
+    D3DKMT_HANDLE hDevice;
+    D3DKMT_HANDLE hAllocation;
+    UINT _pad0;
+    VOID *pPrivateDriverData;
+    UINT PrivateDriverDataSize;
+    UINT _pad1;
+    RECT DstRect;
+    RECT SrcRect;
+    UINT Flags;
+    D3DKMT_HANDLE hOverlay;
+  } req;
+  MIME_STATIC_ASSERT(sizeof(req) == 0x48, "CREATEOVERLAY_ABI");
+
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  if (!wp || !find_device(wp, req.hDevice)) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  WDDM_OVERLAY *ov = wddm_alloc(sizeof(*ov));
+  if (!ov) {
+    UserLeave();
+    return STATUS_NO_MEMORY;
+  }
+
+  ov->Handle = WDDM_H_OVL_BASE + (wp->NextOvlId++) * WDDM_H_STEP;
+  ov->Device = req.hDevice;
+  ov->Allocation = req.hAllocation;
+  ov->VidPnSourceId = req.VidPnSourceId;
+  ov->DstRect = req.DstRect;
+  ov->SrcRect = req.SrcRect;
+  ov->Flags = req.Flags;
+  ov->Enabled = TRUE;
+  InsertTailList(&wp->Overlays, &ov->Link);
+  wddm_ht_put(wp, ov->Handle, WDDM_HT_OVL, ov);
+  req.hOverlay = ov->Handle;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIUpdateOverlay(PVOID user)
+{
+  WDDM_UPDATEOVERLAY req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_OVERLAY *ov = wp ? find_overlay(wp, req.hOverlay) : nullptr;
+  if (!ov || ov->Device != req.hDevice) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIFlipOverlay(PVOID user)
+{
+  WDDM_FLIPOVERLAY req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_OVERLAY *ov = wp ? find_overlay(wp, req.hOverlay) : nullptr;
+  if (!ov || ov->Device != req.hDevice) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (req.hSource)
+    ov->Allocation = req.hSource;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIDestroyOverlay(PVOID user)
+{
+  WDDM_DESTROYOVERLAY req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_OVERLAY *ov = wp ? find_overlay(wp, req.hOverlay) : nullptr;
+  if (!ov || (req.hDevice && ov->Device != req.hDevice)) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  RemoveEntryList(&ov->Link);
+  wddm_ht_del(wp, ov->Handle, WDDM_HT_OVL);
+  wddm_free(ov);
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIGetOverlayState(PVOID user)
+{
+  WDDM_GETOVERLAYSTATE req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_OVERLAY *ov = wp ? find_overlay(wp, req.hOverlay) : nullptr;
+  if (!ov || (req.hDevice && ov->Device != req.hDevice)) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+  req.OverlayEnabled = ov->Enabled;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDICreateOutputDupl(PVOID user)
+{
+  WDDM_CREATEOUTPUTDUPL req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  LUID luid = {};
+  if (!KmtLookupAdapter(req.hAdapter, &luid, nullptr, nullptr))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(TRUE);
+  if (!wp) {
+    UserLeave();
+    return STATUS_NO_MEMORY;
+  }
+
+  WDDM_OUTPUT_DUPL *od = find_output_dupl(wp, req.hAdapter, req.VidPnSourceId);
+  if (!od) {
+    od = wddm_alloc(sizeof(*od));
+    if (!od) {
+      UserLeave();
+      return STATUS_NO_MEMORY;
+    }
+    od->Adapter = req.hAdapter;
+    od->VidPnSourceId = req.VidPnSourceId;
+    InsertTailList(&wp->OutputDupls, &od->Link);
+  }
+
+  UINT cnt = req.KeyedMutexCount;
+  if (cnt > 4)
+    cnt = 4;
+  od->KeyedMutexCount = cnt;
+  for (UINT i = 0; i < cnt; i++)
+    od->KeyedMutexes[i] = req.KeyedMutexes[i];
+  req.RequiredKeyedMutexCount = cnt ? cnt : 1;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIDestroyOutputDupl(PVOID user)
+{
+  WDDM_DESTROYOUTPUTDUPL req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  if (wp) {
+    if (req.bDestroyAllContexts) {
+      while (!IsListEmpty(&wp->OutputDupls)) {
+        WDDM_OUTPUT_DUPL *od = CONTAINING_RECORD(
+          RemoveHeadList(&wp->OutputDupls), WDDM_OUTPUT_DUPL, Link);
+        wddm_free(od);
+      }
+    }
+    else {
+      WDDM_OUTPUT_DUPL *od = find_output_dupl(
+        wp, req.hAdapter, req.VidPnSourceId);
+      if (od) {
+        RemoveEntryList(&od->Link);
+        wddm_free(od);
+      }
+    }
+  }
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIOutputDuplGetFrameInfo(PVOID user)
+{
+  WDDM_OUTPUTDUPL_FRAMEINFO req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_OUTPUT_DUPL *od = wp
+    ? find_output_dupl(wp, req.hAdapter, req.VidPnSourceId) : nullptr;
+  if (!od) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  LARGE_INTEGER now = KeQueryPerformanceCounter(nullptr);
+  od->FrameAcquired = TRUE;
+  req.LastPresentTime = od->LastPresentTime
+    ? od->LastPresentTime : (ULONG64)now.QuadPart;
+  req.LastMouseUpdateTime = od->LastMouseTime;
+  req.AccumulatedFrames = od->AccumulatedFrames ? od->AccumulatedFrames : 1;
+  od->AccumulatedFrames = 0;
+  req.RectsCoalesced = FALSE;
+  req.ProtectedContentMaskedOut = FALSE;
+  req.PointerPosition = (POINT){0, 0};
+  req.PointerVisible = TRUE;
+  req.TotalMetadataBufferSize = 0;
+  req.PointerShapeBufferSize = 0;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIOutputDuplGetMetaData(PVOID user)
+{
+  WDDM_OUTPUTDUPL_METADATA req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_OUTPUT_DUPL *od = wp
+    ? find_output_dupl(wp, req.hAdapter, req.VidPnSourceId) : nullptr;
+  UserLeave();
+  if (!od)
+    return STATUS_INVALID_PARAMETER;
+
+  req.BufferSizeRequired = 0;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIOutputDuplGetPointerShapeData(PVOID user)
+{
+  WDDM_OUTPUTDUPL_POINTERSHAPE req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_OUTPUT_DUPL *od = wp
+    ? find_output_dupl(wp, req.hAdapter, req.VidPnSourceId) : nullptr;
+  UserLeave();
+  if (!od)
+    return STATUS_INVALID_PARAMETER;
+
+  req.BufferSizeRequired = 0;
+  req.Width = 0;
+  req.Height = 0;
+  req.Pitch = 0;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIOutputDuplPresent(PVOID user)
+{
+  WDDM_OUTPUTDUPL_PRESENT req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  if (wp) {
+    LARGE_INTEGER now = KeQueryPerformanceCounter(nullptr);
+    for (LIST_ENTRY *e = wp->OutputDupls.Flink; e != &wp->OutputDupls;
+         e = e->Flink) {
+      WDDM_OUTPUT_DUPL *od = CONTAINING_RECORD(e, WDDM_OUTPUT_DUPL, Link);
+      if (od->VidPnSourceId == req.VidPnSourceId) {
+        od->LastPresentTime = (ULONG64)now.QuadPart;
+        od->AccumulatedFrames++;
+      }
+    }
+  }
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIOutputDuplReleaseFrame(PVOID user)
+{
+  WDDM_OUTPUTDUPL_RELEASE req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_OUTPUT_DUPL *od = wp
+    ? find_output_dupl(wp, req.hAdapter, req.VidPnSourceId) : nullptr;
+  if (!od) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  od->FrameAcquired = FALSE;
+  req.NextKeyMutexIdx = 0;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIDispMgrCreate(PVOID user)
+{
+  WDDM_DISPMGR_CREATE req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  HANDLE h_nt = nullptr;
+  PVOID nt_obj = nullptr;
+  NTSTATUS st = wddm_create_nt_event_obj(EVENT_ALL_ACCESS, &h_nt, &nt_obj);
+  if (!NT_SUCCESS(st))
+    return st;
+
+  WDDM_DISPMGR *dm = wddm_alloc(sizeof(*dm));
+  if (!dm) {
+    ObDereferenceObject(nt_obj);
+    ZwClose(h_nt);
+    return STATUS_NO_MEMORY;
+  }
+
+  dm->NtObject = nt_obj;
+  dm->Flags = req.Flags;
+  dm->SourceOwnerPid = (UINT)(ULONG_PTR)PsGetCurrentProcessId();
+
+  UserEnter();
+  InsertTailList(&g_wddm_dispmgrs, &dm->Link);
+  UserLeave();
+
+  req.hDispMgr = h_nt;
+  if (!NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))) {
+    ZwClose(h_nt);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIDispMgrSourceOperation(PVOID user)
+{
+  WDDM_DISPMGR_SOURCE_OP req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_DISPMGR *dm = find_dispmgr_by_nt(req.hDispMgr);
+  if (dm)
+    dm->SourceOwnerPid = (UINT)(ULONG_PTR)PsGetCurrentProcessId();
+  UserLeave();
+  return dm ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIDispMgrTargetOperation(PVOID user)
+{
+  WDDM_DISPMGR_TARGET_OP req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_DISPMGR *dm = find_dispmgr_by_nt(req.hDispMgr);
+  if (dm)
+    dm->TargetAcquired = (req.OpCode == 1);
+  UserLeave();
+  return dm ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS NTAPI NtDxgkDispMgrOperation(PVOID user)
+{
+  WDDM_DISPMGR_OP req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_DISPMGR *dm = req.hDispMgr ? find_dispmgr_by_nt(req.hDispMgr) : nullptr;
+  UserLeave();
+  if (req.hDispMgr && !dm)
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIDDisplayEnum(PVOID user)
+{
+  WDDM_DDISPLAY_ENUM req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  req.Count = 0;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtDxgkDDisplayEnum2(PVOID user)
+{
+  WDDM_DDISPLAY_ENUM req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  req.Count = 0;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtDxgkDisplayPortOperation(PVOID user)
+{
+  WDDM_DISPLAYPORT_OP req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkDisplayMuxSwitchPrepare(PVOID user)
+{
+  WDDM_MUX_PREPARE *req = wddm_alloc(sizeof(*req));
+  if (!req)
+    return STATUS_NO_MEMORY;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(req, user, sizeof(*req)))) {
+    wddm_free(req);
+    return STATUS_INVALID_PARAMETER;
+  }
+  wddm_free(req);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkDisplayMuxSwitchExecute(PVOID user)
+{
+  WDDM_MUX_EXECUTE *req = wddm_alloc(sizeof(*req));
+  if (!req)
+    return STATUS_NO_MEMORY;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(req, user, sizeof(*req)))) {
+    wddm_free(req);
+    return STATUS_INVALID_PARAMETER;
+  }
+  wddm_free(req);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkDisplayMuxSwitchFinish(PVOID user)
+{
+  WDDM_MUX_FINISH *req = wddm_alloc(sizeof(*req));
+  if (!req)
+    return STATUS_NO_MEMORY;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(req, user, sizeof(*req)))) {
+    wddm_free(req);
+    return STATUS_INVALID_PARAMETER;
+  }
+  wddm_free(req);
+  return STATUS_SUCCESS;
+}
+
+typedef struct WDDM_OPENKEYEDMUTEX {
+  D3DKMT_HANDLE hSharedHandle;
+  D3DKMT_HANDLE hKeyedMutex;
+} WDDM_OPENKEYEDMUTEX;
+MIME_STATIC_ASSERT(sizeof(WDDM_OPENKEYEDMUTEX) == 0x08, "OPENKEYEDMUTEX");
+
+typedef struct WDDM_OPENKEYEDMUTEX2 {
+  D3DKMT_HANDLE hSharedHandle;
+  D3DKMT_HANDLE hKeyedMutex;
+  VOID *pPrivateRuntimeData;
+  UINT PrivateRuntimeDataSize;
+  UINT _pad0;
+} WDDM_OPENKEYEDMUTEX2;
+MIME_STATIC_ASSERT(sizeof(WDDM_OPENKEYEDMUTEX2) == 0x18, "OPENKEYEDMUTEX2");
+
+typedef struct WDDM_OPENKEYEDMUTEX_NT {
+  HANDLE hNtHandle;
+  D3DKMT_HANDLE hKeyedMutex;
+  UINT _pad0;
+  VOID *pPrivateRuntimeData;
+  UINT PrivateRuntimeDataSize;
+  UINT _pad1;
+} WDDM_OPENKEYEDMUTEX_NT;
+MIME_STATIC_ASSERT(sizeof(WDDM_OPENKEYEDMUTEX_NT) == 0x20, "OPENKEYEDMUTEX_NT");
+
+typedef struct WDDM_OPENNTHANDLEFROMNAME {
+  ACCESS_MASK dwDesiredAccess;
+  UINT _pad0;
+  POBJECT_ATTRIBUTES pObjAttrib;
+  HANDLE hNtHandle;
+} WDDM_OPENNTHANDLEFROMNAME;
+MIME_STATIC_ASSERT(sizeof(WDDM_OPENNTHANDLEFROMNAME) == 0x18,
+                   "OPENNTHANDLEFROMNAME");
+
+typedef struct WDDM_DUPLICATEHANDLE {
+  HANDLE hSourceHandle;
+  UCHAR TargetGuid[16];
+  HANDLE hTargetProcess;
+  HANDLE hTargetHandle;
+  ACCESS_MASK DesiredAccess;
+  UINT Flags;
+} WDDM_DUPLICATEHANDLE;
+MIME_STATIC_ASSERT(sizeof(WDDM_DUPLICATEHANDLE) == 0x30, "DUPLICATEHANDLE");
+
+typedef struct WDDM_CREATEBUNDLEOBJECT {
+  UINT Flags;
+  UINT _pad0;
+  POBJECT_ATTRIBUTES pObjectAttributes;
+  ACCESS_MASK DesiredAccess;
+  UINT ObjectCount;
+  HANDLE *pObjects;
+  HANDLE hBundleObject;
+  ULONG64 Reserved[2];
+} WDDM_CREATEBUNDLEOBJECT;
+MIME_STATIC_ASSERT(sizeof(WDDM_CREATEBUNDLEOBJECT) == 0x38,
+                   "CREATEBUNDLEOBJECT");
+
+typedef struct WDDM_EXTRACTBUNDLEOBJECT {
+  HANDLE hBundleObject;
+  UINT ObjectCount;
+  UINT _pad0;
+  HANDLE *pObjects;
+  ACCESS_MASK DesiredAccess;
+  UINT Flags;
+  ULONG64 Reserved[3];
+} WDDM_EXTRACTBUNDLEOBJECT;
+MIME_STATIC_ASSERT(sizeof(WDDM_EXTRACTBUNDLEOBJECT) == 0x38,
+                   "EXTRACTBUNDLEOBJECT");
+
+typedef struct WDDM_CREATEPROTECTEDSESSION {
+  D3DKMT_HANDLE hDevice;
+  UINT _pad0;
+  const VOID *pPrivateDriverData;
+  UINT PrivateDriverDataSize;
+  UINT _pad1;
+  const VOID *pPrivateRuntimeData;
+  UINT PrivateRuntimeDataSize;
+  D3DKMT_HANDLE hHandle;
+} WDDM_CREATEPROTECTEDSESSION;
+MIME_STATIC_ASSERT(sizeof(WDDM_CREATEPROTECTEDSESSION) == 0x28,
+                   "CREATEPROTECTEDSESSION");
+
+typedef struct WDDM_OPENPROTECTEDSESSION_NT {
+  HANDLE hNtHandle;
+  D3DKMT_HANDLE hHandle;
+  UINT _pad0;
+} WDDM_OPENPROTECTEDSESSION_NT;
+MIME_STATIC_ASSERT(sizeof(WDDM_OPENPROTECTEDSESSION_NT) == 0x10,
+                   "OPENPROTECTEDSESSION_NT");
+
+typedef struct WDDM_QUERYPROTECTEDSESSION_INFO {
+  HANDLE hNtHandle;
+  VOID *pPrivateDriverData;
+  UINT PrivateDriverDataSize;
+  UINT _pad0;
+  VOID *pPrivateRuntimeData;
+  UINT PrivateRuntimeDataSize;
+  UINT _pad1;
+} WDDM_QUERYPROTECTEDSESSION_INFO;
+MIME_STATIC_ASSERT(sizeof(WDDM_QUERYPROTECTEDSESSION_INFO) == 0x28,
+                   "QUERYPROTECTEDSESSION_INFO");
+
+typedef struct WDDM_QUERYPROTECTEDSESSION_STATUS {
+  D3DKMT_HANDLE hHandle;
+  UINT Status;
+} WDDM_QUERYPROTECTEDSESSION_STATUS;
+MIME_STATIC_ASSERT(sizeof(WDDM_QUERYPROTECTEDSESSION_STATUS) == 0x08,
+                   "QUERYPROTECTEDSESSION_STATUS");
+
+typedef struct WDDM_SETVIDPNSOURCE_HWPROT {
+  D3DKMT_HANDLE hAdapter;
+  UINT VidPnSourceId;
+  BOOL HwProtected;
+} WDDM_SETVIDPNSOURCE_HWPROT;
+MIME_STATIC_ASSERT(sizeof(WDDM_SETVIDPNSOURCE_HWPROT) == 0x0C,
+                   "SETVIDPNSOURCE_HWPROT");
+
+typedef struct WDDM_SETHWPROT_TEARDOWN {
+  D3DKMT_HANDLE hAdapter;
+  BOOL Recovered;
+} WDDM_SETHWPROT_TEARDOWN;
+MIME_STATIC_ASSERT(sizeof(WDDM_SETHWPROT_TEARDOWN) == 0x08,
+                   "SETHWPROT_TEARDOWN");
+
+static NTSTATUS open_keyed_mutex_common(
+  WDDM_SHARED_OBJ *sh,
+  VOID *user_rt,
+  UINT rt_sz,
+  D3DKMT_HANDLE *out_km)
+{
+  if (!sh || !sh->IsKeyedMutex)
+    return STATUS_INVALID_PARAMETER;
+  WDDM_PROCESS *wp = wddm_proc(TRUE);
+  if (!wp)
+    return STATUS_NO_MEMORY;
+
+  WDDM_KEYED_MUTEX *km = wddm_alloc(sizeof(*km));
+  if (!km)
+    return STATUS_NO_MEMORY;
+  km->Handle = WDDM_H_KM_BASE + (wp->NextKmId++) * WDDM_H_STEP;
+  km->SharedHandle = sh->GlobalHandle;
+  km->Value = sh->KeyedMutexValue;
+  if (sh->RuntimeData && sh->RuntimeSize) {
+    km->RuntimeData = wddm_alloc(sh->RuntimeSize);
+    if (km->RuntimeData) {
+      memcpy(km->RuntimeData, sh->RuntimeData, sh->RuntimeSize);
+      km->RuntimeSize = sh->RuntimeSize;
+    }
+    if (user_rt && rt_sz >= sh->RuntimeSize)
+      MimeCopyToUser(user_rt, sh->RuntimeData, sh->RuntimeSize);
+  }
+  InsertTailList(&wp->KeyedMutexes, &km->Link);
+  wddm_ht_put(wp, km->Handle, WDDM_HT_KM, km);
+  *out_km = km->Handle;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIOpenKeyedMutex(PVOID user)
+{
+  WDDM_OPENKEYEDMUTEX req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SHARED_OBJ *sh = find_shared_by_global(req.hSharedHandle);
+  NTSTATUS st = open_keyed_mutex_common(sh, nullptr, 0, &req.hKeyedMutex);
+  UserLeave();
+  if (!NT_SUCCESS(st))
+    return st;
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIOpenKeyedMutex2(PVOID user)
+{
+  WDDM_OPENKEYEDMUTEX2 req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SHARED_OBJ *sh = find_shared_by_global(req.hSharedHandle);
+  NTSTATUS st = open_keyed_mutex_common(
+    sh, req.pPrivateRuntimeData, req.PrivateRuntimeDataSize, &req.hKeyedMutex);
+  UserLeave();
+  if (!NT_SUCCESS(st))
+    return st;
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIOpenKeyedMutexFromNtHandle(PVOID user)
+{
+  WDDM_OPENKEYEDMUTEX_NT req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SHARED_OBJ *sh = find_shared_by_nt(req.hNtHandle);
+  NTSTATUS st = open_keyed_mutex_common(
+    sh, req.pPrivateRuntimeData, req.PrivateRuntimeDataSize, &req.hKeyedMutex);
+  UserLeave();
+  if (!NT_SUCCESS(st))
+    return st;
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+static NTSTATUS open_shared_nt_by_name_common(PVOID user, BOOLEAN sync_only)
+{
+  WDDM_OPENNTHANDLEFROMNAME req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+  if (!req.pObjAttrib)
+    return STATUS_INVALID_PARAMETER;
+
+  PWSTR name = wddm_copy_user_oa_name(req.pObjAttrib);
+  if (!name)
+    return STATUS_OBJECT_NAME_INVALID;
+
+  PVOID found_obj = nullptr;
+  UserEnter();
+  for (LIST_ENTRY *e = g_wddm_shared.Flink; e != &g_wddm_shared; e = e->Flink) {
+    WDDM_SHARED_OBJ *sh = CONTAINING_RECORD(e, WDDM_SHARED_OBJ, Link);
+    if (!sh->Name || !sh->NtObject)
+      continue;
+    if (sync_only && !sh->IsSync)
+      continue;
+    if (!_wcsicmp(sh->Name, name)) {
+      found_obj = sh->NtObject;
+      break;
+    }
+  }
+  UserLeave();
+  wddm_free(name);
+
+  if (!found_obj)
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+
+  HANDLE h_out = nullptr;
+  NTSTATUS st = ObOpenObjectByPointer(
+    found_obj, 0, nullptr,
+    req.dwDesiredAccess ? req.dwDesiredAccess : EVENT_ALL_ACCESS,
+    nullptr, UserMode, &h_out);
+  if (!NT_SUCCESS(st))
+    return st;
+
+  req.hNtHandle = h_out;
+  if (!NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))) {
+    ZwClose(h_out);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIOpenNtHandleFromName(PVOID user)
+{
+  return open_shared_nt_by_name_common(user, FALSE);
+}
+
+NTSTATUS NTAPI NtGdiDdDDIOpenSyncObjectNtHandleFromName(PVOID user)
+{
+  return open_shared_nt_by_name_common(user, TRUE);
+}
+
+NTSTATUS NTAPI NtDxgkDuplicateHandle(PVOID user)
+{
+  WDDM_DUPLICATEHANDLE req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+  if (req.Flags & ~1u)
+    return STATUS_INVALID_PARAMETER;
+  if ((req.Flags & 1u) && req.DesiredAccess)
+    return STATUS_INVALID_PARAMETER;
+
+  HANDLE target_proc = req.hTargetProcess
+    ? req.hTargetProcess : NtCurrentProcess();
+  ULONG opts = (req.Flags & 1u) ? 0x2u : 0u;
+  HANDLE h_dup = nullptr;
+  NTSTATUS st = ZwDuplicateObject(
+    NtCurrentProcess(), req.hSourceHandle, target_proc, &h_dup,
+    req.DesiredAccess, 0, opts);
+  if (!NT_SUCCESS(st))
+    return st;
+
+  req.hTargetHandle = h_dup;
+  if (!NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))) {
+    ZwClose(h_dup);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDICreateBundleObject(PVOID user)
+{
+  WDDM_CREATEBUNDLEOBJECT req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+  if (req.ObjectCount > 64 || (req.ObjectCount && !req.pObjects))
+    return STATUS_INVALID_PARAMETER;
+
+  HANDLE h_nt = nullptr;
+  PVOID nt_obj = nullptr;
+  NTSTATUS st = wddm_create_nt_event_obj(req.DesiredAccess, &h_nt, &nt_obj);
+  if (!NT_SUCCESS(st))
+    return st;
+
+  WDDM_BUNDLE *b = wddm_alloc(sizeof(*b));
+  if (!b) {
+    ObDereferenceObject(nt_obj);
+    ZwClose(h_nt);
+    return STATUS_NO_MEMORY;
+  }
+
+  b->NtObject = nt_obj;
+  b->Name = wddm_copy_user_oa_name(req.pObjectAttributes);
+  if (req.ObjectCount) {
+    b->Objects = wddm_alloc(sizeof(PVOID) * req.ObjectCount);
+    if (!b->Objects) {
+      wddm_free(b->Name);
+      wddm_free(b);
+      ObDereferenceObject(nt_obj);
+      ZwClose(h_nt);
+      return STATUS_NO_MEMORY;
+    }
+    for (UINT i = 0; i < req.ObjectCount; i++) {
+      HANDLE src_h = nullptr;
+      if (!NT_SUCCESS(MimeCopyFromUser(&src_h, req.pObjects + i,
+                                       sizeof(src_h))))
+        break;
+      PVOID obj = nullptr;
+      if (src_h && NT_SUCCESS(ObReferenceObjectByHandle(
+            src_h, 0, nullptr, UserMode, &obj, nullptr)))
+        b->Objects[b->Count++] = obj;
+    }
+  }
+
+  UserEnter();
+  InsertTailList(&g_wddm_bundles, &b->Link);
+  UserLeave();
+
+  req.hBundleObject = h_nt;
+  if (!NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))) {
+    ZwClose(h_nt);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIExtractBundleObject(PVOID user)
+{
+  WDDM_EXTRACTBUNDLEOBJECT req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_BUNDLE *b = find_bundle_by_nt(req.hBundleObject);
+  if (!b) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UINT avail = b->Count;
+  if (!req.pObjects || req.ObjectCount < avail) {
+    req.ObjectCount = avail;
+    UserLeave();
+    MimeCopyToUser(user, &req, sizeof(req));
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+
+  PVOID objs[64];
+  UINT cnt = avail <= 64 ? avail : 64;
+  for (UINT i = 0; i < cnt; i++)
+    objs[i] = b->Objects[i];
+  UserLeave();
+
+  for (UINT i = 0; i < cnt; i++) {
+    HANDLE h_out = nullptr;
+    NTSTATUS st = ObOpenObjectByPointer(
+      objs[i], 0, nullptr,
+      req.DesiredAccess ? req.DesiredAccess : EVENT_ALL_ACCESS,
+      nullptr, UserMode, &h_out);
+    if (!NT_SUCCESS(st))
+      return st;
+    if (!NT_SUCCESS(MimeCopyToUser(req.pObjects + i, &h_out, sizeof(h_out)))) {
+      ZwClose(h_out);
+      return STATUS_ACCESS_VIOLATION;
+    }
+  }
+
+  req.ObjectCount = cnt;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIOpenBundleObjectNtHandleFromName(PVOID user)
+{
+  WDDM_OPENNTHANDLEFROMNAME req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+  if (!req.pObjAttrib)
+    return STATUS_INVALID_PARAMETER;
+
+  PWSTR name = wddm_copy_user_oa_name(req.pObjAttrib);
+  if (!name)
+    return STATUS_OBJECT_NAME_INVALID;
+
+  PVOID found_obj = nullptr;
+  UserEnter();
+  for (LIST_ENTRY *e = g_wddm_bundles.Flink; e != &g_wddm_bundles;
+       e = e->Flink) {
+    WDDM_BUNDLE *b = CONTAINING_RECORD(e, WDDM_BUNDLE, Link);
+    if (b->Name && b->NtObject && !_wcsicmp(b->Name, name)) {
+      found_obj = b->NtObject;
+      break;
+    }
+  }
+  UserLeave();
+  wddm_free(name);
+
+  if (!found_obj)
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+
+  HANDLE h_out = nullptr;
+  NTSTATUS st = ObOpenObjectByPointer(
+    found_obj, 0, nullptr,
+    req.dwDesiredAccess ? req.dwDesiredAccess : EVENT_ALL_ACCESS,
+    nullptr, UserMode, &h_out);
+  if (!NT_SUCCESS(st))
+    return st;
+
+  req.hNtHandle = h_out;
+  if (!NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))) {
+    ZwClose(h_out);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDICreateProtectedSession(PVOID user)
+{
+  WDDM_CREATEPROTECTEDSESSION req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_DEVICE *dev = wp ? find_device(wp, req.hDevice) : nullptr;
+  if (!dev) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  WDDM_PROTECTED_SESSION *ps = wddm_alloc(sizeof(*ps));
+  if (!ps) {
+    UserLeave();
+    return STATUS_NO_MEMORY;
+  }
+
+  ps->Handle = WDDM_H_PSESS_BASE + (wp->NextPsessId++) * WDDM_H_STEP;
+  ps->Device = req.hDevice;
+  ps->Status = 1;
+  if (req.pPrivateDriverData && req.PrivateDriverDataSize &&
+      req.PrivateDriverDataSize <= 1024 * 1024) {
+    ps->DriverData = wddm_alloc(req.PrivateDriverDataSize);
+    if (ps->DriverData && NT_SUCCESS(MimeCopyFromUser(
+          ps->DriverData, req.pPrivateDriverData, req.PrivateDriverDataSize)))
+      ps->DriverSize = req.PrivateDriverDataSize;
+  }
+  if (req.pPrivateRuntimeData && req.PrivateRuntimeDataSize &&
+      req.PrivateRuntimeDataSize <= 1024 * 1024) {
+    ps->RuntimeData = wddm_alloc(req.PrivateRuntimeDataSize);
+    if (ps->RuntimeData && NT_SUCCESS(MimeCopyFromUser(
+          ps->RuntimeData, req.pPrivateRuntimeData,
+          req.PrivateRuntimeDataSize)))
+      ps->RuntimeSize = req.PrivateRuntimeDataSize;
+  }
+
+  WDDM_SHARED_OBJ *sh = wddm_alloc(sizeof(*sh));
+  if (sh) {
+    sh->GlobalHandle = WDDM_H_SHARE_BASE +
+      (g_wddm_next_share_id++) * WDDM_H_STEP;
+    sh->IsProtectedSession = TRUE;
+    sh->AdapterLuid = dev->AdapterLuid;
+    sh->ProtectedStatus = ps->Status;
+    if (ps->RuntimeData && ps->RuntimeSize) {
+      sh->RuntimeData = wddm_alloc(ps->RuntimeSize);
+      if (sh->RuntimeData) {
+        memcpy(sh->RuntimeData, ps->RuntimeData, ps->RuntimeSize);
+        sh->RuntimeSize = ps->RuntimeSize;
+      }
+    }
+    if (ps->DriverData && ps->DriverSize) {
+      sh->ResPrivData = wddm_alloc(ps->DriverSize);
+      if (sh->ResPrivData) {
+        memcpy(sh->ResPrivData, ps->DriverData, ps->DriverSize);
+        sh->ResPrivSize = ps->DriverSize;
+      }
+    }
+    InsertTailList(&g_wddm_shared, &sh->Link);
+    ps->SharedHandle = sh->GlobalHandle;
+  }
+
+  InsertTailList(&wp->ProtectedSessions, &ps->Link);
+  wddm_ht_put(wp, ps->Handle, WDDM_HT_PSESS, ps);
+  req.hHandle = ps->Handle;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIDestroyProtectedSession(PVOID user)
+{
+  D3DKMT_HANDLE h = 0;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&h, user, sizeof(h))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_PROTECTED_SESSION *ps = wp ? find_psess(wp, h) : nullptr;
+  if (!ps) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  RemoveEntryList(&ps->Link);
+  wddm_ht_del(wp, ps->Handle, WDDM_HT_PSESS);
+  wddm_free(ps->RuntimeData);
+  wddm_free(ps->DriverData);
+  wddm_free(ps);
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIOpenProtectedSessionFromNtHandle(PVOID user)
+{
+  WDDM_OPENPROTECTEDSESSION_NT req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(TRUE);
+  WDDM_SHARED_OBJ *sh = find_shared_by_nt(req.hNtHandle);
+  if (!wp || !sh || !sh->IsProtectedSession) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  WDDM_PROTECTED_SESSION *ps = wddm_alloc(sizeof(*ps));
+  if (!ps) {
+    UserLeave();
+    return STATUS_NO_MEMORY;
+  }
+
+  ps->Handle = WDDM_H_PSESS_BASE + (wp->NextPsessId++) * WDDM_H_STEP;
+  ps->SharedHandle = sh->GlobalHandle;
+  ps->Status = sh->ProtectedStatus;
+  InsertTailList(&wp->ProtectedSessions, &ps->Link);
+  wddm_ht_put(wp, ps->Handle, WDDM_HT_PSESS, ps);
+  req.hHandle = ps->Handle;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIQueryProtectedSessionInfoFromNtHandle(PVOID user)
+{
+  WDDM_QUERYPROTECTEDSESSION_INFO req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_SHARED_OBJ *sh = find_shared_by_nt(req.hNtHandle);
+  if (!sh || !sh->IsProtectedSession) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (req.pPrivateDriverData && sh->ResPrivData && sh->ResPrivSize) {
+    if (req.PrivateDriverDataSize < sh->ResPrivSize) {
+      req.PrivateDriverDataSize = sh->ResPrivSize;
+      req.PrivateRuntimeDataSize = sh->RuntimeSize;
+      UserLeave();
+      MimeCopyToUser(user, &req, sizeof(req));
+      return STATUS_BUFFER_TOO_SMALL;
+    }
+    MimeCopyToUser(req.pPrivateDriverData, sh->ResPrivData, sh->ResPrivSize);
+  }
+  if (req.pPrivateRuntimeData && sh->RuntimeData && sh->RuntimeSize) {
+    if (req.PrivateRuntimeDataSize < sh->RuntimeSize) {
+      req.PrivateDriverDataSize = sh->ResPrivSize;
+      req.PrivateRuntimeDataSize = sh->RuntimeSize;
+      UserLeave();
+      MimeCopyToUser(user, &req, sizeof(req));
+      return STATUS_BUFFER_TOO_SMALL;
+    }
+    MimeCopyToUser(req.pPrivateRuntimeData, sh->RuntimeData, sh->RuntimeSize);
+  }
+
+  req.PrivateDriverDataSize = sh->ResPrivSize;
+  req.PrivateRuntimeDataSize = sh->RuntimeSize;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIQueryProtectedSessionStatus(PVOID user)
+{
+  WDDM_QUERYPROTECTEDSESSION_STATUS req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_PROTECTED_SESSION *ps = wp ? find_psess(wp, req.hHandle) : nullptr;
+  if (!ps) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+  req.Status = ps->Status;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDISetVidPnSourceHwProtection(PVOID user)
+{
+  WDDM_SETVIDPNSOURCE_HWPROT req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDISetHwProtectionTeardownRecovery(PVOID user)
+{
+  WDDM_SETHWPROT_TEARDOWN req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
+}
+
+typedef struct WDDM_BUDGET_TARGET {
+  UINT Size;
+  UINT Flags;
+  UINT Foreground;
+  UINT Background;
+} WDDM_BUDGET_TARGET;
+MIME_STATIC_ASSERT(sizeof(WDDM_BUDGET_TARGET) == 0x10, "BUDGET_TARGET");
+
+typedef struct WDDM_YIELD_PCT {
+  UINT Size;
+  UINT Flags;
+  UINT Foreground;
+  UINT Background;
+} WDDM_YIELD_PCT;
+MIME_STATIC_ASSERT(sizeof(WDDM_YIELD_PCT) == 0x10, "YIELD_PCT");
+
+typedef struct WDDM_TRIM_COMMITMENT {
+  UINT Size;
+  UINT _pad0;
+  HANDLE hProcess;
+  UINT Flags;
+  UINT _pad1;
+  ULONG64 TrimLimit;
+  ULONG64 NumBytesTrimmed;
+} WDDM_TRIM_COMMITMENT;
+MIME_STATIC_ASSERT(sizeof(WDDM_TRIM_COMMITMENT) == 0x28, "TRIM_COMMITMENT");
+
+typedef struct WDDM_PROCESS_OFFER_INFO {
+  UINT Size;
+  UINT _pad0;
+  HANDLE hProcess;
+  ULONG64 DecommitUniqueness;
+  ULONG64 DecommittableBytes;
+} WDDM_PROCESS_OFFER_INFO;
+MIME_STATIC_ASSERT(sizeof(WDDM_PROCESS_OFFER_INFO) == 0x20,
+                   "PROCESS_OFFER_INFO");
+
+typedef struct WDDM_CREATE_TW {
+  D3DKMT_HANDLE hDevice;
+  UINT MaxInstances;
+  UINT Flags;
+  D3DKMT_HANDLE hTrackedWorkload;
+} WDDM_CREATE_TW;
+MIME_STATIC_ASSERT(sizeof(WDDM_CREATE_TW) == 0x10, "CREATE_TW");
+
+typedef struct WDDM_DESTROY_TW {
+  D3DKMT_HANDLE hDevice;
+  D3DKMT_HANDLE hTrackedWorkload;
+} WDDM_DESTROY_TW;
+MIME_STATIC_ASSERT(sizeof(WDDM_DESTROY_TW) == 0x08, "DESTROY_TW");
+
+typedef struct WDDM_UPDATE_TW {
+  D3DKMT_HANDLE hDevice;
+  D3DKMT_HANDLE hTrackedWorkload;
+  UINT Flags;
+  UINT InstanceIndex;
+  UCHAR Payload[0x248];
+} WDDM_UPDATE_TW;
+MIME_STATIC_ASSERT(sizeof(WDDM_UPDATE_TW) == 0x258, "UPDATE_TW");
+
+typedef struct WDDM_TW_STATS {
+  D3DKMT_HANDLE hDevice;
+  D3DKMT_HANDLE hTrackedWorkload;
+  UCHAR Payload[0x248];
+} WDDM_TW_STATS;
+MIME_STATIC_ASSERT(sizeof(WDDM_TW_STATS) == 0x250, "TW_STATS");
+
+typedef struct WDDM_TW_AVAIL_IDX {
+  D3DKMT_HANDLE hDevice;
+  D3DKMT_HANDLE hTrackedWorkload;
+  UINT AvailableIndex;
+  UINT Flags;
+  UCHAR Payload[0x208];
+} WDDM_TW_AVAIL_IDX;
+MIME_STATIC_ASSERT(sizeof(WDDM_TW_AVAIL_IDX) == 0x218, "TW_AVAIL_IDX");
+
+typedef struct WDDM_PIN_RESOURCES {
+  D3DKMT_HANDLE hDevice;
+  UINT NumResources;
+  const D3DKMT_HANDLE *pResources;
+  UINT Flags;
+  UINT _pad0;
+  ULONG64 Reserved;
+} WDDM_PIN_RESOURCES;
+MIME_STATIC_ASSERT(sizeof(WDDM_PIN_RESOURCES) == 0x20, "PIN_RESOURCES");
+
+typedef struct WDDM_UNPIN_RESOURCES {
+  D3DKMT_HANDLE hDevice;
+  UINT NumResources;
+  const D3DKMT_HANDLE *pResources;
+  UINT Flags;
+  UINT _pad0;
+} WDDM_UNPIN_RESOURCES;
+MIME_STATIC_ASSERT(sizeof(WDDM_UNPIN_RESOURCES) == 0x18, "UNPIN_RESOURCES");
+
+typedef struct WDDM_ACQUIRE_ENGINE_ACCESS {
+  D3DKMT_HANDLE hAdapter;
+  UINT NodeOrdinal;
+  UINT Flags;
+  UINT _pad0;
+  ULONG64 Reserved;
+} WDDM_ACQUIRE_ENGINE_ACCESS;
+MIME_STATIC_ASSERT(sizeof(WDDM_ACQUIRE_ENGINE_ACCESS) == 0x18,
+                   "ACQUIRE_ENGINE_ACCESS");
+
+typedef struct WDDM_CHECK_ENGINE_ACCESS {
+  D3DKMT_HANDLE hAdapter;
+  UINT NodeOrdinal;
+  BOOL HasAccess;
+} WDDM_CHECK_ENGINE_ACCESS;
+MIME_STATIC_ASSERT(sizeof(WDDM_CHECK_ENGINE_ACCESS) == 0x0C,
+                   "CHECK_ENGINE_ACCESS");
+
+typedef struct WDDM_CHECK_SINGLE_MPO {
+  D3DKMT_HANDLE hAdapter;
+  UINT VidPnSourceId;
+  UCHAR PlaneInfo[0x20];
+  BOOL Supported;
+  UINT FailureReason;
+} WDDM_CHECK_SINGLE_MPO;
+MIME_STATIC_ASSERT(sizeof(WDDM_CHECK_SINGLE_MPO) == 0x30, "CHECK_SINGLE_MPO");
+
+typedef struct WDDM_DEBUG_BLOB_OP {
+  UINT TargetPid;
+  UINT Flags;
+  PVOID MappedAddress;
+  SIZE_T Size;
+} WDDM_DEBUG_BLOB_OP;
+MIME_STATIC_ASSERT(sizeof(WDDM_DEBUG_BLOB_OP) == 0x18, "DEBUG_BLOB_OP");
+
+typedef struct WDDM_ENUM_PROCESSES {
+  UINT Flags;
+  UINT Count;
+  ULONG *pPids;
+  ULONG64 Reserved;
+} WDDM_ENUM_PROCESSES;
+MIME_STATIC_ASSERT(sizeof(WDDM_ENUM_PROCESSES) == 0x18, "ENUM_PROCESSES");
+
+typedef struct WDDM_GET_PROCESS_LIST {
+  LUID AdapterLuid;
+  UINT Count;
+  UINT _pad0;
+  HANDLE *pProcesses;
+} WDDM_GET_PROCESS_LIST;
+MIME_STATIC_ASSERT(sizeof(WDDM_GET_PROCESS_LIST) == 0x18, "GET_PROCESS_LIST");
+
+typedef struct WDDM_GET_PRESENT_HISTORY {
+  D3DKMT_HANDLE hAdapter;
+  UINT ProvidedSize;
+  UINT WrittenSize;
+  VOID *pTokens;
+  UINT NumTokens;
+  UINT _pad0;
+} WDDM_GET_PRESENT_HISTORY;
+MIME_STATIC_ASSERT(sizeof(WDDM_GET_PRESENT_HISTORY) == 0x20,
+                   "GET_PRESENT_HISTORY");
+
+typedef struct WDDM_SHARED_PRIMARY_LOCK {
+  LUID AdapterLuid;
+  UINT VidPnSourceId;
+  RECT LockRect;
+} WDDM_SHARED_PRIMARY_LOCK;
+MIME_STATIC_ASSERT(sizeof(WDDM_SHARED_PRIMARY_LOCK) == 0x1C,
+                   "SHARED_PRIMARY_LOCK");
+
+typedef struct WDDM_SHARED_PRIMARY_UNLOCK {
+  LUID AdapterLuid;
+  UINT VidPnSourceId;
+} WDDM_SHARED_PRIMARY_UNLOCK;
+MIME_STATIC_ASSERT(sizeof(WDDM_SHARED_PRIMARY_UNLOCK) == 0x0C,
+                   "SHARED_PRIMARY_UNLOCK");
+
+typedef struct WDDM_INVALIDATE_VIDPN {
+  D3DKMT_HANDLE hAdapter;
+  UINT PrivateDriverDataSize;
+  VOID *pPrivateDriverData;
+  UINT Flags;
+  UINT _pad0;
+} WDDM_INVALIDATE_VIDPN;
+MIME_STATIC_ASSERT(sizeof(WDDM_INVALIDATE_VIDPN) == 0x18, "INVALIDATE_VIDPN");
+
+typedef struct WDDM_POLL_DISPLAY {
+  D3DKMT_HANDLE hAdapter;
+  UINT Flags;
+} WDDM_POLL_DISPLAY;
+MIME_STATIC_ASSERT(sizeof(WDDM_POLL_DISPLAY) == 0x08, "POLL_DISPLAY");
+
+typedef struct WDDM_QUERY_REMOTE_VIDPN {
+  WCHAR DeviceName[32];
+  UINT VidPnSourceId;
+} WDDM_QUERY_REMOTE_VIDPN;
+MIME_STATIC_ASSERT(sizeof(WDDM_QUERY_REMOTE_VIDPN) == 0x44,
+                   "QUERY_REMOTE_VIDPN");
+
+typedef struct WDDM_FSE_BLOCK {
+  LUID AdapterLuid;
+  D3DKMT_HANDLE hAdapter;
+  UINT VidPnSourceId;
+  UINT Flags;
+} WDDM_FSE_BLOCK;
+MIME_STATIC_ASSERT(sizeof(WDDM_FSE_BLOCK) == 0x14, "FSE_BLOCK");
+
+typedef struct WDDM_MIRACAST_SUPPORT {
+  BOOL IsSupported;
+  UINT Flags;
+  UINT Reserved;
+} WDDM_MIRACAST_SUPPORT;
+MIME_STATIC_ASSERT(sizeof(WDDM_MIRACAST_SUPPORT) == 0x0C, "MIRACAST_SUPPORT");
+
+typedef struct WDDM_REGISTER_VAIL {
+  LUID SessionLuid;
+  UINT Flags;
+  UINT Reserved;
+} WDDM_REGISTER_VAIL;
+MIME_STATIC_ASSERT(sizeof(WDDM_REGISTER_VAIL) == 0x10, "REGISTER_VAIL");
+
+NTSTATUS NTAPI NtGdiDdDDIGetMemoryBudgetTarget(PVOID user)
+{
+  UINT sz = 0;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&sz, user, sizeof(sz))))
+    return STATUS_INVALID_PARAMETER;
+  if (sz < sizeof(WDDM_BUDGET_TARGET))
+    return STATUS_INVALID_PARAMETER;
+
+  WDDM_BUDGET_TARGET req = {};
+  if (!NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_ACCESS_VIOLATION;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(TRUE);
+  req.Foreground = wp ? wp->BudgetTargetFg : 100;
+  req.Background = wp ? wp->BudgetTargetBg : 100;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDISetMemoryBudgetTarget(PVOID user)
+{
+  UINT sz = 0;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&sz, user, sizeof(sz))))
+    return STATUS_INVALID_PARAMETER;
+  if (sz < sizeof(WDDM_BUDGET_TARGET))
+    return STATUS_INVALID_PARAMETER;
+
+  WDDM_BUDGET_TARGET req = {};
+  if (!NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_ACCESS_VIOLATION;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(TRUE);
+  if (wp) {
+    wp->BudgetTargetFg = req.Foreground;
+    wp->BudgetTargetBg = req.Background;
+  }
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIGetYieldPercentage(PVOID user)
+{
+  UINT sz = 0;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&sz, user, sizeof(sz))))
+    return STATUS_INVALID_PARAMETER;
+  if (sz < sizeof(WDDM_YIELD_PCT))
+    return STATUS_INVALID_PARAMETER;
+
+  WDDM_YIELD_PCT req = {};
+  if (!NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_ACCESS_VIOLATION;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(TRUE);
+  req.Foreground = wp ? wp->YieldPctFg : 0;
+  req.Background = wp ? wp->YieldPctBg : 0;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDISetYieldPercentage(PVOID user)
+{
+  UINT sz = 0;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&sz, user, sizeof(sz))))
+    return STATUS_INVALID_PARAMETER;
+  if (sz < sizeof(WDDM_YIELD_PCT))
+    return STATUS_INVALID_PARAMETER;
+
+  WDDM_YIELD_PCT req = {};
+  if (!NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_ACCESS_VIOLATION;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(TRUE);
+  if (wp) {
+    wp->YieldPctFg = req.Foreground;
+    wp->YieldPctBg = req.Background;
+  }
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDITrimProcessCommitment(PVOID user)
+{
+  UINT sz = 0;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&sz, user, sizeof(sz))))
+    return STATUS_INVALID_PARAMETER;
+  if (sz < sizeof(WDDM_TRIM_COMMITMENT))
+    return STATUS_INVALID_PARAMETER;
+
+  WDDM_TRIM_COMMITMENT req = {};
+  if (!NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_ACCESS_VIOLATION;
+
+  req.NumBytesTrimmed = 0;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIQueryProcessOfferInfo(PVOID user)
+{
+  UINT sz = 0;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&sz, user, sizeof(sz))))
+    return STATUS_INVALID_PARAMETER;
+  if (sz < sizeof(WDDM_PROCESS_OFFER_INFO))
+    return STATUS_INVALID_PARAMETER;
+
+  WDDM_PROCESS_OFFER_INFO req = {};
+  if (!NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_ACCESS_VIOLATION;
+
+  req.DecommitUniqueness = 0;
+  req.DecommittableBytes = 0;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtDxgkCreateTrackedWorkload(PVOID user)
+{
+  WDDM_CREATE_TW req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  if (!wp || !find_device(wp, req.hDevice)) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  WDDM_TRACKED_WORKLOAD *tw = wddm_alloc(sizeof(*tw));
+  if (!tw) {
+    UserLeave();
+    return STATUS_NO_MEMORY;
+  }
+
+  tw->Handle = WDDM_H_TW_BASE + (wp->NextTwId++) * WDDM_H_STEP;
+  tw->Device = req.hDevice;
+  tw->MaxInstances = req.MaxInstances ? req.MaxInstances : 1;
+  InsertTailList(&wp->TrackedWorkloads, &tw->Link);
+  wddm_ht_put(wp, tw->Handle, WDDM_HT_TW, tw);
+  req.hTrackedWorkload = tw->Handle;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtDxgkDestroyTrackedWorkload(PVOID user)
+{
+  WDDM_DESTROY_TW req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_TRACKED_WORKLOAD *tw = wp
+    ? find_tw(wp, req.hTrackedWorkload) : nullptr;
+  if (!tw || (req.hDevice && tw->Device != req.hDevice)) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  RemoveEntryList(&tw->Link);
+  wddm_ht_del(wp, tw->Handle, WDDM_HT_TW);
+  wddm_free(tw);
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkUpdateTrackedWorkload(PVOID user)
+{
+  WDDM_UPDATE_TW *req = wddm_alloc(sizeof(*req));
+  if (!req)
+    return STATUS_NO_MEMORY;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(req, user, sizeof(*req)))) {
+    wddm_free(req);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_TRACKED_WORKLOAD *tw = wp
+    ? find_tw(wp, req->hTrackedWorkload) : nullptr;
+  if (!tw) {
+    UserLeave();
+    wddm_free(req);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  tw->CompletedCount++;
+  UserLeave();
+  NTSTATUS st = NT_SUCCESS(MimeCopyToUser(user, req, sizeof(*req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+  wddm_free(req);
+  return st;
+}
+
+NTSTATUS NTAPI NtDxgkGetTrackedWorkloadStatistics(PVOID user)
+{
+  WDDM_TW_STATS *req = wddm_alloc(sizeof(*req));
+  if (!req)
+    return STATUS_NO_MEMORY;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(req, user, sizeof(*req)))) {
+    wddm_free(req);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_TRACKED_WORKLOAD *tw = wp
+    ? find_tw(wp, req->hTrackedWorkload) : nullptr;
+  if (!tw) {
+    UserLeave();
+    wddm_free(req);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  memset(req->Payload, 0, sizeof(req->Payload));
+  UserLeave();
+  NTSTATUS st = NT_SUCCESS(MimeCopyToUser(user, req, sizeof(*req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+  wddm_free(req);
+  return st;
+}
+
+NTSTATUS NTAPI NtDxgkResetTrackedWorkloadStatistics(PVOID user)
+{
+  WDDM_DESTROY_TW req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_TRACKED_WORKLOAD *tw = wp
+    ? find_tw(wp, req.hTrackedWorkload) : nullptr;
+  if (!tw) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  tw->CompletedCount = 0;
+  tw->TotalDurationUs = 0;
+  tw->MinDurationUs = 0;
+  tw->MaxDurationUs = 0;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkGetAvailableTrackedWorkloadIndex(PVOID user)
+{
+  WDDM_TW_AVAIL_IDX *req = wddm_alloc(sizeof(*req));
+  if (!req)
+    return STATUS_NO_MEMORY;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(req, user, sizeof(*req)))) {
+    wddm_free(req);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  WDDM_TRACKED_WORKLOAD *tw = wp
+    ? find_tw(wp, req->hTrackedWorkload) : nullptr;
+  if (!tw) {
+    UserLeave();
+    wddm_free(req);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  req->AvailableIndex = tw->MaxInstances
+    ? (tw->NextIndex++ % tw->MaxInstances) : 0;
+  UserLeave();
+  NTSTATUS st = NT_SUCCESS(MimeCopyToUser(user, req, sizeof(*req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+  wddm_free(req);
+  return st;
+}
+
+NTSTATUS NTAPI NtDxgkPinResources(PVOID user)
+{
+  WDDM_PIN_RESOURCES req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  BOOLEAN ok = wp && find_device(wp, req.hDevice) != nullptr;
+  UserLeave();
+  return ok ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS NTAPI NtDxgkUnpinResources(PVOID user)
+{
+  WDDM_UNPIN_RESOURCES req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  BOOLEAN ok = wp && find_device(wp, req.hDevice) != nullptr;
+  UserLeave();
+  return ok ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS NTAPI NtDxgkAcquireExclusiveEngineAccess(PVOID user)
+{
+  WDDM_ACQUIRE_ENGINE_ACCESS req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  LUID luid = {};
+  if (!KmtLookupAdapter(req.hAdapter, &luid, nullptr, nullptr))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(TRUE);
+  if (wp) {
+    wp->HasExclusiveEngine = TRUE;
+    wp->ExclusiveEngineAdapter = req.hAdapter;
+    wp->ExclusiveEngineNode = req.NodeOrdinal;
+  }
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtDxgkCheckEngineAccess(PVOID user)
+{
+  WDDM_CHECK_ENGINE_ACCESS req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  LUID luid = {};
+  if (!KmtLookupAdapter(req.hAdapter, &luid, nullptr, nullptr))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  req.HasAccess = (!wp || !wp->HasExclusiveEngine ||
+    (wp->ExclusiveEngineAdapter == req.hAdapter &&
+     wp->ExclusiveEngineNode == req.NodeOrdinal)) ? TRUE : FALSE;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtDxgkCheckSinglePlaneForMultiPlaneOverlaySupport(PVOID user)
+{
+  WDDM_CHECK_SINGLE_MPO req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  req.Supported = TRUE;
+  req.FailureReason = 0;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtDxgkEnableProcessDebugBlobCollection(void)
+{
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(TRUE);
+  if (wp)
+    wp->DebugBlobEnabled = TRUE;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkDisableProcessDebugBlobCollection(void)
+{
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  if (wp)
+    wp->DebugBlobEnabled = FALSE;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkMapProcessDebugBlob(PVOID user)
+{
+  WDDM_DEBUG_BLOB_OP req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  SIZE_T sz = req.Size ? req.Size : 0x1000u;
+  if (sz > 1024u * 1024u)
+    return STATUS_INVALID_PARAMETER;
+
+  PVOID va = wddm_alloc_user(sz);
+  if (!va)
+    return STATUS_NO_MEMORY;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(TRUE);
+  WDDM_DEBUG_BLOB *bl = wp ? wddm_alloc(sizeof(*bl)) : nullptr;
+  if (!bl) {
+    UserLeave();
+    wddm_free_user(va);
+    return STATUS_NO_MEMORY;
+  }
+
+  bl->TargetPid = req.TargetPid;
+  bl->MappedVa = va;
+  bl->Size = sz;
+  InsertTailList(&wp->DebugBlobs, &bl->Link);
+  UserLeave();
+
+  req.MappedAddress = va;
+  req.Size = sz;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtDxgkUnmapProcessDebugBlob(PVOID user)
+{
+  WDDM_DEBUG_BLOB_OP req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+  if (!req.MappedAddress)
+    return STATUS_INVALID_PARAMETER;
+
+  PVOID va = nullptr;
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  if (wp) {
+    for (LIST_ENTRY *e = wp->DebugBlobs.Flink; e != &wp->DebugBlobs;
+         e = e->Flink) {
+      WDDM_DEBUG_BLOB *bl = CONTAINING_RECORD(e, WDDM_DEBUG_BLOB, Link);
+      if (bl->MappedVa == req.MappedAddress) {
+        va = bl->MappedVa;
+        RemoveEntryList(&bl->Link);
+        wddm_free(bl);
+        break;
+      }
+    }
+  }
+  UserLeave();
+
+  if (!va)
+    return STATUS_INVALID_PARAMETER;
+  wddm_free_user(va);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkEnumProcesses(PVOID user)
+{
+  WDDM_ENUM_PROCESSES req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  UINT total = 0;
+  for (LIST_ENTRY *e = g_wddm_procs.Flink; e != &g_wddm_procs; e = e->Flink)
+    total++;
+
+  if (!req.pPids || req.Count < total) {
+    req.Count = total;
+    UserLeave();
+    MimeCopyToUser(user, &req, sizeof(req));
+    return req.pPids ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+  }
+
+  UINT written = 0;
+  for (LIST_ENTRY *e = g_wddm_procs.Flink;
+       e != &g_wddm_procs && written < req.Count; e = e->Flink) {
+    WDDM_PROCESS *wp = CONTAINING_RECORD(e, WDDM_PROCESS, Link);
+    ULONG pid = (ULONG)(ULONG_PTR)PsGetProcessId(wp->Process);
+    if (!NT_SUCCESS(MimeCopyToUser(req.pPids + written, &pid, sizeof(pid)))) {
+      UserLeave();
+      return STATUS_ACCESS_VIOLATION;
+    }
+    written++;
+  }
+  req.Count = written;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtDxgkGetProcessList(PVOID user)
+{
+  WDDM_GET_PROCESS_LIST req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  UINT total = 0;
+  for (LIST_ENTRY *e = g_wddm_procs.Flink; e != &g_wddm_procs; e = e->Flink)
+    total++;
+
+  if (!req.pProcesses || req.Count < total) {
+    req.Count = total;
+    UserLeave();
+    MimeCopyToUser(user, &req, sizeof(req));
+    return req.pProcesses ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+  }
+
+  UINT written = 0;
+  for (LIST_ENTRY *e = g_wddm_procs.Flink;
+       e != &g_wddm_procs && written < req.Count; e = e->Flink) {
+    WDDM_PROCESS *wp = CONTAINING_RECORD(e, WDDM_PROCESS, Link);
+    HANDLE pid = PsGetProcessId(wp->Process);
+    if (!NT_SUCCESS(MimeCopyToUser(req.pProcesses + written, &pid,
+                                   sizeof(pid)))) {
+      UserLeave();
+      return STATUS_ACCESS_VIOLATION;
+    }
+    written++;
+  }
+  req.Count = written;
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIGetPresentHistory(PVOID user)
+{
+  WDDM_GET_PRESENT_HISTORY req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  req.WrittenSize = 0;
+  req.NumTokens = 0;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIGetPresentQueueEvent(
+  D3DKMT_HANDLE hAdapter,
+  HANDLE *user_event)
+{
+  if (!user_event)
+    return STATUS_INVALID_PARAMETER;
+  LUID luid = {};
+  if (hAdapter && !KmtLookupAdapter(hAdapter, &luid, nullptr, nullptr))
+    return STATUS_INVALID_PARAMETER;
+
+  OBJECT_ATTRIBUTES oa = {};
+  InitializeObjectAttributes(&oa, nullptr, 0, nullptr, nullptr);
+  HANDLE ev = nullptr;
+  NTSTATUS st = ZwCreateEvent(&ev, EVENT_ALL_ACCESS, &oa, NotificationEvent,
+                              TRUE);
+  if (!NT_SUCCESS(st))
+    return st;
+
+  if (!NT_SUCCESS(MimeCopyToUser(user_event, &ev, sizeof(ev)))) {
+    ZwClose(ev);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDISharedPrimaryLockNotification(PVOID user)
+{
+  WDDM_SHARED_PRIMARY_LOCK req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDISharedPrimaryUnLockNotification(PVOID user)
+{
+  WDDM_SHARED_PRIMARY_UNLOCK req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIInvalidateActiveVidPn(PVOID user)
+{
+  WDDM_INVALIDATE_VIDPN req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  LUID luid = {};
+  if (!KmtLookupAdapter(req.hAdapter, &luid, nullptr, nullptr))
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIPollDisplayChildren(PVOID user)
+{
+  WDDM_POLL_DISPLAY req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  LUID luid = {};
+  if (req.hAdapter && !KmtLookupAdapter(req.hAdapter, &luid, nullptr, nullptr))
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIQueryRemoteVidPnSourceFromGdiDisplayName(PVOID user)
+{
+  WDDM_QUERY_REMOTE_VIDPN req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  req.VidPnSourceId = 0;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDISetMonitorColorSpaceTransform(PVOID user)
+{
+  LUID luid = {};
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&luid, user, sizeof(luid))))
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDIQueryFSEBlock(PVOID user)
+{
+  WDDM_FSE_BLOCK req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  if (wp && wp->FseBlockActive) {
+    req.AdapterLuid = wp->FseBlockLuid;
+    req.VidPnSourceId = wp->FseBlockSource;
+    req.Flags = 1;
+  }
+  else {
+    req.Flags = 0;
+  }
+  UserLeave();
+
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDISetFSEBlock(PVOID user)
+{
+  WDDM_FSE_BLOCK req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(TRUE);
+  if (wp) {
+    wp->FseBlockActive = (req.Flags != 0);
+    wp->FseBlockLuid = req.AdapterLuid;
+    wp->FseBlockSource = req.VidPnSourceId;
+  }
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGdiDdDDINetDispGetNextChunkInfo(
+  HANDLE device,
+  UINT timeout_ms,
+  UINT timing_event_count,
+  HANDLE *timing_events,
+  UINT *chunk_count,
+  PVOID chunk_info,
+  UINT *returned_count)
+{
+  (void)device;
+  (void)timeout_ms;
+  (void)timing_events;
+  (void)chunk_info;
+  if (timing_event_count > 4)
+    return STATUS_INVALID_PARAMETER;
+  UINT zero = 0;
+  if (chunk_count && !NT_SUCCESS(MimeCopyToUser(chunk_count, &zero,
+                                                sizeof(zero))))
+    return STATUS_ACCESS_VIOLATION;
+  if (returned_count && !NT_SUCCESS(MimeCopyToUser(returned_count, &zero,
+                                                   sizeof(zero))))
+    return STATUS_ACCESS_VIOLATION;
+  return STATUS_TIMEOUT;
+}
+
+NTSTATUS NTAPI NtGdiDdDDINetDispQueryMiracastDisplayDeviceStatus(
+  PCWSTR device_name,
+  UINT *status_out)
+{
+  if (!device_name || !status_out)
+    return STATUS_INVALID_PARAMETER;
+  WCHAR probe = 0;
+  if (!NT_SUCCESS(MimeCopyFromUser(&probe, device_name, sizeof(probe))))
+    return STATUS_ACCESS_VIOLATION;
+  UINT disconnected = 0;
+  return NT_SUCCESS(MimeCopyToUser(status_out, &disconnected,
+                                   sizeof(disconnected)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDINetDispQueryMiracastDisplayDeviceSupport(PVOID user)
+{
+  WDDM_MIRACAST_SUPPORT req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  req.IsSupported = FALSE;
+  req.Flags = 0;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+    ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS NTAPI NtGdiDdDDINetDispStartMiracastDisplayDevice(PVOID user)
+{
+  UCHAR *buf = wddm_alloc(0x228);
+  if (!buf)
+    return STATUS_NO_MEMORY;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(buf, user, 0x228))) {
+    wddm_free(buf);
+    return STATUS_INVALID_PARAMETER;
+  }
+  wddm_free(buf);
+  return STATUS_DEVICE_NOT_CONNECTED;
+}
+
+NTSTATUS NTAPI NtGdiDdDDINetDispStopMiracastDisplayDevice(
+  PCWSTR device_name,
+  UINT stop_reason)
+{
+  (void)stop_reason;
+  if (!device_name)
+    return STATUS_INVALID_PARAMETER;
+  WCHAR probe = 0;
+  if (!NT_SUCCESS(MimeCopyFromUser(&probe, device_name, sizeof(probe))))
+    return STATUS_ACCESS_VIOLATION;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkRegisterVailProcess(PVOID user)
+{
+  WDDM_REGISTER_VAIL req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(TRUE);
+  if (wp)
+    wp->VailSessionLuid = req.SessionLuid;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkVailConnect(void)
+{
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(TRUE);
+  if (wp)
+    wp->VailConnected = TRUE;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkVailDisconnect(void)
+{
+  UserEnter();
+  WDDM_PROCESS *wp = wddm_proc(FALSE);
+  if (wp)
+    wp->VailConnected = FALSE;
+  UserLeave();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtDxgkVailPromoteCompositionSurface(
+  HANDLE surface,
+  HANDLE *shared_out)
+{
+  if (!surface || !shared_out)
+    return STATUS_INVALID_PARAMETER;
+
+  HANDLE h_dup = nullptr;
+  NTSTATUS st = ZwDuplicateObject(
+    NtCurrentProcess(), surface, NtCurrentProcess(), &h_dup,
+    0, 0, 0x2u);
+  if (!NT_SUCCESS(st)) {
+    OBJECT_ATTRIBUTES oa = {};
+    InitializeObjectAttributes(&oa, nullptr, 0, nullptr, nullptr);
+    st = ZwCreateEvent(&h_dup, EVENT_ALL_ACCESS, &oa, NotificationEvent, FALSE);
+    if (!NT_SUCCESS(st))
+      return st;
+  }
+
+  if (!NT_SUCCESS(MimeCopyToUser(shared_out, &h_dup, sizeof(h_dup)))) {
+    ZwClose(h_dup);
+    return STATUS_ACCESS_VIOLATION;
+  }
+  return STATUS_SUCCESS;
 }

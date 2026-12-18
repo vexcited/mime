@@ -1527,20 +1527,26 @@ static BOOLEAN asks_text_length(const WND *w, UINT msg)
  */
 static LRESULT ansi_text_length(WND *w, UINT msg, WPARAM wparam, LRESULT chars)
 {
-    ULONG size = ((ULONG)chars + 1) * sizeof(WCHAR);
-    PWSTR text = W32Alloc(size);
-    if (!text)
-        return chars;
-    memset(text, 0, size);
-    LRESULT n;
-    if (msg == WM_GETTEXTLENGTH)
-        n = send_to_window(w, WM_GETTEXT, (WPARAM)chars + 1, (LPARAM)text, MIME_LPARAM_INOUT, size, nullptr);
-    else
-        n = send_to_window(w, msg == LB_GETTEXTLEN ? LB_GETTEXT : CB_GETLBTEXT, wparam, (LPARAM)text, MIME_LPARAM_INOUT,
-                           size, nullptr);
+  ULONG size = ((ULONG)chars + 1u) * sizeof(WCHAR);
+  WCHAR local[128];
+  PWSTR text = (ULONG)chars < 128u ? local : W32Alloc(size);
+  if (!text) {
+    return chars;
+  }
+  memset(text, 0, size);
+  LRESULT n;
+  if (msg == WM_GETTEXTLENGTH) {
+    n = send_to_window(w, WM_GETTEXT, (WPARAM)chars + 1, (LPARAM)text,
+                       MIME_LPARAM_INOUT, size, nullptr);
+  }
+  else {
+    n = send_to_window(w, msg == LB_GETTEXTLEN ? LB_GETTEXT : CB_GETLBTEXT,
+                       wparam, (LPARAM)text, MIME_LPARAM_INOUT, size, nullptr);
+  }
+  if (text != local) {
     W32Free(text);
-    /* a character is a byte in the code pages this kernel converts to. */
-    return n > 0 && n <= chars ? n : chars;
+  }
+  return n > 0 && n <= chars ? n : chars;
 }
 
 /* returns the window procedure result for a synchronous send; *ok supplies the SendMessageTimeout success flag. */
@@ -2570,4 +2576,209 @@ LRESULT DefWindowProcKernel(WND *w, UINT msg, WPARAM wparam, LPARAM lparam)
 LRESULT DefWindowProcUser(WND *w, UINT msg, WPARAM wparam, LPARAM lparam)
 {
     return def_proc(w, msg, wparam, lparam, TRUE);
+}
+
+BOOL NTAPI NtUserCallMsgFilter(MSG *user_msg, int code)
+{
+  MSG msg;
+  if (!user_msg || !NT_SUCCESS(MimeCopyFromUser(&msg, user_msg, sizeof(msg)))) {
+    W32SetLastError(ERROR_NOACCESS);
+    return FALSE;
+  }
+
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  BOOL handled = FALSE;
+
+  if (t) {
+    if (HookActive(WH_SYSMSGFILTER, t)) {
+      if (HookCall(WH_SYSMSGFILTER, t, code, 0, (LPARAM)&msg, sizeof(msg),
+                   nullptr)) {
+        handled = TRUE;
+      }
+    }
+
+    if (!handled && HookActive(WH_MSGFILTER, t)) {
+      if (HookCall(WH_MSGFILTER, t, code, 0, (LPARAM)&msg, sizeof(msg),
+                   nullptr)) {
+        handled = TRUE;
+      }
+    }
+  }
+
+  UserLeave();
+  MimeCopyToUser(user_msg, &msg, sizeof(msg));
+  return handled;
+}
+
+BOOL NTAPI NtUserRealInternalGetMessage(MSG *user_msg, HWND hwnd, UINT min,
+                                        UINT max, UINT flags, BOOL remove)
+{
+  if ((min | max) & 0xFFFE0000u) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UINT peek_flags = flags & ~(PM_REMOVE | PM_NOREMOVE);
+  if (remove) {
+    peek_flags |= PM_REMOVE;
+  }
+
+  CursorStartReading();
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  MSG m;
+  memset(&m, 0, sizeof(m));
+
+  if (!filter_window(&hwnd)) {
+    UserLeave();
+    copy_msg_out(user_msg, &m);
+    return -1;
+  }
+
+  if (t) {
+    t->ChangeBits = 0;
+  }
+
+  BOOLEAN got = t && peek(t, &m, hwnd, min, max, peek_flags, TRUE);
+  if (got) {
+    DpiPixelConvert(&m.pt, DPI_PHYSICAL, DpiThreadAwareness(t));
+    get_message_hook(t, &m, peek_flags);
+  }
+
+  UserLeave();
+  if (!copy_msg_out(user_msg, &m)) {
+    return -1;
+  }
+
+  return m.message != WM_QUIT;
+}
+
+BOOL NTAPI NtUserChangeWindowMessageFilter(UINT msg, DWORD action)
+{
+  if (action != 1u && action != 2u) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  (void)msg;
+  return TRUE;
+}
+
+BOOL NTAPI NtUserClearWakeMask(void)
+{
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  if (t) {
+    t->WakeBits = 0;
+  }
+  UserLeave();
+  return TRUE;
+}
+
+NTKERNELAPI NTSTATUS NTAPI ZwResetEvent(HANDLE handle, PLONG previous);
+
+DWORD NTAPI NtUserWaitAvailableMessageEx(DWORD timeout, DWORD wake_mask)
+{
+  CursorStartReading();
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  DWORD result = 0xFFFFFFFFu;
+
+  if (t) {
+    t->WakeBits = wake_mask ? wake_mask : QS_ALLINPUT;
+    ULONG have = 0;
+    if (!IsListEmpty(&t->Sent)) {
+      have |= QS_SENDMESSAGE;
+    }
+    if (!IsListEmpty(&t->Posted) || t->QuitPosted) {
+      have |= QS_POSTMESSAGE | QS_ALLPOSTMESSAGE;
+    }
+    if (!IsListEmpty(&t->Input)) {
+      have |= QS_INPUT;
+    }
+    if (WndFindNeedsPaint(t, nullptr)) {
+      have |= QS_PAINT;
+    }
+
+    if ((have & t->WakeBits) != 0) {
+      result = 0u;
+    }
+    else if (timeout == 0) {
+      result = WAIT_TIMEOUT;
+    }
+    else {
+      LARGE_INTEGER li;
+      PLARGE_INTEGER pli = nullptr;
+      if (timeout != 0xFFFFFFFFu) {
+        li.QuadPart = -(LONG64)timeout * 10000LL;
+        pli = &li;
+      }
+
+      KeClearEvent(&t->Event);
+      ULONG depth = UserLeaveAll();
+      NTSTATUS st =
+          KeWaitForSingleObject(&t->Event, Executive, UserMode, TRUE, pli);
+      UserReenter(depth);
+      result = (st == STATUS_TIMEOUT) ? WAIT_TIMEOUT : 0u;
+    }
+  }
+
+  UserLeave();
+  return result;
+}
+
+HANDLE NTAPI NtUserGetInputEvent(DWORD wake_mask)
+{
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  HANDLE h = nullptr;
+
+  if (t) {
+    t->WakeBits = wake_mask ? wake_mask : QS_ALLINPUT;
+    if (!t->InputEvent) {
+      OBJECT_ATTRIBUTES oa;
+      InitializeObjectAttributes(&oa, nullptr, 0, nullptr, nullptr);
+      ZwCreateEvent(&t->InputEvent, EVENT_ALL_ACCESS, &oa, NotificationEvent,
+                    FALSE);
+    }
+
+    h = t->InputEvent;
+    if (h) {
+      BOOLEAN ready = !IsListEmpty(&t->Sent) || !IsListEmpty(&t->Posted) ||
+                      !IsListEmpty(&t->Input) || t->QuitPosted ||
+                      WndFindNeedsPaint(t, nullptr) != nullptr;
+      if (ready) {
+        ZwSetEvent(h, nullptr);
+      }
+      else {
+        ZwResetEvent(h, nullptr);
+      }
+    }
+  }
+
+  UserLeave();
+  return h;
+}
+
+BOOL NTAPI NtUserRealWaitMessageEx(DWORD timeout, DWORD wake_mask)
+{
+  DWORD r = NtUserWaitAvailableMessageEx(timeout, wake_mask);
+  return r == 0u;
+}
+
+UINT_PTR NTAPI NtUserSetSystemTimer(HWND hwnd, UINT_PTR id, UINT elapse)
+{
+  UserEnter();
+  UINT_PTR res = TimerSet(W32GetThread(), hwnd, id, elapse, nullptr, TRUE);
+  UserLeave();
+  return res;
+}
+
+BOOL NTAPI NtUserKillSystemTimer(HWND hwnd, UINT_PTR id)
+{
+  UserEnter();
+  BOOL ok = TimerKill(W32GetThread(), hwnd, id, TRUE);
+  UserLeave();
+  return ok;
 }

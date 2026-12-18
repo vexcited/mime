@@ -370,3 +370,20 @@ BOOL NTAPI NtUserLoadUserApiHook(void)
     UserLeave();
     return loaded;
 }
+
+NTSTATUS NTAPI NtUserProcessConnect(HANDLE process, ULONG size,
+                                    PVOID user_connect)
+{
+  (void)process;
+  if (!user_connect || size < USER_CONNECT_SIZE) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UCHAR buf[USER_CONNECT_SIZE];
+  NTSTATUS st = connect(buf, USER_CONNECT_SIZE);
+  if (!NT_SUCCESS(st)) {
+    return st;
+  }
+
+  return MimeCopyToUser(user_connect, buf, USER_CONNECT_SIZE);
+}

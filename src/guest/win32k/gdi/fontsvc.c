@@ -1693,3 +1693,1394 @@ BOOL NTAPI NtGdiRemoveFontMemResourceEx(HANDLE handle)
     UserLeave();
     return ok;
 }
+
+typedef struct GDI_WIDTHDATA {
+  USHORT sOverhang;
+  USHORT sHeight;
+  USHORT sCharInc;
+  USHORT sBreak;
+  BYTE iFirst;
+  BYTE iLast;
+  BYTE iBreak;
+  BYTE iDefault;
+  USHORT sDBCSInc;
+  USHORT sDefaultInc;
+} GDI_WIDTHDATA;
+
+MIME_STATIC_ASSERT(sizeof(GDI_WIDTHDATA) == 16, "GDI_WIDTHDATA size");
+
+typedef struct GDI_EXTTEXTMETRIC {
+  SHORT etmSize;
+  SHORT etmPointSize;
+  SHORT etmOrientation;
+  SHORT etmMasterHeight;
+  SHORT etmMinScale;
+  SHORT etmMaxScale;
+  SHORT etmMasterUnits;
+  SHORT etmCapHeight;
+  SHORT etmXHeight;
+  SHORT etmLowerCaseAscent;
+  SHORT etmLowerCaseDescent;
+  SHORT etmSlant;
+  SHORT etmSuperScript;
+  SHORT etmSubScript;
+  SHORT etmSuperScriptSize;
+  SHORT etmSubScriptSize;
+  SHORT etmUnderlineOffset;
+  SHORT etmUnderlineWidth;
+  SHORT etmDoubleUpperUnderlineOffset;
+  SHORT etmDoubleLowerUnderlineOffset;
+  SHORT etmDoubleUpperUnderlineWidth;
+  SHORT etmDoubleLowerUnderlineWidth;
+  SHORT etmStrikeOutOffset;
+  SHORT etmStrikeOutWidth;
+  WORD etmNKernPairs;
+  WORD etmNKernTracks;
+} GDI_EXTTEXTMETRIC;
+
+MIME_STATIC_ASSERT(sizeof(GDI_EXTTEXTMETRIC) == 52, "GDI_EXTTEXTMETRIC size");
+
+typedef struct GDI_UNIVERSAL_FONT_ID {
+  ULONG CheckSum;
+  ULONG Index;
+} GDI_UNIVERSAL_FONT_ID;
+
+typedef struct GDI_FONT_FILE_INFO {
+  LARGE_INTEGER FileSize;
+  LARGE_INTEGER LastWriteTime;
+} GDI_FONT_FILE_INFO;
+
+static ULONG g_font_enum_type;
+
+ULONG NTAPI NtGdiGetWidthTable(HDC hdc, ULONG cSpecial, const WCHAR *user_wc,
+                               ULONG cwc, USHORT *user_widths,
+                               PVOID user_wdata, ULONG *user_fl)
+{
+  (void)cSpecial;
+  if (!cwc || cwc > 65536 || !user_wc || !user_widths) {
+    return (ULONG)-1;
+  }
+
+  WCHAR *wcs = W32Alloc((SIZE_T)cwc * sizeof(WCHAR));
+  USHORT *widths = W32Alloc((SIZE_T)cwc * sizeof(USHORT));
+  if (!wcs || !widths) {
+    W32Free(wcs);
+    W32Free(widths);
+    return (ULONG)-1;
+  }
+
+  if (!NT_SUCCESS(MimeCopyFromUser(wcs, user_wc,
+                                   (SIZE_T)cwc * sizeof(WCHAR)))) {
+    W32Free(wcs);
+    W32Free(widths);
+    return (ULONG)-1;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  FONT_INSTANCE *fi = dc ? DcGetFont(dc) : nullptr;
+  GDI_WIDTHDATA wd;
+  memset(&wd, 0, sizeof(wd));
+  ULONG result = (ULONG)-1;
+  if (fi) {
+    for (ULONG i = 0; i < cwc; i++) {
+      USHORT gi = FontGlyphIndex(fi, wcs[i]);
+      LONG adv = FontGlyphAdvance(fi, gi);
+      if (adv < 0) {
+        adv = 0;
+      }
+      else if (adv > 0xFFFF) {
+        adv = 0xFFFF;
+      }
+
+      widths[i] = (USHORT)adv;
+    }
+
+    const UCHAR *ansi = FontAnsiChars(fi);
+    wd.sOverhang = (USHORT)fi->Metrics.tmOverhang;
+    wd.sHeight = (USHORT)fi->Metrics.tmHeight;
+    wd.sCharInc = fi->Face->Fixed ? (USHORT)fi->Metrics.tmAveCharWidth : 0;
+    USHORT brk_gi = FontGlyphIndex(fi, fi->Face->BreakChar);
+    USHORT def_gi = FontGlyphIndex(fi, fi->Face->DefaultChar);
+    wd.sBreak = (USHORT)FontGlyphAdvance(fi, brk_gi);
+    wd.iFirst = ansi[0];
+    wd.iLast = ansi[1];
+    wd.iDefault = ansi[2];
+    wd.iBreak = ansi[3];
+    wd.sDefaultInc = (USHORT)FontGlyphAdvance(fi, def_gi);
+    wd.sDBCSInc = (USHORT)fi->Metrics.tmMaxCharWidth;
+    result = cwc;
+  }
+
+  UserLeave();
+
+  if (result != (ULONG)-1) {
+    if (!NT_SUCCESS(MimeCopyToUser(user_widths, widths,
+                                   (SIZE_T)cwc * sizeof(USHORT)))) {
+      result = (ULONG)-1;
+    }
+    else if (user_wdata &&
+             !NT_SUCCESS(MimeCopyToUser(user_wdata, &wd, sizeof(wd)))) {
+      result = (ULONG)-1;
+    }
+    else if (user_fl) {
+      ULONG fl = 0;
+      if (!NT_SUCCESS(MimeCopyToUser(user_fl, &fl, sizeof(fl)))) {
+        result = (ULONG)-1;
+      }
+    }
+  }
+
+  W32Free(wcs);
+  W32Free(widths);
+  return result;
+}
+
+ULONG NTAPI NtGdiSetFontEnumeration(ULONG type)
+{
+  return __atomic_exchange_n(&g_font_enum_type, type, __ATOMIC_ACQ_REL);
+}
+
+BOOL NTAPI NtGdiSetFontXform(HDC hdc, DWORD x_scale, DWORD y_scale)
+{
+  (void)x_scale;
+  (void)y_scale;
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  UserLeave();
+  if (!dc) {
+    W32SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+DWORD NTAPI NtGdiGetGlyphIndicesWInternal(HDC hdc, LPCWSTR user_text,
+                                          int count, LPWORD user_indices,
+                                          DWORD flags, BOOL subset)
+{
+  (void)subset;
+  return NtGdiGetGlyphIndicesW(hdc, user_text, count, user_indices, flags);
+}
+
+static FONT_FACE *find_face_by_file_id(ULONG id, ULONG face_idx)
+{
+  ULONG total = FontFaceCount();
+  for (ULONG i = 0; i < total; i++) {
+    FONT_FACE *f = FontFaceAt(i);
+    if (FontFaceId(f) == id && (!face_idx || f->FaceIndex == face_idx)) {
+      return f;
+    }
+  }
+
+  if (id > 0 && id - 1 < total) {
+    return FontFaceAt(id - 1);
+  }
+
+  return nullptr;
+}
+
+BOOL NTAPI NtGdiGetFontResourceInfoInternalW(LPCWSTR user_files, ULONG chars,
+                                             ULONG files_count, UINT cj_buf,
+                                             DWORD *user_bytes, PVOID user_buf,
+                                             DWORD type)
+{
+  (void)files_count;
+  if (!user_bytes) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  PWSTR path = capture_path(user_files, chars);
+  if (!path) {
+    return FALSE;
+  }
+
+  UserEnter();
+  FONT_FILE *file = nullptr;
+  ULONG total = FontFaceCount();
+  for (ULONG i = 0; i < total; i++) {
+    FONT_FACE *f = FontFaceAt(i);
+    if (!f->File->Memory && !_wcsicmp(f->File->Path, path)) {
+      file = f->File;
+      break;
+    }
+  }
+
+  DWORD needed = 0;
+  PUCHAR out = nullptr;
+  BOOL ok = FALSE;
+  if (file) {
+    if (type == 0) {
+      needed = sizeof(DWORD);
+      out = W32Alloc(needed);
+      if (out) {
+        *(DWORD *)out = file->FaceCount;
+        ok = TRUE;
+      }
+    }
+    else if (type == 1) {
+      FONT_FACE *first = FontFaceAt(file->FirstFace);
+      SIZE_T len = wcslen(first->FullName[0] ? first->FullName : first->Family);
+      needed = (DWORD)((len + 1) * sizeof(WCHAR));
+      out = W32Alloc(needed);
+      if (out) {
+        memcpy(out, first->FullName[0] ? first->FullName : first->Family,
+               needed);
+        ok = TRUE;
+      }
+    }
+    else if (type == 2) {
+      needed = file->FaceCount * (ULONG)sizeof(LOGFONTW);
+      out = needed ? W32Alloc(needed) : nullptr;
+      if (out) {
+        LOGFONTW *lfs = (LOGFONTW *)out;
+        for (ULONG k = 0; k < file->FaceCount; k++) {
+          FONT_FACE *f = FontFaceAt(file->FirstFace + k);
+          memset(&lfs[k], 0, sizeof(LOGFONTW));
+          lfs[k].lfWeight = f->Weight;
+          lfs[k].lfItalic = f->Italic ? 1 : 0;
+          lfs[k].lfCharSet = DEFAULT_CHARSET;
+          lfs[k].lfPitchAndFamily = f->PitchFamily;
+          wcscpy(lfs[k].lfFaceName, f->Family);
+        }
+
+        ok = TRUE;
+      }
+    }
+    else if (type == 3) {
+      FONT_FACE *first = FontFaceAt(file->FirstFace);
+      needed = sizeof(BOOL);
+      out = W32Alloc(needed);
+      if (out) {
+        *(BOOL *)out = first->Raster ? FALSE : TRUE;
+        ok = TRUE;
+      }
+    }
+    else if (type == 4) {
+      SIZE_T len = wcslen(file->Path);
+      needed = (DWORD)((len + 1) * sizeof(WCHAR));
+      out = W32Alloc(needed);
+      if (out) {
+        memcpy(out, file->Path, needed);
+        ok = TRUE;
+      }
+    }
+    else if (type == 5) {
+      needed = sizeof(BOOL);
+      out = W32Alloc(needed);
+      if (out) {
+        *(BOOL *)out = file->Removed ? TRUE : FALSE;
+        ok = TRUE;
+      }
+    }
+  }
+
+  UserLeave();
+  W32Free(path);
+
+  if (ok) {
+    if (!NT_SUCCESS(MimeCopyToUser(user_bytes, &needed, sizeof(needed)))) {
+      ok = FALSE;
+    }
+    else if (user_buf) {
+      if (cj_buf < needed) {
+        W32SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        ok = FALSE;
+      }
+      else if (needed && !NT_SUCCESS(MimeCopyToUser(user_buf, out, needed))) {
+        ok = FALSE;
+      }
+    }
+  }
+
+  W32Free(out);
+  return ok;
+}
+
+BOOL NTAPI NtGdiGetFontFileInfo(ULONG iFile, ULONG ulFontIndex, PVOID user_buf,
+                                SIZE_T cj_buf, SIZE_T *user_needed)
+{
+  UserEnter();
+  FONT_FACE *f = find_face_by_file_id(iFile, ulFontIndex);
+  SIZE_T needed = 0;
+  PUCHAR out = nullptr;
+  if (f && f->File) {
+    FontLoadFace(f);
+    SIZE_T path_bytes = (wcslen(f->File->Path) + 1) * sizeof(WCHAR);
+    needed = sizeof(GDI_FONT_FILE_INFO) + path_bytes;
+    out = W32Alloc(needed);
+    if (out) {
+      GDI_FONT_FILE_INFO *info = (GDI_FONT_FILE_INFO *)out;
+      info->FileSize.QuadPart = (LONGLONG)f->File->Size;
+      info->LastWriteTime.QuadPart = 0;
+      memcpy(out + sizeof(GDI_FONT_FILE_INFO), f->File->Path, path_bytes);
+    }
+  }
+
+  UserLeave();
+
+  if (!out) {
+    return FALSE;
+  }
+
+  if (user_needed &&
+      !NT_SUCCESS(MimeCopyToUser(user_needed, &needed, sizeof(needed)))) {
+    W32Free(out);
+    return FALSE;
+  }
+
+  if (!user_buf || cj_buf < needed) {
+    W32SetLastError(ERROR_INSUFFICIENT_BUFFER);
+    W32Free(out);
+    return FALSE;
+  }
+
+  BOOL ok = NT_SUCCESS(MimeCopyToUser(user_buf, out, needed)) ? TRUE : FALSE;
+  W32Free(out);
+  return ok;
+}
+
+BOOL NTAPI NtGdiGetFontFileData(ULONG iFile, ULONG ulFontIndex,
+                                ULONGLONG *user_offset, PVOID user_buf,
+                                SIZE_T cj_buf)
+{
+  if (!user_offset || !user_buf || !cj_buf || cj_buf > 64 * 1024 * 1024) {
+    return FALSE;
+  }
+
+  ULONGLONG offset = 0;
+  if (!NT_SUCCESS(MimeCopyFromUser(&offset, user_offset, sizeof(offset)))) {
+    return FALSE;
+  }
+
+  PUCHAR copy = W32Alloc(cj_buf);
+  if (!copy) {
+    return FALSE;
+  }
+
+  UserEnter();
+  FONT_FACE *f = find_face_by_file_id(iFile, ulFontIndex);
+  BOOL ok = FALSE;
+  if (f && FontLoadFace(f) && f->File->Data && offset <= f->File->Size &&
+      cj_buf <= f->File->Size - (SIZE_T)offset) {
+    memcpy(copy, f->File->Data + (SIZE_T)offset, cj_buf);
+    ok = TRUE;
+  }
+
+  UserLeave();
+  if (ok && !NT_SUCCESS(MimeCopyToUser(user_buf, copy, cj_buf))) {
+    ok = FALSE;
+  }
+
+  W32Free(copy);
+  return ok;
+}
+
+BOOL NTAPI NtGdiGetETM(HDC hdc, PVOID user_etm)
+{
+  if (!user_etm) {
+    return FALSE;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  FONT_INSTANCE *fi = dc ? DcGetFont(dc) : nullptr;
+  GDI_EXTTEXTMETRIC etm;
+  memset(&etm, 0, sizeof(etm));
+  BOOL ok = fi != nullptr;
+  if (fi) {
+    LONG em = fi->EmPixels ? fi->EmPixels : 16;
+    USHORT upem = fi->Face->UnitsPerEm ? fi->Face->UnitsPerEm : 2048;
+    etm.etmSize = sizeof(GDI_EXTTEXTMETRIC);
+    etm.etmPointSize = (SHORT)(em * 20);
+    etm.etmOrientation = 0;
+    etm.etmMasterHeight = (SHORT)upem;
+    etm.etmMinScale = 1;
+    etm.etmMaxScale = 16384;
+    etm.etmMasterUnits = (SHORT)upem;
+    etm.etmCapHeight = (SHORT)(fi->Metrics.tmAscent * 7 / 10);
+    etm.etmXHeight = (SHORT)(fi->Metrics.tmAscent / 2);
+    etm.etmLowerCaseAscent = (SHORT)fi->Metrics.tmAscent;
+    etm.etmLowerCaseDescent = (SHORT)(-fi->Metrics.tmDescent);
+    etm.etmSlant = fi->Italic ? -200 : 0;
+    etm.etmSuperScript = (SHORT)(-(em / 2));
+    etm.etmSubScript = (SHORT)(em / 4);
+    etm.etmSuperScriptSize = (SHORT)(em * 2 / 3);
+    etm.etmSubScriptSize = (SHORT)(em * 2 / 3);
+    etm.etmUnderlineOffset = (SHORT)(-fi->UnderlinePos);
+    etm.etmUnderlineWidth = (SHORT)(fi->UnderlineSize ? fi->UnderlineSize : 1);
+    etm.etmDoubleUpperUnderlineOffset = etm.etmUnderlineOffset;
+    etm.etmDoubleLowerUnderlineOffset = (SHORT)(etm.etmUnderlineOffset - 2);
+    etm.etmDoubleUpperUnderlineWidth = etm.etmUnderlineWidth;
+    etm.etmDoubleLowerUnderlineWidth = etm.etmUnderlineWidth;
+    etm.etmStrikeOutOffset = (SHORT)(-fi->StrikeoutPos);
+    etm.etmStrikeOutWidth = etm.etmUnderlineWidth;
+    etm.etmNKernPairs = 0;
+    etm.etmNKernTracks = 0;
+  }
+
+  UserLeave();
+  if (!ok) {
+    return FALSE;
+  }
+
+  return NT_SUCCESS(MimeCopyToUser(user_etm, &etm, sizeof(etm))) ? TRUE : FALSE;
+}
+
+LONG NTAPI NtGdiQueryFonts(PVOID user_ufi, ULONG count,
+                           LARGE_INTEGER *user_timestamp)
+{
+  UserEnter();
+  ULONG total = FontFaceCount();
+  ULONG visible = 0;
+  for (ULONG i = 0; i < total; i++) {
+    FONT_FACE *f = FontFaceAt(i);
+    if (FontFaceVisible(f) && !f->File->Hidden) {
+      visible++;
+    }
+  }
+
+  ULONG write_n = (user_ufi && count) ? (count < visible ? count : visible) : 0;
+  GDI_UNIVERSAL_FONT_ID *ufis =
+      write_n ? W32Alloc((SIZE_T)write_n * sizeof(GDI_UNIVERSAL_FONT_ID))
+              : nullptr;
+  if (ufis) {
+    ULONG idx = 0;
+    for (ULONG i = 0; i < total && idx < write_n; i++) {
+      FONT_FACE *f = FontFaceAt(i);
+      if (FontFaceVisible(f) && !f->File->Hidden) {
+        ufis[idx].CheckSum = FontFaceId(f);
+        ufis[idx].Index = f->FaceIndex;
+        idx++;
+      }
+    }
+  }
+
+  UserLeave();
+
+  if (write_n) {
+    if (!ufis ||
+        !NT_SUCCESS(MimeCopyToUser(
+            user_ufi, ufis, (SIZE_T)write_n * sizeof(GDI_UNIVERSAL_FONT_ID)))) {
+      W32Free(ufis);
+      return -1;
+    }
+
+    W32Free(ufis);
+  }
+
+  if (user_timestamp) {
+    LARGE_INTEGER ts;
+    ULONG cookie = __atomic_load_n(&g_public_cookie, __ATOMIC_ACQUIRE);
+    ts.QuadPart = (LONGLONG)cookie + 1;
+    if (!NT_SUCCESS(MimeCopyToUser(user_timestamp, &ts, sizeof(ts)))) {
+      return -1;
+    }
+  }
+
+  return (LONG)visible;
+}
+
+NTSTATUS NTAPI NtGdiGetProcessSessionFonts(ULONG *user_cfonts,
+                                           PVOID user_fonts,
+                                           ULONG *user_cfiles,
+                                           PVOID user_files, PVOID reserved)
+{
+  (void)user_fonts;
+  (void)user_files;
+  (void)reserved;
+  HANDLE pid = PsGetCurrentProcessId();
+  UserEnter();
+  ULONG priv_faces = 0;
+  ULONG priv_files = 0;
+  ULONG total = FontFaceCount();
+  for (ULONG i = 0; i < total; i++) {
+    FONT_FACE *f = FontFaceAt(i);
+    if (!f->File->Removed && f->File->OwnerPid == pid) {
+      priv_faces++;
+      if (f->File->FirstFace == i) {
+        priv_files++;
+      }
+    }
+  }
+
+  UserLeave();
+  if (user_cfonts &&
+      !NT_SUCCESS(MimeCopyToUser(user_cfonts, &priv_faces,
+                                 sizeof(priv_faces)))) {
+    return STATUS_ACCESS_VIOLATION;
+  }
+
+  if (user_cfiles &&
+      !NT_SUCCESS(MimeCopyToUser(user_cfiles, &priv_files,
+                                 sizeof(priv_files)))) {
+    return STATUS_ACCESS_VIOLATION;
+  }
+
+  return STATUS_SUCCESS;
+}
+
+BOOL NTAPI NtGdiAddInitialFonts(void)
+{
+  return TRUE;
+}
+
+BOOL NTAPI NtGdiWaitForTextReady(void)
+{
+  return TRUE;
+}
+
+#define MAX_DC_UFI_STATES 64
+#define MAX_EUDC_LINKS 64
+
+typedef struct DC_UFI_STATE {
+  HDC Hdc;
+  BOOLEAN HasForcedUfi;
+  GDI_UNIVERSAL_FONT_ID ForcedUfi;
+  ULONG LinkedCount;
+  GDI_UNIVERSAL_FONT_ID LinkedUfis[FONT_LINKS];
+  ULONG RemoteCount;
+  GDI_UNIVERSAL_FONT_ID RemoteUfis[FONT_LINKS];
+  PVOID EmbFontId;
+} DC_UFI_STATE;
+
+typedef struct EUDC_LINK_ENTRY {
+  BOOLEAN Active;
+  WCHAR BaseFace[LF_FACESIZE];
+  WCHAR EudcPath[MAX_PATH];
+  INT Priority;
+  INT LinkType;
+  ULONG Timestamp;
+} EUDC_LINK_ENTRY;
+
+typedef struct GDI_STRINGBITMAP {
+  UINT uiWidth;
+  UINT uiHeight;
+  BYTE ajBits[1];
+} GDI_STRINGBITMAP;
+
+static DC_UFI_STATE g_dc_ufis[MAX_DC_UFI_STATES];
+static EUDC_LINK_ENTRY g_eudc_links[MAX_EUDC_LINKS];
+static volatile ULONG g_eudc_enabled;
+static volatile ULONG g_eudc_timestamp = 1;
+
+static DC_UFI_STATE *dc_ufi_get(HDC hdc, BOOLEAN create)
+{
+  for (ULONG i = 0; i < MAX_DC_UFI_STATES; i++) {
+    if (g_dc_ufis[i].Hdc == hdc) {
+      return &g_dc_ufis[i];
+    }
+  }
+
+  if (!create) {
+    return nullptr;
+  }
+
+  for (ULONG i = 0; i < MAX_DC_UFI_STATES; i++) {
+    if (!g_dc_ufis[i].Hdc || !DcLookup(g_dc_ufis[i].Hdc)) {
+      memset(&g_dc_ufis[i], 0, sizeof(g_dc_ufis[i]));
+      g_dc_ufis[i].Hdc = hdc;
+      return &g_dc_ufis[i];
+    }
+  }
+
+  return nullptr;
+}
+
+BOOL NTAPI NtGdiAddEmbFontToDC(HDC hdc, PVOID *user_font_id)
+{
+  if (!user_font_id) {
+    return FALSE;
+  }
+
+  PVOID font_id = nullptr;
+  if (!NT_SUCCESS(MimeCopyFromUser(&font_id, user_font_id, sizeof(font_id)))) {
+    return FALSE;
+  }
+
+  if (!font_id) {
+    return FALSE;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  BOOL ok = dc != nullptr;
+  if (ok) {
+    DC_UFI_STATE *st = dc_ufi_get(hdc, TRUE);
+    if (st) {
+      st->EmbFontId = font_id;
+    }
+  }
+
+  UserLeave();
+  return ok;
+}
+
+HANDLE NTAPI NtGdiAddRemoteFontToDC(HDC hdc, PVOID user_buf, ULONG buf_size,
+                                    GDI_UNIVERSAL_FONT_ID *user_ufi)
+{
+  if (!user_buf || !buf_size || buf_size > 64 * 1024 * 1024) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+
+  GDI_UNIVERSAL_FONT_ID ufi = {0, 0};
+  BOOLEAN has_ufi = FALSE;
+  if (user_ufi) {
+    if (!NT_SUCCESS(MimeCopyFromUser(&ufi, user_ufi, sizeof(ufi)))) {
+      W32SetLastError(ERROR_NOACCESS);
+      return nullptr;
+    }
+
+    has_ufi = TRUE;
+  }
+
+  PUCHAR copy = W32Alloc(buf_size);
+  if (!copy) {
+    W32SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return nullptr;
+  }
+
+  if (!NT_SUCCESS(MimeCopyFromUser(copy, user_buf, buf_size))) {
+    W32Free(copy);
+    W32SetLastError(ERROR_NOACCESS);
+    return nullptr;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  HANDLE handle = nullptr;
+  if (dc) {
+    ULONG slot = MAX_MEM_FONTS;
+    for (ULONG i = 0; i < MAX_MEM_FONTS; i++) {
+      if (!g_mem_fonts[i]) {
+        slot = i;
+        break;
+      }
+    }
+
+    FONT_FILE *file = nullptr;
+    if (slot < MAX_MEM_FONTS) {
+      FontRegisterMemory(copy, buf_size, PsGetCurrentProcessId(), &file);
+    }
+
+    if (file) {
+      g_mem_fonts[slot] = file;
+      handle = (HANDLE)(ULONG_PTR)(0x4D000000u | (slot + 1));
+      DC_UFI_STATE *st = dc_ufi_get(hdc, TRUE);
+      if (st && st->RemoteCount < FONT_LINKS) {
+        if (!has_ufi && file->FaceCount) {
+          FONT_FACE *f = FontFaceAt(file->FirstFace);
+          ufi.CheckSum = FontFaceId(f);
+          ufi.Index = f->FaceIndex;
+        }
+
+        st->RemoteUfis[st->RemoteCount++] = ufi;
+      }
+    }
+  }
+
+  UserLeave();
+  W32Free(copy);
+  return handle;
+}
+
+BOOL NTAPI NtGdiAddRemoteMMInstanceToDC(HDC hdc, PVOID user_dv, ULONG dv_size)
+{
+  if (!user_dv || dv_size < sizeof(GDI_UNIVERSAL_FONT_ID) || dv_size > 4096) {
+    return FALSE;
+  }
+
+  GDI_UNIVERSAL_FONT_ID ufi;
+  if (!NT_SUCCESS(MimeCopyFromUser(&ufi, user_dv, sizeof(ufi)))) {
+    return FALSE;
+  }
+
+  BYTE tail = 0;
+  if (!NT_SUCCESS(MimeCopyFromUser(&tail, (BYTE *)user_dv + dv_size - 1, 1))) {
+    return FALSE;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  BOOL ok = dc != nullptr;
+  if (ok) {
+    DC_UFI_STATE *st = dc_ufi_get(hdc, TRUE);
+    if (st && st->RemoteCount < FONT_LINKS) {
+      st->RemoteUfis[st->RemoteCount++] = ufi;
+    }
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtGdiChangeGhostFont(PVOID *user_font_id, BOOL load)
+{
+  if (!user_font_id) {
+    return FALSE;
+  }
+
+  PVOID font_id = nullptr;
+  if (!NT_SUCCESS(MimeCopyFromUser(&font_id, user_font_id, sizeof(font_id)))) {
+    return FALSE;
+  }
+
+  if (!font_id) {
+    return FALSE;
+  }
+
+  ULONG_PTR v = (ULONG_PTR)font_id;
+  UserEnter();
+  if ((v & 0xFF000000u) == 0x4D000000u) {
+    ULONG slot = (ULONG)(v & 0xFFFFu) - 1u;
+    if (slot < MAX_MEM_FONTS && g_mem_fonts[slot]) {
+      g_mem_fonts[slot]->Hidden = load ? FALSE : TRUE;
+    }
+  }
+
+  UserLeave();
+  return TRUE;
+}
+
+BOOL NTAPI NtGdiEnableEudc(BOOL enable)
+{
+  __atomic_store_n(&g_eudc_enabled, enable ? 1u : 0u, __ATOMIC_RELEASE);
+  return TRUE;
+}
+
+BOOL NTAPI NtGdiEudcLoadUnloadLink(LPCWSTR user_base_face, UINT base_chars,
+                                   LPCWSTR user_eudc_path, UINT eudc_chars,
+                                   INT priority, INT font_link_type, BOOL load)
+{
+  WCHAR base_face[LF_FACESIZE];
+  memset(base_face, 0, sizeof(base_face));
+  if (user_base_face && base_chars) {
+    UINT n = base_chars < LF_FACESIZE - 1 ? base_chars : LF_FACESIZE - 1;
+    if (!NT_SUCCESS(MimeCopyFromUser(base_face, user_base_face,
+                                     (SIZE_T)n * sizeof(WCHAR)))) {
+      return FALSE;
+    }
+
+    base_face[n] = 0;
+  }
+
+  PWSTR eudc_path = nullptr;
+  if (user_eudc_path && eudc_chars) {
+    eudc_path = capture_path(user_eudc_path, eudc_chars);
+    if (!eudc_path) {
+      return FALSE;
+    }
+  }
+  else if (load) {
+    return FALSE;
+  }
+
+  UserEnter();
+  ULONG ts = __atomic_add_fetch(&g_eudc_timestamp, 1, __ATOMIC_RELEASE);
+  BOOL ok = TRUE;
+  if (load) {
+    FontRegisterFile(eudc_path, nullptr, TRUE);
+    EUDC_LINK_ENTRY *slot = nullptr;
+    for (ULONG i = 0; i < MAX_EUDC_LINKS; i++) {
+      if (g_eudc_links[i].Active &&
+          !_wcsicmp(g_eudc_links[i].BaseFace, base_face) &&
+          !_wcsicmp(g_eudc_links[i].EudcPath, eudc_path)) {
+        slot = &g_eudc_links[i];
+        break;
+      }
+    }
+
+    if (!slot) {
+      for (ULONG i = 0; i < MAX_EUDC_LINKS; i++) {
+        if (!g_eudc_links[i].Active) {
+          slot = &g_eudc_links[i];
+          break;
+        }
+      }
+    }
+
+    if (slot) {
+      slot->Active = TRUE;
+      wcscpy(slot->BaseFace, base_face);
+      SIZE_T plen = wcslen(eudc_path);
+      if (plen >= MAX_PATH) {
+        plen = MAX_PATH - 1;
+      }
+
+      memcpy(slot->EudcPath, eudc_path, plen * sizeof(WCHAR));
+      slot->EudcPath[plen] = 0;
+      slot->Priority = priority;
+      slot->LinkType = font_link_type;
+      slot->Timestamp = ts;
+    }
+    else {
+      ok = FALSE;
+    }
+  }
+  else {
+    for (ULONG i = 0; i < MAX_EUDC_LINKS; i++) {
+      if (!g_eudc_links[i].Active) {
+        continue;
+      }
+
+      BOOLEAN match_base = !base_face[0] ||
+                           !_wcsicmp(g_eudc_links[i].BaseFace, base_face);
+      BOOLEAN match_path = !eudc_path ||
+                           !_wcsicmp(g_eudc_links[i].EudcPath, eudc_path);
+      if (match_base && match_path) {
+        memset(&g_eudc_links[i], 0, sizeof(g_eudc_links[i]));
+      }
+    }
+  }
+
+  UserLeave();
+  W32Free(eudc_path);
+  return ok;
+}
+
+BOOL NTAPI NtGdiForceUFIMapping(HDC hdc, GDI_UNIVERSAL_FONT_ID *user_ufi)
+{
+  GDI_UNIVERSAL_FONT_ID ufi = {0, 0};
+  BOOLEAN has_ufi = FALSE;
+  if (user_ufi) {
+    if (!NT_SUCCESS(MimeCopyFromUser(&ufi, user_ufi, sizeof(ufi)))) {
+      return FALSE;
+    }
+
+    has_ufi = TRUE;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  BOOL ok = dc != nullptr;
+  if (ok) {
+    DC_UFI_STATE *st = dc_ufi_get(hdc, has_ufi);
+    if (st) {
+      st->HasForcedUfi = has_ufi;
+      st->ForcedUfi = ufi;
+    }
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtGdiGetUFI(HDC hdc, GDI_UNIVERSAL_FONT_ID *user_ufi, PVOID user_dv,
+                       ULONG *user_dv_size, ULONG *user_checksum,
+                       FLONG *user_fl)
+{
+  (void)user_dv;
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  FONT_INSTANCE *fi = dc ? DcGetFont(dc) : nullptr;
+  if (!fi) {
+    UserLeave();
+    return FALSE;
+  }
+
+  GDI_UNIVERSAL_FONT_ID ufi;
+  DC_UFI_STATE *st = dc_ufi_get(hdc, FALSE);
+  if (st && st->HasForcedUfi) {
+    ufi = st->ForcedUfi;
+  }
+  else {
+    ufi.CheckSum = FontFaceId(fi->Face);
+    ufi.Index = fi->Face->FaceIndex;
+  }
+
+  UserLeave();
+  if (user_ufi && !NT_SUCCESS(MimeCopyToUser(user_ufi, &ufi, sizeof(ufi)))) {
+    return FALSE;
+  }
+
+  ULONG zero = 0;
+  if (user_dv_size &&
+      !NT_SUCCESS(MimeCopyToUser(user_dv_size, &zero, sizeof(zero)))) {
+    return FALSE;
+  }
+
+  if (user_checksum &&
+      !NT_SUCCESS(MimeCopyToUser(user_checksum, &ufi.CheckSum,
+                                 sizeof(ufi.CheckSum)))) {
+    return FALSE;
+  }
+
+  FLONG fl = 0;
+  if (user_fl && !NT_SUCCESS(MimeCopyToUser(user_fl, &fl, sizeof(fl)))) {
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+BOOL NTAPI NtGdiGetEmbUFI(HDC hdc, GDI_UNIVERSAL_FONT_ID *user_ufi,
+                          PVOID user_dv, ULONG *user_dv_size,
+                          ULONG *user_checksum, FLONG *user_fl,
+                          PVOID *user_kernel_id)
+{
+  if (!NtGdiGetUFI(hdc, user_ufi, user_dv, user_dv_size, user_checksum,
+                   user_fl)) {
+    return FALSE;
+  }
+
+  if (user_kernel_id) {
+    UserEnter();
+    DC *dc = DcLookup(hdc);
+    FONT_INSTANCE *fi = dc ? DcGetFont(dc) : nullptr;
+    DC_UFI_STATE *st = dc ? dc_ufi_get(hdc, FALSE) : nullptr;
+    PVOID kid = (st && st->EmbFontId) ? st->EmbFontId
+                                      : (fi ? (PVOID)fi->Face : nullptr);
+    UserLeave();
+    if (!NT_SUCCESS(MimeCopyToUser(user_kernel_id, &kid, sizeof(kid)))) {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+ULONG NTAPI NtGdiGetEmbedFonts(void)
+{
+  HANDLE pid = PsGetCurrentProcessId();
+  UserEnter();
+  ULONG count = 0;
+  for (ULONG i = 0; i < MAX_MEM_FONTS; i++) {
+    FONT_FILE *f = g_mem_fonts[i];
+    if (f && !f->Removed && f->OwnerPid == pid) {
+      count++;
+    }
+  }
+
+  UserLeave();
+  return count;
+}
+
+ULONG NTAPI NtGdiGetEudcTimeStampEx(LPWSTR user_base_face, ULONG base_chars,
+                                    BOOL system_ts)
+{
+  if (system_ts || !user_base_face || !base_chars) {
+    return __atomic_load_n(&g_eudc_timestamp, __ATOMIC_ACQUIRE);
+  }
+
+  WCHAR face[LF_FACESIZE];
+  ULONG n = base_chars < LF_FACESIZE - 1 ? base_chars : LF_FACESIZE - 1;
+  if (!NT_SUCCESS(MimeCopyFromUser(face, user_base_face,
+                                   (SIZE_T)n * sizeof(WCHAR)))) {
+    return 0;
+  }
+
+  face[n] = 0;
+  UserEnter();
+  ULONG ts = __atomic_load_n(&g_eudc_timestamp, __ATOMIC_ACQUIRE);
+  for (ULONG i = 0; i < MAX_EUDC_LINKS; i++) {
+    if (g_eudc_links[i].Active && !_wcsicmp(g_eudc_links[i].BaseFace, face)) {
+      ts = g_eudc_links[i].Timestamp;
+      break;
+    }
+  }
+
+  UserLeave();
+  return ts;
+}
+
+INT NTAPI NtGdiGetLinkedUFIs(HDC hdc, GDI_UNIVERSAL_FONT_ID *user_ufis,
+                             INT buffer_size)
+{
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  if (!dc) {
+    UserLeave();
+    return -1;
+  }
+
+  GDI_UNIVERSAL_FONT_ID list[FONT_LINKS];
+  ULONG count = 0;
+  DC_UFI_STATE *st = dc_ufi_get(hdc, FALSE);
+  if (st && st->LinkedCount) {
+    count = st->LinkedCount;
+    memcpy(list, st->LinkedUfis, (SIZE_T)count * sizeof(list[0]));
+  }
+  else {
+    FONT_INSTANCE *fi = DcGetFont(dc);
+    if (fi) {
+      for (ULONG i = 0; i < FONT_LINKS && count < FONT_LINKS; i++) {
+        if (fi->Linked[i] && fi->Linked[i]->Face) {
+          list[count].CheckSum = FontFaceId(fi->Linked[i]->Face);
+          list[count].Index = fi->Linked[i]->Face->FaceIndex;
+          count++;
+        }
+      }
+    }
+  }
+
+  UserLeave();
+
+  if (!user_ufis || buffer_size <= 0) {
+    return (INT)count;
+  }
+
+  ULONG n = (ULONG)buffer_size < count ? (ULONG)buffer_size : count;
+  if (n && !NT_SUCCESS(MimeCopyToUser(user_ufis, list,
+                                      (SIZE_T)n * sizeof(list[0])))) {
+    return -1;
+  }
+
+  return (INT)n;
+}
+
+UINT NTAPI NtGdiGetStringBitmapW(HDC hdc, LPWSTR user_str, UINT count,
+                                 UINT buf_size, BYTE *user_buf)
+{
+  if (!user_str || !count || count > 4096) {
+    return 0;
+  }
+
+  WCHAR *str = W32Alloc((SIZE_T)count * sizeof(WCHAR));
+  if (!str) {
+    return 0;
+  }
+
+  if (!NT_SUCCESS(MimeCopyFromUser(str, user_str,
+                                   (SIZE_T)count * sizeof(WCHAR)))) {
+    W32Free(str);
+    return 0;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  FONT_INSTANCE *fi = dc ? DcGetFont(dc) : nullptr;
+  if (!fi) {
+    UserLeave();
+    W32Free(str);
+    return 0;
+  }
+
+  LONG total_w = 0;
+  for (UINT i = 0; i < count; i++) {
+    const GLYPH *g = FontGetGlyph(fi, str[i]);
+    if (g) {
+      total_w += g->Advance > 0 ? g->Advance : (LONG)g->Width;
+    }
+  }
+
+  if (total_w <= 0) {
+    total_w = 1;
+  }
+
+  LONG height = fi->Metrics.tmHeight > 0 ? fi->Metrics.tmHeight : 16;
+  ULONG stride = (ULONG)((total_w + 7) >> 3);
+  SIZE_T hdr_sz = offsetof(GDI_STRINGBITMAP, ajBits);
+  SIZE_T needed = hdr_sz + (SIZE_T)stride * (SIZE_T)height;
+  if (!user_buf || !buf_size) {
+    UserLeave();
+    W32Free(str);
+    return (UINT)needed;
+  }
+
+  if (buf_size < needed) {
+    UserLeave();
+    W32Free(str);
+    return 0;
+  }
+
+  BYTE *out = W32Alloc(needed);
+  if (!out) {
+    UserLeave();
+    W32Free(str);
+    return 0;
+  }
+
+  GDI_STRINGBITMAP *sb = (GDI_STRINGBITMAP *)out;
+  sb->uiWidth = (UINT)total_w;
+  sb->uiHeight = (UINT)height;
+  LONG pen_x = 0;
+  LONG base_y = fi->Metrics.tmAscent;
+  for (UINT i = 0; i < count; i++) {
+    const GLYPH *g = FontGetGlyph(fi, str[i]);
+    if (!g) {
+      continue;
+    }
+
+    if (g->Coverage && g->Width && g->Height) {
+      LONG ox = pen_x + g->Left;
+      LONG oy = base_y + g->Top;
+      for (USHORT y = 0; y < g->Height; y++) {
+        LONG dy = oy + y;
+        if (dy < 0 || dy >= height) {
+          continue;
+        }
+
+        BYTE *dst_row = sb->ajBits + (SIZE_T)dy * stride;
+        for (USHORT x = 0; x < g->Width; x++) {
+          LONG dx = ox + x;
+          if (dx < 0 || dx >= total_w) {
+            continue;
+          }
+
+          UCHAR c = g->Coverage[(SIZE_T)y * g->Width + x];
+          UCHAR cov = g->Gray ? (UCHAR)(c * 17u) : c;
+          if (cov >= 128) {
+            dst_row[dx >> 3] |= (BYTE)(1u << (7 - (dx & 7)));
+          }
+        }
+      }
+    }
+
+    pen_x += g->Advance > 0 ? g->Advance : (LONG)g->Width;
+  }
+
+  UserLeave();
+  W32Free(str);
+  BOOL ok = NT_SUCCESS(MimeCopyToUser(user_buf, out, needed));
+  W32Free(out);
+  return ok ? (UINT)needed : 0;
+}
+
+BOOL NTAPI NtGdiGetUFIPathname(GDI_UNIVERSAL_FONT_ID *user_ufi,
+                               ULONG *user_chars, LPWSTR user_path,
+                               ULONG *user_num_files, FLONG flags,
+                               BOOL *user_mem_font, ULONG *user_view_size,
+                               PVOID user_view, BOOL *user_ttc,
+                               ULONG *user_ttc_index)
+{
+  (void)flags;
+  (void)user_view;
+  if (!user_ufi) {
+    return FALSE;
+  }
+
+  GDI_UNIVERSAL_FONT_ID ufi;
+  if (!NT_SUCCESS(MimeCopyFromUser(&ufi, user_ufi, sizeof(ufi)))) {
+    return FALSE;
+  }
+
+  UserEnter();
+  FONT_FACE *f = find_face_by_file_id(ufi.CheckSum, ufi.Index);
+  if (!f || !f->File) {
+    UserLeave();
+    return FALSE;
+  }
+
+  FontLoadFace(f);
+  WCHAR path[MAX_PATH];
+  SIZE_T len = wcslen(f->File->Path);
+  if (len >= MAX_PATH) {
+    len = MAX_PATH - 1;
+  }
+
+  memcpy(path, f->File->Path, len * sizeof(WCHAR));
+  path[len] = 0;
+  ULONG chars = (ULONG)(len + 1);
+  ULONG num_files = 1;
+  BOOL is_mem = f->File->Memory ? TRUE : FALSE;
+  ULONG view_sz = (ULONG)f->File->Size;
+  BOOL is_ttc = f->File->FaceCount > 1 ? TRUE : FALSE;
+  ULONG ttc_idx = f->FaceIndex;
+  UserLeave();
+
+  if (user_chars &&
+      !NT_SUCCESS(MimeCopyToUser(user_chars, &chars, sizeof(chars)))) {
+    return FALSE;
+  }
+
+  if (user_path &&
+      !NT_SUCCESS(MimeCopyToUser(user_path, path, chars * sizeof(WCHAR)))) {
+    return FALSE;
+  }
+
+  if (user_num_files &&
+      !NT_SUCCESS(MimeCopyToUser(user_num_files, &num_files,
+                                 sizeof(num_files)))) {
+    return FALSE;
+  }
+
+  if (user_mem_font &&
+      !NT_SUCCESS(MimeCopyToUser(user_mem_font, &is_mem, sizeof(is_mem)))) {
+    return FALSE;
+  }
+
+  if (user_view_size &&
+      !NT_SUCCESS(MimeCopyToUser(user_view_size, &view_sz, sizeof(view_sz)))) {
+    return FALSE;
+  }
+
+  if (user_ttc && !NT_SUCCESS(MimeCopyToUser(user_ttc, &is_ttc,
+                                             sizeof(is_ttc)))) {
+    return FALSE;
+  }
+
+  if (user_ttc_index &&
+      !NT_SUCCESS(MimeCopyToUser(user_ttc_index, &ttc_idx, sizeof(ttc_idx)))) {
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+ULONG NTAPI NtGdiMakeFontDir(FLONG embed, PBYTE user_dir, UINT dir_size,
+                             LPCWSTR user_path, UINT path_size)
+{
+  (void)embed;
+  if (!user_path || path_size < sizeof(WCHAR) ||
+      path_size > MAX_PATH * sizeof(WCHAR)) {
+    return 0;
+  }
+
+  PWSTR path = capture_path(user_path, path_size / sizeof(WCHAR));
+  if (!path) {
+    return 0;
+  }
+
+  UserEnter();
+  FONT_FACE *found = nullptr;
+  ULONG total = FontFaceCount();
+  for (ULONG i = 0; i < total; i++) {
+    FONT_FACE *f = FontFaceAt(i);
+    if (!f->File->Memory && !_wcsicmp(f->File->Path, path)) {
+      found = f;
+      break;
+    }
+  }
+
+  if (!found && total) {
+    found = FontFaceAt(0);
+  }
+
+  if (!found) {
+    UserLeave();
+    W32Free(path);
+    return 0;
+  }
+
+  char face_ascii[LF_FACESIZE];
+  ULONG flen = 0;
+  while (flen < LF_FACESIZE - 1 && found->Family[flen]) {
+    WCHAR wc = found->Family[flen];
+    face_ascii[flen++] = (wc < 128) ? (char)wc : '?';
+  }
+
+  face_ascii[flen] = 0;
+  ULONG needed = 115u + flen + 2u;
+  if (!user_dir || !dir_size) {
+    UserLeave();
+    W32Free(path);
+    return needed;
+  }
+
+  if (dir_size < needed) {
+    UserLeave();
+    W32Free(path);
+    return 0;
+  }
+
+  BYTE *buf = W32Alloc(needed);
+  if (!buf) {
+    UserLeave();
+    W32Free(path);
+    return 0;
+  }
+
+  *(USHORT *)(buf + 0) = 0x0200u;
+  *(ULONG *)(buf + 2) = needed;
+  *(USHORT *)(buf + 68) = (USHORT)(found->UnitsPerEm ? found->UnitsPerEm : 12);
+  *(USHORT *)(buf + 70) = 96;
+  *(USHORT *)(buf + 72) = 96;
+  *(USHORT *)(buf + 74) = (USHORT)found->WinAscent;
+  *(USHORT *)(buf + 83) = (USHORT)found->Weight;
+  buf[80] = found->Italic ? 1 : 0;
+  buf[85] = DEFAULT_CHARSET;
+  buf[90] = found->PitchFamily;
+  buf[115] = 0;
+  memcpy(buf + 116, face_ascii, flen + 1);
+  UserLeave();
+  W32Free(path);
+
+  BOOL ok = NT_SUCCESS(MimeCopyToUser(user_dir, buf, needed));
+  W32Free(buf);
+  return ok ? needed : 0;
+}
+
+BOOL NTAPI NtGdiRemoveMergeFont(HDC hdc, GDI_UNIVERSAL_FONT_ID *user_ufi)
+{
+  if (!user_ufi) {
+    return FALSE;
+  }
+
+  GDI_UNIVERSAL_FONT_ID ufi;
+  if (!NT_SUCCESS(MimeCopyFromUser(&ufi, user_ufi, sizeof(ufi)))) {
+    return FALSE;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  BOOL ok = dc != nullptr;
+  if (ok) {
+    DC_UFI_STATE *st = dc_ufi_get(hdc, FALSE);
+    if (st) {
+      for (ULONG i = 0; i < st->RemoteCount; i++) {
+        if (st->RemoteUfis[i].CheckSum == ufi.CheckSum &&
+            st->RemoteUfis[i].Index == ufi.Index) {
+          for (ULONG j = i + 1; j < st->RemoteCount; j++) {
+            st->RemoteUfis[j - 1] = st->RemoteUfis[j];
+          }
+
+          st->RemoteCount--;
+          break;
+        }
+      }
+    }
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtGdiSetLinkedUFIs(HDC hdc, GDI_UNIVERSAL_FONT_ID *user_ufis,
+                              ULONG count)
+{
+  if (count > FONT_LINKS || (count && !user_ufis)) {
+    return FALSE;
+  }
+
+  GDI_UNIVERSAL_FONT_ID list[FONT_LINKS];
+  if (count && !NT_SUCCESS(MimeCopyFromUser(list, user_ufis,
+                                            (SIZE_T)count * sizeof(list[0])))) {
+    return FALSE;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  BOOL ok = dc != nullptr;
+  if (ok) {
+    DC_UFI_STATE *st = dc_ufi_get(hdc, TRUE);
+    if (st) {
+      st->LinkedCount = count;
+      if (count) {
+        memcpy(st->LinkedUfis, list, (SIZE_T)count * sizeof(list[0]));
+      }
+    }
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtGdiUnmapMemFont(PVOID view)
+{
+  if (!view) {
+    return FALSE;
+  }
+
+  if ((ULONG_PTR)view < 0xFFFF800000000000ULL) {
+    PVOID base = view;
+    SIZE_T zero = 0;
+    if (!NT_SUCCESS(ZwUnmapViewOfSection(NtCurrentProcess(), base))) {
+      ZwFreeVirtualMemory(NtCurrentProcess(), &base, &zero, MEM_RELEASE);
+    }
+  }
+
+  return TRUE;
+}

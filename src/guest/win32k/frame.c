@@ -2054,3 +2054,117 @@ LRESULT FrameMouse(WND *w, UINT msg, LONG hit, POINT pt)
     }
     return 0;
 }
+
+static BOOL draw_caption_impl(HWND hwnd, HDC hdc, const RECT *user_rect,
+                              HFONT font, HICON icon, PCWSTR text,
+                              ULONG text_chars, UINT flags)
+{
+  RECT r;
+  if (!user_rect || !NT_SUCCESS(MimeCopyFromUser(&r, user_rect, sizeof(r)))) {
+    W32SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  UserEnter();
+  DC *dc = DcLookup(hdc);
+  WND *w = hwnd ? WndLookup(hwnd) : nullptr;
+  BOOL ok = FALSE;
+
+  if (dc && dc->Surface) {
+    BOOLEAN active = (flags & 0x0001u) != 0;
+    BOOLEAN small_cap = (flags & 0x0002u) != 0;
+    BOOLEAN has_icon = (flags & 0x0004u) != 0;
+    BOOLEAN has_text = (flags & 0x0008u) != 0;
+    COLORREF bg =
+        MetricsSysColor(active ? COLOR_ACTIVECAPTION : COLOR_INACTIVECAPTION);
+    COLORREF fg =
+        MetricsSysColor(active ? COLOR_CAPTIONTEXT : COLOR_INACTIVECAPTIONTEXT);
+
+    BRUSH *br = GdiCreateBrush(BS_SOLID, bg, 0);
+    if (br) {
+      GdiPatBltDc(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                  PATCOPY, br);
+      GdiDeleteObject(&br->Header);
+    }
+
+    LONG x = r.left + 2;
+    LONG h = r.bottom - r.top;
+
+    if (has_icon && !small_cap) {
+      HICON use_icon = icon ? icon : (w ? WndGetIcon(w, ICON_SMALL) : nullptr);
+      if (use_icon) {
+        LONG isz = h > 4 ? h - 4 : h;
+        if (isz > 16) {
+          isz = 16;
+        }
+        CursorDrawIcon(dc, x, r.top + (h - isz) / 2, use_icon, isz, isz, 0);
+        x += isz + 4;
+      }
+    }
+
+    if (has_text) {
+      PCWSTR use_text = text;
+      ULONG use_chars = text_chars;
+      if (!use_text && w && w->Text) {
+        use_text = w->Text;
+        use_chars = w->TextLength;
+      }
+
+      if (use_text && use_chars) {
+        FONT_INSTANCE *fi = nullptr;
+        if (font) {
+          FONT *f = (FONT *)GdiLookup(font, GDI_TYPE_FONT);
+          if (f) {
+            fi = FontRealize(&f->Logical, dc->Dpi ? dc->Dpi : 96);
+          }
+        }
+        if (!fi) {
+          fi = caption_font(dc->Dpi ? dc->Dpi : 96);
+        }
+
+        if (fi) {
+          LONG tx = dc->Origin.x + x;
+          LONG ty = dc->Origin.y + r.top +
+                    (h + fi->Metrics.tmAscent - fi->Metrics.tmDescent) / 2;
+          LONG max_r = dc->Origin.x + r.right - 2;
+          if (max_r > tx) {
+            FrameDrawText(dc->Surface, nullptr, fi, tx, ty, use_text, use_chars,
+                          max_r, ColorToPixel(fg));
+          }
+        }
+      }
+    }
+
+    ok = TRUE;
+  }
+
+  UserLeave();
+  return ok;
+}
+
+BOOL NTAPI NtUserDrawCaption(HWND hwnd, HDC hdc, const RECT *rect, UINT flags)
+{
+  return draw_caption_impl(hwnd, hdc, rect, nullptr, nullptr, nullptr, 0,
+                           flags);
+}
+
+BOOL NTAPI NtUserDrawCaptionTemp(HWND hwnd, HDC hdc, const RECT *rect,
+                                 HFONT font, HICON icon,
+                                 PUNICODE_STRING user_text, UINT flags)
+{
+  PWSTR text = nullptr;
+  SIZE_T chars = 0;
+
+  if (user_text) {
+    if (!NT_SUCCESS(W32CaptureString(user_text, &text, &chars))) {
+      return FALSE;
+    }
+  }
+
+  BOOL ok = draw_caption_impl(hwnd, hdc, rect, font, icon, text, (ULONG)chars,
+                              flags);
+  if (text) {
+    W32Free(text);
+  }
+  return ok;
+}
