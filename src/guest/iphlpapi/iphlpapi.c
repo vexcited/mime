@@ -591,41 +591,37 @@ static IPH_SNAPSHOT *build(void)
         const char *kind;
         switch (l->Type) {
         case MIME_AFD_LINK_ETHERNET:
-            a->type = IF_TYPE_ETHERNET_CSMACD;
-            kind = l->Description[0] ? l->Description
-                                     : (a->hardware ? "Ethernet Network Adapter" : "Virtual Ethernet Adapter");
-            if (a->hardware) {
-                append_number(a->alias, RTL_NUMBER_OF(a->alias), L"Ethernet ", ++ethernet);
-                if (ethernet == 1)
-                    a->alias[8] = 0;
-            } else {
-                WCHAR host[20];
-                widen(host, RTL_NUMBER_OF(host), a->host);
-                _snwprintf(a->alias, RTL_NUMBER_OF(a->alias), L"vEthernet (%s)", host);
-            }
-            break;
+          a->type = IF_TYPE_ETHERNET_CSMACD;
+          kind = l->Description[0]
+            ? l->Description
+            : "Ethernet Network Adapter";
+          append_number(a->alias, RTL_NUMBER_OF(a->alias), L"Ethernet ",
+                        ++ethernet);
+          if (ethernet == 1) {
+            a->alias[8] = 0;
+          }
+          break;
         case MIME_AFD_LINK_WIRELESS:
-            a->type = IF_TYPE_IEEE80211;
-            kind = l->Description[0] ? l->Description : "Wireless Network Adapter";
-            append_number(a->alias, RTL_NUMBER_OF(a->alias), L"Wi-Fi ", ++wireless);
-            if (wireless == 1)
-                a->alias[5] = 0;
-            break;
-        case MIME_AFD_LINK_TUNNEL:
-            a->type = IF_TYPE_PROP_VIRTUAL;
-            kind = "Tunnel Adapter";
-            break;
-        case MIME_AFD_LINK_PPP:
-            a->type = IF_TYPE_PPP;
-            kind = "PPP Adapter";
-            break;
+          a->type = IF_TYPE_IEEE80211;
+          kind = l->Description[0]
+            ? l->Description
+            : "Wireless Network Adapter";
+          append_number(a->alias, RTL_NUMBER_OF(a->alias), L"Wi-Fi ",
+                        ++wireless);
+          if (wireless == 1) {
+            a->alias[5] = 0;
+          }
+          break;
         default:
-            a->type = IF_TYPE_OTHER;
-            kind = "Network Adapter";
-            break;
+          a->type = IF_TYPE_ETHERNET_CSMACD;
+          kind = l->Description[0] ? l->Description : "Network Adapter";
+          append_number(a->alias, RTL_NUMBER_OF(a->alias), L"Ethernet ",
+                        ++ethernet);
+          if (ethernet == 1) {
+            a->alias[8] = 0;
+          }
+          break;
         }
-        if (!a->alias[0])
-            widen(a->alias, RTL_NUMBER_OF(a->alias), a->host);
         /* windows numbers adapters of the same description: "#2", "#3"... */
         ULONG same = 1;
         WCHAR wide[64];
@@ -709,16 +705,28 @@ static IPH_SNAPSHOT *build(void)
     /* the host's dns servers go to the adapters with a default gateway, or else to those with an address wider
        than the link. */
     if (c) {
-        for (ULONG i = 0; i < c->Servers && i < MIME_AFD_MAX_DNS; i++) {
-            const MIME_AFD_ADDRESS *h = &c->Server[i];
-            ULONG scope = 0;
-            if (h->Family == AF_INET6)
-                memcpy(&scope, h->Data + 22, 4);
-            IphSockaddr(&s->servers[s->server_count++], h->Family,
-                        h->Family == AF_INET ? h->Data + 2 : h->Data + 6, scope);
+      for (ULONG i = 0; i < c->Servers && i < MIME_AFD_MAX_DNS; i++) {
+        const MIME_AFD_ADDRESS *h = &c->Server[i];
+        const BYTE *b = h->Family == AF_INET ? h->Data + 2 : h->Data + 6;
+        if (h->Family == AF_INET &&
+            (b[0] == 127 || !(b[0] | b[1] | b[2] | b[3]))) {
+          continue;
         }
-        memcpy(s->domain, c->Domain, sizeof(s->domain) - 1);
-        memcpy(s->search, c->Search, sizeof(s->search) - 1);
+        if (h->Family == AF_INET6) {
+          static const BYTE loop6[16] = {[15] = 1};
+          static const BYTE zero6[16] = {};
+          if (!memcmp(b, loop6, 16) || !memcmp(b, zero6, 16)) {
+            continue;
+          }
+        }
+        ULONG scope = 0;
+        if (h->Family == AF_INET6) {
+          memcpy(&scope, h->Data + 22, 4);
+        }
+        IphSockaddr(&s->servers[s->server_count++], h->Family, b, scope);
+      }
+      memcpy(s->domain, c->Domain, sizeof(s->domain) - 1);
+      memcpy(s->search, c->Search, sizeof(s->search) - 1);
     }
     BOOL any = FALSE;
     for (ULONG i = 1; i < s->adapter_count; i++) {

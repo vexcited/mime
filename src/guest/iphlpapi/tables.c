@@ -605,65 +605,135 @@ ULONG WINAPI GetIpNetTable(PMIB_IPNETTABLE table, PULONG size, BOOL order)
     return at ? NO_ERROR : ERROR_NO_DATA;
 }
 
-/*
- * there is no link layer to ask, so only the machine's own addresses resolve, to the hardware address of the adapter
- * that holds them. any other address is as unreachable as it would be after the requests went unanswered.
- */
-DWORD NETIOAPI_API_ ResolveIpNetEntry2(PMIB_IPNET_ROW2 row, const SOCKADDR_INET *source)
+static DWORD lookup_neighbor(
+  const IPH_SNAPSHOT *s, PMIB_IPNET_ROW2 row, const BYTE *wanted,
+  SIZE_T length)
 {
-    if (!row || !IphValidFamily(row->Address.si_family))
-        return ERROR_INVALID_PARAMETER;
-    const BYTE *wanted = row->Address.si_family == AF_INET ? (const BYTE *)&row->Address.Ipv4.sin_addr :
-                                                              (const BYTE *)&row->Address.Ipv6.sin6_addr;
-    SIZE_T length = row->Address.si_family == AF_INET ? 4 : 16;
-    DWORD error = ERROR_BAD_NET_NAME;
-    IPH_SNAPSHOT *s = IphAcquire();
-    for (ULONG i = 0; i < s->neighbor_count; i++) {
-        const IPH_NEIGHBOR *nb = &s->neighbors[i];
-        if (nb->family != row->Address.si_family || memcmp(nb->bytes, wanted, length))
-            continue;
-        const IPH_ADAPTER *a = IphAdapterByIndex(s, nb->index);
-        if (!a)
-            continue;
-        fill_net_row2(row, a, nb);
-        error = NO_ERROR;
-        break;
+  for (ULONG i = 0; i < s->neighbor_count; i++) {
+    const IPH_NEIGHBOR *nb = &s->neighbors[i];
+    if (nb->family != row->Address.si_family ||
+        memcmp(nb->bytes, wanted, length)) {
+      continue;
     }
-    for (ULONG i = 0; error && i < s->address_count; i++) {
-        const IPH_ADDRESS *address = &s->addresses[i];
-        if (address->family != row->Address.si_family || memcmp(address->bytes, wanted, length))
-            continue;
-        const IPH_ADAPTER *adapter = IphAdapterByIndex(s, address->index);
-        if (!adapter || !adapter->mac_length)
-            break;
-        row->InterfaceIndex = adapter->index;
-        row->InterfaceLuid = adapter->luid;
-        memcpy(row->PhysicalAddress, adapter->mac, adapter->mac_length);
-        row->PhysicalAddressLength = adapter->mac_length;
-        row->State = NlnsPermanent;
-        row->Flags = 0;
-        error = NO_ERROR;
-        break;
+    const IPH_ADAPTER *a = IphAdapterByIndex(s, nb->index);
+    if (!a) {
+      continue;
     }
-    IphRelease(s);
-    return error;
+    fill_net_row2(row, a, nb);
+    return NO_ERROR;
+  }
+  for (ULONG i = 0; i < s->address_count; i++) {
+    const IPH_ADDRESS *address = &s->addresses[i];
+    if (address->family != row->Address.si_family ||
+        memcmp(address->bytes, wanted, length)) {
+      continue;
+    }
+    const IPH_ADAPTER *adapter = IphAdapterByIndex(s, address->index);
+    if (!adapter || !adapter->mac_length) {
+      break;
+    }
+    row->InterfaceIndex = adapter->index;
+    row->InterfaceLuid = adapter->luid;
+    memcpy(row->PhysicalAddress, adapter->mac, adapter->mac_length);
+    row->PhysicalAddressLength = adapter->mac_length;
+    row->State = NlnsPermanent;
+    row->Flags = 0;
+    return NO_ERROR;
+  }
+  return ERROR_BAD_NET_NAME;
 }
 
-DWORD WINAPI SendARP(ULONG destination, ULONG source, PVOID address, PULONG length)
+static void probe_host_neighbor(const SOCKADDR_INET *dst)
 {
-    MIB_IPNET_ROW2 row = {};
-    row.Address.Ipv4.sin_family = AF_INET;
-    row.Address.Ipv4.sin_addr.S_un.S_addr = destination;
-    DWORD error = ResolveIpNetEntry2(&row, nullptr);
-    if (!error && row.PhysicalAddressLength > *length)
-        error = ERROR_BUFFER_OVERFLOW;
-    if (error) {
-        *length = 0;
-        return error;
+  typedef int (WINAPI *WSASTARTUP_FN)(WORD, void *);
+  typedef int (WINAPI *WSACLEANUP_FN)(void);
+  typedef UINT_PTR (WINAPI *SOCKET_FN)(int, int, int);
+  typedef int (WINAPI *SENDTO_FN)(
+    UINT_PTR, const char *, int, int, const void *, int);
+  typedef int (WINAPI *CLOSESOCKET_FN)(UINT_PTR);
+  HMODULE ws2 = LoadLibraryW(L"ws2_32.dll");
+  if (!ws2) {
+    return;
+  }
+  WSASTARTUP_FN fn_startup =
+    (WSASTARTUP_FN)(void *)GetProcAddress(ws2, "WSAStartup");
+  WSACLEANUP_FN fn_cleanup =
+    (WSACLEANUP_FN)(void *)GetProcAddress(ws2, "WSACleanup");
+  SOCKET_FN fn_socket = (SOCKET_FN)(void *)GetProcAddress(ws2, "socket");
+  SENDTO_FN fn_sendto = (SENDTO_FN)(void *)GetProcAddress(ws2, "sendto");
+  CLOSESOCKET_FN fn_close =
+    (CLOSESOCKET_FN)(void *)GetProcAddress(ws2, "closesocket");
+  if (fn_startup && fn_cleanup && fn_socket && fn_sendto && fn_close) {
+    BYTE wsa_buf[512] = {};
+    if (fn_startup(0x0202, wsa_buf) == 0) {
+      SOCKADDR_INET target = *dst;
+      int sa_len = target.si_family == AF_INET
+        ? (int)sizeof(target.Ipv4)
+        : (int)sizeof(target.Ipv6);
+      if (target.si_family == AF_INET) {
+        target.Ipv4.sin_port = 0x0900;
+      }
+      else {
+        target.Ipv6.sin6_port = 0x0900;
+      }
+      UINT_PTR sock = fn_socket(target.si_family, 2, 17);
+      if (sock != ~(UINT_PTR)0) {
+        char byte = 0;
+        fn_sendto(sock, &byte, 1, 0, &target, sa_len);
+        fn_close(sock);
+      }
+      fn_cleanup();
     }
-    memcpy(address, row.PhysicalAddress, row.PhysicalAddressLength);
-    *length = row.PhysicalAddressLength;
-    return NO_ERROR;
+  }
+  FreeLibrary(ws2);
+}
+
+DWORD NETIOAPI_API_ ResolveIpNetEntry2(
+  PMIB_IPNET_ROW2 row, const SOCKADDR_INET *source)
+{
+  (void)source;
+  if (!row || !IphValidFamily(row->Address.si_family)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  const BYTE *wanted = row->Address.si_family == AF_INET
+    ? (const BYTE *)&row->Address.Ipv4.sin_addr
+    : (const BYTE *)&row->Address.Ipv6.sin6_addr;
+  SIZE_T length = row->Address.si_family == AF_INET ? 4 : 16;
+  IPH_SNAPSHOT *s = IphAcquire();
+  DWORD error = lookup_neighbor(s, row, wanted, length);
+  IphRelease(s);
+  if (error) {
+    probe_host_neighbor(&row->Address);
+    for (int attempt = 0; attempt < 2 && error; attempt++) {
+      Sleep(35);
+      s = IphFresh();
+      error = lookup_neighbor(s, row, wanted, length);
+      IphRelease(s);
+    }
+  }
+  return error;
+}
+
+DWORD WINAPI SendARP(
+  ULONG destination, ULONG source, PVOID address, PULONG length)
+{
+  if (!address || !length) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  MIB_IPNET_ROW2 row = {};
+  row.Address.Ipv4.sin_family = AF_INET;
+  row.Address.Ipv4.sin_addr.S_un.S_addr = destination;
+  DWORD error = ResolveIpNetEntry2(&row, nullptr);
+  if (!error && row.PhysicalAddressLength > *length) {
+    error = ERROR_BUFFER_OVERFLOW;
+  }
+  if (error) {
+    *length = 0;
+    return error;
+  }
+  memcpy(address, row.PhysicalAddress, row.PhysicalAddressLength);
+  *length = row.PhysicalAddressLength;
+  return NO_ERROR;
 }
 
 /*

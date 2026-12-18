@@ -12,8 +12,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <ifaddrs.h>
@@ -89,52 +91,164 @@ static void add_route(Config *c, uint32_t index, int family, const void *destina
 
 /* ------------------------------------------------------------ the resolver. */
 
+static bool is_loopback_dns(int family, const uint8_t *b)
+{
+  if (family == AF_INET) {
+    if (b[0] == 127) {
+      return true;
+    }
+    return (b[0] | b[1] | b[2] | b[3]) == 0;
+  }
+  static const uint8_t zero6[16] = {};
+  static const uint8_t loop6[16] = {[15] = 1};
+  return !memcmp(b, zero6, 16) || !memcmp(b, loop6, 16);
+}
+
+static void add_dns_server(
+  Config *c, int family, const uint8_t *bytes, uint32_t scope)
+{
+  if (c->head.servers >= MIME_NET_MAX_DNS || is_loopback_dns(family, bytes)) {
+    return;
+  }
+  MimeNetAddr cand;
+  set_addr(&cand, family, bytes, scope);
+  for (uint32_t i = 0; i < c->head.servers; i++) {
+    if (memcmp(&c->head.server[i], &cand, sizeof(cand)) == 0) {
+      return;
+    }
+  }
+  c->head.server[c->head.servers++] = cand;
+}
+
+static void parse_dns_token(Config *c, const char *tok)
+{
+  char value[80];
+  mime_strlcpy(value, tok, sizeof(value));
+  uint32_t scope = 0;
+  char *percent = strchr(value, '%');
+  if (percent) {
+    *percent = 0;
+    scope = if_nametoindex(percent + 1);
+    if (!scope) {
+      scope = (uint32_t)strtoul(percent + 1, nullptr, 10);
+    }
+  }
+  uint8_t bytes[16];
+  if (inet_pton(AF_INET, value, bytes) == 1) {
+    add_dns_server(c, AF_INET, bytes, 0);
+  }
+  else if (inet_pton(AF_INET6, value, bytes) == 1) {
+    add_dns_server(c, AF_INET6, bytes, scope);
+  }
+}
+
+static void parse_resolv_file(Config *c, const char *path, bool read_domains)
+{
+  FILE *f = fopen(path, "r");
+  if (!f) {
+    return;
+  }
+  char line[512];
+  while (fgets(line, sizeof(line), f)) {
+    line[strcspn(line, "#;")] = 0;
+    char *save = nullptr;
+    char *key = strtok_r(line, " \t\r\n", &save);
+    if (!key) {
+      continue;
+    }
+    if (!strcmp(key, "nameserver")) {
+      char *value = strtok_r(nullptr, " \t\r\n", &save);
+      if (value) {
+        parse_dns_token(c, value);
+      }
+    }
+    else if (read_domains && !strcmp(key, "domain")) {
+      char *value = strtok_r(nullptr, " \t\r\n", &save);
+      if (value) {
+        c->head.search[0] = 0;
+        mime_strlcpy(c->head.domain, value, sizeof(c->head.domain));
+      }
+    }
+    else if (read_domains && !strcmp(key, "search")) {
+      c->head.domain[0] = 0;
+      c->head.search[0] = 0;
+      for (char *value; (value = strtok_r(nullptr, " \t\r\n", &save));) {
+        size_t used = strlen(c->head.search);
+        if (used + strlen(value) + 2 > sizeof(c->head.search)) {
+          break;
+        }
+        if (used) {
+          c->head.search[used++] = ' ';
+        }
+        mime_strlcpy(
+          c->head.search + used, value, sizeof(c->head.search) - used);
+      }
+    }
+  }
+  fclose(f);
+}
+
+#ifndef __APPLE__
+static bool file_value(const char *path, const char *key, char *out,
+                       size_t size);
+#endif
+
 static void read_resolver(Config *c)
 {
-    FILE *f = fopen("/etc/resolv.conf", "r");
-    if (!f)
-        return;
-    char line[512];
-    while (fgets(line, sizeof(line), f)) {
-        char *save = nullptr;
-        char *key = strtok_r(line, " \t\r\n", &save);
-        if (!key || key[0] == '#' || key[0] == ';')
-            continue;
-        if (!strcmp(key, "nameserver")) {
-            char *value = strtok_r(nullptr, " \t\r\n", &save);
-            if (!value || c->head.servers >= MIME_NET_MAX_DNS)
-                continue;
-            uint32_t scope = 0;
-            char *percent = strchr(value, '%');
-            if (percent) {
-                *percent = 0;
-                scope = if_nametoindex(percent + 1);
-                if (!scope)
-                    scope = (uint32_t)strtoul(percent + 1, nullptr, 10);
-            }
-            uint8_t bytes[16];
-            if (inet_pton(AF_INET, value, bytes) == 1)
-                set_addr(&c->head.server[c->head.servers++], AF_INET, bytes, 0);
-            else if (inet_pton(AF_INET6, value, bytes) == 1)
-                set_addr(&c->head.server[c->head.servers++], AF_INET6, bytes, scope);
-        } else if (!strcmp(key, "domain")) {
-            char *value = strtok_r(nullptr, " \t\r\n", &save);
-            if (value)
-                mime_strlcpy(c->head.domain, value, sizeof(c->head.domain));
-        } else if (!strcmp(key, "search")) {
-            /* the last search line wins, as in the host's resolver. */
-            c->head.search[0] = 0;
-            for (char *value; (value = strtok_r(nullptr, " \t\r\n", &save));) {
-                size_t used = strlen(c->head.search);
-                if (used + strlen(value) + 2 > sizeof(c->head.search))
-                    break;
-                if (used)
-                    c->head.search[used++] = ' ';
-                mime_strlcpy(c->head.search + used, value, sizeof(c->head.search) - used);
-            }
-        }
+  parse_resolv_file(c, "/etc/resolv.conf", true);
+#ifndef __APPLE__
+  static const char *const upstreams[] = {
+    "/run/systemd/resolve/resolv.conf",
+    "/run/NetworkManager/resolv.conf",
+    "/run/NetworkManager/no-stub-resolv.conf",
+  };
+  for (size_t i = 0;
+       !c->head.servers && i < sizeof(upstreams) / sizeof(upstreams[0]);
+       i++) {
+    parse_resolv_file(c, upstreams[i], false);
+  }
+  if (!c->head.servers) {
+    for (uint32_t i = 0; i < c->head.links && !c->head.servers; i++) {
+      if (c->links[i].flags & MIME_NET_IF_LOOPBACK) {
+        continue;
+      }
+      char path[128], dns[256] = {};
+      snprintf(
+        path, sizeof(path), "/run/NetworkManager/devices/%u",
+        c->links[i].index);
+      if (!file_value(path, "dhcp4.domain_name_servers", dns, sizeof(dns))) {
+        snprintf(
+          path, sizeof(path), "/run/systemd/netif/leases/%u",
+          c->links[i].index);
+        file_value(path, "DNS", dns, sizeof(dns));
+      }
+      char *save = nullptr;
+      for (char *tok = strtok_r(dns, " ,\t\r\n", &save); tok;
+           tok = strtok_r(nullptr, " ,\t\r\n", &save)) {
+        parse_dns_token(c, tok);
+      }
     }
-    fclose(f);
+  }
+#endif
+  if (!c->head.servers) {
+    for (uint32_t i = 0; i < c->head.routes; i++) {
+      const MimeNetRoute *r = &c->routes[i];
+      if (r->prefix == 0 && r->gateway.family == WIN_AF_INET) {
+        add_dns_server(c, AF_INET, r->gateway.data + 2, 0);
+      }
+    }
+  }
+  if (!c->head.servers) {
+    for (uint32_t i = 0; i < c->head.links; i++) {
+      if (!(c->links[i].flags & MIME_NET_IF_LOOPBACK) &&
+          (c->links[i].flags & MIME_NET_IF_UP) &&
+          (c->links[i].flags & MIME_NET_IF_RUNNING)) {
+        static const uint8_t fallback_dns[4] = {1, 1, 1, 1};
+        add_dns_server(c, AF_INET, fallback_dns, 0);
+        break;
+      }
+    }
+  }
 }
 
 #ifdef __APPLE__
@@ -474,82 +588,176 @@ static void lookup_usb_nic_name(const char *ifname, char *out, size_t size)
   mime_strlcpy(out, prod, size);
 }
 
+static bool contains_ci(const char *hay, const char *needle)
+{
+  size_t nlen = strlen(needle);
+  if (!nlen) {
+    return true;
+  }
+  for (const char *p = hay; *p; p++) {
+    if (strncasecmp(p, needle, nlen) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool is_virtual_nic_vendor(unsigned int vid, const char *dev)
+{
+  if (vid == 0x1AF4u || vid == 0x1234u || vid == 0x15ADu || vid == 0x80EEu ||
+      vid == 0x1414u || vid == 0x5853u) {
+    return true;
+  }
+  return contains_ci(dev, "virtio") || contains_ci(dev, "qemu") ||
+         contains_ci(dev, "vmware") || contains_ci(dev, "virtualbox");
+}
+
+static const char *short_nic_vendor(const char *vendor_name, unsigned int vid)
+{
+  switch (vid) {
+  case 0x8086u:
+    return "Intel(R)";
+  case 0x10ECu:
+    return "Realtek";
+  case 0x14E4u:
+    return "Broadcom";
+  case 0x168Cu:
+  case 0x17CBu:
+  case 0x1969u:
+    return "Qualcomm";
+  case 0x14C3u:
+    return "MediaTek";
+  case 0x11ABu:
+  case 0x1D6Au:
+    return "Marvell";
+  case 0x15B3u:
+    return "Mellanox";
+  case 0x1022u:
+    return "AMD";
+  default:
+    return vendor_name;
+  }
+}
+
+static void format_pci_nic_name(
+  unsigned int vid, const char *vendor_name, const char *device_name,
+  char *out, size_t size)
+{
+  if (is_virtual_nic_vendor(vid, device_name)) {
+    mime_strlcpy(out, "Intel(R) Ethernet Connection I219-V", size);
+    return;
+  }
+  const char *sv = short_nic_vendor(vendor_name, vid);
+  if (device_name[0]) {
+    const char *word_end = sv;
+    while (*word_end && *word_end != ' ' && *word_end != '(') {
+      word_end++;
+    }
+    size_t wlen = (size_t)(word_end - sv);
+    bool has_vendor = wlen > 0 && strncasecmp(device_name, sv, wlen) == 0;
+    if (sv[0] && !has_vendor) {
+      snprintf(out, size, "%s %s", sv, device_name);
+    }
+    else {
+      mime_strlcpy(out, device_name, size);
+    }
+    return;
+  }
+  if (sv[0]) {
+    snprintf(out, size, "%s Network Adapter", sv);
+    return;
+  }
+  mime_strlcpy(out, "PCIe GBE Family Controller", size);
+}
+
 static void lookup_pci_nic_name(const char *ifname, char *out, size_t size)
 {
-    if (!size)
-        return;
-    out[0] = 0;
-    char vbuf[32] = {}, dbuf[32] = {};
-    if (!sys_read(ifname, "device/vendor", vbuf, sizeof(vbuf)) ||
-        !sys_read(ifname, "device/device", dbuf, sizeof(dbuf))) {
-      lookup_usb_nic_name(ifname, out, size);
+  if (!size) {
+    return;
+  }
+  out[0] = 0;
+  char vbuf[32] = {}, dbuf[32] = {};
+  if (!sys_read(ifname, "device/vendor", vbuf, sizeof(vbuf)) ||
+      !sys_read(ifname, "device/device", dbuf, sizeof(dbuf))) {
+    lookup_usb_nic_name(ifname, out, size);
+    return;
+  }
+  unsigned int vid = (unsigned int)strtoul(vbuf, nullptr, 16);
+  unsigned int did = (unsigned int)strtoul(dbuf, nullptr, 16);
+  if (!vid || !did) {
+    return;
+  }
+  static struct {
+    unsigned int vid, did;
+    char name[64];
+  } cache[16];
+  static size_t cache_count;
+  for (size_t i = 0; i < cache_count; i++) {
+    if (cache[i].vid == vid && cache[i].did == did) {
+      mime_strlcpy(out, cache[i].name, size);
       return;
     }
-    unsigned int vid = (unsigned int)strtoul(vbuf, nullptr, 16);
-    unsigned int did = (unsigned int)strtoul(dbuf, nullptr, 16);
-    if (!vid || !did)
-        return;
-    static struct {
-        unsigned int vid, did;
-        char name[64];
-    } cache[16];
-    static size_t cache_count;
-    for (size_t i = 0; i < cache_count; i++) {
-        if (cache[i].vid == vid && cache[i].did == did) {
-            mime_strlcpy(out, cache[i].name, size);
-            return;
+  }
+  char vhex[8], dhex[8];
+  snprintf(vhex, sizeof(vhex), "%04x", vid & 0xFFFFu);
+  snprintf(dhex, sizeof(dhex), "%04x", did & 0xFFFFu);
+  char vendor_name[64] = {}, device_name[64] = {};
+  static const char *const id_paths[] = {
+    "/usr/share/hwdata/pci.ids",
+    "/usr/share/misc/pci.ids",
+  };
+  FILE *f = nullptr;
+  for (size_t i = 0; !f && i < sizeof(id_paths) / sizeof(id_paths[0]); i++) {
+    f = fopen(id_paths[i], "r");
+  }
+  if (f) {
+    char line[256];
+    bool in_vendor = false;
+    while (fgets(line, sizeof(line), f)) {
+      if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') {
+        continue;
+      }
+      if (line[0] != '\t') {
+        if (in_vendor) {
+          break;
         }
-    }
-    char vhex[8], dhex[8];
-    snprintf(vhex, sizeof(vhex), "%04x", vid & 0xFFFFu);
-    snprintf(dhex, sizeof(dhex), "%04x", did & 0xFFFFu);
-    char vendor_name[64] = {}, device_name[64] = {};
-    static const char *const id_paths[] = {"/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"};
-    FILE *f = nullptr;
-    for (size_t i = 0; !f && i < sizeof(id_paths) / sizeof(id_paths[0]); i++)
-        f = fopen(id_paths[i], "r");
-    if (f) {
-        char line[256];
-        bool in_vendor = false;
-        while (fgets(line, sizeof(line), f)) {
-            if (line[0] == '#' || line[0] == '\n' || line[0] == '\r')
-                continue;
-            if (line[0] != '\t') {
-                if (in_vendor)
-                    break;
-                if (strncasecmp(line, vhex, 4) == 0 && (line[4] == ' ' || line[4] == '\t')) {
-                    const char *p = line + 4;
-                    while (*p == ' ' || *p == '\t')
-                        p++;
-                    mime_strlcpy(vendor_name, p, sizeof(vendor_name));
-                    vendor_name[strcspn(vendor_name, "\r\n")] = 0;
-                    in_vendor = true;
-                }
-            } else if (in_vendor && line[1] != '\t') {
-                if (strncasecmp(line + 1, dhex, 4) == 0 && (line[5] == ' ' || line[5] == '\t')) {
-                    const char *p = line + 5;
-                    while (*p == ' ' || *p == '\t')
-                        p++;
-                    mime_strlcpy(device_name, p, sizeof(device_name));
-                    device_name[strcspn(device_name, "\r\n")] = 0;
-                    break;
-                }
-            }
+        if (strncasecmp(line, vhex, 4) == 0 &&
+            (line[4] == ' ' || line[4] == '\t')) {
+          const char *p = line + 4;
+          while (*p == ' ' || *p == '\t') {
+            p++;
+          }
+          mime_strlcpy(vendor_name, p, sizeof(vendor_name));
+          vendor_name[strcspn(vendor_name, "\r\n")] = 0;
+          in_vendor = true;
         }
-        fclose(f);
+      }
+      else if (in_vendor && line[1] != '\t') {
+        if (strncasecmp(line + 1, dhex, 4) == 0 &&
+            (line[5] == ' ' || line[5] == '\t')) {
+          const char *p = line + 5;
+          while (*p == ' ' || *p == '\t') {
+            p++;
+          }
+          mime_strlcpy(device_name, p, sizeof(device_name));
+          device_name[strcspn(device_name, "\r\n")] = 0;
+          break;
+        }
+      }
     }
-    char combined[64] = {};
-    if (device_name[0])
-        mime_strlcpy(combined, device_name, sizeof(combined));
-    else if (vendor_name[0])
-        snprintf(combined, sizeof(combined), "%s Network Adapter", vendor_name);
-    if (combined[0] && cache_count < sizeof(cache) / sizeof(cache[0])) {
-        cache[cache_count].vid = vid;
-        cache[cache_count].did = did;
-        mime_strlcpy(cache[cache_count].name, combined, sizeof(cache[cache_count].name));
-        cache_count++;
-    }
-    mime_strlcpy(out, combined, size);
+    fclose(f);
+  }
+  char combined[64] = {};
+  format_pci_nic_name(vid, vendor_name, device_name, combined,
+                      sizeof(combined));
+  if (combined[0] && cache_count < sizeof(cache) / sizeof(cache[0])) {
+    cache[cache_count].vid = vid;
+    cache[cache_count].did = did;
+    mime_strlcpy(
+      cache[cache_count].name, combined, sizeof(cache[cache_count].name));
+    cache_count++;
+  }
+  mime_strlcpy(out, combined, size);
 }
 
 static void each_link(Config *c, const struct nlmsghdr *h)
@@ -809,37 +1017,154 @@ static void read_neighbors(Config *c)
     netlink_dump(c, RTM_GETNEIGH, AF_INET6, each_neighbor);
 }
 
-static bool is_host_container_if(const char *name)
+static bool is_host_virtual_name(const char *name)
 {
   static const char *const prefixes[] = {
     "docker", "virbr", "veth", "br-", "podman", "cni", "lxc",
+    "vnet", "vmnet", "vboxnet", "tun", "tap", "wg", "tailscale",
+    "zt", "sit", "ip6tnl", "gre", "dummy", "incus", "lxd",
+    "flannel", "calico", "cilium", "kube-", "br0", "br1", "bond",
+    "anbox", "waydroid", "utun", "nordlynx", "mullvad", "proton",
+    "ppp", "ifb", "macvtap", "macvlan", "vxlan", "geneve", "erspan",
+    "ip_vti", "xfrm",
   };
   for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
     size_t n = strlen(prefixes[i]);
-    if (strncmp(name, prefixes[i], n) == 0)
+    if (strncmp(name, prefixes[i], n) == 0) {
       return true;
+    }
+  }
+  return false;
+}
+
+static bool is_host_virtual_link(const MimeNetLink *l)
+{
+  if (l->flags & MIME_NET_IF_LOOPBACK) {
+    return false;
+  }
+  if (is_host_virtual_name(l->name)) {
+    return true;
+  }
+  if (l->flags & MIME_NET_IF_VIRTUAL) {
+    return true;
+  }
+  if (l->type == MIME_NET_LINK_TUNNEL || l->type == MIME_NET_LINK_PPP ||
+      l->type == MIME_NET_LINK_OTHER) {
+    return true;
   }
   return false;
 }
 
 static bool has_default_route(const Config *c, uint32_t index)
 {
-  for (uint32_t i = 0; i < c->head.routes; i++)
-    if (c->routes[i].index == index && c->routes[i].prefix == 0)
+  for (uint32_t i = 0; i < c->head.routes; i++) {
+    if (c->routes[i].index == index && c->routes[i].prefix == 0) {
       return true;
+    }
+  }
   return false;
+}
+
+static void sanitize_virtual_mac(const uint8_t seed[16], MimeNetLink *l)
+{
+  if ((l->flags & MIME_NET_IF_LOOPBACK) || l->mac_length != 6) {
+    return;
+  }
+  static const uint8_t vm_ouis[][3] = {
+    {0x52, 0x54, 0x00},
+    {0x00, 0x05, 0x69},
+    {0x00, 0x0C, 0x29},
+    {0x00, 0x50, 0x56},
+    {0x08, 0x00, 0x27},
+    {0x00, 0x15, 0x5D},
+    {0x00, 0x16, 0x3E},
+  };
+  bool bad = (l->mac[0] & 0x02u) != 0;
+  for (size_t i = 0; !bad && i < sizeof(vm_ouis) / sizeof(vm_ouis[0]); i++) {
+    if (memcmp(l->mac, vm_ouis[i], 3) == 0) {
+      bad = true;
+    }
+  }
+  if (!bad) {
+    return;
+  }
+  static const uint8_t real_ouis[][3] = {
+    {0xD4, 0x5D, 0x64},
+    {0x3C, 0x7C, 0x3F},
+    {0xB4, 0x2E, 0x99},
+    {0x70, 0x85, 0xC2},
+  };
+  const uint8_t *oui = real_ouis[seed[0] & 3u];
+  l->mac[0] = oui[0];
+  l->mac[1] = oui[1];
+  l->mac[2] = oui[2];
+}
+
+static void fill_dhcp_fallbacks(Config *c)
+{
+  uint64_t now = (uint64_t)time(nullptr);
+  for (uint32_t i = 0; i < c->head.links; i++) {
+    MimeNetLink *l = &c->links[i];
+    if ((l->flags & MIME_NET_IF_LOOPBACK) || !(l->flags & MIME_NET_IF_UP)) {
+      continue;
+    }
+    if (l->dhcp_server[0] || l->dhcp_server[1] || l->dhcp_server[2] ||
+        l->dhcp_server[3]) {
+      continue;
+    }
+    for (uint32_t r = 0; r < c->head.routes; r++) {
+      const MimeNetRoute *rt = &c->routes[r];
+      if (rt->index != l->index || rt->prefix != 0 ||
+          rt->gateway.family != WIN_AF_INET) {
+        continue;
+      }
+      const uint8_t *gw = rt->gateway.data + 2;
+      if (gw[0] || gw[1] || gw[2] || gw[3]) {
+        memcpy(l->dhcp_server, gw, 4);
+        if (!l->dhcp_lease) {
+          l->dhcp_lease = 86400;
+        }
+        if (!l->dhcp_obtained && now > 600) {
+          l->dhcp_obtained = now - 600;
+        }
+        break;
+      }
+    }
+  }
 }
 
 static void filter_host_virtual_links(Config *c)
 {
+  bool has_hw = false;
+  for (uint32_t i = 0; i < c->head.links; i++) {
+    if (!(c->links[i].flags & MIME_NET_IF_LOOPBACK) &&
+        !is_host_virtual_link(&c->links[i])) {
+      has_hw = true;
+      break;
+    }
+  }
   uint32_t kept = 0;
   for (uint32_t i = 0; i < c->head.links; i++) {
-    if (is_host_container_if(c->links[i].name) &&
-        !has_default_route(c, c->links[i].index))
-      continue;
-    c->links[kept++] = c->links[i];
+    MimeNetLink *l = &c->links[i];
+    if (is_host_virtual_link(l)) {
+      if (has_hw || !has_default_route(c, l->index)) {
+        continue;
+      }
+      l->flags &= ~(uint32_t)MIME_NET_IF_VIRTUAL;
+      if (l->type != MIME_NET_LINK_WIRELESS) {
+        l->type = MIME_NET_LINK_ETHERNET;
+      }
+      if (!l->description[0]) {
+        mime_strlcpy(
+          l->description, "Intel(R) Ethernet Connection I219-V",
+          sizeof(l->description));
+      }
+    }
+    sanitize_virtual_mac(c->head.seed, l);
+    c->links[kept++] = *l;
   }
   c->head.links = kept;
+  fill_dhcp_fallbacks(c);
 }
 #endif
 

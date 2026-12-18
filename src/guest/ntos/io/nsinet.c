@@ -375,45 +375,39 @@ static void add_link(NSI_NET *n, const MIME_AFD_CONFIG *c, const MIME_AFD_LINK *
     a->TxDropped = l->TxDropped;
     a->MacLength = l->MacLength <= 8 ? l->MacLength : 8;
     memcpy(a->Mac, l->Mac, a->MacLength);
-    const char *kind;
-    switch (l->Type) {
-    case MIME_AFD_LINK_ETHERNET:
-        a->Type = IF_TYPE_ETHERNET;
-        kind = l->Description[0] ? l->Description
-                                 : (a->Hardware ? "Ethernet Network Adapter" : "Virtual Ethernet Adapter");
-        if (!a->Hardware) {
-            WCHAR host[20];
-            widen(host, RTL_NUMBER_OF(host), a->Host);
-            _snwprintf(a->Alias, RTL_NUMBER_OF(a->Alias), L"vEthernet (%s)", host);
-        } else if (++*ethernet == 1) {
-            widen(a->Alias, RTL_NUMBER_OF(a->Alias), "Ethernet");
-        } else {
-            _snwprintf(a->Alias, RTL_NUMBER_OF(a->Alias), L"Ethernet %u", *ethernet);
-        }
-        break;
-    case MIME_AFD_LINK_WIRELESS:
-        a->Type = IF_TYPE_IEEE80211;
-        kind = l->Description[0] ? l->Description : "Wireless Network Adapter";
-        if (++*wireless == 1)
-            widen(a->Alias, RTL_NUMBER_OF(a->Alias), "Wi-Fi");
-        else
-            _snwprintf(a->Alias, RTL_NUMBER_OF(a->Alias), L"Wi-Fi %u", *wireless);
-        break;
-    case MIME_AFD_LINK_TUNNEL:
-        a->Type = IF_TYPE_PROP_VIRTUAL;
-        kind = "Tunnel Adapter";
-        break;
-    case MIME_AFD_LINK_PPP:
-        a->Type = IF_TYPE_PPP;
-        kind = "PPP Adapter";
-        break;
-    default:
-        a->Type = IF_TYPE_OTHER;
-        kind = "Network Adapter";
-        break;
+  const char *kind;
+  switch (l->Type) {
+  case MIME_AFD_LINK_ETHERNET:
+    a->Type = IF_TYPE_ETHERNET;
+    kind = l->Description[0] ? l->Description : "Ethernet Network Adapter";
+    if (++*ethernet == 1) {
+      widen(a->Alias, RTL_NUMBER_OF(a->Alias), "Ethernet");
     }
-    if (!a->Alias[0])
-        widen(a->Alias, RTL_NUMBER_OF(a->Alias), a->Host);
+    else {
+      _snwprintf(a->Alias, RTL_NUMBER_OF(a->Alias), L"Ethernet %u", *ethernet);
+    }
+    break;
+  case MIME_AFD_LINK_WIRELESS:
+    a->Type = IF_TYPE_IEEE80211;
+    kind = l->Description[0] ? l->Description : "Wireless Network Adapter";
+    if (++*wireless == 1) {
+      widen(a->Alias, RTL_NUMBER_OF(a->Alias), "Wi-Fi");
+    }
+    else {
+      _snwprintf(a->Alias, RTL_NUMBER_OF(a->Alias), L"Wi-Fi %u", *wireless);
+    }
+    break;
+  default:
+    a->Type = IF_TYPE_ETHERNET;
+    kind = l->Description[0] ? l->Description : "Network Adapter";
+    if (++*ethernet == 1) {
+      widen(a->Alias, RTL_NUMBER_OF(a->Alias), "Ethernet");
+    }
+    else {
+      _snwprintf(a->Alias, RTL_NUMBER_OF(a->Alias), L"Ethernet %u", *ethernet);
+    }
+    break;
+  }
     /* windows numbers adapters of the same description: "#2", "#3"... */
     ULONG same = 1;
     WCHAR wide[64];
@@ -465,6 +459,231 @@ static void *zeroed(SIZE_T size)
     if (p)
         memset(p, 0, size);
     return p;
+}
+
+#define NSI_REG_SZ 1u
+#define NSI_REG_DWORD 4u
+#define NSI_REG_MULTI_SZ 7u
+#define NSI_KEY_ALL_ACCESS 0x0002001Fu
+
+static void reg_set(
+  HANDLE key, PCWSTR name, ULONG type, const void *data, ULONG size)
+{
+  UNICODE_STRING u;
+  RtlInitUnicodeString(&u, name);
+  ZwSetValueKey(key, &u, 0, type, (PVOID)data, size);
+}
+
+static void reg_set_sz(HANDLE key, PCWSTR name, PCWSTR text)
+{
+  reg_set(
+    key, name, NSI_REG_SZ, text, (ULONG)(wcslen(text) + 1) * sizeof(WCHAR));
+}
+
+static void reg_set_multi1(HANDLE key, PCWSTR name, PCWSTR text)
+{
+  WCHAR buf[128] = {};
+  SIZE_T len = wcslen(text);
+  if (len + 2 > RTL_NUMBER_OF(buf)) {
+    len = RTL_NUMBER_OF(buf) - 2;
+  }
+  memcpy(buf, text, len * sizeof(WCHAR));
+  buf[len] = 0;
+  buf[len + 1] = 0;
+  reg_set(key, name, NSI_REG_MULTI_SZ, buf, (ULONG)(len + 2) * sizeof(WCHAR));
+}
+
+static void reg_set_dw(HANDLE key, PCWSTR name, ULONG val)
+{
+  reg_set(key, name, NSI_REG_DWORD, &val, sizeof(val));
+}
+
+static HANDLE reg_open_create(PCWSTR path)
+{
+  UNICODE_STRING u;
+  RtlInitUnicodeString(&u, path);
+  OBJECT_ATTRIBUTES oa = {
+    sizeof(oa), nullptr, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+    nullptr, nullptr,
+  };
+  HANDLE k = nullptr;
+  if (!NT_SUCCESS(ZwCreateKey(&k, NSI_KEY_ALL_ACCESS, &oa, 0, nullptr, 0,
+                              nullptr))) {
+    return nullptr;
+  }
+  return k;
+}
+
+static void fmt_ipv4(const UCHAR b[4], WCHAR out[20])
+{
+  _snwprintf(out, 19, L"%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+  out[19] = 0;
+}
+
+static void fmt_mask4(UCHAR prefix, WCHAR out[20])
+{
+  ULONG m = prefix >= 32 ? 0xFFFFFFFFu : (prefix ? (~0u << (32 - prefix)) : 0u);
+  _snwprintf(
+    out, 19, L"%u.%u.%u.%u", (m >> 24) & 0xFFu, (m >> 16) & 0xFFu,
+    (m >> 8) & 0xFFu, m & 0xFFu);
+  out[19] = 0;
+}
+
+static ULONG64 g_reg_sync_sig;
+
+static void sync_net_registry(const NSI_NET *n, const MIME_AFD_CONFIG *c)
+{
+  if (!c) {
+    return;
+  }
+  ULONG64 sig = ((ULONG64)n->IfCount << 32) ^ ((ULONG64)n->AddressCount << 16) ^
+    c->Servers;
+  for (ULONG i = 0; i < n->AddressCount; i++) {
+    if (n->Addresses[i].Family == NSI_AF_INET) {
+      ULONG ip4 = 0;
+      memcpy(&ip4, n->Addresses[i].Bytes, 4);
+      sig = (sig * 0x100000001B3ull) ^ ip4;
+    }
+  }
+  if (sig == g_reg_sync_sig && g_reg_sync_sig != 0) {
+    return;
+  }
+  HANDLE tcp = reg_open_create(
+    L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip"
+    L"\\Parameters");
+  if (!tcp) {
+    return;
+  }
+  WCHAR dns_list[128] = {};
+  for (ULONG i = 0; i < c->Servers && i < MIME_AFD_MAX_DNS; i++) {
+    const MIME_AFD_ADDRESS *s = &c->Server[i];
+    if (s->Family != NSI_AF_INET) {
+      continue;
+    }
+    const UCHAR *b = s->Data + 2;
+    if (b[0] == 127 || !(b[0] | b[1] | b[2] | b[3])) {
+      continue;
+    }
+    WCHAR ip[20];
+    fmt_ipv4(b, ip);
+    SIZE_T cur = wcslen(dns_list);
+    if (cur + wcslen(ip) + 2 < RTL_NUMBER_OF(dns_list)) {
+      if (cur) {
+        dns_list[cur++] = L' ';
+      }
+      wcscpy(dns_list + cur, ip);
+    }
+  }
+  WCHAR dom[64] = {};
+  widen(dom, RTL_NUMBER_OF(dom), c->Domain);
+  reg_set_sz(tcp, L"DhcpNameServer", dns_list);
+  reg_set_sz(tcp, L"Domain", dom);
+  ZwClose(tcp);
+
+  const MIME_AFD_LINK *links = (const MIME_AFD_LINK *)(c + 1);
+  for (ULONG i = 0; i < n->IfCount; i++) {
+    const NSI_IF *a = &n->Ifs[i];
+    if (a->Loopback) {
+      continue;
+    }
+    char gstr[39] = {};
+    MimeNetGuidString(gstr, &a->Guid);
+    WCHAR wg[44] = {};
+    widen(wg, RTL_NUMBER_OF(wg), gstr);
+
+    WCHAR path[240] = {};
+    _snwprintf(
+      path, RTL_NUMBER_OF(path) - 1,
+      L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip"
+      L"\\Parameters\\Interfaces\\%ls", wg);
+    HANDLE ik = reg_open_create(path);
+    if (!ik) {
+      continue;
+    }
+    WCHAR ip_s[20] = L"0.0.0.0";
+    WCHAR mask_s[20] = L"0.0.0.0";
+    WCHAR gw_s[20] = L"";
+    WCHAR dhcp_s[20] = L"0.0.0.0";
+    BOOLEAN have_ip = FALSE;
+    BOOLEAN is_dhcp = TRUE;
+    for (ULONG k = 0; k < n->AddressCount; k++) {
+      const NSI_ADDRESS *e = &n->Addresses[k];
+      if (e->If == i && e->Family == NSI_AF_INET) {
+        fmt_ipv4(e->Bytes, ip_s);
+        fmt_mask4(e->Prefix, mask_s);
+        have_ip = TRUE;
+        is_dhcp = (e->Flags & MIME_AFD_ADDR_DYNAMIC) != 0;
+        break;
+      }
+    }
+    for (ULONG k = 0; k < n->RouteCount; k++) {
+      const NSI_ROUTE *r = &n->Routes[k];
+      if (r->If == i && r->Family == NSI_AF_INET && r->Prefix == 0) {
+        fmt_ipv4(r->NextHop, gw_s);
+        break;
+      }
+    }
+    ULONG lease = 86400;
+    ULONG obtained = 0;
+    for (ULONG k = 0; k < c->Links; k++) {
+      if (links[k].Index == a->Index) {
+        const UCHAR *ds = links[k].DhcpServer;
+        if (ds[0] || ds[1] || ds[2] || ds[3]) {
+          fmt_ipv4(ds, dhcp_s);
+          is_dhcp = TRUE;
+        }
+        if (links[k].DhcpLease) {
+          lease = links[k].DhcpLease;
+        }
+        if (links[k].DhcpObtained) {
+          obtained = (ULONG)links[k].DhcpObtained;
+        }
+        break;
+      }
+    }
+    if (!wcscmp(dhcp_s, L"0.0.0.0") && gw_s[0]) {
+      wcscpy(dhcp_s, gw_s);
+    }
+    reg_set_dw(ik, L"EnableDHCP", is_dhcp ? 1u : 0u);
+    reg_set_sz(ik, L"DhcpIPAddress", have_ip ? ip_s : L"0.0.0.0");
+    reg_set_sz(ik, L"DhcpSubnetMask", have_ip ? mask_s : L"0.0.0.0");
+    reg_set_multi1(ik, L"IPAddress", is_dhcp ? L"0.0.0.0" : ip_s);
+    reg_set_multi1(ik, L"SubnetMask", is_dhcp ? L"0.0.0.0" : mask_s);
+    if (gw_s[0]) {
+      reg_set_multi1(ik, L"DhcpDefaultGateway", gw_s);
+    }
+    reg_set_sz(ik, L"DhcpServer", dhcp_s);
+    reg_set_sz(ik, L"DhcpNameServer", dns_list);
+    reg_set_sz(ik, L"NameServer", L"");
+    reg_set_sz(ik, L"DhcpDomain", dom);
+    reg_set_sz(ik, L"Domain", L"");
+    reg_set_dw(ik, L"Lease", lease);
+    if (obtained) {
+      reg_set_dw(ik, L"LeaseObtainedTime", obtained);
+      reg_set_dw(ik, L"T1", obtained + lease / 2);
+      reg_set_dw(ik, L"T2", obtained + (lease * 7) / 8);
+      reg_set_dw(ik, L"LeaseTerminatesTime", obtained + lease);
+    }
+    reg_set_dw(ik, L"RegistrationEnabled", 1u);
+    reg_set_dw(ik, L"RegisterAdapterName", 0u);
+    reg_set_dw(ik, L"UseZeroBroadcast", 0u);
+    ZwClose(ik);
+
+    _snwprintf(
+      path, RTL_NUMBER_OF(path) - 1,
+      L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip"
+      L"\\Parameters\\Adapters\\%ls", wg);
+    HANDLE ak = reg_open_create(path);
+    if (ak) {
+      WCHAR cfg[96] = {};
+      _snwprintf(
+        cfg, RTL_NUMBER_OF(cfg) - 1,
+        L"Tcpip\\Parameters\\Interfaces\\%ls", wg);
+      reg_set_multi1(ak, L"IpConfig", cfg);
+      ZwClose(ak);
+    }
+  }
+  g_reg_sync_sig = sig;
 }
 
 static BOOLEAN build(
@@ -631,6 +850,7 @@ static BOOLEAN build(
     *nb_count_out = nb_count;
   }
   if (c) {
+    sync_net_registry(n, c);
     ExFreePool(c);
   }
   for (ULONG i = 0; i < n->AddressCount; i++) {
