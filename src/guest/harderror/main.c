@@ -343,7 +343,7 @@ static ULONG hard_error_mode(void)
 /* csrss shows one box at a time, the others wait their turn. */
 static DWORD WINAPI show(void *unused)
 {
-    HANDLE turn = CreateMutexW(nullptr, FALSE, L"MimeHardErrorBox");
+  HANDLE turn = CreateMutexW(nullptr, FALSE, L"Local\\CsrHardErrorBox");
     if (turn)
         WaitForSingleObject(turn, INFINITE);
     UINT style = (g_style & ~(MB_SERVICE_NOTIFICATION_FLAG | MB_SETFOREGROUND | MB_SYSTEMMODAL | MB_DEFAULT_DESKTOP_ONLY_FLAG)) |

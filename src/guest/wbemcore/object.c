@@ -381,11 +381,12 @@ static void set_string(VARIANT *v, const WCHAR *text)
 static const WCHAR *local_server(void)
 {
     static WCHAR name[MAX_COMPUTERNAME_LENGTH + 1];
-    if (!name[0]) {
-        DWORD size = RTL_NUMBER_OF(name);
-        if (!GetComputerNameW(name, &size))
-            wcscpy(name, L"MIME");
+  if (!name[0]) {
+    DWORD size = RTL_NUMBER_OF(name);
+    if (!GetComputerNameW(name, &size) || !name[0]) {
+      wcscpy(name, L"WORKSTATION");
     }
+  }
     return name;
 }
 

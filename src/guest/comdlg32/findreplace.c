@@ -12,7 +12,7 @@ typedef struct _FRDLG {
     FINDREPLACEW *Fr;
 } FRDLG;
 
-#define FR_PROP L"mime_comdlg_findreplace"
+#define FR_PROP L"commdlg_findreplace_ctx"
 #define FR_BUTTONS (FR_FINDNEXT | FR_REPLACE | FR_REPLACEALL)
 #define FR_OPTIONS (FR_DOWN | FR_WHOLEWORD | FR_MATCHCASE)
 

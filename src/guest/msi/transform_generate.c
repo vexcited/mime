@@ -717,8 +717,9 @@ static UINT save_atomic(PCWSTR path, const BYTE *data, SIZE_T size)
     HANDLE file = INVALID_HANDLE_VALUE;
     UINT error = ERROR_FILE_EXISTS;
     for (ULONG attempt = 0; attempt < 64; attempt++) {
-        int formatted = _snwprintf(temporary, length + 64, L"%ls.mime-%lu-%lu.tmp", path, GetCurrentProcessId(),
-                                   (ULONG)InterlockedIncrement(&sequence));
+    int formatted = _snwprintf(
+      temporary, length + 64, L"%ls.mst-%lu-%lu.tmp", path,
+      GetCurrentProcessId(), (ULONG)InterlockedIncrement(&sequence));
         if (formatted < 0 || (SIZE_T)formatted >= length + 64) {
             error = ERROR_FILENAME_EXCED_RANGE;
             break;

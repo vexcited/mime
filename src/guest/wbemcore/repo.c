@@ -163,7 +163,7 @@ static void save_now(void)
         if (ns->sddl) {
             add_pragma_namespace(&buf, ns->path);
             header = TRUE;
-            wb_buf_add(&buf, L"#pragma mimesd(\"");
+      wb_buf_add(&buf, L"#pragma namespace_security(\"");
             for (const WCHAR *c = ns->sddl; *c; c++) {
                 if (*c == '\\' || *c == '"')
                     wb_buf_addc(&buf, '\\');

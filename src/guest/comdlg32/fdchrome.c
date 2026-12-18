@@ -7,11 +7,11 @@
 #include <mime/win32/ole2.h>
 #include <mime/win32/wincodec.h>
 
-#define CLASS_BUTTON L"MimeFileDialogButton"
-#define CLASS_BAR L"MimeFileDialogBar"
-#define CLASS_ADDRESS L"MimeFileDialogAddress"
-#define CLASS_SEARCH L"MimeFileDialogSearch"
-#define CLASS_PREVIEW L"MimeFileDialogPreview"
+#define CLASS_BUTTON L"ComDlgFileDialogButton"
+#define CLASS_BAR L"ComDlgFileDialogBar"
+#define CLASS_ADDRESS L"ComDlgFileDialogAddress"
+#define CLASS_SEARCH L"ComDlgFileDialogSearch"
+#define CLASS_PREVIEW L"ComDlgFileDialogPreview"
 
 /* parts of the visual style that belong to the file dialog, see the classes of the style. */
 enum { NAV_BACK = 1, NAV_FORWARD, NAV_MENU, NAV_UP };

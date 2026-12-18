@@ -1105,12 +1105,14 @@ static BOOL parse_pragma(Parser *p)
                 else
                     p->ns = ns;
             }
-        } else if (wb_eq(name, L"mimesd")) {
-            if (count == 1 && args[0].vt == VT_BSTR) {
-                wb_free(p->ns->sddl);
-                p->ns->sddl = wb_wcsdup(args[0].bstrVal);
-            }
-        } else if (wb_eq(name, L"classflags") || wb_eq(name, L"instanceflags")) {
+        }
+        else if (wb_eq(name, L"namespace_security")) {
+          if (count == 1 && args[0].vt == VT_BSTR) {
+            wb_free(p->ns->sddl);
+            p->ns->sddl = wb_wcsdup(args[0].bstrVal);
+          }
+        }
+        else if (wb_eq(name, L"classflags") || wb_eq(name, L"instanceflags")) {
             /* only the update modes are read; the names of the flags are those of mofcomp. */
             LONG f = 0;
             for (UINT i = 0; i < count; i++) {

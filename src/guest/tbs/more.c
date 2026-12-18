@@ -298,18 +298,58 @@ ULONG WINAPI GetDeviceIDString(WCHAR *text, UINT32 chars, PUINT32 needed, PUINT3
 
 /* ------------------------------------------------------------------ the measured boot log */
 
-/* the logs of the boot are files the measured boot driver writes, named by the boot count the tpm service keeps. */
-TBS_RESULT WINAPI Tbsi_Get_TCG_Logs(UINT32 start, PUINT32 next, PBYTE buffer, UINT32 size, PUINT32 needed, UINT32 flags)
+TBS_RESULT WINAPI Tbsi_Get_TCG_Logs(UINT32 start, PUINT32 next, PBYTE buffer,
+                                    UINT32 size, PUINT32 needed, UINT32 flags)
 {
-    if (!needed)
-        return TBS_E_INVALID_OUTPUT_POINTER;
-    *needed = 0;
-    if (flags & ~1u)
-        return TBS_E_BAD_PARAMETER;
-    DWORD boots = 0, bytes = 4;
-    if (read_value(L"System\\CurrentControlSet\\services\\TPM", L"OsBootCount", REG_DWORD, &boots, &bytes))
-        return TBS_E_INTERNAL_ERROR;
+  if (!needed)
+    return TBS_E_INVALID_OUTPUT_POINTER;
+  *needed = 0;
+  if (flags & ~1u)
+    return TBS_E_BAD_PARAMETER;
+  if (!buffer && size)
+    return TBS_E_BAD_PARAMETER;
+  if (!Tbsi_Is_Tpm_Present())
+    return TBS_E_TPM_NOT_FOUND;
+  if (next)
+    *next = 0;
+  if (start != 0)
     return TBS_E_NO_EVENT_LOG;
+
+  UINT32 log_size = 0;
+  TBS_RESULT r = Tbsi_Get_TCG_Log_Ex(0, nullptr, &log_size);
+  if (r != TBS_SUCCESS)
+    return r;
+  if (log_size == 0)
+    return TBS_E_NO_EVENT_LOG;
+
+  if (flags & 1u) {
+    if (log_size > 0xFFFFFFFFu - (UINT32)sizeof(UINT32))
+      return TBS_E_INTERNAL_ERROR;
+    UINT32 total = (UINT32)sizeof(UINT32) + log_size;
+    *needed = total;
+    if (!buffer || size == 0)
+      return TBS_SUCCESS;
+    if (size < total)
+      return TBS_E_INSUFFICIENT_BUFFER;
+    UINT32 out_len = size - (UINT32)sizeof(UINT32);
+    r = Tbsi_Get_TCG_Log_Ex(0, buffer + sizeof(UINT32), &out_len);
+    if (r != TBS_SUCCESS)
+      return r;
+    memcpy(buffer, &out_len, sizeof(out_len));
+    *needed = (UINT32)sizeof(UINT32) + out_len;
+    return TBS_SUCCESS;
+  }
+
+  *needed = log_size;
+  if (!buffer || size == 0)
+    return TBS_SUCCESS;
+  if (size < log_size)
+    return TBS_E_INSUFFICIENT_BUFFER;
+  UINT32 out_len = size;
+  r = Tbsi_Get_TCG_Log_Ex(0, buffer, &out_len);
+  if (r == TBS_SUCCESS)
+    *needed = out_len;
+  return r;
 }
 
 /*

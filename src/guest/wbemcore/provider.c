@@ -3434,7 +3434,41 @@ static BOOL deviceguard_enum(WNs *ns, WObj *c, WEmit emit, void *context)
   }
 
   WObj *o = wo_spawn(c);
-  put_str(o, L"InstanceIdentifier", L"4ff40742-2649-41b8-bdd1-e80fad1cce80");
+  WCHAR dg_id[40] = {};
+  {
+    WCHAR *mg = registry_text(
+      HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Cryptography",
+      L"MachineGuid");
+    ULONG64 h0 = 0xCBF29CE484222325ull;
+    ULONG64 h1 = 0x84222325CBF29CE4ull;
+    const WCHAR *seed = mg && mg[0] ? mg : L"DeviceGuardDefault";
+    for (const WCHAR *p = L"Win32_DeviceGuard:"; *p; p++) {
+      h0 = (h0 ^ (ULONG64)*p) * 0x100000001B3ull;
+      h1 = (h1 ^ ((ULONG64)*p + 0x5Au)) * 0x100000001B3ull;
+    }
+    for (const WCHAR *p = seed; *p; p++) {
+      h0 = (h0 ^ (ULONG64)*p) * 0x100000001B3ull;
+      h1 = (h1 ^ ((ULONG64)*p * 3u)) * 0x100000001B3ull;
+    }
+    wb_free(mg);
+    h0 ^= h0 >> 33;
+    h0 *= 0xFF51AFD7ED558CCDull;
+    h0 ^= h0 >> 33;
+    h1 ^= h1 >> 33;
+    h1 *= 0xC4CEB9FE1A85EC53ull;
+    h1 ^= h1 >> 33;
+    UCHAR g[16];
+    memcpy(g, &h0, 8);
+    memcpy(g + 8, &h1, 8);
+    g[6] = (UCHAR)((g[6] & 0x0Fu) | 0x40u);
+    g[8] = (UCHAR)((g[8] & 0x3Fu) | 0x80u);
+    _snwprintf(
+      dg_id, RTL_NUMBER_OF(dg_id) - 1,
+      L"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+      g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11],
+      g[12], g[13], g[14], g[15]);
+  }
+  put_str(o, L"InstanceIdentifier", dg_id);
   put_str(o, L"Version", L"1.0");
   put_u32_array(o, L"RequiredSecurityProperties", req, req_cnt);
   put_u32_array(o, L"AvailableSecurityProperties", avail, avail_cnt);
@@ -3577,6 +3611,50 @@ static BOOL sl_product_enum(WNs *ns, WObj *c, WEmit emit, void *context)
   return more;
 }
 
+static void sc2_timestamp(WCHAR out[48])
+{
+  static const WCHAR *const days[] = {
+    L"Sun", L"Mon", L"Tue", L"Wed", L"Thu", L"Fri", L"Sat",
+  };
+  static const WCHAR *const mons[] = {
+    L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
+    L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec",
+  };
+  SYSTEMTIME st = {};
+  GetSystemTime(&st);
+  const WCHAR *day = st.wDayOfWeek < 7 ? days[st.wDayOfWeek] : days[0];
+  const WCHAR *mon =
+    (st.wMonth >= 1 && st.wMonth <= 12) ? mons[st.wMonth - 1] : mons[0];
+  _snwprintf(
+    out, 47, L"%ls, %02u %ls %04u %02u:%02u:%02u GMT", day, st.wDay, mon,
+    st.wYear, st.wHour, st.wMinute, st.wSecond);
+  out[47] = 0;
+}
+
+static BOOL sc2_defender_enum(WNs *ns, WObj *c, WEmit emit, void *context)
+{
+  if (!ns || !ns->path || _wcsicmp(ns->path, L"root\\SecurityCenter2") != 0) {
+    return TRUE;
+  }
+  WObj *o = wo_spawn(c);
+  if (!o) {
+    return TRUE;
+  }
+  WCHAR ts[48] = {};
+  sc2_timestamp(ts);
+  put_str(o, L"instanceGuid", L"{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}");
+  put_str(o, L"displayName", L"Windows Defender");
+  put_str(o, L"pathToSignedProductExe", L"windowsdefender://");
+  put_str(
+    o, L"pathToSignedReportingExe",
+    L"%ProgramFiles%\\Windows Defender\\MsMpeng.exe");
+  put_uint(o, L"productState", 0x061000u);
+  put_str(o, L"timestamp", ts);
+  BOOL more = emit(context, o);
+  wo_free(o);
+  return more;
+}
+
 static const Native NATIVES[] = {
   {L"Win32_OperatingSystem", os_enum, nullptr},
   {L"Win32_ComputerSystem", computer_enum, nullptr},
@@ -3600,6 +3678,8 @@ static const Native NATIVES[] = {
   {L"Win32_DeviceGuard", deviceguard_enum, nullptr},
   {L"SoftwareLicensingService", sl_service_enum, nullptr},
   {L"SoftwareLicensingProduct", sl_product_enum, nullptr},
+  {L"AntiVirusProduct", sc2_defender_enum, nullptr},
+  {L"AntiSpywareProduct", sc2_defender_enum, nullptr},
 };
 
 static const Native *find_native(const WCHAR *name)

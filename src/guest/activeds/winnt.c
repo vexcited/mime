@@ -95,11 +95,12 @@ static WCHAR g_computer[MAX_COMPUTERNAME_LENGTH + 1];
 
 static const WCHAR *computer_name(void)
 {
-    if (!g_computer[0]) {
-        DWORD n = RTL_NUMBER_OF(g_computer);
-        if (!GetComputerNameW(g_computer, &n))
-            wcscpy(g_computer, L"MIME");
+  if (!g_computer[0]) {
+    DWORD n = RTL_NUMBER_OF(g_computer);
+    if (!GetComputerNameW(g_computer, &n) || !g_computer[0]) {
+      wcscpy(g_computer, L"WORKSTATION");
     }
+  }
     return g_computer;
 }
 

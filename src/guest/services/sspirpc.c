@@ -103,10 +103,11 @@ long WINAPI sspirpc_SspirGetUserName_s(SSPI_HANDLE ContextHandle, SSPI_CLIENT_ID
     else if (!LsaMachineUser(sid, account) || !account[0])
         wcscpy(account, L"User");
 
-    WCHAR computer[64] = L"MIME";
-    DWORD csz = RTL_NUMBER_OF(computer);
-    if (!GetComputerNameW(computer, &csz) || !computer[0])
-        wcscpy(computer, L"MIME");
+  WCHAR computer[64] = L"WORKSTATION";
+  DWORD csz = RTL_NUMBER_OF(computer);
+  if (!GetComputerNameW(computer, &csz) || !computer[0]) {
+    wcscpy(computer, L"WORKSTATION");
+  }
 
     WCHAR out[160];
     BOOL bare = (NameFormat & 0x10000u) != 0;
