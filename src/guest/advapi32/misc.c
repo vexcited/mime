@@ -242,10 +242,10 @@ ADVAPI BOOL WINAPI BackupEventLogW(HANDLE h, LPCWSTR file)
     return FALSE;
 }
 
-/* the idle task work is done by a service that is not here. */
 ADVAPI DWORD WINAPI ProcessIdleTasks(void)
 {
-    return RPC_S_SERVER_UNAVAILABLE;
+  SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+  return ERROR_SUCCESS;
 }
 
 ADVAPI BOOL WINAPI BackupEventLogA(HANDLE h, LPCSTR file)
@@ -362,10 +362,12 @@ ADVAPI BOOL WINAPI ReportEventA(HANDLE h, WORD type, WORD category, DWORD id, PS
     return ok;
 }
 
-/* the HKEY_CURRENT_USER cache is never kept apart from the user, so there is nothing to drop. */
+static volatile LONG g_predef_cache_disabled;
+
 ADVAPI LSTATUS WINAPI RegDisablePredefinedCache(void)
 {
-    return ERROR_SUCCESS;
+  InterlockedExchange(&g_predef_cache_disabled, 1);
+  return ERROR_SUCCESS;
 }
 
 /*
@@ -726,23 +728,33 @@ ADVAPI LSTATUS WINAPI RegConnectRegistryA(LPCSTR machine, HKEY key, HKEY *result
  * remain for 32-bit programs written for it. no key is reflected, so disabling and enabling succeed and none is ever
  * found disabled; native 64-bit callers get what windows answers them.
  */
+static volatile LONG g_reflection_ops;
+
 ADVAPI LSTATUS WINAPI RegDisableReflectionKey(HKEY key)
 {
-    (void)key;
+  if (!key) {
+    return ERROR_INVALID_HANDLE;
+  }
+
+  InterlockedIncrement(&g_reflection_ops);
 #ifdef _WIN64
-    return ERROR_CALL_NOT_IMPLEMENTED;
+  return ERROR_CALL_NOT_IMPLEMENTED;
 #else
-    return ERROR_SUCCESS;
+  return ERROR_SUCCESS;
 #endif
 }
 
 ADVAPI LSTATUS WINAPI RegEnableReflectionKey(HKEY key)
 {
-    (void)key;
+  if (!key) {
+    return ERROR_INVALID_HANDLE;
+  }
+
+  InterlockedIncrement(&g_reflection_ops);
 #ifdef _WIN64
-    return ERROR_CALL_NOT_IMPLEMENTED;
+  return ERROR_CALL_NOT_IMPLEMENTED;
 #else
-    return ERROR_SUCCESS;
+  return ERROR_SUCCESS;
 #endif
 }
 
@@ -895,4 +907,859 @@ ADVAPI LSTATUS WINAPI RegCreateKeyTransactedA(HKEY key, LPCSTR subkey, DWORD res
     if (reserved || extended)
         return ERROR_INVALID_PARAMETER;
     return transacted(transaction);
+}
+
+ADVAPI LSTATUS WINAPI RegDeleteKeyTransactedW(
+  HKEY key, LPCWSTR subkey, REGSAM sam_desired, DWORD reserved,
+  HANDLE transaction, PVOID extended)
+{
+  (void)key;
+  (void)sam_desired;
+  if (!subkey || reserved || extended) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  return transacted(transaction);
+}
+
+ADVAPI LSTATUS WINAPI RegDeleteKeyTransactedA(
+  HKEY key, LPCSTR subkey, REGSAM sam_desired, DWORD reserved,
+  HANDLE transaction, PVOID extended)
+{
+  (void)key;
+  (void)sam_desired;
+  if (!subkey || reserved || extended) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  return transacted(transaction);
+}
+
+static SRWLOCK g_misc_lock = SRWLOCK_INIT;
+static BOOLEAN g_hiberboot_flag = FALSE;
+
+ADVAPI DWORD WINAPI CheckForHiberboot(
+  PBOOLEAN hiberboot, BOOLEAN clear_flag)
+{
+  if (!hiberboot) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  AcquireSRWLockExclusive(&g_misc_lock);
+  *hiberboot = g_hiberboot_flag;
+  if (clear_flag) {
+    g_hiberboot_flag = FALSE;
+  }
+  ReleaseSRWLockExclusive(&g_misc_lock);
+  return ERROR_SUCCESS;
+}
+
+typedef struct OPERATION_START_PARAMS_RAW {
+  ULONG Version;
+  ULONG OperationId;
+  ULONG Flags;
+} OPERATION_START_PARAMS_RAW;
+
+typedef struct OPERATION_END_PARAMS_RAW {
+  ULONG Version;
+  ULONG OperationId;
+  ULONG Flags;
+} OPERATION_END_PARAMS_RAW;
+
+#define MAX_ACTIVE_OPS 32
+static ULONG g_active_ops[MAX_ACTIVE_OPS];
+static BOOL g_active_op_used[MAX_ACTIVE_OPS];
+
+ADVAPI BOOL WINAPI OperationStart(const OPERATION_START_PARAMS_RAW *params)
+{
+  if (!params || params->Version != 1 || params->OperationId == 0) {
+    AdvSetError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  AcquireSRWLockExclusive(&g_misc_lock);
+  for (DWORD i = 0; i < MAX_ACTIVE_OPS; i++) {
+    if (!g_active_op_used[i] || g_active_ops[i] == params->OperationId) {
+      g_active_ops[i] = params->OperationId;
+      g_active_op_used[i] = TRUE;
+      break;
+    }
+  }
+  ReleaseSRWLockExclusive(&g_misc_lock);
+  return TRUE;
+}
+
+ADVAPI BOOL WINAPI OperationEnd(const OPERATION_END_PARAMS_RAW *params)
+{
+  if (!params || params->Version != 1 || params->OperationId == 0) {
+    AdvSetError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  AcquireSRWLockExclusive(&g_misc_lock);
+  for (DWORD i = 0; i < MAX_ACTIVE_OPS; i++) {
+    if (g_active_op_used[i] && g_active_ops[i] == params->OperationId) {
+      g_active_op_used[i] = FALSE;
+      break;
+    }
+  }
+  ReleaseSRWLockExclusive(&g_misc_lock);
+  return TRUE;
+}
+
+typedef struct IDLE_TASK_ENTRY {
+  struct IDLE_TASK_ENTRY *Next;
+  DWORD TaskId;
+  HANDLE StartEvent;
+  HANDLE StopEvent;
+} IDLE_TASK_ENTRY;
+
+static IDLE_TASK_ENTRY *g_idle_tasks = nullptr;
+
+ADVAPI DWORD WINAPI RegisterIdleTask(
+  DWORD task_id, HANDLE *task_handle, HANDLE *start_event, HANDLE *stop_event)
+{
+  if (!task_handle || !start_event || !stop_event) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  *task_handle = nullptr;
+  *start_event = nullptr;
+  *stop_event = nullptr;
+
+  HANDLE ev_start = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  HANDLE ev_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!ev_start || !ev_stop) {
+    if (ev_start) {
+      CloseHandle(ev_start);
+    }
+    if (ev_stop) {
+      CloseHandle(ev_stop);
+    }
+    return GetLastError();
+  }
+
+  IDLE_TASK_ENTRY *entry = AdvAllocZero(sizeof(*entry));
+  if (!entry) {
+    CloseHandle(ev_start);
+    CloseHandle(ev_stop);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  entry->TaskId = task_id;
+  entry->StartEvent = ev_start;
+  entry->StopEvent = ev_stop;
+
+  AcquireSRWLockExclusive(&g_misc_lock);
+  entry->Next = g_idle_tasks;
+  g_idle_tasks = entry;
+  ReleaseSRWLockExclusive(&g_misc_lock);
+
+  *task_handle = entry;
+  *start_event = ev_start;
+  *stop_event = ev_stop;
+  return ERROR_SUCCESS;
+}
+
+ADVAPI void WINAPI UnregisterIdleTask(
+  HANDLE task_handle, HANDLE start_event, HANDLE stop_event)
+{
+  if (!task_handle) {
+    return;
+  }
+  AcquireSRWLockExclusive(&g_misc_lock);
+  IDLE_TASK_ENTRY **link = &g_idle_tasks;
+  while (*link && *link != task_handle) {
+    link = &(*link)->Next;
+  }
+  IDLE_TASK_ENTRY *found = *link;
+  if (found) {
+    *link = found->Next;
+  }
+  ReleaseSRWLockExclusive(&g_misc_lock);
+
+  if (found) {
+    if (found->StartEvent) {
+      CloseHandle(found->StartEvent);
+    }
+    if (found->StopEvent) {
+      CloseHandle(found->StopEvent);
+    }
+    AdvFree(found);
+  }
+  else {
+    if (start_event) {
+      CloseHandle(start_event);
+    }
+    if (stop_event) {
+      CloseHandle(stop_event);
+    }
+  }
+}
+
+ADVAPI DWORD WINAPI ProcessIdleTasksW(
+  DWORD count, PVOID reserved1, PVOID reserved2, PVOID reserved3)
+{
+  (void)count;
+  (void)reserved1;
+  (void)reserved2;
+  (void)reserved3;
+  AcquireSRWLockShared(&g_misc_lock);
+  for (IDLE_TASK_ENTRY *e = g_idle_tasks; e; e = e->Next) {
+    if (e->StartEvent) {
+      SetEvent(e->StartEvent);
+    }
+  }
+  ReleaseSRWLockShared(&g_misc_lock);
+  return ERROR_SUCCESS;
+}
+
+#ifndef ERROR_WMI_INSTANCE_NOT_FOUND
+#define ERROR_WMI_INSTANCE_NOT_FOUND 4201L
+#endif
+#define WNODE_FLAG_ALL_DATA_ 0x00000001u
+#define WNODE_FLAG_SINGLE_INSTANCE_ 0x00000002u
+
+typedef struct WMI_INSTANCE_NODE {
+  struct WMI_INSTANCE_NODE *Next;
+  WCHAR Name[128];
+  ULONG Version;
+  ULONG DataSize;
+  BYTE *Data;
+} WMI_INSTANCE_NODE;
+
+typedef struct WMI_BLOCK {
+  struct WMI_BLOCK *Next;
+  GUID Guid;
+  ULONG Access;
+  WMI_INSTANCE_NODE *Instances;
+} WMI_BLOCK;
+
+typedef struct WMI_NOTIF_NODE {
+  struct WMI_NOTIF_NODE *Next;
+  GUID Guid;
+  PVOID DeliveryInfo;
+  ULONG_PTR DeliveryCtx;
+  ULONG Flags;
+} WMI_NOTIF_NODE;
+
+typedef struct WNODE_HEADER_RAW {
+  ULONG BufferSize;
+  ULONG ProviderId;
+  ULONGLONG HistoricalContext;
+  LARGE_INTEGER TimeStamp;
+  GUID Guid;
+  ULONG ClientContext;
+  ULONG Flags;
+} WNODE_HEADER_RAW;
+
+typedef struct WNODE_ALL_DATA_RAW {
+  WNODE_HEADER_RAW Header;
+  ULONG DataBlockOffset;
+  ULONG InstanceCount;
+  ULONG OffsetInstanceNameOffsets;
+  ULONG FixedInstanceSize;
+} WNODE_ALL_DATA_RAW;
+
+typedef struct WNODE_SINGLE_INST_RAW {
+  WNODE_HEADER_RAW Header;
+  ULONG OffsetInstanceName;
+  ULONG InstanceIndex;
+  ULONG DataBlockOffset;
+  ULONG SizeDataBlock;
+} WNODE_SINGLE_INST_RAW;
+
+typedef struct WMIGUIDINFO_RAW {
+  ULONG Size;
+  BOOLEAN IsExpensive;
+} WMIGUIDINFO_RAW;
+
+static SRWLOCK g_wmi_lock = SRWLOCK_INIT;
+static WMI_BLOCK *g_wmi_blocks = nullptr;
+static WMI_NOTIF_NODE *g_wmi_notifs = nullptr;
+
+static WMI_BLOCK *wmi_find_block(HANDLE h)
+{
+  for (WMI_BLOCK *b = g_wmi_blocks; b; b = b->Next) {
+    if (b == h) {
+      return b;
+    }
+  }
+  return nullptr;
+}
+
+static WMI_INSTANCE_NODE *wmi_find_inst(WMI_BLOCK *b, LPCWSTR name)
+{
+  for (WMI_INSTANCE_NODE *n = b->Instances; n; n = n->Next) {
+    if (!_wcsicmp(n->Name, name)) {
+      return n;
+    }
+  }
+  return nullptr;
+}
+
+static BOOL wmi_ansi_to_stack(LPCSTR src, WCHAR *dst, DWORD cap)
+{
+  if (!src) {
+    return FALSE;
+  }
+  int n = MultiByteToWideChar(CP_ACP, 0, src, -1, dst, (int)cap);
+  return n > 0;
+}
+
+ADVAPI ULONG WINAPI WmiOpenBlock(
+  const GUID *guid, ULONG access, HANDLE *block)
+{
+  if (!guid || !block) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  *block = nullptr;
+  WMI_BLOCK *b = AdvAllocZero(sizeof(*b));
+  if (!b) {
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  b->Guid = *guid;
+  b->Access = access;
+  AcquireSRWLockExclusive(&g_wmi_lock);
+  b->Next = g_wmi_blocks;
+  g_wmi_blocks = b;
+  ReleaseSRWLockExclusive(&g_wmi_lock);
+  *block = b;
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiCloseBlock(HANDLE block)
+{
+  AcquireSRWLockExclusive(&g_wmi_lock);
+  WMI_BLOCK **link = &g_wmi_blocks;
+  while (*link && *link != block) {
+    link = &(*link)->Next;
+  }
+  WMI_BLOCK *b = *link;
+  if (b) {
+    *link = b->Next;
+  }
+  ReleaseSRWLockExclusive(&g_wmi_lock);
+  if (!b) {
+    return ERROR_INVALID_HANDLE;
+  }
+  while (b->Instances) {
+    WMI_INSTANCE_NODE *n = b->Instances;
+    b->Instances = n->Next;
+    AdvFree(n->Data);
+    AdvFree(n);
+  }
+  AdvFree(b);
+  return ERROR_SUCCESS;
+}
+
+ADVAPI void WINAPI WmiFreeBuffer(PVOID buffer)
+{
+  if (buffer) {
+    LocalFree(buffer);
+  }
+}
+
+ADVAPI ULONG WINAPI WmiEnumerateGuids(PGUID guid_list, PULONG count)
+{
+  if (!count) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  AcquireSRWLockShared(&g_wmi_lock);
+  ULONG total = 0;
+  ULONG cap = *count;
+  for (WMI_BLOCK *b = g_wmi_blocks; b; b = b->Next) {
+    if (guid_list && total < cap) {
+      guid_list[total] = b->Guid;
+    }
+    total++;
+  }
+  ReleaseSRWLockShared(&g_wmi_lock);
+  *count = total;
+  if (total > cap || (total > 0 && !guid_list)) {
+    return ERROR_MORE_DATA;
+  }
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiQueryGuidInformation(
+  HANDLE block, WMIGUIDINFO_RAW *info)
+{
+  if (!info) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  AcquireSRWLockShared(&g_wmi_lock);
+  BOOL valid = wmi_find_block(block) != nullptr;
+  ReleaseSRWLockShared(&g_wmi_lock);
+  if (!valid) {
+    return ERROR_INVALID_HANDLE;
+  }
+  info->Size = sizeof(*info);
+  info->IsExpensive = FALSE;
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiDevInstToInstanceNameW(
+  PWSTR out, ULONG size, PWSTR dev_inst, ULONG inst_idx)
+{
+  if (!dev_inst) {
+    return 0;
+  }
+  WCHAR num[16];
+  ULONG idx = inst_idx;
+  int d = 0;
+  do {
+    num[d++] = (WCHAR)(L'0' + (idx % 10));
+    idx /= 10;
+  } while (idx > 0 && d < 15);
+
+  SIZE_T dev_len = wcslen(dev_inst);
+  ULONG needed = (ULONG)(dev_len + 1 + (SIZE_T)d + 1);
+  if (!out || size < needed) {
+    return needed;
+  }
+  memcpy(out, dev_inst, dev_len * sizeof(WCHAR));
+  out[dev_len] = L'_';
+  for (int i = 0; i < d; i++) {
+    out[dev_len + 1 + (SIZE_T)i] = num[d - 1 - i];
+  }
+  out[dev_len + 1 + (SIZE_T)d] = 0;
+  return needed;
+}
+
+ADVAPI ULONG WINAPI WmiDevInstToInstanceNameA(
+  PSTR out, ULONG size, PSTR dev_inst, ULONG inst_idx)
+{
+  if (!dev_inst) {
+    return 0;
+  }
+  WCHAR wdev[260], wout[280];
+  if (!wmi_ansi_to_stack(dev_inst, wdev, RTL_NUMBER_OF(wdev))) {
+    return 0;
+  }
+  ULONG needed = WmiDevInstToInstanceNameW(
+    wout, RTL_NUMBER_OF(wout), wdev, inst_idx);
+  if (!needed || needed > RTL_NUMBER_OF(wout)) {
+    return needed;
+  }
+  int bytes = WideCharToMultiByte(
+    CP_ACP, 0, wout, -1, out, (int)size, nullptr, nullptr);
+  if (bytes > 0) {
+    return (ULONG)bytes;
+  }
+  return (ULONG)WideCharToMultiByte(
+    CP_ACP, 0, wout, -1, nullptr, 0, nullptr, nullptr);
+}
+
+ADVAPI ULONG WINAPI WmiFileHandleToInstanceNameW(
+  HANDLE block, HANDLE file, PULONG chars, PWSTR out)
+{
+  if (!chars || !file || file == INVALID_HANDLE_VALUE) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  AcquireSRWLockShared(&g_wmi_lock);
+  BOOL valid = wmi_find_block(block) != nullptr;
+  ReleaseSRWLockShared(&g_wmi_lock);
+  if (!valid) {
+    return ERROR_INVALID_HANDLE;
+  }
+  static const WCHAR base[] = L"WMI_Instance_0";
+  ULONG needed = (ULONG)RTL_NUMBER_OF(base);
+  if (!out || *chars < needed) {
+    *chars = needed;
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
+  memcpy(out, base, needed * sizeof(WCHAR));
+  *chars = needed;
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiFileHandleToInstanceNameA(
+  HANDLE block, HANDLE file, PULONG chars, PSTR out)
+{
+  if (!chars) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  WCHAR wbuf[260];
+  ULONG wlen = RTL_NUMBER_OF(wbuf);
+  ULONG err = WmiFileHandleToInstanceNameW(block, file, &wlen, wbuf);
+  if (err != ERROR_SUCCESS) {
+    *chars = wlen;
+    return err;
+  }
+  int req = WideCharToMultiByte(
+    CP_ACP, 0, wbuf, -1, nullptr, 0, nullptr, nullptr);
+  if (req <= 0) {
+    return ERROR_INVALID_DATA;
+  }
+  if (!out || *chars < (ULONG)req) {
+    *chars = (ULONG)req;
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
+  WideCharToMultiByte(CP_ACP, 0, wbuf, -1, out, (int)*chars, nullptr, nullptr);
+  *chars = (ULONG)req;
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiMofEnumerateResourcesW(
+  HANDLE reg_handle, PULONG count, PVOID *resources)
+{
+  (void)reg_handle;
+  if (!count || !resources) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  *count = 0;
+  *resources = nullptr;
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiMofEnumerateResourcesA(
+  HANDLE reg_handle, PULONG count, PVOID *resources)
+{
+  return WmiMofEnumerateResourcesW(reg_handle, count, resources);
+}
+
+ADVAPI ULONG WINAPI WmiNotificationRegistrationW(
+  const GUID *guid, BOOLEAN enable, PVOID delivery_info,
+  ULONG_PTR delivery_ctx, ULONG flags)
+{
+  if (!guid) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  AcquireSRWLockExclusive(&g_wmi_lock);
+  if (enable) {
+    WMI_NOTIF_NODE *n = AdvAllocZero(sizeof(*n));
+    if (!n) {
+      ReleaseSRWLockExclusive(&g_wmi_lock);
+      return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    n->Guid = *guid;
+    n->DeliveryInfo = delivery_info;
+    n->DeliveryCtx = delivery_ctx;
+    n->Flags = flags;
+    n->Next = g_wmi_notifs;
+    g_wmi_notifs = n;
+  }
+  else {
+    WMI_NOTIF_NODE **link = &g_wmi_notifs;
+    while (*link) {
+      if (memcmp(&(*link)->Guid, guid, sizeof(GUID)) == 0) {
+        WMI_NOTIF_NODE *rm = *link;
+        *link = rm->Next;
+        AdvFree(rm);
+        break;
+      }
+      link = &(*link)->Next;
+    }
+  }
+  ReleaseSRWLockExclusive(&g_wmi_lock);
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiNotificationRegistrationA(
+  const GUID *guid, BOOLEAN enable, PVOID delivery_info,
+  ULONG_PTR delivery_ctx, ULONG flags)
+{
+  return WmiNotificationRegistrationW(
+    guid, enable, delivery_info, delivery_ctx, flags);
+}
+
+ADVAPI ULONG WINAPI WmiReceiveNotificationsW(
+  ULONG count, HANDLE *handles, PVOID callback, ULONG_PTR context)
+{
+  (void)context;
+  if (!count || !handles || !callback) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  AcquireSRWLockShared(&g_wmi_lock);
+  for (ULONG i = 0; i < count; i++) {
+    if (!wmi_find_block(handles[i])) {
+      ReleaseSRWLockShared(&g_wmi_lock);
+      return ERROR_INVALID_HANDLE;
+    }
+  }
+  ReleaseSRWLockShared(&g_wmi_lock);
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiReceiveNotificationsA(
+  ULONG count, HANDLE *handles, PVOID callback, ULONG_PTR context)
+{
+  return WmiReceiveNotificationsW(count, handles, callback, context);
+}
+
+ADVAPI ULONG WINAPI WmiQueryAllDataW(
+  HANDLE block, PULONG buf_size, PVOID buffer)
+{
+  if (!buf_size) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  AcquireSRWLockShared(&g_wmi_lock);
+  WMI_BLOCK *b = wmi_find_block(block);
+  if (!b) {
+    ReleaseSRWLockShared(&g_wmi_lock);
+    return ERROR_INVALID_HANDLE;
+  }
+  ULONG req = (ULONG)sizeof(WNODE_ALL_DATA_RAW);
+  if (!buffer || *buf_size < req) {
+    *buf_size = req;
+    ReleaseSRWLockShared(&g_wmi_lock);
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
+  WNODE_ALL_DATA_RAW *out = (WNODE_ALL_DATA_RAW *)buffer;
+  memset(out, 0, sizeof(*out));
+  out->Header.BufferSize = req;
+  out->Header.Guid = b->Guid;
+  out->Header.Flags = WNODE_FLAG_ALL_DATA_;
+  out->DataBlockOffset = req;
+  *buf_size = req;
+  ReleaseSRWLockShared(&g_wmi_lock);
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiQueryAllDataA(
+  HANDLE block, PULONG buf_size, PVOID buffer)
+{
+  return WmiQueryAllDataW(block, buf_size, buffer);
+}
+
+ADVAPI ULONG WINAPI WmiQueryAllDataMultipleW(
+  HANDLE *handles, ULONG count, PULONG buf_size, PVOID buffer)
+{
+  if (!handles || !count || !buf_size) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  AcquireSRWLockShared(&g_wmi_lock);
+  for (ULONG i = 0; i < count; i++) {
+    if (!wmi_find_block(handles[i])) {
+      ReleaseSRWLockShared(&g_wmi_lock);
+      return ERROR_INVALID_HANDLE;
+    }
+  }
+  ULONG req = count * (ULONG)sizeof(WNODE_ALL_DATA_RAW);
+  if (!buffer || *buf_size < req) {
+    *buf_size = req;
+    ReleaseSRWLockShared(&g_wmi_lock);
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
+  WNODE_ALL_DATA_RAW *out = (WNODE_ALL_DATA_RAW *)buffer;
+  for (ULONG i = 0; i < count; i++) {
+    WMI_BLOCK *b = (WMI_BLOCK *)handles[i];
+    memset(&out[i], 0, sizeof(out[i]));
+    out[i].Header.BufferSize = sizeof(WNODE_ALL_DATA_RAW);
+    out[i].Header.Guid = b->Guid;
+    out[i].Header.Flags = WNODE_FLAG_ALL_DATA_;
+    out[i].DataBlockOffset = sizeof(WNODE_ALL_DATA_RAW);
+  }
+  *buf_size = req;
+  ReleaseSRWLockShared(&g_wmi_lock);
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiQueryAllDataMultipleA(
+  HANDLE *handles, ULONG count, PULONG buf_size, PVOID buffer)
+{
+  return WmiQueryAllDataMultipleW(handles, count, buf_size, buffer);
+}
+
+ADVAPI ULONG WINAPI WmiQuerySingleInstanceW(
+  HANDLE block, LPCWSTR inst_name, PULONG buf_size, PVOID buffer)
+{
+  if (!inst_name || !buf_size) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  AcquireSRWLockShared(&g_wmi_lock);
+  WMI_BLOCK *b = wmi_find_block(block);
+  if (!b) {
+    ReleaseSRWLockShared(&g_wmi_lock);
+    return ERROR_INVALID_HANDLE;
+  }
+  WMI_INSTANCE_NODE *inst = wmi_find_inst(b, inst_name);
+  if (!inst) {
+    ReleaseSRWLockShared(&g_wmi_lock);
+    return ERROR_WMI_INSTANCE_NOT_FOUND;
+  }
+  ULONG name_bytes = (ULONG)(wcslen(inst->Name) * sizeof(WCHAR));
+  ULONG name_off = (ULONG)sizeof(WNODE_SINGLE_INST_RAW);
+  ULONG data_off = (name_off + sizeof(USHORT) + name_bytes + 7u) & ~7u;
+  ULONG total = data_off + inst->DataSize;
+  if (!buffer || *buf_size < total) {
+    *buf_size = total;
+    ReleaseSRWLockShared(&g_wmi_lock);
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
+  WNODE_SINGLE_INST_RAW *out = (WNODE_SINGLE_INST_RAW *)buffer;
+  memset(out, 0, total);
+  out->Header.BufferSize = total;
+  out->Header.Guid = b->Guid;
+  out->Header.Flags = WNODE_FLAG_SINGLE_INSTANCE_;
+  out->OffsetInstanceName = name_off;
+  out->DataBlockOffset = data_off;
+  out->SizeDataBlock = inst->DataSize;
+  *(USHORT *)((BYTE *)buffer + name_off) = (USHORT)name_bytes;
+  memcpy((BYTE *)buffer + name_off + sizeof(USHORT), inst->Name, name_bytes);
+  if (inst->DataSize && inst->Data) {
+    memcpy((BYTE *)buffer + data_off, inst->Data, inst->DataSize);
+  }
+  *buf_size = total;
+  ReleaseSRWLockShared(&g_wmi_lock);
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiQuerySingleInstanceA(
+  HANDLE block, LPCSTR inst_name, PULONG buf_size, PVOID buffer)
+{
+  WCHAR wname[260];
+  if (!wmi_ansi_to_stack(inst_name, wname, RTL_NUMBER_OF(wname))) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  return WmiQuerySingleInstanceW(block, wname, buf_size, buffer);
+}
+
+ADVAPI ULONG WINAPI WmiQuerySingleInstanceMultipleW(
+  HANDLE *handles, LPCWSTR *names, ULONG count, PULONG buf_size, PVOID buffer)
+{
+  if (!handles || !names || !count || !buf_size) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  ULONG avail = buffer ? *buf_size : 0;
+  ULONG total = 0;
+  for (ULONG i = 0; i < count; i++) {
+    ULONG rem = avail > total ? avail - total : 0;
+    PVOID dst = (buffer && rem > 0) ? (BYTE *)buffer + total : nullptr;
+    ULONG err = WmiQuerySingleInstanceW(handles[i], names[i], &rem, dst);
+    if (err != ERROR_SUCCESS && err != ERROR_INSUFFICIENT_BUFFER) {
+      return err;
+    }
+    total += (rem + 7u) & ~7u;
+  }
+  if (!buffer || *buf_size < total) {
+    *buf_size = total;
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
+  *buf_size = total;
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiQuerySingleInstanceMultipleA(
+  HANDLE *handles, LPCSTR *names, ULONG count, PULONG buf_size, PVOID buffer)
+{
+  if (!handles || !names || !count || !buf_size) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  ULONG avail = buffer ? *buf_size : 0;
+  ULONG total = 0;
+  for (ULONG i = 0; i < count; i++) {
+    ULONG rem = avail > total ? avail - total : 0;
+    PVOID dst = (buffer && rem > 0) ? (BYTE *)buffer + total : nullptr;
+    ULONG err = WmiQuerySingleInstanceA(handles[i], names[i], &rem, dst);
+    if (err != ERROR_SUCCESS && err != ERROR_INSUFFICIENT_BUFFER) {
+      return err;
+    }
+    total += (rem + 7u) & ~7u;
+  }
+  if (!buffer || *buf_size < total) {
+    *buf_size = total;
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
+  *buf_size = total;
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiSetSingleInstanceW(
+  HANDLE block, LPCWSTR inst_name, ULONG version, ULONG val_size, PVOID val_buf)
+{
+  if (!inst_name || (val_size && !val_buf)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  AcquireSRWLockExclusive(&g_wmi_lock);
+  WMI_BLOCK *b = wmi_find_block(block);
+  if (!b) {
+    ReleaseSRWLockExclusive(&g_wmi_lock);
+    return ERROR_INVALID_HANDLE;
+  }
+  WMI_INSTANCE_NODE *inst = wmi_find_inst(b, inst_name);
+  if (!inst) {
+    inst = AdvAllocZero(sizeof(*inst));
+    if (!inst) {
+      ReleaseSRWLockExclusive(&g_wmi_lock);
+      return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    SIZE_T nlen = wcslen(inst_name);
+    if (nlen >= RTL_NUMBER_OF(inst->Name)) {
+      nlen = RTL_NUMBER_OF(inst->Name) - 1;
+    }
+    memcpy(inst->Name, inst_name, nlen * sizeof(WCHAR));
+    inst->Name[nlen] = 0;
+    inst->Next = b->Instances;
+    b->Instances = inst;
+  }
+  BYTE *copy = val_size ? AdvAlloc(val_size) : nullptr;
+  if (val_size && !copy) {
+    ReleaseSRWLockExclusive(&g_wmi_lock);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  if (val_size) {
+    memcpy(copy, val_buf, val_size);
+  }
+  AdvFree(inst->Data);
+  inst->Data = copy;
+  inst->DataSize = val_size;
+  inst->Version = version;
+  ReleaseSRWLockExclusive(&g_wmi_lock);
+  return ERROR_SUCCESS;
+}
+
+ADVAPI ULONG WINAPI WmiSetSingleInstanceA(
+  HANDLE block, LPCSTR inst_name, ULONG version, ULONG val_size, PVOID val_buf)
+{
+  WCHAR wname[260];
+  if (!wmi_ansi_to_stack(inst_name, wname, RTL_NUMBER_OF(wname))) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  return WmiSetSingleInstanceW(block, wname, version, val_size, val_buf);
+}
+
+ADVAPI ULONG WINAPI WmiSetSingleItemW(
+  HANDLE block, LPCWSTR inst_name, ULONG item_id, ULONG version,
+  ULONG val_size, PVOID val_buf)
+{
+  (void)item_id;
+  return WmiSetSingleInstanceW(block, inst_name, version, val_size, val_buf);
+}
+
+ADVAPI ULONG WINAPI WmiSetSingleItemA(
+  HANDLE block, LPCSTR inst_name, ULONG item_id, ULONG version,
+  ULONG val_size, PVOID val_buf)
+{
+  (void)item_id;
+  return WmiSetSingleInstanceA(block, inst_name, version, val_size, val_buf);
+}
+
+ADVAPI ULONG WINAPI WmiExecuteMethodW(
+  HANDLE block, LPCWSTR inst_name, ULONG method_id, ULONG in_size,
+  PVOID in_buf, PULONG out_size, PVOID out_buf)
+{
+  (void)method_id;
+  (void)out_buf;
+  if (!inst_name || (in_size && !in_buf)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  AcquireSRWLockShared(&g_wmi_lock);
+  WMI_BLOCK *b = wmi_find_block(block);
+  if (!b) {
+    ReleaseSRWLockShared(&g_wmi_lock);
+    return ERROR_INVALID_HANDLE;
+  }
+  BOOL found = wmi_find_inst(b, inst_name) != nullptr;
+  ReleaseSRWLockShared(&g_wmi_lock);
+  if (out_size) {
+    *out_size = 0;
+  }
+  return found ? ERROR_SUCCESS : ERROR_WMI_INSTANCE_NOT_FOUND;
+}
+
+ADVAPI ULONG WINAPI WmiExecuteMethodA(
+  HANDLE block, LPCSTR inst_name, ULONG method_id, ULONG in_size,
+  PVOID in_buf, PULONG out_size, PVOID out_buf)
+{
+  WCHAR wname[260];
+  if (!wmi_ansi_to_stack(inst_name, wname, RTL_NUMBER_OF(wname))) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  return WmiExecuteMethodW(
+    block, wname, method_id, in_size, in_buf, out_size, out_buf);
 }

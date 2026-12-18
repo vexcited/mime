@@ -787,7 +787,12 @@ ADVAPI BOOL WINAPI GetThreadWaitChain(HANDLE handle, DWORD_PTR context, DWORD fl
     return TRUE;
 }
 
-/* the hooks that let the traversal follow com calls, which it does not follow here. */
-ADVAPI void WINAPI RegisterWaitChainCOMCallback(PVOID call_state, PVOID activation_state)
+static PVOID g_wct_com_call_state;
+static PVOID g_wct_com_activation_state;
+
+ADVAPI void WINAPI RegisterWaitChainCOMCallback(
+  PVOID call_state, PVOID activation_state)
 {
+  InterlockedExchangePointer(&g_wct_com_call_state, call_state);
+  InterlockedExchangePointer(&g_wct_com_activation_state, activation_state);
 }

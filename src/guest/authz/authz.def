@@ -1,17 +1,25 @@
 LIBRARY authz.dll
 EXPORTS
-    AuthzInitializeResourceManager @21
-    AuthzFreeResourceManager @11
-    AuthzInitializeContextFromToken @16
-    AuthzInitializeContextFromSid @15
+    AuthzAccessCheck @1
+    AuthzEnumerateSecurityEventSources @5
+    AuthzFreeAuditEvent @7
     AuthzFreeContext @9
     AuthzFreeHandle @10
-    AuthzAccessCheck @1
+    AuthzFreeResourceManager @11
     AuthzGetInformationFromContext @12
-    AuthzEnumerateSecurityEventSources @5
+    AuthzInitializeContextFromAuthzContext @14
+    AuthzInitializeContextFromSid @15
+    AuthzInitializeContextFromToken @16
+    AuthzInitializeResourceManager @21
     AuthzInstallSecurityEventSource @23
     AuthzRegisterSecurityEventSource @29
     AuthzReportSecurityEvent @30
     AuthzReportSecurityEventFromParams @31
     AuthzUninstallSecurityEventSource @34
     AuthzUnregisterSecurityEventSource @36
+    AuthziFreeAuditEventType @40
+    AuthziInitializeAuditEvent @44
+    AuthziInitializeAuditEventType @45
+    AuthziInitializeAuditParams @46
+    AuthziLogAuditEvent @51
+    GetCentralAccessPoliciesByDN @63

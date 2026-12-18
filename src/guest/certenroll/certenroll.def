@@ -1,5 +1,9 @@
 LIBRARY CertEnroll.dll
 EXPORTS
     DllCanUnloadNow @17 PRIVATE
+    CeEnrollTpmCertificate @43 NONAME
+    CeFreeTpmCertInfo @44 NONAME
+    IsLogonCertificateTemplateAvailable @49
+    CeEnrollTpmCertificateEx @54 NONAME
     DllGetActivationFactory @55 PRIVATE
     DllGetClassObject @56 PRIVATE

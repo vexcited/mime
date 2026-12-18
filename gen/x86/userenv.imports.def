@@ -20,8 +20,10 @@ EXPORTS
     GetUserProfileDirectoryA@12
     GetUserProfileDirectoryW@12
     LeaveCriticalPolicySection@4
+    LoadProfileExtender@4
     LoadUserProfileA@8
     LoadUserProfileW@8
     RegisterGPNotification@8
+    UnloadProfileExtender@4
     UnloadUserProfile@8
     UnregisterGPNotification@4

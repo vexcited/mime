@@ -68,6 +68,7 @@ EXPORTS
     SaslInitializeSecurityContextW@48
     SaslSetContextOption@16
     SealMessage@16
+    SecCacheSspiPackages@0
     SeciAllocateAndSetCallFlags@8
     SeciAllocateAndSetCallTarget@16
     SeciAllocateAndSetIPAddress@12
@@ -84,6 +85,7 @@ EXPORTS
     SspiEncryptAuthIdentity@4
     SspiExcludePackage@12
     SspiFreeAuthIdentity@4
+    SspiGetComputerNameForSPN@8
     SspiGetTargetHostName@8
     SspiIsAuthIdentityEncrypted@4
     SspiLocalFree@4
@@ -91,6 +93,7 @@ EXPORTS
     SspiPrepareForCredRead@16
     SspiPrepareForCredWrite@28
     SspiUnmarshalAuthIdentity@12
+    SspiUnmarshalAuthIdentityInternal@16
     SspiValidateAuthIdentity@4
     SspiZeroAuthIdentity@4
     TranslateNameA@20

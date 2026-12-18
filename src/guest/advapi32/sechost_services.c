@@ -248,12 +248,46 @@ ADVAPI DWORD WINAPI I_QueryTagInformation(PVOID machine, DWORD level, PVOID para
     return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
-ADVAPI DWORD WINAPI I_ScQueryServiceConfig(PVOID handle, DWORD level, PVOID *config)
+ADVAPI DWORD WINAPI I_ScQueryServiceConfig(
+  PVOID handle, DWORD level, PVOID *config)
 {
-    (void)handle;
-    (void)level;
-    (void)config;
-    return ERROR_CALL_NOT_IMPLEMENTED;
+  if (!handle) {
+    return ERROR_INVALID_HANDLE;
+  }
+  if (!config || level != 0) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  *config = nullptr;
+
+  HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+  if (!adv) {
+    return ERROR_INVALID_HANDLE;
+  }
+  typedef BOOL(WINAPI *PFN_QSC)(PVOID, PVOID, DWORD, LPDWORD);
+  PFN_QSC qsc = (PFN_QSC)(void *)GetProcAddress(adv, "QueryServiceConfigW");
+  if (!qsc) {
+    return ERROR_PROC_NOT_FOUND;
+  }
+
+  DWORD needed = 0;
+  if (!qsc(handle, nullptr, 0, &needed) &&
+      GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+    return GetLastError();
+  }
+  if (!needed) {
+    needed = 256;
+  }
+  PVOID buf = LocalAlloc(LPTR, needed);
+  if (!buf) {
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  if (!qsc(handle, buf, needed, &needed)) {
+    DWORD err = GetLastError();
+    LocalFree(buf);
+    return err;
+  }
+  *config = buf;
+  return ERROR_SUCCESS;
 }
 
 ADVAPI DWORD WINAPI I_ScSendPnPMessage(PVOID a1, ULONGLONG a2, DWORD message, DWORD flags, int *data, PVOID a6)

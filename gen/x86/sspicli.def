@@ -70,6 +70,7 @@ EXPORTS
     SaslInitializeSecurityContextW=SECUR32.SaslInitializeSecurityContextW
     SaslSetContextOption=SECUR32.SaslSetContextOption
     SealMessage=SECUR32.SealMessage
+    SecCacheSspiPackages=_SecCacheSspiPackages@0
     SeciAllocateAndSetCallFlags=SECUR32.SeciAllocateAndSetCallFlags
     SeciAllocateAndSetCallTarget=SECUR32.SeciAllocateAndSetCallTarget
     SeciAllocateAndSetIPAddress=SECUR32.SeciAllocateAndSetIPAddress
@@ -86,6 +87,7 @@ EXPORTS
     SspiEncryptAuthIdentity=SECUR32.SspiEncryptAuthIdentity
     SspiExcludePackage=SECUR32.SspiExcludePackage
     SspiFreeAuthIdentity=SECUR32.SspiFreeAuthIdentity
+    SspiGetComputerNameForSPN=_SspiGetComputerNameForSPN@8
     SspiGetTargetHostName=SECUR32.SspiGetTargetHostName
     SspiIsAuthIdentityEncrypted=SECUR32.SspiIsAuthIdentityEncrypted
     SspiLocalFree=SECUR32.SspiLocalFree
@@ -93,6 +95,7 @@ EXPORTS
     SspiPrepareForCredRead=SECUR32.SspiPrepareForCredRead
     SspiPrepareForCredWrite=SECUR32.SspiPrepareForCredWrite
     SspiUnmarshalAuthIdentity=SECUR32.SspiUnmarshalAuthIdentity
+    SspiUnmarshalAuthIdentityInternal=_SspiUnmarshalAuthIdentityInternal@16
     SspiValidateAuthIdentity=SECUR32.SspiValidateAuthIdentity
     SspiZeroAuthIdentity=SECUR32.SspiZeroAuthIdentity
     TranslateNameA=SECUR32.TranslateNameA

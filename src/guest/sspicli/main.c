@@ -1,4 +1,5 @@
 #include <mime/win32/winbase.h>
+#include <mime/win32/sspi.h>
 #include <mime/ntapi.h>
 #include <mime/ntrtl.h>
 
@@ -105,6 +106,122 @@ __declspec(dllexport) BOOLEAN WINAPI SspiGetComputerNameForSPN(
 
   memcpy(out, p, chars * sizeof(WCHAR));
   return TRUE;
+}
+
+typedef struct SSPI_PACKED_CREDS {
+  USHORT cbHeaderLength;
+  USHORT cbStructureLength;
+  GUID CredType;
+  ULONG ByteArrayOffset;
+  USHORT ByteArrayLength;
+} SSPI_PACKED_CREDS;
+
+static bool sspi_range_ok(ULONG offset, ULONG length, ULONG total)
+{
+  return offset + length >= offset && offset + length <= total;
+}
+
+__declspec(dllexport) SECURITY_STATUS WINAPI SspiUnmarshalAuthIdentityInternal(
+  ULONG length, PCHAR bytes, PSEC_WINNT_AUTH_IDENTITY_OPAQUE *identity,
+  PULONG consumed)
+{
+  if (!identity) {
+    return SEC_E_INVALID_TOKEN;
+  }
+
+  *identity = nullptr;
+
+  if (consumed) {
+    *consumed = 0;
+  }
+
+  if (!bytes || length < sizeof(SEC_WINNT_AUTH_IDENTITY_EX2)) {
+    return SEC_E_INVALID_TOKEN;
+  }
+
+  const SEC_WINNT_AUTH_IDENTITY_EX2 *e =
+    (const SEC_WINNT_AUTH_IDENTITY_EX2 *)bytes;
+  ULONG size = e->cbStructureLength;
+
+  if (e->Version != SEC_WINNT_AUTH_IDENTITY_VERSION_2 ||
+      e->cbHeaderLength < sizeof(*e) ||
+      size < e->cbHeaderLength ||
+      size > 0xFFF7u ||
+      size > length) {
+    return SEC_E_INVALID_TOKEN;
+  }
+
+  if (!sspi_range_ok(e->UserOffset, e->UserLength, size) ||
+      !sspi_range_ok(e->DomainOffset, e->DomainLength, size) ||
+      !sspi_range_ok(e->PackageListOffset, e->PackageListLength, size) ||
+      !sspi_range_ok(
+        e->PackedCredentialsOffset, e->PackedCredentialsLength, size)) {
+    return SEC_E_INVALID_TOKEN;
+  }
+
+  if (e->PackedCredentialsOffset) {
+    if (e->PackedCredentialsLength < sizeof(SSPI_PACKED_CREDS)) {
+      return SEC_E_INVALID_TOKEN;
+    }
+
+    const SSPI_PACKED_CREDS *p =
+      (const SSPI_PACKED_CREDS *)((const UCHAR *)e +
+                                  e->PackedCredentialsOffset);
+
+    if (p->cbHeaderLength < sizeof(*p) ||
+        p->cbStructureLength > e->PackedCredentialsLength ||
+        !sspi_range_ok(
+          p->ByteArrayOffset, p->ByteArrayLength, p->cbStructureLength)) {
+      return SEC_E_INVALID_TOKEN;
+    }
+  }
+  else if (e->PackedCredentialsLength) {
+    return SEC_E_INVALID_TOKEN;
+  }
+
+  PVOID copy = LocalAlloc(LMEM_FIXED, size);
+
+  if (!copy) {
+    return SEC_E_INSUFFICIENT_MEMORY;
+  }
+
+  memcpy(copy, e, size);
+  *identity = copy;
+
+  if (consumed) {
+    *consumed = size;
+  }
+
+  return SEC_E_OK;
+}
+
+__declspec(dllexport) ULONG WINAPI SecCacheSspiPackages(void)
+{
+  static WCHAR cache_path[] =
+    L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\SspiCache";
+  UNICODE_STRING key_name = {
+    (USHORT)(sizeof(cache_path) - sizeof(WCHAR)),
+    (USHORT)sizeof(cache_path),
+    cache_path,
+  };
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(
+    &oa, &key_name, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+  HANDLE key = nullptr;
+  ULONG disp = 0;
+  NTSTATUS st = NtCreateKey(
+    &key, KEY_READ | KEY_WRITE, &oa, 0, nullptr, 0, &disp);
+
+  if (!NT_SUCCESS(st)) {
+    st = NtOpenKey(&key, KEY_READ, &oa);
+
+    if (!NT_SUCCESS(st)) {
+      return RtlNtStatusToDosError(st);
+    }
+  }
+
+  NtClose(key);
+  return ERROR_SUCCESS;
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)

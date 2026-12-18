@@ -71,6 +71,7 @@ EXPORTS
     SaslInitializeSecurityContextW=SECUR32.SaslInitializeSecurityContextW
     SaslSetContextOption=SECUR32.SaslSetContextOption
     SealMessage=SECUR32.SealMessage
+    SecCacheSspiPackages
     SeciAllocateAndSetCallFlags=SECUR32.SeciAllocateAndSetCallFlags
     SeciAllocateAndSetCallTarget=SECUR32.SeciAllocateAndSetCallTarget
     SeciAllocateAndSetIPAddress=SECUR32.SeciAllocateAndSetIPAddress
@@ -97,6 +98,7 @@ EXPORTS
     SspiPrepareForCredRead=SECUR32.SspiPrepareForCredRead
     SspiPrepareForCredWrite=SECUR32.SspiPrepareForCredWrite
     SspiUnmarshalAuthIdentity=SECUR32.SspiUnmarshalAuthIdentity
+    SspiUnmarshalAuthIdentityInternal
     SspiValidateAuthIdentity=SECUR32.SspiValidateAuthIdentity
     SspiZeroAuthIdentity=SECUR32.SspiZeroAuthIdentity
     TranslateNameA=SECUR32.TranslateNameA

@@ -1,4 +1,3 @@
-; The EfsUtilGetCurrentKey forwarder is omitted.
 LIBRARY feclient.dll
 EXPORTS
     DpQueryUserProtectorDescriptor @1
@@ -52,6 +51,7 @@ EXPORTS
     EfsClientWriteFileRaw @49
     EfsClientWriteFileWithHeaderRaw @50
     EfsReprotectFile @51
+    EfsUtilGetCurrentKey @52
     EfsValidateTokenForConsumer @53
     EfsValidateUserForConsumer @54
     FeClClearCaches @55

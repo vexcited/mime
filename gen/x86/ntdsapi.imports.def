@@ -7,22 +7,36 @@ EXPORTS
     DsBindWithSpnA@20 @12
     DsBindWithSpnExA@24 @13
     DsBindWithSpnExW@24 @14
+    DsBindWithSpnExWWorker@24 @15
     DsBindWithSpnW@20 @16
     DsClientMakeSpnForTargetServerA@16 @18
     DsClientMakeSpnForTargetServerW@16 @19
     DsCrackNamesA@28 @20
     DsCrackNamesW@28 @21
+    DsCrackNamesWWorker@28 @22
+    DsFreeDomainControllerInfoWWorker@12 @35
     DsFreeNameResultA@4 @36
     DsFreeNameResultW@4 @37
+    DsFreeNameResultWWorker@4 @38
+    DsFreeNgcKeyWorker@4 @40
+    DsFreePasswordCredentials@4 @41
+    DsFreePasswordCredentialsWorker@4 @42
     DsFreeSpnArrayA@8 @45
     DsFreeSpnArrayW@8 @46
+    DsGetDomainControllerInfoWWorker@20 @52
     DsGetSpnA@36 @54
     DsGetSpnW@36 @55
+    DsMakePasswordCredentialsW@16 @77
+    DsMakePasswordCredentialsWWorker@16 @78
     DsMakeSpnA@28 @79
     DsMakeSpnW@28 @80
+    DsReadNgcKeyWWorker@16 @90
     DsServerRegisterSpnA@12 @114
     DsServerRegisterSpnW@12 @115
     DsUnBindA@4 @116
     DsUnBindW@4 @117
+    DsUnBindWWorker@4 @118
     DsWriteAccountSpnA@20 @121
     DsWriteAccountSpnW@20 @122
+    DsWriteNgcKeyW@16 @124
+    DsWriteNgcKeyWWorker@16 @125

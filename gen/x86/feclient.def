@@ -51,6 +51,7 @@ EXPORTS
     EfsClientWriteFileRaw=_EfsClientWriteFileRaw@12 @49
     EfsClientWriteFileWithHeaderRaw=_EfsClientWriteFileWithHeaderRaw@32 @50
     EfsReprotectFile=_EfsReprotectFile@8 @51
+    EfsUtilGetCurrentKey=_EfsUtilGetCurrentKey@16 @52
     EfsValidateTokenForConsumer=_EfsValidateTokenForConsumer@8 @53
     EfsValidateUserForConsumer=_EfsValidateUserForConsumer@8 @54
     FeClClearCaches=_FeClClearCaches@0 @55

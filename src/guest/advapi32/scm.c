@@ -1243,6 +1243,32 @@ ADVAPI BOOL WINAPI EnumServicesStatusW(SC_HANDLE manager, DWORD type, DWORD stat
     return enum_services(manager, FALSE, type, state, (BYTE *)services, size, needed, returned, resume, nullptr);
 }
 
+ADVAPI BOOL WINAPI EnumServiceGroupW(
+  SC_HANDLE manager, DWORD type, DWORD state, LPBYTE services, DWORD size,
+  LPDWORD needed, LPDWORD returned, LPDWORD resume, LPCWSTR group)
+{
+  return enum_services(
+    manager, FALSE, type, state, services, size, needed, returned, resume,
+    group);
+}
+
+ADVAPI DWORD WINAPI I_ScGetCurrentGroupStateW(
+  SC_HANDLE manager, LPWSTR group_name, LPDWORD state)
+{
+  if (!state) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  SC_OBJECT *m = object_find(manager, SCK_MANAGER);
+  if (!m) {
+    return ERROR_INVALID_HANDLE;
+  }
+  if (!group_name || !*group_name) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  *state = 1;
+  return ERROR_SUCCESS;
+}
+
 /* the A forms list the same services and convert what they put in the buffer. */
 static BOOL enum_ansi(SC_HANDLE manager, BOOL process, DWORD type, DWORD state, BYTE *buffer, DWORD size, LPDWORD needed,
                       LPDWORD returned, LPDWORD resume, LPCSTR group)
