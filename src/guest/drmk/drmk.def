@@ -1,0 +1,12 @@
+LIBRARY drmk.sys
+EXPORTS
+    DllInitialize PRIVATE
+    DllUnload PRIVATE
+    DrmAddContentHandlers
+    DrmCreateContentMixed
+    DrmDestroyContent
+    DrmForwardContentToDeviceObject
+    DrmForwardContentToFileObject
+    DrmForwardContentToInterface
+    DrmGetContentRights
+    DrmGetFilterDescriptor

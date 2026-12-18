@@ -1,0 +1,6 @@
+LIBRARY stream.sys
+EXPORTS
+    StreamClassDeviceNotification
+    StreamClassQueryMasterClockSync
+    StreamClassRegisterAdapter
+    StreamClassStreamNotification

@@ -1,0 +1,5 @@
+LIBRARY rndismp.sys
+EXPORTS
+    RndisMIndicateReceive
+    RndisMInitializeWrapper
+    RndisMSendComplete

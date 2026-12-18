@@ -1,0 +1,15 @@
+LIBRARY battc.sys
+EXPORTS
+    AdapterClassInitializeDevice
+    AdapterClassStatusNotify
+    AdapterClassUnload
+    BatteryClassInitializeDevice
+    BatteryClassIoctl
+    BatteryClassPeakPowerNotify
+    BatteryClassQueryWmiDataBlock
+    BatteryClassStatusNotify
+    BatteryClassSystemControl
+    BatteryClassUnload
+    BatteryClassUpdateData
+    DllInitialize PRIVATE
+    DllUnload PRIVATE

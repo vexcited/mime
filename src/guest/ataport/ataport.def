@@ -1,0 +1,27 @@
+LIBRARY ataport.sys
+EXPORTS
+    AtaPortBuildRequestSenseIrb
+    AtaPortCompleteAllActiveRequests
+    AtaPortCompleteRequest
+    AtaPortConvertPhysicalAddressToUlong
+    AtaPortCopyMemory
+    AtaPortDeviceStateChange
+    AtaPortEtwTraceLog
+    AtaPortGetDeviceBase
+    AtaPortGetParentBusType
+    AtaPortGetPhysicalAddress
+    AtaPortGetScatterGatherList
+    AtaPortGetUnCachedExtension
+    AtaPortInitialize
+    AtaPortNotification
+    AtaPortQuerySystemTime
+    AtaPortReadPortBufferUshort
+    AtaPortReadPortUchar
+    AtaPortReleaseRequestSenseIrb
+    AtaPortRequestCallback
+    AtaPortStallExecution
+    AtaPortWritePortBufferUshort
+    AtaPortWritePortUchar
+    AtaPortWritePortUlong
+    DllInitialize PRIVATE
+    DllUnload PRIVATE

@@ -664,6 +664,22 @@ mime_link(${MIME_SYSTEM32}/drivers/netio.sys ${MIME_GUEST_ARCH} OBJECTS kernel-n
     DEPENDS ${CMAKE_SOURCE_DIR}/src/guest/netio/netio.def ${MIME_NTOSKRNL_LIB} IMPLIB ${MIME_LIB}/netio.lib
     ROM ${MIME_ROM}/windrivers/netio.sys GROUPS guest)
 
+mime_kernel_library(battc battc.sys DRIVER)
+mime_kernel_library(drmk drmk.sys DRIVER)
+mime_kernel_library(portcls portcls.sys DRIVER)
+mime_kernel_library(ataport ataport.sys DRIVER)
+mime_kernel_library(pciidex pciidex.sys DRIVER)
+mime_kernel_library(fsdepends fsdepends.sys DRIVER)
+mime_kernel_library(kmpdc kmpdc.sys DRIVER)
+mime_kernel_library(btampm btampm.sys DRIVER)
+mime_kernel_library(devauthe devauthe.sys DRIVER)
+mime_kernel_library(stream stream.sys DRIVER)
+mime_kernel_library(ndistapi ndistapi.sys DRIVER)
+mime_kernel_library(usbport usbport.sys DRIVER)
+mime_kernel_library(rndismp rndismp.sys DRIVER)
+mime_kernel_library(appvvemgr appvvemgr.sys DRIVER)
+mime_kernel_library(hidparse hidparse.sys DRIVER)
+
 # ===================================== user =====================================
 
 if(MIME_GUEST_ARCH STREQUAL "arm64")

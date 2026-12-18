@@ -1,0 +1,13 @@
+LIBRARY fsdepends.sys
+EXPORTS
+    DependentFSCheckFileHandle
+    DependentFSCheckStoragePrivilege
+    DependentFSDismountForSystemEvent
+    DependentFSDismountForUnsurface
+    DependentFSGetVirtualStoragePolicies
+    DependentFSReferenceDependency
+    DependentFSRegister
+    DependentFSRegisterDeviceName
+    DependentFSUnregister
+    DllInitialize PRIVATE
+    DllUnload PRIVATE

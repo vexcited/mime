@@ -1,0 +1,19 @@
+LIBRARY portcls.sys
+EXPORTS
+    DllInitialize PRIVATE
+    DllUnload PRIVATE
+    PcAddAdapterDevice
+    PcAddStreamResource
+    PcDispatchIrp
+    PcForwardIrpSynchronous
+    PcInitializeAdapterDriver
+    PcNewPort
+    PcNewRegistryKey
+    PcRegisterAdapterPnpManagement
+    PcRegisterAdapterPowerManagement
+    PcRegisterPhysicalConnection
+    PcRegisterSubdevice
+    PcRemoveStreamResource
+    PcRequestNewPowerState
+    PcUnregisterAdapterPnpManagement
+    PcUnregisterAdapterPowerManagement

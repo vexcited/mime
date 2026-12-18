@@ -1,0 +1,9 @@
+LIBRARY kmpdc.sys
+EXPORTS
+    DllInitialize PRIVATE
+    DllUnload PRIVATE
+    PdcNotificationClientAcknowledge
+    PdcNotificationClientRegister
+    PdcNotificationClientUnregister
+    PdcResiliencyClientRegister
+    PdcResiliencyClientUnregister

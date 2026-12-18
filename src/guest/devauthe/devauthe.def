@@ -1,0 +1,9 @@
+LIBRARY devauthe.sys
+EXPORTS
+    DevAuthExportKey
+    DevAuthGetDeviceInfo
+    DevAuthGetHostMessage
+    DevAuthGetTelemetryInfo
+    DevAuthProcessDeviceMessage
+    DevAuthRegister
+    DevAuthUnregister

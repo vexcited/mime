@@ -1,0 +1,13 @@
+LIBRARY btampm.sys
+EXPORTS
+    BtaMpmBuildIndirectStringFromMessageWithSingleUTF8Arg
+    BtaMpmConnectionRequest
+    BtaMpmGetRemoteDeviceProfileVersionAndAttribute
+    BtaMpmRegister
+    BtaMpmRegisterPnp
+    BtaMpmSuspendRequest
+    BtaMpmUnregister
+    BtaMpmUnregisterPnp
+    BtaMpmUpdateConnectionStatus
+    BtaMpmUpdatePlayStatus
+    BtaMpmUpdateSuspendStatus

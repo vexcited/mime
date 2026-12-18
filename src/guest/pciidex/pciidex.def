@@ -1,0 +1,8 @@
+LIBRARY pciidex.sys
+EXPORTS
+    DllInitialize PRIVATE
+    DllUnload PRIVATE
+    PciIdeXGetBusData
+    PciIdeXInitialize
+    PciIdeXSetBusData
+    PciIdexGetBusLocation

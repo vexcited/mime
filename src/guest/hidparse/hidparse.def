@@ -1,0 +1,41 @@
+LIBRARY hidparse.sys
+EXPORTS
+    DllInitialize @1 PRIVATE
+    DllUnload @2 PRIVATE
+    HidP_FreeCollectionDescription @3
+    HidP_GetButtonArray @4
+    HidP_GetButtonCaps @5
+    HidP_GetCaps @6
+    HidP_GetCollectionDescription @7
+    HidP_GetCollectionDescription2 @8
+    HidP_GetData @9
+    HidP_GetExtendedAttributes @10
+    HidP_GetLinkCollectionNodes @11
+    HidP_GetScaledUsageValue @12
+    HidP_GetScaledUsageValue2 @13
+    HidP_GetSpecificButtonCaps @14
+    HidP_GetSpecificValueCaps @15
+    HidP_GetUsageValue @16
+    HidP_GetUsageValue2 @17
+    HidP_GetUsageValueArray @18
+    HidP_GetUsages @19
+    HidP_GetUsages2 @20
+    HidP_GetUsagesEx @21
+    HidP_GetValueCaps @22
+    HidP_InitializeReportForID @23
+    HidP_MaxDataListLength @24
+    HidP_MaxUsageListLength @25
+    HidP_SetButtonArray @26
+    HidP_SetData @27
+    HidP_SetScaledUsageValue @28
+    HidP_SetUsageValue @29
+    HidP_SetUsageValueArray @30
+    HidP_SetUsages @31
+    HidP_SysPowerCaps @32
+    HidP_SysPowerEvent @33
+    HidP_SysPowerEvent2 @34
+    HidP_TranslateUsageAndPagesToI8042ScanCodes @35
+    HidP_TranslateUsagesToI8042ScanCodes @36
+    HidP_UnsetUsages @37
+    HidP_UsageAndPageListDifference @38
+    HidP_UsageListDifference @39

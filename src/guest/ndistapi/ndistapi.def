@@ -1,0 +1,6 @@
+LIBRARY ndistapi.sys
+EXPORTS
+    NdisTapiCompleteRequest
+    NdisTapiDeregisterProvider
+    NdisTapiIndicateStatus
+    NdisTapiRegisterProvider
