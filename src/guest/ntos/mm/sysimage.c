@@ -1,4 +1,5 @@
 #include "../ntos.h"
+#include "../ex/firmware.h"
 
 /*
  * windows keeps every image of the kernel in PsLoadedModuleList: the kernel, the hal, the boot drivers and each driver
@@ -2950,6 +2951,40 @@ static void sync_kernel_globals(void)
           enc_va ^ __builtin_bswap64(wa ^ kdbg[i]), wn & 63u);
       }
       write_sysimage_data(image, m->SizeOfImage, kdbg_rva, kdbg, sizeof(kdbg));
+      static BOOLEAN g_acpi_cache_ready;
+      if (!g_acpi_cache_ready &&
+          make_sysimage_range_rw(image, m->SizeOfImage, 0x0E0F680u,
+                                 sizeof(LIST_ENTRY)) &&
+          make_sysimage_range_rw(image, m->SizeOfImage, 0x00FC3580u,
+                                 sizeof(FAST_MUTEX))) {
+        ExInitializeFastMutex((PFAST_MUTEX)(image->Base + 0x00FC3580u));
+        PLIST_ENTRY acpi_head = (PLIST_ENTRY)(image->Base + 0x0E0F680u);
+        InitializeListHead(acpi_head);
+        const UCHAR *fw_base =
+          (HalBootInfo && HalBootInfo->firmware_phys)
+            ? (const UCHAR *)HalPhysmap(HalBootInfo->firmware_phys)
+            : nullptr;
+        ULONG acpi_count = KiFirmwareAcpiCount();
+        for (ULONG i = 0; i < acpi_count; i++) {
+          ULONG sig = 0, sz = 0;
+          const UCHAR *tbl = KiFirmwareAcpi(i, &sig, &sz);
+          if (!tbl || sz < 36u || sig == 0x53434146u)
+            continue;
+          PUCHAR node = ExAllocatePoolWithTag(
+            NonPagedPoolNx, (SIZE_T)0x18u + sz, KI_TAG('A', 'c', 'p', 'i'));
+          if (!node)
+            continue;
+          memset(node, 0, 0x18u);
+          if (fw_base && tbl >= fw_base &&
+              (ULONG64)(tbl - fw_base) < HalBootInfo->firmware_size) {
+            *(PULONG64)(node + 0x10u) =
+              HalBootInfo->firmware_phys + (ULONG64)(tbl - fw_base);
+          }
+          memcpy(node + 0x18u, tbl, sz);
+          InsertTailList(acpi_head, (PLIST_ENTRY)node);
+        }
+        g_acpi_cache_ready = TRUE;
+      }
     }
     ensure_pnp_root_devnode(image, m->SizeOfImage);
   }

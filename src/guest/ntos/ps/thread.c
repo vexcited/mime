@@ -20,6 +20,59 @@ static KEVENT g_reap_event;
 static BOOLEAN g_reaper_started;
 static HANDLE g_idle_synth_tids[MAXIMUM_PROCESSORS];
 
+#define PSP_THREAD_INDEX_SLOTS 256u
+
+typedef struct _PSP_THREAD_INDEX_SLOT {
+  PEPROCESS Process;
+  ULONG64 SequenceNumber;
+  ULONG64 NextIndex;
+} PSP_THREAD_INDEX_SLOT;
+
+static PSP_THREAD_INDEX_SLOT g_thread_index_slots[PSP_THREAD_INDEX_SLOTS];
+
+static ULONG64 alloc_thread_index_locked(PEPROCESS process)
+{
+  PSP_THREAD_INDEX_SLOT *free_slot = nullptr;
+  for (ULONG i = 0; i < PSP_THREAD_INDEX_SLOTS; i++) {
+    PSP_THREAD_INDEX_SLOT *s = &g_thread_index_slots[i];
+    if (s->Process == process && s->SequenceNumber == process->SequenceNumber)
+      return ++s->NextIndex;
+    if (!free_slot && !s->Process)
+      free_slot = s;
+  }
+
+  ULONG64 max_seq = 0;
+  for (PLIST_ENTRY e = process->ThreadListHead.Flink;
+       e != &process->ThreadListHead; e = e->Flink) {
+    PETHREAD t = CONTAINING_RECORD(e, ETHREAD, ThreadListEntry);
+    if (t->ListSequence > max_seq)
+      max_seq = t->ListSequence;
+  }
+  ULONG64 next = max_seq + 1ull;
+  if (free_slot) {
+    free_slot->Process = process;
+    free_slot->SequenceNumber = process->SequenceNumber;
+    free_slot->NextIndex = next;
+  }
+  return next;
+}
+
+static void release_thread_index_locked(PEPROCESS process)
+{
+  if (!(process->Terminating || process->Exited) ||
+      !IsListEmpty(&process->ThreadListHead))
+    return;
+  for (ULONG i = 0; i < PSP_THREAD_INDEX_SLOTS; i++) {
+    PSP_THREAD_INDEX_SLOT *s = &g_thread_index_slots[i];
+    if (s->Process == process && s->SequenceNumber == process->SequenceNumber) {
+      s->Process = nullptr;
+      s->SequenceNumber = 0;
+      s->NextIndex = 0;
+      return;
+    }
+  }
+}
+
 HANDLE PsIdleSynthesizedTid(ULONG cpu)
 {
   return cpu < RTL_NUMBER_OF(g_idle_synth_tids) ? g_idle_synth_tids[cpu]
@@ -122,13 +175,16 @@ void PspThreadDelete(PVOID object)
         thread->Cid.UniqueThread = nullptr;
     }
     if (thread->ThreadListEntry.Flink) {
-        PEPROCESS process = CONTAINING_RECORD(thread->Tcb.Process, EPROCESS, Pcb);
-        ULONG64 s = KiAcquireDispatcherLock();
-        RemoveEntryList(&thread->ThreadListEntry);
-        process->GoneKernelTime += thread->Tcb.KernelTime - thread->Tcb.KernelTime % KI_CLOCK_TICK_HNS;
-        process->GoneUserTime += thread->Tcb.UserTime - thread->Tcb.UserTime % KI_CLOCK_TICK_HNS;
-        process->GoneCycleTime += thread->Tcb.CycleTime;
-        KiReleaseDispatcherLock(s);
+      PEPROCESS process = CONTAINING_RECORD(thread->Tcb.Process, EPROCESS, Pcb);
+      ULONG64 s = KiAcquireDispatcherLock();
+      RemoveEntryList(&thread->ThreadListEntry);
+      release_thread_index_locked(process);
+      process->GoneKernelTime +=
+        thread->Tcb.KernelTime - thread->Tcb.KernelTime % KI_CLOCK_TICK_HNS;
+      process->GoneUserTime +=
+        thread->Tcb.UserTime - thread->Tcb.UserTime % KI_CLOCK_TICK_HNS;
+      process->GoneCycleTime += thread->Tcb.CycleTime;
+      KiReleaseDispatcherLock(s);
     }
     if (thread->Tcb.StackAllocation) {
         PVOID alloc = thread->Tcb.StackAllocation;
@@ -234,10 +290,8 @@ static NTSTATUS allocate_thread(PEPROCESS process, BOOLEAN system,
 
 static NTSTATUS insert_thread(PEPROCESS process, PETHREAD thread)
 {
-  static ULONG64 sequence;
   ULONG64 s = KiAcquireDispatcherLock();
 
-  /* the last exiting thread sets Terminating under this same lock. */
   if (process->Terminating) {
     KiReleaseDispatcherLock(s);
     return STATUS_PROCESS_IS_TERMINATING;
@@ -246,8 +300,8 @@ static NTSTATUS insert_thread(PEPROCESS process, PETHREAD thread)
   ObReferenceObject(thread);
   InsertTailList(&process->Pcb.ThreadListHead, &thread->Tcb.ThreadListEntry);
   process->Pcb.ActiveThreads++;
+  thread->ListSequence = alloc_thread_index_locked(process);
   InsertTailList(&process->ThreadListHead, &thread->ThreadListEntry);
-  thread->ListSequence = ++sequence;
   process->ThreadCount++;
   KiReleaseDispatcherLock(s);
   return STATUS_SUCCESS;
@@ -701,8 +755,10 @@ static NTSTATUS prepare_user_thread(PEPROCESS process, PVOID start,
     PVOID stack_limit = (PVOID)committed;
     thread->NativeStackAllocation = native_stack;
     thread->NativeStackSize = native_stack ? native_size : 0;
-    thread->StartAddress = user_start;
-    thread->Win32StartAddress = start;
+    thread->StartAddress =
+      (PVOID)MiUserShadowBackingToGenuine(process, (ULONG_PTR)user_start);
+    thread->Win32StartAddress =
+      (PVOID)MiUserShadowBackingToGenuine(process, (ULONG_PTR)start);
     thread->Tcb.Teb = teb_va;
 
     PTEB teb = teb_va;
@@ -1572,10 +1628,16 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
         out.times[3] = thread->Tcb.UserTime - thread->Tcb.UserTime % KI_CLOCK_TICK_HNS;
         size = sizeof(out.times);
         break;
-    case ThreadQuerySetWin32StartAddress:
-        out.ptr = thread->Win32StartAddress;
-        size = sizeof(PVOID);
-        break;
+    case ThreadQuerySetWin32StartAddress: {
+      PVOID addr = thread->Win32StartAddress;
+      if (!thread->SystemThread && addr) {
+        PEPROCESS proc = (PEPROCESS)thread->Tcb.Process;
+        addr = (PVOID)MiUserShadowBackingToGenuine(proc, (ULONG_PTR)addr);
+      }
+      out.ptr = addr;
+      size = sizeof(PVOID);
+      break;
+    }
     case ThreadPriority:
         out.u32 = (ULONG)thread->Tcb.BasePriority;
         size = sizeof(ULONG);
@@ -1681,10 +1743,16 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
         out.u32 = 5;
         size = sizeof(ULONG);
         break;
-    case 59: /* ThreadIndexInformation: 1 and 1 for the first thread on windows 11. */
-        out.times[0] = 0x100000001ull;
-        size = sizeof(ULONG64);
-        break;
+    case 59: {
+      ULONG64 seq = thread->ListSequence ? thread->ListSequence : 1ull;
+      ULONG idx = (ULONG)seq;
+      ULONG gen = (ULONG)(seq >> 32) + 1u;
+      if (!idx)
+        idx = 1u;
+      out.times[0] = ((ULONG64)gen << 32) | (ULONG64)idx;
+      size = sizeof(ULONG64);
+      break;
+    }
     case 35: /* ThreadSuspendCount */
         out.u32 = thread->Tcb.SuspendCount;
         size = sizeof(ULONG);

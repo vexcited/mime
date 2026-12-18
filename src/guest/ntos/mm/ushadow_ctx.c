@@ -185,11 +185,6 @@ void MiUserShadowSanitizeThreadContext64(PETHREAD thread, PCONTEXT ctx)
   if ((ctx->ContextFlags & CONTEXT_CONTROL) != CONTEXT_CONTROL)
     return;
   PEPROCESS process = (PEPROCESS)thread->Tcb.Process;
-  /* Local profilers unwind against the backing image's function table. */
-  if (process && process == PsCurrentProcess() && !PspIsWow64Process(process)) {
-    ctx_cache_clear_64(thread, process);
-    return;
-  }
   if (!process_has_shadow(process)) {
     if (process)
       ctx_cache_clear_64(thread, process);
@@ -217,15 +212,21 @@ ULONG_PTR MiUserShadowRestoreRip64(PETHREAD thread, ULONG_PTR current_rip,
     return 0;
 
   ULONG_PTR restored = 0;
+  ULONG_PTR candidate = 0;
   ULONG64 state = ctx_cache_lock();
   MI_SHADOW_CTX_SLOT *s = find_slot_locked(thread, process);
   if (s && s->Valid64) {
-    if (s->SanitizedGenuineRip == requested_rip &&
-        s->OriginalBackingRip == current_rip) {
-      restored = s->OriginalBackingRip;
-      s->Generation = ++g_ctx_cache_gen;
+    if (s->SanitizedGenuineRip == requested_rip) {
+      if (s->OriginalBackingRip == current_rip) {
+        restored = s->OriginalBackingRip;
+        s->Generation = ++g_ctx_cache_gen;
+      }
+      else {
+        candidate = s->OriginalBackingRip;
+        s->Generation = ++g_ctx_cache_gen;
+      }
     }
-    else if (s->SanitizedGenuineRip != requested_rip) {
+    else {
       s->Valid64 = FALSE;
       s->OriginalBackingRip = 0;
       s->SanitizedGenuineRip = 0;
@@ -234,6 +235,9 @@ ULONG_PTR MiUserShadowRestoreRip64(PETHREAD thread, ULONG_PTR current_rip,
     }
   }
   ctx_cache_unlock(state);
+
+  if (!restored && candidate && MiUserShadowIsBackingVa(process, candidate))
+    restored = candidate;
   return restored;
 }
 

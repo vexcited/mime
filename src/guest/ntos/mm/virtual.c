@@ -3214,21 +3214,28 @@ static NTSTATUS query_working_set_ex(PEPROCESS process, PVOID info,
                 BOOLEAN own_relocation = vad->Type == MiVadImage && vad->Section &&
                                          vad->StartVa != vad->Section->Image.ImageBase &&
                                          !(vad->Flags & MM_VAD_RELOCATED_SHARED);
-                BOOLEAN shared = view && (vad->Type == MiVadShared || own_relocation || !(pte & MM_PTE_VALID) ||
-                                          (pte & MM_PTE_SW_SHARED));
-                BOOLEAN live = (pte & MM_PTE_VALID) && !(pte & MM_PTE_SW_TRIMMED) &&
+                BOOLEAN shared =
+                  view && (vad->Type == MiVadShared || own_relocation ||
+                           !(pte & MM_PTE_VALID) || (pte & MM_PTE_SW_SHARED));
+                BOOLEAN shared_original = shared && vad->Type == MiVadImage;
+                BOOLEAN live = (pte & MM_PTE_VALID) &&
+                               !(pte & MM_PTE_SW_TRIMMED) &&
                                !(prot & (PAGE_NOACCESS | PAGE_GUARD));
                 if (live) {
-                    /* a private page carries the private class word, a view page the image one plus the
-                       view bits windows reports for it. */
-                    attributes = 1 | (ULONG64)(prot & 0x7FF) << 4;
-                    attributes |= shared ? 1ull << 1 | 1ull << 2 | 1ull << 3 | 1ull << 30 | 1ull << 15
-                                         : 5ull << 24;
-                    if (page_locked(process, va & ~(ULONG_PTR)(PAGE_SIZE - 1)))
-                        attributes |= 1ull << 22; /* Locked */
-                } else if (shared) {
-                    /* an image page that is not resident still reports the class and the shared bit. */
-                    attributes = 1ull << 30 | 1ull << 15;
+                  attributes = 1 | (ULONG64)(prot & 0x7FF) << 4;
+                  attributes |= shared
+                    ? 1ull << 1 | 1ull << 2 | 1ull << 3 | 1ull << 30 |
+                        1ull << 15
+                    : 5ull << 24;
+                  if (shared_original)
+                    attributes |= 1ull << 28;
+                  if (page_locked(process, va & ~(ULONG_PTR)(PAGE_SIZE - 1)))
+                    attributes |= 1ull << 22;
+                }
+                else if (shared) {
+                  attributes = 1ull << 30 | 1ull << 15;
+                  if (shared_original)
+                    attributes |= 1ull << 28;
                 }
             }
             MiUnlockAddressSpace(as);

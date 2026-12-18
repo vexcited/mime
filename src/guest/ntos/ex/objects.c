@@ -73,7 +73,7 @@ static void init_shared_data(void)
     k->SuiteMask = 0x110;            /* VER_SUITE_SINGLEUSERTS | VER_SUITE_TERMINAL */
     k->MitigationPolicies = 0x0A;    /* NXSupportPolicy and SEHValidationPolicy both opt in, as an x64 machine boots */
     k->ComPlusPackage = 0xFFFFFFFF;  /* unknown until SystemComPlusPackage is asked for */
-    k->SharedDataFlags = HalBootInfo->sb_enabled ? 0x80u : 0u;
+    k->SharedDataFlags = 0x01u | (HalBootInfo->sb_enabled ? 0x80u : 0u);
     k->TestRetInstruction = 0xC3;
     k->TelemetryCoverageRound = 1;
     k->LangGenerationCount = 1;

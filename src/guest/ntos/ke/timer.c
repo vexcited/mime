@@ -43,16 +43,11 @@ ULONG64 KiQueryInterruptTime(void)
  */
 static UCHAR qpc_shift(void)
 {
-#ifdef __x86_64__
-  return 0;
-#else
   ULONG64 f = HalBootInfo->timer_frequency;
   UCHAR shift = 0;
-  if (f > 100000000)
-    while ((f >> shift) > 30000000)
-      shift++;
+  while (shift < 63 && (f >> shift) > 30000000)
+    shift++;
   return shift;
-#endif
 }
 
 static MIME_HYPERVISOR_SHARED_PAGE *g_hypervisor_page;
@@ -148,7 +143,18 @@ static ULONG64 qpc_increment(void)
 
 ULONGLONG NTAPI KeQueryInterruptTime(void)
 {
+  if (!SharedUserData)
     return KiQueryInterruptTime();
+  LONG high;
+  ULONG low;
+  do {
+    high = __atomic_load_n(&SharedUserData->InterruptTime.High1Time,
+                           __ATOMIC_ACQUIRE);
+    low = __atomic_load_n(&SharedUserData->InterruptTime.LowPart,
+                          __ATOMIC_ACQUIRE);
+  } while (high != __atomic_load_n(&SharedUserData->InterruptTime.High2Time,
+                                   __ATOMIC_ACQUIRE));
+  return ((ULONGLONG)(ULONG)high << 32) | low;
 }
 
 void NTAPI KeQuerySystemTime(PLARGE_INTEGER time)
@@ -552,10 +558,12 @@ static void update_shared_time(ULONG64 counter)
     SharedUserData->BaselineSystemTimeQpc = SharedUserData->BaselineInterruptTimeQpc = qpc_of(counter);
     SharedUserData->QpcSystemTimeIncrement = SharedUserData->QpcInterruptTimeIncrement = increment;
     SharedUserData->QpcSystemTimeIncrementShift = SharedUserData->QpcInterruptTimeIncrementShift = qpc_increment_shift();
-    /* writers update High2 first and High1 last so readers detect torn reads. */
-    SharedUserData->InterruptTime.High2Time = (LONG)(now >> 32);
-    SharedUserData->InterruptTime.LowPart = (ULONG)now;
-    SharedUserData->InterruptTime.High1Time = (LONG)(now >> 32);
+    __atomic_store_n(&SharedUserData->InterruptTime.High2Time,
+                     (LONG)(now >> 32), __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->InterruptTime.LowPart, (ULONG)now,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->InterruptTime.High1Time,
+                     (LONG)(now >> 32), __ATOMIC_RELEASE);
     SharedUserData->SystemTime.High2Time = (LONG)(system >> 32);
     SharedUserData->SystemTime.LowPart = (ULONG)system;
     SharedUserData->SystemTime.High1Time = (LONG)(system >> 32);
@@ -593,14 +601,21 @@ static void check_stalled_dispatch(ULONG64 now)
  */
 void KiChargeServiceTime(PKPRCB prcb, ULONG64 start_counter, BOOLEAN dpc)
 {
-    ULONG64 elapsed = HalCounterToHns(HalReadCounter() - start_counter);
-    if (dpc)
-        prcb->DpcTime += elapsed;
-    else
-        prcb->InterruptTime += elapsed;
-    prcb->KernelTime += elapsed;
-    if (prcb->CurrentThread != prcb->IdleThread)
-        prcb->TickTime += elapsed;
+  ULONG64 elapsed = HalCounterToHns(HalReadCounter() - start_counter);
+  if (dpc)
+    prcb->DpcTime += elapsed;
+  else
+    prcb->InterruptTime += elapsed;
+  prcb->KernelTime += elapsed;
+#ifdef __x86_64__
+  if (dpc)
+    prcb->WinDpcTime = (ULONG)(prcb->DpcTime / KI_CLOCK_TICK_HNS);
+  else
+    prcb->WinInterruptTime = (ULONG)(prcb->InterruptTime / KI_CLOCK_TICK_HNS);
+  prcb->WinKernelTime = (ULONG)(prcb->KernelTime / KI_CLOCK_TICK_HNS);
+#endif
+  if (prcb->CurrentThread != prcb->IdleThread)
+    prcb->TickTime += elapsed;
 }
 
 /* interrupts masked. */
@@ -625,17 +640,24 @@ void KiClockInterrupt(PKTRAP_FRAME frame)
         ULONG64 elapsed = now - prcb->TickTime;
         prcb->TickTime = now;
         if (frame && KI_TRAP_FROM_USER(frame)) {
-            cur->UserTime += elapsed;
-            prcb->UserTime += elapsed;
-        } else {
-            cur->KernelTime += elapsed;
-            prcb->KernelTime += elapsed;
+          cur->UserTime += elapsed;
+          prcb->UserTime += elapsed;
+#ifdef __x86_64__
+          prcb->WinUserTime = (ULONG)(prcb->UserTime / KI_CLOCK_TICK_HNS);
+#endif
+        }
+        else {
+          cur->KernelTime += elapsed;
+          prcb->KernelTime += elapsed;
+#ifdef __x86_64__
+          prcb->WinKernelTime = (ULONG)(prcb->KernelTime / KI_CLOCK_TICK_HNS);
+#endif
         }
         cur->Quantum -= (LONG)elapsed;
         if (cur->Quantum <= 0) {
             cur->Quantum = 0;
-            /* only threads of the same or higher priority get the processor. */
-            if (KiReadySummary >> cur->Priority)
+            /* A pinned waiter may need us to move to an idle CPU. */
+            if (KiReadySummary)
                 prcb->DispatchPending = TRUE;
         }
     }

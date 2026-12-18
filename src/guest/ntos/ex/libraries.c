@@ -116,8 +116,17 @@ void ExpInitializeLibraries(void)
         SeCiPrivateApis[0] = (PVOID)SeCiValidateFileObject;
         SeCiPrivateApis[1] = (PVOID)SeCiCheckSignedFile;
         SeCiPrivateApis[2] = (PVOID)SeCiVerifyHashInCatalog;
-        ((NTSTATUS(NTAPI *)(ULONG, PVOID, ULONG, PVOID, PVOID))__imp_CiInitialize)(6, lists, 5, SeCiCallbacks,
-                                                                                    SeCiPrivateApis);
+        ULONG ci_opts = 0x00000006u;
+        ULONG npp = VslGetNestedPageProtectionFlags();
+        if (npp & 0x00000002u)
+          ci_opts |= 0x00004000u;
+        if (npp & 0x00000020u)
+          ci_opts |= 0x00008000u;
+        if (npp & 0x00000004u)
+          ci_opts |= 0x00010000u;
+        ((NTSTATUS(NTAPI *)(ULONG, PVOID, ULONG, PVOID, PVOID))
+           __imp_CiInitialize)(ci_opts, lists, 5, SeCiCallbacks,
+                               SeCiPrivateApis);
     }
 
     /* IoInitSystemPreDrivers: the transport once more, then the first phase of hardware errors. */

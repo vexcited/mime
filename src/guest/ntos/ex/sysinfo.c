@@ -576,31 +576,37 @@ const UCHAR *KiFirmwareAcpi(ULONG index, PULONG signature, PULONG size)
 }
 #endif
 
-PVOID NTAPI HalAcpiGetTableEx(PVOID loader_block, ULONG signature, PCSTR oem_id, PCSTR oem_table_id)
+static BOOLEAN acpi_id_match(const UCHAR *field, SIZE_T field_len,
+                             PCSTR expected)
 {
-    ULONG count = KiFirmwareAcpiCount();
-    for (ULONG i = 0; i < count; i++) {
-        ULONG sig = 0, size = 0;
-        const UCHAR *table = KiFirmwareAcpi(i, &sig, &size);
-        if (!table || sig != signature)
-            continue;
-        if (oem_id) {
-            SIZE_T len = strlen(oem_id);
-            if (len > 6)
-                len = 6;
-            if (size < 16 || memcmp(table + 10, oem_id, len) != 0)
-                continue;
-        }
-        if (oem_table_id) {
-            SIZE_T len = strlen(oem_table_id);
-            if (len > 8)
-                len = 8;
-            if (size < 24 || memcmp(table + 16, oem_table_id, len) != 0)
-                continue;
-        }
-        return (PVOID)table;
-    }
-    return nullptr;
+  SIZE_T flen = field_len;
+  while (flen && (field[flen - 1] == 0 || field[flen - 1] == ' '))
+    flen--;
+  SIZE_T elen = 0;
+  while (elen < field_len && expected[elen] != 0)
+    elen++;
+  while (elen && expected[elen - 1] == ' ')
+    elen--;
+  return flen == elen && (flen == 0 || memcmp(field, expected, flen) == 0);
+}
+
+PVOID NTAPI HalAcpiGetTableEx(PVOID loader_block, ULONG signature, PCSTR oem_id,
+                              PCSTR oem_table_id)
+{
+  ULONG count = KiFirmwareAcpiCount();
+  for (ULONG i = 0; i < count; i++) {
+    ULONG sig = 0, size = 0;
+    const UCHAR *table = KiFirmwareAcpi(i, &sig, &size);
+    if (!table || sig != signature)
+      continue;
+    if (oem_id && (size < 16 || !acpi_id_match(table + 10, 6, oem_id)))
+      continue;
+    if (oem_table_id &&
+        (size < 24 || !acpi_id_match(table + 16, 8, oem_table_id)))
+      continue;
+    return (PVOID)table;
+  }
+  return nullptr;
 }
 
 void KiBootIdentifier(GUID *out)
@@ -1025,8 +1031,11 @@ static ULONG fill_processes_filtered(PUCHAR buffer, ULONG capacity,
         SYSTEM_THREAD_INFORMATION *t = (SYSTEM_THREAD_INFORMATION *)at;
         t->CreateTime.QuadPart = (LONGLONG)thread->CreateTime;
         if (addresses) {
-          t->StartAddress = thread->SystemThread ? thread->Win32StartAddress
-                                                 : thread->StartAddress;
+          PVOID sa = thread->SystemThread ? thread->Win32StartAddress
+                                          : thread->StartAddress;
+          if (!thread->SystemThread && sa)
+            sa = (PVOID)MiUserShadowBackingToGenuine(p, (ULONG_PTR)sa);
+          t->StartAddress = sa;
         }
         t->ClientId = thread->Cid;
         t->Priority = thread->Tcb.Priority;
@@ -1058,9 +1067,12 @@ static ULONG fill_processes_filtered(PUCHAR buffer, ULONG capacity,
         if (extended) {
           PVOID *more = (PVOID *)(t + 1);
           if (addresses) {
+            PVOID w32 = thread->Win32StartAddress;
+            if (!thread->SystemThread && w32)
+              w32 = (PVOID)MiUserShadowBackingToGenuine(p, (ULONG_PTR)w32);
             more[0] = thread->Tcb.StackBase;
             more[1] = thread->Tcb.StackLimit;
-            more[2] = thread->Win32StartAddress;
+            more[2] = w32;
           }
           more[3] = thread->SystemThread ? nullptr : thread->Tcb.Teb;
         }
@@ -3304,11 +3316,21 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         } boot = {};
         boot.FirmwareType = ExpFirmwareType;
         KiBootIdentifier(&boot.BootIdentifier);
-        if (HalBootInfo->tpm_wbcl_size) {
-          boot.BootFlags = 0x18ull;
-        }
-        else if (HalBootInfo->host_tpm_version >= 2) {
+        if (HalBootInfo->tpm_wbcl_size || HalBootInfo->host_tpm_version >= 2) {
           boot.BootFlags = 0x10ull;
+          if (HalBootInfo->tpm_wbcl_size) {
+            ULONG type = 0;
+            ULONG len = 0;
+            UCHAR dummy = 0;
+            NTSTATUS st = CmQueryValue(
+              L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\"
+              L"IntegrityServices",
+              L"WBCLDrtm", &type, &dummy, &len);
+            if ((st == STATUS_SUCCESS || st == STATUS_BUFFER_OVERFLOW) &&
+                type == 3u && len > 0) {
+              boot.BootFlags |= 0x08ull;
+            }
+          }
         }
         ULONG need = sizeof(boot);
         if (returned)
@@ -3327,9 +3349,22 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         }
         return KiCopyToUser((PUCHAR)info + 0x18, &boot.BootFlags, sizeof(boot.BootFlags));
     }
-    case 143: /* SystemSecureBootPolicyInformation */
-    case 171: /* SystemSecureBootPolicyFullInformation */
-      /* SeSecureBootQueryInformation returns 0x80430006 without a signed policy blob. */
+    case 143: {
+      if (!HalBootInfo->sb_enabled)
+        return (NTSTATUS)0x80430006;
+      struct {
+        GUID PolicyPublisher;
+        ULONG PolicyVersion;
+        ULONG PolicyOptions;
+      } policy = {
+        .PolicyPublisher = {0x77fa9abd, 0x0359, 0x4d32,
+                            {0xbd, 0x60, 0x28, 0xf4, 0xe7, 0x8f, 0x78, 0x4b}},
+        .PolicyVersion = 1u,
+        .PolicyOptions = 0u,
+      };
+      return copy_info(info, &policy, sizeof(policy), length, returned);
+    }
+    case 171:
       return (NTSTATUS)0x80430006;
     case 179: /* SystemSecureBootPlatformManifestInformation */
       return (NTSTATUS)0xC0EB0006;

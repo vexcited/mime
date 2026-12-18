@@ -740,6 +740,8 @@ NTSTATUS NTAPI HvlUnmapDmaRanges(ULONG count, PVOID ranges, PULONG unmapped)
 NTSTATUS NTAPI VslQuerySecureDevice(PVOID device, PVOID out)
 {
   (void)device;
+  if (!out)
+    return STATUS_INVALID_PARAMETER;
   memset(out, 0, 16);
   return g_vsm_enabled ? STATUS_NOT_FOUND : STATUS_NO_VSM_;
 }
@@ -749,15 +751,22 @@ BOOLEAN NTAPI VslGetSecurePciEnabled(void)
   return FALSE;
 }
 
-NTSTATUS NTAPI VslExchangeEntropy(PVOID entropy)
+NTSTATUS NTAPI VslExchangeEntropy(PVOID entropy, SIZE_T size)
 {
+  if (!entropy || size == 0 || size > 0x1000)
+    return STATUS_INVALID_PARAMETER;
   if (!g_vsm_enabled)
     return STATUS_NO_VSM_;
-  if (!entropy)
-    return STATUS_INVALID_PARAMETER;
-  PULONG64 out = entropy;
-  for (ULONG i = 0; i < 4; i++)
-    out[i] = MiRandom();
+  PUCHAR out = entropy;
+  SIZE_T offset = 0;
+  while (offset < size) {
+    ULONG64 word = MiRandom();
+    SIZE_T chunk = size - offset;
+    if (chunk > sizeof(word))
+      chunk = sizeof(word);
+    memcpy(out + offset, &word, chunk);
+    offset += chunk;
+  }
   return STATUS_SUCCESS;
 }
 
@@ -767,6 +776,8 @@ NTSTATUS NTAPI VslRetrieveMailbox(ULONG64 key, PVOID identity, UCHAR index,
   (void)key;
   (void)index;
   (void)mdl;
+  if (!identity || !size)
+    return STATUS_INVALID_PARAMETER;
   const ULONG64 *id = identity;
   if (!(id[0] | id[1]) || *size - 1 > 0x1F9FFF)
     return STATUS_INVALID_PARAMETER;
