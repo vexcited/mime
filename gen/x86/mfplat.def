@@ -39,6 +39,7 @@ EXPORTS
     MFFrameRateToAverageTimePerFrame=_MFFrameRateToAverageTimePerFrame@12
     MFGetAttributesAsBlob=_MFGetAttributesAsBlob@12
     MFGetAttributesAsBlobSize=_MFGetAttributesAsBlobSize@8
+    MFGetCallStackTracingWeakReference=_MFGetCallStackTracingWeakReference@0
     MFGetPlaneSize=_MFGetPlaneSize@16
     MFGetStrideForBitmapInfoHeader=_MFGetStrideForBitmapInfoHeader@12
     MFGetSystemTime=_MFGetSystemTime@0

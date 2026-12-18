@@ -76,6 +76,11 @@ EXPORTS
     WcsSetDefaultRenderingIntent=_WcsSetDefaultRenderingIntent@8 @104
     WcsSetUsePerUserProfiles=_WcsSetUsePerUserProfiles@12 @105
     WcsTranslateColors=_WcsTranslateColors@40 @106
+    InternalSetDeviceGammaRamp=_InternalSetDeviceGammaRamp@12 @203
+    InternalGetAppliedGammaRamp=_InternalGetAppliedGammaRamp@8 @205
+    InternalGetDeviceGammaCapability=_InternalGetDeviceGammaCapability@4 @206
+    InternalGetAppliedGDIGammaRamp=_InternalGetAppliedGDIGammaRamp@8 @207
+    InternalSetDeviceGDIGammaRamp=_InternalSetDeviceGDIGammaRamp@12 @208
     ColorProfileAddDisplayAssociation=_ColorProfileAddDisplayAssociation@28 @230
     ColorProfileRemoveDisplayAssociation=_ColorProfileRemoveDisplayAssociation@24 @231
     ColorProfileSetDisplayDefaultAssociation=_ColorProfileSetDisplayDefaultAssociation@28 @232

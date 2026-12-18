@@ -26,6 +26,8 @@ EXPORTS
     GetBufferedPaintTargetDC@4
     GetBufferedPaintTargetRect@8
     GetCurrentThemeName@24
+    GetThemeAnimationProperty@28
+    GetThemeAnimationTransform@28
     GetThemeAppProperties@0
     GetThemeBackgroundContentRect@24
     GetThemeBackgroundExtent@24
@@ -56,6 +58,7 @@ EXPORTS
     GetThemeSysString@16
     GetThemeTextExtent@36
     GetThemeTextMetrics@20
+    GetThemeTimingFunction@20
     GetThemeTransitionDuration@24
     GetWindowTheme@4
     HitTestThemeBackground@40

@@ -3,6 +3,7 @@ EXPORTS
     CreatePresentationFactory=_CreatePresentationFactory@12 @2005
     DCompositionAttachMouseDragToHwnd=_DCompositionAttachMouseDragToHwnd@12 @1017
     DCompositionAttachMouseWheelToHwnd=_DCompositionAttachMouseWheelToHwnd@12 @1018
+    DCompositionCreateInputSink=win32u.NtCreateCompositionInputSink @1019 NONAME
     DCompositionBoostCompositorClock=_DCompositionBoostCompositorClock@4 @1103
     DCompositionCreateDevice2=_DCompositionCreateDevice2@12 @1020
     DCompositionCreateDevice3=_DCompositionCreateDevice3@12 @1021
@@ -18,3 +19,6 @@ EXPORTS
     DwmEnableMMCSS=_DwmEnableMMCSS@4 @1027
     DwmFlush=_DwmFlush@0 @1029
     DwmpEnableDDASupport=_DwmpEnableDDASupport@0 @1030
+    DCompOpenSharedSurfaceHandle=_DCompOpenSharedSurfaceHandle@8 @1038 NONAME
+    DCompCreateSharedResourceFromHwnd=_DCompCreateSharedResourceFromHwnd@12 @1039 NONAME
+    DCompSetProcessFlag=_DCompSetProcessFlag@4 @1042 NONAME

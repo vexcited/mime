@@ -2,6 +2,7 @@ LIBRARY dcomp.dll
 EXPORTS
     DCompositionAttachMouseDragToHwnd @1017
     DCompositionAttachMouseWheelToHwnd @1018
+    DCompositionCreateInputSink=win32u.NtCreateCompositionInputSink @1019 NONAME
     DCompositionCreateDevice @1020
     DCompositionCreateDevice2 @1021
     DCompositionCreateDevice3 @1022
@@ -12,6 +13,9 @@ EXPORTS
     DwmEnableMMCSS @1027
     DwmFlush @1029
     DwmpEnableDDASupport @1030
+    DCompOpenSharedSurfaceHandle @1038 NONAME
+    DCompCreateSharedResourceFromHwnd @1039 NONAME
+    DCompSetProcessFlag @1042 NONAME
     DCompositionGetFrameId @1100
     DCompositionGetStatistics @1101
     DCompositionGetTargetStatistics @1102

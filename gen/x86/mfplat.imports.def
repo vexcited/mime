@@ -39,6 +39,7 @@ EXPORTS
     MFFrameRateToAverageTimePerFrame@12
     MFGetAttributesAsBlob@12
     MFGetAttributesAsBlobSize@8
+    MFGetCallStackTracingWeakReference@0
     MFGetPlaneSize@16
     MFGetStrideForBitmapInfoHeader@12
     MFGetSystemTime@0

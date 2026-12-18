@@ -76,6 +76,11 @@ EXPORTS
     WcsSetDefaultRenderingIntent@8 @104
     WcsSetUsePerUserProfiles@12 @105
     WcsTranslateColors@40 @106
+    InternalSetDeviceGammaRamp@12 @203
+    InternalGetAppliedGammaRamp@8 @205
+    InternalGetDeviceGammaCapability@4 @206
+    InternalGetAppliedGDIGammaRamp@8 @207
+    InternalSetDeviceGDIGammaRamp@12 @208
     ColorProfileAddDisplayAssociation@28 @230
     ColorProfileRemoveDisplayAssociation@24 @231
     ColorProfileSetDisplayDefaultAssociation@28 @232

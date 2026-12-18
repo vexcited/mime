@@ -132,6 +132,7 @@ EXPORTS
     mmioStringToFOURCCW@8
     mmioWrite@12
     mmsystemGetVersion@0
+    sndOpenSound@16
     sndPlaySoundA@8
     sndPlaySoundW@8
     timeBeginPeriod@4
