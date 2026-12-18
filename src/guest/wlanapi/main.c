@@ -1,4 +1,6 @@
 #include <mime/win32/winbase.h>
+#include <mime/afd.h>
+#include <mime/netguid.h>
 
 #ifndef ERROR_BAD_PROFILE
 #define ERROR_BAD_PROFILE 1206L
@@ -283,6 +285,8 @@ static USHORT g_handle_gen = 1;
 static WLAN_CLIENT_SLOT g_clients[WLAN_MAX_CLIENTS];
 static WLAN_INTERFACE_ENTRY g_ifaces[WLAN_MAX_INTERFACES];
 static DWORD g_iface_count = 0;
+static BOOL g_iface_synced = FALSE;
+static ULONGLONG g_iface_sync_tick = 0;
 
 static BOOL g_autoconf_bg_scan = TRUE;
 static DWORD g_autoconf_bss_type = 3;
@@ -508,6 +512,231 @@ static void free_profile_entry(WLAN_PROFILE_ENTRY *p)
   memset(p, 0, sizeof(*p));
 }
 
+static void wlan_widen(WCHAR *out, SIZE_T count, const char *s)
+{
+  SIZE_T i = 0;
+  for (; s[i] && i + 1 < count; i++) {
+    out[i] = (BYTE)s[i];
+  }
+
+  out[i] = 0;
+}
+
+static MIME_AFD_CONFIG *wlan_read_afd_config(void)
+{
+  static const WCHAR device[] = MIME_AFD_DEVICE;
+  UNICODE_STRING name = {
+    sizeof(device) - sizeof(WCHAR),
+    sizeof(device),
+    (PWSTR)device,
+  };
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &name, 0, nullptr, nullptr);
+  IO_STATUS_BLOCK io;
+  HANDLE afd = nullptr;
+  NTSTATUS st = NtCreateFile(
+    &afd, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oa, &io, nullptr, 0,
+    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+    FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0
+  );
+  if (!NT_SUCCESS(st)) {
+    return nullptr;
+  }
+
+  MIME_AFD_CONFIG *config = nullptr;
+  for (ULONG size = 65536; size <= (1u << 20) && !config; size *= 2) {
+    MIME_AFD_CONFIG *c = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
+    if (!c) {
+      break;
+    }
+
+    NTSTATUS io_st = NtDeviceIoControlFile(
+      afd, nullptr, nullptr, nullptr, &io, IOCTL_AFD_CONFIG, nullptr, 0,
+      c, size
+    );
+    if (NT_SUCCESS(io_st) && io.Information >= sizeof(*c) &&
+        c->Size <= io.Information) {
+      config = c;
+    }
+    else {
+      HeapFree(GetProcessHeap(), 0, c);
+      if (io_st != (NTSTATUS)0x80000005L) {
+        break;
+      }
+    }
+  }
+
+  NtClose(afd);
+  return config;
+}
+
+static void wlan_sync_ifaces_locked(BOOL force)
+{
+  ULONGLONG now = GetTickCount64();
+  if (!force && g_iface_synced && now - g_iface_sync_tick < 500) {
+    return;
+  }
+
+  MIME_AFD_CONFIG *c = wlan_read_afd_config();
+  g_iface_synced = TRUE;
+  g_iface_sync_tick = now;
+  if (!c) {
+    return;
+  }
+
+  const MIME_AFD_LINK *links = (const MIME_AFD_LINK *)(c + 1);
+  BOOL seen_slot[WLAN_MAX_INTERFACES] = {};
+  ULONG seen_idx[64];
+  WCHAR seen_desc[64][96];
+  ULONG seen_count = 0;
+
+  for (ULONG i = 0; i < c->Links; i++) {
+    const MIME_AFD_LINK *l = &links[i];
+    if ((l->Flags & MIME_AFD_IF_LOOPBACK) ||
+        l->Type == MIME_AFD_LINK_LOOPBACK || !l->Index) {
+      continue;
+    }
+
+    BOOL dup = FALSE;
+    for (ULONG k = 0; k < seen_count; k++) {
+      if (seen_idx[k] == l->Index) {
+        dup = TRUE;
+        break;
+      }
+    }
+
+    if (dup) {
+      continue;
+    }
+
+    const char *kind;
+    switch (l->Type) {
+      case MIME_AFD_LINK_ETHERNET:
+        kind = l->Description[0]
+          ? l->Description
+          : "Ethernet Network Adapter";
+        break;
+      case MIME_AFD_LINK_WIRELESS:
+        kind = l->Description[0]
+          ? l->Description
+          : "Wireless Network Adapter";
+        break;
+      default:
+        kind = l->Description[0] ? l->Description : "Network Adapter";
+        break;
+    }
+
+    WCHAR wide[64];
+    wlan_widen(wide, RTL_NUMBER_OF(wide), kind);
+    SIZE_T wlen = wcslen(wide);
+    ULONG same = 1;
+    for (ULONG k = 0; k < seen_count; k++) {
+      if (!wcsncmp(seen_desc[k], wide, wlen)) {
+        same++;
+      }
+    }
+
+    WCHAR desc[96];
+    if (same > 1) {
+      _snwprintf(
+        desc, RTL_NUMBER_OF(desc) - 1, L"%ls #%lu", wide, (unsigned long)same
+      );
+      desc[RTL_NUMBER_OF(desc) - 1] = 0;
+    }
+    else {
+      memcpy(desc, wide, (wlen + 1) * sizeof(WCHAR));
+    }
+
+    if (seen_count < 64) {
+      seen_idx[seen_count] = l->Index;
+      memcpy(seen_desc[seen_count], desc, sizeof(desc));
+      seen_count++;
+    }
+
+    if (l->Type != MIME_AFD_LINK_WIRELESS) {
+      continue;
+    }
+
+    char host[16] = {};
+    memcpy(host, l->Name, sizeof(host) - 1);
+    GUID guid;
+    MimeNetGuid(&guid, "adapter ", host);
+
+    BOOL admin_up = (l->Flags & MIME_AFD_IF_UP) != 0;
+    BOOL up = admin_up && (l->Flags & MIME_AFD_IF_RUNNING) != 0;
+    DWORD state = up ? 1u : 4u;
+
+    DWORD slot = WLAN_MAX_INTERFACES;
+    for (DWORD k = 0; k < g_iface_count && k < WLAN_MAX_INTERFACES; k++) {
+      if (g_ifaces[k].in_use && guid_eq(&g_ifaces[k].guid, &guid)) {
+        slot = k;
+        break;
+      }
+    }
+
+    if (slot < WLAN_MAX_INTERFACES) {
+      WLAN_INTERFACE_ENTRY *e = &g_ifaces[slot];
+      memcpy(e->description, desc, (wcslen(desc) + 1) * sizeof(WCHAR));
+      e->state = state;
+      e->signal_quality = up ? 85u : 0u;
+      if (up && !e->channel) {
+        e->channel = 36u;
+      }
+      else if (!up) {
+        e->channel = 0u;
+      }
+
+      seen_slot[slot] = TRUE;
+      continue;
+    }
+
+    if (g_iface_count >= WLAN_MAX_INTERFACES) {
+      continue;
+    }
+
+    slot = g_iface_count++;
+    WLAN_INTERFACE_ENTRY *e = &g_ifaces[slot];
+    memset(e, 0, sizeof(*e));
+    e->in_use = TRUE;
+    e->guid = guid;
+    memcpy(e->description, desc, (wcslen(desc) + 1) * sizeof(WCHAR));
+    e->state = state;
+    e->autoconf_enabled = TRUE;
+    e->bg_scan_enabled = TRUE;
+    e->bss_type = 3u;
+    e->radio_sw_state = admin_up ? 1u : 2u;
+    e->stored_radio_state = e->radio_sw_state;
+    e->channel = up ? 36u : 0u;
+    e->signal_quality = up ? 85u : 0u;
+    seen_slot[slot] = TRUE;
+  }
+
+  DWORD write = 0;
+  for (DWORD k = 0; k < g_iface_count && k < WLAN_MAX_INTERFACES; k++) {
+    if (!seen_slot[k]) {
+      for (DWORD p = 0; p < g_ifaces[k].profile_count && p < WLAN_MAX_PROFILES;
+           p++) {
+        if (g_ifaces[k].profiles[p].in_use) {
+          free_profile_entry(&g_ifaces[k].profiles[p]);
+        }
+      }
+
+      memset(&g_ifaces[k], 0, sizeof(g_ifaces[k]));
+      continue;
+    }
+
+    if (write != k) {
+      g_ifaces[write] = g_ifaces[k];
+      memset(&g_ifaces[k], 0, sizeof(g_ifaces[k]));
+    }
+
+    write++;
+  }
+
+  g_iface_count = write;
+  HeapFree(GetProcessHeap(), 0, c);
+}
+
 static DWORD open_client_common(
   DWORD client_version,
   PDWORD negotiated,
@@ -525,6 +754,7 @@ static DWORD open_client_common(
   }
 
   AcquireSRWLockExclusive(&g_wlan_lock);
+  wlan_sync_ifaces_locked(FALSE);
   DWORD slot = WLAN_MAX_CLIENTS;
   for (DWORD i = 0; i < WLAN_MAX_CLIENTS; i++) {
     if (!g_clients[i].in_use) {
@@ -707,12 +937,14 @@ static DWORD enum_interfaces_common(HANDLE client, PVOID *list)
     return ERROR_INVALID_PARAMETER;
   }
 
-  AcquireSRWLockShared(&g_wlan_lock);
+  AcquireSRWLockExclusive(&g_wlan_lock);
   DWORD err = validate_client_locked(client);
   if (err != ERROR_SUCCESS) {
-    ReleaseSRWLockShared(&g_wlan_lock);
+    ReleaseSRWLockExclusive(&g_wlan_lock);
     return err;
   }
+
+  wlan_sync_ifaces_locked(TRUE);
 
   DWORD count = 0;
   for (DWORD i = 0; i < g_iface_count && i < WLAN_MAX_INTERFACES; i++) {
@@ -726,7 +958,7 @@ static DWORD enum_interfaces_common(HANDLE client, PVOID *list)
                         (alloc_items - 1u) * sizeof(WLAN_INTERFACE_INFO_));
   WLAN_INTERFACE_INFO_LIST_ *out = WlanAllocateMemory(bytes);
   if (!out) {
-    ReleaseSRWLockShared(&g_wlan_lock);
+    ReleaseSRWLockExclusive(&g_wlan_lock);
     return ERROR_OUTOFMEMORY;
   }
 
@@ -748,7 +980,7 @@ static DWORD enum_interfaces_common(HANDLE client, PVOID *list)
     dst++;
   }
 
-  ReleaseSRWLockShared(&g_wlan_lock);
+  ReleaseSRWLockExclusive(&g_wlan_lock);
   *list = out;
   return ERROR_SUCCESS;
 }
@@ -6856,9 +7088,10 @@ DWORD WINAPI WFDLowPrivIsWfdSupportedInt(PBOOL is_supported)
     return ERROR_INVALID_PARAMETER;
   }
 
-  AcquireSRWLockShared(&g_wlan_lock);
+  AcquireSRWLockExclusive(&g_wlan_lock);
+  wlan_sync_ifaces_locked(FALSE);
   *is_supported = g_iface_count > 0 ? TRUE : FALSE;
-  ReleaseSRWLockShared(&g_wlan_lock);
+  ReleaseSRWLockExclusive(&g_wlan_lock);
   return ERROR_SUCCESS;
 }
 
@@ -7353,13 +7586,14 @@ DWORD WINAPI WFDGetPrimaryAdapterStateInt(
     return ERROR_INVALID_PARAMETER;
   }
 
-  AcquireSRWLockShared(&g_wlan_lock);
+  AcquireSRWLockExclusive(&g_wlan_lock);
+  wlan_sync_ifaces_locked(FALSE);
   DWORD err = validate_wfd_client_locked(client_handle);
   if (err == ERROR_SUCCESS) {
     *adapter_state = g_iface_count > 0 ? 1u : 0u;
   }
 
-  ReleaseSRWLockShared(&g_wlan_lock);
+  ReleaseSRWLockExclusive(&g_wlan_lock);
   return err;
 }
 

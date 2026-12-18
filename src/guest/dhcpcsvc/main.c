@@ -6,11 +6,18 @@
  */
 #include <mime/win32/winbase.h>
 #include <mime/win32/iphlpapi.h>
+#include <mime/win32/rpc.h>
 #include <mime/afd.h>
 
+#ifndef RPC_S_SERVER_UNAVAILABLE
 #define RPC_S_SERVER_UNAVAILABLE 1722L
+#endif
 #define ERROR_BUFFER_OVERFLOW_ 111L
 #define ERROR_ARITHMETIC_RANGE 474L
+#define DHCP_NDR_DATA_REP 0x00000010u
+#define DHCP_RPC_AUTHN_WINNT 10
+#define DHCP_RPC_AUTHN_DEFAULT_LOCAL 20
+#define DHCP_RPC_QOS_IDENTITY_DYNAMIC 1
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *reserved) { return TRUE; }
 
@@ -105,18 +112,283 @@ static DWORD adapter_luid(const WCHAR *name, ULONG64 *luid)
     return error;
 }
 
-/* what a call that names an adapter and then asks the service gives. */
-static DWORD ask_service(const WCHAR *adapter)
+typedef RPC_STATUS(RPC_ENTRY *RPC_FROM_STR_W)(RPC_WSTR, RPC_BINDING_HANDLE *);
+typedef RPC_STATUS(RPC_ENTRY *RPC_SET_AUTH_EX_W)(
+  RPC_BINDING_HANDLE,
+  RPC_WSTR,
+  unsigned long,
+  unsigned long,
+  RPC_AUTH_IDENTITY_HANDLE,
+  unsigned long,
+  RPC_SECURITY_QOS *
+);
+typedef RPC_STATUS(RPC_ENTRY *RPC_BINDING_FREE_FN)(RPC_BINDING_HANDLE *);
+typedef RPC_STATUS(RPC_ENTRY *I_RPC_BUF_FN)(RPC_MESSAGE *);
+
+typedef struct {
+  RPC_FROM_STR_W from_string;
+  RPC_SET_AUTH_EX_W set_auth_ex;
+  RPC_BINDING_FREE_FN free_binding;
+  I_RPC_BUF_FN get_buffer;
+  I_RPC_BUF_FN send_receive;
+  I_RPC_BUF_FN free_buffer;
+} DHCP_RPC_API;
+
+static BOOL load_rpc_api(DHCP_RPC_API *api)
 {
-    ULONG64 luid;
-    DWORD error = adapter_luid(adapter, &luid);
-    return error ? error : RPC_S_SERVER_UNAVAILABLE;
+  HMODULE mod = GetModuleHandleW(L"rpcrt4.dll");
+  if (!mod) {
+    mod = LoadLibraryW(L"rpcrt4.dll");
+  }
+
+  if (!mod) {
+    return FALSE;
+  }
+
+  api->from_string =
+    (RPC_FROM_STR_W)(void *)GetProcAddress(mod, "RpcBindingFromStringBindingW");
+  api->set_auth_ex =
+    (RPC_SET_AUTH_EX_W)(void *)GetProcAddress(mod, "RpcBindingSetAuthInfoExW");
+  api->free_binding =
+    (RPC_BINDING_FREE_FN)(void *)GetProcAddress(mod, "RpcBindingFree");
+  api->get_buffer =
+    (I_RPC_BUF_FN)(void *)GetProcAddress(mod, "I_RpcGetBuffer");
+  api->send_receive =
+    (I_RPC_BUF_FN)(void *)GetProcAddress(mod, "I_RpcSendReceive");
+  api->free_buffer =
+    (I_RPC_BUF_FN)(void *)GetProcAddress(mod, "I_RpcFreeBuffer");
+
+  return api->from_string && api->set_auth_ex && api->free_binding &&
+         api->get_buffer && api->send_receive && api->free_buffer;
 }
 
-/* a call that asks the service when it is given an adapter and goes to it at once when it is not. */
+static RPC_CLIENT_INTERFACE g_dhcpv4_client_if = {
+  sizeof(RPC_CLIENT_INTERFACE),
+  {
+    {
+      0x3c4728c5, 0xf0ab, 0x448b,
+      { 0xbd, 0xa1, 0x6c, 0xe0, 0x1e, 0xb0, 0xa6, 0xd5 },
+    },
+    { 1, 0 },
+  },
+  {
+    {
+      0x8A885D04, 0x1CEB, 0x11C9,
+      { 0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60 },
+    },
+    { 2, 0 },
+  },
+  nullptr,
+  0,
+  nullptr,
+  0,
+  nullptr,
+  0,
+};
+
+static DWORD dhcp_rpc_call(
+  unsigned int proc_num,
+  const BYTE *req,
+  ULONG req_len,
+  BYTE **reply_out,
+  ULONG *reply_len
+)
+{
+  if (reply_out) {
+    *reply_out = nullptr;
+  }
+
+  if (reply_len) {
+    *reply_len = 0;
+  }
+
+  DHCP_RPC_API api;
+  if (!load_rpc_api(&api)) {
+    return RPC_S_SERVER_UNAVAILABLE;
+  }
+
+  RPC_BINDING_HANDLE binding = nullptr;
+  RPC_STATUS status = api.from_string(
+    (RPC_WSTR)L"ncalrpc:[dhcpcsvc]", &binding
+  );
+  if (status != RPC_S_OK || !binding) {
+    return RPC_S_SERVER_UNAVAILABLE;
+  }
+
+  RPC_SECURITY_QOS qos = {
+    RPC_C_SECURITY_QOS_VERSION,
+    0,
+    DHCP_RPC_QOS_IDENTITY_DYNAMIC,
+    RPC_C_IMP_LEVEL_IMPERSONATE,
+  };
+  status = api.set_auth_ex(
+    binding, nullptr, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+    DHCP_RPC_AUTHN_WINNT, nullptr, RPC_C_AUTHZ_NONE, &qos
+  );
+  if (status != RPC_S_OK) {
+    status = api.set_auth_ex(
+      binding, nullptr, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+      DHCP_RPC_AUTHN_DEFAULT_LOCAL, nullptr, RPC_C_AUTHZ_NONE, &qos
+    );
+  }
+
+  if (status != RPC_S_OK) {
+    api.free_binding(&binding);
+    return RPC_S_SERVER_UNAVAILABLE;
+  }
+
+  RPC_MESSAGE msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.Handle = binding;
+  msg.DataRepresentation = DHCP_NDR_DATA_REP;
+  msg.BufferLength = req_len;
+  msg.ProcNum = proc_num;
+  msg.RpcInterfaceInformation = &g_dhcpv4_client_if;
+
+  status = api.get_buffer(&msg);
+  if (status != RPC_S_OK) {
+    api.free_binding(&binding);
+    return status;
+  }
+
+  if (req_len && req) {
+    memcpy(msg.Buffer, req, req_len);
+  }
+
+  status = api.send_receive(&msg);
+  if (status == RPC_S_OK && reply_out && reply_len && msg.BufferLength) {
+    BYTE *copy = HeapAlloc(GetProcessHeap(), 0, msg.BufferLength);
+    if (!copy) {
+      status = ERROR_NOT_ENOUGH_MEMORY;
+    }
+    else {
+      memcpy(copy, msg.Buffer, msg.BufferLength);
+      *reply_out = copy;
+      *reply_len = msg.BufferLength;
+    }
+  }
+
+  if (msg.Buffer) {
+    api.free_buffer(&msg);
+  }
+
+  api.free_binding(&binding);
+  return status;
+}
+
+typedef struct {
+  const BYTE *data;
+  ULONG len;
+  ULONG pos;
+} NDR_READER;
+
+static BOOL ndr_align(NDR_READER *r, ULONG mask)
+{
+  ULONG next = (r->pos + mask) & ~mask;
+  if (next < r->pos || next > r->len) {
+    return FALSE;
+  }
+
+  r->pos = next;
+  return TRUE;
+}
+
+static BOOL ndr_bytes(NDR_READER *r, void *out, ULONG n)
+{
+  if (n > r->len - r->pos) {
+    return FALSE;
+  }
+
+  if (out && n) {
+    memcpy(out, r->data + r->pos, n);
+  }
+
+  r->pos += n;
+  return TRUE;
+}
+
+static BOOL ndr_u8(NDR_READER *r, BYTE *out)
+{
+  return ndr_bytes(r, out, 1);
+}
+
+static BOOL ndr_u32(NDR_READER *r, ULONG *out)
+{
+  if (!ndr_align(r, 3)) {
+    return FALSE;
+  }
+
+  return ndr_bytes(r, out, 4);
+}
+
+static DWORD rpc_luid_u32(unsigned int proc_num, ULONG64 luid, DWORD *out)
+{
+  BYTE req[16] = {};
+  memcpy(req + 8, &luid, sizeof(luid));
+  BYTE *reply = nullptr;
+  ULONG reply_len = 0;
+  DWORD st = dhcp_rpc_call(proc_num, req, sizeof(req), &reply, &reply_len);
+  if (st != RPC_S_OK) {
+    return st;
+  }
+
+  NDR_READER r = { reply, reply_len, 0 };
+  ULONG val = 0;
+  ULONG ret = RPC_S_SERVER_UNAVAILABLE;
+  BOOL ok = ndr_u32(&r, &val) && ndr_u32(&r, &ret);
+  HeapFree(GetProcessHeap(), 0, reply);
+  if (!ok) {
+    return RPC_S_SERVER_UNAVAILABLE;
+  }
+
+  if (out) {
+    *out = val;
+  }
+
+  return ret;
+}
+
+static DWORD rpc_probe_service(ULONG64 luid, BOOL has_luid)
+{
+  if (has_luid) {
+    DWORD dummy = 0;
+    return rpc_luid_u32(4, luid, &dummy);
+  }
+
+  BYTE req[4] = {};
+  BYTE *reply = nullptr;
+  ULONG reply_len = 0;
+  DWORD st = dhcp_rpc_call(16, req, sizeof(req), &reply, &reply_len);
+  if (reply) {
+    HeapFree(GetProcessHeap(), 0, reply);
+  }
+
+  return st == RPC_S_OK ? ERROR_SUCCESS : st;
+}
+
+static void signal_dhcp_event(void)
+{
+  HANDLE ev = OpenEventW(0x0002, FALSE, L"DHCPNEWIPADDRESS");
+  if (ev) {
+    SetEvent(ev);
+    CloseHandle(ev);
+  }
+}
+
+static DWORD ask_service(const WCHAR *adapter)
+{
+  ULONG64 luid = 0;
+  DWORD error = adapter_luid(adapter, &luid);
+  if (error) {
+    return error;
+  }
+
+  return rpc_probe_service(luid, TRUE);
+}
+
 static DWORD ask_service_optional(const WCHAR *adapter)
 {
-    return adapter ? ask_service(adapter) : RPC_S_SERVER_UNAVAILABLE;
+  return adapter ? ask_service(adapter) : rpc_probe_service(0, FALSE);
 }
 
 /* ------------------------------------------------------------------ initialization and memory */
@@ -213,62 +485,107 @@ void WINAPI DhcpFreeLeaseInfoArray(DWORD count, BYTE **array)
 
 DWORD WINAPI DhcpAcquireParameters(WCHAR *adapter)
 {
-    return adapter ? ask_service(adapter) : ERROR_INVALID_PARAMETER;
+  if (!adapter) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  DWORD error = ask_service(adapter);
+  if (!error) {
+    signal_dhcp_event();
+  }
+
+  return error;
 }
 
 DWORD WINAPI DhcpAcquireParametersByBroadcast(WCHAR *adapter)
 {
-    return adapter ? ask_service(adapter) : ERROR_INVALID_PARAMETER;
+  if (!adapter) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  DWORD error = ask_service(adapter);
+  if (!error) {
+    signal_dhcp_event();
+  }
+
+  return error;
 }
 
 DWORD WINAPI DhcpFallbackRefreshParams(WCHAR *adapter)
 {
-    return adapter ? ask_service(adapter) : ERROR_INVALID_PARAMETER;
+  return adapter ? ask_service(adapter) : ERROR_INVALID_PARAMETER;
 }
 
 DWORD WINAPI DhcpNotifyMediaReconnected(WCHAR *adapter)
 {
-    return adapter ? ask_service(adapter) : ERROR_INVALID_PARAMETER;
+  if (!adapter) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  DWORD error = ask_service(adapter);
+  if (!error) {
+    signal_dhcp_event();
+  }
+
+  return error;
 }
 
 DWORD WINAPI DhcpReleaseParameters(WCHAR *adapter)
 {
-    return adapter ? ask_service(adapter) : ERROR_INVALID_PARAMETER;
+  return adapter ? ask_service(adapter) : ERROR_INVALID_PARAMETER;
 }
 
-/* a refresh with no adapter goes to the service for all of them. */
 DWORD WINAPI DhcpStaticRefreshParams(WCHAR *adapter)
 {
-    return ask_service_optional(adapter);
+  return ask_service_optional(adapter);
 }
 
 DWORD WINAPI DhcpGetOriginalSubnetMask(WCHAR *adapter, DWORD *mask)
 {
-    return adapter && mask ? ask_service(adapter) : ERROR_INVALID_PARAMETER;
+  if (!adapter || !mask) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  ULONG64 luid = 0;
+  DWORD error = adapter_luid(adapter, &luid);
+  if (error) {
+    return error;
+  }
+
+  *mask = 0;
+  return rpc_luid_u32(24, luid, mask);
 }
 
 DWORD WINAPI DhcpIsMeteredDetected(WCHAR *adapter, DWORD *metered)
 {
-    if (!adapter || !metered)
-        return ERROR_INVALID_PARAMETER;
-    ULONG64 luid;
-    DWORD error = adapter_luid(adapter, &luid);
-    if (error)
-        return error;
-    *metered = 0;
-    return RPC_S_SERVER_UNAVAILABLE;
+  if (!adapter || !metered) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  ULONG64 luid = 0;
+  DWORD error = adapter_luid(adapter, &luid);
+  if (error) {
+    return error;
+  }
+
+  *metered = 0;
+  return rpc_luid_u32(4, luid, metered);
 }
 
 DWORD WINAPI Dhcpv4CheckServerAvailability(WCHAR *adapter, DWORD *available)
 {
-    if (!adapter || !available)
-        return ERROR_INVALID_PARAMETER;
-    ULONG64 luid;
-    DWORD error = adapter_luid(adapter, &luid);
-    if (error)
-        return error;
-    *available = 0;
-    return RPC_S_SERVER_UNAVAILABLE;
+  if (!adapter || !available) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  ULONG64 luid = 0;
+  DWORD error = adapter_luid(adapter, &luid);
+  if (error) {
+    return error;
+  }
+
+  *available = 0;
+  return rpc_luid_u32(36, luid, available);
 }
 
 typedef DWORD(WINAPI *GET_IF_TABLE)(PMIB_IF_TABLE2 *);
@@ -464,11 +781,115 @@ DWORD WINAPI DhcpEnumInterfaces(PVOID list)
     return entries ? ERROR_SUCCESS : ERROR_NOT_ENOUGH_MEMORY;
 }
 
-DWORD WINAPI DhcpGetDhcpServicedConnections(ULONG_PTR reserved, PVOID *connections, DWORD *count)
+DWORD WINAPI DhcpGetDhcpServicedConnections(
+  ULONG_PTR reserved,
+  PVOID *connections,
+  DWORD *count
+)
 {
-    if (!count || !connections || reserved)
-        return ERROR_INVALID_PARAMETER;
+  if (!count || !connections || reserved) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  *connections = nullptr;
+  *count = 0;
+
+  BYTE req[4] = {};
+  BYTE *reply = nullptr;
+  ULONG reply_len = 0;
+  DWORD st = dhcp_rpc_call(30, req, sizeof(req), &reply, &reply_len);
+  if (st != RPC_S_OK) {
+    return st;
+  }
+
+  NDR_READER r = { reply, reply_len, 0 };
+  ULONG list_ref = 0;
+  if (!ndr_u32(&r, &list_ref)) {
+    HeapFree(GetProcessHeap(), 0, reply);
     return RPC_S_SERVER_UNAVAILABLE;
+  }
+
+  WCHAR **out_list = nullptr;
+  ULONG out_count = 0;
+  BOOL ok = TRUE;
+  if (list_ref) {
+    ULONG max_count = 0;
+    ok = ndr_u32(&r, &max_count) && max_count <= 256;
+    ULONG *refs = ok && max_count
+      ? HeapAlloc(GetProcessHeap(), 0, max_count * sizeof(ULONG))
+      : nullptr;
+    if (max_count && !refs) {
+      ok = FALSE;
+    }
+
+    for (ULONG i = 0; ok && i < max_count; i++) {
+      ok = ndr_u32(&r, &refs[i]);
+    }
+
+    if (ok && max_count) {
+      out_list = HeapAlloc(
+        GetProcessHeap(), HEAP_ZERO_MEMORY, max_count * sizeof(WCHAR *)
+      );
+      if (!out_list) {
+        ok = FALSE;
+      }
+    }
+
+    for (ULONG i = 0; ok && i < max_count; i++) {
+      if (!refs[i]) {
+        continue;
+      }
+
+      ULONG smax = 0, soff = 0, sact = 0;
+      ok = ndr_u32(&r, &smax) && ndr_u32(&r, &soff) && ndr_u32(&r, &sact) &&
+           sact <= 260;
+      if (!ok) {
+        break;
+      }
+
+      WCHAR *str = HeapAlloc(
+        GetProcessHeap(), HEAP_ZERO_MEMORY, (sact + 1) * sizeof(WCHAR)
+      );
+      if (!str || !ndr_bytes(&r, str, sact * sizeof(WCHAR))) {
+        if (str) {
+          HeapFree(GetProcessHeap(), 0, str);
+        }
+
+        ok = FALSE;
+        break;
+      }
+
+      str[sact] = 0;
+      out_list[out_count++] = str;
+    }
+
+    if (refs) {
+      HeapFree(GetProcessHeap(), 0, refs);
+    }
+  }
+
+  ULONG srv_count = 0;
+  ULONG ret = RPC_S_SERVER_UNAVAILABLE;
+  if (ok) {
+    ok = ndr_u32(&r, &srv_count) && ndr_u32(&r, &ret);
+  }
+
+  HeapFree(GetProcessHeap(), 0, reply);
+  if (!ok || ret) {
+    if (out_list) {
+      for (ULONG i = 0; i < out_count; i++) {
+        HeapFree(GetProcessHeap(), 0, out_list[i]);
+      }
+
+      HeapFree(GetProcessHeap(), 0, out_list);
+    }
+
+    return ok ? ret : RPC_S_SERVER_UNAVAILABLE;
+  }
+
+  *connections = out_list;
+  *count = out_count;
+  return ERROR_SUCCESS;
 }
 
 DWORD WINAPI DhcpGetNotificationStatus(ULONG_PTR handle, PVOID status)
@@ -491,7 +912,19 @@ DWORD WINAPI DhcpGetTraceArray(PVOID *trace)
 
 DWORD WINAPI DhcpRemoveDNSRegistrations(void)
 {
-    return RPC_S_SERVER_UNAVAILABLE;
+  BYTE req[4] = {};
+  BYTE *reply = nullptr;
+  ULONG reply_len = 0;
+  DWORD st = dhcp_rpc_call(11, req, sizeof(req), &reply, &reply_len);
+  if (st != RPC_S_OK) {
+    return st;
+  }
+
+  NDR_READER r = { reply, reply_len, 0 };
+  ULONG ret = RPC_S_SERVER_UNAVAILABLE;
+  BOOL ok = ndr_u32(&r, &ret);
+  HeapFree(GetProcessHeap(), 0, reply);
+  return ok ? ret : RPC_S_SERVER_UNAVAILABLE;
 }
 
 /* a pnp event about an adapter: nothing changed in the version that is asked for, or the class id did. */
@@ -638,34 +1071,201 @@ static DWORD adapter_index(const WCHAR *adapter, ULONG *index)
     return convert ? convert(&luid, index) : ERROR_PROC_NOT_FOUND;
 }
 
-/* an adapter without a lease is answered as the service that is not there answers, which iphlpapi takes for no lease. */
+static DWORD rpc_query_lease(
+  ULONG64 luid,
+  BYTE *lease,
+  DWORD *flags_out,
+  char *domain_out,
+  SIZE_T domain_cap
+)
+{
+  BYTE req[16] = {};
+  memcpy(req + 8, &luid, sizeof(luid));
+  BYTE *reply = nullptr;
+  ULONG reply_len = 0;
+  DWORD st = dhcp_rpc_call(17, req, sizeof(req), &reply, &reply_len);
+  if (st != RPC_S_OK) {
+    return st;
+  }
+
+  NDR_READER r = { reply, reply_len, 0 };
+  LEASE_HEAD head = {};
+  BYTE state[4] = {};
+  ULONG state_flags = 0;
+  BYTE state_count = 0;
+  ULONG class_len = 0, class_ref = 0;
+  ULONG srv_count = 0, srv_ref = 0;
+  BYTE kind[3] = {};
+  ULONG kind_count = 0, opts_res = 0;
+  BYTE opts_flag = 0;
+  ULONG dom_len = 0, dom_ref = 0;
+  ULONG dns_count = 0, dns_ref = 0;
+
+  BOOL ok = ndr_align(&r, 3) &&
+            ndr_bytes(&r, &head, sizeof(head)) &&
+            ndr_bytes(&r, state, 4) &&
+            ndr_u32(&r, &state_flags) &&
+            ndr_u8(&r, &state_count) &&
+            ndr_u32(&r, &class_len) &&
+            ndr_u32(&r, &class_ref) &&
+            ndr_u32(&r, &srv_count) &&
+            ndr_u32(&r, &srv_ref) &&
+            ndr_bytes(&r, kind, 3) &&
+            ndr_u32(&r, &kind_count) &&
+            ndr_u32(&r, &opts_res) &&
+            ndr_u8(&r, &opts_flag) &&
+            ndr_u32(&r, &dom_len) &&
+            ndr_u32(&r, &dom_ref) &&
+            ndr_u32(&r, &dns_count) &&
+            ndr_u32(&r, &dns_ref);
+
+  if (ok && class_ref) {
+    ULONG n = 0;
+    ok = ndr_u32(&r, &n) && ndr_bytes(&r, nullptr, n);
+  }
+
+  if (ok && srv_ref) {
+    ULONG n = 0;
+    ok = ndr_u32(&r, &n) && n <= 64 && ndr_bytes(&r, nullptr, n * 4);
+  }
+
+  if (ok && dom_ref) {
+    ULONG n = 0;
+    ok = ndr_u32(&r, &n) && n <= 512;
+    if (ok) {
+      if (domain_out && domain_cap) {
+        ULONG copy = n < domain_cap - 1 ? n : (ULONG)(domain_cap - 1);
+        ok = ndr_bytes(&r, domain_out, copy) &&
+             ndr_bytes(&r, nullptr, n - copy);
+        if (ok) {
+          domain_out[copy] = 0;
+        }
+      }
+      else {
+        ok = ndr_bytes(&r, nullptr, n);
+      }
+    }
+  }
+
+  UCHAR *dns = nullptr;
+  ULONG dns_got = 0;
+  if (ok && dns_ref) {
+    ULONG n = 0;
+    ok = ndr_u32(&r, &n) && n <= 64;
+    if (ok && n) {
+      dns = LocalAlloc(LMEM_ZEROINIT, n * 4);
+      if (!dns) {
+        ok = FALSE;
+      }
+      else {
+        ok = ndr_bytes(&r, dns, n * 4);
+        dns_got = n;
+      }
+    }
+  }
+
+  ULONG flags = 0;
+  ULONG ret = RPC_S_SERVER_UNAVAILABLE;
+  if (ok) {
+    ok = ndr_u32(&r, &flags) && ndr_u32(&r, &ret);
+  }
+
+  HeapFree(GetProcessHeap(), 0, reply);
+  if (!ok || ret) {
+    if (dns) {
+      LocalFree(dns);
+    }
+
+    return ok ? ret : RPC_S_SERVER_UNAVAILABLE;
+  }
+
+  if (lease) {
+    memcpy(lease, &head, sizeof(head));
+    memcpy(lease + LEASE_STATE, state, 4);
+    *(ULONG *)(lease + LEASE_STATE_COUNT) = state_count;
+    memcpy(lease + LEASE_KIND, kind, 3);
+    *(ULONG *)(lease + LEASE_KIND_COUNT) = kind_count;
+    if (dns && dns_got) {
+      *(ULONG *)(lease + LEASE_DNS_COUNT) = dns_got;
+      *(HLOCAL *)(lease + LEASE_DNS) = dns;
+      dns = nullptr;
+    }
+  }
+
+  if (dns) {
+    LocalFree(dns);
+  }
+
+  if (flags_out) {
+    *flags_out = flags;
+  }
+
+  return ERROR_SUCCESS;
+}
+
 DWORD WINAPI DhcpQueryLeaseInfo(WCHAR *adapter, BYTE *lease)
 {
-    if (!lease)
-        return ERROR_INVALID_PARAMETER;
-    memset(lease, 0, LEASE_SIZE);
-    if (!adapter)
-        return ERROR_INVALID_PARAMETER;
-    ULONG index;
-    DWORD error = adapter_index(adapter, &index);
-    if (error)
-        return error;
-    MIME_AFD_CONFIG *c = read_config();
-    BOOL filled = c && fill_lease(c, index, lease);
-    if (c)
-        HeapFree(GetProcessHeap(), 0, c);
-    return filled ? ERROR_SUCCESS : RPC_S_SERVER_UNAVAILABLE;
+  if (!lease) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  memset(lease, 0, LEASE_SIZE);
+  if (!adapter) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  ULONG64 luid = 0;
+  DWORD error = adapter_luid(adapter, &luid);
+  if (error) {
+    return error;
+  }
+
+  error = rpc_query_lease(luid, lease, nullptr, nullptr, 0);
+  if (error != RPC_S_SERVER_UNAVAILABLE) {
+    return error;
+  }
+
+  ULONG index = 0;
+  error = adapter_index(adapter, &index);
+  if (error) {
+    return error;
+  }
+
+  MIME_AFD_CONFIG *c = read_config();
+  BOOL filled = c && fill_lease(c, index, lease);
+  if (c) {
+    HeapFree(GetProcessHeap(), 0, c);
+  }
+
+  return filled ? ERROR_SUCCESS : RPC_S_SERVER_UNAVAILABLE;
 }
 
 DWORD WINAPI DhcpQueryLeaseInfoEx(WCHAR *adapter, BYTE *lease, DWORD *flags)
 {
-    if (lease)
-        memset(lease, 0, LEASE_SIZE);
-    if (flags)
-        *flags = 0;
-    if (!adapter || !lease || !flags)
-        return ERROR_INVALID_PARAMETER;
-    return DhcpQueryLeaseInfo(adapter, lease);
+  if (lease) {
+    memset(lease, 0, LEASE_SIZE);
+  }
+
+  if (flags) {
+    *flags = 0;
+  }
+
+  if (!adapter || !lease || !flags) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  ULONG64 luid = 0;
+  DWORD error = adapter_luid(adapter, &luid);
+  if (error) {
+    return error;
+  }
+
+  error = rpc_query_lease(luid, lease, flags, nullptr, 0);
+  if (error != RPC_S_SERVER_UNAVAILABLE) {
+    return error;
+  }
+
+  return DhcpQueryLeaseInfo(adapter, lease);
 }
 
 /* a record for each adapter in the order given, zeros for one without a lease. */
@@ -785,24 +1385,221 @@ DWORD WINAPI DhcpRequestOptions(WCHAR *adapter, PVOID options, DWORD count, PVOI
     return ask_service(adapter);
 }
 
-DWORD WINAPI DhcpRequestParams(DWORD flags, LPVOID reserved, LPWSTR adapter, DHCPCAPI_CLASSID *class_id,
-                               DHCPCAPI_PARAMS_ARRAY send, DHCPCAPI_PARAMS_ARRAY receive, LPBYTE buffer,
-                               LPDWORD size, LPWSTR request_id)
+static void write_be32(BYTE out[4], ULONG v)
 {
-    if (!adapter || !size || !(flags & 3) || (flags & ~3u) || reserved || !receive.nParams || (!buffer && *size))
-        return ERROR_INVALID_PARAMETER;
-    if (class_id && (class_id->Flags || !class_id->Data || !class_id->nBytesData))
-        return ERROR_INVALID_PARAMETER;
-    if (!receive.Params || (!send.Params && send.nParams))
-        return ERROR_INVALID_PARAMETER;
-    /* the persistent request is kept in the registry for the service, which is not there to use it. */
-    if (!(flags & 2))
-        return ERROR_SUCCESS;
-    for (ULONG i = 0; i < receive.nParams; i++) {
-        if (receive.Params[i].nBytesData || receive.Params[i].Data)
-            return ERROR_INVALID_PARAMETER;
+  out[0] = (BYTE)(v >> 24);
+  out[1] = (BYTE)(v >> 16);
+  out[2] = (BYTE)(v >> 8);
+  out[3] = (BYTE)v;
+}
+
+DWORD WINAPI DhcpRequestParams(
+  DWORD flags,
+  LPVOID reserved,
+  LPWSTR adapter,
+  DHCPCAPI_CLASSID *class_id,
+  DHCPCAPI_PARAMS_ARRAY send,
+  DHCPCAPI_PARAMS_ARRAY receive,
+  LPBYTE buffer,
+  LPDWORD size,
+  LPWSTR request_id
+)
+{
+  if (!adapter || !size || !(flags & 3) || (flags & ~3u) || reserved ||
+      !receive.nParams || (!buffer && *size)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  if (class_id &&
+      (class_id->Flags || !class_id->Data || !class_id->nBytesData)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  if (!receive.Params || (!send.Params && send.nParams)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  if (!(flags & 2)) {
+    return ERROR_SUCCESS;
+  }
+
+  for (ULONG i = 0; i < receive.nParams; i++) {
+    if (receive.Params[i].nBytesData || receive.Params[i].Data) {
+      return ERROR_INVALID_PARAMETER;
     }
-    return ask_service(adapter);
+  }
+
+  ULONG64 luid = 0;
+  DWORD error = adapter_luid(adapter, &luid);
+  if (error) {
+    return error;
+  }
+
+  BYTE lease[128] = {};
+  char domain[256] = {};
+  error = rpc_query_lease(luid, lease, nullptr, domain, sizeof(domain));
+  if (error == RPC_S_SERVER_UNAVAILABLE) {
+    return error;
+  }
+
+  if (error) {
+    DWORD probe = rpc_probe_service(luid, TRUE);
+    if (probe) {
+      return probe;
+    }
+
+    *size = 0;
+    return ERROR_SUCCESS;
+  }
+
+  ULONG index = 0;
+  adapter_index(adapter, &index);
+  MIME_AFD_CONFIG *cfg = read_config();
+  BYTE gateway[4] = {};
+  BOOL has_gw = FALSE;
+  if (cfg) {
+    const MIME_AFD_LINK *links = (const MIME_AFD_LINK *)(cfg + 1);
+    const MIME_AFD_LINK_ADDRESS *addrs =
+      (const MIME_AFD_LINK_ADDRESS *)(links + cfg->Links);
+    const MIME_AFD_ROUTE *routes =
+      (const MIME_AFD_ROUTE *)(addrs + cfg->Addresses);
+    for (ULONG i = 0; i < cfg->Routes; i++) {
+      if (routes[i].Index == index && routes[i].Destination.Family == AF_INET &&
+          !routes[i].Prefix) {
+        const BYTE *gw = routes[i].Gateway.Data + 2;
+        if (gw[0] | gw[1] | gw[2] | gw[3]) {
+          memcpy(gateway, gw, 4);
+          has_gw = TRUE;
+          break;
+        }
+      }
+    }
+
+    if (!domain[0] && cfg->Domain[0]) {
+      SIZE_T n = strlen(cfg->Domain);
+      if (n >= sizeof(domain)) {
+        n = sizeof(domain) - 1;
+      }
+
+      memcpy(domain, cfg->Domain, n);
+      domain[n] = 0;
+    }
+  }
+
+  const LEASE_HEAD *head = (const LEASE_HEAD *)lease;
+  ULONG dns_count = *(const ULONG *)(lease + LEASE_DNS_COUNT);
+  const BYTE *dns_ptr = *(const BYTE *const *)(lease + LEASE_DNS);
+
+  DWORD needed = 0;
+  for (ULONG i = 0; i < receive.nParams; i++) {
+    if (receive.Params[i].IsVendor) {
+      continue;
+    }
+
+    switch (receive.Params[i].OptionId) {
+      case 1:
+      case 51:
+      case 54:
+      case 58:
+      case 59:
+        needed += 4;
+        break;
+      case 3:
+        if (has_gw) {
+          needed += 4;
+        }
+        break;
+      case 6:
+        if (dns_ptr && dns_count) {
+          needed += dns_count * 4;
+        }
+        break;
+      case 15:
+        if (domain[0]) {
+          needed += (DWORD)strlen(domain);
+        }
+        break;
+    }
+  }
+
+  if (*size < needed) {
+    *size = needed;
+    if (cfg) {
+      HeapFree(GetProcessHeap(), 0, cfg);
+    }
+
+    DhcpFreeLeaseInfo(lease);
+    return ERROR_MORE_DATA;
+  }
+
+  DWORD used = 0;
+  for (ULONG i = 0; i < receive.nParams; i++) {
+    if (receive.Params[i].IsVendor) {
+      continue;
+    }
+
+    BYTE tmp[4];
+    const BYTE *src = nullptr;
+    DWORD len = 0;
+    switch (receive.Params[i].OptionId) {
+      case 1:
+        src = head->Mask;
+        len = 4;
+        break;
+      case 3:
+        if (has_gw) {
+          src = gateway;
+          len = 4;
+        }
+        break;
+      case 6:
+        if (dns_ptr && dns_count) {
+          src = dns_ptr;
+          len = dns_count * 4;
+        }
+        break;
+      case 15:
+        if (domain[0]) {
+          src = (const BYTE *)domain;
+          len = (DWORD)strlen(domain);
+        }
+        break;
+      case 51:
+        write_be32(tmp, head->Lease);
+        src = tmp;
+        len = 4;
+        break;
+      case 54:
+        src = head->Server;
+        len = 4;
+        break;
+      case 58:
+        write_be32(tmp, head->Renewal);
+        src = tmp;
+        len = 4;
+        break;
+      case 59:
+        write_be32(tmp, head->Rebinding);
+        src = tmp;
+        len = 4;
+        break;
+    }
+
+    if (src && len) {
+      memcpy(buffer + used, src, len);
+      receive.Params[i].Data = buffer + used;
+      receive.Params[i].nBytesData = len;
+      used += len;
+    }
+  }
+
+  *size = used;
+  if (cfg) {
+    HeapFree(GetProcessHeap(), 0, cfg);
+  }
+
+  DhcpFreeLeaseInfo(lease);
+  return ERROR_SUCCESS;
 }
 
 /* the request ids the persistent requests were kept under are keys of the registry. */
@@ -1011,6 +1808,8 @@ typedef struct {
 
 void WINAPI McastApiCleanup(void)
 {
+  BYTE req[4] = {};
+  dhcp_rpc_call(38, req, sizeof(req), nullptr, nullptr);
 }
 
 DWORD WINAPI McastApiStartup(PDWORD version)

@@ -173,41 +173,110 @@ static const IPH_ADDRESS *local_address(const IPH_SNAPSHOT *s, const IPH_ADAPTER
     return nullptr;
 }
 
-DWORD WINAPI GetIpForwardTable(PMIB_IPFORWARDTABLE table, PULONG size, BOOL order)
+static int compare_forward_row(
+  const MIB_IPFORWARDROW *a,
+  const MIB_IPFORWARDROW *b
+)
 {
-    if (!size)
-        return ERROR_INVALID_PARAMETER;
-    IPH_SNAPSHOT *s = IphAcquire();
-    ULONG n = 0;
-    for (ULONG i = 0; i < s->route_count; i++)
-        n += s->routes[i].family == AF_INET;
-    DWORD error = IphCheckTable(n, sizeof(MIB_IPFORWARDROW), table, size);
-    if (!error) {
-        ULONG count = 0;
-        static const BYTE zero[4];
-        for (ULONG i = 0; i < s->route_count; i++) {
-            const IPH_ROUTE *r = &s->routes[i];
-            if (r->family != AF_INET)
-                continue;
-            const IPH_ADAPTER *a = IphAdapterByIndex(s, r->index);
-            MIB_IPFORWARDROW *row = &table->table[count++];
-            memset(row, 0, sizeof(*row));
-            memcpy(&row->dwForwardDest, r->destination, 4);
-            row->dwForwardMask = IphIpv4Mask(r->prefix);
-            BOOL direct = !memcmp(r->next_hop, zero, 4);
-            const IPH_ADDRESS *local = direct ? local_address(s, a) : nullptr;
-            memcpy(&row->dwForwardNextHop, direct ? (local ? local->bytes : zero) : r->next_hop, 4);
-            row->dwForwardIfIndex = r->index;
-            row->dwForwardType = direct ? MIB_IPROUTE_TYPE_DIRECT : MIB_IPROUTE_TYPE_INDIRECT;
-            row->dwForwardProto = r->protocol;
-            row->dwForwardMetric1 = r->metric + (a ? a->metric : 0);
-        }
-        table->dwNumEntries = count;
-        if (!count)
-            error = ERROR_NO_DATA;
+  int cmp = memcmp(&a->dwForwardDest, &b->dwForwardDest, 4);
+  if (cmp) {
+    return cmp;
+  }
+
+  if (a->dwForwardProto != b->dwForwardProto) {
+    return a->dwForwardProto < b->dwForwardProto ? -1 : 1;
+  }
+
+  if (a->dwForwardPolicy != b->dwForwardPolicy) {
+    return a->dwForwardPolicy < b->dwForwardPolicy ? -1 : 1;
+  }
+
+  cmp = memcmp(&a->dwForwardNextHop, &b->dwForwardNextHop, 4);
+  if (cmp) {
+    return cmp;
+  }
+
+  cmp = memcmp(&a->dwForwardMask, &b->dwForwardMask, 4);
+  if (cmp) {
+    return cmp;
+  }
+
+  if (a->dwForwardIfIndex != b->dwForwardIfIndex) {
+    return a->dwForwardIfIndex < b->dwForwardIfIndex ? -1 : 1;
+  }
+
+  if (a->dwForwardMetric1 != b->dwForwardMetric1) {
+    return a->dwForwardMetric1 < b->dwForwardMetric1 ? -1 : 1;
+  }
+
+  return 0;
+}
+
+DWORD WINAPI GetIpForwardTable(
+  PMIB_IPFORWARDTABLE table,
+  PULONG size,
+  BOOL order
+)
+{
+  if (!size) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  IPH_SNAPSHOT *s = IphAcquire();
+  ULONG n = 0;
+  for (ULONG i = 0; i < s->route_count; i++) {
+    n += s->routes[i].family == AF_INET;
+  }
+
+  DWORD error = IphCheckTable(n, sizeof(MIB_IPFORWARDROW), table, size);
+  if (!error) {
+    ULONG count = 0;
+    static const BYTE zero[4];
+    for (ULONG i = 0; i < s->route_count; i++) {
+      const IPH_ROUTE *r = &s->routes[i];
+      if (r->family != AF_INET) {
+        continue;
+      }
+
+      const IPH_ADAPTER *a = IphAdapterByIndex(s, r->index);
+      MIB_IPFORWARDROW *row = &table->table[count++];
+      memset(row, 0, sizeof(*row));
+      memcpy(&row->dwForwardDest, r->destination, 4);
+      row->dwForwardMask = IphIpv4Mask(r->prefix);
+      BOOL direct = !memcmp(r->next_hop, zero, 4);
+      const IPH_ADDRESS *local = direct ? local_address(s, a) : nullptr;
+      memcpy(
+        &row->dwForwardNextHop,
+        direct ? (local ? local->bytes : zero) : r->next_hop, 4
+      );
+      row->dwForwardIfIndex = r->index;
+      row->dwForwardType = direct
+        ? MIB_IPROUTE_TYPE_DIRECT
+        : MIB_IPROUTE_TYPE_INDIRECT;
+      row->dwForwardProto = r->protocol;
+      row->dwForwardMetric1 = r->metric + (a ? a->metric : 0);
     }
-    IphRelease(s);
-    return error;
+
+    if (order) {
+      for (ULONG i = 1; i < count; i++) {
+        MIB_IPFORWARDROW row = table->table[i];
+        ULONG j = i;
+        for (; j && compare_forward_row(&table->table[j - 1], &row) > 0; j--) {
+          table->table[j] = table->table[j - 1];
+        }
+
+        table->table[j] = row;
+      }
+    }
+
+    table->dwNumEntries = count;
+    if (!count) {
+      error = ERROR_NO_DATA;
+    }
+  }
+
+  IphRelease(s);
+  return error;
 }
 
 /* ------------------------------------------------------------------ route selection */

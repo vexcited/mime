@@ -571,67 +571,176 @@ DWORD NETIOAPI_API_ GetIpNetTable2(ADDRESS_FAMILY family, PMIB_IPNET_TABLE2 *tab
     return NO_ERROR;
 }
 
+static int compare_net_row(const MIB_IPNETROW *a, const MIB_IPNETROW *b)
+{
+  int cmp = memcmp(&a->dwAddr, &b->dwAddr, 4);
+  if (cmp) {
+    return cmp;
+  }
+
+  if (a->dwIndex != b->dwIndex) {
+    return a->dwIndex < b->dwIndex ? -1 : 1;
+  }
+
+  return 0;
+}
+
 ULONG WINAPI GetIpNetTable(PMIB_IPNETTABLE table, PULONG size, BOOL order)
 {
-    (void)order;
-    if (!size)
-        return ERROR_INVALID_PARAMETER;
-    IPH_SNAPSHOT *s = IphAcquire();
-    ULONG count = 0;
-    for (ULONG i = 0; i < s->neighbor_count; i++) {
-        if (s->neighbors[i].family == AF_INET && IphAdapterByIndex(s, s->neighbors[i].index))
-            count++;
+  if (!size) {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  IPH_SNAPSHOT *s = IphAcquire();
+  ULONG count = 0;
+  for (ULONG i = 0; i < s->neighbor_count; i++) {
+    if (s->neighbors[i].family == AF_INET &&
+        IphAdapterByIndex(s, s->neighbors[i].index)) {
+      count++;
     }
-    DWORD error = IphCheckTable(count, sizeof(MIB_IPNETROW), table, size);
-    if (error) {
-        IphRelease(s);
-        return error;
-    }
-    ULONG at = 0;
-    for (ULONG i = 0; i < s->neighbor_count && at < count; i++) {
-        const IPH_NEIGHBOR *nb = &s->neighbors[i];
-        if (nb->family != AF_INET || !IphAdapterByIndex(s, nb->index))
-            continue;
-        MIB_IPNETROW *r = &table->table[at++];
-        memset(r, 0, sizeof(*r));
-        r->dwIndex = nb->index;
-        r->dwPhysAddrLen = nb->mac_length;
-        memcpy(r->bPhysAddr, nb->mac, nb->mac_length);
-        memcpy(&r->dwAddr, nb->bytes, 4);
-        r->dwType = nb->state == NlnsPermanent ? 4 : 3;
-    }
-    table->dwNumEntries = at;
+  }
+
+  DWORD error = IphCheckTable(count, sizeof(MIB_IPNETROW), table, size);
+  if (error) {
     IphRelease(s);
-    return at ? NO_ERROR : ERROR_NO_DATA;
+    return error;
+  }
+
+  ULONG at = 0;
+  for (ULONG i = 0; i < s->neighbor_count && at < count; i++) {
+    const IPH_NEIGHBOR *nb = &s->neighbors[i];
+    if (nb->family != AF_INET || !IphAdapterByIndex(s, nb->index)) {
+      continue;
+    }
+
+    MIB_IPNETROW *r = &table->table[at++];
+    memset(r, 0, sizeof(*r));
+    r->dwIndex = nb->index;
+    r->dwPhysAddrLen = nb->mac_length;
+    memcpy(r->bPhysAddr, nb->mac, nb->mac_length);
+    memcpy(&r->dwAddr, nb->bytes, 4);
+    r->dwType = nb->state == NlnsPermanent ? 4 : 3;
+  }
+
+  if (order) {
+    for (ULONG i = 1; i < at; i++) {
+      MIB_IPNETROW row = table->table[i];
+      ULONG j = i;
+      for (; j && compare_net_row(&table->table[j - 1], &row) > 0; j--) {
+        table->table[j] = table->table[j - 1];
+      }
+
+      table->table[j] = row;
+    }
+  }
+
+  table->dwNumEntries = at;
+  IphRelease(s);
+  return at ? NO_ERROR : ERROR_NO_DATA;
+}
+
+static DWORD resolve_neighbor_filter(
+  const IPH_SNAPSHOT *s,
+  const MIB_IPNET_ROW2 *row,
+  const SOCKADDR_INET *source,
+  ULONG *filter_index
+)
+{
+  ULONG index = 0;
+  if (row->InterfaceLuid.Value) {
+    const IPH_ADAPTER *a = IphAdapterByLuid(s, &row->InterfaceLuid);
+    if (!a) {
+      return ERROR_NOT_FOUND;
+    }
+
+    index = a->index;
+  }
+  else if (row->InterfaceIndex) {
+    const IPH_ADAPTER *a = IphAdapterByIndex(s, row->InterfaceIndex);
+    if (!a) {
+      return ERROR_FILE_NOT_FOUND;
+    }
+
+    index = a->index;
+  }
+
+  if (source && source->si_family != AF_UNSPEC) {
+    if (source->si_family != row->Address.si_family) {
+      return ERROR_INVALID_PARAMETER;
+    }
+
+    static const BYTE zero[16];
+    const BYTE *src_bytes = source->si_family == AF_INET
+      ? (const BYTE *)&source->Ipv4.sin_addr
+      : (const BYTE *)&source->Ipv6.sin6_addr;
+    SIZE_T len = source->si_family == AF_INET ? 4 : 16;
+    if (memcmp(src_bytes, zero, len)) {
+      ULONG src_index = 0;
+      for (ULONG i = 0; i < s->address_count; i++) {
+        const IPH_ADDRESS *e = &s->addresses[i];
+        if (e->family == source->si_family &&
+            !memcmp(e->bytes, src_bytes, len)) {
+          src_index = e->index;
+          break;
+        }
+      }
+
+      if (!src_index || (index && index != src_index)) {
+        return ERROR_INVALID_PARAMETER;
+      }
+
+      index = src_index;
+    }
+  }
+
+  *filter_index = index;
+  return NO_ERROR;
 }
 
 static DWORD lookup_neighbor(
-  const IPH_SNAPSHOT *s, PMIB_IPNET_ROW2 row, const BYTE *wanted,
-  SIZE_T length)
+  const IPH_SNAPSHOT *s,
+  PMIB_IPNET_ROW2 row,
+  const BYTE *wanted,
+  SIZE_T length,
+  ULONG filter_index
+)
 {
   for (ULONG i = 0; i < s->neighbor_count; i++) {
     const IPH_NEIGHBOR *nb = &s->neighbors[i];
+    if (filter_index && nb->index != filter_index) {
+      continue;
+    }
+
     if (nb->family != row->Address.si_family ||
         memcmp(nb->bytes, wanted, length)) {
       continue;
     }
+
     const IPH_ADAPTER *a = IphAdapterByIndex(s, nb->index);
     if (!a) {
       continue;
     }
+
     fill_net_row2(row, a, nb);
     return NO_ERROR;
   }
+
   for (ULONG i = 0; i < s->address_count; i++) {
     const IPH_ADDRESS *address = &s->addresses[i];
+    if (filter_index && address->index != filter_index) {
+      continue;
+    }
+
     if (address->family != row->Address.si_family ||
         memcmp(address->bytes, wanted, length)) {
       continue;
     }
+
     const IPH_ADAPTER *adapter = IphAdapterByIndex(s, address->index);
     if (!adapter || !adapter->mac_length) {
-      break;
+      continue;
     }
+
     row->InterfaceIndex = adapter->index;
     row->InterfaceLuid = adapter->luid;
     memcpy(row->PhysicalAddress, adapter->mac, adapter->mac_length);
@@ -640,26 +749,34 @@ static DWORD lookup_neighbor(
     row->Flags = 0;
     return NO_ERROR;
   }
+
   return ERROR_BAD_NET_NAME;
 }
 
-static void probe_host_neighbor(const SOCKADDR_INET *dst)
+static void probe_host_neighbor(
+  const SOCKADDR_INET *dst,
+  const SOCKADDR_INET *bind_src
+)
 {
-  typedef int (WINAPI *WSASTARTUP_FN)(WORD, void *);
-  typedef int (WINAPI *WSACLEANUP_FN)(void);
-  typedef UINT_PTR (WINAPI *SOCKET_FN)(int, int, int);
-  typedef int (WINAPI *SENDTO_FN)(
-    UINT_PTR, const char *, int, int, const void *, int);
-  typedef int (WINAPI *CLOSESOCKET_FN)(UINT_PTR);
+  typedef int(WINAPI *WSASTARTUP_FN)(WORD, void *);
+  typedef int(WINAPI *WSACLEANUP_FN)(void);
+  typedef UINT_PTR(WINAPI *SOCKET_FN)(int, int, int);
+  typedef int(WINAPI *BIND_FN)(UINT_PTR, const void *, int);
+  typedef int(WINAPI *SENDTO_FN)(
+    UINT_PTR, const char *, int, int, const void *, int
+  );
+  typedef int(WINAPI *CLOSESOCKET_FN)(UINT_PTR);
   HMODULE ws2 = LoadLibraryW(L"ws2_32.dll");
   if (!ws2) {
     return;
   }
+
   WSASTARTUP_FN fn_startup =
     (WSASTARTUP_FN)(void *)GetProcAddress(ws2, "WSAStartup");
   WSACLEANUP_FN fn_cleanup =
     (WSACLEANUP_FN)(void *)GetProcAddress(ws2, "WSACleanup");
   SOCKET_FN fn_socket = (SOCKET_FN)(void *)GetProcAddress(ws2, "socket");
+  BIND_FN fn_bind = (BIND_FN)(void *)GetProcAddress(ws2, "bind");
   SENDTO_FN fn_sendto = (SENDTO_FN)(void *)GetProcAddress(ws2, "sendto");
   CLOSESOCKET_FN fn_close =
     (CLOSESOCKET_FN)(void *)GetProcAddress(ws2, "closesocket");
@@ -676,61 +793,121 @@ static void probe_host_neighbor(const SOCKADDR_INET *dst)
       else {
         target.Ipv6.sin6_port = 0x0900;
       }
+
       UINT_PTR sock = fn_socket(target.si_family, 2, 17);
       if (sock != ~(UINT_PTR)0) {
+        if (fn_bind && bind_src && bind_src->si_family == target.si_family) {
+          SOCKADDR_INET local = *bind_src;
+          if (local.si_family == AF_INET) {
+            local.Ipv4.sin_port = 0;
+          }
+          else {
+            local.Ipv6.sin6_port = 0;
+          }
+
+          fn_bind(sock, &local, sa_len);
+        }
+
         char byte = 0;
         fn_sendto(sock, &byte, 1, 0, &target, sa_len);
         fn_close(sock);
       }
+
       fn_cleanup();
     }
   }
+
   FreeLibrary(ws2);
 }
 
 DWORD NETIOAPI_API_ ResolveIpNetEntry2(
-  PMIB_IPNET_ROW2 row, const SOCKADDR_INET *source)
+  PMIB_IPNET_ROW2 row,
+  const SOCKADDR_INET *source
+)
 {
-  (void)source;
-  if (!row || !IphValidFamily(row->Address.si_family)) {
+  if (!row || (row->Address.si_family != AF_INET &&
+               row->Address.si_family != AF_INET6)) {
     return ERROR_INVALID_PARAMETER;
   }
+
   const BYTE *wanted = row->Address.si_family == AF_INET
     ? (const BYTE *)&row->Address.Ipv4.sin_addr
     : (const BYTE *)&row->Address.Ipv6.sin6_addr;
   SIZE_T length = row->Address.si_family == AF_INET ? 4 : 16;
+
   IPH_SNAPSHOT *s = IphAcquire();
-  DWORD error = lookup_neighbor(s, row, wanted, length);
+  ULONG filter_index = 0;
+  DWORD error = resolve_neighbor_filter(s, row, source, &filter_index);
+  SOCKADDR_INET probe_src = {};
+  const SOCKADDR_INET *probe_src_ptr = nullptr;
+  if (!error) {
+    if (source && source->si_family == row->Address.si_family) {
+      probe_src = *source;
+      probe_src_ptr = &probe_src;
+    }
+    else if (filter_index) {
+      const IPH_ADAPTER *a = IphAdapterByIndex(s, filter_index);
+      for (ULONG i = 0; a && i < a->address_count; i++) {
+        const IPH_ADDRESS *e = &s->addresses[a->first_address + i];
+        if (e->family == row->Address.si_family) {
+          IphSockaddr(&probe_src, e->family, e->bytes, e->scope);
+          probe_src_ptr = &probe_src;
+          break;
+        }
+      }
+    }
+
+    error = lookup_neighbor(s, row, wanted, length, filter_index);
+  }
+
   IphRelease(s);
-  if (error) {
-    probe_host_neighbor(&row->Address);
-    for (int attempt = 0; attempt < 2 && error; attempt++) {
+  if (error == ERROR_BAD_NET_NAME) {
+    probe_host_neighbor(&row->Address, probe_src_ptr);
+    for (int attempt = 0; attempt < 2 && error == ERROR_BAD_NET_NAME;
+         attempt++) {
       Sleep(35);
       s = IphFresh();
-      error = lookup_neighbor(s, row, wanted, length);
+      error = lookup_neighbor(s, row, wanted, length, filter_index);
       IphRelease(s);
     }
   }
+
   return error;
 }
 
 DWORD WINAPI SendARP(
-  ULONG destination, ULONG source, PVOID address, PULONG length)
+  ULONG destination,
+  ULONG source,
+  PVOID address,
+  PULONG length
+)
 {
   if (!address || !length) {
     return ERROR_INVALID_PARAMETER;
   }
+
   MIB_IPNET_ROW2 row = {};
   row.Address.Ipv4.sin_family = AF_INET;
   row.Address.Ipv4.sin_addr.S_un.S_addr = destination;
-  DWORD error = ResolveIpNetEntry2(&row, nullptr);
+
+  SOCKADDR_INET src = {};
+  const SOCKADDR_INET *src_ptr = nullptr;
+  if (source) {
+    src.Ipv4.sin_family = AF_INET;
+    src.Ipv4.sin_addr.S_un.S_addr = source;
+    src_ptr = &src;
+  }
+
+  DWORD error = ResolveIpNetEntry2(&row, src_ptr);
   if (!error && row.PhysicalAddressLength > *length) {
     error = ERROR_BUFFER_OVERFLOW;
   }
+
   if (error) {
     *length = 0;
     return error;
   }
+
   memcpy(address, row.PhysicalAddress, row.PhysicalAddressLength);
   *length = row.PhysicalAddressLength;
   return NO_ERROR;
@@ -777,17 +954,45 @@ static void read_sockets(SOCKETS *out)
 
 static DWORD tcp_state(const MIME_AFD_SOCKET_INFO *k)
 {
-    switch (k->State) {
+  switch (k->State) {
     case MIME_AFD_STATE_LISTENING:
-        return MIB_TCP_STATE_LISTEN;
+      return MIB_TCP_STATE_LISTEN;
     case MIME_AFD_STATE_CONNECTING:
-        return MIB_TCP_STATE_SYN_SENT;
+      return MIB_TCP_STATE_SYN_SENT;
     case MIME_AFD_STATE_CONNECTED:
-        if (k->Flags & 1)
-            return MIB_TCP_STATE_CLOSE_WAIT;
-        return (k->Flags & 2) ? MIB_TCP_STATE_FIN_WAIT2 : MIB_TCP_STATE_ESTAB;
-    }
-    return 0;
+      if ((k->Flags & 3u) == 3u) {
+        if (k->Flags & 4u) {
+          return MIB_TCP_STATE_TIME_WAIT;
+        }
+        else if (k->Flags & 8u) {
+          return MIB_TCP_STATE_CLOSING;
+        }
+
+        return MIB_TCP_STATE_LAST_ACK;
+      }
+
+      if (k->Flags & 1u) {
+        return MIB_TCP_STATE_CLOSE_WAIT;
+      }
+
+      if (k->Flags & 2u) {
+        return (k->Flags & 16u)
+          ? MIB_TCP_STATE_FIN_WAIT1
+          : MIB_TCP_STATE_FIN_WAIT2;
+      }
+
+      return MIB_TCP_STATE_ESTAB;
+    case MIB_TCP_STATE_SYN_RCVD:
+    case MIB_TCP_STATE_FIN_WAIT1:
+    case MIB_TCP_STATE_FIN_WAIT2:
+    case MIB_TCP_STATE_CLOSE_WAIT:
+    case MIB_TCP_STATE_CLOSING:
+    case MIB_TCP_STATE_LAST_ACK:
+    case MIB_TCP_STATE_TIME_WAIT:
+      return k->State;
+  }
+
+  return 0;
 }
 
 enum { ROW_BASIC, ROW_TCP2, ROW_PID, ROW_MODULE };
@@ -839,40 +1044,170 @@ static void endpoint(const MIME_AFD_ADDRESS *a, BYTE *bytes, DWORD *port, DWORD 
     }
 }
 
-static void tcp_row(BYTE *row, ADDRESS_FAMILY family, int kind, const MIME_AFD_SOCKET_INFO *k)
+static ULONGLONG hash_module_path(const WCHAR *path)
 {
-    DWORD state = tcp_state(k);
-    if (family == AF_INET6) {
-        MIB_TCP6ROW_OWNER_PID *r = (MIB_TCP6ROW_OWNER_PID *)row;
-        endpoint(&k->Local, r->ucLocalAddr, &r->dwLocalPort, &r->dwLocalScopeId);
-        if (k->Remote.Family)
-            endpoint(&k->Remote, r->ucRemoteAddr, &r->dwRemotePort, &r->dwRemoteScopeId);
-        r->dwState = state;
-        r->dwOwningPid = k->ProcessId;
-        return;
+  ULONGLONG h = 0xCBF29CE484222325ull;
+  for (const WCHAR *p = path; *p; p++) {
+    WCHAR c = *p;
+    if (c >= L'A' && c <= L'Z') {
+      c = (WCHAR)(c + (L'a' - L'A'));
     }
-    MIB_TCPROW_OWNER_PID *r = (MIB_TCPROW_OWNER_PID *)row;
-    r->dwState = state;
-    endpoint(&k->Local, (BYTE *)&r->dwLocalAddr, &r->dwLocalPort, nullptr);
-    if (k->Remote.Family)
-        endpoint(&k->Remote, (BYTE *)&r->dwRemoteAddr, &r->dwRemotePort, nullptr);
-    if (kind != ROW_BASIC)
-        r->dwOwningPid = k->ProcessId;
+
+    h = (h ^ (ULONGLONG)(USHORT)c) * 0x100000001B3ull;
+  }
+
+  return h ? h : 1ull;
 }
 
-static void udp_row(BYTE *row, ADDRESS_FAMILY family, int kind, const MIME_AFD_SOCKET_INFO *k)
+static void fill_owner_module(
+  const MIME_AFD_SOCKET_INFO *k,
+  LARGE_INTEGER *timestamp,
+  ULONGLONG info[TCPIP_OWNING_MODULE_SIZE]
+)
 {
-    if (family == AF_INET6) {
-        MIB_UDP6ROW_OWNER_PID *r = (MIB_UDP6ROW_OWNER_PID *)row;
-        endpoint(&k->Local, r->ucLocalAddr, &r->dwLocalPort, &r->dwLocalScopeId);
-        if (kind != ROW_BASIC)
-            r->dwOwningPid = k->ProcessId;
-        return;
+  memset(info, 0, TCPIP_OWNING_MODULE_SIZE * sizeof(ULONGLONG));
+  FILETIME now_ft = {};
+  GetSystemTimeAsFileTime(&now_ft);
+  ULONGLONG sys_now = ((ULONGLONG)now_ft.dwHighDateTime << 32) |
+                      now_ft.dwLowDateTime;
+  ULONGLONG tick_now = GetTickCount64() * 10000ull;
+
+  timestamp->QuadPart = 0;
+  if (k->ConnectTime && tick_now >= k->ConnectTime) {
+    timestamp->QuadPart = (LONGLONG)(sys_now - (tick_now - k->ConnectTime));
+  }
+
+  BOOL own = k->ProcessId == GetCurrentProcessId();
+  HANDLE proc = own
+    ? GetCurrentProcess()
+    : (k->ProcessId
+         ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, k->ProcessId)
+         : nullptr);
+  if (proc) {
+    if (!timestamp->QuadPart) {
+      FILETIME created = {}, exited = {}, kernel = {}, user = {};
+      if (GetProcessTimes(proc, &created, &exited, &kernel, &user)) {
+        timestamp->QuadPart =
+          (LONGLONG)(((ULONGLONG)created.dwHighDateTime << 32) |
+                     created.dwLowDateTime);
+      }
     }
-    MIB_UDPROW_OWNER_PID *r = (MIB_UDPROW_OWNER_PID *)row;
-    endpoint(&k->Local, (BYTE *)&r->dwLocalAddr, &r->dwLocalPort, nullptr);
-    if (kind != ROW_BASIC)
-        r->dwOwningPid = k->ProcessId;
+
+    if (own) {
+      info[0] = (ULONGLONG)(ULONG_PTR)GetModuleHandleW(nullptr);
+    }
+    else {
+      PROCESS_BASIC_INFORMATION pbi = {};
+      if (NT_SUCCESS(NtQueryInformationProcess(
+            proc, ProcessBasicInformation, &pbi, sizeof(pbi), nullptr))) {
+        info[0] = (ULONGLONG)(ULONG_PTR)pbi.PebBaseAddress;
+      }
+    }
+
+    WCHAR path[MAX_PATH] = {};
+    DWORD len = RTL_NUMBER_OF(path);
+    if (QueryFullProcessImageNameW(proc, 0, path, &len) && len) {
+      ULONGLONG h = hash_module_path(path);
+      if (!info[0]) {
+        info[0] = h;
+      }
+      else {
+        info[1] = h;
+      }
+    }
+
+    if (!own) {
+      CloseHandle(proc);
+    }
+  }
+
+  if (!timestamp->QuadPart) {
+    timestamp->QuadPart = (LONGLONG)sys_now;
+  }
+
+  if (!info[0] && k->ProcessId) {
+    info[0] = 0x10000ull | (ULONGLONG)k->ProcessId;
+  }
+}
+
+static void tcp_row(
+  BYTE *row,
+  ADDRESS_FAMILY family,
+  int kind,
+  const MIME_AFD_SOCKET_INFO *k
+)
+{
+  DWORD state = tcp_state(k);
+  if (family == AF_INET6) {
+    MIB_TCP6ROW_OWNER_PID *r = (MIB_TCP6ROW_OWNER_PID *)row;
+    endpoint(&k->Local, r->ucLocalAddr, &r->dwLocalPort, &r->dwLocalScopeId);
+    if (k->Remote.Family) {
+      endpoint(
+        &k->Remote, r->ucRemoteAddr, &r->dwRemotePort, &r->dwRemoteScopeId
+      );
+    }
+
+    r->dwState = state;
+    r->dwOwningPid = k->ProcessId;
+    if (kind == ROW_MODULE) {
+      MIB_TCP6ROW_OWNER_MODULE *m = (MIB_TCP6ROW_OWNER_MODULE *)row;
+      fill_owner_module(k, &m->liCreateTimestamp, m->OwningModuleInfo);
+    }
+
+    return;
+  }
+
+  MIB_TCPROW_OWNER_PID *r = (MIB_TCPROW_OWNER_PID *)row;
+  r->dwState = state;
+  endpoint(&k->Local, (BYTE *)&r->dwLocalAddr, &r->dwLocalPort, nullptr);
+  if (k->Remote.Family) {
+    endpoint(&k->Remote, (BYTE *)&r->dwRemoteAddr, &r->dwRemotePort, nullptr);
+  }
+
+  if (kind != ROW_BASIC) {
+    r->dwOwningPid = k->ProcessId;
+  }
+
+  if (kind == ROW_MODULE) {
+    MIB_TCPROW_OWNER_MODULE *m = (MIB_TCPROW_OWNER_MODULE *)row;
+    fill_owner_module(k, &m->liCreateTimestamp, m->OwningModuleInfo);
+  }
+}
+
+static void udp_row(
+  BYTE *row,
+  ADDRESS_FAMILY family,
+  int kind,
+  const MIME_AFD_SOCKET_INFO *k
+)
+{
+  if (family == AF_INET6) {
+    MIB_UDP6ROW_OWNER_PID *r = (MIB_UDP6ROW_OWNER_PID *)row;
+    endpoint(&k->Local, r->ucLocalAddr, &r->dwLocalPort, &r->dwLocalScopeId);
+    if (kind != ROW_BASIC) {
+      r->dwOwningPid = k->ProcessId;
+    }
+
+    if (kind == ROW_MODULE) {
+      MIB_UDP6ROW_OWNER_MODULE *m = (MIB_UDP6ROW_OWNER_MODULE *)row;
+      fill_owner_module(k, &m->liCreateTimestamp, m->OwningModuleInfo);
+      m->SpecificPortBind = r->dwLocalPort ? 1 : 0;
+    }
+
+    return;
+  }
+
+  MIB_UDPROW_OWNER_PID *r = (MIB_UDPROW_OWNER_PID *)row;
+  endpoint(&k->Local, (BYTE *)&r->dwLocalAddr, &r->dwLocalPort, nullptr);
+  if (kind != ROW_BASIC) {
+    r->dwOwningPid = k->ProcessId;
+  }
+
+  if (kind == ROW_MODULE) {
+    MIB_UDPROW_OWNER_MODULE *m = (MIB_UDPROW_OWNER_MODULE *)row;
+    fill_owner_module(k, &m->liCreateTimestamp, m->OwningModuleInfo);
+    m->SpecificPortBind = r->dwLocalPort ? 1 : 0;
+  }
 }
 
 /* which: listeners 1, connections 2, both 3. */

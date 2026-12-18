@@ -1263,96 +1263,13 @@ static uint64_t net_answer(MimeVm *vm, uint64_t id, uint64_t pa, uint64_t max, u
     return status;
 }
 
-static uint8_t prefix_bits(const struct sockaddr *mask)
-{
-    if (!mask)
-        return 0;
-    const uint8_t *b;
-    size_t len;
-    if (mask->sa_family == AF_INET6) {
-        b = (const uint8_t *)&((const struct sockaddr_in6 *)mask)->sin6_addr;
-        len = 16;
-    } else {
-        b = (const uint8_t *)&((const struct sockaddr_in *)mask)->sin_addr;
-        len = 4;
-    }
-    uint8_t bits = 0;
-    for (size_t i = 0; i < len; i++)
-        bits += (uint8_t)__builtin_popcount(b[i]);
-    return bits;
-}
+extern uint64_t mime_net_interfaces(
+  MimeVm *vm, uint64_t pa, uint64_t max, uint64_t *value);
 
-static uint64_t net_interfaces(MimeVm *vm, uint64_t pa, uint64_t max, uint64_t *value)
+static uint64_t net_interfaces(
+  MimeVm *vm, uint64_t pa, uint64_t max, uint64_t *value)
 {
-    MimeNetInterface *out = max ? mime_vm_phys(vm, pa, max * sizeof(MimeNetInterface)) : nullptr;
-    if (max && !out)
-        return MIME_HC_STATUS_INVALID;
-    struct ifaddrs *list;
-    if (getifaddrs(&list) < 0)
-        return fail_errno(value);
-    uint64_t n = 0;
-    for (struct ifaddrs *ifa = list; ifa; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_addr || (ifa->ifa_addr->sa_family != AF_INET && ifa->ifa_addr->sa_family != AF_INET6))
-            continue;
-        if (g_offline && !(ifa->ifa_flags & IFF_LOOPBACK))
-            continue;
-        if (n < max) {
-            MimeNetInterface *e = &out[n];
-            memset(e, 0, sizeof(*e));
-            strlcpy(e->name, ifa->ifa_name, sizeof(e->name));
-            e->index = if_nametoindex(ifa->ifa_name);
-            if (ifa->ifa_flags & IFF_UP)
-                e->flags |= MIME_NET_IF_UP;
-            if (ifa->ifa_flags & IFF_LOOPBACK)
-                e->flags |= MIME_NET_IF_LOOPBACK;
-            if (ifa->ifa_flags & IFF_BROADCAST)
-                e->flags |= MIME_NET_IF_BROADCAST;
-            if (ifa->ifa_flags & IFF_MULTICAST)
-                e->flags |= MIME_NET_IF_MULTICAST;
-            if (ifa->ifa_flags & IFF_POINTOPOINT)
-                e->flags |= MIME_NET_IF_POINTTOPOINT;
-            if (ifa->ifa_flags & IFF_RUNNING)
-                e->flags |= MIME_NET_IF_RUNNING;
-            e->prefix = prefix_bits(ifa->ifa_netmask);
-            from_host(ifa->ifa_addr, &e->addr);
-            /* the link entry of the same interface has the MTU and the hardware address. */
-            for (struct ifaddrs *link = list; link; link = link->ifa_next) {
-#ifdef __APPLE__
-                if (!link->ifa_addr || link->ifa_addr->sa_family != AF_LINK || strcmp(link->ifa_name, ifa->ifa_name))
-                    continue;
-                const struct sockaddr_dl *dl = (const struct sockaddr_dl *)link->ifa_addr;
-                if (dl->sdl_alen && dl->sdl_alen <= sizeof(e->mac)) {
-                    e->mac_length = dl->sdl_alen;
-                    memcpy(e->mac, LLADDR(dl), dl->sdl_alen);
-                }
-                if (link->ifa_data)
-                    e->mtu = ((const struct if_data *)link->ifa_data)->ifi_mtu;
-#else
-                if (!link->ifa_addr || link->ifa_addr->sa_family != AF_PACKET || strcmp(link->ifa_name, ifa->ifa_name))
-                    continue;
-                const struct sockaddr_ll *ll = (const struct sockaddr_ll *)link->ifa_addr;
-                if (ll->sll_halen && ll->sll_halen <= sizeof(e->mac)) {
-                    e->mac_length = ll->sll_halen;
-                    memcpy(e->mac, ll->sll_addr, ll->sll_halen);
-                }
-                struct ifreq req;
-                memset(&req, 0, sizeof(req));
-                mime_strlcpy(req.ifr_name, ifa->ifa_name, sizeof(req.ifr_name));
-                int probe = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-                if (probe >= 0) {
-                    if (ioctl(probe, SIOCGIFMTU, &req) == 0)
-                        e->mtu = (uint32_t)req.ifr_mtu;
-                    close(probe);
-                }
-#endif
-                break;
-            }
-        }
-        n++;
-    }
-    freeifaddrs(list);
-    *value = n < max ? n : max;
-    return MIME_HC_STATUS_OK;
+  return mime_net_interfaces(vm, pa, max, value);
 }
 
 static const char *const g_ipc_dirs[] = {"", "/app/com.discordapp.Discord", "/app/com.discordapp.DiscordCanary",
@@ -1783,6 +1700,11 @@ uint64_t mime_net_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
         regs[1] = value;
         return status;
     }
+    if (nr == MIME_HC_NET_INTERFACES) {
+        status = net_interfaces(vm, regs[1], regs[2], &value);
+        regs[1] = value;
+        return status;
+    }
     pthread_mutex_lock(&g_lock);
     NetSocket *s = nullptr;
     if (nr >= MIME_HC_NET_CLOSE && nr <= MIME_HC_NET_OPTION) {
@@ -1921,9 +1843,6 @@ uint64_t mime_net_hcall(MimeVm *vm, uint64_t nr, uint64_t regs[8])
         break;
     case MIME_HC_NET_ANSWER:
         status = net_answer(vm, regs[1], regs[2], regs[3], &value);
-        break;
-    case MIME_HC_NET_INTERFACES:
-        status = net_interfaces(vm, regs[1], regs[2], &value);
         break;
     case MIME_HC_NET_IPC:
         status = net_ipc(vm, regs[1], regs[2] != 0, &value);

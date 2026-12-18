@@ -24,6 +24,7 @@
 #include <net/route.h>
 #include <sys/sysctl.h>
 #else
+#include <dirent.h>
 #include <linux/if_arp.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
@@ -39,13 +40,294 @@
 #define CONFIG_ROUTES 256
 #define CONFIG_NEIGHBORS 256
 
+typedef enum NicVendor {
+  NIC_VENDOR_UNKNOWN = 0,
+  NIC_VENDOR_INTEL,
+  NIC_VENDOR_REALTEK,
+  NIC_VENDOR_BROADCOM,
+  NIC_VENDOR_MEDIATEK,
+  NIC_VENDOR_QUALCOMM,
+} NicVendor;
+
 typedef struct {
     MimeNetConfig head;
     MimeNetLink links[CONFIG_LINKS];
     MimeNetAddress addresses[CONFIG_ADDRESSES];
     MimeNetRoute routes[CONFIG_ROUTES];
     MimeNetNeighbor neighbors[CONFIG_NEIGHBORS];
+    NicVendor fallback_wired;
+    NicVendor fallback_wireless;
 } Config;
+
+static bool contains_ci(const char *hay, const char *needle)
+{
+  size_t nlen = strlen(needle);
+  if (!nlen) {
+    return true;
+  }
+  for (const char *p = hay; *p; p++) {
+    if (strncasecmp(p, needle, nlen) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static NicVendor vendor_from_pci_id(unsigned int vid)
+{
+  switch (vid) {
+    case 0x8086u:
+      return NIC_VENDOR_INTEL;
+    case 0x10ECu:
+      return NIC_VENDOR_REALTEK;
+    case 0x14E4u:
+      return NIC_VENDOR_BROADCOM;
+    case 0x14C3u:
+      return NIC_VENDOR_MEDIATEK;
+    case 0x168Cu:
+    case 0x17CBu:
+    case 0x1969u:
+      return NIC_VENDOR_QUALCOMM;
+    default:
+      return NIC_VENDOR_UNKNOWN;
+  }
+}
+
+static NicVendor vendor_from_text(const char *text)
+{
+  if (!text || !text[0]) {
+    return NIC_VENDOR_UNKNOWN;
+  }
+  if (contains_ci(text, "intel")) {
+    return NIC_VENDOR_INTEL;
+  }
+  if (contains_ci(text, "realtek")) {
+    return NIC_VENDOR_REALTEK;
+  }
+  if (contains_ci(text, "broadcom")) {
+    return NIC_VENDOR_BROADCOM;
+  }
+  if (contains_ci(text, "mediatek") || contains_ci(text, "mt79")) {
+    return NIC_VENDOR_MEDIATEK;
+  }
+  if (contains_ci(text, "qualcomm") || contains_ci(text, "atheros") ||
+      contains_ci(text, "snapdragon") || contains_ci(text, "killer")) {
+    return NIC_VENDOR_QUALCOMM;
+  }
+  return NIC_VENDOR_UNKNOWN;
+}
+
+static void fallback_nic_name(
+  NicVendor vendor, bool wireless, char *out, size_t size)
+{
+  const char *name = nullptr;
+  switch (vendor) {
+    case NIC_VENDOR_INTEL:
+      name = wireless ? "Intel(R) Wi-Fi 6E AX210 160MHz"
+                      : "Intel(R) Ethernet Controller I225-V";
+      break;
+    case NIC_VENDOR_REALTEK:
+      name = wireless ? "Realtek 8852BE Wireless LAN WiFi 6 PCI-E NIC"
+                      : "Realtek PCIe GbE Family Controller";
+      break;
+    case NIC_VENDOR_BROADCOM:
+      name = wireless ? "Broadcom 802.11ac Network Adapter"
+                      : "Broadcom NetXtreme Gigabit Ethernet";
+      break;
+    case NIC_VENDOR_MEDIATEK:
+      name = wireless ? "MediaTek Wi-Fi 6 MT7921 Wireless LAN Card"
+                      : "MediaTek PCIe GBE Family Controller";
+      break;
+    case NIC_VENDOR_QUALCOMM:
+      name = wireless ? "Qualcomm FastConnect 6900 Wi-Fi 6E Adapter"
+                      : "Qualcomm Atheros PCI-E Gigabit Ethernet Controller";
+      break;
+    default:
+      name = wireless ? "Wireless Network Adapter"
+                      : "PCIe GBE Family Controller";
+      break;
+  }
+  mime_strlcpy(out, name, size);
+}
+
+static void vendor_oui(NicVendor vendor, const uint8_t seed[16], uint8_t out[3])
+{
+  static const uint8_t intel_ouis[][3] = {
+    {0xE4, 0xC7, 0x67},
+    {0xA0, 0x02, 0xA5},
+    {0x44, 0x49, 0x88},
+    {0x8C, 0xF8, 0xC5},
+  };
+  static const uint8_t realtek_ouis[][3] = {
+    {0x00, 0xE0, 0x4C},
+    {0xFC, 0x93, 0x4E},
+  };
+  static const uint8_t broadcom_ouis[][3] = {
+    {0x00, 0x62, 0x0B},
+    {0x5C, 0x6F, 0x69},
+    {0xBC, 0x97, 0xE1},
+    {0x00, 0x1B, 0xE9},
+  };
+  static const uint8_t mediatek_ouis[][3] = {
+    {0x00, 0x0C, 0x43},
+    {0x00, 0x0C, 0xE7},
+  };
+  static const uint8_t qualcomm_ouis[][3] = {
+    {0x88, 0x12, 0x4E},
+    {0xA0, 0xBD, 0x71},
+    {0x00, 0xB0, 0x52},
+    {0x64, 0x9C, 0x81},
+  };
+
+  const uint8_t (*table)[3] = realtek_ouis;
+  size_t count = sizeof(realtek_ouis) / sizeof(realtek_ouis[0]);
+  switch (vendor) {
+    case NIC_VENDOR_INTEL:
+      table = intel_ouis;
+      count = sizeof(intel_ouis) / sizeof(intel_ouis[0]);
+      break;
+    case NIC_VENDOR_BROADCOM:
+      table = broadcom_ouis;
+      count = sizeof(broadcom_ouis) / sizeof(broadcom_ouis[0]);
+      break;
+    case NIC_VENDOR_MEDIATEK:
+      table = mediatek_ouis;
+      count = sizeof(mediatek_ouis) / sizeof(mediatek_ouis[0]);
+      break;
+    case NIC_VENDOR_QUALCOMM:
+      table = qualcomm_ouis;
+      count = sizeof(qualcomm_ouis) / sizeof(qualcomm_ouis[0]);
+      break;
+    case NIC_VENDOR_REALTEK:
+    default:
+      break;
+  }
+  uint32_t idx = (uint32_t)(seed[0] ^ seed[7]) % (uint32_t)count;
+  memcpy(out, table[idx], 3);
+}
+
+#ifndef __APPLE__
+static unsigned long read_pci_hex(const char *dev, const char *attr)
+{
+  char path[256], buf[32] = "";
+  snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/%s", dev, attr);
+  FILE *f = fopen(path, "r");
+  if (!f) {
+    return 0;
+  }
+  if (!fgets(buf, sizeof(buf), f)) {
+    buf[0] = 0;
+  }
+  fclose(f);
+  return strtoul(buf, nullptr, 16);
+}
+
+static bool read_dmi_str(const char *attr, char *out, size_t size)
+{
+  char path[128];
+  snprintf(path, sizeof(path), "/sys/devices/virtual/dmi/id/%s", attr);
+  FILE *f = fopen(path, "r");
+  if (!f) {
+    return false;
+  }
+  bool ok = fgets(out, (int)size, f) != nullptr;
+  fclose(f);
+  if (ok) {
+    out[strcspn(out, "\r\n")] = 0;
+  }
+  return ok && out[0] != 0;
+}
+
+static NicVendor detect_host_pci_nic_vendor(bool wireless)
+{
+  DIR *dir = opendir("/sys/bus/pci/devices");
+  if (!dir) {
+    return NIC_VENDOR_UNKNOWN;
+  }
+  NicVendor any = NIC_VENDOR_UNKNOWN;
+  NicVendor exact = NIC_VENDOR_UNKNOWN;
+  struct dirent *e;
+  while ((e = readdir(dir))) {
+    if (e->d_name[0] == '.') {
+      continue;
+    }
+    unsigned long cls = read_pci_hex(e->d_name, "class");
+    if ((cls >> 16) != 0x02u) {
+      continue;
+    }
+    unsigned int vid = (unsigned int)read_pci_hex(e->d_name, "vendor");
+    NicVendor v = vendor_from_pci_id(vid);
+    if (v == NIC_VENDOR_UNKNOWN) {
+      continue;
+    }
+    if (any == NIC_VENDOR_UNKNOWN) {
+      any = v;
+    }
+    bool dev_wifi = ((cls >> 8) & 0xFFu) == 0x80u;
+    if (dev_wifi == wireless) {
+      exact = v;
+      break;
+    }
+  }
+  closedir(dir);
+  return exact != NIC_VENDOR_UNKNOWN ? exact : any;
+}
+#endif
+
+static NicVendor detect_platform_nic_vendor(
+  const MimeBootInfo *boot, bool wireless)
+{
+#ifndef __APPLE__
+  NicVendor pci_v = detect_host_pci_nic_vendor(wireless);
+  if (pci_v != NIC_VENDOR_UNKNOWN) {
+    return pci_v;
+  }
+#else
+  (void)wireless;
+#endif
+  if (boot) {
+    NicVendor v = vendor_from_text(boot->system_manufacturer);
+    if (v != NIC_VENDOR_UNKNOWN) {
+      return v;
+    }
+    v = vendor_from_text(boot->system_product);
+    if (v != NIC_VENDOR_UNKNOWN) {
+      return v;
+    }
+    v = vendor_from_text(boot->bios_vendor);
+    if (v != NIC_VENDOR_UNKNOWN) {
+      return v;
+    }
+    if (contains_ci(boot->cpu_name, "qualcomm") ||
+        contains_ci(boot->cpu_name, "snapdragon")) {
+      return NIC_VENDOR_QUALCOMM;
+    }
+    if (contains_ci(boot->cpu_name, "amd") ||
+        contains_ci(boot->cpu_name, "ryzen") ||
+        contains_ci(boot->cpu_name, "epyc")) {
+      return NIC_VENDOR_REALTEK;
+    }
+    if (contains_ci(boot->cpu_name, "intel")) {
+      return NIC_VENDOR_INTEL;
+    }
+  }
+#ifndef __APPLE__
+  char dmi[64] = {};
+  if (read_dmi_str("board_vendor", dmi, sizeof(dmi))) {
+    NicVendor v = vendor_from_text(dmi);
+    if (v != NIC_VENDOR_UNKNOWN) {
+      return v;
+    }
+  }
+  if (read_dmi_str("sys_vendor", dmi, sizeof(dmi))) {
+    NicVendor v = vendor_from_text(dmi);
+    if (v != NIC_VENDOR_UNKNOWN) {
+      return v;
+    }
+  }
+#endif
+  return NIC_VENDOR_UNKNOWN;
+}
 
 static void set_addr(MimeNetAddr *a, int family, const void *bytes, uint32_t scope)
 {
@@ -588,20 +870,6 @@ static void lookup_usb_nic_name(const char *ifname, char *out, size_t size)
   mime_strlcpy(out, prod, size);
 }
 
-static bool contains_ci(const char *hay, const char *needle)
-{
-  size_t nlen = strlen(needle);
-  if (!nlen) {
-    return true;
-  }
-  for (const char *p = hay; *p; p++) {
-    if (strncasecmp(p, needle, nlen) == 0) {
-      return true;
-    }
-  }
-  return false;
-}
-
 static bool is_virtual_nic_vendor(unsigned int vid, const char *dev)
 {
   if (vid == 0x1AF4u || vid == 0x1234u || vid == 0x15ADu || vid == 0x80EEu ||
@@ -641,10 +909,10 @@ static const char *short_nic_vendor(const char *vendor_name, unsigned int vid)
 
 static void format_pci_nic_name(
   unsigned int vid, const char *vendor_name, const char *device_name,
-  char *out, size_t size)
+  NicVendor fallback, bool wireless, char *out, size_t size)
 {
   if (is_virtual_nic_vendor(vid, device_name)) {
-    mime_strlcpy(out, "Intel(R) Ethernet Connection I219-V", size);
+    fallback_nic_name(fallback, wireless, out, size);
     return;
   }
   const char *sv = short_nic_vendor(vendor_name, vid);
@@ -667,10 +935,12 @@ static void format_pci_nic_name(
     snprintf(out, size, "%s Network Adapter", sv);
     return;
   }
-  mime_strlcpy(out, "PCIe GBE Family Controller", size);
+  fallback_nic_name(fallback, wireless, out, size);
 }
 
-static void lookup_pci_nic_name(const char *ifname, char *out, size_t size)
+static void lookup_pci_nic_name(
+  const char *ifname, NicVendor fallback, bool wireless, char *out,
+  size_t size)
 {
   if (!size) {
     return;
@@ -689,11 +959,14 @@ static void lookup_pci_nic_name(const char *ifname, char *out, size_t size)
   }
   static struct {
     unsigned int vid, did;
+    NicVendor fallback;
+    bool wireless;
     char name[64];
   } cache[16];
   static size_t cache_count;
   for (size_t i = 0; i < cache_count; i++) {
-    if (cache[i].vid == vid && cache[i].did == did) {
+    if (cache[i].vid == vid && cache[i].did == did &&
+        cache[i].fallback == fallback && cache[i].wireless == wireless) {
       mime_strlcpy(out, cache[i].name, size);
       return;
     }
@@ -748,11 +1021,14 @@ static void lookup_pci_nic_name(const char *ifname, char *out, size_t size)
     fclose(f);
   }
   char combined[64] = {};
-  format_pci_nic_name(vid, vendor_name, device_name, combined,
-                      sizeof(combined));
+  format_pci_nic_name(
+    vid, vendor_name, device_name, fallback, wireless, combined,
+    sizeof(combined));
   if (combined[0] && cache_count < sizeof(cache) / sizeof(cache[0])) {
     cache[cache_count].vid = vid;
     cache[cache_count].did = did;
+    cache[cache_count].fallback = fallback;
+    cache[cache_count].wireless = wireless;
     mime_strlcpy(
       cache[cache_count].name, combined, sizeof(cache[cache_count].name));
     cache_count++;
@@ -831,10 +1107,15 @@ static void each_link(Config *c, const struct nlmsghdr *h)
         break;
     }
     /* a device link means hardware, or at least a bus, behind the interface. */
-    if (!sys_exists(l->name, "device") && l->type != MIME_NET_LINK_LOOPBACK)
+    if (!sys_exists(l->name, "device") && l->type != MIME_NET_LINK_LOOPBACK) {
         l->flags |= MIME_NET_IF_VIRTUAL;
-    else if (l->type != MIME_NET_LINK_LOOPBACK)
-        lookup_pci_nic_name(l->name, l->description, sizeof(l->description));
+    }
+    else if (l->type != MIME_NET_LINK_LOOPBACK) {
+        bool wireless = l->type == MIME_NET_LINK_WIRELESS;
+        NicVendor fb = wireless ? c->fallback_wireless : c->fallback_wired;
+        lookup_pci_nic_name(
+          l->name, fb, wireless, l->description, sizeof(l->description));
+    }
     if (!(l->flags & MIME_NET_IF_RUNNING))
         return;
     char text[64];
@@ -1016,6 +1297,7 @@ static void read_neighbors(Config *c)
     netlink_dump(c, RTM_GETNEIGH, AF_INET, each_neighbor);
     netlink_dump(c, RTM_GETNEIGH, AF_INET6, each_neighbor);
 }
+#endif
 
 static bool is_host_virtual_name(const char *name)
 {
@@ -1026,7 +1308,8 @@ static bool is_host_virtual_name(const char *name)
     "flannel", "calico", "cilium", "kube-", "br0", "br1", "bond",
     "anbox", "waydroid", "utun", "nordlynx", "mullvad", "proton",
     "ppp", "ifb", "macvtap", "macvlan", "vxlan", "geneve", "erspan",
-    "ip_vti", "xfrm",
+    "ip_vti", "xfrm", "bridge", "awdl", "llw", "vmenet", "anpi",
+    "gif", "stf", "feth", "ipsec", "pktap", "ap1",
   };
   for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
     size_t n = strlen(prefixes[i]);
@@ -1065,7 +1348,8 @@ static bool has_default_route(const Config *c, uint32_t index)
   return false;
 }
 
-static void sanitize_virtual_mac(const uint8_t seed[16], MimeNetLink *l)
+static void sanitize_virtual_mac(
+  const uint8_t seed[16], MimeNetLink *l, NicVendor vendor)
 {
   if ((l->flags & MIME_NET_IF_LOOPBACK) || l->mac_length != 6) {
     return;
@@ -1088,16 +1372,7 @@ static void sanitize_virtual_mac(const uint8_t seed[16], MimeNetLink *l)
   if (!bad) {
     return;
   }
-  static const uint8_t real_ouis[][3] = {
-    {0xD4, 0x5D, 0x64},
-    {0x3C, 0x7C, 0x3F},
-    {0xB4, 0x2E, 0x99},
-    {0x70, 0x85, 0xC2},
-  };
-  const uint8_t *oui = real_ouis[seed[0] & 3u];
-  l->mac[0] = oui[0];
-  l->mac[1] = oui[1];
-  l->mac[2] = oui[2];
+  vendor_oui(vendor, seed, l->mac);
 }
 
 static void fill_dhcp_fallbacks(Config *c)
@@ -1140,9 +1415,20 @@ static void filter_host_virtual_links(Config *c)
     if (!(c->links[i].flags & MIME_NET_IF_LOOPBACK) &&
         !is_host_virtual_link(&c->links[i])) {
       has_hw = true;
-      break;
+      NicVendor v = vendor_from_text(c->links[i].description);
+      if (v != NIC_VENDOR_UNKNOWN) {
+        if (c->links[i].type == MIME_NET_LINK_WIRELESS &&
+            c->fallback_wireless == NIC_VENDOR_UNKNOWN) {
+          c->fallback_wireless = v;
+        }
+        else if (c->links[i].type != MIME_NET_LINK_WIRELESS &&
+                 c->fallback_wired == NIC_VENDOR_UNKNOWN) {
+          c->fallback_wired = v;
+        }
+      }
     }
   }
+
   uint32_t kept = 0;
   for (uint32_t i = 0; i < c->head.links; i++) {
     MimeNetLink *l = &c->links[i];
@@ -1154,24 +1440,162 @@ static void filter_host_virtual_links(Config *c)
       if (l->type != MIME_NET_LINK_WIRELESS) {
         l->type = MIME_NET_LINK_ETHERNET;
       }
-      if (!l->description[0]) {
-        mime_strlcpy(
-          l->description, "Intel(R) Ethernet Connection I219-V",
-          sizeof(l->description));
-      }
     }
-    sanitize_virtual_mac(c->head.seed, l);
+    if (!(l->flags & MIME_NET_IF_LOOPBACK)) {
+      bool wireless = l->type == MIME_NET_LINK_WIRELESS;
+      NicVendor fb = wireless ? c->fallback_wireless : c->fallback_wired;
+      if (!l->description[0]) {
+        fallback_nic_name(fb, wireless, l->description, sizeof(l->description));
+      }
+      NicVendor mac_v = vendor_from_text(l->description);
+      if (mac_v == NIC_VENDOR_UNKNOWN) {
+        mac_v = fb;
+      }
+      sanitize_virtual_mac(c->head.seed, l, mac_v);
+    }
     c->links[kept++] = *l;
   }
   c->head.links = kept;
   fill_dhcp_fallbacks(c);
 }
-#endif
+
+static void sanitize_link_names(Config *c)
+{
+  uint32_t ethernet = 0;
+  uint32_t wireless = 0;
+  for (uint32_t i = 0; i < c->head.links; i++) {
+    MimeNetLink *l = &c->links[i];
+    if (l->flags & MIME_NET_IF_LOOPBACK) {
+      mime_strlcpy(l->name, "Loopback", sizeof(l->name));
+    }
+    else if (l->type == MIME_NET_LINK_WIRELESS) {
+      if (++wireless == 1) {
+        mime_strlcpy(l->name, "Wi-Fi", sizeof(l->name));
+      }
+      else {
+        snprintf(l->name, sizeof(l->name), "Wi-Fi %u", wireless);
+      }
+    }
+    else {
+      if (++ethernet == 1) {
+        mime_strlcpy(l->name, "Ethernet", sizeof(l->name));
+      }
+      else {
+        snprintf(l->name, sizeof(l->name), "Ethernet %u", ethernet);
+      }
+    }
+  }
+}
 
 /* ------------------------------------------------------------ the hypercall. */
 
 static pthread_mutex_t g_config_lock = PTHREAD_MUTEX_INITIALIZER;
 static Config g_config;
+
+static void populate_config(Config *c, MimeVm *vm, bool full)
+{
+  memset(&c->head, 0, sizeof(c->head));
+  const MimeBootInfo *boot = vm ? vm->boot : nullptr;
+  if (boot) {
+    memcpy(c->head.seed, boot->system_uuid, 16);
+  }
+  c->fallback_wired = detect_platform_nic_vendor(boot, false);
+  c->fallback_wireless = detect_platform_nic_vendor(boot, true);
+
+  read_links(c);
+  read_addresses(c);
+  read_routes(c);
+  filter_host_virtual_links(c);
+  if (full) {
+#ifndef __APPLE__
+    read_neighbors(c);
+#endif
+    read_resolver(c);
+  }
+
+  /* Offline keeps only the loopback link without resolver data. */
+  if (mime_net_offline()) {
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < c->head.links; i++) {
+      if (c->links[i].flags & MIME_NET_IF_LOOPBACK) {
+        c->links[kept++] = c->links[i];
+      }
+    }
+    c->head.links = kept;
+    c->head.servers = 0;
+    c->head.domain[0] = 0;
+    c->head.search[0] = 0;
+  }
+
+  /* Drop entries whose links were filtered out or disappeared. */
+  uint32_t kept = 0;
+  for (uint32_t i = 0; i < c->head.addresses; i++) {
+    if (find_link(c, c->addresses[i].index)) {
+      c->addresses[kept++] = c->addresses[i];
+    }
+  }
+  c->head.addresses = kept;
+  kept = 0;
+  for (uint32_t i = 0; i < c->head.routes; i++) {
+    if (find_link(c, c->routes[i].index)) {
+      c->routes[kept++] = c->routes[i];
+    }
+  }
+  c->head.routes = kept;
+  kept = 0;
+  for (uint32_t i = 0; i < c->head.neighbors; i++) {
+    if (find_link(c, c->neighbors[i].index)) {
+      c->neighbors[kept++] = c->neighbors[i];
+    }
+  }
+  c->head.neighbors = kept;
+
+  sanitize_link_names(c);
+}
+
+uint64_t mime_net_interfaces(
+  MimeVm *vm, uint64_t pa, uint64_t max, uint64_t *value)
+{
+  if (max > UINT64_MAX / sizeof(MimeNetInterface)) {
+    return MIME_HC_STATUS_INVALID;
+  }
+  MimeNetInterface *out = max
+    ? mime_vm_phys(vm, pa, max * sizeof(MimeNetInterface))
+    : nullptr;
+  if (max && !out) {
+    return MIME_HC_STATUS_INVALID;
+  }
+
+  pthread_mutex_lock(&g_config_lock);
+  Config *c = &g_config;
+  populate_config(c, vm, false);
+
+  uint64_t n = 0;
+  for (uint32_t i = 0; i < c->head.addresses; i++) {
+    const MimeNetAddress *a = &c->addresses[i];
+    const MimeNetLink *l = find_link(c, a->index);
+    if (!l) {
+      continue;
+    }
+    if (n < max) {
+      MimeNetInterface *e = &out[n];
+      memset(e, 0, sizeof(*e));
+      mime_strlcpy(e->name, l->name, sizeof(e->name));
+      e->index = l->index;
+      e->flags = l->flags;
+      e->mtu = l->mtu;
+      e->prefix = a->prefix;
+      e->mac_length = l->mac_length;
+      memcpy(e->mac, l->mac, sizeof(e->mac));
+      e->addr = a->addr;
+    }
+    n++;
+  }
+  pthread_mutex_unlock(&g_config_lock);
+
+  *value = n < max ? n : max;
+  return MIME_HC_STATUS_OK;
+}
 
 uint64_t mime_net_config(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *value)
 {
@@ -1182,44 +1606,7 @@ uint64_t mime_net_config(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *value
         return MIME_HC_STATUS_INVALID;
     pthread_mutex_lock(&g_config_lock);
     Config *c = &g_config;
-    memset(&c->head, 0, sizeof(c->head));
-    if (vm->boot)
-        memcpy(c->head.seed, vm->boot->system_uuid, 16);
-    read_links(c);
-    read_addresses(c);
-    read_routes(c);
-#ifndef __APPLE__
-    filter_host_virtual_links(c);
-    read_neighbors(c);
-#endif
-    read_resolver(c);
-    /* offline, the loopback link is all that is left, without a resolver. */
-    if (mime_net_offline()) {
-        uint32_t kept = 0;
-        for (uint32_t i = 0; i < c->head.links; i++)
-            if (c->links[i].flags & MIME_NET_IF_LOOPBACK)
-                c->links[kept++] = c->links[i];
-        c->head.links = kept;
-        c->head.servers = 0;
-        c->head.domain[0] = 0;
-        c->head.search[0] = 0;
-    }
-    /* drop addresses and routes whose links disappeared during the query. */
-    uint32_t kept = 0;
-    for (uint32_t i = 0; i < c->head.addresses; i++)
-        if (find_link(c, c->addresses[i].index))
-            c->addresses[kept++] = c->addresses[i];
-    c->head.addresses = kept;
-    kept = 0;
-    for (uint32_t i = 0; i < c->head.routes; i++)
-        if (find_link(c, c->routes[i].index))
-            c->routes[kept++] = c->routes[i];
-    c->head.routes = kept;
-    kept = 0;
-    for (uint32_t i = 0; i < c->head.neighbors; i++)
-        if (find_link(c, c->neighbors[i].index))
-            c->neighbors[kept++] = c->neighbors[i];
-    c->head.neighbors = kept;
+    populate_config(c, vm, true);
     /* as many entries as fit, links first. */
     uint64_t room = size - sizeof(MimeNetConfig);
     uint32_t links = c->head.links, addresses = c->head.addresses, routes = c->head.routes,
