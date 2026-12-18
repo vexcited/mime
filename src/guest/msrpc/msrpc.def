@@ -10,7 +10,9 @@ EXPORTS
     I_RpcGetBuffer
     I_RpcGetBufferWithObject
     I_RpcGetCompleteAndFreeRoutine
+    MesBufferHandleReset
     MesDecodeBufferHandleCreate
+    MesEncodeDynBufferHandleCreate
     MesEncodeIncrementalHandleCreate
     MesHandleFree
     MesIncrementalHandleReset
@@ -26,6 +28,7 @@ EXPORTS
     NdrClientContextUnmarshall
     NdrClientInitialize
     NdrClientInitializeNew
+    NdrMesTypeAlignSize3
     NdrMesTypeDecode3
     NdrMesTypeEncode3
     RpcAsyncCancelCall

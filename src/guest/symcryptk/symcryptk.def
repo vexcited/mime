@@ -4,6 +4,7 @@ EXPORTS
     DllUnload PRIVATE
     SymCryptEntropyAccumulatorAccumulateSample
     SymCryptEntropyAccumulatorGlobalInitFromRegistry
+    SymCryptEntropyAccumulatorGlobalSetCallbackProvideEntropyFn
     SymCryptEntropyAccumulatorInit0
     SymCryptEntropyAccumulatorInit1
     SymCryptModuleInit

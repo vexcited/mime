@@ -644,9 +644,23 @@ NTSTATUS NTAPI PshedDoPluginCtl(ULONG input_length, PVOID input, PULONG output_l
 }
 
 /* a synchronization the library never had work for. */
-BOOLEAN NTAPI PshedSynchronizeExecution(PWHEA_ERROR_SOURCE_DESCRIPTOR source, PVOID routine, PVOID context)
+static KSPIN_LOCK g_pshed_sync_lock = 0;
+
+BOOLEAN NTAPI PshedSynchronizeExecution(
+  PWHEA_ERROR_SOURCE_DESCRIPTOR source,
+  PVOID routine,
+  PVOID context
+)
 {
+  (void)source;
+  if (!routine) {
     return FALSE;
+  }
+  KIRQL irql;
+  KeAcquireSpinLock(&g_pshed_sync_lock, &irql);
+  BOOLEAN ok = ((BOOLEAN(NTAPI *)(PVOID))routine)(context);
+  KeReleaseSpinLock(&g_pshed_sync_lock, irql);
+  return ok;
 }
 
 /*
@@ -780,7 +794,18 @@ NTSTATUS NTAPI PshedEnableErrorSource(PWHEA_ERROR_SOURCE_DESCRIPTOR source)
  */
 NTSTATUS NTAPI PshedSetErrorSourceInfo(PWHEA_ERROR_SOURCE_DESCRIPTOR source)
 {
-    return STATUS_NOT_FOUND;
+  if (!source) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  NTSTATUS status = STATUS_NOT_FOUND;
+  if (g_fa_mask & FA_ERROR_SOURCE_CONTROL) {
+    PLUGIN_CALL(
+      status,
+      FA_ERROR_SOURCE_CONTROL,
+      SetErrorSourceInfo(g_plugin->ControlContext, source)
+    );
+  }
+  return status;
 }
 
 static void copy_bank(WHEA_XPF_MC_BANK_DESCRIPTOR *to, const HEST_BANK *from)

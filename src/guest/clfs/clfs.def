@@ -3,13 +3,33 @@ EXPORTS
     CLFS_LSN_INVALID DATA
     CLFS_LSN_NULL DATA
     ClfsAddLogContainer
+    ClfsAddLogContainerSet
+    ClfsAdvanceLogBase
+    ClfsAlignReservedLog
+    ClfsAllocReservedLog
+    ClfsCloseAndResetLogFile
     ClfsCloseLogFileObject
     ClfsCreateLogFile
     ClfsCreateMarshallingArea
+    ClfsCreateMarshallingAreaEx
+    ClfsCreateScanContext
     ClfsDeleteLogByPointer
+    ClfsDeleteLogFile
     ClfsDeleteMarshallingArea
+    ClfsDispatchIoRequest
+    ClfsEarlierLsn
+    ClfsFinalize
+    ClfsFlushBuffers
     ClfsFlushToLsn
+    ClfsFreeReservedLog
+    ClfsGetContainerName
+    ClfsGetIoStatistics
     ClfsGetLogFileInformation
+    ClfsGetManagementSupportInterface
+    ClfsGetObservableInterface
+    ClfsGetReservationInfo
+    ClfsInitialize
+    ClfsLaterLsn
     ClfsLsnBlockOffset
     ClfsLsnContainer
     ClfsLsnCreate
@@ -21,12 +41,29 @@ EXPORTS
     ClfsLsnNull
     ClfsLsnRecordSequence
     ClfsMgmtDeregisterManagedClient
+    ClfsMgmtHandleLogFileFull
     ClfsMgmtInstallPolicy
+    ClfsMgmtQueryPolicy
     ClfsMgmtRegisterManagedClient
+    ClfsMgmtRemovePolicy
+    ClfsMgmtSetLogFileSize
+    ClfsMgmtSetLogFileSizeAsClient
+    ClfsMgmtTailAdvanceFailure
+    ClfsPrivGetBaseLogFileFromFileObjectPointer
+    ClfsPrivQueryErrorState
+    ClfsQueryLogFileInformation
     ClfsReadLogRecord
     ClfsReadNextLogRecord
+    ClfsReadPreviousRestartArea
     ClfsReadRestartArea
+    ClfsRemoveLogContainer
+    ClfsRemoveLogContainerSet
     ClfsReserveAndAppendLog
+    ClfsReserveAndAppendLogAligned
+    ClfsScanLogContainers
+    ClfsSetArchiveTail
+    ClfsSetEndOfLog
+    ClfsSetLogFileInformation
     ClfsTerminateReadLog
     ClfsWriteRestartArea
     DllInitialize PRIVATE

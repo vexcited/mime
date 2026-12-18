@@ -1,5 +1,6 @@
 LIBRARY cng.sys
 EXPORTS
+    BCryptAddContextFunctionProvider
     BCryptCloseAlgorithmProvider
     BCryptCreateHash
     BCryptCreateMultiHash
@@ -13,10 +14,14 @@ EXPORTS
     BCryptDuplicateHash
     BCryptDuplicateKey
     BCryptEncrypt
+    BCryptEnumAlgorithms
+    BCryptEnumProviders
     BCryptExportKey
+    BCryptFinalizeKeyPair
     BCryptFinishHash
     BCryptFreeBuffer
     BCryptGenRandom
+    BCryptGenerateKeyPair
     BCryptGenerateSymmetricKey
     BCryptGetFipsAlgorithmMode
     BCryptGetProperty
@@ -27,10 +32,34 @@ EXPORTS
     BCryptKeyDerivation
     BCryptOpenAlgorithmProvider
     BCryptProcessMultiOperations
+    BCryptRegisterConfigChangeNotify
+    BCryptRegisterProvider
+    BCryptResolveProviders
     BCryptSecretAgreement
     BCryptSetProperty
+    BCryptSignHash
+    BCryptUnregisterConfigChangeNotify
+    BCryptUnregisterProvider
     BCryptVerifySignature
     CngGetFipsAlgorithmMode
     DllInitialize PRIVATE
     DllUnload PRIVATE
+    EntropyPoolTriggerReseedForIum
+    EntropyProvideData
+    EntropyRegisterCallback
+    EntropyRegisterSource
+    EntropyUnregisterSource
+    SslDecrementProviderReferenceCount
+    SslDecryptPacket
+    SslEncryptPacket
+    SslExpandNextGenTrafficKey
+    SslExpandWriteKey
+    SslExportKey
+    SslExportKeyingMaterial
+    SslFreeObject
+    SslImportKey
+    SslIncrementProviderReferenceCount
+    SslLookupCipherLengths
+    SslLookupCipherSuiteInfo
+    SslOpenProvider
     SystemPrng

@@ -124,14 +124,132 @@ NTSTATUS NTAPI WdfVersionUnbind(PUNICODE_STRING registry_path, PWDF_BIND_INFO in
     return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI WdfVersionBindClass(PWDF_BIND_INFO info, PWDF_DRIVER_GLOBALS *globals, PVOID class_info)
+typedef struct _WDF_CLASS_BIND_INFO {
+  ULONG Size;
+  PWCHAR ClassName;
+  WDF_VERSION Version;
+  PVOID FunctionTable;
+  ULONG FunctionTableCount;
+  PVOID ClassBindInfo;
+  PVOID ClientBindClass;
+  PVOID EventCallbacks;
+} WDF_CLASS_BIND_INFO, *PWDF_CLASS_BIND_INFO;
+
+typedef NTSTATUS(NTAPI *PFN_WDF_CLASS_BIND_CLIENT)(
+  PWDF_CLASS_BIND_INFO class_bind_info,
+  PWDF_DRIVER_GLOBALS *globals
+);
+
+typedef void(NTAPI *PFN_WDF_CLASS_UNBIND_CLIENT)(
+  PWDF_CLASS_BIND_INFO class_bind_info,
+  PWDF_DRIVER_GLOBALS *globals
+);
+
+NTSTATUS NTAPI WdfVersionBindClass(
+  PWDF_BIND_INFO info,
+  PWDF_DRIVER_GLOBALS *globals,
+  PVOID class_info
+)
 {
+  if (!info || !globals || !class_info) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PWDF_CLASS_BIND_INFO bind = (PWDF_CLASS_BIND_INFO)class_info;
+  if (bind->Size < offsetof(WDF_CLASS_BIND_INFO, ClassBindInfo)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  ensure_wdf_lock();
+  init_stubs();
+
+  PWDF_CLASS_LIBRARY_INFO matched = nullptr;
+  ExAcquireFastMutex(&g_wdf_lock);
+  for (
+    PLIST_ENTRY e = g_libraries.Flink;
+    e != &g_libraries;
+    e = e->Flink
+  ) {
+    WDF_LIB_ENTRY *entry = CONTAINING_RECORD(e, WDF_LIB_ENTRY, Links);
+    if (!entry->IsClass || !entry->Info) {
+      continue;
+    }
+    PWDF_CLASS_LIBRARY_INFO cli = (PWDF_CLASS_LIBRARY_INFO)entry->Info;
+    if (
+      cli->Version.Major == bind->Version.Major &&
+      cli->Version.Minor >= bind->Version.Minor
+    ) {
+      matched = cli;
+      break;
+    }
+  }
+  ExReleaseFastMutex(&g_wdf_lock);
+
+  if (matched) {
+    if (matched->ClassLibraryBindClient) {
+      PFN_WDF_CLASS_BIND_CLIENT fn =
+        (PFN_WDF_CLASS_BIND_CLIENT)matched->ClassLibraryBindClient;
+      NTSTATUS st = fn(bind, globals);
+      if (!NT_SUCCESS(st)) {
+        return st;
+      }
+    }
+    if (bind->FunctionTable && matched->FunctionTable) {
+      *(PVOID *)bind->FunctionTable = matched->FunctionTable;
+    }
     return STATUS_SUCCESS;
+  }
+
+  if (bind->FunctionTable) {
+    *(WDF_FUNC **)bind->FunctionTable = g_stub_table;
+  }
+  return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI WdfVersionUnbindClass(PWDF_BIND_INFO info, PWDF_DRIVER_GLOBALS *globals, PVOID class_info)
+NTSTATUS NTAPI WdfVersionUnbindClass(
+  PWDF_BIND_INFO info,
+  PWDF_DRIVER_GLOBALS *globals,
+  PVOID class_info
+)
 {
-    return STATUS_SUCCESS;
+  if (!info || !globals || !class_info) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PWDF_CLASS_BIND_INFO bind = (PWDF_CLASS_BIND_INFO)class_info;
+  ensure_wdf_lock();
+
+  PWDF_CLASS_LIBRARY_INFO matched = nullptr;
+  ExAcquireFastMutex(&g_wdf_lock);
+  for (
+    PLIST_ENTRY e = g_libraries.Flink;
+    e != &g_libraries;
+    e = e->Flink
+  ) {
+    WDF_LIB_ENTRY *entry = CONTAINING_RECORD(e, WDF_LIB_ENTRY, Links);
+    if (!entry->IsClass || !entry->Info) {
+      continue;
+    }
+    PWDF_CLASS_LIBRARY_INFO cli = (PWDF_CLASS_LIBRARY_INFO)entry->Info;
+    if (
+      cli->Version.Major == bind->Version.Major &&
+      cli->Version.Minor >= bind->Version.Minor
+    ) {
+      matched = cli;
+      break;
+    }
+  }
+  ExReleaseFastMutex(&g_wdf_lock);
+
+  if (matched && matched->ClassLibraryUnbindClient) {
+    PFN_WDF_CLASS_UNBIND_CLIENT fn =
+      (PFN_WDF_CLASS_UNBIND_CLIENT)matched->ClassLibraryUnbindClient;
+    fn(bind, globals);
+  }
+  if (bind->FunctionTable) {
+    *(PVOID *)bind->FunctionTable = nullptr;
+  }
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI WdfRegisterLibrary(PWDF_LIBRARY_INFO library_info,

@@ -159,6 +159,8 @@ typedef struct KEY {
   const ALG *Alg;
   MimeRsa *Rsa;
   MimeEcKey Ec;
+  ULONG PendingBits;
+  BOOLEAN PendingPair;
   CHAIN_MODE Chain;
   ULONG MsgBlockLen;
   PUCHAR Secret;
@@ -208,83 +210,112 @@ bool mime_crypto_random(void *out, size_t size)
  * hmacs from 0x91, the generator 0x81.
  */
 static ALG g_pseudo[40];
+static ALG *g_pseudo_map[64];
+static volatile LONG g_pseudo_ready = 0;
 
-static const ALG *pseudo_handle(ULONG_PTR value)
+static void init_pseudo_map(void)
 {
-  if (value >= 0x1000 || (value & 0xF) != 1)
-    return nullptr;
-  static const struct {
-    ULONG_PTR Value;
-    const WCHAR *Name;
-    BOOLEAN Hmac;
-    CHAIN_MODE Chain;
-  } table[] = {
-    {0x011, L"MD4", FALSE, CHAIN_NA},
-    {0x021, L"MD5", FALSE, CHAIN_NA},
-    {0x031, L"SHA1", FALSE, CHAIN_NA},
-    {0x041, L"SHA256", FALSE, CHAIN_NA},
-    {0x051, L"SHA384", FALSE, CHAIN_NA},
-    {0x061, L"SHA512", FALSE, CHAIN_NA},
-    {0x071, L"RC4", FALSE, CHAIN_NA},
-    {0x081, L"RNG", FALSE, CHAIN_NA},
-    {0x091, L"MD5", TRUE, CHAIN_NA},
-    {0x0A1, L"SHA1", TRUE, CHAIN_NA},
-    {0x0B1, L"SHA256", TRUE, CHAIN_NA},
-    {0x0C1, L"SHA384", TRUE, CHAIN_NA},
-    {0x0D1, L"SHA512", TRUE, CHAIN_NA},
-    {0x0E1, L"RSA", FALSE, CHAIN_NA},
-    {0x0F1, L"ECDSA", FALSE, CHAIN_NA},
-    {0x131, L"MD4", TRUE, CHAIN_NA},
-    {0x141, L"3DES", FALSE, CHAIN_CBC},
-    {0x151, L"3DES", FALSE, CHAIN_ECB},
-    {0x161, L"3DES", FALSE, CHAIN_CFB},
-    {0x171, L"3DES_112", FALSE, CHAIN_CBC},
-    {0x181, L"3DES_112", FALSE, CHAIN_ECB},
-    {0x191, L"3DES_112", FALSE, CHAIN_CFB},
-    {0x1A1, L"AES", FALSE, CHAIN_CBC},
-    {0x1B1, L"AES", FALSE, CHAIN_ECB},
-    {0x1C1, L"AES", FALSE, CHAIN_CFB},
-    {0x1D1, L"AES", FALSE, CHAIN_CCM},
-    {0x1E1, L"AES", FALSE, CHAIN_GCM},
-    {0x1F1, L"DES", FALSE, CHAIN_CBC},
-    {0x201, L"DES", FALSE, CHAIN_ECB},
-    {0x211, L"DES", FALSE, CHAIN_CFB},
-    {0x221, L"DESX", FALSE, CHAIN_CBC},
-    {0x231, L"DESX", FALSE, CHAIN_ECB},
-    {0x241, L"DESX", FALSE, CHAIN_CFB},
-    {0x321, L"CAPI_KDF", FALSE, CHAIN_NA},
-    {0x331, L"PBKDF2", FALSE, CHAIN_NA},
-    {0x341, L"SP800_108_CTR_HMAC", FALSE, CHAIN_NA},
-    {0x351, L"SP800_56A_CONCAT", FALSE, CHAIN_NA},
-    {0x361, L"TLS1_1_KDF", FALSE, CHAIN_NA},
-    {0x371, L"TLS1_2_KDF", FALSE, CHAIN_NA},
-    {0x391, L"HKDF", FALSE, CHAIN_NA},
-  };
-  for (ULONG i = 0; i < RTL_NUMBER_OF(table); i++) {
-    if (table[i].Value != value)
-      continue;
-    ALG *a = &g_pseudo[i];
-    if (!a->Info) {
+  if (__builtin_expect(
+    __atomic_load_n(&g_pseudo_ready, __ATOMIC_ACQUIRE) == 2, 1
+  )) {
+    return;
+  }
+  LONG expected = 0;
+  if (__atomic_compare_exchange_n(
+    &g_pseudo_ready, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+  )) {
+    static const struct {
+      ULONG_PTR Value;
+      const WCHAR *Name;
+      BOOLEAN Hmac;
+      CHAIN_MODE Chain;
+    } table[] = {
+      {0x011, L"MD4", FALSE, CHAIN_NA},
+      {0x021, L"MD5", FALSE, CHAIN_NA},
+      {0x031, L"SHA1", FALSE, CHAIN_NA},
+      {0x041, L"SHA256", FALSE, CHAIN_NA},
+      {0x051, L"SHA384", FALSE, CHAIN_NA},
+      {0x061, L"SHA512", FALSE, CHAIN_NA},
+      {0x071, L"RC4", FALSE, CHAIN_NA},
+      {0x081, L"RNG", FALSE, CHAIN_NA},
+      {0x091, L"MD5", TRUE, CHAIN_NA},
+      {0x0A1, L"SHA1", TRUE, CHAIN_NA},
+      {0x0B1, L"SHA256", TRUE, CHAIN_NA},
+      {0x0C1, L"SHA384", TRUE, CHAIN_NA},
+      {0x0D1, L"SHA512", TRUE, CHAIN_NA},
+      {0x0E1, L"RSA", FALSE, CHAIN_NA},
+      {0x0F1, L"ECDSA", FALSE, CHAIN_NA},
+      {0x131, L"MD4", TRUE, CHAIN_NA},
+      {0x141, L"3DES", FALSE, CHAIN_CBC},
+      {0x151, L"3DES", FALSE, CHAIN_ECB},
+      {0x161, L"3DES", FALSE, CHAIN_CFB},
+      {0x171, L"3DES_112", FALSE, CHAIN_CBC},
+      {0x181, L"3DES_112", FALSE, CHAIN_ECB},
+      {0x191, L"3DES_112", FALSE, CHAIN_CFB},
+      {0x1A1, L"AES", FALSE, CHAIN_CBC},
+      {0x1B1, L"AES", FALSE, CHAIN_ECB},
+      {0x1C1, L"AES", FALSE, CHAIN_CFB},
+      {0x1D1, L"AES", FALSE, CHAIN_CCM},
+      {0x1E1, L"AES", FALSE, CHAIN_GCM},
+      {0x1F1, L"DES", FALSE, CHAIN_CBC},
+      {0x201, L"DES", FALSE, CHAIN_ECB},
+      {0x211, L"DES", FALSE, CHAIN_CFB},
+      {0x221, L"DESX", FALSE, CHAIN_CBC},
+      {0x231, L"DESX", FALSE, CHAIN_ECB},
+      {0x241, L"DESX", FALSE, CHAIN_CFB},
+      {0x321, L"CAPI_KDF", FALSE, CHAIN_NA},
+      {0x331, L"PBKDF2", FALSE, CHAIN_NA},
+      {0x341, L"SP800_108_CTR_HMAC", FALSE, CHAIN_NA},
+      {0x351, L"SP800_56A_CONCAT", FALSE, CHAIN_NA},
+      {0x361, L"TLS1_1_KDF", FALSE, CHAIN_NA},
+      {0x371, L"TLS1_2_KDF", FALSE, CHAIN_NA},
+      {0x391, L"HKDF", FALSE, CHAIN_NA},
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(table); i++) {
+      ALG *a = &g_pseudo[i];
       for (ULONG j = 0; j < RTL_NUMBER_OF(g_algorithms); j++) {
-        if (!wcscmp(g_algorithms[j].Name, table[i].Name))
+        if (!wcscmp(g_algorithms[j].Name, table[i].Name)) {
           a->Info = &g_algorithms[j];
+          break;
+        }
       }
       a->Hmac = table[i].Hmac;
       a->Chain = table[i].Chain;
       a->Magic = ALG_MAGIC;
+      ULONG slot = (ULONG)(table[i].Value >> 4);
+      if (slot < RTL_NUMBER_OF(g_pseudo_map)) {
+        g_pseudo_map[slot] = a;
+      }
     }
-    return a;
+    __atomic_store_n(&g_pseudo_ready, 2, __ATOMIC_RELEASE);
+    return;
   }
-  return nullptr;
+  while (__atomic_load_n(&g_pseudo_ready, __ATOMIC_ACQUIRE) != 2) {
+    __asm__ __volatile__("pause");
+  }
+}
+
+static const ALG *pseudo_handle(ULONG_PTR value)
+{
+  if ((value & 0xFu) != 1u) {
+    return nullptr;
+  }
+  ULONG_PTR slot = value >> 4;
+  if (slot >= RTL_NUMBER_OF(g_pseudo_map)) {
+    return nullptr;
+  }
+  init_pseudo_map();
+  return g_pseudo_map[slot];
 }
 
 static const ALG *alg_of(PVOID handle)
 {
-    const ALG *pseudo = pseudo_handle((ULONG_PTR)handle);
-    if (pseudo)
-        return pseudo;
+  ULONG_PTR v = (ULONG_PTR)handle;
+  if (__builtin_expect(v >= 0x1000u, 1)) {
     const ALG *a = handle;
-    return a && (ULONG_PTR)handle >= 0x1000 && a->Magic == ALG_MAGIC ? a : nullptr;
+    return a->Magic == ALG_MAGIC ? a : nullptr;
+  }
+  return pseudo_handle(v);
 }
 
 static HASH *hash_of(PVOID handle)
@@ -1954,20 +1985,1429 @@ NTSTATUS NTAPI BCryptExportKey(PVOID handle, PVOID export_key, PCWSTR type,
   return STATUS_INVALID_HANDLE;
 }
 
+#define CNG_ENTROPY_MAGIC 0x637253797072744Eull
+#define CNG_SSL_PROV_MAGIC 0x44444441u
+#define CNG_SSL_KEY_MAGIC 0x594B4C53u
+#define CNG_SSL_BLOB_MAGIC 0x424B4C53u
+#define CNG_PROV_TAG 'rpGC'
+#define CNG_SSL_TAG 'lsGC'
+#define CNG_ENT_TAG 'neGC'
+#define NTE_INVALID_HANDLE_ ((NTSTATUS)0x80090026L)
+#define NTE_BAD_DATA_ ((NTSTATUS)0x80090005L)
+#define NTE_BUFFER_TOO_SMALL_ ((NTSTATUS)0x80090028L)
+#define NTE_NOT_SUPPORTED_ ((NTSTATUS)0x80090029L)
+
+typedef struct _CNG_ENTROPY_SOURCE {
+  ULONG64 Magic;
+  LIST_ENTRY Link;
+  ULONG Type;
+  ULONG Pad;
+  PWSTR Name;
+  PVOID Callback;
+  PVOID CallbackContext;
+} CNG_ENTROPY_SOURCE;
+
+MIME_FIELD_AT(CNG_ENTROPY_SOURCE, Type, 0x18);
+MIME_FIELD_AT(CNG_ENTROPY_SOURCE, Callback, 0x28);
+
+typedef struct _CNG_PROVIDER_ENTRY {
+  LIST_ENTRY Link;
+  PWSTR Name;
+  ULONG Flags;
+} CNG_PROVIDER_ENTRY;
+
+typedef struct _CNG_CTX_FUNC_ENTRY {
+  LIST_ENTRY Link;
+  ULONG Table;
+  PWSTR Context;
+  ULONG InterfaceId;
+  PWSTR Function;
+  PWSTR Provider;
+  ULONG Position;
+} CNG_CTX_FUNC_ENTRY;
+
+typedef struct _CNG_CRYPT_PROVIDER_REF {
+  ULONG dwInterface;
+  PWSTR pszFunction;
+  PWSTR pszProvider;
+  ULONG cProperties;
+  PVOID *rgpProperties;
+  PVOID pUM;
+  PVOID pKM;
+} CNG_CRYPT_PROVIDER_REF;
+
+typedef struct _CNG_CRYPT_PROVIDER_REFS {
+  ULONG cProviders;
+  CNG_CRYPT_PROVIDER_REF **rgpProviders;
+} CNG_CRYPT_PROVIDER_REFS;
+
+typedef struct _CNG_SSL_PROVIDER {
+  ULONG Size;
+  ULONG Magic;
+  ULONG Version;
+  ULONG Flags;
+  volatile LONG RefCount;
+  ULONG Pad0;
+  UCHAR Reserved[0x198];
+} CNG_SSL_PROVIDER;
+
+MIME_STATIC_ASSERT(sizeof(CNG_SSL_PROVIDER) == 0x1B0, "CNG_SSL_PROVIDER size");
+
+typedef struct _CNG_SSL_CIPHER_SUITE {
+  ULONG dwProtocol;
+  ULONG dwCipherSuite;
+  ULONG dwBaseCipherSuite;
+  WCHAR szCipherSuite[64];
+  WCHAR szCipher[64];
+  ULONG dwCipherLen;
+  ULONG dwCipherBlockLen;
+  WCHAR szHash[64];
+  ULONG dwHashLen;
+  WCHAR szExchange[64];
+  ULONG dwMinExchangeLen;
+  ULONG dwMaxExchangeLen;
+  WCHAR szCertificate[64];
+  ULONG dwKeyType;
+} CNG_SSL_CIPHER_SUITE;
+
+typedef struct _CNG_SSL_CIPHER_LENGTHS {
+  ULONG cbLength;
+  ULONG dwHeaderLen;
+  ULONG dwFixedTrailerLen;
+  ULONG dwMaxVariableTrailerLen;
+  ULONG dwFlags;
+} CNG_SSL_CIPHER_LENGTHS;
+
+typedef struct _CNG_SSL_KEY {
+  ULONG Size;
+  ULONG Magic;
+  ULONG Protocol;
+  ULONG CipherSuite;
+  ULONG KeyLen;
+  ULONG IvLen;
+  ULONG MacKeyLen;
+  ULONG IsAead;
+  ULONG IsTls13;
+  ULONG Pad;
+  UCHAR Key[32];
+  UCHAR Iv[16];
+  UCHAR MacKey[48];
+  MimeAes Aes;
+} CNG_SSL_KEY;
+
+typedef struct _CNG_SSL_KEY_BLOB {
+  ULONG Magic;
+  ULONG Protocol;
+  ULONG CipherSuite;
+  ULONG KeyLen;
+  ULONG IvLen;
+  ULONG MacKeyLen;
+  ULONG IsAead;
+  ULONG IsTls13;
+  UCHAR Key[32];
+  UCHAR Iv[16];
+  UCHAR MacKey[48];
+} CNG_SSL_KEY_BLOB;
+
+static volatile LONG g_cng_ext_init = 0;
+static KSPIN_LOCK g_cng_ext_lock;
+static LIST_ENTRY g_entropy_sources;
+static LIST_ENTRY g_cng_providers;
+static LIST_ENTRY g_cng_ctx_funcs;
+static UCHAR g_entropy_pool[32];
+
+static void cng_ext_ensure_init(void)
+{
+  if (__atomic_load_n(&g_cng_ext_init, __ATOMIC_ACQUIRE) == 2) {
+    return;
+  }
+  LONG expected = 0;
+  if (__atomic_compare_exchange_n(
+    &g_cng_ext_init, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+  )) {
+    KeInitializeSpinLock(&g_cng_ext_lock);
+    InitializeListHead(&g_entropy_sources);
+    InitializeListHead(&g_cng_providers);
+    InitializeListHead(&g_cng_ctx_funcs);
+    MimeRandomBytes(g_entropy_pool, sizeof(g_entropy_pool));
+    __atomic_store_n(&g_cng_ext_init, 2, __ATOMIC_RELEASE);
+    return;
+  }
+  while (__atomic_load_n(&g_cng_ext_init, __ATOMIC_ACQUIRE) != 2) {
+    __asm__ __volatile__("pause");
+  }
+}
+
+static PWSTR cng_dup_wstr(PCWSTR src)
+{
+  if (!src) {
+    return nullptr;
+  }
+  SIZE_T len = 0;
+  while (src[len]) {
+    len++;
+  }
+  PWSTR dst = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, (len + 1) * sizeof(WCHAR), CNG_PROV_TAG
+  );
+  if (dst) {
+    memcpy(dst, src, (len + 1) * sizeof(WCHAR));
+  }
+  return dst;
+}
+
+static void cng_copy_wstr(WCHAR *dst, SIZE_T cap, PCWSTR src)
+{
+  SIZE_T i = 0;
+  if (src) {
+    while (i + 1 < cap && src[i]) {
+      dst[i] = src[i];
+      i++;
+    }
+  }
+  dst[i] = 0;
+}
+
+NTSTATUS NTAPI EntropyRegisterSource(
+  PHANDLE source_handle,
+  ULONG source_type,
+  PCWSTR source_name
+)
+{
+  cng_ext_ensure_init();
+  if (!source_handle) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  CNG_ENTROPY_SOURCE *src = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*src), CNG_ENT_TAG
+  );
+  if (!src) {
+    return STATUS_NO_MEMORY;
+  }
+  memset(src, 0, sizeof(*src));
+  src->Magic = CNG_ENTROPY_MAGIC;
+  src->Type = source_type;
+  src->Name = cng_dup_wstr(source_name);
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_cng_ext_lock, &irql);
+  InsertTailList(&g_entropy_sources, &src->Link);
+  KeReleaseSpinLock(&g_cng_ext_lock, irql);
+
+  *source_handle = (HANDLE)src;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI EntropyUnregisterSource(HANDLE source_handle)
+{
+  cng_ext_ensure_init();
+  CNG_ENTROPY_SOURCE *src = (CNG_ENTROPY_SOURCE *)source_handle;
+  if (!src || src->Magic != CNG_ENTROPY_MAGIC) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_cng_ext_lock, &irql);
+  RemoveEntryList(&src->Link);
+  KeReleaseSpinLock(&g_cng_ext_lock, irql);
+
+  src->Magic = 0;
+  if (src->Name) {
+    ExFreePool(src->Name);
+  }
+  ExFreePool(src);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI EntropyProvideData(
+  HANDLE source_handle,
+  const UCHAR *data,
+  ULONG data_len,
+  ULONG entropy_estimate
+)
+{
+  (void)entropy_estimate;
+  cng_ext_ensure_init();
+  CNG_ENTROPY_SOURCE *src = (CNG_ENTROPY_SOURCE *)source_handle;
+  if (!src || src->Magic != CNG_ENTROPY_MAGIC) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (!data || !data_len) {
+    return STATUS_SUCCESS;
+  }
+
+  MimeHashCtx ctx;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_cng_ext_lock, &irql);
+  mime_sha256.init(&ctx);
+  mime_sha256.update(&ctx, g_entropy_pool, sizeof(g_entropy_pool));
+  mime_sha256.update(&ctx, data, data_len);
+  mime_sha256.final(&ctx, g_entropy_pool);
+  KeReleaseSpinLock(&g_cng_ext_lock, irql);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI EntropyRegisterCallback(
+  HANDLE source_handle,
+  PVOID callback,
+  PVOID context
+)
+{
+  cng_ext_ensure_init();
+  CNG_ENTROPY_SOURCE *src = (CNG_ENTROPY_SOURCE *)source_handle;
+  if (!src || src->Magic != CNG_ENTROPY_MAGIC || src->Type != 3) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  src->Callback = callback;
+  src->CallbackContext = context;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI BCryptGenerateKeyPair(
+  PVOID algorithm,
+  PVOID *handle,
+  ULONG length,
+  ULONG flags
+)
+{
+  (void)flags;
+  const ALG *a = alg_of(algorithm);
+  if (!a || (a->Info->Kind != ALG_RSA && a->Info->Kind != ALG_ECDSA)) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!handle) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  KEY *k = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*k), 'yKgC');
+  if (!k) {
+    return STATUS_NO_MEMORY;
+  }
+  memset(k, 0, sizeof(*k));
+  k->Magic = KEY_MAGIC;
+  k->Alg = a;
+  k->PendingPair = TRUE;
+
+  if (a->Info->Kind == ALG_RSA) {
+    k->PendingBits = length ? length : 2048;
+  }
+  else {
+    const MimeEcCurve *curve = a->Info->Curve ? *a->Info->Curve : nullptr;
+    if (!curve) {
+      if (length == 384) {
+        curve = &mime_p384;
+      }
+      else if (length == 521) {
+        curve = &mime_p521;
+      }
+      else {
+        curve = &mime_p256;
+      }
+    }
+    k->Ec.curve = curve;
+    k->PendingBits = mime_ec_bits(curve);
+  }
+
+  *handle = k;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI BCryptFinalizeKeyPair(PVOID handle, ULONG flags)
+{
+  (void)flags;
+  KEY *k = key_of(handle);
+  if (!k) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!k->PendingPair) {
+    return STATUS_SUCCESS;
+  }
+
+  if (k->Alg->Info->Kind == ALG_RSA) {
+    k->Rsa = mime_rsa_new();
+    if (!k->Rsa) {
+      return STATUS_NO_MEMORY;
+    }
+    int rc = mime_rsa_generate(k->Rsa, k->PendingBits ? k->PendingBits : 2048);
+    if (rc != MIME_CRYPTO_OK) {
+      mime_rsa_free(k->Rsa);
+      k->Rsa = nullptr;
+      return STATUS_INVALID_PARAMETER;
+    }
+  }
+  else if (k->Alg->Info->Kind == ALG_ECDSA) {
+    const MimeEcCurve *curve = k->Ec.curve ? k->Ec.curve : &mime_p256;
+    int rc = mime_ec_generate(&k->Ec, curve);
+    if (rc != MIME_CRYPTO_OK) {
+      return STATUS_INVALID_PARAMETER;
+    }
+  }
+  else {
+    return STATUS_NOT_SUPPORTED;
+  }
+
+  k->PendingPair = FALSE;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI BCryptSignHash(
+  PVOID handle,
+  PVOID padding,
+  PUCHAR input,
+  ULONG input_size,
+  PUCHAR output,
+  ULONG output_size,
+  PULONG result,
+  ULONG flags
+)
+{
+  KEY *k = key_of(handle);
+  if (!k) {
+    return STATUS_INVALID_HANDLE;
+  }
+  if (!input || !result) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (k->Rsa) {
+    ULONG sig_len = (k->Rsa->bits + 7u) / 8u;
+    *result = sig_len;
+    if (!output) {
+      return STATUS_SUCCESS;
+    }
+    if (output_size < sig_len) {
+      return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    int rc;
+    if (flags & BCRYPT_PAD_PSS) {
+      const PSS_PADDING_INFO *pss = padding;
+      const MimeHashAlg *alg = pss ? hash_named(pss->AlgId) : nullptr;
+      if (!alg) {
+        return STATUS_INVALID_PARAMETER;
+      }
+      rc = mime_rsa_pss_sign(k->Rsa, alg, input, input_size, pss->Salt, output);
+    }
+    else if (flags & BCRYPT_PAD_PKCS1) {
+      const PKCS1_PADDING_INFO *pkcs1 = padding;
+      const MimeHashAlg *alg =
+        (pkcs1 && pkcs1->AlgId) ? hash_named(pkcs1->AlgId) : nullptr;
+      if (pkcs1 && pkcs1->AlgId && !alg) {
+        return STATUS_NOT_SUPPORTED;
+      }
+      rc = mime_rsa_pkcs1_sign(k->Rsa, alg, input, input_size, output);
+    }
+    else {
+      rc = mime_rsa_pkcs1_sign(k->Rsa, nullptr, input, input_size, output);
+    }
+    return rc == MIME_CRYPTO_OK ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+  }
+
+  if (k->Ec.curve && k->Ec.private_key) {
+    ULONG sig_len = 2u * mime_ec_size(k->Ec.curve);
+    *result = sig_len;
+    if (!output) {
+      return STATUS_SUCCESS;
+    }
+    if (output_size < sig_len) {
+      return STATUS_BUFFER_TOO_SMALL;
+    }
+    int rc = mime_ecdsa_sign(&k->Ec, input, input_size, output);
+    return rc == MIME_CRYPTO_OK ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+  }
+
+  return STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI BCryptRegisterProvider(
+  PCWSTR provider,
+  ULONG flags,
+  PVOID reg
+)
+{
+  (void)reg;
+  cng_ext_ensure_init();
+  if (!provider) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  CNG_PROVIDER_ENTRY *entry = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*entry), CNG_PROV_TAG
+  );
+  if (!entry) {
+    return STATUS_NO_MEMORY;
+  }
+  entry->Name = cng_dup_wstr(provider);
+  entry->Flags = flags;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_cng_ext_lock, &irql);
+  InsertTailList(&g_cng_providers, &entry->Link);
+  KeReleaseSpinLock(&g_cng_ext_lock, irql);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI BCryptUnregisterProvider(PCWSTR provider)
+{
+  cng_ext_ensure_init();
+  if (!provider) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  CNG_PROVIDER_ENTRY *found = nullptr;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_cng_ext_lock, &irql);
+  for (
+    PLIST_ENTRY e = g_cng_providers.Flink;
+    e != &g_cng_providers;
+    e = e->Flink
+  ) {
+    CNG_PROVIDER_ENTRY *cur = CONTAINING_RECORD(e, CNG_PROVIDER_ENTRY, Link);
+    if (cur->Name && !_wcsicmp(cur->Name, provider)) {
+      RemoveEntryList(&cur->Link);
+      found = cur;
+      break;
+    }
+  }
+  KeReleaseSpinLock(&g_cng_ext_lock, irql);
+
+  if (!found) {
+    return STATUS_NOT_FOUND_;
+  }
+  if (found->Name) {
+    ExFreePool(found->Name);
+  }
+  ExFreePool(found);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI BCryptAddContextFunctionProvider(
+  ULONG table,
+  PCWSTR context,
+  ULONG interface_id,
+  PCWSTR function,
+  PCWSTR provider,
+  ULONG position
+)
+{
+  cng_ext_ensure_init();
+  if (!context || !function || !provider) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  CNG_CTX_FUNC_ENTRY *entry = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*entry), CNG_PROV_TAG
+  );
+  if (!entry) {
+    return STATUS_NO_MEMORY;
+  }
+  memset(entry, 0, sizeof(*entry));
+  entry->Table = table;
+  entry->Context = cng_dup_wstr(context);
+  entry->InterfaceId = interface_id;
+  entry->Function = cng_dup_wstr(function);
+  entry->Provider = cng_dup_wstr(provider);
+  entry->Position = position;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_cng_ext_lock, &irql);
+  if (position == 0) {
+    InsertHeadList(&g_cng_ctx_funcs, &entry->Link);
+  }
+  else {
+    InsertTailList(&g_cng_ctx_funcs, &entry->Link);
+  }
+  KeReleaseSpinLock(&g_cng_ext_lock, irql);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI BCryptResolveProviders(
+  PCWSTR context,
+  ULONG interface_id,
+  PCWSTR function,
+  PCWSTR provider,
+  ULONG mode,
+  ULONG flags,
+  PULONG buffer_size,
+  PVOID *buffer_out
+)
+{
+  (void)context;
+  (void)mode;
+  (void)flags;
+  cng_ext_ensure_init();
+  if (!buffer_size || !buffer_out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PCWSTR prov_name = provider ? provider : L"Microsoft Primitive Provider";
+  PCWSTR func_name = function ? function : L"AES";
+  SIZE_T prov_bytes = (wcslen(prov_name) + 1) * sizeof(WCHAR);
+  SIZE_T func_bytes = (wcslen(func_name) + 1) * sizeof(WCHAR);
+  SIZE_T total =
+    sizeof(CNG_CRYPT_PROVIDER_REFS) +
+    sizeof(CNG_CRYPT_PROVIDER_REF *) +
+    sizeof(CNG_CRYPT_PROVIDER_REF) +
+    prov_bytes +
+    func_bytes;
+
+  if (!*buffer_out) {
+    *buffer_out = ExAllocatePool2(POOL_FLAG_NON_PAGED, total, CNG_PROV_TAG);
+    if (!*buffer_out) {
+      return STATUS_NO_MEMORY;
+    }
+    *buffer_size = (ULONG)total;
+  }
+  else if (*buffer_size < total) {
+    *buffer_size = (ULONG)total;
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+
+  UCHAR *base = (UCHAR *)*buffer_out;
+  memset(base, 0, total);
+  CNG_CRYPT_PROVIDER_REFS *refs = (CNG_CRYPT_PROVIDER_REFS *)base;
+  CNG_CRYPT_PROVIDER_REF **arr =
+    (CNG_CRYPT_PROVIDER_REF **)(base + sizeof(CNG_CRYPT_PROVIDER_REFS));
+  CNG_CRYPT_PROVIDER_REF *item =
+    (CNG_CRYPT_PROVIDER_REF *)((UCHAR *)arr + sizeof(CNG_CRYPT_PROVIDER_REF *));
+  PWSTR func_dst = (PWSTR)((UCHAR *)item + sizeof(CNG_CRYPT_PROVIDER_REF));
+  PWSTR prov_dst = (PWSTR)((UCHAR *)func_dst + func_bytes);
+
+  memcpy(func_dst, func_name, func_bytes);
+  memcpy(prov_dst, prov_name, prov_bytes);
+  item->dwInterface = interface_id ? interface_id : 1;
+  item->pszFunction = func_dst;
+  item->pszProvider = prov_dst;
+  arr[0] = item;
+  refs->cProviders = 1;
+  refs->rgpProviders = arr;
+  *buffer_size = (ULONG)total;
+  return STATUS_SUCCESS;
+}
+
+static CNG_SSL_PROVIDER *ssl_prov_of(HANDLE h)
+{
+  CNG_SSL_PROVIDER *p = (CNG_SSL_PROVIDER *)h;
+  if (
+    !p ||
+    p->Size < sizeof(CNG_SSL_PROVIDER) ||
+    p->Magic != CNG_SSL_PROV_MAGIC
+  ) {
+    return nullptr;
+  }
+  return p;
+}
+
+static CNG_SSL_KEY *ssl_key_of(HANDLE h)
+{
+  CNG_SSL_KEY *k = (CNG_SSL_KEY *)h;
+  if (!k || k->Size < sizeof(CNG_SSL_KEY) || k->Magic != CNG_SSL_KEY_MAGIC) {
+    return nullptr;
+  }
+  return k;
+}
+
+NTSTATUS NTAPI SslOpenProvider(
+  PHANDLE provider_out,
+  PCWSTR provider_name,
+  ULONG flags
+)
+{
+  (void)provider_name;
+  cng_ext_ensure_init();
+  if (!provider_out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  CNG_SSL_PROVIDER *prov = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*prov), CNG_SSL_TAG
+  );
+  if (!prov) {
+    return STATUS_NO_MEMORY;
+  }
+  memset(prov, 0, sizeof(*prov));
+  prov->Size = sizeof(*prov);
+  prov->Magic = CNG_SSL_PROV_MAGIC;
+  prov->Version = 1;
+  prov->Flags = flags;
+  prov->RefCount = 1;
+  *provider_out = (HANDLE)prov;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI SslIncrementProviderReferenceCount(HANDLE provider)
+{
+  CNG_SSL_PROVIDER *prov = ssl_prov_of(provider);
+  if (!prov) {
+    return NTE_INVALID_HANDLE_;
+  }
+  __atomic_add_fetch(&prov->RefCount, 1, __ATOMIC_ACQ_REL);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI SslDecrementProviderReferenceCount(HANDLE provider)
+{
+  CNG_SSL_PROVIDER *prov = ssl_prov_of(provider);
+  if (!prov) {
+    return NTE_INVALID_HANDLE_;
+  }
+  if (__atomic_sub_fetch(&prov->RefCount, 1, __ATOMIC_ACQ_REL) <= 0) {
+    prov->Magic = 0;
+    ExFreePool(prov);
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI SslFreeObject(HANDLE object, ULONG flags)
+{
+  (void)flags;
+  if (!object) {
+    return NTE_INVALID_HANDLE_;
+  }
+  CNG_SSL_PROVIDER *prov = ssl_prov_of(object);
+  if (prov) {
+    return SslDecrementProviderReferenceCount(object);
+  }
+  CNG_SSL_KEY *key = ssl_key_of(object);
+  if (key) {
+    mime_wipe(key, sizeof(*key));
+    ExFreePool(key);
+    return STATUS_SUCCESS;
+  }
+  return NTE_INVALID_HANDLE_;
+}
+
+typedef struct _SSL_SUITE_DESC {
+  ULONG Suite;
+  PCWSTR SuiteName;
+  PCWSTR CipherName;
+  ULONG CipherLen;
+  ULONG BlockLen;
+  PCWSTR HashName;
+  ULONG HashLen;
+  PCWSTR ExchangeName;
+  PCWSTR CertName;
+  ULONG IsAead;
+} SSL_SUITE_DESC;
+
+static const SSL_SUITE_DESC g_ssl_suites[] = {
+  {
+    0x1301, L"TLS_AES_128_GCM_SHA256",
+    L"AES", 128, 16, L"SHA256", 32, L"ECDH", L"ECDSA", 1
+  },
+  {
+    0x1302, L"TLS_AES_256_GCM_SHA384",
+    L"AES", 256, 16, L"SHA384", 48, L"ECDH", L"ECDSA", 1
+  },
+  {
+    0xC02F, L"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+    L"AES", 128, 16, L"SHA256", 32, L"ECDH", L"RSA", 1
+  },
+  {
+    0xC030, L"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+    L"AES", 256, 16, L"SHA384", 48, L"ECDH", L"RSA", 1
+  },
+  {
+    0xC02B, L"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+    L"AES", 128, 16, L"SHA256", 32, L"ECDH", L"ECDSA", 1
+  },
+  {
+    0xC02C, L"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+    L"AES", 256, 16, L"SHA384", 48, L"ECDH", L"ECDSA", 1
+  },
+  {
+    0x009C, L"TLS_RSA_WITH_AES_128_GCM_SHA256",
+    L"AES", 128, 16, L"SHA256", 32, L"RSA", L"RSA", 1
+  },
+  {
+    0x009D, L"TLS_RSA_WITH_AES_256_GCM_SHA384",
+    L"AES", 256, 16, L"SHA384", 48, L"RSA", L"RSA", 1
+  },
+  {
+    0xC027, L"TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
+    L"AES", 128, 16, L"SHA256", 32, L"ECDH", L"RSA", 0
+  },
+  {
+    0xC028, L"TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384",
+    L"AES", 256, 16, L"SHA384", 48, L"ECDH", L"RSA", 0
+  },
+  {
+    0x003C, L"TLS_RSA_WITH_AES_128_CBC_SHA256",
+    L"AES", 128, 16, L"SHA256", 32, L"RSA", L"RSA", 0
+  },
+  {
+    0x003D, L"TLS_RSA_WITH_AES_256_CBC_SHA256",
+    L"AES", 256, 16, L"SHA256", 32, L"RSA", L"RSA", 0
+  },
+  {
+    0x002F, L"TLS_RSA_WITH_AES_128_CBC_SHA",
+    L"AES", 128, 16, L"SHA1", 20, L"RSA", L"RSA", 0
+  },
+  {
+    0x0035, L"TLS_RSA_WITH_AES_256_CBC_SHA",
+    L"AES", 256, 16, L"SHA1", 20, L"RSA", L"RSA", 0
+  },
+};
+
+static const SSL_SUITE_DESC *ssl_find_suite(ULONG suite)
+{
+  for (ULONG i = 0; i < RTL_NUMBER_OF(g_ssl_suites); i++) {
+    if (g_ssl_suites[i].Suite == suite) {
+      return &g_ssl_suites[i];
+    }
+  }
+  return nullptr;
+}
+
+NTSTATUS NTAPI SslLookupCipherSuiteInfo(
+  HANDLE provider,
+  ULONG protocol,
+  ULONG cipher_suite,
+  ULONG key_type,
+  CNG_SSL_CIPHER_SUITE *info,
+  ULONG flags
+)
+{
+  (void)flags;
+  if (!ssl_prov_of(provider)) {
+    return NTE_INVALID_HANDLE_;
+  }
+  if (!info) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  const SSL_SUITE_DESC *d = ssl_find_suite(cipher_suite);
+  if (!d) {
+    return STATUS_NOT_FOUND_;
+  }
+
+  memset(info, 0, sizeof(*info));
+  info->dwProtocol = protocol;
+  info->dwCipherSuite = cipher_suite;
+  info->dwBaseCipherSuite = cipher_suite;
+  cng_copy_wstr(info->szCipherSuite, 64, d->SuiteName);
+  cng_copy_wstr(info->szCipher, 64, d->CipherName);
+  info->dwCipherLen = d->CipherLen;
+  info->dwCipherBlockLen = d->BlockLen;
+  cng_copy_wstr(info->szHash, 64, d->HashName);
+  info->dwHashLen = d->HashLen;
+  cng_copy_wstr(info->szExchange, 64, d->ExchangeName);
+  info->dwMinExchangeLen = 256;
+  info->dwMaxExchangeLen = 4096;
+  cng_copy_wstr(info->szCertificate, 64, d->CertName);
+  info->dwKeyType = key_type;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI SslLookupCipherLengths(
+  HANDLE provider,
+  ULONG protocol,
+  ULONG cipher_suite,
+  ULONG key_type,
+  CNG_SSL_CIPHER_LENGTHS *lengths,
+  ULONG lengths_size,
+  ULONG flags
+)
+{
+  (void)key_type;
+  (void)flags;
+  if (!ssl_prov_of(provider)) {
+    return NTE_INVALID_HANDLE_;
+  }
+  if (!lengths || lengths_size < sizeof(*lengths)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  const SSL_SUITE_DESC *d = ssl_find_suite(cipher_suite);
+  if (!d) {
+    return STATUS_NOT_FOUND_;
+  }
+
+  lengths->cbLength = sizeof(*lengths);
+  if (d->IsAead) {
+    lengths->dwHeaderLen = (protocol == 0x0304) ? 0 : 8;
+    lengths->dwFixedTrailerLen = 16;
+    lengths->dwMaxVariableTrailerLen = (protocol == 0x0304) ? 1 : 0;
+  }
+  else {
+    lengths->dwHeaderLen = (protocol >= 0x0302) ? d->BlockLen : 0;
+    lengths->dwFixedTrailerLen = d->HashLen;
+    lengths->dwMaxVariableTrailerLen = d->BlockLen;
+  }
+  lengths->dwFlags = 0;
+  return STATUS_SUCCESS;
+}
+
+static void ssl_build_nonce(
+  const CNG_SSL_KEY *key,
+  ULONG64 seq,
+  UCHAR nonce[12]
+)
+{
+  if (key->IsTls13) {
+    memcpy(nonce, key->Iv, 12);
+    for (ULONG i = 0; i < 8; i++) {
+      nonce[4 + i] ^= (UCHAR)(seq >> (56u - i * 8u));
+    }
+  }
+  else {
+    memcpy(nonce, key->Iv, 4);
+    for (ULONG i = 0; i < 8; i++) {
+      nonce[4 + i] = (UCHAR)(seq >> (56u - i * 8u));
+    }
+  }
+}
+
+NTSTATUS NTAPI SslEncryptPacket(
+  HANDLE provider,
+  HANDLE key_handle,
+  PUCHAR input,
+  ULONG input_len,
+  PUCHAR output,
+  ULONG output_len,
+  PULONG result,
+  ULONG64 seq_num,
+  ULONG content_type,
+  ULONG flags
+)
+{
+  (void)flags;
+  if (!ssl_prov_of(provider)) {
+    return NTE_INVALID_HANDLE_;
+  }
+  CNG_SSL_KEY *k = ssl_key_of(key_handle);
+  if (!k) {
+    return NTE_INVALID_HANDLE_;
+  }
+  if (!result) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (k->IsAead) {
+    ULONG hdr = k->IsTls13 ? 0 : 8;
+    ULONG need = hdr + input_len + 16;
+    *result = need;
+    if (!output) {
+      return STATUS_SUCCESS;
+    }
+    if (output_len < need) {
+      return NTE_BUFFER_TOO_SMALL_;
+    }
+
+    UCHAR nonce[12];
+    ssl_build_nonce(k, seq_num, nonce);
+    if (hdr) {
+      memcpy(output, nonce + 4, 8);
+    }
+
+    UCHAR aad[13];
+    for (ULONG i = 0; i < 8; i++) {
+      aad[i] = (UCHAR)(seq_num >> (56u - i * 8u));
+    }
+    aad[8] = (UCHAR)content_type;
+    aad[9] = (UCHAR)((k->Protocol >> 8) & 0xFFu);
+    aad[10] = (UCHAR)(k->Protocol & 0xFFu);
+    aad[11] = (UCHAR)((input_len >> 8) & 0xFFu);
+    aad[12] = (UCHAR)(input_len & 0xFFu);
+
+    MimeGcm gcm;
+    mime_gcm_init(&gcm, &k->Aes, nonce, 12);
+    mime_gcm_aad(&gcm, aad, sizeof(aad));
+    if (input_len) {
+      mime_gcm_encrypt(&gcm, &k->Aes, input, output + hdr, input_len);
+    }
+    mime_gcm_tag(&gcm, &k->Aes, output + hdr + input_len, 16);
+    return STATUS_SUCCESS;
+  }
+
+  ULONG mac_len = k->MacKeyLen ? k->MacKeyLen : 32;
+  ULONG pad_len = 16u - ((input_len + mac_len + 1u) & 15u);
+  ULONG total = 16u + input_len + mac_len + pad_len + 1u;
+  *result = total;
+  if (!output) {
+    return STATUS_SUCCESS;
+  }
+  if (output_len < total) {
+    return NTE_BUFFER_TOO_SMALL_;
+  }
+
+  UCHAR iv[16];
+  MimeRandomBytes(iv, sizeof(iv));
+  memcpy(output, iv, 16);
+  if (input_len) {
+    memcpy(output + 16, input, input_len);
+  }
+  const MimeHashAlg *ha = (mac_len == 20) ? &mime_sha1 : &mime_sha256;
+  mime_hmac(ha, k->MacKey, mac_len, input, input_len, output + 16 + input_len);
+  memset(output + 16 + input_len + mac_len, (int)pad_len, pad_len + 1u);
+  mime_cbc_encrypt(
+    &mime_cipher_aes,
+    &k->Aes,
+    iv,
+    output + 16,
+    output + 16,
+    total - 16
+  );
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI SslDecryptPacket(
+  HANDLE provider,
+  HANDLE key_handle,
+  PUCHAR input,
+  ULONG input_len,
+  PUCHAR output,
+  ULONG output_len,
+  PULONG result,
+  ULONG64 seq_num,
+  ULONG flags
+)
+{
+  (void)flags;
+  if (!ssl_prov_of(provider)) {
+    return NTE_INVALID_HANDLE_;
+  }
+  CNG_SSL_KEY *k = ssl_key_of(key_handle);
+  if (!k) {
+    return NTE_INVALID_HANDLE_;
+  }
+  if (!input || !result) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (k->IsAead) {
+    ULONG hdr = k->IsTls13 ? 0 : 8;
+    if (input_len < hdr + 16) {
+      return NTE_BAD_DATA_;
+    }
+    ULONG pt_len = input_len - hdr - 16;
+    *result = pt_len;
+    if (!output) {
+      return STATUS_SUCCESS;
+    }
+    if (output_len < pt_len) {
+      return NTE_BUFFER_TOO_SMALL_;
+    }
+
+    UCHAR nonce[12];
+    if (k->IsTls13) {
+      ssl_build_nonce(k, seq_num, nonce);
+    }
+    else {
+      memcpy(nonce, k->Iv, 4);
+      memcpy(nonce + 4, input, 8);
+    }
+
+    UCHAR aad[13];
+    for (ULONG i = 0; i < 8; i++) {
+      aad[i] = (UCHAR)(seq_num >> (56u - i * 8u));
+    }
+    aad[8] = 23;
+    aad[9] = (UCHAR)((k->Protocol >> 8) & 0xFFu);
+    aad[10] = (UCHAR)(k->Protocol & 0xFFu);
+    aad[11] = (UCHAR)((pt_len >> 8) & 0xFFu);
+    aad[12] = (UCHAR)(pt_len & 0xFFu);
+
+    MimeGcm gcm;
+    UCHAR tag[16];
+    mime_gcm_init(&gcm, &k->Aes, nonce, 12);
+    mime_gcm_aad(&gcm, aad, sizeof(aad));
+    if (pt_len) {
+      mime_gcm_decrypt(&gcm, &k->Aes, input + hdr, output, pt_len);
+    }
+    mime_gcm_tag(&gcm, &k->Aes, tag, 16);
+    if (!mime_ct_equal(tag, input + hdr + pt_len, 16)) {
+      return STATUS_AUTH_TAG_MISMATCH_;
+    }
+    return STATUS_SUCCESS;
+  }
+
+  if (input_len < 32 || (input_len & 15u)) {
+    return NTE_BAD_DATA_;
+  }
+  ULONG ct_len = input_len - 16;
+  UCHAR iv[16];
+  memcpy(iv, input, 16);
+  if (!output) {
+    *result = ct_len;
+    return STATUS_SUCCESS;
+  }
+  if (output_len < ct_len) {
+    *result = ct_len;
+    return NTE_BUFFER_TOO_SMALL_;
+  }
+  mime_cbc_decrypt(&mime_cipher_aes, &k->Aes, iv, input + 16, output, ct_len);
+  UCHAR pad = output[ct_len - 1];
+  ULONG mac_len = k->MacKeyLen ? k->MacKeyLen : 32;
+  if ((ULONG)pad + 1u + mac_len > ct_len) {
+    return NTE_BAD_DATA_;
+  }
+  *result = ct_len - pad - 1u - mac_len;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI SslExportKey(
+  HANDLE provider,
+  HANDLE key_handle,
+  PCWSTR blob_type,
+  PUCHAR output,
+  ULONG output_len,
+  PULONG result,
+  ULONG flags
+)
+{
+  (void)blob_type;
+  (void)flags;
+  if (!ssl_prov_of(provider)) {
+    return NTE_INVALID_HANDLE_;
+  }
+  CNG_SSL_KEY *k = ssl_key_of(key_handle);
+  if (!k) {
+    return NTE_INVALID_HANDLE_;
+  }
+  if (!result) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *result = sizeof(CNG_SSL_KEY_BLOB);
+  if (!output) {
+    return STATUS_SUCCESS;
+  }
+  if (output_len < sizeof(CNG_SSL_KEY_BLOB)) {
+    return NTE_BUFFER_TOO_SMALL_;
+  }
+
+  CNG_SSL_KEY_BLOB blob = {};
+  blob.Magic = CNG_SSL_BLOB_MAGIC;
+  blob.Protocol = k->Protocol;
+  blob.CipherSuite = k->CipherSuite;
+  blob.KeyLen = k->KeyLen;
+  blob.IvLen = k->IvLen;
+  blob.MacKeyLen = k->MacKeyLen;
+  blob.IsAead = k->IsAead;
+  blob.IsTls13 = k->IsTls13;
+  memcpy(blob.Key, k->Key, sizeof(blob.Key));
+  memcpy(blob.Iv, k->Iv, sizeof(blob.Iv));
+  memcpy(blob.MacKey, k->MacKey, sizeof(blob.MacKey));
+  memcpy(output, &blob, sizeof(blob));
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI SslImportKey(
+  HANDLE provider,
+  PHANDLE key_out,
+  PCWSTR blob_type,
+  PUCHAR input,
+  ULONG input_len,
+  ULONG flags
+)
+{
+  (void)blob_type;
+  (void)flags;
+  if (!ssl_prov_of(provider)) {
+    return NTE_INVALID_HANDLE_;
+  }
+  if (!key_out || !input || input_len < sizeof(CNG_SSL_KEY_BLOB)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  CNG_SSL_KEY_BLOB blob;
+  memcpy(&blob, input, sizeof(blob));
+  if (blob.Magic != CNG_SSL_BLOB_MAGIC) {
+    return NTE_BAD_DATA_;
+  }
+
+  CNG_SSL_KEY *k = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*k), CNG_SSL_TAG
+  );
+  if (!k) {
+    return STATUS_NO_MEMORY;
+  }
+  memset(k, 0, sizeof(*k));
+  k->Size = sizeof(*k);
+  k->Magic = CNG_SSL_KEY_MAGIC;
+  k->Protocol = blob.Protocol;
+  k->CipherSuite = blob.CipherSuite;
+  k->KeyLen = blob.KeyLen ? blob.KeyLen : 16;
+  k->IvLen = blob.IvLen;
+  k->MacKeyLen = blob.MacKeyLen;
+  k->IsAead = blob.IsAead;
+  k->IsTls13 = blob.IsTls13;
+  memcpy(k->Key, blob.Key, sizeof(k->Key));
+  memcpy(k->Iv, blob.Iv, sizeof(k->Iv));
+  memcpy(k->MacKey, blob.MacKey, sizeof(k->MacKey));
+  mime_aes_init(&k->Aes, k->Key, k->KeyLen);
+  *key_out = (HANDLE)k;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI SslExpandWriteKey(
+  HANDLE provider,
+  HANDLE master_key,
+  PUCHAR key_block,
+  ULONG key_block_len,
+  PHANDLE write_key_out,
+  ULONG flags
+)
+{
+  (void)flags;
+  if (!ssl_prov_of(provider)) {
+    return NTE_INVALID_HANDLE_;
+  }
+  CNG_SSL_KEY *mk = ssl_key_of(master_key);
+  if (!mk || !write_key_out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  CNG_SSL_KEY *wk = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*wk), CNG_SSL_TAG
+  );
+  if (!wk) {
+    return STATUS_NO_MEMORY;
+  }
+  *wk = *mk;
+
+  UCHAR derived[64];
+  mime_tls_prf(
+    &mime_sha256,
+    mk->Key,
+    mk->KeyLen ? mk->KeyLen : 32,
+    "key expansion",
+    13,
+    key_block,
+    key_block_len,
+    derived,
+    sizeof(derived)
+  );
+  wk->KeyLen = mk->KeyLen ? mk->KeyLen : 16;
+  memcpy(wk->Key, derived, wk->KeyLen);
+  memcpy(wk->Iv, derived + wk->KeyLen, 12);
+  mime_aes_init(&wk->Aes, wk->Key, wk->KeyLen);
+  mime_wipe(derived, sizeof(derived));
+  *write_key_out = (HANDLE)wk;
+  return STATUS_SUCCESS;
+}
+
+static void tls13_hkdf_expand_label(
+  const MimeHashAlg *ha,
+  const UCHAR *secret,
+  ULONG secret_len,
+  const CHAR *label,
+  ULONG label_len,
+  UCHAR *out,
+  ULONG out_len
+)
+{
+  UCHAR info[64];
+  ULONG pos = 0;
+  info[pos++] = (UCHAR)((out_len >> 8) & 0xFFu);
+  info[pos++] = (UCHAR)(out_len & 0xFFu);
+  info[pos++] = (UCHAR)(6u + label_len);
+  memcpy(info + pos, "tls13 ", 6);
+  pos += 6;
+  memcpy(info + pos, label, label_len);
+  pos += label_len;
+  info[pos++] = 0;
+  mime_hkdf_expand(ha, secret, secret_len, info, pos, out, out_len);
+}
+
+NTSTATUS NTAPI SslExpandNextGenTrafficKey(
+  HANDLE provider,
+  HANDLE traffic_secret,
+  PUCHAR params,
+  ULONG params_len,
+  PHANDLE traffic_key_out,
+  ULONG flags
+)
+{
+  (void)params;
+  (void)params_len;
+  (void)flags;
+  if (!ssl_prov_of(provider)) {
+    return NTE_INVALID_HANDLE_;
+  }
+  CNG_SSL_KEY *ts = ssl_key_of(traffic_secret);
+  if (!ts || !traffic_key_out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  CNG_SSL_KEY *tk = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*tk), CNG_SSL_TAG
+  );
+  if (!tk) {
+    return STATUS_NO_MEMORY;
+  }
+  *tk = *ts;
+  tk->IsAead = 1;
+  tk->IsTls13 = 1;
+  ULONG klen = ts->KeyLen ? ts->KeyLen : 16;
+  const MimeHashAlg *ha = (klen == 32) ? &mime_sha384 : &mime_sha256;
+  tls13_hkdf_expand_label(ha, ts->Key, ts->KeyLen, "key", 3, tk->Key, klen);
+  tls13_hkdf_expand_label(ha, ts->Key, ts->KeyLen, "iv", 2, tk->Iv, 12);
+  tk->KeyLen = klen;
+  tk->IvLen = 12;
+  mime_aes_init(&tk->Aes, tk->Key, tk->KeyLen);
+  *traffic_key_out = (HANDLE)tk;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI SslExportKeyingMaterial(
+  HANDLE provider,
+  HANDLE master_key,
+  PCHAR label,
+  ULONG label_len,
+  PUCHAR context,
+  ULONG context_len,
+  PUCHAR output,
+  ULONG output_len,
+  ULONG flags
+)
+{
+  (void)flags;
+  if (!ssl_prov_of(provider)) {
+    return NTE_INVALID_HANDLE_;
+  }
+  CNG_SSL_KEY *mk = ssl_key_of(master_key);
+  if (!mk || !output || !output_len) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  mime_tls_prf(
+    &mime_sha256,
+    mk->Key,
+    mk->KeyLen ? mk->KeyLen : 32,
+    label,
+    label_len,
+    context,
+    context_len,
+    output,
+    output_len
+  );
+  return STATUS_SUCCESS;
+}
+
+typedef struct _BCRYPT_ALGORITHM_IDENTIFIER_K {
+  PWSTR pszName;
+  ULONG dwClass;
+  ULONG dwFlags;
+} BCRYPT_ALGORITHM_IDENTIFIER_K;
+
+typedef struct _BCRYPT_PROVIDER_NAME_K {
+  PWSTR pszProviderName;
+} BCRYPT_PROVIDER_NAME_K;
+
+static volatile LONG g_cng_module_refs = 0;
+static volatile ULONG g_cng_reseed_count = 0;
+
+NTSTATUS NTAPI BCryptEnumAlgorithms(
+  ULONG alg_ops,
+  ULONG *alg_count_out,
+  BCRYPT_ALGORITHM_IDENTIFIER_K **alg_list_out,
+  ULONG flags
+)
+{
+  (void)alg_ops;
+  (void)flags;
+  if (!alg_count_out || !alg_list_out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  ULONG n = (ULONG)RTL_NUMBER_OF(g_algorithms);
+  SIZE_T total = (SIZE_T)n * sizeof(BCRYPT_ALGORITHM_IDENTIFIER_K);
+  BCRYPT_ALGORITHM_IDENTIFIER_K *list = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, total, CNG_PROV_TAG
+  );
+  if (!list) {
+    return STATUS_NO_MEMORY;
+  }
+  for (ULONG i = 0; i < n; i++) {
+    list[i].pszName = (PWSTR)g_algorithms[i].Name;
+    list[i].dwClass = (ULONG)g_algorithms[i].Kind;
+    list[i].dwFlags = 0;
+  }
+  *alg_count_out = n;
+  *alg_list_out = list;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI BCryptEnumProviders(
+  PCWSTR alg_id,
+  ULONG *impl_count_out,
+  BCRYPT_PROVIDER_NAME_K **impl_list_out,
+  ULONG flags
+)
+{
+  (void)flags;
+  if (!alg_id || !impl_count_out || !impl_list_out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  static const WCHAR ms_prim[] = L"Microsoft Primitive Provider";
+  BCRYPT_PROVIDER_NAME_K *list = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*list), CNG_PROV_TAG
+  );
+  if (!list) {
+    return STATUS_NO_MEMORY;
+  }
+  list[0].pszProviderName = (PWSTR)ms_prim;
+  *impl_count_out = 1;
+  *impl_list_out = list;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI BCryptRegisterConfigChangeNotify(PKEVENT *event_out)
+{
+  if (!event_out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  PKEVENT ev = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ev), CNG_PROV_TAG);
+  if (!ev) {
+    return STATUS_NO_MEMORY;
+  }
+  KeInitializeEvent(ev, NotificationEvent, FALSE);
+  *event_out = ev;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI BCryptUnregisterConfigChangeNotify(PKEVENT event_handle)
+{
+  if (!event_handle) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  ExFreePool(event_handle);
+  return STATUS_SUCCESS;
+}
+
+void NTAPI EntropyPoolTriggerReseedForIum(void)
+{
+  cng_ext_ensure_init();
+  UCHAR fresh[32];
+  MimeRandomBytes(fresh, sizeof(fresh));
+  KIRQL irql;
+  KeAcquireSpinLock(&g_cng_ext_lock, &irql);
+  for (ULONG i = 0; i < sizeof(g_entropy_pool); i++) {
+    g_entropy_pool[i] ^= fresh[i];
+  }
+  KeReleaseSpinLock(&g_cng_ext_lock, irql);
+  __atomic_add_fetch(&g_cng_reseed_count, 1, __ATOMIC_RELAXED);
+}
+
 NTSTATUS NTAPI DllInitialize(PUNICODE_STRING registry)
 {
-    (void)registry;
-    return STATUS_SUCCESS;
+  (void)registry;
+  cng_ext_ensure_init();
+  init_pseudo_map();
+  __atomic_add_fetch(&g_cng_module_refs, 1, __ATOMIC_ACQ_REL);
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI DllUnload(void)
 {
-    return STATUS_SUCCESS;
+  if (__atomic_load_n(&g_cng_module_refs, __ATOMIC_ACQUIRE) > 0) {
+    __atomic_sub_fetch(&g_cng_module_refs, 1, __ATOMIC_ACQ_REL);
+  }
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 {
-    (void)driver;
-    (void)registry;
-    return STATUS_SUCCESS;
+  (void)driver;
+  return DllInitialize(registry);
 }

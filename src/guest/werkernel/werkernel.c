@@ -1325,6 +1325,29 @@ NTSTATUS NTAPI WerLiveKernelInitSystem(void)
     return status;
 }
 
+NTSTATUS NTAPI WerSubmitUserCrashReport(
+  PVOID process,
+  PVOID exception_record,
+  PVOID context_record,
+  ULONG flags
+)
+{
+  (void)context_record;
+  (void)flags;
+  if (!process || !exception_record) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  PVOID report = nullptr;
+  LONG policy = 0;
+  NTSTATUS status = WerLiveKernelCreateReport(L"UserCrash", &policy, &report);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  NTSTATUS submit = WerLiveKernelSubmitReport(report);
+  WerLiveKernelCloseHandle(report);
+  return submit;
+}
+
 NTSTATUS NTAPI DllInitialize(PUNICODE_STRING registry)
 {
     (void)registry;

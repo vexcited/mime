@@ -143,6 +143,92 @@ RPC_STATUS RPC_ENTRY MesEncodeIncrementalHandleCreate(void *state, MIDL_ES_ALLOC
     return STATUS_SUCCESS;
 }
 
+RPC_STATUS RPC_ENTRY MesEncodeDynBufferHandleCreate(
+  char **buffer,
+  ULONG *encoded_size,
+  handle_t *handle
+)
+{
+  if (!buffer || !encoded_size || !handle) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  MES_HANDLE *h = nullptr;
+  NTSTATUS status = handle_allocate(&h);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  h->HandleStyle = MES_DYNAMIC_BUFFER_HANDLE;
+  h->MesVersion = 1;
+  h->Signature = MES_SIGNATURE;
+  handle_clear(h, MES_ENCODE);
+  h->DynBuffer = (unsigned char **)buffer;
+  h->EncodedSize = encoded_size;
+  *handle = h;
+  return STATUS_SUCCESS;
+}
+
+RPC_STATUS RPC_ENTRY MesBufferHandleReset(
+  handle_t handle,
+  ULONG handle_style,
+  MIDL_ES_CODE operation,
+  char **buffer,
+  ULONG buffer_size,
+  ULONG *encoded_size
+)
+{
+  MES_HANDLE *h = handle;
+  NTSTATUS status = handle_status(h);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  if ((ULONG)operation > MES_DECODE_NDR64) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (
+    handle_style != MES_FIXED_BUFFER_HANDLE &&
+    handle_style != MES_DYNAMIC_BUFFER_HANDLE
+  ) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (handle_style == MES_FIXED_BUFFER_HANDLE) {
+    if (!buffer || !*buffer || buffer_size < 16) {
+      return STATUS_INVALID_PARAMETER;
+    }
+    if ((ULONG_PTR)(*buffer) & 7) {
+      return STATUS_INVALID_BUFFER_SIZE;
+    }
+  }
+  else {
+    if (!buffer || !encoded_size) {
+      return STATUS_INVALID_PARAMETER;
+    }
+  }
+
+  handle_clear(h, operation);
+  h->HandleStyle = (UCHAR)handle_style;
+  h->MesVersion =
+    (operation == MES_ENCODE_NDR64 || operation == MES_DECODE_NDR64) ? 2 : 1;
+
+  if (handle_style == MES_FIXED_BUFFER_HANDLE) {
+    h->Buffer = (unsigned char *)*buffer;
+    h->BufferSize = buffer_size;
+    h->DynBuffer = nullptr;
+    h->EncodedSize = encoded_size;
+    h->RpcMsg.Buffer = *buffer;
+    h->RpcMsg.BufferLength = buffer_size;
+    h->StubMsg.Buffer = (unsigned char *)*buffer;
+    h->StubMsg.BufferStart = (unsigned char *)*buffer;
+    h->StubMsg.BufferEnd = (unsigned char *)*buffer + buffer_size;
+  }
+  else {
+    h->Buffer = nullptr;
+    h->BufferSize = 0;
+    h->DynBuffer = (unsigned char **)buffer;
+    h->EncodedSize = encoded_size;
+  }
+  return STATUS_SUCCESS;
+}
+
 /* a null routine or state keeps the one the handle has. */
 RPC_STATUS RPC_ENTRY MesIncrementalHandleReset(handle_t handle, void *state, MIDL_ES_ALLOC alloc, MIDL_ES_WRITE write,
                                                MIDL_ES_READ read, MIDL_ES_CODE operation)
@@ -326,17 +412,47 @@ static void type_encode(MES_HANDLE *h, const MIDL_TYPE_PICKLING_INFO *info, PMID
                 ExRaiseStatus(RPC_NT_INVALID_BOUND);
             m->BufferLength = (m->BufferLength + 7) & ~7u;
             needed = m->BufferLength - before;
-            unsigned int given = needed;
-            h->Alloc(h->UserState, (char **)&m->Buffer, &given);
-            if (given < needed || !m->Buffer)
+            if (h->HandleStyle == MES_DYNAMIC_BUFFER_HANDLE) {
+              SIZE_T prev_len = h->ByteCount;
+              SIZE_T total_len = prev_len + needed;
+              unsigned char *buf = desc->pfnAllocate
+                ? (unsigned char *)desc->pfnAllocate(total_len)
+                : (unsigned char *)I_RpcAllocate((unsigned int)total_len);
+              if (!buf) {
                 ExRaiseStatus(STATUS_NO_MEMORY);
-            m->RpcMsg->BufferLength = given;
-            m->RpcMsg->Buffer = m->Buffer;
-            m->BufferStart = m->Buffer;
-            m->BufferEnd = m->Buffer + given;
-            start = m->Buffer;
-            if ((ULONG_PTR)start & 7)
-                ExRaiseStatus(STATUS_INVALID_BUFFER_SIZE);
+              }
+              if (prev_len && h->DynBuffer && *h->DynBuffer) {
+                memcpy(buf, *h->DynBuffer, prev_len);
+                if (desc->pfnFree) {
+                  desc->pfnFree(*h->DynBuffer);
+                }
+                else {
+                  I_RpcFreeBuffer(&h->RpcMsg);
+                }
+              }
+              if (h->DynBuffer) {
+                *h->DynBuffer = buf;
+              }
+              m->Buffer = buf + prev_len;
+              m->RpcMsg->Buffer = buf;
+              m->RpcMsg->BufferLength = (unsigned int)total_len;
+              m->BufferStart = buf;
+              m->BufferEnd = buf + total_len;
+              start = m->Buffer;
+            }
+            else {
+              unsigned int given = needed;
+              h->Alloc(h->UserState, (char **)&m->Buffer, &given);
+              if (given < needed || !m->Buffer)
+                  ExRaiseStatus(STATUS_NO_MEMORY);
+              m->RpcMsg->BufferLength = given;
+              m->RpcMsg->Buffer = m->Buffer;
+              m->BufferStart = m->Buffer;
+              m->BufferEnd = m->Buffer + given;
+              start = m->Buffer;
+              if ((ULONG_PTR)start & 7)
+                  ExRaiseStatus(STATUS_INVALID_BUFFER_SIZE);
+            }
         }
         ULONG header = 0;
         if (!(h->HandleFlags & MES_HEADER_DONE)) {
@@ -354,7 +470,7 @@ static void type_encode(MES_HANDLE *h, const MIDL_TYPE_PICKLING_INFO *info, PMID
             *m->Buffer++ = 0;
         ULONG written = (ULONG)(m->Buffer - start);
         *(ULONG *)(start + header) = written - header - 8;
-        if (h->HandleStyle != MES_FIXED_BUFFER_HANDLE) {
+        if (h->HandleStyle == MES_INCREMENTAL_HANDLE) {
             if (needed < written)
                 ExRaiseStatus(RPC_NT_INTERNAL_ERROR);
             h->Write(h->UserState, (char *)start, written);
@@ -442,6 +558,46 @@ void RPC_ENTRY NdrMesTypeDecode3(handle_t handle, const MIDL_TYPE_PICKLING_INFO 
         ExRaiseStatus(RPC_NT_NULL_REF_POINTER);
     common_header_read(h);
     type_decode(h, info, proxy->pStubDesc, type_format(h, proxy, offsets, index), object);
+}
+
+SIZE_T RPC_ENTRY NdrMesTypeAlignSize3(
+  handle_t handle,
+  const MIDL_TYPE_PICKLING_INFO *info,
+  const MIDL_STUBLESS_PROXY_INFO *proxy,
+  const ULONG **offsets,
+  ULONG index,
+  const void *object
+)
+{
+  MES_HANDLE *h = handle;
+  handle_check(h);
+  if (!object) {
+    ExRaiseStatus(RPC_NT_NULL_REF_POINTER);
+  }
+  PFORMAT_STRING format = type_format(h, proxy, offsets, index);
+  PMIDL_STUB_MESSAGE m = &h->StubMsg;
+  SIZE_T result = 0;
+  walk_begin(h, info, proxy->pStubDesc);
+  __try {
+    unsigned char *memory = is_pointer_type(format)
+      ? *(unsigned char *const *)object
+      : (unsigned char *)object;
+    m->BufferLength = 0;
+    if (!(h->HandleFlags & MES_HEADER_SIZED)) {
+      m->BufferLength += 8;
+      h->HandleFlags |= MES_HEADER_SIZED;
+    }
+    m->BufferLength += 8;
+    NdrpWalkTop(m, NDR_SIZE, &memory, format, 0);
+    if (m->BufferLength + 7 < m->BufferLength) {
+      ExRaiseStatus(RPC_NT_INVALID_BOUND);
+    }
+    result = (SIZE_T)((m->BufferLength + 7u) & ~7u);
+  }
+  __finally {
+    walk_end(h);
+  }
+  return result;
 }
 
 NTSTATUS NTAPI DllInitialize(PUNICODE_STRING registry)

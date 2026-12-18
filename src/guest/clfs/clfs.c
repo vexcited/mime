@@ -11,14 +11,26 @@
 #define STATUS_LOG_CONTAINER_LIMIT_EXCEEDED ((NTSTATUS)0xC01A0012L)
 #define STATUS_LOG_START_OF_LOG ((NTSTATUS)0xC01A0013L)
 #define STATUS_LOG_POLICY_ALREADY_INSTALLED ((NTSTATUS)0xC01A0014L)
+#define STATUS_LOG_POLICY_NOT_INSTALLED ((NTSTATUS)0xC01A0015L)
 #define STATUS_LOG_POLICY_INVALID ((NTSTATUS)0xC01A0016L)
+#define STATUS_LOG_POLICY_CONFLICT ((NTSTATUS)0xC01A0017L)
 #define STATUS_LOG_RECORDS_RESERVED_INVALID ((NTSTATUS)0xC01A001AL)
 #define STATUS_LOG_SPACE_RESERVED_INVALID ((NTSTATUS)0xC01A001BL)
 #define STATUS_LOG_TAIL_INVALID ((NTSTATUS)0xC01A001CL)
 #define STATUS_LOG_FULL ((NTSTATUS)0xC01A001DL)
+#define STATUS_LOG_CANT_DELETE ((NTSTATUS)0xC01A001EL)
 #define STATUS_LOG_NOT_ENOUGH_CONTAINERS ((NTSTATUS)0xC01A0023L)
+#define STATUS_LOG_FULL_HANDLER_IN_PROGRESS ((NTSTATUS)0xC01A0026L)
 #define STATUS_LOG_STATE_INVALID ((NTSTATUS)0xC01A002BL)
+#define STATUS_LOG_SHRINK_INCOMPLETE ((NTSTATUS)0x80190009L)
 
+typedef struct _WORK_QUEUE_ITEM {
+  LIST_ENTRY List;
+  void(NTAPI *WorkerRoutine)(PVOID);
+  PVOID Parameter;
+} WORK_QUEUE_ITEM, *PWORK_QUEUE_ITEM;
+
+NTKERNELAPI void NTAPI ExQueueWorkItem(PWORK_QUEUE_ITEM item, ULONG queue);
 NTKERNELAPI NTSTATUS NTAPI ZwSetInformationFile(HANDLE handle, PIO_STATUS_BLOCK iosb, PVOID info, ULONG length,
                                                 FILE_INFORMATION_CLASS klass);
 NTKERNELAPI NTSTATUS NTAPI ZwFlushBuffersFile(HANDLE handle, PIO_STATUS_BLOCK iosb);
@@ -85,6 +97,48 @@ BOOLEAN NTAPI ClfsLsnLess(const CLFS_LSN *a, const CLFS_LSN *b)
 BOOLEAN NTAPI ClfsLsnGreater(const CLFS_LSN *a, const CLFS_LSN *b)
 {
     return a && b && a->Value > b->Value;
+}
+
+CLFS_LSN NTAPI ClfsEarlierLsn(const CLFS_LSN *lsn)
+{
+  if (!lsn || lsn->Value == 0 || lsn->Value == LSN_INVALID) {
+    return CLFS_LSN_INVALID;
+  }
+
+  ULONG low = (ULONG)lsn->Value;
+  ULONG high = (ULONG)(lsn->Value >> 32);
+
+  low--;
+  if (low == 0xFFFFFFFFu) {
+    if (high == 0) {
+      return CLFS_LSN_INVALID;
+    }
+
+    high--;
+  }
+
+  return (CLFS_LSN){((ULONGLONG)high << 32) | low};
+}
+
+CLFS_LSN NTAPI ClfsLaterLsn(const CLFS_LSN *lsn)
+{
+  if (!lsn || lsn->Value == 0 || lsn->Value == LSN_INVALID) {
+    return CLFS_LSN_INVALID;
+  }
+
+  ULONG low = (ULONG)lsn->Value;
+  ULONG high = (ULONG)(lsn->Value >> 32);
+
+  low++;
+  if (low == 0) {
+    if (high == 0xFFFFFFFFu) {
+      return CLFS_LSN_INVALID;
+    }
+
+    high++;
+  }
+
+  return (CLFS_LSN){((ULONGLONG)high << 32) | low};
 }
 
 /* the bytes between the blocks of two records, plus one block: zero only for one and the same record. */
@@ -336,6 +390,7 @@ typedef struct LOG {
     ERESOURCE Lock;
     UNICODE_STRING Name;
     HANDLE Base;
+    PFILE_OBJECT BaseFileObject;
     BOOLEAN Deleted;
     GUID Identity;
     ULONGLONG MetaSequence;
@@ -345,6 +400,7 @@ typedef struct LOG {
     CONTAINER *Containers;
     ULONGLONG BaseLsn;
     ULONGLONG RestartLsn;
+    ULONGLONG ArchiveTailLsn;
     /* everything below is in its container for good, with the serial number the block there has or will have. */
     ULONGLONG FlushedLsn;
     ULONGLONG FlushedSequence;
@@ -362,6 +418,11 @@ typedef struct LOG {
     LONGLONG Reserved;
     LIST_ENTRY Clients;
     CLFS_MGMT_POLICY *Policies[CLFS_POLICY_COUNT];
+    ULONG MgmtState;
+    NTSTATUS MgmtPinStatus;
+    ULONGLONG NextContainerSuffix;
+    BOOLEAN AutoGrowInitialized;
+    ULONG ErrorState[6];
 } LOG;
 
 #define CCB_SIGNATURE 0xC1FDF009
@@ -377,6 +438,23 @@ static LIST_ENTRY g_logs;
 static ERESOURCE g_lock;
 static LONG g_initialized;
 static PDEVICE_OBJECT g_device;
+static ULONG g_error_state[6];
+
+static void log_record_error(LOG *log, NTSTATUS status, ULONG kind)
+{
+  if (NT_SUCCESS(status)) {
+    return;
+  }
+
+  ULONG slot = kind < 2 ? kind * 2 : 4;
+  if (log) {
+    log->ErrorState[slot] = (ULONG)status;
+    log->ErrorState[slot + 1]++;
+  }
+
+  g_error_state[slot] = (ULONG)status;
+  g_error_state[slot + 1]++;
+}
 
 static void clfs_initialize(void)
 {
@@ -487,6 +565,8 @@ static NTSTATUS base_write(LOG *log)
         status = file_flush(log->Base);
     if (NT_SUCCESS(status))
         log->MetaSequence = record->Sequence;
+    else
+        log_record_error(log, status, 2);
     clfs_free(record);
     return status;
 }
@@ -684,8 +764,10 @@ static NTSTATUS block_close(LOG *log)
     header->Checksum = crc32(0, log->Block, log->BlockUsed);
     memset(log->Block + log->BlockUsed, 0, padded - log->BlockUsed);
     NTSTATUS status = file_write(c->File, lsn_offset(log->NextBlock), log->Block, padded);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        log_record_error(log, status, 1);
         return status;
+    }
     c->Dirty = TRUE;
     log->NextSequence++;
     log->NextBlock = lsn_make(lsn_container(log->NextBlock), lsn_offset(log->NextBlock) + padded);
@@ -704,8 +786,10 @@ static NTSTATUS log_flush(LOG *log)
         if (!c->Dirty)
             continue;
         status = file_flush(c->File);
-        if (!NT_SUCCESS(status))
+        if (!NT_SUCCESS(status)) {
+            log_record_error(log, status, 0);
             return status;
+        }
         c->Dirty = FALSE;
     }
     log->FlushedLsn = log->NextBlock;
@@ -864,6 +948,10 @@ static NTSTATUS log_recover(LOG *log)
 static void log_destroy(LOG *log)
 {
     log_free_containers(log);
+    if (log->BaseFileObject) {
+        ObfDereferenceObject(log->BaseFileObject);
+        log->BaseFileObject = nullptr;
+    }
     if (log->Base)
         ZwClose(log->Base);
     for (ULONG i = 0; i < CLFS_POLICY_COUNT; i++)
@@ -882,6 +970,7 @@ static NTSTATUS log_open(PUNICODE_STRING name, ULONG disposition, LOG **out, BOO
         return STATUS_INSUFFICIENT_RESOURCES;
     ExInitializeResourceLite(&log->Lock);
     InitializeListHead(&log->Clients);
+    log->ArchiveTailLsn = LSN_INVALID;
     log->Name.Buffer = clfs_alloc(name->Length + sizeof(WCHAR));
     NTSTATUS status = log->Name.Buffer ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
     if (NT_SUCCESS(status)) {
@@ -889,6 +978,16 @@ static NTSTATUS log_open(PUNICODE_STRING name, ULONG disposition, LOG **out, BOO
         log->Name.Length = name->Length;
         log->Name.MaximumLength = (USHORT)(name->Length + sizeof(WCHAR));
         status = file_open(&log->Name, disposition, &log->Base, created);
+    }
+    if (NT_SUCCESS(status)) {
+      status = ObReferenceObjectByHandle(
+        log->Base,
+        0,
+        nullptr,
+        KernelMode,
+        (PVOID *)&log->BaseFileObject,
+        nullptr
+      );
     }
     /* a base file with nothing in it is what a creation that never got to write leaves: the log is new. */
     ULONGLONG size = 0;
@@ -1202,6 +1301,71 @@ NTSTATUS NTAPI ClfsDeleteLogByPointer(PFILE_OBJECT log_file)
     return STATUS_SUCCESS;
 }
 
+NTSTATUS NTAPI ClfsDeleteLogFile(
+  PUNICODE_STRING name,
+  PVOID reserved,
+  ULONG log_options,
+  PVOID context,
+  ULONG context_size
+)
+{
+  (void)reserved;
+
+  if (!name) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PFILE_OBJECT log_file = nullptr;
+  ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  NTSTATUS status = ClfsCreateLogFile(
+    &log_file,
+    name,
+    DELETE,
+    share,
+    nullptr,
+    FILE_OPEN,
+    0,
+    0,
+    log_options,
+    context,
+    context_size
+  );
+
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  status = ClfsDeleteLogByPointer(log_file);
+  ClfsCloseLogFileObject(log_file);
+  return status;
+}
+
+void NTAPI ClfsPrivGetBaseLogFileFromFileObjectPointer(
+  PFILE_OBJECT log_file,
+  PFILE_OBJECT *base_file
+)
+{
+  if (!base_file) {
+    return;
+  }
+
+  *base_file = nullptr;
+  if (!log_file) {
+    return;
+  }
+
+  if (log_file->RelatedFileObject) {
+    log_file = log_file->RelatedFileObject;
+  }
+
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb) {
+    return;
+  }
+
+  *base_file = ccb->Log->BaseFileObject;
+}
+
 /* a container name is a path of its own, or one in the directory of the base file when it starts with %BLF%. */
 static NTSTATUS container_path(const LOG *log, PCUNICODE_STRING name, PUNICODE_STRING path)
 {
@@ -1328,6 +1492,302 @@ NTSTATUS NTAPI ClfsAddLogContainer(PFILE_OBJECT log_file, PULONGLONG size, PUNIC
     return status;
 }
 
+static NTSTATUS log_remove_container_at(LOG *log, ULONG index)
+{
+  CONTAINER removed = log->Containers[index];
+  ULONG tail = log->ContainerCount - index - 1;
+
+  if (tail) {
+    memmove(
+      &log->Containers[index],
+      &log->Containers[index + 1],
+      tail * sizeof(CONTAINER)
+    );
+  }
+
+  log->ContainerCount--;
+  NTSTATUS status = base_write(log);
+  if (!NT_SUCCESS(status)) {
+    if (tail) {
+      memmove(
+        &log->Containers[index + 1],
+        &log->Containers[index],
+        tail * sizeof(CONTAINER)
+      );
+    }
+
+    log->Containers[index] = removed;
+    log->ContainerCount++;
+    return status;
+  }
+
+  file_delete(removed.File);
+  ZwClose(removed.File);
+  clfs_free(removed.Name.Buffer);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS log_remove_container(
+  LOG *log,
+  PCUNICODE_STRING name,
+  BOOLEAN force
+)
+{
+  if (log->Deleted) {
+    return STATUS_LOG_STATE_INVALID;
+  }
+
+  UNICODE_STRING path;
+  NTSTATUS status = container_path(log, name, &path);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  ULONG found = log->ContainerCount;
+  for (ULONG i = 0; i < log->ContainerCount; i++) {
+    if (RtlEqualUnicodeString(&log->Containers[i].Name, &path, TRUE)) {
+      found = i;
+      break;
+    }
+  }
+
+  clfs_free(path.Buffer);
+  if (found >= log->ContainerCount) {
+    return STATUS_NO_SUCH_FILE;
+  }
+
+  CONTAINER *c = &log->Containers[found];
+  if (!container_is_free(log, c) ||
+      c->LogicalId == lsn_container(log->NextBlock)) {
+    (void)force;
+    return STATUS_LOG_CANT_DELETE;
+  }
+
+  if (log->ContainerCount <= 2) {
+    return STATUS_LOG_NOT_ENOUGH_CONTAINERS;
+  }
+
+  return log_remove_container_at(log, found);
+}
+
+NTSTATUS NTAPI ClfsAddLogContainerSet(
+  PFILE_OBJECT log_file,
+  USHORT count,
+  PULONGLONG size,
+  PUNICODE_STRING names,
+  PVOID reserved
+)
+{
+  (void)reserved;
+
+  if (!log_file || !count || !names) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (!ccb->CanWrite) {
+    return STATUS_ACCESS_DENIED;
+  }
+
+  LOG *log = ccb->Log;
+  log_lock(log);
+
+  ULONG added = 0;
+  NTSTATUS status = STATUS_SUCCESS;
+  for (USHORT i = 0; i < count; i++) {
+    status = log_add_container(log, size, &names[i]);
+    if (!NT_SUCCESS(status)) {
+      break;
+    }
+
+    added++;
+  }
+
+  if (!NT_SUCCESS(status)) {
+    while (added > 0 && log->ContainerCount > 0) {
+      log_remove_container_at(log, log->ContainerCount - 1);
+      added--;
+    }
+  }
+
+  log_unlock(log);
+  return status;
+}
+
+NTSTATUS NTAPI ClfsRemoveLogContainer(
+  PFILE_OBJECT log_file,
+  PUNICODE_STRING name,
+  BOOLEAN force
+)
+{
+  if (!log_file || !name) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (!ccb->CanWrite) {
+    return STATUS_ACCESS_DENIED;
+  }
+
+  log_lock(ccb->Log);
+  NTSTATUS status = log_remove_container(ccb->Log, name, force);
+  log_unlock(ccb->Log);
+  return status;
+}
+
+NTSTATUS NTAPI ClfsRemoveLogContainerSet(
+  PFILE_OBJECT log_file,
+  USHORT count,
+  PUNICODE_STRING names,
+  BOOLEAN force
+)
+{
+  if (!log_file || !count) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (!names) {
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (!ccb->CanWrite) {
+    return STATUS_ACCESS_DENIED;
+  }
+
+  LOG *log = ccb->Log;
+  log_lock(log);
+
+  NTSTATUS status = STATUS_SUCCESS;
+  for (USHORT i = 0; i < count; i++) {
+    status = log_remove_container(log, &names[i], force);
+    if (!NT_SUCCESS(status)) {
+      break;
+    }
+  }
+
+  log_unlock(log);
+  return status;
+}
+
+NTSTATUS NTAPI ClfsGetContainerName(
+  PFILE_OBJECT log_file,
+  ULONG container_id,
+  PUNICODE_STRING name,
+  PULONG actual_length
+)
+{
+  if (actual_length) {
+    *actual_length = 0;
+  }
+
+  if (!log_file || container_id == CONTAINER_UNUSED || !name) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (!ccb->CanRead) {
+    return STATUS_ACCESS_DENIED;
+  }
+
+  LOG *log = ccb->Log;
+  log_lock(log);
+
+  NTSTATUS status = STATUS_SUCCESS;
+  CONTAINER *c = nullptr;
+  if (log->Deleted) {
+    status = STATUS_LOG_STATE_INVALID;
+  }
+  else {
+    c = container_by_id(log, container_id);
+    if (!c && container_id < log->ContainerCount) {
+      c = &log->Containers[container_id];
+    }
+
+    if (!c) {
+      status = STATUS_NO_SUCH_FILE;
+    }
+  }
+
+  if (NT_SUCCESS(status)) {
+    if (actual_length) {
+      *actual_length = c->Name.Length;
+    }
+
+    if (c->Name.Length > name->MaximumLength) {
+      status = STATUS_BUFFER_OVERFLOW;
+    }
+    else {
+      RtlCopyUnicodeString(name, &c->Name);
+    }
+  }
+
+  log_unlock(log);
+  return status;
+}
+
+NTSTATUS NTAPI ClfsSetArchiveTail(PFILE_OBJECT log_file, PCLFS_LSN tail)
+{
+  if (!log_file || !tail || tail->Value == LSN_INVALID) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (!ccb->CanWrite) {
+    return STATUS_ACCESS_DENIED;
+  }
+
+  LOG *log = ccb->Log;
+  log_lock(log);
+
+  NTSTATUS status = STATUS_SUCCESS;
+  if (log->Deleted) {
+    status = STATUS_LOG_STATE_INVALID;
+  }
+  else if (tail->Value > log_last_lsn(log)) {
+    status = STATUS_LOG_TAIL_INVALID;
+  }
+  else {
+    log->ArchiveTailLsn = tail->Value;
+  }
+
+  log_unlock(log);
+  return status;
+}
+
+NTSTATUS NTAPI ClfsSetEndOfLog(PFILE_OBJECT log_file, PCLFS_LSN end_lsn)
+{
+  if (!log_file || !end_lsn) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb || !ccb->Log) {
+    return STATUS_INVALID_HANDLE;
+  }
+  log_record_error(ccb->Log, STATUS_NOT_SUPPORTED, 0);
+  return STATUS_NOT_SUPPORTED;
+}
+
 typedef struct _CLFS_INFORMATION {
     LONGLONG TotalAvailable;
     LONGLONG CurrentAvailable;
@@ -1367,7 +1827,7 @@ static void log_information(LOG *log, PCLFS_INFORMATION info)
     info->TotalClients = 1;
     info->Attributes = FILE_ATTRIBUTE_NORMAL;
     info->SectorSize = SECTOR;
-    info->MinArchiveTailLsn.Value = LSN_INVALID;
+    info->MinArchiveTailLsn.Value = log->ArchiveTailLsn;
     info->BaseLsn.Value = log->BaseLsn;
     info->LastFlushedLsn.Value = log->FlushedLsn;
     info->LastLsn.Value = log_last_lsn(log);
@@ -1398,6 +1858,99 @@ NTSTATUS NTAPI ClfsGetLogFileInformation(PFILE_OBJECT log_file, PCLFS_INFORMATIO
     log_unlock(ccb->Log);
     *size = sizeof(*info);
     return STATUS_SUCCESS;
+}
+
+enum {
+  CLFS_LOG_BASIC_INFO = 0,
+  CLFS_LOG_BASIC_INFO_PHYSICAL = 1,
+  CLFS_LOG_PHYSICAL_NAME_INFO = 2,
+  CLFS_LOG_STREAM_ID_INFO = 3,
+};
+
+NTSTATUS NTAPI ClfsQueryLogFileInformation(
+  PFILE_OBJECT log_file,
+  ULONG info_class,
+  PVOID input_buffer,
+  ULONG input_length,
+  PVOID output_buffer,
+  PULONG output_length
+)
+{
+  (void)input_buffer;
+  (void)input_length;
+
+  if (!log_file || !output_length) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (!output_buffer) {
+    return STATUS_INVALID_USER_BUFFER;
+  }
+
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (!ccb->CanRead) {
+    return STATUS_ACCESS_DENIED;
+  }
+
+  LOG *log = ccb->Log;
+  NTSTATUS status = STATUS_SUCCESS;
+  log_lock(log);
+
+  if (log->Deleted) {
+    status = STATUS_LOG_STATE_INVALID;
+  }
+  else {
+    switch (info_class) {
+      case CLFS_LOG_BASIC_INFO:
+      case CLFS_LOG_BASIC_INFO_PHYSICAL:
+        if (*output_length < sizeof(CLFS_INFORMATION)) {
+          *output_length = sizeof(CLFS_INFORMATION);
+          status = STATUS_BUFFER_TOO_SMALL;
+        }
+        else {
+          log_information(log, output_buffer);
+          *output_length = sizeof(CLFS_INFORMATION);
+        }
+        break;
+
+      case CLFS_LOG_PHYSICAL_NAME_INFO: {
+        ULONG needed = sizeof(ULONG) + log->Name.Length;
+        if (*output_length < needed) {
+          *output_length = needed;
+          status = STATUS_BUFFER_TOO_SMALL;
+        }
+        else {
+          ULONG *len_out = output_buffer;
+          *len_out = log->Name.Length;
+          memcpy(len_out + 1, log->Name.Buffer, log->Name.Length);
+          *output_length = needed;
+        }
+        break;
+      }
+
+      case CLFS_LOG_STREAM_ID_INFO:
+        if (*output_length < 1) {
+          *output_length = 1;
+          status = STATUS_BUFFER_TOO_SMALL;
+        }
+        else {
+          *(UCHAR *)output_buffer = 0;
+          *output_length = 1;
+        }
+        break;
+
+      default:
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+  }
+
+  log_unlock(log);
+  return status;
 }
 
 /* ------------------------------------------------------------------ marshalling areas */
@@ -1581,11 +2134,288 @@ static NTSTATUS create_marshalling_area(PFILE_OBJECT log_file, POOL_TYPE pool_ty
     return STATUS_SUCCESS;
 }
 
+static void mgmt_on_base_advanced(LOG *log);
+
 NTSTATUS NTAPI ClfsCreateMarshallingArea(PFILE_OBJECT log_file, POOL_TYPE pool_type, CLFS_ALLOCATE allocate,
                                          CLFS_FREE release, ULONG buffer_size, ULONG max_write, ULONG max_read,
                                          PVOID *context)
 {
     return create_marshalling_area(log_file, pool_type, allocate, release, buffer_size, max_write, max_read, context);
+}
+
+NTSTATUS NTAPI ClfsCreateMarshallingAreaEx(
+  PFILE_OBJECT log_file,
+  POOL_TYPE pool_type,
+  CLFS_ALLOCATE allocate,
+  CLFS_FREE release,
+  ULONG buffer_size,
+  ULONG max_write,
+  ULONG max_read,
+  ULONG flags,
+  PVOID client_context,
+  PVOID *context
+)
+{
+  (void)flags;
+  (void)client_context;
+  return create_marshalling_area(
+    log_file,
+    pool_type,
+    allocate,
+    release,
+    buffer_size,
+    max_write,
+    max_read,
+    context
+  );
+}
+
+NTSTATUS NTAPI ClfsAlignReservedLog(
+  PVOID context,
+  ULONG count,
+  PLONGLONG sizes,
+  PLONGLONG aligned_size
+)
+{
+  if (!context || !sizes || !aligned_size) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  *aligned_size = 0;
+  if (!count) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  AREA *area = area_of(context);
+  if (!area) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  ULONGLONG total = 0;
+  for (ULONG i = 0; i < count; i++) {
+    if (sizes[i] <= 0) {
+      return STATUS_INVALID_PARAMETER;
+    }
+
+    ULONGLONG rounded = 0;
+    NTSTATUS status = record_reservation(area, (ULONGLONG)sizes[i], &rounded);
+    if (!NT_SUCCESS(status)) {
+      return status;
+    }
+
+    if (total > 0x7FFFFFFFFFFFFFFFull - rounded) {
+      return STATUS_INTEGER_OVERFLOW;
+    }
+
+    total += rounded;
+  }
+
+  *aligned_size = (LONGLONG)total;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI ClfsAllocReservedLog(
+  PVOID context,
+  ULONG count,
+  PLONGLONG adjustment
+)
+{
+  if (!context || !adjustment || !count || *adjustment <= 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  AREA *area = area_of(context);
+  if (!area) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  LONGLONG amount = *adjustment;
+  if ((amount & (SECTOR - 1)) != 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (!area->MaxWrite) {
+    return STATUS_LOG_BLOCKS_EXHAUSTED;
+  }
+
+  LOG *log = area->Log;
+  NTSTATUS status = STATUS_SUCCESS;
+  log_lock(log);
+
+  if (log->Deleted || area->Deleted) {
+    status = STATUS_LOG_STATE_INVALID;
+  }
+  else if (!area->CanWrite) {
+    status = STATUS_ACCESS_DENIED;
+  }
+  else if ((ULONGLONG)amount > (ULONGLONG)count * area->BlockSize ||
+           count > 0xFFFFFFFFu - area->ReservedRecords) {
+    status = STATUS_LOG_RESERVATION_INVALID;
+  }
+  else if (log_available(log) - log->Reserved < amount) {
+    status = STATUS_LOG_FULL;
+  }
+  else {
+    area->ReservedRecords += count;
+    area->ReservedBytes += amount;
+    log->Reserved += amount;
+  }
+
+  log_unlock(log);
+  return status;
+}
+
+NTSTATUS NTAPI ClfsFreeReservedLog(
+  PVOID context,
+  ULONG count,
+  PLONGLONG adjustment
+)
+{
+  if (!context || !adjustment) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  AREA *area = area_of(context);
+  if (!area) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  LONGLONG value = *adjustment;
+  if (value == 0) {
+    return STATUS_SUCCESS;
+  }
+
+  if (!area->MaxWrite) {
+    return STATUS_LOG_RESERVATION_INVALID;
+  }
+
+  LOG *log = area->Log;
+  NTSTATUS status = STATUS_SUCCESS;
+  log_lock(log);
+
+  if (log->Deleted || area->Deleted) {
+    status = STATUS_LOG_STATE_INVALID;
+  }
+  else if (value < 0) {
+    ULONGLONG mag = (ULONGLONG)(-(value + 1)) + 1;
+    if ((mag & (SECTOR - 1)) != 0) {
+      status = STATUS_LOG_RESERVATION_INVALID;
+    }
+    else if (count > area->ReservedRecords) {
+      status = STATUS_LOG_RECORDS_RESERVED_INVALID;
+    }
+    else if (mag > (ULONGLONG)area->ReservedBytes) {
+      status = STATUS_LOG_SPACE_RESERVED_INVALID;
+    }
+    else {
+      ULONG rem_records = area->ReservedRecords - count;
+      ULONGLONG rem_bytes = (ULONGLONG)area->ReservedBytes - mag;
+      if (rem_bytes > (ULONGLONG)rem_records * area->BlockSize) {
+        status = STATUS_LOG_RESERVATION_INVALID;
+      }
+      else {
+        area->ReservedRecords = rem_records;
+        area->ReservedBytes = (LONGLONG)rem_bytes;
+        log->Reserved -= (LONGLONG)mag;
+      }
+    }
+  }
+  else {
+    ULONGLONG target = (ULONGLONG)value;
+    if ((target & (SECTOR - 1)) != 0 ||
+        target > (ULONGLONG)count * area->BlockSize) {
+      status = STATUS_LOG_RESERVATION_INVALID;
+    }
+    else if (count > area->ReservedRecords) {
+      status = STATUS_LOG_RECORDS_RESERVED_INVALID;
+    }
+    else if (target > (ULONGLONG)area->ReservedBytes) {
+      status = STATUS_LOG_SPACE_RESERVED_INVALID;
+    }
+    else {
+      LONGLONG freed = area->ReservedBytes - (LONGLONG)target;
+      area->ReservedRecords = count;
+      area->ReservedBytes = (LONGLONG)target;
+      log->Reserved -= freed;
+    }
+  }
+
+  log_unlock(log);
+  return status;
+}
+
+NTSTATUS NTAPI ClfsGetReservationInfo(
+  PVOID context,
+  PULONG reserved_records,
+  PLONGLONG reserved_bytes,
+  PLONGLONG total_reserved_bytes
+)
+{
+  if (!reserved_records || !reserved_bytes || !total_reserved_bytes) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  *reserved_records = 0xFFFFFFFFu;
+  *reserved_bytes = -1;
+  *total_reserved_bytes = -1;
+
+  if (!context) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  AREA *area = area_of(context);
+  if (!area) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  LOG *log = area->Log;
+  log_lock(log);
+  *reserved_records = area->ReservedRecords;
+  *reserved_bytes = area->ReservedBytes;
+  *total_reserved_bytes = area->ReservedBytes;
+  log_unlock(log);
+  return STATUS_SUCCESS;
+}
+
+typedef struct _CLFS_ERROR_STATE {
+  ULONG Version;
+  ULONG LogState[6];
+  ULONG GlobalState[6];
+} CLFS_ERROR_STATE, *PCLFS_ERROR_STATE;
+MIME_STATIC_ASSERT(sizeof(CLFS_ERROR_STATE) == 0x34, "CLFS_ERROR_STATE");
+
+NTSTATUS NTAPI ClfsPrivQueryErrorState(
+  PVOID context,
+  ULONG buffer_size,
+  PVOID buffer
+)
+{
+  if (!context || !buffer || buffer_size < sizeof(CLFS_ERROR_STATE)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  AREA *area = area_of(context);
+  if (!area) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  LOG *log = area->Log;
+  PCLFS_ERROR_STATE out = buffer;
+
+  log_lock(log);
+  out->Version = 1;
+  memcpy(out->LogState, log->ErrorState, sizeof(out->LogState));
+  memcpy(out->GlobalState, g_error_state, sizeof(out->GlobalState));
+
+  /* Transient slots are cleared on read; fatal slots 4 and 5 persist. */
+  log->ErrorState[0] = 0;
+  log->ErrorState[1] = 0;
+  log->ErrorState[2] = 0;
+  log->ErrorState[3] = 0;
+  memset(g_error_state, 0, sizeof(g_error_state));
+  log_unlock(log);
+
+  return STATUS_SUCCESS;
 }
 
 /* what the area appended is flushed and what it held back is given up. read contexts keep the area until they end. */
@@ -1759,6 +2589,70 @@ NTSTATUS NTAPI ClfsFlushToLsn(PVOID context, PCLFS_LSN flush, PCLFS_LSN last_flu
         last_flushed->Value = log->FlushedLsn;
     log_unlock(log);
     return status;
+}
+
+NTSTATUS NTAPI ClfsFlushBuffers(PVOID context)
+{
+  CLFS_LSN null_lsn = CLFS_LSN_NULL;
+  CLFS_LSN last_flushed = CLFS_LSN_INVALID;
+  return ClfsFlushToLsn(context, &null_lsn, &last_flushed);
+}
+
+NTSTATUS NTAPI ClfsAdvanceLogBase(
+  PVOID context,
+  PCLFS_LSN base_lsn,
+  ULONG flags
+)
+{
+  if (!context || flags != 0 || !base_lsn || base_lsn->Value == LSN_INVALID) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  AREA *area = area_of(context);
+  if (!area) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  LOG *log = area->Log;
+  NTSTATUS status = STATUS_SUCCESS;
+  BOOLEAN advanced = FALSE;
+  log_lock(log);
+
+  if (log->Deleted || area->Deleted) {
+    status = STATUS_LOG_STATE_INVALID;
+  }
+  else if (!area->CanWrite) {
+    status = STATUS_ACCESS_DENIED;
+  }
+  else if (base_lsn->Value < log->BaseLsn ||
+           base_lsn->Value > log_last_lsn(log)) {
+    status = STATUS_LOG_TAIL_INVALID;
+  }
+  else {
+    if (base_lsn->Value >= log->FlushedLsn) {
+      status = log_flush(log);
+    }
+
+    if (NT_SUCCESS(status)) {
+      ULONGLONG old_base = log->BaseLsn;
+      log->BaseLsn = base_lsn->Value;
+      status = base_write(log);
+      if (NT_SUCCESS(status)) {
+        advanced = base_lsn->Value > old_base;
+      }
+      else {
+        log->BaseLsn = old_base;
+      }
+    }
+  }
+
+  log_unlock(log);
+
+  if (NT_SUCCESS(status) && advanced) {
+    mgmt_on_base_advanced(log);
+  }
+
+  return status;
 }
 
 /* ------------------------------------------------------------------ reading */
@@ -2058,6 +2952,41 @@ NTSTATUS NTAPI ClfsReadRestartArea(PVOID context, PVOID *buffer, PULONG size, PC
     return status;
 }
 
+NTSTATUS NTAPI ClfsReadPreviousRestartArea(
+  PVOID read_context,
+  PVOID *buffer,
+  PULONG size,
+  PCLFS_LSN lsn
+)
+{
+  if (!read_context || !buffer || !size || !lsn) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  *buffer = nullptr;
+  *size = 0;
+  lsn->Value = LSN_INVALID;
+
+  CURSOR *cursor = cursor_of(read_context);
+  if (!cursor || !cursor->Restart) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UCHAR type = CLFS_RECORD_RESTART;
+  CLFS_LSN undo_next = CLFS_LSN_NULL;
+  CLFS_LSN previous = CLFS_LSN_NULL;
+  return ClfsReadNextLogRecord(
+    read_context,
+    buffer,
+    size,
+    &type,
+    nullptr,
+    &undo_next,
+    &previous,
+    lsn
+  );
+}
+
 /*
  * a restart area is a record of its own type, chained to the one before it, and is on disk when the call returns.
  * with a base lsn the log starts there from now on, which frees the containers below it. flag 4 writes the area out
@@ -2119,13 +3048,19 @@ NTSTATUS NTAPI ClfsWriteRestartArea(PVOID context, PVOID buffer, ULONG size, PCL
         area->ReservedRecords = records;
         status = log_flush(log);
     }
+    BOOLEAN base_advanced = FALSE;
     if (NT_SUCCESS(status)) {
         log->RestartLsn = lsn;
-        if (base)
+        if (base) {
+            base_advanced = base->Value > log->BaseLsn;
             log->BaseLsn = base->Value;
+        }
         status = base_write(log);
     }
     log_unlock(log);
+    if (NT_SUCCESS(status) && base_advanced) {
+        mgmt_on_base_advanced(log);
+    }
     if (NT_SUCCESS(status)) {
         if (written)
             *written = size;
@@ -2150,18 +3085,160 @@ MIME_STATIC_ASSERT(sizeof(CLFS_MGMT_CLIENT_REGISTRATION) == 56, "CLFS_MGMT_CLIEN
 
 #define CLIENT_SIGNATURE 0xC1FDF012
 
+typedef NTSTATUS(NTAPI *PCLFS_ADVANCE_TAIL_CALLBACK)(
+  PFILE_OBJECT log_file,
+  PCLFS_LSN target_lsn,
+  PVOID client_data
+);
+typedef void(NTAPI *PCLFS_LOG_GROWTH_CALLBACK)(
+  PFILE_OBJECT log_file,
+  NTSTATUS operation_status,
+  BOOLEAN log_is_pinned,
+  PVOID client_data
+);
+typedef void(NTAPI *PCLFS_LOG_UNPINNED_CALLBACK)(
+  PFILE_OBJECT log_file,
+  PVOID client_data
+);
+
 typedef struct CLIENT {
-    ULONG Signature;
-    LIST_ENTRY Link;
-    PFILE_OBJECT File;
-    LOG *Log;
-    CLFS_MGMT_CLIENT_REGISTRATION Registration;
+  ULONG Signature;
+  LIST_ENTRY Link;
+  PFILE_OBJECT File;
+  LOG *Log;
+  CLFS_MGMT_CLIENT_REGISTRATION Registration;
+  LONG HandlingFull;
+  BOOLEAN WaitingGrowth;
+  BOOLEAN TailAdvancePending;
+  BOOLEAN WaitingUnpin;
 } CLIENT;
 
-/*
- * a managed client and the policies of its log are kept as given. nothing acts on them yet: the log does not grow or
- * shrink by itself, and the callbacks of a client are not called.
- */
+enum {
+  MGMT_WORK_GROWTH = 0,
+  MGMT_WORK_ADVANCE_TAIL = 1,
+  MGMT_WORK_UNPINNED = 2,
+};
+
+typedef struct MGMT_WORK {
+  WORK_QUEUE_ITEM Item;
+  PFILE_OBJECT File;
+  PVOID Callback;
+  PVOID CallbackData;
+  CLFS_LSN TargetLsn;
+  NTSTATUS Status;
+  BOOLEAN Pinned;
+  ULONG Kind;
+} MGMT_WORK;
+
+static void NTAPI mgmt_worker(PVOID context)
+{
+  MGMT_WORK *work = context;
+  if (work->Kind == MGMT_WORK_GROWTH) {
+    PCLFS_LOG_GROWTH_CALLBACK cb = (PCLFS_LOG_GROWTH_CALLBACK)work->Callback;
+    cb(work->File, work->Status, work->Pinned, work->CallbackData);
+  }
+  else if (work->Kind == MGMT_WORK_ADVANCE_TAIL) {
+    PCLFS_ADVANCE_TAIL_CALLBACK cb =
+      (PCLFS_ADVANCE_TAIL_CALLBACK)work->Callback;
+    cb(work->File, &work->TargetLsn, work->CallbackData);
+  }
+  else if (work->Kind == MGMT_WORK_UNPINNED) {
+    PCLFS_LOG_UNPINNED_CALLBACK cb =
+      (PCLFS_LOG_UNPINNED_CALLBACK)work->Callback;
+    cb(work->File, work->CallbackData);
+  }
+
+  ObfDereferenceObject(work->File);
+  ExFreePoolWithTag(work, CLFS_TAG);
+}
+
+static BOOLEAN mgmt_queue_work(
+  PFILE_OBJECT file,
+  PVOID callback,
+  PVOID callback_data,
+  ULONG kind,
+  CLFS_LSN target_lsn,
+  NTSTATUS status,
+  BOOLEAN pinned
+)
+{
+  if (!callback) {
+    return FALSE;
+  }
+
+  MGMT_WORK *work = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED,
+    sizeof(*work),
+    CLFS_TAG
+  );
+
+  if (!work) {
+    return FALSE;
+  }
+
+  ObfReferenceObject(file);
+  work->Item.List.Flink = nullptr;
+  work->Item.List.Blink = nullptr;
+  work->Item.WorkerRoutine = mgmt_worker;
+  work->Item.Parameter = work;
+  work->File = file;
+  work->Callback = callback;
+  work->CallbackData = callback_data;
+  work->TargetLsn = target_lsn;
+  work->Status = status;
+  work->Pinned = pinned;
+  work->Kind = kind;
+  ExQueueWorkItem(&work->Item, 1);
+  return TRUE;
+}
+
+static void mgmt_on_base_advanced(LOG *log)
+{
+  log_lock(log);
+
+  if (log->MgmtState == 1) {
+    log->MgmtState = 0;
+    for (PLIST_ENTRY e = log->Clients.Flink; e != &log->Clients; e = e->Flink) {
+      CLIENT *c = CONTAINING_RECORD(e, CLIENT, Link);
+      c->TailAdvancePending = FALSE;
+      if (c->WaitingGrowth) {
+        c->WaitingGrowth = FALSE;
+        __atomic_store_n(&c->HandlingFull, 0, __ATOMIC_SEQ_CST);
+        mgmt_queue_work(
+          c->File,
+          c->Registration.LogGrowthCompleteCallback,
+          c->Registration.LogGrowthCompleteCallbackData,
+          MGMT_WORK_GROWTH,
+          CLFS_LSN_NULL,
+          STATUS_SUCCESS,
+          FALSE
+        );
+      }
+    }
+  }
+  else if (log->MgmtState == 2) {
+    log->MgmtState = 0;
+    log->MgmtPinStatus = STATUS_SUCCESS;
+    for (PLIST_ENTRY e = log->Clients.Flink; e != &log->Clients; e = e->Flink) {
+      CLIENT *c = CONTAINING_RECORD(e, CLIENT, Link);
+      if (c->WaitingUnpin) {
+        c->WaitingUnpin = FALSE;
+        mgmt_queue_work(
+          c->File,
+          c->Registration.LogUnpinnedCallback,
+          c->Registration.LogUnpinnedCallbackData,
+          MGMT_WORK_UNPINNED,
+          CLFS_LSN_NULL,
+          STATUS_SUCCESS,
+          FALSE
+        );
+      }
+    }
+  }
+
+  log_unlock(log);
+}
+
 NTSTATUS NTAPI ClfsMgmtRegisterManagedClient(PFILE_OBJECT log_file, PCLFS_MGMT_CLIENT_REGISTRATION registration,
                                              PVOID *cookie)
 {
@@ -2202,6 +3279,9 @@ NTSTATUS NTAPI ClfsMgmtDeregisterManagedClient(PVOID cookie)
             clfs_free(log->Policies[i]);
             log->Policies[i] = nullptr;
         }
+        log->MgmtState = 0;
+        log->MgmtPinStatus = STATUS_SUCCESS;
+        log->AutoGrowInitialized = FALSE;
     }
     log_unlock(log);
     client->Signature = 0;
@@ -2304,18 +3384,998 @@ NTSTATUS NTAPI ClfsMgmtInstallPolicy(PFILE_OBJECT log_file, PCLFS_MGMT_POLICY po
     return status;
 }
 
-/* ------------------------------------------------------------------ the driver */
+NTSTATUS NTAPI ClfsMgmtQueryPolicy(
+  PFILE_OBJECT log_file,
+  ULONG policy_type,
+  PCLFS_MGMT_POLICY policy,
+  PULONG policy_length
+)
+{
+  if (!log_file) {
+    return STATUS_INVALID_PARAMETER_1;
+  }
+
+  if (!policy && policy_length) {
+    return STATUS_INVALID_PARAMETER_2;
+  }
+
+  if (!policy_length) {
+    return STATUS_INVALID_PARAMETER_4;
+  }
+
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb) {
+    return STATUS_INVALID_PARAMETER_1;
+  }
+
+  LOG *log = ccb->Log;
+  NTSTATUS status = STATUS_SUCCESS;
+  log_lock(log);
+
+  if (IsListEmpty(&log->Clients)) {
+    status = STATUS_NOT_FOUND;
+  }
+  else if (policy_type >= CLFS_POLICY_COUNT) {
+    status = STATUS_INVALID_PARAMETER;
+  }
+  else if (!log->Policies[policy_type]) {
+    status = STATUS_LOG_POLICY_NOT_INSTALLED;
+  }
+  else {
+    CLFS_MGMT_POLICY *installed = log->Policies[policy_type];
+    ULONG needed = installed->LengthInBytes;
+    if (*policy_length < needed) {
+      *policy_length = needed;
+      status = STATUS_BUFFER_TOO_SMALL;
+    }
+    else {
+      memcpy(policy, installed, needed);
+      *policy_length = needed;
+    }
+  }
+
+  log_unlock(log);
+  return status;
+}
+
+NTSTATUS NTAPI ClfsMgmtRemovePolicy(PFILE_OBJECT log_file, ULONG policy_type)
+{
+  if (!log_file) {
+    return STATUS_INVALID_PARAMETER_1;
+  }
+
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb) {
+    return STATUS_INVALID_PARAMETER_1;
+  }
+
+  LOG *log = ccb->Log;
+  NTSTATUS status = STATUS_SUCCESS;
+  log_lock(log);
+
+  if (IsListEmpty(&log->Clients)) {
+    status = STATUS_NOT_FOUND;
+  }
+  else if (policy_type >= CLFS_POLICY_COUNT) {
+    status = STATUS_INVALID_PARAMETER;
+  }
+  else if (!log->Policies[policy_type]) {
+    status = STATUS_LOG_POLICY_NOT_INSTALLED;
+  }
+  else {
+    clfs_free(log->Policies[policy_type]);
+    log->Policies[policy_type] = nullptr;
+  }
+
+  log_unlock(log);
+  return status;
+}
+
+static ULONGLONG mgmt_next_suffix(LOG *log)
+{
+  CLFS_MGMT_POLICY *p = log->Policies[POLICY_NEW_CONTAINER_SUFFIX];
+  if (p) {
+    ULONGLONG suffix = 0;
+    memcpy(&suffix, &p->Parameters.Numbers, sizeof(suffix));
+    suffix++;
+    memcpy(&p->Parameters.Numbers, &suffix, sizeof(suffix));
+    return suffix;
+  }
+
+  log->NextContainerSuffix++;
+  return log->NextContainerSuffix;
+}
+
+static NTSTATUS mgmt_make_container_name(LOG *log, PUNICODE_STRING name)
+{
+  static const WCHAR blf_dir[] = L"%BLF%\\";
+  static const WCHAR def_mid[] = L"_container_";
+  static const WCHAR def_ext[] = L".container";
+
+  const WCHAR *prefix_buf = nullptr;
+  ULONG prefix_chars = 0;
+  BOOLEAN prepend_blf = FALSE;
+  BOOLEAN use_default_stem = FALSE;
+
+  CLFS_MGMT_POLICY *pp = log->Policies[POLICY_NEW_CONTAINER_PREFIX];
+  if (pp && pp->Parameters.Text.LengthInBytes >= sizeof(WCHAR)) {
+    prefix_buf = pp->Parameters.Text.String;
+    prefix_chars = pp->Parameters.Text.LengthInBytes / sizeof(WCHAR);
+    while (prefix_chars > 0 && prefix_buf[prefix_chars - 1] == L'\0') {
+      prefix_chars--;
+    }
+
+    if (prefix_chars > 0) {
+      UNICODE_STRING marker, cand;
+      RtlInitUnicodeString(&marker, L"%BLF%");
+      cand.Buffer = (PWCHAR)prefix_buf;
+      cand.Length = (USHORT)(prefix_chars * sizeof(WCHAR));
+      cand.MaximumLength = cand.Length;
+      if (prefix_buf[0] != L'\\' &&
+          !RtlPrefixUnicodeString(&marker, &cand, TRUE)) {
+        prepend_blf = TRUE;
+      }
+    }
+  }
+
+  const WCHAR *stem_buf = nullptr;
+  ULONG stem_chars = 0;
+  if (prefix_chars == 0) {
+    use_default_stem = TRUE;
+    prepend_blf = TRUE;
+    ULONG total = log->Name.Length / sizeof(WCHAR);
+    ULONG start = total;
+    while (start > 0 && log->Name.Buffer[start - 1] != L'\\') {
+      start--;
+    }
+
+    ULONG end = total;
+    if (end - start > 4 && log->Name.Buffer[end - 4] == L'.') {
+      end -= 4;
+    }
+
+    stem_buf = log->Name.Buffer + start;
+    stem_chars = end - start;
+  }
+
+  const WCHAR *ext_buf = def_ext;
+  ULONG ext_chars = (sizeof(def_ext) / sizeof(WCHAR)) - 1;
+  CLFS_MGMT_POLICY *pe = log->Policies[POLICY_NEW_CONTAINER_EXTENSION];
+  if (pe) {
+    ext_buf = pe->Parameters.Text.String;
+    ext_chars = pe->Parameters.Text.LengthInBytes / sizeof(WCHAR);
+    while (ext_chars > 0 && ext_buf[ext_chars - 1] == L'\0') {
+      ext_chars--;
+    }
+  }
+
+  WCHAR digits[20];
+  ULONGLONG suffix = mgmt_next_suffix(log);
+  for (ULONG i = 20; i > 0; i--) {
+    digits[i - 1] = (WCHAR)(L'0' + (suffix % 10));
+    suffix /= 10;
+  }
+
+  ULONG total_chars = 0;
+  if (prepend_blf) {
+    total_chars += (sizeof(blf_dir) / sizeof(WCHAR)) - 1;
+  }
+
+  if (use_default_stem) {
+    total_chars += stem_chars + ((sizeof(def_mid) / sizeof(WCHAR)) - 1);
+  }
+  else {
+    total_chars += prefix_chars;
+  }
+
+  total_chars += 20 + ext_chars;
+  if ((total_chars + 1) * sizeof(WCHAR) > 0xFFFF) {
+    return STATUS_OBJECT_NAME_INVALID;
+  }
+
+  WCHAR *buf = clfs_alloc((total_chars + 1) * sizeof(WCHAR));
+  if (!buf) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  WCHAR *at = buf;
+  if (prepend_blf) {
+    ULONG n = (sizeof(blf_dir) / sizeof(WCHAR)) - 1;
+    memcpy(at, blf_dir, n * sizeof(WCHAR));
+    at += n;
+  }
+
+  if (use_default_stem) {
+    if (stem_chars) {
+      memcpy(at, stem_buf, stem_chars * sizeof(WCHAR));
+      at += stem_chars;
+    }
+
+    ULONG n = (sizeof(def_mid) / sizeof(WCHAR)) - 1;
+    memcpy(at, def_mid, n * sizeof(WCHAR));
+    at += n;
+  }
+  else {
+    memcpy(at, prefix_buf, prefix_chars * sizeof(WCHAR));
+    at += prefix_chars;
+  }
+
+  memcpy(at, digits, sizeof(digits));
+  at += 20;
+
+  if (ext_chars) {
+    memcpy(at, ext_buf, ext_chars * sizeof(WCHAR));
+    at += ext_chars;
+  }
+
+  *at = L'\0';
+  name->Buffer = buf;
+  name->Length = (USHORT)(total_chars * sizeof(WCHAR));
+  name->MaximumLength = (USHORT)((total_chars + 1) * sizeof(WCHAR));
+  return STATUS_SUCCESS;
+}
+
+static ULONGLONG mgmt_container_size(const LOG *log)
+{
+  if (log->ContainerSize) {
+    return log->ContainerSize;
+  }
+
+  CLFS_MGMT_POLICY *p = log->Policies[POLICY_NEW_CONTAINER_SIZE];
+  if (p && p->Parameters.Numbers.First) {
+    return p->Parameters.Numbers.First;
+  }
+
+  return 0xA00000ull;
+}
+
+static NTSTATUS mgmt_grow_containers(
+  LOG *log,
+  ULONGLONG add_count,
+  BOOLEAN allow_partial,
+  PULONGLONG resulting
+)
+{
+  *resulting = log->ContainerCount;
+  if (!add_count) {
+    return STATUS_SUCCESS;
+  }
+
+  CLFS_MGMT_POLICY *max_pol = log->Policies[POLICY_MAXIMUM_SIZE];
+  if (max_pol) {
+    ULONGLONG max_cnt = max_pol->Parameters.Numbers.First;
+    if (log->ContainerCount + add_count > max_cnt) {
+      if (log->ContainerCount >= max_cnt) {
+        return STATUS_LOG_FULL;
+      }
+
+      if (!allow_partial) {
+        return STATUS_LOG_FULL;
+      }
+
+      add_count = max_cnt - log->ContainerCount;
+    }
+  }
+
+  ULONGLONG size = mgmt_container_size(log);
+  for (ULONGLONG i = 0; i < add_count; i++) {
+    NTSTATUS status = STATUS_OBJECT_NAME_COLLISION;
+    for (ULONG attempt = 0; attempt < 16; attempt++) {
+      UNICODE_STRING name = {};
+      status = mgmt_make_container_name(log, &name);
+      if (!NT_SUCCESS(status)) {
+        break;
+      }
+
+      status = log_add_container(log, &size, &name);
+      clfs_free(name.Buffer);
+      if (status != STATUS_OBJECT_NAME_COLLISION) {
+        break;
+      }
+    }
+
+    if (!NT_SUCCESS(status)) {
+      if (status == STATUS_LOG_CONTAINER_LIMIT_EXCEEDED) {
+        status = STATUS_LOG_FULL;
+      }
+
+      *resulting = log->ContainerCount;
+      return status;
+    }
+  }
+
+  *resulting = log->ContainerCount;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS mgmt_shrink_containers(
+  LOG *log,
+  ULONGLONG target,
+  PULONGLONG resulting
+)
+{
+  ULONGLONG min_cnt = 2;
+  CLFS_MGMT_POLICY *min_pol = log->Policies[POLICY_MINIMUM_SIZE];
+  if (min_pol && min_pol->Parameters.Numbers.First > min_cnt) {
+    min_cnt = min_pol->Parameters.Numbers.First;
+  }
+
+  if (target < min_cnt) {
+    target = min_cnt;
+  }
+
+  ULONG active = lsn_container(log->NextBlock);
+  while (log->ContainerCount > target) {
+    ULONG pick = log->ContainerCount;
+    for (ULONG i = 0; i < log->ContainerCount; i++) {
+      const CONTAINER *c = &log->Containers[i];
+      if (!container_is_free(log, c) || c->LogicalId == active) {
+        continue;
+      }
+
+      if (pick >= log->ContainerCount ||
+          (c->LogicalId == CONTAINER_UNUSED &&
+           log->Containers[pick].LogicalId != CONTAINER_UNUSED)) {
+        pick = i;
+      }
+    }
+
+    if (pick >= log->ContainerCount) {
+      break;
+    }
+
+    NTSTATUS status = log_remove_container_at(log, pick);
+    if (!NT_SUCCESS(status)) {
+      *resulting = log->ContainerCount;
+      return status;
+    }
+  }
+
+  *resulting = log->ContainerCount;
+  if (log->ContainerCount > target) {
+    return STATUS_LOG_SHRINK_INCOMPLETE;
+  }
+
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI ClfsMgmtSetLogFileSizeAsClient(
+  PFILE_OBJECT log_file,
+  PVOID client_cookie,
+  PULONGLONG new_size,
+  PULONGLONG resulting_size,
+  PVOID completion_routine,
+  PVOID completion_data
+)
+{
+  (void)completion_routine;
+  (void)completion_data;
+
+  if (!log_file) {
+    return STATUS_INVALID_PARAMETER_1;
+  }
+
+  if (!new_size) {
+    return STATUS_INVALID_PARAMETER_2;
+  }
+
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb) {
+    return STATUS_INVALID_PARAMETER_1;
+  }
+
+  LOG *log = ccb->Log;
+  if (client_cookie) {
+    CLIENT *c = client_cookie;
+    if (c->Signature != CLIENT_SIGNATURE || c->Log != log) {
+      return STATUS_INVALID_PARAMETER;
+    }
+  }
+
+  ULONGLONG requested = *new_size;
+  if (requested == 1) {
+    return STATUS_INVALID_PARAMETER_1;
+  }
+
+  ULONGLONG result = 0;
+  NTSTATUS status = STATUS_SUCCESS;
+  log_lock(log);
+
+  if (IsListEmpty(&log->Clients)) {
+    status = STATUS_NOT_FOUND;
+  }
+  else if (log->Deleted) {
+    status = STATUS_LOG_STATE_INVALID;
+  }
+  else {
+    ULONGLONG current = log->ContainerCount;
+    result = current;
+
+    if (requested == 0) {
+      log->AutoGrowInitialized = TRUE;
+      ULONGLONG min_cnt = 2;
+      CLFS_MGMT_POLICY *min_pol = log->Policies[POLICY_MINIMUM_SIZE];
+      if (min_pol && min_pol->Parameters.Numbers.First >= 2) {
+        min_cnt = min_pol->Parameters.Numbers.First;
+      }
+
+      if (current < min_cnt) {
+        status = mgmt_grow_containers(log, min_cnt - current, FALSE, &result);
+        if (status == STATUS_LOG_FULL) {
+          status = STATUS_LOG_POLICY_INVALID;
+        }
+      }
+    }
+    else {
+      BOOLEAN grow_only = FALSE;
+      if (requested == 0xFFFFFFFFFFFFFFFFull) {
+        CLFS_MGMT_POLICY *max_pol = log->Policies[POLICY_MAXIMUM_SIZE];
+        requested = max_pol ? max_pol->Parameters.Numbers.First : 10;
+        grow_only = TRUE;
+      }
+
+      if (requested == current) {
+        result = current;
+      }
+      else if (requested > current) {
+        status = mgmt_grow_containers(log, requested - current, TRUE, &result);
+        if (status == STATUS_LOG_FULL) {
+          status = STATUS_LOG_POLICY_CONFLICT;
+        }
+      }
+      else if (!grow_only) {
+        status = mgmt_shrink_containers(log, requested, &result);
+      }
+    }
+  }
+
+  log_unlock(log);
+
+  if (resulting_size) {
+    *resulting_size = result;
+  }
+
+  return status;
+}
+
+NTSTATUS NTAPI ClfsMgmtSetLogFileSize(
+  PFILE_OBJECT log_file,
+  PULONGLONG new_size,
+  PULONGLONG resulting_size,
+  PVOID completion_routine,
+  PVOID completion_data
+)
+{
+  return ClfsMgmtSetLogFileSizeAsClient(
+    log_file,
+    nullptr,
+    new_size,
+    resulting_size,
+    completion_routine,
+    completion_data
+  );
+}
+
+static ULONGLONG mgmt_growth_step(const LOG *log)
+{
+  CLFS_MGMT_POLICY *p = log->Policies[POLICY_GROWTH_RATE];
+  if (!p) {
+    return 2;
+  }
+
+  ULONG abs_growth = p->Parameters.Numbers.First;
+  ULONG rel_pct = p->Parameters.Numbers.Second;
+  if (rel_pct) {
+    ULONGLONG step = (log->ContainerCount * (ULONGLONG)rel_pct) / 100;
+    return step ? step : 1;
+  }
+
+  return abs_growth ? abs_growth : 2;
+}
+
+static CLFS_LSN mgmt_target_tail_lsn(const LOG *log)
+{
+  ULONG pct = 35;
+  ULONG abs_cnt = 0;
+  CLFS_MGMT_POLICY *p = log->Policies[POLICY_LOG_TAIL];
+  if (p) {
+    pct = p->Parameters.Numbers.First;
+    abs_cnt = p->Parameters.Numbers.Second;
+  }
+
+  ULONGLONG advance = abs_cnt;
+  if (!advance) {
+    if (pct > 100) {
+      pct = 100;
+    }
+
+    advance = (log->ContainerCount * (ULONGLONG)pct) / 100;
+  }
+
+  if (!advance) {
+    advance = 1;
+  }
+
+  ULONGLONG target = lsn_make(
+    lsn_container(log->BaseLsn) + (ULONG)advance,
+    FIRST_BLOCK
+  );
+
+  ULONGLONG last = log_last_lsn(log);
+  if (target > last) {
+    target = last;
+  }
+
+  return (CLFS_LSN){target};
+}
+
+NTSTATUS NTAPI ClfsMgmtHandleLogFileFull(PVOID cookie)
+{
+  if (!cookie) {
+    return STATUS_INVALID_PARAMETER_1;
+  }
+
+  CLIENT *client = cookie;
+  if (client->Signature != CLIENT_SIGNATURE) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  LONG expected = 0;
+  if (!__atomic_compare_exchange_n(
+        &client->HandlingFull,
+        &expected,
+        1,
+        FALSE,
+        __ATOMIC_SEQ_CST,
+        __ATOMIC_SEQ_CST
+      )) {
+    return STATUS_LOG_FULL_HANDLER_IN_PROGRESS;
+  }
+
+  LOG *log = client->Log;
+  NTSTATUS status = STATUS_SUCCESS;
+  log_lock(log);
+
+  if (log->Deleted) {
+    status = STATUS_LOG_STATE_INVALID;
+    __atomic_store_n(&client->HandlingFull, 0, __ATOMIC_SEQ_CST);
+    log_unlock(log);
+    return status;
+  }
+
+  if (log->MgmtState == 1) {
+    client->WaitingGrowth = TRUE;
+    log_unlock(log);
+    return STATUS_PENDING;
+  }
+
+  if (log->MgmtState == 2) {
+    NTSTATUS pin_status = log->MgmtPinStatus;
+    client->WaitingUnpin = TRUE;
+    __atomic_store_n(&client->HandlingFull, 0, __ATOMIC_SEQ_CST);
+    mgmt_queue_work(
+      client->File,
+      client->Registration.LogGrowthCompleteCallback,
+      client->Registration.LogGrowthCompleteCallbackData,
+      MGMT_WORK_GROWTH,
+      CLFS_LSN_NULL,
+      pin_status,
+      TRUE
+    );
+
+    log_unlock(log);
+    return STATUS_PENDING;
+  }
+
+  log->MgmtState = 1;
+  client->WaitingGrowth = TRUE;
+
+  ULONGLONG before = log->ContainerCount;
+  ULONGLONG after = before;
+  ULONGLONG min_cnt = 2;
+  CLFS_MGMT_POLICY *min_pol = log->Policies[POLICY_MINIMUM_SIZE];
+  if (min_pol && min_pol->Parameters.Numbers.First >= 2) {
+    min_cnt = min_pol->Parameters.Numbers.First;
+  }
+
+  if (!log->AutoGrowInitialized && before < min_cnt) {
+    log->AutoGrowInitialized = TRUE;
+    status = mgmt_grow_containers(log, min_cnt - before, FALSE, &after);
+  }
+
+  if (NT_SUCCESS(status) && after == before) {
+    ULONGLONG step = mgmt_growth_step(log);
+    status = mgmt_grow_containers(log, step, TRUE, &after);
+  }
+
+  if (NT_SUCCESS(status) && after > before) {
+    log->MgmtState = 0;
+    client->WaitingGrowth = FALSE;
+    __atomic_store_n(&client->HandlingFull, 0, __ATOMIC_SEQ_CST);
+    for (PLIST_ENTRY e = log->Clients.Flink; e != &log->Clients; e = e->Flink) {
+      CLIENT *c = CONTAINING_RECORD(e, CLIENT, Link);
+      if (c->WaitingGrowth) {
+        c->WaitingGrowth = FALSE;
+        __atomic_store_n(&c->HandlingFull, 0, __ATOMIC_SEQ_CST);
+        mgmt_queue_work(
+          c->File,
+          c->Registration.LogGrowthCompleteCallback,
+          c->Registration.LogGrowthCompleteCallbackData,
+          MGMT_WORK_GROWTH,
+          CLFS_LSN_NULL,
+          STATUS_SUCCESS,
+          FALSE
+        );
+      }
+    }
+
+    log_unlock(log);
+    return STATUS_SUCCESS;
+  }
+
+  if (status == STATUS_LOG_FULL) {
+    CLFS_LSN target = mgmt_target_tail_lsn(log);
+    ULONG queued = 0;
+    for (PLIST_ENTRY e = log->Clients.Flink; e != &log->Clients; e = e->Flink) {
+      CLIENT *c = CONTAINING_RECORD(e, CLIENT, Link);
+      if (c->Registration.AdvanceTailCallback) {
+        if (mgmt_queue_work(
+              c->File,
+              c->Registration.AdvanceTailCallback,
+              c->Registration.AdvanceTailCallbackData,
+              MGMT_WORK_ADVANCE_TAIL,
+              target,
+              STATUS_SUCCESS,
+              FALSE
+            )) {
+          c->TailAdvancePending = TRUE;
+          queued++;
+        }
+      }
+    }
+
+    if (queued > 0) {
+      log_unlock(log);
+      return STATUS_PENDING;
+    }
+  }
+
+  log->MgmtState = 0;
+  client->WaitingGrowth = FALSE;
+  __atomic_store_n(&client->HandlingFull, 0, __ATOMIC_SEQ_CST);
+  for (PLIST_ENTRY e = log->Clients.Flink; e != &log->Clients; e = e->Flink) {
+    CLIENT *c = CONTAINING_RECORD(e, CLIENT, Link);
+    if (c->WaitingGrowth) {
+      c->WaitingGrowth = FALSE;
+      __atomic_store_n(&c->HandlingFull, 0, __ATOMIC_SEQ_CST);
+      mgmt_queue_work(
+        c->File,
+        c->Registration.LogGrowthCompleteCallback,
+        c->Registration.LogGrowthCompleteCallbackData,
+        MGMT_WORK_GROWTH,
+        CLFS_LSN_NULL,
+        status,
+        FALSE
+      );
+    }
+  }
+
+  log_unlock(log);
+  return status;
+}
+
+NTSTATUS NTAPI ClfsMgmtTailAdvanceFailure(PVOID cookie, NTSTATUS reason)
+{
+  if (!cookie) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  CLIENT *client = cookie;
+  if (client->Signature != CLIENT_SIGNATURE) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  LOG *log = client->Log;
+  log_lock(log);
+
+  if (client->TailAdvancePending) {
+    client->TailAdvancePending = FALSE;
+    if (((ULONG)reason & 0xC0000000u) != 0xC0000000u) {
+      reason = STATUS_UNSUCCESSFUL;
+    }
+
+    if (log->MgmtState == 1) {
+      log->MgmtState = 2;
+      log->MgmtPinStatus = reason;
+      for (PLIST_ENTRY e = log->Clients.Flink;
+           e != &log->Clients;
+           e = e->Flink) {
+        CLIENT *c = CONTAINING_RECORD(e, CLIENT, Link);
+        if (c->WaitingGrowth) {
+          c->WaitingGrowth = FALSE;
+          c->WaitingUnpin = TRUE;
+          __atomic_store_n(&c->HandlingFull, 0, __ATOMIC_SEQ_CST);
+          mgmt_queue_work(
+            c->File,
+            c->Registration.LogGrowthCompleteCallback,
+            c->Registration.LogGrowthCompleteCallbackData,
+            MGMT_WORK_GROWTH,
+            CLFS_LSN_NULL,
+            reason,
+            TRUE
+          );
+        }
+      }
+    }
+  }
+
+  log_unlock(log);
+  return STATUS_SUCCESS;
+}
+
+typedef struct _CLFS_CONTAINER_INFO_ENTRY {
+  ULONG FileAttributes;
+  ULONGLONG CreationTime;
+  ULONGLONG LastAccessTime;
+  ULONGLONG LastWriteTime;
+  LONGLONG FileSize;
+  ULONG FileNameActualLength;
+  ULONG FileNameLength;
+  WCHAR FileName[260];
+  ULONG State;
+  ULONG PhysicalContainerId;
+  ULONG LogicalContainerId;
+} CLFS_CONTAINER_INFO_ENTRY;
+
+typedef struct _CLFS_SCAN_CONTEXT_IMPL {
+  ULONG NodeType;
+  ULONG NodeSize;
+  PFILE_OBJECT LogFile;
+  ULONG ContainerIndex;
+  ULONG ContainerCount;
+  ULONG ContainersReturned;
+  UCHAR ScanMode;
+  CLFS_CONTAINER_INFO_ENTRY *Containers;
+} CLFS_SCAN_CONTEXT_IMPL;
+
+typedef struct _CLFS_IO_STATS_HEADER {
+  UCHAR MajorVersion;
+  UCHAR MinorVersion;
+  UCHAR StatsClass;
+  UCHAR Pad;
+  ULONG Length;
+  ULONG TotalLength;
+} CLFS_IO_STATS_HEADER;
+
+typedef struct _CLFS_IO_STATS {
+  CLFS_IO_STATS_HEADER Header;
+  ULONGLONG CounterFlush;
+  ULONGLONG CounterFlushBytes;
+  ULONGLONG CounterMetadataFlush;
+  ULONGLONG CounterMetadataFlushBytes;
+} CLFS_IO_STATS;
+
+static volatile LONG g_clfs_module_refs = 0;
+
+NTSTATUS NTAPI ClfsInitialize(void)
+{
+  clfs_initialize();
+  __atomic_add_fetch(&g_clfs_module_refs, 1, __ATOMIC_ACQ_REL);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI ClfsFinalize(void)
+{
+  if (__atomic_load_n(&g_clfs_module_refs, __ATOMIC_ACQUIRE) > 0) {
+    __atomic_sub_fetch(&g_clfs_module_refs, 1, __ATOMIC_ACQ_REL);
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI ClfsDispatchIoRequest(PDEVICE_OBJECT device, PIRP irp)
+{
+  return clfs_dispatch(device, irp);
+}
+
+NTSTATUS NTAPI ClfsCloseAndResetLogFile(PFILE_OBJECT log_file)
+{
+  if (!log_file) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  CCB *ccb = ccb_of(log_file);
+  if (ccb && ccb->Log) {
+    LOG *log = ccb->Log;
+    log_lock(log);
+    if (!log->Deleted) {
+      log->ArchiveTailLsn = log->BaseLsn;
+    }
+    log_unlock(log);
+  }
+  return ClfsCloseLogFileObject(log_file);
+}
+
+NTSTATUS NTAPI ClfsCreateScanContext(
+  PFILE_OBJECT log_file,
+  ULONG container_count,
+  UCHAR scan_mode,
+  CLFS_SCAN_CONTEXT_IMPL *scan_ctx
+)
+{
+  if (!log_file || !scan_ctx) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb || !ccb->Log) {
+    return STATUS_INVALID_HANDLE;
+  }
+  memset(scan_ctx, 0, sizeof(*scan_ctx));
+  scan_ctx->NodeType = 0xC1F50001u;
+  scan_ctx->NodeSize = sizeof(*scan_ctx);
+  scan_ctx->LogFile = log_file;
+  scan_ctx->ContainerCount = container_count;
+  scan_ctx->ScanMode = scan_mode;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI ClfsScanLogContainers(
+  CLFS_SCAN_CONTEXT_IMPL *scan_ctx,
+  UCHAR scan_mode
+)
+{
+  if (!scan_ctx || !scan_ctx->LogFile) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  CCB *ccb = ccb_of(scan_ctx->LogFile);
+  if (!ccb || !ccb->Log) {
+    return STATUS_INVALID_HANDLE;
+  }
+  LOG *log = ccb->Log;
+  log_lock(log);
+  if (scan_mode & 0x01u) {
+    scan_ctx->ContainerIndex = 0;
+  }
+  ULONG avail = log->ContainerCount;
+  ULONG returned = 0;
+  if (scan_ctx->ContainerIndex >= avail) {
+    scan_ctx->ContainersReturned = 0;
+    log_unlock(log);
+    return STATUS_NO_MORE_ENTRIES;
+  }
+  ULONG max_out = scan_ctx->ContainerCount ? scan_ctx->ContainerCount : 1;
+  while (scan_ctx->ContainerIndex < avail && returned < max_out) {
+    CONTAINER *c = &log->Containers[scan_ctx->ContainerIndex];
+    if (scan_ctx->Containers) {
+      CLFS_CONTAINER_INFO_ENTRY *dst = &scan_ctx->Containers[returned];
+      memset(dst, 0, sizeof(*dst));
+      dst->FileSize = (LONGLONG)log->ContainerSize;
+      dst->PhysicalContainerId = scan_ctx->ContainerIndex;
+      dst->LogicalContainerId = c->LogicalId;
+      dst->State = c->File ? 4u : 1u;
+      if (c->Name.Buffer && c->Name.Length) {
+        ULONG bytes = c->Name.Length;
+        ULONG cap = (ULONG)(sizeof(dst->FileName) - sizeof(WCHAR));
+        if (bytes > cap) {
+          bytes = cap;
+        }
+        memcpy(dst->FileName, c->Name.Buffer, bytes);
+        dst->FileNameLength = bytes;
+        dst->FileNameActualLength = c->Name.Length;
+      }
+    }
+    scan_ctx->ContainerIndex++;
+    returned++;
+  }
+  scan_ctx->ContainersReturned = returned;
+  log_unlock(log);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI ClfsGetIoStatistics(
+  PFILE_OBJECT log_file,
+  PVOID stats_buf,
+  ULONG stats_len,
+  ULONG stats_class,
+  PULONG actual_len_out
+)
+{
+  (void)stats_class;
+  if (!log_file || !stats_buf || stats_len < sizeof(CLFS_IO_STATS)) {
+    if (actual_len_out) {
+      *actual_len_out = sizeof(CLFS_IO_STATS);
+    }
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb || !ccb->Log) {
+    return STATUS_INVALID_HANDLE;
+  }
+  LOG *log = ccb->Log;
+  CLFS_IO_STATS *st = (CLFS_IO_STATS *)stats_buf;
+  memset(st, 0, sizeof(*st));
+  st->Header.MajorVersion = 1;
+  st->Header.Length = sizeof(*st);
+  st->Header.TotalLength = sizeof(*st);
+  log_lock(log);
+  st->CounterFlush = log->FlushedSequence;
+  st->CounterFlushBytes = log->FlushedSequence * 512ull;
+  st->CounterMetadataFlush = log->MetaSequence;
+  st->CounterMetadataFlushBytes = log->MetaSequence * 512ull;
+  log_unlock(log);
+  if (actual_len_out) {
+    *actual_len_out = sizeof(*st);
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI ClfsSetLogFileInformation(
+  PFILE_OBJECT log_file,
+  ULONG info_class,
+  PVOID info_buf,
+  ULONG info_len
+)
+{
+  if (!log_file || !info_buf || !info_len) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  CCB *ccb = ccb_of(log_file);
+  if (!ccb || !ccb->Log) {
+    return STATUS_INVALID_HANDLE;
+  }
+  LOG *log = ccb->Log;
+  log_lock(log);
+  NTSTATUS status = STATUS_SUCCESS;
+  if (log->Deleted) {
+    status = STATUS_LOG_STATE_INVALID;
+  }
+  else if (info_class == 0 && info_len >= sizeof(CLFS_INFORMATION)) {
+    const CLFS_INFORMATION *ci = (const CLFS_INFORMATION *)info_buf;
+    if (ci->MinArchiveTailLsn.Value != 0) {
+      log->ArchiveTailLsn = ci->MinArchiveTailLsn.Value;
+    }
+  }
+  log_unlock(log);
+  return status;
+}
+
+static PVOID g_clfs_mgmt_support_iface[4] = {
+  (PVOID)ClfsMgmtRegisterManagedClient,
+  (PVOID)ClfsMgmtDeregisterManagedClient,
+  (PVOID)ClfsMgmtInstallPolicy,
+  (PVOID)ClfsMgmtQueryPolicy,
+};
+
+static PVOID g_clfs_observable_iface[2] = {
+  (PVOID)ClfsQueryLogFileInformation,
+  (PVOID)ClfsGetIoStatistics,
+};
+
+NTSTATUS NTAPI ClfsGetManagementSupportInterface(PVOID *iface_out)
+{
+  if (!iface_out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *iface_out = g_clfs_mgmt_support_iface;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI ClfsGetObservableInterface(PVOID *iface_out)
+{
+  if (!iface_out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *iface_out = g_clfs_observable_iface;
+  return STATUS_SUCCESS;
+}
 
 NTSTATUS NTAPI DllInitialize(PUNICODE_STRING registry)
 {
-    (void)registry;
-    clfs_initialize();
-    return STATUS_SUCCESS;
+  (void)registry;
+  return ClfsInitialize();
 }
 
 NTSTATUS NTAPI DllUnload(void)
 {
-    return STATUS_SUCCESS;
+  return ClfsFinalize();
 }
 
 /* the device of the logs, and the name LOG: that leads to it, as DriverEntry of CLFS makes them. */

@@ -485,19 +485,121 @@ NTSTATUS NTAPI CiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCHAR
                                   thumbprint, thumbprint_size, thumbprint_algorithm);
 }
 
-NTSTATUS NTAPI CiFindPageHashesInCatalog(PVOID a1, PVOID a2, PVOID a3, PVOID a4, PVOID a5, PVOID a6, PVOID a7)
+NTSTATUS NTAPI CiFindPageHashesInCatalog(
+  PVOID first_page_hash,
+  ULONG page_hash_len,
+  ULONG hash_alg,
+  ULONG flags,
+  PVOID *hashes_out,
+  PULONG hashes_len_out,
+  PVOID policy_info
+)
 {
-    return STATUS_NOT_FOUND_;
-}
-
-NTSTATUS NTAPI CiFindPageHashesInSignedFile(PVOID a1, PVOID a2, PVOID a3, PVOID a4, PVOID a5, PVOID a6, PVOID a7)
-{
-    return STATUS_NOT_FOUND_;
-}
-
-NTSTATUS NTAPI CiGetPKCS7DigestIdx(PVOID a1, PVOID a2, PVOID a3, PVOID a4)
-{
+  if (!first_page_hash || !page_hash_len) {
     return STATUS_INVALID_PARAMETER_;
+  }
+  if (hashes_out) {
+    *hashes_out = nullptr;
+  }
+  if (hashes_len_out) {
+    *hashes_len_out = 0;
+  }
+  if (g_verify_hash_in_catalog) {
+    NTSTATUS st = g_verify_hash_in_catalog(
+      first_page_hash,
+      page_hash_len,
+      hash_alg,
+      FALSE,
+      flags,
+      0,
+      policy_info,
+      nullptr,
+      nullptr,
+      nullptr
+    );
+    if (!NT_SUCCESS(st)) {
+      return st;
+    }
+  }
+  return STATUS_NOT_FOUND_;
+}
+
+NTSTATUS NTAPI CiFindPageHashesInSignedFile(
+  PVOID first_page_hash,
+  ULONG page_hash_len,
+  ULONG hash_alg,
+  PVOID cert_buf,
+  ULONG cert_len,
+  PVOID *hashes_out,
+  PULONG hashes_len_out
+)
+{
+  if (!first_page_hash || !page_hash_len || !cert_buf || !cert_len) {
+    return STATUS_INVALID_PARAMETER_;
+  }
+  if (hashes_out) {
+    *hashes_out = nullptr;
+  }
+  if (hashes_len_out) {
+    *hashes_len_out = 0;
+  }
+  if (g_check_signed_file) {
+    NTSTATUS st = g_check_signed_file(
+      first_page_hash,
+      page_hash_len,
+      hash_alg,
+      cert_buf,
+      cert_len,
+      nullptr,
+      nullptr,
+      nullptr
+    );
+    if (!NT_SUCCESS(st)) {
+      return st;
+    }
+  }
+  return STATUS_NOT_FOUND_;
+}
+
+NTSTATUS NTAPI CiGetPKCS7DigestIdx(
+  const UCHAR *pkcs7,
+  ULONG pkcs7_len,
+  PULONG digest_offset,
+  PULONG digest_len
+)
+{
+  if (!pkcs7 || pkcs7_len < 16 || !digest_offset || !digest_len) {
+    return STATUS_INVALID_PARAMETER_;
+  }
+  if (pkcs7[0] != 0x30) {
+    return STATUS_INVALID_PARAMETER_;
+  }
+  static const UCHAR oid_sha256[9] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01
+  };
+  for (ULONG i = 0; i + sizeof(oid_sha256) + 2 < pkcs7_len; i++) {
+    if (pkcs7[i] != 0x06 || pkcs7[i + 1] != sizeof(oid_sha256)) {
+      continue;
+    }
+    BOOLEAN eq = TRUE;
+    for (ULONG k = 0; k < sizeof(oid_sha256); k++) {
+      if (pkcs7[i + 2 + k] != oid_sha256[k]) {
+        eq = FALSE;
+        break;
+      }
+    }
+    if (!eq) {
+      continue;
+    }
+    for (ULONG j = i + 2 + sizeof(oid_sha256); j + 34 <= pkcs7_len; j++) {
+      if (pkcs7[j] == 0x04 && pkcs7[j + 1] == 32) {
+        *digest_offset = j + 2;
+        *digest_len = 32;
+        return STATUS_SUCCESS;
+      }
+    }
+  }
+  return STATUS_NOT_FOUND_;
 }
 
 /* frees a PolicyInfo block allocated by CiValidateFileObject, matching MincryptFreePolicyInfo in ci.dll. */

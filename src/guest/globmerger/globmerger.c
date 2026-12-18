@@ -453,6 +453,67 @@ NTSTATUS NTAPI CompositefsSetBootInformation(PVOID loader_block)
     return STATUS_SUCCESS;
 }
 
+NTSTATUS NTAPI CimfsMountBootVolume2(
+  PVOID loader_block,
+  PUNICODE_STRING volume,
+  PVOID reserved
+)
+{
+  (void)reserved;
+  return CimfsMountBootVolume(loader_block, volume);
+}
+
+NTSTATUS NTAPI CompositefsGetBootLayers(
+  PVOID *layers_out,
+  PULONG count_out
+)
+{
+  if (!layers_out || !count_out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *layers_out = nullptr;
+  *count_out = 0;
+
+  COMPOSITE_LAYERS *cur = g_layers;
+  if (!cur) {
+    return g_status < 0 ? g_status : STATUS_NOT_FOUND;
+  }
+
+  SIZE_T bytes = (SIZE_T)cur->Count * sizeof(COMPOSITE_LAYER);
+  COMPOSITE_LAYER *copy = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, bytes ? bytes : 1, GLOB_TAG
+  );
+  if (!copy) {
+    return STATUS_NO_MEMORY;
+  }
+  if (bytes) {
+    memcpy(copy, cur->Layers, bytes);
+  }
+  *layers_out = copy;
+  *count_out = cur->Count;
+  return STATUS_SUCCESS;
+}
+
+void NTAPI CompositefsFreeBootLayers(PVOID layers)
+{
+  if (layers) {
+    ExFreePoolWithTag(layers, GLOB_TAG);
+  }
+}
+
+NTSTATUS NTAPI CompositefsMountBootLayers(
+  PVOID volume_context,
+  PVOID mount_params
+)
+{
+  (void)volume_context;
+  (void)mount_params;
+  if (!g_layers) {
+    return g_status < 0 ? g_status : STATUS_NOT_FOUND;
+  }
+  return STATUS_SUCCESS;
+}
+
 NTSTATUS NTAPI DllInitialize(PUNICODE_STRING registry)
 {
     (void)registry;

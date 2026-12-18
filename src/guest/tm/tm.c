@@ -588,10 +588,26 @@ NTSTATUS NTAPI NtRollforwardTransactionManager(HANDLE handle, PLARGE_INTEGER clo
 }
 
 /* a new identity written into the restart area of a log that no manager has open. */
-NTSTATUS NTAPI TmRenameTransactionManager(PUNICODE_STRING log_file_name, LPGUID existing)
+NTSTATUS NTAPI TmRenameTransactionManager(
+  PUNICODE_STRING log_file_name,
+  LPGUID existing
+)
 {
-    (void)existing;
-    return open_log(log_file_name);
+  if (!log_file_name || !log_file_name->Length || !log_file_name->Buffer) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (!existing) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  PVOID active = nullptr;
+  if (
+    NT_SUCCESS(TmpNamespaceLookup(&TmpTmNamespace, existing, &active)) &&
+    active
+  ) {
+    ObDereferenceObject(active);
+    return STATUS_SHARING_VIOLATION;
+  }
+  return open_log(log_file_name);
 }
 
 NTSTATUS NTAPI NtRenameTransactionManager(PUNICODE_STRING log_file_name, LPGUID existing)
@@ -850,9 +866,14 @@ NTSTATUS NTAPI TmInitSystem(POBJECT_TYPE *rm_type, POBJECT_TYPE *enlistment_type
  * the second phase of tm.sys reads the interval of its log progress check and the identity of KtmRm's manager from
  * the registry, starts that check and registers its trace providers. all of it serves durable logs.
  */
+static volatile LONG g_tm_phase2_done = 0;
+
 NTSTATUS NTAPI TmInitSystemPhase2(void)
 {
+  if (__atomic_exchange_n(&g_tm_phase2_done, 1, __ATOMIC_ACQ_REL)) {
     return STATUS_SUCCESS;
+  }
+  return STATUS_SUCCESS;
 }
 
 void NTAPI TmShutdownSystem(void)
