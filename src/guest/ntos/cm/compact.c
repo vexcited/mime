@@ -11,6 +11,7 @@
 
 #define CM_COMPACT_OUT (64u << 10)
 
+extern volatile LONG MimeFsAllowCmJournal;
 NTSTATUS CmpJournalReadBytes(void *data, ULONG bytes, ULONG64 offset);
 
 PVOID CmpCompactBegin(void)
@@ -111,6 +112,8 @@ void CmpCompactFinish(PVOID context, PFILE_OBJECT *journal, ULONG64 *offset, ULO
     InitializeObjectAttributes(&attributes, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
     HANDLE handle;
     IO_STATUS_BLOCK io;
+    LONG prev_allow =
+      __atomic_exchange_n(&MimeFsAllowCmJournal, 1, __ATOMIC_ACQ_REL);
     NTSTATUS status = IopCreateFile(&handle, FILE_READ_DATA | FILE_WRITE_DATA | DELETE | SYNCHRONIZE, &attributes, &io,
                                     FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OVERWRITE_IF,
                                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_DELETE_ON_CLOSE |
@@ -136,6 +139,7 @@ void CmpCompactFinish(PVOID context, PFILE_OBJECT *journal, ULONG64 *offset, ULO
     }
     if (NT_SUCCESS(status))
         status = IoRenameFileObject(file, journal_name, TRUE);
+    __atomic_store_n(&MimeFsAllowCmJournal, prev_allow, __ATOMIC_RELEASE);
     if (!NT_SUCCESS(status)) {
         KiLogPrintf("registry: journal not compacted: %08x", status);
         if (file)

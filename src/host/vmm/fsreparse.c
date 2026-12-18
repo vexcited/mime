@@ -354,8 +354,11 @@ static bool directory_is_empty(const char *path)
         return false;
     struct dirent *e;
     bool empty = true;
-    while (empty && (e = readdir(d)))
-        empty = !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..");
+  while (empty && (e = readdir(d))) {
+    empty = !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") ||
+            strncmp(e->d_name, ".wintmp-", 8) == 0 ||
+            strncmp(e->d_name, ".mimelink-", 10) == 0;
+  }
     closedir(d);
     return empty;
 }
@@ -402,8 +405,9 @@ uint64_t mime_fs_reparse_set(MimeVm *vm, MimeFsHandle *fh, uint64_t pa)
     char *slash = strrchr(temporary, '/');
     if (!slash)
         return MIME_HC_STATUS_INVALID;
-    snprintf(slash + 1, sizeof(temporary) - (size_t)(slash + 1 - temporary), ".mimelink-%d-%u", (int)getpid(),
-             __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED));
+  snprintf(slash + 1, sizeof(temporary) - (size_t)(slash + 1 - temporary),
+           ".wintmp-%d-%u", (int)getpid(),
+           __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED));
     mime_fswatch_self(temporary, MIME_FSWATCH_CREATE);
     if (symlink(text, temporary) != 0) {
         int error = errno;

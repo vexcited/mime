@@ -364,7 +364,13 @@ PDEVICE_OBJECT NTAPI IoGetDeviceAttachmentBaseRef(PDEVICE_OBJECT device)
 
 PDEVICE_OBJECT NTAPI IoGetRelatedDeviceObject(PFILE_OBJECT file)
 {
-    return IoGetAttachedDevice(file->DeviceObject);
+  PDEVICE_OBJECT dev = file->DeviceObject;
+  if (file->Vpb && file->Vpb->DeviceObject)
+    dev = file->Vpb->DeviceObject;
+  else if (dev && dev->Vpb && (dev->Vpb->Flags & 1u) &&
+           dev->Vpb->DeviceObject)
+    dev = dev->Vpb->DeviceObject;
+  return dev ? IoGetAttachedDevice(dev) : nullptr;
 }
 
 PIRP NTAPI IoAllocateIrp(CCHAR stack_size, BOOLEAN charge_quota)
@@ -811,6 +817,8 @@ static NTSTATUS parse_device(PVOID object, PVOID type, ULONG attributes, PUNICOD
     file->Type = IO_TYPE_FILE;
     file->Size = sizeof(FILE_OBJECT);
     file->DeviceObject = device;
+    if (device->Vpb && (device->Vpb->Flags & 1u) && device->Vpb->DeviceObject)
+      file->Vpb = device->Vpb;
     file->RelatedFileObject = op->RelatedFile;
     if (op->RelatedFile)
         ObReferenceObject(op->RelatedFile);
@@ -1185,8 +1193,10 @@ void IoInitialize(void)
     if (!NT_SUCCESS(status))
         KiLogPrintf("file system failed to start: %08x", status);
     ObCreateSymbolicLink(L"\\GLOBAL??\\C:", L"\\Device\\HarddiskVolume1");
-    ObCreateSymbolicLink(L"\\GLOBAL??\\PhysicalDrive0", L"\\Device\\Harddisk0");
-    ObCreateSymbolicLink(L"\\GLOBAL??\\SystemRoot", L"\\Device\\HarddiskVolume1\\Windows");
+    ObCreateSymbolicLink(L"\\GLOBAL??\\PhysicalDrive0",
+                         L"\\Device\\Harddisk0\\DR0");
+    ObCreateSymbolicLink(L"\\GLOBAL??\\SystemRoot",
+                         L"\\Device\\HarddiskVolume1\\Windows");
     IopInitializeDrives();
     IopInitializeMountManager();
 }

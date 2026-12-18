@@ -187,9 +187,12 @@ static NTSTATUS replay(PVOID *compact)
     return STATUS_SUCCESS;
 }
 
+extern volatile LONG MimeFsAllowCmJournal;
+
 void CmpJournalInitialize(void)
 {
     CmpJournalSkippedCount = 0;
+    __atomic_store_n(&MimeFsAllowCmJournal, 1, __ATOMIC_RELEASE);
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\Windows\\System32\\config\\registry.journal");
     OBJECT_ATTRIBUTES attributes;
     InitializeObjectAttributes(&attributes, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
@@ -233,6 +236,7 @@ void CmpJournalInitialize(void)
             KiLogPrintf("registry: journal cannot be emptied: %08x", emptied);
         }
     }
+    __atomic_store_n(&MimeFsAllowCmJournal, 0, __ATOMIC_RELEASE);
 }
 
 void CmpJournalEnable(void)

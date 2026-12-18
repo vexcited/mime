@@ -334,14 +334,118 @@ static bool build_host_path(MimeVm *vm, uint32_t volume, const uint16_t *path,
 
 static void sd_memory_forget(const struct stat *st);
 
-static bool is_private_registry(MimeVm *vm, const char *path)
+static bool is_legacy_journal_name(const char *rel)
+{
+  return !strcasecmp(rel, "/Windows/System32/config/registry.journal") ||
+         !strcasecmp(rel, "/Windows/System32/config/registry.journal.new");
+}
+
+static bool is_legacy_journal_path(MimeVm *vm, const char *path)
 {
   size_t n = strlen(vm->paths->drive_c);
-  if (strncmp(path, vm->paths->drive_c, n) != 0)
+  if (!n || strncmp(path, vm->paths->drive_c, n) != 0)
     return false;
-  const char *name = path + n;
-  return !strcasecmp(name, "/Windows/System32/config/registry.journal") ||
-         !strcasecmp(name, "/Windows/System32/config/registry.journal.new");
+  return is_legacy_journal_name(path + n);
+}
+
+static bool is_private_registry(MimeVm *vm, const char *path)
+{
+  if (is_legacy_journal_path(vm, path))
+    return true;
+  size_t sn = strlen(vm->paths->state);
+  if (!sn || strncmp(path, vm->paths->state, sn) != 0)
+    return false;
+  const char *name = path + sn;
+  return !strcasecmp(name, "/registry.journal") ||
+         !strcasecmp(name, "/registry.journal.new");
+}
+
+static void migrate_legacy_journal(MimeVm *vm, const char *state_path)
+{
+  struct stat st;
+  if (lstat(state_path, &st) == 0) {
+    char stale[MIME_PATH_MAX];
+    snprintf(stale, sizeof(stale),
+             "%s/Windows/System32/config/registry.journal",
+             vm->paths->drive_c);
+    match_case(stale, strlen(vm->paths->drive_c));
+    unlink(stale);
+    snprintf(stale, sizeof(stale),
+             "%s/Windows/System32/config/registry.journal.new",
+             vm->paths->drive_c);
+    match_case(stale, strlen(vm->paths->drive_c));
+    unlink(stale);
+    return;
+  }
+  char legacy[MIME_PATH_MAX];
+  snprintf(legacy, sizeof(legacy),
+           "%s/Windows/System32/config/registry.journal",
+           vm->paths->drive_c);
+  match_case(legacy, strlen(vm->paths->drive_c));
+  if (lstat(legacy, &st) != 0 || !S_ISREG(st.st_mode))
+    return;
+  if (rename(legacy, state_path) == 0)
+    return;
+  int src = open(legacy, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (src < 0)
+    return;
+  char tmp[MIME_PATH_MAX];
+  snprintf(tmp, sizeof(tmp), "%s/registry.journal.mig", vm->paths->state);
+  int dst = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+                 0600);
+  if (dst < 0) {
+    close(src);
+    return;
+  }
+  bool ok = true;
+  char buf[16384];
+  ssize_t r;
+  while ((r = read(src, buf, sizeof(buf))) > 0) {
+    ssize_t off = 0;
+    while (off < r) {
+      ssize_t w = write(dst, buf + off, (size_t)(r - off));
+      if (w <= 0) {
+        ok = false;
+        break;
+      }
+      off += w;
+    }
+    if (!ok)
+      break;
+  }
+  if (r < 0 || fsync(dst) != 0)
+    ok = false;
+  close(dst);
+  close(src);
+  if (ok && rename(tmp, state_path) == 0)
+    unlink(legacy);
+  else
+    unlink(tmp);
+}
+
+static bool redirect_private_registry(MimeVm *vm, uint32_t volume, char *path,
+                                      size_t size, size_t *root_len, int *depth)
+{
+  if (volume != MIME_FS_VOLUME_SYSTEM || !vm->paths->state[0])
+    return false;
+  size_t n = strlen(vm->paths->drive_c);
+  if (!n || strncmp(path, vm->paths->drive_c, n) != 0)
+    return false;
+  const char *rel = path + n;
+  bool is_main = !strcasecmp(rel, "/Windows/System32/config/registry.journal");
+  bool is_new =
+    !strcasecmp(rel, "/Windows/System32/config/registry.journal.new");
+  if (!is_main && !is_new)
+    return false;
+  char moved[MIME_PATH_MAX];
+  snprintf(moved, sizeof(moved), "%s/%s", vm->paths->state,
+           is_main ? "registry.journal" : "registry.journal.new");
+  if (is_main)
+    migrate_legacy_journal(vm, moved);
+  mime_strlcpy(path, moved, size);
+  *root_len = strlen(vm->paths->state);
+  *depth = 1;
+  return true;
 }
 
 /*
@@ -439,17 +543,25 @@ static void free_handle(MimeVm *vm, uint64_t h)
 }
 
 /* windows refuses to mark a directory that still has entries for deletion. */
+static bool is_internal_temp(const char *name)
+{
+  return strncmp(name, ".wintmp-", 8) == 0 ||
+         strncmp(name, ".mimelink-", 10) == 0;
+}
+
 static bool dir_empty(const char *path)
 {
-    DIR *d = opendir(path);
-    if (!d)
-        return true;
-    struct dirent *e;
-    bool empty = true;
-    while (empty && (e = readdir(d)))
-        empty = !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..");
-    closedir(d);
-    return empty;
+  DIR *d = opendir(path);
+  if (!d)
+    return true;
+  struct dirent *e;
+  bool empty = true;
+  while (empty && (e = readdir(d))) {
+    empty = !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") ||
+            is_internal_temp(e->d_name);
+  }
+  closedir(d);
+  return empty;
 }
 
 /*
@@ -823,6 +935,8 @@ static uint64_t fs_open(MimeVm *vm, MimeFsOpen *req)
                          sizeof(path), &root_len, &depth, &prefix_comps,
                          &is_profile))
         return MIME_HC_STATUS_INVALID;
+    redirect_private_registry(vm, req->volume, path, sizeof(path), &root_len,
+                              &depth);
 #ifdef __linux__
     /*
      * single-syscall fast path for exact-case, symlink-free existing opens and stat-only probes: RESOLVE_NO_SYMLINKS
@@ -1286,7 +1400,8 @@ static void load_dir(MimeVm *vm, MimeFsHandle *fh, const uint16_t *pat,
   uint32_t count = 0;
   struct dirent *e;
   while ((e = readdir(dir))) {
-    if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+    if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0 ||
+        is_internal_temp(e->d_name))
       continue;
     uint16_t wname[256];
     uint32_t wlen = (uint32_t)mime_utf8_to_utf16(
@@ -1306,6 +1421,8 @@ static void load_dir(MimeVm *vm, MimeFsHandle *fh, const uint16_t *pat,
       continue;
     char full[MIME_PATH_MAX];
     mime_path_join(full, sizeof(full), fh->host_path, e->d_name);
+    if (fh->volume == MIME_FS_VOLUME_SYSTEM && is_legacy_journal_path(vm, full))
+      continue;
     append_dirent(&entries, &count, &capacity, &st, full, e->d_name, wname,
                   wlen);
   }
@@ -1685,7 +1802,16 @@ static uint64_t fs_rename(MimeVm *vm, const uint64_t a[8])
     if (lstat(src->host_path, &from) != 0)
         return errno_status(errno);
     char target[MIME_PATH_MAX], found[1024] = "";
+    if (src->volume == MIME_FS_VOLUME_SYSTEM &&
+        is_private_registry(vm, src->host_path) && vm->paths->state[0]) {
+      dir_path = vm->paths->state;
+    }
     mime_path_join(target, sizeof(target), dir_path, leaf);
+    if (src->volume == MIME_FS_VOLUME_SYSTEM &&
+        !is_private_registry(vm, src->host_path) &&
+        is_legacy_journal_path(vm, target)) {
+      return MIME_HC_STATUS_ACCESS_DENIED;
+    }
     struct stat there;
     bool exists = lstat(target, &there) == 0;
     /* a case-insensitive host finds another file under the new spelling too, so its own is looked up. */

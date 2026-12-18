@@ -324,7 +324,8 @@ static void storage(void)
 
     device(disk, parent, L"Disk drive", hwids, L"SCSI\\Disk\0SCSI\\RAW\0", L"DiskDrive", DISK_CLASS,
            L"(Standard disk drives)", L"disk", friendly);
-    interfaces(disk, L"\\Device\\Harddisk0", IF_DISK, nullptr, nullptr, nullptr);
+    interfaces(disk, L"\\Device\\Harddisk0\\DR0", IF_DISK, nullptr, nullptr,
+               nullptr);
     GUID disk_guid;
     MimeGptDiskGuid(d, (uint8_t *)&disk_guid);
     for (ULONG n = 1; n <= 2; n++) {

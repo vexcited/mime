@@ -145,7 +145,8 @@ static void walk(Search *s, const char *path, int depth)
     char **below = nullptr;
     uint32_t below_count = 0, below_capacity = 0;
     while (!done(s) && (e = readdir(dir))) {
-        if (is_dot(e->d_name))
+        if (is_dot(e->d_name) || strncmp(e->d_name, ".wintmp-", 8) == 0 ||
+            strncmp(e->d_name, ".mimelink-", 10) == 0)
             continue;
         if (s->budget)
             s->budget--;
@@ -484,8 +485,10 @@ static bool dir_is_empty(const char *path)
         return true;
     struct dirent *e;
     bool empty = true;
-    while (empty && (e = readdir(d)))
-        empty = is_dot(e->d_name);
+    while (empty && (e = readdir(d))) {
+        empty = is_dot(e->d_name) || strncmp(e->d_name, ".wintmp-", 8) == 0 ||
+                strncmp(e->d_name, ".mimelink-", 10) == 0;
+    }
     closedir(d);
     return empty;
 }
@@ -609,7 +612,8 @@ uint64_t mime_fs_link(MimeVm *vm, MimeFsHandle *src, MimeFsHandle *dir, const ch
             return MIME_HC_STATUS_ACCESS_DENIED;
         static uint32_t counter;
         char temporary[MIME_PATH_MAX];
-        snprintf(temporary, sizeof(temporary), "%s/.mimelink-%d-%u", dir_path, (int)getpid(),
+        snprintf(temporary, sizeof(temporary), "%s/.wintmp-%d-%u", dir_path,
+                 (int)getpid(),
                  __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED));
         mime_fswatch_self(temporary, MIME_FSWATCH_CREATE);
         if (link(src->host_path, temporary) != 0) {
