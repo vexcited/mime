@@ -664,19 +664,59 @@ BOOLEAN MiUserShadowIsHiddenVa(PEPROCESS process, ULONG_PTR va);
 void MiUserShadowSanitizeUserStackRead(PEPROCESS process, ULONG_PTR base_va,
                                        PVOID kernel_buf, SIZE_T size);
 
-static BOOLEAN is_hidden_physical(ULONG64 pa)
+static BOOLEAN pa_in_range(ULONG64 pa, ULONG64 base, ULONG64 len)
+{
+  if (!base || !len)
+    return FALSE;
+  ULONG64 aligned_base = base & ~(ULONG64)(PAGE_SIZE - 1);
+  ULONG64 end = ROUND_TO_PAGES(base + len);
+  return end > aligned_base && pa >= aligned_base && pa < end;
+}
+
+BOOLEAN MiIsHiddenPhysical(ULONG64 pa)
 {
   if (!HalBootInfo)
     return FALSE;
   if (HalIsRomPhysical(pa))
     return TRUE;
-  ULONG64 boot_pa = HalPhysicalOf(HalBootInfo) & ~(ULONG64)(PAGE_SIZE - 1);
-  if (boot_pa && pa >= boot_pa && pa < boot_pa + PAGE_SIZE)
+  if (HalBootInfo->rom_size &&
+      pa_in_range(pa, MIME_ROM_BASE, HalBootInfo->rom_size))
     return TRUE;
-  if (HalBootInfo->kernel_phys && HalBootInfo->kernel_size &&
-      pa >= HalBootInfo->kernel_phys &&
-      pa - HalBootInfo->kernel_phys < HalBootInfo->kernel_size)
+  ULONG64 boot_pa = HalPhysicalOf(HalBootInfo);
+  ULONG64 boot_len = HalBootInfo->size > sizeof(MimeBootInfo)
+                       ? HalBootInfo->size
+                       : sizeof(MimeBootInfo);
+  if (pa_in_range(pa, boot_pa, boot_len))
     return TRUE;
+  if (pa_in_range(pa, HalBootInfo->shared_phys, sizeof(MimeSharedPage)))
+    return TRUE;
+  if (HalBootInfo->firmware_phys) {
+    ULONG64 fw_len = HalBootInfo->firmware_size ? HalBootInfo->firmware_size
+                                                : PAGE_SIZE;
+    if (pa_in_range(pa, HalBootInfo->firmware_phys, fw_len))
+      return TRUE;
+  }
+  if (pa_in_range(pa, HalBootInfo->kernel_phys, HalBootInfo->kernel_size))
+    return TRUE;
+  if (MiIsBackingImagePhysical(pa))
+    return TRUE;
+  return FALSE;
+}
+
+BOOLEAN MiIsHiddenPhysicalRange(ULONG64 pa, SIZE_T size)
+{
+  if (!HalBootInfo || !size)
+    return FALSE;
+  if (pa + size < pa)
+    return TRUE;
+  ULONG64 start = pa & ~(ULONG64)(PAGE_SIZE - 1);
+  ULONG64 end = ROUND_TO_PAGES(pa + size);
+  if (end < start)
+    return TRUE;
+  for (ULONG64 cur = start; cur < end; cur += PAGE_SIZE) {
+    if (MiIsHiddenPhysical(cur))
+      return TRUE;
+  }
   return FALSE;
 }
 
@@ -700,7 +740,7 @@ static NTSTATUS mm_copy_memory_impl(PVOID target, ULONG64 source, SIZE_T size,
     ULONG64 ram_end = ram_base + HalBootInfo->ram_size;
     for (SIZE_T done = 0; done < size;) {
       ULONG64 pa = source + done;
-      if (is_hidden_physical(pa))
+      if (MiIsHiddenPhysical(pa))
         return done ? STATUS_PARTIAL_COPY : STATUS_INVALID_ADDRESS;
       SIZE_T chunk = PAGE_SIZE - (pa & (PAGE_SIZE - 1));
       if (chunk > size - done)
@@ -746,8 +786,22 @@ static NTSTATUS mm_copy_memory_impl(PVOID target, ULONG64 source, SIZE_T size,
       MiUserShadowSanitizeUserStackRead(proc, va, (PUCHAR)target + done, chunk);
     }
     else {
+      PKLDR_DATA_TABLE_ENTRY mod = MiLookupModule(va);
+      if (mod && (mod == MiBackingKernelModule() || MiIsBackingModule(mod)))
+        return done ? STATUS_PARTIAL_COPY : STATUS_ACCESS_VIOLATION;
+      if (va >= MIME_KVA_PHYSMAP && va < MIME_KVA_PHYSMAP + 0x8000000000ull) {
+        ULONG64 phys_va = va - MIME_KVA_PHYSMAP;
+        if (MiIsHiddenPhysical(phys_va) ||
+            (HalBootInfo &&
+             (phys_va < HalBootInfo->first_free_phys ||
+              phys_va >= HalBootInfo->ram_base + HalBootInfo->ram_size)))
+          return done ? STATUS_PARTIAL_COPY : STATUS_ACCESS_VIOLATION;
+      }
       if (!MmIsAddressValid((PVOID)va) &&
           !(va >= MIME_KVA_KERNEL && MiSystemImageFault(va)))
+        return done ? STATUS_PARTIAL_COPY : STATUS_ACCESS_VIOLATION;
+      LARGE_INTEGER pa = MmGetPhysicalAddress((PVOID)va);
+      if (pa.QuadPart && MiIsHiddenPhysical((ULONG64)pa.QuadPart))
         return done ? STATUS_PARTIAL_COPY : STATUS_ACCESS_VIOLATION;
       memcpy((PUCHAR)target + done, (PVOID)va, chunk);
     }
@@ -767,6 +821,8 @@ static PVOID map_io_attrs(ULONG64 address, SIZE_T size, ULONG64 attrs)
 {
   if (!size || address + size < address || address + size > (1ULL << 48) ||
       size > (SIZE_T)0x10000u * PAGE_SIZE)
+    return nullptr;
+  if (MiIsHiddenPhysicalRange(address, size))
     return nullptr;
   SIZE_T pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(address, size);
   if (!pages || pages > 0x10000u)
@@ -883,7 +939,7 @@ PPHYSICAL_MEMORY_RANGE NTAPI MmGetPhysicalMemoryRangesEx2(PVOID partition, ULONG
 PVOID NTAPI MmGetVirtualForPhysical(LARGE_INTEGER address)
 {
   ULONG64 pa = (ULONG64)address.QuadPart;
-  if (is_hidden_physical(pa))
+  if (MiIsHiddenPhysical(pa))
     return nullptr;
   PMMPFN pfn = MiGetPfn(pa);
 #ifdef __x86_64__
@@ -1508,41 +1564,137 @@ KAFFINITY NTAPI KeQueryGroupAffinity(USHORT group)
  * turn, and the barrier lets the last processor through as the one windows lets through.
  */
 typedef struct GENERIC_CALL {
-    LONG Index;
-    LONG Count;
-    volatile LONG Pending;
+  volatile LONG Pending;
+  LONG Count;
+  volatile LONG BarrierCount;
+  volatile ULONG BarrierSense;
 } GENERIC_CALL;
+
+static FAST_MUTEX g_generic_dpc_lock;
+static volatile LONG g_generic_dpc_init;
 
 void NTAPI KeSetTargetProcessorDpc(PRKDPC dpc, CCHAR number);
 
+static void generic_dpc_lock_init(void)
+{
+  if (__atomic_load_n(&g_generic_dpc_init, __ATOMIC_ACQUIRE) == 2)
+    return;
+  LONG expected = 0;
+  if (__atomic_compare_exchange_n(&g_generic_dpc_init, &expected, 1, FALSE,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    ExInitializeFastMutex(&g_generic_dpc_lock);
+    __atomic_store_n(&g_generic_dpc_init, 2, __ATOMIC_RELEASE);
+  }
+  else {
+    while (__atomic_load_n(&g_generic_dpc_init, __ATOMIC_ACQUIRE) != 2)
+      KiPause();
+  }
+}
+
 void NTAPI KeGenericCallDpc(PKDEFERRED_ROUTINE routine, PVOID context)
 {
-    PKTHREAD thread = KiCurrentThread();
-    ULONG64 saved = thread->Affinity;
-    GENERIC_CALL call = {0, (LONG)KeNumberProcessors, (LONG)KeNumberProcessors};
-    for (ULONG i = 0; i < KeNumberProcessors && i < 64; i++) {
-        KiSetAffinityThread(thread, 1ull << i);
-        KDPC dpc;
-        KeInitializeDpc(&dpc, routine, context);
-        KeSetTargetProcessorDpc(&dpc, (CCHAR)i);
-        KIRQL old = KfRaiseIrql(DISPATCH_LEVEL);
-        call.Index = (LONG)i;
-        routine(&dpc, context, (PVOID)&call.Pending, &call);
-        KeLowerIrql(old);
+  ULONG count = KeNumberProcessors;
+  if (!count)
+    count = 1;
+  if (count > 64)
+    count = 64;
+  generic_dpc_lock_init();
+  ExAcquireFastMutex(&g_generic_dpc_lock);
+  KDPC stack_dpcs[16];
+  KDPC *dpcs = count <= RTL_NUMBER_OF(stack_dpcs)
+                 ? stack_dpcs
+                 : ExAllocatePool2(POOL_FLAG_NON_PAGED, count * sizeof(KDPC),
+                                   KI_TAG('K', 'e', 'D', 'p'));
+  if (!dpcs) {
+    ExReleaseFastMutex(&g_generic_dpc_lock);
+    return;
+  }
+  GENERIC_CALL call = {
+    .Pending = (LONG)count,
+    .Count = (LONG)count,
+    .BarrierCount = (LONG)count,
+    .BarrierSense = 0,
+  };
+  KIRQL old = KfRaiseIrql(DISPATCH_LEVEL);
+  PKPRCB self_prcb = KeGetCurrentPrcb();
+  ULONG self = self_prcb->Number;
+  for (ULONG i = 0; i < count; i++) {
+    KeInitializeDpc(&dpcs[i], routine, context);
+    KeSetTargetProcessorDpc(&dpcs[i], (CCHAR)i);
+    if (i != self)
+      KeInsertQueueDpc(&dpcs[i], (PVOID)&call.Pending, &call);
+  }
+  self_prcb->InDpc = TRUE;
+#ifdef __x86_64__
+  __atomic_store_n(&self_prcb->DpcRoutineActive, TRUE, __ATOMIC_RELEASE);
+#endif
+  self_prcb->DpcCount++;
+  routine(&dpcs[self], context, (PVOID)&call.Pending, &call);
+  self_prcb->InDpc = FALSE;
+#ifdef __x86_64__
+  __atomic_store_n(&self_prcb->DpcRoutineActive, FALSE, __ATOMIC_RELEASE);
+#endif
+  KeLowerIrql(old);
+  if (count > 1) {
+    ULONG64 irq_state = KiDisableInterrupts();
+    BOOLEAN held = KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number;
+    if (held)
+      KiReleaseKernelLock();
+    while (__atomic_load_n(&call.Pending, __ATOMIC_ACQUIRE) > 0) {
+#ifdef __x86_64__
+      PKPCR pcr = KeGetPcr();
+      if (__atomic_load_n(&pcr->FlushPending, __ATOMIC_ACQUIRE))
+        KiSettleTlbFlush();
+      if (__atomic_load_n(&pcr->GenericPending, __ATOMIC_ACQUIRE))
+        KiJoinGenericCall();
+#endif
+      KiPause();
     }
-    KiSetAffinityThread(thread, saved);
+    if (held)
+      KiAcquireKernelLock();
+    KiRestoreInterrupts(irq_state);
+  }
+  if (dpcs != stack_dpcs)
+    ExFreePool(dpcs);
+  ExReleaseFastMutex(&g_generic_dpc_lock);
 }
 
 LOGICAL NTAPI KeSignalCallDpcSynchronize(PVOID argument)
 {
-    GENERIC_CALL *call = argument;
-    return call->Index == call->Count - 1;
+  GENERIC_CALL *call = argument;
+  if (!call || call->Count <= 1)
+    return TRUE;
+  ULONG sense = __atomic_load_n(&call->BarrierSense, __ATOMIC_ACQUIRE);
+  LONG rem = __atomic_sub_fetch(&call->BarrierCount, 1, __ATOMIC_ACQ_REL);
+  if (rem == 0) {
+    __atomic_store_n(&call->BarrierCount, call->Count, __ATOMIC_RELEASE);
+    __atomic_store_n(&call->BarrierSense, sense ^ 1u, __ATOMIC_RELEASE);
+    return TRUE;
+  }
+  ULONG64 irq_state = KiDisableInterrupts();
+  BOOLEAN held = KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number;
+  if (held)
+    KiReleaseKernelLock();
+  while (__atomic_load_n(&call->BarrierSense, __ATOMIC_ACQUIRE) == sense) {
+#ifdef __x86_64__
+    PKPCR pcr = KeGetPcr();
+    if (__atomic_load_n(&pcr->FlushPending, __ATOMIC_ACQUIRE))
+      KiSettleTlbFlush();
+    if (__atomic_load_n(&pcr->GenericPending, __ATOMIC_ACQUIRE))
+      KiJoinGenericCall();
+#endif
+    KiPause();
+  }
+  if (held)
+    KiAcquireKernelLock();
+  KiRestoreInterrupts(irq_state);
+  return FALSE;
 }
 
 void NTAPI KeSignalCallDpcDone(PVOID argument)
 {
-    volatile LONG *pending = argument;
-    __atomic_sub_fetch(pending, 1, __ATOMIC_ACQ_REL);
+  volatile LONG *pending = argument;
+  __atomic_sub_fetch(pending, 1, __ATOMIC_ACQ_REL);
 }
 
 /* the dpcs queued on every processor so far have run when this returns. */
@@ -1808,13 +1960,86 @@ void NTAPI MmFreePagesFromMdl(PMDL mdl)
 
 typedef void(NTAPI *PEXPAND_STACK_CALLOUT)(PVOID parameter);
 
-/* a kernel stack here grows on demand in a reserve past what windows expands one to, so the callout runs on it. */
-NTSTATUS NTAPI KeExpandKernelStackAndCalloutEx(PEXPAND_STACK_CALLOUT callout, PVOID parameter, SIZE_T size,
+static void __attribute__((noinline))
+call_on_expanded_stack(PEXPAND_STACK_CALLOUT callout, PVOID parameter,
+                       ULONG_PTR stack_top)
+{
+#ifdef __x86_64__
+  ULONG_PTR target_sp = (stack_top & ~15ull) - 0x40ull;
+  __asm__ volatile("movq %%rsp, %%rbx\n\t"
+                   "movq %%rdx, %%rsp\n\t"
+                   "callq *%%rax\n\t"
+                   "movq %%rbx, %%rsp\n\t"
+                   : "+a"(callout), "+c"(parameter), "+d"(target_sp)
+                   :
+                   : "rbx", "r8", "r9", "r10", "r11", "memory", "cc");
+#elif defined(__aarch64__)
+  ULONG_PTR target_sp = stack_top & ~15ull;
+  __asm__ volatile("mov x19, sp\n\t"
+                   "mov sp, %0\n\t"
+                   "mov x0, %2\n\t"
+                   "blr %1\n\t"
+                   "mov sp, x19\n\t"
+                   :
+                   : "r"(target_sp), "r"(callout), "r"(parameter)
+                   : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8",
+                     "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16",
+                     "x17", "x19", "x30", "memory");
+#else
+  (void)stack_top;
+  callout(parameter);
+#endif
+}
+
+NTSTATUS NTAPI KeExpandKernelStackAndCalloutEx(PEXPAND_STACK_CALLOUT callout,
+                                               PVOID parameter, SIZE_T size,
                                                BOOLEAN wait, PVOID context)
 {
-    (void)size, (void)wait, (void)context;
+  (void)wait;
+  (void)context;
+  if (!callout)
+    return STATUS_INVALID_PARAMETER_1;
+  if (size > 0x12000u)
+    return STATUS_INVALID_PARAMETER_3;
+  if (KeGetCurrentIrql() > DISPATCH_LEVEL)
+    return (NTSTATUS)0xC0000148L;
+  PKTHREAD thread = KiCurrentThread();
+  ULONG_PTR sp = (ULONG_PTR)__builtin_frame_address(0);
+  ULONG_PTR limit = (ULONG_PTR)thread->StackLimit;
+  ULONG_PTR base = (ULONG_PTR)thread->StackBase;
+  if (sp > limit && sp <= base && (sp - limit) >= size + 0x1000u) {
     callout(parameter);
     return STATUS_SUCCESS;
+  }
+  SIZE_T alloc_size = ROUND_TO_PAGES(size + 0x4000u);
+  if (alloc_size < 0x6000u)
+    alloc_size = 0x6000u;
+  PVOID mem = ExAllocatePool2(POOL_FLAG_NON_PAGED, alloc_size,
+                              KI_TAG('K', 'e', 'S', 't'));
+  if (!mem)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  ULONG_PTR new_top = ((ULONG_PTR)mem + alloc_size) & ~15ull;
+  PVOID old_initial = thread->InitialStack;
+  PVOID old_base = thread->StackBase;
+  PVOID old_limit = thread->StackLimit;
+  thread->InitialStack = (PVOID)new_top;
+  thread->StackBase = (PVOID)new_top;
+  thread->StackLimit = mem;
+  call_on_expanded_stack(callout, parameter, new_top);
+  ULONG64 irq_state = KiDisableInterrupts();
+  thread->InitialStack = old_initial;
+  thread->StackBase = old_base;
+  thread->StackLimit = old_limit;
+#ifdef __x86_64__
+  PKPCR pcr = KeGetPcr();
+  if (pcr->CurrentPrcb->RspBase == (ULONG64)new_top) {
+    pcr->CurrentPrcb->RspBase = (ULONG64)old_initial;
+    *(ULONG64 *)(pcr->Tss + 4) = (ULONG64)old_initial;
+  }
+#endif
+  KiRestoreInterrupts(irq_state);
+  ExFreePool(mem);
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI KeExpandKernelStackAndCallout(PEXPAND_STACK_CALLOUT callout, PVOID parameter, SIZE_T size)

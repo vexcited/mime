@@ -418,6 +418,91 @@ static const struct {
     {L"DeployedMode", 1u << 3}, {L"VendorKeys", 1u << 4},
 };
 
+static void query_gpt_partition(ULONG part_num, ULONG64 *start_lba,
+                                ULONG64 *size_lba, UCHAR guid[16])
+{
+  ULONG64 fallback_start = 2048ull;
+  ULONG64 fallback_size = 206848ull;
+  if (part_num == 2u) {
+    fallback_start = 208896ull;
+    fallback_size = 186368ull;
+  }
+  else if (part_num == 3u) {
+    fallback_start = 395264ull;
+    fallback_size = 16384ull;
+  }
+  else if (part_num == 4u) {
+    fallback_start = 411648ull;
+    ULONG64 total_lba =
+      HalBootInfo && HalBootInfo->drive.size_bytes >= 512ull
+        ? HalBootInfo->drive.size_bytes / 512ull
+        : 0x10000000ull;
+    fallback_size = total_lba > 411648ull + 34ull
+                      ? total_lba - 34ull - 411648ull + 1ull
+                      : 0x100000ull;
+  }
+  if (start_lba)
+    *start_lba = fallback_start;
+  if (size_lba)
+    *size_lba = fallback_size;
+  if (guid)
+    MimeGptPartGuid(&HalBootInfo->drive, part_num, guid);
+
+  if (!part_num || part_num > 128u || !KeGetCurrentPrcb() ||
+      !KiCurrentThread() || !IoFileObjectTypeObject ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  UNICODE_STRING dev_name;
+  RtlInitUnicodeString(&dev_name, L"\\Device\\Harddisk0\\DR0");
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &dev_name,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr,
+                             nullptr);
+  HANDLE h = nullptr;
+  IO_STATUS_BLOCK iosb = {};
+  if (!NT_SUCCESS(ZwOpenFile(&h, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             FILE_SYNCHRONOUS_IO_NONALERT)))
+    return;
+  UCHAR hdr[512] = {};
+  LARGE_INTEGER off = {.QuadPart = 512};
+  if (NT_SUCCESS(ZwReadFile(h, nullptr, nullptr, nullptr, &iosb, hdr,
+                            sizeof(hdr), &off, nullptr)) &&
+      iosb.Information >= 92 && !memcmp(hdr, "EFI PART", 8)) {
+    ULONG64 entries_lba = 0;
+    ULONG num_entries = 0, entry_size = 0;
+    memcpy(&entries_lba, hdr + 72, sizeof(entries_lba));
+    memcpy(&num_entries, hdr + 80, sizeof(num_entries));
+    memcpy(&entry_size, hdr + 84, sizeof(entry_size));
+    if (entries_lba >= 2 && part_num <= num_entries && entry_size >= 128 &&
+        entry_size <= 512) {
+      ULONG64 byte_off = entries_lba * 512ull +
+                         (ULONG64)(part_num - 1u) * entry_size;
+      ULONG64 aligned_off = byte_off & ~511ull;
+      ULONG delta = (ULONG)(byte_off - aligned_off);
+      UCHAR sector[1024] = {};
+      off.QuadPart = (LONGLONG)aligned_off;
+      if (NT_SUCCESS(ZwReadFile(h, nullptr, nullptr, nullptr, &iosb, sector,
+                                sizeof(sector), &off, nullptr)) &&
+          iosb.Information >= delta + 56u) {
+        const UCHAR *ent = sector + delta;
+        ULONG64 first_lba = 0, last_lba = 0;
+        memcpy(&first_lba, ent + 32, sizeof(first_lba));
+        memcpy(&last_lba, ent + 40, sizeof(last_lba));
+        if (first_lba && last_lba >= first_lba) {
+          if (start_lba)
+            *start_lba = first_lba;
+          if (size_lba)
+            *size_lba = last_lba - first_lba + 1ull;
+          if (guid)
+            memcpy(guid, ent + 16, 16);
+        }
+      }
+    }
+  }
+  ZwClose(h);
+}
+
 static void store_populate(void)
 {
     InitializeListHead(&g_variables);
@@ -493,102 +578,112 @@ static void store_populate(void)
         InsertTailList(&g_variables, &var->Link);
     }
     if (HalBootInfo->host_uefi) {
-      static const WCHAR desc[] = L"Windows Boot Manager";
-      static const WCHAR loader[] = L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
-      static const WCHAR bcd_opt[] =
-        L"BCDOBJECT={9dea862c-5cdd-4e70-acc1-f32b344d4795}";
-      UCHAR esp_guid[16];
-      MimeGptPartGuid(&HalBootInfo->drive, 2, esp_guid);
-      ULONG hd_len = 42u;
-      ULONG fp_len = 4u + (ULONG)sizeof(loader);
-      ULONG end_len = 4u;
-      USHORT dp_len = (USHORT)(hd_len + fp_len + end_len);
-      ULONG opt_len = 0x88u;
-      ULONG total = 6u + (ULONG)sizeof(desc) + dp_len + opt_len;
+      USHORT boot_id = 0x0001u;
+      EFI_VAR *bc = variable_find(L"BootCurrent", &g_efi_global);
+      if (bc && bc->DataSize == sizeof(USHORT)) {
+        memcpy(&boot_id, bc->Data, sizeof(boot_id));
+      }
+      else {
+        if (bc) {
+          RemoveEntryList(&bc->Link);
+          ExFreePool(bc);
+        }
+        ULONG bc_attrs = EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                         EFI_VARIABLE_RUNTIME_ACCESS;
+        bc = variable_allocate(L"BootCurrent", 11, &g_efi_global, bc_attrs,
+                               sizeof(USHORT));
+        if (bc) {
+          memcpy(bc->Data, &boot_id, sizeof(boot_id));
+          bc->HostMirrored = TRUE;
+          InsertTailList(&g_variables, &bc->Link);
+        }
+      }
+
       ULONG attrs = EFI_VARIABLE_NON_VOLATILE |
                     EFI_VARIABLE_BOOTSERVICE_ACCESS |
                     EFI_VARIABLE_RUNTIME_ACCESS;
-      EFI_VAR *var = variable_allocate(L"Boot0001", 8, &g_efi_global, attrs,
-                                       total);
-      if (var) {
-        UCHAR *buf = var->Data;
-        ULONG at = 0;
-        ULONG load_attrs = 1u;
-        memcpy(buf + at, &load_attrs, sizeof(load_attrs));
-        at += 4;
-        memcpy(buf + at, &dp_len, sizeof(dp_len));
-        at += 2;
-        memcpy(buf + at, desc, sizeof(desc));
-        at += (ULONG)sizeof(desc);
-        buf[at + 0] = 0x04;
-        buf[at + 1] = 0x01;
-        buf[at + 2] = (UCHAR)hd_len;
-        buf[at + 3] = 0;
-        ULONG part_num = 2u;
-        ULONG64 part_start = 208896ull;
-        ULONG64 part_size = 186368ull;
-        memcpy(buf + at + 4, &part_num, sizeof(part_num));
-        memcpy(buf + at + 8, &part_start, sizeof(part_start));
-        memcpy(buf + at + 16, &part_size, sizeof(part_size));
-        memcpy(buf + at + 24, esp_guid, 16);
-        buf[at + 40] = 0x02;
-        buf[at + 41] = 0x02;
-        at += hd_len;
-        buf[at + 0] = 0x04;
-        buf[at + 1] = 0x04;
-        buf[at + 2] = (UCHAR)(fp_len & 0xFFu);
-        buf[at + 3] = (UCHAR)(fp_len >> 8);
-        memcpy(buf + at + 4, loader, sizeof(loader));
-        at += fp_len;
-        buf[at + 0] = 0x7F;
-        buf[at + 1] = 0xFF;
-        buf[at + 2] = 0x04;
-        buf[at + 3] = 0x00;
-        at += end_len;
-
-        UCHAR *opt = buf + at;
-        memset(opt, 0, opt_len);
-        memcpy(opt, "WINDOWS", 8);
-        ULONG v1 = 1u, vlen = opt_len, voff = 0x78u;
-        memcpy(opt + 8, &v1, 4);
-        memcpy(opt + 12, &vlen, 4);
-        memcpy(opt + 20, &voff, 4);
-        memcpy(opt + 24, bcd_opt, sizeof(bcd_opt));
-        ULONG tail[3] = {1u, 0x10u, 4u};
-        memcpy(opt + 0x7Cu, tail, sizeof(tail));
-
-        var->HostMirrored = TRUE;
-        InsertTailList(&g_variables, &var->Link);
-      }
-
-      EFI_VAR *bc = variable_find(L"BootCurrent", &g_efi_global);
-      if (bc) {
-        RemoveEntryList(&bc->Link);
-        ExFreePool(bc);
-      }
-      ULONG bc_attrs = EFI_VARIABLE_BOOTSERVICE_ACCESS |
-                       EFI_VARIABLE_RUNTIME_ACCESS;
-      bc = variable_allocate(L"BootCurrent", 11, &g_efi_global, bc_attrs,
-                             sizeof(USHORT));
-      if (bc) {
-        USHORT cur = 0x0001u;
-        memcpy(bc->Data, &cur, sizeof(cur));
-        bc->HostMirrored = TRUE;
-        InsertTailList(&g_variables, &bc->Link);
-      }
-
       EFI_VAR *bo = variable_find(L"BootOrder", &g_efi_global);
-      if (bo) {
-        RemoveEntryList(&bo->Link);
-        ExFreePool(bo);
+      if (!bo || bo->DataSize < sizeof(USHORT) || (bo->DataSize & 1u)) {
+        if (bo) {
+          RemoveEntryList(&bo->Link);
+          ExFreePool(bo);
+        }
+        bo = variable_allocate(L"BootOrder", 9, &g_efi_global, attrs,
+                               sizeof(USHORT));
+        if (bo) {
+          memcpy(bo->Data, &boot_id, sizeof(boot_id));
+          bo->HostMirrored = TRUE;
+          InsertTailList(&g_variables, &bo->Link);
+        }
       }
-      bo = variable_allocate(L"BootOrder", 9, &g_efi_global, attrs,
-                             sizeof(USHORT));
-      if (bo) {
-        USHORT order = 0x0001u;
-        memcpy(bo->Data, &order, sizeof(order));
-        bo->HostMirrored = TRUE;
-        InsertTailList(&g_variables, &bo->Link);
+
+      WCHAR boot_name[12];
+      _snwprintf(boot_name, RTL_NUMBER_OF(boot_name), L"Boot%04X",
+                 (ULONG)boot_id);
+      if (!variable_find(boot_name, &g_efi_global)) {
+        static const WCHAR desc[] = L"Windows Boot Manager";
+        static const WCHAR loader[] = L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+        static const WCHAR bcd_opt[] =
+          L"BCDOBJECT={9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+        UCHAR esp_guid[16] = {};
+        ULONG64 part_start = 0, part_size = 0;
+        query_gpt_partition(2u, &part_start, &part_size, esp_guid);
+        ULONG hd_len = 42u;
+        ULONG fp_len = 4u + (ULONG)sizeof(loader);
+        ULONG end_len = 4u;
+        USHORT dp_len = (USHORT)(hd_len + fp_len + end_len);
+        ULONG opt_len = 0x88u;
+        ULONG total = 6u + (ULONG)sizeof(desc) + dp_len + opt_len;
+        EFI_VAR *var = variable_allocate(boot_name, 8, &g_efi_global, attrs,
+                                         total);
+        if (var) {
+          UCHAR *buf = var->Data;
+          ULONG at = 0;
+          ULONG load_attrs = 1u;
+          memcpy(buf + at, &load_attrs, sizeof(load_attrs));
+          at += 4;
+          memcpy(buf + at, &dp_len, sizeof(dp_len));
+          at += 2;
+          memcpy(buf + at, desc, sizeof(desc));
+          at += (ULONG)sizeof(desc);
+          buf[at + 0] = 0x04;
+          buf[at + 1] = 0x01;
+          buf[at + 2] = (UCHAR)hd_len;
+          buf[at + 3] = 0;
+          ULONG part_num = 2u;
+          memcpy(buf + at + 4, &part_num, sizeof(part_num));
+          memcpy(buf + at + 8, &part_start, sizeof(part_start));
+          memcpy(buf + at + 16, &part_size, sizeof(part_size));
+          memcpy(buf + at + 24, esp_guid, 16);
+          buf[at + 40] = 0x02;
+          buf[at + 41] = 0x02;
+          at += hd_len;
+          buf[at + 0] = 0x04;
+          buf[at + 1] = 0x04;
+          buf[at + 2] = (UCHAR)(fp_len & 0xFFu);
+          buf[at + 3] = (UCHAR)(fp_len >> 8);
+          memcpy(buf + at + 4, loader, sizeof(loader));
+          at += fp_len;
+          buf[at + 0] = 0x7F;
+          buf[at + 1] = 0xFF;
+          buf[at + 2] = 0x04;
+          buf[at + 3] = 0x00;
+          at += end_len;
+
+          UCHAR *opt = buf + at;
+          memset(opt, 0, opt_len);
+          memcpy(opt, "WINDOWS", 8);
+          ULONG v1 = 1u, vlen = opt_len, voff = 0x78u;
+          memcpy(opt + 8, &v1, 4);
+          memcpy(opt + 12, &vlen, 4);
+          memcpy(opt + 20, &voff, 4);
+          memcpy(opt + 24, bcd_opt, sizeof(bcd_opt));
+          ULONG tail[3] = {1u, 0x10u, 4u};
+          memcpy(opt + 0x7Cu, tail, sizeof(tail));
+
+          var->HostMirrored = TRUE;
+          InsertTailList(&g_variables, &var->Link);
+        }
       }
     }
 }
@@ -1509,8 +1604,8 @@ static void boot_store_seed_default(void)
   buf[at + 2] = (UCHAR)hd_len;
   buf[at + 3] = 0;
   ULONG part_num = 2u;
-  ULONG64 part_start = 208896ull;
-  ULONG64 part_size = 186368ull;
+  ULONG64 part_start = 0, part_size = 0;
+  query_gpt_partition(part_num, &part_start, &part_size, esp_guid);
   memcpy(buf + at + 4, &part_num, 4);
   memcpy(buf + at + 8, &part_start, 8);
   memcpy(buf + at + 16, &part_size, 8);
@@ -2394,8 +2489,8 @@ NTSTATUS NTAPI NtTranslateFilePath(PVOID input_file_path, ULONG output_type,
       out_buf[at + 1] = 0x01;
       out_buf[at + 2] = (UCHAR)hd_len;
       out_buf[at + 3] = 0;
-      ULONG64 part_start = part == 2u ? 208896ull : 2048ull;
-      ULONG64 part_size = part == 2u ? 186368ull : 0x100000ull;
+      ULONG64 part_start = 0, part_size = 0;
+      query_gpt_partition(part, &part_start, &part_size, guid);
       memcpy(out_buf + at + 4, &part, 4);
       memcpy(out_buf + at + 8, &part_start, 8);
       memcpy(out_buf + at + 16, &part_size, 8);

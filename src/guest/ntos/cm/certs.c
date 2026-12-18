@@ -1,46 +1,28 @@
-/*
- * the host's trusted roots. its distribution's certificate bundle, read through
- * the z: drive at each boot, becomes the machine's AuthRoot store, where windows
- * keeps the roots automatic root update brings:
- * SOFTWARE\Microsoft\SystemCertificates\AuthRoot\Certificates\<sha-1>, whose Blob
- * value holds the hash and certificate as serialized store elements. the keys are
- * made before the journal starts, so they are never saved and every boot sees the
- * bundle as it is now. roots the default hive or the journal already hold are left alone.
- */
 #include "cm.h"
 #include <crypto/crypto.h>
 
-#define AUTH_ROOT L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\SystemCertificates\\AuthRoot\\Certificates"
+#define AUTH_ROOT \
+  L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\SystemCertificates\\AuthRoot\\Certificates"
 #define MAX_BUNDLE (8u << 20)
 #define CERT_SHA1_HASH_PROP_ID 3
 #define CERT_CERT_PROP_ID 32
 #define X509_ASN_ENCODING 1
 
-/* first match wins. */
-static const PCWSTR bundles[] = {
-    L"\\??\\Z:\\etc\\ssl\\certs\\ca-certificates.crt",                 /* debian, ubuntu, arch, gentoo. */
-    L"\\??\\Z:\\etc\\pki\\tls\\certs\\ca-bundle.crt",                  /* fedora, rhel. */
-    L"\\??\\Z:\\etc\\pki\\ca-trust\\extracted\\pem\\tls-ca-bundle.pem", /* fedora without the link. */
-    L"\\??\\Z:\\etc\\ssl\\ca-bundle.pem",                             /* opensuse. */
-    L"\\??\\Z:\\etc\\ssl\\cert.pem",                                  /* alpine, macos without the export. */
-};
-
-/* the host's own export, beside the feature cache, when it keeps its roots outside /etc: macos and its keychain. */
 static ULONG trusted_bundle(WCHAR *path, ULONG chars)
 {
-    ULONG n = 0;
-    while (HalBootInfo->auth_roots[n] && n + 5 < chars)
-        n++;
-    if (!n)
-        return 0;
-    path[0] = L'\\';
-    path[1] = L'?';
-    path[2] = L'?';
-    path[3] = L'\\';
-    for (ULONG i = 0; i < n; i++)
-        path[4 + i] = (UCHAR)HalBootInfo->auth_roots[i];
-    path[4 + n] = 0;
-    return 1;
+  ULONG n = 0;
+  while (HalBootInfo->auth_roots[n] && n + 5 < chars)
+    n++;
+  if (!n)
+    return 0;
+  path[0] = L'\\';
+  path[1] = L'?';
+  path[2] = L'?';
+  path[3] = L'\\';
+  for (ULONG i = 0; i < n; i++)
+    path[4 + i] = (UCHAR)HalBootInfo->auth_roots[i];
+  path[4 + n] = 0;
+  return 1;
 }
 
 static PUCHAR read_one(PCWSTR text, PULONG size)
@@ -73,18 +55,13 @@ static PUCHAR read_one(PCWSTR text, PULONG size)
 
 static PUCHAR read_bundle(PULONG size)
 {
-    WCHAR exported[260];
-    if (trusted_bundle(exported, RTL_NUMBER_OF(exported))) {
-        PUCHAR data = read_one(exported, size);
-        if (data)
-            return data;
-    }
-    for (ULONG i = 0; i < RTL_NUMBER_OF(bundles); i++) {
-        PUCHAR data = read_one(bundles[i], size);
-        if (data)
-            return data;
-    }
-    return nullptr;
+  WCHAR exported[260];
+  if (trusted_bundle(exported, RTL_NUMBER_OF(exported))) {
+    PUCHAR data = read_one(exported, size);
+    if (data)
+      return data;
+  }
+  return nullptr;
 }
 
 static int base64_value(UCHAR c)
@@ -188,29 +165,32 @@ static const UCHAR *find(const UCHAR *p, const UCHAR *end, const char *text)
 
 void CmpImportHostRoots(void)
 {
-    ULONG size;
-    PUCHAR bundle = read_bundle(&size);
-    if (!bundle)
-        return;
-    static const char begin[] = "-----BEGIN CERTIFICATE-----", end_line[] = "-----END CERTIFICATE-----";
-    const UCHAR *p = bundle, *end = bundle + size;
-    PUCHAR der = ExAllocatePool2(POOL_FLAG_PAGED, 64 * 1024, KI_TAG('C', 'm', 'C', 'a'));
-    ExAcquireFastMutex(&CmpLock);
-    while (der && (p = find(p, end, begin))) {
-        const UCHAR *body = p + sizeof(begin) - 1, *stop = find(body, end, end_line);
-        if (!stop)
-            break;
-        /* base64 decodes to at most three quarters of its text, which must fit the buffer. */
-        if ((ULONG64)(stop - body) * 3 / 4 <= 64 * 1024) {
-            ULONG n = base64_decode(body, stop, der);
-            ULONG cert = der_size(der, n);
-            if (cert)
-                add_root(der, cert);
-        }
-        p = stop + sizeof(end_line) - 1;
+  ULONG size = 0;
+  PUCHAR bundle = read_bundle(&size);
+  memset(HalBootInfo->auth_roots, 0, sizeof(HalBootInfo->auth_roots));
+  if (!bundle)
+    return;
+  static const char begin[] = "-----BEGIN CERTIFICATE-----";
+  static const char end_line[] = "-----END CERTIFICATE-----";
+  const UCHAR *p = bundle, *end = bundle + size;
+  PUCHAR der =
+    ExAllocatePool2(POOL_FLAG_PAGED, 64 * 1024, KI_TAG('C', 'm', 'C', 'a'));
+  ExAcquireFastMutex(&CmpLock);
+  while (der && (p = find(p, end, begin))) {
+    const UCHAR *body = p + sizeof(begin) - 1;
+    const UCHAR *stop = find(body, end, end_line);
+    if (!stop)
+      break;
+    if ((ULONG64)(stop - body) * 3 / 4 <= 64 * 1024) {
+      ULONG n = base64_decode(body, stop, der);
+      ULONG cert = der_size(der, n);
+      if (cert)
+        add_root(der, cert);
     }
-    CmpUnlock();
-    if (der)
-        ExFreePool(der);
-    ExFreePool(bundle);
+    p = stop + sizeof(end_line) - 1;
+  }
+  CmpUnlock();
+  if (der)
+    ExFreePool(der);
+  ExFreePool(bundle);
 }

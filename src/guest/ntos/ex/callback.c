@@ -242,3 +242,58 @@ void NTAPI SeUnregisterImageVerificationCallback(PVOID handle)
 {
     ExUnregisterCallback(handle);
 }
+
+typedef struct _SE_IMAGE_VERIFICATION_DRIVER_INFO {
+  ULONG Version;
+  ULONG Size;
+  UNICODE_STRING ImagePath;
+  PVOID ImageBase;
+  SIZE_T ImageSize;
+  UCHAR SigningLevel;
+  UCHAR SignatureType;
+  USHORT Reserved;
+  ULONG Flags;
+  PFILE_OBJECT FileObject;
+} SE_IMAGE_VERIFICATION_DRIVER_INFO;
+
+typedef struct _SE_IMAGE_VERIFICATION_BLOCK_INFO {
+  ULONG Version;
+  ULONG Size;
+  NTSTATUS Status;
+  ULONG Flags;
+  PFILE_OBJECT FileObject;
+  UNICODE_STRING ImagePath;
+} SE_IMAGE_VERIFICATION_BLOCK_INFO;
+
+void SeNotifyImageVerificationDriverInfo(PCUNICODE_STRING path, PVOID base,
+                                         SIZE_T size, PFILE_OBJECT file,
+                                         UCHAR sig_level, UCHAR sig_type)
+{
+  if (!ExCbSeImageVerificationDriverInfo)
+    return;
+  SE_IMAGE_VERIFICATION_DRIVER_INFO info = {};
+  info.Version = 1;
+  info.Size = sizeof(info);
+  if (path)
+    info.ImagePath = *path;
+  info.ImageBase = base;
+  info.ImageSize = size;
+  info.SigningLevel = sig_level;
+  info.SignatureType = sig_type;
+  info.FileObject = file;
+  ExNotifyCallback(ExCbSeImageVerificationDriverInfo, &info, nullptr);
+}
+
+void SeNotifyImageVerificationBlockInfo(PFILE_OBJECT file, NTSTATUS status)
+{
+  if (!ExCbSeImageVerificationBlockInfo)
+    return;
+  SE_IMAGE_VERIFICATION_BLOCK_INFO info = {};
+  info.Version = 1;
+  info.Size = sizeof(info);
+  info.Status = status;
+  info.FileObject = file;
+  if (file)
+    info.ImagePath = file->FileName;
+  ExNotifyCallback(ExCbSeImageVerificationBlockInfo, &info, nullptr);
+}

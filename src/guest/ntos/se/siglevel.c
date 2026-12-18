@@ -43,7 +43,7 @@ static KSPIN_LOCK g_lock;
 
 void *mime_crypto_alloc(size_t size)
 {
-    void *p = ExAllocatePool2(POOL_FLAG_PAGED, size ? size : 1, 'giSM');
+    void *p = ExAllocatePool2(POOL_FLAG_PAGED, size ? size : 1, 'cSiC');
     if (p)
         memset(p, 0, size ? size : 1);
     return p;
@@ -355,7 +355,7 @@ static UCHAR root_level_ex(const CERT *top, PUCHAR *root_spki, PULONG root_spki_
         *out_root_policy = 1; /* MINCRYPT_KNOWN_ROOT_NONE */
     static const PCWSTR stores[] = {L"ROOT", L"AuthRoot"};
     UCHAR level = 0;
-    UCHAR *blob = ExAllocatePool2(POOL_FLAG_PAGED, 16384, 'giSM');
+    UCHAR *blob = ExAllocatePool2(POOL_FLAG_PAGED, 16384, 'cSiC');
     if (!blob)
         return 0;
     for (ULONG s = 0; s < RTL_NUMBER_OF(stores) && !level; s++) {
@@ -395,7 +395,7 @@ static UCHAR root_level_ex(const CERT *top, PUCHAR *root_spki, PULONG root_spki_
                 }
             }
             if (root_spki && root_spki_size && root.KeyInfo.Total > 0) {
-                PUCHAR copy = ExAllocatePool2(POOL_FLAG_PAGED, root.KeyInfo.Total, 'giSM');
+                PUCHAR copy = ExAllocatePool2(POOL_FLAG_PAGED, root.KeyInfo.Total, 'cSiC');
                 if (copy) {
                     memcpy(copy, root.KeyInfo.Start, root.KeyInfo.Total);
                     *root_spki = copy;
@@ -499,8 +499,8 @@ static BOOLEAN image_layout(IMAGE *m)
 /* the authenticode hash: the file but its checksum, its certificate entry and the table itself. */
 static BOOLEAN image_hash(const IMAGE *m, const MimeHashAlg *alg, UCHAR *out)
 {
-    UCHAR *buffer = ExAllocatePool2(POOL_FLAG_PAGED, CHUNK, 'giSM');
-    MimeHashCtx *ctx = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(MimeHashCtx), 'giSM');
+    UCHAR *buffer = ExAllocatePool2(POOL_FLAG_PAGED, CHUNK, 'cSiC');
+    MimeHashCtx *ctx = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(MimeHashCtx), 'cSiC');
     BOOLEAN ok = buffer && ctx;
     if (ok)
         alg->init(ctx);
@@ -539,8 +539,8 @@ static UCHAR signature_level(IMAGE *m, UCHAR *thumbprint)
     if (!m->SignatureSize || m->SignatureSize > MAX_SIGNATURE || m->SignatureSize < 8 ||
         (LONG64)m->SignatureAt + m->SignatureSize > m->Size)
         return 0;
-    UCHAR *table = ExAllocatePool2(POOL_FLAG_PAGED, m->SignatureSize, 'giSM');
-    CERT *certs = ExAllocatePool2(POOL_FLAG_PAGED, 16 * sizeof(CERT), 'giSM');
+    UCHAR *table = ExAllocatePool2(POOL_FLAG_PAGED, m->SignatureSize, 'cSiC');
+    CERT *certs = ExAllocatePool2(POOL_FLAG_PAGED, 16 * sizeof(CERT), 'cSiC');
     UCHAR level = 0;
     if (!table || !certs || !NT_SUCCESS(read_at(m->File, m->SignatureAt, table, m->SignatureSize)))
         goto done;
@@ -639,7 +639,7 @@ static UCHAR signature_level(IMAGE *m, UCHAR *thumbprint)
     if (!matched)
         goto done;
     /* the signed attributes are signed as a set, the tag their implicit context tag stands for. */
-    UCHAR *set = ExAllocatePool2(POOL_FLAG_PAGED, attributes.Total, 'giSM');
+    UCHAR *set = ExAllocatePool2(POOL_FLAG_PAGED, attributes.Total, 'cSiC');
     if (!set)
         goto done;
     memcpy(set, attributes.Start, attributes.Total);
@@ -755,7 +755,7 @@ NTSTATUS NTAPI NtSetCachedSigningLevel(ULONG flags, UCHAR input_level, PHANDLE s
         return STATUS_WRITABLE_;
     if (!(granted & FILE_READ_DATA_))
         return STATUS_ACCESS_DENIED;
-    SIGNING_ENTRY *e = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*e), 'giSM');
+    SIGNING_ENTRY *e = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*e), 'cSiC');
     if (!e)
         return STATUS_INSUFFICIENT_RESOURCES;
     memset(e, 0, sizeof(*e));
@@ -1043,7 +1043,7 @@ static ULONG collect_ekus(const CERT *c, TLV *out, ULONG max)
 
 static void cache_signing_entry(const SIGNING_ENTRY *entry)
 {
-    SIGNING_ENTRY *copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*copy), 'giSM');
+    SIGNING_ENTRY *copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*copy), 'cSiC');
     if (!copy)
         return;
     *copy = *entry;
@@ -1261,7 +1261,7 @@ static NTSTATUS verify_pkcs9_countersign(const TLV *cs_si,
     goto done;
   }
 
-  UCHAR *sbuf = ExAllocatePool2(POOL_FLAG_PAGED, sattrs.Total, 'giSM');
+  UCHAR *sbuf = ExAllocatePool2(POOL_FLAG_PAGED, sattrs.Total, 'cSiC');
   if (!sbuf) {
     status = STATUS_INSUFFICIENT_RESOURCES;
     goto done;
@@ -1369,7 +1369,7 @@ static NTSTATUS verify_rfc3161_token(const TLV *ci, const TLV *outer_sig,
   if (memcmp(sig_digest, mi_hash.Content, mi_hash.Length))
     return STATUS_INVALID_IMAGE_HASH_;
 
-  CERT *tcerts = ExAllocatePool2(POOL_FLAG_PAGED, 16 * sizeof(CERT), 'giSM');
+  CERT *tcerts = ExAllocatePool2(POOL_FLAG_PAGED, 16 * sizeof(CERT), 'cSiC');
   if (!tcerts)
     return STATUS_INSUFFICIENT_RESOURCES;
   ULONG tcount = 0;
@@ -1418,7 +1418,7 @@ static NTSTATUS verify_rfc3161_token(const TLV *ci, const TLV *outer_sig,
               !memcmp(aval2.Content, chash, aval2.Length);
         }
         if (m) {
-          UCHAR *sbuf = ExAllocatePool2(POOL_FLAG_PAGED, sattrs.Total, 'giSM');
+          UCHAR *sbuf = ExAllocatePool2(POOL_FLAG_PAGED, sattrs.Total, 'cSiC');
           if (sbuf) {
             memcpy(sbuf, sattrs.Start, sattrs.Total);
             sbuf[0] = 0x31;
@@ -1543,7 +1543,7 @@ static NTSTATUS verify_authenticode_pkcs7(const UCHAR *der_bytes, ULONG der_size
                                           PULONG out_hash_size, PULONG out_alg, UCHAR *out_level,
                                           UCHAR out_leaf_thumb[32])
 {
-    CERT *certs = ExAllocatePool2(POOL_FLAG_PAGED, 16 * sizeof(CERT), 'giSM');
+    CERT *certs = ExAllocatePool2(POOL_FLAG_PAGED, 16 * sizeof(CERT), 'cSiC');
     PUCHAR root_spki = nullptr;
     ULONG root_spki_size = 0;
     NTSTATUS status = STATUS_INVALID_IMAGE_HASH_;
@@ -1643,7 +1643,7 @@ static NTSTATUS verify_authenticode_pkcs7(const UCHAR *der_bytes, ULONG der_size
     }
     if (!matched)
         goto try_nested;
-    UCHAR *set_buf = ExAllocatePool2(POOL_FLAG_PAGED, attributes.Total, 'giSM');
+    UCHAR *set_buf = ExAllocatePool2(POOL_FLAG_PAGED, attributes.Total, 'cSiC');
     if (!set_buf) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto done;
@@ -1684,9 +1684,15 @@ static NTSTATUS verify_authenticode_pkcs7(const UCHAR *der_bytes, ULONG der_size
     if (out_alg)
         *out_alg = calg_of(alg);
     if (out_hash_size) {
-        *out_hash_size = (ULONG)alg->digest_size;
-        if (out_hash)
-            memcpy(out_hash, img_hash, alg->digest_size);
+      ULONG needed = (ULONG)alg->digest_size;
+      if (*out_hash_size < needed) {
+        *out_hash_size = needed;
+        status = STATUS_BUFFER_TOO_SMALL;
+        goto done;
+      }
+      *out_hash_size = needed;
+      if (out_hash)
+        memcpy(out_hash, img_hash, needed);
     }
     status = STATUS_SUCCESS;
     goto done;
@@ -1707,8 +1713,8 @@ try_nested:
                                                         expected_hash_size, expected_alg, image, requested_level, FALSE,
                                                         signer_policy_out, tsa_policy_out, signing_time, out_hash,
                                                         out_hash_size, out_alg, out_level, out_leaf_thumb);
-                if (NT_SUCCESS(ns)) {
-                    status = STATUS_SUCCESS;
+                if (NT_SUCCESS(ns) || ns == STATUS_BUFFER_TOO_SMALL) {
+                    status = ns;
                     goto done;
                 }
             }
@@ -1754,7 +1760,7 @@ static NTSTATUS verify_catalog_blob(const UCHAR *der_bytes, ULONG der_size, cons
     if (!der_bytes || der_size < 16 || !expected_hash || (expected_hash_size != 20 && expected_hash_size != 32))
         return STATUS_NOT_FOUND;
 
-    CERT *certs = ExAllocatePool2(POOL_FLAG_PAGED, 16 * sizeof(CERT), 'giSM');
+    CERT *certs = ExAllocatePool2(POOL_FLAG_PAGED, 16 * sizeof(CERT), 'cSiC');
     PUCHAR root_spki = nullptr;
     ULONG root_spki_size = 0;
     NTSTATUS status = STATUS_INVALID_IMAGE_HASH_;
@@ -1844,7 +1850,7 @@ static NTSTATUS verify_catalog_blob(const UCHAR *der_bytes, ULONG der_size, cons
     if (!matched)
         goto done;
 
-    UCHAR *set_buf = ExAllocatePool2(POOL_FLAG_PAGED, attributes.Total, 'giSM');
+    UCHAR *set_buf = ExAllocatePool2(POOL_FLAG_PAGED, attributes.Total, 'cSiC');
     if (!set_buf) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto done;
@@ -2005,9 +2011,9 @@ static void build_cat_index_locked(void)
         return;
     }
 
-    UCHAR *dir_buf = ExAllocatePool2(POOL_FLAG_PAGED, 65536, 'giSM');
-    g_cat_entries = ExAllocatePool2(POOL_FLAG_PAGED, (SIZE_T)CI_CAT_ENTRY_LIMIT * sizeof(CI_CAT_ENTRY_), 'giSM');
-    g_cat_names = ExAllocatePool2(POOL_FLAG_PAGED, (SIZE_T)CI_CAT_FILE_LIMIT * sizeof(PWSTR), 'giSM');
+    UCHAR *dir_buf = ExAllocatePool2(POOL_FLAG_PAGED, 65536, 'cSiC');
+    g_cat_entries = ExAllocatePool2(POOL_FLAG_PAGED, (SIZE_T)CI_CAT_ENTRY_LIMIT * sizeof(CI_CAT_ENTRY_), 'cSiC');
+    g_cat_names = ExAllocatePool2(POOL_FLAG_PAGED, (SIZE_T)CI_CAT_FILE_LIMIT * sizeof(PWSTR), 'cSiC');
     UCHAR *file_buf = nullptr;
     ULONG file_cap = 0;
     if (!dir_buf || !g_cat_entries || !g_cat_names)
@@ -2027,7 +2033,7 @@ static void build_cat_index_locked(void)
                 g_cat_count < CI_CAT_FILE_LIMIT) {
                 ULONG prefix_chars = (ULONG)(sizeof(CI_CATROOT_DIR) / sizeof(WCHAR) - 1);
                 SIZE_T full_chars = prefix_chars + 1 + chars;
-                PWSTR full = ExAllocatePool2(POOL_FLAG_PAGED, (full_chars + 1) * sizeof(WCHAR), 'giSM');
+                PWSTR full = ExAllocatePool2(POOL_FLAG_PAGED, (full_chars + 1) * sizeof(WCHAR), 'cSiC');
                 if (full) {
                     memcpy(full, CI_CATROOT_DIR, prefix_chars * sizeof(WCHAR));
                     full[prefix_chars] = L'\\';
@@ -2052,7 +2058,7 @@ static void build_cat_index_locked(void)
                                 if (file_buf)
                                     ExFreePool(file_buf);
                                 file_cap = fsz > 0x100000 ? fsz : 0x100000;
-                                file_buf = ExAllocatePool2(POOL_FLAG_PAGED, file_cap, 'giSM');
+                                file_buf = ExAllocatePool2(POOL_FLAG_PAGED, file_cap, 'cSiC');
                             }
                             if (file_buf && NT_SUCCESS(read_at(fh, 0, file_buf, fsz))) {
                                 ULONG cat_idx = g_cat_count++;
@@ -2155,7 +2161,7 @@ static NTSTATUS lookup_hash_in_catalogs_once(const UCHAR *hash, ULONG hash_size,
         if (NT_SUCCESS(ZwQueryInformationFile(fh, &fio, &fsi, sizeof(fsi), FileStandardInformation)) &&
             fsi.EndOfFile.QuadPart >= 32 && fsi.EndOfFile.QuadPart <= MAX_SIGNATURE) {
             ULONG fsz = (ULONG)fsi.EndOfFile.QuadPart;
-            UCHAR *buf = ExAllocatePool2(POOL_FLAG_PAGED, fsz, 'giSM');
+            UCHAR *buf = ExAllocatePool2(POOL_FLAG_PAGED, fsz, 'cSiC');
             if (buf) {
                 if (NT_SUCCESS(read_at(fh, 0, buf, fsz)) && off + 2 + hash_size <= fsz && buf[off] == 0x04 &&
                     buf[off + 1] == (UCHAR)hash_size && !memcmp(buf + off + 2, hash, hash_size)) {
@@ -2359,10 +2365,6 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
 {
     if (!file)
         return STATUS_INVALID_PARAMETER;
-    if (thumbprint_size && *thumbprint_size < 64) {
-        *thumbprint_size = 64;
-        return STATUS_BUFFER_TOO_SMALL;
-    }
     HANDLE h = nullptr;
     NTSTATUS status = ObOpenObjectByPointer(file, OBJ_KERNEL_HANDLE, nullptr, 0, IoFileObjectTypeObject, KernelMode,
                                             &h);
@@ -2386,7 +2388,7 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
     }
     if (VslIsHvciEnabled() && (policy_flags & 1u)) {
       ULONG hdr_len = m.Size < 0x4000 ? (ULONG)m.Size : 0x4000u;
-      UCHAR *hdr = ExAllocatePool2(POOL_FLAG_PAGED, hdr_len, 'giSM');
+      UCHAR *hdr = ExAllocatePool2(POOL_FLAG_PAGED, hdr_len, 'cSiC');
       if (!hdr) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto done;
@@ -2404,7 +2406,7 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
     if (m.SignatureSize && m.SignatureSize <= MAX_SIGNATURE &&
         m.SignatureSize >= 8 &&
         (LONG64)m.SignatureAt + m.SignatureSize <= m.Size) {
-      table = ExAllocatePool2(POOL_FLAG_PAGED, m.SignatureSize, 'giSM');
+      table = ExAllocatePool2(POOL_FLAG_PAGED, m.SignatureSize, 'cSiC');
       if (!table) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto done;
@@ -2418,7 +2420,7 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
           sig_type = 1; /* SeImageSignatureEmbedded */
       }
     }
-    if (!NT_SUCCESS(status)) {
+    if (!NT_SUCCESS(status) && status != STATUS_BUFFER_TOO_SMALL) {
       UCHAR img_hash[MIME_HASH_MAX_DIGEST];
       const MimeHashAlg *algs[2] = {&mime_sha256, &mime_sha1};
       status = STATUS_INVALID_IMAGE_HASH_;
@@ -2430,18 +2432,24 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
             signer_policy_out, nullptr, signing_time, tsa_policy_out, &level,
             st.Thumbprint);
         if (NT_SUCCESS(status)) {
-          sig_type = level >= LEVEL_WINDOWS ? 7 : 3; /* CatRoot / CatalogCached */
+          sig_type = level >= LEVEL_WINDOWS ? 7 : 3;
           if (thumbprint_algorithm)
             *thumbprint_algorithm = calg_of(algs[a]);
           if (thumbprint_size) {
-            *thumbprint_size = (ULONG)algs[a]->digest_size;
+            ULONG needed = (ULONG)algs[a]->digest_size;
+            if (*thumbprint_size < needed) {
+              *thumbprint_size = needed;
+              status = STATUS_BUFFER_TOO_SMALL;
+              break;
+            }
+            *thumbprint_size = needed;
             if (thumbprint)
-              memcpy(thumbprint, img_hash, algs[a]->digest_size);
+              memcpy(thumbprint, img_hash, needed);
           }
           break;
         }
       }
-      if (!NT_SUCCESS(status))
+      if (!NT_SUCCESS(status) && status != STATUS_BUFFER_TOO_SMALL)
         status = STATUS_INVALID_IMAGE_HASH_;
     }
     if (NT_SUCCESS(status)) {
@@ -2456,6 +2464,9 @@ done:
         ExFreePool(table);
     thread->PreviousMode = old_mode;
     ZwClose(h);
+    if (!NT_SUCCESS(status) && status != STATUS_BUFFER_TOO_SMALL &&
+        ((policy_flags & 1u) || requested_level != 0))
+      SeNotifyImageVerificationBlockInfo(file, status);
     return status;
 }
 

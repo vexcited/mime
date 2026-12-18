@@ -461,6 +461,7 @@ static void hardware(void)
   }
   set_dword(CONTROL L"\\Session Manager\\Memory Management",
             L"PhysicalAddressExtension", 1);
+  set_dword(CONTROL L"\\Session Manager\\Power", L"HiberbootEnabled", 0);
   {
     extern NTSTATUS NTAPI RtlCmEncodeMemIoResource(
       PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor, UCHAR type,
@@ -1584,6 +1585,121 @@ static BOOLEAN intel_is_gen12_plus(const MimeBootGpu *gpu)
   return FALSE;
 }
 
+static ULONG canonical_gpu_order(ULONG order[MIME_BOOT_GPUS])
+{
+  ULONG n = HalBootInfo->gpu_count < MIME_BOOT_GPUS
+    ? HalBootInfo->gpu_count
+    : MIME_BOOT_GPUS;
+  ULONG out = 0;
+  for (ULONG i = 0; i < n; i++) {
+    if (!HalBootInfo->gpus[i].integrated)
+      order[out++] = i;
+  }
+  for (ULONG i = 0; i < n; i++) {
+    if (HalBootInfo->gpus[i].integrated)
+      order[out++] = i;
+  }
+  return out;
+}
+
+static ULONG canonical_gpu_index(const MimeBootGpu *gpu)
+{
+  ULONG order[MIME_BOOT_GPUS];
+  ULONG n = canonical_gpu_order(order);
+  ULONG raw = (ULONG)(gpu - HalBootInfo->gpus);
+  for (ULONG c = 0; c < n; c++) {
+    if (order[c] == raw)
+      return c;
+  }
+  return raw;
+}
+
+static ULONG64 gpu_dedicated_memory(const MimeBootGpu *gpu)
+{
+  if (gpu->integrated) {
+    return gpu->memory && gpu->memory <= (512ull << 20) ? gpu->memory
+                                                        : (128ull << 20);
+  }
+  return gpu->memory;
+}
+
+static PCWSTR gpu_bios_string(ULONG vendor)
+{
+  switch (vendor) {
+  case 0x10DE:
+    return L"Version 95.02.3c.00.01";
+  case 0x1002:
+    return L"113-D7020100-102";
+  case 0x8086:
+    return L"Intel Video BIOS";
+  default:
+    return L"Version 1.0";
+  }
+}
+
+static PCWSTR gpu_dac_type(ULONG vendor)
+{
+  switch (vendor) {
+  case 0x10DE:
+    return L"Integrated RAMDAC";
+  case 0x1002:
+    return L"Internal DAC(400MHz)";
+  case 0x8086:
+    return L"Internal";
+  default:
+    return L"Internal";
+  }
+}
+
+static PCWSTR gpu_chip_type(const MimeBootGpu *gpu, PCWSTR name)
+{
+  switch (gpu->vendor) {
+  case 0x10DE:
+    return name;
+  case 0x1002:
+    return L"AMD Radeon Graphics Processor";
+  case 0x8086:
+    return intel_is_gen12_plus(gpu) ? L"Intel(R) Iris(R) Xe Graphics Family"
+                                    : L"Intel(R) UHD Graphics Family";
+  default:
+    return name;
+  }
+}
+
+static ULONG gpu_umd_list(ULONG vendor, BOOLEAN wow64, WCHAR out[256])
+{
+  static const WCHAR nv64[] =
+    L"nvldumdx.dll\0nvldumdx.dll\0nvldumdx.dll\0nvldumdx.dll\0";
+  static const WCHAR nv32[] =
+    L"nvldumd.dll\0nvldumd.dll\0nvldumd.dll\0nvldumd.dll\0";
+  static const WCHAR amd64[] =
+    L"aticfx64.dll\0aticfx64.dll\0aticfx64.dll\0amdxc64.dll\0";
+  static const WCHAR amd32[] =
+    L"aticfx32.dll\0aticfx32.dll\0aticfx32.dll\0amdxc32.dll\0";
+  static const WCHAR int64[] =
+    L"igdumdim64.dll\0igd10iumd64.dll\0igd10iumd64.dll\0igd12umd64.dll\0";
+  static const WCHAR int32[] =
+    L"igdumdim32.dll\0igd10iumd32.dll\0igd10iumd32.dll\0igd12umd32.dll\0";
+  static const WCHAR warp[] =
+    L"d3d10warp.dll\0d3d10warp.dll\0d3d10warp.dll\0d3d10warp.dll\0";
+  const WCHAR *src = warp;
+  ULONG bytes = sizeof(warp);
+  if (vendor == 0x10DE) {
+    src = wow64 ? nv32 : nv64;
+    bytes = wow64 ? sizeof(nv32) : sizeof(nv64);
+  }
+  else if (vendor == 0x1002) {
+    src = wow64 ? amd32 : amd64;
+    bytes = wow64 ? sizeof(amd32) : sizeof(amd64);
+  }
+  else if (vendor == 0x8086) {
+    src = wow64 ? int32 : int64;
+    bytes = wow64 ? sizeof(int32) : sizeof(int64);
+  }
+  memcpy(out, src, bytes);
+  return bytes;
+}
+
 static GPU_DRIVER gpu_driver(const MimeBootGpu *gpu)
 {
   switch (gpu->vendor) {
@@ -2355,11 +2471,12 @@ static void display_adapter(void)
   WCHAR drv_date[24] = {};
   ULONG64 drv_date_data = 0;
   format_driver_date(drv_ft, drv_date, &drv_date_data);
-  ULONG gpu_n = HalBootInfo->gpu_count < MIME_BOOT_GPUS
-    ? HalBootInfo->gpu_count
-    : MIME_BOOT_GPUS;
+  ULONG order[MIME_BOOT_GPUS];
+  ULONG gpu_n = canonical_gpu_order(order);
   for (ULONG g = 0; g < gpu_n; g++) {
-    const MimeBootGpu *gpu = &HalBootInfo->gpus[g];
+    const MimeBootGpu *gpu = &HalBootInfo->gpus[order[g]];
+    ULONG64 ded_mem = gpu_dedicated_memory(gpu);
+    ULONG mem32 = ded_mem >= 0x100000000ull ? 0xFFF00000u : (ULONG)ded_mem;
     PCWSTR vid = video_id_str(g);
     WCHAR video_sub[180] = {};
     _snwprintf(
@@ -2392,7 +2509,7 @@ static void display_adapter(void)
     video_key(vid, driver.service, name, 0, drv_ref);
     directx_adapter(
       vid, name, gpu->vendor, gpu->device, ver64, 0x1, luid_base + g,
-      gpu->memory);
+      ded_mem);
     if (wcscmp(driver.service, L"BasicDisplay") != 0) {
       WCHAR img[120] = {};
       _snwprintf(
@@ -2405,6 +2522,12 @@ static void display_adapter(void)
                L"C:\\Windows\\System32\\%ls64.json", driver.icd);
     _snwprintf(icd_wow, RTL_NUMBER_OF(icd_wow) - 2,
                L"C:\\Windows\\SysWOW64\\%ls32.json", driver.icd);
+    WCHAR umd64[256] = {}, umd32[256] = {};
+    ULONG umd64_bytes = gpu_umd_list(gpu->vendor, FALSE, umd64);
+    ULONG umd32_bytes = gpu_umd_list(gpu->vendor, TRUE, umd32);
+    PCWSTR bios = gpu_bios_string(gpu->vendor);
+    PCWSTR dac = gpu_dac_type(gpu->vendor);
+    PCWSTR chip = gpu_chip_type(gpu, name);
     PCWSTR targets[2] = {ckey, video_sub};
     for (ULONG i = 0; i < 2; i++) {
       if (!targets[i] || !CmpOpenPath(targets[i], TRUE)) {
@@ -2420,9 +2543,15 @@ static void display_adapter(void)
       set_sz(targets[i], L"MatchingDeviceId", REG_SZ, hardware);
       set_sz(targets[i], L"InfPath", REG_SZ, inf);
       set_sz(targets[i], L"InfSection", REG_SZ, driver.section);
-      set_qword(targets[i], L"HardwareInformation.qwMemorySize", gpu->memory);
-      set(targets[i], L"HardwareInformation.AdapterString", REG_BINARY, name,
-          (ULONG)(wcslen(name) + 1) * sizeof(WCHAR));
+      set_qword(targets[i], L"HardwareInformation.qwMemorySize", ded_mem);
+      set_dword(targets[i], L"HardwareInformation.MemorySize", mem32);
+      set_sz(targets[i], L"HardwareInformation.AdapterString", REG_SZ, name);
+      set_sz(targets[i], L"HardwareInformation.BiosString", REG_SZ, bios);
+      set_sz(targets[i], L"HardwareInformation.DacType", REG_SZ, dac);
+      set_sz(targets[i], L"HardwareInformation.ChipType", REG_SZ, chip);
+      set(targets[i], L"UserModeDriverName", REG_MULTI_SZ, umd64, umd64_bytes);
+      set(targets[i], L"UserModeDriverNameWow", REG_MULTI_SZ, umd32,
+          umd32_bytes);
       set(targets[i], L"VulkanDriverName", REG_MULTI_SZ, icd,
           (ULONG)(wcslen(icd) + 2) * sizeof(WCHAR));
       set(targets[i], L"VulkanDriverNameWoW", REG_MULTI_SZ, icd_wow,
@@ -2804,7 +2933,7 @@ static void pci_device(const IOP_PCI_DEVICE *list, const IOP_PCI_DEVICE *d,
              L"%ls\\Device Parameters\\Interrupt Management", path);
   open_key(intr);
   if (gpu || basic) {
-    ULONG idx = gpu ? (ULONG)(gpu - HalBootInfo->gpus) : 0;
+    ULONG idx = gpu ? canonical_gpu_index(gpu) : 0;
     WCHAR drv[64] = {};
     _snwprintf(drv, RTL_NUMBER_OF(drv) - 1, L"%ls\\%04u", DISPLAY_CLASS, idx);
     set_sz(path, L"Driver", REG_SZ, drv);
@@ -2812,7 +2941,7 @@ static void pci_device(const IOP_PCI_DEVICE *list, const IOP_PCI_DEVICE *d,
     _snwprintf(params, RTL_NUMBER_OF(params) - 1, L"%ls\\Device Parameters",
                path);
     set_sz(params, L"VideoID", REG_SZ, video_id_str(idx));
-    if (gpu == HalBootInfo->gpus || basic) {
+    if (idx == 0 || basic) {
       host_monitors(d->Instance, d->Level);
     }
     return;
@@ -2909,6 +3038,7 @@ static void host_gpus(PCWSTR root)
     const MimeBootGpu *gpu = &HalBootInfo->gpus[i];
     if (gpu_on_bus(gpu))
       continue;
+    ULONG idx = canonical_gpu_index(gpu);
     WCHAR instance[160], hardware[100] = {}, name[128], location[64] = {};
     gpu_instance(gpu, instance, RTL_NUMBER_OF(instance));
     gpu_hardware_id(gpu, hardware, RTL_NUMBER_OF(hardware) - 1);
@@ -2921,13 +3051,13 @@ static void host_gpus(PCWSTR root)
     WCHAR path[220] = ENUM;
     wcscat(path, instance);
     WCHAR drv[64] = {};
-    _snwprintf(drv, RTL_NUMBER_OF(drv) - 1, L"%ls\\%04u", DISPLAY_CLASS, i);
+    _snwprintf(drv, RTL_NUMBER_OF(drv) - 1, L"%ls\\%04u", DISPLAY_CLASS, idx);
     set_sz(path, L"Driver", REG_SZ, drv);
     WCHAR params[260] = {};
     _snwprintf(params, RTL_NUMBER_OF(params) - 1, L"%ls\\Device Parameters",
                path);
-    set_sz(params, L"VideoID", REG_SZ, video_id_str(i));
-    if (i == 0) {
+    set_sz(params, L"VideoID", REG_SZ, video_id_str(idx));
+    if (idx == 0) {
       host_monitors(instance, 4);
     }
   }
@@ -3157,11 +3287,18 @@ static void tpm_populate_wmi(void)
   MmFreePage(out_page);
 }
 
+static BOOLEAN hid_is_virtual_vid(USHORT vid)
+{
+  return vid == 0x0627u || vid == 0x1AF4u || vid == 0x80EEu ||
+         vid == 0x15ADu || vid == 0x0E0Fu;
+}
+
 static void hid_input_register(
   const MimeBootHid *hid, BOOLEAN is_mouse, PCWSTR usb_hub, WCHAR inst_out[80])
 {
-  USHORT vid = hid->vendor_id ? hid->vendor_id : 0x045Eu;
-  USHORT pid = hid->product_id
+  BOOLEAN virt = hid->bus == 0x06u || hid_is_virtual_vid(hid->vendor_id);
+  USHORT vid = (!virt && hid->vendor_id) ? hid->vendor_id : 0x045Eu;
+  USHORT pid = (!virt && hid->product_id)
     ? hid->product_id
     : (is_mouse ? 0x0040u : 0x0750u);
   ULONG id = hid_instance_hash(vid, pid, is_mouse);
@@ -3194,7 +3331,7 @@ static void hid_input_register(
   inst_out[79] = 0;
 
   WCHAR desc[64] = {};
-  if (hid->name[0]) {
+  if (!virt && hid->name[0]) {
     widen(desc, RTL_NUMBER_OF(desc), hid->name);
   }
   else {
@@ -3870,6 +4007,78 @@ static void set_multi1(PCWSTR path, PCWSTR name, PCWSTR text)
   set(path, name, REG_MULTI_SZ, buf, (ULONG)(len + 2) * sizeof(WCHAR));
 }
 
+static BOOLEAN wcsistr_hit(PCWSTR hay, PCWSTR needle)
+{
+  SIZE_T nlen = wcslen(needle);
+  if (!nlen)
+    return FALSE;
+  for (PCWSTR p = hay; *p; p++) {
+    if (!_wcsnicmp(p, needle, nlen))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static void nic_driver_for_vendor(USHORT vendor, BOOLEAN is_wifi,
+                                  PCWSTR *out_mfr, PCWSTR *out_svc)
+{
+  switch (vendor) {
+  case 0x8086:
+    *out_mfr = L"Intel";
+    *out_svc = is_wifi ? L"Netwtw10" : L"e1dexpress";
+    return;
+  case 0x10EC:
+    *out_mfr = L"Realtek";
+    *out_svc = is_wifi ? L"rtwlane601" : L"rt640x64";
+    return;
+  case 0x14E4:
+    *out_mfr = L"Broadcom";
+    *out_svc = is_wifi ? L"BCMWL63A" : L"b57nd60a";
+    return;
+  case 0x14C3:
+    *out_mfr = L"MediaTek";
+    *out_svc = is_wifi ? L"mtkwl6ex" : L"NetAdapterCx";
+    return;
+  case 0x17CB:
+  case 0x168C:
+  case 0x1969:
+    *out_mfr = L"Qualcomm Atheros";
+    *out_svc = is_wifi ? L"Qcamain10x64" : L"L1C63x64";
+    return;
+  case 0x1D6A:
+  case 0x11AB:
+    *out_mfr = L"Marvell";
+    *out_svc = L"aqnic650";
+    return;
+  case 0x15B3:
+    *out_mfr = L"Mellanox";
+    *out_svc = L"mlx5";
+    return;
+  default:
+    return;
+  }
+}
+
+static void nic_driver_from_desc(PCWSTR desc, BOOLEAN is_wifi, PCWSTR *out_mfr,
+                                 PCWSTR *out_svc)
+{
+  if (wcsistr_hit(desc, L"Realtek"))
+    nic_driver_for_vendor(0x10EC, is_wifi, out_mfr, out_svc);
+  else if (wcsistr_hit(desc, L"Intel"))
+    nic_driver_for_vendor(0x8086, is_wifi, out_mfr, out_svc);
+  else if (wcsistr_hit(desc, L"Broadcom"))
+    nic_driver_for_vendor(0x14E4, is_wifi, out_mfr, out_svc);
+  else if (wcsistr_hit(desc, L"MediaTek"))
+    nic_driver_for_vendor(0x14C3, is_wifi, out_mfr, out_svc);
+  else if (wcsistr_hit(desc, L"Qualcomm") || wcsistr_hit(desc, L"Atheros") ||
+           wcsistr_hit(desc, L"Killer"))
+    nic_driver_for_vendor(0x17CB, is_wifi, out_mfr, out_svc);
+  else if (wcsistr_hit(desc, L"Marvell") || wcsistr_hit(desc, L"Aquantia"))
+    nic_driver_for_vendor(0x1D6A, is_wifi, out_mfr, out_svc);
+  else if (wcsistr_hit(desc, L"Mellanox") || wcsistr_hit(desc, L"ConnectX"))
+    nic_driver_for_vendor(0x15B3, is_wifi, out_mfr, out_svc);
+}
+
 static void network_registry(void)
 {
   MIME_AFD_CONFIG *c = AfdCopyConfig();
@@ -3964,10 +4173,12 @@ static void network_registry(void)
         if (p_wifi != is_wifi) {
           continue;
         }
-        if (seen++ == want_idx || !pci_svc) {
+        if (seen++ == want_idx || !pci_hwid) {
           pci_svc = plist[p].Service;
           pci_mfr = plist[p].Manufacturer;
           pci_hwid = plist[p].HardwareIds;
+          if (!pci_svc || !pci_svc[0])
+            nic_driver_for_vendor(plist[p].Vendor, is_wifi, &pci_mfr, &pci_svc);
           if (seen - 1 == want_idx) {
             break;
           }
@@ -3975,6 +4186,8 @@ static void network_registry(void)
       }
     }
 #endif
+    if (!pci_svc || !pci_svc[0])
+      nic_driver_from_desc(desc, is_wifi, &pci_mfr, &pci_svc);
     WCHAR ckey[180] = {};
     _snwprintf(ckey, RTL_NUMBER_OF(ckey) - 1, L"%ls\\%04u", net_cls, slot++);
     set_sz(ckey, L"NetCfgInstanceId", REG_SZ, wg);
@@ -3997,9 +4210,7 @@ static void network_registry(void)
     set_dword(ckey, L"Characteristics", 0x84u);
     WCHAR ndi[200] = {};
     _snwprintf(ndi, RTL_NUMBER_OF(ndi) - 1, L"%ls\\Ndi", ckey);
-    PCWSTR svc_name = (pci_svc && pci_svc[0])
-      ? pci_svc
-      : (is_wifi ? L"NetAdapterCx" : L"rt640x64");
+    PCWSTR svc_name = (pci_svc && pci_svc[0]) ? pci_svc : L"NetAdapterCx";
     set_sz(ndi, L"Service", REG_SZ, svc_name);
     WCHAR ndi_if[220] = {};
     _snwprintf(ndi_if, RTL_NUMBER_OF(ndi_if) - 1, L"%ls\\Interfaces", ndi);

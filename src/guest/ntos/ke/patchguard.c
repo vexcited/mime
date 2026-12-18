@@ -363,7 +363,7 @@ static void pg_hash_gdt(const ULONG64 *gdt, UCHAR out[32])
 {
   MimeHashCtx ctx;
   mime_sha256.init(&ctx);
-  for (ULONG i = 0; i < 16; i++) {
+  for (ULONG i = 0; i < 11; i++) {
     /* Slot KGDT64_R3_CMTEB changes base on WOW64 thread switches. */
     if (i == KGDT64_R3_CMTEB / 8)
       continue;
@@ -890,7 +890,7 @@ static BOOLEAN pg_capture_baseline(PG_PAYLOAD *p)
     p->Cpus[i].IdtBase = (ULONG64)pcr->IdtBase;
     p->Cpus[i].IdtLimit = idtr.Limit;
     p->Cpus[i].GdtBase = (ULONG64)pcr->GdtBase;
-    p->Cpus[i].GdtLimit = (USHORT)(16 * sizeof(ULONG64) - 1);
+    p->Cpus[i].GdtLimit = (USHORT)(11 * sizeof(ULONG64) - 1);
     if (pcr->GdtBase)
       pg_hash_gdt(pcr->GdtBase, p->Cpus[i].GdtHash);
   }

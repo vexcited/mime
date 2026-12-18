@@ -76,6 +76,27 @@ static volatile LONG g_call_lock;
 static PKLDR_DATA_TABLE_ENTRY g_backing_images[64];
 static ULONG g_backing_shadow_idx[64];
 static volatile ULONG g_backing_image_count;
+#define BACKING_FRAME_SLOTS 16384u
+static volatile ULONG64 *g_backing_frames;
+static volatile ULONG g_backing_frame_overflow;
+
+typedef struct _PIDDB_CACHE_ENTRY {
+  LIST_ENTRY List;
+  UNICODE_STRING DriverName;
+  ULONG TimeDateStamp;
+  NTSTATUS LoadStatus;
+  UCHAR StubData[16];
+} PIDDB_CACHE_ENTRY, *PPIDDB_CACHE_ENTRY;
+MIME_STATIC_ASSERT(sizeof(PIDDB_CACHE_ENTRY) == 0x38, "PIDDB_CACHE_ENTRY");
+
+static PLIST_ENTRY g_piddb_list;
+static PRTL_AVL_TABLE g_piddb_table;
+static PVOID g_piddb_saved_cmp;
+static PVOID g_piddb_saved_alloc;
+static PVOID g_piddb_saved_free;
+static volatile LONG g_piddb_spin;
+static BOOLEAN g_piddb_ready;
+static BOOLEAN g_piddb_genuine;
 static BOOLEAN g_hal_tables_bound;
 static PDRIVER_DISPATCH g_genuine_invalid_device_req;
 static ULONG_PTR g_genuine_driver_entry_ret;
@@ -695,13 +716,69 @@ static BOOLEAN gpu_vendor_present(ULONG vendor)
   return FALSE;
 }
 
-static BOOLEAN intel_gpu_modern(void)
+static BOOLEAN intel_is_gen12_plus(const MimeBootGpu *gpu)
+{
+  ULONG hi = (gpu->device >> 8) & 0xFFu;
+  switch (hi) {
+  case 0x46:
+  case 0x49:
+  case 0x4C:
+  case 0x4E:
+  case 0x56:
+  case 0x64:
+  case 0x7D:
+  case 0x9A:
+  case 0xA7:
+  case 0xB0:
+  case 0xE2:
+    return TRUE;
+  default:
+    break;
+  }
+  const char *s = gpu->name;
+  for (ULONG i = 0; s[i]; i++) {
+    if ((s[i] == 'X' || s[i] == 'x') && (s[i + 1] == 'e' || s[i + 1] == 'E'))
+      return TRUE;
+    if ((s[i] == 'A' || s[i] == 'a') && (s[i + 1] == 'r' || s[i + 1] == 'R') &&
+        (s[i + 2] == 'c' || s[i + 2] == 'C'))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static BOOLEAN intel_gpu_has_gen12_plus(void)
 {
   if (!HalBootInfo)
     return FALSE;
   for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
-    if (HalBootInfo->gpus[i].vendor == 0x8086u)
-      return HalBootInfo->gpus[i].device >= 0x4600u;
+    if (HalBootInfo->gpus[i].vendor == 0x8086u &&
+        intel_is_gen12_plus(&HalBootInfo->gpus[i]))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static BOOLEAN intel_gpu_has_legacy(void)
+{
+  if (!HalBootInfo)
+    return FALSE;
+  for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
+    if (HalBootInfo->gpus[i].vendor == 0x8086u &&
+        !intel_is_gen12_plus(&HalBootInfo->gpus[i]))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static BOOLEAN nvme_present(void)
+{
+  if (HalBootInfo && HalBootInfo->drive.is_nvme)
+    return TRUE;
+  const IOP_PCI_DEVICE *list = nullptr;
+  ULONG count = IopPciDevices(&list);
+  for (ULONG i = 0; i < count; i++) {
+    if (list[i].Class == 0x01 && list[i].Subclass == 0x08)
+      return TRUE;
   }
   return FALSE;
 }
@@ -711,18 +788,24 @@ static BOOLEAN row_vendor_allowed(PCSTR path)
   PCSTR leaf = leaf_of(path);
   if (!_stricmp(leaf, "winhv.sys"))
     return VslIsVsmEnabled();
+  if (!_stricmp(leaf, "stornvme.sys") || !_stricmp(leaf, "nvmedisk.sys") ||
+      !_stricmp(leaf, "dump_stornvme.sys"))
+    return nvme_present();
   if (!_stricmp(leaf, "nvlddmkm.sys"))
     return gpu_vendor_present(0x10DEu);
   if (!_stricmp(leaf, "amdkmdag.sys"))
     return gpu_vendor_present(0x1002u);
   if (!_stricmp(leaf, "igdkmdn64.sys"))
-    return gpu_vendor_present(0x8086u) && intel_gpu_modern();
+    return intel_gpu_has_gen12_plus();
   if (!_stricmp(leaf, "igdkmd64.sys"))
-    return gpu_vendor_present(0x8086u) && !intel_gpu_modern();
+    return intel_gpu_has_legacy();
 #if defined(__x86_64__)
   PCSTR vendor = KiProcessorVendor();
-  BOOLEAN intel = !strcmp(vendor, "GenuineIntel");
-  BOOLEAN amd = !strcmp(vendor, "AuthenticAMD");
+  BOOLEAN intel = !strcmp(vendor, "GenuineIntel") ||
+                  !strcmp(vendor, "CentaurHauls") ||
+                  !strcmp(vendor, "  Shanghai  ");
+  BOOLEAN amd = !strcmp(vendor, "AuthenticAMD") ||
+                !strcmp(vendor, "HygonGenuine");
   if (!_stricmp(leaf, "processr.sys"))
     return !intel && !amd;
   if (!_stricmp(leaf, "mcupdate_AuthenticAMD.dll"))
@@ -1085,8 +1168,6 @@ static void bind_row_driver(PCSTR path, PKLDR_DATA_TABLE_ENTRY entry)
   }
   if (!_stricmp(leaf, "processr.sys"))
     bind_driver_to_module(L"\\Driver\\Processor", entry);
-  if (!_stricmp(leaf, "igdkmdn64.sys"))
-    bind_driver_to_module(L"\\Driver\\igdkmd64", entry);
   if (!_stricmp(leaf, "BasicDisplay.sys")) {
     static const struct {
       PCWSTR Driver;
@@ -1211,10 +1292,12 @@ void MiSyncSystemImages(void)
       image->Tried = TRUE;
       prepare(i);
     }
+    BOOLEAN added = FALSE;
     MiLockLoadedModules();
     if (wanted && !image->Entry && image->Pages) {
       InsertHeadList(place_of(i), &own->InLoadOrderLinks);
       image->Entry = own;
+      added = TRUE;
     }
     else if (!wanted && image->Entry == own) {
       RemoveEntryList(&own->InLoadOrderLinks);
@@ -1222,6 +1305,8 @@ void MiSyncSystemImages(void)
     }
     PKLDR_DATA_TABLE_ENTRY active = image->Entry;
     MiUnlockLoadedModules();
+    if (added && own->BaseDllName.Buffer && own->BaseDllName.Length)
+      MiPiDDBCacheInsert(&own->BaseDllName, own->TimeDateStamp, STATUS_SUCCESS);
     if (active) {
       bind_row_driver(g_rows[i].Path, active);
     }
@@ -1466,26 +1551,31 @@ PKLDR_DATA_TABLE_ENTRY MiEnsureKernelImage(PULONG flags_out,
   if (!ok)
     return nullptr;
 #ifdef __x86_64__
-  /* Windows 11 PiDDBLock, PiDDBCacheList, PiDDBCacheTable, MmUnloadedDrivers. */
   if (own->TimeDateStamp == 0xFDA9ED74u && 0xFDA4E8u <= own->SizeOfImage) {
+    PERESOURCE lock = nullptr;
+    PLIST_ENTRY list = nullptr;
+    PVOID avl = nullptr;
     if (make_sysimage_range_rw(image, own->SizeOfImage, 0xF8B8E0u,
                                sizeof(ERESOURCE))) {
-      PERESOURCE lock = (PERESOURCE)((PUCHAR)own->DllBase + 0xF8B8E0ull);
+      lock = (PERESOURCE)((PUCHAR)own->DllBase + 0xF8B8E0ull);
       memset(lock, 0, sizeof(*lock));
       ExInitializeResourceLite(lock);
     }
     if (make_sysimage_range_rw(image, own->SizeOfImage, 0xFDA078u,
                                sizeof(LIST_ENTRY))) {
-      PLIST_ENTRY list = (PLIST_ENTRY)((PUCHAR)own->DllBase + 0xFDA078ull);
-      InitializeListHead(list);
+      list = (PLIST_ENTRY)((PUCHAR)own->DllBase + 0xFDA078ull);
     }
     if (make_sysimage_range_rw(image, own->SizeOfImage, 0xFDA480u, 0x68u)) {
-      PUCHAR avl = (PUCHAR)own->DllBase + 0xFDA480ull;
-      memset(avl, 0, 0x68u);
-      *(PULONG64)(avl + 0x00u) = (ULONG64)(ULONG_PTR)avl;
-      *(PULONG64)(avl + 0x48u) = (ULONG64)(ULONG_PTR)own->DllBase + 0x95DDF0ull;
-      *(PULONG64)(avl + 0x50u) = (ULONG64)(ULONG_PTR)own->DllBase + 0xAA4B00ull;
-      *(PULONG64)(avl + 0x58u) = (ULONG64)(ULONG_PTR)own->DllBase + 0xAB9150ull;
+      avl = (PVOID)((PUCHAR)own->DllBase + 0xFDA480ull);
+    }
+    if (list && avl) {
+      MiPiDDBCacheInit(lock, list, avl,
+                       (PUCHAR)own->DllBase + 0x95DDF0ull,
+                       (PUCHAR)own->DllBase + 0xAA4B00ull,
+                       (PUCHAR)own->DllBase + 0xAB9150ull);
+      if (own->BaseDllName.Buffer && own->BaseDllName.Length)
+        MiPiDDBCacheInsert(&own->BaseDllName, own->TimeDateStamp,
+                           STATUS_SUCCESS);
     }
     if (make_sysimage_range_rw(image, own->SizeOfImage, 0xEF5488u, 0x10u)) {
       MiAdoptUnloadedDrivers((PVOID *)((PUCHAR)own->DllBase + 0xEF5490ull),
@@ -2948,6 +3038,75 @@ static void sync_kernel_globals(void)
       LIST_ENTRY kdbg_head = {(PLIST_ENTRY)kdbg_va, (PLIST_ENTRY)kdbg_va};
       write_sysimage_data(image, m->SizeOfImage, 0x00F592F0u, &kdbg_head,
                           sizeof(kdbg_head));
+      static BOOLEAN g_kdbg_mm_probed;
+      static ULONG g_kdbg_mm_rvas[7];
+      static const USHORT mm_kdbg_offs[7] = {
+        0xe0u, 0xe8u, 0xf0u, 0xf8u, 0x100u, 0x110u, 0x258u,
+      };
+      if (!g_kdbg_mm_probed) {
+        g_kdbg_mm_probed = TRUE;
+        UCHAR orig_kdbg[0x3A0u];
+        if (read_sysimage_bytes(image, m->SizeOfImage, kdbg_rva, orig_kdbg,
+                                sizeof(orig_kdbg))) {
+          ULONG owner_tag = 0;
+          memcpy(&owner_tag, orig_kdbg + 0x10u, sizeof(owner_tag));
+          if (owner_tag == 0x4742444Bu) {
+            ULONG_PTR base_va = (ULONG_PTR)image->Base;
+            for (ULONG j = 0; j < 7u; j++) {
+              ULONG64 ptr = 0;
+              memcpy(&ptr, orig_kdbg + mm_kdbg_offs[j], sizeof(ptr));
+              if (ptr >= base_va && ptr < base_va + m->SizeOfImage) {
+                g_kdbg_mm_rvas[j] = (ULONG)(ptr - base_va);
+              }
+              else if (image->Preferred && ptr >= image->Preferred &&
+                       ptr < image->Preferred + m->SizeOfImage) {
+                g_kdbg_mm_rvas[j] = (ULONG)(ptr - image->Preferred);
+              }
+            }
+          }
+        }
+        KdSetGenuineMmGlobals(g_kdbg_mm_rvas);
+      }
+      ULONG mm_pf = 0;
+      ULONG_PTR mm_lo = 0, mm_hi = 0, mm_num = 0;
+      SIZE_T mm_max_np = 0, mm_peak = 0;
+      ULONG64 mm_np_start = 0;
+      KdQueryMmGlobals(&mm_pf, &mm_lo, &mm_hi, &mm_num, &mm_max_np,
+                       &mm_np_start, &mm_peak);
+      if (g_kdbg_mm_rvas[0])
+        write_sysimage_data(image, m->SizeOfImage, g_kdbg_mm_rvas[0], &mm_pf,
+                            sizeof(mm_pf));
+      if (g_kdbg_mm_rvas[1])
+        write_sysimage_data(image, m->SizeOfImage, g_kdbg_mm_rvas[1], &mm_lo,
+                            sizeof(mm_lo));
+      if (g_kdbg_mm_rvas[2])
+        write_sysimage_data(image, m->SizeOfImage, g_kdbg_mm_rvas[2], &mm_hi,
+                            sizeof(mm_hi));
+      if (g_kdbg_mm_rvas[3])
+        write_sysimage_data(image, m->SizeOfImage, g_kdbg_mm_rvas[3], &mm_num,
+                            sizeof(mm_num));
+      if (g_kdbg_mm_rvas[4])
+        write_sysimage_data(image, m->SizeOfImage, g_kdbg_mm_rvas[4],
+                            &mm_max_np, sizeof(mm_max_np));
+      if (g_kdbg_mm_rvas[5])
+        write_sysimage_data(image, m->SizeOfImage, g_kdbg_mm_rvas[5],
+                            &mm_np_start, sizeof(mm_np_start));
+      if (g_kdbg_mm_rvas[6])
+        write_sysimage_data(image, m->SizeOfImage, g_kdbg_mm_rvas[6], &mm_peak,
+                            sizeof(mm_peak));
+      static BOOLEAN g_pool_tables_adopted;
+      if (!g_pool_tables_adopted &&
+          make_sysimage_range_rw(image, m->SizeOfImage, 0x0F8DFE0u,
+                                 sizeof(PVOID)) &&
+          make_sysimage_range_rw(image, m->SizeOfImage, 0x0F8CFE0u,
+                                 sizeof(SIZE_T)) &&
+          make_sysimage_range_rw(image, m->SizeOfImage, 0x00EFEBB8u,
+                                 sizeof(PVOID))) {
+        g_pool_tables_adopted = TRUE;
+        ExAdoptPoolTables((PVOID *)(image->Base + 0x0F8DFE0u),
+                          (SIZE_T *)(image->Base + 0x0F8CFE0u),
+                          (PVOID *)(image->Base + 0x00EFEBB8u));
+      }
       KdInitializeDataBlock();
       ULONG64 kdbg[0x3A0u / sizeof(ULONG64)];
       KdCopyDataBlock(kdbg);
@@ -3686,7 +3845,7 @@ static void sync_ci_image(ULONG index)
   }
   if (!g_ci_options_rva)
     return;
-  ULONG ci_opts = 0x00000006u | (VslIsHvciEnabled() ? 0x0001C000u : 0u);
+  ULONG ci_opts = SeComputeCiOptions();
   write_sysimage_data(image, m->SizeOfImage, g_ci_options_rva, &ci_opts,
                       sizeof(ci_opts));
 }
@@ -4464,10 +4623,221 @@ void MiRegisterWin32kState(const WIN32_CALLOUTS *callouts)
 #endif
 }
 
+static ULONG backing_frame_hash(ULONG64 frame)
+{
+  return (ULONG)(((frame >> PAGE_SHIFT) * 0x9E3779B97F4A7C15ull) >> 32) &
+         (BACKING_FRAME_SLOTS - 1u);
+}
+
+static void record_backing_frames(PKLDR_DATA_TABLE_ENTRY backing)
+{
+  if (!backing || !backing->DllBase || !backing->SizeOfImage ||
+      backing == MiBackingKernelModule())
+    return;
+  volatile ULONG64 *frames =
+    __atomic_load_n(&g_backing_frames, __ATOMIC_ACQUIRE);
+  if (!frames) {
+    ULONG64 *alloc = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                     BACKING_FRAME_SLOTS * sizeof(ULONG64),
+                                     KI_TAG('M', 'm', 'S', 'i'));
+    if (!alloc) {
+      __atomic_store_n(&g_backing_frame_overflow, 1u, __ATOMIC_RELEASE);
+      return;
+    }
+    volatile ULONG64 *expected = nullptr;
+    if (__atomic_compare_exchange_n(&g_backing_frames, &expected, alloc, FALSE,
+                                    __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+      frames = alloc;
+    }
+    else {
+      ExFreePool(alloc);
+      frames = expected;
+    }
+  }
+  ULONG_PTR base = (ULONG_PTR)backing->DllBase & ~(ULONG_PTR)(PAGE_SIZE - 1);
+  ULONG_PTR end = ROUND_TO_PAGES((ULONG_PTR)backing->DllBase +
+                                 backing->SizeOfImage);
+  for (ULONG_PTR va = base; va < end; va += PAGE_SIZE) {
+    LARGE_INTEGER pa = MmGetPhysicalAddress((PVOID)va);
+    ULONG64 frame = (ULONG64)pa.QuadPart & ~(ULONG64)(PAGE_SIZE - 1);
+    if (!frame)
+      continue;
+    ULONG slot = backing_frame_hash(frame);
+    BOOLEAN inserted = FALSE;
+    for (ULONG probe = 0; probe < BACKING_FRAME_SLOTS; probe++) {
+      ULONG idx = (slot + probe) & (BACKING_FRAME_SLOTS - 1u);
+      ULONG64 seen = __atomic_load_n(&frames[idx], __ATOMIC_ACQUIRE);
+      if (seen == frame) {
+        inserted = TRUE;
+        break;
+      }
+      if (!seen &&
+          __atomic_compare_exchange_n(&frames[idx], &seen, frame, FALSE,
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        inserted = TRUE;
+        break;
+      }
+    }
+    if (!inserted)
+      __atomic_store_n(&g_backing_frame_overflow, 1u, __ATOMIC_RELEASE);
+  }
+}
+
+BOOLEAN MiIsBackingImagePhysical(ULONG64 pa)
+{
+  ULONG64 frame = pa & ~(ULONG64)(PAGE_SIZE - 1);
+  if (!frame)
+    return FALSE;
+  volatile ULONG64 *frames =
+    __atomic_load_n(&g_backing_frames, __ATOMIC_ACQUIRE);
+  if (frames) {
+    ULONG slot = backing_frame_hash(frame);
+    for (ULONG probe = 0; probe < BACKING_FRAME_SLOTS; probe++) {
+      ULONG idx = (slot + probe) & (BACKING_FRAME_SLOTS - 1u);
+      ULONG64 seen = __atomic_load_n(&frames[idx], __ATOMIC_ACQUIRE);
+      if (!seen)
+        break;
+      if (seen == frame)
+        return TRUE;
+    }
+  }
+  if (!__atomic_load_n(&g_backing_frame_overflow, __ATOMIC_ACQUIRE))
+    return FALSE;
+  ULONG count = __atomic_load_n(&g_backing_image_count, __ATOMIC_ACQUIRE);
+  for (ULONG b = 0; b < count; b++) {
+    PKLDR_DATA_TABLE_ENTRY m = g_backing_images[b];
+    if (!m || !m->DllBase || !m->SizeOfImage || m == MiBackingKernelModule())
+      continue;
+    ULONG_PTR base = (ULONG_PTR)m->DllBase & ~(ULONG_PTR)(PAGE_SIZE - 1);
+    ULONG_PTR end = ROUND_TO_PAGES((ULONG_PTR)m->DllBase + m->SizeOfImage);
+    for (ULONG_PTR va = base; va < end; va += PAGE_SIZE) {
+      LARGE_INTEGER p = MmGetPhysicalAddress((PVOID)va);
+      if (((ULONG64)p.QuadPart & ~(ULONG64)(PAGE_SIZE - 1)) == frame)
+        return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static RTL_GENERIC_COMPARE_RESULTS NTAPI piddb_compare(PRTL_AVL_TABLE table,
+                                                       PVOID first,
+                                                       PVOID second)
+{
+  (void)table;
+  const PIDDB_CACHE_ENTRY *a = (const PIDDB_CACHE_ENTRY *)first;
+  const PIDDB_CACHE_ENTRY *b = (const PIDDB_CACHE_ENTRY *)second;
+  if (a->TimeDateStamp < b->TimeDateStamp)
+    return GenericLessThan;
+  if (a->TimeDateStamp > b->TimeDateStamp)
+    return GenericGreaterThan;
+  LONG cmp = RtlCompareUnicodeString(&a->DriverName, &b->DriverName, TRUE);
+  if (cmp < 0)
+    return GenericLessThan;
+  if (cmp > 0)
+    return GenericGreaterThan;
+  return GenericEqual;
+}
+
+static PVOID NTAPI piddb_allocate(PRTL_AVL_TABLE table, ULONG bytes)
+{
+  (void)table;
+  return ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes,
+                         KI_TAG('P', 'i', 'D', 'b'));
+}
+
+static void NTAPI piddb_free(PRTL_AVL_TABLE table, PVOID buffer)
+{
+  (void)table;
+  if (buffer)
+    ExFreePool(buffer);
+}
+
+void MiPiDDBCacheInit(PERESOURCE lock, PLIST_ENTRY list, PVOID avl_table,
+                      PVOID cmp_fn, PVOID alloc_fn, PVOID free_fn)
+{
+  if (!list || !avl_table)
+    return;
+  BOOLEAN is_genuine = cmp_fn != nullptr;
+  ULONG64 state = KiAcquireRawLock(&g_piddb_spin);
+  if (g_piddb_ready && (g_piddb_genuine || !is_genuine)) {
+    KiReleaseRawLock(&g_piddb_spin, state);
+    return;
+  }
+  InitializeListHead(list);
+  PRTL_AVL_TABLE tbl = (PRTL_AVL_TABLE)avl_table;
+  RtlInitializeGenericTableAvl(tbl, piddb_compare, piddb_allocate, piddb_free,
+                               nullptr);
+  (void)lock;
+  g_piddb_list = list;
+  g_piddb_table = tbl;
+  g_piddb_saved_cmp = cmp_fn ? cmp_fn : (PVOID)piddb_compare;
+  g_piddb_saved_alloc = alloc_fn ? alloc_fn : (PVOID)piddb_allocate;
+  g_piddb_saved_free = free_fn ? free_fn : (PVOID)piddb_free;
+  tbl->CompareRoutine = (PRTL_AVL_COMPARE_ROUTINE)g_piddb_saved_cmp;
+  tbl->AllocateRoutine = (PRTL_AVL_ALLOCATE_ROUTINE)g_piddb_saved_alloc;
+  tbl->FreeRoutine = (PRTL_AVL_FREE_ROUTINE)g_piddb_saved_free;
+  g_piddb_ready = TRUE;
+  g_piddb_genuine = is_genuine;
+  KiReleaseRawLock(&g_piddb_spin, state);
+#ifdef __x86_64__
+  if (cmp_fn)
+    add_call_entry((ULONG_PTR)cmp_fn, (PVOID)piddb_compare,
+                   "PiCompareDDBCacheEntries");
+  if (alloc_fn)
+    add_call_entry((ULONG_PTR)alloc_fn, (PVOID)piddb_allocate,
+                   "PiAllocateGenericTableEntry");
+  if (free_fn)
+    add_call_entry((ULONG_PTR)free_fn, (PVOID)piddb_free,
+                   "PiFreeGenericTableEntry");
+#endif
+}
+
+void MiPiDDBCacheInsert(PCUNICODE_STRING driver_name, ULONG timestamp,
+                        NTSTATUS status)
+{
+  if (!g_piddb_ready || !g_piddb_table || !g_piddb_list || !driver_name ||
+      !driver_name->Buffer || !driver_name->Length)
+    return;
+  USHORT len = driver_name->Length;
+  PWSTR name_copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, len + sizeof(WCHAR),
+                                    KI_TAG('P', 'i', 'D', 'b'));
+  if (!name_copy)
+    return;
+  memcpy(name_copy, driver_name->Buffer, len);
+  name_copy[len / sizeof(WCHAR)] = 0;
+
+  PIDDB_CACHE_ENTRY key = {};
+  key.DriverName.Length = len;
+  key.DriverName.MaximumLength = (USHORT)(len + sizeof(WCHAR));
+  key.DriverName.Buffer = name_copy;
+  key.TimeDateStamp = timestamp;
+  key.LoadStatus = status;
+
+  BOOLEAN added = FALSE;
+  ULONG64 state = KiAcquireRawLock(&g_piddb_spin);
+  g_piddb_table->CompareRoutine = piddb_compare;
+  g_piddb_table->AllocateRoutine = piddb_allocate;
+  g_piddb_table->FreeRoutine = piddb_free;
+  PPIDDB_CACHE_ENTRY inserted = (PPIDDB_CACHE_ENTRY)
+    RtlInsertElementGenericTableAvl(g_piddb_table, &key, sizeof(key), &added);
+  if (inserted && added) {
+    InitializeListHead(&inserted->List);
+    InsertTailList(g_piddb_list, &inserted->List);
+  }
+  g_piddb_table->CompareRoutine = (PRTL_AVL_COMPARE_ROUTINE)g_piddb_saved_cmp;
+  g_piddb_table->AllocateRoutine =
+    (PRTL_AVL_ALLOCATE_ROUTINE)g_piddb_saved_alloc;
+  g_piddb_table->FreeRoutine = (PRTL_AVL_FREE_ROUTINE)g_piddb_saved_free;
+  KiReleaseRawLock(&g_piddb_spin, state);
+  if (!inserted || !added)
+    ExFreePool(name_copy);
+}
+
 void MiRegisterBackingImage(PKLDR_DATA_TABLE_ENTRY backing)
 {
   if (!backing)
     return;
+  record_backing_frames(backing);
   ExAcquireFastMutex(&g_sync_lock);
   ULONG shadow_idx = ~0u;
   if (backing == MiBackingKernelModule()) {

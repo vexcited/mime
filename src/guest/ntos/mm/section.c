@@ -225,8 +225,10 @@ ULONG64 MiSectionPage(PSECTION s, ULONG index)
     PSECTION copy = __atomic_load_n(&s->Redirect, __ATOMIC_ACQUIRE);
     if (copy)
         return index < copy->PageCount ? MiSectionPage(copy, index) : 0;
-    if ((s->Flags & MI_SECTION_PHYSICAL) && !s->Pages)
-        return (ULONG64)index << PAGE_SHIFT;
+    if ((s->Flags & MI_SECTION_PHYSICAL) && !s->Pages) {
+      ULONG64 pa = (ULONG64)index << PAGE_SHIFT;
+      return MiIsHiddenPhysical(pa) ? 0 : pa;
+    }
     ULONG64 pa = __atomic_load_n(&s->Pages[index], __ATOMIC_ACQUIRE);
     if (pa)
         return pa;
@@ -531,8 +533,10 @@ ULONG64 MiSectionReadyPage(PMMVAD vad, ULONG64 index, ULONG protect)
     PSECTION copy = __atomic_load_n(&s->Redirect, __ATOMIC_ACQUIRE);
     if (copy)
         return index < copy->PageCount ? __atomic_load_n(&copy->Pages[index], __ATOMIC_ACQUIRE) : 0;
-    if ((s->Flags & MI_SECTION_PHYSICAL) && !s->Pages)
-        return (ULONG64)index << PAGE_SHIFT;
+    if ((s->Flags & MI_SECTION_PHYSICAL) && !s->Pages) {
+      ULONG64 pa = (ULONG64)index << PAGE_SHIFT;
+      return MiIsHiddenPhysical(pa) ? 0 : pa;
+    }
     ULONG64 source = __atomic_load_n(&s->Pages[index], __ATOMIC_ACQUIRE);
     if (source && MmWindowPageLost(s, source))
         return 0;
@@ -1845,6 +1849,9 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
         pages = want;
     }
     SIZE_T bytes = pages << PAGE_SHIFT;
+    if ((s->Flags & MI_SECTION_PHYSICAL) && !s->Pages &&
+        MiIsHiddenPhysicalRange(first_page << PAGE_SHIFT, bytes))
+      return STATUS_ACCESS_DENIED;
 
     MiLockAddressSpace(as);
     if (!as->Root) {

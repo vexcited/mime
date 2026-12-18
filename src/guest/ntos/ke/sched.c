@@ -761,7 +761,6 @@ BOOLEAN NTAPI KeRemoveQueueDpc(PRKDPC dpc)
     return removed;
 }
 
-/* dispatcher lock held, irql DISPATCH_LEVEL. */
 void KiDeliverDpcs(void)
 {
   PKPRCB prcb = KeGetCurrentPrcb();
@@ -770,8 +769,18 @@ void KiDeliverDpcs(void)
 #ifdef __x86_64__
   __atomic_store_n(&prcb->DpcRoutineActive, TRUE, __ATOMIC_RELEASE);
 #endif
-  while (prcb->DpcHead.Next) {
+  for (;;) {
+    ULONG64 s = KiAcquireDispatcherLock();
     PSINGLE_LIST_ENTRY e = prcb->DpcHead.Next;
+    if (!e) {
+      prcb->DpcPending = FALSE;
+#ifdef __x86_64__
+      __atomic_and_fetch(&prcb->DpcRequestSummary, (USHORT)~1u,
+                         __ATOMIC_RELEASE);
+#endif
+      KiReleaseDispatcherLock(s);
+      break;
+    }
     prcb->DpcHead.Next = e->Next;
     PKDPC dpc = CONTAINING_RECORD(e, KDPC, DpcListEntry);
     dpc->Inserted = 0;
@@ -780,13 +789,12 @@ void KiDeliverDpcs(void)
     PVOID ctx = dpc->DeferredContext;
     PVOID a1 = dpc->SystemArgument1;
     PVOID a2 = dpc->SystemArgument2;
+    KiReleaseDispatcherLock(s);
     routine(dpc, ctx, a1, a2);
   }
-  prcb->DpcPending = FALSE;
   prcb->InDpc = FALSE;
 #ifdef __x86_64__
   __atomic_store_n(&prcb->DpcRoutineActive, FALSE, __ATOMIC_RELEASE);
-  __atomic_and_fetch(&prcb->DpcRequestSummary, (USHORT)~1u, __ATOMIC_RELEASE);
 #endif
   KiChargeServiceTime(prcb, start, TRUE);
 }

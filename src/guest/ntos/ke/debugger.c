@@ -171,6 +171,9 @@ static struct {
 } g_mm_phys_mem_desc;
 static PVOID g_mm_physical_memory_block = &g_mm_phys_mem_desc;
 static PVOID g_pool_track_table;
+static PVOID g_pool_big_table;
+static SIZE_T g_pool_big_size;
+static ULONG g_genuine_mm_rvas[7];
 static ULONG g_mm_number_of_paging_files;
 static SIZE_T g_mm_peak_commitment;
 static ULONG_PTR g_mm_lowest_physical_page;
@@ -235,17 +238,8 @@ static LIST_ENTRY KdpDebuggerDataListHead;
  * windows booted without a debugger encodes the block in KeInitSystem with the keys of KiInitializeKernel, and
  * KdCopyDataBlock decodes a copy for whoever asks. mime never boots with one.
  */
-void KdInitializeDataBlock(void)
+static void refresh_mm_globals(void)
 {
-    PUCHAR out = KdDebuggerDataBlock;
-    memset(out, 0, KDBG_SIZE);
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_kdbg_constants); i++)
-        put64(out, g_kdbg_constants[i].Offset, g_kdbg_constants[i].Value);
-    KdpDebuggerDataListHead.Flink = KdpDebuggerDataListHead.Blink = (PLIST_ENTRY)out;
-    put64(out, 0, (ULONG64)&KdpDebuggerDataListHead);
-    put64(out, 8, (ULONG64)&KdpDebuggerDataListHead);
-    put32(out, 0x10, KDBG_TAG);
-    put32(out, 0x14, KDBG_SIZE);
   ULONG64 phys_ram = HalBootInfo && HalBootInfo->phys_ram_size &&
                              HalBootInfo->phys_ram_size <= HalBootInfo->ram_size
                        ? HalBootInfo->phys_ram_size
@@ -265,6 +259,51 @@ void KdInitializeDataBlock(void)
   g_mm_lowest_physical_page = page_count ? base_page : 0;
   g_mm_highest_physical_page = page_count ? base_page + page_count - 1 : 0;
   g_mm_number_of_physical_pages = page_count;
+  g_pool_track_table = ExGetWinPoolTrackTable();
+  g_pool_big_table = ExGetWinBigPoolTable(&g_pool_big_size);
+}
+
+void KdSetGenuineMmGlobals(const ULONG rvas[7])
+{
+  if (!rvas)
+    return;
+  for (ULONG i = 0; i < 7; i++)
+    g_genuine_mm_rvas[i] = rvas[i];
+}
+
+void KdQueryMmGlobals(ULONG *paging_files, ULONG_PTR *lowest_page,
+                      ULONG_PTR *highest_page, ULONG_PTR *num_pages,
+                      SIZE_T *max_np, ULONG64 *np_start, SIZE_T *peak_commit)
+{
+  refresh_mm_globals();
+  if (paging_files)
+    *paging_files = g_mm_number_of_paging_files;
+  if (lowest_page)
+    *lowest_page = g_mm_lowest_physical_page;
+  if (highest_page)
+    *highest_page = g_mm_highest_physical_page;
+  if (num_pages)
+    *num_pages = g_mm_number_of_physical_pages;
+  if (max_np)
+    *max_np = g_mm_max_nonpaged_pool;
+  if (np_start)
+    *np_start = g_mm_nonpaged_pool_start;
+  if (peak_commit)
+    *peak_commit = g_mm_peak_commitment;
+}
+
+void KdInitializeDataBlock(void)
+{
+    PUCHAR out = KdDebuggerDataBlock;
+    memset(out, 0, KDBG_SIZE);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_kdbg_constants); i++)
+        put64(out, g_kdbg_constants[i].Offset, g_kdbg_constants[i].Value);
+    KdpDebuggerDataListHead.Flink = KdpDebuggerDataListHead.Blink = (PLIST_ENTRY)out;
+    put64(out, 0, (ULONG64)&KdpDebuggerDataListHead);
+    put64(out, 8, (ULONG64)&KdpDebuggerDataListHead);
+    put32(out, 0x10, KDBG_TAG);
+    put32(out, 0x14, KDBG_SIZE);
+  refresh_mm_globals();
 
   PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
   BOOLEAN gen26300 = km && km->DllBase && km->TimeDateStamp == 0xFDA9ED74u &&
@@ -318,15 +357,34 @@ void KdInitializeDataBlock(void)
                         : (PVOID)&g_mm_pfn_database));
   put64(out, 0x360, MmPteBase);
 #endif
-  if (!kbase) {
-    put64(out, 0xe0, (ULONG64)&g_mm_number_of_paging_files);
-    put64(out, 0xe8, (ULONG64)&g_mm_lowest_physical_page);
-    put64(out, 0xf0, (ULONG64)&g_mm_highest_physical_page);
-    put64(out, 0xf8, (ULONG64)&g_mm_number_of_physical_pages);
-    put64(out, 0x100, (ULONG64)&g_mm_max_nonpaged_pool);
-    put64(out, 0x110, (ULONG64)&g_mm_nonpaged_pool_start);
-    put64(out, 0x258, (ULONG64)&g_mm_peak_commitment);
-  }
+  put64(out, 0xe0,
+        (ULONG64)(kbase && g_genuine_mm_rvas[0]
+                    ? (PVOID)(kbase + g_genuine_mm_rvas[0])
+                    : (PVOID)&g_mm_number_of_paging_files));
+  put64(out, 0xe8,
+        (ULONG64)(kbase && g_genuine_mm_rvas[1]
+                    ? (PVOID)(kbase + g_genuine_mm_rvas[1])
+                    : (PVOID)&g_mm_lowest_physical_page));
+  put64(out, 0xf0,
+        (ULONG64)(kbase && g_genuine_mm_rvas[2]
+                    ? (PVOID)(kbase + g_genuine_mm_rvas[2])
+                    : (PVOID)&g_mm_highest_physical_page));
+  put64(out, 0xf8,
+        (ULONG64)(kbase && g_genuine_mm_rvas[3]
+                    ? (PVOID)(kbase + g_genuine_mm_rvas[3])
+                    : (PVOID)&g_mm_number_of_physical_pages));
+  put64(out, 0x100,
+        (ULONG64)(kbase && g_genuine_mm_rvas[4]
+                    ? (PVOID)(kbase + g_genuine_mm_rvas[4])
+                    : (PVOID)&g_mm_max_nonpaged_pool));
+  put64(out, 0x110,
+        (ULONG64)(kbase && g_genuine_mm_rvas[5]
+                    ? (PVOID)(kbase + g_genuine_mm_rvas[5])
+                    : (PVOID)&g_mm_nonpaged_pool_start));
+  put64(out, 0x258,
+        (ULONG64)(kbase && g_genuine_mm_rvas[6]
+                    ? (PVOID)(kbase + g_genuine_mm_rvas[6])
+                    : (PVOID)&g_mm_peak_commitment));
   put64(out, 0x140,
         (ULONG64)(kbase ? (PVOID)(kbase + 0x00FC6F50u)
                         : (PVOID)&g_paged_pool_size));
@@ -383,6 +441,10 @@ void KdInitializeDataBlock(void)
     put64(out, 0x308, (ULONG64)(kbase + 0x0F8DFE0u));
     put64(out, 0x310, (ULONG64)(kbase + 0x0F8CFE0u));
     put64(out, 0x330, (ULONG64)(kbase + 0x00E0EBC8u));
+  }
+  else {
+    put64(out, 0x308, (ULONG64)&g_pool_big_table);
+    put64(out, 0x310, (ULONG64)&g_pool_big_size);
   }
   put64(out, 0x388,
         (ULONG64)(kbase && km->SizeOfImage > 0x01201848u

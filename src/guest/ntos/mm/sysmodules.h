@@ -148,7 +148,7 @@
 {"\\SystemRoot\\System32\\drivers\\igdkmd64.sys", 0x49104080, 0x1,
  L"\\Driver\\igdkmd64"},
 {"\\SystemRoot\\System32\\drivers\\igdkmdn64.sys", 0x49104080, 0x1,
- L"\\Driver\\igdkmd64"},
+ L"\\Driver\\igdkmdn64"},
 {"\\SystemRoot\\System32\\cdd.dll", 0x49104080, 0x1, nullptr},
 {"\\SystemRoot\\System32\\drivers\\WUDFRd.sys", 0x49104080, 0x1, L"\\Driver\\wudfrd"},
 {"\\SystemRoot\\System32\\drivers\\IndirectKmd.sys", 0x49104080, 0x1, L"\\Driver\\indirectkmd"},

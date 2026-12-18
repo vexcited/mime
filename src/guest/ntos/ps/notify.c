@@ -347,13 +347,14 @@ void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base,
           (seg->SegmentFlags & 0x80FFFFFFu) | (sig_byte << 24);
     }
   }
+  BOOLEAN system_mode = !process || (ULONG_PTR)base > MIME_USER_ADDRESS_LIMIT;
   IMAGE_INFO_EX info = {};
   info.Size = sizeof(info);
   info.ImageInfo.Properties =
-      IMAGE_ADDRESSING_MODE_32BIT | IMAGE_INFO_EXTENDED_INFO_PRESENT |
-      IMAGE_INFO_SYSTEM_MODE |
-      ((ULONG)(sig_level & 0xFu) << IMAGE_INFO_SIGNATURE_LEVEL_SHIFT) |
-      ((ULONG)(sig_type & 0x7u) << IMAGE_INFO_SIGNATURE_TYPE_SHIFT);
+    IMAGE_ADDRESSING_MODE_32BIT | IMAGE_INFO_EXTENDED_INFO_PRESENT |
+    (system_mode ? IMAGE_INFO_SYSTEM_MODE : 0u) |
+    ((ULONG)(sig_level & 0xFu) << IMAGE_INFO_SIGNATURE_LEVEL_SHIFT) |
+    ((ULONG)(sig_type & 0x7u) << IMAGE_INFO_SIGNATURE_TYPE_SHIFT);
   info.ImageInfo.ImageBase = base;
   info.ImageInfo.ImageSize = size;
   info.FileObject = file;
@@ -365,6 +366,37 @@ void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base,
                                       RTL_NUMBER_OF(full_buf))) &&
         resolved.Length)
       copy = resolved;
+  }
+  if (!process) {
+    PKLDR_DATA_TABLE_ENTRY mod = MiLookupModule((ULONG_PTR)base);
+    if (mod && mod->BaseDllName.Buffer && mod->BaseDllName.Length) {
+      MiPiDDBCacheInsert(&mod->BaseDllName, mod->TimeDateStamp, STATUS_SUCCESS);
+    }
+    else if (copy.Buffer && copy.Length) {
+      ULONG chars = copy.Length / sizeof(WCHAR);
+      ULONG start = chars;
+      while (start > 0 && copy.Buffer[start - 1] != L'\\')
+        start--;
+      UNICODE_STRING leaf = {
+        .Length = (USHORT)((chars - start) * sizeof(WCHAR)),
+        .MaximumLength = (USHORT)((chars - start) * sizeof(WCHAR)),
+        .Buffer = copy.Buffer + start,
+      };
+      ULONG ts = 0;
+      if (base && size >= sizeof(IMAGE_DOS_HEADER)) {
+        const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew >= 0 &&
+            (SIZE_T)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) <= size) {
+          const IMAGE_NT_HEADERS64 *nt =
+            (const IMAGE_NT_HEADERS64 *)((const UCHAR *)base + dos->e_lfanew);
+          if (nt->Signature == IMAGE_NT_SIGNATURE)
+            ts = nt->FileHeader.TimeDateStamp;
+        }
+      }
+      MiPiDDBCacheInsert(&leaf, ts, STATUS_SUCCESS);
+    }
+    SeNotifyImageVerificationDriverInfo(&copy, base, size, file, sig_level,
+                                        sig_type);
   }
   PS_NOTIFY_BLOCK *list[NOTIFY_SLOTS];
   ULONG count = snapshot_notify(g_image, list);

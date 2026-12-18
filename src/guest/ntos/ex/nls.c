@@ -148,22 +148,8 @@ NTSTATUS NTAPI NtManageHotPatch(ULONG klass, PVOID data, ULONG length,
     }
     case 8:
       return STATUS_OBJECT_NAME_NOT_FOUND;
-    case 9: {
-      ULONG enabled = 0;
-      out_len = sizeof(enabled);
-      if (returned) {
-        if (mode == UserMode)
-          KiCopyToUser(returned, &out_len, sizeof(out_len));
-        else
-          *returned = out_len;
-      }
-      if (!data || length < sizeof(enabled))
-        return STATUS_BUFFER_TOO_SMALL;
-      if (mode == UserMode)
-        return KiCopyToUser(data, &enabled, sizeof(enabled));
-      memcpy(data, &enabled, sizeof(enabled));
-      return STATUS_SUCCESS;
-    }
+    case 9:
+      return STATUS_NOT_SUPPORTED;
     default:
       if (!data || !length)
         return STATUS_INVALID_PARAMETER;

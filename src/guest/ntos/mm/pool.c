@@ -41,6 +41,28 @@ typedef struct POOL_TAG_USE {
 #define POOL_TAG_SLOTS 4096
 static POOL_TAG_USE g_tag_use[POOL_TAG_SLOTS];
 
+typedef struct WIN_POOL_BIG_PAGE {
+  PVOID Va;
+  ULONG Key;
+  ULONG Pattern;
+  ULONG_PTR NumberOfBytes;
+} WIN_POOL_BIG_PAGE;
+MIME_STATIC_ASSERT(sizeof(WIN_POOL_BIG_PAGE) == 0x18, "WIN_POOL_BIG_PAGE");
+
+typedef struct WIN_POOL_TRACKER {
+  volatile LONG Key;
+  volatile LONG NonPagedAllocs;
+  volatile LONG NonPagedFrees;
+  ULONG Pad;
+  volatile SIZE_T NonPagedBytes;
+  volatile ULONG PagedAllocs;
+  volatile ULONG PagedFrees;
+  volatile SIZE_T PagedBytes;
+} WIN_POOL_TRACKER;
+MIME_STATIC_ASSERT(sizeof(WIN_POOL_TRACKER) == 0x28, "WIN_POOL_TRACKER");
+
+static WIN_POOL_TRACKER *g_win_track;
+
 typedef struct POOL_BIG_BLOCK {
   PVOID Address;
   SIZE_T Size;
@@ -55,47 +77,121 @@ typedef struct POOL_BIG_BLOCK {
 #define POOL_BIG_INITIAL 16384u
 #define POOL_BIG_MAX (1u << 20)
 static POOL_BIG_BLOCK *g_big;
+static WIN_POOL_BIG_PAGE *g_win_big;
 static ULONG g_big_cap;
 static ULONG g_big_used;
 static volatile LONG g_big_lock;
+static PVOID *g_adopt_big_table;
+static SIZE_T *g_adopt_big_size;
+static PVOID *g_adopt_track_table;
 
-static POOL_TAG_USE *tag_use(ULONG tag)
+static void ensure_win_track(void)
 {
+  if (__atomic_load_n(&g_win_track, __ATOMIC_ACQUIRE))
+    return;
+  SIZE_T pages = BYTES_TO_PAGES((SIZE_T)POOL_TAG_SLOTS * sizeof(WIN_POOL_TRACKER));
+  ULONG64 pa = MmAllocateContiguous(pages);
+  if (!pa)
+    return;
+  WIN_POOL_TRACKER *tbl = HalPhysmap(pa);
+  for (ULONG i = 0; i < POOL_TAG_SLOTS; i++) {
+    ULONG tag = __atomic_load_n(&g_tag_use[i].Tag, __ATOMIC_RELAXED);
     if (!tag)
-        tag = KI_TAG('N', 'o', 'n', 'e');
-    ULONG at = (tag * 0x9E3779B1u) >> 20;
-    for (ULONG i = 0; i < POOL_TAG_SLOTS; i++, at = (at + 1) % POOL_TAG_SLOTS) {
-        ULONG seen = __atomic_load_n(&g_tag_use[at].Tag, __ATOMIC_RELAXED);
-        if (!seen && __atomic_compare_exchange_n(&g_tag_use[at].Tag, &seen, tag, FALSE, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-            return &g_tag_use[at];
-        if (seen == tag)
-            return &g_tag_use[at];
+      continue;
+    tbl[i].Key = (LONG)tag;
+    tbl[i].NonPagedAllocs = (LONG)__atomic_load_n(&g_tag_use[i].Allocs[0], __ATOMIC_RELAXED);
+    tbl[i].NonPagedFrees = (LONG)__atomic_load_n(&g_tag_use[i].Frees[0], __ATOMIC_RELAXED);
+    tbl[i].NonPagedBytes = __atomic_load_n(&g_tag_use[i].Used[0], __ATOMIC_RELAXED);
+    tbl[i].PagedAllocs = __atomic_load_n(&g_tag_use[i].Allocs[1], __ATOMIC_RELAXED);
+    tbl[i].PagedFrees = __atomic_load_n(&g_tag_use[i].Frees[1], __ATOMIC_RELAXED);
+    tbl[i].PagedBytes = __atomic_load_n(&g_tag_use[i].Used[1], __ATOMIC_RELAXED);
+  }
+  WIN_POOL_TRACKER *expected = nullptr;
+  if (!__atomic_compare_exchange_n(&g_win_track, &expected, tbl, FALSE,
+                                   __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    MmFreeContiguous(pa, pages);
+}
+
+static POOL_TAG_USE *tag_use(ULONG tag, ULONG *slot_out)
+{
+  if (!tag)
+    tag = KI_TAG('N', 'o', 'n', 'e');
+  ULONG at = (tag * 0x9E3779B1u) >> 20;
+  for (ULONG i = 0; i < POOL_TAG_SLOTS; i++, at = (at + 1) % POOL_TAG_SLOTS) {
+    ULONG seen = __atomic_load_n(&g_tag_use[at].Tag, __ATOMIC_RELAXED);
+    if (!seen &&
+        __atomic_compare_exchange_n(&g_tag_use[at].Tag, &seen, tag, FALSE,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      WIN_POOL_TRACKER *wt = __atomic_load_n(&g_win_track, __ATOMIC_ACQUIRE);
+      if (wt)
+        __atomic_store_n(&wt[at].Key, (LONG)tag, __ATOMIC_RELAXED);
+      if (slot_out)
+        *slot_out = at;
+      return &g_tag_use[at];
     }
-    return nullptr;
+    if (seen == tag) {
+      if (slot_out)
+        *slot_out = at;
+      return &g_tag_use[at];
+    }
+  }
+  return nullptr;
 }
 
 static void count_alloc(ULONG tag, BOOLEAN paged, SIZE_T bytes)
 {
-    POOL_TAG_USE *use = tag_use(tag);
-    if (!use)
-        return;
-    __atomic_fetch_add(&use->Allocs[paged], 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&use->Used[paged], bytes, __ATOMIC_RELAXED);
+  ULONG slot = 0;
+  POOL_TAG_USE *use = tag_use(tag, &slot);
+  if (!use)
+    return;
+  __atomic_fetch_add(&use->Allocs[paged], 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&use->Used[paged], bytes, __ATOMIC_RELAXED);
+  WIN_POOL_TRACKER *wt = __atomic_load_n(&g_win_track, __ATOMIC_ACQUIRE);
+  if (!wt)
+    return;
+  if (paged) {
+    __atomic_fetch_add(&wt[slot].PagedAllocs, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&wt[slot].PagedBytes, bytes, __ATOMIC_RELAXED);
+  }
+  else {
+    __atomic_fetch_add(&wt[slot].NonPagedAllocs, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&wt[slot].NonPagedBytes, bytes, __ATOMIC_RELAXED);
+  }
 }
 
 static void count_free(ULONG tag, BOOLEAN paged, SIZE_T bytes)
 {
-    POOL_TAG_USE *use = tag_use(tag);
-    if (!use)
-        return;
-    __atomic_fetch_add(&use->Frees[paged], 1, __ATOMIC_RELAXED);
-    __atomic_fetch_sub(&use->Used[paged], bytes, __ATOMIC_RELAXED);
+  ULONG slot = 0;
+  POOL_TAG_USE *use = tag_use(tag, &slot);
+  if (!use)
+    return;
+  __atomic_fetch_add(&use->Frees[paged], 1, __ATOMIC_RELAXED);
+  __atomic_fetch_sub(&use->Used[paged], bytes, __ATOMIC_RELAXED);
+  WIN_POOL_TRACKER *wt = __atomic_load_n(&g_win_track, __ATOMIC_ACQUIRE);
+  if (!wt)
+    return;
+  if (paged) {
+    __atomic_fetch_add(&wt[slot].PagedFrees, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_sub(&wt[slot].PagedBytes, bytes, __ATOMIC_RELAXED);
+  }
+  else {
+    __atomic_fetch_add(&wt[slot].NonPagedFrees, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_sub(&wt[slot].NonPagedBytes, bytes, __ATOMIC_RELAXED);
+  }
 }
 
 static ULONG big_hash(PVOID address, ULONG mask)
 {
   ULONG64 k = (ULONG64)(ULONG_PTR)address >> PAGE_SHIFT;
   return (ULONG)((k * 0x9E3779B97F4A7C15ull) >> 32) & mask;
+}
+
+static void sync_adopted_big_locked(void)
+{
+  if (g_adopt_big_table)
+    __atomic_store_n(g_adopt_big_table, g_win_big, __ATOMIC_RELEASE);
+  if (g_adopt_big_size)
+    __atomic_store_n(g_adopt_big_size, (SIZE_T)g_big_cap, __ATOMIC_RELEASE);
 }
 
 static BOOLEAN big_grow(ULONG target_cap)
@@ -106,12 +202,24 @@ static BOOLEAN big_grow(ULONG target_cap)
   ULONG64 pa = MmAllocateContiguous(pages);
   if (!pa)
     return FALSE;
+  SIZE_T wpages =
+    BYTES_TO_PAGES((SIZE_T)target_cap * sizeof(WIN_POOL_BIG_PAGE));
+  ULONG64 wpa = MmAllocateContiguous(wpages);
+  if (!wpa) {
+    MmFreeContiguous(pa, pages);
+    return FALSE;
+  }
   POOL_BIG_BLOCK *next = HalPhysmap(pa);
+  WIN_POOL_BIG_PAGE *wnext = HalPhysmap(wpa);
+  for (ULONG i = 0; i < target_cap; i++)
+    wnext[i].Va = (PVOID)1;
   POOL_BIG_BLOCK *old = nullptr;
+  WIN_POOL_BIG_PAGE *wold = nullptr;
   ULONG old_cap = 0;
   ULONG64 state = KiAcquireRawLock(&g_big_lock);
   if (g_big_cap >= target_cap) {
     KiReleaseRawLock(&g_big_lock, state);
+    MmFreeContiguous(wpa, wpages);
     MmFreeContiguous(pa, pages);
     return TRUE;
   }
@@ -124,17 +232,31 @@ static BOOLEAN big_grow(ULONG target_cap)
       while (next[slot].Used)
         slot = (slot + 1u) & mask;
       next[slot] = g_big[i];
+      wnext[slot] = (WIN_POOL_BIG_PAGE){
+        .Va = g_big[i].Address,
+        .Key = g_big[i].Tag,
+        .Pattern = g_big[i].Paged ? 1u : 512u,
+        .NumberOfBytes = g_big[i].Pages * PAGE_SIZE,
+      };
     }
     old = g_big;
+    wold = g_win_big;
     old_cap = g_big_cap;
   }
   g_big = next;
+  g_win_big = wnext;
   g_big_cap = target_cap;
+  sync_adopted_big_locked();
   KiReleaseRawLock(&g_big_lock, state);
   if (old) {
     SIZE_T old_pages =
       BYTES_TO_PAGES((SIZE_T)old_cap * sizeof(POOL_BIG_BLOCK));
     MmFreeContiguous(HalPhysicalOf(old), old_pages);
+  }
+  if (wold) {
+    SIZE_T wold_pages =
+      BYTES_TO_PAGES((SIZE_T)old_cap * sizeof(WIN_POOL_BIG_PAGE));
+    MmFreeContiguous(HalPhysicalOf(wold), wold_pages);
   }
   return TRUE;
 }
@@ -175,6 +297,14 @@ static BOOLEAN big_insert(PVOID address, SIZE_T size, SIZE_T pages, ULONG tag,
       .Paged = paged,
       .SysVa = sysva,
     };
+    if (g_win_big) {
+      g_win_big[slot] = (WIN_POOL_BIG_PAGE){
+        .Va = address,
+        .Key = tag,
+        .Pattern = paged ? 1u : 512u,
+        .NumberOfBytes = pages * PAGE_SIZE,
+      };
+    }
     g_big_used++;
     KiReleaseRawLock(&g_big_lock, state);
     return TRUE;
@@ -212,13 +342,52 @@ static BOOLEAN big_remove(PVOID address, POOL_BIG_BLOCK *out)
     ULONG home = big_hash(g_big[cur].Address, mask);
     if (((hole - home) & mask) < ((cur - home) & mask)) {
       g_big[hole] = g_big[cur];
+      if (g_win_big)
+        g_win_big[hole] = g_win_big[cur];
       hole = cur;
     }
   }
   g_big[hole].Used = FALSE;
   g_big[hole].Address = nullptr;
+  if (g_win_big) {
+    g_win_big[hole].Va = (PVOID)1;
+    g_win_big[hole].Key = 0;
+    g_win_big[hole].Pattern = 0;
+    g_win_big[hole].NumberOfBytes = 0;
+  }
   KiReleaseRawLock(&g_big_lock, state);
   return TRUE;
+}
+
+void ExAdoptPoolTables(PVOID *big_table_slot, SIZE_T *big_size_slot,
+                       PVOID *track_table_slot)
+{
+  ensure_win_track();
+  ULONG64 state = KiAcquireRawLock(&g_big_lock);
+  g_adopt_big_table = big_table_slot;
+  g_adopt_big_size = big_size_slot;
+  g_adopt_track_table = track_table_slot;
+  sync_adopted_big_locked();
+  WIN_POOL_TRACKER *wt = __atomic_load_n(&g_win_track, __ATOMIC_ACQUIRE);
+  if (g_adopt_track_table && wt)
+    __atomic_store_n(g_adopt_track_table, wt, __ATOMIC_RELEASE);
+  KiReleaseRawLock(&g_big_lock, state);
+}
+
+PVOID ExGetWinPoolTrackTable(void)
+{
+  ensure_win_track();
+  return __atomic_load_n(&g_win_track, __ATOMIC_ACQUIRE);
+}
+
+PVOID ExGetWinBigPoolTable(SIZE_T *size_out)
+{
+  ULONG64 state = KiAcquireRawLock(&g_big_lock);
+  PVOID ptr = g_win_big;
+  if (size_out)
+    *size_out = (SIZE_T)g_big_cap;
+  KiReleaseRawLock(&g_big_lock, state);
+  return ptr;
 }
 
 /* SYSTEM_POOLTAG for each tag, as many as the room holds: the count of all of them. */
@@ -531,6 +700,7 @@ void MimeRtlFree(PVOID p)
 
 void ExInitializePool(void)
 {
+  ensure_win_track();
   big_grow(POOL_BIG_INITIAL);
 }
 

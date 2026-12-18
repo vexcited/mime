@@ -2,7 +2,9 @@
 
 #define MIME_NT_SERVICES_DEFINE_NAMES
 #include "mime_svc_nt.h"
+#ifdef MIME_DEBUG
 #define MIME_WIN32K_SERVICES_DEFINE_NAMES
+#endif
 #include "mime_svc_win32k.h"
 
 typedef struct KI_SERVICE_TABLE {
@@ -371,11 +373,12 @@ void KiRegisterLateServices(void)
         *(PULONG64)HalPhysmap(HalPhysicalOf(&NtImageInfo.Entries[i].NameHash)) = key;
         *(PVOID *)HalPhysmap(HalPhysicalOf(&NtImageInfo.Entries[i].Routine)) = fn;
     }
-    /* Windows 11 PiDDBCacheList and PiDDBCacheTable sit in unused PAGEDATA padding. */
     PLIST_ENTRY piddb_list = (PLIST_ENTRY)(HalBootInfo->kernel_virt + 0xFDA078ull);
-    InitializeListHead(piddb_list);
-    PVOID *piddb_avl_root = (PVOID *)(HalBootInfo->kernel_virt + 0xFDA480ull);
-    *piddb_avl_root = (PVOID)piddb_avl_root;
+    PVOID piddb_avl = (PVOID)(HalBootInfo->kernel_virt + 0xFDA480ull);
+    MiPiDDBCacheInit(nullptr, piddb_list, piddb_avl, nullptr, nullptr, nullptr);
+    PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
+    if (km && km->BaseDllName.Buffer && km->BaseDllName.Length)
+      MiPiDDBCacheInsert(&km->BaseDllName, km->TimeDateStamp, STATUS_SUCCESS);
 #endif
 }
 
@@ -402,14 +405,26 @@ void KiZwEnd(ULONG previous_mode)
 }
 #endif
 
+static BOOLEAN is_win32k_status_service(ULONG index)
+{
+  return (index >= (MIME_SVC_NtDxgkAcquireExclusiveEngineAccess & 0xFFFu) &&
+          index <= (MIME_SVC_NtDxgkVailPromoteCompositionSurface & 0xFFFu)) ||
+         (index >= (MIME_SVC_NtGdiDdDDIAbandonSwapChain & 0xFFFu) &&
+          index <= (MIME_SVC_NtGdiDdDDIWaitForVerticalBlankEvent2 & 0xFFFu));
+}
+
+#ifdef MIME_DEBUG
 static const char *service_name(ULONG table, ULONG index)
 {
-    if (table == 0 && index < MIME_NT_SERVICES_COUNT && MIME_NT_SERVICES_NAMES[index])
-        return MIME_NT_SERVICES_NAMES[index];
-    if (table == 1 && index < MIME_WIN32K_SERVICES_COUNT && MIME_WIN32K_SERVICES_NAMES[index])
-        return MIME_WIN32K_SERVICES_NAMES[index];
-    return "?";
+  if (table == 0 && index < MIME_NT_SERVICES_COUNT &&
+      MIME_NT_SERVICES_NAMES[index])
+    return MIME_NT_SERVICES_NAMES[index];
+  if (table == 1 && index < MIME_WIN32K_SERVICES_COUNT &&
+      MIME_WIN32K_SERVICES_NAMES[index])
+    return MIME_WIN32K_SERVICES_NAMES[index];
+  return "?";
 }
+#endif
 
 /* what a service leaves to do once it has its result. the kernel lock is held and interrupts are on. */
 static void finish_service(PKTHREAD thread, PKTRAP_FRAME frame, ULONG table, ULONG index, ULONG64 result,
@@ -1068,10 +1083,7 @@ void KiSystemService(PKTRAP_FRAME frame)
       }
 
       if (!routine) {
-        const char *name = service_name(table, index);
-        BOOLEAN status_result =
-            table != 1 || !strncmp(name, "NtGdiDdDDI", 10) ||
-            !strncmp(name, "NtDxgk", 6);
+        BOOLEAN status_result = table != 1 || is_win32k_status_service(index);
         result = status_result ? (ULONG)STATUS_NOT_IMPLEMENTED : 0;
       }
       else {
