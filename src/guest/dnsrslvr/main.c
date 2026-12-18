@@ -1,6 +1,7 @@
 #include "../dnsapi/dns_private.h"
 #include <mime/afd.h>
 #include <mime/netguid.h>
+#include <mime/win32/winsock2.h>
 #include <mime/win32/winsvc.h>
 #include <mime/win32/rpc.h>
 #include "dnsrslvr/dnsrslvr.h"
@@ -514,6 +515,95 @@ static int ndr_send_reply(PRPC_MESSAGE m, NDR_WRITER *w)
 
 /* --- RPC hook opnums --- */
 
+/* NDR32 puts the socket address after the server version and type. */
+typedef struct {
+  DWORD Version;
+  DWORD Reserved[3];
+  DWORD Type;
+  BYTE Address[32];
+  DWORD Pad;
+} DNS_QUERY_SERVER_WIRE;
+
+static int ndr_r_servers(NDR_READER *r, DNS_SERVER *servers)
+{
+  DWORD count = ndr_r_u32(r);
+  DWORD ref = ndr_r_u32(r);
+  if (!ref) {
+    if (count) {
+      r->err = TRUE;
+    }
+    return 0;
+  }
+  DWORD size = ndr_r_u32(r);
+  ndr_r_align(r, 8);
+  if (r->err || !count || count != size ||
+      count > (r->len - r->pos) / sizeof(DNS_QUERY_SERVER_WIRE)) {
+    r->err = TRUE;
+    return 0;
+  }
+
+  int used = 0;
+  for (DWORD i = 0; i < count && used < DNS_MAX_SERVERS; i++) {
+    DNS_QUERY_SERVER_WIRE entry;
+    memcpy(&entry, r->buf + r->pos + i * sizeof(entry), sizeof(entry));
+    if (entry.Version != 1 || entry.Type != 1) {
+      continue;
+    }
+    DNS_SERVER *server = &servers[used];
+    memcpy(server->address, entry.Address, sizeof(entry.Address));
+    SOCKADDR_IN *a = (SOCKADDR_IN *)server->address;
+    if (a->sin_family != AF_INET && a->sin_family != AF_INET6) {
+      continue;
+    }
+    server->length = a->sin_family == AF_INET ? sizeof(*a)
+                                              : sizeof(SOCKADDR_IN6);
+    if (!a->sin_port) {
+      a->sin_port = htons(53);
+    }
+    used++;
+  }
+  r->pos += count * sizeof(DNS_QUERY_SERVER_WIRE);
+  if (!used) {
+    r->err = TRUE;
+  }
+  return used;
+}
+
+static void ndr_w_endpoint(NDR_WRITER *w, const DNS_ENDPOINT *endpoint)
+{
+  ndr_w_bytes(w, endpoint->address, sizeof(endpoint->address));
+  ndr_w_u32(w, endpoint->length);
+  ndr_w_zeros(w, 28);
+}
+
+static void ndr_w_message(NDR_WRITER *w, const DNS_ANSWER *answer)
+{
+  const BYTE *packet = answer->message;
+  DWORD length = answer->message_length;
+  if (!packet || length < 12 || length > 65535) {
+    ndr_w_u32(w, 0);
+    return;
+  }
+
+  /* The conformant byte count precedes the fixed part of RPC_MSG_BUF. */
+  ndr_w_u32(w, ndr_w_ref(w));
+  ndr_w_u32(w, length);
+  ndr_w_endpoint(w, &answer->transport.remote);
+  ndr_w_zeros(w, 8);
+  ndr_w_endpoint(w, &answer->transport.local);
+  ndr_w_u32(w, length);
+  BYTE flags[7] = {answer->transport.tcp != FALSE};
+  ndr_w_bytes(w, flags, sizeof(flags));
+  ndr_w_u32(w, 0xffffffffu);
+  ndr_w_u16(w, (WORD)length);
+
+  /* Windows returns the four DNS section counts in host byte order. */
+  ndr_w_bytes(w, packet, 4);
+  for (int i = 4; i < 12; i += 2)
+    ndr_w_u16(w, (WORD)((packet[i] << 8) | packet[i + 1]));
+  ndr_w_bytes(w, packet + 12, length - 12);
+}
+
 static int hook_resolver_query(PRPC_MESSAGE m)
 {
   NDR_READER r = {m->Buffer, m->BufferLength, 0, FALSE};
@@ -522,15 +612,15 @@ static int hook_resolver_query(PRPC_MESSAGE m)
   DWORD flags = ndr_r_u32(&r);
   DWORD flags2 = ndr_r_u32(&r);
   DWORD if_index = ndr_r_u32(&r);
-  DWORD extra_flags = ndr_r_u32(&r);
+  DNS_SERVER servers[DNS_MAX_SERVERS] = {};
+  int count = ndr_r_servers(&r, servers);
   (void)flags2;
   (void)if_index;
-  (void)extra_flags;
 
-  ULONGLONG flags64 = 0;
-  if (m->Buffer && m->BufferLength >= 8) {
-    memcpy(&flags64, (const BYTE *)m->Buffer + m->BufferLength - 8, 8);
+  if (!count) {
+    ndr_r_u32(&r);
   }
+  ULONGLONG flags64 = ndr_r_u64(&r);
 
   DNS_ANSWER answer;
   memset(&answer, 0, sizeof(answer));
@@ -545,8 +635,8 @@ static int hook_resolver_query(PRPC_MESSAGE m)
     }
     else {
       WideCharToMultiByte(CP_UTF8, 0, wide_name, -1, utf8, n, nullptr, nullptr);
-      ULONGLONG opts = (ULONGLONG)flags | (flags64 & ~0xFFFFFFFFULL);
-      status = DnsLookup(utf8, type, opts, nullptr, 0, nullptr, &answer);
+      status = DnsLookup(
+        utf8, type, flags | flags64, servers, count, nullptr, &answer);
       DnsRelease(utf8);
     }
   }
@@ -563,11 +653,10 @@ static int hook_resolver_query(PRPC_MESSAGE m)
   else {
     ndr_w_u32(&w, 0);
   }
-  /* param 10 FC_SYSTEM_HANDLE (8 bytes zero), param 11 HYPER, param 12 UP. */
   ndr_w_align(&w, 4);
   ndr_w_zeros(&w, 8);
   ndr_w_u64(&w, 0);
-  ndr_w_u32(&w, 0);
+  ndr_w_message(&w, &answer);
   ndr_w_u32(&w, (DWORD)status);
   DnsAnswerFree(&answer);
   return ndr_send_reply(m, &w);

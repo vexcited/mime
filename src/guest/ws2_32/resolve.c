@@ -897,15 +897,28 @@ static int lookup(const char *node, const char *service, const ADDRINFOW *hints,
         return WSAHOST_NOT_FOUND;
 
     /* other names go to the host's resolver; the local ones resolve to the loopback. */
+    BOOL map_v4 = family == AF_INET6 && (flags & AI_V4MAPPED);
     if (!WsIsLocalName(node)) {
         MIME_AFD_ADDRESS found[32];
-        int n = WsResolve(node, family, found, 32);
+        int n = WsResolve(node, map_v4 ? AF_UNSPEC : family, found, 32);
         if (n < 0)
             return -n;
+        if (map_v4 && !(flags & AI_ALL)) {
+          for (int i = 0; i < n; i++) {
+            if (found[i].Family == AF_INET6) {
+              map_v4 = FALSE;
+              break;
+            }
+          }
+        }
         PADDRINFOW first = nullptr;
         for (int i = 0; i < n; i++) {
             PADDRINFOW added = nullptr;
-            if (found[i].Family == AF_INET && family != AF_INET6) {
+            if (found[i].Family == AF_INET && map_v4) {
+              IN6_ADDR v6 = mapped(((SOCKADDR_IN *)&found[i])->sin_addr);
+              added = append_v6(&g, &v6, 0, 0);
+            }
+            else if (found[i].Family == AF_INET && family != AF_INET6) {
                 added = append_v4(&g, ((SOCKADDR_IN *)&found[i])->sin_addr, 0);
             } else if (found[i].Family == AF_INET6 && family != AF_INET) {
                 const SOCKADDR_IN6 *in6 = (const SOCKADDR_IN6 *)&found[i];
@@ -927,6 +940,11 @@ static int lookup(const char *node, const char *service, const ADDRINFOW *hints,
         return WSA_NOT_ENOUGH_MEMORY;
     IN_ADDR v4 = {.S_un.S_addr = htonl(INADDR_LOOPBACK)};
     PADDRINFOW added = nullptr;
+    if (map_v4 && (flags & AI_ALL)) {
+      IN6_ADDR v6 = mapped(v4);
+      if (!append_v6(&g, &v6, 0, 0))
+        return WSA_NOT_ENOUGH_MEMORY;
+    }
     if (family != AF_INET6 && !(added = append_v4(&g, v4, 0)))
         return WSA_NOT_ENOUGH_MEMORY;
     if (!first)

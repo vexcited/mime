@@ -55,6 +55,7 @@ typedef struct MIME_AFD_BUFFER {
 } MIME_AFD_BUFFER;
 
 #define MIME_AFD_OVERLAPPED 0x1 /* the request may pend even on a non blocking socket */
+#define MIME_AFD_RECV_FROM 0x2
 
 typedef struct MIME_AFD_CONNECT {
     MIME_AFD_ADDRESS Address;
@@ -106,6 +107,7 @@ typedef struct MIME_AFD_TRANSFER {
 #define MIME_AFD_OPT_RECV_FIRST 17
 #define MIME_AFD_OPT_RECV_LAST 24
 #define MIME_AFD_OPTION_NONBLOCKING 0x100 /* the FIONBIO mode, kept by the driver */
+#define MIME_AFD_OPTION_UDP_CONNRESET 0x101
 
 typedef struct MIME_AFD_OPTION {
     ULONG Option; /* MIME_NET_OPT_* or MIME_AFD_OPTION_* */
@@ -115,11 +117,12 @@ typedef struct MIME_AFD_OPTION {
 
 #define MIME_AFD_POLL_READ 0x01    /* data, a connection to accept, or the end of the stream */
 #define MIME_AFD_POLL_WRITE 0x02   /* room to send, or a connect that succeeded */
-#define MIME_AFD_POLL_EXCEPT 0x04  /* a connect that failed */
+#define MIME_AFD_POLL_EXCEPT 0x04  /* A failed connect or urgent data. */
 #define MIME_AFD_POLL_HUP 0x08     /* the stream ended or broke */
 #define MIME_AFD_POLL_ERROR 0x10   /* the connection broke or never formed */
 #define MIME_AFD_POLL_INVALID 0x20 /* not a socket */
 #define MIME_AFD_POLL_DATA 0x40    /* bytes or a connection are waiting, not only the end */
+#define MIME_AFD_POLL_OOB 0x80
 
 typedef struct MIME_AFD_POLL_ENTRY {
     ULONG64 Socket;
