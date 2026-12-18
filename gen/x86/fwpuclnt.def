@@ -1,0 +1,11 @@
+LIBRARY fwpuclnt.dll
+EXPORTS
+    FwpmEngineClose0=_FwpmEngineClose0@4
+    FwpmEngineOpen0=_FwpmEngineOpen0@20
+    FwpmFreeMemory0=_FwpmFreeMemory0@4
+    FwpmProviderContextAdd1=_FwpmProviderContextAdd1@16
+    FwpmProviderContextDeleteByKey0=_FwpmProviderContextDeleteByKey0@8
+    IkeextSaGetById1=_IkeextSaGetById1@20
+    NamespaceCallout=_NamespaceCallout@12
+    WSAQuerySocketSecurity=_WSAQuerySocketSecurity@28
+    WSASetSocketSecurity=_WSASetSocketSecurity@20

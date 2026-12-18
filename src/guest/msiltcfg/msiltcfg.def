@@ -1,0 +1,4 @@
+LIBRARY msiltcfg.dll
+EXPORTS
+    ShutdownMsi @3
+    RestartMsi @6

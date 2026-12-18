@@ -1,0 +1,12 @@
+LIBRARY mobilenetworking.dll
+EXPORTS
+    AllocateMemory
+    FreeMemory
+    GetAdapterConnectivity
+    HtCreateHandleTable
+    HtDereferenceHandleWithTag
+    HtDestroyHandleTable
+    HtNewHandle
+    HtReferenceHandleWithTag
+    RaCreateWellKnownSid
+    RaDestroySid

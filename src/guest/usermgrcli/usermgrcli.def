@@ -1,0 +1,19 @@
+LIBRARY usermgrcli.dll
+EXPORTS
+    UMgrEnumerateSessionUsers
+    UMgrFreeSessionUsers
+    UMgrGetConstrainedUserToken
+    UMgrInformFlags
+    UMgrInformUserLogoff
+    UMgrInformUserLogon
+    UMgrIsAllowedToActivateAsUser
+    UMgrLaunchShellInfrastructureHost
+    UMgrLogonUser
+    UMgrOpenProcessHandleForAccess
+    UMgrOpenProcessTokenForQuery
+    UMgrQueryDefaultAccountToken
+    UMgrQuerySessionVirtualAccountToken
+    UMgrQueryUserContext
+    UMgrQueryUserContextFromSid
+    UMgrQueryUserToken
+    UMgrSetShellInformation

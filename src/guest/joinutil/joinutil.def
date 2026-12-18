@@ -1,0 +1,24 @@
+LIBRARY joinutil.dll
+EXPORTS
+    NetpAvoidNetlogonSpnSet
+    NetpCompatibilityMode
+    NetpControlServices
+    NetpDNSNameResolutionRequired
+    NetpFreeJoinStateContents
+    NetpGenerateDefaultPassword
+    NetpGetLsaHandle
+    NetpGetLsaMachineAccountInfo
+    NetpGetLsaPrimaryDomain
+    NetpLoadParameters
+    NetpLsaOpenSecret
+    NetpManageLocalGroups
+    NetpManageMachineSecret
+    NetpManageMachineSecret2
+    NetpQueryService
+    NetpSetLsaHandle
+    NetpSetLsaMachineAccountInfo
+    NetpSetLsaPrimaryDomain
+    NetpSetWinlogonCAD
+    NetpStopService
+    NetpStoreInitialDcRecord
+    NetpUpdateW32timeConfig

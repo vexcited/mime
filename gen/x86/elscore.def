@@ -1,0 +1,7 @@
+LIBRARY elscore.dll
+EXPORTS
+    MappingDoAction=_MappingDoAction@12
+    MappingFreePropertyBag=_MappingFreePropertyBag@4
+    MappingFreeServices=_MappingFreeServices@4
+    MappingGetServices=_MappingGetServices@12
+    MappingRecognizeText=_MappingRecognizeText@24

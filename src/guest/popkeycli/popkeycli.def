@@ -1,0 +1,6 @@
+LIBRARY popkeycli.dll
+EXPORTS
+    NgcCreateTokenBindingAik
+    NgcDeleteSymmetricPopKeyTransportKey
+    NgcDeleteTokenBindingAik
+    NgcGetSymmetricPopKeyTransportKey

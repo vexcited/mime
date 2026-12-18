@@ -1,0 +1,6 @@
+LIBRARY ngclocal.dll
+EXPORTS
+    NgcLocalAddCredential
+    NgcLocalChangeCredential
+    NgcLocalFindCredential
+    NgcLocalRemoveCredential

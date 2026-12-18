@@ -1,0 +1,7 @@
+LIBRARY firewallapi.dll
+EXPORTS
+    FwFree
+    NetworkIsolationDiagnoseConnectFailureAndGetInfo
+    NetworkIsolationGetEnterpriseId
+    NetworkIsolationGetEnterpriseIdAsync
+    NetworkIsolationGetEnterpriseIdClose

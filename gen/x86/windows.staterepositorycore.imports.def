@@ -1,0 +1,15 @@
+LIBRARY Windows.StateRepositoryCore.dll
+EXPORTS
+    SRCacheContext_AddToCache@8 @1
+    SRCacheContext_Close@4 @5
+    SRCacheContext_EnumerateData@12 @11
+    SRCacheContext_GetField_String@12 @16
+    SRCacheContext_GetField_UInt32@12 @17
+    SRCacheContext_GetField_UInt64@12 @18
+    SRCacheContext_IsEmpty@8 @20
+    SRCacheContext_Open@16 @21
+    SRCacheContext_OpenSubContext@16 @22
+    SRCacheManager_Close@4 @29
+    SRCacheManager_Open@8 @34
+    SRCache_AllocStringBuffer@4 @38
+    SRCache_Free@4 @42

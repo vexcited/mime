@@ -1,0 +1,8 @@
+LIBRARY netprovfw.dll
+EXPORTS
+    NetpCreateProvisioningPackage
+    NetpProvCheckOfflineLsaPolicyUpdate
+    NetpProvContinueProvisioningPackageInstall
+    NetpProvDomainJoinLicensingCheck
+    NetpProvFreeLdapLsaDomainInfo
+    NetpRequestProvisioningPackageInstall

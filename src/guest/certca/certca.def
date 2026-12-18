@@ -1,0 +1,17 @@
+LIBRARY certca.dll
+EXPORTS
+    CAFindByName @401
+    CAEnumFirstCA @404
+    CAEnumNextCA @405
+    CACountCAs @411
+    CACloseCA @412
+    CAGetCAProperty @413
+    CAFreeCAProperty @414
+    CAGetCACertificate @416
+    CAAccessCheck @422
+    CAFindCertTypeByName @435
+    CACloseCertType @444
+    CAGetCertTypeProperty @446
+    CAFreeCertTypeProperty @450
+    myGetErrorMessageText @707
+    myGetHashAlgorithmFromSignatureAlgorithm @854

@@ -1,0 +1,23 @@
+LIBRARY fastprox.dll
+EXPORTS
+    ??0CInternalString@@QAE@ABV0@@Z=fp_istr_ctor_copy
+    ??0CInternalString@@QAE@PBG@Z=fp_istr_ctor_wide
+    ??0CInternalString@@QAE@XZ=fp_istr_ctor_empty
+    ??1CInternalString@@QAE@XZ=fp_istr_dtor
+    ??4CInternalString@@QAEAAV0@ABV0@@Z=fp_istr_assign
+    ??8CInternalString@@QBE_NABV0@@Z=fp_istr_eq
+    ??BCInternalString@@QBE?AVWString@@XZ=fp_istr_to_wstring
+    ??MCInternalString@@QBE_NABV0@@Z=fp_istr_lt
+    ??OCInternalString@@QBE_NABV0@@Z=fp_istr_gt
+    ?AcquireCompressedString@CInternalString@@QAEXPAVCCompressedString@@@Z=fp_istr_acquire
+    ?CheapCompare@CCompressedString@@QBEHABV1@@Z=fp_cstr_cheap_compare
+    ?CompareNoCase@CCompressedString@@QBEHABV1@@Z=fp_cstr_compare_nocase
+    ?ComputeNecessarySpace@CCompressedString@@SGHPBG@Z=_fp_cstr_compute_space@4
+    ?CreateBSTRCopy@CCompressedString@@QBEPAGXZ=fp_cstr_create_bstr
+    ?CreateWStringCopy@CCompressedString@@QBE?AVWString@@XZ=fp_cstr_create_wstring
+    ?GetLength@CCompressedString@@QBEHXZ=fp_cstr_get_length
+    ?GetParentAtIndex@CWbemObject@@QAEPAVCCompressedString@@H@Z=fp_wbem_get_parent
+    ?GetVARTYPE@CType@@SGGK@Z=_fp_ctype_get_vartype@4
+    ?SetFromUnicode@CCompressedString@@QAEXPBG@Z=fp_cstr_set_from_unicode
+    ?Unbind@CInternalString@@QAEXXZ=fp_istr_unbind
+    WbemStringCopy=_WbemStringCopy@4

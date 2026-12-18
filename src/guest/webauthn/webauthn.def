@@ -1,0 +1,6 @@
+LIBRARY webauthn.dll
+EXPORTS
+    WebAuthNCtapMakeCredential
+    WebAuthNFreeCredentialAttestation
+    WebAuthNGetCoseAlgorithmIdentifier
+    WebAuthNGetCredentialIdFromAuthenticatorData

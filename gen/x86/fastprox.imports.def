@@ -1,0 +1,23 @@
+LIBRARY fastprox.dll
+EXPORTS
+    ??0CInternalString@@QAE@ABV0@@Z
+    ??0CInternalString@@QAE@PBG@Z
+    ??0CInternalString@@QAE@XZ
+    ??1CInternalString@@QAE@XZ
+    ??4CInternalString@@QAEAAV0@ABV0@@Z
+    ??8CInternalString@@QBE_NABV0@@Z
+    ??BCInternalString@@QBE?AVWString@@XZ
+    ??MCInternalString@@QBE_NABV0@@Z
+    ??OCInternalString@@QBE_NABV0@@Z
+    ?AcquireCompressedString@CInternalString@@QAEXPAVCCompressedString@@@Z
+    ?CheapCompare@CCompressedString@@QBEHABV1@@Z
+    ?CompareNoCase@CCompressedString@@QBEHABV1@@Z
+    ?ComputeNecessarySpace@CCompressedString@@SGHPBG@Z
+    ?CreateBSTRCopy@CCompressedString@@QBEPAGXZ
+    ?CreateWStringCopy@CCompressedString@@QBE?AVWString@@XZ
+    ?GetLength@CCompressedString@@QBEHXZ
+    ?GetParentAtIndex@CWbemObject@@QAEPAVCCompressedString@@H@Z
+    ?GetVARTYPE@CType@@SGGK@Z
+    ?SetFromUnicode@CCompressedString@@QAEXPBG@Z
+    ?Unbind@CInternalString@@QAEXXZ
+    WbemStringCopy@4

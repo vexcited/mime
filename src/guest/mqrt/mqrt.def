@@ -1,0 +1,17 @@
+LIBRARY mqrt.dll
+EXPORTS
+    MQBeginTransaction
+    MQCloseCursor
+    MQCloseQueue
+    MQCreateCursor
+    MQCreateQueue
+    MQDeleteQueue
+    MQFreeSecurityContext
+    MQGetPrivateComputerInformation
+    MQGetQueueProperties
+    MQGetSecurityContextEx
+    MQOpenQueue
+    MQPathNameToFormatName
+    MQReceiveMessage
+    MQSendMessage
+    MQSetQueueSecurity

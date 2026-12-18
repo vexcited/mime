@@ -1,0 +1,71 @@
+LIBRARY lsaadt.dll
+EXPORTS
+    LsapAdtOrd1 @1 NONAME
+    LsapAdtOrd2 @2 NONAME
+    LsapAdtOrd3 @3 NONAME
+    LsapAdtOrd4 @4 NONAME
+    LsapAdtOrd5 @5 NONAME
+    LsapAdtOrd6 @6 NONAME
+    LsapAdtOrd7 @7 NONAME
+    LsapAdtOrd8 @8 NONAME
+    LsapAdtOrd9 @9 NONAME
+    LsapAdtOrd10 @10 NONAME
+    LsapAdtOrd11 @11 NONAME
+    LsapAdtOrd12 @12 NONAME
+    LsapAdtOrd13 @13 NONAME
+    LsapAdtOrd14 @14 NONAME
+    LsapAdtOrd15 @15 NONAME
+    LsapAdtOrd16 @16 NONAME
+    LsapAdtOrd17 @17 NONAME
+    LsapAdtOrd18 @18 NONAME
+    LsapAdtOrd19 @19 NONAME
+    LsapAdtOrd20 @20 NONAME
+    LsapAdtOrd21 @21 NONAME
+    LsapAdtOrd22 @22 NONAME
+    LsapAdtOrd23 @23 NONAME
+    LsapAdtOrd24 @24 NONAME
+    LsapAdtApplyGlobalSaclUpdate
+    LsapAdtApplyOldPublicPolicyOnStorage
+    LsapAdtApplySystemPolicyUpdates
+    LsapAdtAuditCredentialsBackupRestore
+    LsapAdtAuditCredentialsRead
+    LsapAdtAuditLocalSystemAccessChange
+    LsapAdtAuditLogoff
+    LsapAdtAuditLogon
+    LsapAdtAuditLogonProcessRegistration
+    LsapAdtAuditPackageLoad
+    LsapAdtAuditSidFiltration
+    LsapAdtAuditSpecialPrivileges
+    LsapAdtAuditingEnabledByLogonId
+    LsapAdtAuditingEnabledBySid
+    LsapAdtAuditingEnabledBySubCategory
+    LsapAdtAuditingEnabledHint
+    LsapAdtAuditingEnabledHintByCategory
+    LsapAdtConvertAuditPolicyToCurrentFormat
+    LsapAdtConvertSystemPolicyFromStorageToOldPublicFormat
+    LsapAdtCreateDefaultPolicy
+    LsapAdtEnumeratePerUserAuditing
+    LsapAdtGenerateDomainPolicyChangeAuditEvent
+    LsapAdtGenerateLsaAuditEvent
+    LsapAdtGenerateLsaAuditSystemAccessChange
+    LsapAdtGenerateObjectOperationAuditEvent
+    LsapAdtGenerateSpecialGroupsLogonAudit
+    LsapAdtInitParametersArray
+    LsapAdtInitParametersArrayWorker
+    LsapAdtInitialize
+    LsapAdtInitializeCrashOnAuditFail
+    LsapAdtInitializePerUserAuditingAndSD
+    LsapAdtLogoffPerUserAuditing
+    LsapAdtLogonHoursSize
+    LsapAdtLogonPerUserAuditing
+    LsapAdtMergeAuditPolicyOptions
+    LsapAdtQueryAuditPolicy
+    LsapAdtSetAuditPolicy
+    LsapAdtWriteLogEx
+    LsapAdtWriteLogWrkr
+    LsapAuditLogonHelper
+    LsapGetImageNameFromProcessId
+    LsapReportClaimsAtLogonEvent
+    LsapReportGroupsAtLogonEvent
+    LsapStringListSize
+    LsapUpdateSamAuditPolicy

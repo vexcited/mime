@@ -1,0 +1,7 @@
+LIBRARY virtdisk.dll
+EXPORTS
+    AttachVirtualDisk
+    DetachVirtualDisk
+    GetStorageDependencyInformation
+    GetVirtualDiskPhysicalPath
+    OpenVirtualDisk

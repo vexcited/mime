@@ -1,0 +1,16 @@
+LIBRARY samlib.dll
+EXPORTS
+    SamCloseHandle=_SamCloseHandle@4 @7
+    SamConnect=_SamConnect@16 @8
+    SamFreeMemory=_SamFreeMemory@4 @22
+    SamGetAliasMembership=_SamGetAliasMembership@20 @23
+    SamGetGroupsForUser=_SamGetGroupsForUser@12 @26
+    SamGetMembersInAlias=_SamGetMembersInAlias@12 @27
+    SamGetMembersInGroup=_SamGetMembersInGroup@16 @28
+    SamOpenAlias=_SamOpenAlias@16 @34
+    SamOpenDomain=_SamOpenDomain@16 @35
+    SamOpenGroup=_SamOpenGroup@16 @36
+    SamOpenUser=_SamOpenUser@16 @37
+    SamQueryInformationUser=_SamQueryInformationUser@12 @43
+    SamRidToSid=_SamRidToSid@12 @52
+    SamiChangeKeys=_SamiChangeKeys@0 @65

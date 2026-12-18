@@ -1,0 +1,18 @@
+LIBRARY cldapi.dll
+EXPORTS
+    CfAbortOperation
+    CfGetLastSyncStatus
+    CfGetPlaceholderStateFromAttributeTag
+    CfGetPlaceholderStateFromFindData
+    CfGetSyncRootInfoByHandle
+    CfGetSyncRootInfoByPath
+    CfHydratePlaceholder
+    CfLockProperties
+    CfOpenProgressEvent
+    CfQueryProgress
+    CfRegisterSyncRoot
+    CfRetrieveProperties
+    CfSetPinState
+    CfStoreProperties
+    CfUnlockProperties
+    CfUnregisterSyncRoot

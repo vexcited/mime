@@ -1,0 +1,33 @@
+LIBRARY edputil.dll
+EXPORTS
+    EdpAuditAction@28 @1
+    EdpCanCallerAccessWin32Clipboard@4 @2
+    EdpCheckAccess@12 @3
+    EdpCheckAccessForContext@12 @4
+    EdpClearClipboardMetaData@0 @5
+    EdpFreeContext@4 @6
+    EdpGetAppLockerUniqueAppIdentifier@8 @7
+    EdpGetClipboardAccessDeniedData@8 @8
+    EdpGetContextForBinaryPath@8 @9
+    EdpGetContextForImpersonatedToken@8 @10
+    EdpGetContextForPackageFullName@8 @11
+    EdpGetContextForProcess@8 @12
+    EdpGetContextForWindow@8 @13
+    EdpGetDataInfoFromDataObject@8 @14
+    EdpGetEnterpriseIdForClipboard@4 @15
+    EdpGetEnterpriseIdForDataObject@8 @16
+    EdpGetIsManaged@0 @17
+    EdpGetPrimaryIdentities@8 @18
+    EdpGetPrimaryIdentityIfManaged@8 @19
+    EdpGetSourceAppIdForClipboard@4 @20
+    EdpGetSourceIsEnlightenedForClipboard@4 @21
+    EdpIsContextExemptOrEnlightenedAllowed@12 @22
+    EdpIsUIPolicyEvaluationEnabledForThread@0 @23
+    EdpIsValidSubjectForEncryption@8 @24
+    EdpRequestAccess@28 @25
+    EdpRequestAccessForContext@28 @26
+    EdpSetEnterpriseIdForClipboard@4 @27
+    EdpSetSourceAppIdForClipboard@4 @28
+    EdpSetSourceIsEnlightenedForClipboard@4 @29
+    EdpUtilFreeEnterpriseContext@4 @30
+    EdpUtilGetEnterpriseContextByName@12 @31

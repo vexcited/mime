@@ -1,0 +1,4 @@
+LIBRARY policymanager.dll
+EXPORTS
+    PolicyManager_GetPolicyInt@12 @116
+    PolicyManager_GetPolicyIntGivenEnrollmentId@16 @117

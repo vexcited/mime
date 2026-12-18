@@ -1,0 +1,7 @@
+LIBRARY linkinfo.dll
+EXPORTS
+    CreateLinkInfoW
+    DestroyLinkInfo
+    GetLinkInfoData
+    IsValidLinkInfo
+    ResolveLinkInfoW

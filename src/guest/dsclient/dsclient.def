@@ -1,0 +1,7 @@
+LIBRARY dsclient.dll
+EXPORTS
+    DSCreateSharedFileToken
+    DSFreeString
+    DSGetSharedFileName
+    DSGetSharingTokenInformation
+    DSRemoveSharingToken

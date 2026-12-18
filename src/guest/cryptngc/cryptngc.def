@@ -1,0 +1,18 @@
+LIBRARY cryptngc.dll
+EXPORTS
+    NgcCreateContainer
+    NgcCreateTicketForSmartCardVpn
+    NgcCreateUserIdKey
+    NgcCreateUserIdKeyHandle
+    NgcDeleteContainerEx
+    NgcDeleteUserIdKey
+    NgcEnumContainers
+    NgcEnumUserIdKeys
+    NgcFreeEnumState
+    NgcGetEventInterface
+    NgcGetKeyAttestationForUserIdKey
+    NgcGetUserIdKeyContainerStatus
+    NgcGetUserIdKeyPublicKey
+    NgcPackAuthBuffer
+    NgcQueryEnabled
+    NgcQueryHardwarePolicy

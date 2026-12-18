@@ -1,0 +1,33 @@
+LIBRARY edputil.dll
+EXPORTS
+    EdpAuditAction=_EdpAuditAction@28 @1
+    EdpCanCallerAccessWin32Clipboard=_EdpCanCallerAccessWin32Clipboard@4 @2
+    EdpCheckAccess=_EdpCheckAccess@12 @3
+    EdpCheckAccessForContext=_EdpCheckAccessForContext@12 @4
+    EdpClearClipboardMetaData=_EdpClearClipboardMetaData@0 @5
+    EdpFreeContext=_EdpFreeContext@4 @6
+    EdpGetAppLockerUniqueAppIdentifier=_EdpGetAppLockerUniqueAppIdentifier@8 @7
+    EdpGetClipboardAccessDeniedData=_EdpGetClipboardAccessDeniedData@8 @8
+    EdpGetContextForBinaryPath=_EdpGetContextForBinaryPath@8 @9
+    EdpGetContextForImpersonatedToken=_EdpGetContextForImpersonatedToken@8 @10
+    EdpGetContextForPackageFullName=_EdpGetContextForPackageFullName@8 @11
+    EdpGetContextForProcess=_EdpGetContextForProcess@8 @12
+    EdpGetContextForWindow=_EdpGetContextForWindow@8 @13
+    EdpGetDataInfoFromDataObject=_EdpGetDataInfoFromDataObject@8 @14
+    EdpGetEnterpriseIdForClipboard=_EdpGetEnterpriseIdForClipboard@4 @15
+    EdpGetEnterpriseIdForDataObject=_EdpGetEnterpriseIdForDataObject@8 @16
+    EdpGetIsManaged=_EdpGetIsManaged@0 @17
+    EdpGetPrimaryIdentities=_EdpGetPrimaryIdentities@8 @18
+    EdpGetPrimaryIdentityIfManaged=_EdpGetPrimaryIdentityIfManaged@8 @19
+    EdpGetSourceAppIdForClipboard=_EdpGetSourceAppIdForClipboard@4 @20
+    EdpGetSourceIsEnlightenedForClipboard=_EdpGetSourceIsEnlightenedForClipboard@4 @21
+    EdpIsContextExemptOrEnlightenedAllowed=_EdpIsContextExemptOrEnlightenedAllowed@12 @22
+    EdpIsUIPolicyEvaluationEnabledForThread=_EdpIsUIPolicyEvaluationEnabledForThread@0 @23
+    EdpIsValidSubjectForEncryption=_EdpIsValidSubjectForEncryption@8 @24
+    EdpRequestAccess=_EdpRequestAccess@28 @25
+    EdpRequestAccessForContext=_EdpRequestAccessForContext@28 @26
+    EdpSetEnterpriseIdForClipboard=_EdpSetEnterpriseIdForClipboard@4 @27
+    EdpSetSourceAppIdForClipboard=_EdpSetSourceAppIdForClipboard@4 @28
+    EdpSetSourceIsEnlightenedForClipboard=_EdpSetSourceIsEnlightenedForClipboard@4 @29
+    EdpUtilFreeEnterpriseContext=_EdpUtilFreeEnterpriseContext@4 @30
+    EdpUtilGetEnterpriseContextByName=_EdpUtilGetEnterpriseContextByName@12 @31

@@ -1,0 +1,10 @@
+LIBRARY efswrt.dll
+EXPORTS
+    CdplProtectFileToLevelWithResult
+    EnterpriseDataGetStatus
+    EnterpriseDataProtect
+    FreeIdentityProtectorList
+    GetEnterpriseActionForCopy
+    GetEnterpriseIdForNetworkPath
+    ProtectFileToIdentity
+    QueryIdentityProtectors

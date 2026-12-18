@@ -1,0 +1,16 @@
+LIBRARY regapi.dll
+EXPORTS
+    RegDefaultUserConfigQueryW
+    RegPdQueryW
+    RegUserConfigQuery
+    RegUserConfigSet
+    RegWdQueryW
+    RegWinStationCreateW
+    RegWinStationEnumerateW
+    RegWinStationQueryExNew
+    RegWinStationQueryExtendedSettingsW
+    RegWinStationQueryW
+    RegWinStationSetExtendedSettingsW
+    RegWinStationSetSecurityW
+    RegWinstationQuerySecurityConfig_Machine
+    RegWinstationSetSecurityConfig

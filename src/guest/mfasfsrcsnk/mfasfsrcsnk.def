@@ -1,0 +1,17 @@
+LIBRARY mfasfsrcsnk.dll
+EXPORTS
+    MFCreateASFContentInfo
+    MFCreateASFIndexer
+    MFCreateASFIndexerByteStream
+    MFCreateASFMediaSink
+    MFCreateASFMediaSinkActivate
+    MFCreateASFMediaSinkActivateNoInit
+    MFCreateASFMultiplexer
+    MFCreateASFProfile
+    MFCreateASFProfileFromPresentationDescriptor
+    MFCreateASFSplitter
+    MFCreateASFStreamSelector
+    MFCreateASFStreamingMediaSink
+    MFCreateASFStreamingMediaSinkActivate
+    MFCreateASFStreamingMediaSinkActivateNoInit
+    MFCreatePresentationDescriptorFromASFProfile

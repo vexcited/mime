@@ -1,0 +1,8 @@
+LIBRARY diagnosticdatasettings.dll
+EXPORTS
+    TelGetLocalAllowTelemetryRegPath@0
+    TelGetRegionalSettingsValue@12
+    TelGetWerTelemetryMode@0
+    TelGetWerTelemetryModeWinRE@0
+    TelIsOsInProcessorMode@4
+    TelIsProcessorModeAllowed@0

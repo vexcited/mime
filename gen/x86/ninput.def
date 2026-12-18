@@ -1,0 +1,9 @@
+LIBRARY ninput.dll
+EXPORTS
+    CreateInteractionContext=_CreateInteractionContext@4
+    DestroyInteractionContext=_DestroyInteractionContext@4
+    ProcessPointerFramesInteractionContext=_ProcessPointerFramesInteractionContext@16
+    RegisterOutputCallbackInteractionContext=_RegisterOutputCallbackInteractionContext@12
+    SetInteractionConfigurationInteractionContext=_SetInteractionConfigurationInteractionContext@12
+    SetPropertyInteractionContext=_SetPropertyInteractionContext@12
+    StopInteractionContext=_StopInteractionContext@4

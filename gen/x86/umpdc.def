@@ -1,0 +1,7 @@
+LIBRARY umpdc.dll
+EXPORTS
+    Pdcv2ActivationClientActivate=_Pdcv2ActivationClientActivate@32
+    Pdcv2ActivationClientDeactivate=_Pdcv2ActivationClientDeactivate@4
+    Pdcv2ActivationClientRegister=_Pdcv2ActivationClientRegister@12
+    Pdcv2ActivationClientRenewActivation=_Pdcv2ActivationClientRenewActivation@12
+    Pdcv2ActivationClientUnregister=_Pdcv2ActivationClientUnregister@4

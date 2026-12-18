@@ -1,0 +1,17 @@
+LIBRARY rmclient.dll
+EXPORTS
+    HamAddHostDependency=_HamAddHostDependency@24
+    HamCloseActivity=_HamCloseActivity@12
+    HamConnectForExtendedExecution=_HamConnectForExtendedExecution@8
+    HamConnectToServer=_HamConnectToServer@8
+    HamCreateActivityForProcess=_HamCreateActivityForProcess@20
+    HamDisconnectForExtendedExecution=_HamDisconnectForExtendedExecution@4
+    HamDisconnectFromServer=_HamDisconnectFromServer@4
+    HamPopulateActivityProperties=_HamPopulateActivityProperties@12
+    HamPopulateActivityPropertiesByClass=_HamPopulateActivityPropertiesByClass@16
+    HamQueryCallerTerminateReason=_HamQueryCallerTerminateReason@4
+    HamStartActivityAsync=_HamStartActivityAsync@20
+    HamTerminateActivityHost=_HamTerminateActivityHost@20
+    HamTerminateSelf=_HamTerminateSelf@4
+    HamTerminateSelfEx=_HamTerminateSelfEx@8
+    HamTryEstimateRemainingQuiesceTime=_HamTryEstimateRemainingQuiesceTime@8

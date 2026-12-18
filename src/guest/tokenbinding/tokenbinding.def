@@ -1,0 +1,7 @@
+LIBRARY tokenbinding.dll
+EXPORTS
+    TokenBindingDeleteAllBindings
+    TokenBindingGenerateBinding
+    TokenBindingGenerateMessage
+    TokenBindingGetHighestSupportedVersion
+    TokenBindingGetKeyTypesClient

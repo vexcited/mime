@@ -1,0 +1,5 @@
+LIBRARY colbact.dll
+EXPORTS
+    GetClassInfoForCurrentUser@8
+    GetDefaultPartitionForSid@8
+    PartitionAccessCheck@8

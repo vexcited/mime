@@ -1,0 +1,7 @@
+LIBRARY srpapi.dll
+EXPORTS
+    SrpCloseThreadNetworkContext@4 @1
+    SrpCreateThreadNetworkContext@8 @2
+    SrpGetEnterpriseIds@16 @3
+    SrpInheritEnterpriseContext@16 @4
+    SrpRestoreEnterpriseContext@4 @5

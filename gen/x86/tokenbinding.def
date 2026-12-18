@@ -1,0 +1,7 @@
+LIBRARY tokenbinding.dll
+EXPORTS
+    TokenBindingDeleteAllBindings=_TokenBindingDeleteAllBindings@0 @1
+    TokenBindingGenerateBinding=_TokenBindingGenerateBinding@40 @2
+    TokenBindingGenerateMessage=_TokenBindingGenerateMessage@20 @3
+    TokenBindingGetHighestSupportedVersion=_TokenBindingGetHighestSupportedVersion@8 @4
+    TokenBindingGetKeyTypesClient=_TokenBindingGetKeyTypesClient@4 @5
