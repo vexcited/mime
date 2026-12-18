@@ -2,6 +2,20 @@
 
 #define OBJ_EVENT ((KIND)100)
 
+typedef enum {
+  EV_DATA_STATIC = 0,
+  EV_DATA_KERNEL_START,
+  EV_DATA_EVENTLOG_VER,
+  EV_DATA_VSM_POLICY,
+} EV_DATA_KIND;
+
+typedef enum {
+  EV_PID_SYSTEM = 0,
+  EV_PID_SCM,
+  EV_PID_LSASS,
+  EV_PID_SVCHOST,
+} EV_PID_KIND;
+
 typedef struct {
   LPCWSTR channel;
   LPCWSTR provider;
@@ -10,8 +24,8 @@ typedef struct {
   BYTE level;
   WORD task;
   DWORD offset_ms;
-  DWORD pid;
-  DWORD tid;
+  EV_PID_KIND pid_kind;
+  EV_DATA_KIND data_kind;
   LPCWSTR event_data;
 } BOOT_EVENT;
 
@@ -20,33 +34,25 @@ static const BOOT_EVENT g_boot_events[] = {
     L"System",
     L"Microsoft-Windows-Kernel-General",
     L"{a68ca8b7-004f-d7b6-a698-07e2de0f1f5d}",
-    12, 4, 1, 0, 4, 8,
-    L"<Data Name='MajorVersion'>10</Data>"
-    L"<Data Name='MinorVersion'>0</Data>"
-    L"<Data Name='BuildVersion'>26100</Data>"
-    L"<Data Name='QfeVersion'>1</Data>"
-    L"<Data Name='BootMode'>0</Data>",
+    12, 4, 1, 0, EV_PID_SYSTEM, EV_DATA_KERNEL_START, L"",
   },
   {
     L"System",
     L"EventLog",
     L"{fc65ddd8-d6ef-4962-83d5-6e5cfe9ce148}",
-    6009, 4, 0, 450, 4, 8,
-    L"<Data>10.00.</Data><Data>26100</Data>"
-    L"<Data>Multiprocessor Free</Data>",
+    6009, 4, 0, 450, EV_PID_SCM, EV_DATA_EVENTLOG_VER, L"",
   },
   {
     L"System",
     L"EventLog",
     L"{fc65ddd8-d6ef-4962-83d5-6e5cfe9ce148}",
-    6005, 4, 0, 460, 4, 8,
-    L"",
+    6005, 4, 0, 460, EV_PID_SCM, EV_DATA_STATIC, L"",
   },
   {
     L"System",
     L"Service Control Manager",
     L"{555908d1-a6d7-4695-8e1e-26931d2012f4}",
-    7036, 4, 0, 920, 620, 644,
+    7036, 4, 0, 920, EV_PID_SCM, EV_DATA_STATIC,
     L"<Data Name='param1'>Windows Event Log</Data>"
     L"<Data Name='param2'>running</Data>",
   },
@@ -54,50 +60,78 @@ static const BOOT_EVENT g_boot_events[] = {
     L"System",
     L"Service Control Manager",
     L"{555908d1-a6d7-4695-8e1e-26931d2012f4}",
-    7036, 4, 0, 1180, 620, 644,
+    7036, 4, 0, 1180, EV_PID_SCM, EV_DATA_STATIC,
     L"<Data Name='param1'>Security Center</Data>"
     L"<Data Name='param2'>running</Data>",
+  },
+  {
+    L"Security",
+    L"Microsoft-Windows-Security-Auditing",
+    L"{54849625-5478-4994-a5ba-3e3b0328c30d}",
+    4608, 0, 12288, 350, EV_PID_LSASS, EV_DATA_STATIC, L"",
+  },
+  {
+    L"Security",
+    L"Microsoft-Windows-Security-Auditing",
+    L"{54849625-5478-4994-a5ba-3e3b0328c30d}",
+    4624, 0, 12544, 850, EV_PID_LSASS, EV_DATA_STATIC,
+    L"<Data Name='SubjectUserSid'>S-1-5-18</Data>"
+    L"<Data Name='SubjectUserName'>SYSTEM</Data>"
+    L"<Data Name='SubjectDomainName'>NT AUTHORITY</Data>"
+    L"<Data Name='LogonType'>5</Data>",
+  },
+  {
+    L"Application",
+    L"Microsoft-Windows-User Profiles Service",
+    L"{89b1e9f0-5aff-44a6-9b44-0a07a7ce5845}",
+    1531, 4, 0, 1250, EV_PID_SVCHOST, EV_DATA_STATIC, L"",
+  },
+  {
+    L"Application",
+    L"Microsoft-Windows-Security-SPP",
+    L"{e23b33b0-c8c9-472c-a5f9-f2bdfea0f156}",
+    900, 4, 0, 1340, EV_PID_SVCHOST, EV_DATA_STATIC,
+    L"<Data>10.0.26300</Data>",
   },
   {
     L"Microsoft-Windows-Kernel-Boot/Operational",
     L"Microsoft-Windows-Kernel-Boot",
     L"{15ca44ff-4d7a-4baa-bba5-0998955e531e}",
-    18, 4, 18, 40, 4, 8,
+    18, 4, 18, 40, EV_PID_SYSTEM, EV_DATA_STATIC,
     L"<Data Name='BootMenuPolicy'>1</Data>",
   },
   {
     L"Microsoft-Windows-Kernel-Boot/Operational",
     L"Microsoft-Windows-Kernel-Boot",
     L"{15ca44ff-4d7a-4baa-bba5-0998955e531e}",
-    20, 4, 20, 80, 4, 8,
+    20, 4, 20, 80, EV_PID_SYSTEM, EV_DATA_STATIC,
     L"<Data Name='LastBootGood'>true</Data>",
   },
   {
     L"Microsoft-Windows-Kernel-Boot/Operational",
     L"Microsoft-Windows-Kernel-Boot",
     L"{15ca44ff-4d7a-4baa-bba5-0998955e531e}",
-    27, 4, 27, 110, 4, 8,
+    27, 4, 27, 110, EV_PID_SYSTEM, EV_DATA_STATIC,
     L"<Data Name='BootType'>0</Data>",
   },
   {
     L"Microsoft-Windows-Kernel-Boot/Operational",
     L"Microsoft-Windows-Kernel-Boot",
     L"{15ca44ff-4d7a-4baa-bba5-0998955e531e}",
-    32, 4, 32, 140, 4, 8,
+    32, 4, 32, 140, EV_PID_SYSTEM, EV_DATA_STATIC,
     L"<Data Name='BootMenuTime'>0</Data>",
   },
   {
     L"Microsoft-Windows-Kernel-Boot/Operational",
     L"Microsoft-Windows-Kernel-Boot",
     L"{15ca44ff-4d7a-4baa-bba5-0998955e531e}",
-    153, 4, 153, 180, 4, 8,
-    L"<Data Name='VsmPolicy'>0</Data>",
+    153, 4, 153, 180, EV_PID_SYSTEM, EV_DATA_VSM_POLICY, L"",
   },
   {
     L"Microsoft-Windows-CodeIntegrity/Operational",
     L"Microsoft-Windows-CodeIntegrity",
     L"{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}",
-    3099, 4, 1, 220, 4, 8,
+    3099, 4, 1, 220, EV_PID_SYSTEM, EV_DATA_STATIC,
     L"<Data Name='PolicyNameLength'>7</Data>"
     L"<Data Name='PolicyNameBuffer'>Default</Data>",
   },
@@ -105,28 +139,28 @@ static const BOOT_EVENT g_boot_events[] = {
     L"Microsoft-Windows-CodeIntegrity/Operational",
     L"Microsoft-Windows-CodeIntegrity",
     L"{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}",
-    3101, 4, 1, 260, 4, 8,
+    3101, 4, 1, 260, EV_PID_SYSTEM, EV_DATA_STATIC,
     L"<Data Name='Status'>0</Data>",
   },
   {
     L"Microsoft-Windows-TPM-WMI/Operational",
     L"Microsoft-Windows-TPM-WMI",
     L"{7d5387b0-cbe0-11da-a94d-0800200c9a66}",
-    1796, 4, 0, 610, 4, 8,
+    1796, 4, 0, 610, EV_PID_SYSTEM, EV_DATA_STATIC,
     L"<Data Name='ErrorCode'>0</Data>",
   },
   {
     L"Microsoft-Windows-TPM-WMI/Operational",
     L"Microsoft-Windows-TPM-WMI",
     L"{7d5387b0-cbe0-11da-a94d-0800200c9a66}",
-    1801, 4, 0, 640, 4, 8,
+    1801, 4, 0, 640, EV_PID_SYSTEM, EV_DATA_STATIC,
     L"<Data Name='Status'>0</Data>",
   },
   {
     L"Microsoft-Windows-DeviceGuard/Operational",
     L"Microsoft-Windows-DeviceGuard",
     L"{f71e6700-1e4b-4b64-9a4e-64c265378033}",
-    7000, 4, 0, 700, 4, 8,
+    7000, 4, 0, 700, EV_PID_SYSTEM, EV_DATA_STATIC,
     L"<Data Name='Status'>0</Data>",
   },
 };
@@ -134,15 +168,15 @@ static const BOOT_EVENT g_boot_events[] = {
 typedef struct {
   int channel;
   BOOL reverse;
-  BOOL has_id_filter;
-  DWORD filter_id;
   DWORD count;
   DWORD pos;
-  UINT indices[16];
+  UINT indices[64];
 } QUERY_STATE;
 
 typedef struct {
   DWORD flags;
+  DWORD path_count;
+  DWORD path_offsets[1];
 } CONTEXT_STATE;
 
 typedef struct {
@@ -151,8 +185,262 @@ typedef struct {
 } EVENT_STATE;
 
 typedef struct {
+  BOOL has_entry;
   ULONGLONG record_id;
+  WCHAR channel[128];
 } BOOKMARK_STATE;
+
+typedef struct {
+  WCHAR build_ver[16];
+  DWORD qfe_ver;
+  DWORD vsm_policy;
+  DWORD scm_pid;
+  DWORD lsass_pid;
+  DWORD svchost_pid;
+} BOOT_META;
+
+static BOOT_META g_boot_meta;
+static INIT_ONCE g_boot_meta_once = INIT_ONCE_STATIC_INIT;
+
+static DWORD find_process_pid(LPCWSTR image_name)
+{
+  ULONG sz = 65536;
+  BYTE *buf = nullptr;
+  for (int tries = 0; tries < 4; tries++) {
+    buf = HeapAlloc(GetProcessHeap(), 0, sz);
+    if (!buf)
+      return 0;
+    ULONG got = 0;
+    NTSTATUS st = NtQuerySystemInformation(SystemProcessInformation, buf, sz,
+                                           &got);
+    if (NT_SUCCESS(st))
+      break;
+    HeapFree(GetProcessHeap(), 0, buf);
+    buf = nullptr;
+    if ((ULONG)st != 0xC0000004u)
+      return 0;
+    sz = got > sz ? got + 8192 : sz * 2;
+  }
+  if (!buf)
+    return 0;
+
+  DWORD pid = 0;
+  ULONG off = 0;
+  for (;;) {
+    const SYSTEM_PROCESS_INFORMATION *p =
+      (const SYSTEM_PROCESS_INFORMATION *)(buf + off);
+    if (p->ImageName.Buffer && p->ImageName.Length) {
+      SIZE_T n = p->ImageName.Length / sizeof(WCHAR);
+      SIZE_T want = wcslen(image_name);
+      if (n == want && !_wcsnicmp(p->ImageName.Buffer, image_name, n)) {
+        pid = (DWORD)(ULONG_PTR)p->UniqueProcessId;
+        break;
+      }
+    }
+    if (!p->NextEntryOffset)
+      break;
+    off += p->NextEntryOffset;
+  }
+  HeapFree(GetProcessHeap(), 0, buf);
+  return pid;
+}
+
+static BOOL read_reg_dword(LPCWSTR path, LPCWSTR name, DWORD *out)
+{
+  HKEY key;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE, &key) !=
+      ERROR_SUCCESS)
+    return FALSE;
+  DWORD type = 0, val = 0, sz = sizeof(val);
+  LONG err = RegQueryValueExW(key, name, nullptr, &type, (LPBYTE)&val, &sz);
+  RegCloseKey(key);
+  if (err == ERROR_SUCCESS && type == REG_DWORD) {
+    *out = val;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static void copy_wstr(WCHAR *dst, DWORD cap, LPCWSTR src)
+{
+  if (!dst || !cap)
+    return;
+  if (!src) {
+    dst[0] = 0;
+    return;
+  }
+  SIZE_T len = wcslen(src);
+  if (len >= cap)
+    len = cap - 1;
+  memcpy(dst, src, len * sizeof(WCHAR));
+  dst[len] = 0;
+}
+
+static BOOL WINAPI init_boot_meta_cb(INIT_ONCE *once, void *param,
+                                     void **context)
+{
+  (void)once;
+  (void)param;
+  (void)context;
+
+  wcscpy(g_boot_meta.build_ver, L"26300");
+  g_boot_meta.qfe_ver = 0;
+  g_boot_meta.vsm_policy = 0;
+
+  HKEY key;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0,
+                    KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+    WCHAR tmp[32] = {};
+    DWORD type = 0, sz = sizeof(tmp) - sizeof(WCHAR);
+    if (RegQueryValueExW(key, L"CurrentBuild", nullptr, &type, (LPBYTE)tmp,
+                         &sz) == ERROR_SUCCESS &&
+        type == REG_SZ && tmp[0]) {
+      copy_wstr(g_boot_meta.build_ver, RTL_NUMBER_OF(g_boot_meta.build_ver),
+                tmp);
+    }
+    DWORD ubr = 0;
+    sz = sizeof(ubr);
+    if (RegQueryValueExW(key, L"UBR", nullptr, &type, (LPBYTE)&ubr, &sz) ==
+        ERROR_SUCCESS && type == REG_DWORD)
+      g_boot_meta.qfe_ver = ubr;
+    RegCloseKey(key);
+  }
+
+  DWORD vbs = 0, hvci = 0, ci_hvci = 0;
+  read_reg_dword(L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard",
+                 L"EnableVirtualizationBasedSecurity", &vbs);
+  read_reg_dword(
+    L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\"
+    L"HypervisorEnforcedCodeIntegrity",
+    L"Enabled", &hvci);
+  read_reg_dword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\State",
+                 L"HVCIEnabled", &ci_hvci);
+  if (vbs)
+    g_boot_meta.vsm_policy = (hvci || ci_hvci) ? 3u : 1u;
+
+  DWORD scm = find_process_pid(L"services.exe");
+  DWORD lsass = find_process_pid(L"lsass.exe");
+  DWORD svchost = find_process_pid(L"svchost.exe");
+  g_boot_meta.scm_pid = scm ? scm : 620u;
+  g_boot_meta.lsass_pid = lsass ? lsass : (scm ? scm : 636u);
+  g_boot_meta.svchost_pid = svchost ? svchost : g_boot_meta.scm_pid;
+  return TRUE;
+}
+
+static const BOOT_META *get_boot_meta(void)
+{
+  InitOnceExecuteOnce(&g_boot_meta_once, init_boot_meta_cb, nullptr, nullptr);
+  return &g_boot_meta;
+}
+
+static void event_pid_tid(const BOOT_EVENT *e, DWORD *pid, DWORD *tid)
+{
+  const BOOT_META *m = get_boot_meta();
+  switch (e->pid_kind) {
+    case EV_PID_SCM:
+      *pid = m->scm_pid;
+      *tid = m->scm_pid + 4u;
+      break;
+    case EV_PID_LSASS:
+      *pid = m->lsass_pid;
+      *tid = m->lsass_pid + 4u;
+      break;
+    case EV_PID_SVCHOST:
+      *pid = m->svchost_pid;
+      *tid = m->svchost_pid + 4u;
+      break;
+    default:
+      *pid = 4u;
+      *tid = 8u;
+      break;
+  }
+}
+
+static void format_event_data(const BOOT_EVENT *e, WCHAR *out, DWORD cap)
+{
+  const BOOT_META *m = get_boot_meta();
+  if (!cap)
+    return;
+  out[0] = 0;
+  switch (e->data_kind) {
+    case EV_DATA_KERNEL_START:
+      _snwprintf(out, cap - 1,
+                 L"<Data Name='MajorVersion'>10</Data>"
+                 L"<Data Name='MinorVersion'>0</Data>"
+                 L"<Data Name='BuildVersion'>%ls</Data>"
+                 L"<Data Name='QfeVersion'>%lu</Data>"
+                 L"<Data Name='BootMode'>0</Data>",
+                 m->build_ver, (unsigned long)m->qfe_ver);
+      break;
+    case EV_DATA_EVENTLOG_VER:
+      _snwprintf(out, cap - 1,
+                 L"<Data>10.00.</Data><Data>%ls</Data>"
+                 L"<Data>Multiprocessor Free</Data>",
+                 m->build_ver);
+      break;
+    case EV_DATA_VSM_POLICY:
+      _snwprintf(out, cap - 1, L"<Data Name='VsmPolicy'>%lu</Data>",
+                 (unsigned long)m->vsm_policy);
+      break;
+    default:
+      copy_wstr(out, cap, e->event_data);
+      break;
+  }
+  out[cap - 1] = 0;
+}
+
+static int hex_nibble(WCHAR c)
+{
+  if (c >= L'0' && c <= L'9')
+    return c - L'0';
+  if (c >= L'a' && c <= L'f')
+    return c - L'a' + 10;
+  if (c >= L'A' && c <= L'F')
+    return c - L'A' + 10;
+  return -1;
+}
+
+static BOOL parse_hex_u32(LPCWSTR p, int digits, ULONG *out)
+{
+  ULONG v = 0;
+  for (int i = 0; i < digits; i++) {
+    int d = hex_nibble(p[i]);
+    if (d < 0)
+      return FALSE;
+    v = (v << 4) | (ULONG)d;
+  }
+  *out = v;
+  return TRUE;
+}
+
+BOOL EvtParseGuid(LPCWSTR text, GUID *out)
+{
+  if (!text || !out)
+    return FALSE;
+  LPCWSTR p = text;
+  if (*p == L'{')
+    p++;
+  if (wcslen(p) < 36 || p[8] != L'-' || p[13] != L'-' ||
+      p[18] != L'-' || p[23] != L'-')
+    return FALSE;
+
+  ULONG d1 = 0, d2 = 0, d3 = 0, b = 0;
+  if (!parse_hex_u32(p, 8, &d1) || !parse_hex_u32(p + 9, 4, &d2) ||
+      !parse_hex_u32(p + 14, 4, &d3))
+    return FALSE;
+  out->Data1 = d1;
+  out->Data2 = (USHORT)d2;
+  out->Data3 = (USHORT)d3;
+
+  static const int offs[8] = {19, 21, 24, 26, 28, 30, 32, 34};
+  for (int i = 0; i < 8; i++) {
+    if (!parse_hex_u32(p + offs[i], 2, &b))
+      return FALSE;
+    out->Data4[i] = (BYTE)b;
+  }
+  return TRUE;
+}
 
 static ULONGLONG boot_filetime(void)
 {
@@ -170,48 +458,13 @@ static ULONGLONG boot_filetime(void)
 static void computer_name(WCHAR out[64])
 {
   DWORD sz = 64;
-  if (!GetComputerNameW(out, &sz) || !out[0]) {
+  if (!GetComputerNameW(out, &sz) || !out[0])
     wcscpy(out, L"WORKSTATION");
-  }
 }
 
-static BOOL parse_query_event_id(LPCWSTR query, DWORD *id_out)
+static ULONGLONG event_time_ft(UINT idx)
 {
-  if (!query || !*query) {
-    return FALSE;
-  }
-  LPCWSTR p = wcsstr(query, L"EventID=");
-  if (!p) {
-    return FALSE;
-  }
-  p += 8;
-  while (*p == L' ' || *p == L'\t') {
-    p++;
-  }
-  if (*p < L'0' || *p > L'9') {
-    return FALSE;
-  }
-  DWORD v = 0;
-  while (*p >= L'0' && *p <= L'9') {
-    v = v * 10u + (DWORD)(*p - L'0');
-    p++;
-  }
-  *id_out = v;
-  return TRUE;
-}
-
-static DWORD channel_event_count(LPCWSTR channel)
-{
-  if (!channel) {
-    return 0;
-  }
-  DWORD n = 0;
-  for (UINT i = 0; i < RTL_NUMBER_OF(g_boot_events); i++) {
-    if (!_wcsicmp(g_boot_events[i].channel, channel)) {
-      n++;
-    }
-  }
-  return n;
+  return boot_filetime() + (ULONGLONG)g_boot_events[idx].offset_ms * 10000ull;
 }
 
 static ULONGLONG record_id_for(UINT idx)
@@ -219,16 +472,302 @@ static ULONGLONG record_id_for(UINT idx)
   LPCWSTR ch = g_boot_events[idx].channel;
   ULONGLONG rec = 1;
   for (UINT i = 0; i < idx; i++) {
-    if (!_wcsicmp(g_boot_events[i].channel, ch)) {
+    if (!_wcsicmp(g_boot_events[i].channel, ch))
       rec++;
-    }
   }
   return rec;
 }
 
-static ULONGLONG event_time_ft(UINT idx)
+static DWORD channel_event_count(LPCWSTR channel)
 {
-  return boot_filetime() + (ULONGLONG)g_boot_events[idx].offset_ms * 10000ull;
+  if (!channel)
+    return 0;
+  DWORD n = 0;
+  for (UINT i = 0; i < RTL_NUMBER_OF(g_boot_events); i++) {
+    if (!_wcsicmp(g_boot_events[i].channel, channel))
+      n++;
+  }
+  return n;
+}
+
+static LPCWSTR skip_ws(LPCWSTR p, LPCWSTR end)
+{
+  while (p < end && (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n'))
+    p++;
+  return p;
+}
+
+static LPCWSTR trim_end(LPCWSTR start, LPCWSTR end)
+{
+  while (end > start &&
+         (end[-1] == L' ' || end[-1] == L'\t' ||
+          end[-1] == L'\r' || end[-1] == L'\n'))
+    end--;
+  return end;
+}
+
+static BOOL find_top_keyword(LPCWSTR s, LPCWSTR end, LPCWSTR kw,
+                             LPCWSTR *found)
+{
+  SIZE_T klen = wcslen(kw);
+  int paren = 0, brack = 0;
+  WCHAR quote = 0;
+  for (LPCWSTR p = s; p + klen <= end; p++) {
+    WCHAR c = *p;
+    if (quote) {
+      if (c == quote)
+        quote = 0;
+      continue;
+    }
+    if (c == L'\'' || c == L'"') {
+      quote = c;
+      continue;
+    }
+    if (c == L'(') {
+      paren++;
+      continue;
+    }
+    if (c == L')') {
+      if (paren > 0)
+        paren--;
+      continue;
+    }
+    if (c == L'[') {
+      brack++;
+      continue;
+    }
+    if (c == L']') {
+      if (brack > 0)
+        brack--;
+      continue;
+    }
+    if (paren == 0 && brack == 0 && !_wcsnicmp(p, kw, klen)) {
+      BOOL left_ok = (p == s || p[-1] == L' ' || p[-1] == L'\t' ||
+                      p[-1] == L')' || p[-1] == L']');
+      BOOL right_ok = (p + klen == end || p[klen] == L' ' ||
+                       p[klen] == L'\t' || p[klen] == L'(' ||
+                       p[klen] == L'[');
+      if (left_ok && right_ok) {
+        *found = p;
+        return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
+static BOOL eval_xpath_expr(UINT idx, ULONGLONG rec_id, LPCWSTR s, LPCWSTR end);
+
+static BOOL eval_xpath_atom(UINT idx, ULONGLONG rec_id, LPCWSTR s, LPCWSTR end)
+{
+  s = skip_ws(s, end);
+  end = trim_end(s, end);
+  if (s >= end || (end - s == 1 && *s == L'*'))
+    return TRUE;
+
+  if (*s == L'(' && end[-1] == L')') {
+    int depth = 0;
+    BOOL wraps = TRUE;
+    for (LPCWSTR p = s; p < end - 1; p++) {
+      if (*p == L'(')
+        depth++;
+      else if (*p == L')') {
+        depth--;
+        if (depth == 0) {
+          wraps = FALSE;
+          break;
+        }
+      }
+    }
+    if (wraps)
+      return eval_xpath_expr(idx, rec_id, s + 1, end - 1);
+  }
+
+  if (end - s >= 3 && s[0] == L'*' && s[1] == L'[' && end[-1] == L']')
+    return eval_xpath_expr(idx, rec_id, s + 2, end - 1);
+  if (end - s >= 8 && !_wcsnicmp(s, L"System[", 7) && end[-1] == L']')
+    return eval_xpath_expr(idx, rec_id, s + 7, end - 1);
+  if (end - s >= 11 && !_wcsnicmp(s, L"EventData[", 10) && end[-1] == L']')
+    return eval_xpath_expr(idx, rec_id, s + 10, end - 1);
+
+  const BOOT_EVENT *e = &g_boot_events[idx];
+
+  if (end - s >= 15 && !_wcsnicmp(s, L"Provider[", 9)) {
+    LPCWSTR q = wcsstr(s, L"@Name");
+    if (q && q < end) {
+      q = wcschr(q, L'=');
+      if (q && q < end) {
+        q = skip_ws(q + 1, end);
+        if (q < end && (*q == L'\'' || *q == L'"')) {
+          WCHAR delim = *q++;
+          LPCWSTR qend = q;
+          while (qend < end && *qend != delim)
+            qend++;
+          SIZE_T len = (SIZE_T)(qend - q);
+          return wcslen(e->provider) == len &&
+                 !_wcsnicmp(e->provider, q, len);
+        }
+      }
+    }
+    return TRUE;
+  }
+
+  if (end - s >= 20 && !_wcsnicmp(s, L"TimeCreated[", 12)) {
+    LPCWSTR td = wcsstr(s, L"timediff");
+    if (td && td < end) {
+      LPCWSTR op = td;
+      while (op < end && *op != L')')
+        op++;
+      if (op < end) {
+        op = skip_ws(op + 1, end);
+        int cmp_op = 0;
+        if (op + 1 < end && op[0] == L'<' && op[1] == L'=') {
+          cmp_op = 1;
+          op += 2;
+        }
+        else if (op + 1 < end && op[0] == L'>' && op[1] == L'=') {
+          cmp_op = 2;
+          op += 2;
+        }
+        else if (op < end && *op == L'<') {
+          cmp_op = 3;
+          op++;
+        }
+        else if (op < end && *op == L'>') {
+          cmp_op = 4;
+          op++;
+        }
+        else if (op < end && *op == L'=') {
+          cmp_op = 5;
+          op++;
+        }
+        op = skip_ws(op, end);
+        ULONGLONG ms_lim = 0;
+        while (op < end && *op >= L'0' && *op <= L'9') {
+          ms_lim = ms_lim * 10ull + (ULONGLONG)(*op - L'0');
+          op++;
+        }
+        FILETIME ft = {};
+        GetSystemTimeAsFileTime(&ft);
+        ULONGLONG now = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+        ULONGLONG evt = event_time_ft(idx);
+        ULONGLONG diff_ms = now > evt ? (now - evt) / 10000ull : 0;
+        if (cmp_op == 1)
+          return diff_ms <= ms_lim;
+        if (cmp_op == 2)
+          return diff_ms >= ms_lim;
+        if (cmp_op == 3)
+          return diff_ms < ms_lim;
+        if (cmp_op == 4)
+          return diff_ms > ms_lim;
+        if (cmp_op == 5)
+          return diff_ms == ms_lim;
+      }
+    }
+    return TRUE;
+  }
+
+  LPCWSTR op = s;
+  while (op < end && *op != L'=' && *op != L'!' && *op != L'<' && *op != L'>')
+    op++;
+  if (op >= end)
+    return TRUE;
+
+  LPCWSTR field_end = trim_end(s, op);
+  int cmp = 0;
+  if (op + 1 < end && op[0] == L'!' && op[1] == L'=') {
+    cmp = 1;
+    op += 2;
+  }
+  else if (op + 1 < end && op[0] == L'<' && op[1] == L'=') {
+    cmp = 2;
+    op += 2;
+  }
+  else if (op + 1 < end && op[0] == L'>' && op[1] == L'=') {
+    cmp = 3;
+    op += 2;
+  }
+  else if (*op == L'=') {
+    cmp = 0;
+    op++;
+  }
+  else if (*op == L'<') {
+    cmp = 4;
+    op++;
+  }
+  else if (*op == L'>') {
+    cmp = 5;
+    op++;
+  }
+  else {
+    return TRUE;
+  }
+
+  op = skip_ws(op, end);
+  ULONGLONG rhs = 0;
+  BOOL has_num = FALSE;
+  while (op < end && *op >= L'0' && *op <= L'9') {
+    rhs = rhs * 10ull + (ULONGLONG)(*op - L'0');
+    op++;
+    has_num = TRUE;
+  }
+  if (!has_num)
+    return TRUE;
+
+  SIZE_T flen = (SIZE_T)(field_end - s);
+  ULONGLONG lhs = 0;
+  if (flen == 7 && !_wcsnicmp(s, L"EventID", 7))
+    lhs = e->event_id;
+  else if (flen == 5 && !_wcsnicmp(s, L"Level", 5))
+    lhs = e->level;
+  else if (flen == 4 && !_wcsnicmp(s, L"Task", 4))
+    lhs = e->task;
+  else if (flen == 6 && !_wcsnicmp(s, L"Opcode", 6))
+    lhs = 0;
+  else if (flen == 13 && !_wcsnicmp(s, L"EventRecordID", 13))
+    lhs = rec_id;
+  else
+    return TRUE;
+
+  if (cmp == 0)
+    return lhs == rhs;
+  if (cmp == 1)
+    return lhs != rhs;
+  if (cmp == 2)
+    return lhs <= rhs;
+  if (cmp == 3)
+    return lhs >= rhs;
+  if (cmp == 4)
+    return lhs < rhs;
+  return lhs > rhs;
+}
+
+static BOOL eval_xpath_and(UINT idx, ULONGLONG rec_id, LPCWSTR s, LPCWSTR end)
+{
+  LPCWSTR kw = nullptr;
+  if (find_top_keyword(s, end, L"and", &kw)) {
+    return eval_xpath_atom(idx, rec_id, s, kw) &&
+           eval_xpath_and(idx, rec_id, kw + 3, end);
+  }
+  return eval_xpath_atom(idx, rec_id, s, end);
+}
+
+static BOOL eval_xpath_expr(UINT idx, ULONGLONG rec_id, LPCWSTR s, LPCWSTR end)
+{
+  LPCWSTR kw = nullptr;
+  if (find_top_keyword(s, end, L"or", &kw)) {
+    return eval_xpath_and(idx, rec_id, s, kw) ||
+           eval_xpath_expr(idx, rec_id, kw + 2, end);
+  }
+  return eval_xpath_and(idx, rec_id, s, end);
+}
+
+static BOOL match_xpath(UINT idx, LPCWSTR query)
+{
+  if (!query || !*query)
+    return TRUE;
+  ULONGLONG rec_id = record_id_for(idx);
+  return eval_xpath_expr(idx, rec_id, query, query + wcslen(query));
 }
 
 static BOOL render_event_xml(
@@ -241,6 +780,10 @@ static BOOL render_event_xml(
   FileTimeToSystemTime(&ft, &st);
   WCHAR comp[64] = {};
   computer_name(comp);
+  WCHAR evdata[512] = {};
+  format_event_data(e, evdata, RTL_NUMBER_OF(evdata));
+  DWORD pid = 4, tid = 8;
+  event_pid_tid(e, &pid, &tid);
   WCHAR xml[2048] = {};
   int n = _snwprintf(
     xml, RTL_NUMBER_OF(xml) - 1,
@@ -266,21 +809,17 @@ static BOOL render_event_xml(
     e->provider, e->provider_guid, (unsigned long)e->event_id,
     (unsigned)e->level, (unsigned)e->task, st.wYear, st.wMonth, st.wDay,
     st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-    (unsigned long long)ev->record_id, (unsigned long)e->pid,
-    (unsigned long)e->tid, e->channel, comp, e->event_data);
-  if (n < 0) {
+    (unsigned long long)ev->record_id, (unsigned long)pid,
+    (unsigned long)tid, e->channel, comp, evdata);
+  if (n < 0)
     return EvtFail(ERROR_INSUFFICIENT_BUFFER);
-  }
   DWORD need = (DWORD)((n + 1) * sizeof(WCHAR));
-  if (used) {
+  if (used)
     *used = need;
-  }
-  if (count) {
+  if (count)
     *count = 1;
-  }
-  if (size < need || !buffer) {
+  if (size < need || !buffer)
     return EvtFail(ERROR_INSUFFICIENT_BUFFER);
-  }
   memcpy(buffer, xml, need);
   SetLastError(ERROR_SUCCESS);
   return TRUE;
@@ -292,23 +831,33 @@ static BOOL render_event_values(
   const BOOT_EVENT *e = &g_boot_events[ev->global_index];
   WCHAR comp[64] = {};
   computer_name(comp);
+  DWORD pid = 4, tid = 8;
+  event_pid_tid(e, &pid, &tid);
+  GUID prov_guid = {};
+  BOOL has_guid = EvtParseGuid(e->provider_guid, &prov_guid);
+
   SIZE_T prov_bytes = (wcslen(e->provider) + 1) * sizeof(WCHAR);
   SIZE_T chan_bytes = (wcslen(e->channel) + 1) * sizeof(WCHAR);
   SIZE_T comp_bytes = (wcslen(comp) + 1) * sizeof(WCHAR);
-  DWORD need =
-    (DWORD)(18 * sizeof(EVT_VARIANT) + prov_bytes + chan_bytes + comp_bytes);
-  if (used) {
+  SIZE_T guid_bytes = has_guid ? sizeof(GUID) : 0;
+  DWORD need = (DWORD)(18 * sizeof(EVT_VARIANT) + guid_bytes +
+                       prov_bytes + chan_bytes + comp_bytes);
+  if (used)
     *used = need;
-  }
-  if (count) {
+  if (count)
     *count = 18;
-  }
-  if (size < need || !buffer) {
+  if (size < need || !buffer)
     return EvtFail(ERROR_INSUFFICIENT_BUFFER);
-  }
+
   EVT_VARIANT *v = (EVT_VARIANT *)buffer;
   memset(v, 0, 18 * sizeof(EVT_VARIANT));
   BYTE *tail = (BYTE *)(v + 18);
+  if (has_guid) {
+    memcpy(tail, &prov_guid, sizeof(GUID));
+    v[1].Type = 15;
+    v[1].Pointer = tail;
+    tail += sizeof(GUID);
+  }
   memcpy(tail, e->provider, prov_bytes);
   v[0].Type = 1;
   v[0].Pointer = tail;
@@ -328,9 +877,9 @@ static BOOL render_event_values(
   v[9].Type = 10;
   v[9].UInt64Val = ev->record_id;
   v[12].Type = 8;
-  v[12].UInt32Val = e->pid;
+  v[12].UInt32Val = pid;
   v[13].Type = 8;
-  v[13].UInt32Val = e->tid;
+  v[13].UInt32Val = tid;
   memcpy(tail, e->channel, chan_bytes);
   v[14].Type = 1;
   v[14].Pointer = tail;
@@ -341,6 +890,338 @@ static BOOL render_event_values(
   v[17].Type = 4;
   v[17].UInt32Val = 0;
   SetLastError(ERROR_SUCCESS);
+  return TRUE;
+}
+
+static BOOL extract_data_item(LPCWSTR xml, LPCWSTR want_name, DWORD want_idx,
+                              WCHAR *out, DWORD cap)
+{
+  LPCWSTR p = xml;
+  DWORD idx = 0;
+  while (p && *p) {
+    LPCWSTR tag = wcsstr(p, L"<Data");
+    if (!tag)
+      return FALSE;
+    LPCWSTR gt = wcschr(tag, L'>');
+    if (!gt)
+      return FALSE;
+    LPCWSTR close = wcsstr(gt + 1, L"</Data>");
+    if (!close)
+      return FALSE;
+
+    BOOL match = FALSE;
+    if (want_name) {
+      LPCWSTR np = wcsstr(tag, L"Name=");
+      if (np && np < gt) {
+        np += 5;
+        if (*np == L'\'' || *np == L'"') {
+          WCHAR q = *np++;
+          LPCWSTR ne = wcschr(np, q);
+          if (ne && ne < gt) {
+            SIZE_T nlen = (SIZE_T)(ne - np);
+            if (wcslen(want_name) == nlen && !_wcsnicmp(want_name, np, nlen))
+              match = TRUE;
+          }
+        }
+      }
+    }
+    else if (idx == want_idx) {
+      match = TRUE;
+    }
+
+    if (match) {
+      SIZE_T vlen = (SIZE_T)(close - (gt + 1));
+      if (vlen >= cap)
+        vlen = cap - 1;
+      memcpy(out, gt + 1, vlen * sizeof(WCHAR));
+      out[vlen] = 0;
+      return TRUE;
+    }
+    idx++;
+    p = close + 7;
+  }
+  return FALSE;
+}
+
+static BOOL render_event_user_values(
+  const EVENT_STATE *ev, DWORD size, PVOID buffer, PDWORD used, PDWORD count)
+{
+  const BOOT_EVENT *e = &g_boot_events[ev->global_index];
+  WCHAR evdata[512] = {};
+  format_event_data(e, evdata, RTL_NUMBER_OF(evdata));
+
+  WCHAR vals[16][128];
+  DWORD n = 0;
+  while (n < 16 && extract_data_item(evdata, nullptr, n, vals[n], 128))
+    n++;
+
+  SIZE_T extra = 0;
+  for (DWORD i = 0; i < n; i++)
+    extra += (wcslen(vals[i]) + 1) * sizeof(WCHAR);
+
+  DWORD need = (DWORD)(n * sizeof(EVT_VARIANT) + extra);
+  if (used)
+    *used = need;
+  if (count)
+    *count = n;
+  if (size < need || (!buffer && need > 0))
+    return EvtFail(ERROR_INSUFFICIENT_BUFFER);
+
+  if (n > 0) {
+    EVT_VARIANT *v = (EVT_VARIANT *)buffer;
+    memset(v, 0, n * sizeof(EVT_VARIANT));
+    BYTE *tail = (BYTE *)(v + n);
+    for (DWORD i = 0; i < n; i++) {
+      SIZE_T bytes = (wcslen(vals[i]) + 1) * sizeof(WCHAR);
+      memcpy(tail, vals[i], bytes);
+      v[i].Type = 1;
+      v[i].Pointer = tail;
+      tail += bytes;
+    }
+  }
+  SetLastError(ERROR_SUCCESS);
+  return TRUE;
+}
+
+static BOOL render_event_custom_values(
+  const CONTEXT_STATE *cs, const EVENT_STATE *ev, DWORD size, PVOID buffer,
+  PDWORD used, PDWORD count)
+{
+  const BOOT_EVENT *e = &g_boot_events[ev->global_index];
+  WCHAR comp[64] = {};
+  computer_name(comp);
+  WCHAR evdata[512] = {};
+  format_event_data(e, evdata, RTL_NUMBER_OF(evdata));
+  DWORD pid = 4, tid = 8;
+  event_pid_tid(e, &pid, &tid);
+  GUID prov_guid = {};
+  BOOL has_guid = EvtParseGuid(e->provider_guid, &prov_guid);
+
+  DWORD n = cs->path_count;
+  const BYTE *base = (const BYTE *)cs;
+  SIZE_T extra = 0;
+  for (DWORD i = 0; i < n; i++) {
+    LPCWSTR path = (LPCWSTR)(base + cs->path_offsets[i]);
+    if (wcsstr(path, L"Provider/@Name"))
+      extra += (wcslen(e->provider) + 1) * sizeof(WCHAR);
+    else if (wcsstr(path, L"Provider/@Guid"))
+      extra += has_guid ? sizeof(GUID) : 0;
+    else if (wcsstr(path, L"Channel"))
+      extra += (wcslen(e->channel) + 1) * sizeof(WCHAR);
+    else if (wcsstr(path, L"Computer"))
+      extra += (wcslen(comp) + 1) * sizeof(WCHAR);
+    else if (wcsstr(path, L"EventData/Data")) {
+      WCHAR tmp[128] = {};
+      LPCWSTR nm = wcsstr(path, L"@Name=");
+      BOOL ok = FALSE;
+      if (nm) {
+        nm += 6;
+        if (*nm == L'\'' || *nm == L'"') {
+          WCHAR q = *nm++;
+          LPCWSTR ne = wcschr(nm, q);
+          if (ne) {
+            WCHAR key[64] = {};
+            SIZE_T kl = (SIZE_T)(ne - nm);
+            if (kl >= 64)
+              kl = 63;
+            memcpy(key, nm, kl * sizeof(WCHAR));
+            ok = extract_data_item(evdata, key, 0, tmp, 128);
+          }
+        }
+      }
+      else {
+        DWORD idx = 0;
+        LPCWSTR lb = wcschr(path, L'[');
+        if (lb && lb[1] >= L'1' && lb[1] <= L'9')
+          idx = (DWORD)(lb[1] - L'1');
+        ok = extract_data_item(evdata, nullptr, idx, tmp, 128);
+      }
+      if (ok)
+        extra += (wcslen(tmp) + 1) * sizeof(WCHAR);
+    }
+  }
+
+  DWORD need = (DWORD)(n * sizeof(EVT_VARIANT) + extra);
+  if (used)
+    *used = need;
+  if (count)
+    *count = n;
+  if (size < need || (!buffer && need > 0))
+    return EvtFail(ERROR_INSUFFICIENT_BUFFER);
+
+  EVT_VARIANT *v = (EVT_VARIANT *)buffer;
+  if (n > 0)
+    memset(v, 0, n * sizeof(EVT_VARIANT));
+  BYTE *tail = (BYTE *)(v + n);
+
+  for (DWORD i = 0; i < n; i++) {
+    LPCWSTR path = (LPCWSTR)(base + cs->path_offsets[i]);
+    if (wcsstr(path, L"Provider/@Name")) {
+      SIZE_T bytes = (wcslen(e->provider) + 1) * sizeof(WCHAR);
+      memcpy(tail, e->provider, bytes);
+      v[i].Type = 1;
+      v[i].Pointer = tail;
+      tail += bytes;
+    }
+    else if (wcsstr(path, L"Provider/@Guid")) {
+      if (has_guid) {
+        memcpy(tail, &prov_guid, sizeof(GUID));
+        v[i].Type = 15;
+        v[i].Pointer = tail;
+        tail += sizeof(GUID);
+      }
+    }
+    else if (wcsstr(path, L"EventID")) {
+      v[i].Type = 6;
+      v[i].UInt32Val = e->event_id;
+    }
+    else if (wcsstr(path, L"Level")) {
+      v[i].Type = 4;
+      v[i].UInt32Val = e->level;
+    }
+    else if (wcsstr(path, L"Task")) {
+      v[i].Type = 6;
+      v[i].UInt32Val = e->task;
+    }
+    else if (wcsstr(path, L"Opcode")) {
+      v[i].Type = 4;
+      v[i].UInt32Val = 0;
+    }
+    else if (wcsstr(path, L"Keywords")) {
+      v[i].Type = 21;
+      v[i].UInt64Val = 0x8000000000000000ull;
+    }
+    else if (wcsstr(path, L"TimeCreated")) {
+      v[i].Type = 17;
+      v[i].UInt64Val = event_time_ft(ev->global_index);
+    }
+    else if (wcsstr(path, L"EventRecordID")) {
+      v[i].Type = 10;
+      v[i].UInt64Val = ev->record_id;
+    }
+    else if (wcsstr(path, L"ProcessID")) {
+      v[i].Type = 8;
+      v[i].UInt32Val = pid;
+    }
+    else if (wcsstr(path, L"ThreadID")) {
+      v[i].Type = 8;
+      v[i].UInt32Val = tid;
+    }
+    else if (wcsstr(path, L"Channel")) {
+      SIZE_T bytes = (wcslen(e->channel) + 1) * sizeof(WCHAR);
+      memcpy(tail, e->channel, bytes);
+      v[i].Type = 1;
+      v[i].Pointer = tail;
+      tail += bytes;
+    }
+    else if (wcsstr(path, L"Computer")) {
+      SIZE_T bytes = (wcslen(comp) + 1) * sizeof(WCHAR);
+      memcpy(tail, comp, bytes);
+      v[i].Type = 1;
+      v[i].Pointer = tail;
+      tail += bytes;
+    }
+    else if (wcsstr(path, L"EventData/Data")) {
+      WCHAR tmp[128] = {};
+      LPCWSTR nm = wcsstr(path, L"@Name=");
+      BOOL ok = FALSE;
+      if (nm) {
+        nm += 6;
+        if (*nm == L'\'' || *nm == L'"') {
+          WCHAR q = *nm++;
+          LPCWSTR ne = wcschr(nm, q);
+          if (ne) {
+            WCHAR key[64] = {};
+            SIZE_T kl = (SIZE_T)(ne - nm);
+            if (kl >= 64)
+              kl = 63;
+            memcpy(key, nm, kl * sizeof(WCHAR));
+            ok = extract_data_item(evdata, key, 0, tmp, 128);
+          }
+        }
+      }
+      else {
+        DWORD idx = 0;
+        LPCWSTR lb = wcschr(path, L'[');
+        if (lb && lb[1] >= L'1' && lb[1] <= L'9')
+          idx = (DWORD)(lb[1] - L'1');
+        ok = extract_data_item(evdata, nullptr, idx, tmp, 128);
+      }
+      if (ok) {
+        SIZE_T bytes = (wcslen(tmp) + 1) * sizeof(WCHAR);
+        memcpy(tail, tmp, bytes);
+        v[i].Type = 1;
+        v[i].Pointer = tail;
+        tail += bytes;
+      }
+    }
+  }
+  SetLastError(ERROR_SUCCESS);
+  return TRUE;
+}
+
+BOOL EvtGetBootEventInfo(EVT_HANDLE event, LPCWSTR *channel, LPCWSTR *provider,
+                         LPCWSTR *provider_guid, DWORD *event_id, BYTE *level,
+                         WORD *task, ULONGLONG *record_id, WCHAR *data_buf,
+                         DWORD data_cap)
+{
+  OBJECT *eo = EvtLookupObject(event, OBJ_EVENT);
+  if (!eo || !eo->data)
+    return FALSE;
+  const EVENT_STATE *es = (const EVENT_STATE *)eo->data;
+  if (es->global_index >= RTL_NUMBER_OF(g_boot_events))
+    return FALSE;
+  const BOOT_EVENT *e = &g_boot_events[es->global_index];
+  if (channel)
+    *channel = e->channel;
+  if (provider)
+    *provider = e->provider;
+  if (provider_guid)
+    *provider_guid = e->provider_guid;
+  if (event_id)
+    *event_id = e->event_id;
+  if (level)
+    *level = e->level;
+  if (task)
+    *task = e->task;
+  if (record_id)
+    *record_id = es->record_id;
+  if (data_buf && data_cap)
+    format_event_data(e, data_buf, data_cap);
+  return TRUE;
+}
+
+BOOL EvtRenderEventXmlHandle(EVT_HANDLE event, DWORD size, PVOID buffer,
+                             PDWORD used, PDWORD count)
+{
+  OBJECT *eo = EvtLookupObject(event, OBJ_EVENT);
+  if (!eo || !eo->data)
+    return EvtFail(ERROR_INVALID_HANDLE);
+  return render_event_xml((const EVENT_STATE *)eo->data, size, buffer, used,
+                          count);
+}
+
+UINT EvtBootEventCount(void)
+{
+  return (UINT)RTL_NUMBER_OF(g_boot_events);
+}
+
+BOOL EvtGetBootEventByIndex(UINT idx, LPCWSTR *channel, LPCWSTR *provider,
+                            DWORD *event_id, BYTE *level, WORD *task)
+{
+  if (idx >= RTL_NUMBER_OF(g_boot_events))
+    return FALSE;
+  const BOOT_EVENT *e = &g_boot_events[idx];
+  if (channel)
+    *channel = e->channel;
+  if (provider)
+    *provider = e->provider;
+  if (event_id)
+    *event_id = e->event_id;
+  if (level)
+    *level = e->level;
+  if (task)
+    *task = e->task;
   return TRUE;
 }
 
@@ -470,9 +1351,35 @@ const LPCWSTR g_evt_publishers[] = {
   L"Microsoft-Windows-CAPI2",
   L"Microsoft-Windows-WMI-Activity",
   L"Service Control Manager",
+  L"EventLog",
+  L"Microsoft-Windows-User Profiles Service",
+  L"Microsoft-Windows-Security-SPP",
 };
 
 const UINT g_evt_publisher_count = RTL_NUMBER_OF(g_evt_publishers);
+
+int EvtFindPublisher(LPCWSTR name)
+{
+  if (!name || !*name)
+    return -1;
+  for (UINT i = 0; i < g_evt_publisher_count; i++) {
+    if (!_wcsicmp(name, g_evt_publishers[i]))
+      return (int)i;
+  }
+  return -1;
+}
+
+LPCWSTR EvtPublisherGuid(int index)
+{
+  if (index < 0 || (UINT)index >= g_evt_publisher_count)
+    return L"{00000000-0000-0000-0000-000000000000}";
+  LPCWSTR name = g_evt_publishers[index];
+  for (UINT i = 0; i < RTL_NUMBER_OF(g_boot_events); i++) {
+    if (!_wcsicmp(g_boot_events[i].provider, name))
+      return g_boot_events[i].provider_guid;
+  }
+  return L"{fc65ddd8-d6ef-4962-83d5-6e5cfe9ce148}";
+}
 
 static LONG g_logs_dir_ready;
 
@@ -550,57 +1457,140 @@ EVT_HANDLE WINAPI EvtOpenSession(int login_class, PVOID login, DWORD timeout, DW
     return EvtCreateObject(OBJ_SESSION, TRUE);
 }
 
+static void append_matching_events(QUERY_STATE *qs, LPCWSTR chan, LPCWSTR xpath)
+{
+  for (UINT i = 0; i < RTL_NUMBER_OF(g_boot_events); i++) {
+    if (chan && *chan && _wcsicmp(g_boot_events[i].channel, chan) != 0)
+      continue;
+    if (!match_xpath(i, xpath))
+      continue;
+    BOOL dup = FALSE;
+    for (DWORD j = 0; j < qs->count; j++) {
+      if (qs->indices[j] == i) {
+        dup = TRUE;
+        break;
+      }
+    }
+    if (!dup && qs->count < RTL_NUMBER_OF(qs->indices))
+      qs->indices[qs->count++] = i;
+  }
+}
+
+static DWORD parse_query_list(QUERY_STATE *qs, LPCWSTR xml, BOOL tolerate,
+                              WCHAR *first_chan, DWORD first_cap)
+{
+  if (!xml)
+    return ERROR_EVT_INVALID_QUERY;
+  LPCWSTR p = xml;
+  BOOL found_select = FALSE;
+  while (p && *p) {
+    LPCWSTR sel = wcsstr(p, L"<Select");
+    if (!sel)
+      break;
+    LPCWSTR gt = wcschr(sel, L'>');
+    if (!gt)
+      return ERROR_EVT_INVALID_QUERY;
+    LPCWSTR close = wcsstr(gt + 1, L"</Select>");
+    if (!close)
+      return ERROR_EVT_INVALID_QUERY;
+
+    WCHAR chan[128] = {};
+    LPCWSTR pa = wcsstr(sel, L"Path=");
+    if (pa && pa < gt) {
+      pa += 5;
+      if (*pa == L'\'' || *pa == L'"') {
+        WCHAR q = *pa++;
+        LPCWSTR pe = wcschr(pa, q);
+        if (pe && pe < gt) {
+          SIZE_T cl = (SIZE_T)(pe - pa);
+          if (cl >= RTL_NUMBER_OF(chan))
+            cl = RTL_NUMBER_OF(chan) - 1;
+          memcpy(chan, pa, cl * sizeof(WCHAR));
+        }
+      }
+    }
+
+    if (chan[0] && EvtFindChannel(chan) < 0) {
+      if (!tolerate)
+        return ERROR_EVT_CHANNEL_NOT_FOUND;
+    }
+    else {
+      if (chan[0] && first_chan && !first_chan[0])
+        copy_wstr(first_chan, first_cap, chan);
+      WCHAR expr[512] = {};
+      SIZE_T el = (SIZE_T)(close - (gt + 1));
+      if (el >= RTL_NUMBER_OF(expr))
+        el = RTL_NUMBER_OF(expr) - 1;
+      memcpy(expr, gt + 1, el * sizeof(WCHAR));
+      append_matching_events(qs, chan[0] ? chan : nullptr, expr);
+    }
+
+    found_select = TRUE;
+    p = close + 9;
+  }
+  return found_select ? ERROR_SUCCESS : ERROR_EVT_INVALID_QUERY;
+}
+
 EVT_HANDLE WINAPI EvtQuery(
   EVT_HANDLE session, LPCWSTR path, LPCWSTR query, DWORD flags)
 {
-  if (!flags || (flags & ~0x1303u)) {
+  if (!flags || (flags & ~0x1303u))
     return EvtFailHandle(ERROR_INVALID_PARAMETER);
-  }
-  if ((flags & 3) == 3 || (flags & 0x300) == 0x300) {
+  if ((flags & 3) == 3 || (flags & 0x300) == 0x300)
     return EvtFailHandle(ERROR_INVALID_PARAMETER);
-  }
   EvtEnsureLogsDir();
   DWORD error = EvtCheckSession(session);
-  if (!error) {
-    error = EvtCheckSource(path, (flags & EvtQueryFilePath) != 0);
-  }
-  if (error) {
+  BOOL is_file = (flags & EvtQueryFilePath) != 0;
+  if (!error)
+    error = EvtCheckSource(path, is_file);
+  if (error)
     return EvtFailHandle(error);
-  }
-  EVT_HANDLE handle = EvtCreateObject(OBJ_RESULTS, FALSE);
-  if (!handle) {
-    return nullptr;
-  }
-  keep_path(handle, path, (flags & EvtQueryFilePath) != 0);
-  OBJECT *obj = EvtLookupObject(handle, OBJ_RESULTS);
-  if (obj && path && !(flags & EvtQueryFilePath)) {
-    QUERY_STATE *qs =
-      HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*qs));
-    if (qs) {
-      qs->channel = EvtFindChannel(path);
-      qs->reverse = (flags & EvtQueryReverseDirection) != 0;
-      qs->has_id_filter = parse_query_event_id(query, &qs->filter_id);
-      for (UINT i = 0; i < RTL_NUMBER_OF(g_boot_events); i++) {
-        if (_wcsicmp(g_boot_events[i].channel, path) != 0) {
-          continue;
-        }
-        if (qs->has_id_filter && g_boot_events[i].event_id != qs->filter_id) {
-          continue;
-        }
-        if (qs->count < RTL_NUMBER_OF(qs->indices)) {
-          qs->indices[qs->count++] = i;
-        }
+
+  BOOL is_qlist = !is_file && query && wcsstr(query, L"<QueryList") != nullptr;
+  if (!path && !is_file && !is_qlist)
+    return EvtFailHandle(ERROR_EVT_INVALID_QUERY);
+
+  QUERY_STATE *qs = nullptr;
+  WCHAR qlist_chan[128] = {};
+  if (!is_file) {
+    qs = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*qs));
+    if (!qs)
+      return EvtFailHandle(ERROR_OUTOFMEMORY);
+    qs->channel = path ? EvtFindChannel(path) : -1;
+    qs->reverse = (flags & EvtQueryReverseDirection) != 0;
+    if (is_qlist) {
+      DWORD qerr = parse_query_list(
+        qs, query, (flags & EvtQueryTolerateQueryErrors) != 0,
+        qlist_chan, RTL_NUMBER_OF(qlist_chan));
+      if (qerr) {
+        HeapFree(GetProcessHeap(), 0, qs);
+        return EvtFailHandle(qerr);
       }
-      if (qs->reverse && qs->count > 1) {
-        for (DWORD i = 0; i < qs->count / 2; i++) {
-          UINT tmp = qs->indices[i];
-          qs->indices[i] = qs->indices[qs->count - 1 - i];
-          qs->indices[qs->count - 1 - i] = tmp;
-        }
+      if (qlist_chan[0])
+        qs->channel = EvtFindChannel(qlist_chan);
+    }
+    else if (path) {
+      append_matching_events(qs, path, query);
+    }
+    if (qs->reverse && qs->count > 1) {
+      for (DWORD i = 0; i < qs->count / 2; i++) {
+        UINT tmp = qs->indices[i];
+        qs->indices[i] = qs->indices[qs->count - 1 - i];
+        qs->indices[qs->count - 1 - i] = tmp;
       }
-      obj->data = qs;
     }
   }
+
+  EVT_HANDLE handle = EvtCreateObject(OBJ_RESULTS, FALSE);
+  if (!handle) {
+    HeapFree(GetProcessHeap(), 0, qs);
+    return nullptr;
+  }
+  keep_path(handle, path ? path : (qlist_chan[0] ? qlist_chan : nullptr),
+            is_file);
+  OBJECT *obj = EvtLookupObject(handle, OBJ_RESULTS);
+  if (obj)
+    obj->data = qs;
   SetLastError(ERROR_SUCCESS);
   return handle;
 }
@@ -663,21 +1653,32 @@ BOOL WINAPI EvtSeek(
   if (!obj) {
     return EvtFail(ERROR_INVALID_HANDLE);
   }
-  if (bookmark && !EvtLookupObject(bookmark, OBJ_BOOKMARK)) {
+  OBJECT *bo = bookmark ? EvtLookupObject(bookmark, OBJ_BOOKMARK) : nullptr;
+  if (bookmark && !bo)
     return EvtFail(ERROR_INVALID_HANDLE);
-  }
   QUERY_STATE *qs = (QUERY_STATE *)obj->data;
   if (qs) {
     LONGLONG base = 0;
     DWORD origin = flags & 7u;
-    if (origin == 1) {
+    if (origin == 1)
       base = 0;
-    }
-    else if (origin == 2) {
+    else if (origin == 2)
       base = (LONGLONG)qs->count;
-    }
-    else if (origin == 3) {
+    else if (origin == 3)
       base = (LONGLONG)qs->pos;
+    else if (origin == 4 && bo && bo->data) {
+      const BOOKMARK_STATE *bs = (const BOOKMARK_STATE *)bo->data;
+      if (bs->has_entry) {
+        for (DWORD i = 0; i < qs->count; i++) {
+          UINT gidx = qs->indices[i];
+          if (record_id_for(gidx) == bs->record_id &&
+              (!bs->channel[0] ||
+               !_wcsicmp(g_boot_events[gidx].channel, bs->channel))) {
+            base = (LONGLONG)i;
+            break;
+          }
+        }
+      }
     }
     LONGLONG target = base + position;
     if (target < 0) {
@@ -719,22 +1720,47 @@ BOOL WINAPI EvtCancel(EVT_HANDLE handle)
 EVT_HANDLE WINAPI EvtCreateRenderContext(
   DWORD count, LPCWSTR *paths, DWORD flags)
 {
-  if (flags > EvtRenderContextUser) {
+  if (flags > EvtRenderContextUser)
     return EvtFailHandle(ERROR_INVALID_PARAMETER);
-  }
-  if (flags != EvtRenderContextValues ? paths || count : count && !paths) {
+  if (flags != EvtRenderContextValues ? (paths || count) : (count && !paths))
     return EvtFailHandle(ERROR_INVALID_PARAMETER);
-  }
-  EVT_HANDLE h = EvtCreateObject(OBJ_CONTEXT, FALSE);
-  if (h) {
-    OBJECT *obj = EvtLookupObject(h, OBJ_CONTEXT);
-    CONTEXT_STATE *cs =
-      HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*cs));
-    if (obj && cs) {
-      cs->flags = flags;
-      obj->data = cs;
+
+  SIZE_T hdr_size = sizeof(CONTEXT_STATE) +
+                    (count > 1 ? (count - 1) * sizeof(DWORD) : 0);
+  SIZE_T str_bytes = 0;
+  if (flags == EvtRenderContextValues && count) {
+    for (DWORD i = 0; i < count; i++) {
+      if (!paths[i])
+        return EvtFailHandle(ERROR_INVALID_PARAMETER);
+      str_bytes += (wcslen(paths[i]) + 1) * sizeof(WCHAR);
     }
   }
+
+  CONTEXT_STATE *cs =
+    HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, hdr_size + str_bytes);
+  if (!cs)
+    return EvtFailHandle(ERROR_OUTOFMEMORY);
+  cs->flags = flags;
+  if (flags == EvtRenderContextValues && count) {
+    cs->path_count = count;
+    SIZE_T off = hdr_size;
+    BYTE *base = (BYTE *)cs;
+    for (DWORD i = 0; i < count; i++) {
+      SIZE_T bytes = (wcslen(paths[i]) + 1) * sizeof(WCHAR);
+      cs->path_offsets[i] = (DWORD)off;
+      memcpy(base + off, paths[i], bytes);
+      off += bytes;
+    }
+  }
+
+  EVT_HANDLE h = EvtCreateObject(OBJ_CONTEXT, FALSE);
+  if (!h) {
+    HeapFree(GetProcessHeap(), 0, cs);
+    return nullptr;
+  }
+  OBJECT *obj = EvtLookupObject(h, OBJ_CONTEXT);
+  if (obj)
+    obj->data = cs;
   return h;
 }
 
@@ -744,68 +1770,103 @@ BOOL WINAPI EvtRender(
 {
   if (flags == EvtRenderEventValues) {
     OBJECT *co = context ? EvtLookupObject(context, OBJ_CONTEXT) : nullptr;
-    if (!context || !co) {
+    if (!context || !co)
       return EvtFail(context ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER);
-    }
     OBJECT *eo = EvtLookupObject(fragment, OBJ_EVENT);
-    if (!eo || !eo->data) {
+    if (!eo || !eo->data)
       return EvtFail(ERROR_INVALID_HANDLE);
-    }
     const CONTEXT_STATE *cs = (const CONTEXT_STATE *)co->data;
     if (cs && cs->flags == EvtRenderContextUser) {
-      if (used) {
-        *used = 0;
-      }
-      if (count) {
-        *count = 0;
-      }
-      SetLastError(ERROR_SUCCESS);
-      return TRUE;
+      return render_event_user_values(
+        (const EVENT_STATE *)eo->data, size, buffer, used, count);
+    }
+    if (cs && cs->flags == EvtRenderContextValues && cs->path_count > 0) {
+      return render_event_custom_values(
+        cs, (const EVENT_STATE *)eo->data, size, buffer, used, count);
     }
     return render_event_values(
       (const EVENT_STATE *)eo->data, size, buffer, used, count);
   }
-  if (flags > EvtRenderBookmark || context) {
+  if (flags > EvtRenderBookmark || context)
     return EvtFail(ERROR_INVALID_PARAMETER);
-  }
   if (flags == EvtRenderEventXml) {
     OBJECT *eo = EvtLookupObject(fragment, OBJ_EVENT);
-    if (!eo || !eo->data) {
+    if (!eo || !eo->data)
       return EvtFail(ERROR_INVALID_HANDLE);
-    }
     return render_event_xml(
       (const EVENT_STATE *)eo->data, size, buffer, used, count);
   }
   OBJECT *bo = EvtLookupObject(fragment, OBJ_BOOKMARK);
-  if (!bo) {
+  if (!bo)
     return EvtFail(ERROR_INVALID_HANDLE);
+  const BOOKMARK_STATE *bs = (const BOOKMARK_STATE *)bo->data;
+  WCHAR xml[512] = {};
+  int n;
+  if (bs && bs->has_entry && bs->channel[0]) {
+    n = _snwprintf(
+      xml, RTL_NUMBER_OF(xml) - 1,
+      L"<BookmarkList>\r\n"
+      L"  <Bookmark Channel='%ls' RecordId='%llu' IsCurrent='true'/>\r\n"
+      L"</BookmarkList>",
+      bs->channel, (unsigned long long)bs->record_id);
   }
-  static const WCHAR xml[] = L"<BookmarkList>\r\n</BookmarkList>";
-  if (used) {
-    *used = sizeof(xml);
+  else {
+    n = _snwprintf(xml, RTL_NUMBER_OF(xml) - 1,
+                   L"<BookmarkList>\r\n</BookmarkList>");
   }
-  if (count) {
-    *count = 0;
-  }
-  if (size < sizeof(xml) || !buffer) {
+  if (n < 0)
     return EvtFail(ERROR_INSUFFICIENT_BUFFER);
-  }
-  memcpy(buffer, xml, sizeof(xml));
+  DWORD need = (DWORD)((n + 1) * sizeof(WCHAR));
+  if (used)
+    *used = need;
+  if (count)
+    *count = (bs && bs->has_entry) ? 1 : 0;
+  if (size < need || !buffer)
+    return EvtFail(ERROR_INSUFFICIENT_BUFFER);
+  memcpy(buffer, xml, need);
   SetLastError(ERROR_SUCCESS);
   return TRUE;
 }
 
 EVT_HANDLE WINAPI EvtCreateBookmark(LPCWSTR xml)
 {
-  (void)xml;
   EVT_HANDLE h = EvtCreateObject(OBJ_BOOKMARK, FALSE);
-  if (h) {
-    OBJECT *obj = EvtLookupObject(h, OBJ_BOOKMARK);
-    BOOKMARK_STATE *bs =
-      HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*bs));
-    if (obj && bs) {
-      obj->data = bs;
+  if (!h)
+    return nullptr;
+  OBJECT *obj = EvtLookupObject(h, OBJ_BOOKMARK);
+  BOOKMARK_STATE *bs =
+    HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*bs));
+  if (obj && bs) {
+    if (xml && *xml) {
+      LPCWSTR ch = wcsstr(xml, L"Channel=");
+      if (ch) {
+        ch += 8;
+        if (*ch == L'\'' || *ch == L'"') {
+          WCHAR q = *ch++;
+          LPCWSTR ce = wcschr(ch, q);
+          if (ce) {
+            SIZE_T len = (SIZE_T)(ce - ch);
+            if (len >= RTL_NUMBER_OF(bs->channel))
+              len = RTL_NUMBER_OF(bs->channel) - 1;
+            memcpy(bs->channel, ch, len * sizeof(WCHAR));
+            bs->has_entry = TRUE;
+          }
+        }
+      }
+      LPCWSTR rid = wcsstr(xml, L"RecordId=");
+      if (rid) {
+        rid += 9;
+        if (*rid == L'\'' || *rid == L'"')
+          rid++;
+        ULONGLONG v = 0;
+        while (*rid >= L'0' && *rid <= L'9') {
+          v = v * 10ull + (ULONGLONG)(*rid - L'0');
+          rid++;
+        }
+        bs->record_id = v;
+      }
     }
+    obj->data = bs;
   }
   return h;
 }
@@ -814,12 +1875,16 @@ BOOL WINAPI EvtUpdateBookmark(EVT_HANDLE bookmark, EVT_HANDLE event)
 {
   OBJECT *bo = EvtLookupObject(bookmark, OBJ_BOOKMARK);
   OBJECT *eo = EvtLookupObject(event, OBJ_EVENT);
-  if (!bo || !eo || !eo->data) {
+  if (!bo || !eo || !eo->data)
     return EvtFail(ERROR_INVALID_HANDLE);
-  }
   if (bo->data) {
-    ((BOOKMARK_STATE *)bo->data)->record_id =
-      ((const EVENT_STATE *)eo->data)->record_id;
+    const EVENT_STATE *es = (const EVENT_STATE *)eo->data;
+    BOOKMARK_STATE *bs = (BOOKMARK_STATE *)bo->data;
+    bs->has_entry = TRUE;
+    bs->record_id = es->record_id;
+    if (es->global_index < RTL_NUMBER_OF(g_boot_events))
+      copy_wstr(bs->channel, RTL_NUMBER_OF(bs->channel),
+                g_boot_events[es->global_index].channel);
   }
   SetLastError(ERROR_SUCCESS);
   return TRUE;

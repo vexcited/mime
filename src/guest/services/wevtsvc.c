@@ -98,6 +98,11 @@ typedef struct WEVT_OBJECT {
   struct WEVT_OBJECT *Peer;
   PRPC_ASYNC_STATE PendingWait;
   BOOL Cancelled;
+  int Channel;
+  int Publisher;
+  DWORD Pos;
+  DWORD Count;
+  UINT Indices[64];
 } WEVT_OBJECT;
 
 extern void *WINAPI MIDL_user_allocate(size_t size);
@@ -179,7 +184,168 @@ static const LPCWSTR g_wevt_publishers[] = {
   L"Microsoft-Windows-GroupPolicy",
   L"Microsoft-Windows-WindowsUpdateClient",
   L"Microsoft-Windows-Windows Defender",
+  L"Microsoft-Windows-Windows Firewall With Advanced Security",
+  L"Microsoft-Windows-NetworkProfile",
+  L"Microsoft-Windows-DHCP-Client",
+  L"Microsoft-Windows-DNS-Client",
+  L"Microsoft-Windows-DriverFrameworks-UserMode",
+  L"Microsoft-Windows-Storage-Storport",
+  L"Microsoft-Windows-VolumeSnapshot-Driver",
+  L"Microsoft-Windows-Diagnostics-Performance",
+  L"Microsoft-Windows-AppLocker",
+  L"Microsoft-Windows-BitLocker-API",
+  L"Microsoft-Windows-CAPI2",
+  L"Microsoft-Windows-WMI-Activity",
+  L"Service Control Manager",
+  L"EventLog",
+  L"Microsoft-Windows-User Profiles Service",
+  L"Microsoft-Windows-Security-SPP",
 };
+
+typedef struct {
+  LPCWSTR channel;
+  LPCWSTR provider;
+  GUID guid;
+  DWORD event_id;
+  BYTE level;
+  WORD task;
+  DWORD offset_ms;
+} WEVT_BOOT_EVENT;
+
+static const WEVT_BOOT_EVENT g_wevt_boot_events[] = {
+  {
+    L"System", L"Microsoft-Windows-Kernel-General",
+    {0xa68ca8b7, 0x004f, 0xd7b6, {0xa6, 0x98, 0x07, 0xe2, 0xde, 0x0f, 0x1f, 0x5d}},
+    12, 4, 1, 0,
+  },
+  {
+    L"System", L"EventLog",
+    {0xfc65ddd8, 0xd6ef, 0x4962, {0x83, 0xd5, 0x6e, 0x5c, 0xfe, 0x9c, 0xe1, 0x48}},
+    6009, 4, 0, 450,
+  },
+  {
+    L"System", L"EventLog",
+    {0xfc65ddd8, 0xd6ef, 0x4962, {0x83, 0xd5, 0x6e, 0x5c, 0xfe, 0x9c, 0xe1, 0x48}},
+    6005, 4, 0, 460,
+  },
+  {
+    L"System", L"Service Control Manager",
+    {0x555908d1, 0xa6d7, 0x4695, {0x8e, 0x1e, 0x26, 0x93, 0x1d, 0x20, 0x12, 0xf4}},
+    7036, 4, 0, 920,
+  },
+  {
+    L"System", L"Service Control Manager",
+    {0x555908d1, 0xa6d7, 0x4695, {0x8e, 0x1e, 0x26, 0x93, 0x1d, 0x20, 0x12, 0xf4}},
+    7036, 4, 0, 1180,
+  },
+  {
+    L"Security", L"Microsoft-Windows-Security-Auditing",
+    {0x54849625, 0x5478, 0x4994, {0xa5, 0xba, 0x3e, 0x3b, 0x03, 0x28, 0xc3, 0x0d}},
+    4608, 0, 12288, 350,
+  },
+  {
+    L"Security", L"Microsoft-Windows-Security-Auditing",
+    {0x54849625, 0x5478, 0x4994, {0xa5, 0xba, 0x3e, 0x3b, 0x03, 0x28, 0xc3, 0x0d}},
+    4624, 0, 12544, 850,
+  },
+  {
+    L"Application", L"Microsoft-Windows-User Profiles Service",
+    {0x89b1e9f0, 0x5aff, 0x44a6, {0x9b, 0x44, 0x0a, 0x07, 0xa7, 0xce, 0x58, 0x45}},
+    1531, 4, 0, 1250,
+  },
+  {
+    L"Application", L"Microsoft-Windows-Security-SPP",
+    {0xe23b33b0, 0xc8c9, 0x472c, {0xa5, 0xf9, 0xf2, 0xbd, 0xfe, 0xa0, 0xf1, 0x56}},
+    900, 4, 0, 1340,
+  },
+  {
+    L"Microsoft-Windows-Kernel-Boot/Operational", L"Microsoft-Windows-Kernel-Boot",
+    {0x15ca44ff, 0x4d7a, 0x4baa, {0xbb, 0xa5, 0x09, 0x98, 0x95, 0x5e, 0x53, 0x1e}},
+    18, 4, 18, 40,
+  },
+  {
+    L"Microsoft-Windows-Kernel-Boot/Operational", L"Microsoft-Windows-Kernel-Boot",
+    {0x15ca44ff, 0x4d7a, 0x4baa, {0xbb, 0xa5, 0x09, 0x98, 0x95, 0x5e, 0x53, 0x1e}},
+    20, 4, 20, 80,
+  },
+  {
+    L"Microsoft-Windows-Kernel-Boot/Operational", L"Microsoft-Windows-Kernel-Boot",
+    {0x15ca44ff, 0x4d7a, 0x4baa, {0xbb, 0xa5, 0x09, 0x98, 0x95, 0x5e, 0x53, 0x1e}},
+    27, 4, 27, 110,
+  },
+  {
+    L"Microsoft-Windows-Kernel-Boot/Operational", L"Microsoft-Windows-Kernel-Boot",
+    {0x15ca44ff, 0x4d7a, 0x4baa, {0xbb, 0xa5, 0x09, 0x98, 0x95, 0x5e, 0x53, 0x1e}},
+    32, 4, 32, 140,
+  },
+  {
+    L"Microsoft-Windows-Kernel-Boot/Operational", L"Microsoft-Windows-Kernel-Boot",
+    {0x15ca44ff, 0x4d7a, 0x4baa, {0xbb, 0xa5, 0x09, 0x98, 0x95, 0x5e, 0x53, 0x1e}},
+    153, 4, 153, 180,
+  },
+  {
+    L"Microsoft-Windows-CodeIntegrity/Operational", L"Microsoft-Windows-CodeIntegrity",
+    {0x4ee76bd8, 0x3cf4, 0x44a0, {0xa0, 0xac, 0x39, 0x37, 0x64, 0x3e, 0x37, 0xa3}},
+    3099, 4, 1, 220,
+  },
+  {
+    L"Microsoft-Windows-CodeIntegrity/Operational", L"Microsoft-Windows-CodeIntegrity",
+    {0x4ee76bd8, 0x3cf4, 0x44a0, {0xa0, 0xac, 0x39, 0x37, 0x64, 0x3e, 0x37, 0xa3}},
+    3101, 4, 1, 260,
+  },
+  {
+    L"Microsoft-Windows-TPM-WMI/Operational", L"Microsoft-Windows-TPM-WMI",
+    {0x7d5387b0, 0xcbe0, 0x11da, {0xa9, 0x4d, 0x08, 0x00, 0x20, 0x0c, 0x9a, 0x66}},
+    1796, 4, 0, 610,
+  },
+  {
+    L"Microsoft-Windows-TPM-WMI/Operational", L"Microsoft-Windows-TPM-WMI",
+    {0x7d5387b0, 0xcbe0, 0x11da, {0xa9, 0x4d, 0x08, 0x00, 0x20, 0x0c, 0x9a, 0x66}},
+    1801, 4, 0, 640,
+  },
+  {
+    L"Microsoft-Windows-DeviceGuard/Operational", L"Microsoft-Windows-DeviceGuard",
+    {0xf71e6700, 0x1e4b, 0x4b64, {0x9a, 0x4e, 0x64, 0xc2, 0x65, 0x37, 0x80, 0x33}},
+    7000, 4, 0, 700,
+  },
+};
+
+static ULONGLONG wevt_boot_filetime(void)
+{
+  static ULONGLONG cached;
+  if (!cached) {
+    FILETIME ft = {};
+    GetSystemTimeAsFileTime(&ft);
+    ULONGLONG now = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    ULONGLONG up = GetTickCount64() * 10000ull;
+    cached = now > up ? now - up : now;
+  }
+  return cached;
+}
+
+static int find_publisher(const unsigned short *name)
+{
+  if (!name || !*name)
+    return -1;
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_wevt_publishers); i++) {
+    if (_wcsicmp((const WCHAR *)name, g_wevt_publishers[i]) == 0)
+      return (int)i;
+  }
+  return -1;
+}
+
+static DWORD wevt_channel_event_count(int channel_idx)
+{
+  if (channel_idx < 0 || (SIZE_T)channel_idx >= RTL_NUMBER_OF(g_wevt_channels))
+    return 0;
+  LPCWSTR ch = g_wevt_channels[channel_idx];
+  DWORD n = 0;
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_wevt_boot_events); i++) {
+    if (_wcsicmp(g_wevt_boot_events[i].channel, ch) == 0)
+      n++;
+  }
+  return n;
+}
 
 static int find_channel(const unsigned short *name)
 {
@@ -209,6 +375,8 @@ static WEVT_OBJECT *wevt_new_object(void)
   WEVT_OBJECT *o = SvcAllocZero(sizeof(*o));
   if (o) {
     o->Magic = WEVT_MAGIC;
+    o->Channel = -1;
+    o->Publisher = -1;
   }
   return o;
 }
@@ -414,6 +582,7 @@ static unsigned long WINAPI wevt_register_log_query(
   *info_size = 0;
   *info = nullptr;
 
+  int ch_idx = -1;
   if ((flags & 2u) && path && *path) {
     DWORD attrs = GetFileAttributesW((const WCHAR *)path);
     if (attrs == INVALID_FILE_ATTRIBUTES) {
@@ -421,9 +590,12 @@ static unsigned long WINAPI wevt_register_log_query(
       return ERROR_FILE_NOT_FOUND;
     }
   }
-  else if (path && *path && find_channel(path) < 0) {
-    error->Error = WEVT_ERROR_EVT_CHANNEL_NOT_FOUND;
-    return WEVT_ERROR_EVT_CHANNEL_NOT_FOUND;
+  else if (path && *path) {
+    ch_idx = find_channel(path);
+    if (ch_idx < 0) {
+      error->Error = WEVT_ERROR_EVT_CHANNEL_NOT_FOUND;
+      return WEVT_ERROR_EVT_CHANNEL_NOT_FOUND;
+    }
   }
 
   WEVT_OBJECT *q = wevt_new_object();
@@ -432,6 +604,22 @@ static unsigned long WINAPI wevt_register_log_query(
     wevt_destroy_object(q);
     wevt_destroy_object(ctrl);
     return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  q->Channel = ch_idx;
+  if (ch_idx >= 0) {
+    LPCWSTR ch_name = g_wevt_channels[ch_idx];
+    for (UINT i = 0; i < RTL_NUMBER_OF(g_wevt_boot_events); i++) {
+      if (_wcsicmp(g_wevt_boot_events[i].channel, ch_name) == 0 &&
+          q->Count < RTL_NUMBER_OF(q->Indices))
+        q->Indices[q->Count++] = i;
+    }
+    if ((flags & 0x200u) && q->Count > 1) {
+      for (DWORD i = 0; i < q->Count / 2; i++) {
+        UINT tmp = q->Indices[i];
+        q->Indices[i] = q->Indices[q->Count - 1 - i];
+        q->Indices[q->Count - 1 - i] = tmp;
+      }
+    }
   }
   q->Peer = ctrl;
   ctrl->Peer = q;
@@ -562,8 +750,6 @@ static unsigned long WINAPI wevt_query_next(
   unsigned char **buf
 )
 {
-  (void)log_query;
-  (void)num_requested;
   (void)timeout_end;
   (void)flags;
   *num_actual = 0;
@@ -571,7 +757,46 @@ static unsigned long WINAPI wevt_query_next(
   *sizes = nullptr;
   *buf_size = 0;
   *buf = nullptr;
-  return WEVT_ERROR_NO_MORE_ITEMS;
+
+  WEVT_OBJECT *q = (WEVT_OBJECT *)log_query;
+  if (!q || q->Magic != WEVT_MAGIC)
+    return ERROR_INVALID_HANDLE;
+  if (q->Pos >= q->Count || !num_requested)
+    return WEVT_ERROR_NO_MORE_ITEMS;
+
+  unsigned long avail = q->Count - q->Pos;
+  unsigned long take = num_requested < avail ? num_requested : avail;
+  static const unsigned char binxml_stub[] = {
+    0x0F, 0x01, 0x01, 0x00, 0x01, 0xFF, 0xFF, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+  };
+  unsigned long rec_sz = (unsigned long)sizeof(binxml_stub);
+  unsigned long total = take * rec_sz;
+
+  unsigned long *idx_arr = MIDL_user_allocate(take * sizeof(unsigned long));
+  unsigned long *sz_arr = MIDL_user_allocate(take * sizeof(unsigned long));
+  unsigned char *data = MIDL_user_allocate(total);
+  if (!idx_arr || !sz_arr || !data) {
+    if (idx_arr)
+      MIDL_user_free(idx_arr);
+    if (sz_arr)
+      MIDL_user_free(sz_arr);
+    if (data)
+      MIDL_user_free(data);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  for (unsigned long i = 0; i < take; i++) {
+    idx_arr[i] = i * rec_sz;
+    sz_arr[i] = rec_sz;
+    memcpy(data + i * rec_sz, binxml_stub, rec_sz);
+  }
+  q->Pos += take;
+  *num_actual = take;
+  *indices = idx_arr;
+  *sizes = sz_arr;
+  *buf_size = total;
+  *buf = data;
+  return ERROR_SUCCESS;
 }
 
 static unsigned long WINAPI wevt_query_seek(
@@ -583,12 +808,26 @@ static unsigned long WINAPI wevt_query_seek(
   WEVT_RPC_INFO *error
 )
 {
-  (void)log_query;
-  (void)pos;
   (void)bookmark_xml;
   (void)timeout;
-  (void)flags;
   memset(error, 0, sizeof(*error));
+  WEVT_OBJECT *q = (WEVT_OBJECT *)log_query;
+  if (q && q->Magic == WEVT_MAGIC) {
+    long long base = 0;
+    unsigned long origin = flags & 7u;
+    if (origin == 1)
+      base = 0;
+    else if (origin == 2)
+      base = (long long)q->Count;
+    else if (origin == 3)
+      base = (long long)q->Pos;
+    long long target = base + pos;
+    if (target < 0)
+      target = 0;
+    if (target > (long long)q->Count)
+      target = (long long)q->Count;
+    q->Pos = (DWORD)target;
+  }
   return ERROR_SUCCESS;
 }
 
@@ -643,14 +882,19 @@ static unsigned long WINAPI wevt_open_log_handle(
   (void)h;
   memset(error, 0, sizeof(*error));
   *handle_out = nullptr;
-  if (!(flags & 2u) && find_channel(channel) < 0) {
-    error->Error = WEVT_ERROR_EVT_CHANNEL_NOT_FOUND;
-    return WEVT_ERROR_EVT_CHANNEL_NOT_FOUND;
+  int ch_idx = -1;
+  if (!(flags & 2u)) {
+    ch_idx = find_channel(channel);
+    if (ch_idx < 0) {
+      error->Error = WEVT_ERROR_EVT_CHANNEL_NOT_FOUND;
+      return WEVT_ERROR_EVT_CHANNEL_NOT_FOUND;
+    }
   }
   WEVT_OBJECT *o = wevt_new_object();
   if (!o) {
     return ERROR_NOT_ENOUGH_MEMORY;
   }
+  o->Channel = ch_idx;
   *handle_out = o;
   return ERROR_SUCCESS;
 }
@@ -663,7 +907,11 @@ static unsigned long WINAPI wevt_get_log_file_info(
   unsigned long *buf_used
 )
 {
-  (void)log_handle;
+  WEVT_OBJECT *o = (WEVT_OBJECT *)log_handle;
+  DWORD cnt = (o && o->Magic == WEVT_MAGIC)
+                  ? wevt_channel_event_count(o->Channel)
+                  : 0;
+  ULONGLONG bt = wevt_boot_filetime();
   WEVT_LOCAL_VARIANT var;
   memset(&var, 0, sizeof(var));
 
@@ -672,20 +920,23 @@ static unsigned long WINAPI wevt_get_log_file_info(
     case WEVT_LOG_LAST_ACCESS_TIME:
     case WEVT_LOG_LAST_WRITE_TIME:
       var.Type = WEVT_EVT_TYPE_FILETIME;
-      var.Value = 0;
+      var.Value = cnt ? bt : 0;
       break;
     case WEVT_LOG_FILE_SIZE:
       var.Type = WEVT_EVT_TYPE_UINT64;
-      var.Value = 69632;
+      var.Value = cnt ? 69632ull : 0ull;
       break;
     case WEVT_LOG_ATTRIBUTES:
       var.Type = WEVT_EVT_TYPE_UINT32;
-      var.Value = FILE_ATTRIBUTE_ARCHIVE;
+      var.Value = cnt ? FILE_ATTRIBUTE_ARCHIVE : 0u;
       break;
     case WEVT_LOG_NUMBER_OF_RECORDS:
+      var.Type = WEVT_EVT_TYPE_UINT64;
+      var.Value = cnt;
+      break;
     case WEVT_LOG_OLDEST_RECORD:
       var.Type = WEVT_EVT_TYPE_UINT64;
-      var.Value = 0;
+      var.Value = cnt ? 1ull : 0ull;
       break;
     case WEVT_LOG_FULL:
       var.Type = WEVT_EVT_TYPE_BOOLEAN;
@@ -855,10 +1106,37 @@ static unsigned long WINAPI wevt_get_publisher_list_for_channel(
 )
 {
   (void)h;
-  (void)channel_name;
   (void)flags;
   *num_out = 0;
   *ids_out = nullptr;
+  if (!channel_name || !*channel_name)
+    return ERROR_SUCCESS;
+
+  LPCWSTR found[16];
+  unsigned long cnt = 0;
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_wevt_boot_events) && cnt < 16; i++) {
+    if (_wcsicmp(g_wevt_boot_events[i].channel, (const WCHAR *)channel_name))
+      continue;
+    BOOL dup = FALSE;
+    for (unsigned long j = 0; j < cnt; j++) {
+      if (!_wcsicmp(found[j], g_wevt_boot_events[i].provider)) {
+        dup = TRUE;
+        break;
+      }
+    }
+    if (!dup)
+      found[cnt++] = g_wevt_boot_events[i].provider;
+  }
+  if (!cnt)
+    return ERROR_SUCCESS;
+
+  unsigned short **list = MIDL_user_allocate(cnt * sizeof(*list));
+  if (!list)
+    return ERROR_NOT_ENOUGH_MEMORY;
+  for (unsigned long i = 0; i < cnt; i++)
+    list[i] = wevt_copy_str(found[i]);
+  *num_out = cnt;
+  *ids_out = list;
   return ERROR_SUCCESS;
 }
 
@@ -873,13 +1151,57 @@ static unsigned long WINAPI wevt_get_publisher_metadata(
 )
 {
   (void)h;
-  (void)publisher_id;
   (void)log_file_path;
   (void)locale;
   (void)flags;
   memset(props, 0, sizeof(*props));
   *pub_handle = nullptr;
-  return WEVT_ERROR_EVT_PUBLISHER_NOT_FOUND;
+
+  int idx = find_publisher(publisher_id);
+  if (idx < 0)
+    return WEVT_ERROR_EVT_PUBLISHER_NOT_FOUND;
+
+  WEVT_OBJECT *po = wevt_new_object();
+  WEVT_RPC_VARIANT *v = MIDL_user_allocate(6 * sizeof(*v));
+  GUID *g = MIDL_user_allocate(sizeof(*g));
+  if (!po || !v || !g) {
+    wevt_destroy_object(po);
+    if (v)
+      MIDL_user_free(v);
+    if (g)
+      MIDL_user_free(g);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  memset(v, 0, 6 * sizeof(*v));
+  GUID fallback_guid = {
+    0xfc65ddd8, 0xd6ef, 0x4962,
+    {0x83, 0xd5, 0x6e, 0x5c, 0xfe, 0x9c, 0xe1, 0x48}
+  };
+  *g = fallback_guid;
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(g_wevt_boot_events); i++) {
+    if (_wcsicmp(g_wevt_boot_events[i].provider, g_wevt_publishers[idx]) == 0) {
+      *g = g_wevt_boot_events[i].guid;
+      break;
+    }
+  }
+
+  v[0].Type = WEVT_VAR_GUID;
+  v[0].GuidVal = g;
+  v[1].Type = WEVT_VAR_STRING;
+  v[1].StringVal = wevt_copy_str(L"%SystemRoot%\\System32\\wevtsvc.dll");
+  v[2].Type = WEVT_VAR_NULL;
+  v[3].Type = WEVT_VAR_STRING;
+  v[3].StringVal = wevt_copy_str(L"%SystemRoot%\\System32\\wevtsvc.dll");
+  v[4].Type = WEVT_VAR_STRING;
+  v[4].StringVal = wevt_copy_str(L"https://go.microsoft.com/fwlink/events.asp");
+  v[5].Type = WEVT_VAR_UINT32;
+  v[5].Uint32Val = 0xFFFFFFFFu;
+
+  po->Publisher = idx;
+  props->Count = 6;
+  props->Props = v;
+  *pub_handle = po;
+  return ERROR_SUCCESS;
 }
 
 static unsigned long WINAPI wevt_get_publisher_resource_metadata(
@@ -889,11 +1211,13 @@ static unsigned long WINAPI wevt_get_publisher_resource_metadata(
   WEVT_RPC_VARIANT_LIST *props
 )
 {
-  (void)handle;
   (void)property_id;
   (void)flags;
   memset(props, 0, sizeof(*props));
-  return WEVT_ERROR_NOT_FOUND;
+  WEVT_OBJECT *po = (WEVT_OBJECT *)handle;
+  if (!po || po->Magic != WEVT_MAGIC)
+    return ERROR_INVALID_HANDLE;
+  return ERROR_SUCCESS;
 }
 
 static unsigned long WINAPI wevt_get_event_metadata_enum(
@@ -903,11 +1227,24 @@ static unsigned long WINAPI wevt_get_event_metadata_enum(
   void **enum_out
 )
 {
-  (void)pub_handle;
   (void)flags;
   (void)filter;
   *enum_out = nullptr;
-  return WEVT_ERROR_NOT_FOUND;
+  WEVT_OBJECT *po = (WEVT_OBJECT *)pub_handle;
+  if (!po || po->Magic != WEVT_MAGIC || po->Publisher < 0)
+    return ERROR_INVALID_HANDLE;
+  WEVT_OBJECT *en = wevt_new_object();
+  if (!en)
+    return ERROR_NOT_ENOUGH_MEMORY;
+  en->Publisher = po->Publisher;
+  LPCWSTR pub_name = g_wevt_publishers[po->Publisher];
+  for (UINT i = 0; i < RTL_NUMBER_OF(g_wevt_boot_events); i++) {
+    if (_wcsicmp(g_wevt_boot_events[i].provider, pub_name) == 0 &&
+        en->Count < RTL_NUMBER_OF(en->Indices))
+      en->Indices[en->Count++] = i;
+  }
+  *enum_out = en;
+  return ERROR_SUCCESS;
 }
 
 static unsigned long WINAPI wevt_get_next_event_metadata(
@@ -918,12 +1255,52 @@ static unsigned long WINAPI wevt_get_next_event_metadata(
   WEVT_RPC_VARIANT_LIST **instances
 )
 {
-  (void)enum_handle;
   (void)flags;
-  (void)num_requested;
   *num_returned = 0;
   *instances = nullptr;
-  return WEVT_ERROR_NO_MORE_ITEMS;
+  WEVT_OBJECT *en = (WEVT_OBJECT *)enum_handle;
+  if (!en || en->Magic != WEVT_MAGIC)
+    return ERROR_INVALID_HANDLE;
+  if (en->Pos >= en->Count || !num_requested)
+    return WEVT_ERROR_NO_MORE_ITEMS;
+
+  unsigned long avail = en->Count - en->Pos;
+  unsigned long take = num_requested < avail ? num_requested : avail;
+  WEVT_RPC_VARIANT_LIST *arr = MIDL_user_allocate(take * sizeof(*arr));
+  if (!arr)
+    return ERROR_NOT_ENOUGH_MEMORY;
+  memset(arr, 0, take * sizeof(*arr));
+
+  for (unsigned long i = 0; i < take; i++) {
+    const WEVT_BOOT_EVENT *e = &g_wevt_boot_events[en->Indices[en->Pos++]];
+    WEVT_RPC_VARIANT *v = MIDL_user_allocate(9 * sizeof(*v));
+    if (!v)
+      break;
+    memset(v, 0, 9 * sizeof(*v));
+    v[0].Type = WEVT_VAR_UINT32;
+    v[0].Uint32Val = e->event_id;
+    v[1].Type = WEVT_VAR_UINT32;
+    v[1].Uint32Val = 0;
+    v[2].Type = WEVT_VAR_UINT32;
+    v[2].Uint32Val = 0;
+    v[3].Type = WEVT_VAR_UINT32;
+    v[3].Uint32Val = e->level;
+    v[4].Type = WEVT_VAR_UINT32;
+    v[4].Uint32Val = 0;
+    v[5].Type = WEVT_VAR_UINT32;
+    v[5].Uint32Val = e->task;
+    v[6].Type = WEVT_VAR_UINT64;
+    v[6].Uint64Val = 0x8000000000000000ull;
+    v[7].Type = WEVT_VAR_UINT32;
+    v[7].Uint32Val = e->event_id;
+    v[8].Type = WEVT_VAR_STRING;
+    v[8].StringVal = wevt_copy_str(L"<template/>");
+    arr[i].Count = 9;
+    arr[i].Props = v;
+    (*num_returned)++;
+  }
+  *instances = arr;
+  return ERROR_SUCCESS;
 }
 
 static unsigned long WINAPI wevt_get_classic_display_name(

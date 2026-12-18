@@ -222,7 +222,10 @@ static ULONG validate_mode(const EVENT_TRACE_PROPERTIES_ *p, BOOL has_file)
     return ERROR_SUCCESS;
 }
 
-/* the header of a log file: the magic and what the session was started with. */
+static const BYTE kEtlHeaderSig[8] = {
+  0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x02, 0xC0
+};
+
 static BOOL write_file_header(PCWSTR path, const ETWS_SESSION *s, BOOL append)
 {
     HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -232,7 +235,7 @@ static BOOL write_file_header(PCWSTR path, const ETWS_SESSION *s, BOOL append)
     BOOL ok = TRUE;
     if (!append || GetFileSize(file, nullptr) == 0) {
         BYTE header[ETWS_FILE_HEADER] = {};
-        memcpy(header, "MIMEETL1", 8);
+        memcpy(header, kEtlHeaderSig, sizeof(kEtlHeaderSig));
         memcpy(header + 8, &s->BufferSize, 4);
         memcpy(header + 12, &s->LogFileMode, 4);
         memcpy(header + 16, &s->StartTime, 8);
@@ -1225,7 +1228,9 @@ static ULONGLONG open_trace(EVENT_TRACE_LOGFILEW_ *logfile)
             return open_failed(GetLastError());
         BYTE header[ETWS_FILE_HEADER];
         DWORD read;
-        if (!ReadFile(file, header, sizeof(header), &read, nullptr) || read != sizeof(header) || memcmp(header, "MIMEETL1", 8)) {
+        if (!ReadFile(file, header, sizeof(header), &read, nullptr) ||
+            read != sizeof(header) ||
+            memcmp(header, kEtlHeaderSig, sizeof(kEtlHeaderSig))) {
             CloseHandle(file);
             return open_failed(ERROR_BAD_FORMAT);
         }

@@ -1230,13 +1230,91 @@ long WINAPI tsch_SchRpcEnableTask_s(handle_t h, unsigned short *path, unsigned l
 
 /* ------------------------------------------------------------------ runs */
 
+typedef struct RUN_ACTION {
+  BOOL IsCom;
+  WCHAR *Primary;
+  WCHAR *Secondary;
+} RUN_ACTION;
+
 typedef struct RUN_ARGS {
-    INSTANCE *Instance;
-    HANDLE Token;       /* null for the system's own. */
-    WCHAR **Commands;   /* the command lines and the folders of the actions, in pairs. */
-    ULONG Count;
-    DWORD Delay;
+  INSTANCE *Instance;
+  HANDLE Token;
+  RUN_ACTION *Actions;
+  ULONG Count;
+  DWORD Delay;
 } RUN_ARGS;
+
+typedef struct TASK_HANDLER_VTBL {
+  HRESULT (WINAPI *QueryInterface)(void *, const GUID *, void **);
+  ULONG (WINAPI *AddRef)(void *);
+  ULONG (WINAPI *Release)(void *);
+  HRESULT (WINAPI *Start)(void *, void *, WCHAR *);
+  HRESULT (WINAPI *Stop)(void *, HRESULT *);
+  HRESULT (WINAPI *Pause)(void *);
+  HRESULT (WINAPI *Resume)(void *);
+} TASK_HANDLER_VTBL;
+
+typedef struct TASK_HANDLER {
+  const TASK_HANDLER_VTBL *lpVtbl;
+} TASK_HANDLER;
+
+static DWORD run_com_action(const WCHAR *clsid_text, const WCHAR *data)
+{
+  if (!clsid_text || !*clsid_text)
+    return (DWORD)E_INVALIDARG;
+
+  HMODULE ole32 = LoadLibraryW(L"ole32.dll");
+  if (!ole32)
+    return (DWORD)HR_WIN32(GetLastError());
+
+  HRESULT (WINAPI *co_init)(void *, DWORD) =
+    (void *)GetProcAddress(ole32, "CoInitializeEx");
+  void (WINAPI *co_uninit)(void) =
+    (void *)GetProcAddress(ole32, "CoUninitialize");
+  HRESULT (WINAPI *clsid_from_str)(const WCHAR *, GUID *) =
+    (void *)GetProcAddress(ole32, "CLSIDFromString");
+  HRESULT (WINAPI *co_create)(const GUID *, void *, DWORD, const GUID *,
+                              void **) =
+    (void *)GetProcAddress(ole32, "CoCreateInstance");
+
+  if (!co_init || !co_uninit || !clsid_from_str || !co_create) {
+    FreeLibrary(ole32);
+    return (DWORD)E_FAIL;
+  }
+
+  HMODULE oleaut = LoadLibraryW(L"oleaut32.dll");
+  WCHAR *(WINAPI *sys_alloc)(const WCHAR *) =
+    oleaut ? (void *)GetProcAddress(oleaut, "SysAllocString") : nullptr;
+  void (WINAPI *sys_free)(WCHAR *) =
+    oleaut ? (void *)GetProcAddress(oleaut, "SysFreeString") : nullptr;
+
+  HRESULT init_hr = co_init(nullptr, 0);
+  GUID clsid = {};
+  HRESULT hr = clsid_from_str(clsid_text, &clsid);
+  if (SUCCEEDED(hr)) {
+    static const GUID iid_task_handler = {
+      0x839D7762u, 0x5121u, 0x4009u,
+      {0x92, 0x34, 0x4F, 0x0D, 0x19, 0x39, 0x4F, 0x04}
+    };
+    TASK_HANDLER *handler = nullptr;
+    hr = co_create(&clsid, nullptr, 0x17u, &iid_task_handler,
+                   (void **)&handler);
+    if (SUCCEEDED(hr) && handler) {
+      WCHAR *bdata = (data && sys_alloc) ? sys_alloc(data) : nullptr;
+      hr = handler->lpVtbl->Start(handler, nullptr, bdata);
+      if (bdata && sys_free)
+        sys_free(bdata);
+      handler->lpVtbl->Release(handler);
+    }
+  }
+
+  if (SUCCEEDED(init_hr))
+    co_uninit();
+  if (oleaut)
+    FreeLibrary(oleaut);
+  FreeLibrary(ole32);
+  return (DWORD)hr;
+}
 
 /* a token of the user of the principal in the session of the console: the caller's when it is that user. */
 /* the user's half of a token pair the run level asks for: the elevated one for highest, else the filtered one. */
@@ -1399,102 +1477,147 @@ static DWORD WINAPI run_thread(void *context)
         CloseHandle(own);
     DWORD result = 0;
     for (ULONG i = 0; i < a->Count && !a->Instance->Stopped; i++) {
-        WCHAR *line = expand(a->Commands[2 * i], made ? environment : nullptr);
-        WCHAR *folder = a->Commands[2 * i + 1] ? expand(a->Commands[2 * i + 1], made ? environment : nullptr) : nullptr;
-        STARTUPINFOW si = {sizeof(si)};
-        si.lpDesktop = (LPWSTR)L"winsta0\\default";
-        PROCESS_INFORMATION pi = {};
-        DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
-        BOOL ok;
-        if (a->Token) {
-            ok = CreateProcessAsUserW(a->Token, nullptr, line, nullptr, nullptr, FALSE, flags, made ? environment : nullptr,
-                                      folder && *folder ? folder : nullptr, &si, &pi);
-        } else {
-            ok = CreateProcessW(nullptr, line, nullptr, nullptr, FALSE, flags, made ? environment : nullptr,
-                                folder && *folder ? folder : nullptr, &si, &pi);
+      if (a->Actions[i].IsCom) {
+        result = run_com_action(a->Actions[i].Primary,
+                                a->Actions[i].Secondary);
+        if (FAILED((HRESULT)result)) {
+          SvcLog("schedule: com action of %ls failed: 0x%08lx",
+                 a->Instance->Task ? a->Instance->Task->Path : L"?", result);
+          break;
         }
-        result = ok ? 0 : (DWORD)HR_WIN32(GetLastError());
-        if (ok) {
-            CloseHandle(pi.hThread);
-            EnterCriticalSection(&g_tsch_lock);
-            a->Instance->Process = pi.hProcess;
-            a->Instance->Pid = pi.dwProcessId;
-            LeaveCriticalSection(&g_tsch_lock);
-            WaitForSingleObject(pi.hProcess, INFINITE);
-            GetExitCodeProcess(pi.hProcess, &result);
-            EnterCriticalSection(&g_tsch_lock);
-            a->Instance->Process = nullptr;
-            LeaveCriticalSection(&g_tsch_lock);
-            CloseHandle(pi.hProcess);
-        } else {
-            SvcLog("schedule: an action of %ls did not start: %lu", a->Instance->Task ? a->Instance->Task->Path : L"?",
-                   GetLastError());
-        }
-        SvcFree(line);
-        SvcFree(folder);
-        if (!ok)
-            break;
+        continue;
+      }
+      WCHAR *line = expand(a->Actions[i].Primary,
+                           made ? environment : nullptr);
+      WCHAR *folder = a->Actions[i].Secondary
+                          ? expand(a->Actions[i].Secondary,
+                                   made ? environment : nullptr)
+                          : nullptr;
+      STARTUPINFOW si = {sizeof(si)};
+      si.lpDesktop = (LPWSTR)L"winsta0\\default";
+      PROCESS_INFORMATION pi = {};
+      DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+      BOOL ok;
+      if (a->Token) {
+        ok = CreateProcessAsUserW(a->Token, nullptr, line, nullptr, nullptr,
+                                  FALSE, flags, made ? environment : nullptr,
+                                  folder && *folder ? folder : nullptr, &si,
+                                  &pi);
+      }
+      else {
+        ok = CreateProcessW(nullptr, line, nullptr, nullptr, FALSE, flags,
+                            made ? environment : nullptr,
+                            folder && *folder ? folder : nullptr, &si, &pi);
+      }
+      result = ok ? 0 : (DWORD)HR_WIN32(GetLastError());
+      if (ok) {
+        CloseHandle(pi.hThread);
+        EnterCriticalSection(&g_tsch_lock);
+        a->Instance->Process = pi.hProcess;
+        a->Instance->Pid = pi.dwProcessId;
+        LeaveCriticalSection(&g_tsch_lock);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        GetExitCodeProcess(pi.hProcess, &result);
+        EnterCriticalSection(&g_tsch_lock);
+        a->Instance->Process = nullptr;
+        LeaveCriticalSection(&g_tsch_lock);
+        CloseHandle(pi.hProcess);
+      }
+      else {
+        SvcLog("schedule: an action of %ls did not start: %lu",
+               a->Instance->Task ? a->Instance->Task->Path : L"?",
+               GetLastError());
+      }
+      SvcFree(line);
+      SvcFree(folder);
+      if (!ok)
+        break;
     }
     if (made)
-        destroy_environment(environment);
+      destroy_environment(environment);
     if (userenv)
-        FreeLibrary(userenv);
+      FreeLibrary(userenv);
     finish(a->Instance, result);
-    for (ULONG i = 0; i < 2 * a->Count; i++)
-        SvcFree(a->Commands[i]);
-    SvcFree(a->Commands);
+    for (ULONG i = 0; i < a->Count; i++) {
+      SvcFree(a->Actions[i].Primary);
+      SvcFree(a->Actions[i].Secondary);
+    }
+    SvcFree(a->Actions);
     if (a->Token)
-        CloseHandle(a->Token);
+      CloseHandle(a->Token);
     SvcFree(a);
     return 0;
 }
 
-/* a run of the exec actions of a stored task, on a thread of its own, with the lock held. */
-static HRESULT run_task(TASK *t, const STORED *s, const CALLER *c, DWORD count, const WCHAR *const *args, GUID *guid,
-                        DWORD delay_ms)
+static HRESULT run_task(TASK *t, const STORED *s, const CALLER *c, DWORD count,
+                        const WCHAR *const *args, GUID *guid, DWORD delay_ms)
 {
-    const WCHAR *policy = TxText(TxChild(s->Xml, L"Settings"), L"MultipleInstancesPolicy");
-    if (t->Running && (!policy || !wcscmp(policy, L"IgnoreNew") || !wcscmp(policy, L"Queue")))
-        return S_OK;
-    if (t->Running && policy && !wcscmp(policy, L"StopExisting"))
-        for (INSTANCE *i = g_instances; i; i = i->Next)
-            if (i->Task == t)
-                stop_instance(i);
+    const WCHAR *policy = TxText(TxChild(s->Xml, L"Settings"),
+                                 L"MultipleInstancesPolicy");
+    if (t->Running && (!policy || !wcscmp(policy, L"IgnoreNew") ||
+                       !wcscmp(policy, L"Queue")))
+      return S_OK;
+    if (t->Running && policy && !wcscmp(policy, L"StopExisting")) {
+      for (INSTANCE *i = g_instances; i; i = i->Next) {
+        if (i->Task == t)
+          stop_instance(i);
+      }
+    }
     HANDLE token = user_token(s, c);
     if (token == INVALID_HANDLE_VALUE)
-        return HR_WIN32(1245 /* ERROR_NOT_LOGGED_ON */);
+      return HR_WIN32(1245);
     RUN_ARGS *a = SvcAllocZero(sizeof(*a));
     INSTANCE *i = SvcAllocZero(sizeof(*i));
     const TX_NODE *actions = TxChild(s->Xml, L"Actions");
     ULONG n = 0;
-    for (const TX_NODE *e = actions ? actions->First : nullptr; e; e = e->Next)
-        n += !wcscmp(e->Name, L"Exec");
-    if (a)
-        a->Commands = SvcAllocZero((2 * n + 1) * sizeof(WCHAR *));
-    if (!a || !i || !a->Commands) {
-        if (a)
-            SvcFree(a->Commands);
-        SvcFree(a);
-        SvcFree(i);
-        if (token)
-            CloseHandle(token);
-        return E_OUTOFMEMORY;
+    for (const TX_NODE *e = actions ? actions->First : nullptr; e;
+         e = e->Next) {
+      if (!wcscmp(e->Name, L"Exec") || !wcscmp(e->Name, L"ComHandler"))
+        n++;
     }
-    for (const TX_NODE *e = actions ? actions->First : nullptr; e; e = e->Next) {
-        if (wcscmp(e->Name, L"Exec"))
-            continue;
+    if (a)
+      a->Actions = SvcAllocZero((n + 1) * sizeof(RUN_ACTION));
+    if (!a || !i || !a->Actions) {
+      if (a)
+        SvcFree(a->Actions);
+      SvcFree(a);
+      SvcFree(i);
+      if (token)
+        CloseHandle(token);
+      return E_OUTOFMEMORY;
+    }
+    for (const TX_NODE *e = actions ? actions->First : nullptr; e;
+         e = e->Next) {
+      if (!wcscmp(e->Name, L"Exec")) {
         WCHAR *command = with_arguments(TxText(e, L"Command"), count, args);
-        WCHAR *arguments = with_arguments(TxText(e, L"Arguments"), count, args);
+        WCHAR *arguments = with_arguments(TxText(e, L"Arguments"), count,
+                                          args);
         const WCHAR *dir = TxText(e, L"WorkingDirectory");
         SIZE_T chars = wcslen(command) + wcslen(arguments) + 4;
         WCHAR *line = SvcAlloc(chars * sizeof(WCHAR));
-        if (line)
-            _snwprintf(line, chars, command[0] == L'"' ? L"%ls %ls" : L"\"%ls\" %ls", command, arguments);
-        a->Commands[2 * a->Count] = line;
-        a->Commands[2 * a->Count + 1] = dir ? with_arguments(dir, count, args) : nullptr;
+        if (line) {
+          _snwprintf(line, chars,
+                     command[0] == L'"' ? L"%ls %ls" : L"\"%ls\" %ls",
+                     command, arguments);
+        }
+        a->Actions[a->Count].IsCom = FALSE;
+        a->Actions[a->Count].Primary = line;
+        a->Actions[a->Count].Secondary =
+          dir ? with_arguments(dir, count, args) : nullptr;
         a->Count++;
         SvcFree(command);
         SvcFree(arguments);
+      }
+      else if (!wcscmp(e->Name, L"ComHandler")) {
+        const WCHAR *clsid = TxText(e, L"ClassId");
+        const WCHAR *data = TxText(e, L"Data");
+        a->Actions[a->Count].IsCom = TRUE;
+        a->Actions[a->Count].Primary =
+          clsid ? with_arguments(clsid, count, args) : SvcDup(L"");
+        a->Actions[a->Count].Secondary =
+          data ? with_arguments(data, count, args) : nullptr;
+        a->Count++;
+      }
     }
     UuidCreate((UUID *)&i->Guid);
     i->Task = t;
@@ -1511,16 +1634,18 @@ static HRESULT run_task(TASK *t, const STORED *s, const CALLER *c, DWORD count, 
     *guid = i->Guid;
     HANDLE thread = CreateThread(nullptr, 0, run_thread, a, 0, nullptr);
     if (!thread) {
-        g_instances = i->Next;
-        t->Running--;
-        for (ULONG k = 0; k < 2 * a->Count; k++)
-            SvcFree(a->Commands[k]);
-        SvcFree(a->Commands);
-        if (token)
-            CloseHandle(token);
-        SvcFree(a);
-        SvcFree(i);
-        return HR_WIN32(GetLastError());
+      g_instances = i->Next;
+      t->Running--;
+      for (ULONG k = 0; k < a->Count; k++) {
+        SvcFree(a->Actions[k].Primary);
+        SvcFree(a->Actions[k].Secondary);
+      }
+      SvcFree(a->Actions);
+      if (token)
+        CloseHandle(token);
+      SvcFree(a);
+      SvcFree(i);
+      return HR_WIN32(GetLastError());
     }
     CloseHandle(thread);
     return S_OK;
@@ -1650,6 +1775,171 @@ void ScheduleWaitRegistered(DWORD milliseconds)
         WaitForSingleObject(g_registered, milliseconds);
 }
 
+typedef struct SEED_TASK {
+  LPCWSTR Path;
+  LPCWSTR Desc;
+  BOOL IsCom;
+  LPCWSTR Target;
+  LPCWSTR Args;
+} SEED_TASK;
+
+static void seed_default_tasks(void)
+{
+  static const SEED_TASK defaults[] = {
+    {
+      L"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag",
+      L"Optimizes drives for better performance.",
+      FALSE, L"%windir%\\system32\\defrag.exe", L"-c -h -o -$",
+    },
+    {
+      L"\\Microsoft\\Windows\\Time Synchronization\\SynchronizeTime",
+      L"Maintains date and time synchronization on Windows.",
+      FALSE, L"%windir%\\system32\\sc.exe", L"start w32time task_started",
+    },
+    {
+      L"\\Microsoft\\Windows\\WindowsUpdate\\Scheduled Start",
+      L"Triggers Windows Update service maintenance.",
+      FALSE, L"%windir%\\system32\\sc.exe", L"start wuauserv",
+    },
+    {
+      L"\\Microsoft\\Windows\\Windows Defender\\Windows Defender Scheduled Scan",
+      L"Periodic scan task for Windows Defender.",
+      FALSE, L"%ProgramFiles%\\Windows Defender\\MpCmdRun.exe",
+      L"Scan -ScheduleJob",
+    },
+    {
+      L"\\Microsoft\\Windows\\DiskCleanup\\SilentCleanup",
+      L"Cleans up temporary system files automatically.",
+      FALSE, L"%windir%\\system32\\cleanmgr.exe",
+      L"/autoclean /d %systemdrive%",
+    },
+    {
+      L"\\Microsoft\\Windows\\Diagnosis\\Scheduled",
+      L"Windows Scheduled Maintenance diagnostic task.",
+      TRUE, L"{C1F85EF8-BCC2-4606-BB39-70C523715EB3}", nullptr,
+    },
+    {
+      L"\\Microsoft\\Windows\\TaskScheduler\\Maintenance Configurator",
+      L"Configures Automatic Maintenance scheduling.",
+      TRUE, L"{C1F85EF8-BCC2-4606-BB39-70C523715EB3}", nullptr,
+    },
+    {
+      L"\\Microsoft\\Windows\\Registry\\RegIdleBackup",
+      L"Registry Idle Backup Task.",
+      TRUE, L"{CA767AA8-9157-4604-B64B-40747123D5F2}", nullptr,
+    },
+    {
+      L"\\Microsoft\\Windows\\Chkdsk\\ProactiveScan",
+      L"Proactively scans volumes for file system health.",
+      TRUE, L"{371C8F03-3F66-4D7E-A745-B308E16E8823}", nullptr,
+    },
+    {
+      L"\\Microsoft\\Windows\\Maintenance\\WinSAT",
+      L"Measures system capabilities and performance.",
+      TRUE, L"{A9A33436-678B-4C9C-A211-7CC38785E79D}", nullptr,
+    },
+    {
+      L"\\Microsoft\\Windows\\TPM\\Tpm-Maintenance",
+      L"Performs TPM maintenance tasks.",
+      TRUE, L"{3A2B1D50-63D9-424C-8C40-8C0B4E42E81A}", nullptr,
+    },
+    {
+      L"\\Microsoft\\Windows\\Application Experience\\"
+      L"Microsoft Compatibility Appraiser",
+      L"Collects program telemetry information.",
+      FALSE, L"%windir%\\system32\\compattelrunner.exe", L"",
+    },
+  };
+
+  TX_PRINCIPAL sys_who = {
+    L"LocalSystem", L"S-1-5-18", nullptr, nullptr, L"ServiceAccount", TRUE,
+  };
+
+  for (ULONG i = 0; i < RTL_NUMBER_OF(defaults); i++) {
+    const SEED_TASK *d = &defaults[i];
+    if (is_task(d->Path))
+      continue;
+    WCHAR xml_buf[2048] = {};
+    if (d->IsCom) {
+      _snwprintf(
+        xml_buf, RTL_NUMBER_OF(xml_buf) - 1,
+        L"<Task version=\"1.3\" "
+        L"xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
+        L"<RegistrationInfo>"
+        L"<Author>Microsoft Corporation</Author>"
+        L"<Description>%ls</Description>"
+        L"<URI>%ls</URI>"
+        L"</RegistrationInfo>"
+        L"<Triggers/>"
+        L"<Principals>"
+        L"<Principal id=\"LocalSystem\">"
+        L"<UserId>S-1-5-18</UserId>"
+        L"<RunLevel>HighestAvailable</RunLevel>"
+        L"</Principal>"
+        L"</Principals>"
+        L"<Settings>"
+        L"<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"
+        L"<Enabled>true</Enabled>"
+        L"<AllowStartOnDemand>true</AllowStartOnDemand>"
+        L"</Settings>"
+        L"<Actions Context=\"LocalSystem\">"
+        L"<ComHandler><ClassId>%ls</ClassId></ComHandler>"
+        L"</Actions>"
+        L"</Task>",
+        d->Desc, d->Path, d->Target);
+    }
+    else {
+      _snwprintf(
+        xml_buf, RTL_NUMBER_OF(xml_buf) - 1,
+        L"<Task version=\"1.3\" "
+        L"xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
+        L"<RegistrationInfo>"
+        L"<Author>Microsoft Corporation</Author>"
+        L"<Description>%ls</Description>"
+        L"<URI>%ls</URI>"
+        L"</RegistrationInfo>"
+        L"<Triggers/>"
+        L"<Principals>"
+        L"<Principal id=\"LocalSystem\">"
+        L"<UserId>S-1-5-18</UserId>"
+        L"<RunLevel>HighestAvailable</RunLevel>"
+        L"</Principal>"
+        L"</Principals>"
+        L"<Settings>"
+        L"<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"
+        L"<Enabled>true</Enabled>"
+        L"<AllowStartOnDemand>true</AllowStartOnDemand>"
+        L"</Settings>"
+        L"<Actions Context=\"LocalSystem\">"
+        L"<Exec><Command>%ls</Command><Arguments>%ls</Arguments></Exec>"
+        L"</Actions>"
+        L"</Task>",
+        d->Desc, d->Path, d->Target, d->Args ? d->Args : L"");
+    }
+
+    TX_NODE *node = nullptr;
+    TX_ERROR err = {};
+    if (FAILED(TxRead(xml_buf, &node, &err))) {
+      TxFreeError(&err);
+      continue;
+    }
+    WCHAR *normalized = nullptr;
+    if (SUCCEEDED(TxWrite(node, &sys_who, d->Path, TRUE, &normalized)) &&
+        normalized) {
+      if (SUCCEEDED(make_folders(d->Path, FALSE)) &&
+          SUCCEEDED(write_task_file(d->Path, normalized))) {
+        TASK *t = task_load(d->Path);
+        if (t) {
+          t->Created = now();
+          write_cache(t, node, L"S-1-5-18");
+        }
+      }
+      SvcFree(normalized);
+    }
+    TxFree(node);
+  }
+}
+
 void ScheduleStart(void)
 {
     InitializeCriticalSection(&g_tsch_lock);
@@ -1659,6 +1949,7 @@ void ScheduleStart(void)
     if (root)
         CreateDirectoryW(root, nullptr);
     SvcFree(root);
+    seed_default_tasks();
     RPC_BINDING_VECTOR *bindings = nullptr;
     RPC_STATUS status = RpcServerUseProtseqW((RPC_WSTR)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT, (void *)g_endpoint_sd);
     if (!status)
