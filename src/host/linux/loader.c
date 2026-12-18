@@ -13,7 +13,7 @@
 #include <sys/random.h>
 #include <unistd.h>
 
-#define LAYOUT_KERNEL 0x200000ull
+#define LAYOUT_KERNEL MIME_LAYOUT_KERNEL
 #define KERNEL_KASLR_MIN 0x400000ull
 #define KERNEL_KASLR_WINDOW 0x800000000ull
 
@@ -289,23 +289,33 @@ bool mime_vm_load_kernel(MimeVm *vm)
 
     for (uint64_t off = 0; off < MIME_ALIGN_UP((uint64_t)headers_size, MIME_PAGE_SIZE); off += MIME_PAGE_SIZE)
         map_page(&ta, root, kernel_virt + off, kernel_phys + off, PTE_G | PTE_NX);
+    uint64_t text_start = ~0ull;
+    uint64_t text_end = 0;
     for (uint16_t i = 0; i < nsections; i++) {
-        const uint8_t *s = sections + i * 40;
-        uint32_t vsize = rd32(s + 8);
-        uint32_t rva = rd32(s + 12);
-        uint32_t raw_size = rd32(s + 16);
-        uint32_t chars = rd32(s + 36);
-        if (is_padding(chars))
-            continue;
-        uint32_t map_size = vsize ? vsize : raw_size;
-        uint64_t attrs = PTE_G;
-        if (!(chars & IMAGE_SCN_MEM_EXECUTE))
-            attrs |= PTE_NX;
-        if (chars & IMAGE_SCN_MEM_WRITE)
-            attrs |= PTE_RW | PTE_D;
-        uint64_t end = MIME_ALIGN_UP((uint64_t)rva + map_size, MIME_PAGE_SIZE);
-        for (uint64_t off = MIME_ALIGN_DOWN((uint64_t)rva, MIME_PAGE_SIZE); off < end; off += MIME_PAGE_SIZE)
-            map_page(&ta, root, kernel_virt + off, kernel_phys + off, attrs);
+      const uint8_t *s = sections + i * 40;
+      uint32_t vsize = rd32(s + 8);
+      uint32_t rva = rd32(s + 12);
+      uint32_t raw_size = rd32(s + 16);
+      uint32_t chars = rd32(s + 36);
+      if (is_padding(chars))
+        continue;
+      uint32_t map_size = vsize ? vsize : raw_size;
+      uint64_t attrs = PTE_G;
+      if (!(chars & IMAGE_SCN_MEM_EXECUTE))
+        attrs |= PTE_NX;
+      if (chars & IMAGE_SCN_MEM_WRITE)
+        attrs |= PTE_RW | PTE_D;
+      uint64_t start = MIME_ALIGN_DOWN((uint64_t)rva, MIME_PAGE_SIZE);
+      uint64_t end = MIME_ALIGN_UP((uint64_t)rva + map_size, MIME_PAGE_SIZE);
+      for (uint64_t off = start; off < end; off += MIME_PAGE_SIZE)
+        map_page(&ta, root, kernel_virt + off, kernel_phys + off, attrs);
+      if ((chars & IMAGE_SCN_MEM_EXECUTE) &&
+          !(chars & (IMAGE_SCN_MEM_WRITE | 0x02000000u)) && end > start) {
+        if (kernel_virt + start < text_start)
+          text_start = kernel_virt + start;
+        if (kernel_virt + end > text_end)
+          text_end = kernel_virt + end;
+      }
     }
 
   boot->kernel_phys = kernel_phys;
@@ -316,6 +326,10 @@ bool mime_vm_load_kernel(MimeVm *vm)
   boot->first_free_phys = MIME_ALIGN_UP(ta.next, 1ull << 21);
     boot->reserved_count = 0;
     vm->kernel_entry = kernel_virt + entry_rva;
+    if (text_start < text_end) {
+      vm->kernel_text_start = text_start;
+      vm->kernel_text_end = text_end;
+    }
     ok = true;
 out:
     if (!ok)

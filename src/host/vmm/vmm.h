@@ -27,7 +27,12 @@
 #define MIME_LAYOUT_BOOT_STACK_SIZE 0x10000ull
 /* the host's firmware, in the gap between the boot stack and the kernel at 0x200000. */
 #define MIME_LAYOUT_FIRMWARE 0x110000ull
-_Static_assert(MIME_LAYOUT_FIRMWARE + MIME_FIRMWARE_MAX <= 0x200000ull,
+#ifdef __x86_64__
+#define MIME_LAYOUT_KERNEL 0x600000ull
+#else
+#define MIME_LAYOUT_KERNEL 0x200000ull
+#endif
+_Static_assert(MIME_LAYOUT_FIRMWARE + MIME_FIRMWARE_MAX <= MIME_LAYOUT_KERNEL,
                "firmware region overlaps kernel");
 
 typedef struct MimeVm MimeVm;
@@ -78,6 +83,12 @@ typedef struct MimeVcpu {
     uint64_t hv_sint[16];
     uint64_t hv_stimer_cfg[4];
     uint64_t hv_stimer_cnt[4];
+    uint64_t hv_vp_runtime_ns;
+    uint64_t hv_vp_entry_ns;
+    uint64_t hv_tpr;
+    uint64_t hv_icr;
+    uint64_t hv_unhalted_timer_cfg;
+    uint64_t hv_unhalted_timer_cnt;
     uint64_t hv_vsm_vina;
     uint64_t hv_vsm_vp_secure_cfg_vtl0;
     uint8_t hv_vtl_active;
@@ -184,6 +195,8 @@ struct MimeVm {
     size_t firmware_size;
     MimeSharedPage *shared;
     uint64_t kernel_entry;
+    uint64_t kernel_text_start;
+    uint64_t kernel_text_end;
     uint64_t boot_stack_top;
     uint32_t irq_intid;
     uint32_t vcpu_count;
@@ -197,6 +210,7 @@ struct MimeVm {
     uint32_t free_slot_count;
     uint64_t tsc_hz;
     bool huge_pages; /* RAM is backed by transparent huge pages. */
+    bool sync_sregs;
     uint32_t max_apic_id;
     uint32_t nodes_per_pkg;
     bool has_module_level;
@@ -230,11 +244,21 @@ struct MimeVm {
     uint16_t pm_tmr_port;
     bool pm_tmr_32bit;
     uint64_t pm_tmr_start_ns;
-    uint64_t ioapic_base;
+    uint32_t ioapic_count;
+    uint64_t ioapic_bases[4];
+    uint32_t ioapic_sels[4];
+    uint32_t ioapic_ids[4];
+    uint32_t iommu_count;
+    uint64_t iommu_bases[4];
+    bool iommu_is_amd[4];
+    uint8_t cmos_idx[2];
+    uint8_t cmos_ram[256];
     bool bios_rom_ready;
     uint8_t bios_rom[0x20000];
-    uint32_t ioapic_sel;
-    uint32_t ioapic_id;
+#ifdef __linux__
+    uint8_t *bios_rom_slot;
+    uint8_t *low_bda_slot;
+#endif
     MimeFsHandle **fs_handles[MIME_VMM_FS_CHUNKS];
     uint32_t fs_handle_slots; /* in the chunks made so far. */
     uint32_t fs_handle_next;  /* where the search for a free slot starts. */
@@ -262,16 +286,20 @@ struct MimeVm {
     bool hv_host_iommu;
     bool hv_host_apicv;
     bool hv_host_pmu;
+    bool hv_is_amd;
     uint8_t hv_phys_bits;
     uint64_t hv_guest_os_id;
     uint64_t hv_hypercall_msr;
     uint64_t hv_hypercall_gpa;
+    bool hv_hypercall_trap_active;
+    uint8_t *hv_hypercall_shadow;
     uint64_t hv_reference_tsc;
     uint64_t hv_crash_ctl;
     uint64_t hv_crash[5];
     uint64_t hv_reenlightenment_ctl;
     uint64_t hv_tsc_emulation_ctl;
     uint64_t hv_tsc_emulation_status;
+    uint64_t hv_tsc_invariant_ctl;
     uint64_t hv_stats_pages[4];
     uint64_t hv_syndbg[6];
     uint64_t hv_boot_ns;
@@ -414,6 +442,8 @@ bool mime_vm_vtl_protect(MimeVm *vm, uint64_t gpa, uint64_t len,
 bool mime_vcpu_get_cr3(MimeVcpu *vcpu, uint64_t *cr3_out);
 #ifdef __linux__
 bool mime_vcpu_vtl_call_allowed(MimeVcpu *vcpu);
+bool mime_vm_hv_hypercall_transition(MimeVm *vm, uint64_t new_gpa,
+                                     uint64_t old_gpa, bool old_vtl_protected);
 bool mime_vm_exec_trap_install(MimeVm *vm, uint64_t cfg_gpa, uint64_t cfg_len);
 bool mime_vm_is_exec_trap_gpa(MimeVm *vm, uint64_t gpa, uint64_t len);
 const uint8_t *mime_vm_exec_trap_shadow(MimeVm *vm, uint64_t gpa, uint64_t len);

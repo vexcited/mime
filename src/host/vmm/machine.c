@@ -27,6 +27,17 @@ void *mime_vm_phys(MimeVm *vm, uint64_t pa, uint64_t len)
     if (off > vm->ram_size || len > vm->ram_size - off)
         return nullptr;
 #ifdef __linux__
+    if (__atomic_load_n(&vm->hv_hypercall_trap_active, __ATOMIC_ACQUIRE)) {
+      uint64_t hv_gpa =
+          __atomic_load_n(&vm->hv_hypercall_gpa, __ATOMIC_ACQUIRE);
+      if (hv_gpa && len && pa < hv_gpa + MIME_PAGE_SIZE && pa + len > hv_gpa) {
+        uint8_t *shadow =
+            __atomic_load_n(&vm->hv_hypercall_shadow, __ATOMIC_ACQUIRE);
+        if (shadow && pa >= hv_gpa && pa + len <= hv_gpa + MIME_PAGE_SIZE)
+          return shadow + (pa - hv_gpa);
+        return nullptr;
+      }
+    }
     if (__atomic_load_n(&vm->exec_trap_active, __ATOMIC_ACQUIRE)) {
       const uint8_t *shadow = mime_vm_exec_trap_shadow(vm, pa, len);
       if (shadow)
@@ -43,6 +54,12 @@ void *mime_vm_phys_write(MimeVm *vm, uint64_t pa, uint64_t len)
   if (mime_hv_is_gpa_protected(vm, pa, len))
     return nullptr;
 #ifdef __linux__
+  if (__atomic_load_n(&vm->hv_hypercall_trap_active, __ATOMIC_ACQUIRE)) {
+    uint64_t hv_gpa =
+        __atomic_load_n(&vm->hv_hypercall_gpa, __ATOMIC_ACQUIRE);
+    if (hv_gpa && len && pa < hv_gpa + MIME_PAGE_SIZE && pa + len > hv_gpa)
+      return nullptr;
+  }
   if (mime_vm_is_exec_trap_gpa(vm, pa, len))
     return nullptr;
 #endif
@@ -214,6 +231,11 @@ void mime_vm_boot_status(MimeVm *vm, uint64_t what, const char *key, size_t leng
     }
 }
 
+extern void mime_firmware_normalize_connector(const char *src, char *dst,
+                                              size_t cap);
+extern uint32_t mime_firmware_sanitize_edid(uint8_t raw[256], size_t length);
+extern size_t mime_firmware_sanitize_wbcl(uint8_t *buf, size_t len, size_t cap);
+
 static void apply_firmware_wbcl(MimeVm *vm)
 {
   MimeBootInfo *boot = vm->boot;
@@ -230,8 +252,12 @@ static void apply_firmware_wbcl(MimeVm *vm)
     keep = (uint32_t)MIME_LAYOUT_WBCL_MAX;
   memcpy(vm->ram + MIME_LAYOUT_WBCL, (const uint8_t *)fw + fw->wbcl_offset,
          keep);
-  boot->tpm_wbcl_phys = MIME_RAM_BASE + MIME_LAYOUT_WBCL;
-  boot->tpm_wbcl_size = keep;
+  size_t clean = mime_firmware_sanitize_wbcl(vm->ram + MIME_LAYOUT_WBCL, keep,
+                                             MIME_LAYOUT_WBCL_MAX);
+  if (clean) {
+    boot->tpm_wbcl_phys = MIME_RAM_BASE + MIME_LAYOUT_WBCL;
+    boot->tpm_wbcl_size = (uint32_t)clean;
+  }
 }
 
 static void apply_firmware_smart(MimeVm *vm, MimeBootDrive *drive)
@@ -439,8 +465,17 @@ static void fill_identity(MimeVm *vm)
     apply_firmware_smart(vm, &boot->drive);
     mime_host_sb_vars(vm->ram, MIME_RAM_BASE, boot->sb_vars);
     apply_firmware_wbcl(vm);
-    if (!boot->tpm_wbcl_size)
+    if (!boot->tpm_wbcl_size) {
       mime_host_tpm_wbcl(vm->ram, MIME_RAM_BASE, boot);
+      if (boot->tpm_wbcl_size) {
+        size_t clean = mime_firmware_sanitize_wbcl(vm->ram + MIME_LAYOUT_WBCL,
+                                                   boot->tpm_wbcl_size,
+                                                   MIME_LAYOUT_WBCL_MAX);
+        boot->tpm_wbcl_size = (uint32_t)clean;
+        if (!clean)
+          boot->tpm_wbcl_phys = 0;
+      }
+    }
     mime_host_uefi_state(boot);
     load_host_hid(boot);
 #if defined(__x86_64__)
@@ -460,16 +495,7 @@ static void fill_identity(MimeVm *vm)
 }
 
 #if defined(__linux__) && defined(__x86_64__)
-static bool drm_edid_checksum(const uint8_t *block)
-{
-  uint8_t sum = 0;
-  for (uint32_t i = 0; i < 128; i++)
-    sum = (uint8_t)(sum + block[i]);
-  return sum == 0;
-}
-
-static size_t drm_read_file(const char *path, uint8_t *out, size_t cap)
-{
+static size_t drm_read_file(const char *path, uint8_t *out, size_t cap) {
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0)
     return 0;
@@ -481,8 +507,7 @@ static size_t drm_read_file(const char *path, uint8_t *out, size_t cap)
   return total;
 }
 
-static void load_host_drm_edids(MimeBootInfo *boot)
-{
+static void load_host_drm_edids(MimeBootInfo *boot) {
   DIR *dir = opendir("/sys/class/drm");
   if (!dir)
     return;
@@ -505,19 +530,13 @@ static void load_host_drm_edids(MimeBootInfo *boot)
     snprintf(path, sizeof(path), "/sys/class/drm/%s/edid", entry->d_name);
     uint8_t raw[256] = {};
     size_t len = drm_read_file(path, raw, sizeof(raw));
-    if (len < 128)
+    uint32_t keep = mime_firmware_sanitize_edid(raw, len);
+    if (!keep)
       continue;
-    static const uint8_t head[8] = {
-      0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
-    };
-    if (memcmp(raw, head, sizeof(head)) || !drm_edid_checksum(raw))
-      continue;
-    uint32_t keep = 128;
-    if (len >= 256 && raw[126] >= 1 && drm_edid_checksum(raw + 128))
-      keep = 256;
     MimeBootEdid *dst = &boot->monitor_edids[boot->monitor_edid_count++];
     memset(dst, 0, sizeof(*dst));
-    mime_strlcpy(dst->connector, dash + 1, sizeof(dst->connector));
+    mime_firmware_normalize_connector(dash + 1, dst->connector,
+                                      sizeof(dst->connector));
     dst->size = keep;
     memcpy(dst->data, raw, keep);
   }
@@ -528,70 +547,162 @@ static void load_host_drm_edids(MimeBootInfo *boot)
     boot->monitor_edid_size = boot->monitor_edids[0].size;
   }
 }
-#endif
 
-/* the boot information at the start of RAM; the platform adds its timer and interrupt controller. */
-#if defined(__linux__) && defined(__x86_64__)
-static void patch_madt_apic_ids(MimeVm *vm, uint8_t *fw_ram, size_t fw_size)
-{
+static void madt_fix_checksum(uint8_t *tbl, uint32_t len) {
+  if (len < 36u)
+    return;
+  tbl[9] = 0;
+  uint8_t sum = 0;
+  for (uint32_t i = 0; i < len; i++)
+    sum = (uint8_t)(sum + tbl[i]);
+  tbl[9] = (uint8_t)(0u - sum);
+}
+
+static void xsdt_repoint(MimeFirmware *fw, uint8_t *fw_ram, size_t fw_size,
+                         uint64_t old_pa, uint64_t new_pa) {
+  for (uint32_t i = 0; i < fw->count; i++) {
+    const MimeFirmwareTable *t = &fw->tables[i];
+    if (t->signature != 0x54445358u || t->length < 36u ||
+        (size_t)t->offset + t->length > fw_size)
+      continue;
+    uint8_t *xsdt = fw_ram + t->offset;
+    for (uint32_t pos = 36u; pos + 8u <= t->length; pos += 8u) {
+      uint64_t pa = 0;
+      memcpy(&pa, xsdt + pos, sizeof(pa));
+      if (pa == old_pa)
+        memcpy(xsdt + pos, &new_pa, sizeof(new_pa));
+    }
+    madt_fix_checksum(xsdt, t->length);
+  }
+}
+
+static void patch_madt_apic_ids(MimeVm *vm, uint8_t *fw_ram,
+                                size_t *fw_size_io) {
+  size_t fw_size = *fw_size_io;
   if (fw_size < sizeof(MimeFirmware))
     return;
-  const MimeFirmware *fw = (const MimeFirmware *)fw_ram;
+  MimeFirmware *fw = (MimeFirmware *)fw_ram;
   if (fw->magic != MIME_FIRMWARE_MAGIC)
     return;
   size_t hdr_size = sizeof(*fw) + (size_t)fw->count * sizeof(MimeFirmwareTable);
   if (hdr_size > fw_size)
     return;
+  uint32_t vcpus = vm->vcpu_count;
+  if (!vcpus)
+    return;
   for (uint32_t i = 0; i < fw->count; i++) {
-    const MimeFirmwareTable *t = &fw->tables[i];
+    MimeFirmwareTable *t = &fw->tables[i];
     if (t->signature != 0x43495041u || t->length < 44u ||
         (size_t)t->offset + t->length > fw_size)
       continue;
     uint8_t *tbl = fw_ram + t->offset;
-    uint32_t len = t->length;
-    uint32_t next_idx = 0;
+    uint32_t old_len = t->length;
+
+    uint32_t *orig_uids = calloc(vcpus, sizeof(uint32_t));
+    if (!orig_uids)
+      return;
+    uint32_t uid_count = 0;
+    size_t non_cpu_bytes = 0;
     uint32_t pos = 44u;
-    while (pos + 2u <= len) {
+    while (pos + 2u <= old_len) {
       uint8_t type = tbl[pos];
       uint8_t rlen = tbl[pos + 1u];
-      if (rlen < 2u || pos + rlen > len)
+      if (rlen < 2u || pos + rlen > old_len)
         break;
       if (type == 0u && rlen >= 8u) {
         uint32_t flags = 0;
         memcpy(&flags, tbl + pos + 4u, sizeof(flags));
-        if (flags & 3u) {
-          if (next_idx < vm->vcpu_count && vm->vcpus[next_idx].apic_id < 255u) {
-            tbl[pos + 3u] = (uint8_t)vm->vcpus[next_idx++].apic_id;
-            flags = 1u;
-          }
-          else {
-            flags = 0u;
-          }
-          memcpy(tbl + pos + 4u, &flags, sizeof(flags));
-        }
+        if ((flags & 3u) && uid_count < vcpus)
+          orig_uids[uid_count++] = tbl[pos + 2u];
       }
       else if (type == 9u && rlen >= 16u) {
         uint32_t flags = 0;
         memcpy(&flags, tbl + pos + 8u, sizeof(flags));
-        if (flags & 3u) {
-          if (next_idx < vm->vcpu_count) {
-            uint32_t id = vm->vcpus[next_idx++].apic_id;
-            memcpy(tbl + pos + 4u, &id, sizeof(id));
-            flags = 1u;
-          }
-          else {
-            flags = 0u;
-          }
-          memcpy(tbl + pos + 8u, &flags, sizeof(flags));
+        if ((flags & 3u) && uid_count < vcpus) {
+          uint32_t uid = 0;
+          memcpy(&uid, tbl + pos + 12u, sizeof(uid));
+          orig_uids[uid_count++] = uid;
         }
+      }
+      else {
+        non_cpu_bytes += rlen;
       }
       pos += rlen;
     }
-    tbl[9] = 0;
-    uint8_t sum = 0;
-    for (uint32_t j = 0; j < len; j++)
-      sum = (uint8_t)(sum + tbl[j]);
-    tbl[9] = (uint8_t)(0u - sum);
+
+    size_t cpu_bytes = 0;
+    for (uint32_t k = 0; k < vcpus; k++)
+      cpu_bytes += vm->vcpus[k].apic_id < 255u ? 8u : 16u;
+    size_t new_len = 44u + cpu_bytes + non_cpu_bytes;
+    uint8_t *rebuilt = malloc(new_len);
+    if (!rebuilt) {
+      free(orig_uids);
+      return;
+    }
+    memcpy(rebuilt, tbl, 44u);
+    size_t out_pos = 44u;
+    for (uint32_t k = 0; k < vcpus; k++) {
+      uint32_t apic_id = vm->vcpus[k].apic_id;
+      uint32_t uid = k < uid_count ? orig_uids[k] : k;
+      uint32_t flags = 1u;
+      if (apic_id < 255u) {
+        rebuilt[out_pos] = 0u;
+        rebuilt[out_pos + 1u] = 8u;
+        rebuilt[out_pos + 2u] = (uint8_t)uid;
+        rebuilt[out_pos + 3u] = (uint8_t)apic_id;
+        memcpy(rebuilt + out_pos + 4u, &flags, sizeof(flags));
+        out_pos += 8u;
+      }
+      else {
+        memset(rebuilt + out_pos, 0, 16u);
+        rebuilt[out_pos] = 9u;
+        rebuilt[out_pos + 1u] = 16u;
+        memcpy(rebuilt + out_pos + 4u, &apic_id, sizeof(apic_id));
+        memcpy(rebuilt + out_pos + 8u, &flags, sizeof(flags));
+        memcpy(rebuilt + out_pos + 12u, &uid, sizeof(uid));
+        out_pos += 16u;
+      }
+    }
+    pos = 44u;
+    while (pos + 2u <= old_len) {
+      uint8_t type = tbl[pos];
+      uint8_t rlen = tbl[pos + 1u];
+      if (rlen < 2u || pos + rlen > old_len)
+        break;
+      if (type != 0u && type != 9u) {
+        memcpy(rebuilt + out_pos, tbl + pos, rlen);
+        out_pos += rlen;
+      }
+      pos += rlen;
+    }
+    uint32_t final_len = (uint32_t)out_pos;
+    memcpy(rebuilt + 4u, &final_len, sizeof(final_len));
+    madt_fix_checksum(rebuilt, final_len);
+
+    if (final_len <= old_len) {
+      memcpy(tbl, rebuilt, final_len);
+      if (final_len < old_len)
+        memset(tbl + final_len, 0, old_len - final_len);
+      t->length = final_len;
+    }
+    else {
+      size_t aligned = (fw_size + 15u) & ~(size_t)15u;
+      if (aligned <= MIME_FIRMWARE_MAX &&
+          final_len <= MIME_FIRMWARE_MAX - aligned) {
+        uint64_t old_pa = MIME_FIRMWARE_PHYS_BASE + t->offset;
+        uint64_t new_pa = MIME_FIRMWARE_PHYS_BASE + aligned;
+        if (aligned > fw_size)
+          memset(fw_ram + fw_size, 0, aligned - fw_size);
+        memcpy(fw_ram + aligned, rebuilt, final_len);
+        t->offset = (uint32_t)aligned;
+        t->length = final_len;
+        fw_size = aligned + final_len;
+        *fw_size_io = fw_size;
+        xsdt_repoint(fw, fw_ram, fw_size, old_pa, new_pa);
+      }
+    }
+    free(rebuilt);
+    free(orig_uids);
   }
 }
 #endif
@@ -726,7 +837,8 @@ bool mime_vm_init_boot(MimeVm *vm)
     free(vm->firmware);
     vm->firmware = nullptr;
 #if defined(__linux__) && defined(__x86_64__)
-    patch_madt_apic_ids(vm, vm->ram + MIME_LAYOUT_FIRMWARE, vm->firmware_size);
+    patch_madt_apic_ids(vm, vm->ram + MIME_LAYOUT_FIRMWARE,
+                        &vm->firmware_size);
     init_bios_rom(vm, vm->ram + MIME_LAYOUT_FIRMWARE, vm->firmware_size);
 #endif
     boot->firmware_phys = MIME_RAM_BASE + MIME_LAYOUT_FIRMWARE;
@@ -741,7 +853,8 @@ bool mime_vm_init_boot(MimeVm *vm)
       memcpy(boot->monitor_edid,
              (const uint8_t *)firmware + firmware->edid_offset,
              firmware->edid_length);
-      boot->monitor_edid_size = firmware->edid_length;
+      boot->monitor_edid_size = mime_firmware_sanitize_edid(
+          boot->monitor_edid, firmware->edid_length);
       uint64_t list_at =
           ((uint64_t)firmware->edid_offset + firmware->edid_length + 3ull) &
           ~3ull;
@@ -754,8 +867,20 @@ bool mime_vm_init_boot(MimeVm *vm)
           if (list_at + sizeof(MimeFirmwareEdids) +
                   (uint64_t)n * sizeof(MimeBootEdid) <=
               boot->firmware_size) {
-            memcpy(boot->monitor_edids, el->entries, n * sizeof(MimeBootEdid));
-            boot->monitor_edid_count = n;
+            uint32_t out_n = 0;
+            for (uint32_t j = 0; j < n; j++) {
+              MimeBootEdid tmp = el->entries[j];
+              uint32_t sz = mime_firmware_sanitize_edid(tmp.data, tmp.size);
+              if (!sz)
+                continue;
+              tmp.size = sz;
+              char norm[32] = {};
+              mime_firmware_normalize_connector(tmp.connector, norm,
+                                                sizeof(norm));
+              mime_strlcpy(tmp.connector, norm, sizeof(tmp.connector));
+              boot->monitor_edids[out_n++] = tmp;
+            }
+            boot->monitor_edid_count = out_n;
           }
         }
       }
@@ -766,13 +891,7 @@ bool mime_vm_init_boot(MimeVm *vm)
 #endif
 #endif
     mime_strlcpy(boot->system_root, "C:\\Windows", sizeof(boot->system_root));
-    char feature_cache[MIME_PATH_MAX];
-    mime_path_join(feature_cache, sizeof(feature_cache), vm->paths->cache,
-                   "features");
-    mime_mkdir_p(feature_cache, 0755);
-    if (!mime_paths_to_guest(vm->paths, feature_cache, boot->feature_cache,
-                             sizeof(boot->feature_cache)))
-      boot->feature_cache[0] = 0;
+    boot->feature_cache[0] = 0;
     char roots[MIME_PATH_MAX];
     mime_path_join(roots, sizeof(roots), vm->paths->cache, "roots.pem");
     if (access(roots, R_OK) == 0 &&

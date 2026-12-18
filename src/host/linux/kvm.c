@@ -58,9 +58,11 @@
 #define EFER_NXE (1ull << 11)
 
 enum {
-    SLOT_RAM = 0,
-    SLOT_ROM = 1,
-    SLOT_FIRST_WINDOW = 2,
+  SLOT_RAM = 0,
+  SLOT_ROM = 1,
+  SLOT_BIOS_ROM = 2,
+  SLOT_LOW_BDA = 3,
+  SLOT_FIRST_WINDOW = 4,
 };
 
 static int g_vcpu_mmap_size;
@@ -356,10 +358,96 @@ static uint8_t detect_bus_type(const char *sysdir, const char *base,
   if (strstr(sysdir, "/ata"))
     return 0x0B;
   if (strstr(sysdir, "/virtio") || strncmp(base, "vd", 2) == 0)
-    return 0x0E;
+    return 0x0B;
   if (strstr(sysdir, "/scsi") || strstr(sysdir, "/target"))
     return 0x01;
   return 0x0B;
+}
+
+static bool probe_by_id_serial(const char *sysdir, char *dst, size_t cap)
+{
+  char p[PATH_MAX + 64];
+  char devtxt[32];
+  unsigned maj = 0;
+  unsigned min = 0;
+  snprintf(p, sizeof(p), "%s/dev", sysdir);
+  if (!read_sysfs_str(p, devtxt, sizeof(devtxt)) ||
+      sscanf(devtxt, "%u:%u", &maj, &min) != 2)
+    return false;
+  dev_t target = makedev(maj, min);
+  DIR *d = opendir("/dev/disk/by-id");
+  if (!d)
+    return false;
+  bool found = false;
+  struct dirent *e;
+  while ((e = readdir(d))) {
+    const char *name = e->d_name;
+    if (name[0] == '.' || strstr(name, "-part"))
+      continue;
+    size_t plen = 0;
+    bool is_virtio = false;
+    bool is_nvme = false;
+    if (strncmp(name, "nvme-", 5) == 0 && strncmp(name, "nvme-eui.", 9) != 0) {
+      plen = 5;
+      is_nvme = true;
+    }
+    else if (strncmp(name, "ata-", 4) == 0) {
+      plen = 4;
+    }
+    else if (strncmp(name, "scsi-", 5) == 0) {
+      plen = 5;
+    }
+    else if (strncmp(name, "usb-", 4) == 0) {
+      plen = 4;
+    }
+    else if (strncmp(name, "virtio-", 7) == 0) {
+      plen = 7;
+      is_virtio = true;
+    }
+    else {
+      continue;
+    }
+    char full[PATH_MAX];
+    snprintf(full, sizeof(full), "/dev/disk/by-id/%s", name);
+    struct stat st;
+    if (stat(full, &st) != 0 || !S_ISBLK(st.st_mode) || st.st_rdev != target)
+      continue;
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", name + plen);
+    char *ser = buf;
+    if (!is_virtio) {
+      if (is_nvme) {
+        char *u = strrchr(buf, '_');
+        size_t tail_len = u ? strlen(u + 1) : 0;
+        if (u && tail_len > 0 && tail_len <= 3) {
+          bool all_digits = true;
+          for (char *q = u + 1; *q; q++) {
+            if (*q < '0' || *q > '9') {
+              all_digits = false;
+              break;
+            }
+          }
+          if (all_digits && strchr(buf, '_') != u)
+            *u = 0;
+        }
+      }
+      char *sep = strrchr(buf, '_');
+      if (!sep || !sep[1])
+        continue;
+      ser = sep + 1;
+    }
+    size_t slen = strlen(ser);
+    if (slen < 4)
+      continue;
+    if (slen >= cap)
+      slen = cap - 1;
+    memcpy(dst, ser, slen);
+    dst[slen] = 0;
+    found = true;
+    break;
+  }
+  closedir(d);
+  return found;
 }
 
 static bool fill_drive_from_sysdir(const char *sysdir, MimeBootDrive *out)
@@ -402,6 +490,8 @@ static bool fill_drive_from_sysdir(const char *sysdir, MimeBootDrive *out)
             }
         }
     }
+    if (!out->serial[0])
+      probe_by_id_serial(sysdir, out->serial, sizeof(out->serial));
     snprintf(p, sizeof(p), "%s/device/firmware_rev", sysdir);
     if (!read_sysfs_str(p, out->firmware, sizeof(out->firmware))) {
         snprintf(p, sizeof(p), "%s/device/rev", sysdir);
@@ -587,7 +677,7 @@ void mime_host_drive_info(const char *path, MimeBootDrive *out)
     }
     return;
   }
-  out->bus_type = 0x0E;
+  out->bus_type = 0x0B;
 }
 
 void mime_host_sb_vars(uint8_t *ram, uint64_t ram_base,
@@ -1308,6 +1398,11 @@ static void detect_host_vbs_policy(MimeVm *vm)
 {
   mime_hv_init(vm);
   bool has_uefi = access("/sys/firmware/efi", F_OK) == 0;
+  uint8_t sb = 0;
+  static const char *sb_path =
+      "/sys/firmware/efi/efivars/"
+      "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+  bool has_sb = has_uefi && read_efivar_u8(sb_path, &sb) && sb == 1u;
   uint64_t tpm_ver = 0;
   bool has_tpm2 =
       read_sysfs_u64("/sys/class/tpm/tpm0/tpm_version_major", 10, &tpm_ver) &&
@@ -1329,7 +1424,7 @@ static void detect_host_vbs_policy(MimeVm *vm)
   }
   if (!vm->hv_phys_bits)
     vm->hv_phys_bits = 40u;
-  vm->hv_vbs_active = has_uefi && has_tpm2 && has_slat;
+  vm->hv_vbs_active = has_uefi && has_sb && has_tpm2 && has_slat;
 }
 
 static bool load_cpuid(MimeVm *vm)
@@ -1362,6 +1457,7 @@ static bool load_cpuid(MimeVm *vm)
     if (ov != MIME_CPU_VENDOR_OTHER)
       g_vendor = ov;
   }
+  vm->hv_is_amd = vendor_is_amd_like();
 
   compute_guest_topology(vm);
   g_enable_pmu = read_sysfs_flag("/sys/module/kvm/parameters/enable_pmu");
@@ -1386,17 +1482,20 @@ static bool load_cpuid(MimeVm *vm)
       }
     }
   }
-  if (vendor_is_intel() && g_enable_pmu) {
+  bool kvm_arch_lbr = false;
+  if (vendor_is_intel()) {
     uint32_t h0[4] = {}, h7[4] = {};
     host_cpuid(0, 0, h0);
     if (h0[0] >= 7u) {
       host_cpuid(7, 0, h7);
-      for (uint32_t j = 0; j < g_cpuid->nent; j++) {
-        if (g_cpuid->entries[j].function == 7u &&
-            g_cpuid->entries[j].index == 0u) {
-          g_intel_arch_lbr =
-              ((g_cpuid->entries[j].edx & h7[3]) & (1u << 19)) != 0;
-          break;
+      g_intel_arch_lbr = (h7[3] & (1u << 19)) != 0;
+      if (g_intel_arch_lbr && g_enable_pmu) {
+        for (uint32_t j = 0; j < g_cpuid->nent; j++) {
+          if (g_cpuid->entries[j].function == 7u &&
+              g_cpuid->entries[j].index == 0u) {
+            kvm_arch_lbr = (g_cpuid->entries[j].edx & (1u << 19)) != 0;
+            break;
+          }
         }
       }
     }
@@ -1428,7 +1527,7 @@ static bool load_cpuid(MimeVm *vm)
     }
     if (vendor_is_amd_like() && e->function == 0x80000026u)
       continue;
-    if (e->function == 0x1Cu && (!vendor_is_intel() || !g_intel_arch_lbr))
+    if (e->function == 0x1Cu && (!vendor_is_intel() || !kvm_arch_lbr))
       continue;
     if (e->function == 0x80000000u) {
       host_cpuid(0x80000000u, 0, host);
@@ -1487,8 +1586,8 @@ static bool load_cpuid(MimeVm *vm)
       e->ecx &= host[2];
       e->edx &= host[3];
       if (e->index == 0) {
-        g_intel_waitpkg =
-            vendor_is_intel_like() && (e->ecx & (1u << 5)) != 0;
+        e->ecx &= ~(1u << 5);
+        g_intel_waitpkg = false;
         if (vendor_is_intel() && !g_enable_pmu)
           e->edx &= ~(1u << 19);
       }
@@ -1507,7 +1606,7 @@ static bool load_cpuid(MimeVm *vm)
           top_std = 0xAu;
       }
     }
-    if (vendor_is_intel() && e->function == 0x1Cu && g_intel_arch_lbr) {
+    if (vendor_is_intel() && e->function == 0x1Cu && kvm_arch_lbr) {
       host_cpuid(0x1Cu, 0, host);
       e->eax &= host[0];
       e->ebx &= host[1];
@@ -1829,10 +1928,14 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
     int max_vcpus = ioctl(vm->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_MAX_VCPUS);
     if (max_vcpus > 0 && vm->vcpu_count > (uint32_t)max_vcpus)
         vm->vcpu_count = (uint32_t)max_vcpus;
-    if (!ioctl(vm->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_SYNC_REGS)) {
-        mime_error("kvm lacks KVM_CAP_SYNC_REGS");
-        return false;
+    int sync_caps = ioctl(vm->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_SYNC_REGS);
+    if (!sync_caps) {
+      mime_error("kvm lacks KVM_CAP_SYNC_REGS");
+      return false;
     }
+#ifdef KVM_SYNC_X86_SREGS
+    vm->sync_sregs = (sync_caps & KVM_SYNC_X86_SREGS) != 0;
+#endif
     /* intel needs these pages for its real mode emulation, unused by a guest starting in long mode. */
     ioctl(vm->vm_fd, KVM_SET_TSS_ADDR, 0xFFFBD000ul);
     uint64_t identity = 0xFFFBC000ull;
@@ -1935,8 +2038,41 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
     sigemptyset(&sa.sa_mask);
     sigaction(KICK_SIGNAL, &sa, nullptr);
 
-    if (!mime_vm_init_boot(vm) || !mime_pci_init(vm))
-        return false;
+  if (!mime_vm_init_boot(vm))
+    return false;
+  vm->low_bda_slot = mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (vm->low_bda_slot != MAP_FAILED) {
+    madvise(vm->low_bda_slot, 0x1000, MADV_DONTDUMP);
+    if (!set_slot(vm, SLOT_LOW_BDA, 0x0ull, 0x1000ull, vm->low_bda_slot,
+                  true)) {
+      munmap(vm->low_bda_slot, 0x1000);
+      vm->low_bda_slot = nullptr;
+    }
+  }
+  else {
+    vm->low_bda_slot = nullptr;
+  }
+  if (vm->bios_rom_ready) {
+    vm->bios_rom_slot = mmap(nullptr, sizeof(vm->bios_rom),
+                             PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (vm->bios_rom_slot != MAP_FAILED) {
+      memcpy(vm->bios_rom_slot, vm->bios_rom, sizeof(vm->bios_rom));
+      madvise(vm->bios_rom_slot, sizeof(vm->bios_rom), MADV_DONTDUMP);
+      if (!set_slot(vm, SLOT_BIOS_ROM, 0xE0000ull, sizeof(vm->bios_rom),
+                    vm->bios_rom_slot, true)) {
+        munmap(vm->bios_rom_slot, sizeof(vm->bios_rom));
+        vm->bios_rom_slot = nullptr;
+      }
+    }
+    else {
+      vm->bios_rom_slot = nullptr;
+    }
+  }
+  if (!mime_pci_init(vm)) {
+    return false;
+  }
     vm->boot->irq_intid = MIME_X64_IRQ_VECTOR;
     vm->boot->memory_block_shift = transparent_huge_pages(vm) ? 21 : 12;
     vm->boot->swap_size = host_swap_size();
@@ -2004,12 +2140,31 @@ static bool exec_trap_is_canonical(uint64_t val)
   return ((int64_t)(val << 16) >> 16) == (int64_t)val;
 }
 
+static bool trap_park_other_vcpus(MimeVm *vm, uint32_t self_index);
+static void trap_unpark_other_vcpus(MimeVm *vm);
+
+static bool hv_gpa_in_ram(const MimeVm *vm, uint64_t gpa)
+{
+  if ((gpa & 0xFFFull) != 0 || gpa < MIME_RAM_BASE)
+    return false;
+  uint64_t off = gpa - MIME_RAM_BASE;
+  return off <= vm->ram_size && MIME_PAGE_SIZE <= vm->ram_size - off;
+}
+
+static bool hv_is_hypercall_gpa(const MimeVm *vm, uint64_t gpa)
+{
+  if (!__atomic_load_n(&vm->hv_hypercall_trap_active, __ATOMIC_ACQUIRE))
+    return false;
+  uint64_t hc = __atomic_load_n(&vm->hv_hypercall_gpa, __ATOMIC_ACQUIRE);
+  return hc != 0 && (gpa & ~0xFFFull) == hc;
+}
+
 static bool exec_trap_add_gpa(MimeVm *vm, uint64_t *sorted, uint32_t *count,
                               uint64_t gpa)
 {
-  if ((gpa & 0xFFFull) || gpa < MIME_RAM_BASE ||
-      gpa + MIME_PAGE_SIZE < gpa ||
-      gpa + MIME_PAGE_SIZE > MIME_RAM_BASE + vm->ram_size)
+  if (!hv_gpa_in_ram(vm, gpa))
+    return false;
+  if (hv_is_hypercall_gpa(vm, gpa))
     return false;
   for (uint32_t j = 0; j < *count; j++) {
     if (sorted[j] == gpa)
@@ -2052,9 +2207,14 @@ bool mime_vm_exec_trap_install(MimeVm *vm, uint64_t cfg_gpa, uint64_t cfg_len)
                        !exec_trap_is_canonical(cfg.cstar_target)))
     return false;
 
-  pthread_mutex_lock(&vm->exec_trap_lock);
+  pthread_mutex_lock(&vm->hv_lock);
+  if (!trap_park_other_vcpus(vm, UINT32_MAX)) {
+    pthread_mutex_unlock(&vm->hv_lock);
+    return false;
+  }
   if (__atomic_load_n(&vm->exec_trap_active, __ATOMIC_ACQUIRE)) {
-    pthread_mutex_unlock(&vm->exec_trap_lock);
+    trap_unpark_other_vcpus(vm);
+    pthread_mutex_unlock(&vm->hv_lock);
     return false;
   }
 
@@ -2069,7 +2229,8 @@ bool mime_vm_exec_trap_install(MimeVm *vm, uint64_t cfg_gpa, uint64_t cfg_len)
     vm->exec_trap_cstar_va = cfg.cstar_va;
     vm->exec_trap_cstar_target = cfg.cstar_target;
     __atomic_store_n(&vm->exec_trap_active, true, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&vm->exec_trap_lock);
+    trap_unpark_other_vcpus(vm);
+    pthread_mutex_unlock(&vm->hv_lock);
     return true;
   }
 
@@ -2077,19 +2238,22 @@ bool mime_vm_exec_trap_install(MimeVm *vm, uint64_t cfg_gpa, uint64_t cfg_len)
   uint32_t n = 0;
   for (uint32_t i = 0; i < cfg.page_count; i++) {
     if (!exec_trap_add_gpa(vm, sorted, &n, cfg.pages_gpa[i])) {
-      pthread_mutex_unlock(&vm->exec_trap_lock);
+      trap_unpark_other_vcpus(vm);
+      pthread_mutex_unlock(&vm->hv_lock);
       return false;
     }
   }
   if (!vm->lstar_msr_virt) {
     if (cfg.lstar_page_gpa &&
         !exec_trap_add_gpa(vm, sorted, &n, cfg.lstar_page_gpa)) {
-      pthread_mutex_unlock(&vm->exec_trap_lock);
+      trap_unpark_other_vcpus(vm);
+      pthread_mutex_unlock(&vm->hv_lock);
       return false;
     }
     if (cfg.cstar_page_gpa &&
         !exec_trap_add_gpa(vm, sorted, &n, cfg.cstar_page_gpa)) {
-      pthread_mutex_unlock(&vm->exec_trap_lock);
+      trap_unpark_other_vcpus(vm);
+      pthread_mutex_unlock(&vm->hv_lock);
       return false;
     }
   }
@@ -2105,7 +2269,8 @@ bool mime_vm_exec_trap_install(MimeVm *vm, uint64_t cfg_gpa, uint64_t cfg_len)
 
   uint8_t *shadow = malloc((size_t)n * MIME_PAGE_SIZE);
   if (!shadow) {
-    pthread_mutex_unlock(&vm->exec_trap_lock);
+    trap_unpark_other_vcpus(vm);
+    pthread_mutex_unlock(&vm->hv_lock);
     return false;
   }
   for (uint32_t i = 0; i < n; i++) {
@@ -2121,7 +2286,8 @@ bool mime_vm_exec_trap_install(MimeVm *vm, uint64_t cfg_gpa, uint64_t cfg_len)
     uint64_t tva = cfg.entries[i].target_va;
     if (!gva || !tva) {
       free(shadow);
-      pthread_mutex_unlock(&vm->exec_trap_lock);
+      trap_unpark_other_vcpus(vm);
+      pthread_mutex_unlock(&vm->hv_lock);
       return false;
     }
     vm->exec_trap_entries[i] = cfg.entries[i];
@@ -2140,7 +2306,8 @@ bool mime_vm_exec_trap_install(MimeVm *vm, uint64_t cfg_gpa, uint64_t cfg_len)
         placed = true;
         break;
       }
-      if (vm->exec_trap_entries[vm->exec_trap_hash[idx] - 1u].guest_va == gva) {
+      if (vm->exec_trap_entries[vm->exec_trap_hash[idx] - 1u].guest_va ==
+          gva) {
         vm->exec_trap_entries[vm->exec_trap_hash[idx] - 1u].target_va = tva;
         placed = true;
         break;
@@ -2148,7 +2315,8 @@ bool mime_vm_exec_trap_install(MimeVm *vm, uint64_t cfg_gpa, uint64_t cfg_len)
     }
     if (!placed) {
       free(shadow);
-      pthread_mutex_unlock(&vm->exec_trap_lock);
+      trap_unpark_other_vcpus(vm);
+      pthread_mutex_unlock(&vm->hv_lock);
       return false;
     }
   }
@@ -2181,12 +2349,83 @@ bool mime_vm_exec_trap_install(MimeVm *vm, uint64_t cfg_gpa, uint64_t cfg_len)
       vm->exec_trap_cstar_target = 0;
       vm->exec_trap_shadow = nullptr;
       free(shadow);
-      pthread_mutex_unlock(&vm->exec_trap_lock);
+      trap_unpark_other_vcpus(vm);
+      pthread_mutex_unlock(&vm->hv_lock);
       return false;
     }
   }
 
-  pthread_mutex_unlock(&vm->exec_trap_lock);
+  trap_unpark_other_vcpus(vm);
+  pthread_mutex_unlock(&vm->hv_lock);
+  return true;
+}
+
+bool mime_vm_hv_hypercall_transition(MimeVm *vm, uint64_t new_gpa,
+                                     uint64_t old_gpa, bool old_vtl_protected)
+{
+  if (!vm || !vm->ram)
+    return false;
+  if (new_gpa && !hv_gpa_in_ram(vm, new_gpa))
+    return false;
+  if (old_gpa && !hv_gpa_in_ram(vm, old_gpa))
+    return false;
+
+  bool parked = trap_park_other_vcpus(vm, UINT32_MAX);
+  if (!parked) {
+    if (new_gpa || !vm->stopping)
+      return false;
+    pthread_mutex_lock(&vm->exec_trap_lock);
+    for (uint32_t i = 0; i < vm->vcpu_count; i++) {
+      if (__atomic_load_n(&vm->vcpus[i].running, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_unlock(&vm->exec_trap_lock);
+        return false;
+      }
+    }
+  }
+
+  if (new_gpa && __atomic_load_n(&vm->exec_trap_active, __ATOMIC_ACQUIRE) &&
+      exec_trap_find_page(vm, new_gpa) >= 0) {
+    if (parked)
+      trap_unpark_other_vcpus(vm);
+    else
+      pthread_mutex_unlock(&vm->exec_trap_lock);
+    return false;
+  }
+
+  if (old_gpa && old_gpa != new_gpa) {
+    int prot = old_vtl_protected ? PROT_READ : (PROT_READ | PROT_WRITE);
+    if (mprotect(vm->ram + (old_gpa - MIME_RAM_BASE), MIME_PAGE_SIZE, prot) !=
+        0) {
+      if (parked)
+        trap_unpark_other_vcpus(vm);
+      else
+        pthread_mutex_unlock(&vm->exec_trap_lock);
+      return false;
+    }
+  }
+  if (new_gpa) {
+    if (mprotect(vm->ram + (new_gpa - MIME_RAM_BASE), MIME_PAGE_SIZE,
+                 PROT_NONE) != 0) {
+      if (old_gpa && old_gpa != new_gpa) {
+        mprotect(vm->ram + (old_gpa - MIME_RAM_BASE), MIME_PAGE_SIZE,
+                 PROT_NONE);
+      }
+      if (parked)
+        trap_unpark_other_vcpus(vm);
+      else
+        pthread_mutex_unlock(&vm->exec_trap_lock);
+      return false;
+    }
+  }
+
+  __atomic_store_n(&vm->hv_hypercall_gpa, new_gpa, __ATOMIC_RELEASE);
+  __atomic_store_n(&vm->hv_hypercall_trap_active, new_gpa != 0,
+                   __ATOMIC_RELEASE);
+
+  if (parked)
+    trap_unpark_other_vcpus(vm);
+  else
+    pthread_mutex_unlock(&vm->exec_trap_lock);
   return true;
 }
 
@@ -2197,12 +2436,19 @@ bool mime_vm_vtl_protect(MimeVm *vm, uint64_t gpa, uint64_t len, bool writable)
   if (gpa < MIME_RAM_BASE || gpa + len < gpa ||
       gpa + len > MIME_RAM_BASE + vm->ram_size)
     return false;
-  if (mime_vm_is_exec_trap_gpa(vm, gpa, len)) {
+  uint64_t hc_gpa = __atomic_load_n(&vm->hv_hypercall_trap_active,
+                                    __ATOMIC_ACQUIRE)
+                        ? __atomic_load_n(&vm->hv_hypercall_gpa,
+                                          __ATOMIC_ACQUIRE)
+                        : 0;
+  bool has_hc = hc_gpa && hc_gpa >= gpa && hc_gpa < gpa + len;
+  if (mime_vm_is_exec_trap_gpa(vm, gpa, len) || has_hc) {
     uint64_t off = 0;
     int prot = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
     while (off < len) {
       uint64_t p = gpa + off;
-      if (!mime_vm_is_exec_trap_gpa(vm, p, MIME_PAGE_SIZE)) {
+      if (!mime_vm_is_exec_trap_gpa(vm, p, MIME_PAGE_SIZE) &&
+          (!has_hc || p != hc_gpa)) {
         if (mprotect(vm->ram + (p - MIME_RAM_BASE), MIME_PAGE_SIZE, prot) != 0)
           return false;
       }
@@ -2319,6 +2565,14 @@ void mime_vm_destroy(MimeVm *vm)
     }
     pthread_cond_destroy(&vm->exec_trap_cond);
     pthread_mutex_destroy(&vm->exec_trap_lock);
+    if (vm->bios_rom_slot && vm->bios_rom_slot != MAP_FAILED) {
+      munmap(vm->bios_rom_slot, sizeof(vm->bios_rom));
+      vm->bios_rom_slot = nullptr;
+    }
+    if (vm->low_bda_slot && vm->low_bda_slot != MAP_FAILED) {
+      munmap(vm->low_bda_slot, 0x1000);
+      vm->low_bda_slot = nullptr;
+    }
     if (vm->ram)
         munmap(vm->ram, vm->ram_size);
     mime_pci_destroy(vm);
@@ -2555,23 +2809,23 @@ static void set_entry_regs(MimeVcpu *vcpu, uint64_t pc, uint64_t arg, uint64_t s
     vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
 }
 
-static void handle_hv_io(MimeVcpu *vcpu)
+static void dispatch_hv_call(MimeVcpu *vcpu, uint32_t kind)
 {
   struct kvm_run *run = vcpu->run;
   if (!vcpu->vm->hv_vbs_active)
     return;
   struct kvm_regs *r = &run->s.regs.regs;
   uint64_t control = r->rcx;
-  if (run->io.size == 2)
+  if (kind == 1u)
     control = MIME_HV_CALL_VTL_CALL | MIME_HV_FAST;
-  else if (run->io.size == 4)
+  else if (kind == 2u)
     control = MIME_HV_CALL_VTL_RETURN | MIME_HV_FAST;
 
   uint64_t rdx_val = r->rdx;
   uint64_t r8_val = r->r8;
   uint64_t rax_out = 0;
   bool xmm_dirty = false;
-  if (run->io.size == 1 && (control & MIME_HV_FAST)) {
+  if (kind == 0u && (control & MIME_HV_FAST)) {
     uint8_t *xbuf = calloc(1, g_xsave_size);
     uint8_t xmm[6][16] = {};
     bool have_xsave = false;
@@ -2606,14 +2860,47 @@ static void handle_hv_io(MimeVcpu *vcpu)
   run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
 }
 
+static void handle_hv_io(MimeVcpu *vcpu)
+{
+  uint32_t kind = 0u;
+  if (vcpu->run->io.size == 2)
+    kind = 1u;
+  else if (vcpu->run->io.size == 4)
+    kind = 2u;
+  dispatch_hv_call(vcpu, kind);
+}
+
+static const uint8_t *kvm_phys_read(MimeVm *vm, uint64_t gpa, size_t len)
+{
+  if (!len)
+    return nullptr;
+  if (__atomic_load_n(&vm->hv_hypercall_trap_active, __ATOMIC_ACQUIRE)) {
+    uint64_t hc = __atomic_load_n(&vm->hv_hypercall_gpa, __ATOMIC_ACQUIRE);
+    uint64_t end = gpa + len;
+    if (hc && end >= gpa) {
+      uint64_t first = gpa & ~0xFFFull;
+      uint64_t last = (end - 1ull) & ~0xFFFull;
+      if (hc >= first && hc <= last) {
+        const uint8_t *shadow =
+            __atomic_load_n(&vm->hv_hypercall_shadow, __ATOMIC_ACQUIRE);
+        uint64_t off = gpa & 0xFFFull;
+        if (first != last || !shadow || len > MIME_PAGE_SIZE - off)
+          return nullptr;
+        return shadow + off;
+      }
+    }
+  }
+  return mime_vm_phys(vm, gpa, len);
+}
+
 static bool kvm_va_to_gpa(MimeVm *vm, uint64_t cr3, uint64_t va,
                           uint64_t *gpa_out)
 {
   uint64_t table = cr3 & 0x000FFFFFFFFFF000ull;
   for (int level = 0; level < 4; level++) {
     int shift = 39 - 9 * level;
-    uint64_t *entry =
-        mime_vm_phys(vm, table + ((va >> shift) & 0x1FFull) * 8ull, 8);
+    uint64_t pte_gpa = table + ((va >> shift) & 0x1FFull) * 8ull;
+    const uint64_t *entry = (const uint64_t *)kvm_phys_read(vm, pte_gpa, 8);
     if (!entry || !(*entry & 1ull))
       return false;
     if (level == 3 || ((level == 1 || level == 2) && (*entry & (1ull << 7)))) {
@@ -2636,8 +2923,8 @@ static bool kvm_va_to_gpa_ex(MimeVm *vm, const struct kvm_sregs *sregs,
   bool wp = (sregs->cr0 & (1ull << 16)) != 0;
   for (int level = 0; level < 4; level++) {
     int shift = 39 - 9 * level;
-    uint64_t *entry =
-        mime_vm_phys(vm, table + ((va >> shift) & 0x1FFull) * 8ull, 8);
+    uint64_t pte_gpa = table + ((va >> shift) & 0x1FFull) * 8ull;
+    const uint64_t *entry = (const uint64_t *)kvm_phys_read(vm, pte_gpa, 8);
     if (!entry || !(*entry & 1ull))
       return false;
     can_write &= ((*entry & (1ull << 1)) != 0);
@@ -2656,39 +2943,61 @@ static bool kvm_va_to_gpa_ex(MimeVm *vm, const struct kvm_sregs *sregs,
   return false;
 }
 
-static bool kvm_read_guest_u64(MimeVm *vm, uint64_t cr3, uint64_t va,
-                               uint64_t *out)
+static bool kvm_read_guest_u64_ex(MimeVm *vm, uint64_t cr3, uint64_t va,
+                                  uint64_t *out, uint64_t *fault_va_out)
 {
   uint8_t bytes[8] = {};
   for (uint64_t off = 0; off < sizeof(bytes); off++) {
     uint64_t gpa = 0;
-    if (!kvm_va_to_gpa(vm, cr3, va + off, &gpa))
+    if (!kvm_va_to_gpa(vm, cr3, va + off, &gpa)) {
+      if (fault_va_out)
+        *fault_va_out = va + off;
       return false;
-    uint8_t *p = mime_vm_phys(vm, gpa, 1);
-    if (!p)
+    }
+    const uint8_t *p = kvm_phys_read(vm, gpa, 1);
+    if (!p) {
+      if (fault_va_out)
+        *fault_va_out = va + off;
       return false;
+    }
     bytes[off] = *p;
   }
   memcpy(out, bytes, sizeof(*out));
   return true;
 }
 
+static bool kvm_read_guest_u64(MimeVm *vm, uint64_t cr3, uint64_t va,
+                               uint64_t *out)
+{
+  return kvm_read_guest_u64_ex(vm, cr3, va, out, nullptr);
+}
+
 bool mime_vcpu_vtl_call_allowed(MimeVcpu *vcpu)
 {
   MimeVm *vm = vcpu->vm;
-  if (!vm->hv_hypercall_gpa || !vm->hv_kernel_text_start ||
+  uint64_t hv_gpa = __atomic_load_n(&vm->hv_hypercall_gpa, __ATOMIC_ACQUIRE);
+  if (!hv_gpa || !vm->hv_kernel_text_start ||
       vm->hv_kernel_text_end <= vm->hv_kernel_text_start)
     return false;
   struct kvm_sregs sregs = {};
   if (ioctl(vcpu->fd, KVM_GET_SREGS, &sregs) != 0)
     return false;
-  if ((sregs.cs.selector & 3u) != 0u || vcpu->run->io.size != 2u)
+  if ((sregs.cs.selector & 3u) != 0u)
+    return false;
+  bool from_trap =
+      __atomic_load_n(&vm->hv_hypercall_trap_active, __ATOMIC_ACQUIRE);
+  if (!from_trap &&
+      (vcpu->run->exit_reason != KVM_EXIT_IO || vcpu->run->io.size != 2u))
     return false;
   uint64_t rip = vcpu->run->s.regs.regs.rip;
   uint64_t rip_gpa = 0;
-  uint64_t want = vm->hv_hypercall_gpa + MIME_HV_VTL_CALL_OFFSET;
-  if (!kvm_va_to_gpa(vm, sregs.cr3, rip, &rip_gpa) ||
-      (rip_gpa != want && rip_gpa != want + 3ull))
+  uint64_t want = hv_gpa + MIME_HV_VTL_CALL_OFFSET;
+  if (!kvm_va_to_gpa(vm, sregs.cr3, rip, &rip_gpa))
+    return false;
+  bool rip_ok = rip_gpa == want ||
+                (!from_trap && vcpu->run->exit_reason == KVM_EXIT_IO &&
+                 rip_gpa == want + 3ull);
+  if (!rip_ok)
     return false;
   uint64_t ret_va = 0;
   if (!kvm_read_guest_u64(vm, sregs.cr3, vcpu->run->s.regs.regs.rsp, &ret_va))
@@ -2752,7 +3061,7 @@ static bool decode_hvci_fault_va(MimeVm *vm, const struct kvm_sregs *sregs,
     uint64_t gpa = 0;
     if (!kvm_va_to_gpa(vm, sregs->cr3, r->rip + len, &gpa))
       break;
-    uint8_t *p = mime_vm_phys(vm, gpa, 1);
+    const uint8_t *p = kvm_phys_read(vm, gpa, 1);
     if (!p)
       break;
     code[len++] = *p;
@@ -2986,8 +3295,32 @@ static inline uint64_t exec_trap_lookup(const MimeVm *vm, uint64_t rip)
   return 0;
 }
 
-static bool exec_trap_read_guest_va(MimeVm *vm, uint64_t cr3, uint64_t va,
-                                    uint8_t *out, size_t len)
+static bool shadow_page_matches(const MimeVm *vm, uint64_t shadow_gpa,
+                                uint64_t gpa)
+{
+  if (shadow_gpa)
+    return (gpa & ~0xFFFull) == shadow_gpa;
+  return exec_trap_find_page(vm, gpa) >= 0;
+}
+
+static const uint8_t *shadow_phys_read(MimeVm *vm, uint64_t shadow_gpa,
+                                       const uint8_t *shadow_page,
+                                       uint64_t gpa, size_t len)
+{
+  if (!len)
+    return nullptr;
+  if (shadow_gpa && (gpa & ~0xFFFull) == shadow_gpa) {
+    uint64_t off = gpa & 0xFFFull;
+    if (!shadow_page || len > MIME_PAGE_SIZE - off)
+      return nullptr;
+    return shadow_page + off;
+  }
+  return kvm_phys_read(vm, gpa, len);
+}
+
+static bool shadow_read_guest_va(MimeVm *vm, uint64_t cr3, uint64_t va,
+                                 uint8_t *out, size_t len, uint64_t shadow_gpa,
+                                 const uint8_t *shadow_page)
 {
   size_t done = 0;
   while (done < len) {
@@ -2998,7 +3331,8 @@ static bool exec_trap_read_guest_va(MimeVm *vm, uint64_t cr3, uint64_t va,
     size_t chunk = (size_t)(MIME_PAGE_SIZE - (cur & (MIME_PAGE_SIZE - 1u)));
     if (chunk > len - done)
       chunk = len - done;
-    const uint8_t *src = mime_vm_phys(vm, gpa, chunk);
+    const uint8_t *src =
+        shadow_phys_read(vm, shadow_gpa, shadow_page, gpa, chunk);
     if (!src)
       return false;
     memcpy(out + done, src, chunk);
@@ -3007,25 +3341,33 @@ static bool exec_trap_read_guest_va(MimeVm *vm, uint64_t cr3, uint64_t va,
   return true;
 }
 
+static bool inject_exception(MimeVcpu *vcpu, uint8_t nr, bool has_err,
+                             uint32_t err)
+{
+  struct kvm_vcpu_events ev = {};
+  if (ioctl(vcpu->fd, KVM_GET_VCPU_EVENTS, &ev) != 0)
+    return false;
+  ev.exception.injected = 1;
+  ev.exception.nr = nr;
+  ev.exception.has_error_code = has_err ? 1 : 0;
+  ev.exception.error_code = has_err ? err : 0;
+  return ioctl(vcpu->fd, KVM_SET_VCPU_EVENTS, &ev) == 0;
+}
+
 static bool exec_trap_inject_write_pf(MimeVcpu *vcpu, struct kvm_sregs *sregs,
                                       uint64_t fault_va)
 {
   sregs->cr2 = fault_va;
   if (ioctl(vcpu->fd, KVM_SET_SREGS, sregs) != 0)
     return false;
-  struct kvm_vcpu_events ev = {};
-  if (ioctl(vcpu->fd, KVM_GET_VCPU_EVENTS, &ev) != 0)
-    return false;
-  ev.exception.injected = 1;
-  ev.exception.nr = 14;
-  ev.exception.has_error_code = 1;
-  ev.exception.error_code = 0x3u | ((sregs->cs.selector & 3u) ? 0x4u : 0u);
-  return ioctl(vcpu->fd, KVM_SET_VCPU_EVENTS, &ev) == 0;
+  uint32_t err = 0x3u | ((sregs->cs.selector & 3u) ? 0x4u : 0u);
+  return inject_exception(vcpu, 14u, true, err);
 }
 
-static bool exec_trap_emulate_read(MimeVcpu *vcpu, const struct kvm_sregs *sregs,
-                                   struct kvm_regs *r, uint64_t *fault_va_out,
-                                   bool *is_write_out)
+static bool emulate_shadow_read(MimeVcpu *vcpu, const struct kvm_sregs *sregs,
+                                struct kvm_regs *r, uint64_t shadow_gpa,
+                                const uint8_t *shadow_page,
+                                uint64_t *fault_va_out, bool *is_write_out)
 {
   MimeVm *vm = vcpu->vm;
   uint8_t code[15] = {};
@@ -3034,7 +3376,7 @@ static bool exec_trap_emulate_read(MimeVcpu *vcpu, const struct kvm_sregs *sregs
     uint64_t gpa = 0;
     if (!kvm_va_to_gpa(vm, sregs->cr3, r->rip + len, &gpa))
       break;
-    const uint8_t *p = mime_vm_phys(vm, gpa, 1);
+    const uint8_t *p = kvm_phys_read(vm, gpa, 1);
     if (!p)
       break;
     code[len++] = *p;
@@ -3098,7 +3440,9 @@ static bool exec_trap_emulate_read(MimeVcpu *vcpu, const struct kvm_sregs *sregs
     uint64_t dst_va = dst_off;
     uint64_t dst_gpa = 0;
     if (kvm_va_to_gpa(vm, sregs->cr3, dst_va, &dst_gpa) &&
-        (exec_trap_find_page(vm, dst_gpa) >= 0 ||
+        (shadow_page_matches(vm, shadow_gpa, dst_gpa) ||
+         hv_is_hypercall_gpa(vm, dst_gpa) ||
+         mime_vm_is_exec_trap_gpa(vm, dst_gpa, 1) ||
          mime_hv_is_gpa_protected(vm, dst_gpa, 1))) {
       *fault_va_out = dst_va;
       *is_write_out = true;
@@ -3118,6 +3462,8 @@ static bool exec_trap_emulate_read(MimeVcpu *vcpu, const struct kvm_sregs *sregs
     if (!kvm_va_to_gpa_ex(vm, sregs, src_va, false, &src_gpa) ||
         !kvm_va_to_gpa_ex(vm, sregs, dst_va, true, &dst_gpa))
       return false;
+    if (!shadow_page_matches(vm, shadow_gpa, src_gpa))
+      return false;
     size_t src_rem = MIME_PAGE_SIZE - (size_t)(src_va & (MIME_PAGE_SIZE - 1u));
     size_t dst_rem = MIME_PAGE_SIZE - (size_t)(dst_va & (MIME_PAGE_SIZE - 1u));
     size_t max_bytes = src_rem < dst_rem ? src_rem : dst_rem;
@@ -3132,7 +3478,8 @@ static bool exec_trap_emulate_read(MimeVcpu *vcpu, const struct kvm_sregs *sregs
       *is_write_out = true;
       return false;
     }
-    const uint8_t *sp = mime_vm_phys(vm, src_gpa, bytes);
+    const uint8_t *sp =
+        shadow_phys_read(vm, shadow_gpa, shadow_page, src_gpa, bytes);
     uint8_t *dp = mime_vm_phys_write(vm, dst_gpa, bytes);
     if (!sp || !dp)
       return false;
@@ -3290,11 +3637,13 @@ static bool exec_trap_emulate_read(MimeVcpu *vcpu, const struct kvm_sregs *sregs
   if (!kvm_va_to_gpa_ex(vm, sregs, va, false, &gpa) ||
       !kvm_va_to_gpa_ex(vm, sregs, va + load_sz - 1u, false, &gpa_end))
     return false;
-  if (exec_trap_find_page(vm, gpa) < 0 && exec_trap_find_page(vm, gpa_end) < 0)
+  if (!shadow_page_matches(vm, shadow_gpa, gpa) &&
+      !shadow_page_matches(vm, shadow_gpa, gpa_end))
     return false;
 
   uint8_t buf[8] = {};
-  if (!exec_trap_read_guest_va(vm, sregs->cr3, va, buf, load_sz))
+  if (!shadow_read_guest_va(vm, sregs->cr3, va, buf, load_sz, shadow_gpa,
+                            shadow_page))
     return false;
   uint64_t val = 0;
   memcpy(&val, buf, load_sz);
@@ -3322,6 +3671,72 @@ static bool exec_trap_emulate_read(MimeVcpu *vcpu, const struct kvm_sregs *sregs
   return true;
 }
 
+static bool handle_io(MimeVcpu *vcpu);
+
+static void handle_mmio(MimeVcpu *vcpu)
+{
+  MimeVm *vm = vcpu->vm;
+  if (mime_pci_mmio(vm, vcpu->run->mmio.phys_addr, vcpu->run->mmio.len,
+                    vcpu->run->mmio.is_write, vcpu->run->mmio.data))
+    return;
+  if (mime_tpm_mmio(vm, vcpu->run->mmio.phys_addr, vcpu->run->mmio.len,
+                    vcpu->run->mmio.is_write, vcpu->run->mmio.data))
+    return;
+  if (mime_platform_mmio(vm, vcpu->run->mmio.phys_addr, vcpu->run->mmio.len,
+                         vcpu->run->mmio.is_write, vcpu->run->mmio.data))
+    return;
+  if (!vcpu->run->mmio.is_write)
+    memset(vcpu->run->mmio.data, 0xFF, sizeof(vcpu->run->mmio.data));
+}
+
+static bool trap_park_other_vcpus(MimeVm *vm, uint32_t self_index)
+{
+  pthread_mutex_lock(&vm->exec_trap_lock);
+  while (__atomic_load_n(&vm->exec_trap_park_req, __ATOMIC_ACQUIRE) &&
+         !vm->stopping)
+    pthread_cond_wait(&vm->exec_trap_cond, &vm->exec_trap_lock);
+  if (vm->stopping) {
+    pthread_mutex_unlock(&vm->exec_trap_lock);
+    return false;
+  }
+  __atomic_store_n(&vm->exec_trap_park_req, 1u, __ATOMIC_SEQ_CST);
+  for (;;) {
+    bool any_running = false;
+    for (uint32_t i = 0; i < vm->vcpu_count; i++) {
+      if (i == self_index)
+        continue;
+      if (__atomic_load_n(&vm->vcpus[i].running, __ATOMIC_SEQ_CST)) {
+        any_running = true;
+        mime_vcpu_kick(&vm->vcpus[i]);
+      }
+    }
+    if (!any_running || vm->stopping)
+      break;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 500000;
+    if (ts.tv_nsec >= 1000000000) {
+      ts.tv_sec++;
+      ts.tv_nsec -= 1000000000;
+    }
+    pthread_cond_timedwait(&vm->exec_trap_cond, &vm->exec_trap_lock, &ts);
+  }
+  if (vm->stopping) {
+    __atomic_store_n(&vm->exec_trap_park_req, 0u, __ATOMIC_SEQ_CST);
+    pthread_cond_broadcast(&vm->exec_trap_cond);
+    pthread_mutex_unlock(&vm->exec_trap_lock);
+    return false;
+  }
+  return true;
+}
+
+static void trap_unpark_other_vcpus(MimeVm *vm)
+{
+  __atomic_store_n(&vm->exec_trap_park_req, 0u, __ATOMIC_SEQ_CST);
+  pthread_cond_broadcast(&vm->exec_trap_cond);
+  pthread_mutex_unlock(&vm->exec_trap_lock);
+}
+
 static bool handle_exec_trap_data_fault(MimeVcpu *vcpu, uint64_t hint_gpa)
 {
   MimeVm *vm = vcpu->vm;
@@ -3337,17 +3752,23 @@ static bool handle_exec_trap_data_fault(MimeVcpu *vcpu, uint64_t hint_gpa)
   struct kvm_regs regs = vcpu->run->s.regs.regs;
 
   uint64_t rip_gpa = 0;
-  if (kvm_va_to_gpa(vm, sregs.cr3, regs.rip, &rip_gpa) &&
-      exec_trap_find_page(vm, rip_gpa) >= 0) {
-    mime_error("vcpu %u: unregistered exec trap at rip=%#llx gpa=%#llx",
-               vcpu->index, (unsigned long long)regs.rip,
-               (unsigned long long)rip_gpa);
-    return false;
+  if (kvm_va_to_gpa(vm, sregs.cr3, regs.rip, &rip_gpa)) {
+    if (__atomic_load_n(&vm->hv_hypercall_trap_active, __ATOMIC_ACQUIRE) &&
+        (rip_gpa & ~0xFFFull) ==
+            __atomic_load_n(&vm->hv_hypercall_gpa, __ATOMIC_ACQUIRE))
+      return false;
+    if (exec_trap_find_page(vm, rip_gpa) >= 0) {
+      mime_error("vcpu %u: unregistered exec trap at rip=%#llx gpa=%#llx",
+                 vcpu->index, (unsigned long long)regs.rip,
+                 (unsigned long long)rip_gpa);
+      return false;
+    }
   }
 
   uint64_t fault_va = 0;
   bool is_write = false;
-  if (exec_trap_emulate_read(vcpu, &sregs, &regs, &fault_va, &is_write)) {
+  if (emulate_shadow_read(vcpu, &sregs, &regs, 0, nullptr, &fault_va,
+                          &is_write)) {
     vcpu->run->s.regs.regs = regs;
     vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
     return true;
@@ -3358,16 +3779,22 @@ static bool handle_exec_trap_data_fault(MimeVcpu *vcpu, uint64_t hint_gpa)
   uint64_t fault_gpa = 0;
   bool found = false;
   bool exact_va = false;
-  if (fault_va && kvm_va_to_gpa(vm, sregs.cr3, fault_va, &fault_gpa) &&
-      exec_trap_find_page(vm, fault_gpa) >= 0) {
-    found = true;
-    exact_va = true;
+  if (fault_va && kvm_va_to_gpa(vm, sregs.cr3, fault_va, &fault_gpa)) {
+    if (hv_is_hypercall_gpa(vm, fault_gpa))
+      return false;
+    if (exec_trap_find_page(vm, fault_gpa) >= 0) {
+      found = true;
+      exact_va = true;
+    }
   }
   if (!found && decode_hvci_fault_va(vm, &sregs, &regs, &fault_va) &&
-      kvm_va_to_gpa(vm, sregs.cr3, fault_va, &fault_gpa) &&
-      exec_trap_find_page(vm, fault_gpa) >= 0) {
-    found = true;
-    exact_va = true;
+      kvm_va_to_gpa(vm, sregs.cr3, fault_va, &fault_gpa)) {
+    if (hv_is_hypercall_gpa(vm, fault_gpa))
+      return false;
+    if (exec_trap_find_page(vm, fault_gpa) >= 0) {
+      found = true;
+      exact_va = true;
+    }
   }
   if (!found && hint_gpa && exec_trap_find_page(vm, hint_gpa) >= 0) {
     fault_gpa = hint_gpa & ~0xFFFull;
@@ -3410,36 +3837,8 @@ static bool handle_exec_trap_data_fault(MimeVcpu *vcpu, uint64_t hint_gpa)
     }
   }
 
-  pthread_mutex_lock(&vm->exec_trap_lock);
-  while (__atomic_load_n(&vm->exec_trap_park_req, __ATOMIC_ACQUIRE) &&
-         !vm->stopping)
-    pthread_cond_wait(&vm->exec_trap_cond, &vm->exec_trap_lock);
-  if (vm->stopping) {
-    pthread_mutex_unlock(&vm->exec_trap_lock);
+  if (!trap_park_other_vcpus(vm, vcpu->index))
     return false;
-  }
-  __atomic_store_n(&vm->exec_trap_park_req, 1u, __ATOMIC_SEQ_CST);
-  for (;;) {
-    bool any_running = false;
-    for (uint32_t i = 0; i < vm->vcpu_count; i++) {
-      if (i == vcpu->index)
-        continue;
-      if (__atomic_load_n(&vm->vcpus[i].running, __ATOMIC_SEQ_CST)) {
-        any_running = true;
-        mime_vcpu_kick(&vm->vcpus[i]);
-      }
-    }
-    if (!any_running || vm->stopping)
-      break;
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_nsec += 500000;
-    if (ts.tv_nsec >= 1000000000) {
-      ts.tv_sec++;
-      ts.tv_nsec -= 1000000000;
-    }
-    pthread_cond_timedwait(&vm->exec_trap_cond, &vm->exec_trap_lock, &ts);
-  }
 
   for (uint32_t i = 0; i < unprot_count; i++) {
     mprotect(vm->ram + (unprot_gpas[i] - MIME_RAM_BASE), MIME_PAGE_SIZE,
@@ -3506,9 +3905,7 @@ static bool handle_exec_trap_data_fault(MimeVcpu *vcpu, uint64_t hint_gpa)
              PROT_NONE);
   }
 
-  __atomic_store_n(&vm->exec_trap_park_req, 0u, __ATOMIC_SEQ_CST);
-  pthread_cond_broadcast(&vm->exec_trap_cond);
-  pthread_mutex_unlock(&vm->exec_trap_lock);
+  trap_unpark_other_vcpus(vm);
 
   uint64_t target = exec_trap_lookup(vm, vcpu->run->s.regs.regs.rip);
   if (target) {
@@ -3519,6 +3916,254 @@ static bool handle_exec_trap_data_fault(MimeVcpu *vcpu, uint64_t hint_gpa)
     if (!fault_va)
       fault_va = MIME_KVA_PHYSMAP + write_gpa;
     return exec_trap_inject_write_pf(vcpu, &sregs, fault_va);
+  }
+  return true;
+}
+
+static bool handle_hv_hypercall_fault(MimeVcpu *vcpu, uint64_t hint_gpa)
+{
+  MimeVm *vm = vcpu->vm;
+  if (!__atomic_load_n(&vm->hv_hypercall_trap_active, __ATOMIC_ACQUIRE))
+    return false;
+  uint64_t hv_gpa = __atomic_load_n(&vm->hv_hypercall_gpa, __ATOMIC_ACQUIRE);
+  if (!hv_gpa)
+    return false;
+  if (hint_gpa && (hint_gpa & ~0xFFFull) != hv_gpa)
+    return false;
+
+  struct kvm_sregs sregs = {};
+  if (ioctl(vcpu->fd, KVM_GET_SREGS, &sregs) != 0)
+    return false;
+  struct kvm_regs regs = vcpu->run->s.regs.regs;
+
+  uint64_t rip_gpa = 0;
+  if (kvm_va_to_gpa(vm, sregs.cr3, regs.rip, &rip_gpa) &&
+      (rip_gpa & ~0xFFFull) == hv_gpa) {
+    if ((sregs.cs.selector & 3u) != 0u)
+      return inject_exception(vcpu, 13u, true, 0u);
+    uint64_t off = rip_gpa - hv_gpa;
+    bool is_call = false;
+    bool is_ret = false;
+    uint32_t kind = 0u;
+    if (off == 0ull) {
+      is_call = true;
+      kind = 0u;
+    }
+    else if (off == MIME_HV_VTL_CALL_OFFSET) {
+      is_call = true;
+      kind = 1u;
+    }
+    else if (off == MIME_HV_VTL_RETURN_OFFSET) {
+      is_call = true;
+      kind = 2u;
+    }
+    else if (off == 3ull || off == MIME_HV_VTL_CALL_OFFSET + 8u ||
+             off == MIME_HV_VTL_RETURN_OFFSET + 8u) {
+      is_ret = true;
+    }
+
+    if (is_call || is_ret) {
+      if (regs.rsp + 7ull < regs.rsp || !exec_trap_is_canonical(regs.rsp) ||
+          !exec_trap_is_canonical(regs.rsp + 7ull))
+        return inject_exception(vcpu, 12u, true, 0u);
+      uint64_t ret_va = 0;
+      uint64_t pf_va = regs.rsp;
+      if (!kvm_read_guest_u64_ex(vm, sregs.cr3, regs.rsp, &ret_va, &pf_va)) {
+        sregs.cr2 = pf_va;
+        if (ioctl(vcpu->fd, KVM_SET_SREGS, &sregs) != 0)
+          return false;
+        return inject_exception(vcpu, 14u, true, 0u);
+      }
+      if (!exec_trap_is_canonical(ret_va))
+        return inject_exception(vcpu, 13u, true, 0u);
+      if (is_call)
+        dispatch_hv_call(vcpu, kind);
+      vcpu->run->s.regs.regs.rip = ret_va;
+      vcpu->run->s.regs.regs.rsp += 8ull;
+      vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+      return true;
+    }
+
+    const uint8_t *shadow =
+        __atomic_load_n(&vm->hv_hypercall_shadow, __ATOMIC_ACQUIRE);
+    if (!shadow || shadow[off] == 0xCCu) {
+      vcpu->run->s.regs.regs.rip += 1ull;
+      vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+      return inject_exception(vcpu, 3u, false, 0u);
+    }
+    return inject_exception(vcpu, 6u, false, 0u);
+  }
+
+  uint64_t fault_va = 0;
+  bool is_write = false;
+  const uint8_t *shadow =
+      __atomic_load_n(&vm->hv_hypercall_shadow, __ATOMIC_ACQUIRE);
+  if (emulate_shadow_read(vcpu, &sregs, &regs, hv_gpa, shadow, &fault_va,
+                          &is_write)) {
+    vcpu->run->s.regs.regs = regs;
+    vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+    return true;
+  }
+  if (is_write && fault_va)
+    return exec_trap_inject_write_pf(vcpu, &sregs, fault_va);
+
+  uint64_t fault_gpa = 0;
+  bool found = false;
+  if (fault_va && kvm_va_to_gpa(vm, sregs.cr3, fault_va, &fault_gpa) &&
+      (fault_gpa & ~0xFFFull) == hv_gpa) {
+    found = true;
+  }
+  if (!found && decode_hvci_fault_va(vm, &sregs, &regs, &fault_va) &&
+      kvm_va_to_gpa(vm, sregs.cr3, fault_va, &fault_gpa) &&
+      (fault_gpa & ~0xFFFull) == hv_gpa) {
+    found = true;
+  }
+  if (!found && hint_gpa && (hint_gpa & ~0xFFFull) == hv_gpa) {
+    fault_gpa = hint_gpa;
+    found = true;
+  }
+  if (!found) {
+    for (uint32_t g = 0; g < 16u; g++) {
+      uint64_t cand = kvm_gpr_value(&regs, g);
+      uint64_t gpa = 0;
+      if (cand >= 0x1000ull && cand != regs.rip &&
+          kvm_va_to_gpa(vm, sregs.cr3, cand, &gpa) &&
+          (gpa & ~0xFFFull) == hv_gpa) {
+        fault_va = cand;
+        fault_gpa = gpa;
+        found = true;
+        break;
+      }
+    }
+  }
+  if (!found)
+    return false;
+
+  if (!trap_park_other_vcpus(vm, vcpu->index))
+    return false;
+
+  if (!__atomic_load_n(&vm->hv_hypercall_trap_active, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&vm->hv_hypercall_gpa, __ATOMIC_ACQUIRE) != hv_gpa) {
+    trap_unpark_other_vcpus(vm);
+    return true;
+  }
+
+  mprotect(vm->ram + (hv_gpa - MIME_RAM_BASE), MIME_PAGE_SIZE, PROT_READ);
+
+  struct kvm_debugregs saved_dregs = {};
+  bool have_dregs = ioctl(vcpu->fd, KVM_GET_DEBUGREGS, &saved_dregs) == 0;
+  uint64_t saved_if = vcpu->run->s.regs.regs.rflags & 0x200ull;
+  if (saved_if) {
+    vcpu->run->s.regs.regs.rflags &= ~0x200ull;
+    vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+  }
+  struct kvm_guest_debug dbg = {
+    .control = KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_SINGLESTEP,
+  };
+  ioctl(vcpu->fd, KVM_SET_GUEST_DEBUG, &dbg);
+
+  uint64_t extra_unprot[MIME_EXEC_TRAP_MAX_PAGES];
+  uint32_t extra_unprot_count = 0;
+  bool write_faulted = false;
+  bool have_write_gpa = false;
+  uint64_t write_gpa = fault_gpa;
+  uint64_t write_fault_va = 0;
+  uint32_t step_exit = 0;
+  bool have_step_exit = false;
+  int step_r = -1;
+  for (uint32_t tries = 0; tries < 8u && !vm->stopping; tries++) {
+    __atomic_store_n(&vcpu->run->immediate_exit, 0, __ATOMIC_SEQ_CST);
+    int r = ioctl(vcpu->fd, KVM_RUN, 0);
+    int step_errno = errno;
+    if (r < 0 && (step_errno == EINTR || step_errno == EAGAIN))
+      continue;
+    step_r = r;
+    if (r < 0 && step_errno == EFAULT) {
+      if (vcpu->run->exit_reason == KVM_EXIT_MEMORY_FAULT) {
+        uint64_t step_gpa = vcpu->run->memory_fault.gpa;
+        uint64_t step_page = step_gpa & ~0xFFFull;
+        if (__atomic_load_n(&vm->exec_trap_active, __ATOMIC_ACQUIRE) &&
+            exec_trap_find_page(vm, step_page) >= 0) {
+          bool already = false;
+          for (uint32_t i = 0; i < extra_unprot_count; i++) {
+            if (extra_unprot[i] == step_page) {
+              already = true;
+              break;
+            }
+          }
+          if (!already && extra_unprot_count < MIME_EXEC_TRAP_MAX_PAGES) {
+            mprotect(vm->ram + (step_page - MIME_RAM_BASE), MIME_PAGE_SIZE,
+                     PROT_READ);
+            extra_unprot[extra_unprot_count++] = step_page;
+            continue;
+          }
+        }
+        write_gpa = step_gpa;
+        have_write_gpa = true;
+      }
+      write_faulted = true;
+      break;
+    }
+    if (r == 0) {
+      step_exit = vcpu->run->exit_reason;
+      have_step_exit = true;
+    }
+    break;
+  }
+
+  dbg.control = 0;
+  ioctl(vcpu->fd, KVM_SET_GUEST_DEBUG, &dbg);
+  if (have_dregs)
+    ioctl(vcpu->fd, KVM_SET_DEBUGREGS, &saved_dregs);
+  if (saved_if && !write_faulted && step_r == 0 &&
+      vcpu->run->exit_reason == KVM_EXIT_DEBUG) {
+    vcpu->run->s.regs.regs.rflags |= 0x200ull;
+    vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+  }
+
+  for (uint32_t i = 0; i < extra_unprot_count; i++) {
+    mprotect(vm->ram + (extra_unprot[i] - MIME_RAM_BASE), MIME_PAGE_SIZE,
+             PROT_NONE);
+  }
+  if (__atomic_load_n(&vm->hv_hypercall_trap_active, __ATOMIC_ACQUIRE) &&
+      __atomic_load_n(&vm->hv_hypercall_gpa, __ATOMIC_ACQUIRE) == hv_gpa) {
+    mprotect(vm->ram + (hv_gpa - MIME_RAM_BASE), MIME_PAGE_SIZE, PROT_NONE);
+  }
+  trap_unpark_other_vcpus(vm);
+
+  if (have_step_exit) {
+    if (step_exit == KVM_EXIT_IO)
+      handle_io(vcpu);
+    else if (step_exit == KVM_EXIT_MMIO)
+      handle_mmio(vcpu);
+  }
+
+  if (__atomic_load_n(&vm->exec_trap_active, __ATOMIC_ACQUIRE)) {
+    uint64_t target = exec_trap_lookup(vm, vcpu->run->s.regs.regs.rip);
+    if (target) {
+      vcpu->run->s.regs.regs.rip = target;
+      vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+    }
+  }
+  if (write_faulted) {
+    struct kvm_regs step_regs = vcpu->run->s.regs.regs;
+    uint64_t dec_va = 0;
+    uint64_t dec_gpa = 0;
+    if (decode_hvci_fault_va(vm, &sregs, &step_regs, &dec_va) &&
+        kvm_va_to_gpa(vm, sregs.cr3, dec_va, &dec_gpa) &&
+        (!have_write_gpa ||
+         (dec_gpa & ~0xFFFull) == (write_gpa & ~0xFFFull))) {
+      write_fault_va = dec_va;
+    }
+    else if (fault_va &&
+             (!have_write_gpa ||
+              (write_gpa & ~0xFFFull) == (fault_gpa & ~0xFFFull))) {
+      write_fault_va = fault_va;
+    }
+    else {
+      write_fault_va = MIME_KVA_PHYSMAP + write_gpa;
+    }
+    return exec_trap_inject_write_pf(vcpu, &sregs, write_fault_va);
   }
   return true;
 }
@@ -3574,46 +4219,71 @@ static bool handle_hvci_write_fault(MimeVcpu *vcpu, uint64_t hint_gpa)
   return ioctl(vcpu->fd, KVM_SET_VCPU_EVENTS, &ev) == 0;
 }
 
+static bool vmm_io_caller_allowed(MimeVcpu *vcpu)
+{
+  MimeVm *vm = vcpu->vm;
+  uint64_t start = vm->kernel_text_start;
+  uint64_t end = vm->kernel_text_end;
+  if (!start || end <= start)
+    return false;
+  uint64_t rip = vcpu->run->s.regs.regs.rip;
+  if (rip < start || rip > end)
+    return false;
+#ifdef KVM_SYNC_X86_SREGS
+  if (vcpu->run->kvm_valid_regs & KVM_SYNC_X86_SREGS)
+    return (vcpu->run->s.regs.sregs.cs.selector & 3u) == 0u;
+#endif
+  struct kvm_sregs sregs = {};
+  if (ioctl(vcpu->fd, KVM_GET_SREGS, &sregs) != 0)
+    return false;
+  return (sregs.cs.selector & 3u) == 0u;
+}
+
 static bool handle_io(MimeVcpu *vcpu)
 {
-    struct kvm_run *run = vcpu->run;
-    if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == MIME_HV_PORT) {
-      handle_hv_io(vcpu);
-      return true;
-    }
-    if (run->io.direction != KVM_EXIT_IO_OUT || run->io.port != MIME_HC_PORT) {
-        uint8_t *data = (uint8_t *)run + run->io.data_offset;
-        /* a kick kvm did not take itself, see mime_wake_create. */
-        if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == MIME_VK_KICK_PORT && run->io.size == 4) {
-            uint32_t connection;
-            memcpy(&connection, data, sizeof(connection));
-            mime_vk_kick(connection);
-            return true;
-        }
-        if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == MIME_GPU_KICK_PORT && run->io.size == 4) {
-            uint32_t channel;
-            memcpy(&channel, data, sizeof(channel));
-            mime_gpu_kick(channel);
-            return true;
-        }
-        bool write = run->io.direction == KVM_EXIT_IO_OUT;
-        for (uint32_t i = 0; i < run->io.count; i++, data += run->io.size) {
-          if (mime_platform_io(vcpu->vm, run->io.port, run->io.size, write,
-                               data))
-            continue;
-          if (!mime_pci_io(vcpu->vm, run->io.port, run->io.size, write, data) &&
-              !write)
-            memset(data, 0xFF, run->io.size);
-        }
-        return true;
-    }
+  struct kvm_run *run = vcpu->run;
+  bool write = run->io.direction == KVM_EXIT_IO_OUT;
+  if (write && run->io.port == MIME_HV_PORT &&
+      !__atomic_load_n(&vcpu->vm->hv_hypercall_trap_active,
+                       __ATOMIC_ACQUIRE) &&
+      vmm_io_caller_allowed(vcpu)) {
+    handle_hv_io(vcpu);
+    return true;
+  }
+  if (write && run->io.port == MIME_HC_PORT && vmm_io_caller_allowed(vcpu)) {
     struct kvm_regs *r = &run->s.regs.regs;
-    uint64_t regs[8] = {r->rax, r->rdi, r->rsi, r->rdx, r->r10, r->r8, r->r9, 0};
+    uint64_t regs[8] = {
+      r->rax, r->rdi, r->rsi, r->rdx, r->r10, r->r8, r->r9, 0,
+    };
     mime_hcall_dispatch(vcpu, regs);
     r->rax = regs[0];
     r->rdx = regs[1];
     run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
     return true;
+  }
+  uint8_t *data = (uint8_t *)run + run->io.data_offset;
+  if (write && run->io.port == MIME_VK_KICK_PORT && run->io.size == 4 &&
+      vmm_io_caller_allowed(vcpu)) {
+    uint32_t connection;
+    memcpy(&connection, data, sizeof(connection));
+    mime_vk_kick(connection);
+    return true;
+  }
+  if (write && run->io.port == MIME_GPU_KICK_PORT && run->io.size == 4 &&
+      vmm_io_caller_allowed(vcpu)) {
+    uint32_t channel;
+    memcpy(&channel, data, sizeof(channel));
+    mime_gpu_kick(channel);
+    return true;
+  }
+  for (uint32_t i = 0; i < run->io.count; i++, data += run->io.size) {
+    if (mime_platform_io(vcpu->vm, run->io.port, run->io.size, write, data))
+      continue;
+    if (!mime_pci_io(vcpu->vm, run->io.port, run->io.size, write, data) &&
+        !write)
+      memset(data, 0xFF, run->io.size);
+  }
+  return true;
 }
 
 static void *vcpu_main(void *arg)
@@ -3645,7 +4315,12 @@ static void *vcpu_main(void *arg)
         mime_vm_request_stop(vm, 1);
         return nullptr;
     }
+#ifdef KVM_SYNC_X86_SREGS
+    vcpu->run->kvm_valid_regs =
+        KVM_SYNC_X86_REGS | (vm->sync_sregs ? KVM_SYNC_X86_SREGS : 0u);
+#else
     vcpu->run->kvm_valid_regs = KVM_SYNC_X86_REGS;
+#endif
     /* KVM holds processors other than the first for an init and startup ipi pair; the guest starts them by hypercall. */
     struct kvm_mp_state runnable = {KVM_MP_STATE_RUNNABLE};
     if (ioctl(vcpu->fd, KVM_SET_MP_STATE, &runnable) != 0)
@@ -3674,96 +4349,111 @@ static void *vcpu_main(void *arg)
         set_entry_regs(vcpu, vcpu->start_pc, vcpu->start_x0, vcpu->start_sp);
 
     while (!vm->stopping) {
-        bool has_traps =
-            __atomic_load_n(&vm->exec_trap_page_count, __ATOMIC_RELAXED) != 0;
-        if (has_traps) {
-          for (;;) {
-            if (__atomic_load_n(&vm->exec_trap_park_req, __ATOMIC_ACQUIRE)) {
-              pthread_mutex_lock(&vm->exec_trap_lock);
-              while (__atomic_load_n(&vm->exec_trap_park_req, __ATOMIC_ACQUIRE) &&
-                     !vm->stopping)
-                pthread_cond_wait(&vm->exec_trap_cond, &vm->exec_trap_lock);
-              pthread_mutex_unlock(&vm->exec_trap_lock);
-              if (vm->stopping)
-                break;
-            }
-            __atomic_store_n(&vcpu->running, true, __ATOMIC_SEQ_CST);
-            if (!__atomic_load_n(&vm->exec_trap_park_req, __ATOMIC_SEQ_CST))
-              break;
-            __atomic_store_n(&vcpu->running, false, __ATOMIC_SEQ_CST);
-            pthread_mutex_lock(&vm->exec_trap_lock);
-            pthread_cond_broadcast(&vm->exec_trap_cond);
-            pthread_mutex_unlock(&vm->exec_trap_lock);
-          }
+      for (;;) {
+        if (__atomic_load_n(&vm->exec_trap_park_req, __ATOMIC_ACQUIRE)) {
+          pthread_mutex_lock(&vm->exec_trap_lock);
+          while (__atomic_load_n(&vm->exec_trap_park_req, __ATOMIC_ACQUIRE) &&
+                 !vm->stopping)
+            pthread_cond_wait(&vm->exec_trap_cond, &vm->exec_trap_lock);
+          pthread_mutex_unlock(&vm->exec_trap_lock);
           if (vm->stopping)
             break;
         }
-        int r = ioctl(vcpu->fd, KVM_RUN, 0);
-        if (has_traps) {
-          __atomic_store_n(&vcpu->running, false, __ATOMIC_SEQ_CST);
-          if (__atomic_load_n(&vm->exec_trap_park_req, __ATOMIC_SEQ_CST)) {
-            pthread_mutex_lock(&vm->exec_trap_lock);
-            pthread_cond_broadcast(&vm->exec_trap_cond);
-            pthread_mutex_unlock(&vm->exec_trap_lock);
+        __atomic_store_n(&vcpu->running, true, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&vm->exec_trap_park_req, __ATOMIC_SEQ_CST))
+          break;
+        __atomic_store_n(&vcpu->running, false, __ATOMIC_SEQ_CST);
+        pthread_mutex_lock(&vm->exec_trap_lock);
+        pthread_cond_broadcast(&vm->exec_trap_cond);
+        pthread_mutex_unlock(&vm->exec_trap_lock);
+      }
+      if (vm->stopping)
+        break;
+      uint64_t enter_ns = 0;
+      if (vm->hv_vbs_active) {
+        enter_ns = mime_now_ns();
+        __atomic_store_n(&vcpu->hv_vp_entry_ns, enter_ns, __ATOMIC_RELEASE);
+      }
+      int r = ioctl(vcpu->fd, KVM_RUN, 0);
+      int run_errno = errno;
+      if (vm->hv_vbs_active) {
+        __atomic_store_n(&vcpu->hv_vp_entry_ns, 0, __ATOMIC_RELEASE);
+        if (r != 0 || vcpu->run->exit_reason != KVM_EXIT_HLT) {
+          uint64_t now_ns = mime_now_ns();
+          if (now_ns > enter_ns) {
+            __atomic_fetch_add(&vcpu->hv_vp_runtime_ns, now_ns - enter_ns,
+                               __ATOMIC_RELAXED);
           }
         }
-        if (r != 0) {
-            if (errno == EINTR || errno == EAGAIN) {
-                __atomic_store_n(&vcpu->run->immediate_exit, 0, __ATOMIC_SEQ_CST);
-                if (g_dump_requested) {
-                    dump_state(vcpu, "state dump requested");
-                    if (vcpu->index + 1 == vm->vcpu_count)
-                        g_dump_requested = false;
-                }
-                continue;
-            }
-            if (errno == EFAULT &&
-                __atomic_load_n(&vm->exec_trap_active, __ATOMIC_ACQUIRE)) {
-              uint64_t target =
-                  exec_trap_lookup(vm, vcpu->run->s.regs.regs.rip);
-              if (target) {
-                vcpu->run->s.regs.regs.rip = target;
-                vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
-                continue;
-              }
-              uint64_t hint = vcpu->run->exit_reason == KVM_EXIT_MEMORY_FAULT
-                                ? vcpu->run->memory_fault.gpa
-                                : 0;
-              if (handle_exec_trap_data_fault(vcpu, hint))
-                continue;
-            }
-            if (errno == EFAULT &&
-                vcpu->run->exit_reason == KVM_EXIT_MEMORY_FAULT) {
-              uint64_t gpa = vcpu->run->memory_fault.gpa;
-              if (mime_hv_is_gpa_protected(vm, gpa, 1) &&
-                  handle_hvci_write_fault(vcpu, gpa))
-                continue;
-              if (gpa >= MIME_WINDOW_BASE &&
-                  gpa - MIME_WINDOW_BASE < MIME_WINDOW_SIZE &&
-                  vm->window_host &&
-                  mime_window_bus_fault(vm->window_host +
-                                        (gpa - MIME_WINDOW_BASE))) {
-                mime_warn("vcpu %u: window page at %#llx gone, zeroed",
-                          vcpu->index, (unsigned long long)gpa);
-                continue;
-              }
-              mime_error("KVM_RUN failed: no memory behind %#llx "
-                         "(%llu bytes, flags %#llx)",
-                         (unsigned long long)gpa,
-                         (unsigned long long)vcpu->run->memory_fault.size,
-                         (unsigned long long)vcpu->run->memory_fault.flags);
-            }
-            else if (errno == EFAULT && handle_hvci_write_fault(vcpu, 0)) {
+      }
+      __atomic_store_n(&vcpu->running, false, __ATOMIC_SEQ_CST);
+      if (__atomic_load_n(&vm->exec_trap_park_req, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_lock(&vm->exec_trap_lock);
+        pthread_cond_broadcast(&vm->exec_trap_cond);
+        pthread_mutex_unlock(&vm->exec_trap_lock);
+      }
+      if (r != 0) {
+        if (run_errno == EINTR || run_errno == EAGAIN) {
+          __atomic_store_n(&vcpu->run->immediate_exit, 0, __ATOMIC_SEQ_CST);
+          if (g_dump_requested) {
+            dump_state(vcpu, "state dump requested");
+            if (vcpu->index + 1 == vm->vcpu_count)
+              g_dump_requested = false;
+          }
+          continue;
+        }
+        if (run_errno == EFAULT) {
+          uint64_t hint = vcpu->run->exit_reason == KVM_EXIT_MEMORY_FAULT
+                              ? vcpu->run->memory_fault.gpa
+                              : 0;
+          if (__atomic_load_n(&vm->exec_trap_active, __ATOMIC_ACQUIRE)) {
+            uint64_t target =
+                exec_trap_lookup(vm, vcpu->run->s.regs.regs.rip);
+            if (target) {
+              vcpu->run->s.regs.regs.rip = target;
+              vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
               continue;
             }
-            else {
-              mime_error("KVM_RUN failed: %s (exit reason %u)",
-                         strerror(errno), vcpu->run->exit_reason);
-            }
-            dump_state(vcpu, "KVM_RUN failed");
-            mime_vm_request_stop(vm, 1);
-            break;
+            if (handle_exec_trap_data_fault(vcpu, hint))
+              continue;
+          }
+          if (__atomic_load_n(&vm->hv_hypercall_trap_active,
+                              __ATOMIC_ACQUIRE) &&
+              handle_hv_hypercall_fault(vcpu, hint))
+            continue;
         }
+        if (run_errno == EFAULT &&
+            vcpu->run->exit_reason == KVM_EXIT_MEMORY_FAULT) {
+          uint64_t gpa = vcpu->run->memory_fault.gpa;
+          if (mime_hv_is_gpa_protected(vm, gpa, 1) &&
+              handle_hvci_write_fault(vcpu, gpa))
+            continue;
+          if (gpa >= MIME_WINDOW_BASE &&
+              gpa - MIME_WINDOW_BASE < MIME_WINDOW_SIZE &&
+              vm->window_host &&
+              mime_window_bus_fault(vm->window_host +
+                                    (gpa - MIME_WINDOW_BASE))) {
+            mime_warn("vcpu %u: window page at %#llx gone, zeroed",
+                      vcpu->index, (unsigned long long)gpa);
+            continue;
+          }
+          mime_error("KVM_RUN failed: no memory behind %#llx "
+                     "(%llu bytes, flags %#llx)",
+                     (unsigned long long)gpa,
+                     (unsigned long long)vcpu->run->memory_fault.size,
+                     (unsigned long long)vcpu->run->memory_fault.flags);
+        }
+        else if (run_errno == EFAULT && handle_hvci_write_fault(vcpu, 0)) {
+          continue;
+        }
+        else {
+          mime_error("KVM_RUN failed: %s (exit reason %u)",
+                     strerror(run_errno), vcpu->run->exit_reason);
+        }
+        dump_state(vcpu, "KVM_RUN failed");
+        mime_vm_request_stop(vm, 1);
+        break;
+      }
         switch (vcpu->run->exit_reason) {
         case KVM_EXIT_IO:
             handle_io(vcpu);
@@ -3772,22 +4462,8 @@ static void *vcpu_main(void *arg)
         case KVM_EXIT_HLT:
             break;
         case KVM_EXIT_MMIO:
-            if (mime_pci_mmio(vm, vcpu->run->mmio.phys_addr,
-                              vcpu->run->mmio.len, vcpu->run->mmio.is_write,
-                              vcpu->run->mmio.data))
-              break;
-            if (mime_tpm_mmio(vm, vcpu->run->mmio.phys_addr,
-                              vcpu->run->mmio.len, vcpu->run->mmio.is_write,
-                              vcpu->run->mmio.data))
-              break;
-            if (mime_platform_mmio(vm, vcpu->run->mmio.phys_addr,
-                                   vcpu->run->mmio.len,
-                                   vcpu->run->mmio.is_write,
-                                   vcpu->run->mmio.data))
-              break;
-            if (!vcpu->run->mmio.is_write)
-              memset(vcpu->run->mmio.data, 0xFF, sizeof(vcpu->run->mmio.data));
-            break;
+          handle_mmio(vcpu);
+          break;
 #ifdef KVM_EXIT_X86_RDMSR
         case KVM_EXIT_X86_RDMSR:
           mime_msr_handle(vcpu, false);

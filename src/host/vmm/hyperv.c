@@ -78,6 +78,20 @@ static uint64_t hv_now(MimeVm *vm)
   return ns >= boot ? (ns - boot) / 100ull : 0ull;
 }
 
+static uint64_t hv_vp_runtime(MimeVcpu *vcpu)
+{
+  uint64_t rt_ns = __atomic_load_n(&vcpu->hv_vp_runtime_ns, __ATOMIC_RELAXED);
+  uint64_t ent = __atomic_load_n(&vcpu->hv_vp_entry_ns, __ATOMIC_ACQUIRE);
+  if (ent) {
+    uint64_t now = mime_now_ns();
+    if (now > ent)
+      rt_ns += now - ent;
+  }
+  uint64_t ref = hv_now(vcpu->vm);
+  uint64_t rt = rt_ns / 100ull;
+  return rt <= ref ? rt : ref;
+}
+
 void mime_hv_init(MimeVm *vm)
 {
   pthread_mutex_init(&vm->hv_lock, nullptr);
@@ -94,6 +108,7 @@ void mime_hv_init(MimeVm *vm)
   vm->hv_reenlightenment_ctl = 0ull;
   vm->hv_tsc_emulation_ctl = 0ull;
   vm->hv_tsc_emulation_status = 0ull;
+  vm->hv_tsc_invariant_ctl = 1ull;
   memset(vm->hv_stats_pages, 0, sizeof(vm->hv_stats_pages));
   memset(vm->hv_syndbg, 0, sizeof(vm->hv_syndbg));
   for (uint32_t i = 0; i < MIME_VMM_MAX_VCPUS; i++) {
@@ -118,13 +133,64 @@ static bool hv_vtl_protect(MimeVm *vm, uint64_t gpa, uint64_t len,
 #endif
 }
 
+static bool hv_hypercall_transition(MimeVm *vm, uint64_t new_gpa,
+                                    uint64_t old_gpa,
+                                    bool old_vtl_protected)
+{
+#ifdef __linux__
+  return mime_vm_hv_hypercall_transition(vm, new_gpa, old_gpa,
+                                         old_vtl_protected);
+#else
+  (void)old_gpa;
+  (void)old_vtl_protected;
+  __atomic_store_n(&vm->hv_hypercall_gpa, new_gpa, __ATOMIC_RELEASE);
+  __atomic_store_n(&vm->hv_hypercall_trap_active, new_gpa != 0,
+                   __ATOMIC_RELEASE);
+  return true;
+#endif
+}
+
+static void hv_fill_hypercall_page(uint8_t *page, bool is_amd)
+{
+  uint8_t hc_op = is_amd ? 0xD9u : 0xC1u;
+  memset(page, 0xCC, MIME_PAGE_SIZE);
+
+  page[0] = 0x0Fu;
+  page[1] = 0x01u;
+  page[2] = hc_op;
+  page[3] = 0xC3u;
+
+  uint8_t *vtl_call = page + MIME_HV_VTL_CALL_OFFSET;
+  vtl_call[0] = 0xB8u;
+  vtl_call[1] = 0x11u;
+  vtl_call[2] = 0x00u;
+  vtl_call[3] = 0x00u;
+  vtl_call[4] = 0x00u;
+  vtl_call[5] = 0x0Fu;
+  vtl_call[6] = 0x01u;
+  vtl_call[7] = hc_op;
+  vtl_call[8] = 0xC3u;
+
+  uint8_t *vtl_ret = page + MIME_HV_VTL_RETURN_OFFSET;
+  vtl_ret[0] = 0xB8u;
+  vtl_ret[1] = 0x12u;
+  vtl_ret[2] = 0x00u;
+  vtl_ret[3] = 0x00u;
+  vtl_ret[4] = 0x00u;
+  vtl_ret[5] = 0x0Fu;
+  vtl_ret[6] = 0x01u;
+  vtl_ret[7] = hc_op;
+  vtl_ret[8] = 0xC3u;
+}
+
 void mime_hv_destroy(MimeVm *vm)
 {
   pthread_mutex_lock(&vm->hv_lock);
-  if (vm->hv_hypercall_gpa) {
-    hv_vtl_protect(vm, vm->hv_hypercall_gpa, MIME_PAGE_SIZE, true);
-    vm->hv_hypercall_gpa = 0;
-  }
+  if (vm->hv_hypercall_gpa)
+    (void)hv_hypercall_transition(vm, 0, vm->hv_hypercall_gpa, false);
+  uint8_t *shadow = vm->hv_hypercall_shadow;
+  __atomic_store_n(&vm->hv_hypercall_shadow, nullptr, __ATOMIC_RELEASE);
+  free(shadow);
   for (uint32_t i = 0; i < vm->hv_prot_count; i++) {
     uint64_t gpa = vm->hv_prot_ranges[i].start_pfn << 12;
     uint64_t len = vm->hv_prot_ranges[i].page_count << 12;
@@ -159,10 +225,14 @@ void mime_hv_cpuid_leaf(MimeVm *vm, uint32_t leaf, uint32_t out[4])
     out[3] = 9457u;
     break;
   case 0x40000003u:
-    out[0] = 0x00003FFFu;
+    out[0] = 0x0000BFFFu;
     out[1] = 0x00039137u;
     out[2] = 0u;
-    out[3] = 0x000454B8u;
+#ifdef __linux__
+    out[3] = 0x0084DDB8u;
+#else
+    out[3] = 0x00845CB8u;
+#endif
     break;
   case 0x40000004u:
     out[0] = 0x00000C2Cu;
@@ -190,6 +260,11 @@ void mime_hv_cpuid_leaf(MimeVm *vm, uint32_t leaf, uint32_t out[4])
   case 0x40000007u:
     out[0] = 0x80000007u;
     out[1] = 0x0000000Fu;
+    break;
+  case 0x40000008u:
+  case 0x40000009u:
+  case 0x4000000Au:
+  case 0x4000000Bu:
     break;
   default:
     break;
@@ -498,13 +573,15 @@ static bool hv_set_guest_os_id(MimeVm *vm, uint64_t val)
       pthread_mutex_unlock(&vm->hv_lock);
       return false;
     }
-    vm->hv_guest_os_id = 0;
     if (vm->hv_hypercall_gpa) {
       uint64_t old_gpa = vm->hv_hypercall_gpa;
-      vm->hv_hypercall_gpa = 0;
-      if (!hv_is_gpa_protected_locked(vm, old_gpa, MIME_PAGE_SIZE))
-        hv_vtl_protect(vm, old_gpa, MIME_PAGE_SIZE, true);
+      bool old_prot = hv_is_gpa_protected_locked(vm, old_gpa, MIME_PAGE_SIZE);
+      if (!hv_hypercall_transition(vm, 0, old_gpa, old_prot)) {
+        pthread_mutex_unlock(&vm->hv_lock);
+        return false;
+      }
     }
+    vm->hv_guest_os_id = 0;
     vm->hv_hypercall_msr &= ~3ull;
     pthread_mutex_unlock(&vm->hv_lock);
     return true;
@@ -565,37 +642,43 @@ static bool hv_patch_hypercall_page(MimeVm *vm, uint64_t val)
       pthread_mutex_unlock(&vm->hv_lock);
       return false;
     }
+    uint8_t next_page[MIME_PAGE_SIZE];
+    hv_fill_hypercall_page(next_page, vm->hv_is_amd);
+    uint8_t *shadow = vm->hv_hypercall_shadow;
+    if (!shadow) {
+      shadow = malloc(MIME_PAGE_SIZE);
+      if (!shadow) {
+        pthread_mutex_unlock(&vm->hv_lock);
+        return false;
+      }
+      memcpy(shadow, next_page, MIME_PAGE_SIZE);
+      __atomic_store_n(&vm->hv_hypercall_shadow, shadow, __ATOMIC_RELEASE);
+    }
+    else if (memcmp(shadow, next_page, MIME_PAGE_SIZE) != 0) {
+      memcpy(shadow, next_page, MIME_PAGE_SIZE);
+    }
     uint8_t orig[MIME_PAGE_SIZE];
     memcpy(orig, page, MIME_PAGE_SIZE);
-    memset(page, 0xCC, MIME_PAGE_SIZE);
-    page[0] = 0xE6u;
-    page[1] = (uint8_t)MIME_HV_PORT;
-    page[2] = 0xC3u;
-    page[MIME_HV_VTL_CALL_OFFSET + 0u] = 0x66u;
-    page[MIME_HV_VTL_CALL_OFFSET + 1u] = 0xE7u;
-    page[MIME_HV_VTL_CALL_OFFSET + 2u] = (uint8_t)MIME_HV_PORT;
-    page[MIME_HV_VTL_CALL_OFFSET + 3u] = 0xC3u;
-    page[MIME_HV_VTL_RETURN_OFFSET + 0u] = 0xE7u;
-    page[MIME_HV_VTL_RETURN_OFFSET + 1u] = (uint8_t)MIME_HV_PORT;
-    page[MIME_HV_VTL_RETURN_OFFSET + 2u] = 0xC3u;
-    if (!hv_vtl_protect(vm, gpa, MIME_PAGE_SIZE, false)) {
+    memcpy(page, next_page, MIME_PAGE_SIZE);
+    uint64_t old_gpa = vm->hv_hypercall_gpa;
+    bool old_prot = old_gpa &&
+                    hv_is_gpa_protected_locked(vm, old_gpa, MIME_PAGE_SIZE);
+    if (!hv_hypercall_transition(vm, gpa, old_gpa, old_prot)) {
       memcpy(page, orig, MIME_PAGE_SIZE);
       pthread_mutex_unlock(&vm->hv_lock);
       return false;
     }
-    uint64_t old_gpa = vm->hv_hypercall_gpa;
-    vm->hv_hypercall_gpa = gpa;
     vm->hv_hypercall_msr = gpa | 1ull | (lock_bit ? 2ull : 0ull);
-    if (old_gpa && !hv_is_gpa_protected_locked(vm, old_gpa, MIME_PAGE_SIZE))
-      hv_vtl_protect(vm, old_gpa, MIME_PAGE_SIZE, true);
     pthread_mutex_unlock(&vm->hv_lock);
     return true;
   }
   if (vm->hv_hypercall_gpa) {
     uint64_t old_gpa = vm->hv_hypercall_gpa;
-    vm->hv_hypercall_gpa = 0;
-    if (!hv_is_gpa_protected_locked(vm, old_gpa, MIME_PAGE_SIZE))
-      hv_vtl_protect(vm, old_gpa, MIME_PAGE_SIZE, true);
+    bool old_prot = hv_is_gpa_protected_locked(vm, old_gpa, MIME_PAGE_SIZE);
+    if (!hv_hypercall_transition(vm, 0, old_gpa, old_prot)) {
+      pthread_mutex_unlock(&vm->hv_lock);
+      return false;
+    }
   }
   vm->hv_hypercall_msr = gpa;
   pthread_mutex_unlock(&vm->hv_lock);
@@ -626,6 +709,8 @@ bool mime_hv_msr_read(MimeVcpu *vcpu, uint32_t idx, uint64_t *val)
     *val = 0;
     return true;
   case MIME_HV_MSR_VP_RUNTIME:
+    *val = hv_vp_runtime(vcpu);
+    return true;
   case MIME_HV_MSR_TIME_REF_COUNT:
     *val = hv_now(vm);
     return true;
@@ -636,7 +721,12 @@ bool mime_hv_msr_read(MimeVcpu *vcpu, uint32_t idx, uint64_t *val)
     return true;
   case MIME_HV_MSR_TSC_FREQUENCY:
 #ifdef __linux__
-    *val = vm->tsc_hz;
+    if (vm->tsc_hz)
+      *val = vm->tsc_hz;
+    else if (vm->msr_cfg.nominal_mhz)
+      *val = vm->msr_cfg.nominal_mhz * 1000000ull;
+    else
+      *val = 2000000000ull;
 #else
     *val = 0;
 #endif
@@ -648,7 +738,11 @@ bool mime_hv_msr_read(MimeVcpu *vcpu, uint32_t idx, uint64_t *val)
     *val = vcpu->hv_npiep_config;
     return true;
   case MIME_HV_MSR_ICR:
+    *val = vcpu->hv_icr;
+    return true;
   case MIME_HV_MSR_TPR:
+    *val = vcpu->hv_tpr;
+    return true;
   case MIME_HV_MSR_GUEST_IDLE:
     *val = 0;
     return true;
@@ -667,6 +761,9 @@ bool mime_hv_msr_read(MimeVcpu *vcpu, uint32_t idx, uint64_t *val)
   case MIME_HV_MSR_SIMP:
     *val = vcpu->hv_simp;
     return true;
+  case MIME_HV_MSR_EOM:
+    *val = 0;
+    return true;
   case MIME_HV_MSR_REENLIGHTENMENT_CONTROL:
     pthread_mutex_lock(&vm->hv_lock);
     *val = vm->hv_reenlightenment_ctl;
@@ -680,6 +777,17 @@ bool mime_hv_msr_read(MimeVcpu *vcpu, uint32_t idx, uint64_t *val)
   case MIME_HV_MSR_TSC_EMULATION_STATUS:
     pthread_mutex_lock(&vm->hv_lock);
     *val = vm->hv_tsc_emulation_status;
+    pthread_mutex_unlock(&vm->hv_lock);
+    return true;
+  case MIME_HV_MSR_STIME_UNHALTED_TIMER_CONFIG:
+    *val = vcpu->hv_unhalted_timer_cfg;
+    return true;
+  case MIME_HV_MSR_STIME_UNHALTED_TIMER_COUNT:
+    *val = vcpu->hv_unhalted_timer_cnt;
+    return true;
+  case MIME_HV_MSR_TSC_INVARIANT_CONTROL:
+    pthread_mutex_lock(&vm->hv_lock);
+    *val = vm->hv_tsc_invariant_ctl;
     pthread_mutex_unlock(&vm->hv_lock);
     return true;
   default: {
@@ -762,11 +870,16 @@ bool mime_hv_msr_write(MimeVcpu *vcpu, uint32_t idx, uint64_t val)
     return true;
   }
   case MIME_HV_MSR_EOI:
-  case MIME_HV_MSR_ICR:
   case MIME_HV_MSR_EOM:
     return true;
+  case MIME_HV_MSR_ICR:
+    vcpu->hv_icr = val;
+    return true;
   case MIME_HV_MSR_TPR:
-    return (val & ~0xFFull) == 0;
+    if (val & ~0xFFull)
+      return false;
+    vcpu->hv_tpr = val;
+    return true;
   case MIME_HV_MSR_NPIEP_CONFIG:
     if ((val & ~0x8000000Full) || (vcpu->hv_npiep_config & 0x80000000ull))
       return false;
@@ -777,10 +890,14 @@ bool mime_hv_msr_write(MimeVcpu *vcpu, uint32_t idx, uint64_t val)
     if ((val & 0xFFEull) || !hv_gpa_valid(vm, gpa))
       return false;
     if (val & 1ull) {
-      void *p = mime_vm_phys_write(vm, gpa, MIME_PAGE_SIZE);
-      if (!p)
+      pthread_mutex_lock(&vm->hv_lock);
+      void *p = hv_phys_write_locked(vm, gpa, MIME_PAGE_SIZE);
+      if (!p) {
+        pthread_mutex_unlock(&vm->hv_lock);
         return false;
+      }
       memset(p, 0, MIME_PAGE_SIZE);
+      pthread_mutex_unlock(&vm->hv_lock);
     }
     vcpu->hv_assist_page = val;
     return true;
@@ -795,10 +912,14 @@ bool mime_hv_msr_write(MimeVcpu *vcpu, uint32_t idx, uint64_t val)
     if ((val & 0xFFEull) || !hv_gpa_valid(vm, gpa))
       return false;
     if (val & 1ull) {
-      void *p = mime_vm_phys_write(vm, gpa, MIME_PAGE_SIZE);
-      if (!p)
+      pthread_mutex_lock(&vm->hv_lock);
+      void *p = hv_phys_write_locked(vm, gpa, MIME_PAGE_SIZE);
+      if (!p) {
+        pthread_mutex_unlock(&vm->hv_lock);
         return false;
+      }
       memset(p, 0, MIME_PAGE_SIZE);
+      pthread_mutex_unlock(&vm->hv_lock);
     }
     vcpu->hv_siefp = val;
     return true;
@@ -808,10 +929,14 @@ bool mime_hv_msr_write(MimeVcpu *vcpu, uint32_t idx, uint64_t val)
     if ((val & 0xFFEull) || !hv_gpa_valid(vm, gpa))
       return false;
     if (val & 1ull) {
-      void *p = mime_vm_phys_write(vm, gpa, MIME_PAGE_SIZE);
-      if (!p)
+      pthread_mutex_lock(&vm->hv_lock);
+      void *p = hv_phys_write_locked(vm, gpa, MIME_PAGE_SIZE);
+      if (!p) {
+        pthread_mutex_unlock(&vm->hv_lock);
         return false;
+      }
       memset(p, 0, MIME_PAGE_SIZE);
+      pthread_mutex_unlock(&vm->hv_lock);
     }
     vcpu->hv_simp = val;
     return true;
@@ -832,11 +957,37 @@ bool mime_hv_msr_write(MimeVcpu *vcpu, uint32_t idx, uint64_t val)
     vm->hv_tsc_emulation_ctl = val;
     pthread_mutex_unlock(&vm->hv_lock);
     return true;
+  case MIME_HV_MSR_TSC_EMULATION_STATUS:
+    if (val & ~1ull)
+      return false;
+    pthread_mutex_lock(&vm->hv_lock);
+    vm->hv_tsc_emulation_status = val;
+    pthread_mutex_unlock(&vm->hv_lock);
+    return true;
+  case MIME_HV_MSR_STIME_UNHALTED_TIMER_CONFIG: {
+    if (val & ~0x1FFull)
+      return false;
+    uint32_t vec = (uint32_t)(val & 0xFFu);
+    if ((val & 0x100ull) && vec != 2u && vec < 16u)
+      return false;
+    vcpu->hv_unhalted_timer_cfg = val;
+    return true;
+  }
+  case MIME_HV_MSR_STIME_UNHALTED_TIMER_COUNT:
+    vcpu->hv_unhalted_timer_cnt = val;
+    return true;
+  case MIME_HV_MSR_TSC_INVARIANT_CONTROL:
+    if (val & ~1ull)
+      return false;
+    pthread_mutex_lock(&vm->hv_lock);
+    vm->hv_tsc_invariant_ctl = val;
+    pthread_mutex_unlock(&vm->hv_lock);
+    return true;
   default: {
     if (idx >= MIME_HV_MSR_SINT0 && idx <= MIME_HV_MSR_SINT15) {
-      if (val & ~0x700FFull)
+      if (val & ~0x300FFull)
         return false;
-      if (!(val & 0x10000ull) && !(val & 0x40000ull) && (val & 0xFFu) < 16u)
+      if (!(val & 0x10000ull) && (val & 0xFFu) < 16u)
         return false;
       vcpu->hv_sint[idx - MIME_HV_MSR_SINT0] = val;
       return true;
@@ -986,6 +1137,8 @@ static uint64_t hv_get_register(MimeVcpu *vcpu, unsigned name,
     value[0] = vcpu->index;
     return MIME_HV_SUCCESS;
   case MIME_HV_REG_VP_RUNTIME:
+    value[0] = hv_vp_runtime(vcpu);
+    return MIME_HV_SUCCESS;
   case MIME_HV_REG_TIME_REF_COUNT:
     value[0] = hv_now(vm);
     return MIME_HV_SUCCESS;
@@ -1667,6 +1820,16 @@ static uint64_t hv_dispatch_common(MimeVcpu *vcpu, uint64_t input,
     break;
   }
   case MIME_HV_CALL_GET_PARTITION_ID: {
+    if (fast) {
+      if (!fast_buf)
+        break;
+      uint64_t id = is_x64 ? 1ull : MIME_HV_PARTITION_ROOT;
+      memcpy(fast_buf, &id, sizeof(id));
+      if (fast_out)
+        *fast_out = true;
+      result = MIME_HV_SUCCESS;
+      break;
+    }
     result = hv_mem_write(vcpu, out_gpa, 8, &out);
     if (result)
       break;
