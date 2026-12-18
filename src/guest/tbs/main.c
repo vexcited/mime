@@ -30,9 +30,10 @@ BOOL tbs_context_valid(TBS_HCONTEXT context)
   return ((const TBS_CONTEXT_STATE *)context)->Magic == CONTEXT_MAGIC;
 }
 
-#define IOCTL_TPM_GET_DEVICEINFO 0x0022C01Cu
-#define IOCTL_TPM_SUBMIT_RAW     0x0022C0C0u
-#define IOCTL_TPM_GET_STATUS     0x0022C0C4u
+#define IOCTL_TPM_GET_DEVICEINFO     0x0022C01Cu
+#define IOCTL_TPM_SUBMIT_RAW         0x0022C0C0u
+#define IOCTL_TPM_GET_STATUS         0x0022C0C4u
+#define IOCTL_TPM_CREATE_WINDOWS_KEY 0x0022C19Cu
 
 static HANDLE host_tpm_handle(void);
 
@@ -378,7 +379,18 @@ TBS_RESULT WINAPI Tbsi_Create_Windows_Key(UINT32 key)
 {
   if (key != 0x81000001u && key != 0x81010001u)
     return TBS_E_BAD_PARAMETER;
-  if (!Tbsi_Is_Tpm_Present())
+
+  HANDLE hw = host_tpm_handle();
+  if (hw == INVALID_HANDLE_VALUE)
     return TBS_E_TPM_NOT_FOUND;
-  return TBS_E_OWNERAUTH_NOT_FOUND;
+
+  DWORD got = 0;
+  if (DeviceIoControl(hw, IOCTL_TPM_CREATE_WINDOWS_KEY, &key, sizeof(key),
+                      nullptr, 0, &got, nullptr))
+    return TBS_SUCCESS;
+
+  DWORD err = GetLastError();
+  if (err == ERROR_INVALID_PARAMETER)
+    return TBS_E_BAD_PARAMETER;
+  return TBS_E_IOERROR;
 }

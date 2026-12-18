@@ -231,18 +231,26 @@ ULONG WINAPI GetDeviceIDWithTimeout(PBYTE buffer, UINT32 size, PUINT32 needed, U
         return hresult_from_win32(error);
     *needed = length;
     if (buffer && backed) {
-        *backed = 0;
-        DWORD value = 0, bytes = 4, public_size = 0;
-        LONG missing = read_value(DEVICE_ID_KEY, L"WindowsAIKPub", REG_BINARY, nullptr, &public_size);
-        if (missing == ERROR_FILE_NOT_FOUND) {
-            error = read_value(DEVICE_ID_KEY, L"TpmBackedDeviceID", REG_DWORD, &value, &bytes);
-            if (!error)
-                *backed = value != 0;
-            else if (error != ERROR_FILE_NOT_FOUND)
-                return hresult_from_win32(error);
-        } else if (missing) {
-            return hresult_from_win32(missing);
-        }
+      *backed = 0;
+      DWORD value = 0, bytes = sizeof(value), public_size = 0;
+      LONG pub_err = read_value(DEVICE_ID_KEY, L"WindowsAIKPub", REG_BINARY,
+                                nullptr, &public_size);
+      if (pub_err == ERROR_SUCCESS && public_size > 0) {
+        error = read_value(DEVICE_ID_KEY, L"TpmBackedDeviceID", REG_DWORD,
+                           &value, &bytes);
+        if (error == ERROR_SUCCESS)
+          *backed = value != 0;
+        else if (error == ERROR_FILE_NOT_FOUND ||
+                 error == ERROR_PATH_NOT_FOUND)
+          *backed = 1;
+        else
+          return hresult_from_win32(error);
+      }
+      else if (pub_err != ERROR_FILE_NOT_FOUND &&
+               pub_err != ERROR_PATH_NOT_FOUND &&
+               pub_err != ERROR_SUCCESS) {
+        return hresult_from_win32(pub_err);
+      }
     }
     return 0;
 }
@@ -352,24 +360,99 @@ TBS_RESULT WINAPI Tbsi_Get_TCG_Logs(UINT32 start, PUINT32 next, PBYTE buffer,
   return r;
 }
 
-/*
- * a boot log of the old format holds events of a 32 byte header with a 20 byte digest and the size of the event
- * data. the first event of a crypto agile log names the digests, which this iterator does not read.
- */
+typedef struct {
+  UINT16 id;
+  UINT16 size;
+} WBCL_ALG;
+
+static UINT16 wbcl_find_alg_size(const WBCL_ALG *algs, ULONG count, UINT16 id)
+{
+  for (ULONG i = 0; i < count; i++) {
+    if (algs[i].id == id)
+      return algs[i].size;
+  }
+  return 0;
+}
+
+static ULONG read_le32(const BYTE *p)
+{
+  return (ULONG)p[0] | ((ULONG)p[1] << 8) |
+         ((ULONG)p[2] << 16) | ((ULONG)p[3] << 24);
+}
+
+static UINT16 read_le16(const BYTE *p)
+{
+  return (UINT16)((UINT16)p[0] | ((UINT16)p[1] << 8));
+}
+
+/* validates both legacy sha-1 tcg 1.2 and crypto-agile tcg pfp 2.0 logs. */
 static ULONG log_check(const BYTE *log, ULONG size)
 {
-    if (size < 0x20)
-        return 0xC0070057u;
-    ULONG at = 0;
+  if (size < 32)
+    return 0xC0070057u;
+
+  ULONG first_type = read_le32(log + 4);
+  ULONG first_size = read_le32(log + 28);
+  if (first_size > size - 32)
+    return 0xC007000Du;
+
+  if (first_type == 3u && first_size >= 29 &&
+      memcmp(log + 32, "Spec ID Event03", 16) == 0) {
+    const BYTE *spec = log + 32;
+    ULONG num_algs = read_le32(spec + 24);
+    if (!num_algs || num_algs > 16 || 29 + num_algs * 4 > first_size)
+      return 0xC007000Du;
+
+    WBCL_ALG algs[16];
+    for (ULONG i = 0; i < num_algs; i++) {
+      algs[i].id = read_le16(spec + 28 + i * 4);
+      algs[i].size = read_le16(spec + 30 + i * 4);
+      if (!algs[i].size || algs[i].size > 128)
+        return 0xC007000Du;
+    }
+
+    BYTE vendor_size = spec[28 + num_algs * 4];
+    if (29 + num_algs * 4 + (ULONG)vendor_size > first_size)
+      return 0xC007000Du;
+
+    ULONG at = 32 + first_size;
     while (at < size) {
-        if (size - at < 32)
-            return 0xC007000Du;
-        ULONG event = *(const ULONG *)(log + at + 28);
-        if (event > size - at - 32)
-            return 0xC007000Du;
-        at += 32 + event;
+      if (size - at < 12)
+        return 0xC007000Du;
+      ULONG dcount = read_le32(log + at + 8);
+      if (dcount > 16)
+        return 0xC007000Du;
+      ULONG pos = at + 12;
+      for (ULONG d = 0; d < dcount; d++) {
+        if (size - pos < 2)
+          return 0xC007000Du;
+        UINT16 aid = read_le16(log + pos);
+        UINT16 asz = wbcl_find_alg_size(algs, num_algs, aid);
+        if (!asz || size - pos < (ULONG)(2 + asz))
+          return 0xC007000Du;
+        pos += 2 + asz;
+      }
+      if (size - pos < 4)
+        return 0xC007000Du;
+      ULONG ev_size = read_le32(log + pos);
+      pos += 4;
+      if (ev_size > size - pos)
+        return 0xC007000Du;
+      at = pos + ev_size;
     }
     return 0;
+  }
+
+  ULONG at = 0;
+  while (at < size) {
+    if (size - at < 32)
+      return 0xC007000Du;
+    ULONG event = read_le32(log + at + 28);
+    if (event > size - at - 32)
+      return 0xC007000Du;
+    at += 32 + event;
+  }
+  return 0;
 }
 
 ULONG WINAPI Tbsi_FilterLog(const BYTE *log, ULONG size, ULONG flags, PBYTE output, ULONG output_size, PULONG needed)

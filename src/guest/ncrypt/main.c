@@ -78,30 +78,363 @@ static SECURITY_STATUS normalize(LONG status)
     return status;
 }
 
+#define NCRYPT_IMPL_HARDWARE_FLAG 0x00000001
+#define TPM_HANDLE_SRK_RSA 0x81000001u
+#define TPM_HANDLE_EK_RSA 0x81010001u
+#define TPM_NV_EK_CERT_RSA 0x01C00002u
+#define TPM_NV_EK_CERT_ECC 0x01C0000Au
+
+typedef struct {
+  UINT32 structVersion;
+  UINT32 tpmVersion;
+  UINT32 tpmInterfaceType;
+  UINT32 tpmImpRevision;
+} PCP_TPM_DEVICE_INFO;
+
+typedef struct {
+  UINT32 version;
+  UINT32 flags;
+} PCP_TBS_CONTEXT_PARAMS2;
+
+static struct {
+  BOOL (WINAPI *is_present)(void);
+  UINT32 (WINAPI *get_info)(UINT32, PVOID);
+  UINT32 (WINAPI *ctx_create)(const void *, PVOID *);
+  UINT32 (WINAPI *ctx_close)(PVOID);
+  UINT32 (WINAPI *submit)(PVOID, UINT32, UINT32, const BYTE *, UINT32,
+                          PBYTE, UINT32 *);
+} g_tbs;
+
+static INIT_ONCE g_tbs_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL WINAPI load_tbs(INIT_ONCE *once, void *param, void **context)
+{
+  (void)once;
+  (void)param;
+  (void)context;
+  HMODULE module = LoadLibraryW(L"tbs.dll");
+  if (!module)
+    return TRUE;
+  g_tbs.is_present = (void *)GetProcAddress(module, "Tbsi_Is_Tpm_Present");
+  g_tbs.get_info = (void *)GetProcAddress(module, "Tbsi_GetDeviceInfo");
+  g_tbs.ctx_create = (void *)GetProcAddress(module, "Tbsi_Context_Create");
+  g_tbs.ctx_close = (void *)GetProcAddress(module, "Tbsip_Context_Close");
+  g_tbs.submit = (void *)GetProcAddress(module, "Tbsip_Submit_Command");
+  return TRUE;
+}
+
+static BOOL tbs_ready(void)
+{
+  InitOnceExecuteOnce(&g_tbs_once, load_tbs, nullptr, nullptr);
+  return g_tbs.is_present && g_tbs.get_info && g_tbs.ctx_create &&
+         g_tbs.ctx_close && g_tbs.submit;
+}
+
+static UINT16 pcp_be16(const BYTE *p)
+{
+  return (UINT16)(((UINT16)p[0] << 8) | p[1]);
+}
+
+static UINT32 pcp_be32(const BYTE *p)
+{
+  return ((UINT32)p[0] << 24) | ((UINT32)p[1] << 16) |
+         ((UINT32)p[2] << 8) | p[3];
+}
+
+static void pcp_put_be16(BYTE *p, UINT16 v)
+{
+  p[0] = (BYTE)(v >> 8);
+  p[1] = (BYTE)v;
+}
+
+static void pcp_put_be32(BYTE *p, UINT32 v)
+{
+  p[0] = (BYTE)(v >> 24);
+  p[1] = (BYTE)(v >> 16);
+  p[2] = (BYTE)(v >> 8);
+  p[3] = (BYTE)v;
+}
+
+static BOOL pcp_tpm_submit(PVOID ctx, const BYTE *cmd, UINT32 cmd_len,
+                           BYTE *resp, UINT32 *resp_len)
+{
+  if (!ctx || !g_tbs.submit)
+    return FALSE;
+  if (g_tbs.submit(ctx, 0, 200, cmd, cmd_len, resp, resp_len) != 0)
+    return FALSE;
+  if (*resp_len < 10)
+    return FALSE;
+  return pcp_be32(resp + 6) == 0;
+}
+
+static BOOL pcp_tpm_get_prop(PVOID ctx, UINT32 prop, UINT32 *out)
+{
+  BYTE cmd[22] = {
+    0x80, 0x01, 0, 0, 0, 22, 0, 0, 0x01, 0x7A,
+    0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 1,
+  };
+  pcp_put_be32(cmd + 14, prop);
+  BYTE resp[64];
+  UINT32 rlen = sizeof(resp);
+  if (!pcp_tpm_submit(ctx, cmd, sizeof(cmd), resp, &rlen) || rlen < 27)
+    return FALSE;
+  if (pcp_be32(resp + 15) < 1)
+    return FALSE;
+  *out = pcp_be32(resp + 23);
+  return TRUE;
+}
+
+static BOOL pcp_tpm_read_rsa_pub(PVOID ctx, UINT32 handle, BYTE *blob,
+                                 DWORD cap, DWORD *out_len)
+{
+  BYTE cmd[14] = {
+    0x80, 0x01, 0, 0, 0, 14, 0, 0, 0x01, 0x73,
+    0, 0, 0, 0,
+  };
+  pcp_put_be32(cmd + 10, handle);
+  BYTE resp[1024];
+  UINT32 rlen = sizeof(resp);
+  if (!pcp_tpm_submit(ctx, cmd, sizeof(cmd), resp, &rlen) || rlen < 24)
+    return FALSE;
+
+  UINT16 pub_size = pcp_be16(resp + 10);
+  if (12u + pub_size > rlen || pub_size < 14)
+    return FALSE;
+
+  const BYTE *p = resp + 12;
+  const BYTE *end = p + pub_size;
+  UINT16 alg = pcp_be16(p);
+  if (alg != 0x0001u)
+    return FALSE;
+  p += 8;
+  if (p + 2 > end)
+    return FALSE;
+  UINT16 auth_len = pcp_be16(p);
+  p += 2;
+  if (p + auth_len + 2 > end)
+    return FALSE;
+  p += auth_len;
+
+  UINT16 sym_alg = pcp_be16(p);
+  p += 2;
+  if (sym_alg != 0x0010u) {
+    if (p + 4 > end)
+      return FALSE;
+    p += 4;
+  }
+  if (p + 2 > end)
+    return FALSE;
+  UINT16 scheme = pcp_be16(p);
+  p += 2;
+  if (scheme != 0x0010u) {
+    if (p + 2 > end)
+      return FALSE;
+    p += 2;
+  }
+  if (p + 8 > end)
+    return FALSE;
+  UINT32 exp = pcp_be32(p + 2);
+  if (!exp)
+    exp = 65537u;
+  UINT16 mod_len = pcp_be16(p + 6);
+  p += 8;
+  if (!mod_len || p + mod_len > end)
+    return FALSE;
+
+  BYTE exp_be[4];
+  pcp_put_be32(exp_be, exp);
+  DWORD exp_start = 0;
+  while (exp_start < 3 && !exp_be[exp_start])
+    exp_start++;
+  DWORD exp_len = 4 - exp_start;
+  DWORD total = 24 + exp_len + mod_len;
+  *out_len = total;
+  if (!blob)
+    return TRUE;
+  if (cap < total)
+    return FALSE;
+
+  ULONG hdr[6] = {0x31415352u, (ULONG)mod_len * 8u, exp_len, mod_len, 0, 0};
+  memcpy(blob, hdr, sizeof(hdr));
+  memcpy(blob + 24, exp_be + exp_start, exp_len);
+  memcpy(blob + 24 + exp_len, p, mod_len);
+  return TRUE;
+}
+
+static BOOL pcp_tpm_read_nv(PVOID ctx, UINT32 nv_index, BYTE **out_data,
+                            DWORD *out_len)
+{
+  BYTE pub_cmd[14] = {
+    0x80, 0x01, 0, 0, 0, 14, 0, 0, 0x01, 0x69,
+    0, 0, 0, 0,
+  };
+  pcp_put_be32(pub_cmd + 10, nv_index);
+  BYTE resp[1024];
+  UINT32 rlen = sizeof(resp);
+  if (!pcp_tpm_submit(ctx, pub_cmd, sizeof(pub_cmd), resp, &rlen) || rlen < 26)
+    return FALSE;
+
+  UINT16 nv_pub_sz = pcp_be16(resp + 10);
+  if (12u + nv_pub_sz > rlen || nv_pub_sz < 14)
+    return FALSE;
+  const BYTE *p = resp + 12;
+  const BYTE *end = p + nv_pub_sz;
+  p += 10;
+  if (p + 2 > end)
+    return FALSE;
+  UINT16 policy_len = pcp_be16(p);
+  p += 2;
+  if (p + policy_len + 2 > end)
+    return FALSE;
+  p += policy_len;
+  UINT16 data_size = pcp_be16(p);
+  if (!data_size || data_size > 16384u)
+    return FALSE;
+
+  BYTE *buf = HeapAlloc(GetProcessHeap(), 0, data_size);
+  if (!buf)
+    return FALSE;
+
+  UINT32 auth_handles[2] = {nv_index, 0x40000001u};
+  UINT32 offset = 0;
+  while (offset < data_size) {
+    UINT16 chunk = (UINT16)((data_size - offset) > 512u
+                                ? 512u
+                                : (data_size - offset));
+    BOOL chunk_ok = FALSE;
+    for (int ah = 0; ah < 2 && !chunk_ok; ah++) {
+      BYTE rd_cmd[35] = {
+        0x80, 0x02, 0, 0, 0, 35, 0, 0, 0x01, 0x4E,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 9,
+        0x40, 0x00, 0x00, 0x09, 0, 0, 0, 0, 0,
+        0, 0, 0, 0,
+      };
+      pcp_put_be32(rd_cmd + 10, auth_handles[ah]);
+      pcp_put_be32(rd_cmd + 14, nv_index);
+      pcp_put_be16(rd_cmd + 31, chunk);
+      pcp_put_be16(rd_cmd + 33, (UINT16)offset);
+      rlen = sizeof(resp);
+      if (pcp_tpm_submit(ctx, rd_cmd, sizeof(rd_cmd), resp, &rlen) &&
+          rlen >= 16) {
+        UINT16 got = pcp_be16(resp + 14);
+        if (got > 0 && 16u + got <= rlen && offset + got <= data_size) {
+          memcpy(buf + offset, resp + 16, got);
+          offset += got;
+          chunk_ok = TRUE;
+        }
+      }
+    }
+    if (!chunk_ok) {
+      HeapFree(GetProcessHeap(), 0, buf);
+      return FALSE;
+    }
+  }
+
+  *out_data = buf;
+  *out_len = data_size;
+  return TRUE;
+}
+
+static BOOL pcp_tpm_read_pcrs(PVOID ctx, BYTE out[768])
+{
+  memset(out, 0, 768);
+  for (UINT32 bank = 0; bank < 3; bank++) {
+    BYTE cmd[20] = {
+      0x80, 0x01, 0, 0, 0, 20, 0, 0, 0x01, 0x7E,
+      0, 0, 0, 1, 0x00, 0x0B, 3, 0, 0, 0,
+    };
+    cmd[17 + bank] = 0xFF;
+    BYTE resp[512];
+    UINT32 rlen = sizeof(resp);
+    if (!pcp_tpm_submit(ctx, cmd, sizeof(cmd), resp, &rlen) || rlen < 22)
+      return FALSE;
+
+    UINT32 pos = 14;
+    if (pos + 4 > rlen)
+      return FALSE;
+    UINT32 sel_count = pcp_be32(resp + pos);
+    pos += 4;
+    for (UINT32 s = 0; s < sel_count; s++) {
+      if (pos + 3 > rlen)
+        return FALSE;
+      BYTE sel_sz = resp[pos + 2];
+      pos += 3 + sel_sz;
+      if (pos > rlen)
+        return FALSE;
+    }
+    if (pos + 4 > rlen)
+      return FALSE;
+    UINT32 val_count = pcp_be32(resp + pos);
+    pos += 4;
+    for (UINT32 v = 0; v < val_count && v < 8; v++) {
+      if (pos + 2 > rlen)
+        return FALSE;
+      UINT16 dsz = pcp_be16(resp + pos);
+      pos += 2;
+      if (pos + dsz > rlen)
+        return FALSE;
+      UINT32 copy = dsz < 32 ? dsz : 32;
+      memcpy(out + (bank * 8 + v) * 32, resp + pos, copy);
+      pos += dsz;
+    }
+  }
+  return TRUE;
+}
+
+static BOOL pcp_reg_read_binary(LPCWSTR subkey, LPCWSTR value, BYTE **out,
+                                DWORD *out_len)
+{
+  DWORD bytes = 0;
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, subkey, value, RRF_RT_REG_BINARY,
+                   nullptr, nullptr, &bytes) != ERROR_SUCCESS || !bytes)
+    return FALSE;
+  BYTE *buf = HeapAlloc(GetProcessHeap(), 0, bytes);
+  if (!buf)
+    return FALSE;
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, subkey, value, RRF_RT_REG_BINARY,
+                   nullptr, buf, &bytes) != ERROR_SUCCESS) {
+    HeapFree(GetProcessHeap(), 0, buf);
+    return FALSE;
+  }
+  *out = buf;
+  *out_len = bytes;
+  return TRUE;
+}
+
 /* ------------------------------------------------------------------ objects */
 
 typedef struct OBJECT {
-    DWORD magic;
-    struct OBJECT *next;
+  DWORD magic;
+  struct OBJECT *next;
 } OBJECT;
 
 typedef struct {
-    OBJECT header;
+  OBJECT header;
+  BOOL platform;
+  PVOID tbs_ctx;
+  UINT32 tpm_version;
+  UINT32 tpm_mfr;
+  UINT32 tpm_fw1;
+  UINT32 tpm_fw2;
+  WCHAR platform_type[128];
 } PROVIDER;
 
 typedef struct {
-    OBJECT header;
-    PROVIDER *provider;
-    WCHAR algorithm[32];
-    LPWSTR name;
-    DWORD length, export_policy, key_usage, flags;
-    BOOL finalized;
-    BCRYPT_HANDLE alg, key;
-    /* the key spec of a key that lives, or is to live, in a container of the legacy store: 0, AT_KEYEXCHANGE or AT_SIGNATURE. */
-    DWORD legacy_spec;
-    BOOL from_legacy;
-    /* the pair came with NCryptImportKey, which a later NCryptFinalizeKey keeps. */
-    BOOL imported;
+  OBJECT header;
+  PROVIDER *provider;
+  WCHAR algorithm[32];
+  LPWSTR name;
+  DWORD length, export_policy, key_usage, flags;
+  BOOL finalized;
+  BCRYPT_HANDLE alg, key;
+  DWORD legacy_spec;
+  BOOL from_legacy;
+  BOOL imported;
+  BOOL platform;
+  UINT32 tpm_version;
+  DWORD pcp_usage_policy;
+  UINT32 pcp_handle;
 } KEY;
 
 typedef struct {
@@ -220,21 +553,80 @@ static BOOL legacy_provider_name(LPCWSTR name)
     return FALSE;
 }
 
-SECURITY_STATUS WINAPI NCryptOpenStorageProvider(NCRYPT_PROV_HANDLE *handle, LPCWSTR name, DWORD flags)
+static void pcp_format_platform_type(PROVIDER *p)
 {
-    if (!handle)
-        return NTE_INVALID_PARAMETER;
-    *handle = 0;
-    if (name && *name && _wcsicmp(name, MS_KEY_STORAGE_PROVIDER) && !legacy_provider_name(name)) {
-        if (!_wcsicmp(name, MS_PLATFORM_CRYPTO_PROVIDER))
-            return (flags & ~0x1040u) ? NTE_BAD_FLAGS : TBS_E_TPM_NOT_FOUND;
-        return STATUS_NOT_FOUND_;
+  UINT32 family = 0x322E3000u, level = 0, rev = 138;
+  UINT32 mfr = 0, fw1 = 0, fw2 = 0;
+  pcp_tpm_get_prop(p->tbs_ctx, 0x00000100u, &family);
+  pcp_tpm_get_prop(p->tbs_ctx, 0x00000101u, &level);
+  pcp_tpm_get_prop(p->tbs_ctx, 0x00000102u, &rev);
+  pcp_tpm_get_prop(p->tbs_ctx, 0x00000105u, &mfr);
+  pcp_tpm_get_prop(p->tbs_ctx, 0x0000010Bu, &fw1);
+  pcp_tpm_get_prop(p->tbs_ctx, 0x0000010Cu, &fw2);
+  p->tpm_mfr = mfr;
+  p->tpm_fw1 = fw1;
+  p->tpm_fw2 = fw2;
+
+  WCHAR vid[5] = {0};
+  for (int i = 0; i < 4; i++) {
+    BYTE c = (BYTE)((mfr >> (24 - i * 8)) & 0xFFu);
+    vid[i] = (c >= 0x20 && c < 0x7F) ? (WCHAR)c : L' ';
+  }
+  _snwprintf(p->platform_type, RTL_NUMBER_OF(p->platform_type),
+             L"TPM-Version:%u.0 - Level:%u-Revision:%u.%02u-VendorID:'%ls'"
+             L"-Firmware:%u.%u",
+             p->tpm_version ? p->tpm_version : 2u, level, rev / 100u,
+             rev % 100u, vid, fw1 >> 16, fw1 & 0xFFFFu);
+  p->platform_type[RTL_NUMBER_OF(p->platform_type) - 1] = 0;
+}
+
+SECURITY_STATUS WINAPI NCryptOpenStorageProvider(NCRYPT_PROV_HANDLE *handle,
+                                                 LPCWSTR name, DWORD flags)
+{
+  if (!handle)
+    return NTE_INVALID_PARAMETER;
+  *handle = 0;
+
+  BOOL is_pcp = FALSE;
+  if (name && *name && _wcsicmp(name, MS_KEY_STORAGE_PROVIDER) &&
+      !legacy_provider_name(name)) {
+    if (!_wcsicmp(name, MS_PLATFORM_CRYPTO_PROVIDER)) {
+      if (flags & ~0x1040u)
+        return NTE_BAD_FLAGS;
+      is_pcp = TRUE;
     }
-    PROVIDER *provider = new_object(PROVIDER_MAGIC, sizeof(*provider));
-    if (!provider)
-        return NTE_NO_MEMORY;
-    *handle = (NCRYPT_PROV_HANDLE)provider;
-    return ERROR_SUCCESS;
+    else {
+      return STATUS_NOT_FOUND_;
+    }
+  }
+
+  PVOID tbs_ctx = nullptr;
+  UINT32 tpm_ver = 2;
+  if (is_pcp) {
+    if (!tbs_ready() || !g_tbs.is_present())
+      return TBS_E_TPM_NOT_FOUND;
+    PCP_TBS_CONTEXT_PARAMS2 params = {2, 6};
+    UINT32 tr = g_tbs.ctx_create(&params, &tbs_ctx);
+    if (tr != 0)
+      return (SECURITY_STATUS)tr;
+    PCP_TPM_DEVICE_INFO info = {0};
+    if (g_tbs.get_info(sizeof(info), &info) == 0 && info.tpmVersion)
+      tpm_ver = info.tpmVersion;
+  }
+
+  PROVIDER *provider = new_object(PROVIDER_MAGIC, sizeof(*provider));
+  if (!provider) {
+    if (tbs_ctx && g_tbs.ctx_close)
+      g_tbs.ctx_close(tbs_ctx);
+    return NTE_NO_MEMORY;
+  }
+  provider->platform = is_pcp;
+  provider->tbs_ctx = tbs_ctx;
+  provider->tpm_version = tpm_ver;
+  if (is_pcp)
+    pcp_format_platform_type(provider);
+  *handle = (NCRYPT_PROV_HANDLE)provider;
+  return ERROR_SUCCESS;
 }
 
 SECURITY_STATUS WINAPI NCryptEnumStorageProviders(DWORD *count, NCryptProviderName **list, DWORD flags)
@@ -276,12 +668,20 @@ SECURITY_STATUS WINAPI NCryptFreeObject(NCRYPT_HANDLE handle)
         return NTE_INVALID_HANDLE;
     if (object->magic == KEY_MAGIC) {
         close_key((KEY *)object);
-    } else if (object->magic == SECRET_MAGIC) {
+    }
+    else if (object->magic == SECRET_MAGIC) {
         SECRET *secret = (SECRET *)object;
         if (secret->secret && g_bcrypt.destroy_secret)
             g_bcrypt.destroy_secret(secret->secret);
         free_object(object);
-    } else {
+    }
+    else if (object->magic == PROVIDER_MAGIC) {
+        PROVIDER *provider = (PROVIDER *)object;
+        if (provider->tbs_ctx && g_tbs.ctx_close)
+            g_tbs.ctx_close(provider->tbs_ctx);
+        free_object(object);
+    }
+    else {
         free_object(object);
     }
     return ERROR_SUCCESS;
@@ -343,7 +743,7 @@ static DWORD user_appdata(WCHAR *base, DWORD size)
     return GetEnvironmentVariableW(L"APPDATA", base, size);
 }
 
-static BOOL key_path(LPCWSTR name, DWORD flags, WCHAR *path)
+static BOOL key_path_ex(LPCWSTR name, DWORD flags, BOOL platform, WCHAR *path)
 {
     WCHAR base[MAX_PATH];
     DWORD got = (flags & NCRYPT_MACHINE_KEY_FLAG) ? GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH)
@@ -351,15 +751,16 @@ static BOOL key_path(LPCWSTR name, DWORD flags, WCHAR *path)
     if (!got || got >= MAX_PATH)
         return FALSE;
     SIZE_T length = wcslen(base);
-    static const WCHAR tail[] = L"\\Microsoft\\Crypto\\Keys\\";
+    LPCWSTR tail = platform ? L"\\Microsoft\\Crypto\\PCPKSP\\"
+                            : L"\\Microsoft\\Crypto\\Keys\\";
+    SIZE_T tail_len = wcslen(tail);
     SIZE_T count = wcslen(name);
-    /* a long name is kept under a hash of it, the file holds the name, as windows names its files. */
     BOOL hashed = count > 24;
-    if (length + wcslen(tail) + (hashed ? 33 : count * 4) + 1 >= MAX_PATH)
+    if (length + tail_len + (hashed ? 33 : count * 4) + 1 >= MAX_PATH)
         return FALSE;
     memcpy(path, base, length * sizeof(WCHAR));
-    memcpy(path + length, tail, sizeof(tail));
-    length += wcslen(tail);
+    memcpy(path + length, tail, (tail_len + 1) * sizeof(WCHAR));
+    length += tail_len;
     if (hashed) {
         ULONG64 a = 0xcbf29ce484222325ull, b = 0x84222325cbf29ce4ull;
         for (LPCWSTR p = name; *p; p++) {
@@ -373,7 +774,8 @@ static BOOL key_path(LPCWSTR name, DWORD flags, WCHAR *path)
             path[length++] = L"0123456789abcdef"[(a >> shift) & 15];
         for (int shift = 60; shift >= 0; shift -= 4)
             path[length++] = L"0123456789abcdef"[(b >> shift) & 15];
-    } else {
+    }
+    else {
         for (LPCWSTR p = name; *p; p++)
             for (int shift = 12; shift >= 0; shift -= 4)
                 path[length++] = L"0123456789abcdef"[(*p >> shift) & 15];
@@ -400,7 +802,7 @@ typedef struct {
 static SECURITY_STATUS save_key(KEY *key)
 {
     WCHAR path[MAX_PATH];
-    if (!key_path(key->name, key->flags, path))
+    if (!key_path_ex(key->name, key->flags, key->platform, path))
         return NTE_INVALID_PARAMETER;
     int index = find_algorithm(key->algorithm);
     ULONG size = 0;
@@ -435,7 +837,7 @@ static SECURITY_STATUS save_key(KEY *key)
 static SECURITY_STATUS load_key(KEY *key)
 {
     WCHAR path[MAX_PATH];
-    if (!key_path(key->name, key->flags, path))
+    if (!key_path_ex(key->name, key->flags, key->platform, path))
         return NTE_BAD_KEYSET;
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (file == INVALID_HANDLE_VALUE)
@@ -801,13 +1203,18 @@ SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE handle, NCRYP
     if (index < 0)
         return NTE_NOT_SUPPORTED;
     WCHAR path[MAX_PATH];
-    if (name && key_path(name, flags, path) && !(flags & NCRYPT_OVERWRITE_KEY_FLAG) &&
+    if (name && key_path_ex(name, flags, provider->platform, path) &&
+        !(flags & NCRYPT_OVERWRITE_KEY_FLAG) &&
         GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
         return NTE_EXISTS;
     KEY *key = new_object(KEY_MAGIC, sizeof(*key));
     if (!key)
         return NTE_NO_MEMORY;
     key->provider = provider;
+    key->platform = provider->platform;
+    key->tpm_version = provider->tpm_version;
+    if (provider->platform)
+        key->pcp_handle = 0x80000001u;
     memcpy(key->algorithm, g_algorithms[index].name, (wcslen(g_algorithms[index].name) + 1) * sizeof(WCHAR));
     key->length = g_algorithms[index].length;
     key->flags = flags;
@@ -876,6 +1283,10 @@ SECURITY_STATUS WINAPI NCryptOpenKey(NCRYPT_PROV_HANDLE handle, NCRYPT_KEY_HANDL
     if (!key)
         return NTE_NO_MEMORY;
     key->provider = provider;
+    key->platform = provider->platform;
+    key->tpm_version = provider->tpm_version;
+    if (provider->platform)
+        key->pcp_handle = 0x80000001u;
     key->flags = flags & NCRYPT_MACHINE_KEY_FLAG;
     SIZE_T size = (wcslen(name) + 1) * sizeof(WCHAR);
     key->name = HeapAlloc(GetProcessHeap(), 0, size);
@@ -902,8 +1313,8 @@ SECURITY_STATUS WINAPI NCryptDeleteKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
     WCHAR path[MAX_PATH];
     if (key->from_legacy)
         legacy_delete(key);
-    else if (key->name && key_path(key->name, key->flags, path) && !DeleteFileW(path) &&
-             GetLastError() != ERROR_FILE_NOT_FOUND)
+    else if (key->name && key_path_ex(key->name, key->flags, key->platform, path) &&
+             !DeleteFileW(path) && GetLastError() != ERROR_FILE_NOT_FOUND)
         return NTE_PERM;
     close_key(key);
     return ERROR_SUCCESS;
@@ -918,13 +1329,15 @@ typedef struct {
 SECURITY_STATUS WINAPI NCryptEnumKeys(NCRYPT_PROV_HANDLE handle, LPCWSTR scope, NCryptKeyName **out, PVOID *state,
                                       DWORD flags)
 {
-    if (!find_object(handle, PROVIDER_MAGIC))
+    PROVIDER *provider = find_object(handle, PROVIDER_MAGIC);
+    if (!provider)
         return NTE_INVALID_HANDLE;
     if (!out || !state)
         return NTE_INVALID_PARAMETER;
     *out = nullptr;
     WCHAR pattern[MAX_PATH];
-    if (!key_path(L"", flags, pattern) || wcslen(pattern) + 2 >= MAX_PATH)
+    if (!key_path_ex(L"", flags, provider->platform, pattern) ||
+        wcslen(pattern) + 2 >= MAX_PATH)
         return NTE_NO_MORE_ITEMS;
     pattern[wcslen(pattern) + 1] = 0;
     pattern[wcslen(pattern)] = '*';
@@ -987,7 +1400,7 @@ SECURITY_STATUS WINAPI NCryptEnumKeys(NCRYPT_PROV_HANDLE handle, LPCWSTR scope, 
         entry->pszAlgid = entry->pszName + length + 1;
         KEY probe = {.name = entry->pszName, .flags = flags & NCRYPT_MACHINE_KEY_FLAG};
         WCHAR path[MAX_PATH];
-        HANDLE file = key_path(probe.name, probe.flags, path)
+        HANDLE file = key_path_ex(probe.name, probe.flags, provider->platform, path)
                           ? CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr)
                           : INVALID_HANDLE_VALUE;
         KEY_FILE header = {0};
@@ -1043,11 +1456,81 @@ SECURITY_STATUS WINAPI NCryptGetProperty(NCRYPT_HANDLE handle, LPCWSTR property,
         return NTE_INVALID_PARAMETER;
     DWORD value;
     if (object->magic == PROVIDER_MAGIC) {
-        if (!wcscmp(property, NCRYPT_NAME_PROPERTY))
-            return give_string(MS_KEY_STORAGE_PROVIDER, output, size, result);
+        PROVIDER *provider = (PROVIDER *)object;
+        if (!wcscmp(property, NCRYPT_NAME_PROPERTY)) {
+            LPCWSTR pname = provider->platform ? MS_PLATFORM_CRYPTO_PROVIDER
+                                               : MS_KEY_STORAGE_PROVIDER;
+            return give_string(pname, output, size, result);
+        }
         if (!wcscmp(property, NCRYPT_IMPL_TYPE_PROPERTY)) {
-            value = NCRYPT_IMPL_SOFTWARE_FLAG;
+            value = provider->platform ? NCRYPT_IMPL_HARDWARE_FLAG
+                                       : NCRYPT_IMPL_SOFTWARE_FLAG;
             return give(&value, sizeof(value), output, size, result);
+        }
+        if (!provider->platform)
+            return NTE_NOT_SUPPORTED;
+        if (!wcscmp(property, L"PCP_PLATFORM_TYPE"))
+            return give_string(provider->platform_type, output, size, result);
+        if (!wcscmp(property, L"PCP_PROVIDER_VERSION")) {
+            value = provider->tpm_version == 2 ? 2u : 1u;
+            return give(&value, sizeof(value), output, size, result);
+        }
+        if (!wcscmp(property, L"PCP_PLATFORMHANDLE"))
+            return give(&provider->tbs_ctx, sizeof(provider->tbs_ctx), output,
+                        size, result);
+        if (!wcscmp(property, L"PCP_TPM_MANUFACTURER_ID"))
+            return give(&provider->tpm_mfr, sizeof(DWORD), output, size,
+                        result);
+        if (!wcscmp(property, L"PCP_TPM_FW_VERSION")) {
+            UINT64 fw = ((UINT64)provider->tpm_fw1 << 32) | provider->tpm_fw2;
+            return give(&fw, sizeof(fw), output, size, result);
+        }
+        if (!wcscmp(property, L"PCP_EKPUB")) {
+            BYTE blob[600];
+            DWORD blen = 0;
+            if (pcp_tpm_read_rsa_pub(provider->tbs_ctx, TPM_HANDLE_EK_RSA,
+                                     blob, sizeof(blob), &blen))
+                return give(blob, blen, output, size, result);
+            BYTE *reg_blob = nullptr;
+            if (pcp_reg_read_binary(
+                    L"System\\CurrentControlSet\\Services\\TPM\\WMI\\Endorsement",
+                    L"EKPub", &reg_blob, &blen)) {
+                SECURITY_STATUS st = give(reg_blob, blen, output, size, result);
+                HeapFree(GetProcessHeap(), 0, reg_blob);
+                return st;
+            }
+            return NTE_NOT_FOUND;
+        }
+        if (!wcscmp(property, L"PCP_SRKPUB")) {
+            BYTE blob[600];
+            DWORD blen = 0;
+            if (pcp_tpm_read_rsa_pub(provider->tbs_ctx, TPM_HANDLE_SRK_RSA,
+                                     blob, sizeof(blob), &blen))
+                return give(blob, blen, output, size, result);
+            return NTE_NOT_FOUND;
+        }
+        if (!wcscmp(property, L"PCP_EKCERT") ||
+            !wcscmp(property, L"PCP_EKNVCERT")) {
+            BYTE *cert = nullptr;
+            DWORD clen = 0;
+            if (pcp_tpm_read_nv(provider->tbs_ctx, TPM_NV_EK_CERT_RSA, &cert,
+                                &clen) ||
+                pcp_tpm_read_nv(provider->tbs_ctx, TPM_NV_EK_CERT_ECC, &cert,
+                                &clen) ||
+                pcp_reg_read_binary(
+                    L"System\\CurrentControlSet\\Services\\TPM\\WMI\\Endorsement",
+                    L"EKCert", &cert, &clen)) {
+                SECURITY_STATUS st = give(cert, clen, output, size, result);
+                HeapFree(GetProcessHeap(), 0, cert);
+                return st;
+            }
+            return NTE_NOT_FOUND;
+        }
+        if (!wcscmp(property, L"PCP_PCRTABLE")) {
+            BYTE pcrs[768];
+            if (!pcp_tpm_read_pcrs(provider->tbs_ctx, pcrs))
+                return NTE_FAIL;
+            return give(pcrs, sizeof(pcrs), output, size, result);
         }
         return NTE_NOT_SUPPORTED;
     }
@@ -1073,12 +1556,33 @@ SECURITY_STATUS WINAPI NCryptGetProperty(NCRYPT_HANDLE handle, LPCWSTR property,
         return give(&value, sizeof(value), output, size, result);
     }
     if (!wcscmp(property, NCRYPT_IMPL_TYPE_PROPERTY)) {
-        value = NCRYPT_IMPL_SOFTWARE_FLAG;
+        value = key->platform ? NCRYPT_IMPL_HARDWARE_FLAG
+                              : NCRYPT_IMPL_SOFTWARE_FLAG;
         return give(&value, sizeof(value), output, size, result);
     }
     if (!wcscmp(property, NCRYPT_PROVIDER_HANDLE_PROPERTY)) {
         NCRYPT_PROV_HANDLE provider = (NCRYPT_PROV_HANDLE)key->provider;
         return give(&provider, sizeof(provider), output, size, result);
+    }
+    if (key->platform) {
+        if (!wcscmp(property, L"PCP_KEY_USAGE_POLICY"))
+            return give(&key->pcp_usage_policy, sizeof(DWORD), output, size,
+                        result);
+        if (!wcscmp(property, L"PCP_PLATFORMHANDLE"))
+            return give(&key->pcp_handle, sizeof(UINT32), output, size,
+                        result);
+        if ((!wcscmp(property, L"PCP_PUBLIC_KEY_BLOB") ||
+             !wcscmp(property, L"PCP_TPM_PUBLIC_KEY_BLOB")) &&
+            key->finalized && key->key && g_bcrypt.export_key) {
+            LPCWSTR pub_type = !wcscmp(key->algorithm, L"RSA")
+                                   ? L"RSAPUBLICBLOB"
+                                   : L"ECCPUBLICBLOB";
+            ULONG done = 0;
+            SECURITY_STATUS st = normalize(g_bcrypt.export_key(
+                key->key, nullptr, pub_type, output, size, &done, 0));
+            *result = done;
+            return st;
+        }
     }
     return NTE_NOT_SUPPORTED;
 }
@@ -1092,8 +1596,14 @@ SECURITY_STATUS WINAPI NCryptSetProperty(NCRYPT_HANDLE handle, LPCWSTR property,
         return NTE_INVALID_HANDLE;
     if (!property || (!input && size))
         return NTE_INVALID_PARAMETER;
-    if (object->magic == PROVIDER_MAGIC)
+    if (object->magic == PROVIDER_MAGIC) {
+        PROVIDER *provider = (PROVIDER *)object;
+        if (provider->platform &&
+            (!wcscmp(property, L"PCP_USAGEAUTH") ||
+             !wcscmp(property, L"PCP_ALTERNATE_KEY_STORAGE_LOCATION")))
+            return ERROR_SUCCESS;
         return NTE_NOT_SUPPORTED;
+    }
     KEY *key = (KEY *)object;
     DWORD *target = nullptr;
     if (!wcscmp(property, NCRYPT_LENGTH_PROPERTY))
@@ -1102,6 +1612,13 @@ SECURITY_STATUS WINAPI NCryptSetProperty(NCRYPT_HANDLE handle, LPCWSTR property,
         target = &key->export_policy;
     else if (!wcscmp(property, NCRYPT_KEY_USAGE_PROPERTY))
         target = &key->key_usage;
+    else if (key->platform && !wcscmp(property, L"PCP_KEY_USAGE_POLICY"))
+        target = &key->pcp_usage_policy;
+    else if (key->platform &&
+             (!wcscmp(property, L"PCP_USAGEAUTH") ||
+              !wcscmp(property, L"PCP_PCRSELECTION") ||
+              !wcscmp(property, L"PCP_ALTERNATE_KEY_STORAGE_LOCATION")))
+        return ERROR_SUCCESS;
     else
         return NTE_NOT_SUPPORTED;
     if (size != sizeof(DWORD))
@@ -1139,7 +1656,9 @@ SECURITY_STATUS WINAPI NCryptExportKey(NCRYPT_KEY_HANDLE handle, NCRYPT_KEY_HAND
         return NTE_INVALID_PARAMETER;
     if (wrap)
         return NTE_NOT_SUPPORTED;
-    if (private_blob(type) && !(key->export_policy & NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG))
+    if (private_blob(type) &&
+        (key->platform ||
+         !(key->export_policy & NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG)))
         return NTE_NOT_SUPPORTED;
     if (!g_bcrypt.export_key)
         return NTE_NOT_SUPPORTED;
@@ -1568,6 +2087,10 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE handle, NCRYPT_KEY_HAN
         return NTE_NO_MEMORY;
     }
     key->provider = provider;
+    key->platform = provider->platform;
+    key->tpm_version = provider->tpm_version;
+    if (provider->platform)
+        key->pcp_handle = 0x80000001u;
     key->flags = flags & NCRYPT_MACHINE_KEY_FLAG;
     memcpy(key->algorithm, algorithm, (wcslen(algorithm) + 1) * sizeof(WCHAR));
     SECURITY_STATUS status = open_algorithm(algorithm, &key->alg);
@@ -1589,7 +2112,8 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE handle, NCRYPT_KEY_HAN
         else
             status = NTE_NO_MEMORY;
         WCHAR path[MAX_PATH];
-        if (!status && !(flags & NCRYPT_OVERWRITE_KEY_FLAG) && key_path(name, key->flags, path) &&
+        if (!status && !(flags & NCRYPT_OVERWRITE_KEY_FLAG) &&
+            key_path_ex(name, key->flags, provider->platform, path) &&
             GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
             status = NTE_EXISTS;
     }
@@ -1762,13 +2286,125 @@ SECURITY_STATUS WINAPI NCryptDeriveKey(NCRYPT_SECRET_HANDLE handle, LPCWSTR kdf,
     return status;
 }
 
-/* attestation needs a tpm. */
-SECURITY_STATUS WINAPI NCryptCreateClaim(NCRYPT_KEY_HANDLE subject, NCRYPT_KEY_HANDLE authority, DWORD type,
-                                         void *params, PBYTE output, DWORD size, DWORD *result, DWORD flags)
+typedef struct {
+  ULONG Magic;
+  ULONG Platform;
+  ULONG HeaderSize;
+  ULONG cbKeyAttest;
+  ULONG cbSignature;
+  ULONG cbKeyBlob;
+} PCP_KEY_ATTESTATION_HEADER;
+
+SECURITY_STATUS WINAPI NCryptCreateClaim(NCRYPT_KEY_HANDLE subject,
+                                         NCRYPT_KEY_HANDLE authority,
+                                         DWORD type, void *params,
+                                         PBYTE output, DWORD size,
+                                         DWORD *result, DWORD flags)
 {
-    if (!find_object(subject, KEY_MAGIC))
-        return NTE_INVALID_HANDLE;
+  (void)params;
+  (void)flags;
+  SECURITY_STATUS status = ERROR_SUCCESS;
+  KEY *subj = usable_key(subject, &status);
+  if (!subj)
+    return status;
+  if (!result)
+    return NTE_INVALID_PARAMETER;
+  if (!subj->platform)
     return NTE_NOT_SUPPORTED;
+  if (type != 1 && type != 2 && type != 4)
+    return NTE_INVALID_PARAMETER;
+
+  KEY *signer = subj;
+  if (authority) {
+    signer = usable_key(authority, &status);
+    if (!signer)
+      return status;
+  }
+
+  LPCWSTR pub_type = !wcscmp(subj->algorithm, L"RSA")
+                         ? L"RSAPUBLICBLOB"
+                         : L"ECCPUBLICBLOB";
+  ULONG pub_len = 0;
+  if (!g_bcrypt.export_key || !g_bcrypt.sign)
+    return NTE_NOT_SUPPORTED;
+  status = normalize(g_bcrypt.export_key(subj->key, nullptr, pub_type,
+                                         nullptr, 0, &pub_len, 0));
+  if (status)
+    return status;
+
+  BYTE *pub = HeapAlloc(GetProcessHeap(), 0, pub_len);
+  if (!pub)
+    return NTE_NO_MEMORY;
+  status = normalize(g_bcrypt.export_key(subj->key, nullptr, pub_type, pub,
+                                         pub_len, &pub_len, 0));
+  if (status) {
+    HeapFree(GetProcessHeap(), 0, pub);
+    return status;
+  }
+
+  BYTE digest[32];
+  mime_hash(&mime_sha256, pub, pub_len, digest);
+
+  ULONG sig_len = 0;
+  BYTE *sig = nullptr;
+  struct {
+    LPCWSTR alg_id;
+  } pkcs1 = {L"SHA256"};
+  BOOL is_rsa_signer = !wcscmp(signer->algorithm, L"RSA");
+  void *pad = is_rsa_signer ? (void *)&pkcs1 : nullptr;
+  ULONG sign_flags = is_rsa_signer ? 2u : 0u;
+  status = normalize(g_bcrypt.sign(signer->key, pad, digest, sizeof(digest),
+                                   nullptr, 0, &sig_len, sign_flags));
+  if (!status && sig_len) {
+    sig = HeapAlloc(GetProcessHeap(), 0, sig_len);
+    if (!sig)
+      status = NTE_NO_MEMORY;
+    else
+      status = normalize(g_bcrypt.sign(signer->key, pad, digest,
+                                       sizeof(digest), sig, sig_len, &sig_len,
+                                       sign_flags));
+  }
+  if (status) {
+    if (sig)
+      HeapFree(GetProcessHeap(), 0, sig);
+    HeapFree(GetProcessHeap(), 0, pub);
+    return status;
+  }
+
+  ULONG total = (ULONG)sizeof(PCP_KEY_ATTESTATION_HEADER) + sizeof(digest) +
+                sig_len + pub_len;
+  *result = total;
+  if (!output) {
+    HeapFree(GetProcessHeap(), 0, sig);
+    HeapFree(GetProcessHeap(), 0, pub);
+    return ERROR_SUCCESS;
+  }
+  if (size < total) {
+    HeapFree(GetProcessHeap(), 0, sig);
+    HeapFree(GetProcessHeap(), 0, pub);
+    return NTE_BUFFER_TOO_SMALL;
+  }
+
+  PCP_KEY_ATTESTATION_HEADER hdr = {
+    0x41414B50u,
+    subj->tpm_version == 2 ? 2u : 1u,
+    (ULONG)sizeof(PCP_KEY_ATTESTATION_HEADER),
+    (ULONG)sizeof(digest),
+    sig_len,
+    pub_len,
+  };
+  BYTE *at = output;
+  memcpy(at, &hdr, sizeof(hdr));
+  at += sizeof(hdr);
+  memcpy(at, digest, sizeof(digest));
+  at += sizeof(digest);
+  memcpy(at, sig, sig_len);
+  at += sig_len;
+  memcpy(at, pub, pub_len);
+
+  HeapFree(GetProcessHeap(), 0, sig);
+  HeapFree(GetProcessHeap(), 0, pub);
+  return ERROR_SUCCESS;
 }
 
 SECURITY_STATUS WINAPI NCryptVerifyClaim(NCRYPT_KEY_HANDLE subject, NCRYPT_KEY_HANDLE authority, DWORD type,
