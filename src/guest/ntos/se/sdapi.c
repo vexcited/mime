@@ -155,3 +155,81 @@ BOOLEAN NTAPI SeValidSecurityDescriptor(ULONG length, PSECURITY_DESCRIPTOR descr
     return length >= 20 && (((SECURITY_DESCRIPTOR_RELATIVE *)descriptor)->Control & SE_SELF_RELATIVE) &&
            RtlValidRelativeSecurityDescriptor(descriptor, length, 0);
 }
+
+NTSTATUS NTAPI SeAdjustObjectSecurity(PVOID object,
+                                      PSECURITY_INFORMATION security_info,
+                                      PSECURITY_DESCRIPTOR modification,
+                                      PSECURITY_DESCRIPTOR *object_descriptor,
+                                      ULONG flags, POOL_TYPE pool_type,
+                                      PGENERIC_MAPPING mapping)
+{
+  if (!security_info || !modification || !object_descriptor)
+    return STATUS_INVALID_PARAMETER;
+
+  return SeSetSecurityDescriptorInfoEx(object, security_info, modification,
+                                       object_descriptor, flags,
+                                       (ULONG)pool_type, mapping);
+}
+
+#define SE_CRITICAL_ACE_FLAG_ 0x20u
+
+static BOOLEAN dacl_contains_ace(PACL dacl, UCHAR type, ACCESS_MASK mask,
+                                 const UCHAR *sid)
+{
+  const UCHAR *ace = (const UCHAR *)(dacl + 1);
+  for (ULONG i = 0; i < dacl->AceCount; i++) {
+    USHORT size = *(const USHORT *)(ace + 2);
+    if (size < 16)
+      break;
+    if (ace[0] == type && *(const ULONG *)(ace + 4) == mask &&
+        SepSidEqual(ace + 8, sid))
+      return TRUE;
+    ace += size;
+  }
+  return FALSE;
+}
+
+void NTAPI SeCheckForCriticalAceRemoval(PSECURITY_DESCRIPTOR current_sd,
+                                        PSECURITY_DESCRIPTOR new_sd,
+                                        ACCESS_MASK desired_access,
+                                        PBOOLEAN critical_ace_removed)
+{
+  (void)desired_access;
+  if (!critical_ace_removed)
+    return;
+
+  *critical_ace_removed = FALSE;
+  if (!current_sd || !new_sd)
+    return;
+
+  BOOLEAN cur_present = FALSE;
+  BOOLEAN cur_defaulted = FALSE;
+  PACL cur_dacl = nullptr;
+  if (!NT_SUCCESS(RtlGetDaclSecurityDescriptor(current_sd, &cur_present,
+                                               &cur_dacl, &cur_defaulted)) ||
+      !cur_present || !cur_dacl || !cur_dacl->AceCount)
+    return;
+
+  BOOLEAN new_present = FALSE;
+  BOOLEAN new_defaulted = FALSE;
+  PACL new_dacl = nullptr;
+  if (!NT_SUCCESS(RtlGetDaclSecurityDescriptor(new_sd, &new_present, &new_dacl,
+                                               &new_defaulted)))
+    return;
+
+  const UCHAR *ace = (const UCHAR *)(cur_dacl + 1);
+  for (ULONG i = 0; i < cur_dacl->AceCount; i++) {
+    USHORT size = *(const USHORT *)(ace + 2);
+    if (size < 16)
+      break;
+    if (ace[1] & SE_CRITICAL_ACE_FLAG_) {
+      if (!new_present || !new_dacl ||
+          !dacl_contains_ace(new_dacl, ace[0], *(const ULONG *)(ace + 4),
+                             ace + 8)) {
+        *critical_ace_removed = TRUE;
+        return;
+      }
+    }
+    ace += size;
+  }
+}

@@ -1520,7 +1520,7 @@ static NTSTATUS query_process(HANDLE handle, PROCESSINFOCLASS klass, PVOID info,
 }
 
 /* a realtime class needs the increase priority privilege. */
-static NTSTATUS set_priority_class(PEPROCESS process, UCHAR klass)
+NTSTATUS PspSetPriorityClass(PEPROCESS process, UCHAR klass)
 {
     if (klass >= RTL_NUMBER_OF(g_class_base))
         return STATUS_INVALID_PARAMETER;
@@ -1898,14 +1898,14 @@ NTSTATUS NTAPI NtSetInformationProcess(HANDLE handle, PROCESSINFOCLASS klass,
         break;
     }
     case ProcessPriorityClass:
-        status = set_priority_class(process, (UCHAR)(value >> 8));
+        status = PspSetPriorityClass(process, (UCHAR)(value >> 8));
         break;
     case MX_PROCESS_PRIORITY_CLASS_EX: {
         ULONG flags = (ULONG)value & 0xFFFF;
         if (!flags || (flags & ~(ULONG)(PROCESS_PRIORITY_CLASS_EX_FOREGROUND | PROCESS_PRIORITY_CLASS_EX_CLASS)))
             status = STATUS_INVALID_PARAMETER;
         else if (flags & PROCESS_PRIORITY_CLASS_EX_CLASS)
-            status = set_priority_class(process, (UCHAR)(value >> 16));
+            status = PspSetPriorityClass(process, (UCHAR)(value >> 16));
         if (NT_SUCCESS(status) && (flags & PROCESS_PRIORITY_CLASS_EX_FOREGROUND))
             process->Foreground = (UCHAR)(value >> 24) != 0;
         break;
@@ -2798,4 +2798,197 @@ void PsInitialize(void)
     ObCreateHandle(system, system, PROCESS_ALL_ACCESS, OBJ_KERNEL_HANDLE, &self);
 
     PsInitializeIdleThread();
+}
+
+typedef struct _PROCESS_STATE_CHANGE {
+  PEPROCESS Process;
+  BOOLEAN Active;
+} PROCESS_STATE_CHANGE;
+
+static POBJECT_TYPE g_proc_state_type;
+static POBJECT_TYPE g_activity_ref_type;
+static EX_PUSH_LOCK g_proc_state_lock;
+
+static void proc_state_delete(PVOID obj)
+{
+  PROCESS_STATE_CHANGE *sc = (PROCESS_STATE_CHANGE *)obj;
+  if (sc->Process)
+    ObDereferenceObject(sc->Process);
+}
+
+static POBJECT_TYPE ensure_proc_state_type(void)
+{
+  POBJECT_TYPE t = __atomic_load_n(&g_proc_state_type, __ATOMIC_ACQUIRE);
+  if (t)
+    return t;
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_proc_state_lock);
+  t = g_proc_state_type;
+  if (!t) {
+    OBJECT_TYPE_INITIALIZER init = {};
+    init.ValidAccessMask = STANDARD_RIGHTS_ALL | 0xFFFF;
+    init.DeleteProcedure = proc_state_delete;
+    ObSetGenericMapping(&init, STANDARD_RIGHTS_READ, STANDARD_RIGHTS_WRITE,
+                        STANDARD_RIGHTS_EXECUTE, STANDARD_RIGHTS_ALL | 0xFFFF);
+    t = ObCreateObjectType(L"ProcessStateChange", &init);
+    __atomic_store_n(&g_proc_state_type, t, __ATOMIC_RELEASE);
+  }
+  ExfReleasePushLockExclusive(&g_proc_state_lock);
+  KeLeaveCriticalRegion();
+  return t;
+}
+
+static POBJECT_TYPE ensure_activity_ref_type(void)
+{
+  POBJECT_TYPE t = __atomic_load_n(&g_activity_ref_type, __ATOMIC_ACQUIRE);
+  if (t)
+    return t;
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_proc_state_lock);
+  t = g_activity_ref_type;
+  if (!t) {
+    OBJECT_TYPE_INITIALIZER init = {};
+    init.ValidAccessMask = STANDARD_RIGHTS_ALL | 0xFFFF;
+    init.DeleteProcedure = proc_state_delete;
+    ObSetGenericMapping(&init, STANDARD_RIGHTS_READ, STANDARD_RIGHTS_WRITE,
+                        STANDARD_RIGHTS_EXECUTE, STANDARD_RIGHTS_ALL | 0xFFFF);
+    t = ObCreateObjectType(L"ActivityReference", &init);
+    __atomic_store_n(&g_activity_ref_type, t, __ATOMIC_RELEASE);
+  }
+  ExfReleasePushLockExclusive(&g_proc_state_lock);
+  KeLeaveCriticalRegion();
+  return t;
+}
+
+NTSTATUS NTAPI NtCreateProcessStateChange(PHANDLE handle, ACCESS_MASK access,
+                                          POBJECT_ATTRIBUTES attributes,
+                                          HANDLE process_handle, ULONG64 flags)
+{
+  if (!handle || flags)
+    return STATUS_INVALID_PARAMETER;
+  POBJECT_TYPE type = ensure_proc_state_type();
+  if (!type)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  PEPROCESS process = nullptr;
+  NTSTATUS status = PsReferenceProcessHandle(process_handle,
+                                             PROCESS_SUSPEND_RESUME, &process);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  OBJECT_ATTRIBUTES oa;
+  UNICODE_STRING name = {};
+  status = ObCaptureObjectAttributes(attributes, &oa, &name);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(process);
+    return status;
+  }
+
+  PROCESS_STATE_CHANGE *sc = nullptr;
+  status = ObCreateObject(type, attributes ? &oa : nullptr, mode, sizeof(*sc),
+                          (PVOID *)&sc);
+  if (!NT_SUCCESS(status)) {
+    KiFreeCapturedString(&name);
+    ObDereferenceObject(process);
+    return status;
+  }
+  sc->Process = process;
+  sc->Active = FALSE;
+
+  HANDLE h = nullptr;
+  ACCESS_MASK granted = access ? access : (STANDARD_RIGHTS_ALL | 0xFFFF);
+  status = ObInsertObjectNamed(sc, attributes ? &oa : nullptr, granted, mode,
+                               &h);
+  KiFreeCapturedString(&name);
+  if (NT_SUCCESS(status))
+    status = ObStoreHandle(handle, h);
+  return status;
+}
+
+NTSTATUS NTAPI NtChangeProcessState(HANDLE state_handle, HANDLE process_handle,
+                                    ULONG action, PVOID ext_info,
+                                    SIZE_T ext_len, ULONG64 flags)
+{
+  (void)ext_info;
+  (void)ext_len;
+  if (flags)
+    return STATUS_INVALID_PARAMETER;
+  POBJECT_TYPE type = ensure_proc_state_type();
+  if (!type)
+    return STATUS_INVALID_HANDLE;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  PROCESS_STATE_CHANGE *sc = nullptr;
+  NTSTATUS status = ObReferenceHandleFor(state_handle, 0, type, mode,
+                                         (PVOID *)&sc);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  PEPROCESS target = nullptr;
+  status = PsReferenceProcessHandle(process_handle, PROCESS_SUSPEND_RESUME,
+                                    &target);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(sc);
+    return status;
+  }
+  if (target != sc->Process) {
+    ObDereferenceObject(target);
+    ObDereferenceObject(sc);
+    return STATUS_INVALID_PARAMETER;
+  }
+  ObDereferenceObject(target);
+
+  if (action == 0) {
+    if (!sc->Active) {
+      sc->Active = TRUE;
+      status = NtSuspendProcess(process_handle);
+    }
+  }
+  else if (action == 1) {
+    if (sc->Active) {
+      sc->Active = FALSE;
+      status = NtResumeProcess(process_handle);
+    }
+  }
+  else {
+    status = STATUS_INVALID_PARAMETER;
+  }
+
+  ObDereferenceObject(sc);
+  return status;
+}
+
+NTSTATUS NTAPI NtAcquireProcessActivityReference(PHANDLE activity_ref,
+                                                 HANDLE parent_process,
+                                                 ULONG flags)
+{
+  if (!activity_ref || flags > 1)
+    return STATUS_INVALID_PARAMETER;
+  POBJECT_TYPE type = ensure_activity_ref_type();
+  if (!type)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  PEPROCESS process = nullptr;
+  NTSTATUS status = PsReferenceProcessHandle(parent_process,
+                                             PROCESS_QUERY_LIMITED_INFORMATION,
+                                             &process);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  PROCESS_STATE_CHANGE *ref = nullptr;
+  status = ObCreateObject(type, nullptr, mode, sizeof(*ref), (PVOID *)&ref);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(process);
+    return status;
+  }
+  ref->Process = process;
+  ref->Active = TRUE;
+
+  HANDLE h = nullptr;
+  status = ObInsertObject(ref, STANDARD_RIGHTS_ALL | 0xFFFF, 0, &h);
+  if (NT_SUCCESS(status))
+    status = ObStoreHandle(activity_ref, h);
+  return status;
 }

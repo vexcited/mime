@@ -326,6 +326,17 @@ NTSTATUS NTAPI NtSetEvent(HANDLE handle, PLONG previous)
     return event_op(handle, previous, 0);
 }
 
+NTSTATUS NTAPI NtSetEventBoostPriority(HANDLE handle)
+{
+  return event_op(handle, nullptr, 0);
+}
+
+NTSTATUS NTAPI NtSetEventEx(HANDLE handle, PLONG previous, PVOID extra)
+{
+  (void)extra;
+  return event_op(handle, previous, 0);
+}
+
 NTSTATUS NTAPI ZwSetEvent(HANDLE handle, PLONG previous)
 {
     PKTHREAD t = KiCurrentThread();
@@ -500,6 +511,66 @@ NTSTATUS NTAPI NtOpenTimer(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTE
     return open_named(ExTimerType, handle, access, attributes);
 }
 
+NTSTATUS NTAPI NtQueryTimer(HANDLE handle, ULONG klass, PVOID info,
+                            ULONG length, PULONG returned)
+{
+  if (klass != 0)
+    return STATUS_INVALID_INFO_CLASS;
+
+  struct {
+    LARGE_INTEGER RemainingTime;
+    BOOLEAN TimerState;
+  } basic = {};
+
+  if (length != sizeof(basic))
+    return STATUS_INFO_LENGTH_MISMATCH;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  NTSTATUS status = KiProbeQueryBuffer(info, length, sizeof(ULONG), TRUE);
+  if (NT_SUCCESS(status))
+    status = KiProbeReturnLength(returned);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ETIMER *t;
+  status = ObReferenceHandleFor(handle, 0x0001 /* TIMER_QUERY_STATE */,
+                                ExTimerType, mode, (PVOID *)&t);
+  if (status == STATUS_OBJECT_TYPE_MISMATCH) {
+    status = ObReferenceHandleFor(handle, 0x0001 /* TIMER_QUERY_STATE */,
+                                  g_timer2_type, mode, (PVOID *)&t);
+  }
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ULONG64 s = KiAcquireDispatcherLock();
+  basic.TimerState = t->Timer.Header.SignalState != 0;
+  if (t->Timer.TimerListEntry.Flink) {
+    ULONG64 now = KiQueryInterruptTime();
+    if (t->Timer.DueTime.QuadPart > now) {
+      basic.RemainingTime.QuadPart =
+          (LONGLONG)(t->Timer.DueTime.QuadPart - now);
+    }
+    else
+      basic.RemainingTime.QuadPart = 0;
+  }
+  else {
+    basic.RemainingTime.QuadPart = 0;
+  }
+  KiReleaseDispatcherLock(s);
+  ObDereferenceObject(t);
+
+  status = mode == UserMode ? KiCopyToUser(info, &basic, sizeof(basic))
+                            : (memcpy(info, &basic, sizeof(basic)),
+                               STATUS_SUCCESS);
+  ULONG out_len = sizeof(basic);
+  if (NT_SUCCESS(status) && returned) {
+    status = mode == UserMode
+                 ? KiCopyToUser(returned, &out_len, sizeof(out_len))
+                 : (*returned = out_len, STATUS_SUCCESS);
+  }
+  return status;
+}
+
 /*
  * SetWaitableTimer and CancelWaitableTimer take the high resolution timers of CreateWaitableTimerEx, which are of the
  * other type: measured on windows.
@@ -635,6 +706,189 @@ NTSTATUS NTAPI NtCancelTimer2(HANDLE handle, PVOID parameters)
     KeCancelTimer(&t->Timer);
     ObDereferenceObject(t);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtCreateIRTimer(PHANDLE handle, PVOID reserved,
+                               ACCESS_MASK access)
+{
+  HANDLE probe;
+  if (KeGetPreviousMode() == UserMode &&
+      (!NT_SUCCESS(KiCopyFromUser(&probe, handle, sizeof(probe))) ||
+       !NT_SUCCESS(KiCopyToUser(handle, &probe, sizeof(probe)))))
+    return STATUS_ACCESS_VIOLATION;
+  if (reserved)
+    return STATUS_INVALID_PARAMETER_2;
+  return create_named(g_timer2_type, sizeof(ETIMER), handle,
+                      access & (0xFF000000 | TIMER_ALL_ACCESS), nullptr,
+                      nullptr, init_timer, SynchronizationTimer, 0);
+}
+
+NTSTATUS NTAPI NtSetIRTimer(HANDLE handle, PLARGE_INTEGER due)
+{
+  if (!due)
+    return NtCancelTimer2(handle, nullptr);
+  return NtSetTimer2(handle, due, nullptr, nullptr);
+}
+
+typedef struct _EEVENT_PAIR {
+  KEVENT HighEvent;
+  KEVENT LowEvent;
+} EEVENT_PAIR;
+
+static POBJECT_TYPE g_event_pair_type;
+static EX_PUSH_LOCK g_event_pair_init_lock;
+
+static POBJECT_TYPE ensure_event_pair_type(void)
+{
+  POBJECT_TYPE t = __atomic_load_n(&g_event_pair_type, __ATOMIC_ACQUIRE);
+  if (t)
+    return t;
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_event_pair_init_lock);
+  t = g_event_pair_type;
+  if (!t) {
+    OBJECT_TYPE_INITIALIZER init = {};
+    init.ValidAccessMask = STANDARD_RIGHTS_ALL | 0xFFFF;
+    ObSetGenericMapping(&init, STANDARD_RIGHTS_READ, STANDARD_RIGHTS_WRITE,
+                        STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE,
+                        STANDARD_RIGHTS_ALL | 0xFFFF);
+    t = ObCreateObjectType(L"EventPair", &init);
+    __atomic_store_n(&g_event_pair_type, t, __ATOMIC_RELEASE);
+  }
+  ExfReleasePushLockExclusive(&g_event_pair_init_lock);
+  KeLeaveCriticalRegion();
+  return t;
+}
+
+static void init_event_pair(PVOID object, ULONG_PTR a, ULONG_PTR b)
+{
+  (void)a;
+  (void)b;
+  EEVENT_PAIR *ep = (EEVENT_PAIR *)object;
+  KeInitializeEvent(&ep->HighEvent, SynchronizationEvent, FALSE);
+  KeInitializeEvent(&ep->LowEvent, SynchronizationEvent, FALSE);
+}
+
+NTSTATUS NTAPI NtCreateEventPair(PHANDLE handle, ACCESS_MASK access,
+                                 POBJECT_ATTRIBUTES attributes)
+{
+  POBJECT_TYPE type = ensure_event_pair_type();
+  if (!type)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  return create_named(type, sizeof(EEVENT_PAIR), handle, access, attributes,
+                      nullptr, init_event_pair, 0, 0);
+}
+
+NTSTATUS NTAPI NtOpenEventPair(PHANDLE handle, ACCESS_MASK access,
+                               POBJECT_ATTRIBUTES attributes)
+{
+  POBJECT_TYPE type = ensure_event_pair_type();
+  if (!type)
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  return open_named(type, handle, access, attributes);
+}
+
+static NTSTATUS event_pair_op(HANDLE handle, ULONG op)
+{
+  POBJECT_TYPE type = ensure_event_pair_type();
+  if (!type)
+    return STATUS_INVALID_HANDLE;
+
+  EEVENT_PAIR *ep = nullptr;
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  NTSTATUS status = ObReferenceHandleFor(handle, SYNCHRONIZE, type, mode,
+                                         (PVOID *)&ep);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  switch (op) {
+    case 0:
+      KeSetEvent(&ep->HighEvent, 1, FALSE);
+      break;
+    case 1:
+      KeSetEvent(&ep->LowEvent, 1, FALSE);
+      break;
+    case 2:
+      status = KeWaitForSingleObject(&ep->HighEvent, UserRequest, mode, FALSE,
+                                     nullptr);
+      break;
+    case 3:
+      status = KeWaitForSingleObject(&ep->LowEvent, UserRequest, mode, FALSE,
+                                     nullptr);
+      break;
+    case 4:
+      KeSetEvent(&ep->HighEvent, 1, FALSE);
+      status = KeWaitForSingleObject(&ep->LowEvent, UserRequest, mode, FALSE,
+                                     nullptr);
+      break;
+    case 5:
+      KeSetEvent(&ep->LowEvent, 1, FALSE);
+      status = KeWaitForSingleObject(&ep->HighEvent, UserRequest, mode, FALSE,
+                                     nullptr);
+      break;
+  }
+
+  ObDereferenceObject(ep);
+  return status;
+}
+
+NTSTATUS NTAPI NtSetHighEventPair(HANDLE handle)
+{
+  return event_pair_op(handle, 0);
+}
+
+NTSTATUS NTAPI NtSetLowEventPair(HANDLE handle)
+{
+  return event_pair_op(handle, 1);
+}
+
+NTSTATUS NTAPI NtWaitHighEventPair(HANDLE handle)
+{
+  return event_pair_op(handle, 2);
+}
+
+NTSTATUS NTAPI NtWaitLowEventPair(HANDLE handle)
+{
+  return event_pair_op(handle, 3);
+}
+
+NTSTATUS NTAPI NtSetHighWaitLowEventPair(HANDLE handle)
+{
+  return event_pair_op(handle, 4);
+}
+
+NTSTATUS NTAPI NtSetLowWaitHighEventPair(HANDLE handle)
+{
+  return event_pair_op(handle, 5);
+}
+
+NTSTATUS NTAPI NtCreateCrossVmEvent(PHANDLE handle, ACCESS_MASK access,
+                                    POBJECT_ATTRIBUTES attributes, ULONG flags,
+                                    PGUID guid, ULONG reserved)
+{
+  (void)flags;
+  (void)guid;
+  (void)reserved;
+  if (!handle)
+    return STATUS_INVALID_PARAMETER;
+  return NtCreateEvent(handle, access, attributes, NotificationEvent, FALSE);
+}
+
+NTSTATUS NTAPI NtCreateCrossVmMutant(PHANDLE handle, ACCESS_MASK access,
+                                     POBJECT_ATTRIBUTES attributes,
+                                     ULONG flags, PGUID guid, ULONG reserved)
+{
+  (void)flags;
+  (void)guid;
+  (void)reserved;
+  if (!handle)
+    return STATUS_INVALID_PARAMETER;
+  return NtCreateMutant(handle, access, attributes, FALSE);
+}
+
+NTSTATUS NTAPI NtAcquireCrossVmMutant(HANDLE handle, PLARGE_INTEGER timeout)
+{
+  return NtWaitForSingleObject(handle, FALSE, timeout);
 }
 
 NTSTATUS NTAPI NtCancelTimer(HANDLE handle, PBOOLEAN current)

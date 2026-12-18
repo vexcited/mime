@@ -73,6 +73,16 @@ int __cdecl swprintf(wchar_t *buf, const wchar_t *fmt, ...)
     return n;
 }
 
+int __cdecl _swprintf(wchar_t *buf, const wchar_t *fmt, ...)
+{
+  va_list ap;
+
+  va_start(ap, fmt);
+  int n = _vswprintf(buf, fmt, ap);
+  va_end(ap);
+  return n;
+}
+
 /* count of _TRUNCATE cuts the text to the buffer, a smaller count cuts it to count characters. */
 int __cdecl _vsnwprintf_s(wchar_t *buf, size_t size, size_t count, const wchar_t *fmt, va_list ap)
 {

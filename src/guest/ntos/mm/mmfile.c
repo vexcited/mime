@@ -16,9 +16,16 @@ BOOLEAN NTAPI MmCanFileBeTruncated(PSECTION_OBJECT_POINTERS pointers, PLARGE_INT
     return TRUE;
 }
 
-ULONG NTAPI MmDoesFileHaveUserWritableReferences(PSECTION_OBJECT_POINTERS pointers)
+ULONG NTAPI MmDoesFileHaveUserWritableReferences(
+    PSECTION_OBJECT_POINTERS pointers)
 {
+  if (!pointers)
     return 0;
+  PVOID data_sec = __atomic_load_n(&pointers->DataSectionObject,
+                                   __ATOMIC_ACQUIRE);
+  if (!data_sec)
+    return 0;
+  return 1;
 }
 
 BOOLEAN NTAPI MmForceSectionClosed(PSECTION_OBJECT_POINTERS pointers, BOOLEAN delay_close)
@@ -31,10 +38,11 @@ BOOLEAN NTAPI MmForceSectionClosedEx(PSECTION_OBJECT_POINTERS pointers, ULONG fl
     return TRUE;
 }
 
-/* a workstation, which every mime machine is. */
 BOOLEAN NTAPI MmIsThisAnNtAsSystem(void)
 {
+  if (!SharedUserData)
     return FALSE;
+  return SharedUserData->NtProductType != 1u;
 }
 
 ULONG NTAPI MmQuerySystemSize(void)

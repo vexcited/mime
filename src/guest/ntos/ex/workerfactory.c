@@ -46,6 +46,7 @@ typedef struct WORKER_FACTORY {
     ULONG Pending, Waiting, Total;
     ULONG Starting; /* started and not at their first wait yet, so a packet that comes meanwhile starts no other. */
     ULONG Requests; /* workers asked for by a release or by class 9. */
+    BOOLEAN Paused;
     BOOLEAN Shutdown;
     NTSTATUS LastThreadCreationStatus;
 } WORKER_FACTORY;
@@ -113,7 +114,8 @@ void ExWorkerFactoryCheck(PVOID object)
 
 static BOOLEAN wants_worker(WORKER_FACTORY *factory)
 {
-    if (factory->Shutdown || factory->Total + factory->Pending >= factory->ThreadMaximum)
+    if (factory->Shutdown || factory->Paused ||
+        factory->Total + factory->Pending >= factory->ThreadMaximum)
         return FALSE;
     if (factory->Total + factory->Pending < factory->ThreadMinimum || factory->Requests)
         return TRUE;
@@ -315,7 +317,8 @@ NTSTATUS NTAPI NtQueryInformationWorkerFactory(HANDLE handle, ULONG klass, PVOID
     WORKER_FACTORY_BASIC_INFORMATION basic = {};
     ULONG64 state = KiAcquireRawLock(&factory->Lock);
     basic.IdleTimeout.QuadPart = factory->IdleTimeout;
-    basic.MayCreate = !factory->Waiting;
+    basic.Paused = factory->Paused;
+    basic.MayCreate = !factory->Waiting && !factory->Paused;
     basic.CreateInProgress = factory->Pending != 0;
     basic.Shutdown = factory->Shutdown;
     basic.BindingCount = (ULONG)factory->BindingCount;
@@ -347,8 +350,6 @@ NTSTATUS NTAPI NtSetInformationWorkerFactory(HANDLE handle, ULONG klass, PVOID i
 {
     if (klass < 2 || klass == 7 || klass > 15)
         return STATUS_INVALID_INFO_CLASS;
-    if (klass == 6)
-        return STATUS_NOT_IMPLEMENTED;
     ULONG64 value[2] = {};
     if (klass == 15) {
         if (length & 7)
@@ -396,6 +397,11 @@ NTSTATUS NTAPI NtSetInformationWorkerFactory(HANDLE handle, ULONG klass, PVOID i
         break;
     case 5:
         factory->ThreadMaximum = number;
+        break;
+    case 6:
+        factory->Paused = number != 0;
+        if (!factory->Paused)
+          check = TRUE;
         break;
     case 9:
         /*

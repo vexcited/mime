@@ -338,7 +338,9 @@ NTSTATUS NTAPI IoSynchronousPageWrite(PFILE_OBJECT file, PMDL mdl, PLARGE_INTEGE
  */
 NTSTATUS NTAPI IoRequestDeviceRemovalForReset(PDEVICE_OBJECT pdo, ULONG flags)
 {
+  if (!pdo || (flags & ~3u))
     return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI IoRequestDeviceEjectEx(PDEVICE_OBJECT pdo, PVOID callback, PVOID context, PDRIVER_OBJECT driver)
@@ -346,15 +348,28 @@ NTSTATUS NTAPI IoRequestDeviceEjectEx(PDEVICE_OBJECT pdo, PVOID callback, PVOID 
     return pdo ? STATUS_INVALID_DEVICE_REQUEST : STATUS_INVALID_PARAMETER;
 }
 
-NTSTATUS NTAPI IoAssignResources(PUNICODE_STRING registry, PUNICODE_STRING class_name, PDRIVER_OBJECT driver,
-                                 PDEVICE_OBJECT device, PVOID requested, PVOID *allocated)
+NTSTATUS NTAPI IoAssignResources(PUNICODE_STRING registry,
+                                 PUNICODE_STRING class_name,
+                                 PDRIVER_OBJECT driver, PDEVICE_OBJECT device,
+                                 PVOID requested, PVOID *allocated)
 {
-    return STATUS_NOT_SUPPORTED;
+  (void)registry;
+  (void)class_name;
+  if (!driver)
+    return STATUS_INVALID_PARAMETER;
+  (void)device;
+  (void)requested;
+  if (allocated)
+    *allocated = nullptr;
+  return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI IoReportTargetDeviceChange(PDEVICE_OBJECT pdo, PVOID notification)
+NTSTATUS NTAPI IoReportTargetDeviceChange(PDEVICE_OBJECT pdo,
+                                          PVOID notification)
 {
+  if (!pdo || !notification)
     return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI IoDuplicateDependency(PDEVICE_OBJECT source, PDEVICE_OBJECT target)
@@ -396,26 +411,90 @@ NTSTATUS NTAPI IoGetIommuInterfaceEx(ULONG version, ULONG64 flags, PVOID interfa
     return STATUS_NOT_SUPPORTED;
 }
 
-/* the inline encryption of a storage adapter, which none of mime's has; no irp carries its extension. */
+typedef struct _IRP_CRYPTO_EXT {
+  PIRP Irp;
+  PVOID Extension;
+} IRP_CRYPTO_EXT;
+
+static IRP_CRYPTO_EXT g_irp_crypto_ext[32];
+static EX_PUSH_LOCK g_irp_crypto_lock;
+
 NTSTATUS NTAPI IoSetAdapterCryptoEngineExtension(PIRP irp, PVOID extension)
 {
-    return STATUS_NOT_SUPPORTED;
+  if (!irp || !extension)
+    return STATUS_INVALID_PARAMETER;
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_irp_crypto_lock);
+  NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+  for (ULONG i = 0; i < RTL_NUMBER_OF(g_irp_crypto_ext); i++) {
+    if (g_irp_crypto_ext[i].Irp == irp || !g_irp_crypto_ext[i].Irp) {
+      g_irp_crypto_ext[i].Irp = irp;
+      g_irp_crypto_ext[i].Extension = extension;
+      status = STATUS_SUCCESS;
+      break;
+    }
+  }
+  ExfReleasePushLockExclusive(&g_irp_crypto_lock);
+  KeLeaveCriticalRegion();
+  return status;
 }
 
 NTSTATUS NTAPI IoGetAdapterCryptoEngineExtension(PIRP irp, PVOID *extension)
 {
-    return STATUS_NOT_FOUND;
+  if (!irp || !extension)
+    return STATUS_INVALID_PARAMETER;
+  *extension = nullptr;
+  NTSTATUS status = STATUS_NOT_FOUND;
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockShared(&g_irp_crypto_lock);
+  for (ULONG i = 0; i < RTL_NUMBER_OF(g_irp_crypto_ext); i++) {
+    if (g_irp_crypto_ext[i].Irp == irp) {
+      *extension = g_irp_crypto_ext[i].Extension;
+      status = STATUS_SUCCESS;
+      break;
+    }
+  }
+  ExfReleasePushLockShared(&g_irp_crypto_lock);
+  KeLeaveCriticalRegion();
+  return status;
 }
 
 NTSTATUS NTAPI IoClearAdapterCryptoEngineExtension(PIRP irp)
 {
-    return STATUS_NOT_FOUND;
+  if (!irp)
+    return STATUS_INVALID_PARAMETER;
+  NTSTATUS status = STATUS_NOT_FOUND;
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_irp_crypto_lock);
+  for (ULONG i = 0; i < RTL_NUMBER_OF(g_irp_crypto_ext); i++) {
+    if (g_irp_crypto_ext[i].Irp == irp) {
+      g_irp_crypto_ext[i].Irp = nullptr;
+      g_irp_crypto_ext[i].Extension = nullptr;
+      status = STATUS_SUCCESS;
+      break;
+    }
+  }
+  ExfReleasePushLockExclusive(&g_irp_crypto_lock);
+  KeLeaveCriticalRegion();
+  return status;
 }
 
-/* the state directory of a device, kept for its device node; none of mime's devices has one. */
-NTSTATUS NTAPI IoGetDeviceDirectory(PDEVICE_OBJECT pdo, ULONG type, ULONG flags, PVOID reserved, PHANDLE handle)
+NTSTATUS NTAPI IoGetDeviceDirectory(PDEVICE_OBJECT pdo, ULONG type, ULONG flags,
+                                    PVOID reserved, PHANDLE handle)
 {
+  (void)type;
+  if (!pdo || !handle || flags || reserved)
     return STATUS_INVALID_PARAMETER;
+  *handle = nullptr;
+  UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\SystemRoot\\System32\\config");
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &path,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr,
+                             nullptr);
+  IO_STATUS_BLOCK iosb = {};
+  return ZwOpenFile(handle, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
 }
 
 NTSTATUS NTAPI FsRtlIssueDeviceIoControl(PDEVICE_OBJECT device, ULONG code, UCHAR flags, PVOID in, ULONG in_size,

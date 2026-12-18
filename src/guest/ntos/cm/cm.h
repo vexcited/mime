@@ -30,6 +30,48 @@
 #define STATUS_NOTIFY_CLEANUP ((NTSTATUS)0x0000010BL)
 #define STATUS_NOTIFY_ENUM_DIR ((NTSTATUS)0x0000010CL)
 
+#ifndef STATUS_NOT_REGISTRY_FILE
+#define STATUS_NOT_REGISTRY_FILE ((NTSTATUS)0xC000015CL)
+#endif
+#ifndef STATUS_TRANSACTION_NOT_ACTIVE
+#define STATUS_TRANSACTION_NOT_ACTIVE ((NTSTATUS)0xC0190003L)
+#endif
+#ifndef STATUS_TRANSACTION_ALREADY_ABORTED
+#define STATUS_TRANSACTION_ALREADY_ABORTED ((NTSTATUS)0xC0190015L)
+#endif
+#ifndef STATUS_TRANSACTION_ALREADY_COMMITTED
+#define STATUS_TRANSACTION_ALREADY_COMMITTED ((NTSTATUS)0xC0190016L)
+#endif
+
+#define REG_STANDARD_FORMAT 1u
+#define REG_LATEST_FORMAT 2u
+#define REG_NO_COMPRESSION 4u
+
+#define REG_WHOLE_HIVE_VOLATILE 0x00000001u
+#define REG_REFRESH_HIVE 0x00000002u
+#define REG_NO_LAZY_FLUSH 0x00000004u
+#define REG_FORCE_RESTORE 0x00000008u
+#define REG_APP_HIVE 0x00000010u
+#define REG_PROCESS_PRIVATE 0x00000020u
+#define REG_START_JOURNAL 0x00000040u
+#define REG_HIVE_EXACT_FILE_GROWTH 0x00000080u
+#define REG_HIVE_NO_RM 0x00000100u
+#define REG_HIVE_SINGLE_LOG 0x00000200u
+#define REG_BOOT_HIVE 0x00000400u
+#define REG_LOAD_HIVE_OPEN_HANDLE 0x00000800u
+#define REG_FLUSH_HIVE_FILE_GROWTH 0x00001000u
+#define REG_OPEN_READ_ONLY 0x00002000u
+#define REG_IMMUTABLE 0x00004000u
+#define REG_NO_IMPERSONATION_FALLBACK 0x00008000u
+
+#define CM_TX_QUERY_INFORMATION 0x0001u
+#define CM_TX_SET_INFORMATION 0x0002u
+#define CM_TX_ENLIST 0x0004u
+#define CM_TX_COMMIT 0x0008u
+#define CM_TX_ROLLBACK 0x0010u
+#define CM_TX_PROPAGATE 0x0020u
+#define CM_TX_ALL_ACCESS 0x1F003Fu
+
 #define REG_NOTIFY_CHANGE_NAME 0x00000001
 #define REG_NOTIFY_CHANGE_ATTRIBUTES 0x00000002
 #define REG_NOTIFY_CHANGE_LAST_SET 0x00000004
@@ -62,6 +104,8 @@ typedef struct CM_HIVE_KEY {
 #define CM_HIVE_NAME_ASCII 0x0020
 
 NTSTATUS CmpOpenHive(PCWSTR path, CM_HIVE **out);
+NTSTATUS CmpOpenHiveFromFile(PFILE_OBJECT file, CM_HIVE **out);
+void CmpCloseHive(CM_HIVE *hive);
 /* the hive's security descriptor for a key node, whole, in a blob. */
 NTSTATUS CmpReadSecurity(CM_HIVE *hive, ULONG cell, SD_BLOB **out);
 NTSTATUS CmpReadKey(CM_HIVE *hive, ULONG cell, CM_HIVE_KEY *key);
@@ -80,6 +124,7 @@ typedef struct CM_VALUE {
     PUCHAR Data;
     BOOLEAN Written; /* set since boot or by the journal, not read from the hive */
     USHORT NameLength; /* in characters */
+    ULONG NameHash;
     WCHAR Name[];
 } CM_VALUE;
 
@@ -90,11 +135,16 @@ typedef struct CM_VALUE {
 #define CM_NODE_LINK 0x10
 #define CM_NODE_SD_UNREADABLE 0x20 /* the hive has no usable descriptor for the key */
 #define CM_NODE_APP_HIVE 0x40 /* in a hive loaded for one program, changes stay in memory */
+#define CM_NODE_LOCKED 0x80
+#define CM_NODE_READ_ONLY 0x100
 
 typedef struct CM_NODE {
     struct CM_NODE *Parent;
     struct CM_NODE *Child; /* first child, children sorted by name */
     struct CM_NODE *Next;
+    struct CM_NODE **ChildHash;
+    ULONG ChildHashMask;
+    ULONG NameHash;
     CM_HIVE *Hive; /* NULL for keys created since boot */
     ULONG Cell;
     ULONG Flags;
@@ -102,15 +152,20 @@ typedef struct CM_NODE {
     SD_BLOB *Sd; /* set by a program, or the hive's own once read */
     LARGE_INTEGER LastWrite;
     USHORT NameLength;
-    WCHAR Name[];
+    USHORT NameCapacity;
+    PWCHAR Name;
+    WCHAR InlineName[];
 } CM_NODE;
 
 extern FAST_MUTEX CmpLock;
 extern CM_NODE *CmpRoot;
 extern POBJECT_TYPE CmKeyType;
+extern POBJECT_TYPE CmRegistryTransactionType;
 
 /* an open key handle: the node, and the notify block of requests on the handle. */
 typedef struct CM_NOTIFY CM_NOTIFY;
+typedef struct CM_REG_TX CM_REG_TX;
+typedef struct CM_TX_KEY CM_TX_KEY;
 typedef struct CM_KEY_BODY {
     CM_NODE *Node;
     CM_NOTIFY *Notify;
@@ -118,6 +173,10 @@ typedef struct CM_KEY_BODY {
     BOOLEAN PhysicalView;
     USHORT HandleTags; /* the KEY_WOW64 bits the handle was opened with, as KeyHandleTagsInformation tells them. */
     PUNICODE_STRING CallbackName; /* the name CmCallbackGetKeyObjectID handed out, freed with the body. */
+    CM_REG_TX *Tx;
+    CM_TX_KEY *TxKey;
+    HANDLE OwnerPid;
+    LIST_ENTRY OpenLinks;
 } CM_KEY_BODY;
 
 NTSTATUS CmpMapRegistryView(CM_KEY_BODY *root, ULONG view, PWCHAR path, ULONG *length, ULONG capacity,
@@ -134,6 +193,10 @@ static inline void CmpUnlock(void)
 }
 
 /* lock held for all of these. */
+LONG CmpCompareNames(const WCHAR *a, ULONG alen, const WCHAR *b, ULONG blen);
+CM_NODE *CmpNewDetachedNode(CM_NODE *parent, const WCHAR *name, ULONG chars);
+void CmpLinkChild(CM_NODE *parent, CM_NODE *child);
+NTSTATUS CmpEffectiveSd(CM_NODE *node, SD_BLOB **out);
 CM_NODE *CmpFindChild(CM_NODE *node, const WCHAR *name, ULONG chars);
 CM_NODE *CmpCreateChild(CM_NODE *node, const WCHAR *name, ULONG chars, ULONG flags);
 CM_NODE *CmpMount(CM_NODE *node, PCWSTR name, CM_HIVE *hive);
@@ -148,6 +211,14 @@ NTSTATUS CmpRestoreJournal(const CmJournalRecord *record, const UCHAR *payload);
 /* references the body a handle opened with this access would refer to. */
 NTSTATUS CmpReferenceKeyByName(POBJECT_ATTRIBUTES attributes, KPROCESSOR_MODE mode, ACCESS_MASK access,
                                CM_KEY_BODY **body);
+BOOLEAN CmpIsRegistryFrozen(void);
+
+NTSTATUS CmpSerializeHive(CM_NODE *high, CM_NODE *low, PUCHAR *out_data,
+                          PULONG out_size);
+NTSTATUS CmpWriteHiveToFile(PFILE_OBJECT file, const UCHAR *data, ULONG size);
+NTSTATUS CmpLoadHiveTree(CM_HIVE *hive, ULONG cell, ULONG depth,
+                         CM_NODE **out);
+void CmpFreeDetachedTree(CM_NODE *node);
 
 /* ------------------------------------------------------------------ notify.c */
 
@@ -176,6 +247,7 @@ NTSTATUS CmpJournalReadBytes(void *data, ULONG bytes, ULONG64 offset);
 void CmpJournalStart(void);
 /* RegFlushKey: on success every record appended before the call is on the host disk. */
 NTSTATUS CmpJournalFlush(BOOLEAN volatile_key);
+void CmpJournalKickFlush(void);
 
 /* ------------------------------------------------------------------ boot.c */
 

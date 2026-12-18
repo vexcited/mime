@@ -382,3 +382,112 @@ void MiSessionInitialize(void)
         KeWaitForSingleObject(&g_ctrl_event, Executive, KernelMode, FALSE, nullptr);
     }
 }
+
+typedef struct _NT_SESSION_OBJECT {
+  ULONG SessionId;
+  ULONG ChangeSeq;
+  LARGE_INTEGER LastChange;
+} NT_SESSION_OBJECT;
+
+static POBJECT_TYPE g_nt_session_type;
+static EX_PUSH_LOCK g_nt_session_lock;
+
+static POBJECT_TYPE ensure_nt_session_type(void)
+{
+  POBJECT_TYPE t = __atomic_load_n(&g_nt_session_type, __ATOMIC_ACQUIRE);
+  if (t)
+    return t;
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_nt_session_lock);
+  t = g_nt_session_type;
+  if (!t) {
+    OBJECT_TYPE_INITIALIZER init = {};
+    init.ValidAccessMask = STANDARD_RIGHTS_ALL | 0xFFFF;
+    ObSetGenericMapping(&init, STANDARD_RIGHTS_READ, STANDARD_RIGHTS_WRITE,
+                        STANDARD_RIGHTS_EXECUTE, STANDARD_RIGHTS_ALL | 0xFFFF);
+    t = ObCreateObjectType(L"Session", &init);
+    if (t) {
+      UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\KernelObjects\\Session0");
+      OBJECT_ATTRIBUTES oa;
+      InitializeObjectAttributes(&oa, &name, OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
+                                 nullptr, nullptr);
+      NT_SESSION_OBJECT *s0 = nullptr;
+      if (NT_SUCCESS(ObCreateObject(t, &oa, KernelMode, sizeof(*s0),
+                                    (PVOID *)&s0))) {
+        memset(s0, 0, sizeof(*s0));
+        HANDLE h = nullptr;
+        ACCESS_MASK all = STANDARD_RIGHTS_ALL | 0xFFFF;
+        if (NT_SUCCESS(ObInsertObjectNamed(s0, &oa, all, KernelMode, &h)))
+          ZwClose(h);
+      }
+      __atomic_store_n(&g_nt_session_type, t, __ATOMIC_RELEASE);
+    }
+  }
+  ExfReleasePushLockExclusive(&g_nt_session_lock);
+  KeLeaveCriticalRegion();
+  return t;
+}
+
+NTSTATUS NTAPI NtOpenSession(PHANDLE handle, ACCESS_MASK access,
+                             POBJECT_ATTRIBUTES attributes)
+{
+  if (!handle || !attributes)
+    return STATUS_INVALID_PARAMETER;
+  POBJECT_TYPE type = ensure_nt_session_type();
+  if (!type)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  OBJECT_ATTRIBUTES oa;
+  UNICODE_STRING name = {};
+  NTSTATUS status = ObCaptureObjectAttributes(attributes, &oa, &name);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  HANDLE h = nullptr;
+  status = ObOpenObjectByName(&oa, type, KeGetPreviousMode(), nullptr, access,
+                              nullptr, &h);
+  KiFreeCapturedString(&name);
+  if (NT_SUCCESS(status))
+    status = ObStoreHandle(handle, h);
+  return status;
+}
+
+NTSTATUS NTAPI NtNotifyChangeSession(HANDLE session_handle, ULONG seq,
+                                     PLARGE_INTEGER timestamp, ULONG action,
+                                     ULONG priority, ULONG flags, PVOID buffer,
+                                     ULONG buffer_size)
+{
+  (void)priority;
+  (void)flags;
+  if (buffer_size && !buffer)
+    return STATUS_INVALID_PARAMETER;
+  POBJECT_TYPE type = ensure_nt_session_type();
+  if (!type)
+    return STATUS_INVALID_HANDLE;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  NT_SESSION_OBJECT *s = nullptr;
+  NTSTATUS status = ObReferenceHandleFor(session_handle, 0, type, mode,
+                                         (PVOID *)&s);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  if (action > 10) {
+    ObDereferenceObject(s);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  LARGE_INTEGER ts = {};
+  if (timestamp) {
+    if (mode == UserMode)
+      status = KiCopyFromUser(&ts, timestamp, sizeof(ts));
+    else
+      ts = *timestamp;
+  }
+  if (NT_SUCCESS(status)) {
+    s->ChangeSeq = seq;
+    s->LastChange = ts;
+  }
+  ObDereferenceObject(s);
+  return status;
+}

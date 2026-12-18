@@ -181,9 +181,12 @@ void NTAPI KeQueryTickCount(PLARGE_INTEGER count)
     count->QuadPart = (LONGLONG)(KiQueryInterruptTime() / KI_CLOCK_TICK_HNS);
 }
 
+ULONG KeMaximumIncrement = KI_CLOCK_TICK_HNS;
+ULONG NtGlobalFlag;
+
 ULONG NTAPI KeQueryTimeIncrement(void)
 {
-    return KI_CLOCK_TICK_HNS;
+  return __atomic_load_n(&KeMaximumIncrement, __ATOMIC_RELAXED);
 }
 
 LARGE_INTEGER NTAPI KeQueryPerformanceCounter(PLARGE_INTEGER frequency)

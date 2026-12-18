@@ -29,35 +29,49 @@ typedef struct _CC_VIEW {
     LONG Pins;
 } CC_VIEW;
 
+#define CC_MAP_DISABLE_READ_AHEAD 0x00000001u
+#define CC_MAP_DISABLE_WRITE_BEHIND 0x00000002u
+#define CC_MAP_ENABLE_IO_PRIORITIZATION 0x00000004u
+#define CC_MAP_PARALLEL_FLUSH 0x00000008u
+#define CC_MAP_ENABLE_DISK_IO_ACCOUNTING 0x00000010u
+#define CC_DEFAULT_READ_AHEAD 0x10000u
+
 typedef struct _SHARED_MAP {
-    ULONG Magic;
-    LIST_ENTRY AllLinks;
-    PFILE_OBJECT File; /* referenced: the stream the paging requests go to. */
-    PSECTION_OBJECT_POINTERS Pointers;
-    CC_FILE_SIZES Sizes;
-    CACHE_MANAGER_CALLBACKS Callbacks;
-    PVOID LazyContext;
-    LONG Opens;
-    BOOLEAN PinAccess;
-    ULONG ReadAhead;
-    PVOID LogHandle;
-    FAST_MUTEX Lock;
-    LIST_ENTRY Views;
-    PCACHE_UNINITIALIZE_EVENT Waiters;
+  ULONG Magic;
+  LIST_ENTRY AllLinks;
+  PFILE_OBJECT File;
+  PSECTION_OBJECT_POINTERS Pointers;
+  CC_FILE_SIZES Sizes;
+  CACHE_MANAGER_CALLBACKS Callbacks;
+  PVOID LazyContext;
+  LONG Opens;
+  BOOLEAN PinAccess;
+  ULONG ReadAhead;
+  ULONG Flags;
+  ULONG LoggedDataThreshold;
+  LONGLONG LastReadAheadOffset;
+  ULONG LastReadAheadLength;
+  LARGE_INTEGER OldestLsn;
+  LARGE_INTEGER NewestLsn;
+  PVOID LogHandle;
+  FAST_MUTEX Lock;
+  LIST_ENTRY Views;
+  PCACHE_UNINITIALIZE_EVENT Waiters;
 } SHARED_MAP;
 
 typedef struct _PRIVATE_MAP {
-    ULONG Magic;
-    SHARED_MAP *Shared;
+  ULONG Magic;
+  SHARED_MAP *Shared;
 } PRIVATE_MAP;
 
 typedef struct _CC_BCB {
-    PUBLIC_BCB Public;
-    volatile LONG References;
-    SHARED_MAP *Map;
-    CC_VIEW *View;    /* the one view the range lies in, pinned. */
-    PUCHAR Bounce;    /* a range over two views: a copy, written back when dirty. */
-    BOOLEAN Dirty;
+  PUBLIC_BCB Public;
+  volatile LONG References;
+  SHARED_MAP *Map;
+  CC_VIEW *View;
+  PUCHAR Bounce;
+  PVOID volatile Owner;
+  BOOLEAN Dirty;
 } CC_BCB;
 
 static LIST_ENTRY g_maps = {&g_maps, &g_maps};
@@ -65,6 +79,7 @@ static FAST_MUTEX g_maps_lock;
 static LONG g_ready;
 static KEVENT g_lazy_wake;
 
+NTKERNELAPI void NTAPI ExQueueWorkItem(PVOID item, ULONG type);
 static void NTAPI lazy_writer(PVOID context);
 
 static void ready(void)
@@ -498,8 +513,9 @@ BOOLEAN NTAPI CcCopyWrite(PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG length
         return FALSE;
     if (!NT_SUCCESS(status))
         ExRaiseStatus(FsRtlNormalizeNtstatus(status, STATUS_UNEXPECTED_IO_ERROR_));
-    /* a write through file sends its data on at once. */
-    if (file->Flags & FO_WRITE_THROUGH_) {
+    if ((file->Flags & FO_WRITE_THROUGH_) ||
+        (__atomic_load_n(&m->Flags, __ATOMIC_ACQUIRE) &
+         CC_MAP_DISABLE_WRITE_BEHIND)) {
         status = flush_range(m, offset->QuadPart, offset->QuadPart + length, nullptr);
         if (!NT_SUCCESS(status))
             ExRaiseStatus(FsRtlNormalizeNtstatus(status, STATUS_UNEXPECTED_IO_ERROR_));
@@ -619,6 +635,7 @@ static BOOLEAN pin(PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG length, BOOLE
     b->Public.MappedFileOffset = *offset;
     b->References = 1;
     b->Map = m;
+    b->Owner = PsCurrentThread();
     LONGLONG start = offset->QuadPart;
     NTSTATUS status = STATUS_SUCCESS;
     ExAcquireFastMutex(&m->Lock);
@@ -714,6 +731,12 @@ void NTAPI CcUnpinDataForThread(PVOID bcb, ULONG_PTR thread)
 
 void NTAPI CcSetBcbOwnerPointer(PVOID bcb, PVOID owner)
 {
+  if (!bcb)
+    return;
+
+  CC_BCB *b = bcb;
+  if (b->Public.NodeTypeCode == BCB_NODE_TYPE)
+    __atomic_store_n(&b->Owner, owner, __ATOMIC_RELEASE);
 }
 
 void NTAPI CcRepinBcb(PVOID bcb)
@@ -874,7 +897,9 @@ void NTAPI CcMdlWriteComplete(PFILE_OBJECT file, PLARGE_INTEGER offset, PMDL cha
     ExAcquireFastMutex(&m->Lock);
     release_mdl(m, chain, TRUE);
     ExReleaseFastMutex(&m->Lock);
-    if (file->Flags & FO_WRITE_THROUGH_)
+    if ((file->Flags & FO_WRITE_THROUGH_) ||
+        (__atomic_load_n(&m->Flags, __ATOMIC_ACQUIRE) &
+         CC_MAP_DISABLE_WRITE_BEHIND))
         flush_range(m, 0, MAXLONGLONG_, nullptr);
 }
 
@@ -941,17 +966,170 @@ void NTAPI CcSetReadAheadGranularity(PFILE_OBJECT file, ULONG granularity)
         m->ReadAhead = granularity;
 }
 
-/* read ahead is a hint, which the next copy read serves itself. */
-void NTAPI CcScheduleReadAhead(PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG length)
+typedef struct _CC_READ_AHEAD_ITEM {
+  struct {
+    LIST_ENTRY List;
+    void(NTAPI *WorkerRoutine)(PVOID parameter);
+    PVOID Parameter;
+  } Item;
+  PFILE_OBJECT File;
+  PETHREAD Issuer;
+  LONGLONG Offset;
+  ULONG Length;
+} CC_READ_AHEAD_ITEM;
+
+static void NTAPI read_ahead_worker(PVOID parameter)
 {
+  CC_READ_AHEAD_ITEM *work = parameter;
+  SHARED_MAP *m = map_of(work->File);
+
+  if (m && !(__atomic_load_n(&m->Flags, __ATOMIC_ACQUIRE) &
+             CC_MAP_DISABLE_READ_AHEAD)) {
+    BOOLEAN acquired = TRUE;
+    if (m->Callbacks.AcquireForReadAhead)
+      acquired = m->Callbacks.AcquireForReadAhead(m->LazyContext, FALSE);
+
+    if (acquired) {
+      ExAcquireFastMutex(&m->Lock);
+      LONGLONG vdl = m->Sizes.ValidDataLength.QuadPart;
+      LONGLONG offset = work->Offset;
+      ULONG length = work->Length;
+
+      if (offset < vdl && length) {
+        if (offset + length > vdl)
+          length = (ULONG)(vdl - offset);
+
+        CC_VIEW *v = get_view(m, offset);
+        if (v) {
+          ULONG within = (ULONG)(offset - v->Offset);
+          ULONG chunk = VIEW_SIZE - within < length ? VIEW_SIZE - within
+                                                    : length;
+          ULONG first = within / PAGE_SIZE;
+          ULONG last = (within + chunk - 1) / PAGE_SIZE;
+          fill(m, v, first, last, TRUE);
+        }
+      }
+
+      ExReleaseFastMutex(&m->Lock);
+
+      if (m->Callbacks.ReleaseFromReadAhead)
+        m->Callbacks.ReleaseFromReadAhead(m->LazyContext);
+    }
+  }
+
+  if (work->Issuer)
+    ObDereferenceObject(work->Issuer);
+  ObDereferenceObject(work->File);
+  ExFreePoolWithTag(work, CC_TAG);
 }
 
-void NTAPI CcSetAdditionalCacheAttributes(PFILE_OBJECT file, BOOLEAN disable_read_ahead, BOOLEAN disable_write_behind)
+void NTAPI CcScheduleReadAheadEx(PFILE_OBJECT file, PLARGE_INTEGER offset,
+                                 ULONG length, PETHREAD issuer)
 {
+  if (!file || !offset || !length)
+    return;
+
+  SHARED_MAP *m = map_of(file);
+  if (!m)
+    return;
+
+  if (__atomic_load_n(&m->Flags, __ATOMIC_ACQUIRE) & CC_MAP_DISABLE_READ_AHEAD)
+    return;
+
+  ExAcquireFastMutex(&m->Lock);
+
+  LONGLONG next_offset = offset->QuadPart + length;
+  ULONG gran = m->ReadAhead ? m->ReadAhead : CC_DEFAULT_READ_AHEAD;
+  if (gran > VIEW_SIZE)
+    gran = VIEW_SIZE;
+
+  if (next_offset >= m->Sizes.ValidDataLength.QuadPart ||
+      (m->LastReadAheadOffset == next_offset &&
+       m->LastReadAheadLength >= gran)) {
+    ExReleaseFastMutex(&m->Lock);
+    return;
+  }
+
+  m->LastReadAheadOffset = next_offset;
+  m->LastReadAheadLength = gran;
+  ExReleaseFastMutex(&m->Lock);
+
+  CC_READ_AHEAD_ITEM *work =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*work), CC_TAG);
+  if (!work)
+    return;
+
+  ObReferenceObject(file);
+  if (issuer)
+    ObReferenceObject(issuer);
+  work->File = file;
+  work->Issuer = issuer;
+  work->Offset = next_offset;
+  work->Length = gran;
+  work->Item.WorkerRoutine = read_ahead_worker;
+  work->Item.Parameter = work;
+  ExQueueWorkItem(&work->Item, 1);
+}
+
+void NTAPI CcScheduleReadAhead(PFILE_OBJECT file, PLARGE_INTEGER offset,
+                               ULONG length)
+{
+  CcScheduleReadAheadEx(file, offset, length, PsCurrentThread());
+}
+
+void NTAPI CcSetAdditionalCacheAttributes(PFILE_OBJECT file,
+                                          BOOLEAN disable_read_ahead,
+                                          BOOLEAN disable_write_behind)
+{
+  if (!file)
+    return;
+
+  SHARED_MAP *m = map_of(file);
+  if (!m)
+    return;
+
+  ExAcquireFastMutex(&m->Lock);
+  ULONG flags = m->Flags;
+  if (disable_read_ahead)
+    flags |= CC_MAP_DISABLE_READ_AHEAD;
+  else
+    flags &= ~CC_MAP_DISABLE_READ_AHEAD;
+
+  if (disable_write_behind)
+    flags |= CC_MAP_DISABLE_WRITE_BEHIND;
+  else
+    flags &= ~CC_MAP_DISABLE_WRITE_BEHIND;
+
+  __atomic_store_n(&m->Flags, flags, __ATOMIC_RELEASE);
+  ExReleaseFastMutex(&m->Lock);
 }
 
 void NTAPI CcSetAdditionalCacheAttributesEx(PFILE_OBJECT file, ULONG flags)
 {
+  if (!file)
+    return;
+
+  CcSetAdditionalCacheAttributes(file, (flags & 0x2u) != 0,
+                                 (flags & 0x4u) != 0);
+
+  SHARED_MAP *m = map_of(file);
+  if (!m)
+    return;
+
+  ExAcquireFastMutex(&m->Lock);
+  ULONG cur = m->Flags;
+  if (flags & 0x1u)
+    cur |= CC_MAP_ENABLE_IO_PRIORITIZATION;
+  else
+    cur &= ~CC_MAP_ENABLE_IO_PRIORITIZATION;
+
+  if (flags & 0x10u)
+    cur |= CC_MAP_ENABLE_DISK_IO_ACCOUNTING;
+  else
+    cur &= ~CC_MAP_ENABLE_DISK_IO_ACCOUNTING;
+
+  __atomic_store_n(&m->Flags, cur, __ATOMIC_RELEASE);
+  ExReleaseFastMutex(&m->Lock);
 }
 
 void NTAPI CcSetLogHandleForFile(PFILE_OBJECT file, PVOID handle, PVOID flush_routine)
@@ -1024,9 +1202,24 @@ void NTAPI CcSetDirtyPageThreshold(PFILE_OBJECT file, ULONG threshold)
         header->Flags |= 0x04;
 }
 
-/* flushing the stream's ranges in parallel, a choice of the lazy writer, which writes one range at a time here. */
 void NTAPI CcSetParallelFlushFile(PFILE_OBJECT file, BOOLEAN enable)
 {
+  if (!file)
+    return;
+
+  SHARED_MAP *m = map_of(file);
+  if (!m)
+    return;
+
+  ExAcquireFastMutex(&m->Lock);
+  ULONG flags = m->Flags;
+  if (enable)
+    flags |= CC_MAP_PARALLEL_FLUSH;
+  else
+    flags &= ~CC_MAP_PARALLEL_FLUSH;
+
+  __atomic_store_n(&m->Flags, flags, __ATOMIC_RELEASE);
+  ExReleaseFastMutex(&m->Lock);
 }
 
 /* a write the cache takes without the writer flushing first: mime's cache never throttles writers. */
@@ -1126,6 +1319,26 @@ BOOLEAN NTAPI CcIsThereDirtyLoggedPages(PDEVICE_OBJECT device, PULONG pages)
 
 void NTAPI CcSetLoggedDataThreshold(PVOID handle, ULONG pages)
 {
+  if (!handle)
+    return;
+
+  BOOLEAN wake = FALSE;
+  ready();
+  ExAcquireFastMutex(&g_maps_lock);
+
+  for (PLIST_ENTRY l = g_maps.Flink; l != &g_maps; l = l->Flink) {
+    SHARED_MAP *m = CONTAINING_RECORD(l, SHARED_MAP, AllLinks);
+    if (m->LogHandle == handle) {
+      m->LoggedDataThreshold = pages;
+      if (pages && dirty_pages(m) > pages)
+        wake = TRUE;
+    }
+  }
+
+  ExReleaseFastMutex(&g_maps_lock);
+
+  if (wake)
+    KeSetEvent(&g_lazy_wake, IO_NO_INCREMENT, FALSE);
 }
 
 ULONG NTAPI CcGetCachedDirtyPageCountForFile(PSECTION_OBJECT_POINTERS pointers)
@@ -1167,9 +1380,24 @@ BOOLEAN NTAPI CcIsCacheManagerCallbackNeeded(NTSTATUS status)
     return status == STATUS_CACHE_CALLBACK_;
 }
 
+static volatile LONG g_cc_error_callbacks;
+static volatile NTSTATUS g_cc_last_error_status;
+
 NTSTATUS NTAPI CcErrorCallbackRoutine(PVOID context)
 {
-    return STATUS_SUCCESS;
+  if (!context)
+    return STATUS_INVALID_PARAMETER;
+
+  NTSTATUS err = ((const NTSTATUS *)context)[1];
+  __atomic_add_fetch(&g_cc_error_callbacks, 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_cc_last_error_status, err, __ATOMIC_RELEASE);
+
+  if (err == STATUS_CACHE_CALLBACK_) {
+    ready();
+    KeSetEvent(&g_lazy_wake, IO_NO_INCREMENT, FALSE);
+  }
+
+  return STATUS_SUCCESS;
 }
 
 /* a cache a file system keeps outside of the cache manager, whose dirty pages count toward the machine's. */
@@ -1229,8 +1457,6 @@ typedef struct {
     CC_ASYNC_READ_CONTEXT_ *Context;
 } ASYNC_READ;
 
-NTKERNELAPI void NTAPI ExQueueWorkItem(PVOID item, ULONG type);
-
 static void NTAPI async_read(PVOID parameter)
 {
     ASYNC_READ *r = parameter;
@@ -1277,4 +1503,168 @@ BOOLEAN NTAPI CcAsyncCopyRead(PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG le
     r->Item.Parameter = r;
     ExQueueWorkItem(&r->Item, 1 /* DelayedWorkQueue */);
     return TRUE;
+}
+
+ULONG CcFastMdlReadWait;
+
+LARGE_INTEGER NTAPI CcGetFlushedValidData(PSECTION_OBJECT_POINTERS pointers,
+                                          BOOLEAN bcb_list_held)
+{
+  LARGE_INTEGER result = {.QuadPart = MAXLONGLONG_};
+  SHARED_MAP *m = shared_of(pointers);
+  if (!m)
+    return result;
+
+  if (!bcb_list_held)
+    ExAcquireFastMutex(&m->Lock);
+
+  LONGLONG lowest_dirty = m->Sizes.ValidDataLength.QuadPart;
+  for (PLIST_ENTRY l = m->Views.Flink; l != &m->Views; l = l->Flink) {
+    CC_VIEW *v = CONTAINING_RECORD(l, CC_VIEW, Links);
+    if (!v->Dirty)
+      continue;
+    ULONG first_bit = (ULONG)__builtin_ctzll(v->Dirty);
+    LONGLONG page_off = v->Offset + (LONGLONG)first_bit * PAGE_SIZE;
+    if (page_off < lowest_dirty)
+      lowest_dirty = page_off;
+  }
+
+  if (!bcb_list_held)
+    ExReleaseFastMutex(&m->Lock);
+
+  result.QuadPart = lowest_dirty;
+  return result;
+}
+
+LARGE_INTEGER NTAPI CcGetLsnForFileObject(PFILE_OBJECT file,
+                                          PLARGE_INTEGER oldest_lsn)
+{
+  LARGE_INTEGER newest = {};
+  LARGE_INTEGER oldest = {};
+
+  if (file) {
+    SHARED_MAP *m = map_of(file);
+    if (m) {
+      ExAcquireFastMutex(&m->Lock);
+      oldest = m->OldestLsn;
+      newest = m->NewestLsn;
+      ExReleaseFastMutex(&m->Lock);
+    }
+  }
+
+  if (oldest_lsn)
+    *oldest_lsn = oldest;
+  return newest;
+}
+
+NTSTATUS NTAPI CcTestControl(ULONG control_code, PVOID input_buffer,
+                             ULONG input_length, PVOID output_buffer,
+                             ULONG output_length)
+{
+  if (!control_code)
+    return STATUS_INVALID_PARAMETER;
+  if (input_length && !input_buffer)
+    return STATUS_INVALID_PARAMETER;
+  if (output_length && !output_buffer)
+    return STATUS_INVALID_PARAMETER;
+
+  if (control_code == 1u && output_buffer && output_length >= sizeof(ULONG)) {
+    ULONG count = 0;
+    ready();
+    ExAcquireFastMutex(&g_maps_lock);
+    for (PLIST_ENTRY l = g_maps.Flink; l != &g_maps; l = l->Flink)
+      count++;
+    ExReleaseFastMutex(&g_maps_lock);
+    *(PULONG)output_buffer = count;
+    return STATUS_SUCCESS;
+  }
+
+  return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS direct_zero_write(PFILE_OBJECT file, LONGLONG offset,
+                                  PUCHAR zeros, ULONG length)
+{
+  PDEVICE_OBJECT device = IoGetRelatedDeviceObject(file);
+  if (!device)
+    return STATUS_INVALID_DEVICE_REQUEST;
+
+  PMDL mdl = IoAllocateMdl(zeros, length, FALSE, FALSE, nullptr);
+  if (!mdl)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  MmBuildMdlForNonPagedPool(mdl);
+
+  PIRP irp = IoAllocateIrp(device->StackSize, FALSE);
+  if (!irp) {
+    IoFreeMdl(mdl);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  KEVENT done;
+  IO_STATUS_BLOCK iosb = {};
+  KeInitializeEvent(&done, NotificationEvent, FALSE);
+
+  irp->Flags = IRP_PAGING_IO | IRP_NOCACHE_ | IRP_SYNCHRONOUS_PAGING_IO_;
+  irp->MdlAddress = mdl;
+  irp->UserBuffer = zeros;
+  irp->UserEvent = &done;
+  irp->UserIosb = &iosb;
+  irp->RequestorMode = KernelMode;
+  irp->Tail.Overlay.Thread = PsCurrentThread();
+  irp->Tail.Overlay.OriginalFileObject = file;
+
+  PIO_STACK_LOCATION stack = IoGetNextIrpStackLocation(irp);
+  stack->MajorFunction = IRP_MJ_WRITE;
+  stack->FileObject = file;
+  FsRtlpParameters(stack)->Read.Length = length;
+  FsRtlpParameters(stack)->Read.ByteOffset.QuadPart = offset;
+
+  NTSTATUS status = IofCallDriver(device, irp);
+  if (status == STATUS_PENDING) {
+    KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
+    status = iosb.Status;
+  }
+
+  IoFreeIrp(irp);
+  IoFreeMdl(mdl);
+  return status;
+}
+
+BOOLEAN NTAPI CcZeroDataOnDisk(PFILE_OBJECT file, PLARGE_INTEGER start,
+                               PLARGE_INTEGER end)
+{
+  if (!file || !start || !end)
+    return FALSE;
+  if (end->QuadPart <= start->QuadPart)
+    return TRUE;
+
+  LONGLONG at = start->QuadPart;
+  LONGLONG limit = end->QuadPart;
+  ULONG buf_size = 0x10000u;
+  if ((ULONG64)(limit - at) < buf_size)
+    buf_size = (ULONG)(limit - at);
+  buf_size = (buf_size + PAGE_SIZE - 1u) & ~(ULONG)(PAGE_SIZE - 1u);
+
+  PUCHAR zeros = ExAllocatePool2(POOL_FLAG_NON_PAGED, buf_size, CC_TAG);
+  if (!zeros)
+    return FALSE;
+
+  SHARED_MAP *m = map_of(file);
+  if (m) {
+    ExAcquireFastMutex(&m->Lock);
+    purge_range(m, at, limit);
+    ExReleaseFastMutex(&m->Lock);
+  }
+
+  NTSTATUS status = STATUS_SUCCESS;
+  while (at < limit && NT_SUCCESS(status)) {
+    ULONG chunk = (ULONG)((limit - at) < (LONGLONG)buf_size
+                            ? (limit - at)
+                            : (LONGLONG)buf_size);
+    status = direct_zero_write(file, at, zeros, chunk);
+    at += chunk;
+  }
+
+  ExFreePoolWithTag(zeros, CC_TAG);
+  return NT_SUCCESS(status);
 }

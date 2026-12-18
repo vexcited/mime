@@ -2844,6 +2844,7 @@ typedef enum _THREADINFOCLASS {
     ThreadPriorityBoost = 14,
     ThreadIsTerminated = 20,
     ThreadHideFromDebugger = 17,
+    ThreadGroupInformation = 30,
     ThreadIdealProcessorEx = 33,
     ThreadDescription = 38,
     ThreadDynamicCodePolicyInfo = 42,

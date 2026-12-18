@@ -6,25 +6,24 @@
 #define STATUS_RETRY_ ((NTSTATUS)0xC000022DL)
 #define REG_DWORD 4
 
-/* no safe boot: the loader options name none. */
 ULONG InitSafeBootMode;
+BOOLEAN ExpSoftBootEnabled;
+BOOLEAN ExpManufacturingMode;
+BOOLEAN ExpRealTimeIsUniversal;
 
-/* the kernel is never restarted in place, without going through the firmware. */
 BOOLEAN NTAPI ExIsSoftBoot(void)
 {
-    return FALSE;
+  return __atomic_load_n(&ExpSoftBootEnabled, __ATOMIC_RELAXED);
 }
 
-/* the manufacturing profile is read at boot from a key the machine does not have. */
 BOOLEAN NTAPI ExIsManufacturingModeEnabled(void)
 {
-    return FALSE;
+  return __atomic_load_n(&ExpManufacturingMode, __ATOMIC_RELAXED);
 }
 
-/* the clock of the machine keeps local time, as RealTimeIsUniversal is not set. */
 BOOLEAN NTAPI ExRealTimeIsUniversal(void)
 {
-    return FALSE;
+  return __atomic_load_n(&ExpRealTimeIsUniversal, __ATOMIC_RELAXED);
 }
 
 /* EXCEPTION_EXECUTE_HANDLER for an exception a caller from user mode caused, the search goes on for the kernel's. */
@@ -156,6 +155,70 @@ NTSTATUS NTAPI ExUuidCreate(GUID *uuid)
         if (!NT_SUCCESS(status))
             return status;
     }
+}
+
+NTSTATUS NTAPI NtAllocateUuids(PLARGE_INTEGER time_out, PULONG range_out,
+                               PULONG sequence_out, PUCHAR seed_out)
+{
+  if (!time_out || !range_out || !sequence_out || !seed_out)
+    return STATUS_INVALID_PARAMETER;
+
+  ULONG64 time = 0;
+  ULONG range = 0;
+  ULONG sequence = 0;
+  UCHAR node[6];
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&ExpUuidLock);
+  NTSTATUS status = allocate_uuids(&time, &range, &sequence);
+  if (NT_SUCCESS(status))
+    memcpy(node, ExpUuidCachedValues.NodeId, sizeof(node));
+  ExfReleasePushLockExclusive(&ExpUuidLock);
+  KeLeaveCriticalRegion();
+
+  if (!NT_SUCCESS(status))
+    return status;
+
+  LARGE_INTEGER t;
+  t.QuadPart = (LONGLONG)time;
+  if (KeGetPreviousMode() == UserMode) {
+    if (!NT_SUCCESS(KiCopyToUser(time_out, &t, sizeof(t))) ||
+        !NT_SUCCESS(KiCopyToUser(range_out, &range, sizeof(range))) ||
+        !NT_SUCCESS(KiCopyToUser(sequence_out, &sequence, sizeof(sequence))) ||
+        !NT_SUCCESS(KiCopyToUser(seed_out, node, sizeof(node))))
+      return STATUS_ACCESS_VIOLATION;
+  }
+  else {
+    *time_out = t;
+    *range_out = range;
+    *sequence_out = sequence;
+    memcpy(seed_out, node, sizeof(node));
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtSetUuidSeed(PUCHAR seed)
+{
+  if (!seed)
+    return STATUS_INVALID_PARAMETER;
+
+  UCHAR node[6];
+  if (KeGetPreviousMode() == UserMode) {
+    if (!NT_SUCCESS(KiCopyFromUser(node, seed, sizeof(node))))
+      return STATUS_ACCESS_VIOLATION;
+  }
+  else {
+    memcpy(node, seed, sizeof(node));
+  }
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&ExpUuidLock);
+  memcpy(ExpUuidCachedValues.NodeId, node, sizeof(node));
+  ExpUuidNodeValid = TRUE;
+  ExfReleasePushLockExclusive(&ExpUuidLock);
+  KeLeaveCriticalRegion();
+
+  return STATUS_SUCCESS;
 }
 
 /* ------------------------------------------------------------------ firmware tables */

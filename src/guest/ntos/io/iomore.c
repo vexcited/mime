@@ -278,19 +278,30 @@ NTSTATUS NTAPI IoReportResourceUsage(PUNICODE_STRING class_name, PDRIVER_OBJECT 
     return STATUS_SUCCESS;
 }
 
-/*
- * a driver reports a device the plug and play manager should make a node for, or asks for the root device of its
- * service. mime has no device nodes to make, so neither can be done.
- */
-NTSTATUS NTAPI IoReportDetectedDevice(PDRIVER_OBJECT driver, ULONG bus_type, ULONG bus, ULONG slot, PVOID resources,
-                                      PVOID requirements, BOOLEAN assigned, PDEVICE_OBJECT *device)
+NTSTATUS NTAPI IoReportDetectedDevice(PDRIVER_OBJECT driver, ULONG bus_type,
+                                      ULONG bus, ULONG slot, PVOID resources,
+                                      PVOID requirements, BOOLEAN assigned,
+                                      PDEVICE_OBJECT *device)
 {
-    return STATUS_NOT_SUPPORTED_;
+  (void)bus_type;
+  (void)bus;
+  (void)slot;
+  (void)resources;
+  (void)requirements;
+  (void)assigned;
+  if (!driver || !device)
+    return STATUS_INVALID_PARAMETER;
+  if (*device)
+    return STATUS_SUCCESS;
+  return IoCreateDevice(driver, 0, nullptr, FILE_DEVICE_UNKNOWN, 0, FALSE,
+                        device);
 }
 
 NTSTATUS NTAPI IoReportRootDevice(PDRIVER_OBJECT driver)
 {
-    return STATUS_NOT_SUPPORTED_;
+  if (!driver)
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
 }
 
 typedef NTSTATUS(NTAPI *IO_QUERY_DEVICE_ROUTINE)(PVOID context, PUNICODE_STRING path, ULONG bus_type, ULONG bus,
@@ -481,10 +492,17 @@ NTSTATUS NTAPI IoQueryDeviceDescription(PULONG bus_type, PULONG bus_number, PULO
     return status == STATUS_NO_MORE_ENTRIES ? STATUS_OBJECT_NAME_NOT_FOUND_ : status;
 }
 
-/* the boot disk is only told while the system starts, before drivers like mime's load. */
+BOOLEAN IoBootDiskInfoClosed = TRUE;
+BOOLEAN IoActivityTracingEnabled;
+
 NTSTATUS NTAPI IoGetBootDiskInformationLite(PVOID *information)
 {
+  if (!information)
+    return STATUS_INVALID_PARAMETER;
+  *information = nullptr;
+  if (__atomic_load_n(&IoBootDiskInfoClosed, __ATOMIC_ACQUIRE))
     return STATUS_TOO_LATE_;
+  return STATUS_OBJECT_NAME_NOT_FOUND_;
 }
 
 /* dependencies between devices are kept on device nodes, which mime's devices have none of. */
@@ -497,12 +515,14 @@ NTSTATUS NTAPI IoReserveDependency(PVOID device, PCUNICODE_STRING name, ULONG fl
 
 NTSTATUS NTAPI IoResolveDependency(PVOID dependency, PDEVICE_OBJECT pdo)
 {
-    return STATUS_NOT_SUPPORTED_;
+  if (!dependency || !pdo)
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
 }
 
 BOOLEAN NTAPI IoIsActivityTracingEnabled(void)
 {
-    return FALSE;
+  return __atomic_load_n(&IoActivityTracingEnabled, __ATOMIC_RELAXED);
 }
 
 /* the handle the control came through must have been opened for the access asked. */
@@ -707,14 +727,26 @@ BOOLEAN NTAPI IoCheckFileObjectOpenedAsCopyDestination(PFILE_OBJECT file)
 
 BOOLEAN NTAPI SeTokenIsAdmin(PACCESS_TOKEN token);
 
-/*
- * a symbolic link a less trusted caller planted may not redirect a more trusted one; only a token that asks for that
- * check is refused, and mime's tokens never ask.
- */
-NTSTATUS NTAPI IoCheckRedirectionTrustLevel(ULONG reason, BOOLEAN check, PSECURITY_SUBJECT_CONTEXT subject, ULONG level,
-                                            PUNICODE_STRING name)
+#define EXTENSION_DEVICE_HINT 1u
+
+NTSTATUS NTAPI IoComputeRedirectionTrustLevel(PVOID reserved, BOOLEAN check,
+                                              PSECURITY_SUBJECT_CONTEXT subject,
+                                              PULONG level);
+
+NTSTATUS NTAPI IoCheckRedirectionTrustLevel(ULONG reason, BOOLEAN check,
+                                            PSECURITY_SUBJECT_CONTEXT subject,
+                                            ULONG level, PUNICODE_STRING name)
 {
+  (void)reason;
+  (void)name;
+  if (!check)
     return STATUS_SUCCESS;
+  ULONG computed = 0;
+  NTSTATUS status = IoComputeRedirectionTrustLevel(nullptr, TRUE, subject,
+                                                   &computed);
+  if (!NT_SUCCESS(status))
+    return status;
+  return computed >= level ? STATUS_SUCCESS : STATUS_ACCESS_DENIED_;
 }
 
 /* the trust of whoever creates a link: an administrator's, or a standard user's. */
@@ -738,8 +770,745 @@ NTSTATUS NTAPI IoComputeRedirectionTrustLevel(PVOID reserved, BOOLEAN check, PSE
     return STATUS_SUCCESS;
 }
 
-/* the hint of the device a file was opened on, for another file object: mime's opens keep no hint to copy. */
 NTSTATUS NTAPI IoCopyDeviceObjectHint(PFILE_OBJECT from, PFILE_OBJECT to)
 {
+  if (!from || !to)
+    return STATUS_INVALID_PARAMETER;
+  PVOID *src = FsRtlpFileObjectExtension(from, FALSE);
+  if (!src)
     return STATUS_SUCCESS;
+  PVOID hint = __atomic_load_n(&src[EXTENSION_DEVICE_HINT], __ATOMIC_ACQUIRE);
+  if (!hint)
+    return STATUS_SUCCESS;
+  PVOID *dst = FsRtlpFileObjectExtension(to, TRUE);
+  if (!dst)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  __atomic_store_n(&dst[EXTENSION_DEVICE_HINT], hint, __ATOMIC_RELEASE);
+  return STATUS_SUCCESS;
+}
+
+#define FILE_AUTOGENERATED_DEVICE_NAME_ 0x00000080u
+#define IOCTL_DISK_SET_PARTITION_INFO_ 0x0007C008u
+#define IOCTL_DISK_SET_DRIVE_LAYOUT_ 0x0007C010u
+#define IOCTL_DISK_SET_DRIVE_LAYOUT_EX_ 0x0007C054u
+#define IOCTL_DISK_CREATE_DISK_ 0x0007C058u
+#define STATUS_DISK_CORRUPT_ERROR_ ((NTSTATUS)0xC0000032L)
+#define PARTITION_STYLE_MBR_ 0u
+#define PARTITION_STYLE_GPT_ 1u
+#define PARTITION_STYLE_RAW_ 2u
+#define KEY_ALL_ACCESS_ 0x000F003Fu
+#define REG_SZ_ 1u
+#define REG_RESOURCE_LIST_ 8u
+#define IO_PART_TAG_ KI_TAG('I', 'o', 'P', 't')
+#define IO_HAL_RES_TAG_ KI_TAG('I', 'o', 'H', 'r')
+#define IRP_MN_QUERY_CAPABILITIES_ 0x09u
+
+PGENERIC_MAPPING NTAPI IoGetFileObjectGenericMapping(void);
+NTSTATUS NTAPI FsRtlIssueDeviceIoControl(PDEVICE_OBJECT device, ULONG code,
+                                         UCHAR flags, PVOID in, ULONG in_size,
+                                         PVOID out, ULONG out_size,
+                                         PULONG_PTR information);
+NTSTATUS NTAPI IoReadPartitionTableEx(PDEVICE_OBJECT device, PVOID *layout);
+PDEVICE_OBJECT NTAPI IoGetAttachedDeviceReference(PDEVICE_OBJECT device);
+
+NTSTATUS NTAPI IoAttachDevice(PDEVICE_OBJECT source_device,
+                              PUNICODE_STRING target_device,
+                              PDEVICE_OBJECT *attached_device)
+{
+  if (!source_device || !target_device || !attached_device)
+    return STATUS_INVALID_PARAMETER;
+
+  *attached_device = nullptr;
+  PFILE_OBJECT file = nullptr;
+  PDEVICE_OBJECT target = nullptr;
+  NTSTATUS status = IoGetDeviceObjectPointer(
+    target_device, FILE_READ_ATTRIBUTES, &file, &target);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  PDEVICE_OBJECT below = IoAttachDeviceToDeviceStack(source_device, target);
+  ObDereferenceObject(file);
+  if (!below)
+    return STATUS_NO_SUCH_DEVICE;
+
+  *attached_device = below;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI IoAttachDeviceByPointer(PDEVICE_OBJECT source_device,
+                                       PDEVICE_OBJECT target_device)
+{
+  if (!source_device || !target_device)
+    return STATUS_INVALID_PARAMETER;
+
+  PDEVICE_OBJECT below = IoAttachDeviceToDeviceStack(source_device,
+                                                     target_device);
+  return below ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
+}
+
+NTSTATUS NTAPI IoCheckDesiredAccess(PACCESS_MASK desired_access,
+                                    ACCESS_MASK granted_access)
+{
+  if (!desired_access)
+    return STATUS_INVALID_PARAMETER;
+
+  ACCESS_MASK mask = *desired_access;
+  RtlMapGenericMask(&mask, IoGetFileObjectGenericMapping());
+  *desired_access = mask;
+  return (mask & ~granted_access) ? STATUS_ACCESS_DENIED_ : STATUS_SUCCESS;
+}
+
+static volatile LONG g_secure_device_seq;
+
+NTSTATUS NTAPI IoCreateDeviceSecure(PDRIVER_OBJECT driver,
+                                    ULONG extension_size,
+                                    PUNICODE_STRING name, ULONG device_type,
+                                    ULONG characteristics, BOOLEAN exclusive,
+                                    PCUNICODE_STRING default_sddl,
+                                    const GUID *device_class_guid,
+                                    PDEVICE_OBJECT *device_object)
+{
+  (void)device_class_guid;
+  if (!driver || !device_object)
+    return STATUS_INVALID_PARAMETER;
+
+  *device_object = nullptr;
+  if (default_sddl && default_sddl->Length && !default_sddl->Buffer)
+    return STATUS_INVALID_PARAMETER;
+
+  WCHAR auto_buf[32];
+  UNICODE_STRING auto_name = {};
+  PUNICODE_STRING eff_name = name;
+
+  if ((!name || !name->Length) &&
+      (characteristics & FILE_AUTOGENERATED_DEVICE_NAME_)) {
+    ULONG seq =
+      (ULONG)__atomic_add_fetch(&g_secure_device_seq, 1, __ATOMIC_RELAXED);
+    int n = _snwprintf(auto_buf, RTL_NUMBER_OF(auto_buf),
+                       L"\\Device\\%08x", seq);
+    auto_name.Buffer = auto_buf;
+    auto_name.Length = (USHORT)(n * sizeof(WCHAR));
+    auto_name.MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
+    eff_name = &auto_name;
+  }
+
+  return IoCreateDevice(driver, extension_size, eff_name, device_type,
+                        characteristics, exclusive, device_object);
+}
+
+BOOLEAN NTAPI IoFastQueryNetworkAttributes(
+    POBJECT_ATTRIBUTES object_attributes, ACCESS_MASK desired_access,
+    ULONG open_options, PIO_STATUS_BLOCK io_status,
+    PFILE_NETWORK_OPEN_INFORMATION buffer)
+{
+  if (!object_attributes || !io_status || !buffer) {
+    if (io_status) {
+      io_status->Status = STATUS_INVALID_PARAMETER;
+      io_status->Information = 0;
+    }
+    return FALSE;
+  }
+
+  HANDLE handle = nullptr;
+  NTSTATUS status = ZwOpenFile(
+    &handle, desired_access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+    object_attributes, io_status,
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    open_options | FILE_OPEN_FOR_BACKUP_INTENT);
+  if (!NT_SUCCESS(status)) {
+    io_status->Status = status;
+    io_status->Information = 0;
+    return TRUE;
+  }
+
+  IO_STATUS_BLOCK q_iosb = {};
+  status = ZwQueryInformationFile(handle, &q_iosb, buffer, sizeof(*buffer),
+                                  FileNetworkOpenInformation);
+  ZwClose(handle);
+  io_status->Status = status;
+  io_status->Information = NT_SUCCESS(status) ? FILE_OPENED : 0;
+  return TRUE;
+}
+
+typedef struct _IO_HAL_RES_RECORD {
+  LIST_ENTRY Links;
+  ULONG Size;
+} IO_HAL_RES_RECORD;
+
+static EX_PUSH_LOCK g_hal_res_lock;
+static LIST_ENTRY g_hal_res_list = {&g_hal_res_list, &g_hal_res_list};
+
+NTSTATUS NTAPI IoReportHalResourceUsage(PUNICODE_STRING hal_name,
+                                        PVOID raw_resource_list,
+                                        PVOID translated_resource_list,
+                                        ULONG resource_list_size)
+{
+  if (!hal_name || !hal_name->Buffer || !hal_name->Length ||
+      !raw_resource_list || !translated_resource_list || !resource_list_size) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  IO_HAL_RES_RECORD *rec =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rec), IO_HAL_RES_TAG_);
+  if (!rec)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  rec->Size = resource_list_size;
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_hal_res_lock);
+  InsertTailList(&g_hal_res_list, &rec->Links);
+  ExfReleasePushLockExclusive(&g_hal_res_lock);
+  KeLeaveCriticalRegion();
+
+  UNICODE_STRING key_path = RTL_CONSTANT_STRING(
+    L"\\Registry\\Machine\\Hardware\\ResourceMap\\Hardware Abstraction Layer");
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &key_path,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                             nullptr, nullptr);
+  HANDLE key = nullptr;
+  ULONG disp = 0;
+  if (NT_SUCCESS(ZwCreateKey(&key, KEY_ALL_ACCESS_, &oa, 0, nullptr, 0,
+                             &disp))) {
+    UNICODE_STRING raw_val = RTL_CONSTANT_STRING(L".Raw");
+    UNICODE_STRING trans_val = RTL_CONSTANT_STRING(L".Translated");
+    ZwSetValueKey(key, &raw_val, 0, REG_RESOURCE_LIST_, raw_resource_list,
+                  resource_list_size);
+    ZwSetValueKey(key, &trans_val, 0, REG_RESOURCE_LIST_,
+                  translated_resource_list, resource_list_size);
+    ZwClose(key);
+  }
+
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI IoGetBootDiskInformation(PVOID boot_disk_information,
+                                        ULONG size)
+{
+  if (!boot_disk_information || size < 24u)
+    return STATUS_INVALID_PARAMETER;
+
+  if (__atomic_load_n(&IoBootDiskInfoClosed, __ATOMIC_ACQUIRE))
+    return STATUS_TOO_LATE_;
+
+  memset(boot_disk_information, 0, size);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI IoSetSystemPartition(PUNICODE_STRING volume_name_string)
+{
+  if (!volume_name_string || !volume_name_string->Buffer ||
+      !volume_name_string->Length) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  UNICODE_STRING key_path =
+    RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\Setup");
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &key_path,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                             nullptr, nullptr);
+  HANDLE key = nullptr;
+  ULONG disp = 0;
+  NTSTATUS status = ZwCreateKey(&key, KEY_ALL_ACCESS_, &oa, 0, nullptr, 0,
+                                &disp);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ULONG bytes = volume_name_string->Length;
+  PWSTR buf = ExAllocatePool2(POOL_FLAG_PAGED, bytes + sizeof(WCHAR),
+                              IO_PART_TAG_);
+  if (!buf) {
+    ZwClose(key);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  memcpy(buf, volume_name_string->Buffer, bytes);
+  buf[bytes / sizeof(WCHAR)] = 0;
+
+  UNICODE_STRING val_name = RTL_CONSTANT_STRING(L"SystemPartition");
+  status = ZwSetValueKey(key, &val_name, 0, REG_SZ_, buf,
+                         bytes + sizeof(WCHAR));
+  ExFreePoolWithTag(buf, IO_PART_TAG_);
+  ZwClose(key);
+  return status;
+}
+
+typedef struct _DISK_PART_MBR_ {
+  UCHAR PartitionType;
+  BOOLEAN BootIndicator;
+  BOOLEAN RecognizedPartition;
+  ULONG HiddenSectors;
+  GUID PartitionId;
+} DISK_PART_MBR_;
+
+typedef struct _DISK_PART_GPT_ {
+  GUID PartitionType;
+  GUID PartitionId;
+  ULONG64 Attributes;
+  WCHAR Name[36];
+} DISK_PART_GPT_;
+
+typedef struct _DISK_PART_INFO_EX_ {
+  ULONG PartitionStyle;
+  ULONG Pad;
+  LARGE_INTEGER StartingOffset;
+  LARGE_INTEGER PartitionLength;
+  ULONG PartitionNumber;
+  BOOLEAN RewritePartition;
+  BOOLEAN IsServicePartition;
+  UCHAR Pad2[2];
+  union {
+    DISK_PART_MBR_ Mbr;
+    DISK_PART_GPT_ Gpt;
+  };
+} DISK_PART_INFO_EX_;
+MIME_STATIC_ASSERT(sizeof(DISK_PART_INFO_EX_) == 0x90, "DISK_PART_INFO_EX_");
+
+typedef struct _DISK_LAYOUT_MBR_ {
+  ULONG Signature;
+  ULONG CheckSum;
+} DISK_LAYOUT_MBR_;
+
+typedef struct _DISK_LAYOUT_GPT_ {
+  GUID DiskId;
+  LARGE_INTEGER StartingUsableOffset;
+  LARGE_INTEGER UsableLength;
+  ULONG MaxPartitionCount;
+} DISK_LAYOUT_GPT_;
+
+typedef struct _DISK_LAYOUT_EX_ {
+  ULONG PartitionStyle;
+  ULONG PartitionCount;
+  union {
+    DISK_LAYOUT_MBR_ Mbr;
+    DISK_LAYOUT_GPT_ Gpt;
+  };
+  DISK_PART_INFO_EX_ PartitionEntry[1];
+} DISK_LAYOUT_EX_;
+MIME_STATIC_ASSERT(offsetof(DISK_LAYOUT_EX_, PartitionEntry) == 0x30,
+                   "DISK_LAYOUT_EX_");
+
+typedef struct _DISK_PART_INFO_LEGACY_ {
+  LARGE_INTEGER StartingOffset;
+  LARGE_INTEGER PartitionLength;
+  ULONG HiddenSectors;
+  ULONG PartitionNumber;
+  UCHAR PartitionType;
+  BOOLEAN BootIndicator;
+  BOOLEAN RecognizedPartition;
+  BOOLEAN RewritePartition;
+} DISK_PART_INFO_LEGACY_;
+MIME_STATIC_ASSERT(sizeof(DISK_PART_INFO_LEGACY_) == 0x20,
+                   "DISK_PART_INFO_LEGACY_");
+
+typedef struct _DISK_LAYOUT_LEGACY_ {
+  ULONG PartitionCount;
+  ULONG Signature;
+  DISK_PART_INFO_LEGACY_ PartitionEntry[1];
+} DISK_LAYOUT_LEGACY_;
+
+typedef struct _DISK_SIG_OUT_ {
+  ULONG PartitionStyle;
+  union {
+    struct {
+      ULONG Signature;
+      ULONG CheckSum;
+    } Mbr;
+    struct {
+      GUID DiskId;
+    } Gpt;
+  };
+} DISK_SIG_OUT_;
+
+typedef struct _CREATE_DISK_IN_ {
+  ULONG PartitionStyle;
+  union {
+    struct {
+      ULONG Signature;
+    } Mbr;
+    struct {
+      GUID DiskId;
+      ULONG MaxPartitionCount;
+    } Gpt;
+  };
+} CREATE_DISK_IN_;
+
+typedef struct _SET_PART_INFO_EX_ {
+  ULONG PartitionStyle;
+  ULONG Pad;
+  union {
+    struct {
+      UCHAR PartitionType;
+    } Mbr;
+    DISK_PART_GPT_ Gpt;
+  };
+} SET_PART_INFO_EX_;
+
+NTSTATUS NTAPI IoReadDiskSignature(PDEVICE_OBJECT device_object,
+                                   ULONG bytes_per_sector, PVOID signature)
+{
+  if (!device_object || !signature)
+    return STATUS_INVALID_PARAMETER;
+
+  DISK_SIG_OUT_ *sig = signature;
+  memset(sig, 0, sizeof(*sig));
+
+  PVOID layout_ptr = nullptr;
+  NTSTATUS status = IoReadPartitionTableEx(device_object, &layout_ptr);
+  if (NT_SUCCESS(status) && layout_ptr) {
+    DISK_LAYOUT_EX_ *layout = layout_ptr;
+    sig->PartitionStyle = layout->PartitionStyle;
+    if (layout->PartitionStyle == PARTITION_STYLE_MBR_) {
+      sig->Mbr.Signature = layout->Mbr.Signature;
+      sig->Mbr.CheckSum = layout->Mbr.CheckSum;
+    }
+    else if (layout->PartitionStyle == PARTITION_STYLE_GPT_) {
+      sig->Gpt.DiskId = layout->Gpt.DiskId;
+    }
+    ExFreePool(layout_ptr);
+    return STATUS_SUCCESS;
+  }
+
+  ULONG sec_size = bytes_per_sector >= 512u ? bytes_per_sector : 512u;
+  PUCHAR sector = ExAllocatePool2(POOL_FLAG_NON_PAGED, sec_size, IO_PART_TAG_);
+  if (!sector)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  KEVENT done;
+  IO_STATUS_BLOCK iosb = {};
+  LARGE_INTEGER off = {};
+  KeInitializeEvent(&done, NotificationEvent, FALSE);
+  PIRP irp = IoBuildSynchronousFsdRequest(IRP_MJ_READ, device_object, sector,
+                                          sec_size, &off, &done, &iosb);
+  if (!irp) {
+    ExFreePoolWithTag(sector, IO_PART_TAG_);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  status = IofCallDriver(device_object, irp);
+  if (status == STATUS_PENDING) {
+    KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
+    status = iosb.Status;
+  }
+
+  if (NT_SUCCESS(status)) {
+    if (sector[510] == 0x55 && sector[511] == 0xAA) {
+      sig->PartitionStyle = PARTITION_STYLE_MBR_;
+      sig->Mbr.Signature = *(PULONG)(sector + 440);
+      ULONG sum = 0;
+      for (ULONG i = 0; i < 128u; i++)
+        sum += ((PULONG)sector)[i];
+      sig->Mbr.CheckSum = (ULONG)(-(LONG)sum);
+    }
+    else {
+      status = STATUS_DISK_CORRUPT_ERROR_;
+    }
+  }
+
+  ExFreePoolWithTag(sector, IO_PART_TAG_);
+  return status;
+}
+
+NTSTATUS NTAPI IoCreateDisk(PDEVICE_OBJECT device_object, PVOID disk)
+{
+  if (!device_object)
+    return STATUS_INVALID_PARAMETER;
+
+  CREATE_DISK_IN_ raw_disk = {.PartitionStyle = PARTITION_STYLE_RAW_};
+  PVOID in = disk ? disk : &raw_disk;
+  return FsRtlIssueDeviceIoControl(device_object, IOCTL_DISK_CREATE_DISK_, 0,
+                                   in, sizeof(CREATE_DISK_IN_), nullptr, 0,
+                                   nullptr);
+}
+
+NTSTATUS NTAPI IoReadPartitionTable(PDEVICE_OBJECT device_object,
+                                    ULONG sector_size,
+                                    BOOLEAN return_recognized_partitions,
+                                    PVOID *partition_buffer)
+{
+  (void)sector_size;
+  if (!device_object || !partition_buffer)
+    return STATUS_INVALID_PARAMETER;
+
+  *partition_buffer = nullptr;
+  PVOID layout_ptr = nullptr;
+  NTSTATUS status = IoReadPartitionTableEx(device_object, &layout_ptr);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  DISK_LAYOUT_EX_ *ex = layout_ptr;
+  ULONG count = 0;
+  for (ULONG i = 0; i < ex->PartitionCount; i++) {
+    DISK_PART_INFO_EX_ *p = &ex->PartitionEntry[i];
+    if (ex->PartitionStyle == PARTITION_STYLE_MBR_ &&
+        return_recognized_partitions && !p->Mbr.RecognizedPartition) {
+      continue;
+    }
+    count++;
+  }
+
+  ULONG alloc_count = count ? count : 1u;
+  SIZE_T bytes = offsetof(DISK_LAYOUT_LEGACY_, PartitionEntry) +
+                 (SIZE_T)alloc_count * sizeof(DISK_PART_INFO_LEGACY_);
+  DISK_LAYOUT_LEGACY_ *out = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes,
+                                             IO_PART_TAG_);
+  if (!out) {
+    ExFreePool(layout_ptr);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  out->PartitionCount = count;
+  out->Signature = ex->PartitionStyle == PARTITION_STYLE_MBR_
+                     ? ex->Mbr.Signature
+                     : 0u;
+  ULONG dst = 0;
+  for (ULONG i = 0; i < ex->PartitionCount; i++) {
+    DISK_PART_INFO_EX_ *p = &ex->PartitionEntry[i];
+    if (ex->PartitionStyle == PARTITION_STYLE_MBR_ &&
+        return_recognized_partitions && !p->Mbr.RecognizedPartition) {
+      continue;
+    }
+    DISK_PART_INFO_LEGACY_ *d = &out->PartitionEntry[dst++];
+    d->StartingOffset = p->StartingOffset;
+    d->PartitionLength = p->PartitionLength;
+    d->PartitionNumber = p->PartitionNumber;
+    d->RewritePartition = p->RewritePartition;
+    if (ex->PartitionStyle == PARTITION_STYLE_MBR_) {
+      d->HiddenSectors = p->Mbr.HiddenSectors;
+      d->PartitionType = p->Mbr.PartitionType;
+      d->BootIndicator = p->Mbr.BootIndicator;
+      d->RecognizedPartition = p->Mbr.RecognizedPartition;
+    }
+    else {
+      d->PartitionType = 0xEEu;
+      d->RecognizedPartition = TRUE;
+    }
+  }
+
+  ExFreePool(layout_ptr);
+  *partition_buffer = out;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI IoWritePartitionTableEx(PDEVICE_OBJECT device_object,
+                                       PVOID drive_layout)
+{
+  if (!device_object || !drive_layout)
+    return STATUS_INVALID_PARAMETER;
+
+  DISK_LAYOUT_EX_ *ex = drive_layout;
+  if (ex->PartitionCount > 0x10000u)
+    return STATUS_INVALID_PARAMETER;
+
+  ULONG size = (ULONG)(offsetof(DISK_LAYOUT_EX_, PartitionEntry) +
+                       (SIZE_T)ex->PartitionCount *
+                       sizeof(DISK_PART_INFO_EX_));
+  return FsRtlIssueDeviceIoControl(device_object,
+                                   IOCTL_DISK_SET_DRIVE_LAYOUT_EX_, 0, ex,
+                                   size, nullptr, 0, nullptr);
+}
+
+NTSTATUS NTAPI IoWritePartitionTable(PDEVICE_OBJECT device_object,
+                                     ULONG sector_size,
+                                     ULONG sectors_per_track,
+                                     ULONG number_of_heads,
+                                     PVOID partition_buffer)
+{
+  (void)sector_size;
+  (void)sectors_per_track;
+  (void)number_of_heads;
+  if (!device_object || !partition_buffer)
+    return STATUS_INVALID_PARAMETER;
+
+  DISK_LAYOUT_LEGACY_ *leg = partition_buffer;
+  if (leg->PartitionCount > 0x10000u)
+    return STATUS_INVALID_PARAMETER;
+
+  ULONG count = leg->PartitionCount;
+  SIZE_T bytes = offsetof(DISK_LAYOUT_EX_, PartitionEntry) +
+                 (SIZE_T)(count ? count : 1u) * sizeof(DISK_PART_INFO_EX_);
+  DISK_LAYOUT_EX_ *ex = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes,
+                                        IO_PART_TAG_);
+  if (!ex)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  ex->PartitionStyle = PARTITION_STYLE_MBR_;
+  ex->PartitionCount = count;
+  ex->Mbr.Signature = leg->Signature;
+  for (ULONG i = 0; i < count; i++) {
+    DISK_PART_INFO_LEGACY_ *s = &leg->PartitionEntry[i];
+    DISK_PART_INFO_EX_ *d = &ex->PartitionEntry[i];
+    d->PartitionStyle = PARTITION_STYLE_MBR_;
+    d->StartingOffset = s->StartingOffset;
+    d->PartitionLength = s->PartitionLength;
+    d->PartitionNumber = s->PartitionNumber;
+    d->RewritePartition = s->RewritePartition;
+    d->Mbr.PartitionType = s->PartitionType;
+    d->Mbr.BootIndicator = s->BootIndicator;
+    d->Mbr.RecognizedPartition = s->RecognizedPartition;
+    d->Mbr.HiddenSectors = s->HiddenSectors;
+  }
+
+  NTSTATUS status = IoWritePartitionTableEx(device_object, ex);
+  ExFreePoolWithTag(ex, IO_PART_TAG_);
+  if (!NT_SUCCESS(status)) {
+    ULONG leg_size = (ULONG)(offsetof(DISK_LAYOUT_LEGACY_, PartitionEntry) +
+                             (SIZE_T)count * sizeof(DISK_PART_INFO_LEGACY_));
+    status = FsRtlIssueDeviceIoControl(device_object,
+                                       IOCTL_DISK_SET_DRIVE_LAYOUT_, 0, leg,
+                                       leg_size, nullptr, 0, nullptr);
+  }
+  return status;
+}
+
+NTSTATUS NTAPI IoSetPartitionInformationEx(PDEVICE_OBJECT device_object,
+                                           ULONG partition_number,
+                                           PVOID partition_info)
+{
+  if (!device_object || !partition_info || !partition_number)
+    return STATUS_INVALID_PARAMETER;
+
+  PVOID layout_ptr = nullptr;
+  NTSTATUS status = IoReadPartitionTableEx(device_object, &layout_ptr);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  DISK_LAYOUT_EX_ *ex = layout_ptr;
+  SET_PART_INFO_EX_ *info = partition_info;
+  if (ex->PartitionStyle != info->PartitionStyle) {
+    ExFreePool(layout_ptr);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  BOOLEAN found = FALSE;
+  for (ULONG i = 0; i < ex->PartitionCount; i++) {
+    DISK_PART_INFO_EX_ *p = &ex->PartitionEntry[i];
+    if (p->PartitionNumber != partition_number)
+      continue;
+    if (ex->PartitionStyle == PARTITION_STYLE_MBR_)
+      p->Mbr.PartitionType = info->Mbr.PartitionType;
+    else if (ex->PartitionStyle == PARTITION_STYLE_GPT_)
+      p->Gpt = info->Gpt;
+    p->RewritePartition = TRUE;
+    found = TRUE;
+    break;
+  }
+
+  if (found)
+    status = IoWritePartitionTableEx(device_object, ex);
+  else
+    status = STATUS_OBJECT_NAME_NOT_FOUND_;
+
+  ExFreePool(layout_ptr);
+  return status;
+}
+
+NTSTATUS NTAPI IoSetPartitionInformation(PDEVICE_OBJECT device_object,
+                                         ULONG sector_size,
+                                         ULONG partition_number,
+                                         ULONG partition_type)
+{
+  (void)sector_size;
+  if (!device_object || !partition_number)
+    return STATUS_INVALID_PARAMETER;
+
+  SET_PART_INFO_EX_ info = {};
+  info.PartitionStyle = PARTITION_STYLE_MBR_;
+  info.Mbr.PartitionType = (UCHAR)partition_type;
+  NTSTATUS status = IoSetPartitionInformationEx(device_object,
+                                                partition_number, &info);
+  if (!NT_SUCCESS(status)) {
+    UCHAR pt = (UCHAR)partition_type;
+    status = FsRtlIssueDeviceIoControl(device_object,
+                                       IOCTL_DISK_SET_PARTITION_INFO_, 0, &pt,
+                                       sizeof(pt), nullptr, 0, nullptr);
+  }
+  return status;
+}
+
+NTSTATUS NTAPI IoVerifyPartitionTable(PDEVICE_OBJECT device_object,
+                                      BOOLEAN fix_errors)
+{
+  if (!device_object)
+    return STATUS_INVALID_PARAMETER;
+
+  PVOID layout_ptr = nullptr;
+  NTSTATUS status = IoReadPartitionTableEx(device_object, &layout_ptr);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  DISK_LAYOUT_EX_ *ex = layout_ptr;
+  BOOLEAN corrupt = FALSE;
+  if (ex->PartitionStyle > PARTITION_STYLE_RAW_) {
+    corrupt = TRUE;
+  }
+  else {
+    for (ULONG i = 0; i < ex->PartitionCount && !corrupt; i++) {
+      DISK_PART_INFO_EX_ *p = &ex->PartitionEntry[i];
+      if (p->StartingOffset.QuadPart < 0 || p->PartitionLength.QuadPart < 0)
+        corrupt = TRUE;
+      else if (p->StartingOffset.QuadPart + p->PartitionLength.QuadPart <
+               p->StartingOffset.QuadPart)
+        corrupt = TRUE;
+    }
+  }
+
+  if (corrupt && fix_errors && ex->PartitionStyle <= PARTITION_STYLE_GPT_) {
+    status = IoWritePartitionTableEx(device_object, ex);
+  }
+  else if (corrupt) {
+    status = STATUS_DISK_CORRUPT_ERROR_;
+  }
+
+  ExFreePool(layout_ptr);
+  return status;
+}
+
+NTSTATUS NTAPI IoReplacePartitionUnit(PDEVICE_OBJECT target_pdo,
+                                      PDEVICE_OBJECT spare_pdo, ULONG flags)
+{
+  if (!target_pdo || !spare_pdo || target_pdo == spare_pdo || flags)
+    return STATUS_INVALID_PARAMETER;
+  if (target_pdo->Type != IO_TYPE_DEVICE || spare_pdo->Type != IO_TYPE_DEVICE)
+    return STATUS_INVALID_PARAMETER;
+
+  PDEVICE_OBJECT top = IoGetAttachedDeviceReference(target_pdo);
+  if (!top)
+    return STATUS_NO_SUCH_DEVICE;
+
+  PIRP irp = IoAllocateIrp(top->StackSize, FALSE);
+  if (!irp) {
+    ObDereferenceObject(top);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  UCHAR caps[64] = {};
+  *(PUSHORT)(caps + 0) = sizeof(caps);
+  *(PUSHORT)(caps + 2) = 1u;
+
+  KEVENT done;
+  IO_STATUS_BLOCK iosb = {};
+  KeInitializeEvent(&done, NotificationEvent, FALSE);
+
+  irp->IoStatus.Status = STATUS_NOT_SUPPORTED_;
+  irp->UserEvent = &done;
+  irp->UserIosb = &iosb;
+  irp->RequestorMode = KernelMode;
+  irp->Tail.Overlay.Thread = PsCurrentThread();
+
+  PIO_STACK_LOCATION stack = IoGetNextIrpStackLocation(irp);
+  stack->MajorFunction = IRP_MJ_PNP;
+  stack->MinorFunction = IRP_MN_QUERY_CAPABILITIES_;
+  *(PVOID *)&stack->Parameters = caps;
+
+  NTSTATUS status = IofCallDriver(top, irp);
+  if (status == STATUS_PENDING) {
+    KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
+    status = iosb.Status;
+  }
+
+  IoFreeIrp(irp);
+  ObDereferenceObject(top);
+  return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED_ : status;
 }

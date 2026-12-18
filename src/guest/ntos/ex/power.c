@@ -200,6 +200,33 @@ static NTSTATUS last_sleep_wake_time(PVOID input, PVOID output, ULONG output_len
                                            : (memcpy(output, &time, sizeof(time)), STATUS_SUCCESS);
 }
 
+#define ES_SYSTEM_REQUIRED_ 0x00000001u
+#define ES_DISPLAY_REQUIRED_ 0x00000002u
+#define ES_USER_PRESENT_ 0x00000004u
+#define ES_AWAYMODE_REQUIRED_ 0x00000040u
+#define ES_CONTINUOUS_ 0x80000000u
+#define ES_VALID_MASK_ \
+  (ES_SYSTEM_REQUIRED_ | ES_DISPLAY_REQUIRED_ | ES_USER_PRESENT_ | \
+   ES_AWAYMODE_REQUIRED_ | ES_CONTINUOUS_)
+
+typedef struct _THREAD_EXEC_STATE_ENTRY {
+  HANDLE ThreadId;
+  ULONG State;
+} THREAD_EXEC_STATE_ENTRY;
+
+#define MAX_EXEC_STATE_THREADS 128
+static THREAD_EXEC_STATE_ENTRY g_exec_states[MAX_EXEC_STATE_THREADS];
+
+static ULONG thread_exec_state_aggregate_locked(void)
+{
+  ULONG agg = 0;
+  for (ULONG i = 0; i < MAX_EXEC_STATE_THREADS; i++) {
+    if (g_exec_states[i].ThreadId)
+      agg |= g_exec_states[i].State;
+  }
+  return agg;
+}
+
 static NTSTATUS execution_state(PVOID input, ULONG input_length, PVOID output,
                                 ULONG output_length)
 {
@@ -219,11 +246,98 @@ static NTSTATUS execution_state(PVOID input, ULONG input_length, PVOID output,
     state |= 0x00000001u;
   if (g_power_totals[0] > 0)
     state |= 0x00000002u;
+  state |= thread_exec_state_aggregate_locked();
   KeReleaseSpinLock(&g_power_lock, irql);
   if (KeGetPreviousMode() == UserMode)
     return KiCopyToUser(output, &state, sizeof(state));
   memcpy(output, &state, sizeof(state));
   return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtSetThreadExecutionState(ULONG new_flags, PULONG previous_flags)
+{
+  if (new_flags & ~ES_VALID_MASK_)
+    return STATUS_INVALID_PARAMETER;
+  if (!previous_flags)
+    return STATUS_INVALID_PARAMETER;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (mode == UserMode && !KiIsUserRange(previous_flags, sizeof(ULONG)))
+    return STATUS_ACCESS_VIOLATION;
+
+  HANDLE tid = PsGetCurrentThreadId();
+  ULONG prev = ES_CONTINUOUS_;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_power_lock, &irql);
+  LONG slot = -1;
+  LONG free_slot = -1;
+  for (LONG i = 0; i < MAX_EXEC_STATE_THREADS; i++) {
+    if (g_exec_states[i].ThreadId == tid) {
+      slot = i;
+      break;
+    }
+    if (!g_exec_states[i].ThreadId && free_slot < 0)
+      free_slot = i;
+  }
+  if (slot >= 0)
+    prev = g_exec_states[slot].State;
+
+  if (new_flags & ES_CONTINUOUS_) {
+    ULONG stored = new_flags & ~ES_USER_PRESENT_;
+    if (stored == ES_CONTINUOUS_) {
+      if (slot >= 0) {
+        g_exec_states[slot].ThreadId = nullptr;
+        g_exec_states[slot].State = 0;
+      }
+    }
+    else {
+      LONG target = slot >= 0 ? slot : free_slot;
+      if (target >= 0) {
+        g_exec_states[target].ThreadId = tid;
+        g_exec_states[target].State = stored;
+      }
+    }
+  }
+  KeReleaseSpinLock(&g_power_lock, irql);
+
+  if (mode == UserMode)
+    return KiCopyToUser(previous_flags, &prev, sizeof(prev));
+  *previous_flags = prev;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtGetDevicePowerState(HANDLE device, PULONG state)
+{
+  if (!state)
+    return STATUS_INVALID_PARAMETER;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  PFILE_OBJECT file = nullptr;
+  NTSTATUS status = ObReferenceHandleFor(device, 0, IoFileObjectTypeObject,
+                                         mode, (PVOID *)&file);
+  if (!NT_SUCCESS(status))
+    return status;
+  ObDereferenceObject(file);
+
+  ULONG power_state = 1 /* PowerDeviceD0 */;
+  if (mode == UserMode)
+    return KiCopyToUser(state, &power_state, sizeof(power_state));
+  *state = power_state;
+  return STATUS_SUCCESS;
+}
+
+BOOLEAN NTAPI NtIsSystemResumeAutomatic(void)
+{
+  return FALSE;
+}
+
+NTSTATUS NTAPI NtSetSystemPowerState(ULONG action, ULONG min_state,
+                                     ULONG flags)
+{
+  extern NTSTATUS NTAPI NtInitiatePowerAction(ULONG action, ULONG lightest,
+                                              ULONG flags, BOOLEAN async);
+  return NtInitiatePowerAction(action, min_state, flags, FALSE);
 }
 
 static NTSTATUS power_internal(PVOID input, ULONG input_length, PVOID output, ULONG output_length)

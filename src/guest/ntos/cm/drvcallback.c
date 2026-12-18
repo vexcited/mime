@@ -417,10 +417,13 @@ void NTAPI CmUnregisterMachineHiveLoadedNotification(PVOID handle)
     ExFreePool(h);
 }
 
-/* the transaction a key was opened in; the registry of mime has no transactions. */
 PVOID NTAPI CmGetBoundTransaction(PLARGE_INTEGER cookie, PVOID object)
 {
+  (void)cookie;
+  if (!object)
     return nullptr;
+  CM_KEY_BODY *body = (CM_KEY_BODY *)object;
+  return body->Tx;
 }
 
 /* a context a callback keeps with a key object, under its cookie. */

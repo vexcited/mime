@@ -1118,6 +1118,135 @@ NTSTATUS NTAPI NtCreateThreadEx(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTR
     return status;
 }
 
+typedef struct _INITIAL_TEB {
+  PVOID OldStackBase;
+  PVOID OldStackLimit;
+  PVOID StackBase;
+  PVOID StackLimit;
+  PVOID StackAllocationBase;
+} INITIAL_TEB, *PINITIAL_TEB;
+
+NTSTATUS NTAPI NtCreateThread(PHANDLE handle, ACCESS_MASK access,
+                              POBJECT_ATTRIBUTES attributes,
+                              HANDLE process_handle, PCLIENT_ID client_id,
+                              PCONTEXT thread_context,
+                              PINITIAL_TEB initial_teb,
+                              BOOLEAN create_suspended)
+{
+  if (!handle || !thread_context || !initial_teb)
+    return STATUS_INVALID_PARAMETER;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  CONTEXT ctx = {};
+  INITIAL_TEB iteb = {};
+  if (mode == UserMode) {
+    if (!NT_SUCCESS(KiCopyFromUser(&ctx, thread_context, sizeof(ctx))) ||
+        !NT_SUCCESS(KiCopyFromUser(&iteb, initial_teb, sizeof(iteb))))
+      return STATUS_ACCESS_VIOLATION;
+  }
+  else {
+    ctx = *thread_context;
+    iteb = *initial_teb;
+  }
+
+  PEPROCESS process;
+  NTSTATUS status =
+      PsReferenceProcessHandle(process_handle, PROCESS_CREATE_THREAD, &process);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  OBJECT_ATTRIBUTES oa;
+  UNICODE_STRING name;
+  SD_BLOB *sd = nullptr;
+  status = ObCaptureObjectAttributes(attributes, &oa, &name);
+  if (NT_SUCCESS(status)) {
+    status = ObComputeSecurity(PsThreadTypeObject,
+                               attributes ? &oa : nullptr, nullptr, mode, &sd);
+  }
+  KiFreeCapturedString(&name);
+  if (!NT_SUCCESS(status)) {
+    if (sd)
+      SeSdDereference(sd);
+    ObDereferenceObject(process);
+    return status;
+  }
+
+  SIZE_T stack_reserve = 0;
+  SIZE_T stack_commit = 0;
+  if (iteb.StackBase && iteb.StackAllocationBase &&
+      (ULONG_PTR)iteb.StackBase > (ULONG_PTR)iteb.StackAllocationBase) {
+    stack_reserve = (ULONG_PTR)iteb.StackBase -
+                    (ULONG_PTR)iteb.StackAllocationBase;
+  }
+  if (iteb.StackBase && iteb.StackLimit &&
+      (ULONG_PTR)iteb.StackBase > (ULONG_PTR)iteb.StackLimit) {
+    stack_commit = (ULONG_PTR)iteb.StackBase - (ULONG_PTR)iteb.StackLimit;
+  }
+  if (!stack_reserve && iteb.OldStackBase && iteb.OldStackLimit &&
+      (ULONG_PTR)iteb.OldStackBase > (ULONG_PTR)iteb.OldStackLimit) {
+    stack_reserve = (ULONG_PTR)iteb.OldStackBase -
+                    (ULONG_PTR)iteb.OldStackLimit;
+    stack_commit = stack_reserve;
+  }
+
+#ifdef __x86_64__
+  PVOID start = (PVOID)(ULONG_PTR)ctx.Rip;
+  PVOID param = (PVOID)(ULONG_PTR)ctx.Rcx;
+#else
+  PVOID start = (PVOID)(ULONG_PTR)ctx.Pc;
+  PVOID param = (PVOID)(ULONG_PTR)ctx.X0;
+#endif
+
+  PETHREAD thread = nullptr;
+  status = PspCreateUserThread(process, start, param,
+                               THREAD_CREATE_FLAGS_CREATE_SUSPENDED,
+                               stack_reserve, stack_commit, &thread);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(process);
+    if (sd)
+      SeSdDereference(sd);
+    return status;
+  }
+
+  KiContextToTrapFrame(&ctx, thread->Tcb.TrapFrame,
+                       ctx.ContextFlags ? ctx.ContextFlags : CONTEXT_FULL,
+                       mode);
+  if (iteb.StackBase && iteb.StackLimit && thread->Tcb.Teb) {
+    PKPROCESS saved = KiCurrentThread()->ApcStateProcess;
+    KiAttachProcess(&process->Pcb);
+    PTEB teb = (PTEB)thread->Tcb.Teb;
+    teb->NtTib.StackBase = iteb.StackBase;
+    teb->NtTib.StackLimit = iteb.StackLimit;
+    if (iteb.StackAllocationBase)
+      teb->DeallocationStack = iteb.StackAllocationBase;
+    KiAttachProcess(saved);
+  }
+
+  ObAttachSecurity(thread, sd);
+  CLIENT_ID cid = thread->Cid;
+  ObDereferenceObject(process);
+
+  if (client_id) {
+    status = mode == UserMode ? KiCopyToUser(client_id, &cid, sizeof(cid))
+                              : (*client_id = cid, STATUS_SUCCESS);
+    if (!NT_SUCCESS(status)) {
+      ObDereferenceObject(thread);
+      return status;
+    }
+  }
+
+  HANDLE h;
+  status = ObInsertObject(thread, access ? access : THREAD_ALL_ACCESS, 0, &h);
+  if (NT_SUCCESS(status)) {
+    status = ObStoreHandle(handle, h);
+    if (NT_SUCCESS(status) && !create_suspended) {
+      thread->Tcb.SuspendCount = 0;
+      KiStartThread(&thread->Tcb);
+    }
+  }
+  return status;
+}
+
 NTSTATUS NTAPI NtResumeThread(HANDLE handle, PULONG previous)
 {
     PETHREAD thread;
@@ -1572,6 +1701,12 @@ NTSTATUS NTAPI NtQueryInformationThread(HANDLE handle, THREADINFOCLASS klass,
 
 FAST_MUTEX PspSharedSlotLock;
 
+typedef struct {
+  KAFFINITY Mask;
+  USHORT Group;
+  USHORT Reserved[3];
+} PS_GROUP_AFFINITY;
+
 static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, ULONG length, PULONG returned)
 {
     NTSTATUS status;
@@ -1582,6 +1717,7 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
       case ThreadTimes:
       case ThreadPriority:
       case ThreadPriorityBoost:
+      case ThreadGroupInformation:
       case ThreadIdealProcessorEx:
       case ThreadIsTerminated:
       case 23:
@@ -1604,6 +1740,7 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
         return status;
     union {
         THREAD_BASIC_INFORMATION basic;
+        PS_GROUP_AFFINITY group;
         ULONG64 times[4];
         ULONG u32;
         PVOID ptr;
@@ -1646,6 +1783,10 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
         out.u32 = thread->Tcb.DisableBoost;
         size = sizeof(ULONG);
         break;
+    case ThreadGroupInformation:
+      out.group.Mask = thread->Tcb.Affinity;
+      size = sizeof(out.group);
+      break;
     case ThreadIdealProcessorEx:
         /* a processor number: the group, the processor and a reserved byte. */
         out.u32 = (ULONG)thread->Tcb.IdealProcessor << 16;
@@ -1964,6 +2105,9 @@ NTSTATUS NTAPI NtSetInformationThread(HANDLE handle, THREADINFOCLASS klass,
     case ThreadAffinityMask:
       want = sizeof(ULONG64);
       break;
+    case ThreadGroupInformation:
+      want = sizeof(PS_GROUP_AFFINITY);
+      break;
     case ThreadEnableAlignmentFaultFixup:
       want = sizeof(BOOLEAN);
       break;
@@ -1975,17 +2119,22 @@ NTSTATUS NTAPI NtSetInformationThread(HANDLE handle, THREADINFOCLASS klass,
   }
 
   if (klass != ThreadIdealProcessor && klass != ThreadIdealProcessorEx &&
+      klass != ThreadGroupInformation &&
       klass != ThreadEnableAlignmentFaultFixup && want)
     rights = THREAD_SET_LIMITED_INFORMATION;
 
-  ULONG64 value = 0;
+  union {
+    ULONG64 scalar;
+    PS_GROUP_AFFINITY group;
+  } input = {};
   if (want) {
     if (length != want)
       return STATUS_INFO_LENGTH_MISMATCH;
-    if (!NT_SUCCESS(KiCopyFromUser(&value, info, want)))
+    if (!NT_SUCCESS(KiCopyFromUser(&input, info, want)))
       return STATUS_ACCESS_VIOLATION;
   }
 
+  ULONG64 value = input.scalar;
   PETHREAD thread;
   NTSTATUS status = PsReferenceThreadHandle(handle, rights, &thread);
   if (status == STATUS_ACCESS_DENIED && rights != THREAD_SET_INFORMATION)
@@ -2034,7 +2183,7 @@ NTSTATUS NTAPI NtSetInformationThread(HANDLE handle, THREADINFOCLASS klass,
                                       KeGetPreviousMode()))
       status = STATUS_PRIVILEGE_NOT_HELD;
     else
-      KiSetPriorityThread(&thread->Tcb, priority);
+      KiSetDynamicPriorityThread(&thread->Tcb, priority);
   }
   else if (klass == ThreadBasePriority) {
     LONG increment = (LONG)(ULONG)value;
@@ -2057,6 +2206,18 @@ NTSTATUS NTAPI NtSetInformationThread(HANDLE handle, THREADINFOCLASS klass,
       status = STATUS_INVALID_PARAMETER;
     else
       KiSetAffinityThread(&thread->Tcb, value);
+  }
+  else if (klass == ThreadGroupInformation) {
+    PS_GROUP_AFFINITY *group = &input.group;
+    KAFFINITY active = KiAllProcessors();
+    if (group->Group || group->Reserved[0] || group->Reserved[1] ||
+        group->Reserved[2] || (group->Mask & ~active)) {
+      status = STATUS_INVALID_PARAMETER;
+    }
+    else {
+      /* An empty group mask restores all active processors in the group. */
+      KiSetAffinityThread(&thread->Tcb, group->Mask ? group->Mask : active);
+    }
   }
   else if (klass == ThreadIdealProcessor) {
     ULONG ideal = (ULONG)value;
@@ -2145,6 +2306,203 @@ NTSTATUS NTAPI NtAlertThreadByThreadId(HANDLE id)
 NTSTATUS NTAPI NtAlertThreadByThreadIdEx(HANDLE id, PVOID lock)
 {
     return NtAlertThreadByThreadId(id);
+}
+
+NTSTATUS NTAPI NtAlertResumeThread(HANDLE handle, PULONG previous)
+{
+  PETHREAD thread;
+  NTSTATUS status = PsReferenceThreadHandle(handle, THREAD_SUSPEND_RESUME,
+                                            &thread);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ULONG64 s = KiAcquireDispatcherLock();
+  thread->Tcb.Alerted[UserMode] = TRUE;
+  if (thread->Tcb.State == Waiting && thread->Tcb.Alertable)
+    KiUnwaitThread(&thread->Tcb, STATUS_ALERTED);
+  ULONG old = thread->Tcb.SuspendCount;
+  if (old) {
+    thread->Tcb.SuspendCount--;
+    if (old == 1)
+      KeSetEvent(&thread->Tcb.SuspendEvent, 0, FALSE);
+    if (old == 1 && thread->Tcb.State == Initialized)
+      KiReadyThread(&thread->Tcb);
+    else if (old == 1 && thread->Tcb.Suspended)
+      KeReleaseSemaphore(&thread->Tcb.SuspendSemaphore, 0, 1, FALSE);
+  }
+  KiReleaseDispatcherLock(s);
+  ObDereferenceObject(thread);
+
+  if (previous) {
+    if (KeGetPreviousMode() == UserMode)
+      return KiCopyToUser(previous, &old, sizeof(old));
+    *previous = old;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtAlertMultipleThreadByThreadId(HANDLE *thread_ids, ULONG count,
+                                               PVOID lock, ULONG flags)
+{
+  (void)lock;
+  if (flags)
+    return STATUS_INVALID_PARAMETER;
+  if (!count)
+    return STATUS_SUCCESS;
+  if (count > 1024 || !thread_ids)
+    return STATUS_INVALID_PARAMETER;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  NTSTATUS status = STATUS_SUCCESS;
+  for (ULONG i = 0; i < count; i++) {
+    HANDLE tid = nullptr;
+    if (mode == UserMode) {
+      status = KiCopyFromUser(&tid, &thread_ids[i], sizeof(tid));
+      if (!NT_SUCCESS(status))
+        break;
+    }
+    else {
+      tid = thread_ids[i];
+    }
+    NtAlertThreadByThreadId(tid);
+  }
+  return status;
+}
+
+typedef struct _THREAD_STATE_CHANGE {
+  PETHREAD Thread;
+  BOOLEAN Active;
+} THREAD_STATE_CHANGE;
+
+static POBJECT_TYPE g_thread_state_type;
+static EX_PUSH_LOCK g_thread_state_lock;
+
+static void thread_state_delete(PVOID obj)
+{
+  THREAD_STATE_CHANGE *sc = (THREAD_STATE_CHANGE *)obj;
+  if (sc->Thread)
+    ObDereferenceObject(sc->Thread);
+}
+
+static POBJECT_TYPE ensure_thread_state_type(void)
+{
+  POBJECT_TYPE t = __atomic_load_n(&g_thread_state_type, __ATOMIC_ACQUIRE);
+  if (t)
+    return t;
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_thread_state_lock);
+  t = g_thread_state_type;
+  if (!t) {
+    OBJECT_TYPE_INITIALIZER init = {};
+    init.ValidAccessMask = STANDARD_RIGHTS_ALL | 0xFFFF;
+    init.DeleteProcedure = thread_state_delete;
+    ObSetGenericMapping(&init, STANDARD_RIGHTS_READ, STANDARD_RIGHTS_WRITE,
+                        STANDARD_RIGHTS_EXECUTE, STANDARD_RIGHTS_ALL | 0xFFFF);
+    t = ObCreateObjectType(L"ThreadStateChange", &init);
+    __atomic_store_n(&g_thread_state_type, t, __ATOMIC_RELEASE);
+  }
+  ExfReleasePushLockExclusive(&g_thread_state_lock);
+  KeLeaveCriticalRegion();
+  return t;
+}
+
+NTSTATUS NTAPI NtCreateThreadStateChange(PHANDLE handle, ACCESS_MASK access,
+                                         POBJECT_ATTRIBUTES attributes,
+                                         HANDLE thread_handle, ULONG64 flags)
+{
+  if (!handle || flags)
+    return STATUS_INVALID_PARAMETER;
+  POBJECT_TYPE type = ensure_thread_state_type();
+  if (!type)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  PETHREAD thread = nullptr;
+  NTSTATUS status = PsReferenceThreadHandle(thread_handle,
+                                            THREAD_SUSPEND_RESUME, &thread);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  OBJECT_ATTRIBUTES oa;
+  UNICODE_STRING name = {};
+  status = ObCaptureObjectAttributes(attributes, &oa, &name);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(thread);
+    return status;
+  }
+
+  THREAD_STATE_CHANGE *sc = nullptr;
+  status = ObCreateObject(type, attributes ? &oa : nullptr, mode, sizeof(*sc),
+                          (PVOID *)&sc);
+  if (!NT_SUCCESS(status)) {
+    KiFreeCapturedString(&name);
+    ObDereferenceObject(thread);
+    return status;
+  }
+  sc->Thread = thread;
+  sc->Active = FALSE;
+
+  HANDLE h = nullptr;
+  ACCESS_MASK granted = access ? access : (STANDARD_RIGHTS_ALL | 0xFFFF);
+  status = ObInsertObjectNamed(sc, attributes ? &oa : nullptr, granted, mode,
+                               &h);
+  KiFreeCapturedString(&name);
+  if (NT_SUCCESS(status))
+    status = ObStoreHandle(handle, h);
+  return status;
+}
+
+NTSTATUS NTAPI NtChangeThreadState(HANDLE state_handle, HANDLE thread_handle,
+                                   ULONG action, PVOID ext_info,
+                                   SIZE_T ext_len, ULONG64 flags)
+{
+  (void)ext_info;
+  (void)ext_len;
+  if (flags)
+    return STATUS_INVALID_PARAMETER;
+  POBJECT_TYPE type = ensure_thread_state_type();
+  if (!type)
+    return STATUS_INVALID_HANDLE;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  THREAD_STATE_CHANGE *sc = nullptr;
+  NTSTATUS status = ObReferenceHandleFor(state_handle, 0, type, mode,
+                                         (PVOID *)&sc);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  PETHREAD target = nullptr;
+  status = PsReferenceThreadHandle(thread_handle, THREAD_SUSPEND_RESUME,
+                                   &target);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(sc);
+    return status;
+  }
+  if (target != sc->Thread) {
+    ObDereferenceObject(target);
+    ObDereferenceObject(sc);
+    return STATUS_INVALID_PARAMETER;
+  }
+  ObDereferenceObject(target);
+
+  if (action == 0) {
+    if (!sc->Active) {
+      sc->Active = TRUE;
+      status = NtSuspendThread(thread_handle, nullptr);
+    }
+  }
+  else if (action == 1) {
+    if (sc->Active) {
+      sc->Active = FALSE;
+      status = NtResumeThread(thread_handle, nullptr);
+    }
+  }
+  else {
+    status = STATUS_INVALID_PARAMETER;
+  }
+
+  ObDereferenceObject(sc);
+  return status;
 }
 
 NTSTATUS NTAPI NtWaitForAlertByThreadId(PVOID hint, PLARGE_INTEGER timeout)

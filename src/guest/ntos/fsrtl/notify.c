@@ -468,3 +468,15 @@ void NTAPI FsRtlNotifyFilterReportChangeLiteEx(PVOID *sync, PLIST_ENTRY list, PU
     }
     release(s);
 }
+
+void NTAPI FsRtlNotifyFilterReportChangeLite(PVOID *sync, PLIST_ENTRY list,
+                                             PUNICODE_STRING name,
+                                             PUNICODE_STRING stream,
+                                             ULONG filter_match, ULONG action,
+                                             PVOID target_context,
+                                             PVOID filter_context, UCHAR flags)
+{
+  FsRtlNotifyFilterReportChangeLiteEx(sync, list, name, stream, filter_match,
+                                      action, target_context, filter_context,
+                                      flags, nullptr);
+}

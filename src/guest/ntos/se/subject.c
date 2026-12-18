@@ -44,12 +44,78 @@ void NTAPI SeReleaseSubjectContext(PSECURITY_SUBJECT_CONTEXT subject)
     subject->ClientToken = subject->PrimaryToken = nullptr;
 }
 
+#define SEP_TOKEN_LOCK_STRIPES 8u
+
+static PERESOURCE g_token_locks;
+static ERESOURCE g_fallback_token_lock;
+static volatile LONG g_fallback_lock_ready;
+
+static PERESOURCE token_lock_for(PACCESS_TOKEN token)
+{
+  PERESOURCE locks = __atomic_load_n(&g_token_locks, __ATOMIC_ACQUIRE);
+  if (!locks) {
+    PERESOURCE fresh = ExAllocatePool2(
+      POOL_FLAG_NON_PAGED, SEP_TOKEN_LOCK_STRIPES * sizeof(ERESOURCE), SE_TAG);
+    if (fresh) {
+      for (ULONG i = 0; i < SEP_TOKEN_LOCK_STRIPES; i++)
+        ExInitializeResourceLite(&fresh[i]);
+      PERESOURCE expected = nullptr;
+      if (__atomic_compare_exchange_n(&g_token_locks, &expected, fresh, FALSE,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        locks = fresh;
+      }
+      else {
+        ExFreePoolWithTag(fresh, SE_TAG);
+        locks = expected;
+      }
+    }
+  }
+
+  if (!locks) {
+    LONG expected = 0;
+    if (__atomic_compare_exchange_n(&g_fallback_lock_ready, &expected, 1, FALSE,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      ExInitializeResourceLite(&g_fallback_token_lock);
+      __atomic_store_n(&g_fallback_lock_ready, 2, __ATOMIC_RELEASE);
+    }
+    while (__atomic_load_n(&g_fallback_lock_ready, __ATOMIC_ACQUIRE) != 2) {
+    }
+    return &g_fallback_token_lock;
+  }
+
+  ULONG idx = (ULONG)(((ULONG_PTR)token >> 6) ^ ((ULONG_PTR)token >> 12)) &
+              (SEP_TOKEN_LOCK_STRIPES - 1u);
+  return &locks[idx];
+}
+
 void NTAPI SeLockSubjectContext(PSECURITY_SUBJECT_CONTEXT subject)
 {
+  if (!subject)
+    return;
+
+  if (subject->PrimaryToken) {
+    KeEnterCriticalRegion();
+    ExAcquireResourceSharedLite(token_lock_for(subject->PrimaryToken), TRUE);
+  }
+  if (subject->ClientToken) {
+    KeEnterCriticalRegion();
+    ExAcquireResourceSharedLite(token_lock_for(subject->ClientToken), TRUE);
+  }
 }
 
 void NTAPI SeUnlockSubjectContext(PSECURITY_SUBJECT_CONTEXT subject)
 {
+  if (!subject)
+    return;
+
+  if (subject->ClientToken) {
+    ExReleaseResourceLite(token_lock_for(subject->ClientToken));
+    KeLeaveCriticalRegion();
+  }
+  if (subject->PrimaryToken) {
+    ExReleaseResourceLite(token_lock_for(subject->PrimaryToken));
+    KeLeaveCriticalRegion();
+  }
 }
 
 static ACCESS_MASK map_generic(ACCESS_MASK mask, const ULONG *m)
@@ -107,9 +173,13 @@ BOOLEAN NTAPI SeAccessCheck(PSECURITY_DESCRIPTOR descriptor, PSECURITY_SUBJECT_C
     ACCESS_MASK want = map_generic(desired & ~MAXIMUM_ALLOWED_, mapping) & ~previous;
     ACCESS_MASK by_list, have;
     BOOLEAN security, ownership;
+    if (!locked)
+      SeLockSubjectContext(subject);
     ExAcquireFastMutex(&SeLock);
     SepTokenGrant(token, sd->Data, mapping, &by_list, &have, &security, &ownership);
     ExReleaseFastMutex(&SeLock);
+    if (!locked)
+      SeUnlockSubjectContext(subject);
     SeSdDereference(sd);
     if ((want & ACCESS_SYSTEM_SECURITY_) && !security) {
         *status = STATUS_PRIVILEGE_NOT_HELD;

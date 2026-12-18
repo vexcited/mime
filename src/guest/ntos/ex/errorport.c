@@ -11,6 +11,10 @@ static WCHAR g_port[128];
 static FAST_MUTEX g_lock;
 static PKEVENT g_ready;
 static HANDLE g_owner; /* the process that named the port, whose own errors are not sent to it. */
+static PVOID g_hard_error_port;
+static PEPROCESS g_hard_error_process;
+
+extern POBJECT_TYPE ExAlpcPortType;
 
 NTSTATUS NTAPI NtAlpcConnectPort(PHANDLE handle, PUNICODE_STRING port_name, POBJECT_ATTRIBUTES attributes,
                                  PVOID port_attributes, ULONG flags, PVOID required_sid, PVOID message,
@@ -129,4 +133,33 @@ void DbgkReportError(PEXCEPTION_RECORD record)
         ZwClose(connection);
     }
     t->PreviousMode = old;
+}
+
+NTSTATUS NTAPI NtSetDefaultHardErrorPort(HANDLE default_hard_error_port)
+{
+  if (!SepSinglePrivilegeCheck(SE_TCB_PRIVILEGE, KeGetPreviousMode()))
+    return STATUS_PRIVILEGE_NOT_HELD;
+
+  PVOID port = nullptr;
+  NTSTATUS status = ObReferenceHandle(default_hard_error_port, ExAlpcPortType,
+                                      KeGetPreviousMode(), &port, nullptr);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  PEPROCESS current = PsCurrentProcess();
+  ObReferenceObject(current);
+
+  ExAcquireFastMutex(&g_lock);
+  PVOID old_port = g_hard_error_port;
+  PEPROCESS old_process = g_hard_error_process;
+  g_hard_error_port = port;
+  g_hard_error_process = current;
+  ExReleaseFastMutex(&g_lock);
+
+  if (old_port)
+    ObDereferenceObject(old_port);
+  if (old_process)
+    ObDereferenceObject(old_process);
+
+  return STATUS_SUCCESS;
 }

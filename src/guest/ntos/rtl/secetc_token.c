@@ -434,34 +434,67 @@ NTSTATUS NTAPI RtlQueryElevationFlags(PULONG flags)
  * the package of a token is its WIN://SYSAPPID security attribute. mime's tokens carry no such attribute, which is
  * how windows answers for a process outside a package: nothing is present and the attribute is not found.
  */
-NTSTATUS NTAPI RtlQueryPackageClaims(PVOID token, PWSTR package_full_name, PSIZE_T package_size, PWSTR app_id,
-                                     PSIZE_T app_id_size, PGUID dynamic_id, PVOID claim, PULONG64 attributes_present)
+NTSTATUS NTAPI RtlQueryPackageClaims(PVOID token, PWSTR package_full_name,
+                                     PSIZE_T package_size, PWSTR app_id,
+                                     PSIZE_T app_id_size, PGUID dynamic_id,
+                                     PVOID claim, PULONG64 attributes_present)
 {
-    if (attributes_present)
-        *attributes_present = 0;
+  if (package_full_name && !package_size)
+    return STATUS_INVALID_PARAMETER;
+  if (app_id && !app_id_size)
+    return STATUS_INVALID_PARAMETER;
+  if (attributes_present)
+    *attributes_present = 0;
+  if (package_size)
+    *package_size = 0;
+  if (app_id_size)
+    *app_id_size = 0;
+  if (dynamic_id)
+    memset(dynamic_id, 0, sizeof(*dynamic_id));
+  if (claim)
+    *(PULONG64)claim = 0;
+
+  if (!token)
     return STATUS_NOT_FOUND_;
+
+  HANDLE tok_handle = (HANDLE)token;
+  if (tok_handle == (HANDLE)(LONG_PTR)-4 ||
+      tok_handle == (HANDLE)(LONG_PTR)-5 ||
+      tok_handle == (HANDLE)(LONG_PTR)-6)
+    return STATUS_NOT_FOUND_;
+
+  return STATUS_NOT_FOUND_;
 }
 
-NTSTATUS NTAPI RtlQueryPackageIdentity(PVOID token, PWSTR package_full_name, PSIZE_T package_size, PWSTR app_id,
+NTSTATUS NTAPI RtlQueryPackageIdentity(PVOID token, PWSTR package_full_name,
+                                       PSIZE_T package_size, PWSTR app_id,
                                        PSIZE_T app_id_size, PBOOLEAN packaged)
 {
-    ULONG64 claim = 0;
-    NTSTATUS status = RtlQueryPackageClaims(token, package_full_name, package_size, app_id, app_id_size, nullptr,
-                                            &claim, nullptr);
-    if (NT_SUCCESS(status) && packaged)
-        *packaged = (ULONG)claim != 0;
-    return status;
+  if (packaged)
+    *packaged = FALSE;
+  ULONG64 claim = 0;
+  NTSTATUS status = RtlQueryPackageClaims(
+      token, package_full_name, package_size, app_id, app_id_size, nullptr,
+      &claim, nullptr);
+  if (NT_SUCCESS(status) && packaged)
+    *packaged = (ULONG)claim != 0;
+  return status;
 }
 
-NTSTATUS NTAPI RtlQueryPackageIdentityEx(PVOID token, PWSTR package_full_name, PSIZE_T package_size, PWSTR app_id,
-                                         PSIZE_T app_id_size, PGUID dynamic_id, PULONG64 flags)
+NTSTATUS NTAPI RtlQueryPackageIdentityEx(PVOID token, PWSTR package_full_name,
+                                         PSIZE_T package_size, PWSTR app_id,
+                                         PSIZE_T app_id_size, PGUID dynamic_id,
+                                         PULONG64 flags)
 {
-    ULONG64 claim = 0;
-    NTSTATUS status = RtlQueryPackageClaims(token, package_full_name, package_size, app_id, app_id_size, dynamic_id,
-                                            flags ? &claim : nullptr, nullptr);
-    if (NT_SUCCESS(status) && flags)
-        *flags = (ULONG)claim;
-    return status;
+  if (flags)
+    *flags = 0;
+  ULONG64 claim = 0;
+  NTSTATUS status = RtlQueryPackageClaims(
+      token, package_full_name, package_size, app_id, app_id_size, dynamic_id,
+      flags ? &claim : nullptr, nullptr);
+  if (NT_SUCCESS(status) && flags)
+    *flags = (ULONG)claim;
+  return status;
 }
 
 /* untrusted is a label below medium; a descriptor without a label, or with a higher one, is trusted. */

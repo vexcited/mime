@@ -28,36 +28,59 @@ typedef struct ATOM_TABLE {
     ULONG Free; /* no slot below this one is free. */
 } ATOM_TABLE;
 
-/* the session table; jobs that restrict global atoms get a private one, made on first use. */
-static ATOM_TABLE g_global;
+static ATOM_TABLE *g_global;
 static KGUARDED_MUTEX g_lock;
+
+static ATOM_TABLE *global_table(void)
+{
+  ATOM_TABLE *t = __atomic_load_n(&g_global, __ATOMIC_ACQUIRE);
+  if (t)
+    return t;
+  ATOM_TABLE *fresh = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ATOM_TABLE),
+                                      KI_TAG('A', 't', 'o', 'G'));
+  if (!fresh)
+    return nullptr;
+  ATOM_TABLE *expected = nullptr;
+  if (!__atomic_compare_exchange_n(&g_global, &expected, fresh, FALSE,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    ExFreePool(fresh);
+    return expected;
+  }
+  return fresh;
+}
 
 void ExpInitializeAtoms(void)
 {
-    KeInitializeGuardedMutex(&g_lock);
+  KeInitializeGuardedMutex(&g_lock);
+  (void)global_table();
 }
 
 void ExpFreeAtomTable(PVOID table)
 {
-    ATOM_TABLE *t = table;
-    for (ULONG i = 0; i < MAX_ATOMS; i++)
-        if (t->Atoms[i])
-            ExFreePool(t->Atoms[i]);
-    ExFreePool(t);
+  ATOM_TABLE *t = table;
+  for (ULONG i = 0; i < MAX_ATOMS; i++) {
+    if (t->Atoms[i])
+      ExFreePool(t->Atoms[i]);
+  }
+  ExFreePool(t);
 }
 
-/* the job's private table when the job keeps global atoms to itself. */
 static ATOM_TABLE *table_of_caller(void)
 {
-    PVOID *slot = PspJobAtomTableSlot(PsCurrentProcess());
-    if (!slot)
-        return &g_global;
-    KeAcquireGuardedMutex(&g_lock);
-    if (!*slot)
-        *slot = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ATOM_TABLE), KI_TAG('A', 't', 'o', 'T'));
-    ATOM_TABLE *t = *slot;
-    KeReleaseGuardedMutex(&g_lock);
-    return t ? t : &g_global;
+  PVOID *slot = PspJobAtomTableSlot(PsCurrentProcess());
+  if (!slot)
+    return global_table();
+  ATOM_TABLE *t = __atomic_load_n((ATOM_TABLE **)slot, __ATOMIC_ACQUIRE);
+  if (t)
+    return t;
+  KeAcquireGuardedMutex(&g_lock);
+  if (!*slot) {
+    *slot = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ATOM_TABLE),
+                            KI_TAG('A', 't', 'o', 'T'));
+  }
+  t = *slot;
+  KeReleaseGuardedMutex(&g_lock);
+  return t ? t : global_table();
 }
 
 static void lock(void)
@@ -388,4 +411,271 @@ NTSTATUS NTAPI NtQueryInformationAtom(USHORT atom, ULONG klass, PVOID info, ULON
             return copied;
     }
     return status;
+}
+
+NTSTATUS NTAPI RtlCreateAtomTableEx(ULONG number_of_buckets, ULONG tag,
+                                    PVOID *atom_table_handle)
+{
+  (void)number_of_buckets;
+  if (!atom_table_handle)
+    return STATUS_INVALID_PARAMETER;
+  ATOM_TABLE *t = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*t),
+                                  tag ? tag : KI_TAG('A', 't', 'o', 'T'));
+  if (!t)
+    return STATUS_NO_MEMORY;
+  memset(t, 0, sizeof(*t));
+  *atom_table_handle = t;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI RtlCreateAtomTable(ULONG number_of_buckets,
+                                  PVOID *atom_table_handle)
+{
+  return RtlCreateAtomTableEx(number_of_buckets, KI_TAG('A', 't', 'o', 'T'),
+                              atom_table_handle);
+}
+
+NTSTATUS NTAPI RtlDestroyAtomTable(PVOID atom_table_handle)
+{
+  if (!atom_table_handle)
+    return STATUS_INVALID_PARAMETER;
+  ExpFreeAtomTable(atom_table_handle);
+  return STATUS_SUCCESS;
+}
+
+BOOLEAN NTAPI RtlGetIntegerAtom(PWSTR name, PUSHORT atom)
+{
+  if (!name)
+    return FALSE;
+  if (((ULONG_PTR)name & ~(ULONG_PTR)0xFFFF) == 0) {
+    USHORT v = (USHORT)(ULONG_PTR)name;
+    if (v == 0 || v >= FIRST_STRING_ATOM)
+      return FALSE;
+    if (atom)
+      *atom = v;
+    return TRUE;
+  }
+  ULONG chars = (ULONG)wcslen(name);
+  USHORT v = 0;
+  NTSTATUS st = STATUS_SUCCESS;
+  if (integer_atom(name, chars, &v, &st) && NT_SUCCESS(st)) {
+    if (atom)
+      *atom = v;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+NTSTATUS NTAPI RtlAddAtomToAtomTableEx(PVOID atom_table_handle, PWSTR atom_name,
+                                       PUSHORT atom, ULONG flags)
+{
+  if (!atom_table_handle)
+    return STATUS_INVALID_PARAMETER;
+  ATOM_TABLE *t = (ATOM_TABLE *)atom_table_handle;
+  USHORT int_atom = 0;
+  if (RtlGetIntegerAtom(atom_name, &int_atom)) {
+    if (atom)
+      *atom = int_atom;
+    return STATUS_SUCCESS;
+  }
+  if (!atom_name || !atom_name[0])
+    return STATUS_OBJECT_NAME_INVALID;
+
+  ULONG chars = (ULONG)wcslen(atom_name);
+  if (chars > MAX_NAME)
+    return STATUS_INVALID_PARAMETER;
+
+  lock();
+  int existing = lookup(t, atom_name, chars);
+  if (existing >= 0) {
+    ATOM_ENTRY *e = t->Atoms[existing];
+    if (!(e->Flags & ATOM_PINNED) && e->Count < 0xFFFF)
+      e->Count++;
+    if (flags & 1u)
+      e->Flags |= ATOM_PINNED;
+    if (atom)
+      *atom = (USHORT)(FIRST_STRING_ATOM + existing);
+    unlock();
+    return STATUS_SUCCESS;
+  }
+
+  ULONG slot = t->Free;
+  while (slot < MAX_ATOMS && t->Atoms[slot] && t->Atoms[slot]->Count)
+    slot++;
+  if (slot >= MAX_ATOMS) {
+    unlock();
+    return STATUS_NO_MEMORY;
+  }
+
+  ATOM_ENTRY *e = t->Atoms[slot];
+  if (!e) {
+    e = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*e),
+                        KI_TAG('A', 't', 'o', 'E'));
+    if (!e) {
+      unlock();
+      return STATUS_NO_MEMORY;
+    }
+    t->Atoms[slot] = e;
+  }
+  e->Count = 1;
+  e->Flags = (flags & 1u) ? ATOM_PINNED : 0;
+  e->Length = (USHORT)chars;
+  memcpy(e->Name, atom_name, chars * sizeof(WCHAR));
+  USHORT *bucket = bucket_of(t, atom_name, chars);
+  e->Next = *bucket;
+  *bucket = (USHORT)(slot + 1);
+  t->Used++;
+  t->Free = slot + 1;
+  if (atom)
+    *atom = (USHORT)(FIRST_STRING_ATOM + slot);
+  unlock();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI RtlAddAtomToAtomTable(PVOID atom_table_handle, PWSTR atom_name,
+                                     PUSHORT atom)
+{
+  return RtlAddAtomToAtomTableEx(atom_table_handle, atom_name, atom, 0);
+}
+
+NTSTATUS NTAPI RtlLookupAtomInAtomTable(PVOID atom_table_handle,
+                                        PWSTR atom_name, PUSHORT atom)
+{
+  if (!atom_table_handle)
+    return STATUS_INVALID_PARAMETER;
+  USHORT int_atom = 0;
+  if (RtlGetIntegerAtom(atom_name, &int_atom)) {
+    if (atom)
+      *atom = int_atom;
+    return STATUS_SUCCESS;
+  }
+  if (!atom_name || !atom_name[0])
+    return STATUS_OBJECT_NAME_INVALID;
+
+  ULONG chars = (ULONG)wcslen(atom_name);
+  if (chars > MAX_NAME)
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+
+  ATOM_TABLE *t = (ATOM_TABLE *)atom_table_handle;
+  lock();
+  int existing = lookup(t, atom_name, chars);
+  if (existing >= 0 && atom)
+    *atom = (USHORT)(FIRST_STRING_ATOM + existing);
+  unlock();
+  return existing >= 0 ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+NTSTATUS NTAPI RtlDeleteAtomFromAtomTable(PVOID atom_table_handle, USHORT atom)
+{
+  if (!atom_table_handle || !atom)
+    return STATUS_INVALID_HANDLE;
+  if (atom < FIRST_STRING_ATOM)
+    return STATUS_SUCCESS;
+
+  ATOM_TABLE *t = (ATOM_TABLE *)atom_table_handle;
+  ULONG slot = (ULONG)(atom - FIRST_STRING_ATOM);
+  if (slot >= MAX_ATOMS)
+    return STATUS_INVALID_HANDLE;
+
+  lock();
+  ATOM_ENTRY *e = t->Atoms[slot];
+  if (!e || !e->Count) {
+    unlock();
+    return STATUS_INVALID_HANDLE;
+  }
+  if (e->Flags & ATOM_PINNED) {
+    unlock();
+    return (NTSTATUS)0x40000017L /* STATUS_WAS_LOCKED */;
+  }
+  if (--e->Count == 0) {
+    USHORT *p = bucket_of(t, e->Name, e->Length);
+    while (*p && *p != slot + 1)
+      p = &t->Atoms[*p - 1]->Next;
+    if (*p == slot + 1)
+      *p = e->Next;
+    e->Next = 0;
+    t->Used--;
+    if (slot < t->Free)
+      t->Free = slot;
+  }
+  unlock();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI RtlPinAtomInAtomTable(PVOID atom_table_handle, USHORT atom)
+{
+  if (!atom_table_handle || !atom)
+    return STATUS_INVALID_HANDLE;
+  if (atom < FIRST_STRING_ATOM)
+    return STATUS_SUCCESS;
+
+  ATOM_TABLE *t = (ATOM_TABLE *)atom_table_handle;
+  ULONG slot = (ULONG)(atom - FIRST_STRING_ATOM);
+  if (slot >= MAX_ATOMS)
+    return STATUS_INVALID_HANDLE;
+
+  lock();
+  ATOM_ENTRY *e = t->Atoms[slot];
+  NTSTATUS status = STATUS_INVALID_HANDLE;
+  if (e && e->Count) {
+    e->Flags |= ATOM_PINNED;
+    status = STATUS_SUCCESS;
+  }
+  unlock();
+  return status;
+}
+
+NTSTATUS NTAPI RtlQueryAtomInAtomTable(PVOID atom_table_handle, USHORT atom,
+                                       PULONG usage_count, PULONG flags,
+                                       PWSTR atom_name, PULONG name_length)
+{
+  if (!atom_table_handle || !atom)
+    return STATUS_INVALID_HANDLE;
+  if (atom < FIRST_STRING_ATOM) {
+    if (usage_count)
+      *usage_count = 1;
+    if (flags)
+      *flags = ATOM_PINNED;
+    if (name_length) {
+      WCHAR tmp[16];
+      int n = _snwprintf(tmp, RTL_NUMBER_OF(tmp), L"#%u", (ULONG)atom);
+      ULONG bytes = (ULONG)n * sizeof(WCHAR);
+      ULONG cap = *name_length;
+      *name_length = bytes;
+      if (atom_name && cap) {
+        ULONG copy = bytes + sizeof(WCHAR) <= cap ? bytes : cap - sizeof(WCHAR);
+        memcpy(atom_name, tmp, copy);
+        atom_name[copy / sizeof(WCHAR)] = 0;
+      }
+    }
+    return STATUS_SUCCESS;
+  }
+
+  ATOM_TABLE *t = (ATOM_TABLE *)atom_table_handle;
+  ULONG slot = (ULONG)(atom - FIRST_STRING_ATOM);
+  if (slot >= MAX_ATOMS)
+    return STATUS_INVALID_HANDLE;
+
+  lock();
+  ATOM_ENTRY *e = t->Atoms[slot];
+  if (!e || !e->Count) {
+    unlock();
+    return STATUS_INVALID_HANDLE;
+  }
+  if (usage_count)
+    *usage_count = e->Count;
+  if (flags)
+    *flags = e->Flags;
+  if (name_length) {
+    ULONG bytes = (ULONG)e->Length * sizeof(WCHAR);
+    ULONG cap = *name_length;
+    *name_length = bytes;
+    if (atom_name && cap) {
+      ULONG copy = bytes + sizeof(WCHAR) <= cap ? bytes : cap - sizeof(WCHAR);
+      memcpy(atom_name, e->Name, copy);
+      atom_name[copy / sizeof(WCHAR)] = 0;
+    }
+  }
+  unlock();
+  return STATUS_SUCCESS;
 }

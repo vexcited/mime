@@ -811,3 +811,41 @@ NTSTATUS NTAPI NtDebugContinue(HANDLE handle, PCLIENT_ID client, NTSTATUS contin
     ObDereferenceObject(debug);
     return status;
 }
+
+typedef struct _DBGKP_LKMD_SLOT {
+  PVOID Callback;
+  volatile LONG Active;
+} DBGKP_LKMD_SLOT;
+
+#define DBGKP_LKMD_SLOTS 8u
+#define DBGKP_LKMD_TAG KI_TAG('D', 'b', 'L', 'k')
+
+static DBGKP_LKMD_SLOT *g_lkmd_slots;
+static EX_PUSH_LOCK g_lkmd_slot_lock;
+
+NTSTATUS NTAPI DbgkLkmdUnregisterCallback(PVOID callback)
+{
+  if (!callback)
+    return STATUS_INVALID_PARAMETER;
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_lkmd_slot_lock);
+
+  DBGKP_LKMD_SLOT *slots = __atomic_load_n(&g_lkmd_slots, __ATOMIC_ACQUIRE);
+  NTSTATUS status = STATUS_NOT_FOUND;
+
+  if (slots) {
+    for (ULONG i = 0; i < DBGKP_LKMD_SLOTS; i++) {
+      if (slots[i].Callback == callback) {
+        slots[i].Callback = nullptr;
+        __atomic_store_n(&slots[i].Active, 0, __ATOMIC_RELEASE);
+        status = STATUS_SUCCESS;
+        break;
+      }
+    }
+  }
+
+  ExfReleasePushLockExclusive(&g_lkmd_slot_lock);
+  KeLeaveCriticalRegion();
+  return status;
+}

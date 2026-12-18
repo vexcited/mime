@@ -933,11 +933,14 @@ static void unlock_store(void)
     KeReleaseMutex(&ExpEnvironmentLock, FALSE);
 }
 
+static void boot_store_init(void);
+
 void ExpInitializeFirmware(void)
 {
     ExpFirmwareType = HalBootInfo->host_uefi ? FIRMWARE_TYPE_UEFI : FIRMWARE_TYPE_BIOS;
     KeInitializeMutex(&ExpEnvironmentLock, 0);
     store_populate();
+    boot_store_init();
 }
 
 /* what the kernel tells of the firmware type, the way ExGetFirmwareType does. */
@@ -1065,6 +1068,12 @@ static BOOLEAN has_privilege(void)
 
 /* ------------------------------------------------------------------ system calls */
 
+static NTSTATUS require_uefi(void)
+{
+  return ExpFirmwareType == FIRMWARE_TYPE_UEFI ? STATUS_SUCCESS
+                                               : STATUS_NOT_IMPLEMENTED;
+}
+
 NTSTATUS NTAPI NtQuerySystemEnvironmentValueEx(PUNICODE_STRING name, PGUID guid, PVOID buffer, PULONG size,
                                                PULONG attributes)
 {
@@ -1072,8 +1081,9 @@ NTSTATUS NTAPI NtQuerySystemEnvironmentValueEx(PUNICODE_STRING name, PGUID guid,
         return ExGetFirmwareEnvironmentVariable(name, guid, buffer, size, attributes);
     if (!has_privilege())
         return STATUS_PRIVILEGE_NOT_HELD;
-    if (ExpFirmwareType != FIRMWARE_TYPE_UEFI)
-        return STATUS_NOT_IMPLEMENTED;
+    NTSTATUS uefi_status = require_uefi();
+    if (!NT_SUCCESS(uefi_status))
+        return uefi_status;
     UNICODE_STRING header;
     NTSTATUS status = read_name_header(name, &header, STATUS_ACCESS_VIOLATION);
     if (!NT_SUCCESS(status))
@@ -1115,8 +1125,9 @@ NTSTATUS NTAPI NtQuerySystemEnvironmentValueEx(PUNICODE_STRING name, PGUID guid,
 NTSTATUS NTAPI NtSetSystemEnvironmentValueEx(PUNICODE_STRING name, PGUID guid, PVOID value, ULONG length,
                                              ULONG attributes)
 {
-    if (ExpFirmwareType != FIRMWARE_TYPE_UEFI)
-        return STATUS_NOT_IMPLEMENTED;
+    NTSTATUS uefi_status = require_uefi();
+    if (!NT_SUCCESS(uefi_status))
+        return uefi_status;
     if (KeGetPreviousMode() == KernelMode)
         return ExSetFirmwareEnvironmentVariable(name, guid, value, length, attributes);
     UNICODE_STRING header;
@@ -1165,8 +1176,9 @@ NTSTATUS NTAPI NtSetSystemEnvironmentValueEx(PUNICODE_STRING name, PGUID guid, P
 
 NTSTATUS NTAPI NtEnumerateSystemEnvironmentValuesEx(ULONG information_class, PVOID buffer, PULONG length)
 {
-    if (ExpFirmwareType != FIRMWARE_TYPE_UEFI)
-        return STATUS_NOT_IMPLEMENTED;
+    NTSTATUS uefi_status = require_uefi();
+    if (!NT_SUCCESS(uefi_status))
+        return uefi_status;
     ULONG capacity;
     NTSTATUS status;
     if (KeGetPreviousMode() == UserMode) {
@@ -1280,4 +1292,1230 @@ NTSTATUS NTAPI NtSetSystemEnvironmentValue(PUNICODE_STRING name, PUNICODE_STRING
         ExFreePool(value_copy_buffer);
     }
     return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+#define BOOT_TAG KI_TAG('E', 'f', 'i', 'B')
+#define BOOT_ENTRY_VERSION 1u
+#define BOOT_ENTRY_HEADER_SIZE 28u
+#define BOOT_ENTRY_ATTR_ACTIVE 0x00000001u
+#define BOOT_ENTRY_ATTR_WINDOWS 0x00000004u
+
+#define EFI_DRIVER_ENTRY_VERSION 1u
+#define EFI_DRIVER_ENTRY_HEADER_SIZE 20u
+
+#define BOOT_OPTIONS_VERSION 1u
+#define BOOT_OPTIONS_HEADER_SIZE 20u
+#define BOOT_OPTIONS_FIELD_TIMEOUT 0x00000001u
+#define BOOT_OPTIONS_FIELD_NEXT_BOOT_ENTRY_ID 0x00000002u
+#define BOOT_OPTIONS_FIELD_HEADLESS_REDIRECTION 0x00000004u
+
+#define FILE_PATH_VERSION 1u
+#define FILE_PATH_HEADER_SIZE 12u
+#define FILE_PATH_TYPE_ARC 1u
+#define FILE_PATH_TYPE_ARC_SIGNATURE 2u
+#define FILE_PATH_TYPE_NT 3u
+#define FILE_PATH_TYPE_EFI 4u
+
+#define BOOT_MAX_ENTRY_BYTES 0x10000u
+#define BOOT_MAX_ORDER_COUNT 1024u
+#define BOOT_MAX_HEADLESS_CHARS 256u
+#define BOOT_MAX_PATH_CHARS 512u
+
+#define FILTER_BOOT_OPEN_SYSTEM_STORE 0u
+#define FILTER_BOOT_SET_ELEMENT 1u
+#define FILTER_BOOT_DELETE_ELEMENT 2u
+#define STATUS_SECUREBOOT_POLICY_VIOLATION_ ((NTSTATUS)0xC0430005L)
+
+typedef struct {
+  ULONG Version;
+  ULONG Length;
+  ULONG Id;
+  ULONG Attributes;
+  ULONG FriendlyNameOffset;
+  ULONG BootFilePathOffset;
+  ULONG OsOptionsLength;
+} BOOT_ENTRY_HEADER;
+
+typedef struct {
+  ULONG Version;
+  ULONG Length;
+  ULONG Id;
+  ULONG FriendlyNameOffset;
+  ULONG DriverFilePathOffset;
+} DRIVER_ENTRY_HEADER;
+
+typedef struct {
+  ULONG Version;
+  ULONG Length;
+  ULONG Timeout;
+  ULONG CurrentBootEntryId;
+  ULONG NextBootEntryId;
+} BOOT_OPTIONS_HEADER;
+
+typedef struct {
+  ULONG Version;
+  ULONG Length;
+  ULONG Type;
+} FILE_PATH_HEADER;
+
+typedef struct BOOT_RECORD {
+  LIST_ENTRY Link;
+  ULONG Id;
+  ULONG Length;
+  PUCHAR Data;
+} BOOT_RECORD;
+
+typedef struct FILTERED_OPTION {
+  LIST_ENTRY Link;
+  ULONG ObjectType;
+  ULONG ElementType;
+  ULONG DataSize;
+  PUCHAR Data;
+} FILTERED_OPTION;
+
+static LIST_ENTRY g_boot_entries;
+static LIST_ENTRY g_driver_entries;
+static LIST_ENTRY g_filtered_options;
+static PULONG g_boot_order;
+static ULONG g_boot_order_count;
+static PULONG g_driver_order;
+static ULONG g_driver_order_count;
+static ULONG g_boot_timeout = 30u;
+static ULONG g_boot_current_id = 1u;
+static ULONG g_boot_next_id;
+static WCHAR g_boot_headless[BOOT_MAX_HEADLESS_CHARS + 1];
+static BOOLEAN g_boot_store_ready;
+
+static ULONG align8(ULONG value)
+{
+  return (value + 7u) & ~7u;
+}
+
+static NTSTATUS boot_copy_in(void *dst, const void *src, SIZE_T len)
+{
+  if (!len)
+    return STATUS_SUCCESS;
+  if (KeGetPreviousMode() == UserMode)
+    return KiCopyFromUser(dst, src, len);
+  memcpy(dst, src, len);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS boot_copy_out(void *dst, const void *src, SIZE_T len)
+{
+  if (!len)
+    return STATUS_SUCCESS;
+  if (KeGetPreviousMode() == UserMode)
+    return KiCopyToUser(dst, src, len);
+  memcpy(dst, src, len);
+  return STATUS_SUCCESS;
+}
+
+static BOOLEAN boot_check_privilege(void)
+{
+  if (KeGetPreviousMode() == KernelMode)
+    return TRUE;
+  return has_privilege();
+}
+
+static BOOT_RECORD *record_find(PLIST_ENTRY head, ULONG id)
+{
+  for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+    BOOT_RECORD *r = CONTAINING_RECORD(e, BOOT_RECORD, Link);
+    if (r->Id == id)
+      return r;
+  }
+  return nullptr;
+}
+
+static ULONG record_next_id(PLIST_ENTRY head)
+{
+  for (ULONG id = 1; id <= 0xFFFFu; id++) {
+    if (!record_find(head, id))
+      return id;
+  }
+  return 0;
+}
+
+static void order_remove_id(PULONG *order, PULONG count, ULONG id)
+{
+  ULONG out = 0;
+  for (ULONG i = 0; i < *count; i++) {
+    if ((*order)[i] != id)
+      (*order)[out++] = (*order)[i];
+  }
+  *count = out;
+}
+
+static void boot_store_seed_default(void)
+{
+  static const WCHAR desc[] = L"Windows Boot Manager";
+  static const WCHAR loader[] = L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+  static const WCHAR bcd_opt[] =
+    L"BCDOBJECT={9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+  UCHAR esp_guid[16] = {};
+  MimeGptPartGuid(&HalBootInfo->drive, 2, esp_guid);
+
+  ULONG os_len = 0x88u;
+  ULONG name_off = align4(BOOT_ENTRY_HEADER_SIZE + os_len);
+  ULONG fp_off = align4(name_off + (ULONG)sizeof(desc));
+  ULONG hd_len = 42u;
+  ULONG fpn_len = 4u + (ULONG)sizeof(loader);
+  ULONG end_len = 4u;
+  ULONG dp_len = hd_len + fpn_len + end_len;
+  ULONG fp_len = FILE_PATH_HEADER_SIZE + dp_len;
+  ULONG total = align4(fp_off + fp_len);
+
+  BOOT_RECORD *rec =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rec) + total, BOOT_TAG);
+  if (!rec)
+    return;
+
+  rec->Id = 1u;
+  rec->Length = total;
+  rec->Data = (PUCHAR)(rec + 1);
+  PUCHAR buf = rec->Data;
+
+  BOOT_ENTRY_HEADER hdr = {};
+  hdr.Version = BOOT_ENTRY_VERSION;
+  hdr.Length = total;
+  hdr.Id = 1u;
+  hdr.Attributes = BOOT_ENTRY_ATTR_ACTIVE | BOOT_ENTRY_ATTR_WINDOWS;
+  hdr.FriendlyNameOffset = name_off;
+  hdr.BootFilePathOffset = fp_off;
+  hdr.OsOptionsLength = os_len;
+  memcpy(buf, &hdr, sizeof(hdr));
+
+  PUCHAR opt = buf + BOOT_ENTRY_HEADER_SIZE;
+  memcpy(opt, "WINDOWS", 8);
+  ULONG v1 = 1u;
+  ULONG vlen = os_len;
+  ULONG voff = 0x78u;
+  memcpy(opt + 8, &v1, 4);
+  memcpy(opt + 12, &vlen, 4);
+  memcpy(opt + 20, &voff, 4);
+  memcpy(opt + 24, bcd_opt, sizeof(bcd_opt));
+  ULONG tail[3] = {1u, 0x10u, 4u};
+  memcpy(opt + 0x7Cu, tail, sizeof(tail));
+
+  memcpy(buf + name_off, desc, sizeof(desc));
+
+  FILE_PATH_HEADER fph = {FILE_PATH_VERSION, fp_len, FILE_PATH_TYPE_EFI};
+  memcpy(buf + fp_off, &fph, sizeof(fph));
+  ULONG at = fp_off + FILE_PATH_HEADER_SIZE;
+
+  buf[at + 0] = 0x04;
+  buf[at + 1] = 0x01;
+  buf[at + 2] = (UCHAR)hd_len;
+  buf[at + 3] = 0;
+  ULONG part_num = 2u;
+  ULONG64 part_start = 208896ull;
+  ULONG64 part_size = 186368ull;
+  memcpy(buf + at + 4, &part_num, 4);
+  memcpy(buf + at + 8, &part_start, 8);
+  memcpy(buf + at + 16, &part_size, 8);
+  memcpy(buf + at + 24, esp_guid, 16);
+  buf[at + 40] = 0x02;
+  buf[at + 41] = 0x02;
+  at += hd_len;
+
+  buf[at + 0] = 0x04;
+  buf[at + 1] = 0x04;
+  buf[at + 2] = (UCHAR)(fpn_len & 0xFFu);
+  buf[at + 3] = (UCHAR)(fpn_len >> 8);
+  memcpy(buf + at + 4, loader, sizeof(loader));
+  at += fpn_len;
+
+  buf[at + 0] = 0x7F;
+  buf[at + 1] = 0xFF;
+  buf[at + 2] = 0x04;
+  buf[at + 3] = 0x00;
+
+  InsertTailList(&g_boot_entries, &rec->Link);
+
+  g_boot_order = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(ULONG), BOOT_TAG);
+  if (g_boot_order) {
+    g_boot_order[0] = 1u;
+    g_boot_order_count = 1u;
+  }
+}
+
+static void boot_store_init(void)
+{
+  if (g_boot_store_ready)
+    return;
+  InitializeListHead(&g_boot_entries);
+  InitializeListHead(&g_driver_entries);
+  InitializeListHead(&g_filtered_options);
+  g_boot_timeout = 30u;
+  g_boot_current_id = 1u;
+  g_boot_next_id = 0u;
+  g_boot_headless[0] = 0;
+  g_boot_store_ready = TRUE;
+  boot_store_seed_default();
+}
+
+static NTSTATUS enumerate_records(PLIST_ENTRY head, PVOID buffer,
+                                  PULONG buffer_length)
+{
+  if (!boot_check_privilege())
+    return STATUS_PRIVILEGE_NOT_HELD;
+  if (!buffer_length)
+    return STATUS_INVALID_PARAMETER;
+  if (KeGetPreviousMode() == UserMode && ((ULONG_PTR)buffer_length & 3))
+    return STATUS_DATATYPE_MISALIGNMENT;
+
+  ULONG capacity = 0;
+  NTSTATUS status = boot_copy_in(&capacity, buffer_length, sizeof(capacity));
+  if (!NT_SUCCESS(status))
+    return status;
+  if (!buffer)
+    capacity = 0;
+  if (capacity && KeGetPreviousMode() == UserMode && ((ULONG_PTR)buffer & 3))
+    return STATUS_DATATYPE_MISALIGNMENT;
+
+  lock_store();
+  boot_store_init();
+
+  ULONG total = 0;
+  ULONG count = 0;
+  for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+    BOOT_RECORD *r = CONTAINING_RECORD(e, BOOT_RECORD, Link);
+    if (count)
+      total = align8(total);
+    total += sizeof(ULONG) + r->Length;
+    count++;
+  }
+
+  PUCHAR flat = nullptr;
+  if (total && capacity >= total) {
+    flat = ExAllocatePool2(POOL_FLAG_NON_PAGED, total, BOOT_TAG);
+    if (!flat) {
+      status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    else {
+      ULONG offset = 0;
+      ULONG idx = 0;
+      for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink, idx++) {
+        BOOT_RECORD *r = CONTAINING_RECORD(e, BOOT_RECORD, Link);
+        ULONG next_off = 0;
+        if (e->Flink != head) {
+          ULONG after = align8(offset + sizeof(ULONG) + r->Length);
+          next_off = after - offset;
+        }
+        memcpy(flat + offset, &next_off, sizeof(ULONG));
+        memcpy(flat + offset + sizeof(ULONG), r->Data, r->Length);
+        offset += next_off;
+      }
+    }
+  }
+  unlock_store();
+
+  if (!NT_SUCCESS(status))
+    return status;
+
+  status = boot_copy_out(buffer_length, &total, sizeof(total));
+  if (!NT_SUCCESS(status)) {
+    if (flat)
+      ExFreePool(flat);
+    return status;
+  }
+  if (!total)
+    return STATUS_SUCCESS;
+  if (capacity < total)
+    return STATUS_BUFFER_TOO_SMALL;
+
+  status = boot_copy_out(buffer, flat, total);
+  ExFreePool(flat);
+  return status;
+}
+
+static NTSTATUS query_order(PULONG *store_order, PULONG store_count, PULONG ids,
+                            PULONG count)
+{
+  if (!boot_check_privilege())
+    return STATUS_PRIVILEGE_NOT_HELD;
+  if (!count)
+    return STATUS_INVALID_PARAMETER;
+  if (KeGetPreviousMode() == UserMode && ((ULONG_PTR)count & 3))
+    return STATUS_DATATYPE_MISALIGNMENT;
+
+  ULONG capacity = 0;
+  NTSTATUS status = boot_copy_in(&capacity, count, sizeof(capacity));
+  if (!NT_SUCCESS(status))
+    return status;
+  if (!ids)
+    capacity = 0;
+  if (capacity && KeGetPreviousMode() == UserMode && ((ULONG_PTR)ids & 3))
+    return STATUS_DATATYPE_MISALIGNMENT;
+
+  PULONG copy = nullptr;
+  ULONG actual = 0;
+
+  lock_store();
+  boot_store_init();
+  actual = *store_count;
+  if (actual && capacity >= actual) {
+    copy = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                           (SIZE_T)actual * sizeof(ULONG), BOOT_TAG);
+    if (!copy)
+      status = STATUS_INSUFFICIENT_RESOURCES;
+    else
+      memcpy(copy, *store_order, (SIZE_T)actual * sizeof(ULONG));
+  }
+  unlock_store();
+
+  if (!NT_SUCCESS(status))
+    return status;
+
+  status = boot_copy_out(count, &actual, sizeof(actual));
+  if (!NT_SUCCESS(status)) {
+    if (copy)
+      ExFreePool(copy);
+    return status;
+  }
+  if (!actual)
+    return STATUS_SUCCESS;
+  if (capacity < actual)
+    return STATUS_BUFFER_TOO_SMALL;
+
+  status = boot_copy_out(ids, copy, (SIZE_T)actual * sizeof(ULONG));
+  ExFreePool(copy);
+  return status;
+}
+
+static NTSTATUS set_order(PULONG *store_order, PULONG store_count, PULONG ids,
+                          ULONG count)
+{
+  if (!boot_check_privilege())
+    return STATUS_PRIVILEGE_NOT_HELD;
+  if (count > BOOT_MAX_ORDER_COUNT || (count && !ids))
+    return STATUS_INVALID_PARAMETER;
+  if (count && KeGetPreviousMode() == UserMode && ((ULONG_PTR)ids & 3))
+    return STATUS_DATATYPE_MISALIGNMENT;
+
+  PULONG fresh = nullptr;
+  if (count) {
+    fresh = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                            (SIZE_T)count * sizeof(ULONG), BOOT_TAG);
+    if (!fresh)
+      return STATUS_INSUFFICIENT_RESOURCES;
+    NTSTATUS status = boot_copy_in(fresh, ids, (SIZE_T)count * sizeof(ULONG));
+    if (!NT_SUCCESS(status)) {
+      ExFreePool(fresh);
+      return status;
+    }
+  }
+
+  lock_store();
+  boot_store_init();
+  PULONG old = *store_order;
+  *store_order = fresh;
+  *store_count = count;
+  unlock_store();
+
+  if (old)
+    ExFreePool(old);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS validate_boot_entry(const BOOT_ENTRY_HEADER *hdr)
+{
+  if (hdr->Version != BOOT_ENTRY_VERSION)
+    return STATUS_INVALID_PARAMETER;
+  if (hdr->Length < BOOT_ENTRY_HEADER_SIZE ||
+      hdr->Length > BOOT_MAX_ENTRY_BYTES)
+    return STATUS_INVALID_PARAMETER;
+  if (hdr->OsOptionsLength > hdr->Length - BOOT_ENTRY_HEADER_SIZE)
+    return STATUS_INVALID_PARAMETER;
+  if (hdr->FriendlyNameOffset && hdr->FriendlyNameOffset >= hdr->Length)
+    return STATUS_INVALID_PARAMETER;
+  if (hdr->BootFilePathOffset &&
+      hdr->BootFilePathOffset + FILE_PATH_HEADER_SIZE > hdr->Length)
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS validate_driver_entry(const DRIVER_ENTRY_HEADER *hdr)
+{
+  if (hdr->Version != EFI_DRIVER_ENTRY_VERSION)
+    return STATUS_INVALID_PARAMETER;
+  if (hdr->Length < EFI_DRIVER_ENTRY_HEADER_SIZE ||
+      hdr->Length > BOOT_MAX_ENTRY_BYTES)
+    return STATUS_INVALID_PARAMETER;
+  if (hdr->FriendlyNameOffset && hdr->FriendlyNameOffset >= hdr->Length)
+    return STATUS_INVALID_PARAMETER;
+  if (hdr->DriverFilePathOffset &&
+      hdr->DriverFilePathOffset + FILE_PATH_HEADER_SIZE > hdr->Length)
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtAddBootEntry(PVOID boot_entry, PULONG id)
+{
+  if (!boot_check_privilege())
+    return STATUS_PRIVILEGE_NOT_HELD;
+  if (!boot_entry)
+    return STATUS_INVALID_PARAMETER;
+  if (KeGetPreviousMode() == UserMode) {
+    if (((ULONG_PTR)boot_entry & 3) || (id && ((ULONG_PTR)id & 3)))
+      return STATUS_DATATYPE_MISALIGNMENT;
+  }
+
+  BOOT_ENTRY_HEADER hdr;
+  NTSTATUS status = boot_copy_in(&hdr, boot_entry, sizeof(hdr));
+  if (!NT_SUCCESS(status))
+    return status;
+  status = validate_boot_entry(&hdr);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  BOOT_RECORD *rec =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rec) + hdr.Length, BOOT_TAG);
+  if (!rec)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  rec->Length = hdr.Length;
+  rec->Data = (PUCHAR)(rec + 1);
+  status = boot_copy_in(rec->Data, boot_entry, hdr.Length);
+  if (!NT_SUCCESS(status)) {
+    ExFreePool(rec);
+    return status;
+  }
+
+  lock_store();
+  boot_store_init();
+  ULONG assigned = record_next_id(&g_boot_entries);
+  if (!assigned) {
+    status = STATUS_INSUFFICIENT_RESOURCES;
+  }
+  else {
+    rec->Id = assigned;
+    memcpy(rec->Data + 8, &assigned, sizeof(assigned));
+    InsertTailList(&g_boot_entries, &rec->Link);
+  }
+  unlock_store();
+
+  if (!NT_SUCCESS(status)) {
+    ExFreePool(rec);
+    return status;
+  }
+  if (id)
+    status = boot_copy_out(id, &assigned, sizeof(assigned));
+  return status;
+}
+
+NTSTATUS NTAPI NtDeleteBootEntry(ULONG id)
+{
+  if (!boot_check_privilege())
+    return STATUS_PRIVILEGE_NOT_HELD;
+
+  lock_store();
+  boot_store_init();
+  BOOT_RECORD *rec = record_find(&g_boot_entries, id);
+  if (!rec) {
+    unlock_store();
+    return STATUS_VARIABLE_NOT_FOUND;
+  }
+  RemoveEntryList(&rec->Link);
+  order_remove_id(&g_boot_order, &g_boot_order_count, id);
+  unlock_store();
+
+  ExFreePool(rec);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtModifyBootEntry(PVOID boot_entry)
+{
+  if (!boot_check_privilege())
+    return STATUS_PRIVILEGE_NOT_HELD;
+  if (!boot_entry)
+    return STATUS_INVALID_PARAMETER;
+  if (KeGetPreviousMode() == UserMode && ((ULONG_PTR)boot_entry & 3))
+    return STATUS_DATATYPE_MISALIGNMENT;
+
+  BOOT_ENTRY_HEADER hdr;
+  NTSTATUS status = boot_copy_in(&hdr, boot_entry, sizeof(hdr));
+  if (!NT_SUCCESS(status))
+    return status;
+  status = validate_boot_entry(&hdr);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  BOOT_RECORD *rec =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rec) + hdr.Length, BOOT_TAG);
+  if (!rec)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  rec->Id = hdr.Id;
+  rec->Length = hdr.Length;
+  rec->Data = (PUCHAR)(rec + 1);
+  status = boot_copy_in(rec->Data, boot_entry, hdr.Length);
+  if (!NT_SUCCESS(status)) {
+    ExFreePool(rec);
+    return status;
+  }
+
+  lock_store();
+  boot_store_init();
+  BOOT_RECORD *old = record_find(&g_boot_entries, hdr.Id);
+  if (!old) {
+    unlock_store();
+    ExFreePool(rec);
+    return STATUS_VARIABLE_NOT_FOUND;
+  }
+  PLIST_ENTRY before = old->Link.Blink;
+  RemoveEntryList(&old->Link);
+  InsertHeadList(before, &rec->Link);
+  unlock_store();
+
+  ExFreePool(old);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtEnumerateBootEntries(PVOID buffer, PULONG buffer_length)
+{
+  return enumerate_records(&g_boot_entries, buffer, buffer_length);
+}
+
+NTSTATUS NTAPI NtQueryBootEntryOrder(PULONG ids, PULONG count)
+{
+  return query_order(&g_boot_order, &g_boot_order_count, ids, count);
+}
+
+NTSTATUS NTAPI NtSetBootEntryOrder(PULONG ids, ULONG count)
+{
+  return set_order(&g_boot_order, &g_boot_order_count, ids, count);
+}
+
+NTSTATUS NTAPI NtQueryBootOptions(PVOID boot_options,
+                                  PULONG boot_options_length)
+{
+  if (!boot_check_privilege())
+    return STATUS_PRIVILEGE_NOT_HELD;
+  if (!boot_options_length)
+    return STATUS_INVALID_PARAMETER;
+  if (KeGetPreviousMode() == UserMode && ((ULONG_PTR)boot_options_length & 3))
+    return STATUS_DATATYPE_MISALIGNMENT;
+
+  ULONG capacity = 0;
+  NTSTATUS status =
+    boot_copy_in(&capacity, boot_options_length, sizeof(capacity));
+  if (!NT_SUCCESS(status))
+    return status;
+  if (!boot_options)
+    capacity = 0;
+  if (capacity && KeGetPreviousMode() == UserMode &&
+      ((ULONG_PTR)boot_options & 3))
+    return STATUS_DATATYPE_MISALIGNMENT;
+
+  lock_store();
+  boot_store_init();
+  ULONG chars = wide_length(g_boot_headless);
+  ULONG str_bytes = (chars + 1u) * sizeof(WCHAR);
+  ULONG needed = align4(BOOT_OPTIONS_HEADER_SIZE + str_bytes);
+  PUCHAR buf = nullptr;
+  if (capacity >= needed) {
+    buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, needed, BOOT_TAG);
+    if (!buf) {
+      status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    else {
+      BOOT_OPTIONS_HEADER hdr = {
+        BOOT_OPTIONS_VERSION, needed, g_boot_timeout, g_boot_current_id,
+        g_boot_next_id
+      };
+      memcpy(buf, &hdr, sizeof(hdr));
+      memcpy(buf + BOOT_OPTIONS_HEADER_SIZE, g_boot_headless, str_bytes);
+    }
+  }
+  unlock_store();
+
+  if (!NT_SUCCESS(status))
+    return status;
+
+  status = boot_copy_out(boot_options_length, &needed, sizeof(needed));
+  if (!NT_SUCCESS(status)) {
+    if (buf)
+      ExFreePool(buf);
+    return status;
+  }
+  if (capacity < needed)
+    return STATUS_BUFFER_TOO_SMALL;
+
+  status = boot_copy_out(boot_options, buf, needed);
+  ExFreePool(buf);
+  return status;
+}
+
+NTSTATUS NTAPI NtSetBootOptions(PVOID boot_options, ULONG fields_to_change)
+{
+  if (!boot_check_privilege())
+    return STATUS_PRIVILEGE_NOT_HELD;
+  if (!boot_options)
+    return STATUS_INVALID_PARAMETER;
+  if (KeGetPreviousMode() == UserMode && ((ULONG_PTR)boot_options & 3))
+    return STATUS_DATATYPE_MISALIGNMENT;
+
+  BOOT_OPTIONS_HEADER hdr;
+  NTSTATUS status = boot_copy_in(&hdr, boot_options, sizeof(hdr));
+  if (!NT_SUCCESS(status))
+    return status;
+  if (hdr.Version != BOOT_OPTIONS_VERSION ||
+      hdr.Length < BOOT_OPTIONS_HEADER_SIZE ||
+      hdr.Length > BOOT_MAX_ENTRY_BYTES)
+    return STATUS_INVALID_PARAMETER;
+
+  WCHAR headless[BOOT_MAX_HEADLESS_CHARS + 1] = {};
+  if (fields_to_change & BOOT_OPTIONS_FIELD_HEADLESS_REDIRECTION) {
+    ULONG avail = hdr.Length - BOOT_OPTIONS_HEADER_SIZE;
+    ULONG max_bytes = BOOT_MAX_HEADLESS_CHARS * sizeof(WCHAR);
+    ULONG read_bytes = avail < max_bytes ? avail : max_bytes;
+    read_bytes &= ~1u;
+    if (read_bytes) {
+      status = boot_copy_in(
+        headless, (const UCHAR *)boot_options + BOOT_OPTIONS_HEADER_SIZE,
+        read_bytes);
+      if (!NT_SUCCESS(status))
+        return status;
+    }
+    headless[read_bytes / sizeof(WCHAR)] = 0;
+  }
+
+  lock_store();
+  boot_store_init();
+  if (fields_to_change & BOOT_OPTIONS_FIELD_TIMEOUT)
+    g_boot_timeout = hdr.Timeout;
+  if (fields_to_change & BOOT_OPTIONS_FIELD_NEXT_BOOT_ENTRY_ID)
+    g_boot_next_id = hdr.NextBootEntryId;
+  if (fields_to_change & BOOT_OPTIONS_FIELD_HEADLESS_REDIRECTION) {
+    ULONG len = wide_length(headless);
+    memcpy(g_boot_headless, headless, (len + 1u) * sizeof(WCHAR));
+  }
+  unlock_store();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtAddDriverEntry(PVOID driver_entry, PULONG id)
+{
+  if (!boot_check_privilege())
+    return STATUS_PRIVILEGE_NOT_HELD;
+  if (!driver_entry)
+    return STATUS_INVALID_PARAMETER;
+  if (KeGetPreviousMode() == UserMode) {
+    if (((ULONG_PTR)driver_entry & 3) || (id && ((ULONG_PTR)id & 3)))
+      return STATUS_DATATYPE_MISALIGNMENT;
+  }
+
+  DRIVER_ENTRY_HEADER hdr;
+  NTSTATUS status = boot_copy_in(&hdr, driver_entry, sizeof(hdr));
+  if (!NT_SUCCESS(status))
+    return status;
+  status = validate_driver_entry(&hdr);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  BOOT_RECORD *rec =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rec) + hdr.Length, BOOT_TAG);
+  if (!rec)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  rec->Length = hdr.Length;
+  rec->Data = (PUCHAR)(rec + 1);
+  status = boot_copy_in(rec->Data, driver_entry, hdr.Length);
+  if (!NT_SUCCESS(status)) {
+    ExFreePool(rec);
+    return status;
+  }
+
+  lock_store();
+  boot_store_init();
+  ULONG assigned = record_next_id(&g_driver_entries);
+  if (!assigned) {
+    status = STATUS_INSUFFICIENT_RESOURCES;
+  }
+  else {
+    rec->Id = assigned;
+    memcpy(rec->Data + 8, &assigned, sizeof(assigned));
+    InsertTailList(&g_driver_entries, &rec->Link);
+  }
+  unlock_store();
+
+  if (!NT_SUCCESS(status)) {
+    ExFreePool(rec);
+    return status;
+  }
+  if (id)
+    status = boot_copy_out(id, &assigned, sizeof(assigned));
+  return status;
+}
+
+NTSTATUS NTAPI NtDeleteDriverEntry(ULONG id)
+{
+  if (!boot_check_privilege())
+    return STATUS_PRIVILEGE_NOT_HELD;
+
+  lock_store();
+  boot_store_init();
+  BOOT_RECORD *rec = record_find(&g_driver_entries, id);
+  if (!rec) {
+    unlock_store();
+    return STATUS_VARIABLE_NOT_FOUND;
+  }
+  RemoveEntryList(&rec->Link);
+  order_remove_id(&g_driver_order, &g_driver_order_count, id);
+  unlock_store();
+
+  ExFreePool(rec);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtModifyDriverEntry(PVOID driver_entry)
+{
+  if (!boot_check_privilege())
+    return STATUS_PRIVILEGE_NOT_HELD;
+  if (!driver_entry)
+    return STATUS_INVALID_PARAMETER;
+  if (KeGetPreviousMode() == UserMode && ((ULONG_PTR)driver_entry & 3))
+    return STATUS_DATATYPE_MISALIGNMENT;
+
+  DRIVER_ENTRY_HEADER hdr;
+  NTSTATUS status = boot_copy_in(&hdr, driver_entry, sizeof(hdr));
+  if (!NT_SUCCESS(status))
+    return status;
+  status = validate_driver_entry(&hdr);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  BOOT_RECORD *rec =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rec) + hdr.Length, BOOT_TAG);
+  if (!rec)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  rec->Id = hdr.Id;
+  rec->Length = hdr.Length;
+  rec->Data = (PUCHAR)(rec + 1);
+  status = boot_copy_in(rec->Data, driver_entry, hdr.Length);
+  if (!NT_SUCCESS(status)) {
+    ExFreePool(rec);
+    return status;
+  }
+
+  lock_store();
+  boot_store_init();
+  BOOT_RECORD *old = record_find(&g_driver_entries, hdr.Id);
+  if (!old) {
+    unlock_store();
+    ExFreePool(rec);
+    return STATUS_VARIABLE_NOT_FOUND;
+  }
+  PLIST_ENTRY before = old->Link.Blink;
+  RemoveEntryList(&old->Link);
+  InsertHeadList(before, &rec->Link);
+  unlock_store();
+
+  ExFreePool(old);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtEnumerateDriverEntries(PVOID buffer, PULONG buffer_length)
+{
+  return enumerate_records(&g_driver_entries, buffer, buffer_length);
+}
+
+NTSTATUS NTAPI NtQueryDriverEntryOrder(PULONG ids, PULONG count)
+{
+  return query_order(&g_driver_order, &g_driver_order_count, ids, count);
+}
+
+NTSTATUS NTAPI NtSetDriverEntryOrder(PULONG ids, ULONG count)
+{
+  return set_order(&g_driver_order, &g_driver_order_count, ids, count);
+}
+
+static ULONG parse_uint_w(PCWSTR s, ULONG max_chars)
+{
+  ULONG val = 0;
+  for (ULONG i = 0; i < max_chars && s[i] >= '0' && s[i] <= '9'; i++)
+    val = val * 10u + (ULONG)(s[i] - '0');
+  return val;
+}
+
+static ULONG parse_uint_a(const CHAR *s, ULONG max_chars)
+{
+  ULONG val = 0;
+  for (ULONG i = 0; i < max_chars && s[i] >= '0' && s[i] <= '9'; i++)
+    val = val * 10u + (ULONG)(s[i] - '0');
+  return val;
+}
+
+static ULONG format_uint_a(CHAR *dst, ULONG val)
+{
+  CHAR tmp[16];
+  ULONG n = 0;
+  if (!val) {
+    dst[0] = '0';
+    return 1;
+  }
+  while (val) {
+    tmp[n++] = (CHAR)('0' + (val % 10u));
+    val /= 10u;
+  }
+  for (ULONG i = 0; i < n; i++)
+    dst[i] = tmp[n - 1 - i];
+  return n;
+}
+
+static ULONG format_uint_w(WCHAR *dst, ULONG val)
+{
+  CHAR tmp[16];
+  ULONG n = format_uint_a(tmp, val);
+  for (ULONG i = 0; i < n; i++)
+    dst[i] = (WCHAR)tmp[i];
+  return n;
+}
+
+static void parse_file_path(const UCHAR *payload, ULONG payload_len, ULONG type,
+                            ULONG *part_out, WCHAR *path_out,
+                            ULONG *path_chars_out)
+{
+  *part_out = 2u;
+  *path_chars_out = 0;
+  path_out[0] = 0;
+
+  if (type == FILE_PATH_TYPE_NT) {
+    const WCHAR *w = (const WCHAR *)payload;
+    ULONG wlen = payload_len / sizeof(WCHAR);
+    ULONG i = 0;
+    while (i < wlen && w[i]) {
+      if ((w[i] == 'e' || w[i] == 'E') && i + 1 < wlen &&
+          w[i + 1] >= '0' && w[i + 1] <= '9') {
+        ULONG p = parse_uint_w(w + i + 1, wlen - i - 1);
+        if (p)
+          *part_out = p;
+      }
+      else if ((w[i] == 'n' || w[i] == 'N') && i + 1 < wlen &&
+               w[i + 1] >= '0' && w[i + 1] <= '9') {
+        ULONG p = parse_uint_w(w + i + 1, wlen - i - 1);
+        if (p)
+          *part_out = p;
+      }
+      i++;
+    }
+    if (i < wlen)
+      i++;
+    ULONG n = 0;
+    while (i < wlen && w[i] && n < BOOT_MAX_PATH_CHARS)
+      path_out[n++] = w[i++];
+    path_out[n] = 0;
+    *path_chars_out = n;
+  }
+  else if (type == FILE_PATH_TYPE_ARC || type == FILE_PATH_TYPE_ARC_SIGNATURE) {
+    const CHAR *a = (const CHAR *)payload;
+    ULONG i = 0;
+    while (i < payload_len && a[i] && a[i] != '\\') {
+      if (i + 10 < payload_len &&
+          (a[i] == 'p' || a[i] == 'P') && a[i + 1] == 'a' && a[i + 2] == 'r' &&
+          a[i + 3] == 't' && a[i + 4] == 'i' && a[i + 5] == 't' &&
+          a[i + 6] == 'i' && a[i + 7] == 'o' && a[i + 8] == 'n' &&
+          a[i + 9] == '(') {
+        ULONG p = parse_uint_a(a + i + 10, payload_len - i - 10);
+        if (p)
+          *part_out = p;
+      }
+      i++;
+    }
+    ULONG n = 0;
+    while (i < payload_len && a[i] && n < BOOT_MAX_PATH_CHARS)
+      path_out[n++] = (WCHAR)(UCHAR)a[i++];
+    path_out[n] = 0;
+    *path_chars_out = n;
+  }
+  else if (type == FILE_PATH_TYPE_EFI) {
+    ULONG at = 0;
+    while (at + 4 <= payload_len) {
+      UCHAR ntype = payload[at];
+      UCHAR nsub = payload[at + 1];
+      ULONG nlen = (ULONG)payload[at + 2] | ((ULONG)payload[at + 3] << 8);
+      if (nlen < 4 || at + nlen > payload_len)
+        break;
+      if (ntype == 0x7F && nsub == 0xFF)
+        break;
+      if (ntype == 0x04 && nsub == 0x01 && nlen >= 42) {
+        ULONG p = 0;
+        memcpy(&p, payload + at + 4, 4);
+        if (p)
+          *part_out = p;
+      }
+      else if (ntype == 0x04 && nsub == 0x04 && nlen > 4) {
+        const WCHAR *w = (const WCHAR *)(payload + at + 4);
+        ULONG wlen = (nlen - 4) / sizeof(WCHAR);
+        ULONG n = 0;
+        while (n < wlen && w[n] && n < BOOT_MAX_PATH_CHARS) {
+          path_out[n] = w[n];
+          n++;
+        }
+        path_out[n] = 0;
+        *path_chars_out = n;
+      }
+      at += nlen;
+    }
+  }
+}
+
+NTSTATUS NTAPI NtTranslateFilePath(PVOID input_file_path, ULONG output_type,
+                                   PVOID output_file_path,
+                                   PULONG output_file_path_length)
+{
+  if (!boot_check_privilege())
+    return STATUS_PRIVILEGE_NOT_HELD;
+  if (!input_file_path || !output_file_path_length)
+    return STATUS_INVALID_PARAMETER;
+  if (output_type < FILE_PATH_TYPE_ARC || output_type > FILE_PATH_TYPE_EFI)
+    return STATUS_INVALID_PARAMETER;
+  if (KeGetPreviousMode() == UserMode) {
+    if (((ULONG_PTR)input_file_path & 3) ||
+        ((ULONG_PTR)output_file_path_length & 3))
+      return STATUS_DATATYPE_MISALIGNMENT;
+  }
+
+  ULONG out_cap = 0;
+  NTSTATUS status =
+    boot_copy_in(&out_cap, output_file_path_length, sizeof(out_cap));
+  if (!NT_SUCCESS(status))
+    return status;
+  if (!output_file_path)
+    out_cap = 0;
+  if (out_cap && KeGetPreviousMode() == UserMode &&
+      ((ULONG_PTR)output_file_path & 3))
+    return STATUS_DATATYPE_MISALIGNMENT;
+
+  FILE_PATH_HEADER hdr;
+  status = boot_copy_in(&hdr, input_file_path, sizeof(hdr));
+  if (!NT_SUCCESS(status))
+    return status;
+  if (hdr.Version != FILE_PATH_VERSION || hdr.Length < FILE_PATH_HEADER_SIZE ||
+      hdr.Length > BOOT_MAX_ENTRY_BYTES || hdr.Type < FILE_PATH_TYPE_ARC ||
+      hdr.Type > FILE_PATH_TYPE_EFI)
+    return STATUS_INVALID_PARAMETER;
+
+  PUCHAR in_buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, hdr.Length, BOOT_TAG);
+  if (!in_buf)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  status = boot_copy_in(in_buf, input_file_path, hdr.Length);
+  if (!NT_SUCCESS(status)) {
+    ExFreePool(in_buf);
+    return status;
+  }
+
+  PUCHAR out_buf = nullptr;
+  ULONG out_len = 0;
+
+  if (hdr.Type == output_type) {
+    out_len = hdr.Length;
+    out_buf = in_buf;
+    in_buf = nullptr;
+  }
+  else {
+    ULONG part = 2u;
+    WCHAR path[BOOT_MAX_PATH_CHARS + 1];
+    ULONG path_chars = 0;
+    parse_file_path(in_buf + FILE_PATH_HEADER_SIZE,
+                    hdr.Length - FILE_PATH_HEADER_SIZE, hdr.Type, &part, path,
+                    &path_chars);
+    ExFreePool(in_buf);
+    in_buf = nullptr;
+
+    if (output_type == FILE_PATH_TYPE_NT) {
+      static const WCHAR dev_prefix[] = L"\\Device\\HarddiskVolume";
+      WCHAR dev[64];
+      ULONG pfx = (ULONG)(RTL_NUMBER_OF(dev_prefix) - 1);
+      memcpy(dev, dev_prefix, pfx * sizeof(WCHAR));
+      ULONG num_len = format_uint_w(dev + pfx, part);
+      dev[pfx + num_len] = 0;
+      ULONG dev_bytes = (pfx + num_len + 1u) * sizeof(WCHAR);
+      ULONG path_bytes = (path_chars + 1u) * sizeof(WCHAR);
+      out_len = align4(FILE_PATH_HEADER_SIZE + dev_bytes + path_bytes);
+      out_buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, out_len, BOOT_TAG);
+      if (!out_buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+      FILE_PATH_HEADER oh = {FILE_PATH_VERSION, out_len, FILE_PATH_TYPE_NT};
+      memcpy(out_buf, &oh, sizeof(oh));
+      memcpy(out_buf + FILE_PATH_HEADER_SIZE, dev, dev_bytes);
+      memcpy(out_buf + FILE_PATH_HEADER_SIZE + dev_bytes, path, path_bytes);
+    }
+    else if (output_type == FILE_PATH_TYPE_ARC ||
+             output_type == FILE_PATH_TYPE_ARC_SIGNATURE) {
+      CHAR arc[64 + BOOT_MAX_PATH_CHARS + 2];
+      ULONG pos = 0;
+      if (output_type == FILE_PATH_TYPE_ARC) {
+        static const CHAR pfx[] = "multi(0)disk(0)rdisk(0)partition(";
+        memcpy(arc, pfx, sizeof(pfx) - 1);
+        pos = (ULONG)(sizeof(pfx) - 1);
+      }
+      else {
+        static const CHAR hex[] = "0123456789abcdef";
+        UCHAR guid[16] = {};
+        MimeGptPartGuid(&HalBootInfo->drive, part, guid);
+        ULONG sig = crc32(0, guid, sizeof(guid));
+        static const CHAR spfx[] = "signature(";
+        memcpy(arc, spfx, sizeof(spfx) - 1);
+        pos = (ULONG)(sizeof(spfx) - 1);
+        for (int shift = 28; shift >= 0; shift -= 4)
+          arc[pos++] = hex[(sig >> shift) & 0xFu];
+        static const CHAR mid[] = ")disk(0)rdisk(0)partition(";
+        memcpy(arc + pos, mid, sizeof(mid) - 1);
+        pos += (ULONG)(sizeof(mid) - 1);
+      }
+      pos += format_uint_a(arc + pos, part);
+      arc[pos++] = ')';
+      for (ULONG i = 0; i < path_chars; i++)
+        arc[pos++] = (CHAR)(path[i] < 0x80 ? path[i] : '?');
+      arc[pos++] = 0;
+      out_len = align4(FILE_PATH_HEADER_SIZE + pos);
+      out_buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, out_len, BOOT_TAG);
+      if (!out_buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+      FILE_PATH_HEADER oh = {FILE_PATH_VERSION, out_len, output_type};
+      memcpy(out_buf, &oh, sizeof(oh));
+      memcpy(out_buf + FILE_PATH_HEADER_SIZE, arc, pos);
+    }
+    else {
+      UCHAR guid[16] = {};
+      MimeGptPartGuid(&HalBootInfo->drive, part, guid);
+      ULONG hd_len = 42u;
+      ULONG path_bytes = (path_chars + 1u) * sizeof(WCHAR);
+      ULONG fpn_len = 4u + path_bytes;
+      ULONG end_len = 4u;
+      out_len = align4(FILE_PATH_HEADER_SIZE + hd_len + fpn_len + end_len);
+      out_buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, out_len, BOOT_TAG);
+      if (!out_buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+      FILE_PATH_HEADER oh = {FILE_PATH_VERSION, out_len, FILE_PATH_TYPE_EFI};
+      memcpy(out_buf, &oh, sizeof(oh));
+      ULONG at = FILE_PATH_HEADER_SIZE;
+      out_buf[at + 0] = 0x04;
+      out_buf[at + 1] = 0x01;
+      out_buf[at + 2] = (UCHAR)hd_len;
+      out_buf[at + 3] = 0;
+      ULONG64 part_start = part == 2u ? 208896ull : 2048ull;
+      ULONG64 part_size = part == 2u ? 186368ull : 0x100000ull;
+      memcpy(out_buf + at + 4, &part, 4);
+      memcpy(out_buf + at + 8, &part_start, 8);
+      memcpy(out_buf + at + 16, &part_size, 8);
+      memcpy(out_buf + at + 24, guid, 16);
+      out_buf[at + 40] = 0x02;
+      out_buf[at + 41] = 0x02;
+      at += hd_len;
+      out_buf[at + 0] = 0x04;
+      out_buf[at + 1] = 0x04;
+      out_buf[at + 2] = (UCHAR)(fpn_len & 0xFFu);
+      out_buf[at + 3] = (UCHAR)(fpn_len >> 8);
+      memcpy(out_buf + at + 4, path, path_bytes);
+      at += fpn_len;
+      out_buf[at + 0] = 0x7F;
+      out_buf[at + 1] = 0xFF;
+      out_buf[at + 2] = 0x04;
+      out_buf[at + 3] = 0x00;
+    }
+  }
+
+  status = boot_copy_out(output_file_path_length, &out_len, sizeof(out_len));
+  if (NT_SUCCESS(status)) {
+    if (out_cap < out_len)
+      status = STATUS_BUFFER_TOO_SMALL;
+    else
+      status = boot_copy_out(output_file_path, out_buf, out_len);
+  }
+  if (out_buf)
+    ExFreePool(out_buf);
+  return status;
+}
+
+static BOOLEAN is_sb_protected_bcd_element(ULONG element_type)
+{
+  return element_type == 0x16000048u || element_type == 0x16000049u ||
+         element_type == 0x1600004Au || element_type == 0x260000A0u;
+}
+
+NTSTATUS NTAPI NtFilterBootOption(ULONG filter_operation, ULONG object_type,
+                                  ULONG element_type, PVOID data,
+                                  ULONG data_size)
+{
+  if (!boot_check_privilege())
+    return STATUS_PRIVILEGE_NOT_HELD;
+  if (filter_operation > FILTER_BOOT_DELETE_ELEMENT)
+    return STATUS_INVALID_PARAMETER;
+  if ((data_size && !data) || data_size > BOOT_MAX_ENTRY_BYTES)
+    return STATUS_INVALID_PARAMETER;
+
+  PUCHAR copy = nullptr;
+  if (data_size) {
+    copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, data_size, BOOT_TAG);
+    if (!copy)
+      return STATUS_INSUFFICIENT_RESOURCES;
+    NTSTATUS status = boot_copy_in(copy, data, data_size);
+    if (!NT_SUCCESS(status)) {
+      ExFreePool(copy);
+      return status;
+    }
+  }
+
+  if (filter_operation != FILTER_BOOT_OPEN_SYSTEM_STORE &&
+      HalBootInfo->sb_enabled && is_sb_protected_bcd_element(element_type)) {
+    if (copy)
+      ExFreePool(copy);
+    return STATUS_SECUREBOOT_POLICY_VIOLATION_;
+  }
+
+  NTSTATUS status = STATUS_SUCCESS;
+  lock_store();
+  boot_store_init();
+  if (filter_operation == FILTER_BOOT_SET_ELEMENT) {
+    FILTERED_OPTION *found = nullptr;
+    for (PLIST_ENTRY e = g_filtered_options.Flink; e != &g_filtered_options;
+         e = e->Flink) {
+      FILTERED_OPTION *opt = CONTAINING_RECORD(e, FILTERED_OPTION, Link);
+      if (opt->ObjectType == object_type && opt->ElementType == element_type) {
+        found = opt;
+        break;
+      }
+    }
+    if (found) {
+      if (found->Data)
+        ExFreePool(found->Data);
+      found->Data = copy;
+      found->DataSize = data_size;
+      copy = nullptr;
+    }
+    else {
+      FILTERED_OPTION *opt =
+        ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*opt), BOOT_TAG);
+      if (!opt) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+      }
+      else {
+        opt->ObjectType = object_type;
+        opt->ElementType = element_type;
+        opt->Data = copy;
+        opt->DataSize = data_size;
+        copy = nullptr;
+        InsertTailList(&g_filtered_options, &opt->Link);
+      }
+    }
+  }
+  else if (filter_operation == FILTER_BOOT_DELETE_ELEMENT) {
+    for (PLIST_ENTRY e = g_filtered_options.Flink; e != &g_filtered_options;
+         e = e->Flink) {
+      FILTERED_OPTION *opt = CONTAINING_RECORD(e, FILTERED_OPTION, Link);
+      if (opt->ObjectType == object_type && opt->ElementType == element_type) {
+        RemoveEntryList(&opt->Link);
+        if (opt->Data)
+          ExFreePool(opt->Data);
+        ExFreePool(opt);
+        break;
+      }
+    }
+  }
+  unlock_store();
+
+  if (copy)
+    ExFreePool(copy);
+  return status;
 }

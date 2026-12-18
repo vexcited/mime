@@ -341,6 +341,164 @@ void NtPropagationFailed(void);
 void NtFreezeTransactions(void);
 void NtThawTransactions(void);
 #endif
+void NtQueryTimer(void);
+void NtSetSystemTime(void);
+void NtSetThreadExecutionState(void);
+void NtCreateSectionEx(void);
+void NtExtendSection(void);
+void NtImpersonateThread(void);
+void NtAllocateUuids(void);
+void NtSetUuidSeed(void);
+void NtCreateProcess(void);
+void NtCreateProcessEx(void);
+void NtCreateThread(void);
+void NtSetEventEx(void);
+void NtSetEventBoostPriority(void);
+void NtGetCurrentProcessorNumberEx(void);
+void NtReadVirtualMemoryEx(void);
+void NtCreateIRTimer(void);
+void NtSetIRTimer(void);
+void NtFlushWriteBuffer(void);
+void NtCreatePort(void);
+void NtCreateWaitablePort(void);
+void NtSecureConnectPort(void);
+void NtListenPort(void);
+void NtAcceptConnectPort(void);
+void NtCompleteConnectPort(void);
+void NtRequestPort(void);
+void NtRequestWaitReplyPort(void);
+void NtReplyPort(void);
+void NtReplyWaitReplyPort(void);
+void NtReplyWaitReceivePort(void);
+void NtReplyWaitReceivePortEx(void);
+void NtReadRequestData(void);
+void NtWriteRequestData(void);
+void NtImpersonateClientOfPort(void);
+void NtQueryInformationPort(void);
+void NtQueryPortInformationProcess(void);
+void NtRegisterThreadTerminatePort(void);
+void NtSetDefaultHardErrorPort(void);
+void NtCreateIoRing(void);
+void NtSubmitIoRing(void);
+void NtQueryIoRingCapabilities(void);
+void NtSetInformationIoRing(void);
+void NtCreateDirectoryObjectEx(void);
+void NtMakePermanentObject(void);
+void NtSetInformationSymbolicLink(void);
+void NtSetDefaultLocale(void);
+void NtSetDefaultUILanguage(void);
+void NtFlushInstallUILanguage(void);
+void NtSetCachedSigningLevel2(void);
+void NtCompareSigningLevels(void);
+void NtCreateEventPair(void);
+void NtOpenEventPair(void);
+void NtSetHighEventPair(void);
+void NtSetLowEventPair(void);
+void NtWaitHighEventPair(void);
+void NtWaitLowEventPair(void);
+void NtSetHighWaitLowEventPair(void);
+void NtSetLowWaitHighEventPair(void);
+void NtGetDevicePowerState(void);
+void NtIsSystemResumeAutomatic(void);
+void NtSetSystemPowerState(void);
+void NtSaveKey(void);
+void NtSaveKeyEx(void);
+void NtSaveMergedKeys(void);
+void NtRestoreKey(void);
+void NtReplaceKey(void);
+void NtRenameKey(void);
+void NtLoadKey3(void);
+void NtCompactKeys(void);
+void NtCompressKey(void);
+void NtLockRegistryKey(void);
+void NtFreezeRegistry(void);
+void NtThawRegistry(void);
+void NtQueryOpenSubKeys(void);
+void NtQueryOpenSubKeysEx(void);
+void NtCreateRegistryTransaction(void);
+void NtOpenRegistryTransaction(void);
+void NtCommitRegistryTransaction(void);
+void NtRollbackRegistryTransaction(void);
+void NtCreateKeyTransacted(void);
+void NtOpenKeyTransacted(void);
+void NtOpenKeyTransactedEx(void);
+void NtCreateJobSet(void);
+void NtAlertResumeThread(void);
+void NtAlertMultipleThreadByThreadId(void);
+void NtCreateThreadStateChange(void);
+void NtChangeThreadState(void);
+void NtCreateProcessStateChange(void);
+void NtChangeProcessState(void);
+void NtAcquireProcessActivityReference(void);
+void NtCreateCrossVmEvent(void);
+void NtCreateCrossVmMutant(void);
+void NtAcquireCrossVmMutant(void);
+void NtOpenSession(void);
+void NtNotifyChangeSession(void);
+void NtDisableLastKnownGood(void);
+void NtEnableLastKnownGood(void);
+void NtSerializeBoot(void);
+void NtLockProductActivationKeys(void);
+void NtDrawText(void);
+void NtDirectGraphicsCall(void);
+void NtAccessCheckAndAuditAlarm(void);
+void NtAccessCheckByTypeAndAuditAlarm(void);
+void NtAccessCheckByTypeResultList(void);
+void NtAccessCheckByTypeResultListAndAuditAlarm(void);
+void NtAccessCheckByTypeResultListAndAuditAlarmByHandle(void);
+void NtCloseObjectAuditAlarm(void);
+void NtDeleteObjectAuditAlarm(void);
+void NtOpenObjectAuditAlarm(void);
+void NtPrivilegeObjectAuditAlarm(void);
+void NtPrivilegedServiceAuditAlarm(void);
+void NtCreateTokenEx(void);
+void NtFilterTokenEx(void);
+void NtAdjustTokenClaimsAndDeviceGroups(void);
+void NtRevertContainerImpersonation(void);
+void NtAddBootEntry(void);
+void NtDeleteBootEntry(void);
+void NtModifyBootEntry(void);
+void NtEnumerateBootEntries(void);
+void NtQueryBootEntryOrder(void);
+void NtSetBootEntryOrder(void);
+void NtQueryBootOptions(void);
+void NtSetBootOptions(void);
+void NtAddDriverEntry(void);
+void NtDeleteDriverEntry(void);
+void NtModifyDriverEntry(void);
+void NtEnumerateDriverEntries(void);
+void NtQueryDriverEntryOrder(void);
+void NtSetDriverEntryOrder(void);
+void NtTranslateFilePath(void);
+void NtFilterBootOption(void);
+void NtAllocateUserPhysicalPages(void);
+void NtAllocateUserPhysicalPagesEx(void);
+void NtFreeUserPhysicalPages(void);
+void NtMapUserPhysicalPages(void);
+void NtMapUserPhysicalPagesScatter(void);
+void NtCreatePagingFile(void);
+void NtPssCaptureVaSpaceBulk(void);
+void NtMapCMFModule(void);
+void NtCreateEnclave(void);
+void NtLoadEnclaveData(void);
+void NtInitializeEnclave(void);
+void NtCallEnclave(void);
+void NtTerminateEnclave(void);
+void NtCreateProfile(void);
+void NtCreateProfileEx(void);
+void NtStartProfile(void);
+void NtStopProfile(void);
+void NtQueryIntervalProfile(void);
+void NtSetIntervalProfile(void);
+void NtCreateCpuPartition(void);
+void NtOpenCpuPartition(void);
+void NtQueryInformationCpuPartition(void);
+void NtSetInformationCpuPartition(void);
+void NtReplacePartitionUnit(void);
+void NtSetLdtEntries(void);
+void NtVdmControl(void);
+void NtUmsThreadYield(void);
+void NtCreateMailslotFile(void);
 
 void KiInitializeSystemServices(void)
 {
@@ -1343,5 +1501,479 @@ void KiInitializeSystemServices(void)
 #ifdef MIME_SVC_NtThawTransactions
     KiRegisterService(MIME_SVC_NtThawTransactions, (void *)NtThawTransactions, STACK_ARGS(0));
 #endif
+#endif
+#ifdef MIME_SVC_NtQueryTimer
+    KiRegisterService(MIME_SVC_NtQueryTimer, (void *)NtQueryTimer, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtSetSystemTime
+    KiRegisterService(MIME_SVC_NtSetSystemTime, (void *)NtSetSystemTime, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtSetThreadExecutionState
+    KiRegisterService(MIME_SVC_NtSetThreadExecutionState, (void *)NtSetThreadExecutionState, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtCreateSectionEx
+    KiRegisterService(MIME_SVC_NtCreateSectionEx, (void *)NtCreateSectionEx, STACK_ARGS(9));
+#endif
+#ifdef MIME_SVC_NtExtendSection
+    KiRegisterService(MIME_SVC_NtExtendSection, (void *)NtExtendSection, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtImpersonateThread
+    KiRegisterService(MIME_SVC_NtImpersonateThread, (void *)NtImpersonateThread, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtAllocateUuids
+    KiRegisterService(MIME_SVC_NtAllocateUuids, (void *)NtAllocateUuids, STACK_ARGS(4));
+#endif
+#ifdef MIME_SVC_NtSetUuidSeed
+    KiRegisterService(MIME_SVC_NtSetUuidSeed, (void *)NtSetUuidSeed, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtCreateProcess
+    KiRegisterService(MIME_SVC_NtCreateProcess, (void *)NtCreateProcess, STACK_ARGS(8));
+#endif
+#ifdef MIME_SVC_NtCreateProcessEx
+    KiRegisterService(MIME_SVC_NtCreateProcessEx, (void *)NtCreateProcessEx, STACK_ARGS(9));
+#endif
+#ifdef MIME_SVC_NtCreateThread
+    KiRegisterService(MIME_SVC_NtCreateThread, (void *)NtCreateThread, STACK_ARGS(8));
+#endif
+#ifdef MIME_SVC_NtSetEventEx
+    KiRegisterService(MIME_SVC_NtSetEventEx, (void *)NtSetEventEx, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtSetEventBoostPriority
+    KiRegisterService(MIME_SVC_NtSetEventBoostPriority, (void *)NtSetEventBoostPriority, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtGetCurrentProcessorNumberEx
+    KiRegisterService(MIME_SVC_NtGetCurrentProcessorNumberEx, (void *)NtGetCurrentProcessorNumberEx, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtReadVirtualMemoryEx
+    KiRegisterService(MIME_SVC_NtReadVirtualMemoryEx, (void *)NtReadVirtualMemoryEx, STACK_ARGS(6));
+#endif
+#ifdef MIME_SVC_NtCreateIRTimer
+    KiRegisterService(MIME_SVC_NtCreateIRTimer, (void *)NtCreateIRTimer, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtSetIRTimer
+    KiRegisterService(MIME_SVC_NtSetIRTimer, (void *)NtSetIRTimer, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtFlushWriteBuffer
+    KiRegisterService(MIME_SVC_NtFlushWriteBuffer, (void *)NtFlushWriteBuffer, STACK_ARGS(0));
+#endif
+#ifdef MIME_SVC_NtCreatePort
+    KiRegisterService(MIME_SVC_NtCreatePort, (void *)NtCreatePort, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtCreateWaitablePort
+    KiRegisterService(MIME_SVC_NtCreateWaitablePort, (void *)NtCreateWaitablePort, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtSecureConnectPort
+    KiRegisterService(MIME_SVC_NtSecureConnectPort, (void *)NtSecureConnectPort, STACK_ARGS(9));
+#endif
+#ifdef MIME_SVC_NtListenPort
+    KiRegisterService(MIME_SVC_NtListenPort, (void *)NtListenPort, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtAcceptConnectPort
+    KiRegisterService(MIME_SVC_NtAcceptConnectPort, (void *)NtAcceptConnectPort, STACK_ARGS(6));
+#endif
+#ifdef MIME_SVC_NtCompleteConnectPort
+    KiRegisterService(MIME_SVC_NtCompleteConnectPort, (void *)NtCompleteConnectPort, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtRequestPort
+    KiRegisterService(MIME_SVC_NtRequestPort, (void *)NtRequestPort, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtRequestWaitReplyPort
+    KiRegisterService(MIME_SVC_NtRequestWaitReplyPort, (void *)NtRequestWaitReplyPort, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtReplyPort
+    KiRegisterService(MIME_SVC_NtReplyPort, (void *)NtReplyPort, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtReplyWaitReplyPort
+    KiRegisterService(MIME_SVC_NtReplyWaitReplyPort, (void *)NtReplyWaitReplyPort, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtReplyWaitReceivePort
+    KiRegisterService(MIME_SVC_NtReplyWaitReceivePort, (void *)NtReplyWaitReceivePort, STACK_ARGS(4));
+#endif
+#ifdef MIME_SVC_NtReplyWaitReceivePortEx
+    KiRegisterService(MIME_SVC_NtReplyWaitReceivePortEx, (void *)NtReplyWaitReceivePortEx, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtReadRequestData
+    KiRegisterService(MIME_SVC_NtReadRequestData, (void *)NtReadRequestData, STACK_ARGS(6));
+#endif
+#ifdef MIME_SVC_NtWriteRequestData
+    KiRegisterService(MIME_SVC_NtWriteRequestData, (void *)NtWriteRequestData, STACK_ARGS(6));
+#endif
+#ifdef MIME_SVC_NtImpersonateClientOfPort
+    KiRegisterService(MIME_SVC_NtImpersonateClientOfPort, (void *)NtImpersonateClientOfPort, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtQueryInformationPort
+    KiRegisterService(MIME_SVC_NtQueryInformationPort, (void *)NtQueryInformationPort, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtQueryPortInformationProcess
+    KiRegisterService(MIME_SVC_NtQueryPortInformationProcess, (void *)NtQueryPortInformationProcess, STACK_ARGS(0));
+#endif
+#ifdef MIME_SVC_NtRegisterThreadTerminatePort
+    KiRegisterService(MIME_SVC_NtRegisterThreadTerminatePort, (void *)NtRegisterThreadTerminatePort, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtSetDefaultHardErrorPort
+    KiRegisterService(MIME_SVC_NtSetDefaultHardErrorPort, (void *)NtSetDefaultHardErrorPort, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtCreateIoRing
+    KiRegisterService(MIME_SVC_NtCreateIoRing, (void *)NtCreateIoRing, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtSubmitIoRing
+    KiRegisterService(MIME_SVC_NtSubmitIoRing, (void *)NtSubmitIoRing, STACK_ARGS(4));
+#endif
+#ifdef MIME_SVC_NtQueryIoRingCapabilities
+    KiRegisterService(MIME_SVC_NtQueryIoRingCapabilities, (void *)NtQueryIoRingCapabilities, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtSetInformationIoRing
+    KiRegisterService(MIME_SVC_NtSetInformationIoRing, (void *)NtSetInformationIoRing, STACK_ARGS(4));
+#endif
+#ifdef MIME_SVC_NtCreateDirectoryObjectEx
+    KiRegisterService(MIME_SVC_NtCreateDirectoryObjectEx, (void *)NtCreateDirectoryObjectEx, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtMakePermanentObject
+    KiRegisterService(MIME_SVC_NtMakePermanentObject, (void *)NtMakePermanentObject, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtSetInformationSymbolicLink
+    KiRegisterService(MIME_SVC_NtSetInformationSymbolicLink, (void *)NtSetInformationSymbolicLink, STACK_ARGS(4));
+#endif
+#ifdef MIME_SVC_NtSetDefaultLocale
+    KiRegisterService(MIME_SVC_NtSetDefaultLocale, (void *)NtSetDefaultLocale, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtSetDefaultUILanguage
+    KiRegisterService(MIME_SVC_NtSetDefaultUILanguage, (void *)NtSetDefaultUILanguage, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtFlushInstallUILanguage
+    KiRegisterService(MIME_SVC_NtFlushInstallUILanguage, (void *)NtFlushInstallUILanguage, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtSetCachedSigningLevel2
+    KiRegisterService(MIME_SVC_NtSetCachedSigningLevel2, (void *)NtSetCachedSigningLevel2, STACK_ARGS(6));
+#endif
+#ifdef MIME_SVC_NtCompareSigningLevels
+    KiRegisterService(MIME_SVC_NtCompareSigningLevels, (void *)NtCompareSigningLevels, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtCreateEventPair
+    KiRegisterService(MIME_SVC_NtCreateEventPair, (void *)NtCreateEventPair, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtOpenEventPair
+    KiRegisterService(MIME_SVC_NtOpenEventPair, (void *)NtOpenEventPair, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtSetHighEventPair
+    KiRegisterService(MIME_SVC_NtSetHighEventPair, (void *)NtSetHighEventPair, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtSetLowEventPair
+    KiRegisterService(MIME_SVC_NtSetLowEventPair, (void *)NtSetLowEventPair, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtWaitHighEventPair
+    KiRegisterService(MIME_SVC_NtWaitHighEventPair, (void *)NtWaitHighEventPair, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtWaitLowEventPair
+    KiRegisterService(MIME_SVC_NtWaitLowEventPair, (void *)NtWaitLowEventPair, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtSetHighWaitLowEventPair
+    KiRegisterService(MIME_SVC_NtSetHighWaitLowEventPair, (void *)NtSetHighWaitLowEventPair, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtSetLowWaitHighEventPair
+    KiRegisterService(MIME_SVC_NtSetLowWaitHighEventPair, (void *)NtSetLowWaitHighEventPair, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtGetDevicePowerState
+    KiRegisterService(MIME_SVC_NtGetDevicePowerState, (void *)NtGetDevicePowerState, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtIsSystemResumeAutomatic
+    KiRegisterService(MIME_SVC_NtIsSystemResumeAutomatic, (void *)NtIsSystemResumeAutomatic, STACK_ARGS(0));
+#endif
+#ifdef MIME_SVC_NtSetSystemPowerState
+    KiRegisterService(MIME_SVC_NtSetSystemPowerState, (void *)NtSetSystemPowerState, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtSaveKey
+    KiRegisterService(MIME_SVC_NtSaveKey, (void *)NtSaveKey, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtSaveKeyEx
+    KiRegisterService(MIME_SVC_NtSaveKeyEx, (void *)NtSaveKeyEx, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtSaveMergedKeys
+    KiRegisterService(MIME_SVC_NtSaveMergedKeys, (void *)NtSaveMergedKeys, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtRestoreKey
+    KiRegisterService(MIME_SVC_NtRestoreKey, (void *)NtRestoreKey, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtReplaceKey
+    KiRegisterService(MIME_SVC_NtReplaceKey, (void *)NtReplaceKey, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtRenameKey
+    KiRegisterService(MIME_SVC_NtRenameKey, (void *)NtRenameKey, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtLoadKey3
+    KiRegisterService(MIME_SVC_NtLoadKey3, (void *)NtLoadKey3, STACK_ARGS(8));
+#endif
+#ifdef MIME_SVC_NtCompactKeys
+    KiRegisterService(MIME_SVC_NtCompactKeys, (void *)NtCompactKeys, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtCompressKey
+    KiRegisterService(MIME_SVC_NtCompressKey, (void *)NtCompressKey, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtLockRegistryKey
+    KiRegisterService(MIME_SVC_NtLockRegistryKey, (void *)NtLockRegistryKey, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtFreezeRegistry
+    KiRegisterService(MIME_SVC_NtFreezeRegistry, (void *)NtFreezeRegistry, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtThawRegistry
+    KiRegisterService(MIME_SVC_NtThawRegistry, (void *)NtThawRegistry, STACK_ARGS(0));
+#endif
+#ifdef MIME_SVC_NtQueryOpenSubKeys
+    KiRegisterService(MIME_SVC_NtQueryOpenSubKeys, (void *)NtQueryOpenSubKeys, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtQueryOpenSubKeysEx
+    KiRegisterService(MIME_SVC_NtQueryOpenSubKeysEx, (void *)NtQueryOpenSubKeysEx, STACK_ARGS(4));
+#endif
+#ifdef MIME_SVC_NtCreateRegistryTransaction
+    KiRegisterService(MIME_SVC_NtCreateRegistryTransaction, (void *)NtCreateRegistryTransaction, STACK_ARGS(4));
+#endif
+#ifdef MIME_SVC_NtOpenRegistryTransaction
+    KiRegisterService(MIME_SVC_NtOpenRegistryTransaction, (void *)NtOpenRegistryTransaction, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtCommitRegistryTransaction
+    KiRegisterService(MIME_SVC_NtCommitRegistryTransaction, (void *)NtCommitRegistryTransaction, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtRollbackRegistryTransaction
+    KiRegisterService(MIME_SVC_NtRollbackRegistryTransaction, (void *)NtRollbackRegistryTransaction, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtCreateKeyTransacted
+    KiRegisterService(MIME_SVC_NtCreateKeyTransacted, (void *)NtCreateKeyTransacted, STACK_ARGS(8));
+#endif
+#ifdef MIME_SVC_NtOpenKeyTransacted
+    KiRegisterService(MIME_SVC_NtOpenKeyTransacted, (void *)NtOpenKeyTransacted, STACK_ARGS(4));
+#endif
+#ifdef MIME_SVC_NtOpenKeyTransactedEx
+    KiRegisterService(MIME_SVC_NtOpenKeyTransactedEx, (void *)NtOpenKeyTransactedEx, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtCreateJobSet
+    KiRegisterService(MIME_SVC_NtCreateJobSet, (void *)NtCreateJobSet, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtAlertResumeThread
+    KiRegisterService(MIME_SVC_NtAlertResumeThread, (void *)NtAlertResumeThread, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtAlertMultipleThreadByThreadId
+    KiRegisterService(MIME_SVC_NtAlertMultipleThreadByThreadId, (void *)NtAlertMultipleThreadByThreadId, STACK_ARGS(4));
+#endif
+#ifdef MIME_SVC_NtCreateThreadStateChange
+    KiRegisterService(MIME_SVC_NtCreateThreadStateChange, (void *)NtCreateThreadStateChange, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtChangeThreadState
+    KiRegisterService(MIME_SVC_NtChangeThreadState, (void *)NtChangeThreadState, STACK_ARGS(6));
+#endif
+#ifdef MIME_SVC_NtCreateProcessStateChange
+    KiRegisterService(MIME_SVC_NtCreateProcessStateChange, (void *)NtCreateProcessStateChange, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtChangeProcessState
+    KiRegisterService(MIME_SVC_NtChangeProcessState, (void *)NtChangeProcessState, STACK_ARGS(6));
+#endif
+#ifdef MIME_SVC_NtAcquireProcessActivityReference
+    KiRegisterService(MIME_SVC_NtAcquireProcessActivityReference, (void *)NtAcquireProcessActivityReference, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtCreateCrossVmEvent
+    KiRegisterService(MIME_SVC_NtCreateCrossVmEvent, (void *)NtCreateCrossVmEvent, STACK_ARGS(6));
+#endif
+#ifdef MIME_SVC_NtCreateCrossVmMutant
+    KiRegisterService(MIME_SVC_NtCreateCrossVmMutant, (void *)NtCreateCrossVmMutant, STACK_ARGS(6));
+#endif
+#ifdef MIME_SVC_NtAcquireCrossVmMutant
+    KiRegisterService(MIME_SVC_NtAcquireCrossVmMutant, (void *)NtAcquireCrossVmMutant, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtOpenSession
+    KiRegisterService(MIME_SVC_NtOpenSession, (void *)NtOpenSession, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtNotifyChangeSession
+    KiRegisterService(MIME_SVC_NtNotifyChangeSession, (void *)NtNotifyChangeSession, STACK_ARGS(8));
+#endif
+#ifdef MIME_SVC_NtDisableLastKnownGood
+    KiRegisterService(MIME_SVC_NtDisableLastKnownGood, (void *)NtDisableLastKnownGood, STACK_ARGS(0));
+#endif
+#ifdef MIME_SVC_NtEnableLastKnownGood
+    KiRegisterService(MIME_SVC_NtEnableLastKnownGood, (void *)NtEnableLastKnownGood, STACK_ARGS(0));
+#endif
+#ifdef MIME_SVC_NtSerializeBoot
+    KiRegisterService(MIME_SVC_NtSerializeBoot, (void *)NtSerializeBoot, STACK_ARGS(0));
+#endif
+#ifdef MIME_SVC_NtLockProductActivationKeys
+    KiRegisterService(MIME_SVC_NtLockProductActivationKeys, (void *)NtLockProductActivationKeys, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtDrawText
+    KiRegisterService(MIME_SVC_NtDrawText, (void *)NtDrawText, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtDirectGraphicsCall
+    KiRegisterService(MIME_SVC_NtDirectGraphicsCall, (void *)NtDirectGraphicsCall, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtAccessCheckAndAuditAlarm
+    KiRegisterService(MIME_SVC_NtAccessCheckAndAuditAlarm, (void *)NtAccessCheckAndAuditAlarm, STACK_ARGS(11));
+#endif
+#ifdef MIME_SVC_NtAccessCheckByTypeAndAuditAlarm
+    KiRegisterService(MIME_SVC_NtAccessCheckByTypeAndAuditAlarm, (void *)NtAccessCheckByTypeAndAuditAlarm, STACK_ARGS(16));
+#endif
+#ifdef MIME_SVC_NtAccessCheckByTypeResultList
+    KiRegisterService(MIME_SVC_NtAccessCheckByTypeResultList, (void *)NtAccessCheckByTypeResultList, STACK_ARGS(11));
+#endif
+#ifdef MIME_SVC_NtAccessCheckByTypeResultListAndAuditAlarm
+    KiRegisterService(MIME_SVC_NtAccessCheckByTypeResultListAndAuditAlarm, (void *)NtAccessCheckByTypeResultListAndAuditAlarm, STACK_ARGS(16));
+#endif
+#ifdef MIME_SVC_NtAccessCheckByTypeResultListAndAuditAlarmByHandle
+    KiRegisterService(MIME_SVC_NtAccessCheckByTypeResultListAndAuditAlarmByHandle, (void *)NtAccessCheckByTypeResultListAndAuditAlarmByHandle, STACK_ARGS(17));
+#endif
+#ifdef MIME_SVC_NtCloseObjectAuditAlarm
+    KiRegisterService(MIME_SVC_NtCloseObjectAuditAlarm, (void *)NtCloseObjectAuditAlarm, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtDeleteObjectAuditAlarm
+    KiRegisterService(MIME_SVC_NtDeleteObjectAuditAlarm, (void *)NtDeleteObjectAuditAlarm, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtOpenObjectAuditAlarm
+    KiRegisterService(MIME_SVC_NtOpenObjectAuditAlarm, (void *)NtOpenObjectAuditAlarm, STACK_ARGS(12));
+#endif
+#ifdef MIME_SVC_NtPrivilegeObjectAuditAlarm
+    KiRegisterService(MIME_SVC_NtPrivilegeObjectAuditAlarm, (void *)NtPrivilegeObjectAuditAlarm, STACK_ARGS(6));
+#endif
+#ifdef MIME_SVC_NtPrivilegedServiceAuditAlarm
+    KiRegisterService(MIME_SVC_NtPrivilegedServiceAuditAlarm, (void *)NtPrivilegedServiceAuditAlarm, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtCreateTokenEx
+    KiRegisterService(MIME_SVC_NtCreateTokenEx, (void *)NtCreateTokenEx, STACK_ARGS(17));
+#endif
+#ifdef MIME_SVC_NtFilterTokenEx
+    KiRegisterService(MIME_SVC_NtFilterTokenEx, (void *)NtFilterTokenEx, STACK_ARGS(14));
+#endif
+#ifdef MIME_SVC_NtAdjustTokenClaimsAndDeviceGroups
+    KiRegisterService(MIME_SVC_NtAdjustTokenClaimsAndDeviceGroups, (void *)NtAdjustTokenClaimsAndDeviceGroups, STACK_ARGS(16));
+#endif
+#ifdef MIME_SVC_NtRevertContainerImpersonation
+    KiRegisterService(MIME_SVC_NtRevertContainerImpersonation, (void *)NtRevertContainerImpersonation, STACK_ARGS(0));
+#endif
+#ifdef MIME_SVC_NtAddBootEntry
+    KiRegisterService(MIME_SVC_NtAddBootEntry, (void *)NtAddBootEntry, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtDeleteBootEntry
+    KiRegisterService(MIME_SVC_NtDeleteBootEntry, (void *)NtDeleteBootEntry, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtModifyBootEntry
+    KiRegisterService(MIME_SVC_NtModifyBootEntry, (void *)NtModifyBootEntry, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtEnumerateBootEntries
+    KiRegisterService(MIME_SVC_NtEnumerateBootEntries, (void *)NtEnumerateBootEntries, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtQueryBootEntryOrder
+    KiRegisterService(MIME_SVC_NtQueryBootEntryOrder, (void *)NtQueryBootEntryOrder, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtSetBootEntryOrder
+    KiRegisterService(MIME_SVC_NtSetBootEntryOrder, (void *)NtSetBootEntryOrder, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtQueryBootOptions
+    KiRegisterService(MIME_SVC_NtQueryBootOptions, (void *)NtQueryBootOptions, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtSetBootOptions
+    KiRegisterService(MIME_SVC_NtSetBootOptions, (void *)NtSetBootOptions, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtAddDriverEntry
+    KiRegisterService(MIME_SVC_NtAddDriverEntry, (void *)NtAddDriverEntry, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtDeleteDriverEntry
+    KiRegisterService(MIME_SVC_NtDeleteDriverEntry, (void *)NtDeleteDriverEntry, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtModifyDriverEntry
+    KiRegisterService(MIME_SVC_NtModifyDriverEntry, (void *)NtModifyDriverEntry, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtEnumerateDriverEntries
+    KiRegisterService(MIME_SVC_NtEnumerateDriverEntries, (void *)NtEnumerateDriverEntries, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtQueryDriverEntryOrder
+    KiRegisterService(MIME_SVC_NtQueryDriverEntryOrder, (void *)NtQueryDriverEntryOrder, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtSetDriverEntryOrder
+    KiRegisterService(MIME_SVC_NtSetDriverEntryOrder, (void *)NtSetDriverEntryOrder, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtTranslateFilePath
+    KiRegisterService(MIME_SVC_NtTranslateFilePath, (void *)NtTranslateFilePath, STACK_ARGS(4));
+#endif
+#ifdef MIME_SVC_NtFilterBootOption
+    KiRegisterService(MIME_SVC_NtFilterBootOption, (void *)NtFilterBootOption, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtAllocateUserPhysicalPages
+    KiRegisterService(MIME_SVC_NtAllocateUserPhysicalPages, (void *)NtAllocateUserPhysicalPages, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtAllocateUserPhysicalPagesEx
+    KiRegisterService(MIME_SVC_NtAllocateUserPhysicalPagesEx, (void *)NtAllocateUserPhysicalPagesEx, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtFreeUserPhysicalPages
+    KiRegisterService(MIME_SVC_NtFreeUserPhysicalPages, (void *)NtFreeUserPhysicalPages, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtMapUserPhysicalPages
+    KiRegisterService(MIME_SVC_NtMapUserPhysicalPages, (void *)NtMapUserPhysicalPages, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtMapUserPhysicalPagesScatter
+    KiRegisterService(MIME_SVC_NtMapUserPhysicalPagesScatter, (void *)NtMapUserPhysicalPagesScatter, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtCreatePagingFile
+    KiRegisterService(MIME_SVC_NtCreatePagingFile, (void *)NtCreatePagingFile, STACK_ARGS(4));
+#endif
+#ifdef MIME_SVC_NtPssCaptureVaSpaceBulk
+    KiRegisterService(MIME_SVC_NtPssCaptureVaSpaceBulk, (void *)NtPssCaptureVaSpaceBulk, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtMapCMFModule
+    KiRegisterService(MIME_SVC_NtMapCMFModule, (void *)NtMapCMFModule, STACK_ARGS(6));
+#endif
+#ifdef MIME_SVC_NtCreateEnclave
+    KiRegisterService(MIME_SVC_NtCreateEnclave, (void *)NtCreateEnclave, STACK_ARGS(9));
+#endif
+#ifdef MIME_SVC_NtLoadEnclaveData
+    KiRegisterService(MIME_SVC_NtLoadEnclaveData, (void *)NtLoadEnclaveData, STACK_ARGS(9));
+#endif
+#ifdef MIME_SVC_NtInitializeEnclave
+    KiRegisterService(MIME_SVC_NtInitializeEnclave, (void *)NtInitializeEnclave, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtCallEnclave
+    KiRegisterService(MIME_SVC_NtCallEnclave, (void *)NtCallEnclave, STACK_ARGS(4));
+#endif
+#ifdef MIME_SVC_NtTerminateEnclave
+    KiRegisterService(MIME_SVC_NtTerminateEnclave, (void *)NtTerminateEnclave, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtCreateProfile
+    KiRegisterService(MIME_SVC_NtCreateProfile, (void *)NtCreateProfile, STACK_ARGS(9));
+#endif
+#ifdef MIME_SVC_NtCreateProfileEx
+    KiRegisterService(MIME_SVC_NtCreateProfileEx, (void *)NtCreateProfileEx, STACK_ARGS(10));
+#endif
+#ifdef MIME_SVC_NtStartProfile
+    KiRegisterService(MIME_SVC_NtStartProfile, (void *)NtStartProfile, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtStopProfile
+    KiRegisterService(MIME_SVC_NtStopProfile, (void *)NtStopProfile, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtQueryIntervalProfile
+    KiRegisterService(MIME_SVC_NtQueryIntervalProfile, (void *)NtQueryIntervalProfile, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtSetIntervalProfile
+    KiRegisterService(MIME_SVC_NtSetIntervalProfile, (void *)NtSetIntervalProfile, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtCreateCpuPartition
+    KiRegisterService(MIME_SVC_NtCreateCpuPartition, (void *)NtCreateCpuPartition, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtOpenCpuPartition
+    KiRegisterService(MIME_SVC_NtOpenCpuPartition, (void *)NtOpenCpuPartition, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtQueryInformationCpuPartition
+    KiRegisterService(MIME_SVC_NtQueryInformationCpuPartition, (void *)NtQueryInformationCpuPartition, STACK_ARGS(5));
+#endif
+#ifdef MIME_SVC_NtSetInformationCpuPartition
+    KiRegisterService(MIME_SVC_NtSetInformationCpuPartition, (void *)NtSetInformationCpuPartition, STACK_ARGS(7));
+#endif
+#ifdef MIME_SVC_NtReplacePartitionUnit
+    KiRegisterService(MIME_SVC_NtReplacePartitionUnit, (void *)NtReplacePartitionUnit, STACK_ARGS(3));
+#endif
+#ifdef MIME_SVC_NtSetLdtEntries
+    KiRegisterService(MIME_SVC_NtSetLdtEntries, (void *)NtSetLdtEntries, STACK_ARGS(6));
+#endif
+#ifdef MIME_SVC_NtVdmControl
+    KiRegisterService(MIME_SVC_NtVdmControl, (void *)NtVdmControl, STACK_ARGS(2));
+#endif
+#ifdef MIME_SVC_NtUmsThreadYield
+    KiRegisterService(MIME_SVC_NtUmsThreadYield, (void *)NtUmsThreadYield, STACK_ARGS(1));
+#endif
+#ifdef MIME_SVC_NtCreateMailslotFile
+    KiRegisterService(MIME_SVC_NtCreateMailslotFile, (void *)NtCreateMailslotFile, STACK_ARGS(8));
 #endif
 }

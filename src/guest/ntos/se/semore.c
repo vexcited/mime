@@ -396,84 +396,290 @@ BOOLEAN NTAPI SeSrpAccessCheck(PSECURITY_SUBJECT_CONTEXT subject, BOOLEAN locked
     return SeAccessCheckEx(subject, locked, request, reply, admin, mode);
 }
 
-/*
- * the audits of files and hard links, which windows writes when the audit policy turns their subcategories on. mime
- * keeps no security log and its policy leaves them off, so nothing is audited and the alarms go nowhere.
- */
-BOOLEAN NTAPI SeAuditingHardLinkEventsWithContext(BOOLEAN granted, PSECURITY_DESCRIPTOR sd,
-                                                  PSECURITY_SUBJECT_CONTEXT subject)
+#define SEP_AUDIT_SUBCAT_FILE_SYSTEM 116u
+#define SEP_AUDIT_SUBCAT_HARD_LINK 117u
+#define SEP_AUDIT_SUBCAT_HANDLE_MANIP 123u
+#define SEP_AUDIT_SUBCAT_OTHER_OBJECT 128u
+#define SEP_DELETE_ACCESS_ 0x00010000u
+#define SEP_FILE_WRITE_ATTRIBUTES_ 0x00000100u
+#define SEP_BACKUP_FILE_MASK_ 0x01120089u
+#define SEP_RESTORE_FILE_MASK_ 0x011F0116u
+#define SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE_ 0x14u
+#define SYSTEM_ACCESS_FILTER_ACE_TYPE_ 0x15u
+
+BOOLEAN SepAuditSubcategoryEnabled(ULONG subcategory, BOOLEAN success,
+                                   BOOLEAN failure, PACCESS_TOKEN token);
+void SepAuditRecordEvent(ULONG subcategory, ULONG event_id, BOOLEAN success,
+                         PVOID object, HANDLE handle, const GUID *transaction,
+                         ULONG flags);
+void NTAPI SeExamineSacl(PACL sacl, PACL resource_sacl, PACCESS_TOKEN token,
+                         ACCESS_MASK desired, BOOLEAN granted, PBOOLEAN audit,
+                         PBOOLEAN alarm);
+
+static BOOLEAN sd_sacl_nonempty(PSECURITY_DESCRIPTOR sd, PACL *out_sacl)
 {
+  *out_sacl = nullptr;
+  if (!sd)
     return FALSE;
+  USHORT control = ((const USHORT *)sd)[1];
+  if (!(control & SE_SACL_PRESENT))
+    return FALSE;
+  BOOLEAN present = FALSE;
+  BOOLEAN defaulted = FALSE;
+  PACL sacl = nullptr;
+  if (!NT_SUCCESS(
+        RtlGetSaclSecurityDescriptor(sd, &present, &sacl, &defaulted)))
+    return FALSE;
+  if (!present || !sacl || !sacl->AceCount)
+    return FALSE;
+  *out_sacl = sacl;
+  return TRUE;
 }
 
-BOOLEAN NTAPI SeAuditingFileEventsWithContextEx(BOOLEAN granted, PSECURITY_DESCRIPTOR sd,
-                                                PSECURITY_SUBJECT_CONTEXT subject, PBOOLEAN staging)
+BOOLEAN NTAPI SeAuditingHardLinkEventsWithContext(
+  BOOLEAN granted, PSECURITY_DESCRIPTOR sd, PSECURITY_SUBJECT_CONTEXT subject)
 {
-    if (staging)
-        *staging = FALSE;
+  PACL sacl = nullptr;
+  if (!sd_sacl_nonempty(sd, &sacl))
     return FALSE;
+
+  PACCESS_TOKEN token = subject ? SeQuerySubjectContextToken(subject) : nullptr;
+  if (!SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_HARD_LINK, granted, !granted,
+                                  token))
+    return FALSE;
+  if (!token)
+    return TRUE;
+
+  BOOLEAN audit = FALSE;
+  BOOLEAN alarm = FALSE;
+  SeExamineSacl(sacl, nullptr, token, SEP_FILE_WRITE_ATTRIBUTES_, granted,
+                &audit, &alarm);
+  return audit;
 }
 
-BOOLEAN NTAPI SeAuditingAnyFileEventsWithContextEx(PSECURITY_DESCRIPTOR sd, PSECURITY_SUBJECT_CONTEXT subject,
-                                                   PBOOLEAN staging)
+BOOLEAN NTAPI SeAuditingFileEventsWithContextEx(
+  BOOLEAN granted, PSECURITY_DESCRIPTOR sd, PSECURITY_SUBJECT_CONTEXT subject,
+  PBOOLEAN staging)
 {
-    if (staging)
-        *staging = FALSE;
+  if (staging)
+    *staging = FALSE;
+  PACL sacl = nullptr;
+  if (!sd_sacl_nonempty(sd, &sacl))
     return FALSE;
+
+  PACCESS_TOKEN token = subject ? SeQuerySubjectContextToken(subject) : nullptr;
+  return SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_FILE_SYSTEM, granted,
+                                    !granted, token);
 }
 
-BOOLEAN NTAPI SeAuditingWithTokenForSubcategory(ULONG subcategory, PACCESS_TOKEN token)
+BOOLEAN NTAPI SeAuditingAnyFileEventsWithContextEx(
+  PSECURITY_DESCRIPTOR sd, PSECURITY_SUBJECT_CONTEXT subject, PBOOLEAN staging)
 {
+  if (staging)
+    *staging = FALSE;
+  PACL sacl = nullptr;
+  if (!sd_sacl_nonempty(sd, &sacl))
     return FALSE;
+
+  PACCESS_TOKEN token = subject ? SeQuerySubjectContextToken(subject) : nullptr;
+  return SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_FILE_SYSTEM, TRUE, TRUE,
+                                    token);
 }
 
-void NTAPI SeAuditHardLinkCreationWithTransaction(PUNICODE_STRING file, PUNICODE_STRING link, BOOLEAN success,
+BOOLEAN NTAPI SeAuditingWithTokenForSubcategory(ULONG subcategory,
+                                                PACCESS_TOKEN token)
+{
+  if (subcategory < 100u || subcategory > 159u)
+    return FALSE;
+  return SepAuditSubcategoryEnabled(subcategory, TRUE, TRUE, token);
+}
+
+void NTAPI SeAuditHardLinkCreationWithTransaction(PUNICODE_STRING file,
+                                                  PUNICODE_STRING link,
+                                                  BOOLEAN success,
                                                   const GUID *transaction)
 {
+  if (!file || !link)
+    return;
+  if (!SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_HARD_LINK, success, !success,
+                                  nullptr))
+    return;
+  SepAuditRecordEvent(SEP_AUDIT_SUBCAT_HARD_LINK, 0x1237u, success,
+                      file->Buffer, nullptr, transaction, link->Length);
 }
 
-void NTAPI SeAuditHardLinkCreation(PUNICODE_STRING file, PUNICODE_STRING link, BOOLEAN success)
+void NTAPI SeAuditHardLinkCreation(PUNICODE_STRING file, PUNICODE_STRING link,
+                                   BOOLEAN success)
 {
+  SeAuditHardLinkCreationWithTransaction(file, link, success, nullptr);
 }
 
-void NTAPI SeDeleteObjectAuditAlarmWithTransaction(PVOID object, HANDLE handle, const GUID *transaction)
+void NTAPI SeDeleteObjectAuditAlarmWithTransaction(PVOID object, HANDLE handle,
+                                                   const GUID *transaction)
 {
+  if (!object && !handle)
+    return;
+  if (!SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_HANDLE_MANIP, TRUE, FALSE,
+                                  nullptr))
+    return;
+
+  SECURITY_SUBJECT_CONTEXT subject = {};
+  SeCaptureSubjectContext(&subject);
+  PACCESS_TOKEN token = SeQuerySubjectContextToken(&subject);
+  if (SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_HANDLE_MANIP, TRUE, FALSE,
+                                 token)) {
+    SepAuditRecordEvent(SEP_AUDIT_SUBCAT_HANDLE_MANIP, 0x1234u, TRUE, object,
+                        handle, transaction, 0);
+  }
+  SeReleaseSubjectContext(&subject);
 }
 
 void NTAPI SeDeleteObjectAuditAlarm(PVOID object, HANDLE handle)
 {
+  SeDeleteObjectAuditAlarmWithTransaction(object, handle, nullptr);
 }
 
-void NTAPI SeAuditTransactionStateChange(const GUID *transaction, const GUID *resource_manager, ULONG state)
+void NTAPI SeAuditTransactionStateChange(const GUID *transaction,
+                                         const GUID *resource_manager,
+                                         ULONG state)
 {
+  if (!transaction)
+    return;
+  if (!SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_OTHER_OBJECT, TRUE, FALSE,
+                                  nullptr))
+    return;
+  SepAuditRecordEvent(SEP_AUDIT_SUBCAT_OTHER_OBJECT, 0x137Fu, TRUE,
+                      (PVOID)resource_manager, nullptr, transaction, state);
 }
 
-void NTAPI SeOpenObjectForDeleteAuditAlarmWithTransaction(PUNICODE_STRING type, PVOID object, PUNICODE_STRING name,
-                                                          PSECURITY_DESCRIPTOR sd, PACCESS_STATE state,
-                                                          BOOLEAN created, BOOLEAN granted, KPROCESSOR_MODE mode,
-                                                          const GUID *transaction, PBOOLEAN generate_on_close)
+static void open_object_audit_alarm(PUNICODE_STRING type, PVOID object,
+                                    PUNICODE_STRING name,
+                                    PSECURITY_DESCRIPTOR sd,
+                                    PACCESS_STATE state, BOOLEAN created,
+                                    BOOLEAN granted, KPROCESSOR_MODE mode,
+                                    const GUID *transaction,
+                                    PBOOLEAN generate_on_close,
+                                    BOOLEAN for_delete)
 {
+  (void)type;
+  (void)name;
+  (void)created;
+  if (generate_on_close)
+    *generate_on_close = FALSE;
+  if (mode == KernelMode || !state)
+    return;
+
+  PACCESS_TOKEN token =
+    SeQuerySubjectContextToken(&state->SubjectSecurityContext);
+  if (!SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_HANDLE_MANIP, granted,
+                                  !granted, token))
+    return;
+
+  PACL sacl = nullptr;
+  if (!sd_sacl_nonempty(sd, &sacl) || !token)
+    return;
+
+  ACCESS_MASK mask = state->OriginalDesiredAccess;
+  if (for_delete)
+    mask |= SEP_DELETE_ACCESS_;
+
+  BOOLEAN audit = FALSE;
+  BOOLEAN alarm = FALSE;
+  SeExamineSacl(sacl, nullptr, token, mask, granted, &audit, &alarm);
+  if (!audit)
+    return;
+
+  SepAuditRecordEvent(SEP_AUDIT_SUBCAT_HANDLE_MANIP,
+                      for_delete ? 0x1233u : 0x1230u, granted, object, nullptr,
+                      transaction, mask);
+  if (granted && generate_on_close) {
+    *generate_on_close = TRUE;
+    state->GenerateOnClose = TRUE;
+  }
 }
 
-void NTAPI SeOpenObjectForDeleteAuditAlarm(PUNICODE_STRING type, PVOID object, PUNICODE_STRING name,
-                                           PSECURITY_DESCRIPTOR sd, PACCESS_STATE state, BOOLEAN created,
-                                           BOOLEAN granted, KPROCESSOR_MODE mode, PBOOLEAN generate_on_close)
+void NTAPI SeOpenObjectForDeleteAuditAlarmWithTransaction(
+  PUNICODE_STRING type, PVOID object, PUNICODE_STRING name,
+  PSECURITY_DESCRIPTOR sd, PACCESS_STATE state, BOOLEAN created,
+  BOOLEAN granted, KPROCESSOR_MODE mode, const GUID *transaction,
+  PBOOLEAN generate_on_close)
 {
+  open_object_audit_alarm(type, object, name, sd, state, created, granted, mode,
+                          transaction, generate_on_close, TRUE);
 }
 
-void NTAPI SeOpenObjectAuditAlarmWithTransaction(PUNICODE_STRING type, PVOID object, PUNICODE_STRING name,
-                                                 PSECURITY_DESCRIPTOR sd, PACCESS_STATE state, BOOLEAN created,
-                                                 BOOLEAN granted, KPROCESSOR_MODE mode, const GUID *transaction,
-                                                 PBOOLEAN generate_on_close)
+void NTAPI SeOpenObjectForDeleteAuditAlarm(
+  PUNICODE_STRING type, PVOID object, PUNICODE_STRING name,
+  PSECURITY_DESCRIPTOR sd, PACCESS_STATE state, BOOLEAN created,
+  BOOLEAN granted, KPROCESSOR_MODE mode, PBOOLEAN generate_on_close)
 {
+  if (mode == KernelMode) {
+    if (generate_on_close)
+      *generate_on_close = FALSE;
+    return;
+  }
+  SeOpenObjectForDeleteAuditAlarmWithTransaction(
+    type, object, name, sd, state, created, granted, mode, nullptr,
+    generate_on_close);
 }
 
-/*
- * the access filter and trust label aces of a descriptor narrow what a token may be granted; mime's tokens carry no
- * trust level and its descriptors no filters, so the access state stays as it is and the parent need not be asked.
- */
-void NTAPI SeAdjustAccessStateForAccessConstraints(PVOID object_type, PSECURITY_DESCRIPTOR sd, PACCESS_STATE state)
+void NTAPI SeOpenObjectAuditAlarmWithTransaction(
+  PUNICODE_STRING type, PVOID object, PUNICODE_STRING name,
+  PSECURITY_DESCRIPTOR sd, PACCESS_STATE state, BOOLEAN created,
+  BOOLEAN granted, KPROCESSOR_MODE mode, const GUID *transaction,
+  PBOOLEAN generate_on_close)
 {
+  open_object_audit_alarm(type, object, name, sd, state, created, granted, mode,
+                          transaction, generate_on_close, FALSE);
+}
+
+void NTAPI SeAdjustAccessStateForAccessConstraints(PVOID object_type,
+                                                   PSECURITY_DESCRIPTOR sd,
+                                                   PACCESS_STATE state)
+{
+  (void)object_type;
+  if (!state || !sd)
+    return;
+
+  ULONG flags = state->Flags;
+  if (!(flags & (TOKEN_HAS_BACKUP_PRIVILEGE | TOKEN_HAS_RESTORE_PRIVILEGE)))
+    return;
+
+  PACL sacl = nullptr;
+  if (!sd_sacl_nonempty(sd, &sacl))
+    return;
+
+  ACCESS_MASK trust_mask = ~(ACCESS_MASK)0;
+  const UCHAR *ace = (const UCHAR *)(sacl + 1);
+  for (ULONG i = 0; i < sacl->AceCount; i++) {
+    USHORT ace_size = *(const USHORT *)(ace + 2);
+    if (ace_size < 8)
+      break;
+    UCHAR ace_type = ace[0];
+    UCHAR ace_flags = ace[1];
+    if (!(ace_flags & INHERIT_ONLY_ACE) &&
+        (ace_type == SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE_ ||
+         ace_type == SYSTEM_ACCESS_FILTER_ACE_TYPE_)) {
+      trust_mask &= *(const ULONG *)(ace + 4);
+    }
+    ace += ace_size;
+  }
+
+  if (trust_mask == ~(ACCESS_MASK)0)
+    return;
+
+  ACCESS_MASK disallowed = ~trust_mask;
+  ACCESS_MASK strip = 0;
+  if (flags & TOKEN_HAS_BACKUP_PRIVILEGE)
+    strip |= SEP_BACKUP_FILE_MASK_ & disallowed;
+  if (flags & TOKEN_HAS_RESTORE_PRIVILEGE)
+    strip |= SEP_RESTORE_FILE_MASK_ & disallowed;
+
+  ACCESS_MASK removed = state->PreviouslyGrantedAccess & strip;
+  if (removed) {
+    state->PreviouslyGrantedAccess &= ~removed;
+    state->RemainingDesiredAccess |= removed & state->OriginalDesiredAccess;
+  }
 }
 
 BOOLEAN NTAPI SeShouldCheckForAccessRightsFromParent(PVOID object_type, PSECURITY_DESCRIPTOR sd, PACCESS_STATE state)
@@ -564,21 +770,297 @@ void NTAPI SeExamineSacl(PACL sacl, PACL resource_sacl, PACCESS_TOKEN token, ACC
     }
 }
 
-/*
- * security attributes set on a token by a driver. mime's tokens carry only the attribute of their process, made as
- * they are queried, and no store for others, so a driver cannot add any.
- */
-NTSTATUS NTAPI SeSetSecurityAttributesToken(HANDLE token, KPROCESSOR_MODE mode, PVOID information, ULONG length)
+NTSTATUS SepSetSecurityAttributesToken(PTOKEN token, KPROCESSOR_MODE mode,
+                                       BOOLEAN singleton, PVOID info,
+                                       ULONG length, PBOOLEAN set_singleton);
+
+NTSTATUS NTAPI SeSetSecurityAttributesTokenEx(
+  HANDLE token, KPROCESSOR_MODE mode, PVOID reserved, BOOLEAN singleton,
+  PVOID information, ULONG length, PBOOLEAN set_singleton)
 {
-    return STATUS_NOT_SUPPORTED;
+  if (set_singleton)
+    *set_singleton = FALSE;
+  if (reserved || !information)
+    return STATUS_INVALID_PARAMETER;
+  if (length < sizeof(PVOID) * 2)
+    return STATUS_INFO_LENGTH_MISMATCH;
+  if (mode == UserMode && !SepSinglePrivilegeCheck(SE_TCB_PRIVILEGE, mode))
+    return STATUS_PRIVILEGE_NOT_HELD;
+
+  PTOKEN t = nullptr;
+  ACCESS_MASK granted = 0;
+  NTSTATUS status =
+    ObReferenceHandle(token, SeTokenObjectType, mode, (PVOID *)&t, &granted);
+  if (!NT_SUCCESS(status))
+    return status;
+  if (mode == UserMode && !(granted & TOKEN_ADJUST_DEFAULT)) {
+    ObDereferenceObject(t);
+    return STATUS_ACCESS_DENIED;
+  }
+
+  status = SepSetSecurityAttributesToken(t, mode, singleton, information,
+                                         length, set_singleton);
+  ObDereferenceObject(t);
+  return status;
 }
 
-NTSTATUS NTAPI SeSetSecurityAttributesTokenEx(HANDLE token, KPROCESSOR_MODE mode, PVOID reserved, BOOLEAN singleton,
-                                              PVOID information, ULONG length, PBOOLEAN set_singleton)
+NTSTATUS NTAPI SeSetSecurityAttributesToken(HANDLE token, KPROCESSOR_MODE mode,
+                                            PVOID information, ULONG length)
 {
-    if (reserved)
-        return STATUS_INVALID_PARAMETER;
-    if (set_singleton)
-        *set_singleton = FALSE;
-    return STATUS_NOT_SUPPORTED;
+  return SeSetSecurityAttributesTokenEx(token, mode, nullptr, FALSE,
+                                        information, length, nullptr);
+}
+
+static UCHAR g_se_il_signing_policy[64];
+PVOID SeILSigningPolicyPtr = g_se_il_signing_policy;
+
+void NTAPI SeAdjustAccessStateForTrustLabel(PVOID object_type,
+                                            PSECURITY_DESCRIPTOR sd,
+                                            PACCESS_STATE state)
+{
+  (void)object_type;
+  if (!state || !sd)
+    return;
+
+  ULONG flags = state->Flags;
+  if (!(flags & (TOKEN_HAS_BACKUP_PRIVILEGE | TOKEN_HAS_RESTORE_PRIVILEGE)))
+    return;
+
+  PACL sacl = nullptr;
+  if (!sd_sacl_nonempty(sd, &sacl))
+    return;
+
+  ACCESS_MASK trust_mask = ~(ACCESS_MASK)0;
+  const UCHAR *ace = (const UCHAR *)(sacl + 1);
+  for (ULONG i = 0; i < sacl->AceCount; i++) {
+    USHORT ace_size = *(const USHORT *)(ace + 2);
+    if (ace_size < 8)
+      break;
+    UCHAR ace_type = ace[0];
+    UCHAR ace_flags = ace[1];
+    if (!(ace_flags & INHERIT_ONLY_ACE) &&
+        ace_type == SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE_) {
+      trust_mask &= *(const ULONG *)(ace + 4);
+    }
+    ace += ace_size;
+  }
+
+  if (trust_mask == ~(ACCESS_MASK)0)
+    return;
+
+  ACCESS_MASK disallowed = ~trust_mask;
+  ACCESS_MASK strip = 0;
+  if (flags & TOKEN_HAS_BACKUP_PRIVILEGE)
+    strip |= SEP_BACKUP_FILE_MASK_ & disallowed;
+  if (flags & TOKEN_HAS_RESTORE_PRIVILEGE)
+    strip |= SEP_RESTORE_FILE_MASK_ & disallowed;
+
+  ACCESS_MASK removed = state->PreviouslyGrantedAccess & strip;
+  if (removed) {
+    state->PreviouslyGrantedAccess &= ~removed;
+    state->RemainingDesiredAccess |= removed & state->OriginalDesiredAccess;
+  }
+}
+
+BOOLEAN NTAPI SeAuditingAnyFileEventsWithContext(
+  PSECURITY_DESCRIPTOR sd, PSECURITY_SUBJECT_CONTEXT subject)
+{
+  return SeAuditingAnyFileEventsWithContextEx(sd, subject, nullptr);
+}
+
+BOOLEAN NTAPI SeAuditingFileEvents(BOOLEAN access_granted,
+                                   PSECURITY_DESCRIPTOR sd)
+{
+  PACL sacl = nullptr;
+  if (!sd_sacl_nonempty(sd, &sacl))
+    return FALSE;
+
+  return SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_FILE_SYSTEM,
+                                    access_granted, !access_granted, nullptr);
+}
+
+BOOLEAN NTAPI SeAuditingFileEventsWithContext(
+  BOOLEAN access_granted, PSECURITY_DESCRIPTOR sd,
+  PSECURITY_SUBJECT_CONTEXT subject)
+{
+  return SeAuditingFileEventsWithContextEx(access_granted, sd, subject,
+                                           nullptr);
+}
+
+BOOLEAN NTAPI SeAuditingFileOrGlobalEvents(
+  BOOLEAN access_granted, PSECURITY_DESCRIPTOR sd,
+  PSECURITY_SUBJECT_CONTEXT subject)
+{
+  if (SeAuditingFileEventsWithContextEx(access_granted, sd, subject, nullptr))
+    return TRUE;
+
+  PACCESS_TOKEN token = subject ? SeQuerySubjectContextToken(subject) : nullptr;
+  return SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_HANDLE_MANIP,
+                                    access_granted, !access_granted, token);
+}
+
+BOOLEAN NTAPI SeAuditingHardLinkEvents(BOOLEAN access_granted,
+                                       PSECURITY_DESCRIPTOR sd)
+{
+  PACL sacl = nullptr;
+  if (!sd_sacl_nonempty(sd, &sacl))
+    return FALSE;
+
+  return SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_HARD_LINK, access_granted,
+                                    !access_granted, nullptr);
+}
+
+void NTAPI SeSetAccessStateGenericMapping(PACCESS_STATE state,
+                                          PGENERIC_MAPPING mapping)
+{
+  if (!state || !state->AuxData || !mapping)
+    return;
+
+  ((PAUX_ACCESS_DATA)state->AuxData)->GenericMapping = *mapping;
+}
+
+#define STATUS_SECUREBOOT_POLICY_NOT_FOUND_ ((NTSTATUS)0xC0EB0006L)
+#define STATUS_SECUREBOOT_POLICY_NOT_SIGNED_ ((NTSTATUS)0x80430006L)
+
+typedef struct _SEP_SB_MANIFEST {
+  ULONG Version;
+  ULONG HashCount;
+  UCHAR (*Hashes)[32];
+} SEP_SB_MANIFEST;
+
+typedef struct _SEP_SB_POLICY_VALUE {
+  GUID Publisher;
+  UNICODE_STRING Name;
+  ULONG Type;
+  ULONG Length;
+  PVOID Data;
+} SEP_SB_POLICY_VALUE;
+
+typedef struct _SEP_SB_POLICY {
+  ULONG Count;
+  SEP_SB_POLICY_VALUE *Values;
+} SEP_SB_POLICY;
+
+static SEP_SB_MANIFEST *volatile g_sb_manifest;
+static SEP_SB_POLICY *volatile g_sb_policy;
+
+NTSTATUS NTAPI SeQuerySecureBootPlatformManifest(PVOID hash_buf, ULONG hash_len)
+{
+  SEP_SB_MANIFEST *manifest =
+    __atomic_load_n(&g_sb_manifest, __ATOMIC_ACQUIRE);
+  if (!manifest)
+    return STATUS_SECUREBOOT_POLICY_NOT_FOUND_;
+
+  if (!hash_buf)
+    return STATUS_NOT_FOUND;
+
+  if (hash_len != 32u)
+    return STATUS_INVALID_PARAMETER;
+
+  for (ULONG i = 0; i < manifest->HashCount; i++) {
+    if (memcmp(manifest->Hashes[i], hash_buf, 32u) == 0)
+      return STATUS_SUCCESS;
+  }
+
+  return STATUS_NOT_FOUND;
+}
+
+NTSTATUS NTAPI SeQuerySecureBootPolicyValue(const GUID *publisher,
+                                            PCUNICODE_STRING name,
+                                            ULONG value_type, PVOID buffer,
+                                            ULONG buffer_len,
+                                            PULONG return_len)
+{
+  if (return_len)
+    *return_len = 0;
+
+  SEP_SB_POLICY *policy = __atomic_load_n(&g_sb_policy, __ATOMIC_ACQUIRE);
+  if (!policy)
+    return STATUS_SECUREBOOT_POLICY_NOT_SIGNED_;
+
+  if (!name || !name->Buffer || !return_len)
+    return STATUS_INVALID_PARAMETER;
+
+  for (ULONG i = 0; i < policy->Count; i++) {
+    const SEP_SB_POLICY_VALUE *v = &policy->Values[i];
+    if (publisher && memcmp(&v->Publisher, publisher, sizeof(GUID)) != 0)
+      continue;
+    if (!RtlEqualUnicodeString(&v->Name, name, TRUE))
+      continue;
+    if (v->Type != value_type)
+      return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    *return_len = v->Length;
+    if (!buffer)
+      return STATUS_SUCCESS;
+    if (buffer_len < v->Length)
+      return STATUS_BUFFER_TOO_SMALL;
+
+    memcpy(buffer, v->Data, v->Length);
+    return STATUS_SUCCESS;
+  }
+
+  return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+#define SEP_AC_DBG_MAGIC KI_TAG('S', 'e', 'D', 'c')
+#define SEP_AC_DBG_TAG KI_TAG('S', 'e', 'D', 'g')
+
+typedef struct _SEP_ACCESS_CHECK_DEBUG_CONTEXT {
+  ULONG Magic;
+  LIST_ENTRY Links;
+  HANDLE ProcessId;
+  HANDLE ThreadId;
+  ULONG64 Timestamp;
+  PVOID Parameters;
+} SEP_ACCESS_CHECK_DEBUG_CONTEXT;
+
+static EX_PUSH_LOCK g_ac_dbg_lock;
+static LIST_ENTRY g_ac_dbg_list = {&g_ac_dbg_list, &g_ac_dbg_list};
+
+NTSTATUS NTAPI SeCreateAndRegisterAccessCheckDebugContext(PVOID params,
+                                                          PVOID *context_out)
+{
+  if (!context_out)
+    return STATUS_INVALID_PARAMETER;
+
+  *context_out = nullptr;
+  SEP_ACCESS_CHECK_DEBUG_CONTEXT *ctx =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ctx), SEP_AC_DBG_TAG);
+  if (!ctx)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  PEPROCESS proc = PsCurrentProcess();
+  PETHREAD thr = PsCurrentThread();
+  ctx->Magic = SEP_AC_DBG_MAGIC;
+  ctx->ProcessId = proc ? proc->UniqueProcessId : nullptr;
+  ctx->ThreadId = thr ? thr->Cid.UniqueThread : nullptr;
+  ctx->Timestamp = KeQueryInterruptTime();
+  ctx->Parameters = params;
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_ac_dbg_lock);
+  InsertTailList(&g_ac_dbg_list, &ctx->Links);
+  ExfReleasePushLockExclusive(&g_ac_dbg_lock);
+  KeLeaveCriticalRegion();
+
+  *context_out = ctx;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI SeUnRegisterAndFreeAccessCheckDebugContext(PVOID context)
+{
+  SEP_ACCESS_CHECK_DEBUG_CONTEXT *ctx = context;
+  if (!ctx || ctx->Magic != SEP_AC_DBG_MAGIC)
+    return STATUS_INVALID_PARAMETER;
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_ac_dbg_lock);
+  RemoveEntryList(&ctx->Links);
+  ctx->Magic = 0;
+  ExfReleasePushLockExclusive(&g_ac_dbg_lock);
+  KeLeaveCriticalRegion();
+
+  ExFreePoolWithTag(ctx, SEP_AC_DBG_TAG);
+  return STATUS_SUCCESS;
 }

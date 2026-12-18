@@ -577,3 +577,35 @@ void NTAPI EtwpReenableStackWalkApc(ULONG previous)
     volatile LONG *flags = (volatile LONG *)((PUCHAR)KiCurrentThread() + KTHREAD_THREAD_FLAGS);
     __atomic_fetch_and(flags, (LONG)((previous << THREAD_FLAGS_STACK_WALK_SHIFT) | 0x7FFFFF), __ATOMIC_ACQ_REL);
 }
+
+NTSTATUS NTAPI EtwWriteStartScenario(REGHANDLE handle,
+                                     PCEVENT_DESCRIPTOR descriptor,
+                                     PGUID activity_id, ULONG count,
+                                     PEVENT_DATA_DESCRIPTOR data)
+{
+  if (!descriptor)
+    return STATUS_INVALID_PARAMETER;
+  if (activity_id) {
+    BOOLEAN zero = TRUE;
+    const ULONG *w = (const ULONG *)activity_id;
+    for (ULONG i = 0; i < 4u; i++) {
+      if (w[i])
+        zero = FALSE;
+    }
+    if (zero)
+      create_activity(activity_id);
+  }
+  return EtwWriteEx(handle, descriptor, 0, 0, activity_id, nullptr, count,
+                    data);
+}
+
+NTSTATUS NTAPI EtwWriteEndScenario(REGHANDLE handle,
+                                   PCEVENT_DESCRIPTOR descriptor,
+                                   PGUID activity_id, ULONG count,
+                                   PEVENT_DATA_DESCRIPTOR data)
+{
+  if (!descriptor)
+    return STATUS_INVALID_PARAMETER;
+  return EtwWriteEx(handle, descriptor, 0, 0, activity_id, nullptr, count,
+                    data);
+}

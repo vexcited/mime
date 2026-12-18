@@ -11,10 +11,14 @@
  * pages start as demand zero. images of the system files are built once and cached.
  */
 #include "../ntos.h"
+#include "../se/se.h"
 #include <mime/ntrtlsec.h>
 
 #ifndef STATUS_MAPPED_ALIGNMENT
 #define STATUS_MAPPED_ALIGNMENT ((NTSTATUS)0xC0000220L)
+#endif
+#ifndef STATUS_SECTION_NOT_EXTENDED
+#define STATUS_SECTION_NOT_EXTENDED ((NTSTATUS)0xC0000087L)
 #endif
 #ifndef SEC_IMAGE_NO_EXECUTE
 #define SEC_IMAGE_NO_EXECUTE 0x11000000u
@@ -2461,6 +2465,143 @@ NTSTATUS NTAPI ZwCreateSection(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRI
     return status;
 }
 
+NTSTATUS NTAPI NtCreateSectionEx(PHANDLE handle, ACCESS_MASK access,
+                                 POBJECT_ATTRIBUTES attributes,
+                                 PLARGE_INTEGER maximum_size, ULONG protect,
+                                 ULONG allocation, HANDLE file_handle,
+                                 PMEM_EXTENDED_PARAMETER parameters,
+                                 ULONG count)
+{
+  MI_EXTENDED ext;
+  NTSTATUS status = MiCaptureExtendedParameters(
+      parameters, count, 0x3A, KeGetPreviousMode() == UserMode, &ext);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  if (ext.Node > 1 || (ext.Attributes & ~0x0000003Full))
+    return STATUS_INVALID_PARAMETER;
+
+  if ((allocation & SEC_LARGE_PAGES) || (ext.Attributes & 0x04)) {
+    if (!SepSinglePrivilegeCheck(4 /* SE_LOCK_MEMORY_PRIVILEGE */,
+                                 KeGetPreviousMode()))
+      return STATUS_PRIVILEGE_NOT_HELD;
+    allocation &= ~(ULONG)SEC_LARGE_PAGES;
+  }
+
+  return NtCreateSection(handle, access, attributes, maximum_size, protect,
+                         allocation, file_handle);
+}
+
+NTSTATUS NTAPI NtExtendSection(HANDLE section_handle,
+                               PLARGE_INTEGER new_section_size)
+{
+  if (!new_section_size)
+    return STATUS_INVALID_PARAMETER;
+
+  LARGE_INTEGER req;
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (mode == UserMode) {
+    if (!NT_SUCCESS(KiCopyFromUser(&req, new_section_size, sizeof(req))))
+      return STATUS_ACCESS_VIOLATION;
+  }
+  else {
+    req = *new_section_size;
+  }
+
+  if (req.QuadPart <= 0)
+    return STATUS_INVALID_PARAMETER;
+
+  PSECTION section;
+  NTSTATUS status = ObReferenceHandleFor(section_handle, SECTION_EXTEND_SIZE,
+                                         MmSectionType, mode, &section);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  if (section->Flags & SEC_IMAGE) {
+    ObDereferenceObject(section);
+    return STATUS_SECTION_NOT_EXTENDED;
+  }
+
+  ULONG64 target = (ULONG64)req.QuadPart;
+  ULONG64 aligned = (target + PAGE_SIZE - 1) & ~(ULONG64)(PAGE_SIZE - 1);
+  if (aligned < target) {
+    ObDereferenceObject(section);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  static EX_PUSH_LOCK extend_lock;
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&extend_lock);
+  if (aligned <= section->Size) {
+    req.QuadPart = (LONGLONG)section->Size;
+    ExfReleasePushLockExclusive(&extend_lock);
+    KeLeaveCriticalRegion();
+    ObDereferenceObject(section);
+    if (mode == UserMode)
+      return KiCopyToUser(new_section_size, &req, sizeof(req));
+    *new_section_size = req;
+    return STATUS_SUCCESS;
+  }
+
+  ULONG new_pages = (ULONG)(aligned >> PAGE_SHIFT);
+  if (new_pages > section->PageCount) {
+    PULONG64 pages = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                     (SIZE_T)new_pages * sizeof(ULONG64),
+                                     KI_TAG('M', 'm', 'S', 'p'));
+    if (!pages) {
+      ExfReleasePushLockExclusive(&extend_lock);
+      KeLeaveCriticalRegion();
+      ObDereferenceObject(section);
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memset(pages, 0, (SIZE_T)new_pages * sizeof(ULONG64));
+    if (section->Pages && section->PageCount) {
+      memcpy(pages, section->Pages,
+             (SIZE_T)section->PageCount * sizeof(ULONG64));
+    }
+
+    PULONG64 hashes = nullptr;
+    if (section->PageHash) {
+      hashes = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                               (SIZE_T)new_pages * sizeof(ULONG64),
+                               KI_TAG('M', 'm', 'P', 'h'));
+      if (!hashes) {
+        ExFreePool(pages);
+        ExfReleasePushLockExclusive(&extend_lock);
+        KeLeaveCriticalRegion();
+        ObDereferenceObject(section);
+        return STATUS_INSUFFICIENT_RESOURCES;
+      }
+      memset(hashes, 0, (SIZE_T)new_pages * sizeof(ULONG64));
+      memcpy(hashes, section->PageHash,
+             (SIZE_T)section->PageCount * sizeof(ULONG64));
+    }
+
+    if (section->Pages)
+      ExFreePool(section->Pages);
+    section->Pages = pages;
+    if (hashes) {
+      ExFreePool(section->PageHash);
+      section->PageHash = hashes;
+    }
+    section->PageCount = new_pages;
+  }
+
+  section->Size = aligned;
+  section->WinSizeOfSection = aligned;
+  section->Segment.SizeOfSegment = aligned;
+  section->Segment.TotalNumberOfPtes = section->PageCount;
+  req.QuadPart = (LONGLONG)section->Size;
+  ExfReleasePushLockExclusive(&extend_lock);
+  KeLeaveCriticalRegion();
+  ObDereferenceObject(section);
+
+  if (mode == UserMode)
+    return KiCopyToUser(new_section_size, &req, sizeof(req));
+  *new_section_size = req;
+  return STATUS_SUCCESS;
+}
+
 NTSTATUS NTAPI NtOpenSection(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes)
 {
     if (KeGetPreviousMode() == UserMode) {
@@ -2601,8 +2742,18 @@ NTSTATUS NTAPI NtMapViewOfSectionEx(HANDLE section_handle, HANDLE process_handle
         status = STATUS_INVALID_PARAMETER;
     /* the bit of MEM_ROTATE says of an image that a base other than its own is fine, which the loader always passes. */
     BOOLEAN image = (section->Flags & SEC_IMAGE) != 0;
-    if (NT_SUCCESS(status) && (allocation_type & (MEM_LARGE_PAGES | (image ? 0 : MEM_ROTATE))))
-        status = STATUS_NOT_SUPPORTED;
+    if (NT_SUCCESS(status) && !image && (allocation_type & MEM_ROTATE))
+      status = STATUS_INVALID_PARAMETER_6;
+    if (NT_SUCCESS(status) && (allocation_type & MEM_LARGE_PAGES)) {
+      if (!SepSinglePrivilegeCheck(4 /* SE_LOCK_MEMORY_PRIVILEGE */,
+                                   KeGetPreviousMode()))
+        status = STATUS_PRIVILEGE_NOT_HELD;
+      else if ((vs && (vs & 0x1FFFFFull)) ||
+               (off.QuadPart && (off.QuadPart & 0x1FFFFFll)))
+        status = STATUS_INVALID_PARAMETER;
+      else
+        allocation_type &= ~(ULONG)MEM_LARGE_PAGES;
+    }
     if (NT_SUCCESS(status) && !view_protection_fits(section, protect & ~(ULONG)PAGE_TARGETS_INVALID))
         status = STATUS_SECTION_PROTECTION;
     ext.AsSection = !(allocation_type & MEM_DIFFERENT_IMAGE_BASE_OK);
@@ -2911,4 +3062,92 @@ NTSTATUS NTAPI MmMapViewOfSection(PVOID section, PEPROCESS process, PVOID *base,
     }
     ObCloseHandle(section_handle, KernelMode);
     return status;
+}
+
+NTSTATUS NTAPI MmCommitSessionMappedView(PVOID mapped_address, SIZE_T view_size)
+{
+  if (!mapped_address || !view_size)
+    return STATUS_INVALID_PARAMETER;
+
+  ULONG_PTR start = (ULONG_PTR)mapped_address;
+  ULONG_PTR end = start + view_size;
+  if (end < start)
+    return STATUS_INVALID_PARAMETER;
+
+  PSECTION found = nullptr;
+  ULONG_PTR view_start = 0;
+  ULONG_PTR view_end = 0;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_system_views_lock, &irql);
+  for (SYSTEM_VIEW *v = g_system_views; v; v = v->Next) {
+    ULONG_PTR vs = (ULONG_PTR)v->Base;
+    ULONG_PTR ve = vs + (v->Pages << PAGE_SHIFT);
+    if (start >= vs && start < ve) {
+      found = v->Section;
+      view_start = vs;
+      view_end = ve;
+      ObReferenceObject(found);
+      break;
+    }
+  }
+  KeReleaseSpinLock(&g_system_views_lock, irql);
+
+  if (found) {
+    if (end > view_end) {
+      ObDereferenceObject(found);
+      return STATUS_INVALID_PARAMETER;
+    }
+
+    ULONG first = (ULONG)((start - view_start) >> PAGE_SHIFT);
+    ULONG last = (ULONG)(((end - 1) - view_start) >> PAGE_SHIFT);
+    for (ULONG i = first; i <= last && i < found->PageCount; i++) {
+      if (!MiSectionPage(found, i)) {
+        ObDereferenceObject(found);
+        return STATUS_INSUFFICIENT_RESOURCES;
+      }
+    }
+
+    ObDereferenceObject(found);
+    return STATUS_SUCCESS;
+  }
+
+  ULONG_PTR aligned = start & ~(ULONG_PTR)(PAGE_SIZE - 1);
+  if (aligned <= 0x7FFFFFFEFFFFull)
+    return STATUS_INVALID_PARAMETER;
+
+  for (ULONG_PTR va = aligned; va < end; va += PAGE_SIZE) {
+    if (!(MiReadPte(MiKernelRoot(), va) & MM_PTE_VALID))
+      return STATUS_CONFLICTING_ADDRESSES;
+  }
+
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MmMapViewInSessionSpaceEx(PVOID section, PVOID *mapped_base,
+                                         PSIZE_T view_size,
+                                         PLARGE_INTEGER section_offset,
+                                         PULONG64 flags)
+{
+  if (!section || !mapped_base || !view_size)
+    return STATUS_INVALID_PARAMETER;
+
+  PVOID view = nullptr;
+  SIZE_T whole = 0;
+  NTSTATUS status = MmMapViewInSystemSpace(section, &view, &whole);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ULONG64 at = section_offset ? (ULONG64)section_offset->QuadPart : 0;
+  if ((at & (PAGE_SIZE - 1)) || at > whole ||
+      (*view_size && *view_size > whole - at)) {
+    MmUnmapViewInSystemSpace(view);
+    return (NTSTATUS)0xC000001FL;
+  }
+
+  *mapped_base = (PUCHAR)view + at;
+  if (!*view_size)
+    *view_size = whole - (SIZE_T)at;
+  (void)flags;
+  return STATUS_SUCCESS;
 }

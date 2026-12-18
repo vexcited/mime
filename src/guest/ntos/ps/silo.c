@@ -28,11 +28,77 @@ typedef struct _SERVERSILO_MONITOR {
     SILO_MONITOR_TERMINATE_CALLBACK Terminate;
 } SERVERSILO_MONITOR;
 
-/* a slot holds a context's data address, its low bit set when the context is permanent. */
+typedef struct _SILO_INFO {
+  struct _SILO_INFO *Next;
+  PESILO Silo;
+  PESILO Parent;
+  ULONG Identifier;
+  ULONG ServiceSessionId;
+  BOOLEAN IsServerSilo;
+  GUID ContainerId;
+  volatile LONG HardRefCount;
+  volatile LONG Terminated;
+  NTSTATUS TerminationStatus;
+  UNICODE_STRING Name;
+} SILO_INFO;
+
+KI_PAGEDATA POBJECT_TYPE PsSiloContextNonPagedType;
+KI_PAGEDATA POBJECT_TYPE PsSiloContextPagedType;
+
+static const UNICODE_STRING g_host_silo_name =
+  RTL_CONSTANT_STRING(L"PsHostSilo");
+
 static ULONG_PTR g_slots[SILO_SLOTS];
 static UCHAR g_slot_used[SILO_SLOTS];
 static KSPIN_LOCK g_lock;
 static LIST_ENTRY g_monitors = {&g_monitors, &g_monitors};
+static SILO_INFO *g_silos;
+static ULONG g_host_service_session_id;
+
+NTSTATUS PspRegisterSiloInfo(PESILO silo, PESILO parent, ULONG id,
+                             ULONG session_id, BOOLEAN is_server,
+                             const GUID *container_id)
+{
+  if (!silo)
+    return STATUS_INVALID_PARAMETER;
+
+  SILO_INFO *entry =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*entry), SILO_TAG);
+  if (!entry)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  entry->Silo = silo;
+  entry->Parent = parent;
+  entry->Identifier = id;
+  entry->ServiceSessionId = session_id;
+  entry->IsServerSilo = is_server != 0;
+  entry->HardRefCount = 1;
+  entry->Terminated = 0;
+  entry->TerminationStatus = STATUS_SUCCESS;
+  if (container_id)
+    entry->ContainerId = *container_id;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  entry->Next = g_silos;
+  g_silos = entry;
+  KeReleaseSpinLock(&g_lock, irql);
+  return STATUS_SUCCESS;
+}
+
+void PspSetHostServiceSessionId(ULONG session_id)
+{
+  __atomic_store_n(&g_host_service_session_id, session_id, __ATOMIC_RELEASE);
+}
+
+static SILO_INFO *find_silo_locked(PESILO silo)
+{
+  for (SILO_INFO *e = g_silos; e; e = e->Next) {
+    if (e->Silo == silo)
+      return e;
+  }
+  return nullptr;
+}
 
 static SILO_CONTEXT *context_of(PVOID data)
 {
@@ -49,9 +115,45 @@ BOOLEAN NTAPI PsIsHostSilo(PESILO silo)
     return silo == nullptr;
 }
 
+PESILO NTAPI PsGetEffectiveServerSilo(PESILO silo)
+{
+  if (!silo)
+    return nullptr;
+
+  KIRQL irql;
+  PESILO result = nullptr;
+  KeAcquireSpinLock(&g_lock, &irql);
+  for (PESILO cur = silo; cur;) {
+    SILO_INFO *info = find_silo_locked(cur);
+    if (!info)
+      break;
+    if (info->IsServerSilo) {
+      result = info->Silo;
+      break;
+    }
+    cur = info->Parent;
+  }
+  KeReleaseSpinLock(&g_lock, irql);
+  return result;
+}
+
+PESILO NTAPI PsGetProcessServerSilo(PEPROCESS process)
+{
+  if (!process || !process->Job)
+    return nullptr;
+  return PsGetEffectiveServerSilo(process->Job);
+}
+
 PESILO NTAPI PsGetCurrentServerSilo(void)
 {
+  PETHREAD thread = PsCurrentThread();
+  if (!thread)
     return nullptr;
+
+  PESILO attached = thread->AttachedSilo;
+  if (attached && attached != (PESILO)(ULONG_PTR)-3)
+    return PsGetEffectiveServerSilo(attached);
+  return PsGetProcessServerSilo((PEPROCESS)thread->Tcb.Process);
 }
 
 PESILO NTAPI PsGetCurrentSilo(void)
@@ -61,17 +163,20 @@ PESILO NTAPI PsGetCurrentSilo(void)
 
 BOOLEAN NTAPI PsIsCurrentThreadInServerSilo(void)
 {
-    return FALSE;
-}
-
-PESILO NTAPI PsGetEffectiveServerSilo(PESILO silo)
-{
-    return nullptr;
+  return PsGetCurrentServerSilo() != nullptr;
 }
 
 PESILO NTAPI PsGetParentSilo(PVOID job)
 {
+  if (!job)
     return nullptr;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  SILO_INFO *info = find_silo_locked((PESILO)job);
+  PESILO parent = info ? info->Parent : nullptr;
+  KeReleaseSpinLock(&g_lock, irql);
+  return parent;
 }
 
 PESILO NTAPI PsAttachSiloToCurrentThread(PESILO silo)
@@ -87,27 +192,61 @@ void NTAPI PsDetachSiloFromCurrentThread(PESILO previous)
     PsCurrentThread()->AttachedSilo = previous;
 }
 
-PESILO NTAPI PsGetProcessServerSilo(PEPROCESS process)
-{
-    return nullptr;
-}
-
 ULONG NTAPI PsGetSiloIdentifier(PESILO silo)
 {
+  if (!silo)
     return 0;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  SILO_INFO *info = find_silo_locked(silo);
+  ULONG id = info ? info->Identifier : 0;
+  KeReleaseSpinLock(&g_lock, irql);
+  return id;
 }
 
 ULONG NTAPI PsGetServerSiloServiceSessionId(PESILO silo)
 {
-    return 0;
+  if (!silo)
+    return __atomic_load_n(&g_host_service_session_id, __ATOMIC_RELAXED);
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  SILO_INFO *info = find_silo_locked(silo);
+  ULONG session_id = info ? info->ServiceSessionId : g_host_service_session_id;
+  KeReleaseSpinLock(&g_lock, irql);
+  return session_id;
 }
 
-/* a job is a silo only once made one, and mime makes none. */
+const GUID *PspGetSiloContainerId(PESILO silo)
+{
+  if (!silo)
+    return nullptr;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  SILO_INFO *info = find_silo_locked(silo);
+  const GUID *id = info ? &info->ContainerId : nullptr;
+  KeReleaseSpinLock(&g_lock, irql);
+  return id;
+}
+
 NTSTATUS NTAPI PsGetJobSilo(PVOID job, PESILO *silo)
 {
-    if (!job)
-        return STATUS_INVALID_PARAMETER;
+  if (!job || !silo)
+    return STATUS_INVALID_PARAMETER;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  SILO_INFO *info = find_silo_locked((PESILO)job);
+  KeReleaseSpinLock(&g_lock, irql);
+
+  if (!info) {
+    *silo = nullptr;
     return STATUS_NOT_A_SILO_;
+  }
+  *silo = info->Silo;
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI PsAllocSiloContextSlot(ULONG_PTR reserved, PULONG slot)
@@ -342,4 +481,152 @@ void NTAPI PsUnregisterSiloMonitor(PSILO_MONITOR monitor)
         PsDereferenceSiloContext((PVOID)(value & ~(ULONG_PTR)1));
     PsFreeSiloContextSlot(monitor->Slot);
     ExFreePoolWithTag(monitor, SILO_TAG);
+}
+
+NTSTATUS NTAPI PsAcquireSiloHardReference(PESILO silo)
+{
+  if (!silo)
+    return STATUS_SUCCESS;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  SILO_INFO *info = find_silo_locked(silo);
+  if (!info || __atomic_load_n(&info->Terminated, __ATOMIC_ACQUIRE)) {
+    KeReleaseSpinLock(&g_lock, irql);
+    return STATUS_PROCESS_IS_TERMINATING;
+  }
+
+  LONG count = __atomic_load_n(&info->HardRefCount, __ATOMIC_RELAXED);
+  for (;;) {
+    if (count <= 0) {
+      KeReleaseSpinLock(&g_lock, irql);
+      return STATUS_PROCESS_IS_TERMINATING;
+    }
+
+    if (__atomic_compare_exchange_n(&info->HardRefCount, &count, count + 1,
+                                    TRUE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      break;
+  }
+
+  ObReferenceObject(silo);
+  KeReleaseSpinLock(&g_lock, irql);
+  return STATUS_SUCCESS;
+}
+
+void NTAPI PsReleaseSiloHardReference(PESILO silo)
+{
+  if (!silo)
+    return;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  SILO_INFO *info = find_silo_locked(silo);
+  if (info) {
+    LONG count = __atomic_load_n(&info->HardRefCount, __ATOMIC_RELAXED);
+    while (count > 0) {
+      if (__atomic_compare_exchange_n(&info->HardRefCount, &count, count - 1,
+                                      TRUE, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_RELAXED))
+        break;
+    }
+  }
+  KeReleaseSpinLock(&g_lock, irql);
+
+  ObDereferenceObject(silo);
+}
+
+PCUNICODE_STRING NTAPI PsGetCurrentServerSiloName(void)
+{
+  PESILO silo = PsGetCurrentServerSilo();
+  if (!silo)
+    return &g_host_silo_name;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  SILO_INFO *info = find_silo_locked(silo);
+  PCUNICODE_STRING name =
+    (info && info->Name.Length) ? &info->Name : &g_host_silo_name;
+  KeReleaseSpinLock(&g_lock, irql);
+  return name;
+}
+
+PESILO NTAPI PsGetProcessSilo(PEPROCESS process)
+{
+  if (!process || !process->Job)
+    return nullptr;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  SILO_INFO *info = find_silo_locked(process->Job);
+  PESILO silo = info ? info->Silo : nullptr;
+  KeReleaseSpinLock(&g_lock, irql);
+  return silo;
+}
+
+BOOLEAN NTAPI PsIsProcessInAppSilo(PEPROCESS process)
+{
+  PESILO silo = PsGetProcessSilo(process);
+  if (!silo)
+    return FALSE;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  SILO_INFO *info = find_silo_locked(silo);
+  BOOLEAN in_app = info && !info->IsServerSilo;
+  KeReleaseSpinLock(&g_lock, irql);
+  return in_app;
+}
+
+void NTAPI PsTerminateServerSilo(PESILO silo, NTSTATUS status)
+{
+  if (!silo)
+    return;
+
+  SILO_MONITOR_TERMINATE_CALLBACK callbacks[32];
+  ULONG cb_count = 0;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  SILO_INFO *info = find_silo_locked(silo);
+  if (!info || !info->IsServerSilo) {
+    KeReleaseSpinLock(&g_lock, irql);
+    return;
+  }
+
+  LONG already = __atomic_exchange_n(&info->Terminated, 1, __ATOMIC_ACQ_REL);
+  if (already) {
+    KeReleaseSpinLock(&g_lock, irql);
+    return;
+  }
+
+  info->TerminationStatus = status;
+  for (PLIST_ENTRY l = g_monitors.Flink;
+       l != &g_monitors && cb_count < RTL_NUMBER_OF(callbacks); l = l->Flink) {
+    SERVERSILO_MONITOR *m = CONTAINING_RECORD(l, SERVERSILO_MONITOR, Links);
+    if (m->Started && m->Terminate)
+      callbacks[cb_count++] = m->Terminate;
+  }
+  KeReleaseSpinLock(&g_lock, irql);
+
+  for (ULONG i = 0; i < cb_count; i++)
+    callbacks[i](silo);
+
+  PEPROCESS targets[64];
+  ULONG proc_count = 0;
+  ULONG64 disp = KiAcquireDispatcherLock();
+  for (PLIST_ENTRY l = PsActiveProcessList()->Flink;
+       l != PsActiveProcessList() && proc_count < RTL_NUMBER_OF(targets);
+       l = l->Flink) {
+    PEPROCESS p = CONTAINING_RECORD(l, EPROCESS, ActiveProcessLinks);
+    if (p->Job == silo && !p->SystemProcess) {
+      ObReferenceObject(p);
+      targets[proc_count++] = p;
+    }
+  }
+  KiReleaseDispatcherLock(disp);
+
+  for (ULONG i = 0; i < proc_count; i++) {
+    PspTerminateProcess(targets[i], status);
+    ObDereferenceObject(targets[i]);
+  }
 }

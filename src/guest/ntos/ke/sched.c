@@ -290,6 +290,15 @@ void KiReadyThread(PKTHREAD thread)
         KiRequestDispatch(target->Number);
 }
 
+static void remove_ready(PKTHREAD thread)
+{
+  int priority = thread->Priority;
+  RemoveEntryList(&thread->ReadyListEntry);
+  InitializeListHead(&thread->ReadyListEntry);
+  if (IsListEmpty(&KiReadyListHead[priority]))
+    KiReadySummary &= ~(1u << priority);
+}
+
 /*
  * moves a thread to another priority. a queued thread changes queue and a
  * running one that dropped below a waiting thread gives its processor up.
@@ -301,10 +310,7 @@ static void set_priority(PKTHREAD thread, int priority)
     if (old == priority)
         return;
     if (thread->State == Ready && !thread->IdleThread) {
-        RemoveEntryList(&thread->ReadyListEntry);
-        InitializeListHead(&thread->ReadyListEntry);
-        if (IsListEmpty(&KiReadyListHead[old]))
-            KiReadySummary &= ~(1u << old);
+        remove_ready(thread);
         thread->Priority = (SCHAR)priority;
         KiReadyThread(thread);
         return;
@@ -354,7 +360,16 @@ void KiSetBasePriorityThread(PKTHREAD thread, LONG increment)
     KiReleaseDispatcherLock(s);
 }
 
-/* an absolute priority, which also ends a saturation. */
+void KiSetDynamicPriorityThread(PKTHREAD thread, int priority)
+{
+  ULONG64 s = KiAcquireDispatcherLock();
+  if (priority < thread->BasePriority)
+    priority = thread->BasePriority;
+  set_priority(thread, priority);
+  KiReleaseDispatcherLock(s);
+}
+
+/* an absolute base priority, which also ends a saturation. */
 void KiSetPriorityThread(PKTHREAD thread, int priority)
 {
     ULONG64 s = KiAcquireDispatcherLock();
@@ -413,21 +428,23 @@ void KiSetAffinityThread(PKTHREAD thread, ULONG64 mask)
     KiReleaseDispatcherLock(s);
 }
 
-/* threads are held to the process mask, and a thread left with no processor in it gets the whole mask. */
+/* Windows replaces individual thread masks even when the new mask is wider. */
 void KiSetAffinityProcess(PKPROCESS process, ULONG64 mask)
 {
-    ULONG64 s = KiAcquireDispatcherLock();
-    PKTHREAD self = KeGetCurrentPrcb()->CurrentThread;
-    process->Affinity = mask;
-    for (PLIST_ENTRY e = process->ThreadListHead.Flink; e != &process->ThreadListHead; e = e->Flink) {
-        PKTHREAD thread = CONTAINING_RECORD(e, KTHREAD, ThreadListEntry);
-        if (thread != self)
-            set_affinity(thread, (thread->Affinity & mask) ? (thread->Affinity & mask) : mask);
-    }
-    /* the caller last: its move lets go of the lock, and the list may change then. */
-    if (self->Process == process)
-        set_affinity(self, (self->Affinity & mask) ? (self->Affinity & mask) : mask);
-    KiReleaseDispatcherLock(s);
+  ULONG64 s = KiAcquireDispatcherLock();
+  PKTHREAD self = KeGetCurrentPrcb()->CurrentThread;
+  process->Affinity = mask;
+  PLIST_ENTRY head = &process->ThreadListHead;
+  for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+    PKTHREAD thread = CONTAINING_RECORD(e, KTHREAD, ThreadListEntry);
+    if (thread != self)
+      set_affinity(thread, mask);
+  }
+
+  /* Moving the caller can release the lock and invalidate the list. */
+  if (self->Process == process)
+    set_affinity(self, mask);
+  KiReleaseDispatcherLock(s);
 }
 
 void KiStartThread(PKTHREAD thread)
@@ -459,19 +476,6 @@ static PKTHREAD first_ready(PKPRCB prcb)
     return nullptr;
 }
 
-static PKTHREAD select_next(PKPRCB prcb)
-{
-    PKTHREAD thread = first_ready(prcb);
-    if (!thread)
-        return prcb->IdleThread;
-    int prio = thread->Priority;
-    RemoveEntryList(&thread->ReadyListEntry);
-    InitializeListHead(&thread->ReadyListEntry);
-    if (IsListEmpty(&KiReadyListHead[prio]))
-        KiReadySummary &= ~(1u << prio);
-    return thread;
-}
-
 #ifdef __x86_64__
 /*
  * a thread that held the kernel lock when it was switched away from resumes on a processor without it. the
@@ -498,11 +502,9 @@ static void take_kernel_lock_back(void)
  * on x64 the kernel lock stays with the processor, as the dispatcher lock does. an idle processor has neither, so
  * the thread it switches to takes the kernel lock itself, when it held it.
  */
-void KiSwapThread(void)
+static void switch_to_thread(PKPRCB prcb, PKTHREAD next)
 {
-    PKPRCB prcb = KeGetCurrentPrcb();
     PKTHREAD old = prcb->CurrentThread;
-    PKTHREAD next = select_next(prcb);
     prcb->DispatchPending = FALSE;
     if (next == old) {
         old->State = Running;
@@ -564,6 +566,36 @@ void KiSwapThread(void)
     pcr->Irql = irql;
 }
 
+void KiSwapThread(void)
+{
+  PKPRCB prcb = KeGetCurrentPrcb();
+  PKTHREAD next = first_ready(prcb);
+  if (next)
+    remove_ready(next);
+  switch_to_thread(prcb, next ? next : prcb->IdleThread);
+}
+
+/* Reserve this CPU before requeuing the higher priority thread. */
+static BOOLEAN move_to_idle(PKPRCB prcb, PKTHREAD cur, PKTHREAD waiting)
+{
+  ULONG64 candidates = cur->Affinity & ~waiting->Affinity;
+  for (; candidates; candidates &= candidates - 1) {
+    ULONG i = (ULONG)__builtin_ctzll(candidates);
+    PKPRCB target = KiProcessorBlock[i];
+    if (!target || target->DispatchPending ||
+        target->CurrentThread != target->IdleThread) {
+      continue;
+    }
+
+    remove_ready(waiting);
+    KiInsertReadyThread(cur);
+    KiRequestDispatch(i);
+    switch_to_thread(prcb, waiting);
+    return TRUE;
+  }
+  return FALSE;
+}
+
 /* moves a still running thread back to the ready queue and dispatches, unless it keeps the processor. */
 static void preempt_current(PKPRCB prcb)
 {
@@ -573,6 +605,10 @@ static void preempt_current(PKPRCB prcb)
         if (cur->Affinity >> prcb->Number & 1) {
             PKTHREAD first = first_ready(prcb);
             int top = first ? first->Priority : -1;
+            if (first && top < cur->Priority && !cur->Quantum &&
+                move_to_idle(prcb, cur, first)) {
+              return;
+            }
             if (top < cur->Priority || (top == cur->Priority && cur->Quantum > 0)) {
                 prcb->DispatchPending = FALSE;
                 return;

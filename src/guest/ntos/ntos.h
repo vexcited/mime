@@ -294,6 +294,7 @@ typedef struct _KTHREAD {
       ULONG64 Value;
     } MaskedStack[48];
 #endif
+    ULONG ThreadTag;
 } KTHREAD;
 MIME_STATIC_ASSERT(offsetof(KTHREAD, Header) == 0x0, "Header");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, InitialStack) == 0x28, "InitialStack");
@@ -867,6 +868,7 @@ void KiSetAffinityThread(PKTHREAD thread, ULONG64 mask);
 void KiSetAffinityProcess(PKPROCESS process, ULONG64 mask);
 LONG KiQueryBasePriorityThread(PKTHREAD thread);
 void KiSetBasePriorityThread(PKTHREAD thread, LONG increment);
+void KiSetDynamicPriorityThread(PKTHREAD thread, int priority);
 void KiSetPriorityThread(PKTHREAD thread, int priority);
 void KiSetBasePriorityProcess(PKPROCESS process, int base);
 void KiInsertReadyThread(PKTHREAD thread);
@@ -881,6 +883,9 @@ NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASO
                        BOOLEAN alertable, PLARGE_INTEGER timeout, PKWAIT_BLOCK blocks);
 void KiSignalWaiters(PDISPATCHER_HEADER object, KPRIORITY increment);
 void KiUnwaitThread(PKTHREAD thread, LONG_PTR status);
+void NTAPI KeInitializeQueue(PRKQUEUE queue, ULONG count);
+LONG NTAPI KeInsertQueue(PRKQUEUE queue, PLIST_ENTRY entry);
+LONG NTAPI KeReadStateQueue(PRKQUEUE queue);
 void KiInitializeTimers(void);
 void KiInitializeProcessorTimerTable(PKPRCB prcb);
 void KiRemoveTimer(PKTIMER timer);
@@ -2637,6 +2642,7 @@ void PspSyncThreadNotify(PVOID routine, ULONG flags, BOOLEAN remove);
 void PspSyncImageNotify(PVOID routine, ULONG flags, BOOLEAN remove);
 NTSTATUS PspSuspendResumeProcess(PEPROCESS process, BOOLEAN suspend);
 NTSTATUS PspTerminateProcess(PEPROCESS process, NTSTATUS status);
+NTSTATUS PspSetPriorityClass(PEPROCESS process, UCHAR klass);
 /* ps/mitigation.c. */
 void PspApplyMitigationOptions(PEPROCESS process, PEPROCESS parent, const ULONG64 requested[3]);
 void PspApplyChildProcessPolicy(PEPROCESS process, ULONG policy);

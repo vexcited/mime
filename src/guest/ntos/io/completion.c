@@ -30,13 +30,11 @@ typedef struct MEMORY_RESERVE_OBJECT {
 
 static void packet_taken(IO_COMPLETION_PACKET *p);
 
-/* the semaphore counts the queued packets. the lock guards the list, a real one: packets come and go without the kernel lock. */
+/* A handle wait observes the queue. Only a WrQueue wait reserves a packet. */
 typedef struct IO_COMPLETION {
-    KSEMAPHORE Packets;
-    volatile LONG Lock;
-    LIST_ENTRY Queue;
-    LONG Count;
-    PVOID Factory; /* the worker factory bound to the port, told of each packet. */
+  KQUEUE Queue;
+  LONG Queued;
+  PVOID Factory;
 } IO_COMPLETION;
 
 /* what NtSetInformationFile(FileCompletionInformation) attaches to a file object. */
@@ -58,8 +56,10 @@ typedef struct FILE_IO_COMPLETION_INFORMATION {
 static void completion_delete(PVOID object)
 {
     IO_COMPLETION *port = object;
-    while (!IsListEmpty(&port->Queue)) {
-        IO_COMPLETION_PACKET *p = CONTAINING_RECORD(RemoveHeadList(&port->Queue), IO_COMPLETION_PACKET, Links);
+    PLIST_ENTRY head = &port->Queue.EntryListHead;
+    while (!IsListEmpty(head)) {
+        IO_COMPLETION_PACKET *p =
+          CONTAINING_RECORD(RemoveHeadList(head), IO_COMPLETION_PACKET, Links);
         p->Links.Flink = nullptr;
         packet_taken(p);
         if (p->MiniCallback)
@@ -74,6 +74,7 @@ void IopInitializeCompletion(void)
     OBJECT_TYPE_INITIALIZER init = {};
     init.ValidAccessMask = IO_COMPLETION_ALL_ACCESS;
     init.DeleteProcedure = completion_delete;
+    init.Waitable = TRUE;
     ObSetGenericMapping(&init, 0x20001, 0x20002, 0x120000, 0x1F0003);
     IoCompletionObjectType = ObCreateObjectType(L"IoCompletion", &init);
 
@@ -90,6 +91,7 @@ static IO_COMPLETION_PACKET *new_packet(PVOID key, PVOID apc_context, NTSTATUS s
     IO_COMPLETION_PACKET *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p), KI_TAG('I', 'o', 'C', 'p'));
     if (!p)
         return nullptr;
+    p->Links.Flink = nullptr;
     p->KeyContext = key;
     p->ApcContext = apc_context;
     p->IoStatus.Status = status;
@@ -101,15 +103,14 @@ static IO_COMPLETION_PACKET *new_packet(PVOID key, PVOID apc_context, NTSTATUS s
 
 static void insert_packet(IO_COMPLETION *port, IO_COMPLETION_PACKET *p)
 {
-    ULONG64 state = KiAcquireRawLock(&port->Lock);
-    InsertTailList(&port->Queue, &p->Links);
-    port->Count++;
-    /* a factory is unbound under this lock before its last handle goes, so it is whole here. */
-    PVOID factory = port->Factory ? ExWorkerFactoryPacketQueued(port->Factory) : nullptr;
-    KiReleaseRawLock(&port->Lock, state);
-    KeReleaseSemaphore(&port->Packets, IO_NO_INCREMENT, 1, FALSE);
-    if (factory)
-        ExWorkerFactoryCheck(factory);
+  ULONG64 state = KiAcquireDispatcherLock();
+  port->Queued++;
+  KeInsertQueue(&port->Queue, &p->Links);
+  PVOID factory = port->Factory
+    ? ExWorkerFactoryPacketQueued(port->Factory) : nullptr;
+  KiReleaseDispatcherLock(state);
+  if (factory)
+    ExWorkerFactoryCheck(factory);
 }
 
 static NTSTATUS queue_packet(IO_COMPLETION *port, PVOID key, PVOID apc_context, NTSTATUS status, ULONG_PTR information)
@@ -146,20 +147,31 @@ void NTAPI IoInitializeMiniCompletionPacket(PVOID packet, void(NTAPI *callback)(
     p->MiniContext = context;
 }
 
-/* a packet still in the port's queue taken back out; FALSE once a thread has it. */
+static BOOLEAN cancel_packet(IO_COMPLETION *port, IO_COMPLETION_PACKET *p)
+{
+  ULONG64 state = KiAcquireDispatcherLock();
+  BOOLEAN available = p->Links.Flink != nullptr;
+
+  /* WrQueue waiters own the first entries before they run to unlink them. */
+  LONG reserved = port->Queued - port->Queue.Header.SignalState;
+  PLIST_ENTRY entry = port->Queue.EntryListHead.Flink;
+  while (available && reserved-- > 0) {
+    available = entry != &p->Links;
+    entry = entry->Flink;
+  }
+  if (available) {
+    RemoveEntryList(&p->Links);
+    p->Links.Flink = nullptr;
+    port->Queued--;
+    port->Queue.Header.SignalState--;
+  }
+  KiReleaseDispatcherLock(state);
+  return available;
+}
+
 BOOLEAN NTAPI IoCancelMiniCompletionPacket(PVOID object, PVOID packet)
 {
-    IO_COMPLETION *port = object;
-    IO_COMPLETION_PACKET *p = packet;
-    ULONG64 state = KiAcquireRawLock(&port->Lock);
-    BOOLEAN queued = p->Links.Flink != nullptr;
-    if (queued) {
-        RemoveEntryList(&p->Links);
-        p->Links.Flink = nullptr;
-        port->Count--;
-    }
-    KiReleaseRawLock(&port->Lock, state);
-    return queued;
+  return cancel_packet(object, packet);
 }
 
 /* a packet a driver queues to a port object, in a mini packet of its own or a new one. */
@@ -261,8 +273,7 @@ NTSTATUS NTAPI NtCreateIoCompletion(PHANDLE handle, ACCESS_MASK access, POBJECT_
                             (PVOID *)&port);
     if (NT_SUCCESS(status)) {
         memset(port, 0, sizeof(*port));
-        KeInitializeSemaphore(&port->Packets, 0, 0x7FFFFFFF);
-        InitializeListHead(&port->Queue);
+        KeInitializeQueue(&port->Queue, concurrency);
         HANDLE h;
         status = ObInsertObjectNamed(port, attributes ? &oa : nullptr, access ? access : IO_COMPLETION_ALL_ACCESS,
                                      KeGetPreviousMode(), &h);
@@ -348,6 +359,18 @@ NTSTATUS NTAPI NtAllocateReserveObject(
   return status;
 }
 
+NTSTATUS NTAPI ZwAllocateReserveObject(PHANDLE handle,
+                                       POBJECT_ATTRIBUTES attributes,
+                                       ULONG type)
+{
+  PKTHREAD t = KiCurrentThread();
+  KPROCESSOR_MODE saved = t->PreviousMode;
+  t->PreviousMode = KernelMode;
+  NTSTATUS status = NtAllocateReserveObject(handle, attributes, type);
+  t->PreviousMode = saved;
+  return status;
+}
+
 NTSTATUS NTAPI NtSetIoCompletionEx(
   HANDLE handle,
   HANDLE reserve,
@@ -402,18 +425,20 @@ NTSTATUS NTAPI NtSetIoCompletionEx(
   return status;
 }
 
-/* the oldest packet of a port, whose semaphore the caller has waited for. */
+/* The caller reserved a packet with a WrQueue wait. */
 BOOLEAN IopRemoveCompletionPacket(PVOID object, ULONG64 values[4])
 {
     IO_COMPLETION *port = object;
     IO_COMPLETION_PACKET *p = nullptr;
-    ULONG64 state = KiAcquireRawLock(&port->Lock);
-    if (!IsListEmpty(&port->Queue)) {
-        p = CONTAINING_RECORD(RemoveHeadList(&port->Queue), IO_COMPLETION_PACKET, Links);
+    ULONG64 state = KiAcquireDispatcherLock();
+    PLIST_ENTRY head = &port->Queue.EntryListHead;
+    if (!IsListEmpty(head)) {
+        p = CONTAINING_RECORD(RemoveHeadList(head), IO_COMPLETION_PACKET,
+                              Links);
         p->Links.Flink = nullptr;
-        port->Count--;
+        port->Queued--;
     }
-    KiReleaseRawLock(&port->Lock, state);
+    KiReleaseDispatcherLock(state);
     if (!p)
         return FALSE;
     packet_taken(p);
@@ -434,22 +459,21 @@ static NTSTATUS remove_in(IO_COMPLETION *port, FILE_IO_COMPLETION_INFORMATION *o
 {
     ULONG n = 0;
     *removed = 0;
-    /*
-     * a wait packet cancelled between the semaphore and the queue leaves the waiter without one, and windows never
-     * wakes a waiter of a queue for nothing: it waits again, up to the same deadline.
-     */
+    /* Retries share the original deadline. */
     LARGE_INTEGER deadline;
     if (timeout && timeout->QuadPart < 0) {
         deadline.QuadPart = (LONGLONG)(KeBootFiletime + KiQueryInterruptTime()) - timeout->QuadPart;
         timeout = &deadline;
     }
-    NTSTATUS status = KeWaitForSingleObject(&port->Packets, UserRequest, mode, alertable, timeout);
+    NTSTATUS status = KeWaitForSingleObject(&port->Queue, WrQueue, mode,
+                                            alertable, timeout);
     while (status == STATUS_SUCCESS) {
         ULONG64 values[4];
         if (!IopRemoveCompletionPacket(port, values)) {
             if (n)
                 break;
-            status = KeWaitForSingleObject(&port->Packets, UserRequest, mode, alertable, timeout);
+            status = KeWaitForSingleObject(&port->Queue, WrQueue, mode,
+                                           alertable, timeout);
             continue;
         }
         out[n].KeyContext = (PVOID)(ULONG_PTR)values[0];
@@ -460,7 +484,8 @@ static NTSTATUS remove_in(IO_COMPLETION *port, FILE_IO_COMPLETION_INFORMATION *o
             break;
         /* after the first packet, take only the ones already queued. */
         LARGE_INTEGER zero = {};
-        if (KeWaitForSingleObject(&port->Packets, UserRequest, mode, FALSE, &zero) != STATUS_SUCCESS)
+        if (KeWaitForSingleObject(&port->Queue, WrQueue, mode, FALSE, &zero)
+            != STATUS_SUCCESS)
             break;
     }
     *removed = n;
@@ -505,19 +530,19 @@ NTSTATUS IopRemoveCompletionPackets(PVOID port, PVOID out, ULONG count, PULONG r
 
 LONG IopCompletionDepth(PVOID port)
 {
-    return ((IO_COMPLETION *)port)->Count;
+  return KeReadStateQueue(&((IO_COMPLETION *)port)->Queue);
 }
 
 /* a port tells the factory bound last, and a factory that goes takes only its own binding away. */
 void IopBindCompletionFactory(PVOID object, PVOID factory, BOOLEAN bind)
 {
     IO_COMPLETION *port = object;
-    ULONG64 state = KiAcquireRawLock(&port->Lock);
+    ULONG64 state = KiAcquireDispatcherLock();
     if (bind)
         port->Factory = factory;
     else if (port->Factory == factory)
         port->Factory = nullptr;
-    KiReleaseRawLock(&port->Lock, state);
+    KiReleaseDispatcherLock(state);
 }
 
 static NTSTATUS capture_timeout(PLARGE_INTEGER user, PLARGE_INTEGER storage, PLARGE_INTEGER *out)
@@ -604,7 +629,7 @@ NTSTATUS NTAPI NtQueryIoCompletion(HANDLE handle, ULONG klass, PVOID info, ULONG
     NTSTATUS status = ObReferenceHandleFor(handle, IO_COMPLETION_QUERY_STATE, IoCompletionObjectType, KeGetPreviousMode(), &port);
     if (!NT_SUCCESS(status))
         return status;
-    IO_COMPLETION_BASIC_INFORMATION basic = {port->Count};
+    IO_COMPLETION_BASIC_INFORMATION basic = {IopCompletionDepth(port)};
     ObDereferenceObject(port);
     status = KiCopyToUser(info, &basic, sizeof(basic));
     ULONG n = sizeof(basic);
@@ -912,19 +937,13 @@ NTSTATUS NTAPI NtCancelWaitCompletionPacket(HANDLE packet_handle, BOOLEAN remove
     KIRQL irql;
     KeAcquireSpinLock(&packet->Lock, &irql);
     IO_COMPLETION_PACKET *queued = packet->Queued;
-    if (queued && !remove_signaled) {
+    if (queued)
         status = STATUS_PENDING;
-    } else if (queued) {
+    if (queued && remove_signaled) {
         /* the port lives while the packet names it: a port that goes clears the name under the lock held here. */
         port = packet->QueuedPort;
-        ULONG64 state = KiAcquireRawLock(&port->Lock);
-        if (queued->Links.Flink) {
-            RemoveEntryList(&queued->Links);
-            port->Count--;
+        if (cancel_packet(port, queued)) {
             removed = queued;
-        }
-        KiReleaseRawLock(&port->Lock, state);
-        if (removed) {
             ObReferenceObject(port);
             packet->Queued = nullptr;
             packet->QueuedPort = nullptr;
@@ -933,9 +952,6 @@ NTSTATUS NTAPI NtCancelWaitCompletionPacket(HANDLE packet_handle, BOOLEAN remove
     }
     KeReleaseSpinLock(&packet->Lock, irql);
     if (removed) {
-        /* the count of the semaphore that stood for it goes too, unless a thread took it and finds the queue short. */
-        LARGE_INTEGER zero = {};
-        KeWaitForSingleObject(&port->Packets, Executive, KernelMode, FALSE, &zero);
         ObDereferenceObject(port);
         ExFreePool(removed);
         ObDereferenceObject(packet);

@@ -649,14 +649,21 @@ ULONG NTAPI HvlGetLpIndexFromProcessorIndex(ULONG index)
   return index;
 }
 
+ULONG HvlEnlightenments;
+volatile LONG64 HvlSchedAssistAcked;
+BOOLEAN VslSecurePciEnabled;
+
 BOOLEAN NTAPI HvlIsSchedulerAssistAvailable(void)
 {
-  return FALSE;
+  ULONG enl = __atomic_load_n(&HvlEnlightenments, __ATOMIC_ACQUIRE);
+  return (enl & (1u << 15)) != 0;
 }
 
 void NTAPI HvlSchedulerAssistAcknowledgeEvents(ULONG64 events)
 {
-  (void)events;
+  if (!events)
+    return;
+  __atomic_add_fetch(&HvlSchedAssistAcked, (LONG64)events, __ATOMIC_RELAXED);
 }
 
 #define HV_INTERRUPT_CALLBACKS 5
@@ -692,16 +699,22 @@ void NTAPI HvlUnregisterInterruptCallback(ULONG index, PVOID routine)
   }
 }
 
+static PVOID g_hvl_whea_callback;
+
 NTSTATUS NTAPI HvlRegisterWheaErrorNotification(PVOID callback)
 {
-  (void)callback;
-  return STATUS_NOT_SUPPORTED;
+  if (!callback)
+    return STATUS_INVALID_PARAMETER;
+  g_hvl_whea_callback = callback;
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI HvlUnregisterWheaErrorNotification(PVOID callback)
 {
-  (void)callback;
-  return STATUS_UNSUCCESSFUL;
+  if (!callback || g_hvl_whea_callback != callback)
+    return STATUS_NOT_FOUND;
+  g_hvl_whea_callback = nullptr;
+  return STATUS_SUCCESS;
 }
 
 static NTSTATUS dma_ranges(ULONG code, ULONG count, const void *ranges,
@@ -748,7 +761,8 @@ NTSTATUS NTAPI VslQuerySecureDevice(PVOID device, PVOID out)
 
 BOOLEAN NTAPI VslGetSecurePciEnabled(void)
 {
-  return FALSE;
+  return g_vsm_enabled &&
+         __atomic_load_n(&VslSecurePciEnabled, __ATOMIC_ACQUIRE);
 }
 
 NTSTATUS NTAPI VslExchangeEntropy(PVOID entropy, SIZE_T size)
@@ -802,9 +816,31 @@ NTSTATUS NTAPI VslGetSecurePciDeviceBootConfiguration(
   (void)bus;
   (void)device;
   (void)function;
-  (void)count;
-  (void)resources;
-  return STATUS_NOT_SUPPORTED;
+  if (count && !resources)
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_NOT_FOUND;
+}
+
+NTSTATUS NTAPI VslCreateSecureSection(PHANDLE section_handle, PVOID params,
+                                      ULONG flags)
+{
+  (void)params;
+  (void)flags;
+  if (!section_handle)
+    return STATUS_INVALID_PARAMETER;
+  LARGE_INTEGER sz;
+  sz.QuadPart = PAGE_SIZE;
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, nullptr, OBJ_KERNEL_HANDLE, nullptr, nullptr);
+  return ZwCreateSection(section_handle, SECTION_ALL_ACCESS, &oa, &sz,
+                         PAGE_READWRITE, SEC_COMMIT, nullptr);
+}
+
+NTSTATUS NTAPI VslDeleteSecureSection(HANDLE section_handle)
+{
+  if (!section_handle)
+    return STATUS_INVALID_PARAMETER;
+  return ZwClose(section_handle);
 }
 
 NTSTATUS NTAPI SkIsSecureKernel(void)
@@ -820,4 +856,42 @@ void NTAPI NtosSecureKernelImportBugcheck(void)
 void HvlpFreeOverlayPages(PVOID base)
 {
   MmFreeContiguousMemory(base);
+}
+
+ULONG NTAPI HvlGetApicIdFromLpIndex(ULONG lp_index)
+{
+  ULONG n = HalBootInfo ? HalBootInfo->cpu_count : 1u;
+  if (lp_index >= n)
+    return 0xFFFFFFFFu;
+  return hvl_apic_id(lp_index);
+}
+
+NTSTATUS NTAPI HvlLpReadMultipleMsr(ULONG count, const ULONG *msrs,
+                                    PULONG64 values)
+{
+  if (!msrs || !values || !count)
+    return STATUS_INVALID_PARAMETER;
+  memset(values, 0, (SIZE_T)count * sizeof(ULONG64));
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI HvlLpWriteMultipleMsr(ULONG count, const ULONG *msrs,
+                                     const ULONG64 *values)
+{
+  if (!msrs || !values || !count)
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI HvlQueryProcessorTopologyCount(PULONG lp_count,
+                                              PULONG vp_count)
+{
+  ULONG cpus = HalBootInfo ? HalBootInfo->cpu_count : (ULONG)KeNumberProcessors;
+  if (!cpus)
+    cpus = 1u;
+  if (lp_count)
+    *lp_count = cpus;
+  if (vp_count)
+    *vp_count = cpus;
+  return STATUS_SUCCESS;
 }

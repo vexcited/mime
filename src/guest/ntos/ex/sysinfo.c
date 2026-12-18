@@ -46,26 +46,110 @@ static NTSTATUS probe_user_quad(PULONG64 user, BOOLEAN write)
     return STATUS_SUCCESS;
 }
 
-/*
- * the auxiliary counter is a timer of the platform that few machines have: windows 11 checks the pointers,
- * the value read, the two results written, then answers that it is not supported.
- */
 NTSTATUS NTAPI NtQueryAuxiliaryCounterFrequency(PULONG64 frequency)
 {
-    NTSTATUS status = probe_user_quad(frequency, TRUE);
-    return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;
+  if (!frequency)
+    return STATUS_INVALID_PARAMETER;
+  NTSTATUS status = probe_user_quad(frequency, TRUE);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  LARGE_INTEGER freq;
+  KeQueryPerformanceCounter(&freq);
+  ULONG64 val = (ULONG64)freq.QuadPart;
+  if (KeGetPreviousMode() == UserMode)
+    return KiCopyToUser(frequency, &val, sizeof(val));
+  *frequency = val;
+  return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI NtConvertBetweenAuxiliaryCounterAndPerformanceCounter(BOOLEAN to_performance, PULONG64 value,
-                                                                      PULONG64 converted, PULONG64 error)
+NTSTATUS NTAPI NtConvertBetweenAuxiliaryCounterAndPerformanceCounter(
+    BOOLEAN to_performance, PULONG64 value, PULONG64 converted, PULONG64 error)
 {
-    (void)to_performance;
-    NTSTATUS status = probe_user_quad(value, FALSE);
-    if (NT_SUCCESS(status))
-        status = probe_user_quad(converted, TRUE);
-    if (NT_SUCCESS(status) && error)
-        status = probe_user_quad(error, TRUE);
-    return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;
+  (void)to_performance;
+  if (!value || !converted)
+    return STATUS_INVALID_PARAMETER;
+
+  NTSTATUS status = probe_user_quad(value, FALSE);
+  if (NT_SUCCESS(status))
+    status = probe_user_quad(converted, TRUE);
+  if (NT_SUCCESS(status) && error)
+    status = probe_user_quad(error, TRUE);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ULONG64 in_val = 0;
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (mode == UserMode) {
+    status = KiCopyFromUser(&in_val, value, sizeof(in_val));
+    if (!NT_SUCCESS(status))
+      return status;
+    status = KiCopyToUser(converted, &in_val, sizeof(in_val));
+    if (NT_SUCCESS(status) && error) {
+      ULONG64 zero = 0;
+      status = KiCopyToUser(error, &zero, sizeof(zero));
+    }
+    return status;
+  }
+
+  *converted = *value;
+  if (error)
+    *error = 0;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtSetSystemTime(PLARGE_INTEGER system_time,
+                               PLARGE_INTEGER previous_time)
+{
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (!SepSinglePrivilegeCheck(12 /* SE_SYSTEMTIME_PRIVILEGE */, mode))
+    return STATUS_PRIVILEGE_NOT_HELD;
+
+  LARGE_INTEGER old_time;
+  KeQuerySystemTime(&old_time);
+
+  if (previous_time) {
+    NTSTATUS status =
+        mode == UserMode
+            ? KiCopyToUser(previous_time, &old_time, sizeof(old_time))
+            : (*previous_time = old_time, STATUS_SUCCESS);
+    if (!NT_SUCCESS(status))
+      return status;
+  }
+
+  if (!system_time)
+    return STATUS_SUCCESS;
+
+  LARGE_INTEGER new_time;
+  if (mode == UserMode) {
+    NTSTATUS status = KiCopyFromUser(&new_time, system_time, sizeof(new_time));
+    if (!NT_SUCCESS(status))
+      return status;
+  }
+  else {
+    new_time = *system_time;
+  }
+
+  if (new_time.QuadPart <= 0)
+    return STATUS_INVALID_PARAMETER;
+
+  ULONG64 now = KiQueryInterruptTime();
+  ULONG64 target = (ULONG64)new_time.QuadPart;
+  ULONG64 new_boot = target > now ? target - now : 0;
+  __atomic_store_n(&KeBootFiletime, new_boot, __ATOMIC_RELEASE);
+
+  if (SharedUserData) {
+    ULONG64 sys = new_boot + now;
+    __atomic_store_n(&SharedUserData->SystemTime.High2Time, (LONG)(sys >> 32),
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->SystemTime.LowPart, (ULONG)sys,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->SystemTime.High1Time, (LONG)(sys >> 32),
+                     __ATOMIC_RELEASE);
+  }
+
+  PsWin32TimeChange();
+  return STATUS_SUCCESS;
 }
 
 /*
@@ -4381,27 +4465,97 @@ NTSTATUS NTAPI ZwQuerySystemInformation(SYSTEM_INFORMATION_CLASS klass, PVOID in
     return status;
 }
 
-/* the installation locale the host chose. */
+static LCID g_system_locale;
+static LCID g_user_locale;
+static LANGID g_default_ui_lang = 0x0409;
+static LANGID g_install_ui_lang = 0x0409;
+
 NTSTATUS NTAPI NtQueryDefaultLocale(BOOLEAN user, LCID *locale)
 {
-    LCID l = HalBootInfo->locale_lcid ? HalBootInfo->locale_lcid : 0x0409;
-    return KiCopyToUser(locale, &l, sizeof(l));
+  LCID base = HalBootInfo->locale_lcid ? HalBootInfo->locale_lcid : 0x0409;
+  LCID l = user ? (g_user_locale ? g_user_locale : base)
+                : (g_system_locale ? g_system_locale : base);
+  if (KeGetPreviousMode() == KernelMode) {
+    *locale = l;
+    return STATUS_SUCCESS;
+  }
+  return KiCopyToUser(locale, &l, sizeof(l));
+}
+
+NTSTATUS NTAPI NtSetDefaultLocale(BOOLEAN user, LCID default_locale)
+{
+  if (user)
+    g_user_locale = default_locale;
+  else
+    g_system_locale = default_locale;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI ZwSetDefaultLocale(BOOLEAN user, LCID default_locale)
+{
+  return NtSetDefaultLocale(user, default_locale);
 }
 
 NTSTATUS NTAPI NtQueryDefaultUILanguage(LANGID *lang)
 {
-    LANGID l = 0x0409;
-    return KiCopyToUser(lang, &l, sizeof(l));
+  LANGID l = g_default_ui_lang;
+  if (KeGetPreviousMode() == KernelMode) {
+    *lang = l;
+    return STATUS_SUCCESS;
+  }
+  return KiCopyToUser(lang, &l, sizeof(l));
+}
+
+NTSTATUS NTAPI NtSetDefaultUILanguage(LANGID lang)
+{
+  if (lang)
+    g_default_ui_lang = lang;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI ZwSetDefaultUILanguage(LANGID lang)
+{
+  return NtSetDefaultUILanguage(lang);
 }
 
 NTSTATUS NTAPI NtQueryInstallUILanguage(LANGID *lang)
 {
-    return NtQueryDefaultUILanguage(lang);
+  LANGID l = g_install_ui_lang;
+  if (KeGetPreviousMode() == KernelMode) {
+    *lang = l;
+    return STATUS_SUCCESS;
+  }
+  return KiCopyToUser(lang, &l, sizeof(l));
+}
+
+NTSTATUS NTAPI NtFlushInstallUILanguage(LANGID install_ui_lang, ULONG flags)
+{
+  (void)flags;
+  if (install_ui_lang)
+    g_install_ui_lang = install_ui_lang;
+  return STATUS_SUCCESS;
 }
 
 ULONG NTAPI NtGetCurrentProcessorNumber(void)
 {
     return KeGetCurrentPrcb()->Number;
+}
+
+NTSTATUS NTAPI NtGetCurrentProcessorNumberEx(PVOID proc_number)
+{
+  if (!proc_number)
+    return STATUS_ACCESS_VIOLATION;
+
+  struct {
+    USHORT Group;
+    UCHAR Number;
+    UCHAR Reserved;
+  } num = {0, (UCHAR)KeGetCurrentPrcb()->Number, 0};
+
+  if (KeGetPreviousMode() == UserMode)
+    return KiCopyToUser(proc_number, &num, sizeof(num));
+  memcpy(proc_number, &num, sizeof(num));
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI NtDisplayString(PUNICODE_STRING s)
@@ -4845,15 +4999,60 @@ NTSTATUS NTAPI NtSystemDebugControl(ULONG command, PVOID in, ULONG in_length, PV
     return STATUS_DEBUGGER_INACTIVE;
 }
 
-NTSTATUS NTAPI NtQueryDebugFilterState(ULONG component, ULONG level)
+#define DBG_FILTER_COMPONENTS 160u
+static ULONG *g_dbg_filter_masks;
+static volatile LONG g_dbg_filter_init;
+
+static ULONG *dbg_filter_table(void)
 {
-    return TRUE;
+  ULONG *tbl = __atomic_load_n(&g_dbg_filter_masks, __ATOMIC_ACQUIRE);
+  if (tbl)
+    return tbl;
+  ULONG *fresh = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                 DBG_FILTER_COMPONENTS * sizeof(ULONG),
+                                 KI_TAG('D', 'b', 'g', 'F'));
+  if (!fresh)
+    return nullptr;
+  for (ULONG i = 0; i < DBG_FILTER_COMPONENTS; i++)
+    fresh[i] = 1u;
+  ULONG *expected = nullptr;
+  if (!__atomic_compare_exchange_n(&g_dbg_filter_masks, &expected, fresh,
+                                   FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    ExFreePool(fresh);
+    return expected;
+  }
+  __atomic_store_n(&g_dbg_filter_init, 1, __ATOMIC_RELEASE);
+  return fresh;
 }
 
-/* like windows, changing which debug output is kept needs the debug privilege; everything is kept here. */
-NTSTATUS NTAPI NtSetDebugFilterState(ULONG component, ULONG level, BOOLEAN state)
+NTSTATUS NTAPI NtQueryDebugFilterState(ULONG component, ULONG level)
 {
-    if (KeGetPreviousMode() == UserMode && !SeThreadHasPrivilege(SE_DEBUG_PRIVILEGE))
-        return STATUS_ACCESS_DENIED;
-    return STATUS_SUCCESS;
+  if (component >= DBG_FILTER_COMPONENTS)
+    return STATUS_INVALID_PARAMETER_1;
+  ULONG mask = (level < 32u) ? (1u << level) : level;
+  ULONG *tbl = dbg_filter_table();
+  if (!tbl)
+    return (mask & 1u) ? TRUE : FALSE;
+  return (__atomic_load_n(&tbl[component], __ATOMIC_RELAXED) & mask) ? TRUE
+                                                                     : FALSE;
+}
+
+NTSTATUS NTAPI NtSetDebugFilterState(ULONG component, ULONG level,
+                                     BOOLEAN state)
+{
+  if (KeGetPreviousMode() == UserMode &&
+      !SeThreadHasPrivilege(SE_DEBUG_PRIVILEGE)) {
+    return STATUS_ACCESS_DENIED;
+  }
+  if (component >= DBG_FILTER_COMPONENTS)
+    return STATUS_INVALID_PARAMETER_1;
+  ULONG *tbl = dbg_filter_table();
+  if (!tbl)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  ULONG mask = (level < 32u) ? (1u << level) : level;
+  if (state)
+    __atomic_or_fetch(&tbl[component], mask, __ATOMIC_RELAXED);
+  else
+    __atomic_and_fetch(&tbl[component], ~mask, __ATOMIC_RELAXED);
+  return STATUS_SUCCESS;
 }

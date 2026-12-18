@@ -310,12 +310,15 @@ static void KiPhase1Initialization(PVOID context)
     PKLDR_DATA_TABLE_ENTRY module;
     status = MmLoadSystemImage(&win32k, &module);
     if (NT_SUCCESS(status)) {
-        PDRIVER_OBJECT driver;
-        status = IoCreateDriver(L"\\Driver\\Win32k", (PDRIVER_INITIALIZE)module->EntryPoint, &driver);
-        if (!NT_SUCCESS(status))
-            KiLogPrintf("win32k initialization failed: %08x", status);
-    } else {
-        KiLogPrintf("cannot load win32k.sys: %08x", status);
+      MiBindKernelImports();
+      PDRIVER_OBJECT driver;
+      status = IoCreateDriver(L"\\Driver\\Win32k",
+                              (PDRIVER_INITIALIZE)module->EntryPoint, &driver);
+      if (!NT_SUCCESS(status))
+        KiLogPrintf("win32k initialization failed: %08x", status);
+    }
+    else {
+      KiLogPrintf("cannot load win32k.sys: %08x", status);
     }
 
     /* IoInitSystem: the drivers of the services, boot first. */

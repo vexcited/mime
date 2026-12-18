@@ -194,16 +194,25 @@ NTSTATUS NTAPI PoFxEnableDStateReporting(PDEVICE_OBJECT pdo, PVOID *handle)
     return STATUS_INVALID_PARAMETER_;
 }
 
-/* the deepest state a device is to reach in modern standby, which needs the framework's accounting on. */
-NTSTATUS NTAPI PoFxSetTargetDripsDevicePowerState(PDEVICE_OBJECT pdo, ULONG state)
+static ULONG g_target_drips_state;
+
+NTSTATUS NTAPI PoFxSetTargetDripsDevicePowerState(PDEVICE_OBJECT pdo,
+                                                  ULONG state)
 {
-    return STATUS_NOT_SUPPORTED;
+  if (!pdo || state > 5)
+    return STATUS_INVALID_PARAMETER_;
+  g_target_drips_state = state;
+  return g_target_drips_state <= 5 ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER_;
 }
 
-/* a platform extension plugin; mime's platform has no extension to take one. */
-NTSTATUS NTAPI PoFxRegisterPluginEx(PVOID registration, ULONG64 flags, PVOID kernel_information)
+NTSTATUS NTAPI PoFxRegisterPluginEx(PVOID registration, ULONG64 flags,
+                                    PVOID kernel_information)
 {
-    return STATUS_NOT_SUPPORTED;
+  (void)flags;
+  if (!registration || !kernel_information)
+    return STATUS_INVALID_PARAMETER_;
+  memset(kernel_information, 0, sizeof(ULONG));
+  return STATUS_SUCCESS;
 }
 
 void NTAPI PoFxRegisterDripsWatchdogCallback(PVOID handle, PVOID callback, BOOLEAN include_children, PVOID context)

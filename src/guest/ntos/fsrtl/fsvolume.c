@@ -183,51 +183,211 @@ NTSTATUS NTAPI FsRtlNotifyVolumeEvent(PFILE_OBJECT file, ULONG code)
     return FsRtlNotifyVolumeEventEx(file, code, &n);
 }
 
-/* the heat of tiered storage is an event of a provider no session of mime enables. */
-NTSTATUS NTAPI FsRtlHeatInit(PULONG context, PDEVICE_OBJECT volume, PVOID parameter)
+#define HEAT_TAG KI_TAG('F', 's', 'H', 't')
+
+typedef struct _FSRTL_HEAT_VOLUME {
+  LIST_ENTRY Links;
+  ULONG VolumeId;
+  PDEVICE_OBJECT Volume;
+  volatile LONG64 ReadCount;
+  volatile LONG64 WriteCount;
+  volatile LONG64 CleanupCount;
+  volatile LONG64 TierMoveCount;
+  volatile LONG64 TierMoveBytes;
+  ULONG LastFromTier;
+  ULONG LastToTier;
+  ULONG LastFlags;
+} FSRTL_HEAT_VOLUME;
+
+static KSPIN_LOCK g_heat_lock;
+static LIST_ENTRY g_heat_volumes = {&g_heat_volumes, &g_heat_volumes};
+static volatile LONG g_heat_next_id;
+
+static FSRTL_HEAT_VOLUME *find_heat_volume_locked(ULONG id,
+                                                  PDEVICE_OBJECT volume)
 {
-    context[0] = 0;
-    context[1] |= 7;
-    return STATUS_SUCCESS;
+  for (PLIST_ENTRY l = g_heat_volumes.Flink; l != &g_heat_volumes;
+       l = l->Flink) {
+    FSRTL_HEAT_VOLUME *v = CONTAINING_RECORD(l, FSRTL_HEAT_VOLUME, Links);
+    if ((id && v->VolumeId == id) || (volume && v->Volume == volume))
+      return v;
+  }
+
+  return nullptr;
+}
+
+NTSTATUS NTAPI FsRtlHeatInit(PULONG context, PDEVICE_OBJECT volume,
+                             PVOID parameter)
+{
+  (void)parameter;
+  if (!context || !volume)
+    return STATUS_INVALID_PARAMETER;
+
+  FSRTL_HEAT_VOLUME *entry =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*entry), HEAT_TAG);
+  if (!entry)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  ULONG id = (ULONG)__atomic_add_fetch(&g_heat_next_id, 1, __ATOMIC_RELAXED);
+  if (!id)
+    id = (ULONG)__atomic_add_fetch(&g_heat_next_id, 1, __ATOMIC_RELAXED);
+
+  entry->VolumeId = id;
+  entry->Volume = volume;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_heat_lock, &irql);
+  InsertTailList(&g_heat_volumes, &entry->Links);
+  KeReleaseSpinLock(&g_heat_lock, irql);
+
+  context[0] = id;
+  context[1] |= 7u;
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI FsRtlHeatUninit(PULONG context, PDEVICE_OBJECT volume)
 {
-    return STATUS_SUCCESS;
+  if (!context && !volume)
+    return STATUS_INVALID_PARAMETER;
+
+  ULONG id = context ? context[0] : 0;
+  FSRTL_HEAT_VOLUME *found = nullptr;
+  KIRQL irql;
+
+  KeAcquireSpinLock(&g_heat_lock, &irql);
+  found = find_heat_volume_locked(id, volume);
+  if (found)
+    RemoveEntryList(&found->Links);
+  KeReleaseSpinLock(&g_heat_lock, irql);
+
+  if (context) {
+    context[0] = 0;
+    context[1] &= ~7u;
+  }
+
+  if (found)
+    ExFreePoolWithTag(found, HEAT_TAG);
+
+  return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI FsRtlHeatLogIo(PULONG context, PIRP irp, PVOID range, PVOID reserved, const GUID *activity)
+NTSTATUS NTAPI FsRtlHeatLogIo(PULONG context, PIRP irp, PVOID range,
+                              PVOID reserved, const GUID *activity)
 {
-    UCHAR major = IoGetCurrentIrpStackLocation(irp)->MajorFunction;
-    return major == IRP_MJ_READ || major == IRP_MJ_WRITE || major == IRP_MJ_CLEANUP ? STATUS_SUCCESS
-                                                                                     : STATUS_INVALID_PARAMETER_2_;
+  (void)range;
+  (void)reserved;
+  (void)activity;
+  if (!irp)
+    return STATUS_INVALID_PARAMETER_2_;
+
+  UCHAR major = IoGetCurrentIrpStackLocation(irp)->MajorFunction;
+  if (major != IRP_MJ_READ && major != IRP_MJ_WRITE && major != IRP_MJ_CLEANUP)
+    return STATUS_INVALID_PARAMETER_2_;
+
+  if (context && context[0] && (context[1] & 7u)) {
+    KIRQL irql;
+    KeAcquireSpinLock(&g_heat_lock, &irql);
+    FSRTL_HEAT_VOLUME *v = find_heat_volume_locked(context[0], nullptr);
+    if (v) {
+      if (major == IRP_MJ_READ)
+        __atomic_add_fetch(&v->ReadCount, 1, __ATOMIC_RELAXED);
+      else if (major == IRP_MJ_WRITE)
+        __atomic_add_fetch(&v->WriteCount, 1, __ATOMIC_RELAXED);
+      else
+        __atomic_add_fetch(&v->CleanupCount, 1, __ATOMIC_RELAXED);
+    }
+    KeReleaseSpinLock(&g_heat_lock, irql);
+  }
+
+  return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI FsRtlHeatLogTierMove(PULONG context, PVOID range, ULONGLONG size, ULONG from, ULONG to, ULONG flags,
+NTSTATUS NTAPI FsRtlHeatLogTierMove(PULONG context, PVOID range, ULONGLONG size,
+                                    ULONG from, ULONG to, ULONG flags,
                                     const GUID *activity)
 {
-    return STATUS_SUCCESS;
+  (void)activity;
+  if (!context || !range)
+    return STATUS_INVALID_PARAMETER;
+
+  if (context[0] && (context[1] & 7u)) {
+    KIRQL irql;
+    KeAcquireSpinLock(&g_heat_lock, &irql);
+    FSRTL_HEAT_VOLUME *v = find_heat_volume_locked(context[0], nullptr);
+    if (v) {
+      __atomic_add_fetch(&v->TierMoveCount, 1, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&v->TierMoveBytes, (LONG64)size, __ATOMIC_RELAXED);
+      v->LastFromTier = from;
+      v->LastToTier = to;
+      v->LastFlags = flags;
+    }
+    KeReleaseSpinLock(&g_heat_lock, irql);
+  }
+
+  return STATUS_SUCCESS;
 }
 
-/* counters of the processor block that only performance tools read, and mime keeps none. */
+#ifndef __x86_64__
+static volatile ULONG g_cc_fast_read_not_possible;
+static volatile ULONG g_cc_fast_read_wait;
+static volatile ULONG g_cc_fast_read_no_wait;
+static volatile ULONG g_cc_fast_read_resource_miss;
+static volatile ULONG g_cc_fast_mdl_read_wait;
+#endif
+
 void NTAPI FsRtlIncrementCcFastReadNotPossible(void)
 {
+#ifdef __x86_64__
+  PKPRCB prcb = KeGetCurrentPrcb();
+  __atomic_add_fetch((volatile ULONG *)((PUCHAR)prcb + 0x2D4C), 1,
+                     __ATOMIC_RELAXED);
+#else
+  __atomic_add_fetch(&g_cc_fast_read_not_possible, 1, __ATOMIC_RELAXED);
+#endif
 }
 
 void NTAPI FsRtlIncrementCcFastReadWait(void)
 {
+#ifdef __x86_64__
+  PKPRCB prcb = KeGetCurrentPrcb();
+  __atomic_add_fetch((volatile ULONG *)((PUCHAR)prcb + 0x2D48), 1,
+                     __ATOMIC_RELAXED);
+#else
+  __atomic_add_fetch(&g_cc_fast_read_wait, 1, __ATOMIC_RELAXED);
+#endif
 }
 
 void NTAPI FsRtlIncrementCcFastReadNoWait(void)
 {
+#ifdef __x86_64__
+  PKPRCB prcb = KeGetCurrentPrcb();
+  __atomic_add_fetch((volatile ULONG *)((PUCHAR)prcb + 0x2D44), 1,
+                     __ATOMIC_RELAXED);
+#else
+  __atomic_add_fetch(&g_cc_fast_read_no_wait, 1, __ATOMIC_RELAXED);
+#endif
 }
 
 void NTAPI FsRtlIncrementCcFastReadResourceMiss(void)
 {
+#ifdef __x86_64__
+  PKPRCB prcb = KeGetCurrentPrcb();
+  __atomic_add_fetch((volatile ULONG *)((PUCHAR)prcb + 0x8800), 1,
+                     __ATOMIC_RELAXED);
+#else
+  __atomic_add_fetch(&g_cc_fast_read_resource_miss, 1, __ATOMIC_RELAXED);
+#endif
 }
 
 void NTAPI FsRtlIncrementCcFastMdlReadWait(void)
 {
+#ifdef __x86_64__
+  PKPRCB prcb = KeGetCurrentPrcb();
+  __atomic_add_fetch((volatile ULONG *)((PUCHAR)prcb + 0x87C4), 1,
+                     __ATOMIC_RELAXED);
+#else
+  __atomic_add_fetch(&g_cc_fast_mdl_read_wait, 1, __ATOMIC_RELAXED);
+#endif
 }
 
 /* name surrogates and the cloud files tag may sit on a directory that has files in it. */
@@ -369,4 +529,102 @@ NTSTATUS NTAPI FsRtlMupGetProviderIdFromName(PCUNICODE_STRING name, PULONG id)
 {
     PVOID *calls = __atomic_load_n(&g_mup_calls, __ATOMIC_ACQUIRE);
     return calls ? ((MUP_PROVIDER_ID)calls[1])(name, id) : STATUS_NOT_SUPPORTED;
+}
+
+#define DO_DAX_VOLUME_ 0x10000000u
+#define FO_DIRECT_DEVICE_OPEN_VOL_ 0x00000800u
+
+NTSTATUS NTAPI CcWaitForCurrentLazyWriterActivity(void);
+BOOLEAN NTAPI CcIsThereDirtyData(PVPB vpb);
+
+BOOLEAN NTAPI FsRtlIsDaxVolume(PFILE_OBJECT file)
+{
+  if (!file || !file->Vpb)
+    return FALSE;
+
+  PDEVICE_OBJECT device = file->Vpb->DeviceObject;
+  if (!device)
+    return FALSE;
+
+  return (device->Flags & DO_DAX_VOLUME_) != 0;
+}
+
+NTSTATUS NTAPI FsRtlSyncVolumes(PDEVICE_OBJECT target_device,
+                                PLARGE_INTEGER timeout,
+                                PDEVICE_OBJECT *failed_device)
+{
+  (void)timeout;
+  if (failed_device)
+    *failed_device = nullptr;
+
+  NTSTATUS status = CcWaitForCurrentLazyWriterActivity();
+  if (!NT_SUCCESS(status)) {
+    if (failed_device)
+      *failed_device = target_device;
+    return status;
+  }
+
+  if (target_device && target_device->Vpb &&
+      CcIsThereDirtyData(target_device->Vpb)) {
+    if (failed_device)
+      *failed_device = target_device;
+    return STATUS_UNSUCCESSFUL_;
+  }
+
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI FsRtlQueryInformationFile(PFILE_OBJECT file, PVOID info,
+                                         ULONG length,
+                                         FILE_INFORMATION_CLASS klass,
+                                         PULONG returned)
+{
+  if (returned)
+    *returned = 0;
+  if (!file || (!info && length))
+    return STATUS_INVALID_PARAMETER;
+  if (file->Flags & FO_DIRECT_DEVICE_OPEN_VOL_)
+    return STATUS_INVALID_DEVICE_REQUEST;
+
+  PDEVICE_OBJECT device = IoGetRelatedDeviceObject(file);
+  if (!device)
+    return STATUS_INVALID_DEVICE_REQUEST;
+
+  PIRP irp = IoAllocateIrp(device->StackSize, FALSE);
+  if (!irp)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  KEVENT done;
+  IO_STATUS_BLOCK iosb = {};
+  KeInitializeEvent(&done, NotificationEvent, FALSE);
+
+  irp->Flags = IRP_SYNCHRONOUS_API;
+  irp->UserEvent = &done;
+  irp->UserIosb = &iosb;
+  irp->RequestorMode = KernelMode;
+  irp->Tail.Overlay.OriginalFileObject = file;
+  irp->Tail.Overlay.Thread = PsGetCurrentThread();
+  irp->AssociatedIrp.SystemBuffer = info;
+
+  PIO_STACK_LOCATION stack = IoGetNextIrpStackLocation(irp);
+  stack->MajorFunction = IRP_MJ_QUERY_INFORMATION;
+  stack->FileObject = file;
+  stack->DeviceObject = device;
+  stack->Parameters.QueryFile.Length = length;
+  stack->Parameters.QueryFile.FileInformationClass = klass;
+
+  NTSTATUS status = IofCallDriver(device, irp);
+  if (status == STATUS_PENDING) {
+    KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
+    status = iosb.Status;
+  }
+  else {
+    iosb = irp->IoStatus;
+  }
+
+  IoFreeIrp(irp);
+
+  if (NT_SUCCESS(status) && returned)
+    *returned = (ULONG)iosb.Information;
+  return status;
 }

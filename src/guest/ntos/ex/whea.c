@@ -1314,20 +1314,64 @@ NTSTATUS NTAPI WheaInitializeDeferredRecoveryObject(WHEA_DEFERRED_RECOVERY_OBJEC
     return STATUS_SUCCESS;
 }
 
-BOOLEAN NTAPI WheaRequestDeferredRecovery(WHEA_DEFERRED_RECOVERY_OBJECT *object, PVOID context)
+typedef void(NTAPI *PWHEA_DEFERRED_RECOVERY_ROUTINE)(PVOID context);
+typedef BOOLEAN(NTAPI *PWHEA_SIGNAL_OVERRIDE_HANDLER)(ULONG type,
+                                                      ULONG_PTR context);
+
+static KSPIN_LOCK g_whea_dro_lock;
+static WHEA_DEFERRED_RECOVERY_OBJECT *g_whea_dro_head;
+PWHEA_SIGNAL_OVERRIDE_HANDLER WheaSignalOverrideHandlers[8];
+
+BOOLEAN NTAPI WheaRequestDeferredRecovery(
+    WHEA_DEFERRED_RECOVERY_OBJECT *object, PVOID context)
 {
+  if (!object || !object->Routine)
     return FALSE;
+  if (__atomic_exchange_n(&object->Queued, 1, __ATOMIC_ACQ_REL))
+    return FALSE;
+  object->Context = context;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_whea_dro_lock, &irql);
+  object->Next = g_whea_dro_head;
+  g_whea_dro_head = object;
+  KeReleaseSpinLock(&g_whea_dro_lock, irql);
+  return TRUE;
 }
 
 BOOLEAN NTAPI WheaDeferredRecoveryService(void)
 {
+  KIRQL irql;
+  KeAcquireSpinLock(&g_whea_dro_lock, &irql);
+  WHEA_DEFERRED_RECOVERY_OBJECT *list = g_whea_dro_head;
+  g_whea_dro_head = nullptr;
+  KeReleaseSpinLock(&g_whea_dro_lock, irql);
+
+  if (!list)
     return FALSE;
+
+  while (list) {
+    WHEA_DEFERRED_RECOVERY_OBJECT *cur = list;
+    list = (WHEA_DEFERRED_RECOVERY_OBJECT *)cur->Next;
+    cur->Next = nullptr;
+    PWHEA_DEFERRED_RECOVERY_ROUTINE fn =
+        (PWHEA_DEFERRED_RECOVERY_ROUTINE)cur->Routine;
+    PVOID ctx = cur->Context;
+    __atomic_store_n(&cur->Queued, 0, __ATOMIC_RELEASE);
+    if (fn)
+      fn(ctx);
+  }
+  return TRUE;
 }
 
-/* no override handler is registered for any type. */
 BOOLEAN NTAPI WheaSignalHandlerOverride(ULONG type, ULONG_PTR context)
 {
+  if (type >= 8u)
     return FALSE;
+  PWHEA_SIGNAL_OVERRIDE_HANDLER fn =
+      __atomic_load_n(&WheaSignalOverrideHandlers[type], __ATOMIC_ACQUIRE);
+  if (!fn)
+    return FALSE;
+  return fn(type, context);
 }
 
 PUCHAR NTAPI PsGetProcessImageFileName(PEPROCESS process);
@@ -1348,4 +1392,490 @@ void NTAPI WheaGetCurrentProcessName(PUCHAR *name, PULONG length)
     if (n > room)
         *length = n = room;
     memcpy(*name, image, n);
+}
+
+#define STATUS_HARDWARE_MEMORY_ERROR_ ((NTSTATUS)0xC0000713L)
+#define WHEA_OFFLINE_TAG KI_TAG('W', 'h', 'O', 'f')
+#define WHEA_OVERRIDE_TAG KI_TAG('W', 'h', 'O', 'v')
+
+typedef BOOLEAN(NTAPI *PWHEA_OFFLINE_NOTIFY_CALLBACK)(ULONG64 pfn,
+                                                      BOOLEAN is_memory_error,
+                                                      BOOLEAN force,
+                                                      PVOID context);
+
+typedef struct _WHEA_OFFLINE_NOTIFY_ENTRY {
+  LIST_ENTRY Links;
+  PWHEA_OFFLINE_NOTIFY_CALLBACK Callback;
+  PVOID Context;
+} WHEA_OFFLINE_NOTIFY_ENTRY;
+
+typedef struct _WHEA_PAGE_STATE {
+  struct _WHEA_PAGE_STATE *Next;
+  ULONG64 Pfn;
+  BOOLEAN Poisoned;
+  BOOLEAN Offlined;
+} WHEA_PAGE_STATE;
+
+static EX_PUSH_LOCK g_offline_lock;
+static LIST_ENTRY g_offline_notify_list = {
+  &g_offline_notify_list, &g_offline_notify_list
+};
+static WHEA_PAGE_STATE *g_page_states;
+static volatile LONG g_notify_all_offlines_cache;
+static volatile LONG g_etw_flushed_count;
+
+typedef struct _WHEA_OVERRIDE_ENTRY {
+  BOOLEAN Active;
+  ULONG SourceId;
+  WHEA_ERROR_SOURCE_CONFIGURATION Config;
+} WHEA_OVERRIDE_ENTRY;
+
+static WHEA_OVERRIDE_ENTRY *g_override_table;
+
+typedef NTSTATUS(NTAPI *PWHEA_PRM_TRANSLATE_DIMM)(PVOID dimm_addr,
+                                                  PULONG64 phys_addr);
+typedef NTSTATUS(NTAPI *PWHEA_PRM_TRANSLATE_PHYS)(ULONG64 phys_addr,
+                                                  PVOID dimm_addr);
+
+static PWHEA_PRM_TRANSLATE_DIMM volatile g_prm_translate_dimm;
+static PWHEA_PRM_TRANSLATE_PHYS volatile g_prm_translate_phys;
+
+static WHEA_PAGE_STATE *find_page_state_locked(ULONG64 pfn)
+{
+  for (WHEA_PAGE_STATE *e = g_page_states; e; e = e->Next) {
+    if (e->Pfn == pfn)
+      return e;
+  }
+  return nullptr;
+}
+
+NTSTATUS NTAPI WheaAttemptClearPoison(ULONG64 physical_address,
+                                      BOOLEAN is_memory_error, PVOID context)
+{
+  (void)context;
+  if (!physical_address)
+    return STATUS_INVALID_PARAMETER;
+
+  ULONG64 pfn = physical_address >> 12;
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_offline_lock);
+  WHEA_PAGE_STATE *st = find_page_state_locked(pfn);
+  if (st)
+    st->Poisoned = FALSE;
+  ExfReleasePushLockExclusive(&g_offline_lock);
+  KeLeaveCriticalRegion();
+
+  struct {
+    ULONG64 PhysicalAddress;
+    ULONG64 Pfn;
+    BOOLEAN IsMemoryError;
+  } payload = {physical_address, pfn, is_memory_error != 0};
+  log_event(0x80000031u, 0, &payload, sizeof(payload));
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI WheaAttemptPhysicalPageOffline(ULONG64 pfn,
+                                              BOOLEAN is_memory_error,
+                                              BOOLEAN force, BOOLEAN persist,
+                                              PVOID context)
+{
+  (void)persist;
+  (void)context;
+  if (!pfn)
+    return STATUS_INVALID_PARAMETER;
+
+  PWHEA_OFFLINE_NOTIFY_CALLBACK cbs[16];
+  PVOID cb_ctxs[16];
+  ULONG cb_count = 0;
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockShared(&g_offline_lock);
+  for (PLIST_ENTRY l = g_offline_notify_list.Flink;
+       l != &g_offline_notify_list && cb_count < RTL_NUMBER_OF(cbs);
+       l = l->Flink) {
+    WHEA_OFFLINE_NOTIFY_ENTRY *e =
+      CONTAINING_RECORD(l, WHEA_OFFLINE_NOTIFY_ENTRY, Links);
+    cbs[cb_count] = e->Callback;
+    cb_ctxs[cb_count] = e->Context;
+    cb_count++;
+  }
+  ExfReleasePushLockShared(&g_offline_lock);
+  KeLeaveCriticalRegion();
+
+  for (ULONG i = 0; i < cb_count; i++)
+    cbs[i](pfn, is_memory_error, force, cb_ctxs[i]);
+
+  WHEA_PAGE_STATE *fresh =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*fresh), WHEA_OFFLINE_TAG);
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_offline_lock);
+  WHEA_PAGE_STATE *st = find_page_state_locked(pfn);
+  if (!st && fresh) {
+    st = fresh;
+    fresh = nullptr;
+    st->Pfn = pfn;
+    st->Next = g_page_states;
+    g_page_states = st;
+  }
+  if (st) {
+    st->Offlined = TRUE;
+    st->Poisoned = is_memory_error != 0;
+  }
+  ExfReleasePushLockExclusive(&g_offline_lock);
+  KeLeaveCriticalRegion();
+
+  if (fresh)
+    ExFreePoolWithTag(fresh, WHEA_OFFLINE_TAG);
+
+  struct {
+    ULONG64 Pfn;
+    BOOLEAN IsMemoryError;
+    BOOLEAN Force;
+  } payload = {pfn, is_memory_error != 0, force != 0};
+  log_event(0x80000032u, 0, &payload, sizeof(payload));
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI WheaAttemptRowOffline(ULONG64 pfn, PVOID row_info, ULONG count,
+                                     PVOID status_array)
+{
+  (void)row_info;
+  if (!count)
+    return STATUS_SUCCESS;
+
+  if (!status_array)
+    return STATUS_INVALID_PARAMETER;
+
+  NTSTATUS *results = status_array;
+  for (ULONG i = 0; i < count; i++) {
+    results[i] = WheaAttemptPhysicalPageOffline(pfn + i, TRUE, FALSE, FALSE,
+                                                nullptr);
+  }
+  return STATUS_SUCCESS;
+}
+
+typedef struct _WHEA_ERROR_SOURCE_SUMMARY {
+  ULONG ErrorSourceId;
+  ULONG MaxRawDataLength;
+} WHEA_ERROR_SOURCE_SUMMARY;
+
+NTSTATUS NTAPI WheaGetErrorSourceInfo(ULONG source_type, PULONG count_out,
+                                      PVOID *info_out, ULONG pool_tag)
+{
+  if (!count_out || !info_out)
+    return STATUS_INVALID_PARAMETER;
+
+  *count_out = 0;
+  *info_out = nullptr;
+  whea_initialize();
+
+  ULONG count = 0;
+  for (PWHEA_SOURCE s = __atomic_load_n(&g_sources, __ATOMIC_ACQUIRE); s;
+       s = s->Next) {
+    if (s->Descriptor.Type == source_type &&
+        s->Descriptor.State != WheaErrSrcStateRemoved)
+      count++;
+  }
+
+  if (!count)
+    return STATUS_SUCCESS;
+
+  ULONG tag = pool_tag ? pool_tag : WHEA_TAG;
+  WHEA_ERROR_SOURCE_SUMMARY *arr =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)count * sizeof(*arr), tag);
+  if (!arr)
+    return STATUS_NO_MEMORY;
+
+  ULONG idx = 0;
+  for (PWHEA_SOURCE s = __atomic_load_n(&g_sources, __ATOMIC_ACQUIRE);
+       s && idx < count; s = s->Next) {
+    if (s->Descriptor.Type == source_type &&
+        s->Descriptor.State != WheaErrSrcStateRemoved) {
+      arr[idx].ErrorSourceId = s->Descriptor.ErrorSourceId;
+      arr[idx].MaxRawDataLength = s->Descriptor.MaxRawDataLength;
+      idx++;
+    }
+  }
+
+  *count_out = idx;
+  *info_out = arr;
+  return STATUS_SUCCESS;
+}
+
+BOOLEAN NTAPI WheaGetNotifyAllOfflinesPolicy(void)
+{
+  LONG cached = __atomic_load_n(&g_notify_all_offlines_cache, __ATOMIC_ACQUIRE);
+  if (cached)
+    return cached == 2;
+
+  BOOLEAN enabled = TRUE;
+  if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+    UNICODE_STRING path = RTL_CONSTANT_STRING(
+      L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\WHEA\\Policy");
+    UNICODE_STRING val = RTL_CONSTANT_STRING(L"NotifyAllOfflines");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(
+      &oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
+    HANDLE key = nullptr;
+
+    if (NT_SUCCESS(ZwOpenKey(&key, 0x20019u, &oa))) {
+      UCHAR raw[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+      ULONG got = 0;
+      PKEY_VALUE_PARTIAL_INFORMATION info =
+        (PKEY_VALUE_PARTIAL_INFORMATION)raw;
+      if (NT_SUCCESS(ZwQueryValueKey(key, &val, KeyValuePartialInformation, raw,
+                                     sizeof(raw), &got)) &&
+          info->DataLength >= sizeof(ULONG)) {
+        enabled = (*(const ULONG *)info->Data) <= 1u;
+      }
+      ZwClose(key);
+    }
+
+    __atomic_store_n(&g_notify_all_offlines_cache, enabled ? 2 : 1,
+                     __ATOMIC_RELEASE);
+  }
+
+  return enabled;
+}
+
+BOOLEAN NTAPI WheaIsAltContextAllocPossible(PEPROCESS process,
+                                            BOOLEAN check_vad,
+                                            PULONG reason_out)
+{
+  if (reason_out)
+    *reason_out = 0;
+
+  if (!process) {
+    if (reason_out)
+      *reason_out = 1;
+    return FALSE;
+  }
+
+  if (process->Terminating || process->Exited || process->SystemProcess) {
+    if (reason_out)
+      *reason_out = 2;
+    return FALSE;
+  }
+
+  if (check_vad && !process->Peb) {
+    if (reason_out)
+      *reason_out = 3;
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+NTSTATUS NTAPI WheaPrmTranslateDimmAddress(PVOID dimm_addr,
+                                           PULONG64 physical_addr_out)
+{
+  if (!dimm_addr || !physical_addr_out)
+    return STATUS_INVALID_PARAMETER;
+
+  *physical_addr_out = 0;
+  PWHEA_PRM_TRANSLATE_DIMM fn =
+    __atomic_load_n(&g_prm_translate_dimm, __ATOMIC_ACQUIRE);
+  if (fn)
+    return fn(dimm_addr, physical_addr_out);
+
+  return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS NTAPI WheaPrmTranslatePhysicalAddress(ULONG64 physical_addr,
+                                               PVOID dimm_addr_out)
+{
+  if (!physical_addr || !dimm_addr_out)
+    return STATUS_INVALID_PARAMETER;
+
+  PWHEA_PRM_TRANSLATE_PHYS fn =
+    __atomic_load_n(&g_prm_translate_phys, __ATOMIC_ACQUIRE);
+  if (fn)
+    return fn(physical_addr, dimm_addr_out);
+
+  return STATUS_NOT_SUPPORTED;
+}
+
+void NTAPI WheaProcessWaitingETWEvents(void)
+{
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+
+  whea_initialize();
+  ExAcquireFastMutex(&g_table_lock);
+  if (g_deferred_events && g_deferred_bytes) {
+    g_deferred_bytes = 0;
+    __atomic_add_fetch(&g_etw_flushed_count, 1, __ATOMIC_RELAXED);
+  }
+  ExReleaseFastMutex(&g_table_lock);
+}
+
+void NTAPI WheaRecoveryBugCheck(PWHEA_ERROR_RECORD record,
+                                PWHEA_ERROR_SOURCE_DESCRIPTOR source)
+{
+  if (record && source) {
+    finalize_record(record, source);
+    write_record(0, record);
+    bugcheck_system(source, record);
+  }
+
+  KeBugCheckEx(WHEA_UNCORRECTABLE_ERROR, source ? source->Type : 0,
+               (ULONG_PTR)record, 0, 0);
+}
+
+NTSTATUS NTAPI WheaRegisterErrorSourceOverride(
+  PWHEA_ERROR_SOURCE_DESCRIPTOR descriptor,
+  PWHEA_ERROR_SOURCE_CONFIGURATION config, PVOID context)
+{
+  if (!descriptor || !config)
+    return STATUS_INVALID_PARAMETER;
+
+  if (descriptor->Type > WHEA_TYPE_MAX ||
+      descriptor->Type == WHEA_TYPE_DEVICE_DRIVER)
+    return STATUS_INVALID_PARAMETER;
+
+  if (!config->Correct || !config->Initialize || !config->CreateRecord ||
+      !config->Recover || !config->Uninitialize)
+    return STATUS_INVALID_PARAMETER;
+
+  whea_initialize();
+  ExAcquireFastMutex(&g_config_lock);
+
+  WHEA_OVERRIDE_ENTRY *table = g_override_table;
+  if (!table) {
+    table = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                            (WHEA_TYPE_MAX + 1) * sizeof(*table),
+                            WHEA_OVERRIDE_TAG);
+    if (!table) {
+      ExReleaseFastMutex(&g_config_lock);
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    g_override_table = table;
+  }
+
+  if (table[descriptor->Type].Active) {
+    ExReleaseFastMutex(&g_config_lock);
+    return STATUS_WHEA_HANDLES_OPEN;
+  }
+
+  table[descriptor->Type].Active = TRUE;
+  table[descriptor->Type].Config = *config;
+  g_config[descriptor->Type].Flags = config->Flags;
+  g_config[descriptor->Type].Correct = config->Correct;
+  g_config[descriptor->Type].Initialize = config->Initialize;
+  g_config[descriptor->Type].CreateRecord = config->CreateRecord;
+  g_config[descriptor->Type].Recover = config->Recover;
+  g_config[descriptor->Type].Uninitialize = config->Uninitialize;
+  g_config[descriptor->Type].Configured = TRUE;
+  ExReleaseFastMutex(&g_config_lock);
+
+  descriptor->Flags |= WHEA_SOURCE_FLAG_OVERRIDE;
+  NTSTATUS status = WheaAddErrorSource(descriptor, context);
+  if (!NT_SUCCESS(status)) {
+    ExAcquireFastMutex(&g_config_lock);
+    table[descriptor->Type].Active = FALSE;
+    g_config[descriptor->Type].Configured = FALSE;
+    set_defaults(&g_config[descriptor->Type]);
+    ExReleaseFastMutex(&g_config_lock);
+    return status;
+  }
+
+  ExAcquireFastMutex(&g_config_lock);
+  table[descriptor->Type].SourceId = descriptor->ErrorSourceId;
+  ExReleaseFastMutex(&g_config_lock);
+  return STATUS_SUCCESS;
+}
+
+void NTAPI WheaUnregisterErrorSourceOverride(ULONG source_type, ULONG source_id)
+{
+  if (source_type > WHEA_TYPE_MAX)
+    return;
+
+  whea_initialize();
+  if (source_id)
+    WheaRemoveErrorSource(source_id);
+
+  ExAcquireFastMutex(&g_config_lock);
+  if (g_override_table && g_override_table[source_type].Active) {
+    g_override_table[source_type].Active = FALSE;
+    g_override_table[source_type].SourceId = 0;
+    g_config[source_type].Configured = FALSE;
+    set_defaults(&g_config[source_type]);
+  }
+  ExReleaseFastMutex(&g_config_lock);
+}
+
+NTSTATUS NTAPI WheaRegisterInUsePageOfflineNotification(PVOID callback,
+                                                        PVOID context)
+{
+  if (!callback)
+    return STATUS_INVALID_PARAMETER;
+
+  WHEA_OFFLINE_NOTIFY_ENTRY *entry =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*entry), WHEA_TAG);
+  if (!entry)
+    return STATUS_NO_MEMORY;
+
+  entry->Callback = (PWHEA_OFFLINE_NOTIFY_CALLBACK)callback;
+  entry->Context = context;
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_offline_lock);
+  for (PLIST_ENTRY l = g_offline_notify_list.Flink;
+       l != &g_offline_notify_list; l = l->Flink) {
+    WHEA_OFFLINE_NOTIFY_ENTRY *cur =
+      CONTAINING_RECORD(l, WHEA_OFFLINE_NOTIFY_ENTRY, Links);
+    if (cur->Callback == entry->Callback) {
+      ExfReleasePushLockExclusive(&g_offline_lock);
+      KeLeaveCriticalRegion();
+      ExFreePoolWithTag(entry, WHEA_TAG);
+      return STATUS_OBJECT_NAME_COLLISION;
+    }
+  }
+  InsertTailList(&g_offline_notify_list, &entry->Links);
+  ExfReleasePushLockExclusive(&g_offline_lock);
+  KeLeaveCriticalRegion();
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI WheaUnregisterInUsePageOfflineNotification(PVOID callback)
+{
+  if (!callback)
+    return STATUS_INVALID_PARAMETER;
+
+  WHEA_OFFLINE_NOTIFY_ENTRY *found = nullptr;
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_offline_lock);
+  for (PLIST_ENTRY l = g_offline_notify_list.Flink;
+       l != &g_offline_notify_list; l = l->Flink) {
+    WHEA_OFFLINE_NOTIFY_ENTRY *cur =
+      CONTAINING_RECORD(l, WHEA_OFFLINE_NOTIFY_ENTRY, Links);
+    if (cur->Callback == (PWHEA_OFFLINE_NOTIFY_CALLBACK)callback) {
+      RemoveEntryList(&cur->Links);
+      found = cur;
+      break;
+    }
+  }
+  ExfReleasePushLockExclusive(&g_offline_lock);
+  KeLeaveCriticalRegion();
+
+  if (!found)
+    return STATUS_NOT_FOUND;
+
+  ExFreePoolWithTag(found, WHEA_TAG);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI WheaTerminateProcess(void)
+{
+  PEPROCESS process = PsCurrentProcess();
+  if (!process || process == PsInitialSystemProcess || process->SystemProcess)
+    return STATUS_ACCESS_DENIED;
+
+  UCHAR name_buf[32] = {};
+  PUCHAR name_ptr = name_buf;
+  ULONG name_len = sizeof(name_buf);
+  WheaGetCurrentProcessName(&name_ptr, &name_len);
+  log_event(0x80000033u, 1, name_buf, name_len);
+  return PspTerminateProcess(process, STATUS_HARDWARE_MEMORY_ERROR_);
 }

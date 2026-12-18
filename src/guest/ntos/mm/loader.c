@@ -661,12 +661,23 @@ static NTSTATUS load_image(PCUNICODE_STRING path, ULONG depth, PKLDR_DATA_TABLE_
  * a name is a contract up to its last number.
  */
 static const struct {
-    const char *Contract, *Host;
+  const char *Contract, *Host;
 } g_extension_hosts[] = {
-    {"ext-ms-win-accel-api-km-l1-1", "winaccel.sys"},  {"ext-ms-win-fs-clfs-l1-1", "clfs.sys"},
-    {"ext-ms-win-ntos-clipsp-l1-1", "clipsp.sys"},     {"ext-ms-win-ntos-globmerger-l1-1", "globmerger.sys"},
-    {"ext-ms-win-ntos-kcminitcfg-l1-1", "cmimcext.sys"}, {"ext-ms-win-ntos-tm-l1-1", "tm.sys"},
-    {"ext-ms-win-ntos-ucode-l1-1", "ntosext.sys"},     {"ext-ms-win-ntos-werkernel-l1-1", "werkernel.sys"},
+  {"ext-ms-win-accel-api-km-l1-1", "winaccel.sys"},
+  {"ext-ms-win-fs-clfs-l1-1", "clfs.sys"},
+  {"ext-ms-win-ntos-clipsp-l1-1", "clipsp.sys"},
+  {"ext-ms-win-ntos-globmerger-l1-1", "globmerger.sys"},
+  {"ext-ms-win-ntos-kcminitcfg-l1-1", "cmimcext.sys"},
+  {"ext-ms-win-ntos-ksecurity-l1-1", "ntoskrnl.exe"},
+  {"ext-ms-win-ntos-ksr-l1-1", "ntoskrnl.exe"},
+  {"ext-ms-win-ntos-processparameters-l1-1", "ntoskrnl.exe"},
+  {"ext-ms-win-ntos-runlevels-l1-1", "ntoskrnl.exe"},
+  {"ext-ms-win-ntos-stateseparation-l1-1", "ntoskrnl.exe"},
+  {"ext-ms-win-ntos-tm-l1-1", "tm.sys"},
+  {"ext-ms-win-ntos-trace-l1-1", "ntoskrnl.exe"},
+  {"ext-ms-win-ntos-ucode-l1-1", "ntosext.sys"},
+  {"ext-ms-win-ntos-werkernel-l1-1", "werkernel.sys"},
+  {"ext-ms-win-ntos-win32k-l1-1", "win32k.sys"},
 };
 
 /*
@@ -1165,8 +1176,10 @@ void MiBindKernelImports(void)
             continue;
         PKLDR_DATA_TABLE_ENTRY from = module_by_name(host);
         NTSTATUS status;
-        if (!from && (own_file(L"\\Windows\\System32\\drivers\\", host) || own_file(L"\\Windows\\System32\\", host)))
-            from = import_module(host, 0, &status);
+        if (!from && _stricmp(host, "win32k.sys") != 0 &&
+            (own_file(L"\\Windows\\System32\\drivers\\", host) ||
+             own_file(L"\\Windows\\System32\\", host)))
+          from = import_module(host, 0, &status);
         if (!from)
             continue;
         PIMAGE_THUNK_DATA64 names = (PIMAGE_THUNK_DATA64)(base + d->OriginalFirstThunk);

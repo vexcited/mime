@@ -42,7 +42,9 @@ typedef struct _FC_PROVIDER {
     LONG Armed;
 } FC_PROVIDER;
 
-static ULONG64 g_change_stamp;
+ULONG64 CmFcChangeStamp = 1;
+static volatile LONG64 g_usage_records_total;
+static volatile LONG64 g_usage_notifies_total;
 static FAST_MUTEX g_lock;
 static LONG g_lock_ready;
 static LIST_ENTRY g_changes = {&g_changes, &g_changes};
@@ -51,6 +53,31 @@ static PKTIMER g_flush_timer;
 static PKDPC g_flush_dpc;
 static WORK_QUEUE_ITEM g_flush_item;
 static LONG g_flush_queued, g_timer_set;
+
+typedef struct _RTL_FEATURE_USAGE_REPORT {
+  ULONG FeatureId;
+  USHORT ReportingKind;
+  USHORT ReportingOptions;
+} RTL_FEATURE_USAGE_REPORT;
+
+typedef struct _RTL_FEATURE_CONFIGURATION {
+  ULONG FeatureId;
+  ULONG Flags;
+  ULONG VariantPayload;
+} RTL_FEATURE_CONFIGURATION, *PRTL_FEATURE_CONFIGURATION;
+
+typedef struct _FC_TABLE {
+  PRTL_FEATURE_CONFIGURATION Entries;
+  SIZE_T Count;
+} FC_TABLE;
+
+static FC_TABLE g_public_tables[FEATURE_CONFIGURATION_TYPES];
+static FC_TABLE g_internal_tables[FEATURE_CONFIGURATION_TYPES];
+static PUCHAR g_internal_variant_data;
+static SIZE_T g_internal_variant_size;
+static volatile LONG64 g_usage_flushes_total;
+
+#define STATUS_BUFFER_OVERFLOW_ ((NTSTATUS)0x80000005L)
 
 static void NTAPI flush_providers(PVOID parameter);
 
@@ -88,17 +115,21 @@ static void ready(void)
         KiPause();
 }
 
-NTSTATUS NTAPI RtlQueryFeatureConfiguration(ULONG id, ULONG type, PULONG64 change_stamp, PVOID configuration)
+NTSTATUS NTAPI RtlQueryFeatureConfiguration(ULONG id, ULONG type,
+                                            PULONG64 change_stamp,
+                                            PVOID configuration)
 {
-    if (type >= FEATURE_CONFIGURATION_TYPES)
-        return STATUS_INVALID_PARAMETER;
-    *change_stamp = __atomic_load_n(&g_change_stamp, __ATOMIC_ACQUIRE);
-    return STATUS_NOT_FOUND_;
+  (void)id;
+  (void)configuration;
+  if (type >= FEATURE_CONFIGURATION_TYPES || !change_stamp)
+    return STATUS_INVALID_PARAMETER;
+  *change_stamp = __atomic_load_n(&CmFcChangeStamp, __ATOMIC_ACQUIRE);
+  return STATUS_NOT_FOUND_;
 }
 
 ULONG64 NTAPI RtlQueryFeatureConfigurationChangeStamp(void)
 {
-    return __atomic_load_n(&g_change_stamp, __ATOMIC_ACQUIRE);
+  return __atomic_load_n(&CmFcChangeStamp, __ATOMIC_ACQUIRE);
 }
 
 static void NTAPI change_worker(PVOID parameter)
@@ -200,9 +231,163 @@ void NTAPI RtlArmFeatureUsageProviderFlushNotification(PVOID handle, UCHAR flags
 
 void NTAPI RtlRecordFeatureUsage(PVOID usage, ULONG_PTR count)
 {
+  if (!usage || !count)
+    return;
+  __atomic_add_fetch(&g_usage_records_total, (LONG64)count, __ATOMIC_RELAXED);
 }
 
 NTSTATUS NTAPI RtlNotifyFeatureUsage(PVOID report)
 {
-    return STATUS_SUCCESS;
+  if (!report)
+    return STATUS_INVALID_PARAMETER;
+  const RTL_FEATURE_USAGE_REPORT *r = (const RTL_FEATURE_USAGE_REPORT *)report;
+  if (!r->FeatureId)
+    return STATUS_INVALID_PARAMETER;
+  __atomic_add_fetch(&g_usage_notifies_total, 1, __ATOMIC_RELAXED);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS fc_query_single(const FC_TABLE *tables, ULONG feature_id,
+                                ULONG type, PULONG64 change_stamp,
+                                PRTL_FEATURE_CONFIGURATION out)
+{
+  if (type >= FEATURE_CONFIGURATION_TYPES || !out) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  ready();
+  ExAcquireFastMutex(&g_lock);
+  ULONG64 stamp = __atomic_load_n(&CmFcChangeStamp, __ATOMIC_ACQUIRE);
+  const FC_TABLE *t = &tables[type];
+  NTSTATUS status = STATUS_NOT_FOUND_;
+
+  for (SIZE_T i = 0; i < t->Count; i++) {
+    if (t->Entries[i].FeatureId == feature_id) {
+      *out = t->Entries[i];
+      status = STATUS_SUCCESS;
+      break;
+    }
+  }
+
+  ExReleaseFastMutex(&g_lock);
+  if (change_stamp) {
+    *change_stamp = stamp;
+  }
+  return status;
+}
+
+static NTSTATUS fc_query_all(const FC_TABLE *tables, ULONG type,
+                             PULONG64 change_stamp,
+                             PRTL_FEATURE_CONFIGURATION out, PSIZE_T count)
+{
+  if (type >= FEATURE_CONFIGURATION_TYPES || !count) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  ready();
+  ExAcquireFastMutex(&g_lock);
+  ULONG64 stamp = __atomic_load_n(&CmFcChangeStamp, __ATOMIC_ACQUIRE);
+  const FC_TABLE *t = &tables[type];
+  SIZE_T avail = *count;
+  SIZE_T need = t->Count;
+  NTSTATUS status = STATUS_SUCCESS;
+
+  *count = need;
+  if (need > avail) {
+    status = STATUS_BUFFER_OVERFLOW_;
+  }
+  else if (need && out) {
+    memcpy(out, t->Entries, need * sizeof(RTL_FEATURE_CONFIGURATION));
+  }
+  else if (need && !out) {
+    status = STATUS_BUFFER_OVERFLOW_;
+  }
+
+  ExReleaseFastMutex(&g_lock);
+  if (change_stamp) {
+    *change_stamp = stamp;
+  }
+  return status;
+}
+
+NTSTATUS NTAPI RtlFlushFeatureUsage(ULONG flags, PVOID context)
+{
+  ready();
+  ExAcquireFastMutex(&g_lock);
+
+  for (PLIST_ENTRY l = g_providers.Flink; l != &g_providers; l = l->Flink) {
+    FC_PROVIDER *provider = CONTAINING_RECORD(l, FC_PROVIDER, Links);
+    LONG was_armed = __atomic_exchange_n(&provider->Armed, 0, __ATOMIC_ACQ_REL);
+    if (was_armed || (flags & 1u)) {
+      provider->Callback(flags ? flags : 1u, context, provider->Context);
+    }
+  }
+
+  __atomic_store_n(&g_timer_set, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_flush_queued, 0, __ATOMIC_RELEASE);
+  __atomic_add_fetch(&g_usage_flushes_total, 1, __ATOMIC_RELAXED);
+  ExReleaseFastMutex(&g_lock);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI RtlQueryInternalFeatureConfiguration(ULONG feature_id,
+                                                    ULONG type,
+                                                    PULONG64 change_stamp,
+                                                    PVOID configuration)
+{
+  return fc_query_single(g_internal_tables, feature_id, type, change_stamp,
+                         (PRTL_FEATURE_CONFIGURATION)configuration);
+}
+
+NTSTATUS NTAPI RtlQueryAllFeatureConfigurations(ULONG type,
+                                                PULONG64 change_stamp,
+                                                PVOID configurations,
+                                                PSIZE_T count)
+{
+  return fc_query_all(g_public_tables, type, change_stamp,
+                      (PRTL_FEATURE_CONFIGURATION)configurations, count);
+}
+
+NTSTATUS NTAPI RtlQueryAllInternalFeatureConfigurations(ULONG type,
+                                                        PULONG64 change_stamp,
+                                                        PVOID configurations,
+                                                        PSIZE_T count)
+{
+  return fc_query_all(g_internal_tables, type, change_stamp,
+                      (PRTL_FEATURE_CONFIGURATION)configurations, count);
+}
+
+NTSTATUS NTAPI RtlQueryAllInternalRuntimeFeatureConfigurations(
+    PULONG64 change_stamp, PVOID configurations, PSIZE_T count,
+    PVOID variant_buffer, PSIZE_T variant_size)
+{
+  if (!count) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  NTSTATUS status =
+      fc_query_all(g_internal_tables, 1, change_stamp,
+                   (PRTL_FEATURE_CONFIGURATION)configurations, count);
+  if (!NT_SUCCESS(status) && status != STATUS_BUFFER_OVERFLOW_) {
+    return status;
+  }
+
+  if (variant_size) {
+    ready();
+    ExAcquireFastMutex(&g_lock);
+    SIZE_T avail = *variant_size;
+    SIZE_T need = g_internal_variant_size;
+    *variant_size = need;
+
+    if (need > avail || (need && !variant_buffer)) {
+      status = STATUS_BUFFER_OVERFLOW_;
+    }
+    else if (need && g_internal_variant_data) {
+      memcpy(variant_buffer, g_internal_variant_data, need);
+    }
+
+    ExReleaseFastMutex(&g_lock);
+  }
+
+  return status;
 }

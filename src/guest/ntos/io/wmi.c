@@ -1758,3 +1758,180 @@ LARGE_INTEGER NTAPI WmiGetClock(ULONG type, PVOID context)
     }
     return now;
 }
+
+NTSTATUS NTAPI IoWMIHandleToInstanceName(PVOID data_block_object,
+                                         HANDLE file_handle,
+                                         PUNICODE_STRING instance_name)
+{
+  (void)data_block_object;
+  if (!file_handle || !instance_name)
+    return STATUS_INVALID_PARAMETER;
+
+  PFILE_OBJECT file = nullptr;
+  NTSTATUS status = ObReferenceHandleFor(file_handle, 0, IoFileObjectTypeObject,
+                                         KernelMode, (PVOID *)&file);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  WCHAR tmp[128];
+  int n = 0;
+  if (file->FileName.Buffer && file->FileName.Length) {
+    ULONG chars = file->FileName.Length / sizeof(WCHAR);
+    if (chars >= RTL_NUMBER_OF(tmp) - 2)
+      chars = RTL_NUMBER_OF(tmp) - 3;
+    memcpy(tmp, file->FileName.Buffer, chars * sizeof(WCHAR));
+    tmp[chars] = L'_';
+    tmp[chars + 1] = L'0';
+    tmp[chars + 2] = 0;
+    n = (int)(chars + 2);
+  }
+  else {
+    n = _snwprintf(tmp, RTL_NUMBER_OF(tmp), L"\\Device\\Wmi_%p_0",
+                   file->DeviceObject);
+  }
+  ObDereferenceObject(file);
+
+  USHORT bytes = (USHORT)(n * sizeof(WCHAR));
+  PWSTR buf = ExAllocatePool2(POOL_FLAG_PAGED, bytes + sizeof(WCHAR),
+                              KI_TAG('W', 'm', 'i', 'N'));
+  if (!buf)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  memcpy(buf, tmp, bytes + sizeof(WCHAR));
+  instance_name->Buffer = buf;
+  instance_name->Length = bytes;
+  instance_name->MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI IoWMIDeviceObjectToInstanceName(PVOID data_block_object,
+                                               PDEVICE_OBJECT device_object,
+                                               PUNICODE_STRING instance_name)
+{
+  (void)data_block_object;
+  if (!device_object || !instance_name)
+    return STATUS_INVALID_PARAMETER;
+
+  instance_name->Length = 0;
+  instance_name->MaximumLength = 0;
+  instance_name->Buffer = nullptr;
+
+  UCHAR raw[512];
+  ULONG got = 0;
+  WCHAR tmp[256];
+  int n = 0;
+
+  if (NT_SUCCESS(ObQueryNameString(device_object,
+                                   (POBJECT_NAME_INFORMATION)raw,
+                                   sizeof(raw), &got))) {
+    PUNICODE_STRING dev_name = &((POBJECT_NAME_INFORMATION)raw)->Name;
+    if (dev_name->Buffer && dev_name->Length) {
+      ULONG chars = dev_name->Length / sizeof(WCHAR);
+      if (chars >= RTL_NUMBER_OF(tmp) - 2u)
+        chars = RTL_NUMBER_OF(tmp) - 3u;
+      memcpy(tmp, dev_name->Buffer, chars * sizeof(WCHAR));
+      tmp[chars] = L'_';
+      tmp[chars + 1] = L'0';
+      tmp[chars + 2] = 0;
+      n = (int)(chars + 2);
+    }
+  }
+
+  if (!n) {
+    n = _snwprintf(tmp, RTL_NUMBER_OF(tmp), L"\\Device\\Wmi_%p_0",
+                   device_object);
+  }
+
+  USHORT bytes = (USHORT)(n * sizeof(WCHAR));
+  PWSTR buf = ExAllocatePool2(POOL_FLAG_PAGED, bytes + sizeof(WCHAR),
+                              KI_TAG('W', 'm', 'i', 'N'));
+  if (!buf)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  memcpy(buf, tmp, bytes + sizeof(WCHAR));
+  instance_name->Buffer = buf;
+  instance_name->Length = bytes;
+  instance_name->MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI IoWMISuggestInstanceName(PDEVICE_OBJECT physical_device_object,
+                                        PUNICODE_STRING symbolic_link_name,
+                                        BOOLEAN combine_names,
+                                        PUNICODE_STRING suggested_instance_name)
+{
+  if (!suggested_instance_name)
+    return STATUS_INVALID_PARAMETER;
+
+  suggested_instance_name->Length = 0;
+  suggested_instance_name->MaximumLength = 0;
+  suggested_instance_name->Buffer = nullptr;
+
+  if (!physical_device_object &&
+      (!symbolic_link_name || !symbolic_link_name->Buffer ||
+       !symbolic_link_name->Length)) {
+    return STATUS_INVALID_PARAMETER_MIX;
+  }
+
+  UCHAR raw[512];
+  ULONG got = 0;
+  UNICODE_STRING pdo_name = {};
+  if (physical_device_object &&
+      NT_SUCCESS(ObQueryNameString(physical_device_object,
+                                   (POBJECT_NAME_INFORMATION)raw,
+                                   sizeof(raw), &got))) {
+    pdo_name = ((POBJECT_NAME_INFORMATION)raw)->Name;
+  }
+
+  WCHAR fallback[64];
+  if (physical_device_object && (!pdo_name.Buffer || !pdo_name.Length)) {
+    int fn = _snwprintf(fallback, RTL_NUMBER_OF(fallback), L"\\Device\\Wmi_%p",
+                        physical_device_object);
+    pdo_name.Buffer = fallback;
+    pdo_name.Length = (USHORT)(fn * sizeof(WCHAR));
+    pdo_name.MaximumLength = (USHORT)((fn + 1) * sizeof(WCHAR));
+  }
+
+  BOOLEAN has_pdo = pdo_name.Buffer && pdo_name.Length;
+  BOOLEAN has_sym = symbolic_link_name && symbolic_link_name->Buffer &&
+                    symbolic_link_name->Length;
+
+  ULONG total = 0;
+  if (has_pdo && has_sym && combine_names)
+    total = pdo_name.Length + sizeof(WCHAR) + symbolic_link_name->Length;
+  else if (has_sym)
+    total = symbolic_link_name->Length;
+  else if (has_pdo)
+    total = pdo_name.Length;
+
+  if (!total || total > 0xFFF0u)
+    return STATUS_INVALID_PARAMETER;
+
+  PWSTR buf = ExAllocatePool2(POOL_FLAG_PAGED, total + sizeof(WCHAR),
+                              KI_TAG('W', 'm', 'i', 'N'));
+  if (!buf)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  PUCHAR dst = (PUCHAR)buf;
+  if (has_pdo && has_sym && combine_names) {
+    memcpy(dst, pdo_name.Buffer, pdo_name.Length);
+    dst += pdo_name.Length;
+    *(PWCHAR)dst = L'_';
+    dst += sizeof(WCHAR);
+    memcpy(dst, symbolic_link_name->Buffer, symbolic_link_name->Length);
+    dst += symbolic_link_name->Length;
+  }
+  else if (has_sym) {
+    memcpy(dst, symbolic_link_name->Buffer, symbolic_link_name->Length);
+    dst += symbolic_link_name->Length;
+  }
+  else {
+    memcpy(dst, pdo_name.Buffer, pdo_name.Length);
+    dst += pdo_name.Length;
+  }
+  *(PWCHAR)dst = 0;
+
+  suggested_instance_name->Buffer = buf;
+  suggested_instance_name->Length = (USHORT)total;
+  suggested_instance_name->MaximumLength = (USHORT)(total + sizeof(WCHAR));
+  return STATUS_SUCCESS;
+}

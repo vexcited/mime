@@ -165,3 +165,148 @@ LARGE_INTEGER NTAPI ExInterlockedAddLargeInteger(PLARGE_INTEGER addend, LARGE_IN
     KeReleaseSpinLock(lock, irql);
     return old;
 }
+
+typedef struct _ZONE_SEGMENT_HEADER {
+  SINGLE_LIST_ENTRY SegmentList;
+  PVOID Reserved;
+} ZONE_SEGMENT_HEADER, *PZONE_SEGMENT_HEADER;
+
+typedef struct _ZONE_HEADER {
+  SINGLE_LIST_ENTRY FreeList;
+  SINGLE_LIST_ENTRY SegmentList;
+  ULONG BlockSize;
+  ULONG TotalSegmentSize;
+} ZONE_HEADER, *PZONE_HEADER;
+
+NTSTATUS NTAPI ExInitializeZone(PZONE_HEADER zone, ULONG block_size,
+                                PVOID initial_segment,
+                                ULONG initial_segment_size)
+{
+  if (!zone || !initial_segment || !block_size || (block_size & 7u) ||
+      ((ULONG_PTR)initial_segment & 7u)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (initial_segment_size < sizeof(ZONE_SEGMENT_HEADER) + block_size)
+    return STATUS_INVALID_PARAMETER;
+
+  zone->BlockSize = block_size;
+  zone->TotalSegmentSize = initial_segment_size;
+  zone->FreeList.Next = nullptr;
+
+  PZONE_SEGMENT_HEADER seg = (PZONE_SEGMENT_HEADER)initial_segment;
+  seg->SegmentList.Next = nullptr;
+  seg->Reserved = nullptr;
+  zone->SegmentList.Next = &seg->SegmentList;
+
+  PUCHAR cur = (PUCHAR)(seg + 1);
+  PUCHAR end = (PUCHAR)initial_segment + initial_segment_size;
+  while (cur + block_size <= end) {
+    PSINGLE_LIST_ENTRY blk = (PSINGLE_LIST_ENTRY)cur;
+    blk->Next = zone->FreeList.Next;
+    zone->FreeList.Next = blk;
+    cur += block_size;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI ExExtendZone(PZONE_HEADER zone, PVOID segment,
+                            ULONG segment_size)
+{
+  if (!zone || !segment || !zone->BlockSize || ((ULONG_PTR)segment & 7u))
+    return STATUS_INVALID_PARAMETER;
+  if (segment_size < sizeof(ZONE_SEGMENT_HEADER) + zone->BlockSize)
+    return STATUS_INVALID_PARAMETER;
+
+  PZONE_SEGMENT_HEADER seg = (PZONE_SEGMENT_HEADER)segment;
+  seg->SegmentList.Next = zone->SegmentList.Next;
+  seg->Reserved = nullptr;
+  zone->SegmentList.Next = &seg->SegmentList;
+  zone->TotalSegmentSize += segment_size;
+
+  PUCHAR cur = (PUCHAR)(seg + 1);
+  PUCHAR end = (PUCHAR)segment + segment_size;
+  while (cur + zone->BlockSize <= end) {
+    PSINGLE_LIST_ENTRY blk = (PSINGLE_LIST_ENTRY)cur;
+    blk->Next = zone->FreeList.Next;
+    zone->FreeList.Next = blk;
+    cur += zone->BlockSize;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI ExInterlockedExtendZone(PZONE_HEADER zone, PVOID segment,
+                                       ULONG segment_size, PKSPIN_LOCK lock)
+{
+  if (!lock)
+    return STATUS_INVALID_PARAMETER;
+  KIRQL irql;
+  KeAcquireSpinLock(lock, &irql);
+  NTSTATUS status = ExExtendZone(zone, segment, segment_size);
+  KeReleaseSpinLock(lock, irql);
+  return status;
+}
+
+typedef struct _EX_PRIVATE_POOL {
+  ULONG Flags;
+  ULONG Tag;
+  volatile LONG Active;
+} EX_PRIVATE_POOL;
+
+NTSTATUS NTAPI ExCreatePool(ULONG flags, ULONG_PTR tag, PVOID params,
+                            PHANDLE pool_handle)
+{
+  (void)params;
+  if (!pool_handle)
+    return STATUS_INVALID_PARAMETER;
+  EX_PRIVATE_POOL *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p),
+                                       KI_TAG('E', 'x', 'P', 'l'));
+  if (!p)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  p->Flags = flags;
+  p->Tag = (ULONG)tag;
+  p->Active = 1;
+  *pool_handle = (HANDLE)p;
+  return STATUS_SUCCESS;
+}
+
+void NTAPI ExDestroyPool(HANDLE pool_handle)
+{
+  if (!pool_handle)
+    return;
+  EX_PRIVATE_POOL *p = (EX_PRIVATE_POOL *)pool_handle;
+  __atomic_store_n(&p->Active, 0, __ATOMIC_RELEASE);
+  ExFreePool(p);
+}
+
+void NTAPI ExRcuFreePool(PVOID ptr, ULONG tag)
+{
+  if (!ptr)
+    return;
+  if (tag)
+    ExFreePoolWithTag(ptr, tag);
+  else
+    ExFreePool(ptr);
+}
+
+NTSTATUS NTAPI ExSecurePoolUpdate(HANDLE pool_handle, ULONG tag, PVOID alloc,
+                                  ULONG_PTR offset, SIZE_T size, PVOID data)
+{
+  (void)pool_handle;
+  (void)tag;
+  if (!alloc || (size && !data))
+    return STATUS_INVALID_PARAMETER;
+  if (size)
+    memcpy((PUCHAR)alloc + offset, data, size);
+  return STATUS_SUCCESS;
+}
+
+BOOLEAN NTAPI ExSecurePoolValidate(HANDLE pool_handle, ULONG tag, PVOID alloc,
+                                   ULONG_PTR cookie)
+{
+  (void)tag;
+  (void)cookie;
+  if (!pool_handle || !alloc)
+    return FALSE;
+  EX_PRIVATE_POOL *p = (EX_PRIVATE_POOL *)pool_handle;
+  return __atomic_load_n(&p->Active, __ATOMIC_ACQUIRE) != 0;
+}

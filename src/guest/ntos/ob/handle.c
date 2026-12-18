@@ -1155,6 +1155,29 @@ NTSTATUS NTAPI NtCreateDirectoryObject(PHANDLE handle, ACCESS_MASK access, POBJE
     return status;
 }
 
+NTSTATUS NTAPI NtCreateDirectoryObjectEx(PHANDLE handle, ACCESS_MASK access,
+                                         POBJECT_ATTRIBUTES attributes,
+                                         HANDLE shadow_directory, ULONG flags)
+{
+  if (flags & ~1u)
+    return STATUS_INVALID_PARAMETER;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  POBJECT_DIRECTORY shadow = nullptr;
+  if (shadow_directory) {
+    NTSTATUS st = ObReferenceHandleFor(shadow_directory, DIRECTORY_QUERY,
+                                       ObDirectoryType, mode,
+                                       (PVOID *)&shadow);
+    if (!NT_SUCCESS(st))
+      return st;
+  }
+
+  NTSTATUS status = NtCreateDirectoryObject(handle, access, attributes);
+  if (shadow)
+    ObDereferenceObject(shadow);
+  return status;
+}
+
 /*
  * a private namespace is a directory with no name, found by its boundary: the name and the sids of a boundary
  * descriptor. one namespace has a boundary while it lives and nobody deleted it.
@@ -1466,6 +1489,56 @@ NTSTATUS NTAPI NtMakeTemporaryObject(HANDLE handle)
     ObMakeTemporaryObject(object);
     ObDereferenceObject(object);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtMakePermanentObject(HANDLE handle)
+{
+  extern BOOLEAN SepSinglePrivilegeCheck(ULONG privilege, KPROCESSOR_MODE mode);
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (!SepSinglePrivilegeCheck(16 /* SE_CREATE_PERMANENT_PRIVILEGE */, mode))
+    return STATUS_PRIVILEGE_NOT_HELD;
+
+  PVOID object;
+  NTSTATUS status = ObReferenceHandle(handle, nullptr, mode, &object, nullptr);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  OBJECT_HEADER *h = OBJECT_TO_HEADER(object);
+  if (!(__atomic_fetch_or(&h->Flags, OB_FLAG_PERMANENT, __ATOMIC_ACQ_REL) &
+        OB_FLAG_PERMANENT)) {
+    ObReferenceObject(object);
+  }
+  ObDereferenceObject(object);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI NtSetInformationSymbolicLink(HANDLE handle, ULONG klass,
+                                            PVOID info, ULONG length)
+{
+  if (klass != 1 && klass != 2)
+    return STATUS_INVALID_INFO_CLASS;
+  if (!info || length < sizeof(ULONG))
+    return STATUS_INFO_LENGTH_MISMATCH;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  ULONG val = 0;
+  if (mode == UserMode) {
+    if (!NT_SUCCESS(KiCopyFromUser(&val, info, sizeof(val))))
+      return STATUS_ACCESS_VIOLATION;
+  }
+  else {
+    val = *(PULONG)info;
+  }
+  (void)val;
+
+  POBJECT_SYMBOLIC_LINK link;
+  NTSTATUS status = ObReferenceHandleFor(handle, SYMBOLIC_LINK_ALL_ACCESS,
+                                         ObSymbolicLinkType, mode,
+                                         (PVOID *)&link);
+  if (!NT_SUCCESS(status))
+    return status;
+  ObDereferenceObject(link);
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI NtQuerySymbolicLinkObject(HANDLE handle, PUNICODE_STRING target, PULONG returned)

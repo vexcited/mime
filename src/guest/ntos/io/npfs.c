@@ -1110,23 +1110,65 @@ static NTSTATUS NTAPI NpfsDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING reg
     return IoCreateDevice(driver, 0, &name, FILE_DEVICE_NAMED_PIPE, 0, FALSE, &g_device);
 }
 
+static PDEVICE_OBJECT g_ms_device;
+static LIST_ENTRY g_mailslots;
+
+typedef struct _MS_CREATE {
+  ULONG Quota;
+  ULONG MaxMessageSize;
+  LONGLONG ReadTimeout;
+} MS_CREATE;
+
+typedef struct _MS_SLOT {
+  LIST_ENTRY Links;
+  UNICODE_STRING Name;
+  ULONG Quota;
+  ULONG MaxMessageSize;
+  LONGLONG ReadTimeout;
+  BOOLEAN ServerOpen;
+  ULONG ClientCount;
+  NP_QUEUE Queue;
+  SD_BLOB *Sd;
+} MS_SLOT;
+
+static MS_CREATE *volatile g_ms_create_params;
+static PKTHREAD volatile g_ms_create_owner;
+
+static NTSTATUS NTAPI MsfsDriverEntry(PDRIVER_OBJECT driver,
+                                      PUNICODE_STRING registry);
+static NTSTATUS ms_read_write(PFILE_OBJECT file, BOOLEAN write, HANDLE event,
+                              PVOID apc_routine, PVOID apc_context,
+                              PIO_STATUS_BLOCK iosb, PVOID buffer,
+                              ULONG length);
+static NTSTATUS ms_fs_control(PFILE_OBJECT file, HANDLE event,
+                              PVOID apc_routine, PVOID apc_context,
+                              PIO_STATUS_BLOCK iosb, ULONG code, PVOID input,
+                              ULONG in_len, PVOID output, ULONG out_len);
+static NTSTATUS ms_cancel(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one,
+                          PVOID apc_context);
+
 void IopInitializeNamedPipes(void)
 {
     ExInitializeFastMutex(&g_lock);
     KeInitializeMutex(&g_create_lock, 0);
     InitializeListHead(&g_pipes);
     InitializeListHead(&g_host_pipes);
+    InitializeListHead(&g_mailslots);
     NTSTATUS status = IoCreateDriver(L"\\FileSystem\\Npfs", NpfsDriverEntry, nullptr);
     if (!NT_SUCCESS(status)) {
         KiLogPrintf("npfs failed to start: %08x", status);
         return;
     }
     ObCreateSymbolicLink(L"\\GLOBAL??\\PIPE", L"\\Device\\NamedPipe");
+    status = IoCreateDriver(L"\\FileSystem\\Msfs", MsfsDriverEntry, nullptr);
+    if (NT_SUCCESS(status))
+      ObCreateSymbolicLink(L"\\GLOBAL??\\MAILSLOT", L"\\Device\\Mailslot");
 }
 
 BOOLEAN IopIsNamedPipe(PFILE_OBJECT file)
 {
-    return g_device && file->DeviceObject == g_device;
+    return (g_device && file->DeviceObject == g_device) ||
+           (g_ms_device && file->DeviceObject == g_ms_device);
 }
 
 /* ------------------------------------------------------------ system calls */
@@ -1188,6 +1230,10 @@ NTSTATUS NTAPI NtCreateNamedPipeFile(PHANDLE handle, ACCESS_MASK access, POBJECT
 NTSTATUS NpfsReadWrite(PFILE_OBJECT file, BOOLEAN write, HANDLE event, PVOID apc_routine, PVOID apc_context,
                        PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length)
 {
+    if (g_ms_device && file->DeviceObject == g_ms_device) {
+      return ms_read_write(file, write, event, apc_routine, apc_context, iosb,
+                           buffer, length);
+    }
     NTSTATUS status;
     NP_REQUEST call;
     if (!init_call(&call, file, event, apc_routine, apc_context, iosb, buffer, length, &status))
@@ -1507,6 +1553,10 @@ static NTSTATUS wait_pipe(const FILE_PIPE_WAIT_FOR_BUFFER *w, ULONG in_len)
 NTSTATUS NpfsFsControl(PFILE_OBJECT file, HANDLE event, PVOID apc_routine, PVOID apc_context, PIO_STATUS_BLOCK iosb,
                        ULONG code, PVOID input, ULONG in_len, PVOID output, ULONG out_len)
 {
+    if (g_ms_device && file->DeviceObject == g_ms_device) {
+      return ms_fs_control(file, event, apc_routine, apc_context, iosb, code,
+                           input, in_len, output, out_len);
+    }
     NTSTATUS status;
     NP_REQUEST *r = new_request(file, event, apc_routine, apc_context, iosb, output, out_len, &status);
     if (!r)
@@ -1635,6 +1685,8 @@ NTSTATUS NpfsFsControl(PFILE_OBJECT file, HANDLE event, PVOID apc_routine, PVOID
 /* cancels a caller's pending requests on a file: all of them, or the one with apc_context. */
 NTSTATUS NpfsCancel(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one, PVOID apc_context)
 {
+    if (g_ms_device && file->DeviceObject == g_ms_device)
+      return ms_cancel(file, process, one, apc_context);
     NTSTATUS found = STATUS_NOT_FOUND;
     lock();
     NP_INSTANCE *in = file->FsContext;
@@ -1669,4 +1721,614 @@ NTSTATUS NpfsCancel(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one, PVOID apc
     }
     unlock();
     return found;
+}
+
+#define FILE_DEVICE_MAILSLOT_ 0x0000000Cu
+#define FILE_MAILSLOT_QUERY_INFO_CLASS 26u
+#define FILE_MAILSLOT_SET_INFO_CLASS 27u
+#define MAILSLOT_NO_MESSAGE_ 0xFFFFFFFFu
+#define STATUS_FILE_CLOSED_ ((NTSTATUS)0xC0000128L)
+#define MS_TAG KI_TAG('M', 's', 'F', 's')
+
+typedef struct _MS_QUERY_INFO {
+  ULONG MaximumMessageSize;
+  ULONG MailslotQuota;
+  ULONG NextMessageSize;
+  ULONG MessagesAvailable;
+  LARGE_INTEGER ReadTimeout;
+} MS_QUERY_INFO;
+
+typedef struct _MS_SET_INFO {
+  PLARGE_INTEGER ReadTimeout;
+} MS_SET_INFO;
+
+static MS_SLOT *ms_find(PCUNICODE_STRING name)
+{
+  for (PLIST_ENTRY l = g_mailslots.Flink; l != &g_mailslots; l = l->Flink) {
+    MS_SLOT *s = CONTAINING_RECORD(l, MS_SLOT, Links);
+    if (RtlEqualUnicodeString(&s->Name, name, TRUE))
+      return s;
+  }
+  return nullptr;
+}
+
+static void ms_release_if_unused(MS_SLOT *slot)
+{
+  if (slot->ServerOpen || slot->ClientCount > 0)
+    return;
+  fail_all(&slot->Queue.Readers, STATUS_FILE_CLOSED_);
+  flush_queue(&slot->Queue, STATUS_FILE_CLOSED_);
+  RemoveEntryList(&slot->Links);
+  if (slot->Sd)
+    SeSdDereference(slot->Sd);
+  if (slot->Name.Buffer)
+    ExFreePoolWithTag(slot->Name.Buffer, MS_TAG);
+  ExFreePoolWithTag(slot, MS_TAG);
+}
+
+static NTSTATUS ms_create_server(PFILE_OBJECT file, const MS_CREATE *c,
+                                 SD_BLOB *creator)
+{
+  UNICODE_STRING name;
+  pipe_name(file, &name);
+  if (!name.Length)
+    return STATUS_OBJECT_NAME_INVALID;
+
+  MS_SLOT *existing = ms_find(&name);
+  if (existing && existing->ServerOpen)
+    return STATUS_OBJECT_NAME_COLLISION;
+
+  MS_SLOT *slot = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*slot), MS_TAG);
+  if (!slot)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  memset(slot, 0, sizeof(*slot));
+
+  slot->Name.Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                      name.Length + sizeof(WCHAR), MS_TAG);
+  if (!slot->Name.Buffer) {
+    ExFreePoolWithTag(slot, MS_TAG);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  SD_BLOB *sd = nullptr;
+  SD_MAPPING mapping = IoFileObjectTypeObject->Init.GenericMapping;
+  NTSTATUS st = creator ? SeSdAssign(nullptr, creator, mapping, FALSE,
+                                     KeGetPreviousMode(), &sd)
+                        : SeSdDefault(mapping, FALSE, &sd);
+  if (!NT_SUCCESS(st) && st != STATUS_NO_TOKEN) {
+    ExFreePoolWithTag(slot->Name.Buffer, MS_TAG);
+    ExFreePoolWithTag(slot, MS_TAG);
+    return st;
+  }
+
+  slot->Sd = NT_SUCCESS(st) ? sd : nullptr;
+  memcpy(slot->Name.Buffer, name.Buffer, name.Length);
+  slot->Name.Buffer[name.Length / sizeof(WCHAR)] = 0;
+  slot->Name.Length = name.Length;
+  slot->Name.MaximumLength = (USHORT)(name.Length + sizeof(WCHAR));
+  slot->Quota = c->Quota ? c->Quota : 65536u;
+  slot->MaxMessageSize = c->MaxMessageSize;
+  slot->ReadTimeout = c->ReadTimeout;
+  slot->ServerOpen = TRUE;
+  init_queue(&slot->Queue);
+  InsertTailList(&g_mailslots, &slot->Links);
+
+  file->FsContext = slot;
+  file->FsContext2 = END_SERVER;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS ms_open_client(PFILE_OBJECT file)
+{
+  UNICODE_STRING name;
+  pipe_name(file, &name);
+  if (!name.Length) {
+    file->FsContext2 = END_ROOT;
+    return STATUS_SUCCESS;
+  }
+
+  MS_SLOT *slot = ms_find(&name);
+  if (!slot || !slot->ServerOpen)
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+
+  slot->ClientCount++;
+  file->FsContext = slot;
+  file->FsContext2 = END_CLIENT;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI ms_create(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  PFILE_OBJECT file = stack->FileObject;
+  BOOLEAN is_server = FALSE;
+
+  lock();
+  NTSTATUS status;
+  if (g_ms_create_owner == KiCurrentThread() && g_ms_create_params) {
+    is_server = TRUE;
+    SD_BLOB *sd = stack->Parameters.Create.SecurityContext
+                    ? stack->Parameters.Create.SecurityContext
+                        ->SecurityDescriptor
+                    : nullptr;
+    status = ms_create_server(file, g_ms_create_params, sd);
+  }
+  else {
+    status = ms_open_client(file);
+  }
+  unlock();
+
+  ULONG_PTR info = NT_SUCCESS(status)
+                     ? (is_server ? FILE_CREATED : FILE_OPENED)
+                     : 0;
+  return complete_irp(irp, status, info);
+}
+
+static NTSTATUS NTAPI ms_cleanup(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  PFILE_OBJECT file = IoGetCurrentIrpStackLocation(irp)->FileObject;
+  MS_SLOT *slot = file->FsContext;
+
+  lock();
+  if (slot && file->FsContext2 == END_SERVER && slot->ServerOpen) {
+    slot->ServerOpen = FALSE;
+    fail_all(&slot->Queue.Readers, STATUS_FILE_CLOSED_);
+    flush_queue(&slot->Queue, STATUS_FILE_CLOSED_);
+    ms_release_if_unused(slot);
+  }
+  else if (slot && file->FsContext2 == END_CLIENT && slot->ClientCount > 0) {
+    slot->ClientCount--;
+    ms_release_if_unused(slot);
+  }
+  file->FsContext = nullptr;
+  unlock();
+
+  return complete_irp(irp, STATUS_SUCCESS, 0);
+}
+
+static NTSTATUS NTAPI ms_close(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  return complete_irp(irp, STATUS_SUCCESS, 0);
+}
+
+static NTSTATUS NTAPI ms_query_security(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  PFILE_OBJECT file = IoGetCurrentIrpStackLocation(irp)->FileObject;
+  MS_SLOT *slot = file->FsContext;
+  if (!slot || file->FsContext2 == END_ROOT)
+    return complete_irp(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+
+  lock();
+  SD_BLOB *sd = slot->Sd ? SeSdReference(slot->Sd) : nullptr;
+  unlock();
+  return complete_irp(irp, STATUS_SUCCESS, (ULONG_PTR)sd);
+}
+
+static NTSTATUS NTAPI ms_set_security(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  MS_SLOT *slot = stack->FileObject->FsContext;
+  if (!slot || stack->FileObject->FsContext2 == END_ROOT)
+    return complete_irp(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+
+  lock();
+  SD_BLOB *old = slot->Sd;
+  slot->Sd = SeSdReference(stack->Parameters.Others.Argument1);
+  unlock();
+  if (old)
+    SeSdDereference(old);
+  return complete_irp(irp, STATUS_SUCCESS, 0);
+}
+
+static NTSTATUS NTAPI ms_query(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  PFILE_OBJECT file = stack->FileObject;
+  PVOID buf = irp->AssociatedIrp.SystemBuffer;
+  ULONG length = stack->Parameters.QueryFile.Length;
+  MS_SLOT *slot = file->FsContext;
+  NTSTATUS status = STATUS_INVALID_PARAMETER;
+  ULONG_PTR info = 0;
+
+  lock();
+  switch ((ULONG)stack->Parameters.QueryFile.FileInformationClass) {
+    case FILE_MAILSLOT_QUERY_INFO_CLASS:
+      if (!slot || file->FsContext2 != END_SERVER) {
+        status = STATUS_INVALID_HANDLE;
+      }
+      else if (length < sizeof(MS_QUERY_INFO)) {
+        status = STATUS_INFO_LENGTH_MISMATCH;
+      }
+      else {
+        MS_QUERY_INFO *q = (MS_QUERY_INFO *)buf;
+        q->MaximumMessageSize = slot->MaxMessageSize;
+        q->MailslotQuota = slot->Quota;
+        if (!IsListEmpty(&slot->Queue.Data)) {
+          NP_DATA *d = CONTAINING_RECORD(slot->Queue.Data.Flink, NP_DATA,
+                                         Links);
+          q->NextMessageSize = d->Length;
+        }
+        else {
+          q->NextMessageSize = MAILSLOT_NO_MESSAGE_;
+        }
+        q->MessagesAvailable = slot->Queue.Messages;
+        q->ReadTimeout.QuadPart = slot->ReadTimeout;
+        status = STATUS_SUCCESS;
+        info = sizeof(*q);
+      }
+      break;
+    case FileNameInformation: {
+      if (length < offsetof(FILE_NAME_INFORMATION, FileName)) {
+        status = STATUS_INFO_LENGTH_MISMATCH;
+        break;
+      }
+      FILE_NAME_INFORMATION *n = (FILE_NAME_INFORMATION *)buf;
+      ULONG name_len = sizeof(WCHAR) +
+                       (slot && file->FsContext2 != END_ROOT
+                          ? slot->Name.Length
+                          : 0);
+      ULONG room = length - (ULONG)offsetof(FILE_NAME_INFORMATION, FileName);
+      ULONG copy = name_len < room ? name_len : room;
+      n->FileNameLength = name_len;
+      if (copy >= sizeof(WCHAR))
+        n->FileName[0] = '\\';
+      if (copy > sizeof(WCHAR))
+        memcpy(&n->FileName[1], slot->Name.Buffer, copy - sizeof(WCHAR));
+      info = offsetof(FILE_NAME_INFORMATION, FileName) + copy;
+      status = copy < name_len ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+      break;
+    }
+    case FileStandardInformation:
+      if (length < sizeof(FILE_STANDARD_INFORMATION)) {
+        status = STATUS_INFO_LENGTH_MISMATCH;
+      }
+      else {
+        FILE_STANDARD_INFORMATION *s = (FILE_STANDARD_INFORMATION *)buf;
+        memset(s, 0, sizeof(*s));
+        s->NumberOfLinks = 1;
+        if (slot) {
+          s->EndOfFile.QuadPart = slot->Queue.Bytes;
+          s->AllocationSize.QuadPart = slot->Quota;
+        }
+        status = STATUS_SUCCESS;
+        info = sizeof(*s);
+      }
+      break;
+    default:
+      break;
+  }
+  unlock();
+
+  return complete_irp(irp, status, info);
+}
+
+static NTSTATUS NTAPI ms_set(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  PFILE_OBJECT file = stack->FileObject;
+  MS_SLOT *slot = file->FsContext;
+  NTSTATUS status = STATUS_INVALID_PARAMETER;
+
+  if ((ULONG)stack->Parameters.SetFile.FileInformationClass ==
+      FILE_MAILSLOT_SET_INFO_CLASS) {
+    MS_SET_INFO *p = (MS_SET_INFO *)irp->AssociatedIrp.SystemBuffer;
+    if (!slot || file->FsContext2 != END_SERVER) {
+      status = STATUS_INVALID_HANDLE;
+    }
+    else if (stack->Parameters.SetFile.Length < sizeof(*p) || !p->ReadTimeout) {
+      status = STATUS_INFO_LENGTH_MISMATCH;
+    }
+    else {
+      LARGE_INTEGER t = {};
+      if (KeGetPreviousMode() == UserMode)
+        status = KiCopyFromUser(&t, p->ReadTimeout, sizeof(t));
+      else {
+        t = *p->ReadTimeout;
+        status = STATUS_SUCCESS;
+      }
+      if (NT_SUCCESS(status)) {
+        lock();
+        slot->ReadTimeout = t.QuadPart;
+        unlock();
+      }
+    }
+  }
+
+  return complete_irp(irp, status, 0);
+}
+
+static NTSTATUS NTAPI MsfsDriverEntry(PDRIVER_OBJECT driver,
+                                      PUNICODE_STRING registry)
+{
+  (void)registry;
+  driver->MajorFunction[IRP_MJ_CREATE] = ms_create;
+  driver->MajorFunction[IRP_MJ_CREATE_MAILSLOT] = ms_create;
+  driver->MajorFunction[IRP_MJ_CLEANUP] = ms_cleanup;
+  driver->MajorFunction[IRP_MJ_CLOSE] = ms_close;
+  driver->MajorFunction[IRP_MJ_QUERY_INFORMATION] = ms_query;
+  driver->MajorFunction[IRP_MJ_SET_INFORMATION] = ms_set;
+  driver->MajorFunction[IRP_MJ_QUERY_SECURITY] = ms_query_security;
+  driver->MajorFunction[IRP_MJ_SET_SECURITY] = ms_set_security;
+  UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Device\\Mailslot");
+  return IoCreateDevice(driver, 0, &name, FILE_DEVICE_MAILSLOT_, 0, FALSE,
+                        &g_ms_device);
+}
+
+static NTSTATUS ms_pending(NP_REQUEST *r, LONGLONG timeout)
+{
+  BOOLEAN waiter = r->Waiter;
+  unlock();
+  if (!waiter)
+    return STATUS_PENDING;
+
+  LARGE_INTEGER wait_time;
+  PLARGE_INTEGER wait_ptr = nullptr;
+  if (timeout != -1ll && timeout != (LONGLONG)0x8000000000000000ull) {
+    wait_time.QuadPart = timeout;
+    wait_ptr = &wait_time;
+  }
+
+  NTSTATUS w = KeWaitForSingleObject(&r->Done, UserRequest, UserMode, FALSE,
+                                     wait_ptr);
+  if (w != STATUS_WAIT_0) {
+    lock();
+    if (!r->Completed) {
+      RemoveEntryList(&r->Links);
+      NTSTATUS st = w == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_CANCELLED;
+      complete_request(r, st, 0);
+    }
+    unlock();
+    KeWaitForSingleObject(&r->Done, Executive, KernelMode, FALSE, nullptr);
+  }
+
+  NTSTATUS status = r->Status;
+  free_request(r);
+  return status;
+}
+
+static NTSTATUS ms_read_write(PFILE_OBJECT file, BOOLEAN write, HANDLE event,
+                              PVOID apc_routine, PVOID apc_context,
+                              PIO_STATUS_BLOCK iosb, PVOID buffer,
+                              ULONG length)
+{
+  NTSTATUS status;
+  NP_REQUEST call;
+  if (!init_call(&call, file, event, apc_routine, apc_context, iosb, buffer,
+                 length, &status))
+    return status;
+
+  PUCHAR copy = nullptr;
+  if (write && length) {
+    copy = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED,
+                           sizeof(NP_DATA) + length, MS_TAG);
+    if (!copy)
+      return call_done(&call, STATUS_INSUFFICIENT_RESOURCES, 0);
+    status = KeGetPreviousMode() == UserMode
+               ? KiCopyFromUser(copy + sizeof(NP_DATA), buffer, length)
+               : (memcpy(copy + sizeof(NP_DATA), buffer, length),
+                  STATUS_SUCCESS);
+    if (!NT_SUCCESS(status)) {
+      ExFreePoolWithTag(copy, MS_TAG);
+      return call_done(&call, status, 0);
+    }
+  }
+
+  lock();
+  MS_SLOT *slot = file->FsContext;
+  if (!slot || file->FsContext2 == END_ROOT) {
+    unlock();
+    if (copy)
+      ExFreePoolWithTag(copy, MS_TAG);
+    return call_done(&call, STATUS_INVALID_HANDLE, 0);
+  }
+
+  if (write) {
+    if (!slot->ServerOpen) {
+      unlock();
+      if (copy)
+        ExFreePoolWithTag(copy, MS_TAG);
+      return call_done(&call, STATUS_FILE_CLOSED_, 0);
+    }
+    if (slot->MaxMessageSize && length > slot->MaxMessageSize) {
+      unlock();
+      if (copy)
+        ExFreePoolWithTag(copy, MS_TAG);
+      return call_done(&call, STATUS_INVALID_PARAMETER, 0);
+    }
+
+    while (!IsListEmpty(&slot->Queue.Readers)) {
+      NP_REQUEST *rd = CONTAINING_RECORD(RemoveHeadList(&slot->Queue.Readers),
+                                         NP_REQUEST, Links);
+      if (rd->Length < length) {
+        complete_request(rd, STATUS_BUFFER_TOO_SMALL, 0);
+        continue;
+      }
+
+      NTSTATUS rst = STATUS_SUCCESS;
+      if (length &&
+          !NT_SUCCESS(copy_to_process(rd->Process, rd->Buffer,
+                                      copy + sizeof(NP_DATA), length)))
+        rst = STATUS_ACCESS_VIOLATION;
+      complete_request(rd, rst, NT_SUCCESS(rst) ? length : 0);
+      unlock();
+      if (copy)
+        ExFreePoolWithTag(copy, MS_TAG);
+      return call_done(&call, STATUS_SUCCESS, length);
+    }
+
+    if (slot->Quota && slot->Queue.QuotaUsed + length > slot->Quota) {
+      unlock();
+      if (copy)
+        ExFreePoolWithTag(copy, MS_TAG);
+      return call_done(&call, STATUS_INSUFFICIENT_RESOURCES, 0);
+    }
+
+    NP_DATA *d = copy ? (NP_DATA *)copy
+                      : ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(NP_DATA),
+                                        MS_TAG);
+    if (!d) {
+      unlock();
+      return call_done(&call, STATUS_INSUFFICIENT_RESOURCES, 0);
+    }
+
+    d->Length = length;
+    d->Offset = 0;
+    d->Quota = length;
+    d->Writer = nullptr;
+    InsertTailList(&slot->Queue.Data, &d->Links);
+    slot->Queue.Bytes += length;
+    slot->Queue.QuotaUsed += length;
+    slot->Queue.Messages++;
+    unlock();
+    return call_done(&call, STATUS_SUCCESS, length);
+  }
+
+  if (file->FsContext2 != END_SERVER) {
+    unlock();
+    return call_done(&call, STATUS_ACCESS_DENIED, 0);
+  }
+
+  if (!IsListEmpty(&slot->Queue.Data)) {
+    NP_DATA *d = CONTAINING_RECORD(slot->Queue.Data.Flink, NP_DATA, Links);
+    if (length < d->Length) {
+      unlock();
+      return call_done(&call, STATUS_BUFFER_TOO_SMALL, 0);
+    }
+    ULONG msg_len = d->Length;
+    status = STATUS_SUCCESS;
+    if (msg_len &&
+        !NT_SUCCESS(copy_to_process(call.Process, buffer, d->Data, msg_len)))
+      status = STATUS_ACCESS_VIOLATION;
+    if (NT_SUCCESS(status)) {
+      slot->Queue.Bytes -= msg_len;
+      release_data(&slot->Queue, d, STATUS_SUCCESS);
+    }
+    unlock();
+    return call_done(&call, status, NT_SUCCESS(status) ? msg_len : 0);
+  }
+
+  if (slot->ReadTimeout == 0) {
+    unlock();
+    return call_done(&call, STATUS_IO_TIMEOUT, 0);
+  }
+
+  NP_REQUEST *r = call_to_pool(&call);
+  if (!r) {
+    unlock();
+    return call_done(&call, STATUS_INSUFFICIENT_RESOURCES, 0);
+  }
+
+  LONGLONG timeout = slot->ReadTimeout;
+  InsertTailList(&slot->Queue.Readers, &r->Links);
+  return ms_pending(r, timeout);
+}
+
+static NTSTATUS ms_fs_control(PFILE_OBJECT file, HANDLE event,
+                              PVOID apc_routine, PVOID apc_context,
+                              PIO_STATUS_BLOCK iosb, ULONG code, PVOID input,
+                              ULONG in_len, PVOID output, ULONG out_len)
+{
+  (void)code;
+  (void)input;
+  (void)in_len;
+  NTSTATUS status;
+  NP_REQUEST *r = new_request(file, event, apc_routine, apc_context, iosb,
+                              output, out_len, &status);
+  if (!r)
+    return status;
+  return immediate(r, STATUS_INVALID_DEVICE_REQUEST, 0);
+}
+
+static NTSTATUS ms_cancel(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one,
+                          PVOID apc_context)
+{
+  NTSTATUS found = STATUS_NOT_FOUND;
+  lock();
+  MS_SLOT *slot = file->FsContext;
+  if (slot) {
+    PLIST_ENTRY l = slot->Queue.Readers.Flink;
+    while (l != &slot->Queue.Readers) {
+      NP_REQUEST *r = CONTAINING_RECORD(l, NP_REQUEST, Links);
+      l = l->Flink;
+      if (r->File != file || r->Process != process ||
+          (one && r->ApcContext != apc_context))
+        continue;
+      RemoveEntryList(&r->Links);
+      complete_request(r, STATUS_CANCELLED, 0);
+      found = STATUS_SUCCESS;
+    }
+  }
+  unlock();
+  return found;
+}
+
+NTSTATUS NTAPI NtCreateMailslotFile(PHANDLE file_handle,
+                                    ACCESS_MASK desired_access,
+                                    POBJECT_ATTRIBUTES object_attributes,
+                                    PIO_STATUS_BLOCK io_status_block,
+                                    ULONG create_options, ULONG mailslot_quota,
+                                    ULONG maximum_message_size,
+                                    PLARGE_INTEGER read_timeout)
+{
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (!file_handle || !object_attributes || !io_status_block)
+    return STATUS_INVALID_PARAMETER;
+
+  MS_CREATE c = {};
+  c.Quota = mailslot_quota;
+  c.MaxMessageSize = maximum_message_size;
+  c.ReadTimeout = -1ll;
+
+  if (read_timeout) {
+    LARGE_INTEGER t = {};
+    NTSTATUS st = mode == UserMode
+                    ? KiCopyFromUser(&t, read_timeout, sizeof(t))
+                    : (t = *read_timeout, STATUS_SUCCESS);
+    if (!NT_SUCCESS(st))
+      return st;
+    c.ReadTimeout = t.QuadPart;
+  }
+
+  OBJECT_ATTRIBUTES oa = {};
+  UNICODE_STRING name = {};
+  NTSTATUS status = ObCaptureObjectAttributes(object_attributes, &oa, &name);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  KeWaitForSingleObject(&g_create_lock, Executive, KernelMode, FALSE, nullptr);
+  lock();
+  g_ms_create_owner = KiCurrentThread();
+  g_ms_create_params = &c;
+  unlock();
+
+  IO_STATUS_BLOCK io = {};
+  HANDLE h = nullptr;
+  status = IopCreateFile(&h, desired_access, &oa, &io, 0,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_CREATE,
+                         create_options, mode);
+
+  lock();
+  g_ms_create_owner = nullptr;
+  g_ms_create_params = nullptr;
+  unlock();
+  KeReleaseMutex(&g_create_lock, FALSE);
+  KiFreeCapturedString(&name);
+
+  io.Status = status;
+  if (NT_SUCCESS(status)) {
+    io.Information = FILE_CREATED;
+    status = ObStoreHandle(file_handle, h);
+  }
+  if (mode == UserMode)
+    KiCopyToUser(io_status_block, &io, sizeof(io));
+  else
+    *io_status_block = io;
+  return status;
 }

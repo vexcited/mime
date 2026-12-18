@@ -230,6 +230,14 @@ int __cdecl _itoa_s(int value, char *buf, size_t size, int radix)
     return to_text_s(negative ? 0 - (ULONG)value : (ULONG)value, buf, size, radix, negative, false);
 }
 
+int __cdecl _ltoa_s(long value, char *buf, size_t size, int radix)
+{
+  bool negative = radix == 10 && value < 0;
+  ULONG mag = negative ? 0u - (ULONG)value : (ULONG)value;
+
+  return to_text_s(mag, buf, size, radix, negative, false);
+}
+
 int __cdecl _ultoa_s(unsigned long value, char *buf, size_t size, int radix)
 {
     return to_text_s(value, buf, size, radix, false, false);
@@ -250,6 +258,14 @@ int __cdecl _itow_s(int value, wchar_t *buf, size_t size, int radix)
 {
     bool negative = radix == 10 && value < 0;
     return to_text_s(negative ? 0 - (ULONG)value : (ULONG)value, buf, size, radix, negative, true);
+}
+
+int __cdecl _ltow_s(long value, wchar_t *buf, size_t size, int radix)
+{
+  bool negative = radix == 10 && value < 0;
+  ULONG mag = negative ? 0u - (ULONG)value : (ULONG)value;
+
+  return to_text_s(mag, buf, size, radix, negative, true);
 }
 
 int __cdecl _ultow_s(unsigned long value, wchar_t *buf, size_t size, int radix)
@@ -311,4 +327,64 @@ size_t __cdecl wcstombs(char *dst, const wchar_t *src, size_t count)
     NTSTATUS status = dst ? RtlUnicodeToMultiByteN(dst, (ULONG)count, &bytes, src, size)
                           : RtlUnicodeToMultiByteSize(&bytes, src, size);
     return NT_SUCCESS(status) ? (size_t)bytes - 1 : (size_t)-1;
+}
+
+int __cdecl mbtowc(wchar_t *pwc, const char *s, size_t n)
+{
+  if (!s || !n) {
+    return 0;
+  }
+
+  if (!*s) {
+    if (pwc) {
+      *pwc = 0;
+    }
+    return 0;
+  }
+
+  UCHAR tmp[5] = {};
+  size_t avail = n < 4 ? n : 4;
+
+  for (size_t i = 0; i < avail; i++) {
+    tmp[i] = (UCHAR)s[i];
+    if (!tmp[i]) {
+      break;
+    }
+  }
+
+  PUCHAR cur = tmp;
+  WCHAR wc = RtlAnsiCharToUnicodeChar(&cur);
+  size_t consumed = (size_t)(cur - tmp);
+
+  if (!consumed || consumed > n) {
+    return -1;
+  }
+
+  if (pwc) {
+    *pwc = wc;
+  }
+
+  return (int)consumed;
+}
+
+int __cdecl wctomb(char *s, wchar_t wc)
+{
+  if (!s) {
+    return 0;
+  }
+
+  if (!wc) {
+    *s = 0;
+    return 1;
+  }
+
+  ULONG bytes = 0;
+  WCHAR in = wc;
+  NTSTATUS st = RtlUnicodeToMultiByteN(s, 4, &bytes, &in, sizeof(in));
+
+  if (!NT_SUCCESS(st) || !bytes) {
+    return -1;
+  }
+
+  return (int)bytes;
 }

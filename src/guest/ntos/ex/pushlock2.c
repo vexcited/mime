@@ -116,3 +116,110 @@ void NTAPI ExUnblockOnAddressPushLockEx(PEX_PUSH_LOCK lock, ULONG flags)
 {
     check_flags(flags, lock);
 }
+
+void FASTCALL ExConvertPushLockExclusiveToShared(PEX_PUSH_LOCK lock)
+{
+  if (!lock)
+    return;
+  ULONG_PTR expected = 1;
+  __atomic_compare_exchange_n(&lock->Value, &expected, PUSH_LOCK_SHARED_ONE,
+                              FALSE, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+BOOLEAN FASTCALL ExfTryAcquirePushLockShared(PEX_PUSH_LOCK lock)
+{
+  if (!lock)
+    return FALSE;
+  ULONG_PTR cur = __atomic_load_n(&lock->Value, __ATOMIC_RELAXED);
+  for (;;) {
+    if (cur == 1)
+      return FALSE;
+    ULONG_PTR next = (cur == 0) ? PUSH_LOCK_SHARED_ONE : (cur + 0x10);
+    if (__atomic_compare_exchange_n(&lock->Value, &cur, next, FALSE,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+      return TRUE;
+    }
+  }
+}
+
+void FASTCALL ExfTryToWakePushLock(PEX_PUSH_LOCK lock)
+{
+  if (!lock)
+    return;
+  ULONG_PTR expected = 1;
+  __atomic_compare_exchange_n(&lock->Value, &expected, 0, FALSE,
+                              __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+BOOLEAN NTAPI ExTryAcquireCacheAwarePushLockExclusiveEx(PVOID lock,
+                                                        ULONG flags)
+{
+  check_flags(flags, lock);
+  if (!lock)
+    return FALSE;
+  CACHE_AWARE_PUSH_LOCK *l = lock;
+  for (ULONG i = 0; i < CACHE_AWARE_SLOTS; i++) {
+    ULONG_PTR expected = 0;
+    if (!__atomic_compare_exchange_n(&l->Locks[i]->Value, &expected, 1, FALSE,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+      while (i-- > 0)
+        ExfReleasePushLockExclusive(l->Locks[i]);
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+PEX_PUSH_LOCK NTAPI ExTryAcquireCacheAwarePushLockSharedEx(PVOID lock,
+                                                           ULONG flags)
+{
+  check_flags(flags, lock);
+  if (!lock)
+    return nullptr;
+  CACHE_AWARE_PUSH_LOCK *l = lock;
+  PEX_PUSH_LOCK slot =
+      l->Locks[KeGetCurrentProcessorNumber() % CACHE_AWARE_SLOTS];
+  if (!ExfTryAcquirePushLockShared(slot))
+    return nullptr;
+  return slot;
+}
+
+void FASTCALL ExBlockPushLock(PEX_PUSH_LOCK lock, PVOID wait_block)
+{
+  if (!lock || !wait_block)
+    return;
+  *(PVOID *)wait_block = (PVOID)__atomic_exchange_n(
+      &lock->Value, (ULONG_PTR)wait_block, __ATOMIC_ACQ_REL);
+}
+
+NTSTATUS FASTCALL ExTimedWaitForUnblockPushLock(PEX_PUSH_LOCK lock,
+                                                PVOID wait_block,
+                                                PLARGE_INTEGER timeout)
+{
+  if (!lock || !wait_block)
+    return STATUS_INVALID_PARAMETER;
+  ULONG64 deadline = 0;
+  if (timeout && timeout->QuadPart < 0) {
+    deadline = KeQueryInterruptTime() - (ULONG64)timeout->QuadPart;
+  }
+  else if (timeout) {
+    LARGE_INTEGER now;
+    KeQuerySystemTime(&now);
+    ULONG64 rem = timeout->QuadPart > now.QuadPart
+                      ? (ULONG64)(timeout->QuadPart - now.QuadPart)
+                      : 0;
+    deadline = KeQueryInterruptTime() + rem;
+  }
+  while (__atomic_load_n(&lock->Value, __ATOMIC_ACQUIRE) != 0) {
+    if (timeout && KeQueryInterruptTime() >= deadline)
+      return STATUS_TIMEOUT;
+    LARGE_INTEGER pause = {.QuadPart = -10000};
+    KeDelayExecutionThread(KernelMode, FALSE, &pause);
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS FASTCALL ExWaitForUnblockPushLock(PEX_PUSH_LOCK lock, PVOID wait_block)
+{
+  return ExTimedWaitForUnblockPushLock(lock, wait_block, nullptr);
+}

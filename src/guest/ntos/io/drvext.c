@@ -302,11 +302,15 @@ NTSTATUS NTAPI IoAddBugcheckTriageThread(PETHREAD thread)
     return STATUS_SUCCESS;
 }
 
-/* only the setup of the crash dump stack may load its drivers, and mime has none. */
-NTSTATUS NTAPI IoLoadCrashDumpDriver(PVOID a, PVOID b, PVOID c)
+NTSTATUS NTAPI IoLoadCrashDumpDriver(PVOID image_name, PVOID export_out,
+                                     PVOID context)
 {
-    (void)a, (void)b, (void)c;
-    return STATUS_NOT_IMPLEMENTED;
+  (void)context;
+  if (!image_name)
+    return STATUS_INVALID_PARAMETER;
+  if (export_out)
+    *(PVOID *)export_out = nullptr;
+  return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 /* ------------------------------------------------------------------ driver proxies, which windows lacks too */
@@ -318,9 +322,14 @@ NTSTATUS NTAPI IoCreateDriverProxyExtension(PVOID driver, PVOID parameters, PVOI
     return STATUS_NOT_SUPPORTED;
 }
 
-NTSTATUS NTAPI IoDriverProxyCreateHotSwappableWorkerThread(void)
+NTSTATUS NTAPI IoDriverProxyCreateHotSwappableWorkerThread(
+    PVOID ext, PVOID params, PHANDLE thread_handle)
 {
-    return STATUS_NOT_SUPPORTED;
+  (void)ext;
+  if (!params || !thread_handle)
+    return STATUS_INVALID_PARAMETER;
+  *thread_handle = nullptr;
+  return STATUS_INSUFFICIENT_RESOURCES;
 }
 
 NTSTATUS NTAPI IoRegisterDriverProxyEndpoints(void)
@@ -432,4 +441,280 @@ NTSTATUS NTAPI IoWriteKsrPersistentMemory(PVOID handle, PVOID buffer, SIZE_T siz
 NTSTATUS NTAPI IoFreeKsrPersistentMemory(PVOID handle)
 {
     return ksr_handle(handle);
+}
+
+#define IO_TRACK_TAG_ KI_TAG('I', 'o', 'T', 'r')
+#define IO_TRACK_MAGIC_ KI_TAG('T', 'r', 'k', 'R')
+#define IO_CONT_TAG_ KI_TAG('I', 'o', 'C', 'n')
+#define IO_CONT_MAGIC_ KI_TAG('C', 'n', 't', 'N')
+#define IRP_MN_QUERY_INTERFACE_ 0x08u
+
+PDEVICE_OBJECT NTAPI IoGetAttachedDeviceReference(PDEVICE_OBJECT device);
+BOOLEAN NTAPI HalTranslateBusAddress(ULONG interface_type, ULONG bus_number,
+                                     PHYSICAL_ADDRESS bus_address,
+                                     PULONG address_space,
+                                     PPHYSICAL_ADDRESS translated_address);
+
+typedef struct _IO_TRACKING_REG {
+  LIST_ENTRY Links;
+  ULONG Magic;
+  ULONG Flags;
+  PDRIVER_OBJECT DriverObject;
+} IO_TRACKING_REG;
+
+static EX_PUSH_LOCK g_io_track_lock;
+static LIST_ENTRY g_io_track_list = {&g_io_track_list, &g_io_track_list};
+
+NTSTATUS NTAPI IoRegisterIoTracking(PVOID parameters, PVOID *handle)
+{
+  if (!parameters || !handle)
+    return STATUS_INVALID_PARAMETER;
+
+  *handle = nullptr;
+  PDRIVER_OBJECT driver = *(PDRIVER_OBJECT *)((PUCHAR)parameters + 8);
+
+  IO_TRACKING_REG *reg =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*reg), IO_TRACK_TAG_);
+  if (!reg)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  reg->Magic = IO_TRACK_MAGIC_;
+  reg->Flags = *(PULONG)parameters;
+  reg->DriverObject = driver;
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_io_track_lock);
+  InsertTailList(&g_io_track_list, &reg->Links);
+  ExfReleasePushLockExclusive(&g_io_track_lock);
+  KeLeaveCriticalRegion();
+
+  *handle = reg;
+  return STATUS_SUCCESS;
+}
+
+void NTAPI IoUnregisterIoTracking(PVOID handle)
+{
+  if (!handle)
+    return;
+
+  IO_TRACKING_REG *reg = handle;
+  BOOLEAN removed = FALSE;
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_io_track_lock);
+  if (reg->Magic == IO_TRACK_MAGIC_) {
+    RemoveEntryList(&reg->Links);
+    reg->Magic = 0;
+    removed = TRUE;
+  }
+  ExfReleasePushLockExclusive(&g_io_track_lock);
+  KeLeaveCriticalRegion();
+
+  if (removed)
+    ExFreePoolWithTag(reg, IO_TRACK_TAG_);
+}
+
+typedef struct _IO_CONTAINER_NOTIF {
+  LIST_ENTRY Links;
+  ULONG Magic;
+  ULONG NotificationClass;
+  PVOID Callback;
+  PVOID Context;
+  ULONG Events;
+} IO_CONTAINER_NOTIF;
+
+static EX_PUSH_LOCK g_io_cont_lock;
+static LIST_ENTRY g_io_cont_list = {&g_io_cont_list, &g_io_cont_list};
+
+NTSTATUS NTAPI IoRegisterContainerNotification(
+    ULONG notification_class, PVOID callback_function,
+    PVOID notification_information, ULONG notification_information_length,
+    PVOID *callback_registration)
+{
+  if (!callback_registration)
+    return STATUS_INVALID_PARAMETER_5;
+  *callback_registration = nullptr;
+
+  if (notification_class != 0u)
+    return STATUS_INVALID_PARAMETER_1_;
+  if (!callback_function)
+    return STATUS_INVALID_PARAMETER_2;
+  if (notification_information_length && !notification_information)
+    return STATUS_INVALID_PARAMETER_3;
+
+  IO_CONTAINER_NOTIF *node =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*node), IO_CONT_TAG_);
+  if (!node)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  node->Magic = IO_CONT_MAGIC_;
+  node->NotificationClass = notification_class;
+  node->Callback = callback_function;
+  if (notification_information &&
+      notification_information_length >= sizeof(PVOID) * 2u) {
+    node->Events = *(PULONG)((PUCHAR)notification_information + 4);
+    node->Context = *(PVOID *)((PUCHAR)notification_information + 8);
+  }
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_io_cont_lock);
+  InsertTailList(&g_io_cont_list, &node->Links);
+  ExfReleasePushLockExclusive(&g_io_cont_lock);
+  KeLeaveCriticalRegion();
+
+  *callback_registration = node;
+  return STATUS_SUCCESS;
+}
+
+void NTAPI IoUnregisterContainerNotification(PVOID callback_registration)
+{
+  if (!callback_registration)
+    return;
+
+  IO_CONTAINER_NOTIF *node = callback_registration;
+  BOOLEAN removed = FALSE;
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_io_cont_lock);
+  if (node->Magic == IO_CONT_MAGIC_) {
+    RemoveEntryList(&node->Links);
+    node->Magic = 0;
+    removed = TRUE;
+  }
+  ExfReleasePushLockExclusive(&g_io_cont_lock);
+  KeLeaveCriticalRegion();
+
+  if (removed)
+    ExFreePoolWithTag(node, IO_CONT_TAG_);
+}
+
+typedef struct _IO_SESSION_STATE_INFO {
+  ULONG SessionId;
+  ULONG SessionState;
+  BOOLEAN LocalSession;
+} IO_SESSION_STATE_INFO;
+
+NTSTATUS NTAPI IoGetContainerInformation(ULONG information_class,
+                                         PVOID container_object, PVOID buffer,
+                                         ULONG buffer_length)
+{
+  if (information_class != 0u)
+    return STATUS_INVALID_PARAMETER_1_;
+  if (!buffer)
+    return STATUS_INVALID_PARAMETER_3;
+  if (buffer_length < sizeof(IO_SESSION_STATE_INFO))
+    return STATUS_INVALID_PARAMETER_4;
+
+  ULONG session_id = 0;
+  if (container_object) {
+    session_id = *(PULONG)container_object;
+  }
+  else {
+    PEPROCESS proc = PsCurrentProcess();
+    session_id = proc ? proc->SessionId : 0;
+  }
+
+  IO_SESSION_STATE_INFO *info = buffer;
+  info->SessionId = session_id;
+  info->SessionState = 2u;
+  info->LocalSession =
+    (SharedUserData && session_id == SharedUserData->ActiveConsoleId)
+      ? TRUE
+      : FALSE;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI IoGetDriverDirectory(PDRIVER_OBJECT driver, ULONG type,
+                                    ULONG flags, PHANDLE handle)
+{
+  if (!driver || !handle || flags || type > 2u)
+    return STATUS_INVALID_PARAMETER;
+
+  *handle = nullptr;
+  UNICODE_STRING path;
+  RtlInitUnicodeString(&path, type == 1u
+                                ? L"\\SystemRoot\\System32\\drivers"
+                                : L"\\SystemRoot\\System32\\config");
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &path,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                             nullptr, nullptr);
+  IO_STATUS_BLOCK iosb = {};
+  return ZwOpenFile(handle, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+}
+
+typedef struct _IO_QUERY_INTERFACE_PARAMS {
+  const GUID *InterfaceType;
+  USHORT Size;
+  USHORT Version;
+  PVOID Interface;
+  PVOID InterfaceSpecificData;
+} IO_QUERY_INTERFACE_PARAMS;
+
+NTSTATUS NTAPI IoQueryInterface(PDEVICE_OBJECT target_device,
+                                ULONG query_flags, const GUID *interface_type,
+                                USHORT size, USHORT version,
+                                PVOID interface_out,
+                                PVOID interface_specific_data)
+{
+  (void)query_flags;
+  if (!target_device || !interface_type || !interface_out ||
+      size < sizeof(PVOID)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PDEVICE_OBJECT top = IoGetAttachedDeviceReference(target_device);
+  if (!top)
+    return STATUS_NO_SUCH_DEVICE;
+
+  PIRP irp = IoAllocateIrp(top->StackSize, FALSE);
+  if (!irp) {
+    ObDereferenceObject(top);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  KEVENT done;
+  IO_STATUS_BLOCK iosb = {};
+  KeInitializeEvent(&done, NotificationEvent, FALSE);
+
+  irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+  irp->UserEvent = &done;
+  irp->UserIosb = &iosb;
+  irp->RequestorMode = KernelMode;
+  irp->Tail.Overlay.Thread = PsCurrentThread();
+
+  PIO_STACK_LOCATION stack = IoGetNextIrpStackLocation(irp);
+  stack->MajorFunction = IRP_MJ_PNP;
+  stack->MinorFunction = IRP_MN_QUERY_INTERFACE_;
+  IO_QUERY_INTERFACE_PARAMS *q =
+    (IO_QUERY_INTERFACE_PARAMS *)&stack->Parameters;
+  q->InterfaceType = interface_type;
+  q->Size = size;
+  q->Version = version;
+  q->Interface = interface_out;
+  q->InterfaceSpecificData = interface_specific_data;
+
+  NTSTATUS status = IofCallDriver(top, irp);
+  if (status == STATUS_PENDING) {
+    KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
+    status = iosb.Status;
+  }
+
+  IoFreeIrp(irp);
+  ObDereferenceObject(top);
+  return status;
+}
+
+BOOLEAN NTAPI IoTranslateBusAddress(ULONG interface_type, ULONG bus_number,
+                                    PHYSICAL_ADDRESS bus_address,
+                                    PULONG address_space,
+                                    PPHYSICAL_ADDRESS translated_address)
+{
+  if (!address_space || !translated_address)
+    return FALSE;
+
+  return HalTranslateBusAddress(interface_type, bus_number, bus_address,
+                                address_space, translated_address);
 }

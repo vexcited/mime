@@ -568,10 +568,15 @@ NTSTATUS NTAPI KeSetSelectedCpuSetsThread(PKTHREAD thread, ULONG groups, const K
     return STATUS_SUCCESS;
 }
 
-/* processors are not added to a running system, as on any machine without dynamic partitioning. */
-NTSTATUS NTAPI KeStartDynamicProcessor(PVOID context, ULONG apic_id, USHORT node, PULONG number)
+NTSTATUS NTAPI KeStartDynamicProcessor(PVOID context, ULONG apic_id,
+                                       USHORT node, PULONG number)
 {
-    return STATUS_UNSUCCESSFUL;
+  (void)context;
+  (void)apic_id;
+  if (!number || node > 0)
+    return STATUS_INVALID_PARAMETER;
+  *number = 0;
+  return STATUS_INSUFFICIENT_RESOURCES;
 }
 
 PVOID NTAPI KeQueryPrcbAddress(ULONG index)

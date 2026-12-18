@@ -171,6 +171,68 @@ void NTAPI SeDeleteClientSecurity(PSECURITY_CLIENT_CONTEXT context)
     context->ClientToken = nullptr;
 }
 
+NTSTATUS NTAPI NtImpersonateThread(HANDLE server_thread_handle,
+                                   HANDLE client_thread_handle,
+                                   PSECURITY_QUALITY_OF_SERVICE sqos)
+{
+  if (!sqos)
+    return STATUS_INVALID_PARAMETER;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  SECURITY_QUALITY_OF_SERVICE qos;
+  if (mode == UserMode) {
+    if (!NT_SUCCESS(KiCopyFromUser(&qos, sqos, sizeof(qos))))
+      return STATUS_ACCESS_VIOLATION;
+  }
+  else {
+    qos = *sqos;
+  }
+
+  if (qos.Length < sizeof(SECURITY_QUALITY_OF_SERVICE) ||
+      qos.ImpersonationLevel > SecurityDelegation)
+    return STATUS_INVALID_PARAMETER;
+
+  PETHREAD server_thread = nullptr;
+  PETHREAD client_thread = nullptr;
+  ACCESS_MASK server_access = 0;
+  ACCESS_MASK client_access = 0;
+
+  NTSTATUS status = ObReferenceHandle(server_thread_handle, PsThreadTypeObject,
+                                      mode, (PVOID *)&server_thread,
+                                      &server_access);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  if (mode == UserMode && !(server_access & THREAD_IMPERSONATE)) {
+    ObDereferenceObject(server_thread);
+    return STATUS_ACCESS_DENIED;
+  }
+
+  status = ObReferenceHandle(client_thread_handle, PsThreadTypeObject, mode,
+                             (PVOID *)&client_thread, &client_access);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(server_thread);
+    return status;
+  }
+
+  if (mode == UserMode && !(client_access & THREAD_DIRECT_IMPERSONATION)) {
+    ObDereferenceObject(client_thread);
+    ObDereferenceObject(server_thread);
+    return STATUS_ACCESS_DENIED;
+  }
+
+  SECURITY_CLIENT_CONTEXT ctx = {};
+  status = SeCreateClientSecurity(client_thread, &qos, FALSE, &ctx);
+  if (NT_SUCCESS(status)) {
+    status = SeImpersonateClientEx(&ctx, server_thread);
+    SeDeleteClientSecurity(&ctx);
+  }
+
+  ObDereferenceObject(client_thread);
+  ObDereferenceObject(server_thread);
+  return status;
+}
+
 /* ---------------------------------------------------------------- SeExports */
 
 KI_PAGEDATA PSE_EXPORTS SeExports;

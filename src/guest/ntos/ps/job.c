@@ -796,3 +796,51 @@ NTSTATUS NTAPI PsSetJobProperty(PVOID job, ULONG_PTR key, PVOID value)
         return STATUS_INVALID_PARAMETER;
     return PspSetProperty(&((EJOB *)job)->Properties, key, value);
 }
+
+ULONG PspGetJobUiRestrictions(PVOID job)
+{
+  if (!job)
+    return 0;
+  return ((EJOB *)job)->UiRestrictions;
+}
+
+NTSTATUS NTAPI NtCreateJobSet(ULONG num_job, PVOID user_job_set, ULONG flags)
+{
+  if (flags)
+    return STATUS_INVALID_PARAMETER;
+  if (!num_job || num_job > 256 || !user_job_set)
+    return STATUS_INVALID_PARAMETER;
+
+  typedef struct _JOB_SET_ARRAY_ENTRY {
+    HANDLE JobHandle;
+    ULONG MemberLevel;
+    ULONG Flags;
+  } JOB_SET_ARRAY_ENTRY;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  SIZE_T bytes = (SIZE_T)num_job * sizeof(JOB_SET_ARRAY_ENTRY);
+  JOB_SET_ARRAY_ENTRY *entries =
+      ExAllocatePool2(POOL_FLAG_PAGED, bytes, KI_TAG('J', 'o', 'b', 'S'));
+  if (!entries)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  NTSTATUS status = STATUS_SUCCESS;
+  if (mode == UserMode)
+    status = KiCopyFromUser(entries, user_job_set, bytes);
+  else
+    memcpy(entries, user_job_set, bytes);
+
+  if (NT_SUCCESS(status)) {
+    for (ULONG i = 0; i < num_job; i++) {
+      EJOB *job = nullptr;
+      status = reference_job(entries[i].JobHandle, JOB_OBJECT_ASSIGN_PROCESS,
+                             &job);
+      if (!NT_SUCCESS(status))
+        break;
+      ObDereferenceObject(job);
+    }
+  }
+
+  ExFreePool(entries);
+  return status;
+}

@@ -276,40 +276,481 @@ NTSTATUS NTAPI SeSetAuditParameter(PSE_ADT_PARAMETER_ARRAY parameters, ULONG typ
     return STATUS_SUCCESS;
 }
 
-/* the checks windows makes before it hands the record to the local security authority. */
-NTSTATUS NTAPI SeReportSecurityEventWithSubCategory(ULONG flags, PUNICODE_STRING source, PSID user,
-                                                    PSE_ADT_PARAMETER_ARRAY parameters, ULONG subcategory)
+#define SEP_AUDIT_SUBCAT_BASE 100u
+#define SEP_AUDIT_SUBCAT_COUNT 60u
+#define SEP_AUDIT_RING_SIZE 64u
+#define SEP_AUDIT_TAG KI_TAG('S', 'e', 'A', 'u')
+
+typedef struct _SEP_AUDIT_RECORD {
+  ULONGLONG Timestamp;
+  ULONG Subcategory;
+  ULONG EventId;
+  ULONG Flags;
+  BOOLEAN Success;
+  BOOLEAN HasTransaction;
+  HANDLE ProcessId;
+  HANDLE ThreadId;
+  PVOID Object;
+  HANDLE Handle;
+  GUID TransactionId;
+} SEP_AUDIT_RECORD;
+
+static UCHAR g_audit_policy[SEP_AUDIT_SUBCAT_COUNT];
+static KSPIN_LOCK g_audit_lock;
+static SEP_AUDIT_RECORD *g_audit_ring;
+static ULONG g_audit_ring_head;
+static volatile LONG64 g_audit_event_count;
+static volatile LONG g_fips_selftest_count;
+static volatile ULONG g_fips_selftest_algorithms;
+static volatile BOOLEAN g_fips_selftest_passed;
+
+void SepSetAuditPolicySubcategory(ULONG subcategory, UCHAR policy)
 {
-    if (flags || !source || !source->Buffer || !source->Length || !parameters || subcategory - 100 > 0x3B ||
-        parameters->ParameterCount > 0x1C || !(parameters->Type & 0x18))
-        return STATUS_INVALID_PARAMETER;
-    if (KeGetCurrentIrql() >= DISPATCH_LEVEL)
-        return STATUS_NOT_SUPPORTED_;
-    return STATUS_SUCCESS;
+  if (subcategory < SEP_AUDIT_SUBCAT_BASE ||
+      subcategory >= SEP_AUDIT_SUBCAT_BASE + SEP_AUDIT_SUBCAT_COUNT)
+    return;
+  __atomic_store_n(&g_audit_policy[subcategory - SEP_AUDIT_SUBCAT_BASE],
+                   policy & 3u, __ATOMIC_RELEASE);
 }
 
-NTSTATUS NTAPI SeReportSecurityEvent(ULONG flags, PUNICODE_STRING source, PSID user, PSE_ADT_PARAMETER_ARRAY parameters)
+BOOLEAN SepAuditSubcategoryEnabled(ULONG subcategory, BOOLEAN success,
+                                   BOOLEAN failure, PACCESS_TOKEN token)
 {
-    if (flags || !source || !source->Buffer || !source->Length || !parameters || parameters->ParameterCount > 0x1C)
-        return STATUS_INVALID_PARAMETER;
-    return STATUS_SUCCESS;
+  (void)token;
+  if (subcategory < SEP_AUDIT_SUBCAT_BASE ||
+      subcategory >= SEP_AUDIT_SUBCAT_BASE + SEP_AUDIT_SUBCAT_COUNT)
+    return FALSE;
+
+  UCHAR policy = __atomic_load_n(
+    &g_audit_policy[subcategory - SEP_AUDIT_SUBCAT_BASE], __ATOMIC_ACQUIRE);
+  UCHAR mask = (UCHAR)((success ? 1u : 0u) | (failure ? 2u : 0u));
+  return (policy & mask) != 0;
 }
 
-/* no subcategory of object access is audited, so nothing is generated on the close either. */
-void NTAPI SeOpenObjectAuditAlarm(PUNICODE_STRING type, PVOID object, PUNICODE_STRING name, PSECURITY_DESCRIPTOR sd,
-                                  PACCESS_STATE state, BOOLEAN created, BOOLEAN granted, KPROCESSOR_MODE mode,
+void SepAuditRecordEvent(ULONG subcategory, ULONG event_id, BOOLEAN success,
+                         PVOID object, HANDLE handle, const GUID *transaction,
+                         ULONG flags)
+{
+  __atomic_add_fetch(&g_audit_event_count, 1, __ATOMIC_RELAXED);
+
+  SEP_AUDIT_RECORD *ring = __atomic_load_n(&g_audit_ring, __ATOMIC_ACQUIRE);
+  if (!ring && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+    SEP_AUDIT_RECORD *fresh = ExAllocatePool2(
+      POOL_FLAG_NON_PAGED, SEP_AUDIT_RING_SIZE * sizeof(*fresh),
+      SEP_AUDIT_TAG);
+    if (fresh) {
+      SEP_AUDIT_RECORD *expected = nullptr;
+      if (__atomic_compare_exchange_n(&g_audit_ring, &expected, fresh, FALSE,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        ring = fresh;
+      }
+      else {
+        ExFreePoolWithTag(fresh, SEP_AUDIT_TAG);
+        ring = expected;
+      }
+    }
+  }
+  if (!ring)
+    return;
+
+  ULONGLONG now = KeQueryInterruptTime();
+  PEPROCESS proc = PsCurrentProcess();
+  PETHREAD thr = PsCurrentThread();
+  KIRQL irql;
+  KeAcquireSpinLock(&g_audit_lock, &irql);
+  ULONG idx = g_audit_ring_head++ & (SEP_AUDIT_RING_SIZE - 1u);
+  SEP_AUDIT_RECORD *rec = &ring[idx];
+  rec->Timestamp = now;
+  rec->Subcategory = subcategory;
+  rec->EventId = event_id;
+  rec->Flags = flags;
+  rec->Success = success != 0;
+  rec->HasTransaction = transaction != nullptr;
+  rec->ProcessId = proc ? proc->UniqueProcessId : nullptr;
+  rec->ThreadId = thr ? thr->Cid.UniqueThread : nullptr;
+  rec->Object = object;
+  rec->Handle = handle;
+  if (transaction)
+    rec->TransactionId = *transaction;
+  else
+    memset(&rec->TransactionId, 0, sizeof(rec->TransactionId));
+  KeReleaseSpinLock(&g_audit_lock, irql);
+}
+
+NTSTATUS NTAPI SeReportSecurityEventWithSubCategory(
+  ULONG flags, PUNICODE_STRING source, PSID user,
+  PSE_ADT_PARAMETER_ARRAY parameters, ULONG subcategory)
+{
+  (void)user;
+  if (flags || !source || !source->Buffer || !source->Length || !parameters ||
+      subcategory - 100 > 0x3B || parameters->ParameterCount > 0x1C ||
+      !(parameters->Type & 0x18))
+    return STATUS_INVALID_PARAMETER;
+  if (KeGetCurrentIrql() >= DISPATCH_LEVEL)
+    return STATUS_NOT_SUPPORTED_;
+
+  BOOLEAN success = (parameters->Type & 0x08) != 0;
+  if (SepAuditSubcategoryEnabled(subcategory, success, !success, nullptr))
+    SepAuditRecordEvent(subcategory, parameters->AuditId, success, source,
+                        nullptr, nullptr, parameters->Flags);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI SeReportSecurityEvent(ULONG flags, PUNICODE_STRING source,
+                                     PSID user,
+                                     PSE_ADT_PARAMETER_ARRAY parameters)
+{
+  (void)user;
+  if (flags || !source || !source->Buffer || !source->Length || !parameters ||
+      parameters->ParameterCount > 0x1C)
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_SUCCESS;
+}
+
+void NTAPI SeOpenObjectAuditAlarm(PUNICODE_STRING type, PVOID object,
+                                  PUNICODE_STRING name,
+                                  PSECURITY_DESCRIPTOR sd, PACCESS_STATE state,
+                                  BOOLEAN created, BOOLEAN granted,
+                                  KPROCESSOR_MODE mode,
                                   PBOOLEAN generate_on_close)
 {
+  (void)type;
+  (void)object;
+  (void)name;
+  (void)sd;
+  (void)state;
+  (void)created;
+  (void)granted;
+  (void)mode;
+  if (generate_on_close)
     *generate_on_close = FALSE;
 }
 
-void NTAPI SeOpenObjectAuditAlarmForNonObObject(PUNICODE_STRING type, PVOID object, PUNICODE_STRING name,
-                                                PSECURITY_DESCRIPTOR sd, PACCESS_STATE state, BOOLEAN created,
-                                                BOOLEAN granted, KPROCESSOR_MODE mode, PBOOLEAN generate_on_close)
+void NTAPI SeOpenObjectAuditAlarmForNonObObject(
+  PUNICODE_STRING type, PVOID object, PUNICODE_STRING name,
+  PSECURITY_DESCRIPTOR sd, PACCESS_STATE state, BOOLEAN created,
+  BOOLEAN granted, KPROCESSOR_MODE mode, PBOOLEAN generate_on_close)
 {
+  (void)type;
+  (void)object;
+  (void)name;
+  (void)sd;
+  (void)state;
+  (void)created;
+  (void)granted;
+  (void)mode;
+  if (generate_on_close)
     *generate_on_close = FALSE;
 }
 
 void NTAPI SeAuditFipsCryptoSelftests(BOOLEAN success, ULONG algorithms)
 {
+  __atomic_add_fetch(&g_fips_selftest_count, 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_fips_selftest_algorithms, algorithms, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_fips_selftest_passed, success != 0, __ATOMIC_RELEASE);
+
+  if (!success ||
+      SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_BASE, success, !success,
+                                 nullptr)) {
+    SepAuditRecordEvent(SEP_AUDIT_SUBCAT_BASE, success ? 0x13C5u : 0x13C6u,
+                        success, nullptr, nullptr, nullptr, algorithms);
+  }
+}
+
+#define SE_AUDIT_PRIVILEGE_ 21
+
+static NTSTATUS audit_copy_in(KPROCESSOR_MODE mode, void *dst, const void *src,
+                              SIZE_T len)
+{
+  if (!len)
+    return STATUS_SUCCESS;
+  if (mode == UserMode)
+    return KiCopyFromUser(dst, src, len);
+  memcpy(dst, src, len);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS audit_copy_out(KPROCESSOR_MODE mode, void *dst, const void *src,
+                               SIZE_T len)
+{
+  if (!len)
+    return STATUS_SUCCESS;
+  if (mode == UserMode)
+    return KiCopyToUser(dst, src, len);
+  memcpy(dst, src, len);
+  return STATUS_SUCCESS;
+}
+
+static BOOLEAN audit_has_privilege(KPROCESSOR_MODE mode)
+{
+  if (mode == KernelMode)
+    return TRUE;
+  PTOKEN primary = SepReferencePrimaryToken(PsCurrentProcess());
+  if (!primary)
+    return FALSE;
+  ExAcquireFastMutex(&SeLock);
+  BOOLEAN held = (primary->Present & primary->Enabled &
+                  (1ull << SE_AUDIT_PRIVILEGE_)) != 0;
+  ExReleaseFastMutex(&SeLock);
+  ObDereferenceObject(primary);
+  return held;
+}
+
+static NTSTATUS audit_probe_string(KPROCESSOR_MODE mode, PUNICODE_STRING str,
+                                   BOOLEAN required)
+{
+  if (!str)
+    return required ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+  UNICODE_STRING u;
+  NTSTATUS status = audit_copy_in(mode, &u, str, sizeof(u));
+  if (!NT_SUCCESS(status))
+    return status;
+  if (u.Length & 1)
+    return STATUS_INVALID_PARAMETER;
+  if (u.Length && !u.Buffer)
+    return STATUS_INVALID_PARAMETER;
+  if (mode == UserMode && u.Length && !KiIsUserRange(u.Buffer, u.Length))
+    return STATUS_ACCESS_VIOLATION;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS audit_probe_privileges(KPROCESSOR_MODE mode, PPRIVILEGE_SET set,
+                                       BOOLEAN required)
+{
+  if (!set)
+    return required ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+  ULONG head[2];
+  NTSTATUS status = audit_copy_in(mode, head, set, sizeof(head));
+  if (!NT_SUCCESS(status))
+    return status;
+  if (head[0] > SEP_MAX_GROUPS)
+    return STATUS_INVALID_PARAMETER;
+  if (head[0]) {
+    SIZE_T bytes = (SIZE_T)head[0] * sizeof(LUID_AND_ATTRIBUTES);
+    if (mode == UserMode && !KiIsUserRange((const UCHAR *)set + 8, bytes))
+      return STATUS_ACCESS_VIOLATION;
+    LUID_AND_ATTRIBUTES tail;
+    status = audit_copy_in(
+      mode, &tail,
+      (const UCHAR *)set + 8 + (SIZE_T)(head[0] - 1) * sizeof(tail),
+      sizeof(tail));
+    if (!NT_SUCCESS(status))
+      return status;
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS audit_check_token(HANDLE client_token)
+{
+  PTOKEN token = nullptr;
+  NTSTATUS status =
+    SepReferenceTokenByHandle(client_token, TOKEN_QUERY, &token, nullptr);
+  if (!NT_SUCCESS(status))
+    return status;
+  ExAcquireFastMutex(&SeLock);
+  if (token->Type == TokenImpersonation &&
+      token->ImpersonationLevel < SecurityIdentification)
+    status = STATUS_BAD_IMPERSONATION_LEVEL;
+  ExReleaseFastMutex(&SeLock);
+  ObDereferenceObject(token);
+  return status;
+}
+
+NTSTATUS NTAPI NtCloseObjectAuditAlarm(PUNICODE_STRING subsystem_name,
+                                       PVOID handle_id,
+                                       BOOLEAN generate_on_close)
+{
+  (void)handle_id;
+  (void)generate_on_close;
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (!audit_has_privilege(mode))
+    return STATUS_PRIVILEGE_NOT_HELD;
+  return audit_probe_string(mode, subsystem_name, TRUE);
+}
+
+NTSTATUS NTAPI NtDeleteObjectAuditAlarm(PUNICODE_STRING subsystem_name,
+                                        PVOID handle_id,
+                                        BOOLEAN generate_on_close)
+{
+  (void)handle_id;
+  (void)generate_on_close;
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (!audit_has_privilege(mode))
+    return STATUS_PRIVILEGE_NOT_HELD;
+  return audit_probe_string(mode, subsystem_name, TRUE);
+}
+
+NTSTATUS NTAPI NtOpenObjectAuditAlarm(
+  PUNICODE_STRING subsystem_name, PVOID handle_id,
+  PUNICODE_STRING object_type_name, PUNICODE_STRING object_name,
+  PSECURITY_DESCRIPTOR security_descriptor, HANDLE client_token,
+  ACCESS_MASK desired_access, ACCESS_MASK granted_access,
+  PPRIVILEGE_SET privileges, BOOLEAN object_creation, BOOLEAN access_granted,
+  PBOOLEAN generate_on_close)
+{
+  (void)handle_id;
+  (void)desired_access;
+  (void)granted_access;
+  (void)object_creation;
+  (void)access_granted;
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (!audit_has_privilege(mode))
+    return STATUS_PRIVILEGE_NOT_HELD;
+  if (!generate_on_close)
+    return STATUS_INVALID_PARAMETER;
+
+  NTSTATUS status = audit_probe_string(mode, subsystem_name, TRUE);
+  if (NT_SUCCESS(status))
+    status = audit_probe_string(mode, object_type_name, FALSE);
+  if (NT_SUCCESS(status))
+    status = audit_probe_string(mode, object_name, FALSE);
+  if (NT_SUCCESS(status))
+    status = audit_probe_privileges(mode, privileges, FALSE);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  if (security_descriptor) {
+    SD_BLOB *sd = nullptr;
+    status = SeSdCapture(security_descriptor, mode, &sd);
+    if (!NT_SUCCESS(status))
+      return status;
+    SeSdDereference(sd);
+  }
+
+  status = audit_check_token(client_token);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  BOOLEAN gen = FALSE;
+  return audit_copy_out(mode, generate_on_close, &gen, sizeof(gen));
+}
+
+NTSTATUS NTAPI NtPrivilegeObjectAuditAlarm(
+  PUNICODE_STRING subsystem_name, PVOID handle_id, HANDLE client_token,
+  ACCESS_MASK desired_access, PPRIVILEGE_SET privileges,
+  BOOLEAN access_granted)
+{
+  (void)handle_id;
+  (void)desired_access;
+  (void)access_granted;
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (!audit_has_privilege(mode))
+    return STATUS_PRIVILEGE_NOT_HELD;
+
+  NTSTATUS status = audit_probe_string(mode, subsystem_name, TRUE);
+  if (NT_SUCCESS(status))
+    status = audit_probe_privileges(mode, privileges, TRUE);
+  if (!NT_SUCCESS(status))
+    return status;
+  return audit_check_token(client_token);
+}
+
+NTSTATUS NTAPI NtPrivilegedServiceAuditAlarm(
+  PUNICODE_STRING subsystem_name, PUNICODE_STRING service_name,
+  HANDLE client_token, PPRIVILEGE_SET privileges, BOOLEAN access_granted)
+{
+  (void)access_granted;
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (!audit_has_privilege(mode))
+    return STATUS_PRIVILEGE_NOT_HELD;
+
+  NTSTATUS status = audit_probe_string(mode, subsystem_name, TRUE);
+  if (NT_SUCCESS(status))
+    status = audit_probe_string(mode, service_name, FALSE);
+  if (NT_SUCCESS(status))
+    status = audit_probe_privileges(mode, privileges, TRUE);
+  if (!NT_SUCCESS(status))
+    return status;
+  return audit_check_token(client_token);
+}
+
+void NTAPI SePrivilegeObjectAuditAlarm(
+  HANDLE handle, PSECURITY_SUBJECT_CONTEXT subject_security_context,
+  ACCESS_MASK desired_access, PPRIVILEGE_SET privileges,
+  BOOLEAN access_granted, KPROCESSOR_MODE current_mode)
+{
+  if (current_mode == KernelMode)
+    return;
+  if (!subject_security_context || !privileges || !privileges->PrivilegeCount)
+    return;
+
+  PACCESS_TOKEN token = SeQuerySubjectContextToken(subject_security_context);
+  if (!SepAuditSubcategoryEnabled(130u, access_granted, !access_granted, token))
+    return;
+
+  SepAuditRecordEvent(130u, 0x1242u, access_granted,
+                      subject_security_context->ProcessAuditId, handle,
+                      nullptr, desired_access);
+}
+
+BOOLEAN NTAPI SeIsParentOfChildAppContainer(PSID parent_sid, PSID child_sid)
+{
+  if (!parent_sid || !child_sid)
+    return FALSE;
+  const UCHAR *p = (const UCHAR *)parent_sid;
+  const UCHAR *c = (const UCHAR *)child_sid;
+  if (p[0] != 1 || c[0] != 1 || p[1] != 8 || c[1] != 12)
+    return FALSE;
+  if (p[2] || p[3] || p[4] || p[5] || p[6] || p[7] != 15)
+    return FALSE;
+  if (c[2] || c[3] || c[4] || c[5] || c[6] || c[7] != 15)
+    return FALSE;
+  const ULONG *psub = (const ULONG *)(p + 8);
+  const ULONG *csub = (const ULONG *)(c + 8);
+  if (psub[0] != 2 || csub[0] != 2)
+    return FALSE;
+  return memcmp(psub, csub, 8 * sizeof(ULONG)) == 0;
+}
+
+#define SEP_AUDIT_SUBCAT_HANDLE_CLOSE 123u
+#define SEP_AUDIT_SUBCAT_CVE 100u
+
+void NTAPI SeCloseObjectAuditAlarm(PVOID object, HANDLE handle,
+                                   BOOLEAN perform_action)
+{
+  if (!perform_action)
+    return;
+
+  SECURITY_SUBJECT_CONTEXT subject = {};
+  SeCaptureSubjectContext(&subject);
+  PACCESS_TOKEN token = SeQuerySubjectContextToken(&subject);
+  if (SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_HANDLE_CLOSE, TRUE, FALSE,
+                                 token)) {
+    SepAuditRecordEvent(SEP_AUDIT_SUBCAT_HANDLE_CLOSE, 0x1232u, TRUE, object,
+                        handle, nullptr, 0);
+  }
+  SeReleaseSubjectContext(&subject);
+}
+
+void NTAPI SeCloseObjectAuditAlarmForNonObObject(
+  PUNICODE_STRING subsystem_name, PVOID handle_id,
+  PSECURITY_SUBJECT_CONTEXT subject, BOOLEAN perform_action)
+{
+  if (!perform_action)
+    return;
+
+  PACCESS_TOKEN token = subject ? SeQuerySubjectContextToken(subject) : nullptr;
+  if (SepAuditSubcategoryEnabled(SEP_AUDIT_SUBCAT_HANDLE_CLOSE, TRUE, FALSE,
+                                 token)) {
+    SepAuditRecordEvent(SEP_AUDIT_SUBCAT_HANDLE_CLOSE, 0x1232u, TRUE,
+                        subsystem_name, (HANDLE)handle_id, nullptr, 0);
+  }
+}
+
+static const GUID g_se_cve_provider_guid = {
+  0x85a62a0d, 0x7e17, 0x485f, {0x9d, 0x4f, 0x74, 0x9a, 0x28, 0x71, 0x93, 0xa6}
+};
+
+NTSTATUS NTAPI SeEtwWriteKMCveEvent(PCUNICODE_STRING cve_id,
+                                    PCUNICODE_STRING additional_details)
+{
+  if (!cve_id)
+    return STATUS_INVALID_PARAMETER;
+
+  ULONG detail_len = additional_details ? additional_details->Length : 0;
+  SepAuditRecordEvent(SEP_AUDIT_SUBCAT_CVE, 0x1380u, TRUE, cve_id->Buffer,
+                      nullptr, nullptr,
+                      ((ULONG)cve_id->Length << 16) | detail_len);
+  EtwWriteProviderEvent(&g_se_cve_provider_guid);
+  return STATUS_SUCCESS;
 }

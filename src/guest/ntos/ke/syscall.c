@@ -662,6 +662,7 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
     PLARGE_INTEGER timeout = nullptr;
     BOOLEAN alertable = FALSE;
     WAIT_TYPE wait_type = WaitAny;
+    KWAIT_REASON reason = UserRequest;
     PVOID previous = nullptr;
     ULONG64 region[sizeof(MEMORY_BASIC_INFORMATION) / sizeof(ULONG64)];
     static_assert(sizeof(region) == sizeof(MEMORY_BASIC_INFORMATION) && FAST_OUTPUTS > sizeof(region) / sizeof(ULONG64));
@@ -735,7 +736,7 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
         if (!objects[0])
             return 0;
         held = count = 1;
-        /* the semaphore that counts the packets is the first thing in a port. */
+        reason = WrQueue;
         waits[0] = objects[0];
         break;
     case FAST_POST:
@@ -749,6 +750,7 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
     case FAST_PARK:
         if (!fast_timeout(a1, &time, &timeout))
             return 0;
+        reason = WrAlertByThreadId;
         waits[0] = &thread->AlertByIdEvent;
         count = 1;
         break;
@@ -811,30 +813,53 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
     case FAST_WAIT:
     case FAST_WAIT_MANY:
     case FAST_REMOVE:
-    case FAST_PARK:
-        status = KiWaitObjects(count, waits, wait_type, kind == FAST_PARK ? WrAlertByThreadId : UserRequest, UserMode,
-                               alertable, timeout, count > THREAD_WAIT_OBJECTS ? blocks : nullptr);
-        if (kind == FAST_PARK && status == STATUS_WAIT_0) {
-            status = STATUS_ALERTED;
-        } else if (kind == FAST_REMOVE && status == STATUS_SUCCESS) {
-            ULONG64 values[4];
-            /* a packet cancelled after the wait leaves none: the thread waits again, to the same deadline. */
-            if (timeout && timeout->QuadPart < 0) {
-                time.QuadPart = (LONGLONG)(KeBootFiletime + KiQueryInterruptTime()) - timeout->QuadPart;
-                timeout = &time;
-            }
-            while (status == STATUS_SUCCESS && !IopRemoveCompletionPacket(objects[0], values))
-                status = KiWaitObjects(count, waits, wait_type, UserRequest, UserMode, alertable, timeout,
-                                       count > THREAD_WAIT_OBJECTS ? blocks : nullptr);
-            if (status == STATUS_SUCCESS) {
-                outputs[0] = (FAST_OUTPUT){(PVOID)a1, values[0], sizeof(ULONG64)};
-                outputs[1] = (FAST_OUTPUT){(PVOID)a2, values[1], sizeof(ULONG64)};
-                outputs[2] = (FAST_OUTPUT){(PVOID)a3, values[2], sizeof(ULONG64)};
-                outputs[3] = (FAST_OUTPUT){(PVOID)(a3 + sizeof(ULONG64)), values[3], sizeof(ULONG64)};
-                output_count = 4;
-            }
+    case FAST_PARK: {
+      BOOLEAN rel_remove = kind == FAST_REMOVE && timeout &&
+        timeout->QuadPart < 0;
+      ULONG64 start_time = rel_remove ? KiQueryInterruptTime() : 0;
+      LONGLONG orig_timeout = rel_remove ? timeout->QuadPart : 0;
+      status = KiWaitObjects(count, waits, wait_type, reason, UserMode,
+                             alertable, timeout,
+                             count > THREAD_WAIT_OBJECTS ? blocks : nullptr);
+      if (kind == FAST_PARK && status == STATUS_WAIT_0) {
+        status = STATUS_ALERTED;
+      }
+      else if (kind == FAST_REMOVE && status == STATUS_SUCCESS) {
+        ULONG64 values[4];
+        ULONG64 deadline = 0;
+        if (rel_remove) {
+          ULONG64 rel = 0 - (ULONG64)orig_timeout;
+          deadline = rel > ~0ull - start_time ? ~0ull : start_time + rel;
         }
-        break;
+        while (status == STATUS_SUCCESS &&
+               !IopRemoveCompletionPacket(objects[0], values)) {
+          if (rel_remove) {
+            ULONG64 now = KiQueryInterruptTime();
+            if (now >= deadline) {
+              status = STATUS_TIMEOUT;
+              break;
+            }
+            ULONG64 rem = deadline - now;
+            if (rem > 0x7FFFFFFFFFFFFFFFull)
+              rem = 0x7FFFFFFFFFFFFFFFull;
+            time.QuadPart = -(LONGLONG)rem;
+            timeout = &time;
+          }
+          status = KiWaitObjects(count, waits, wait_type, reason, UserMode,
+                                 alertable, timeout,
+                                 count > THREAD_WAIT_OBJECTS ? blocks : nullptr);
+        }
+        if (status == STATUS_SUCCESS) {
+          outputs[0] = (FAST_OUTPUT){(PVOID)a1, values[0], sizeof(ULONG64)};
+          outputs[1] = (FAST_OUTPUT){(PVOID)a2, values[1], sizeof(ULONG64)};
+          outputs[2] = (FAST_OUTPUT){(PVOID)a3, values[2], sizeof(ULONG64)};
+          outputs[3] = (FAST_OUTPUT){(PVOID)(a3 + sizeof(ULONG64)),
+                                     values[3], sizeof(ULONG64)};
+          output_count = 4;
+        }
+      }
+      break;
+    }
     case FAST_RELEASE:
         old = KeReleaseSemaphore(objects[0], 1, (LONG)a1, FALSE);
         if (old < 0) {

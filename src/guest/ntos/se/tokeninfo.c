@@ -391,17 +391,22 @@ NTSTATUS NTAPI NtAllocateLocallyUniqueId(PLUID luid)
     return write_caller(luid, &value, sizeof(value));
 }
 
-/* whether every group of one list is in the other with the same attributes, the lists being of the same length. */
 static BOOLEAN same_groups(const SEP_GROUP *a, const SEP_GROUP *b, ULONG count)
 {
-    for (ULONG i = 0; i < count; i++) {
-        BOOLEAN found = FALSE;
-        for (ULONG j = 0; j < count && !found; j++)
-            found = SepSidEqual(a[i].Sid, b[j].Sid) && a[i].Attributes == b[j].Attributes;
-        if (!found)
-            return FALSE;
+  for (ULONG i = 0; i < count; i++) {
+    BOOLEAN found = FALSE;
+    ULONG attr = a[i].Attributes;
+    UCHAR sub_count = a[i].Sid[1];
+    UCHAR auth = a[i].Sid[7];
+    for (ULONG j = 0; j < count && !found; j++) {
+      if (b[j].Attributes == attr && b[j].Sid[1] == sub_count &&
+          b[j].Sid[7] == auth && SepSidEqual(a[i].Sid, b[j].Sid))
+        found = TRUE;
     }
-    return TRUE;
+    if (!found)
+      return FALSE;
+  }
+  return TRUE;
 }
 
 /*
@@ -489,21 +494,30 @@ NTSTATUS NTAPI NtDuplicateToken(HANDLE token_handle, ACCESS_MASK access, POBJECT
 
 /* ------------------------------------------------------------------ app containers */
 
-#define SEP_LOWBOX_MAX 256
+#define SEP_LOWBOX_MAX 256u
+#define TAG_LOWBOX KI_TAG('S', 'e', 'L', 'b')
 
-static UCHAR g_lowbox_sids[SEP_LOWBOX_MAX][SEP_SID_MAX];
+static UCHAR (*g_lowbox_sids)[SEP_SID_MAX];
 static ULONG g_lowbox_count;
+static const UCHAR g_zero_pad[256];
 
-/* shared by every token with the same package sid, zero when the table is full. */
 static ULONG lowbox_number(const UCHAR *package)
 {
-    for (ULONG i = 0; i < g_lowbox_count; i++)
-        if (SepSidEqual(g_lowbox_sids[i], package))
-            return i + 1;
-    if (g_lowbox_count == SEP_LOWBOX_MAX)
-        return 0;
-    memcpy(g_lowbox_sids[g_lowbox_count], package, SepSidLength(package));
-    return ++g_lowbox_count;
+  if (!g_lowbox_sids) {
+    g_lowbox_sids = ExAllocatePool2(
+      POOL_FLAG_NON_PAGED, (SIZE_T)SEP_LOWBOX_MAX * SEP_SID_MAX, TAG_LOWBOX);
+    if (!g_lowbox_sids)
+      return 0;
+  }
+  for (ULONG i = 0; i < g_lowbox_count; i++) {
+    if (g_lowbox_sids[i][1] == package[1] &&
+        SepSidEqual(g_lowbox_sids[i], package))
+      return i + 1;
+  }
+  if (g_lowbox_count == SEP_LOWBOX_MAX)
+    return 0;
+  memcpy(g_lowbox_sids[g_lowbox_count], package, SepSidLength(package));
+  return ++g_lowbox_count;
 }
 
 /* S-1-15-2 and eight sub authorities, or twelve for a child of a package; S-1-15-3 for a capability. */
@@ -981,6 +995,15 @@ static void proc_unique(const TOKEN *t, ULONG64 values[2])
 
 static const WCHAR proc_unique_name[] = L"TSA://ProcUnique";
 
+typedef struct SEP_ATTR_LIST SEP_ATTR_LIST;
+static const SEP_ATTR_LIST *sep_token_attr_list(const TOKEN *t, ULONG which);
+static ULONG sep_token_device_groups(const TOKEN *t, const SEP_GROUP **out);
+static void out_attr_list(OUTPUT *o, const SEP_ATTR_LIST *list,
+                          BOOLEAN with_proc_unique, const TOKEN *t);
+static NTSTATUS query_sec_attrs_with_extra(PTOKEN token, PUNICODE_STRING names,
+                                           ULONG count, PVOID info,
+                                           ULONG length, PULONG returned);
+
 /* a SID_AND_ATTRIBUTES_HASH: the count, the entries, a hash of the low byte of each last subauthority, the sids. */
 static ULONG out_sid_hash(OUTPUT *o, const SEP_GROUP *groups, ULONG count)
 {
@@ -1234,12 +1257,24 @@ static NTSTATUS query_fill(const TOKEN *t, ULONG klass, ULONG length, OUTPUT *o)
         out_bytes_ulong(o, t->LowboxNumber);
         return STATUS_SUCCESS;
     case TokenUserClaimAttributes:
-    case TokenDeviceClaimAttributes:
+    case TokenDeviceClaimAttributes: {
+        const SEP_ATTR_LIST *al =
+          sep_token_attr_list(t, klass == TokenUserClaimAttributes ? 2 : 3);
+        if (al) {
+          out_attr_list(o, al, FALSE, t);
+          return STATUS_SUCCESS;
+        }
         /* no claims: a version, an attribute count of zero and no list. */
         at = out_alloc(o, 16, 8);
         out_ulong(o, at, 1);
         return STATUS_SUCCESS;
+    }
     case TokenSecurityAttributes: {
+        const SEP_ATTR_LIST *al = sep_token_attr_list(t, 0);
+        if (al) {
+          out_attr_list(o, al, TRUE, t);
+          return STATUS_SUCCESS;
+        }
         /* version 1, one attribute: its name, two 64-bit values, not inheritable and mandatory. */
         ULONG64 values[2];
         proc_unique(t, values);
@@ -1261,10 +1296,16 @@ static NTSTATUS query_fill(const TOKEN *t, ULONG klass, ULONG length, OUTPUT *o)
     case TokenPrivateNameSpace:
         out_bytes_ulong(o, 0);
         return STATUS_SUCCESS;
-    case TokenSingletonAttributes:
+    case TokenSingletonAttributes: {
+        const SEP_ATTR_LIST *al = sep_token_attr_list(t, 1);
+        if (al) {
+          out_attr_list(o, al, FALSE, t);
+          return STATUS_SUCCESS;
+        }
         at = out_alloc(o, 16, 8);
         out_ulong(o, at, 1);
         return STATUS_SUCCESS;
+    }
     case 0x35:
         out_bytes_ulong(o, 0);
         return STATUS_SUCCESS;
@@ -1274,9 +1315,16 @@ static NTSTATUS query_fill(const TOKEN *t, ULONG klass, ULONG length, OUTPUT *o)
         return STATUS_INVALID_PARAMETER;
     case 0x3A:
         return STATUS_NOT_FOUND;
-    case TokenDeviceGroups:
+    case TokenDeviceGroups: {
+        const SEP_GROUP *dg = nullptr;
+        ULONG dgc = sep_token_device_groups(t, &dg);
+        if (dg && dgc) {
+          out_groups(o, dg, dgc, 0);
+          return STATUS_SUCCESS;
+        }
         out_alloc(o, 24, 8);
         return STATUS_SUCCESS;
+    }
     case TokenIsRestricted:
         out_bytes_ulong(o, (t->Flags & (TOKEN_IS_RESTRICTED | TOKEN_WRITE_RESTRICTED)) != 0);
         return STATUS_SUCCESS;
@@ -1397,51 +1445,55 @@ NTSTATUS NTAPI NtQueryInformationToken(HANDLE handle, ULONG klass, PVOID info, U
         ObDereferenceObject(token);
         return status;
     }
-    PUCHAR buffer = nullptr;
-    ULONG capacity = 0;
+    UCHAR scratch[256];
+    PUCHAR buffer = scratch;
+    ULONG capacity = sizeof(scratch);
     for (;;) {
-        /* measured and filled under one hold of the lock, so the buffer always fits. */
-        OUTPUT measure = {nullptr, (ULONG_PTR)info, 0, 0};
-        ExAcquireFastMutex(&SeLock);
-        status = query_fill(token, klass, length, &measure);
-        if (NT_SUCCESS(status) && measure.Size <= length && measure.Size <= capacity) {
-            OUTPUT fill = {buffer, (ULONG_PTR)info, 0, 0};
-            query_fill(token, klass, length, &fill);
+      OUTPUT measure = {nullptr, (ULONG_PTR)info, 0, 0};
+      ExAcquireFastMutex(&SeLock);
+      status = query_fill(token, klass, length, &measure);
+      if (NT_SUCCESS(status) && measure.Size <= length &&
+          measure.Size <= capacity) {
+        memset(buffer, 0, measure.Size);
+        OUTPUT fill = {buffer, (ULONG_PTR)info, 0, 0};
+        query_fill(token, klass, length, &fill);
+      }
+      ExReleaseFastMutex(&SeLock);
+      if (!NT_SUCCESS(status))
+        break;
+      status = write_length(returned, measure.Size);
+      if (!NT_SUCCESS(status))
+        break;
+      if (length < measure.Size) {
+        status = STATUS_BUFFER_TOO_SMALL;
+        break;
+      }
+      if (measure.Size <= capacity) {
+        if (klass == TokenUser && measure.Size >= 16)
+          KiCopyFromUser(buffer + 12, (PUCHAR)info + 12, 4);
+        status = write_caller(
+          info, buffer, measure.Written ? measure.Written : measure.Size);
+        if (NT_SUCCESS(status) && klass == TokenSecurityAttributes) {
+          for (ULONG at = measure.Size; at < length && NT_SUCCESS(status);
+               at += sizeof(g_zero_pad)) {
+            ULONG chunk = length - at < sizeof(g_zero_pad) ? length - at
+                                                           : sizeof(g_zero_pad);
+            status = write_caller((PUCHAR)info + at, g_zero_pad, chunk);
+          }
         }
-        ExReleaseFastMutex(&SeLock);
-        if (!NT_SUCCESS(status))
-            break;
-        status = write_length(returned, measure.Size);
-        if (!NT_SUCCESS(status))
-            break;
-        if (length < measure.Size) {
-            status = STATUS_BUFFER_TOO_SMALL;
-            break;
-        }
-        if (measure.Size <= capacity) {
-            /* windows leaves the four bytes after the attributes of the user as the caller had them. */
-            if (klass == TokenUser && measure.Size >= 16)
-                KiCopyFromUser(buffer + 12, (PUCHAR)info + 12, 4);
-            status = write_caller(info, buffer, measure.Written ? measure.Written : measure.Size);
-            /* the security attributes are built in the caller's buffer, which windows clears whole first. */
-            if (NT_SUCCESS(status) && klass == TokenSecurityAttributes) {
-                static const UCHAR zero[256];
-                for (ULONG at = measure.Size; at < length && NT_SUCCESS(status); at += sizeof(zero))
-                    status = write_caller((PUCHAR)info + at, zero, length - at < sizeof(zero) ? length - at : sizeof(zero));
-            }
-            break;
-        }
-        if (buffer)
-            ExFreePool(buffer);
-        capacity = measure.Size;
-        buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, capacity, TAG_OUT);
-        if (!buffer) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            break;
-        }
-    }
-    if (buffer)
+        break;
+      }
+      if (buffer != scratch)
         ExFreePool(buffer);
+      capacity = measure.Size;
+      buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, capacity, TAG_OUT);
+      if (!buffer) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        break;
+      }
+    }
+    if (buffer && buffer != scratch)
+      ExFreePool(buffer);
     ObDereferenceObject(token);
     return status;
 }
@@ -1462,6 +1514,15 @@ NTSTATUS NTAPI NtQuerySecurityAttributesToken(HANDLE handle, PUNICODE_STRING nam
     NTSTATUS status = SepReferenceTokenByHandle(handle, TOKEN_QUERY, &token, nullptr);
     if (!NT_SUCCESS(status))
         return status;
+    ExAcquireFastMutex(&SeLock);
+    BOOLEAN has_extra = sep_token_attr_list(token, 0) != nullptr;
+    ExReleaseFastMutex(&SeLock);
+    if (has_extra) {
+      status =
+        query_sec_attrs_with_extra(token, names, count, info, length, returned);
+      ObDereferenceObject(token);
+      return status;
+    }
     status = write_length(returned, 0);
     UNICODE_STRING wanted = {sizeof(proc_unique_name) - 2, sizeof(proc_unique_name), (PWSTR)proc_unique_name};
     for (ULONG i = 0; i < count && NT_SUCCESS(status); i++) {
@@ -1518,9 +1579,12 @@ NTSTATUS NTAPI NtQuerySecurityAttributesToken(HANDLE handle, PUNICODE_STRING nam
             out_write(&o, value, values, sizeof(values));
         }
         status = write_caller(info, buffer, (SIZE_T)size);
-        static const UCHAR zero[256];
-        for (ULONG at = (ULONG)size; at < length && NT_SUCCESS(status); at += sizeof(zero))
-            status = write_caller((PUCHAR)info + at, zero, length - at < sizeof(zero) ? length - at : sizeof(zero));
+        for (ULONG at = (ULONG)size; at < length && NT_SUCCESS(status);
+             at += sizeof(g_zero_pad)) {
+          ULONG chunk = length - at < sizeof(g_zero_pad) ? length - at
+                                                         : sizeof(g_zero_pad);
+          status = write_caller((PUCHAR)info + at, g_zero_pad, chunk);
+        }
         ExFreePool(buffer);
     }
     ObDereferenceObject(token);
@@ -2304,4 +2368,1617 @@ NTSTATUS NTAPI SeSetSessionIdTokenWithLinked(HANDLE handle, ULONG session, PVOID
     ExReleaseFastMutex(&SeLock);
     ObDereferenceObject(t);
     return status;
+}
+
+#define TAG_ATTR KI_TAG('S', 'e', 'S', 'a')
+#define SEP_ATTR_MAX_COUNT 0x100u
+#define SEP_ATTR_MAX_VALUES 0x100u
+#define SEP_ATTR_MAX_NAME 0x2000u
+#define SEP_ATTR_MAX_BYTES 0x4000u
+
+#define SEC_ATTR_TYPE_INT64 1u
+#define SEC_ATTR_TYPE_UINT64 2u
+#define SEC_ATTR_TYPE_STRING 3u
+#define SEC_ATTR_TYPE_FQBN 4u
+#define SEC_ATTR_TYPE_SID 5u
+#define SEC_ATTR_TYPE_BOOLEAN 6u
+#define SEC_ATTR_TYPE_OCTET_STRING 16u
+
+#define SEC_ATTR_OP_NONE 0u
+#define SEC_ATTR_OP_REPLACE_ALL 1u
+#define SEC_ATTR_OP_ADD 2u
+#define SEC_ATTR_OP_DELETE 3u
+#define SEC_ATTR_OP_REPLACE 4u
+
+#define SEC_ATTR_FLAG_NON_INHERITABLE 0x0001u
+#define SEC_ATTR_FLAG_DISABLED_BY_DEFAULT 0x0008u
+#define SEC_ATTR_FLAG_DISABLED 0x0010u
+#define SEC_ATTR_FLAG_MANDATORY 0x0020u
+
+typedef struct {
+  UNICODE_STRING Name;
+  USHORT ValueType;
+  USHORT Reserved;
+  ULONG Flags;
+  ULONG ValueCount;
+  PVOID Values;
+} RAW_SEC_ATTR_V1;
+
+typedef struct {
+  USHORT Version;
+  USHORT Reserved;
+  ULONG AttributeCount;
+  RAW_SEC_ATTR_V1 *Attribute;
+} RAW_SEC_ATTR_INFO;
+
+typedef struct {
+  RAW_SEC_ATTR_INFO *Attributes;
+  ULONG *Operations;
+} RAW_SEC_ATTR_AND_OP;
+
+typedef struct {
+  ULONG64 Version;
+  UNICODE_STRING Name;
+} RAW_FQBN_VALUE;
+
+typedef struct {
+  PVOID Value;
+  ULONG Length;
+} RAW_OCTET_VALUE;
+
+typedef struct SEP_SEC_ATTR_VAL {
+  ULONG64 Quad;
+  ULONG Bytes;
+  PUCHAR Data;
+} SEP_SEC_ATTR_VAL;
+
+typedef struct SEP_SEC_ATTR {
+  PWCHAR Name;
+  USHORT NameBytes;
+  USHORT ValueType;
+  ULONG Flags;
+  ULONG ValueCount;
+  SEP_SEC_ATTR_VAL *Values;
+} SEP_SEC_ATTR;
+
+struct SEP_ATTR_LIST {
+  ULONG Count;
+  SEP_SEC_ATTR *Items;
+};
+
+typedef struct SEP_TOKEN_EXTRA {
+  struct SEP_TOKEN_EXTRA *Next;
+  ULONG64 TokenId;
+  SEP_ATTR_LIST SecAttrs;
+  SEP_ATTR_LIST SingletonAttrs;
+  SEP_ATTR_LIST UserClaims;
+  SEP_ATTR_LIST DeviceClaims;
+  SEP_ATTR_LIST RestrictedUserClaims;
+  SEP_ATTR_LIST RestrictedDeviceClaims;
+  SEP_GROUP *DeviceGroups;
+  ULONG DeviceGroupCount;
+  SEP_GROUP *RestrictedDeviceGroups;
+  ULONG RestrictedDeviceGroupCount;
+} SEP_TOKEN_EXTRA;
+
+static SEP_TOKEN_EXTRA *g_token_extras;
+
+static void free_sec_attr(SEP_SEC_ATTR *a)
+{
+  if (a->Name)
+    ExFreePool(a->Name);
+  if (a->Values) {
+    for (ULONG i = 0; i < a->ValueCount; i++) {
+      if (a->Values[i].Data)
+        ExFreePool(a->Values[i].Data);
+    }
+    ExFreePool(a->Values);
+  }
+  memset(a, 0, sizeof(*a));
+}
+
+static void free_attr_list(SEP_ATTR_LIST *list)
+{
+  if (!list->Items)
+    return;
+  for (ULONG i = 0; i < list->Count; i++)
+    free_sec_attr(&list->Items[i]);
+  ExFreePool(list->Items);
+  list->Items = nullptr;
+  list->Count = 0;
+}
+
+static BOOLEAN clone_sec_attr(const SEP_SEC_ATTR *src, SEP_SEC_ATTR *dst)
+{
+  memset(dst, 0, sizeof(*dst));
+  dst->NameBytes = src->NameBytes;
+  dst->ValueType = src->ValueType;
+  dst->Flags = src->Flags;
+  dst->ValueCount = src->ValueCount;
+  if (src->NameBytes) {
+    dst->Name = ExAllocatePool2(POOL_FLAG_NON_PAGED, src->NameBytes, TAG_ATTR);
+    if (!dst->Name)
+      return FALSE;
+    memcpy(dst->Name, src->Name, src->NameBytes);
+  }
+  if (src->ValueCount) {
+    dst->Values = ExAllocatePool2(
+      POOL_FLAG_NON_PAGED, (SIZE_T)src->ValueCount * sizeof(SEP_SEC_ATTR_VAL),
+      TAG_ATTR);
+    if (!dst->Values) {
+      free_sec_attr(dst);
+      return FALSE;
+    }
+    for (ULONG i = 0; i < src->ValueCount; i++) {
+      dst->Values[i].Quad = src->Values[i].Quad;
+      dst->Values[i].Bytes = src->Values[i].Bytes;
+      if (src->Values[i].Bytes && src->Values[i].Data) {
+        dst->Values[i].Data =
+          ExAllocatePool2(POOL_FLAG_NON_PAGED, src->Values[i].Bytes, TAG_ATTR);
+        if (!dst->Values[i].Data) {
+          free_sec_attr(dst);
+          return FALSE;
+        }
+        memcpy(dst->Values[i].Data, src->Values[i].Data, src->Values[i].Bytes);
+      }
+    }
+  }
+  return TRUE;
+}
+
+static BOOLEAN clone_attr_list(const SEP_ATTR_LIST *src, SEP_ATTR_LIST *dst)
+{
+  dst->Count = 0;
+  dst->Items = nullptr;
+  if (!src->Count)
+    return TRUE;
+  dst->Items = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, (SIZE_T)src->Count * sizeof(SEP_SEC_ATTR), TAG_ATTR);
+  if (!dst->Items)
+    return FALSE;
+  for (ULONG i = 0; i < src->Count; i++) {
+    if (!clone_sec_attr(&src->Items[i], &dst->Items[i])) {
+      dst->Count = i;
+      free_attr_list(dst);
+      return FALSE;
+    }
+    dst->Count = i + 1;
+  }
+  return TRUE;
+}
+
+static BOOLEAN attr_name_equal(const SEP_SEC_ATTR *a, PCUNICODE_STRING name)
+{
+  UNICODE_STRING u = {a->NameBytes, a->NameBytes, a->Name};
+  return RtlEqualUnicodeString(&u, name, TRUE);
+}
+
+static BOOLEAN attr_value_type_valid(USHORT vt)
+{
+  return (vt >= SEC_ATTR_TYPE_INT64 && vt <= SEC_ATTR_TYPE_BOOLEAN) ||
+         vt == SEC_ATTR_TYPE_OCTET_STRING;
+}
+
+static NTSTATUS capture_attr_values(KPROCESSOR_MODE mode, USHORT vt,
+                                    ULONG count, PVOID src,
+                                    SEP_SEC_ATTR_VAL **out)
+{
+  *out = nullptr;
+  if (!count)
+    return STATUS_SUCCESS;
+  if (!src || count > SEP_ATTR_MAX_VALUES)
+    return STATUS_INVALID_PARAMETER;
+
+  SEP_SEC_ATTR_VAL *vals = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, (SIZE_T)count * sizeof(*vals), TAG_ATTR);
+  if (!vals)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  NTSTATUS status = STATUS_SUCCESS;
+  for (ULONG i = 0; i < count && NT_SUCCESS(status); i++) {
+    if (vt == SEC_ATTR_TYPE_INT64 || vt == SEC_ATTR_TYPE_UINT64 ||
+        vt == SEC_ATTR_TYPE_BOOLEAN) {
+      status = read_from(mode, &vals[i].Quad,
+                         (const UCHAR *)src + (SIZE_T)i * sizeof(ULONG64),
+                         sizeof(ULONG64));
+    }
+    else if (vt == SEC_ATTR_TYPE_STRING) {
+      UNICODE_STRING us;
+      status = read_from(mode, &us,
+                         (const UCHAR *)src + (SIZE_T)i * sizeof(us),
+                         sizeof(us));
+      if (NT_SUCCESS(status) &&
+          ((us.Length & 1) || us.Length > SEP_ATTR_MAX_BYTES))
+        status = STATUS_INVALID_PARAMETER;
+      if (NT_SUCCESS(status) && us.Length) {
+        if (!us.Buffer) {
+          status = STATUS_INVALID_PARAMETER;
+        }
+        else {
+          vals[i].Data =
+            ExAllocatePool2(POOL_FLAG_NON_PAGED, us.Length, TAG_ATTR);
+          if (!vals[i].Data)
+            status = STATUS_INSUFFICIENT_RESOURCES;
+          else
+            status = read_from(mode, vals[i].Data, us.Buffer, us.Length);
+          vals[i].Bytes = us.Length;
+        }
+      }
+    }
+    else if (vt == SEC_ATTR_TYPE_FQBN) {
+      RAW_FQBN_VALUE fq;
+      status = read_from(mode, &fq,
+                         (const UCHAR *)src + (SIZE_T)i * sizeof(fq),
+                         sizeof(fq));
+      if (NT_SUCCESS(status) &&
+          ((fq.Name.Length & 1) || fq.Name.Length > SEP_ATTR_MAX_BYTES))
+        status = STATUS_INVALID_PARAMETER;
+      if (NT_SUCCESS(status)) {
+        vals[i].Quad = fq.Version;
+        if (fq.Name.Length) {
+          if (!fq.Name.Buffer) {
+            status = STATUS_INVALID_PARAMETER;
+          }
+          else {
+            vals[i].Data =
+              ExAllocatePool2(POOL_FLAG_NON_PAGED, fq.Name.Length, TAG_ATTR);
+            if (!vals[i].Data)
+              status = STATUS_INSUFFICIENT_RESOURCES;
+            else
+              status = read_from(mode, vals[i].Data, fq.Name.Buffer,
+                                 fq.Name.Length);
+            vals[i].Bytes = fq.Name.Length;
+          }
+        }
+      }
+    }
+    else {
+      RAW_OCTET_VALUE oct;
+      status = read_from(mode, &oct,
+                         (const UCHAR *)src + (SIZE_T)i * sizeof(oct),
+                         sizeof(oct));
+      if (NT_SUCCESS(status) && oct.Length > SEP_ATTR_MAX_BYTES)
+        status = STATUS_INVALID_PARAMETER;
+      if (NT_SUCCESS(status) && oct.Length) {
+        if (!oct.Value) {
+          status = STATUS_INVALID_PARAMETER;
+        }
+        else {
+          vals[i].Data =
+            ExAllocatePool2(POOL_FLAG_NON_PAGED, oct.Length, TAG_ATTR);
+          if (!vals[i].Data)
+            status = STATUS_INSUFFICIENT_RESOURCES;
+          else
+            status = read_from(mode, vals[i].Data, oct.Value, oct.Length);
+          vals[i].Bytes = oct.Length;
+        }
+      }
+    }
+  }
+
+  if (!NT_SUCCESS(status)) {
+    for (ULONG i = 0; i < count; i++) {
+      if (vals[i].Data)
+        ExFreePool(vals[i].Data);
+    }
+    ExFreePool(vals);
+    return status;
+  }
+  *out = vals;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS capture_attr_list(KPROCESSOR_MODE mode, const void *user,
+                                  SEP_ATTR_LIST *out)
+{
+  out->Count = 0;
+  out->Items = nullptr;
+  if (!user)
+    return STATUS_SUCCESS;
+
+  RAW_SEC_ATTR_INFO hdr;
+  NTSTATUS status = read_from(mode, &hdr, user, sizeof(hdr));
+  if (!NT_SUCCESS(status))
+    return status;
+  if (hdr.Version != 1 || hdr.Reserved != 0 ||
+      hdr.AttributeCount > SEP_ATTR_MAX_COUNT)
+    return STATUS_INVALID_PARAMETER;
+  if (!hdr.AttributeCount)
+    return STATUS_SUCCESS;
+  if (!hdr.Attribute)
+    return STATUS_INVALID_PARAMETER;
+
+  SEP_SEC_ATTR *items = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, (SIZE_T)hdr.AttributeCount * sizeof(*items), TAG_ATTR);
+  if (!items)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  for (ULONG i = 0; i < hdr.AttributeCount && NT_SUCCESS(status); i++) {
+    RAW_SEC_ATTR_V1 raw;
+    status = read_from(mode, &raw,
+                       (const UCHAR *)hdr.Attribute + (SIZE_T)i * sizeof(raw),
+                       sizeof(raw));
+    if (!NT_SUCCESS(status))
+      break;
+    if (!raw.Name.Length || (raw.Name.Length & 1) || !raw.Name.Buffer ||
+        raw.Name.Length > SEP_ATTR_MAX_NAME || raw.Reserved != 0 ||
+        !attr_value_type_valid(raw.ValueType)) {
+      status = STATUS_INVALID_PARAMETER;
+      break;
+    }
+    items[i].Name = ExAllocatePool2(POOL_FLAG_NON_PAGED, raw.Name.Length,
+                                    TAG_ATTR);
+    if (!items[i].Name) {
+      status = STATUS_INSUFFICIENT_RESOURCES;
+      break;
+    }
+    status = read_from(mode, items[i].Name, raw.Name.Buffer, raw.Name.Length);
+    if (!NT_SUCCESS(status))
+      break;
+    items[i].NameBytes = raw.Name.Length;
+    items[i].ValueType = raw.ValueType;
+    items[i].Flags = raw.Flags;
+    items[i].ValueCount = raw.ValueCount;
+    status = capture_attr_values(mode, raw.ValueType, raw.ValueCount,
+                                 raw.Values, &items[i].Values);
+  }
+
+  if (!NT_SUCCESS(status)) {
+    for (ULONG i = 0; i < hdr.AttributeCount; i++)
+      free_sec_attr(&items[i]);
+    ExFreePool(items);
+    return status;
+  }
+  out->Count = hdr.AttributeCount;
+  out->Items = items;
+  return STATUS_SUCCESS;
+}
+
+static SEP_TOKEN_EXTRA *extra_find_locked(ULONG64 token_id)
+{
+  for (SEP_TOKEN_EXTRA *e = g_token_extras; e; e = e->Next) {
+    if (e->TokenId == token_id)
+      return e;
+  }
+  return nullptr;
+}
+
+static SEP_TOKEN_EXTRA *extra_get_or_create_locked(ULONG64 token_id)
+{
+  SEP_TOKEN_EXTRA *e = extra_find_locked(token_id);
+  if (e)
+    return e;
+  e = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*e), TAG_ATTR);
+  if (!e)
+    return nullptr;
+  e->TokenId = token_id;
+  e->Next = g_token_extras;
+  g_token_extras = e;
+  return e;
+}
+
+static const SEP_ATTR_LIST *sep_token_attr_list(const TOKEN *t, ULONG which)
+{
+  SEP_TOKEN_EXTRA *e = extra_find_locked(t->TokenId);
+  if (!e)
+    return nullptr;
+  if (which == 0)
+    return e->SecAttrs.Count ? &e->SecAttrs : nullptr;
+  if (which == 1)
+    return e->SingletonAttrs.Count ? &e->SingletonAttrs : nullptr;
+  if (which == 2)
+    return e->UserClaims.Count ? &e->UserClaims : nullptr;
+  if (which == 3)
+    return e->DeviceClaims.Count ? &e->DeviceClaims : nullptr;
+  return nullptr;
+}
+
+static ULONG sep_token_device_groups(const TOKEN *t, const SEP_GROUP **out)
+{
+  *out = nullptr;
+  SEP_TOKEN_EXTRA *e = extra_find_locked(t->TokenId);
+  if (!e || !e->DeviceGroupCount)
+    return 0;
+  *out = e->DeviceGroups;
+  return e->DeviceGroupCount;
+}
+
+static void out_one_attr(OUTPUT *o, ULONG entry, const SEP_SEC_ATTR *a)
+{
+  ULONG name_at = out_alloc(o, a->NameBytes, 8);
+  out_write(o, name_at, a->Name, a->NameBytes);
+  ULONG len_pair = (ULONG)a->NameBytes | ((ULONG)a->NameBytes << 16);
+  out_ulong(o, entry, len_pair);
+  out_pointer(o, entry + 0x08, name_at);
+  out_ulong(o, entry + 0x10, (ULONG)a->ValueType);
+  out_ulong(o, entry + 0x14, a->Flags);
+  out_ulong(o, entry + 0x18, a->ValueCount);
+
+  if (!a->ValueCount)
+    return;
+
+  if (a->ValueType == SEC_ATTR_TYPE_INT64 ||
+      a->ValueType == SEC_ATTR_TYPE_UINT64 ||
+      a->ValueType == SEC_ATTR_TYPE_BOOLEAN) {
+    ULONG vals = out_alloc(o, 8 * a->ValueCount, 8);
+    out_pointer(o, entry + 0x20, vals);
+    for (ULONG i = 0; i < a->ValueCount; i++)
+      out_quad(o, vals + 8 * i, a->Values[i].Quad);
+  }
+  else if (a->ValueType == SEC_ATTR_TYPE_STRING) {
+    ULONG vals = out_alloc(o, 16 * a->ValueCount, 8);
+    out_pointer(o, entry + 0x20, vals);
+    for (ULONG i = 0; i < a->ValueCount; i++) {
+      ULONG b = a->Values[i].Bytes;
+      ULONG lp = b | (b << 16);
+      out_ulong(o, vals + 16 * i, lp);
+      if (b && a->Values[i].Data) {
+        ULONG d = out_alloc(o, b, 2);
+        out_write(o, d, a->Values[i].Data, b);
+        out_pointer(o, vals + 16 * i + 8, d);
+      }
+    }
+  }
+  else if (a->ValueType == SEC_ATTR_TYPE_FQBN) {
+    ULONG vals = out_alloc(o, 24 * a->ValueCount, 8);
+    out_pointer(o, entry + 0x20, vals);
+    for (ULONG i = 0; i < a->ValueCount; i++) {
+      ULONG b = a->Values[i].Bytes;
+      ULONG lp = b | (b << 16);
+      out_quad(o, vals + 24 * i, a->Values[i].Quad);
+      out_ulong(o, vals + 24 * i + 8, lp);
+      if (b && a->Values[i].Data) {
+        ULONG d = out_alloc(o, b, 2);
+        out_write(o, d, a->Values[i].Data, b);
+        out_pointer(o, vals + 24 * i + 16, d);
+      }
+    }
+  }
+  else {
+    ULONG vals = out_alloc(o, 16 * a->ValueCount, 8);
+    out_pointer(o, entry + 0x20, vals);
+    for (ULONG i = 0; i < a->ValueCount; i++) {
+      ULONG b = a->Values[i].Bytes;
+      out_ulong(o, vals + 16 * i + 8, b);
+      if (b && a->Values[i].Data) {
+        ULONG d = out_alloc(o, b, 4);
+        out_write(o, d, a->Values[i].Data, b);
+        out_pointer(o, vals + 16 * i, d);
+      }
+    }
+  }
+}
+
+static void out_proc_unique_entry(OUTPUT *o, ULONG entry, const TOKEN *t)
+{
+  ULONG64 values[2];
+  proc_unique(t, values);
+  ULONG name = out_alloc(o, 0x20, 8);
+  ULONG value = out_alloc(o, sizeof(values), 8);
+  out_quad(o, entry, 0x200020);
+  out_pointer(o, entry + 0x08, name);
+  out_quad(o, entry + 0x10, 0x4100000002ull);
+  out_quad(o, entry + 0x18, 2);
+  out_pointer(o, entry + 0x20, value);
+  out_write(o, name, proc_unique_name, 0x20);
+  out_write(o, value, values, sizeof(values));
+}
+
+static void out_attr_list(OUTPUT *o, const SEP_ATTR_LIST *list,
+                          BOOLEAN with_proc_unique, const TOKEN *t)
+{
+  ULONG total = (list ? list->Count : 0) + (with_proc_unique ? 1 : 0);
+  ULONG head = out_alloc(o, 16, 8);
+  out_quad(o, head, 1ull | ((ULONG64)total << 32));
+  if (!total)
+    return;
+  ULONG array = out_alloc(o, 0x28 * total, 8);
+  out_pointer(o, head + 8, array);
+  ULONG idx = 0;
+  if (with_proc_unique) {
+    out_proc_unique_entry(o, array, t);
+    idx = 1;
+  }
+  if (list) {
+    for (ULONG i = 0; i < list->Count; i++, idx++)
+      out_one_attr(o, array + 0x28 * idx, &list->Items[i]);
+  }
+}
+
+static NTSTATUS query_sec_attrs_with_extra(PTOKEN token, PUNICODE_STRING names,
+                                           ULONG count, PVOID info,
+                                           ULONG length, PULONG returned)
+{
+  NTSTATUS status = write_length(returned, 0);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  UNICODE_STRING *wanted = nullptr;
+  if (count) {
+    if (count > SEP_ATTR_MAX_COUNT)
+      return STATUS_INVALID_PARAMETER;
+    wanted = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                             (SIZE_T)count * sizeof(UNICODE_STRING), TAG_OUT);
+    if (!wanted)
+      return STATUS_INSUFFICIENT_RESOURCES;
+    for (ULONG i = 0; i < count && NT_SUCCESS(status); i++) {
+      UNICODE_STRING us;
+      status = read_caller(&us, names + i, sizeof(us));
+      if (!NT_SUCCESS(status))
+        break;
+      if (!us.Length || (us.Length & 1) || !us.Buffer ||
+          us.Length > SEP_ATTR_MAX_NAME) {
+        status = STATUS_INVALID_PARAMETER;
+        break;
+      }
+      wanted[i].Length = us.Length;
+      wanted[i].MaximumLength = us.Length;
+      wanted[i].Buffer =
+        ExAllocatePool2(POOL_FLAG_NON_PAGED, us.Length, TAG_OUT);
+      if (!wanted[i].Buffer) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        break;
+      }
+      status = read_caller(wanted[i].Buffer, us.Buffer, us.Length);
+    }
+  }
+
+  SEP_ATTR_LIST matched = {};
+  BOOLEAN include_pu = FALSE;
+  ULONG pu_slots = 0;
+  UNICODE_STRING pu_name = {
+    sizeof(proc_unique_name) - 2, sizeof(proc_unique_name),
+    (PWSTR)proc_unique_name
+  };
+
+  if (NT_SUCCESS(status)) {
+    ExAcquireFastMutex(&SeLock);
+    SEP_TOKEN_EXTRA *e = extra_find_locked(token->TokenId);
+    if (!count) {
+      include_pu = TRUE;
+      if (e && e->SecAttrs.Count && !clone_attr_list(&e->SecAttrs, &matched))
+        status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    else {
+      matched.Items = ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, (SIZE_T)count * sizeof(SEP_SEC_ATTR), TAG_ATTR);
+      if (!matched.Items) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+      }
+      else {
+        for (ULONG i = 0; i < count && NT_SUCCESS(status); i++) {
+          if (RtlEqualUnicodeString(&wanted[i], &pu_name, TRUE)) {
+            pu_slots++;
+            continue;
+          }
+          BOOLEAN found = FALSE;
+          if (e) {
+            for (ULONG j = 0; j < e->SecAttrs.Count; j++) {
+              if (attr_name_equal(&e->SecAttrs.Items[j], &wanted[i])) {
+                if (!clone_sec_attr(&e->SecAttrs.Items[j],
+                                    &matched.Items[matched.Count]))
+                  status = STATUS_INSUFFICIENT_RESOURCES;
+                else
+                  matched.Count++;
+                found = TRUE;
+                break;
+              }
+            }
+          }
+          if (NT_SUCCESS(status) && !found)
+            status = STATUS_NOT_FOUND;
+        }
+      }
+    }
+    ExReleaseFastMutex(&SeLock);
+  }
+
+  if (wanted) {
+    for (ULONG i = 0; i < count; i++) {
+      if (wanted[i].Buffer)
+        ExFreePool(wanted[i].Buffer);
+    }
+    ExFreePool(wanted);
+  }
+
+  if (!NT_SUCCESS(status)) {
+    free_attr_list(&matched);
+    return status;
+  }
+
+  ULONG total_pu = include_pu ? 1 : pu_slots;
+  ULONG total_entries = total_pu + matched.Count;
+  OUTPUT measure = {nullptr, (ULONG_PTR)info, 0, 0};
+  ULONG head = out_alloc(&measure, 16, 8);
+  (void)head;
+  if (total_entries) {
+    ULONG arr = out_alloc(&measure, 0x28 * total_entries, 8);
+    for (ULONG i = 0; i < total_pu; i++)
+      out_proc_unique_entry(&measure, arr + 0x28 * i, token);
+    for (ULONG i = 0; i < matched.Count; i++)
+      out_one_attr(&measure, arr + 0x28 * (total_pu + i), &matched.Items[i]);
+  }
+
+  status = write_length(returned, measure.Size);
+  if (NT_SUCCESS(status) && length < measure.Size)
+    status = STATUS_BUFFER_TOO_SMALL;
+
+  if (NT_SUCCESS(status)) {
+    PUCHAR buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, measure.Size, TAG_OUT);
+    if (!buf) {
+      status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    else {
+      OUTPUT fill = {buf, (ULONG_PTR)info, 0, 0};
+      ULONG fh = out_alloc(&fill, 16, 8);
+      out_quad(&fill, fh, 1ull | ((ULONG64)total_entries << 32));
+      if (total_entries) {
+        ULONG arr = out_alloc(&fill, 0x28 * total_entries, 8);
+        out_pointer(&fill, fh + 8, arr);
+        for (ULONG i = 0; i < total_pu; i++)
+          out_proc_unique_entry(&fill, arr + 0x28 * i, token);
+        for (ULONG i = 0; i < matched.Count; i++)
+          out_one_attr(&fill, arr + 0x28 * (total_pu + i), &matched.Items[i]);
+      }
+      status = write_caller(info, buf, measure.Size);
+      for (ULONG at = measure.Size; at < length && NT_SUCCESS(status);
+           at += sizeof(g_zero_pad)) {
+        ULONG chunk = length - at < sizeof(g_zero_pad) ? length - at
+                                                       : sizeof(g_zero_pad);
+        status = write_caller((PUCHAR)info + at, g_zero_pad, chunk);
+      }
+      ExFreePool(buf);
+    }
+  }
+
+  free_attr_list(&matched);
+  return status;
+}
+
+static NTSTATUS attr_list_append_or_replace(SEP_ATTR_LIST *list,
+                                            const SEP_SEC_ATTR *item,
+                                            BOOLEAN allow_replace)
+{
+  UNICODE_STRING name = {item->NameBytes, item->NameBytes, item->Name};
+  for (ULONG i = 0; i < list->Count; i++) {
+    if (attr_name_equal(&list->Items[i], &name)) {
+      if (!allow_replace)
+        return (NTSTATUS)0xC0000035L;
+      SEP_SEC_ATTR copy;
+      if (!clone_sec_attr(item, &copy))
+        return STATUS_INSUFFICIENT_RESOURCES;
+      free_sec_attr(&list->Items[i]);
+      list->Items[i] = copy;
+      return STATUS_SUCCESS;
+    }
+  }
+
+  SEP_SEC_ATTR *grown = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, (SIZE_T)(list->Count + 1) * sizeof(SEP_SEC_ATTR),
+    TAG_ATTR);
+  if (!grown)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  if (list->Count)
+    memcpy(grown, list->Items, (SIZE_T)list->Count * sizeof(SEP_SEC_ATTR));
+  if (!clone_sec_attr(item, &grown[list->Count])) {
+    ExFreePool(grown);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  if (list->Items)
+    ExFreePool(list->Items);
+  list->Items = grown;
+  list->Count++;
+  return STATUS_SUCCESS;
+}
+
+static void attr_list_delete(SEP_ATTR_LIST *list, PCUNICODE_STRING name)
+{
+  for (ULONG i = 0; i < list->Count; i++) {
+    if (attr_name_equal(&list->Items[i], name)) {
+      free_sec_attr(&list->Items[i]);
+      for (ULONG j = i + 1; j < list->Count; j++)
+        list->Items[j - 1] = list->Items[j];
+      list->Count--;
+      if (!list->Count && list->Items) {
+        ExFreePool(list->Items);
+        list->Items = nullptr;
+      }
+      return;
+    }
+  }
+}
+
+NTSTATUS SepSetSecurityAttributesToken(PTOKEN token, KPROCESSOR_MODE mode,
+                                       BOOLEAN singleton, PVOID info,
+                                       ULONG length, PBOOLEAN set_singleton)
+{
+  if (set_singleton)
+    *set_singleton = FALSE;
+  if (!info)
+    return STATUS_INVALID_PARAMETER;
+  if (length < sizeof(RAW_SEC_ATTR_AND_OP))
+    return STATUS_INFO_LENGTH_MISMATCH;
+
+  RAW_SEC_ATTR_AND_OP req;
+  NTSTATUS status = read_from(mode, &req, info, sizeof(req));
+  if (!NT_SUCCESS(status))
+    return status;
+
+  SEP_ATTR_LIST captured = {};
+  if (req.Attributes) {
+    status = capture_attr_list(mode, req.Attributes, &captured);
+    if (!NT_SUCCESS(status))
+      return status;
+  }
+
+  ULONG *ops = nullptr;
+  if (captured.Count) {
+    if (!req.Operations) {
+      free_attr_list(&captured);
+      return STATUS_INVALID_PARAMETER;
+    }
+    ops = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                          (SIZE_T)captured.Count * sizeof(ULONG), TAG_ATTR);
+    if (!ops) {
+      free_attr_list(&captured);
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    status = read_from(mode, ops, req.Operations,
+                       (SIZE_T)captured.Count * sizeof(ULONG));
+    if (NT_SUCCESS(status)) {
+      for (ULONG i = 0; i < captured.Count; i++) {
+        if (ops[i] > SEC_ATTR_OP_REPLACE) {
+          status = STATUS_INVALID_PARAMETER;
+          break;
+        }
+      }
+    }
+    if (!NT_SUCCESS(status)) {
+      ExFreePool(ops);
+      free_attr_list(&captured);
+      return status;
+    }
+  }
+  else if (req.Operations) {
+    ULONG single_op = 0;
+    status = read_from(mode, &single_op, req.Operations, sizeof(single_op));
+    if (!NT_SUCCESS(status)) {
+      free_attr_list(&captured);
+      return status;
+    }
+    if (single_op > SEC_ATTR_OP_REPLACE) {
+      free_attr_list(&captured);
+      return STATUS_INVALID_PARAMETER;
+    }
+    if (single_op == SEC_ATTR_OP_REPLACE_ALL) {
+      ExAcquireFastMutex(&SeLock);
+      SEP_TOKEN_EXTRA *e = extra_find_locked(token->TokenId);
+      if (e) {
+        SEP_ATTR_LIST *target = singleton ? &e->SingletonAttrs : &e->SecAttrs;
+        free_attr_list(target);
+        token->ModifiedId = SepAllocateLuid();
+      }
+      ExReleaseFastMutex(&SeLock);
+    }
+    free_attr_list(&captured);
+    return STATUS_SUCCESS;
+  }
+
+  BOOLEAN did_set = FALSE;
+  ExAcquireFastMutex(&SeLock);
+  SEP_TOKEN_EXTRA *e = extra_get_or_create_locked(token->TokenId);
+  if (!e) {
+    status = STATUS_INSUFFICIENT_RESOURCES;
+  }
+  else {
+    SEP_ATTR_LIST *target = singleton ? &e->SingletonAttrs : &e->SecAttrs;
+    for (ULONG i = 0; i < captured.Count && NT_SUCCESS(status); i++) {
+      UNICODE_STRING uname = {
+        captured.Items[i].NameBytes, captured.Items[i].NameBytes,
+        captured.Items[i].Name
+      };
+      switch (ops[i]) {
+      case SEC_ATTR_OP_NONE:
+        break;
+      case SEC_ATTR_OP_REPLACE_ALL:
+        free_attr_list(target);
+        status = attr_list_append_or_replace(target, &captured.Items[i], TRUE);
+        if (NT_SUCCESS(status))
+          did_set = TRUE;
+        break;
+      case SEC_ATTR_OP_ADD:
+        status =
+          attr_list_append_or_replace(target, &captured.Items[i], FALSE);
+        if (NT_SUCCESS(status))
+          did_set = TRUE;
+        break;
+      case SEC_ATTR_OP_DELETE:
+        attr_list_delete(target, &uname);
+        break;
+      case SEC_ATTR_OP_REPLACE:
+        status = attr_list_append_or_replace(target, &captured.Items[i], TRUE);
+        if (NT_SUCCESS(status))
+          did_set = TRUE;
+        break;
+      default:
+        status = STATUS_INVALID_PARAMETER;
+        break;
+      }
+    }
+    if (NT_SUCCESS(status) && captured.Count)
+      token->ModifiedId = SepAllocateLuid();
+  }
+  ExReleaseFastMutex(&SeLock);
+
+  if (ops)
+    ExFreePool(ops);
+  free_attr_list(&captured);
+  if (NT_SUCCESS(status) && singleton && set_singleton)
+    *set_singleton = did_set;
+  return status;
+}
+
+NTSTATUS NTAPI NtCreateTokenEx(
+  PHANDLE token_handle, ACCESS_MASK desired_access,
+  POBJECT_ATTRIBUTES object_attributes, ULONG token_type,
+  PLUID authentication_id, PLARGE_INTEGER expiration_time, PVOID token_user,
+  PVOID token_groups, PVOID token_privileges, PVOID user_attributes,
+  PVOID device_attributes, PVOID device_groups, PVOID token_mandatory_policy,
+  PVOID token_owner, PVOID token_primary_group, PVOID token_default_dacl,
+  PVOID token_source)
+{
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  ULONG policy = 1;
+  BOOLEAN has_policy = FALSE;
+  NTSTATUS status = STATUS_SUCCESS;
+
+  if (token_mandatory_policy) {
+    status = read_from(mode, &policy, token_mandatory_policy, sizeof(policy));
+    if (!NT_SUCCESS(status))
+      return status;
+    if (policy & ~3u)
+      return STATUS_INVALID_PARAMETER;
+    has_policy = TRUE;
+  }
+
+  SEP_ATTR_LIST user_claims = {};
+  SEP_ATTR_LIST device_claims = {};
+  SEP_GROUP *dev_groups = nullptr;
+  ULONG dev_group_count = 0;
+
+  if (user_attributes)
+    status = capture_attr_list(mode, user_attributes, &user_claims);
+  if (NT_SUCCESS(status) && device_attributes)
+    status = capture_attr_list(mode, device_attributes, &device_claims);
+  if (NT_SUCCESS(status) && device_groups)
+    status = capture_groups_from(mode, device_groups, &dev_groups,
+                                 &dev_group_count);
+  if (!NT_SUCCESS(status)) {
+    free_attr_list(&user_claims);
+    free_attr_list(&device_claims);
+    if (dev_groups)
+      ExFreePool(dev_groups);
+    return status;
+  }
+
+  HANDLE created = nullptr;
+  PKTHREAD kthread = KiCurrentThread();
+  KPROCESSOR_MODE saved = kthread->PreviousMode;
+  status = NtCreateToken(
+    token_handle, desired_access, object_attributes, token_type,
+    authentication_id, expiration_time, token_user, token_groups,
+    token_privileges, token_owner, token_primary_group, token_default_dacl,
+    token_source);
+  if (!NT_SUCCESS(status)) {
+    free_attr_list(&user_claims);
+    free_attr_list(&device_claims);
+    if (dev_groups)
+      ExFreePool(dev_groups);
+    return status;
+  }
+
+  if (has_policy || user_claims.Count || device_claims.Count ||
+      dev_group_count) {
+    status = read_from(saved, &created, token_handle, sizeof(created));
+    PTOKEN t = nullptr;
+    if (NT_SUCCESS(status)) {
+      status = ObReferenceHandle(created, SeTokenObjectType, KernelMode,
+                                 (PVOID *)&t, nullptr);
+    }
+    if (NT_SUCCESS(status) && t) {
+      ExAcquireFastMutex(&SeLock);
+      if (has_policy)
+        t->MandatoryPolicy = policy;
+      if (user_claims.Count || device_claims.Count || dev_group_count) {
+        SEP_TOKEN_EXTRA *e = extra_get_or_create_locked(t->TokenId);
+        if (!e) {
+          status = STATUS_INSUFFICIENT_RESOURCES;
+        }
+        else {
+          e->UserClaims = user_claims;
+          e->DeviceClaims = device_claims;
+          e->DeviceGroups = dev_groups;
+          e->DeviceGroupCount = dev_group_count;
+          memset(&user_claims, 0, sizeof(user_claims));
+          memset(&device_claims, 0, sizeof(device_claims));
+          dev_groups = nullptr;
+          dev_group_count = 0;
+        }
+      }
+      ExReleaseFastMutex(&SeLock);
+      ObDereferenceObject(t);
+    }
+  }
+
+  free_attr_list(&user_claims);
+  free_attr_list(&device_claims);
+  if (dev_groups)
+    ExFreePool(dev_groups);
+  return status;
+}
+
+static NTSTATUS capture_name_array(KPROCESSOR_MODE mode, PUNICODE_STRING src,
+                                   ULONG count, UNICODE_STRING **out)
+{
+  *out = nullptr;
+  if (!count)
+    return STATUS_SUCCESS;
+  if (!src || count > SEP_ATTR_MAX_COUNT)
+    return STATUS_INVALID_PARAMETER;
+
+  UNICODE_STRING *arr = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, (SIZE_T)count * sizeof(*arr), TAG_ATTR);
+  if (!arr)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  NTSTATUS status = STATUS_SUCCESS;
+  for (ULONG i = 0; i < count && NT_SUCCESS(status); i++) {
+    UNICODE_STRING us;
+    status = read_from(mode, &us, src + i, sizeof(us));
+    if (!NT_SUCCESS(status))
+      break;
+    if (!us.Length || (us.Length & 1) || !us.Buffer ||
+        us.Length > SEP_ATTR_MAX_NAME) {
+      status = STATUS_INVALID_PARAMETER;
+      break;
+    }
+    arr[i].Length = us.Length;
+    arr[i].MaximumLength = us.Length;
+    arr[i].Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, us.Length, TAG_ATTR);
+    if (!arr[i].Buffer) {
+      status = STATUS_INSUFFICIENT_RESOURCES;
+      break;
+    }
+    status = read_from(mode, arr[i].Buffer, us.Buffer, us.Length);
+  }
+
+  if (!NT_SUCCESS(status)) {
+    for (ULONG i = 0; i < count; i++) {
+      if (arr[i].Buffer)
+        ExFreePool(arr[i].Buffer);
+    }
+    ExFreePool(arr);
+    return status;
+  }
+  *out = arr;
+  return STATUS_SUCCESS;
+}
+
+static void free_name_array(UNICODE_STRING *arr, ULONG count)
+{
+  if (!arr)
+    return;
+  for (ULONG i = 0; i < count; i++) {
+    if (arr[i].Buffer)
+      ExFreePool(arr[i].Buffer);
+  }
+  ExFreePool(arr);
+}
+
+static void disable_claims_by_name(SEP_ATTR_LIST *list,
+                                   const UNICODE_STRING *names, ULONG count,
+                                   BOOLEAN *changed)
+{
+  for (ULONG i = 0; i < count; i++) {
+    for (ULONG j = 0; j < list->Count; j++) {
+      if (attr_name_equal(&list->Items[j], &names[i])) {
+        list->Items[j].Flags |= SEC_ATTR_FLAG_DISABLED;
+        *changed = TRUE;
+      }
+    }
+  }
+}
+
+NTSTATUS NTAPI NtFilterTokenEx(
+  HANDLE existing_token_handle, ULONG flags, PVOID sids_to_disable,
+  PVOID privileges_to_delete, PVOID restricted_sids,
+  ULONG disable_user_claims_count, PUNICODE_STRING user_claims_to_disable,
+  ULONG disable_device_claims_count, PUNICODE_STRING device_claims_to_disable,
+  PVOID device_groups_to_disable, PVOID restricted_user_attributes,
+  PVOID restricted_device_attributes, PVOID restricted_device_groups,
+  PHANDLE new_token_handle)
+{
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if ((disable_user_claims_count && !user_claims_to_disable) ||
+      (disable_device_claims_count && !device_claims_to_disable))
+    return STATUS_INVALID_PARAMETER;
+
+  SEP_GROUP *disable = nullptr;
+  SEP_GROUP *restricting = nullptr;
+  SEP_GROUP *dev_disable = nullptr;
+  SEP_GROUP *dev_restrict = nullptr;
+  ULONG disable_count = 0;
+  ULONG restrict_count = 0;
+  ULONG delete_count = 0;
+  ULONG dev_disable_count = 0;
+  ULONG dev_restrict_count = 0;
+  ULONG *luids = nullptr;
+  ULONG *priv_attrs = nullptr;
+  UNICODE_STRING *user_disable = nullptr;
+  UNICODE_STRING *device_disable = nullptr;
+  SEP_ATTR_LIST rest_user = {};
+  SEP_ATTR_LIST rest_device = {};
+
+  NTSTATUS status = capture_groups(sids_to_disable, &disable, &disable_count);
+  if (NT_SUCCESS(status)) {
+    status = capture_privileges(privileges_to_delete, &luids, &priv_attrs,
+                                &delete_count);
+  }
+  if (NT_SUCCESS(status))
+    status = capture_groups(restricted_sids, &restricting, &restrict_count);
+  for (ULONG i = 0; NT_SUCCESS(status) && i < restrict_count; i++) {
+    if (restricting[i].Attributes)
+      status = STATUS_INVALID_PARAMETER;
+  }
+  if (NT_SUCCESS(status)) {
+    status = capture_name_array(mode, user_claims_to_disable,
+                                disable_user_claims_count, &user_disable);
+  }
+  if (NT_SUCCESS(status)) {
+    status = capture_name_array(mode, device_claims_to_disable,
+                                disable_device_claims_count, &device_disable);
+  }
+  if (NT_SUCCESS(status)) {
+    status = capture_groups(device_groups_to_disable, &dev_disable,
+                            &dev_disable_count);
+  }
+  if (NT_SUCCESS(status))
+    status = capture_attr_list(mode, restricted_user_attributes, &rest_user);
+  if (NT_SUCCESS(status)) {
+    status =
+      capture_attr_list(mode, restricted_device_attributes, &rest_device);
+  }
+  if (NT_SUCCESS(status)) {
+    status = capture_groups(restricted_device_groups, &dev_restrict,
+                            &dev_restrict_count);
+  }
+
+  PTOKEN source = nullptr;
+  PTOKEN filtered = nullptr;
+  if (NT_SUCCESS(status)) {
+    status = SepReferenceTokenByHandle(existing_token_handle, TOKEN_DUPLICATE,
+                                       &source, nullptr);
+  }
+  if (NT_SUCCESS(status)) {
+    for (ULONG i = 0; i < restrict_count; i++) {
+      ULONG first =
+        restricting[i].Sid[1] ? ((ULONG *)(restricting[i].Sid + 8))[0] : 0;
+      if (restricting[i].Sid[7] == 15 && restricting[i].Sid[1] &&
+          (first == 2 || first == 3))
+        status = STATUS_INVALID_PARAMETER;
+    }
+  }
+
+  if (NT_SUCCESS(status)) {
+    ExAcquireFastMutex(&SeLock);
+    status = SepFilter(source, flags, disable_count, disable, delete_count,
+                       luids, restrict_count, restricting, &filtered);
+    if (NT_SUCCESS(status)) {
+      PTOKEN pt = PsCurrentProcess()->Token;
+      if ((flags & SANDBOX_INERT) && pt && SepIsSystemToken(pt))
+        filtered->Flags |= TOKEN_SANDBOX_INERT;
+
+      SEP_TOKEN_EXTRA *src_extra = extra_find_locked(source->TokenId);
+      BOOLEAN need_extra = src_extra != nullptr || rest_user.Count ||
+                           rest_device.Count || dev_restrict_count;
+      if (need_extra) {
+        SEP_TOKEN_EXTRA *dst_extra =
+          extra_get_or_create_locked(filtered->TokenId);
+        if (!dst_extra) {
+          status = STATUS_INSUFFICIENT_RESOURCES;
+        }
+        else {
+          BOOLEAN ok = TRUE;
+          if (src_extra) {
+            ok = clone_attr_list(&src_extra->SecAttrs, &dst_extra->SecAttrs) &&
+                 clone_attr_list(&src_extra->UserClaims,
+                                 &dst_extra->UserClaims) &&
+                 clone_attr_list(&src_extra->DeviceClaims,
+                                 &dst_extra->DeviceClaims);
+            if (ok && src_extra->DeviceGroupCount) {
+              SIZE_T bytes =
+                (SIZE_T)src_extra->DeviceGroupCount * sizeof(SEP_GROUP);
+              dst_extra->DeviceGroups =
+                ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, TAG_ATTR);
+              if (!dst_extra->DeviceGroups) {
+                ok = FALSE;
+              }
+              else {
+                memcpy(dst_extra->DeviceGroups, src_extra->DeviceGroups, bytes);
+                dst_extra->DeviceGroupCount = src_extra->DeviceGroupCount;
+              }
+            }
+          }
+          if (!ok) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+          }
+          else {
+            BOOLEAN changed = FALSE;
+            disable_claims_by_name(&dst_extra->UserClaims, user_disable,
+                                   disable_user_claims_count, &changed);
+            disable_claims_by_name(&dst_extra->DeviceClaims, device_disable,
+                                   disable_device_claims_count, &changed);
+            for (ULONG i = 0; i < dst_extra->DeviceGroupCount; i++) {
+              for (ULONG j = 0; j < dev_disable_count; j++) {
+                if (SepSidEqual(dst_extra->DeviceGroups[i].Sid,
+                                dev_disable[j].Sid)) {
+                  dst_extra->DeviceGroups[i].Attributes =
+                    (dst_extra->DeviceGroups[i].Attributes & ~0xFu) |
+                    SE_GROUP_USE_FOR_DENY_ONLY;
+                  changed = TRUE;
+                }
+              }
+            }
+            if (rest_user.Count) {
+              dst_extra->RestrictedUserClaims = rest_user;
+              memset(&rest_user, 0, sizeof(rest_user));
+              filtered->Flags |= TOKEN_IS_RESTRICTED | TOKEN_IS_FILTERED;
+            }
+            if (rest_device.Count) {
+              dst_extra->RestrictedDeviceClaims = rest_device;
+              memset(&rest_device, 0, sizeof(rest_device));
+              filtered->Flags |= TOKEN_IS_RESTRICTED | TOKEN_IS_FILTERED;
+            }
+            if (dev_restrict_count) {
+              dst_extra->RestrictedDeviceGroups = dev_restrict;
+              dst_extra->RestrictedDeviceGroupCount = dev_restrict_count;
+              dev_restrict = nullptr;
+              dev_restrict_count = 0;
+              filtered->Flags |= TOKEN_IS_RESTRICTED | TOKEN_IS_FILTERED;
+            }
+            if (changed)
+              filtered->Flags |= TOKEN_IS_FILTERED;
+          }
+        }
+      }
+    }
+    ExReleaseFastMutex(&SeLock);
+  }
+
+  if (source)
+    ObDereferenceObject(source);
+  if (disable)
+    ExFreePool(disable);
+  if (restricting)
+    ExFreePool(restricting);
+  if (dev_disable)
+    ExFreePool(dev_disable);
+  if (dev_restrict)
+    ExFreePool(dev_restrict);
+  if (luids)
+    ExFreePool(luids);
+  free_name_array(user_disable, disable_user_claims_count);
+  free_name_array(device_disable, disable_device_claims_count);
+  free_attr_list(&rest_user);
+  free_attr_list(&rest_device);
+
+  if (!NT_SUCCESS(status)) {
+    if (filtered)
+      ObDereferenceObject(filtered);
+    return status;
+  }
+
+  status = SepAssignTokenSecurity(filtered, nullptr, FALSE);
+  if (!NT_SUCCESS(status)) {
+    ObDereferenceObject(filtered);
+    return status;
+  }
+  return SepInsertToken(filtered, TOKEN_ALL_ACCESS, 0, new_token_handle);
+}
+
+static NTSTATUS adjust_claim_list(SEP_ATTR_LIST *current, BOOLEAN reset,
+                                  const SEP_ATTR_LIST *wanted,
+                                  SEP_ATTR_LIST *next_out,
+                                  SEP_ATTR_LIST *prev_out, BOOLEAN *missing)
+{
+  memset(next_out, 0, sizeof(*next_out));
+  memset(prev_out, 0, sizeof(*prev_out));
+  if (!reset && (!wanted || !wanted->Count))
+    return STATUS_SUCCESS;
+  if (!clone_attr_list(current, next_out))
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  ULONG cap = next_out->Count ? next_out->Count : 1;
+  prev_out->Items = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, (SIZE_T)cap * sizeof(SEP_SEC_ATTR), TAG_ATTR);
+  if (!prev_out->Items) {
+    free_attr_list(next_out);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  NTSTATUS status = STATUS_SUCCESS;
+  if (reset) {
+    for (ULONG i = 0; i < next_out->Count && NT_SUCCESS(status); i++) {
+      ULONG old_flags = next_out->Items[i].Flags;
+      ULONG new_flags = old_flags;
+      if (old_flags & SEC_ATTR_FLAG_DISABLED_BY_DEFAULT)
+        new_flags |= SEC_ATTR_FLAG_DISABLED;
+      else
+        new_flags &= ~SEC_ATTR_FLAG_DISABLED;
+      if (new_flags != old_flags) {
+        if (!clone_sec_attr(&next_out->Items[i],
+                            &prev_out->Items[prev_out->Count])) {
+          status = STATUS_INSUFFICIENT_RESOURCES;
+          break;
+        }
+        prev_out->Count++;
+        next_out->Items[i].Flags = new_flags;
+      }
+    }
+  }
+  else {
+    for (ULONG w = 0; w < wanted->Count && NT_SUCCESS(status); w++) {
+      UNICODE_STRING wname = {
+        wanted->Items[w].NameBytes, wanted->Items[w].NameBytes,
+        wanted->Items[w].Name
+      };
+      BOOLEAN found = FALSE;
+      for (ULONG i = 0; i < next_out->Count; i++) {
+        if (!attr_name_equal(&next_out->Items[i], &wname))
+          continue;
+        found = TRUE;
+        ULONG old_flags = next_out->Items[i].Flags;
+        ULONG new_flags = old_flags;
+        if (wanted->Items[w].Flags & SEC_ATTR_FLAG_DISABLED) {
+          if (old_flags & SEC_ATTR_FLAG_MANDATORY) {
+            status = STATUS_CANT_DISABLE_MANDATORY;
+            break;
+          }
+          new_flags |= SEC_ATTR_FLAG_DISABLED;
+        }
+        else {
+          new_flags &= ~SEC_ATTR_FLAG_DISABLED;
+        }
+        if (new_flags != old_flags) {
+          if (!clone_sec_attr(&next_out->Items[i],
+                              &prev_out->Items[prev_out->Count])) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+          }
+          prev_out->Count++;
+          next_out->Items[i].Flags = new_flags;
+        }
+        break;
+      }
+      if (!found)
+        *missing = TRUE;
+    }
+  }
+
+  if (!NT_SUCCESS(status)) {
+    free_attr_list(next_out);
+    free_attr_list(prev_out);
+  }
+  return status;
+}
+
+static NTSTATUS write_attr_list_to_caller(const SEP_ATTR_LIST *list, PVOID dst,
+                                          ULONG dst_len, PULONG ret_len)
+{
+  OUTPUT m = {nullptr, (ULONG_PTR)dst, 0, 0};
+  out_attr_list(&m, list, FALSE, nullptr);
+  if (ret_len) {
+    NTSTATUS st = write_length(ret_len, m.Size);
+    if (!NT_SUCCESS(st))
+      return st;
+  }
+  if (!dst)
+    return STATUS_SUCCESS;
+  if (dst_len < m.Size)
+    return STATUS_BUFFER_TOO_SMALL;
+  PUCHAR buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, m.Size, TAG_OUT);
+  if (!buf)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  OUTPUT fill = {buf, (ULONG_PTR)dst, 0, 0};
+  out_attr_list(&fill, list, FALSE, nullptr);
+  NTSTATUS st = write_caller(dst, buf, m.Size);
+  ExFreePool(buf);
+  return st;
+}
+
+NTSTATUS NTAPI NtAdjustTokenClaimsAndDeviceGroups(
+  HANDLE token_handle, BOOLEAN user_reset_to_default,
+  BOOLEAN device_reset_to_default, BOOLEAN device_groups_reset_to_default,
+  PVOID user_claims_to_add, PVOID device_claims_to_add,
+  PVOID device_groups_to_add, ULONG user_claims_buffer_length,
+  PVOID previous_user_claims, ULONG device_claims_buffer_length,
+  PVOID previous_device_claims, ULONG device_groups_buffer_length,
+  PVOID previous_device_groups, PULONG user_claims_return_length,
+  PULONG device_claims_return_length, PULONG device_groups_return_length)
+{
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  SEP_ATTR_LIST wanted_user = {};
+  SEP_ATTR_LIST wanted_device = {};
+  SEP_GROUP *wanted_groups = nullptr;
+  ULONG wanted_group_count = 0;
+  NTSTATUS status = STATUS_SUCCESS;
+
+  if (!user_reset_to_default && user_claims_to_add)
+    status = capture_attr_list(mode, user_claims_to_add, &wanted_user);
+  if (NT_SUCCESS(status) && !device_reset_to_default && device_claims_to_add)
+    status = capture_attr_list(mode, device_claims_to_add, &wanted_device);
+  if (NT_SUCCESS(status) && !device_groups_reset_to_default &&
+      device_groups_to_add) {
+    status = capture_groups_from(mode, device_groups_to_add, &wanted_groups,
+                                 &wanted_group_count);
+  }
+  if (!NT_SUCCESS(status)) {
+    free_attr_list(&wanted_user);
+    free_attr_list(&wanted_device);
+    if (wanted_groups)
+      ExFreePool(wanted_groups);
+    return status;
+  }
+
+  BOOLEAN need_query = previous_user_claims || previous_device_claims ||
+                       previous_device_groups;
+  PTOKEN t = nullptr;
+  status = SepReferenceTokenByHandle(
+    token_handle, TOKEN_ADJUST_GROUPS | (need_query ? TOKEN_QUERY : 0), &t,
+    nullptr);
+  if (!NT_SUCCESS(status)) {
+    free_attr_list(&wanted_user);
+    free_attr_list(&wanted_device);
+    if (wanted_groups)
+      ExFreePool(wanted_groups);
+    return status;
+  }
+
+  SEP_ATTR_LIST next_user = {};
+  SEP_ATTR_LIST prev_user = {};
+  SEP_ATTR_LIST next_device = {};
+  SEP_ATTR_LIST prev_device = {};
+  SEP_GROUP *next_dg = nullptr;
+  SEP_GROUP *prev_dg = nullptr;
+  ULONG prev_dg_count = 0;
+  ULONG cur_dg_count = 0;
+  BOOLEAN missing = FALSE;
+  ULONG need_user = 0;
+  ULONG need_device = 0;
+  ULONG need_dg = 0;
+
+  ExAcquireFastMutex(&SeLock);
+  SEP_TOKEN_EXTRA *e = extra_find_locked(t->TokenId);
+  SEP_ATTR_LIST empty_list = {};
+  SEP_ATTR_LIST *cur_user = e ? &e->UserClaims : &empty_list;
+  SEP_ATTR_LIST *cur_device = e ? &e->DeviceClaims : &empty_list;
+
+  status = adjust_claim_list(cur_user, user_reset_to_default, &wanted_user,
+                             &next_user, &prev_user, &missing);
+  if (NT_SUCCESS(status)) {
+    status = adjust_claim_list(cur_device, device_reset_to_default,
+                               &wanted_device, &next_device, &prev_device,
+                               &missing);
+  }
+
+  if (NT_SUCCESS(status) &&
+      (device_groups_reset_to_default || wanted_group_count)) {
+    cur_dg_count = e ? e->DeviceGroupCount : 0;
+    if (cur_dg_count) {
+      next_dg = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                (SIZE_T)cur_dg_count * sizeof(SEP_GROUP) * 2,
+                                TAG_ATTR);
+      if (!next_dg) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+      }
+      else {
+        prev_dg = next_dg + cur_dg_count;
+        memcpy(next_dg, e->DeviceGroups,
+               (SIZE_T)cur_dg_count * sizeof(SEP_GROUP));
+        for (ULONG i = 0; i < cur_dg_count && NT_SUCCESS(status); i++) {
+          SEP_GROUP *g = &next_dg[i];
+          if (g->Attributes & (SE_GROUP_USE_FOR_DENY_ONLY | SE_GROUP_INTEGRITY))
+            continue;
+          ULONG attrs = g->Attributes;
+          if (device_groups_reset_to_default) {
+            attrs = (attrs & SE_GROUP_ENABLED_BY_DEFAULT)
+                      ? attrs | SE_GROUP_ENABLED
+                      : attrs & ~SE_GROUP_ENABLED;
+          }
+          else {
+            for (ULONG j = 0; j < wanted_group_count; j++) {
+              if (!SepSidEqual(g->Sid, wanted_groups[j].Sid))
+                continue;
+              if (wanted_groups[j].Attributes & SE_GROUP_ENABLED)
+                attrs |= SE_GROUP_ENABLED;
+              else if (g->Attributes & SE_GROUP_MANDATORY)
+                status = STATUS_CANT_DISABLE_MANDATORY;
+              else
+                attrs &= ~SE_GROUP_ENABLED;
+            }
+          }
+          if (attrs != g->Attributes) {
+            prev_dg[prev_dg_count++] = *g;
+            g->Attributes = attrs;
+          }
+        }
+      }
+    }
+    if (NT_SUCCESS(status) && !device_groups_reset_to_default) {
+      for (ULONG j = 0; j < wanted_group_count; j++) {
+        BOOLEAN found = FALSE;
+        for (ULONG i = 0; i < cur_dg_count; i++) {
+          if (SepSidEqual(next_dg[i].Sid, wanted_groups[j].Sid)) {
+            found = TRUE;
+            break;
+          }
+        }
+        if (!found)
+          missing = TRUE;
+      }
+    }
+  }
+
+  if (NT_SUCCESS(status)) {
+    OUTPUT mu = {nullptr, (ULONG_PTR)previous_user_claims, 0, 0};
+    out_attr_list(&mu, &prev_user, FALSE, nullptr);
+    need_user = mu.Size;
+
+    OUTPUT md = {nullptr, (ULONG_PTR)previous_device_claims, 0, 0};
+    out_attr_list(&md, &prev_device, FALSE, nullptr);
+    need_device = md.Size;
+
+    need_dg = 8 + 16 * prev_dg_count;
+    for (ULONG i = 0; i < prev_dg_count; i++)
+      need_dg += SepSidLength(prev_dg[i].Sid);
+
+    if ((previous_user_claims && user_claims_buffer_length < need_user) ||
+        (previous_device_claims && device_claims_buffer_length < need_device) ||
+        (previous_device_groups && device_groups_buffer_length < need_dg))
+      status = STATUS_BUFFER_TOO_SMALL;
+  }
+
+  if (NT_SUCCESS(status)) {
+    BOOLEAN modified = prev_user.Count || prev_device.Count || prev_dg_count;
+    if (e) {
+      if (user_reset_to_default || wanted_user.Count) {
+        free_attr_list(&e->UserClaims);
+        e->UserClaims = next_user;
+        memset(&next_user, 0, sizeof(next_user));
+      }
+      if (device_reset_to_default || wanted_device.Count) {
+        free_attr_list(&e->DeviceClaims);
+        e->DeviceClaims = next_device;
+        memset(&next_device, 0, sizeof(next_device));
+      }
+      if (next_dg && cur_dg_count) {
+        memcpy(e->DeviceGroups, next_dg,
+               (SIZE_T)cur_dg_count * sizeof(SEP_GROUP));
+      }
+    }
+    if (modified)
+      t->ModifiedId = SepAllocateLuid();
+  }
+  ExReleaseFastMutex(&SeLock);
+  ObDereferenceObject(t);
+
+  if (status == STATUS_BUFFER_TOO_SMALL) {
+    if (user_claims_return_length)
+      write_length(user_claims_return_length, need_user);
+    if (device_claims_return_length)
+      write_length(device_claims_return_length, need_device);
+    if (device_groups_return_length)
+      write_length(device_groups_return_length, need_dg);
+  }
+  else if (NT_SUCCESS(status)) {
+    if (previous_user_claims || user_claims_return_length) {
+      status = write_attr_list_to_caller(&prev_user, previous_user_claims,
+                                         user_claims_buffer_length,
+                                         user_claims_return_length);
+    }
+    if (NT_SUCCESS(status) &&
+        (previous_device_claims || device_claims_return_length)) {
+      status = write_attr_list_to_caller(&prev_device, previous_device_claims,
+                                         device_claims_buffer_length,
+                                         device_claims_return_length);
+    }
+    if (NT_SUCCESS(status) && previous_device_groups) {
+      PUCHAR out = ExAllocatePool2(POOL_FLAG_NON_PAGED, need_dg, TAG_OUT);
+      if (!out) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+      }
+      else {
+        OUTPUT og = {out, (ULONG_PTR)previous_device_groups, 0, 0};
+        out_groups(&og, prev_dg, prev_dg_count, 0);
+        status = write_caller(previous_device_groups, out, need_dg);
+        ExFreePool(out);
+      }
+    }
+    if (NT_SUCCESS(status) && device_groups_return_length)
+      status = write_length(device_groups_return_length, need_dg);
+  }
+
+  free_attr_list(&wanted_user);
+  free_attr_list(&wanted_device);
+  free_attr_list(&next_user);
+  free_attr_list(&prev_user);
+  free_attr_list(&next_device);
+  free_attr_list(&prev_device);
+  if (wanted_groups)
+    ExFreePool(wanted_groups);
+  if (next_dg)
+    ExFreePool(next_dg);
+
+  if (NT_SUCCESS(status) && missing)
+    return STATUS_NOT_ALL_ASSIGNED;
+  return status;
+}
+
+NTSTATUS NTAPI NtRevertContainerImpersonation(void)
+{
+  return SepImpersonateClient(PsCurrentThread(), nullptr, FALSE, FALSE,
+                              SecurityImpersonation);
+}
+
+NTSTATUS NTAPI SeCreateClientSecurity(PETHREAD client, PVOID qos,
+                                      BOOLEAN remote, PVOID context);
+NTSTATUS NTAPI SeCreateClientSecurityFromSubjectContext(PVOID subject,
+                                                        PVOID qos,
+                                                        BOOLEAN remote,
+                                                        PVOID context);
+ULONG NTAPI PsGetServerSiloServiceSessionId(PVOID silo);
+
+NTSTATUS NTAPI SeCreateClientSecurityEx(PETHREAD client, PVOID qos,
+                                        BOOLEAN remote, PVOID context)
+{
+  if (!client || !qos || !context)
+    return STATUS_INVALID_PARAMETER;
+
+  return SeCreateClientSecurity(client, qos, remote, context);
+}
+
+NTSTATUS NTAPI SeCreateClientSecurityFromSubjectContextEx(PVOID subject,
+                                                          PVOID qos,
+                                                          BOOLEAN remote,
+                                                          PVOID context)
+{
+  if (!subject || !qos || !context)
+    return STATUS_INVALID_PARAMETER;
+
+  return SeCreateClientSecurityFromSubjectContext(subject, qos, remote,
+                                                  context);
+}
+
+NTSTATUS NTAPI SeQuerySessionIdTokenEx(PVOID token, PULONG session_id,
+                                       PBOOLEAN is_service_session)
+{
+  if (!token || !session_id || !is_service_session)
+    return STATUS_INVALID_PARAMETER;
+
+  ExAcquireFastMutex(&SeLock);
+  ULONG sid = ((PTOKEN)token)->SessionId;
+  ExReleaseFastMutex(&SeLock);
+
+  *session_id = sid;
+  *is_service_session =
+    (sid == 0 || sid == PsGetServerSiloServiceSessionId(nullptr));
+  return STATUS_SUCCESS;
+}
+
+BOOLEAN NTAPI SeTokenIsWriteRestricted(PVOID token)
+{
+  if (!token)
+    return FALSE;
+
+  return (((PTOKEN)token)->Flags & TOKEN_WRITE_RESTRICTED) != 0;
 }

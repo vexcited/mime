@@ -465,3 +465,109 @@ NTSTATUS NTAPI RtlIpv6AddressToStringExA(const IPV6 *address, ULONG scope, USHOR
     *length = n;
     return STATUS_SUCCESS;
 }
+
+typedef struct _ETH_ADDR {
+  UCHAR Byte[6];
+} ETH_ADDR;
+
+static const CHAR eth_hex[] = "0123456789ABCDEF";
+
+PSTR NTAPI RtlEthernetAddressToStringA(const ETH_ADDR *addr, PSTR s)
+{
+  PSTR p = s;
+
+  for (int i = 0; i < 6; i++) {
+    if (i) {
+      *p++ = '-';
+    }
+    *p++ = eth_hex[addr->Byte[i] >> 4];
+    *p++ = eth_hex[addr->Byte[i] & 0x0F];
+  }
+  *p = 0;
+  return p;
+}
+
+PWSTR NTAPI RtlEthernetAddressToStringW(const ETH_ADDR *addr, PWSTR s)
+{
+  PWSTR p = s;
+
+  for (int i = 0; i < 6; i++) {
+    if (i) {
+      *p++ = L'-';
+    }
+    *p++ = (WCHAR)eth_hex[addr->Byte[i] >> 4];
+    *p++ = (WCHAR)eth_hex[addr->Byte[i] & 0x0F];
+  }
+  *p = 0;
+  return p;
+}
+
+static NTSTATUS parse_ethernet(const WCHAR *s, const WCHAR **end, ETH_ADDR *out)
+{
+  UCHAR bytes[6];
+  WCHAR sep = 0;
+
+  for (int i = 0; i < 6; i++) {
+    int hi = digit(*s, 16);
+    if (hi < 0) {
+      *end = s;
+      return STATUS_INVALID_PARAMETER_;
+    }
+    s++;
+
+    int lo = digit(*s, 16);
+    if (lo >= 0) {
+      bytes[i] = (UCHAR)((hi << 4) | lo);
+      s++;
+    }
+    else {
+      bytes[i] = (UCHAR)hi;
+    }
+
+    if (i < 5) {
+      if (*s == L'-' || *s == L':') {
+        if (!sep) {
+          sep = *s;
+        }
+        else if (*s != sep) {
+          *end = s;
+          return STATUS_INVALID_PARAMETER_;
+        }
+        s++;
+      }
+      else if (sep || digit(*s, 16) < 0) {
+        *end = s;
+        return STATUS_INVALID_PARAMETER_;
+      }
+    }
+  }
+
+  *end = s;
+  memcpy(out->Byte, bytes, sizeof(bytes));
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI RtlEthernetStringToAddressW(PCWSTR s, PCWSTR *terminator,
+                                           ETH_ADDR *addr)
+{
+  if (!s || !terminator || !addr) {
+    return STATUS_INVALID_PARAMETER_;
+  }
+
+  return parse_ethernet(s, terminator, addr);
+}
+
+NTSTATUS NTAPI RtlEthernetStringToAddressA(PCSTR s, PCSTR *terminator,
+                                           ETH_ADDR *addr)
+{
+  if (!s || !terminator || !addr) {
+    return STATUS_INVALID_PARAMETER_;
+  }
+
+  WCHAR wide[32];
+  widen(s, wide, RTL_NUMBER_OF(wide));
+  PCWSTR end;
+  NTSTATUS status = parse_ethernet(wide, &end, addr);
+  *terminator = s + (end - wide);
+  return status;
+}

@@ -758,3 +758,720 @@ NTSTATUS NTAPI RtlQueryModuleInformation(PULONG size, ULONG element, PVOID buffe
     ExFreePool(info);
     return status;
 }
+
+NTSTATUS NTAPI ZwFlushBuffersFile(HANDLE handle, PIO_STATUS_BLOCK iosb);
+
+#define BSD_TAG KI_TAG('B', 's', 'd', 'D')
+#define BSD_DATA_VERSION 4u
+
+typedef struct _RTL_BSD_STORE {
+  ULONG Version;
+  ULONG ProductType;
+  UCHAR AabEnabled;
+  UCHAR AabTimeout;
+  UCHAR BootGood;
+  UCHAR BootShutdown;
+  UCHAR SleepInProgress;
+  UCHAR BootAttemptCount;
+  UCHAR BootCheckpoint;
+  UCHAR Checksum;
+  ULONG BootId;
+  ULONG ShutdownBootId;
+  ULONG ReportedAbnormalShutdownBootId;
+  ULONG FeatureConfigState;
+  UCHAR PowerTransition[48];
+  UCHAR ErrorInfo[16];
+  UCHAR PowerButtonPressInfo[16];
+  UCHAR PowerTransitionExtension[16];
+} RTL_BSD_STORE;
+
+typedef struct _RTL_BSD_ITEM {
+  ULONG Type;
+  PVOID DataBuffer;
+  ULONG DataLength;
+} RTL_BSD_ITEM, *PRTL_BSD_ITEM;
+
+static FAST_MUTEX g_bsd_lock;
+static volatile LONG g_bsd_ready;
+static RTL_BSD_STORE *g_bsd_store;
+static LONG g_bsd_lock_depth;
+
+static UCHAR bsd_compute_checksum(const RTL_BSD_STORE *s)
+{
+  const UCHAR *p = (const UCHAR *)s;
+  ULONG sum = 0;
+
+  for (SIZE_T i = 0; i < sizeof(*s); i++) {
+    if (i == offsetof(RTL_BSD_STORE, Checksum)) {
+      continue;
+    }
+    sum += p[i];
+  }
+  return (UCHAR)(0u - sum);
+}
+
+static void bsd_fill_defaults(RTL_BSD_STORE *s)
+{
+  memset(s, 0, sizeof(*s));
+  s->Version = BSD_DATA_VERSION;
+  s->ProductType = SharedUserData ? SharedUserData->NtProductType : 1u;
+  s->AabEnabled = 1;
+  s->AabTimeout = 30;
+  s->BootGood = 1;
+  s->BootShutdown = 1;
+  s->BootCheckpoint = 1;
+  s->BootId = SharedUserData ? SharedUserData->BootId : 1u;
+  s->ShutdownBootId = s->BootId;
+  s->Checksum = bsd_compute_checksum(s);
+}
+
+static RTL_BSD_STORE *bsd_ensure_ready(void)
+{
+  LONG state = __atomic_load_n(&g_bsd_ready, __ATOMIC_ACQUIRE);
+
+  if (state == 2) {
+    return g_bsd_store;
+  }
+
+  LONG expected = 0;
+  if (__atomic_compare_exchange_n(&g_bsd_ready, &expected, 1, FALSE,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    ExInitializeFastMutex(&g_bsd_lock);
+    RTL_BSD_STORE *s =
+        ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*s), BSD_TAG);
+    if (s) {
+      bsd_fill_defaults(s);
+      g_bsd_store = s;
+    }
+    __atomic_store_n(&g_bsd_ready, 2, __ATOMIC_RELEASE);
+    return g_bsd_store;
+  }
+
+  while (__atomic_load_n(&g_bsd_ready, __ATOMIC_ACQUIRE) != 2) {
+    KiPause();
+  }
+  return g_bsd_store;
+}
+
+static BOOLEAN bsd_field_info(RTL_BSD_STORE *s, ULONG item, PVOID *ptr,
+                              ULONG *size)
+{
+  switch (item) {
+    case 0:
+      *ptr = &s->Version;
+      *size = sizeof(s->Version);
+      return TRUE;
+    case 1:
+      *ptr = &s->ProductType;
+      *size = sizeof(s->ProductType);
+      return TRUE;
+    case 2:
+      *ptr = &s->AabEnabled;
+      *size = sizeof(s->AabEnabled);
+      return TRUE;
+    case 3:
+      *ptr = &s->AabTimeout;
+      *size = sizeof(s->AabTimeout);
+      return TRUE;
+    case 4:
+      *ptr = &s->BootGood;
+      *size = sizeof(s->BootGood);
+      return TRUE;
+    case 5:
+      *ptr = &s->BootShutdown;
+      *size = sizeof(s->BootShutdown);
+      return TRUE;
+    case 6:
+      *ptr = &s->SleepInProgress;
+      *size = sizeof(s->SleepInProgress);
+      return TRUE;
+    case 7:
+      *ptr = s->PowerTransition;
+      *size = sizeof(s->PowerTransition);
+      return TRUE;
+    case 8:
+      *ptr = &s->BootAttemptCount;
+      *size = sizeof(s->BootAttemptCount);
+      return TRUE;
+    case 9:
+      *ptr = &s->BootCheckpoint;
+      *size = sizeof(s->BootCheckpoint);
+      return TRUE;
+    case 10:
+      *ptr = &s->BootId;
+      *size = sizeof(s->BootId);
+      return TRUE;
+    case 11:
+      *ptr = &s->ShutdownBootId;
+      *size = sizeof(s->ShutdownBootId);
+      return TRUE;
+    case 12:
+      *ptr = &s->ReportedAbnormalShutdownBootId;
+      *size = sizeof(s->ReportedAbnormalShutdownBootId);
+      return TRUE;
+    case 13:
+      *ptr = s->ErrorInfo;
+      *size = sizeof(s->ErrorInfo);
+      return TRUE;
+    case 14:
+      *ptr = s->PowerButtonPressInfo;
+      *size = sizeof(s->PowerButtonPressInfo);
+      return TRUE;
+    case 15:
+      *ptr = &s->Checksum;
+      *size = sizeof(s->Checksum);
+      return TRUE;
+    case 16:
+      *ptr = s->PowerTransitionExtension;
+      *size = sizeof(s->PowerTransitionExtension);
+      return TRUE;
+    case 17:
+      *ptr = &s->FeatureConfigState;
+      *size = sizeof(s->FeatureConfigState);
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
+static NTSTATUS bsd_access_locked(RTL_BSD_STORE *s, BOOLEAN get, ULONG item,
+                                  PVOID buffer, ULONG buffer_size,
+                                  PULONG return_length)
+{
+  PVOID field = nullptr;
+  ULONG field_size = 0;
+
+  if (!bsd_field_info(s, item, &field, &field_size)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (return_length) {
+    *return_length = field_size;
+  }
+
+  if (!buffer) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (buffer_size < field_size) {
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+
+  if (get) {
+    memcpy(buffer, field, field_size);
+  }
+  else {
+    memcpy(field, buffer, field_size);
+    if (item != 15) {
+      s->Checksum = bsd_compute_checksum(s);
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI RtlLockBootStatusData(PHANDLE file_handle)
+{
+  if (!file_handle) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  RTL_BSD_STORE *s = bsd_ensure_ready();
+  if (!s) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  ExAcquireFastMutex(&g_bsd_lock);
+  g_bsd_lock_depth++;
+
+  UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\SystemRoot\\bootstat.dat");
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &path,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr,
+                             nullptr);
+  HANDLE h = nullptr;
+  IO_STATUS_BLOCK iosb = {};
+  NTSTATUS st = ZwCreateFile(&h, FILE_GENERIC_READ | FILE_GENERIC_WRITE, &oa,
+                             &iosb, nullptr, FILE_ATTRIBUTE_NORMAL,
+                             FILE_SHARE_READ, FILE_OPEN,
+                             FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+  if (NT_SUCCESS(st)) {
+    LARGE_INTEGER off = {};
+    RTL_BSD_STORE disk = {};
+    if (NT_SUCCESS(ZwReadFile(h, nullptr, nullptr, nullptr, &iosb, &disk,
+                              sizeof(disk), &off, nullptr)) &&
+        iosb.Information == sizeof(disk) && disk.Version == BSD_DATA_VERSION) {
+      *s = disk;
+    }
+    *file_handle = h;
+  }
+  else {
+    *file_handle = (HANDLE)s;
+  }
+
+  ExReleaseFastMutex(&g_bsd_lock);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI RtlUnlockBootStatusData(HANDLE file_handle)
+{
+  RTL_BSD_STORE *s = bsd_ensure_ready();
+
+  if (!s) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  ExAcquireFastMutex(&g_bsd_lock);
+  if (g_bsd_lock_depth > 0) {
+    g_bsd_lock_depth--;
+  }
+
+  if (file_handle && file_handle != (HANDLE)s) {
+    IO_STATUS_BLOCK iosb = {};
+    ZwFlushBuffersFile(file_handle, &iosb);
+    ZwClose(file_handle);
+  }
+  ExReleaseFastMutex(&g_bsd_lock);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI RtlGetSetBootStatusData(HANDLE file_handle, BOOLEAN get,
+                                       ULONG data_class, PVOID buffer,
+                                       ULONG buffer_size, PULONG return_length)
+{
+  RTL_BSD_STORE *s = bsd_ensure_ready();
+
+  if (!s) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  ExAcquireFastMutex(&g_bsd_lock);
+  NTSTATUS st =
+      bsd_access_locked(s, get, data_class, buffer, buffer_size, return_length);
+  if (NT_SUCCESS(st) && !get && file_handle && file_handle != (HANDLE)s) {
+    LARGE_INTEGER off = {};
+    IO_STATUS_BLOCK iosb = {};
+    ZwWriteFile(file_handle, nullptr, nullptr, nullptr, &iosb, s, sizeof(*s),
+                &off, nullptr);
+  }
+  ExReleaseFastMutex(&g_bsd_lock);
+  return st;
+}
+
+NTSTATUS NTAPI RtlGetSystemBootStatus(ULONG item, PVOID buffer, ULONG length,
+                                      PULONG return_length)
+{
+  return RtlGetSetBootStatusData(nullptr, TRUE, item, buffer, length,
+                                 return_length);
+}
+
+NTSTATUS NTAPI RtlSetSystemBootStatus(ULONG item, PVOID buffer, ULONG length,
+                                      PULONG return_length)
+{
+  return RtlGetSetBootStatusData(nullptr, FALSE, item, buffer, length,
+                                 return_length);
+}
+
+NTSTATUS NTAPI RtlGetSystemBootStatusEx(PRTL_BSD_ITEM items, ULONG count,
+                                        PULONG return_length)
+{
+  if (!items || !count) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  RTL_BSD_STORE *s = bsd_ensure_ready();
+  if (!s) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  ULONG total = 0;
+  NTSTATUS st = STATUS_SUCCESS;
+  ExAcquireFastMutex(&g_bsd_lock);
+
+  for (ULONG i = 0; i < count; i++) {
+    ULONG got = 0;
+    st = bsd_access_locked(s, TRUE, items[i].Type, items[i].DataBuffer,
+                           items[i].DataLength, &got);
+    if (!NT_SUCCESS(st)) {
+      break;
+    }
+    total += got;
+  }
+
+  ExReleaseFastMutex(&g_bsd_lock);
+  if (return_length) {
+    *return_length = total;
+  }
+  return st;
+}
+
+NTSTATUS NTAPI RtlSetSystemBootStatusEx(PRTL_BSD_ITEM items, ULONG count,
+                                        PULONG return_length)
+{
+  if (!items || !count) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  RTL_BSD_STORE *s = bsd_ensure_ready();
+  if (!s) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  ULONG total = 0;
+  NTSTATUS st = STATUS_SUCCESS;
+  ExAcquireFastMutex(&g_bsd_lock);
+
+  for (ULONG i = 0; i < count; i++) {
+    ULONG wrote = 0;
+    st = bsd_access_locked(s, FALSE, items[i].Type, items[i].DataBuffer,
+                           items[i].DataLength, &wrote);
+    if (!NT_SUCCESS(st)) {
+      break;
+    }
+    total += wrote;
+  }
+
+  ExReleaseFastMutex(&g_bsd_lock);
+  if (return_length) {
+    *return_length = total;
+  }
+  return st;
+}
+
+NTSTATUS NTAPI RtlCheckSystemBootStatusIntegrity(PBOOLEAN integrity_ok)
+{
+  if (!integrity_ok) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  RTL_BSD_STORE *s = bsd_ensure_ready();
+  if (!s) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  ExAcquireFastMutex(&g_bsd_lock);
+  UCHAR expected = bsd_compute_checksum(s);
+  *integrity_ok = (s->Version == BSD_DATA_VERSION && s->Checksum == expected);
+  ExReleaseFastMutex(&g_bsd_lock);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI RtlRestoreSystemBootStatusDefaults(void)
+{
+  RTL_BSD_STORE *s = bsd_ensure_ready();
+
+  if (!s) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  ExAcquireFastMutex(&g_bsd_lock);
+  bsd_fill_defaults(s);
+  ExReleaseFastMutex(&g_bsd_lock);
+  return STATUS_SUCCESS;
+}
+
+#define TRACE_DB_MAGIC 0xABCDCCCCu
+#define TRACE_BLK_MAGIC 0xABCDAAAAu
+#define TRACE_IN_PAGED_POOL 0x00000001u
+
+typedef ULONG(NTAPI *RTL_TRACE_HASH_FN)(ULONG count, PVOID *trace);
+
+typedef struct _RTL_TRACE_BLOCK {
+  ULONG Magic;
+  ULONG Count;
+  ULONG Size;
+  ULONG UserCount;
+  ULONG UserSize;
+  PVOID UserContext;
+  struct _RTL_TRACE_BLOCK *Next;
+  PVOID *Trace;
+} RTL_TRACE_BLOCK, *PRTL_TRACE_BLOCK;
+
+typedef struct _RTL_TRACE_ENUMERATE {
+  PVOID Database;
+  ULONG Index;
+  PRTL_TRACE_BLOCK Block;
+} RTL_TRACE_ENUMERATE, *PRTL_TRACE_ENUMERATE;
+
+typedef struct _RTL_TRACE_DATABASE {
+  ULONG Magic;
+  ULONG Flags;
+  ULONG Tag;
+  ULONG BucketCount;
+  SIZE_T MaximumSize;
+  SIZE_T CurrentSize;
+  ULONG NumberOfTraces;
+  RTL_TRACE_HASH_FN HashFunction;
+  FAST_MUTEX PagedLock;
+  KSPIN_LOCK NonPagedLock;
+  KIRQL SavedIrql;
+  PRTL_TRACE_BLOCK Buckets[1];
+} RTL_TRACE_DATABASE, *PRTL_TRACE_DATABASE;
+
+static ULONG NTAPI trace_default_hash(ULONG count, PVOID *trace)
+{
+  ULONG64 h = 0xCBF29CE484222325ull;
+
+  for (ULONG i = 0; i < count; i++) {
+    ULONG64 v = (ULONG64)(ULONG_PTR)trace[i];
+    h ^= v;
+    h *= 0x100000001B3ull;
+  }
+  return (ULONG)(h ^ (h >> 32));
+}
+
+void NTAPI RtlTraceDatabaseLock(PVOID db_ptr)
+{
+  PRTL_TRACE_DATABASE db = (PRTL_TRACE_DATABASE)db_ptr;
+
+  if (!db || db->Magic != TRACE_DB_MAGIC) {
+    return;
+  }
+
+  if (db->Flags & TRACE_IN_PAGED_POOL) {
+    ExAcquireFastMutex(&db->PagedLock);
+  }
+  else {
+    KeAcquireSpinLock(&db->NonPagedLock, &db->SavedIrql);
+  }
+}
+
+void NTAPI RtlTraceDatabaseUnlock(PVOID db_ptr)
+{
+  PRTL_TRACE_DATABASE db = (PRTL_TRACE_DATABASE)db_ptr;
+
+  if (!db || db->Magic != TRACE_DB_MAGIC) {
+    return;
+  }
+
+  if (db->Flags & TRACE_IN_PAGED_POOL) {
+    ExReleaseFastMutex(&db->PagedLock);
+  }
+  else {
+    KeReleaseSpinLock(&db->NonPagedLock, db->SavedIrql);
+  }
+}
+
+PVOID NTAPI RtlTraceDatabaseCreate(ULONG buckets, SIZE_T max_size, ULONG flags,
+                                   ULONG tag, RTL_TRACE_HASH_FN hash_fn)
+{
+  if (buckets > 0x100000u) {
+    return nullptr;
+  }
+
+  if (!buckets) {
+    buckets = 64;
+  }
+
+  SIZE_T header_size =
+      offsetof(RTL_TRACE_DATABASE, Buckets) + (SIZE_T)buckets * sizeof(PVOID);
+  ULONG pool_tag = tag ? tag : KI_TAG('T', 'r', 'D', 'b');
+  ULONG64 pool_flags =
+      (flags & TRACE_IN_PAGED_POOL) ? POOL_FLAG_PAGED : POOL_FLAG_NON_PAGED;
+  PRTL_TRACE_DATABASE db = ExAllocatePool2(pool_flags, header_size, pool_tag);
+
+  if (!db) {
+    return nullptr;
+  }
+
+  db->Magic = TRACE_DB_MAGIC;
+  db->Flags = flags;
+  db->Tag = pool_tag;
+  db->BucketCount = buckets;
+  db->MaximumSize = max_size;
+  db->CurrentSize = header_size;
+  db->NumberOfTraces = 0;
+  db->HashFunction = hash_fn ? hash_fn : trace_default_hash;
+  ExInitializeFastMutex(&db->PagedLock);
+  KeInitializeSpinLock(&db->NonPagedLock);
+  return db;
+}
+
+BOOLEAN NTAPI RtlTraceDatabaseDestroy(PVOID db_ptr)
+{
+  PRTL_TRACE_DATABASE db = (PRTL_TRACE_DATABASE)db_ptr;
+
+  if (!db || db->Magic != TRACE_DB_MAGIC) {
+    return FALSE;
+  }
+
+  ULONG tag = db->Tag;
+  for (ULONG i = 0; i < db->BucketCount; i++) {
+    PRTL_TRACE_BLOCK cur = db->Buckets[i];
+    while (cur) {
+      PRTL_TRACE_BLOCK next = cur->Next;
+      cur->Magic = 0;
+      ExFreePoolWithTag(cur, tag);
+      cur = next;
+    }
+  }
+
+  db->Magic = 0;
+  ExFreePoolWithTag(db, tag);
+  return TRUE;
+}
+
+BOOLEAN NTAPI RtlTraceDatabaseValidate(PVOID db_ptr)
+{
+  PRTL_TRACE_DATABASE db = (PRTL_TRACE_DATABASE)db_ptr;
+
+  if (!db || db->Magic != TRACE_DB_MAGIC) {
+    return FALSE;
+  }
+
+  RtlTraceDatabaseLock(db);
+  ULONG seen = 0;
+  BOOLEAN ok = TRUE;
+
+  for (ULONG i = 0; i < db->BucketCount && ok; i++) {
+    for (PRTL_TRACE_BLOCK cur = db->Buckets[i]; cur; cur = cur->Next) {
+      if (cur->Magic != TRACE_BLK_MAGIC || (cur->Size && !cur->Trace)) {
+        ok = FALSE;
+        break;
+      }
+      seen++;
+    }
+  }
+
+  if (seen != db->NumberOfTraces) {
+    ok = FALSE;
+  }
+  RtlTraceDatabaseUnlock(db);
+  return ok;
+}
+
+static PRTL_TRACE_BLOCK trace_find_locked(PRTL_TRACE_DATABASE db, ULONG bucket,
+                                          ULONG count, PVOID *trace)
+{
+  for (PRTL_TRACE_BLOCK cur = db->Buckets[bucket]; cur; cur = cur->Next) {
+    if (cur->Size == count &&
+        (!count || memcmp(cur->Trace, trace, count * sizeof(PVOID)) == 0)) {
+      return cur;
+    }
+  }
+  return nullptr;
+}
+
+BOOLEAN NTAPI RtlTraceDatabaseAdd(PVOID db_ptr, ULONG count, PVOID *trace,
+                                  PRTL_TRACE_BLOCK *out_block)
+{
+  PRTL_TRACE_DATABASE db = (PRTL_TRACE_DATABASE)db_ptr;
+
+  if (!db || db->Magic != TRACE_DB_MAGIC || (count && !trace)) {
+    return FALSE;
+  }
+
+  ULONG hash = db->HashFunction(count, trace);
+  ULONG bucket = hash % db->BucketCount;
+
+  RtlTraceDatabaseLock(db);
+  PRTL_TRACE_BLOCK existing = trace_find_locked(db, bucket, count, trace);
+  if (existing) {
+    existing->Count++;
+    if (out_block) {
+      *out_block = existing;
+    }
+    RtlTraceDatabaseUnlock(db);
+    return TRUE;
+  }
+
+  SIZE_T alloc_size = sizeof(RTL_TRACE_BLOCK) + (SIZE_T)count * sizeof(PVOID);
+  if (db->MaximumSize && db->CurrentSize + alloc_size > db->MaximumSize) {
+    RtlTraceDatabaseUnlock(db);
+    return FALSE;
+  }
+
+  ULONG64 pool_flags =
+      (db->Flags & TRACE_IN_PAGED_POOL) ? POOL_FLAG_PAGED : POOL_FLAG_NON_PAGED;
+  PRTL_TRACE_BLOCK blk = ExAllocatePool2(pool_flags, alloc_size, db->Tag);
+  if (!blk) {
+    RtlTraceDatabaseUnlock(db);
+    return FALSE;
+  }
+
+  blk->Magic = TRACE_BLK_MAGIC;
+  blk->Count = 1;
+  blk->Size = count;
+  blk->UserCount = 0;
+  blk->UserSize = 0;
+  blk->UserContext = nullptr;
+  blk->Trace = count ? (PVOID *)(blk + 1) : nullptr;
+  if (count) {
+    memcpy(blk->Trace, trace, (SIZE_T)count * sizeof(PVOID));
+  }
+
+  blk->Next = db->Buckets[bucket];
+  db->Buckets[bucket] = blk;
+  db->CurrentSize += alloc_size;
+  db->NumberOfTraces++;
+
+  if (out_block) {
+    *out_block = blk;
+  }
+  RtlTraceDatabaseUnlock(db);
+  return TRUE;
+}
+
+BOOLEAN NTAPI RtlTraceDatabaseFind(PVOID db_ptr, ULONG count, PVOID *trace,
+                                   PRTL_TRACE_BLOCK *out_block)
+{
+  PRTL_TRACE_DATABASE db = (PRTL_TRACE_DATABASE)db_ptr;
+
+  if (!db || db->Magic != TRACE_DB_MAGIC || (count && !trace)) {
+    return FALSE;
+  }
+
+  ULONG hash = db->HashFunction(count, trace);
+  ULONG bucket = hash % db->BucketCount;
+
+  RtlTraceDatabaseLock(db);
+  PRTL_TRACE_BLOCK found = trace_find_locked(db, bucket, count, trace);
+  if (found && out_block) {
+    *out_block = found;
+  }
+  RtlTraceDatabaseUnlock(db);
+  return found != nullptr;
+}
+
+BOOLEAN NTAPI RtlTraceDatabaseEnumerate(PVOID db_ptr,
+                                        PRTL_TRACE_ENUMERATE enum_ctx,
+                                        PRTL_TRACE_BLOCK *out_block)
+{
+  PRTL_TRACE_DATABASE db = (PRTL_TRACE_DATABASE)db_ptr;
+
+  if (!db || db->Magic != TRACE_DB_MAGIC || !enum_ctx || !out_block) {
+    return FALSE;
+  }
+
+  RtlTraceDatabaseLock(db);
+
+  if (enum_ctx->Database != db) {
+    enum_ctx->Database = db;
+    enum_ctx->Index = 0;
+    enum_ctx->Block = nullptr;
+  }
+
+  PRTL_TRACE_BLOCK next = enum_ctx->Block ? enum_ctx->Block->Next : nullptr;
+  ULONG idx = enum_ctx->Block ? enum_ctx->Index + 1 : enum_ctx->Index;
+
+  while (!next && idx < db->BucketCount) {
+    next = db->Buckets[idx];
+    if (next) {
+      enum_ctx->Index = idx;
+      break;
+    }
+    idx++;
+  }
+
+  if (!next) {
+    enum_ctx->Index = db->BucketCount;
+    enum_ctx->Block = nullptr;
+    *out_block = nullptr;
+    RtlTraceDatabaseUnlock(db);
+    return FALSE;
+  }
+
+  enum_ctx->Block = next;
+  *out_block = next;
+  RtlTraceDatabaseUnlock(db);
+  return TRUE;
+}

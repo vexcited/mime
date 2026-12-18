@@ -39,6 +39,9 @@ static_assert(sizeof(IRP_EXTENSION) == 0x50);
 #define IRP_EXT_GENERIC 0x4
 #define IRP_EXT_ZEROING_OFFSET 0x10
 #define IRP_EXT_TRACK_OFFSET 0x20
+#define IRP_EXT_COPY_INFO 0x40
+#define FO_EXT_TXN_SLOT 3u
+#define FO_EXT_INITIATOR_SLOT 8u
 #define STATUS_ALREADY_COMMITTED_ ((NTSTATUS)0xC0000021L)
 
 static void set_priority(PIRP irp, ULONG hint)
@@ -528,15 +531,21 @@ PGENERIC_MAPPING NTAPI IoGetFileObjectGenericMapping(void)
     return (PGENERIC_MAPPING)&g_file_mapping;
 }
 
-/* the process a file was opened for, which a file object only knows through an extension mime never makes. */
 PEPROCESS NTAPI IoGetInitiatorProcess(PFILE_OBJECT file)
 {
+  if (!file || !file->FileObjectExtension)
     return nullptr;
+  PVOID *ext = (PVOID *)file->FileObjectExtension;
+  return (PEPROCESS)__atomic_load_n(&ext[FO_EXT_INITIATOR_SLOT],
+                                    __ATOMIC_ACQUIRE);
 }
 
 PVOID NTAPI IoGetTransactionParameterBlock(PFILE_OBJECT file)
 {
+  if (!file || !file->FileObjectExtension)
     return nullptr;
+  PVOID *ext = (PVOID *)file->FileObjectExtension;
+  return __atomic_load_n(&ext[FO_EXT_TXN_SLOT], __ATOMIC_ACQUIRE);
 }
 
 static IRP_EXTENSION *existing_extension(PIRP irp, USHORT type)
@@ -680,8 +689,112 @@ BOOLEAN NTAPI IoIrpHasFsTrackOffsetExtensionType(PIRP irp)
     return existing_extension(irp, IRP_EXT_TRACK_OFFSET) != nullptr;
 }
 
-/* the copy information of an offloaded copy rides in the extension; mime's requests never carry one. */
 NTSTATUS NTAPI IoGetCopyInformationExtension(PIRP irp, PVOID copy_information)
 {
+  if (!irp || !copy_information)
+    return STATUS_INVALID_PARAMETER;
+  IRP_EXTENSION *ext = existing_extension(irp, IRP_EXT_COPY_INFO);
+  if (!ext)
     return STATUS_NOT_FOUND_;
+  memcpy(copy_information, ext->Reserved, 16);
+  return STATUS_SUCCESS;
+}
+
+#define IRP_CREATE_OP_FLAG_ 0x00000080u
+#define REPARSE_TAG_MOUNT_POINT_ 0xA0000003u
+#define REPARSE_TAG_SYMLINK_ 0xA000000Cu
+
+void NTAPI IoQueueThreadIrp(PIRP irp);
+
+void NTAPI IoClearIrpExtraCreateParameter(PIRP irp)
+{
+  if (!irp)
+    return;
+  if (irp->Flags & IRP_CREATE_OP_FLAG_)
+    irp->UserBuffer = nullptr;
+}
+
+void NTAPI IoEnqueueIrp(PIRP irp)
+{
+  if (!irp)
+    return;
+  IoQueueThreadIrp(irp);
+}
+
+BOOLEAN NTAPI IoIsValidIrpStatus(NTSTATUS status)
+{
+  ULONG s = (ULONG)status;
+  if (s & 0x20000000u)
+    return TRUE;
+
+  ULONG facility = s & 0x0FFF0000u;
+  if (facility >= 0x00F00000u)
+    return FALSE;
+
+  ULONG code = s & 0xFFFFu;
+  ULONG severity = s >> 30;
+  if (severity == 0u)
+    return code < 0x250u;
+  if (severity == 1u)
+    return code < 0x400u;
+  if (severity == 2u)
+    return facility == 0x00070000u || code < 0x400u;
+
+  return TRUE;
+}
+
+static volatile USHORT g_generic_irp_ext_size =
+  (USHORT)sizeof(((IRP_EXTENSION *)0)->GenericExtension);
+
+USHORT NTAPI IoSizeofGenericIrpExtension(void)
+{
+  return __atomic_load_n(&g_generic_irp_ext_size, __ATOMIC_RELAXED);
+}
+
+BOOLEAN NTAPI IoIsValidNameGraftingBuffer(PIRP irp, PVOID reparse_buffer)
+{
+  if (!irp || !reparse_buffer)
+    return FALSE;
+
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  ULONG input_len = stack->Parameters.DeviceIoControl.InputBufferLength;
+
+  const UCHAR *raw = reparse_buffer;
+  ULONG tag = *(const ULONG *)raw;
+  USHORT data_len = *(const USHORT *)(raw + 4);
+  if (input_len && input_len < (ULONG)data_len + 8u)
+    return FALSE;
+
+  if (tag != REPARSE_TAG_MOUNT_POINT_ && tag != REPARSE_TAG_SYMLINK_)
+    return FALSE;
+
+  ULONG hdr_size = tag == REPARSE_TAG_SYMLINK_ ? 12u : 8u;
+  if (data_len < hdr_size)
+    return FALSE;
+
+  USHORT sub_off = *(const USHORT *)(raw + 8);
+  USHORT sub_len = *(const USHORT *)(raw + 10);
+  USHORT prt_off = *(const USHORT *)(raw + 12);
+  USHORT prt_len = *(const USHORT *)(raw + 14);
+
+  if ((sub_off & 1u) || (sub_len & 1u) || (prt_off & 1u) || (prt_len & 1u))
+    return FALSE;
+  if (!sub_len)
+    return FALSE;
+
+  ULONG path_cap = data_len - hdr_size;
+  if ((ULONG)sub_off + sub_len > path_cap ||
+      (ULONG)prt_off + prt_len > path_cap) {
+    return FALSE;
+  }
+
+  const WCHAR *path_base = (const WCHAR *)(raw + 8u + hdr_size);
+  const WCHAR *sub_name = (const WCHAR *)((const UCHAR *)path_base + sub_off);
+  ULONG sub_chars = sub_len / sizeof(WCHAR);
+  for (ULONG i = 0; i < sub_chars; i++) {
+    if (sub_name[i] == 0)
+      return FALSE;
+  }
+
+  return TRUE;
 }

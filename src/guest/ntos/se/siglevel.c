@@ -799,6 +799,27 @@ NTSTATUS NTAPI NtSetCachedSigningLevel(ULONG flags, UCHAR input_level, PHANDLE s
     return STATUS_SUCCESS;
 }
 
+NTSTATUS NTAPI NtSetCachedSigningLevel2(ULONG flags, UCHAR input_level,
+                                        PHANDLE sources, ULONG count,
+                                        HANDLE target, PVOID extra)
+{
+  if (extra && KeGetPreviousMode() == UserMode) {
+    ULONG size = 0;
+    if (!NT_SUCCESS(KiCopyFromUser(&size, extra, sizeof(size))))
+      return STATUS_ACCESS_VIOLATION;
+    if (size < sizeof(ULONG))
+      return STATUS_INVALID_PARAMETER;
+  }
+  return NtSetCachedSigningLevel(flags, input_level, sources, count, target);
+}
+
+NTSTATUS NTAPI NtCompareSigningLevels(UCHAR first, UCHAR second)
+{
+  if (first > 15 || second > 15)
+    return STATUS_INVALID_PARAMETER;
+  return first >= second ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+}
+
 /* the level cached for a file, if it was not written since. */
 static NTSTATUS cached_level(HANDLE file, SIGNING_ENTRY *found)
 {

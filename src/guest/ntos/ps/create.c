@@ -4,6 +4,7 @@
  * and the runtime data the c library passes its file descriptors in.
  */
 #include "../ntos.h"
+#include "../se/se.h"
 #include <mime/wow32.h>
 
 #define CONSOLE_DETACHED ((HANDLE)(LONG_PTR)-1)  /* DETACHED_PROCESS, as kernelbase marks it. */
@@ -11,6 +12,9 @@
 #define CONSOLE_NO_WINDOW ((HANDLE)(LONG_PTR)-3) /* CREATE_NO_WINDOW. */
 #define PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT 0x00000002
 #define PROCESS_CREATE_FLAGS_INHERIT_HANDLES 0x00000004
+#ifndef THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER
+#define THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER 0x00000004
+#endif
 #define MAX_ENVIRONMENT (32u << 20)
 
 /* the new process's parameters, in kernel memory. */
@@ -1027,6 +1031,7 @@ typedef struct PSP_ATTRIBUTES {
     ULONG ErrorMode;
     BOOLEAN HasProtection;
     UCHAR Protection;
+    UCHAR PriorityClass;
     UNICODE_STRING Image;    /* the image name, captured. */
     PVOID ClientId;          /* where the process and thread ids go, and their length. */
     PSIZE_T ClientIdLength;
@@ -1160,9 +1165,11 @@ static NTSTATUS capture_one(const PS_ATTRIBUTE *attribute, PSP_ATTRIBUTES *a)
     case PS_ATTRIBUTE_WIN32K_FILTER:
         VALUE(8, a->Win32kFilter);
         return STATUS_SUCCESS;
-    /* known and size checked, but ignored. */
     case PS_ATTRIBUTE_PRIORITY_CLASS:
-        return size == 1 ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+      VALUE(1, &a->PriorityClass);
+      if (a->PriorityClass > PROCESS_PRIORITY_CLASS_ABOVE_NORMAL)
+        return STATUS_INVALID_PARAMETER;
+      return STATUS_SUCCESS;
     case PS_ATTRIBUTE_PROTECTION_LEVEL:
         if (size != 1)
             return STATUS_INVALID_PARAMETER;
@@ -1440,10 +1447,11 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
      * 0x100 is its INHERIT_PARENT_AFFINITY, read in CreateProcessInternalW: a child has its parent's
      * affinity here in any case, see PspCreateProcess.
      */
-    if ((process_flags & ~(PROCESS_CREATE_FLAGS_BREAKAWAY | PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT |
-                           PROCESS_CREATE_FLAGS_INHERIT_HANDLES | 0x100 | 0x200)) ||
-        (thread_flags & ~1u))
-        return STATUS_NOT_SUPPORTED;
+    if ((process_flags & ~0x0007FFFFu) || (thread_flags & ~0x0000007Fu))
+      return STATUS_INVALID_PARAMETER;
+    if ((process_flags & 0x00000400u) &&
+        !SepSinglePrivilegeCheck(SE_TCB_PRIVILEGE, KeGetPreviousMode()))
+      return STATUS_PRIVILEGE_NOT_HELD;
     PS_CREATE_INFO init_info = {};
     if (create_info) {
         NTSTATUS status = KiCopyFromUser(&init_info, create_info, sizeof(init_info));
@@ -1522,6 +1530,10 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
     if (token)
         ObDereferenceObject(token);
     if (NT_SUCCESS(status)) {
+        if (thread_flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER) {
+          thread->HideFromDebugger = TRUE;
+          thread->CrossThreadFlags |= 0x4u;
+        }
         apply_attributes(process, parent, &attrs);
         /* the error mode asked for, CREATE_DEFAULT_ERROR_MODE sends 1, replaces the one taken from the parent. */
         if (attrs.HasErrorMode)
@@ -1533,6 +1545,8 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
         if (process_flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES)
             status = attrs.HasHandleList ? ObInheritHandleList(parent, process, attrs.HandleList, attrs.HandleCount)
                                          : ObInheritHandles(parent, process);
+        if (NT_SUCCESS(status) && attrs.PriorityClass)
+          status = PspSetPriorityClass(process, attrs.PriorityClass);
         if (NT_SUCCESS(status))
             duplicate_std_handles(process, creator, parent, &attrs);
         /* a program that shares its creator's console gets its own handle to it, after the inherited ones. */
@@ -1664,4 +1678,224 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
         ObDereferenceObject(parent);
     free_attributes(&attrs);
     return status;
+}
+
+NTSTATUS NTAPI NtCreateProcessEx(PHANDLE process_handle,
+                                 ACCESS_MASK desired_access,
+                                 POBJECT_ATTRIBUTES object_attributes,
+                                 HANDLE parent_process_handle, ULONG flags,
+                                 HANDLE section_handle, HANDLE debug_port,
+                                 HANDLE exception_port, ULONG job_member_level)
+{
+  (void)exception_port;
+  (void)job_member_level;
+
+  if (!process_handle)
+    return STATUS_INVALID_PARAMETER;
+  if (flags & ~0x0007FFFFu)
+    return STATUS_INVALID_PARAMETER;
+
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if ((flags & 0x00000400u) && !SepSinglePrivilegeCheck(SE_TCB_PRIVILEGE, mode))
+    return STATUS_PRIVILEGE_NOT_HELD;
+
+  OBJECT_ATTRIBUTES oa;
+  UNICODE_STRING name = {};
+  NTSTATUS status = ObCaptureObjectAttributes(object_attributes, &oa, &name);
+  if (NT_SUCCESS(status) && (oa.ObjectName || oa.RootDirectory))
+    status = STATUS_INVALID_PARAMETER;
+  KiFreeCapturedString(&name);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  SD_BLOB *process_sd = nullptr;
+  if (object_attributes && oa.SecurityDescriptor) {
+    status = SeSdCapture(oa.SecurityDescriptor, mode, &process_sd);
+    if (!NT_SUCCESS(status))
+      return status;
+  }
+
+  PEPROCESS creator = PsCurrentProcess();
+  PEPROCESS parent = nullptr;
+  if (parent_process_handle) {
+    status = PsReferenceProcessHandle(parent_process_handle,
+                                      PROCESS_CREATE_PROCESS, &parent);
+    if (!NT_SUCCESS(status)) {
+      if (process_sd)
+        SeSdDereference(process_sd);
+      return status;
+    }
+  }
+
+  PSECTION section = nullptr;
+  if (section_handle) {
+    status = ObReferenceHandleFor(section_handle, SECTION_MAP_EXECUTE,
+                                  MmSectionType, mode, (PVOID *)&section);
+    if (!NT_SUCCESS(status)) {
+      if (parent)
+        ObDereferenceObject(parent);
+      if (process_sd)
+        SeSdDereference(process_sd);
+      return status;
+    }
+  }
+
+  PEPROCESS process = nullptr;
+  status = PspCreateProcessObject(parent ? parent : creator, &process);
+  if (!NT_SUCCESS(status)) {
+    if (section)
+      ObDereferenceObject(section);
+    if (parent)
+      ObDereferenceObject(parent);
+    if (process_sd)
+      SeSdDereference(process_sd);
+    return status;
+  }
+
+  status = SepAssignProcessToken(process, parent ? parent : creator);
+  if (NT_SUCCESS(status)) {
+    process->SessionId = SepTokenSessionId(process);
+    process->Session = PsSessionSpaceForId(process->SessionId);
+    process->DefaultHardErrorMode =
+        parent ? parent->DefaultHardErrorMode : creator->DefaultHardErrorMode;
+    USHORT machine =
+        section ? section->Image.Machine
+                : (parent ? parent->Machine : MIME_NATIVE_MACHINE);
+    PPSP_SYSTEM_DLL sys_dll = PspSystemDllForMachine(machine);
+    if (!sys_dll)
+      sys_dll = PspSystemDllForMachine(MIME_NATIVE_MACHINE);
+    process->Machine = machine;
+    process->SystemDll = sys_dll;
+    process->ImageSection = section;
+    if (section) {
+      process->Subsystem = section->Image.Subsystem;
+      if (section->FileName.Buffer && section->FileName.Length) {
+        SIZE_T n = section->FileName.Length / sizeof(WCHAR);
+        if (n >= MIME_IMAGE_NAME_CHARS)
+          n = MIME_IMAGE_NAME_CHARS - 1;
+        memcpy(process->ImagePathBuffer, section->FileName.Buffer,
+               n * sizeof(WCHAR));
+        process->ImagePathBuffer[n] = 0;
+        RtlInitUnicodeString(&process->ImagePath, process->ImagePathBuffer);
+        SIZE_T slash = n;
+        while (slash > 0 && process->ImagePathBuffer[slash - 1] != L'\\')
+          slash--;
+        for (SIZE_T i = 0; i < 14 && slash + i < n; i++)
+          process->ImageFileName[i] = (CHAR)process->ImagePathBuffer[slash + i];
+      }
+      section = nullptr;
+    }
+    else if (parent) {
+      memcpy(process->ImageFileName, parent->ImageFileName,
+             sizeof(process->ImageFileName));
+      memcpy(process->ImagePathBuffer, parent->ImagePathBuffer,
+             sizeof(process->ImagePathBuffer));
+      RtlInitUnicodeString(&process->ImagePath, process->ImagePathBuffer);
+    }
+
+    PKPROCESS saved = KiCurrentThread()->ApcStateProcess;
+    KiAttachProcess(&process->Pcb);
+    if (process->ImageSection) {
+      PVOID base = nullptr;
+      SIZE_T view = 0;
+      MI_EXTENDED initial_map = {.NoNotify = TRUE};
+      status = MiMapViewOfSectionEx(process->ImageSection, process, &base, 0,
+                                    &view, PAGE_EXECUTE_WRITECOPY, 0, 0,
+                                    &initial_map);
+      if (NT_SUCCESS(status))
+        process->SectionBaseAddress = base;
+    }
+    if (NT_SUCCESS(status) && process->SystemDll &&
+        process->SystemDll->Section) {
+      PVOID ntdll = nullptr;
+      SIZE_T ntdll_view = 0;
+      MI_EXTENDED above = {.Highest = 0x7FFFFFFEFFFFull, .NoNotify = TRUE};
+      status = MiMapViewOfSectionEx(process->SystemDll->Section, process,
+                                    &ntdll, 0, &ntdll_view,
+                                    PAGE_EXECUTE_WRITECOPY, 0, 0, &above);
+      if (status == STATUS_IMAGE_NOT_AT_BASE)
+        status = STATUS_SUCCESS;
+      if (NT_SUCCESS(status))
+        process->NtdllBase = ntdll;
+    }
+    if (NT_SUCCESS(status)) {
+      PSP_PARAMS empty_params = {};
+      empty_params.Image = process->ImagePath;
+      status = setup_peb(process, &empty_params);
+    }
+    if (NT_SUCCESS(status))
+      status = PspPrepareSystemDllInitBlocks(process, nullptr);
+    KiAttachProcess(saved);
+  }
+
+  if (NT_SUCCESS(status) && (flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES) &&
+      parent)
+    status = ObInheritHandles(parent, process);
+  if (NT_SUCCESS(status) && parent)
+    status = PspInheritJob(process, parent, flags);
+  if (NT_SUCCESS(status) && debug_port) {
+    status = DbgkSetProcessDebugObject(
+        process, debug_port,
+        (flags & PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT) != 0);
+  }
+  else if (NT_SUCCESS(status) && parent) {
+    DbgkInheritDebugPort(process, parent);
+  }
+
+  if (NT_SUCCESS(status)) {
+    SD_BLOB *final_sd = nullptr;
+    status = ObComputeSecurity(PsProcessTypeObject,
+                               object_attributes ? &oa : nullptr, nullptr, mode,
+                               &final_sd);
+    if (NT_SUCCESS(status))
+      ObAttachSecurity(process, final_sd);
+  }
+
+  if (process_sd)
+    SeSdDereference(process_sd);
+  if (section)
+    ObDereferenceObject(section);
+  if (parent)
+    ObDereferenceObject(parent);
+
+  if (!NT_SUCCESS(status)) {
+    PspTerminateProcess(process, status);
+    ObDereferenceObject(process);
+    return status;
+  }
+
+  ACCESS_MASK granted = desired_access;
+  if (granted & MAXIMUM_ALLOWED)
+    granted = (granted & ~(ACCESS_MASK)MAXIMUM_ALLOWED) | PROCESS_ALL_ACCESS;
+  if (!granted)
+    granted = PROCESS_ALL_ACCESS;
+
+  HANDLE h = nullptr;
+  status = ObCreateHandle(creator, process, granted, 0, &h);
+  if (NT_SUCCESS(status)) {
+    status = mode == UserMode ? KiCopyToUser(process_handle, &h, sizeof(h))
+                              : (*process_handle = h, STATUS_SUCCESS);
+    if (!NT_SUCCESS(status))
+      ObCloseHandle(h, mode);
+  }
+  if (!NT_SUCCESS(status)) {
+    PspTerminateProcess(process, status);
+    ObDereferenceObject(process);
+  }
+  return status;
+}
+
+NTSTATUS NTAPI NtCreateProcess(PHANDLE process_handle,
+                               ACCESS_MASK desired_access,
+                               POBJECT_ATTRIBUTES object_attributes,
+                               HANDLE parent_process_handle,
+                               BOOLEAN inherit_object_table,
+                               HANDLE section_handle, HANDLE debug_port,
+                               HANDLE exception_port)
+{
+  ULONG flags =
+      inherit_object_table ? PROCESS_CREATE_FLAGS_INHERIT_HANDLES : 0;
+  return NtCreateProcessEx(process_handle, desired_access, object_attributes,
+                           parent_process_handle, flags, section_handle,
+                           debug_port, exception_port, 0);
 }

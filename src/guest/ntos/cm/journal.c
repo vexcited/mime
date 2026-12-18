@@ -268,7 +268,24 @@ static void NTAPI journal_worker(PVOID)
 {
     for (;;) {
         KeWaitForSingleObject(&CmpJournalWake, Executive, KernelMode, FALSE, nullptr);
+        if (CmpIsRegistryFrozen())
+            continue;
         __atomic_store_n(&CmpJournalPending, 0, __ATOMIC_SEQ_CST);
+        make_durable();
+    }
+}
+
+void CmpJournalKickFlush(void)
+{
+    if (!CmpJournalFile || !CmpJournalReady)
+        return;
+    if (CmpJournalWorker) {
+        if (CmpJournalDurable < CmpJournalOffset) {
+            __atomic_store_n(&CmpJournalPending, 1, __ATOMIC_SEQ_CST);
+            KeSetEvent(&CmpJournalWake, 0, FALSE);
+        }
+    }
+    else if (CmpJournalDurable < CmpJournalOffset) {
         make_durable();
     }
 }
@@ -332,7 +349,7 @@ NTSTATUS CmpJournalAppend(CM_NODE *node, ULONG operation, ULONG type, const WCHA
     if (NT_SUCCESS(status) && io.Information != size)
         status = STATUS_DISK_FULL;
     /* without the worker each record is flushed before it counts as saved. */
-    if (NT_SUCCESS(status) && !CmpJournalWorker)
+    if (NT_SUCCESS(status) && !CmpJournalWorker && !CmpIsRegistryFrozen())
         status = flush();
     if (!NT_SUCCESS(status)) {
         NTSTATUS rollback = truncate_tail();
@@ -343,10 +360,14 @@ NTSTATUS CmpJournalAppend(CM_NODE *node, ULONG operation, ULONG type, const WCHA
     }
     CmpJournalOffset += size;
     CmpJournalSequence++;
-    if (!CmpJournalWorker)
-        CmpJournalDurable = CmpJournalOffset;
-    else if (!__atomic_exchange_n(&CmpJournalPending, 1, __ATOMIC_SEQ_CST))
+    if (!CmpJournalWorker) {
+        if (!CmpIsRegistryFrozen())
+            CmpJournalDurable = CmpJournalOffset;
+    }
+    else if (!CmpIsRegistryFrozen() &&
+             !__atomic_exchange_n(&CmpJournalPending, 1, __ATOMIC_SEQ_CST)) {
         KeSetEvent(&CmpJournalWake, 0, FALSE);
+    }
     return STATUS_SUCCESS;
 }
 

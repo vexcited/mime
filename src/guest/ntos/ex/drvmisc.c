@@ -786,14 +786,19 @@ static PVOID map_io_attrs(ULONG64 address, SIZE_T size, ULONG64 attrs)
   return va ? va + (address & (PAGE_SIZE - 1)) : nullptr;
 }
 
-/* a range of physical addresses in system space, uncached unless the caller asks for a cached mapping. */
+void MiTrackIoSpaceMap(ULONG64 phys_addr, PVOID va, SIZE_T size);
+void MiTrackIoSpaceUnmap(PVOID va, SIZE_T size);
+
 PVOID NTAPI MmMapIoSpace(ULONG64 address, SIZE_T size,
                          MEMORY_CACHING_TYPE cache)
 {
   if ((ULONG)cache >= 6u)
     return nullptr;
   ULONG64 attrs = MM_KERNEL_RW | (cache == MmCached ? 0 : MM_PTE_UNCACHED);
-  return map_io_attrs(address, size, attrs);
+  PVOID va = map_io_attrs(address, size, attrs);
+  if (va)
+    MiTrackIoSpaceMap(address, va, size);
+  return va;
 }
 
 PVOID NTAPI MmMapIoSpaceEx(ULONG64 address, SIZE_T size, ULONG protect)
@@ -812,13 +817,17 @@ PVOID NTAPI MmMapIoSpaceEx(ULONG64 address, SIZE_T size, ULONG protect)
     return nullptr;
   if (protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE))
     attrs |= MM_PTE_UNCACHED;
-  return map_io_attrs(address, size, attrs);
+  PVOID va = map_io_attrs(address, size, attrs);
+  if (va)
+    MiTrackIoSpaceMap(address, va, size);
+  return va;
 }
 
 void NTAPI MmUnmapIoSpace(PVOID base, SIZE_T size)
 {
   if (!base || !size || (ULONG_PTR)base + size < (ULONG_PTR)base)
     return;
+  MiTrackIoSpaceUnmap(base, size);
   PUCHAR va = PAGE_ALIGN(base);
   SIZE_T pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(base, size);
   if (!pages)
@@ -901,9 +910,12 @@ NTSTATUS NTAPI MmUnmapViewOfSection(PEPROCESS process, PVOID base)
     return MiUnmapViewOfSection(process, base);
 }
 
-/* push locks are never contended here: there is no one to wake. */
 void FASTCALL ExfUnblockPushLock(PVOID lock, PVOID wait_block)
 {
+  (void)wait_block;
+  if (!lock)
+    return;
+  __atomic_exchange_n(&((PEX_PUSH_LOCK)lock)->Value, 0, __ATOMIC_ACQ_REL);
 }
 
 /* the Zw services: the Nt ones with the previous mode kernel, so kernel buffers and handles are taken as they are. */
@@ -1317,14 +1329,20 @@ KAFFINITY NTAPI KeQueryActiveProcessors(void)
     return active_mask();
 }
 
+USHORT KeNumberNodes = 1;
+
 USHORT NTAPI KeGetCurrentNodeNumber(void)
 {
+  USHORT nodes = __atomic_load_n(&KeNumberNodes, __ATOMIC_RELAXED);
+  if (nodes <= 1u)
     return 0;
+  return (USHORT)(KeGetCurrentProcessorNumber() % nodes);
 }
 
 USHORT NTAPI KeQueryHighestNodeNumber(void)
 {
-    return 0;
+  USHORT nodes = __atomic_load_n(&KeNumberNodes, __ATOMIC_RELAXED);
+  return nodes > 0 ? (USHORT)(nodes - 1u) : 0;
 }
 
 void NTAPI KeQueryNodeActiveAffinity(USHORT node, PGROUP_AFFINITY affinity, PUSHORT count)

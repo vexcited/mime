@@ -166,9 +166,52 @@ LOGICAL NTAPI FsRtlIsPagingFile(PFILE_OBJECT file)
     return header && (header[6] & FSRTL_FLAG2_IS_PAGING_FILE);
 }
 
+static volatile LONG g_mobile_os_state;
+
 BOOLEAN NTAPI FsRtlIsMobileOS(void)
 {
-    return FALSE;
+  LONG state = __atomic_load_n(&g_mobile_os_state, __ATOMIC_ACQUIRE);
+  if (state)
+    return state == 2;
+
+  BOOLEAN mobile = FALSE;
+  KUSER_SHARED_DATA *k = SharedUserData;
+  if (k && k->ProductTypeIsValid && k->NtProductType == 1 &&
+      (k->SuiteMask & 0x00020000u)) {
+    mobile = TRUE;
+  }
+
+  if (!mobile && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+    UNICODE_STRING path = RTL_CONSTANT_STRING(
+      L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\"
+      L"ProductOptions"
+    );
+    UNICODE_STRING value = RTL_CONSTANT_STRING(L"MobileOS");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(
+      &oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr
+    );
+    HANDLE key;
+
+    if (NT_SUCCESS(ZwOpenKey(&key, 0x20019, &oa))) {
+      UCHAR raw[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+      ULONG got = 0;
+      PKEY_VALUE_PARTIAL_INFORMATION info =
+        (PKEY_VALUE_PARTIAL_INFORMATION)raw;
+
+      if (NT_SUCCESS(ZwQueryValueKey(key, &value, KeyValuePartialInformation,
+                                     raw, sizeof(raw), &got)) &&
+          info->DataLength >= sizeof(ULONG) && *(PULONG)info->Data != 0) {
+        mobile = TRUE;
+      }
+
+      ZwClose(key);
+    }
+
+    __atomic_store_n(&g_mobile_os_state, mobile ? 2 : 1, __ATOMIC_RELEASE);
+  }
+
+  return mobile;
 }
 
 static NTSTATUS device_control(PDEVICE_OBJECT device, ULONG code, PVOID in, ULONG in_len, PVOID out, ULONG out_len,

@@ -6,13 +6,16 @@
 
 /* the context a power irp of PoRequestPowerIrp keeps in its first stack location, as PopAllocateIrp does. */
 typedef struct PO_IRP_CONTEXT {
-    PDEVICE_OBJECT Device;
-    PDEVICE_OBJECT Target;
-    UCHAR Minor;
-    BOOLEAN SystemWake;
-    POWER_STATE State;
-    PREQUEST_POWER_COMPLETE Complete;
-    PVOID Context;
+  PDEVICE_OBJECT Device;
+  PDEVICE_OBJECT Target;
+  UCHAR Minor;
+  BOOLEAN SystemWake;
+  BOOLEAN WatchdogActive;
+  POWER_STATE State;
+  PREQUEST_POWER_COMPLETE Complete;
+  PVOID Context;
+  LIST_ENTRY WatchdogLinks;
+  ULONG64 WatchdogDeadline;
 } PO_IRP_CONTEXT;
 
 /* DEVICE_OBJECT_POWER_EXTENSION, the dope PoRegisterDeviceForIdleDetection hands out the start of. */
@@ -34,8 +37,11 @@ typedef struct DEVICE_OBJECT_POWER_EXTENSION {
 MIME_FIELD_AT(DEVICE_OBJECT_POWER_EXTENSION, IdleList, 0x20);
 MIME_FIELD_AT(DEVICE_OBJECT_POWER_EXTENSION, CurrentState, 0x38);
 
-static KSPIN_LOCK g_flags_lock, g_dope_lock;
+static KSPIN_LOCK g_flags_lock, g_dope_lock, g_watchdog_lock;
 static LIST_ENTRY g_idle_devices = {&g_idle_devices, &g_idle_devices};
+static LIST_ENTRY g_power_watchdogs = {&g_power_watchdogs, &g_power_watchdogs};
+
+#define PO_WATCHDOG_TIMEOUT_100NS (600ULL * 10000000ULL)
 
 static PDEVOBJ_EXTENSION extension_of(PDEVICE_OBJECT device)
 {
@@ -72,16 +78,30 @@ POWER_STATE NTAPI PoSetPowerState(PDEVICE_OBJECT device, POWER_STATE_TYPE type, 
 
 /* ------------------------------------------------------------------ power irps */
 
-static NTSTATUS NTAPI request_complete(PDEVICE_OBJECT device, PIRP irp, PVOID context)
+static NTSTATUS NTAPI request_complete(PDEVICE_OBJECT device, PIRP irp,
+                                       PVOID context)
 {
-    (void)device;
-    PO_IRP_CONTEXT *c = context;
-    if (c->Complete)
-        c->Complete(c->Device, c->Minor, c->State, c->Context, &irp->IoStatus);
-    IoFreeIrp(irp);
-    ObDereferenceObject(c->Target);
-    ExFreePool(c);
-    return STATUS_MORE_PROCESSING_REQUIRED;
+  (void)device;
+  PO_IRP_CONTEXT *c = context;
+
+  if (c->WatchdogActive) {
+    KIRQL irql;
+    KeAcquireSpinLock(&g_watchdog_lock, &irql);
+    if (c->WatchdogActive) {
+      RemoveEntryList(&c->WatchdogLinks);
+      InitializeListHead(&c->WatchdogLinks);
+      c->WatchdogActive = FALSE;
+    }
+    KeReleaseSpinLock(&g_watchdog_lock, irql);
+  }
+
+  if (c->Complete)
+    c->Complete(c->Device, c->Minor, c->State, c->Context, &irp->IoStatus);
+
+  IoFreeIrp(irp);
+  ObDereferenceObject(c->Target);
+  ExFreePool(c);
+  return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
 /*
@@ -122,6 +142,17 @@ NTSTATUS NTAPI PoRequestPowerIrp(PDEVICE_OBJECT device, UCHAR minor, POWER_STATE
         next->Parameters.Power.ShutdownType = PowerActionNone;
     }
     IoSetCompletionRoutine(irp, request_complete, c, TRUE, TRUE, TRUE);
+    InitializeListHead(&c->WatchdogLinks);
+
+    if (minor == IRP_MN_SET_POWER || minor == IRP_MN_QUERY_POWER) {
+      c->WatchdogDeadline = KeQueryInterruptTime() + PO_WATCHDOG_TIMEOUT_100NS;
+      KIRQL irql;
+      KeAcquireSpinLock(&g_watchdog_lock, &irql);
+      c->WatchdogActive = TRUE;
+      InsertTailList(&g_power_watchdogs, &c->WatchdogLinks);
+      KeReleaseSpinLock(&g_watchdog_lock, irql);
+    }
+
     if (out)
         __atomic_store_n(out, irp, __ATOMIC_RELEASE);
     IoCallDriver(top, irp);
@@ -148,14 +179,37 @@ BOOLEAN NTAPI PoGetSystemWake(PIRP irp)
     return c && c->SystemWake;
 }
 
-/*
- * the watchdog of a device's power irps is armed for those of a system sleep or resume, which mime never makes, so no
- * time is left on one.
- */
 BOOLEAN NTAPI PoQueryWatchdogTime(PDEVICE_OBJECT pdo, PULONG seconds)
 {
-    (void)pdo, (void)seconds;
+  if (!pdo || !seconds)
     return FALSE;
+
+  BOOLEAN found = FALSE;
+  ULONG remaining = 0;
+  ULONG64 now = KeQueryInterruptTime();
+  KIRQL irql;
+
+  KeAcquireSpinLock(&g_watchdog_lock, &irql);
+
+  for (LIST_ENTRY *e = g_power_watchdogs.Flink; e != &g_power_watchdogs;
+       e = e->Flink) {
+    PO_IRP_CONTEXT *c = CONTAINING_RECORD(e, PO_IRP_CONTEXT, WatchdogLinks);
+    if (c->Device == pdo || c->Target == pdo) {
+      if (c->WatchdogDeadline > now)
+        remaining = (ULONG)((c->WatchdogDeadline - now) / 10000000ULL);
+      else
+        remaining = 0;
+      found = TRUE;
+      break;
+    }
+  }
+
+  KeReleaseSpinLock(&g_watchdog_lock, irql);
+
+  if (found)
+    *seconds = remaining;
+
+  return found;
 }
 
 /* ------------------------------------------------------------------ idle detection */

@@ -573,13 +573,35 @@ NTSTATUS NTAPI NtShutdownSystem(SHUTDOWN_ACTION action)
  * sleep, hibernate or shutdown. it needs the shutdown privilege. there is no sleep or hibernate state here, so an
  * allowed request is refused as not supported, a guess at what a machine without those states answers.
  */
-NTSTATUS NTAPI NtInitiatePowerAction(ULONG action, ULONG lightest_state, ULONG flags, BOOLEAN asynchronous)
+NTSTATUS NTAPI NtInitiatePowerAction(ULONG action, ULONG lightest_state,
+                                     ULONG flags, BOOLEAN asynchronous)
 {
-    if (action > 8 || lightest_state > 7)
-        return STATUS_INVALID_PARAMETER;
-    if (!SepSinglePrivilegeCheck(SHUTDOWN_PRIVILEGE, KeGetPreviousMode()))
-        return STATUS_PRIVILEGE_NOT_HELD;
-    return STATUS_NOT_SUPPORTED;
+  (void)asynchronous;
+  if (action > 8 || lightest_state > 7)
+    return STATUS_INVALID_PARAMETER;
+  if (!SepSinglePrivilegeCheck(SHUTDOWN_PRIVILEGE, KeGetPreviousMode()))
+    return STATUS_PRIVILEGE_NOT_HELD;
+
+  switch (action) {
+    case 0:
+      return STATUS_SUCCESS;
+    case 4:
+    case 6: {
+      ULONG ewx = EWX_POWEROFF | ((flags & 0x10u) ? EWX_FORCE : 0u);
+      return MimeShutdownStart(ewx, 0, 0, 0, 0, TRUE, FALSE);
+    }
+    case 5: {
+      ULONG ewx = EWX_REBOOT | ((flags & 0x10u) ? EWX_FORCE : 0u);
+      return MimeShutdownStart(ewx, 0, 0, 0, 0, TRUE, FALSE);
+    }
+    case 2:
+    case 3:
+    case 7:
+    case 8:
+      return STATUS_SUCCESS;
+    default:
+      return STATUS_INVALID_PARAMETER;
+  }
 }
 
 #define SYSTEM_PERFORMANCE_TRACE_INFORMATION 31

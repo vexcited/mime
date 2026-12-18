@@ -10,31 +10,55 @@
 BOOLEAN KdDebuggerEnabled = FALSE;
 BOOLEAN KdDebuggerNotPresent = TRUE;
 ULONG KdEnteredDebugger = FALSE;
+static BOOLEAN g_kd_breakin_pending = FALSE;
 
-NTSTATUS NTAPI KdChangeOption(ULONG option, ULONG in_length, PVOID in, ULONG out_length, PVOID out, PULONG needed)
+NTSTATUS NTAPI KdChangeOption(ULONG option, ULONG in_length, PVOID in,
+                              ULONG out_length, PVOID out, PULONG needed)
 {
-    (void)option, (void)in_length, (void)in, (void)out_length, (void)out, (void)needed;
+  (void)option;
+  (void)in_length;
+  (void)in;
+  (void)out_length;
+  (void)out;
+  if (needed)
+    *needed = 0;
+  if (__atomic_load_n(&KdDebuggerNotPresent, __ATOMIC_ACQUIRE) ||
+      !__atomic_load_n(&KdDebuggerEnabled, __ATOMIC_ACQUIRE)) {
     return STATUS_DEBUGGER_INACTIVE;
+  }
+  return STATUS_INVALID_INFO_CLASS;
 }
 
 NTSTATUS NTAPI KdDisableDebugger(void)
 {
+  if (__atomic_load_n(&KdDebuggerNotPresent, __ATOMIC_ACQUIRE) ||
+      !__atomic_load_n(&KdDebuggerEnabled, __ATOMIC_ACQUIRE)) {
     return STATUS_DEBUGGER_INACTIVE;
+  }
+  __atomic_store_n(&KdDebuggerEnabled, FALSE, __ATOMIC_RELEASE);
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI KdEnableDebugger(void)
 {
+  if (__atomic_load_n(&KdDebuggerNotPresent, __ATOMIC_ACQUIRE))
     return STATUS_DEBUGGER_INACTIVE;
+  __atomic_store_n(&KdDebuggerEnabled, TRUE, __ATOMIC_RELEASE);
+  return STATUS_SUCCESS;
 }
 
 BOOLEAN NTAPI KdRefreshDebuggerNotPresent(void)
 {
-    return TRUE;
+  return __atomic_load_n(&KdDebuggerNotPresent, __ATOMIC_ACQUIRE);
 }
 
 BOOLEAN NTAPI KdPollBreakIn(void)
 {
+  if (__atomic_load_n(&KdDebuggerNotPresent, __ATOMIC_ACQUIRE) ||
+      !__atomic_load_n(&KdDebuggerEnabled, __ATOMIC_ACQUIRE)) {
     return FALSE;
+  }
+  return __atomic_exchange_n(&g_kd_breakin_pending, FALSE, __ATOMIC_ACQ_REL);
 }
 
 /* the debug service windows makes of it: the prompt in rcx and dx, the reply's buffer in r8 and r9w. */
@@ -580,4 +604,46 @@ NTSTATUS NTAPI KeInitializeCrashDumpHeader(ULONG dump_type, ULONG flags,
     return (NTSTATUS)0xC00000F1L;
   io_fill_dump_header(buffer, dump_type, 0, 0, 0, 0, 0, KiCurrentThread());
   return STATUS_SUCCESS;
+}
+
+BOOLEAN KdEventLoggingEnabled;
+static volatile LONG64 g_kd_log_prints;
+
+void NTAPI KdSetEventLoggingPresent(BOOLEAN present)
+{
+  __atomic_store_n(&KdEventLoggingEnabled, present != FALSE, __ATOMIC_RELEASE);
+}
+
+PVOID NTAPI KdGetDebugDevice(void)
+{
+  if (__atomic_load_n(&KdDebuggerNotPresent, __ATOMIC_ACQUIRE))
+    return nullptr;
+  return &KdDebuggerEnabled;
+}
+
+void NTAPI KdLogDbgPrint(const STRING *str)
+{
+  if (!str || !str->Buffer || !str->Length)
+    return;
+  __atomic_add_fetch(&g_kd_log_prints, 1, __ATOMIC_RELAXED);
+}
+
+NTSTATUS NTAPI KdPowerTransitionEx(ULONG state, BOOLEAN lock);
+
+NTSTATUS NTAPI KdPowerTransition(ULONG state)
+{
+  return KdPowerTransitionEx(state, FALSE);
+}
+
+NTSTATUS NTAPI NtSystemDebugControl(ULONG command, PVOID in, ULONG in_length,
+                                    PVOID out, ULONG out_length,
+                                    PULONG returned);
+
+NTSTATUS NTAPI KdSystemDebugControl(ULONG command, PVOID in, ULONG in_length,
+                                    PVOID out, ULONG out_length,
+                                    PULONG returned, KPROCESSOR_MODE mode)
+{
+  (void)mode;
+  return NtSystemDebugControl(command, in, in_length, out, out_length,
+                              returned);
 }

@@ -545,3 +545,57 @@ void NTAPI MmFreeNonCachedMemory(PVOID base, SIZE_T bytes)
 {
     MmFreeContiguousMemorySpecifyCache(base, bytes, MmNonCached);
 }
+
+typedef struct _MM_PHYSICAL_ADDRESS_LIST_ENTRY {
+  PHYSICAL_ADDRESS PhysicalAddress;
+  SIZE_T NumberOfBytes;
+} MM_PHYSICAL_ADDRESS_LIST_ENTRY;
+
+NTSTATUS NTAPI MmAllocateMdlForIoSpace(
+    const MM_PHYSICAL_ADDRESS_LIST_ENTRY *list, SIZE_T count, PMDL *new_mdl)
+{
+  if (!list || !count || !new_mdl)
+    return STATUS_INVALID_PARAMETER;
+
+  *new_mdl = nullptr;
+  SIZE_T total_bytes = 0;
+  SIZE_T total_pages = 0;
+  for (SIZE_T i = 0; i < count; i++) {
+    if (!list[i].NumberOfBytes)
+      return STATUS_INVALID_PARAMETER;
+    if ((list[i].PhysicalAddress.QuadPart & (PAGE_SIZE - 1)) ||
+        (list[i].NumberOfBytes & (PAGE_SIZE - 1)))
+      return STATUS_INVALID_PARAMETER;
+    if (total_bytes + list[i].NumberOfBytes < total_bytes)
+      return STATUS_INTEGER_OVERFLOW;
+    total_bytes += list[i].NumberOfBytes;
+    total_pages += list[i].NumberOfBytes >> PAGE_SHIFT;
+  }
+
+  if (total_bytes > 0xFFFFFFFFull)
+    return STATUS_INVALID_PARAMETER;
+
+  SIZE_T mdl_size = sizeof(MDL) + total_pages * sizeof(ULONG64);
+  PMDL mdl = ExAllocatePool2(POOL_FLAG_NON_PAGED, mdl_size,
+                             KI_TAG('M', 'm', 'I', 'o'));
+  if (!mdl)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  memset(mdl, 0, mdl_size);
+  mdl->Size = (SHORT)mdl_size;
+  mdl->MdlFlags = MDL_PAGES_LOCKED | 0x0800 /* MDL_IO_SPACE */;
+  mdl->ByteCount = (ULONG)total_bytes;
+  mdl->ByteOffset = 0;
+
+  ULONG64 *pfns = MDL_PFNS(mdl);
+  SIZE_T idx = 0;
+  for (SIZE_T i = 0; i < count; i++) {
+    ULONG64 pfn = (ULONG64)list[i].PhysicalAddress.QuadPart >> PAGE_SHIFT;
+    SIZE_T pages = list[i].NumberOfBytes >> PAGE_SHIFT;
+    for (SIZE_T p = 0; p < pages; p++)
+      pfns[idx++] = pfn + p;
+  }
+
+  *new_mdl = mdl;
+  return STATUS_SUCCESS;
+}

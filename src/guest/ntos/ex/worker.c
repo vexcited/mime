@@ -108,7 +108,12 @@ void NTAPI IoInitializeWorkItem(PVOID io_object, PIO_WORKITEM item)
 
 void NTAPI IoUninitializeWorkItem(PIO_WORKITEM item)
 {
-    (void)item;
+  if (!item)
+    return;
+  item->IoObject = nullptr;
+  item->Routine = nullptr;
+  item->Context = nullptr;
+  item->Extended = FALSE;
 }
 
 PIO_WORKITEM NTAPI IoAllocateWorkItem(PDEVICE_OBJECT device)

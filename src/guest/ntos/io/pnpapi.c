@@ -437,22 +437,176 @@ NTSTATUS NTAPI IoReportTargetDeviceChangeAsynchronous(PDEVICE_OBJECT pdo,
   return STATUS_INVALID_DEVICE_REQUEST_;
 }
 
-NTSTATUS NTAPI IoGetDeviceInterfacePropertyData(PUNICODE_STRING link, const void *key, ULONG lcid, ULONG flags,
-                                                ULONG size, PVOID data, PULONG required, PULONG type)
+typedef struct _IO_DEVPROPKEY {
+  GUID Fmtid;
+  ULONG Pid;
+} IO_DEVPROPKEY;
+
+typedef struct _IO_IFACE_PROP {
+  LIST_ENTRY Links;
+  UNICODE_STRING Link;
+  IO_DEVPROPKEY Key;
+  ULONG Lcid;
+  ULONG Type;
+  ULONG Size;
+  PUCHAR Data;
+} IO_IFACE_PROP;
+
+static LIST_ENTRY g_iface_props = {&g_iface_props, &g_iface_props};
+static EX_PUSH_LOCK g_iface_prop_lock;
+
+static IO_IFACE_PROP *find_iface_prop_locked(PCUNICODE_STRING link,
+                                             const IO_DEVPROPKEY *key,
+                                             ULONG lcid)
 {
-    return STATUS_OBJECT_NAME_NOT_FOUND;
+  for (PLIST_ENTRY e = g_iface_props.Flink; e != &g_iface_props; e = e->Flink) {
+    IO_IFACE_PROP *p = CONTAINING_RECORD(e, IO_IFACE_PROP, Links);
+    if (p->Lcid == lcid && p->Key.Pid == key->Pid &&
+        !memcmp(&p->Key.Fmtid, &key->Fmtid, sizeof(GUID)) &&
+        RtlEqualUnicodeString(&p->Link, link, TRUE))
+      return p;
+  }
+  return nullptr;
 }
 
-NTSTATUS NTAPI IoSetDeviceInterfacePropertyData(PUNICODE_STRING link, const void *key, ULONG lcid, ULONG flags,
-                                                ULONG type, ULONG size, PVOID data)
+NTSTATUS NTAPI IoGetDeviceInterfacePropertyData(PUNICODE_STRING link,
+                                                const void *key, ULONG lcid,
+                                                ULONG flags, ULONG size,
+                                                PVOID data, PULONG required,
+                                                PULONG type)
 {
-    return STATUS_OBJECT_NAME_NOT_FOUND;
+  (void)flags;
+  if (!link || !link->Buffer || !link->Length || !key || !required || !type)
+    return STATUS_INVALID_PARAMETER;
+
+  const IO_DEVPROPKEY *pk = (const IO_DEVPROPKEY *)key;
+  NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockShared(&g_iface_prop_lock);
+  IO_IFACE_PROP *p = find_iface_prop_locked(link, pk, lcid);
+  if (p) {
+    *required = p->Size;
+    *type = p->Type;
+    if (p->Size && (!data || size < p->Size)) {
+      status = STATUS_BUFFER_TOO_SMALL;
+    }
+    else {
+      if (p->Size && data)
+        memcpy(data, p->Data, p->Size);
+      status = STATUS_SUCCESS;
+    }
+  }
+  ExfReleasePushLockShared(&g_iface_prop_lock);
+  KeLeaveCriticalRegion();
+
+  return status;
 }
 
-/* HalGetDmaAdapter of a machine with no dma controller a driver may use. */
-PVOID NTAPI IoGetDmaAdapter(PDEVICE_OBJECT pdo, PVOID description, PULONG registers)
+NTSTATUS NTAPI IoSetDeviceInterfacePropertyData(PUNICODE_STRING link,
+                                                const void *key, ULONG lcid,
+                                                ULONG flags, ULONG type,
+                                                ULONG size, PVOID data)
 {
+  (void)flags;
+  if (!link || !link->Buffer || !link->Length || !key)
+    return STATUS_INVALID_PARAMETER;
+  if (size && !data)
+    return STATUS_INVALID_PARAMETER;
+
+  const IO_DEVPROPKEY *pk = (const IO_DEVPROPKEY *)key;
+
+  KeEnterCriticalRegion();
+  ExfAcquirePushLockExclusive(&g_iface_prop_lock);
+  IO_IFACE_PROP *p = find_iface_prop_locked(link, pk, lcid);
+
+  if (type == 0) {
+    if (p) {
+      RemoveEntryList(&p->Links);
+      if (p->Link.Buffer)
+        ExFreePool(p->Link.Buffer);
+      if (p->Data)
+        ExFreePool(p->Data);
+      ExFreePool(p);
+    }
+    ExfReleasePushLockExclusive(&g_iface_prop_lock);
+    KeLeaveCriticalRegion();
+    return STATUS_SUCCESS;
+  }
+
+  PUCHAR copy = nullptr;
+  if (size) {
+    copy = ExAllocatePool2(POOL_FLAG_PAGED, size, KI_TAG('I', 'o', 'P', 'd'));
+    if (!copy) {
+      ExfReleasePushLockExclusive(&g_iface_prop_lock);
+      KeLeaveCriticalRegion();
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memcpy(copy, data, size);
+  }
+
+  if (p) {
+    if (p->Data)
+      ExFreePool(p->Data);
+    p->Data = copy;
+    p->Size = size;
+    p->Type = type;
+  }
+  else {
+    p = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*p),
+                        KI_TAG('I', 'o', 'P', 'r'));
+    PWSTR name =
+        ExAllocatePool2(POOL_FLAG_PAGED, link->Length + sizeof(WCHAR),
+                        KI_TAG('I', 'o', 'P', 'n'));
+    if (!p || !name) {
+      if (p)
+        ExFreePool(p);
+      if (name)
+        ExFreePool(name);
+      if (copy)
+        ExFreePool(copy);
+      ExfReleasePushLockExclusive(&g_iface_prop_lock);
+      KeLeaveCriticalRegion();
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memset(p, 0, sizeof(*p));
+    memcpy(name, link->Buffer, link->Length);
+    name[link->Length / sizeof(WCHAR)] = 0;
+    p->Link.Buffer = name;
+    p->Link.Length = link->Length;
+    p->Link.MaximumLength = (USHORT)(link->Length + sizeof(WCHAR));
+    p->Key = *pk;
+    p->Lcid = lcid;
+    p->Type = type;
+    p->Size = size;
+    p->Data = copy;
+    InsertTailList(&g_iface_props, &p->Links);
+  }
+
+  ExfReleasePushLockExclusive(&g_iface_prop_lock);
+  KeLeaveCriticalRegion();
+  return STATUS_SUCCESS;
+}
+
+typedef PVOID(NTAPI *PHAL_GET_DMA_ADAPTER)(PDEVICE_OBJECT pdo,
+                                           PVOID description,
+                                           PULONG registers);
+
+extern struct {
+  ULONG Version;
+  PVOID Routines[25];
+} HalDispatchTable;
+
+PVOID NTAPI IoGetDmaAdapter(PDEVICE_OBJECT pdo, PVOID description,
+                            PULONG registers)
+{
+  if (!description || !registers)
     return nullptr;
+  *registers = 0;
+  PHAL_GET_DMA_ADAPTER fn = (PHAL_GET_DMA_ADAPTER)HalDispatchTable.Routines[16];
+  if (!fn)
+    return nullptr;
+  return fn(pdo, description, registers);
 }
 
 /* ---------------------------------------------------------------- driver keys */

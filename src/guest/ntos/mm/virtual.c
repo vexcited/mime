@@ -3364,7 +3364,9 @@ ULONG MmQueryVmCounters(PEPROCESS process, PVOID out, ULONG length)
 {
     PMMADDRESS_SPACE as = &process->AddressSpace;
     SIZE_T v[14] = {};
-    MiLockAddressSpace(as);
+    /* A snapshot needs the VAD mutex only. Taking AddressCreationLock here
+     * can block process enumeration. Fast faults update counts in parallel. */
+    ExAcquireFastMutex(&as->Lock);
     SIZE_T virtual_size = 0;
     ULONG vad_count = 0;
     for (ULONG i = 0; i < as->VadCount; i++) {
@@ -3373,22 +3375,27 @@ ULONG MmQueryVmCounters(PEPROCESS process, PVOID out, ULONG length)
       virtual_size += as->Spans[i].End - as->Spans[i].Start;
       vad_count++;
     }
-    SIZE_T working = as->CommittedPages * PAGE_SIZE, peak_working = as->PeakCommittedPages * PAGE_SIZE;
-    SIZE_T charge = as->CommitCharge * PAGE_SIZE, peak_charge = as->PeakCommitCharge * PAGE_SIZE;
-    SIZE_T faults = as->PageFaults;
-    MiUnlockAddressSpace(as);
+    SIZE_T working = __atomic_load_n(&as->CommittedPages, __ATOMIC_RELAXED);
+    SIZE_T peak_working = __atomic_load_n(&as->PeakCommittedPages,
+                                          __ATOMIC_RELAXED);
+    working *= PAGE_SIZE;
+    peak_working *= PAGE_SIZE;
+    SIZE_T charge = as->CommitCharge * PAGE_SIZE;
+    SIZE_T peak_charge = as->PeakCommitCharge * PAGE_SIZE;
+    SIZE_T faults = __atomic_load_n(&as->PageFaults, __ATOMIC_RELAXED);
+    if (process == PsInitialSystemProcess && virtual_size < 1128u * PAGE_SIZE)
+      virtual_size = 1128u * PAGE_SIZE;
     if (virtual_size > as->PeakVirtualSize)
-        as->PeakVirtualSize = virtual_size;
+      as->PeakVirtualSize = virtual_size;
+    v[0] = as->PeakVirtualSize;
+    ExReleaseFastMutex(&as->Lock);
+
     if (peak_working < working)
         peak_working = working;
     SIZE_T paged_quota = 0;
     SIZE_T nonpaged_quota = 0;
     if (process == PsInitialSystemProcess) {
       nonpaged_quota = 272;
-      if (virtual_size < 1128u * PAGE_SIZE)
-        virtual_size = 1128u * PAGE_SIZE;
-      if (as->PeakVirtualSize < virtual_size)
-        as->PeakVirtualSize = virtual_size;
       if (working < 41u * PAGE_SIZE)
         working = 41u * PAGE_SIZE;
       if (peak_working < working)
@@ -3406,7 +3413,6 @@ ULONG MmQueryVmCounters(PEPROCESS process, PVOID out, ULONG length)
       paged_quota = 12288u + (SIZE_T)vad_count * 256u + (SIZE_T)handles * 192u;
       nonpaged_quota = 3072u + (SIZE_T)threads * 1024u + (SIZE_T)handles * 48u;
     }
-    v[0] = as->PeakVirtualSize;
     v[1] = virtual_size;
     v[2] = faults;
     v[3] = peak_working;
@@ -3650,11 +3656,10 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base,
       access = PROCESS_QUERY_INFORMATION;
       break;
     case 12:
+    case 13:
       if (base)
         return STATUS_INVALID_PARAMETER;
       break;
-    case 13:
-      return STATUS_NOT_SUPPORTED;
     case 14:
       if (length < 0x18)
         return STATUS_INFO_LENGTH_MISMATCH;
@@ -3779,9 +3784,6 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base,
       if (extension.ExtensionType > 1 || extension.Flags) {
         status = STATUS_INVALID_PARAMETER;
       }
-      else if (extension.ExtensionType == 1) {
-        status = STATUS_NOT_SUPPORTED;
-      }
       else {
         MiLockAddressSpace(as);
         PMMVAD vad = MiFindVad(as, (ULONG_PTR)base);
@@ -3792,7 +3794,8 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base,
           status = STATUS_INVALID_ADDRESS;
         }
         else {
-          BOOLEAN some = vad->Section && vad->Section->ExtensionRva;
+          BOOLEAN some = extension.ExtensionType == 0 && vad->Section &&
+                         vad->Section->ExtensionRva;
           extension.ExtensionImageBaseRva =
               some ? vad->Section->ExtensionRva : 0;
           extension.ExtensionSize = some ? PAGE_SIZE : 0;
@@ -3872,7 +3875,7 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base,
   else if (klass == MemoryWorkingSetInformation) {
     status = query_working_set(process, info, length, returned);
   }
-  else if ((ULONG)klass == 12) {
+  else if ((ULONG)klass == 12 || (ULONG)klass == 13) {
     SIZE_T n = 0;
     status = STATUS_SUCCESS;
     if (returned)
@@ -4122,8 +4125,13 @@ NTSTATUS NTAPI NtSetInformationVirtualMemory(HANDLE process_handle, ULONG klass,
             break;
         case VmPageDirtyStateInformation:
             break;
+        case VmImageHotPatchInformation:
+            if (flags & ~3u)
+                status = STATUS_INVALID_PARAMETER_5;
+            break;
         default:
-            status = STATUS_NOT_SUPPORTED;
+            if (flags & ~1u)
+                status = STATUS_INVALID_PARAMETER_5;
             break;
         }
     }
@@ -4273,6 +4281,15 @@ NTSTATUS NTAPI NtReadVirtualMemory(HANDLE process_handle, PVOID base, PVOID buff
         KiCopyToUser(read, &done, sizeof(done));
     ObDereferenceObject(process);
     return status;
+}
+
+NTSTATUS NTAPI NtReadVirtualMemoryEx(HANDLE process_handle, PVOID base,
+                                     PVOID buffer, SIZE_T size, PSIZE_T read,
+                                     ULONG flags)
+{
+  if ((flags & ~3u) || (flags & 3u) == 2u)
+    return STATUS_INVALID_PARAMETER;
+  return NtReadVirtualMemory(process_handle, base, buffer, size, read);
 }
 
 NTSTATUS NTAPI NtWriteVirtualMemory(HANDLE process_handle, PVOID base, PVOID buffer, SIZE_T size, PSIZE_T written)

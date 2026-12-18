@@ -107,13 +107,68 @@ NTSTATUS NTAPI NtIsUILanguageComitted(void)
     return STATUS_SUCCESS;
 }
 
-/* no hot patch is known to a machine without the feature, whatever the class; the length it would return is 0. */
-NTSTATUS NTAPI NtManageHotPatch(ULONG klass, PVOID data, ULONG length, PULONG returned)
+NTSTATUS NTAPI NtManageHotPatch(ULONG klass, PVOID data, ULONG length,
+                                PULONG returned)
 {
-    ULONG none = 0;
-    if (!NT_SUCCESS(KiCopyToUser(returned, &none, sizeof(none))))
-        return STATUS_ACCESS_VIOLATION;
-    return STATUS_NOT_SUPPORTED;
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  ULONG out_len = 0;
+
+  if (klass > 10)
+    return STATUS_INVALID_INFO_CLASS;
+
+  if (returned && mode == UserMode) {
+    if (!NT_SUCCESS(KiCopyToUser(returned, &out_len, sizeof(out_len))))
+      return STATUS_ACCESS_VIOLATION;
+  }
+  else if (returned) {
+    *returned = 0;
+  }
+
+  switch (klass) {
+    case 2:
+    case 5:
+    case 6: {
+      struct {
+        ULONG Version;
+        ULONG PatchCount;
+      } hdr = {1, 0};
+      out_len = sizeof(hdr);
+      if (returned) {
+        if (mode == UserMode)
+          KiCopyToUser(returned, &out_len, sizeof(out_len));
+        else
+          *returned = out_len;
+      }
+      if (!data || length < sizeof(hdr))
+        return STATUS_BUFFER_TOO_SMALL;
+      if (mode == UserMode)
+        return KiCopyToUser(data, &hdr, sizeof(hdr));
+      memcpy(data, &hdr, sizeof(hdr));
+      return STATUS_SUCCESS;
+    }
+    case 8:
+      return STATUS_OBJECT_NAME_NOT_FOUND;
+    case 9: {
+      ULONG enabled = 0;
+      out_len = sizeof(enabled);
+      if (returned) {
+        if (mode == UserMode)
+          KiCopyToUser(returned, &out_len, sizeof(out_len));
+        else
+          *returned = out_len;
+      }
+      if (!data || length < sizeof(enabled))
+        return STATUS_BUFFER_TOO_SMALL;
+      if (mode == UserMode)
+        return KiCopyToUser(data, &enabled, sizeof(enabled));
+      memcpy(data, &enabled, sizeof(enabled));
+      return STATUS_SUCCESS;
+    }
+    default:
+      if (!data || !length)
+        return STATUS_INVALID_PARAMETER;
+      return STATUS_PRIVILEGE_NOT_HELD;
+  }
 }
 
 /* ------------------------------------------------------------------ the languages of the interface */

@@ -89,7 +89,8 @@ PEX_RUNDOWN_REF_CACHE_AWARE NTAPI ExAllocateCacheAwareRundownProtection(POOL_TYP
 
 SIZE_T NTAPI ExSizeOfRundownProtectionCacheAware(void)
 {
-    return sizeof(EX_RUNDOWN_REF_CACHE_AWARE);
+  ULONG cpus = KeNumberProcessors ? (ULONG)KeNumberProcessors : 1u;
+  return sizeof(EX_RUNDOWN_REF_CACHE_AWARE) + (SIZE_T)cpus * 64u;
 }
 
 void NTAPI ExInitializeRundownProtectionCacheAware(PEX_RUNDOWN_REF_CACHE_AWARE ref, SIZE_T size)
@@ -97,6 +98,23 @@ void NTAPI ExInitializeRundownProtectionCacheAware(PEX_RUNDOWN_REF_CACHE_AWARE r
     (void)size;
     ref->Ref.Count = 0;
     ref->Owned = 0;
+}
+
+void NTAPI ExInitializeRundownProtectionCacheAwareEx(
+    PEX_RUNDOWN_REF_CACHE_AWARE ref, SIZE_T size, ULONG flags)
+{
+  (void)flags;
+  if (!ref || size < sizeof(EX_RUNDOWN_REF_CACHE_AWARE))
+    return;
+  ref->Ref.Count = 0;
+  ref->Owned = 0;
+}
+
+void NTAPI ExCleanupRundownProtectionCacheAware(PEX_RUNDOWN_REF_CACHE_AWARE ref)
+{
+  if (!ref)
+    return;
+  __atomic_store_n(&ref->Ref.Count, RUNDOWN_ACTIVE, __ATOMIC_RELEASE);
 }
 
 void NTAPI ExFreeCacheAwareRundownProtection(PEX_RUNDOWN_REF_CACHE_AWARE ref)

@@ -15,10 +15,17 @@
 #define STATUS_DRIVER_NOT_LOADED_ ((NTSTATUS)0xC0000263L)
 #define REG_BINARY_ 3
 
-NTSTATUS NTAPI MmCreateSection(PVOID *out, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, PLARGE_INTEGER size,
-                               ULONG protect, ULONG allocation, HANDLE file_handle, PFILE_OBJECT file);
-NTSTATUS NTAPI ZwUpdateWnfStateData(const ULONG64 *name, const VOID *buffer, ULONG length, const GUID *type,
-                                    const VOID *scope, ULONG change_stamp, ULONG check_stamp);
+NTSTATUS NTAPI MmCreateSection(PVOID *out, ACCESS_MASK access,
+                               POBJECT_ATTRIBUTES attributes,
+                               PLARGE_INTEGER size, ULONG protect,
+                               ULONG allocation, HANDLE file_handle,
+                               PFILE_OBJECT file);
+NTSTATUS NTAPI ZwUpdateWnfStateData(const ULONG64 *name, const VOID *buffer,
+                                    ULONG length, const GUID *type,
+                                    const VOID *scope, ULONG change_stamp,
+                                    ULONG check_stamp);
+NTKERNELAPI PVOID NTAPI IoAllocateErrorLogEntry(PVOID object, UCHAR size);
+NTKERNELAPI void NTAPI IoWriteErrorLogEntry(PVOID packet);
 
 /*
  * a file system control from the kernel to the stack of a file object, its buffers as the method of the code wants
@@ -140,16 +147,44 @@ void NTAPI FsRtlPostPagingFileStackOverflow(PVOID context, PKEVENT event, PVOID 
     post_stack_overflow(context, event, routine);
 }
 
-/* mime's paging file belongs to the host, so no file object of the guest's file systems is one. */
+#define FO_STREAM_FILE_ 0x00000100u
+#define FO_TEMPORARY_FILE_ 0x00008000u
+
 BOOLEAN NTAPI FsRtlIsSystemPagingFile(PFILE_OBJECT file)
 {
+  if (!file)
     return FALSE;
+
+  if (file->Flags & (FO_STREAM_FILE_ | FO_TEMPORARY_FILE_))
+    return FALSE;
+
+  PFSRTL_COMMON_FCB_HEADER header = file->FsContext;
+  if (!header)
+    return FALSE;
+
+  return (header->Flags2 & FSRTL_FLAG2_IS_PAGING_FILE) != 0;
 }
 
-/* a range of physical pages a mapping still holds after its file let go of them; mime's file systems keep none. */
 BOOLEAN NTAPI FsRtlIsExtentDangling(ULONG64 page, ULONG64 count)
 {
+  if (!count)
     return FALSE;
+
+  ULONG64 end = page + count;
+  if (end < page)
+    return TRUE;
+
+  KUSER_SHARED_DATA *k = SharedUserData;
+  if (k) {
+    ULONG64 max_pages = k->FullNumberOfPhysicalPages;
+    if (!max_pages)
+      max_pages = k->NumberOfPhysicalPages;
+
+    if (max_pages && (page >= max_pages || end > max_pages))
+      return TRUE;
+  }
+
+  return FALSE;
 }
 
 /* the filter manager's table of routines, given once it loads. */
@@ -279,11 +314,76 @@ NTSTATUS NTAPI FsRtlDisallowLegacyFilterOnDevice(PDEVICE_OBJECT device)
     return STATUS_SUCCESS;
 }
 
-/* a lost delayed write is worth an event in the system log; the cache's own writes report theirs. */
-NTSTATUS NTAPI FsRtlLogCcFlushError(PUNICODE_STRING name, PDEVICE_OBJECT device, PSECTION_OBJECT_POINTERS pointers,
+#define IO_LOST_DELAYED_WRITE_ ((NTSTATUS)0x80040032L)
+#define IO_LOST_DELAYED_WRITE_NETWORK_DISCONNECTED_ ((NTSTATUS)0x8004008CL)
+#define IO_LOST_DELAYED_WRITE_NETWORK_SERVER_ERROR_ ((NTSTATUS)0x8004008DL)
+#define IO_LOST_DELAYED_WRITE_NETWORK_LOCAL_DISK_ERROR_ ((NTSTATUS)0x8004008EL)
+#define STATUS_MEDIA_WRITE_PROTECTED_ ((NTSTATUS)0xC00000A2L)
+#define STATUS_BAD_NETWORK_NAME_ ((NTSTATUS)0xC00000CCL)
+#define STATUS_DEVICE_NOT_CONNECTED_ ((NTSTATUS)0xC000009DL)
+#define STATUS_DISK_FULL_ ((NTSTATUS)0xC000007FL)
+
+static volatile LONG g_cc_flush_error_count;
+static volatile NTSTATUS g_cc_flush_last_error;
+
+NTSTATUS NTAPI FsRtlLogCcFlushError(PUNICODE_STRING name,
+                                    PDEVICE_OBJECT device,
+                                    PSECTION_OBJECT_POINTERS pointers,
                                     NTSTATUS error, ULONG flags)
 {
-    return STATUS_SUCCESS;
+  (void)pointers;
+  if (!device)
+    return STATUS_INVALID_PARAMETER;
+
+  __atomic_add_fetch(&g_cc_flush_error_count, 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_cc_flush_last_error, error, __ATOMIC_RELEASE);
+
+  NTSTATUS log_code = IO_LOST_DELAYED_WRITE_;
+  if (error == STATUS_BAD_NETWORK_NAME_ ||
+      error == STATUS_DEVICE_NOT_CONNECTED_) {
+    log_code = IO_LOST_DELAYED_WRITE_NETWORK_DISCONNECTED_;
+  }
+  else if (error == STATUS_MEDIA_WRITE_PROTECTED_ ||
+           error == STATUS_DISK_FULL_) {
+    log_code = IO_LOST_DELAYED_WRITE_NETWORK_LOCAL_DISK_ERROR_;
+  }
+  else if (flags & 1u) {
+    log_code = IO_LOST_DELAYED_WRITE_NETWORK_SERVER_ERROR_;
+  }
+
+  ULONG str_bytes = 0;
+  if (name && name->Buffer && name->Length) {
+    str_bytes = name->Length;
+    ULONG max_str = 0xF0u - sizeof(IO_ERROR_LOG_PACKET) - sizeof(WCHAR);
+    if (str_bytes > max_str)
+      str_bytes = max_str & ~1u;
+  }
+
+  ULONG packet_size = sizeof(IO_ERROR_LOG_PACKET) +
+                      (str_bytes ? str_bytes + sizeof(WCHAR) : 0);
+  if (packet_size > 0xF0u)
+    packet_size = 0xF0u;
+
+  PIO_ERROR_LOG_PACKET packet =
+    IoAllocateErrorLogEntry(device, (UCHAR)packet_size);
+  if (!packet)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  memset(packet, 0, packet_size);
+  packet->ErrorCode = log_code;
+  packet->FinalStatus = error;
+  packet->UniqueErrorValue = flags;
+
+  if (str_bytes) {
+    packet->NumberOfStrings = 1;
+    packet->StringOffset = sizeof(IO_ERROR_LOG_PACKET);
+    PUCHAR dst = (PUCHAR)packet + packet->StringOffset;
+    memcpy(dst, name->Buffer, str_bytes);
+    *(PWCHAR)(dst + str_bytes) = 0;
+  }
+
+  IoWriteErrorLogEntry(packet);
+  return STATUS_SUCCESS;
 }
 
 /*
@@ -393,74 +493,548 @@ NTSTATUS NTAPI FsRtlCreateSectionForDataScan(PHANDLE handle, PVOID *object, PLAR
     return STATUS_SUCCESS;
 }
 
-/* the bytes a file system moved for the processor's and the process's disk counters, which mime does not keep. */
+static volatile ULONG64 g_system_disk_read_bytes;
+static volatile ULONG64 g_system_disk_write_bytes;
+
 void NTAPI FsRtlUpdateDiskCounters(ULONG64 read, ULONG64 written)
 {
+#ifdef __x86_64__
+  PKPRCB prcb = KeGetCurrentPrcb();
+  if (read)
+    __atomic_add_fetch((volatile ULONG64 *)((PUCHAR)prcb + 0x8F80), read,
+                       __ATOMIC_RELAXED);
+  if (written)
+    __atomic_add_fetch((volatile ULONG64 *)((PUCHAR)prcb + 0x8F88), written,
+                       __ATOMIC_RELAXED);
+#endif
+  if (read)
+    __atomic_add_fetch(&g_system_disk_read_bytes, read, __ATOMIC_RELAXED);
+  if (written)
+    __atomic_add_fetch(&g_system_disk_write_bytes, written, __ATOMIC_RELAXED);
 }
 
-void NTAPI PsUpdateDiskCounters(PEPROCESS process, ULONG64 read, ULONG64 written, ULONG reads, ULONG writes,
+void NTAPI PsUpdateDiskCounters(PEPROCESS process, ULONG64 read,
+                                ULONG64 written, ULONG reads, ULONG writes,
                                 ULONG flushes)
 {
+  if (!process)
+    return;
+
+  if (reads)
+    __atomic_add_fetch(&process->IoCounts[0], (LONG64)reads, __ATOMIC_RELAXED);
+  if (writes)
+    __atomic_add_fetch(&process->IoCounts[1], (LONG64)writes, __ATOMIC_RELAXED);
+  if (flushes)
+    __atomic_add_fetch(&process->IoCounts[2], (LONG64)flushes,
+                       __ATOMIC_RELAXED);
+  if (read)
+    __atomic_add_fetch(&process->IoCounts[3], (LONG64)read, __ATOMIC_RELAXED);
+  if (written)
+    __atomic_add_fetch(&process->IoCounts[4], (LONG64)written,
+                       __ATOMIC_RELAXED);
 }
 
-/*
- * the change log of data deduplication. it is on unless the DedupChange key turns it off, and what it logs are
- * events of its provider, which no session of mime enables.
- */
-NTSTATUS NTAPI FsRtlDedupChangeInit(PVOID *handle, ULONG a, ULONG b, BOOLEAN c, PVOID d)
+#define DEDUP_TAG KI_TAG('F', 's', 'D', 'd')
+#define DEDUP_MAGIC KI_TAG('D', 'd', 'C', 'l')
+#define DEDUP_RING_CAPACITY 32
+
+typedef struct _DEDUP_CHANGE_RECORD {
+  ULONG64 Offset;
+  ULONG64 Length;
+  ULONG64 Timestamp;
+  PVOID FileId;
+  GUID Volume;
+  BOOLEAN OverwriteOrFree;
+} DEDUP_CHANGE_RECORD;
+
+typedef struct _DEDUP_CHANGE_CONTEXT {
+  ULONG Magic;
+  ULONG Flags;
+  LIST_ENTRY Links;
+  KSPIN_LOCK Lock;
+  GUID Volume;
+  ULONG WriteCount;
+  ULONG OverwriteCount;
+  ULONG64 TotalBytes;
+  ULONG Head;
+  ULONG Count;
+  DEDUP_CHANGE_RECORD *Ring;
+} DEDUP_CHANGE_CONTEXT;
+
+static KSPIN_LOCK g_dedup_lock;
+static LIST_ENTRY g_dedup_list = {&g_dedup_list, &g_dedup_list};
+
+NTSTATUS NTAPI FsRtlDedupChangeInit(PVOID *handle, ULONG a, ULONG b,
+                                    BOOLEAN c, PVOID d)
 {
-    *handle = nullptr;
-    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\DedupChange");
-    UNICODE_STRING value = RTL_CONSTANT_STRING(L"Enabled");
-    OBJECT_ATTRIBUTES oa;
-    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
-    HANDLE key;
-    if (NT_SUCCESS(ZwOpenKey(&key, 0x20019 /* KEY_READ */, &oa))) {
-        UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
-        ULONG got;
-        PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
-        NTSTATUS status = ZwQueryValueKey(key, &value, KeyValuePartialInformation, buffer, sizeof(buffer), &got);
-        ZwClose(key);
-        if (NT_SUCCESS(status) && info->DataLength >= sizeof(ULONG) && !*(PULONG)info->Data)
-            return STATUS_UNSUCCESSFUL;
+  (void)a;
+  (void)b;
+  (void)c;
+  if (!handle)
+    return STATUS_INVALID_PARAMETER;
+
+  *handle = nullptr;
+  UNICODE_STRING path = RTL_CONSTANT_STRING(
+    L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\DedupChange"
+  );
+  UNICODE_STRING value = RTL_CONSTANT_STRING(L"Enabled");
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &path,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr,
+                             nullptr);
+  HANDLE key;
+  if (NT_SUCCESS(ZwOpenKey(&key, 0x20019, &oa))) {
+    UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    ULONG got;
+    PKEY_VALUE_PARTIAL_INFORMATION info =
+      (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
+    NTSTATUS status = ZwQueryValueKey(key, &value, KeyValuePartialInformation,
+                                      buffer, sizeof(buffer), &got);
+    ZwClose(key);
+    if (NT_SUCCESS(status) && info->DataLength >= sizeof(ULONG) &&
+        !*(PULONG)info->Data) {
+      return STATUS_UNSUCCESSFUL;
     }
-    return STATUS_SUCCESS;
+  }
+
+  DEDUP_CHANGE_CONTEXT *ctx =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ctx), DEDUP_TAG);
+  if (!ctx)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  ctx->Ring = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, DEDUP_RING_CAPACITY * sizeof(DEDUP_CHANGE_RECORD),
+    DEDUP_TAG
+  );
+  if (!ctx->Ring) {
+    ExFreePoolWithTag(ctx, DEDUP_TAG);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  ctx->Magic = DEDUP_MAGIC;
+  ctx->Flags = a;
+  KeInitializeSpinLock(&ctx->Lock);
+  if (d)
+    ctx->Volume = *(const GUID *)d;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_dedup_lock, &irql);
+  InsertTailList(&g_dedup_list, &ctx->Links);
+  KeReleaseSpinLock(&g_dedup_lock, irql);
+
+  *handle = ctx;
+  return STATUS_SUCCESS;
 }
 
-void NTAPI FsRtlDedupChangeUninit(PVOID handle, const GUID *volume, PVOID context)
+void NTAPI FsRtlDedupChangeUninit(PVOID handle, const GUID *volume,
+                                  PVOID context)
 {
-}
+  (void)context;
+  DEDUP_CHANGE_CONTEXT *target = nullptr;
+  KIRQL irql;
 
-NTSTATUS NTAPI FsRtlDedupChangeLogWrite(PVOID handle, ULONG64 offset, ULONG length, PVOID file_id, const GUID *volume)
-{
-    return STATUS_SUCCESS;
-}
+  KeAcquireSpinLock(&g_dedup_lock, &irql);
 
-NTSTATUS NTAPI FsRtlDedupChangeLogOverwriteOrFree(PVOID handle, ULONG64 offset, ULONG64 length, const GUID *volume)
-{
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS NTAPI FsRtlOplockFsctrlEx(PVOID oplock, PIRP irp, ULONG open_count, ULONG flags);
-
-/*
- * the oplocks a filter above the file system keeps for its own streams: the same requests and checks with the
- * filter's flags, and mime grants no oplock to break.
- */
-NTSTATUS NTAPI FsRtlUpperOplockFsctrl(PVOID oplock, PIRP irp, ULONG open_count, ULONG flags)
-{
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
-    ULONG upper = ((flags & 6) << 12) | ((flags & 1) << 12);
-    if (stack->MajorFunction == IRP_MJ_CREATE) {
-        ULONG options = stack->Parameters.Create.Options;
-        if (((options & 0x100000) && !(upper & 0x4000)) || ((options & 0x10000) && !(upper & 0x2000)))
-            return (NTSTATUS)0xC00000E2L; /* STATUS_OPLOCK_NOT_GRANTED. */
+  if (handle) {
+    DEDUP_CHANGE_CONTEXT *ctx = handle;
+    if (ctx->Magic == DEDUP_MAGIC) {
+      RemoveEntryList(&ctx->Links);
+      ctx->Magic = 0;
+      target = ctx;
     }
-    return FsRtlOplockFsctrlEx(oplock, irp, open_count, upper);
+  }
+  else if (volume) {
+    for (PLIST_ENTRY l = g_dedup_list.Flink; l != &g_dedup_list;
+         l = l->Flink) {
+      DEDUP_CHANGE_CONTEXT *ctx =
+        CONTAINING_RECORD(l, DEDUP_CHANGE_CONTEXT, Links);
+      if (memcmp(&ctx->Volume, volume, sizeof(GUID)) == 0) {
+        RemoveEntryList(&ctx->Links);
+        ctx->Magic = 0;
+        target = ctx;
+        break;
+      }
+    }
+  }
+
+  KeReleaseSpinLock(&g_dedup_lock, irql);
+
+  if (target) {
+    if (target->Ring)
+      ExFreePoolWithTag(target->Ring, DEDUP_TAG);
+    ExFreePoolWithTag(target, DEDUP_TAG);
+  }
 }
 
-NTSTATUS NTAPI FsRtlCheckUpperOplock(PVOID oplock, ULONG new_state, PVOID context, PVOID wait_routine,
+static NTSTATUS dedup_record_change(PVOID handle, ULONG64 offset,
+                                    ULONG64 length, PVOID file_id,
+                                    const GUID *volume, BOOLEAN overwrite)
+{
+  if (!handle)
+    return STATUS_INVALID_PARAMETER;
+
+  DEDUP_CHANGE_CONTEXT *ctx = handle;
+  if (ctx->Magic != DEDUP_MAGIC)
+    return STATUS_INVALID_PARAMETER;
+
+  if (!length)
+    return STATUS_SUCCESS;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&ctx->Lock, &irql);
+
+  DEDUP_CHANGE_RECORD *rec = &ctx->Ring[ctx->Head];
+  rec->Offset = offset;
+  rec->Length = length;
+  rec->Timestamp = KeQueryInterruptTime();
+  rec->FileId = file_id;
+  if (volume)
+    rec->Volume = *volume;
+  else
+    rec->Volume = ctx->Volume;
+  rec->OverwriteOrFree = overwrite;
+
+  ctx->Head = (ctx->Head + 1u) % DEDUP_RING_CAPACITY;
+  if (ctx->Count < DEDUP_RING_CAPACITY)
+    ctx->Count++;
+
+  if (overwrite)
+    ctx->OverwriteCount++;
+  else
+    ctx->WriteCount++;
+
+  ctx->TotalBytes += length;
+  KeReleaseSpinLock(&ctx->Lock, irql);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI FsRtlDedupChangeLogWrite(PVOID handle, ULONG64 offset,
+                                        ULONG length, PVOID file_id,
+                                        const GUID *volume)
+{
+  return dedup_record_change(handle, offset, length, file_id, volume, FALSE);
+}
+
+NTSTATUS NTAPI FsRtlDedupChangeLogOverwriteOrFree(PVOID handle, ULONG64 offset,
+                                                  ULONG64 length,
+                                                  const GUID *volume)
+{
+  return dedup_record_change(handle, offset, length, nullptr, volume, TRUE);
+}
+
+NTSTATUS NTAPI FsRtlOplockFsctrlEx(PVOID oplock, PIRP irp, ULONG open_count,
+                                   ULONG flags);
+NTSTATUS NTAPI FsRtlOplockBreakToNoneEx(PVOID oplock, PIRP irp, ULONG flags,
+                                        PVOID context, PVOID wait_routine,
+                                        PVOID prepost_routine);
+NTSTATUS NTAPI FsRtlOplockBreakH(PVOID oplock, PIRP irp, ULONG flags,
+                                 PVOID context, PVOID wait_routine,
+                                 PVOID prepost_routine);
+NTSTATUS NTAPI FsRtlCheckOplockEx2(PVOID oplock, PIRP irp, ULONG flags,
+                                   ULONG flags2, PVOID context,
+                                   PVOID wait_routine, PVOID prepost_routine,
+                                   ULONG64 timeout, PVOID notify_context,
+                                   PVOID notify_routine);
+
+NTSTATUS NTAPI FsRtlUpperOplockFsctrl(PVOID oplock, PIRP irp, ULONG open_count,
+                                      ULONG flags)
+{
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  ULONG upper = ((flags & 6) << 12) | ((flags & 1) << 12);
+  if (stack->MajorFunction == IRP_MJ_CREATE) {
+    ULONG options = stack->Parameters.Create.Options;
+    if (((options & 0x100000) && !(upper & 0x4000)) ||
+        ((options & 0x10000) && !(upper & 0x2000))) {
+      return (NTSTATUS)0xC00000E2L;
+    }
+  }
+  return FsRtlOplockFsctrlEx(oplock, irp, open_count, upper);
+}
+
+NTSTATUS NTAPI FsRtlCheckUpperOplock(PVOID oplock, ULONG new_state,
+                                     PVOID context, PVOID wait_routine,
                                      PVOID prepost_routine, ULONG flags)
 {
+  if (!oplock || !*(PVOID *)oplock)
     return STATUS_SUCCESS;
+
+  if (new_state == 0 || !(new_state & 1u)) {
+    return FsRtlOplockBreakToNoneEx(oplock, nullptr, flags, context,
+                                    wait_routine, prepost_routine);
+  }
+
+  if (!(new_state & 2u)) {
+    return FsRtlOplockBreakH(oplock, nullptr, flags, context, wait_routine,
+                             prepost_routine);
+  }
+
+  if (!(new_state & 4u)) {
+    return FsRtlCheckOplockEx2(oplock, nullptr, flags, 0, context,
+                               wait_routine, prepost_routine, 0, nullptr,
+                               nullptr);
+  }
+
+  return STATUS_SUCCESS;
+}
+
+#define FSRTL_POOL_TAG_ KI_TAG('F', 'S', 'r', 't')
+#define FSRTL_RES_TAG_ KI_TAG('F', 'S', 'r', 'e')
+#define FSRTL_FNAME_TAG_ KI_TAG('F', 's', 'F', 'n')
+#define FSRTL_FNAME_MAGIC_ KI_TAG('F', 'N', 'a', 'm')
+#define FSRTL_RESOURCE_POOL_SIZE_ 16u
+#define FSCTL_GET_DIRECT_IMAGE_ORIGINAL_BASE_ 0x000903A4u
+#define IMAGE_FILE_MACHINE_I386_FS_ 0x014Cu
+#define IMAGE_FILE_MACHINE_ARMNT_FS_ 0x01C4u
+
+PVOID NTAPI ExAllocatePoolWithQuotaTag(POOL_TYPE type, SIZE_T size, ULONG tag);
+USHORT NTAPI PsWow64GetProcessMachine(PEPROCESS process);
+
+PVOID NTAPI FsRtlAllocatePoolWithTag(POOL_TYPE type, ULONG bytes, ULONG tag)
+{
+  PVOID ptr = ExAllocatePoolWithTag(type, bytes, tag);
+  if (!ptr)
+    ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES);
+  return ptr;
+}
+
+PVOID NTAPI FsRtlAllocatePool(POOL_TYPE type, ULONG bytes)
+{
+  return FsRtlAllocatePoolWithTag(type, bytes, FSRTL_POOL_TAG_);
+}
+
+PVOID NTAPI FsRtlAllocatePoolWithQuotaTag(POOL_TYPE type, ULONG bytes,
+                                          ULONG tag)
+{
+  PVOID ptr = ExAllocatePoolWithQuotaTag(type, bytes, tag);
+  if (!ptr)
+    ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES);
+  return ptr;
+}
+
+PVOID NTAPI FsRtlAllocatePoolWithQuota(POOL_TYPE type, ULONG bytes)
+{
+  return FsRtlAllocatePoolWithQuotaTag(type, bytes, FSRTL_POOL_TAG_);
+}
+
+static PERESOURCE volatile g_fsrtl_resources;
+static volatile ULONG g_fsrtl_resource_next;
+
+PERESOURCE NTAPI FsRtlAllocateResource(void)
+{
+  PERESOURCE pool = __atomic_load_n(&g_fsrtl_resources, __ATOMIC_ACQUIRE);
+  if (!pool) {
+    PERESOURCE fresh = ExAllocatePool2(
+      POOL_FLAG_NON_PAGED, FSRTL_RESOURCE_POOL_SIZE_ * sizeof(ERESOURCE),
+      FSRTL_RES_TAG_);
+    if (!fresh)
+      ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES);
+
+    for (ULONG i = 0; i < FSRTL_RESOURCE_POOL_SIZE_; i++)
+      ExInitializeResourceLite(&fresh[i]);
+
+    PERESOURCE expected = nullptr;
+    if (__atomic_compare_exchange_n(&g_fsrtl_resources, &expected, fresh,
+                                    FALSE, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+      pool = fresh;
+    }
+    else {
+      for (ULONG i = 0; i < FSRTL_RESOURCE_POOL_SIZE_; i++)
+        ExDeleteResourceLite(&fresh[i]);
+      ExFreePoolWithTag(fresh, FSRTL_RES_TAG_);
+      pool = expected;
+    }
+  }
+
+  ULONG idx = __atomic_fetch_add(&g_fsrtl_resource_next, 1, __ATOMIC_RELAXED);
+  return &pool[idx & (FSRTL_RESOURCE_POOL_SIZE_ - 1u)];
+}
+
+PLIST_ENTRY NTAPI FsRtlGetCurrentProcessLoaderList(void)
+{
+  PEPROCESS process = PsCurrentProcess();
+  if (!process)
+    return nullptr;
+
+  PPEB peb = process->Peb;
+  if (!peb)
+    return nullptr;
+
+  PPEB_LDR_DATA ldr = nullptr;
+  if (!NT_SUCCESS(KiCopyFromUser(&ldr, &peb->Ldr, sizeof(ldr))) || !ldr)
+    return nullptr;
+
+  return &ldr->InLoadOrderModuleList;
+}
+
+NTSTATUS NTAPI FsRtlGetDirectImageOriginalBase(PFILE_OBJECT file,
+                                               PULONGLONG original_base)
+{
+  if (!file || !original_base)
+    return STATUS_INVALID_PARAMETER;
+
+  *original_base = 0;
+  PDEVICE_OBJECT device = IoGetRelatedDeviceObject(file);
+  if (!device)
+    return STATUS_INVALID_DEVICE_REQUEST;
+
+  PIRP irp = IoAllocateIrp(device->StackSize, FALSE);
+  if (!irp)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  KEVENT done;
+  IO_STATUS_BLOCK iosb = {};
+  KeInitializeEvent(&done, NotificationEvent, FALSE);
+
+  irp->RequestorMode = KernelMode;
+  irp->AssociatedIrp.SystemBuffer = original_base;
+  irp->UserIosb = &iosb;
+  irp->UserEvent = &done;
+  irp->Tail.Overlay.Thread = PsGetCurrentThread();
+  irp->Tail.Overlay.OriginalFileObject = file;
+
+  PIO_STACK_LOCATION stack = IoGetNextIrpStackLocation(irp);
+  stack->MajorFunction = IRP_MJ_FILE_SYSTEM_CONTROL;
+  stack->MinorFunction = 0;
+  stack->FileObject = file;
+  stack->Parameters.DeviceIoControl.OutputBufferLength = sizeof(ULONG64);
+  stack->Parameters.DeviceIoControl.InputBufferLength = 0;
+  stack->Parameters.DeviceIoControl.IoControlCode =
+    FSCTL_GET_DIRECT_IMAGE_ORIGINAL_BASE_;
+
+  NTSTATUS status = IofCallDriver(device, irp);
+  if (status == STATUS_PENDING) {
+    KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
+    status = iosb.Status;
+  }
+
+  IoFreeIrp(irp);
+  return status;
+}
+
+typedef struct _FSRTL_NAME_INFO_BLOCK {
+  ULONG Magic;
+  ULONG Flags;
+  WCHAR Buffer[];
+} FSRTL_NAME_INFO_BLOCK;
+
+NTSTATUS NTAPI FsRtlGetFileNameInformation(PFILE_OBJECT file, ULONG options,
+                                           PUNICODE_STRING name_out,
+                                           PVOID *name_info)
+{
+  if (!file || !name_out || !name_info)
+    return STATUS_INVALID_PARAMETER;
+
+  *name_info = nullptr;
+  name_out->Length = 0;
+  name_out->MaximumLength = 0;
+  name_out->Buffer = nullptr;
+
+  UCHAR dev_raw[512];
+  UNICODE_STRING dev_name = {};
+  ULONG got = 0;
+  if (file->DeviceObject &&
+      NT_SUCCESS(ObQueryNameString(file->DeviceObject,
+                                   (POBJECT_NAME_INFORMATION)dev_raw,
+                                   sizeof(dev_raw), &got))) {
+    dev_name = ((POBJECT_NAME_INFORMATION)dev_raw)->Name;
+  }
+
+  ULONG dev_len = dev_name.Buffer ? dev_name.Length : 0;
+  ULONG file_len = file->FileName.Buffer ? file->FileName.Length : 0;
+  ULONG total = dev_len + file_len;
+  if (total > 0xFFF0u)
+    return STATUS_NAME_TOO_LONG;
+
+  FSRTL_NAME_INFO_BLOCK *block = ExAllocatePool2(
+    POOL_FLAG_PAGED, sizeof(*block) + total + sizeof(WCHAR), FSRTL_FNAME_TAG_);
+  if (!block)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  block->Magic = FSRTL_FNAME_MAGIC_;
+  block->Flags = options;
+  PUCHAR dst = (PUCHAR)block->Buffer;
+  if (dev_len) {
+    memcpy(dst, dev_name.Buffer, dev_len);
+    dst += dev_len;
+  }
+  if (file_len) {
+    memcpy(dst, file->FileName.Buffer, file_len);
+    dst += file_len;
+  }
+  *(PWCHAR)dst = 0;
+
+  name_out->Buffer = block->Buffer;
+  name_out->Length = (USHORT)total;
+  name_out->MaximumLength = (USHORT)(total + sizeof(WCHAR));
+  *name_info = block;
+  return STATUS_SUCCESS;
+}
+
+void NTAPI FsRtlReleaseFileNameInformation(PVOID name_info)
+{
+  if (!name_info)
+    return;
+
+  FSRTL_NAME_INFO_BLOCK *block = name_info;
+  if (block->Magic != FSRTL_FNAME_MAGIC_)
+    return;
+
+  block->Magic = 0;
+  ExFreePoolWithTag(block, FSRTL_FNAME_TAG_);
+}
+
+BOOLEAN NTAPI FsRtlIs32BitProcess(PEPROCESS process)
+{
+  if (!process)
+    return FALSE;
+
+  USHORT machine = PsWow64GetProcessMachine(process);
+  return machine == IMAGE_FILE_MACHINE_I386_FS_ ||
+         machine == IMAGE_FILE_MACHINE_ARMNT_FS_;
+}
+
+static NTSTATUS register_unc_common(PHANDLE handle, PCUNICODE_STRING name,
+                                    PDEVICE_OBJECT device, BOOLEAN need_device)
+{
+  if (!handle)
+    return STATUS_INVALID_PARAMETER;
+
+  *handle = (HANDLE)(LONG_PTR)-1;
+  if (!name || !name->Buffer || !name->Length || !name->MaximumLength)
+    return STATUS_INVALID_PARAMETER;
+  if (need_device && !device)
+    return STATUS_INVALID_PARAMETER;
+
+  UNICODE_STRING mup = RTL_CONSTANT_STRING(L"\\Device\\Mup");
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &mup,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                             nullptr, nullptr);
+  IO_STATUS_BLOCK iosb = {};
+  HANDLE h = nullptr;
+  NTSTATUS status = ZwCreateFile(&h, GENERIC_WRITE, &oa, &iosb, nullptr,
+                                 FILE_ATTRIBUTE_NORMAL, FILE_SHARE_WRITE,
+                                 FILE_OPEN, 0, nullptr, 0);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ZwClose(h);
+  return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS NTAPI FsRtlRegisterUncProvider(PHANDLE handle,
+                                        PCUNICODE_STRING device_name,
+                                        BOOLEAN mailslots_supported)
+{
+  (void)mailslots_supported;
+  return register_unc_common(handle, device_name, nullptr, FALSE);
+}
+
+NTSTATUS NTAPI FsRtlRegisterUncProviderEx(PHANDLE handle,
+                                          PCUNICODE_STRING device_name,
+                                          PDEVICE_OBJECT device, ULONG flags)
+{
+  (void)flags;
+  return register_unc_common(handle, device_name, device, TRUE);
 }

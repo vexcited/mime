@@ -1,19 +1,26 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
     AlpcCreateSecurityContext
+    AlpcGetHeaderSize
     AlpcGetMessageAttribute
     AlpcInitializeMessageAttribute
     BgkDisplayCharacter
     BgkGetConsoleState
+    BgkGetCursorState
     BgkSetCursor
+    CarCopyRuleViolationDetails
     CarCreateRuleViolationDetails
     CarDeleteRuleViolationDetails
     CarDeregisterRuleClassConfiguration
+    CarDeregisterRuleOverride
     CarInitializeRuleViolationDetails
+    CarQueryReportAction
+    CarQueryReportActionForTriage
     CarRegisterDefaultRuleClassConfiguration
     CarRegisterRuleClassConfiguration
     CarRegisterRuleOverride
     CarReportDifPluginRuleViolation
+    CarSetCustomIdInRuleOverride
     CarSetCustomRuleIdRange
     CcAddDirtyPagesToExternalCache
     CcAsyncCopyRead
@@ -29,6 +36,7 @@ EXPORTS
     CcErrorCallbackRoutine
     CcFastCopyRead
     CcFastCopyWrite
+    CcFastMdlReadWait DATA
     CcFlushCache
     CcFlushCacheToLsn
     CcGetCachedDirtyPageCountForFile
@@ -36,6 +44,8 @@ EXPORTS
     CcGetFileObjectFromBcb
     CcGetFileObjectFromSectionPtrs
     CcGetFileObjectFromSectionPtrsRef
+    CcGetFlushedValidData
+    CcGetLsnForFileObject
     CcGetNumberOfMappedPages
     CcInitializeCacheMap
     CcInitializeCacheMapEx
@@ -58,6 +68,7 @@ EXPORTS
     CcRemapBcb
     CcRepinBcb
     CcScheduleReadAhead
+    CcScheduleReadAheadEx
     CcSetAdditionalCacheAttributes
     CcSetAdditionalCacheAttributesEx
     CcSetBcbOwnerPointer
@@ -71,6 +82,7 @@ EXPORTS
     CcSetParallelFlushFile
     CcSetReadAheadGranularity
     CcSetReadAheadGranularityEx
+    CcTestControl
     CcUninitializeCacheMap
     CcUnmapFileOffsetFromSystemCache
     CcUnpinData
@@ -79,6 +91,7 @@ EXPORTS
     CcUnregisterExternalCache
     CcWaitForCurrentLazyWriterActivity
     CcZeroData
+    CcZeroDataOnDisk
     CmCallbackGetKeyObjectID
     CmCallbackGetKeyObjectIDEx
     CmCallbackReleaseKeyObjectIDEx
@@ -102,6 +115,8 @@ EXPORTS
     DbgQueryDebugFilterState
     DbgSetDebugFilterState
     DbgSetDebugPrintCallback
+    DbgkLkmdRegisterCallback
+    DbgkLkmdUnregisterCallback
     DbgkWerCaptureLiveKernelDump
     DbgkWerCaptureLiveKernelDump2
     DifEnumeratePluginData
@@ -118,9 +133,14 @@ EXPORTS
     DifRegisterPlugin
     DifUtilDbgPrint
     EmClientQueryRuleState
+    EmClientRuleDeregisterNotification
     EmClientRuleEvaluate
+    EmClientRuleRegisterNotification
     EmProviderDeregister
+    EmProviderDeregisterEntry
     EmProviderRegister
+    EmProviderRegisterEntry
+    EmpProviderRegister
     EtwActivityIdControl
     EtwEnableTrace
     EtwEventEnabled
@@ -132,7 +152,9 @@ EXPORTS
     EtwTelemetryCoverageReport
     EtwUnregister
     EtwWrite
+    EtwWriteEndScenario
     EtwWriteEx
+    EtwWriteStartScenario
     EtwWriteString
     EtwWriteTransfer
     EtwpDisableStackWalkApc
@@ -164,6 +186,7 @@ EXPORTS
     ExAcquireSpinLockShared
     ExAcquireSpinLockSharedAtDpcLevel
     ExActivationObjectType DATA
+    ExAllocateAutoExpandPushLock
     ExAllocateCacheAwarePushLock
     ExAllocateCacheAwareRundownProtection
     ExAllocateFromLookasideListEx
@@ -176,18 +199,21 @@ EXPORTS
     ExAllocatePoolWithQuotaTag
     ExAllocatePoolWithTag
     ExAllocatePoolWithTagPriority
-    ExAllocatePoolZero
     ExAllocateTimer
     ExBlockOnAddressPushLock
+    ExBlockPushLock
     ExCancelDpcEventWait
     ExCancelTimer
     ExCleanupAutoExpandPushLock
+    ExCleanupRundownProtectionCacheAware
     ExCompositionObjectType DATA
     ExConvertExclusiveToSharedLite
     ExConvertFastResourceExclusiveToShared
+    ExConvertPushLockExclusiveToShared
     ExCoreMessagingObjectType DATA
     ExCreateCallback
     ExCreateDpcEvent
+    ExCreatePool
     ExDeleteDpcEvent
     ExDeleteFastResource
     ExDeleteLookasideListEx
@@ -196,6 +222,7 @@ EXPORTS
     ExDeleteResourceLite
     ExDeleteTimer
     ExDesktopObjectType DATA
+    ExDestroyPool
     ExDisableResourceBoostLite
     ExDisownFastResource
     ExEnterCriticalRegionAndAcquireFastMutexUnsafe
@@ -207,8 +234,10 @@ EXPORTS
     ExEnumHandleTable
     ExEnumerateSystemFirmwareTables
     ExEventObjectType=ExEventType DATA
-    ExEventType DATA
+    ExExtendZone
+    ExFetchLicenseData
     ExFlushLookasideListEx
+    ExFreeAutoExpandPushLock
     ExFreeCacheAwarePushLock
     ExFreeCacheAwareRundownProtection
     ExFreePool
@@ -222,11 +251,13 @@ EXPORTS
     ExGetExclusiveWaiterCount
     ExGetFirmwareEnvironmentVariable
     ExGetFirmwareType
+    ExGetLicenseTamperState
     ExGetPreviousMode
+    ExGetPrmInterface
     ExGetSharedWaiterCount
     ExGetSystemFirmwareTable
-    ExInitialize
     ExInitializeAutoExpandPushLock
+    ExInitializeDeviceAts
     ExInitializeFastMutex
     ExInitializeFastOwnerEntry
     ExInitializeFastResource
@@ -235,15 +266,15 @@ EXPORTS
     ExInitializeLookasideListEx
     ExInitializeNPagedLookasideList
     ExInitializePagedLookasideList
-    ExInitializePool
     ExInitializePushLock
     ExInitializeResourceLite
     ExInitializeResourceLite2
     ExInitializeRundownProtection
     ExInitializeRundownProtectionCacheAware
-    ExInitializeTimeZone
+    ExInitializeZone
     ExInterlockedAddLargeInteger
     ExInterlockedAddUlong
+    ExInterlockedExtendZone
     ExInterlockedInsertHeadList
     ExInterlockedInsertTailList
     ExInterlockedPopEntryList
@@ -259,21 +290,22 @@ EXPORTS
     ExIsSoftBoot
     ExLocalTimeToSystemTime
     ExMoveFastResourceOwnershipWithFlags
-    ExMutantType DATA
     ExNotifyBootDeviceRemoval
     ExNotifyCallback
     ExQueryDepthSList
     ExQueryFastCacheDevLicense
-    ExQueryPoolUsage
+    ExQueryPoolBlockSize
     ExQueryTimerResolution
     ExQueryWnfStateData
     ExQueueDpcEventWait
     ExQueueWorkItem
     ExRaiseAccessViolation
     ExRaiseDatatypeMisalignment
+    ExRaiseException
     ExRaiseHardError
     ExRaiseStatus
     ExRawInputManagerObjectType DATA
+    ExRcuFreePool
     ExReInitializeRundownProtection
     ExReInitializeRundownProtectionCacheAware
     ExRealTimeIsUniversal
@@ -312,26 +344,30 @@ EXPORTS
     ExReleaseSpinLockExclusiveFromDpcLevel
     ExReleaseSpinLockShared
     ExReleaseSpinLockSharedFromDpcLevel
-    ExReleaseTimerResolution
     ExRundownCompleted
     ExRundownCompletedCacheAware
+    ExSecurePoolUpdate
+    ExSecurePoolValidate
     ExSemaphoreObjectType=ExSemaphoreType DATA
-    ExSemaphoreType DATA
     ExSetFirmwareEnvironmentVariable
+    ExSetLicenseTamperState
     ExSetResourceOwnerPointer
     ExSetResourceOwnerPointerEx
     ExSetTimer
     ExSetTimerResolution
     ExShareAddressSpaceWithDevice
     ExShareSystemAddressSpaceWithDevice
+    ExSizeOfAutoExpandPushLock
     ExSizeOfRundownProtectionCacheAware
     ExStopSharingAddressSpaceWithDevice
     ExStopSharingSystemAddressSpaceWithDevice
     ExSubscribeWnfStateChange
+    ExSvmBeginDeviceReset
+    ExSvmFinalizeDeviceReset
     ExSystemExceptionFilter
     ExSystemTimeToLocalTime
+    ExTimedWaitForUnblockPushLock
     ExTimerObjectType=ExTimerType DATA
-    ExTimerType DATA
     ExTryAcquireAutoExpandPushLockExclusive
     ExTryAcquireAutoExpandPushLockShared
     ExTryAcquirePushLockExclusiveEx
@@ -354,7 +390,7 @@ EXPORTS
     ExVerifySuite
     ExWaitForRundownProtectionRelease
     ExWaitForRundownProtectionReleaseCacheAware
-    ExWaitHandles
+    ExWaitForUnblockPushLock
     ExWaitHandlesAndObject
     ExWindowStationObjectType DATA
     ExfAcquirePushLockExclusive
@@ -362,34 +398,17 @@ EXPORTS
     ExfReleasePushLock
     ExfReleasePushLockExclusive
     ExfReleasePushLockShared
+    ExfTryAcquirePushLockShared
+    ExfTryToWakePushLock
     ExfUnblockPushLock
+    ExpInitializeRunLevel0
+    ExpInitializeStateSeparationPhase0
+    ExpInitializeStateSeparationPhase1
+    ExpInitializeStateSeparationPhase2
     ExpInterlockedFlushSList
     ExpInterlockedPopEntrySList
     ExpInterlockedPushEntrySList
     FirstEntrySList
-    FsAttrBegin
-    FsAttrChanged
-    FsAttrHostChange
-    FsAttrInitialize
-    FsAttrIsHostWatch
-    FsAttrKeep
-    FsAttrLookup
-    FsCacheClose
-    FsCacheGetWindow
-    FsCacheInitialize
-    FsCacheInvalidate
-    FsCacheMapPrivate
-    FsCacheOpen
-    FsCacheRead
-    FsCacheUnmapPrivate
-    FsCacheWindowLost
-    FsNotifyCancel
-    FsNotifyCleanup
-    FsNotifyHostInterrupt
-    FsNotifyHostStart
-    FsNotifyInitialize
-    FsNotifyRename
-    FsNotifyReport
     FsRtlAcknowledgeEcp
     FsRtlAcquireEofLock
     FsRtlAcquireFileExclusive
@@ -405,6 +424,11 @@ EXPORTS
     FsRtlAllocateExtraCreateParameterFromLookasideList
     FsRtlAllocateExtraCreateParameterList
     FsRtlAllocateFileLock
+    FsRtlAllocatePool
+    FsRtlAllocatePoolWithQuota
+    FsRtlAllocatePoolWithQuotaTag
+    FsRtlAllocatePoolWithTag
+    FsRtlAllocateResource
     FsRtlAreNamesEqual
     FsRtlAreThereCurrentOrInProgressFileLocks
     FsRtlAreThereWaitingFileLocks
@@ -454,8 +478,11 @@ EXPORTS
     FsRtlFreeExtraCreateParameter
     FsRtlFreeExtraCreateParameterList
     FsRtlFreeFileLock
+    FsRtlGetCurrentProcessLoaderList
+    FsRtlGetDirectImageOriginalBase
     FsRtlGetEcpListFromIrp
     FsRtlGetFileExtents
+    FsRtlGetFileNameInformation
     FsRtlGetFileSize
     FsRtlGetIoAtEof
     FsRtlGetNextBaseMcbEntry
@@ -491,6 +518,8 @@ EXPORTS
     FsRtlInsertPerFileContextWithReserve
     FsRtlInsertPerFileObjectContext
     FsRtlInsertPerStreamContext
+    FsRtlIs32BitProcess
+    FsRtlIsDaxVolume
     FsRtlIsDbcsInExpression
     FsRtlIsEcpAcknowledged
     FsRtlIsEcpFromUserMode
@@ -536,6 +565,7 @@ EXPORTS
     FsRtlNotifyFilterChangeDirectory
     FsRtlNotifyFilterChangeDirectoryLite
     FsRtlNotifyFilterReportChange
+    FsRtlNotifyFilterReportChangeLite
     FsRtlNotifyFilterReportChangeLiteEx
     FsRtlNotifyFullChangeDirectory
     FsRtlNotifyFullReportChange
@@ -567,14 +597,18 @@ EXPORTS
     FsRtlPrivateLock
     FsRtlProcessFileLock
     FsRtlQueryCachedVdl
+    FsRtlQueryInformationFile
     FsRtlQueryKernelEaFile
     FsRtlQueryMaximumVirtualDiskNestingLevel
     FsRtlRegisterFileSystemFilterCallbacks
     FsRtlRegisterFltMgrCalls
     FsRtlRegisterMupCalls
+    FsRtlRegisterUncProvider
+    FsRtlRegisterUncProviderEx
     FsRtlRegisterUncProviderEx2
     FsRtlReleaseEofLock
     FsRtlReleaseFile
+    FsRtlReleaseFileNameInformation
     FsRtlReleaseHeaderMutex
     FsRtlRemoveBaseMcbEntry
     FsRtlRemoveDotsFromPath
@@ -593,6 +627,7 @@ EXPORTS
     FsRtlSetKernelEaFile
     FsRtlSplitBaseMcb
     FsRtlSplitLargeMcb
+    FsRtlSyncVolumes
     FsRtlTeardownPerFileContexts
     FsRtlTeardownPerStreamContexts
     FsRtlTruncateBaseMcb
@@ -608,79 +643,110 @@ EXPORTS
     FsRtlUpperOplockFsctrl
     FsRtlValidateReparsePointBuffer
     FsRtlVolumeDeviceToCorrelationId
-    FsWbAnyMapped
-    FsWbClose
-    FsWbFlushAll
-    FsWbInitialize
-    FsWbIsMapped
-    FsWbMapped
-    FsWbNameLock
-    FsWbNameUnlock
-    FsWbOpen
-    FsWbSync
-    FsWbSyncOthers
-    FsWbSyncPath
-    FsWbWrite
     HalAcpiGetTableEx
+    HalAcquireDisplayOwnership
+    HalAdjustResourceList
     HalAllProcessorsStarted
+    HalAllocateAdapterChannel
+    HalAllocateCommonBuffer
+    HalAllocateCrashDumpRegisters
     HalAllocateHardwareCounters
-    HalArmTimer
+    HalAssignSlotResources
     HalBootInfo DATA
+    HalBugCheckSystem
+    HalCalibratePerformanceCounter
+    HalClearSoftwareInterrupt
     HalConvertDeviceIdtToIrql
-    HalCounterToHns
-    HalDisarmTimer
+    HalDisableInterrupt
     HalDispatchTable DATA
-    HalEndOfInterrupt
+    HalDisplayString
+    HalDmaAllocateCrashDumpRegistersEx
+    HalDmaFreeCrashDumpRegistersEx
+    HalEnableInterrupt
     HalEnumerateEnvironmentVariablesEx
+    HalEnumerateProcessors
     HalExamineMBR
+    HalFlushCommonBuffer
+    HalFreeCommonBuffer
     HalFreeHardwareCounters
+    HalGetAdapter
     HalGetBusData
     HalGetBusDataByOffset
+    HalGetEnvironmentVariable
     HalGetEnvironmentVariableEx
+    HalGetInterruptTargetInformation
+    HalGetInterruptVector
+    HalGetMemoryCachingRequirements
+    HalGetMessageRoutingInfo
     HalGetProcessorIdByNtNumber
-    HalHnsToCounter
-    HalHypercall
-    HalHypercallUnlocked
-    HalInitialize
-    HalInitializeArch
+    HalGetVectorInput
+    HalHandleMcheck
+    HalHandleNMI
+    HalInitSystem
+    HalInitializeBios
+    HalInitializeOnResume
     HalInitializeProcessor
     HalIsHyperThreadingEnabled
-    HalIsRomPhysical
-    HalLog
+    HalMakeBeep
     HalMimeGetBootInfo @1 NONAME
     HalMimeGetGpuEvent @2 NONAME
     HalMimeGetInputEvent @3 NONAME
     HalMimeHypercall @4 NONAME
     HalMimeHypercallUnlocked @5 NONAME
-    HalPanic
-    HalPhysicalOf
-    HalPhysmap
+    HalPerformEndOfInterrupt
     HalPrivateDispatchTable DATA
+    HalProcessorIdle
+    HalQueryDisplayParameters
+    HalQueryEnvironmentVariableInfoEx
     HalQueryMaximumProcessorCount
-    HalReadCounter
-    HalRomEntry
-    HalRomFind
-    HalRomPhysical
-    HalSendFlushIpi
-    HalSendIpi
-    HalSendIpiMask
+    HalQueryRealTimeClock
+    HalReadDmaCounter
+    HalRegisterDynamicProcessor
+    HalRegisterErrataCallbacks
+    HalReportResourceUsage
+    HalRequestClockInterrupt
+    HalRequestIpi
+    HalRequestIpiSpecifyVector
+    HalRequestSoftwareInterrupt
+    HalReturnToFirmware
     HalSendNMI
+    HalSendSoftwareInterrupt
     HalSetBusData
     HalSetBusDataByOffset
+    HalSetDisplayParameters
+    HalSetEnvironmentVariable
+    HalSetEnvironmentVariableEx
+    HalSetProfileInterval
+    HalSetRealTimeClock
+    HalStartDynamicProcessor
+    HalStartNextProcessor
+    HalStartProfileInterrupt
+    HalStopProfileInterrupt
+    HalSystemVectorDispatchEntry
     HalTranslateBusAddress
+    HalWheaUpdateCmciPolicy
     HeadlessDispatch
+    HviGetHardwareFeatures
+    HviGetHypervisorFeatures
+    HviIsAnyHypervisorPresent
+    HviIsHypervisorVendorMicrosoft
+    HvlGetApicIdFromLpIndex
     HvlGetLpIndexFromApicId
     HvlGetLpIndexFromProcessorIndex
     HvlInvokeFastExtendedHypercall
     HvlInvokeHypercall
     HvlIsSchedulerAssistAvailable
+    HvlLpReadMultipleMsr
+    HvlLpWriteMultipleMsr
     HvlMapDmaRanges
     HvlPerformEndOfInterrupt
     HvlQueryActiveHypervisorProcessorCount
     HvlQueryActiveProcessors
+    HvlQueryConnection
     HvlQueryHypervisorProcessorNodeNumber
     HvlQueryNumaDistance
     HvlQueryProcessorTopology
+    HvlQueryProcessorTopologyCount
     HvlQueryProcessorTopologyEx
     HvlQueryProcessorTopologyHighestId
     HvlQueryStartedProcessors
@@ -692,10 +758,20 @@ EXPORTS
     HvlUnregisterInterruptCallback
     HvlUnregisterWheaErrorNotification
     HvlUpdatePerformanceStateCountersForLp
+    InbvAcquireDisplayOwnership
     InbvCheckDisplayOwnership
+    InbvDisplayString
     InbvEnableBootDriver
+    InbvEnableDisplayString
+    InbvInstallDisplayStringFilter
+    InbvIsBootDriverInstalled
     InbvNotifyDisplayOwnershipChange
+    InbvNotifyDisplayOwnershipLost
+    InbvResetDisplay
+    InbvSetScrollRegion
+    InbvSetTextColor
     InbvSetVirtualFrameBuffer
+    InbvSolidColorFill
     InitSafeBootMode DATA
     InitializeSListHead
     InterlockedPushListSList
@@ -704,6 +780,7 @@ EXPORTS
     IoAcquireKsrPersistentMemoryEx
     IoAcquireRemoveLockEx
     IoAcquireVpbSpinLock
+    IoAdapterObjectType DATA
     IoAddBugcheckTriageThread
     IoAdjustStackSizeForRedirection
     IoAllocateAdapterChannel
@@ -718,6 +795,8 @@ EXPORTS
     IoAllocateWorkItem
     IoApplyPriorityInfoThread
     IoAssignResources
+    IoAttachDevice
+    IoAttachDeviceByPointer
     IoAttachDeviceToDeviceStack
     IoAttachDeviceToDeviceStackSafe
     IoBoostThreadIo
@@ -729,6 +808,7 @@ EXPORTS
     IoCancelFileOpen
     IoCancelIrp
     IoCancelMiniCompletionPacket
+    IoCheckDesiredAccess
     IoCheckEaBufferValidity
     IoCheckFileObjectOpenedAsCopyDestination
     IoCheckFileObjectOpenedAsCopySource
@@ -744,6 +824,7 @@ EXPORTS
     IoClearActivityIdThread
     IoClearAdapterCryptoEngineExtension
     IoClearFsTrackOffsetState
+    IoClearIrpExtraCreateParameter
     IoCompleteRequest=IofCompleteRequest
     IoCompletionObjectType DATA
     IoComputeRedirectionTrustLevel
@@ -754,6 +835,8 @@ EXPORTS
     IoCreateArcName
     IoCreateController
     IoCreateDevice
+    IoCreateDeviceSecure
+    IoCreateDisk
     IoCreateDriver
     IoCreateDriverProxyExtension
     IoCreateFile
@@ -781,17 +864,20 @@ EXPORTS
     IoDeleteDriver
     IoDeleteSymbolicLink
     IoDetachDevice
+    IoDeviceHandlerObjectSize DATA
+    IoDeviceHandlerObjectType DATA
     IoDeviceObjectType DATA
     IoDisconnectInterrupt
     IoDisconnectInterruptEx
     IoDriverObjectType DATA
     IoDriverProxyCreateHotSwappableWorkerThread
     IoDuplicateDependency
+    IoEnqueueIrp
     IoEnumerateDeviceObjectList
     IoEnumerateKsrPersistentMemoryEx
     IoEnumerateRegisteredFiltersList
+    IoFastQueryNetworkAttributes
     IoFileObjectType=IoFileObjectTypeObject DATA
-    IoFileObjectTypeObject DATA
     IoFlushAdapterBuffers
     IoForwardAndCatchIrp=IoForwardIrpSynchronously
     IoForwardIrpSynchronously
@@ -812,8 +898,10 @@ EXPORTS
     IoGetAttachedDevice
     IoGetAttachedDeviceReference
     IoGetBaseFileSystemDeviceObject
+    IoGetBootDiskInformation
     IoGetBootDiskInformationLite
     IoGetConfigurationInformation
+    IoGetContainerInformation
     IoGetCopyInformationExtension
     IoGetCurrentProcess
     IoGetDeviceAttachmentBaseRef
@@ -828,12 +916,11 @@ EXPORTS
     IoGetDeviceToVerify
     IoGetDiskDeviceObject
     IoGetDmaAdapter
+    IoGetDriverDirectory
     IoGetDriverObjectExtension
     IoGetDriverProxyEndpointWrapper
     IoGetDriverProxyFeatures
     IoGetFileObjectGenericMapping
-    IoGetFileWindow
-    IoGetFileWindowEx
     IoGetFsTrackOffsetState
     IoGetFsZeroingOffset
     IoGetGenericIrpExtension
@@ -846,12 +933,13 @@ EXPORTS
     IoGetIrpExtraCreateParameter=FsRtlGetEcpListFromIrp
     IoGetKsrPersistentMemoryBuffer
     IoGetLowerDeviceObject
+    IoGetOplockKeyContext
+    IoGetOplockKeyContextEx
     IoGetPagingIoPriority
     IoGetRelatedDeviceObject
     IoGetRequestorProcess
     IoGetRequestorProcessId
     IoGetRequestorSessionId
-    IoGetRomFile
     IoGetSfioStreamIdentifier
     IoGetShadowFileInformation
     IoGetSilo
@@ -861,7 +949,6 @@ EXPORTS
     IoGetTopLevelIrp
     IoGetTransactionParameterBlock
     IoIncrementKeepAliveCount
-    IoInitialize
     IoInitializeIrp
     IoInitializeIrpEx
     IoInitializeMiniCompletionPacket
@@ -874,9 +961,12 @@ EXPORTS
     IoIs32bitProcess
     IoIsActivityTracingEnabled
     IoIsFileObjectIgnoringSharing
+    IoIsFileOriginRemote
     IoIsInitiator32bitProcess
     IoIsOperationSynchronous
     IoIsSystemThread
+    IoIsValidIrpStatus
+    IoIsValidNameGraftingBuffer
     IoIsWdmVersionAvailable
     IoLoadCrashDumpDriver
     IoMakeAssociatedIrp
@@ -893,9 +983,9 @@ EXPORTS
     IoQueryDeviceDescription
     IoQueryFileDosDeviceName
     IoQueryFileInformation
-    IoQueryFileSize
     IoQueryFullDriverPath
     IoQueryInformationByName
+    IoQueryInterface
     IoQueryKsrPersistentMemorySize
     IoQueryKsrPersistentMemorySizeEx
     IoQueryVolumeInformation
@@ -905,32 +995,38 @@ EXPORTS
     IoQueueWorkItemToNode
     IoRaiseHardError
     IoRaiseInformationalHardError
-    IoReadFileObject
+    IoReadDiskSignature
+    IoReadOperationCount DATA
+    IoReadPartitionTable
     IoReadPartitionTableEx
+    IoReadTransferCount DATA
     IoRecordIoAttribution
     IoRegisterBootDriverCallback
     IoRegisterBootDriverReinitialization
+    IoRegisterContainerNotification
     IoRegisterDeviceInterface
     IoRegisterDriverProxyEndpoints
     IoRegisterDriverReinitialization
     IoRegisterFileSystem
     IoRegisterFsRegistrationChange
     IoRegisterFsRegistrationChangeMountAware
+    IoRegisterIoTracking
     IoRegisterLastChanceShutdownNotification
     IoRegisterPlugPlayNotification
     IoRegisterPriorityCallback
     IoRegisterShutdownNotification
     IoReleaseCancelSpinLock
-    IoReleaseFileWindow
     IoReleaseRemoveLockAndWaitEx
     IoReleaseRemoveLockEx
     IoReleaseVpbSpinLock
     IoRemoveIoCompletion
+    IoRemoveLinkShareAccess
     IoRemoveLinkShareAccessEx
     IoRemoveShareAccess
-    IoRenameFileObject
     IoReplaceFileObjectName
+    IoReplacePartitionUnit
     IoReportDetectedDevice
+    IoReportHalResourceUsage
     IoReportInterruptActive
     IoReportInterruptInactive
     IoReportResourceForDetection
@@ -956,6 +1052,7 @@ EXPORTS
     IoSetDeviceInterfaceState
     IoSetDevicePropertyData
     IoSetDeviceToVerify
+    IoSetFileObjectIgnoreSharing
     IoSetFileOrigin
     IoSetFsTrackOffsetState
     IoSetFsZeroingOffset
@@ -973,18 +1070,23 @@ EXPORTS
     IoSetIrpExtraCreateParameter
     IoSetLinkShareAccess
     IoSetMasterIrpStatus
+    IoSetPartitionInformation
+    IoSetPartitionInformationEx
     IoSetShadowFileInformation
     IoSetShareAccess
     IoSetShareAccessEx
     IoSetStartIoAttributes
+    IoSetSystemPartition
     IoSetThreadHardErrorMode
     IoSetTopLevelIrp
     IoSizeOfIrpEx
+    IoSizeofGenericIrpExtension
     IoSizeofWorkItem
     IoStartNextPacket
     IoStartNextPacketByKey
     IoStartPacket
     IoStartTimer
+    IoStatisticsLock DATA
     IoSteerInterrupt
     IoStopTimer
     IoSynchronousCallDriver
@@ -992,18 +1094,23 @@ EXPORTS
     IoTestDependency
     IoThreadToProcess
     IoTransferActivityId
+    IoTranslateBusAddress
     IoTryQueueWorkItem
     IoUninitializeWorkItem
     IoUnregisterBootDriverCallback
+    IoUnregisterContainerNotification
     IoUnregisterFileSystem
     IoUnregisterFsRegistrationChange
+    IoUnregisterIoTracking
     IoUnregisterPlugPlayNotification
     IoUnregisterPlugPlayNotificationEx
     IoUnregisterPriorityCallback
     IoUnregisterShutdownNotification
+    IoUpdateLinkShareAccess
     IoUpdateLinkShareAccessEx
     IoUpdateShareAccess
     IoValidateDeviceIoControlAccess
+    IoVerifyPartitionTable
     IoVerifyVolume
     IoVolumeDeviceNameToGuid
     IoVolumeDeviceNameToGuidPath
@@ -1011,8 +1118,10 @@ EXPORTS
     IoVolumeDeviceToGuid
     IoVolumeDeviceToGuidPath
     IoWMIAllocateInstanceIds
+    IoWMIDeviceObjectToInstanceName
     IoWMIDeviceObjectToProviderId
     IoWMIExecuteMethod
+    IoWMIHandleToInstanceName
     IoWMIOpenBlock
     IoWMIQueryAllData
     IoWMIQueryAllDataMultiple
@@ -1022,26 +1131,39 @@ EXPORTS
     IoWMISetNotificationCallback
     IoWMISetSingleInstance
     IoWMISetSingleItem
+    IoWMISuggestInstanceName
     IoWMIWriteEvent
     IoWithinStackLimits
     IoWriteErrorLogEntry
     IoWriteKsrPersistentMemory
+    IoWriteOperationCount DATA
+    IoWritePartitionTable
+    IoWritePartitionTableEx
+    IoWriteTransferCount DATA
     IofCallDriver
     IofCompleteRequest
     IofGetDriverProxyWrapperFromEndpoint
     KdAcquireDebuggerLock
     KdChangeOption
+    KdComPortInUse DATA
     KdDebuggerEnabled DATA
     KdDebuggerNotPresent DATA
     KdDeregisterPowerHandler
     KdDisableDebugger
     KdEnableDebugger
     KdEnteredDebugger DATA
+    KdEventLoggingEnabled DATA
+    KdGetDebugDevice
+    KdHvComPortInUse DATA
+    KdLogDbgPrint
     KdPollBreakIn
+    KdPowerTransition
     KdPowerTransitionEx
     KdRefreshDebuggerNotPresent
     KdRegisterPowerHandler
     KdReleaseDebuggerLock
+    KdSetEventLoggingPresent
+    KdSystemDebugControl
     KeAcquireGuardedMutex
     KeAcquireGuardedMutexUnsafe
     KeAcquireInStackQueuedSpinLock
@@ -1063,6 +1185,7 @@ EXPORTS
     KeAlertThread
     KeAllocateCalloutStack
     KeAllocateCalloutStackEx
+    KeAllocateProcessorProfileStructures
     KeAndAffinityEx
     KeAndAffinityEx2
     KeAndGroupAffinityEx
@@ -1077,8 +1200,10 @@ EXPORTS
     KeCheckProcessorAffinityEx
     KeCheckProcessorGroupAffinity
     KeClearEvent
+    KeClockInterruptNotify
     KeComplementAffinityEx
     KeComplementAffinityEx2
+    KeConnectInterruptForHal
     KeConvertAuxiliaryCounterToPerformanceCounter
     KeConvertPerformanceCounterToAuxiliaryCounter
     KeCopyAffinityEx
@@ -1086,35 +1211,49 @@ EXPORTS
     KeCountSetBitsAffinityEx
     KeCountSetBitsGroupAffinity
     KeDelayExecutionThread
+    KeDeregisterBoundCallback
     KeDeregisterBugCheckCallback
     KeDeregisterBugCheckReasonCallback
     KeDeregisterNmiCallback
     KeDeregisterProcessorChangeCallback
     KeDetachProcess
+    KeDispatchSecondaryInterrupt
+    KeDynamicPartitioningSupported DATA
     KeEnterCriticalRegion
     KeEnterGuardedRegion
+    KeEnterKernelDebugger
     KeEnumerateNextProcessor
     KeExpandKernelStackAndCallout
     KeExpandKernelStackAndCalloutEx
+    KeFindConfigurationEntry
+    KeFindConfigurationNextEntry
     KeFindFirstSetLeftAffinityEx
     KeFindFirstSetLeftGroupAffinity
     KeFindFirstSetRightAffinityEx
     KeFindFirstSetRightGroupAffinity
     KeFirstGroupAffinityEx
+    KeFlushCurrentTbImmediately
+    KeFlushEntireTb
     KeFlushIoBuffers
     KeFlushQueuedDpcs
+    KeFlushWriteBuffer
+    KeForceEnableNx
     KeFreeCalloutStack
     KeGenericCallDpc
+    KeGetClockOwner
+    KeGetClockTimerResolution
     KeGetCurrentIrql
     KeGetCurrentNodeNumber
-    KeGetCurrentProcessorNumber
     KeGetCurrentProcessorNumberEx
     KeGetCurrentThread
     KeGetEffectiveIrql
+    KeGetNextClockTickDuration
     KeGetPreviousMode
     KeGetProcessorIndexFromNumber
     KeGetProcessorNumberFromIndex
     KeGetRecommendedSharedDataAlignment
+    KeGetXSaveFeatureFlags
+    KeHwPolicyLocateResource
     KeInitializeAffinityEx
     KeInitializeAffinityEx2
     KeInitializeApc
@@ -1126,6 +1265,7 @@ EXPORTS
     KeInitializeEnumerationContextFromGroup
     KeInitializeEvent
     KeInitializeGuardedMutex
+    KeInitializeInterrupt
     KeInitializeMutant
     KeInitializeMutex
     KeInitializeQueue
@@ -1155,14 +1295,19 @@ EXPORTS
     KeIsSingleGroupAffinityEx
     KeIsSubsetAffinityEx
     KeIsWaitListEmpty
+    KeLastBranchMSR DATA
     KeLeaveCriticalRegion
     KeLeaveGuardedRegion
+    KeLoadMTRR
+    KeLoaderBlock DATA
     KeLowerIrql
+    KeNotifyProcessorFreezeSupported
     KeNumberProcessors DATA
     KeOrAffinityEx
     KeOrAffinityEx2
     KePrepareToDispatchVirtualProcessor
     KeProcessorGroupAffinity
+    KeProfileInterruptWithSource
     KePulseEvent
     KeQueryActiveGroupCount
     KeQueryActiveProcessorAffinity
@@ -1175,6 +1320,8 @@ EXPORTS
     KeQueryEffectivePriorityThread
     KeQueryGroupAffinity
     KeQueryGroupAffinityEx
+    KeQueryHardwareCounterConfiguration
+    KeQueryHeteroCpuPolicyThread
     KeQueryHighestNodeNumber
     KeQueryInterruptPartitionCount
     KeQueryInterruptPartitionInformation
@@ -1203,6 +1350,9 @@ EXPORTS
     KeQueryUnbiasedInterruptTimePrecise
     KeRaiseIrqlToDpcLevel
     KeRaiseUserException
+    KeRcuReadLock
+    KeRcuReadUnlock
+    KeRcuSynchronize
     KeReadStateEvent
     KeReadStateMutant
     KeReadStateMutex=KeReadStateMutant
@@ -1210,11 +1360,11 @@ EXPORTS
     KeReadStateSemaphore
     KeReadStateTimer
     KeReenterRetpolinedCode
+    KeRegisterBoundCallback
     KeRegisterBugCheckCallback
     KeRegisterBugCheckReasonCallback
     KeRegisterNmiCallback
     KeRegisterProcessorChangeCallback
-    KeRegisterSystemServices
     KeReinitializeAffinityEx
     KeReleaseGuardedMutex
     KeReleaseGuardedMutexUnsafe
@@ -1241,6 +1391,7 @@ EXPORTS
     KeRemoveQueueDpc
     KeRemoveQueueDpcEx
     KeRemoveQueueEx
+    KeRemoveSystemServiceTable
     KeReportCacheIncoherentDevice
     KeResetEvent
     KeRestoreExtendedProcessorState
@@ -1251,15 +1402,22 @@ EXPORTS
     KeRundownQueue
     KeSaveExtendedProcessorState
     KeSaveFloatingPointState
+    KeSaveStateForHibernate
     KeSetActualBasePriorityThread
     KeSetAffinityThread
     KeSetBasePriorityThread
     KeSetCoalescableTimer
+    KeSetDmaIoCoherency
     KeSetEvent
+    KeSetEventBoostPriority
+    KeSetHardwareCounterConfiguration
+    KeSetHeteroCpuPolicyThread
     KeSetIdealProcessorThread
     KeSetImportanceDpc
     KeSetKernelStackSwapEnable
+    KeSetLastBranchRecordInUse
     KeSetPriorityThread
+    KeSetProfileIrql
     KeSetSelectedCpuSetsThread
     KeSetSystemAffinityThread
     KeSetSystemAffinityThreadEx
@@ -1273,13 +1431,20 @@ EXPORTS
     KeSignalCallDpcDone
     KeSignalCallDpcSynchronize
     KeSizeOfAffinityEx
+    KeSrcuAllocate
+    KeSrcuFree
+    KeSrcuReadLock
+    KeSrcuReadUnlock
+    KeSrcuSynchronize
     KeStackAttachProcess
     KeStallExecutionProcessor
+    KeStallWhileFrozen
     KeStartDynamicProcessor
     KeSubtractAffinityEx
     KeSubtractAffinityEx2
     KeSweepLocalCaches
     KeSynchronizeExecution
+    KeSynchronizeTimeToQpc
     KeSystemFullyCacheCoherent
     KeTestAlertThread
     KeTestSpinLock
@@ -1294,18 +1459,48 @@ EXPORTS
     KeWaitForMultipleObjects
     KeWaitForMutexObject=KeWaitForSingleObject
     KeWaitForSingleObject
+    KeWriteProtectPAT
     KfRaiseIrql
     KiBugCheckData DATA
     KiCheckForKernelApcDelivery
+    KseQueryDeviceData
+    KseQueryDeviceDataList
     KseQueryDeviceFlags
     KseRegisterShim
     KseRegisterShimEx
+    KseSetDeviceFlags
     KseUnregisterShim
+    KsrClaimPersistedMemory
+    KsrCleanupPageDatabase
+    KsrEnumeratePersistedMemory
+    KsrFreePersistedMemory
+    KsrFreePersistedMemoryBlock
+    KsrGetFirmwareInformation
+    KsrGetMemoryBlockType
+    KsrInitPageDatabase
+    KsrInitSystem
+    KsrMdlToMemoryRuns
+    KsrPersistMemory
+    KsrPersistMemoryPartition
+    KsrPersistMemoryWithMetadata
+    KsrPersistMetadata
+    KsrQueryMetadata
+    KsrQueryPersistedMemoryPartition
+    KsrUnpersistMemoryPartition
     LdrAccessResource
+    LdrEnumResources
+    LdrFindResourceDirectory_U
+    LdrFindResourceEx_U
     LdrFindResource_U
     LdrResFindResource
+    LdrResFindResourceDirectory
     LdrResSearchResource
     LpcPortObjectType DATA
+    LpcReplyWaitReplyPort
+    LpcRequestPort
+    LpcRequestWaitReplyPort
+    LpcRequestWaitReplyPortEx
+    LpcSendWaitReceivePort
     LsaCallAuthenticationPackage
     LsaDeregisterLogonProcess
     LsaFreeReturnBuffer
@@ -1351,81 +1546,67 @@ EXPORTS
     MimeShutdownStart @39 NONAME
     MimeUserSid @40 NONAME
     Mm64BitPhysicalAddress DATA
-    MmAccessFault
     MmAddPhysicalMemory
+    MmAddVerifierSpecialThunks
+    MmAddVerifierThunks
     MmAdjustWorkingSetSize
     MmAdvanceMdl
-    MmAllocateContiguous
     MmAllocateContiguousMemory
+    MmAllocateContiguousMemoryEx
     MmAllocateContiguousMemorySpecifyCache
     MmAllocateContiguousNodeMemory
     MmAllocateContiguousPages
     MmAllocateContiguousPagesUnlocked
-    MmAllocateKernelStack
     MmAllocateMappingAddress
     MmAllocateMappingAddressEx
+    MmAllocateMdlForIoSpace
     MmAllocateMemoryRanges
     MmAllocateNodePagesForMdlEx
     MmAllocateNonCachedMemory
-    MmAllocatePage
-    MmAllocatePageNoZero
     MmAllocatePagesForMdl
     MmAllocatePagesForMdlEx
     MmAllocatePartitionNodePagesForMdlEx
-    MmAllocateSystemVa
-    MmAllocateZeroedPages
     MmAreMdlPagesCached
     MmBadPointer DATA
     MmBuildMdlForNonPagedPool
     MmCanFileBeTruncated
     MmChangeImageProtection
+    MmCommitSessionMappedView
+    MmConfigureGraphicsPtes
     MmCopyMemory
-    MmCopyToProcessFast
     MmCopyVirtualMemory
-    MmCreateAddressSpace
     MmCreateMdl
+    MmCreateMirror
     MmCreatePhysicalSection @20 NONAME
     MmCreateReservedSection
     MmCreateSection
     MmCreateSharedSection
-    MmDeleteAddressSpace
     MmDisableModifiedWriteOfSection
-    MmDiscardIdle
     MmDoesFileHaveUserWritableReferences
-    MmFastFault
     MmFlushImageSection
     MmForceSectionClosed
     MmForceSectionClosedEx
-    MmFreeContiguous
     MmFreeContiguousMemory
     MmFreeContiguousMemorySpecifyCache
     MmFreeContiguousPages
-    MmFreeKernelStack
     MmFreeMappingAddress
     MmFreeMemoryRanges
     MmFreeNonCachedMemory
-    MmFreePage
-    MmFreePages
     MmFreePagesFromMdl
     MmFreePagesFromMdlEx
-    MmFreePagesQuiet
-    MmFreeSystemVa
-    MmFreeZeroedPagesQuiet
-    MmGetCommitLimitPages
-    MmGetCommittedPages
-    MmGetFreePages
+    MmGetCacheAttribute
+    MmGetCacheAttributeEx
     MmGetMaximumFileSectionSize
-    MmGetPeakCommittedPages
+    MmGetPageBadStatus
     MmGetPhysicalAddress
     MmGetPhysicalMemoryRanges
     MmGetPhysicalMemoryRangesEx
     MmGetPhysicalMemoryRangesEx2
     MmGetSectionInformation
     MmGetSystemRoutineAddress
-    MmGetTotalPages
     MmGetVirtualForPhysical
+    MmGrowKernelStack=MiGrowKernelStackExport
     MmHighestUserAddress DATA
-    MmInitialize
     MmIsAddressValid
     MmIsDriverSuspectForVerifier
     MmIsDriverVerifying
@@ -1433,11 +1614,14 @@ EXPORTS
     MmIsFileSectionActive
     MmIsIoSpaceActive
     MmIsNonPagedSystemAddressValid
+    MmIsRecursiveIoFault
     MmIsThisAnNtAsSystem
     MmIsVerifierEnabled
     MmLoadSystemImage
     MmLockPagableDataSection
+    MmLockPagableImageSection
     MmLockPagableSectionByHandle
+    MmLockPreChargedPagedPool
     MmMapIoSpace
     MmMapIoSpaceEx
     MmMapLockedPages
@@ -1446,341 +1630,209 @@ EXPORTS
     MmMapMdl
     MmMapMemoryDumpMdl
     MmMapMemoryDumpMdlEx
-    MmMapPagesInSystem
     MmMapReadOnlySection
     MmMapSharedSectionUser
+    MmMapUserAddressesToPage
+    MmMapVideoDisplay
     MmMapViewInSessionSpace
+    MmMapViewInSessionSpaceEx
     MmMapViewInSystemSpace
     MmMapViewInSystemSpaceEx
     MmMapViewOfSection
     MmMapWritableSection
+    MmMarkPhysicalMemoryAsBad
+    MmMarkPhysicalMemoryAsGood
     MmMdlPageContentsState
     MmMdlPagesAreZero
+    MmObtainChargesToLockPagedPool
     MmPageEntireDriver
     MmPrefetchPages
+    MmPrefetchVirtualAddresses
     MmProbeAndLockPages
     MmProbeAndLockProcessPages
     MmProbeAndLockSelectedPages
+    MmProtectDriverSection
     MmProtectMdlSystemAddress
     MmQueryMemoryRanges
     MmQuerySystemSize
-    MmQueryVmCounters
     MmRemovePhysicalMemory
     MmResetDriverPaging
+    MmReturnChargesToLockPagedPool
     MmRotatePhysicalView
     MmSectionObjectType=MmSectionType DATA
-    MmSectionType DATA
     MmSecureVirtualMemory
     MmSecureVirtualMemoryEx
     MmSetAddressRangeModified
     MmSetBankedSection
+    MmSetGraphicsPtes
     MmSetPermanentCacheAttribute
-    MmSetProcessCallbackTable
     MmSizeOfMdl
     MmSystemRangeStart DATA
+    MmTrimAllSystemPagableMemory
     MmUnloadSystemImage
     MmUnlockPagableImageSection
     MmUnlockPages
+    MmUnlockPreChargedPagedPool
     MmUnmapIoSpace
     MmUnmapLockedPages
     MmUnmapReservedMapping
+    MmUnmapVideoDisplay
     MmUnmapViewInSessionSpace
     MmUnmapViewInSystemSpace
     MmUnmapViewOfSection
     MmUnsecureVirtualMemory
     MmUserProbeAddress DATA
-    MmWindowLostFault
-    MmWindowLostInitialize
-    MmWindowLostInterrupt
-    MmWindowSectionAttach
-    MmWindowSectionDetach
     NlsAnsiCodePage DATA
     NlsLeadByteInfo DATA
     NlsMbCodePageTag DATA
     NlsMbOemCodePageTag DATA
     NlsOemCodePage DATA
     NlsOemLeadByteInfo DATA
-    NtAccessCheck
     NtAddAtom
-    NtAddAtomEx
-    NtAdjustGroupsToken
     NtAdjustPrivilegesToken
-    NtAlertThread
-    NtAlertThreadByThreadId
     NtAllocateLocallyUniqueId
+    NtAllocateUuids
     NtAllocateVirtualMemory
-    NtAllocateVirtualMemoryEx
-    NtApphelpCacheControl
-    NtAssignProcessToJobObject
+    NtBuildGUID DATA
+    NtBuildLab DATA
     NtBuildNumber DATA
-    NtCallbackReturn
-    NtCancelIoFile
-    NtCancelIoFileEx
-    NtCancelTimer
-    NtClearEvent
     NtClose
     NtCommitComplete
     NtCommitEnlistment
     NtCommitTransaction
+    NtCompareSigningLevels
     NtConnectPort
-    NtContinue
     NtCopyFileChunk
-    NtCreateDirectoryObject
+    NtCreateCrossVmEvent
     NtCreateEnlistment
     NtCreateEvent
     NtCreateFile
-    NtCreateIoCompletion
-    NtCreateJobObject
-    NtCreateKey
-    NtCreateLowBoxToken
-    NtCreateMutant
-    NtCreateNamedPipeFile
     NtCreateResourceManager
     NtCreateSection
-    NtCreateSemaphore
-    NtCreateSymbolicLinkObject
-    NtCreateThreadEx
-    NtCreateTimer
-    NtCreateToken
     NtCreateTransaction
     NtCreateTransactionManager
-    NtCreateUserProcess
-    NtCreateWnfStateName
-    NtDelayExecution
     NtDeleteAtom
     NtDeleteFile
-    NtDeleteKey
-    NtDeleteValueKey
-    NtDeleteWnfStateData
-    NtDeleteWnfStateName
     NtDeviceIoControlFile
-    NtDisplayString
     NtDuplicateObject
     NtDuplicateToken
-    NtEnumerateKey
     NtEnumerateSystemEnvironmentValuesEx
     NtEnumerateTransactionObject
-    NtEnumerateValueKey
-    NtFilterToken
     NtFindAtom
-    NtFlushBuffersFile
-    NtFlushInstructionCache
-    NtFlushKey
-    NtFlushProcessWriteBuffers
     NtFreeVirtualMemory
     NtFreezeTransactions
     NtFsControlFile
-    NtGetCompleteWnfStateSubscription
-    NtGetContextThread
-    NtGetCurrentProcessorNumber
+    NtGetEnvironmentVariableEx
     NtGetNotificationResourceManager
     NtGetTickCount
-    NtGetWriteWatch
+    NtGlobalFlag DATA
     NtImageInfo DATA
-    NtImpersonateAnonymousToken
-    NtInitiatePowerAction
-    NtIsProcessInJob
-    NtLoadKey
-    NtLoadKey2
-    NtLoadKeyEx
     NtLockFile
-    NtMakeTemporaryObject
+    NtMakePermanentObject
     NtMapViewOfSection
-    NtMapViewOfSectionEx
     NtNotifyChangeDirectoryFile
     NtNotifyChangeDirectoryFileEx
-    NtNotifyChangeKey
-    NtNotifyChangeMultipleKeys
-    NtOpenDirectoryObject
     NtOpenEnlistment
-    NtOpenEvent
     NtOpenFile
-    NtOpenIoCompletion
-    NtOpenJobObject
-    NtOpenKey
-    NtOpenKeyEx
-    NtOpenMutant
     NtOpenProcess
     NtOpenProcessToken
     NtOpenProcessTokenEx
     NtOpenResourceManager
-    NtOpenSection
-    NtOpenSemaphore
-    NtOpenSymbolicLinkObject
     NtOpenThread
     NtOpenThreadToken
     NtOpenThreadTokenEx
-    NtOpenTimer
     NtOpenTransaction
     NtOpenTransactionManager
-    NtPlugPlayControl
     NtPrePrepareComplete
     NtPrePrepareEnlistment
     NtPrepareComplete
     NtPrepareEnlistment
     NtPropagationComplete
     NtPropagationFailed
-    NtProtectVirtualMemory
-    NtPulseEvent
-    NtQueryAttributesFile
-    NtQueryDebugFilterState
-    NtQueryDefaultLocale
-    NtQueryDefaultUILanguage
     NtQueryDirectoryFile
     NtQueryDirectoryFileEx
-    NtQueryDirectoryObject
     NtQueryEaFile
-    NtQueryFullAttributesFile
+    NtQueryEnvironmentVariableInfoEx
     NtQueryInformationAtom
     NtQueryInformationByName
     NtQueryInformationEnlistment
     NtQueryInformationFile
-    NtQueryInformationJobObject
     NtQueryInformationProcess
     NtQueryInformationResourceManager
     NtQueryInformationThread
     NtQueryInformationToken
     NtQueryInformationTransaction
     NtQueryInformationTransactionManager
-    NtQueryInstallUILanguage
-    NtQueryIoCompletion
-    NtQueryKey
-    NtQueryLicenseValue
-    NtQueryObject
-    NtQueryPerformanceCounter
     NtQueryQuotaInformationFile
-    NtQuerySection
     NtQuerySecurityAttributesToken
     NtQuerySecurityObject
-    NtQuerySymbolicLinkObject
     NtQuerySystemInformation
     NtQuerySystemInformationEx
-    NtQuerySystemTime
-    NtQueryTimerResolution
-    NtQueryValueKey
-    NtQueryVirtualMemory
     NtQueryVolumeInformationFile
-    NtQueryWnfStateData
-    NtQueryWnfStateNameInformation
-    NtQueueApcThread
-    NtRaiseException
     NtReadFile
     NtReadFileScatter
     NtReadOnlyEnlistment
-    NtReadVirtualMemory
     NtRecoverEnlistment
     NtRecoverResourceManager
     NtRecoverTransactionManager
-    NtReleaseMutant
-    NtReleaseSemaphore
-    NtRemoveIoCompletion
-    NtRemoveIoCompletionEx
-    NtResetEvent
-    NtResetWriteWatch
-    NtResumeProcess
-    NtResumeThread
+    NtRequestPort
+    NtRequestWaitReplyPort
     NtRollbackComplete
     NtRollbackEnlistment
     NtRollbackTransaction
     NtSetCachedSigningLevel
-    NtSetContextThread
     NtSetEaFile
     NtSetEvent
     NtSetInformationEnlistment
     NtSetInformationFile
-    NtSetInformationJobObject
-    NtSetInformationObject
     NtSetInformationProcess
     NtSetInformationResourceManager
     NtSetInformationThread
     NtSetInformationToken
     NtSetInformationTransaction
     NtSetInformationVirtualMemory
-    NtSetIoCompletion
-    NtSetIoCompletionEx
     NtSetQuotaInformationFile
     NtSetSecurityObject
-    NtSetSystemInformation
-    NtSetTimer
-    NtSetTimerResolution
-    NtSetValueKey
     NtSetVolumeInformationFile
-    NtSetWnfProcessNotificationEvent
     NtShutdownSystem
-    NtSignalAndWaitForSingleObject
-    NtSubscribeWnfStateChange
-    NtSuspendProcess
-    NtSuspendThread
-    NtTerminateJobObject
-    NtTerminateProcess
-    NtTerminateThread
-    NtTestAlert
     NtThawTransactions
     NtTraceControl
     NtTraceEvent
-    NtUnloadKey
-    NtUnloadKey2
-    NtUnloadKeyEx
     NtUnlockFile
-    NtUnmapViewOfSection
-    NtUnmapViewOfSectionEx
-    NtUnsubscribeWnfStateChange
-    NtUpdateWnfStateData
-    NtWaitForAlertByThreadId
-    NtWaitForMultipleObjects
+    NtVdmControl
     NtWaitForSingleObject
     NtWriteFile
     NtWriteFileGather
-    NtWriteVirtualMemory
-    NtYieldExecution
-    ObAssignBootSecurity
     ObAssignSecurity
-    ObAttachSecurity
     ObCaptureObjectAttributes
-    ObCheckCreateAccess
+    ObCheckCreateObjectAccess
     ObCheckObjectAccess
     ObCheckOpenAccess
-    ObCheckOpenAccessEx
     ObCloseHandle
-    ObComputeSecurity
-    ObCreateDirectory
-    ObCreateHandle
     ObCreateObject
     ObCreateObjectType
-    ObCreateSymbolicLink
-    ObCreateSymbolicLinkObject
+    ObCreateObjectTypeEx
     ObDeleteCapturedInsertInfo
     ObDereferenceObject=ObfDereferenceObject
     ObDereferenceObjectDeferDelete
     ObDereferenceObjectDeferDeleteWithTag=ObDereferenceObjectDeferDelete
     ObDereferenceSecurityDescriptor
-    ObDirectoryHasName
-    ObDirectoryType DATA
-    ObDuplicateHandle
     ObDuplicateObject
     ObFindHandleForObject
     ObGetFilterVersion
     ObGetObjectSecurity
     ObGetObjectType
-    ObGetWaitObject
-    ObInheritHandleList
-    ObInheritHandles
-    ObInitialize
-    ObInitializeHandleTable
-    ObInsertIntoDirectory
     ObInsertObject
     ObInsertObjectNamed
     ObIsDosDeviceLocallyMapped
     ObIsKernelHandle
-    ObKillProcessHandles
     ObLogSecurityDescriptor
-    ObLookupObjectName
     ObMakeTemporaryObject
-    ObMapGenericAccess
     ObOpenObjectByName
+    ObOpenObjectByNameEx
     ObOpenObjectByPointer
     ObOpenObjectByPointerWithTag
-    ObQueryAllTypesInformation
+    ObQueryNameInfo
     ObQueryNameString
     ObQueryObjectAuditingByHandle
     ObReferenceHandle
@@ -1791,18 +1843,17 @@ EXPORTS
     ObReferenceObjectByPointerWithTag=ObReferenceObjectByPointer
     ObReferenceObjectSafe
     ObReferenceObjectSafeWithTag
-    ObReferenceSecurity
     ObReferenceSecurityDescriptor
     ObRegisterCallbacks
     ObReleaseObjectSecurity
     ObReplaceSecurity
+    ObSetHandleAttributes
     ObSetInteractiveSecurity
+    ObSetSecurityDescriptorInfo
     ObSetSecurityObjectByPointer
-    ObStoreHandle
-    ObStoreSecurity
-    ObSymbolicLinkType DATA
-    ObTypeType DATA
     ObUnRegisterCallbacks
+    ObWaitForMultipleObjects
+    ObWaitForSingleObject
     ObfDereferenceObject
     ObfDereferenceObjectWithTag=ObfDereferenceObject
     ObfReferenceObject
@@ -1813,13 +1864,21 @@ EXPORTS
     PcwRegister
     PcwUnregister
     PfFileInfoNotify
+    PfxFindPrefix
+    PfxInitialize
+    PfxInsertPrefix
+    PfxRemovePrefix
     PoCallDriver=IofCallDriver
+    PoCancelDeviceNotify
     PoClearPowerRequest
     PoCpuIdledSinceLastCallImprecise
+    PoCreatePowerLimitRequest
     PoCreatePowerRequest
     PoCreateThermalRequest
+    PoDeletePowerLimitRequest
     PoDeletePowerRequest
     PoDeleteThermalRequest
+    PoDirectedDripsClearDeviceFlags
     PoDirectedDripsSetDeviceFlags
     PoDisableSleepStates
     PoEndDeviceBusy
@@ -1838,10 +1897,13 @@ EXPORTS
     PoFxPowerControl
     PoFxPowerOnCrashdumpDevice
     PoFxProcessorNotification
+    PoFxQueryCurrentComponentPerfState
     PoFxRegisterComponentPerfStates
+    PoFxRegisterCoreDevice
     PoFxRegisterCrashdumpDevice
     PoFxRegisterDevice
     PoFxRegisterDripsWatchdogCallback
+    PoFxRegisterPlugin
     PoFxRegisterPluginEx
     PoFxRegisterPrimaryDevice
     PoFxRemoveComponentRelation
@@ -1854,28 +1916,37 @@ EXPORTS
     PoFxSetTargetDripsDevicePowerState
     PoFxStartDevicePowerManagement
     PoFxUnregisterDevice
+    PoGetProcessorIdleAccounting
     PoGetSystemWake
     PoGetThermalRequestSupport
+    PoInitiateProcessorWake
     PoLatencySensitivityHint
     PoNotifyMediaBuffering
     PoNotifyVSyncChange
+    PoQueryPowerLimitAttributes
+    PoQueryPowerLimitValue
     PoQueryWatchdogTime
+    PoQueueShutdownWorkItem
     PoReenableSleepStates
     PoRegisterCoalescingCallback
     PoRegisterDeviceForIdleDetection
+    PoRegisterDeviceNotify
     PoRegisterForEffectivePowerModeNotifications
     PoRegisterPowerSettingCallback
     PoRegisterSstNotificationHandler
     PoRegisterSystemState
     PoRequestPowerIrp
+    PoRequestShutdownEvent
     PoSetDeviceBusyEx
     PoSetFixedWakeSource
     PoSetHiberRange
     PoSetPowerButtonHoldState
+    PoSetPowerLimitValue
     PoSetPowerRequest
     PoSetPowerState
     PoSetSystemState
     PoSetSystemWake
+    PoSetSystemWakeDevice
     PoSetThermalActiveCooling
     PoSetThermalPassiveCooling
     PoSetUserPresent
@@ -1887,31 +1958,38 @@ EXPORTS
     PoUnregisterPowerSettingCallback
     PoUnregisterSstNotificationHandler
     PoUnregisterSystemState
+    PoUserShutdownCancelled
+    PoUserShutdownInitiated
     ProbeForRead
     ProbeForWrite
     PsAcquireProcessExitSynchronization
+    PsAcquireSiloHardReference
+    PsAdjustWin32kPriorityFloor
     PsAllocSiloContextSlot
+    PsAllocateAffinityToken
     PsAssignImpersonationToken
     PsAssignProcessToJobObject
     PsAttachSiloToCurrentThread
     PsChargePoolQuota
+    PsChargeProcessNonPagedPoolQuota
     PsChargeProcessPagedPoolQuota
     PsChargeProcessPoolQuota
     PsChargeProcessWakeCounter
     PsCheckProcessFileSigningLevel
-    PsCreateIdleThread
     PsCreateSiloContext
     PsCreateSystemThread
     PsCreateSystemThreadEx
     PsCreateUserProcess
     PsDereferenceImpersonationToken
+    PsDereferenceKernelStack
     PsDereferencePrimaryToken
     PsDereferenceSiloContext
+    PsDestroyProcessParameterOverrides
     PsDetachSiloFromCurrentThread
-    PsDumpThreads
-    PsDynamicCodeBlocked
+    PsDisableImpersonation
     PsEnterPriorityRegion
     PsEstablishWin32Callouts
+    PsFreeAffinityToken
     PsFreeSiloContextSlot
     PsGetContextThread
     PsGetCurrentProcess
@@ -1920,6 +1998,7 @@ EXPORTS
     PsGetCurrentProcessWin32Process
     PsGetCurrentProcessWow64Process
     PsGetCurrentServerSilo
+    PsGetCurrentServerSiloName
     PsGetCurrentSilo
     PsGetCurrentThread
     PsGetCurrentThreadId
@@ -1930,16 +2009,20 @@ EXPORTS
     PsGetCurrentThreadStackLimit
     PsGetCurrentThreadTeb
     PsGetCurrentThreadWin32Thread
+    PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion
     PsGetEffectiveContainerId
     PsGetEffectiveServerSilo
     PsGetHostSilo
+    PsGetJobLock
     PsGetJobProperty
     PsGetJobServerSilo
     PsGetJobSessionId
     PsGetJobSilo
+    PsGetJobUIRestrictionsClass
     PsGetParentSilo
     PsGetPermanentSiloContext
     PsGetProcessActiveThreadCount
+    PsGetProcessCommonJob
     PsGetProcessCreateTimeQuadPart
     PsGetProcessDebugPort
     PsGetProcessDxgProcess
@@ -1951,6 +2034,7 @@ EXPORTS
     PsGetProcessInheritedFromUniqueProcessId
     PsGetProcessJob
     PsGetProcessMachine
+    PsGetProcessParameterOverrides
     PsGetProcessPeb
     PsGetProcessPriorityClass
     PsGetProcessProtection
@@ -1961,6 +2045,7 @@ EXPORTS
     PsGetProcessSessionId
     PsGetProcessSessionIdEx
     PsGetProcessSignatureLevel
+    PsGetProcessSilo
     PsGetProcessStartKey
     PsGetProcessWin32Process
     PsGetProcessWin32WindowStation
@@ -1972,6 +2057,7 @@ EXPORTS
     PsGetSiloMonitorContextSlot
     PsGetThreadCreateTime
     PsGetThreadExitStatus
+    PsGetThreadFreezeCount
     PsGetThreadHardErrorsAreDisabled
     PsGetThreadId
     PsGetThreadProcess
@@ -1982,10 +2068,9 @@ EXPORTS
     PsGetThreadTeb
     PsGetThreadWin32Thread
     PsGetVersion
+    PsGetWin32KFilterSet
     PsImpersonateClient
     PsInitialSystemProcess DATA
-    PsInitialize
-    PsInitializeIdleThread
     PsInsertPermanentSiloContext
     PsInsertSiloContext
     PsIsComponentEnabled
@@ -1995,12 +2080,17 @@ EXPORTS
     PsIsHostSilo
     PsIsProcessBeingDebugged
     PsIsProcessCommitRelinquished
+    PsIsProcessInAppSilo
     PsIsProtectedProcess
     PsIsProtectedProcessLight
     PsIsSystemProcess
     PsIsSystemThread
     PsIsThreadImpersonating
     PsIsThreadTerminating
+    PsIsWin32KFilterAuditEnabled
+    PsIsWin32KFilterAuditEnabledForProcess
+    PsIsWin32KFilterEnabled
+    PsIsWin32KFilterEnabledForProcess
     PsJobType DATA
     PsLeavePriorityRegion
     PsLoadedModuleList DATA
@@ -2011,27 +2101,40 @@ EXPORTS
     PsMakeSiloContextPermanent
     PsPartitionType DATA
     PsProcessType=PsProcessTypeObject DATA
-    PsProcessTypeObject DATA
+    PsQueryCurrentApiSetSchema
     PsQueryNtUserPfn
     PsQueryProcessAttributesByToken
+    PsQueryProcessAvailableCpus
+    PsQueryProcessAvailableCpusCount
     PsQueryProcessCommandLine
+    PsQueryProcessExceptionFlags
     PsQuerySubsystemIds
+    PsQuerySyscallProviderInformation
+    PsQuerySystemAvailableCpus
+    PsQuerySystemAvailableCpusCount
+    PsQueryTotalCycleTimeProcess
     PsReferenceImpersonationToken
+    PsReferenceKernelStack
     PsReferencePrimaryToken
     PsReferenceProcessFilePointer
-    PsReferenceProcessHandle
     PsReferenceSiloContext
-    PsReferenceThreadHandle
+    PsRegisterAltSystemCallHandler
+    PsRegisterPicoProvider
     PsRegisterSiloMonitor
+    PsRegisterSyscallProvider
     PsReleaseProcessExitSynchronization
     PsReleaseProcessWakeCounter
+    PsReleaseSiloHardReference
     PsRemoveCreateThreadNotifyRoutine
     PsRemoveLoadImageNotifyRoutine
     PsRemoveSiloContext
     PsReplaceSiloContext
+    PsRestoreImpersonation
     PsResumeProcess
     PsReturnPoolQuota
+    PsReturnProcessNonPagedPoolQuota
     PsReturnProcessPagedPoolQuota
+    PsRevertThreadToSelf
     PsRevertToSelf
     PsSetContextThread
     PsSetCreateProcessNotifyRoutine
@@ -2041,59 +2144,63 @@ EXPORTS
     PsSetCreateThreadNotifyRoutineEx
     PsSetCurrentThreadPrefetching
     PsSetJobProperty
+    PsSetLegoNotifyRoutine
     PsSetLoadImageNotifyRoutine
     PsSetLoadImageNotifyRoutineEx
     PsSetProcessDxgProcess
+    PsSetProcessFaultInformation
+    PsSetProcessPriorityByClass
+    PsSetProcessPriorityClass
+    PsSetProcessSecurityPort
     PsSetProcessWin32Process
     PsSetProcessWindowStation
+    PsSetProcessesWindowState
     PsSetThreadHardErrorsAreDisabled
     PsSetThreadProperty
     PsSetThreadWin32Thread
-    PsShutdownInitialize
-    PsShutdownSystem
-    PsStartServiceController
+    PsSiloContextNonPagedType DATA
+    PsSiloContextPagedType DATA
     PsStartSiloMonitor
     PsSuspendProcess
+    PsTerminateServerSilo
     PsTerminateSystemThread
     PsThreadType=PsThreadTypeObject DATA
-    PsThreadTypeObject DATA
     PsTlsAlloc
     PsTlsFree
     PsTlsGetValue
     PsTlsSetValue
+    PsUILanguageComitted DATA
+    PsUnEstablishWin32Callouts
     PsUnregisterSiloMonitor
+    PsUnregisterSyscallProvider
     PsUpdateComponentPower
     PsUpdateDiskCounters
     PsUpdateNetworkCounters
-    PsWin32ProcessCallout
-    PsWin32ShutdownProcess
-    PsWin32ThreadCallout
-    PsWin32TimeChange
     PsWow64GetProcessMachine
+    PsWow64IsMachineSupported
     PsWrapApcWow64Thread
+    QueryUpdateFileEaAllowedExt
     RtlAbsoluteToSelfRelativeSD
     RtlAddAccessAllowedAce
     RtlAddAccessAllowedAceEx
     RtlAddAccessAllowedObjectAce
-    RtlAddAccessDeniedAce
     RtlAddAccessDeniedAceEx
     RtlAddAccessDeniedObjectAce
     RtlAddAccessFilterAce
     RtlAddAce
-    RtlAddAuditAccessAce
+    RtlAddAtomToAtomTable
+    RtlAddAtomToAtomTableEx
     RtlAddAuditAccessAceEx
     RtlAddAuditAccessObjectAce
-    RtlAddCompoundAce
     RtlAddMandatoryAce
     RtlAddProcessTrustLabelAce
     RtlAddRange
     RtlAddResourceAttributeAce
-    RtlAddScopedPolicyIDAce
-    RtlAllocateAndInitializeSid
-    RtlAllocateAndInitializeSidEx
+    RtlAllocateHeap
     RtlAnsiCharToUnicodeChar
     RtlAnsiStringToUnicodeSize
     RtlAnsiStringToUnicodeString
+    RtlAppendAsciizToString
     RtlAppendStringToString
     RtlAppendUnicodeStringToString
     RtlAppendUnicodeToString
@@ -2108,11 +2215,13 @@ EXPORTS
     RtlAvlInsertNodeEx
     RtlAvlRemoveNode
     RtlCapabilityCheck
+    RtlCapabilityCheckForSingleSessionSku
     RtlCaptureContext
     RtlCaptureStackBackTrace
     RtlCharToInteger
     RtlCheckPortableOperatingSystem
     RtlCheckRegistryKey
+    RtlCheckSystemBootStatusIntegrity
     RtlCheckTokenCapability
     RtlCheckTokenMembership
     RtlCheckTokenMembershipEx
@@ -2135,17 +2244,20 @@ EXPORTS
     RtlCompressBuffer
     RtlCompressChunks
     RtlComputeCrc32
+    RtlConstructCrossVmEventPath
+    RtlConstructCrossVmMutexPath
     RtlContractHashTable
     RtlConvertHostPerfCounterToPerfCounter
     RtlConvertSidToUnicodeString
-    RtlConvertToAutoInheritSecurityObject
     RtlCopyBitMap
     RtlCopyBitMapEx
+    RtlCopyContext
+    RtlCopyExtendedContext
     RtlCopyLuid
     RtlCopyLuidAndAttributesArray
+    RtlCopyMemory
     RtlCopyMemoryNonTemporal
     RtlCopyRangeList
-    RtlCopySecurityDescriptor
     RtlCopySid
     RtlCopySidAndAttributesArray
     RtlCopyString
@@ -2153,13 +2265,18 @@ EXPORTS
     RtlCrc32
     RtlCrc64
     RtlCreateAcl
-    RtlCreateAndSetSD
+    RtlCreateAtomTable
+    RtlCreateAtomTableEx
     RtlCreateHashTable
     RtlCreateHashTableEx
+    RtlCreateHeap
     RtlCreateRegistryKey
     RtlCreateSecurityDescriptor
     RtlCreateSystemVolumeInformationFolder
     RtlCreateUnicodeString
+    RtlCreateUnicodeStringFromAsciiz
+    RtlCreateUserThread
+    RtlCultureNameToLCID
     RtlCustomCPToUnicodeN
     RtlDecompressBuffer
     RtlDecompressBufferEx
@@ -2169,6 +2286,7 @@ EXPORTS
     RtlDecompressFragmentEx
     RtlDelete
     RtlDeleteAce
+    RtlDeleteAtomFromAtomTable
     RtlDeleteElementGenericTable
     RtlDeleteElementGenericTableAvl
     RtlDeleteElementGenericTableAvlEx
@@ -2177,14 +2295,15 @@ EXPORTS
     RtlDeleteOwnersRanges
     RtlDeleteRange
     RtlDeleteRegistryValue
-    RtlDeleteSecurityObject
     RtlDeriveCapabilitySidsFromName
     RtlDescribeChunk
-    RtlDispatchException
+    RtlDestroyAtomTable
+    RtlDestroyHeap
     RtlDowncaseUnicodeChar
     RtlDowncaseUnicodeString
     RtlDrainNonVolatileFlush
     RtlDuplicateUnicodeString
+    RtlEmptyAtomTable
     RtlEndEnumerationHashTable
     RtlEndStrongEnumerationHashTable
     RtlEndWeakEnumerationHashTable
@@ -2195,15 +2314,19 @@ EXPORTS
     RtlEnumerateGenericTableWithoutSplaying
     RtlEnumerateGenericTableWithoutSplayingAvl
     RtlEqualLuid
-    RtlEqualPrefixSid
     RtlEqualSid
     RtlEqualString
     RtlEqualUnicodeString
     RtlEqualWnfChangeStamps
+    RtlEthernetAddressToStringA
+    RtlEthernetAddressToStringW
+    RtlEthernetStringToAddressA
+    RtlEthernetStringToAddressW
     RtlExpandHashTable
     RtlExtendCorrelationVector
     RtlExtractBitMap
     RtlExtractBitMapEx
+    RtlFillMemory
     RtlFillMemoryNonTemporal
     RtlFillNonVolatileMemory
     RtlFindAceByType
@@ -2233,15 +2356,17 @@ EXPORTS
     RtlFindUnicodePrefix
     RtlFindUnicodeSubstring
     RtlFirstFreeAce
+    RtlFlushFeatureUsage
     RtlFlushNonVolatileMemory
     RtlFlushNonVolatileMemoryRanges
     RtlFormatCurrentUserKeyPath
     RtlFormatMessage
     RtlFreeAnsiString
+    RtlFreeHeap
     RtlFreeNonVolatileToken
     RtlFreeOemString
     RtlFreeRangeList
-    RtlFreeSid
+    RtlFreeUTF8String
     RtlFreeUnicodeString
     RtlGUIDFromString
     RtlGenerate8dot3Name
@@ -2249,35 +2374,44 @@ EXPORTS
     RtlGetAce
     RtlGetAcesBufferSize
     RtlGetActiveConsoleId
+    RtlGetAppContainerNamedObjectPath
     RtlGetAppContainerParent
     RtlGetAppContainerSidType
     RtlGetCallersAddress
     RtlGetCompressionWorkSpaceSize
     RtlGetControlSecurityDescriptor
+    RtlGetCurrentServiceSessionId
     RtlGetDaclSecurityDescriptor
     RtlGetDefaultCodePage
     RtlGetElementGenericTable
     RtlGetElementGenericTableAvl
     RtlGetEnabledExtendedFeatures
+    RtlGetExtendedContextLength
     RtlGetFirstRange
     RtlGetGroupSecurityDescriptor
+    RtlGetIntegerAtom
     RtlGetLastRange
     RtlGetMultiTimePrecise
     RtlGetNextEntryHashTable
     RtlGetNextRange
     RtlGetNonVolatileToken
+    RtlGetNtGlobalFlags
     RtlGetNtProductType
     RtlGetNtSystemRoot
     RtlGetOwnerSecurityDescriptor
     RtlGetPersistedStateLocation
     RtlGetProductInfo
     RtlGetSaclSecurityDescriptor
-    RtlGetSecurityDescriptorRMControl
+    RtlGetSessionProperties
+    RtlGetSetBootStatusData
     RtlGetSuiteMask
+    RtlGetSystemBootStatus
+    RtlGetSystemBootStatusEx
     RtlGetSystemGlobalData
+    RtlGetThreadLangIdByIndex
+    RtlGetTokenNamedObjectPath
     RtlGetVersion
     RtlHashUnicodeString
-    RtlIdentifierAuthoritySid
     RtlIdnToAscii
     RtlIdnToNameprepUnicode
     RtlIdnToUnicode
@@ -2290,13 +2424,17 @@ EXPORTS
     RtlInitCodePageTable
     RtlInitEnumerationHashTable
     RtlInitString
+    RtlInitStringEx
     RtlInitStrongEnumerationHashTable
+    RtlInitUTF8String
+    RtlInitUTF8StringEx
     RtlInitUnicodeString
     RtlInitUnicodeStringEx
     RtlInitWeakEnumerationHashTable
     RtlInitializeBitMap
     RtlInitializeBitMapEx
     RtlInitializeCorrelationVector
+    RtlInitializeExtendedContext
     RtlInitializeGenericTable
     RtlInitializeGenericTableAvl
     RtlInitializeRangeList
@@ -2310,6 +2448,7 @@ EXPORTS
     RtlInsertEntryHashTable
     RtlInsertUnicodePrefix
     RtlInt64ToUnicodeString
+    RtlIntegerToChar
     RtlIntegerToUnicode
     RtlIntegerToUnicodeString
     RtlInterlockedClearBitRun
@@ -2340,30 +2479,39 @@ EXPORTS
     RtlIpv6StringToAddressExW
     RtlIpv6StringToAddressW
     RtlIsApiSetImplemented
-    RtlIsCapabilitySid
     RtlIsCloudFilesPlaceholder
     RtlIsElevatedRid
     RtlIsFunctionalityAvailable
     RtlIsGenericTableEmpty
     RtlIsGenericTableEmptyAvl
     RtlIsMultiSessionSku
+    RtlIsMultiUsersInSessionSku
     RtlIsNameLegalDOS8Dot3
     RtlIsNonEmptyDirectoryReparsePointAllowed=FsRtlIsNonEmptyDirectoryReparsePointAllowed
+    RtlIsNormalizedString
     RtlIsNtDdiVersionAvailable
-    RtlIsPackageSid
+    RtlIsPartialPlaceholder
+    RtlIsPartialPlaceholderFileHandle
+    RtlIsPartialPlaceholderFileInfo
+    RtlIsProcessorFeaturePresent
     RtlIsRangeAvailable
     RtlIsSandboxedToken
     RtlIsServicePackVersionInstalled
     RtlIsStateSeparationEnabled
     RtlIsUntrustedObject
     RtlIsValidOemCharacter
-    RtlIsValidProcessTrustLabelSid
     RtlIsZeroMemory
+    RtlLCIDToCultureName
+    RtlLargeIntegerToChar
     RtlLengthRequiredSid
     RtlLengthSecurityDescriptor
     RtlLengthSid
+    RtlLoadString
     RtlLocalTimeToSystemTime
+    RtlLocateSupervisorFeature
+    RtlLockBootStatusData
     RtlLogUnexpectedCodepath
+    RtlLookupAtomInAtomTable
     RtlLookupElementGenericTable
     RtlLookupElementGenericTableAvl
     RtlLookupElementGenericTableFull
@@ -2371,16 +2519,17 @@ EXPORTS
     RtlLookupEntryHashTable
     RtlLookupFirstMatchingElementGenericTableAvl
     RtlLookupFunctionEntry
-    RtlMakeSelfRelativeSD
     RtlMapGenericMask
     RtlMapSecurityErrorToNtStatus
     RtlMergeBitMaps
     RtlMergeBitMapsEx
     RtlMergeRangeLists
+    RtlMoveMemory
     RtlMultiByteToUnicodeN
     RtlMultiByteToUnicodeSize
     RtlNextUnicodePrefix
     RtlNormalizeSecurityDescriptor
+    RtlNormalizeString
     RtlNotifyFeatureUsage
     RtlNtStatusToDosError
     RtlNtStatusToDosErrorNoTeb
@@ -2399,18 +2548,25 @@ EXPORTS
     RtlOemStringToUnicodeString
     RtlOemToUnicodeN
     RtlOpenCurrentUser
+    RtlOpenImageFileOptionsKey
     RtlOsDeploymentState
     RtlOwnerAcesPresent
     RtlPcToFileHeader
+    RtlPcToFileName
+    RtlPcToFilePath
+    RtlPinAtomInAtomTable
     RtlPrefetchMemoryNonTemporal
     RtlPrefixString
     RtlPrefixUnicodeString
+    RtlQueryAllFeatureConfigurations
+    RtlQueryAtomInAtomTable
     RtlQueryDynamicTimeZoneInformation
     RtlQueryElevationFlags
     RtlQueryFeatureConfiguration
     RtlQueryFeatureConfigurationChangeStamp
     RtlQueryImageFileKeyOption
     RtlQueryInformationAcl
+    RtlQueryInternalFeatureConfiguration
     RtlQueryModuleInformation
     RtlQueryPackageClaims
     RtlQueryPackageIdentity
@@ -2420,9 +2576,9 @@ EXPORTS
     RtlQueryRegistryValueWithFallback
     RtlQueryRegistryValues
     RtlQueryRegistryValuesEx
-    RtlQuerySecurityObject
     RtlQueryTimeZoneInformation
     RtlQueryValidationRunlevel
+    RtlRaiseCustomSystemEventTrigger
     RtlRaiseException
     RtlRaiseStatus
     RtlRandom
@@ -2442,6 +2598,7 @@ EXPORTS
     RtlReplaceSidInSd
     RtlReserveChunk
     RtlRestoreContext
+    RtlRestoreSystemBootStatusDefaults
     RtlRunOnceBeginInitialize
     RtlRunOnceComplete
     RtlRunOnceExecuteOnce
@@ -2450,34 +2607,30 @@ EXPORTS
     RtlSecondsSince1980ToTime
     RtlSelfRelativeToAbsoluteSD
     RtlSelfRelativeToAbsoluteSD2
+    RtlSetActiveConsoleId
     RtlSetAllBits
     RtlSetAllBitsEx
-    RtlSetAttributesSecurityDescriptor
     RtlSetBit
     RtlSetBitEx
     RtlSetBits
     RtlSetBitsEx
+    RtlSetConsoleSessionForegroundProcessId
     RtlSetControlSecurityDescriptor
     RtlSetDaclSecurityDescriptor
     RtlSetDynamicTimeZoneInformation
     RtlSetGroupSecurityDescriptor
-    RtlSetInformationAcl
     RtlSetOwnerSecurityDescriptor
     RtlSetPortableOperatingSystem
     RtlSetSaclSecurityDescriptor
-    RtlSetSecurityDescriptorRMControl
-    RtlSetSecurityObject
-    RtlSetSecurityObjectEx
+    RtlSetSystemBootStatus
+    RtlSetSystemBootStatusEx
     RtlSetSystemGlobalData
     RtlSetTimeZoneInformation
     RtlShiftLeftBitMap
     RtlShiftLeftBitMapEx
-    RtlSidDominates
-    RtlSidDominatesForTrust
-    RtlSidEqualLevel
     RtlSidHashInitialize
     RtlSidHashLookup
-    RtlSidIsHigherLevel
+    RtlSizeHeap
     RtlSplay
     RtlStringFromGUID
     RtlStringFromGUIDEx
@@ -2490,13 +2643,22 @@ EXPORTS
     RtlSystemTimeToLocalTime
     RtlTestBit
     RtlTestBitEx
-    RtlTestProtectedAccess
     RtlTimeFieldsToTime
     RtlTimeToElapsedTimeFields
     RtlTimeToSecondsSince1970
     RtlTimeToSecondsSince1980
     RtlTimeToTimeFields
+    RtlTraceDatabaseAdd
+    RtlTraceDatabaseCreate
+    RtlTraceDatabaseDestroy
+    RtlTraceDatabaseEnumerate
+    RtlTraceDatabaseFind
+    RtlTraceDatabaseLock
+    RtlTraceDatabaseUnlock
+    RtlTraceDatabaseValidate
+    RtlUTF8StringToUnicodeString
     RtlUTF8ToUnicodeN
+    RtlUdiv128
     RtlUnicodeStringToAnsiSize
     RtlUnicodeStringToAnsiString
     RtlUnicodeStringToCountedOemString
@@ -2504,13 +2666,16 @@ EXPORTS
     RtlUnicodeStringToInteger
     RtlUnicodeStringToOemSize
     RtlUnicodeStringToOemString
+    RtlUnicodeStringToUTF8String
     RtlUnicodeToCustomCPN
     RtlUnicodeToMultiByteN
     RtlUnicodeToMultiByteSize
     RtlUnicodeToOemN
     RtlUnicodeToUTF8N
+    RtlUnlockBootStatusData
     RtlUnregisterFeatureConfigurationChangeNotification
     RtlUnregisterFeatureUsageProvider
+    RtlUnsignedMultiplyHigh
     RtlUnwind
     RtlUnwindEx
     RtlUpcaseUnicodeChar
@@ -2536,6 +2701,8 @@ EXPORTS
     RtlWeaklyEnumerateEntryHashTable
     RtlWriteNonVolatileMemory
     RtlWriteRegistryValue
+    RtlZeroHeap
+    RtlZeroMemory
     RtlxAnsiStringToUnicodeSize
     RtlxOemStringToUnicodeSize
     RtlxUnicodeStringToAnsiSize
@@ -2544,9 +2711,10 @@ EXPORTS
     SeAccessCheckEx
     SeAccessCheckFromState
     SeAccessCheckFromStateEx
-    SeAccessCheckRequired
     SeAccessCheckWithHint
     SeAdjustAccessStateForAccessConstraints
+    SeAdjustAccessStateForTrustLabel
+    SeAdjustObjectSecurity
     SeAppendPrivileges
     SeAssignSecurity
     SeAssignSecurityEx
@@ -2554,14 +2722,22 @@ EXPORTS
     SeAuditHardLinkCreation
     SeAuditHardLinkCreationWithTransaction
     SeAuditTransactionStateChange
+    SeAuditingAnyFileEventsWithContext
     SeAuditingAnyFileEventsWithContextEx
+    SeAuditingFileEvents
+    SeAuditingFileEventsWithContext
     SeAuditingFileEventsWithContextEx
+    SeAuditingFileOrGlobalEvents
+    SeAuditingHardLinkEvents
     SeAuditingHardLinkEventsWithContext
     SeAuditingWithTokenForSubcategory
     SeCaptureSecurityDescriptor
     SeCaptureSubjectContext
     SeCaptureSubjectContextEx
     SeCheckAccess
+    SeCheckForCriticalAceRemoval
+    SeCloseObjectAuditAlarm
+    SeCloseObjectAuditAlarmForNonObObject
     SeCompareSigningLevels
     SeComputeAutoInheritByObjectType
     SeConvertSecurityDescriptorToStringSecurityDescriptor
@@ -2571,12 +2747,14 @@ EXPORTS
     SeCreateAccessState
     SeCreateAccessStateEx
     SeCreateClientSecurity
+    SeCreateClientSecurityEx
     SeCreateClientSecurityFromSubjectContext
     SeDeassignSecurity
     SeDeleteAccessState
     SeDeleteClientSecurity
     SeDeleteObjectAuditAlarm
     SeDeleteObjectAuditAlarmWithTransaction
+    SeEtwWriteKMCveEvent
     SeExamineSacl
     SeExports DATA
     SeFilterToken
@@ -2584,8 +2762,10 @@ EXPORTS
     SeGetCachedSigningLevel
     SeGetLinkedToken
     SeGetLogonSessionToken
+    SeILSigningPolicyPtr DATA
     SeImpersonateClient
     SeImpersonateClientEx
+    SeIsParentOfChildAppContainer
     SeLocateProcessImageName
     SeLockSubjectContext
     SeMarkLogonSessionForTerminationNotification
@@ -2596,14 +2776,18 @@ EXPORTS
     SeOpenObjectForDeleteAuditAlarm
     SeOpenObjectForDeleteAuditAlarmWithTransaction
     SePrivilegeCheck
+    SePrivilegeObjectAuditAlarm
     SePublicDefaultDacl DATA
     SeQueryAuthenticationIdToken
     SeQueryInformationToken
+    SeQuerySecureBootPlatformManifest
+    SeQuerySecureBootPolicyValue
     SeQuerySecurityAttributesToken
     SeQuerySecurityAttributesTokenAccessInformation
     SeQuerySecurityDescriptorInfo
     SeQueryServerSiloToken
     SeQuerySessionIdToken
+    SeQuerySessionIdTokenEx
     SeRegisterImageVerificationCallback
     SeRegisterLogonSessionTerminatedRoutine
     SeRegisterLogonSessionTerminatedRoutineEx
@@ -2611,29 +2795,9 @@ EXPORTS
     SeReleaseSubjectContext
     SeReportSecurityEvent
     SeReportSecurityEventWithSubCategory
-    SeSdAddInheritedLabel
-    SeSdAllocate
-    SeSdAppendAllowAce
-    SeSdAssign
-    SeSdAssignForToken
-    SeSdBootDefault
     SeSdBuild
-    SeSdCapture
-    SeSdDefault
-    SeSdDereference
-    SeSdDerive
-    SeSdForToken
-    SeSdFromBytes
-    SeSdIntegrityLevel
-    SeSdQuery
-    SeSdReadRights
-    SeSdReference
-    SeSdSet
-    SeSdSubjectIsDefault
-    SeSdSystemDefault
-    SeSdWriteRights
     SeSecurityAttributePresent
-    SeSessionTokenStamp
+    SeSetAccessStateGenericMapping
     SeSetAuditParameter
     SeSetSecurityAttributesToken
     SeSetSecurityAttributesTokenEx
@@ -2645,13 +2809,12 @@ EXPORTS
     SeSrpAccessCheck
     SeSystemDefaultDacl DATA
     SeSystemDefaultSd DATA
-    SeThreadBypassesTraverse
-    SeThreadHasPrivilege
     SeThreadIntegrityRid
     SeTokenFromAccessInformation
     SeTokenImpersonationLevel
     SeTokenIsAdmin
     SeTokenIsRestricted
+    SeTokenIsWriteRestricted
     SeTokenObjectType DATA
     SeTokenType
     SeUnlockSubjectContext
@@ -2659,7 +2822,6 @@ EXPORTS
     SeUnregisterLogonSessionTerminatedRoutine
     SeUnregisterLogonSessionTerminatedRoutineEx
     SeValidSecurityDescriptor
-    SharedUserData DATA
     SkAcquirePushLockExclusive=NtosSecureKernelImportBugcheck
     SkAllocatePool=NtosSecureKernelImportBugcheck
     SkFreePool=NtosSecureKernelImportBugcheck
@@ -2679,6 +2841,8 @@ EXPORTS
     TmEnlistmentObjectType DATA
     TmFreezeTransactions
     TmGetTransactionId
+    TmInitSystem
+    TmInitSystemPhase2
     TmInitializeTransactionManager
     TmIsKTMCommitCoordinator
     TmIsTransactionActive
@@ -2704,13 +2868,23 @@ EXPORTS
     TmThawTransactions
     TmTransactionManagerObjectType DATA
     TmTransactionObjectType DATA
+    TraceInitSystem
     TtmNotifyDeviceArrival
     TtmNotifyDeviceDeparture
+    TtmNotifyDeviceInput
     VerSetConditionMask
     VfFailDeviceNode
+    VfFailDriver
     VfFailSystemBIOS
+    VfInsertContext
     VfIsVerificationEnabled
+    VfQueryDeviceContext
     VfQueryDispatchTable
+    VfQueryDriverContext
+    VfQueryIrpContext
+    VfRemoveContext
+    VslCreateSecureSection
+    VslDeleteSecureSection
     VslExchangeEntropy
     VslGetSecurePciDeviceAlternateFunctionNumberForVtl0Dma
     VslGetSecurePciDeviceBootConfiguration
@@ -2721,6 +2895,9 @@ EXPORTS
     WheaAddErrorSourceDeviceDriver
     WheaAddErrorSourceDeviceDriverV1
     WheaAddHwErrorReportSectionDeviceDriver
+    WheaAttemptClearPoison
+    WheaAttemptPhysicalPageOffline
+    WheaAttemptRowOffline
     WheaConfigureErrorSource
     WheaCreateHwErrorReportDeviceDriver
     WheaDeferredRecoveryService
@@ -2729,6 +2906,8 @@ EXPORTS
     WheaExitCriticalState
     WheaGetCurrentProcessName
     WheaGetErrorSource
+    WheaGetErrorSourceInfo
+    WheaGetNotifyAllOfflinesPolicy
     WheaHighIrqlLogSelEventHandlerRegister
     WheaHighIrqlLogSelEventHandlerUnregister
     WheaHwErrorReportAbandonDeviceDriver
@@ -2740,9 +2919,15 @@ EXPORTS
     WheaHwErrorReportSubmitDeviceDriver
     WheaInitializeDeferredRecoveryObject
     WheaInitializeRecordHeader
+    WheaIsAltContextAllocPossible
     WheaIsCriticalState
     WheaIsLogSelHandlerInitialized
     WheaLogInternalEvent
+    WheaPrmTranslateDimmAddress
+    WheaPrmTranslatePhysicalAddress
+    WheaProcessWaitingETWEvents
+    WheaRecoveryBugCheck
+    WheaRegisterErrorSourceOverride
     WheaRemoveErrorSource
     WheaRemoveErrorSourceDeviceDriver
     WheaReportFatalHwErrorDeviceDriverEx
@@ -2751,14 +2936,20 @@ EXPORTS
     WheaReportHwErrorDeviceDriverEx
     WheaRequestDeferredRecovery
     WheaSignalHandlerOverride
+    WheaTerminateProcess
     WheaUnconfigureErrorSource
+    WheaUnregisterErrorSourceOverride
     WmiGetClock
     WmiQueryTraceInformation
     WmiTraceMessage
     WmiTraceMessageVa
+    ZwAccessCheckAndAuditAlarm
+    ZwAddBootEntry
+    ZwAddDriverEntry
     ZwAdjustPrivilegesToken
     ZwAlertThread
     ZwAllocateLocallyUniqueId
+    ZwAllocateReserveObject
     ZwAllocateVirtualMemory
     ZwAllocateVirtualMemoryEx
     ZwAlpcAcceptConnectPort
@@ -2789,12 +2980,14 @@ EXPORTS
     ZwCancelWaitCompletionPacket
     ZwClearEvent
     ZwClose
+    ZwCloseObjectAuditAlarm
     ZwCommitComplete
     ZwCommitEnlistment
     ZwCommitRegistryTransaction
     ZwCommitTransaction
     ZwCompareTokens
     ZwConnectPort
+    ZwCreateCpuPartition
     ZwCreateCrossVmEvent
     ZwCreateDirectoryObject
     ZwCreateEnlistment
@@ -2805,9 +2998,12 @@ EXPORTS
     ZwCreateKey
     ZwCreateKeyTransacted
     ZwCreatePartition
+    ZwCreateProcessEx
+    ZwCreateProfileEx
     ZwCreateRegistryTransaction
     ZwCreateResourceManager
     ZwCreateSection
+    ZwCreateSectionEx
     ZwCreateSemaphore
     ZwCreateSymbolicLinkObject
     ZwCreateTimer
@@ -2815,6 +3011,8 @@ EXPORTS
     ZwCreateTransactionManager
     ZwCreateWaitCompletionPacket
     ZwCreateWnfStateName
+    ZwDeleteBootEntry
+    ZwDeleteDriverEntry
     ZwDeleteFile
     ZwDeleteKey
     ZwDeleteValueKey
@@ -2824,6 +3022,8 @@ EXPORTS
     ZwDisplayString
     ZwDuplicateObject
     ZwDuplicateToken
+    ZwEnumerateBootEntries
+    ZwEnumerateDriverEntries
     ZwEnumerateKey
     ZwEnumerateTransactionObject
     ZwEnumerateValueKey
@@ -2846,14 +3046,19 @@ EXPORTS
     ZwLoadKey
     ZwLoadKeyEx
     ZwLockFile
+    ZwLockProductActivationKeys
     ZwLockVirtualMemory
     ZwMakeTemporaryObject
     ZwManagePartition
     ZwMapViewOfSection
     ZwMapViewOfSectionEx
+    ZwModifyBootEntry
+    ZwModifyDriverEntry
     ZwNotifyChangeDirectoryFile
     ZwNotifyChangeDirectoryFileEx
     ZwNotifyChangeKey
+    ZwNotifyChangeSession
+    ZwOpenCpuPartition
     ZwOpenDirectoryObject
     ZwOpenEnlistment
     ZwOpenEvent
@@ -2870,6 +3075,7 @@ EXPORTS
     ZwOpenRegistryTransaction
     ZwOpenResourceManager
     ZwOpenSection
+    ZwOpenSession
     ZwOpenSymbolicLinkObject
     ZwOpenThread
     ZwOpenThreadToken
@@ -2886,14 +3092,18 @@ EXPORTS
     ZwPropagationFailed
     ZwProtectVirtualMemory
     ZwPulseEvent
+    ZwQueryBootEntryOrder
+    ZwQueryBootOptions
     ZwQueryDefaultLocale
     ZwQueryDefaultUILanguage
     ZwQueryDirectoryFile
     ZwQueryDirectoryFileEx
     ZwQueryDirectoryObject
+    ZwQueryDriverEntryOrder
     ZwQueryEaFile
     ZwQueryFullAttributesFile
     ZwQueryInformationByName
+    ZwQueryInformationCpuPartition
     ZwQueryInformationEnlistment
     ZwQueryInformationFile
     ZwQueryInformationJobObject
@@ -2904,6 +3114,7 @@ EXPORTS
     ZwQueryInformationTransaction
     ZwQueryInformationTransactionManager
     ZwQueryInstallUILanguage
+    ZwQueryIntervalProfile
     ZwQueryKey
     ZwQueryLicenseValue
     ZwQueryObject
@@ -2930,16 +3141,30 @@ EXPORTS
     ZwReleaseSemaphore
     ZwRemoveIoCompletion
     ZwRemoveIoCompletionEx
+    ZwRenameKey
+    ZwReplaceKey
+    ZwRequestPort
+    ZwRequestWaitReplyPort
     ZwResetEvent
     ZwResetWriteWatch
+    ZwRestoreKey
     ZwResumeThread
     ZwRollbackComplete
     ZwRollbackEnlistment
     ZwRollbackRegistryTransaction
     ZwRollbackTransaction
+    ZwSaveKey
+    ZwSaveKeyEx
+    ZwSecureConnectPort
+    ZwSetBootEntryOrder
+    ZwSetBootOptions
     ZwSetCachedSigningLevel
+    ZwSetDefaultLocale
+    ZwSetDefaultUILanguage
+    ZwSetDriverEntryOrder
     ZwSetEaFile
     ZwSetEvent
+    ZwSetInformationCpuPartition
     ZwSetInformationEnlistment
     ZwSetInformationFile
     ZwSetInformationJobObject
@@ -2951,23 +3176,28 @@ EXPORTS
     ZwSetInformationToken
     ZwSetInformationTransaction
     ZwSetInformationVirtualMemory
+    ZwSetIntervalProfile
     ZwSetIoCompletion
     ZwSetIoCompletionEx
     ZwSetQuotaInformationFile
     ZwSetSecurityObject
     ZwSetSystemEnvironmentValueEx
     ZwSetSystemInformation
+    ZwSetSystemTime
     ZwSetTimer
     ZwSetTimerEx
     ZwSetTimerResolution
     ZwSetValueKey
     ZwSetVolumeInformationFile
+    ZwStartProfile
+    ZwStopProfile
     ZwSuspendThread
     ZwSystemDebugControl
     ZwTerminateJobObject
     ZwTerminateProcess
     ZwTraceControl
     ZwTraceEvent
+    ZwTranslateFilePath
     ZwUnloadDriver
     ZwUnloadKey
     ZwUnloadKey2
@@ -3044,6 +3274,8 @@ EXPORTS
     _itow
     _itow_s
     _local_unwind
+    _ltoa_s
+    _ltow_s
     _makepath_s
     _purecall
     _setjmp
@@ -3065,6 +3297,7 @@ EXPORTS
     _strset_s
     _strtoui64
     _strupr
+    _swprintf
     _ui64toa_s
     _ui64tow_s
     _ultoa_s
@@ -3101,6 +3334,7 @@ EXPORTS
     iswspace
     isxdigit
     mbstowcs
+    mbtowc
     memchr
     memcmp
     memcpy
@@ -3114,6 +3348,7 @@ EXPORTS
     sprintf
     sprintf_s
     sqrt
+    sqrtf
     srand
     sscanf_s
     strcat
@@ -3164,6 +3399,9 @@ EXPORTS
     wcsstr
     wcstombs
     wcstoul
+    wctomb
     x86BiosAllocateBuffer
     x86BiosCall
     x86BiosFreeBuffer
+    x86BiosReadMemory
+    x86BiosWriteMemory

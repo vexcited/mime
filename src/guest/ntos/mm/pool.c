@@ -533,3 +533,34 @@ void ExInitializePool(void)
 {
   big_grow(POOL_BIG_INITIAL);
 }
+
+SIZE_T NTAPI ExQueryPoolBlockSize(PVOID pool_block, PBOOLEAN quota_charged)
+{
+  if (quota_charged)
+    *quota_charged = FALSE;
+  if (!pool_block)
+    return 0;
+  if (((ULONG_PTR)pool_block & (PAGE_SIZE - 1)) == 0) {
+    SIZE_T found = 0;
+    ULONG64 state = KiAcquireRawLock(&g_big_lock);
+    if (g_big && g_big_cap) {
+      ULONG mask = g_big_cap - 1u;
+      ULONG slot = big_hash(pool_block, mask);
+      for (ULONG step = 0; step < g_big_cap; step++) {
+        ULONG idx = (slot + step) & mask;
+        if (!g_big[idx].Used)
+          break;
+        if (g_big[idx].Address == pool_block) {
+          found = (SIZE_T)g_big[idx].Pages << PAGE_SHIFT;
+          break;
+        }
+      }
+    }
+    KiReleaseRawLock(&g_big_lock, state);
+    return found;
+  }
+  POOL_HEADER *h = (POOL_HEADER *)pool_block - 1;
+  if (h->Magic == POOL_MAGIC)
+    return (SIZE_T)h->Size;
+  return 0;
+}
