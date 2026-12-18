@@ -13,7 +13,7 @@
 #include <mime/nt.h>
 
 #define MIME_CONDRV_DEVICE L"\\Device\\ConDrv"
-#define MIME_CONDRV_STREAM_DEVICE L"\\Device\\ConDrvStream" /* \Input, \Output, \Error: redirected streams as pipe ends */
+#define MIME_CONDRV_STREAM_DEVICE MIME_CONDRV_DEVICE
 
 /* names under the device that open handles. */
 #define MIME_CONDRV_CURRENT_IN L"CurrentIn"       /* the input of the process's console */

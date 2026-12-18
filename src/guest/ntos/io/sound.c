@@ -12,7 +12,10 @@ static const GUID DEVINTERFACE_AUDIO_CAPTURE = {0x2EEF81BE, 0x33FA, 0x4800, {0x9
 
 /* only the thread of the host's changes runs here. */
 static MimeAudioDeviceList *g_list;
-static WCHAR g_known[MAX_ENDPOINTS][INSTANCE_CHARS], g_now[MAX_ENDPOINTS][INSTANCE_CHARS];
+static WCHAR g_known[MAX_ENDPOINTS][INSTANCE_CHARS];
+static WCHAR g_now[MAX_ENDPOINTS][INSTANCE_CHARS];
+static PDEVICE_OBJECT g_known_pdo[MAX_ENDPOINTS];
+static PDEVICE_OBJECT g_now_pdo[MAX_ENDPOINTS];
 static ULONG g_known_count;
 static PDRIVER_OBJECT g_audio_driver;
 static ULONG g_pdo_seq;
@@ -65,11 +68,11 @@ static PCWSTR audio_parent_instance(void)
   return nullptr;
 }
 
-static BOOLEAN create_audio_pdo(WCHAR out[48])
+static PDEVICE_OBJECT create_audio_pdo(WCHAR out[48])
 {
   PDRIVER_OBJECT drv = audio_driver();
   if (!drv)
-    return FALSE;
+    return nullptr;
   ULONG id = ++g_pdo_seq;
   _snwprintf(out, 47, L"\\Device\\HDAudioPdo%u", id);
   out[47] = 0;
@@ -77,53 +80,56 @@ static BOOLEAN create_audio_pdo(WCHAR out[48])
   RtlInitUnicodeString(&u, out);
   PDEVICE_OBJECT dev = nullptr;
   if (!NT_SUCCESS(IoCreateDevice(drv, 0, &u, 0x0000001Du, 0, FALSE, &dev)))
-    return FALSE;
+    return nullptr;
   dev->Flags &= ~(ULONG)DO_DEVICE_INITIALIZING;
-  return TRUE;
+  return dev;
 }
 
 static void widen(const char *utf8, WCHAR *out, ULONG chars)
 {
-    ULONG written = 0;
-    out[0] = 0;
-    RtlUTF8ToUnicodeN(out, (chars - 1) * sizeof(WCHAR), &written, utf8, (ULONG)strlen(utf8));
-    out[written / sizeof(WCHAR)] = 0;
+  ULONG written = 0;
+  out[0] = 0;
+  RtlUTF8ToUnicodeN(out, (chars - 1) * sizeof(WCHAR), &written, utf8,
+                    (ULONG)strlen(utf8));
+  out[written / sizeof(WCHAR)] = 0;
 }
 
-static BOOLEAN known(WCHAR list[][INSTANCE_CHARS], ULONG count, PCWSTR instance)
+static LONG find_known(WCHAR list[][INSTANCE_CHARS], ULONG count,
+                       PCWSTR instance)
 {
-    for (ULONG i = 0; i < count; i++)
-        if (!wcscmp(list[i], instance))
-            return TRUE;
-    return FALSE;
+  for (ULONG i = 0; i < count; i++) {
+    if (!wcscmp(list[i], instance))
+      return (LONG)i;
+  }
+  return -1;
 }
 
-/*
- * windows shows an audio endpoint as a software device named by the id mmdevapi gives it, with the device interface
- * of its direction. the interface is there to be listed and watched: sound goes through the audio streams.
- */
-static void add_endpoint(PCWSTR instance, const MimeAudioDevice *d, BOOLEAN capture)
+static PDEVICE_OBJECT add_endpoint(PCWSTR instance, const MimeAudioDevice *d,
+                                   BOOLEAN capture)
 {
-    WCHAR name[RTL_NUMBER_OF(d->name)], port[RTL_NUMBER_OF(d->port)];
-    widen(d->name, name, RTL_NUMBER_OF(name));
-    widen(d->port, port, RTL_NUMBER_OF(port));
-    MIME_DEVICE_PROPERTIES props = {
-        .DeviceDesc = port[0] ? port : name,
-        .HardwareIds = L"MMDEVAPI\\AudioEndpoints\0",
-        .Class = L"AudioEndpoint",
-        .ClassGuid = L"{c166523c-fe0c-4a94-a586-f1a80cfbbf3e}",
-        .Manufacturer = L"Microsoft",
-        .FriendlyName = name,
-    };
+  WCHAR name[RTL_NUMBER_OF(d->name)], port[RTL_NUMBER_OF(d->port)];
+  widen(d->name, name, RTL_NUMBER_OF(name));
+  widen(d->port, port, RTL_NUMBER_OF(port));
+  MIME_DEVICE_PROPERTIES props = {
+    .DeviceDesc = port[0] ? port : name,
+    .HardwareIds = L"MMDEVAPI\\AudioEndpoints\0",
+    .Class = L"AudioEndpoint",
+    .ClassGuid = L"{c166523c-fe0c-4a94-a586-f1a80cfbbf3e}",
+    .Manufacturer = L"Microsoft",
+    .FriendlyName = name,
+  };
   if (NT_SUCCESS(MimePnpAddDevice(instance, audio_parent_instance(), &props))) {
     WCHAR pdo_name[48] = {};
-    if (create_audio_pdo(pdo_name)) {
+    PDEVICE_OBJECT pdo = create_audio_pdo(pdo_name);
+    if (pdo) {
       MimePnpAddInterface(
         instance,
         capture ? &DEVINTERFACE_AUDIO_CAPTURE : &DEVINTERFACE_AUDIO_RENDER,
         pdo_name);
+      return pdo;
     }
   }
+  return nullptr;
 }
 
 void IopSyncAudioEndpoints(void)
@@ -155,16 +161,26 @@ void IopSyncAudioEndpoints(void)
                        L"SWD\\MMDEVAPI\\{0.0.%u.00000000}.{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
                        capture, g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12], g[13], g[14],
                        g[15]);
-            if (known(g_now, count, instance))
-                continue;
+            if (find_known(g_now, count, instance) >= 0)
+              continue;
+            LONG old_idx = find_known(g_known, g_known_count, instance);
+            if (old_idx >= 0)
+              g_now_pdo[count] = g_known_pdo[old_idx];
+            else
+              g_now_pdo[count] = add_endpoint(instance, d, capture != 0);
             count++;
-            if (!known(g_known, g_known_count, instance))
-                add_endpoint(instance, d, capture != 0);
         }
     }
-    for (ULONG i = 0; i < g_known_count; i++)
-        if (!known(g_now, count, g_known[i]))
-            MimePnpRemoveDevice(g_known[i]);
+    for (ULONG i = 0; i < g_known_count; i++) {
+      if (find_known(g_now, count, g_known[i]) < 0) {
+        MimePnpRemoveDevice(g_known[i]);
+        if (g_known_pdo[i]) {
+          IoDeleteDevice(g_known_pdo[i]);
+          g_known_pdo[i] = nullptr;
+        }
+      }
+    }
     memcpy(g_known, g_now, sizeof(g_known[0]) * count);
+    memcpy(g_known_pdo, g_now_pdo, sizeof(g_known_pdo[0]) * count);
     g_known_count = count;
 }

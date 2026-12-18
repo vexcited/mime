@@ -188,7 +188,7 @@ BOOLEAN NTAPI FsRtlIsExtentDangling(ULONG64 page, ULONG64 count)
 }
 
 /* the filter manager's table of routines, given once it loads. */
-#define MIME_FLTMGR_MAGIC 0x544C464D454D494DULL
+#define MIME_FLTMGR_MAGIC 0xA7C39E51D284F60BULL
 
 typedef struct _MIME_FLTMGR_CALLS {
     ULONG64 Magic;

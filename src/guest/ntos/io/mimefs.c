@@ -147,7 +147,7 @@ static MIMEFS_SOP *sop_acquire(ULONG volume, ULONG64 file_id)
   MIMEFS_SOP *sop = *link;
   if (!sop) {
     sop = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*sop),
-                          KI_TAG('M', 'f', 'S', 'p'));
+                          KI_TAG('N', 't', 'f', 'c'));
     if (sop) {
       sop->Volume = volume;
       sop->FileId = file_id;
@@ -253,7 +253,7 @@ static NTSTATUS share_open(MIMEFS_FCB *fcb, UCHAR bits)
     SHARE_FILE **link = share_slot(fcb->Volume, fcb->FileId), *f = *link;
     if (!share_allows(f, bits)) {
         status = STATUS_SHARING_VIOLATION;
-    } else if (!f && !(f = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*f), KI_TAG('M', 'f', 'S', 'h')))) {
+    } else if (!f && !(f = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*f), KI_TAG('N', 't', 'f', 'c')))) {
         status = STATUS_INSUFFICIENT_RESOURCES;
     } else {
         if (!*link) {
@@ -463,17 +463,43 @@ static BOOLEAN access_time_disabled(void)
     return TRUE;
 }
 
+static ULONG64 rom_base_filetime(void)
+{
+  return HalBootInfo && HalBootInfo->install_filetime
+           ? HalBootInfo->install_filetime
+           : HalRomFiletime();
+}
+
+static void rom_timestamps(const char *path, ULONG64 size, ULONG64 *created,
+                           ULONG64 *written)
+{
+  ULONG64 base = rom_base_filetime();
+  ULONG64 h = 0xCBF29CE484222325ull ^ size;
+  for (ULONG i = 0; path && path[i]; i++)
+    h = (h ^ (UCHAR)path[i]) * 0x100000001B3ull;
+  ULONG64 age_sec = h % (30ull * 86400ull);
+  ULONG64 sub_tick = (h >> 24) % 10000000ull;
+  ULONG64 inst_off = ((h >> 12) % 3600ull) * 10000000ull + sub_tick;
+  *created = base + inst_off;
+  *written = base > age_sec * 10000000ull + sub_tick
+               ? base - age_sec * 10000000ull - sub_tick
+               : base;
+}
+
 static void rom_info(const MimeRomEntry *rom, MimeFsInfo *info)
 {
-    memset(info, 0, sizeof(*info));
-    /* a file of the manifest is microsoft's copy and has its size: the rom has no bytes for it. */
-    info->size = rom->genuine ? rom->genuine_size : rom->size;
-    info->allocation_size = (info->size + PAGE_SIZE - 1) & ~(ULONG64)(PAGE_SIZE - 1);
-    info->creation_time = info->access_time = info->write_time = info->change_time = HalRomFiletime();
-    /* an ntfs file reference: sequence number 1, mft records after the reserved ones. */
-    info->file_id = (1ull << 48) | (0x1000 + (ULONG64)(rom - HalRomEntry(0)));
-    info->attributes = FILE_ATTRIBUTE_ARCHIVE;
-    info->links = 1;
+  memset(info, 0, sizeof(*info));
+  info->size = rom->genuine ? rom->genuine_size : rom->size;
+  info->allocation_size = (info->size + PAGE_SIZE - 1) & ~(ULONG64)(PAGE_SIZE - 1);
+  ULONG64 created = 0, written = 0;
+  rom_timestamps(rom->path, info->size, &created, &written);
+  info->creation_time = created;
+  info->access_time = created;
+  info->write_time = written;
+  info->change_time = created;
+  info->file_id = (1ull << 48) | (0x1000 + (ULONG64)(rom - HalRomEntry(0)));
+  info->attributes = FILE_ATTRIBUTE_ARCHIVE;
+  info->links = 1;
 }
 
 /* the length of the rom entry name when it is a direct child of dir, else 0. */
@@ -603,7 +629,7 @@ static NTSTATUS create_rom(PIRP irp, PFILE_OBJECT file, const MimeRomEntry *rom,
         security->Checked = TRUE;
         file->ReadAccess = (granted & (FILE_READ_DATA | FILE_EXECUTE)) != 0;
     }
-    MIMEFS_FCB *fcb = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MIMEFS_FCB), KI_TAG('M', 'f', 'F', 'c'));
+    MIMEFS_FCB *fcb = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MIMEFS_FCB), KI_TAG('N', 't', 'f', 'c'));
     if (!fcb)
         return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
     fcb->Rom = rom;
@@ -722,8 +748,11 @@ static void esp_info(const ESP_NODE *node, MimeFsInfo *info)
   ULONG sz = esp_synth_size(node->Synthetic);
   info->size = sz;
   info->allocation_size = (sz + PAGE_SIZE - 1) & ~(ULONG64)(PAGE_SIZE - 1);
-  info->creation_time = info->access_time = info->write_time =
-    info->change_time = HalRomFiletime();
+  ULONG64 ts = rom_base_filetime() + (ULONG64)node->Id * 1370000000ull;
+  info->creation_time = ts;
+  info->access_time = ts;
+  info->write_time = ts + 10000000ull;
+  info->change_time = ts + 10000000ull;
   info->file_id = (1ull << 48) | (0x2000ull + node->Id);
   info->attributes = node->Directory
     ? FILE_ATTRIBUTE_DIRECTORY
@@ -941,7 +970,7 @@ static void esp_fill_bcd(UCHAR *buf, ULONG size)
   if (size < 0x2000u)
     return;
   ULONG hbin_sz = size - 0x1000u;
-  ULONG64 ts = HalRomFiletime();
+  ULONG64 ts = rom_base_filetime() + 4500000000ull;
   UCHAR *hbin = buf + 0x1000u;
   memcpy(hbin, "hbin", 4);
   memcpy(hbin + 8, &hbin_sz, 4);
@@ -999,7 +1028,7 @@ static void esp_fill_bcd(UCHAR *buf, ULONG size)
   for (ULONG i = 0; cur_guid[i] && i < 47; i++)
     cur_wguid[i] = (WCHAR)(UCHAR)cur_guid[i];
 
-  UCHAR zero8[8] = {};
+  UCHAR zero1 = 0;
   UCHAR one8[8] = {1};
   UCHAR hv8[8] = {HalBootInfo->vbs_enabled ? 1u : 0u};
 
@@ -1007,8 +1036,8 @@ static void esp_fill_bcd(UCHAR *buf, ULONG size)
   ULONG bm_el[5] = {
     bcd_elem_sz(&b, "12000002", L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi"),
     bcd_elem_sz(&b, "12000004", L"Windows Boot Manager"),
-    bcd_elem_bin(&b, "16000048", zero8, 8u),
-    bcd_elem_bin(&b, "16000049", zero8, 8u),
+    bcd_elem_bin(&b, "16000048", &zero1, 1u),
+    bcd_elem_bin(&b, "16000049", &zero1, 1u),
     bcd_elem_sz(&b, "23000003", cur_wguid),
   };
   const char *bm_names[5] = {
@@ -1022,8 +1051,8 @@ static void esp_fill_bcd(UCHAR *buf, ULONG size)
   ULONG cur_el[7] = {
     bcd_elem_sz(&b, "12000002", L"\\Windows\\system32\\winload.efi"),
     bcd_elem_sz(&b, "12000004", L"Windows 11"),
-    bcd_elem_bin(&b, "16000048", zero8, 8u),
-    bcd_elem_bin(&b, "16000049", zero8, 8u),
+    bcd_elem_bin(&b, "16000048", &zero1, 1u),
+    bcd_elem_bin(&b, "16000049", &zero1, 1u),
     bcd_elem_sz(&b, "22000002", L"\\Windows"),
     bcd_elem_bin(&b, "250000c2", one8, 8u),
     bcd_elem_bin(&b, "250000f0", hv8, 8u),
@@ -1124,7 +1153,7 @@ static NTSTATUS create_esp(PIRP irp, PFILE_OBJECT file, ACCESS_MASK access,
     file->ReadAccess = (granted & (FILE_READ_DATA | FILE_EXECUTE)) != 0;
   }
   MIMEFS_FCB *fcb = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MIMEFS_FCB),
-                                    KI_TAG('M', 'f', 'F', 'c'));
+                                    KI_TAG('N', 't', 'f', 'c'));
   if (!fcb)
     return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
   fcb->EspNode = node;
@@ -1156,7 +1185,7 @@ static ULONG64 ensure_genuine(MIMEFS_FCB *fcb)
         return handle;
     if (!fcb->Rom->genuine)
         return 0;
-    MimeFsInfo *info = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*info), KI_TAG('M', 'f', 'G', 'i'));
+    MimeFsInfo *info = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*info), KI_TAG('N', 't', 'f', 's'));
     if (!info)
         return 0;
     ULONG64 opened = 0;
@@ -1222,7 +1251,7 @@ BOOLEAN IoGetFileWindowEx(PFILE_OBJECT file, BOOLEAN writable, ULONG64 minimum_s
         if (fcb->Rom->genuine) {
             ULONG64 genuine = ensure_genuine(fcb);
             MIMEFS_WINDOW_REF *r =
-                genuine ? ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), KI_TAG('M', 'f', 'W', 'r')) : nullptr;
+                genuine ? ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), KI_TAG('N', 't', 'f', 'f')) : nullptr;
             ULONG64 window = 0;
             if (r && FsCacheMapPrivate(genuine, FALSE, &window)) {
                 memset(r, 0, sizeof(*r));
@@ -1245,7 +1274,7 @@ BOOLEAN IoGetFileWindowEx(PFILE_OBJECT file, BOOLEAN writable, ULONG64 minimum_s
         return FALSE;
     if (fcb->Directory || fcb->StatOnly || (writable && !file->WriteAccess) || !NT_SUCCESS(ensure_host(fcb, file)))
         return FALSE;
-    MIMEFS_WINDOW_REF *r = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), KI_TAG('M', 'f', 'W', 'r'));
+    MIMEFS_WINDOW_REF *r = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), KI_TAG('N', 't', 'f', 'f'));
     if (!r)
         return FALSE;
     memset(r, 0, sizeof(*r));
@@ -1260,7 +1289,7 @@ BOOLEAN IoGetFileWindowEx(PFILE_OBJECT file, BOOLEAN writable, ULONG64 minimum_s
         done = TRUE;
     }
     if (!done) {
-        MimeFsInfo *info = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*info), KI_TAG('M', 'f', 'I', 'n'));
+        MimeFsInfo *info = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*info), KI_TAG('N', 't', 'f', 's'));
         if (info && NT_SUCCESS(query(fcb, info)) && (info->size || (writable && minimum_size))) {
             ULONG64 length = info->size;
             /* a section larger than the file extends the file. */
@@ -1310,7 +1339,7 @@ BOOLEAN IoGetGenuineFileWindow(PFILE_OBJECT file, PULONG64 pa, PULONG64 size,
   if (!genuine)
     return FALSE;
   MIMEFS_WINDOW_REF *r = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r),
-                                         KI_TAG('M', 'f', 'W', 'r'));
+                                         KI_TAG('N', 't', 'f', 'f'));
   ULONG64 window = 0;
   if (r && FsCacheMapPrivate(genuine, FALSE, &window)) {
     memset(r, 0, sizeof(*r));
@@ -1400,7 +1429,7 @@ NTSTATUS MimeFsDirectoryVolume(PFILE_OBJECT file, PULONG volume, PULONG64 host_h
 /* a host handle for the file of a deferred open, by its name or its id: 0 when the file is gone. */
 static ULONG64 open_deferred(MIMEFS_FCB *fcb, PFILE_OBJECT file, BOOLEAN by_id)
 {
-    MimeFsOpen *req = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsOpen), KI_TAG('M', 'f', 'O', 'p'));
+    MimeFsOpen *req = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsOpen), KI_TAG('N', 't', 'f', 's'));
     ULONG chars = file->FileName.Length / sizeof(WCHAR);
     if (!req || (!by_id && chars > RTL_NUMBER_OF(req->path))) {
         if (req)
@@ -1592,7 +1621,7 @@ static NTSTATUS follow_link(MIMEFS_VOLUME *vol, PFILE_OBJECT file, const MimeFsO
     }
     const WCHAR *rest = file->FileName.Buffer + prefix;
     ULONG rest_chars = name_chars - prefix, n = 0;
-    PWCHAR out = ExAllocatePool2(POOL_FLAG_NON_PAGED, (LINK_NAME_LIMIT + 2) * sizeof(WCHAR), KI_TAG('M', 'f', 'L', 'k'));
+    PWCHAR out = ExAllocatePool2(POOL_FLAG_NON_PAGED, (LINK_NAME_LIMIT + 2) * sizeof(WCHAR), KI_TAG('N', 't', 'f', 's'));
     if (!out)
         return STATUS_INSUFFICIENT_RESOURCES;
     if (!relative) {
@@ -1693,7 +1722,7 @@ static NTSTATUS NTAPI mimefs_create(PDEVICE_OBJECT device, PIRP irp)
     /* user mode programs are held to file descriptors, the kernel and drivers are not. */
     BOOLEAN check = (stack->Flags & SL_FORCE_ACCESS_CHECK) && security && SeAccessCheckRequired();
 
-    MimeFsOpen *req = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsOpen), KI_TAG('M', 'f', 'O', 'p'));
+    MimeFsOpen *req = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsOpen), KI_TAG('N', 't', 'f', 's'));
     if (!req)
         return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
     ULONG chars = file->FileName.Length / sizeof(WCHAR);
@@ -2013,7 +2042,7 @@ opened:
     }
     ExFreePool(req);
 
-    MIMEFS_FCB *fcb = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MIMEFS_FCB), KI_TAG('M', 'f', 'F', 'c'));
+    MIMEFS_FCB *fcb = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MIMEFS_FCB), KI_TAG('N', 't', 'f', 'c'));
     if (!fcb) {
         if (host)
             HalHypercallUnlocked(MIME_HC_FS_CLOSE, host, 0, 0, 0, 0, 0, nullptr);
@@ -2091,7 +2120,7 @@ opened:
         /* the attributes a new file is made with, which windows keeps with the archive one. */
         ULONG made = stack->Parameters.Create.FileAttributes &
                      (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_TEMPORARY);
-        MimeFsBasic *change = made ? ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*change), KI_TAG('M', 'f', 'B', 's')) : nullptr;
+        MimeFsBasic *change = made ? ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*change), KI_TAG('N', 't', 'f', 's')) : nullptr;
         if (change) {
             memset(change, 0, sizeof(*change));
             change->attributes = made | (fcb->Directory ? 0 : FILE_ATTRIBUTE_ARCHIVE);
@@ -2217,7 +2246,7 @@ static void touch_access(MIMEFS_FCB *fcb)
     if (fcb->LastTouch && now.QuadPart - fcb->LastTouch < 10000000)
         return;
     fcb->LastTouch = now.QuadPart;
-    MimeFsBasic *touch = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*touch), KI_TAG('M', 'f', 'B', 's'));
+    MimeFsBasic *touch = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*touch), KI_TAG('N', 't', 'f', 's'));
     if (!touch)
         return;
     memset(touch, 0, sizeof(*touch));
@@ -2241,7 +2270,7 @@ static NTSTATUS mimefs_append(PIRP irp, PIO_STACK_LOCATION stack, MIMEFS_FCB *fc
     NTSTATUS status = FsWbSync(&fcb->Wb);
     if (!NT_SUCCESS(status))
         return complete(irp, status, 0);
-    PUCHAR bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, length < MIMEFS_APPEND_MAX ? length : MIMEFS_APPEND_MAX, KI_TAG('M', 'f', 'B', 'n'));
+    PUCHAR bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, length < MIMEFS_APPEND_MAX ? length : MIMEFS_APPEND_MAX, KI_TAG('N', 't', 'f', 'f'));
     if (!bounce)
         return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
     ULONG64 bounce_pa = HalPhysicalOf(bounce);
@@ -2559,7 +2588,7 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
         if (offset >= total)
             return complete(irp, STATUS_END_OF_FILE, 0);
         ULONG n = total - (ULONG)offset < length ? total - (ULONG)offset : length;
-        UCHAR *tmp = ExAllocatePool2(POOL_FLAG_NON_PAGED, total, KI_TAG('M', 'f', 'E', 's'));
+        UCHAR *tmp = ExAllocatePool2(POOL_FLAG_NON_PAGED, total, KI_TAG('N', 't', 'f', 's'));
         if (!tmp)
             return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
         if (fcb->EspNode->Synthetic == ESP_SYNTH_BOOTSTAT)
@@ -2584,7 +2613,7 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
                 return complete(irp, STATUS_END_OF_FILE, 0);
             ULONG want = fcb->GenuineSize - offset < length ? (ULONG)(fcb->GenuineSize - offset) : length;
             PUCHAR bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, want < MIMEFS_CHUNK ? want : MIMEFS_CHUNK,
-                                            KI_TAG('M', 'f', 'B', 'n'));
+                                            KI_TAG('N', 't', 'f', 'f'));
             if (!bounce)
                 return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
             ULONG64 bounce_pa = HalPhysicalOf(bounce);
@@ -2636,7 +2665,7 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
     ULONG cached;
     if (!write && fcb->Cache && FsCacheRead(fcb->Cache, fcb->HostHandle, offset, user, length, &cached))
         return complete(irp, cached ? STATUS_SUCCESS : STATUS_END_OF_FILE, cached);
-    PUCHAR bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, length < MIMEFS_CHUNK ? length : MIMEFS_CHUNK, KI_TAG('M', 'f', 'B', 'n'));
+    PUCHAR bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, length < MIMEFS_CHUNK ? length : MIMEFS_CHUNK, KI_TAG('N', 't', 'f', 'f'));
     if (!bounce)
         return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
     ULONG64 bounce_pa = HalPhysicalOf(bounce);
@@ -2709,7 +2738,7 @@ static NTSTATUS query_links(PFILE_OBJECT file, MIMEFS_FCB *fcb, PUCHAR out, ULON
     } else {
         ULONG64 capacity = 2048;
         for (int attempt = 0; attempt < 3; attempt++) {
-            raw = ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)capacity, KI_TAG('M', 'f', 'L', 's'));
+            raw = ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)capacity, KI_TAG('N', 't', 'f', 's'));
             if (!raw)
                 return STATUS_INSUFFICIENT_RESOURCES;
             ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_LINKS, fcb->HostHandle, HalPhysicalOf(raw), capacity, 0, 0, 0, &need);
@@ -2775,7 +2804,7 @@ static NTSTATUS NTAPI mimefs_query_info(PDEVICE_OBJECT device, PIRP irp)
         if (!NT_SUCCESS(status))
             return complete(irp, status, 0);
     }
-    MimeFsInfo *info = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsInfo), KI_TAG('M', 'f', 'I', 'n'));
+    MimeFsInfo *info = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsInfo), KI_TAG('N', 't', 'f', 's'));
     if (!info)
         return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
     NTSTATUS qs = query(fcb, info);
@@ -3041,7 +3070,7 @@ static PWCHAR name_in_directory(PFILE_OBJECT file, PFILE_OBJECT dir, const WCHAR
 /* what the host has under a name of the volume, without opening it. */
 static BOOLEAN stat_name(ULONG volume, const WCHAR *path, ULONG chars, MimeFsInfo *info)
 {
-    MimeFsOpen *req = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsOpen), KI_TAG('M', 'f', 'O', 'p'));
+    MimeFsOpen *req = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsOpen), KI_TAG('N', 't', 'f', 's'));
     if (!req || chars > RTL_NUMBER_OF(req->path)) {
         if (req)
             ExFreePool(req);
@@ -3088,7 +3117,7 @@ static NTSTATUS rename_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MI
         if (c < ' ' || c == '*' || c == '?' || c == '<' || c == '>' || c == '|' || c == '"' || c == ':')
             return STATUS_OBJECT_NAME_INVALID;
     }
-    PWCHAR text = ExAllocatePool2(POOL_FLAG_NON_PAGED, leaf * sizeof(WCHAR), KI_TAG('M', 'f', 'R', 'n'));
+    PWCHAR text = ExAllocatePool2(POOL_FLAG_NON_PAGED, leaf * sizeof(WCHAR), KI_TAG('N', 't', 'f', 's'));
     if (!text)
         return STATUS_INSUFFICIENT_RESOURCES;
     memcpy(text, name + start, leaf * sizeof(WCHAR));
@@ -3238,7 +3267,7 @@ static NTSTATUS link_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MIME
         if (!NT_SUCCESS(pinned))
             return pinned;
     }
-    PWCHAR text = ExAllocatePool2(POOL_FLAG_NON_PAGED, leaf * sizeof(WCHAR), KI_TAG('M', 'f', 'L', 'k'));
+    PWCHAR text = ExAllocatePool2(POOL_FLAG_NON_PAGED, leaf * sizeof(WCHAR), KI_TAG('N', 't', 'f', 's'));
     if (!text)
         return STATUS_INSUFFICIENT_RESOURCES;
     memcpy(text, name + start, leaf * sizeof(WCHAR));
@@ -3290,7 +3319,7 @@ static NTSTATUS NTAPI mimefs_set_info(PDEVICE_OBJECT device, PIRP irp)
          */
         if (allocation || FsWbIsMapped(fcb->Volume, fcb->FileId)) {
             FsWbSync(&fcb->Wb);
-            MimeFsInfo *current = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*current), KI_TAG('M', 'f', 'I', 'n'));
+            MimeFsInfo *current = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*current), KI_TAG('N', 't', 'f', 's'));
             if (!current)
                 return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
             NTSTATUS known = query(fcb, current);
@@ -3344,7 +3373,7 @@ static NTSTATUS NTAPI mimefs_set_info(PDEVICE_OBJECT device, PIRP irp)
     case FileRenameInformationEx: {
         PFILE_OBJECT file = stack->FileObject;
         UNICODE_STRING from = {};
-        if (file->FileName.Length && (from.Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, file->FileName.Length, KI_TAG('M', 'f', 'N', 'm')))) {
+        if (file->FileName.Length && (from.Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, file->FileName.Length, KI_TAG('N', 't', 'f', 's')))) {
             memcpy(from.Buffer, file->FileName.Buffer, file->FileName.Length);
             from.Length = from.MaximumLength = file->FileName.Length;
         }
@@ -3369,7 +3398,7 @@ static NTSTATUS NTAPI mimefs_set_info(PDEVICE_OBJECT device, PIRP irp)
         for (ULONG i = 0; i < 4; i++)
             if (given[i] < -2)
                 return complete(irp, STATUS_INVALID_PARAMETER, 0);
-        MimeFsBasic *change = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*change), KI_TAG('M', 'f', 'B', 's'));
+        MimeFsBasic *change = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*change), KI_TAG('N', 't', 'f', 's'));
         if (!change)
             return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
         memset(change, 0, sizeof(*change));
@@ -3533,7 +3562,7 @@ static BOOLEAN host_dir_entry(MIMEFS_FCB *fcb, ULONG index, MimeFsDirEntry *out)
     ULONG64 pat_pa = (index == 0 && fcb->Pattern.Buffer && fcb->Pattern.Length) ? HalPhysicalOf(fcb->Pattern.Buffer) : 0;
     ULONG64 pat_chars = pat_pa ? (ULONG64)(fcb->Pattern.Length / sizeof(WCHAR)) : 0;
     if (!fcb->Batch)
-        fcb->Batch = ExAllocatePool2(POOL_FLAG_NON_PAGED, DIR_BATCH * sizeof(MimeFsDirEntry), KI_TAG('M', 'f', 'D', 'b'));
+        fcb->Batch = ExAllocatePool2(POOL_FLAG_NON_PAGED, DIR_BATCH * sizeof(MimeFsDirEntry), KI_TAG('N', 't', 'f', 's'));
     if (!fcb->Batch) {
         ULONG64 more = 0;
         ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_READDIR, fcb->HostHandle, index, HalPhysicalOf(out), 0, pat_pa,
@@ -3613,7 +3642,7 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
     }
     ULONG plen = fcb->Pattern.Length / sizeof(WCHAR);
 
-    MimeFsDirEntry *de = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsDirEntry), KI_TAG('M', 'f', 'D', 'e'));
+    MimeFsDirEntry *de = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MimeFsDirEntry), KI_TAG('N', 't', 'f', 's'));
     if (!de)
         return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
     PCUNICODE_STRING dir = &stack->FileObject->FileName;
@@ -3777,7 +3806,10 @@ static NTSTATUS NTAPI mimefs_query_volume(PDEVICE_OBJECT device, PIRP irp)
       if (length < 18)
         return complete(irp, STATUS_INFO_LENGTH_MISMATCH, 0);
       memset(out, 0, 18);
-      *(PULONG64)(out + 0) = HalRomFiletime();
+      ULONG64 base = rom_base_filetime();
+      ULONG64 delta = (vol->Esp ? 1200000000ull : 600000000ull) +
+                      (ULONG64)(vol->Serial & 0xFFFFu) * 10000000ull;
+      *(PULONG64)(out + 0) = base > delta ? base - delta : base;
       *(PULONG)(out + 8) = vol->Serial;
       *(PULONG)(out + 12) = label_bytes;
       out[16] = vol->Esp ? 0 : 1;
@@ -4555,13 +4587,20 @@ static NTSTATUS nvme_protocol_query(PIRP irp, PIO_STACK_LOCATION stack,
              (command.RequestValue == NVME_OPCODE_IDENTIFY &&
               command.RequestSubValue == NVME_CNS_NAMESPACE))
       nvme_identify_namespace(vol, d, page);
+    else if (command.RequestValue == 2u ||
+             (command.RequestValue == NVME_OPCODE_IDENTIFY &&
+              command.RequestSubValue == 2u)) {
+      memset(page, 0, sizeof(page));
+      *(ULONG *)page = 1u;
+    }
     else
       memset(page, 0, sizeof(page));
   }
   else if (command.DataType == 2) {
     length = 512;
     if (command.RequestValue == NVME_LOG_PAGE_SMART_HEALTH &&
-        (command.RequestSubValue == 0 ||
+        (command.RequestSubValue == 0 || command.RequestSubValue == 1u ||
+         command.RequestSubValue == 0xFFFFFFFFu ||
          command.RequestSubValue == NVME_LOG_PAGE_SMART_HEALTH))
       nvme_smart_log(vol, d, page);
     else
@@ -4588,7 +4627,7 @@ static NTSTATUS nvme_protocol_query(PIRP irp, PIO_STACK_LOCATION stack,
     MIMEFS_PROTOCOL_DESCRIPTOR *descriptor = (MIMEFS_PROTOCOL_DESCRIPTOR *)irp->AssociatedIrp.SystemBuffer;
     memset(descriptor, 0, sizeof(*descriptor) + copy_data);
     descriptor->Version = compat_version ? 1u : (ULONG)sizeof(*descriptor);
-    descriptor->Size = sizeof(*descriptor);
+    descriptor->Size = (ULONG)(sizeof(*descriptor) + copy_data);
     descriptor->Data = command;
     descriptor->Data.DataOffset = sizeof(MIMEFS_PROTOCOL_SPECIFIC_DATA);
     descriptor->Data.DataLength = copy_data;
@@ -4739,18 +4778,19 @@ static NTSTATUS storage_query(PIRP irp, PIO_STACK_LOCATION stack,
     return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 
   UCHAR bus = drive_bus_type(d);
-  const char *vendor = drive_vendor_id(bus);
+  BOOLEAN is_nvme = d->is_nvme != 0 || bus == 17u;
+  const char *vendor = is_nvme ? "" : drive_vendor_id(bus);
   const char *product = drive_model(d);
   const char *revision = drive_firmware(d);
   char serial[32];
   drive_serial(d, (PUCHAR)serial);
-  ULONG vlen = (ULONG)strlen(vendor) + 1;
+  ULONG vlen = is_nvme ? 0u : (ULONG)strlen(vendor) + 1;
   ULONG plen = (ULONG)strlen(product) + 1;
   ULONG rlen = (ULONG)strlen(revision) + 1;
   ULONG slen = (ULONG)strlen(serial) + 1;
   ULONG need = sizeof(MIMEFS_DEVICE_DESCRIPTOR) + vlen + plen + rlen + slen;
 
-  UCHAR buf[256] = {};
+  UCHAR buf[512] = {};
   if (need > sizeof(buf))
     return complete(irp, STATUS_BUFFER_TOO_SMALL, need);
   MIMEFS_DEVICE_DESCRIPTOR *desc = (MIMEFS_DEVICE_DESCRIPTOR *)buf;
@@ -4764,9 +4804,14 @@ static NTSTATUS storage_query(PIRP irp, PIO_STACK_LOCATION stack,
   desc->RawPropertiesLength =
       need - (ULONG)offsetof(MIMEFS_DEVICE_DESCRIPTOR, RawDeviceProperties);
   ULONG at = sizeof(*desc);
-  desc->VendorIdOffset = at;
-  memcpy(buf + at, vendor, vlen);
-  at += vlen;
+  if (vlen) {
+    desc->VendorIdOffset = at;
+    memcpy(buf + at, vendor, vlen);
+    at += vlen;
+  }
+  else {
+    desc->VendorIdOffset = 0;
+  }
   desc->ProductIdOffset = at;
   memcpy(buf + at, product, plen);
   at += plen;
@@ -5110,7 +5155,7 @@ static NTSTATUS scsi_pass_through(PIRP irp, PIO_STACK_LOCATION stack,
     data = ata_data_buffer(irp, 0, xfer, TRUE);
   }
 
-  UCHAR reply[96] = {};
+  UCHAR reply[512] = {};
   ULONG produced = 0;
   UCHAR op = cdb[0];
   if (op == 0x12u) {
@@ -5145,6 +5190,60 @@ static NTSTATUS scsi_pass_through(PIRP irp, PIO_STACK_LOCATION stack,
     reply[11] = (UCHAR)bps;
     produced = 32;
   }
+  else if (op == 0xA0u) {
+    reply[3] = 8u;
+    produced = 16;
+  }
+  else if (op == 0x1Au) {
+    UCHAR pc = cdb[2] & 0x3Fu;
+    if (pc == 0x08u || pc == 0x3Fu) {
+      reply[0] = 23u;
+      reply[4] = 0x08u;
+      reply[5] = 0x12u;
+      reply[6] = 0x04u;
+      produced = 24;
+    }
+    else {
+      reply[0] = 3u;
+      produced = 4;
+    }
+  }
+  else if (op == 0x5Au) {
+    UCHAR pc = cdb[2] & 0x3Fu;
+    if (pc == 0x08u || pc == 0x3Fu) {
+      reply[1] = 26u;
+      reply[8] = 0x08u;
+      reply[9] = 0x12u;
+      reply[10] = 0x04u;
+      produced = 28;
+    }
+    else {
+      reply[1] = 6u;
+      produced = 8;
+    }
+  }
+  else if (op == 0x85u || op == 0xA1u) {
+    UCHAR features = op == 0x85u ? cdb[4] : cdb[3];
+    UCHAR cmd = op == 0x85u ? cdb[14] : cdb[9];
+    if (cmd == ATA_CMD_IDENTIFY) {
+      drive_identify(vol, d, reply);
+      produced = 512;
+    }
+    else if (cmd == ATA_CMD_SMART &&
+             features == ATA_SUBCMD_SMART_READ_DATA) {
+      drive_smart(vol, d, reply);
+      produced = 512;
+    }
+    else if (cmd == ATA_CMD_SMART &&
+             features == ATA_SUBCMD_SMART_READ_THRESHOLDS) {
+      drive_smart_thresholds(reply);
+      produced = 512;
+    }
+    else if (cmd == ATA_CMD_SMART &&
+             features == ATA_SUBCMD_SMART_RETURN_STATUS) {
+      produced = 0;
+    }
+  }
   else if (op != 0x00u) {
     return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
   }
@@ -5163,6 +5262,8 @@ static NTSTATUS scsi_pass_through(PIRP irp, PIO_STACK_LOCATION stack,
   }
   return complete(irp, st, NT_SUCCESS(st) ? info : 0);
 }
+
+static ULONG scsi_port_for_volume(const MIMEFS_VOLUME *v);
 
 static NTSTATUS storage_protocol_command(PIRP irp, PIO_STACK_LOCATION stack,
                                          MIMEFS_VOLUME *vol)
@@ -5607,14 +5708,10 @@ static NTSTATUS NTAPI mimefs_device_control(PDEVICE_OBJECT device, PIRP irp)
       if (length < 8)
         return complete(irp, STATUS_BUFFER_TOO_SMALL, 8);
       UCHAR *out = irp->AssociatedIrp.SystemBuffer;
-      ULONG dev_num = vol->Esp ? 0 :
-        vol->HostVolume >= MIME_FS_VOLUME_DRIVE
-          ? vol->HostVolume - MIME_FS_VOLUME_DRIVE
-          : 0;
       *(ULONG *)out = 8u;
-      out[4] = 0;
+      out[4] = (UCHAR)scsi_port_for_volume(vol);
       out[5] = 0;
-      out[6] = (UCHAR)dev_num;
+      out[6] = 0;
       out[7] = 0;
       return complete(irp, STATUS_SUCCESS, 8);
     }
@@ -5800,7 +5897,7 @@ static NTSTATUS validate_reparse(const REPARSE_DATA_BUFFER *b, ULONG length)
 
 static void reparse_changed(PFILE_OBJECT file, MIMEFS_FCB *fcb)
 {
-    MimeFsInfo *now = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*now), KI_TAG('M', 'f', 'I', 'n'));
+    MimeFsInfo *now = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*now), KI_TAG('N', 't', 'f', 's'));
     FsCacheInvalidate(fcb->Volume, fcb->FileId);
     if (now) {
         if (NT_SUCCESS(query(fcb, now))) {
@@ -5841,7 +5938,7 @@ static NTSTATUS reparse_set(PIRP irp, PFILE_OBJECT file, MIMEFS_FCB *fcb, const 
         return STATUS_PRIVILEGE_NOT_HELD;
     if (!fcb->HostHandle)
         return STATUS_INVALID_DEVICE_REQUEST;
-    MimeFsReparse *r = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), KI_TAG('M', 'f', 'R', 'p'));
+    MimeFsReparse *r = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), KI_TAG('N', 't', 'f', 's'));
     if (!r)
         return STATUS_INSUFFICIENT_RESOURCES;
     memset(r, 0, sizeof(*r));
@@ -5890,7 +5987,7 @@ static NTSTATUS reparse_get(PIRP irp, MIMEFS_FCB *fcb, ULONG out_length, PULONG 
 {
     if (!fcb->Link || !fcb->HostHandle)
         return STATUS_NOT_A_REPARSE_POINT;
-    MimeFsReparse *r = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), KI_TAG('M', 'f', 'R', 'p'));
+    MimeFsReparse *r = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), KI_TAG('N', 't', 'f', 's'));
     if (!r)
         return STATUS_INSUFFICIENT_RESOURCES;
     ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_GET_REPARSE, fcb->HostHandle, HalPhysicalOf(r), 0, 0, 0, 0, nullptr);
@@ -5903,7 +6000,7 @@ static NTSTATUS reparse_get(PIRP irp, MIMEFS_FCB *fcb, ULONG out_length, PULONG 
     BOOLEAN junction = r->tag == IO_REPARSE_TAG_MOUNT_POINT;
     /* a symbolic link keeps the print name first, as CreateSymbolicLink writes it, a junction the substitute name. */
     ULONG header = junction ? 16 : 20, total = header + sl + pl + (junction ? 4 : 0);
-    PUCHAR whole = ExAllocatePool2(POOL_FLAG_NON_PAGED, total, KI_TAG('M', 'f', 'R', 'q'));
+    PUCHAR whole = ExAllocatePool2(POOL_FLAG_NON_PAGED, total, KI_TAG('N', 't', 'f', 's'));
     if (!whole) {
         ExFreePool(r);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -5969,7 +6066,10 @@ static NTSTATUS reparse_delete(PFILE_OBJECT file, MIMEFS_FCB *fcb, const REPARSE
  * journal's identity comes from the volume serial, its next usn grows with what the volume wrote, and the record
  * versions are windows 11's. the buffer decides the version of the answer, the largest that fits.
  */
+#define FSCTL_ENUM_USN_DATA 0x000900B3u
+#define FSCTL_READ_USN_JOURNAL 0x000900BBu
 #define FSCTL_QUERY_USN_JOURNAL 0x000900F4u
+#define FSCTL_READ_UNPRIVILEGED_USN_JOURNAL 0x000903ABu
 
 typedef struct MIMEFS_USN_JOURNAL_DATA {
     ULONG64 UsnJournalID;
@@ -5984,30 +6084,180 @@ typedef struct MIMEFS_USN_JOURNAL_DATA {
 #define USN_JOURNAL_DATA_V0_SIZE 56
 #define USN_JOURNAL_DATA_V1_SIZE 64
 
+static ULONG64 usn_journal_id(const MIMEFS_VOLUME *vol)
+{
+  return rom_base_filetime() ^ ((ULONG64)vol->Serial << 16);
+}
+
+static LONG64 usn_next_value(const MIMEFS_VOLUME *vol)
+{
+  ULONG64 writes = 0;
+  for (ULONG i = 0; i < MIMEFS_MAX_CPUS; i++)
+    writes += vol->Counters[i].Writes;
+  return 0x10000000ll + (LONG64)writes * 0x60;
+}
+
 static NTSTATUS query_usn_journal(PIRP irp, MIMEFS_VOLUME *vol, ULONG length)
 {
-    if (vol->HostVolume != MIME_FS_VOLUME_SYSTEM)
-        return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
-    if (length < USN_JOURNAL_DATA_V0_SIZE)
+  if (vol->HostVolume != MIME_FS_VOLUME_SYSTEM)
+    return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+  if (length < USN_JOURNAL_DATA_V0_SIZE)
+    return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+  MIMEFS_USN_JOURNAL_DATA d = {};
+  d.UsnJournalID = usn_journal_id(vol);
+  d.FirstUsn = 0;
+  d.NextUsn = usn_next_value(vol);
+  d.LowestValidUsn = 0;
+  d.MaxUsn = 0x00000FFFFFFF0000ll;
+  d.MaximumSize = 0x2000000;
+  d.AllocationDelta = 0x800000;
+  d.MinSupportedMajorVersion = 2;
+  d.MaxSupportedMajorVersion = 4;
+  ULONG size = length >= sizeof(d)             ? sizeof(d)
+             : length >= USN_JOURNAL_DATA_V1_SIZE ? USN_JOURNAL_DATA_V1_SIZE
+                                                  : USN_JOURNAL_DATA_V0_SIZE;
+  memcpy(irp->AssociatedIrp.SystemBuffer, &d, size);
+  return complete(irp, STATUS_SUCCESS, size);
+}
+
+static NTSTATUS fsctl_read_in(PIRP irp, PIO_STACK_LOCATION stack, PVOID dst,
+                              ULONG len)
+{
+  if (irp->AssociatedIrp.SystemBuffer) {
+    memcpy(dst, irp->AssociatedIrp.SystemBuffer, len);
+    return STATUS_SUCCESS;
+  }
+  PVOID src = stack->Parameters.DeviceIoControl.Type3InputBuffer;
+  if (!src)
+    return STATUS_INVALID_PARAMETER;
+  if (irp->RequestorMode == UserMode)
+    return KiCopyFromUser(dst, src, len);
+  memcpy(dst, src, len);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS fsctl_write_out(PIRP irp, const void *src, ULONG len)
+{
+  if (irp->AssociatedIrp.SystemBuffer) {
+    memcpy(irp->AssociatedIrp.SystemBuffer, src, len);
+    return STATUS_SUCCESS;
+  }
+  if (!irp->UserBuffer)
+    return STATUS_INVALID_PARAMETER;
+  if (irp->RequestorMode == UserMode)
+    return KiCopyToUser(irp->UserBuffer, src, len);
+  memcpy(irp->UserBuffer, src, len);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS read_usn_journal(PIRP irp, PIO_STACK_LOCATION stack,
+                                 MIMEFS_VOLUME *vol, ULONG in_length,
+                                 ULONG out_length)
+{
+  if (vol->HostVolume != MIME_FS_VOLUME_SYSTEM)
+    return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+  if (in_length < 40u)
+    return complete(irp, STATUS_INVALID_PARAMETER, 0);
+  if (out_length < sizeof(LONG64))
+    return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+  UCHAR req[40] = {};
+  NTSTATUS st = fsctl_read_in(irp, stack, req, sizeof(req));
+  if (!NT_SUCCESS(st))
+    return complete(irp, st, 0);
+  ULONG64 req_id = 0;
+  memcpy(&req_id, req + 32, sizeof(req_id));
+  if (req_id != usn_journal_id(vol))
+    return complete(irp, STATUS_INVALID_PARAMETER, 0);
+  LONG64 next = usn_next_value(vol);
+  st = fsctl_write_out(irp, &next, sizeof(next));
+  return complete(irp, st, NT_SUCCESS(st) ? sizeof(next) : 0);
+}
+
+static NTSTATUS enum_usn_data(PIRP irp, PIO_STACK_LOCATION stack,
+                              MIMEFS_VOLUME *vol, ULONG in_length,
+                              ULONG out_length)
+{
+  if (vol->HostVolume != MIME_FS_VOLUME_SYSTEM)
+    return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+  if (in_length < 24u)
+    return complete(irp, STATUS_INVALID_PARAMETER, 0);
+  if (out_length < sizeof(ULONG64))
+    return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+  UCHAR req[24] = {};
+  NTSTATUS st = fsctl_read_in(irp, stack, req, sizeof(req));
+  if (!NT_SUCCESS(st))
+    return complete(irp, st, 0);
+  ULONG64 start_frn = 0;
+  memcpy(&start_frn, req, sizeof(start_frn));
+  ULONG64 low_frn = start_frn & 0xFFFFFFFFFFFFull;
+  if (low_frn >= 0x1000ull && (low_frn - 0x1000ull) > 0xFFFFFFFFull)
+    return complete(irp, STATUS_END_OF_FILE, 0);
+  ULONG idx = low_frn >= 0x1000ull ? (ULONG)(low_frn - 0x1000ull) : 0u;
+  ULONG cap = out_length > (1024u * 1024u) ? (1024u * 1024u) : out_length;
+  PUCHAR buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, cap, KI_TAG('N', 't', 'f', 's'));
+  if (!buf)
+    return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+  ULONG pos = sizeof(ULONG64);
+  ULONG emitted = 0;
+  ULONG64 next_frn = start_frn;
+  for (;; idx++) {
+    const MimeRomEntry *rom = HalRomEntry(idx);
+    if (!rom)
+      break;
+    if (!mime_rom_visible(rom, HalBootInfo->rom_hardware))
+      continue;
+    ULONG plen = 0;
+    while (plen < sizeof(rom->path) && rom->path[plen])
+      plen++;
+    ULONG slash = plen;
+    while (slash && rom->path[slash - 1] != '\\')
+      slash--;
+    ULONG leaf_chars = plen - slash;
+    if (!leaf_chars || leaf_chars > 255u)
+      continue;
+    ULONG name_bytes = leaf_chars * sizeof(WCHAR);
+    ULONG rec_len = (60u + name_bytes + 7u) & ~7u;
+    if (pos + rec_len > cap) {
+      if (!emitted) {
+        ExFreePool(buf);
         return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
-    MIMEFS_USN_JOURNAL_DATA d = {};
-    ULONG64 writes = 0;
-    for (ULONG i = 0; i < MIMEFS_MAX_CPUS; i++)
-        writes += vol->Counters[i].Writes;
-    d.UsnJournalID = HalRomFiletime() ^ ((ULONG64)vol->Serial << 16);
-    d.FirstUsn = 0;
-    d.NextUsn = 0x10000000ll + (LONG64)writes * 0x60;
-    d.LowestValidUsn = 0;
-    /* ntfs tells this end for a journal of 32 megabytes. */
-    d.MaxUsn = 0x00000FFFFFFF0000ll;
-    d.MaximumSize = 0x2000000;
-    d.AllocationDelta = 0x800000;
-    d.MinSupportedMajorVersion = 2;
-    d.MaxSupportedMajorVersion = 4;
-    ULONG size = length >= sizeof(d) ? sizeof(d) : length >= USN_JOURNAL_DATA_V1_SIZE ? USN_JOURNAL_DATA_V1_SIZE
-                                                                                       : USN_JOURNAL_DATA_V0_SIZE;
-    memcpy(irp->AssociatedIrp.SystemBuffer, &d, size);
-    return complete(irp, STATUS_SUCCESS, size);
+      }
+      break;
+    }
+    PUCHAR rec = buf + pos;
+    memset(rec, 0, rec_len);
+    ULONG64 frn = (1ull << 48) | (0x1000ull + idx);
+    ULONG64 parent_frn = (5ull << 48) | 5ull;
+    ULONG64 created = 0, written = 0;
+    rom_timestamps(rom->path, rom->genuine ? rom->genuine_size : rom->size,
+                   &created, &written);
+    LONG64 usn = (LONG64)(idx + 1u) * 0x60ll;
+    *(PULONG)(rec + 0) = rec_len;
+    *(PUSHORT)(rec + 4) = 2u;
+    *(PUSHORT)(rec + 6) = 0u;
+    *(PULONG64)(rec + 8) = frn;
+    *(PULONG64)(rec + 16) = parent_frn;
+    memcpy(rec + 24, &usn, sizeof(usn));
+    *(PULONG64)(rec + 32) = created;
+    *(PULONG)(rec + 40) = 0x80000100u;
+    *(PULONG)(rec + 52) = FILE_ATTRIBUTE_ARCHIVE;
+    *(PUSHORT)(rec + 56) = (USHORT)name_bytes;
+    *(PUSHORT)(rec + 58) = 60u;
+    PWCHAR dst = (PWCHAR)(rec + 60);
+    for (ULONG k = 0; k < leaf_chars; k++)
+      dst[k] = (WCHAR)(UCHAR)rom->path[slash + k];
+    pos += rec_len;
+    emitted++;
+    next_frn = (1ull << 48) | (0x1000ull + idx + 1u);
+  }
+  if (!emitted) {
+    ExFreePool(buf);
+    return complete(irp, STATUS_END_OF_FILE, 0);
+  }
+  memcpy(buf, &next_frn, sizeof(next_frn));
+  st = fsctl_write_out(irp, buf, pos);
+  ExFreePool(buf);
+  return complete(irp, st, NT_SUCCESS(st) ? pos : 0);
 }
 
 /*
@@ -6060,7 +6310,7 @@ static NTSTATUS object_id(PIRP irp, MIMEFS_VOLUME *vol, PFILE_OBJECT file, ULONG
     object[10] |= 1;
     /* the host keeps the id with the file, as ntfs does, so it is there after a restart and after a rename. */
     ULONG64 hs = MIME_HC_STATUS_INVALID;
-    PUCHAR shared = !fcb->Rom && fcb->HostHandle ? ExAllocatePool2(POOL_FLAG_NON_PAGED, 16, KI_TAG('M', 'f', 'O', 'i')) : nullptr;
+    PUCHAR shared = !fcb->Rom && fcb->HostHandle ? ExAllocatePool2(POOL_FLAG_NON_PAGED, 16, KI_TAG('N', 't', 'f', 's')) : nullptr;
     if (shared) {
         memcpy(shared, object, 16);
         hs = HalHypercallUnlocked(MIME_HC_FS_OBJECT_ID, fcb->HostHandle, HalPhysicalOf(shared), create, 0, 0, 0, nullptr);
@@ -6120,7 +6370,7 @@ static ULONG64 sparse_call(MIMEFS_FCB *fcb, ULONG64 op, ULONG64 start, ULONG64 e
 /* the attributes of the file as the host keeps them now. */
 static NTSTATUS current_attributes(MIMEFS_FCB *fcb, ULONG *attributes)
 {
-    MimeFsInfo *info = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*info), KI_TAG('M', 'f', 'S', 'p'));
+    MimeFsInfo *info = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*info), KI_TAG('N', 't', 'f', 'c'));
     if (!info)
         return STATUS_INSUFFICIENT_RESOURCES;
     NTSTATUS status = query(fcb, info);
@@ -6141,7 +6391,7 @@ static void add_attributes(PFILE_OBJECT file, MIMEFS_FCB *fcb, ULONG attributes)
     ULONG wanted = (now & kept) | attributes;
     if (wanted == (now & kept) && !(now & FILE_ATTRIBUTE_NORMAL))
         return;
-    MimeFsBasic *change = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*change), KI_TAG('M', 'f', 'B', 's'));
+    MimeFsBasic *change = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*change), KI_TAG('N', 't', 'f', 's'));
     if (!change)
         return;
     memset(change, 0, sizeof(*change));
@@ -6180,7 +6430,7 @@ static NTSTATUS set_sparse(PIRP irp, PFILE_OBJECT file, MIMEFS_FCB *fcb, ULONG i
     status = host_status(sparse_call(fcb, MIME_FS_SPARSE_FILL, 0, 0, nullptr, 0, nullptr), FALSE);
     if (!NT_SUCCESS(status))
         return status;
-    MimeFsBasic *change = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*change), KI_TAG('M', 'f', 'B', 's'));
+    MimeFsBasic *change = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*change), KI_TAG('N', 't', 'f', 's'));
     if (!change)
         return STATUS_INSUFFICIENT_RESOURCES;
     memset(change, 0, sizeof(*change));
@@ -6240,7 +6490,7 @@ static NTSTATUS sparse_ranges(MIMEFS_FCB *fcb, ULONG64 start, ULONG64 end, ULONG
         return STATUS_SUCCESS;
     }
     enum { BATCH = 64 };
-    MimeFsRange *host = ExAllocatePool2(POOL_FLAG_NON_PAGED, BATCH * sizeof(MimeFsRange), KI_TAG('M', 'f', 'S', 'r'));
+    MimeFsRange *host = ExAllocatePool2(POOL_FLAG_NON_PAGED, BATCH * sizeof(MimeFsRange), KI_TAG('N', 't', 'f', 'c'));
     if (!host)
         return STATUS_INSUFFICIENT_RESOURCES;
     ULONG64 unit = MIME_FS_SPARSE_UNIT, at = start & ~(unit - 1);
@@ -6310,7 +6560,7 @@ static NTSTATUS query_allocated_ranges(PIRP irp, MIMEFS_FCB *fcb, ULONG in_lengt
         return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
     if (fcb->Directory)
         return complete(irp, STATUS_INVALID_PARAMETER, 0);
-    MimeFsInfo *info = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*info), KI_TAG('M', 'f', 'S', 'q'));
+    MimeFsInfo *info = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*info), KI_TAG('N', 't', 'f', 'c'));
     if (!info)
         return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
     NTSTATUS status = query(fcb, info);
@@ -6324,7 +6574,7 @@ static NTSTATUS query_allocated_ranges(PIRP irp, MIMEFS_FCB *fcb, ULONG in_lengt
         FsWbSync(&fcb->Wb);
     }
     ULONG room = length / sizeof(FILE_ALLOCATED_RANGE_BUFFER), n = 0;
-    FILE_ALLOCATED_RANGE_BUFFER *out = ExAllocatePool2(POOL_FLAG_NON_PAGED, room * sizeof(*out), KI_TAG('M', 'f', 'S', 'o'));
+    FILE_ALLOCATED_RANGE_BUFFER *out = ExAllocatePool2(POOL_FLAG_NON_PAGED, room * sizeof(*out), KI_TAG('N', 't', 'f', 'c'));
     if (!out)
         return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
     status = sparse_ranges(fcb, (ULONG64)offset, (ULONG64)(offset + span), size, sparse && !fcb->Rom, out, room, &n);
@@ -6338,7 +6588,7 @@ static ULONG64 compressed_size(MIMEFS_FCB *fcb, const MimeFsInfo *info)
 {
     if (!(info->attributes & FILE_ATTRIBUTE_SPARSE_FILE) || fcb->Rom || !fcb->HostHandle)
         return info->size;
-    FILE_ALLOCATED_RANGE_BUFFER *out = ExAllocatePool2(POOL_FLAG_NON_PAGED, 64 * sizeof(*out), KI_TAG('M', 'f', 'S', 'c'));
+    FILE_ALLOCATED_RANGE_BUFFER *out = ExAllocatePool2(POOL_FLAG_NON_PAGED, 64 * sizeof(*out), KI_TAG('N', 't', 'f', 'c'));
     if (!out)
         return info->size;
     ULONG64 total = 0, at = 0;
@@ -6451,6 +6701,15 @@ static NTSTATUS NTAPI mimefs_fs_control(PDEVICE_OBJECT device, PIRP irp)
         return ntfs_volume_data(irp, vol, length);
     case FSCTL_QUERY_USN_JOURNAL:
         return query_usn_journal(irp, vol, length);
+    case FSCTL_READ_USN_JOURNAL:
+    case FSCTL_READ_UNPRIVILEGED_USN_JOURNAL:
+        return read_usn_journal(irp, stack, vol,
+                                stack->Parameters.DeviceIoControl.InputBufferLength,
+                                length);
+    case FSCTL_ENUM_USN_DATA:
+        return enum_usn_data(irp, stack, vol,
+                             stack->Parameters.DeviceIoControl.InputBufferLength,
+                             length);
     case FSCTL_GET_OBJECT_ID:
         return object_id(irp, vol, stack->FileObject, length, FALSE);
     case FSCTL_CREATE_OR_GET_OBJECT_ID:
@@ -6579,6 +6838,25 @@ ULONG MimeFsVolumeDeviceName(ULONG host_volume, PWCHAR out, ULONG capacity)
  */
 static PDEVICE_OBJECT g_raw_disks[MIME_FS_MAX_DRIVES];
 static BOOLEAN g_raw_linked[MIME_FS_MAX_DRIVES];
+
+static ULONG scsi_port_for_volume(const MIMEFS_VOLUME *vol)
+{
+  if (vol->Esp || vol->HostVolume < MIME_FS_VOLUME_DRIVE)
+    return 0;
+  ULONG port = 1;
+  for (ULONG i = 0; i < MIME_FS_MAX_DRIVES; i++) {
+    if (!g_raw_disks[i])
+      continue;
+    const MIMEFS_VOLUME *rv = g_raw_disks[i]->DeviceExtension;
+    if (__atomic_load_n(&rv->Gone, __ATOMIC_ACQUIRE) ||
+        (rv->DriveFlags & MIME_FS_DRIVE_CDROM))
+      continue;
+    if (rv->HostVolume == vol->HostVolume)
+      return port;
+    port++;
+  }
+  return 1;
+}
 
 static NTSTATUS create_raw_disk(PDRIVER_OBJECT driver, ULONG disk_num,
                                 ULONG host_volume, ULONG serial,

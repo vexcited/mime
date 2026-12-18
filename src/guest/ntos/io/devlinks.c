@@ -16,6 +16,7 @@
 #define NET_CLASS L"{4d36e972-e325-11ce-bfc1-08002be10318}"
 #define VOLUME_CLASS L"{71a27cdd-812a-11d0-bec7-08002be2092f}"
 #define PROCESSOR_CLASS L"{50127dc3-0f36-415e-a6cc-4cb3be910b65}"
+#define USB_CLASS L"{36fc9e60-c465-11cf-8056-444553540000}"
 
 #define IF_PROCESSOR L"97fadb10-4e33-40ae-359c-8bef029dbdd0"
 #define IF_COOLING L"dbe4373d-3c81-40cb-ace4-e0e5d05f0c9f"
@@ -41,9 +42,12 @@
 #define IF_MONITOR L"e6f07b5f-ee97-4a90-b076-33f57bf4eaa7"
 #define IF_MONITOR_BRIGHTNESS L"10910c20-0c64-4172-9409-add3064c0cad"
 #define IF_MONITOR_VIDEO_OUTPUT L"866519b5-3f07-4c97-b7df-24c5d8a8ccb8"
+#define IF_USB_HOST_CONTROLLER L"3abf6f2d-71c4-462a-8a92-1e6861e6af27"
+#define IF_USB_HUB L"f18a0e88-c30c-11d0-8815-00a0c906bed8"
+#define IF_USB_DEVICE L"a5dcbf10-6530-11d2-901f-00c04fb951ed"
 
 static PDRIVER_OBJECT g_driver;
-static ULONG g_gpus, g_monitors;
+static ULONG g_gpus, g_monitors, g_usb_hubs, g_hcds;
 
 static BOOLEAN exists(PCWSTR path)
 {
@@ -415,10 +419,19 @@ static void present(PCWSTR instance, PCWSTR klass)
     } else if (!_wcsnicmp(instance, L"ACPI\\PNP0C0B\\", 13)) {
         pdo(0x20, target, RTL_NUMBER_OF(target));
         interfaces(instance, target, IF_THERMAL_ZONE, nullptr, nullptr, nullptr);
+    } else if (!_wcsnicmp(instance, L"USB\\ROOT_HUB", 12)) {
+        ULONG h = g_usb_hubs++;
+        pdo(0x90 + h, target, RTL_NUMBER_OF(target));
+        interfaces(instance, target, IF_USB_HUB, nullptr, nullptr, nullptr);
+    } else if (!_wcsnicmp(instance, L"USB\\VID_", 8)) {
+        ULONG h = g_usb_hubs++;
+        pdo(0xA0 + h, target, RTL_NUMBER_OF(target));
+        interfaces(instance, target, IF_USB_DEVICE, nullptr, nullptr, nullptr);
     } else if (!_wcsnicmp(instance, L"PCI\\", 4)) {
         ULONG number;
         PCWSTR a, b, c = nullptr;
         LONG bus = pci_number(instance);
+        BOOLEAN is_usb = FALSE;
         if (!_wcsicmp(klass, DISPLAY_CLASS)) {
             number = gpu_pdo[g_gpus < RTL_NUMBER_OF(gpu_pdo) ? g_gpus : RTL_NUMBER_OF(gpu_pdo) - 1];
             g_gpus++;
@@ -430,6 +443,10 @@ static void present(PCWSTR instance, PCWSTR klass)
             /* the storage controller, which is also what cools itself. */
             number = 1;
             a = IF_STORAGE_PORT, b = IF_COOLING;
+        } else if (!_wcsicmp(klass, USB_CLASS)) {
+            number = 7;
+            a = IF_USB_HOST_CONTROLLER, b = nullptr;
+            is_usb = TRUE;
         } else {
             return;
         }
@@ -437,6 +454,12 @@ static void present(PCWSTR instance, PCWSTR klass)
             number = (ULONG)bus;
         _snwprintf(target, RTL_NUMBER_OF(target), L"\\Device\\NTPNP_PCI%04u", number);
         interfaces(instance, target, a, b, c, nullptr);
+        if (is_usb) {
+          WCHAR hcd[32] = {};
+          _snwprintf(hcd, RTL_NUMBER_OF(hcd) - 1, L"\\GLOBAL??\\HCD%u",
+                     g_hcds++);
+          ObCreateSymbolicLink(hcd, target);
+        }
     }
 }
 
@@ -457,8 +480,6 @@ static void names(void)
         {L"CONIN$", L"\\Device\\ConDrv\\CurrentIn"},
         {L"CONOUT$", L"\\Device\\ConDrv\\CurrentOut"},
         {L"DD9ADAAA-2585-41C5-9847-28A19BA9F344", L"\\Device\\DD9ADAAA-2585-41C5-9847-28A19BA9F344"},
-        {L"DISPLAY1", L"\\Device\\Video0"},
-        {L"DISPLAY2", L"\\Device\\Video1"},
         {L"F70CD4CC-76B0-48DE-817F-4E22CCABCC17", L"\\Device\\F70CD4CC-76B0-48DE-817F-4E22CCABCC17"},
         {L"fsWrap", L"\\Device\\FsWrap"},
         {L"IPSECDOSPDevice", L"\\Device\\IPSECDOSP"},
@@ -502,6 +523,30 @@ static void names(void)
             continue;
         wcscat(link, table[i].Name);
         ObCreateSymbolicLink(link, table[i].Target);
+    }
+    ULONG displays = HalBootInfo ? HalBootInfo->gpu_count + 1u : 2u;
+    if (HalBootInfo && HalBootInfo->monitor_edid_count > displays)
+      displays = HalBootInfo->monitor_edid_count;
+    if (displays < 2u)
+      displays = 2u;
+    if (displays > 16u)
+      displays = 16u;
+    for (ULONG d = 0; d < displays; d++) {
+      WCHAR vdev[32] = {}, dlink[32] = {};
+      _snwprintf(vdev, RTL_NUMBER_OF(vdev) - 1, L"\\Device\\Video%u", d);
+      if (!exists(vdev) && g_driver) {
+        UNICODE_STRING vn;
+        RtlInitUnicodeString(&vn, vdev);
+        PDEVICE_OBJECT dev = nullptr;
+        if (NT_SUCCESS(IoCreateDevice(g_driver, 0, &vn, 0x00000023u, 0, FALSE,
+                                      &dev)))
+          dev->Flags &= ~(ULONG)DO_DEVICE_INITIALIZING;
+      }
+      if (exists(vdev)) {
+        _snwprintf(dlink, RTL_NUMBER_OF(dlink) - 1, L"\\GLOBAL??\\DISPLAY%u",
+                   d + 1u);
+        ObCreateSymbolicLink(dlink, vdev);
+      }
     }
     /* the way from a dos path back to the whole namespace: a link to nothing, so what follows starts at the root. */
     ObCreateSymbolicLink(L"\\GLOBAL??\\GLOBALROOT", L"");

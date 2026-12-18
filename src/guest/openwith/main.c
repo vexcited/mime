@@ -113,7 +113,7 @@ static void err_msg(const WCHAR *format, ...)
         L"\n", body);
   }
   else {
-    err(L"mime: %ls\n", body);
+    err(L"openwith: %ls\n", body);
   }
 }
 
@@ -458,7 +458,7 @@ static void list_ids_named(MENU *menu, const WCHAR *name)
 static int command_apps(int argc, WCHAR **argv)
 {
   if (argc) {
-    err(L"usage: mime apps\n");
+    err(L"usage: openwith apps\n");
     return EXIT_USAGE;
   }
 
@@ -470,7 +470,7 @@ static int command_apps(int argc, WCHAR **argv)
     if (tty) {
       out(ANSI_MUTED L"○" ANSI_RESET L" " ANSI_SOFT
           L"No apps in the Start Menu yet." ANSI_RESET L"\n");
-      out_tip(L"Install a program:", L"mime run ~/setup.exe");
+      out_tip(L"Install a program:", L"openwith open C:\\setup.exe");
     }
     else {
       out(L"No apps in the Start Menu.\n");
@@ -501,7 +501,7 @@ static int command_apps(int argc, WCHAR **argv)
 
   if (tty) {
     out(L"\n");
-    out_tip(L"Launch an app:", L"mime run <id>");
+    out_tip(L"Launch an app:", L"openwith open <id>");
   }
 
   HeapFree(GetProcessHeap(), 0, menu.Entries);
@@ -552,7 +552,7 @@ static int command_open(int argc, WCHAR **argv)
         list_ids_named(&menu, target);
     } else {
         err_msg(L"Could not find an app, program, or file named '%ls'.", target);
-        err_hint(L"List available apps:", L"mime apps");
+        err_hint(L"List available apps:", L"openwith apps");
     }
     HeapFree(GetProcessHeap(), 0, menu.Entries);
     return result;
@@ -781,7 +781,7 @@ static int command_schemes(int argc, WCHAR **argv)
 static int command_installed(int argc, WCHAR **argv)
 {
   if (argc) {
-    err(L"usage: mime apps --installed\n");
+    err(L"usage: openwith installed\n");
     return EXIT_USAGE;
   }
 
@@ -793,7 +793,7 @@ static int command_installed(int argc, WCHAR **argv)
     if (tty) {
       out(ANSI_MUTED L"○" ANSI_RESET L" " ANSI_SOFT
           L"No programs installed yet." ANSI_RESET L"\n");
-      out_tip(L"Install a program:", L"mime run ~/setup.exe");
+      out_tip(L"Install a program:", L"openwith open C:\\setup.exe");
     }
     else {
       out(L"No programs installed.\n");
@@ -832,7 +832,7 @@ static int command_installed(int argc, WCHAR **argv)
 
   if (tty) {
     out(L"\n");
-    out_tip(L"Remove a program:", L"mime uninstall <id>");
+    out_tip(L"Remove a program:", L"openwith uninstall <id>");
   }
 
   HeapFree(GetProcessHeap(), 0, programs);
@@ -924,7 +924,7 @@ static PROGRAM *find_owner(PROGRAM *programs, UINT count, const ENTRY *entry)
         CoUninitialize();
     if (!target[0]) {
       err_msg(L"App '%ls' does not point to an installed program.", entry->Id);
-      err_hint(L"See installed programs:", L"mime apps --installed");
+      err_hint(L"See installed programs:", L"openwith installed");
       return nullptr;
     }
     PROGRAM *owner = nullptr;
@@ -942,7 +942,7 @@ static PROGRAM *find_owner(PROGRAM *programs, UINT count, const ENTRY *entry)
     }
     if (!owner) {
       err_msg(L"No installed program owns the app '%ls'.", entry->Id);
-      err_hint(L"See installed programs:", L"mime apps --installed");
+      err_hint(L"See installed programs:", L"openwith installed");
       return nullptr;
     }
     if (ties) {
@@ -1030,7 +1030,7 @@ static int run_uninstaller(const PROGRAM *program)
 static int command_uninstall(int argc, WCHAR **argv)
 {
   if (argc != 1) {
-    err(L"usage: mime uninstall <id>\n");
+    err(L"usage: openwith uninstall <id>\n");
     return EXIT_USAGE;
   }
 
@@ -1058,7 +1058,7 @@ static int command_uninstall(int argc, WCHAR **argv)
     }
     else if (!entry) {
       err_msg(L"No installed program or app matches '%ls'.", argv[0]);
-      err_hint(L"See installed programs:", L"mime apps --installed");
+      err_hint(L"See installed programs:", L"openwith installed");
     }
     else {
       program = find_owner(programs, count, entry);

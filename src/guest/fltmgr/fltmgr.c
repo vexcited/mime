@@ -2,7 +2,7 @@
 #include <mime/ntse.h>
 #include "rtl.h"
 
-#define FLT_TAG 'tlFM'
+#define FLT_TAG 'nfMF'
 #define FLT_SD_TAG 'dsMF'
 #define FLT_RP_TAG 'prMF'
 
@@ -2256,7 +2256,7 @@ NTSTATUS NTAPI FltDeleteStreamHandleContext(PFLT_INSTANCE instance,
 
 /* --------------------------------------------------- operation dispatch */
 
-#define MIME_FLTMGR_MAGIC 0x544C464D454D494DULL
+#define MIME_FLTMGR_MAGIC 0xA7C39E51D284F60BULL
 
 typedef struct _FS_FILTER_SECTION_SYNC_OUTPUT {
   ULONG StructureSize;

@@ -96,9 +96,13 @@ static VERSION *saved_version(RECORD *rec)
     return nullptr;
 }
 
+static const BYTE kEsePayloadSig[8] = {
+  0xEF, 0xCD, 0xAB, 0x89, 0x20, 0x06, 0x01, 0x00
+};
+
 static void serialize(DB *db, BUF *b)
 {
-    put(b, "MIMEESE1", 8);
+    put(b, kEsePayloadSig, sizeof(kEsePayloadSig));
     ULONG ntables = 0;
     for (TABLE *t = db->tables; t; t = t->next)
         if (!t->deleted)
@@ -228,7 +232,8 @@ JET_ERR ese_index_record(TABLE *t, RECORD *rec, VERSION *v)
 static JET_ERR deserialize(DB *db, const BYTE *data, ULONG size)
 {
     RD r = {data, size, 8, FALSE};
-    if (size < 8 || memcmp(data, "MIMEESE1", 8))
+    if (size < sizeof(kEsePayloadSig) ||
+        memcmp(data, kEsePayloadSig, sizeof(kEsePayloadSig)))
         return JET_errDatabaseCorrupted;
     ULONG ntables = get32(&r);
     db->next_objid = get64(&r);
@@ -476,7 +481,8 @@ JET_ERR ese_load_db(DB *db, LPCWSTR path)
         db->version = *(ULONG *)(file + 8);
         memcpy(&db->sign, file + 0x18, 28);
         db->dbtime = *(ULONG64 *)(file + 0x10);
-        if (size.QuadPart >= 2 * ps + 16 && !memcmp(file + 2 * ps + 8, "MIMEESE1", 8)) {
+        if (size.QuadPart >= 2 * ps + 16 &&
+            !memcmp(file + 2 * ps + 8, kEsePayloadSig, sizeof(kEsePayloadSig))) {
             ULONG64 length = *(ULONG64 *)(file + 2 * ps);
             if (length + 8 + 2 * ps <= (ULONG64)size.QuadPart)
                 err = deserialize(db, file + 2 * ps + 8, (ULONG)length);

@@ -322,7 +322,7 @@ function(mime_arch_script out prefix arch)
     set(${out} ${script} PARENT_SCOPE)
 endfunction()
 
-set(MIME_LINK_FLAGS /nologo /build-id /nodefaultlib /opt:ref /incremental:no /filealign:0x1000
+set(MIME_LINK_FLAGS /nologo /nodefaultlib /opt:ref /incremental:no /filealign:0x1000
     /version:10.0 /osversion:10.0 /Brepro /release)
 if(MIME_GUEST_DEBUG)
     list(APPEND MIME_LINK_FLAGS /debug:dwarf)

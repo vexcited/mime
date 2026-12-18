@@ -321,6 +321,36 @@ CMAPI CONFIGRET WINAPI CM_Get_DevNode_Status(PULONG status, PULONG problem, DEVI
 
 /* ------------------------------------------------------------------ registry properties */
 
+#ifndef CM_DRP_CAPABILITIES
+#define CM_DRP_CAPABILITIES 0x00000010
+#endif
+#ifndef CM_DRP_UI_NUMBER
+#define CM_DRP_UI_NUMBER 0x00000011
+#endif
+#ifndef CM_DRP_BUSTYPEGUID
+#define CM_DRP_BUSTYPEGUID 0x00000014
+#endif
+#ifndef CM_DRP_LEGACYBUSTYPE
+#define CM_DRP_LEGACYBUSTYPE 0x00000015
+#endif
+#ifndef CM_DRP_BUSNUMBER
+#define CM_DRP_BUSNUMBER 0x00000016
+#endif
+#ifndef CM_DRP_ADDRESS
+#define CM_DRP_ADDRESS 0x0000001D
+#endif
+#ifndef CM_DRP_REMOVAL_POLICY
+#define CM_DRP_REMOVAL_POLICY 0x00000020
+#endif
+#ifndef CM_DRP_REMOVAL_POLICY_HW_DEFAULT
+#define CM_DRP_REMOVAL_POLICY_HW_DEFAULT 0x00000021
+#endif
+#ifndef CM_DRP_INSTALL_STATE
+#define CM_DRP_INSTALL_STATE 0x00000023
+#endif
+
+static BOOL parse_uint_after(PCWSTR text, PCWSTR prefix, ULONG *out);
+
 static PCWSTR value_name(ULONG property)
 {
     switch (property) {
@@ -346,9 +376,180 @@ static PCWSTR value_name(ULONG property)
         return L"FriendlyName";
     case CM_DRP_LOCATION_INFORMATION:
         return L"LocationInformation";
+    case CM_DRP_PHYSICAL_DEVICE_OBJECT_NAME:
+        return L"PhysicalDeviceObjectName";
+    case CM_DRP_CAPABILITIES:
+        return L"Capabilities";
+    case CM_DRP_UI_NUMBER:
+        return L"UINumber";
+    case CM_DRP_UPPERFILTERS:
+        return L"UpperFilters";
+    case CM_DRP_LOWERFILTERS:
+        return L"LowerFilters";
+    case CM_DRP_BUSNUMBER:
+        return L"BusNumber";
+    case CM_DRP_SECURITY:
+        return L"Security";
+    case CM_DRP_DEVTYPE:
+        return L"DeviceType";
+    case CM_DRP_EXCLUSIVE:
+        return L"Exclusive";
+    case CM_DRP_CHARACTERISTICS:
+        return L"DeviceCharacteristics";
+    case CM_DRP_ADDRESS:
+        return L"Address";
     default:
         return nullptr;
     }
+}
+
+static CONFIGRET drp_put_raw(
+  ULONG kind, const void *src, ULONG need, PULONG type, PVOID buffer,
+  PULONG length)
+{
+  if (type)
+    *type = kind;
+  if (!buffer || *length < need) {
+    *length = need;
+    return CR_BUFFER_SMALL;
+  }
+  memcpy(buffer, src, need);
+  *length = need;
+  return CR_SUCCESS;
+}
+
+static ULONG drp_hash_id(PCWSTR id)
+{
+  ULONG h = 2166136261u;
+  for (PCWSTR p = id; *p; p++) {
+    WCHAR c = *p;
+    if (c >= L'a' && c <= L'z')
+      c -= L'a' - L'A';
+    h = (h ^ (ULONG)c) * 16777619u;
+  }
+  return h;
+}
+
+static CONFIGRET drp_computed(
+  PCWSTR id, ULONG property, PULONG type, PVOID buffer, PULONG length)
+{
+  static const GUID bus_pci = {
+    0xC8EBDFB0, 0xB510, 0x11D0,
+    {0x80, 0xE5, 0x00, 0xA0, 0xC9, 0x25, 0x42, 0xE3}
+  };
+  static const GUID bus_usb = {
+    0x9D7DEBBC, 0xC85D, 0x11D1,
+    {0x9E, 0xB4, 0x00, 0x60, 0x08, 0xC3, 0xA1, 0x9A}
+  };
+  static const GUID bus_hid = {
+    0xEEAF37D0, 0x1963, 0x47C4,
+    {0xAA, 0x48, 0x72, 0x47, 0x6D, 0xB7, 0xCF, 0x49}
+  };
+  static const GUID bus_internal = {
+    0x2530EA73, 0x086B, 0x11D1,
+    {0xA0, 0x9F, 0x00, 0xC0, 0x4F, 0xC3, 0x40, 0xB1}
+  };
+
+  BOOL is_pci = !_wcsnicmp(id, L"PCI\\", 4);
+  BOOL is_usb = !_wcsnicmp(id, L"USB\\", 4);
+  BOOL is_hid = !_wcsnicmp(id, L"HID\\", 4);
+  BOOL is_acpi = !_wcsnicmp(id, L"ACPI\\", 5);
+  BOOL is_scsi = !_wcsnicmp(id, L"SCSI\\", 5);
+  BOOL is_stor = !_wcsnicmp(id, L"STORAGE\\", 8);
+
+  switch (property) {
+    case CM_DRP_BUSTYPEGUID: {
+      const GUID *g = is_pci ? &bus_pci : is_usb ? &bus_usb
+                      : is_hid ? &bus_hid : &bus_internal;
+      return drp_put_raw(REG_BINARY, g, sizeof(GUID), type, buffer, length);
+    }
+    case CM_DRP_LEGACYBUSTYPE: {
+      DWORD v = is_pci ? 5u : 15u;
+      return drp_put_raw(REG_DWORD, &v, sizeof(v), type, buffer, length);
+    }
+    case CM_DRP_CAPABILITIES: {
+      DWORD v = (is_usb || is_hid) ? 0x84u : 0x10u;
+      return drp_put_raw(REG_DWORD, &v, sizeof(v), type, buffer, length);
+    }
+    case CM_DRP_UI_NUMBER: {
+      DWORD v = 0;
+      return drp_put_raw(REG_DWORD, &v, sizeof(v), type, buffer, length);
+    }
+    case CM_DRP_DEVTYPE: {
+      DWORD v = (is_scsi || is_stor) ? 0x07u : 0x22u;
+      return drp_put_raw(REG_DWORD, &v, sizeof(v), type, buffer, length);
+    }
+    case CM_DRP_EXCLUSIVE: {
+      DWORD v = 0;
+      return drp_put_raw(REG_DWORD, &v, sizeof(v), type, buffer, length);
+    }
+    case CM_DRP_CHARACTERISTICS: {
+      DWORD v = 0x100u;
+      return drp_put_raw(REG_DWORD, &v, sizeof(v), type, buffer, length);
+    }
+    case CM_DRP_REMOVAL_POLICY:
+    case CM_DRP_REMOVAL_POLICY_HW_DEFAULT: {
+      DWORD v = (is_usb || is_hid) ? 3u : 1u;
+      return drp_put_raw(REG_DWORD, &v, sizeof(v), type, buffer, length);
+    }
+    case CM_DRP_INSTALL_STATE: {
+      DWORD v = 0;
+      return drp_put_raw(REG_DWORD, &v, sizeof(v), type, buffer, length);
+    }
+    case CM_DRP_PHYSICAL_DEVICE_OBJECT_NAME: {
+      WCHAR pdo[64];
+      ULONG h = drp_hash_id(id);
+      if (is_pci)
+        _snwprintf(pdo, RTL_NUMBER_OF(pdo), L"\\Device\\NTPNP_PCI%04lx",
+                   h & 0xFFFFu);
+      else if (is_usb)
+        _snwprintf(pdo, RTL_NUMBER_OF(pdo), L"\\Device\\USBPDO-%lu", h & 0xFFu);
+      else if (is_hid)
+        _snwprintf(pdo, RTL_NUMBER_OF(pdo), L"\\Device\\HIDPDO-%lu", h & 0xFFu);
+      else if (is_acpi)
+        _snwprintf(pdo, RTL_NUMBER_OF(pdo), L"\\Device\\%08lx", h & 0xFFFFu);
+      else
+        _snwprintf(pdo, RTL_NUMBER_OF(pdo), L"\\Device\\%08lx", h);
+      pdo[RTL_NUMBER_OF(pdo) - 1] = 0;
+      ULONG need = (ULONG)(lstrlenW(pdo) + 1) * sizeof(WCHAR);
+      return drp_put_raw(REG_SZ, pdo, need, type, buffer, length);
+    }
+    case CM_DRP_BUSNUMBER:
+    case CM_DRP_ADDRESS: {
+      HKEY ek = open_enum(id, KEY_READ);
+      if (ek) {
+        WCHAR loc[256] = {};
+        DWORD bytes = sizeof(loc) - sizeof(WCHAR), reg_type = 0;
+        BOOL have_loc = RegQueryValueExW(
+                          ek, L"LocationInformation", nullptr, &reg_type,
+                          (BYTE *)loc, &bytes) == 0 && reg_type == REG_SZ;
+        RegCloseKey(ek);
+        if (have_loc) {
+          ULONG bus = 0, dev = 0, fn = 0;
+          if (property == CM_DRP_BUSNUMBER &&
+              parse_uint_after(loc, L"PCI bus ", &bus)) {
+            return drp_put_raw(REG_DWORD, &bus, sizeof(bus), type, buffer,
+                               length);
+          }
+          if (property == CM_DRP_ADDRESS &&
+              parse_uint_after(loc, L"device ", &dev) &&
+              parse_uint_after(loc, L"function ", &fn)) {
+            ULONG addr = (dev << 16) | (fn & 0xFFFFu);
+            return drp_put_raw(REG_DWORD, &addr, sizeof(addr), type, buffer,
+                               length);
+          }
+        }
+      }
+      if (property == CM_DRP_BUSNUMBER) {
+        DWORD zero = 0;
+        return drp_put_raw(REG_DWORD, &zero, sizeof(zero), type, buffer,
+                           length);
+      }
+      return CR_NO_SUCH_VALUE;
+    }
+    default:
+      return CR_NO_SUCH_VALUE;
+  }
 }
 
 /* the enumerator is the first part of the instance id. */
@@ -425,7 +626,7 @@ CMAPI CONFIGRET WINAPI CM_Get_DevNode_Registry_PropertyW(DEVINST devinst, ULONG 
     PCWSTR name = value_name(property);
     HKEY key = name ? open_enum(id, KEY_READ) : nullptr;
     if (!key)
-        return CR_NO_SUCH_VALUE;
+        return drp_computed(id, property, type, buffer, length);
     DWORD kind = 0, size = buffer ? *length : 0;
     BOOL text = property == CM_DRP_DEVICEDESC || property == CM_DRP_MFG ||
                 property == CM_DRP_FRIENDLYNAME;
@@ -434,7 +635,7 @@ CMAPI CONFIGRET WINAPI CM_Get_DevNode_Registry_PropertyW(DEVINST devinst, ULONG 
                                             &size);
     RegCloseKey(key);
     if (error == ERROR_FILE_NOT_FOUND)
-        return CR_NO_SUCH_VALUE;
+        return drp_computed(id, property, type, buffer, length);
     if (type)
         *type = kind;
     *length = size;

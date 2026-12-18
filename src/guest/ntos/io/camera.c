@@ -54,6 +54,7 @@ typedef struct CAMERA_FILE {
 static CAMERA g_cameras[MIME_CAMERA_MAX];
 static PDEVICE_OBJECT g_devices[MIME_CAMERA_MAX];
 static PDRIVER_OBJECT g_driver;
+static ULONG g_pdo_seq;
 static KMUTEX g_lock;
 /* host answers to list and control requests land in g_page, format lists in g_formats. */
 static PVOID g_page;
@@ -129,12 +130,50 @@ static void name_camera(CAMERA *c)
                c->Info.product, c->Info.interface_number & 0xFF, tag, c->Info.interface_number);
 }
 
+static NTSTATUS NTAPI CameraDriverEntry(PDRIVER_OBJECT driver,
+                                        PUNICODE_STRING registry);
+
+static PDRIVER_OBJECT ensure_camera_driver(void)
+{
+  if (g_driver)
+    return g_driver;
+  PDRIVER_OBJECT driver = nullptr;
+  NTSTATUS status = IoCreateDriver(L"\\Driver\\usbvideo", CameraDriverEntry,
+                                   &driver);
+  if (!NT_SUCCESS(status)) {
+    KiLogPrintf("usbvideo failed to start: %08x", status);
+    return nullptr;
+  }
+  g_driver = driver;
+  return g_driver;
+}
+
 static void add_camera(CAMERA *c, const MimeCameraInfo *info)
 {
-    /* files from an earlier arrival stay listed until their handles close. */
-    c->Info = *info;
-    c->Used = TRUE;
-    name_camera(c);
+  PDRIVER_OBJECT drv = ensure_camera_driver();
+  if (!drv)
+    return;
+  ULONG slot = (ULONG)(c - g_cameras);
+  WCHAR dev_name[40];
+  ULONG seq = ++g_pdo_seq;
+  _snwprintf(dev_name, RTL_NUMBER_OF(dev_name) - 1, L"\\Device\\USBPDO-%u",
+             seq);
+  dev_name[RTL_NUMBER_OF(dev_name) - 1] = 0;
+  UNICODE_STRING udev;
+  RtlInitUnicodeString(&udev, dev_name);
+  PDEVICE_OBJECT dev = nullptr;
+  NTSTATUS status = IoCreateDevice(drv, sizeof(CAMERA_DEVICE), &udev,
+                                   MIME_CAMERA_DEVICE_TYPE, 0, FALSE, &dev);
+  if (!NT_SUCCESS(status))
+    return;
+  ((CAMERA_DEVICE *)dev->DeviceExtension)->Slot = slot;
+  dev->Flags &= ~(ULONG)DO_DEVICE_INITIALIZING;
+  g_devices[slot] = dev;
+
+  /* files from an earlier arrival stay listed until their handles close. */
+  c->Info = *info;
+  c->Used = TRUE;
+  name_camera(c);
 
     c->FormatCount = 0;
     c->Formats = nullptr;
@@ -192,13 +231,11 @@ static void add_camera(CAMERA *c, const MimeCameraInfo *info)
     };
     MimePnpAddDevice(c->Parent, nullptr, &usb);
     MimePnpAddDevice(c->Instance, c->Parent, &video);
-    WCHAR device[40];
-    _snwprintf(device, RTL_NUMBER_OF(device), L"\\Device\\Camera%u", (ULONG)(c - g_cameras));
     /* the categories usbvideo registers its interface in, each with the reference string "global". */
     static const GUID *const categories[] = {&KSCATEGORY_CAPTURE, &KSCATEGORY_RENDER, &KSCATEGORY_VIDEO,
                                              &KSCATEGORY_RENDER_EXT, &KSCATEGORY_VIDEO_CAMERA};
     for (ULONG i = 0; i < RTL_NUMBER_OF(categories); i++)
-        MimePnpAddInterfaceRef(c->Instance, categories[i], device, L"global");
+        MimePnpAddInterfaceRef(c->Instance, categories[i], dev_name, L"global");
 }
 
 static void signal_file(CAMERA_FILE *f)
@@ -209,17 +246,24 @@ static void signal_file(CAMERA_FILE *f)
 
 static void remove_camera(CAMERA *c)
 {
-    MimePnpRemoveDevice(c->Instance);
-    MimePnpRemoveDevice(c->Parent);
-    /* wake the programs using it so they see the stream is lost. */
-    for (PLIST_ENTRY e = c->Files.Flink; e != &c->Files; e = e->Flink) {
-        CAMERA_FILE *f = CONTAINING_RECORD(e, CAMERA_FILE, Links);
-        f->HostId = 0;
-        signal_file(f);
-    }
+  ULONG slot = (ULONG)(c - g_cameras);
+  MimePnpRemoveDevice(c->Instance);
+  MimePnpRemoveDevice(c->Parent);
+  /* wake the programs using it so they see the stream is lost. */
+  for (PLIST_ENTRY e = c->Files.Flink; e != &c->Files; e = e->Flink) {
+    CAMERA_FILE *f = CONTAINING_RECORD(e, CAMERA_FILE, Links);
+    f->HostId = 0;
+    signal_file(f);
+  }
+  if (g_devices[slot]) {
+    IoDeleteDevice(g_devices[slot]);
+    g_devices[slot] = nullptr;
+  }
+  if (c->Formats) {
     ExFreePool(c->Formats);
     c->Formats = nullptr;
-    c->Used = FALSE;
+  }
+  c->Used = FALSE;
 }
 
 /* adds devices for host cameras that came and removes the ones that went. */
@@ -280,14 +324,14 @@ static void frame(ULONG stream)
 
 void NTAPI MimeCameraEvent(const MimeInputEvent *ev)
 {
-    if (!g_driver || ev->type != MIME_INPUT_CAMERA)
-        return;
-    lock();
-    if (ev->flags == MIME_CAMERA_EVENT_CHANGED)
-        refresh();
-    else if (ev->flags == MIME_CAMERA_EVENT_FRAME)
-        frame((ULONG)ev->x);
-    unlock();
+  if (!g_page || !g_formats || ev->type != MIME_INPUT_CAMERA)
+    return;
+  lock();
+  if (ev->flags == MIME_CAMERA_EVENT_CHANGED)
+    refresh();
+  else if (ev->flags == MIME_CAMERA_EVENT_FRAME)
+    frame((ULONG)ev->x);
+  unlock();
 }
 
 /* ------------------------------------------------------------ streams */
@@ -558,54 +602,37 @@ static NTSTATUS NTAPI camera_control(PDEVICE_OBJECT device, PIRP irp)
     return complete_irp(irp, status, information);
 }
 
-static NTSTATUS NTAPI CameraDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
+static NTSTATUS NTAPI CameraDriverEntry(PDRIVER_OBJECT driver,
+                                        PUNICODE_STRING registry)
 {
-    driver->MajorFunction[IRP_MJ_CREATE] = camera_create;
-    driver->MajorFunction[IRP_MJ_CLEANUP] = camera_cleanup;
-    driver->MajorFunction[IRP_MJ_CLOSE] = camera_close;
-    driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = camera_control;
-    for (ULONG i = 0; i < MIME_CAMERA_MAX; i++) {
-        WCHAR buffer[32];
-        _snwprintf(buffer, RTL_NUMBER_OF(buffer), L"\\Device\\Camera%u", i);
-        UNICODE_STRING name;
-        RtlInitUnicodeString(&name, buffer);
-        NTSTATUS status = IoCreateDevice(driver, sizeof(CAMERA_DEVICE), &name, MIME_CAMERA_DEVICE_TYPE, 0, FALSE,
-                                         &g_devices[i]);
-        if (!NT_SUCCESS(status))
-            return status;
-        ((CAMERA_DEVICE *)g_devices[i]->DeviceExtension)->Slot = i;
-    }
-    return STATUS_SUCCESS;
+  (void)registry;
+  driver->MajorFunction[IRP_MJ_CREATE] = camera_create;
+  driver->MajorFunction[IRP_MJ_CLEANUP] = camera_cleanup;
+  driver->MajorFunction[IRP_MJ_CLOSE] = camera_close;
+  driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = camera_control;
+  return STATUS_SUCCESS;
 }
 
 void IopInitializeCameras(void)
 {
-    KeInitializeMutex(&g_lock, 0);
-    for (ULONG i = 0; i < MIME_CAMERA_MAX; i++)
-        InitializeListHead(&g_cameras[i].Files);
-    g_page = MmAllocateContiguousPages(4096);
-    g_formats = MmAllocateContiguousPages(FORMATS_PAGES * 4096);
-    if (!g_page || !g_formats) {
-        KiLogPrintf("cameras have no memory");
-        return;
-    }
-    g_page_pa = (ULONG64)MmGetPhysicalAddress(g_page).QuadPart;
-    g_formats_pa = (ULONG64)MmGetPhysicalAddress(g_formats).QuadPart;
-    PDRIVER_OBJECT driver;
-    NTSTATUS status = IoCreateDriver(L"\\Driver\\camera", CameraDriverEntry, &driver);
-    if (!NT_SUCCESS(status)) {
-        KiLogPrintf("cameras failed to start: %08x", status);
-        return;
-    }
-    g_driver = driver;
+  KeInitializeMutex(&g_lock, 0);
+  for (ULONG i = 0; i < MIME_CAMERA_MAX; i++)
+    InitializeListHead(&g_cameras[i].Files);
+  g_page = MmAllocateContiguousPages(4096);
+  g_formats = MmAllocateContiguousPages(FORMATS_PAGES * 4096);
+  if (!g_page || !g_formats) {
+    KiLogPrintf("cameras have no memory");
+    return;
+  }
+  g_page_pa = (ULONG64)MmGetPhysicalAddress(g_page).QuadPart;
+  g_formats_pa = (ULONG64)MmGetPhysicalAddress(g_formats).QuadPart;
 }
 
-/* adds the cameras the host already has, once the registry exists. */
 void IopStartCameras(void)
 {
-    if (!g_driver)
-        return;
-    lock();
-    refresh();
-    unlock();
+  if (!g_page || !g_formats)
+    return;
+  lock();
+  refresh();
+  unlock();
 }

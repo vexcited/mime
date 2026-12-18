@@ -349,7 +349,8 @@ BOOL WINAPI WinUsb_Initialize(HANDLE device, PWINUSB_INTERFACE_HANDLE handle)
           device, &iosb, &mode, sizeof(mode), FileModeInformation
         )
       ) ||
-      (mode.Mode & FILE_SYNCHRONOUS_IO_NONALERT)) {
+      (mode.Mode &
+       (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT))) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
   }

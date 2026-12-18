@@ -284,8 +284,17 @@ static ULONG cmos_access(ULONG bus, ULONG slot, ULONG offset, PVOID buffer,
   PUCHAR bytes = buffer;
   KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_cmos_lock);
   ULONG64 state = KiDisableInterrupts();
+  UCHAR nmi_mask = 0;
+  if (bus == 0) {
+    UCHAR prev = 0;
+    __asm__ volatile("inb %w1, %0" : "=a"(prev) : "Nd"(index_port));
+    if (prev != 0xFFu)
+      nmi_mask = prev & 0x80u;
+  }
   for (ULONG i = 0; i < count; i++) {
     UCHAR reg = (UCHAR)(start + i);
+    if (bus == 0)
+      reg = (UCHAR)((reg & 0x7Fu) | nmi_mask);
     __asm__ volatile("outb %0, %w1" : : "a"(reg), "Nd"(index_port));
     if (write) {
       UCHAR val = bytes[i];
@@ -326,11 +335,10 @@ ULONG NTAPI HalGetBusDataByOffset(ULONG type, ULONG bus, ULONG slot,
     length = 0x1000u - offset;
   USHORT segment = (USHORT)(bus >> 8);
   UCHAR pci_bus = (UCHAR)(bus & 0xFF);
-  if (segment == 0 && !pci_bus_present(pci_bus))
-    return 0;
   ULONG devfn = ((slot & 0x1F) << 3) | ((slot >> 5) & 7);
   ULONG64 ecam_pa = ecam_address_for(segment, pci_bus, devfn);
-  if (ecam_pa && (segment != 0 || offset + length > 0x100)) {
+  BOOLEAN bus_present = segment == 0 ? pci_bus_present(pci_bus) : FALSE;
+  if (ecam_pa && (segment != 0 || offset + length > 0x100 || !bus_present)) {
     volatile UCHAR *space = MmMapIoSpace(ecam_pa, PAGE_SIZE, MmNonCached);
     if (!space)
       return 0;
@@ -366,7 +374,7 @@ ULONG NTAPI HalGetBusDataByOffset(ULONG type, ULONG bus, ULONG slot,
     MmUnmapIoSpace((PVOID)space, PAGE_SIZE);
     return length;
   }
-  if (segment != 0)
+  if (segment != 0 || !bus_present)
     return 0;
   ULONG limit = offset + length > 0x100u ? cf8_limit() : 0x100u;
   if (offset >= limit)
@@ -416,11 +424,10 @@ ULONG NTAPI HalSetBusDataByOffset(ULONG type, ULONG bus, ULONG slot,
     length = 0x1000u - offset;
   USHORT segment = (USHORT)(bus >> 8);
   UCHAR pci_bus = (UCHAR)(bus & 0xFF);
-  if (segment == 0 && !pci_bus_present(pci_bus))
-    return 0;
   ULONG devfn = ((slot & 0x1F) << 3) | ((slot >> 5) & 7);
   ULONG64 ecam_pa = ecam_address_for(segment, pci_bus, devfn);
-  if (ecam_pa && (segment != 0 || offset + length > 0x100)) {
+  BOOLEAN bus_present = segment == 0 ? pci_bus_present(pci_bus) : FALSE;
+  if (ecam_pa && (segment != 0 || offset + length > 0x100 || !bus_present)) {
     volatile UCHAR *space = MmMapIoSpace(ecam_pa, PAGE_SIZE, MmNonCached);
     if (!space)
       return 0;
@@ -454,7 +461,7 @@ ULONG NTAPI HalSetBusDataByOffset(ULONG type, ULONG bus, ULONG slot,
     MmUnmapIoSpace((PVOID)space, PAGE_SIZE);
     return length;
   }
-  if (segment != 0)
+  if (segment != 0 || !bus_present)
     return 0;
   ULONG limit = offset + length > 0x100u ? cf8_limit() : 0x100u;
   if (offset >= limit)

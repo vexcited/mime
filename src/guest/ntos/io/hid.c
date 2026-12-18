@@ -335,16 +335,39 @@ static void deliver(PAD_FILE *f, const UCHAR *report)
 
 /* ------------------------------------------------------------ arrival and removal */
 
-/* windows-style instance ids for the controller, its hid child and the child's collection. the prefixes are a guess. */
+static BOOLEAN usb_root_hub_instance(WCHAR out[160])
+{
+#if !defined(__aarch64__)
+  const IOP_PCI_DEVICE *list = nullptr;
+  ULONG count = IopPciDevices(&list);
+  for (ULONG i = 0; i < count; i++) {
+    const IOP_PCI_DEVICE *d = &list[i];
+    if (d->Class == 0x0C && d->Subclass == 0x03 && d->Interface == 0x30) {
+      WCHAR prefix[32] = L"4&1a2b3c4d&0";
+      IopParentIdPrefix(d->Instance, d->Level, prefix, RTL_NUMBER_OF(prefix));
+      _snwprintf(out, 159, L"USB\\ROOT_HUB30\\%ls&0", prefix);
+      out[159] = 0;
+      return TRUE;
+    }
+  }
+#endif
+  out[0] = 0;
+  return FALSE;
+}
+
 static void name_pad(PAD *p)
 {
-    ULONG tag = 0x2A3F1B0C ^ (g_connections * 0x9E3779B1);
-    _snwprintf(p->UsbInstance, RTL_NUMBER_OF(p->UsbInstance), L"USB\\VID_%04X&PID_%04X\\5&%08X&0&%u",
-               p->VendorId, p->ProductId, tag, p->Slot + 1);
-    _snwprintf(p->GameInstance, RTL_NUMBER_OF(p->GameInstance), L"USB\\VID_%04X&PID_%04X&IG_00\\6&%08X&0&00",
-               p->VendorId, p->ProductId, tag + 1);
-    _snwprintf(p->HidInstance, RTL_NUMBER_OF(p->HidInstance), L"HID\\VID_%04X&PID_%04X&IG_00\\7&%08X&0&0000",
-               p->VendorId, p->ProductId, tag + 2);
+  ULONG tag = 0x2A3F1B0C ^ (g_connections * 0x9E3779B1);
+  PCWSTR iface = p->VendorId == 0x045Eu ? L"IG_00" : L"MI_00";
+  _snwprintf(p->UsbInstance, RTL_NUMBER_OF(p->UsbInstance),
+             L"USB\\VID_%04X&PID_%04X\\5&%08X&0&%u", p->VendorId, p->ProductId,
+             tag, p->Slot + 1);
+  _snwprintf(p->GameInstance, RTL_NUMBER_OF(p->GameInstance),
+             L"USB\\VID_%04X&PID_%04X&%ls\\6&%08X&0&00", p->VendorId,
+             p->ProductId, iface, tag + 1);
+  _snwprintf(p->HidInstance, RTL_NUMBER_OF(p->HidInstance),
+             L"HID\\VID_%04X&PID_%04X&%ls\\7&%08X&0&0000", p->VendorId,
+             p->ProductId, iface, tag + 2);
 }
 
 static void arrived(const MimeInputEvent *ev)
@@ -393,62 +416,77 @@ static void arrived(const MimeInputEvent *ev)
       _snwprintf(location, RTL_NUMBER_OF(location),
                  L"Port_#%04u.Hub_#%04u", p->Slot + 1, 1u);
     }
+    BOOLEAN is_xbox = p->VendorId == 0x045Eu;
+    PCWSTR iface = is_xbox ? L"IG_00" : L"MI_00";
     WCHAR usb_hwids[96] = {};
-    int n1 = _snwprintf(usb_hwids, 48, L"USB\\VID_%04X&PID_%04X&REV_0114", p->VendorId, p->ProductId);
+    int n1 = _snwprintf(usb_hwids, 48, L"USB\\VID_%04X&PID_%04X&REV_0114",
+                        p->VendorId, p->ProductId);
     if (n1 > 0 && n1 < 47)
-        _snwprintf(usb_hwids + n1 + 1, 95 - n1 - 1, L"USB\\VID_%04X&PID_%04X", p->VendorId, p->ProductId);
+      _snwprintf(usb_hwids + n1 + 1, 95 - n1 - 1, L"USB\\VID_%04X&PID_%04X",
+                 p->VendorId, p->ProductId);
     WCHAR game_hwids[48] = {};
-    _snwprintf(game_hwids, 46, L"USB\\VID_%04X&PID_%04X&IG_00", p->VendorId, p->ProductId);
+    _snwprintf(game_hwids, 46, L"USB\\VID_%04X&PID_%04X&%ls", p->VendorId,
+               p->ProductId, iface);
     WCHAR hid_hwids[192] = {};
     PWCHAR hp = hid_hwids;
     SIZE_T hrem = RTL_NUMBER_OF(hid_hwids) - 1;
-    int hn = _snwprintf(hp, hrem, L"HID\\VID_%04X&PID_%04X&IG_00", p->VendorId, p->ProductId);
+    int hn = _snwprintf(hp, hrem, L"HID\\VID_%04X&PID_%04X&%ls", p->VendorId,
+                        p->ProductId, iface);
     if (hn > 0 && (SIZE_T)hn < hrem) {
-        hp += hn + 1;
-        hrem -= (SIZE_T)hn + 1;
+      hp += hn + 1;
+      hrem -= (SIZE_T)hn + 1;
     }
     hn = _snwprintf(hp, hrem, L"HID\\VID_%04X&UP:0001_U:0005", p->VendorId);
     if (hn > 0 && (SIZE_T)hn < hrem) {
-        hp += hn + 1;
-        hrem -= (SIZE_T)hn + 1;
+      hp += hn + 1;
+      hrem -= (SIZE_T)hn + 1;
     }
-    static const WCHAR hid_tail[] = L"HID_DEVICE_SYSTEM_GAME\0HID_DEVICE_UP:0001_U:0005\0HID_DEVICE\0";
+    static const WCHAR hid_tail[] =
+      L"HID_DEVICE_SYSTEM_GAME\0HID_DEVICE_UP:0001_U:0005\0HID_DEVICE\0";
     if (hrem >= RTL_NUMBER_OF(hid_tail))
-        memcpy(hp, hid_tail, sizeof(hid_tail));
+      memcpy(hp, hid_tail, sizeof(hid_tail));
 
     MIME_DEVICE_PROPERTIES usb = {
-        .DeviceDesc = p->Product,
-        .HardwareIds = usb_hwids,
-        .CompatibleIds = L"USB\\Class_FF&SubClass_FF&Prot_FF\0USB\\Class_FF&SubClass_FF\0USB\\Class_FF\0",
-        .Class = L"XnaComposite",
-        .ClassGuid = L"{d61ca365-5af4-4486-998b-9db4734c6ca3}",
-        .Manufacturer = p->Manufacturer,
-        .Service = L"xusb22",
+      .DeviceDesc = p->Product,
+      .HardwareIds = usb_hwids,
+      .CompatibleIds = is_xbox
+        ? L"USB\\Class_FF&SubClass_FF&Prot_FF\0USB\\Class_FF&SubClass_FF\0USB\\Class_FF\0"
+        : L"USB\\Class_03&SubClass_00&Prot_00\0USB\\Class_03&SubClass_00\0USB\\Class_03\0",
+      .Class = is_xbox ? L"XnaComposite" : L"USB",
+      .ClassGuid = is_xbox
+        ? L"{d61ca365-5af4-4486-998b-9db4734c6ca3}"
+        : L"{36fc9e60-c465-11cf-8056-444553540000}",
+      .Manufacturer = p->Manufacturer,
+      .Service = is_xbox ? L"xusb22" : L"usbccgp",
     };
     MIME_DEVICE_PROPERTIES game = {
-        .DeviceDesc = p->Product,
-        .HardwareIds = game_hwids,
-        .CompatibleIds = L"USB\\Class_03&Subclass_00&Prot_00\0USB\\Class_03&Subclass_00\0USB\\Class_03\0",
-        .Class = L"HIDClass",
-        .ClassGuid = L"{745a17a0-74d3-11d0-b6fe-00a0c90f57da}",
-        .Manufacturer = L"(Standard system devices)",
-        .Service = L"HidUsb",
-        .Location = location,
+      .DeviceDesc = p->Product,
+      .HardwareIds = game_hwids,
+      .CompatibleIds =
+        L"USB\\Class_03&Subclass_00&Prot_00\0USB\\Class_03&Subclass_00\0USB\\Class_03\0",
+      .Class = L"HIDClass",
+      .ClassGuid = L"{745a17a0-74d3-11d0-b6fe-00a0c90f57da}",
+      .Manufacturer = L"(Standard system devices)",
+      .Service = L"HidUsb",
+      .Location = location,
     };
     MIME_DEVICE_PROPERTIES hid = {
-        .DeviceDesc = L"HID-compliant game controller",
-        .HardwareIds = hid_hwids,
-        .Class = L"HIDClass",
-        .ClassGuid = L"{745a17a0-74d3-11d0-b6fe-00a0c90f57da}",
-        .Manufacturer = L"(Standard system devices)",
+      .DeviceDesc = L"HID-compliant game controller",
+      .HardwareIds = hid_hwids,
+      .Class = L"HIDClass",
+      .ClassGuid = L"{745a17a0-74d3-11d0-b6fe-00a0c90f57da}",
+      .Manufacturer = L"(Standard system devices)",
     };
+    WCHAR root_hub[160] = {};
+    PCWSTR usb_parent = usb_root_hub_instance(root_hub) ? root_hub : nullptr;
     WCHAR device[32];
-    MimePnpAddDevice(p->UsbInstance, nullptr, &usb);
+    MimePnpAddDevice(p->UsbInstance, usb_parent, &usb);
     _snwprintf(device, RTL_NUMBER_OF(device), L"\\Device\\XusbPad%u", p->Slot);
     MimePnpAddInterface(p->UsbInstance, &GUID_DEVINTERFACE_XUSB, device);
     MimePnpAddDevice(p->GameInstance, p->UsbInstance, &game);
     MimePnpAddDevice(p->HidInstance, p->GameInstance, &hid);
-    _snwprintf(device, RTL_NUMBER_OF(device), L"\\Device\\HidGamePad%u", p->Slot);
+    _snwprintf(device, RTL_NUMBER_OF(device), L"\\Device\\HidGamePad%u",
+               p->Slot);
     MimePnpAddInterface(p->HidInstance, &GUID_DEVINTERFACE_HID, device);
 }
 
@@ -590,14 +628,15 @@ static NTSTATUS hid_control(PAD_FILE *f, PAD *p, ULONG code, const UCHAR *in, UL
 {
     switch (code) {
     case IOCTL_HID_GET_COLLECTION_INFORMATION:
-        if (!output || !out_len)
-            return answer(a, STATUS_INVALID_PARAMETER, 0);
-        if (out_len < 12)
-            return answer(a, STATUS_INVALID_BUFFER_SIZE, 12);
-        put32(a->Out, g_preparsed_length);
-        put16(a->Out + 6, p->VendorId);
-        put16(a->Out + 8, p->ProductId);
-        return answer(a, STATUS_SUCCESS, 12);
+      if (!output || !out_len)
+        return answer(a, STATUS_INVALID_PARAMETER, 0);
+      if (out_len < 12)
+        return answer(a, STATUS_INVALID_BUFFER_SIZE, 12);
+      put32(a->Out, g_preparsed_length);
+      put16(a->Out + 6, p->VendorId);
+      put16(a->Out + 8, p->ProductId);
+      put16(a->Out + 10, PAD_REVISION);
+      return answer(a, STATUS_SUCCESS, 12);
     case IOCTL_HID_GET_COLLECTION_DESCRIPTOR: {
         /* method neither: a short buffer still gets what fits. */
         if (!output)
@@ -666,15 +705,17 @@ static NTSTATUS hid_control(PAD_FILE *f, PAD *p, ULONG code, const UCHAR *in, UL
     case IOCTL_HID_GET_MS_GENRE_DESCRIPTOR:
         return answer(a, STATUS_INVALID_PARAMETER, 0);
     case IOCTL_HID_GET_HARDWARE_ID: {
-        if (!output || !out_len)
-            return answer(a, STATUS_INVALID_USER_BUFFER, 0);
-        WCHAR hwid[32] = {};
-        int n = _snwprintf(hwid, 30, L"USB\\VID_%04X&PID_%04X&IG_00", p->VendorId, p->ProductId);
-        ULONG bytes = (ULONG)(n + 2) * sizeof(WCHAR);
-        if (out_len < bytes)
-            return answer(a, STATUS_BUFFER_TOO_SMALL, 0);
-        memcpy(a->Out, hwid, bytes);
-        return answer(a, STATUS_SUCCESS, bytes);
+      if (!output || !out_len)
+        return answer(a, STATUS_INVALID_USER_BUFFER, 0);
+      WCHAR hwid[32] = {};
+      PCWSTR iface = p->VendorId == 0x045Eu ? L"IG_00" : L"MI_00";
+      int n = _snwprintf(hwid, 30, L"USB\\VID_%04X&PID_%04X&%ls", p->VendorId,
+                         p->ProductId, iface);
+      ULONG bytes = (ULONG)(n + 2) * sizeof(WCHAR);
+      if (out_len < bytes)
+        return answer(a, STATUS_BUFFER_TOO_SMALL, 0);
+      memcpy(a->Out, hwid, bytes);
+      return answer(a, STATUS_SUCCESS, bytes);
     }
     case IOCTL_HID_ENABLE_SECURE_READ:
     case IOCTL_HID_DISABLE_SECURE_READ:
@@ -845,6 +886,11 @@ static NTSTATUS xusb_control(PAD_FILE *f, PAD *p, ULONG code, const UCHAR *in, U
         put16(a->Out + 3, 32);
         memcpy(a->Out + 5, g_usb_descriptor_base,
                sizeof(g_usb_descriptor_base));
+        if (p->VendorId != 0x045Eu) {
+          a->Out[5 + 4] = 0x00;
+          a->Out[5 + 5] = 0x00;
+          a->Out[5 + 6] = 0x00;
+        }
         put16(a->Out + 5 + 8, p->VendorId);
         put16(a->Out + 5 + 10, p->ProductId);
         put16(a->Out + 23, p->VendorId);

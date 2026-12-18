@@ -570,7 +570,7 @@ static HANDLE standard_handle(ULONG tty_flags, ULONG tty, PCWSTR console_name, P
     }
     WCHAR path[64];
     UNICODE_STRING name;
-    wcscpy(path, MIME_CONDRV_STREAM_DEVICE L"\\");
+    wcscpy(path, MIME_CONDRV_DEVICE L"\\");
     wcscat(path, stream);
     RtlInitUnicodeString(&name, path);
     OBJECT_ATTRIBUTES oa;
@@ -590,11 +590,11 @@ static void set_console_handles(BOOL only_missing)
         return;
     PRTL_USER_PROCESS_PARAMETERS pp = KbParams();
     if (!only_missing || !pp->StandardInput)
-        pp->StandardInput = standard_handle(st.Flags, MIME_CONDRV_TTY_INPUT, MIME_CONDRV_CURRENT_IN, L"Input", GENERIC_READ);
+        pp->StandardInput = standard_handle(st.Flags, MIME_CONDRV_TTY_INPUT, MIME_CONDRV_CURRENT_IN, L"StreamInput", GENERIC_READ);
     if (!only_missing || !pp->StandardOutput)
-        pp->StandardOutput = standard_handle(st.Flags, MIME_CONDRV_TTY_OUTPUT, MIME_CONDRV_CURRENT_OUT, L"Output", GENERIC_WRITE);
+        pp->StandardOutput = standard_handle(st.Flags, MIME_CONDRV_TTY_OUTPUT, MIME_CONDRV_CURRENT_OUT, L"StreamOutput", GENERIC_WRITE);
     if (!only_missing || !pp->StandardError)
-        pp->StandardError = standard_handle(st.Flags, MIME_CONDRV_TTY_ERROR, MIME_CONDRV_CURRENT_OUT, L"Error", GENERIC_WRITE);
+        pp->StandardError = standard_handle(st.Flags, MIME_CONDRV_TTY_ERROR, MIME_CONDRV_CURRENT_OUT, L"StreamError", GENERIC_WRITE);
 }
 
 /*

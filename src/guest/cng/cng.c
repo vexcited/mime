@@ -187,7 +187,7 @@ typedef struct SECRET {
 
 void *mime_crypto_alloc(size_t size)
 {
-    void *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, size ? size : 1, 'gnCM');
+    void *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, size ? size : 1, 'KgnC');
     if (p)
         memset(p, 0, size ? size : 1);
     return p;

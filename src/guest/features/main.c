@@ -49,22 +49,22 @@ typedef struct OPTIONS {
 } OPTIONS;
 
 static const WCHAR kUsage[] =
-    L"Turns the features that Mime fetches from the vendor on and off.\n"
+    L"Turns optional Windows features on and off.\n"
     L"\n"
-    L"  features list\n"
-    L"  features status <name>\n"
-    L"  features enable <name> [--source <file>]\n"
-    L"  features disable <name>\n"
+    L"  OptionalFeatures list\n"
+    L"  OptionalFeatures status <name>\n"
+    L"  OptionalFeatures enable <name> [--source <file>]\n"
+    L"  OptionalFeatures disable <name>\n"
     L"\n"
-    L"A feature is fetched the first time a program needs it, after the user agrees. Turning it on here is the\n"
-    L"agreement. The files come from Microsoft and are run only when they are signed by Microsoft. With --source the\n"
-    L"file is taken from the drive instead of the network, and is checked the same way.\n"
+    L"A feature is downloaded the first time a program needs it, after user approval. Enabling it here confirms\n"
+    L"installation. Package files come from Microsoft and run only when signed by Microsoft. With --source the\n"
+    L"file is read from disk instead of the network, and verified the same way.\n"
     L"\n"
-    L"The forms of Windows work too: fondue /enable-feature:<name> asks before it downloads, and\n"
-    L"dism /online /enable-feature /featurename:<name> [/source:<file>] does not.\n"
+    L"Standard Windows forms are supported: fondue /enable-feature:<name> prompts before downloading, and\n"
+    L"dism /online /enable-feature /featurename:<name> [/source:<file>] runs unattended.\n"
     L"\n"
-    L"Policy: the value Consent under HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsFeatures, or under a key of the feature's name, is 0\n"
-    L"to ask, 1 to download without asking and 2 to download nothing.\n";
+    L"Policy: the Consent value under HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsFeatures, or under a feature subkey, is 0\n"
+    L"to prompt, 1 to download without prompting, and 2 to disable downloads.\n";
 
 static void narrow(const WCHAR *wide, char *narrow_text, SIZE_T chars)
 {
@@ -493,8 +493,8 @@ static int list_features(void)
     tu_print(L"\n");
   }
 
-  tu_print(L"\n  \x1b[90mEnable a feature:\x1b[0m \x1b[96mmime features "
-           L"enable <name>\x1b[0m\n");
+  tu_print(L"\n  \x1b[90mEnable a feature:\x1b[0m \x1b[96mdism /online "
+           L"/enable-feature /featurename:<name>\x1b[0m\n");
   return 0;
 }
 
@@ -580,8 +580,8 @@ int tool_main(void)
           else {
             tu_eprint(L"\x1b[1;91m✗\x1b[0m \x1b[97mUnknown feature "
                       L"'%ls'.\x1b[0m\n", o.Name);
-            tu_eprint(L"  \x1b[90mList features:\x1b[0m \x1b[96mmime "
-                      L"features\x1b[0m\n");
+            tu_eprint(L"  \x1b[90mList features:\x1b[0m \x1b[96mdism "
+                      L"/online /get-features\x1b[0m\n");
           }
         }
         else {

@@ -1,17 +1,8 @@
-/*
- * the console driver device, \Device\ConDrv. a program opens its console as files: \CurrentIn is the input,
- * \CurrentOut the shown screen buffer, \ScreenBuffer makes a screen buffer and \Pty a pseudo console. kernelbase
- * talks to them with the device controls of mime/condrv.h and with ReadFile and WriteFile.
- *
- * a standard stream that `mime run` got a pipe or file for is no console: \Device\ConDrvStream\Input, Output and
- * Error act as named pipe files, like a redirected handle on windows.
- */
 #include "console_p.h"
 
 #define STATUS_PIPE_BROKEN ((NTSTATUS)0xC000014BL)
 
 static PDEVICE_OBJECT g_device;
-static PDEVICE_OBJECT g_stream_device;
 
 #define STREAM_INPUT 1
 #define STREAM_OUTPUT 2
@@ -662,22 +653,30 @@ static NTSTATUS open_attach(CON_HANDLE *h, PIRP irp)
 
 static NTSTATUS NTAPI con_create(PDEVICE_OBJECT device, PIRP irp)
 {
-    PFILE_OBJECT file = IoGetCurrentIrpStackLocation(irp)->FileObject;
-    if (device == g_stream_device) {
-        static const struct {
-            PCWSTR Name;
-            ULONG Stream;
-        } names[] = {{L"\\Input", STREAM_INPUT}, {L"\\Output", STREAM_OUTPUT}, {L"\\Error", STREAM_ERROR}};
-        for (ULONG i = 0; i < RTL_NUMBER_OF(names); i++) {
-            UNICODE_STRING n;
-            RtlInitUnicodeString(&n, names[i].Name);
-            if (RtlEqualUnicodeString(&file->FileName, &n, TRUE)) {
-                file->FsContext2 = (PVOID)(ULONG_PTR)names[i].Stream;
-                return complete(irp, STATUS_SUCCESS, 0);
-            }
+  (void)device;
+  PFILE_OBJECT file = IoGetCurrentIrpStackLocation(irp)->FileObject;
+  if (!file->RelatedFileObject) {
+    static const struct {
+      PCWSTR Name;
+      ULONG Stream;
+    } streams[] = {
+      {L"StreamInput", STREAM_INPUT},
+      {L"StreamOutput", STREAM_OUTPUT},
+      {L"StreamError", STREAM_ERROR},
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(streams); i++) {
+      if (name_is(&file->FileName, streams[i].Name)) {
+        file->FsContext = (PVOID)(ULONG_PTR)streams[i].Stream;
+        file->FsContext2 = nullptr;
+        if (file->FileName.Buffer) {
+          ExFreePool(file->FileName.Buffer);
+          file->FileName.Buffer = nullptr;
+          file->FileName.Length = file->FileName.MaximumLength = 0;
         }
-        return complete(irp, STATUS_OBJECT_NAME_NOT_FOUND, 0);
+        return complete(irp, STATUS_SUCCESS, 0);
+      }
     }
+  }
     CON_HANDLE *h = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*h), KI_TAG('C', 'o', 'n', 'h'));
     if (!h)
         return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
@@ -1946,24 +1945,26 @@ NTSTATUS ConControl(PFILE_OBJECT file, ULONG code, PUCHAR buf, ULONG in_len, ULO
     return status;
 }
 
-static NTSTATUS NTAPI con_control(PDEVICE_OBJECT device, PIRP irp)
-{
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
-    ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
-    if (device == g_device && ConIsDriverControl(code))
-        return ConDriverControl(irp);
-    ULONG_PTR information;
-    NTSTATUS status = ConControl(stack->FileObject, code, irp->AssociatedIrp.SystemBuffer,
-                                 stack->Parameters.DeviceIoControl.InputBufferLength,
-                                 stack->Parameters.DeviceIoControl.OutputBufferLength, &information);
-    return complete(irp, status, information);
-}
-
-/* ------------------------------------------------------------ reads and writes of the handles */
-
 static ULONG stream_of(PIRP irp)
 {
-    return (ULONG)(ULONG_PTR)IoGetCurrentIrpStackLocation(irp)->FileObject->FsContext2;
+  return (ULONG)(ULONG_PTR)IoGetCurrentIrpStackLocation(irp)
+    ->FileObject->FsContext;
+}
+
+static NTSTATUS NTAPI con_control(PDEVICE_OBJECT device, PIRP irp)
+{
+  if (stream_of(irp))
+    return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
+  if (device == g_device && ConIsDriverControl(code))
+    return ConDriverControl(irp);
+  ULONG_PTR information;
+  NTSTATUS status = ConControl(
+    stack->FileObject, code, irp->AssociatedIrp.SystemBuffer,
+    stack->Parameters.DeviceIoControl.InputBufferLength,
+    stack->Parameters.DeviceIoControl.OutputBufferLength, &information);
+  return complete(irp, status, information);
 }
 
 /* waits for input without taking it, like a zero byte pipe read. */
@@ -2010,7 +2011,8 @@ static NTSTATUS NTAPI con_read_write(PDEVICE_OBJECT device, PIRP irp)
     BOOLEAN write = stack->MajorFunction == IRP_MJ_WRITE;
     NTSTATUS status = STATUS_SUCCESS;
     ULONG_PTR information = 0;
-    if (device == g_device) {
+    ULONG stream = stream_of(irp);
+    if (!stream && device == g_device) {
         CON_HANDLE *h = handle_of(irp);
         if (!h || (write ? h->Kind != CH_OUTPUT : h->Kind != CH_INPUT))
             return complete(irp, STATUS_INVALID_HANDLE, 0);
@@ -2033,8 +2035,7 @@ static NTSTATUS NTAPI con_read_write(PDEVICE_OBJECT device, PIRP irp)
         }
         return complete(irp, status, information);
     }
-    ULONG stream = stream_of(irp);
-    if (device != g_stream_device || (write ? stream == STREAM_INPUT : stream != STREAM_INPUT))
+    if (!stream || (write ? stream == STREAM_INPUT : stream != STREAM_INPUT))
         return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
     MIME_CONSOLE *c = ConProcessConsole(PsCurrentProcess());
     if (!c)
@@ -2088,12 +2089,14 @@ static ULONG input_available(void)
 /* answers as the client end of a connected byte mode pipe in blocking mode. */
 static NTSTATUS NTAPI con_query(PDEVICE_OBJECT device, PIRP irp)
 {
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
-    ULONG length = stack->Parameters.QueryFile.Length;
-    PVOID buf = irp->AssociatedIrp.SystemBuffer;
-    if (device != g_stream_device)
-        return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
-    BOOLEAN input = stream_of(irp) == STREAM_INPUT;
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  ULONG length = stack->Parameters.QueryFile.Length;
+  PVOID buf = irp->AssociatedIrp.SystemBuffer;
+  ULONG stream = stream_of(irp);
+  if (!stream)
+    return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+  BOOLEAN input = stream == STREAM_INPUT;
     switch (stack->Parameters.QueryFile.FileInformationClass) {
     case FilePipeInformation:
         if (length < 2 * sizeof(ULONG))
@@ -2126,64 +2129,85 @@ static NTSTATUS NTAPI con_query(PDEVICE_OBJECT device, PIRP irp)
 /* byte reads, blocking or not: all accepted, they change nothing here. */
 static NTSTATUS NTAPI con_set(PDEVICE_OBJECT device, PIRP irp)
 {
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
-    if (device != g_stream_device || stack->Parameters.SetFile.FileInformationClass != FilePipeInformation)
-        return complete(irp, STATUS_INVALID_PARAMETER, 0);
-    return complete(irp, STATUS_SUCCESS, 0);
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  if (!stream_of(irp) ||
+      stack->Parameters.SetFile.FileInformationClass != FilePipeInformation)
+    return complete(irp, STATUS_INVALID_PARAMETER, 0);
+  return complete(irp, STATUS_SUCCESS, 0);
+}
+
+static NTSTATUS NTAPI con_query_volume(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  if (!stream_of(irp) ||
+      stack->Parameters.QueryVolume.FsInformationClass !=
+        FileFsDeviceInformation)
+    return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+  if (stack->Parameters.QueryVolume.Length < sizeof(FILE_FS_DEVICE_INFORMATION))
+    return complete(irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+  FILE_FS_DEVICE_INFORMATION *info = irp->AssociatedIrp.SystemBuffer;
+  info->DeviceType = FILE_DEVICE_NAMED_PIPE;
+  info->Characteristics = 0;
+  return complete(irp, STATUS_SUCCESS, sizeof(FILE_FS_DEVICE_INFORMATION));
 }
 
 static NTSTATUS NTAPI con_fs_control(PDEVICE_OBJECT device, PIRP irp)
 {
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
-    ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
-    ULONG out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
-    PUCHAR buf = irp->AssociatedIrp.SystemBuffer;
-    if (device != g_stream_device || code != FSCTL_PIPE_PEEK)
-        return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
-    /* the header: state, bytes available, messages and message length, then as much data as fits. */
-    if (out_len < 4 * sizeof(ULONG))
-        return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
-    ULONG *head = (ULONG *)buf;
-    memset(head, 0, 4 * sizeof(ULONG));
-    head[0] = FILE_PIPE_CONNECTED_STATE;
-    ULONG copied = 0;
-    MIME_CONSOLE *c = stream_of(irp) == STREAM_INPUT ? ConProcessConsole(PsCurrentProcess()) : nullptr;
-    if (c) {
-        BOOLEAN eof;
-        ULONG acked;
-        ExAcquireFastMutex(&g_con_lock);
-        head[1] = c->InputBytes;
-        copied = ConTakeInput(c, buf + 4 * sizeof(ULONG), out_len - 4 * sizeof(ULONG), TRUE, &eof, &acked);
-        /* the end of input is next when its empty chunk heads the queue, whatever the peek's room. */
-        CON_CHUNK *first = IsListEmpty(&c->Input) ? nullptr : CONTAINING_RECORD(c->Input.Flink, CON_CHUNK, Links);
-        BOOLEAN at_end = first && !first->Records && !first->Length;
-        BOOLEAN broken = at_end || (!c->InputBytes && (c->Flags & MIME_CONDRV_CLOSED));
-        ExReleaseFastMutex(&g_con_lock);
-        ConRelease(c);
-        if (broken)
-            return complete(irp, STATUS_PIPE_BROKEN, 0);
-    }
-    return complete(irp, copied < head[1] ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS, 4 * sizeof(ULONG) + copied);
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
+  ULONG out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
+  PUCHAR buf = irp->AssociatedIrp.SystemBuffer;
+  if (!stream_of(irp) || code != FSCTL_PIPE_PEEK)
+    return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+  if (out_len < 4 * sizeof(ULONG))
+    return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+  ULONG *head = (ULONG *)buf;
+  memset(head, 0, 4 * sizeof(ULONG));
+  head[0] = FILE_PIPE_CONNECTED_STATE;
+  ULONG copied = 0;
+  MIME_CONSOLE *c =
+    stream_of(irp) == STREAM_INPUT ? ConProcessConsole(PsCurrentProcess())
+                                   : nullptr;
+  if (c) {
+    BOOLEAN eof;
+    ULONG acked;
+    ExAcquireFastMutex(&g_con_lock);
+    head[1] = c->InputBytes;
+    copied = ConTakeInput(c, buf + 4 * sizeof(ULONG),
+                          out_len - 4 * sizeof(ULONG), TRUE, &eof, &acked);
+    CON_CHUNK *first = IsListEmpty(&c->Input)
+                         ? nullptr
+                         : CONTAINING_RECORD(c->Input.Flink, CON_CHUNK, Links);
+    BOOLEAN at_end = first && !first->Records && !first->Length;
+    BOOLEAN broken = at_end || (!c->InputBytes && (c->Flags & MIME_CONDRV_CLOSED));
+    ExReleaseFastMutex(&g_con_lock);
+    ConRelease(c);
+    if (broken)
+      return complete(irp, STATUS_PIPE_BROKEN, 0);
+  }
+  return complete(irp, copied < head[1] ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS,
+                  4 * sizeof(ULONG) + copied);
 }
 
-static NTSTATUS NTAPI ConDrvEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
+static NTSTATUS NTAPI ConDrvEntry(PDRIVER_OBJECT driver,
+                                  PUNICODE_STRING registry)
 {
-    driver->MajorFunction[IRP_MJ_CREATE] = con_create;
-    driver->MajorFunction[IRP_MJ_CLEANUP] = con_cleanup;
-    driver->MajorFunction[IRP_MJ_CLOSE] = con_close;
-    driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = con_control;
-    driver->MajorFunction[IRP_MJ_READ] = con_read_write;
-    driver->MajorFunction[IRP_MJ_WRITE] = con_read_write;
-    driver->MajorFunction[IRP_MJ_QUERY_INFORMATION] = con_query;
-    driver->MajorFunction[IRP_MJ_SET_INFORMATION] = con_set;
-    driver->MajorFunction[IRP_MJ_FILE_SYSTEM_CONTROL] = con_fs_control;
-    UNICODE_STRING name = RTL_CONSTANT_STRING(MIME_CONDRV_DEVICE);
-    NTSTATUS status = IoCreateDevice(driver, 0, &name, 0x50 /* FILE_DEVICE_CONSOLE */,
-                                     0x20000 /* FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL, as windows has it */, FALSE, &g_device);
-    UNICODE_STRING stream = RTL_CONSTANT_STRING(MIME_CONDRV_STREAM_DEVICE);
-    if (NT_SUCCESS(status))
-        status = IoCreateDevice(driver, 0, &stream, FILE_DEVICE_NAMED_PIPE, 0, FALSE, &g_stream_device);
-    return status;
+  (void)registry;
+  driver->MajorFunction[IRP_MJ_CREATE] = con_create;
+  driver->MajorFunction[IRP_MJ_CLEANUP] = con_cleanup;
+  driver->MajorFunction[IRP_MJ_CLOSE] = con_close;
+  driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = con_control;
+  driver->MajorFunction[IRP_MJ_READ] = con_read_write;
+  driver->MajorFunction[IRP_MJ_WRITE] = con_read_write;
+  driver->MajorFunction[IRP_MJ_QUERY_INFORMATION] = con_query;
+  driver->MajorFunction[IRP_MJ_SET_INFORMATION] = con_set;
+  driver->MajorFunction[IRP_MJ_QUERY_VOLUME_INFORMATION] = con_query_volume;
+  driver->MajorFunction[IRP_MJ_FILE_SYSTEM_CONTROL] = con_fs_control;
+  UNICODE_STRING name = RTL_CONSTANT_STRING(MIME_CONDRV_DEVICE);
+  return IoCreateDevice(driver, 0, &name, 0x50, 0x20000, FALSE, &g_device);
 }
 
 /*
@@ -2212,14 +2236,13 @@ NTSTATUS ConsoleCreateReference(PEPROCESS process, PHANDLE handle)
     return status;
 }
 
-/*
- * the streams of a run that went to a pipe or a file are pipe ends of \Device\ConDrvStream, as a redirected handle is
- * on windows. a stream the terminal shows is left empty, for kernelbase to fill with a handle of the console.
- */
 NTSTATUS ConsoleCreateStreamHandles(PEPROCESS process, HANDLE handles[3])
 {
-    static const PCWSTR names[] = {MIME_CONDRV_STREAM_DEVICE L"\\Input", MIME_CONDRV_STREAM_DEVICE L"\\Output",
-                                   MIME_CONDRV_STREAM_DEVICE L"\\Error"};
+  static const PCWSTR names[] = {
+    MIME_CONDRV_DEVICE L"\\StreamInput",
+    MIME_CONDRV_DEVICE L"\\StreamOutput",
+    MIME_CONDRV_DEVICE L"\\StreamError",
+  };
     static const ULONG tty[] = {MIME_CONDRV_TTY_INPUT, MIME_CONDRV_TTY_OUTPUT, MIME_CONDRV_TTY_ERROR};
     static const ACCESS_MASK access[] = {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_WRITE};
     handles[0] = handles[1] = handles[2] = nullptr;
