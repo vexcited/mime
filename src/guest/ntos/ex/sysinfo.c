@@ -700,7 +700,7 @@ void KiBootIdentifier(GUID *out)
   if (!ready) {
     MimeHashCtx ctx;
     UCHAR digest[32];
-    static const char tag[] = "MimeBootId";
+    static const char tag[] = "NtBootSeed";
     mime_sha256.init(&ctx);
     mime_sha256.update(&ctx, tag, sizeof(tag) - 1);
     mime_sha256.update(&ctx, &HalBootInfo->install_filetime,
@@ -2788,6 +2788,7 @@ static NTSTATUS query_logical_processors_ex(ULONG relationship, PVOID info, ULON
     KI_CACHE caches[TOPO_MAX_CACHES];
     ULONG count = HalBootInfo->cpu_count;
     ULONG smt = KiProcessorSmtBits();
+    ULONG mod_bits = KiProcessorModuleBits();
     ULONG need = count * (0x60 + TOPO_MAX_CACHES * 0x38) +
                  TOPO_MAX_CACHES * 0x38 + 0x100;
     PUCHAR out = ExAllocatePool2(POOL_FLAG_NON_PAGED, need,
@@ -2810,9 +2811,10 @@ static NTSTATUS query_logical_processors_ex(ULONG relationship, PVOID info, ULON
           record[8] = (core & (core - 1)) != 0;
           record[9] = topo_efficiency_class(i);
         }
-        if (all || relationship == MODULE)
-          at = topo_ex_record(at, MODULE, 0x30, 30, core);
       }
+      ULONG64 mod = topo_sharing(i, mod_bits);
+      if ((all || relationship == MODULE) && topo_first(i, mod))
+        at = topo_ex_record(at, MODULE, 0x30, 30, mod);
       ULONG cache_count = topo_cpu_caches(i, caches, TOPO_MAX_CACHES);
       for (ULONG k = 0; k < cache_count && (all || relationship == CACHE);
            k++) {
@@ -3527,7 +3529,7 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         else if (cert.Kind == 1) {
             status = (NTSTATUS)0xC0E90002;
         }
-        else if (cert.Kind == 0) {
+        else if (cert.Kind == 0 || cert.Kind == 2) {
             PUCHAR headers = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE,
                                              KI_TAG('C', 'i', 'H', 'd'));
             MI_IMAGE_INFO image;
@@ -3541,7 +3543,8 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
                 status = STATUS_INVALID_IMAGE_FORMAT;
             }
             else {
-                status = SeCiValidateFileObject(file, 1, 8, nullptr, nullptr,
+                UCHAR req = cert.Kind == 2 ? 12u : 8u;
+                status = SeCiValidateFileObject(file, 1, req, nullptr, nullptr,
                                                 nullptr, nullptr, nullptr,
                                                 nullptr);
             }

@@ -162,10 +162,14 @@ static void build_record(PKTRAP_FRAME frame, PEXCEPTION_RECORD record)
         break;
     case 13:
       if (frame->ErrorCode == 0) {
-        NTSTATUS hv_code = hypercall_gp_status(frame->Rip);
-        if (hv_code) {
-          record->ExceptionCode = hv_code;
-          break;
+        BOOLEAN hv_vbs_active =
+          VslIsVsmEnabled() || (HalBootInfo && HalBootInfo->vbs_enabled);
+        if (!hv_vbs_active) {
+          NTSTATUS hv_code = hypercall_gp_status(frame->Rip);
+          if (hv_code) {
+            record->ExceptionCode = hv_code;
+            break;
+          }
         }
         if (privileged_instruction(frame->Rip)) {
           record->ExceptionCode = STATUS_PRIVILEGED_INSTRUCTION_CODE;

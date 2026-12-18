@@ -183,97 +183,148 @@ void KiCaptureDebugStatus(PKTHREAD thread)
  */
 void KiRestoreHeldBreakpoint(PKTHREAD thread, PKTRAP_FRAME frame)
 {
-    enum { WINDOW = 16 };
-    ULONG64 dr7 = thread->UserDr7;
-    UCHAR code[WINDOW] = {};
-    if (!(thread->UserDr6 & 0x4000) || !(dr7 & DR7_ACTIVE) || frame->Rip < 0x10000 + WINDOW)
-        return;
-    /* the bytes before the trap may start at the first of a page. */
-    int have = WINDOW;
-    while (have >= 4 && !NT_SUCCESS(KiCopyFromUser(code + WINDOW - have, (PVOID)(frame->Rip - have), have)))
-        have--;
-    if (have < 4 || code[WINDOW - 2] != 0x0F || code[WINDOW - 1] != 0xA2)
-        return;
-    /* the mov to ss from memory that ends where the cpuid starts, whatever its prefixes and its address form. */
-    const ULONG64 registers[16] = {frame->Rax, frame->Rcx, frame->Rdx, frame->Rbx, frame->Rsp, frame->Rbp,
-                                   frame->Rsi, frame->Rdi, frame->R8,  frame->R9,  frame->R10, frame->R11,
-                                   frame->R12, frame->R13, frame->R14, frame->R15};
-    BOOLEAN found = FALSE, known = FALSE;
-    ULONG64 address = 0;
-    for (int start = WINDOW - 4; start >= WINDOW - have && !found; start--) {
-        int at = start;
-        UCHAR rex = 0;
-        BOOLEAN based = FALSE;
-        while (at < WINDOW - 2 && (code[at] == 0x66 || code[at] == 0x2E || code[at] == 0x36 || code[at] == 0x3E ||
-                                   code[at] == 0x26 || code[at] == 0x64 || code[at] == 0x65)) {
-            based |= code[at] == 0x64 || code[at] == 0x65;
-            at++;
-        }
-        if (at < WINDOW - 2 && (code[at] & 0xF0) == 0x40)
-            rex = code[at++];
-        if (at + 2 > WINDOW - 2 || code[at] != 0x8E)
-            continue;
-        UCHAR modrm = code[at + 1], mod = modrm >> 6, rm = modrm & 7;
-        if (mod == 3 || (modrm >> 3 & 7) != 2)
-            continue;
-        at += 2;
-        /* cpuid wrote over rax, rbx, rcx and rdx: an address made of one of them is not known any more. */
-        BOOLEAN clobbered = based;
-        ULONG64 ea = 0;
-        int base = -1, index = -1, scale = 0;
-        if (rm == 4) {
-            if (at >= WINDOW - 2)
-                continue;
-            UCHAR sib = code[at++];
-            scale = sib >> 6;
-            index = (sib >> 3 & 7) | (rex & 2 ? 8 : 0);
-            if (index == 4)
-                index = -1;
-            base = (sib & 7) | (rex & 1 ? 8 : 0);
-            if ((sib & 7) == 5 && mod == 0)
-                base = -1;
-        } else if (rm == 5 && mod == 0) {
-            base = -2; /* relative to the instruction after, the cpuid. */
-        } else {
-            base = rm | (rex & 1 ? 8 : 0);
-        }
-        int displacement = mod == 1 ? 1 : mod == 2 || base < 0 ? 4 : 0;
-        if (at + displacement != WINDOW - 2)
-            continue;
-        if (displacement == 1)
-            ea = (ULONG64)(LONG64)(CHAR)code[at];
-        else if (displacement == 4)
-            ea = (ULONG64)(LONG64)(LONG)(code[at] | code[at + 1] << 8 | code[at + 2] << 16 | (ULONG)code[at + 3] << 24);
-        if (base == -2)
-            ea += frame->Rip - 2;
-        else if (base >= 0)
-            ea += registers[base], clobbered |= base < 4;
-        if (index >= 0)
-            ea += registers[index] << scale, clobbered |= index < 4;
-        found = TRUE;
-        known = !clobbered;
-        address = ea;
+  enum { WINDOW = 16 };
+  ULONG64 dr7 = thread->UserDr7;
+  UCHAR code[WINDOW] = {};
+  if (!(thread->UserDr6 & 0x4000) || !(dr7 & DR7_ACTIVE) ||
+      frame->Rip < 0x10000 + WINDOW)
+    return;
+  int have = WINDOW;
+  while (have >= 4 &&
+         !NT_SUCCESS(KiCopyFromUser(code + WINDOW - have,
+                                    (PVOID)(frame->Rip - have), have)))
+    have--;
+  int op_len = 0;
+  ULONG clobber_mask = 0;
+  if (have >= 4 && code[WINDOW - 2] == 0x0F) {
+    UCHAR op2 = code[WINDOW - 1];
+    if (op2 == 0xA2) {
+      op_len = 2;
+      clobber_mask = 0xFu;
     }
-    if (!found)
-        return;
-    for (int n = 0; n < 4; n++) {
-        static const ULONG64 sizes[4] = {1, 2, 8, 4};
-        if (!(dr7 >> (n * 2) & 3) || (dr7 >> (16 + n * 4) & 3) != 3)
-            continue;
-        ULONG64 size = sizes[dr7 >> (18 + n * 4) & 3], watched = thread->UserDr[n] & ~(size - 1);
-        BOOLEAN hit = FALSE;
-        if (known) {
-            hit = address < watched + size && watched < address + 2;
-        } else {
-            /* the address is gone: the breakpoint was hit when the selector ss now holds is read under it. */
-            for (ULONG64 from = watched ? watched - 1 : 0; from < watched + size && !hit; from++) {
-                USHORT word;
-                hit = NT_SUCCESS(KiCopyFromUser(&word, (PVOID)from, sizeof(word))) && word == (USHORT)frame->Ss;
-            }
-        }
-        if (hit)
-            thread->UserDr6 |= 1ull << n;
+    else if (op2 == 0x31 || op2 == 0x32 || op2 == 0x33) {
+      op_len = 2;
+      clobber_mask = 0x5u;
     }
+    else if (op2 == 0x30) {
+      op_len = 2;
+      clobber_mask = 0u;
+    }
+  }
+  if (!op_len && have >= 5 && code[WINDOW - 3] == 0x0F &&
+      code[WINDOW - 2] == 0x01) {
+    UCHAR op3 = code[WINDOW - 1];
+    if (op3 == 0xD0) {
+      op_len = 3;
+      clobber_mask = 0x5u;
+    }
+    else if (op3 == 0xF9) {
+      op_len = 3;
+      clobber_mask = 0x7u;
+    }
+    else if (op3 == 0xC1 || op3 == 0xD9) {
+      op_len = 3;
+      clobber_mask = 0x1u;
+    }
+  }
+  if (!op_len)
+    return;
+  int op_end = WINDOW - op_len;
+  const ULONG64 registers[16] = {
+    frame->Rax, frame->Rcx, frame->Rdx, frame->Rbx, frame->Rsp, frame->Rbp,
+    frame->Rsi, frame->Rdi, frame->R8,  frame->R9,  frame->R10, frame->R11,
+    frame->R12, frame->R13, frame->R14, frame->R15,
+  };
+  BOOLEAN found = FALSE, known = FALSE;
+  ULONG64 address = 0;
+  for (int start = op_end - 2; start >= WINDOW - have && !found; start--) {
+    int at = start;
+    UCHAR rex = 0;
+    BOOLEAN based = FALSE;
+    while (at < op_end &&
+           (code[at] == 0x66 || code[at] == 0x2E || code[at] == 0x36 ||
+            code[at] == 0x3E || code[at] == 0x26 || code[at] == 0x64 ||
+            code[at] == 0x65)) {
+      based |= code[at] == 0x64 || code[at] == 0x65;
+      at++;
+    }
+    if (at < op_end && (code[at] & 0xF0) == 0x40)
+      rex = code[at++];
+    if (at + 2 > op_end || code[at] != 0x8E)
+      continue;
+    UCHAR modrm = code[at + 1], mod = modrm >> 6, rm = modrm & 7;
+    if (mod == 3 || (modrm >> 3 & 7) != 2)
+      continue;
+    at += 2;
+    BOOLEAN clobbered = based;
+    ULONG64 ea = 0;
+    int base = -1, index = -1, scale = 0;
+    if (rm == 4) {
+      if (at >= op_end)
+        continue;
+      UCHAR sib = code[at++];
+      scale = sib >> 6;
+      index = (sib >> 3 & 7) | (rex & 2 ? 8 : 0);
+      if (index == 4)
+        index = -1;
+      base = (sib & 7) | (rex & 1 ? 8 : 0);
+      if ((sib & 7) == 5 && mod == 0)
+        base = -1;
+    }
+    else if (rm == 5 && mod == 0) {
+      base = -2;
+    }
+    else {
+      base = rm | (rex & 1 ? 8 : 0);
+    }
+    int displacement = mod == 1 ? 1 : mod == 2 || base < 0 ? 4 : 0;
+    if (at + displacement != op_end)
+      continue;
+    if (displacement == 1)
+      ea = (ULONG64)(LONG64)(CHAR)code[at];
+    else if (displacement == 4)
+      ea = (ULONG64)(LONG64)(LONG)(code[at] | code[at + 1] << 8 |
+                                   code[at + 2] << 16 |
+                                   (ULONG)code[at + 3] << 24);
+    if (base == -2)
+      ea += frame->Rip - (ULONG64)op_len;
+    else if (base >= 0) {
+      ea += registers[base];
+      if (base < 16 && (clobber_mask & (1u << base)))
+        clobbered = TRUE;
+    }
+    if (index >= 0) {
+      ea += registers[index] << scale;
+      if (index < 16 && (clobber_mask & (1u << index)))
+        clobbered = TRUE;
+    }
+    found = TRUE;
+    known = !clobbered;
+    address = ea;
+  }
+  if (!found)
+    return;
+  for (int n = 0; n < 4; n++) {
+    static const ULONG64 sizes[4] = {1, 2, 8, 4};
+    if (!(dr7 >> (n * 2) & 3) || (dr7 >> (16 + n * 4) & 3) != 3)
+      continue;
+    ULONG64 size = sizes[dr7 >> (18 + n * 4) & 3];
+    ULONG64 watched = thread->UserDr[n] & ~(size - 1);
+    BOOLEAN hit = FALSE;
+    if (known) {
+      hit = address < watched + size && watched < address + 2;
+    }
+    else {
+      for (ULONG64 from = watched ? watched - 1 : 0;
+           from < watched + size && !hit; from++) {
+        USHORT word;
+        hit = NT_SUCCESS(KiCopyFromUser(&word, (PVOID)from, sizeof(word))) &&
+              word == (USHORT)frame->Ss;
+      }
+    }
+    if (hit)
+      thread->UserDr6 |= 1ull << n;
+  }
 }
 
 /*
@@ -1088,6 +1139,8 @@ void KiInitializeProcessorArch(void)
     PUCHAR ist2 = nullptr;
     PUCHAR ist3 = nullptr;
     PUCHAR ist4 = nullptr;
+    PUCHAR dpc_stack = nullptr;
+    PUCHAR isr_stack = nullptr;
     if (number) {
       gdt = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE,
                             KI_TAG('K', 'g', 'd', 't'));
@@ -1099,6 +1152,10 @@ void KiInitializeProcessorArch(void)
                              KI_TAG('N', 'm', 'i', 'S'));
       ist4 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 4096,
                              KI_TAG('I', 's', 't', '4'));
+      dpc_stack = ExAllocatePool2(POOL_FLAG_NON_PAGED, 0x6000,
+                                  KI_TAG('K', 'e', 'S', 't'));
+      isr_stack = ExAllocatePool2(POOL_FLAG_NON_PAGED, 0x6000,
+                                  KI_TAG('K', 'e', 'S', 't'));
     }
     if (!gdt)
       gdt = g_gdts[number];
@@ -1139,11 +1196,19 @@ void KiInitializeProcessorArch(void)
     pcr->MajorVersion = pcr->MinorVersion = 1;
     pcr->Prcb.LegacyNumber = (UCHAR)number;
     pcr->Prcb.MajorVersion = pcr->Prcb.MinorVersion = 1;
+    pcr->Prcb.DpcStack =
+      dpc_stack ? (PVOID)(((ULONG64)dpc_stack + 0x6000) & ~15ull)
+                : (PVOID)(g_fault_stacks[number] +
+                          sizeof(g_fault_stacks[number]));
+    pcr->Prcb.IsrStack =
+      isr_stack ? (PVOID)(((ULONG64)isr_stack + 0x6000) & ~15ull)
+                : (PVOID)(g_debug_stacks[number] +
+                          sizeof(g_debug_stacks[number]));
 
     struct __attribute__((packed)) {
       USHORT limit;
       ULONG64 base;
-    } gdtr = {16 * sizeof(ULONG64) - 1, (ULONG64)gdt},
+    } gdtr = {11 * sizeof(ULONG64) - 1, (ULONG64)gdt},
       idtr = {sizeof(g_idt) - 1, (ULONG64)active_idt};
     /* loading gs zeroes its base, so it is written back right after. */
     __asm__ volatile("lgdt %0\n\t"
@@ -1210,6 +1275,10 @@ void KiMigrateBootProcessor(void)
                                 KI_TAG('N', 'm', 'i', 'S'));
   PUCHAR ist4 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 4096,
                                 KI_TAG('I', 's', 't', '4'));
+  PUCHAR dpc_stack = ExAllocatePool2(POOL_FLAG_NON_PAGED, 0x6000,
+                                     KI_TAG('K', 'e', 'S', 't'));
+  PUCHAR isr_stack = ExAllocatePool2(POOL_FLAG_NON_PAGED, 0x6000,
+                                     KI_TAG('K', 'e', 'S', 't'));
   if (!pcr || !gdt || !idt || !ist1 || !ist2 || !ist3 || !ist4)
     return;
   memcpy(pcr, old_pcr, sizeof(*pcr));
@@ -1229,6 +1298,10 @@ void KiMigrateBootProcessor(void)
   *(ULONG64 *)(pcr->Tss + 0x2C) = ((ULONG64)ist2 + 1024) & ~15ull;
   *(ULONG64 *)(pcr->Tss + 0x34) = ((ULONG64)ist3 + 8192) & ~15ull;
   *(ULONG64 *)(pcr->Tss + 0x3C) = ((ULONG64)ist4 + 4096) & ~15ull;
+  if (dpc_stack)
+    pcr->Prcb.DpcStack = (PVOID)(((ULONG64)dpc_stack + 0x6000) & ~15ull);
+  if (isr_stack)
+    pcr->Prcb.IsrStack = (PVOID)(((ULONG64)isr_stack + 0x6000) & ~15ull);
   ULONG64 tss = (ULONG64)pcr->Tss;
   gdt[KGDT64_SYS_TSS / 8] = (sizeof(pcr->Tss) - 1) |
                             (tss & 0xFFFFFFull) << 16 | 0x89ull << 40 |
@@ -1237,7 +1310,7 @@ void KiMigrateBootProcessor(void)
   struct __attribute__((packed)) {
     USHORT limit;
     ULONG64 base;
-  } gdtr = {16 * sizeof(ULONG64) - 1, (ULONG64)gdt},
+  } gdtr = {11 * sizeof(ULONG64) - 1, (ULONG64)gdt},
     idtr = {sizeof(g_idt) - 1, (ULONG64)idt};
   __asm__ volatile("lgdt %0\n\t"
                    "lidt %1\n\t"

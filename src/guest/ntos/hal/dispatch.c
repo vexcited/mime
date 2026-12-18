@@ -2,6 +2,7 @@
 
 extern PVOID NTAPI HalAcpiGetTableEx(PVOID loader_block, ULONG signature,
                                      PCSTR oem_id, PCSTR oem_table_id);
+extern ULONG ExpFirmwareType;
 extern NTSTATUS NTAPI IoGetIommuInterface(ULONG version, PVOID interface);
 extern NTSTATUS NTAPI IoGetIommuInterfaceEx(ULONG version, ULONG64 flags,
                                             PVOID interface);
@@ -62,6 +63,235 @@ static NTSTATUS NTAPI hal_invalid_level(void)
 
 static void NTAPI hal_nothing(void)
 {
+}
+
+static volatile LONG g_lbr_active;
+static volatile ULONG g_lbr_options;
+
+static BOOLEAN NTAPI hal_is_efi_runtime_active(void)
+{
+  return ExpFirmwareType == 2u;
+}
+
+static ULONG64 NTAPI hal_timer_query_cycle_counter(PULONG64 freq)
+{
+  if (freq) {
+    *freq = HalBootInfo && HalBootInfo->timer_frequency
+              ? HalBootInfo->timer_frequency
+              : KiQpcFrequency();
+  }
+  return HalReadCounter();
+}
+
+#ifdef __x86_64__
+typedef struct {
+  ULONG64 From;
+  ULONG64 To;
+  ULONG64 Info;
+} HAL_LBR_ENTRY;
+
+static ULONG hal_lbr_mode(PULONG out_depth)
+{
+  ULONG depth = 0, opts = 0;
+  EtwQueryLastBranchInfo(&depth, &opts);
+  if (out_depth)
+    *out_depth = depth;
+  if (!depth)
+    return 0;
+  PKPRCB prcb = KeGetCurrentPrcb();
+  UCHAR vendor = prcb ? prcb->CpuVendor : 0;
+  if (vendor == 2) {
+    ULONG leaf0[4] = {};
+    KiCpuid(0, 0, leaf0);
+    if (leaf0[0] >= 7u) {
+      ULONG leaf7[4] = {};
+      KiCpuid(7, 0, leaf7);
+      if (leaf7[3] & (1u << 19))
+        return 1;
+    }
+    return 2;
+  }
+  if (vendor == 1)
+    return 3;
+  return 0;
+}
+
+static void hal_lbr_apply(ULONG mode, ULONG depth, ULONG options,
+                          BOOLEAN enable)
+{
+  if (mode == 1) {
+    if (enable) {
+      ULONG64 ctl = 1ull;
+      if (options & 1u)
+        ctl |= 1ull << 1;
+      if (options & 2u)
+        ctl |= 1ull << 2;
+      if (!(options & 3u))
+        ctl |= (1ull << 1) | (1ull << 2);
+      if (KiReadMsr(0x14CFu) != depth)
+        KiWriteMsr(0x14CFu, depth);
+      KiWriteMsr(0x14CEu, ctl);
+    }
+    else {
+      KiWriteMsr(0x14CEu, 0);
+    }
+  }
+  else if (mode == 2 || mode == 3) {
+    ULONG64 d = KiReadMsr(0x1D9u);
+    d = enable ? (d | 1ull) : (d & ~1ull);
+    KiWriteMsr(0x1D9u, d);
+  }
+}
+#endif
+
+static BOOLEAN NTAPI hal_get_last_branch_information(PULONG stack_size,
+                                                     PULONG supported_options)
+{
+  ULONG depth = 0, opts = 0;
+  EtwQueryLastBranchInfo(&depth, &opts);
+  if (stack_size)
+    *stack_size = depth;
+  if (supported_options)
+    *supported_options = opts;
+  return depth != 0;
+}
+
+static NTSTATUS NTAPI hal_capture_last_branch_stack(ULONG max_entries,
+                                                    PVOID entries, PULONG count)
+{
+  ULONG depth = 0, opts = 0;
+  EtwQueryLastBranchInfo(&depth, &opts);
+  if (!depth)
+    return STATUS_NOT_SUPPORTED;
+  if (!count)
+    return STATUS_INVALID_PARAMETER;
+  if (!__atomic_load_n(&g_lbr_active, __ATOMIC_ACQUIRE) ||
+      !entries || !max_entries) {
+    *count = 0;
+    return STATUS_SUCCESS;
+  }
+  ULONG n = 0;
+#ifdef __x86_64__
+  ULONG mode = hal_lbr_mode(&depth);
+  HAL_LBR_ENTRY *out = (HAL_LBR_ENTRY *)entries;
+  ULONG lim = depth < max_entries ? depth : max_entries;
+  if (mode == 1) {
+    if (lim > 32u)
+      lim = 32u;
+    for (ULONG i = 0; i < lim; i++) {
+      ULONG64 from = KiReadMsr(0x1500u + i);
+      ULONG64 to = KiReadMsr(0x1600u + i);
+      ULONG64 info = KiReadMsr(0x1200u + i);
+      if (!from && !to)
+        break;
+      out[n++] = (HAL_LBR_ENTRY){from, to, info};
+    }
+  }
+  else if (mode == 2 && depth) {
+    ULONG raw_tos = (ULONG)KiReadMsr(0x1C9u);
+    ULONG tos = (depth & (depth - 1u)) == 0
+                  ? (raw_tos & (depth - 1u))
+                  : (raw_tos % depth);
+    for (ULONG k = 0; k < lim; k++) {
+      ULONG idx = (tos + depth - k) % depth;
+      ULONG64 from = KiReadMsr(0x680u + idx);
+      ULONG64 to = KiReadMsr(0x6C0u + idx);
+      if (!from && !to)
+        break;
+      out[n++] = (HAL_LBR_ENTRY){from, to, 0};
+    }
+  }
+  else if (mode == 3) {
+    ULONG64 from = KiReadMsr(0x1DBu);
+    ULONG64 to = KiReadMsr(0x1DCu);
+    if (from || to)
+      out[n++] = (HAL_LBR_ENTRY){from, to, 0};
+  }
+#endif
+  *count = n;
+  return STATUS_SUCCESS;
+}
+
+static BOOLEAN NTAPI hal_clear_last_branch_stack(void)
+{
+  ULONG depth = 0, opts = 0;
+  EtwQueryLastBranchInfo(&depth, &opts);
+  if (!depth)
+    return FALSE;
+#ifdef __x86_64__
+  ULONG mode = hal_lbr_mode(&depth);
+  if (mode == 1)
+    KiWriteMsr(0x14CFu, depth);
+#endif
+  return TRUE;
+}
+
+static NTSTATUS NTAPI hal_configure_last_branch(ULONG flags, ULONG options)
+{
+  (void)flags;
+  ULONG depth = 0, opts = 0;
+  EtwQueryLastBranchInfo(&depth, &opts);
+  if (!depth)
+    return STATUS_NOT_SUPPORTED;
+  if ((options & ~opts) != 0)
+    return STATUS_INVALID_PARAMETER;
+  __atomic_store_n(&g_lbr_options, options, __ATOMIC_RELEASE);
+#ifdef __x86_64__
+  if (__atomic_load_n(&g_lbr_active, __ATOMIC_ACQUIRE)) {
+    ULONG mode = hal_lbr_mode(&depth);
+    hal_lbr_apply(mode, depth, options, TRUE);
+  }
+#endif
+  return STATUS_SUCCESS;
+}
+
+static void NTAPI hal_resume_last_branch(UCHAR flags)
+{
+  (void)flags;
+  if (!__atomic_load_n(&g_lbr_active, __ATOMIC_ACQUIRE))
+    return;
+  ULONG options = __atomic_load_n(&g_lbr_options, __ATOMIC_ACQUIRE);
+#ifdef __x86_64__
+  ULONG depth = 0;
+  ULONG mode = hal_lbr_mode(&depth);
+  if (mode)
+    hal_lbr_apply(mode, depth, options, TRUE);
+#else
+  (void)options;
+#endif
+}
+
+static NTSTATUS NTAPI hal_start_last_branch(ULONG options, PULONG stack_size)
+{
+  ULONG depth = 0, opts = 0;
+  EtwQueryLastBranchInfo(&depth, &opts);
+  if (!depth)
+    return STATUS_NOT_SUPPORTED;
+  if (stack_size)
+    *stack_size = depth;
+  ULONG masked = options & opts;
+  __atomic_store_n(&g_lbr_options, masked, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_lbr_active, 1, __ATOMIC_RELEASE);
+#ifdef __x86_64__
+  ULONG mode = hal_lbr_mode(&depth);
+  hal_lbr_apply(mode, depth, masked, TRUE);
+#endif
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI hal_stop_last_branch(ULONG flags)
+{
+  (void)flags;
+  ULONG depth = 0, opts = 0;
+  EtwQueryLastBranchInfo(&depth, &opts);
+  if (!depth)
+    return STATUS_NOT_SUPPORTED;
+  __atomic_store_n(&g_lbr_active, 0, __ATOMIC_RELEASE);
+#ifdef __x86_64__
+  ULONG mode = hal_lbr_mode(&depth);
+  hal_lbr_apply(mode, depth, 0, FALSE);
+#endif
+  return STATUS_SUCCESS;
 }
 
 static BOOLEAN NTAPI hal_false(void)
@@ -259,7 +489,7 @@ HAL_PRIVATE_DISPATCH HalPrivateDispatchTable = {
         hal_nothing, /* HalCollectPmcCounters */
         hal_nothing, /* HalFreePmcCounterSet */
         hal_not_supported, /* HalProcessorHalt */
-        hal_zero, /* HalTimerQueryCycleCounter */
+        hal_timer_query_cycle_counter, /* HalTimerQueryCycleCounter */
         nullptr, /* Dummy3 */
         hal_nothing, /* HalPciMarkHiberPhase */
         hal_restart_entry, /* HalQueryProcessorRestartEntryPoint */
@@ -301,7 +531,7 @@ HAL_PRIVATE_DISPATCH HalPrivateDispatchTable = {
         hal_not_implemented, /* HalTimerConvertAuxiliaryCounterToPerformanceCounter */
         hal_not_implemented, /* HalTimerQueryAuxiliaryCounterFrequency */
         hal_not_supported, /* HalConnectThermalInterrupt */
-        hal_false, /* HalIsEFIRuntimeActive */
+        hal_is_efi_runtime_active, /* HalIsEFIRuntimeActive */
         hal_minus_one, /* HalTimerQueryAndResetRtcErrors */
         hal_nothing, /* HalAcpiLateRestore */
         hal_unsuccessful, /* KdWatchdogDelayExpiration */
@@ -310,13 +540,13 @@ HAL_PRIVATE_DISPATCH HalPrivateDispatchTable = {
         hal_not_supported, /* HalConnectSyntheticInterrupt */
         hal_nothing, /* HalPreprocessNmi */
         hal_not_supported, /* HalEnumerateEnvironmentVariablesWithFilter */
-        hal_not_supported, /* HalCaptureLastBranchRecordStack */
-        hal_false, /* HalClearLastBranchRecordStack */
-        hal_not_supported, /* HalConfigureLastBranchRecord */
-        hal_false, /* HalGetLastBranchInformation */
-        hal_nothing, /* HalResumeLastBranchRecord */
-        hal_not_supported, /* HalStartLastBranchRecord */
-        hal_not_supported, /* HalStopLastBranchRecord */
+        hal_capture_last_branch_stack, /* HalCaptureLastBranchRecordStack */
+        hal_clear_last_branch_stack, /* HalClearLastBranchRecordStack */
+        hal_configure_last_branch, /* HalConfigureLastBranchRecord */
+        hal_get_last_branch_information, /* HalGetLastBranchInformation */
+        hal_resume_last_branch, /* HalResumeLastBranchRecord */
+        hal_start_last_branch, /* HalStartLastBranchRecord */
+        hal_stop_last_branch, /* HalStopLastBranchRecord */
         hal_not_implemented, /* HalIommuBlockDevice */
         hal_not_implemented, /* HalIommuUnblockDevice */
         IoGetIommuInterface, /* HalGetIommuInterface */

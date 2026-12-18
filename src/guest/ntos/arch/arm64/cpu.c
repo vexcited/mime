@@ -214,6 +214,16 @@ ULONG KiProcessorSmtBits(void)
     return 0;
 }
 
+ULONG KiProcessorModuleBits(void)
+{
+  return 0;
+}
+
+ULONG KiProcessorMaxPmcCounters(void)
+{
+  return 0;
+}
+
 /* the words of the reference machine. */
 ULONG KiKernelVaShadowFlags(void)
 {

@@ -4334,47 +4334,7 @@ NTSTATUS NTAPI EtwSendTraceBuffer(USHORT logger, PVOID buffer, ULONG lost,
 
 static ULONG etw_max_pmc_counter(void)
 {
-  ULONG count = 0;
-#ifdef __x86_64__
-  PKPRCB prcb = KeGetCurrentPrcb();
-  UCHAR vendor = prcb ? prcb->CpuVendor : 0;
-  if (vendor == 2) {
-    ULONG leaf0[4] = {};
-    KiCpuid(0, 0, leaf0);
-    if (leaf0[0] >= 0xAu) {
-      ULONG leafa[4] = {};
-      KiCpuid(0xAu, 0, leafa);
-      ULONG ver = leafa[0] & 0xFFu;
-      ULONG gp = (leafa[0] >> 8) & 0xFFu;
-      ULONG fixed = ver >= 2 ? (leafa[3] & 0xFu) : 0;
-      count = gp + fixed;
-    }
-    return count;
-  }
-  else if (vendor == 1) {
-    ULONG ext0[4] = {};
-    KiCpuid(0x80000000u, 0, ext0);
-    ULONG core = 4;
-    if (ext0[0] >= 0x80000001u) {
-      ULONG ext1[4] = {};
-      KiCpuid(0x80000001u, 0, ext1);
-      if (ext1[2] & 0x800000u)
-        core = 6;
-      if (ext0[0] >= 0x80000022u) {
-        ULONG ext22[4] = {};
-        KiCpuid(0x80000022u, 0, ext22);
-        if ((ext22[0] & 1u) && (ext22[1] & 0xFu))
-          core = ext22[1] & 0xFu;
-      }
-      count = core;
-      if ((ext1[2] & 0x1000000u) && (ext1[2] & 0x400000u))
-        count += 4;
-      if ((ext1[2] & 0x10000000u) && (ext1[2] & 0x400000u))
-        count += (prcb && prcb->CpuType == 22) ? 4 : 6;
-    }
-  }
-#endif
-  return count;
+  return KiProcessorMaxPmcCounters();
 }
 
 void EtwQueryLastBranchInfo(PULONG stack_size, PULONG supported_options)

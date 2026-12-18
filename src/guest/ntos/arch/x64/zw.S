@@ -9,6 +9,8 @@
     .p2align 4
     .seh_proc KiZwDispatch
 KiZwDispatch:
+    addq    $0x30, %rsp
+    sti
     pushq   %rbx
     .seh_pushreg %rbx
     pushq   %rsi
@@ -52,12 +54,26 @@ KiZwDispatch:
     ret
     .seh_endproc
 
+    .p2align 4
+KiZwLinkage:
+    ret
+
 #define ZW(name)                                                                                                       \
     .globl Zw##name;                                                                                                   \
-    .p2align 4;                                                                                                        \
+    .p2align 5;                                                                                                        \
     Zw##name:                                                                                                          \
-    movl $MIME_SVC_Nt##name, %eax;                                                                                     \
-    jmp KiZwDispatch
+    .byte 0x48, 0x8B, 0xC4;                                                                                            \
+    cli;                                                                                                               \
+    subq $0x10, %rsp;                                                                                                  \
+    pushq %rax;                                                                                                        \
+    pushfq;                                                                                                            \
+    pushq $0x10;                                                                                                       \
+    leaq KiZwLinkage(%rip), %rax;                                                                                      \
+    pushq %rax;                                                                                                        \
+    .byte 0xB8;                                                                                                        \
+    .long MIME_SVC_Nt##name;                                                                                           \
+    .byte 0xE9;                                                                                                        \
+    .long KiZwDispatch - . - 4
 
 ZW(AdjustPrivilegesToken)
 ZW(AlertThread)

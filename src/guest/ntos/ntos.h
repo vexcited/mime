@@ -170,7 +170,7 @@ typedef struct _KTHREAD {
     PKTRAP_FRAME TrapFrame;
     LIST_ENTRY ApcListHead[2]; /* kernel, user: the ApcState of windows. */
     struct _KPROCESS *ApcStateProcess; /* the attached process, or Process. */
-    UCHAR Reserved0C0[0x1];
+    UCHAR KernelApcInProgress;
     volatile BOOLEAN KernelApcPending;
     volatile UCHAR UserApcPending; /* windows' ApcState.UserApcPendingAll: bit 0 special, bit 1 normal. */
     SCHAR Priority;
@@ -465,7 +465,9 @@ typedef struct _KPRCB {
   ULONG InitialApicId;
   UCHAR Reserved0D8[0x618];
   KSPIN_LOCK_QUEUE LockQueue[LockQueueMaximumLock];
-  UCHAR Reserved800[0x30BA];
+  UCHAR Reserved800[0x30A0];
+  PVOID DpcStack;
+  UCHAR Reserved38A8[0x12];
   volatile BOOLEAN DpcRoutineActive;
   UCHAR Reserved38BB;
   volatile USHORT DpcRequestSummary;
@@ -485,7 +487,9 @@ typedef struct _KPRCB {
   UCHAR Reserved8F9D[3];
   ULONG64 FeatureBits;
   ULONG64 UpdateSignature;
-  UCHAR Reserved8FB0[0x3F50];
+  UCHAR Reserved8FB0[0x28];
+  PVOID IsrStack;
+  UCHAR Reserved8FE0[0x3F20];
     /* ------------------------------------------------------------------ mime's own */
     ULONG64 TickTime; /* interrupt time of the last clock tick charged on this processor. */
     volatile BOOLEAN DispatchPending;
@@ -536,6 +540,7 @@ MIME_STATIC_ASSERT(offsetof(KPRCB, Group) == 0xd0, "Group");
 MIME_STATIC_ASSERT(offsetof(KPRCB, GroupIndex) == 0xd1, "GroupIndex");
 MIME_STATIC_ASSERT(offsetof(KPRCB, InitialApicId) == 0xd4, "InitialApicId");
 MIME_STATIC_ASSERT(offsetof(KPRCB, LockQueue) == 0x6f0, "LockQueue");
+MIME_STATIC_ASSERT(offsetof(KPRCB, DpcStack) == 0x38a0, "DpcStack");
 MIME_STATIC_ASSERT(offsetof(KPRCB, DpcRoutineActive) == 0x38ba,
                    "DpcRoutineActive");
 MIME_STATIC_ASSERT(offsetof(KPRCB, DpcRequestSummary) == 0x38bc,
@@ -553,6 +558,7 @@ MIME_STATIC_ASSERT(offsetof(KPRCB, VendorString) == 0x8f90, "VendorString");
 MIME_STATIC_ASSERT(offsetof(KPRCB, FeatureBits) == 0x8fa0, "FeatureBits");
 MIME_STATIC_ASSERT(offsetof(KPRCB, UpdateSignature) == 0x8fa8,
                    "UpdateSignature");
+MIME_STATIC_ASSERT(offsetof(KPRCB, IsrStack) == 0x8fd8, "IsrStack");
 MIME_STATIC_ASSERT(offsetof(KPRCB, TickTime) == 0xcf00, "KPRCB private");
 #else
 typedef struct _KPRCB {
@@ -974,10 +980,14 @@ void KiInitializeProcessorArch(void);
 void KiDeliverApcs(KPROCESSOR_MODE mode, PKTRAP_FRAME frame);
 static inline BOOLEAN KiHasDeliverableKernelApc(PKTHREAD thread)
 {
-    if (!thread->KernelApcPending || thread->SpecialApcDisable || IsListEmpty(&thread->ApcListHead[KernelMode]))
-        return FALSE;
-    PKAPC apc = CONTAINING_RECORD(thread->ApcListHead[KernelMode].Flink, KAPC, ApcListEntry);
-    return !apc->NormalRoutine || !thread->KernelApcDisable;
+  if (!thread->KernelApcPending || thread->SpecialApcDisable ||
+      IsListEmpty(&thread->ApcListHead[KernelMode]))
+    return FALSE;
+  PKAPC apc = CONTAINING_RECORD(thread->ApcListHead[KernelMode].Flink, KAPC,
+                                ApcListEntry);
+  if (!apc->NormalRoutine)
+    return TRUE;
+  return !thread->KernelApcDisable && !thread->KernelApcInProgress;
 }
 void PspCheckForSuspendApc(PKTHREAD thread);
 NTSTATUS PspWaitForSuspension(PETHREAD thread);
@@ -1081,6 +1091,23 @@ BOOLEAN VslIsHvciEnabled(void);
 BOOLEAN VslIsSecureKernelRunning(void);
 BOOLEAN VslIsEncryptionKeyAvailable(void);
 ULONG VslGetNestedPageProtectionFlags(void);
+static inline ULONG SeComputeCiOptions(void)
+{
+  ULONG ci_opts = 0x00000006u;
+  ULONG npp = VslGetNestedPageProtectionFlags();
+  if (npp & 0x00000002u)
+    ci_opts |= 0x00004000u;
+  if (npp & 0x00000020u)
+    ci_opts |= 0x00008000u;
+  if (npp & 0x00000004u)
+    ci_opts |= 0x00010000u;
+  return ci_opts;
+}
+void SeNotifyImageVerificationDriverInfo(PCUNICODE_STRING path, PVOID base,
+                                         SIZE_T size, PFILE_OBJECT file,
+                                         UCHAR sig_level, UCHAR sig_type);
+void SeNotifyImageVerificationBlockInfo(PFILE_OBJECT file, NTSTATUS status);
+void EtwQueryLastBranchInfo(PULONG stack_size, PULONG supported_options);
 ULONG_PTR VslRegisterSecureSystemProcess(PEPROCESS process);
 NTSTATUS VslProtectPhysicalPages(ULONG64 start_pfn, SIZE_T page_count,
                                  ULONG vtl0_perms);
@@ -1120,6 +1147,8 @@ typedef struct KI_CACHE {
 } KI_CACHE;
 ULONG KiQueryCaches(KI_CACHE *caches, ULONG room);
 ULONG KiProcessorSmtBits(void); /* the low bits of the apic id that number the threads of a core. */
+ULONG KiProcessorModuleBits(void);
+ULONG KiProcessorMaxPmcCounters(void);
 /* SystemKernelVaShadowInformation and the two words of SystemSpeculationControlInformation for this processor. */
 ULONG KiKernelVaShadowFlags(void);
 void KiSpeculationControlFlags(ULONG flags[2]);
@@ -1854,6 +1883,28 @@ PKLDR_DATA_TABLE_ENTRY MiEnsureKernelImage(PULONG flags_out,
 PKLDR_DATA_TABLE_ENTRY MiShadowForBackingModule(PKLDR_DATA_TABLE_ENTRY backing);
 PVOID MiSysImageTranslateAddress(PVOID addr);
 void MiRegisterBackingImage(PKLDR_DATA_TABLE_ENTRY backing);
+BOOLEAN MiIsBackingImagePhysical(ULONG64 pa);
+BOOLEAN MiIsHiddenPhysical(ULONG64 pa);
+BOOLEAN MiIsHiddenPhysicalRange(ULONG64 pa, SIZE_T size);
+void MiPiDDBCacheInit(PERESOURCE lock, PLIST_ENTRY list, PVOID avl_table,
+                      PVOID cmp_fn, PVOID alloc_fn, PVOID free_fn);
+void MiPiDDBCacheInsert(PCUNICODE_STRING driver_name, ULONG timestamp,
+                        NTSTATUS status);
+void NTAPI RtlInitializeGenericTableAvl(PRTL_AVL_TABLE table,
+                                        PRTL_AVL_COMPARE_ROUTINE compare,
+                                        PRTL_AVL_ALLOCATE_ROUTINE allocate,
+                                        PRTL_AVL_FREE_ROUTINE free_routine,
+                                        PVOID context);
+PVOID NTAPI RtlInsertElementGenericTableAvl(PRTL_AVL_TABLE table, PVOID buffer,
+                                            ULONG size, PBOOLEAN new_element);
+void ExAdoptPoolTables(PVOID *big_table_slot, SIZE_T *big_size_slot,
+                       PVOID *track_table_slot);
+PVOID ExGetWinPoolTrackTable(void);
+PVOID ExGetWinBigPoolTable(SIZE_T *size_out);
+void KdSetGenuineMmGlobals(const ULONG rvas[7]);
+void KdQueryMmGlobals(ULONG *paging_files, ULONG_PTR *lowest_page,
+                      ULONG_PTR *highest_page, ULONG_PTR *num_pages,
+                      SIZE_T *max_np, ULONG64 *np_start, SIZE_T *peak_commit);
 BOOLEAN MiSystemImageFault(ULONG_PTR va);
 BOOLEAN MiSelfMapFault(ULONG_PTR va);
 void MiMarkKernelTables(void);

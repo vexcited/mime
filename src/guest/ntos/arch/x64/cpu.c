@@ -11,6 +11,8 @@ static char g_vendor[13], g_brand[49];
 static ULONG64 g_hypercall_page;
 static PVOID g_hypercall_va;
 static ULONG64 g_apic_hz;
+static ULONG g_max_pmc_counters;
+static volatile LONG g_topo_sync_lock;
 
 static BOOLEAN vendor_is_amd_str(const char *v)
 {
@@ -140,6 +142,16 @@ static ULONG64 calibrate_apic_hz(ULONG64 tsc_hz)
   return g_apic_hz;
 }
 
+static ULONG64 read_microcode_rev(void)
+{
+  if (intel_like()) {
+    KiWriteMsr(0x8B, 0);
+    ULONG regs[4] = {};
+    KiCpuid(1, 0, regs);
+  }
+  return KiReadMsr(0x8B);
+}
+
 static void populate_pcr_processor_info(void)
 {
   read_cpuid_globals();
@@ -174,11 +186,24 @@ static void populate_pcr_processor_info(void)
   if (f == 6 || f == 0xFu)
     model |= ((leaf1[0] >> 16) & 0xFu) << 4;
   prcb->CpuType = (UCHAR)eff_family;
-  prcb->CpuID = 1;
   prcb->CpuStep = (USHORT)((model << 8) | (leaf1[0] & 0xFu));
 
   ULONG smt_bits = KiProcessorSmtBits();
-  ULONG lp_per_core = 1u << (smt_bits < 7 ? smt_bits : 0);
+  ULONG lp_per_core = 0;
+  if (max_leaf >= 0x1Fu) {
+    ULONG sub[4] = {};
+    KiCpuid(0x1Fu, 0, sub);
+    if (sub[1] & 0xFFFFu)
+      lp_per_core = sub[1] & 0xFFFFu;
+  }
+  if (!lp_per_core && max_leaf >= 0xBu) {
+    ULONG sub[4] = {};
+    KiCpuid(0xBu, 0, sub);
+    if (sub[1] & 0xFFFFu)
+      lp_per_core = sub[1] & 0xFFFFu;
+  }
+  if (!lp_per_core)
+    lp_per_core = 1u << (smt_bits < 7 ? smt_bits : 0);
   ULONG logical_per_pkg = HalBootInfo && HalBootInfo->cpu_count
                             ? HalBootInfo->cpu_count
                             : 1;
@@ -208,7 +233,8 @@ static void populate_pcr_processor_info(void)
   if (cores_per_pkg > 0xFFu)
     cores_per_pkg = 0xFFu;
   prcb->BuildType = 0;
-  prcb->CoresPerPhysicalProcessor = (UCHAR)cores_per_pkg;
+  if (!prcb->CoresPerPhysicalProcessor)
+    prcb->CoresPerPhysicalProcessor = (UCHAR)cores_per_pkg;
   prcb->LogicalProcessorsPerCore = (UCHAR)lp_per_core;
   prcb->Group = 0;
   prcb->GroupIndex = (UCHAR)prcb->Number;
@@ -239,7 +265,79 @@ static void populate_pcr_processor_info(void)
     KiCpuid(0x8000001Eu, 0, ext1e);
     apic_id = ext1e[0];
   }
+
+  while (__atomic_exchange_n(&g_topo_sync_lock, 1, __ATOMIC_ACQUIRE))
+    KiPause();
   prcb->InitialApicId = apic_id;
+  prcb->CpuID = 1;
+  ULONG count = HalBootInfo && HalBootInfo->cpu_count
+                  ? HalBootInfo->cpu_count
+                  : 1;
+  if (count > MAXIMUM_PROCESSORS)
+    count = MAXIMUM_PROCESSORS;
+  ULONG seen[MAXIMUM_PROCESSORS];
+  ULONG populated = 0;
+  ULONG distinct_cores = 0;
+  for (ULONG j = 0; j < count; j++) {
+    PKPRCB p = KiProcessorBlock[j];
+    if (!p || !p->CpuID)
+      continue;
+    populated++;
+    ULONG core_id = smt_bits < 32 ? (p->InitialApicId >> smt_bits) : 0;
+    BOOLEAN found = FALSE;
+    for (ULONG k = 0; k < distinct_cores; k++) {
+      if (seen[k] == core_id) {
+        found = TRUE;
+        break;
+      }
+    }
+    if (!found && distinct_cores < MAXIMUM_PROCESSORS)
+      seen[distinct_cores++] = core_id;
+  }
+  if (distinct_cores &&
+      (distinct_cores > cores_per_pkg || populated == count)) {
+    UCHAR val = (UCHAR)(distinct_cores > 0xFFu ? 0xFFu : distinct_cores);
+    for (ULONG j = 0; j < count; j++) {
+      PKPRCB p = KiProcessorBlock[j];
+      if (p && p->CpuID)
+        p->CoresPerPhysicalProcessor = val;
+    }
+  }
+  __atomic_store_n(&g_topo_sync_lock, 0, __ATOMIC_RELEASE);
+
+  if (prcb->Number == 0 ||
+      !__atomic_load_n(&g_max_pmc_counters, __ATOMIC_RELAXED)) {
+    ULONG pmc = 0;
+    if (cpu_vendor == 2) {
+      if (max_leaf >= 0xAu) {
+        ULONG leafa[4] = {};
+        KiCpuid(0xAu, 0, leafa);
+        ULONG ver = leafa[0] & 0xFFu;
+        ULONG gp = (leafa[0] >> 8) & 0xFFu;
+        ULONG fixed = ver >= 2u ? (leafa[3] & 0x1Fu) : 0u;
+        pmc = gp + fixed;
+      }
+    }
+    else if (cpu_vendor == 1) {
+      ULONG core = 4u;
+      if (max_ext >= 0x80000001u) {
+        if (ext1[2] & 0x800000u)
+          core = 6u;
+        if (max_ext >= 0x80000022u) {
+          ULONG ext22[4] = {};
+          KiCpuid(0x80000022u, 0, ext22);
+          if ((ext22[0] & 1u) && (ext22[1] & 0xFu))
+            core = ext22[1] & 0xFu;
+        }
+        pmc = core;
+        if ((ext1[2] & 0x1000000u) && (ext1[2] & 0x400000u))
+          pmc += 4u;
+        if ((ext1[2] & 0x10000000u) && (ext1[2] & 0x400000u))
+          pmc += prcb->CpuType == 22 ? 4u : 6u;
+      }
+    }
+    __atomic_store_n(&g_max_pmc_counters, pmc, __ATOMIC_RELAXED);
+  }
 
   UCHAR eff = 0;
   if (max_leaf >= 0x1Au) {
@@ -250,6 +348,14 @@ static void populate_pcr_processor_info(void)
       eff = 1;
     else if (core_type == 0x20u)
       eff = 0;
+  }
+  else if (cpu_vendor == 1 && max_ext >= 0x80000026u) {
+    ULONG ext26[4] = {};
+    KiCpuid(0x80000026u, 0, ext26);
+    if ((ext26[0] & (1u << 30)) && ((ext26[2] >> 8) & 0xFFu) != 0) {
+      UCHAR amd_core = (UCHAR)((ext26[1] >> 28) & 0xFu);
+      eff = amd_core == 0 ? 1 : 0;
+    }
   }
   prcb->EfficiencyClass = eff;
 
@@ -276,22 +382,44 @@ static void populate_pcr_processor_info(void)
   pcr->StallScaleFactor = mhz;
   pcr->HalReserved[0] = (ULONG)rounded_10k;
   pcr->HalReserved[1] = (ULONG)(rounded_10k >> 32);
-  ULONG64 apic_hz = calibrate_apic_hz(tsc_hz);
+  ULONG64 apic_hz = g_apic_hz;
   if (!apic_hz && max_leaf >= 0x15u) {
     ULONG leaf15[4] = {};
     KiCpuid(0x15u, 0, leaf15);
-    if (leaf15[2])
+    if (leaf15[2]) {
       apic_hz = leaf15[2];
+    }
+    else if (leaf15[0] && leaf15[1] && tsc_hz) {
+      ULONG64 hi = 0, lo = 0;
+      ULONG64 den = leaf15[0], num = leaf15[1];
+      __asm__("mulq %3" : "=a"(lo), "=d"(hi) : "a"(tsc_hz), "r"(den));
+      ULONG64 half = num >> 1;
+      lo += half;
+      if (lo < half)
+        hi++;
+      if (hi < num) {
+        ULONG64 q = 0, rem = 0;
+        __asm__("divq %4" : "=a"(q), "=d"(rem) : "a"(lo), "d"(hi), "r"(num));
+        (void)rem;
+        apic_hz = q;
+      }
+    }
   }
-  if (!apic_hz)
-    apic_hz = 1000000000ULL;
+  if (!apic_hz) {
+    ULONG64 measured = calibrate_apic_hz(tsc_hz);
+    if (measured && measured < 500000000ULL)
+      apic_hz = measured;
+    else
+      apic_hz = 100000000ULL;
+  }
+  g_apic_hz = apic_hz;
   pcr->HalReserved[3] = (ULONG)(10000ULL * ((apic_hz + 5000ULL) / 10000ULL));
   prcb->MHz = mhz;
 
   if (g_vendor[0]) {
     prcb->FeatureBits = (ULONG64)KiProcessorFeatureBits() |
                         ((ULONG64)KiProcessorFeatureBitsHigh() << 32);
-    prcb->UpdateSignature = KiReadMsr(0x8B);
+    prcb->UpdateSignature = read_microcode_rev();
   }
 }
 
@@ -410,50 +538,46 @@ static BOOLEAN has_slat(void)
       }
     }
   }
+  if (VslIsVsmEnabled())
+    return TRUE;
   ULONG leaves[7][4] = {};
   return KiQueryHypervisorLeaves(leaves, 7) && (leaves[6][0] & 0x08u) != 0;
 }
 
-/* sets the PF_* features of KUSER_SHARED_DATA the way windows derives them. */
 void KiSetProcessorFeatures(BOOLEAN *features)
 {
-    const ULONG *l1 = g_leaf1, *l7 = g_leaf7, *e1 = g_ext1;
-    features[1] = FALSE;                       /* PF_FLOATING_POINT_EMULATED */
-    features[2] = TRUE;                        /* PF_COMPARE_EXCHANGE_DOUBLE */
-    features[3] = bit(l1, 3, 23);              /* PF_MMX_INSTRUCTIONS_AVAILABLE */
-    features[6] = bit(l1, 3, 25);              /* PF_XMMI_INSTRUCTIONS_AVAILABLE */
-    features[7] = bit(e1, 3, 31);              /* PF_3DNOW_INSTRUCTIONS_AVAILABLE */
-    features[8] = TRUE;                        /* PF_RDTSC_INSTRUCTION_AVAILABLE */
-    features[9] = TRUE;                        /* PF_PAE_ENABLED */
-    features[10] = bit(l1, 3, 26);             /* PF_XMMI64_INSTRUCTIONS_AVAILABLE */
-    features[12] = TRUE;                       /* PF_NX_ENABLED */
-    features[13] = bit(l1, 2, 0);              /* PF_SSE3_INSTRUCTIONS_AVAILABLE */
-    features[14] = bit(l1, 2, 13);             /* PF_COMPARE_EXCHANGE128 */
-    features[17] = bit(l1, 2, 26);             /* PF_XSAVE_ENABLED */
-    features[20] = (KiVirtualizationFlags() & 1) != 0;
-    features[21] = has_slat();
-    features[22] = bit(l7, 1, 0);
-    features[23] = TRUE;
-    features[28] = bit(l1, 2, 30);
-    features[32] = bit(e1, 3, 27);
-    features[33] = bit(l7, 2, 22);
-    features[35] = amd_like() && bit(e1, 2, 29);
-    features[36] = bit(l1, 2, 9);              /* PF_SSSE3_INSTRUCTIONS_AVAILABLE */
-    features[37] = bit(l1, 2, 19);             /* PF_SSE4_1_INSTRUCTIONS_AVAILABLE */
-    features[38] = bit(l1, 2, 20);             /* PF_SSE4_2_INSTRUCTIONS_AVAILABLE */
-    features[39] = bit(l1, 2, 28) && (KiXsaveMask & 4);  /* PF_AVX_INSTRUCTIONS_AVAILABLE */
-    features[40] = bit(l7, 1, 5) && (KiXsaveMask & 4);   /* PF_AVX2_INSTRUCTIONS_AVAILABLE */
-    features[41] = bit(l7, 1, 16) && (KiXsaveMask & 0xE0); /* PF_AVX512F_INSTRUCTIONS_AVAILABLE */
-    features[42] = bit(l7, 1, 9);              /* PF_ERMS_AVAILABLE */
-    features[60] = bit(l7, 1, 8);              /* PF_BMI2_INSTRUCTIONS_AVAILABLE */
-    features[61] = bit(l7, 2, 28);             /* PF_MOVDIR64B_INSTRUCTION_AVAILABLE */
+  const ULONG *l1 = g_leaf1, *l7 = g_leaf7, *e1 = g_ext1;
+  features[1] = FALSE;
+  features[2] = TRUE;
+  features[3] = bit(l1, 3, 23);
+  features[6] = bit(l1, 3, 25);
+  features[7] = bit(e1, 3, 31);
+  features[8] = TRUE;
+  features[9] = TRUE;
+  features[10] = bit(l1, 3, 26);
+  features[12] = TRUE;
+  features[13] = bit(l1, 2, 0);
+  features[14] = bit(l1, 2, 13);
+  features[17] = bit(l1, 2, 27);
+  features[20] = has_slat();
+  features[21] = (KiVirtualizationFlags() & 1) != 0;
+  features[22] = bit(l7, 1, 0);
+  features[23] = TRUE;
+  features[28] = bit(l1, 2, 30);
+  features[32] = bit(e1, 3, 27);
+  features[33] = bit(l7, 2, 22);
+  features[35] = amd_like() && bit(e1, 2, 29);
+  features[36] = bit(l1, 2, 9);
+  features[37] = bit(l1, 2, 19);
+  features[38] = bit(l1, 2, 20);
+  features[39] = bit(l1, 2, 28) && (KiXsaveMask & 4);
+  features[40] = bit(l7, 1, 5) && (KiXsaveMask & 4);
+  features[41] = bit(l7, 1, 16) && (KiXsaveMask & 0xE0);
+  features[42] = bit(l7, 1, 9);
+  features[60] = bit(l7, 1, 8);
+  features[61] = bit(l7, 2, 28);
 }
 
-/*
- * the VirtualizationFlags byte of KUSER_SHARED_DATA, as the kernel of windows fills it: on amd bit 0 when
- * VM_CR leaves svm enabled, on intel bit 0 when IA32_FEATURE_CONTROL enables vmx outside smx and bit 1 when it is
- * locked. bit 0 is also what PF_VIRT_FIRMWARE_ENABLED reports.
- */
 UCHAR KiVirtualizationFlags(void)
 {
   UCHAR flags = 0;
@@ -470,7 +594,8 @@ UCHAR KiVirtualizationFlags(void)
   }
   if (!(flags & 1)) {
     ULONG leaves[7][4] = {};
-    if (KiQueryHypervisorLeaves(leaves, 7) && (leaves[6][0] & 0x08u))
+    if (VslIsVsmEnabled() ||
+        (KiQueryHypervisorLeaves(leaves, 7) && (leaves[6][0] & 0x08u)))
       flags |= 1;
   }
   return flags;
@@ -641,7 +766,7 @@ void KiSetProcessorRegistryValues(PCWSTR key, KI_SET_REGISTRY_VALUE set)
 {
   ULONG feature_set = KiProcessorFeatureBits() & 0x3FFFFFFFu;
   set(key, L"FeatureSet", REG_DWORD, &feature_set, sizeof(feature_set));
-  ULONG64 update = KiReadMsr(0x8B);
+  ULONG64 update = read_microcode_rev();
   set(key, L"Update Revision", REG_BINARY, &update, sizeof(update));
   set(key, L"Previous Update Revision", REG_BINARY, &update, sizeof(update));
   ULONG update_status = 2;
@@ -770,7 +895,9 @@ ULONG KiKernelVaShadowFlags(void)
     flags |= 1u << 12;
   if (kva_needed) {
     flags |= 1u << 0 | 1u << 4;
-    if (bit(g_leaf1, 2, 17))
+    ULONG64 cr4 = 0;
+    __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
+    if (bit(g_leaf1, 2, 17) && (cr4 & (1ull << 17)))
       flags |= 1u << 2;
     if (bit(g_leaf7, 1, 10))
       flags |= 1u << 3;
@@ -856,15 +983,63 @@ void KiSpeculationControlFlags(ULONG flags[2])
   flags[1] = second;
 }
 
-/* the thread level of leaf 0xB: how many low bits of the apic id tell the threads of one core apart. */
 ULONG KiProcessorSmtBits(void)
 {
-    ULONG regs[4];
-    KiCpuid(0, 0, regs);
-    if (regs[0] < 0xB)
-        return 0;
-    KiCpuid(0xB, 0, regs);
-    return (regs[1] & 0xFFFF) && (regs[2] >> 8 & 0xFF) == 1 ? regs[0] & 0x1F : 0;
+  read_cpuid_globals();
+  ULONG regs[4] = {};
+  KiCpuid(0, 0, regs);
+  if (regs[0] >= 0xBu) {
+    ULONG sub[4] = {};
+    KiCpuid(0xBu, 0, sub);
+    if ((sub[1] & 0xFFFFu) && ((sub[2] >> 8) & 0xFFu) == 1u)
+      return sub[0] & 0x1Fu;
+  }
+  if (amd_like()) {
+    ULONG ext0[4] = {};
+    KiCpuid(0x80000000u, 0, ext0);
+    if (ext0[0] >= 0x8000001Eu) {
+      ULONG ext1[4] = {};
+      KiCpuid(0x80000001u, 0, ext1);
+      if (ext1[2] & (1u << 22)) {
+        ULONG ext1e[4] = {};
+        KiCpuid(0x8000001Eu, 0, ext1e);
+        ULONG tpc = ((ext1e[1] >> 8) & 0xFFu) + 1u;
+        ULONG bits = 0;
+        while ((1u << bits) < tpc)
+          bits++;
+        return bits;
+      }
+    }
+  }
+  return 0;
+}
+
+ULONG KiProcessorModuleBits(void)
+{
+  read_cpuid_globals();
+  ULONG smt = KiProcessorSmtBits();
+  ULONG regs[4] = {};
+  KiCpuid(0, 0, regs);
+  if (intel_like() && regs[0] >= 0x1Fu) {
+    ULONG core_shift = 0;
+    for (ULONG s = 0; s < 6; s++) {
+      ULONG sub[4] = {};
+      KiCpuid(0x1Fu, s, sub);
+      ULONG type = (sub[2] >> 8) & 0xFFu;
+      if (!type)
+        break;
+      if (type == 2u)
+        core_shift = sub[0] & 0x1Fu;
+      else if (type == 3u && core_shift > smt)
+        return core_shift;
+    }
+  }
+  return smt;
+}
+
+ULONG KiProcessorMaxPmcCounters(void)
+{
+  return __atomic_load_n(&g_max_pmc_counters, __ATOMIC_RELAXED);
 }
 
 /*
