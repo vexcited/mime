@@ -89,22 +89,65 @@ static BOOL CALLBACK find_monitor(HMONITOR monitor, HDC dc, LPRECT rect, LPARAM 
     return TRUE;
 }
 
-/* outputs follow the order of the monitors' devices. */
-static HRESULT STDMETHODCALLTYPE adapter_enum_outputs(IDXGIAdapter4 *iface, UINT index, IDXGIOutput **output)
+static BOOL adapter_has_display(const DxgiGpu *gpu)
 {
-    if (!output)
-        return DXGI_ERROR_INVALID_CALL;
-    *output = nullptr;
-    DxgiAdapter *adapter = impl(iface);
-    if (adapter->gpu->desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
-      return DXGI_ERROR_NOT_FOUND;
-    if (!DxgiHostGpu(adapter->gpu) && adapter->gpu != DxgiGpuAt(0))
-      return DXGI_ERROR_NOT_FOUND;
-    FIND_MONITOR find = {index, nullptr};
-    EnumDisplayMonitors(nullptr, nullptr, find_monitor, (LPARAM)&find);
-    if (!find.monitor)
-        return DXGI_ERROR_NOT_FOUND;
-    return DxgiCreateOutput(adapter, find.monitor, output);
+  if (gpu->desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+    return FALSE;
+  typedef LONG(WINAPI *OPEN_LUID_FN)(void *);
+  typedef LONG(WINAPI *QUERY_INFO_FN)(void *);
+  typedef LONG(WINAPI *CLOSE_FN)(void *);
+  HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+  if (!gdi)
+    gdi = LoadLibraryW(L"gdi32.dll");
+  if (gdi) {
+    OPEN_LUID_FN open_fn =
+      (OPEN_LUID_FN)GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid");
+    QUERY_INFO_FN query_fn =
+      (QUERY_INFO_FN)GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
+    CLOSE_FN close_fn =
+      (CLOSE_FN)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+    if (open_fn && query_fn) {
+      struct {
+        LUID AdapterLuid;
+        UINT hAdapter;
+      } oa = {gpu->desc.AdapterLuid, 0};
+      if (open_fn(&oa) == 0 && oa.hAdapter) {
+        UINT type = 0;
+        struct {
+          UINT hAdapter;
+          UINT Type;
+          void *PrivateDriverData;
+          UINT PrivateDriverDataSize;
+        } qt = {oa.hAdapter, 15u, &type, sizeof(type)};
+        BOOL queried = query_fn(&qt) == 0;
+        if (close_fn) {
+          struct {
+            UINT hAdapter;
+          } cl = {oa.hAdapter};
+          close_fn(&cl);
+        }
+        if (queried)
+          return (type & 0x2u) != 0;
+      }
+    }
+  }
+  return gpu == DxgiGpuAt(0);
+}
+
+static HRESULT STDMETHODCALLTYPE adapter_enum_outputs(
+  IDXGIAdapter4 *iface, UINT index, IDXGIOutput **output)
+{
+  if (!output)
+    return DXGI_ERROR_INVALID_CALL;
+  *output = nullptr;
+  DxgiAdapter *adapter = impl(iface);
+  if (!adapter_has_display(adapter->gpu))
+    return DXGI_ERROR_NOT_FOUND;
+  FIND_MONITOR find = {index, nullptr};
+  EnumDisplayMonitors(nullptr, nullptr, find_monitor, (LPARAM)&find);
+  if (!find.monitor)
+    return DXGI_ERROR_NOT_FOUND;
+  return DxgiCreateOutput(adapter, find.monitor, output);
 }
 
 static HRESULT STDMETHODCALLTYPE adapter_get_desc3(IDXGIAdapter4 *iface, DXGI_ADAPTER_DESC3 *desc)

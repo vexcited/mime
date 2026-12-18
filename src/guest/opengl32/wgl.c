@@ -16,9 +16,34 @@
 
 #define MAX_FRAMES_IN_FLIGHT 2
 
-/* the highest version a context has. */
 #define GL_MAX_MAJOR 4
-#define GL_MAX_MINOR 5
+#define GL_MAX_MINOR 6
+
+#define WGL_MSAA_BASES 3
+#define WGL_MSAA_LEVELS 2
+#define WGL_MSAA_FORMAT_COUNT (WGL_MSAA_BASES * WGL_MSAA_LEVELS)
+#define WGL_TOTAL_FORMAT_COUNT (MIME_PIXEL_FORMAT_COUNT + WGL_MSAA_FORMAT_COUNT)
+
+static int wgl_format_base(int format)
+{
+  if (format >= 1 && format <= MIME_PIXEL_FORMAT_COUNT)
+    return format;
+  if (format > MIME_PIXEL_FORMAT_COUNT && format <= WGL_TOTAL_FORMAT_COUNT) {
+    int extra = format - MIME_PIXEL_FORMAT_COUNT - 1;
+    return (extra % WGL_MSAA_BASES) + 1;
+  }
+  return 0;
+}
+
+int gl_wgl_format_samples(int format)
+{
+  if (format > MIME_PIXEL_FORMAT_COUNT && format <= WGL_TOTAL_FORMAT_COUNT) {
+    int extra = format - MIME_PIXEL_FORMAT_COUNT - 1;
+    int level = extra / WGL_MSAA_BASES;
+    return level == 0 ? 2 : 4;
+  }
+  return 0;
+}
 
 static GlSurface *g_surfaces;
 
@@ -40,13 +65,14 @@ static void set_last_error(DWORD error)
 GLAPI int WINAPI wglDescribePixelFormat(HDC dc, int format, UINT size, PIXELFORMATDESCRIPTOR *pfd)
 {
     if (!pfd)
-        return MIME_PIXEL_FORMAT_COUNT;
-    if (format < 1 || format > MIME_PIXEL_FORMAT_COUNT || size < sizeof(PIXELFORMATDESCRIPTOR)) {
+        return WGL_TOTAL_FORMAT_COUNT;
+    int base = wgl_format_base(format);
+    if (!base || size < sizeof(PIXELFORMATDESCRIPTOR)) {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    MimeDescribePixelFormat(format, pfd);
-    return MIME_PIXEL_FORMAT_COUNT;
+    MimeDescribePixelFormat(base, pfd);
+    return WGL_TOTAL_FORMAT_COUNT;
 }
 
 GLAPI int WINAPI wglChoosePixelFormat(HDC dc, const PIXELFORMATDESCRIPTOR *want)
@@ -65,7 +91,7 @@ GLAPI int WINAPI wglGetPixelFormat(HDC dc)
 
 GLAPI BOOL WINAPI wglSetPixelFormat(HDC dc, int format, const PIXELFORMATDESCRIPTOR *pfd)
 {
-    if (format < 1 || format > MIME_PIXEL_FORMAT_COUNT) {
+    if (!wgl_format_base(format)) {
         set_last_error(ERROR_INVALID_PIXEL_FORMAT);
         return FALSE;
     }
@@ -74,18 +100,19 @@ GLAPI BOOL WINAPI wglSetPixelFormat(HDC dc, int format, const PIXELFORMATDESCRIP
 
 static BOOL gpu_format(int format)
 {
-    return format >= 1 && format <= MIME_PIXEL_FORMAT_COUNT &&
-           !(MimePixelFormats[format - 1].Flags & PFD_GENERIC_FORMAT);
+    int base = wgl_format_base(format);
+    return base != 0 && !(MimePixelFormats[base - 1].Flags & PFD_GENERIC_FORMAT);
 }
 
 static int attrib_of(int format, int attrib, BOOL *ok)
 {
     PIXELFORMATDESCRIPTOR p;
-    MimeDescribePixelFormat(format, &p);
+    int base = wgl_format_base(format);
+    MimeDescribePixelFormat(base ? base : 1, &p);
     *ok = TRUE;
     switch (attrib) {
     case WGL_NUMBER_PIXEL_FORMATS_ARB:
-        return MIME_PIXEL_FORMAT_COUNT;
+        return WGL_TOTAL_FORMAT_COUNT;
     case WGL_DRAW_TO_WINDOW_ARB:
         return !!(p.dwFlags & PFD_DRAW_TO_WINDOW);
     case WGL_DRAW_TO_BITMAP_ARB:
@@ -154,9 +181,11 @@ static int attrib_of(int format, int attrib, BOOL *ok)
         return p.cDepthBits;
     case WGL_STENCIL_BITS_ARB:
         return p.cStencilBits;
-    case WGL_AUX_BUFFERS_ARB:
     case WGL_SAMPLE_BUFFERS_ARB:
+        return gl_wgl_format_samples(format) > 0 ? 1 : 0;
     case WGL_SAMPLES_ARB:
+        return gl_wgl_format_samples(format);
+    case WGL_AUX_BUFFERS_ARB:
     case WGL_NUMBER_OVERLAYS_ARB:
     case WGL_NUMBER_UNDERLAYS_ARB:
         return 0;
@@ -171,7 +200,7 @@ static int attrib_of(int format, int attrib, BOOL *ok)
 GLAPI BOOL WINAPI wglGetPixelFormatAttribivARB(HDC dc, int format, int layer, UINT count, const int *attribs,
                                                 int *values)
 {
-    if ((format < 1 || format > MIME_PIXEL_FORMAT_COUNT) && !(count == 1 && attribs[0] == WGL_NUMBER_PIXEL_FORMATS_ARB)) {
+    if (!wgl_format_base(format) && !(count == 1 && attribs[0] == WGL_NUMBER_PIXEL_FORMATS_ARB)) {
         set_last_error(ERROR_INVALID_PIXEL_FORMAT);
         return FALSE;
     }
@@ -201,10 +230,10 @@ GLAPI BOOL WINAPI wglGetPixelFormatAttribfvARB(HDC dc, int format, int layer, UI
 GLAPI BOOL WINAPI wglChoosePixelFormatARB(HDC dc, const int *iattribs, const FLOAT *fattribs, UINT max, int *formats,
                                            UINT *count)
 {
-    int scores[MIME_PIXEL_FORMAT_COUNT + 1];
-    int found[MIME_PIXEL_FORMAT_COUNT];
+    int scores[WGL_TOTAL_FORMAT_COUNT + 1];
+    int found[WGL_TOTAL_FORMAT_COUNT];
     UINT n = 0;
-    for (int f = 1; f <= MIME_PIXEL_FORMAT_COUNT; f++) {
+    for (int f = 1; f <= WGL_TOTAL_FORMAT_COUNT; f++) {
         BOOL match = TRUE;
         int score = 0;
         for (const int *a = iattribs; a && a[0] && match; a += 2) {
@@ -258,9 +287,10 @@ static void format_buffers(int pixel_format, uint32_t *depth, uint32_t *stencil)
 {
     PIXELFORMATDESCRIPTOR p;
     *depth = *stencil = 0;
-    if (pixel_format < 1 || pixel_format > MIME_PIXEL_FORMAT_COUNT)
+    int base = wgl_format_base(pixel_format);
+    if (!base)
         return;
-    MimeDescribePixelFormat(pixel_format, &p);
+    MimeDescribePixelFormat(base, &p);
     if (p.cDepthBits && p.cStencilBits)
         *depth = *stencil = 260; /* MTLPixelFormatDepth32Float_Stencil8 */
     else if (p.cDepthBits)
@@ -377,7 +407,7 @@ static HGLRC create_context(HDC dc, GlContext *share, int major, int minor, int 
         ctx->shared->refs = 1;
     }
     ctx->pixel_format = format;
-    MimeDescribePixelFormat(format, &ctx->pfd);
+    MimeDescribePixelFormat(wgl_format_base(format), &ctx->pfd);
     ctx->software = !gpu_format(format);
     /* Microsoft's software renderer has OpenGL 1.1 and no profiles. */
     if (ctx->software) {
@@ -432,7 +462,20 @@ GLAPI HGLRC WINAPI wglCreateContextAttribsARB(HDC dc, HGLRC share, const int *at
     }
     int format = dc_pixel_format(dc);
     BOOL generic = format && !gpu_format(format);
-    if (generic ? (major > 1 || (major == 1 && minor > 1)) : (major > GL_MAX_MAJOR || (major == GL_MAX_MAJOR && minor > GL_MAX_MINOR))) {
+    BOOL bad_ver = major < 1 || minor < 0;
+    if (!bad_ver) {
+      if (generic) {
+        bad_ver = major > 1 || (major == 1 && minor > 1);
+      }
+      else {
+        bad_ver = major > GL_MAX_MAJOR ||
+                  (major == GL_MAX_MAJOR && minor > GL_MAX_MINOR) ||
+                  (major == 3 && minor > 3) ||
+                  (major == 2 && minor > 1) ||
+                  (major == 1 && minor > 5);
+      }
+    }
+    if (bad_ver) {
         set_last_error(ERROR_INVALID_VERSION_ARB);
         return nullptr;
     }
@@ -800,13 +843,14 @@ static BOOL validate_layer_plane(HDC dc, int format, int layer)
     return FALSE;
   }
 
-  if (format < 1 || format > MIME_PIXEL_FORMAT_COUNT) {
+  int base = wgl_format_base(format);
+  if (!base) {
     set_last_error(ERROR_INVALID_PIXEL_FORMAT);
     return FALSE;
   }
 
   PIXELFORMATDESCRIPTOR pfd;
-  MimeDescribePixelFormat(format, &pfd);
+  MimeDescribePixelFormat(base, &pfd);
   int overlays = pfd.bReserved & 0x0F;
   int underlays = (pfd.bReserved >> 4) & 0x0F;
   if (layer == 0 || layer > overlays || layer < -underlays) {
@@ -825,13 +869,14 @@ static BOOL validate_dc_layer(HDC dc, int layer)
     return FALSE;
   }
 
-  if (fmt < 1 || fmt > (DWORD)MIME_PIXEL_FORMAT_COUNT) {
+  int base = wgl_format_base((int)fmt);
+  if (!base) {
     set_last_error(ERROR_INVALID_PIXEL_FORMAT);
     return FALSE;
   }
 
   PIXELFORMATDESCRIPTOR pfd;
-  MimeDescribePixelFormat((int)fmt, &pfd);
+  MimeDescribePixelFormat(base, &pfd);
   int overlays = pfd.bReserved & 0x0F;
   int underlays = (pfd.bReserved >> 4) & 0x0F;
   if (layer == 0 || layer > overlays || layer < -underlays) {

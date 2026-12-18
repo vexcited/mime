@@ -99,7 +99,7 @@ static ULONG64 kmt_warp_version(void)
   if (NT_SUCCESS(ZwCreateFile(&h, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb,
                               nullptr, 0, FILE_SHARE_READ, FILE_OPEN,
                               FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0))) {
-    PUCHAR hdr = ExAllocatePool2(POOL_FLAG_PAGED, 4096, 'prwM');
+    PUCHAR hdr = ExAllocatePool2(POOL_FLAG_PAGED, 4096, 'KgxD');
     if (hdr) {
       LARGE_INTEGER off = {};
       if (NT_SUCCESS(ZwReadFile(h, nullptr, nullptr, nullptr, &iosb, hdr, 4096,
@@ -118,7 +118,7 @@ static ULONG64 kmt_warp_version(void)
             ULONG rsize = *(ULONG *)(hdr + sec_off + 16);
             ULONG roff = *(ULONG *)(hdr + sec_off + 20);
             if (rsize >= 52 && rsize <= 256 * 1024) {
-              PUCHAR rsrc = ExAllocatePool2(POOL_FLAG_PAGED, rsize, 'prwM');
+              PUCHAR rsrc = ExAllocatePool2(POOL_FLAG_PAGED, rsize, 'KgxD');
               if (rsrc) {
                 LARGE_INTEGER ro = {.QuadPart = (LONGLONG)roff};
                 if (NT_SUCCESS(ZwReadFile(h, nullptr, nullptr, nullptr, &iosb,
@@ -199,17 +199,17 @@ static ULONG kmt_luid_basic(void)
 }
 
 typedef struct KMT_ADAPTER {
-    ULONG Luid;
-    ULONG Type;
-    ULONG Vendor, Device, SubVendor, SubSystem, Revision, Bus;
-    ULONG Wddm;
-    ULONG64 UmdVersion;
-    ULONG64 Dedicated;
-    WCHAR Name[128];
-    const WCHAR *Umd;
-    /* the bus, device and function of a pci adapter, and the number of its key under the display class or -1. */
-    ULONG Place[3];
-    LONG Key;
+  ULONG Luid;
+  ULONG Type;
+  ULONG Vendor, Device, SubVendor, SubSystem, Revision, Bus;
+  ULONG Wddm;
+  ULONG64 UmdVersion;
+  ULONG64 Dedicated;
+  BOOLEAN Integrated;
+  WCHAR Name[128];
+  const WCHAR *Umd;
+  ULONG Place[3];
+  LONG Key;
 } KMT_ADAPTER;
 
 typedef struct KMT_ADAPTERINFO {
@@ -276,6 +276,23 @@ static void basic(KMT_ADAPTER *a, ULONG luid, ULONG type, ULONG wddm, const WCHA
  * answers of the basic adapters were read on windows 11, those of a gpu follow the same layouts with what the host
  * tells of it.
  */
+static ULONG canonical_gpu_order(ULONG order[MIME_BOOT_GPUS])
+{
+  ULONG cnt = HalBootInfo->gpu_count < MIME_BOOT_GPUS
+    ? HalBootInfo->gpu_count
+    : MIME_BOOT_GPUS;
+  ULONG out = 0;
+  for (ULONG i = 0; i < cnt; i++) {
+    if (!HalBootInfo->gpus[i].integrated)
+      order[out++] = i;
+  }
+  for (ULONG i = 0; i < cnt; i++) {
+    if (HalBootInfo->gpus[i].integrated)
+      order[out++] = i;
+  }
+  return out;
+}
+
 static ULONG adapters(KMT_ADAPTER *list)
 {
   ULONG n = 0;
@@ -288,8 +305,10 @@ static ULONG adapters(KMT_ADAPTER *list)
     list[n].Place[2] = 0;
     list[n++].Key = 0;
   }
-  for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
-    const MimeBootGpu *gpu = &HalBootInfo->gpus[i];
+  ULONG order[MIME_BOOT_GPUS];
+  ULONG gpu_n = canonical_gpu_order(order);
+  for (ULONG i = 0; i < gpu_n; i++) {
+    const MimeBootGpu *gpu = &HalBootInfo->gpus[order[i]];
     KMT_ADAPTER *a = &list[n++];
     memset(a, 0, sizeof(*a));
     a->Luid = kmt_luid_gpu(i);
@@ -305,12 +324,16 @@ static ULONG adapters(KMT_ADAPTER *list)
     a->Place[2] = gpu->slot & 7;
     a->Key = (LONG)i;
     a->Wddm = WDDM_3_2;
+    a->Integrated = gpu->integrated != 0;
     USHORT parts[4];
     MimeGpuDriverVersion(gpu->vendor, gpu->driver_version, parts);
     a->UmdVersion = (ULONG64)parts[0] << 48 | (ULONG64)parts[1] << 32 |
       (ULONG64)parts[2] << 16 | parts[3];
     a->Umd = gpu_umd_name(gpu->vendor, 2, FALSE);
-    a->Dedicated = gpu->memory;
+    a->Dedicated = gpu->integrated
+      ? (gpu->memory && gpu->memory <= (512ull << 20) ? gpu->memory
+                                                      : (128ull << 20))
+      : gpu->memory;
     MimeGpuName(gpu->name, a->Name, RTL_NUMBER_OF(a->Name));
   }
   basic(&list[n++], kmt_luid_warp(),
@@ -349,6 +372,14 @@ BOOLEAN KmtLookupAdapter(UINT handle, LUID *luid, ULONG *type, ULONG64 *dedicate
     if (dedicated)
         *dedicated = a.Dedicated;
     return TRUE;
+}
+
+BOOLEAN KmtAdapterIsIntegrated(UINT handle)
+{
+  KMT_ADAPTER a;
+  if (!lookup(handle, &a))
+    return FALSE;
+  return a.Integrated || a.Vendor == 0x1414 || !a.Dedicated;
 }
 
 UINT KmtDefaultAdapterHandle(void)
@@ -622,10 +653,12 @@ static LONG adapter_of_instance(PCWSTR instance, ULONG chars,
     return -1;
   if (!HalBootInfo->gpu_count)
     return list[0].Luid == kmt_luid_basic() ? 0 : -1;
+  ULONG order[MIME_BOOT_GPUS];
+  ULONG gpu_n = canonical_gpu_order(order);
   LONG found = -1;
   ULONG matches = 0;
-  for (ULONG i = 0; i < HalBootInfo->gpu_count && i < MIME_BOOT_GPUS; i++) {
-    const MimeBootGpu *gpu = &HalBootInfo->gpus[i];
+  for (ULONG i = 0; i < gpu_n; i++) {
+    const MimeBootGpu *gpu = &HalBootInfo->gpus[order[i]];
     WCHAR id[64];
     _snwprintf(id, RTL_NUMBER_OF(id),
                L"PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X\\",
@@ -971,7 +1004,7 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in,
     case KMTQAITYPE_UMDRIVERPRIVATE: {
         if (!q.Data || !q.Size)
             return STATUS_INVALID_PARAMETER;
-        UCHAR *zero = ExAllocatePool2(POOL_FLAG_PAGED, q.Size, 'tmkM');
+        UCHAR *zero = ExAllocatePool2(POOL_FLAG_PAGED, q.Size, 'KgxD');
         if (!zero)
             return STATUS_NO_MEMORY;
         memset(zero, 0, q.Size);
@@ -1038,8 +1071,9 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in,
         return answer(q.Data, q.Size, &va, sizeof(va), user_mode);
     }
     case KMTQAITYPE_WDDM_1_2_CAPS: {
-        ULONG caps[3] = {0, 0, 0}; /* PreemptionCaps (8) + Flags (4) = 12 bytes */
-        return answer_q(q.Type, q.Data, q.Size, caps, sizeof(caps), user_mode);
+      /* Pixel graphics preemption and dispatch compute preemption. */
+      ULONG caps[3] = {3u, 2u, 0u};
+      return answer_q(q.Type, q.Data, q.Size, caps, sizeof(caps), user_mode);
     }
     case KMTQAITYPE_WDDM_1_3_CAPS: {
         ULONG caps = 0;
@@ -1130,10 +1164,11 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in,
             return STATUS_INVALID_PARAMETER;
         ULONG64 phys_ram = HalBootInfo->phys_ram_size ? HalBootInfo->phys_ram_size : HalBootInfo->ram_size;
         ULONG64 shared = phys_ram / 2;
+        BOOLEAN uma = a.Integrated || a.Vendor == 0x1414 || !a.Dedicated;
         sg.LegacyDedicatedVideo = a.Dedicated;
         sg.LegacySharedSystem = shared;
-        sg.LocalMemory = a.Dedicated ? a.Dedicated : shared;
-        sg.NonLocalMemory = shared;
+        sg.LocalMemory = uma ? shared : a.Dedicated;
+        sg.NonLocalMemory = uma ? 0ull : shared;
         return answer(q.Data, q.Size, &sg, sizeof(sg), user_mode);
     }
     case KMTQAITYPE_ADAPTERTYPE:
@@ -1145,7 +1180,7 @@ static NTSTATUS query_adapter_info_impl(const KMT_QUERYADAPTERINFO *q_in,
     case KMTQAITYPE_ADAPTERREGISTRYINFO: {
         if (q.Size != REGISTRY_INFO_BYTES || !q.Data)
             return STATUS_INVALID_PARAMETER;
-        WCHAR *strings = ExAllocatePool2(POOL_FLAG_PAGED, REGISTRY_INFO_BYTES, 'tmkM');
+        WCHAR *strings = ExAllocatePool2(POOL_FLAG_PAGED, REGISTRY_INFO_BYTES, 'KgxD');
         if (!strings)
             return STATUS_NO_MEMORY;
         NTSTATUS status = registry_info(&a, strings);
@@ -1288,13 +1323,22 @@ static void shape_of(const KMT_ADAPTER *a, KMT_SHAPE *s)
         return;
     }
     s->Nodes = 1;
-    s->Groups = 2;
-    s->Group[0] = a->Dedicated;
-    s->Group[1] = phys_ram / 2;
     s->Driver = TRUE;
     s->VSync = (a->Type & ADAPTER_DISPLAY) != 0;
-    s->Segment[0] = (KMT_SEGMENT){a->Dedicated, FALSE, 0, 1 << 2};
-    s->Segment[1] = (KMT_SEGMENT){~0ull, TRUE, 3, 0x149};
+    if (a->Integrated || !a->Dedicated) {
+      s->Groups = 1;
+      s->Group[0] = phys_ram / 2;
+      s->Group[1] = 0;
+      s->Segment[0] = (KMT_SEGMENT){phys_ram / 2, TRUE, 0, 0x101};
+      s->Segment[1] = (KMT_SEGMENT){~0ull, TRUE, 3, 0x109};
+    }
+    else {
+      s->Groups = 2;
+      s->Group[0] = a->Dedicated;
+      s->Group[1] = phys_ram / 2;
+      s->Segment[0] = (KMT_SEGMENT){a->Dedicated, FALSE, 0, 1 << 2};
+      s->Segment[1] = (KMT_SEGMENT){~0ull, TRUE, 3, 0x149};
+    }
 }
 
 #define NODEMETADATA_SIZE 78
@@ -1339,10 +1383,7 @@ static NTSTATUS engine_query(const KMT_ADAPTER *a, ULONG type, PVOID data,
       if (!s.Driver || first >= s.Nodes || second)
         return STATUS_INVALID_PARAMETER;
       memset(in + 8, 0, wanted - 8);
-      BOOLEAN igpu = (a->Key >= 0 && HalBootInfo &&
-                      (ULONG)a->Key < HalBootInfo->gpu_count)
-        ? (HalBootInfo->gpus[a->Key].integrated != 0)
-        : (a->Dedicated < (512ull << 20));
+      BOOLEAN igpu = a->Integrated;
       ULONG seed = (a->Vendor ^ a->Device) & 0xFFu;
       ULONG64 freq = igpu
         ? (850000000ull + (ULONG64)(seed % 6u) * 50000000ull)
@@ -1368,10 +1409,7 @@ static NTSTATUS engine_query(const KMT_ADAPTER *a, ULONG type, PVOID data,
       if (!s.Driver || first)
         return STATUS_INVALID_PARAMETER;
       memset(in + 4, 0, wanted - 4);
-      BOOLEAN igpu = (a->Key >= 0 && HalBootInfo &&
-                      (ULONG)a->Key < HalBootInfo->gpu_count)
-        ? (HalBootInfo->gpus[a->Key].integrated != 0)
-        : (a->Dedicated < (512ull << 20));
+      BOOLEAN igpu = a->Integrated;
       ULONG seed = (a->Vendor ^ a->Device) & 0xFFu;
       ULONG64 mem_freq = igpu ? 2400000000ull : 9000000000ull;
       ULONG64 mem_max = igpu ? 3200000000ull : 10500000000ull;

@@ -69,8 +69,13 @@ static void input_device_name(BOOLEAN keyboard, WCHAR *out, ULONG chars)
   const MimeBootHid *hid = HalBootInfo
     ? (is_mouse ? &HalBootInfo->hid_mou : &HalBootInfo->hid_kbd)
     : nullptr;
-  USHORT vid = hid && hid->vendor_id ? hid->vendor_id : 0x045Eu;
-  USHORT pid = hid && hid->product_id
+  BOOLEAN virt = hid && (hid->bus == 0x06u || hid->vendor_id == 0x0627u ||
+                         hid->vendor_id == 0x1AF4u ||
+                         hid->vendor_id == 0x80EEu ||
+                         hid->vendor_id == 0x15ADu ||
+                         hid->vendor_id == 0x0E0Fu);
+  USHORT vid = (hid && !virt && hid->vendor_id) ? hid->vendor_id : 0x045Eu;
+  USHORT pid = (hid && !virt && hid->product_id)
     ? hid->product_id
     : (is_mouse ? 0x0040u : 0x0750u);
   ULONG id = hid_input_hash(vid, pid, is_mouse);

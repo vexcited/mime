@@ -55,15 +55,41 @@ static inline void MimeGpuName(const char *name, WCHAR *out, ULONG count)
   }
 }
 
+static inline ULONG MimeGpuNvidiaVersion(ULONG driver, ULONG *major_out,
+                                         ULONG *minor_out)
+{
+  ULONG major = (driver >> 22) & 0x3FFu;
+  ULONG minor = (driver >> 14) & 0xFFu;
+  if (minor > 99u)
+    minor = 99u;
+  ULONG combined = major * 100u + minor;
+  if (combined < 45000u || combined > 99999u) {
+    major = 560u;
+    minor = 94u;
+    combined = 56094u;
+  }
+  if (major_out)
+    *major_out = major;
+  if (minor_out)
+    *minor_out = minor;
+  return combined;
+}
+
 static inline void MimeGpuDriverVersion(ULONG vendor, ULONG driver,
                                         USHORT version[4])
 {
   version[0] = 32;
   version[1] = 0;
   if (vendor == 0x10DE) {
-    ULONG n = (driver >> 22) * 100 + ((driver >> 14) & 0xFF);
-    version[2] = (USHORT)(10 + n / 10000);
-    version[3] = (USHORT)(n % 10000);
+    ULONG n = MimeGpuNvidiaVersion(driver, nullptr, nullptr);
+    version[2] = (USHORT)(10u + n / 10000u);
+    version[3] = (USHORT)(n % 10000u);
+    return;
+  }
+  if (vendor == 0x8086 && (driver >> 14) == 101u &&
+      (driver & 0x3FFFu) >= 1000u) {
+    version[2] = 101;
+    version[3] = (USHORT)(driver & 0x3FFFu);
     return;
   }
   ULONG major = (driver >> 22) & 0x7Fu;
@@ -82,6 +108,25 @@ static inline void MimeGpuDriverVersion(ULONG vendor, ULONG driver,
     version[2] = (USHORT)(100u + major);
     version[3] = (USHORT)(1000u + (minor * 100u + patch) % 8000u);
   }
+}
+
+static inline ULONG MimeGpuVulkanDriverVersion(ULONG vendor, ULONG driver)
+{
+  if (vendor == 0x10DE) {
+    ULONG maj = 0, min = 0;
+    MimeGpuNvidiaVersion(driver, &maj, &min);
+    return (maj << 22) | (min << 14);
+  }
+  if (vendor == 0x5143)
+    return (31u << 22) | (63u << 12) | 7u;
+  USHORT parts[4] = {};
+  MimeGpuDriverVersion(vendor, driver, parts);
+  if (vendor == 0x8086)
+    return ((ULONG)parts[2] << 14) | ((ULONG)parts[3] & 0x3FFFu);
+  if (vendor == 0x1002)
+    return (2u << 22) | (280u + ((ULONG)parts[3] % 100u));
+  return ((ULONG)parts[0] << 22) | ((ULONG)parts[2] << 12) |
+         ((ULONG)parts[3] & 0xFFFu);
 }
 
 /* the company that ships the vendor's windows driver, as its package names itself. */

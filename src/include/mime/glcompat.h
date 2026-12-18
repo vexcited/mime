@@ -1,13 +1,13 @@
 /*
- * layout of the vec4 array a compatibility program reads for the fixed function built-ins of GLSL: the host rewrites the
- * built-in variables into reads of mime_cg_u, the guest fills it from the context's fixed function state. the array has as
- * many vec4 as the highest slot the program reads needs, both stages the same.
+ * Layout of the vec4 array a compatibility program reads for the fixed
+ * function built-ins of GLSL: the host rewrites built-in variables into reads
+ * of cg_ff_u, and the guest fills it from the context's fixed function state.
  */
 #ifndef MIME_GLCOMPAT_H
 #define MIME_GLCOMPAT_H
 
-#define MIME_GLC_PREFIX "mime_cg_"
-#define MIME_GLC_ARRAY "mime_cg_u"
+#define MIME_GLC_PREFIX "cg_ff_"
+#define MIME_GLC_ARRAY "cg_ff_u"
 
 enum {
     MIME_GLC_MV = 0,          /* four columns each: modelview, projection, their product, then the three inverses. */

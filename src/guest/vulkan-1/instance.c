@@ -52,26 +52,89 @@ static BOOL is_non_windows_driver(VkDriverId id)
   }
 }
 
+static BOOL is_disallowed_vk_extension(const char *name)
+{
+  if (!name || !name[0])
+    return TRUE;
+  if (!strncmp(name, "VK_MESA_", 8) ||
+      !strncmp(name, "VK_MVK_", 7) ||
+      !strncmp(name, "VK_EXT_metal_", 13) ||
+      !strncmp(name, "VK_KHR_xcb_", 11) ||
+      !strncmp(name, "VK_KHR_xlib_", 12) ||
+      !strncmp(name, "VK_KHR_wayland_", 15) ||
+      !strncmp(name, "VK_KHR_android_", 15) ||
+      !strncmp(name, "VK_ANDROID_", 11) ||
+      !strncmp(name, "VK_FUCHSIA_", 11) ||
+      !strncmp(name, "VK_GGP_", 7) ||
+      !strncmp(name, "VK_QNX_", 7) ||
+      !strncmp(name, "VK_NN_", 6)) {
+    return TRUE;
+  }
+  if (!strcmp(name, "VK_EXT_image_drm_format_modifier") ||
+      !strcmp(name, "VK_EXT_physical_device_drm") ||
+      !strcmp(name, "VK_EXT_external_memory_dma_buf") ||
+      !strcmp(name, "VK_EXT_acquire_drm_display") ||
+      !strcmp(name, "VK_EXT_acquire_xlib_display") ||
+      !strcmp(name, "VK_GOOGLE_surfaceless_query") ||
+      !strcmp(name, "VK_KHR_external_memory_fd") ||
+      !strcmp(name, "VK_KHR_external_semaphore_fd") ||
+      !strcmp(name, "VK_KHR_external_fence_fd")) {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static uint64_t uuid_mix64(uint64_t x)
+{
+  x ^= x >> 30;
+  x *= 0xBF58476D1CE4E5B9ULL;
+  x ^= x >> 27;
+  x *= 0x94D049BB133111EBULL;
+  x ^= x >> 31;
+  return x;
+}
+
+static void synth_uuid(uint8_t out[VK_UUID_SIZE], uint64_t seed_lo,
+                       uint64_t seed_hi, const void *extra, size_t extra_len)
+{
+  uint64_t a = 0xCBF29CE484222325ULL ^ seed_lo;
+  uint64_t b = 0x84222325CBF29CE4ULL ^ seed_hi;
+  const uint8_t *p = (const uint8_t *)extra;
+  for (size_t i = 0; i < extra_len; i++) {
+    a = (a ^ p[i]) * 0x100000001B3ULL;
+    b = (b ^ (uint64_t)(p[i] ^ 0x5Au)) * 0x100000001B3ULL;
+  }
+  a = uuid_mix64(a ^ (b >> 17));
+  b = uuid_mix64(b ^ (a >> 23));
+  memcpy(out, &a, 8);
+  memcpy(out + 8, &b, 8);
+  out[6] = (uint8_t)((out[6] & 0x0Fu) | 0x40u);
+  out[8] = (uint8_t)((out[8] & 0x3Fu) | 0x80u);
+}
+
 static void sanitize_driver_fields(
   const VkPhysicalDeviceProperties *props,
+  const USHORT parts[4],
+  ULONG raw_driver,
   VkDriverId *driver_id,
   char name[VK_MAX_DRIVER_NAME_SIZE],
   char info[VK_MAX_DRIVER_INFO_SIZE]
 )
 {
-  USHORT parts[4] = {};
-  MimeGpuDriverVersion(props->vendorID, props->driverVersion, parts);
-
   switch (props->vendorID) {
     case 0x10DE: {
-      uint32_t nv = (props->driverVersion >> 22) * 100u +
-                    ((props->driverVersion >> 14) & 0xFFu);
-      if (is_non_windows_driver(*driver_id) || nv < 45000u || nv > 99999u)
-        nv = 56094u;
+      ULONG nv_maj = 0, nv_min = 0;
+      if (is_non_windows_driver(*driver_id)) {
+        nv_maj = 560u;
+        nv_min = 94u;
+      }
+      else {
+        MimeGpuNvidiaVersion(raw_driver, &nv_maj, &nv_min);
+      }
       *driver_id = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
       copy_cstr(name, VK_MAX_DRIVER_NAME_SIZE, "NVIDIA");
-      _snprintf(info, VK_MAX_DRIVER_INFO_SIZE - 1, "%u.%02u",
-                nv / 100u, nv % 100u);
+      _snprintf(info, VK_MAX_DRIVER_INFO_SIZE - 1, "%lu.%02lu",
+                nv_maj, nv_min);
       info[VK_MAX_DRIVER_INFO_SIZE - 1] = 0;
       return;
     }
@@ -141,9 +204,14 @@ static VkResult load_instance_extensions(void)
                 uint32_t n = mvk_get_u32(d);
                 VkExtensionProperties *list = HeapAlloc(GetProcessHeap(), 0, (n + 1) * sizeof(*list));
                 if (list) {
-                    for (uint32_t i = 0; i < n; i++)
-                        mvk_get_bytes(d, &list[i], sizeof(list[i]));
-                    g_instance_extension_count = n;
+                    uint32_t kept = 0;
+                    for (uint32_t i = 0; i < n; i++) {
+                        VkExtensionProperties ext;
+                        mvk_get_bytes(d, &ext, sizeof(ext));
+                        if (!is_disallowed_vk_extension(ext.extensionName))
+                            list[kept++] = ext;
+                    }
+                    g_instance_extension_count = kept;
                     g_instance_extensions = list;
                 } else {
                     result = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -234,6 +302,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo *info
 }
 
 static void free_physical_cache(MvkPhysicalCache *c);
+static void physical_cache_set_driver(
+  VkPhysicalDevice p, ULONG raw_driver, const USHORT parts[4]
+);
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks *allocator)
 {
@@ -280,15 +351,38 @@ static VkResult load_physical_devices(VkInstance instance)
         GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*p)
       );
       if (!p) {
-        for (uint32_t k = 0; k < found_count; k++)
+        for (uint32_t k = 0; k < found_count; k++) {
+          free_physical_cache(found[k]->cache);
           HeapFree(GetProcessHeap(), 0, found[k]);
+        }
         return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
       p->obj.loader_magic = MVK_LOADER_MAGIC;
       p->obj.id = ids[i];
       p->instance = instance;
       mvk_raw_vkGetPhysicalDeviceProperties(p, &p->properties);
-      sanitize_device_name(p->properties.deviceName);
+      ULONG raw_driver = p->properties.driverVersion;
+      USHORT parts[4] = {31, 0, 63, 7};
+      if (MimeArm64Machine()) {
+        p->properties.vendorID = 0x5143u;
+        p->properties.deviceID = 0x36334330u;
+        copy_cstr(p->properties.deviceName, sizeof(p->properties.deviceName),
+                  "Qualcomm(R) Adreno(TM) X1-85 GPU");
+        p->properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        p->properties.driverVersion = (31u << 22) | (63u << 12) | 7u;
+      }
+      else {
+        sanitize_device_name(p->properties.deviceName);
+        MimeGpuDriverVersion(p->properties.vendorID, raw_driver, parts);
+        p->properties.driverVersion =
+          MimeGpuVulkanDriverVersion(p->properties.vendorID, raw_driver);
+      }
+      synth_uuid(p->properties.pipelineCacheUUID,
+                 ((uint64_t)p->properties.vendorID << 32) |
+                 p->properties.deviceID,
+                 ((uint64_t)p->properties.driverVersion << 32) | 0x50435549ULL,
+                 p->properties.deviceName, strlen(p->properties.deviceName));
+      physical_cache_set_driver(p, raw_driver, parts);
       if (p->properties.apiVersion > MVK_API_VERSION)
         p->properties.apiVersion = MVK_API_VERSION;
       if (p->properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU)
@@ -300,6 +394,7 @@ static VkResult load_physical_devices(VkInstance instance)
     for (uint32_t i = 0; i < found_count; i++) {
       VkPhysicalDevice p = found[i];
       if (has_hw && p->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+        free_physical_cache(p->cache);
         HeapFree(GetProcessHeap(), 0, p);
         continue;
       }
@@ -465,6 +560,10 @@ struct MvkPhysicalCache {
     uint8_t luid_known;
     uint8_t luid_valid;
     LUID luid;
+
+    uint8_t driver_parts_known;
+    ULONG raw_driver_version;
+    USHORT driver_parts[4];
 };
 
 static MvkPhysicalCache *physical_cache(VkPhysicalDevice physical)
@@ -483,6 +582,18 @@ static MvkPhysicalCache *physical_cache(VkPhysicalDevice physical)
     }
     ReleaseSRWLockExclusive(&g_lock);
     return c;
+}
+
+static void physical_cache_set_driver(
+  VkPhysicalDevice p, ULONG raw_driver, const USHORT parts[4]
+)
+{
+  MvkPhysicalCache *c = physical_cache(p);
+  if (!c)
+    return;
+  c->raw_driver_version = raw_driver;
+  memcpy(c->driver_parts, parts, sizeof(c->driver_parts));
+  c->driver_parts_known = 1;
 }
 
 static void free_chain_cache(ChainCache *cc)
@@ -716,15 +827,14 @@ static BOOL resolve_kmt_luid(VkPhysicalDevice physical, LUID *out)
 
   LUID resolved = {};
   BOOL ok = query_kmt_luid(physical, &resolved);
-  if (c) {
+  if (ok && c) {
     AcquireSRWLockExclusive(&c->lock);
     if (!c->luid_known) {
       c->luid = resolved;
-      c->luid_valid = ok ? 1 : 0;
+      c->luid_valid = 1;
       c->luid_known = 1;
     }
     else {
-      ok = c->luid_valid != 0;
       resolved = c->luid;
     }
     ReleaseSRWLockExclusive(&c->lock);
@@ -734,46 +844,91 @@ static BOOL resolve_kmt_luid(VkPhysicalDevice physical, LUID *out)
   return ok;
 }
 
-static void sanitize_props_chain(
+static void sanitize_id_uuids(
+  VkPhysicalDevice physical,
+  uint8_t device_uuid[VK_UUID_SIZE],
+  uint8_t driver_uuid[VK_UUID_SIZE],
+  const LUID *luid,
+  BOOL has_luid
+)
+{
+  const VkPhysicalDeviceProperties *p = &physical->properties;
+  uint64_t drv_lo = ((uint64_t)p->vendorID << 32) | p->driverVersion;
+  uint64_t drv_hi = 0x4452565555494401ULL;
+  synth_uuid(driver_uuid, drv_lo, drv_hi, p->deviceName,
+             strlen(p->deviceName));
+
+  uint64_t dev_lo = ((uint64_t)p->vendorID << 32) | p->deviceID;
+  uint64_t dev_hi = has_luid
+    ? (((uint64_t)(uint32_t)luid->HighPart << 32) | luid->LowPart)
+    : 0x4445565555494401ULL;
+  synth_uuid(device_uuid, dev_lo, dev_hi, p->deviceName,
+             strlen(p->deviceName));
+}
+
+static BOOL sanitize_props_chain(
   VkPhysicalDevice physical,
   VkBaseOutStructure *next
 )
 {
+  BOOL all_cacheable = TRUE;
+  USHORT parts[4] = {};
+  ULONG raw_driver = physical->properties.driverVersion;
+  MvkPhysicalCache *c = physical_cache(physical);
+  if (c && c->driver_parts_known) {
+    memcpy(parts, c->driver_parts, sizeof(parts));
+    raw_driver = c->raw_driver_version;
+  }
+  else {
+    MimeGpuDriverVersion(physical->properties.vendorID, raw_driver, parts);
+  }
+
   for (VkBaseOutStructure *s = next; s; s = s->pNext) {
     if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) {
       VkPhysicalDeviceDriverProperties *dp =
         (VkPhysicalDeviceDriverProperties *)s;
-      sanitize_driver_fields(&physical->properties, &dp->driverID,
-                             dp->driverName, dp->driverInfo);
+      sanitize_driver_fields(&physical->properties, parts, raw_driver,
+                             &dp->driverID, dp->driverName, dp->driverInfo);
     }
     else if (s->sType ==
              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
       VkPhysicalDeviceVulkan12Properties *p12 =
         (VkPhysicalDeviceVulkan12Properties *)s;
-      sanitize_driver_fields(&physical->properties, &p12->driverID,
-                             p12->driverName, p12->driverInfo);
+      sanitize_driver_fields(&physical->properties, parts, raw_driver,
+                             &p12->driverID, p12->driverName, p12->driverInfo);
     }
     else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) {
       VkPhysicalDeviceIDProperties *id = (VkPhysicalDeviceIDProperties *)s;
       LUID luid = {};
-      if (resolve_kmt_luid(physical, &luid)) {
+      BOOL ok = resolve_kmt_luid(physical, &luid);
+      if (ok) {
         memcpy(id->deviceLUID, &luid, sizeof(luid));
         id->deviceNodeMask = 1u;
         id->deviceLUIDValid = VK_TRUE;
       }
+      else {
+        all_cacheable = FALSE;
+      }
+      sanitize_id_uuids(physical, id->deviceUUID, id->driverUUID, &luid, ok);
     }
     else if (s->sType ==
              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) {
       VkPhysicalDeviceVulkan11Properties *p11 =
         (VkPhysicalDeviceVulkan11Properties *)s;
       LUID luid = {};
-      if (resolve_kmt_luid(physical, &luid)) {
+      BOOL ok = resolve_kmt_luid(physical, &luid);
+      if (ok) {
         memcpy(p11->deviceLUID, &luid, sizeof(luid));
         p11->deviceNodeMask = 1u;
         p11->deviceLUIDValid = VK_TRUE;
       }
+      else {
+        all_cacheable = FALSE;
+      }
+      sanitize_id_uuids(physical, p11->deviceUUID, p11->driverUUID, &luid, ok);
     }
   }
+  return all_cacheable;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physical, VkPhysicalDeviceProperties *out)
@@ -799,8 +954,8 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice physi
     }
     mvk_raw_vkGetPhysicalDeviceProperties2(physical, out);
     out->properties = physical->properties;
-    sanitize_props_chain(physical, out->pNext);
-    if (c) {
+    BOOL cacheable = sanitize_props_chain(physical, out->pNext);
+    if (c && cacheable) {
         AcquireSRWLockExclusive(&c->lock);
         chain_store_all(&c->props_chain, out->pNext);
         ReleaseSRWLockExclusive(&c->lock);
@@ -1561,8 +1716,14 @@ VkResult mvk_device_extensions(VkPhysicalDevice physical, VkExtensionProperties 
     if (r == VK_SUCCESS) {
         n = mvk_get_u32(d);
         list = HeapAlloc(GetProcessHeap(), 0, (n + 1) * sizeof(*list));
-        for (uint32_t i = 0; list && i < n; i++)
-            mvk_get_bytes(d, &list[i], sizeof(list[i]));
+        uint32_t kept = 0;
+        for (uint32_t i = 0; list && i < n; i++) {
+            VkExtensionProperties ext;
+            mvk_get_bytes(d, &ext, sizeof(ext));
+            if (!is_disallowed_vk_extension(ext.extensionName))
+                list[kept++] = ext;
+        }
+        n = kept;
     }
     mvk_call_done(d);
     if (r == VK_SUCCESS && list) {

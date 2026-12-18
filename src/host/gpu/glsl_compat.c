@@ -317,23 +317,23 @@ static void generate_matrices(Plan *p)
             bool inverse = k == 1 || k == 3, transposed = k >= 2;
             int slot = g_matrix_slots[m][inverse ? 1 : 0];
             char expansion[96];
-            snprintf(expansion, sizeof(expansion), transposed ? "(transpose(mime_cg_m(%d)))" : "(mime_cg_m(%d))", slot);
+            snprintf(expansion, sizeof(expansion), transposed ? "(transpose(cg_ff_m(%d)))" : "(cg_ff_m(%d))", slot);
             define_both(p, g_matrix_names[m][k], expansion);
             need(p, (unsigned)slot + 4);
         }
     }
     if (either(p, N_FTRANSFORM)) {
         any = true;
-        define(p, 0, "ftransform", "mime_cg_ftransform");
-        str_fmt(&p->decl[0], "vec4 mime_cg_ftransform() { return mime_cg_m(%d) * mime_cg_Vertex; }\n", MIME_GLC_MVP);
+        define(p, 0, "ftransform", "cg_ff_ftransform");
+        str_fmt(&p->decl[0], "vec4 cg_ff_ftransform() { return cg_ff_m(%d) * cg_ff_Vertex; }\n", MIME_GLC_MVP);
         need(p, MIME_GLC_MVP + 4);
     }
     if (either(p, N_NORMALMATRIX)) {
-        define_both(p, "gl_NormalMatrix", "mat3(mime_cg_u[24].xyz, mime_cg_u[25].xyz, mime_cg_u[26].xyz)");
+        define_both(p, "gl_NormalMatrix", "mat3(cg_ff_u[24].xyz, cg_ff_u[25].xyz, cg_ff_u[26].xyz)");
         need(p, MIME_GLC_NORMAL + 3);
     }
     if (either(p, N_NORMALSCALE)) {
-        define_both(p, "gl_NormalScale", "mime_cg_u[27].x");
+        define_both(p, "gl_NormalScale", "cg_ff_u[27].x");
         need(p, MIME_GLC_MISC + 1);
     }
     (void)any;
@@ -359,36 +359,36 @@ static void global_array(Plan *p, const char *id_name, int id, const char *type,
     if (!either(p, id))
         return;
     char expansion[80];
-    snprintf(expansion, sizeof(expansion), "mime_cg_%s", name);
+    snprintf(expansion, sizeof(expansion), "cg_ff_%s", name);
     char gl_name[80];
     snprintf(gl_name, sizeof(gl_name), "gl_%s", name);
     define_both(p, gl_name, expansion);
     for (int s = 0; s < 2; s++) {
         if (!in_stage(p, s, id))
             continue;
-        str_fmt(&p->globals[s], "%s mime_cg_%s[%d];\n", type, name, count);
-        init_line(p, s, "for (int i = 0; i < %d; i++) mime_cg_%s[i] = %s;", count, name, fill);
+        str_fmt(&p->globals[s], "%s cg_ff_%s[%d];\n", type, name, count);
+        init_line(p, s, "for (int i = 0; i < %d; i++) cg_ff_%s[i] = %s;", count, name, fill);
     }
 }
 
 static void generate_state(Plan *p)
 {
     bool types = false;
-    global_array(p, "TextureMatrix", N_TM, "mat4", "TextureMatrix", 8, "mime_cg_m(53 + 4 * i)");
-    global_array(p, "TextureMatrixInverse", N_TM_INV, "mat4", "TextureMatrixInverse", 8, "inverse(mime_cg_m(53 + 4 * i))");
-    global_array(p, "TextureMatrixTranspose", N_TM_T, "mat4", "TextureMatrixTranspose", 8, "transpose(mime_cg_m(53 + 4 * i))");
+    global_array(p, "TextureMatrix", N_TM, "mat4", "TextureMatrix", 8, "cg_ff_m(53 + 4 * i)");
+    global_array(p, "TextureMatrixInverse", N_TM_INV, "mat4", "TextureMatrixInverse", 8, "inverse(cg_ff_m(53 + 4 * i))");
+    global_array(p, "TextureMatrixTranspose", N_TM_T, "mat4", "TextureMatrixTranspose", 8, "transpose(cg_ff_m(53 + 4 * i))");
     global_array(p, "TextureMatrixInverseTranspose", N_TM_IT, "mat4", "TextureMatrixInverseTranspose", 8,
-                 "transpose(inverse(mime_cg_m(53 + 4 * i)))");
+                 "transpose(inverse(cg_ff_m(53 + 4 * i)))");
     if (either(p, N_TM) || either(p, N_TM_INV) || either(p, N_TM_T) || either(p, N_TM_IT)) {
         need(p, MIME_GLC_TEXMAT + 32);
         for (int s = 0; s < 2; s++)
             if (in_stage(p, s, N_TM) || in_stage(p, s, N_TM_INV) || in_stage(p, s, N_TM_T) || in_stage(p, s, N_TM_IT))
                 ;
     }
-    global_array(p, "ClipPlane", N_CLIPPLANE, "vec4", "ClipPlane", 8, "mime_cg_u[85 + i]");
+    global_array(p, "ClipPlane", N_CLIPPLANE, "vec4", "ClipPlane", 8, "cg_ff_u[85 + i]");
     if (either(p, N_CLIPPLANE))
         need(p, MIME_GLC_CLIP + 8);
-    global_array(p, "TextureEnvColor", N_TEXENV, "vec4", "TextureEnvColor", 8, "mime_cg_u[45 + i]");
+    global_array(p, "TextureEnvColor", N_TEXENV, "vec4", "TextureEnvColor", 8, "cg_ff_u[45 + i]");
     if (either(p, N_TEXENV))
         need(p, MIME_GLC_TEXENV + 8);
 
@@ -407,13 +407,13 @@ static void generate_state(Plan *p)
             continue;
         char gl_name[64], expansion[64];
         snprintf(gl_name, sizeof(gl_name), "gl_%s", planes[i].name);
-        snprintf(expansion, sizeof(expansion), "mime_cg_%s", planes[i].name);
+        snprintf(expansion, sizeof(expansion), "cg_ff_%s", planes[i].name);
         define_both(p, gl_name, expansion);
         for (int s = 0; s < 2; s++) {
             if (!in_stage(p, s, planes[i].id))
                 continue;
-            str_fmt(&p->globals[s], "vec4 mime_cg_%s[8];\n", planes[i].name);
-            init_line(p, s, "for (int i = 0; i < 8; i++) mime_cg_%s[i] = %s;", planes[i].name, planes[i].value);
+            str_fmt(&p->globals[s], "vec4 cg_ff_%s[8];\n", planes[i].name);
+            init_line(p, s, "for (int i = 0; i < 8; i++) cg_ff_%s[i] = %s;", planes[i].name, planes[i].value);
         }
     }
 
@@ -428,7 +428,7 @@ static void generate_state(Plan *p)
     for (size_t i = 0; i < sizeof(type_names) / sizeof(type_names[0]); i++) {
         char gl_name[64], expansion[64];
         snprintf(gl_name, sizeof(gl_name), "gl_%s", type_names[i].name);
-        snprintf(expansion, sizeof(expansion), "mime_cg_%s", type_names[i].name);
+        snprintf(expansion, sizeof(expansion), "cg_ff_%s", type_names[i].name);
         define_both(p, gl_name, expansion);
     }
     bool material = either(p, N_FMAT) || either(p, N_BMAT) || either(p, N_FLMP) || either(p, N_BLMP) ||
@@ -436,25 +436,25 @@ static void generate_state(Plan *p)
     bool lights = either(p, N_LIGHT) || either(p, N_FLP) || either(p, N_BLP) || either(p, N_T_LIGHT);
     bool model = either(p, N_LIGHTMODEL) || either(p, N_FLMP) || either(p, N_BLMP) || either(p, N_T_LIGHTMODEL);
     if (material)
-        str_cat(&p->types, "struct mime_cg_MaterialParameters { vec4 emission; vec4 ambient; vec4 diffuse; vec4 specular; float shininess; };\n");
+        str_cat(&p->types, "struct cg_ff_MaterialParameters { vec4 emission; vec4 ambient; vec4 diffuse; vec4 specular; float shininess; };\n");
     if (lights)
-        str_cat(&p->types, "struct mime_cg_LightSourceParameters { vec4 ambient; vec4 diffuse; vec4 specular; vec4 position; vec4 halfVector; "
+        str_cat(&p->types, "struct cg_ff_LightSourceParameters { vec4 ambient; vec4 diffuse; vec4 specular; vec4 position; vec4 halfVector; "
                 "vec3 spotDirection; float spotExponent; float spotCutoff; float spotCosCutoff; float constantAttenuation; "
                 "float linearAttenuation; float quadraticAttenuation; };\n");
     if (model)
-        str_fmt(&p->types, "struct mime_cg_LightModelParameters { vec4 ambient; };\n");
+        str_fmt(&p->types, "struct cg_ff_LightModelParameters { vec4 ambient; };\n");
     if (either(p, N_FLMP) || either(p, N_BLMP) || either(p, N_T_LMP))
-        str_fmt(&p->types, "struct mime_cg_LightModelProducts { vec4 sceneColor; };\n");
+        str_fmt(&p->types, "struct cg_ff_LightModelProducts { vec4 sceneColor; };\n");
     if (either(p, N_FLP) || either(p, N_BLP) || either(p, N_T_LP))
-        str_fmt(&p->types, "struct mime_cg_LightProducts { vec4 ambient; vec4 diffuse; vec4 specular; };\n");
+        str_fmt(&p->types, "struct cg_ff_LightProducts { vec4 ambient; vec4 diffuse; vec4 specular; };\n");
     if (either(p, N_POINT) || either(p, N_T_POINT))
-        str_fmt(&p->types, "struct mime_cg_PointParameters { float size; float sizeMin; float sizeMax; float fadeThresholdSize; "
+        str_fmt(&p->types, "struct cg_ff_PointParameters { float size; float sizeMin; float sizeMax; float fadeThresholdSize; "
                            "float distanceConstantAttenuation; float distanceLinearAttenuation; "
                            "float distanceQuadraticAttenuation; };\n");
     if (either(p, N_FOG) || either(p, N_T_FOG))
-        str_fmt(&p->types, "struct mime_cg_FogParameters { vec4 color; float density; float start; float end; float scale; };\n");
+        str_fmt(&p->types, "struct cg_ff_FogParameters { vec4 color; float density; float start; float end; float scale; };\n");
     if (either(p, N_DEPTH) || either(p, N_T_DEPTH))
-        str_fmt(&p->types, "struct mime_cg_DepthRangeParameters { float near; float far; float diff; };\n");
+        str_fmt(&p->types, "struct cg_ff_DepthRangeParameters { float near; float far; float diff; };\n");
     (void)types;
 
     for (int s = 0; s < 2; s++) {
@@ -467,16 +467,16 @@ static void generate_state(Plan *p)
                 continue;
             int b = side ? bm : fm;
             const char *n = side ? "BackMaterial" : "FrontMaterial";
-            str_fmt(&p->globals[s], "mime_cg_MaterialParameters mime_cg_%s;\n", n);
+            str_fmt(&p->globals[s], "cg_ff_MaterialParameters cg_ff_%s;\n", n);
             init_line(p, s,
-                      "mime_cg_%s = mime_cg_MaterialParameters(mime_cg_u[%d], mime_cg_u[%d], mime_cg_u[%d], mime_cg_u[%d], "
-                      "mime_cg_u[%d].x);",
+                      "cg_ff_%s = cg_ff_MaterialParameters(cg_ff_u[%d], cg_ff_u[%d], cg_ff_u[%d], cg_ff_u[%d], "
+                      "cg_ff_u[%d].x);",
                       n, b, b + 1, b + 2, b + 3, b + 4);
             need(p, (unsigned)b + 5);
         }
         if (lm) {
-            str_cat(&p->globals[s], "mime_cg_LightModelParameters mime_cg_LightModel;\n");
-            init_line(p, s, "mime_cg_LightModel.ambient = mime_cg_u[%d];", MIME_GLC_LIGHT_MODEL);
+            str_cat(&p->globals[s], "cg_ff_LightModelParameters cg_ff_LightModel;\n");
+            init_line(p, s, "cg_ff_LightModel.ambient = cg_ff_u[%d];", MIME_GLC_LIGHT_MODEL);
             need(p, MIME_GLC_LIGHT_MODEL + 1);
         }
         for (int side = 0; side < 2; side++) {
@@ -484,19 +484,19 @@ static void generate_state(Plan *p)
                 continue;
             int b = side ? bm : fm;
             const char *n = side ? "BackLightModelProduct" : "FrontLightModelProduct";
-            str_fmt(&p->globals[s], "mime_cg_LightModelProducts mime_cg_%s;\n", n);
-            init_line(p, s, "mime_cg_%s.sceneColor = mime_cg_u[%d] + mime_cg_u[%d] * mime_cg_u[%d];", n, b, b + 1,
+            str_fmt(&p->globals[s], "cg_ff_LightModelProducts cg_ff_%s;\n", n);
+            init_line(p, s, "cg_ff_%s.sceneColor = cg_ff_u[%d] + cg_ff_u[%d] * cg_ff_u[%d];", n, b, b + 1,
                       MIME_GLC_LIGHT_MODEL);
         }
         if (in_stage(p, s, N_LIGHT) || in_stage(p, s, N_FLP) || in_stage(p, s, N_BLP) ) {
             if (in_stage(p, s, N_LIGHT)) {
-                str_cat(&p->globals[s], "mime_cg_LightSourceParameters mime_cg_LightSource[8];\n");
+                str_cat(&p->globals[s], "cg_ff_LightSourceParameters cg_ff_LightSource[8];\n");
                 init_line(p, s, "for (int i = 0; i < 8; i++) {");
                 init_line(p, s, "    int b = %d + %d * i;", MIME_GLC_LIGHT, MIME_GLC_LIGHT_SIZE);
                 init_line(p, s,
-                          "    mime_cg_LightSource[i] = mime_cg_LightSourceParameters(mime_cg_u[b], mime_cg_u[b + 1], "
-                          "mime_cg_u[b + 2], mime_cg_u[b + 3], mime_cg_u[b + 4], mime_cg_u[b + 5].xyz, mime_cg_u[b + 5].w, "
-                          "mime_cg_u[b + 6].x, mime_cg_u[b + 6].y, mime_cg_u[b + 6].z, mime_cg_u[b + 6].w, mime_cg_u[b + 7].x);");
+                          "    cg_ff_LightSource[i] = cg_ff_LightSourceParameters(cg_ff_u[b], cg_ff_u[b + 1], "
+                          "cg_ff_u[b + 2], cg_ff_u[b + 3], cg_ff_u[b + 4], cg_ff_u[b + 5].xyz, cg_ff_u[b + 5].w, "
+                          "cg_ff_u[b + 6].x, cg_ff_u[b + 6].y, cg_ff_u[b + 6].z, cg_ff_u[b + 6].w, cg_ff_u[b + 7].x);");
                 init_line(p, s, "}");
             }
             for (int side = 0; side < 2; side++) {
@@ -504,37 +504,37 @@ static void generate_state(Plan *p)
                     continue;
                 int b = side ? bm : fm;
                 const char *n = side ? "BackLightProduct" : "FrontLightProduct";
-                str_fmt(&p->globals[s], "mime_cg_LightProducts mime_cg_%s[8];\n", n);
+                str_fmt(&p->globals[s], "cg_ff_LightProducts cg_ff_%s[8];\n", n);
                 init_line(p, s, "for (int i = 0; i < 8; i++) {");
                 init_line(p, s, "    int b = %d + %d * i;", MIME_GLC_LIGHT, MIME_GLC_LIGHT_SIZE);
                 init_line(p, s,
-                          "    mime_cg_%s[i] = mime_cg_LightProducts(mime_cg_u[%d] * mime_cg_u[b], mime_cg_u[%d] * "
-                          "mime_cg_u[b + 1], mime_cg_u[%d] * mime_cg_u[b + 2]);",
+                          "    cg_ff_%s[i] = cg_ff_LightProducts(cg_ff_u[%d] * cg_ff_u[b], cg_ff_u[%d] * "
+                          "cg_ff_u[b + 1], cg_ff_u[%d] * cg_ff_u[b + 2]);",
                           n, b + 1, b + 2, b + 3);
                 init_line(p, s, "}");
             }
             need(p, MIME_GLC_LIGHT + 8 * MIME_GLC_LIGHT_SIZE);
         }
         if (in_stage(p, s, N_POINT)) {
-            str_cat(&p->globals[s], "mime_cg_PointParameters mime_cg_Point;\n");
+            str_cat(&p->globals[s], "cg_ff_PointParameters cg_ff_Point;\n");
             init_line(p, s,
-                      "mime_cg_Point = mime_cg_PointParameters(mime_cg_u[%d].x, mime_cg_u[%d].y, mime_cg_u[%d].z, "
-                      "mime_cg_u[%d].w, mime_cg_u[%d].x, mime_cg_u[%d].y, mime_cg_u[%d].z);",
+                      "cg_ff_Point = cg_ff_PointParameters(cg_ff_u[%d].x, cg_ff_u[%d].y, cg_ff_u[%d].z, "
+                      "cg_ff_u[%d].w, cg_ff_u[%d].x, cg_ff_u[%d].y, cg_ff_u[%d].z);",
                       MIME_GLC_POINT0, MIME_GLC_POINT0, MIME_GLC_POINT0, MIME_GLC_POINT0, MIME_GLC_POINT1, MIME_GLC_POINT1,
                       MIME_GLC_POINT1);
             need(p, MIME_GLC_POINT1 + 1);
         }
         if (in_stage(p, s, N_FOG)) {
-            str_cat(&p->globals[s], "mime_cg_FogParameters mime_cg_Fog;\n");
+            str_cat(&p->globals[s], "cg_ff_FogParameters cg_ff_Fog;\n");
             init_line(p, s,
-                      "mime_cg_Fog = mime_cg_FogParameters(mime_cg_u[%d], mime_cg_u[%d].x, mime_cg_u[%d].y, mime_cg_u[%d].z, "
-                      "mime_cg_u[%d].w);",
+                      "cg_ff_Fog = cg_ff_FogParameters(cg_ff_u[%d], cg_ff_u[%d].x, cg_ff_u[%d].y, cg_ff_u[%d].z, "
+                      "cg_ff_u[%d].w);",
                       MIME_GLC_FOG_COLOR, MIME_GLC_FOG, MIME_GLC_FOG, MIME_GLC_FOG, MIME_GLC_FOG);
             need(p, MIME_GLC_FOG + 1);
         }
         if (in_stage(p, s, N_DEPTH)) {
-            str_cat(&p->globals[s], "mime_cg_DepthRangeParameters mime_cg_DepthRange;\n");
-            init_line(p, s, "mime_cg_DepthRange = mime_cg_DepthRangeParameters(mime_cg_u[%d].y, mime_cg_u[%d].z, mime_cg_u[%d].w);",
+            str_cat(&p->globals[s], "cg_ff_DepthRangeParameters cg_ff_DepthRange;\n");
+            init_line(p, s, "cg_ff_DepthRange = cg_ff_DepthRangeParameters(cg_ff_u[%d].y, cg_ff_u[%d].z, cg_ff_u[%d].w);",
                       MIME_GLC_MISC, MIME_GLC_MISC, MIME_GLC_MISC);
             need(p, MIME_GLC_MISC + 1);
         }
@@ -542,13 +542,13 @@ static void generate_state(Plan *p)
     static const struct {
         int id;
         const char *name, *value;
-    } objects[] = {{N_FMAT, "FrontMaterial", "mime_cg_FrontMaterial"}, {N_BMAT, "BackMaterial", "mime_cg_BackMaterial"},
-                   {N_LIGHT, "LightSource", "mime_cg_LightSource"}, {N_LIGHTMODEL, "LightModel", "mime_cg_LightModel"},
-                   {N_FLMP, "FrontLightModelProduct", "mime_cg_FrontLightModelProduct"},
-                   {N_BLMP, "BackLightModelProduct", "mime_cg_BackLightModelProduct"},
-                   {N_FLP, "FrontLightProduct", "mime_cg_FrontLightProduct"},
-                   {N_BLP, "BackLightProduct", "mime_cg_BackLightProduct"}, {N_POINT, "Point", "mime_cg_Point"},
-                   {N_FOG, "Fog", "mime_cg_Fog"}, {N_DEPTH, "DepthRange", "mime_cg_DepthRange"}};
+    } objects[] = {{N_FMAT, "FrontMaterial", "cg_ff_FrontMaterial"}, {N_BMAT, "BackMaterial", "cg_ff_BackMaterial"},
+                   {N_LIGHT, "LightSource", "cg_ff_LightSource"}, {N_LIGHTMODEL, "LightModel", "cg_ff_LightModel"},
+                   {N_FLMP, "FrontLightModelProduct", "cg_ff_FrontLightModelProduct"},
+                   {N_BLMP, "BackLightModelProduct", "cg_ff_BackLightModelProduct"},
+                   {N_FLP, "FrontLightProduct", "cg_ff_FrontLightProduct"},
+                   {N_BLP, "BackLightProduct", "cg_ff_BackLightProduct"}, {N_POINT, "Point", "cg_ff_Point"},
+                   {N_FOG, "Fog", "cg_ff_Fog"}, {N_DEPTH, "DepthRange", "cg_ff_DepthRange"}};
     for (size_t i = 0; i < sizeof(objects) / sizeof(objects[0]); i++) {
         if (!either(p, objects[i].id))
             continue;
@@ -577,9 +577,9 @@ static void generate_attributes(Plan *p)
             continue;
         char gl_name[40], expansion[48];
         snprintf(gl_name, sizeof(gl_name), "gl_%s", g_attribute_names[i]);
-        snprintf(expansion, sizeof(expansion), "mime_cg_%s", g_attribute_names[i]);
+        snprintf(expansion, sizeof(expansion), "cg_ff_%s", g_attribute_names[i]);
         define(p, 0, gl_name, expansion);
-        str_fmt(&p->decl[0], "layout(location = %d) in %s mime_cg_%s;\n", attribute_locations[i], types[i],
+        str_fmt(&p->decl[0], "layout(location = %d) in %s cg_ff_%s;\n", attribute_locations[i], types[i],
                 g_attribute_names[i]);
     }
     for (int t = 0; t < 8; t++) {
@@ -587,9 +587,9 @@ static void generate_attributes(Plan *p)
             continue;
         char gl_name[40], expansion[48];
         snprintf(gl_name, sizeof(gl_name), "gl_MultiTexCoord%d", t);
-        snprintf(expansion, sizeof(expansion), "mime_cg_MultiTexCoord%d", t);
+        snprintf(expansion, sizeof(expansion), "cg_ff_MultiTexCoord%d", t);
         define(p, 0, gl_name, expansion);
-        str_fmt(&p->decl[0], "layout(location = %d) in vec4 mime_cg_MultiTexCoord%d;\n", MIME_GLC_ATTRIB_TEXCOORD + t, t);
+        str_fmt(&p->decl[0], "layout(location = %d) in vec4 cg_ff_MultiTexCoord%d;\n", MIME_GLC_ATTRIB_TEXCOORD + t, t);
     }
 }
 
@@ -609,57 +609,57 @@ static void generate_varyings(Plan *p)
             continue;
         char gl_name[48], expansion[48];
         snprintf(gl_name, sizeof(gl_name), "gl_%s", outs[i].name);
-        snprintf(expansion, sizeof(expansion), "mime_cg_%s", outs[i].name);
+        snprintf(expansion, sizeof(expansion), "cg_ff_%s", outs[i].name);
         define(p, 0, gl_name, expansion);
     }
     if (color || in_stage(p, 0, N_FRONTCOLOR)) {
         for (int s = 0; s < 2; s++)
-            str_fmt(&p->decl[s], "%s vec4 mime_cg_FrontColor;\n", s ? "in" : "out");
+            str_fmt(&p->decl[s], "%s vec4 cg_ff_FrontColor;\n", s ? "in" : "out");
     }
     if (back_color && (color || in_stage(p, 0, N_BACKCOLOR))) {
         for (int s = 0; s < 2; s++)
-            str_fmt(&p->decl[s], "%s vec4 mime_cg_BackColor;\n", s ? "in" : "out");
+            str_fmt(&p->decl[s], "%s vec4 cg_ff_BackColor;\n", s ? "in" : "out");
     }
     if (secondary || in_stage(p, 0, N_FRONTSECONDARY)) {
         for (int s = 0; s < 2; s++)
-            str_fmt(&p->decl[s], "%s vec4 mime_cg_FrontSecondaryColor;\n", s ? "in" : "out");
+            str_fmt(&p->decl[s], "%s vec4 cg_ff_FrontSecondaryColor;\n", s ? "in" : "out");
     }
     if (back_secondary) {
         for (int s = 0; s < 2; s++)
-            str_fmt(&p->decl[s], "%s vec4 mime_cg_BackSecondaryColor;\n", s ? "in" : "out");
+            str_fmt(&p->decl[s], "%s vec4 cg_ff_BackSecondaryColor;\n", s ? "in" : "out");
     }
     if (in_stage(p, 1, N_COLOR)) {
-        define(p, 1, "gl_Color", "mime_cg_fragment_color()");
-        str_fmt(&p->decl[1], "vec4 mime_cg_fragment_color() { return %s; }\n",
-                back_color ? "(mime_cg_u[30].w != 0.0 && !gl_FrontFacing) ? mime_cg_BackColor : mime_cg_FrontColor"
-                           : "mime_cg_FrontColor");
+        define(p, 1, "gl_Color", "cg_ff_fragment_color()");
+        str_fmt(&p->decl[1], "vec4 cg_ff_fragment_color() { return %s; }\n",
+                back_color ? "(cg_ff_u[30].w != 0.0 && !gl_FrontFacing) ? cg_ff_BackColor : cg_ff_FrontColor"
+                           : "cg_ff_FrontColor");
         need(p, MIME_GLC_STATE0 + 1);
     }
     if (in_stage(p, 1, N_SECONDARY)) {
-        define(p, 1, "gl_SecondaryColor", "mime_cg_fragment_secondary()");
-        str_fmt(&p->decl[1], "vec4 mime_cg_fragment_secondary() { return %s; }\n",
-                back_secondary ? "(mime_cg_u[30].w != 0.0 && !gl_FrontFacing) ? mime_cg_BackSecondaryColor : "
-                                 "mime_cg_FrontSecondaryColor"
-                               : "mime_cg_FrontSecondaryColor");
+        define(p, 1, "gl_SecondaryColor", "cg_ff_fragment_secondary()");
+        str_fmt(&p->decl[1], "vec4 cg_ff_fragment_secondary() { return %s; }\n",
+                back_secondary ? "(cg_ff_u[30].w != 0.0 && !gl_FrontFacing) ? cg_ff_BackSecondaryColor : "
+                                 "cg_ff_FrontSecondaryColor"
+                               : "cg_ff_FrontSecondaryColor");
         need(p, MIME_GLC_STATE0 + 1);
     }
     if (either(p, N_TEXCOORD)) {
-        define_both(p, "gl_TexCoord", "mime_cg_TexCoord");
+        define_both(p, "gl_TexCoord", "cg_ff_TexCoord");
         for (int s = 0; s < 2; s++)
-            str_fmt(&p->decl[s], "%s vec4 mime_cg_TexCoord[%d];\n", s ? "in" : "out", p->texcoords);
+            str_fmt(&p->decl[s], "%s vec4 cg_ff_TexCoord[%d];\n", s ? "in" : "out", p->texcoords);
     }
     if (either(p, N_FOGFRAG)) {
-        define_both(p, "gl_FogFragCoord", "mime_cg_FogFragCoord");
+        define_both(p, "gl_FogFragCoord", "cg_ff_FogFragCoord");
         for (int s = 0; s < 2; s++)
-            str_fmt(&p->decl[s], "%s float mime_cg_FogFragCoord;\n", s ? "in" : "out");
+            str_fmt(&p->decl[s], "%s float cg_ff_FogFragCoord;\n", s ? "in" : "out");
     }
     if (in_stage(p, 0, N_CLIPVERTEX)) {
-        define(p, 0, "gl_ClipVertex", "mime_cg_ClipVertex");
-        str_cat(&p->globals[0], "vec4 mime_cg_ClipVertex;\n");
+        define(p, 0, "gl_ClipVertex", "cg_ff_ClipVertex");
+        str_cat(&p->globals[0], "vec4 cg_ff_ClipVertex;\n");
         str_cat(&p->decl[0], "out float gl_ClipDistance[6];\n");
         str_fmt(&p->epilogue[0],
                 "    for (int i = 0; i < 6; i++)\n"
-                "        gl_ClipDistance[i] = ((int(mime_cg_u[%d].y + 0.5) >> i) & 1) != 0 ? dot(mime_cg_u[%d + i], mime_cg_ClipVertex) : 1.0;\n",
+                "        gl_ClipDistance[i] = ((int(cg_ff_u[%d].y + 0.5) >> i) & 1) != 0 ? dot(cg_ff_u[%d + i], cg_ff_ClipVertex) : 1.0;\n",
                 MIME_GLC_STATE1, MIME_GLC_CLIP);
         need(p, MIME_GLC_STATE1 + 1);
         need(p, MIME_GLC_CLIP + 8);
@@ -667,15 +667,15 @@ static void generate_varyings(Plan *p)
     /* clamping of the written colors. */
     if (in_stage(p, 0, N_FRONTCOLOR) || in_stage(p, 0, N_BACKCOLOR) || in_stage(p, 0, N_FRONTSECONDARY) ||
         in_stage(p, 0, N_BACKSECONDARY)) {
-        str_fmt(&p->epilogue[0], "    if (mime_cg_u[%d].z != 0.0) {\n", MIME_GLC_STATE0);
+        str_fmt(&p->epilogue[0], "    if (cg_ff_u[%d].z != 0.0) {\n", MIME_GLC_STATE0);
         if (in_stage(p, 0, N_FRONTCOLOR))
-            str_cat(&p->epilogue[0], "        mime_cg_FrontColor = clamp(mime_cg_FrontColor, 0.0, 1.0);\n");
+            str_cat(&p->epilogue[0], "        cg_ff_FrontColor = clamp(cg_ff_FrontColor, 0.0, 1.0);\n");
         if (in_stage(p, 0, N_BACKCOLOR))
-            str_cat(&p->epilogue[0], "        mime_cg_BackColor = clamp(mime_cg_BackColor, 0.0, 1.0);\n");
+            str_cat(&p->epilogue[0], "        cg_ff_BackColor = clamp(cg_ff_BackColor, 0.0, 1.0);\n");
         if (in_stage(p, 0, N_FRONTSECONDARY))
-            str_cat(&p->epilogue[0], "        mime_cg_FrontSecondaryColor = clamp(mime_cg_FrontSecondaryColor, 0.0, 1.0);\n");
+            str_cat(&p->epilogue[0], "        cg_ff_FrontSecondaryColor = clamp(cg_ff_FrontSecondaryColor, 0.0, 1.0);\n");
         if (in_stage(p, 0, N_BACKSECONDARY))
-            str_cat(&p->epilogue[0], "        mime_cg_BackSecondaryColor = clamp(mime_cg_BackSecondaryColor, 0.0, 1.0);\n");
+            str_cat(&p->epilogue[0], "        cg_ff_BackSecondaryColor = clamp(cg_ff_BackSecondaryColor, 0.0, 1.0);\n");
         str_cat(&p->epilogue[0], "    }\n");
         need(p, MIME_GLC_STATE0 + 1);
     }
@@ -686,11 +686,11 @@ static void generate_fragment_epilogue(Plan *p, int fragment_output, int outputs
     if (!fragment_output)
         return;
     const char *first = fragment_output == 1 ? "mime_FragColor" : "mime_FragData[0]";
-    str_fmt(&p->epilogue[1], "    {\n        float a = %s.a;\n        int f = int(mime_cg_u[%d].x + 0.5);\n", first, MIME_GLC_STATE0);
-    str_fmt(&p->epilogue[1], "        float r = mime_cg_u[%d].y;\n", MIME_GLC_STATE0);
+    str_fmt(&p->epilogue[1], "    {\n        float a = %s.a;\n        int f = int(cg_ff_u[%d].x + 0.5);\n", first, MIME_GLC_STATE0);
+    str_fmt(&p->epilogue[1], "        float r = cg_ff_u[%d].y;\n", MIME_GLC_STATE0);
     str_cat(&p->epilogue[1], "        bool pass = f == 7 ? true : f == 0 ? false : f == 1 ? a < r : f == 2 ? a == r : f == 3 ? a <= r : "
             "f == 4 ? a > r : f == 5 ? a != r : a >= r;\n        if (!pass) discard;\n    }\n");
-    str_fmt(&p->epilogue[1], "    if (mime_cg_u[%d].x != 0.0) {\n", MIME_GLC_STATE1);
+    str_fmt(&p->epilogue[1], "    if (cg_ff_u[%d].x != 0.0) {\n", MIME_GLC_STATE1);
     if (fragment_output == 1) {
         str_cat(&p->epilogue[1], "        mime_FragColor = clamp(mime_FragColor, 0.0, 1.0);\n");
     } else {
@@ -753,22 +753,22 @@ bool mime_glsl_compat_analyze(const char *vs, size_t vs_len, const char *fs, siz
     c->slots = p->slots;
     for (int s = 0; s < 2; s++) {
         Str header = {}, decl = {}, tail = {};
-        str_cat(&header, "#define main mime_cg_main\n");
+        str_cat(&header, "#define main cg_ff_main\n");
         str_add(&header, p->header[s].p ? p->header[s].p : "", p->header[s].n);
         if (p->slots)
-            str_fmt(&decl, "uniform vec4 mime_cg_u[%u];\n", p->slots);
+            str_fmt(&decl, "uniform vec4 cg_ff_u[%u];\n", p->slots);
         if (p->slots)
-            str_cat(&decl, "mat4 mime_cg_m(int s) { return mat4(mime_cg_u[s], mime_cg_u[s + 1], mime_cg_u[s + 2], mime_cg_u[s + 3]); }\n");
+            str_cat(&decl, "mat4 cg_ff_m(int s) { return mat4(cg_ff_u[s], cg_ff_u[s + 1], cg_ff_u[s + 2], cg_ff_u[s + 3]); }\n");
         str_add(&decl, p->types.p ? p->types.p : "", p->types.n);
         str_add(&decl, p->decl[s].p ? p->decl[s].p : "", p->decl[s].n);
         str_add(&decl, p->globals[s].p ? p->globals[s].p : "", p->globals[s].n);
-        str_cat(&decl, "void mime_cg_init() {\n");
+        str_cat(&decl, "void cg_ff_init() {\n");
         str_add(&decl, p->init[s].p ? p->init[s].p : "", p->init[s].n);
         str_cat(&decl, "}\n");
-        str_cat(&decl, "void mime_cg_epilogue() {\n");
+        str_cat(&decl, "void cg_ff_epilogue() {\n");
         str_add(&decl, p->epilogue[s].p ? p->epilogue[s].p : "", p->epilogue[s].n);
         str_cat(&decl, "}\n");
-        str_cat(&tail, "\n#undef main\nvoid main() { mime_cg_init(); mime_cg_main(); mime_cg_epilogue(); }\n");
+        str_cat(&tail, "\n#undef main\nvoid main() { cg_ff_init(); cg_ff_main(); cg_ff_epilogue(); }\n");
         c->stage[s].header = str_take(&header);
         c->stage[s].decl = str_take(&decl);
         c->stage[s].tail = str_take(&tail);

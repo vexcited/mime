@@ -3540,41 +3540,74 @@ NTSTATUS NTAPI NtGdiDdDDIReleaseKeyedMutex2(PVOID user)
  * Display, Video Memory, Scheduling, Escape & Miscellaneous WDDM Syscalls
  * ------------------------------------------------------------------------- */
 
+extern BOOLEAN KmtAdapterIsIntegrated(UINT handle);
+
 NTSTATUS NTAPI NtGdiDdDDIOpenAdapterFromHdc(PVOID user)
 {
-    WDDM_OPENADAPTERFROMHDC req;
-    if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
-        return STATUS_INVALID_PARAMETER;
-    UINT h = KmtDefaultAdapterHandle();
-    LUID luid = {};
-    ULONG type = 0;
-    ULONG64 ded = 0;
-    if (!KmtLookupAdapter(h, &luid, &type, &ded))
-        return STATUS_INVALID_PARAMETER;
-    req.hAdapter = h;
-    req.AdapterLuid = luid;
-    req.VidPnSourceId = 0;
-    return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req))) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+  WDDM_OPENADAPTERFROMHDC req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+  if (!req.hDc)
+    return STATUS_INVALID_PARAMETER;
+  UserEnter();
+  DC *dc = DcLookup((HDC)req.hDc);
+  if (!dc) {
+    UserLeave();
+    return STATUS_INVALID_PARAMETER;
+  }
+  UINT source_id = 0;
+  if (dc->OfMonitor) {
+    source_id = dc->Monitor;
+  }
+  else if (dc->Window) {
+    LONG idx = MonitorFromRectIndex(&dc->Window->WindowRect, TRUE);
+    if (idx >= 0)
+      source_id = (UINT)idx;
+  }
+  ULONG mon_cnt = MonitorCount();
+  if (mon_cnt && source_id >= mon_cnt)
+    source_id = 0;
+  UserLeave();
+  UINT h = KmtDefaultAdapterHandle();
+  LUID luid = {};
+  ULONG type = 0;
+  ULONG64 ded = 0;
+  if (!KmtLookupAdapter(h, &luid, &type, &ded))
+    return STATUS_INVALID_PARAMETER;
+  req.hAdapter = h;
+  req.AdapterLuid = luid;
+  req.VidPnSourceId = source_id;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+           ? STATUS_SUCCESS
+           : STATUS_ACCESS_VIOLATION;
 }
 
 NTSTATUS NTAPI NtGdiDdDDIQueryVideoMemoryInfo(PVOID user)
 {
-    WDDM_QUERYVIDEOMEMORYINFO req;
-    if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
-        return STATUS_INVALID_PARAMETER;
-    LUID luid = {};
-    ULONG type = 0;
-    ULONG64 ded = 0;
-    if (!KmtLookupAdapter(req.hAdapter, &luid, &type, &ded))
-        return STATUS_INVALID_PARAMETER;
-    ULONG64 phys_ram = HalBootInfo->phys_ram_size ? HalBootInfo->phys_ram_size : HalBootInfo->ram_size;
-    ULONG64 sys = phys_ram / 2;
-    ULONG64 budget = (req.MemorySegmentGroup == 0 && ded) ? ded : sys;
-    req.Budget = budget;
-    req.CurrentUsage = 0;
-    req.CurrentReservation = 0;
-    req.AvailableForReservation = budget / 2;
-    return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req))) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+  WDDM_QUERYVIDEOMEMORYINFO req;
+  if (!user || !NT_SUCCESS(MimeCopyFromUser(&req, user, sizeof(req))))
+    return STATUS_INVALID_PARAMETER;
+  LUID luid = {};
+  ULONG type = 0;
+  ULONG64 ded = 0;
+  if (!KmtLookupAdapter(req.hAdapter, &luid, &type, &ded))
+    return STATUS_INVALID_PARAMETER;
+  ULONG64 phys_ram = HalBootInfo->phys_ram_size ? HalBootInfo->phys_ram_size
+                                                : HalBootInfo->ram_size;
+  ULONG64 sys = phys_ram / 2;
+  BOOLEAN uma = KmtAdapterIsIntegrated(req.hAdapter);
+  ULONG64 budget = 0;
+  if (uma)
+    budget = req.MemorySegmentGroup == 0 ? sys : 0ull;
+  else
+    budget = (req.MemorySegmentGroup == 0 && ded) ? ded : sys;
+  req.Budget = budget;
+  req.CurrentUsage = 0;
+  req.CurrentReservation = 0;
+  req.AvailableForReservation = budget / 2;
+  return NT_SUCCESS(MimeCopyToUser(user, &req, sizeof(req)))
+           ? STATUS_SUCCESS
+           : STATUS_ACCESS_VIOLATION;
 }
 
 NTSTATUS NTAPI NtGdiDdDDIGetDisplayModeList(PVOID user)

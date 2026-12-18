@@ -610,9 +610,8 @@ NTSTATUS NTAPI NtUserEnumDisplayDevices(PUNICODE_STRING device, DWORD index, DIS
             found = MonitorGet(index, &monitor);
             d.StateFlags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | (index == 0 ? DISPLAY_DEVICE_PRIMARY_DEVICE : 0);
         } else if (index - monitors < g_video.spares) {
-            /* the reference machine has the display of its second adapter on the desktop. */
             object = g_video.spare_object[index - monitors];
-            d.StateFlags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP;
+            d.StateFlags = 0;
         } else {
             found = FALSE;
         }
@@ -1221,7 +1220,7 @@ NTSTATUS NTAPI NtUserDisplayConfigGetDeviceInfo(PVOID user_packet)
         return NT_SUCCESS(MimeCopyToUser(user_packet, p40, sizeof(p40))) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
     }
     if (h.Type == (ULONG)-34) {
-        UCHAR *p776 = ExAllocatePool2(POOL_FLAG_PAGED, 776, 'cDqM');
+        UCHAR *p776 = ExAllocatePool2(POOL_FLAG_PAGED, 776, 'KgxD');
         if (!p776)
             return STATUS_NO_MEMORY;
         memset(p776, 0, 776);
@@ -1250,7 +1249,7 @@ NTSTATUS NTAPI NtUserDisplayConfigGetDeviceInfo(PVOID user_packet)
         BOOLEAN is_sw = FALSE;
         if (h.AdapterHigh || !KmtAdapterInfoByLuid(h.AdapterLow, ids, ad_name, &is_sw))
             return STATUS_INVALID_PARAMETER;
-        UCHAR *p = ExAllocatePool2(POOL_FLAG_PAGED, 2056, 'cDqM');
+        UCHAR *p = ExAllocatePool2(POOL_FLAG_PAGED, 2056, 'KgxD');
         if (!p)
             return STATUS_NO_MEMORY;
         memset(p, 0, 2056);
@@ -1425,6 +1424,18 @@ NTSTATUS NTAPI NtUserDisplayConfigGetDeviceInfo(PVOID user_packet)
         *(PULONG)body = white;
         break;
     }
+    case 12: {
+      *(PULONG)body = 0u;
+      break;
+    }
+    case 15: {
+      BOOLEAN hdr = (info.Flags & MIME_MONITORINFOF_HDR) != 0;
+      *(PULONG)body = hdr ? 0x33u : 0u;
+      *(PULONG)(body + 4) = 0u;
+      *(PULONG)(body + 8) = hdr ? 10u : 8u;
+      *(PULONG)(body + 12) = hdr ? 3u : 1u;
+      break;
+    }
     }
     return NT_SUCCESS(MimeCopyToUser(user_packet, packet, want)) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
@@ -1563,13 +1574,30 @@ NTSTATUS NTAPI NtGdiMimeGamma(ULONG op, PUSHORT user_ramp)
  */
 BOOL NTAPI NtGdiGetMonitorID(HDC hdc, DWORD bytes, PWSTR user_id)
 {
-    UserEnter();
-    DISPLAY_DEVICEW d;
-    memset(&d, 0, sizeof(d));
-    BOOL ok = DcLookup(hdc) && monitor_device(0, FALSE, &d);
-    UserLeave();
-    SIZE_T need = (wcslen(d.DeviceID) + 1) * sizeof(WCHAR);
-    return ok && user_id && bytes >= need && NT_SUCCESS(MimeCopyToUser(user_id, d.DeviceID, need));
+  UserEnter();
+  DISPLAY_DEVICEW d;
+  memset(&d, 0, sizeof(d));
+  DC *dc = DcLookup(hdc);
+  BOOL ok = FALSE;
+  if (dc) {
+    ULONG mon = 0;
+    if (dc->OfMonitor) {
+      mon = dc->Monitor;
+    }
+    else if (dc->Window) {
+      LONG idx = MonitorFromRectIndex(&dc->Window->WindowRect, TRUE);
+      if (idx >= 0)
+        mon = (ULONG)idx;
+    }
+    ULONG cnt = MonitorCount();
+    if (cnt && mon >= cnt)
+      mon = 0;
+    ok = monitor_device(mon, FALSE, &d);
+  }
+  UserLeave();
+  SIZE_T need = (wcslen(d.DeviceID) + 1) * sizeof(WCHAR);
+  return ok && user_id && bytes >= need &&
+         NT_SUCCESS(MimeCopyToUser(user_id, d.DeviceID, need));
 }
 
 LONG NTAPI NtUserSetDisplayConfig(UINT path_count, PVOID paths, UINT mode_count,

@@ -4864,20 +4864,59 @@ BOOL NTAPI NtUserSetAdditionalForegroundBoostProcesses(HWND hwnd, DWORD count, H
 
 BOOL NTAPI NtUserSetWindowDisplayAffinity(HWND hwnd, DWORD affinity)
 {
-    UserEnter();
-    WND *w = WndLookup(hwnd);
-    ULONG error = !w ? ERROR_INVALID_WINDOW_HANDLE
-                  : !w->Thread || w->Thread->Process != W32GetProcess() ? ERROR_ACCESS_DENIED
-                  : !WndIsTopLevel(w) || (affinity && !(affinity & WDA_BITS)) ? ERROR_INVALID_PARAMETER
-                                                                               : 0;
-    if (!error && (w->DisplayAffinity & WDA_BITS) != (affinity & WDA_BITS))
-        ScreenSerial++;
-    if (!error)
-        w->DisplayAffinity = affinity;
-    UserLeave();
-    if (error)
-        W32SetLastError(error);
-    return !error;
+  UserEnter();
+  WND *w = WndLookup(hwnd);
+  ULONG error = !w ? ERROR_INVALID_WINDOW_HANDLE
+                : !w->Thread || w->Thread->Process != W32GetProcess()
+                  ? ERROR_ACCESS_DENIED
+                : !WndIsTopLevel(w) || (affinity && !(affinity & WDA_BITS))
+                  ? ERROR_INVALID_PARAMETER
+                  : 0;
+  if (!error && (w->DisplayAffinity & WDA_BITS) != (affinity & WDA_BITS))
+    ScreenSerial++;
+  if (!error) {
+    w->DisplayAffinity = affinity;
+    ATOM atom = MimeAddGlobalAtom(L"SysDispAffinity");
+    if (atom) {
+      ULONG idx = w->PropCount;
+      for (ULONG i = 0; i < w->PropCount; i++) {
+        if (w->Props[i].Atom == atom) {
+          idx = i;
+          break;
+        }
+      }
+      if (affinity) {
+        if (idx == w->PropCount) {
+          if (w->PropCount == w->PropCapacity) {
+            ULONG cap = w->PropCapacity ? w->PropCapacity * 2 : 4;
+            WND_PROP *props = W32Alloc(cap * sizeof(WND_PROP));
+            if (props) {
+              if (w->PropCount)
+                memcpy(props, w->Props, w->PropCount * sizeof(WND_PROP));
+              W32Free(w->Props);
+              w->Props = props;
+              w->PropCapacity = cap;
+            }
+          }
+          if (w->PropCount < w->PropCapacity) {
+            idx = w->PropCount++;
+            w->Props[idx].Atom = atom;
+          }
+        }
+        if (idx < w->PropCount)
+          w->Props[idx].Data = (HANDLE)(ULONG_PTR)affinity;
+      }
+      else if (idx < w->PropCount) {
+        memmove(&w->Props[idx], &w->Props[idx + 1],
+                (w->PropCount - idx - 1) * sizeof(WND_PROP));
+        w->PropCount--;
+      }
+    }
+  }
+  UserLeave();
+  if (error)
+    W32SetLastError(error);
+  return !error;
 }
 
 BOOL NTAPI NtUserGetWindowDisplayAffinity(HWND hwnd, DWORD *user_affinity)

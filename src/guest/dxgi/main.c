@@ -71,6 +71,10 @@ typedef struct KmtAdapterSlot {
   UINT device;
   UINT subsys;
   UINT rev;
+  LARGE_INTEGER umd_version;
+  ULONG64 dedicated;
+  ULONG64 shared;
+  UINT order;
   BOOL queried;
   BOOL used;
 } KmtAdapterSlot;
@@ -111,9 +115,15 @@ static UINT kmt_load_adapters(KmtAdapterSlot *out, UINT cap,
   for (UINT i = 0; i < count; i++) {
     memset(&out[i], 0, sizeof(out[i]));
     out[i].luid = e.Adapters[i].AdapterLuid;
+    out[i].order = i;
     UINT h = e.Adapters[i].Handle;
     if (query_fn && h) {
-      enum { ADAPTER_TYPE = 15, UMD_VERSION = 18, PHYSICAL_IDS = 31 };
+      enum {
+        SEG_SIZE = 3,
+        ADAPTER_TYPE = 15,
+        UMD_VERSION = 18,
+        PHYSICAL_IDS = 31
+      };
       UINT type = 0;
       struct {
         UINT hAdapter;
@@ -124,12 +134,23 @@ static UINT kmt_load_adapters(KmtAdapterSlot *out, UINT cap,
       if (query_fn(&qt) == 0) {
         out[i].type = type;
         out[i].queried = TRUE;
-        if (type & 0x4u) {
-          qt.Type = UMD_VERSION;
-          qt.PrivateDriverData = warp_version;
-          qt.PrivateDriverDataSize = sizeof(*warp_version);
-          query_fn(&qt);
-        }
+      }
+      LARGE_INTEGER umd = {};
+      qt.Type = UMD_VERSION;
+      qt.PrivateDriverData = &umd;
+      qt.PrivateDriverDataSize = sizeof(umd);
+      if (query_fn(&qt) == 0) {
+        out[i].umd_version = umd;
+        if (out[i].queried && (out[i].type & 0x4u))
+          *warp_version = umd;
+      }
+      ULONG64 segs[3] = {};
+      qt.Type = SEG_SIZE;
+      qt.PrivateDriverData = segs;
+      qt.PrivateDriverDataSize = sizeof(segs);
+      if (query_fn(&qt) == 0) {
+        out[i].dedicated = segs[0];
+        out[i].shared = segs[2];
       }
       UINT ids[7] = {};
       qt.Type = PHYSICAL_IDS;
@@ -154,14 +175,7 @@ static UINT kmt_load_adapters(KmtAdapterSlot *out, UINT cap,
 
 static UINT fallback_luid_base(void)
 {
-  LARGE_INTEGER cnt = {};
-  QueryPerformanceCounter(&cnt);
-  ULONG64 mix = (ULONG64)cnt.QuadPart ^ (ULONG64)GetTickCount64();
-  mix ^= mix >> 33;
-  mix *= 0xFF51AFD7ED558CCDull;
-  mix ^= mix >> 33;
-  return (((UINT)mix & 0x000EFF00u) + 0x00010000u) |
-    ((UINT)(mix >> 16) & 0xF0u);
+  return 0x00010000u;
 }
 
 static KmtAdapterSlot *pick_gpu_slot(KmtAdapterSlot *kmt, UINT kmt_count,
@@ -190,30 +204,51 @@ static KmtAdapterSlot *pick_gpu_slot(KmtAdapterSlot *kmt, UINT kmt_count,
   return nullptr;
 }
 
-static void describe(DxgiGpu *gpu, UINT index, KmtAdapterSlot *kmt,
+static SIZE_T clamp_vram_size(ULONG64 bytes)
+{
+  if (sizeof(SIZE_T) == 4 && bytes >= 0x100000000ULL)
+    return (SIZE_T)0xFFF00000u;
+  return (SIZE_T)bytes;
+}
+
+static UINT describe(DxgiGpu *gpu, UINT index, KmtAdapterSlot *kmt,
                      UINT kmt_count, UINT fallback_base)
 {
   DXGI_ADAPTER_DESC3 *desc = &gpu->desc;
   memset(desc, 0, sizeof(*desc));
   identify(&gpu->properties, desc);
+  ULONG64 dedicated = 0;
+  ULONG64 shared = 0;
   for (UINT i = 0; i < gpu->memory.memoryHeapCount; i++) {
     const VkMemoryHeap *heap = &gpu->memory.memoryHeaps[i];
     if (heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-      desc->DedicatedVideoMemory += heap->size;
+      dedicated += heap->size;
     else
-      desc->SharedSystemMemory += heap->size;
+      shared += heap->size;
   }
-  if (gpu->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
-    desc->SharedSystemMemory += desc->DedicatedVideoMemory;
-    desc->DedicatedVideoMemory = 128 << 20;
-  }
-  MEMORYSTATUSEX status = {sizeof(status)};
-  if (GlobalMemoryStatusEx(&status))
-    desc->SharedSystemMemory = (SIZE_T)(status.ullTotalPhys / 2);
   KmtAdapterSlot *slot =
     pick_gpu_slot(kmt, kmt_count, desc->VendorId, desc->DeviceId);
+  if (slot && slot->dedicated) {
+    dedicated = slot->dedicated;
+  }
+  else if (gpu->properties.deviceType ==
+           VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+    dedicated = 128ULL << 20;
+  }
+  if (slot && slot->shared) {
+    shared = slot->shared;
+  }
+  else {
+    MEMORYSTATUSEX status = {sizeof(status)};
+    if (GlobalMemoryStatusEx(&status))
+      shared = status.ullTotalPhys / 2;
+  }
+  desc->DedicatedVideoMemory = clamp_vram_size(dedicated);
+  desc->SharedSystemMemory = clamp_vram_size(shared);
+  UINT order = 0x1000u + index;
   if (slot) {
     desc->AdapterLuid = slot->luid;
+    order = slot->order;
     if (!MimeArm64Machine()) {
       desc->SubSysId = slot->subsys;
       desc->Revision = slot->rev;
@@ -230,20 +265,23 @@ static void describe(DxgiGpu *gpu, UINT index, KmtAdapterSlot *kmt,
     DXGI_GRAPHICS_PREEMPTION_PIXEL_BOUNDARY;
   desc->ComputePreemptionGranularity =
     DXGI_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
-  gpu->umd_version = umd_version(&gpu->properties);
+  if (slot && slot->umd_version.QuadPart && !MimeArm64Machine())
+    gpu->umd_version = slot->umd_version;
+  else
+    gpu->umd_version = umd_version(&gpu->properties);
+  return order;
 }
 
-/* discrete gpus first, like windows lists the one driving the display, since games pick the first. */
-static int rank(const DxgiGpu *gpu)
+static int fallback_rank(const DxgiGpu *gpu)
 {
-    switch (gpu->properties.deviceType) {
+  switch (gpu->properties.deviceType) {
     case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
-        return 0;
+      return 0;
     case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
-        return 1;
+      return 1;
     default:
-        return 2;
-    }
+      return 2;
+  }
 }
 
 static void find_gpus(DxgiVulkan *vk, KmtAdapterSlot *kmt, UINT kmt_count,
@@ -283,6 +321,7 @@ static void find_gpus(DxgiVulkan *vk, KmtAdapterSlot *kmt, UINT kmt_count,
     VkResult r = enumerate(vk->instance, &count, physical);
     if (r != VK_SUCCESS && r != VK_INCOMPLETE)
         count = 0;
+    UINT orders[MIME_DXGI_MAX_GPUS] = {};
     for (uint32_t i = 0; i < count; i++) {
         DxgiGpu gpu = {physical[i]};
         properties(gpu.physical, &gpu.properties);
@@ -290,17 +329,24 @@ static void find_gpus(DxgiVulkan *vk, KmtAdapterSlot *kmt, UINT kmt_count,
             gpu.properties.apiVersion < VK_API_VERSION_1_3)
             continue;
         memory(gpu.physical, &gpu.memory);
-        /* an insertion sort by rank, stable so vulkan's order holds within a kind. */
+        UINT order = describe(&gpu, vk->count, kmt, kmt_count, fallback_base);
         UINT at = vk->count;
-        while (at && rank(&vk->gpus[at - 1]) > rank(&gpu)) {
+        while (at) {
+            BOOL swap = FALSE;
+            if (orders[at - 1] != order)
+                swap = orders[at - 1] > order;
+            else
+                swap = fallback_rank(&vk->gpus[at - 1]) > fallback_rank(&gpu);
+            if (!swap)
+                break;
             vk->gpus[at] = vk->gpus[at - 1];
+            orders[at] = orders[at - 1];
             at--;
         }
         vk->gpus[at] = gpu;
+        orders[at] = order;
         vk->count++;
     }
-    for (UINT i = 0; i < vk->count; i++)
-      describe(&vk->gpus[i], i, kmt, kmt_count, fallback_base);
 }
 
 static void query_warp_version(LARGE_INTEGER *out)
@@ -351,7 +397,7 @@ static void describe_warp(DxgiVulkan *vk, DxgiGpu *gpu, LUID luid, UINT flags,
   desc->DeviceId = 0x8C;
   MEMORYSTATUSEX status = {sizeof(status)};
   if (GlobalMemoryStatusEx(&status))
-    desc->SharedSystemMemory = (SIZE_T)(status.ullTotalPhys / 2);
+    desc->SharedSystemMemory = clamp_vram_size(status.ullTotalPhys / 2);
   desc->AdapterLuid = luid;
   desc->Flags = flags;
   desc->GraphicsPreemptionGranularity =

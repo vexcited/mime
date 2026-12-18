@@ -932,12 +932,11 @@ static const char *gl_version_text(GlContext *ctx)
     if (!MimeArm64Machine())
       MimeGpuDriverVersion(vendor, drv, parts);
     if (!MimeArm64Machine() && vendor == 0x10DE) {
-      ULONG nv = (drv >> 22) * 100u + ((drv >> 14) & 0xFFu);
-      if (nv < 45000u || nv > 99999u)
-        nv = 56094u;
+      ULONG nv_maj = 0, nv_min = 0;
+      MimeGpuNvidiaVersion(drv, &nv_maj, &nv_min);
       _snprintf(ctx->version, sizeof(ctx->version) - 1,
-                "%d.%d.0 NVIDIA %u.%02u", ctx->major, ctx->minor,
-                nv / 100u, nv % 100u);
+                "%d.%d.0 NVIDIA %lu.%02lu", ctx->major, ctx->minor,
+                nv_maj, nv_min);
     }
     else if (!MimeArm64Machine() && vendor == 0x1002) {
       const char *prof = (ctx->profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB)
@@ -1002,6 +1001,10 @@ GLAPI const GLubyte *APIENTRY glGetString(GLenum name)
 GLAPI const GLubyte *APIENTRY glGetStringi(GLenum name, GLuint index)
 {
     GL_CONTEXT_OR_RETURN(nullptr);
+    if (ctx->software) {
+        gl_error(ctx, GL_INVALID_ENUM);
+        return nullptr;
+    }
     const char *e = name == GL_EXTENSIONS ? gl_extension_at(index) : nullptr;
     if (!e)
         gl_error(ctx, name != GL_EXTENSIONS ? GL_INVALID_ENUM : GL_INVALID_VALUE);
@@ -1016,24 +1019,36 @@ static GLint gl_enum_of_bool(BOOL b)
 }
 
 /* values as doubles; the typed getters convert. returns the count, 0 if pname is unknown. */
+extern int gl_wgl_format_samples(int format);
+
 static int get_values(GlContext *ctx, GLenum pname, GLdouble *v, BOOL *colors)
 {
     *colors = FALSE;
     switch (pname) {
     case GL_MAJOR_VERSION:
+        if (ctx->software)
+            return 0;
         v[0] = ctx->major;
         return 1;
     case GL_MINOR_VERSION:
+        if (ctx->software)
+            return 0;
         v[0] = ctx->minor;
         return 1;
     case GL_NUM_EXTENSIONS:
+        if (ctx->software)
+            return 0;
         v[0] = gl_extension_count();
         return 1;
     case GL_CONTEXT_PROFILE_MASK:
+        if (ctx->software)
+            return 0;
         v[0] = ctx->profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB ? GL_CONTEXT_CORE_PROFILE_BIT
                                                                 : GL_CONTEXT_COMPATIBILITY_PROFILE_BIT;
         return 1;
     case GL_CONTEXT_FLAGS:
+        if (ctx->software)
+            return 0;
         v[0] = ctx->flags;
         return 1;
     case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION:
@@ -1139,12 +1154,16 @@ static int get_values(GlContext *ctx, GLenum pname, GLdouble *v, BOOL *colors)
     case GL_SUBPIXEL_BITS:
         v[0] = 8;
         return 1;
-    case GL_SAMPLE_BUFFERS:
-        v[0] = 0;
+    case GL_SAMPLE_BUFFERS: {
+        int s = ctx->draw_fbo ? 0 : gl_wgl_format_samples(ctx->pixel_format);
+        v[0] = s > 0 ? 1 : 0;
         return 1;
-    case GL_SAMPLES:
-        v[0] = 0;
+    }
+    case GL_SAMPLES: {
+        int s = ctx->draw_fbo ? 0 : gl_wgl_format_samples(ctx->pixel_format);
+        v[0] = s;
         return 1;
+    }
     case GL_RED_BITS:
     case GL_GREEN_BITS:
     case GL_BLUE_BITS:

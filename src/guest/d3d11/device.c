@@ -1195,6 +1195,14 @@ static HRESULT STDMETHODCALLTYPE device_check_feature_support(ID3D11Device5 *ifa
     }
     case D3D11_FEATURE_ARCHITECTURE_INFO: {
         EXPECT(D3D11_FEATURE_DATA_ARCHITECTURE_INFO);
+        VkPhysicalDeviceProperties2 p = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+        };
+        device->vk.vkGetPhysicalDeviceProperties2(device->vk.physical, &p);
+        UINT32 vid = p.properties.vendorID;
+        out->TileBasedDeferredRenderer =
+          MimeArm64Machine() || vid == 0x106Bu || vid == 0x5143u ||
+          vid == 0x13B5u;
         return S_OK;
     }
     case D3D11_FEATURE_D3D9_OPTIONS: {
@@ -1235,12 +1243,32 @@ static HRESULT STDMETHODCALLTYPE device_check_feature_support(ID3D11Device5 *ifa
     }
     case D3D11_FEATURE_D3D11_OPTIONS2: {
         EXPECT(D3D11_FEATURE_DATA_D3D11_OPTIONS2);
-        out->TypedUAVLoadAdditionalFormats = TRUE;
+        VkPhysicalDeviceFeatures2 f = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
+        };
+        device->vk.vkGetPhysicalDeviceFeatures2(device->vk.physical, &f);
+        VkPhysicalDeviceProperties2 p = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+        };
+        device->vk.vkGetPhysicalDeviceProperties2(device->vk.physical, &p);
+        out->TypedUAVLoadAdditionalFormats =
+          f.features.shaderStorageImageReadWithoutFormat != VK_FALSE;
+        out->UnifiedMemoryArchitecture =
+          p.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         return S_OK;
     }
     case D3D11_FEATURE_D3D11_OPTIONS3: {
         EXPECT(D3D11_FEATURE_DATA_D3D11_OPTIONS3);
-        out->VPAndRTArrayIndexFromAnyShaderFeedingRasterizer = TRUE;
+        VkPhysicalDeviceVulkan12Features f12 = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
+        };
+        VkPhysicalDeviceFeatures2 f = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12
+        };
+        device->vk.vkGetPhysicalDeviceFeatures2(device->vk.physical, &f);
+        out->VPAndRTArrayIndexFromAnyShaderFeedingRasterizer =
+          f12.shaderOutputViewportIndex != VK_FALSE &&
+          f12.shaderOutputLayer != VK_FALSE;
         return S_OK;
     }
     case D3D11_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT: {
@@ -1259,6 +1287,27 @@ static HRESULT STDMETHODCALLTYPE device_check_feature_support(ID3D11Device5 *ifa
     }
     case D3D11_FEATURE_D3D11_OPTIONS5: {
         EXPECT(D3D11_FEATURE_DATA_D3D11_OPTIONS5);
+        return S_OK;
+    }
+    case D3D11_FEATURE_DISPLAYABLE: {
+        typedef struct {
+          BOOL DisplayableTexture;
+          UINT SharedResourceTier;
+        } D3D11_FEATURE_DATA_DISPLAYABLE_;
+        EXPECT(D3D11_FEATURE_DATA_DISPLAYABLE_);
+        out->DisplayableTexture = FALSE;
+        out->SharedResourceTier = 0;
+        return S_OK;
+    }
+    case D3D11_FEATURE_D3D11_OPTIONS6: {
+        typedef struct {
+          BOOL AdditionalShadingRatesSupported;
+          BOOL PerPrimitiveShadingRateSupportedWithViewportIndexing;
+          UINT VariableShadingRateTier;
+          UINT ShadingRateImageTileSize;
+          BOOL BackgroundProcessingSupported;
+        } D3D11_FEATURE_DATA_D3D11_OPTIONS6_;
+        EXPECT(D3D11_FEATURE_DATA_D3D11_OPTIONS6_);
         return S_OK;
     }
     default:

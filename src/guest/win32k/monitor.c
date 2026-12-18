@@ -251,28 +251,37 @@ LONG MonitorIndexOfHandle(HMONITOR monitor)
  */
 void MonitorEdidSize(ULONG index, ULONG mm[2], ULONG cm[2])
 {
-    const MimeBootInfo *boot = HalMimeGetBootInfo();
-    if (index == 0 && boot && boot->monitor_edid_size >= 128) {
-        const UCHAR *edid = boot->monitor_edid;
-        ULONG edid_cm[2] = {edid[21], edid[22]};
-        ULONG edid_mm[2] = {
-            (ULONG)edid[66] | (((ULONG)edid[68] >> 4) << 8),
-            (ULONG)edid[67] | (((ULONG)edid[68] & 0x0Fu) << 8),
-        };
-        if (edid_cm[0] && edid_cm[1]) {
-            cm[0] = edid_cm[0];
-            cm[1] = edid_cm[1];
-            mm[0] = edid_mm[0] ? edid_mm[0] : cm[0] * 10;
-            mm[1] = edid_mm[1] ? edid_mm[1] : cm[1] * 10;
-            return;
-        }
+  const MimeBootInfo *boot = HalMimeGetBootInfo();
+  const UCHAR *edid = nullptr;
+  if (boot) {
+    ULONG cnt = boot->monitor_edid_count;
+    if (cnt > MIME_BOOT_EDIDS)
+      cnt = MIME_BOOT_EDIDS;
+    if (index < cnt && boot->monitor_edids[index].size >= 128)
+      edid = boot->monitor_edids[index].data;
+    else if (index == 0 && boot->monitor_edid_size >= 128)
+      edid = boot->monitor_edid;
+  }
+  if (edid) {
+    ULONG edid_cm[2] = {edid[21], edid[22]};
+    ULONG edid_mm[2] = {
+      (ULONG)edid[66] | (((ULONG)edid[68] >> 4) << 8),
+      (ULONG)edid[67] | (((ULONG)edid[68] & 0x0Fu) << 8),
+    };
+    if (edid_cm[0] && edid_cm[1]) {
+      cm[0] = edid_cm[0];
+      cm[1] = edid_cm[1];
+      mm[0] = edid_mm[0] ? edid_mm[0] : cm[0] * 10;
+      mm[1] = edid_mm[1] ? edid_mm[1] : cm[1] * 10;
+      return;
     }
-    static const ULONG unknown[2] = {34, 19};
-    for (ULONG i = 0; i < 2; i++) {
-        ULONG host = index < MonitorCount() ? g_mm[index][i] : 0;
-        cm[i] = host / 10 ? host / 10 : unknown[i];
-        mm[i] = host ? host : cm[i] * 10;
-    }
+  }
+  static const ULONG unknown[2] = {34, 19};
+  for (ULONG i = 0; i < 2; i++) {
+    ULONG host = index < MonitorCount() ? g_mm[index][i] : 0;
+    cm[i] = host / 10 ? host / 10 : unknown[i];
+    mm[i] = host ? host : cm[i] * 10;
+  }
 }
 
 /* NtUserCallTwoParam's monitor requests. */

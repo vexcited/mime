@@ -43,10 +43,31 @@ HRESULT D9GetOutput(UINT index, IDXGIAdapter1 **out_adapter, IDXGIOutput **out_o
     if (!factory)
         return D3DERR_NOTAVAILABLE;
     IDXGIAdapter1 *adapter, *first = nullptr;
+    WCHAR seen[16][32];
+    UINT seen_count = 0;
     UINT n = 0;
     for (UINT a = 0; SUCCEEDED(factory->lpVtbl->EnumAdapters1(factory, a, &adapter)); a++) {
         IDXGIOutput *output;
         for (UINT o = 0; SUCCEEDED(adapter->lpVtbl->EnumOutputs(adapter, o, &output)); o++) {
+            DXGI_OUTPUT_DESC od = {};
+            BOOL dup = FALSE;
+            if (SUCCEEDED(output->lpVtbl->GetDesc(output, &od)) && od.DeviceName[0]) {
+                for (UINT k = 0; k < seen_count; k++) {
+                    if (!lstrcmpiW(seen[k], od.DeviceName)) {
+                        dup = TRUE;
+                        break;
+                    }
+                }
+                if (!dup && seen_count < RTL_NUMBER_OF(seen)) {
+                    lstrcpynW(seen[seen_count], od.DeviceName,
+                              RTL_NUMBER_OF(seen[0]));
+                    seen_count++;
+                }
+            }
+            if (dup) {
+                output->lpVtbl->Release(output);
+                continue;
+            }
             if (n++ == index) {
                 if (first)
                     first->lpVtbl->Release(first);
