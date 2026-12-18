@@ -244,6 +244,7 @@ void KiInitializeKernel(MimeBootInfo *boot)
     KiUseMwaitx = boot->idle_mwaitx != 0;
     if (boot->magic != MIME_BOOT_MAGIC || boot->version != MIME_ABI_VERSION)
         HalPanic("boot information mismatch between the vmm and the kernel");
+    *(volatile ULONG64 *)&boot->magic = 0;
 
     MmInitialize(boot);
     ExInitializePool();

@@ -470,7 +470,11 @@ typedef struct _KPRCB {
   volatile USHORT DpcRequestSummary;
   UCHAR Reserved38BE[0x842];
   KTIMER_TABLE TimerTable;
-  UCHAR Reserved8300[0x340];
+  UCHAR Reserved8300[0x330];
+  volatile ULONG WinKernelTime;
+  volatile ULONG WinDpcTime;
+  volatile ULONG WinInterruptTime;
+  volatile ULONG WinUserTime;
   volatile ULONG InterruptCount;
   UCHAR Reserved8644[0x514];
   CACHE_DESCRIPTOR Cache[5];
@@ -538,6 +542,8 @@ MIME_STATIC_ASSERT(offsetof(KPRCB, DpcRequestSummary) == 0x38bc,
 MIME_STATIC_ASSERT(offsetof(KPRCB, TimerTable) == 0x4100, "TimerTable");
 MIME_STATIC_ASSERT(offsetof(KPRCB, TimerTable.TimerEntries) == 0x4300,
                    "TimerEntries");
+MIME_STATIC_ASSERT(offsetof(KPRCB, WinKernelTime) == 0x8630,
+                   "WinKernelTime");
 MIME_STATIC_ASSERT(offsetof(KPRCB, InterruptCount) == 0x8640,
                    "InterruptCount");
 MIME_STATIC_ASSERT(offsetof(KPRCB, Cache) == 0x8b58, "Cache");

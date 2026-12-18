@@ -33,8 +33,9 @@ static ULONG64 g_xsave_supervisor;
 #define XFEATURE_CET_KERNEL 12
 
 static DECLSPEC_ALIGN(PAGE_SIZE) ULONG64 g_idt[512];
-/* the genuine gates, loaded once traps are armed: a separate buffer so the live idt is never torn. */
 static DECLSPEC_ALIGN(PAGE_SIZE) ULONG64 g_idt_genuine[512];
+static ULONG64 *g_live_idt = g_idt;
+static ULONG64 *g_genuine_idt_pool;
 ULONG64 KiGenuineKvasStart;
 ULONG64 KiGenuineKvasSize;
 static ULONG64 g_genuine_lstar;
@@ -622,11 +623,18 @@ void KiInstallGenuineTraps(PVOID *gates, ULONG64 lstar, ULONG64 cstar,
     KiPause();
     KiAcquireKernelLock();
   }
-  /* the idt stays in the kernel image, where a boot loader would leave it. */
-  ULONG64 *target_idt = g_idt_genuine;
+  ULONG64 *target_idt = g_genuine_idt_pool;
+  if (!target_idt) {
+    target_idt = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(g_idt),
+                                 KI_TAG('K', 'i', 'd', 't'));
+    if (target_idt)
+      g_genuine_idt_pool = target_idt;
+  }
+  if (!target_idt)
+    target_idt = g_idt_genuine;
   for (ULONG v = 0; v < 256; v++) {
     ULONG dpl = 0;
-    if (v == 3 || v == 4 || v == 0x29 || v == 0x2C || v == 0x2D || v == 0x2E)
+    if (v == 3 || v == 4 || v == 0x29 || v == 0x2C || v == 0x2D)
       dpl = 3;
     ULONG ist = 0;
     if (v == 1)
@@ -648,6 +656,7 @@ void KiInstallGenuineTraps(PVOID *gates, ULONG64 lstar, ULONG64 cstar,
   KiGenuineKvasSize = kvas_size;
   g_genuine_lstar = lstar;
   g_genuine_cstar = cstar;
+  g_live_idt = target_idt;
   GENUINE_TRAP_INSTALL ctx = {
     .Idt = target_idt,
     .KvasStart = kvas_page,
@@ -1078,11 +1087,18 @@ void KiInitializeProcessorArch(void)
     PUCHAR ist1 = nullptr;
     PUCHAR ist2 = nullptr;
     PUCHAR ist3 = nullptr;
+    PUCHAR ist4 = nullptr;
     if (number) {
-      gdt = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, KI_TAG('K', 'g', 'd', 't'));
-      ist1 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192, KI_TAG('I', 's', 't', '1'));
-      ist2 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 1024, KI_TAG('I', 's', 't', '2'));
-      ist3 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192, KI_TAG('N', 'm', 'i', 'S'));
+      gdt = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE,
+                            KI_TAG('K', 'g', 'd', 't'));
+      ist1 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192,
+                             KI_TAG('I', 's', 't', '1'));
+      ist2 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 1024,
+                             KI_TAG('I', 's', 't', '2'));
+      ist3 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192,
+                             KI_TAG('N', 'm', 'i', 'S'));
+      ist4 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 4096,
+                             KI_TAG('I', 's', 't', '4'));
     }
     if (!gdt)
       gdt = g_gdts[number];
@@ -1092,30 +1108,31 @@ void KiInitializeProcessorArch(void)
     gdt[KGDT64_R3_CMCODE / 8] = segment(0xFB, 0xC);
     gdt[KGDT64_R3_DATA / 8] = segment(0xF3, 0xC);
     gdt[KGDT64_R3_CODE / 8] = segment(0xFB, 0x2);
-    gdt[KGDT64_R3_CMTEB / 8] = segment(0xF3, 0x4) & ~0xFFFFull; /* the 32-bit teb, base set per thread */
+    gdt[KGDT64_R3_CMTEB / 8] = segment(0xF3, 0x4) & ~0xFFFFull;
     gdt[KGDT64_R3_CMTEB / 8] |= 0xFFF;
     ULONG64 tss = (ULONG64)pcr->Tss;
     memset(pcr->Tss, 0, sizeof(pcr->Tss));
     *(ULONG64 *)(pcr->Tss + 0x24) =
       ist1 ? (((ULONG64)ist1 + 8192) & ~15ull)
-           : (ULONG64)(g_fault_stacks[number] + sizeof(g_fault_stacks[number])); /* ist1 */
+           : (ULONG64)(g_fault_stacks[number] + sizeof(g_fault_stacks[number]));
     *(ULONG64 *)(pcr->Tss + 0x2C) =
       ist2 ? (((ULONG64)ist2 + 1024) & ~15ull)
-           : (ULONG64)(g_debug_stacks[number] + sizeof(g_debug_stacks[number])); /* ist2 */
+           : (ULONG64)(g_debug_stacks[number] + sizeof(g_debug_stacks[number]));
     *(ULONG64 *)(pcr->Tss + 0x34) =
       ist3 ? (((ULONG64)ist3 + 8192) & ~15ull)
-           : (ULONG64)(g_fault_stacks[number] + sizeof(g_fault_stacks[number])); /* ist3 */
+           : (ULONG64)(g_fault_stacks[number] + sizeof(g_fault_stacks[number]));
     *(ULONG64 *)(pcr->Tss + 0x3C) =
-      ist2 ? (((ULONG64)ist2 + 1024) & ~15ull)
-           : (ULONG64)(g_debug_stacks[number] + sizeof(g_debug_stacks[number])); /* ist4 */
-    *(USHORT *)(pcr->Tss + 0x66) = sizeof(pcr->Tss); /* no i/o permission bitmap */
-    gdt[KGDT64_SYS_TSS / 8] = (sizeof(pcr->Tss) - 1) | (tss & 0xFFFFFF) << 16 | 0x89ull << 40 |
+      ist4 ? (((ULONG64)ist4 + 4096) & ~15ull)
+           : (ULONG64)(g_debug_stacks[number] + sizeof(g_debug_stacks[number]));
+    *(USHORT *)(pcr->Tss + 0x66) = sizeof(pcr->Tss);
+    gdt[KGDT64_SYS_TSS / 8] = (sizeof(pcr->Tss) - 1) |
+                              (tss & 0xFFFFFF) << 16 | 0x89ull << 40 |
                               ((tss >> 24) & 0xFF) << 56;
     gdt[KGDT64_SYS_TSS / 8 + 1] = tss >> 32;
+    ULONG64 *active_idt = g_live_idt ? g_live_idt : g_idt;
     pcr->GdtBase = gdt;
     pcr->TssBase = pcr->Tss;
-    pcr->IdtBase = g_idt;
-    /* what windows puts in its own region, which drivers read through gs. */
+    pcr->IdtBase = active_idt;
     pcr->UsedSelf = pcr;
     pcr->LockArray = pcr->Prcb.LockQueue;
     KiInitializeLockQueue(pcr->Prcb.LockQueue);
@@ -1124,9 +1141,10 @@ void KiInitializeProcessorArch(void)
     pcr->Prcb.MajorVersion = pcr->Prcb.MinorVersion = 1;
 
     struct __attribute__((packed)) {
-        USHORT limit;
-        ULONG64 base;
-    } gdtr = {16 * sizeof(ULONG64) - 1, (ULONG64)gdt}, idtr = {sizeof(g_idt) - 1, (ULONG64)g_idt};
+      USHORT limit;
+      ULONG64 base;
+    } gdtr = {16 * sizeof(ULONG64) - 1, (ULONG64)gdt},
+      idtr = {sizeof(g_idt) - 1, (ULONG64)active_idt};
     /* loading gs zeroes its base, so it is written back right after. */
     __asm__ volatile("lgdt %0\n\t"
                      "lidt %1\n\t"
@@ -1182,20 +1200,27 @@ void KiMigrateBootProcessor(void)
                               KI_TAG('K', 'p', 'c', 'r'));
   ULONG64 *gdt = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE,
                                  KI_TAG('K', 'g', 'd', 't'));
+  ULONG64 *idt = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(g_idt),
+                                 KI_TAG('K', 'i', 'd', 't'));
   PUCHAR ist1 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192,
                                 KI_TAG('I', 's', 't', '1'));
   PUCHAR ist2 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 1024,
                                 KI_TAG('I', 's', 't', '2'));
   PUCHAR ist3 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8192,
                                 KI_TAG('N', 'm', 'i', 'S'));
-  if (!pcr || !gdt || !ist1 || !ist2 || !ist3)
+  PUCHAR ist4 = ExAllocatePool2(POOL_FLAG_NON_PAGED, 4096,
+                                KI_TAG('I', 's', 't', '4'));
+  if (!pcr || !gdt || !idt || !ist1 || !ist2 || !ist3 || !ist4)
     return;
   memcpy(pcr, old_pcr, sizeof(*pcr));
   memcpy(gdt, old_pcr->GdtBase, 16 * sizeof(ULONG64));
+  memcpy(idt, g_idt, sizeof(g_idt));
+  g_live_idt = idt;
   pcr->Self = pcr;
   pcr->UsedSelf = pcr;
   pcr->CurrentPrcb = &pcr->Prcb;
   pcr->GdtBase = gdt;
+  pcr->IdtBase = idt;
   pcr->TssBase = pcr->Tss;
   pcr->LockArray = pcr->Prcb.LockQueue;
   KiAdoptQueuedLocks();
@@ -1203,7 +1228,7 @@ void KiMigrateBootProcessor(void)
   *(ULONG64 *)(pcr->Tss + 0x24) = ((ULONG64)ist1 + 8192) & ~15ull;
   *(ULONG64 *)(pcr->Tss + 0x2C) = ((ULONG64)ist2 + 1024) & ~15ull;
   *(ULONG64 *)(pcr->Tss + 0x34) = ((ULONG64)ist3 + 8192) & ~15ull;
-  *(ULONG64 *)(pcr->Tss + 0x3C) = ((ULONG64)ist2 + 1024) & ~15ull;
+  *(ULONG64 *)(pcr->Tss + 0x3C) = ((ULONG64)ist4 + 4096) & ~15ull;
   ULONG64 tss = (ULONG64)pcr->Tss;
   gdt[KGDT64_SYS_TSS / 8] = (sizeof(pcr->Tss) - 1) |
                             (tss & 0xFFFFFFull) << 16 | 0x89ull << 40 |
@@ -1212,12 +1237,14 @@ void KiMigrateBootProcessor(void)
   struct __attribute__((packed)) {
     USHORT limit;
     ULONG64 base;
-  } gdtr = {16 * sizeof(ULONG64) - 1, (ULONG64)gdt};
+  } gdtr = {16 * sizeof(ULONG64) - 1, (ULONG64)gdt},
+    idtr = {sizeof(g_idt) - 1, (ULONG64)idt};
   __asm__ volatile("lgdt %0\n\t"
+                   "lidt %1\n\t"
                    "movl %[tr], %%eax\n\t"
                    "ltr %%ax"
                    :
-                   : "m"(gdtr), [tr] "i"(KGDT64_SYS_TSS)
+                   : "m"(gdtr), "m"(idtr), [tr] "i"(KGDT64_SYS_TSS)
                    : "rax", "memory");
   KiWriteMsr(MSR_GS_BASE, (ULONG64)pcr);
 }
@@ -1617,8 +1644,9 @@ BOOLEAN KiSetupUserApc(PKTRAP_FRAME frame, PVOID dispatcher,
 BOOLEAN KiSetupUserException(PKTRAP_FRAME frame, PVOID dispatcher, PEXCEPTION_RECORD record)
 {
     CONTEXT ctx;
-    /* the context of an exception always carries the segments and the breakpoints, zeroes when there are none. */
-    KiTrapFrameToContext(frame, &ctx, CONTEXT_FULL | CONTEXT_SEGMENTS | CONTEXT_DEBUG_REGISTERS);
+    KiTrapFrameToContext(frame, &ctx,
+                         CONTEXT_FULL | CONTEXT_SEGMENTS |
+                           CONTEXT_DEBUG_REGISTERS);
     PKTHREAD thread = KiCurrentThread();
     KiGetThreadDebug(thread, &ctx);
     MIME_STATIC_ASSERT(sizeof(EXCEPTION_RECORD) <= 0xA0 && sizeof(CONTEXT) == 0x4D0, "dispatcher layout");
@@ -1649,8 +1677,10 @@ BOOLEAN KiSetupUserException(PKTRAP_FRAME frame, PVOID dispatcher, PEXCEPTION_RE
         ctx_addr = ((sp & ~15ull) - 0x5C0) & ~63ull;
     }
     ULONG64 rec = ctx_addr + 0x4F0, machine = ctx_addr + 0x590;
-    if (!NT_SUCCESS(KiCopyToUser((PVOID)machine, &frame->Rip, sizeof(ULONG64))) ||
-        !NT_SUCCESS(KiCopyToUser((PVOID)(machine + 0x18), &machine_sp, sizeof(ULONG64))) ||
+    if (!NT_SUCCESS(KiCopyToUser((PVOID)machine, &frame->Rip,
+                                 sizeof(ULONG64))) ||
+        !NT_SUCCESS(KiCopyToUser((PVOID)(machine + 0x18), &machine_sp,
+                                 sizeof(ULONG64))) ||
         !NT_SUCCESS(KiCopyToUser((PVOID)rec, record, sizeof(*record))) ||
         !NT_SUCCESS(KiCopyToUser((PVOID)(ctx_addr + sizeof(CONTEXT)), &tail, sizeof(tail))) ||
         !NT_SUCCESS(KiCopyToUser((PVOID)(ctx_addr + FIELD_OFFSET(CONTEXT, ContextFlags)), &ctx.ContextFlags,

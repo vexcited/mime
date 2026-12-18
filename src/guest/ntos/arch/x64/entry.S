@@ -219,7 +219,8 @@ KiFlushIpi:
     testb   $RPL_USER, 32(%rsp)         /* the interrupted code segment, above three registers and rip */
     jz      1f
     swapgs
-1:  testb   $KPCR_FLUSH_GLOBAL, %gs:KPCR_FLUSH_PENDING
+1:  incl    %gs:0x87c0
+    testb   $KPCR_FLUSH_GLOBAL, %gs:KPCR_FLUSH_PENDING
     jz      5f
     movl    $0, %gs:KPCR_FLUSH_PAGES
     movq    %cr4, %rax
@@ -314,7 +315,8 @@ KiGenericIpi:
     testb   $RPL_USER, 8(%rsp)          /* the interrupted code segment, above rip */
     jz      1f
     swapgs
-1:  subq    $8, %rsp
+1:  incl    %gs:0x87c0
+    subq    $8, %rsp
     call    KiGenericJoin
     pushq   %rax
     pushq   %rcx

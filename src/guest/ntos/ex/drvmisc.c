@@ -84,32 +84,62 @@ ULONG NTAPI RtlRandomEx(PULONG seed)
  * the return addresses of the current thread's kernel frames, past the first skip ones. with flag 1 the user mode
  * frames are asked for, which are not walked here. the arm64 kernel has no unwinder, so no frame is walked there.
  */
+#ifdef __x86_64__
+static BOOLEAN walk_stack_contains(ULONG64 sp)
+{
+  if (sp < 0xFFFF800000000000ull)
+    return FALSE;
+  PKTHREAD thread = KiCurrentThread();
+  if ((ULONG64)thread >= 0xFFFF800000000000ull) {
+    ULONG64 limit = (ULONG64)thread->StackLimit;
+    ULONG64 top = (ULONG64)thread->InitialStack;
+    if (limit && top > limit && sp >= limit && sp < top)
+      return TRUE;
+  }
+  PKPCR pcr = KeGetPcr();
+  if ((ULONG64)pcr >= 0xFFFF800000000000ull &&
+      (ULONG64)pcr->TssBase >= 0xFFFF800000000000ull) {
+    static const ULONG ist_off[4] = {0x24, 0x2C, 0x34, 0x3C};
+    static const ULONG64 ist_size[4] = {8192, 1024, 8192, 4096};
+    for (ULONG i = 0; i < 4; i++) {
+      ULONG64 top = *(const ULONG64 *)(pcr->TssBase + ist_off[i]);
+      if (top > ist_size[i] && sp >= top - ist_size[i] && sp < top)
+        return TRUE;
+    }
+  }
+  return FALSE;
+}
+#endif
+
 ULONG NTAPI RtlWalkFrameChain(PVOID *callers, ULONG count, ULONG flags)
 {
 #ifdef __x86_64__
-    if (flags & 1)
-        return 0;
-    CONTEXT context;
-    RtlCaptureContext(&context);
-    PKTHREAD thread = KiCurrentThread();
-    ULONG64 top = thread ? (ULONG64)thread->InitialStack : 0;
-    ULONG n = 0;
-    for (ULONG depth = 0; depth < 256 && n < count; depth++) {
-        ULONG64 base;
-        PVOID function = RtlLookupFunctionEntry(context.Rip, &base, nullptr);
-        if (!function)
-            break;
-        PVOID data;
-        ULONG64 frame;
-        RtlVirtualUnwind(0, base, context.Rip, function, &context, &data, &frame, nullptr);
-        if (!context.Rip || context.Rsp >= top || !MiIsCodeAddress(context.Rip))
-            break;
-        if (depth)
-            callers[n++] = MiSysImageTranslateAddress((PVOID)context.Rip);
-    }
-    return n;
-#else
+  if (flags & 1)
     return 0;
+  CONTEXT context;
+  RtlCaptureContext(&context);
+  ULONG n = 0;
+  for (ULONG depth = 0; depth < 256 && n < count; depth++) {
+    ULONG64 base;
+    PVOID function = RtlLookupFunctionEntry(context.Rip, &base, nullptr);
+    if (!function)
+      break;
+    ULONG64 prev_rsp = context.Rsp;
+    ULONG64 prev_rip = context.Rip;
+    PVOID data;
+    ULONG64 frame;
+    RtlVirtualUnwind(0, base, context.Rip, function, &context, &data, &frame,
+                     nullptr);
+    if (!context.Rip || context.Rip <= MIME_USER_ADDRESS_LIMIT ||
+        !walk_stack_contains(context.Rsp) || !MiIsCodeAddress(context.Rip) ||
+        (context.Rsp == prev_rsp && context.Rip == prev_rip))
+      break;
+    if (depth)
+      callers[n++] = MiSysImageTranslateAddress((PVOID)context.Rip);
+  }
+  return n;
+#else
+  return 0;
 #endif
 }
 
@@ -496,6 +526,17 @@ void NTAPI IoSetTopLevelIrp(PIRP irp)
 /* a copy that a missing page ends, from a physical address of the machine's ram or a mapped virtual one. */
 #define STATUS_INVALID_PARAMETER_4_ ((NTSTATUS)0xC00000F2L)
 
+static BOOLEAN mmio_window_contains(ULONG64 pa, ULONG64 addr, ULONG64 size,
+                                    ULONG64 ram_base, ULONG64 ram_end)
+{
+  if (addr < 0x100000ULL || addr > (1ULL << 48) - size)
+    return FALSE;
+  if (addr + size > ram_base && addr < ram_end)
+    return FALSE;
+  ULONG64 base = addr & ~0xFFFULL;
+  return pa >= base && pa < base + size;
+}
+
 static BOOLEAN physical_range_safe_mmio(ULONG64 pa)
 {
   if (IopIsPciEcamAddress(pa))
@@ -529,21 +570,67 @@ static BOOLEAN physical_range_safe_mmio(ULONG64 pa)
         if (t[i].signature == 0x324d5054u && t[i].length >= 0x34u) {
           ULONG64 ctrl = 0;
           memcpy(&ctrl, (const UCHAR *)fw + t[i].offset + 0x28u, sizeof(ctrl));
-          if (ctrl >= 0x100000ULL && ctrl <= (1ULL << 48) - 0x5000ULL &&
-              (ctrl + 0x5000ULL <= ram_base || ctrl >= ram_end)) {
-            ULONG64 base = ctrl & ~0xFFFULL;
-            if (pa >= base && pa < base + 0x5000ULL)
-              return TRUE;
-          }
+          if (mmio_window_contains(pa, ctrl, 0x5000ULL, ram_base, ram_end))
+            return TRUE;
         }
         else if (t[i].signature == 0x54455048u && t[i].length >= 0x34u) {
           ULONG64 hpet = 0;
           memcpy(&hpet, (const UCHAR *)fw + t[i].offset + 0x2Cu, sizeof(hpet));
-          if (hpet >= 0x100000ULL && hpet <= (1ULL << 48) - 0x1000ULL &&
-              (hpet + 0x1000ULL <= ram_base || hpet >= ram_end)) {
-            ULONG64 base = hpet & ~0xFFFULL;
-            if (pa >= base && pa < base + 0x1000ULL)
-              return TRUE;
+          if (mmio_window_contains(pa, hpet, 0x1000ULL, ram_base, ram_end))
+            return TRUE;
+        }
+        else if (t[i].signature == 0x53525649u && t[i].length > 0x30u) {
+          const UCHAR *tbl = (const UCHAR *)fw + t[i].offset;
+          for (ULONG off = 0x30u; off + 4u <= t[i].length;) {
+            UCHAR type = tbl[off];
+            USHORT elen = 0;
+            memcpy(&elen, tbl + off + 2u, sizeof(elen));
+            if (elen < 4u || elen > t[i].length - off)
+              break;
+            if ((type == 0x10u || type == 0x11u || type == 0x40u) &&
+                elen >= 0x10u) {
+              ULONG64 iommu = 0;
+              memcpy(&iommu, tbl + off + 8u, sizeof(iommu));
+              if (mmio_window_contains(pa, iommu, 0x4000ULL, ram_base,
+                                       ram_end))
+                return TRUE;
+            }
+            off += elen;
+          }
+        }
+        else if (t[i].signature == 0x52414D44u && t[i].length > 0x30u) {
+          const UCHAR *tbl = (const UCHAR *)fw + t[i].offset;
+          for (ULONG off = 0x30u; off + 4u <= t[i].length;) {
+            USHORT type = 0, elen = 0;
+            memcpy(&type, tbl + off, sizeof(type));
+            memcpy(&elen, tbl + off + 2u, sizeof(elen));
+            if (elen < 4u || elen > t[i].length - off)
+              break;
+            if (type == 0u && elen >= 0x10u) {
+              ULONG64 drhd = 0;
+              memcpy(&drhd, tbl + off + 8u, sizeof(drhd));
+              if (mmio_window_contains(pa, drhd, 0x1000ULL, ram_base,
+                                       ram_end))
+                return TRUE;
+            }
+            off += elen;
+          }
+        }
+        else if (t[i].signature == 0x43495041u && t[i].length > 0x2Cu) {
+          const UCHAR *tbl = (const UCHAR *)fw + t[i].offset;
+          for (ULONG off = 0x2Cu; t[i].length - off >= 2u;) {
+            UCHAR type = tbl[off];
+            UCHAR elen = tbl[off + 1u];
+            if (elen < 2u || elen > t[i].length - off)
+              break;
+            if (type == 1u && elen >= 12u) {
+              ULONG ioapic = 0;
+              memcpy(&ioapic, tbl + off + 4u, sizeof(ioapic));
+              if (mmio_window_contains(pa, ioapic, 0x1000ULL, ram_base,
+                                       ram_end))
+                return TRUE;
+            }
+            off += elen;
           }
         }
       }
@@ -577,6 +664,22 @@ BOOLEAN MiUserShadowIsHiddenVa(PEPROCESS process, ULONG_PTR va);
 void MiUserShadowSanitizeUserStackRead(PEPROCESS process, ULONG_PTR base_va,
                                        PVOID kernel_buf, SIZE_T size);
 
+static BOOLEAN is_hidden_physical(ULONG64 pa)
+{
+  if (!HalBootInfo)
+    return FALSE;
+  if (HalIsRomPhysical(pa))
+    return TRUE;
+  ULONG64 boot_pa = HalPhysicalOf(HalBootInfo) & ~(ULONG64)(PAGE_SIZE - 1);
+  if (boot_pa && pa >= boot_pa && pa < boot_pa + PAGE_SIZE)
+    return TRUE;
+  if (HalBootInfo->kernel_phys && HalBootInfo->kernel_size &&
+      pa >= HalBootInfo->kernel_phys &&
+      pa - HalBootInfo->kernel_phys < HalBootInfo->kernel_size)
+    return TRUE;
+  return FALSE;
+}
+
 static NTSTATUS mm_copy_memory_impl(PVOID target, ULONG64 source, SIZE_T size,
                                     ULONG flags, PSIZE_T copied)
 {
@@ -597,18 +700,14 @@ static NTSTATUS mm_copy_memory_impl(PVOID target, ULONG64 source, SIZE_T size,
     ULONG64 ram_end = ram_base + HalBootInfo->ram_size;
     for (SIZE_T done = 0; done < size;) {
       ULONG64 pa = source + done;
+      if (is_hidden_physical(pa))
+        return done ? STATUS_PARTIAL_COPY : STATUS_INVALID_ADDRESS;
       SIZE_T chunk = PAGE_SIZE - (pa & (PAGE_SIZE - 1));
       if (chunk > size - done)
         chunk = size - done;
       if (pa >= ram_base && pa < ram_end) {
         if (pa + chunk > ram_end)
           chunk = (SIZE_T)(ram_end - pa);
-        memcpy((PUCHAR)target + done, HalPhysmap(pa), chunk);
-      }
-      else if (HalIsRomPhysical(pa)) {
-        ULONG64 rom_end = HalBootInfo->rom_phys + HalBootInfo->rom_size;
-        if (pa + chunk > rom_end)
-          chunk = (SIZE_T)(rom_end - pa);
         memcpy((PUCHAR)target + done, HalPhysmap(pa), chunk);
       }
       else if (physical_range_safe_mmio(pa)) {
@@ -666,25 +765,35 @@ NTSTATUS NTAPI MmCopyMemory(PVOID target, ULONG64 source, SIZE_T size,
 
 static PVOID map_io_attrs(ULONG64 address, SIZE_T size, ULONG64 attrs)
 {
-    SIZE_T pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(address, size);
-    if (!size || !pages || pages > 0x10000)
-        return nullptr;
-    ULONG64 frames[64], *list = pages <= RTL_NUMBER_OF(frames) ? frames : ExAllocatePool2(POOL_FLAG_NON_PAGED, pages * 8, KI_TAG('M', 'm', 'I', 'o'));
-    if (!list)
-        return nullptr;
-    for (SIZE_T i = 0; i < pages; i++)
-        list[i] = (address & ~(ULONG64)(PAGE_SIZE - 1)) + i * PAGE_SIZE;
-    PUCHAR va = MmMapPagesInSystem(list, pages, attrs);
-    if (list != frames)
-        ExFreePool(list);
-    return va ? va + (address & (PAGE_SIZE - 1)) : nullptr;
+  if (!size || address + size < address || address + size > (1ULL << 48) ||
+      size > (SIZE_T)0x10000u * PAGE_SIZE)
+    return nullptr;
+  SIZE_T pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(address, size);
+  if (!pages || pages > 0x10000u)
+    return nullptr;
+  ULONG64 frames[64];
+  ULONG64 *list = pages <= RTL_NUMBER_OF(frames)
+                    ? frames
+                    : ExAllocatePool2(POOL_FLAG_NON_PAGED, pages * 8,
+                                      KI_TAG('M', 'm', 'I', 'o'));
+  if (!list)
+    return nullptr;
+  for (SIZE_T i = 0; i < pages; i++)
+    list[i] = (address & ~(ULONG64)(PAGE_SIZE - 1)) + i * PAGE_SIZE;
+  PUCHAR va = MmMapPagesInSystem(list, pages, attrs);
+  if (list != frames)
+    ExFreePool(list);
+  return va ? va + (address & (PAGE_SIZE - 1)) : nullptr;
 }
 
 /* a range of physical addresses in system space, uncached unless the caller asks for a cached mapping. */
-PVOID NTAPI MmMapIoSpace(ULONG64 address, SIZE_T size, MEMORY_CACHING_TYPE cache)
+PVOID NTAPI MmMapIoSpace(ULONG64 address, SIZE_T size,
+                         MEMORY_CACHING_TYPE cache)
 {
-    ULONG64 attrs = MM_KERNEL_RW | (cache == MmCached ? 0 : MM_PTE_UNCACHED);
-    return map_io_attrs(address, size, attrs);
+  if ((ULONG)cache >= 6u)
+    return nullptr;
+  ULONG64 attrs = MM_KERNEL_RW | (cache == MmCached ? 0 : MM_PTE_UNCACHED);
+  return map_io_attrs(address, size, attrs);
 }
 
 PVOID NTAPI MmMapIoSpaceEx(ULONG64 address, SIZE_T size, ULONG protect)
@@ -708,22 +817,26 @@ PVOID NTAPI MmMapIoSpaceEx(ULONG64 address, SIZE_T size, ULONG protect)
 
 void NTAPI MmUnmapIoSpace(PVOID base, SIZE_T size)
 {
-    PUCHAR va = PAGE_ALIGN(base);
-    SIZE_T pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(base, size);
-    ULONG64 *root = MiKernelRoot();
-    ULONG_PTR cur = (ULONG_PTR)va;
-    SIZE_T left = pages;
-    while (left) {
-        SIZE_T chunk = 512 - ((cur >> PAGE_SHIFT) & 0x1FF);
-        if (chunk > left)
-            chunk = left;
-        ULONG64 *pte = MiWalk(root, cur, FALSE, 3);
-        if (pte)
-            MiClearPtes(pte, cur, chunk, 0, nullptr);
-        cur += chunk << PAGE_SHIFT;
-        left -= chunk;
-    }
-    MmFreeSystemVa(va, pages);
+  if (!base || !size || (ULONG_PTR)base + size < (ULONG_PTR)base)
+    return;
+  PUCHAR va = PAGE_ALIGN(base);
+  SIZE_T pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(base, size);
+  if (!pages)
+    return;
+  ULONG64 *root = MiKernelRoot();
+  ULONG_PTR cur = (ULONG_PTR)va;
+  SIZE_T left = pages;
+  while (left) {
+    SIZE_T chunk = 512 - ((cur >> PAGE_SHIFT) & 0x1FF);
+    if (chunk > left)
+      chunk = left;
+    ULONG64 *pte = MiWalk(root, cur, FALSE, 3);
+    if (pte)
+      MiClearPtes(pte, cur, chunk, 0, nullptr);
+    cur += chunk << PAGE_SHIFT;
+    left -= chunk;
+  }
+  MmFreeSystemVa(va, pages);
 }
 
 typedef struct _PHYSICAL_MEMORY_RANGE {
@@ -761,8 +874,9 @@ PPHYSICAL_MEMORY_RANGE NTAPI MmGetPhysicalMemoryRangesEx2(PVOID partition, ULONG
 PVOID NTAPI MmGetVirtualForPhysical(LARGE_INTEGER address)
 {
   ULONG64 pa = (ULONG64)address.QuadPart;
+  if (is_hidden_physical(pa))
+    return nullptr;
   PMMPFN pfn = MiGetPfn(pa);
-  /* the entry of a free or cached page holds list links or no live mapping. */
 #ifdef __x86_64__
   if (pfn && !(pfn->Flags & (MM_PFN_FREE | MM_PFN_CACHED)) &&
       pfn->PteAddress >= MmPteBase &&
@@ -772,7 +886,7 @@ PVOID NTAPI MmGetVirtualForPhysical(LARGE_INTEGER address)
     return (PVOID)((ULONG64)(((LONG64)(off << 25)) >> 16) + (pa & 0xFFF));
   }
 #endif
-  if (pfn || HalIsRomPhysical(pa))
+  if (pfn)
     return HalPhysmap(pa);
   return nullptr;
 }
@@ -969,14 +1083,13 @@ NTSTATUS NTAPI RtlDuplicateUnicodeString(ULONG flags, PCUNICODE_STRING source, P
 /* the image a pc of the kernel or a driver is in, its base also in *base; nullptr outside any. */
 PVOID NTAPI RtlPcToFileHeader(PVOID pc, PVOID *base)
 {
-    PKLDR_DATA_TABLE_ENTRY m = MiLookupModule((ULONG64)pc);
-    if (m) {
-        PKLDR_DATA_TABLE_ENTRY shadow = MiShadowForBackingModule(m);
-        if (shadow)
-            m = shadow;
-    }
-    *base = m ? m->DllBase : nullptr;
-    return *base;
+  PKLDR_DATA_TABLE_ENTRY m = MiLookupModule((ULONG64)pc);
+  if (m && MiIsBackingModule(m))
+    m = nullptr;
+  PVOID out = m ? m->DllBase : nullptr;
+  if (base)
+    *base = out;
+  return out;
 }
 
 void NTAPI RtlTimeToTimeFields(PLARGE_INTEGER time, PVOID out)

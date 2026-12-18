@@ -864,5 +864,12 @@ BOOLEAN MmIsAddressMappedNoFault(PVOID va)
 
 BOOLEAN NTAPI MmIsAddressValid(PVOID va)
 {
-  return MmIsAddressMappedNoFault(va);
+  if (MmIsAddressMappedNoFault(va))
+    return TRUE;
+  ULONG_PTR v = (ULONG_PTR)va;
+  if ((ULONG_PTR)((LONG_PTR)(v << 16) >> 16) != v)
+    return FALSE;
+  if (v > MIME_USER_ADDRESS_LIMIT && MiSystemImageFault(v))
+    return MmIsAddressMappedNoFault(va);
+  return FALSE;
 }

@@ -5,11 +5,60 @@
 #include "../../ntos.h"
 #include "../../cm/cm.h"
 
-static ULONG g_leaf1[4], g_leaf7[4], g_ext1[4], g_max_ext;
+static ULONG g_leaf1[4], g_leaf7[4], g_leaf7_2[4], g_ext1[4], g_max_leaf;
+static ULONG g_max_ext;
 static char g_vendor[13], g_brand[49];
 static ULONG64 g_hypercall_page;
 static PVOID g_hypercall_va;
 static ULONG64 g_apic_hz;
+
+static BOOLEAN vendor_is_amd_str(const char *v)
+{
+  return !strcmp(v, "AuthenticAMD") || !strcmp(v, "HygonGenuine");
+}
+
+static BOOLEAN vendor_is_intel_str(const char *v)
+{
+  return !strcmp(v, "GenuineIntel") || !strcmp(v, "CentaurHauls") ||
+         !strcmp(v, "  Shanghai  ");
+}
+
+static BOOLEAN amd_like(void)
+{
+  return vendor_is_amd_str(g_vendor);
+}
+
+static BOOLEAN intel_like(void)
+{
+  return vendor_is_intel_str(g_vendor);
+}
+
+static void read_cpuid_globals(void)
+{
+  if (g_vendor[0])
+    return;
+  ULONG regs[4] = {};
+  KiCpuid(0, 0, regs);
+  g_max_leaf = regs[0];
+  memcpy(g_vendor, &regs[1], 4);
+  memcpy(g_vendor + 4, &regs[3], 4);
+  memcpy(g_vendor + 8, &regs[2], 4);
+  g_vendor[12] = 0;
+  KiCpuid(1, 0, g_leaf1);
+  if (g_max_leaf >= 7) {
+    KiCpuid(7, 0, g_leaf7);
+    if (g_leaf7[0] >= 2)
+      KiCpuid(7, 2, g_leaf7_2);
+  }
+  KiCpuid(0x80000000u, 0, regs);
+  g_max_ext = regs[0];
+  if (g_max_ext >= 0x80000001u)
+    KiCpuid(0x80000001u, 0, g_ext1);
+  for (ULONG i = 0; i < 3 && g_max_ext >= 0x80000004u; i++) {
+    KiCpuid(0x80000002u + i, 0, regs);
+    memcpy(g_brand + i * 16, regs, 16);
+  }
+}
 
 #define MSR_X2APIC_TMCCT 0x839
 
@@ -93,6 +142,7 @@ static ULONG64 calibrate_apic_hz(ULONG64 tsc_hz)
 
 static void populate_pcr_processor_info(void)
 {
+  read_cpuid_globals();
   PKPCR pcr = KeGetPcr();
   PKPRCB prcb = pcr->CurrentPrcb;
   if (!prcb)
@@ -247,24 +297,7 @@ static void populate_pcr_processor_info(void)
 
 void KiReadProcessorIds(void)
 {
-  ULONG regs[4];
-  KiCpuid(0, 0, regs);
-  memcpy(g_vendor, &regs[1], 4);
-  memcpy(g_vendor + 4, &regs[3], 4);
-  memcpy(g_vendor + 8, &regs[2], 4);
-  g_vendor[12] = 0;
-  ULONG max = regs[0];
-  KiCpuid(1, 0, g_leaf1);
-  if (max >= 7)
-    KiCpuid(7, 0, g_leaf7);
-  KiCpuid(0x80000000, 0, regs);
-  g_max_ext = regs[0];
-  if (g_max_ext >= 0x80000001)
-    KiCpuid(0x80000001, 0, g_ext1);
-  for (ULONG i = 0; i < 3 && g_max_ext >= 0x80000004; i++) {
-    KiCpuid(0x80000002 + i, 0, regs);
-    memcpy(g_brand + i * 16, regs, 16);
-  }
+  read_cpuid_globals();
   populate_pcr_processor_info();
 }
 
@@ -361,7 +394,7 @@ static BOOLEAN bit(const ULONG *regs, int reg, int n)
 
 static BOOLEAN has_slat(void)
 {
-  if (!strcmp(g_vendor, "AuthenticAMD") && bit(g_ext1, 2, 2)) {
+  if (amd_like() && bit(g_ext1, 2, 2)) {
     if (!(KiReadMsr(0xC0010114) & 0x10) && g_max_ext >= 0x8000000Au) {
       ULONG svm[4] = {};
       KiCpuid(0x8000000Au, 0, svm);
@@ -369,7 +402,7 @@ static BOOLEAN has_slat(void)
         return TRUE;
     }
   }
-  else if (!strcmp(g_vendor, "GenuineIntel") && bit(g_leaf1, 2, 5)) {
+  else if (intel_like() && bit(g_leaf1, 2, 5)) {
     if (KiReadMsr(0x3A) & 4ull) {
       if ((KiReadMsr(0x482) & (1ull << 63)) &&
           (KiReadMsr(0x48B) & (1ull << 33))) {
@@ -404,7 +437,7 @@ void KiSetProcessorFeatures(BOOLEAN *features)
     features[28] = bit(l1, 2, 30);
     features[32] = bit(e1, 3, 27);
     features[33] = bit(l7, 2, 22);
-    features[35] = !strcmp(g_vendor, "AuthenticAMD") && bit(e1, 2, 29);
+    features[35] = amd_like() && bit(e1, 2, 29);
     features[36] = bit(l1, 2, 9);              /* PF_SSSE3_INSTRUCTIONS_AVAILABLE */
     features[37] = bit(l1, 2, 19);             /* PF_SSE4_1_INSTRUCTIONS_AVAILABLE */
     features[38] = bit(l1, 2, 20);             /* PF_SSE4_2_INSTRUCTIONS_AVAILABLE */
@@ -424,11 +457,11 @@ void KiSetProcessorFeatures(BOOLEAN *features)
 UCHAR KiVirtualizationFlags(void)
 {
   UCHAR flags = 0;
-  if (!strcmp(g_vendor, "AuthenticAMD") && bit(g_ext1, 2, 2)) {
+  if (amd_like() && bit(g_ext1, 2, 2)) {
     if (!(KiReadMsr(0xC0010114) & 0x10))
       flags |= 1;
   }
-  else if (!strcmp(g_vendor, "GenuineIntel") && bit(g_leaf1, 2, 5)) {
+  else if (intel_like() && bit(g_leaf1, 2, 5)) {
     ULONG64 control = KiReadMsr(0x3A);
     if (control & 4)
       flags |= 1;
@@ -518,8 +551,10 @@ ULONG KiProcessorFeatureBits(void)
     bits |= 0x00020000;                     /* KF_BRANCH */
     if (bit(l1, 2, 0))  bits |= 0x00080000; /* KF_SSE3 */
     if (bit(l1, 2, 13)) bits |= 0x00100000; /* KF_CMPXCHG16B */
-    if (!strcmp(g_vendor, "AuthenticAMD")) bits |= 0x00200000;
-    if (!strcmp(g_vendor, "GenuineIntel")) bits |= 0x01000000;
+    if (amd_like())
+      bits |= 0x00200000;
+    if (intel_like())
+      bits |= 0x01000000;
     KiCpuid(0, 0, regs);
     if (regs[0] >= 6) {
         KiCpuid(6, 0, regs);
@@ -537,7 +572,7 @@ ULONG KiProcessorFeatureBits(void)
 ULONG KiProcessorFeatureBitsHigh(void)
 {
   const ULONG *l1 = g_leaf1, *l7 = g_leaf7;
-  BOOLEAN intel = !strcmp(g_vendor, "GenuineIntel");
+  BOOLEAN intel = intel_like();
   ULONG ext[4] = {}, regs[4] = {};
   if (g_max_ext >= 0x80000001)
     KiCpuid(0x80000001, 0, ext);
@@ -596,9 +631,10 @@ BOOLEAN KiHasCetShadowStack(void)
 
 void KiFormatProcessorIdentifier(PWCHAR text, ULONG chars)
 {
-    BOOLEAN intel = !strcmp(g_vendor, "GenuineIntel");
-    _snwprintf(text, chars, L"%ls Family %u Model %u Stepping %u", intel ? L"Intel64" : L"AMD64", family(),
-               KiProcessorModel(), g_leaf1[0] & 0xF);
+  BOOLEAN intel = intel_like();
+  _snwprintf(text, chars, L"%ls Family %u Model %u Stepping %u",
+             intel ? L"Intel64" : L"AMD64", family(), KiProcessorModel(),
+             g_leaf1[0] & 0xF);
 }
 
 void KiSetProcessorRegistryValues(PCWSTR key, KI_SET_REGISTRY_VALUE set)
@@ -622,6 +658,8 @@ PCSTR KiProcessorSmbiosManufacturer(void)
     return "Intel(R) Corporation";
   if (!strcmp(g_vendor, "AuthenticAMD"))
     return "Advanced Micro Devices, Inc.";
+  if (!strcmp(g_vendor, "HygonGenuine"))
+    return "Hygon";
   return g_vendor;
 }
 
@@ -662,31 +700,40 @@ static ULONG deterministic_caches(ULONG leaf, KI_CACHE *caches, ULONG room)
  * 7, amd's names for the same in leaf 0x80000008, and the capability register of an intel processor.
  */
 typedef struct {
-    BOOLEAN Amd, Ibrs, Ibpb, Stibp, Ssbd, SsbNo, Smep, MdClear, L1dFlush, Tsx;
-    ULONG64 Capabilities;
+  BOOLEAN Amd, Ibrs, Ibpb, Stibp, Ssbd, SsbNo, Smep, MdClear, L1dFlush, Tsx;
+  ULONG Leaf7_2Edx;
+  ULONG AmdExt8Ebx;
+  ULONG AmdExt21Eax;
+  ULONG64 Capabilities;
 } KI_SPECULATION;
 
 static KI_SPECULATION speculation(void)
 {
-    const ULONG *l7 = g_leaf7;
-    ULONG regs[4] = {};
-    if (g_max_ext >= 0x80000008)
-        KiCpuid(0x80000008, 0, regs);
-    ULONG amd = regs[1];
-    KI_SPECULATION s = {
-        .Amd = !strcmp(g_vendor, "AuthenticAMD"),
-        .Ibrs = bit(l7, 3, 26) || (amd >> 14 & 1),
-        .Ibpb = bit(l7, 3, 26) || (amd >> 12 & 1),
-        .Stibp = bit(l7, 3, 27) || (amd >> 15 & 1),
-        .Ssbd = bit(l7, 3, 31) || (amd >> 24 & 3),
-        .Smep = bit(l7, 1, 7),
-        .MdClear = bit(l7, 3, 10),
-        .L1dFlush = bit(l7, 3, 28),
-        .Tsx = bit(l7, 1, 11) && !bit(l7, 3, 11), /* rtm that does not always abort */
-        .Capabilities = bit(l7, 3, 29) ? KiReadMsr(0x10A) : 0,
-    };
-    s.SsbNo = (s.Capabilities >> 4 & 1) || (amd >> 26 & 1);
-    return s;
+  const ULONG *l7 = g_leaf7;
+  ULONG regs[4] = {};
+  if (g_max_ext >= 0x80000008u)
+    KiCpuid(0x80000008u, 0, regs);
+  ULONG amd = regs[1];
+  ULONG ext21[4] = {};
+  if (amd_like() && g_max_ext >= 0x80000021u)
+    KiCpuid(0x80000021u, 0, ext21);
+  KI_SPECULATION s = {
+    .Amd = amd_like(),
+    .Ibrs = bit(l7, 3, 26) || (amd >> 14 & 1),
+    .Ibpb = bit(l7, 3, 26) || (amd >> 12 & 1),
+    .Stibp = bit(l7, 3, 27) || (amd >> 15 & 1),
+    .Ssbd = bit(l7, 3, 31) || (amd >> 24 & 3),
+    .Smep = bit(l7, 1, 7),
+    .MdClear = bit(l7, 3, 10),
+    .L1dFlush = bit(l7, 3, 28),
+    .Tsx = bit(l7, 1, 11) && !bit(l7, 3, 11),
+    .Leaf7_2Edx = g_leaf7_2[3],
+    .AmdExt8Ebx = amd,
+    .AmdExt21Eax = ext21[0],
+    .Capabilities = bit(l7, 3, 29) ? KiReadMsr(0x10A) : 0,
+  };
+  s.SsbNo = (s.Capabilities >> 4 & 1) || (amd >> 26 & 1);
+  return s;
 }
 
 /*
@@ -706,7 +753,7 @@ ULONG KiKernelVaShadowFlags(void)
 {
   KI_SPECULATION s = speculation();
   ULONG flags = 1u << 5 | 1u << 13;
-  BOOLEAN kva_needed = !strcmp(g_vendor, "GenuineIntel") &&
+  BOOLEAN kva_needed = intel_like() &&
                        !(s.Capabilities & 1u) && !intel_rdcl_no_override();
   if (kva_needed) {
     ULONG phys_bits = 36;
@@ -738,42 +785,75 @@ ULONG KiKernelVaShadowFlags(void)
  */
 void KiSpeculationControlFlags(ULONG flags[2])
 {
-    KI_SPECULATION s = speculation();
-    ULONG64 c = s.Capabilities;
-    BOOLEAN enhanced = (c >> 1 & 1) != 0; /* IBRS_ALL */
-    ULONG first = 1u << 15 | 1u << 23 | 1u << 26 | 1u << 29; /* import optimization; the three states windows reports */
-    first |= s.Ibpb ? 1u << 0 | 1u << 4 : 1u << 2;          /* BpbEnabled, SpecCmdEnumerated, or no hardware support */
-    if (s.Ibrs)
-        first |= 1u << 3 | 1u << 5;                          /* SpecCtrlEnumerated, IbrsPresent */
-    if (s.Stibp)
-        first |= 1u << 6;
-    if (s.Smep)
-        first |= 1u << 7;
-    if (s.Ssbd)
-        first |= 1u << 8 | 1u << 9;                          /* SpeculativeStoreBypassDisable available, supported */
-    if (!s.SsbNo)
-        first |= 1u << 12;                                   /* and required */
-    first |= enhanced ? 1u << 16 : 1u << 14;                 /* EnhancedIbrs, else the retpoline */
-    if (c >> 5 & 1)
-        first |= 1u << 24;                                   /* MdsHardwareProtected: MDS_NO */
-    if (s.MdClear && !s.Amd && (!(c >> 5 & 1) || (c >> 17 & 1)))
-        first |= 1u << 25;                                   /* MbClearEnabled: mds, or the buffers of FB_CLEAR */
-    if (!s.Tsx)
-        first |= 3u << 27;                                   /* TsxCtrlStatus: no transactions to control */
-    if (s.Amd || (c >> 8 & 1))
-        first |= 1u << 30;                                   /* TaaHardwareImmune: TAA_NO */
-    ULONG second = 1u << 4 | 1u << 10 | 1u << 11 | 1u << 20; /* what windows always reports */
-    second |= (ULONG)(c >> 13 & 7);                          /* SBDR_SSDP_NO, FBSDP_NO, PSDP_NO */
-    if (c >> 17 & 1)
-        second |= 1u << 3;                                   /* FbClearEnabled */
-    if (c & 1)
-        second |= 1u << 12;                                  /* RdclHardwareProtected: RDCL_NO */
-    second |= s.Amd ? 1u << 8 | 1u << 21 : 1u << 6 | 2u << 8; /* branch confusion and divide by zero, or bhb by policy */
-    /* the bits no public header names: the ones both machines set, then the ones of each maker. */
-    second |= 1u << 13 | 1u << 15 | 1u << 17 | 1u << 22 | 1u << 24 | 1u << 25;
-    second |= s.Amd ? 1u << 18 | 1u << 26 : 1u << 19 | 1u << 27;
-    flags[0] = first;
-    flags[1] = second;
+  KI_SPECULATION s = speculation();
+  ULONG64 c = s.Capabilities;
+  ULONG l7_2 = s.Leaf7_2Edx;
+  ULONG amd8 = s.AmdExt8Ebx;
+  ULONG amd21 = s.AmdExt21Eax;
+  BOOLEAN enhanced = (c >> 1 & 1) != 0 ||
+                     (s.Amd && ((amd8 >> 16 & 1) || (amd21 >> 8 & 1)));
+  ULONG first = 1u << 15 | 1u << 23 | 1u << 26 | 1u << 29;
+  first |= s.Ibpb ? 1u << 0 | 1u << 4 : 1u << 2;
+  if (s.Ibrs)
+    first |= 1u << 3 | 1u << 5;
+  if (s.Stibp)
+    first |= 1u << 6;
+  if (s.Smep)
+    first |= 1u << 7;
+  if (s.Ssbd)
+    first |= 1u << 8 | 1u << 9;
+  if (!s.SsbNo)
+    first |= 1u << 12;
+  first |= enhanced ? 1u << 16 : 1u << 14;
+  if (s.Amd || (c >> 5 & 1))
+    first |= 1u << 24;
+  if (s.MdClear && !s.Amd && (!(c >> 5 & 1) || (c >> 17 & 1)))
+    first |= 1u << 25;
+  if (!s.Tsx)
+    first |= 3u << 27;
+  if (s.Amd || (c >> 8 & 1))
+    first |= 1u << 30;
+  ULONG second = 1u << 4 | 1u << 10 | 1u << 11 | 1u << 20;
+  second |= (ULONG)(c >> 13 & 7);
+  if (c >> 17 & 1)
+    second |= 1u << 3;
+  if (!s.Amd && ((l7_2 >> 4 & 1) || !(c >> 20 & 1)))
+    second |= 1u << 6;
+  if (s.Amd || (c >> 20 & 1))
+    second |= 1u << 7;
+  if (s.Amd) {
+    second |= (amd8 >> 29 & 1) ? (2u << 8) : (1u << 8);
+    if ((amd21 >> 9 & 1) || (amd21 >> 27 & 1) || s.Ibpb)
+      second |= 1u << 21;
+  }
+  else {
+    second |= 2u << 8;
+  }
+  if (s.Amd || (c & 1))
+    second |= 1u << 12;
+  if (s.Amd || (amd8 >> 2 & 1) || (amd21 & 1) || intel_like())
+    second |= 1u << 13;
+  if (s.Amd || (c >> 19 & 1) || (l7_2 >> 2 & 1))
+    second |= 1u << 15;
+  if (c >> 24 & 1)
+    second |= 1u << 16;
+  second |= 1u << 17 | 1u << 22;
+  if (s.Amd || (c >> 26 & 1))
+    second |= 1u << 18;
+  if (!s.Amd && ((c >> 26 & 1) || (c >> 25 & 1) || !bit(g_leaf7, 1, 16)))
+    second |= 1u << 19;
+  if (s.Amd || (c >> 27 & 1))
+    second |= 1u << 23;
+  if ((c >> 28 & 1) || s.MdClear)
+    second |= 1u << 24;
+  if (s.Amd || (l7_2 >> 5 & 1))
+    second |= 1u << 25;
+  if (s.Amd && ((amd8 >> 28 & 1) || (amd21 >> 8 & 1)))
+    second |= 1u << 26;
+  if (!s.Amd && (l7_2 & 0x0Fu))
+    second |= 1u << 27;
+  flags[0] = first;
+  flags[1] = second;
 }
 
 /* the thread level of leaf 0xB: how many low bits of the apic id tell the threads of one core apart. */

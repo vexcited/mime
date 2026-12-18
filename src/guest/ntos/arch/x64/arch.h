@@ -170,13 +170,26 @@ MIME_STATIC_ASSERT(sizeof(KTRAP_FRAME) == KTRAP_FRAME_SIZE, "trap size");
 #define KI_SERVICE_RESULT(f) ((f)->Rax)
 #define KI_TRAP_IN_SERVICE(f) ((f)->Vector == KTRAP_VECTOR_SYSCALL)
 
-/* like KiSetupForInstrumentationReturn: 64-bit code goes to the callback first, with where it was going in r10. */
+PEPROCESS NTAPI PsGetCurrentProcess(void);
+ULONG_PTR MiUserShadowBackingToGenuine(PEPROCESS process, ULONG_PTR va);
+ULONG_PTR MiUserShadowGenuineToBacking(PEPROCESS process, ULONG_PTR va);
+
+static inline ULONG64 ki_instrument_r10(ULONG64 rip)
+{
+  PEPROCESS proc = PsGetCurrentProcess();
+  ULONG_PTR gen = MiUserShadowBackingToGenuine(proc, (ULONG_PTR)rip);
+  if (gen && gen != (ULONG_PTR)rip &&
+      MiUserShadowGenuineToBacking(proc, gen) == (ULONG_PTR)rip)
+    return (ULONG64)gen;
+  return rip;
+}
+
 static inline void KiInstrumentReturn(PKTRAP_FRAME f, PVOID callback)
 {
-    if (callback && f->Cs == (KGDT64_R3_CODE | RPL_USER)) {
-        f->R10 = f->Rip;
-        f->Rip = (ULONG64)callback;
-    }
+  if (callback && f->Cs == (KGDT64_R3_CODE | RPL_USER)) {
+    f->R10 = ki_instrument_r10(f->Rip);
+    f->Rip = (ULONG64)callback;
+  }
 }
 
 /*
@@ -200,11 +213,11 @@ static inline void KiServiceExitVolatiles(PKTRAP_FRAME f)
  */
 static inline void KiInstrumentServiceReturn(PKTRAP_FRAME f, PVOID callback)
 {
-    if (callback && f->Cs == (KGDT64_R3_CODE | RPL_USER)) {
-        f->R10 = f->Rip;
-        f->Rip = (ULONG64)callback;
-        f->Rcx = f->Rip;
-    }
+  if (callback && f->Cs == (KGDT64_R3_CODE | RPL_USER)) {
+    f->R10 = ki_instrument_r10(f->Rip);
+    f->Rip = (ULONG64)callback;
+    f->Rcx = f->Rip;
+  }
 }
 #define KI_SERVICE_REGISTER_ARG(f, i) ((i) == 0 ? (f)->R10 : (i) == 1 ? (f)->Rdx : (i) == 2 ? (f)->R8 : (f)->R9)
 
