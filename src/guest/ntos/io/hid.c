@@ -88,12 +88,55 @@ static const UCHAR g_descriptor[] = {
     0x03, 0x75, 0x08, 0x95, 0x02, 0x81, 0x03, 0xC0,
 };
 
-/* the device descriptor of a wired xbox 360 controller. */
-static const UCHAR g_usb_descriptor[18] = {
-    0x12, 0x01, 0x00, 0x02, 0xFF, 0xFF, 0xFF, 0x08, 0x5E, 0x04, 0x8E, 0x02, 0x14, 0x01, 0x01, 0x02, 0x03, 0x01,
+static const UCHAR g_usb_descriptor_base[18] = {
+  0x12, 0x01, 0x00, 0x02, 0xFF, 0xFF, 0xFF, 0x08, 0x00,
+  0x00, 0x00, 0x00, 0x14, 0x01, 0x01, 0x02, 0x03, 0x01,
 };
 
-static const WCHAR g_product[] = L"Controller (XBOX 360 For Windows)";
+static PCWSTR pad_manufacturer(USHORT vid)
+{
+  switch (vid) {
+    case 0x045Eu:
+      return L"Microsoft";
+    case 0x054Cu:
+      return L"Sony Interactive Entertainment";
+    case 0x057Eu:
+      return L"Nintendo";
+    case 0x046Du:
+      return L"Logitech";
+    case 0x28DEu:
+      return L"Valve";
+    case 0x1532u:
+      return L"Razer";
+    case 0x2DC8u:
+      return L"8BitDo";
+    default:
+      return L"Generic";
+  }
+}
+
+static PCWSTR pad_product(USHORT vid, USHORT pid)
+{
+  if (vid == 0x045Eu) {
+    if (pid == 0x028Eu)
+      return L"Controller (XBOX 360 For Windows)";
+    if (pid == 0x0B12u || pid == 0x0B13u)
+      return L"Xbox Wireless Controller";
+    return L"Xbox Controller";
+  }
+  if (vid == 0x054Cu) {
+    if (pid == 0x0CE6u || pid == 0x0DF2u)
+      return L"DualSense Wireless Controller";
+    return L"Wireless Controller";
+  }
+  if (vid == 0x057Eu)
+    return L"Pro Controller";
+  if (vid == 0x046Du)
+    return L"Gamepad F310";
+  if (vid == 0x28DEu)
+    return L"Steam Controller";
+  return L"USB Game Controller";
+}
 
 /* xusb22's hat switch from the four d-pad bits, oddities included. */
 static const UCHAR g_hat[16] = {0, 1, 5, 0, 7, 8, 6, 1, 3, 2, 4, 3, 6, 1, 5, 0};
@@ -117,6 +160,8 @@ typedef struct PAD {
     WCHAR UsbInstance[64];
     WCHAR GameInstance[64];
     WCHAR HidInstance[64];
+    WCHAR Product[64];
+    WCHAR Manufacturer[48];
 } PAD;
 
 typedef struct PAD_DEVICE {
@@ -333,9 +378,21 @@ static void arrived(const MimeInputEvent *ev)
         }
     g_connections++;
     name_pad(p);
+    PCWSTR prod = pad_product(p->VendorId, p->ProductId);
+    PCWSTR mfg = pad_manufacturer(p->VendorId);
+    _snwprintf(p->Product, RTL_NUMBER_OF(p->Product) - 1, L"%ls", prod);
+    _snwprintf(p->Manufacturer, RTL_NUMBER_OF(p->Manufacturer) - 1,
+               L"%ls", mfg);
 
     WCHAR location[32];
-    _snwprintf(location, RTL_NUMBER_OF(location), L"XBOX_360_DEVICE_%02X:00", p->Slot);
+    if (p->VendorId == 0x045Eu && p->ProductId == 0x028Eu) {
+      _snwprintf(location, RTL_NUMBER_OF(location),
+                 L"XBOX_360_DEVICE_%02X:00", p->Slot);
+    }
+    else {
+      _snwprintf(location, RTL_NUMBER_OF(location),
+                 L"Port_#%04u.Hub_#%04u", p->Slot + 1, 1u);
+    }
     WCHAR usb_hwids[96] = {};
     int n1 = _snwprintf(usb_hwids, 48, L"USB\\VID_%04X&PID_%04X&REV_0114", p->VendorId, p->ProductId);
     if (n1 > 0 && n1 < 47)
@@ -360,16 +417,16 @@ static void arrived(const MimeInputEvent *ev)
         memcpy(hp, hid_tail, sizeof(hid_tail));
 
     MIME_DEVICE_PROPERTIES usb = {
-        .DeviceDesc = L"Xbox 360 Controller for Windows",
+        .DeviceDesc = p->Product,
         .HardwareIds = usb_hwids,
         .CompatibleIds = L"USB\\Class_FF&SubClass_FF&Prot_FF\0USB\\Class_FF&SubClass_FF\0USB\\Class_FF\0",
         .Class = L"XnaComposite",
         .ClassGuid = L"{d61ca365-5af4-4486-998b-9db4734c6ca3}",
-        .Manufacturer = L"Microsoft",
+        .Manufacturer = p->Manufacturer,
         .Service = L"xusb22",
     };
     MIME_DEVICE_PROPERTIES game = {
-        .DeviceDesc = g_product,
+        .DeviceDesc = p->Product,
         .HardwareIds = game_hwids,
         .CompatibleIds = L"USB\\Class_03&Subclass_00&Prot_00\0USB\\Class_03&Subclass_00\0USB\\Class_03\0",
         .Class = L"HIDClass",
@@ -515,16 +572,17 @@ static NTSTATUS pend(ANSWER *a, LIST_ENTRY *queue)
     return STATUS_PENDING;
 }
 
-/* a product string as hidusb copies it: the text and a null, or nothing when that does not fit. */
-static NTSTATUS string_answer(ANSWER *a, PVOID output, ULONG out_len)
+/* a utf-16 string answer with trailing null, or error when too small. */
+static NTSTATUS string_answer(ANSWER *a, PCWSTR text, PVOID output,
+                              ULONG out_len)
 {
-    ULONG bytes = sizeof(g_product) - sizeof(WCHAR);
-    if (!output || out_len < 2)
-        return answer(a, STATUS_INVALID_USER_BUFFER, 0);
-    if (bytes > out_len - 2)
-        return answer(a, STATUS_INVALID_BUFFER_SIZE, 0);
-    memcpy(a->Out, g_product, sizeof(g_product));
-    return answer(a, STATUS_SUCCESS, sizeof(g_product));
+  ULONG bytes = (ULONG)(wcslen(text) * sizeof(WCHAR));
+  if (!output || out_len < 2)
+    return answer(a, STATUS_INVALID_USER_BUFFER, 0);
+  if (bytes > out_len - 2)
+    return answer(a, STATUS_INVALID_BUFFER_SIZE, 0);
+  memcpy(a->Out, text, bytes + sizeof(WCHAR));
+  return answer(a, STATUS_SUCCESS, bytes + sizeof(WCHAR));
 }
 
 static NTSTATUS hid_control(PAD_FILE *f, PAD *p, ULONG code, const UCHAR *in, ULONG in_len, PVOID output, ULONG out_len,
@@ -587,20 +645,23 @@ static NTSTATUS hid_control(PAD_FILE *f, PAD *p, ULONG code, const UCHAR *in, UL
             return answer(a, STATUS_INVALID_USER_BUFFER, 0);
         return answer(a, STATUS_INVALID_PARAMETER, 0);
     case IOCTL_HID_GET_PRODUCT_STRING:
-        return string_answer(a, output, out_len);
+      return string_answer(a, p->Product, output, out_len);
     case IOCTL_HID_GET_MANUFACTURER_STRING:
+      return string_answer(a, p->Manufacturer, output, out_len);
     case IOCTL_HID_GET_SERIALNUMBER_STRING:
-        if (!output || out_len < 2)
-            return answer(a, STATUS_INVALID_USER_BUFFER, 0);
-        return answer(a, STATUS_INVALID_PARAMETER, 0);
+      if (!output || out_len < 2)
+        return answer(a, STATUS_INVALID_USER_BUFFER, 0);
+      return answer(a, STATUS_INVALID_PARAMETER, 0);
     case IOCTL_HID_GET_INDEXED_STRING:
-        if (in_len < 4)
-            return answer(a, STATUS_INVALID_PARAMETER, 0);
-        if (!output || out_len < 2)
-            return answer(a, STATUS_INVALID_USER_BUFFER, 0);
-        if (get16(in) != 1)
-            return answer(a, STATUS_INVALID_PARAMETER, 0);
-        return string_answer(a, output, out_len);
+      if (in_len < 4)
+        return answer(a, STATUS_INVALID_PARAMETER, 0);
+      if (!output || out_len < 2)
+        return answer(a, STATUS_INVALID_USER_BUFFER, 0);
+      if (get16(in) == 1)
+        return string_answer(a, p->Product, output, out_len);
+      if (get16(in) == 2)
+        return string_answer(a, p->Manufacturer, output, out_len);
+      return answer(a, STATUS_INVALID_PARAMETER, 0);
     case IOCTL_GET_PHYSICAL_DESCRIPTOR:
     case IOCTL_HID_GET_MS_GENRE_DESCRIPTOR:
         return answer(a, STATUS_INVALID_PARAMETER, 0);
@@ -782,7 +843,8 @@ static NTSTATUS xusb_control(PAD_FILE *f, PAD *p, ULONG code, const UCHAR *in, U
             return answer(a, STATUS_SUCCESS, XUSB_INFO_EX_SIZE);
         }
         put16(a->Out + 3, 32);
-        memcpy(a->Out + 5, g_usb_descriptor, sizeof(g_usb_descriptor));
+        memcpy(a->Out + 5, g_usb_descriptor_base,
+               sizeof(g_usb_descriptor_base));
         put16(a->Out + 5 + 8, p->VendorId);
         put16(a->Out + 5 + 10, p->ProductId);
         put16(a->Out + 23, p->VendorId);

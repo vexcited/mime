@@ -585,28 +585,41 @@ NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property,
         return copy_prop_bytes(devpath, need, length, buffer, result);
     }
     case 14: { /* DevicePropertyBusTypeGuid */
-        static const GUID guid_pci = {
-            0xc8ebdfb0, 0xb510, 0x11d0,
-            {0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3}};
-        static const GUID guid_acpi = {
-            0x9d7debbc, 0xc85d, 0x11d1,
-            {0x9e, 0xb4, 0x00, 0x60, 0x08, 0xc3, 0xa1, 0x9a}};
-        static const GUID guid_usb = {
-            0x9d7debbc, 0xc85d, 0x11d1,
-            {0x9e, 0xb4, 0x00, 0x60, 0x08, 0xc3, 0xa1, 0x9a}};
-        const GUID *g = !_wcsnicmp(instance, L"PCI\\", 4) ? &guid_pci
-                        : !_wcsnicmp(instance, L"USB\\", 4) ? &guid_usb
-                                                            : &guid_acpi;
-        return copy_prop_bytes(g, sizeof(GUID), length, buffer, result);
+      static const GUID guid_pci = {
+        0xc8ebdfb0, 0xb510, 0x11d0,
+        {0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3}};
+      static const GUID guid_acpi = {
+        0xdab019f0, 0xe307, 0x11d0,
+        {0x94, 0x95, 0x00, 0xa0, 0xc9, 0x0a, 0x46, 0x26}};
+      static const GUID guid_usb = {
+        0x9d7debbc, 0xc85d, 0x11d1,
+        {0x9e, 0xb4, 0x00, 0x60, 0x08, 0xc3, 0xa1, 0x9a}};
+      static const GUID guid_hid = {
+        0xeeaf37d0, 0x1963, 0x47c4,
+        {0xaa, 0x48, 0x72, 0x47, 0x6d, 0xb7, 0xcf, 0x49}};
+      const GUID *g = !_wcsnicmp(instance, L"PCI\\", 4) ? &guid_pci
+                      : !_wcsnicmp(instance, L"USB\\", 4) ? &guid_usb
+                      : !_wcsnicmp(instance, L"HID\\", 4) ? &guid_hid
+                                                          : &guid_acpi;
+      return copy_prop_bytes(g, sizeof(GUID), length, buffer, result);
     }
     case 15: { /* DevicePropertyLegacyBusType */
-        ULONG bus = !_wcsnicmp(instance, L"PCI\\", 4) ? 5u : 15u;
-        return copy_prop_bytes(&bus, sizeof(bus), length, buffer, result);
+      ULONG bus = !_wcsnicmp(instance, L"PCI\\", 4) ? 5u : 15u;
+      return copy_prop_bytes(&bus, sizeof(bus), length, buffer, result);
     }
     case 16: { /* DevicePropertyBusNumber */
-        ULONG bus_num = 0;
-        return copy_prop_bytes(&bus_num, sizeof(bus_num), length, buffer,
-                               result);
+      ULONG bus_num = 0;
+      if (!_wcsnicmp(instance, L"PCI\\", 4)) {
+        const IOP_PCI_DEVICE *list = nullptr;
+        ULONG count = IopPciDevices(&list);
+        for (ULONG i = 0; i < count; i++) {
+          if (!_wcsicmp(list[i].Instance, instance)) {
+            bus_num = list[i].Bus;
+            break;
+          }
+        }
+      }
+      return copy_prop_bytes(&bus_num, sizeof(bus_num), length, buffer, result);
     }
     case 17: { /* DevicePropertyEnumeratorName */
         WCHAR en[32] = {};

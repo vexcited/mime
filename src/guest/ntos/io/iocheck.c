@@ -382,6 +382,13 @@ NTSTATUS NTAPI IoTestDependency(PDEVICE_OBJECT dependent, PDEVICE_OBJECT provide
 }
 
 /* the input/output memory management unit of a device's domain, which the guest's devices are not given. */
+NTSTATUS NTAPI IoGetIommuInterface(ULONG version, PVOID interface)
+{
+  if (!interface || version != 1)
+    return STATUS_INVALID_PARAMETER;
+  return STATUS_NOT_SUPPORTED;
+}
+
 NTSTATUS NTAPI IoGetIommuInterfaceEx(ULONG version, ULONG64 flags, PVOID interface)
 {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)

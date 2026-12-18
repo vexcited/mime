@@ -61,6 +61,8 @@ static const struct {
      L"BasicDisplay"},
     {0x03, 0x01, ANY, ANY, L"Microsoft Basic Display Adapter", L"Display", DISPLAY_CLASS, L"(Standard display types)",
      L"BasicDisplay"},
+    {0x03, 0x02, ANY, ANY, L"Microsoft Basic Display Adapter", L"Display",
+     DISPLAY_CLASS, L"(Standard display types)", L"BasicDisplay"},
     {0x05, 0x00, ANY, ANY, L"PCI standard RAM Controller", L"System", SYSTEM_CLASS, STANDARD_SYSTEM, nullptr},
     {0x01, 0x01, ANY, ANY, L"Standard Dual Channel PCI IDE Controller", L"hdc", HDC_CLASS,
      L"(Standard IDE ATA/ATAPI controllers)", L"pciide"},
@@ -145,10 +147,16 @@ typedef struct PCI_ECAM_RANGE {
 } PCI_ECAM_RANGE;
 
 static KSPIN_LOCK g_lock;
+static KSPIN_LOCK g_cmos_lock;
+static KSPIN_LOCK g_probe_lock;
+static KSPIN_LOCK g_scan_lock;
 static ULONG64 g_ecam;
-static PCI_ECAM_RANGE g_ecams[8];
+static PCI_ECAM_RANGE g_ecams[32];
 static ULONG g_ecam_count;
 static BOOLEAN g_ecam_searched;
+static LONG g_pci_bus_scan_done;
+static LONG g_scanned;
+static ULONG g_pci_bus_present[8] = {1u};
 static ULONG g_room;
 
 static void find_ecam(void);
@@ -156,20 +164,23 @@ static void find_ecam(void);
 /* the pair is one access, so no other processor or interrupt may move 0xcf8 between them. */
 static ULONG config_read(ULONG bus, ULONG devfn, ULONG offset)
 {
-    ULONG address = 0x80000000u | bus << 16 | devfn << 8 | (offset & 0xFC), value;
-    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_lock);
-    ULONG64 state = KiDisableInterrupts();
-    __asm__ volatile("outl %0, %w1" : : "a"(address), "Nd"((USHORT)0xCF8));
-    __asm__ volatile("inl %w1, %0" : "=a"(value) : "Nd"((USHORT)0xCFC));
-    KiRestoreInterrupts(state);
-    KeReleaseSpinLock(&g_lock, irql);
-    return value;
+  ULONG address = 0x80000000u | ((offset & 0xF00u) << 16) | (bus << 16) |
+                  (devfn << 8) | (offset & 0xFCu);
+  ULONG value;
+  KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_lock);
+  ULONG64 state = KiDisableInterrupts();
+  __asm__ volatile("outl %0, %w1" : : "a"(address), "Nd"((USHORT)0xCF8));
+  __asm__ volatile("inl %w1, %0" : "=a"(value) : "Nd"((USHORT)0xCFC));
+  KiRestoreInterrupts(state);
+  KeReleaseSpinLock(&g_lock, irql);
+  return value;
 }
 
 static void config_write(ULONG bus, ULONG devfn, ULONG offset,
                          const UCHAR *src, ULONG len)
 {
-  ULONG address = 0x80000000u | (bus << 16) | (devfn << 8) | (offset & 0xFCu);
+  ULONG address = 0x80000000u | ((offset & 0xF00u) << 16) | (bus << 16) |
+                  (devfn << 8) | (offset & 0xFCu);
   USHORT port = (USHORT)(0xCFCu + (offset & 3u));
   KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_lock);
   ULONG64 state = KiDisableInterrupts();
@@ -192,37 +203,102 @@ static void config_write(ULONG bus, ULONG devfn, ULONG offset,
   KeReleaseSpinLock(&g_lock, irql);
 }
 
-#define CMOS_CONFIGURATION 1
+#define CMOS_CONFIGURATION 0
 #define PCI_CONFIGURATION 4
 
-static UCHAR to_bcd(ULONG v)
+static void mark_pci_bus_present(UCHAR bus)
 {
-  return (UCHAR)(((v / 10) << 4) | (v % 10));
+  __atomic_fetch_or(&g_pci_bus_present[bus >> 5], 1u << (bus & 31u),
+                    __ATOMIC_RELEASE);
 }
 
-static ULONG read_cmos_data(ULONG start, PVOID buffer, ULONG length)
+static void ensure_pci_buses_probed(void)
 {
-  if (!buffer || !length || start >= 0x80)
+  if (__atomic_load_n(&g_pci_bus_scan_done, __ATOMIC_ACQUIRE))
+    return;
+  KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_probe_lock);
+  if (!__atomic_load_n(&g_pci_bus_scan_done, __ATOMIC_RELAXED)) {
+    mark_pci_bus_present(0);
+    for (ULONG bus = 0; bus < 256; bus++) {
+      for (ULONG slot = 0; slot < 32; slot++) {
+        ULONG id = config_read(bus, slot << 3, 0);
+        if ((id & 0xFFFFu) == 0xFFFFu)
+          continue;
+        mark_pci_bus_present((UCHAR)bus);
+        ULONG hdr0 = config_read(bus, slot << 3, 0x0C);
+        ULONG funcs = ((hdr0 >> 16) & 0x80u) ? 8u : 1u;
+        for (ULONG fn = 0; fn < funcs; fn++) {
+          ULONG devfn = (slot << 3) | fn;
+          ULONG hdr = hdr0;
+          if (fn != 0) {
+            if ((config_read(bus, devfn, 0) & 0xFFFFu) == 0xFFFFu)
+              continue;
+            hdr = config_read(bus, devfn, 0x0C);
+          }
+          if (((hdr >> 16) & 0x7Fu) == 1u) {
+            UCHAR sec = (UCHAR)(config_read(bus, devfn, 0x18) >> 8);
+            if (sec != 0)
+              mark_pci_bus_present(sec);
+          }
+        }
+      }
+    }
+    __atomic_store_n(&g_pci_bus_scan_done, 1, __ATOMIC_RELEASE);
+  }
+  KeReleaseSpinLock(&g_probe_lock, irql);
+}
+
+static BOOLEAN pci_bus_present(UCHAR bus)
+{
+  ensure_pci_buses_probed();
+  ULONG word = __atomic_load_n(&g_pci_bus_present[bus >> 5],
+                               __ATOMIC_ACQUIRE);
+  return (word & (1u << (bus & 31u))) != 0;
+}
+
+static ULONG cf8_limit(void)
+{
+  static LONG cached;
+  LONG v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+  if (!v) {
+    v = (config_read(0, 0, 0) & 0xFFFFu) == 0x1022u ? 0x1000 : 0x100;
+    __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+  }
+  return (ULONG)v;
+}
+
+static ULONG cmos_access(ULONG bus, ULONG slot, ULONG offset, PVOID buffer,
+                         ULONG length, BOOLEAN write)
+{
+  if (!buffer || !length || bus > 1u)
     return 0;
-  UCHAR cmos[0x80] = {};
-  LARGE_INTEGER now = {};
-  TIME_FIELDS tf = {};
-  KeQuerySystemTime(&now);
-  RtlTimeToTimeFields(&now, &tf);
-  cmos[0x00] = to_bcd(tf.Second);
-  cmos[0x02] = to_bcd(tf.Minute);
-  cmos[0x04] = to_bcd(tf.Hour);
-  cmos[0x06] = (UCHAR)(tf.Weekday + 1);
-  cmos[0x07] = to_bcd(tf.Day);
-  cmos[0x08] = to_bcd(tf.Month);
-  cmos[0x09] = to_bcd(tf.Year % 100);
-  cmos[0x0A] = 0x26;
-  cmos[0x0B] = 0x02;
-  cmos[0x0D] = 0x80;
-  cmos[0x32] = to_bcd(tf.Year / 100);
-  ULONG avail = 0x80 - start;
+  ULONG limit = bus == 0 ? 0x80u : 0x100u;
+  ULONG64 start64 = (ULONG64)slot + offset;
+  if (start64 >= limit)
+    return 0;
+  ULONG start = (ULONG)start64;
+  ULONG avail = limit - start;
   ULONG count = length < avail ? length : avail;
-  memcpy(buffer, cmos + start, count);
+  USHORT index_port = bus == 0 ? 0x70u : 0x72u;
+  USHORT data_port = (USHORT)(index_port + 1u);
+  PUCHAR bytes = buffer;
+  KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_cmos_lock);
+  ULONG64 state = KiDisableInterrupts();
+  for (ULONG i = 0; i < count; i++) {
+    UCHAR reg = (UCHAR)(start + i);
+    __asm__ volatile("outb %0, %w1" : : "a"(reg), "Nd"(index_port));
+    if (write) {
+      UCHAR val = bytes[i];
+      __asm__ volatile("outb %0, %w1" : : "a"(val), "Nd"(data_port));
+    }
+    else {
+      UCHAR val;
+      __asm__ volatile("inb %w1, %0" : "=a"(val) : "Nd"(data_port));
+      bytes[i] = val;
+    }
+  }
+  KiRestoreInterrupts(state);
+  KeReleaseSpinLock(&g_cmos_lock, irql);
   return count;
 }
 
@@ -241,16 +317,17 @@ static ULONG64 ecam_address_for(USHORT segment, UCHAR bus, ULONG devfn)
 ULONG NTAPI HalGetBusDataByOffset(ULONG type, ULONG bus, ULONG slot,
                                   PVOID buffer, ULONG offset, ULONG length)
 {
-  if (type == CMOS_CONFIGURATION) {
-    ULONG start = offset ? offset : slot;
-    return read_cmos_data(start, buffer, length);
-  }
-  if (type != PCI_CONFIGURATION || !buffer || !length || offset >= 0x1000)
+  if (type == CMOS_CONFIGURATION)
+    return cmos_access(bus, slot, offset, buffer, length, FALSE);
+  if (type != PCI_CONFIGURATION || !buffer || !length || offset >= 0x1000 ||
+      bus > 0xFFFFFFu)
     return 0;
   if (length > 0x1000u - offset)
     length = 0x1000u - offset;
   USHORT segment = (USHORT)(bus >> 8);
   UCHAR pci_bus = (UCHAR)(bus & 0xFF);
+  if (segment == 0 && !pci_bus_present(pci_bus))
+    return 0;
   ULONG devfn = ((slot & 0x1F) << 3) | ((slot >> 5) & 7);
   ULONG64 ecam_pa = ecam_address_for(segment, pci_bus, devfn);
   if (ecam_pa && (segment != 0 || offset + length > 0x100)) {
@@ -266,25 +343,57 @@ ULONG NTAPI HalGetBusDataByOffset(ULONG type, ULONG bus, ULONG slot,
       }
       return 0;
     }
-    for (ULONG i = 0; i < length; i++)
-      ((PUCHAR)buffer)[i] = space[offset + i];
+    PUCHAR dst = buffer;
+    ULONG i = 0;
+    while (i < length) {
+      ULONG at = offset + i;
+      ULONG left = length - i;
+      if ((at & 3u) == 0 && left >= 4) {
+        ULONG v = *(const volatile ULONG *)(space + at);
+        memcpy(dst + i, &v, sizeof(v));
+        i += 4;
+      }
+      else if ((at & 1u) == 0 && left >= 2) {
+        USHORT v = *(const volatile USHORT *)(space + at);
+        memcpy(dst + i, &v, sizeof(v));
+        i += 2;
+      }
+      else {
+        dst[i] = space[at];
+        i++;
+      }
+    }
     MmUnmapIoSpace((PVOID)space, PAGE_SIZE);
     return length;
   }
-  if (segment != 0 || offset >= 0x100)
+  if (segment != 0)
     return 0;
-  if ((config_read(pci_bus, devfn, 0) & 0xFFFF) == 0xFFFF) {
+  ULONG limit = offset + length > 0x100u ? cf8_limit() : 0x100u;
+  if (offset >= limit)
+    return 0;
+  ULONG id = config_read(pci_bus, devfn, 0);
+  if ((id & 0xFFFFu) == 0xFFFFu) {
     if (offset == 0 && length >= 2) {
       *(PUSHORT)buffer = 0xFFFF;
       return 2;
     }
     return 0;
   }
-  if (length > 0x100 - offset)
-    length = 0x100 - offset;
-  for (ULONG i = 0; i < length; i++) {
-    ((PUCHAR)buffer)[i] = (UCHAR)(config_read(pci_bus, devfn, offset + i) >>
-                                  ((offset + i) % 4 * 8));
+  if (length > limit - offset)
+    length = limit - offset;
+  PUCHAR dst = buffer;
+  ULONG i = 0;
+  while (i < length) {
+    ULONG at = offset + i;
+    ULONG aligned = at & ~3u;
+    ULONG word = aligned == 0 ? id : config_read(pci_bus, devfn, aligned);
+    ULONG shift = (at & 3u) * 8u;
+    ULONG take = 4u - (at & 3u);
+    if (take > length - i)
+      take = length - i;
+    for (ULONG b = 0; b < take; b++)
+      dst[i + b] = (UCHAR)(word >> (shift + b * 8u));
+    i += take;
   }
   return length;
 }
@@ -298,12 +407,17 @@ ULONG NTAPI HalGetBusData(ULONG type, ULONG bus, ULONG slot, PVOID buffer,
 ULONG NTAPI HalSetBusDataByOffset(ULONG type, ULONG bus, ULONG slot,
                                   PVOID buffer, ULONG offset, ULONG length)
 {
-  if (type != PCI_CONFIGURATION || !buffer || !length || offset >= 0x1000)
+  if (type == CMOS_CONFIGURATION)
+    return cmos_access(bus, slot, offset, buffer, length, TRUE);
+  if (type != PCI_CONFIGURATION || !buffer || !length || offset >= 0x1000 ||
+      bus > 0xFFFFFFu)
     return 0;
   if (length > 0x1000u - offset)
     length = 0x1000u - offset;
   USHORT segment = (USHORT)(bus >> 8);
   UCHAR pci_bus = (UCHAR)(bus & 0xFF);
+  if (segment == 0 && !pci_bus_present(pci_bus))
+    return 0;
   ULONG devfn = ((slot & 0x1F) << 3) | ((slot >> 5) & 7);
   ULONG64 ecam_pa = ecam_address_for(segment, pci_bus, devfn);
   if (ecam_pa && (segment != 0 || offset + length > 0x100)) {
@@ -340,12 +454,15 @@ ULONG NTAPI HalSetBusDataByOffset(ULONG type, ULONG bus, ULONG slot,
     MmUnmapIoSpace((PVOID)space, PAGE_SIZE);
     return length;
   }
-  if (segment != 0 || offset >= 0x100)
+  if (segment != 0)
     return 0;
-  if ((config_read(pci_bus, devfn, 0) & 0xFFFF) == 0xFFFF)
+  ULONG limit = offset + length > 0x100u ? cf8_limit() : 0x100u;
+  if (offset >= limit)
     return 0;
-  if (length > 0x100 - offset)
-    length = 0x100 - offset;
+  if ((config_read(pci_bus, devfn, 0) & 0xFFFFu) == 0xFFFFu)
+    return 0;
+  if (length > limit - offset)
+    length = limit - offset;
   const UCHAR *src = (const UCHAR *)buffer;
   ULONG i = 0;
   while (i < length) {
@@ -388,8 +505,11 @@ static void find_ecam(void)
           continue;
         ULONG64 start = base + ((ULONG64)start_bus << 20);
         ULONG64 end = base + (((ULONG64)end_bus + 1) << 20);
-        if (start < HalBootInfo->ram_base + HalBootInfo->ram_size &&
-            end > HalBootInfo->ram_base)
+        BOOLEAN ram = start < HalBootInfo->ram_base + HalBootInfo->ram_size &&
+                      end > HalBootInfo->ram_base;
+        BOOLEAN windows = start < MIME_WINDOW_BASE + MIME_WINDOW_SIZE &&
+                          end > MIME_WINDOW_BASE;
+        if (ram || windows)
           continue;
         if (g_ecam_count < RTL_NUMBER_OF(g_ecams)) {
           g_ecams[g_ecam_count++] =
@@ -404,28 +524,48 @@ static void find_ecam(void)
   KeReleaseSpinLock(&g_lock, irql);
 }
 
-/* windows names a function by the serial number of its pcie capability when it has one. */
-static BOOLEAN serial_number(ULONG bus, ULONG devfn, PULONG64 serial)
+/* reads a dword from pci config space via ecam or legacy cf8/cfc. */
+static ULONG seg_config_read(USHORT segment, ULONG bus, ULONG devfn,
+                             ULONG offset)
 {
-    if (!g_ecam)
-        return FALSE;
-    volatile ULONG *space = MmMapIoSpace(g_ecam + ((ULONG64)bus << 20 | (ULONG64)devfn << 12), PAGE_SIZE, MmNonCached);
+  if (segment != 0) {
+    ULONG64 pa = ecam_address_for(segment, (UCHAR)bus, devfn);
+    if (!pa)
+      return 0xFFFFFFFFu;
+    volatile UCHAR *space = MmMapIoSpace(pa, PAGE_SIZE, MmNonCached);
     if (!space)
-        return FALSE;
-    BOOLEAN found = FALSE;
-    ULONG at = 0x100;
-    for (ULONG n = 0; n < 256 && at >= 0x100 && at < PAGE_SIZE && !found; n++) {
-        ULONG header = space[at / 4];
-        if (!header || header == 0xFFFFFFFF)
-            break;
-        if ((header & 0xFFFF) == 3) {
-            *serial = space[at / 4 + 1] | (ULONG64)space[at / 4 + 2] << 32;
-            found = TRUE;
-        }
-        at = header >> 20 & 0xFFC;
-    }
+      return 0xFFFFFFFFu;
+    ULONG val = *(const volatile ULONG *)(space + (offset & 0xFFCu));
     MmUnmapIoSpace((PVOID)space, PAGE_SIZE);
-    return found;
+    return val;
+  }
+  return config_read(bus, devfn, offset);
+}
+
+/* windows names a function by its pcie serial capability when present. */
+static BOOLEAN serial_number(USHORT segment, ULONG bus, ULONG devfn,
+                             PULONG64 serial)
+{
+  ULONG64 pa = ecam_address_for(segment, (UCHAR)bus, devfn);
+  if (!pa)
+    return FALSE;
+  volatile ULONG *space = MmMapIoSpace(pa, PAGE_SIZE, MmNonCached);
+  if (!space)
+    return FALSE;
+  BOOLEAN found = FALSE;
+  ULONG at = 0x100;
+  for (ULONG n = 0; n < 256 && at >= 0x100 && at < PAGE_SIZE && !found; n++) {
+    ULONG header = space[at / 4];
+    if (!header || header == 0xFFFFFFFF)
+      break;
+    if ((header & 0xFFFF) == 3) {
+      *serial = space[at / 4 + 1] | (ULONG64)space[at / 4 + 2] << 32;
+      found = TRUE;
+    }
+    at = header >> 20 & 0xFFC;
+  }
+  MmUnmapIoSpace((PVOID)space, PAGE_SIZE);
+  return found;
 }
 
 static void append(PWCHAR *at, PWCHAR end, PCWSTR format, ...)
@@ -533,86 +673,139 @@ static BOOLEAN room(void)
     return TRUE;
 }
 
-static void add(ULONG bus, ULONG devfn, LONG parent)
+static void add(USHORT segment, ULONG bus, ULONG devfn, LONG parent)
 {
-    if (!room())
-        return;
-    IOP_PCI_DEVICE *d = &g_devices[g_count];
-    memset(d, 0, sizeof(*d));
-    d->Bus = (UCHAR)bus;
-    d->Devfn = (UCHAR)devfn;
-    d->Parent = parent;
-    d->Level = parent >= 0 ? g_devices[parent].Level + 1 : 4;
-    ULONG id = config_read(bus, devfn, 0), klass = config_read(bus, devfn, 8);
-    d->Vendor = (USHORT)id;
-    d->Device = (USHORT)(id >> 16);
-    d->Revision = (UCHAR)klass;
-    d->Interface = (UCHAR)(klass >> 8);
-    d->Subclass = (UCHAR)(klass >> 16);
-    d->Class = (UCHAR)(klass >> 24);
-    d->Header = (UCHAR)(config_read(bus, devfn, 0x0C) >> 16 & 0x7F);
-    d->PortType = ANY;
-    if (d->Header == 0)
-        d->Subsystem = config_read(bus, devfn, 0x2C);
-    else if (d->Header == 2)
-        d->Subsystem = config_read(bus, devfn, 0x40);
-    if (config_read(bus, devfn, 4) >> 16 & 0x10) {
-        ULONG at = config_read(bus, devfn, d->Header == 2 ? 0x14 : 0x34) & 0xFC;
-        for (ULONG n = 0; n < 48 && at >= 0x40; n++) {
-            ULONG header = config_read(bus, devfn, at);
-            if ((header & 0xFF) == 0x10)
-                d->PortType = (UCHAR)(header >> 20 & 0xF);
-            else if ((header & 0xFF) == 0x0D && d->Header == 1)
-                d->Subsystem = config_read(bus, devfn, at + 4);
-            at = header >> 8 & 0xFC;
-        }
+  if (!room())
+    return;
+  IOP_PCI_DEVICE *d = &g_devices[g_count];
+  memset(d, 0, sizeof(*d));
+  d->Bus = (UCHAR)bus;
+  d->Devfn = (UCHAR)devfn;
+  d->Parent = parent;
+  d->Level = parent >= 0 ? g_devices[parent].Level + 1 : 4;
+  ULONG id = seg_config_read(segment, bus, devfn, 0);
+  ULONG klass = seg_config_read(segment, bus, devfn, 8);
+  d->Vendor = (USHORT)id;
+  d->Device = (USHORT)(id >> 16);
+  d->Revision = (UCHAR)klass;
+  d->Interface = (UCHAR)(klass >> 8);
+  d->Subclass = (UCHAR)(klass >> 16);
+  d->Class = (UCHAR)(klass >> 24);
+  d->Header =
+    (UCHAR)(seg_config_read(segment, bus, devfn, 0x0C) >> 16 & 0x7F);
+  d->PortType = ANY;
+  if (d->Header == 0)
+    d->Subsystem = seg_config_read(segment, bus, devfn, 0x2C);
+  else if (d->Header == 2)
+    d->Subsystem = seg_config_read(segment, bus, devfn, 0x40);
+  if (seg_config_read(segment, bus, devfn, 4) >> 16 & 0x10) {
+    ULONG at =
+      seg_config_read(segment, bus, devfn, d->Header == 2 ? 0x14 : 0x34) &
+      0xFC;
+    for (ULONG n = 0; n < 48 && at >= 0x40; n++) {
+      ULONG header = seg_config_read(segment, bus, devfn, at);
+      if ((header & 0xFF) == 0x10)
+        d->PortType = (UCHAR)(header >> 20 & 0xF);
+      else if ((header & 0xFF) == 0x0D && d->Header == 1)
+        d->Subsystem = seg_config_read(segment, bus, devfn, at + 4);
+      at = header >> 8 & 0xFC;
     }
-    if (d->Header == 1)
-        d->Secondary = (UCHAR)(config_read(bus, devfn, 0x18) >> 8);
-    /* a serial number of zero names nothing, pci.sys passes it over. */
-    if (d->PortType != ANY)
-        d->HasSerial = serial_number(bus, devfn, &d->Serial) && d->Serial;
-    identify(d);
-    name(d);
-    present(d);
-    g_count++;
+  }
+  if (d->Header == 1)
+    d->Secondary = (UCHAR)(seg_config_read(segment, bus, devfn, 0x18) >> 8);
+  /* a serial number of zero names nothing, pci.sys passes it over. */
+  if (d->PortType != ANY)
+    d->HasSerial = serial_number(segment, bus, devfn, &d->Serial) && d->Serial;
+  identify(d);
+  name(d);
+  present(d);
+  g_count++;
 }
 
 typedef struct PCI_PENDING_BUS {
-    UCHAR Bus;
-    LONG Bridge;
+  UCHAR Bus;
+  LONG Bridge;
 } PCI_PENDING_BUS;
 
-/* bus 0 first, then the bus behind each bridge as it is found, the order pci.sys gives the functions. */
+static void scan_segment_bfs(USHORT segment, UCHAR root_bus, BOOLEAN seen[256])
+{
+  PCI_PENDING_BUS queue[256];
+  ULONG head = 0, tail = 0;
+  seen[root_bus] = TRUE;
+  queue[tail++] = (PCI_PENDING_BUS){root_bus, -1};
+  while (head < tail) {
+    ULONG bus = queue[head].Bus;
+    LONG bridge = queue[head++].Bridge;
+    if (segment == 0)
+      mark_pci_bus_present((UCHAR)bus);
+    for (ULONG slot = 0; slot < 32; slot++) {
+      USHORT vid = (USHORT)seg_config_read(segment, bus, slot << 3, 0);
+      if (vid == 0xFFFF || vid == 0x0000)
+        continue;
+      ULONG hdr0 = seg_config_read(segment, bus, slot << 3, 0x0C);
+      ULONG functions = (hdr0 >> 16 & 0x80) ? 8 : 1;
+      for (ULONG function = 0; function < functions; function++) {
+        ULONG devfn = slot << 3 | function;
+        ULONG before = g_count;
+        USHORT fvid = (USHORT)seg_config_read(segment, bus, devfn, 0);
+        if (fvid == 0xFFFF || fvid == 0x0000)
+          continue;
+        add(segment, bus, devfn, bridge);
+        if (g_count == before)
+          return;
+        const IOP_PCI_DEVICE *d = &g_devices[before];
+        if (d->Header == 1 && d->Secondary != 0 && !seen[d->Secondary]) {
+          seen[d->Secondary] = TRUE;
+          if (segment == 0)
+            mark_pci_bus_present(d->Secondary);
+          queue[tail++] = (PCI_PENDING_BUS){d->Secondary, (LONG)before};
+        }
+      }
+    }
+  }
+}
+
+static BOOLEAN bus_has_device(USHORT segment, ULONG bus)
+{
+  for (ULONG slot = 0; slot < 32; slot++) {
+    USHORT vid = (USHORT)seg_config_read(segment, bus, slot << 3, 0);
+    if (vid != 0xFFFF && vid != 0x0000)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+/* enumerate bus 0 bfs first, then secondary root buses and extra segments. */
 static void scan(void)
 {
-    find_ecam();
-    PCI_PENDING_BUS queue[256];
-    BOOLEAN seen[256] = {TRUE};
-    ULONG head = 0, tail = 0;
-    queue[tail++] = (PCI_PENDING_BUS){0, -1};
-    while (head < tail) {
-        ULONG bus = queue[head].Bus;
-        LONG bridge = queue[head++].Bridge;
-        for (ULONG slot = 0; slot < 32; slot++) {
-            if ((config_read(bus, slot << 3, 0) & 0xFFFF) == 0xFFFF)
-                continue;
-            ULONG functions = config_read(bus, slot << 3, 0x0C) >> 16 & 0x80 ? 8 : 1;
-            for (ULONG function = 0; function < functions; function++) {
-                ULONG devfn = slot << 3 | function, before = g_count;
-                if ((config_read(bus, devfn, 0) & 0xFFFF) == 0xFFFF)
-                    continue;
-                add(bus, devfn, bridge);
-                if (g_count == before)
-                    return;
-                const IOP_PCI_DEVICE *d = &g_devices[before];
-                if (d->Header == 1 && d->Secondary > bus && !seen[d->Secondary]) {
-                    seen[d->Secondary] = TRUE;
-                    queue[tail++] = (PCI_PENDING_BUS){d->Secondary, (LONG)before};
-                }
-            }
-        }
+  find_ecam();
+  mark_pci_bus_present(0);
+  BOOLEAN seen0[256] = {};
+  scan_segment_bfs(0, 0, seen0);
+  for (ULONG bus = 1; bus < 256; bus++) {
+    if (!seen0[bus] && bus_has_device(0, bus))
+      scan_segment_bfs(0, (UCHAR)bus, seen0);
+  }
+  for (ULONG r = 0; r < g_ecam_count; r++) {
+    USHORT seg = g_ecams[r].Segment;
+    if (seg == 0)
+      continue;
+    BOOLEAN dup = FALSE;
+    for (ULONG p = 0; p < r; p++) {
+      if (g_ecams[p].Segment == seg &&
+          g_ecams[p].StartBus == g_ecams[r].StartBus) {
+        dup = TRUE;
+        break;
+      }
     }
+    if (dup)
+      continue;
+    BOOLEAN seen_seg[256] = {};
+    for (ULONG bus = g_ecams[r].StartBus; bus <= g_ecams[r].EndBus; bus++) {
+      if (!seen_seg[bus] && bus_has_device(seg, bus))
+        scan_segment_bfs(seg, (UCHAR)bus, seen_seg);
+    }
+  }
 }
 
 #endif
@@ -620,14 +813,17 @@ static void scan(void)
 ULONG IopPciDevices(const IOP_PCI_DEVICE **devices)
 {
 #if defined(__x86_64__)
-    static BOOLEAN scanned;
-    if (!scanned) {
-        scanned = TRUE;
-        scan();
+  if (!__atomic_load_n(&g_scanned, __ATOMIC_ACQUIRE)) {
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_scan_lock);
+    if (!__atomic_load_n(&g_scanned, __ATOMIC_RELAXED)) {
+      scan();
+      __atomic_store_n(&g_scanned, 1, __ATOMIC_RELEASE);
     }
+    KeReleaseSpinLock(&g_scan_lock, irql);
+  }
 #endif
-    *devices = g_devices;
-    return g_count;
+  *devices = g_devices;
+  return g_count;
 }
 
 BOOLEAN IopIsPciEcamAddress(ULONG64 pa)

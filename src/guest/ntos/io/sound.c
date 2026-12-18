@@ -14,6 +14,73 @@ static const GUID DEVINTERFACE_AUDIO_CAPTURE = {0x2EEF81BE, 0x33FA, 0x4800, {0x9
 static MimeAudioDeviceList *g_list;
 static WCHAR g_known[MAX_ENDPOINTS][INSTANCE_CHARS], g_now[MAX_ENDPOINTS][INSTANCE_CHARS];
 static ULONG g_known_count;
+static PDRIVER_OBJECT g_audio_driver;
+static ULONG g_pdo_seq;
+
+static NTSTATUS NTAPI audio_pdo_ok(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  irp->IoStatus.Status = STATUS_SUCCESS;
+  irp->IoStatus.Information = 0;
+  IoCompleteRequest(irp, IO_NO_INCREMENT);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS audio_driver_entry(PDRIVER_OBJECT driver, PUNICODE_STRING reg)
+{
+  (void)reg;
+  driver->MajorFunction[IRP_MJ_CREATE] = audio_pdo_ok;
+  driver->MajorFunction[IRP_MJ_CLEANUP] = audio_pdo_ok;
+  driver->MajorFunction[IRP_MJ_CLOSE] = audio_pdo_ok;
+  return STATUS_SUCCESS;
+}
+
+static PDRIVER_OBJECT audio_driver(void)
+{
+  if (g_audio_driver)
+    return g_audio_driver;
+  UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Driver\\HDAudBus");
+  PVOID obj = nullptr;
+  if (NT_SUCCESS(ObReferenceObjectByName(&name, OBJ_CASE_INSENSITIVE, nullptr,
+                                         0, IoDriverObjectType, KernelMode,
+                                         nullptr, &obj))) {
+    g_audio_driver = (PDRIVER_OBJECT)obj;
+    ObDereferenceObject(obj);
+    return g_audio_driver;
+  }
+  if (NT_SUCCESS(IoCreateDriver(L"\\Driver\\HDAudBus", audio_driver_entry,
+                                &g_audio_driver)))
+    return g_audio_driver;
+  return nullptr;
+}
+
+static PCWSTR audio_parent_instance(void)
+{
+  const IOP_PCI_DEVICE *list = nullptr;
+  ULONG count = IopPciDevices(&list);
+  for (ULONG i = 0; i < count; i++) {
+    if (list[i].Class == 0x04 && list[i].Subclass == 0x03)
+      return list[i].Instance;
+  }
+  return nullptr;
+}
+
+static BOOLEAN create_audio_pdo(WCHAR out[48])
+{
+  PDRIVER_OBJECT drv = audio_driver();
+  if (!drv)
+    return FALSE;
+  ULONG id = ++g_pdo_seq;
+  _snwprintf(out, 47, L"\\Device\\HDAudioPdo%u", id);
+  out[47] = 0;
+  UNICODE_STRING u;
+  RtlInitUnicodeString(&u, out);
+  PDEVICE_OBJECT dev = nullptr;
+  if (!NT_SUCCESS(IoCreateDevice(drv, 0, &u, 0x0000001Du, 0, FALSE, &dev)))
+    return FALSE;
+  dev->Flags &= ~(ULONG)DO_DEVICE_INITIALIZING;
+  return TRUE;
+}
 
 static void widen(const char *utf8, WCHAR *out, ULONG chars)
 {
@@ -48,8 +115,15 @@ static void add_endpoint(PCWSTR instance, const MimeAudioDevice *d, BOOLEAN capt
         .Manufacturer = L"Microsoft",
         .FriendlyName = name,
     };
-    if (NT_SUCCESS(MimePnpAddDevice(instance, nullptr, &props)))
-        MimePnpAddInterface(instance, capture ? &DEVINTERFACE_AUDIO_CAPTURE : &DEVINTERFACE_AUDIO_RENDER, L"\\Device\\Null");
+  if (NT_SUCCESS(MimePnpAddDevice(instance, audio_parent_instance(), &props))) {
+    WCHAR pdo_name[48] = {};
+    if (create_audio_pdo(pdo_name)) {
+      MimePnpAddInterface(
+        instance,
+        capture ? &DEVINTERFACE_AUDIO_CAPTURE : &DEVINTERFACE_AUDIO_RENDER,
+        pdo_name);
+    }
+  }
 }
 
 void IopSyncAudioEndpoints(void)

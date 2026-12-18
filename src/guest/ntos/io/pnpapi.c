@@ -319,10 +319,65 @@ NTSTATUS NTAPI IoSetDeviceInterfaceState(PUNICODE_STRING link, BOOLEAN enable)
     return known ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
-NTSTATUS NTAPI IoOpenDeviceRegistryKey(PDEVICE_OBJECT device, ULONG type, ACCESS_MASK access, PHANDLE key)
+NTSTATUS NTAPI IoOpenDeviceRegistryKey(PDEVICE_OBJECT device, ULONG type,
+                                       ACCESS_MASK access, PHANDLE key)
 {
-    *key = nullptr;
+  if (!key)
+    return STATUS_INVALID_PARAMETER;
+  *key = nullptr;
+  if (!is_pdo(device))
     return STATUS_INVALID_DEVICE_REQUEST_;
+  ULONG kind = type & 0x0Fu;
+  WCHAR path[320] = {};
+  if (kind == 1u) {
+    /* PLUGPLAY_REGKEY_DEVICE opens Enum\<instance>\Device Parameters. */
+    static const struct {
+      GUID Fmtid;
+      ULONG Pid;
+    } pk_instance = {
+      {0x78c34fc8, 0x104a, 0x4aca,
+       {0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57}},
+      256};
+    WCHAR instance[200] = {};
+    ULONG req = 0, ptype = 0;
+    NTSTATUS st = IopPnpGetDevicePropertyData(
+      device, &pk_instance, 0, 0, sizeof(instance) - sizeof(WCHAR),
+      instance, &req, &ptype);
+    if (!NT_SUCCESS(st) || !instance[0])
+      return STATUS_OBJECT_NAME_NOT_FOUND;
+    _snwprintf(
+      path, RTL_NUMBER_OF(path) - 1,
+      L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\%ls\\"
+      L"Device Parameters",
+      instance);
+  }
+  else if (kind == 2u) {
+    /* PLUGPLAY_REGKEY_DRIVER opens Control\Class\<Driver>. */
+    WCHAR driver_key[128] = {};
+    ULONG req = 0;
+    NTSTATUS st = IopPnpGetDeviceProperty(
+      device, 9u, sizeof(driver_key) - sizeof(WCHAR), driver_key, &req);
+    if (!NT_SUCCESS(st) || !driver_key[0])
+      return STATUS_OBJECT_NAME_NOT_FOUND;
+    _snwprintf(
+      path, RTL_NUMBER_OF(path) - 1,
+      L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Class\\%ls",
+      driver_key);
+  }
+  else {
+    return STATUS_INVALID_PARAMETER;
+  }
+  UNICODE_STRING u;
+  RtlInitUnicodeString(&u, path);
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(
+    &oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
+  NTSTATUS st = ZwOpenKey(key, access, &oa);
+  if (st == STATUS_OBJECT_NAME_NOT_FOUND && kind == 1u) {
+    ULONG disp = 0;
+    st = ZwCreateKey(key, access, &oa, 0, nullptr, 0, &disp);
+  }
+  return st;
 }
 
 NTSTATUS NTAPI IoOpenDeviceInterfaceRegistryKey(PUNICODE_STRING link, ACCESS_MASK access, PHANDLE key)

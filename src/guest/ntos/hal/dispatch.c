@@ -1,5 +1,19 @@
 #include "../ntos.h"
 
+extern PVOID NTAPI HalAcpiGetTableEx(PVOID loader_block, ULONG signature,
+                                     PCSTR oem_id, PCSTR oem_table_id);
+extern NTSTATUS NTAPI IoGetIommuInterface(ULONG version, PVOID interface);
+extern NTSTATUS NTAPI IoGetIommuInterfaceEx(ULONG version, ULONG64 flags,
+                                            PVOID interface);
+#if defined(__x86_64__)
+extern ULONG NTAPI HalGetBusDataByOffset(ULONG type, ULONG bus, ULONG slot,
+                                         PVOID buffer, ULONG offset,
+                                         ULONG length);
+extern ULONG NTAPI HalSetBusDataByOffset(ULONG type, ULONG bus, ULONG slot,
+                                         PVOID buffer, ULONG offset,
+                                         ULONG length);
+#endif
+
 /*
  * the dispatch tables ntoskrnl exports for its hal, as windows lays them out with the routines its image starts
  * them with: the hal of a machine puts its own in some later, a hal mime does not have keeps these. drivers read the
@@ -97,6 +111,43 @@ static void NTAPI hal_examine_mbr(PDEVICE_OBJECT device, ULONG sector_size, ULON
     *buffer = nullptr;
 }
 
+static PVOID NTAPI hal_get_cached_acpi_table(ULONG signature, PCSTR oem_id,
+                                             PCSTR oem_table_id)
+{
+  return HalAcpiGetTableEx(nullptr, signature, oem_id, oem_table_id);
+}
+
+static PVOID NTAPI kd_get_acpi_table_phase0(PVOID loader_block,
+                                            ULONG signature)
+{
+  return HalAcpiGetTableEx(loader_block, signature, nullptr, nullptr);
+}
+
+#if defined(__x86_64__)
+static ULONG NTAPI kd_get_pci_data_by_offset(ULONG bus, ULONG slot,
+                                             PVOID buffer, ULONG offset,
+                                             ULONG length)
+{
+  return HalGetBusDataByOffset(4u, bus, slot, buffer, offset, length);
+}
+
+static ULONG NTAPI kd_set_pci_data_by_offset(ULONG bus, ULONG slot,
+                                             PVOID buffer, ULONG offset,
+                                             ULONG length)
+{
+  return HalSetBusDataByOffset(4u, bus, slot, buffer, offset, length);
+}
+#endif
+
+static BOOLEAN NTAPI hal_iommu_dma_remapping_capable(PVOID device_id,
+                                                     PULONG capabilities)
+{
+  (void)device_id;
+  if (capabilities)
+    *capabilities = 0;
+  return FALSE;
+}
+
 HAL_DISPATCH HalDispatchTable = {
     HAL_DISPATCH_VERSION,
     {
@@ -120,7 +171,7 @@ HAL_DISPATCH HalDispatchTable = {
         hal_not_supported, /* HalMirrorPhysicalMemory */
         hal_nothing, /* HalEndOfBoot */
         hal_not_supported, /* HalMirrorVerify */
-        nullptr, /* HalGetCachedAcpiTable */
+        hal_get_cached_acpi_table, /* HalGetCachedAcpiTable */
         nullptr, /* HalSetPciErrorHandlerCallback */
     },
 };
@@ -142,13 +193,18 @@ HAL_PRIVATE_DISPATCH HalPrivateDispatchTable = {
         hal_not_implemented, /* HalAllocateMapRegisters */
         hal_not_implemented, /* KdSetupPciDeviceForDebugging */
         hal_not_implemented, /* KdReleasePciDeviceForDebugging */
-        hal_zero, /* KdGetAcpiTablePhase0 */
+        kd_get_acpi_table_phase0, /* KdGetAcpiTablePhase0 */
         hal_nothing, /* KdCheckPowerButton */
         hal_vector, /* HalVectorToIDTEntry */
         hal_zero, /* KdMapPhysicalMemory64 */
         hal_nothing, /* KdUnmapVirtualAddress */
+#if defined(__x86_64__)
+        kd_get_pci_data_by_offset, /* KdGetPciDataByOffset */
+        kd_set_pci_data_by_offset, /* KdSetPciDataByOffset */
+#else
         nullptr, /* KdGetPciDataByOffset */
         nullptr, /* KdSetPciDataByOffset */
+#endif
         hal_zero, /* HalGetInterruptVectorOverride */
         hal_not_supported, /* HalGetVectorInputOverride */
         hal_not_implemented, /* HalLoadMicrocode */
@@ -263,7 +319,7 @@ HAL_PRIVATE_DISPATCH HalPrivateDispatchTable = {
         hal_not_supported, /* HalStopLastBranchRecord */
         hal_not_implemented, /* HalIommuBlockDevice */
         hal_not_implemented, /* HalIommuUnblockDevice */
-        hal_not_implemented, /* HalGetIommuInterface */
+        IoGetIommuInterface, /* HalGetIommuInterface */
         hal_not_supported, /* HalRequestGenericErrorRecovery */
         hal_not_supported, /* HalTimerQueryHostPerformanceCounter */
         hal_not_supported, /* HalTopologyQueryProcessorRelationships */
@@ -276,10 +332,10 @@ HAL_PRIVATE_DISPATCH HalPrivateDispatchTable = {
         nullptr, /* HalGetHiddenProcessorApicIdByIndex */
         nullptr, /* HalRegisterHiddenProcessorIdleState */
         nullptr, /* HalIommuReportIommuFault */
-        hal_false, /* HalIommuDmaRemappingCapable */
+        hal_iommu_dma_remapping_capable, /* HalIommuDmaRemappingCapable */
         hal_not_supported, /* HalAllocatePmcCounterSetEx */
         hal_not_supported, /* HalStartProfileInterruptEx */
-        hal_not_implemented, /* HalGetIommuInterfaceEx */
+        IoGetIommuInterfaceEx, /* HalGetIommuInterfaceEx */
         hal_nothing, /* HalNotifyIommuDomainPolicyChange */
         hal_false, /* HalPciGetDeviceLocationFromPhysicalAddress */
         hal_nothing, /* HalInvokeSmc */
