@@ -32,6 +32,8 @@ typedef struct MimeMsrVmConfig {
   uint8_t max_virt_bits;
   bool umsr_ok;
   bool enable_pmu;
+  bool emulate_intel_pmu;
+  bool emulate_intel_arch_lbr;
   bool hw_lbr;
   bool intel_arch_lbr;
   bool intel_vmx;
@@ -61,7 +63,14 @@ typedef struct MimeMsrVmConfig {
   bool has_tsc_rate_msr;
   bool mwait_enabled;
   uint32_t intel_pmu_ver;
+  uint32_t intel_pmu_gp_cnt;
+  uint32_t intel_pmu_gp_width;
+  uint32_t intel_pmu_fixed_cnt;
+  uint32_t intel_pmu_fixed_width;
   uint32_t intel_lbr_depth;
+  uint32_t intel_arch_lbr_depth_mask;
+  uint32_t intel_arch_lbr_max_depth;
+  uint32_t intel_arch_lbr_caps_ebx;
   uint64_t arch_caps;
   uint64_t platform_info;
   uint64_t perf_caps;
@@ -105,6 +114,23 @@ typedef struct MimeMsrVcpuState {
   uint64_t lbr_from[32];
   uint64_t lbr_to[32];
   uint64_t lbr_info[32];
+  uint8_t pmu_ver;
+  uint8_t pmu_gp_cnt;
+  uint8_t pmu_gp_width;
+  uint8_t pmu_fixed_cnt;
+  uint8_t pmu_fixed_width;
+  uint8_t arch_lbr_depth_mask;
+  uint8_t arch_lbr_max_depth;
+  uint8_t arch_lbr_caps_ebx;
+  uint64_t pmu_pmc[8];
+  uint64_t pmu_evtsel[8];
+  uint64_t pmu_fixed[4];
+  uint64_t pmu_fixed_ctrl;
+  uint64_t pmu_global_ctrl;
+  uint64_t pmu_global_status;
+  uint64_t pmu_last_tsc;
+  uint64_t arch_lbr_ctl;
+  uint64_t arch_lbr_depth;
   uint64_t mtrr_def_type;
   uint64_t mtrr_var[16];
   uint64_t lstar;
@@ -177,9 +203,10 @@ bool mime_msr_access_pure(const MimeMsrVmConfig *cfg, bool hv_vbs_active,
 bool mime_msr_init_vm(MimeVm *vm, const struct kvm_cpuid2 *cpuid,
                       uint64_t phys_ram, bool umsr_ok, bool enable_pmu,
                       bool intel_vmx, bool intel_waitpkg, bool intel_arch_lbr,
-                      bool host_svm_enabled, bool mwait_enabled);
+                      bool emulate_intel_arch_lbr, bool host_svm_enabled,
+                      bool mwait_enabled);
 
-bool mime_msr_init_vcpu(MimeVcpu *vcpu);
+bool mime_msr_init_vcpu(MimeVcpu *vcpu, const struct kvm_cpuid2 *cpuid);
 void mime_msr_handle(MimeVcpu *vcpu, bool is_write);
 
 #endif

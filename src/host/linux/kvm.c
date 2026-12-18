@@ -74,6 +74,8 @@ static bool g_intel_vmx;
 static bool g_intel_waitpkg;
 static bool g_intel_arch_lbr;
 static bool g_intel_hybrid;
+static bool g_emulate_intel_pmu;
+static bool g_emulate_intel_arch_lbr;
 static bool g_enable_pmu;
 static bool g_xapic;
 static bool g_mwaitx;
@@ -1430,7 +1432,65 @@ static void detect_host_vbs_policy(MimeVm *vm)
   vm->hv_vbs_active = has_uefi && has_sb && has_tpm2 && has_slat;
 }
 
-static bool load_cpuid(MimeVm *vm)
+static void sanitize_intel_pmu_cpuid(uint32_t regs[4])
+{
+  uint32_t ver = regs[0] & 0xFFu;
+  if (ver == 0u) {
+    regs[0] = regs[1] = regs[2] = regs[3] = 0u;
+    return;
+  }
+  if (ver > 5u)
+    ver = 5u;
+  uint32_t gp = (regs[0] >> 8) & 0xFFu;
+  if (gp > 8u)
+    gp = 8u;
+  uint32_t gp_w = (regs[0] >> 16) & 0xFFu;
+  if (gp && gp_w == 0u)
+    gp_w = 48u;
+  if (gp_w > 64u)
+    gp_w = 64u;
+  uint32_t ebx_len = (regs[0] >> 24) & 0xFFu;
+  if (ebx_len > 8u)
+    ebx_len = 8u;
+  regs[0] = ver | (gp << 8) | (gp_w << 16) | (ebx_len << 24);
+  if (ebx_len < 32u)
+    regs[1] &= (1u << ebx_len) - 1u;
+
+  uint32_t fixed = ver >= 2u ? (regs[3] & 0x1Fu) : 0u;
+  if (fixed > 4u)
+    fixed = 4u;
+  uint32_t fixed_w = ver >= 2u ? ((regs[3] >> 5) & 0xFFu) : 0u;
+  if (fixed && fixed_w == 0u)
+    fixed_w = 48u;
+  if (fixed_w > 64u)
+    fixed_w = 64u;
+  uint32_t any_depr = ver >= 5u ? (regs[3] & (1u << 15)) : 0u;
+  regs[3] = fixed | (fixed_w << 5) | any_depr;
+  if (ver >= 5u && fixed > 0u) {
+    uint32_t fmask = (1u << fixed) - 1u;
+    regs[2] &= fmask;
+    if (!regs[2])
+      regs[2] = fmask;
+  }
+  else {
+    regs[2] = 0u;
+  }
+}
+
+static void sanitize_intel_arch_lbr_cpuid(uint32_t regs[4])
+{
+  uint32_t depths = regs[0] & 0x0Fu;
+  if (!depths) {
+    regs[0] = regs[1] = regs[2] = regs[3] = 0u;
+    return;
+  }
+  regs[0] = (regs[0] & 0xC0000000u) | depths;
+  regs[1] &= 0x07u;
+  regs[2] &= 0x07u;
+  regs[3] = 0u;
+}
+
+static bool load_cpuid(MimeVm *vm, bool umsr_ok)
 {
   free(g_cpuid);
   g_cpuid = nullptr;
@@ -1469,6 +1529,8 @@ static bool load_cpuid(MimeVm *vm)
   g_intel_waitpkg = false;
   g_intel_arch_lbr = false;
   g_intel_hybrid = false;
+  g_emulate_intel_pmu = false;
+  g_emulate_intel_arch_lbr = false;
   g_host_svm_enabled = false;
   uint32_t cpu0 = vm->vcpus[0].host_cpu;
 
@@ -1488,10 +1550,10 @@ static bool load_cpuid(MimeVm *vm)
     }
   }
   bool kvm_arch_lbr = false;
-  if (vendor_is_intel()) {
+  if (vendor_is_intel_like()) {
     uint32_t h0[4] = {}, h7[4] = {};
     host_cpuid_pinned(cpu0, 0, 0, h0);
-    if (h0[0] >= 7u) {
+    if (vendor_is_intel() && h0[0] >= 7u) {
       host_cpuid_pinned(cpu0, 7, 0, h7);
       g_intel_hybrid = (h7[3] & (1u << 15)) != 0;
       g_intel_arch_lbr = (h7[3] & (1u << 19)) != 0;
@@ -1504,6 +1566,21 @@ static bool load_cpuid(MimeVm *vm)
           }
         }
       }
+    }
+    if (!g_enable_pmu && umsr_ok && h0[0] >= 0xAu) {
+      uint32_t ha[4] = {};
+      host_cpuid_pinned(cpu0, 0xAu, 0, ha);
+      sanitize_intel_pmu_cpuid(ha);
+      if ((ha[0] & 0xFFu) > 0u)
+        g_emulate_intel_pmu = true;
+    }
+    if (vendor_is_intel() && g_intel_arch_lbr && !kvm_arch_lbr && umsr_ok &&
+        h0[0] >= 0x1Cu) {
+      uint32_t h1c[4] = {};
+      host_cpuid_pinned(cpu0, 0x1Cu, 0, h1c);
+      sanitize_intel_arch_lbr_cpuid(h1c);
+      if (h1c[0] & 0x0Fu)
+        g_emulate_intel_arch_lbr = true;
     }
   }
 
@@ -1532,6 +1609,8 @@ static bool load_cpuid(MimeVm *vm)
       e->edx &= host[3];
     }
     if (vendor_is_amd_like() && e->function == 0x80000026u)
+      continue;
+    if (vendor_is_intel_like() && e->function == 0xAu && g_emulate_intel_pmu)
       continue;
     if (e->function == 0x1Cu && (!vendor_is_intel() || !kvm_arch_lbr))
       continue;
@@ -1563,7 +1642,10 @@ static bool load_cpuid(MimeVm *vm)
         e->ecx |= (1u << 3);
       else
         e->ecx &= ~(1u << 3);
-      if (!g_enable_pmu)
+      if (g_emulate_intel_pmu && vendor_is_intel() &&
+          (host[2] & (1u << 15)))
+        e->ecx |= (1u << 15);
+      else if (!g_enable_pmu)
         e->ecx &= ~(1u << 15);
       if (vm->hv_vbs_active) {
         e->ecx |= (1u << 31);
@@ -1597,7 +1679,9 @@ static bool load_cpuid(MimeVm *vm)
         if (vendor_is_intel()) {
           if (g_intel_hybrid)
             e->edx |= (1u << 15);
-          if (!g_enable_pmu)
+          if (g_emulate_intel_arch_lbr)
+            e->edx |= (1u << 19);
+          else if (!g_enable_pmu)
             e->edx &= ~(1u << 19);
         }
       }
@@ -1736,6 +1820,16 @@ static bool load_cpuid(MimeVm *vm)
   }
 
   if (vendor_is_intel_like()) {
+    if (g_emulate_intel_pmu && max_std[0] >= 0xAu) {
+      host_cpuid_pinned(cpu0, 0xAu, 0, host);
+      sanitize_intel_pmu_cpuid(host);
+      if ((host[0] & 0xFFu) > 0u) {
+        set_leaf(0xAu, 0, false, host[0], host[1], host[2], host[3]);
+        vm->hv_host_pmu = true;
+        if (top_std < 0xAu)
+          top_std = 0xAu;
+      }
+    }
     if (max_std[0] >= 4u) {
       uint32_t max_cores = g_physical_cores ? g_physical_cores : 1u;
       for (uint32_t sub = 0; sub < 16u; sub++) {
@@ -1778,6 +1872,15 @@ static bool load_cpuid(MimeVm *vm)
           set_leaf(0x1Au, 0, false, host[0], host[1], host[2], host[3]);
           if (top_std < 0x1Au)
             top_std = 0x1Au;
+        }
+      }
+      if (g_emulate_intel_arch_lbr && max_std[0] >= 0x1Cu) {
+        host_cpuid_pinned(cpu0, 0x1Cu, 0, host);
+        sanitize_intel_arch_lbr_cpuid(host);
+        if (host[0] & 0x0Fu) {
+          set_leaf(0x1Cu, 0, false, host[0], host[1], host[2], host[3]);
+          if (top_std < 0x1Cu)
+            top_std = 0x1Cu;
         }
       }
       if (max_std[0] >= 0x1Fu) {
@@ -1995,11 +2098,12 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
     if (xsz > (int)sizeof(struct kvm_xsave))
       g_xsave_size = (size_t)xsz;
 #endif
-    if (!load_cpuid(vm))
+    if (!load_cpuid(vm, umsr_ok))
         return false;
     if (!mime_msr_init_vm(vm, g_cpuid, phys_ram, umsr_ok, g_enable_pmu,
                           g_intel_vmx, g_intel_waitpkg, g_intel_arch_lbr,
-                          g_host_svm_enabled, g_mwait_enabled)) {
+                          g_emulate_intel_arch_lbr, g_host_svm_enabled,
+                          g_mwait_enabled)) {
       mime_warn("x86 msr subsystem initialization failed");
     }
     if (!cpuid_has(0x80000001, 3, 26)) {
@@ -2720,6 +2824,18 @@ static bool setup_vcpu(MimeVcpu *vcpu)
           e->edx = h4[3];
         }
       }
+      if (vendor_is_intel_like() && g_emulate_intel_pmu &&
+          e->function == 0xAu) {
+        uint32_t ha[4] = {};
+        host_cpuid_pinned(vcpu->host_cpu, 0xAu, 0, ha);
+        sanitize_intel_pmu_cpuid(ha);
+        if ((ha[0] & 0xFFu) > 0u) {
+          e->eax = ha[0];
+          e->ebx = ha[1];
+          e->ecx = ha[2];
+          e->edx = ha[3];
+        }
+      }
       if (vendor_is_intel() && e->function == 0x1Au) {
         uint32_t h1a[4] = {};
         host_cpuid_pinned(vcpu->host_cpu, 0x1Au, 0, h1a);
@@ -2728,6 +2844,18 @@ static bool setup_vcpu(MimeVcpu *vcpu)
           e->ebx = h1a[1];
           e->ecx = h1a[2];
           e->edx = h1a[3];
+        }
+      }
+      if (vendor_is_intel() && g_emulate_intel_arch_lbr &&
+          e->function == 0x1Cu) {
+        uint32_t h1c[4] = {};
+        host_cpuid_pinned(vcpu->host_cpu, 0x1Cu, 0, h1c);
+        sanitize_intel_arch_lbr_cpuid(h1c);
+        if (h1c[0] & 0x0Fu) {
+          e->eax = h1c[0];
+          e->ebx = h1c[1];
+          e->ecx = h1c[2];
+          e->edx = h1c[3];
         }
       }
       if (vendor_is_amd_like() && e->function == 0x8000001Eu) {
@@ -2746,8 +2874,8 @@ static bool setup_vcpu(MimeVcpu *vcpu)
       }
     }
     int r = ioctl(vcpu->fd, KVM_SET_CPUID2, cpuid);
-    free(cpuid);
     if (r != 0) {
+        free(cpuid);
         mime_error("KVM_SET_CPUID2 failed: %s", strerror(errno));
         return false;
     }
@@ -2769,8 +2897,10 @@ static bool setup_vcpu(MimeVcpu *vcpu)
 #endif
 
     struct kvm_sregs sregs;
-    if (ioctl(vcpu->fd, KVM_GET_SREGS, &sregs) != 0)
+    if (ioctl(vcpu->fd, KVM_GET_SREGS, &sregs) != 0) {
+        free(cpuid);
         return false;
+    }
     set_segment(&sregs.cs, 0x10, 0xB, true);
     set_segment(&sregs.ds, 0x18, 0x3, false);
     sregs.es = sregs.ss = sregs.fs = sregs.gs = sregs.ds;
@@ -2795,11 +2925,14 @@ static bool setup_vcpu(MimeVcpu *vcpu)
     if (!g_xapic)
         sregs.apic_base |= 1ull << 10;
     if (ioctl(vcpu->fd, KVM_SET_SREGS, &sregs) != 0) {
+        free(cpuid);
         mime_error("KVM_SET_SREGS failed: %s", strerror(errno));
         return false;
     }
 
-    return mime_msr_init_vcpu(vcpu);
+    bool msr_ok = mime_msr_init_vcpu(vcpu, cpuid);
+    free(cpuid);
+    return msr_ok;
 }
 
 static void set_entry_regs(MimeVcpu *vcpu, uint64_t pc, uint64_t arg, uint64_t sp)
