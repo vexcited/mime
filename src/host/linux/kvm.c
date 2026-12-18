@@ -73,12 +73,14 @@ static MimeCpuVendor g_vendor;
 static bool g_intel_vmx;
 static bool g_intel_waitpkg;
 static bool g_intel_arch_lbr;
+static bool g_intel_hybrid;
 static bool g_enable_pmu;
 static bool g_xapic;
 static bool g_mwaitx;
 static bool g_mwait_enabled;
 static bool g_host_svm_enabled;
 static uint32_t g_threads_per_core = 1;
+static uint32_t g_physical_cores = 1;
 static uint32_t g_smt_shift;
 static uint32_t g_pkg_shift;
 static volatile bool g_dump_requested;
@@ -1287,6 +1289,7 @@ static void compute_guest_topology(MimeVm *vm)
       max_tpc = core_tpc[c];
   }
   g_threads_per_core = max_tpc;
+  g_physical_cores = num_cores ? num_cores : 1u;
   g_smt_shift = 0;
   while ((1u << g_smt_shift) < max_tpc && g_smt_shift < 4u)
     g_smt_shift++;
@@ -1465,7 +1468,9 @@ static bool load_cpuid(MimeVm *vm)
   g_intel_vmx = false;
   g_intel_waitpkg = false;
   g_intel_arch_lbr = false;
+  g_intel_hybrid = false;
   g_host_svm_enabled = false;
+  uint32_t cpu0 = vm->vcpus[0].host_cpu;
 
   uint32_t host[4] = {};
   if (vendor_is_amd_like() && !vm->hv_vbs_active) {
@@ -1485,9 +1490,10 @@ static bool load_cpuid(MimeVm *vm)
   bool kvm_arch_lbr = false;
   if (vendor_is_intel()) {
     uint32_t h0[4] = {}, h7[4] = {};
-    host_cpuid(0, 0, h0);
+    host_cpuid_pinned(cpu0, 0, 0, h0);
     if (h0[0] >= 7u) {
-      host_cpuid(7, 0, h7);
+      host_cpuid_pinned(cpu0, 7, 0, h7);
+      g_intel_hybrid = (h7[3] & (1u << 15)) != 0;
       g_intel_arch_lbr = (h7[3] & (1u << 19)) != 0;
       if (g_intel_arch_lbr && g_enable_pmu) {
         for (uint32_t j = 0; j < g_cpuid->nent; j++) {
@@ -1534,7 +1540,7 @@ static bool load_cpuid(MimeVm *vm)
       e->eax = host[0];
     }
     if (e->function == 1u) {
-      host_cpuid(1, 0, host);
+      host_cpuid_pinned(cpu0, 1, 0, host);
       uint32_t max_logical = 1u << g_pkg_shift;
       if (max_logical < vm->vcpu_count)
         max_logical = vm->vcpu_count;
@@ -1579,7 +1585,7 @@ static bool load_cpuid(MimeVm *vm)
       e->ecx |= host[2] & 1u;
     }
     if (e->function == 7u) {
-      host_cpuid(7, e->index, host);
+      host_cpuid_pinned(cpu0, 7, e->index, host);
       if (e->index == 0)
         e->eax = host[0] < e->eax ? host[0] : e->eax;
       e->ebx &= host[1];
@@ -1588,8 +1594,12 @@ static bool load_cpuid(MimeVm *vm)
       if (e->index == 0) {
         e->ecx &= ~(1u << 5);
         g_intel_waitpkg = false;
-        if (vendor_is_intel() && !g_enable_pmu)
-          e->edx &= ~(1u << 19);
+        if (vendor_is_intel()) {
+          if (g_intel_hybrid)
+            e->edx |= (1u << 15);
+          if (!g_enable_pmu)
+            e->edx &= ~(1u << 19);
+        }
       }
     }
     if (vendor_is_intel_like() && e->function == 0xAu) {
@@ -1607,7 +1617,7 @@ static bool load_cpuid(MimeVm *vm)
       }
     }
     if (vendor_is_intel() && e->function == 0x1Cu && kvm_arch_lbr) {
-      host_cpuid(0x1Cu, 0, host);
+      host_cpuid_pinned(cpu0, 0x1Cu, 0, host);
       e->eax &= host[0];
       e->ebx &= host[1];
       e->ecx &= host[2];
@@ -1716,7 +1726,7 @@ static bool load_cpuid(MimeVm *vm)
   g_cpuid->nent = out;
 
   uint32_t max_std[4] = {};
-  host_cpuid(0, 0, max_std);
+  host_cpuid_pinned(cpu0, 0, 0, max_std);
   if (max_std[0] >= 0xBu) {
     set_leaf(0xB, 0, true, g_smt_shift, g_threads_per_core, (1u << 8) | 0u, 0);
     set_leaf(0xB, 1, true, g_pkg_shift, vm->vcpu_count, (2u << 8) | 1u, 0);
@@ -1727,12 +1737,9 @@ static bool load_cpuid(MimeVm *vm)
 
   if (vendor_is_intel_like()) {
     if (max_std[0] >= 4u) {
-      uint32_t tpc = g_threads_per_core ? g_threads_per_core : 1u;
-      uint32_t max_cores = vm->vcpu_count / tpc;
-      if (!max_cores)
-        max_cores = 1;
+      uint32_t max_cores = g_physical_cores ? g_physical_cores : 1u;
       for (uint32_t sub = 0; sub < 16u; sub++) {
-        host_cpuid_pinned(vm->vcpus[0].host_cpu, 4, sub, host);
+        host_cpuid_pinned(cpu0, 4, sub, host);
         if ((host[0] & 0x1Fu) == 0) {
           set_leaf(4, sub, true, 0, 0, 0, 0);
           break;
@@ -1749,7 +1756,7 @@ static bool load_cpuid(MimeVm *vm)
       }
     }
     if (max_std[0] >= 0x15u) {
-      host_cpuid(0x15u, 0, host);
+      host_cpuid_pinned(cpu0, 0x15u, 0, host);
       if (host[0] || host[1] || host[2]) {
         set_leaf(0x15u, 0, false, host[0], host[1], host[2], host[3]);
         if (top_std < 0x15u)
@@ -1757,7 +1764,7 @@ static bool load_cpuid(MimeVm *vm)
       }
     }
     if (max_std[0] >= 0x16u) {
-      host_cpuid(0x16u, 0, host);
+      host_cpuid_pinned(cpu0, 0x16u, 0, host);
       if (host[0] || host[1] || host[2]) {
         set_leaf(0x16u, 0, false, host[0], host[1], host[2], host[3]);
         if (top_std < 0x16u)
@@ -1766,7 +1773,7 @@ static bool load_cpuid(MimeVm *vm)
     }
     if (vendor_is_intel()) {
       if (max_std[0] >= 0x1Au) {
-        host_cpuid_pinned(vm->vcpus[0].host_cpu, 0x1Au, 0, host);
+        host_cpuid_pinned(cpu0, 0x1Au, 0, host);
         if (host[0]) {
           set_leaf(0x1Au, 0, false, host[0], host[1], host[2], host[3]);
           if (top_std < 0x1Au)
@@ -2674,10 +2681,7 @@ static bool setup_vcpu(MimeVcpu *vcpu)
 {
     MimeVm *vm = vcpu->vm;
     uint32_t tpc = vcpu->threads_per_core ? vcpu->threads_per_core : 1u;
-    uint32_t pkg_tpc = g_threads_per_core ? g_threads_per_core : 1u;
-    uint32_t max_cores = vm->vcpu_count / pkg_tpc;
-    if (!max_cores)
-      max_cores = 1;
+    uint32_t max_cores = g_physical_cores ? g_physical_cores : 1u;
     struct kvm_cpuid2 *cpuid = calloc(1, sizeof(*cpuid) + g_cpuid->nent * sizeof(struct kvm_cpuid_entry2));
     memcpy(cpuid, g_cpuid, sizeof(*cpuid) + g_cpuid->nent * sizeof(struct kvm_cpuid_entry2));
     for (uint32_t i = 0; i < cpuid->nent; i++) {
@@ -4293,7 +4297,9 @@ static void *vcpu_main(void *arg)
     mime_set_thread_name("mime-vcpu");
     long online = sysconf(_SC_NPROCESSORS_ONLN);
     const char *pin_env = getenv("MIME_PIN_VCPUS");
-    if (((pin_env && pin_env[0] == '1') ||
+    bool pin_off = pin_env && pin_env[0] == '0';
+    if (!pin_off &&
+        ((pin_env && pin_env[0] == '1') || g_intel_hybrid ||
          (online > 0 && vm->vcpu_count < (uint32_t)online)) &&
         vcpu->host_cpu < (uint32_t)CPU_SETSIZE) {
         cpu_set_t pin;
