@@ -592,3 +592,825 @@ DWORD AliasMemberName(const BYTE *sid, PWSTR name, DWORD chars, DWORD *use)
     LocalFree(text);
     return n;
 }
+
+#define RPC_S_SERVER_UNAVAILABLE_ 1722
+#define APE_AT_ID_NOT_FOUND_ 3806
+
+NETAPI NET_API_STATUS WINAPI I_NetDfsGetVersion(LPWSTR server, LPDWORD version)
+{
+  if (!version)
+    return ERROR_INVALID_PARAMETER;
+  *version = 0;
+  return local_server(server) ? RPC_S_SERVER_UNAVAILABLE_ : ERROR_BAD_NETPATH;
+}
+
+NETAPI NET_API_STATUS WINAPI I_NetDfsIsThisADomainName(LPWSTR domain_name)
+{
+  if (!domain_name || !*domain_name)
+    return ERROR_INVALID_PARAMETER;
+  return ERROR_NOT_FOUND;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsAdd(
+  LPWSTR dfs_entry_path, LPWSTR server_name, LPWSTR share_name,
+  LPWSTR comment, DWORD flags)
+{
+  if (!dfs_entry_path || !server_name || !share_name)
+    return ERROR_INVALID_PARAMETER;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsAddFtRoot(
+  LPWSTR server_name, LPWSTR root_share, LPWSTR ft_dfs_name, LPWSTR comment,
+  DWORD flags)
+{
+  if (!server_name || !root_share || !ft_dfs_name)
+    return ERROR_INVALID_PARAMETER;
+  return local_server(server_name) ? RPC_S_SERVER_UNAVAILABLE_
+                                   : ERROR_BAD_NETPATH;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsAddRootTarget(
+  LPWSTR dfs_path, LPWSTR target_path, ULONG major_version, LPWSTR comment,
+  ULONG flags)
+{
+  if (!dfs_path)
+    return ERROR_INVALID_PARAMETER;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsAddStdRoot(
+  LPWSTR server_name, LPWSTR root_share, LPWSTR comment, DWORD flags)
+{
+  if (!server_name || !root_share)
+    return ERROR_INVALID_PARAMETER;
+  return local_server(server_name) ? RPC_S_SERVER_UNAVAILABLE_
+                                   : ERROR_BAD_NETPATH;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsAddStdRootForced(
+  LPWSTR server_name, LPWSTR root_share, LPWSTR comment, LPWSTR store)
+{
+  if (!server_name || !root_share || !store)
+    return ERROR_INVALID_PARAMETER;
+  return local_server(server_name) ? RPC_S_SERVER_UNAVAILABLE_
+                                   : ERROR_BAD_NETPATH;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsGetClientInfo(
+  LPWSTR dfs_entry_path, LPWSTR server_name, LPWSTR share_name, DWORD level,
+  LPBYTE *buffer)
+{
+  if (!buffer || !dfs_entry_path)
+    return ERROR_INVALID_PARAMETER;
+  *buffer = nullptr;
+  if (level < 1 || level > 4)
+    return ERROR_INVALID_LEVEL;
+  return ERROR_NOT_FOUND;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsGetDcAddress(
+  LPWSTR server_name, LPWSTR *dc_ip_address, PBOOLEAN is_root, PULONG timeout)
+{
+  if (dc_ip_address)
+    *dc_ip_address = nullptr;
+  if (is_root)
+    *is_root = FALSE;
+  if (timeout)
+    *timeout = 0;
+  if (!server_name || !dc_ip_address || !is_root || !timeout)
+    return ERROR_INVALID_PARAMETER;
+  return local_server(server_name) ? RPC_S_SERVER_UNAVAILABLE_
+                                   : ERROR_BAD_NETPATH;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsGetFtContainerSecurity(
+  LPWSTR domain_name, DWORD sec_info, PVOID *pp_sd,
+  LPDWORD sd_length)
+{
+  if (pp_sd)
+    *pp_sd = nullptr;
+  if (sd_length)
+    *sd_length = 0;
+  if (!domain_name || !pp_sd || !sd_length)
+    return ERROR_INVALID_PARAMETER;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsGetInfo(
+  LPWSTR dfs_entry_path, LPWSTR server_name, LPWSTR share_name, DWORD level,
+  LPBYTE *buffer)
+{
+  if (!buffer || !dfs_entry_path)
+    return ERROR_INVALID_PARAMETER;
+  *buffer = nullptr;
+  if ((level < 1 || level > 9) && level != 50 && level != 100 && level != 150)
+    return ERROR_INVALID_LEVEL;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsGetSecurity(
+  LPWSTR dfs_entry_path, DWORD sec_info, PVOID *pp_sd,
+  LPDWORD sd_length)
+{
+  if (pp_sd)
+    *pp_sd = nullptr;
+  if (sd_length)
+    *sd_length = 0;
+  if (!dfs_entry_path || !pp_sd || !sd_length)
+    return ERROR_INVALID_PARAMETER;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsGetStdContainerSecurity(
+  LPWSTR machine_name, DWORD sec_info, PVOID *pp_sd,
+  LPDWORD sd_length)
+{
+  if (pp_sd)
+    *pp_sd = nullptr;
+  if (sd_length)
+    *sd_length = 0;
+  if (!machine_name || !pp_sd || !sd_length)
+    return ERROR_INVALID_PARAMETER;
+  return local_server(machine_name) ? RPC_S_SERVER_UNAVAILABLE_
+                                    : ERROR_BAD_NETPATH;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsGetSupportedNamespaceVersion(
+  DWORD origin, PWSTR name, PVOID *version_info)
+{
+  if (!version_info)
+    return ERROR_INVALID_PARAMETER;
+  *version_info = nullptr;
+  if (origin > 2 || !name || !*name)
+    return ERROR_INVALID_PARAMETER;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsManagerGetConfigInfo(
+  LPWSTR server_name, LPWSTR local_volume_entry_path, GUID *id_local_volume,
+  DWORD relation_info_size, PVOID relation_info, PVOID *config_info,
+  LPDWORD flags)
+{
+  if (config_info)
+    *config_info = nullptr;
+  if (!server_name)
+    return ERROR_INVALID_PARAMETER;
+  return local_server(server_name) ? RPC_S_SERVER_UNAVAILABLE_
+                                   : ERROR_BAD_NETPATH;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsManagerInitialize(
+  LPWSTR server_name, DWORD flags)
+{
+  if (!server_name)
+    return ERROR_INVALID_PARAMETER;
+  return local_server(server_name) ? RPC_S_SERVER_UNAVAILABLE_
+                                   : ERROR_BAD_NETPATH;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsManagerSendSiteInfo(
+  LPWSTR server_name, LPWSTR site_name, PVOID site_info)
+{
+  if (!server_name)
+    return ERROR_INVALID_PARAMETER;
+  return local_server(server_name) ? RPC_S_SERVER_UNAVAILABLE_
+                                   : ERROR_BAD_NETPATH;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsMove(
+  LPWSTR old_dfs_entry_path, LPWSTR new_dfs_entry_path, ULONG flags)
+{
+  if (!old_dfs_entry_path || !new_dfs_entry_path)
+    return ERROR_INVALID_PARAMETER;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsRemove(
+  LPWSTR dfs_entry_path, LPWSTR server_name, LPWSTR share_name)
+{
+  if (!dfs_entry_path)
+    return ERROR_INVALID_PARAMETER;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsRemoveFtRoot(
+  LPWSTR server_name, LPWSTR root_share, LPWSTR ft_dfs_name, DWORD flags)
+{
+  if (!server_name || !root_share || !ft_dfs_name)
+    return ERROR_INVALID_PARAMETER;
+  return local_server(server_name) ? RPC_S_SERVER_UNAVAILABLE_
+                                   : ERROR_BAD_NETPATH;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsRemoveFtRootForced(
+  LPWSTR domain_name, LPWSTR server_name, LPWSTR root_share,
+  LPWSTR ft_dfs_name, DWORD flags)
+{
+  if (!domain_name || !server_name || !root_share || !ft_dfs_name)
+    return ERROR_INVALID_PARAMETER;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsRemoveRootTarget(
+  LPWSTR dfs_path, LPWSTR target_path, ULONG flags)
+{
+  if (!dfs_path)
+    return ERROR_INVALID_PARAMETER;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsRemoveStdRoot(
+  LPWSTR server_name, LPWSTR root_share, DWORD flags)
+{
+  if (!server_name || !root_share)
+    return ERROR_INVALID_PARAMETER;
+  return local_server(server_name) ? RPC_S_SERVER_UNAVAILABLE_
+                                   : ERROR_BAD_NETPATH;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsRename(LPWSTR path, LPWSTR new_path)
+{
+  if (!path || !new_path)
+    return ERROR_INVALID_PARAMETER;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsSetClientInfo(
+  LPWSTR dfs_entry_path, LPWSTR server_name, LPWSTR share_name, DWORD level,
+  LPBYTE buffer)
+{
+  if (!dfs_entry_path || !buffer)
+    return ERROR_INVALID_PARAMETER;
+  if (level != 101 && level != 102)
+    return ERROR_INVALID_LEVEL;
+  return ERROR_NOT_FOUND;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsSetFtContainerSecurity(
+  LPWSTR domain_name, DWORD sec_info, PVOID sd)
+{
+  if (!domain_name || !sd)
+    return ERROR_INVALID_PARAMETER;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsSetInfo(
+  LPWSTR dfs_entry_path, LPWSTR server_name, LPWSTR share_name, DWORD level,
+  LPBYTE buffer)
+{
+  if (!dfs_entry_path || !buffer)
+    return ERROR_INVALID_PARAMETER;
+  if (level < 100 || level > 107)
+    return ERROR_INVALID_LEVEL;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsSetSecurity(
+  LPWSTR dfs_entry_path, DWORD sec_info, PVOID sd)
+{
+  if (!dfs_entry_path || !sd)
+    return ERROR_INVALID_PARAMETER;
+  return RPC_S_SERVER_UNAVAILABLE_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetDfsSetStdContainerSecurity(
+  LPWSTR machine_name, DWORD sec_info, PVOID sd)
+{
+  if (!machine_name || !sd)
+    return ERROR_INVALID_PARAMETER;
+  return local_server(machine_name) ? RPC_S_SERVER_UNAVAILABLE_
+                                    : ERROR_BAD_NETPATH;
+}
+
+NETAPI DWORD WINAPI DavAddConnection(
+  HANDLE *connection_handle, LPCWSTR remote_name, LPCWSTR user_name,
+  LPCWSTR password, PBYTE client_cert, DWORD cert_size)
+{
+  if (connection_handle)
+    *connection_handle = nullptr;
+  if (!connection_handle || !remote_name || !*remote_name)
+    return ERROR_INVALID_PARAMETER;
+  return ERROR_BAD_NETPATH;
+}
+
+NETAPI DWORD WINAPI DavDeleteConnection(HANDLE connection_handle)
+{
+  if (!connection_handle || connection_handle == INVALID_HANDLE_VALUE)
+    return ERROR_INVALID_HANDLE;
+  return ERROR_SUCCESS;
+}
+
+NETAPI DWORD WINAPI DavFlushFile(HANDLE file_handle)
+{
+  if (!file_handle || file_handle == INVALID_HANDLE_VALUE)
+    return ERROR_INVALID_HANDLE;
+  return FlushFileBuffers(file_handle) ? ERROR_SUCCESS : GetLastError();
+}
+
+NETAPI DWORD WINAPI DavGetExtendedError(
+  HANDLE file_handle, DWORD *ext_error, LPWSTR ext_error_string,
+  DWORD *c_ch_size)
+{
+  if (!ext_error || !c_ch_size)
+    return ERROR_INVALID_PARAMETER;
+  *ext_error = 0;
+  if (!ext_error_string || *c_ch_size < 1) {
+    *c_ch_size = 1;
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
+  ext_error_string[0] = 0;
+  *c_ch_size = 1;
+  return ERROR_SUCCESS;
+}
+
+NETAPI DWORD WINAPI DavGetHTTPFromUNCPath(
+  LPCWSTR unc_path, LPWSTR http_path, LPDWORD lp_size)
+{
+  if (!unc_path || !lp_size)
+    return ERROR_INVALID_PARAMETER;
+  if (unc_path[0] != L'\\' || unc_path[1] != L'\\')
+    return ERROR_INVALID_PARAMETER;
+
+  const WCHAR *p = unc_path + 2;
+  const WCHAR *slash = wcschr(p, L'\\');
+  SIZE_T host_seg_len = slash ? (SIZE_T)(slash - p) : wcslen(p);
+  if (!host_seg_len || host_seg_len >= 260)
+    return ERROR_INVALID_PARAMETER;
+
+  WCHAR host_seg[260];
+  memcpy(host_seg, p, host_seg_len * sizeof(WCHAR));
+  host_seg[host_seg_len] = 0;
+
+  BOOL ssl = FALSE;
+  WCHAR port[16] = {};
+  WCHAR *at = wcschr(host_seg, L'@');
+  if (at) {
+    *at = 0;
+    WCHAR *tok = at + 1;
+    while (tok && *tok) {
+      WCHAR *next = wcschr(tok, L'@');
+      if (next)
+        *next = 0;
+      if (!_wcsicmp(tok, L"SSL")) {
+        ssl = TRUE;
+      }
+      else if (tok[0] >= L'0' && tok[0] <= L'9') {
+        SIZE_T plen = wcslen(tok);
+        if (plen < RTL_NUMBER_OF(port))
+          memcpy(port, tok, (plen + 1) * sizeof(WCHAR));
+      }
+      tok = next ? next + 1 : nullptr;
+    }
+  }
+
+  if (!host_seg[0])
+    return ERROR_INVALID_PARAMETER;
+
+  const WCHAR *rest = slash ? slash : L"";
+  if (!_wcsnicmp(rest, L"\\DavWWWRoot", 11) &&
+      (rest[11] == 0 || rest[11] == L'\\'))
+    rest += 11;
+
+  WCHAR out[1024];
+  int pos = _snwprintf(out, RTL_NUMBER_OF(out), L"%ls://%ls%ls%ls",
+                       ssl ? L"https" : L"http", host_seg,
+                       port[0] ? L":" : L"", port);
+  if (pos < 0 || (SIZE_T)pos >= RTL_NUMBER_OF(out))
+    return ERROR_INSUFFICIENT_BUFFER;
+
+  SIZE_T out_idx = (SIZE_T)pos;
+  for (const WCHAR *q = rest; *q; q++) {
+    if (out_idx + 1 >= RTL_NUMBER_OF(out))
+      return ERROR_INSUFFICIENT_BUFFER;
+    out[out_idx++] = (*q == L'\\') ? L'/' : *q;
+  }
+  out[out_idx] = 0;
+
+  DWORD needed = (DWORD)(out_idx + 1);
+  if (!http_path || *lp_size < needed) {
+    *lp_size = needed;
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
+
+  memcpy(http_path, out, needed * sizeof(WCHAR));
+  *lp_size = needed;
+  return ERROR_SUCCESS;
+}
+
+NETAPI DWORD WINAPI DavGetUNCFromHTTPPath(
+  LPCWSTR http_path, LPWSTR unc_path, LPDWORD lp_size)
+{
+  if (!http_path || !lp_size)
+    return ERROR_INVALID_PARAMETER;
+
+  BOOL ssl = FALSE;
+  const WCHAR *p = nullptr;
+  if (!_wcsnicmp(http_path, L"https://", 8)) {
+    ssl = TRUE;
+    p = http_path + 8;
+  }
+  else if (!_wcsnicmp(http_path, L"http://", 7)) {
+    p = http_path + 7;
+  }
+  else {
+    return ERROR_INVALID_PARAMETER;
+  }
+
+  const WCHAR *slash = wcschr(p, L'/');
+  SIZE_T auth_len = slash ? (SIZE_T)(slash - p) : wcslen(p);
+  if (!auth_len || auth_len >= 260)
+    return ERROR_INVALID_PARAMETER;
+
+  WCHAR host[260];
+  memcpy(host, p, auth_len * sizeof(WCHAR));
+  host[auth_len] = 0;
+
+  WCHAR port[16] = {};
+  WCHAR *colon = wcsrchr(host, L':');
+  if (colon && !wcschr(colon, L']')) {
+    *colon = 0;
+    SIZE_T plen = wcslen(colon + 1);
+    if (plen && plen < RTL_NUMBER_OF(port)) {
+      BOOL default_port = (ssl && !_wcsicmp(colon + 1, L"443")) ||
+                          (!ssl && !_wcsicmp(colon + 1, L"80"));
+      if (!default_port)
+        memcpy(port, colon + 1, (plen + 1) * sizeof(WCHAR));
+    }
+  }
+
+  if (!host[0])
+    return ERROR_INVALID_PARAMETER;
+
+  WCHAR out[1024];
+  int pos = _snwprintf(out, RTL_NUMBER_OF(out), L"\\\\%ls%ls%ls%ls\\DavWWWRoot",
+                       host, ssl ? L"@SSL" : L"", port[0] ? L"@" : L"", port);
+  if (pos < 0 || (SIZE_T)pos >= RTL_NUMBER_OF(out))
+    return ERROR_INSUFFICIENT_BUFFER;
+
+  SIZE_T out_idx = (SIZE_T)pos;
+  if (slash) {
+    for (const WCHAR *q = slash; *q; q++) {
+      if (out_idx + 1 >= RTL_NUMBER_OF(out))
+        return ERROR_INSUFFICIENT_BUFFER;
+      out[out_idx++] = (*q == L'/') ? L'\\' : *q;
+    }
+  }
+  out[out_idx] = 0;
+
+  DWORD needed = (DWORD)(out_idx + 1);
+  if (!unc_path || *lp_size < needed) {
+    *lp_size = needed;
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
+
+  memcpy(unc_path, out, needed * sizeof(WCHAR));
+  *lp_size = needed;
+  return ERROR_SUCCESS;
+}
+
+#define MAX_AT_JOBS 64
+
+typedef struct AT_INFO_ {
+  DWORD_PTR JobTime;
+  DWORD DaysOfMonth;
+  UCHAR DaysOfWeek;
+  UCHAR Flags;
+  LPWSTR Command;
+} AT_INFO_;
+
+typedef struct AT_ENUM_ {
+  DWORD JobId;
+  DWORD_PTR JobTime;
+  DWORD DaysOfMonth;
+  UCHAR DaysOfWeek;
+  UCHAR Flags;
+  LPWSTR Command;
+} AT_ENUM_;
+
+typedef struct AT_JOB_SLOT {
+  BOOL Used;
+  DWORD JobId;
+  DWORD_PTR JobTime;
+  DWORD DaysOfMonth;
+  UCHAR DaysOfWeek;
+  UCHAR Flags;
+  WCHAR Command[260];
+} AT_JOB_SLOT;
+
+static SRWLOCK g_at_lock = SRWLOCK_INIT;
+static AT_JOB_SLOT g_at_jobs[MAX_AT_JOBS];
+static DWORD g_at_next_id = 1;
+
+NETAPI NET_API_STATUS WINAPI NetScheduleJobAdd(
+  LPCWSTR server, LPBYTE buffer, LPDWORD job_id)
+{
+  if (!buffer || !job_id)
+    return ERROR_INVALID_PARAMETER;
+  *job_id = 0;
+  if (!local_server(server))
+    return ERROR_BAD_NETPATH;
+
+  const AT_INFO_ *info = (const AT_INFO_ *)buffer;
+  if (!info->Command || !*info->Command)
+    return ERROR_INVALID_PARAMETER;
+  SIZE_T cmd_len = wcslen(info->Command);
+  if (cmd_len >= RTL_NUMBER_OF(g_at_jobs[0].Command))
+    return ERROR_INVALID_PARAMETER;
+
+  AcquireSRWLockExclusive(&g_at_lock);
+  int slot = -1;
+  for (int i = 0; i < MAX_AT_JOBS; i++) {
+    if (!g_at_jobs[i].Used) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    ReleaseSRWLockExclusive(&g_at_lock);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+
+  DWORD id = g_at_next_id++;
+  g_at_jobs[slot].Used = TRUE;
+  g_at_jobs[slot].JobId = id;
+  g_at_jobs[slot].JobTime = info->JobTime;
+  g_at_jobs[slot].DaysOfMonth = info->DaysOfMonth;
+  g_at_jobs[slot].DaysOfWeek = info->DaysOfWeek;
+  g_at_jobs[slot].Flags = info->Flags;
+  memcpy(g_at_jobs[slot].Command, info->Command, (cmd_len + 1) * sizeof(WCHAR));
+  ReleaseSRWLockExclusive(&g_at_lock);
+
+  *job_id = id;
+  return NERR_Success;
+}
+
+NETAPI NET_API_STATUS WINAPI NetScheduleJobDel(
+  LPCWSTR server, DWORD min_job_id, DWORD max_job_id)
+{
+  if (min_job_id > max_job_id)
+    return ERROR_INVALID_PARAMETER;
+  if (!local_server(server))
+    return ERROR_BAD_NETPATH;
+
+  BOOL removed = FALSE;
+  AcquireSRWLockExclusive(&g_at_lock);
+  for (int i = 0; i < MAX_AT_JOBS; i++) {
+    if (g_at_jobs[i].Used && g_at_jobs[i].JobId >= min_job_id &&
+        g_at_jobs[i].JobId <= max_job_id) {
+      g_at_jobs[i].Used = FALSE;
+      g_at_jobs[i].Command[0] = 0;
+      removed = TRUE;
+    }
+  }
+  ReleaseSRWLockExclusive(&g_at_lock);
+
+  return removed ? NERR_Success : APE_AT_ID_NOT_FOUND_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetScheduleJobEnum(
+  LPCWSTR server, LPBYTE *buffer, DWORD pref_max_len, LPDWORD entries_read,
+  LPDWORD total_entries, LPDWORD resume_handle)
+{
+  if (!buffer || !entries_read || !total_entries)
+    return ERROR_INVALID_PARAMETER;
+  *buffer = nullptr;
+  *entries_read = 0;
+  *total_entries = 0;
+  if (!local_server(server))
+    return ERROR_BAD_NETPATH;
+
+  AcquireSRWLockShared(&g_at_lock);
+  DWORD count = 0;
+  SIZE_T str_bytes = 0;
+  for (int i = 0; i < MAX_AT_JOBS; i++) {
+    if (g_at_jobs[i].Used) {
+      count++;
+      str_bytes += (wcslen(g_at_jobs[i].Command) + 1) * sizeof(WCHAR);
+    }
+  }
+
+  if (!count) {
+    ReleaseSRWLockShared(&g_at_lock);
+    return NERR_Success;
+  }
+
+  SIZE_T fixed = count * sizeof(AT_ENUM_);
+  BYTE *out = nullptr;
+  NET_API_STATUS st = NetApiBufferAllocate((DWORD)(fixed + str_bytes),
+                                           (LPVOID *)&out);
+  if (st != NERR_Success) {
+    ReleaseSRWLockShared(&g_at_lock);
+    return st;
+  }
+
+  AT_ENUM_ *arr = (AT_ENUM_ *)out;
+  BYTE *cur = out + fixed;
+  DWORD idx = 0;
+  for (int i = 0; i < MAX_AT_JOBS; i++) {
+    if (g_at_jobs[i].Used) {
+      SIZE_T n = (wcslen(g_at_jobs[i].Command) + 1) * sizeof(WCHAR);
+      memcpy(cur, g_at_jobs[i].Command, n);
+      arr[idx++] = (AT_ENUM_){
+        .JobId = g_at_jobs[i].JobId,
+        .JobTime = g_at_jobs[i].JobTime,
+        .DaysOfMonth = g_at_jobs[i].DaysOfMonth,
+        .DaysOfWeek = g_at_jobs[i].DaysOfWeek,
+        .Flags = g_at_jobs[i].Flags,
+        .Command = (LPWSTR)cur,
+      };
+      cur += n;
+    }
+  }
+  ReleaseSRWLockShared(&g_at_lock);
+
+  *buffer = out;
+  *entries_read = count;
+  *total_entries = count;
+  if (resume_handle)
+    *resume_handle = 0;
+  return NERR_Success;
+}
+
+NETAPI NET_API_STATUS WINAPI NetScheduleJobGetInfo(
+  LPCWSTR server, DWORD job_id, LPBYTE *buffer)
+{
+  if (!buffer)
+    return ERROR_INVALID_PARAMETER;
+  *buffer = nullptr;
+  if (!local_server(server))
+    return ERROR_BAD_NETPATH;
+
+  AcquireSRWLockShared(&g_at_lock);
+  for (int i = 0; i < MAX_AT_JOBS; i++) {
+    if (g_at_jobs[i].Used && g_at_jobs[i].JobId == job_id) {
+      SIZE_T n = (wcslen(g_at_jobs[i].Command) + 1) * sizeof(WCHAR);
+      BYTE *out = nullptr;
+      NET_API_STATUS st = NetApiBufferAllocate((DWORD)(sizeof(AT_INFO_) + n),
+                                               (LPVOID *)&out);
+      if (st != NERR_Success) {
+        ReleaseSRWLockShared(&g_at_lock);
+        return st;
+      }
+      LPWSTR cmd = (LPWSTR)(out + sizeof(AT_INFO_));
+      memcpy(cmd, g_at_jobs[i].Command, n);
+      *(AT_INFO_ *)out = (AT_INFO_){
+        .JobTime = g_at_jobs[i].JobTime,
+        .DaysOfMonth = g_at_jobs[i].DaysOfMonth,
+        .DaysOfWeek = g_at_jobs[i].DaysOfWeek,
+        .Flags = g_at_jobs[i].Flags,
+        .Command = cmd,
+      };
+      ReleaseSRWLockShared(&g_at_lock);
+      *buffer = out;
+      return NERR_Success;
+    }
+  }
+  ReleaseSRWLockShared(&g_at_lock);
+  return APE_AT_ID_NOT_FOUND_;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplExportDirAdd(
+  LPCWSTR server, DWORD level, const LPBYTE buf, LPDWORD parm_err)
+{
+  if (parm_err)
+    *parm_err = 0;
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplExportDirDel(
+  LPCWSTR server, LPCWSTR dirname)
+{
+  (void)server;
+  if (!dirname || !*dirname) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplExportDirEnum(
+  LPCWSTR server, DWORD level, LPBYTE *bufptr, DWORD pref_max_len,
+  LPDWORD entries_read, LPDWORD total_entries, LPDWORD resume_handle)
+{
+  if (bufptr)
+    *bufptr = nullptr;
+  if (entries_read)
+    *entries_read = 0;
+  if (total_entries)
+    *total_entries = 0;
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplExportDirGetInfo(
+  LPCWSTR server, LPCWSTR dirname, DWORD level, LPBYTE *bufptr)
+{
+  if (bufptr)
+    *bufptr = nullptr;
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplExportDirLock(
+  LPCWSTR server, LPCWSTR dirname)
+{
+  (void)server;
+  if (!dirname || !*dirname) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplExportDirSetInfo(
+  LPCWSTR server, LPCWSTR dirname, DWORD level, const LPBYTE buf,
+  LPDWORD parm_err)
+{
+  if (parm_err)
+    *parm_err = 0;
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplExportDirUnlock(
+  LPCWSTR server, LPCWSTR dirname, DWORD unlock_force)
+{
+  (void)server;
+  (void)unlock_force;
+  if (!dirname || !*dirname) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplGetInfo(
+  LPCWSTR server, DWORD level, LPBYTE *bufptr)
+{
+  if (bufptr)
+    *bufptr = nullptr;
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplSetInfo(
+  LPCWSTR server, DWORD level, const LPBYTE buf, LPDWORD parm_err)
+{
+  if (parm_err)
+    *parm_err = 0;
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplImportDirAdd(
+  LPCWSTR server, DWORD level, const LPBYTE buf, LPDWORD parm_err)
+{
+  if (parm_err)
+    *parm_err = 0;
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplImportDirDel(
+  LPCWSTR server, LPCWSTR dirname)
+{
+  (void)server;
+  if (!dirname || !*dirname) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplImportDirEnum(
+  LPCWSTR server, DWORD level, LPBYTE *bufptr, DWORD pref_max_len,
+  LPDWORD entries_read, LPDWORD total_entries, LPDWORD resume_handle)
+{
+  if (bufptr)
+    *bufptr = nullptr;
+  if (entries_read)
+    *entries_read = 0;
+  if (total_entries)
+    *total_entries = 0;
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplImportDirGetInfo(
+  LPCWSTR server, LPCWSTR dirname, DWORD level, LPBYTE *bufptr)
+{
+  if (bufptr)
+    *bufptr = nullptr;
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplImportDirLock(
+  LPCWSTR server, LPCWSTR dirname)
+{
+  (void)server;
+  if (!dirname || !*dirname) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  return ERROR_NOT_SUPPORTED;
+}
+
+NETAPI NET_API_STATUS WINAPI NetReplImportDirUnlock(
+  LPCWSTR server, LPCWSTR dirname, DWORD unlock_force)
+{
+  (void)server;
+  (void)unlock_force;
+  if (!dirname || !*dirname) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  return ERROR_NOT_SUPPORTED;
+}
