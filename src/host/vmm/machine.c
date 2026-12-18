@@ -9,6 +9,7 @@
 #include "../firmware.h"
 #include "../rom.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -241,8 +242,7 @@ static void apply_firmware_wbcl(MimeVm *vm)
   MimeBootInfo *boot = vm->boot;
   if (!boot->firmware_phys || boot->firmware_size < sizeof(MimeFirmware))
     return;
-  const MimeFirmware *fw =
-      (const MimeFirmware *)(vm->ram + MIME_LAYOUT_FIRMWARE);
+  MimeFirmware *fw = (MimeFirmware *)(vm->ram + MIME_LAYOUT_FIRMWARE);
   if (fw->magic != MIME_FIRMWARE_MAGIC || !fw->wbcl_length)
     return;
   if ((uint64_t)fw->wbcl_offset + fw->wbcl_length > boot->firmware_size)
@@ -252,6 +252,9 @@ static void apply_firmware_wbcl(MimeVm *vm)
     keep = (uint32_t)MIME_LAYOUT_WBCL_MAX;
   memcpy(vm->ram + MIME_LAYOUT_WBCL, (const uint8_t *)fw + fw->wbcl_offset,
          keep);
+  memset((uint8_t *)fw + fw->wbcl_offset, 0, fw->wbcl_length);
+  fw->wbcl_offset = 0;
+  fw->wbcl_length = 0;
   size_t clean = mime_firmware_sanitize_wbcl(vm->ram + MIME_LAYOUT_WBCL, keep,
                                              MIME_LAYOUT_WBCL_MAX);
   if (clean) {
@@ -318,6 +321,63 @@ static void apply_firmware_smart(MimeVm *vm, MimeBootDrive *drive)
     drive->temp_kelvin = pick->temp_kelvin;
 }
 
+#ifdef __linux__
+static bool hid_is_virtual_vid(unsigned int vid)
+{
+  switch (vid) {
+    case 0x0000u:
+    case 0x0627u:
+    case 0x0E0Fu:
+    case 0x15ADu:
+    case 0x1AF4u:
+    case 0x1D6Bu:
+    case 0x80EEu:
+    case 0xFFFFu:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static bool hid_name_contains_ci(const char *hay, const char *needle)
+{
+  size_t nlen = strlen(needle);
+  size_t hlen = strlen(hay);
+  if (!nlen || nlen > hlen)
+    return false;
+  for (size_t i = 0; i + nlen <= hlen; i++) {
+    size_t j = 0;
+    while (j < nlen &&
+           tolower((unsigned char)hay[i + j]) ==
+             tolower((unsigned char)needle[j]))
+      j++;
+    if (j == nlen)
+      return true;
+  }
+  return false;
+}
+
+static bool hid_name_is_rejected(const char *name)
+{
+  static const char *const bad[] = {
+    "qemu", "virtio", "vmware", "vbox", "virtualbox", "kvm", "xen",
+    "hyper-v", "bochs", "linux", "evdev", "uinput", "ydotool", "xdotool",
+    "wayland", "xwayland", "libinput", "synergy", "barrier", "input-leap",
+    "deskflow", "sunshine", "moonlight", "parsec", "spice", "vdagent",
+    "at translated", "ps/2", "i8042", "pc speaker", "power button",
+    "sleep button", "video bus", "lid switch", "acpi", "virtual",
+    "dummy", "fake",
+  };
+  if (!name || !name[0])
+    return false;
+  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    if (hid_name_contains_ci(name, bad[i]))
+      return true;
+  }
+  return false;
+}
+#endif
+
 static void load_host_hid(MimeBootInfo *boot)
 {
   memset(&boot->hid_kbd, 0, sizeof(boot->hid_kbd));
@@ -341,9 +401,29 @@ static void load_host_hid(MimeBootInfo *boot)
     unsigned int bus = 0, vid = 0, pid = 0;
     if (sscanf(entry->d_name, "%4x:%4x:%4x.", &bus, &vid, &pid) != 3)
       continue;
-    if (!vid || !pid)
+    if (!vid || !pid || hid_is_virtual_vid(vid))
       continue;
-    int prio = (bus == 0x0003u || bus == 0x0005u) ? 2 : 1;
+    if (bus != 0x0003u && bus != 0x0005u)
+      continue;
+    int prio = bus == 0x0003u ? 2 : 1;
+    char hid_name[64] = {};
+    char uevent_path[256];
+    snprintf(uevent_path, sizeof(uevent_path), "/sys/bus/hid/devices/%s/uevent",
+             entry->d_name);
+    FILE *uf = fopen(uevent_path, "r");
+    if (uf) {
+      char line[256];
+      while (fgets(line, sizeof(line), uf)) {
+        if (strncmp(line, "HID_NAME=", 9) == 0) {
+          line[strcspn(line, "\r\n")] = 0;
+          mime_strlcpy(hid_name, line + 9, sizeof(hid_name));
+          break;
+        }
+      }
+      fclose(uf);
+    }
+    if (hid_name_is_rejected(hid_name))
+      continue;
     char input_dir[256];
     snprintf(input_dir, sizeof(input_dir), "/sys/bus/hid/devices/%s/input",
              entry->d_name);
@@ -386,22 +466,6 @@ static void load_host_hid(MimeBootInfo *boot)
     closedir(idir);
     if ((!is_kbd || prio <= kbd_prio) && (!is_mou || prio <= mou_prio))
       continue;
-    char hid_name[64] = {};
-    char uevent_path[256];
-    snprintf(uevent_path, sizeof(uevent_path), "/sys/bus/hid/devices/%s/uevent",
-             entry->d_name);
-    FILE *uf = fopen(uevent_path, "r");
-    if (uf) {
-      char line[256];
-      while (fgets(line, sizeof(line), uf)) {
-        if (strncmp(line, "HID_NAME=", 9) == 0) {
-          line[strcspn(line, "\r\n")] = 0;
-          mime_strlcpy(hid_name, line + 9, sizeof(hid_name));
-          break;
-        }
-      }
-      fclose(uf);
-    }
     if (is_kbd && prio > kbd_prio) {
       boot->hid_kbd.bus = (uint16_t)bus;
       boot->hid_kbd.vendor_id = (uint16_t)vid;
@@ -715,6 +779,37 @@ static uint8_t bios_checksum(const uint8_t *p, size_t n)
   return (uint8_t)(0u - sum);
 }
 
+static void smbios_type0_date(const uint8_t *dmi, uint32_t dmi_len,
+                              char out[9])
+{
+  memcpy(out, "01/01/24", 9);
+  const uint8_t *p = dmi;
+  const uint8_t *end = dmi + dmi_len;
+  while (p + 4 <= end) {
+    uint8_t type = p[0];
+    uint8_t slen = p[1];
+    if (slen < 4 || p + slen > end)
+      break;
+    const uint8_t *strings = p + slen;
+    const uint8_t *next = strings;
+    while (next + 1 < end && (next[0] != 0 || next[1] != 0))
+      next++;
+    const uint8_t *str_end = next + 1 < end ? next + 2 : end;
+    if (type == 0 && slen >= 9) {
+      const char *date = smbios_str(strings, str_end, p[8]);
+      unsigned int m = 0, d = 0, y = 0;
+      if (date && sscanf(date, "%u/%u/%u", &m, &d, &y) == 3 &&
+          m >= 1u && m <= 12u && d >= 1u && d <= 31u) {
+        snprintf(out, 9, "%02u/%02u/%02u", m, d, y % 100u);
+      }
+      break;
+    }
+    if (type == 127)
+      break;
+    p = str_end;
+  }
+}
+
 static void init_bios_rom(MimeVm *vm, const uint8_t *fw_bytes, size_t fw_size)
 {
   if (!fw_bytes || fw_size < sizeof(MimeFirmware))
@@ -723,6 +818,7 @@ static void init_bios_rom(MimeVm *vm, const uint8_t *fw_bytes, size_t fw_size)
   if (fw->magic != MIME_FIRMWARE_MAGIC)
     return;
   memset(vm->bios_rom, 0, sizeof(vm->bios_rom));
+  char bios_date[9] = "01/01/24";
 
   /* ACPI 2.0 RSDP at 0x000F0000 (offset 0x10000). */
   for (uint32_t i = 0; i < fw->count; i++) {
@@ -754,6 +850,7 @@ static void init_bios_rom(MimeVm *vm, const uint8_t *fw_bytes, size_t fw_size)
     if (hdr->length && hdr->length < dmi_len)
       dmi_len = hdr->length;
     uint64_t dmi_pa = MIME_FIRMWARE_PHYS_BASE + dmi_off;
+    smbios_type0_date(fw_bytes + dmi_off, dmi_len, bios_date);
 
     uint8_t *sm3 = vm->bios_rom + 0x10040u;
     memcpy(sm3, "_SM3_", 5);
@@ -805,6 +902,12 @@ static void init_bios_rom(MimeVm *vm, const uint8_t *fw_bytes, size_t fw_size)
       sm2[4] = bios_checksum(sm2, 31);
     }
   }
+  static const uint8_t reset_vec[5] = {0xEA, 0x5B, 0xE0, 0x00, 0xF0};
+  memcpy(vm->bios_rom + 0x1FFF0u, reset_vec, sizeof(reset_vec));
+  memcpy(vm->bios_rom + 0x1FFF5u, bios_date, 8u);
+  vm->bios_rom[0x1FFFDu] = 0x00u;
+  vm->bios_rom[0x1FFFEu] = 0xFCu;
+  vm->bios_rom[0x1FFFFu] = 0x00u;
   vm->bios_rom_ready = true;
 }
 
@@ -843,8 +946,7 @@ bool mime_vm_init_boot(MimeVm *vm)
 #endif
     boot->firmware_phys = MIME_RAM_BASE + MIME_LAYOUT_FIRMWARE;
     boot->firmware_size = (uint32_t)vm->firmware_size;
-    const MimeFirmware *firmware =
-        (const MimeFirmware *)(vm->ram + MIME_LAYOUT_FIRMWARE);
+    MimeFirmware *firmware = (MimeFirmware *)(vm->ram + MIME_LAYOUT_FIRMWARE);
     if (firmware->edid_length >= 128 &&
         firmware->edid_length <= sizeof(boot->monitor_edid) &&
         (firmware->edid_length % 128) == 0 &&
@@ -859,14 +961,14 @@ bool mime_vm_init_boot(MimeVm *vm)
           ((uint64_t)firmware->edid_offset + firmware->edid_length + 3ull) &
           ~3ull;
       if (list_at + sizeof(MimeFirmwareEdids) <= boot->firmware_size) {
-        const MimeFirmwareEdids *el =
-            (const MimeFirmwareEdids *)((const uint8_t *)firmware + list_at);
+        MimeFirmwareEdids *el =
+            (MimeFirmwareEdids *)((uint8_t *)firmware + list_at);
         if (el->magic == MIME_FIRMWARE_EDIDS_MAGIC && el->count > 0) {
           uint32_t n = el->count < MIME_BOOT_EDIDS ? el->count
                                                    : MIME_BOOT_EDIDS;
-          if (list_at + sizeof(MimeFirmwareEdids) +
-                  (uint64_t)n * sizeof(MimeBootEdid) <=
-              boot->firmware_size) {
+          uint64_t list_bytes =
+              sizeof(MimeFirmwareEdids) + (uint64_t)n * sizeof(MimeBootEdid);
+          if (list_at + list_bytes <= boot->firmware_size) {
             uint32_t out_n = 0;
             for (uint32_t j = 0; j < n; j++) {
               MimeBootEdid tmp = el->entries[j];
@@ -881,9 +983,17 @@ bool mime_vm_init_boot(MimeVm *vm)
               boot->monitor_edids[out_n++] = tmp;
             }
             boot->monitor_edid_count = out_n;
+            memset(el, 0, (size_t)list_bytes);
+          }
+          else {
+            memset(el, 0, sizeof(MimeFirmwareEdids));
           }
         }
       }
+      memset((uint8_t *)firmware + firmware->edid_offset, 0,
+             firmware->edid_length);
+      firmware->edid_offset = 0;
+      firmware->edid_length = 0;
     }
 #ifdef __linux__
     if (!boot->monitor_edid_count)

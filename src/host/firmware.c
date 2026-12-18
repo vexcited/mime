@@ -68,6 +68,135 @@ static uint32_t rotl32(uint32_t v, unsigned n) {
   return (v << n) | (v >> (32u - n));
 }
 
+static uint64_t rotr64(uint64_t v, unsigned n) {
+  return (v >> n) | (v << (64u - n));
+}
+
+static void sha512_hash_core(const uint8_t *data, size_t len, uint8_t *out,
+                             bool is384) {
+  static const uint64_t k[80] = {
+    0x428a2f98d728ae22ull, 0x7137449123ef65cdull, 0xb5c0fbcfec4d3b2full,
+    0xe9b5dba58189dbbcull, 0x3956c25bf348b538ull, 0x59f111f1b605d019ull,
+    0x923f82a4af194f9bull, 0xab1c5ed5da6d8118ull, 0xd807aa98a3030242ull,
+    0x12835b0145706fbeull, 0x243185be4ee4b28cull, 0x550c7dc3d5ffb4e2ull,
+    0x72be5d74f27b896full, 0x80deb1fe3b1696b1ull, 0x9bdc06a725c71235ull,
+    0xc19bf174cf692694ull, 0xe49b69c19ef14ad2ull, 0xefbe4786384f25e3ull,
+    0x0fc19dc68b8cd5b5ull, 0x240ca1cc77ac9c65ull, 0x2de92c6f592b0275ull,
+    0x4a7484aa6ea6e483ull, 0x5cb0a9dcbd41fbd4ull, 0x76f988da831153b5ull,
+    0x983e5152ee66dfabull, 0xa831c66d2db43210ull, 0xb00327c898fb213full,
+    0xbf597fc7beef0ee4ull, 0xc6e00bf33da88fc2ull, 0xd5a79147930aa725ull,
+    0x06ca6351e003826full, 0x142929670a0e6e70ull, 0x27b70a8546d22ffcull,
+    0x2e1b21385c26c926ull, 0x4d2c6dfc5ac42aedull, 0x53380d139d95b3dfull,
+    0x650a73548baf63deull, 0x766a0abb3c77b2a8ull, 0x81c2c92e47edaee6ull,
+    0x92722c851482353bull, 0xa2bfe8a14cf10364ull, 0xa81a664bbc423001ull,
+    0xc24b8b70d0f89791ull, 0xc76c51a30654be30ull, 0xd192e819d6ef5218ull,
+    0xd69906245565a910ull, 0xf40e35855771202aull, 0x106aa07032bbd1b8ull,
+    0x19a4c116b8d2d0c8ull, 0x1e376c085141ab53ull, 0x2748774cdf8eeb99ull,
+    0x34b0bcb5e19b48a8ull, 0x391c0cb3c5c95a63ull, 0x4ed8aa4ae3418acbull,
+    0x5b9cca4f7763e373ull, 0x682e6ff3d6b2b8a3ull, 0x748f82ee5defb2fcull,
+    0x78a5636f43172f60ull, 0x84c87814a1f0ab72ull, 0x8cc702081a6439ecull,
+    0x90befffa23631e28ull, 0xa4506cebde82bde9ull, 0xbef9a3f7b2c67915ull,
+    0xc67178f2e372532bull, 0xca273eceea26619cull, 0xd186b8c721c0c207ull,
+    0xeada7dd6cde0eb1eull, 0xf57d4f7fee6ed178ull, 0x06f067aa72176fbaull,
+    0x0a637dc5a2c898a6ull, 0x113f9804bef90daeull, 0x1b710b35131c471bull,
+    0x28db77f523047d84ull, 0x32caab7b40c72493ull, 0x3c9ebe0a15c9bebcull,
+    0x431d67c49c100d4cull, 0x4cc5d4becb3e42b6ull, 0x597f299cfc657e2aull,
+    0x5fcb6fab3ad6faecull, 0x6c44198c4a475817ull,
+  };
+  uint64_t h[8];
+  if (is384) {
+    h[0] = 0xcbbb9d5dc1059ed8ull;
+    h[1] = 0x629a292a367cd507ull;
+    h[2] = 0x9159015a3070dd17ull;
+    h[3] = 0x152fecd8f70e5939ull;
+    h[4] = 0x67332667ffc00b31ull;
+    h[5] = 0x8eb44a8768581511ull;
+    h[6] = 0xdb0c2e0d64f98fa7ull;
+    h[7] = 0x47b5481dbefa4fa4ull;
+  }
+  else {
+    h[0] = 0x6a09e667f3bcc908ull;
+    h[1] = 0xbb67ae8584caa73bull;
+    h[2] = 0x3c6ef372fe94f82bull;
+    h[3] = 0xa54ff53a5f1d36f1ull;
+    h[4] = 0x510e527fade682d1ull;
+    h[5] = 0x9b05688c2b3e6c1full;
+    h[6] = 0x1f83d9abfb41bd6bull;
+    h[7] = 0x5be0cd19137e2179ull;
+  }
+  size_t total = ((len + 17u + 127u) / 128u) * 128u;
+  uint64_t bits_lo = (uint64_t)len * 8ull;
+  uint64_t bits_hi = (uint64_t)len >> 61;
+  for (size_t off = 0; off < total; off += 128u) {
+    uint8_t blk[128] = {};
+    for (size_t i = 0; i < 128u; i++) {
+      size_t idx = off + i;
+      if (idx < len)
+        blk[i] = data[idx];
+      else if (idx == len)
+        blk[i] = 0x80u;
+      else if (idx >= total - 16u && idx < total - 8u)
+        blk[i] = (uint8_t)(bits_hi >> (56u - (idx - (total - 16u)) * 8u));
+      else if (idx >= total - 8u)
+        blk[i] = (uint8_t)(bits_lo >> (56u - (idx - (total - 8u)) * 8u));
+    }
+    uint64_t w[80];
+    for (int i = 0; i < 16; i++) {
+      w[i] = ((uint64_t)blk[i * 8] << 56) |
+             ((uint64_t)blk[i * 8 + 1] << 48) |
+             ((uint64_t)blk[i * 8 + 2] << 40) |
+             ((uint64_t)blk[i * 8 + 3] << 32) |
+             ((uint64_t)blk[i * 8 + 4] << 24) |
+             ((uint64_t)blk[i * 8 + 5] << 16) |
+             ((uint64_t)blk[i * 8 + 6] << 8) | blk[i * 8 + 7];
+    }
+    for (int i = 16; i < 80; i++) {
+      uint64_t s0 = rotr64(w[i - 15], 1) ^ rotr64(w[i - 15], 8) ^
+                    (w[i - 15] >> 7);
+      uint64_t s1 = rotr64(w[i - 2], 19) ^ rotr64(w[i - 2], 61) ^
+                    (w[i - 2] >> 6);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint64_t a = h[0], b = h[1], c = h[2], d = h[3];
+    uint64_t e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 80; i++) {
+      uint64_t s1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+      uint64_t ch = (e & f) ^ (~e & g);
+      uint64_t t1 = hh + s1 + ch + k[i] + w[i];
+      uint64_t s0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+      uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+      uint64_t t2 = s0 + maj;
+      hh = g;
+      g = f;
+      f = e;
+      e = d + t1;
+      d = c;
+      c = b;
+      b = a;
+      a = t1 + t2;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+    h[5] += f;
+    h[6] += g;
+    h[7] += hh;
+  }
+  int words = is384 ? 6 : 8;
+  for (int i = 0; i < words; i++) {
+    out[i * 8] = (uint8_t)(h[i] >> 56);
+    out[i * 8 + 1] = (uint8_t)(h[i] >> 48);
+    out[i * 8 + 2] = (uint8_t)(h[i] >> 40);
+    out[i * 8 + 3] = (uint8_t)(h[i] >> 32);
+    out[i * 8 + 4] = (uint8_t)(h[i] >> 24);
+    out[i * 8 + 5] = (uint8_t)(h[i] >> 16);
+    out[i * 8 + 6] = (uint8_t)(h[i] >> 8);
+    out[i * 8 + 7] = (uint8_t)h[i];
+  }
+}
+
 static void sha256_hash(const uint8_t *data, size_t len, uint8_t out[32]) {
   static const uint32_t k[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
@@ -373,7 +502,15 @@ static bool wbcl_has_linux_marker(const uint8_t *data, size_t len) {
   static const char *const markers[] = {
     "grub", "systemd", "shim", "vmlinuz", "initramfs", "initrd",
     "moklist", "sbatlevel", "sbat", "archlinux", "ubuntu", "canonical",
-    "fedora", "redhat", "debian", "suse", "/boot/", "linux",
+    "fedora", "redhat", "debian", "suse", "opensuse", "/boot/", "linux",
+    "refind", "limine", "nixos", "gentoo", "manjaro", "cachyos",
+    "endeavouros", "bazzite", "nobara", "dracut", "mkinitcpio", "booster",
+    "efistub", "uki", "plymouth", "loader.conf", "efi\\arch", "efi/arch",
+    "efi\\nixos", "efi\\ubuntu", "efi\\fedora", "efi\\debian", "efi\\gentoo",
+    "efi\\manjaro", "efi\\endeavouros", "efi\\cachyos", "efi\\systemd",
+    "efi\\grub", "efi\\refind", "efi\\limine", "efi\\opensuse", "efi\\redhat",
+    "efi\\kali", "efi\\pop", "pop_os", "steamos", "voidlinux", "alpine",
+    "slackware", "garuda", "archiso", "kernel-install",
   };
   for (size_t i = 0; i < sizeof(markers) / sizeof(markers[0]); i++) {
     if (wbcl_contains_ascii(data, len, markers[i]) ||
@@ -381,6 +518,31 @@ static bool wbcl_has_linux_marker(const uint8_t *data, size_t len) {
       return true;
   }
   return false;
+}
+
+static bool wbcl_has_non_ms_efi_path(const uint8_t *data, size_t len) {
+  bool has_efi_dir = wbcl_contains_ascii(data, len, "\\efi\\") ||
+                     wbcl_contains_utf16(data, len, "\\efi\\") ||
+                     wbcl_contains_ascii(data, len, "/efi/") ||
+                     wbcl_contains_utf16(data, len, "/efi/");
+  bool has_efi_ext = wbcl_contains_ascii(data, len, ".efi") ||
+                     wbcl_contains_utf16(data, len, ".efi");
+  if (!has_efi_dir && !has_efi_ext)
+    return false;
+  if (wbcl_contains_ascii(data, len, "\\efi\\microsoft\\") ||
+      wbcl_contains_utf16(data, len, "\\efi\\microsoft\\") ||
+      wbcl_contains_ascii(data, len, "/efi/microsoft/") ||
+      wbcl_contains_utf16(data, len, "/efi/microsoft/") ||
+      wbcl_contains_ascii(data, len, "bootmgfw.efi") ||
+      wbcl_contains_utf16(data, len, "bootmgfw.efi") ||
+      wbcl_contains_ascii(data, len, "winload.efi") ||
+      wbcl_contains_utf16(data, len, "winload.efi") ||
+      wbcl_contains_ascii(data, len, "bootmgr.efi") ||
+      wbcl_contains_utf16(data, len, "bootmgr.efi") ||
+      wbcl_contains_ascii(data, len, "memtest.efi") ||
+      wbcl_contains_utf16(data, len, "memtest.efi"))
+    return false;
+  return true;
 }
 
 static size_t wbcl_build_image_event(const uint8_t *orig, size_t orig_len,
@@ -434,9 +596,8 @@ static size_t wbcl_build_image_event(const uint8_t *orig, size_t orig_len,
   return dp_off;
 }
 
-static void wbcl_compute_digest(uint16_t alg_id, uint16_t alg_size,
-                                const uint8_t *data, size_t len,
-                                uint8_t *out) {
+void mime_wbcl_hash(uint16_t alg_id, uint16_t alg_size, const uint8_t *data,
+                    size_t len, uint8_t *out) {
   if (alg_id == 0x000Bu && alg_size == 32u) {
     sha256_hash(data, len, out);
     return;
@@ -445,10 +606,24 @@ static void wbcl_compute_digest(uint16_t alg_id, uint16_t alg_size,
     sha1_hash(data, len, out);
     return;
   }
-  uint8_t h[32];
-  sha256_hash(data, len, h);
+  if (alg_id == 0x000Cu && alg_size == 48u) {
+    sha512_hash_core(data, len, out, true);
+    return;
+  }
+  if (alg_id == 0x000Du && alg_size == 64u) {
+    sha512_hash_core(data, len, out, false);
+    return;
+  }
+  uint8_t h[64];
+  sha512_hash_core(data, len, h, false);
   for (uint16_t i = 0; i < alg_size; i++)
-    out[i] = h[i % 32u] ^ (uint8_t)(alg_id + i);
+    out[i] = h[i % 64u];
+}
+
+static void wbcl_compute_digest(uint16_t alg_id, uint16_t alg_size,
+                                const uint8_t *data, size_t len,
+                                uint8_t *out) {
+  mime_wbcl_hash(alg_id, alg_size, data, len, out);
 }
 
 static bool wbcl_append_event2(uint8_t *out, size_t cap, size_t *out_len,
@@ -609,7 +784,8 @@ static size_t sanitize_wbcl_legacy(uint8_t *buf, size_t len, size_t cap) {
       keep = true;
     }
     else if (pcr == 1u || pcr == 7u) {
-      keep = !wbcl_has_linux_marker(ev, ev_size);
+      keep = !wbcl_has_linux_marker(ev, ev_size) &&
+             !wbcl_has_non_ms_efi_path(ev, ev_size);
     }
     else if (pcr == 8u || pcr == 9u || pcr == 12u || pcr == 14u) {
       keep = false;
@@ -619,15 +795,18 @@ static size_t sanitize_wbcl_legacy(uint8_t *buf, size_t len, size_t cap) {
         keep = true;
       }
       else if (ev_type == TCG_EV_EFI_ACTION &&
-               !wbcl_has_linux_marker(ev, ev_size)) {
+               !wbcl_has_linux_marker(ev, ev_size) &&
+               !wbcl_has_non_ms_efi_path(ev, ev_size)) {
         keep = true;
       }
       else if (ev_type == TCG_EV_EFI_BOOT_APP) {
-        if (wbcl_contains_utf16(ev, ev_size, "bootmgfw.efi")) {
+        if (wbcl_contains_utf16(ev, ev_size, "bootmgfw.efi") &&
+            !wbcl_has_linux_marker(ev, ev_size)) {
           saw_bootmgfw = true;
           keep = true;
         }
-        else if (wbcl_contains_utf16(ev, ev_size, "winload.efi")) {
+        else if (wbcl_contains_utf16(ev, ev_size, "winload.efi") &&
+                 !wbcl_has_linux_marker(ev, ev_size)) {
           saw_winload = true;
           keep = true;
         }
@@ -646,7 +825,8 @@ static size_t sanitize_wbcl_legacy(uint8_t *buf, size_t len, size_t cap) {
     else if (pcr == 5u) {
       if (ev_type == TCG_EV_EFI_GPT_EVENT || ev_type == TCG_EV_SEPARATOR ||
           (ev_type == TCG_EV_EFI_ACTION &&
-           !wbcl_has_linux_marker(ev, ev_size))) {
+           !wbcl_has_linux_marker(ev, ev_size) &&
+           !wbcl_has_non_ms_efi_path(ev, ev_size))) {
         keep = true;
       }
     }
@@ -656,7 +836,9 @@ static size_t sanitize_wbcl_legacy(uint8_t *buf, size_t len, size_t cap) {
         saw_trustpoint = true;
         keep = true;
       }
-      else if (ev_type != TCG_EV_IPL && !wbcl_has_linux_marker(ev, ev_size)) {
+      else if (ev_type != TCG_EV_IPL &&
+               !wbcl_has_linux_marker(ev, ev_size) &&
+               !wbcl_has_non_ms_efi_path(ev, ev_size)) {
         keep = true;
       }
     }
@@ -664,7 +846,9 @@ static size_t sanitize_wbcl_legacy(uint8_t *buf, size_t len, size_t cap) {
       size_t n = wbcl_build_image_event(ev, ev_size, img_path, tmp,
                                         sizeof(tmp));
       if (n && 32u + n <= cap - out_len) {
-        memcpy(out + out_len, buf + pos, 28u);
+        put_le32(out + out_len, pcr);
+        put_le32(out + out_len + 4u, ev_type);
+        sha1_hash(tmp, n, out + out_len + 8u);
         put_le32(out + out_len + 28u, (uint32_t)n);
         memcpy(out + out_len + 32u, tmp, n);
         out_len += 32u + n;
@@ -690,6 +874,8 @@ static size_t sanitize_wbcl_legacy(uint8_t *buf, size_t len, size_t cap) {
     }
   }
   memcpy(buf, out, out_len);
+  if (out_len < len)
+    memset(buf + out_len, 0, len - out_len);
   free(out);
   return out_len;
 }
@@ -752,7 +938,6 @@ size_t mime_firmware_sanitize_wbcl(uint8_t *buf, size_t len, size_t cap) {
     if (ev_size > len - (dpos + 4u))
       break;
     const uint8_t *ev = buf + dpos + 4u;
-    size_t digests_len = dpos - (pos + 8u);
     size_t entry_len = (dpos + 4u + ev_size) - pos;
 
     bool keep = false;
@@ -762,7 +947,8 @@ size_t mime_firmware_sanitize_wbcl(uint8_t *buf, size_t len, size_t cap) {
       keep = true;
     }
     else if (pcr == 1u || pcr == 7u) {
-      keep = !wbcl_has_linux_marker(ev, ev_size);
+      keep = !wbcl_has_linux_marker(ev, ev_size) &&
+             !wbcl_has_non_ms_efi_path(ev, ev_size);
     }
     else if (pcr == 8u || pcr == 9u || pcr == 12u || pcr == 14u) {
       keep = false;
@@ -772,15 +958,18 @@ size_t mime_firmware_sanitize_wbcl(uint8_t *buf, size_t len, size_t cap) {
         keep = true;
       }
       else if (ev_type == TCG_EV_EFI_ACTION &&
-               !wbcl_has_linux_marker(ev, ev_size)) {
+               !wbcl_has_linux_marker(ev, ev_size) &&
+               !wbcl_has_non_ms_efi_path(ev, ev_size)) {
         keep = true;
       }
       else if (ev_type == TCG_EV_EFI_BOOT_APP) {
-        if (wbcl_contains_utf16(ev, ev_size, "bootmgfw.efi")) {
+        if (wbcl_contains_utf16(ev, ev_size, "bootmgfw.efi") &&
+            !wbcl_has_linux_marker(ev, ev_size)) {
           saw_bootmgfw = true;
           keep = true;
         }
-        else if (wbcl_contains_utf16(ev, ev_size, "winload.efi")) {
+        else if (wbcl_contains_utf16(ev, ev_size, "winload.efi") &&
+                 !wbcl_has_linux_marker(ev, ev_size)) {
           saw_winload = true;
           keep = true;
         }
@@ -799,7 +988,8 @@ size_t mime_firmware_sanitize_wbcl(uint8_t *buf, size_t len, size_t cap) {
     else if (pcr == 5u) {
       if (ev_type == TCG_EV_EFI_GPT_EVENT || ev_type == TCG_EV_SEPARATOR ||
           (ev_type == TCG_EV_EFI_ACTION &&
-           !wbcl_has_linux_marker(ev, ev_size))) {
+           !wbcl_has_linux_marker(ev, ev_size) &&
+           !wbcl_has_non_ms_efi_path(ev, ev_size))) {
         keep = true;
       }
     }
@@ -809,7 +999,9 @@ size_t mime_firmware_sanitize_wbcl(uint8_t *buf, size_t len, size_t cap) {
         saw_trustpoint = true;
         keep = true;
       }
-      else if (ev_type != TCG_EV_IPL && !wbcl_has_linux_marker(ev, ev_size)) {
+      else if (ev_type != TCG_EV_IPL &&
+               !wbcl_has_linux_marker(ev, ev_size) &&
+               !wbcl_has_non_ms_efi_path(ev, ev_size)) {
         keep = true;
       }
     }
@@ -819,7 +1011,7 @@ size_t mime_firmware_sanitize_wbcl(uint8_t *buf, size_t len, size_t cap) {
                                         sizeof(tmp));
       if (n) {
         wbcl_append_event2(out, cap, &out_len, pcr, ev_type, algs, num_algs,
-                           buf + pos + 8u, digests_len, tmp, n);
+                           nullptr, 0, tmp, n);
       }
     }
     else if (keep && entry_len <= cap - out_len) {
@@ -832,6 +1024,8 @@ size_t mime_firmware_sanitize_wbcl(uint8_t *buf, size_t len, size_t cap) {
   wbcl_append_windows_events2(out, cap, &out_len, algs, num_algs,
                               saw_bootmgfw, saw_winload, saw_trustpoint);
   memcpy(buf, out, out_len);
+  if (out_len < len)
+    memset(buf + out_len, 0, len - out_len);
   free(out);
   return out_len;
 }

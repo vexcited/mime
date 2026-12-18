@@ -68,6 +68,119 @@ static void put32(uint8_t *p, uint32_t v)
   memcpy(p, &v, sizeof(v));
 }
 
+static uint32_t ext_cap_hdr(uint16_t id, uint8_t ver, uint16_t next)
+{
+  return (uint32_t)id | ((uint32_t)(ver & 0xFu) << 16) |
+         ((uint32_t)(next & 0xFFCu) << 20);
+}
+
+static uint64_t pci_dsn(const PciFunction *f)
+{
+  uint64_t h = 0xCBF29CE484222325ull;
+  const uint8_t *cfg = f->config;
+  uint8_t key[16] = {
+    (uint8_t)f->domain, (uint8_t)(f->domain >> 8), f->bus, f->devfn,
+    cfg[0x00], cfg[0x01], cfg[0x02], cfg[0x03],
+    cfg[0x08], cfg[0x09], cfg[0x0A], cfg[0x0B],
+    cfg[0x2C], cfg[0x2D], cfg[0x2E], cfg[0x2F],
+  };
+  for (size_t i = 0; i < sizeof(key); i++) {
+    h ^= key[i];
+    h *= 0x100000001B3ull;
+  }
+  h ^= h >> 33;
+  h *= 0xFF51AFD7ED558CCDull;
+  h ^= h >> 33;
+
+  uint32_t hi = ((uint32_t)(h >> 32) & 0xFCFFFF00u) | 0xFFu;
+  uint32_t lo = ((uint32_t)h & 0x00FFFFFFu) | 0xFE000000u;
+  if ((hi & 0xFFFFFF00u) == 0) {
+    hi |= 0x00100000u;
+  }
+  if ((lo & 0x00FFFFFFu) == 0) {
+    lo |= 0x00000001u;
+  }
+  return ((uint64_t)hi << 32) | lo;
+}
+
+static bool find_msix_bar(
+  const PciFunction *f, uint8_t *bir, uint32_t *table_off,
+  uint32_t *pba_off, uint16_t *entries)
+{
+  const uint8_t *cfg = f->config;
+  if ((cfg[0x0E] & 0x7Fu) != 0) {
+    return false;
+  }
+  uint8_t cls = cfg[0x0B];
+  uint8_t sub = cfg[0x0A];
+  uint8_t prog = cfg[0x09];
+  uint16_t count = 0;
+  if (cls == 0x01 && sub == 0x08) {
+    count = 16;
+  }
+  else if (cls == 0x02 || cls == 0x03 ||
+           (cls == 0x0C && sub == 0x03 && prog == 0x30)) {
+    count = 8;
+  }
+  else {
+    return false;
+  }
+
+  for (uint32_t i = 0; i < 6; i++) {
+    uint32_t bar = get32(cfg + 0x10 + 4 * i);
+    bool is_io = (bar & 1u) != 0;
+    bool is_64 = !is_io && (bar & 6u) == 4u;
+    if (!is_io && f->sizes[i] >= 0x1000u) {
+      *bir = (uint8_t)i;
+      if (f->sizes[i] >= 0x4000u) {
+        *table_off = 0x2000u;
+        *pba_off = 0x3000u;
+      }
+      else if (f->sizes[i] >= 0x2000u) {
+        *table_off = 0x1000u;
+        *pba_off = 0x1800u;
+      }
+      else {
+        *table_off = 0x0800u;
+        *pba_off = 0x0C00u;
+      }
+      *entries = count;
+      return true;
+    }
+    if (is_64) {
+      i++;
+    }
+  }
+  return false;
+}
+
+static void synthesize_ext_caps(PciFunction *f)
+{
+  uint8_t hdr = f->config[0x0E] & 0x7Fu;
+  if (hdr > 1 || get32(f->config + 0x100) != 0) {
+    return;
+  }
+
+  bool is_bridge = hdr == 1;
+  uint16_t dsn_next = is_bridge ? 0x160u : 0x000u;
+
+  put32(f->config + 0x100, ext_cap_hdr(0x0001u, 2u, 0x150u));
+  put32(f->config + 0x10C, 0x00062030u);
+  put32(f->config + 0x114, 0x00002000u);
+  put32(f->config + 0x118, 0x000000A0u);
+
+  uint64_t dsn = pci_dsn(f);
+  put32(f->config + 0x150, ext_cap_hdr(0x0003u, 1u, dsn_next));
+  put32(f->config + 0x154, (uint32_t)dsn);
+  put32(f->config + 0x158, (uint32_t)(dsn >> 32));
+
+  if (is_bridge) {
+    put32(f->config + 0x160, ext_cap_hdr(0x000Du, 1u, 0x000u));
+    put16(f->config + 0x164, 0x001Fu);
+    put16(f->config + 0x166, 0x0000u);
+  }
+}
+
 static void synthesize_fallback_caps(PciFunction *f)
 {
   uint8_t hdr = f->config[0x0E] & 0x7Fu;
@@ -78,6 +191,12 @@ static void synthesize_fallback_caps(PciFunction *f)
   uint8_t cls = f->config[0x0B];
   uint8_t sub = f->config[0x0A];
   bool is_root = f->parent < 0;
+
+  uint8_t bir = 0;
+  uint32_t table_off = 0, pba_off = 0;
+  uint16_t msix_entries = 0;
+  bool add_msix = find_msix_bar(
+    f, &bir, &table_off, &pba_off, &msix_entries);
 
   f->config[0x34] = 0x40;
 
@@ -91,22 +210,39 @@ static void synthesize_fallback_caps(PciFunction *f)
   put16(f->config + 0x52, 0x0080u);
 
   uint16_t port_type = 0;
-  if (hdr == 1)
+  if (hdr == 1) {
     port_type = is_root ? 4u : 6u;
-  else
+  }
+  else {
     port_type = is_root ? 9u : 0u;
+  }
   f->config[0x70] = 0x10;
-  f->config[0x71] = 0x00;
+  f->config[0x71] = add_msix ? 0xB0u : 0x00u;
   put16(f->config + 0x72, (uint16_t)(0x0002u | (port_type << 4)));
   put32(f->config + 0x74, 0x00008001u);
+  put16(f->config + 0x78, 0x2010u);
+  put32(f->config + 0x94, 0x00000010u);
   if (port_type != 9u) {
     uint8_t spd = (cls == 0x03 || (cls == 0x01 && sub == 0x08)) ? 3u : 2u;
     uint8_t wid = cls == 0x03 ? 16u : (cls == 0x01 && sub == 0x08) ? 4u : 1u;
     uint32_t lcap = (uint32_t)spd | ((uint32_t)wid << 4);
     uint16_t lsta = (uint16_t)(spd | ((uint16_t)wid << 4));
+    uint32_t lcap2 = spd <= 7u ? (((1u << spd) - 1u) << 1) : 0x7Eu;
     put32(f->config + 0x7C, lcap);
     put16(f->config + 0x82, lsta);
+    put32(f->config + 0x9C, lcap2);
+    put16(f->config + 0xA0, (uint16_t)(spd & 0xFu));
   }
+
+  if (add_msix) {
+    f->config[0xB0] = 0x11;
+    f->config[0xB1] = 0x00;
+    put16(f->config + 0xB2, (uint16_t)(msix_entries - 1u));
+    put32(f->config + 0xB4, (table_off & ~7u) | (bir & 7u));
+    put32(f->config + 0xB8, (pba_off & ~7u) | (bir & 7u));
+  }
+
+  synthesize_ext_caps(f);
 }
 
 static void writable(PciFunction *f, uint32_t at, uint32_t bits, uint32_t bytes)
@@ -218,6 +354,47 @@ static void capability_masks(PciFunction *f)
     }
 }
 
+static void ext_capability_masks(PciFunction *f)
+{
+  uint32_t pcie = capability(f, 0x10);
+  if (!pcie) {
+    return;
+  }
+  uint32_t port = (get16(f->config + pcie + 2) >> 4) & 0xFu;
+  uint32_t at = 0x100u;
+  for (int n = 0; n < 64 && at >= 0x100u && at + 4 <= MIME_PCI_CONFIG; n++) {
+    uint32_t hdr = get32(f->config + at);
+    if (!hdr || hdr == 0xFFFFFFFFu) {
+      break;
+    }
+    uint16_t id = (uint16_t)(hdr & 0xFFFFu);
+    uint32_t next = (hdr >> 20) & 0xFFCu;
+    switch (id) {
+      case 0x0001u:
+        clearable(f, at + 0x04, 0xFFFFFFFFu, 4);
+        writable(f, at + 0x08, 0xFFFFFFFFu, 4);
+        writable(f, at + 0x0C, 0xFFFFFFFFu, 4);
+        clearable(f, at + 0x10, 0xFFFFFFFFu, 4);
+        writable(f, at + 0x14, 0xFFFFFFFFu, 4);
+        writable(f, at + 0x18, 0x00000140u, 4);
+        if (port == 4u || port == 10u) {
+          writable(f, at + 0x2C, 0x00000007u, 4);
+          clearable(f, at + 0x30, 0x0000007Fu, 4);
+        }
+        break;
+      case 0x000Du:
+        writable(f, at + 0x06, 0x007Fu, 2);
+        break;
+      default:
+        break;
+    }
+    if (!next) {
+      break;
+    }
+    at = next;
+  }
+}
+
 /* what a write changes, as the specification has each register; device specific registers stay read only. */
 static void masks(PciFunction *f)
 {
@@ -255,6 +432,7 @@ static void masks(PciFunction *f)
         break;
     }
     capability_masks(f);
+    ext_capability_masks(f);
 }
 
 static bool bridge(const PciFunction *f)
@@ -521,10 +699,16 @@ bool mime_pci_init(MimeVm *vm)
                 (b->functions[j].bus << 8 | b->functions[j].devfn) == parent && bridge(&b->functions[j]))
                 b->functions[i].parent = (int32_t)j;
         if (capture->functions[i].length < 256) {
-          if (b->functions[i].config[0x06] & 0x10)
+          if (b->functions[i].config[0x06] & 0x10) {
             synthesize_fallback_caps(&b->functions[i]);
-          else
+          }
+          else {
             b->functions[i].config[0x34] = 0;
+          }
+        }
+        else if (capture->functions[i].length < MIME_PCI_CONFIG &&
+                 capability(&b->functions[i], 0x10) != 0) {
+          synthesize_ext_caps(&b->functions[i]);
         }
         masks(&b->functions[i]);
     }

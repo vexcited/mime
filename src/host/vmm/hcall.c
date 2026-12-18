@@ -23,6 +23,9 @@ typedef struct LineBuffer {
 extern void mime_firmware_normalize_connector(const char *src, char *dst,
                                               size_t cap);
 
+static ssize_t tpm_execute_cmd(MimeVm *vm, const uint8_t *cmd, size_t cmd_len,
+                               uint8_t *rsp, size_t rsp_cap);
+
 static void normalize_monitor_names(MimeMonitor *dst, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
     char raw[32] = {};
@@ -710,8 +713,8 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
             uint8_t cmd_copy[4096], rsp[4096];
             memcpy(cmd_copy, in, (size_t)in_len);
             pthread_mutex_lock(&vm->tpm_lock);
-            ssize_t w = write(vm->tpm_fd, cmd_copy, (size_t)in_len);
-            ssize_t r = (w == (ssize_t)in_len) ? read(vm->tpm_fd, rsp, sizeof(rsp)) : -1;
+            ssize_t r = tpm_execute_cmd(vm, cmd_copy, (size_t)in_len, rsp,
+                                        sizeof(rsp));
             pthread_mutex_unlock(&vm->tpm_lock);
             if (r < 10) {
                 status = MIME_HC_STATUS_IO_ERROR;
@@ -775,6 +778,428 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
     }
     regs[0] = status;
     regs[1] = value;
+}
+
+static pthread_mutex_t g_platform_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint16_t tpm_be16(const uint8_t *p)
+{
+  return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static uint32_t tpm_be32(const uint8_t *p)
+{
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+         ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void tpm_put_be16(uint8_t *p, uint16_t v)
+{
+  p[0] = (uint8_t)(v >> 8);
+  p[1] = (uint8_t)v;
+}
+
+static void tpm_put_be32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+}
+
+static uint16_t tpm_le16(const uint8_t *p)
+{
+  return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t tpm_le32(const uint8_t *p)
+{
+  uint32_t v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static uint16_t tpm_alg_digest_size(uint16_t alg)
+{
+  switch (alg) {
+    case 0x0004u:
+      return 20u;
+    case 0x000Bu:
+      return 32u;
+    case 0x000Cu:
+      return 48u;
+    case 0x000Du:
+      return 64u;
+    case 0x0012u:
+      return 32u;
+    default:
+      return 0u;
+  }
+}
+
+static MimeTpmPcrBank *tpm_find_bank(MimeTpmPcrs *pcrs, uint16_t alg)
+{
+  for (uint32_t i = 0; i < pcrs->bank_count; i++) {
+    if (pcrs->banks[i].alg_id == alg)
+      return &pcrs->banks[i];
+  }
+  return nullptr;
+}
+
+static const MimeTpmPcrBank *tpm_find_bank_const(const MimeTpmPcrs *pcrs,
+                                                 uint16_t alg)
+{
+  for (uint32_t i = 0; i < pcrs->bank_count; i++) {
+    if (pcrs->banks[i].alg_id == alg)
+      return &pcrs->banks[i];
+  }
+  return nullptr;
+}
+
+static void tpm_pcr_extend_bank(MimeTpmPcrBank *bank, uint32_t pcr,
+                                const uint8_t *digest)
+{
+  if (!bank || pcr >= 24u || !bank->digest_size || bank->digest_size > 64u)
+    return;
+  uint8_t cat[128];
+  memcpy(cat, bank->values[pcr], bank->digest_size);
+  memcpy(cat + bank->digest_size, digest, bank->digest_size);
+  mime_wbcl_hash(bank->alg_id, bank->digest_size, cat,
+                 (size_t)bank->digest_size * 2u, bank->values[pcr]);
+}
+
+bool mime_wbcl_replay_pcrs(const uint8_t *wbcl, size_t wbcl_len,
+                           MimeTpmPcrs *out)
+{
+  memset(out, 0, sizeof(*out));
+  if (!wbcl || wbcl_len < 32u)
+    return false;
+  uint32_t first_type = tpm_le32(wbcl + 4u);
+  uint32_t first_size = tpm_le32(wbcl + 28u);
+  bool pcr0_extended = false;
+  if (first_type == 0x00000003u && first_size >= 29u &&
+      first_size <= wbcl_len - 32u &&
+      memcmp(wbcl + 32u, "Spec ID Event03", 16) == 0) {
+    const uint8_t *spec = wbcl + 32u;
+    uint32_t num_algs = tpm_le32(spec + 24u);
+    if (!num_algs || num_algs > 8u || 28u + num_algs * 4u > first_size)
+      return false;
+    uint16_t alg_ids[8] = {};
+    uint16_t alg_sizes[8] = {};
+    for (uint32_t i = 0; i < num_algs; i++) {
+      alg_ids[i] = tpm_le16(spec + 28u + i * 4u);
+      alg_sizes[i] = tpm_le16(spec + 30u + i * 4u);
+      if (!alg_sizes[i] || alg_sizes[i] > 128u)
+        return false;
+      if (alg_sizes[i] <= 64u && out->bank_count < 4u &&
+          !tpm_find_bank(out, alg_ids[i])) {
+        MimeTpmPcrBank *b = &out->banks[out->bank_count++];
+        b->alg_id = alg_ids[i];
+        b->digest_size = alg_sizes[i];
+        for (uint32_t p = 17u; p <= 22u; p++)
+          memset(b->values[p], 0xFF, b->digest_size);
+      }
+    }
+    size_t pos = 32u + first_size;
+    while (pos + 12u <= wbcl_len) {
+      uint32_t pcr = tpm_le32(wbcl + pos);
+      uint32_t ev_type = tpm_le32(wbcl + pos + 4u);
+      uint32_t dcount = tpm_le32(wbcl + pos + 8u);
+      if (dcount > 16u)
+        break;
+      size_t dpos = pos + 12u;
+      const uint8_t *dptrs[16] = {};
+      uint16_t daids[16] = {};
+      uint16_t daszs[16] = {};
+      bool ok = true;
+      for (uint32_t d = 0; d < dcount; d++) {
+        if (2u > wbcl_len - dpos) {
+          ok = false;
+          break;
+        }
+        uint16_t aid = tpm_le16(wbcl + dpos);
+        uint16_t asz = 0;
+        for (uint32_t k = 0; k < num_algs; k++) {
+          if (alg_ids[k] == aid) {
+            asz = alg_sizes[k];
+            break;
+          }
+        }
+        if (!asz)
+          asz = tpm_alg_digest_size(aid);
+        if (!asz || (size_t)(2u + asz) > wbcl_len - dpos) {
+          ok = false;
+          break;
+        }
+        daids[d] = aid;
+        daszs[d] = asz;
+        dptrs[d] = wbcl + dpos + 2u;
+        dpos += 2u + asz;
+      }
+      if (!ok || 4u > wbcl_len - dpos)
+        break;
+      uint32_t ev_size = tpm_le32(wbcl + dpos);
+      if (ev_size > wbcl_len - (dpos + 4u))
+        break;
+      const uint8_t *ev = wbcl + dpos + 4u;
+      if (ev_type == 0x00000003u) {
+        if (pcr == 0u && !pcr0_extended && ev_size >= 17u &&
+            memcmp(ev, "StartupLocality", 16) == 0) {
+          for (uint32_t bi = 0; bi < out->bank_count; bi++) {
+            uint16_t ds = out->banks[bi].digest_size;
+            if (ds)
+              out->banks[bi].values[0][ds - 1u] = ev[16];
+          }
+        }
+      }
+      else if (pcr < 24u) {
+        if (pcr == 0u)
+          pcr0_extended = true;
+        for (uint32_t d = 0; d < dcount; d++) {
+          MimeTpmPcrBank *b = tpm_find_bank(out, daids[d]);
+          if (b && b->digest_size == daszs[d])
+            tpm_pcr_extend_bank(b, pcr, dptrs[d]);
+        }
+        out->update_counter++;
+      }
+      pos = dpos + 4u + ev_size;
+    }
+    out->valid = out->bank_count > 0u;
+    return out->valid;
+  }
+
+  MimeTpmPcrBank *b = &out->banks[0];
+  b->alg_id = 0x0004u;
+  b->digest_size = 20u;
+  for (uint32_t p = 17u; p <= 22u; p++)
+    memset(b->values[p], 0xFF, 20u);
+  out->bank_count = 1u;
+  size_t pos = 0;
+  while (pos + 32u <= wbcl_len) {
+    uint32_t pcr = tpm_le32(wbcl + pos);
+    uint32_t ev_type = tpm_le32(wbcl + pos + 4u);
+    uint32_t ev_size = tpm_le32(wbcl + pos + 28u);
+    if (ev_size > wbcl_len - (pos + 32u))
+      break;
+    if (ev_type != 0x00000003u && pcr < 24u) {
+      tpm_pcr_extend_bank(b, pcr, wbcl + pos + 8u);
+      out->update_counter++;
+    }
+    pos += 32u + ev_size;
+  }
+  out->valid = true;
+  return true;
+}
+
+static void tpm_patch_pcr_read(const MimeTpmPcrs *pcrs, uint8_t *rsp,
+                               size_t rsp_len)
+{
+  if (!pcrs->valid || rsp_len < 22u)
+    return;
+  if (tpm_be32(rsp + 6u) != 0u)
+    return;
+  uint32_t sel_count = tpm_be32(rsp + 14u);
+  if (sel_count > 16u)
+    return;
+  struct {
+    uint16_t alg;
+    uint8_t len;
+    uint8_t bits[4];
+  } sels[16] = {};
+  size_t pos = 18u;
+  for (uint32_t i = 0; i < sel_count; i++) {
+    if (pos + 3u > rsp_len)
+      return;
+    sels[i].alg = tpm_be16(rsp + pos);
+    sels[i].len = rsp[pos + 2u];
+    pos += 3u;
+    if (sels[i].len > 4u || pos + sels[i].len > rsp_len)
+      return;
+    memcpy(sels[i].bits, rsp + pos, sels[i].len);
+    pos += sels[i].len;
+  }
+  if (pos + 4u > rsp_len)
+    return;
+  uint32_t val_count = tpm_be32(rsp + pos);
+  pos += 4u;
+  uint32_t vidx = 0;
+  for (uint32_t i = 0; i < sel_count; i++) {
+    const MimeTpmPcrBank *b = tpm_find_bank_const(pcrs, sels[i].alg);
+    for (uint32_t byte_i = 0; byte_i < sels[i].len; byte_i++) {
+      for (uint32_t bit = 0; bit < 8u; bit++) {
+        if (!(sels[i].bits[byte_i] & (1u << bit)))
+          continue;
+        if (vidx >= val_count || pos + 2u > rsp_len)
+          return;
+        uint16_t dlen = tpm_be16(rsp + pos);
+        pos += 2u;
+        if (pos + dlen > rsp_len)
+          return;
+        uint32_t pcr = byte_i * 8u + bit;
+        if (b && pcr < 24u && dlen == b->digest_size)
+          memcpy(rsp + pos, b->values[pcr], dlen);
+        pos += dlen;
+        vidx++;
+      }
+    }
+  }
+}
+
+static ssize_t tpm_synth_pcr_read(const MimeTpmPcrs *pcrs, const uint8_t *cmd,
+                                  size_t cmd_len, uint8_t *rsp,
+                                  size_t rsp_cap)
+{
+  if (!pcrs->valid || cmd_len < 14u || rsp_cap < 26u)
+    return -1;
+  uint32_t sel_count = tpm_be32(cmd + 10u);
+  if (sel_count > 16u)
+    return -1;
+  struct {
+    uint16_t alg;
+    uint8_t len;
+    uint8_t bits[4];
+  } sels[16] = {};
+  size_t cpos = 14u;
+  for (uint32_t i = 0; i < sel_count; i++) {
+    if (cpos + 3u > cmd_len)
+      return -1;
+    sels[i].alg = tpm_be16(cmd + cpos);
+    sels[i].len = cmd[cpos + 2u];
+    cpos += 3u;
+    if (sels[i].len > 4u || cpos + sels[i].len > cmd_len)
+      return -1;
+    memcpy(sels[i].bits, cmd + cpos, sels[i].len);
+    cpos += sels[i].len;
+  }
+  uint8_t out_bits[16][4] = {};
+  uint32_t val_count = 0;
+  for (uint32_t i = 0; i < sel_count; i++) {
+    const MimeTpmPcrBank *b = tpm_find_bank_const(pcrs, sels[i].alg);
+    if (!b)
+      continue;
+    for (uint32_t byte_i = 0; byte_i < sels[i].len; byte_i++) {
+      for (uint32_t bit = 0; bit < 8u; bit++) {
+        uint32_t pcr = byte_i * 8u + bit;
+        if ((sels[i].bits[byte_i] & (1u << bit)) && pcr < 24u &&
+            val_count < 8u) {
+          out_bits[i][byte_i] |= (uint8_t)(1u << bit);
+          val_count++;
+        }
+      }
+    }
+  }
+  size_t pos = 10u;
+  tpm_put_be16(rsp + 0u, 0x8001u);
+  tpm_put_be32(rsp + 6u, 0u);
+  tpm_put_be32(rsp + pos, pcrs->update_counter);
+  pos += 4u;
+  tpm_put_be32(rsp + pos, sel_count);
+  pos += 4u;
+  for (uint32_t i = 0; i < sel_count; i++) {
+    if (pos + 3u + sels[i].len > rsp_cap)
+      return -1;
+    tpm_put_be16(rsp + pos, sels[i].alg);
+    rsp[pos + 2u] = sels[i].len;
+    memcpy(rsp + pos + 3u, out_bits[i], sels[i].len);
+    pos += 3u + sels[i].len;
+  }
+  if (pos + 4u > rsp_cap)
+    return -1;
+  tpm_put_be32(rsp + pos, val_count);
+  pos += 4u;
+  for (uint32_t i = 0; i < sel_count; i++) {
+    const MimeTpmPcrBank *b = tpm_find_bank_const(pcrs, sels[i].alg);
+    if (!b)
+      continue;
+    for (uint32_t byte_i = 0; byte_i < sels[i].len; byte_i++) {
+      for (uint32_t bit = 0; bit < 8u; bit++) {
+        uint32_t pcr = byte_i * 8u + bit;
+        if (!(out_bits[i][byte_i] & (1u << bit)))
+          continue;
+        if (pos + 2u + b->digest_size > rsp_cap)
+          return -1;
+        tpm_put_be16(rsp + pos, b->digest_size);
+        memcpy(rsp + pos + 2u, b->values[pcr], b->digest_size);
+        pos += 2u + b->digest_size;
+      }
+    }
+  }
+  tpm_put_be32(rsp + 2u, (uint32_t)pos);
+  return (ssize_t)pos;
+}
+
+static void tpm_track_pcr_update(MimeTpmPcrs *pcrs, const uint8_t *cmd,
+                                 size_t cmd_len)
+{
+  if (!pcrs->valid || cmd_len < 14u)
+    return;
+  uint16_t tag = tpm_be16(cmd);
+  uint32_t cc = tpm_be32(cmd + 6u);
+  uint32_t pcr = tpm_be32(cmd + 10u);
+  if (pcr >= 24u)
+    return;
+  if (cc == 0x0000013Du) {
+    for (uint32_t i = 0; i < pcrs->bank_count; i++)
+      memset(pcrs->banks[i].values[pcr], 0, pcrs->banks[i].digest_size);
+    pcrs->update_counter++;
+    return;
+  }
+  if (cc != 0x00000182u)
+    return;
+  size_t pos = 14u;
+  if (tag == 0x8002u) {
+    if (pos + 4u > cmd_len)
+      return;
+    uint32_t auth_sz = tpm_be32(cmd + pos);
+    pos += 4u;
+    if (auth_sz > cmd_len - pos)
+      return;
+    pos += auth_sz;
+  }
+  if (pos + 4u > cmd_len)
+    return;
+  uint32_t count = tpm_be32(cmd + pos);
+  pos += 4u;
+  if (count > 16u)
+    return;
+  for (uint32_t i = 0; i < count; i++) {
+    if (pos + 2u > cmd_len)
+      return;
+    uint16_t alg = tpm_be16(cmd + pos);
+    pos += 2u;
+    uint16_t dsz = tpm_alg_digest_size(alg);
+    if (!dsz || pos + dsz > cmd_len)
+      return;
+    MimeTpmPcrBank *b = tpm_find_bank(pcrs, alg);
+    if (b && b->digest_size == dsz)
+      tpm_pcr_extend_bank(b, pcr, cmd + pos);
+    pos += dsz;
+  }
+  pcrs->update_counter++;
+}
+
+static ssize_t tpm_execute_cmd(MimeVm *vm, const uint8_t *cmd, size_t cmd_len,
+                               uint8_t *rsp, size_t rsp_cap)
+{
+  if (cmd_len < 10u)
+    return -1;
+  uint32_t cc = tpm_be32(cmd + 6u);
+  ssize_t r = -1;
+  if (vm->tpm_fd >= 0) {
+    ssize_t w = write(vm->tpm_fd, cmd, cmd_len);
+    if (w == (ssize_t)cmd_len)
+      r = read(vm->tpm_fd, rsp, rsp_cap);
+  }
+  else if (cc == 0x0000017Eu && vm->tpm_pcrs.valid) {
+    return tpm_synth_pcr_read(&vm->tpm_pcrs, cmd, cmd_len, rsp, rsp_cap);
+  }
+  if (r >= 10 && tpm_be32(rsp + 6u) == 0u) {
+    if (cc == 0x0000017Eu)
+      tpm_patch_pcr_read(&vm->tpm_pcrs, rsp, (size_t)r);
+    else if (cc == 0x00000182u || cc == 0x0000013Du)
+      tpm_track_pcr_update(&vm->tpm_pcrs, cmd, cmd_len);
+  }
+  return r;
 }
 
 static uint16_t tpm_vendor_vid(const uint8_t mfg[4]) {
@@ -875,7 +1300,13 @@ static bool tpm_get_prop(MimeVm *vm, uint32_t prop, uint8_t out[4])
 void mime_tpm_crb_init(MimeVm *vm) {
   MimeTpmCrb *crb = &vm->tpm_crb;
   memset(crb, 0, sizeof(*crb));
+  memset(&vm->tpm_pcrs, 0, sizeof(vm->tpm_pcrs));
   memset(&g_tpm_tis, 0, sizeof(g_tpm_tis));
+  if (vm->boot && vm->boot->tpm_wbcl_phys && vm->boot->tpm_wbcl_size &&
+      vm->boot->tpm_wbcl_size <= MIME_LAYOUT_WBCL_MAX) {
+    mime_wbcl_replay_pcrs(vm->ram + MIME_LAYOUT_WBCL, vm->boot->tpm_wbcl_size,
+                          &vm->tpm_pcrs);
+  }
   crb->base = 0xFED40000ull;
   crb->ctrl_area = 0xFED40040ull;
   bool has_acpi = false;
@@ -903,8 +1334,11 @@ void mime_tpm_crb_init(MimeVm *vm) {
   }
   if (vm->tpm_fd < 0 && !has_acpi)
     return;
-  bool is_tis = start_method == 6u ||
-                (vm->boot && vm->boot->host_tpm_interface == 1u);
+  bool is_tis = has_acpi
+                    ? (start_method == 6u)
+                    : (vm->boot && vm->boot->host_tpm_interface == 1u);
+  if (has_acpi && vm->boot)
+    vm->boot->host_tpm_interface = is_tis ? 1u : 2u;
   if (is_tis) {
     crb->base = 0xFED40000ull;
     crb->ctrl_area = 0xFED40000ull;
@@ -935,10 +1369,11 @@ void mime_tpm_crb_init(MimeVm *vm) {
   }
   if (!vid)
     vid = tpm_fallback_vid();
-  crb->intf_id = is_tis ? 0x00002100u : 0x00001111u;
+  crb->intf_id = is_tis ? 0x00002100u : 0x00005911u;
   crb->intf_id_hi = ((uint32_t)did << 16) | (uint32_t)vid;
+  crb->active_loc = 0u;
   crb->loc_state = 0x83u;
-  crb->loc_sts = 0x01u;
+  crb->loc_sts[0] = 0x01u;
   crb->ctrl_sts = 0x02u;
   crb->cmd_size = sizeof(crb->data);
   crb->cmd_addr = crb->ctrl_area + 0x40ull;
@@ -957,37 +1392,62 @@ void mime_tpm_crb_init(MimeVm *vm) {
   }
 }
 
-static uint32_t crb_read32(const MimeTpmCrb *crb, uint32_t reg)
+static bool crb_loc_active(const MimeTpmCrb *crb, uint32_t loc)
+{
+  return (crb->loc_state & 0x02u) != 0 && loc == crb->active_loc;
+}
+
+static void crb_set_loc_addrs(MimeTpmCrb *crb, uint32_t loc)
+{
+  uint64_t buf_addr =
+      (loc == 0u && (crb->ctrl_area & 0xFFFull) != 0x40ull)
+          ? crb->ctrl_area + 0x40ull
+          : crb->base + (uint64_t)loc * 0x1000ull + 0x80ull;
+  crb->cmd_addr = buf_addr;
+  crb->rsp_addr = buf_addr;
+}
+
+static uint32_t crb_read32(const MimeTpmCrb *crb, uint32_t loc, uint32_t reg)
 {
   switch (reg) {
-  case 0x00:
-    return crb->loc_state;
-  case 0x0C:
-    return crb->loc_sts;
-  case 0x30:
-    return crb->intf_id;
-  case 0x34:
-    return crb->intf_id_hi;
-  case 0x44:
-    return crb->ctrl_sts;
-  case 0x48:
-    return crb->ctrl_cancel;
-  case 0x4C:
-    return crb->ctrl_start;
-  case 0x54:
-    return crb->cmd_size;
-  case 0x58:
-    return (uint32_t)crb->cmd_addr;
-  case 0x5C:
-    return (uint32_t)(crb->cmd_addr >> 32);
-  case 0x60:
-    return crb->rsp_size;
-  case 0x64:
-    return (uint32_t)crb->rsp_addr;
-  case 0x68:
-    return (uint32_t)(crb->rsp_addr >> 32);
-  default:
-    return 0;
+    case 0x00:
+      return crb->loc_state;
+    case 0x0C:
+      return loc < 5u ? crb->loc_sts[loc] : 0u;
+    case 0x30:
+      return crb->intf_id;
+    case 0x34:
+      return crb->intf_id_hi;
+    default:
+      break;
+  }
+  if (!crb_loc_active(crb, loc))
+    return 0u;
+  switch (reg) {
+    case 0x44:
+      return crb->ctrl_sts;
+    case 0x48:
+      return crb->ctrl_cancel;
+    case 0x4C:
+      return crb->ctrl_start;
+    case 0x50:
+      return crb->int_enable;
+    case 0x54:
+      return crb->int_sts;
+    case 0x58:
+      return crb->cmd_size;
+    case 0x5C:
+      return (uint32_t)crb->cmd_addr;
+    case 0x60:
+      return (uint32_t)(crb->cmd_addr >> 32);
+    case 0x64:
+      return crb->rsp_size;
+    case 0x68:
+      return (uint32_t)crb->rsp_addr;
+    case 0x6C:
+      return (uint32_t)(crb->rsp_addr >> 32);
+    default:
+      return 0u;
   }
 }
 
@@ -995,12 +1455,15 @@ static bool crb_data_offset(const MimeTpmCrb *crb, uint64_t addr, size_t len,
                             size_t *off_out) {
   if (len > sizeof(crb->data))
     return false;
-  uint64_t bases[3] = {
+  uint64_t loc_off = (uint64_t)crb->active_loc * 0x1000ull;
+  uint64_t bases[5] = {
+    crb->base + loc_off + 0x80ull,
     crb->base + 0x80ull,
     (crb->ctrl_area & 0xFFFull) != 0x40ull ? crb->ctrl_area + 0x40ull : 0ull,
+    crb->base != 0xFED40000ull ? 0xFED40080ull + loc_off : 0ull,
     crb->base != 0xFED40000ull ? 0xFED40080ull : 0ull,
   };
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 5; i++) {
     if (!bases[i])
       continue;
     if (addr >= bases[i] && addr - bases[i] <= sizeof(crb->data) - len) {
@@ -1056,11 +1519,8 @@ static void crb_submit(MimeVm *vm, MimeTpmCrb *crb) {
     uint32_t cmd_len = ((uint32_t)hdr[2] << 24) | ((uint32_t)hdr[3] << 16) |
                        ((uint32_t)hdr[4] << 8) | hdr[5];
     if (cmd_len >= 10 && cmd_len <= cmd_cap &&
-        crb_buf_read(vm, crb, crb->cmd_addr, cmd, cmd_len) &&
-        vm->tpm_fd >= 0) {
-      ssize_t w = write(vm->tpm_fd, cmd, cmd_len);
-      if (w == (ssize_t)cmd_len)
-        r = read(vm->tpm_fd, rsp, sizeof(rsp));
+        crb_buf_read(vm, crb, crb->cmd_addr, cmd, cmd_len)) {
+      r = tpm_execute_cmd(vm, cmd, cmd_len, rsp, sizeof(rsp));
     }
   }
   if (r >= 10 && (size_t)r <= rsp_cap)
@@ -1068,59 +1528,92 @@ static void crb_submit(MimeVm *vm, MimeTpmCrb *crb) {
   else if (rsp_cap >= sizeof(fail))
     crb_buf_write(vm, crb, crb->rsp_addr, fail, sizeof(fail));
   crb->ctrl_start = 0;
+  crb->int_sts |= 0x01u;
 }
 
-static void crb_write32(MimeVm *vm, MimeTpmCrb *crb, uint32_t reg,
-                        uint32_t val)
+static void crb_write32(MimeVm *vm, MimeTpmCrb *crb, uint32_t loc,
+                        uint32_t reg, uint32_t val)
 {
-  switch (reg) {
-  case 0x08:
+  if (reg == 0x08u && loc < 5u) {
     if (val & 1u) {
-      crb->loc_state |= 0x02u;
-      crb->loc_sts |= 0x01u;
+      if (!(crb->loc_state & 0x02u) || crb->active_loc == loc) {
+        crb->active_loc = loc;
+        crb->loc_state = 0x83u | ((loc & 7u) << 2);
+        memset(crb->loc_sts, 0, sizeof(crb->loc_sts));
+        crb->loc_sts[loc] = 0x01u;
+        crb_set_loc_addrs(crb, loc);
+        crb->int_sts |= 0x04u;
+      }
     }
     if (val & 2u) {
-      crb->loc_state &= ~0x02u;
-      crb->loc_sts &= ~0x01u;
+      if ((crb->loc_state & 0x02u) && crb->active_loc == loc) {
+        crb->loc_state = 0x81u;
+        crb->loc_sts[loc] &= ~0x01u;
+        crb->int_sts |= 0x04u;
+      }
     }
-    break;
-  case 0x40:
-    if (val & 1u)
-      crb->ctrl_sts &= ~0x02u;
-    if (val & 2u)
-      crb->ctrl_sts |= 0x02u;
-    break;
-  case 0x48:
-    crb->ctrl_cancel = val;
-    if (val & 1u)
-      crb->ctrl_start = 0;
-    break;
-  case 0x4C:
-    if (val & 1u) {
-      crb->ctrl_start = 1;
-      crb_submit(vm, crb);
+    if (val & 4u) {
+      if (!(crb->loc_state & 0x02u) || loc > crb->active_loc) {
+        if (crb->loc_state & 0x02u)
+          crb->loc_sts[crb->active_loc] = 0x02u;
+        crb->active_loc = loc;
+        crb->loc_state = 0x83u | ((loc & 7u) << 2);
+        crb->loc_sts[loc] = 0x01u;
+        crb_set_loc_addrs(crb, loc);
+        crb->int_sts |= 0x04u;
+      }
     }
-    break;
-  case 0x54:
-    crb->cmd_size = val;
-    break;
-  case 0x58:
-    crb->cmd_addr = (crb->cmd_addr & 0xFFFFFFFF00000000ull) | val;
-    break;
-  case 0x5C:
-    crb->cmd_addr = (crb->cmd_addr & 0xFFFFFFFFull) | ((uint64_t)val << 32);
-    break;
-  case 0x60:
-    crb->rsp_size = val;
-    break;
-  case 0x64:
-    crb->rsp_addr = (crb->rsp_addr & 0xFFFFFFFF00000000ull) | val;
-    break;
-  case 0x68:
-    crb->rsp_addr = (crb->rsp_addr & 0xFFFFFFFFull) | ((uint64_t)val << 32);
-    break;
-  default:
-    break;
+    return;
+  }
+  if (!crb_loc_active(crb, loc))
+    return;
+  switch (reg) {
+    case 0x40:
+      if (val & 1u) {
+        crb->ctrl_sts &= ~0x02u;
+        crb->int_sts |= 0x80u;
+      }
+      if (val & 2u)
+        crb->ctrl_sts |= 0x02u;
+      break;
+    case 0x48:
+      crb->ctrl_cancel = val;
+      if (val & 1u)
+        crb->ctrl_start = 0;
+      break;
+    case 0x4C:
+      if (val & 1u) {
+        crb->ctrl_start = 1;
+        crb->int_sts &= ~0x01u;
+        crb_submit(vm, crb);
+      }
+      break;
+    case 0x50:
+      crb->int_enable = val;
+      break;
+    case 0x54:
+      crb->int_sts &= ~val;
+      break;
+    case 0x58:
+      crb->cmd_size = val;
+      break;
+    case 0x5C:
+      crb->cmd_addr = (crb->cmd_addr & 0xFFFFFFFF00000000ull) | val;
+      break;
+    case 0x60:
+      crb->cmd_addr = (crb->cmd_addr & 0xFFFFFFFFull) | ((uint64_t)val << 32);
+      break;
+    case 0x64:
+      crb->rsp_size = val;
+      break;
+    case 0x68:
+      crb->rsp_addr = (crb->rsp_addr & 0xFFFFFFFF00000000ull) | val;
+      break;
+    case 0x6C:
+      crb->rsp_addr = (crb->rsp_addr & 0xFFFFFFFFull) | ((uint64_t)val << 32);
+      break;
+    default:
+      break;
   }
 }
 
@@ -1168,15 +1661,14 @@ static void tis_submit(MimeVm *vm, TpmTisState *tis) {
     0x80, 0x01, 0, 0, 0, 10, 0, 0, 0x01, 0x01,
   };
   ssize_t r = -1;
-  if (tis->tx_len >= 10u && vm->tpm_fd >= 0) {
+  if (tis->tx_len >= 10u) {
     uint32_t cmd_len = ((uint32_t)tis->tx_buf[2] << 24) |
                        ((uint32_t)tis->tx_buf[3] << 16) |
                        ((uint32_t)tis->tx_buf[4] << 8) | tis->tx_buf[5];
     if (cmd_len >= 10u && cmd_len <= tis->tx_len &&
         cmd_len <= sizeof(tis->tx_buf)) {
-      ssize_t w = write(vm->tpm_fd, tis->tx_buf, cmd_len);
-      if (w == (ssize_t)cmd_len)
-        r = read(vm->tpm_fd, tis->rx_buf, sizeof(tis->rx_buf));
+      r = tpm_execute_cmd(vm, tis->tx_buf, cmd_len, tis->rx_buf,
+                          sizeof(tis->rx_buf));
     }
   }
   if (r >= 10 && (size_t)r <= sizeof(tis->rx_buf)) {
@@ -1374,44 +1866,53 @@ bool mime_tpm_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool is_write,
   }
   if (!hit)
     return false;
-  if (off >= 0x1000ull) {
+  uint32_t loc = (uint32_t)(off >> 12);
+  uint32_t lo = (uint32_t)(off & 0xFFFull);
+  if (loc >= 5u || lo + len > 0x1000u) {
     if (!is_write)
       memset(data, 0, len);
     return true;
   }
   pthread_mutex_lock(&vm->tpm_lock);
-  if (off >= 0x80ull && off + len <= 0x1000ull) {
-    if (is_write)
-      memcpy(crb->data + (off - 0x80ull), data, len);
-    else
-      memcpy(data, crb->data + (off - 0x80ull), len);
+  if (lo >= 0x80u && lo + len <= 0x1000u) {
+    if (crb_loc_active(crb, loc)) {
+      if (is_write)
+        memcpy(crb->data + (lo - 0x80u), data, len);
+      else
+        memcpy(data, crb->data + (lo - 0x80u), len);
+    }
+    else if (!is_write) {
+      memset(data, 0, len);
+    }
     pthread_mutex_unlock(&vm->tpm_lock);
     return true;
   }
   if (!is_write) {
     memset(data, 0, len);
     for (uint32_t i = 0; i < len; i++) {
-      uint32_t p = (uint32_t)(off + i);
+      uint32_t p = lo + i;
       if (p >= 0x80u) {
-        data[i] = crb->data[p - 0x80u];
+        data[i] = crb_loc_active(crb, loc) ? crb->data[p - 0x80u] : 0u;
       }
       else {
         uint32_t reg = p & ~3u;
         uint32_t shift = (p & 3u) * 8u;
-        data[i] = (uint8_t)(crb_read32(crb, reg) >> shift);
+        data[i] = (uint8_t)(crb_read32(crb, loc, reg) >> shift);
       }
     }
   }
   else {
     uint32_t pos = 0;
     while (pos < len) {
-      uint32_t p = (uint32_t)(off + pos);
+      uint32_t p = lo + pos;
       if (p >= 0x80u) {
-        crb->data[p - 0x80u] = data[pos++];
+        if (crb_loc_active(crb, loc))
+          crb->data[p - 0x80u] = data[pos];
+        pos++;
         continue;
       }
       uint32_t reg = p & ~3u;
-      uint32_t cur = crb_read32(crb, reg);
+      uint32_t cur = crb_read32(crb, loc, reg);
       uint32_t start = p & 3u;
       uint32_t take = 4u - start;
       if (take > len - pos)
@@ -1420,7 +1921,7 @@ bool mime_tpm_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool is_write,
         uint32_t shift = (start + k) * 8u;
         cur = (cur & ~(0xFFu << shift)) | ((uint32_t)data[pos + k] << shift);
       }
-      crb_write32(vm, crb, reg, cur);
+      crb_write32(vm, crb, loc, reg, cur);
       pos += take;
     }
   }
@@ -1440,6 +1941,8 @@ static void ioapic_add(MimeVm *vm, uint64_t base, uint32_t id)
   vm->ioapic_bases[idx] = base;
   vm->ioapic_ids[idx] = id;
   vm->ioapic_sels[idx] = 0;
+  for (uint32_t r = 0; r < 48u; r++)
+    vm->ioapic_redir[idx][r] = (r & 1u) ? 0u : 0x00010000u;
 }
 
 static void iommu_add(MimeVm *vm, uint64_t base, bool is_amd)
@@ -1472,6 +1975,9 @@ void mime_platform_timers_init(MimeVm *vm)
 #endif
   vm->hpet_base = 0xFED00000ull;
   vm->hpet_start_ns = mime_now_ns();
+  vm->hpet_gen_conf = 1ull;
+  vm->hpet_counter_base = 0ull;
+  vm->hpet_int_status = 0ull;
   vm->hpet_block_id = ((uint32_t)vendor_id << 16) | 0xA201u;
   vm->pm_tmr_port = 0;
   vm->pm_tmr_32bit = false;
@@ -1480,9 +1986,13 @@ void mime_platform_timers_init(MimeVm *vm)
   memset(vm->ioapic_bases, 0, sizeof(vm->ioapic_bases));
   memset(vm->ioapic_sels, 0, sizeof(vm->ioapic_sels));
   memset(vm->ioapic_ids, 0, sizeof(vm->ioapic_ids));
+  memset(vm->ioapic_redir, 0, sizeof(vm->ioapic_redir));
   vm->iommu_count = 0;
   memset(vm->iommu_bases, 0, sizeof(vm->iommu_bases));
   memset(vm->iommu_is_amd, 0, sizeof(vm->iommu_is_amd));
+  vm->iommu_dmar_haw = vm->hv_phys_bits > 0
+                           ? (uint8_t)(vm->hv_phys_bits - 1u)
+                           : 38u;
   memset(vm->cmos_idx, 0, sizeof(vm->cmos_idx));
   memset(vm->cmos_ram, 0, sizeof(vm->cmos_ram));
   vm->cmos_ram[0x0A] = 0x26u;
@@ -1492,6 +2002,37 @@ void mime_platform_timers_init(MimeVm *vm)
   vm->cmos_ram[0x0E] = 0x00u;
   vm->cmos_ram[0x0F] = 0x00u;
   vm->cmos_ram[0x14] = 0x01u;
+  vm->cmos_ram[0x15] = 0x80u;
+  vm->cmos_ram[0x16] = 0x02u;
+  uint64_t ext_kb = vm->ram_size > 0x100000ull
+                        ? (vm->ram_size - 0x100000ull) / 1024ull
+                        : 0ull;
+  uint16_t ext16 = ext_kb > 0xFFFFull ? 0xFFFFu : (uint16_t)ext_kb;
+  vm->cmos_ram[0x17] = (uint8_t)ext16;
+  vm->cmos_ram[0x18] = (uint8_t)(ext16 >> 8);
+  vm->cmos_ram[0x30] = (uint8_t)ext16;
+  vm->cmos_ram[0x31] = (uint8_t)(ext16 >> 8);
+  if (vm->ram_size > (16ull << 20)) {
+    uint64_t above16 = (vm->ram_size - (16ull << 20)) >> 16;
+    if (above16 > 0xFFFFull)
+      above16 = 0xFFFFull;
+    vm->cmos_ram[0x34] = (uint8_t)above16;
+    vm->cmos_ram[0x35] = (uint8_t)(above16 >> 8);
+  }
+  uint16_t cmos_sum = 0;
+  for (int r = 0x10; r <= 0x2D; r++)
+    cmos_sum = (uint16_t)(cmos_sum + vm->cmos_ram[r]);
+  vm->cmos_ram[0x2E] = (uint8_t)(cmos_sum >> 8);
+  vm->cmos_ram[0x2F] = (uint8_t)cmos_sum;
+  memset(vm->pit_ch, 0, sizeof(vm->pit_ch));
+  for (int c = 0; c < 3; c++) {
+    vm->pit_ch[c].reload = 0u;
+    vm->pit_ch[c].mode = 3u;
+    vm->pit_ch[c].access = 3u;
+    vm->pit_ch[c].active = true;
+    vm->pit_ch[c].start_ns = vm->hpet_start_ns;
+  }
+  vm->port61 = 0x00u;
   if (vm->boot && vm->boot->firmware_phys &&
       vm->boot->firmware_size >= sizeof(MimeFirmware)) {
     const MimeFirmware *fw =
@@ -1548,6 +2089,8 @@ void mime_platform_timers_init(MimeVm *vm)
           }
         }
         else if (t->signature == 0x52414D44u && t->length >= 48) {
+          if (tbl[36])
+            vm->iommu_dmar_haw = tbl[36];
           uint32_t pos = 48;
           while (pos + 4 <= t->length) {
             uint16_t type = 0, rlen = 0;
@@ -1586,71 +2129,144 @@ void mime_platform_timers_init(MimeVm *vm)
     ioapic_add(vm, 0xFEC00000ull, 0u);
 }
 
+static uint64_t hpet_counter_now(const MimeVm *vm)
+{
+  uint64_t ticks = vm->hpet_counter_base;
+  if (vm->hpet_gen_conf & 1ull) {
+    uint64_t now = mime_now_ns();
+    uint64_t ns = now > vm->hpet_start_ns ? now - vm->hpet_start_ns : 0ull;
+    ticks += (uint64_t)(((__uint128_t)ns * 14318180ull) / 1000000000ull);
+  }
+  if (!(vm->hpet_block_id & (1u << 13)))
+    ticks &= 0xFFFFFFFFull;
+  return ticks;
+}
+
 static uint64_t hpet_read64(const MimeVm *vm, uint32_t reg)
 {
   switch (reg) {
-  case 0x00:
-    return (uint64_t)vm->hpet_block_id | (69841279ull << 32);
-  case 0x10:
-    return 1ull;
-  case 0xF0: {
-    uint64_t ns = mime_now_ns() - vm->hpet_start_ns;
-    uint64_t ticks =
-        (uint64_t)(((__uint128_t)ns * 14318180ull) / 1000000000ull);
-    if (!(vm->hpet_block_id & (1u << 13)))
-      ticks &= 0xFFFFFFFFull;
-    return ticks;
-  }
-  default:
-    if (reg >= 0x100u && (reg & 0x1Fu) == 0) {
-      uint32_t idx = (reg - 0x100u) >> 5;
-      uint32_t count = ((vm->hpet_block_id >> 8) & 0x1Fu) + 1u;
-      if (idx < count)
-        return (vm->hpet_block_id & (1u << 13)) ? 0x30ull : 0x10ull;
-    }
-    return 0;
+    case 0x00:
+      return (uint64_t)vm->hpet_block_id | (69841279ull << 32);
+    case 0x10:
+      return vm->hpet_gen_conf;
+    case 0x20:
+      return vm->hpet_int_status;
+    case 0xF0:
+      return hpet_counter_now(vm);
+    default:
+      if (reg >= 0x100u && (reg & 0x1Fu) == 0) {
+        uint32_t idx = (reg - 0x100u) >> 5;
+        uint32_t count = ((vm->hpet_block_id >> 8) & 0x1Fu) + 1u;
+        if (idx < count)
+          return (vm->hpet_block_id & (1u << 13)) ? 0x30ull : 0x10ull;
+      }
+      return 0;
   }
 }
 
-static uint32_t ioapic_read_reg(uint32_t id, uint32_t sel)
+static void hpet_write64(MimeVm *vm, uint32_t reg, uint64_t val)
+{
+  switch (reg) {
+    case 0x10: {
+      bool was_en = (vm->hpet_gen_conf & 1ull) != 0;
+      bool now_en = (val & 1ull) != 0;
+      if (was_en && !now_en)
+        vm->hpet_counter_base = hpet_counter_now(vm);
+      else if (!was_en && now_en)
+        vm->hpet_start_ns = mime_now_ns();
+      vm->hpet_gen_conf = val & 3ull;
+      break;
+    }
+    case 0x20:
+      vm->hpet_int_status &= ~val;
+      break;
+    case 0xF0:
+      if (!(vm->hpet_block_id & (1u << 13)))
+        val &= 0xFFFFFFFFull;
+      vm->hpet_counter_base = val;
+      vm->hpet_start_ns = mime_now_ns();
+      break;
+    default:
+      break;
+  }
+}
+
+static uint32_t ioapic_read_reg(const MimeVm *vm, uint32_t idx, uint32_t sel)
 {
   switch (sel) {
-  case 0x00:
-    return (id & 0xFu) << 24;
-  case 0x01:
-    return (23u << 16) | 0x20u;
-  case 0x02:
-    return (id & 0xFu) << 24;
-  default:
-    if (sel >= 0x10u && sel < 0x40u)
-      return (sel & 1u) ? 0u : 0x00010000u;
-    return 0;
+    case 0x00:
+      return (vm->ioapic_ids[idx] & 0xFu) << 24;
+    case 0x01:
+      return (23u << 16) | 0x20u;
+    case 0x02:
+      return (vm->ioapic_ids[idx] & 0xFu) << 24;
+    default:
+      if (sel >= 0x10u && sel < 0x40u)
+        return vm->ioapic_redir[idx][sel - 0x10u];
+      return 0;
   }
 }
 
-static uint64_t iommu_read64(bool is_amd, uint32_t reg)
+static void ioapic_write_reg(MimeVm *vm, uint32_t idx, uint32_t sel,
+                             uint32_t val)
 {
+  if (sel == 0x00u)
+    vm->ioapic_ids[idx] = (val >> 24) & 0xFu;
+  else if (sel >= 0x10u && sel < 0x40u)
+    vm->ioapic_redir[idx][sel - 0x10u] = val;
+}
+
+static uint64_t iommu_read64(const MimeVm *vm, bool is_amd, uint32_t idx,
+                             uint32_t reg)
+{
+  bool active = vm->hv_host_iommu || (vm->boot && vm->boot->host_iommu);
   if (is_amd) {
+    uint64_t base_pa = 0x000000007F400000ull + (uint64_t)idx * 0x40000ull;
     switch (reg) {
-    case 0x30:
-      return 0x0000000000002849ull;
-    case 0x2020:
-      return 0ull;
-    default:
-      return 0ull;
+      case 0x00:
+        return active ? (base_pa | 0x1FFull) : 0ull;
+      case 0x08:
+        return active ? ((base_pa + 0x10000ull) | (8ull << 56)) : 0ull;
+      case 0x10:
+        return active ? ((base_pa + 0x20000ull) | (8ull << 56)) : 0ull;
+      case 0x18:
+        return active ? 0x000000000000100Full : 0ull;
+      case 0x30:
+        return 0x0000000000002849ull;
+      case 0x2020:
+        return active ? 0x30ull : 0ull;
+      default:
+        return 0ull;
     }
   }
+  uint64_t haw = vm->iommu_dmar_haw ? vm->iommu_dmar_haw : 38u;
+  if (haw < 38u)
+    haw = 38u;
+  if (haw > 56u)
+    haw = 56u;
+  uint64_t base_pa = 0x000000007F400000ull + (uint64_t)idx * 0x10000ull;
   switch (reg) {
-  case 0x00:
-    return 0x10ull;
-  case 0x08:
-    return 0x00C0000020660462ull;
-  case 0x10:
-    return 0x0000000000F0105Eull;
-  case 0x18:
-    return 0ull;
-  default:
-    return 0ull;
+    case 0x00:
+      return 0x10ull;
+    case 0x08: {
+      uint64_t sagaw = haw >= 47u ? 0x06ull : 0x02ull;
+      return 0x02ull | (1ull << 5) | (1ull << 6) | (sagaw << 8) |
+             ((haw & 0x3Full) << 16) | (1ull << 22) | (0x22ull << 24) |
+             (0x3ull << 34) | (1ull << 39) | (0x07ull << 40) |
+             (0x12ull << 48) | (1ull << 54) | (1ull << 55);
+    }
+    case 0x10:
+      return 0x0000000000F0105Eull;
+    case 0x18:
+      return active ? (0xC7000000ull << 32) : 0ull;
+    case 0x20:
+      return active ? base_pa : 0ull;
+    case 0x90:
+      return active ? (base_pa + 0x4000ull) : 0ull;
+    case 0xB8:
+      return active ? ((base_pa + 0x8000ull) | 0x0Bull) : 0ull;
+    default:
+      return 0ull;
   }
 }
 
@@ -1671,8 +2287,9 @@ bool mime_platform_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool is_write,
   }
   if (vm->hpet_base && addr >= vm->hpet_base &&
       addr + len <= vm->hpet_base + 0x1000ull) {
+    uint32_t off = (uint32_t)(addr - vm->hpet_base);
+    pthread_mutex_lock(&g_platform_lock);
     if (!is_write) {
-      uint32_t off = (uint32_t)(addr - vm->hpet_base);
       uint32_t reg = off & ~7u;
       uint64_t val = hpet_read64(vm, reg);
       for (uint32_t i = 0; i < len; i++) {
@@ -1684,6 +2301,25 @@ bool mime_platform_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool is_write,
         data[i] = (uint8_t)(val >> ((p & 7u) * 8u));
       }
     }
+    else {
+      uint32_t pos = 0;
+      while (pos < len) {
+        uint32_t p = off + pos;
+        uint32_t reg = p & ~7u;
+        uint32_t start = p & 7u;
+        uint32_t take = 8u - start;
+        if (take > len - pos)
+          take = len - pos;
+        uint64_t cur = hpet_read64(vm, reg);
+        for (uint32_t k = 0; k < take; k++) {
+          uint32_t shift = (start + k) * 8u;
+          cur = (cur & ~(0xFFull << shift)) | ((uint64_t)data[pos + k] << shift);
+        }
+        hpet_write64(vm, reg, cur);
+        pos += take;
+      }
+    }
+    pthread_mutex_unlock(&g_platform_lock);
     return true;
   }
   for (uint32_t i = 0; i < vm->ioapic_count; i++) {
@@ -1691,27 +2327,36 @@ bool mime_platform_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool is_write,
     if (!base || addr < base || addr + len > base + 0x1000ull)
       continue;
     uint32_t off = (uint32_t)(addr - base);
+    pthread_mutex_lock(&g_platform_lock);
     if (off == 0x00u && len <= 4) {
       if (is_write) {
         uint32_t v = 0;
         memcpy(&v, data, len);
-        __atomic_store_n(&vm->ioapic_sels[i], v & 0xFFu, __ATOMIC_RELAXED);
+        vm->ioapic_sels[i] = v & 0xFFu;
       }
       else {
-        uint32_t v = __atomic_load_n(&vm->ioapic_sels[i], __ATOMIC_RELAXED);
+        uint32_t v = vm->ioapic_sels[i];
         memcpy(data, &v, len);
       }
     }
     else if (off == 0x10u && len <= 4) {
-      if (!is_write) {
-        uint32_t sel = __atomic_load_n(&vm->ioapic_sels[i], __ATOMIC_RELAXED);
-        uint32_t v = ioapic_read_reg(vm->ioapic_ids[i], sel);
+      uint32_t sel = vm->ioapic_sels[i];
+      if (is_write) {
+        uint32_t cur = ioapic_read_reg(vm, i, sel);
+        uint32_t v = 0;
+        memcpy(&v, data, len);
+        uint32_t mask = len == 4u ? 0xFFFFFFFFu : ((1u << (len * 8u)) - 1u);
+        ioapic_write_reg(vm, i, sel, (cur & ~mask) | (v & mask));
+      }
+      else {
+        uint32_t v = ioapic_read_reg(vm, i, sel);
         memcpy(data, &v, len);
       }
     }
     else if (!is_write) {
       memset(data, 0, len);
     }
+    pthread_mutex_unlock(&g_platform_lock);
     return true;
   }
   for (uint32_t i = 0; i < vm->iommu_count; i++) {
@@ -1722,12 +2367,12 @@ bool mime_platform_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool is_write,
     if (!is_write) {
       uint32_t off = (uint32_t)(addr - base);
       uint32_t reg = off & ~7u;
-      uint64_t val = iommu_read64(vm->iommu_is_amd[i], reg);
+      uint64_t val = iommu_read64(vm, vm->iommu_is_amd[i], i, reg);
       for (uint32_t k = 0; k < len; k++) {
         uint32_t p = off + k;
         if ((p & ~7u) != reg) {
           reg = p & ~7u;
-          val = iommu_read64(vm->iommu_is_amd[i], reg);
+          val = iommu_read64(vm, vm->iommu_is_amd[i], i, reg);
         }
         data[k] = (uint8_t)(val >> ((p & 7u) * 8u));
       }
@@ -1750,8 +2395,13 @@ static uint8_t cmos_read_reg(MimeVm *vm, uint8_t idx)
     __atomic_store_n(&vm->cmos_ram[0x0C], 0u, __ATOMIC_RELAXED);
     return 0u;
   }
-  if (idx == 0x0Au)
-    return __atomic_load_n(&vm->cmos_ram[0x0A], __ATOMIC_RELAXED) & 0x7Fu;
+  if (idx == 0x0Au) {
+    uint8_t v = __atomic_load_n(&vm->cmos_ram[0x0A], __ATOMIC_RELAXED) & 0x7Fu;
+    struct timespec ts = {};
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.tv_nsec >= 999756000L)
+      v |= 0x80u;
+    return v;
+  }
   if (idx == 0x00u || idx == 0x02u || idx == 0x04u || idx == 0x06u ||
       idx == 0x07u || idx == 0x08u || idx == 0x09u || idx == 0x32u) {
     time_t now = time(nullptr);
@@ -1803,9 +2453,158 @@ static void cmos_write_reg(MimeVm *vm, uint8_t idx, uint8_t val)
   __atomic_store_n(&vm->cmos_ram[idx], val, __ATOMIC_RELAXED);
 }
 
+static uint16_t pit_current_count(const MimePitChan *ch)
+{
+  uint64_t reload = ch->reload ? (uint64_t)ch->reload : 65536ull;
+  if (!ch->active)
+    return (uint16_t)reload;
+  uint64_t now = mime_now_ns();
+  uint64_t ns = now > ch->start_ns ? now - ch->start_ns : 0ull;
+  uint64_t ticks = (uint64_t)(((__uint128_t)ns * 1193182ull) / 1000000000ull);
+  uint64_t rem = ticks % reload;
+  return (uint16_t)((reload - rem) & 0xFFFFu);
+}
+
+static bool pit_ch2_out(const MimeVm *vm)
+{
+  const MimePitChan *ch = &vm->pit_ch[2];
+  if (!(vm->port61 & 0x01u))
+    return ch->mode != 0u;
+  if (!ch->active)
+    return ch->mode != 0u;
+  uint64_t reload = ch->reload ? (uint64_t)ch->reload : 65536ull;
+  uint64_t now = mime_now_ns();
+  uint64_t ns = now > ch->start_ns ? now - ch->start_ns : 0ull;
+  uint64_t ticks = (uint64_t)(((__uint128_t)ns * 1193182ull) / 1000000000ull);
+  if (ch->mode == 0u || ch->mode == 1u || ch->mode == 4u || ch->mode == 5u)
+    return ticks >= reload;
+  if (ch->mode == 2u)
+    return (ticks % reload) != (reload - 1ull);
+  return (ticks % reload) < (reload >> 1);
+}
+
 bool mime_platform_io(MimeVm *vm, uint16_t port, uint32_t size, bool is_write,
                       uint8_t *data)
 {
+  if (port >= 0x40u && port <= 0x43u) {
+    if (size != 1u)
+      return false;
+    pthread_mutex_lock(&g_platform_lock);
+    if (port == 0x43u) {
+      if (is_write) {
+        uint8_t cmd = data[0];
+        uint8_t ch_idx = (cmd >> 6) & 3u;
+        if (ch_idx < 3u) {
+          MimePitChan *ch = &vm->pit_ch[ch_idx];
+          uint8_t acc = (cmd >> 4) & 3u;
+          if (acc == 0u) {
+            if (!ch->latched) {
+              ch->latch = pit_current_count(ch);
+              ch->latched = true;
+              ch->read_hi = 0u;
+            }
+          }
+          else {
+            ch->access = acc;
+            ch->mode = (cmd >> 1) & 7u;
+            ch->read_hi = 0u;
+            ch->write_hi = 0u;
+            ch->latched = false;
+            ch->active = false;
+          }
+        }
+        else if (!(cmd & 0x20u)) {
+          for (uint8_t i = 0; i < 3u; i++) {
+            if ((cmd & (1u << (i + 1u))) && !vm->pit_ch[i].latched) {
+              vm->pit_ch[i].latch = pit_current_count(&vm->pit_ch[i]);
+              vm->pit_ch[i].latched = true;
+              vm->pit_ch[i].read_hi = 0u;
+            }
+          }
+        }
+      }
+      else {
+        data[0] = 0xFFu;
+      }
+    }
+    else {
+      MimePitChan *ch = &vm->pit_ch[port - 0x40u];
+      if (is_write) {
+        bool done = false;
+        if (ch->access == 1u) {
+          ch->reload = (ch->reload & 0xFF00u) | data[0];
+          done = true;
+        }
+        else if (ch->access == 2u) {
+          ch->reload = (ch->reload & 0x00FFu) | ((uint16_t)data[0] << 8);
+          done = true;
+        }
+        else {
+          if (!ch->write_hi) {
+            ch->reload = (ch->reload & 0xFF00u) | data[0];
+            ch->write_hi = 1u;
+          }
+          else {
+            ch->reload = (ch->reload & 0x00FFu) | ((uint16_t)data[0] << 8);
+            ch->write_hi = 0u;
+            done = true;
+          }
+        }
+        if (done) {
+          ch->start_ns = mime_now_ns();
+          ch->active = true;
+        }
+      }
+      else {
+        uint16_t val = ch->latched ? ch->latch : pit_current_count(ch);
+        if (ch->access == 1u) {
+          data[0] = (uint8_t)val;
+          ch->latched = false;
+        }
+        else if (ch->access == 2u) {
+          data[0] = (uint8_t)(val >> 8);
+          ch->latched = false;
+        }
+        else {
+          if (!ch->read_hi) {
+            data[0] = (uint8_t)val;
+            ch->read_hi = 1u;
+          }
+          else {
+            data[0] = (uint8_t)(val >> 8);
+            ch->read_hi = 0u;
+            ch->latched = false;
+          }
+        }
+      }
+    }
+    pthread_mutex_unlock(&g_platform_lock);
+    return true;
+  }
+  if (port == 0x61u) {
+    if (size != 1u)
+      return false;
+    pthread_mutex_lock(&g_platform_lock);
+    if (is_write) {
+      bool was_gate = (vm->port61 & 0x01u) != 0;
+      vm->port61 = (vm->port61 & ~0x03u) | (data[0] & 0x03u);
+      bool now_gate = (vm->port61 & 0x01u) != 0;
+      if (!was_gate && now_gate) {
+        vm->pit_ch[2].start_ns = mime_now_ns();
+        vm->pit_ch[2].active = true;
+      }
+    }
+    else {
+      uint8_t v = vm->port61 & 0x03u;
+      if (((mime_now_ns() / 15085ull) & 1ull) != 0)
+        v |= 0x10u;
+      if (pit_ch2_out(vm))
+        v |= 0x20u;
+      data[0] = v;
+    }
+    pthread_mutex_unlock(&g_platform_lock);
+    return true;
+  }
   if (port >= 0x70u && port <= 0x73u) {
     if (size != 1u)
       return false;
@@ -1829,13 +2628,18 @@ bool mime_platform_io(MimeVm *vm, uint16_t port, uint32_t size, bool is_write,
         return true;
       }
       case 0x72u:
-        if (is_write)
-          __atomic_store_n(&vm->cmos_idx[1], data[0], __ATOMIC_RELAXED);
-        else
+        if (is_write) {
+          __atomic_store_n(&vm->cmos_idx[1], data[0] & 0x7Fu,
+                           __ATOMIC_RELAXED);
+        }
+        else {
           data[0] = 0xFFu;
+        }
         return true;
       case 0x73u: {
-        uint8_t idx = __atomic_load_n(&vm->cmos_idx[1], __ATOMIC_RELAXED);
+        uint8_t idx =
+            0x80u |
+            (__atomic_load_n(&vm->cmos_idx[1], __ATOMIC_RELAXED) & 0x7Fu);
         if (is_write)
           __atomic_store_n(&vm->cmos_ram[idx], data[0], __ATOMIC_RELAXED);
         else
