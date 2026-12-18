@@ -67,8 +67,10 @@ EXPORTS
     DeviceCapabilitiesA=_DeviceCapabilitiesA@20
     DeviceCapabilitiesW=_DeviceCapabilitiesW@20
     DeviceMode=_DeviceMode@16
+    DevicePropertySheets=_DevicePropertySheets@8
     DocumentPropertiesA=_DocumentPropertiesA@24
     DocumentPropertiesW=_DocumentPropertiesW@24
+    DocumentPropertySheets=_DocumentPropertySheets@8
     EndDocPrinter=_EndDocPrinter@4
     EndPagePrinter=_EndPagePrinter@4
     EnumFormsA=_EnumFormsA@24
@@ -143,6 +145,7 @@ EXPORTS
     PrinterMessageBoxW=_PrinterMessageBoxW@24
     PrinterProperties=_PrinterProperties@8
     ReadPrinter=_ReadPrinter@16
+    RegisterForPrintAsyncNotifications=_RegisterForPrintAsyncNotifications@24
     ReportJobProcessingProgress=_ReportJobProcessingProgress@16
     ResetPrinterA=_ResetPrinterA@8
     ResetPrinterW=_ResetPrinterW@8
@@ -168,6 +171,7 @@ EXPORTS
     StartDocPrinterA=_StartDocPrinterA@12
     StartDocPrinterW=_StartDocPrinterW@12
     StartPagePrinter=_StartPagePrinter@4
+    UnRegisterForPrintAsyncNotifications=_UnRegisterForPrintAsyncNotifications@4
     UploadPrinterDriverPackageA=_UploadPrinterDriverPackageA@28
     UploadPrinterDriverPackageW=_UploadPrinterDriverPackageW@28
     WaitForPrinterChange=_WaitForPrinterChange@8

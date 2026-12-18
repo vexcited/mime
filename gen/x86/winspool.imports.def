@@ -67,8 +67,10 @@ EXPORTS
     DeviceCapabilitiesA@20
     DeviceCapabilitiesW@20
     DeviceMode@16
+    DevicePropertySheets@8
     DocumentPropertiesA@24
     DocumentPropertiesW@24
+    DocumentPropertySheets@8
     EndDocPrinter@4
     EndPagePrinter@4
     EnumFormsA@24
@@ -143,6 +145,7 @@ EXPORTS
     PrinterMessageBoxW@24
     PrinterProperties@8
     ReadPrinter@16
+    RegisterForPrintAsyncNotifications@24
     ReportJobProcessingProgress@16
     ResetPrinterA@8
     ResetPrinterW@8
@@ -168,6 +171,7 @@ EXPORTS
     StartDocPrinterA@12
     StartDocPrinterW@12
     StartPagePrinter@4
+    UnRegisterForPrintAsyncNotifications@4
     UploadPrinterDriverPackageA@28
     UploadPrinterDriverPackageW@28
     WaitForPrinterChange@8

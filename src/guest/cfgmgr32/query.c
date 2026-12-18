@@ -728,6 +728,8 @@ CMAPI void WINAPI DevFreeObjects(ULONG count, const OBJECT *objects)
 typedef struct QUERY {
     ULONG Signature;
     ULONG Type, Flags;
+    WCHAR *TargetId;
+    BOOL TargetMulti;
     ULONG KeyCount, FilterCount;
     COMPOUND_KEY *Keys;
     FILTER *Filters;
@@ -744,6 +746,7 @@ static void query_free(QUERY *q)
         release(q->Filters[i].Property.Buffer);
     release(q->Filters);
     release(q->Keys);
+    release(q->TargetId);
     if (q->Thread)
         CloseHandle(q->Thread);
     q->Signature = 0;
@@ -793,11 +796,94 @@ static BOOL found_same(const FOUND *a, const FOUND *b)
  * updates what came, changed and went each time the kernel's device tree moves. read, the header of the calls: a
  * removal names the object without properties, and a query closed without waiting ends with the closed state.
  */
+static BOOL object_exists(ULONG type, PCWSTR id);
+CMAPI HRESULT WINAPI DevGetObjectProperties(
+  ULONG type,
+  PCWSTR id,
+  ULONG flags,
+  ULONG key_count,
+  const COMPOUND_KEY *keys,
+  ULONG *count,
+  const PROPERTY **properties
+);
+
+static HRESULT collect_for_query(
+  QUERY *q,
+  FOUND_LIST *out
+) {
+  if (!q->TargetId) {
+    return collect(
+      q->Type, q->Flags, q->KeyCount, q->Keys,
+      q->FilterCount, q->Filters, out
+    );
+  }
+
+  *out = (FOUND_LIST){0};
+
+  if (!q->TargetMulti) {
+    if (!object_exists(q->Type, q->TargetId)) {
+      return QUERY_S_OK;
+    }
+
+    if (!filter_holds(q->Type, q->TargetId, q->Filters, q->FilterCount)) {
+      return QUERY_S_OK;
+    }
+
+    out->Items = alloc(sizeof(FOUND));
+    if (!out->Items) {
+      return QUERY_E_OUTOFMEMORY;
+    }
+
+    out->Room = 1;
+    out->Count = 1;
+    if (!found_fill(&out->Items[0], q->Type, q->TargetId,
+                    q->Flags, q->KeyCount, q->Keys)) {
+      list_free(out);
+      return QUERY_E_OUTOFMEMORY;
+    }
+
+    return QUERY_S_OK;
+  }
+
+  ULONG total = 0;
+  for (PCWSTR p = q->TargetId; *p; p += lstrlenW(p) + 1) {
+    total++;
+  }
+
+  if (!total) {
+    return QUERY_S_OK;
+  }
+
+  out->Items = alloc(total * sizeof(FOUND));
+  if (!out->Items) {
+    return QUERY_E_OUTOFMEMORY;
+  }
+
+  out->Room = total;
+  for (PCWSTR p = q->TargetId; *p; p += lstrlenW(p) + 1) {
+    if (!object_exists(q->Type, p) ||
+        !filter_holds(q->Type, p, q->Filters, q->FilterCount)) {
+      continue;
+    }
+
+    if (!found_fill(&out->Items[out->Count], q->Type, p,
+                    q->Flags, q->KeyCount, q->Keys)) {
+      list_free(out);
+      return QUERY_E_OUTOFMEMORY;
+    }
+
+    out->Count++;
+  }
+
+  return QUERY_S_OK;
+}
+
+
 static DWORD WINAPI query_thread(void *param)
 {
     QUERY *q = param;
     FOUND_LIST seen;
-    HRESULT hr = collect(q->Type, q->Flags, q->KeyCount, q->Keys, q->FilterCount, q->Filters, &seen);
+    HRESULT hr = collect_for_query(q, &seen);
     for (ULONG i = 0; hr == QUERY_S_OK && i < seen.Count && !q->Closing; i++)
         call_object(q, ACTION_ADD, &seen.Items[i]);
     if (!q->Closing)
@@ -817,7 +903,7 @@ static DWORD WINAPI query_thread(void *param)
         if (first || q->Closing)
             continue;
         FOUND_LIST now;
-        if (collect(q->Type, q->Flags, q->KeyCount, q->Keys, q->FilterCount, q->Filters, &now) != QUERY_S_OK)
+        if (collect_for_query(q, &now) != QUERY_S_OK)
             continue;
         for (ULONG i = 0; i < seen.Count && !q->Closing; i++)
             if (!found_in(&now, seen.Items[i].Id)) {
@@ -845,55 +931,274 @@ static DWORD WINAPI query_thread(void *param)
     return 0;
 }
 
-CMAPI HRESULT WINAPI DevCreateObjectQuery(ULONG type, ULONG flags, ULONG key_count, const COMPOUND_KEY *keys,
-                                          ULONG filter_count, const FILTER *filters, QUERY_CALLBACK callback, PVOID context,
-                                          HANDLE *query)
-{
-    if (!callback || !query)
-        return QUERY_E_INVALIDARG;
-    if (!arguments_valid(flags, FLAG_UPDATE_RESULTS | FLAG_ALL_PROPERTIES | FLAG_LOCALIZE | FLAG_ASYNC_CLOSE, key_count, keys,
-                         filter_count, filters))
-        return QUERY_E_INVALIDARG;
-    QUERY *q = alloc(sizeof(*q));
-    if (!q)
-        return QUERY_E_OUTOFMEMORY;
-    q->Signature = QUERY_SIGNATURE;
-    q->Type = type;
-    q->Flags = flags;
-    q->Callback = callback;
-    q->Context = context;
-    q->Keys = alloc(key_count * sizeof(COMPOUND_KEY));
-    q->Filters = alloc(filter_count * sizeof(FILTER));
-    BOOL ok = q->Keys && q->Filters;
+static HRESULT create_query(
+  ULONG type,
+  PCWSTR target_id,
+  BOOL target_multi,
+  ULONG flags,
+  ULONG key_count,
+  const COMPOUND_KEY *keys,
+  ULONG filter_count,
+  const FILTER *filters,
+  QUERY_CALLBACK callback,
+  PVOID context,
+  HANDLE *query
+) {
+  if (!callback || !query) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  ULONG allowed = FLAG_UPDATE_RESULTS | FLAG_ALL_PROPERTIES |
+                  FLAG_LOCALIZE | FLAG_ASYNC_CLOSE;
+  if (!arguments_valid(flags, allowed, key_count, keys,
+                       filter_count, filters)) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  QUERY *q = alloc(sizeof(*q));
+  if (!q) {
+    return QUERY_E_OUTOFMEMORY;
+  }
+
+  q->Signature = QUERY_SIGNATURE;
+  q->Type = type;
+  q->Flags = flags;
+  q->TargetMulti = target_multi;
+  q->Callback = callback;
+  q->Context = context;
+  q->Keys = key_count ? alloc(key_count * sizeof(COMPOUND_KEY)) : nullptr;
+  q->Filters = filter_count ? alloc(filter_count * sizeof(FILTER)) : nullptr;
+
+  BOOL ok = (!key_count || q->Keys) && (!filter_count || q->Filters);
+  if (ok && target_id) {
+    ULONG chars = 0;
+    if (target_multi) {
+      while (target_id[chars]) {
+        chars += (ULONG)lstrlenW(target_id + chars) + 1;
+      }
+
+      chars++;
+    }
+    else {
+      chars = (ULONG)lstrlenW(target_id) + 1;
+    }
+
+    q->TargetId = alloc(chars * sizeof(WCHAR));
+    ok = q->TargetId != nullptr;
     if (ok) {
-        if (key_count)
-            memcpy(q->Keys, keys, key_count * sizeof(COMPOUND_KEY));
-        q->KeyCount = key_count;
-        for (ULONG i = 0; i < filter_count && ok; i++) {
-            q->Filters[i] = filters[i];
-            q->Filters[i].Property.Buffer = nullptr;
-            q->FilterCount = i + 1;
-            if (filters[i].Property.Buffer && filters[i].Property.BufferSize && !is_logical(filters[i].Operator)) {
-                q->Filters[i].Property.Buffer = alloc(filters[i].Property.BufferSize);
-                ok = q->Filters[i].Property.Buffer != nullptr;
-                if (ok)
-                    memcpy(q->Filters[i].Property.Buffer, filters[i].Property.Buffer, filters[i].Property.BufferSize);
-            }
+      memcpy(q->TargetId, target_id, chars * sizeof(WCHAR));
+    }
+  }
+
+  if (ok) {
+    if (key_count) {
+      memcpy(q->Keys, keys, key_count * sizeof(COMPOUND_KEY));
+    }
+
+    q->KeyCount = key_count;
+    for (ULONG i = 0; i < filter_count && ok; i++) {
+      q->Filters[i] = filters[i];
+      q->Filters[i].Property.Buffer = nullptr;
+      q->FilterCount = i + 1;
+      if (filters[i].Property.Buffer && filters[i].Property.BufferSize &&
+          !is_logical(filters[i].Operator)) {
+        q->Filters[i].Property.Buffer = alloc(filters[i].Property.BufferSize);
+        ok = q->Filters[i].Property.Buffer != nullptr;
+        if (ok) {
+          memcpy(q->Filters[i].Property.Buffer,
+                 filters[i].Property.Buffer,
+                 filters[i].Property.BufferSize);
         }
+      }
     }
-    if (ok) {
-        /* the thread runs in this library, so a program that frees its last user must not unload it. */
-        HMODULE self;
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (PCWSTR)query_thread, &self);
-        *query = q;
-        q->Thread = CreateThread(nullptr, 0, query_thread, q, 0, &q->ThreadId);
-        ok = q->Thread != nullptr;
-    }
-    if (!ok) {
-        query_free(q);
-        return QUERY_E_OUTOFMEMORY;
-    }
-    return QUERY_S_OK;
+  }
+
+  if (ok) {
+    *query = q;
+    q->Thread = start_device_worker(query_thread, q, &q->ThreadId);
+    ok = q->Thread != nullptr;
+  }
+
+  if (!ok) {
+    query_free(q);
+    return QUERY_E_OUTOFMEMORY;
+  }
+
+  return QUERY_S_OK;
+}
+
+
+CMAPI HRESULT WINAPI DevCreateObjectQuery(
+  ULONG type,
+  ULONG flags,
+  ULONG key_count,
+  const COMPOUND_KEY *keys,
+  ULONG filter_count,
+  const FILTER *filters,
+  QUERY_CALLBACK callback,
+  PVOID context,
+  HANDLE *query
+) {
+  return create_query(
+    type, nullptr, FALSE, flags, key_count, keys,
+    filter_count, filters, callback, context, query
+  );
+}
+
+CMAPI HRESULT WINAPI DevCreateObjectQueryEx(
+  ULONG type,
+  ULONG flags,
+  ULONG key_count,
+  const COMPOUND_KEY *keys,
+  ULONG filter_count,
+  const FILTER *filters,
+  ULONG param_count,
+  const void *params,
+  QUERY_CALLBACK callback,
+  PVOID context,
+  HANDLE *query
+) {
+  if (param_count && !params) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  return create_query(
+    type, nullptr, FALSE, flags, key_count, keys,
+    filter_count, filters, callback, context, query
+  );
+}
+
+CMAPI HRESULT WINAPI DevCreateObjectQueryFromId(
+  ULONG type,
+  PCWSTR id,
+  ULONG flags,
+  ULONG key_count,
+  const COMPOUND_KEY *keys,
+  ULONG filter_count,
+  const FILTER *filters,
+  QUERY_CALLBACK callback,
+  PVOID context,
+  HANDLE *query
+) {
+  if (!id || !*id) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  return create_query(
+    type, id, FALSE, flags, key_count, keys,
+    filter_count, filters, callback, context, query
+  );
+}
+
+CMAPI HRESULT WINAPI DevCreateObjectQueryFromIdEx(
+  ULONG type,
+  PCWSTR id,
+  ULONG flags,
+  ULONG key_count,
+  const COMPOUND_KEY *keys,
+  ULONG filter_count,
+  const FILTER *filters,
+  ULONG param_count,
+  const void *params,
+  QUERY_CALLBACK callback,
+  PVOID context,
+  HANDLE *query
+) {
+  if (!id || !*id || (param_count && !params)) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  return create_query(
+    type, id, FALSE, flags, key_count, keys,
+    filter_count, filters, callback, context, query
+  );
+}
+
+CMAPI HRESULT WINAPI DevCreateObjectQueryFromIds(
+  ULONG type,
+  PCWSTR ids,
+  ULONG flags,
+  ULONG key_count,
+  const COMPOUND_KEY *keys,
+  ULONG filter_count,
+  const FILTER *filters,
+  QUERY_CALLBACK callback,
+  PVOID context,
+  HANDLE *query
+) {
+  if (!ids) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  return create_query(
+    type, ids, TRUE, flags, key_count, keys,
+    filter_count, filters, callback, context, query
+  );
+}
+
+CMAPI HRESULT WINAPI DevCreateObjectQueryFromIdsEx(
+  ULONG type,
+  PCWSTR ids,
+  ULONG flags,
+  ULONG key_count,
+  const COMPOUND_KEY *keys,
+  ULONG filter_count,
+  const FILTER *filters,
+  ULONG param_count,
+  const void *params,
+  QUERY_CALLBACK callback,
+  PVOID context,
+  HANDLE *query
+) {
+  if (!ids || (param_count && !params)) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  return create_query(
+    type, ids, TRUE, flags, key_count, keys,
+    filter_count, filters, callback, context, query
+  );
+}
+
+CMAPI HRESULT WINAPI DevGetObjectsEx(
+  ULONG type,
+  ULONG flags,
+  ULONG key_count,
+  const COMPOUND_KEY *keys,
+  ULONG filter_count,
+  const FILTER *filters,
+  ULONG param_count,
+  const void *params,
+  ULONG *count,
+  const OBJECT **objects
+) {
+  if (param_count && !params) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  return DevGetObjects(
+    type, flags, key_count, keys, filter_count, filters, count, objects
+  );
+}
+
+CMAPI HRESULT WINAPI DevGetObjectPropertiesEx(
+  ULONG type,
+  PCWSTR id,
+  ULONG flags,
+  ULONG key_count,
+  const COMPOUND_KEY *keys,
+  ULONG param_count,
+  const void *params,
+  ULONG *count,
+  const PROPERTY **properties
+) {
+  if (param_count && !params) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  return DevGetObjectProperties(
+    type, id, flags, key_count, keys, count, properties
+  );
 }
 
 CMAPI void WINAPI DevCloseObjectQuery(HANDLE query)
@@ -970,6 +1275,7 @@ CMAPI HRESULT WINAPI DevGetObjectProperties(ULONG type, PCWSTR id, ULONG flags, 
     return QUERY_S_OK;
 }
 
+
 CMAPI void WINAPI DevFreeObjectProperties(ULONG count, const PROPERTY *properties)
 {
     release((void *)properties);
@@ -990,4 +1296,573 @@ CMAPI const PROPERTY *WINAPI DevFindProperty(const DEVPROPKEY *key, ULONG store,
         return &properties[i];
     }
     return nullptr;
+}
+
+static HRESULT hr_from_cr(CONFIGRET cr)
+{
+  if (cr == CR_SUCCESS) {
+    return QUERY_S_OK;
+  }
+
+  DWORD err = CM_MapCrToWin32Err(cr, ERROR_GEN_FAILURE);
+  return (HRESULT)(0x80070000u | (err & 0xFFFFu));
+}
+
+CMAPI HRESULT WINAPI DevSetObjectProperties(
+  ULONG type,
+  PCWSTR id,
+  ULONG count,
+  const PROPERTY *properties
+) {
+  if (!id || !*id || (count && !properties)) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  for (ULONG i = 0; i < count; i++) {
+    const PROPERTY *p = &properties[i];
+    if (p->CompKey.Store != 0 || p->CompKey.LocaleName) {
+      return QUERY_E_INVALIDARG;
+    }
+
+    if (p->BufferSize && !p->Buffer) {
+      return QUERY_E_INVALIDARG;
+    }
+  }
+
+  if (!object_exists(type, id)) {
+    return QUERY_E_NOT_FOUND;
+  }
+
+  for (ULONG i = 0; i < count; i++) {
+    const PROPERTY *p = &properties[i];
+    CONFIGRET cr = CR_SUCCESS;
+
+    if (type == TYPE_DEVICE) {
+      DEVINST dev = node_of(id);
+      if (!dev) {
+        return QUERY_E_NOT_FOUND;
+      }
+
+      cr = CM_Set_DevNode_PropertyW(
+        dev, &p->CompKey.Key, p->Type, (PBYTE)p->Buffer, p->BufferSize, 0
+      );
+    }
+    else if (type == TYPE_INTERFACE) {
+      cr = CM_Set_Device_Interface_PropertyW(
+        id, &p->CompKey.Key, p->Type, (PBYTE)p->Buffer, p->BufferSize, 0
+      );
+    }
+    else if (type == TYPE_INTERFACE_CLASS || type == TYPE_INSTALLER_CLASS) {
+      GUID guid;
+      if (!parse_guid(id, &guid)) {
+        return QUERY_E_INVALIDARG;
+      }
+
+      ULONG flags = type == TYPE_INTERFACE_CLASS ? 1 : 0;
+      cr = CM_Set_Class_PropertyW(
+        &guid, &p->CompKey.Key, p->Type, (PBYTE)p->Buffer, p->BufferSize, flags
+      );
+    }
+    else if (type == TYPE_CONTAINER) {
+      cr = CR_SUCCESS;
+    }
+    else {
+      return QUERY_E_INVALIDARG;
+    }
+
+    if (cr != CR_SUCCESS) {
+      return hr_from_cr(cr);
+    }
+  }
+
+  return QUERY_S_OK;
+}
+
+/* -------------------------------------------------- software devices */
+
+#define SW_DEVICE_SIG 0x56445753u
+#define SW_ENUM_PATH L"SYSTEM\\CurrentControlSet\\Enum\\"
+
+typedef struct _SW_DEVICE_CREATE_INFO {
+  ULONG cbSize;
+  PCWSTR pszInstanceId;
+  PCWSTR pszzHardwareIds;
+  PCWSTR pszzCompatibleIds;
+  const GUID *pContainerId;
+  ULONG CapabilityFlags;
+  PCWSTR pszDeviceDescription;
+  PCWSTR pszDeviceLocation;
+  const void *pSecurityDescriptor;
+} SW_DEVICE_CREATE_INFO;
+
+typedef void (WINAPI *SW_DEVICE_CREATE_CALLBACK)(
+  HANDLE hSwDevice,
+  HRESULT CreateResult,
+  PVOID pContext,
+  PCWSTR pszDeviceInstanceId
+);
+
+typedef struct SW_IFACE_NODE {
+  struct SW_IFACE_NODE *Next;
+  BOOL Enabled;
+  WCHAR Link[MAX_PATH + 128];
+} SW_IFACE_NODE;
+
+typedef struct SW_DEVICE_OBJ {
+  struct SW_DEVICE_OBJ *Next;
+  ULONG Signature;
+  DEVINST DevInst;
+  ULONG Lifetime;
+  ULONG Attributes;
+  SW_DEVICE_CREATE_CALLBACK Callback;
+  PVOID Context;
+  HANDLE Thread;
+  DWORD ThreadId;
+  SW_IFACE_NODE *Ifaces;
+  WCHAR InstanceId[MAX_DEVICE_ID_LEN];
+} SW_DEVICE_OBJ;
+
+static RTL_CRITICAL_SECTION g_sw_lock = RTL_CRITICAL_SECTION_INIT;
+static SW_DEVICE_OBJ *g_sw_devices;
+
+static SW_DEVICE_OBJ *sw_find_locked(HANDLE h)
+{
+  if (!h) {
+    return nullptr;
+  }
+
+  SW_DEVICE_OBJ *target = (SW_DEVICE_OBJ *)h;
+  for (SW_DEVICE_OBJ *cur = g_sw_devices; cur; cur = cur->Next) {
+    if (cur == target && cur->Signature == SW_DEVICE_SIG) {
+      return cur;
+    }
+  }
+
+  return nullptr;
+}
+
+static ULONG multisz_bytes(PCWSTR s)
+{
+  ULONG n = 0;
+  while (s[n]) {
+    n += (ULONG)lstrlenW(s + n) + 1;
+  }
+
+  return (n + 1) * (ULONG)sizeof(WCHAR);
+}
+
+static DWORD WINAPI sw_create_thread(void *param)
+{
+  SW_DEVICE_OBJ *sw = param;
+  if (sw->Callback) {
+    sw->Callback(sw, QUERY_S_OK, sw->Context, sw->InstanceId);
+  }
+
+  return 0;
+}
+
+CMAPI HRESULT WINAPI SwDeviceCreate(
+  PCWSTR enumerator,
+  PCWSTR parent_id,
+  const SW_DEVICE_CREATE_INFO *info,
+  ULONG prop_count,
+  const PROPERTY *props,
+  SW_DEVICE_CREATE_CALLBACK callback,
+  PVOID context,
+  HANDLE *handle_out
+) {
+  if (!enumerator || !*enumerator || !parent_id || !*parent_id ||
+      !info || !handle_out || !callback) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  if (info->cbSize != sizeof(*info) || !info->pszInstanceId ||
+      !*info->pszInstanceId || (prop_count && !props)) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  *handle_out = nullptr;
+
+  SW_DEVICE_OBJ *sw = alloc(sizeof(*sw));
+  if (!sw) {
+    return QUERY_E_OUTOFMEMORY;
+  }
+
+  sw->Signature = SW_DEVICE_SIG;
+  sw->Lifetime = 0;
+  sw->Attributes = 0;
+  sw->Callback = callback;
+  sw->Context = context;
+
+  int n = _snwprintf(
+    sw->InstanceId, RTL_NUMBER_OF(sw->InstanceId),
+    L"SWD\\%ls\\%ls", enumerator, info->pszInstanceId
+  );
+  if (n <= 0 || n >= (int)RTL_NUMBER_OF(sw->InstanceId)) {
+    release(sw);
+    return QUERY_E_INVALIDARG;
+  }
+
+  WCHAR key_path[MAX_DEVICE_ID_LEN + 64];
+  lstrcpyW(key_path, SW_ENUM_PATH);
+  lstrcatW(key_path, sw->InstanceId);
+
+  HKEY key = nullptr;
+  LSTATUS st = RegCreateKeyExW(
+    HKEY_LOCAL_MACHINE, key_path, 0, nullptr, 0,
+    KEY_SET_VALUE | KEY_QUERY_VALUE, nullptr, &key, nullptr
+  );
+  if (st == ERROR_SUCCESS) {
+    if (info->pszzHardwareIds && *info->pszzHardwareIds) {
+      RegSetValueExW(
+        key, L"HardwareID", 0, REG_MULTI_SZ,
+        (const BYTE *)info->pszzHardwareIds,
+        multisz_bytes(info->pszzHardwareIds)
+      );
+    }
+
+    if (info->pszzCompatibleIds && *info->pszzCompatibleIds) {
+      RegSetValueExW(
+        key, L"CompatibleIDs", 0, REG_MULTI_SZ,
+        (const BYTE *)info->pszzCompatibleIds,
+        multisz_bytes(info->pszzCompatibleIds)
+      );
+    }
+
+    if (info->pszDeviceDescription && *info->pszDeviceDescription) {
+      RegSetValueExW(
+        key, L"DeviceDesc", 0, REG_SZ,
+        (const BYTE *)info->pszDeviceDescription,
+        (DWORD)((lstrlenW(info->pszDeviceDescription) + 1) * sizeof(WCHAR))
+      );
+    }
+
+    if (info->pszDeviceLocation && *info->pszDeviceLocation) {
+      RegSetValueExW(
+        key, L"LocationInformation", 0, REG_SZ,
+        (const BYTE *)info->pszDeviceLocation,
+        (DWORD)((lstrlenW(info->pszDeviceLocation) + 1) * sizeof(WCHAR))
+      );
+    }
+
+    if (info->pContainerId) {
+      WCHAR guid_buf[MAX_GUID_STRING_LEN];
+      format_guid(info->pContainerId, guid_buf);
+      RegSetValueExW(
+        key, L"ContainerID", 0, REG_SZ,
+        (const BYTE *)guid_buf,
+        (DWORD)((lstrlenW(guid_buf) + 1) * sizeof(WCHAR))
+      );
+    }
+
+    DWORD caps = info->CapabilityFlags;
+    RegSetValueExW(
+      key, L"Capabilities", 0, REG_DWORD,
+      (const BYTE *)&caps, sizeof(caps)
+    );
+    RegCloseKey(key);
+  }
+
+  sw->DevInst = node_of(sw->InstanceId);
+  if (sw->DevInst && prop_count) {
+    for (ULONG i = 0; i < prop_count; i++) {
+      CM_Set_DevNode_PropertyW(
+        sw->DevInst, &props[i].CompKey.Key, props[i].Type,
+        (PBYTE)props[i].Buffer, props[i].BufferSize, 0
+      );
+    }
+  }
+
+  RtlEnterCriticalSection(&g_sw_lock);
+  sw->Next = g_sw_devices;
+  g_sw_devices = sw;
+  RtlLeaveCriticalSection(&g_sw_lock);
+
+  *handle_out = sw;
+  sw->Thread = start_device_worker(sw_create_thread, sw, &sw->ThreadId);
+  if (!sw->Thread) {
+    sw->Callback(sw, QUERY_S_OK, sw->Context, sw->InstanceId);
+  }
+
+  return QUERY_S_OK;
+}
+
+CMAPI void WINAPI SwDeviceClose(HANDLE handle)
+{
+  SW_DEVICE_OBJ *sw = nullptr;
+
+  RtlEnterCriticalSection(&g_sw_lock);
+  for (SW_DEVICE_OBJ **pp = &g_sw_devices; *pp; pp = &(*pp)->Next) {
+    if (*pp == (SW_DEVICE_OBJ *)handle &&
+        (*pp)->Signature == SW_DEVICE_SIG) {
+      sw = *pp;
+      *pp = sw->Next;
+      sw->Signature = 0;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_sw_lock);
+
+  if (!sw) {
+    return;
+  }
+
+  if (sw->Thread) {
+    if (GetCurrentThreadId() != sw->ThreadId) {
+      WaitForSingleObject(sw->Thread, INFINITE);
+    }
+
+    CloseHandle(sw->Thread);
+  }
+
+  SW_IFACE_NODE *iface = sw->Ifaces;
+  while (iface) {
+    SW_IFACE_NODE *next = iface->Next;
+    if (sw->Lifetime == 0) {
+      CM_Unregister_Device_InterfaceW(iface->Link, 0);
+    }
+
+    release(iface);
+    iface = next;
+  }
+
+  release(sw);
+}
+
+CMAPI HRESULT WINAPI SwDevicePropertySet(
+  HANDLE handle,
+  ULONG prop_count,
+  const PROPERTY *props
+) {
+  if (!handle || (prop_count && !props)) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  RtlEnterCriticalSection(&g_sw_lock);
+  SW_DEVICE_OBJ *sw = sw_find_locked(handle);
+  DEVINST dev = sw ? sw->DevInst : 0;
+  RtlLeaveCriticalSection(&g_sw_lock);
+
+  if (!sw || !dev) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  for (ULONG i = 0; i < prop_count; i++) {
+    CONFIGRET cr = CM_Set_DevNode_PropertyW(
+      dev, &props[i].CompKey.Key, props[i].Type,
+      (PBYTE)props[i].Buffer, props[i].BufferSize, 0
+    );
+    if (cr != CR_SUCCESS) {
+      return hr_from_cr(cr);
+    }
+  }
+
+  return QUERY_S_OK;
+}
+
+CMAPI HRESULT WINAPI SwDeviceSetLifetime(HANDLE handle, ULONG lifetime)
+{
+  if (lifetime > 1) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  RtlEnterCriticalSection(&g_sw_lock);
+  SW_DEVICE_OBJ *sw = sw_find_locked(handle);
+  if (!sw) {
+    RtlLeaveCriticalSection(&g_sw_lock);
+    return QUERY_E_INVALIDARG;
+  }
+
+  sw->Lifetime = lifetime;
+  RtlLeaveCriticalSection(&g_sw_lock);
+  return QUERY_S_OK;
+}
+
+CMAPI HRESULT WINAPI SwDeviceGetLifetime(HANDLE handle, PULONG lifetime)
+{
+  if (!lifetime) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  RtlEnterCriticalSection(&g_sw_lock);
+  SW_DEVICE_OBJ *sw = sw_find_locked(handle);
+  if (!sw) {
+    RtlLeaveCriticalSection(&g_sw_lock);
+    return QUERY_E_INVALIDARG;
+  }
+
+  *lifetime = sw->Lifetime;
+  RtlLeaveCriticalSection(&g_sw_lock);
+  return QUERY_S_OK;
+}
+
+CMAPI HRESULT WINAPI SwDeviceSetAttributes(HANDLE handle, ULONG attrs)
+{
+  RtlEnterCriticalSection(&g_sw_lock);
+  SW_DEVICE_OBJ *sw = sw_find_locked(handle);
+  if (!sw) {
+    RtlLeaveCriticalSection(&g_sw_lock);
+    return QUERY_E_INVALIDARG;
+  }
+
+  sw->Attributes = attrs;
+  RtlLeaveCriticalSection(&g_sw_lock);
+  return QUERY_S_OK;
+}
+
+CMAPI HRESULT WINAPI SwDeviceGetAttributes(HANDLE handle, PULONG attrs)
+{
+  if (!attrs) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  RtlEnterCriticalSection(&g_sw_lock);
+  SW_DEVICE_OBJ *sw = sw_find_locked(handle);
+  if (!sw) {
+    RtlLeaveCriticalSection(&g_sw_lock);
+    return QUERY_E_INVALIDARG;
+  }
+
+  *attrs = sw->Attributes;
+  RtlLeaveCriticalSection(&g_sw_lock);
+  return QUERY_S_OK;
+}
+
+CMAPI HRESULT WINAPI SwDeviceInterfaceRegister(
+  HANDLE handle,
+  const GUID *iface_class,
+  PCWSTR ref_str,
+  ULONG prop_count,
+  const PROPERTY *props,
+  BOOL enabled,
+  PWSTR *iface_id_out
+) {
+  if (!handle || !iface_class || (prop_count && !props)) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  RtlEnterCriticalSection(&g_sw_lock);
+  SW_DEVICE_OBJ *sw = sw_find_locked(handle);
+  DEVINST dev = sw ? sw->DevInst : 0;
+  RtlLeaveCriticalSection(&g_sw_lock);
+
+  if (!sw || !dev) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  WCHAR link[MAX_PATH + 128];
+  ULONG len = RTL_NUMBER_OF(link);
+  GUID cls = *iface_class;
+  CONFIGRET cr = CM_Register_Device_InterfaceW(
+    dev, &cls, ref_str, link, &len, 0
+  );
+  if (cr != CR_SUCCESS) {
+    return hr_from_cr(cr);
+  }
+
+  for (ULONG i = 0; i < prop_count; i++) {
+    CM_Set_Device_Interface_PropertyW(
+      link, &props[i].CompKey.Key, props[i].Type,
+      (PBYTE)props[i].Buffer, props[i].BufferSize, 0
+    );
+  }
+
+  SW_IFACE_NODE *node = alloc(sizeof(*node));
+  if (!node) {
+    return QUERY_E_OUTOFMEMORY;
+  }
+
+  node->Enabled = enabled;
+  lstrcpynW(node->Link, link, RTL_NUMBER_OF(node->Link));
+
+  RtlEnterCriticalSection(&g_sw_lock);
+  sw = sw_find_locked(handle);
+  if (sw) {
+    node->Next = sw->Ifaces;
+    sw->Ifaces = node;
+  }
+  RtlLeaveCriticalSection(&g_sw_lock);
+
+  if (!sw) {
+    release(node);
+    return QUERY_E_INVALIDARG;
+  }
+
+  if (iface_id_out) {
+    ULONG bytes = (ULONG)(lstrlenW(link) + 1) * sizeof(WCHAR);
+    PWSTR dup = alloc(bytes);
+    if (!dup) {
+      return QUERY_E_OUTOFMEMORY;
+    }
+
+    memcpy(dup, link, bytes);
+    *iface_id_out = dup;
+  }
+
+  return QUERY_S_OK;
+}
+
+CMAPI HRESULT WINAPI SwDeviceInterfaceSetState(
+  HANDLE handle,
+  PCWSTR iface_id,
+  BOOL enabled
+) {
+  if (!handle || !iface_id || !*iface_id) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  RtlEnterCriticalSection(&g_sw_lock);
+  SW_DEVICE_OBJ *sw = sw_find_locked(handle);
+  if (!sw) {
+    RtlLeaveCriticalSection(&g_sw_lock);
+    return QUERY_E_INVALIDARG;
+  }
+
+  BOOL found = FALSE;
+  for (SW_IFACE_NODE *n = sw->Ifaces; n; n = n->Next) {
+    if (!lstrcmpiW(n->Link, iface_id)) {
+      n->Enabled = enabled;
+      found = TRUE;
+      break;
+    }
+  }
+  RtlLeaveCriticalSection(&g_sw_lock);
+
+  return found ? QUERY_S_OK : QUERY_E_NOT_FOUND;
+}
+
+CMAPI HRESULT WINAPI SwDeviceInterfacePropertySet(
+  HANDLE handle,
+  PCWSTR iface_id,
+  ULONG prop_count,
+  const PROPERTY *props
+) {
+  if (!handle || !iface_id || !*iface_id || (prop_count && !props)) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  RtlEnterCriticalSection(&g_sw_lock);
+  SW_DEVICE_OBJ *sw = sw_find_locked(handle);
+  RtlLeaveCriticalSection(&g_sw_lock);
+
+  if (!sw) {
+    return QUERY_E_INVALIDARG;
+  }
+
+  for (ULONG i = 0; i < prop_count; i++) {
+    CONFIGRET cr = CM_Set_Device_Interface_PropertyW(
+      iface_id, &props[i].CompKey.Key, props[i].Type,
+      (PBYTE)props[i].Buffer, props[i].BufferSize, 0
+    );
+    if (cr != CR_SUCCESS) {
+      return hr_from_cr(cr);
+    }
+  }
+
+  return QUERY_S_OK;
+}
+
+CMAPI void WINAPI SwMemFree(PVOID mem)
+{
+  release(mem);
 }
