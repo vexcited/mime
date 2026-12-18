@@ -44,8 +44,11 @@
 #define MIME_WINDOW_SIZE 0x800000000ull
 #endif
 #define MIME_WINDOW_ALIGN 0x10000ull
-/* the host's own firmware tables, in the ram the loader keeps free, see MimeFirmware. */
+#ifdef __x86_64__
+#define MIME_FIRMWARE_MAX 0x400000ull
+#else
 #define MIME_FIRMWARE_MAX 0xF0000ull
+#endif
 #define MIME_FIRMWARE_PHYS_BASE (MIME_RAM_BASE + 0x110000ull)
 #define MIME_PAGE_SIZE 4096ull
 

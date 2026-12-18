@@ -1,91 +1,924 @@
 #include "firmware.h"
 #include "mime_host.h"
 
+#include <ctype.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#define FIRMWARE_ACPI_MAX 96
-#define FIRMWARE_TABLE_MAX 0xE0000
-#define FIRMWARE_DMI_MAX 0x8000
+#define FIRMWARE_ACPI_MAX 128
+#define FIRMWARE_TABLE_MAX 0x200000
+#define FIRMWARE_DMI_MAX 0x10000
 
-static bool firmware_path(const MimePaths *paths, char *out, size_t size)
-{
-    mime_path_join(out, size, paths->state, "firmware.bin");
-    return out[0] != 0;
+#define TCG_EV_NO_ACTION 0x00000003u
+#define TCG_EV_SEPARATOR 0x00000004u
+#define TCG_EV_EVENT_TAG 0x00000006u
+#define TCG_EV_IPL 0x0000000Du
+#define TCG_EV_EFI_BOOT_APP 0x80000003u
+#define TCG_EV_EFI_GPT_EVENT 0x80000006u
+#define TCG_EV_EFI_ACTION 0x80000007u
+
+#define SIPA_INFORMATION 0x00020001u
+#define SIPA_BOOTCOUNTER 0x00060002u
+#define SIPA_EVENTCOUNTER 0x00060003u
+#define SIPA_FILEPATH 0x00060007u
+#define SIPA_OSKERNELDEBUG 0x00070001u
+#define SIPA_CODEINTEGRITY 0x00070002u
+#define SIPA_TESTSIGNING 0x00070003u
+#define SIPA_TRUSTPOINT_OK 0x40000004u
+#define SIPA_TRUSTBOUNDARY 0x40010001u
+#define SIPA_TRUSTPOINT_AGG 0x40010002u
+
+static uint16_t le16_at(const uint8_t *p) {
+  return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
-static uint8_t *firmware_alloc(void)
-{
-    uint8_t *blob = aligned_alloc(0x1000, MIME_FIRMWARE_MAX);
-    if (blob)
-        memset(blob, 0, MIME_FIRMWARE_MAX);
-    return blob;
+static uint32_t le32_at(const uint8_t *p) {
+  uint32_t v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static uint64_t le64_at(const uint8_t *p) {
+  uint64_t v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static void put_le16(uint8_t *p, uint16_t v) {
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+}
+
+static void put_le32(uint8_t *p, uint32_t v) {
+  memcpy(p, &v, sizeof(v));
+}
+
+static void put_le64(uint8_t *p, uint64_t v) {
+  memcpy(p, &v, sizeof(v));
+}
+
+static uint32_t rotr32(uint32_t v, unsigned n) {
+  return (v >> n) | (v << (32u - n));
+}
+
+static uint32_t rotl32(uint32_t v, unsigned n) {
+  return (v << n) | (v >> (32u - n));
+}
+
+static void sha256_hash(const uint8_t *data, size_t len, uint8_t out[32]) {
+  static const uint32_t k[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+    0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+    0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+  };
+  uint32_t h[8] = {
+    0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+    0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+  };
+  size_t total = ((len + 9u + 63u) / 64u) * 64u;
+  uint64_t bits = (uint64_t)len * 8ull;
+  for (size_t off = 0; off < total; off += 64u) {
+    uint8_t blk[64] = {};
+    for (size_t i = 0; i < 64u; i++) {
+      size_t idx = off + i;
+      if (idx < len)
+        blk[i] = data[idx];
+      else if (idx == len)
+        blk[i] = 0x80u;
+      else if (idx >= total - 8u)
+        blk[i] = (uint8_t)(bits >> (56u - (idx - (total - 8u)) * 8u));
+    }
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+      w[i] = ((uint32_t)blk[i * 4] << 24) |
+             ((uint32_t)blk[i * 4 + 1] << 16) |
+             ((uint32_t)blk[i * 4 + 2] << 8) | blk[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+      uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^
+                    (w[i - 15] >> 3);
+      uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^
+                    (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+    uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; i++) {
+      uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      uint32_t ch = (e & f) ^ (~e & g);
+      uint32_t t1 = hh + s1 + ch + k[i] + w[i];
+      uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      uint32_t t2 = s0 + maj;
+      hh = g;
+      g = f;
+      f = e;
+      e = d + t1;
+      d = c;
+      c = b;
+      b = a;
+      a = t1 + t2;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+    h[5] += f;
+    h[6] += g;
+    h[7] += hh;
+  }
+  for (int i = 0; i < 8; i++) {
+    out[i * 4] = (uint8_t)(h[i] >> 24);
+    out[i * 4 + 1] = (uint8_t)(h[i] >> 16);
+    out[i * 4 + 2] = (uint8_t)(h[i] >> 8);
+    out[i * 4 + 3] = (uint8_t)h[i];
+  }
+}
+
+static void sha1_hash(const uint8_t *data, size_t len, uint8_t out[20]) {
+  uint32_t h[5] = {
+    0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u,
+  };
+  size_t total = ((len + 9u + 63u) / 64u) * 64u;
+  uint64_t bits = (uint64_t)len * 8ull;
+  for (size_t off = 0; off < total; off += 64u) {
+    uint8_t blk[64] = {};
+    for (size_t i = 0; i < 64u; i++) {
+      size_t idx = off + i;
+      if (idx < len)
+        blk[i] = data[idx];
+      else if (idx == len)
+        blk[i] = 0x80u;
+      else if (idx >= total - 8u)
+        blk[i] = (uint8_t)(bits >> (56u - (idx - (total - 8u)) * 8u));
+    }
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++) {
+      w[i] = ((uint32_t)blk[i * 4] << 24) |
+             ((uint32_t)blk[i * 4 + 1] << 16) |
+             ((uint32_t)blk[i * 4 + 2] << 8) | blk[i * 4 + 3];
+    }
+    for (int i = 16; i < 80; i++)
+      w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (int i = 0; i < 80; i++) {
+      uint32_t f, kv;
+      if (i < 20) {
+        f = (b & c) | (~b & d);
+        kv = 0x5a827999u;
+      }
+      else if (i < 40) {
+        f = b ^ c ^ d;
+        kv = 0x6ed9eba1u;
+      }
+      else if (i < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        kv = 0x8f1bbcdcu;
+      }
+      else {
+        f = b ^ c ^ d;
+        kv = 0xca62c1d6u;
+      }
+      uint32_t tmp = rotl32(a, 5) + f + e + kv + w[i];
+      e = d;
+      d = c;
+      c = rotl32(b, 30);
+      b = a;
+      a = tmp;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+  }
+  for (int i = 0; i < 5; i++) {
+    out[i * 4] = (uint8_t)(h[i] >> 24);
+    out[i * 4 + 1] = (uint8_t)(h[i] >> 16);
+    out[i * 4 + 2] = (uint8_t)(h[i] >> 8);
+    out[i * 4 + 3] = (uint8_t)h[i];
+  }
+}
+
+static bool ascii_ieq_n(const char *a, const char *b, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    if (!a[i] || tolower((unsigned char)a[i]) != tolower((unsigned char)b[i]))
+      return false;
+  }
+  return true;
+}
+
+void mime_firmware_normalize_connector(const char *src, char *dst, size_t cap) {
+  if (!cap)
+    return;
+  dst[0] = 0;
+  if (!src || !src[0])
+    return;
+  const char *p = src;
+  if (ascii_ieq_n(p, "card", 4)) {
+    const char *dash = strchr(p, '-');
+    if (dash && dash[1])
+      p = dash + 1;
+  }
+  static const struct {
+    const char *match;
+    const char *canon;
+  } map[] = {
+    {"displayport-", "DP-"},
+    {"displayport", "DP-"},
+    {"hdmi-a-", "HDMI-"},
+    {"hdmi-b-", "HDMI-"},
+    {"hdmi-a", "HDMI-"},
+    {"hdmi-b", "HDMI-"},
+    {"hdmi-", "HDMI-"},
+    {"hdmi", "HDMI-"},
+    {"dvi-d-", "DVI-"},
+    {"dvi-i-", "DVI-"},
+    {"dvi-a-", "DVI-"},
+    {"dvi-", "DVI-"},
+    {"dvi", "DVI-"},
+    {"edp-", "eDP-"},
+    {"edp", "eDP-"},
+    {"dp-", "DP-"},
+    {"dp", "DP-"},
+    {"lvds-", "LVDS-"},
+    {"lvds", "LVDS-"},
+    {"vga-", "VGA-"},
+    {"vga", "VGA-"},
+    {"dsi-", "DSI-"},
+    {"dsi", "DSI-"},
+  };
+  for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+    size_t mlen = strlen(map[i].match);
+    if (!ascii_ieq_n(p, map[i].match, mlen))
+      continue;
+    const char *tail = p + mlen;
+    while (*tail == '-')
+      tail++;
+    if (!*tail)
+      break;
+    snprintf(dst, cap, "%s%s", map[i].canon, tail);
+    return;
+  }
+  mime_strlcpy(dst, p, cap);
+}
+
+static bool edid_block_valid(const uint8_t *block) {
+  uint8_t sum = 0;
+  for (uint32_t i = 0; i < 128; i++)
+    sum = (uint8_t)(sum + block[i]);
+  return sum == 0;
+}
+
+uint32_t mime_firmware_sanitize_edid(uint8_t raw[256], size_t length) {
+  static const uint8_t head[8] = {
+    0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
+  };
+  if (length < 128 || memcmp(raw, head, sizeof(head)) != 0 ||
+      !edid_block_valid(raw))
+    return 0;
+  uint32_t keep = 128;
+  if (length >= 256 && raw[126] >= 1 && edid_block_valid(raw + 128))
+    keep = 256;
+  uint8_t want_ext = keep == 256 ? 1u : 0u;
+  if (raw[126] != want_ext) {
+    raw[126] = want_ext;
+    uint8_t sum = 0;
+    for (uint32_t i = 0; i < 127; i++)
+      sum = (uint8_t)(sum + raw[i]);
+    raw[127] = (uint8_t)(0u - sum);
+  }
+  return keep;
+}
+
+typedef struct WbclAlg {
+  uint16_t id;
+  uint16_t size;
+} WbclAlg;
+
+static uint16_t wbcl_alg_size(const WbclAlg *algs, uint32_t count,
+                              uint16_t id) {
+  for (uint32_t i = 0; i < count; i++) {
+    if (algs[i].id == id)
+      return algs[i].size;
+  }
+  switch (id) {
+    case 0x0004u:
+      return 20u;
+    case 0x000Bu:
+      return 32u;
+    case 0x000Cu:
+      return 48u;
+    case 0x000Du:
+      return 64u;
+    case 0x0012u:
+      return 32u;
+    default:
+      return 0u;
+  }
+}
+
+static bool wbcl_contains_ascii(const uint8_t *buf, size_t len,
+                                const char *needle) {
+  size_t nlen = strlen(needle);
+  if (!nlen || nlen > len)
+    return false;
+  for (size_t i = 0; i + nlen <= len; i++) {
+    size_t j = 0;
+    while (j < nlen &&
+           tolower((unsigned char)buf[i + j]) ==
+             tolower((unsigned char)needle[j]))
+      j++;
+    if (j == nlen)
+      return true;
+  }
+  return false;
+}
+
+static bool wbcl_contains_utf16(const uint8_t *buf, size_t len,
+                                const char *needle) {
+  size_t nlen = strlen(needle);
+  if (!nlen || nlen * 2u > len)
+    return false;
+  for (size_t i = 0; i + nlen * 2u <= len; i++) {
+    size_t j = 0;
+    while (j < nlen && buf[i + j * 2u + 1u] == 0 &&
+           tolower((unsigned char)buf[i + j * 2u]) ==
+             tolower((unsigned char)needle[j]))
+      j++;
+    if (j == nlen)
+      return true;
+  }
+  return false;
+}
+
+static bool wbcl_has_linux_marker(const uint8_t *data, size_t len) {
+  static const char *const markers[] = {
+    "grub", "systemd", "shim", "vmlinuz", "initramfs", "initrd",
+    "moklist", "sbatlevel", "sbat", "archlinux", "ubuntu", "canonical",
+    "fedora", "redhat", "debian", "suse", "/boot/", "linux",
+  };
+  for (size_t i = 0; i < sizeof(markers) / sizeof(markers[0]); i++) {
+    if (wbcl_contains_ascii(data, len, markers[i]) ||
+        wbcl_contains_utf16(data, len, markers[i]))
+      return true;
+  }
+  return false;
+}
+
+static size_t wbcl_build_image_event(const uint8_t *orig, size_t orig_len,
+                                     const char *efi_path, uint8_t *dst,
+                                     size_t dst_cap) {
+  size_t path_chars = strlen(efi_path) + 1u;
+  size_t fp_node_len = 4u + path_chars * 2u;
+  size_t end_node_len = 4u;
+  if (32u + fp_node_len + end_node_len > dst_cap)
+    return 0;
+  memset(dst, 0, 32u);
+  size_t dp_off = 32u;
+  if (orig && orig_len >= 32u) {
+    memcpy(dst, orig, 24u);
+    uint64_t orig_dp_len = le64_at(orig + 24u);
+    if (orig_dp_len <= orig_len - 32u) {
+      size_t pos = 0;
+      while (pos + 4u <= (size_t)orig_dp_len) {
+        uint8_t type = orig[32u + pos];
+        uint8_t subtype = orig[32u + pos + 1u];
+        uint16_t nlen = le16_at(orig + 32u + pos + 2u);
+        if (nlen < 4u || nlen > (size_t)orig_dp_len - pos)
+          break;
+        if (type == 0x7Fu || (type == 0x04u && subtype == 0x04u))
+          break;
+        if (dp_off + nlen + fp_node_len + end_node_len > dst_cap)
+          break;
+        memcpy(dst + dp_off, orig + 32u + pos, nlen);
+        dp_off += nlen;
+        pos += nlen;
+      }
+    }
+  }
+  else {
+    put_le64(dst + 0u, 0x000000007A000000ull);
+    put_le64(dst + 8u, 0x00000000001A0000ull);
+    put_le64(dst + 16u, 0x0000000010000000ull);
+  }
+  dst[dp_off] = 0x04u;
+  dst[dp_off + 1u] = 0x04u;
+  put_le16(dst + dp_off + 2u, (uint16_t)fp_node_len);
+  dp_off += 4u;
+  for (size_t i = 0; i < path_chars; i++)
+    put_le16(dst + dp_off + i * 2u, (uint16_t)(unsigned char)efi_path[i]);
+  dp_off += path_chars * 2u;
+  dst[dp_off] = 0x7Fu;
+  dst[dp_off + 1u] = 0xFFu;
+  put_le16(dst + dp_off + 2u, 4u);
+  dp_off += 4u;
+  put_le64(dst + 24u, (uint64_t)(dp_off - 32u));
+  return dp_off;
+}
+
+static void wbcl_compute_digest(uint16_t alg_id, uint16_t alg_size,
+                                const uint8_t *data, size_t len,
+                                uint8_t *out) {
+  if (alg_id == 0x000Bu && alg_size == 32u) {
+    sha256_hash(data, len, out);
+    return;
+  }
+  if (alg_id == 0x0004u && alg_size == 20u) {
+    sha1_hash(data, len, out);
+    return;
+  }
+  uint8_t h[32];
+  sha256_hash(data, len, h);
+  for (uint16_t i = 0; i < alg_size; i++)
+    out[i] = h[i % 32u] ^ (uint8_t)(alg_id + i);
+}
+
+static bool wbcl_append_event2(uint8_t *out, size_t cap, size_t *out_len,
+                               uint32_t pcr, uint32_t ev_type,
+                               const WbclAlg *algs, uint32_t alg_count,
+                               const uint8_t *digests_raw,
+                               size_t digests_len, const uint8_t *ev_data,
+                               size_t ev_len) {
+  size_t need = 8u;
+  if (digests_raw) {
+    need += digests_len;
+  }
+  else {
+    need += 4u;
+    for (uint32_t i = 0; i < alg_count; i++)
+      need += 2u + algs[i].size;
+  }
+  need += 4u + ev_len;
+  if (need > cap - *out_len)
+    return false;
+  uint8_t *p = out + *out_len;
+  put_le32(p, pcr);
+  put_le32(p + 4u, ev_type);
+  p += 8u;
+  if (digests_raw) {
+    memcpy(p, digests_raw, digests_len);
+    p += digests_len;
+  }
+  else {
+    put_le32(p, alg_count);
+    p += 4u;
+    for (uint32_t i = 0; i < alg_count; i++) {
+      put_le16(p, algs[i].id);
+      p += 2u;
+      wbcl_compute_digest(algs[i].id, algs[i].size, ev_data, ev_len, p);
+      p += algs[i].size;
+    }
+  }
+  put_le32(p, (uint32_t)ev_len);
+  p += 4u;
+  if (ev_len)
+    memcpy(p, ev_data, ev_len);
+  *out_len += need;
+  return true;
+}
+
+static size_t sipa_append_tlv(uint8_t *buf, size_t cap, size_t at,
+                              uint32_t id, const void *data, uint32_t size) {
+  if (8u + size > cap - at)
+    return at;
+  put_le32(buf + at, id);
+  put_le32(buf + at + 4u, size);
+  if (size)
+    memcpy(buf + at + 8u, data, size);
+  return at + 8u + size;
+}
+
+static size_t sipa_append_wpath(uint8_t *buf, size_t cap, size_t at,
+                                uint32_t id, const char *path) {
+  size_t chars = strlen(path) + 1u;
+  uint32_t bytes = (uint32_t)(chars * 2u);
+  if (8u + bytes > cap - at)
+    return at;
+  put_le32(buf + at, id);
+  put_le32(buf + at + 4u, bytes);
+  for (size_t i = 0; i < chars; i++)
+    put_le16(buf + at + 8u + i * 2u, (uint16_t)(unsigned char)path[i]);
+  return at + 8u + bytes;
+}
+
+static void wbcl_append_windows_events2(uint8_t *out, size_t cap,
+                                        size_t *out_len, const WbclAlg *algs,
+                                        uint32_t alg_count, bool saw_bootmgfw,
+                                        bool saw_winload, bool saw_trustpoint) {
+  uint8_t tmp[512];
+  if (!saw_bootmgfw) {
+    size_t n = wbcl_build_image_event(nullptr, 0,
+                                      "\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+                                      tmp, sizeof(tmp));
+    if (n) {
+      wbcl_append_event2(out, cap, out_len, 4u, TCG_EV_EFI_BOOT_APP, algs,
+                         alg_count, nullptr, 0, tmp, n);
+    }
+  }
+  if (!saw_winload) {
+    size_t n = wbcl_build_image_event(nullptr, 0,
+                                      "\\Windows\\System32\\winload.efi",
+                                      tmp, sizeof(tmp));
+    if (n) {
+      wbcl_append_event2(out, cap, out_len, 4u, TCG_EV_EFI_BOOT_APP, algs,
+                         alg_count, nullptr, 0, tmp, n);
+    }
+  }
+  if (!saw_trustpoint) {
+    uint8_t tb[8];
+    put_le32(tb, SIPA_TRUSTBOUNDARY);
+    put_le32(tb + 4u, 0u);
+    wbcl_append_event2(out, cap, out_len, 11u, TCG_EV_EVENT_TAG, algs,
+                       alg_count, nullptr, 0, tb, sizeof(tb));
+
+    uint8_t sub[256];
+    size_t slen = 0;
+    uint64_t one64 = 1ull;
+    uint8_t zero8 = 0u, one8 = 1u;
+    slen = sipa_append_tlv(sub, sizeof(sub), slen, SIPA_BOOTCOUNTER,
+                           &one64, sizeof(one64));
+    slen = sipa_append_tlv(sub, sizeof(sub), slen, SIPA_EVENTCOUNTER,
+                           &one64, sizeof(one64));
+    slen = sipa_append_tlv(sub, sizeof(sub), slen, SIPA_OSKERNELDEBUG,
+                           &zero8, sizeof(zero8));
+    slen = sipa_append_tlv(sub, sizeof(sub), slen, SIPA_CODEINTEGRITY,
+                           &one8, sizeof(one8));
+    slen = sipa_append_tlv(sub, sizeof(sub), slen, SIPA_TESTSIGNING,
+                           &zero8, sizeof(zero8));
+    slen = sipa_append_wpath(sub, sizeof(sub), slen, SIPA_FILEPATH,
+                             "\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
+    size_t n = sipa_append_tlv(tmp, sizeof(tmp), 0, SIPA_INFORMATION, sub,
+                               (uint32_t)slen);
+    wbcl_append_event2(out, cap, out_len, 11u, TCG_EV_EVENT_TAG, algs,
+                       alg_count, nullptr, 0, tmp, n);
+
+    slen = sipa_append_wpath(sub, sizeof(sub), 0, SIPA_FILEPATH,
+                             "\\Windows\\System32\\winload.efi");
+    n = sipa_append_tlv(tmp, sizeof(tmp), 0, SIPA_INFORMATION, sub,
+                        (uint32_t)slen);
+    wbcl_append_event2(out, cap, out_len, 11u, TCG_EV_EVENT_TAG, algs,
+                       alg_count, nullptr, 0, tmp, n);
+
+    uint8_t tp_ok[8];
+    put_le32(tp_ok, SIPA_TRUSTPOINT_OK);
+    put_le32(tp_ok + 4u, 0u);
+    n = sipa_append_tlv(tmp, sizeof(tmp), 0, SIPA_TRUSTPOINT_AGG, tp_ok,
+                        sizeof(tp_ok));
+    wbcl_append_event2(out, cap, out_len, 11u, TCG_EV_EVENT_TAG, algs,
+                       alg_count, nullptr, 0, tmp, n);
+  }
+}
+
+static size_t sanitize_wbcl_legacy(uint8_t *buf, size_t len, size_t cap) {
+  uint8_t *out = malloc(cap);
+  if (!out)
+    return len;
+  size_t pos = 0, out_len = 0;
+  bool saw_bootmgfw = false, saw_winload = false, saw_trustpoint = false;
+  uint8_t tmp[512];
+  while (pos + 32u <= len) {
+    uint32_t pcr = le32_at(buf + pos);
+    uint32_t ev_type = le32_at(buf + pos + 4u);
+    uint32_t ev_size = le32_at(buf + pos + 28u);
+    if (ev_size > len - (pos + 32u))
+      break;
+    const uint8_t *ev = buf + pos + 32u;
+    size_t entry_len = 32u + ev_size;
+    bool keep = false;
+    bool rewrite_img = false;
+    const char *img_path = nullptr;
+    if (pcr == 0u || pcr == 2u || pcr == 3u || pcr == 6u) {
+      keep = true;
+    }
+    else if (pcr == 1u || pcr == 7u) {
+      keep = !wbcl_has_linux_marker(ev, ev_size);
+    }
+    else if (pcr == 8u || pcr == 9u || pcr == 12u || pcr == 14u) {
+      keep = false;
+    }
+    else if (pcr == 4u) {
+      if (ev_type == TCG_EV_SEPARATOR) {
+        keep = true;
+      }
+      else if (ev_type == TCG_EV_EFI_ACTION &&
+               !wbcl_has_linux_marker(ev, ev_size)) {
+        keep = true;
+      }
+      else if (ev_type == TCG_EV_EFI_BOOT_APP) {
+        if (wbcl_contains_utf16(ev, ev_size, "bootmgfw.efi")) {
+          saw_bootmgfw = true;
+          keep = true;
+        }
+        else if (wbcl_contains_utf16(ev, ev_size, "winload.efi")) {
+          saw_winload = true;
+          keep = true;
+        }
+        else if (!saw_bootmgfw) {
+          saw_bootmgfw = true;
+          rewrite_img = true;
+          img_path = "\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+        }
+        else if (!saw_winload) {
+          saw_winload = true;
+          rewrite_img = true;
+          img_path = "\\Windows\\System32\\winload.efi";
+        }
+      }
+    }
+    else if (pcr == 5u) {
+      if (ev_type == TCG_EV_EFI_GPT_EVENT || ev_type == TCG_EV_SEPARATOR ||
+          (ev_type == TCG_EV_EFI_ACTION &&
+           !wbcl_has_linux_marker(ev, ev_size))) {
+        keep = true;
+      }
+    }
+    else {
+      if (pcr == 11u && ev_type == TCG_EV_EVENT_TAG && ev_size >= 8u &&
+          le32_at(ev) == SIPA_TRUSTBOUNDARY) {
+        saw_trustpoint = true;
+        keep = true;
+      }
+      else if (ev_type != TCG_EV_IPL && !wbcl_has_linux_marker(ev, ev_size)) {
+        keep = true;
+      }
+    }
+    if (rewrite_img && img_path) {
+      size_t n = wbcl_build_image_event(ev, ev_size, img_path, tmp,
+                                        sizeof(tmp));
+      if (n && 32u + n <= cap - out_len) {
+        memcpy(out + out_len, buf + pos, 28u);
+        put_le32(out + out_len + 28u, (uint32_t)n);
+        memcpy(out + out_len + 32u, tmp, n);
+        out_len += 32u + n;
+      }
+    }
+    else if (keep && entry_len <= cap - out_len) {
+      memcpy(out + out_len, buf + pos, entry_len);
+      out_len += entry_len;
+    }
+    pos += entry_len;
+  }
+  if (!saw_trustpoint) {
+    uint8_t tb[8];
+    put_le32(tb, SIPA_TRUSTBOUNDARY);
+    put_le32(tb + 4u, 0u);
+    if (32u + sizeof(tb) <= cap - out_len) {
+      put_le32(out + out_len, 11u);
+      put_le32(out + out_len + 4u, TCG_EV_EVENT_TAG);
+      sha1_hash(tb, sizeof(tb), out + out_len + 8u);
+      put_le32(out + out_len + 28u, sizeof(tb));
+      memcpy(out + out_len + 32u, tb, sizeof(tb));
+      out_len += 32u + sizeof(tb);
+    }
+  }
+  memcpy(buf, out, out_len);
+  free(out);
+  return out_len;
+}
+
+size_t mime_firmware_sanitize_wbcl(uint8_t *buf, size_t len, size_t cap) {
+  if (!buf || len < 32u || cap < len)
+    return len;
+  uint32_t first_type = le32_at(buf + 4u);
+  uint32_t first_size = le32_at(buf + 28u);
+  if (first_type != TCG_EV_NO_ACTION || first_size < 29u ||
+      first_size > len - 32u ||
+      memcmp(buf + 32u, "Spec ID Event03", 16) != 0)
+    return sanitize_wbcl_legacy(buf, len, cap);
+
+  const uint8_t *spec = buf + 32u;
+  uint32_t num_algs = le32_at(spec + 24u);
+  if (!num_algs || num_algs > 8u || 28u + num_algs * 4u > first_size)
+    return len;
+  WbclAlg algs[8];
+  for (uint32_t i = 0; i < num_algs; i++) {
+    algs[i].id = le16_at(spec + 28u + i * 4u);
+    algs[i].size = le16_at(spec + 30u + i * 4u);
+    if (!algs[i].size || algs[i].size > 128u)
+      return len;
+  }
+
+  uint8_t *out = malloc(cap);
+  if (!out)
+    return len;
+  size_t out_len = 32u + first_size;
+  memcpy(out, buf, out_len);
+
+  size_t pos = 32u + first_size;
+  bool saw_bootmgfw = false, saw_winload = false, saw_trustpoint = false;
+  uint8_t tmp[512];
+  while (pos + 12u <= len) {
+    uint32_t pcr = le32_at(buf + pos);
+    uint32_t ev_type = le32_at(buf + pos + 4u);
+    uint32_t dcount = le32_at(buf + pos + 8u);
+    if (dcount > 16u)
+      break;
+    size_t dpos = pos + 12u;
+    bool ok = true;
+    for (uint32_t d = 0; d < dcount; d++) {
+      if (2u > len - dpos) {
+        ok = false;
+        break;
+      }
+      uint16_t aid = le16_at(buf + dpos);
+      uint16_t asz = wbcl_alg_size(algs, num_algs, aid);
+      if (!asz || (size_t)(2u + asz) > len - dpos) {
+        ok = false;
+        break;
+      }
+      dpos += 2u + asz;
+    }
+    if (!ok || 4u > len - dpos)
+      break;
+    uint32_t ev_size = le32_at(buf + dpos);
+    if (ev_size > len - (dpos + 4u))
+      break;
+    const uint8_t *ev = buf + dpos + 4u;
+    size_t digests_len = dpos - (pos + 8u);
+    size_t entry_len = (dpos + 4u + ev_size) - pos;
+
+    bool keep = false;
+    bool rewrite_img = false;
+    const char *img_path = nullptr;
+    if (pcr == 0u || pcr == 2u || pcr == 3u || pcr == 6u) {
+      keep = true;
+    }
+    else if (pcr == 1u || pcr == 7u) {
+      keep = !wbcl_has_linux_marker(ev, ev_size);
+    }
+    else if (pcr == 8u || pcr == 9u || pcr == 12u || pcr == 14u) {
+      keep = false;
+    }
+    else if (pcr == 4u) {
+      if (ev_type == TCG_EV_SEPARATOR) {
+        keep = true;
+      }
+      else if (ev_type == TCG_EV_EFI_ACTION &&
+               !wbcl_has_linux_marker(ev, ev_size)) {
+        keep = true;
+      }
+      else if (ev_type == TCG_EV_EFI_BOOT_APP) {
+        if (wbcl_contains_utf16(ev, ev_size, "bootmgfw.efi")) {
+          saw_bootmgfw = true;
+          keep = true;
+        }
+        else if (wbcl_contains_utf16(ev, ev_size, "winload.efi")) {
+          saw_winload = true;
+          keep = true;
+        }
+        else if (!saw_bootmgfw) {
+          saw_bootmgfw = true;
+          rewrite_img = true;
+          img_path = "\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+        }
+        else if (!saw_winload) {
+          saw_winload = true;
+          rewrite_img = true;
+          img_path = "\\Windows\\System32\\winload.efi";
+        }
+      }
+    }
+    else if (pcr == 5u) {
+      if (ev_type == TCG_EV_EFI_GPT_EVENT || ev_type == TCG_EV_SEPARATOR ||
+          (ev_type == TCG_EV_EFI_ACTION &&
+           !wbcl_has_linux_marker(ev, ev_size))) {
+        keep = true;
+      }
+    }
+    else {
+      if (pcr == 11u && ev_type == TCG_EV_EVENT_TAG && ev_size >= 8u &&
+          le32_at(ev) == SIPA_TRUSTBOUNDARY) {
+        saw_trustpoint = true;
+        keep = true;
+      }
+      else if (ev_type != TCG_EV_IPL && !wbcl_has_linux_marker(ev, ev_size)) {
+        keep = true;
+      }
+    }
+
+    if (rewrite_img && img_path) {
+      size_t n = wbcl_build_image_event(ev, ev_size, img_path, tmp,
+                                        sizeof(tmp));
+      if (n) {
+        wbcl_append_event2(out, cap, &out_len, pcr, ev_type, algs, num_algs,
+                           buf + pos + 8u, digests_len, tmp, n);
+      }
+    }
+    else if (keep && entry_len <= cap - out_len) {
+      memcpy(out + out_len, buf + pos, entry_len);
+      out_len += entry_len;
+    }
+    pos += entry_len;
+  }
+
+  wbcl_append_windows_events2(out, cap, &out_len, algs, num_algs,
+                              saw_bootmgfw, saw_winload, saw_trustpoint);
+  memcpy(buf, out, out_len);
+  free(out);
+  return out_len;
+}
+
+static bool firmware_path(const MimePaths *paths, char *out, size_t size) {
+  mime_path_join(out, size, paths->state, "firmware.bin");
+  return out[0] != 0;
+}
+
+static uint8_t *firmware_alloc(void) {
+  uint8_t *blob = aligned_alloc(0x1000, MIME_FIRMWARE_MAX);
+  if (blob)
+    memset(blob, 0, MIME_FIRMWARE_MAX);
+  return blob;
 }
 
 #ifdef __linux__
 
 #include <dirent.h>
 #include <linux/nvme_ioctl.h>
-#include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 
-static bool read_path(const char *path, uint8_t *out, size_t cap, size_t *length)
-{
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-        return false;
-    /* sysfs hands a binary file out a page at a time. */
-    size_t total = 0;
-    ssize_t got;
-    while (total < cap && (got = read(fd, out + total, cap - total)) > 0)
-        total += (size_t)got;
-    close(fd);
-    if (!total)
-        return false;
-    *length = total;
-    return true;
+static bool read_path(const char *path, uint8_t *out, size_t cap,
+                      size_t *length) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return false;
+  size_t total = 0;
+  ssize_t got;
+  while (total < cap && (got = read(fd, out + total, cap - total)) > 0)
+    total += (size_t)got;
+  close(fd);
+  if (!total)
+    return false;
+  *length = total;
+  return true;
 }
 
-/* the smbios entry point carries the version windows puts in the provider's header; the dmi table follows it. */
-static void take_smbios(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at)
-{
-    uint8_t point[0x20];
-    size_t point_length = 0;
-    if (!read_path("/sys/firmware/dmi/tables/smbios_entry_point", point, sizeof(point), &point_length) ||
-        point_length < 0x18)
-        return;
-    size_t length = 0;
-    if (*at + sizeof(MimeFirmwareSmbios) >= cap)
-        return;
-    uint8_t *header = blob + *at;
-    if (!read_path("/sys/firmware/dmi/tables/DMI", header + sizeof(MimeFirmwareSmbios),
-                   MIME_MIN(cap - *at - sizeof(MimeFirmwareSmbios), FIRMWARE_DMI_MAX), &length))
-        return;
-    bool sm3 = memcmp(point, "_SM3_", 5) == 0;
-    header[0] = 0;
-    header[1] = point[sm3 ? 7 : 6];
-    header[2] = point[sm3 ? 8 : 7];
-    header[3] = sm3 ? point[9] : (point_length > 0x1E ? point[0x1E] : 0);
-    memcpy(header + 4, &(uint32_t){(uint32_t)length}, sizeof(uint32_t));
-    f->smbios_offset = (uint32_t)*at;
-    f->smbios_length = (uint32_t)(sizeof(MimeFirmwareSmbios) + length);
-    *at += f->smbios_length;
+static void take_smbios(MimeFirmware *f, uint8_t *blob, size_t cap,
+                        size_t *at) {
+  uint8_t point[0x20] = {};
+  size_t point_length = 0;
+  if (!read_path("/sys/firmware/dmi/tables/smbios_entry_point", point,
+                 sizeof(point), &point_length) ||
+      point_length < 0x0Fu)
+    return;
+  uint8_t major = 0, minor = 0, rev = 0;
+  if (point_length >= 0x18u && memcmp(point, "_SM3_", 5) == 0) {
+    major = point[7];
+    minor = point[8];
+    rev = point[9];
+  }
+  else if (point_length >= 0x1Fu && memcmp(point, "_SM_", 4) == 0) {
+    major = point[6];
+    minor = point[7];
+    rev = point[0x0A];
+  }
+  else if (memcmp(point, "_DMI_", 5) == 0) {
+    uint8_t bcd = point[0x0E];
+    major = bcd ? (uint8_t)(bcd >> 4) : 2u;
+    minor = bcd ? (uint8_t)(bcd & 0x0Fu) : 0u;
+    rev = 0u;
+  }
+  else {
+    return;
+  }
+  size_t length = 0;
+  if (*at + sizeof(MimeFirmwareSmbios) >= cap)
+    return;
+  uint8_t *header = blob + *at;
+  size_t dmi_cap = MIME_MIN(cap - *at - sizeof(MimeFirmwareSmbios),
+                            (size_t)FIRMWARE_DMI_MAX);
+  if (!read_path("/sys/firmware/dmi/tables/DMI",
+                 header + sizeof(MimeFirmwareSmbios), dmi_cap, &length))
+    return;
+  header[0] = 0;
+  header[1] = major;
+  header[2] = minor;
+  header[3] = rev;
+  put_le32(header + 4u, (uint32_t)length);
+  f->smbios_offset = (uint32_t)*at;
+  f->smbios_length = (uint32_t)(sizeof(MimeFirmwareSmbios) + length);
+  *at += f->smbios_length;
 }
 
-static bool edid_block_valid(const uint8_t *block)
-{
-    uint8_t sum = 0;
-    for (uint32_t i = 0; i < 128; i++)
-        sum = (uint8_t)(sum + block[i]);
-    return sum == 0;
-}
-
-static void take_edid(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at)
-{
+static void take_edid(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at) {
   if (*at + 128 > cap)
     return;
   DIR *dir = opendir("/sys/class/drm");
@@ -113,17 +946,12 @@ static void take_edid(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at)
     size_t length = 0;
     if (!read_path(path, raw, sizeof(raw), &length) || length < 128)
       continue;
-    static const uint8_t head[8] = {
-      0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
-    };
-    if (memcmp(raw, head, sizeof(head)) || !edid_block_valid(raw))
+    uint32_t keep = mime_firmware_sanitize_edid(raw, length);
+    if (!keep)
       continue;
-    uint32_t keep = 128;
-    if (length >= 256 && raw[126] >= 1 && edid_block_valid(raw + 128))
-      keep = 256;
     memset(&found[count], 0, sizeof(found[count]));
-    mime_strlcpy(found[count].connector, dash + 1,
-                 sizeof(found[count].connector));
+    mime_firmware_normalize_connector(dash + 1, found[count].connector,
+                                      sizeof(found[count].connector));
     found[count].size = keep;
     memcpy(found[count].data, raw, keep);
     count++;
@@ -153,8 +981,7 @@ typedef struct AcpiCandidate {
   bool dynamic;
 } AcpiCandidate;
 
-static int acpi_priority(const char *name)
-{
+static int acpi_priority(const char *name) {
   static const char *const core[] = {
     "FACP", "DSDT", "APIC", "MCFG", "TPM2", "DMAR", "IVRS", "FACS",
     "BGRT", "HPET", "WAET", "WPBT", "FPDT", "WSMT", "SDEV", "LPIT",
@@ -167,8 +994,7 @@ static int acpi_priority(const char *name)
   return 100;
 }
 
-static int table_order(const void *a, const void *b)
-{
+static int table_order(const void *a, const void *b) {
   const AcpiCandidate *x = a, *y = b;
   int px = acpi_priority(x->name);
   int py = acpi_priority(y->name);
@@ -182,8 +1008,7 @@ static int table_order(const void *a, const void *b)
   return atoi(x->name + 4) - atoi(y->name + 4);
 }
 
-static bool valid_acpi_name(const char *name)
-{
+static bool valid_acpi_name(const char *name) {
   size_t n = strlen(name);
   if (n < 4 || n > 8)
     return false;
@@ -197,8 +1022,7 @@ static bool valid_acpi_name(const char *name)
 
 static void collect_acpi_dir(const char *path, bool dynamic,
                              AcpiCandidate *out, uint32_t *count,
-                             uint32_t cap)
-{
+                             uint32_t cap) {
   DIR *dir = opendir(path);
   if (!dir)
     return;
@@ -214,8 +1038,7 @@ static void collect_acpi_dir(const char *path, bool dynamic,
   closedir(dir);
 }
 
-static void trim_sysfs_str(char *s)
-{
+static void trim_sysfs_str(char *s) {
   size_t len = strlen(s);
   while (len && (s[len - 1] == '\n' || s[len - 1] == '\r' ||
                  s[len - 1] == ' ' || s[len - 1] == '\t'))
@@ -227,36 +1050,25 @@ static void trim_sysfs_str(char *s)
     memmove(s, p, strlen(p) + 1);
 }
 
-static void take_wbcl(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at)
-{
+static void take_wbcl(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at) {
   size_t aligned = (*at + 7u) & ~(size_t)7u;
   if (aligned >= cap)
     return;
-  size_t room = MIME_MIN(cap - aligned, 0x20000u);
+  size_t room = MIME_MIN(cap - aligned, 0x40000u);
   size_t length = 0;
   if (!read_path("/sys/kernel/security/tpm0/binary_bios_measurements",
                  blob + aligned, room, &length))
+    return;
+  length = mime_firmware_sanitize_wbcl(blob + aligned, length, room);
+  if (!length)
     return;
   f->wbcl_offset = (uint32_t)aligned;
   f->wbcl_length = (uint32_t)length;
   *at = aligned + length;
 }
 
-static uint16_t le16_at(const uint8_t *p)
-{
-  return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
-static uint64_t le64_at(const uint8_t *p)
-{
-  uint64_t v = 0;
-  memcpy(&v, p, sizeof(v));
-  return v;
-}
-
 static void take_nvme_smart(MimeFirmware *f, uint8_t *blob, size_t cap,
-                            size_t *at)
-{
+                            size_t *at) {
   DIR *dir = opendir("/sys/class/nvme");
   if (!dir)
     return;
@@ -336,104 +1148,7 @@ static void take_nvme_smart(MimeFirmware *f, uint8_t *blob, size_t cap,
   *at = aligned + bytes;
 }
 
-static uint32_t read_topology_u32(const char *path, uint32_t fallback)
-{
-  char buf[32] = {};
-  size_t len = 0;
-  if (!read_path(path, (uint8_t *)buf, sizeof(buf) - 1, &len))
-    return fallback;
-  buf[len] = 0;
-  char *end = nullptr;
-  unsigned long val = strtoul(buf, &end, 10);
-  if (end == buf)
-    return fallback;
-  return (uint32_t)val;
-}
-
-static uint32_t compute_madt_apic_ids(uint32_t out[64])
-{
-  cpu_set_t set;
-  bool has_aff = sched_getaffinity(0, sizeof(set), &set) == 0;
-  long online = sysconf(_SC_NPROCESSORS_ONLN);
-  if (online < 1)
-    online = 1;
-  long count = has_aff ? CPU_COUNT(&set) : online;
-  if (count < 1)
-    count = 1;
-  uint32_t n = count > 64 ? 64u : (uint32_t)count;
-
-  uint32_t allowed[64] = {};
-  uint32_t got = 0;
-  if (has_aff) {
-    for (int cpu = 0; cpu < CPU_SETSIZE && got < n; cpu++) {
-      if (CPU_ISSET(cpu, &set))
-        allowed[got++] = (uint32_t)cpu;
-    }
-  }
-  while (got < n) {
-    allowed[got] = got % (uint32_t)online;
-    got++;
-  }
-
-  uint32_t raw_pkg[64] = {};
-  uint32_t raw_die[64] = {};
-  uint32_t raw_core[64] = {};
-  for (uint32_t i = 0; i < n; i++) {
-    uint32_t hc = allowed[i];
-    char path[128];
-    snprintf(path, sizeof(path),
-             "/sys/devices/system/cpu/cpu%u/topology/physical_package_id", hc);
-    raw_pkg[i] = read_topology_u32(path, 0u);
-    snprintf(path, sizeof(path),
-             "/sys/devices/system/cpu/cpu%u/topology/die_id", hc);
-    raw_die[i] = read_topology_u32(path, 0u);
-    snprintf(path, sizeof(path),
-             "/sys/devices/system/cpu/cpu%u/topology/core_id", hc);
-    raw_core[i] = read_topology_u32(path, i);
-  }
-
-  uint32_t core_rank[64] = {};
-  uint32_t thread_rank[64] = {};
-  uint32_t core_tpc[64] = {};
-  uint32_t uniq_pkg[64] = {};
-  uint32_t uniq_die[64] = {};
-  uint32_t uniq_core[64] = {};
-  uint32_t num_cores = 0;
-  for (uint32_t i = 0; i < n; i++) {
-    uint32_t found = num_cores;
-    for (uint32_t c = 0; c < num_cores; c++) {
-      if (uniq_pkg[c] == raw_pkg[i] && uniq_die[c] == raw_die[i] &&
-          uniq_core[c] == raw_core[i]) {
-        found = c;
-        break;
-      }
-    }
-    if (found == num_cores) {
-      uniq_pkg[num_cores] = raw_pkg[i];
-      uniq_die[num_cores] = raw_die[i];
-      uniq_core[num_cores] = raw_core[i];
-      core_tpc[num_cores] = 0;
-      num_cores++;
-    }
-    core_rank[i] = found;
-    thread_rank[i] = core_tpc[found]++;
-  }
-
-  uint32_t max_tpc = 1u;
-  for (uint32_t c = 0; c < num_cores; c++) {
-    if (core_tpc[c] > max_tpc)
-      max_tpc = core_tpc[c];
-  }
-  uint32_t smt_shift = 0;
-  while ((1u << smt_shift) < max_tpc && smt_shift < 4u)
-    smt_shift++;
-  for (uint32_t i = 0; i < n; i++)
-    out[i] = (core_rank[i] << smt_shift) | thread_rank[i];
-  return n;
-}
-
-static void acpi_fix_checksum(uint8_t *tbl, uint32_t len)
-{
+static void acpi_fix_checksum(uint8_t *tbl, uint32_t len) {
   if (len < 36)
     return;
   tbl[9] = 0;
@@ -444,8 +1159,7 @@ static void acpi_fix_checksum(uint8_t *tbl, uint32_t len)
 }
 
 static void patch_acpi_tables(MimeFirmwareTable *tables, uint8_t *blob,
-                              uint32_t count)
-{
+                              uint32_t count) {
   uint64_t dsdt_pa = 0, facs_pa = 0;
   for (uint32_t i = 0; i < count; i++) {
     if (tables[i].signature == 0x54445344u)
@@ -458,12 +1172,22 @@ static void patch_acpi_tables(MimeFirmwareTable *tables, uint8_t *blob,
     uint32_t len = tables[i].length;
     if (tables[i].signature == 0x50434146u && len >= 44) {
       uint32_t zero32 = 0;
-      memcpy(tbl + 36, &zero32, sizeof(zero32));
-      memcpy(tbl + 40, &zero32, sizeof(zero32));
-      if (len >= 140)
+      if (len >= 140) {
+        memcpy(tbl + 36, &zero32, sizeof(zero32));
         memcpy(tbl + 132, &facs_pa, sizeof(facs_pa));
-      if (len >= 148)
+      }
+      else if (facs_pa && facs_pa <= 0xFFFFFFFFull) {
+        uint32_t facs32 = (uint32_t)facs_pa;
+        memcpy(tbl + 36, &facs32, sizeof(facs32));
+      }
+      if (len >= 148) {
+        memcpy(tbl + 40, &zero32, sizeof(zero32));
         memcpy(tbl + 140, &dsdt_pa, sizeof(dsdt_pa));
+      }
+      else if (dsdt_pa && dsdt_pa <= 0xFFFFFFFFull) {
+        uint32_t dsdt32 = (uint32_t)dsdt_pa;
+        memcpy(tbl + 40, &dsdt32, sizeof(dsdt32));
+      }
       acpi_fix_checksum(tbl, len);
     }
     else if (tables[i].signature == 0x54524742u && len >= 48) {
@@ -472,66 +1196,43 @@ static void patch_acpi_tables(MimeFirmwareTable *tables, uint8_t *blob,
       memcpy(tbl + 40, &zero64, sizeof(zero64));
       acpi_fix_checksum(tbl, len);
     }
-    else if (tables[i].signature == 0x324D5054u && len >= 48) {
-      uint64_t ca = 0;
-      memcpy(&ca, tbl + 40, sizeof(ca));
-      if (ca < 0x100000ull || ca >= MIME_RAM_BASE ||
-          (ca & 0xFFFull) >= 0xF00ull) {
-        uint64_t fixed = 0xFED40040ull;
-        memcpy(tbl + 40, &fixed, sizeof(fixed));
-        acpi_fix_checksum(tbl, len);
-      }
-    }
-    else if (tables[i].signature == 0x43495041u && len >= 44) {
-      uint32_t apic_ids[64] = {};
-      uint32_t vcpu_count = compute_madt_apic_ids(apic_ids);
-      uint32_t next_idx = 0;
-      uint32_t pos = 44;
-      while (pos + 2 <= len) {
-        uint8_t type = tbl[pos];
-        uint8_t rlen = tbl[pos + 1];
-        if (rlen < 2 || pos + rlen > len)
+    else if (tables[i].signature == 0x54445046u && len >= 36) {
+      uint32_t pos = 36;
+      bool dirty = false;
+      while (pos + 4 <= len) {
+        uint16_t rtype = le16_at(tbl + pos);
+        uint8_t rlen = tbl[pos + 2];
+        if (rlen < 4 || pos + rlen > len)
           break;
-        if (type == 0 && rlen >= 8) {
-          uint32_t flags = 0;
-          memcpy(&flags, tbl + pos + 4, sizeof(flags));
-          if (flags & 3u) {
-            if (next_idx < vcpu_count && apic_ids[next_idx] < 255u) {
-              tbl[pos + 3] = (uint8_t)apic_ids[next_idx++];
-              flags = 1u;
-            }
-            else {
-              flags = 0u;
-            }
-            memcpy(tbl + pos + 4, &flags, sizeof(flags));
-          }
-        }
-        else if (type == 9 && rlen >= 16) {
-          uint32_t flags = 0;
-          memcpy(&flags, tbl + pos + 8, sizeof(flags));
-          if (flags & 3u) {
-            if (next_idx < vcpu_count) {
-              uint32_t id = apic_ids[next_idx++];
-              memcpy(tbl + pos + 4, &id, sizeof(id));
-              flags = 1u;
-            }
-            else {
-              flags = 0u;
-            }
-            memcpy(tbl + pos + 8, &flags, sizeof(flags));
-          }
+        if ((rtype == 0u || rtype == 1u) && rlen >= 16) {
+          uint64_t zero64 = 0;
+          memcpy(tbl + pos + 8, &zero64, sizeof(zero64));
+          dirty = true;
         }
         pos += rlen;
       }
-      acpi_fix_checksum(tbl, len);
+      if (dirty)
+        acpi_fix_checksum(tbl, len);
+    }
+    else if (tables[i].signature == 0x324D5054u && len >= 48) {
+      uint32_t start_method = len >= 52 ? le32_at(tbl + 48) : 0u;
+      if (start_method != 6u) {
+        uint64_t ca = 0;
+        memcpy(&ca, tbl + 40, sizeof(ca));
+        if (ca < 0x100000ull || ca >= MIME_RAM_BASE ||
+            (ca & 0xFFFull) >= 0xF00ull) {
+          uint64_t fixed = 0xFED40040ull;
+          memcpy(tbl + 40, &fixed, sizeof(fixed));
+          acpi_fix_checksum(tbl, len);
+        }
+      }
     }
   }
 }
 
 static void append_synth_xsdt(MimeFirmware *f, MimeFirmwareTable *tables,
                               uint8_t *blob, size_t cap, size_t *at,
-                              const uint8_t *ref, uint32_t entry_count)
-{
+                              const uint8_t *ref, uint32_t entry_count) {
   if (!ref || f->count >= FIRMWARE_ACPI_MAX)
     return;
   uint32_t ptr_count = 0;
@@ -543,9 +1244,12 @@ static void append_synth_xsdt(MimeFirmware *f, MimeFirmwareTable *tables,
     ptr_count++;
   }
   uint32_t len = 36u + ptr_count * 8u;
-  if (*at + len > cap)
+  size_t aligned = (*at + 15u) & ~(size_t)15u;
+  if (aligned > cap || len > cap - aligned)
     return;
-  uint8_t *hdr = blob + *at;
+  if (aligned > *at)
+    memset(blob + *at, 0, aligned - *at);
+  uint8_t *hdr = blob + aligned;
   memset(hdr, 0, len);
   memcpy(hdr, "XSDT", 4);
   memcpy(hdr + 4, &len, sizeof(len));
@@ -563,15 +1267,14 @@ static void append_synth_xsdt(MimeFirmware *f, MimeFirmwareTable *tables,
   }
   acpi_fix_checksum(hdr, len);
   memcpy(&tables[f->count].signature, "XSDT", sizeof(uint32_t));
-  tables[f->count].offset = (uint32_t)*at;
+  tables[f->count].offset = (uint32_t)aligned;
   tables[f->count].length = len;
   f->count++;
-  *at += len;
+  *at = aligned + len;
 }
 
 static void take_acpi(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at,
-                      size_t tables_at)
-{
+                      size_t tables_at) {
   MimeFirmwareTable *tables = (MimeFirmwareTable *)(blob + tables_at);
   AcpiCandidate names[FIRMWARE_ACPI_MAX * 2];
   uint32_t count = 0;
@@ -582,9 +1285,12 @@ static void take_acpi(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at,
   if (!count)
     return;
   qsort(names, count, sizeof(names[0]), table_order);
-  bool has_xsdt = false;
+  const size_t xsdt_reserve = 36u + (size_t)FIRMWARE_ACPI_MAX * 8u + 16u;
+  size_t table_cap = cap > xsdt_reserve ? cap - xsdt_reserve : 0;
+  uint8_t xsdt_oem[36] = {};
+  bool has_xsdt_oem = false;
   const uint8_t *oem_ref = nullptr;
-  for (uint32_t i = 0; i < count && f->count < FIRMWARE_ACPI_MAX; i++) {
+  for (uint32_t i = 0; i < count; i++) {
     if (memcmp(names[i].name, "RSDT", 4) == 0)
       continue;
     char path[96];
@@ -592,105 +1298,154 @@ static void take_acpi(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at,
              names[i].dynamic ? "/sys/firmware/acpi/tables/dynamic/%s"
                               : "/sys/firmware/acpi/tables/%s",
              names[i].name);
+    if (memcmp(names[i].name, "XSDT", 4) == 0) {
+      uint8_t hdr[36];
+      size_t hlen = 0;
+      if (!has_xsdt_oem && read_path(path, hdr, sizeof(hdr), &hlen) &&
+          hlen >= 36 && memcmp(hdr, "XSDT", 4) == 0) {
+        memcpy(xsdt_oem, hdr, sizeof(xsdt_oem));
+        has_xsdt_oem = true;
+      }
+      continue;
+    }
+    if (f->count >= FIRMWARE_ACPI_MAX - 1)
+      continue;
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4)
       continue;
     size_t want = (size_t)st.st_size;
-    if (want > FIRMWARE_TABLE_MAX || *at + want > cap)
+    size_t align = memcmp(names[i].name, "FACS", 4) == 0 ? 64u : 16u;
+    size_t aligned = (*at + align - 1u) & ~(align - 1u);
+    if (want > FIRMWARE_TABLE_MAX || aligned > table_cap ||
+        want > table_cap - aligned)
       continue;
     size_t length = 0;
-    if (!read_path(path, blob + *at, want, &length) || length < 4)
+    if (!read_path(path, blob + aligned, want, &length) || length < 4)
       continue;
     uint32_t sig = 0;
-    memcpy(&sig, blob + *at, sizeof(sig));
+    memcpy(&sig, blob + aligned, sizeof(sig));
+    if (sig == 0x54445358u) {
+      if (length >= 36 && !has_xsdt_oem) {
+        memcpy(xsdt_oem, blob + aligned, sizeof(xsdt_oem));
+        has_xsdt_oem = true;
+      }
+      continue;
+    }
+    if (sig == 0x54445352u)
+      continue;
+    if (sig == 0x53434146u && (aligned & 63u) != 0) {
+      size_t facs_at = (aligned + 63u) & ~(size_t)63u;
+      if (facs_at > table_cap || length > table_cap - facs_at)
+        continue;
+      memmove(blob + facs_at, blob + aligned, length);
+      aligned = facs_at;
+    }
+    if (aligned > *at)
+      memset(blob + *at, 0, aligned - *at);
     tables[f->count].signature = sig;
-    tables[f->count].offset = (uint32_t)*at;
+    tables[f->count].offset = (uint32_t)aligned;
     tables[f->count].length = (uint32_t)length;
-    if (memcmp(blob + *at, "XSDT", 4) == 0)
-      has_xsdt = true;
-    if (length >= 36 && (!oem_ref || memcmp(blob + *at, "FACP", 4) == 0))
-      oem_ref = blob + *at;
+    if (length >= 36 && (!oem_ref || sig == 0x50434146u))
+      oem_ref = blob + aligned;
     f->count++;
-    *at += length;
+    *at = aligned + length;
   }
   uint32_t real_count = f->count;
   patch_acpi_tables(tables, blob, real_count);
-  if (!has_xsdt)
-    append_synth_xsdt(f, tables, blob, cap, at, oem_ref, real_count);
+  const uint8_t *ref = has_xsdt_oem ? xsdt_oem : oem_ref;
+  append_synth_xsdt(f, tables, blob, cap, at, ref, real_count);
 }
 
-
-bool mime_firmware_build(MimeFirmware **out, size_t *size)
-{
-    uint8_t *blob = firmware_alloc();
-    if (!blob) {
-        mime_error("cannot reserve memory for this machine's firmware");
-        return false;
-    }
-    MimeFirmware *f = (MimeFirmware *)blob;
-    f->magic = MIME_FIRMWARE_MAGIC;
-    /* the table array is walked before its count is known, so it sits at the front. */
-    size_t tables_at = sizeof(MimeFirmware);
-    size_t at = tables_at + FIRMWARE_ACPI_MAX * sizeof(MimeFirmwareTable);
-    take_smbios(f, blob, MIME_FIRMWARE_MAX, &at);
-    take_edid(f, blob, MIME_FIRMWARE_MAX, &at);
-    take_wbcl(f, blob, MIME_FIRMWARE_MAX, &at);
-    take_nvme_smart(f, blob, MIME_FIRMWARE_MAX, &at);
-    take_acpi(f, blob, MIME_FIRMWARE_MAX, &at, tables_at);
-    /* the guest has no tables but this machine's, so there is no machine without them. a panel may have no edid. */
-    const char *missing = !f->count           ? "acpi tables from /sys/firmware/acpi/tables"
-                          : !f->smbios_length ? "smbios from /sys/firmware/dmi/tables"
-                                              : nullptr;
-    if (missing) {
-        free(blob);
-        mime_error("cannot read this machine's %s, so the machine does not start", missing);
-        return false;
-    }
-    *out = f;
-    *size = at;
-    return true;
+bool mime_firmware_build(MimeFirmware **out, size_t *size) {
+  uint8_t *blob = firmware_alloc();
+  if (!blob) {
+    mime_error("cannot reserve memory for this machine's firmware");
+    return false;
+  }
+  MimeFirmware *f = (MimeFirmware *)blob;
+  f->magic = MIME_FIRMWARE_MAGIC;
+  size_t tables_at = sizeof(MimeFirmware);
+  size_t at = tables_at + FIRMWARE_ACPI_MAX * sizeof(MimeFirmwareTable);
+  take_smbios(f, blob, MIME_FIRMWARE_MAX, &at);
+  take_edid(f, blob, MIME_FIRMWARE_MAX, &at);
+  take_wbcl(f, blob, MIME_FIRMWARE_MAX, &at);
+  take_nvme_smart(f, blob, MIME_FIRMWARE_MAX, &at);
+  take_acpi(f, blob, MIME_FIRMWARE_MAX, &at, tables_at);
+  const char *missing = !f->count
+                          ? "acpi tables from /sys/firmware/acpi/tables"
+                          : !f->smbios_length
+                              ? "smbios from /sys/firmware/dmi/tables"
+                              : nullptr;
+  if (missing) {
+    free(blob);
+    mime_error("cannot read this machine's %s, so the machine does not start",
+               missing);
+    return false;
+  }
+  *out = f;
+  *size = at;
+  return true;
 }
 
 #else
 
-bool mime_firmware_build(MimeFirmware **out, size_t *size)
-{
-    (void)out;
-    (void)size;
-    return false;
+bool mime_firmware_build(MimeFirmware **out, size_t *size) {
+  (void)out;
+  (void)size;
+  return false;
 }
 
 #endif
 
-/* the firmware mime up read as root, handed to the machine, which runs as the user. */
-bool mime_firmware_load(const MimePaths *paths, MimeFirmware **out, size_t *size)
-{
-    char path[MIME_PATH_MAX];
-    int fd = firmware_path(paths, path, sizeof(path)) ? open(path, O_RDONLY | O_CLOEXEC) : -1;
-    if (fd < 0)
-        return false;
-    uint8_t *blob = firmware_alloc();
-    ssize_t got = blob ? read(fd, blob, MIME_FIRMWARE_MAX) : -1;
-    close(fd);
-    if (got > (ssize_t)sizeof(MimeFirmware) && ((MimeFirmware *)blob)->magic == MIME_FIRMWARE_MAGIC) {
-        *out = (MimeFirmware *)blob;
-        *size = (size_t)got;
-        return true;
-    }
-    free(blob);
+bool mime_firmware_load(const MimePaths *paths, MimeFirmware **out,
+                        size_t *size) {
+  char path[MIME_PATH_MAX];
+  int fd = firmware_path(paths, path, sizeof(path))
+             ? open(path, O_RDONLY | O_CLOEXEC)
+             : -1;
+  if (fd < 0)
     return false;
+  uint8_t *blob = firmware_alloc();
+  size_t total = 0;
+  if (blob) {
+    ssize_t got;
+    while (total < MIME_FIRMWARE_MAX &&
+           (got = read(fd, blob + total, MIME_FIRMWARE_MAX - total)) > 0)
+      total += (size_t)got;
+  }
+  close(fd);
+  if (blob && total > sizeof(MimeFirmware) &&
+      ((MimeFirmware *)blob)->magic == MIME_FIRMWARE_MAGIC) {
+    *out = (MimeFirmware *)blob;
+    *size = total;
+    return true;
+  }
+  free(blob);
+  return false;
 }
 
-bool mime_firmware_save(const MimePaths *paths, const MimeFirmware *firmware, size_t size)
-{
-    char path[MIME_PATH_MAX];
-    int fd = firmware_path(paths, path, sizeof(path)) ? open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
-    bool saved = fd >= 0 && write(fd, firmware, size) == (ssize_t)size;
-    if (fd >= 0)
-        close(fd);
-    if (!saved) {
-        mime_error("cannot write this machine's firmware to %s", path);
-        unlink(path);
+bool mime_firmware_save(const MimePaths *paths, const MimeFirmware *firmware,
+                        size_t size) {
+  char path[MIME_PATH_MAX];
+  int fd = firmware_path(paths, path, sizeof(path))
+             ? open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)
+             : -1;
+  bool saved = false;
+  if (fd >= 0) {
+    const uint8_t *src = (const uint8_t *)firmware;
+    size_t written = 0;
+    while (written < size) {
+      ssize_t w = write(fd, src + written, size - written);
+      if (w <= 0)
+        break;
+      written += (size_t)w;
     }
-    return saved;
+    saved = written == size;
+    close(fd);
+  }
+  if (!saved) {
+    mime_error("cannot write this machine's firmware to %s", path);
+    unlink(path);
+  }
+  return saved;
 }
