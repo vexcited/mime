@@ -174,10 +174,13 @@ typedef struct MimeTpmCrb {
   uint32_t intf_id;
   uint32_t intf_id_hi;
   uint32_t loc_state;
-  uint32_t loc_sts;
+  uint32_t loc_sts[5];
+  uint32_t active_loc;
   uint32_t ctrl_sts;
   uint32_t ctrl_cancel;
   uint32_t ctrl_start;
+  uint32_t int_enable;
+  uint32_t int_sts;
   uint32_t cmd_size;
   uint64_t cmd_addr;
   uint32_t rsp_size;
@@ -185,6 +188,31 @@ typedef struct MimeTpmCrb {
   uint8_t data[0x0F80];
   bool initialized;
 } MimeTpmCrb;
+
+typedef struct MimeTpmPcrBank {
+  uint16_t alg_id;
+  uint16_t digest_size;
+  uint8_t values[24][64];
+} MimeTpmPcrBank;
+
+typedef struct MimeTpmPcrs {
+  bool valid;
+  uint32_t bank_count;
+  uint32_t update_counter;
+  MimeTpmPcrBank banks[4];
+} MimeTpmPcrs;
+
+typedef struct MimePitChan {
+  uint16_t reload;
+  uint16_t latch;
+  uint8_t mode;
+  uint8_t access;
+  uint8_t read_hi;
+  uint8_t write_hi;
+  bool latched;
+  bool active;
+  uint64_t start_ns;
+} MimePitChan;
 
 struct MimeVm {
     const MimePaths *paths;
@@ -238,8 +266,12 @@ struct MimeVm {
     int tpm_fd;
     pthread_mutex_t tpm_lock;
     MimeTpmCrb tpm_crb;
+    MimeTpmPcrs tpm_pcrs;
     uint64_t hpet_base;
     uint64_t hpet_start_ns;
+    uint64_t hpet_gen_conf;
+    uint64_t hpet_counter_base;
+    uint64_t hpet_int_status;
     uint32_t hpet_block_id;
     uint16_t pm_tmr_port;
     bool pm_tmr_32bit;
@@ -248,11 +280,15 @@ struct MimeVm {
     uint64_t ioapic_bases[4];
     uint32_t ioapic_sels[4];
     uint32_t ioapic_ids[4];
+    uint32_t ioapic_redir[4][48];
     uint32_t iommu_count;
     uint64_t iommu_bases[4];
     bool iommu_is_amd[4];
+    uint8_t iommu_dmar_haw;
     uint8_t cmos_idx[2];
     uint8_t cmos_ram[256];
+    MimePitChan pit_ch[3];
+    uint8_t port61;
     bool bios_rom_ready;
     uint8_t bios_rom[0x20000];
 #ifdef __linux__
@@ -352,6 +388,10 @@ void mime_vm_record_kernel_text(MimeVm *vm);
 void mime_tpm_crb_init(MimeVm *vm);
 bool mime_tpm_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool write,
                    uint8_t *data);
+void mime_wbcl_hash(uint16_t alg_id, uint16_t alg_size, const uint8_t *data,
+                    size_t len, uint8_t *out);
+bool mime_wbcl_replay_pcrs(const uint8_t *wbcl, size_t wbcl_len,
+                           MimeTpmPcrs *out);
 void mime_platform_timers_init(MimeVm *vm);
 bool mime_platform_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool write,
                         uint8_t *data);

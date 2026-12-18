@@ -685,6 +685,49 @@ static bool hv_patch_hypercall_page(MimeVm *vm, uint64_t val)
   return true;
 }
 
+static uint64_t hv_apic_frequency(const MimeVm *vm)
+{
+#if defined(__x86_64__)
+  uint32_t regs[4] = {};
+  __asm__ volatile("cpuid"
+                   : "=a"(regs[0]), "=b"(regs[1]), "=c"(regs[2]),
+                     "=d"(regs[3])
+                   : "a"(0u), "c"(0u));
+  if (regs[0] >= 0x15u) {
+    uint32_t c15[4] = {};
+    __asm__ volatile("cpuid"
+                     : "=a"(c15[0]), "=b"(c15[1]), "=c"(c15[2]),
+                       "=d"(c15[3])
+                     : "a"(0x15u), "c"(0u));
+    if (c15[2] >= 1000000u)
+      return (uint64_t)c15[2];
+    if (c15[0] && c15[1]) {
+      uint64_t tsc = 0;
+#ifdef __linux__
+      if (vm) {
+        tsc = vm->tsc_hz ? vm->tsc_hz
+                         : vm->msr_cfg.nominal_mhz * 1000000ull;
+      }
+#else
+      (void)vm;
+#endif
+      if (tsc) {
+        uint64_t freq =
+            (uint64_t)(((__uint128_t)tsc * (uint64_t)c15[0]) / c15[1]);
+        if (freq >= 1000000ull && freq <= 500000000ull)
+          return freq;
+      }
+    }
+  }
+#ifndef __linux__
+  (void)vm;
+#endif
+#else
+  (void)vm;
+#endif
+  return 100000000ull;
+}
+
 bool mime_hv_msr_read(MimeVcpu *vcpu, uint32_t idx, uint64_t *val)
 {
   MimeVm *vm = vcpu->vm;
@@ -732,7 +775,7 @@ bool mime_hv_msr_read(MimeVcpu *vcpu, uint32_t idx, uint64_t *val)
 #endif
     return true;
   case MIME_HV_MSR_APIC_FREQUENCY:
-    *val = 1000000000ull;
+    *val = hv_apic_frequency(vm);
     return true;
   case MIME_HV_MSR_NPIEP_CONFIG:
     *val = vcpu->hv_npiep_config;
@@ -998,17 +1041,33 @@ bool mime_hv_msr_write(MimeVcpu *vcpu, uint32_t idx, uint64_t val)
       uint32_t t = off >> 1;
       if (off & 1u) {
         vcpu->hv_stimer_cnt[t] = val;
-        if (!val)
+        if (!val) {
           vcpu->hv_stimer_cfg[t] &= ~1ull;
-        else if ((vcpu->hv_stimer_cfg[t] & 8ull) &&
-                 ((vcpu->hv_stimer_cfg[t] >> 16) & 0xFu))
-          vcpu->hv_stimer_cfg[t] |= 1ull;
+        }
+        else if (vcpu->hv_stimer_cfg[t] & 8ull) {
+          uint64_t cfg = vcpu->hv_stimer_cfg[t];
+          bool direct = (cfg & (1ull << 12)) != 0ull;
+          uint32_t vec = (uint32_t)((cfg >> 4) & 0xFFu);
+          if ((direct && vec >= 16u) ||
+              (!direct && ((cfg >> 16) & 0xFu) != 0ull))
+            vcpu->hv_stimer_cfg[t] |= 1ull;
+        }
       }
       else {
-        if ((val & ~0xF0FFFull) || (val & (1ull << 12)) || (val & 0xFF0ull))
+        if (val & ~0xF1FFFull)
           return false;
-        if (((val >> 16) & 0xFu) == 0)
-          val &= ~1ull;
+        bool direct = (val & (1ull << 12)) != 0ull;
+        if (direct) {
+          uint32_t vec = (uint32_t)((val >> 4) & 0xFFu);
+          if ((val & 1ull) && vec < 16u)
+            return false;
+        }
+        else {
+          if (val & 0xFF0ull)
+            return false;
+          if (((val >> 16) & 0xFu) == 0ull)
+            val &= ~1ull;
+        }
         vcpu->hv_stimer_cfg[t] = val;
       }
       return true;
@@ -1354,29 +1413,49 @@ static uint64_t hv_property(MimeVm *vm, unsigned property, uint64_t *value)
     *value = vm->hv_phys_bits ? vm->hv_phys_bits : 40u;
     return MIME_HV_SUCCESS;
   case MIME_HV_PROPERTY_PROCESSOR_VENDOR: {
-    char vendor[8] = {};
-    const char *src = nullptr;
-#if defined(__x86_64__)
-    uint32_t regs[4] = {};
-    __asm__ volatile("cpuid"
-                     : "=a"(regs[0]), "=b"(regs[1]), "=c"(regs[2]),
-                       "=d"(regs[3])
-                     : "a"(0u), "c"(0u));
-    char cpu_vendor[13] = {};
-    memcpy(cpu_vendor + 0, &regs[1], 4);
-    memcpy(cpu_vendor + 4, &regs[3], 4);
-    memcpy(cpu_vendor + 8, &regs[2], 4);
-    src = cpu_vendor;
-#else
-    src = vm->boot && vm->boot->system_manufacturer[0]
-              ? vm->boot->system_manufacturer
-              : "ARM";
+    uint64_t vendor = 0;
+    bool found = false;
+#ifdef __linux__
+    if (vm->msr_cfg.vendor == MIME_CPU_VENDOR_AMD) {
+      vendor = 0ull;
+      found = true;
+    }
+    else if (vm->msr_cfg.vendor == MIME_CPU_VENDOR_INTEL) {
+      vendor = 1ull;
+      found = true;
+    }
+    else if (vm->msr_cfg.vendor == MIME_CPU_VENDOR_HYGON) {
+      vendor = 2ull;
+      found = true;
+    }
 #endif
-    size_t n = strlen(src);
-    if (n > sizeof(vendor))
-      n = sizeof(vendor);
-    memcpy(vendor, src, n);
-    memcpy(value, vendor, sizeof(vendor));
+#if defined(__x86_64__)
+    if (!found) {
+      uint32_t regs[4] = {};
+      __asm__ volatile("cpuid"
+                       : "=a"(regs[0]), "=b"(regs[1]), "=c"(regs[2]),
+                         "=d"(regs[3])
+                       : "a"(0u), "c"(0u));
+      char cpu_vendor[13] = {};
+      memcpy(cpu_vendor + 0, &regs[1], 4);
+      memcpy(cpu_vendor + 4, &regs[3], 4);
+      memcpy(cpu_vendor + 8, &regs[2], 4);
+      if (strcmp(cpu_vendor, "AuthenticAMD") == 0) {
+        vendor = 0ull;
+        found = true;
+      }
+      else if (strcmp(cpu_vendor, "GenuineIntel") == 0) {
+        vendor = 1ull;
+        found = true;
+      }
+      else if (strcmp(cpu_vendor, "HygonGenuine") == 0) {
+        vendor = 2ull;
+        found = true;
+      }
+    }
+#endif
+    (void)found;
+    *value = vendor;
     return MIME_HV_SUCCESS;
   }
   case MIME_HV_PROPERTY_COMPATIBILITY_VERSION:

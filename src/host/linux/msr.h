@@ -33,6 +33,8 @@ typedef struct MimeMsrVmConfig {
   bool umsr_ok;
   bool enable_pmu;
   bool emulate_intel_pmu;
+  bool emulate_amd_pmu;
+  bool amd_perf_ext_core;
   bool emulate_intel_arch_lbr;
   bool hw_lbr;
   bool intel_arch_lbr;
@@ -52,7 +54,9 @@ typedef struct MimeMsrVmConfig {
   bool has_dts;
   bool has_ptm;
   bool has_eist;
+  bool has_acpi;
   bool has_tm1;
+  bool has_tm2;
   bool has_xtpr;
   bool has_ds;
   bool has_rtm;
@@ -62,11 +66,14 @@ typedef struct MimeMsrVmConfig {
   bool host_svm_enabled;
   bool has_tsc_rate_msr;
   bool mwait_enabled;
+  uint32_t therm_thresholds;
+  uint64_t supported_xss;
   uint32_t intel_pmu_ver;
   uint32_t intel_pmu_gp_cnt;
   uint32_t intel_pmu_gp_width;
   uint32_t intel_pmu_fixed_cnt;
   uint32_t intel_pmu_fixed_width;
+  uint32_t amd_pmu_gp_cnt;
   uint32_t intel_lbr_depth;
   uint32_t intel_arch_lbr_depth_mask;
   uint32_t intel_arch_lbr_max_depth;
@@ -129,6 +136,7 @@ typedef struct MimeMsrVcpuState {
   uint64_t pmu_global_ctrl;
   uint64_t pmu_global_status;
   uint64_t pmu_last_tsc;
+  uint64_t pmu_last_aperf;
   uint64_t arch_lbr_ctl;
   uint64_t arch_lbr_depth;
   uint64_t mtrr_def_type;
@@ -136,6 +144,13 @@ typedef struct MimeMsrVcpuState {
   uint64_t lstar;
   uint64_t cstar;
   uint64_t epb;
+  uint64_t perf_ctl;
+  uint64_t clock_mod;
+  uint64_t therm_intr;
+  uint64_t therm_status;
+  uint64_t pkg_therm_status;
+  uint64_t pkg_therm_intr;
+  uint64_t ia32_xss;
   bool lstar_valid;
   bool cstar_valid;
   bool debugctl_hw_synced;
