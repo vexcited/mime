@@ -246,7 +246,7 @@ static void split_parameters(const char *text, Buf *declaration, Buf *arguments)
             buf_add(arguments, piece + last_start, last_end - last_start);
         } else {
             char name[24];
-            _snprintf(name, sizeof(name), " mime_a%d", count - 1);
+            _snprintf(name, sizeof(name), " _sr_a%d", count - 1);
             buf_str(declaration, name);
             buf_str(arguments, name + 1);
         }
@@ -353,17 +353,23 @@ char *gl_subroutine_rewrite(const char *src, int stage, GlSubroutines **out)
             Buf decl = {}, args = {};
             split_parameters(s->types[type].params, &decl, &args);
             char line[160];
-            if (size)
-                _snprintf(line, sizeof(line), "uniform int mime_su_%c_%s[%u];\n", g_stage_char[stage], name, size);
-            else
-                _snprintf(line, sizeof(line), "uniform int mime_su_%c_%s;\n", g_stage_char[stage], name);
+            if (size) {
+              _snprintf(line, sizeof(line),
+                        "uniform int _sr_u_%c_%s[%u];\n",
+                        g_stage_char[stage], name, size);
+            }
+            else {
+              _snprintf(line, sizeof(line), "uniform int _sr_u_%c_%s;\n",
+                        g_stage_char[stage], name);
+            }
             Buf text = {};
             buf_str(&text, line);
             buf_str(&text, s->types[type].ret);
-            _snprintf(line, sizeof(line), " mime_sd_%c_%s(", g_stage_char[stage], name);
+            _snprintf(line, sizeof(line), " _sr_d_%c_%s(",
+                      g_stage_char[stage], name);
             buf_str(&text, line);
             if (size) {
-                buf_str(&text, "int mime_i");
+                buf_str(&text, "int _sr_i");
                 if (decl.len)
                     buf_str(&text, ", ");
             }
@@ -374,7 +380,7 @@ char *gl_subroutine_rewrite(const char *src, int stage, GlSubroutines **out)
             buf_str(&dispatch, s->types[type].ret);
             buf_str(&dispatch, line);
             if (size) {
-                buf_str(&dispatch, "int mime_i");
+                buf_str(&dispatch, "int _sr_i");
                 if (decl.len)
                     buf_str(&dispatch, ", ");
             }
@@ -382,10 +388,15 @@ char *gl_subroutine_rewrite(const char *src, int stage, GlSubroutines **out)
                 buf_str(&dispatch, decl.data);
             buf_str(&dispatch, ")\n{\n");
             char sel[120];
-            if (size)
-                _snprintf(sel, sizeof(sel), "    int mime_k = mime_su_%c_%s[mime_i];\n", g_stage_char[stage], name);
-            else
-                _snprintf(sel, sizeof(sel), "    int mime_k = mime_su_%c_%s;\n", g_stage_char[stage], name);
+            if (size) {
+              _snprintf(sel, sizeof(sel),
+                        "    int _sr_k = _sr_u_%c_%s[_sr_i];\n",
+                        g_stage_char[stage], name);
+            }
+            else {
+              _snprintf(sel, sizeof(sel), "    int _sr_k = _sr_u_%c_%s;\n",
+                        g_stage_char[stage], name);
+            }
             buf_str(&dispatch, sel);
             BOOL is_void = !strncmp(s->types[type].ret, "void", 4) && (!s->types[type].ret[4] || s->types[type].ret[4] == ' ');
             uint32_t emitted = 0;
@@ -393,7 +404,8 @@ char *gl_subroutine_rewrite(const char *src, int stage, GlSubroutines **out)
                 if (!(s->functions[k].types & (1ull << type)))
                     continue;
                 char head[80];
-                _snprintf(head, sizeof(head), "    %sif (mime_k == %u) ", emitted ? "else " : "", k);
+                _snprintf(head, sizeof(head), "    %sif (_sr_k == %u) ",
+                          emitted ? "else " : "", k);
                 buf_str(&dispatch, head);
                 buf_str(&dispatch, is_void ? "" : "return ");
                 buf_str(&dispatch, s->functions[k].name);
@@ -467,7 +479,8 @@ char *gl_subroutine_rewrite(const char *src, int stage, GlSubroutines **out)
         if (inside)
             continue;
         char head[96];
-        _snprintf(head, sizeof(head), "mime_sd_%c_%s(", g_stage_char[stage], s->uniforms[u].name);
+        _snprintf(head, sizeof(head), "_sr_d_%c_%s(",
+                  g_stage_char[stage], s->uniforms[u].name);
         int j = i + 1;
         Buf text = {};
         buf_str(&text, head);
@@ -734,7 +747,9 @@ static GLint selector_location(GlProgram *p, int stage, const GlSubroutines *s, 
         if (location < u->location || location >= u->location + span)
             continue;
         char name[160];
-        _snprintf(name, sizeof(name), u->size ? "mime_su_%c_%s[0]" : "mime_su_%c_%s", g_stage_char[stage], u->name);
+        _snprintf(name, sizeof(name),
+                  u->size ? "_sr_u_%c_%s[0]" : "_sr_u_%c_%s",
+                  g_stage_char[stage], u->name);
         for (uint32_t k = 0; k < p->uniform_count; k++)
             if (!strcmp(p->uniforms[k].name, name))
                 return (GLint)(k * 4096 + (location - u->location));

@@ -465,10 +465,10 @@ void D12ShaderCacheInit(D12Device *device)
     if (!n || n >= MAX_PATH - 48)
         return;
     WCHAR dir[MAX_PATH], path[MAX_PATH];
-    _snwprintf(dir, MAX_PATH - 1, L"%ls\\Mime", root);
+    _snwprintf(dir, MAX_PATH - 1, L"%ls\\D3DSCache", root);
     dir[MAX_PATH - 1] = 0;
     CreateDirectoryW(dir, nullptr);
-    _snwprintf(path, MAX_PATH - 1, L"%ls\\d3d12_spirv_v2.cache", dir);
+    _snwprintf(path, MAX_PATH - 1, L"%ls\\d3d12_pso_v2.cache", dir);
     path[MAX_PATH - 1] = 0;
     HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);

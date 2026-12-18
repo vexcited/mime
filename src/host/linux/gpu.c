@@ -157,6 +157,56 @@ static void init_clock(uint32_t bits, bool khr)
     g_clock_bits = width;
 }
 
+static bool gpu_codename(const char *text, size_t length)
+{
+  if (length > 5 && (!memcmp(text, "RADV ", 5) || !memcmp(text, "LLVM ", 5)))
+    return true;
+  if (length > 4 && !memcmp(text, "NVK ", 4))
+    return true;
+  for (size_t i = 0; i < length; i++) {
+    char c = text[i];
+    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' ||
+          c == '-'))
+      return false;
+  }
+  return length != 0;
+}
+
+static void sanitize_gpu_name(const char *name, char *out, size_t cap)
+{
+  if (!cap)
+    return;
+  size_t length = strlen(name);
+  if (length > 5 && !memcmp(name, "Mesa ", 5)) {
+    name += 5;
+    length -= 5;
+  }
+  if (length > 3 && name[length - 1] == ')') {
+    size_t open = length - 1;
+    while (open && name[open] != '(')
+      open--;
+    if (open > 1 && name[open - 1] == ' ' &&
+        gpu_codename(name + open + 1, length - open - 2))
+      length = open - 1;
+  }
+  size_t n = 0;
+  for (; n < length && n + 1 < cap; n++)
+    out[n] = name[n];
+  out[n] = 0;
+  for (size_t i = 0; i + 2 < n; i++) {
+    if (out[i] != '(')
+      continue;
+    if (out[i + 1] == 'r' && out[i + 2] == ')') {
+      out[i + 1] = 'R';
+    }
+    else if (i + 3 < n && out[i + 1] == 't' && out[i + 2] == 'm' &&
+             out[i + 3] == ')') {
+      out[i + 1] = 'T';
+      out[i + 2] = 'M';
+    }
+  }
+}
+
 static void init_device(void)
 {
     glslang_initialize_process();
@@ -166,17 +216,21 @@ static void init_device(void)
     VkPhysicalDevice devices[8];
     if (g_vk.fn.vkEnumeratePhysicalDevices(g_vk.instance, &count, devices) < 0 || !count)
         return;
-    /* the first discrete GPU, else the first one with Vulkan 1.3. */
+    /* Prefer discrete GPU, then non-CPU GPU, and CPU only as last resort. */
     VkPhysicalDevice physical = VK_NULL_HANDLE;
-    for (int pass = 0; pass < 2 && !physical; pass++) {
-        for (uint32_t i = 0; i < count; i++) {
-            VkPhysicalDeviceProperties p;
-            g_vk.fn.vkGetPhysicalDeviceProperties(devices[i], &p);
-            if (p.apiVersion >= VK_API_VERSION_1_3 && (pass || p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)) {
-                physical = devices[i];
-                break;
-            }
-        }
+    for (int pass = 0; pass < 3 && !physical; pass++) {
+      for (uint32_t i = 0; i < count; i++) {
+        VkPhysicalDeviceProperties p;
+        g_vk.fn.vkGetPhysicalDeviceProperties(devices[i], &p);
+        if (p.apiVersion < VK_API_VERSION_1_3)
+          continue;
+        if (pass == 0 && p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+          continue;
+        if (pass == 1 && p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
+          continue;
+        physical = devices[i];
+        break;
+      }
     }
     if (!physical) {
         mime_warn("gpu: opengl needs a vulkan 1.3 gpu on the host");
@@ -7390,8 +7444,8 @@ uint64_t mime_gpu_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *channel
     c->hdr = (MimeGpuHeader *)base;
     c->hdr->vendor_id = g_props.vendorID;
     c->hdr->driver_version = g_props.driverVersion;
-    snprintf(c->hdr->renderer, sizeof(c->hdr->renderer), "%s",
-             g_props.deviceName);
+    sanitize_gpu_name(g_props.deviceName, c->hdr->renderer,
+                      sizeof(c->hdr->renderer));
     c->hdr->features = (g_storage ? MIME_GPU_FEATURE_COMPUTE : 0) | (g_clip_control ? MIME_GPU_FEATURE_CLIP_CONTROL : 0);
     c->hdr->features |= MIME_GPU_FEATURE_PIXEL_BUFFER;
     if (g_clock_bits) {

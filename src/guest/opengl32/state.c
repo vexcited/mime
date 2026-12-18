@@ -886,7 +886,7 @@ static const char *gl_vendor_text(void)
     case 0x13B5:
       return "ARM";
     case 0x10005:
-      return "Mesa";
+      return "Microsoft Corporation";
     default:
       return "Unknown";
   }
@@ -896,19 +896,59 @@ static const char *gl_renderer_text(void)
 {
   if (MimeArm64Machine())
     return "Qualcomm Adreno X1-85";
-  return GlDev.hdr->renderer[0] ? GlDev.hdr->renderer : "OpenGL";
+  if (!GlDev.hdr->renderer[0])
+    return "OpenGL";
+  static LONG clean_state = 0;
+  static char clean[128];
+  if (__atomic_load_n(&clean_state, __ATOMIC_ACQUIRE) != 2) {
+    if (InterlockedCompareExchange(&clean_state, 1, 0) == 0) {
+      WCHAR wname[128];
+      MimeGpuName(GlDev.hdr->renderer, wname, RTL_NUMBER_OF(wname));
+      ULONG i = 0;
+      for (; i + 1 < RTL_NUMBER_OF(clean) && wname[i]; i++)
+        clean[i] = (char)(unsigned char)wname[i];
+      clean[i] = 0;
+      __atomic_store_n(&clean_state, 2, __ATOMIC_RELEASE);
+    }
+    else {
+      while (__atomic_load_n(&clean_state, __ATOMIC_ACQUIRE) != 2)
+        YieldProcessor();
+    }
+  }
+  return clean[0] ? clean : "OpenGL";
 }
 
 static const char *gl_version_text(GlContext *ctx)
 {
   if (!ctx->version[0]) {
     USHORT parts[4] = {31, 0, 63, 7};
+    ULONG vendor = GlDev.hdr->vendor_id;
+    ULONG drv = GlDev.hdr->driver_version;
     if (!MimeArm64Machine())
-      MimeGpuDriverVersion(GlDev.hdr->vendor_id, GlDev.hdr->driver_version,
-                           parts);
-    _snprintf(ctx->version, sizeof(ctx->version),
-              "%d.%d.0 - Build %u.%u.%u.%u", ctx->major, ctx->minor,
-              parts[0], parts[1], parts[2], parts[3]);
+      MimeGpuDriverVersion(vendor, drv, parts);
+    if (!MimeArm64Machine() && vendor == 0x10DE) {
+      ULONG nv = (drv >> 22) * 100u + ((drv >> 14) & 0xFFu);
+      if (nv < 45000u || nv > 99999u)
+        nv = 56094u;
+      _snprintf(ctx->version, sizeof(ctx->version) - 1,
+                "%d.%d.0 NVIDIA %u.%02u", ctx->major, ctx->minor,
+                nv / 100u, nv % 100u);
+    }
+    else if (!MimeArm64Machine() && vendor == 0x1002) {
+      const char *prof = (ctx->profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB)
+        ? "Core"
+        : "Compatibility";
+      _snprintf(ctx->version, sizeof(ctx->version) - 1,
+                "%d.%d.0 %s Profile Context %u.%u.%u.%u",
+                ctx->major, ctx->minor, prof,
+                parts[0], parts[1], parts[2], parts[3]);
+    }
+    else {
+      _snprintf(ctx->version, sizeof(ctx->version) - 1,
+                "%d.%d.0 - Build %u.%u.%u.%u", ctx->major, ctx->minor,
+                parts[0], parts[1], parts[2], parts[3]);
+    }
+    ctx->version[sizeof(ctx->version) - 1] = 0;
   }
   return ctx->version;
 }
