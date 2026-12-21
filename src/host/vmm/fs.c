@@ -152,7 +152,15 @@ static void fill_info(const MimeFsStat *s, const char *path, int fd, const char 
     info->access_time = times.access;
     info->write_time = times.write;
     info->change_time = times.change;
-    info->file_id = (uint64_t)st->st_ino;
+    uint64_t raw_ino = (uint64_t)st->st_ino;
+    uint64_t fid_mix =
+      (raw_ino ^ ((uint64_t)st->st_dev * 0xBF58476D1CE4E5B9ull)) *
+      0x9E3779B97F4A7C15ull;
+    uint64_t fid_seq = ((fid_mix >> 48) ^ (fid_mix >> 32)) & 0xFFFFull;
+    if (!fid_seq) {
+      fid_seq = 1;
+    }
+    info->file_id = (fid_seq << 48) | (raw_ino & 0x0000FFFFFFFFFFFFull);
     /* a directory is one name on ntfs, where the host counts the entries that point back to it. */
     info->links = dir ? 1 : (uint32_t)st->st_nlink;
     uint32_t attrs = dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;

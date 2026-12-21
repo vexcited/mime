@@ -25,9 +25,13 @@
 #include <sys/sysctl.h>
 #else
 #include <dirent.h>
+#include <linux/ethtool.h>
+#include <linux/genetlink.h>
 #include <linux/if_arp.h>
 #include <linux/netlink.h>
+#include <linux/nl80211.h>
 #include <linux/rtnetlink.h>
+#include <linux/sockios.h>
 #include <linux/wireless.h>
 #include <sys/stat.h>
 #endif
@@ -47,6 +51,9 @@ typedef enum NicVendor {
   NIC_VENDOR_BROADCOM,
   NIC_VENDOR_MEDIATEK,
   NIC_VENDOR_QUALCOMM,
+  NIC_VENDOR_MARVELL,
+  NIC_VENDOR_MELLANOX,
+  NIC_VENDOR_AMD,
 } NicVendor;
 
 typedef struct {
@@ -57,6 +64,13 @@ typedef struct {
     MimeNetNeighbor neighbors[CONFIG_NEIGHBORS];
     NicVendor fallback_wired;
     NicVendor fallback_wireless;
+    uint32_t link_master[CONFIG_LINKS];
+    struct {
+      uint32_t from;
+      uint32_t to;
+    } remaps[CONFIG_LINKS];
+    uint32_t remap_count;
+    bool dropped_vpn;
 } Config;
 
 static bool contains_ci(const char *hay, const char *needle)
@@ -88,6 +102,13 @@ static NicVendor vendor_from_pci_id(unsigned int vid)
     case 0x17CBu:
     case 0x1969u:
       return NIC_VENDOR_QUALCOMM;
+    case 0x11ABu:
+    case 0x1D6Au:
+      return NIC_VENDOR_MARVELL;
+    case 0x15B3u:
+      return NIC_VENDOR_MELLANOX;
+    case 0x1022u:
+      return NIC_VENDOR_AMD;
     default:
       return NIC_VENDOR_UNKNOWN;
   }
@@ -113,6 +134,17 @@ static NicVendor vendor_from_text(const char *text)
   if (contains_ci(text, "qualcomm") || contains_ci(text, "atheros") ||
       contains_ci(text, "snapdragon") || contains_ci(text, "killer")) {
     return NIC_VENDOR_QUALCOMM;
+  }
+  if (contains_ci(text, "marvell") || contains_ci(text, "aquantia") ||
+      contains_ci(text, "aqtion")) {
+    return NIC_VENDOR_MARVELL;
+  }
+  if (contains_ci(text, "mellanox") || contains_ci(text, "connectx")) {
+    return NIC_VENDOR_MELLANOX;
+  }
+  if (!strncasecmp(text, "amd ", 4) || !strcasecmp(text, "amd") ||
+      contains_ci(text, " amd ") || contains_ci(text, "pcnet")) {
+    return NIC_VENDOR_AMD;
   }
   return NIC_VENDOR_UNKNOWN;
 }
@@ -141,6 +173,18 @@ static void fallback_nic_name(
     case NIC_VENDOR_QUALCOMM:
       name = wireless ? "Qualcomm FastConnect 6900 Wi-Fi 6E Adapter"
                       : "Qualcomm Atheros PCI-E Gigabit Ethernet Controller";
+      break;
+    case NIC_VENDOR_MARVELL:
+      name = wireless ? "Wireless Network Adapter"
+                      : "Marvell AQtion 10Gbit Network Adapter";
+      break;
+    case NIC_VENDOR_MELLANOX:
+      name = wireless ? "Wireless Network Adapter"
+                      : "Mellanox ConnectX-6 Lx Ethernet Adapter";
+      break;
+    case NIC_VENDOR_AMD:
+      name = wireless ? "AMD RZ616 Wi-Fi 6E 160MHz"
+                      : "AMD PCIe GbE Family Controller";
       break;
     default:
       name = wireless ? "Wireless Network Adapter"
@@ -178,6 +222,19 @@ static void vendor_oui(NicVendor vendor, const uint8_t seed[16], uint8_t out[3])
     {0x00, 0xB0, 0x52},
     {0x64, 0x9C, 0x81},
   };
+  static const uint8_t marvell_ouis[][3] = {
+    {0x00, 0x50, 0x43},
+    {0x00, 0x17, 0xB6},
+  };
+  static const uint8_t mellanox_ouis[][3] = {
+    {0x00, 0x02, 0xC9},
+    {0x24, 0x8A, 0x07},
+    {0xE4, 0x1D, 0x2D},
+  };
+  static const uint8_t amd_ouis[][3] = {
+    {0x00, 0x00, 0x1A},
+    {0x00, 0x0C, 0x87},
+  };
 
   const uint8_t (*table)[3] = realtek_ouis;
   size_t count = sizeof(realtek_ouis) / sizeof(realtek_ouis[0]);
@@ -197,6 +254,18 @@ static void vendor_oui(NicVendor vendor, const uint8_t seed[16], uint8_t out[3])
     case NIC_VENDOR_QUALCOMM:
       table = qualcomm_ouis;
       count = sizeof(qualcomm_ouis) / sizeof(qualcomm_ouis[0]);
+      break;
+    case NIC_VENDOR_MARVELL:
+      table = marvell_ouis;
+      count = sizeof(marvell_ouis) / sizeof(marvell_ouis[0]);
+      break;
+    case NIC_VENDOR_MELLANOX:
+      table = mellanox_ouis;
+      count = sizeof(mellanox_ouis) / sizeof(mellanox_ouis[0]);
+      break;
+    case NIC_VENDOR_AMD:
+      table = amd_ouis;
+      count = sizeof(amd_ouis) / sizeof(amd_ouis[0]);
       break;
     case NIC_VENDOR_REALTEK:
     default:
@@ -373,6 +442,51 @@ static void add_route(Config *c, uint32_t index, int family, const void *destina
 
 /* ------------------------------------------------------------ the resolver. */
 
+static bool is_tailscale_dns(int family, const uint8_t *b)
+{
+  if (family == AF_INET) {
+    return b[0] == 100 && b[1] == 100 && b[2] == 100 && b[3] == 100;
+  }
+  static const uint8_t ts6[16] = {
+    0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x53,
+  };
+  return memcmp(b, ts6, 16) == 0;
+}
+
+static bool has_domain_suffix(const char *dom, const char *suffix)
+{
+  size_t dlen = strlen(dom);
+  while (dlen > 0 && dom[dlen - 1] == '.') {
+    dlen--;
+  }
+  size_t slen = strlen(suffix);
+  if (dlen < slen) {
+    return false;
+  }
+  if (strncasecmp(dom + dlen - slen, suffix, slen) != 0) {
+    return false;
+  }
+  return dlen == slen || dom[dlen - slen - 1] == '.';
+}
+
+static bool is_vpn_domain(const char *dom)
+{
+  static const char *const suffixes[] = {
+    "ts.net", "tailscale.net", "wireguard", "mullvad.net",
+    "nordvpn.com", "protonvpn.net",
+  };
+  if (!dom || !dom[0]) {
+    return false;
+  }
+  for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+    if (has_domain_suffix(dom, suffixes[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool is_loopback_dns(int family, const uint8_t *b)
 {
   if (family == AF_INET) {
@@ -389,7 +503,9 @@ static bool is_loopback_dns(int family, const uint8_t *b)
 static void add_dns_server(
   Config *c, int family, const uint8_t *bytes, uint32_t scope)
 {
-  if (c->head.servers >= MIME_NET_MAX_DNS || is_loopback_dns(family, bytes)) {
+  if (c->head.servers >= MIME_NET_MAX_DNS ||
+      is_loopback_dns(family, bytes) ||
+      is_tailscale_dns(family, bytes)) {
     return;
   }
   MimeNetAddr cand;
@@ -446,7 +562,7 @@ static void parse_resolv_file(Config *c, const char *path, bool read_domains)
     }
     else if (read_domains && !strcmp(key, "domain")) {
       char *value = strtok_r(nullptr, " \t\r\n", &save);
-      if (value) {
+      if (value && !is_vpn_domain(value)) {
         c->head.search[0] = 0;
         mime_strlcpy(c->head.domain, value, sizeof(c->head.domain));
       }
@@ -455,6 +571,9 @@ static void parse_resolv_file(Config *c, const char *path, bool read_domains)
       c->head.domain[0] = 0;
       c->head.search[0] = 0;
       for (char *value; (value = strtok_r(nullptr, " \t\r\n", &save));) {
+        if (is_vpn_domain(value)) {
+          continue;
+        }
         size_t used = strlen(c->head.search);
         if (used + strlen(value) + 2 > sizeof(c->head.search)) {
           break;
@@ -502,6 +621,25 @@ static void read_resolver(Config *c)
         snprintf(
           path, sizeof(path), "/run/systemd/netif/leases/%u",
           c->links[i].index);
+        file_value(path, "DNS", dns, sizeof(dns));
+      }
+      char *save = nullptr;
+      for (char *tok = strtok_r(dns, " ,\t\r\n", &save); tok;
+           tok = strtok_r(nullptr, " ,\t\r\n", &save)) {
+        parse_dns_token(c, tok);
+      }
+    }
+  }
+  if (!c->head.servers) {
+    for (uint32_t i = 0; i < c->remap_count && !c->head.servers; i++) {
+      char path[128], dns[256] = {};
+      snprintf(
+        path, sizeof(path), "/run/NetworkManager/devices/%u",
+        c->remaps[i].from);
+      if (!file_value(path, "dhcp4.domain_name_servers", dns, sizeof(dns))) {
+        snprintf(
+          path, sizeof(path), "/run/systemd/netif/leases/%u",
+          c->remaps[i].from);
         file_value(path, "DNS", dns, sizeof(dns));
       }
       char *save = nullptr;
@@ -565,6 +703,9 @@ static void read_links(Config *c)
         if (dl->sdl_alen && dl->sdl_alen <= sizeof(l->mac)) {
             l->mac_length = dl->sdl_alen;
             memcpy(l->mac, LLADDR(dl), dl->sdl_alen);
+            if (dl->sdl_alen == 6) {
+                memcpy(l->perm_mac, LLADDR(dl), 6);
+            }
         }
         const struct if_data *data = ifa->ifa_data;
         if (data) {
@@ -852,20 +993,49 @@ static void each_route(Config *c, const struct nlmsghdr *h)
     add_route(c, index, m->rtm_family, destination, m->rtm_dst_len, gateway, metric, origin);
 }
 
+static bool is_linux_usb_str(const char *s)
+{
+  return contains_ci(s, "linux") || contains_ci(s, "gadget") ||
+         contains_ci(s, "g_ether") || contains_ci(s, "usbnet") ||
+         contains_ci(s, "libcomposite") || contains_ci(s, "dwc3") ||
+         contains_ci(s, "musb") || contains_ci(s, "f_rndis") ||
+         contains_ci(s, "f_ncm") || contains_ci(s, "f_ecm") ||
+         contains_ci(s, "qemu") || contains_ci(s, "virtio") ||
+         contains_ci(s, "vmware") || contains_ci(s, "virtualbox");
+}
+
 static void lookup_usb_nic_name(const char *ifname, char *out, size_t size)
 {
   char mfg[64] = {}, prod[64] = {};
-  if (!sys_read(ifname, "device/../product", prod, sizeof(prod)))
+  if (!sys_read(ifname, "device/../product", prod, sizeof(prod))) {
     return;
+  }
   prod[strcspn(prod, "\r\n")] = 0;
-  if (!prod[0])
+  if (!prod[0]) {
     return;
+  }
   if (sys_read(ifname, "device/../manufacturer", mfg, sizeof(mfg))) {
     mfg[strcspn(mfg, "\r\n")] = 0;
-    if (mfg[0] && strncasecmp(prod, mfg, strlen(mfg)) != 0) {
-      snprintf(out, size, "%s %s", mfg, prod);
-      return;
-    }
+  }
+  if (contains_ci(prod, "rndis") || contains_ci(mfg, "rndis")) {
+    mime_strlcpy(out, "Remote NDIS Compatible Device", size);
+    return;
+  }
+  if (contains_ci(prod, "ncm")) {
+    mime_strlcpy(out, "UsbNcm Host Device", size);
+    return;
+  }
+  if (is_linux_usb_str(prod) || contains_ci(prod, "cdc") ||
+      contains_ci(prod, "ecm")) {
+    mime_strlcpy(out, "USB Ethernet Adapter", size);
+    return;
+  }
+  if (is_linux_usb_str(mfg)) {
+    mfg[0] = 0;
+  }
+  if (mfg[0] && strncasecmp(prod, mfg, strlen(mfg)) != 0) {
+    snprintf(out, size, "%s %s", mfg, prod);
+    return;
   }
   mime_strlcpy(out, prod, size);
 }
@@ -1036,6 +1206,393 @@ static void lookup_pci_nic_name(
   mime_strlcpy(out, combined, size);
 }
 
+static bool read_ethtool_perm_mac(const char *ifname, uint8_t out[6])
+{
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return false;
+  }
+  uint8_t buf[sizeof(struct ethtool_perm_addr) + 6] = {};
+  struct ethtool_perm_addr *ep = (struct ethtool_perm_addr *)buf;
+  ep->cmd = ETHTOOL_GPERMADDR;
+  ep->size = 6;
+  struct ifreq ifr = {};
+  mime_strlcpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name));
+  ifr.ifr_data = (char *)ep;
+  bool ok = ioctl(fd, SIOCETHTOOL, &ifr) == 0 && ep->size == 6;
+  close(fd);
+  if (!ok) {
+    return false;
+  }
+  const uint8_t *m = buf + sizeof(struct ethtool_perm_addr);
+  if ((m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) == 0) {
+    return false;
+  }
+  memcpy(out, m, 6);
+  return true;
+}
+
+static uint64_t nl80211_parse_rate(const uint8_t *buf, size_t len)
+{
+  uint64_t rate = 0;
+  size_t off = 0;
+  while (off + sizeof(struct nlattr) <= len) {
+    struct nlattr attr;
+    memcpy(&attr, buf + off, sizeof(attr));
+    if (attr.nla_len < sizeof(attr) || off + attr.nla_len > len)
+      break;
+    uint16_t type = attr.nla_type & NLA_TYPE_MASK;
+    size_t plen = attr.nla_len - sizeof(attr);
+    const uint8_t *p = buf + off + sizeof(attr);
+    if (type == NL80211_RATE_INFO_BITRATE32 && plen >= sizeof(uint32_t)) {
+      uint32_t v = 0;
+      memcpy(&v, p, sizeof(v));
+      if (v)
+        return (uint64_t)v * 100000ull;
+    }
+    else if (type == NL80211_RATE_INFO_BITRATE && plen >= sizeof(uint16_t)) {
+      uint16_t v = 0;
+      memcpy(&v, p, sizeof(v));
+      if (v && !rate)
+        rate = (uint64_t)v * 100000ull;
+    }
+    off += NLA_ALIGN(attr.nla_len);
+  }
+  return rate;
+}
+
+static uint64_t nl80211_parse_sta_info(const uint8_t *buf, size_t len)
+{
+  uint64_t tx = 0;
+  uint64_t rx = 0;
+  size_t off = 0;
+  while (off + sizeof(struct nlattr) <= len) {
+    struct nlattr attr;
+    memcpy(&attr, buf + off, sizeof(attr));
+    if (attr.nla_len < sizeof(attr) || off + attr.nla_len > len)
+      break;
+    uint16_t type = attr.nla_type & NLA_TYPE_MASK;
+    size_t plen = attr.nla_len - sizeof(attr);
+    const uint8_t *p = buf + off + sizeof(attr);
+    if (type == NL80211_STA_INFO_TX_BITRATE)
+      tx = nl80211_parse_rate(p, plen);
+    else if (type == NL80211_STA_INFO_RX_BITRATE)
+      rx = nl80211_parse_rate(p, plen);
+    off += NLA_ALIGN(attr.nla_len);
+  }
+  return tx ? tx : rx;
+}
+
+static int nl80211_family_id(int fd)
+{
+  static int cached = 0;
+  if (cached != 0)
+    return cached;
+  struct {
+    struct nlmsghdr nh;
+    struct genlmsghdr gh;
+    struct nlattr na;
+    char name[12];
+  } req;
+  memset(&req, 0, sizeof(req));
+  const char fam[] = "nl80211";
+  req.na.nla_len = (uint16_t)(sizeof(req.na) + sizeof(fam));
+  req.na.nla_type = CTRL_ATTR_FAMILY_NAME;
+  memcpy(req.name, fam, sizeof(fam));
+  req.gh.cmd = CTRL_CMD_GETFAMILY;
+  req.gh.version = 1;
+  req.nh.nlmsg_len = (uint32_t)(NLMSG_LENGTH(sizeof(req.gh)) +
+                                NLA_ALIGN(req.na.nla_len));
+  req.nh.nlmsg_type = GENL_ID_CTRL;
+  req.nh.nlmsg_flags = NLM_F_REQUEST;
+  req.nh.nlmsg_seq = 1;
+  if (send(fd, &req, req.nh.nlmsg_len, 0) < 0)
+    return -1;
+  uint8_t buf[4096];
+  ssize_t n = recv(fd, buf, sizeof(buf), 0);
+  if (n < (ssize_t)NLMSG_HDRLEN)
+    return -1;
+  for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (size_t)n);
+       h = NLMSG_NEXT(h, n)) {
+    if (h->nlmsg_type == NLMSG_ERROR || h->nlmsg_type == NLMSG_DONE)
+      break;
+    size_t pay = NLMSG_PAYLOAD(h, 0);
+    if (pay < sizeof(struct genlmsghdr))
+      continue;
+    const uint8_t *ab = (const uint8_t *)NLMSG_DATA(h) +
+                        sizeof(struct genlmsghdr);
+    size_t alen = pay - sizeof(struct genlmsghdr);
+    size_t off = 0;
+    while (off + sizeof(struct nlattr) <= alen) {
+      struct nlattr attr;
+      memcpy(&attr, ab + off, sizeof(attr));
+      if (attr.nla_len < sizeof(attr) || off + attr.nla_len > alen)
+        break;
+      if ((attr.nla_type & NLA_TYPE_MASK) == CTRL_ATTR_FAMILY_ID &&
+          attr.nla_len >= sizeof(attr) + sizeof(uint16_t)) {
+        uint16_t id = 0;
+        memcpy(&id, ab + off + sizeof(attr), sizeof(id));
+        cached = (int)id;
+        return cached;
+      }
+      off += NLA_ALIGN(attr.nla_len);
+    }
+  }
+  cached = -1;
+  return -1;
+}
+
+static uint64_t nl80211_wifi_speed(uint32_t ifindex)
+{
+  int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
+  if (fd < 0)
+    return 0;
+  struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
+  (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  struct sockaddr_nl sa = {.nl_family = AF_NETLINK};
+  if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+    close(fd);
+    return 0;
+  }
+  int fam = nl80211_family_id(fd);
+  if (fam <= 0) {
+    close(fd);
+    return 0;
+  }
+  struct {
+    struct nlmsghdr nh;
+    struct genlmsghdr gh;
+    struct nlattr na;
+    uint32_t ifindex;
+  } req;
+  memset(&req, 0, sizeof(req));
+  req.na.nla_len = (uint16_t)(sizeof(req.na) + sizeof(req.ifindex));
+  req.na.nla_type = NL80211_ATTR_IFINDEX;
+  req.ifindex = ifindex;
+  req.gh.cmd = NL80211_CMD_GET_STATION;
+  req.gh.version = 1;
+  req.nh.nlmsg_len = (uint32_t)(NLMSG_LENGTH(sizeof(req.gh)) +
+                                NLA_ALIGN(req.na.nla_len));
+  req.nh.nlmsg_type = (uint16_t)fam;
+  req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+  req.nh.nlmsg_seq = 2;
+  if (send(fd, &req, req.nh.nlmsg_len, 0) < 0) {
+    close(fd);
+    return 0;
+  }
+  uint64_t best = 0;
+  uint8_t buf[16384];
+  bool done = false;
+  while (!done) {
+    ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    if (n <= 0)
+      break;
+    for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (size_t)n);
+         h = NLMSG_NEXT(h, n)) {
+      if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) {
+        done = true;
+        break;
+      }
+      if ((int)h->nlmsg_type != fam)
+        continue;
+      size_t pay = NLMSG_PAYLOAD(h, 0);
+      if (pay < sizeof(struct genlmsghdr))
+        continue;
+      const uint8_t *ab = (const uint8_t *)NLMSG_DATA(h) +
+                          sizeof(struct genlmsghdr);
+      size_t alen = pay - sizeof(struct genlmsghdr);
+      size_t off = 0;
+      while (off + sizeof(struct nlattr) <= alen) {
+        struct nlattr attr;
+        memcpy(&attr, ab + off, sizeof(attr));
+        if (attr.nla_len < sizeof(attr) || off + attr.nla_len > alen)
+          break;
+        if ((attr.nla_type & NLA_TYPE_MASK) == NL80211_ATTR_STA_INFO) {
+          uint64_t r = nl80211_parse_sta_info(
+            ab + off + sizeof(attr), attr.nla_len - sizeof(attr));
+          if (r > best)
+            best = r;
+        }
+        off += NLA_ALIGN(attr.nla_len);
+      }
+    }
+  }
+  close(fd);
+  return best;
+}
+
+static uint32_t nl80211_parse_iftype_data(const uint8_t *buf, size_t len)
+{
+  uint32_t mask = 0;
+  size_t off = 0;
+  while (off + sizeof(struct nlattr) <= len) {
+    struct nlattr entry;
+    memcpy(&entry, buf + off, sizeof(entry));
+    if (entry.nla_len < sizeof(entry) || off + entry.nla_len > len)
+      break;
+    const uint8_t *eb = buf + off + sizeof(entry);
+    size_t elen = entry.nla_len - sizeof(entry);
+    size_t eoff = 0;
+    while (eoff + sizeof(struct nlattr) <= elen) {
+      struct nlattr attr;
+      memcpy(&attr, eb + eoff, sizeof(attr));
+      if (attr.nla_len < sizeof(attr) || eoff + attr.nla_len > elen)
+        break;
+      uint16_t t = attr.nla_type & NLA_TYPE_MASK;
+      if (t == NL80211_BAND_IFTYPE_ATTR_HE_CAP_PHY)
+        mask |= MIME_WIFI_PHY_AX;
+      if (t == NL80211_BAND_IFTYPE_ATTR_EHT_CAP_PHY)
+        mask |= MIME_WIFI_PHY_BE;
+      eoff += NLA_ALIGN(attr.nla_len);
+    }
+    off += NLA_ALIGN(entry.nla_len);
+  }
+  return mask;
+}
+
+static uint32_t nl80211_parse_bands(const uint8_t *buf, size_t len)
+{
+  uint32_t mask = 0;
+  size_t off = 0;
+  while (off + sizeof(struct nlattr) <= len) {
+    struct nlattr band;
+    memcpy(&band, buf + off, sizeof(band));
+    if (band.nla_len < sizeof(band) || off + band.nla_len > len)
+      break;
+    uint16_t bid = band.nla_type & NLA_TYPE_MASK;
+    if (bid == NL80211_BAND_2GHZ)
+      mask |= MIME_WIFI_PHY_B | MIME_WIFI_PHY_G;
+    else if (bid == NL80211_BAND_5GHZ)
+      mask |= MIME_WIFI_PHY_A;
+
+    const uint8_t *bb = buf + off + sizeof(band);
+    size_t blen = band.nla_len - sizeof(band);
+    size_t boff = 0;
+    while (boff + sizeof(struct nlattr) <= blen) {
+      struct nlattr attr;
+      memcpy(&attr, bb + boff, sizeof(attr));
+      if (attr.nla_len < sizeof(attr) || boff + attr.nla_len > blen)
+        break;
+      uint16_t t = attr.nla_type & NLA_TYPE_MASK;
+      if (t == NL80211_BAND_ATTR_HT_CAPA)
+        mask |= MIME_WIFI_PHY_N;
+      else if (t == NL80211_BAND_ATTR_VHT_CAPA)
+        mask |= MIME_WIFI_PHY_AC;
+      else if (t == NL80211_BAND_ATTR_IFTYPE_DATA)
+        mask |= nl80211_parse_iftype_data(bb + boff + sizeof(attr),
+                                          attr.nla_len - sizeof(attr));
+      boff += NLA_ALIGN(attr.nla_len);
+    }
+    off += NLA_ALIGN(band.nla_len);
+  }
+  return mask;
+}
+
+static uint32_t nl80211_wifi_phy_mask(uint32_t ifindex, const char *ifname)
+{
+  int want_wiphy = -1;
+  char idxbuf[32] = {};
+  if (sys_read(ifname, "phy80211/index", idxbuf, sizeof(idxbuf))) {
+    char *end = nullptr;
+    long v = strtol(idxbuf, &end, 10);
+    if (end != idxbuf && v >= 0)
+      want_wiphy = (int)v;
+  }
+
+  int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
+  if (fd < 0)
+    return 0;
+  struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
+  (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  struct sockaddr_nl sa = {.nl_family = AF_NETLINK};
+  if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+    close(fd);
+    return 0;
+  }
+  int fam = nl80211_family_id(fd);
+  if (fam <= 0) {
+    close(fd);
+    return 0;
+  }
+
+  struct {
+    struct nlmsghdr nh;
+    struct genlmsghdr gh;
+    struct nlattr na_if;
+    uint32_t ifindex;
+    struct nlattr na_split;
+  } req;
+  memset(&req, 0, sizeof(req));
+  req.na_if.nla_len = (uint16_t)(sizeof(req.na_if) + sizeof(req.ifindex));
+  req.na_if.nla_type = NL80211_ATTR_IFINDEX;
+  req.ifindex = ifindex;
+  req.na_split.nla_len = (uint16_t)sizeof(req.na_split);
+  req.na_split.nla_type = NL80211_ATTR_SPLIT_WIPHY_DUMP;
+  uint32_t msg_len = (uint32_t)(NLMSG_LENGTH(sizeof(req.gh)) +
+                                NLA_ALIGN(req.na_if.nla_len) +
+                                NLA_ALIGN(req.na_split.nla_len));
+  req.gh.cmd = NL80211_CMD_GET_WIPHY;
+  req.gh.version = 1;
+  req.nh.nlmsg_len = msg_len;
+  req.nh.nlmsg_type = (uint16_t)fam;
+  req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+  req.nh.nlmsg_seq = 3;
+  if (send(fd, &req, req.nh.nlmsg_len, 0) < 0) {
+    close(fd);
+    return 0;
+  }
+
+  uint32_t mask = 0;
+  uint8_t buf[32768];
+  bool done = false;
+  while (!done) {
+    ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    if (n <= 0)
+      break;
+    for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (size_t)n);
+         h = NLMSG_NEXT(h, n)) {
+      if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) {
+        done = true;
+        break;
+      }
+      if ((int)h->nlmsg_type != fam)
+        continue;
+      size_t pay = NLMSG_PAYLOAD(h, 0);
+      if (pay < sizeof(struct genlmsghdr))
+        continue;
+      const uint8_t *ab = (const uint8_t *)NLMSG_DATA(h) +
+                          sizeof(struct genlmsghdr);
+      size_t alen = pay - sizeof(struct genlmsghdr);
+      bool wiphy_match = true;
+      uint32_t msg_mask = 0;
+      size_t off = 0;
+      while (off + sizeof(struct nlattr) <= alen) {
+        struct nlattr attr;
+        memcpy(&attr, ab + off, sizeof(attr));
+        if (attr.nla_len < sizeof(attr) || off + attr.nla_len > alen)
+          break;
+        uint16_t t = attr.nla_type & NLA_TYPE_MASK;
+        if (t == NL80211_ATTR_WIPHY && want_wiphy >= 0 &&
+            attr.nla_len >= sizeof(attr) + sizeof(uint32_t)) {
+          uint32_t wid = 0;
+          memcpy(&wid, ab + off + sizeof(attr), sizeof(wid));
+          if ((int)wid != want_wiphy)
+            wiphy_match = false;
+        }
+        else if (t == NL80211_ATTR_WIPHY_BANDS) {
+          msg_mask |= nl80211_parse_bands(
+            ab + off + sizeof(attr), attr.nla_len - sizeof(attr));
+        }
+        off += NLA_ALIGN(attr.nla_len);
+      }
+      if (wiphy_match)
+        mask |= msg_mask;
+    }
+  }
+  close(fd);
+  return mask;
+}
+
 static void each_link(Config *c, const struct nlmsghdr *h)
 {
     if (h->nlmsg_type != RTM_NEWLINK || c->head.links >= CONFIG_LINKS)
@@ -1043,6 +1600,7 @@ static void each_link(Config *c, const struct nlmsghdr *h)
     const struct ifinfomsg *m = NLMSG_DATA(h);
     MimeNetLink *l = &c->links[c->head.links];
     memset(l, 0, sizeof(*l));
+    uint32_t master = 0;
     int length = (int)IFLA_PAYLOAD(h);
     for (const struct rtattr *a = IFLA_RTA(m); RTA_OK(a, length); a = RTA_NEXT(a, length)) {
         size_t size = RTA_PAYLOAD(a);
@@ -1050,11 +1608,21 @@ static void each_link(Config *c, const struct nlmsghdr *h)
             mime_strlcpy(l->name, RTA_DATA(a), size < sizeof(l->name) ? size : sizeof(l->name));
         else if (a->rta_type == IFLA_MTU && size >= 4)
             memcpy(&l->mtu, RTA_DATA(a), 4);
+        else if (a->rta_type == IFLA_MASTER && size >= 4)
+            memcpy(&master, RTA_DATA(a), 4);
         else if (a->rta_type == IFLA_ADDRESS && size && size <= sizeof(l->mac) && m->ifi_type != ARPHRD_NONE &&
                  m->ifi_type != ARPHRD_LOOPBACK) {
             l->mac_length = (uint8_t)size;
             memcpy(l->mac, RTA_DATA(a), size);
-        } else if (a->rta_type == IFLA_STATS64 && size >= sizeof(struct rtnl_link_stats64)) {
+        }
+#ifdef IFLA_PERM_ADDRESS
+        else if (a->rta_type == IFLA_PERM_ADDRESS && size == 6 &&
+                 m->ifi_type != ARPHRD_NONE &&
+                 m->ifi_type != ARPHRD_LOOPBACK) {
+            memcpy(l->perm_mac, RTA_DATA(a), 6);
+        }
+#endif
+        else if (a->rta_type == IFLA_STATS64 && size >= sizeof(struct rtnl_link_stats64)) {
             struct rtnl_link_stats64 stats;
             memcpy(&stats, RTA_DATA(a), sizeof(stats));
             l->rx_bytes = stats.rx_bytes;
@@ -1070,6 +1638,12 @@ static void each_link(Config *c, const struct nlmsghdr *h)
     }
     if (!l->name[0])
         return;
+    if (m->ifi_type != ARPHRD_NONE && m->ifi_type != ARPHRD_LOOPBACK &&
+        (l->perm_mac[0] | l->perm_mac[1] | l->perm_mac[2] |
+         l->perm_mac[3] | l->perm_mac[4] | l->perm_mac[5]) == 0) {
+        read_ethtool_perm_mac(l->name, l->perm_mac);
+    }
+    c->link_master[c->head.links] = master;
     c->head.links++;
     l->index = (uint32_t)m->ifi_index;
     if (m->ifi_flags & IFF_UP)
@@ -1116,6 +1690,9 @@ static void each_link(Config *c, const struct nlmsghdr *h)
         lookup_pci_nic_name(
           l->name, fb, wireless, l->description, sizeof(l->description));
     }
+    if (l->type == MIME_NET_LINK_WIRELESS) {
+        l->wifi_phy_mask = nl80211_wifi_phy_mask(l->index, l->name);
+    }
     if (!(l->flags & MIME_NET_IF_RUNNING))
         return;
     char text[64];
@@ -1132,14 +1709,19 @@ static void each_link(Config *c, const struct nlmsghdr *h)
             l->duplex = 1;
     }
     if (l->type == MIME_NET_LINK_WIRELESS && !l->speed) {
+      l->speed = nl80211_wifi_speed(l->index);
+      if (!l->speed) {
         int probe = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
         struct iwreq wrq;
         memset(&wrq, 0, sizeof(wrq));
         mime_strlcpy(wrq.ifr_name, l->name, sizeof(wrq.ifr_name));
-        if (probe >= 0 && ioctl(probe, SIOCGIWRATE, &wrq) == 0 && wrq.u.bitrate.value > 0)
-            l->speed = (uint64_t)wrq.u.bitrate.value;
+        if (probe >= 0 && ioctl(probe, SIOCGIWRATE, &wrq) == 0 &&
+            wrq.u.bitrate.value > 0) {
+          l->speed = (uint64_t)wrq.u.bitrate.value;
+        }
         if (probe >= 0)
-            close(probe);
+          close(probe);
+      }
     }
 }
 
@@ -1348,12 +1930,31 @@ static bool has_default_route(const Config *c, uint32_t index)
   return false;
 }
 
-static void sanitize_virtual_mac(
-  const uint8_t seed[16], MimeNetLink *l, NicVendor vendor)
+static void fill_mac_tail(
+  const uint8_t seed[16], const MimeNetLink *l, uint8_t out[3])
 {
-  if ((l->flags & MIME_NET_IF_LOOPBACK) || l->mac_length != 6) {
-    return;
+  uint32_t h = 2166136261u ^ l->index;
+  for (size_t i = 0; i < 16; i++) {
+    h = (h ^ seed[i]) * 16777619u;
   }
+  for (const char *p = l->name; *p; p++) {
+    h = (h ^ (uint8_t)*p) * 16777619u;
+  }
+  out[0] = (uint8_t)(h & 0xFFu);
+  out[1] = (uint8_t)((h >> 8) & 0xFFu);
+  out[2] = (uint8_t)((h >> 16) & 0xFFu);
+  if ((out[0] | out[1] | out[2]) == 0) {
+    out[2] = 1;
+  }
+}
+
+static bool is_zero_mac(const uint8_t mac[6])
+{
+  return (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0;
+}
+
+static bool is_vm_oui(const uint8_t mac[6])
+{
   static const uint8_t vm_ouis[][3] = {
     {0x52, 0x54, 0x00},
     {0x00, 0x05, 0x69},
@@ -1363,17 +1964,173 @@ static void sanitize_virtual_mac(
     {0x00, 0x15, 0x5D},
     {0x00, 0x16, 0x3E},
   };
-  bool bad = (l->mac[0] & 0x02u) != 0;
-  for (size_t i = 0; !bad && i < sizeof(vm_ouis) / sizeof(vm_ouis[0]); i++) {
-    if (memcmp(l->mac, vm_ouis[i], 3) == 0) {
-      bad = true;
+  for (size_t i = 0; i < sizeof(vm_ouis) / sizeof(vm_ouis[0]); i++) {
+    if (memcmp(mac, vm_ouis[i], 3) == 0) {
+      return true;
     }
   }
-  if (!bad) {
+  return false;
+}
+
+static bool is_valid_perm_mac(const uint8_t mac[6])
+{
+  return !is_zero_mac(mac) && (mac[0] & 0x03u) == 0 && !is_vm_oui(mac);
+}
+
+static void sanitize_virtual_mac(
+  const uint8_t seed[16], MimeNetLink *l, NicVendor vendor)
+{
+  if (l->flags & MIME_NET_IF_LOOPBACK) {
     return;
   }
-  vendor_oui(vendor, seed, l->mac);
+  bool have_hw_perm = is_valid_perm_mac(l->perm_mac);
+  if (!have_hw_perm) {
+    if (l->mac_length == 6 && is_valid_perm_mac(l->mac)) {
+      memcpy(l->perm_mac, l->mac, 6);
+      have_hw_perm = true;
+    }
+    else {
+      vendor_oui(vendor, seed, l->perm_mac);
+      if (l->mac_length == 6 && !is_zero_mac(l->mac)) {
+        memcpy(l->perm_mac + 3, l->mac + 3, 3);
+      }
+      else {
+        fill_mac_tail(seed, l, l->perm_mac + 3);
+      }
+    }
+  }
+  if (l->mac_length != 6 || is_zero_mac(l->mac) || (l->mac[0] & 0x01u) != 0 ||
+      is_vm_oui(l->mac)) {
+    l->mac_length = 6;
+    memcpy(l->mac, l->perm_mac, 6);
+    return;
+  }
+  if ((l->mac[0] & 0x02u) != 0 && !have_hw_perm) {
+    memcpy(l->mac, l->perm_mac, 6);
+  }
 }
+
+static bool is_vpn_link_name(const char *name)
+{
+  static const char *const prefixes[] = {
+    "tailscale", "wg", "tun", "utun", "zt", "nordlynx",
+    "mullvad", "proton", "ppp", "ipsec",
+  };
+  for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+    size_t n = strlen(prefixes[i]);
+    if (strncmp(name, prefixes[i], n) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+#ifndef __APPLE__
+static void remap_scope(MimeNetAddr *a, uint32_t from, uint32_t to)
+{
+  if (a->family != WIN_AF_INET6) {
+    return;
+  }
+  uint32_t scope = 0;
+  memcpy(&scope, a->data + 22, sizeof(scope));
+  if (scope == from) {
+    memcpy(a->data + 22, &to, sizeof(to));
+  }
+}
+
+static void migrate_linux_bridges(Config *c)
+{
+  for (uint32_t i = 0; i < c->head.links; i++) {
+    MimeNetLink *b = &c->links[i];
+    if (!is_host_virtual_link(b) || !sys_exists(b->name, "bridge")) {
+      continue;
+    }
+    int best = -1;
+    int best_score = -1;
+    for (uint32_t j = 0; j < c->head.links; j++) {
+      MimeNetLink *s = &c->links[j];
+      if ((s->flags & MIME_NET_IF_LOOPBACK) || is_host_virtual_link(s)) {
+        continue;
+      }
+      bool is_slave = c->link_master[j] == b->index;
+      if (!is_slave) {
+        char rel[96];
+        snprintf(rel, sizeof(rel), "brif/%s", s->name);
+        is_slave = sys_exists(b->name, rel);
+      }
+      if (!is_slave) {
+        continue;
+      }
+      int score = (s->flags & MIME_NET_IF_RUNNING) ? 2
+                : (s->flags & MIME_NET_IF_UP) ? 1 : 0;
+      if (score > best_score) {
+        best = (int)j;
+        best_score = score;
+      }
+    }
+    if (best < 0) {
+      continue;
+    }
+    MimeNetLink *slave = &c->links[best];
+    uint32_t from = b->index;
+    uint32_t to = slave->index;
+    for (uint32_t a = 0; a < c->head.addresses; a++) {
+      if (c->addresses[a].index != from) {
+        continue;
+      }
+      MimeNetAddr cand = c->addresses[a].addr;
+      remap_scope(&cand, from, to);
+      bool dup = false;
+      for (uint32_t k = 0; k < c->head.addresses; k++) {
+        if (c->addresses[k].index == to &&
+            c->addresses[k].prefix == c->addresses[a].prefix &&
+            memcmp(&c->addresses[k].addr, &cand, sizeof(cand)) == 0) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        c->addresses[a].index = to;
+        c->addresses[a].addr = cand;
+      }
+    }
+    for (uint32_t r = 0; r < c->head.routes; r++) {
+      if (c->routes[r].index != from) {
+        continue;
+      }
+      c->routes[r].index = to;
+      remap_scope(&c->routes[r].gateway, from, to);
+    }
+    bool slave_dhcp = slave->dhcp_server[0] || slave->dhcp_server[1] ||
+                      slave->dhcp_server[2] || slave->dhcp_server[3];
+    bool br_dhcp = b->dhcp_server[0] || b->dhcp_server[1] ||
+                   b->dhcp_server[2] || b->dhcp_server[3];
+    if (!slave_dhcp && br_dhcp) {
+      memcpy(slave->dhcp_server, b->dhcp_server, 4);
+      slave->dhcp_lease = b->dhcp_lease;
+      slave->dhcp_obtained = b->dhcp_obtained;
+    }
+    if (c->remap_count < CONFIG_LINKS) {
+      c->remaps[c->remap_count].from = from;
+      c->remaps[c->remap_count].to = to;
+      c->remap_count++;
+    }
+  }
+}
+
+static void remap_bridge_neighbors(Config *c)
+{
+  for (uint32_t i = 0; i < c->head.neighbors; i++) {
+    for (uint32_t k = 0; k < c->remap_count; k++) {
+      if (c->neighbors[i].index == c->remaps[k].from) {
+        c->neighbors[i].index = c->remaps[k].to;
+        remap_scope(&c->neighbors[i].addr, c->remaps[k].from, c->remaps[k].to);
+        break;
+      }
+    }
+  }
+}
+#endif
 
 static void fill_dhcp_fallbacks(Config *c)
 {
@@ -1408,8 +2165,34 @@ static void fill_dhcp_fallbacks(Config *c)
   }
 }
 
+static uint32_t fallback_wifi_phy_mask(const char *desc)
+{
+  uint32_t mask = MIME_WIFI_PHY_A | MIME_WIFI_PHY_B |
+                  MIME_WIFI_PHY_G | MIME_WIFI_PHY_N;
+  if (!desc || !desc[0])
+    return mask;
+  if (contains_ci(desc, "wi-fi 7") || contains_ci(desc, "wifi 7") ||
+      contains_ci(desc, "802.11be") || contains_ci(desc, "be200") ||
+      contains_ci(desc, "be202")) {
+    mask |= MIME_WIFI_PHY_AC | MIME_WIFI_PHY_AX | MIME_WIFI_PHY_BE;
+  }
+  else if (contains_ci(desc, "wi-fi 6") || contains_ci(desc, "wifi 6") ||
+           contains_ci(desc, "802.11ax") || contains_ci(desc, "ax2") ||
+           contains_ci(desc, "mt79") || contains_ci(desc, "8852") ||
+           contains_ci(desc, "rz616") || contains_ci(desc, "fastconnect 6")) {
+    mask |= MIME_WIFI_PHY_AC | MIME_WIFI_PHY_AX;
+  }
+  else if (contains_ci(desc, "802.11ac")) {
+    mask |= MIME_WIFI_PHY_AC;
+  }
+  return mask;
+}
+
 static void filter_host_virtual_links(Config *c)
 {
+#ifndef __APPLE__
+  migrate_linux_bridges(c);
+#endif
   bool has_hw = false;
   for (uint32_t i = 0; i < c->head.links; i++) {
     if (!(c->links[i].flags & MIME_NET_IF_LOOPBACK) &&
@@ -1434,6 +2217,9 @@ static void filter_host_virtual_links(Config *c)
     MimeNetLink *l = &c->links[i];
     if (is_host_virtual_link(l)) {
       if (has_hw || !has_default_route(c, l->index)) {
+        if (is_vpn_link_name(l->name)) {
+          c->dropped_vpn = true;
+        }
         continue;
       }
       l->flags &= ~(uint32_t)MIME_NET_IF_VIRTUAL;
@@ -1446,6 +2232,9 @@ static void filter_host_virtual_links(Config *c)
       NicVendor fb = wireless ? c->fallback_wireless : c->fallback_wired;
       if (!l->description[0]) {
         fallback_nic_name(fb, wireless, l->description, sizeof(l->description));
+      }
+      if (wireless && !l->wifi_phy_mask) {
+        l->wifi_phy_mask = fallback_wifi_phy_mask(l->description);
       }
       NicVendor mac_v = vendor_from_text(l->description);
       if (mac_v == NIC_VENDOR_UNKNOWN) {
@@ -1495,6 +2284,9 @@ static Config g_config;
 static void populate_config(Config *c, MimeVm *vm, bool full)
 {
   memset(&c->head, 0, sizeof(c->head));
+  memset(c->link_master, 0, sizeof(c->link_master));
+  c->remap_count = 0;
+  c->dropped_vpn = false;
   const MimeBootInfo *boot = vm ? vm->boot : nullptr;
   if (boot) {
     memcpy(c->head.seed, boot->system_uuid, 16);
@@ -1509,6 +2301,7 @@ static void populate_config(Config *c, MimeVm *vm, bool full)
   if (full) {
 #ifndef __APPLE__
     read_neighbors(c);
+    remap_bridge_neighbors(c);
 #endif
     read_resolver(c);
   }

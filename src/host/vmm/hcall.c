@@ -8,12 +8,20 @@
 #include "../gpu/gpu.h"
 #include "../ui/ui.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <dirent.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#endif
 
 typedef struct LineBuffer {
     char data[4096];
@@ -23,10 +31,12 @@ typedef struct LineBuffer {
 extern void mime_firmware_normalize_connector(const char *src, char *dst,
                                               size_t cap);
 
+static bool tpm_available(const MimeVm *vm);
 static ssize_t tpm_execute_cmd(MimeVm *vm, const uint8_t *cmd, size_t cmd_len,
                                uint8_t *rsp, size_t rsp_cap);
 
-static void normalize_monitor_names(MimeMonitor *dst, uint32_t count) {
+static void normalize_monitor_names(MimeMonitor *dst, uint32_t count)
+{
   for (uint32_t i = 0; i < count; i++) {
     char raw[32] = {};
     uint32_t n = 0;
@@ -34,14 +44,308 @@ static void normalize_monitor_names(MimeMonitor *dst, uint32_t count) {
       uint16_t ch = dst[i].name[n];
       raw[n++] = ch < 0x80u ? (char)ch : '?';
     }
-    if (!n)
+    if (!n) {
       continue;
+    }
     char norm[32] = {};
     mime_firmware_normalize_connector(raw, norm, sizeof(norm));
     memset(dst[i].name, 0, sizeof(dst[i].name));
-    for (uint32_t k = 0; k < 31 && norm[k]; k++)
+    for (uint32_t k = 0; k < 31 && norm[k]; k++) {
       dst[i].name[k] = (uint16_t)(unsigned char)norm[k];
+    }
   }
+}
+
+#ifdef __linux__
+static bool drm_read_hex_u32(const char *path, uint32_t *out)
+{
+  FILE *f = fopen(path, "r");
+  if (!f) {
+    return false;
+  }
+  char buf[32] = {};
+  bool ok = fgets(buf, sizeof(buf), f) != nullptr;
+  fclose(f);
+  if (!ok) {
+    return false;
+  }
+  *out = (uint32_t)strtoul(buf, nullptr, 16);
+  return true;
+}
+
+static bool drm_card_gpu_index(
+  const MimeBootInfo *boot, const char *card, uint32_t *gpu_out)
+{
+  if (!boot || !boot->gpu_count) {
+    return false;
+  }
+  char link_path[128], target[256];
+  snprintf(link_path, sizeof(link_path), "/sys/class/drm/%s/device", card);
+  ssize_t n = readlink(link_path, target, sizeof(target) - 1);
+  if (n > 0) {
+    target[n] = 0;
+    const char *base = strrchr(target, '/');
+    base = base ? base + 1 : target;
+    unsigned dom = 0, bus = 0, dev = 0, fn = 0;
+    if (sscanf(base, "%x:%x:%x.%x", &dom, &bus, &dev, &fn) == 4) {
+      uint32_t slot = ((uint32_t)dev << 3) | ((uint32_t)fn & 7u);
+      for (uint32_t i = 0; i < boot->gpu_count && i < MIME_BOOT_GPUS; i++) {
+        const MimeBootGpu *g = &boot->gpus[i];
+        if ((g->bus || g->slot) && g->bus == bus && g->slot == slot) {
+          *gpu_out = i;
+          return true;
+        }
+      }
+    }
+  }
+  char vpath[144], dpath[144];
+  snprintf(vpath, sizeof(vpath), "/sys/class/drm/%s/device/vendor", card);
+  snprintf(dpath, sizeof(dpath), "/sys/class/drm/%s/device/device", card);
+  uint32_t vid = 0, did = 0;
+  if (drm_read_hex_u32(vpath, &vid) && drm_read_hex_u32(dpath, &did)) {
+    for (uint32_t i = 0; i < boot->gpu_count && i < MIME_BOOT_GPUS; i++) {
+      if (boot->gpus[i].vendor == vid && boot->gpus[i].device == did) {
+        *gpu_out = i;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool drm_connector_connected(const char *entry)
+{
+  char path[160], buf[32] = {};
+  snprintf(path, sizeof(path), "/sys/class/drm/%s/status", entry);
+  FILE *f = fopen(path, "r");
+  if (!f) {
+    return false;
+  }
+  bool ok = fgets(buf, sizeof(buf), f) != nullptr;
+  fclose(f);
+  return ok && strncmp(buf, "connected", 9) == 0;
+}
+
+static void populate_monitor_gpu_index(
+  const MimeVm *vm, MimeMonitor *dst, uint32_t count)
+{
+  const MimeBootInfo *boot = vm ? vm->boot : nullptr;
+  if (!boot || !boot->gpu_count || !count) {
+    return;
+  }
+  DIR *dir = opendir("/sys/class/drm");
+  if (!dir) {
+    return;
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    dst[i].gpu_index = 0;
+    dst[i].flags &= ~(uint32_t)MIME_MONITOR_HAS_GPU;
+    char want[32] = {};
+    uint32_t n = 0;
+    while (n < 31 && dst[i].name[n]) {
+      uint16_t ch = dst[i].name[n];
+      want[n++] = ch < 0x80u ? (char)ch : '?';
+    }
+    if (!n) {
+      continue;
+    }
+    rewinddir(dir);
+    bool found_any = false;
+    uint32_t best_gpu = 0;
+    struct dirent *e;
+    while ((e = readdir(dir))) {
+      if (strncmp(e->d_name, "card", 4) != 0) {
+        continue;
+      }
+      const char *dash = strchr(e->d_name, '-');
+      if (!dash || dash == e->d_name + 4) {
+        continue;
+      }
+      char norm[32] = {};
+      mime_firmware_normalize_connector(dash + 1, norm, sizeof(norm));
+      if (strcmp(norm, want) != 0) {
+        continue;
+      }
+      char card[32] = {};
+      size_t clen = (size_t)(dash - e->d_name);
+      if (clen >= sizeof(card)) {
+        continue;
+      }
+      memcpy(card, e->d_name, clen);
+      uint32_t idx = 0;
+      if (!drm_card_gpu_index(boot, card, &idx)) {
+        continue;
+      }
+      if (drm_connector_connected(e->d_name)) {
+        best_gpu = idx;
+        found_any = true;
+        break;
+      }
+      if (!found_any) {
+        best_gpu = idx;
+        found_any = true;
+      }
+    }
+    if (found_any) {
+      dst[i].gpu_index = best_gpu;
+      dst[i].flags |= MIME_MONITOR_HAS_GPU;
+    }
+  }
+  closedir(dir);
+}
+#else
+static void populate_monitor_gpu_index(
+  const MimeVm *vm, MimeMonitor *dst, uint32_t count)
+{
+  (void)vm;
+  for (uint32_t i = 0; i < count; i++) {
+    dst[i].gpu_index = 0;
+    dst[i].flags &= ~(uint32_t)MIME_MONITOR_HAS_GPU;
+  }
+}
+#endif
+
+static pthread_mutex_t g_nvram_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_nvram_buf;
+static uint64_t g_nvram_total;
+static uint64_t g_nvram_pos;
+
+static uint64_t efi_nvram_hcall(
+  MimeVm *vm, uint64_t op, uint64_t pa, uint64_t len, uint64_t offset,
+  uint64_t total, uint64_t *value)
+{
+  *value = 0;
+  if (!vm || !vm->paths || !vm->paths->state[0]) {
+    return MIME_HC_STATUS_UNSUPPORTED;
+  }
+  char path[MIME_PATH_MAX];
+  mime_path_join(path, sizeof(path), vm->paths->state, "efivars.bin");
+  if (!path[0]) {
+    return MIME_HC_STATUS_INVALID;
+  }
+
+  if (op == MIME_EFI_NVRAM_READ) {
+    if (len > MIME_EFI_NVRAM_MAX) {
+      return MIME_HC_STATUS_INVALID;
+    }
+    pthread_mutex_lock(&g_nvram_lock);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+      int err = errno;
+      pthread_mutex_unlock(&g_nvram_lock);
+      return err == ENOENT ? MIME_HC_STATUS_NOT_FOUND : MIME_HC_STATUS_IO_ERROR;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0 ||
+        (uint64_t)st.st_size > MIME_EFI_NVRAM_MAX) {
+      close(fd);
+      pthread_mutex_unlock(&g_nvram_lock);
+      return MIME_HC_STATUS_IO_ERROR;
+    }
+    uint64_t file_size = (uint64_t)st.st_size;
+    *value = file_size;
+    uint64_t status = MIME_HC_STATUS_OK;
+    if (len && offset < file_size) {
+      uint64_t want = file_size - offset;
+      if (want > len) {
+        want = len;
+      }
+      uint8_t *dst = mime_vm_phys_write(vm, pa, want);
+      if (!dst) {
+        status = MIME_HC_STATUS_INVALID;
+      }
+      else {
+        size_t done = 0;
+        while (done < (size_t)want) {
+          ssize_t r = pread(fd, dst + done, (size_t)want - done,
+                            (off_t)(offset + done));
+          if (r <= 0) {
+            status = MIME_HC_STATUS_IO_ERROR;
+            break;
+          }
+          done += (size_t)r;
+        }
+      }
+    }
+    close(fd);
+    pthread_mutex_unlock(&g_nvram_lock);
+    return status;
+  }
+
+  if (op == MIME_EFI_NVRAM_WRITE) {
+    if (total > MIME_EFI_NVRAM_MAX || offset > total || len > total - offset) {
+      return MIME_HC_STATUS_INVALID;
+    }
+    const uint8_t *src = len ? mime_vm_phys(vm, pa, len) : nullptr;
+    if (len && !src) {
+      return MIME_HC_STATUS_INVALID;
+    }
+    pthread_mutex_lock(&g_nvram_lock);
+    if (offset == 0) {
+      free(g_nvram_buf);
+      g_nvram_buf = malloc(total ? (size_t)total : 1u);
+      g_nvram_total = total;
+      g_nvram_pos = 0;
+    }
+    uint64_t status = MIME_HC_STATUS_OK;
+    if (!g_nvram_buf || g_nvram_total != total || offset != g_nvram_pos) {
+      status = g_nvram_buf ? MIME_HC_STATUS_INVALID : MIME_HC_STATUS_NO_MEMORY;
+      free(g_nvram_buf);
+      g_nvram_buf = nullptr;
+      g_nvram_total = 0;
+      g_nvram_pos = 0;
+    }
+    else {
+      if (len) {
+        memcpy(g_nvram_buf + offset, src, (size_t)len);
+        g_nvram_pos += len;
+      }
+      if (g_nvram_pos == g_nvram_total) {
+        char tmp[MIME_PATH_MAX];
+        mime_path_join(tmp, sizeof(tmp), vm->paths->state, "efivars.bin.tmp");
+        int fd = tmp[0] ? open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                               0600)
+                        : -1;
+        bool saved = fd >= 0;
+        size_t done = 0;
+        while (saved && done < (size_t)g_nvram_total) {
+          ssize_t w = write(fd, g_nvram_buf + done,
+                            (size_t)g_nvram_total - done);
+          if (w <= 0) {
+            saved = false;
+            break;
+          }
+          done += (size_t)w;
+        }
+        if (saved && fsync(fd) != 0) {
+          saved = false;
+        }
+        if (fd >= 0) {
+          close(fd);
+        }
+        if (saved && rename(tmp, path) != 0) {
+          saved = false;
+        }
+        if (!saved) {
+          if (tmp[0]) {
+            unlink(tmp);
+          }
+          status = MIME_HC_STATUS_IO_ERROR;
+        }
+        else {
+          *value = g_nvram_total;
+        }
+        free(g_nvram_buf);
+        g_nvram_buf = nullptr;
+        g_nvram_total = 0;
+        g_nvram_pos = 0;
+      }
+    }
+    pthread_mutex_unlock(&g_nvram_lock);
+    return status;
+  }
+
+  return MIME_HC_STATUS_INVALID;
 }
 
 static LineBuffer g_guest_log;
@@ -244,6 +548,809 @@ static uint64_t mem_report(MimeVm *vm, uint64_t pa, uint64_t count, uint64_t *re
     /* the guest counts what it handed back as free only through what the host could grant again. */
     mime_memory_publish(vm);
     return MIME_HC_STATUS_OK;
+}
+
+#ifdef __linux__
+static bool hcall_read_str(const char *path, char *out, size_t cap)
+{
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return false;
+  ssize_t n = read(fd, out, cap - 1);
+  close(fd);
+  if (n <= 0)
+    return false;
+  out[n] = 0;
+  while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' ||
+                   out[n - 1] == ' '))
+    out[--n] = 0;
+  return n > 0;
+}
+
+static bool hcall_read_i64(const char *path, int64_t *out)
+{
+  char buf[64];
+  if (!hcall_read_str(path, buf, sizeof(buf)))
+    return false;
+  char *end = nullptr;
+  long long v = strtoll(buf, &end, 10);
+  if (end == buf)
+    return false;
+  *out = (int64_t)v;
+  return true;
+}
+
+static bool hcall_read_u64(const char *path, uint64_t *out)
+{
+  int64_t v = 0;
+  if (!hcall_read_i64(path, &v) || v < 0)
+    return false;
+  *out = (uint64_t)v;
+  return true;
+}
+
+static uint32_t mc_to_dk(int64_t mc)
+{
+  int64_t dk = (mc + 50) / 100 + 2732;
+  if (dk < 2732)
+    dk = 2732;
+  return (uint32_t)dk;
+}
+
+static bool hcall_pick_backlight(
+  char *dev_out, size_t cap, uint32_t *cur_out, uint32_t *max_out)
+{
+  DIR *bd = opendir("/sys/class/backlight");
+  if (!bd) {
+    return false;
+  }
+  struct dirent *e;
+  int best_rank = 0;
+  char best_name[128] = {};
+  uint64_t best_cur = 0, best_max = 0;
+  while ((e = readdir(bd))) {
+    if (e->d_name[0] == '.') {
+      continue;
+    }
+    char p[320], btype[32] = {};
+    uint64_t max_b = 0, cur_b = 0;
+    snprintf(p, sizeof(p), "/sys/class/backlight/%s/max_brightness", e->d_name);
+    if (!hcall_read_u64(p, &max_b) || !max_b) {
+      continue;
+    }
+    snprintf(p, sizeof(p), "/sys/class/backlight/%s/type", e->d_name);
+    hcall_read_str(p, btype, sizeof(btype));
+    int rank = strcmp(btype, "raw") == 0 ? 3
+               : strcmp(btype, "platform") == 0 ? 2 : 1;
+    if (rank <= best_rank) {
+      continue;
+    }
+    snprintf(p, sizeof(p), "/sys/class/backlight/%s/actual_brightness",
+             e->d_name);
+    if (!hcall_read_u64(p, &cur_b)) {
+      snprintf(p, sizeof(p), "/sys/class/backlight/%s/brightness", e->d_name);
+      hcall_read_u64(p, &cur_b);
+    }
+    best_rank = rank;
+    best_cur = cur_b;
+    best_max = max_b;
+    mime_strlcpy(best_name, e->d_name, sizeof(best_name));
+  }
+  closedir(bd);
+  if (!best_rank) {
+    return false;
+  }
+  if (dev_out && cap) {
+    mime_strlcpy(dev_out, best_name, cap);
+  }
+  if (cur_out) {
+    *cur_out = (uint32_t)best_cur;
+  }
+  if (max_out) {
+    *max_out = (uint32_t)best_max;
+  }
+  return true;
+}
+
+static uint64_t set_host_backlight(uint64_t percent, uint64_t *value)
+{
+  char dev[128] = {};
+  uint32_t cur = 0, max_b = 0;
+  if (!hcall_pick_backlight(dev, sizeof(dev), &cur, &max_b) || !max_b) {
+    return MIME_HC_STATUS_UNSUPPORTED;
+  }
+  if (percent > 100ull) {
+    percent = 100ull;
+  }
+  uint64_t target = (percent * (uint64_t)max_b + 50ull) / 100ull;
+  if (target > max_b) {
+    target = max_b;
+  }
+  char p[320], buf[32];
+  snprintf(p, sizeof(p), "/sys/class/backlight/%s/brightness", dev);
+  int fd = open(p, O_WRONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return MIME_HC_STATUS_ACCESS_DENIED;
+  }
+  int n = snprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)target);
+  ssize_t w = n > 0 ? write(fd, buf, (size_t)n) : -1;
+  close(fd);
+  if (w <= 0) {
+    return MIME_HC_STATUS_IO_ERROR;
+  }
+  *value = target;
+  return MIME_HC_STATUS_OK;
+}
+
+static void query_host_power_thermal(MimePowerThermal *out)
+{
+  out->ac_online = 1;
+  DIR *ps = opendir("/sys/class/power_supply");
+  if (ps) {
+    struct dirent *e;
+    bool saw_mains = false;
+    bool mains_on = false;
+    bool saw_usb_ac = false;
+    bool usb_ac_on = false;
+    bool bat_is_system = false;
+    while ((e = readdir(ps))) {
+      if (e->d_name[0] == '.')
+        continue;
+      char p[320], type[32] = {}, scope[32] = {};
+      snprintf(p, sizeof(p), "/sys/class/power_supply/%s/type", e->d_name);
+      if (!hcall_read_str(p, type, sizeof(type)))
+        continue;
+      snprintf(p, sizeof(p), "/sys/class/power_supply/%s/scope", e->d_name);
+      bool has_scope = hcall_read_str(p, scope, sizeof(scope));
+      if (has_scope && strcmp(scope, "Device") == 0)
+        continue;
+      if (strcmp(type, "Mains") == 0) {
+        saw_mains = true;
+        uint64_t on = 0;
+        snprintf(p, sizeof(p), "/sys/class/power_supply/%s/online", e->d_name);
+        if (hcall_read_u64(p, &on) && on)
+          mains_on = true;
+      }
+      else if (strcmp(type, "USB") == 0 || strcmp(type, "USB_PD") == 0 ||
+               strcmp(type, "USB_PD_DRP") == 0 ||
+               strcmp(type, "USB_DCP") == 0 ||
+               strcmp(type, "USB_CDP") == 0 ||
+               strcmp(type, "USB_ACA") == 0 ||
+               strcmp(type, "USB_C") == 0) {
+        saw_usb_ac = true;
+        uint64_t on = 0;
+        snprintf(p, sizeof(p), "/sys/class/power_supply/%s/online", e->d_name);
+        if (hcall_read_u64(p, &on) && on)
+          usb_ac_on = true;
+      }
+      else if (strcmp(type, "Battery") == 0) {
+        bool is_system = !has_scope || strcmp(scope, "Device") != 0;
+        if (out->battery_present && (bat_is_system || !is_system))
+          continue;
+        uint64_t pres = 1;
+        snprintf(p, sizeof(p), "/sys/class/power_supply/%s/present", e->d_name);
+        hcall_read_u64(p, &pres);
+        if (!pres)
+          continue;
+        out->battery_present = 1;
+        out->battery_charging = 0;
+        out->battery_discharging = 0;
+        out->battery_voltage_mv = 0;
+        out->battery_design_mwh = 0;
+        out->battery_full_mwh = 0;
+        out->battery_now_mwh = 0;
+        out->battery_rate_mw = 0;
+        bat_is_system = is_system;
+
+        uint64_t v = 0, vmin = 0, e_des = 0, e_full = 0, e_now = 0, p_now = 0;
+        snprintf(p, sizeof(p), "/sys/class/power_supply/%s/voltage_now",
+                 e->d_name);
+        hcall_read_u64(p, &v);
+        snprintf(p, sizeof(p), "/sys/class/power_supply/%s/voltage_min_design",
+                 e->d_name);
+        hcall_read_u64(p, &vmin);
+        if (!v)
+          v = vmin;
+        out->battery_voltage_mv = (uint32_t)(v / 1000ull);
+
+        snprintf(p, sizeof(p), "/sys/class/power_supply/%s/energy_full_design",
+                 e->d_name);
+        if (hcall_read_u64(p, &e_des)) {
+          out->battery_design_mwh = (uint32_t)(e_des / 1000ull);
+          snprintf(p, sizeof(p), "/sys/class/power_supply/%s/energy_full",
+                   e->d_name);
+          if (hcall_read_u64(p, &e_full))
+            out->battery_full_mwh = (uint32_t)(e_full / 1000ull);
+          snprintf(p, sizeof(p), "/sys/class/power_supply/%s/energy_now",
+                   e->d_name);
+          if (hcall_read_u64(p, &e_now))
+            out->battery_now_mwh = (uint32_t)(e_now / 1000ull);
+        }
+        else if (v) {
+          snprintf(p, sizeof(p),
+                   "/sys/class/power_supply/%s/charge_full_design", e->d_name);
+          if (hcall_read_u64(p, &e_des)) {
+            out->battery_design_mwh =
+              (uint32_t)((e_des * (v / 1000ull)) / 1000000ull);
+          }
+          snprintf(p, sizeof(p), "/sys/class/power_supply/%s/charge_full",
+                   e->d_name);
+          if (hcall_read_u64(p, &e_full)) {
+            out->battery_full_mwh =
+              (uint32_t)((e_full * (v / 1000ull)) / 1000000ull);
+          }
+          snprintf(p, sizeof(p), "/sys/class/power_supply/%s/charge_now",
+                   e->d_name);
+          if (hcall_read_u64(p, &e_now)) {
+            out->battery_now_mwh =
+              (uint32_t)((e_now * (v / 1000ull)) / 1000000ull);
+          }
+        }
+
+        snprintf(p, sizeof(p), "/sys/class/power_supply/%s/power_now",
+                 e->d_name);
+        if (hcall_read_u64(p, &p_now) && p_now) {
+          out->battery_rate_mw = (uint32_t)(p_now / 1000ull);
+        }
+        else if (v) {
+          int64_t cur_ua = 0;
+          snprintf(p, sizeof(p), "/sys/class/power_supply/%s/current_now",
+                   e->d_name);
+          if (hcall_read_i64(p, &cur_ua)) {
+            if (cur_ua < 0)
+              cur_ua = -cur_ua;
+            if (cur_ua > 0) {
+              out->battery_rate_mw = (uint32_t)(
+                ((unsigned __int128)(uint64_t)cur_ua * v) / 1000000000ull);
+            }
+          }
+        }
+
+        char st[32] = {};
+        snprintf(p, sizeof(p), "/sys/class/power_supply/%s/status", e->d_name);
+        if (hcall_read_str(p, st, sizeof(st))) {
+          if (strcmp(st, "Charging") == 0)
+            out->battery_charging = 1;
+          else if (strcmp(st, "Discharging") == 0)
+            out->battery_discharging = 1;
+        }
+      }
+    }
+    if (saw_mains)
+      out->ac_online = mains_on ? 1 : 0;
+    else if (saw_usb_ac)
+      out->ac_online = usb_ac_on ? 1 : 0;
+    if (out->battery_present && !out->battery_charging && !out->ac_online)
+      out->battery_discharging = 1;
+    closedir(ps);
+  }
+
+  DIR *lid = opendir("/proc/acpi/button/lid");
+  if (lid) {
+    struct dirent *e;
+    while ((e = readdir(lid))) {
+      if (e->d_name[0] == '.')
+        continue;
+      out->lid_present = 1;
+      out->lid_open = 1;
+      char p[320], state[64] = {};
+      snprintf(p, sizeof(p), "/proc/acpi/button/lid/%s/state", e->d_name);
+      if (hcall_read_str(p, state, sizeof(state)) &&
+          strstr(state, "closed") != nullptr) {
+        out->lid_open = 0;
+      }
+      break;
+    }
+    closedir(lid);
+  }
+
+  uint32_t bl_cur = 0, bl_max = 0;
+  if (hcall_pick_backlight(nullptr, 0, &bl_cur, &bl_max)) {
+    out->backlight_present = 1;
+    out->backlight_level = bl_cur;
+    out->backlight_max = bl_max;
+  }
+
+  DIR *td = opendir("/sys/class/thermal");
+  if (td) {
+    struct dirent *e;
+    int best_rank = 0;
+    while ((e = readdir(td))) {
+      if (strncmp(e->d_name, "thermal_zone", 12) != 0)
+        continue;
+      char p[320], ztype[64] = {};
+      int64_t mc = 0;
+      snprintf(p, sizeof(p), "/sys/class/thermal/%s/temp", e->d_name);
+      if (!hcall_read_i64(p, &mc) || mc <= 0 || mc > 150000)
+        continue;
+      snprintf(p, sizeof(p), "/sys/class/thermal/%s/type", e->d_name);
+      hcall_read_str(p, ztype, sizeof(ztype));
+      uint32_t z_temp = mc_to_dk(mc);
+      uint32_t z_crit = 3732u;
+      uint32_t z_pass = 3632u;
+      for (int tp = 0; tp < 8; tp++) {
+        char tt[32] = {};
+        int64_t tmc = 0;
+        snprintf(p, sizeof(p), "/sys/class/thermal/%s/trip_point_%d_type",
+                 e->d_name, tp);
+        if (!hcall_read_str(p, tt, sizeof(tt)))
+          break;
+        snprintf(p, sizeof(p), "/sys/class/thermal/%s/trip_point_%d_temp",
+                 e->d_name, tp);
+        if (!hcall_read_i64(p, &tmc) || tmc <= 0 || tmc > 150000)
+          continue;
+        if (strcmp(tt, "critical") == 0)
+          z_crit = mc_to_dk(tmc);
+        else if (strcmp(tt, "passive") == 0)
+          z_pass = mc_to_dk(tmc);
+      }
+      if (out->thermal_zone_count < MIME_THERMAL_MAX_ZONES) {
+        MimeThermalZone *z = &out->thermal_zones[out->thermal_zone_count++];
+        memset(z, 0, sizeof(*z));
+        mime_strlcpy(z->name, ztype[0] ? ztype : e->d_name, sizeof(z->name));
+        z->temp_dk = z_temp;
+        z->crit_dk = z_crit;
+        z->passive_dk = z_pass;
+        z->valid = 1;
+      }
+      int rank = 1;
+      if (strcmp(ztype, "acpitz") == 0)
+        rank = 3;
+      else if (strcmp(ztype, "x86_pkg_temp") == 0 ||
+               strcmp(ztype, "TCPU") == 0 ||
+               strcmp(ztype, "k10temp") == 0 ||
+               strcmp(ztype, "soc_thermal") == 0)
+        rank = 2;
+      if (rank <= best_rank)
+        continue;
+      best_rank = rank;
+      out->thermal_valid = 1;
+      out->thermal_temp_dk = z_temp;
+      out->thermal_crit_dk = z_crit;
+      out->thermal_passive_dk = z_pass;
+    }
+    closedir(td);
+  }
+
+  if (!out->thermal_valid) {
+    DIR *hd = opendir("/sys/class/hwmon");
+    if (hd) {
+      struct dirent *e;
+      while ((e = readdir(hd))) {
+        if (strncmp(e->d_name, "hwmon", 5) != 0)
+          continue;
+        char p[320], name[64] = {};
+        snprintf(p, sizeof(p), "/sys/class/hwmon/%s/name", e->d_name);
+        if (!hcall_read_str(p, name, sizeof(name)))
+          continue;
+        if (strcmp(name, "coretemp") != 0 && strcmp(name, "k10temp") != 0 &&
+            strcmp(name, "zenpower") != 0 && strcmp(name, "acpitz") != 0)
+          continue;
+        int64_t mc = 0;
+        snprintf(p, sizeof(p), "/sys/class/hwmon/%s/temp1_input", e->d_name);
+        if (hcall_read_i64(p, &mc) && mc > 0 && mc <= 150000) {
+          out->thermal_valid = 1;
+          out->thermal_temp_dk = mc_to_dk(mc);
+          out->thermal_crit_dk = 3732u;
+          out->thermal_passive_dk = 3632u;
+          if (out->thermal_zone_count < MIME_THERMAL_MAX_ZONES) {
+            MimeThermalZone *z = &out->thermal_zones[out->thermal_zone_count++];
+            memset(z, 0, sizeof(*z));
+            mime_strlcpy(z->name, name, sizeof(z->name));
+            z->temp_dk = out->thermal_temp_dk;
+            z->crit_dk = out->thermal_crit_dk;
+            z->passive_dk = out->thermal_passive_dk;
+            z->valid = 1;
+          }
+          break;
+        }
+      }
+      closedir(hd);
+    }
+  }
+}
+
+typedef struct LinuxHciDevStats {
+  uint32_t err_rx;
+  uint32_t err_tx;
+  uint32_t cmd_tx;
+  uint32_t evt_rx;
+  uint32_t acl_tx;
+  uint32_t acl_rx;
+  uint32_t sco_tx;
+  uint32_t sco_rx;
+  uint32_t byte_rx;
+  uint32_t byte_tx;
+} LinuxHciDevStats;
+
+typedef struct LinuxHciDevInfo {
+  uint16_t dev_id;
+  char name[8];
+  uint8_t bdaddr[6];
+  uint32_t flags;
+  uint8_t type;
+  uint8_t features[8];
+  uint32_t pkt_type;
+  uint32_t link_policy;
+  uint32_t link_mode;
+  uint16_t acl_mtu;
+  uint16_t acl_pkts;
+  uint16_t sco_mtu;
+  uint16_t sco_pkts;
+  LinuxHciDevStats stat;
+} LinuxHciDevInfo;
+
+typedef struct LinuxHciConnInfo {
+  uint16_t handle;
+  uint8_t bdaddr[6];
+  uint8_t type;
+  uint8_t out;
+  uint16_t state;
+  uint32_t link_mode;
+} LinuxHciConnInfo;
+
+typedef struct LinuxHciConnListReq {
+  uint16_t dev_id;
+  uint16_t conn_num;
+  LinuxHciConnInfo conn_info[MIME_BTH_MAX_DEVICES];
+} LinuxHciConnListReq;
+
+#define LINUX_AF_BLUETOOTH 31
+#define LINUX_BTPROTO_HCI 1
+#define LINUX_HCIGETDEVINFO _IOR('H', 211, int)
+#define LINUX_HCIGETCONNLIST _IOR('H', 212, int)
+
+static bool parse_bdaddr_str(const char *s, uint64_t *out)
+{
+  unsigned int b[6] = {};
+  if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x",
+             &b[5], &b[4], &b[3], &b[2], &b[1], &b[0]) != 6) {
+    return false;
+  }
+  uint64_t addr = 0;
+  for (int i = 5; i >= 0; i--) {
+    addr = (addr << 8) | (uint64_t)(b[i] & 0xFFu);
+  }
+  if (!addr) {
+    return false;
+  }
+  *out = addr;
+  return true;
+}
+
+static uint64_t bdaddr_bytes_to_u64(const uint8_t b[6])
+{
+  return (uint64_t)b[0] | ((uint64_t)b[1] << 8) | ((uint64_t)b[2] << 16) |
+         ((uint64_t)b[3] << 24) | ((uint64_t)b[4] << 32) |
+         ((uint64_t)b[5] << 40);
+}
+
+static uint16_t bth_mfg_from_usb_vid(unsigned int vid)
+{
+  switch (vid) {
+    case 0x8087u:
+    case 0x8086u:
+      return 0x0002u;
+    case 0x0BDAu:
+    case 0x10ECu:
+      return 0x005Du;
+    case 0x0E8Du:
+    case 0x14C3u:
+    case 0x0489u:
+    case 0x13D3u:
+      return 0x0046u;
+    case 0x0CF3u:
+    case 0x04CAu:
+    case 0x17CBu:
+    case 0x168Cu:
+      return 0x001Du;
+    case 0x0A5Cu:
+    case 0x14E4u:
+      return 0x000Fu;
+    case 0x05ACu:
+      return 0x004Cu;
+    case 0x0A12u:
+      return 0x000Au;
+    default:
+      return 0x0002u;
+  }
+}
+
+static void bth_add_or_update_device(
+  MimeBluetoothInfo *out, uint64_t addr, uint32_t cod, uint32_t flags,
+  uint16_t vid, uint16_t pid, const char *name)
+{
+  if (!addr) {
+    return;
+  }
+  for (uint8_t i = 0; i < out->device_count; i++) {
+    if (out->devices[i].address == addr) {
+      out->devices[i].flags |= flags;
+      if (cod && !out->devices[i].class_of_device) {
+        out->devices[i].class_of_device = cod;
+      }
+      if (vid && !out->devices[i].vendor_id) {
+        out->devices[i].vendor_id = vid;
+      }
+      if (pid && !out->devices[i].product_id) {
+        out->devices[i].product_id = pid;
+      }
+      if (name && name[0] && !out->devices[i].name[0]) {
+        mime_strlcpy(out->devices[i].name, name, sizeof(out->devices[i].name));
+      }
+      return;
+    }
+  }
+  if (out->device_count >= MIME_BTH_MAX_DEVICES) {
+    return;
+  }
+  MimeBluetoothDevice *d = &out->devices[out->device_count++];
+  memset(d, 0, sizeof(*d));
+  d->address = addr;
+  d->class_of_device = cod;
+  d->flags = flags;
+  d->vendor_id = vid;
+  d->product_id = pid;
+  if (name && name[0]) {
+    mime_strlcpy(d->name, name, sizeof(d->name));
+  }
+}
+
+static void query_host_bluetooth(MimeBluetoothInfo *out)
+{
+  memset(out, 0, sizeof(*out));
+  DIR *bd = opendir("/sys/class/bluetooth");
+  if (!bd) {
+    return;
+  }
+  char hci_name[32] = {};
+  uint16_t dev_id = 0;
+  struct dirent *e;
+  while ((e = readdir(bd))) {
+    if (strncmp(e->d_name, "hci", 3) != 0 || strchr(e->d_name, ':')) {
+      continue;
+    }
+    unsigned int id = 0;
+    if (sscanf(e->d_name, "hci%u", &id) == 1) {
+      mime_strlcpy(hci_name, e->d_name, sizeof(hci_name));
+      dev_id = (uint16_t)id;
+      if (id == 0) {
+        break;
+      }
+    }
+  }
+  closedir(bd);
+  if (!hci_name[0]) {
+    return;
+  }
+
+  out->flags = MIME_BTH_RADIO_PRESENT;
+  out->class_of_device = 0x0C010Cu;
+  out->manufacturer = 0x0002u;
+  out->lmp_version = 11u;
+  out->lmp_subversion = 0x2000u;
+  out->bt_major = 5u;
+  out->bt_minor = 2u;
+
+  char p[320], buf[128] = {};
+  snprintf(p, sizeof(p), "/sys/class/bluetooth/%s/device/../idVendor", hci_name);
+  if (hcall_read_str(p, buf, sizeof(buf))) {
+    unsigned int vid = (unsigned int)strtoul(buf, nullptr, 16);
+    if (vid) {
+      out->manufacturer = bth_mfg_from_usb_vid(vid);
+    }
+  }
+  snprintf(p, sizeof(p), "/sys/class/bluetooth/%s/device/../product", hci_name);
+  if (hcall_read_str(p, buf, sizeof(buf))) {
+    mime_strlcpy(out->name, buf, sizeof(out->name));
+  }
+  if (!out->name[0]) {
+    mime_strlcpy(out->name, "Generic Bluetooth Adapter", sizeof(out->name));
+  }
+
+  int fd = socket(LINUX_AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC,
+                  LINUX_BTPROTO_HCI);
+  if (fd >= 0) {
+    LinuxHciDevInfo di = {};
+    di.dev_id = dev_id;
+    if (ioctl(fd, LINUX_HCIGETDEVINFO, &di) == 0) {
+      out->address = bdaddr_bytes_to_u64(di.bdaddr);
+      if (di.flags & (1u << 0)) {
+        out->flags |= MIME_BTH_RADIO_POWERED;
+      }
+      if (di.flags & (1u << 3)) {
+        out->flags |= MIME_BTH_RADIO_CONNECTABLE;
+      }
+      if (di.flags & (1u << 4)) {
+        out->flags |= MIME_BTH_RADIO_DISCOVERABLE;
+      }
+      if (!(di.features[4] & 0x40u)) {
+        out->lmp_version = 4u;
+        out->bt_major = 2u;
+        out->bt_minor = 1u;
+      }
+    }
+    LinuxHciConnListReq cl = {};
+    cl.dev_id = dev_id;
+    cl.conn_num = MIME_BTH_MAX_DEVICES;
+    if (ioctl(fd, LINUX_HCIGETCONNLIST, &cl) == 0) {
+      uint16_t n = cl.conn_num < MIME_BTH_MAX_DEVICES ? cl.conn_num
+                                                      : MIME_BTH_MAX_DEVICES;
+      for (uint16_t i = 0; i < n; i++) {
+        uint64_t addr = bdaddr_bytes_to_u64(cl.conn_info[i].bdaddr);
+        bth_add_or_update_device(out, addr, 0,
+                                 MIME_BTH_DEV_CONNECTED |
+                                   MIME_BTH_DEV_REMEMBERED |
+                                   MIME_BTH_DEV_AUTHENTICATED,
+                                 0, 0, nullptr);
+      }
+    }
+    close(fd);
+  }
+
+  if (out->address) {
+    char adir[128];
+    snprintf(adir, sizeof(adir),
+             "/var/lib/bluetooth/%02X:%02X:%02X:%02X:%02X:%02X",
+             (unsigned)((out->address >> 40) & 0xFFu),
+             (unsigned)((out->address >> 32) & 0xFFu),
+             (unsigned)((out->address >> 24) & 0xFFu),
+             (unsigned)((out->address >> 16) & 0xFFu),
+             (unsigned)((out->address >> 8) & 0xFFu),
+             (unsigned)(out->address & 0xFFu));
+    DIR *pd = opendir(adir);
+    if (pd) {
+      while ((e = readdir(pd))) {
+        uint64_t daddr = 0;
+        if (!parse_bdaddr_str(e->d_name, &daddr)) {
+          continue;
+        }
+        char ipath[320];
+        snprintf(ipath, sizeof(ipath), "%s/%s/info", adir, e->d_name);
+        FILE *f = fopen(ipath, "r");
+        if (!f) {
+          continue;
+        }
+        char line[256], dname[64] = {};
+        uint32_t cod = 0;
+        uint32_t dflags = MIME_BTH_DEV_REMEMBERED;
+        uint16_t vid = 0, pid = 0;
+        while (fgets(line, sizeof(line), f)) {
+          line[strcspn(line, "\r\n")] = 0;
+          if (strncmp(line, "Name=", 5) == 0) {
+            mime_strlcpy(dname, line + 5, sizeof(dname));
+          }
+          else if (strncmp(line, "Class=", 6) == 0) {
+            cod = (uint32_t)strtoul(line + 6, nullptr, 0);
+          }
+          else if (strcmp(line, "Paired=true") == 0 ||
+                   strcmp(line, "Trusted=true") == 0) {
+            dflags |= MIME_BTH_DEV_AUTHENTICATED;
+          }
+          else if (strncmp(line, "Modalias=", 9) == 0) {
+            unsigned int v = 0, pr = 0;
+            const char *vp = strstr(line, ":v");
+            if (vp && sscanf(vp, ":v%4xp%4x", &v, &pr) == 2) {
+              vid = (uint16_t)v;
+              pid = (uint16_t)pr;
+            }
+          }
+        }
+        fclose(f);
+        bth_add_or_update_device(out, daddr, cod, dflags, vid, pid, dname);
+      }
+      closedir(pd);
+    }
+  }
+
+  DIR *hd = opendir("/sys/bus/hid/devices");
+  if (hd) {
+    while ((e = readdir(hd))) {
+      unsigned int bus = 0, vid = 0, pid = 0;
+      if (sscanf(e->d_name, "%4x:%4x:%4x.", &bus, &vid, &pid) != 3 ||
+          bus != MIME_HID_BUS_BLUETOOTH) {
+        continue;
+      }
+      char upath[256];
+      snprintf(upath, sizeof(upath), "/sys/bus/hid/devices/%s/uevent",
+               e->d_name);
+      FILE *uf = fopen(upath, "r");
+      if (!uf) {
+        continue;
+      }
+      char line[256], dname[64] = {}, uniq[64] = {};
+      while (fgets(line, sizeof(line), uf)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (strncmp(line, "HID_NAME=", 9) == 0) {
+          mime_strlcpy(dname, line + 9, sizeof(dname));
+        }
+        else if (strncmp(line, "HID_UNIQ=", 9) == 0) {
+          mime_strlcpy(uniq, line + 9, sizeof(uniq));
+        }
+      }
+      fclose(uf);
+      uint64_t daddr = 0;
+      if (parse_bdaddr_str(uniq, &daddr)) {
+        bth_add_or_update_device(out, daddr, 0x002540u,
+                                 MIME_BTH_DEV_CONNECTED |
+                                   MIME_BTH_DEV_REMEMBERED |
+                                   MIME_BTH_DEV_AUTHENTICATED,
+                                 (uint16_t)vid, (uint16_t)pid, dname);
+      }
+    }
+    closedir(hd);
+  }
+}
+#endif
+
+static uint64_t power_thermal_hcall(
+  MimeVm *vm, uint64_t arg1, uint64_t arg2, uint64_t op, uint64_t *value)
+{
+  if (op == MIME_POWER_OP_SET_BACKLIGHT) {
+#ifdef __linux__
+    return set_host_backlight(arg1, value);
+#else
+    (void)vm;
+    (void)arg1;
+    (void)arg2;
+    (void)value;
+    return MIME_HC_STATUS_UNSUPPORTED;
+#endif
+  }
+  if (op != MIME_POWER_OP_QUERY) {
+    return MIME_HC_STATUS_INVALID;
+  }
+  uint64_t pa = arg1;
+  uint64_t size = arg2;
+  if (size < sizeof(MimePowerThermal))
+    return MIME_HC_STATUS_INVALID;
+  void *dst = mime_vm_phys_write(vm, pa, sizeof(MimePowerThermal));
+  if (!dst)
+    return MIME_HC_STATUS_INVALID;
+  MimePowerThermal out = {};
+#ifdef __linux__
+  query_host_power_thermal(&out);
+#else
+  if (vm->boot) {
+    out.ac_online = vm->boot->host_ac_online;
+    out.battery_present = vm->boot->host_battery_present;
+    out.battery_charging = vm->boot->host_battery_charging;
+    out.battery_discharging =
+      (out.battery_present && !out.ac_online && !out.battery_charging) ? 1 : 0;
+    out.battery_design_mwh = vm->boot->host_battery_design_mwh;
+    out.battery_full_mwh = vm->boot->host_battery_full_mwh;
+    out.battery_now_mwh = vm->boot->host_battery_now_mwh;
+    out.battery_voltage_mv = vm->boot->host_battery_voltage_mv;
+    out.battery_rate_mw = vm->boot->host_battery_rate_mw;
+    out.lid_present = vm->boot->host_lid_present;
+    out.lid_open = out.lid_present;
+    out.backlight_present = vm->boot->host_backlight_present;
+    out.backlight_level = vm->boot->host_backlight_level;
+    out.backlight_max = vm->boot->host_backlight_max;
+  }
+#endif
+  memcpy(dst, &out, sizeof(out));
+  *value = sizeof(out);
+  return MIME_HC_STATUS_OK;
+}
+
+static uint64_t bluetooth_hcall(
+  MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *value)
+{
+  if (size < sizeof(MimeBluetoothInfo)) {
+    return MIME_HC_STATUS_INVALID;
+  }
+  void *dst = mime_vm_phys_write(vm, pa, sizeof(MimeBluetoothInfo));
+  if (!dst) {
+    return MIME_HC_STATUS_INVALID;
+  }
+  MimeBluetoothInfo out = {};
+#ifdef __linux__
+  query_host_bluetooth(&out);
+#endif
+  memcpy(dst, &out, sizeof(out));
+  *value = sizeof(out);
+  return MIME_HC_STATUS_OK;
 }
 
 void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
@@ -635,6 +1742,7 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
         }
         value = mime_ui_get_monitors(dst, (uint32_t)capacity);
         normalize_monitor_names(dst, (uint32_t)value);
+        populate_monitor_gpu_index(vm, dst, (uint32_t)value);
         break;
     }
     case MIME_HC_GPU_OPEN:
@@ -691,11 +1799,11 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
     case MIME_HC_TPM: {
         uint64_t op = regs[1];
         if (op == MIME_TPM_OP_PRESENT) {
-            value = vm->tpm_fd >= 0 ? 1 : 0;
+            value = tpm_available(vm) ? 1 : 0;
             break;
         }
         if (op == MIME_TPM_OP_SUBMIT) {
-            if (vm->tpm_fd < 0) {
+            if (!tpm_available(vm)) {
                 status = MIME_HC_STATUS_UNSUPPORTED;
                 break;
             }
@@ -743,6 +1851,16 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
 #else
         status = MIME_HC_STATUS_UNSUPPORTED;
 #endif
+        break;
+    case MIME_HC_EFI_NVRAM:
+        status = efi_nvram_hcall(vm, regs[1], regs[2], regs[3], regs[4],
+                                 regs[5], &value);
+        break;
+    case MIME_HC_POWER_THERMAL:
+        status = power_thermal_hcall(vm, regs[1], regs[2], regs[3], &value);
+        break;
+    case MIME_HC_BLUETOOTH:
+        status = bluetooth_hcall(vm, regs[1], regs[2], &value);
         break;
     case MIME_HC_CAMERA_CONTROL:
         status = mime_camera_control(vm, regs[1]);
@@ -1235,11 +2353,12 @@ enum {
 typedef struct TpmTisState {
   const MimeVm *owner;
   bool active;
-  uint8_t access;
+  int active_loc;
+  uint8_t access[5];
   uint8_t rid;
-  uint8_t int_vector;
-  uint32_t int_enable;
-  uint32_t int_status;
+  uint8_t int_vector[5];
+  uint32_t int_enable[5];
+  uint32_t int_status[5];
   uint32_t intf_cap;
   uint32_t intf_id;
   uint32_t did_vid;
@@ -1253,16 +2372,9 @@ typedef struct TpmTisState {
 
 static TpmTisState g_tpm_tis;
 
-static uint16_t tpm_fallback_vid(void) {
-#if defined(__x86_64__)
-  uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
-  __asm__ volatile("cpuid"
-                   : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                   : "a"(0u), "c"(0u));
-  if (ebx == 0x68747541u)
-    return 0x1022u;
-#endif
-  return 0x8086u;
+static uint16_t tpm_fallback_vid(const MimeVm *vm)
+{
+  return (vm && vm->hv_is_amd) ? 0x1022u : 0x8086u;
 }
 
 static void acpi_table_checksum(uint8_t *tbl, uint32_t len)
@@ -1274,6 +2386,11 @@ static void acpi_table_checksum(uint8_t *tbl, uint32_t len)
   for (uint32_t i = 0; i < len; i++)
     sum = (uint8_t)(sum + tbl[i]);
   tbl[9] = (uint8_t)(0 - sum);
+}
+
+static bool tpm_available(const MimeVm *vm)
+{
+  return vm && vm->tpm_fd >= 0;
 }
 
 static bool tpm_get_prop(MimeVm *vm, uint32_t prop, uint8_t out[4])
@@ -1332,8 +2449,53 @@ void mime_tpm_crb_init(MimeVm *vm) {
       }
     }
   }
-  if (vm->tpm_fd < 0 && !has_acpi)
+  if (!tpm_available(vm)) {
+    if (has_acpi && vm->boot && vm->boot->firmware_phys &&
+        vm->boot->firmware_size >= sizeof(MimeFirmware)) {
+      MimeFirmware *fw = (MimeFirmware *)(vm->ram + MIME_LAYOUT_FIRMWARE);
+      if (fw->magic == MIME_FIRMWARE_MAGIC) {
+        uint64_t stripped_pa = 0;
+        for (uint32_t i = 0; i < fw->count; i++) {
+          if (fw->tables[i].signature == 0x324D5054u) {
+            stripped_pa = MIME_FIRMWARE_PHYS_BASE + fw->tables[i].offset;
+            if (i + 1u < fw->count) {
+              memmove(&fw->tables[i], &fw->tables[i + 1u],
+                      (fw->count - i - 1u) * sizeof(MimeFirmwareTable));
+            }
+            fw->count--;
+            break;
+          }
+        }
+        if (stripped_pa) {
+          for (uint32_t i = 0; i < fw->count; i++) {
+            MimeFirmwareTable *xt = &fw->tables[i];
+            if (xt->signature != 0x54445358u || xt->length < 44u ||
+                (uint64_t)xt->offset + xt->length > vm->boot->firmware_size)
+              continue;
+            uint8_t *xsdt = (uint8_t *)fw + xt->offset;
+            uint32_t xlen = xt->length;
+            uint32_t wpos = 36u;
+            for (uint32_t rpos = 36u; rpos + 8u <= xlen; rpos += 8u) {
+              uint64_t pa = 0;
+              memcpy(&pa, xsdt + rpos, sizeof(pa));
+              if (pa == stripped_pa)
+                continue;
+              if (wpos != rpos)
+                memcpy(xsdt + wpos, &pa, sizeof(pa));
+              wpos += 8u;
+            }
+            if (wpos < xlen) {
+              memset(xsdt + wpos, 0, xlen - wpos);
+              memcpy(xsdt + 4u, &wpos, sizeof(wpos));
+              xt->length = wpos;
+              acpi_table_checksum(xsdt, wpos);
+            }
+          }
+        }
+      }
+    }
     return;
+  }
   bool is_tis = has_acpi
                     ? (start_method == 6u)
                     : (vm->boot && vm->boot->host_tpm_interface == 1u);
@@ -1348,42 +2510,71 @@ void mime_tpm_crb_init(MimeVm *vm) {
         (acpi_ca & 0xFFFull) < 0xF00ull) {
       crb->ctrl_area = acpi_ca;
       crb->base = acpi_ca & ~0xFFFull;
+      if (start_method == 2u || start_method == 8u) {
+        uint32_t sm7 = 7u;
+        memcpy(acpi_tbl + 48, &sm7, sizeof(sm7));
+        acpi_table_checksum(acpi_tbl, acpi_len);
+      }
     }
     else {
       uint64_t fixed = 0xFED40040ull;
       memcpy(acpi_tbl + 40, &fixed, sizeof(fixed));
+      if (start_method == 2u || start_method == 8u) {
+        uint32_t sm7 = 7u;
+        memcpy(acpi_tbl + 48, &sm7, sizeof(sm7));
+      }
       acpi_table_checksum(acpi_tbl, acpi_len);
     }
   }
   uint16_t vid = 0u;
   uint16_t did = 0x0001u;
-  if (vm->tpm_fd >= 0) {
+  if (tpm_available(vm)) {
     uint8_t prop[4];
-    if (tpm_get_prop(vm, 0x00000105u, prop))
+    if (tpm_get_prop(vm, 0x00000105u, prop)) {
       vid = tpm_vendor_vid(prop);
+    }
     if (tpm_get_prop(vm, 0x0000010Au, prop)) {
       uint16_t vdid = (uint16_t)((uint16_t)prop[2] << 8 | prop[3]);
-      if (vdid)
+      if (vdid) {
         did = vdid;
+      }
+    }
+    if (vm->boot) {
+      uint32_t imp_rev = 0u;
+      if (tpm_get_prop(vm, 0x0000010Bu, prop)) {
+        imp_rev = tpm_be32(prop);
+      }
+      if (!imp_rev && tpm_get_prop(vm, 0x00000102u, prop)) {
+        imp_rev = tpm_be32(prop);
+      }
+      vm->boot->host_tpm_imp_rev = imp_rev;
     }
   }
   if (!vid)
-    vid = tpm_fallback_vid();
+    vid = tpm_fallback_vid(vm);
   crb->intf_id = is_tis ? 0x00002100u : 0x00005911u;
   crb->intf_id_hi = ((uint32_t)did << 16) | (uint32_t)vid;
   crb->active_loc = 0u;
   crb->loc_state = 0x83u;
   crb->loc_sts[0] = 0x01u;
   crb->ctrl_sts = 0x02u;
-  crb->cmd_size = sizeof(crb->data);
+  uint32_t ca_page_off = (uint32_t)(crb->ctrl_area & 0xFFFull);
+  uint32_t ca_room =
+    (ca_page_off + 0x40u < 0x1000u) ? (0x1000u - ca_page_off - 0x40u) : 0x40u;
+  uint32_t crb_buf_sz =
+    (uint32_t)MIME_MIN((uint64_t)sizeof(crb->data), (uint64_t)ca_room);
+  crb->cmd_size = crb_buf_sz;
   crb->cmd_addr = crb->ctrl_area + 0x40ull;
-  crb->rsp_size = sizeof(crb->data);
+  crb->rsp_size = crb_buf_sz;
   crb->rsp_addr = crb->ctrl_area + 0x40ull;
   crb->initialized = true;
   if (is_tis) {
     g_tpm_tis.owner = vm;
     g_tpm_tis.active = true;
-    g_tpm_tis.access = 0x81u;
+    g_tpm_tis.active_loc = -1;
+    for (int l = 0; l < 5; l++) {
+      g_tpm_tis.access[l] = 0x81u;
+    }
     g_tpm_tis.rid = 0x01u;
     g_tpm_tis.intf_cap = 0x30000514u;
     g_tpm_tis.intf_id = 0x00002100u;
@@ -1399,10 +2590,19 @@ static bool crb_loc_active(const MimeTpmCrb *crb, uint32_t loc)
 
 static void crb_set_loc_addrs(MimeTpmCrb *crb, uint32_t loc)
 {
-  uint64_t buf_addr =
-      (loc == 0u && (crb->ctrl_area & 0xFFFull) != 0x40ull)
-          ? crb->ctrl_area + 0x40ull
-          : crb->base + (uint64_t)loc * 0x1000ull + 0x80ull;
+  bool custom_loc0 = (loc == 0u && (crb->ctrl_area & 0xFFFull) != 0x40ull);
+  uint64_t buf_addr = custom_loc0
+                        ? crb->ctrl_area + 0x40ull
+                        : crb->base + (uint64_t)loc * 0x1000ull + 0x80ull;
+  uint32_t buf_sz = (uint32_t)sizeof(crb->data);
+  if (custom_loc0) {
+    uint32_t page_off = (uint32_t)(crb->ctrl_area & 0xFFFull);
+    uint32_t room =
+      (page_off + 0x40u < 0x1000u) ? (0x1000u - page_off - 0x40u) : 0x40u;
+    buf_sz = (uint32_t)MIME_MIN((uint64_t)sizeof(crb->data), (uint64_t)room);
+  }
+  crb->cmd_size = buf_sz;
+  crb->rsp_size = buf_sz;
   crb->cmd_addr = buf_addr;
   crb->rsp_addr = buf_addr;
 }
@@ -1451,21 +2651,26 @@ static uint32_t crb_read32(const MimeTpmCrb *crb, uint32_t loc, uint32_t reg)
   }
 }
 
-static bool crb_data_offset(const MimeTpmCrb *crb, uint64_t addr, size_t len,
-                            size_t *off_out) {
-  if (len > sizeof(crb->data))
+static bool crb_data_offset(
+  const MimeTpmCrb *crb, uint64_t addr, size_t len, size_t *off_out)
+{
+  if (len > sizeof(crb->data)) {
     return false;
+  }
   uint64_t loc_off = (uint64_t)crb->active_loc * 0x1000ull;
+  bool custom_ca = (crb->ctrl_area & 0xFFFull) != 0x40ull;
   uint64_t bases[5] = {
-    crb->base + loc_off + 0x80ull,
-    crb->base + 0x80ull,
-    (crb->ctrl_area & 0xFFFull) != 0x40ull ? crb->ctrl_area + 0x40ull : 0ull,
+    custom_ca ? crb->ctrl_area + 0x40ull : crb->base + loc_off + 0x80ull,
+    custom_ca ? (crb->active_loc ? crb->base + loc_off + 0x80ull : 0ull)
+              : crb->base + 0x80ull,
     crb->base != 0xFED40000ull ? 0xFED40080ull + loc_off : 0ull,
     crb->base != 0xFED40000ull ? 0xFED40080ull : 0ull,
+    0ull,
   };
   for (int i = 0; i < 5; i++) {
-    if (!bases[i])
+    if (!bases[i]) {
       continue;
+    }
     if (addr >= bases[i] && addr - bases[i] <= sizeof(crb->data) - len) {
       *off_out = (size_t)(addr - bases[i]);
       return true;
@@ -1617,10 +2822,11 @@ static void crb_write32(MimeVm *vm, MimeTpmCrb *crb, uint32_t loc,
   }
 }
 
-static uint32_t tis_sts_value(const TpmTisState *tis) {
+static uint32_t tis_sts_value(const TpmTisState *tis, uint32_t loc)
+{
   uint8_t low = 0x04u;
   uint16_t burst = 0;
-  if (tis->access & 0x20u) {
+  if (loc < 5u && tis->active_loc == (int)loc && (tis->access[loc] & 0x20u)) {
     low |= 0x80u;
     switch (tis->state) {
       case TIS_STATE_READY:
@@ -1683,20 +2889,22 @@ static void tis_submit(MimeVm *vm, TpmTisState *tis) {
   tis->state = TIS_STATE_COMPLETION;
 }
 
-static uint32_t tis_read_reg32(const TpmTisState *tis, uint32_t reg) {
+static uint32_t tis_read_reg32(
+  const TpmTisState *tis, uint32_t loc, uint32_t reg)
+{
   switch (reg) {
     case 0x000u:
-      return tis->access;
+      return loc < 5u ? tis->access[loc] : 0x81u;
     case 0x008u:
-      return tis->int_enable;
+      return loc < 5u ? tis->int_enable[loc] : 0u;
     case 0x00Cu:
-      return tis->int_vector;
+      return loc < 5u ? tis->int_vector[loc] : 0u;
     case 0x010u:
-      return tis->int_status;
+      return loc < 5u ? tis->int_status[loc] : 0u;
     case 0x014u:
       return tis->intf_cap;
     case 0x018u:
-      return tis_sts_value(tis);
+      return tis_sts_value(tis, loc);
     case 0x030u:
       return tis->intf_id;
     case 0xF00u:
@@ -1708,37 +2916,67 @@ static uint32_t tis_read_reg32(const TpmTisState *tis, uint32_t reg) {
   }
 }
 
-static void tis_write_byte(MimeVm *vm, TpmTisState *tis, uint32_t p,
-                           uint8_t val) {
+static void tis_write_byte(
+  MimeVm *vm, TpmTisState *tis, uint32_t loc, uint32_t p, uint8_t val)
+{
+  if (loc >= 5u) {
+    return;
+  }
   if (p == 0x000u) {
     if (val & 0x20u) {
-      tis->access &= ~0x20u;
-      tis->state = TIS_STATE_IDLE;
-      tis->tx_len = 0;
-      tis->rx_len = 0;
-      tis->rx_pos = 0;
+      if (tis->active_loc == (int)loc) {
+        tis->access[loc] &= ~0x20u;
+        tis->active_loc = -1;
+        tis->state = TIS_STATE_IDLE;
+        tis->tx_len = 0;
+        tis->rx_len = 0;
+        tis->rx_pos = 0;
+      }
     }
-    if (val & 0x10u)
-      tis->access &= ~0x10u;
-    if (val & 0x0Au) {
-      tis->access |= 0x20u;
-      tis->state = TIS_STATE_IDLE;
+    if (val & 0x10u) {
+      tis->access[loc] &= ~0x10u;
     }
-    tis->access |= 0x81u;
+    if (val & 0x08u) {
+      if (tis->active_loc < 0 || loc > (uint32_t)tis->active_loc) {
+        if (tis->active_loc >= 0) {
+          tis->access[tis->active_loc] &= ~0x20u;
+          tis->access[tis->active_loc] |= 0x10u;
+        }
+        tis->active_loc = (int)loc;
+        tis->access[loc] |= 0x20u;
+        tis->state = TIS_STATE_IDLE;
+        tis->tx_len = 0;
+        tis->rx_len = 0;
+        tis->rx_pos = 0;
+      }
+    }
+    else if (val & 0x02u) {
+      if (tis->active_loc < 0 || tis->active_loc == (int)loc) {
+        tis->active_loc = (int)loc;
+        tis->access[loc] |= 0x20u;
+        if (tis->state == TIS_STATE_IDLE) {
+          tis->tx_len = 0;
+          tis->rx_len = 0;
+          tis->rx_pos = 0;
+        }
+      }
+    }
+    tis->access[loc] |= 0x81u;
   }
   else if (p >= 0x008u && p < 0x00Cu) {
     uint32_t shift = (p - 0x008u) * 8u;
-    tis->int_enable = (tis->int_enable & ~(0xFFu << shift)) |
-                      ((uint32_t)val << shift);
+    tis->int_enable[loc] = (tis->int_enable[loc] & ~(0xFFu << shift)) |
+                           ((uint32_t)val << shift);
   }
   else if (p == 0x00Cu) {
-    tis->int_vector = val & 0x0Fu;
+    tis->int_vector[loc] = val & 0x0Fu;
   }
   else if (p >= 0x010u && p < 0x014u) {
     uint32_t shift = (p - 0x010u) * 8u;
-    tis->int_status &= ~((uint32_t)val << shift);
+    tis->int_status[loc] &= ~((uint32_t)val << shift);
   }
-  else if (p == 0x018u && (tis->access & 0x20u)) {
+  else if (p == 0x018u && tis->active_loc == (int)loc &&
+           (tis->access[loc] & 0x20u)) {
     if (val & 0x40u) {
       tis->state = TIS_STATE_READY;
       tis->tx_len = 0;
@@ -1754,7 +2992,8 @@ static void tis_write_byte(MimeVm *vm, TpmTisState *tis, uint32_t p,
         tis->rx_pos = 0;
     }
   }
-  else if (p == 0x01Bu && (tis->access & 0x20u)) {
+  else if (p == 0x01Bu && tis->active_loc == (int)loc &&
+           (tis->access[loc] & 0x20u)) {
     if (val & 0x01u) {
       tis->state = TIS_STATE_READY;
       tis->tx_len = 0;
@@ -1765,38 +3004,22 @@ static void tis_write_byte(MimeVm *vm, TpmTisState *tis, uint32_t p,
 }
 
 static bool tis_mmio(MimeVm *vm, TpmTisState *tis, uint64_t off, uint32_t len,
-                     bool is_write, uint8_t *data) {
-  if (off >= 0x1000ull) {
+                     bool is_write, uint8_t *data)
+{
+  uint32_t loc = (uint32_t)(off >> 12);
+  uint32_t lo = (uint32_t)(off & 0xFFFull);
+  if (loc >= 5u || lo + len > 0x1000u) {
     if (!is_write) {
       memset(data, 0, len);
-      uint32_t lo = (uint32_t)(off & 0xFFFull);
-      uint32_t reg = lo & ~3u;
-      uint32_t v = 0;
-      if (reg == 0x000u)
-        v = 0x81u;
-      else if (reg == 0x014u)
-        v = tis->intf_cap;
-      else if (reg == 0x030u)
-        v = tis->intf_id;
-      else if (reg == 0xF00u)
-        v = tis->did_vid;
-      else if (reg == 0xF04u)
-        v = tis->rid;
-      for (uint32_t i = 0; i < len; i++) {
-        uint32_t p = (lo + i) & 0xFFFu;
-        if ((p & ~3u) == reg)
-          data[i] = (uint8_t)(v >> ((p & 3u) * 8u));
-      }
     }
     return true;
   }
-  bool is_fifo = (off >= 0x24ull && off <= 0x27ull) ||
-                 (off >= 0x80ull && off <= 0x83ull);
+  bool is_fifo = (lo >= 0x24u && lo <= 0x27u) || (lo >= 0x80u && lo <= 0x83u);
   if (is_fifo) {
+    bool active = tis->active_loc == (int)loc && (tis->access[loc] & 0x20u);
     if (is_write) {
-      if ((tis->access & 0x20u) &&
-          (tis->state == TIS_STATE_READY ||
-           tis->state == TIS_STATE_RECEPTION)) {
+      if (active && (tis->state == TIS_STATE_READY ||
+                     tis->state == TIS_STATE_RECEPTION)) {
         tis->state = TIS_STATE_RECEPTION;
         uint32_t room = (uint32_t)sizeof(tis->tx_buf) - tis->tx_len;
         uint32_t take = len < room ? len : room;
@@ -1808,7 +3031,7 @@ static bool tis_mmio(MimeVm *vm, TpmTisState *tis, uint64_t off, uint32_t len,
     }
     else {
       memset(data, 0, len);
-      if ((tis->access & 0x20u) && tis->state == TIS_STATE_COMPLETION &&
+      if (active && tis->state == TIS_STATE_COMPLETION &&
           tis->rx_pos < tis->rx_len) {
         uint32_t avail = tis->rx_len - tis->rx_pos;
         uint32_t take = len < avail ? len : avail;
@@ -1821,15 +3044,16 @@ static bool tis_mmio(MimeVm *vm, TpmTisState *tis, uint64_t off, uint32_t len,
   if (!is_write) {
     memset(data, 0, len);
     for (uint32_t i = 0; i < len; i++) {
-      uint32_t p = (uint32_t)(off + i);
+      uint32_t p = lo + i;
       uint32_t reg = p & ~3u;
       uint32_t shift = (p & 3u) * 8u;
-      data[i] = (uint8_t)(tis_read_reg32(tis, reg) >> shift);
+      data[i] = (uint8_t)(tis_read_reg32(tis, loc, reg) >> shift);
     }
   }
   else {
-    for (uint32_t i = 0; i < len; i++)
-      tis_write_byte(vm, tis, (uint32_t)(off + i), data[i]);
+    for (uint32_t i = 0; i < len; i++) {
+      tis_write_byte(vm, tis, loc, lo + i, data[i]);
+    }
   }
   return true;
 }
@@ -1850,16 +3074,52 @@ bool mime_tpm_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool is_write,
   }
   uint64_t off = 0;
   bool hit = false;
-  if ((crb->ctrl_area & 0xFFFull) != 0x40ull &&
-      addr >= crb->ctrl_area && addr + len <= crb->ctrl_area + 0xFC0ull) {
-    off = 0x40ull + (addr - crb->ctrl_area);
-    hit = true;
+  bool custom_ca = (crb->ctrl_area & 0xFFFull) != 0x40ull;
+  if (custom_ca) {
+    uint64_t data_base = crb->ctrl_area + 0x40ull;
+    uint32_t data_cap = crb->cmd_size;
+    if (data_cap > sizeof(crb->data)) {
+      data_cap = (uint32_t)sizeof(crb->data);
+    }
+    if (addr >= data_base && addr + len <= data_base + data_cap) {
+      pthread_mutex_lock(&vm->tpm_lock);
+      if (crb_loc_active(crb, 0u)) {
+        uint64_t doff = addr - data_base;
+        if (is_write) {
+          memcpy(crb->data + doff, data, len);
+        }
+        else {
+          memcpy(data, crb->data + doff, len);
+        }
+      }
+      else if (!is_write) {
+        memset(data, 0, len);
+      }
+      pthread_mutex_unlock(&vm->tpm_lock);
+      return true;
+    }
+    if (addr >= crb->ctrl_area && addr + len <= crb->ctrl_area + 0x40ull) {
+      off = 0x40ull + (addr - crb->ctrl_area);
+      hit = true;
+    }
+    else if (addr >= crb->base && addr + len <= crb->base + 0x1000ull) {
+      if (addr - crb->base < 0x40ull && addr + len <= crb->ctrl_area) {
+        off = addr - crb->base;
+        hit = true;
+      }
+      else {
+        if (!is_write) {
+          memset(data, 0, len);
+        }
+        return true;
+      }
+    }
   }
-  else if (addr >= crb->base && addr + len <= crb->base + 0x5000ull) {
+  if (!hit && addr >= crb->base && addr + len <= crb->base + 0x5000ull) {
     off = addr - crb->base;
     hit = true;
   }
-  else if (crb->base != 0xFED40000ull && addr >= 0xFED40000ull &&
+  else if (!hit && crb->base != 0xFED40000ull && addr >= 0xFED40000ull &&
            addr + len <= 0xFED45000ull) {
     off = addr - 0xFED40000ull;
     hit = true;
@@ -1945,40 +3205,164 @@ static void ioapic_add(MimeVm *vm, uint64_t base, uint32_t id)
     vm->ioapic_redir[idx][r] = (r & 1u) ? 0u : 0x00010000u;
 }
 
+#define IOMMU_MAX_UNITS 16u
+#define IOMMU_UNIT_STRIDE 0xA000ull
+#ifdef __x86_64__
+#define IOMMU_TABLE_OFFSET 0x510000ull
+_Static_assert(MIME_LAYOUT_FIRMWARE + MIME_FIRMWARE_MAX <= IOMMU_TABLE_OFFSET,
+               "iommu tables overlap firmware");
+_Static_assert(IOMMU_TABLE_OFFSET + IOMMU_MAX_UNITS * IOMMU_UNIT_STRIDE <=
+                 MIME_LAYOUT_KERNEL,
+               "iommu tables overlap kernel");
+#endif
+
+typedef struct IommuTableState {
+  const MimeVm *owner;
+  uint32_t count;
+  uint64_t bases[IOMMU_MAX_UNITS];
+  uint64_t table_pa[IOMMU_MAX_UNITS];
+  bool is_amd[IOMMU_MAX_UNITS];
+} IommuTableState;
+
+static IommuTableState g_iommu;
+
+static struct {
+  const MimeVm *owner;
+  uint64_t addr;
+} g_pm_tmr_mmio;
+
+static uint32_t pm_tmr_read32(const MimeVm *vm)
+{
+  uint64_t now = mime_now_ns();
+  uint64_t ns = now > vm->pm_tmr_start_ns ? now - vm->pm_tmr_start_ns : 0ull;
+  uint64_t ticks = (uint64_t)(((__uint128_t)ns * 3579545ull) / 1000000000ull);
+  return vm->pm_tmr_32bit ? (uint32_t)ticks : (uint32_t)(ticks & 0x00FFFFFFu);
+}
+
+static uint64_t iommu_init_tables(MimeVm *vm, uint32_t idx, bool is_amd)
+{
+#ifdef __x86_64__
+  uint64_t off = IOMMU_TABLE_OFFSET + (uint64_t)idx * IOMMU_UNIT_STRIDE;
+  if (!vm->ram || off + IOMMU_UNIT_STRIDE > vm->ram_size) {
+    return 0ull;
+  }
+  uint64_t base_pa = MIME_RAM_BASE + off;
+  uint8_t *mem = vm->ram + off;
+  memset(mem, 0, IOMMU_UNIT_STRIDE);
+  if (is_amd) {
+    uint64_t dte0 = 1ull | (1ull << 61) | (1ull << 62);
+    for (uint32_t d = 0; d < 1024u; d++) {
+      memcpy(mem + (size_t)d * 32u, &dte0, sizeof(dte0));
+    }
+  }
+  else {
+    uint64_t ctx_pa = base_pa + 0x1000ull;
+    uint64_t root_lo = ctx_pa | 1ull;
+    for (uint32_t b = 0; b < 256u; b++) {
+      memcpy(mem + (size_t)b * 16u, &root_lo, sizeof(root_lo));
+    }
+    uint64_t ctx_lo = 0x09ull;
+    uint64_t ctx_hi = (1ull << 8) | 2ull;
+    uint8_t *ctx = mem + 0x1000u;
+    for (uint32_t df = 0; df < 256u; df++) {
+      memcpy(ctx + (size_t)df * 16u, &ctx_lo, sizeof(ctx_lo));
+      memcpy(ctx + (size_t)df * 16u + 8u, &ctx_hi, sizeof(ctx_hi));
+    }
+  }
+  return base_pa;
+#else
+  (void)vm;
+  (void)idx;
+  (void)is_amd;
+  return 0ull;
+#endif
+}
+
 static void iommu_add(MimeVm *vm, uint64_t base, bool is_amd)
 {
   uint64_t span = is_amd ? 0x4000ull : 0x1000ull;
-  if (base < 0x100000ull || base > MIME_RAM_BASE - span ||
-      (base & 0xFFFull) != 0)
+  if (base < 0x100000ull || base > UINT64_MAX - span ||
+      (base & 0xFFFull) != 0) {
     return;
-  if (vm->iommu_count >= 4)
-    return;
-  for (uint32_t i = 0; i < vm->iommu_count; i++) {
-    if (vm->iommu_bases[i] == base)
-      return;
   }
-  uint32_t idx = vm->iommu_count++;
-  vm->iommu_bases[idx] = base;
-  vm->iommu_is_amd[idx] = is_amd;
+  uint64_t ram_end = MIME_RAM_BASE + vm->ram_size;
+  if (base < ram_end && base + span > MIME_RAM_BASE) {
+    return;
+  }
+  if (base < MIME_WINDOW_BASE + MIME_WINDOW_SIZE &&
+      base + span > MIME_WINDOW_BASE) {
+    return;
+  }
+  if (g_iommu.owner != vm) {
+    memset(&g_iommu, 0, sizeof(g_iommu));
+    g_iommu.owner = vm;
+  }
+  if (g_iommu.count >= IOMMU_MAX_UNITS) {
+    return;
+  }
+  for (uint32_t i = 0; i < g_iommu.count; i++) {
+    if (g_iommu.bases[i] == base) {
+      return;
+    }
+  }
+  uint32_t idx = g_iommu.count++;
+  g_iommu.bases[idx] = base;
+  g_iommu.is_amd[idx] = is_amd;
+  g_iommu.table_pa[idx] = iommu_init_tables(vm, idx, is_amd);
+  if (vm->iommu_count < 4u) {
+    uint32_t vidx = vm->iommu_count++;
+    vm->iommu_bases[vidx] = base;
+    vm->iommu_is_amd[vidx] = is_amd;
+  }
 }
 
-void mime_platform_timers_init(MimeVm *vm)
+static uint32_t detect_hpet_period_fs(const MimeVm *vm)
 {
-  uint16_t vendor_id = 0x8086u;
+  uint32_t period_fs = 69841279u;
+  if (vm->hv_is_amd) {
+    return period_fs;
+  }
 #if defined(__x86_64__)
   uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
   __asm__ volatile("cpuid"
                    : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
                    : "a"(0u), "c"(0u));
-  if (ebx == 0x68747541u)
-    vendor_id = 0x1022u;
+  if (eax >= 0x15u) {
+    uint32_t a15 = 0, b15 = 0, c15 = 0, d15 = 0;
+    __asm__ volatile("cpuid"
+                     : "=a"(a15), "=b"(b15), "=c"(c15), "=d"(d15)
+                     : "a"(0x15u), "c"(0u));
+    if (c15 == 24000000u) {
+      period_fs = 41666667u;
+    }
+    else if (c15 == 19200000u || c15 == 38400000u) {
+      period_fs = 52083333u;
+    }
+    else if (c15 >= 10000000u && c15 <= 100000000u) {
+      period_fs = (uint32_t)((1000000000000000ull + c15 / 2u) / c15);
+    }
+    else if (a15 && b15) {
+      period_fs = 41666667u;
+    }
+  }
 #endif
+  if (period_fs < 10000000u || period_fs > 100000000u) {
+    period_fs = 69841279u;
+  }
+  return period_fs;
+}
+
+void mime_platform_timers_init(MimeVm *vm)
+{
+  uint16_t vendor_id = vm->hv_is_amd ? 0x1022u : 0x8086u;
   vm->hpet_base = 0xFED00000ull;
   vm->hpet_start_ns = mime_now_ns();
   vm->hpet_gen_conf = 1ull;
   vm->hpet_counter_base = 0ull;
   vm->hpet_int_status = 0ull;
   vm->hpet_block_id = ((uint32_t)vendor_id << 16) | 0xA201u;
+  vm->hpet_period_fs = detect_hpet_period_fs(vm);
+  vm->hpet_freq_hz = 1000000000000000ull / vm->hpet_period_fs;
   vm->pm_tmr_port = 0;
   vm->pm_tmr_32bit = false;
   vm->pm_tmr_start_ns = vm->hpet_start_ns;
@@ -1990,6 +3374,10 @@ void mime_platform_timers_init(MimeVm *vm)
   vm->iommu_count = 0;
   memset(vm->iommu_bases, 0, sizeof(vm->iommu_bases));
   memset(vm->iommu_is_amd, 0, sizeof(vm->iommu_is_amd));
+  memset(&g_iommu, 0, sizeof(g_iommu));
+  g_iommu.owner = vm;
+  g_pm_tmr_mmio.owner = vm;
+  g_pm_tmr_mmio.addr = 0;
   vm->iommu_dmar_haw = vm->hv_phys_bits > 0
                            ? (uint8_t)(vm->hv_phys_bits - 1u)
                            : 38u;
@@ -2004,21 +3392,26 @@ void mime_platform_timers_init(MimeVm *vm)
   vm->cmos_ram[0x14] = 0x01u;
   vm->cmos_ram[0x15] = 0x80u;
   vm->cmos_ram[0x16] = 0x02u;
-  uint64_t ext_kb = vm->ram_size > 0x100000ull
-                        ? (vm->ram_size - 0x100000ull) / 1024ull
+  uint64_t phys_ram = vm->phys_ram_size ? vm->phys_ram_size : vm->ram_size;
+  uint64_t ext_kb = phys_ram > 0x100000ull
+                        ? (phys_ram - 0x100000ull) / 1024ull
                         : 0ull;
   uint16_t ext16 = ext_kb > 0xFFFFull ? 0xFFFFu : (uint16_t)ext_kb;
   vm->cmos_ram[0x17] = (uint8_t)ext16;
   vm->cmos_ram[0x18] = (uint8_t)(ext16 >> 8);
   vm->cmos_ram[0x30] = (uint8_t)ext16;
   vm->cmos_ram[0x31] = (uint8_t)(ext16 >> 8);
-  if (vm->ram_size > (16ull << 20)) {
-    uint64_t above16 = (vm->ram_size - (16ull << 20)) >> 16;
+  if (phys_ram > (16ull << 20)) {
+    uint64_t above16 = (phys_ram - (16ull << 20)) >> 16;
     if (above16 > 0xFFFFull)
       above16 = 0xFFFFull;
     vm->cmos_ram[0x34] = (uint8_t)above16;
     vm->cmos_ram[0x35] = (uint8_t)(above16 >> 8);
   }
+  uint64_t high_64k = phys_ram >> 16;
+  vm->cmos_ram[0x5B] = (uint8_t)(high_64k & 0xFFu);
+  vm->cmos_ram[0x5C] = (uint8_t)((high_64k >> 8) & 0xFFu);
+  vm->cmos_ram[0x5D] = (uint8_t)((high_64k >> 16) & 0xFFu);
   uint16_t cmos_sum = 0;
   for (int r = 0x10; r <= 0x2D; r++)
     cmos_sum = (uint16_t)(cmos_sum + vm->cmos_ram[r]);
@@ -2046,8 +3439,13 @@ void mime_platform_timers_init(MimeVm *vm)
         if (t->signature == 0x54455048u && t->length >= 52) {
           uint32_t bid = 0;
           memcpy(&bid, tbl + 36, sizeof(bid));
-          if (bid && bid != 0xFFFFFFFFu)
+          if (bid && bid != 0xFFFFFFFFu) {
             vm->hpet_block_id = bid;
+            if ((bid >> 16) == 0x1022u) {
+              vm->hpet_period_fs = 69841279u;
+              vm->hpet_freq_hz = 1000000000000000ull / vm->hpet_period_fs;
+            }
+          }
           uint64_t addr = 0;
           memcpy(&addr, tbl + 44, sizeof(addr));
           if (addr >= 0x100000ull && addr < MIME_RAM_BASE)
@@ -2081,9 +3479,7 @@ void mime_platform_timers_init(MimeVm *vm)
                 rlen >= 16) {
               uint64_t base = 0;
               memcpy(&base, tbl + pos + 8, sizeof(base));
-              if (base >= 0x100000ull && base < MIME_RAM_BASE &&
-                  (base & 0xFFFull) == 0)
-                iommu_add(vm, base, true);
+              iommu_add(vm, base, true);
             }
             pos += rlen;
           }
@@ -2101,9 +3497,7 @@ void mime_platform_timers_init(MimeVm *vm)
             if (type == 0u && rlen >= 16) {
               uint64_t base = 0;
               memcpy(&base, tbl + pos + 8, sizeof(base));
-              if (base >= 0x100000ull && base < MIME_RAM_BASE &&
-                  (base & 0xFFFull) == 0)
-                iommu_add(vm, base, false);
+              iommu_add(vm, base, false);
             }
             pos += rlen;
           }
@@ -2113,14 +3507,21 @@ void mime_platform_timers_init(MimeVm *vm)
           memcpy(&pm_blk, tbl + 76, sizeof(pm_blk));
           memcpy(&flags, tbl + 112, sizeof(flags));
           vm->pm_tmr_32bit = (flags & (1u << 8)) != 0;
-          if (t->length >= 220 && tbl[208] == 1) {
+          if (t->length >= 220) {
             uint64_t xaddr = 0;
             memcpy(&xaddr, tbl + 212, sizeof(xaddr));
-            if (xaddr > 0 && xaddr <= 0xFFFFu)
+            if (tbl[208] == 1 && xaddr > 0 && xaddr <= 0xFFFFu) {
               vm->pm_tmr_port = (uint16_t)xaddr;
+            }
+            else if (tbl[208] == 0 && xaddr >= 0x100000ull &&
+                     xaddr < MIME_RAM_BASE) {
+              g_pm_tmr_mmio.addr = xaddr;
+            }
           }
-          if (!vm->pm_tmr_port && pm_blk > 0 && pm_blk <= 0xFFFFu)
+          if (!vm->pm_tmr_port && !g_pm_tmr_mmio.addr && pm_blk > 0 &&
+              pm_blk <= 0xFFFFu) {
             vm->pm_tmr_port = (uint16_t)pm_blk;
+          }
         }
       }
     }
@@ -2135,7 +3536,8 @@ static uint64_t hpet_counter_now(const MimeVm *vm)
   if (vm->hpet_gen_conf & 1ull) {
     uint64_t now = mime_now_ns();
     uint64_t ns = now > vm->hpet_start_ns ? now - vm->hpet_start_ns : 0ull;
-    ticks += (uint64_t)(((__uint128_t)ns * 14318180ull) / 1000000000ull);
+    uint64_t freq = vm->hpet_freq_hz ? vm->hpet_freq_hz : 14318180ull;
+    ticks += (uint64_t)(((__uint128_t)ns * freq) / 1000000000ull);
   }
   if (!(vm->hpet_block_id & (1u << 13)))
     ticks &= 0xFFFFFFFFull;
@@ -2145,8 +3547,10 @@ static uint64_t hpet_counter_now(const MimeVm *vm)
 static uint64_t hpet_read64(const MimeVm *vm, uint32_t reg)
 {
   switch (reg) {
-    case 0x00:
-      return (uint64_t)vm->hpet_block_id | (69841279ull << 32);
+    case 0x00: {
+      uint64_t period = vm->hpet_period_fs ? vm->hpet_period_fs : 69841279ull;
+      return (uint64_t)vm->hpet_block_id | (period << 32);
+    }
     case 0x10:
       return vm->hpet_gen_conf;
     case 0x20:
@@ -2216,19 +3620,22 @@ static void ioapic_write_reg(MimeVm *vm, uint32_t idx, uint32_t sel,
     vm->ioapic_redir[idx][sel - 0x10u] = val;
 }
 
-static uint64_t iommu_read64(const MimeVm *vm, bool is_amd, uint32_t idx,
-                             uint32_t reg)
+static uint64_t iommu_read64(
+  const MimeVm *vm, bool is_amd, uint32_t idx, uint32_t reg)
 {
-  bool active = vm->hv_host_iommu || (vm->boot && vm->boot->host_iommu);
+  uint64_t base_pa = (g_iommu.owner == vm && idx < g_iommu.count)
+                       ? g_iommu.table_pa[idx]
+                       : 0ull;
+  bool active =
+    base_pa != 0ull && (vm->hv_host_iommu || (vm->boot && vm->boot->host_iommu));
   if (is_amd) {
-    uint64_t base_pa = 0x000000007F400000ull + (uint64_t)idx * 0x40000ull;
     switch (reg) {
       case 0x00:
-        return active ? (base_pa | 0x1FFull) : 0ull;
+        return active ? (base_pa | 0x007ull) : 0ull;
       case 0x08:
-        return active ? ((base_pa + 0x10000ull) | (8ull << 56)) : 0ull;
+        return active ? ((base_pa + 0x8000ull) | (8ull << 56)) : 0ull;
       case 0x10:
-        return active ? ((base_pa + 0x20000ull) | (8ull << 56)) : 0ull;
+        return active ? ((base_pa + 0x9000ull) | (8ull << 56)) : 0ull;
       case 0x18:
         return active ? 0x000000000000100Full : 0ull;
       case 0x30:
@@ -2240,11 +3647,12 @@ static uint64_t iommu_read64(const MimeVm *vm, bool is_amd, uint32_t idx,
     }
   }
   uint64_t haw = vm->iommu_dmar_haw ? vm->iommu_dmar_haw : 38u;
-  if (haw < 38u)
+  if (haw < 38u) {
     haw = 38u;
-  if (haw > 56u)
+  }
+  if (haw > 56u) {
     haw = 56u;
-  uint64_t base_pa = 0x000000007F400000ull + (uint64_t)idx * 0x10000ull;
+  }
   switch (reg) {
     case 0x00:
       return 0x10ull;
@@ -2262,9 +3670,9 @@ static uint64_t iommu_read64(const MimeVm *vm, bool is_amd, uint32_t idx,
     case 0x20:
       return active ? base_pa : 0ull;
     case 0x90:
-      return active ? (base_pa + 0x4000ull) : 0ull;
+      return active ? (base_pa + 0x2000ull) : 0ull;
     case 0xB8:
-      return active ? ((base_pa + 0x8000ull) | 0x0Bull) : 0ull;
+      return active ? ((base_pa + 0x3000ull) | 0x07ull) : 0ull;
     default:
       return 0ull;
   }
@@ -2359,23 +3767,36 @@ bool mime_platform_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool is_write,
     pthread_mutex_unlock(&g_platform_lock);
     return true;
   }
-  for (uint32_t i = 0; i < vm->iommu_count; i++) {
-    uint64_t base = vm->iommu_bases[i];
-    uint64_t span = vm->iommu_is_amd[i] ? 0x4000ull : 0x1000ull;
-    if (!base || addr < base || addr + len > base + span)
-      continue;
-    if (!is_write) {
-      uint32_t off = (uint32_t)(addr - base);
-      uint32_t reg = off & ~7u;
-      uint64_t val = iommu_read64(vm, vm->iommu_is_amd[i], i, reg);
-      for (uint32_t k = 0; k < len; k++) {
-        uint32_t p = off + k;
-        if ((p & ~7u) != reg) {
-          reg = p & ~7u;
-          val = iommu_read64(vm, vm->iommu_is_amd[i], i, reg);
-        }
-        data[k] = (uint8_t)(val >> ((p & 7u) * 8u));
+  if (g_iommu.owner == vm) {
+    for (uint32_t i = 0; i < g_iommu.count; i++) {
+      uint64_t base = g_iommu.bases[i];
+      uint64_t span = g_iommu.is_amd[i] ? 0x4000ull : 0x1000ull;
+      if (!base || addr < base || addr + len > base + span) {
+        continue;
       }
+      if (!is_write) {
+        uint32_t off = (uint32_t)(addr - base);
+        uint32_t reg = off & ~7u;
+        uint64_t val = iommu_read64(vm, g_iommu.is_amd[i], i, reg);
+        for (uint32_t k = 0; k < len; k++) {
+          uint32_t p = off + k;
+          if ((p & ~7u) != reg) {
+            reg = p & ~7u;
+            val = iommu_read64(vm, g_iommu.is_amd[i], i, reg);
+          }
+          data[k] = (uint8_t)(val >> ((p & 7u) * 8u));
+        }
+      }
+      return true;
+    }
+  }
+  if (g_pm_tmr_mmio.owner == vm && g_pm_tmr_mmio.addr &&
+      addr >= g_pm_tmr_mmio.addr &&
+      addr + len <= g_pm_tmr_mmio.addr + 4ull) {
+    if (!is_write) {
+      uint32_t val = pm_tmr_read32(vm);
+      uint32_t off = (uint32_t)(addr - g_pm_tmr_mmio.addr);
+      memcpy(data, (const uint8_t *)&val + off, len);
     }
     return true;
   }
@@ -2653,10 +4074,7 @@ bool mime_platform_io(MimeVm *vm, uint16_t port, uint32_t size, bool is_write,
   if (!vm->pm_tmr_port || port != vm->pm_tmr_port || size != 4)
     return false;
   if (!is_write) {
-    uint64_t ns = mime_now_ns() - vm->pm_tmr_start_ns;
-    uint64_t ticks = (uint64_t)(((__uint128_t)ns * 3579545ull) / 1000000000ull);
-    uint32_t val =
-        vm->pm_tmr_32bit ? (uint32_t)ticks : (uint32_t)(ticks & 0x00FFFFFFu);
+    uint32_t val = pm_tmr_read32(vm);
     memcpy(data, &val, sizeof(val));
   }
   return true;

@@ -14,41 +14,131 @@ static void ini_path(const MimePaths *paths, char *out, size_t size)
     snprintf(out, size, "%s/machine.ini", paths->data);
 }
 
-/* uses the host hostname sanitized to NetBIOS rules, falling back to Windows setup style only if absent. */
-static void make_computer_name(char *out, size_t size)
+static bool contains_ci(const char *hay, const char *needle)
+{
+  size_t nlen = strlen(needle);
+  if (!nlen) {
+    return false;
+  }
+  for (const char *p = hay; *p; p++) {
+    if (strncasecmp(p, needle, nlen) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool has_token_ci(const char *name, const char *tok)
+{
+  size_t tlen = strlen(tok);
+  const char *p = name;
+  while (*p) {
+    while (*p == '-') {
+      p++;
+    }
+    const char *start = p;
+    while (*p && *p != '-') {
+      p++;
+    }
+    size_t len = (size_t)(p - start);
+    if (len == tlen && strncasecmp(start, tok, tlen) == 0) {
+      return true;
+    }
+    if (len > tlen && strncasecmp(start, tok, tlen) == 0) {
+      bool all_digits = true;
+      for (size_t i = tlen; i < len; i++) {
+        if (start[i] < '0' || start[i] > '9') {
+          all_digits = false;
+          break;
+        }
+      }
+      if (all_digits) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool is_rejected_hostname(const char *name)
+{
+  static const char *const subs[] = {
+    "LINUX", "ARCHLINUX", "FEDORA", "UBUNTU", "NIXOS", "DEBIAN",
+    "MANJARO", "CACHYOS", "POP-OS", "STEAMOS", "ENDEAVOUR", "GENTOO",
+    "OPENSUSE", "KALI", "BAZZITE",
+  };
+  static const char *const toks[] = {
+    "LOCALHOST", "ARCH", "MINT", "SUSE", "NIX",
+  };
+  for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
+    if (contains_ci(name, subs[i])) {
+      return true;
+    }
+  }
+  for (size_t i = 0; i < sizeof(toks) / sizeof(toks[0]); i++) {
+    if (has_token_ci(name, toks[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void make_computer_name(char *out, size_t size, const char *seed)
 {
 #ifdef __linux__
-    char host[64] = {};
-    if (gethostname(host, sizeof(host) - 1) == 0 && host[0]) {
-        char *dot = strchr(host, '.');
-        if (dot)
-            *dot = 0;
-        char clean[16] = {};
-        size_t n = 0;
-        for (const char *p = host; *p && n < 15 && n + 1 < size; p++) {
-            unsigned char c = (unsigned char)*p;
-            if (c >= 'a' && c <= 'z')
-                c = (unsigned char)(c - 'a' + 'A');
-            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-')
-                clean[n++] = (char)c;
-        }
-        while (n && clean[n - 1] == '-')
-            clean[--n] = 0;
-        size_t lead = 0;
-        while (lead < n && clean[lead] == '-')
-            lead++;
-        if (n > lead && strcmp(clean + lead, "LOCALHOST") != 0) {
-            mime_strlcpy(out, clean + lead, size);
-            return;
-        }
+  char host[64] = {};
+  if (gethostname(host, sizeof(host) - 1) == 0 && host[0]) {
+    char *dot = strchr(host, '.');
+    if (dot) {
+      *dot = 0;
     }
+    char clean[16] = {};
+    size_t n = 0;
+    for (const char *p = host; *p && n < 15 && n + 1 < size; p++) {
+      unsigned char c = (unsigned char)*p;
+      if (c >= 'a' && c <= 'z') {
+        c = (unsigned char)(c - 'a' + 'A');
+      }
+      if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+        clean[n++] = (char)c;
+      }
+    }
+    while (n && clean[n - 1] == '-') {
+      clean[--n] = 0;
+    }
+    size_t lead = 0;
+    while (lead < n && clean[lead] == '-') {
+      lead++;
+    }
+    if (n > lead && !is_rejected_hostname(clean + lead)) {
+      mime_strlcpy(out, clean + lead, size);
+      return;
+    }
+  }
 #endif
-    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    char suffix[8];
-    for (int i = 0; i < 7; i++)
-        suffix[i] = alphabet[arc4random_uniform(sizeof(alphabet) - 1)];
-    suffix[7] = 0;
-    snprintf(out, size, "DESKTOP-%s", suffix);
+  static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  char suffix[8];
+  if (seed && seed[0]) {
+    uint64_t h = 14695981039346656037ull;
+    for (const char *p = seed; *p; p++) {
+      h = (h ^ (uint8_t)*p) * 1099511628211ull;
+    }
+    for (int i = 0; i < 7; i++) {
+      h += 0x9E3779B97F4A7C15ull;
+      uint64_t z = h;
+      z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+      z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+      z ^= z >> 31;
+      suffix[i] = alphabet[z % (sizeof(alphabet) - 1)];
+    }
+  }
+  else {
+    for (int i = 0; i < 7; i++) {
+      suffix[i] = alphabet[arc4random_uniform(sizeof(alphabet) - 1)];
+    }
+  }
+  suffix[7] = 0;
+  snprintf(out, size, "DESKTOP-%s", suffix);
 }
 
 #ifdef __linux__
@@ -390,8 +480,13 @@ bool mime_identity_load(const MimePaths *paths, MimeIdentity *out)
         free(text);
     }
     bool changed = false;
-    if (!out->computer_name[0]) {
-        make_computer_name(out->computer_name, sizeof(out->computer_name));
+    if (!out->machine_uuid[0]) {
+        make_machine_uuid(out->machine_uuid, sizeof(out->machine_uuid));
+        changed = true;
+    }
+    if (!out->computer_name[0] || is_rejected_hostname(out->computer_name)) {
+        make_computer_name(
+          out->computer_name, sizeof(out->computer_name), out->machine_uuid);
         changed = true;
     }
     if (!out->user_name[0]) {
@@ -414,10 +509,6 @@ bool mime_identity_load(const MimePaths *paths, MimeIdentity *out)
     }
     if (!out->machine_serial[0]) {
         make_machine_serial(out->machine_serial, sizeof(out->machine_serial));
-        changed = true;
-    }
-    if (!out->machine_uuid[0]) {
-        make_machine_uuid(out->machine_uuid, sizeof(out->machine_uuid));
         changed = true;
     }
     /* chooses the installation language from host settings on first use. */

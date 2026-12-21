@@ -1045,7 +1045,9 @@ static uint8_t *firmware_alloc(void) {
 #ifdef __linux__
 
 #include <dirent.h>
+#include <linux/hdreg.h>
 #include <linux/nvme_ioctl.h>
+#include <scsi/sg.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 
@@ -1063,6 +1065,50 @@ static bool read_path(const char *path, uint8_t *out, size_t cap,
     return false;
   *length = total;
   return true;
+}
+
+static void clamp_smbios_capture(uint8_t *dmi, size_t dmi_len)
+{
+  uint8_t *p = dmi;
+  uint8_t *end = dmi + dmi_len;
+  while (p + 4 <= end) {
+    uint8_t type = p[0];
+    uint8_t slen = p[1];
+    if (slen < 4 || p + slen > end)
+      break;
+    uint8_t *next = p + slen;
+    while (next + 1 < end && (next[0] != 0 || next[1] != 0))
+      next++;
+    uint8_t *str_end = next + 1 < end ? next + 2 : end;
+    if (type == 4u && slen >= 38u) {
+      if (p[35] > 64u)
+        p[35] = 64u;
+      if (p[36] > 64u)
+        p[36] = 64u;
+      if (p[37] > 64u)
+        p[37] = 64u;
+      if (slen >= 48u) {
+        uint16_t c = le16_at(p + 42u);
+        uint16_t ce = le16_at(p + 44u);
+        uint16_t t = le16_at(p + 46u);
+        if (c > 64u) {
+          uint16_t v = 64u;
+          memcpy(p + 42u, &v, sizeof(v));
+        }
+        if (ce > 64u) {
+          uint16_t v = 64u;
+          memcpy(p + 44u, &v, sizeof(v));
+        }
+        if (t > 64u) {
+          uint16_t v = 64u;
+          memcpy(p + 46u, &v, sizeof(v));
+        }
+      }
+    }
+    if (type == 127u)
+      break;
+    p = str_end;
+  }
 }
 
 static void take_smbios(MimeFirmware *f, uint8_t *blob, size_t cap,
@@ -1102,6 +1148,7 @@ static void take_smbios(MimeFirmware *f, uint8_t *blob, size_t cap,
   if (!read_path("/sys/firmware/dmi/tables/DMI",
                  header + sizeof(MimeFirmwareSmbios), dmi_cap, &length))
     return;
+  clamp_smbios_capture(header + sizeof(MimeFirmwareSmbios), length);
   header[0] = 0;
   header[1] = major;
   header[2] = minor;
@@ -1261,71 +1308,246 @@ static void take_wbcl(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at) {
   *at = aligned + length;
 }
 
-static void take_nvme_smart(MimeFirmware *f, uint8_t *blob, size_t cap,
-                            size_t *at) {
-  DIR *dir = opendir("/sys/class/nvme");
-  if (!dir)
-    return;
-  MimeFirmwareSmartEntry found[MIME_FIRMWARE_SMARTS];
-  uint32_t count = 0;
-  struct dirent *entry;
-  while (count < MIME_FIRMWARE_SMARTS && (entry = readdir(dir))) {
-    if (strncmp(entry->d_name, "nvme", 4) != 0)
+static bool read_sata_smart_buf(int fd, uint8_t data[512])
+{
+  uint8_t cdb[16] = {
+    0x85, 0x08, 0x0E, 0, 0xD0, 0, 1, 0, 0, 0, 0x4F, 0, 0xC2, 0, 0xB0, 0,
+  };
+  uint8_t sense[32] = {};
+  sg_io_hdr_t hdr = {
+    .interface_id = 'S',
+    .dxfer_direction = SG_DXFER_FROM_DEV,
+    .cmd_len = sizeof(cdb),
+    .mx_sb_len = sizeof(sense),
+    .dxfer_len = 512,
+    .dxferp = data,
+    .cmdp = cdb,
+    .sbp = sense,
+    .timeout = 3000,
+  };
+  memset(data, 0, 512);
+  if (ioctl(fd, SG_IO, &hdr) == 0 &&
+      (hdr.info & SG_INFO_OK_MASK) == SG_INFO_OK) {
+    return true;
+  }
+  uint8_t hd[4 + 512] = {};
+  hd[0] = 0xB0;
+  hd[2] = 0xD0;
+  hd[3] = 0x01;
+  if (ioctl(fd, HDIO_DRIVE_CMD, hd) == 0) {
+    memcpy(data, hd + 4, 512);
+    return true;
+  }
+  return false;
+}
+
+static uint64_t sata_raw48(const uint8_t *raw)
+{
+  return (uint64_t)raw[0] | ((uint64_t)raw[1] << 8) |
+         ((uint64_t)raw[2] << 16) | ((uint64_t)raw[3] << 24) |
+         ((uint64_t)raw[4] << 32) | ((uint64_t)raw[5] << 40);
+}
+
+static bool parse_sata_smart(
+  const uint8_t data[512], MimeFirmwareSmartEntry *dst)
+{
+  bool any = false;
+  uint32_t temp_c = 0;
+  for (int i = 0; i < 30; i++) {
+    const uint8_t *a = data + 2 + i * 12;
+    uint8_t id = a[0];
+    if (!id) {
       continue;
+    }
+    any = true;
+    uint8_t cur = a[3];
+    uint64_t raw = sata_raw48(a + 5);
+    switch (id) {
+      case 5:
+      case 187:
+      case 197:
+      case 198:
+        dst->media_errors += raw & 0xFFFFFFFFull;
+        break;
+      case 9:
+        dst->power_on_hours = raw & 0xFFFFFFFFull;
+        break;
+      case 12:
+        dst->power_cycles = raw & 0xFFFFFFFFull;
+        break;
+      case 174:
+      case 192:
+        dst->unsafe_shutdowns = raw & 0xFFFFFFFFull;
+        break;
+      case 177:
+      case 231:
+      case 233:
+        if (cur <= 100u && !dst->percentage_used) {
+          dst->percentage_used = (uint8_t)(100u - cur);
+          dst->avail_spare = cur;
+        }
+        break;
+      case 190:
+      case 194:
+        if (a[5] >= 5u && a[5] <= 110u && (!temp_c || id == 194)) {
+          temp_c = a[5];
+        }
+        break;
+      case 199:
+        dst->err_log_entries += raw & 0xFFFFFFFFull;
+        break;
+      case 241:
+        dst->data_units_written = raw;
+        break;
+      case 242:
+        dst->data_units_read = raw;
+        break;
+      default:
+        break;
+    }
+  }
+  if (!any) {
+    return false;
+  }
+  dst->valid = 1;
+  if (!dst->avail_spare) {
+    dst->avail_spare = 100u;
+  }
+  dst->avail_spare_thresh = 10u;
+  if (temp_c) {
+    dst->temp_kelvin = (uint16_t)(temp_c + 273u);
+    dst->temp_sensors[0] = dst->temp_kelvin;
+  }
+  if (dst->media_errors > 16ull) {
+    dst->critical_warning |= 0x04u;
+  }
+  return true;
+}
+
+static void take_sata_smart(
+  MimeFirmwareSmartEntry *found, uint32_t *count_io)
+{
+  DIR *dir = opendir("/sys/block");
+  if (!dir) {
+    return;
+  }
+  struct dirent *entry;
+  while (*count_io < MIME_FIRMWARE_SMARTS && (entry = readdir(dir))) {
+    if (strncmp(entry->d_name, "sd", 2) != 0) {
+      continue;
+    }
     char dev[96];
     snprintf(dev, sizeof(dev), "/dev/%s", entry->d_name);
-    int fd = open(dev, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
+    int fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
       continue;
-    uint8_t log[512] = {};
-    struct nvme_admin_cmd cmd = {
-      .opcode = 0x02,
-      .nsid = 0xFFFFFFFFu,
-      .addr = (uint64_t)(uintptr_t)log,
-      .data_len = sizeof(log),
-      .cdw10 = 0x02u | (127u << 16),
-    };
-    int r = ioctl(fd, NVME_IOCTL_ADMIN_CMD, &cmd);
+    }
+    uint8_t data[512];
+    bool ok = read_sata_smart_buf(fd, data);
     close(fd);
-    if (r != 0)
+    if (!ok) {
       continue;
-    MimeFirmwareSmartEntry *dst = &found[count];
+    }
+    MimeFirmwareSmartEntry *dst = &found[*count_io];
     memset(dst, 0, sizeof(*dst));
+    if (!parse_sata_smart(data, dst)) {
+      continue;
+    }
     char spath[160];
     size_t slen = 0;
-    snprintf(spath, sizeof(spath), "/sys/class/nvme/%s/serial",
+    uint8_t vpd[96] = {};
+    snprintf(spath, sizeof(spath), "/sys/block/%s/device/vpd_pg80",
              entry->d_name);
-    if (read_path(spath, (uint8_t *)dst->serial, sizeof(dst->serial) - 1,
-                  &slen)) {
-      dst->serial[slen] = 0;
+    if (read_path(spath, vpd, sizeof(vpd), &slen) && slen > 4) {
+      size_t n = vpd[3];
+      if (4 + n > slen) {
+        n = slen - 4;
+      }
+      if (n >= sizeof(dst->serial)) {
+        n = sizeof(dst->serial) - 1;
+      }
+      memcpy(dst->serial, vpd + 4, n);
+      dst->serial[n] = 0;
       trim_sysfs_str(dst->serial);
     }
-    snprintf(spath, sizeof(spath), "/sys/class/nvme/%s/model", entry->d_name);
+    snprintf(spath, sizeof(spath), "/sys/block/%s/device/model",
+             entry->d_name);
     if (read_path(spath, (uint8_t *)dst->model, sizeof(dst->model) - 1,
                   &slen)) {
       dst->model[slen] = 0;
       trim_sysfs_str(dst->model);
     }
-    dst->valid = 1;
-    dst->critical_warning = log[0];
-    dst->temp_kelvin = le16_at(log + 1);
-    dst->avail_spare = log[3];
-    dst->avail_spare_thresh = log[4];
-    dst->percentage_used = log[5];
-    dst->data_units_read = le64_at(log + 32);
-    dst->data_units_written = le64_at(log + 48);
-    dst->host_reads = le64_at(log + 64);
-    dst->host_writes = le64_at(log + 80);
-    dst->power_cycles = le64_at(log + 112);
-    dst->power_on_hours = le64_at(log + 128);
-    dst->unsafe_shutdowns = le64_at(log + 144);
-    dst->media_errors = le64_at(log + 160);
-    dst->err_log_entries = le64_at(log + 176);
-    for (int i = 0; i < 8; i++)
-      dst->temp_sensors[i] = le16_at(log + 200 + i * 2);
-    count++;
+    (*count_io)++;
   }
   closedir(dir);
+}
+
+static void take_nvme_smart(MimeFirmware *f, uint8_t *blob, size_t cap,
+                            size_t *at) {
+  MimeFirmwareSmartEntry found[MIME_FIRMWARE_SMARTS];
+  uint32_t count = 0;
+  DIR *dir = opendir("/sys/class/nvme");
+  if (dir) {
+    struct dirent *entry;
+    while (count < MIME_FIRMWARE_SMARTS && (entry = readdir(dir))) {
+      if (strncmp(entry->d_name, "nvme", 4) != 0)
+        continue;
+      char dev[96];
+      snprintf(dev, sizeof(dev), "/dev/%s", entry->d_name);
+      int fd = open(dev, O_RDONLY | O_CLOEXEC);
+      if (fd < 0)
+        continue;
+      uint8_t log[512] = {};
+      struct nvme_admin_cmd cmd = {
+        .opcode = 0x02,
+        .nsid = 0xFFFFFFFFu,
+        .addr = (uint64_t)(uintptr_t)log,
+        .data_len = sizeof(log),
+        .cdw10 = 0x02u | (127u << 16),
+      };
+      int r = ioctl(fd, NVME_IOCTL_ADMIN_CMD, &cmd);
+      close(fd);
+      if (r != 0)
+        continue;
+      MimeFirmwareSmartEntry *dst = &found[count];
+      memset(dst, 0, sizeof(*dst));
+      char spath[160];
+      size_t slen = 0;
+      snprintf(spath, sizeof(spath), "/sys/class/nvme/%s/serial",
+               entry->d_name);
+      if (read_path(spath, (uint8_t *)dst->serial, sizeof(dst->serial) - 1,
+                    &slen)) {
+        dst->serial[slen] = 0;
+        trim_sysfs_str(dst->serial);
+      }
+      snprintf(spath, sizeof(spath), "/sys/class/nvme/%s/model", entry->d_name);
+      if (read_path(spath, (uint8_t *)dst->model, sizeof(dst->model) - 1,
+                    &slen)) {
+        dst->model[slen] = 0;
+        trim_sysfs_str(dst->model);
+      }
+      dst->valid = 1;
+      dst->critical_warning = log[0];
+      dst->temp_kelvin = le16_at(log + 1);
+      dst->avail_spare = log[3];
+      dst->avail_spare_thresh = log[4];
+      dst->percentage_used = log[5];
+      dst->data_units_read = le64_at(log + 32);
+      dst->data_units_written = le64_at(log + 48);
+      dst->host_reads = le64_at(log + 64);
+      dst->host_writes = le64_at(log + 80);
+      dst->power_cycles = le64_at(log + 112);
+      dst->power_on_hours = le64_at(log + 128);
+      dst->unsafe_shutdowns = le64_at(log + 144);
+      dst->media_errors = le64_at(log + 160);
+      dst->err_log_entries = le64_at(log + 176);
+      for (int i = 0; i < 8; i++)
+        dst->temp_sensors[i] = le16_at(log + 200 + i * 2);
+      count++;
+    }
+    closedir(dir);
+  }
+  take_sata_smart(found, &count);
   if (!count)
     return;
   size_t aligned = (*at + 7u) & ~(size_t)7u;
@@ -1413,12 +1635,20 @@ static void patch_acpi_tables(MimeFirmwareTable *tables, uint8_t *blob,
       if (start_method != 6u) {
         uint64_t ca = 0;
         memcpy(&ca, tbl + 40, sizeof(ca));
+        bool dirty = false;
         if (ca < 0x100000ull || ca >= MIME_RAM_BASE ||
             (ca & 0xFFFull) >= 0xF00ull) {
           uint64_t fixed = 0xFED40040ull;
           memcpy(tbl + 40, &fixed, sizeof(fixed));
-          acpi_fix_checksum(tbl, len);
+          dirty = true;
         }
+        if (len >= 52 && (start_method == 2u || start_method == 8u)) {
+          uint32_t sm7 = 7u;
+          memcpy(tbl + 48, &sm7, sizeof(sm7));
+          dirty = true;
+        }
+        if (dirty)
+          acpi_fix_checksum(tbl, len);
       }
     }
   }
@@ -1484,8 +1714,12 @@ static void take_acpi(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at,
   uint8_t xsdt_oem[36] = {};
   bool has_xsdt_oem = false;
   const uint8_t *oem_ref = nullptr;
+  bool tpm_available = access("/dev/tpmrm0", R_OK | W_OK) == 0 ||
+                       access("/dev/tpm0", R_OK | W_OK) == 0;
   for (uint32_t i = 0; i < count; i++) {
     if (memcmp(names[i].name, "RSDT", 4) == 0)
+      continue;
+    if (!tpm_available && memcmp(names[i].name, "TPM2", 4) == 0)
       continue;
     char path[96];
     snprintf(path, sizeof(path),
@@ -1551,6 +1785,9 @@ static void take_acpi(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at,
 }
 
 bool mime_firmware_build(MimeFirmware **out, size_t *size) {
+  _Static_assert(sizeof(MimeFirmware) +
+                   FIRMWARE_ACPI_MAX * sizeof(MimeFirmwareTable) <= 0x1000u,
+                 "firmware header exceeds one page");
   uint8_t *blob = firmware_alloc();
   if (!blob) {
     mime_error("cannot reserve memory for this machine's firmware");
@@ -1559,7 +1796,7 @@ bool mime_firmware_build(MimeFirmware **out, size_t *size) {
   MimeFirmware *f = (MimeFirmware *)blob;
   f->magic = MIME_FIRMWARE_MAGIC;
   size_t tables_at = sizeof(MimeFirmware);
-  size_t at = tables_at + FIRMWARE_ACPI_MAX * sizeof(MimeFirmwareTable);
+  size_t at = 0x1000u;
   take_smbios(f, blob, MIME_FIRMWARE_MAX, &at);
   take_edid(f, blob, MIME_FIRMWARE_MAX, &at);
   take_wbcl(f, blob, MIME_FIRMWARE_MAX, &at);
@@ -1591,6 +1828,128 @@ bool mime_firmware_build(MimeFirmware **out, size_t *size) {
 
 #endif
 
+static void loaded_acpi_checksum(uint8_t *tbl, uint32_t len)
+{
+  if (len < 36u) {
+    return;
+  }
+  tbl[9] = 0;
+  uint8_t sum = 0;
+  for (uint32_t i = 0; i < len; i++) {
+    sum = (uint8_t)(sum + tbl[i]);
+  }
+  tbl[9] = (uint8_t)(0u - sum);
+}
+
+static void firmware_isolate_header_page(uint8_t *blob, size_t *total_io)
+{
+  size_t total = *total_io;
+  MimeFirmware *f = (MimeFirmware *)blob;
+  if (f->count > FIRMWARE_ACPI_MAX) {
+    return;
+  }
+  size_t hdr_end =
+    sizeof(MimeFirmware) + (size_t)f->count * sizeof(MimeFirmwareTable);
+  if (hdr_end > total) {
+    return;
+  }
+  size_t min_off = total;
+  if (f->smbios_length && f->smbios_offset < min_off) {
+    min_off = f->smbios_offset;
+  }
+  if (f->edid_length && f->edid_offset < min_off) {
+    min_off = f->edid_offset;
+  }
+  if (f->wbcl_length && f->wbcl_offset < min_off) {
+    min_off = f->wbcl_offset;
+  }
+  if (f->smart_length && f->smart_offset < min_off) {
+    min_off = f->smart_offset;
+  }
+  for (uint32_t i = 0; i < f->count; i++) {
+    if (f->tables[i].length && f->tables[i].offset < min_off) {
+      min_off = f->tables[i].offset;
+    }
+  }
+  if (min_off >= 0x1000u || min_off < hdr_end || min_off >= total) {
+    return;
+  }
+  size_t shift = (0x1000u - min_off + 63u) & ~(size_t)63u;
+  if (shift > MIME_FIRMWARE_MAX - total) {
+    return;
+  }
+  size_t old_total = total;
+  memmove(blob + min_off + shift, blob + min_off, total - min_off);
+  memset(blob + min_off, 0, shift);
+  if (f->smbios_length && f->smbios_offset >= min_off) {
+    f->smbios_offset += (uint32_t)shift;
+  }
+  if (f->edid_length && f->edid_offset >= min_off) {
+    f->edid_offset += (uint32_t)shift;
+  }
+  if (f->wbcl_length && f->wbcl_offset >= min_off) {
+    f->wbcl_offset += (uint32_t)shift;
+  }
+  if (f->smart_length && f->smart_offset >= min_off) {
+    f->smart_offset += (uint32_t)shift;
+  }
+  uint64_t dsdt_pa = 0;
+  uint64_t facs_pa = 0;
+  for (uint32_t i = 0; i < f->count; i++) {
+    if (f->tables[i].length && f->tables[i].offset >= min_off) {
+      f->tables[i].offset += (uint32_t)shift;
+    }
+    if (f->tables[i].signature == 0x54445344u) {
+      dsdt_pa = MIME_FIRMWARE_PHYS_BASE + f->tables[i].offset;
+    }
+    else if (f->tables[i].signature == 0x53434146u) {
+      facs_pa = MIME_FIRMWARE_PHYS_BASE + f->tables[i].offset;
+    }
+  }
+  total += shift;
+  *total_io = total;
+  uint64_t old_lo = MIME_FIRMWARE_PHYS_BASE + min_off;
+  uint64_t old_hi = MIME_FIRMWARE_PHYS_BASE + old_total;
+  for (uint32_t i = 0; i < f->count; i++) {
+    MimeFirmwareTable *t = &f->tables[i];
+    if ((size_t)t->offset + t->length > total) {
+      continue;
+    }
+    uint8_t *tbl = blob + t->offset;
+    if (t->signature == 0x50434146u && t->length >= 44u) {
+      uint32_t zero32 = 0;
+      if (t->length >= 140u) {
+        memcpy(tbl + 36, &zero32, sizeof(zero32));
+        memcpy(tbl + 132, &facs_pa, sizeof(facs_pa));
+      }
+      else if (facs_pa && facs_pa <= 0xFFFFFFFFull) {
+        uint32_t facs32 = (uint32_t)facs_pa;
+        memcpy(tbl + 36, &facs32, sizeof(facs32));
+      }
+      if (t->length >= 148u) {
+        memcpy(tbl + 40, &zero32, sizeof(zero32));
+        memcpy(tbl + 140, &dsdt_pa, sizeof(dsdt_pa));
+      }
+      else if (dsdt_pa && dsdt_pa <= 0xFFFFFFFFull) {
+        uint32_t dsdt32 = (uint32_t)dsdt_pa;
+        memcpy(tbl + 40, &dsdt32, sizeof(dsdt32));
+      }
+      loaded_acpi_checksum(tbl, t->length);
+    }
+    else if (t->signature == 0x54445358u && t->length >= 36u) {
+      for (uint32_t pos = 36u; pos + 8u <= t->length; pos += 8u) {
+        uint64_t pa = 0;
+        memcpy(&pa, tbl + pos, sizeof(pa));
+        if (pa >= old_lo && pa < old_hi) {
+          pa += shift;
+          memcpy(tbl + pos, &pa, sizeof(pa));
+        }
+      }
+      loaded_acpi_checksum(tbl, t->length);
+    }
+  }
+}
+
 bool mime_firmware_load(const MimePaths *paths, MimeFirmware **out,
                         size_t *size) {
   char path[MIME_PATH_MAX];
@@ -1610,6 +1969,7 @@ bool mime_firmware_load(const MimePaths *paths, MimeFirmware **out,
   close(fd);
   if (blob && total > sizeof(MimeFirmware) &&
       ((MimeFirmware *)blob)->magic == MIME_FIRMWARE_MAGIC) {
+    firmware_isolate_header_page(blob, &total);
     *out = (MimeFirmware *)blob;
     *size = total;
     return true;

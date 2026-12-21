@@ -173,74 +173,136 @@ static bool read_sysfs(const char *path, char *out, size_t size)
     return ok;
 }
 
-static void usb_identity(const char *node, MimeCameraInfo *info, char *product, size_t product_size, char *device_path,
+static bool is_virtual_v4l2(const char *driver, const char *bus_info)
+{
+  if (strstr(driver, "loopback") || strcmp(driver, "vivid") == 0 ||
+      strcmp(driver, "vimc") == 0 || strcmp(driver, "vicodec") == 0 ||
+      strcmp(driver, "visl") == 0) {
+    return true;
+  }
+  if (strncmp(bus_info, "platform:", 9) == 0 ||
+      strstr(bus_info, "v4l2loopback") || strstr(bus_info, "vivid")) {
+    return true;
+  }
+  return false;
+}
+
+static void usb_identity(const char *node, MimeCameraInfo *info, char *product,
+                         size_t product_size, char *device_path,
                          size_t device_size)
 {
-    char link[PATH_MAX], real[PATH_MAX], file[PATH_MAX + 32], text[64];
-    snprintf(link, sizeof(link), "/sys/class/video4linux/%s/device", node);
-    if (!realpath(link, real))
-        return;
-    snprintf(device_path, device_size, "%s", real);
-    /* the parent USB device supplies the camera ID and strings. */
-    snprintf(file, sizeof(file), "%s/bInterfaceNumber", real);
-    if (read_sysfs(file, text, sizeof(text)))
-        info->interface_number = (uint16_t)strtoul(text, nullptr, 16);
-    snprintf(file, sizeof(file), "%s/../idVendor", real);
-    bool usb = read_sysfs(file, text, sizeof(text));
-    if (usb) {
-        info->vendor = (uint16_t)strtoul(text, nullptr, 16);
-        snprintf(file, sizeof(file), "%s/../idProduct", real);
-        if (read_sysfs(file, text, sizeof(text)))
-            info->product = (uint16_t)strtoul(text, nullptr, 16);
-        info->flags |= MIME_CAMERA_FLAG_USB;
-        snprintf(file, sizeof(file), "%s/../product", real);
-        read_sysfs(file, product, product_size);
+  char link[PATH_MAX], real[PATH_MAX], file[PATH_MAX + 32], text[64];
+  snprintf(link, sizeof(link), "/sys/class/video4linux/%s/device", node);
+  if (!realpath(link, real)) {
+    return;
+  }
+  snprintf(device_path, device_size, "%s", real);
+  snprintf(file, sizeof(file), "%s/bInterfaceNumber", real);
+  if (read_sysfs(file, text, sizeof(text))) {
+    info->interface_number = (uint16_t)strtoul(text, nullptr, 16);
+  }
+  snprintf(file, sizeof(file), "%s/../idVendor", real);
+  bool usb = read_sysfs(file, text, sizeof(text));
+  if (usb) {
+    info->vendor = (uint16_t)strtoul(text, nullptr, 16);
+    snprintf(file, sizeof(file), "%s/../idProduct", real);
+    if (read_sysfs(file, text, sizeof(text))) {
+      info->product = (uint16_t)strtoul(text, nullptr, 16);
     }
+    info->flags |= MIME_CAMERA_FLAG_USB;
+    snprintf(file, sizeof(file), "%s/../product", real);
+    read_sysfs(file, product, product_size);
+
+    unsigned long hub = 1, port = 1;
+    snprintf(file, sizeof(file), "%s/../busnum", real);
+    if (read_sysfs(file, text, sizeof(text))) {
+      unsigned long v = strtoul(text, nullptr, 10);
+      if (v > 0 && v <= 9999) {
+        hub = v;
+      }
+    }
+    snprintf(file, sizeof(file), "%s/../devpath", real);
+    if (read_sysfs(file, text, sizeof(text))) {
+      const char *last = strrchr(text, '.');
+      unsigned long v = strtoul(last ? last + 1 : text, nullptr, 10);
+      if (v > 0 && v <= 9999) {
+        port = v;
+      }
+    }
+    snprintf(info->location, sizeof(info->location),
+             "Port_#%04lu.Hub_#%04lu", port, hub);
+  }
+}
+
+static void format_camera_location(const MimeCameraInfo *info,
+                                   const char *bus_info, char *out,
+                                   size_t size)
+{
+  if (info->location[0]) {
+    return;
+  }
+  unsigned dom = 0, bus = 0, dev = 0, fn = 0;
+  if (sscanf(bus_info, "PCI:%x:%x:%x.%x", &dom, &bus, &dev, &fn) == 4 ||
+      sscanf(bus_info, "pci:%x:%x:%x.%x", &dom, &bus, &dev, &fn) == 4) {
+    snprintf(out, size, "PCI bus %u, device %u, function %u", bus, dev, fn);
+    return;
+  }
+  snprintf(out, size, "Port_#0001.Hub_#0001");
 }
 
 static void probe(const char *node, CameraList *list)
 {
-    char path[64];
-    snprintf(path, sizeof(path), "/dev/%s", node);
-    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0)
-        return;
-    struct v4l2_capability cap;
-    if (xioctl(fd, VIDIOC_QUERYCAP, &cap) < 0) {
-        close(fd);
-        return;
-    }
-    uint32_t caps = cap.capabilities & V4L2_CAP_DEVICE_CAPS ? cap.device_caps : cap.capabilities;
-    if (!(caps & V4L2_CAP_VIDEO_CAPTURE) || !(caps & V4L2_CAP_STREAMING)) {
-        close(fd);
-        return;
-    }
-    FormatList formats = {};
-    enumerate_formats(fd, &formats);
+  char path[64];
+  snprintf(path, sizeof(path), "/dev/%s", node);
+  int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    return;
+  }
+  struct v4l2_capability cap;
+  if (xioctl(fd, VIDIOC_QUERYCAP, &cap) < 0) {
     close(fd);
-    if (!formats.count) {
-        free(formats.format);
-        return;
-    }
-    CameraSource *s = camera_list_add(list);
-    if (!s) {
-        free(formats.format);
-        return;
-    }
-    char product[96] = "", device[PATH_MAX] = "";
-    usb_identity(node, &s->info, product, sizeof(product), device, sizeof(device));
-    /* USB cards report "product: interface"; Windows shows only the product. */
-    char card[64];
-    snprintf(card, sizeof(card), "%s", (const char *)cap.card);
-    char *colon = strstr(card, ": ");
-    if (colon)
-        *colon = 0;
-    snprintf(s->info.name, sizeof(s->info.name), "%s", product[0] ? product : card);
-    snprintf(s->info.location, sizeof(s->info.location), "%s", (const char *)cap.bus_info);
-    snprintf(s->key, sizeof(s->key), "v4l2:%s:%s", device[0] ? device : (const char *)cap.bus_info, node);
-    snprintf(s->path, sizeof(s->path), "%s", path);
-    s->formats = formats.format;
-    s->format_count = formats.count;
+    return;
+  }
+  uint32_t caps = cap.capabilities & V4L2_CAP_DEVICE_CAPS ? cap.device_caps
+                                                          : cap.capabilities;
+  if (!(caps & V4L2_CAP_VIDEO_CAPTURE) || !(caps & V4L2_CAP_STREAMING)) {
+    close(fd);
+    return;
+  }
+  if (is_virtual_v4l2((const char *)cap.driver, (const char *)cap.bus_info)) {
+    close(fd);
+    return;
+  }
+  FormatList formats = {};
+  enumerate_formats(fd, &formats);
+  close(fd);
+  if (!formats.count) {
+    free(formats.format);
+    return;
+  }
+  CameraSource *s = camera_list_add(list);
+  if (!s) {
+    free(formats.format);
+    return;
+  }
+  char product[96] = "", device[PATH_MAX] = "";
+  usb_identity(node, &s->info, product, sizeof(product), device,
+               sizeof(device));
+  char card[64];
+  snprintf(card, sizeof(card), "%s", (const char *)cap.card);
+  char *colon = strstr(card, ": ");
+  if (colon) {
+    *colon = 0;
+  }
+  snprintf(s->info.name, sizeof(s->info.name), "%s",
+           product[0] ? product : card);
+  format_camera_location(&s->info, (const char *)cap.bus_info,
+                         s->info.location, sizeof(s->info.location));
+  snprintf(s->key, sizeof(s->key), "v4l2:%s:%s",
+           device[0] ? device : (const char *)cap.bus_info, node);
+  snprintf(s->path, sizeof(s->path), "%s", path);
+  s->formats = formats.format;
+  s->format_count = formats.count;
 }
 
 static int by_node(const void *a, const void *b)

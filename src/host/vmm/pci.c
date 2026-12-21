@@ -114,6 +114,10 @@ static bool find_msix_bar(
   uint8_t cls = cfg[0x0B];
   uint8_t sub = cfg[0x0A];
   uint8_t prog = cfg[0x09];
+  uint16_t vid = get16(cfg);
+  if (cls == 0x03 && vid == 0x8086u && (f->parent < 0 || f->bus == 0)) {
+    return false;
+  }
   uint16_t count = 0;
   if (cls == 0x01 && sub == 0x08) {
     count = 16;
@@ -154,6 +158,55 @@ static bool find_msix_bar(
   return false;
 }
 
+static bool find_rebar_bar(
+  const PciFunction *f, uint8_t *bar_idx, uint8_t *size_pow)
+{
+  if ((f->config[0x0E] & 0x7Fu) != 0 || f->config[0x0B] != 0x03 ||
+      f->parent < 0) {
+    return false;
+  }
+  uint64_t best = 0;
+  uint8_t best_idx = 0;
+  for (uint32_t i = 0; i < 6; i++) {
+    uint32_t bar = get32(f->config + 0x10 + 4 * i);
+    bool is_io = (bar & 1u) != 0;
+    bool is_64 = !is_io && (bar & 6u) == 4u;
+    if (!is_io && f->sizes[i] >= (256ull << 20) && f->sizes[i] > best) {
+      best = f->sizes[i];
+      best_idx = (uint8_t)i;
+    }
+    if (is_64) {
+      i++;
+    }
+  }
+  if (!best) {
+    return false;
+  }
+  uint64_t mib = best >> 20;
+  uint8_t pow = 0;
+  while ((1ull << pow) < mib && pow < 19u) {
+    pow++;
+  }
+  if (pow < 8u) {
+    pow = 8u;
+  }
+  *bar_idx = best_idx;
+  *size_pow = pow;
+  return true;
+}
+
+static void ext_cap_chain_link(
+  uint8_t *cfg, uint16_t *prev_off, uint16_t off, uint16_t id, uint8_t ver)
+{
+  if (*prev_off) {
+    uint32_t prev = get32(cfg + *prev_off);
+    prev = (prev & 0x000FFFFFu) | ((uint32_t)(off & 0xFFCu) << 20);
+    put32(cfg + *prev_off, prev);
+  }
+  put32(cfg + off, ext_cap_hdr(id, ver, 0x000u));
+  *prev_off = off;
+}
+
 static void synthesize_ext_caps(PciFunction *f)
 {
   uint8_t hdr = f->config[0x0E] & 0x7Fu;
@@ -162,22 +215,53 @@ static void synthesize_ext_caps(PciFunction *f)
   }
 
   bool is_bridge = hdr == 1;
-  uint16_t dsn_next = is_bridge ? 0x160u : 0x000u;
+  bool is_endpoint = !is_bridge && f->parent >= 0;
+  uint16_t prev = 0;
 
-  put32(f->config + 0x100, ext_cap_hdr(0x0001u, 2u, 0x150u));
+  ext_cap_chain_link(f->config, &prev, 0x100u, 0x0001u, 2u);
   put32(f->config + 0x10C, 0x00062030u);
   put32(f->config + 0x114, 0x00002000u);
   put32(f->config + 0x118, 0x000000A0u);
 
   uint64_t dsn = pci_dsn(f);
-  put32(f->config + 0x150, ext_cap_hdr(0x0003u, 1u, dsn_next));
+  ext_cap_chain_link(f->config, &prev, 0x150u, 0x0003u, 1u);
   put32(f->config + 0x154, (uint32_t)dsn);
   put32(f->config + 0x158, (uint32_t)(dsn >> 32));
+  uint16_t cursor = 0x160u;
 
   if (is_bridge) {
-    put32(f->config + 0x160, ext_cap_hdr(0x000Du, 1u, 0x000u));
-    put16(f->config + 0x164, 0x001Fu);
-    put16(f->config + 0x166, 0x0000u);
+    ext_cap_chain_link(f->config, &prev, cursor, 0x000Du, 1u);
+    put16(f->config + cursor + 4u, 0x001Fu);
+    put16(f->config + cursor + 6u, 0x0000u);
+    cursor = (uint16_t)(cursor + 0x10u);
+  }
+
+  uint8_t rebar_idx = 0;
+  uint8_t rebar_pow = 0;
+  if (find_rebar_bar(f, &rebar_idx, &rebar_pow) &&
+      cursor + 0x10u <= MIME_PCI_CONFIG) {
+    uint32_t cap_bits = 0;
+    for (uint8_t p = 8u; p <= rebar_pow; p++) {
+      cap_bits |= 1u << (4u + p);
+    }
+    uint32_t ctrl = (uint32_t)(rebar_idx & 7u) | (1u << 5) |
+                    ((uint32_t)(rebar_pow & 0x3Fu) << 8);
+    ext_cap_chain_link(f->config, &prev, cursor, 0x0015u, 1u);
+    put32(f->config + cursor + 4u, cap_bits);
+    put32(f->config + cursor + 8u, ctrl);
+    cursor = (uint16_t)(cursor + 0x10u);
+  }
+
+  if (is_endpoint && cursor + 0x20u <= MIME_PCI_CONFIG) {
+    ext_cap_chain_link(f->config, &prev, cursor, 0x0018u, 1u);
+    put16(f->config + cursor + 4u, 0x1003u);
+    put16(f->config + cursor + 6u, 0x1003u);
+    cursor = (uint16_t)(cursor + 0x10u);
+
+    ext_cap_chain_link(f->config, &prev, cursor, 0x001Eu, 1u);
+    put32(f->config + cursor + 4u, 0x0028001Fu);
+    put32(f->config + cursor + 8u, 0x00000000u);
+    put32(f->config + cursor + 12u, 0x00000000u);
   }
 }
 
@@ -221,7 +305,7 @@ static void synthesize_fallback_caps(PciFunction *f)
   put16(f->config + 0x72, (uint16_t)(0x0002u | (port_type << 4)));
   put32(f->config + 0x74, 0x00008001u);
   put16(f->config + 0x78, 0x2010u);
-  put32(f->config + 0x94, 0x00000010u);
+  put32(f->config + 0x94, port_type == 0u ? 0x00000810u : 0x00000010u);
   if (port_type != 9u) {
     uint8_t spd = (cls == 0x03 || (cls == 0x01 && sub == 0x08)) ? 3u : 2u;
     uint8_t wid = cls == 0x03 ? 16u : (cls == 0x01 && sub == 0x08) ? 4u : 1u;
@@ -384,6 +468,28 @@ static void ext_capability_masks(PciFunction *f)
         break;
       case 0x000Du:
         writable(f, at + 0x06, 0x007Fu, 2);
+        break;
+      case 0x0015u: {
+        uint32_t nbars = (get32(f->config + at + 0x08) >> 5) & 7u;
+        if (!nbars) {
+          nbars = 1u;
+        }
+        if (nbars > 6u) {
+          nbars = 6u;
+        }
+        for (uint32_t k = 0; k < nbars && at + 0x0Cu + k * 8u <= MIME_PCI_CONFIG;
+             k++) {
+          writable(f, at + 0x08u + k * 8u, 0x00003F00u, 4);
+        }
+        break;
+      }
+      case 0x0018u:
+        writable(f, at + 0x04, 0x1FFFu, 2);
+        writable(f, at + 0x06, 0x1FFFu, 2);
+        break;
+      case 0x001Eu:
+        writable(f, at + 0x08, 0xE3FF000Fu, 4);
+        writable(f, at + 0x0C, 0x000000FBu, 4);
         break;
       default:
         break;
@@ -637,35 +743,304 @@ static MimePciCapture *load(const MimePaths *paths)
     return capture;
 }
 
-/* the mcfg the guest is served says where it looks for the configuration spaces in memory. */
+static bool range_overlaps(uint64_t s1, uint64_t e1, uint64_t s2, uint64_t e2)
+{
+  return s1 < e2 && e1 > s2;
+}
+
+static bool ecam_range_collides(
+  const MimeVm *vm, const MimePciBus *b, uint64_t start, uint64_t end)
+{
+  const MimeBootInfo *boot = vm->boot;
+  uint64_t max_gpa = MIME_WINDOW_BASE + MIME_WINDOW_SIZE;
+  if (end <= start || end > max_gpa) {
+    return true;
+  }
+  uint64_t low_limit = vm->pci_mmio_floor ? vm->pci_mmio_floor : 0x10000000ull;
+  if (range_overlaps(start, end, 0, low_limit)) {
+    return true;
+  }
+  uint64_t rom_end =
+    MIME_ROM_BASE + MIME_ALIGN_UP(boot->rom_size, MIME_PAGE_SIZE);
+  if (range_overlaps(start, end, MIME_ROM_BASE, rom_end)) {
+    return true;
+  }
+  if (range_overlaps(start, end, 0xFEC00000ull, 0x100000000ull)) {
+    return true;
+  }
+  if (range_overlaps(start, end, MIME_RAM_BASE, MIME_RAM_BASE + vm->ram_size)) {
+    return true;
+  }
+  if (range_overlaps(start, end, MIME_WINDOW_BASE, max_gpa)) {
+    return true;
+  }
+  if (boot->tpm_crb_phys &&
+      range_overlaps(start, end, boot->tpm_crb_phys,
+                     boot->tpm_crb_phys + 0x5000ull)) {
+    return true;
+  }
+  for (uint32_t i = 0; i < boot->reserved_count && i < MIME_BOOT_MAX_RANGES;
+       i++) {
+    uint64_t rs = boot->reserved[i].base;
+    uint64_t re = rs + boot->reserved[i].size;
+    if (re > rs && range_overlaps(start, end, rs, re)) {
+      return true;
+    }
+  }
+  for (uint32_t i = 0; i < b->ecam_count; i++) {
+    if (range_overlaps(start, end, b->ecams[i].start, b->ecams[i].end)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool allocate_ecam_base(
+  const MimeVm *vm, const MimePciBus *b, uint8_t start_bus, uint8_t end_bus,
+  uint64_t *base_out)
+{
+  uint64_t step = 0x10000000ull;
+  uint64_t lo_off = (uint64_t)start_bus << 20;
+  uint64_t hi_off = ((uint64_t)end_bus + 1u) << 20;
+  uint64_t ram_end = MIME_ALIGN_UP(MIME_RAM_BASE + vm->ram_size, step);
+  uint64_t high_cap = MIME_ALIGN_DOWN(MIME_ROM_BASE, step);
+  if (high_cap >= step && ram_end <= high_cap - step) {
+    for (uint64_t cand = high_cap - step; cand >= ram_end;
+         cand -= step) {
+      if (!ecam_range_collides(vm, b, cand + lo_off, cand + hi_off)) {
+        *base_out = cand;
+        return true;
+      }
+      if (cand < step) {
+        break;
+      }
+    }
+  }
+  static const uint64_t low_cands[] = {
+    0xE0000000ull, 0xD0000000ull, 0xC0000000ull, 0xB0000000ull,
+    0xA0000000ull, 0x90000000ull, 0x80000000ull,
+  };
+  for (size_t i = 0; i < sizeof(low_cands) / sizeof(low_cands[0]); i++) {
+    uint64_t cand = low_cands[i];
+    if (!ecam_range_collides(vm, b, cand + lo_off, cand + hi_off)) {
+      *base_out = cand;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void acpi_fix_checksum(uint8_t *table, uint32_t length)
+{
+  if (length < 10) {
+    return;
+  }
+  table[9] = 0;
+  uint8_t sum = 0;
+  for (uint32_t i = 0; i < length; i++) {
+    sum = (uint8_t)(sum + table[i]);
+  }
+  table[9] = (uint8_t)(0u - sum);
+}
+
+static void xsdt_repoint_table(
+  MimeFirmware *fw, uint8_t *blob, uint32_t fw_size,
+  uint64_t old_pa, uint64_t new_pa)
+{
+  for (uint32_t i = 0; i < fw->count; i++) {
+    const MimeFirmwareTable *t = &fw->tables[i];
+    if (t->signature != 0x54445358u || t->length < 36u ||
+        (uint64_t)t->offset + t->length > fw_size) {
+      continue;
+    }
+    uint8_t *xsdt = blob + t->offset;
+    for (uint32_t pos = 36u; pos + 8u <= t->length; pos += 8u) {
+      uint64_t pa = 0;
+      memcpy(&pa, xsdt + pos, sizeof(pa));
+      if (pa == old_pa) {
+        memcpy(xsdt + pos, &new_pa, sizeof(new_pa));
+      }
+    }
+    acpi_fix_checksum(xsdt, t->length);
+  }
+}
+
+static bool ecam_covers_segment(const MimePciBus *b, uint16_t seg, uint8_t bus)
+{
+  for (uint32_t i = 0; i < b->ecam_count; i++) {
+    if (b->ecams[i].segment != seg) {
+      continue;
+    }
+    uint64_t off = (uint64_t)bus << 20;
+    uint64_t addr = b->ecams[i].base + off;
+    if (addr >= b->ecams[i].start && addr < b->ecams[i].end) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static void find_ecam(MimeVm *vm, MimePciBus *b)
 {
-    MimeBootInfo *boot = vm->boot;
-    if (!boot->firmware_phys || boot->firmware_size < sizeof(MimeFirmware))
-        return;
-    const uint8_t *blob = vm->ram + (boot->firmware_phys - MIME_RAM_BASE);
-    const MimeFirmware *firmware = (const MimeFirmware *)blob;
-    for (uint32_t i = 0; i < firmware->count; i++) {
-        const MimeFirmwareTable *t = &firmware->tables[i];
-        if (t->signature != MCFG || (uint64_t)t->offset + t->length > boot->firmware_size)
-            continue;
-        for (uint32_t at = 44; at + 16 <= t->length; at += 16) {
-            const uint8_t *e = blob + t->offset + at;
-            uint64_t base;
-            memcpy(&base, e, sizeof(base));
-            if (e[11] < e[10] || b->ecam_count >= MIME_PCI_ECAMS)
-                continue;
-            uint64_t start = base + ((uint64_t)e[10] << 20);
-            uint64_t end = base + (((uint64_t)e[11] + 1) << 20);
-            bool ram = start < MIME_RAM_BASE + vm->ram_size && end > MIME_RAM_BASE;
-            bool windows = start < MIME_WINDOW_BASE + MIME_WINDOW_SIZE && end > MIME_WINDOW_BASE;
-            if (ram || windows) {
-                mime_warn("pci: the ecam window at %#llx falls on guest memory, skipped", (unsigned long long)start);
-                continue;
-            }
-            b->ecams[b->ecam_count++] = (PciEcam){get16(e + 8), base, start, end};
-        }
+  MimeBootInfo *boot = vm->boot;
+  if (!boot->firmware_phys || boot->firmware_size < sizeof(MimeFirmware)) {
+    return;
+  }
+  uint8_t *blob = vm->ram + (boot->firmware_phys - MIME_RAM_BASE);
+  MimeFirmware *firmware = (MimeFirmware *)blob;
+  MimeFirmwareTable *mcfg_tbl = nullptr;
+  struct {
+    uint16_t segment;
+    uint64_t orig;
+    uint64_t moved;
+  } remaps[MIME_PCI_ECAMS];
+  uint32_t remap_count = 0;
+
+  for (uint32_t i = 0; i < firmware->count; i++) {
+    MimeFirmwareTable *t = &firmware->tables[i];
+    if (t->signature != MCFG ||
+        (uint64_t)t->offset + t->length > boot->firmware_size) {
+      continue;
     }
+    mcfg_tbl = t;
+    bool patched = false;
+    for (uint32_t at = 44; at + 16 <= t->length; at += 16) {
+      uint8_t *e = blob + t->offset + at;
+      uint64_t base = 0;
+      memcpy(&base, e, sizeof(base));
+      uint16_t seg = get16(e + 8);
+      uint8_t start_bus = e[10];
+      uint8_t end_bus = e[11];
+      if (end_bus < start_bus || b->ecam_count >= MIME_PCI_ECAMS) {
+        continue;
+      }
+      uint64_t lo_off = (uint64_t)start_bus << 20;
+      uint64_t hi_off = ((uint64_t)end_bus + 1u) << 20;
+      uint64_t start = base + lo_off;
+      uint64_t end = base + hi_off;
+      if (start < base || end < base || ecam_range_collides(vm, b, start, end)) {
+        uint64_t moved = 0;
+        bool found = false;
+        for (uint32_t r = 0; r < remap_count; r++) {
+          if (remaps[r].segment == seg && remaps[r].orig == base &&
+              !ecam_range_collides(vm, b, remaps[r].moved + lo_off,
+                                   remaps[r].moved + hi_off)) {
+            moved = remaps[r].moved;
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          found = allocate_ecam_base(vm, b, start_bus, end_bus, &moved);
+          if (found && remap_count < MIME_PCI_ECAMS) {
+            remaps[remap_count].segment = seg;
+            remaps[remap_count].orig = base;
+            remaps[remap_count].moved = moved;
+            remap_count++;
+          }
+        }
+        if (!found) {
+          mime_warn(
+            "pci: ecam segment %u at %#llx collides with guest memory, skipped",
+            seg, (unsigned long long)start);
+          continue;
+        }
+        mime_info("pci: relocated ecam segment %u from %#llx to %#llx", seg,
+                  (unsigned long long)base, (unsigned long long)moved);
+        base = moved;
+        start = base + lo_off;
+        end = base + hi_off;
+        memcpy(e, &base, sizeof(base));
+        patched = true;
+      }
+      b->ecams[b->ecam_count++] = (PciEcam){seg, base, start, end};
+    }
+    if (patched) {
+      acpi_fix_checksum(blob + t->offset, t->length);
+    }
+  }
+
+  struct {
+    uint64_t base;
+    uint16_t seg;
+    uint8_t start_bus;
+    uint8_t end_bus;
+  } synth[MIME_PCI_ECAMS];
+  uint32_t synth_count = 0;
+
+  for (uint32_t i = 0; i < b->count && b->ecam_count < MIME_PCI_ECAMS; i++) {
+    uint16_t seg = b->functions[i].domain;
+    if (ecam_covers_segment(b, seg, b->functions[i].bus)) {
+      continue;
+    }
+    bool dup = false;
+    for (uint32_t s = 0; s < synth_count; s++) {
+      if (synth[s].seg == seg) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) {
+      continue;
+    }
+    uint8_t end_bus = 0;
+    for (uint32_t j = 0; j < b->count; j++) {
+      if (b->functions[j].domain != seg) {
+        continue;
+      }
+      if (b->functions[j].bus > end_bus) {
+        end_bus = b->functions[j].bus;
+      }
+      if (bridge(&b->functions[j]) && b->functions[j].config[0x1A] > end_bus) {
+        end_bus = b->functions[j].config[0x1A];
+      }
+    }
+    uint64_t base = 0;
+    if (!allocate_ecam_base(vm, b, 0, end_bus, &base)) {
+      mime_warn("pci: cannot allocate ecam for segment %u", seg);
+      continue;
+    }
+    uint64_t start = base;
+    uint64_t end = base + (((uint64_t)end_bus + 1u) << 20);
+    b->ecams[b->ecam_count++] = (PciEcam){seg, base, start, end};
+    synth[synth_count].base = base;
+    synth[synth_count].seg = seg;
+    synth[synth_count].start_bus = 0;
+    synth[synth_count].end_bus = end_bus;
+    synth_count++;
+    mime_info("pci: synthesized ecam segment %u buses 0..%u at %#llx",
+              seg, end_bus, (unsigned long long)base);
+  }
+
+  if (synth_count && mcfg_tbl && mcfg_tbl->length >= 44u) {
+    uint32_t add = synth_count * 16u;
+    uint32_t new_len = mcfg_tbl->length + add;
+    size_t aligned = ((size_t)boot->firmware_size + 15u) & ~(size_t)15u;
+    if (aligned <= MIME_FIRMWARE_MAX && new_len <= MIME_FIRMWARE_MAX - aligned) {
+      uint64_t old_pa = MIME_FIRMWARE_PHYS_BASE + mcfg_tbl->offset;
+      uint64_t new_pa = MIME_FIRMWARE_PHYS_BASE + aligned;
+      if (aligned > boot->firmware_size) {
+        memset(blob + boot->firmware_size, 0, aligned - boot->firmware_size);
+      }
+      uint8_t *dst = blob + aligned;
+      memcpy(dst, blob + mcfg_tbl->offset, mcfg_tbl->length);
+      for (uint32_t s = 0; s < synth_count; s++) {
+        uint8_t *e = dst + mcfg_tbl->length + s * 16u;
+        memset(e, 0, 16u);
+        memcpy(e, &synth[s].base, sizeof(synth[s].base));
+        put16(e + 8, synth[s].seg);
+        e[10] = synth[s].start_bus;
+        e[11] = synth[s].end_bus;
+      }
+      put32(dst + 4, new_len);
+      acpi_fix_checksum(dst, new_len);
+      mcfg_tbl->offset = (uint32_t)aligned;
+      mcfg_tbl->length = new_len;
+      boot->firmware_size = (uint32_t)(aligned + new_len);
+      vm->firmware_size = boot->firmware_size;
+      xsdt_repoint_table(firmware, blob, boot->firmware_size, old_pa, new_pa);
+    }
+  }
 }
 
 bool mime_pci_init(MimeVm *vm)

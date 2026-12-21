@@ -863,25 +863,71 @@ static void strip_alsa_suffix(char *text)
   }
 }
 
+static bool has_acp_token(const char *text)
+{
+  if (!text) {
+    return false;
+  }
+  for (const char *p = text; p[0] && p[1] && p[2]; p++) {
+    if (strncasecmp(p, "acp", 3) != 0) {
+      continue;
+    }
+    if (p > text && isalpha((unsigned char)p[-1])) {
+      continue;
+    }
+    char next = p[3];
+    if (next == 'i' || next == 'I') {
+      continue;
+    }
+    if (!next || next == ' ' || next == '-' || next == '_' || next == '/' ||
+        isdigit((unsigned char)next)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool audio_meta_has_acp(const Object *node, const Object *card)
+{
+  if (has_acp_token(node->mixer) || has_acp_token(node->description) ||
+      has_acp_token(node->name)) {
+    return true;
+  }
+  if (!card) {
+    return false;
+  }
+  return has_acp_token(card->mixer) || has_acp_token(card->adapter) ||
+         has_acp_token(card->vendor) || has_acp_token(card->product);
+}
+
 static void normalize_adapter(
   const Object *node, const Object *card, uint32_t form, char *out,
   size_t size)
 {
   const char *bus = (card && card->bus[0]) ? card->bus : node->bus;
-  bool is_usb_bt = !strcasecmp(bus, "usb") || !strcasecmp(bus, "bluetooth");
-  if (is_usb_bt) {
+  bool is_bt = !strcasecmp(bus, "bluetooth") ||
+               !strncasecmp(bus, "bluez", 5) ||
+               contains_ci(node->name, "bluez");
+  bool is_usb = !is_bt &&
+                (!strcasecmp(bus, "usb") ||
+                 (!bus[0] && contains_ci(node->name, "usb")));
+  if (is_usb || is_bt) {
     const char *raw = (card && card->product[0]) ? card->product
                       : (card && card->adapter[0]) ? card->adapter
                                                    : node->description;
     if (raw && raw[0] && !contains_ci(raw, "alsa_") &&
-        !contains_ci(raw, "pci-") && !contains_ci(raw, "built-in audio") &&
+        !contains_ci(raw, "bluez_") && !contains_ci(raw, "pci-") &&
+        !contains_ci(raw, "built-in audio") &&
         !contains_ci(raw, "hd audio controller")) {
       char clean[64];
       copy(clean, sizeof(clean), raw);
       strip_alsa_suffix(clean);
       if (clean[0]) {
-        if (!strcasecmp(clean, "usb audio")) {
+        if (!is_bt && !strcasecmp(clean, "usb audio")) {
           copy(out, size, "USB Audio Device");
+        }
+        else if (is_bt && !strcasecmp(clean, "bluetooth audio")) {
+          copy(out, size, "Bluetooth Audio Device");
         }
         else {
           copy(out, size, clean);
@@ -889,7 +935,7 @@ static void normalize_adapter(
         return;
       }
     }
-    copy(out, size, "USB Audio Device");
+    copy(out, size, is_bt ? "Bluetooth Audio Device" : "USB Audio Device");
     return;
   }
 
@@ -922,7 +968,13 @@ static void normalize_adapter(
                 audio_meta_has(node, card, "raphael") ||
                 audio_meta_has(node, card, "renoir") ||
                 audio_meta_has(node, card, "cezanne") ||
-                audio_meta_has(node, card, "phoenix");
+                audio_meta_has(node, card, "phoenix") ||
+                audio_meta_has(node, card, "strix") ||
+                audio_meta_has(node, card, "krackan") ||
+                audio_meta_has(node, card, "hawk point") ||
+                audio_meta_has(node, card, "granite ridge") ||
+                audio_meta_has(node, card, "audio coprocessor") ||
+                audio_meta_has_acp(node, card);
   if (is_amd) {
     if (is_display || vid == 0x1002u || audio_meta_has(node, card, "radeon") ||
         audio_meta_has(node, card, "navi")) {
@@ -941,6 +993,9 @@ static void normalize_adapter(
                   audio_meta_has(node, card, "raptor lake") ||
                   audio_meta_has(node, card, "meteor lake") ||
                   audio_meta_has(node, card, "arrow lake") ||
+                  audio_meta_has(node, card, "lunar lake") ||
+                  audio_meta_has(node, card, "lunarlake") ||
+                  audio_meta_has(node, card, "panther lake") ||
                   audio_meta_has(node, card, "comet lake") ||
                   audio_meta_has(node, card, "cannon lake") ||
                   audio_meta_has(node, card, "coffee lake") ||
@@ -985,6 +1040,20 @@ static void normalize_adapter(
   }
 
   copy(out, size, "High Definition Audio Device");
+}
+
+static uint32_t infer_bus(const Object *node, const Object *card)
+{
+  const char *bus = (card && card->bus[0]) ? card->bus : node->bus;
+  if (!strcasecmp(bus, "usb") ||
+      (!bus[0] && contains_ci(node->name, "usb"))) {
+    return MIME_AUDIO_BUS_USB;
+  }
+  if (!strcasecmp(bus, "bluetooth") || !strncasecmp(bus, "bluez", 5) ||
+      contains_ci(node->name, "bluez")) {
+    return MIME_AUDIO_BUS_BLUETOOTH;
+  }
+  return MIME_AUDIO_BUS_HDA;
 }
 
 void mime_pipewire_list(bool capture, MimeAudioDeviceList *out)
@@ -1040,6 +1109,7 @@ void mime_pipewire_list(bool capture, MimeAudioDeviceList *out)
         }
 
         d->form = infer_form(node, card, route_desc, route_type, capture);
+        d->bus = infer_bus(node, card);
         normalize_port(d->form, capture, d->port, sizeof(d->port));
         normalize_adapter(node, card, d->form, d->adapter, sizeof(d->adapter));
         snprintf(d->name, sizeof(d->name), "%s (%s)", d->port, d->adapter);

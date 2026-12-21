@@ -188,87 +188,191 @@ static bool under(const char *path, const char *dir)
     return !strncmp(path, dir, n) && (path[n] == '/' || !path[n]);
 }
 
-/* mounts that are part of the system rather than a drive of the user. */
 static bool system_mount(const char *mount, const MimePaths *paths)
 {
-    static const char *const trees[] = {"/boot", "/efi",  "/usr",  "/var",      "/opt", "/srv", "/tmp",
-                                        "/nix",  "/gnu",  "/snap", "/proc",     "/sys", "/dev", "/etc",
-                                        "/bin",  "/sbin", "/lib",  "/lib64",    "/recovery", "/swap"};
-    if (!strcmp(mount, "/") || !strcmp(mount, "/home") || !strcmp(mount, "/root"))
-        return true;
-    for (size_t i = 0; i < MIME_ARRAY_COUNT(trees); i++)
-        if (under(mount, trees[i]))
-            return true;
-    if (under(mount, "/run") && !under(mount, "/run/media"))
-        return true;
-    /* drive_c's own tree is C: already. */
-    return under(mount, paths->drive_c);
+  static const char *const trees[] = {
+    "/boot", "/efi", "/esp", "/usr", "/var", "/opt", "/srv", "/tmp",
+    "/nix", "/gnu", "/snap", "/proc", "/sys", "/dev", "/etc",
+    "/bin", "/sbin", "/lib", "/lib64", "/recovery", "/swap",
+    "/sysroot", "/ostree", "/persist", "/.snapshots",
+  };
+  if (!strcmp(mount, "/") || !strcmp(mount, "/home") ||
+      !strcmp(mount, "/root")) {
+    return true;
+  }
+  for (size_t i = 0; i < MIME_ARRAY_COUNT(trees); i++) {
+    if (under(mount, trees[i])) {
+      return true;
+    }
+  }
+  if (under(mount, "/run") && !under(mount, "/run/media")) {
+    return true;
+  }
+  return under(mount, paths->drive_c);
+}
+
+static void add_taken_dev(dev_t *taken, size_t *taken_count, size_t cap,
+                          dev_t dev)
+{
+  for (size_t i = 0; i < *taken_count; i++) {
+    if (taken[i] == dev) {
+      return;
+    }
+  }
+  if (*taken_count < cap) {
+    taken[(*taken_count)++] = dev;
+  }
+}
+
+static bool has_taken_dev(const dev_t *taken, size_t taken_count, dev_t dev)
+{
+  for (size_t i = 0; i < taken_count; i++) {
+    if (taken[i] == dev) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static size_t scan_host(const MimePaths *paths, Found *out, size_t max)
 {
-    FILE *f = fopen("/proc/self/mountinfo", "re");
-    if (!f)
-        return 0;
-    size_t count = 0;
-    dev_t taken[64];
-    size_t taken_count = 0;
-    char line[4 * MIME_PATH_MAX];
-    while (count < max && fgets(line, sizeof(line), f)) {
-        char *fields[64];
-        int n = 0;
-        char *save = nullptr;
-        for (char *t = strtok_r(line, " \n", &save); t && n < 64; t = strtok_r(nullptr, " \n", &save))
-            fields[n++] = t;
-        int dash = 6;
-        while (dash < n && strcmp(fields[dash], "-"))
-            dash++;
-        if (n < 10 || dash + 3 > n)
-            continue;
-        unsigned major, minor;
-        if (sscanf(fields[2], "%u:%u", &major, &minor) != 2)
-            continue;
-        char *root = fields[3], *mount = fields[4], *options = fields[5];
-        const char *type = fields[dash + 1];
-        char *source = fields[dash + 2];
-        unescape_octal(root);
-        unescape_octal(mount);
-        unescape_octal(source);
-        /* a bind mount or a btrfs subvolume shows part of a file system, not a drive. */
-        if (strcmp(root, "/") || strncmp(source, "/dev/", 5) || system_mount(mount, paths))
-            continue;
-        if (strlen(mount) >= sizeof(out->drive.root))
-            continue;
-        dev_t dev = makedev(major, minor);
-        bool seen = false;
-        for (size_t i = 0; i < taken_count; i++)
-            seen |= taken[i] == dev;
-        if (seen)
-            continue;
-        if (taken_count < MIME_ARRAY_COUNT(taken))
-            taken[taken_count++] = dev;
+  FILE *f = fopen("/proc/self/mountinfo", "re");
+  if (!f) {
+    return 0;
+  }
+  size_t count = 0;
+  dev_t taken[64];
+  size_t taken_count = 0;
+  struct stat root_st;
+  if (stat("/", &root_st) == 0) {
+    add_taken_dev(taken, &taken_count, MIME_ARRAY_COUNT(taken), root_st.st_dev);
+  }
+  if (stat("/home", &root_st) == 0) {
+    add_taken_dev(taken, &taken_count, MIME_ARRAY_COUNT(taken), root_st.st_dev);
+  }
+  char line[4 * MIME_PATH_MAX];
+  while (fgets(line, sizeof(line), f)) {
+    char *fields[64];
+    int n = 0;
+    char *save = nullptr;
+    for (char *t = strtok_r(line, " \n", &save); t && n < 64;
+         t = strtok_r(nullptr, " \n", &save)) {
+      fields[n++] = t;
+    }
+    int dash = 6;
+    while (dash < n && strcmp(fields[dash], "-")) {
+      dash++;
+    }
+    if (n < 10 || dash + 3 > n) {
+      continue;
+    }
+    unsigned major, minor;
+    if (sscanf(fields[2], "%u:%u", &major, &minor) != 2) {
+      continue;
+    }
+    char *mount = fields[4];
+    char *source = fields[dash + 2];
+    unescape_octal(mount);
+    unescape_octal(source);
+    if (strcmp(mount, "/") != 0 && strcmp(mount, "/home") != 0) {
+      continue;
+    }
+    add_taken_dev(taken, &taken_count, MIME_ARRAY_COUNT(taken),
+                  makedev(major, minor));
+    if (!strncmp(source, "/dev/", 5)) {
+      struct stat blk;
+      if (stat(source, &blk) == 0 && S_ISBLK(blk.st_mode)) {
+        add_taken_dev(taken, &taken_count, MIME_ARRAY_COUNT(taken),
+                      blk.st_rdev);
+      }
+    }
+  }
+  rewind(f);
+  while (count < max && fgets(line, sizeof(line), f)) {
+    char *fields[64];
+    int n = 0;
+    char *save = nullptr;
+    for (char *t = strtok_r(line, " \n", &save); t && n < 64;
+         t = strtok_r(nullptr, " \n", &save)) {
+      fields[n++] = t;
+    }
+    int dash = 6;
+    while (dash < n && strcmp(fields[dash], "-")) {
+      dash++;
+    }
+    if (n < 10 || dash + 3 > n) {
+      continue;
+    }
+    unsigned major, minor;
+    if (sscanf(fields[2], "%u:%u", &major, &minor) != 2) {
+      continue;
+    }
+    char *root = fields[3], *mount = fields[4], *options = fields[5];
+    const char *type = fields[dash + 1];
+    char *source = fields[dash + 2];
+    unescape_octal(root);
+    unescape_octal(mount);
+    unescape_octal(source);
+    bool is_btrfs_subvol = strcmp(type, "btrfs") == 0 && root[0] == '/';
+    if ((strcmp(root, "/") && !is_btrfs_subvol) ||
+        strncmp(source, "/dev/", 5) || system_mount(mount, paths)) {
+      continue;
+    }
+    if (strlen(mount) >= sizeof(out->drive.root)) {
+      continue;
+    }
+    dev_t dev = makedev(major, minor);
+    dev_t blk_dev = 0;
+    struct stat blk;
+    if (stat(source, &blk) == 0 && S_ISBLK(blk.st_mode)) {
+      blk_dev = blk.st_rdev;
+    }
+    if (strcmp(root, "/") != 0 && !blk_dev) {
+      continue;
+    }
+    if (has_taken_dev(taken, taken_count, dev) ||
+        (blk_dev && has_taken_dev(taken, taken_count, blk_dev))) {
+      continue;
+    }
+    add_taken_dev(taken, &taken_count, MIME_ARRAY_COUNT(taken), dev);
+    if (blk_dev) {
+      add_taken_dev(taken, &taken_count, MIME_ARRAY_COUNT(taken), blk_dev);
+    }
 
-        Found *d = &out[count++];
-        memset(d, 0, sizeof(*d));
-        mime_strlcpy(d->drive.root, mount, sizeof(d->drive.root));
-        char uuid[96] = {}, label[96];
-        if (disk_link("/dev/disk/by-uuid", dev, uuid, sizeof(uuid)))
-            snprintf(d->key, sizeof(d->key), "uuid:%s", uuid);
-        else
-            snprintf(d->key, sizeof(d->key), "path:%s", mount);
-        d->drive.serial = serial_of(uuid[0] ? uuid : nullptr, d->key);
-        if (disk_link("/dev/disk/by-label", dev, label, sizeof(label))) {
-            unescape_hex(label);
-            set_label(&d->drive, label);
-        } else {
-            label_from_mount(&d->drive);
-        }
-        if (!strcmp(type, "iso9660") || !strcmp(type, "udf") || major == 11)
-            d->drive.flags |= MIME_FS_DRIVE_CDROM | MIME_FS_DRIVE_READ_ONLY;
-        else if (sysfs_flag(major, minor, "removable"))
-            d->drive.flags |= MIME_FS_DRIVE_REMOVABLE;
-        if (!strcmp(options, "ro") || !strncmp(options, "ro,", 3))
-            d->drive.flags |= MIME_FS_DRIVE_READ_ONLY;
+    dev_t id_dev = blk_dev ? blk_dev : dev;
+    unsigned id_maj = blk_dev ? major(blk_dev) : major;
+    unsigned id_min = blk_dev ? minor(blk_dev) : minor;
+    Found *d = &out[count++];
+    memset(d, 0, sizeof(*d));
+    mime_strlcpy(d->drive.root, mount, sizeof(d->drive.root));
+    char uuid[96] = {}, label[96];
+    if (disk_link("/dev/disk/by-uuid", id_dev, uuid, sizeof(uuid)) ||
+        (id_dev != dev &&
+         disk_link("/dev/disk/by-uuid", dev, uuid, sizeof(uuid)))) {
+      snprintf(d->key, sizeof(d->key), "uuid:%s", uuid);
+    }
+    else {
+      snprintf(d->key, sizeof(d->key), "path:%s", mount);
+    }
+    d->drive.serial = serial_of(uuid[0] ? uuid : nullptr, d->key);
+    if (disk_link("/dev/disk/by-label", id_dev, label, sizeof(label)) ||
+        (id_dev != dev &&
+         disk_link("/dev/disk/by-label", dev, label, sizeof(label)))) {
+      unescape_hex(label);
+      set_label(&d->drive, label);
+    }
+    else {
+      label_from_mount(&d->drive);
+    }
+    if (!strcmp(type, "iso9660") || !strcmp(type, "udf") || id_maj == 11) {
+      d->drive.flags |= MIME_FS_DRIVE_CDROM | MIME_FS_DRIVE_READ_ONLY;
+    }
+    else if (sysfs_flag(id_maj, id_min, "removable")) {
+      d->drive.flags |= MIME_FS_DRIVE_REMOVABLE;
+    }
+    if (!strcmp(options, "ro") || !strncmp(options, "ro,", 3)) {
+      d->drive.flags |= MIME_FS_DRIVE_READ_ONLY;
+    }
     }
     fclose(f);
     return count;
