@@ -6486,6 +6486,21 @@ static bool handle_io(MimeVcpu *vcpu)
   return true;
 }
 
+/*
+ * a thread takes the affinity of the one that starts it, so the threads the host starts for a call of the guest
+ * would all share the processor of the vcpu that made the call.
+ */
+static void keep_threads_free(void)
+{
+  cpu_set_t all;
+  pthread_attr_t attr;
+  if (sched_getaffinity(0, sizeof(all), &all) || pthread_attr_init(&attr))
+    return;
+  if (!pthread_attr_setaffinity_np(&attr, sizeof(all), &all))
+    pthread_setattr_default_np(&attr);
+  pthread_attr_destroy(&attr);
+}
+
 static void *vcpu_main(void *arg)
 {
     MimeVcpu *vcpu = arg;
@@ -6795,6 +6810,7 @@ bool mime_vm_start(MimeVm *vm)
 {
     mime_vm_record_kernel_text(vm);
     mime_kvm_prefault_open(vm);
+    keep_threads_free();
     for (uint32_t i = 0; i < vm->vcpu_count; i++) {
         vm->vcpus[i].vm = vm;
         vm->vcpus[i].index = i;
