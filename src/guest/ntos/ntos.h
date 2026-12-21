@@ -522,6 +522,7 @@ typedef struct _KPRCB {
     BOOLEAN CacheShared[5];
     ULONG64 StartCycles;
     ULONG64 ActiveTimerBuckets[4];
+    ULONG64 UserGsBase; /* what the last user thread left in the user gs base, 0 while one runs. */
     volatile ULONG64 ActiveCr3;
 } KPRCB, *PKPRCB;
 MIME_STATIC_ASSERT(offsetof(KPRCB, LegacyNumber) == 0x4, "LegacyNumber");

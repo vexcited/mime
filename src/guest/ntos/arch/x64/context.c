@@ -398,8 +398,6 @@ BOOLEAN KiServiceSingleStep(PKTHREAD thread, PKTRAP_FRAME frame, PEXCEPTION_RECO
 }
 
 static PKTHREAD g_prev_switched[MAXIMUM_PROCESSORS];
-static PKTHREAD g_last_user_thread[MAXIMUM_PROCESSORS];
-static ULONG64 g_last_user_sw[MAXIMUM_PROCESSORS];
 static ULONG64 g_bk_code_lo;
 static ULONG64 g_bk_code_hi;
 static ULONG64 g_bk_code_span;
@@ -539,28 +537,18 @@ void KiSwapContext(PKTHREAD old, PKTHREAD next)
     /* the processor holds the breakpoints of the thread that runs, and none for threads without. */
     if ((next->UserDr7 & DR7_ACTIVE) || (old->UserDr7 & DR7_ACTIVE))
         load_debug(next);
-    ULONG cpu = KeGetCurrentPrcb()->Number;
+    PKPRCB prcb = KeGetCurrentPrcb();
+    ULONG cpu = prcb->Number;
     /* in user mode gs is the teb, swapped in at each return there; a program may change it with wrgsbase. */
     if (old->Teb) {
-        if (next->Teb) {
-            ULONG lo, hi;
-            __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(MSR_KERNEL_GS_BASE));
-            old->UserGsBase = (ULONG64)hi << 32 | lo;
-        }
-        else if (cpu < MAXIMUM_PROCESSORS) {
-            g_last_user_thread[cpu] = old;
-            g_last_user_sw[cpu] = old->ContextSwitches;
-        }
+        old->UserGsBase = KiReadMsr(MSR_KERNEL_GS_BASE);
+        prcb->UserGsBase = old->UserGsBase;
     }
     if (next->Teb) {
-        BOOLEAN same_user = !old->Teb && cpu < MAXIMUM_PROCESSORS &&
-                            g_last_user_thread[cpu] == next &&
-                            g_last_user_sw[cpu] == next->ContextSwitches - 1u;
-        if (!same_user) {
-            KiWriteMsr(MSR_KERNEL_GS_BASE, next->UserGsBase >= 0x10000ull ? next->UserGsBase : (ULONG64)next->Teb);
-            if (cpu < MAXIMUM_PROCESSORS)
-                g_last_user_thread[cpu] = nullptr;
-        }
+        ULONG64 base = next->UserGsBase >= 0x10000ull ? next->UserGsBase : (ULONG64)next->Teb;
+        if (prcb->UserGsBase != base)
+            KiWriteMsr(MSR_KERNEL_GS_BASE, base);
+        prcb->UserGsBase = 0;
     }
     if (next->Teb32)
         set_teb32((ULONG_PTR)next->Teb32);
