@@ -1,10 +1,78 @@
 LIBRARY fwpuclnt.dll
 EXPORTS
+    FwpmBfeStateGet0
+    FwpmBfeStateSubscribeChanges0
+    FwpmBfeStateUnsubscribeChanges0
+    FwpmCalloutAdd0
+    FwpmCalloutCreateEnumHandle0
+    FwpmCalloutDeleteById0
+    FwpmCalloutDeleteByKey0
+    FwpmCalloutDestroyEnumHandle0
+    FwpmCalloutEnum0
+    FwpmCalloutGetById0
+    FwpmCalloutGetByKey0
     FwpmEngineClose0
+    FwpmEngineGetOption0
     FwpmEngineOpen0
+    FwpmEngineSetOption0
+    FwpmFilterAdd0
+    FwpmFilterCreateEnumHandle0
+    FwpmFilterDeleteById0
+    FwpmFilterDeleteByKey0
+    FwpmFilterDestroyEnumHandle0
+    FwpmFilterEnum0
+    FwpmFilterGetById0
+    FwpmFilterGetByKey0
     FwpmFreeMemory0
+    FwpmLayerCreateEnumHandle0
+    FwpmLayerDestroyEnumHandle0
+    FwpmLayerEnum0
+    FwpmLayerGetById0
+    FwpmLayerGetByKey0
+    FwpmNetEventSubscribe0
+    FwpmNetEventSubscribe1
+    FwpmNetEventSubscribe2
+    FwpmNetEventSubscribe3
+    FwpmNetEventSubscribe4
+    FwpmNetEventUnsubscribe0
+    FwpmProviderAdd0
+    FwpmProviderContextAdd0
     FwpmProviderContextAdd1
+    FwpmProviderContextAdd2
+    FwpmProviderContextAdd3
+    FwpmProviderContextCreateEnumHandle0
+    FwpmProviderContextDeleteById0
     FwpmProviderContextDeleteByKey0
+    FwpmProviderContextDestroyEnumHandle0
+    FwpmProviderContextEnum0
+    FwpmProviderContextEnum1
+    FwpmProviderContextEnum2
+    FwpmProviderContextEnum3
+    FwpmProviderContextGetById0
+    FwpmProviderContextGetById1
+    FwpmProviderContextGetById2
+    FwpmProviderContextGetById3
+    FwpmProviderContextGetByKey0
+    FwpmProviderContextGetByKey1
+    FwpmProviderContextGetByKey2
+    FwpmProviderContextGetByKey3
+    FwpmProviderCreateEnumHandle0
+    FwpmProviderDeleteByKey0
+    FwpmProviderDestroyEnumHandle0
+    FwpmProviderEnum0
+    FwpmProviderGetByKey0
+    FwpmSessionCreateEnumHandle0
+    FwpmSessionDestroyEnumHandle0
+    FwpmSessionEnum0
+    FwpmSubLayerAdd0
+    FwpmSubLayerCreateEnumHandle0
+    FwpmSubLayerDeleteByKey0
+    FwpmSubLayerDestroyEnumHandle0
+    FwpmSubLayerEnum0
+    FwpmSubLayerGetByKey0
+    FwpmTransactionAbort0
+    FwpmTransactionBegin0
+    FwpmTransactionCommit0
     IkeextSaGetById1
     NamespaceCallout
     WSAQuerySocketSecurity

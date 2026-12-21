@@ -1,0 +1,4 @@
+LIBRARY bfe.dll
+EXPORTS
+  ServiceMain
+  SvchostPushServiceGlobals

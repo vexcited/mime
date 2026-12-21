@@ -828,16 +828,14 @@ ADVAPI BOOL WINAPI QueryServiceConfigW(SC_HANDLE service, LPQUERY_SERVICE_CONFIG
         config->lpBinaryPathName = place(&at, path, path_n);
         config->lpLoadOrderGroup = place(&at, group, group_n);
         config->dwTagId = tag;
-        if (deps && deps_n) {
-            config->lpDependencies = (WCHAR *)at;
-            memcpy(at, deps, deps_n * sizeof(WCHAR));
-            ((WCHAR *)at)[deps_n] = 0;
-            at += (deps_n + 1) * sizeof(WCHAR);
-        } else {
-            config->lpDependencies = (WCHAR *)at;
-            ((WCHAR *)at)[0] = 0;
-            at += sizeof(WCHAR);
+        config->lpDependencies = (WCHAR *)at;
+        if (deps_chars) {
+          memcpy(at, deps, deps_chars * sizeof(WCHAR));
+          at += deps_chars * sizeof(WCHAR);
         }
+        ((WCHAR *)at)[0] = 0;
+        ((WCHAR *)at)[1] = 0;
+        at += 2 * sizeof(WCHAR);
         config->lpServiceStartName = account ? place(&at, account, account_n) : nullptr;
         config->lpDisplayName = place(&at, display, display_n);
         *needed = total;

@@ -261,6 +261,186 @@ static ULONG default_processors(void)
     return info.dwNumberOfProcessors ? info.dwNumberOfProcessors : 1;
 }
 
+#define ETW_CTRL_START 1u
+#define ETW_CTRL_STOP 2u
+#define ETW_CTRL_QUERY 3u
+#define ETW_CTRL_UPDATE 4u
+#define ETW_CTRL_FLUSH 5u
+#define ETW_CTRL_INCREMENT 6u
+#define ETW_LI_SIZE 0xB0u
+
+static void li_put16(BYTE *b, ULONG off, USHORT v)
+{
+  memcpy(b + off, &v, sizeof(v));
+}
+
+static void li_put32(BYTE *b, ULONG off, ULONG v)
+{
+  memcpy(b + off, &v, sizeof(v));
+}
+
+static void li_put64(BYTE *b, ULONG off, ULONGLONG v)
+{
+  memcpy(b + off, &v, sizeof(v));
+}
+
+static ULONG li_get32(const BYTE *b, ULONG off)
+{
+  ULONG v = 0;
+  memcpy(&v, b + off, sizeof(v));
+  return v;
+}
+
+static ULONGLONG li_get64(const BYTE *b, ULONG off)
+{
+  ULONGLONG v = 0;
+  memcpy(&v, b + off, sizeof(v));
+  return v;
+}
+
+static BOOL is_kernel_logger_req(
+  ULONGLONG handle,
+  PCWSTR name,
+  const EVENT_TRACE_PROPERTIES_ *p
+)
+{
+  if (name && (!_wcsicmp(name, L"NT Kernel Logger") ||
+               !_wcsicmp(name, L"Circular Kernel Context Logger"))) {
+    return TRUE;
+  }
+  if (p && (!memcmp(&p->Wnode.Guid, &g_system_trace_control, sizeof(GUID)) ||
+            !memcmp(
+              &p->Wnode.Guid, &g_circular_kernel_context, sizeof(GUID)
+            ))) {
+    return TRUE;
+  }
+  if (handle) {
+    USHORT id = (USHORT)handle;
+    if (id < ETWS_FIRST_ID || id == 0xFFFFu) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static ULONG kernel_trace_control(
+  ULONG op,
+  ULONGLONG handle,
+  PCWSTR name,
+  EVENT_TRACE_PROPERTIES_ *p,
+  PULONGLONG handle_out
+)
+{
+  BYTE info[ETW_LI_SIZE] = {};
+  WCHAR name_buf[256] = {};
+  WCHAR file_buf[260] = {};
+  ULONG size = p->Wnode.BufferSize;
+  ULONG flags = p->Wnode.Flags;
+  ULONG name_off = p->LoggerNameOffset;
+  ULONG file_off = p->LogFileNameOffset;
+
+  li_put32(info, 0x00, ETW_LI_SIZE);
+  li_put64(info, 0x08, handle);
+  memcpy(info + 0x18, &p->Wnode.Guid, sizeof(GUID));
+  li_put32(info, 0x28, p->Wnode.ClientContext);
+  li_put32(info, 0x2C, WNODE_FLAG_TRACED_GUID);
+  li_put32(info, 0x30, p->BufferSize);
+  li_put32(info, 0x34, p->MinimumBuffers);
+  li_put32(info, 0x38, p->MaximumBuffers);
+  li_put32(info, 0x3C, p->MaximumFileSize);
+  li_put32(info, 0x40, p->LogFileMode);
+  li_put32(info, 0x44, p->FlushTimer);
+  li_put32(info, 0x48, p->EnableFlags);
+  li_put32(info, 0x4C, (ULONG)p->AgeLimit);
+
+  if (name && *name) {
+    SIZE_T nlen = wcsnlen(name, RTL_NUMBER_OF(name_buf) - 1);
+    memcpy(name_buf, name, nlen * sizeof(WCHAR));
+    name_buf[nlen] = 0;
+    li_put16(info, 0x90, (USHORT)(nlen * sizeof(WCHAR)));
+  }
+  li_put16(info, 0x92, (USHORT)sizeof(name_buf));
+  li_put64(info, 0x98, (ULONGLONG)(ULONG_PTR)name_buf);
+
+  if (file_off && file_off < size &&
+      (op == ETW_CTRL_START || op == ETW_CTRL_UPDATE)) {
+    PCWSTR file = (PCWSTR)((const BYTE *)p + file_off);
+    SIZE_T flen = wcsnlen(file, (size - file_off) / sizeof(WCHAR));
+    if (flen >= RTL_NUMBER_OF(file_buf)) {
+      return ERROR_FILENAME_EXCED_RANGE;
+    }
+    if (flen) {
+      memcpy(file_buf, file, flen * sizeof(WCHAR));
+      file_buf[flen] = 0;
+      li_put16(info, 0x80, (USHORT)(flen * sizeof(WCHAR)));
+    }
+  }
+  li_put16(info, 0x82, (USHORT)sizeof(file_buf));
+  li_put64(info, 0x88, (ULONGLONG)(ULONG_PTR)file_buf);
+
+  ULONG ctrl_code = op;
+#if !defined(_WIN64)
+  ctrl_code |= 0x80000000u;
+#endif
+  ULONG returned = 0;
+  NTSTATUS st = NtTraceControl(
+    ctrl_code, info, sizeof(info), info, sizeof(info), &returned
+  );
+  if (!NT_SUCCESS(st)) {
+    return RtlNtStatusToDosError(st);
+  }
+
+  ULONGLONG out_handle = li_get64(info, 0x08);
+  p->Wnode.ProviderId = 0;
+  p->Wnode.HistoricalContext = out_handle;
+  memcpy(&p->Wnode.Guid, info + 0x18, sizeof(GUID));
+  p->Wnode.ClientContext = li_get32(info, 0x28);
+  p->Wnode.Flags = (flags & WNODE_FLAG_VERSIONED_PROPERTIES) |
+                   WNODE_FLAG_TRACED_GUID;
+  p->Wnode.BufferSize = size;
+  p->BufferSize = li_get32(info, 0x30);
+  p->MinimumBuffers = li_get32(info, 0x34);
+  p->MaximumBuffers = li_get32(info, 0x38);
+  p->MaximumFileSize = li_get32(info, 0x3C);
+  p->LogFileMode = li_get32(info, 0x40);
+  p->FlushTimer = li_get32(info, 0x44);
+  p->EnableFlags = li_get32(info, 0x48);
+  p->AgeLimit = (LONG)li_get32(info, 0x4C);
+  p->NumberOfBuffers = li_get32(info, 0x60);
+  p->FreeBuffers = li_get32(info, 0x64);
+  p->EventsLost = li_get32(info, 0x68);
+  p->BuffersWritten = li_get32(info, 0x6C);
+  p->LogBuffersLost = li_get32(info, 0x70);
+  p->RealTimeBuffersLost = li_get32(info, 0x74);
+  p->LoggerThreadId = (HANDLE)(ULONG_PTR)li_get64(info, 0x78);
+  p->LoggerNameOffset = name_off;
+  p->LogFileNameOffset = file_off;
+
+  ULONG err = ERROR_SUCCESS;
+  if (name_off) {
+    ULONG nbytes = (hex_name_length(name_buf) + 1) * sizeof(WCHAR);
+    if (name_off + nbytes <= size) {
+      memcpy((BYTE *)p + name_off, name_buf, nbytes);
+    }
+    else {
+      err = ERROR_MORE_DATA_;
+    }
+  }
+  if (file_off) {
+    ULONG fbytes = (hex_name_length(file_buf) + 1) * sizeof(WCHAR);
+    if (file_off + fbytes <= size) {
+      memcpy((BYTE *)p + file_off, file_buf, fbytes);
+    }
+    else {
+      err = ERROR_MORE_DATA_;
+    }
+  }
+  if (handle_out && !err) {
+    *handle_out = out_handle;
+  }
+  return err;
+}
+
 static ULONG start_trace(PULONGLONG handle_out, PCWSTR name, EVENT_TRACE_PROPERTIES_ *p)
 {
     if (!p || !handle_out)
@@ -272,11 +452,9 @@ static ULONG start_trace(PULONGLONG handle_out, PCWSTR name, EVENT_TRACE_PROPERT
     if (error)
         return error;
     SIZE_T name_length = wcslen(name);
-    BOOL kernel = !_wcsicmp(name, L"NT Kernel Logger") || !_wcsicmp(name, L"Circular Kernel Context Logger");
-    if (kernel)
-        return ERROR_NOT_SUPPORTED;
-    if (!memcmp(&p->Wnode.Guid, &g_system_trace_control, sizeof(GUID)) || !memcmp(&p->Wnode.Guid, &g_circular_kernel_context, sizeof(GUID)))
-        return ERROR_INVALID_PARAMETER;
+    if (is_kernel_logger_req(0, name, p)) {
+      return kernel_trace_control(ETW_CTRL_START, 0, name, p, handle_out);
+    }
     PCWSTR file = p->LogFileNameOffset ? (PCWSTR)((BYTE *)p + p->LogFileNameOffset) : nullptr;
     SIZE_T file_length = file ? wcsnlen(file, (p->Wnode.BufferSize - p->LogFileNameOffset) / sizeof(WCHAR)) : 0;
     SIZE_T needed = header + (name_length + 1) * sizeof(WCHAR) + (file ? (file_length + 1) * sizeof(WCHAR) : 0);
@@ -444,6 +622,13 @@ static ULONG control_trace(ULONGLONG handle, PCWSTR name, EVENT_TRACE_PROPERTIES
         return ERROR_INVALID_PARAMETER;
     if (code > CONTROL_INCREMENT_FILE)
         return ERROR_INVALID_PARAMETER;
+    if (is_kernel_logger_req(handle, name, p)) {
+      static const ULONG k_ops[] = {
+        ETW_CTRL_QUERY, ETW_CTRL_STOP, ETW_CTRL_UPDATE,
+        ETW_CTRL_FLUSH, ETW_CTRL_INCREMENT,
+      };
+      return kernel_trace_control(k_ops[code], handle, name, p, nullptr);
+    }
     if (code != CONTROL_QUERY && !may_control())
         return ERROR_ACCESS_DENIED;
     ETWS_TABLE *table = etws_table(FALSE);
@@ -592,8 +777,27 @@ static ULONG query_all(EVENT_TRACE_PROPERTIES_ **array, ULONG capacity, PULONG c
     if (!count || (capacity && (!array || !*array)))
         return ERROR_INVALID_PARAMETER;
     *count = 0;
-    ETWS_TABLE *table = etws_table(FALSE);
+    static const ULONGLONG k_kernel_ids[] = {0xFFFFull, 2ull};
     ULONG found = 0;
+    for (ULONG k = 0; k < RTL_NUMBER_OF(k_kernel_ids); k++) {
+      EVENT_TRACE_PROPERTIES_ scratch = {};
+      EVENT_TRACE_PROPERTIES_ *p;
+      if (found >= capacity) {
+        scratch.Wnode.BufferSize = PROPERTIES_SIZE;
+        p = &scratch;
+      }
+      else {
+        p = array[found];
+      }
+      p->Wnode.HistoricalContext = k_kernel_ids[k];
+      ULONG error = wide
+        ? control_trace(k_kernel_ids[k], nullptr, p, CONTROL_QUERY)
+        : control_ansi(k_kernel_ids[k], nullptr, p, CONTROL_QUERY);
+      if (!error || error == ERROR_MORE_DATA_) {
+        found++;
+      }
+    }
+    ETWS_TABLE *table = etws_table(FALSE);
     for (ULONG i = 0; table && i < ETWS_MAX_SESSIONS; i++) {
         EVENT_TRACE_PROPERTIES_ scratch = {};
         EVENT_TRACE_PROPERTIES_ *p;

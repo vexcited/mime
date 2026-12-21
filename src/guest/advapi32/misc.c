@@ -1,79 +1,54 @@
-/*
- * event logging and hardware profiles. there is no event log service: sources accept every report and write it to
- * the debug output. the service control manager is in scm.c.
- */
 #include "advapi32_private.h"
+#include <mime/win32/rpc.h>
+#include <mime/win32/rpcndr.h>
 
-/* ---------------------------------------------------------------- event log */
-
-#define EVENT_SOURCE_MAGIC 0x4E564545 /* "EEVN" */
-
-typedef struct EVENT_SOURCE {
-    DWORD Magic;
-    WCHAR Name[];
-} EVENT_SOURCE;
-
-ADVAPI HANDLE WINAPI RegisterEventSourceW(LPCWSTR server, LPCWSTR source)
-{
-    if (!AdvIsLocalSystem(server)) {
-        AdvSetError(RPC_S_SERVER_UNAVAILABLE);
-        return nullptr;
-    }
-    if (!source)
-        source = L"";
-    SIZE_T n = wcslen(source);
-    EVENT_SOURCE *s = AdvAlloc(sizeof(*s) + (n + 1) * sizeof(WCHAR));
-    if (!s) {
-        AdvSetError(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
-    }
-    s->Magic = EVENT_SOURCE_MAGIC;
-    memcpy(s->Name, source, (n + 1) * sizeof(WCHAR));
-    return s;
-}
-
-ADVAPI HANDLE WINAPI RegisterEventSourceA(LPCSTR server, LPCSTR source)
-{
-    PWSTR s = AdvAnsiToWide(server), n = AdvAnsiToWide(source);
-    HANDLE h = (!server || s) && (!source || n) ? RegisterEventSourceW(s, n) : nullptr;
-    AdvFree(s);
-    AdvFree(n);
-    return h;
-}
-
-static EVENT_SOURCE *event_source(HANDLE h)
-{
-    EVENT_SOURCE *s = h;
-    if (!s || s->Magic != EVENT_SOURCE_MAGIC) {
-        AdvSetError(ERROR_INVALID_HANDLE);
-        return nullptr;
-    }
-    return s;
-}
-
-ADVAPI BOOL WINAPI DeregisterEventSource(HANDLE h)
-{
-    EVENT_SOURCE *s = event_source(h);
-    if (!s)
-        return FALSE;
-    s->Magic = 0;
-    AdvFree(s);
-    return TRUE;
-}
-
-/* ---------------------------------------------------------------- reading event logs */
-
-#define EVENT_LOG_MAGIC 0x474C5645 /* "EVLG" */
+#define EVENT_SOURCE_MAGIC 0x4E564545
+#define EVENT_LOG_MAGIC 0x474C5645
 #define EVENTLOG_SEQUENTIAL_READ_ 0x0001
 #define EVENTLOG_SEEK_READ_ 0x0002
 #define EVENTLOG_FORWARDS_READ_ 0x0004
 #define EVENTLOG_BACKWARDS_READ_ 0x0008
 #define EVENTLOG_RECORD_SIGNATURE 0x654C664Cu
 
+#define EVEN_OP_CLEAR_W 0
+#define EVEN_OP_CLOSE 2
+#define EVEN_OP_DEREGISTER 3
+#define EVEN_OP_NUM_RECORDS 4
+#define EVEN_OP_OLDEST_RECORD 5
+#define EVEN_OP_CHANGE_NOTIFY 6
+#define EVEN_OP_OPEN_W 7
+#define EVEN_OP_REGISTER_W 8
+#define EVEN_OP_READ_W 10
+#define EVEN_OP_REPORT_W 11
+#define EVEN_OP_READ_A 17
+#define EVEN_OP_GET_LOG_INFO 22
+
+typedef struct EVENT_SOURCE {
+  DWORD Magic;
+  int Channel;
+  BOOL HasRpc;
+  RPC_BINDING_HANDLE RpcBinding;
+  BYTE RpcCtx[20];
+  WCHAR Name[];
+} EVENT_SOURCE;
+
+typedef struct EVENT_LOG {
+  DWORD Magic;
+  int Channel;
+  DWORD LastRecord;
+  BOOL CursorSet;
+  BOOL HasRpc;
+  RPC_BINDING_HANDLE RpcBinding;
+  BYTE RpcCtx[20];
+  HANDLE LocalNotify;
+  WCHAR Name[];
+} EVENT_LOG;
+
 #define EVLOG_CHANNEL_APP 0
 #define EVLOG_CHANNEL_SYS 1
-#define EVLOG_CHANNEL_SEC 2
-#define EVLOG_CHANNEL_COUNT 3
+#define EVLOG_CHANNEL_SETUP 2
+#define EVLOG_CHANNEL_SEC 3
+#define EVLOG_CHANNEL_COUNT 4
 #define EVLOG_MAX_RECORDS 256
 
 typedef struct EVENTLOGRECORD_ {
@@ -114,20 +89,384 @@ typedef struct EVLOG_CHANNEL {
   DWORD Count;
   DWORD Cap;
   DWORD NextRecord;
+  HANDLE NotifyEvent;
 } EVLOG_CHANNEL;
-
-typedef struct EVENT_LOG {
-  DWORD Magic;
-  int Channel;
-  DWORD Cursor;
-  BOOL CursorSet;
-  WCHAR Name[];
-} EVENT_LOG;
 
 static SRWLOCK g_evlog_lock = SRWLOCK_INIT;
 static INIT_ONCE g_evlog_once = INIT_ONCE_STATIC_INIT;
 static EVLOG_CHANNEL g_evlog_channels[EVLOG_CHANNEL_COUNT];
 static WCHAR g_evlog_computer[64] = L"DESKTOP";
+
+typedef RPC_STATUS(RPC_ENTRY *EVEN_COMPOSE_W)(
+  RPC_WSTR obj,
+  RPC_WSTR protseq,
+  RPC_WSTR addr,
+  RPC_WSTR ep,
+  RPC_WSTR opts,
+  RPC_WSTR *out
+);
+typedef RPC_STATUS(RPC_ENTRY *EVEN_FROM_STR_W)(
+  RPC_WSTR str,
+  RPC_BINDING_HANDLE *binding
+);
+typedef RPC_STATUS(RPC_ENTRY *EVEN_STR_FREE_W)(RPC_WSTR *str);
+typedef RPC_STATUS(RPC_ENTRY *EVEN_BIND_FREE)(RPC_BINDING_HANDLE *binding);
+typedef RPC_STATUS(RPC_ENTRY *EVEN_GET_BUF)(RPC_MESSAGE *msg);
+typedef RPC_STATUS(RPC_ENTRY *EVEN_SEND_RECV)(RPC_MESSAGE *msg);
+typedef RPC_STATUS(RPC_ENTRY *EVEN_FREE_BUF)(RPC_MESSAGE *msg);
+
+typedef struct EVEN_RPC_FUNCS {
+  EVEN_COMPOSE_W Compose;
+  EVEN_FROM_STR_W FromStr;
+  EVEN_STR_FREE_W StrFree;
+  EVEN_BIND_FREE BindFree;
+  EVEN_GET_BUF GetBuf;
+  EVEN_SEND_RECV SendRecv;
+  EVEN_FREE_BUF FreeBuf;
+} EVEN_RPC_FUNCS;
+
+static const RPC_CLIENT_INTERFACE g_even_client_if = {
+  sizeof(RPC_CLIENT_INTERFACE),
+  {
+    {0x82273fdc, 0xe32a, 0x18c3, {0x3f, 0x78, 0x82, 0x79, 0x29, 0xdc, 0x23, 0xea}},
+    {0, 0},
+  },
+  {
+    {0x8A885D04, 0x1CEB, 0x11C9, {0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60}},
+    {2, 0},
+  },
+  nullptr,
+  0,
+  0,
+  0,
+  nullptr,
+  0,
+};
+
+static BOOL even_load_rpc(EVEN_RPC_FUNCS *fn)
+{
+  static EVEN_RPC_FUNCS cached;
+  static LONG state;
+  if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) {
+    HMODULE mod = LoadLibraryW(L"rpcrt4.dll");
+    if (!mod) {
+      return FALSE;
+    }
+    EVEN_RPC_FUNCS tmp = {
+      (EVEN_COMPOSE_W)(void *)GetProcAddress(mod, "RpcStringBindingComposeW"),
+      (EVEN_FROM_STR_W)(void *)GetProcAddress(
+        mod, "RpcBindingFromStringBindingW"
+      ),
+      (EVEN_STR_FREE_W)(void *)GetProcAddress(mod, "RpcStringFreeW"),
+      (EVEN_BIND_FREE)(void *)GetProcAddress(mod, "RpcBindingFree"),
+      (EVEN_GET_BUF)(void *)GetProcAddress(mod, "I_RpcGetBuffer"),
+      (EVEN_SEND_RECV)(void *)GetProcAddress(mod, "I_RpcSendReceive"),
+      (EVEN_FREE_BUF)(void *)GetProcAddress(mod, "I_RpcFreeBuffer"),
+    };
+    if (!tmp.Compose || !tmp.FromStr || !tmp.StrFree || !tmp.BindFree ||
+        !tmp.GetBuf || !tmp.SendRecv || !tmp.FreeBuf) {
+      return FALSE;
+    }
+    cached = tmp;
+    __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+  }
+  *fn = cached;
+  return TRUE;
+}
+
+typedef struct EVEN_BUF {
+  BYTE *Data;
+  DWORD Len;
+  DWORD Cap;
+  BOOL Failed;
+} EVEN_BUF;
+
+static void even_buf_reserve(EVEN_BUF *b, DWORD extra)
+{
+  if (b->Failed) {
+    return;
+  }
+  if (extra > 0x1000000u || b->Len > 0x1000000u - extra) {
+    b->Failed = TRUE;
+    return;
+  }
+  DWORD need = b->Len + extra;
+  if (need <= b->Cap) {
+    return;
+  }
+  DWORD cap = b->Cap ? b->Cap * 2 : 256;
+  while (cap < need) {
+    cap *= 2;
+  }
+  BYTE *grown = AdvAllocZero(cap);
+  if (!grown) {
+    b->Failed = TRUE;
+    return;
+  }
+  if (b->Data && b->Len) {
+    memcpy(grown, b->Data, b->Len);
+  }
+  AdvFree(b->Data);
+  b->Data = grown;
+  b->Cap = cap;
+}
+
+static void even_buf_align(EVEN_BUF *b, DWORD align)
+{
+  DWORD rem = b->Len & (align - 1);
+  if (rem) {
+    DWORD pad = align - rem;
+    even_buf_reserve(b, pad);
+    if (!b->Failed) {
+      memset(b->Data + b->Len, 0, pad);
+      b->Len += pad;
+    }
+  }
+}
+
+static void even_buf_bytes(EVEN_BUF *b, const void *src, DWORD len)
+{
+  if (!len) {
+    return;
+  }
+  even_buf_reserve(b, len);
+  if (!b->Failed) {
+    memcpy(b->Data + b->Len, src, len);
+    b->Len += len;
+  }
+}
+
+static void even_buf_u16(EVEN_BUF *b, WORD v)
+{
+  even_buf_align(b, 2);
+  even_buf_bytes(b, &v, sizeof(v));
+}
+
+static void even_buf_u32(EVEN_BUF *b, DWORD v)
+{
+  even_buf_align(b, 4);
+  even_buf_bytes(b, &v, sizeof(v));
+}
+
+static void even_buf_ustr(EVEN_BUF *b, LPCWSTR s)
+{
+  even_buf_align(b, 4);
+  SIZE_T chars = s ? wcslen(s) : 0;
+  if (chars > 32766u) {
+    chars = 32766u;
+  }
+  WORD byte_len = (WORD)(chars * sizeof(WCHAR));
+  WORD max_len = chars ? (WORD)((chars + 1) * sizeof(WCHAR)) : 0;
+  even_buf_u16(b, byte_len);
+  even_buf_u16(b, max_len);
+  even_buf_u32(b, chars ? 0x00020000u : 0u);
+  if (chars) {
+    even_buf_u32(b, (DWORD)(chars + 1));
+    even_buf_u32(b, 0);
+    even_buf_u32(b, (DWORD)chars);
+    even_buf_bytes(b, s, byte_len);
+  }
+}
+
+static BOOL even_rpc_call(
+  RPC_BINDING_HANDLE binding,
+  unsigned int opnum,
+  const EVEN_BUF *req,
+  BYTE **reply_out,
+  DWORD *reply_len_out
+)
+{
+  EVEN_RPC_FUNCS fn = {};
+  if (!binding || req->Failed || !even_load_rpc(&fn)) {
+    return FALSE;
+  }
+  RPC_MESSAGE msg = {};
+  msg.Handle = binding;
+  msg.DataRepresentation = NDR_LOCAL_DATA_REPRESENTATION;
+  msg.ProcNum = opnum;
+  msg.RpcInterfaceInformation = (void *)&g_even_client_if;
+  msg.BufferLength = req->Len;
+  if (fn.GetBuf(&msg) != RPC_S_OK) {
+    return FALSE;
+  }
+  if (req->Len && msg.Buffer) {
+    memcpy(msg.Buffer, req->Data, req->Len);
+  }
+  RPC_STATUS st = fn.SendRecv(&msg);
+  if (st != RPC_S_OK) {
+    fn.FreeBuf(&msg);
+    return FALSE;
+  }
+  BYTE *copy = nullptr;
+  if (msg.BufferLength && msg.Buffer) {
+    copy = AdvAlloc(msg.BufferLength);
+    if (!copy) {
+      fn.FreeBuf(&msg);
+      return FALSE;
+    }
+    memcpy(copy, msg.Buffer, msg.BufferLength);
+  }
+  *reply_out = copy;
+  *reply_len_out = msg.BufferLength;
+  fn.FreeBuf(&msg);
+  return TRUE;
+}
+
+static BOOL even_rpc_open(
+  LPCWSTR name,
+  BOOL is_source,
+  RPC_BINDING_HANDLE *out_bind,
+  BYTE out_ctx[20]
+)
+{
+  EVEN_RPC_FUNCS fn = {};
+  if (!even_load_rpc(&fn)) {
+    return FALSE;
+  }
+  RPC_WSTR str = nullptr;
+  if (fn.Compose(
+        nullptr, (RPC_WSTR)L"ncalrpc", nullptr, (RPC_WSTR)L"eventlog", nullptr,
+        &str
+      ) != RPC_S_OK) {
+    return FALSE;
+  }
+  RPC_BINDING_HANDLE binding = nullptr;
+  RPC_STATUS st = fn.FromStr(str, &binding);
+  fn.StrFree(&str);
+  if (st != RPC_S_OK || !binding) {
+    return FALSE;
+  }
+
+  EVEN_BUF req = {};
+  even_buf_u32(&req, 0);
+  even_buf_ustr(&req, name ? name : L"");
+  even_buf_ustr(&req, L"");
+  even_buf_u32(&req, 1);
+  even_buf_u32(&req, 1);
+
+  BYTE *rep = nullptr;
+  DWORD rep_len = 0;
+  BOOL ok = even_rpc_call(
+    binding, is_source ? EVEN_OP_REGISTER_W : EVEN_OP_OPEN_W, &req, &rep,
+    &rep_len
+  );
+  AdvFree(req.Data);
+  if (ok && rep && rep_len >= 24) {
+    LONG status = 0;
+    memcpy(&status, rep + 20, sizeof(status));
+    if (status == 0) {
+      memcpy(out_ctx, rep, 20);
+      *out_bind = binding;
+      AdvFree(rep);
+      return TRUE;
+    }
+  }
+  AdvFree(rep);
+  fn.BindFree(&binding);
+  return FALSE;
+}
+
+static void even_rpc_close(
+  RPC_BINDING_HANDLE binding,
+  BYTE ctx[20],
+  BOOL is_source
+)
+{
+  if (!binding) {
+    return;
+  }
+  EVEN_BUF req = {};
+  even_buf_bytes(&req, ctx, 20);
+  BYTE *rep = nullptr;
+  DWORD rep_len = 0;
+  even_rpc_call(
+    binding, is_source ? EVEN_OP_DEREGISTER : EVEN_OP_CLOSE, &req, &rep,
+    &rep_len
+  );
+  AdvFree(req.Data);
+  AdvFree(rep);
+  EVEN_RPC_FUNCS fn = {};
+  if (even_load_rpc(&fn)) {
+    fn.BindFree(&binding);
+  }
+}
+
+static int evlog_local_channel_index(LPCWSTR log_name)
+{
+  if (log_name && !_wcsicmp(log_name, L"System")) {
+    return EVLOG_CHANNEL_SYS;
+  }
+  if (log_name && !_wcsicmp(log_name, L"Setup")) {
+    return EVLOG_CHANNEL_SETUP;
+  }
+  if (log_name && !_wcsicmp(log_name, L"Security")) {
+    return EVLOG_CHANNEL_SEC;
+  }
+  return EVLOG_CHANNEL_APP;
+}
+
+static int evlog_resolve_channel_local(LPCWSTR name, BOOL is_source)
+{
+  if (!name || !name[0]) {
+    return EVLOG_CHANNEL_APP;
+  }
+  if (!is_source) {
+    if (!_wcsicmp(name, L"System")) {
+      return EVLOG_CHANNEL_SYS;
+    }
+    if (!_wcsicmp(name, L"Setup")) {
+      return EVLOG_CHANNEL_SETUP;
+    }
+    if (!_wcsicmp(name, L"Security")) {
+      return EVLOG_CHANNEL_SEC;
+    }
+    if (!_wcsicmp(name, L"Application")) {
+      return EVLOG_CHANNEL_APP;
+    }
+  }
+  HKEY root = nullptr;
+  if (RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\EventLog",
+        0, KEY_READ, &root
+      ) == ERROR_SUCCESS) {
+    for (DWORD i = 0;; i++) {
+      WCHAR log_name[64];
+      DWORD cch = RTL_NUMBER_OF(log_name);
+      LSTATUS st = RegEnumKeyExW(
+        root, i, log_name, &cch, nullptr, nullptr, nullptr, nullptr
+      );
+      if (st == ERROR_NO_MORE_ITEMS) {
+        break;
+      }
+      if (st != ERROR_SUCCESS || !_wcsicmp(log_name, L"Parameters")) {
+        continue;
+      }
+      HKEY log_key = nullptr;
+      if (RegOpenKeyExW(root, log_name, 0, KEY_READ, &log_key) !=
+          ERROR_SUCCESS) {
+        continue;
+      }
+      HKEY sub = nullptr;
+      BOOL found = RegOpenKeyExW(log_key, name, 0, KEY_READ, &sub) ==
+                   ERROR_SUCCESS;
+      if (sub) {
+        RegCloseKey(sub);
+      }
+      RegCloseKey(log_key);
+      if (found) {
+        RegCloseKey(root);
+        return evlog_local_channel_index(log_name);
+      }
+    }
+    RegCloseKey(root);
+  }
+  return EVLOG_CHANNEL_APP;
+}
+
+static int evlog_resolve_channel(LPCWSTR name, BOOL is_source)
+{
+  return evlog_resolve_channel_local(name, is_source);
+}
 
 static DWORD evlog_now_unix(void)
 {
@@ -135,8 +474,9 @@ static DWORD evlog_now_unix(void)
   GetSystemTimeAsFileTime(&ft);
   ULONGLONG now = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
   const ULONGLONG epoch = 116444736000000000ULL;
-  if (now <= epoch)
+  if (now <= epoch) {
     return 1700000000u;
+  }
   return (DWORD)((now - epoch) / 10000000ULL);
 }
 
@@ -147,19 +487,23 @@ static DWORD evlog_boot_unix(void)
   return now > up ? now - up : now;
 }
 
-static int evlog_channel_for(LPCWSTR name)
-{
-  if (name && !_wcsicmp(name, L"System"))
-    return EVLOG_CHANNEL_SYS;
-  if (name && !_wcsicmp(name, L"Security"))
-    return EVLOG_CHANNEL_SEC;
-  return EVLOG_CHANNEL_APP;
-}
-
 static void evlog_append_locked(
-  int ch_idx, DWORD ts, LPCWSTR source, DWORD id, WORD type, WORD category,
-  WORD nstrings, LPCWSTR *strings, const void *data, DWORD data_len)
+  int ch_idx,
+  DWORD ts,
+  LPCWSTR source,
+  DWORD id,
+  WORD type,
+  WORD category,
+  WORD nstrings,
+  LPCWSTR *strings,
+  const void *data,
+  DWORD data_len,
+  BOOL signal_notify
+)
 {
+  if (ch_idx < 0 || ch_idx >= EVLOG_CHANNEL_COUNT) {
+    ch_idx = EVLOG_CHANNEL_APP;
+  }
   EVLOG_CHANNEL *ch = &g_evlog_channels[ch_idx];
   if (ch->Count >= EVLOG_MAX_RECORDS) {
     memmove(ch->Items, ch->Items + 1, (ch->Count - 1) * sizeof(EVLOG_ENTRY));
@@ -167,11 +511,13 @@ static void evlog_append_locked(
   }
   else if (ch->Count == ch->Cap) {
     DWORD cap = ch->Cap ? ch->Cap * 2 : 16;
-    if (cap > EVLOG_MAX_RECORDS)
+    if (cap > EVLOG_MAX_RECORDS) {
       cap = EVLOG_MAX_RECORDS;
+    }
     EVLOG_ENTRY *grown = AdvAllocZero(cap * sizeof(EVLOG_ENTRY));
-    if (!grown)
+    if (!grown) {
       return;
+    }
     if (ch->Items) {
       memcpy(grown, ch->Items, ch->Count * sizeof(EVLOG_ENTRY));
       AdvFree(ch->Items);
@@ -189,8 +535,9 @@ static void evlog_append_locked(
   e->EventCategory = category;
   if (source && source[0]) {
     SIZE_T slen = wcslen(source);
-    if (slen >= RTL_NUMBER_OF(e->Source))
+    if (slen >= RTL_NUMBER_OF(e->Source)) {
       slen = RTL_NUMBER_OF(e->Source) - 1;
+    }
     memcpy(e->Source, source, slen * sizeof(WCHAR));
     e->Source[slen] = 0;
   }
@@ -199,8 +546,9 @@ static void evlog_append_locked(
   for (WORD i = 0; i < nstrings && strings; i++) {
     LPCWSTR s = strings[i] ? strings[i] : L"";
     SIZE_T slen = wcslen(s);
-    if (pos + slen + 1 > RTL_NUMBER_OF(e->Strings))
+    if (pos + slen + 1 > RTL_NUMBER_OF(e->Strings)) {
       break;
+    }
     memcpy(e->Strings + pos, s, (slen + 1) * sizeof(WCHAR));
     pos += (DWORD)slen + 1;
     stored++;
@@ -212,6 +560,9 @@ static void evlog_append_locked(
     memcpy(e->Data, data, copy);
     e->DataLength = copy;
   }
+  if (signal_notify && ch->NotifyEvent) {
+    SetEvent(ch->NotifyEvent);
+  }
 }
 
 static BOOL CALLBACK evlog_init_once(INIT_ONCE *once, PVOID param, PVOID *ctx)
@@ -220,49 +571,42 @@ static BOOL CALLBACK evlog_init_once(INIT_ONCE *once, PVOID param, PVOID *ctx)
   (void)param;
   (void)ctx;
   DWORD cch = RTL_NUMBER_OF(g_evlog_computer);
-  if (!GetComputerNameW(g_evlog_computer, &cch) || !g_evlog_computer[0])
+  if (!GetComputerNameW(g_evlog_computer, &cch) || !g_evlog_computer[0]) {
     wcscpy(g_evlog_computer, L"DESKTOP");
+  }
 
   WCHAR build[32] = L"26300";
   DWORD bsize = sizeof(build);
-  RegGetValueW(HKEY_LOCAL_MACHINE,
-               L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
-               L"CurrentBuildNumber", RRF_RT_REG_SZ, nullptr, build, &bsize);
+  RegGetValueW(
+    HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+    L"CurrentBuildNumber", RRF_RT_REG_SZ, nullptr, build, &bsize
+  );
 
   DWORD boot = evlog_boot_unix();
   AcquireSRWLockExclusive(&g_evlog_lock);
 
   LPCWSTR kg_strs[] = {L"10", L"0", build, L"1"};
-  evlog_append_locked(EVLOG_CHANNEL_SYS, boot,
-                      L"Microsoft-Windows-Kernel-General", 12, 4, 1, 4,
-                      kg_strs, nullptr, 0);
-
+  evlog_append_locked(
+    EVLOG_CHANNEL_SYS, boot, L"Microsoft-Windows-Kernel-General", 12, 4, 1, 4,
+    kg_strs, nullptr, 0, FALSE
+  );
   LPCWSTR ev6009_strs[] = {L"10.00.", build, L"Multiprocessor Free"};
-  evlog_append_locked(EVLOG_CHANNEL_SYS, boot, L"EventLog", 6009, 4, 0, 3,
-                      ev6009_strs, nullptr, 0);
-
-  evlog_append_locked(EVLOG_CHANNEL_SYS, boot, L"EventLog", 6005, 4, 0, 0,
-                      nullptr, nullptr, 0);
-
-  LPCWSTR scm1_strs[] = {L"Windows Event Log", L"running"};
-  evlog_append_locked(EVLOG_CHANNEL_SYS, boot + 1, L"Service Control Manager",
-                      7036, 4, 0, 2, scm1_strs, nullptr, 0);
-
-  LPCWSTR scm2_strs[] = {L"Security Center", L"running"};
-  evlog_append_locked(EVLOG_CHANNEL_SYS, boot + 1, L"Service Control Manager",
-                      7036, 4, 0, 2, scm2_strs, nullptr, 0);
-
-  evlog_append_locked(EVLOG_CHANNEL_APP, boot + 1,
-                      L"Microsoft-Windows-Security-SPP", 900, 4, 0, 0,
-                      nullptr, nullptr, 0);
-
-  LPCWSTR esent_strs[] = {L"svchost", L"SoftwareDistribution"};
-  evlog_append_locked(EVLOG_CHANNEL_APP, boot + 2, L"ESENT", 102, 4, 1, 2,
-                      esent_strs, nullptr, 0);
-
-  evlog_append_locked(EVLOG_CHANNEL_SEC, boot,
-                      L"Microsoft-Windows-Security-Auditing", 4608, 8, 12288,
-                      0, nullptr, nullptr, 0);
+  evlog_append_locked(
+    EVLOG_CHANNEL_SYS, boot, L"EventLog", 6009, 4, 0, 3, ev6009_strs, nullptr,
+    0, FALSE
+  );
+  evlog_append_locked(
+    EVLOG_CHANNEL_SYS, boot, L"EventLog", 6005, 4, 0, 0, nullptr, nullptr, 0,
+    FALSE
+  );
+  evlog_append_locked(
+    EVLOG_CHANNEL_APP, boot + 1, L"Microsoft-Windows-Security-SPP", 900, 4, 0,
+    0, nullptr, nullptr, 0, FALSE
+  );
+  evlog_append_locked(
+    EVLOG_CHANNEL_SEC, boot, L"Microsoft-Windows-Security-Auditing", 4608, 8,
+    12288, 0, nullptr, nullptr, 0, FALSE
+  );
 
   ReleaseSRWLockExclusive(&g_evlog_lock);
   return TRUE;
@@ -271,6 +615,63 @@ static BOOL CALLBACK evlog_init_once(INIT_ONCE *once, PVOID param, PVOID *ctx)
 static void evlog_ensure_init(void)
 {
   InitOnceExecuteOnce(&g_evlog_once, evlog_init_once, nullptr, nullptr);
+}
+
+ADVAPI HANDLE WINAPI RegisterEventSourceW(LPCWSTR server, LPCWSTR source)
+{
+  if (!AdvIsLocalSystem(server)) {
+    AdvSetError(RPC_S_SERVER_UNAVAILABLE);
+    return nullptr;
+  }
+  if (!source) {
+    source = L"";
+  }
+  SIZE_T n = wcslen(source);
+  EVENT_SOURCE *s = AdvAllocZero(sizeof(*s) + (n + 1) * sizeof(WCHAR));
+  if (!s) {
+    AdvSetError(ERROR_NOT_ENOUGH_MEMORY);
+    return nullptr;
+  }
+  s->Magic = EVENT_SOURCE_MAGIC;
+  s->Channel = evlog_resolve_channel(source, TRUE);
+  s->HasRpc = even_rpc_open(source, TRUE, &s->RpcBinding, s->RpcCtx);
+  memcpy(s->Name, source, (n + 1) * sizeof(WCHAR));
+  return s;
+}
+
+ADVAPI HANDLE WINAPI RegisterEventSourceA(LPCSTR server, LPCSTR source)
+{
+  PWSTR s = AdvAnsiToWide(server);
+  PWSTR n = AdvAnsiToWide(source);
+  HANDLE h =
+    (!server || s) && (!source || n) ? RegisterEventSourceW(s, n) : nullptr;
+  AdvFree(s);
+  AdvFree(n);
+  return h;
+}
+
+static EVENT_SOURCE *event_source(HANDLE h)
+{
+  EVENT_SOURCE *s = h;
+  if (!s || s->Magic != EVENT_SOURCE_MAGIC) {
+    AdvSetError(ERROR_INVALID_HANDLE);
+    return nullptr;
+  }
+  return s;
+}
+
+ADVAPI BOOL WINAPI DeregisterEventSource(HANDLE h)
+{
+  EVENT_SOURCE *s = event_source(h);
+  if (!s) {
+    return FALSE;
+  }
+  if (s->HasRpc) {
+    even_rpc_close(s->RpcBinding, s->RpcCtx, TRUE);
+  }
+  s->Magic = 0;
+  AdvFree(s);
+  return TRUE;
 }
 
 ADVAPI HANDLE WINAPI OpenEventLogW(LPCWSTR server, LPCWSTR source)
@@ -283,7 +684,6 @@ ADVAPI HANDLE WINAPI OpenEventLogW(LPCWSTR server, LPCWSTR source)
     AdvSetError(RPC_S_SERVER_UNAVAILABLE);
     return nullptr;
   }
-  evlog_ensure_init();
   SIZE_T n = wcslen(source);
   EVENT_LOG *log = AdvAllocZero(sizeof(*log) + (n + 1) * sizeof(WCHAR));
   if (!log) {
@@ -291,68 +691,136 @@ ADVAPI HANDLE WINAPI OpenEventLogW(LPCWSTR server, LPCWSTR source)
     return nullptr;
   }
   log->Magic = EVENT_LOG_MAGIC;
-  log->Channel = evlog_channel_for(source);
+  log->Channel = evlog_resolve_channel(source, FALSE);
+  log->HasRpc = even_rpc_open(source, FALSE, &log->RpcBinding, log->RpcCtx);
   memcpy(log->Name, source, (n + 1) * sizeof(WCHAR));
   return log;
 }
 
 ADVAPI HANDLE WINAPI OpenEventLogA(LPCSTR server, LPCSTR source)
 {
-    if (!source) {
-        AdvSetError(ERROR_INVALID_PARAMETER);
-        return nullptr;
-    }
-    PWSTR s = AdvAnsiToWide(server), n = AdvAnsiToWide(source);
-    HANDLE h = (!server || s) && n ? OpenEventLogW(s, n) : nullptr;
-    AdvFree(s);
-    AdvFree(n);
-    return h;
+  if (!source) {
+    AdvSetError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+  PWSTR s = AdvAnsiToWide(server);
+  PWSTR n = AdvAnsiToWide(source);
+  HANDLE h = (!server || s) && n ? OpenEventLogW(s, n) : nullptr;
+  AdvFree(s);
+  AdvFree(n);
+  return h;
 }
 
 static EVENT_LOG *event_log(HANDLE h)
 {
-    EVENT_LOG *log = h;
-    if (!log || log->Magic != EVENT_LOG_MAGIC) {
-        AdvSetError(ERROR_INVALID_HANDLE);
-        return nullptr;
-    }
-    return log;
+  EVENT_LOG *log = h;
+  if (!log || log->Magic != EVENT_LOG_MAGIC) {
+    AdvSetError(ERROR_INVALID_HANDLE);
+    return nullptr;
+  }
+  return log;
 }
 
-/* the information a log can give is whether it is full, and a log that never holds a record is not. */
-ADVAPI BOOL WINAPI GetEventLogInformation(HANDLE h, DWORD level, LPVOID buffer, DWORD size, LPDWORD needed)
+ADVAPI BOOL WINAPI GetEventLogInformation(
+  HANDLE h,
+  DWORD level,
+  LPVOID buffer,
+  DWORD size,
+  LPDWORD needed
+)
 {
-    if (!event_log(h))
+  EVENT_LOG *log = event_log(h);
+  if (!log) {
+    return FALSE;
+  }
+  if (level != 0) {
+    AdvSetError(ERROR_INVALID_LEVEL);
+    return FALSE;
+  }
+  if (!needed) {
+    AdvSetError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  if (log->HasRpc) {
+    EVEN_BUF req = {};
+    even_buf_bytes(&req, log->RpcCtx, 20);
+    even_buf_u32(&req, level);
+    even_buf_u32(&req, size > 0x1000u ? 0x1000u : size);
+    BYTE *rep = nullptr;
+    DWORD rep_len = 0;
+    BOOL ok = even_rpc_call(
+      log->RpcBinding, EVEN_OP_GET_LOG_INFO, &req, &rep, &rep_len
+    );
+    AdvFree(req.Data);
+    if (ok && rep && rep_len >= 12) {
+      DWORD max_cnt = 0;
+      memcpy(&max_cnt, rep, 4);
+      DWORD tail_off = (4u + max_cnt + 3u) & ~3u;
+      if (tail_off + 8u <= rep_len) {
+        DWORD need = 0;
+        LONG st = 0;
+        memcpy(&need, rep + tail_off, 4);
+        memcpy(&st, rep + tail_off + 4, 4);
+        *needed = need;
+        if (st == 0) {
+          if (buffer && size && max_cnt) {
+            DWORD copy = max_cnt < size ? max_cnt : size;
+            memcpy(buffer, rep + 4, copy);
+          }
+          AdvFree(rep);
+          return TRUE;
+        }
+        AdvFree(rep);
+        if (st == (LONG)0xC0000023L) {
+          AdvSetError(ERROR_INSUFFICIENT_BUFFER);
+        }
+        else {
+          AdvSetStatus((NTSTATUS)st);
+        }
         return FALSE;
-    if (level != 0) {
-        AdvSetError(ERROR_INVALID_LEVEL);
-        return FALSE;
+      }
     }
-    if (!needed) {
-        AdvSetError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    *needed = sizeof(DWORD);
-    if (!buffer || size < sizeof(DWORD)) {
-        AdvSetError(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    *(DWORD *)buffer = 0;
-    return TRUE;
+    AdvFree(rep);
+  }
+  *needed = sizeof(DWORD);
+  if (!buffer || size < sizeof(DWORD)) {
+    AdvSetError(ERROR_INSUFFICIENT_BUFFER);
+    return FALSE;
+  }
+  *(DWORD *)buffer = 0;
+  return TRUE;
 }
 
 ADVAPI BOOL WINAPI CloseEventLog(HANDLE h)
 {
-    EVENT_LOG *log = event_log(h);
-    if (!log)
-        return FALSE;
-    log->Magic = 0;
-    AdvFree(log);
-    return TRUE;
+  EVENT_LOG *log = event_log(h);
+  if (!log) {
+    return FALSE;
+  }
+  if (log->HasRpc) {
+    even_rpc_close(log->RpcBinding, log->RpcCtx, FALSE);
+  }
+  if (log->LocalNotify) {
+    AcquireSRWLockExclusive(&g_evlog_lock);
+    int ch = log->Channel >= 0 && log->Channel < EVLOG_CHANNEL_COUNT
+               ? log->Channel
+               : EVLOG_CHANNEL_APP;
+    if (g_evlog_channels[ch].NotifyEvent == log->LocalNotify) {
+      g_evlog_channels[ch].NotifyEvent = nullptr;
+    }
+    ReleaseSRWLockExclusive(&g_evlog_lock);
+  }
+  log->Magic = 0;
+  AdvFree(log);
+  return TRUE;
 }
 
 static DWORD evlog_pack_record(
-  const EVLOG_ENTRY *e, BOOL wide, BYTE *dst, DWORD cap)
+  const EVLOG_ENTRY *e,
+  BOOL wide,
+  BYTE *dst,
+  DWORD cap
+)
 {
   DWORD src_bytes = 0;
   DWORD comp_bytes = 0;
@@ -368,20 +836,25 @@ static DWORD evlog_pack_record(
     strs_bytes = e->StringsChars * sizeof(WCHAR);
   }
   else {
-    int n = WideCharToMultiByte(CP_ACP, 0, e->Source, -1, src_a,
-                                sizeof(src_a), nullptr, nullptr);
+    int n = WideCharToMultiByte(
+      CP_ACP, 0, e->Source, -1, src_a, sizeof(src_a), nullptr, nullptr
+    );
     src_bytes = n > 0 ? (DWORD)n : 1;
-    n = WideCharToMultiByte(CP_ACP, 0, g_evlog_computer, -1, comp_a,
-                            sizeof(comp_a), nullptr, nullptr);
+    n = WideCharToMultiByte(
+      CP_ACP, 0, g_evlog_computer, -1, comp_a, sizeof(comp_a), nullptr, nullptr
+    );
     comp_bytes = n > 0 ? (DWORD)n : 1;
     DWORD at = 0;
     WORD converted = 0;
     const WCHAR *p = e->Strings;
     for (WORD i = 0; i < e->NumStrings; i++) {
-      int k = WideCharToMultiByte(CP_ACP, 0, p, -1, strs_a + at,
-                                  (int)(sizeof(strs_a) - at), nullptr, nullptr);
-      if (k <= 0)
+      int k = WideCharToMultiByte(
+        CP_ACP, 0, p, -1, strs_a + at, (int)(sizeof(strs_a) - at), nullptr,
+        nullptr
+      );
+      if (k <= 0) {
         break;
+      }
       at += (DWORD)k;
       p += wcslen(p) + 1;
       converted++;
@@ -399,8 +872,9 @@ static DWORD evlog_pack_record(
   DWORD padded = (off + 3u) & ~3u;
   DWORD total = padded + sizeof(DWORD);
 
-  if (!dst || cap < total)
+  if (!dst || cap < total) {
     return total;
+  }
 
   memset(dst, 0, total);
   EVENTLOGRECORD_ *r = (EVENTLOGRECORD_ *)dst;
@@ -425,34 +899,47 @@ static DWORD evlog_pack_record(
     cur += src_bytes;
     memcpy(cur, g_evlog_computer, comp_bytes);
     cur += comp_bytes;
-    if (strs_bytes)
+    if (strs_bytes) {
       memcpy(cur, e->Strings, strs_bytes);
+    }
   }
   else {
     memcpy(cur, src_a, src_bytes);
     cur += src_bytes;
     memcpy(cur, comp_a, comp_bytes);
     cur += comp_bytes;
-    if (strs_bytes)
+    if (strs_bytes) {
       memcpy(cur, strs_a, strs_bytes);
+    }
   }
-  if (e->DataLength)
+  if (e->DataLength) {
     memcpy(dst + data_off, e->Data, e->DataLength);
+  }
   *(DWORD *)(dst + padded) = total;
   return total;
 }
 
 static BOOL read_event_log_impl(
-  HANDLE h, DWORD flags, DWORD offset, LPVOID buffer, DWORD bytes,
-  DWORD *read, DWORD *needed, BOOL wide)
+  HANDLE h,
+  DWORD flags,
+  DWORD offset,
+  LPVOID buffer,
+  DWORD bytes,
+  DWORD *read,
+  DWORD *needed,
+  BOOL wide
+)
 {
-  if (read)
+  if (read) {
     *read = 0;
-  if (needed)
+  }
+  if (needed) {
     *needed = 0;
+  }
   EVENT_LOG *log = event_log(h);
-  if (!log)
+  if (!log) {
     return FALSE;
+  }
   DWORD how = flags & (EVENTLOG_SEQUENTIAL_READ_ | EVENTLOG_SEEK_READ_);
   DWORD way = flags & (EVENTLOG_FORWARDS_READ_ | EVENTLOG_BACKWARDS_READ_);
   if ((how != EVENTLOG_SEQUENTIAL_READ_ && how != EVENTLOG_SEEK_READ_) ||
@@ -462,16 +949,76 @@ static BOOL read_event_log_impl(
     return FALSE;
   }
 
+  if (log->HasRpc) {
+    DWORD to_read = bytes > 0x7ffffu ? 0x7ffffu : bytes;
+    EVEN_BUF req = {};
+    even_buf_bytes(&req, log->RpcCtx, 20);
+    even_buf_u32(&req, flags);
+    even_buf_u32(&req, offset);
+    even_buf_u32(&req, to_read);
+    BYTE *rep = nullptr;
+    DWORD rep_len = 0;
+    BOOL ok = even_rpc_call(
+      log->RpcBinding, wide ? EVEN_OP_READ_W : EVEN_OP_READ_A, &req, &rep,
+      &rep_len
+    );
+    AdvFree(req.Data);
+    if (ok && rep && rep_len >= 16) {
+      DWORD max_cnt = 0;
+      memcpy(&max_cnt, rep, 4);
+      DWORD tail_off = (4u + max_cnt + 3u) & ~3u;
+      if (tail_off + 12u <= rep_len) {
+        DWORD got = 0;
+        DWORD min_need = 0;
+        LONG st = 0;
+        memcpy(&got, rep + tail_off, 4);
+        memcpy(&min_need, rep + tail_off + 4, 4);
+        memcpy(&st, rep + tail_off + 8, 4);
+        if (st == 0) {
+          if (got > max_cnt) {
+            got = max_cnt;
+          }
+          if (got > bytes) {
+            got = bytes;
+          }
+          if (got) {
+            memcpy(buffer, rep + 4, got);
+          }
+          *read = got;
+          *needed = 0;
+          AdvFree(rep);
+          return TRUE;
+        }
+        AdvFree(rep);
+        if (st == (LONG)0xC0000011L) {
+          AdvSetError(ERROR_HANDLE_EOF);
+        }
+        else if (st == (LONG)0xC0000023L) {
+          *needed = min_need;
+          AdvSetError(ERROR_INSUFFICIENT_BUFFER);
+        }
+        else {
+          AdvSetStatus((NTSTATUS)st);
+        }
+        return FALSE;
+      }
+    }
+    AdvFree(rep);
+  }
+
   evlog_ensure_init();
   AcquireSRWLockShared(&g_evlog_lock);
-  EVLOG_CHANNEL *ch = &g_evlog_channels[log->Channel];
+  int ch_idx = log->Channel >= 0 && log->Channel < EVLOG_CHANNEL_COUNT
+                 ? log->Channel
+                 : EVLOG_CHANNEL_APP;
+  EVLOG_CHANNEL *ch = &g_evlog_channels[ch_idx];
   if (!ch->Count) {
     ReleaseSRWLockShared(&g_evlog_lock);
     AdvSetError(ERROR_HANDLE_EOF);
     return FALSE;
   }
 
-  BOOL forward = (way == EVENTLOG_FORWARDS_READ_);
+  BOOL forward = way == EVENTLOG_FORWARDS_READ_;
   LONG idx = -1;
   if (how == EVENTLOG_SEEK_READ_) {
     for (DWORD i = 0; i < ch->Count; i++) {
@@ -480,31 +1027,39 @@ static BOOL read_event_log_impl(
         break;
       }
     }
-    if (idx < 0) {
-      ReleaseSRWLockShared(&g_evlog_lock);
-      AdvSetError(ERROR_HANDLE_EOF);
-      return FALSE;
+  }
+  else if (!log->CursorSet) {
+    idx = forward ? 0 : (LONG)(ch->Count - 1);
+  }
+  else if (forward) {
+    for (DWORD i = 0; i < ch->Count; i++) {
+      if (ch->Items[i].RecordNumber > log->LastRecord) {
+        idx = (LONG)i;
+        break;
+      }
     }
   }
   else {
-    if (!log->CursorSet) {
-      idx = forward ? 0 : (LONG)(ch->Count - 1);
+    for (LONG i = (LONG)ch->Count - 1; i >= 0; i--) {
+      if (ch->Items[i].RecordNumber < log->LastRecord) {
+        idx = i;
+        break;
+      }
     }
-    else if (log->Cursor >= ch->Count) {
-      ReleaseSRWLockShared(&g_evlog_lock);
-      AdvSetError(ERROR_HANDLE_EOF);
-      return FALSE;
-    }
-    else {
-      idx = (LONG)log->Cursor;
-    }
+  }
+  if (idx < 0) {
+    ReleaseSRWLockShared(&g_evlog_lock);
+    AdvSetError(ERROR_HANDLE_EOF);
+    return FALSE;
   }
 
   DWORD written = 0;
+  DWORD last_rec = log->LastRecord;
   BYTE *out = (BYTE *)buffer;
   while (idx >= 0 && (DWORD)idx < ch->Count) {
     DWORD rec_len = evlog_pack_record(
-      &ch->Items[idx], wide, out + written, bytes - written);
+      &ch->Items[idx], wide, out + written, bytes - written
+    );
     if (written + rec_len > bytes) {
       if (written == 0) {
         *needed = rec_len;
@@ -514,12 +1069,13 @@ static BOOL read_event_log_impl(
       }
       break;
     }
+    last_rec = ch->Items[idx].RecordNumber;
     written += rec_len;
     idx += forward ? 1 : -1;
   }
 
   log->CursorSet = TRUE;
-  log->Cursor = (idx >= 0 && (DWORD)idx < ch->Count) ? (DWORD)idx : ch->Count;
+  log->LastRecord = last_rec;
   *read = written;
   *needed = 0;
   ReleaseSRWLockShared(&g_evlog_lock);
@@ -527,33 +1083,76 @@ static BOOL read_event_log_impl(
 }
 
 ADVAPI BOOL WINAPI ReadEventLogW(
-  HANDLE h, DWORD flags, DWORD offset, LPVOID buffer, DWORD bytes,
-  DWORD *read, DWORD *needed)
+  HANDLE h,
+  DWORD flags,
+  DWORD offset,
+  LPVOID buffer,
+  DWORD bytes,
+  DWORD *read,
+  DWORD *needed
+)
 {
   return read_event_log_impl(
-    h, flags, offset, buffer, bytes, read, needed, TRUE);
+    h, flags, offset, buffer, bytes, read, needed, TRUE
+  );
 }
 
 ADVAPI BOOL WINAPI ReadEventLogA(
-  HANDLE h, DWORD flags, DWORD offset, LPVOID buffer, DWORD bytes,
-  DWORD *read, DWORD *needed)
+  HANDLE h,
+  DWORD flags,
+  DWORD offset,
+  LPVOID buffer,
+  DWORD bytes,
+  DWORD *read,
+  DWORD *needed
+)
 {
   return read_event_log_impl(
-    h, flags, offset, buffer, bytes, read, needed, FALSE);
+    h, flags, offset, buffer, bytes, read, needed, FALSE
+  );
 }
 
 ADVAPI BOOL WINAPI GetNumberOfEventLogRecords(HANDLE h, PDWORD count)
 {
   EVENT_LOG *log = event_log(h);
-  if (!log)
+  if (!log) {
     return FALSE;
+  }
   if (!count) {
     AdvSetError(ERROR_INVALID_PARAMETER);
     return FALSE;
   }
+  if (log->HasRpc) {
+    EVEN_BUF req = {};
+    even_buf_bytes(&req, log->RpcCtx, 20);
+    BYTE *rep = nullptr;
+    DWORD rep_len = 0;
+    BOOL ok = even_rpc_call(
+      log->RpcBinding, EVEN_OP_NUM_RECORDS, &req, &rep, &rep_len
+    );
+    AdvFree(req.Data);
+    if (ok && rep && rep_len >= 8) {
+      DWORD val = 0;
+      LONG st = 0;
+      memcpy(&val, rep, 4);
+      memcpy(&st, rep + 4, 4);
+      AdvFree(rep);
+      if (st == 0) {
+        *count = val;
+        return TRUE;
+      }
+      AdvSetStatus((NTSTATUS)st);
+      return FALSE;
+    }
+    AdvFree(rep);
+  }
+
   evlog_ensure_init();
   AcquireSRWLockShared(&g_evlog_lock);
-  *count = g_evlog_channels[log->Channel].Count;
+  int ch_idx = log->Channel >= 0 && log->Channel < EVLOG_CHANNEL_COUNT
+                 ? log->Channel
+                 : EVLOG_CHANNEL_APP;
+  *count = g_evlog_channels[ch_idx].Count;
   ReleaseSRWLockShared(&g_evlog_lock);
   return TRUE;
 }
@@ -561,15 +1160,44 @@ ADVAPI BOOL WINAPI GetNumberOfEventLogRecords(HANDLE h, PDWORD count)
 ADVAPI BOOL WINAPI GetOldestEventLogRecord(HANDLE h, PDWORD record)
 {
   EVENT_LOG *log = event_log(h);
-  if (!log)
+  if (!log) {
     return FALSE;
+  }
   if (!record) {
     AdvSetError(ERROR_INVALID_PARAMETER);
     return FALSE;
   }
+  if (log->HasRpc) {
+    EVEN_BUF req = {};
+    even_buf_bytes(&req, log->RpcCtx, 20);
+    BYTE *rep = nullptr;
+    DWORD rep_len = 0;
+    BOOL ok = even_rpc_call(
+      log->RpcBinding, EVEN_OP_OLDEST_RECORD, &req, &rep, &rep_len
+    );
+    AdvFree(req.Data);
+    if (ok && rep && rep_len >= 8) {
+      DWORD val = 0;
+      LONG st = 0;
+      memcpy(&val, rep, 4);
+      memcpy(&st, rep + 4, 4);
+      AdvFree(rep);
+      if (st == 0) {
+        *record = val;
+        return TRUE;
+      }
+      AdvSetStatus((NTSTATUS)st);
+      return FALSE;
+    }
+    AdvFree(rep);
+  }
+
   evlog_ensure_init();
   AcquireSRWLockShared(&g_evlog_lock);
-  EVLOG_CHANNEL *ch = &g_evlog_channels[log->Channel];
+  int ch_idx = log->Channel >= 0 && log->Channel < EVLOG_CHANNEL_COUNT
+                 ? log->Channel
+                 : EVLOG_CHANNEL_APP;
+  EVLOG_CHANNEL *ch = &g_evlog_channels[ch_idx];
   *record = ch->Count ? ch->Items[0].RecordNumber : (ch->NextRecord + 1);
   ReleaseSRWLockShared(&g_evlog_lock);
   return TRUE;
@@ -578,45 +1206,73 @@ ADVAPI BOOL WINAPI GetOldestEventLogRecord(HANDLE h, PDWORD record)
 ADVAPI BOOL WINAPI ClearEventLogW(HANDLE h, LPCWSTR backup)
 {
   EVENT_LOG *log = event_log(h);
-  if (!log)
+  if (!log) {
     return FALSE;
+  }
   if (backup) {
     AdvSetError(ERROR_NOT_SUPPORTED);
     return FALSE;
   }
+  if (log->HasRpc) {
+    EVEN_BUF req = {};
+    even_buf_bytes(&req, log->RpcCtx, 20);
+    even_buf_u32(&req, 0);
+    BYTE *rep = nullptr;
+    DWORD rep_len = 0;
+    BOOL ok = even_rpc_call(
+      log->RpcBinding, EVEN_OP_CLEAR_W, &req, &rep, &rep_len
+    );
+    AdvFree(req.Data);
+    if (ok && rep && rep_len >= 4) {
+      LONG st = 0;
+      memcpy(&st, rep, 4);
+      AdvFree(rep);
+      if (st == 0) {
+        log->LastRecord = 0;
+        log->CursorSet = FALSE;
+        return TRUE;
+      }
+      AdvSetStatus((NTSTATUS)st);
+      return FALSE;
+    }
+    AdvFree(rep);
+  }
+
   evlog_ensure_init();
   AcquireSRWLockExclusive(&g_evlog_lock);
-  g_evlog_channels[log->Channel].Count = 0;
+  int ch_idx = log->Channel >= 0 && log->Channel < EVLOG_CHANNEL_COUNT
+                 ? log->Channel
+                 : EVLOG_CHANNEL_APP;
+  g_evlog_channels[ch_idx].Count = 0;
   ReleaseSRWLockExclusive(&g_evlog_lock);
-  log->Cursor = 0;
+  log->LastRecord = 0;
   log->CursorSet = FALSE;
   return TRUE;
 }
 
 ADVAPI BOOL WINAPI ClearEventLogA(HANDLE h, LPCSTR backup)
 {
-    PWSTR wide = AdvAnsiToWide(backup);
-    BOOL ok;
-    if (backup && !wide) {
-        AdvSetError(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    ok = ClearEventLogW(h, wide);
-    AdvFree(wide);
-    return ok;
+  PWSTR wide = AdvAnsiToWide(backup);
+  if (backup && !wide) {
+    AdvSetError(ERROR_NOT_ENOUGH_MEMORY);
+    return FALSE;
+  }
+  BOOL ok = ClearEventLogW(h, wide);
+  AdvFree(wide);
+  return ok;
 }
 
-/* a log is never written, so a backup has nothing to hold and there is no file format to read one back from. */
 ADVAPI BOOL WINAPI BackupEventLogW(HANDLE h, LPCWSTR file)
 {
-    if (!event_log(h))
-        return FALSE;
-    if (!file) {
-        AdvSetError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    AdvSetError(ERROR_NOT_SUPPORTED);
+  if (!event_log(h)) {
     return FALSE;
+  }
+  if (!file) {
+    AdvSetError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  AdvSetError(ERROR_NOT_SUPPORTED);
+  return FALSE;
 }
 
 ADVAPI DWORD WINAPI ProcessIdleTasks(void)
@@ -627,121 +1283,214 @@ ADVAPI DWORD WINAPI ProcessIdleTasks(void)
 
 ADVAPI BOOL WINAPI BackupEventLogA(HANDLE h, LPCSTR file)
 {
-    PWSTR wide = AdvAnsiToWide(file);
-    if (file && !wide) {
-        AdvSetError(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    BOOL ok = BackupEventLogW(h, wide);
-    AdvFree(wide);
-    return ok;
+  PWSTR wide = AdvAnsiToWide(file);
+  if (file && !wide) {
+    AdvSetError(ERROR_NOT_ENOUGH_MEMORY);
+    return FALSE;
+  }
+  BOOL ok = BackupEventLogW(h, wide);
+  AdvFree(wide);
+  return ok;
 }
 
 ADVAPI HANDLE WINAPI OpenBackupEventLogW(LPCWSTR server, LPCWSTR file)
 {
-    if (!file) {
-        AdvSetError(ERROR_INVALID_PARAMETER);
-        return nullptr;
-    }
-    if (!AdvIsLocalSystem(server)) {
-        AdvSetError(RPC_S_SERVER_UNAVAILABLE);
-        return nullptr;
-    }
-    DWORD attributes = GetFileAttributesW(file);
-    AdvSetError(attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_NOT_SUPPORTED);
+  if (!file) {
+    AdvSetError(ERROR_INVALID_PARAMETER);
     return nullptr;
+  }
+  if (!AdvIsLocalSystem(server)) {
+    AdvSetError(RPC_S_SERVER_UNAVAILABLE);
+    return nullptr;
+  }
+  DWORD attributes = GetFileAttributesW(file);
+  AdvSetError(
+    attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_NOT_SUPPORTED
+  );
+  return nullptr;
 }
 
 ADVAPI HANDLE WINAPI OpenBackupEventLogA(LPCSTR server, LPCSTR file)
 {
-    if (!file) {
-        AdvSetError(ERROR_INVALID_PARAMETER);
-        return nullptr;
-    }
-    PWSTR s = AdvAnsiToWide(server), f = AdvAnsiToWide(file);
-    HANDLE h = (!server || s) && f ? OpenBackupEventLogW(s, f) : nullptr;
-    AdvFree(s);
-    AdvFree(f);
-    return h;
+  if (!file) {
+    AdvSetError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+  PWSTR s = AdvAnsiToWide(server);
+  PWSTR f = AdvAnsiToWide(file);
+  HANDLE h = (!server || s) && f ? OpenBackupEventLogW(s, f) : nullptr;
+  AdvFree(s);
+  AdvFree(f);
+  return h;
 }
 
-/* the event never fires since no record is ever added. */
 ADVAPI BOOL WINAPI NotifyChangeEventLog(HANDLE h, HANDLE event)
 {
-    if (!event_log(h))
-        return FALSE;
-    if (!event) {
-        AdvSetError(ERROR_INVALID_PARAMETER);
-        return FALSE;
+  EVENT_LOG *log = event_log(h);
+  if (!log) {
+    return FALSE;
+  }
+  if (!event) {
+    AdvSetError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  if (log->HasRpc) {
+    EVEN_BUF req = {};
+    even_buf_bytes(&req, log->RpcCtx, 20);
+    even_buf_u32(&req, GetCurrentProcessId());
+    even_buf_u32(&req, GetCurrentThreadId());
+    even_buf_u32(&req, (DWORD)(ULONG_PTR)event);
+    BYTE *rep = nullptr;
+    DWORD rep_len = 0;
+    BOOL ok = even_rpc_call(
+      log->RpcBinding, EVEN_OP_CHANGE_NOTIFY, &req, &rep, &rep_len
+    );
+    AdvFree(req.Data);
+    if (ok && rep && rep_len >= 4) {
+      LONG st = 0;
+      memcpy(&st, rep, 4);
+      AdvFree(rep);
+      if (st == 0) {
+        return TRUE;
+      }
+      AdvSetStatus((NTSTATUS)st);
+      return FALSE;
     }
-    return TRUE;
+    AdvFree(rep);
+  }
+
+  AcquireSRWLockExclusive(&g_evlog_lock);
+  int ch_idx = log->Channel >= 0 && log->Channel < EVLOG_CHANNEL_COUNT
+                 ? log->Channel
+                 : EVLOG_CHANNEL_APP;
+  g_evlog_channels[ch_idx].NotifyEvent = event;
+  log->LocalNotify = event;
+  ReleaseSRWLockExclusive(&g_evlog_lock);
+  return TRUE;
 }
 
-static PCWSTR event_type(WORD type)
+ADVAPI BOOL WINAPI ReportEventW(
+  HANDLE h,
+  WORD type,
+  WORD category,
+  DWORD id,
+  PSID user,
+  WORD count,
+  DWORD data_size,
+  LPCWSTR *strings,
+  LPVOID data
+)
 {
-    switch (type) {
-    case 0x0001:
-        return L"error";
-    case 0x0002:
-        return L"warning";
-    case 0x0008:
-        return L"audit success";
-    case 0x0010:
-        return L"audit failure";
-    default:
-        return L"information";
-    }
-}
+  (void)user;
+  EVENT_SOURCE *s = event_source(h);
+  if (!s) {
+    return FALSE;
+  }
+  if (count && !strings) {
+    AdvSetError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
 
-/* writes one debug line: source, type, event id and the insertion strings. */
-ADVAPI BOOL WINAPI ReportEventW(HANDLE h, WORD type, WORD category, DWORD id, PSID user, WORD count, DWORD data_size,
-                                LPCWSTR *strings, LPVOID data)
-{
-    EVENT_SOURCE *s = event_source(h);
-    if (!s)
-        return FALSE;
-    if (count && !strings) {
-        AdvSetError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    WCHAR line[1024];
-    int n = _snwprintf(line, RTL_NUMBER_OF(line) - 2, L"%ls: %ls %lu:", s->Name, event_type(type), id & 0xFFFF);
-    for (WORD i = 0; i < count && n >= 0 && n < (int)RTL_NUMBER_OF(line) - 2; i++) {
-        int m = _snwprintf(line + n, RTL_NUMBER_OF(line) - 2 - n, L" %ls", strings[i] ? strings[i] : L"");
-        n = m < 0 ? (int)RTL_NUMBER_OF(line) - 2 : n + m;
-    }
-    if (n < 0 || n > (int)RTL_NUMBER_OF(line) - 2)
-        n = RTL_NUMBER_OF(line) - 2;
-    line[n] = L'\n';
-    line[n + 1] = 0;
-    OutputDebugStringW(line);
+  if (s->HasRpc) {
     evlog_ensure_init();
-    AcquireSRWLockExclusive(&g_evlog_lock);
-    evlog_append_locked(EVLOG_CHANNEL_APP, evlog_now_unix(), s->Name, id, type,
-                        category, count, strings, data, data_size);
-    ReleaseSRWLockExclusive(&g_evlog_lock);
-    return TRUE;
+    WORD send_cnt = count > 256u ? 256u : count;
+    DWORD send_data = data && data_size ? (data_size > 0xf000u ? 0xf000u : data_size) : 0;
+    EVEN_BUF req = {};
+    even_buf_bytes(&req, s->RpcCtx, 20);
+    even_buf_u32(&req, evlog_now_unix());
+    even_buf_u16(&req, type);
+    even_buf_u16(&req, category);
+    even_buf_u32(&req, id);
+    even_buf_u16(&req, send_cnt);
+    even_buf_u32(&req, send_data);
+    even_buf_ustr(&req, g_evlog_computer);
+    even_buf_u32(&req, 0);
+    if (send_cnt) {
+      even_buf_u32(&req, 0x00020001u);
+      even_buf_u32(&req, send_cnt);
+      for (WORD i = 0; i < send_cnt; i++) {
+        even_buf_u32(&req, 0x00020010u + i);
+      }
+      for (WORD i = 0; i < send_cnt; i++) {
+        even_buf_ustr(&req, strings[i] ? strings[i] : L"");
+      }
+    }
+    else {
+      even_buf_u32(&req, 0);
+    }
+    if (send_data) {
+      even_buf_u32(&req, 0x00020002u);
+      even_buf_u32(&req, send_data);
+      even_buf_bytes(&req, data, send_data);
+    }
+    else {
+      even_buf_u32(&req, 0);
+    }
+    even_buf_u16(&req, 0);
+    even_buf_u32(&req, 0);
+    even_buf_u32(&req, 0);
+
+    BYTE *rep = nullptr;
+    DWORD rep_len = 0;
+    BOOL ok = even_rpc_call(
+      s->RpcBinding, EVEN_OP_REPORT_W, &req, &rep, &rep_len
+    );
+    AdvFree(req.Data);
+    if (ok && rep && rep_len >= 12) {
+      LONG st = 0;
+      memcpy(&st, rep + 8, 4);
+      AdvFree(rep);
+      if (st == 0) {
+        return TRUE;
+      }
+      AdvSetStatus((NTSTATUS)st);
+      return FALSE;
+    }
+    AdvFree(rep);
+  }
+
+  evlog_ensure_init();
+  AcquireSRWLockExclusive(&g_evlog_lock);
+  evlog_append_locked(
+    s->Channel, evlog_now_unix(), s->Name, id, type, category, count,
+    strings, data, data_size, TRUE
+  );
+  ReleaseSRWLockExclusive(&g_evlog_lock);
+  return TRUE;
 }
 
-ADVAPI BOOL WINAPI ReportEventA(HANDLE h, WORD type, WORD category, DWORD id, PSID user, WORD count, DWORD data_size,
-                                LPCSTR *strings, LPVOID data)
+ADVAPI BOOL WINAPI ReportEventA(
+  HANDLE h,
+  WORD type,
+  WORD category,
+  DWORD id,
+  PSID user,
+  WORD count,
+  DWORD data_size,
+  LPCSTR *strings,
+  LPVOID data
+)
 {
-    if (count && !strings) {
-        AdvSetError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    PWSTR *wide = count ? AdvAllocZero(count * sizeof(PWSTR)) : nullptr;
-    if (count && !wide) {
-        AdvSetError(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    for (WORD i = 0; i < count; i++)
-        wide[i] = AdvAnsiToWide(strings[i]);
-    BOOL ok = ReportEventW(h, type, category, id, user, count, data_size, (LPCWSTR *)wide, data);
-    for (WORD i = 0; i < count; i++)
-        AdvFree(wide[i]);
-    AdvFree(wide);
-    return ok;
+  if (count && !strings) {
+    AdvSetError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  PWSTR *wide = count ? AdvAllocZero(count * sizeof(PWSTR)) : nullptr;
+  if (count && !wide) {
+    AdvSetError(ERROR_NOT_ENOUGH_MEMORY);
+    return FALSE;
+  }
+  for (WORD i = 0; i < count; i++) {
+    wide[i] = AdvAnsiToWide(strings[i]);
+  }
+  BOOL ok = ReportEventW(
+    h, type, category, id, user, count, data_size, (LPCWSTR *)wide, data
+  );
+  for (WORD i = 0; i < count; i++) {
+    AdvFree(wide[i]);
+  }
+  AdvFree(wide);
+  return ok;
 }
 
 static volatile LONG g_predef_cache_disabled;

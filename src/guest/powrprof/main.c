@@ -29,19 +29,41 @@ static ULONG processor_mhz(void)
     return mhz;
 }
 
+static BOOL query_nt_battery_state(SYSTEM_BATTERY_STATE *state)
+{
+  typedef NTSTATUS (NTAPI *PFN_NT_POWER_INFO)(
+    ULONG, PVOID, ULONG, PVOID, ULONG
+  );
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  PFN_NT_POWER_INFO fn = ntdll
+    ? (PFN_NT_POWER_INFO)(void *)GetProcAddress(ntdll, "NtPowerInformation")
+    : nullptr;
+  if (!fn) {
+    return FALSE;
+  }
+  return fn(SystemBatteryState, nullptr, 0, state, sizeof(*state)) ==
+         STATUS_SUCCESS;
+}
+
 static void capabilities(SYSTEM_POWER_CAPABILITIES *caps)
 {
-    memset(caps, 0, sizeof(*caps));
-    caps->PowerButtonPresent = TRUE;
-    caps->SystemS5 = TRUE;
-    caps->FullWake = TRUE;
-    caps->ProcessorMinThrottle = 100;
-    caps->ProcessorMaxThrottle = 100;
-    caps->AcOnLineWake = PowerSystemUnspecified;
-    caps->SoftLidWake = PowerSystemUnspecified;
-    caps->RtcWake = PowerSystemUnspecified;
-    caps->MinDeviceWakeState = PowerSystemUnspecified;
-    caps->DefaultLowLatencyWake = PowerSystemUnspecified;
+  memset(caps, 0, sizeof(*caps));
+  caps->PowerButtonPresent = TRUE;
+  caps->SystemS5 = TRUE;
+  caps->FullWake = TRUE;
+  caps->ProcessorMinThrottle = 100;
+  caps->ProcessorMaxThrottle = 100;
+  caps->AcOnLineWake = PowerSystemUnspecified;
+  caps->SoftLidWake = PowerSystemUnspecified;
+  caps->RtcWake = PowerSystemUnspecified;
+  caps->MinDeviceWakeState = PowerSystemUnspecified;
+  caps->DefaultLowLatencyWake = PowerSystemUnspecified;
+
+  SYSTEM_BATTERY_STATE bs = {};
+  if (query_nt_battery_state(&bs) && bs.BatteryPresent) {
+    caps->SystemBatteriesPresent = TRUE;
+    caps->LidPresent = TRUE;
+  }
 }
 
 /* what NtPowerInformation answers for the levels programs read. */
@@ -55,22 +77,18 @@ static NTSTATUS power_information(POWER_INFORMATION_LEVEL level, PVOID input, UL
         capabilities(output);
         return STATUS_SUCCESS;
     case SystemBatteryState: {
-        if (output_size < sizeof(SYSTEM_BATTERY_STATE))
-            return STATUS_BUFFER_TOO_SMALL;
-        typedef NTSTATUS (NTAPI *PFN_NT_POWER_INFO)(ULONG, PVOID, ULONG, PVOID, ULONG);
-        PFN_NT_POWER_INFO fn = (PFN_NT_POWER_INFO)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
-                                                                         "NtPowerInformation");
-        if (fn) {
-            NTSTATUS st = fn(5, nullptr, 0, output, output_size);
-            if (st == STATUS_SUCCESS)
-                return STATUS_SUCCESS;
-        }
-        SYSTEM_BATTERY_STATE *state = output;
-        memset(state, 0, sizeof(*state));
-        state->AcOnLine = TRUE;
-        state->Rate = BATTERY_UNKNOWN_RATE;
-        state->EstimatedTime = BATTERY_UNKNOWN_TIME;
+      if (output_size < sizeof(SYSTEM_BATTERY_STATE)) {
+        return STATUS_BUFFER_TOO_SMALL;
+      }
+      if (query_nt_battery_state(output)) {
         return STATUS_SUCCESS;
+      }
+      SYSTEM_BATTERY_STATE *state = output;
+      memset(state, 0, sizeof(*state));
+      state->AcOnLine = TRUE;
+      state->Rate = BATTERY_UNKNOWN_RATE;
+      state->EstimatedTime = BATTERY_UNKNOWN_TIME;
+      return STATUS_SUCCESS;
     }
     case ProcessorInformation: {
         SYSTEM_INFO info;

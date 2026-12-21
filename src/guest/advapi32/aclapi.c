@@ -914,98 +914,170 @@ ADVAPI DWORD WINAPI GetExplicitEntriesFromAclA(PACL acl, PULONG count, PEXPLICIT
 
 /* ---------------------------------------------------------------- descriptors from entries */
 
-/* parts of the old descriptor, which must be self relative. */
+ADVAPI BOOL WINAPI IsValidSecurityDescriptor(PSECURITY_DESCRIPTOR sd);
+ADVAPI BOOL WINAPI GetSecurityDescriptorOwner(
+  PSECURITY_DESCRIPTOR sd,
+  PSID *owner,
+  LPBOOL defaulted
+);
+ADVAPI BOOL WINAPI GetSecurityDescriptorGroup(
+  PSECURITY_DESCRIPTOR sd,
+  PSID *group,
+  LPBOOL defaulted
+);
+ADVAPI BOOL WINAPI GetSecurityDescriptorDacl(
+  PSECURITY_DESCRIPTOR sd,
+  LPBOOL present,
+  PACL *dacl,
+  LPBOOL defaulted
+);
+ADVAPI BOOL WINAPI GetSecurityDescriptorSacl(
+  PSECURITY_DESCRIPTOR sd,
+  LPBOOL present,
+  PACL *sacl,
+  LPBOOL defaulted
+);
+
 typedef struct OLD_PARTS {
-    PSID Owner;
-    PSID Group;
-    PACL Dacl;
-    PACL Sacl;
+  PSID Owner;
+  PSID Group;
+  PACL Dacl;
+  PACL Sacl;
+  BOOL DaclPresent;
+  BOOL SaclPresent;
 } OLD_PARTS;
 
 static DWORD old_parts(PSECURITY_DESCRIPTOR sd, OLD_PARTS *parts)
 {
-    const SECURITY_DESCRIPTOR_RELATIVE *r = sd;
-    memset(parts, 0, sizeof(*parts));
-    if (!(r->Control & SE_SELF_RELATIVE))
-        return ERROR_INVALID_SECURITY_DESCR;
-    const BYTE *base = sd;
-    if (r->Owner)
-        parts->Owner = (PSID)(base + r->Owner);
-    if (r->Group)
-        parts->Group = (PSID)(base + r->Group);
-    if (r->Dacl && (r->Control & SE_DACL_PRESENT))
-        parts->Dacl = (PACL)(base + r->Dacl);
-    if (r->Sacl && (r->Control & SE_SACL_PRESENT))
-        parts->Sacl = (PACL)(base + r->Sacl);
-    return ERROR_SUCCESS;
+  memset(parts, 0, sizeof(*parts));
+  if (!IsValidSecurityDescriptor(sd)) {
+    return ERROR_INVALID_SECURITY_DESCR;
+  }
+  BOOL defaulted = FALSE;
+  if (!GetSecurityDescriptorOwner(sd, &parts->Owner, &defaulted) ||
+      !GetSecurityDescriptorGroup(sd, &parts->Group, &defaulted) ||
+      !GetSecurityDescriptorDacl(
+        sd, &parts->DaclPresent, &parts->Dacl, &defaulted
+      ) ||
+      !GetSecurityDescriptorSacl(
+        sd, &parts->SaclPresent, &parts->Sacl, &defaulted
+      )) {
+    DWORD err = GetLastError();
+    return err ? err : ERROR_INVALID_SECURITY_DESCR;
+  }
+  if (!parts->DaclPresent) {
+    parts->Dacl = nullptr;
+  }
+  if (!parts->SaclPresent) {
+    parts->Sacl = nullptr;
+  }
+  return ERROR_SUCCESS;
 }
 
-ADVAPI DWORD WINAPI BuildSecurityDescriptorW(PTRUSTEE_W owner, PTRUSTEE_W group, ULONG access_count,
-                                             PEXPLICIT_ACCESS_W access, ULONG audit_count, PEXPLICIT_ACCESS_W audit,
-                                             PSECURITY_DESCRIPTOR old, PULONG size, PSECURITY_DESCRIPTOR *result)
+ADVAPI DWORD WINAPI BuildSecurityDescriptorW(
+  PTRUSTEE_W owner,
+  PTRUSTEE_W group,
+  ULONG access_count,
+  PEXPLICIT_ACCESS_W access,
+  ULONG audit_count,
+  PEXPLICIT_ACCESS_W audit,
+  PSECURITY_DESCRIPTOR old,
+  PULONG size,
+  PSECURITY_DESCRIPTOR *result
+)
 {
-    OLD_PARTS parts = {};
-    BYTE owner_storage[SECURITY_MAX_SID_SIZE], group_storage[SECURITY_MAX_SID_SIZE];
-    PACL dacl = nullptr, sacl = nullptr;
-    BOOL free_dacl = FALSE, free_sacl = FALSE;
-    SECURITY_DESCRIPTOR sd;
-    DWORD error = ERROR_SUCCESS;
-    if (old && (error = old_parts(old, &parts)))
-        return error;
-    if (owner) {
-        if ((error = trustee_sid(owner, owner_storage, nullptr)))
-            return error;
-        parts.Owner = owner_storage;
-    }
-    if (group) {
-        if ((error = trustee_sid(group, group_storage, nullptr)))
-            return error;
-        parts.Group = group_storage;
-    }
-    if (access_count) {
-        if ((error = SetEntriesInAclW(access_count, access, parts.Dacl, &dacl)))
-            return error;
-        free_dacl = TRUE;
-    } else {
-        dacl = parts.Dacl;
-    }
-    if (audit_count) {
-        if ((error = SetEntriesInAclW(audit_count, audit, parts.Sacl, &sacl))) {
-            if (free_dacl)
-                LocalFree(dacl);
-            return error;
-        }
-        free_sacl = TRUE;
-    } else {
-        sacl = parts.Sacl;
-    }
-    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
-    if (SetSecurityDescriptorOwner(&sd, parts.Owner, FALSE) && SetSecurityDescriptorGroup(&sd, parts.Group, FALSE) &&
-        SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE) && SetSecurityDescriptorSacl(&sd, TRUE, sacl, FALSE)) {
-        DWORD length = 0;
-        if (MakeSelfRelativeSD(&sd, nullptr, &length)) {
-            error = ERROR_INVALID_PARAMETER;
-        } else if ((error = GetLastError()) == ERROR_INSUFFICIENT_BUFFER) {
-            PSECURITY_DESCRIPTOR out = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, length);
-            if (!out) {
-                error = ERROR_NOT_ENOUGH_MEMORY;
-            } else if (MakeSelfRelativeSD(&sd, out, &length)) {
-                *result = out;
-                *size = length;
-                error = ERROR_SUCCESS;
-            } else {
-                error = GetLastError();
-                LocalFree(out);
-            }
-        }
-    } else {
-        error = GetLastError();
-    }
-    if (free_dacl)
-        LocalFree(dacl);
-    if (free_sacl)
-        LocalFree(sacl);
+  OLD_PARTS parts = {};
+  BYTE owner_storage[SECURITY_MAX_SID_SIZE];
+  BYTE group_storage[SECURITY_MAX_SID_SIZE];
+  PACL dacl = nullptr;
+  PACL sacl = nullptr;
+  BOOL free_dacl = FALSE;
+  BOOL free_sacl = FALSE;
+  BOOL dacl_present = FALSE;
+  BOOL sacl_present = FALSE;
+  SECURITY_DESCRIPTOR sd;
+  DWORD error = ERROR_SUCCESS;
+  if (old && (error = old_parts(old, &parts))) {
     return error;
+  }
+  if (owner) {
+    if ((error = trustee_sid(owner, owner_storage, nullptr))) {
+      return error;
+    }
+    parts.Owner = owner_storage;
+  }
+  if (group) {
+    if ((error = trustee_sid(group, group_storage, nullptr))) {
+      return error;
+    }
+    parts.Group = group_storage;
+  }
+  if (access_count) {
+    if ((error = SetEntriesInAclW(access_count, access, parts.Dacl, &dacl))) {
+      return error;
+    }
+    free_dacl = TRUE;
+    dacl_present = TRUE;
+  }
+  else {
+    dacl = parts.Dacl;
+    dacl_present = parts.DaclPresent || dacl != nullptr;
+  }
+  if (audit_count) {
+    if ((error = SetEntriesInAclW(audit_count, audit, parts.Sacl, &sacl))) {
+      if (free_dacl) {
+        LocalFree(dacl);
+      }
+      return error;
+    }
+    free_sacl = TRUE;
+    sacl_present = TRUE;
+  }
+  else {
+    sacl = parts.Sacl;
+    sacl_present = parts.SaclPresent || sacl != nullptr;
+  }
+  InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+  BOOL ok = SetSecurityDescriptorOwner(&sd, parts.Owner, FALSE) &&
+            SetSecurityDescriptorGroup(&sd, parts.Group, FALSE);
+  if (ok && dacl_present) {
+    ok = SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE);
+  }
+  if (ok && sacl_present) {
+    ok = SetSecurityDescriptorSacl(&sd, TRUE, sacl, FALSE);
+  }
+  if (ok) {
+    DWORD length = 0;
+    if (MakeSelfRelativeSD(&sd, nullptr, &length)) {
+      error = ERROR_INVALID_PARAMETER;
+    }
+    else if ((error = GetLastError()) == ERROR_INSUFFICIENT_BUFFER) {
+      PSECURITY_DESCRIPTOR out =
+        LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, length);
+      if (!out) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+      }
+      else if (MakeSelfRelativeSD(&sd, out, &length)) {
+        *result = out;
+        *size = length;
+        error = ERROR_SUCCESS;
+      }
+      else {
+        error = GetLastError();
+        LocalFree(out);
+      }
+    }
+  }
+  else {
+    error = GetLastError();
+  }
+  if (free_dacl) {
+    LocalFree(dacl);
+  }
+  if (free_sacl) {
+    LocalFree(sacl);
+  }
+  return error;
 }
 
 ADVAPI DWORD WINAPI BuildSecurityDescriptorA(PTRUSTEE_A owner, PTRUSTEE_A group, ULONG access_count,
