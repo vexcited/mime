@@ -630,7 +630,7 @@ typedef struct _KPCR {
     ULONG64 KernelRsp; /* top of the trap frame of the thread in user mode. */
     volatile UCHAR UserMode; /* set while the processor runs user mode, see entry.S. */
     volatile UCHAR IdleSleeping; /* in the idle wait without the kernel lock, see KiIdleWait. */
-    volatile UCHAR FlushPending; /* KPCR_FLUSH_* the processor owes before using translations again. */
+    UCHAR Reserved08A;
     volatile UCHAR FlushAck;
     ULONG ApicId;
     ULONG64 SavedInterruptState; /* interrupt flag before irql rose above DISPATCH_LEVEL. */
@@ -638,9 +638,11 @@ typedef struct _KPCR {
     volatile UCHAR HostAway; /* in a hypercall: the processor runs nothing and takes no interrupt until the host is done. */
     UCHAR Reserved09A[0x6];
   PVOID GenericXSave;
-  ULONG64 FlushVa;
-  volatile ULONG FlushPages;
-  UCHAR Reserved0B4[0x0C];
+  union {
+    volatile ULONG64 FlushRequest; /* KPCR_FLUSH_*, what the processor owes before using translations again. */
+    volatile UCHAR FlushPending;   /* its low byte: whether there is any. */
+  };
+  UCHAR Reserved0B0[0x10];
   ULONG HalReserved[16];
   UCHAR Reserved100[0x80];
     KPRCB Prcb;
@@ -676,8 +678,7 @@ MIME_STATIC_ASSERT(offsetof(KPCR, FlushPending) == KPCR_FLUSH_PENDING, "KPCR_FLU
 MIME_STATIC_ASSERT(offsetof(KPCR, FlushAck) == KPCR_FLUSH_ACK, "KPCR_FLUSH_ACK");
 MIME_STATIC_ASSERT(offsetof(KPCR, GenericPending) == KPCR_GENERIC_PENDING, "KPCR_GENERIC_PENDING");
 MIME_STATIC_ASSERT(offsetof(KPCR, HostAway) == KPCR_HOST_AWAY, "KPCR_HOST_AWAY");
-MIME_STATIC_ASSERT(offsetof(KPCR, FlushVa) == KPCR_FLUSH_VA, "KPCR_FLUSH_VA");
-MIME_STATIC_ASSERT(offsetof(KPCR, FlushPages) == KPCR_FLUSH_PAGES, "KPCR_FLUSH_PAGES");
+MIME_STATIC_ASSERT(offsetof(KPCR, FlushRequest) == KPCR_FLUSH_REQUEST, "KPCR_FLUSH_REQUEST");
 MIME_STATIC_ASSERT(offsetof(KPCR, TssBase) == KPCR_TSS, "KPCR_TSS");
 MIME_STATIC_ASSERT(offsetof(KPCR, UserRsp) == KPCR_USER_RSP, "KPCR_USER_RSP");
 MIME_STATIC_ASSERT(offsetof(KPCR, Prcb.Number) == KPCR_NUMBER, "KPCR_NUMBER");

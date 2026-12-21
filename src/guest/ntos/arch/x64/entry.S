@@ -65,6 +65,35 @@ KiSecondaryStartup:
 #define HC_WORD_WAIT 0x0D
 #define HC_WORD_WAKE 0x0E
 
+/* takes the request whole, then flushes what it names, so one made meanwhile stays. clobbers rax and rcx. */
+.macro FLUSH_REQUESTED
+    xorl    %eax, %eax
+    xchgq   %rax, %gs:KPCR_FLUSH_REQUEST
+    testb   $KPCR_FLUSH_GLOBAL, %al
+    jnz     72f
+    testb   $KPCR_FLUSH_USER, %al
+    jz      74f
+    movl    %eax, %ecx
+    shrl    $KPCR_FLUSH_PAGES_SHIFT, %ecx
+    andl    $KPCR_FLUSH_PAGES_MASK, %ecx
+    jz      73f
+    andq    $-4096, %rax
+71: invlpg  (%rax)
+    addq    $4096, %rax
+    decl    %ecx
+    jnz     71b
+    jmp     74f
+72: movq    %cr4, %rax
+    movq    %rax, %rcx
+    andq    $~0x80, %rcx
+    movq    %rcx, %cr4
+    movq    %rax, %cr4
+    jmp     74f
+73: movq    %cr3, %rax
+    movq    %rax, %cr3                  /* the translations of the address space, not the global ones */
+74:
+.endm
+
     .globl  KiAcquireKernelLock
     .p2align 6
 KiAcquireKernelLock:
@@ -149,39 +178,15 @@ KiAcquireKernelLock:
     jne     2b
 4:  movl    %gs:KPCR_NUMBER, %eax
     movl    %eax, LOCK_OWNER(%r8)
-    /* kernel translations another processor changed while this one was away. */
-    testb   $KPCR_FLUSH_GLOBAL, %gs:KPCR_FLUSH_PENDING
-    jz      8f
-    movl    $0, %gs:KPCR_FLUSH_PAGES
-    movb    $0, %gs:KPCR_FLUSH_PENDING
-    movq    %cr4, %rax
-    movq    %rax, %rcx
-    andq    $~0x80, %rcx
-    movq    %rcx, %cr4
-    movq    %rax, %cr4
-    ret
     /*
-     * user translations too: the kernel writes to user memory from here on, and a stale entry
-     * for a page another thread freed and the allocator reused would take the write.
+     * translations another processor changed while this one was away: the kernel writes to user memory from here on,
+     * and a stale entry for a page another thread freed and the allocator reused would take the write.
      */
-8:  testb   $KPCR_FLUSH_USER, %gs:KPCR_FLUSH_PENDING
-    jz      9f
-    movl    %gs:KPCR_FLUSH_PAGES, %ecx
-    movq    %gs:KPCR_FLUSH_VA, %rax
-    movl    $0, %gs:KPCR_FLUSH_PAGES
-    movb    $0, %gs:KPCR_FLUSH_PENDING
-    testl   %ecx, %ecx
-    jz      16f
-    cmpl    $4, %ecx
-    ja      16f
-17: invlpg  (%rax)
-    addq    $4096, %rax
-    decl    %ecx
-    jnz     17b
+    cmpb    $0, %gs:KPCR_FLUSH_PENDING
+    jne     8f
     ret
-16: movq    %cr3, %rax
-    movq    %rax, %cr3
-9:  ret
+8:  FLUSH_REQUESTED
+    ret
 
     .globl  KiReleaseKernelLock
     .p2align 6
@@ -220,32 +225,8 @@ KiFlushIpi:
     jz      1f
     swapgs
 1:  incl    %gs:0x87c0
-    testb   $KPCR_FLUSH_GLOBAL, %gs:KPCR_FLUSH_PENDING
-    jz      5f
-    movl    $0, %gs:KPCR_FLUSH_PAGES
-    movq    %cr4, %rax
-    movq    %rax, %rcx
-    andq    $~0x80, %rcx
-    movq    %rcx, %cr4
-    movq    %rax, %cr4
-    lock andb $0xFC, %gs:KPCR_FLUSH_PENDING
-    jmp     6f
-5:  movl    %gs:KPCR_FLUSH_PAGES, %ecx
-    movq    %gs:KPCR_FLUSH_VA, %rax
-    movl    $0, %gs:KPCR_FLUSH_PAGES
-    testl   %ecx, %ecx
-    jz      7f
-    cmpl    $4, %ecx
-    ja      7f
-8:  invlpg  (%rax)
-    addq    $4096, %rax
-    decl    %ecx
-    jnz     8b
-    jmp     9f
-7:  movq    %cr3, %rax
-    movq    %rax, %cr3                  /* the translations of the address space, not the global ones */
-9:  lock andb $0xFE, %gs:KPCR_FLUSH_PENDING
-6:  cmpb    $0, HalApicMemory(%rip)
+    FLUSH_REQUESTED
+    cmpb    $0, HalApicMemory(%rip)
     jne     3f
     xorl    %eax, %eax
     xorl    %edx, %edx
@@ -1008,14 +989,8 @@ KiExceptionExit:
     cli
     testb   $RPL_USER, KTRAP_CS(%rsp)
     jz      2f
-    /* back to user mode, lock held: settle the tlb flushes other processors asked for. */
-    cmpb    $0, %gs:KPCR_FLUSH_PENDING
-    je      1f
-    movq    %rsp, %rbx
-    subq    $0x20, %rsp
-    call    KiSettleTlbFlush
-    movq    %rbx, %rsp
-1:  leaq    KTRAP_FRAME_SIZE(%rsp), %rax
+    /* back to user mode, lock held. */
+    leaq    KTRAP_FRAME_SIZE(%rsp), %rax
     movq    %rax, %gs:KPCR_KERNEL_RSP
     movq    %gs:KPCR_TSS, %rcx
     movq    %rax, KTSS_RSP0(%rcx)
@@ -1024,7 +999,11 @@ KiExceptionExit:
     movq    %rsp, %rbx
     subq    $0x20, %rsp
     call    KiReleaseKernelLock
-    movq    %rbx, %rsp
+    /* the release orders the store of UserMode before this read, see KiFastServiceExit. */
+    cmpb    $0, %gs:KPCR_FLUSH_PENDING
+    je      1f
+    call    KiSettleTlbFlush
+1:  movq    %rbx, %rsp
     RESTORE_XMM
     RETURN_TO_USER
 

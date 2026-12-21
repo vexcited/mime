@@ -58,12 +58,11 @@
 #define KPCR_KERNEL_RSP 0x80
 #define KPCR_USER_MODE 0x88
 #define KPCR_IDLE_SLEEPING 0x89
-#define KPCR_FLUSH_PENDING 0x8A
 #define KPCR_FLUSH_ACK 0x8B
 #define KPCR_GENERIC_PENDING 0x98
 #define KPCR_HOST_AWAY 0x99
-#define KPCR_FLUSH_VA 0xA8
-#define KPCR_FLUSH_PAGES 0xB0
+#define KPCR_FLUSH_REQUEST 0xA8
+#define KPCR_FLUSH_PENDING KPCR_FLUSH_REQUEST /* the low byte of the word. */
 #define KPCR_PRCB 0x180
 #define KPCR_NUMBER (KPCR_PRCB + 0x24)
 #define KPCR_CURRENT_THREAD (KPCR_PRCB + 0x08)
@@ -77,9 +76,14 @@
 #define KI_LOCK_SLEEPERS 1
 #define KI_LOCK_OWNER 16
 
-/* FlushPending bits: user translations, or global ones too. */
+/*
+ * FlushRequest, one word so that taking it loses none: bits for user translations or global ones too, the count of
+ * a short run of pages or 0 for all of them, and the address of the run in the bits of a page address.
+ */
 #define KPCR_FLUSH_USER 1
 #define KPCR_FLUSH_GLOBAL 2
+#define KPCR_FLUSH_PAGES_SHIFT 2
+#define KPCR_FLUSH_PAGES_MASK 7
 
 #define KTSS_RSP0 0x04
 

@@ -388,6 +388,19 @@ BOOLEAN MiPteNeedsShootdown(ULONG64 old, ULONG64 nv)
   return FALSE;
 }
 
+/* two different requests become one for every page. the exchange orders the entry changed before the read of UserMode. */
+static void request_flush(PKPCR pcr, ULONG64 request)
+{
+  ULONG64 old = __atomic_load_n(&pcr->FlushRequest, __ATOMIC_RELAXED);
+  ULONG64 next;
+  do {
+    next = request;
+    if (old && old != request)
+      next = (old | request) & (KPCR_FLUSH_USER | KPCR_FLUSH_GLOBAL);
+  } while (!__atomic_compare_exchange_n(&pcr->FlushRequest, &old, next, FALSE,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+}
+
 static void shootdown_target(BOOLEAN kernel, BOOLEAN flush_global,
                              ULONG64 target_cr3, ULONG_PTR va, SIZE_T pages)
 {
@@ -396,12 +409,15 @@ static void shootdown_target(BOOLEAN kernel, BOOLEAN flush_global,
   PKPROCESS process = thread ? thread->ApcStateProcess : nullptr;
   ULONG64 cr3 = target_cr3 ? target_cr3
                            : (process ? process->DirectoryTableBase : 0);
-  UCHAR bits = flush_global ? (KPCR_FLUSH_GLOBAL | KPCR_FLUSH_USER)
-                            : KPCR_FLUSH_USER;
-  BOOLEAN ranged = !flush_global && pages > 0 && pages <= 4;
+  ULONG64 request = flush_global ? (KPCR_FLUSH_GLOBAL | KPCR_FLUSH_USER)
+                                 : KPCR_FLUSH_USER;
+  if (!flush_global && pages > 0 && pages <= 4)
+    request |= (va & ~(ULONG_PTR)(PAGE_SIZE - 1)) | pages << KPCR_FLUSH_PAGES_SHIFT;
   ULONG64 targets = 0;
   ULONG64 wait_mask = 0;
 
+  /* a processor that loads the address space from here on walks the changed entries, see KiSwitchAddressSpace. */
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
   for (ULONG i = 0; i < KeNumberProcessors; i++) {
     PKPRCB p = KiProcessorBlock[i];
     if (!p || p == self)
@@ -410,19 +426,7 @@ static void shootdown_target(BOOLEAN kernel, BOOLEAN flush_global,
     ULONG64 active_cr3 = __atomic_load_n(&p->ActiveCr3, __ATOMIC_ACQUIRE);
     if (!kernel && active_cr3 && active_cr3 != cr3)
       continue;
-    UCHAR prev = __atomic_load_n(&pcr->FlushPending, __ATOMIC_ACQUIRE);
-    if (ranged && !prev) {
-      pcr->FlushVa = va;
-      __atomic_store_n(&pcr->FlushPages, (ULONG)pages, __ATOMIC_RELEASE);
-    }
-    else if (prev == 0 || __atomic_load_n(&pcr->FlushPages, __ATOMIC_RELAXED)) {
-      __atomic_store_n(&pcr->FlushPages, 0, __ATOMIC_RELEASE);
-    }
-    UCHAR old = __atomic_fetch_or(&pcr->FlushPending, bits, __ATOMIC_SEQ_CST);
-    if (old && ranged && !prev) {
-      __atomic_store_n(&pcr->FlushPages, 0, __ATOMIC_RELEASE);
-      __atomic_fetch_or(&pcr->FlushPending, bits, __ATOMIC_SEQ_CST);
-    }
+    request_flush(pcr, request);
     if (!__atomic_load_n(&pcr->UserMode, __ATOMIC_SEQ_CST))
       continue;
     PKTHREAD t = __atomic_load_n(&p->CurrentThread, __ATOMIC_ACQUIRE);
@@ -539,19 +543,18 @@ void MiFlushTlbAll(void)
     shootdown(TRUE, TRUE, 0, 0);
 }
 
-/* interrupts off. */
+/* interrupts off. the request is taken before the flush, so one made meanwhile stays. */
 void KiSettleTlbFlush(void)
 {
-    PKPCR pcr = KeGetPcr();
-    ULONG64 va = pcr->FlushVa;
-    ULONG pages = __atomic_exchange_n(&pcr->FlushPages, 0, __ATOMIC_ACQUIRE);
-    UCHAR pending = __atomic_exchange_n(&pcr->FlushPending, 0, __ATOMIC_SEQ_CST);
-    if (pending) {
-        if (!(pending & KPCR_FLUSH_GLOBAL) && pages > 0 && pages <= 4)
-            flush_local_range((ULONG_PTR)va, pages, FALSE);
-        else
-            flush_local_all((pending & KPCR_FLUSH_GLOBAL) != 0);
-    }
+  ULONG64 request =
+    __atomic_exchange_n(&KeGetPcr()->FlushRequest, 0, __ATOMIC_SEQ_CST);
+  ULONG pages = (ULONG)(request >> KPCR_FLUSH_PAGES_SHIFT) & KPCR_FLUSH_PAGES_MASK;
+  if (request & KPCR_FLUSH_GLOBAL)
+    flush_local_all(TRUE);
+  else if (pages)
+    flush_local_range(request & ~(ULONG64)(PAGE_SIZE - 1), pages, FALSE);
+  else if (request)
+    flush_local_all(FALSE);
 }
 
 ULONG64 MiReadPte(ULONG64 *root, ULONG_PTR va)

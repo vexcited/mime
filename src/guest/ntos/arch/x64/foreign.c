@@ -280,6 +280,15 @@ ULONG64 KiForeignEnter(ULONG64 *to, const ULONG64 *from)
     return took;
 }
 
+/* interrupts off. UserMode is set before FlushPending is read, as in KiFastServiceExit. */
+static void release_lock(PKPCR pcr)
+{
+  __atomic_store_n(&pcr->UserMode, 1, __ATOMIC_SEQ_CST);
+  if (pcr->FlushPending)
+    KiSettleTlbFlush();
+  KiReleaseKernelLock();
+}
+
 /* the way out: the lock goes as on a return to user mode, unless the driver is at dispatch level or masked. */
 void KiForeignLeave(ULONG64 took)
 {
@@ -294,10 +303,7 @@ void KiForeignLeave(ULONG64 took)
             /* any other thread lets go of the lock at the end of its service, and the mark would outlive it. */
             thread->ForeignKept = thread->ForeignUnlocked;
         } else {
-            if (pcr->FlushPending)
-                KiSettleTlbFlush();
-            __atomic_store_n(&pcr->UserMode, 1, __ATOMIC_SEQ_CST);
-            KiReleaseKernelLock();
+            release_lock(pcr);
         }
     }
     KiRestoreInterrupts(s);
@@ -315,10 +321,7 @@ void KiForeignTrapExit(void)
     pop_frame(pcr->Prcb.CurrentThread);
     if (KiKernelLock[KI_LOCK_OWNER] != pcr->Prcb.Number)
         return;
-    if (pcr->FlushPending)
-        KiSettleTlbFlush();
-    __atomic_store_n(&pcr->UserMode, 1, __ATOMIC_SEQ_CST);
-    KiReleaseKernelLock();
+    release_lock(pcr);
 }
 
 LONG_PTR FASTCALL KiForeignDereference(PVOID object)
@@ -353,10 +356,7 @@ void KiForeignRestore(PCONTEXT context)
     if (!thread->ForeignCount && KiIsForeignCode(context->Rip) && KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number) {
         if (pcr->Irql < DISPATCH_LEVEL && (context->EFlags & 0x200)) {
             thread->ForeignKept = FALSE;
-            if (pcr->FlushPending)
-                KiSettleTlbFlush();
-            __atomic_store_n(&pcr->UserMode, 1, __ATOMIC_SEQ_CST);
-            KiReleaseKernelLock();
+            release_lock(pcr);
         } else {
             thread->ForeignKept = TRUE;
         }
@@ -371,10 +371,7 @@ void KiForeignRun(PKSTART_ROUTINE routine, PVOID context)
     thread->ForeignCount = 0;
     thread->ForeignUnlocked = TRUE;
     ULONG64 s = KiDisableInterrupts();
-    if (KeGetPcr()->FlushPending)
-        KiSettleTlbFlush();
-    __atomic_store_n(&KeGetPcr()->UserMode, 1, __ATOMIC_SEQ_CST);
-    KiReleaseKernelLock();
+    release_lock(KeGetPcr());
     KiRestoreInterrupts(s);
     routine(context);
     KiForeignEnter(nullptr, nullptr);
@@ -412,10 +409,7 @@ void KiForeignLowerIrql(void)
     if (pcr->Irql < DISPATCH_LEVEL && thread && thread->ForeignKept && !thread->ForeignCount && (s & 0x200) &&
         KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number) {
         thread->ForeignKept = FALSE;
-        if (pcr->FlushPending)
-            KiSettleTlbFlush();
-        __atomic_store_n(&pcr->UserMode, 1, __ATOMIC_SEQ_CST);
-        KiReleaseKernelLock();
+        release_lock(pcr);
     }
     KiRestoreInterrupts(s);
 }

@@ -77,10 +77,10 @@ void KiSwitchAddressSpace(PKPROCESS process)
     if (((ULONG64 *)HalPhysmap(process->DirectoryTableBase))[kernel] != MiKernelRoot()[kernel])
         KeBugCheckEx(0x0000001A, process->DirectoryTableBase, (ULONG_PTR)process,
                      (ULONG_PTR)__builtin_return_address(0), 0); /* MEMORY_MANAGEMENT */
-    /* writing cr3 flushes all non-global entries; clear that pending bit first so a concurrent set survives. */
+    /* writing cr3 flushes all non-global entries: that part of the request goes first, so one made meanwhile stays. */
     __atomic_store_n(&KeGetCurrentPrcb()->ActiveCr3,
                      process->DirectoryTableBase, __ATOMIC_RELEASE);
-    __atomic_fetch_and(&KeGetPcr()->FlushPending, ~KPCR_FLUSH_USER, __ATOMIC_SEQ_CST);
+    __atomic_fetch_and(&KeGetPcr()->FlushRequest, KPCR_FLUSH_GLOBAL, __ATOMIC_SEQ_CST);
     KiWriteCr3(process->DirectoryTableBase);
 }
 
