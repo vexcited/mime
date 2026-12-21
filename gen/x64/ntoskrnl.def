@@ -726,6 +726,7 @@ EXPORTS
     HalTranslateBusAddress
     HalWheaUpdateCmciPolicy
     HeadlessDispatch
+    HslExchangeEntropy
     HviGetHardwareFeatures
     HviGetHypervisorFeatures
     HviIsAnyHypervisorPresent
@@ -1768,6 +1769,7 @@ EXPORTS
     NtQuerySecurityObject
     NtQuerySystemInformation
     NtQuerySystemInformationEx
+    NtQueryVirtualMemory
     NtQueryVolumeInformationFile
     NtReadFile
     NtReadFileScatter

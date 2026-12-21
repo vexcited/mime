@@ -84,11 +84,23 @@ static ULONG64 NTAPI hal_timer_query_cycle_counter(PULONG64 freq)
 }
 
 #ifdef __x86_64__
+ULONG_PTR NTAPI KeIpiGenericCall(ULONG_PTR(NTAPI *routine)(ULONG_PTR),
+                                 ULONG_PTR argument);
+extern BOOLEAN KiQueryArchLbrCaps(PULONG depth_mask, PULONG caps_ebx);
+extern ULONG KiQueryAmdLbrV2Depth(void);
+
 typedef struct {
   ULONG64 From;
   ULONG64 To;
   ULONG64 Info;
 } HAL_LBR_ENTRY;
+
+typedef struct {
+  ULONG Mode;
+  ULONG Depth;
+  ULONG Options;
+  BOOLEAN Enable;
+} HAL_LBR_IPI_CTX;
 
 static ULONG hal_lbr_mode(PULONG out_depth)
 {
@@ -101,18 +113,13 @@ static ULONG hal_lbr_mode(PULONG out_depth)
   PKPRCB prcb = KeGetCurrentPrcb();
   UCHAR vendor = prcb ? prcb->CpuVendor : 0;
   if (vendor == 2) {
-    ULONG leaf0[4] = {};
-    KiCpuid(0, 0, leaf0);
-    if (leaf0[0] >= 7u) {
-      ULONG leaf7[4] = {};
-      KiCpuid(7, 0, leaf7);
-      if (leaf7[3] & (1u << 19))
-        return 1;
-    }
+    ULONG bits = 0, caps = 0;
+    if (KiQueryArchLbrCaps(&bits, &caps) && bits)
+      return 1;
     return 2;
   }
   if (vendor == 1)
-    return 3;
+    return KiQueryAmdLbrV2Depth() ? 4 : 3;
   return 0;
 }
 
@@ -121,15 +128,26 @@ static void hal_lbr_apply(ULONG mode, ULONG depth, ULONG options,
 {
   if (mode == 1) {
     if (enable) {
+      ULONG bits = 0, caps = 0;
+      if (!KiQueryArchLbrCaps(&bits, &caps) || !bits)
+        return;
+      ULONG max_depth = 8u * (31u - (ULONG)__builtin_clz(bits)) + 8u;
+      ULONG eff_depth = depth && depth <= max_depth ? depth : max_depth;
       ULONG64 ctl = 1ull;
-      if (options & 1u)
-        ctl |= 1ull << 1;
-      if (options & 2u)
-        ctl |= 1ull << 2;
-      if (!(options & 3u))
-        ctl |= (1ull << 1) | (1ull << 2);
-      if (KiReadMsr(0x14CFu) != depth)
-        KiWriteMsr(0x14CFu, depth);
+      if (caps & 1u) {
+        if (options & 1u)
+          ctl |= 1ull << 1;
+        if (options & 2u)
+          ctl |= 1ull << 2;
+        if (!(options & 3u))
+          ctl |= (1ull << 1) | (1ull << 2);
+      }
+      if ((caps & 4u) && (options & 0x200u))
+        ctl |= 1ull << 3;
+      if (caps & 2u)
+        ctl |= ((ULONG64)((options >> 2) & 0x7Fu)) << 16;
+      if (KiReadMsr(0x14CFu) != eff_depth)
+        KiWriteMsr(0x14CFu, eff_depth);
       KiWriteMsr(0x14CEu, ctl);
     }
     else {
@@ -141,6 +159,44 @@ static void hal_lbr_apply(ULONG mode, ULONG depth, ULONG options,
     d = enable ? (d | 1ull) : (d & ~1ull);
     KiWriteMsr(0x1D9u, d);
   }
+  else if (mode == 4) {
+    ULONG64 cfg = KiReadMsr(0xC000010Fu);
+    if (enable) {
+      ULONG64 sel = 0;
+      if (options & 3u) {
+        if (!(options & 1u))
+          sel |= 1ull;
+        if (!(options & 2u))
+          sel |= 2ull;
+      }
+      sel |= (ULONG64)(options & 0x1FCu);
+      KiWriteMsr(0xC000010Eu, sel & 0x1FFull);
+      KiWriteMsr(0xC000010Fu, cfg | (1ull << 6));
+    }
+    else {
+      KiWriteMsr(0xC000010Fu, cfg & ~(1ull << 6));
+    }
+  }
+}
+
+static ULONG_PTR NTAPI hal_lbr_ipi_worker(ULONG_PTR arg)
+{
+  const HAL_LBR_IPI_CTX *ctx = (const HAL_LBR_IPI_CTX *)arg;
+  if (ctx && ctx->Mode)
+    hal_lbr_apply(ctx->Mode, ctx->Depth, ctx->Options, ctx->Enable);
+  return 0;
+}
+
+static void hal_lbr_broadcast(ULONG mode, ULONG depth, ULONG options,
+                              BOOLEAN enable)
+{
+  if (!mode)
+    return;
+  HAL_LBR_IPI_CTX ctx = {mode, depth, options, enable};
+  if (KeNumberProcessors > 1)
+    KeIpiGenericCall(hal_lbr_ipi_worker, (ULONG_PTR)&ctx);
+  else
+    hal_lbr_apply(mode, depth, options, enable);
 }
 #endif
 
@@ -207,6 +263,17 @@ static NTSTATUS NTAPI hal_capture_last_branch_stack(ULONG max_entries,
     if (from || to)
       out[n++] = (HAL_LBR_ENTRY){from, to, 0};
   }
+  else if (mode == 4) {
+    if (lim > 32u)
+      lim = 32u;
+    for (ULONG i = 0; i < lim; i++) {
+      ULONG64 from = KiReadMsr(0xC0010300u + 2u * i);
+      ULONG64 to = KiReadMsr(0xC0010301u + 2u * i);
+      if (!from && !to)
+        break;
+      out[n++] = (HAL_LBR_ENTRY){from, to, 0};
+    }
+  }
 #endif
   *count = n;
   return STATUS_SUCCESS;
@@ -220,8 +287,16 @@ static BOOLEAN NTAPI hal_clear_last_branch_stack(void)
     return FALSE;
 #ifdef __x86_64__
   ULONG mode = hal_lbr_mode(&depth);
-  if (mode == 1)
+  if (mode == 1) {
     KiWriteMsr(0x14CFu, depth);
+  }
+  else if (mode == 4) {
+    ULONG lim = depth < 32u ? depth : 32u;
+    for (ULONG i = 0; i < lim; i++) {
+      KiWriteMsr(0xC0010300u + 2u * i, 0);
+      KiWriteMsr(0xC0010301u + 2u * i, 0);
+    }
+  }
 #endif
   return TRUE;
 }
@@ -239,7 +314,7 @@ static NTSTATUS NTAPI hal_configure_last_branch(ULONG flags, ULONG options)
 #ifdef __x86_64__
   if (__atomic_load_n(&g_lbr_active, __ATOMIC_ACQUIRE)) {
     ULONG mode = hal_lbr_mode(&depth);
-    hal_lbr_apply(mode, depth, options, TRUE);
+    hal_lbr_broadcast(mode, depth, options, TRUE);
   }
 #endif
   return STATUS_SUCCESS;
@@ -274,7 +349,7 @@ static NTSTATUS NTAPI hal_start_last_branch(ULONG options, PULONG stack_size)
   __atomic_store_n(&g_lbr_active, 1, __ATOMIC_RELEASE);
 #ifdef __x86_64__
   ULONG mode = hal_lbr_mode(&depth);
-  hal_lbr_apply(mode, depth, masked, TRUE);
+  hal_lbr_broadcast(mode, depth, masked, TRUE);
 #endif
   return STATUS_SUCCESS;
 }
@@ -289,7 +364,7 @@ static NTSTATUS NTAPI hal_stop_last_branch(ULONG flags)
   __atomic_store_n(&g_lbr_active, 0, __ATOMIC_RELEASE);
 #ifdef __x86_64__
   ULONG mode = hal_lbr_mode(&depth);
-  hal_lbr_apply(mode, depth, 0, FALSE);
+  hal_lbr_broadcast(mode, depth, 0, FALSE);
 #endif
   return STATUS_SUCCESS;
 }
@@ -373,15 +448,156 @@ static BOOLEAN NTAPI hal_iommu_dma_remapping_capable(PVOID device_id,
                                                      PULONG capabilities)
 {
   (void)device_id;
+  BOOLEAN enabled = HalBootInfo && HalBootInfo->host_iommu != 0;
   if (capabilities)
-    *capabilities = 0;
-  return FALSE;
+    *capabilities = enabled ? 3u : 0u;
+  return enabled;
+}
+
+#define HAL_QUERY_INSTALLED_BUS 0u
+#define HAL_QUERY_PROFILE_SOURCE 1u
+#define HAL_QUERY_PROCESSOR_SPEED 4u
+#define HAL_QUERY_PROFILE_SOURCE_LIST 20u
+#define HAL_QUERY_PROCESSOR_BRAND 23u
+#define HAL_QUERY_HYPERVISOR_INFO 24u
+#define HAL_QUERY_PLATFORM_TIMER 25u
+
+typedef struct _HAL_BUS_INFO {
+  ULONG BusType;
+  ULONG ConfigurationType;
+  ULONG BusNumber;
+  ULONG Reserved;
+} HAL_BUS_INFO;
+
+typedef struct _HAL_PROFILE_SRC_INFO {
+  ULONG Source;
+  BOOLEAN Supported;
+  UCHAR Pad[3];
+  ULONG Interval;
+} HAL_PROFILE_SRC_INFO;
+
+typedef struct _HAL_PROFILE_SRC_LIST {
+  ULONG Source;
+  ULONG Pad;
+  PWSTR Description;
+} HAL_PROFILE_SRC_LIST;
+
+typedef struct _HAL_PLATFORM_TIMER_INFO {
+  ULONG ClockInterruptSource;
+  ULONG PerformanceCounterSource;
+} HAL_PLATFORM_TIMER_INFO;
+
+static NTSTATUS NTAPI hal_query_system_information(ULONG info_class,
+                                                   ULONG buffer_size,
+                                                   PVOID buffer,
+                                                   PULONG returned_length)
+{
+  if (returned_length)
+    *returned_length = 0;
+
+  switch (info_class) {
+  case HAL_QUERY_INSTALLED_BUS: {
+    static const HAL_BUS_INFO buses[2] = {
+      {0u, 0xFFFFFFFFu, 0u, 0u},
+      {5u, 4u, 0u, 0u},
+    };
+    ULONG need = sizeof(buses);
+    if (returned_length)
+      *returned_length = need;
+    if (!buffer || buffer_size < need)
+      return STATUS_BUFFER_TOO_SMALL;
+    memcpy(buffer, buses, need);
+    return STATUS_SUCCESS;
+  }
+  case HAL_QUERY_PROFILE_SOURCE: {
+    ULONG need = sizeof(HAL_PROFILE_SRC_INFO);
+    if (returned_length)
+      *returned_length = need;
+    if (!buffer || buffer_size < need)
+      return STATUS_BUFFER_TOO_SMALL;
+    HAL_PROFILE_SRC_INFO *info = (HAL_PROFILE_SRC_INFO *)buffer;
+    info->Supported = info->Source == 0u ? TRUE : FALSE;
+    info->Interval = info->Supported ? 10000u : 0u;
+    return STATUS_SUCCESS;
+  }
+  case HAL_QUERY_PROCESSOR_SPEED: {
+    ULONG need = sizeof(ULONG);
+    if (returned_length)
+      *returned_length = need;
+    if (!buffer || buffer_size < need)
+      return STATUS_BUFFER_TOO_SMALL;
+    ULONG speed = KiProcessorMhz();
+    memcpy(buffer, &speed, need);
+    return STATUS_SUCCESS;
+  }
+  case HAL_QUERY_PROFILE_SOURCE_LIST: {
+    static const WCHAR desc[] = L"Time";
+    ULONG need = sizeof(HAL_PROFILE_SRC_LIST) + sizeof(desc);
+    if (returned_length)
+      *returned_length = need;
+    if (!buffer || buffer_size < need)
+      return STATUS_BUFFER_TOO_SMALL;
+    HAL_PROFILE_SRC_LIST *entry = (HAL_PROFILE_SRC_LIST *)buffer;
+    PWSTR str = (PWSTR)((PUCHAR)buffer + sizeof(HAL_PROFILE_SRC_LIST));
+    entry->Source = 0u;
+    entry->Pad = 0u;
+    entry->Description = str;
+    memcpy(str, desc, sizeof(desc));
+    return STATUS_SUCCESS;
+  }
+  case HAL_QUERY_PROCESSOR_BRAND: {
+    PCSTR brand = KiProcessorBrand();
+    if (!brand)
+      brand = "";
+    ULONG need = (ULONG)strlen(brand) + 1u;
+    if (returned_length)
+      *returned_length = need;
+    if (!buffer || buffer_size < need)
+      return STATUS_BUFFER_TOO_SMALL;
+    memcpy(buffer, brand, need);
+    return STATUS_SUCCESS;
+  }
+  case HAL_QUERY_HYPERVISOR_INFO: {
+    ULONG need = sizeof(SYSTEM_HYPERVISOR_QUERY_INFORMATION);
+    if (returned_length)
+      *returned_length = need;
+    if (!buffer || buffer_size < need)
+      return STATUS_BUFFER_TOO_SMALL;
+    HvlQueryEnlightenmentInfo((PSYSTEM_HYPERVISOR_QUERY_INFORMATION)buffer);
+    return STATUS_SUCCESS;
+  }
+  case HAL_QUERY_PLATFORM_TIMER: {
+    ULONG need = sizeof(HAL_PLATFORM_TIMER_INFO);
+    if (returned_length)
+      *returned_length = need;
+    if (!buffer || buffer_size < need)
+      return STATUS_BUFFER_TOO_SMALL;
+    HAL_PLATFORM_TIMER_INFO timer = {
+#ifdef __x86_64__
+      5u, 6u,
+#else
+      7u, 7u,
+#endif
+    };
+    memcpy(buffer, &timer, need);
+    return STATUS_SUCCESS;
+  }
+  default:
+    return STATUS_INVALID_LEVEL;
+  }
+}
+
+static void NTAPI hal_get_enlightenment_information(
+  PSYSTEM_HYPERVISOR_QUERY_INFORMATION out)
+{
+  if (out)
+    HvlQueryEnlightenmentInfo(out);
 }
 
 HAL_DISPATCH HalDispatchTable = {
     HAL_DISPATCH_VERSION,
     {
-        hal_invalid_level, /* HalQuerySystemInformation */
+        hal_query_system_information, /* HalQuerySystemInformation */
         hal_invalid_level, /* HalSetSystemInformation */
         hal_not_supported, /* HalQueryBusSlots */
         nullptr, /* Spare1 */
@@ -461,7 +677,7 @@ HAL_PRIVATE_DISPATCH HalPrivateDispatchTable = {
         hal_true, /* HalQueryIoPortAccessSupported */
         hal_not_implemented, /* KdSetupIntegratedDeviceForDebugging */
         hal_not_implemented, /* KdReleaseIntegratedDeviceForDebugging */
-        nullptr, /* HalGetEnlightenmentInformation */
+        hal_get_enlightenment_information, /* HalGetEnlightenmentInformation */
         nullptr, /* HalAllocateEarlyPages */
         nullptr, /* HalMapEarlyPages */
         nullptr, /* Dummy1 */

@@ -506,16 +506,14 @@ NTSTATUS NTAPI HvlUpdatePerformanceStateCountersForLp(ULONG lp)
 NTSTATUS NTAPI HvlQueryNumaDistance(USHORT node1, USHORT node2,
                                     PULONG64 distance)
 {
-  (void)node1;
-  (void)node2;
   ULONG64 page = MmAllocatePage();
   if (!page) {
     *distance = ~0ull;
     return STATUS_UNSUCCESSFUL;
   }
   PULONG input = HalPhysmap(page);
-  input[0] = 0;
-  input[1] = 0;
+  input[0] = node1;
+  input[1] = node2;
   ULONG64 result = hv_call(MIME_HV_CALL_GET_NUMA_DISTANCE, page,
                            page + PAGE_SIZE / 2);
   *distance = (USHORT)result ? ~0ull
@@ -563,6 +561,20 @@ static ULONG hvl_apic_id(ULONG lp)
   return lp;
 }
 
+static USHORT hvl_node_id(ULONG lp)
+{
+  if (HalBootInfo && HalBootInfo->cpu_node_count && lp < 64u)
+    return (USHORT)HalBootInfo->cpu_node[lp];
+  return 0;
+}
+
+static ULONG hvl_package_id(ULONG lp)
+{
+  if (HalBootInfo && HalBootInfo->cpu_package_count && lp < 64u)
+    return (ULONG)HalBootInfo->cpu_package[lp];
+  return 0;
+}
+
 NTSTATUS NTAPI HvlQueryProcessorTopologyEx(ULONG lp, PUSHORT node,
                                            PULONG package, PULONG core,
                                            PULONG processor)
@@ -576,9 +588,9 @@ NTSTATUS NTAPI HvlQueryProcessorTopologyEx(ULONG lp, PUSHORT node,
   ULONG apic = hvl_apic_id(lp);
   ULONG core_id = smt < 32 ? (apic >> smt) : 0;
   if (node)
-    *node = 0;
+    *node = hvl_node_id(lp);
   if (package)
-    *package = 0;
+    *package = hvl_package_id(lp);
   if (core)
     *core = core_id;
   if (processor)
@@ -599,13 +611,17 @@ NTSTATUS NTAPI HvlQueryProcessorTopologyHighestId(PULONG package, PULONG core)
   ULONG n = HalBootInfo ? HalBootInfo->cpu_count : 1;
   ULONG smt = KiProcessorSmtBits();
   ULONG max_core = 0;
+  ULONG max_pkg = 0;
   for (ULONG i = 0; i < n; i++) {
     ULONG cid = smt < 32 ? (hvl_apic_id(i) >> smt) : 0;
     if (cid > max_core)
       max_core = cid;
+    ULONG pid = hvl_package_id(i);
+    if (pid > max_pkg)
+      max_pkg = pid;
   }
   if (package)
-    *package = 0;
+    *package = max_pkg;
   if (core)
     *core = max_core;
   return STATUS_SUCCESS;
@@ -628,7 +644,7 @@ NTSTATUS NTAPI HvlQueryHypervisorProcessorNodeNumber(ULONG lp, PUSHORT node)
   ULONG n = HalBootInfo ? HalBootInfo->cpu_count : 1;
   if (lp >= n || !node)
     return STATUS_INVALID_PARAMETER;
-  *node = 0;
+  *node = hvl_node_id(lp);
   return STATUS_SUCCESS;
 }
 
@@ -781,6 +797,14 @@ NTSTATUS NTAPI VslExchangeEntropy(PVOID entropy, SIZE_T size)
     memcpy(out + offset, &word, chunk);
     offset += chunk;
   }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI HslExchangeEntropy(PVOID entropy, ULONG size)
+{
+  if (!entropy || size == 0 || size > 0x10000u)
+    return STATUS_INVALID_PARAMETER;
+  MimeRandomBytes(entropy, size);
   return STATUS_SUCCESS;
 }
 

@@ -424,6 +424,27 @@ static void pg_unseal_payload(const PG_ENVELOPE *env, PG_PAYLOAD *plain)
   }
 }
 
+static void pg_hash_hal_private_dispatch(UCHAR out[32])
+{
+  MIME_STATIC_ASSERT(
+    offsetof(PG_HAL_PRIVATE_DISPATCH, Routines[72]) == 0x248,
+    "HalCollectPmcCounters offset");
+  MIME_STATIC_ASSERT(
+    offsetof(PG_HAL_PRIVATE_DISPATCH, Routines[127]) == 0x400,
+    "HalClearLastBranchRecordStack offset");
+  MimeHashCtx ctx;
+  mime_sha256.init(&ctx);
+  mime_sha256.update(&ctx, &HalPrivateDispatchTable.Version,
+                     sizeof(HalPrivateDispatchTable.Version));
+  for (ULONG i = 0; i < RTL_NUMBER_OF(HalPrivateDispatchTable.Routines); i++) {
+    if (i == 72u || i == 127u)
+      continue;
+    PVOID fn = HalPrivateDispatchTable.Routines[i];
+    mime_sha256.update(&ctx, &fn, sizeof(fn));
+  }
+  mime_sha256.final(&ctx, out);
+}
+
 static void pg_verify_fast(const PG_PAYLOAD *p)
 {
   if (KdDebuggerEnabled || !KdDebuggerNotPresent || !KdpDataBlockEncoded) {
@@ -442,8 +463,7 @@ static void pg_verify_fast(const PG_PAYLOAD *p)
                 PG_SUBTYPE_HAL_DISPATCH);
   }
 
-  mime_hash(&mime_sha256, &HalPrivateDispatchTable,
-            sizeof(HalPrivateDispatchTable), hash);
+  pg_hash_hal_private_dispatch(hash);
   if (memcmp(hash, p->HalPrivateDispatchHash, 32) != 0) {
     pg_bugcheck((ULONG_PTR)&HalPrivateDispatchTable,
                 pg_hash_prefix(p->HalPrivateDispatchHash),
@@ -867,8 +887,7 @@ static BOOLEAN pg_capture_baseline(PG_PAYLOAD *p)
 
   mime_hash(&mime_sha256, &HalDispatchTable, sizeof(HalDispatchTable),
             p->HalDispatchHash);
-  mime_hash(&mime_sha256, &HalPrivateDispatchTable,
-            sizeof(HalPrivateDispatchTable), p->HalPrivateDispatchHash);
+  pg_hash_hal_private_dispatch(p->HalPrivateDispatchHash);
 
   ULONG ci_size = 0;
   const ULONG64 *ci = SeGetCiCallbacks(&ci_size);

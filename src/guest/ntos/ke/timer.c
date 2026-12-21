@@ -43,11 +43,15 @@ ULONG64 KiQueryInterruptTime(void)
  */
 static UCHAR qpc_shift(void)
 {
+#ifdef __x86_64__
+  return 0;
+#else
   ULONG64 f = HalBootInfo->timer_frequency;
   UCHAR shift = 0;
   while (shift < 63 && (f >> shift) > 30000000)
     shift++;
   return shift;
+#endif
 }
 
 static MIME_HYPERVISOR_SHARED_PAGE *g_hypervisor_page;

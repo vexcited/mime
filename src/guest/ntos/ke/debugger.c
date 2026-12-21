@@ -180,8 +180,15 @@ static ULONG_PTR g_mm_lowest_physical_page;
 static ULONG_PTR g_mm_highest_physical_page;
 static ULONG_PTR g_mm_number_of_physical_pages;
 static SIZE_T g_paged_pool_size = 0x10000000;
+#define KDBG_STR_(x) #x
+#define KDBG_STR(x) KDBG_STR_(x)
+#ifdef __aarch64__
 static const CHAR g_nt_build_lab_ex[] =
-  "26100.1.amd64fre.ge_release.240331-1435";
+  KDBG_STR(MIME_NT_BUILD_NUMBER) ".1.arm64fre.ge_release.240331-1435";
+#else
+static const CHAR g_nt_build_lab_ex[] =
+  KDBG_STR(MIME_NT_BUILD_NUMBER) ".1.amd64fre.ge_release.240331-1435";
+#endif
 static ULONG g_verifier_triage;
 static ULONG g_special_pool_tag;
 static ULONG g_kernel_verifier;
@@ -233,6 +240,114 @@ static void put32(PUCHAR at, ULONG offset, ULONG value)
 UCHAR KdDebuggerDataBlock[KDBG_SIZE] __attribute__((aligned(16)));
 BOOLEAN KdpDataBlockEncoded;
 static LIST_ENTRY KdpDebuggerDataListHead;
+static PVOID g_genuine_kdbg_base;
+static ULONG64 g_genuine_kdbg_va;
+
+static BOOLEAN kdbg_ptr_in_image(ULONG64 ptr, ULONG_PTR base, ULONG64 pref,
+                                 ULONG img_size)
+{
+  if (ptr >= base && ptr < base + img_size)
+    return TRUE;
+  if (pref && ptr >= pref && ptr < pref + img_size)
+    return TRUE;
+  return FALSE;
+}
+
+static BOOLEAN kdbg_ensure_range(ULONG_PTR start, ULONG len)
+{
+  ULONG_PTR page = start & ~(ULONG_PTR)(PAGE_SIZE - 1u);
+  ULONG_PTR end = start + len;
+  while (page < end) {
+    if (!MmIsAddressValid((PVOID)page) && !MiSystemImageFault(page))
+      return FALSE;
+    page += PAGE_SIZE;
+  }
+  return TRUE;
+}
+
+static ULONG64 find_genuine_kdbg_va(void)
+{
+  PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
+  if (!km || !km->DllBase || km->SizeOfImage < PAGE_SIZE ||
+      km == MiBackingKernelModule()) {
+    return 0;
+  }
+  if (g_genuine_kdbg_base == km->DllBase && g_genuine_kdbg_va)
+    return g_genuine_kdbg_va;
+
+  ULONG_PTR base = (ULONG_PTR)km->DllBase;
+  ULONG img_size = km->SizeOfImage;
+  if (!kdbg_ensure_range(base, PAGE_SIZE))
+    return 0;
+  const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+    return 0;
+  ULONG lfanew = (ULONG)dos->e_lfanew;
+  if (lfanew + sizeof(IMAGE_NT_HEADERS64) > PAGE_SIZE ||
+      lfanew + sizeof(IMAGE_NT_HEADERS64) > img_size) {
+    return 0;
+  }
+  const IMAGE_NT_HEADERS64 *nt =
+    (const IMAGE_NT_HEADERS64 *)((const UCHAR *)base + lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE)
+    return 0;
+
+  ULONG hdr_size = nt->OptionalHeader.SizeOfHeaders;
+  if (!hdr_size || hdr_size > img_size || !kdbg_ensure_range(base, hdr_size))
+    return 0;
+
+  ULONG64 pref = nt->OptionalHeader.ImageBase;
+  const IMAGE_SECTION_HEADER *secs = IMAGE_FIRST_SECTION(nt);
+  USHORT nsec = nt->FileHeader.NumberOfSections;
+  if ((ULONG_PTR)(secs + nsec) > base + hdr_size)
+    return 0;
+  for (ULONG pass = 0; pass < 2; pass++) {
+    for (USHORT i = 0; i < nsec; i++) {
+      ULONG ch = secs[i].Characteristics;
+      if ((ch & IMAGE_SCN_MEM_DISCARDABLE) || (ch & IMAGE_SCN_MEM_EXECUTE) ||
+          !(ch & IMAGE_SCN_MEM_WRITE)) {
+        continue;
+      }
+      BOOLEAN is_data = memcmp(secs[i].Name, ".data\0\0\0", 8) == 0;
+      if ((pass == 0) != is_data)
+        continue;
+      ULONG rva = secs[i].VirtualAddress;
+      ULONG vsize = secs[i].Misc.VirtualSize ? secs[i].Misc.VirtualSize
+                                             : secs[i].SizeOfRawData;
+      if (vsize < 0x290u || (ULONG64)rva + vsize > img_size)
+        continue;
+      ULONG limit = vsize - 0x290u;
+      for (ULONG off = 0; off <= limit; off += 8u) {
+        ULONG_PTR cand = base + rva + off;
+        if (!kdbg_ensure_range(cand, 0x58u)) {
+          off = ((off + PAGE_SIZE) & ~(PAGE_SIZE - 1u)) - 8u;
+          continue;
+        }
+        const UCHAR *p = (const UCHAR *)cand;
+        ULONG tag = 0, sz = 0;
+        memcpy(&tag, p + 0x10u, sizeof(tag));
+        if (tag != KDBG_TAG)
+          continue;
+        memcpy(&sz, p + 0x14u, sizeof(sz));
+        if (sz < 0x290u || sz > 0x480u || (sz & 7u) != 0)
+          continue;
+        ULONG64 bp = 0, ps_loaded = 0, ps_active = 0;
+        memcpy(&bp, p + 0x20u, sizeof(bp));
+        memcpy(&ps_loaded, p + 0x48u, sizeof(ps_loaded));
+        memcpy(&ps_active, p + 0x50u, sizeof(ps_active));
+        if (!kdbg_ptr_in_image(bp, base, pref, img_size) ||
+            !kdbg_ptr_in_image(ps_loaded, base, pref, img_size) ||
+            !kdbg_ptr_in_image(ps_active, base, pref, img_size)) {
+          continue;
+        }
+        g_genuine_kdbg_base = km->DllBase;
+        g_genuine_kdbg_va = (ULONG64)cand;
+        return g_genuine_kdbg_va;
+      }
+    }
+  }
+  return 0;
+}
 
 /*
  * windows booted without a debugger encodes the block in KeInitSystem with the keys of KiInitializeKernel, and
@@ -292,170 +407,213 @@ void KdQueryMmGlobals(ULONG *paging_files, ULONG_PTR *lowest_page,
     *peak_commit = g_mm_peak_commitment;
 }
 
+static PVOID kdbg_resolve_field(PKLDR_DATA_TABLE_ENTRY km, ULONG kdbg_off,
+                                ULONG fast_rva, PVOID fallback)
+{
+  if (km && km->DllBase && km != MiBackingKernelModule()) {
+    ULONG rva = 0;
+    if (MiKernelGenuineKdbgFieldRva(kdbg_off, &rva) && rva < km->SizeOfImage)
+      return (PUCHAR)km->DllBase + rva;
+    if (km->TimeDateStamp == 0xFDA9ED74u && fast_rva &&
+        fast_rva < km->SizeOfImage) {
+      return (PUCHAR)km->DllBase + fast_rva;
+    }
+  }
+  return fallback;
+}
+
 void KdInitializeDataBlock(void)
 {
-    PUCHAR out = KdDebuggerDataBlock;
-    memset(out, 0, KDBG_SIZE);
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_kdbg_constants); i++)
-        put64(out, g_kdbg_constants[i].Offset, g_kdbg_constants[i].Value);
-    KdpDebuggerDataListHead.Flink = KdpDebuggerDataListHead.Blink = (PLIST_ENTRY)out;
-    put64(out, 0, (ULONG64)&KdpDebuggerDataListHead);
-    put64(out, 8, (ULONG64)&KdpDebuggerDataListHead);
-    put32(out, 0x10, KDBG_TAG);
-    put32(out, 0x14, KDBG_SIZE);
+  PUCHAR out = KdDebuggerDataBlock;
+  memset(out, 0, KDBG_SIZE);
+  for (ULONG i = 0; i < RTL_NUMBER_OF(g_kdbg_constants); i++)
+    put64(out, g_kdbg_constants[i].Offset, g_kdbg_constants[i].Value);
+  KdpDebuggerDataListHead.Flink = KdpDebuggerDataListHead.Blink =
+    (PLIST_ENTRY)out;
+  put64(out, 0, (ULONG64)&KdpDebuggerDataListHead);
+  put64(out, 8, (ULONG64)&KdpDebuggerDataListHead);
+  put32(out, 0x10, KDBG_TAG);
+  put32(out, 0x14, KDBG_SIZE);
   refresh_mm_globals();
+  (void)find_genuine_kdbg_va();
 
   PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
-  BOOLEAN gen26300 = km && km->DllBase && km->TimeDateStamp == 0xFDA9ED74u &&
-                     km->SizeOfImage > 0x0FD0000u;
-  PUCHAR kbase = gen26300 ? (PUCHAR)km->DllBase : nullptr;
-
-  if (kbase) {
-    put64(out, 0, (ULONG64)(kbase + 0x00F592F0u));
-    put64(out, 8, (ULONG64)(kbase + 0x00F592F0u));
+  BOOLEAN has_gen = km && km->DllBase && km != MiBackingKernelModule();
+  PUCHAR kbase = has_gen ? (PUCHAR)km->DllBase : nullptr;
+  ULONG list_head_rva = has_gen ? MiKernelGenuineKdbgListHeadRva() : 0;
+  if (kbase && list_head_rva && list_head_rva < km->SizeOfImage) {
+    put64(out, 0, (ULONG64)(kbase + list_head_rva));
+    put64(out, 8, (ULONG64)(kbase + list_head_rva));
   }
   PVOID dbg_bp = MiKernelGenuineExport("DbgBreakPointWithStatus");
   PVOID mm_highest = MiKernelGenuineExport("MmHighestUserAddress");
   PVOID mm_sys_start = MiKernelGenuineExport("MmSystemRangeStart");
   PVOID mm_user_probe = MiKernelGenuineExport("MmUserProbeAddress");
   put64(out, 0x18, (ULONG64)km->DllBase);
-  put64(out, 0x20, (ULONG64)(dbg_bp ? dbg_bp : (PVOID)DbgBreakPointWithStatus));
+  put64(out, 0x20,
+        (ULONG64)(dbg_bp ? dbg_bp
+                         : kdbg_resolve_field(km, 0x20u, 0,
+                                              (PVOID)DbgBreakPointWithStatus)));
   put64(out, 0x38,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x6AEEA0u) : (PVOID)KiCallUserMode));
+        (ULONG64)kdbg_resolve_field(km, 0x38u, 0x6AEEA0u,
+                                    (PVOID)KiCallUserMode));
   put64(out, 0x48, (ULONG64)MiLoadedModuleList());
   put64(out, 0x50,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x00F05DC0u)
-                        : (PVOID)PsActiveProcessList()));
+        (ULONG64)kdbg_resolve_field(km, 0x50u, 0x00F05DC0u,
+                                    (PVOID)PsActiveProcessList()));
   put64(out, 0x58,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x00FC6CE8u)
-                        : (PVOID)&g_psp_cid_table));
+        (ULONG64)kdbg_resolve_field(km, 0x58u, 0x00FC6CE8u,
+                                    (PVOID)&g_psp_cid_table));
   put64(out, 0x60,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x00EFAAA0u)
-                        : (PVOID)&g_exp_system_resources_list));
+        (ULONG64)kdbg_resolve_field(km, 0x60u, 0x00EFAAA0u,
+                                    (PVOID)&g_exp_system_resources_list));
   put64(out, 0x78,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x0FC6BBCu)
-                        : (PVOID)&g_ke_time_increment));
+        (ULONG64)kdbg_resolve_field(km, 0x78u, 0x0FC6BBCu,
+                                    (PVOID)&g_ke_time_increment));
   put64(out, 0x80,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x0F22AE0u)
-                        : (PVOID)&g_bugcheck_callbacks));
+        (ULONG64)kdbg_resolve_field(km, 0x80u, 0x0F22AE0u,
+                                    (PVOID)&g_bugcheck_callbacks));
   put64(out, 0x88,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x0F46BE0u)
-                        : (PVOID)KiBugCheckData));
+        (ULONG64)kdbg_resolve_field(km, 0x88u, 0x0F46BE0u,
+                                    (PVOID)KiBugCheckData));
   put64(out, 0x90,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x00F8CCF0u)
-                        : (PVOID)&g_error_log_head));
+        (ULONG64)kdbg_resolve_field(km, 0x90u, 0x00F8CCF0u,
+                                    (PVOID)&g_error_log_head));
   put64(out, 0x98,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x00F0F498u)
-                        : (PVOID)&ObRootDirectory));
+        (ULONG64)kdbg_resolve_field(km, 0x98u, 0x00F0F498u,
+                                    (PVOID)&ObRootDirectory));
   put64(out, 0xa0,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x00F0F490u)
-                        : (PVOID)&ObTypeType));
+        (ULONG64)kdbg_resolve_field(km, 0xa0u, 0x00F0F490u,
+                                    (PVOID)&ObTypeType));
 #ifdef __x86_64__
   pfn_database_base();
   put64(out, 0xc0,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x0FC6C78u)
-                        : (PVOID)&g_mm_pfn_database));
+        (ULONG64)kdbg_resolve_field(km, 0xc0u, 0x0FC6C78u,
+                                    (PVOID)&g_mm_pfn_database));
   put64(out, 0x360, MmPteBase);
 #endif
   put64(out, 0xe0,
         (ULONG64)(kbase && g_genuine_mm_rvas[0]
                     ? (PVOID)(kbase + g_genuine_mm_rvas[0])
-                    : (PVOID)&g_mm_number_of_paging_files));
+                    : kdbg_resolve_field(km, 0xe0u, 0,
+                                         (PVOID)&g_mm_number_of_paging_files)));
   put64(out, 0xe8,
         (ULONG64)(kbase && g_genuine_mm_rvas[1]
                     ? (PVOID)(kbase + g_genuine_mm_rvas[1])
-                    : (PVOID)&g_mm_lowest_physical_page));
+                    : kdbg_resolve_field(km, 0xe8u, 0,
+                                         (PVOID)&g_mm_lowest_physical_page)));
   put64(out, 0xf0,
         (ULONG64)(kbase && g_genuine_mm_rvas[2]
                     ? (PVOID)(kbase + g_genuine_mm_rvas[2])
-                    : (PVOID)&g_mm_highest_physical_page));
+                    : kdbg_resolve_field(km, 0xf0u, 0,
+                                         (PVOID)&g_mm_highest_physical_page)));
   put64(out, 0xf8,
         (ULONG64)(kbase && g_genuine_mm_rvas[3]
                     ? (PVOID)(kbase + g_genuine_mm_rvas[3])
-                    : (PVOID)&g_mm_number_of_physical_pages));
+                    : kdbg_resolve_field(
+                        km, 0xf8u, 0, (PVOID)&g_mm_number_of_physical_pages)));
   put64(out, 0x100,
         (ULONG64)(kbase && g_genuine_mm_rvas[4]
                     ? (PVOID)(kbase + g_genuine_mm_rvas[4])
-                    : (PVOID)&g_mm_max_nonpaged_pool));
+                    : kdbg_resolve_field(km, 0x100u, 0,
+                                         (PVOID)&g_mm_max_nonpaged_pool)));
   put64(out, 0x110,
         (ULONG64)(kbase && g_genuine_mm_rvas[5]
                     ? (PVOID)(kbase + g_genuine_mm_rvas[5])
-                    : (PVOID)&g_mm_nonpaged_pool_start));
+                    : kdbg_resolve_field(km, 0x110u, 0,
+                                         (PVOID)&g_mm_nonpaged_pool_start)));
   put64(out, 0x258,
         (ULONG64)(kbase && g_genuine_mm_rvas[6]
                     ? (PVOID)(kbase + g_genuine_mm_rvas[6])
-                    : (PVOID)&g_mm_peak_commitment));
+                    : kdbg_resolve_field(km, 0x258u, 0,
+                                         (PVOID)&g_mm_peak_commitment)));
   put64(out, 0x140,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x00FC6F50u)
-                        : (PVOID)&g_paged_pool_size));
+        (ULONG64)kdbg_resolve_field(km, 0x140u, 0x00FC6F50u,
+                                    (PVOID)&g_paged_pool_size));
   put64(out, 0x1b8,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x00EFEBB8u)
-                        : (PVOID)&g_pool_track_table));
+        (ULONG64)kdbg_resolve_field(km, 0x1b8u, 0x00EFEBB8u,
+                                    (PVOID)&g_pool_track_table));
   put64(out, 0x1c8,
         (ULONG64)(mm_highest ? mm_highest : (PVOID)&MmHighestUserAddress));
   put64(out, 0x1d0,
         (ULONG64)(mm_sys_start ? mm_sys_start : (PVOID)&MmSystemRangeStart));
   put64(out, 0x1d8,
         (ULONG64)(mm_user_probe ? mm_user_probe : (PVOID)&MmUserProbeAddress));
-  if (kbase) {
-    put64(out, 0x1e0, (ULONG64)(kbase + 0x00F46C80u));
-    put64(out, 0x1e8, (ULONG64)(kbase + 0x00F47C80u));
-    put64(out, 0x1f0, (ULONG64)(kbase + 0x00E07078u));
-    put64(out, 0x1f8, (ULONG64)(kbase + 0x00F47C80u));
-  }
+  PVOID kd_buf = kdbg_resolve_field(km, 0x1e0u, 0x00F46C80u, nullptr);
+  PVOID kd_end = kdbg_resolve_field(km, 0x1e8u, 0x00F47C80u, nullptr);
+  PVOID kd_wr = kdbg_resolve_field(km, 0x1f0u, 0x00E07078u, nullptr);
+  PVOID kd_ro = kdbg_resolve_field(km, 0x1f8u, 0x00F47C80u, nullptr);
+  if (kd_buf)
+    put64(out, 0x1e0, (ULONG64)kd_buf);
+  if (kd_end)
+    put64(out, 0x1e8, (ULONG64)kd_end);
+  if (kd_wr)
+    put64(out, 0x1f0, (ULONG64)kd_wr);
+  if (kd_ro)
+    put64(out, 0x1f8, (ULONG64)kd_ro);
   put64(out, 0x208,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x0FC3820u)
-                        : (PVOID)g_nt_build_lab_ex));
+        (ULONG64)kdbg_resolve_field(km, 0x208u, 0x0FC3820u,
+                                    (PVOID)g_nt_build_lab_ex));
   put64(out, 0x218,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x0FC8C80u)
-                        : (PVOID)KiProcessorBlock));
+        (ULONG64)kdbg_resolve_field(km, 0x218u, 0x0FC8C80u,
+                                    (PVOID)KiProcessorBlock));
   put64(out, 0x220,
         (ULONG64)(g_genuine_unloaded_drivers
                     ? (PVOID)g_genuine_unloaded_drivers
-                    : (PVOID)&MmUnloadedDrivers));
+                    : kdbg_resolve_field(km, 0x220u, 0,
+                                         (PVOID)&MmUnloadedDrivers)));
   put64(out, 0x228,
         (ULONG64)(g_genuine_last_unloaded_driver
                     ? (PVOID)g_genuine_last_unloaded_driver
-                    : (PVOID)&MmLastUnloadedDriver));
+                    : kdbg_resolve_field(km, 0x228u, 0,
+                                         (PVOID)&MmLastUnloadedDriver)));
   put64(out, 0x230,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x00F04834u)
-                        : (PVOID)&g_verifier_triage));
+        (ULONG64)kdbg_resolve_field(km, 0x230u, 0x00F04834u,
+                                    (PVOID)&g_verifier_triage));
   put64(out, 0x238,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x00FC6C68u)
-                        : (PVOID)&g_special_pool_tag));
+        (ULONG64)kdbg_resolve_field(km, 0x238u, 0x00FC6C68u,
+                                    (PVOID)&g_special_pool_tag));
   put64(out, 0x240,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x00F04830u)
-                        : (PVOID)&g_kernel_verifier));
-  if (kbase)
-    put64(out, 0x248, (ULONG64)(kbase + 0x00F04840u));
+        (ULONG64)kdbg_resolve_field(km, 0x240u, 0x00F04830u,
+                                    (PVOID)&g_kernel_verifier));
+  PVOID mm_ver = kdbg_resolve_field(km, 0x248u, 0x00F04840u, nullptr);
+  if (mm_ver)
+    put64(out, 0x248, (ULONG64)mm_ver);
   put64(out, 0x268,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x00FC3800u)
-                        : (PVOID)&g_csd_version));
+        (ULONG64)kdbg_resolve_field(km, 0x268u, 0x00FC3800u,
+                                    (PVOID)&g_csd_version));
   put64(out, 0x270,
-        (ULONG64)(kbase ? (PVOID)(kbase + 0x00FC6BC8u)
-                        : (PVOID)&g_mm_physical_memory_block));
-  if (kbase) {
-    put64(out, 0x2c8, (ULONG64)(kbase + 0x00E07070u));
-    put64(out, 0x2d0, (ULONG64)(kbase + 0x00E0AA58u));
-    put64(out, 0x2d8, (ULONG64)(kbase + 0x00FC6B60u));
-    put64(out, 0x308, (ULONG64)(kbase + 0x0F8DFE0u));
-    put64(out, 0x310, (ULONG64)(kbase + 0x0F8CFE0u));
-    put64(out, 0x330, (ULONG64)(kbase + 0x00E0EBC8u));
-  }
-  else {
-    put64(out, 0x308, (ULONG64)&g_pool_big_table);
-    put64(out, 0x310, (ULONG64)&g_pool_big_size);
-  }
+        (ULONG64)kdbg_resolve_field(km, 0x270u, 0x00FC6BC8u,
+                                    (PVOID)&g_mm_physical_memory_block));
+  PVOID kd_bsz = kdbg_resolve_field(km, 0x2c8u, 0x00E07070u, nullptr);
+  PVOID kd_chg = kdbg_resolve_field(km, 0x2d0u, 0x00E0AA58u, nullptr);
+  PVOID mm_pct = kdbg_resolve_field(km, 0x2d8u, 0x00FC6B60u, nullptr);
+  PVOID kd_def = kdbg_resolve_field(km, 0x330u, 0x00E0EBC8u, nullptr);
+  if (kd_bsz)
+    put64(out, 0x2c8, (ULONG64)kd_bsz);
+  if (kd_chg)
+    put64(out, 0x2d0, (ULONG64)kd_chg);
+  if (mm_pct)
+    put64(out, 0x2d8, (ULONG64)mm_pct);
+  put64(out, 0x308,
+        (ULONG64)kdbg_resolve_field(km, 0x308u, 0x0F8DFE0u,
+                                    (PVOID)&g_pool_big_table));
+  put64(out, 0x310,
+        (ULONG64)kdbg_resolve_field(km, 0x310u, 0x0F8CFE0u,
+                                    (PVOID)&g_pool_big_size));
+  if (kd_def)
+    put64(out, 0x330, (ULONG64)kd_def);
   put64(out, 0x388,
-        (ULONG64)(kbase && km->SizeOfImage > 0x01201848u
-                    ? (PVOID)(kbase + 0x01201841u)
-                    : (PVOID)&g_kernel_cet_enabled));
-    KdpDataBlockEncoded = TRUE;
-    PULONG64 q = (PULONG64)out;
-    for (ULONG i = 0; i < KDBG_SIZE / 8; i++)
-        q[i] = KiWaitNever ^ __builtin_rotateright64((ULONG64)&KdpDataBlockEncoded ^
-                                                         __builtin_bswap64(KiWaitAlways ^ q[i]),
-                                                     KiWaitNever & 63);
+        (ULONG64)kdbg_resolve_field(km, 0x388u, 0x01201841u,
+                                    (PVOID)&g_kernel_cet_enabled));
+  KdpDataBlockEncoded = TRUE;
+  PULONG64 q = (PULONG64)out;
+  for (ULONG i = 0; i < KDBG_SIZE / 8; i++) {
+    q[i] = KiWaitNever ^ __builtin_rotateright64(
+                           (ULONG64)&KdpDataBlockEncoded ^
+                             __builtin_bswap64(KiWaitAlways ^ q[i]),
+                           KiWaitNever & 63);
+  }
 }
 
 #ifndef __x86_64__
@@ -516,12 +674,9 @@ ULONG NTAPI KeCapturePersistentThreadState(PCONTEXT context, PKTHREAD thread, UL
     put64(out, 72, p2);
     put64(out, 80, p3);
     put64(out, 88, p4);
-    PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
-    ULONG64 kdbg_va = (ULONG64)KdDebuggerDataBlock;
-    if (km && km->DllBase && km->TimeDateStamp == 0xFDA9ED74u &&
-        km->SizeOfImage > 0x0E02000u) {
-      kdbg_va = (ULONG64)((PUCHAR)km->DllBase + 0x0E01040u);
-    }
+    ULONG64 kdbg_va = find_genuine_kdbg_va();
+    if (!kdbg_va)
+      kdbg_va = (ULONG64)KdDebuggerDataBlock;
     put64(out, 128, kdbg_va);
     memset(out + 0xF00, 0, 0x98);
     put32(out, 0xF00, STATUS_BREAKPOINT);
@@ -613,12 +768,9 @@ static void io_fill_dump_header(PUCHAR out, ULONG dump_type, ULONG code,
   put64(out, 0x48, p2);
   put64(out, 0x50, p3);
   put64(out, 0x58, p4);
-  PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
-  ULONG64 kdbg_va = (ULONG64)KdDebuggerDataBlock;
-  if (km && km->DllBase && km->TimeDateStamp == 0xFDA9ED74u &&
-      km->SizeOfImage > 0x0E02000u) {
-    kdbg_va = (ULONG64)((PUCHAR)km->DllBase + 0x0E01040u);
-  }
+  ULONG64 kdbg_va = find_genuine_kdbg_va();
+  if (!kdbg_va)
+    kdbg_va = (ULONG64)KdDebuggerDataBlock;
   put64(out, 0x80, kdbg_va);
   memset(out + 0x88, 0, 0x2BC);
   ULONG64 phys_ram = HalBootInfo->phys_ram_size &&

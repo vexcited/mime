@@ -32,17 +32,38 @@ EXCEPTION_DISPOSITION NTAPI RtlpExecuteHandlerForException(
 EXCEPTION_DISPOSITION NTAPI RtlpExecuteHandlerForUnwind(PEXCEPTION_RECORD record, PVOID frame, PCONTEXT context,
                                                         PDISPATCHER_CONTEXT dispatcher, PEXCEPTION_ROUTINE handler);
 
-/* the unwind data of the kernel and of the drivers it loaded. */
-PVOID NTAPI RtlLookupFunctionEntry(ULONG64 pc, PULONG64 image_base, PVOID history)
+extern PKLDR_DATA_TABLE_ENTRY MiLookupVisibleModule(ULONG_PTR address);
+
+static PVOID lookup_function_entry(ULONG64 pc, PULONG64 image_base,
+                                   BOOLEAN allow_backing)
 {
-    PKLDR_DATA_TABLE_ENTRY m = MiLookupModule(pc);
-    if (!m)
-        return nullptr;
-    ULONG64 base = (ULONG64)m->DllBase;
+  PKLDR_DATA_TABLE_ENTRY m =
+    allow_backing ? MiLookupModule(pc) : MiLookupVisibleModule(pc);
+  if (!m || (!allow_backing && MiIsBackingModule(m))) {
+    if (image_base)
+      *image_base = 0;
+    return nullptr;
+  }
+  ULONG64 base = (ULONG64)m->DllBase;
+  if (image_base)
     *image_base = base;
-    if (!m->ExceptionTable)
-        return nullptr;
-    return search_table(m->ExceptionTable, m->ExceptionTableSize / sizeof(RUNTIME_FUNCTION), (ULONG)(pc - base), base);
+  if (!m->ExceptionTable)
+    return nullptr;
+  return search_table(m->ExceptionTable,
+                      m->ExceptionTableSize / sizeof(RUNTIME_FUNCTION),
+                      (ULONG)(pc - base), base);
+}
+
+[[gnu::noinline]] PVOID NTAPI RtlLookupFunctionEntry(ULONG64 pc,
+                                                     PULONG64 image_base,
+                                                     PVOID history)
+{
+  (void)history;
+  ULONG_PTR caller = (ULONG_PTR)__builtin_return_address(0);
+  PKLDR_DATA_TABLE_ENTRY cm = MiLookupModule(caller);
+  BOOLEAN internal = cm && (cm == MiBackingKernelModule() ||
+                            MiIsBackingModule(cm));
+  return lookup_function_entry(pc, image_base, internal);
 }
 
 static BOOLEAN stack_bounds_for(ULONG64 sp, PULONG64 low, PULONG64 high)
@@ -62,9 +83,9 @@ static BOOLEAN stack_bounds_for(ULONG64 sp, PULONG64 low, PULONG64 high)
   PKPCR pcr = KeGetPcr();
   if ((ULONG64)pcr >= 0xFFFF800000000000ull &&
       (ULONG64)pcr->TssBase >= 0xFFFF800000000000ull) {
-    static const ULONG ist_off[3] = {0x24, 0x2C, 0x34};
-    static const ULONG64 ist_size[3] = {8192, 1024, 8176};
-    for (ULONG i = 0; i < 3; i++) {
+    static const ULONG ist_off[4] = {0x24, 0x2C, 0x34, 0x3C};
+    static const ULONG64 ist_size[4] = {8192, 1024, 8192, 4096};
+    for (ULONG i = 0; i < 4; i++) {
       ULONG64 top = *(const ULONG64 *)(pcr->TssBase + ist_off[i]);
       if (top > ist_size[i] && sp >= top - ist_size[i] && sp < top) {
         *low = top - ist_size[i];
@@ -105,6 +126,25 @@ DECLSPEC_NORETURN void NTAPI RtlRaiseStatus(NTSTATUS status)
     KeBugCheckEx(0x0000001E, (ULONG_PTR)status, 0, 0, 0);
 }
 
+static BOOLEAN unwind_page_mapped(ULONG64 addr)
+{
+  if ((ULONG64)((LONG64)(addr << 16) >> 16) != addr)
+    return FALSE;
+  if (MmIsAddressMappedNoFault((PVOID)addr))
+    return TRUE;
+  if (addr >= 0xFFFF800000000000ull) {
+    if (MiTranslateLargePte(MiKernelRoot(), (ULONG_PTR)addr, nullptr,
+                            nullptr)) {
+      return TRUE;
+    }
+    if (addr >= MIME_KVA_KERNEL && MiSystemImageFault((ULONG_PTR)addr)) {
+      return MiTranslateLargePte(MiKernelRoot(), (ULONG_PTR)addr, nullptr,
+                                 nullptr);
+    }
+  }
+  return FALSE;
+}
+
 #include <seh/x64unwind.inc>
 
 /* kernel mode has no vectored handlers: the frames decide. */
@@ -126,12 +166,12 @@ void KiRaiseKernelException(PEXCEPTION_RECORD record, PCONTEXT context)
     CONTEXT walk = *context;
     for (ULONG depth = 0; depth < 8; depth++) {
         ULONG64 base = 0;
-        PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(walk.Rip, &base, nullptr);
+        PRUNTIME_FUNCTION rf = lookup_function_entry(walk.Rip, &base, TRUE);
         MiDescribeCodeAddress(walk.Rip, mod, sizeof(mod));
         KiLogPrintf("  raise[%u]: %p (%s) rsp %p rf %p", depth,
                     (PVOID)walk.Rip, mod, (PVOID)walk.Rsp, rf);
         if (!rf) {
-            if (!MmIsAddressValid((PVOID)walk.Rsp))
+            if (!unwind_mem_ok(walk.Rsp, 8))
                 break;
             walk.Rip = *(ULONG64 *)walk.Rsp;
             walk.Rsp += 8;
@@ -270,38 +310,79 @@ static void context_to_frame(const CONTEXT *c, PKTRAP_FRAME frame,
   }
 }
 
-/* privileged instructions that windows KiOp_Priv reports as STATUS_PRIVILEGED_INSTRUCTION on #GP(0). */
 static BOOLEAN kernel_privileged_instruction(ULONG64 rip)
 {
-    const UCHAR *code = (const UCHAR *)rip;
-    ULONG i = 0;
-    for (; i < 15; i++) {
-        UCHAR b = code[i];
-        BOOLEAN prefix = b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3 || b == 0x2E || b == 0x36 ||
-                         b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65 || (b & 0xF0) == 0x40;
-        if (!prefix)
-            break;
-    }
-    if (i >= 15)
-        return FALSE;
-    UCHAR op = code[i];
-    if (op == 0xF4 || op == 0xFA || op == 0xFB || (op >= 0xE4 && op <= 0xE7) || (op >= 0xEC && op <= 0xEF) ||
-        (op >= 0x6C && op <= 0x6F))
-        return TRUE;
-    if (op != 0x0F || i + 1 >= 15)
-        return FALSE;
-    op = code[i + 1];
-    if (op == 0x06 || op == 0x07 || op == 0x08 || op == 0x09 || (op >= 0x20 && op <= 0x23) || op == 0x30 || op == 0x32 ||
-        op == 0x33 || op == 0x35)
-        return TRUE;
-    if ((op != 0x00 && op != 0x01) || i + 2 >= 15)
-        return FALSE;
-    UCHAR modrm = code[i + 2], reg = (modrm >> 3) & 7;
-    if (op == 0x00)
-        return reg == 2 || reg == 3;
-    if (modrm == 0xF8)
-        return TRUE;
-    return reg == 6 || ((modrm & 0xC0) != 0xC0 && (reg == 2 || reg == 3 || reg == 7));
+  const UCHAR *code = (const UCHAR *)rip;
+  ULONG i = 0;
+  for (; i < 15; i++) {
+    if (!unwind_page_mapped(rip + i))
+      return FALSE;
+    UCHAR b = code[i];
+    BOOLEAN prefix = b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 ||
+                     b == 0xF3 || b == 0x2E || b == 0x36 || b == 0x3E ||
+                     b == 0x26 || b == 0x64 || b == 0x65 || (b & 0xF0) == 0x40;
+    if (!prefix)
+      break;
+  }
+  if (i >= 15)
+    return FALSE;
+  UCHAR op = code[i];
+  if (op == 0xF4 || op == 0xFA || op == 0xFB || (op >= 0xE4 && op <= 0xE7) ||
+      (op >= 0xEC && op <= 0xEF) || (op >= 0x6C && op <= 0x6F))
+    return TRUE;
+  if (op != 0x0F || i + 1 >= 15 || !unwind_page_mapped(rip + i + 1))
+    return FALSE;
+  op = code[i + 1];
+  if (op == 0x06 || op == 0x07 || op == 0x08 || op == 0x09 ||
+      (op >= 0x20 && op <= 0x23) || op == 0x30 || op == 0x32 || op == 0x33 ||
+      op == 0x35)
+    return TRUE;
+  if ((op != 0x00 && op != 0x01) || i + 2 >= 15 ||
+      !unwind_page_mapped(rip + i + 2))
+    return FALSE;
+  UCHAR modrm = code[i + 2];
+  UCHAR reg = (modrm >> 3) & 7;
+  if (op == 0x00)
+    return reg == 2 || reg == 3;
+  if (modrm == 0xF8)
+    return TRUE;
+  return reg == 6 ||
+         ((modrm & 0xC0) != 0xC0 && (reg == 2 || reg == 3 || reg == 7));
+}
+
+static NTSTATUS kernel_hypercall_gp_status(ULONG64 rip)
+{
+  const UCHAR *code = (const UCHAR *)rip;
+  ULONG i = 0;
+  for (; i < 8; i++) {
+    if (!unwind_page_mapped(rip + i))
+      return 0;
+    UCHAR b = code[i];
+    BOOLEAN prefix = b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 ||
+                     b == 0xF3 || b == 0x2E || b == 0x36 || b == 0x3E ||
+                     b == 0x26 || b == 0x64 || b == 0x65 || (b & 0xF0) == 0x40;
+    if (!prefix)
+      break;
+  }
+  if (i + 2 >= 8 || !unwind_page_mapped(rip + i + 1) ||
+      !unwind_page_mapped(rip + i + 2)) {
+    return 0;
+  }
+  if (code[i] != 0x0F || code[i + 1] != 0x01)
+    return 0;
+  if (code[i + 2] == 0xC1 || code[i + 2] == 0xD9) {
+    ULONG leaves[1][4];
+    if (!KiQueryHypervisorLeaves(leaves, 1) && !VslIsVsmEnabled() &&
+        !(HalBootInfo && HalBootInfo->vbs_enabled))
+      return STATUS_ILLEGAL_INSTRUCTION_;
+    PKPRCB prcb = KeGetCurrentPrcb();
+    UCHAR vendor = prcb ? prcb->CpuVendor : 0;
+    if (vendor == 1 && code[i + 2] == 0xC1)
+      return STATUS_ILLEGAL_INSTRUCTION_;
+    if (vendor == 2 && code[i + 2] == 0xD9)
+      return STATUS_ILLEGAL_INSTRUCTION_;
+  }
+  return 0;
 }
 
 static struct {
@@ -328,17 +409,15 @@ void KiLogLastSehFault(void)
  */
 static BOOLEAN dispatch_kernel_trap(PKTRAP_FRAME frame, const ULONG64 *dr)
 {
-    if (!MiLookupModule(frame->Rip))
-        return FALSE;
-    ULONG64 low, high;
-    ULONG64 sp = (ULONG64)__builtin_frame_address(0);
-    if (!stack_bounds_for(sp, &low, &high))
-      return FALSE;
-    ULONG64 reserve = (high - low >= 0x4000) ? 0x2000 : 0x1000;
-    if (sp - low < reserve)
-      return FALSE;
-    EXCEPTION_RECORD record = {};
-    record.ExceptionAddress = (PVOID)frame->Rip;
+  ULONG64 low, high;
+  ULONG64 sp = (ULONG64)__builtin_frame_address(0);
+  if (!stack_bounds_for(sp, &low, &high))
+    return FALSE;
+  ULONG64 reserve = (high - low >= 0x4000) ? 0x2000 : 0x1000;
+  if (sp - low < reserve)
+    return FALSE;
+  EXCEPTION_RECORD record = {};
+  record.ExceptionAddress = (PVOID)frame->Rip;
     switch (frame->Vector) {
     case 0:
         record.ExceptionCode = STATUS_INTEGER_DIVIDE_BY_ZERO;
@@ -362,10 +441,23 @@ static BOOLEAN dispatch_kernel_trap(PKTRAP_FRAME frame, const ULONG64 *dr)
     case 6:
         record.ExceptionCode = STATUS_ILLEGAL_INSTRUCTION_;
         break;
+    case 12:
+        record.ExceptionCode = STATUS_ACCESS_VIOLATION;
+        record.NumberParameters = 2;
+        record.ExceptionInformation[0] = 0;
+        record.ExceptionInformation[1] = (ULONG_PTR)-1;
+        break;
     case 13:
-        if (frame->ErrorCode == 0 && kernel_privileged_instruction(frame->Rip)) {
-            record.ExceptionCode = STATUS_PRIVILEGED_INSTRUCTION_;
-            break;
+        if (frame->ErrorCode == 0) {
+            NTSTATUS hv_code = kernel_hypercall_gp_status(frame->Rip);
+            if (hv_code) {
+                record.ExceptionCode = hv_code;
+                break;
+            }
+            if (kernel_privileged_instruction(frame->Rip)) {
+                record.ExceptionCode = STATUS_PRIVILEGED_INSTRUCTION_;
+                break;
+            }
         }
         record.ExceptionCode = STATUS_ACCESS_VIOLATION;
         record.NumberParameters = 2;

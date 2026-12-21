@@ -38,10 +38,8 @@ static BOOLEAN unwind_mem_ok(ULONG64 addr, ULONG64 size)
   ULONG64 start = addr & ~0xFFFull;
   ULONG64 end = (addr + size - 1) & ~0xFFFull;
   for (ULONG64 p = start;; p += 0x1000) {
-    if (!MmIsAddressMappedNoFault((PVOID)p) &&
-        (p < MIME_KVA_KERNEL || !MiSystemImageFault((ULONG_PTR)p))) {
+    if (!unwind_page_mapped(p))
       return FALSE;
-    }
     if (p == end)
       break;
   }
@@ -158,8 +156,7 @@ static BOOLEAN in_epilog(ULONG64 pc, ULONG64 base, PRUNTIME_FUNCTION f,
     if (rva >= f->BeginAddress && rva < f->EndAddress)
       return rva == f->BeginAddress && !(info->Flags & UNW_FLAG_CHAININFO);
     ULONG64 other_base;
-    PRUNTIME_FUNCTION other = RtlLookupFunctionEntry(target, &other_base,
-                                                     nullptr);
+    PRUNTIME_FUNCTION other = lookup_function_entry(target, &other_base, TRUE);
     if (!other || other_base != base)
       return TRUE;
     ULONG primary = primary_begin(base, f);
@@ -515,7 +512,7 @@ static PEXCEPTION_ROUTINE unwind_frame(ULONG type, PCONTEXT c,
   if (machine_frame)
     *machine_frame = FALSE;
   ULONG64 base = 0;
-  PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c->Rip, &base, nullptr);
+  PRUNTIME_FUNCTION f = lookup_function_entry(c->Rip, &base, TRUE);
   dc->ControlPc = c->Rip;
   dc->ImageBase = base;
   dc->FunctionEntry = f;

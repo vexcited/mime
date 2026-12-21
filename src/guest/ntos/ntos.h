@@ -44,6 +44,9 @@ ULONG64 KiCallService(PVOID routine, ULONG64 *args, ULONG stack_args);
 
 extern MimeBootInfo *HalBootInfo;
 extern MimeSharedPage *HalSharedPage;
+extern ULONG64 KiPhysmapBase;
+extern ULONG64 KiApicEoiVa;
+extern ULONG64 HalBootInfoPhys;
 
 ULONG64 HalHypercall(ULONG64 nr, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULONG64 a4, ULONG64 a5, ULONG64 a6,
                      PULONG64 value);
@@ -1653,7 +1656,17 @@ ULONG MiPteToProtect(ULONG64 pte);
 ULONG64 *MiKernelRoot(void);
 #ifdef __x86_64__
 extern ULONG64 MmPteBase;
+BOOLEAN MiUnmapPhysmapPageNoFlush(ULONG64 pa);
+void MiUnmapPhysmapPage(ULONG64 pa);
+void MiUnmapPhysmapRange(ULONG64 pa, ULONG64 size);
+void MiUnmapAllBackingImagesFromPhysmap(void);
+void MiEnableBackingImagePhysmapUnmap(void);
 #endif
+void KiCacheFirmwareDirectory(void);
+ULONG KiFirmwareAcpiCount(void);
+const UCHAR *KiFirmwareAcpi(ULONG index, PULONG signature, PULONG size);
+ULONG64 KiFirmwareAcpiPhys(ULONG index);
+const UCHAR *KiFirmwareSmbios(PULONG length_out);
 ULONG64 MiCreateSystemRoot(void);
 void MiInitializeProcessRoot(ULONG64 *root);
 ULONG64 MiDirectoryTableBase(PMMADDRESS_SPACE as);
@@ -1847,6 +1860,11 @@ NTSTATUS NTAPI IopInvalidDeviceRequest(PDEVICE_OBJECT device, PIRP irp);
 PDRIVER_DISPATCH MiKernelInvalidDeviceRequest(void);
 ULONG_PTR MiKernelDriverEntryReturn(void);
 PVOID MiKernelGenuineExport(PCSTR name);
+ULONG MiKernelGenuineKdbgRva(void);
+BOOLEAN MiKernelGenuineKdbgFieldRva(ULONG offset, ULONG *rva_out);
+ULONG MiKernelGenuineKdbgListHeadRva(void);
+PVOID MiGenuineShadowSsdt(void);
+ULONG64 MiGetPhysicalAddressRaw(PVOID va);
 #ifdef __x86_64__
 NTSTATUS KiCallDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry,
                            PDRIVER_INITIALIZE init, ULONG_PTR genuine_ret);
@@ -1873,6 +1891,11 @@ PVOID MiGenuineKernelThreadStart(PVOID routine, BOOLEAN idle);
 ULONG64 MiCanonicalizeKernelFrame(ULONG64 rip);
 BOOLEAN MiBackingCanonicalTable(ULONG64 out[7]);
 void PspNormalizeKernelThreadStarts(void);
+typedef void(NTAPI *MI_INVOKE_CALLBACK4)(
+  PVOID arg1, PVOID arg2, PVOID arg3, PVOID arg4, PVOID target);
+PVOID MiAllocateSystemImageCallback(PCWSTR image_name, PVOID target,
+                                    PCSTR name);
+MI_INVOKE_CALLBACK4 MiAllocateSystemImageInvoke4(PCWSTR image_name);
 void MiBindDriverObject(PDRIVER_OBJECT driver);
 BOOLEAN MiIsSystemImageRecord(PKLDR_DATA_TABLE_ENTRY module);
 BOOLEAN MiIsBackingModule(PKLDR_DATA_TABLE_ENTRY module);
@@ -2578,6 +2601,7 @@ typedef struct _EPROCESS {
     ULONG CheckStackExtentsMode;
     BOOLEAN InitialImageNotified;
     BOOLEAN WorkingSetWatchEnabled;
+    BOOLEAN CreateNotifyReported;
 } EPROCESS;
 MIME_STATIC_ASSERT(offsetof(EPROCESS, UniqueProcessId) == 0x1d0, "UniqueProcessId");
 MIME_STATIC_ASSERT(offsetof(EPROCESS, ActiveProcessLinks) == 0x1d8, "ActiveProcessLinks");
@@ -3137,7 +3161,7 @@ typedef struct IOP_PCI_DEVICE {
     UCHAR Class, Subclass, Interface, Revision;
     UCHAR PortType; /* the pcie device or port type, 0xFF on conventional pci. */
     BOOLEAN HasSerial;
-    USHORT Vendor, Device;
+    USHORT Segment, Vendor, Device;
     ULONG Subsystem; /* windows' SUBSYS_, the subsystem in the high half and its vendor in the low one. */
     LONG Parent;     /* the bridge above it, -1 on the root bus. */
     ULONG Level;     /* of its device node, the root complex being 3. */
@@ -3271,6 +3295,9 @@ NTSTATUS EtwQueryPerformanceGroupMasks(USHORT logger, ULONG masks[8]);
 void EtwQueryPerformanceTraceDefaults(ULONG *profile_interval,
                                       ULONG spinlock[4], ULONG eresource[3]);
 void EtwQueryLastBranchInfo(PULONG stack_size, PULONG supported_options);
+BOOLEAN EtwSyscallPmcActive(void);
+PVOID EtwTraceSystemCallEnter(PVOID genuine_routine, PVOID backing_routine);
+void NTAPI MimeRandomBytes(PVOID out, ULONG length);
 NTSTATUS EtwQueryStackTracing(USHORT logger, PULONG out_ids, ULONG cap,
                               PULONG out_count);
 NTSTATUS EtwQueryPoolTagFilter(USHORT logger, PULONG out_tags, ULONG cap,
@@ -3285,6 +3312,60 @@ NTSTATUS NTAPI SeGetCachedSigningLevel(PFILE_OBJECT file, PULONG flags,
                                        PUCHAR level, PUCHAR thumbprint,
                                        PULONG thumbprint_size,
                                        PULONG algorithm);
+typedef struct CI_BLOB_ {
+  ULONG Length;
+  ULONG Pad;
+  PUCHAR Data;
+} CI_BLOB_;
+MIME_STATIC_ASSERT(sizeof(CI_BLOB_) == 16, "CI_BLOB");
+
+typedef struct CI_STRING_ {
+  const UCHAR *Pointer;
+  USHORT Length;
+  UCHAR Tag;
+  UCHAR Pad[5];
+} CI_STRING_;
+MIME_STATIC_ASSERT(sizeof(CI_STRING_) == 16, "CI_STRING");
+
+typedef struct CI_CHAIN_MEMBER_ {
+  ULONG DigestId;
+  ULONG DigestSize;
+  UCHAR DigestBuffer[64];
+  CI_STRING_ SubjectName;
+  CI_STRING_ IssuerName;
+  CI_BLOB_ Certificate;
+} CI_CHAIN_MEMBER_;
+MIME_STATIC_ASSERT(sizeof(CI_CHAIN_MEMBER_) == 120, "CI_CHAIN_MEMBER");
+
+typedef struct CI_CHAIN_INFO_HEADER_ {
+  ULONG BufferSize;
+  ULONG Pad04;
+  CI_BLOB_ *PtrToPublicKeys;
+  ULONG NumberOfPublicKeys;
+  ULONG Pad14;
+  CI_BLOB_ *PtrToEKUs;
+  ULONG NumberOfEKUs;
+  ULONG Pad24;
+  CI_CHAIN_MEMBER_ *PtrToCertChainMembers;
+  ULONG NumberOfCertChainMembers;
+  ULONG RootPolicy;
+  CI_BLOB_ SignerPolicy;
+  UCHAR Reserved[32];
+} CI_CHAIN_INFO_HEADER_;
+MIME_STATIC_ASSERT(sizeof(CI_CHAIN_INFO_HEADER_) == 104, "CI_CHAIN_INFO_HEADER");
+
+typedef struct CI_POLICY_INFO_ {
+  ULONG StructSize;
+  NTSTATUS VerificationStatus;
+  ULONG Flags;
+  ULONG Pad0C;
+  CI_CHAIN_INFO_HEADER_ *CertChainInfo;
+  LARGE_INTEGER RevocationTime;
+  LARGE_INTEGER NotBeforeTime;
+  LARGE_INTEGER NotAfterTime;
+} CI_POLICY_INFO_;
+MIME_STATIC_ASSERT(sizeof(CI_POLICY_INFO_) == 48, "CI_POLICY_INFO");
+
 NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags,
                                       UCHAR requested_level,
                                       PVOID signer_policy_out,

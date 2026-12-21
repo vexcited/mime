@@ -12,6 +12,12 @@ static ULONG64 g_hypercall_page;
 static PVOID g_hypercall_va;
 static ULONG64 g_apic_hz;
 static ULONG g_max_pmc_counters;
+static BOOLEAN g_pmc_counters_init;
+static BOOLEAN g_arch_lbr_init;
+static ULONG g_arch_lbr_depth_mask;
+static ULONG g_arch_lbr_caps_ebx;
+static BOOLEAN g_amd_lbrv2_init;
+static ULONG g_amd_lbrv2_depth;
 static volatile LONG g_topo_sync_lock;
 
 static BOOLEAN vendor_is_amd_str(const char *v)
@@ -66,7 +72,7 @@ static void read_cpuid_globals(void)
 
 static volatile ULONG *apic_mmio_reg(ULONG msr)
 {
-  ULONG_PTR base = MIME_KVA_PHYSMAP + MIME_APIC_BASE;
+  ULONG_PTR base = (ULONG_PTR)HalPhysmap(MIME_APIC_BASE);
   return (volatile ULONG *)(base + (((ULONG_PTR)msr - 0x800u) << 4));
 }
 
@@ -207,7 +213,28 @@ static void populate_pcr_processor_info(void)
   ULONG logical_per_pkg = HalBootInfo && HalBootInfo->cpu_count
                             ? HalBootInfo->cpu_count
                             : 1;
-  if (max_leaf >= 0xBu) {
+  if (HalBootInfo && HalBootInfo->cpu_package_count > 1 && prcb->Number < 64u) {
+    UCHAR my_pkg = HalBootInfo->cpu_package[prcb->Number];
+    ULONG pkg_lps = 0;
+    for (ULONG j = 0; j < HalBootInfo->cpu_count && j < 64u; j++) {
+      if (HalBootInfo->cpu_package[j] == my_pkg)
+        pkg_lps++;
+    }
+    if (pkg_lps)
+      logical_per_pkg = pkg_lps;
+  }
+  if (max_leaf >= 0x1Fu) {
+    for (ULONG s = 0; s < 6; s++) {
+      ULONG topo[4] = {};
+      KiCpuid(0x1Fu, s, topo);
+      ULONG type = (topo[2] >> 8) & 0xFFu;
+      if (!type)
+        break;
+      if (type == 2u && (topo[1] & 0xFFFFu))
+        logical_per_pkg = topo[1] & 0xFFFFu;
+    }
+  }
+  else if (max_leaf >= 0xBu) {
     ULONG topo[4] = {};
     KiCpuid(0xBu, 1, topo);
     if ((topo[1] & 0xFFFFu) && ((topo[2] >> 8) & 0xFFu) == 2)
@@ -275,14 +302,26 @@ static void populate_pcr_processor_info(void)
                   : 1;
   if (count > MAXIMUM_PROCESSORS)
     count = MAXIMUM_PROCESSORS;
+  UCHAR my_pkg =
+    (HalBootInfo && HalBootInfo->cpu_package_count > 1 && prcb->Number < 64u)
+      ? HalBootInfo->cpu_package[prcb->Number]
+      : 0;
   ULONG seen[MAXIMUM_PROCESSORS];
-  ULONG populated = 0;
+  ULONG pkg_total = 0;
+  ULONG pkg_populated = 0;
   ULONG distinct_cores = 0;
   for (ULONG j = 0; j < count; j++) {
+    UCHAR j_pkg =
+      (HalBootInfo && HalBootInfo->cpu_package_count > 1 && j < 64u)
+        ? HalBootInfo->cpu_package[j]
+        : 0;
+    if (j_pkg != my_pkg)
+      continue;
+    pkg_total++;
     PKPRCB p = KiProcessorBlock[j];
     if (!p || !p->CpuID)
       continue;
-    populated++;
+    pkg_populated++;
     ULONG core_id = smt_bits < 32 ? (p->InitialApicId >> smt_bits) : 0;
     BOOLEAN found = FALSE;
     for (ULONG k = 0; k < distinct_cores; k++) {
@@ -295,9 +334,15 @@ static void populate_pcr_processor_info(void)
       seen[distinct_cores++] = core_id;
   }
   if (distinct_cores &&
-      (distinct_cores > cores_per_pkg || populated == count)) {
+      (distinct_cores > cores_per_pkg || pkg_populated == pkg_total)) {
     UCHAR val = (UCHAR)(distinct_cores > 0xFFu ? 0xFFu : distinct_cores);
     for (ULONG j = 0; j < count; j++) {
+      UCHAR j_pkg =
+        (HalBootInfo && HalBootInfo->cpu_package_count > 1 && j < 64u)
+          ? HalBootInfo->cpu_package[j]
+          : 0;
+      if (j_pkg != my_pkg)
+        continue;
       PKPRCB p = KiProcessorBlock[j];
       if (p && p->CpuID)
         p->CoresPerPhysicalProcessor = val;
@@ -305,39 +350,99 @@ static void populate_pcr_processor_info(void)
   }
   __atomic_store_n(&g_topo_sync_lock, 0, __ATOMIC_RELEASE);
 
-  if (prcb->Number == 0 ||
-      !__atomic_load_n(&g_max_pmc_counters, __ATOMIC_RELAXED)) {
-    ULONG pmc = 0;
-    if (cpu_vendor == 2) {
-      if (max_leaf >= 0xAu) {
-        ULONG leafa[4] = {};
-        KiCpuid(0xAu, 0, leafa);
-        ULONG ver = leafa[0] & 0xFFu;
-        ULONG gp = (leafa[0] >> 8) & 0xFFu;
-        ULONG fixed = ver >= 2u ? (leafa[3] & 0x1Fu) : 0u;
-        pmc = gp + fixed;
-      }
+  ULONG pmc = 0;
+  if (cpu_vendor == 2) {
+    if (max_leaf >= 0xAu) {
+      ULONG leafa[4] = {};
+      KiCpuid(0xAu, 0, leafa);
+      ULONG ver = leafa[0] & 0xFFu;
+      ULONG gp = (leafa[0] >> 8) & 0xFFu;
+      ULONG fixed = ver >= 2u ? (leafa[3] & 0x1Fu) : 0u;
+      pmc = gp + fixed;
     }
-    else if (cpu_vendor == 1) {
-      ULONG core = 4u;
-      if (max_ext >= 0x80000001u) {
-        if (ext1[2] & 0x800000u)
-          core = 6u;
-        if (max_ext >= 0x80000022u) {
-          ULONG ext22[4] = {};
-          KiCpuid(0x80000022u, 0, ext22);
-          if ((ext22[0] & 1u) && (ext22[1] & 0xFu))
-            core = ext22[1] & 0xFu;
-        }
-        pmc = core;
-        if ((ext1[2] & 0x1000000u) && (ext1[2] & 0x400000u))
-          pmc += 4u;
-        if ((ext1[2] & 0x10000000u) && (ext1[2] & 0x400000u))
-          pmc += prcb->CpuType == 22 ? 4u : 6u;
-      }
-    }
-    __atomic_store_n(&g_max_pmc_counters, pmc, __ATOMIC_RELAXED);
   }
+  else if (cpu_vendor == 1) {
+    ULONG core = 4u;
+    if (max_ext >= 0x80000001u) {
+      if (ext1[2] & 0x800000u)
+        core = 6u;
+      if (max_ext >= 0x80000022u) {
+        ULONG ext22[4] = {};
+        KiCpuid(0x80000022u, 0, ext22);
+        if ((ext22[0] & 1u) && (ext22[1] & 0xFu))
+          core = ext22[1] & 0xFu;
+      }
+      pmc = core;
+      if ((ext1[2] & 0x1000000u) && (ext1[2] & 0x400000u))
+        pmc += 4u;
+      if ((ext1[2] & 0x10000000u) && (ext1[2] & 0x400000u))
+        pmc += prcb->CpuType == 22 ? 4u : 6u;
+    }
+  }
+
+  ULONG local_lbr_mask = 0;
+  ULONG local_lbr_caps = 0;
+  if (cpu_vendor == 2 && max_leaf >= 0x1Cu) {
+    ULONG l7[4] = {};
+    KiCpuid(7, 0, l7);
+    if (l7[3] & 0x80000u) {
+      ULONG l1c[4] = {};
+      KiCpuid(0x1Cu, 0, l1c);
+      local_lbr_mask = l1c[0] & 0xFFu;
+      local_lbr_caps = l1c[1] & 0x07u;
+    }
+  }
+
+  ULONG local_amd_lbrv2 = 0;
+  if (cpu_vendor == 1 && max_ext >= 0x80000022u) {
+    ULONG ext22[4] = {};
+    KiCpuid(0x80000022u, 0, ext22);
+    if (ext22[0] & 2u)
+      local_amd_lbrv2 = (ext22[1] >> 4) & 0x3Fu;
+  }
+
+  while (__atomic_exchange_n(&g_topo_sync_lock, 1, __ATOMIC_ACQUIRE))
+    KiPause();
+  if (!g_pmc_counters_init) {
+    g_pmc_counters_init = TRUE;
+    __atomic_store_n(&g_max_pmc_counters, pmc, __ATOMIC_RELEASE);
+  }
+  else {
+    ULONG cur = __atomic_load_n(&g_max_pmc_counters, __ATOMIC_RELAXED);
+    if (pmc < cur)
+      __atomic_store_n(&g_max_pmc_counters, pmc, __ATOMIC_RELEASE);
+  }
+  if (cpu_vendor == 2) {
+    if (!g_arch_lbr_init) {
+      g_arch_lbr_init = TRUE;
+      __atomic_store_n(&g_arch_lbr_depth_mask, local_lbr_mask,
+                       __ATOMIC_RELEASE);
+      __atomic_store_n(&g_arch_lbr_caps_ebx, local_lbr_caps, __ATOMIC_RELEASE);
+    }
+    else {
+      ULONG cur_mask = __atomic_load_n(&g_arch_lbr_depth_mask,
+                                       __ATOMIC_RELAXED);
+      ULONG cur_caps = __atomic_load_n(&g_arch_lbr_caps_ebx, __ATOMIC_RELAXED);
+      __atomic_store_n(&g_arch_lbr_depth_mask, cur_mask & local_lbr_mask,
+                       __ATOMIC_RELEASE);
+      __atomic_store_n(&g_arch_lbr_caps_ebx, cur_caps & local_lbr_caps,
+                       __ATOMIC_RELEASE);
+    }
+  }
+  else if (cpu_vendor == 1) {
+    if (!g_amd_lbrv2_init) {
+      g_amd_lbrv2_init = TRUE;
+      __atomic_store_n(&g_amd_lbrv2_depth, local_amd_lbrv2, __ATOMIC_RELEASE);
+    }
+    else {
+      ULONG cur_d = __atomic_load_n(&g_amd_lbrv2_depth, __ATOMIC_RELAXED);
+      if (local_amd_lbrv2 < cur_d) {
+        __atomic_store_n(&g_amd_lbrv2_depth, local_amd_lbrv2,
+                         __ATOMIC_RELEASE);
+      }
+    }
+  }
+  __atomic_store_n(&g_topo_sync_lock, 0, __ATOMIC_RELEASE);
 
   UCHAR eff = 0;
   if (max_leaf >= 0x1Au) {
@@ -520,6 +625,19 @@ static BOOLEAN bit(const ULONG *regs, int reg, int n)
     return (regs[reg] >> n) & 1;
 }
 
+static BOOLEAN has_sse_daz(void)
+{
+  if (!bit(g_leaf1, 3, 24))
+    return FALSE;
+  struct {
+    UCHAR Bytes[512];
+  } __attribute__((aligned(16))) fx = {};
+  __asm__ volatile("fxsave64 %0" : "=m"(fx));
+  ULONG mxcsr_mask = 0;
+  memcpy(&mxcsr_mask, fx.Bytes + 28, sizeof(mxcsr_mask));
+  return (mxcsr_mask & 0x40u) != 0;
+}
+
 static BOOLEAN has_slat(void)
 {
   if (amd_like() && bit(g_ext1, 2, 2)) {
@@ -538,10 +656,17 @@ static BOOLEAN has_slat(void)
       }
     }
   }
-  if (VslIsVsmEnabled())
-    return TRUE;
   ULONG leaves[7][4] = {};
-  return KiQueryHypervisorLeaves(leaves, 7) && (leaves[6][0] & 0x08u) != 0;
+  BOOLEAN has_hv = KiQueryHypervisorLeaves(leaves, 7);
+  BOOLEAN hv =
+    VslIsVsmEnabled() || has_hv || (HalBootInfo && HalBootInfo->vbs_enabled);
+  if (hv) {
+    if (HalBootInfo && (HalBootInfo->host_virt_caps & 2u))
+      return TRUE;
+    if (VslIsVsmEnabled() || (has_hv && (leaves[6][0] & 0x08u) != 0))
+      return TRUE;
+  }
+  return FALSE;
 }
 
 void KiSetProcessorFeatures(BOOLEAN *features)
@@ -555,6 +680,7 @@ void KiSetProcessorFeatures(BOOLEAN *features)
   features[8] = TRUE;
   features[9] = TRUE;
   features[10] = bit(l1, 3, 26);
+  features[11] = has_sse_daz();
   features[12] = TRUE;
   features[13] = bit(l1, 2, 0);
   features[14] = bit(l1, 2, 13);
@@ -570,9 +696,9 @@ void KiSetProcessorFeatures(BOOLEAN *features)
   features[36] = bit(l1, 2, 9);
   features[37] = bit(l1, 2, 19);
   features[38] = bit(l1, 2, 20);
-  features[39] = bit(l1, 2, 28) && (KiXsaveMask & 4);
-  features[40] = bit(l7, 1, 5) && (KiXsaveMask & 4);
-  features[41] = bit(l7, 1, 16) && (KiXsaveMask & 0xE0);
+  features[39] = bit(l1, 2, 28) && (KiXsaveMask & 6) == 6;
+  features[40] = bit(l7, 1, 5) && (KiXsaveMask & 6) == 6;
+  features[41] = bit(l7, 1, 16) && (KiXsaveMask & 0xE6) == 0xE6;
   features[42] = bit(l7, 1, 9);
   features[60] = bit(l7, 1, 8);
   features[61] = bit(l7, 2, 28);
@@ -592,10 +718,18 @@ UCHAR KiVirtualizationFlags(void)
     if (control & 1)
       flags |= 2;
   }
-  if (!(flags & 1)) {
-    ULONG leaves[7][4] = {};
-    if (VslIsVsmEnabled() ||
-        (KiQueryHypervisorLeaves(leaves, 7) && (leaves[6][0] & 0x08u)))
+  ULONG leaves[7][4] = {};
+  BOOLEAN has_hv = KiQueryHypervisorLeaves(leaves, 7);
+  BOOLEAN hv =
+    VslIsVsmEnabled() || has_hv || (HalBootInfo && HalBootInfo->vbs_enabled);
+  if (hv) {
+    if (HalBootInfo && (HalBootInfo->host_virt_caps & 1u)) {
+      flags |= 1;
+      if (intel_like())
+        flags |= 2;
+    }
+    if (!(flags & 1) &&
+        (VslIsVsmEnabled() || (has_hv && (leaves[6][0] & 0x08u))))
       flags |= 1;
   }
   return flags;
@@ -1034,12 +1168,60 @@ ULONG KiProcessorModuleBits(void)
         return core_shift;
     }
   }
+  else if (amd_like() && g_max_ext >= 0x80000026u) {
+    for (ULONG s = 0; s < 6; s++) {
+      ULONG sub[4] = {};
+      KiCpuid(0x80000026u, s, sub);
+      ULONG type = (sub[2] >> 8) & 0xFFu;
+      if (!type)
+        break;
+      if (type == 2u) {
+        ULONG ccx_shift = sub[0] & 0x1Fu;
+        if (ccx_shift > smt)
+          return ccx_shift;
+      }
+    }
+  }
   return smt;
 }
 
 ULONG KiProcessorMaxPmcCounters(void)
 {
-  return __atomic_load_n(&g_max_pmc_counters, __ATOMIC_RELAXED);
+  return __atomic_load_n(&g_max_pmc_counters, __ATOMIC_ACQUIRE);
+}
+
+BOOLEAN KiQueryArchLbrCaps(PULONG depth_mask, PULONG caps_ebx)
+{
+  ULONG mask = 0;
+  ULONG caps = 0;
+  if (__atomic_load_n(&g_arch_lbr_init, __ATOMIC_ACQUIRE)) {
+    mask = __atomic_load_n(&g_arch_lbr_depth_mask, __ATOMIC_ACQUIRE);
+    caps = __atomic_load_n(&g_arch_lbr_caps_ebx, __ATOMIC_ACQUIRE);
+  }
+  else if (intel_like() && g_max_leaf >= 0x1Cu && (g_leaf7[3] & 0x80000u)) {
+    ULONG l1c[4] = {};
+    KiCpuid(0x1Cu, 0, l1c);
+    mask = l1c[0] & 0xFFu;
+    caps = l1c[1] & 0x07u;
+  }
+  if (depth_mask)
+    *depth_mask = mask;
+  if (caps_ebx)
+    *caps_ebx = caps;
+  return mask != 0;
+}
+
+ULONG KiQueryAmdLbrV2Depth(void)
+{
+  if (__atomic_load_n(&g_amd_lbrv2_init, __ATOMIC_ACQUIRE))
+    return __atomic_load_n(&g_amd_lbrv2_depth, __ATOMIC_ACQUIRE);
+  if (amd_like() && g_max_ext >= 0x80000022u) {
+    ULONG ext22[4] = {};
+    KiCpuid(0x80000022u, 0, ext22);
+    if (ext22[0] & 2u)
+      return (ext22[1] >> 4) & 0x3Fu;
+  }
+  return 0;
 }
 
 /*

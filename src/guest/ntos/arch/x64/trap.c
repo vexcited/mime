@@ -94,12 +94,15 @@ static BOOLEAN privileged_instruction(ULONG64 rip)
         return TRUE;
     if ((op != 0x00 && op != 0x01) || i + 2 >= length)
         return FALSE;
-    UCHAR modrm = code[i + 2], reg = (modrm >> 3) & 7;
+    UCHAR modrm = code[i + 2];
+    UCHAR reg = (modrm >> 3) & 7;
     if (op == 0x00)
-        return reg == 2 || reg == 3;
+      return reg == 0 || reg == 1 || reg == 2 || reg == 3;
     if (modrm == 0xF8)
-        return TRUE;
-    return reg == 6 || ((modrm & 0xC0) != 0xC0 && (reg == 2 || reg == 3 || reg == 7));
+      return TRUE;
+    return reg == 4 || reg == 6 ||
+           ((modrm & 0xC0) != 0xC0 &&
+            (reg == 0 || reg == 1 || reg == 2 || reg == 3 || reg == 7));
 }
 
 static NTSTATUS hypercall_gp_status(ULONG64 rip)
@@ -160,16 +163,18 @@ static void build_record(PKTRAP_FRAME frame, PEXCEPTION_RECORD record)
     case 6:
         record->ExceptionCode = STATUS_ILLEGAL_INSTRUCTION;
         break;
+    case 12:
+      record->ExceptionCode = STATUS_ACCESS_VIOLATION;
+      record->NumberParameters = 2;
+      record->ExceptionInformation[0] = 0;
+      record->ExceptionInformation[1] = ~0ull;
+      break;
     case 13:
       if (frame->ErrorCode == 0) {
-        BOOLEAN hv_vbs_active =
-          VslIsVsmEnabled() || (HalBootInfo && HalBootInfo->vbs_enabled);
-        if (!hv_vbs_active) {
-          NTSTATUS hv_code = hypercall_gp_status(frame->Rip);
-          if (hv_code) {
-            record->ExceptionCode = hv_code;
-            break;
-          }
+        NTSTATUS hv_code = hypercall_gp_status(frame->Rip);
+        if (hv_code) {
+          record->ExceptionCode = hv_code;
+          break;
         }
         if (privileged_instruction(frame->Rip)) {
           record->ExceptionCode = STATUS_PRIVILEGED_INSTRUCTION_CODE;
@@ -464,7 +469,8 @@ static void kernel_exception(PKTRAP_FRAME frame)
             KiLongJump(recovery, 1);
         }
     }
-    if (frame->Vector == 13 && thread && thread->FaultRecovery) {
+    if ((frame->Vector == 12 || frame->Vector == 13) && thread &&
+        thread->FaultRecovery) {
         /* a non canonical user pointer. */
         KJUMP_BUFFER *recovery = thread->FaultRecovery;
         thread->FaultRecovery = recovery->Outer;

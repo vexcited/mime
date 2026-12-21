@@ -45,9 +45,9 @@ ULONG64 HalHypercall(ULONG64 nr, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULONG64 a4,
 ULONG64 HalPhysicalOf(const void *va)
 {
     ULONG_PTR v = (ULONG_PTR)va;
-    ULONG64 ram_start = MIME_KVA_PHYSMAP + HalBootInfo->ram_base;
+    ULONG64 ram_start = KiPhysmapBase + HalBootInfo->ram_base;
     if (v >= ram_start && v - ram_start < HalBootInfo->ram_size)
-        return v - MIME_KVA_PHYSMAP;
+        return v - KiPhysmapBase;
     if (v >= HalBootInfo->kernel_virt && v < HalBootInfo->kernel_virt + HalBootInfo->kernel_size)
         return HalBootInfo->kernel_phys + (v - HalBootInfo->kernel_virt);
     ULONG64 *table = (ULONG64 *)HalPhysmap(KiReadCr3() & MM_PTE_ADDR_MASK);
@@ -75,24 +75,39 @@ static void apic_write(ULONG msr, ULONG value);
 
 void HalArmTimer(ULONG64 deadline)
 {
-    if (g_tsc_deadline) {
-        /* zero disarms the timer, a deadline already past fires at once. */
-        KiWriteMsr(MSR_TSC_DEADLINE, deadline ? deadline : 1);
-        return;
+  if (g_tsc_deadline) {
+    KiWriteMsr(MSR_TSC_DEADLINE, deadline ? deadline : 1);
+    return;
+  }
+  ULONG64 now = HalReadCounter();
+  ULONG64 ticks = 1;
+  if (deadline > now) {
+    ULONG64 hns = HalCounterToHns(deadline - now);
+    ULONG64 bus_hz = HalBootInfo && HalBootInfo->apic_hz
+                       ? HalBootInfo->apic_hz
+                       : (ULONG64)KeGetPcr()->HalReserved[3];
+    if (!bus_hz)
+      bus_hz = 100000000ull;
+    if (bus_hz > 10000000000ull)
+      bus_hz = 10000000000ull;
+    ULONG64 sec = hns / 10000000ull;
+    ULONG64 rem = hns % 10000000ull;
+    ULONG64 tps = bus_hz >> 4;
+    if (sec > 0xFFFFFFFFull || (tps && sec > 0xFFFFFFFFull / tps)) {
+      ticks = 0xFFFFFFFFull;
     }
-    ULONG64 now = HalReadCounter();
-    ULONG64 ticks = 1;
-    if (deadline > now) {
-        ULONG64 hns = HalCounterToHns(deadline - now);
-        if (hns > 0xFFFFFFFFull / 7)
-            ticks = 0xFFFFFFFFull;
-        else {
-            ticks = (hns * 25 + 3) / 4; /* 100 ns / 16 ns per tick (TDCR divide by 16 on 1 GHz APIC bus). */
-            if (!ticks)
-                ticks = 1;
-        }
+    else {
+      ULONG64 whole = sec * tps + ((sec * (bus_hz & 15ull)) >> 4);
+      ULONG64 frac = (rem * bus_hz + 159999999ull) / 160000000ull;
+      if (whole >= 0xFFFFFFFFull || frac > 0xFFFFFFFFull - whole)
+        ticks = 0xFFFFFFFFull;
+      else
+        ticks = whole + frac;
+      if (!ticks)
+        ticks = 1;
     }
-    apic_write(MSR_X2APIC_TMICT, (ULONG)ticks);
+  }
+  apic_write(MSR_X2APIC_TMICT, (ULONG)ticks);
 }
 
 void HalDisarmTimer(void)
@@ -109,7 +124,8 @@ void HalDisarmTimer(void)
  */
 UCHAR HalApicMemory;
 
-#define APIC_REGISTER(msr) (*(volatile ULONG *)(MIME_KVA_PHYSMAP + MIME_APIC_BASE + (((msr) - 0x800) << 4)))
+#define APIC_REGISTER(msr) \
+  (*(volatile ULONG *)(KiPhysmapBase + MIME_APIC_BASE + (((msr) - 0x800) << 4)))
 #define APIC_ICR_HIGH 0x831
 
 static void apic_write(ULONG msr, ULONG value)
@@ -234,8 +250,9 @@ void HalInitializeProcessor(void)
     if (g_tsc_deadline) {
         apic_write(MSR_X2APIC_LVT_TIMER, (2u << 17) | KI_VECTOR_CLOCK);
         KiWriteMsr(MSR_TSC_DEADLINE, 0);
-    } else {
-        apic_write(MSR_X2APIC_TDCR, 0x3); /* divide by 16 -> 16 ns per KVM APIC bus tick. */
+    }
+    else {
+        apic_write(MSR_X2APIC_TDCR, 0x3);
         apic_write(MSR_X2APIC_LVT_TIMER, KI_VECTOR_CLOCK);
         apic_write(MSR_X2APIC_TMICT, 0);
     }

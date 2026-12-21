@@ -225,12 +225,115 @@ void KiInitializeProcessor(PKPCR pcr)
     idle_loop();
 }
 
+#ifdef __x86_64__
+#define BOOT_IDLE_STACK_SIZE (64 * 1024)
+static volatile LONG g_boot_stack_state;
+static BOOLEAN g_boot_remapped;
+static BOOLEAN g_shared_remapped;
+
+static ULONG64 mix_va_entropy(ULONG64 x)
+{
+  x ^= x >> 30;
+  x *= 0xBF58476D1CE4E5B9ull;
+  x ^= x >> 27;
+  x *= 0x94D049BB133111EBull;
+  x ^= x >> 31;
+  return x;
+}
+
+static void remap_boot_and_shared(void)
+{
+  ULONG64 seed = HalBootInfo->boot_entropy[0] ^ HalBootInfo->boot_entropy[1] ^
+                 HalReadCounter();
+  ULONG64 base_slot = MIME_KVA_SYSTEM + 0x8000000000ull;
+  ULONG64 shared_pg = (mix_va_entropy(seed) & 0x03FFFFFFull) + 0x100u;
+  ULONG64 boot_pg =
+    (mix_va_entropy(seed ^ 0x9E3779B97F4A7C15ull) & 0x03FFFFFFull) + 0x100u;
+  if (boot_pg + 64u >= shared_pg && shared_pg + 64u >= boot_pg)
+    boot_pg = ((boot_pg + 0x1000u) & 0x03FFFFFFull) + 0x100u;
+
+  ULONG64 shared_pa = HalBootInfo->shared_phys & ~(ULONG64)(PAGE_SIZE - 1);
+  ULONG_PTR shared_va = (ULONG_PTR)(base_slot + (shared_pg << PAGE_SHIFT));
+  if (shared_pa &&
+      MiMapPageView(MiKernelRoot(), shared_va, shared_pa, MM_KERNEL_RW)) {
+    HalSharedPage = (MimeSharedPage *)shared_va;
+    g_shared_remapped = TRUE;
+  }
+
+  if (HalBootInfoPhys) {
+    ULONG64 boot_pa = HalBootInfoPhys & ~(ULONG64)(PAGE_SIZE - 1);
+    ULONG64 boot_off = HalBootInfoPhys & (PAGE_SIZE - 1);
+    ULONG64 boot_len = HalBootInfo->size > sizeof(MimeBootInfo)
+                         ? HalBootInfo->size
+                         : sizeof(MimeBootInfo);
+    SIZE_T boot_pages = BYTES_TO_PAGES(boot_off + boot_len);
+    ULONG_PTR boot_va = (ULONG_PTR)(base_slot + (boot_pg << PAGE_SHIFT));
+    BOOLEAN ok = TRUE;
+    for (SIZE_T i = 0; i < boot_pages; i++) {
+      if (!MiMapPageView(MiKernelRoot(), boot_va + (i << PAGE_SHIFT),
+                         boot_pa + (i << PAGE_SHIFT), MM_KERNEL_RW)) {
+        ok = FALSE;
+        break;
+      }
+    }
+    if (ok) {
+      HalBootInfo = (MimeBootInfo *)(boot_va + boot_off);
+      g_boot_remapped = TRUE;
+    }
+  }
+}
+
+static DECLSPEC_NORETURN void boot_idle_trampoline(void)
+{
+  __atomic_store_n(&g_boot_stack_state, 1, __ATOMIC_RELEASE);
+  idle_loop();
+}
+
+static void finalize_physmap_isolation(void)
+{
+  KiCacheFirmwareDirectory();
+  LONG stack_state = 0;
+  while (!(stack_state = __atomic_load_n(&g_boot_stack_state, __ATOMIC_ACQUIRE)))
+    KiPause();
+
+  if (stack_state == 1 && HalBootInfo->boot_stack_phys &&
+      HalBootInfo->boot_stack_size) {
+    memset(HalPhysmap(HalBootInfo->boot_stack_phys), 0,
+           (SIZE_T)HalBootInfo->boot_stack_size);
+    MiUnmapPhysmapRange(HalBootInfo->boot_stack_phys,
+                        HalBootInfo->boot_stack_size);
+  }
+  if (g_boot_remapped && HalBootInfoPhys) {
+    ULONG64 boot_len = HalBootInfo->size > sizeof(MimeBootInfo)
+                         ? HalBootInfo->size
+                         : sizeof(MimeBootInfo);
+    MiUnmapPhysmapRange(HalBootInfoPhys, boot_len);
+  }
+  if (g_shared_remapped && HalBootInfo->shared_phys)
+    MiUnmapPhysmapRange(HalBootInfo->shared_phys, sizeof(MimeSharedPage));
+  if (HalBootInfo->firmware_phys && HalBootInfo->firmware_size) {
+    MiUnmapPhysmapRange(HalBootInfo->firmware_phys,
+                        ROUND_TO_PAGES(HalBootInfo->firmware_size));
+  }
+  if (HalBootInfo->kernel_phys && HalBootInfo->kernel_size) {
+    MiUnmapPhysmapRange(HalBootInfo->kernel_phys,
+                        ROUND_TO_PAGES(HalBootInfo->kernel_size));
+  }
+  MiUnmapAllBackingImagesFromPhysmap();
+}
+#endif
+
 /*
  * entered from KiSystemStartup on the boot stack with interrupts masked.
  * the boot context ends up as the idle thread of processor 0.
  */
 void KiInitializeKernel(MimeBootInfo *boot)
 {
+#ifdef __x86_64__
+    if (boot && boot->physmap_base)
+        KiPhysmapBase = boot->physmap_base;
+    KiApicEoiVa = KiPhysmapBase + MIME_APIC_BASE + 0xB0ull;
+#endif
     PKPCR pcr = &KiBootPcr;
     pcr->Self = pcr;
     pcr->CurrentPrcb = &pcr->Prcb;
@@ -250,6 +353,7 @@ void KiInitializeKernel(MimeBootInfo *boot)
     ExInitializePool();
 #ifdef __x86_64__
     KiMigrateBootProcessor();
+    remap_boot_and_shared();
 #endif
     KiInitializeScheduler();
     ObInitialize();
@@ -270,7 +374,31 @@ void KiInitializeKernel(MimeBootInfo *boot)
     KiStartProcessors();
     KiInitGenericCallAreas();
 
-#ifndef __x86_64__
+#ifdef __x86_64__
+    {
+      PVOID limit = nullptr, top = nullptr;
+      PVOID alloc = MmAllocateKernelStack(BOOT_IDLE_STACK_SIZE,
+                                          BOOT_IDLE_STACK_SIZE, &limit, &top);
+      if (alloc && top) {
+        PKPRCB prcb = KeGetCurrentPrcb();
+        PKTHREAD idle = prcb->IdleThread;
+        idle->InitialStack = top;
+        idle->StackBase = top;
+        idle->StackLimit = limit;
+        idle->StackAllocation = alloc;
+        idle->StackAllocationSize = BOOT_IDLE_STACK_SIZE;
+        prcb->RspBase = (ULONG64)top;
+        __asm__ volatile("movq %0, %%rsp\n\t"
+                         "xorl %%ebp, %%ebp\n\t"
+                         "call *%1"
+                         :
+                         : "r"((ULONG64)top - 16ull), "r"(boot_idle_trampoline)
+                         : "memory");
+        __builtin_unreachable();
+      }
+      __atomic_store_n(&g_boot_stack_state, 2, __ATOMIC_RELEASE);
+    }
+#else
     KiEnableInterrupts();
 #endif
     idle_loop();
@@ -320,6 +448,10 @@ static void KiPhase1Initialization(PVOID context)
     else {
       KiLogPrintf("cannot load win32k.sys: %08x", status);
     }
+
+#ifdef __x86_64__
+    finalize_physmap_isolation();
+#endif
 
     /* IoInitSystem: the drivers of the services, boot first. */
     IopInitializeSystemDrivers();

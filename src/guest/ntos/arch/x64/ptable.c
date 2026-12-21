@@ -22,6 +22,10 @@ ULONG64 *MiKernelRoot(void)
 
 void MiInitializeKernelTables(MimeBootInfo *boot)
 {
+  if (boot->physmap_base) {
+    KiPhysmapBase = boot->physmap_base;
+    KiApicEoiVa = KiPhysmapBase + MIME_APIC_BASE + 0xB0ull;
+  }
   g_kernel_root_phys = boot->ttbr1_phys;
   g_kernel_root = (ULONG64 *)HalPhysmap(boot->ttbr1_phys);
   if (boot->pte_base) {
@@ -35,8 +39,7 @@ ULONG64 MiCreateSystemRoot(void)
   return g_kernel_root_phys;
 }
 
-#define MI_PFN_DATABASE_BASE 0xFFFFFA8000000000ull
-#define MI_PFN_DATABASE_BASE_26300 0xFFFFDE0000000000ull
+#define MI_PFN_DATABASE_BASE 0xFFFFDE0000000000ull
 
 static inline ULONG64 mi_pte_va(ULONG_PTR va)
 {
@@ -56,8 +59,20 @@ static inline ULONG64 mi_level_entry_va(ULONG_PTR va, int level)
   return a;
 }
 
+static BOOLEAN mi_is_backing_kernel_va(ULONG64 va)
+{
+  if (HalBootInfo && HalBootInfo->kernel_virt && HalBootInfo->kernel_size &&
+      va >= HalBootInfo->kernel_virt &&
+      va < HalBootInfo->kernel_virt + ROUND_TO_PAGES(HalBootInfo->kernel_size)) {
+    return TRUE;
+  }
+  return FALSE;
+}
+
 static void mi_mark_pt_pfn(ULONG64 pa, ULONG64 entry_va, ULONG64 table_pa)
 {
+  if (MiIsHiddenPhysical(pa))
+    return;
   PMMPFN pfn = MiGetPfn(pa);
   if (!pfn || (pfn->Flags & (MM_PFN_FREE | MM_PFN_CACHED)))
     return;
@@ -72,7 +87,7 @@ static void mi_mark_pt_pfn(ULONG64 pa, ULONG64 entry_va, ULONG64 table_pa)
 }
 
 static void mi_map_pfn_range(ULONG64 start_va, ULONG64 db_phys,
-                             ULONG64 db_bytes, BOOLEAN alias)
+                             ULONG64 db_bytes)
 {
   ULONG64 off = 0;
   while (off < db_bytes) {
@@ -87,19 +102,12 @@ static void mi_map_pfn_range(ULONG64 start_va, ULONG64 db_phys,
       off += 0x200000ull;
     }
     else {
-      if (alias) {
-        MiMapPageView(g_kernel_root, start_va + off, db_phys + off,
-                      MM_KERNEL_RW);
-      }
-      else {
-        MiMapPage(g_kernel_root, start_va + off, db_phys + off, MM_KERNEL_RW);
-      }
+      MiMapPage(g_kernel_root, start_va + off, db_phys + off, MM_KERNEL_RW);
       off += PAGE_SIZE;
     }
   }
 }
 
-/* the pte of the pxe self slot, the raw PteAddress windows keeps for a root pfn. */
 static inline ULONG64 mi_pxe_base(void)
 {
   ULONG64 self = (MmPteBase >> 39) & 0x1FFull;
@@ -109,15 +117,18 @@ static inline ULONG64 mi_pxe_base(void)
 void MiMapPfnDatabase(ULONG64 db_phys, ULONG64 ram_base, ULONG64 db_bytes)
 {
   ULONG64 index = (ram_base >> PAGE_SHIFT) * sizeof(MMPFN);
+  ULONG64 base = MiPfnDatabaseAddress();
+  if (!base)
+    base = MI_PFN_DATABASE_BASE;
 
-  mi_map_pfn_range(MI_PFN_DATABASE_BASE + index, db_phys, db_bytes, TRUE);
-  mi_map_pfn_range(MI_PFN_DATABASE_BASE_26300 + index, db_phys, db_bytes,
-                   FALSE);
+  mi_map_pfn_range(base + index, db_phys, db_bytes);
   mi_mark_pt_pfn(g_kernel_root_phys, mi_pxe_base(), g_kernel_root_phys);
 }
 
 static void mi_mark_page(ULONG64 pa, ULONG64 entry_va, ULONG64 table_pa)
 {
+  if (MiIsHiddenPhysical(pa))
+    return;
   PMMPFN e = MiGetPfn(pa);
   if (!e || (e->Flags & (MM_PFN_FREE | MM_PFN_CACHED)))
     return;
@@ -141,18 +152,20 @@ static void mi_mark_table(ULONG64 *table, ULONG64 table_pa, ULONG level,
     ULONG64 entry_va = mi_level_entry_va(va, level);
     ULONG64 pa = e & MM_PTE_ADDR_MASK;
     BOOLEAN large = level < 3 && (e & MM_PTE_LARGE);
-    BOOLEAN physmap = (va & ~0x7FFFFFFFFFull) == MIME_KVA_PHYSMAP;
-    BOOLEAN legacy_pfn = (va & ~0x7FFFFFFFFFull) == MI_PFN_DATABASE_BASE;
+    BOOLEAN physmap = (va & ~0x7FFFFFFFFFull) == KiPhysmapBase;
+    if (physmap)
+      continue;
     if (level == 3 || large) {
-      if (physmap || legacy_pfn)
-        continue;
       if (!large) {
-        mi_mark_page(pa, entry_va, table_pa);
+        if (!mi_is_backing_kernel_va(va))
+          mi_mark_page(pa, entry_va, table_pa);
         continue;
       }
       ULONG64 size = level == 1 ? 0x40000000ull : 0x200000ull;
-      for (ULONG64 off = 0; off < size; off += PAGE_SIZE)
-        mi_mark_page(pa + off, mi_pte_va(va + off), table_pa);
+      for (ULONG64 off = 0; off < size; off += PAGE_SIZE) {
+        if (!mi_is_backing_kernel_va(va + off))
+          mi_mark_page(pa + off, mi_pte_va(va + off), table_pa);
+      }
       continue;
     }
     mi_mark_pt_pfn(pa, entry_va, table_pa);
@@ -598,15 +611,15 @@ void MiWritePte(ULONG64 *root, ULONG_PTR va, ULONG64 value, USHORT asid)
 void MiRecordLeafPfn(ULONG64 pa, ULONG_PTR va, ULONG64 *pte)
 {
   ULONG64 frame_pa = pa & MM_PTE_ADDR_MASK;
+  if (MiIsHiddenPhysical(frame_pa) || mi_is_backing_kernel_va(va))
+    return;
   PMMPFN pfn = MiGetPfn(frame_pa);
   if (!pfn ||
       (pfn->Flags & (MM_PFN_FREE | MM_PFN_CACHED | MM_PFN_PAGE_TABLE))) {
     return;
   }
-  /* a page keeps the first valid pte that names it, read via PteFrame. */
   if (pfn->PteAddress >= MmPteBase &&
       pfn->PteAddress - MmPteBase < 0x8000000000ull &&
-      pfn->PteAddress != mi_pte_va(MIME_KVA_PHYSMAP + frame_pa) &&
       pfn->PteFrame && MiGetPfn(pfn->PteFrame << PAGE_SHIFT)) {
     ULONG64 pt_pa = (pfn->PteFrame << PAGE_SHIFT) | (pfn->PteAddress & 0xFF8ull);
     ULONG64 cur = *(const ULONG64 *)HalPhysmap(pt_pa);
@@ -622,38 +635,11 @@ void MiRecordLeafPfn(ULONG64 pa, ULONG_PTR va, ULONG64 *pte)
   MiSetPfnLocation(pfn, MM_PFN_LOC_ACTIVE);
 }
 
-/* the frame of the table that holds the direct map entry of each gigabyte, found on first use. */
-static ULONG64 g_direct_table[512];
-
-static ULONG64 direct_table_frame(ULONG64 pa)
-{
-  ULONG64 gb = pa >> 30;
-  if (gb >= RTL_NUMBER_OF(g_direct_table))
-    return 0;
-  ULONG slot = (ULONG)gb;
-  ULONG64 frame = __atomic_load_n(&g_direct_table[slot], __ATOMIC_RELAXED);
-  if (frame || !g_kernel_root)
-    return frame;
-  ULONG_PTR va = MIME_KVA_PHYSMAP + pa;
-  ULONG64 *entry = MiWalk(g_kernel_root, va, FALSE, 2);
-  if (!entry)
-    entry = MiWalk(g_kernel_root, va, FALSE, 1);
-  if (!entry)
-    return 0;
-  frame = HalPhysicalOf(entry) >> PAGE_SHIFT;
-  __atomic_store_n(&g_direct_table[slot], frame, __ATOMIC_RELAXED);
-  return frame;
-}
-
-/*
- * a page that leaves the allocator or goes back to it is mapped by the direct map alone, where pool and contiguous
- * memory are used. its entry names that address, as the entry of a pool page names its pool address on windows, so
- * MmGetVirtualForPhysical never answers with the address of an owner the page had before.
- */
 void MiResetPfnMapping(PMMPFN pfn, ULONG64 pa)
 {
-  pfn->PteAddress = mi_pte_va(MIME_KVA_PHYSMAP + pa);
-  pfn->PteFrame = direct_table_frame(pa);
+  (void)pa;
+  pfn->PteAddress = 0;
+  pfn->PteFrame = 0;
 }
 
 /* the page a pte let go is back to its direct map address, unless another pte named it since. */
@@ -842,21 +828,124 @@ void MiUpgradePte(ULONG64 *root, ULONG_PTR va, ULONG64 value, USHORT asid)
     __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
 }
 
+static volatile LONG g_physmap_unmap_lock;
+
+static BOOLEAN unmap_physmap_page_noflush(ULONG64 pa)
+{
+  ULONG64 frame = pa & ~(ULONG64)(PAGE_SIZE - 1);
+  ULONG_PTR va = (ULONG_PTR)(KiPhysmapBase + frame);
+
+  for (;;) {
+    ULONG64 state = KiAcquireRawLock(&g_physmap_unmap_lock);
+    ULONG64 *pde = MiWalk(g_kernel_root, va, FALSE, 2);
+    if (!pde || !(*pde & MM_PTE_VALID)) {
+      KiReleaseRawLock(&g_physmap_unmap_lock, state);
+      return FALSE;
+    }
+    if (!(*pde & MM_PTE_LARGE)) {
+      ULONG64 *pt = (ULONG64 *)HalPhysmap(*pde & MM_PTE_ADDR_MASK);
+      ULONG idx = (ULONG)((va >> PAGE_SHIFT) & 0x1FFu);
+      if (!(pt[idx] & MM_PTE_VALID)) {
+        KiReleaseRawLock(&g_physmap_unmap_lock, state);
+        return FALSE;
+      }
+      __atomic_store_n(&pt[idx], 0ull, __ATOMIC_RELEASE);
+      KiReleaseRawLock(&g_physmap_unmap_lock, state);
+      return TRUE;
+    }
+    KiReleaseRawLock(&g_physmap_unmap_lock, state);
+
+    ULONG64 pt_pa = MmAllocatePage();
+    if (!pt_pa)
+      return FALSE;
+
+    state = KiAcquireRawLock(&g_physmap_unmap_lock);
+    pde = MiWalk(g_kernel_root, va, FALSE, 2);
+    if (!pde || !(*pde & MM_PTE_VALID)) {
+      KiReleaseRawLock(&g_physmap_unmap_lock, state);
+      MmFreePage(pt_pa);
+      return FALSE;
+    }
+    if (!(*pde & MM_PTE_LARGE)) {
+      ULONG64 *pt = (ULONG64 *)HalPhysmap(*pde & MM_PTE_ADDR_MASK);
+      ULONG idx = (ULONG)((va >> PAGE_SHIFT) & 0x1FFu);
+      BOOLEAN cleared = (pt[idx] & MM_PTE_VALID) != 0;
+      if (cleared)
+        __atomic_store_n(&pt[idx], 0ull, __ATOMIC_RELEASE);
+      KiReleaseRawLock(&g_physmap_unmap_lock, state);
+      MmFreePage(pt_pa);
+      return cleared;
+    }
+
+    ULONG64 base_pa = *pde & MM_PTE_ADDR_MASK & ~0x1FFFFFull;
+    ULONG64 leaf_attrs = *pde & ~(MM_PTE_ADDR_MASK | MM_PTE_LARGE);
+    ULONG64 *pt = (ULONG64 *)HalPhysmap(pt_pa);
+    for (ULONG i = 0; i < 512u; i++)
+      pt[i] = (base_pa + ((ULONG64)i << PAGE_SHIFT)) | leaf_attrs;
+    pt[(va >> PAGE_SHIFT) & 0x1FFu] = 0;
+    ULONG64 pde_table_pa = HalPhysicalOf(pde) & ~(ULONG64)(PAGE_SIZE - 1);
+    mi_mark_pt_pfn(pt_pa, mi_level_entry_va(va, 2), pde_table_pa);
+    __atomic_store_n(pde,
+                     pt_pa | MM_PTE_VALID | MM_PTE_RW | MM_PTE_ACCESSED |
+                       MM_PTE_DIRTY,
+                     __ATOMIC_RELEASE);
+    KiReleaseRawLock(&g_physmap_unmap_lock, state);
+    return TRUE;
+  }
+}
+
+BOOLEAN MiUnmapPhysmapPageNoFlush(ULONG64 pa)
+{
+  return unmap_physmap_page_noflush(pa);
+}
+
+void MiUnmapPhysmapPage(ULONG64 pa)
+{
+  if (unmap_physmap_page_noflush(pa))
+    MiFlushTlbAll();
+}
+
+void MiUnmapPhysmapRange(ULONG64 pa, ULONG64 size)
+{
+  if (!size)
+    return;
+  ULONG64 start = pa & ~(ULONG64)(PAGE_SIZE - 1);
+  ULONG64 end = ROUND_TO_PAGES(pa + size);
+  if (end <= start)
+    return;
+  BOOLEAN any = FALSE;
+  for (ULONG64 cur = start; cur < end; cur += PAGE_SIZE) {
+    if (unmap_physmap_page_noflush(cur))
+      any = TRUE;
+  }
+  if (any)
+    MiFlushTlbAll();
+}
+
 BOOLEAN MmIsAddressMappedNoFault(PVOID va)
 {
   ULONG_PTR v = (ULONG_PTR)va;
   if ((ULONG_PTR)((LONG_PTR)(v << 16) >> 16) != v)
     return FALSE;
-  ULONG64 ram_start = MIME_KVA_PHYSMAP + HalBootInfo->ram_base;
-  if (v >= ram_start && v - ram_start < HalBootInfo->ram_size)
-    return TRUE;
+  ULONG64 ram_start = KiPhysmapBase + HalBootInfo->ram_base;
+  if (v >= ram_start && v - ram_start < HalBootInfo->ram_size) {
+    ULONG64 pa = HalBootInfo->ram_base + (v - ram_start);
+    if (MiIsHiddenPhysical(pa))
+      return FALSE;
+    if (pa >= HalBootInfo->first_free_phys)
+      return TRUE;
+  }
   ULONG64 *table = (ULONG64 *)HalPhysmap(KiReadCr3() & MM_PTE_ADDR_MASK);
   for (int level = 0; level < 4; level++) {
     ULONG64 e = table[table_index(v, level)];
     if (!(e & MM_PTE_VALID))
       return FALSE;
-    if (!MI_PTE_IS_TABLE(e, level))
-      return TRUE;
+    if (!MI_PTE_IS_TABLE(e, level)) {
+      ULONG shift = 39 - 9 * level;
+      ULONG64 mask = (1ull << shift) - 1;
+      ULONG64 pa = ((e & MM_PTE_ADDR_MASK) & ~mask) | (v & mask);
+      return !MiIsHiddenPhysical(pa);
+    }
     table = (ULONG64 *)HalPhysmap(e & MM_PTE_ADDR_MASK);
   }
   return FALSE;

@@ -6,6 +6,9 @@
 
 MimeBootInfo *HalBootInfo;
 MimeSharedPage *HalSharedPage;
+ULONG64 KiPhysmapBase = MIME_KVA_PHYSMAP;
+ULONG64 KiApicEoiVa = MIME_KVA_PHYSMAP + 0xFEE000B0ull;
+ULONG64 HalBootInfoPhys;
 
 static char g_log_buffer[1024];
 static ULONG64 g_freq;
@@ -39,7 +42,7 @@ PKEVENT NTAPI HalMimeGetGpuEvent(void)
 
 void *HalPhysmap(ULONG64 pa)
 {
-    return (void *)(MIME_KVA_PHYSMAP + pa);
+  return (void *)(KiPhysmapBase + pa);
 }
 
 void HalLog(const char *text, SIZE_T length)
@@ -164,15 +167,27 @@ ULONG64 HalRomPhysical(const MimeRomEntry *entry)
 
 BOOLEAN HalIsRomPhysical(ULONG64 pa)
 {
-    return pa >= HalBootInfo->rom_phys && pa < HalBootInfo->rom_phys + HalBootInfo->rom_size;
+  if (!HalBootInfo || !HalBootInfo->rom_size)
+    return FALSE;
+  ULONG64 base = HalBootInfo->rom_phys ? HalBootInfo->rom_phys : MIME_ROM_BASE;
+  return pa >= base && pa < base + HalBootInfo->rom_size;
 }
 
 void HalInitialize(MimeBootInfo *boot)
 {
-    HalBootInfo = boot;
-    HalSharedPage = (MimeSharedPage *)HalPhysmap(boot->shared_phys);
-    g_rom = (const MimeRomHeader *)HalPhysmap(boot->rom_phys);
-    rom_index();
-    g_freq = boot->timer_frequency;
-    HalInitializeArch();
+#ifdef __x86_64__
+  if (boot && boot->physmap_base)
+    KiPhysmapBase = boot->physmap_base;
+  KiApicEoiVa = KiPhysmapBase + MIME_APIC_BASE + 0xB0ull;
+#endif
+  if (boot && (ULONG_PTR)boot >= KiPhysmapBase &&
+      (ULONG_PTR)boot < KiPhysmapBase + 0x8000000000ull) {
+    HalBootInfoPhys = (ULONG64)((ULONG_PTR)boot - KiPhysmapBase);
+  }
+  HalBootInfo = boot;
+  HalSharedPage = (MimeSharedPage *)HalPhysmap(boot->shared_phys);
+  g_rom = (const MimeRomHeader *)HalPhysmap(boot->rom_phys);
+  rom_index();
+  g_freq = boot->timer_frequency;
+  HalInitializeArch();
 }

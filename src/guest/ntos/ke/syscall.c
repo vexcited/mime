@@ -572,7 +572,66 @@ static ULONG fast_decline(PKTHREAD thread, PKTRAP_FRAME frame, PVOID objects[], 
  * the plain ones, or after it: an apc, the end of the thread, a context set meanwhile, the last reference to an
  * object. a thread that waited comes back on any processor, which may hold the lock from the thread before.
  */
-/* gdi32 left records in the batch of the teb, which a service of win32k runs first, see gdi/batch.c of win32k. */
+static BOOLEAN vad_is_mime_internal(PMMVAD vad)
+{
+  if (!vad || vad->Type != MiVadImage)
+    return FALSE;
+  if (vad->Flags & MM_VAD_SHADOW_BACKING)
+    return TRUE;
+  if (vad->Section && vad->Section->SourceRom) {
+    const MimeRomEntry *rom = (const MimeRomEntry *)vad->Section->SourceRom;
+    if (rom->size != 0 && (!rom->genuine || rom->rom_exports))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+BOOLEAN KiIsMimeInternalUserCaller(ULONG64 pc)
+{
+  PEPROCESS proc = PsCurrentProcess();
+  if (!proc || !pc || pc > MIME_USER_ADDRESS_LIMIT)
+    return FALSE;
+  ULONG_PTR probe = pc >= 2 ? (ULONG_PTR)(pc - 2) : (ULONG_PTR)pc;
+#ifdef __x86_64__
+  if (MiUserShadowIsBackingVa(proc, probe))
+    return TRUE;
+#endif
+  PMMADDRESS_SPACE as = &proc->AddressSpace;
+  if (!as->Root)
+    return FALSE;
+  BOOLEAN ok = FALSE;
+  BOOLEAN locked = as->Lock.Owner == KiCurrentThread();
+  if (!locked) {
+    if (KeGetCurrentIrql() >= DISPATCH_LEVEL)
+      return FALSE;
+    MiLockAddressSpace(as);
+  }
+  ok = vad_is_mime_internal(MiFindVad(as, probe));
+  if (!locked)
+    MiUnlockAddressSpace(as);
+  return ok;
+}
+
+#ifdef __x86_64__
+static BOOLEAN is_mime_internal_caller_fast(PEPROCESS proc, ULONG64 pc)
+{
+  if (!proc || !pc || pc > MIME_USER_ADDRESS_LIMIT)
+    return FALSE;
+  ULONG_PTR probe = pc >= 2 ? (ULONG_PTR)(pc - 2) : (ULONG_PTR)pc;
+  /* The full lookup can wait for a writer. Leave it to KiSystemService. */
+  PMMADDRESS_SPACE as = &proc->AddressSpace;
+  if (!as->Root)
+    return FALSE;
+  MI_FAULT_GATE_SLOT *slot = &MiFaultGateSlots[KeGetCurrentPrcb()->Number];
+  __atomic_store_n(&slot->As, as, __ATOMIC_SEQ_CST);
+  BOOLEAN ok = FALSE;
+  if (!(__atomic_load_n(&as->FaultGate, __ATOMIC_ACQUIRE) & MI_GATE_WRITER))
+    ok = vad_is_mime_internal(MiFindVad(as, probe));
+  __atomic_store_n(&slot->As, nullptr, __ATOMIC_RELEASE);
+  return ok;
+}
+#endif
+
 static BOOLEAN gdi_batch_pending(PKTHREAD thread)
 {
     PTEB teb = thread->Teb;
@@ -589,12 +648,20 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
     if (frame->Rflags & 0x100)
         return 0;
 #endif
+    if (EtwSyscallPmcActive())
+        return 0;
     /* the callback a service returns through is the one of a process that had one as the service was entered. */
     KiCurrentThread()->ServiceInstrumented = ((PEPROCESS)KiCurrentThread()->Process)->InstrumentationCallback != nullptr;
     if (number >= MIME_WIN32K_SERVICES_BASE) {
-        /* nothing is done when win32k declines, and whatever is pending for the thread is left to the usual way. */
         PKTHREAD current = KiCurrentThread();
         PKPCR pcr = KeGetPcr();
+        ULONG index = number & 0xFFFu;
+        if (KeServiceDescriptorTableShadow[1].Base &&
+            index >= KeServiceDescriptorTableShadow[1].Limit &&
+            !is_mime_internal_caller_fast((PEPROCESS)current->Process,
+                                           KI_TRAP_PC(frame))) {
+          return 0;
+        }
         ULONG64 answer;
         if (!g_win32.FastService ||
             pcr->Irql != PASSIVE_LEVEL || current->KernelApcPending || current->Terminating || current->UserApcPending ||
@@ -1022,6 +1089,140 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
 }
 #endif
 
+#ifdef __x86_64__
+static const KI_SERVICE_DESCRIPTOR_ENTRY *g_gen_shadow_ssdt;
+static PLONG g_gen_w32k_base;
+static ULONG g_gen_w32k_limit;
+
+static BOOLEAN ensure_sys_va(ULONG_PTR va)
+{
+  return MmIsAddressValid((PVOID)va) || MiSystemImageFault(va);
+}
+
+static const KI_SERVICE_DESCRIPTOR_ENTRY *find_genuine_shadow_ssdt(void)
+{
+  const KI_SERVICE_DESCRIPTOR_ENTRY *cached =
+    __atomic_load_n(&g_gen_shadow_ssdt, __ATOMIC_ACQUIRE);
+  if (cached)
+    return cached;
+  PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
+  if (!km || km == MiBackingKernelModule() || !km->DllBase || !km->SizeOfImage)
+    return nullptr;
+  ULONG_PTR kbase = (ULONG_PTR)km->DllBase;
+  ULONG_PTR kend = kbase + km->SizeOfImage;
+  const KI_SERVICE_DESCRIPTOR_ENTRY *shadow = nullptr;
+
+  ULONG_PTR lstar = (ULONG_PTR)KiReadMsr(0xC0000082u);
+  if (lstar >= kbase && lstar + 16u < kend) {
+    ULONG_PTR scan_end = lstar + 0x1000u;
+    if (scan_end > kend)
+      scan_end = kend;
+    for (ULONG_PTR p = lstar; p + 14u <= scan_end; p++) {
+      if ((p & 0xFFFu) == 0 || p == lstar) {
+        if (!ensure_sys_va(p) || !ensure_sys_va(p + 31u))
+          break;
+      }
+      const UCHAR *b = (const UCHAR *)p;
+      if (b[0] == 0x4Cu && b[1] == 0x8Du && b[2] == 0x15u) {
+        LONG d1 = 0;
+        memcpy(&d1, b + 3, sizeof(d1));
+        ULONG_PTR t1 = (ULONG_PTR)((LONG64)(p + 7u) + (LONG64)d1);
+        if (t1 < kbase || t1 + sizeof(*shadow) > kend)
+          continue;
+        for (ULONG gap = 7u; gap <= 24u && p + gap + 7u <= scan_end; gap++) {
+          if (b[gap] == 0x4Cu && b[gap + 1u] == 0x8Du && b[gap + 2u] == 0x1Du) {
+            LONG d2 = 0;
+            memcpy(&d2, b + gap + 3u, sizeof(d2));
+            ULONG_PTR t2 = (ULONG_PTR)((LONG64)(p + gap + 7u) + (LONG64)d2);
+            if (t2 >= kbase && t2 + 2u * sizeof(*shadow) <= kend) {
+              shadow = (const KI_SERVICE_DESCRIPTOR_ENTRY *)t2;
+              break;
+            }
+          }
+        }
+        if (shadow)
+          break;
+      }
+    }
+  }
+  if (!shadow)
+    shadow = (const KI_SERVICE_DESCRIPTOR_ENTRY *)MiGenuineShadowSsdt();
+  if (!shadow && km->TimeDateStamp == 0xFDA9ED74u &&
+      0x0FC72C0u + 2u * sizeof(*shadow) <= km->SizeOfImage) {
+    shadow = (const KI_SERVICE_DESCRIPTOR_ENTRY *)(kbase + 0x0FC72C0u);
+  }
+  if (shadow && ensure_sys_va((ULONG_PTR)shadow) &&
+      ensure_sys_va((ULONG_PTR)(shadow + 1))) {
+    __atomic_store_n(&g_gen_shadow_ssdt, shadow, __ATOMIC_RELEASE);
+    return shadow;
+  }
+  return nullptr;
+}
+
+static PVOID resolve_genuine_syscall(ULONG table, ULONG index)
+{
+  if (table == 0) {
+    PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
+    if (!km || km == MiBackingKernelModule() || !km->DllBase ||
+        !km->SizeOfImage)
+      return nullptr;
+    ULONG_PTR kbase = (ULONG_PTR)km->DllBase;
+    ULONG_PTR kend = kbase + km->SizeOfImage;
+    const KI_SERVICE_DESCRIPTOR_ENTRY *shadow = find_genuine_shadow_ssdt();
+    if (shadow && shadow[0].Base && index < shadow[0].Limit) {
+      ULONG_PTR slot_va = (ULONG_PTR)&shadow[0].Base[index];
+      if (ensure_sys_va(slot_va)) {
+        LONG entry = shadow[0].Base[index];
+        ULONG_PTR target = (ULONG_PTR)((PUCHAR)shadow[0].Base + (entry >> 4));
+        if (target >= kbase && target < kend)
+          return (PVOID)target;
+      }
+    }
+    if (index < MIME_NT_SERVICES_COUNT && MIME_NT_SERVICES_NAMES[index])
+      return MiKernelGenuineExport(MIME_NT_SERVICES_NAMES[index]);
+    return nullptr;
+  }
+  if (table == 1) {
+    PLONG base = __atomic_load_n(&g_gen_w32k_base, __ATOMIC_ACQUIRE);
+    ULONG limit = __atomic_load_n(&g_gen_w32k_limit, __ATOMIC_ACQUIRE);
+    if (!base || !limit) {
+      const KI_SERVICE_DESCRIPTOR_ENTRY *shadow = find_genuine_shadow_ssdt();
+      if (shadow && shadow[1].Base && shadow[1].Limit) {
+        base = shadow[1].Base;
+        limit = (ULONG)shadow[1].Limit;
+      }
+      else {
+        PVOID tbl = MiFindModuleExport("win32k.sys", "W32pServiceTable");
+        PVOID lim = MiFindModuleExport("win32k.sys", "W32pServiceLimit");
+        if (tbl && lim && ensure_sys_va((ULONG_PTR)lim)) {
+          base = (PLONG)tbl;
+          limit = *(const ULONG *)lim;
+        }
+      }
+      if (base && limit) {
+        __atomic_store_n(&g_gen_w32k_limit, limit, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_gen_w32k_base, base, __ATOMIC_RELEASE);
+      }
+    }
+    if (base && index < limit) {
+      ULONG_PTR slot_va = (ULONG_PTR)&base[index];
+      if (ensure_sys_va(slot_va)) {
+        LONG entry = base[index];
+        return (PVOID)((PUCHAR)base + (entry >> 4));
+      }
+    }
+  }
+  return nullptr;
+}
+#else
+static PVOID resolve_genuine_syscall(ULONG table, ULONG index)
+{
+  (void)table;
+  (void)index;
+  return nullptr;
+}
+#endif
+
 void KiSystemService(PKTRAP_FRAME frame)
 {
     PKTHREAD thread = KiCurrentThread();
@@ -1048,7 +1249,7 @@ void KiSystemService(PKTRAP_FRAME frame)
     }
     if (table == 1 && !locked && thread->Win32Thread && g_win32.FlushUserBatch)
         g_win32.FlushUserBatch();
-    if (locked) {
+    if (locked || table >= 2) {
       result = (ULONG)STATUS_INVALID_SYSTEM_SERVICE;
     }
     else if (table == 0 && (index >= MIME_NT_SERVICES_COUNT ||
@@ -1058,6 +1259,7 @@ void KiSystemService(PKTRAP_FRAME frame)
     else {
       PVOID routine = nullptr;
       ULONG stack = 0;
+      BOOLEAN invalid_service = FALSE;
 #ifdef __x86_64__
       if (table == 1 && KeServiceDescriptorTableShadow[1].Base) {
         if (index < KeServiceDescriptorTableShadow[1].Limit) {
@@ -1069,20 +1271,32 @@ void KiSystemService(PKTRAP_FRAME frame)
         else if (g_win32.PrivateServices &&
                  index >= g_win32.PrivateServiceBase &&
                  index - g_win32.PrivateServiceBase <
-                     g_win32.PrivateServiceCount) {
+                   g_win32.PrivateServiceCount &&
+                 KiIsMimeInternalUserCaller(entry_pc)) {
           ULONG off = index - g_win32.PrivateServiceBase;
           routine = g_win32.PrivateServices[off].Routine;
           stack = g_win32.PrivateServices[off].StackArgs;
+          if (!routine)
+            invalid_service = TRUE;
+        }
+        else {
+          invalid_service = TRUE;
         }
       }
       else
 #endif
-      if (t && t->Table && index < t->Count && t->Table[index].Routine) {
+      if (t && t->Table && index < t->Count) {
         routine = t->Table[index].Routine;
         stack = t->Table[index].StackArgs;
       }
+      else if (table == 1) {
+        invalid_service = TRUE;
+      }
 
-      if (!routine) {
+      if (invalid_service) {
+        result = (ULONG)STATUS_INVALID_SYSTEM_SERVICE;
+      }
+      else if (!routine) {
         BOOLEAN status_result = table != 1 || is_win32k_status_service(index);
         result = status_result ? (ULONG)STATUS_NOT_IMPLEMENTED : 0;
       }
@@ -1097,10 +1311,16 @@ void KiSystemService(PKTRAP_FRAME frame)
             NT_SUCCESS(KiCopyFromUser(&args[KI_SERVICE_REGISTER_ARGS],
                                       (PVOID)KI_SERVICE_STACK_ARGS(frame),
                                       stack * sizeof(ULONG64)));
-        if (!copied)
+        if (!copied) {
           result = (ULONG)STATUS_ACCESS_VIOLATION;
-        else
+        }
+        else {
+          if (EtwSyscallPmcActive()) {
+            PVOID gen = resolve_genuine_syscall(table, index);
+            routine = EtwTraceSystemCallEnter(gen, routine);
+          }
           result = KiCallService(routine, args, stack);
+        }
       }
     }
     finish_service(thread, frame, table, index, result, entry_pc);

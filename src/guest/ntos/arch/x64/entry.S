@@ -252,7 +252,7 @@ KiFlushIpi:
     movl    $0x80B, %ecx                /* the end of the interrupt, MSR_X2APIC_EOI */
     wrmsr
     jmp     4f
-3:  movabsq $KTRAP_APIC_EOI, %rax
+3:  movq    KiApicEoiVa(%rip), %rax
     movl    $0, (%rax)
 4:  testb   $RPL_USER, 32(%rsp)
     jz      2f
@@ -328,7 +328,7 @@ KiGenericIpi:
     movl    $0x80B, %ecx                /* the end of the interrupt, MSR_X2APIC_EOI */
     wrmsr
     jmp     4f
-3:  movabsq $KTRAP_APIC_EOI, %rax
+3:  movq    KiApicEoiVa(%rip), %rax
     movl    $0, (%rax)
 4:  popq    %rdx
     popq    %rcx
@@ -911,7 +911,7 @@ KiTrapCommon:
     movl    $0x80B, %ecx                /* MSR_X2APIC_EOI */
     wrmsr
     jmp     4f
-3:  movabsq $KTRAP_APIC_EOI, %rax
+3:  movq    KiApicEoiVa(%rip), %rax
     movl    $0, (%rax)
 4:  testb   $RPL_USER, KTRAP_CS(%rbx)
     jz      2f
