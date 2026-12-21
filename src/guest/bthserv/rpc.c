@@ -76,11 +76,175 @@ static void authenticate(void *client)
         RpcRaiseException(ERROR_ACCESS_DENIED);
 }
 
-/* the radio the calls go to. mime has no bluetooth radio, so there is none to open and every call that needs it ends
- * as on a windows machine without one, with ERROR_INVALID_HANDLE. */
+static ULONGLONG g_next_sdp_handle = 0x10001ull;
+
+static BOOL reg_read_dword(HKEY key, PCWSTR name, DWORD *out)
+{
+  DWORD sz = sizeof(*out);
+  DWORD type = 0;
+  return RegQueryValueExW(
+           key, name, nullptr, &type, (BYTE *)out, &sz) == 0 &&
+         type == REG_DWORD && sz >= sizeof(*out);
+}
+
+static BOOL reg_read_qword(HKEY key, PCWSTR name, ULONGLONG *out)
+{
+  DWORD sz = sizeof(*out);
+  DWORD type = 0;
+  return RegQueryValueExW(
+           key, name, nullptr, &type, (BYTE *)out, &sz) == 0 &&
+         (type == REG_QWORD || type == REG_BINARY) && sz >= sizeof(*out);
+}
+
+static BOOL reg_read_name(HKEY key, PCWSTR name, WCHAR out[248])
+{
+  BYTE buf[512] = {};
+  DWORD sz = sizeof(buf) - 2;
+  DWORD type = 0;
+  if (RegQueryValueExW(key, name, nullptr, &type, buf, &sz) != 0 || !sz) {
+    return FALSE;
+  }
+  if (type == REG_SZ || type == REG_EXPAND_SZ) {
+    DWORD chars = sz / sizeof(WCHAR);
+    if (chars >= 248) {
+      chars = 247;
+    }
+    memcpy(out, buf, chars * sizeof(WCHAR));
+    out[chars] = 0;
+    return out[0] != 0;
+  }
+  if (type == REG_BINARY) {
+    DWORD n = 0;
+    for (; n < sz && n < 247 && buf[n]; n++) {
+      out[n] = (WCHAR)buf[n];
+    }
+    out[n] = 0;
+    return n > 0;
+  }
+  return FALSE;
+}
+
+static BOOL bth_radio_present(void)
+{
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE, PARAMETERS, 0, KEY_QUERY_VALUE, &key) != 0) {
+    return FALSE;
+  }
+  DWORD present = 0;
+  BOOL ok = reg_read_dword(key, L"LocalRadioPresent", &present) && present != 0;
+  RegCloseKey(key);
+  return ok;
+}
+
+static BOOL bth_local_radio_info(BTHSERV_DEVICE_INFO *info)
+{
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE, PARAMETERS, 0, KEY_QUERY_VALUE, &key) != 0) {
+    return FALSE;
+  }
+  DWORD present = 0;
+  if (!reg_read_dword(key, L"LocalRadioPresent", &present) || !present) {
+    RegCloseKey(key);
+    return FALSE;
+  }
+  memset(info, 0, sizeof(*info));
+  info->dwSize = DEVICE_INFO_SIZE;
+  reg_read_qword(key, L"LocalRadioAddress", &info->Address);
+  DWORD cod = 0;
+  if (reg_read_dword(key, L"LocalRadioClassOfDevice", &cod)) {
+    info->ulClassofDevice = cod;
+  }
+  info->fConnected = TRUE;
+  info->fRemembered = TRUE;
+  info->fAuthenticated = TRUE;
+  reg_read_name(key, L"LocalRadioName", info->szName);
+  RegCloseKey(key);
+  return TRUE;
+}
+
+static ULONGLONG bth_parse_hex(const WCHAR *s)
+{
+  ULONGLONG v = 0;
+  for (ULONG i = 0; s[i]; i++) {
+    WCHAR c = s[i];
+    ULONG d = 0;
+    if (c >= L'0' && c <= L'9') {
+      d = (ULONG)(c - L'0');
+    }
+    else if (c >= L'a' && c <= L'f') {
+      d = (ULONG)(c - L'a' + 10);
+    }
+    else if (c >= L'A' && c <= L'F') {
+      d = (ULONG)(c - L'A' + 10);
+    }
+    else {
+      return 0;
+    }
+    v = (v << 4) | d;
+  }
+  return v;
+}
+
+static ULONG bth_load_devices(BTHSERV_DEVICE_INFO *out, ULONG cap)
+{
+  HKEY root = nullptr;
+  if (RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE, PARAMETERS L"\\Devices", 0, KEY_READ, &root) != 0) {
+    return 0;
+  }
+  ULONG count = 0;
+  for (DWORD idx = 0; count < cap; idx++) {
+    WCHAR sub[64] = {};
+    DWORD len = RTL_NUMBER_OF(sub);
+    if (RegEnumKeyExW(
+          root, idx, sub, &len, nullptr, nullptr, nullptr, nullptr) != 0) {
+      break;
+    }
+    HKEY dk = nullptr;
+    if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE, &dk) != 0) {
+      continue;
+    }
+    BTHSERV_DEVICE_INFO *d = &out[count];
+    memset(d, 0, sizeof(*d));
+    d->dwSize = DEVICE_INFO_SIZE;
+    ULONGLONG addr = 0;
+    if (!reg_read_qword(dk, L"Address", &addr)) {
+      addr = bth_parse_hex(sub);
+    }
+    d->Address = addr & 0x0000FFFFFFFFFFFFull;
+    DWORD v = 0;
+    if (reg_read_dword(dk, L"COD", &v)) {
+      d->ulClassofDevice = v;
+    }
+    if (reg_read_dword(dk, L"Connected", &v)) {
+      d->fConnected = v != 0;
+    }
+    if (reg_read_dword(dk, L"Remembered", &v)) {
+      d->fRemembered = v != 0;
+    }
+    else {
+      d->fRemembered = TRUE;
+    }
+    if (reg_read_dword(dk, L"Authenticated", &v)) {
+      d->fAuthenticated = v != 0;
+    }
+    if (!reg_read_name(dk, L"FriendlyName", d->szName)) {
+      reg_read_name(dk, L"Name", d->szName);
+    }
+    RegCloseKey(dk);
+    if (d->Address) {
+      count++;
+    }
+  }
+  RegCloseKey(root);
+  return count;
+}
+
 static DWORD radio_call(void)
 {
-    return ERROR_INVALID_HANDLE;
+  return bth_radio_present() ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 
 error_status_t WINAPI BthServ_Open_s(handle_t h, BTHSERV_HANDLE *client, long *result, BTHSERV_CLIENT_ID id)
@@ -258,35 +422,102 @@ error_status_t WINAPI BthServ_GetAuthRequest_s(BTHSERV_HANDLE client, long *resu
 error_status_t WINAPI BthServ_GetDeviceInfo_s(BTHSERV_HANDLE client, long *result, BTHSERV_QUERY_TYPE type,
                                               unsigned long long *address, BTHSERV_DEVICE_INFO *info)
 {
-    authenticate(client);
-    if ((ULONG)type > BthServQueryRemote)
-        *result = hresult(ERROR_BAD_ARGUMENTS);
-    else if (info->dwSize != DEVICE_INFO_SIZE)
-        *result = hresult(ERROR_PRODUCT_VERSION_);
-    else
-        *result = hresult(radio_call());
+  authenticate(client);
+  if ((ULONG)type > BthServQueryRemote) {
+    *result = hresult(ERROR_BAD_ARGUMENTS);
     return RPC_S_OK;
+  }
+  if (info->dwSize != DEVICE_INFO_SIZE) {
+    *result = hresult(ERROR_PRODUCT_VERSION_);
+    return RPC_S_OK;
+  }
+  if (!bth_radio_present()) {
+    *result = hresult(ERROR_INVALID_HANDLE);
+    return RPC_S_OK;
+  }
+  if (type == BthServQueryLocal) {
+    *result = bth_local_radio_info(info) ? 0 : hresult(ERROR_INVALID_HANDLE);
+    return RPC_S_OK;
+  }
+  BTHSERV_DEVICE_INFO devs[32];
+  ULONG count = bth_load_devices(devs, RTL_NUMBER_OF(devs));
+  ULONGLONG want = address ? (*address & 0x0000FFFFFFFFFFFFull) : 0;
+  for (ULONG i = 0; i < count; i++) {
+    if (devs[i].Address == want) {
+      *info = devs[i];
+      *result = 0;
+      return RPC_S_OK;
+    }
+  }
+  *result = hresult(ERROR_NOT_FOUND);
+  return RPC_S_OK;
 }
 
 error_status_t WINAPI BthServ_SetDeviceName_s(BTHSERV_HANDLE client, long *result, unsigned long long *address,
                                               unsigned short (*name)[248])
 {
-    authenticate(client);
-    *result = hresult(radio_call());
+  authenticate(client);
+  if (!bth_radio_present()) {
+    *result = hresult(ERROR_INVALID_HANDLE);
     return RPC_S_OK;
+  }
+  if (!address || !name) {
+    *result = hresult(ERROR_INVALID_PARAMETER);
+    return RPC_S_OK;
+  }
+  WCHAR path[160];
+  _snwprintf(
+    path, RTL_NUMBER_OF(path), PARAMETERS L"\\Devices\\%012llX",
+    *address & 0xFFFFFFFFFFFFull);
+  HKEY key = nullptr;
+  DWORD err = RegOpenKeyExW(
+    HKEY_LOCAL_MACHINE, path, 0, KEY_SET_VALUE, &key);
+  if (!err && key) {
+    WCHAR wide[248] = {};
+    ULONG len = 0;
+    while (len < 247 && (*name)[len]) {
+      wide[len] = (*name)[len];
+      len++;
+    }
+    wide[len] = 0;
+    err = RegSetValueExW(
+      key, L"FriendlyName", 0, REG_SZ, (const BYTE *)wide,
+      (len + 1) * sizeof(WCHAR));
+    RegCloseKey(key);
+  }
+  else {
+    err = ERROR_NOT_FOUND;
+  }
+  *result = hresult(err);
+  return RPC_S_OK;
 }
 
-/* an inquiry is asked of the radio first, then the list of its devices is read, sized by a first call. */
 error_status_t WINAPI BthServ_GetDeviceList_s(BTHSERV_HANDLE client, long *result, long inquire, char timeout,
                                               unsigned long size, byte *devices, unsigned long *needed)
 {
-    authenticate(client);
-    *needed = 0;
-    if (inquire && !timeout)
-        *result = hresult(ERROR_BAD_ARGUMENTS);
-    else
-        *result = hresult(radio_call());
+  authenticate(client);
+  *needed = 0;
+  if (inquire && !timeout) {
+    *result = hresult(ERROR_BAD_ARGUMENTS);
     return RPC_S_OK;
+  }
+  if (!bth_radio_present()) {
+    *result = hresult(ERROR_INVALID_HANDLE);
+    return RPC_S_OK;
+  }
+  BTHSERV_DEVICE_INFO devs[32];
+  ULONG count = bth_load_devices(devs, RTL_NUMBER_OF(devs));
+  ULONG total = count * (ULONG)sizeof(BTHSERV_DEVICE_INFO);
+  *needed = total;
+  if (total > size) {
+    *result = hresult(ERROR_MORE_DATA);
+    return RPC_S_OK;
+  }
+  if (devices && total) {
+    memcpy(devices, devs, total);
+  }
+  *result = 0;
+  return RPC_S_OK;
 }
 
 /* the size in bytes of the data element at p, header included, or 0 when it does not fit in the size left. */
@@ -386,22 +617,40 @@ error_status_t WINAPI BthServ_GetSdpRecord_s(BTHSERV_HANDLE client, long *result
                                              BTHSERV_QUERY_TYPE kind, BTHSERV_QUERY_TYPE type, unsigned long size,
                                              byte *records, unsigned long *needed)
 {
-    authenticate(client);
-    *needed = 0;
-    if (kind || (ULONG)type > BthServQueryAny)
-        *result = hresult(ERROR_BAD_ARGUMENTS);
-    else
-        *result = hresult(radio_call());
+  authenticate(client);
+  *needed = 0;
+  if (kind || (ULONG)type > BthServQueryAny) {
+    *result = hresult(ERROR_BAD_ARGUMENTS);
     return RPC_S_OK;
+  }
+  if (!bth_radio_present()) {
+    *result = hresult(ERROR_INVALID_HANDLE);
+    return RPC_S_OK;
+  }
+  *result = hresult(ERROR_NOT_FOUND);
+  return RPC_S_OK;
 }
 
-/* a record the radio took is listed for the caller, and goes with it. without a radio none is taken. */
 static DWORD set_record(CLIENT *c, unsigned long size, const byte *record, unsigned long long *handle)
 {
-    *handle = 0;
-    if (!record || !size)
-        return ERROR_BAD_ARGUMENTS;
-    return radio_call();
+  *handle = 0;
+  if (!record || !size) {
+    return ERROR_BAD_ARGUMENTS;
+  }
+  if (!bth_radio_present()) {
+    return ERROR_INVALID_HANDLE;
+  }
+  RECORD *r = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, sizeof(*r));
+  if (!r) {
+    return ERROR_OUTOFMEMORY;
+  }
+  EnterCriticalSection(&g_lock);
+  r->Handle = g_next_sdp_handle++;
+  r->Next = c->Records;
+  c->Records = r;
+  *handle = r->Handle;
+  LeaveCriticalSection(&g_lock);
+  return ERROR_SUCCESS;
 }
 
 error_status_t WINAPI BthServ_SetSdpRecord_s(BTHSERV_HANDLE client, long *result, unsigned long size, byte *record,
@@ -416,13 +665,15 @@ error_status_t WINAPI BthServ_SetSdpRecordWithInfo_s(BTHSERV_HANDLE client, long
                                                      unsigned long options, unsigned long flags, unsigned long size,
                                                      byte *record, unsigned long long *handle)
 {
-    authenticate(client);
-    *handle = 0;
-    if (size >= 0xFFFFFFF0)
-        *result = hresult(ERROR_ARITHMETIC_OVERFLOW);
-    else
-        *result = hresult(radio_call());
-    return RPC_S_OK;
+  authenticate(client);
+  *handle = 0;
+  if (size >= 0xFFFFFFF0) {
+    *result = hresult(ERROR_ARITHMETIC_OVERFLOW);
+  }
+  else {
+    *result = hresult(set_record(client, size, record, handle));
+  }
+  return RPC_S_OK;
 }
 
 error_status_t WINAPI BthServ_RemoveSdpRecord_s(BTHSERV_HANDLE client, long *result, unsigned long long handle)

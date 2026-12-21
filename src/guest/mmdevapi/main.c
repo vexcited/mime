@@ -72,7 +72,7 @@ typedef struct DEVICE {
     BOOL present;
     BOOL announced; /* the notification clients were told of it. */
     GUID guid;
-    UINT32 rate, channels, bits, valid_bits, form;
+    UINT32 rate, channels, bits, valid_bits, form, bus;
     DWORD channel_mask;
     BOOL is_float;
     WCHAR id[56];
@@ -187,8 +187,17 @@ static HRESULT STDMETHODCALLTYPE store_get_value(void *This, REFPROPERTYKEY key,
         text = d->name;
     else if (IsEqualGUID(&key->fmtid, &FMTID_Device) && key->pid == 2)
         text = d->port;
-    else if (IsEqualGUID(&key->fmtid, &FMTID_Device) && key->pid == 24)
+    else if (IsEqualGUID(&key->fmtid, &FMTID_Device) && key->pid == 24) {
+      if (d->bus == MIME_AUDIO_BUS_USB) {
+        text = L"USB";
+      }
+      else if (d->bus == MIME_AUDIO_BUS_BLUETOOTH) {
+        text = L"BTHENUM";
+      }
+      else {
         text = L"HDAUDIO";
+      }
+    }
     else if (IsEqualGUID(&key->fmtid, &FMTID_DeviceInterface) && key->pid == 2)
         text = d->adapter;
     if (text) {
@@ -295,6 +304,7 @@ static UINT list_devices(BOOL capture, DEVICE **listed)
         d->valid_bits = all[i].valid_bits;
         d->channel_mask = all[i].channel_mask;
         d->form = all[i].form;
+        d->bus = all[i].bus;
         d->is_float = all[i].is_float;
         lstrcpynW(d->name, all[i].name, RTL_NUMBER_OF(d->name));
         lstrcpynW(d->adapter, all[i].adapter, RTL_NUMBER_OF(d->adapter));

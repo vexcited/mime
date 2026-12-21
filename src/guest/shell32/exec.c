@@ -7,6 +7,7 @@
  * type nobody handles.
  */
 #include "shell32_private.h"
+#include <mime/elevate.h>
 #include <mime/feature.h>
 
 /* ShellExecute's success value, as on windows. */
@@ -194,55 +195,44 @@ static LPWSTR build_command(LPCWSTR template, LPCWSTR file, LPCWSTR parameters)
     return command;
 }
 
-/*
- * elevated processes come from the services.exe broker through advapi32. it never prompts: the machine has no
- * consent interface and its policy is to approve.
- */
-typedef DWORD(WINAPI *LAUNCH_ELEVATED)(LPCWSTR application, LPCWSTR command, LPCWSTR directory, DWORD flags,
-                                       const STARTUPINFOW *startup, PROCESS_INFORMATION *info, DWORD *kind);
-
-static BOOL run_elevated(LPCWSTR application, LPWSTR command, LPCWSTR directory, DWORD flags, STARTUPINFOW *startup,
-                         PROCESS_INFORMATION *process)
+static BOOL run(LPCWSTR application, LPWSTR command, LPCWSTR directory,
+                int show, SHELLEXECUTEINFOW *info, BOOL elevate)
 {
-    HMODULE advapi32 = LoadLibraryW(L"advapi32.dll");
-    LAUNCH_ELEVATED launch = advapi32 ? (LAUNCH_ELEVATED)GetProcAddress(advapi32, "LaunchElevated") : nullptr;
-    if (!launch) {
-        SetLastError(ERROR_ELEVATION_REQUIRED);
-        return FALSE;
+  STARTUPINFOW startup = {sizeof(startup)};
+  PROCESS_INFORMATION process;
+  startup.dwFlags = STARTF_USESHOWWINDOW;
+  startup.wShowWindow = (WORD)show;
+
+  if (directory && !directory[0]) {
+    directory = nullptr;
+  }
+
+  if (!elevate && !CreateProcessW(application, command, nullptr, nullptr,
+        FALSE, 0, nullptr, directory, &startup, &process)) {
+    if (GetLastError() != ERROR_ELEVATION_REQUIRED) {
+      return FALSE;
     }
-    DWORD error = launch(application, command, directory, flags, startup, process, nullptr);
-    if (error)
-        SetLastError(error);
-    return !error;
-}
+    elevate = TRUE;
+  }
 
-/*
- * runs with this process's token, or elevated for runas. like on windows, a program whose manifest needs more than
- * the token has fails CreateProcess with ERROR_ELEVATION_REQUIRED and is then started through the broker.
- */
-static BOOL run(LPCWSTR application, LPWSTR command, LPCWSTR directory, int show, SHELLEXECUTEINFOW *info, BOOL elevate)
-{
-    STARTUPINFOW startup = {sizeof(startup)};
-    PROCESS_INFORMATION process;
-    startup.dwFlags = STARTF_USESHOWWINDOW;
-    startup.wShowWindow = (WORD)show;
-    /* an empty directory is no directory to the shell, while CreateProcess refuses one. */
-    if (directory && !directory[0])
-        directory = nullptr;
-    BOOL started = !elevate && CreateProcessW(application, command, nullptr, nullptr, FALSE, 0, nullptr, directory,
-                                              &startup, &process);
-    /* an elevated console program gets a console of its own, unless the caller asks to share its console. */
-    if (!started && (elevate || GetLastError() == ERROR_ELEVATION_REQUIRED))
-        started = run_elevated(application, command, directory,
-                               (info->fMask & SEE_MASK_NO_CONSOLE) ? 0 : CREATE_NEW_CONSOLE, &startup, &process);
-    if (!started)
-        return FALSE;
-    CloseHandle(process.hThread);
-    if (info->fMask & SEE_MASK_NOCLOSEPROCESS)
-        info->hProcess = process.hProcess;
-    else
-        CloseHandle(process.hProcess);
-    return TRUE;
+  if (elevate) {
+    DWORD flags = info->fMask & SEE_MASK_NO_CONSOLE ? 0 : CREATE_NEW_CONSOLE;
+    DWORD error = MimeLaunchElevated(
+      application, command, directory, flags, &startup, &process, nullptr);
+    if (error) {
+      SetLastError(error);
+      return FALSE;
+    }
+  }
+
+  CloseHandle(process.hThread);
+  if (info->fMask & SEE_MASK_NOCLOSEPROCESS) {
+    info->hProcess = process.hProcess;
+  }
+  else {
+    CloseHandle(process.hProcess);
+  }
+  return TRUE;
 }
 
 static BOOL fail(SHELLEXECUTEINFOW *info, DWORD error)

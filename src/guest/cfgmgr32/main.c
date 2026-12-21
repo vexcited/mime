@@ -870,6 +870,11 @@ static const DEVPROPKEY g_pk_driver = {
    {0x80u, 0x20u, 0x67u, 0xD1u, 0x46u, 0xA8u, 0x50u, 0xE0u}},
   11u,
 };
+static const DEVPROPKEY g_pk_pdo_name = {
+  {0xA45C254Eu, 0xDF1Cu, 0x4EFDu,
+   {0x80u, 0x20u, 0x67u, 0xD1u, 0x46u, 0xA8u, 0x50u, 0xE0u}},
+  16u,
+};
 static const DEVPROPKEY g_pk_bus_number = {
   {0xA45C254Eu, 0xDF1Cu, 0x4EFDu,
    {0x80u, 0x20u, 0x67u, 0xD1u, 0x46u, 0xA8u, 0x50u, 0xE0u}},
@@ -884,6 +889,11 @@ static const DEVPROPKEY g_pk_address = {
   {0xA45C254Eu, 0xDF1Cu, 0x4EFDu,
    {0x80u, 0x20u, 0x67u, 0xD1u, 0x46u, 0xA8u, 0x50u, 0xE0u}},
   30u,
+};
+static const DEVPROPKEY g_pk_location_paths = {
+  {0xA45C254Eu, 0xDF1Cu, 0x4EFDu,
+   {0x80u, 0x20u, 0x67u, 0xD1u, 0x46u, 0xA8u, 0x50u, 0xE0u}},
+  37u,
 };
 static const DEVPROPKEY g_pk_driver_date = {
   {0xA8B865DDu, 0x2E3Du, 0x4094u,
@@ -1170,6 +1180,237 @@ static CONFIGRET query_hid_interface_prop(
   }
 }
 
+static void append_loc_seg(WCHAR *dst, ULONG cap, PCWSTR seg)
+{
+  ULONG cur = (ULONG)lstrlenW(dst);
+  ULONG add = (ULONG)lstrlenW(seg);
+  ULONG sep = cur ? 1u : 0u;
+  if (cur + sep + add + 1u > cap) {
+    return;
+  }
+  if (sep) {
+    dst[cur++] = L'#';
+  }
+  memcpy(dst + cur, seg, (add + 1u) * sizeof(WCHAR));
+}
+
+static void read_node_bdf(PCWSTR id, ULONG *bus, ULONG *dev, ULONG *fn)
+{
+  *bus = 0;
+  *dev = 0;
+  *fn = 0;
+  HKEY ek = open_enum(id, KEY_READ);
+  if (!ek) {
+    return;
+  }
+  ULONG val = 0;
+  DWORD bytes = sizeof(val), reg_type = 0;
+  BOOL have_addr = FALSE;
+  if (RegQueryValueExW(
+        ek, L"BusNumber", nullptr, &reg_type, (BYTE *)&val, &bytes) == 0 &&
+      reg_type == REG_DWORD) {
+    *bus = val;
+  }
+  bytes = sizeof(val);
+  if (RegQueryValueExW(
+        ek, L"Address", nullptr, &reg_type, (BYTE *)&val, &bytes) == 0 &&
+      reg_type == REG_DWORD) {
+    *dev = (val >> 16) & 0xFFFFu;
+    *fn = val & 0xFFFFu;
+    have_addr = TRUE;
+  }
+  if (!have_addr) {
+    WCHAR loc[256] = {};
+    bytes = sizeof(loc) - sizeof(WCHAR);
+    if (RegQueryValueExW(
+          ek, L"LocationInformation", nullptr, &reg_type,
+          (BYTE *)loc, &bytes) == 0 && reg_type == REG_SZ) {
+      parse_uint_after(loc, L"PCI bus ", bus);
+      parse_uint_after(loc, L"device ", dev);
+      parse_uint_after(loc, L"function ", fn);
+    }
+  }
+  RegCloseKey(ek);
+}
+
+static CONFIGRET query_location_paths(
+  DEVINST devinst, PCWSTR id, DEVPROPTYPE *type, PBYTE buffer, PULONG size)
+{
+  HKEY ek = open_enum(id, KEY_READ);
+  if (ek) {
+    WCHAR raw[1024] = {};
+    DWORD bytes = sizeof(raw) - 2 * sizeof(WCHAR), reg_type = 0;
+    LSTATUS st = RegQueryValueExW(
+      ek, L"LocationPaths", nullptr, &reg_type, (BYTE *)raw, &bytes);
+    RegCloseKey(ek);
+    if (st == ERROR_SUCCESS && bytes >= sizeof(WCHAR)) {
+      if (reg_type == REG_MULTI_SZ) {
+        return put(DEVPROP_TYPE_STRING_LIST, raw, bytes, type, buffer, size);
+      }
+      if (reg_type == REG_SZ && raw[0]) {
+        ULONG chars = (ULONG)lstrlenW(raw);
+        raw[chars] = 0;
+        raw[chars + 1] = 0;
+        return put(
+          DEVPROP_TYPE_STRING_LIST, raw, (chars + 2u) * sizeof(WCHAR),
+          type, buffer, size);
+      }
+    }
+  }
+
+  DEVINST chain[16];
+  ULONG depth = 0;
+  DEVINST cur = devinst;
+  while (cur && depth < RTL_NUMBER_OF(chain)) {
+    PCWSTR cid = id_of(cur);
+    if (!cid || is_root(cid)) {
+      break;
+    }
+    BOOL seen = FALSE;
+    for (ULONG j = 0; j < depth; j++) {
+      if (chain[j] == cur) {
+        seen = TRUE;
+        break;
+      }
+    }
+    if (seen) {
+      break;
+    }
+    chain[depth++] = cur;
+    DEVINST parent = 0;
+    if (CM_Get_Parent(&parent, cur, 0) != CR_SUCCESS || parent == cur) {
+      break;
+    }
+    cur = parent;
+  }
+
+  WCHAR pci_path[512] = {};
+  WCHAR acpi_path[512] = {};
+  for (ULONG i = depth; i > 0; i--) {
+    PCWSTR cid = id_of(chain[i - 1]);
+    if (!cid) {
+      continue;
+    }
+    if (!_wcsnicmp(cid, L"ACPI\\", 5)) {
+      WCHAR hid[64] = {};
+      PCWSTR p = cid + 5;
+      ULONG n = 0;
+      while (p[n] && p[n] != L'\\' && n + 1 < RTL_NUMBER_OF(hid)) {
+        hid[n] = p[n];
+        n++;
+      }
+      hid[n] = 0;
+      if (!_wcsicmp(hid, L"PNP0A08") || !_wcsicmp(hid, L"PNP0A03")) {
+        ULONG bus = 0, dev = 0, fn = 0;
+        read_node_bdf(cid, &bus, &dev, &fn);
+        WCHAR seg[32];
+        _snwprintf(seg, RTL_NUMBER_OF(seg), L"PCIROOT(%lX)", bus);
+        seg[RTL_NUMBER_OF(seg) - 1] = 0;
+        append_loc_seg(pci_path, RTL_NUMBER_OF(pci_path), seg);
+        if (!acpi_path[0]) {
+          append_loc_seg(acpi_path, RTL_NUMBER_OF(acpi_path), L"ACPI(_SB_)");
+        }
+        append_loc_seg(acpi_path, RTL_NUMBER_OF(acpi_path), L"ACPI(PCI0)");
+      }
+      else if (hid[0]) {
+        WCHAR seg[80];
+        if (!acpi_path[0]) {
+          append_loc_seg(acpi_path, RTL_NUMBER_OF(acpi_path), L"ACPI(_SB_)");
+        }
+        _snwprintf(seg, RTL_NUMBER_OF(seg), L"ACPI(%ls)", hid);
+        seg[RTL_NUMBER_OF(seg) - 1] = 0;
+        append_loc_seg(acpi_path, RTL_NUMBER_OF(acpi_path), seg);
+      }
+    }
+    else if (!_wcsnicmp(cid, L"PCI\\", 4)) {
+      ULONG bus = 0, dev = 0, fn = 0;
+      read_node_bdf(cid, &bus, &dev, &fn);
+      if (!pci_path[0]) {
+        append_loc_seg(pci_path, RTL_NUMBER_OF(pci_path), L"PCIROOT(0)");
+      }
+      if (!acpi_path[0]) {
+        append_loc_seg(acpi_path, RTL_NUMBER_OF(acpi_path), L"ACPI(_SB_)");
+        append_loc_seg(acpi_path, RTL_NUMBER_OF(acpi_path), L"ACPI(PCI0)");
+      }
+      WCHAR seg[32];
+      _snwprintf(
+        seg, RTL_NUMBER_OF(seg), L"PCI(%02lX%02lX)",
+        dev & 0xFFu, fn & 0xFFu);
+      seg[RTL_NUMBER_OF(seg) - 1] = 0;
+      append_loc_seg(pci_path, RTL_NUMBER_OF(pci_path), seg);
+      append_loc_seg(acpi_path, RTL_NUMBER_OF(acpi_path), seg);
+    }
+    else if (!_wcsnicmp(cid, L"USB\\ROOT_HUB", 12)) {
+      if (pci_path[0]) {
+        append_loc_seg(pci_path, RTL_NUMBER_OF(pci_path), L"USBROOT(0)");
+      }
+      if (acpi_path[0]) {
+        append_loc_seg(acpi_path, RTL_NUMBER_OF(acpi_path), L"USBROOT(0)");
+      }
+    }
+    else if (!_wcsnicmp(cid, L"USB\\", 4)) {
+      USHORT mi = 0;
+      WCHAR seg[32];
+      if (parse_hex16_after(cid, L"MI_", &mi)) {
+        _snwprintf(seg, RTL_NUMBER_OF(seg), L"USBMI(%u)", (UINT)mi);
+      }
+      else {
+        ULONG port = 1;
+        HKEY uk = open_enum(cid, KEY_READ);
+        if (uk) {
+          WCHAR loc[256] = {};
+          DWORD bytes = sizeof(loc) - sizeof(WCHAR), reg_type = 0;
+          if (RegQueryValueExW(
+                uk, L"LocationInformation", nullptr, &reg_type,
+                (BYTE *)loc, &bytes) == 0 && reg_type == REG_SZ) {
+            parse_uint_after(loc, L"Port_#", &port);
+          }
+          RegCloseKey(uk);
+        }
+        _snwprintf(seg, RTL_NUMBER_OF(seg), L"USB(%lu)", port);
+      }
+      seg[RTL_NUMBER_OF(seg) - 1] = 0;
+      if (pci_path[0]) {
+        append_loc_seg(pci_path, RTL_NUMBER_OF(pci_path), seg);
+      }
+      if (acpi_path[0]) {
+        append_loc_seg(acpi_path, RTL_NUMBER_OF(acpi_path), seg);
+      }
+    }
+    else if (!_wcsnicmp(cid, L"SCSI\\", 5)) {
+      if (pci_path[0]) {
+        append_loc_seg(pci_path, RTL_NUMBER_OF(pci_path), L"SCSI(P00T00L00)");
+      }
+      if (acpi_path[0]) {
+        append_loc_seg(acpi_path, RTL_NUMBER_OF(acpi_path), L"SCSI(P00T00L00)");
+      }
+    }
+  }
+
+  WCHAR list[1024] = {};
+  ULONG pos = 0;
+  if (pci_path[0]) {
+    ULONG n = (ULONG)lstrlenW(pci_path) + 1u;
+    if (pos + n + 1u <= RTL_NUMBER_OF(list)) {
+      memcpy(list + pos, pci_path, n * sizeof(WCHAR));
+      pos += n;
+    }
+  }
+  if (acpi_path[0] && lstrcmpiW(pci_path, acpi_path) != 0) {
+    ULONG n = (ULONG)lstrlenW(acpi_path) + 1u;
+    if (pos + n + 1u <= RTL_NUMBER_OF(list)) {
+      memcpy(list + pos, acpi_path, n * sizeof(WCHAR));
+      pos += n;
+    }
+  }
+  if (!pos) {
+    return CR_NO_SUCH_VALUE;
+  }
+  list[pos++] = 0;
+  return put(
+    DEVPROP_TYPE_STRING_LIST, list, pos * sizeof(WCHAR), type, buffer, size);
+}
+
 CMAPI CONFIGRET WINAPI CM_Get_DevNode_PropertyW(DEVINST devinst, const DEVPROPKEY *key, DEVPROPTYPE *type,
                                                 PBYTE buffer, PULONG size, ULONG flags)
 {
@@ -1199,6 +1440,7 @@ CMAPI CONFIGRET WINAPI CM_Get_DevNode_PropertyW(DEVINST devinst, const DEVPROPKE
         {&g_pk_driver, CM_DRP_DRIVER},
         {&DEVPKEY_Device_Manufacturer, CM_DRP_MFG},          {&DEVPKEY_Device_FriendlyName, CM_DRP_FRIENDLYNAME},
         {&DEVPKEY_Device_LocationInfo, CM_DRP_LOCATION_INFORMATION},
+        {&g_pk_pdo_name, CM_DRP_PHYSICAL_DEVICE_OBJECT_NAME},
         {&g_pk_enumerator, CM_DRP_ENUMERATOR_NAME},
         {&DEVPKEY_Device_BusReportedDeviceDesc, CM_DRP_DEVICEDESC},
         {&DEVPKEY_NAME, CM_DRP_FRIENDLYNAME},
@@ -1374,6 +1616,9 @@ CMAPI CONFIGRET WINAPI CM_Get_DevNode_PropertyW(DEVINST devinst, const DEVPROPKE
         }
       }
       return CR_NO_SUCH_VALUE;
+    }
+    if (key_is(key, &g_pk_location_paths)) {
+      return query_location_paths(devinst, id, type, buffer, size);
     }
     if (key_is(key, &g_pk_phys_location)) {
       HKEY ek = open_enum(id, KEY_READ);

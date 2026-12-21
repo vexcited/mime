@@ -8,7 +8,14 @@
  */
 #include "ntdll_private.h"
 
-#define HEAP_SIGNATURE 0x50414548u /* "HEAP" */
+#define HEAP_SIGNATURE 0x50414548u
+#define HEAP_SEGMENT_SIGNATURE 0xFFEEFFEEu
+#define HEAP_TAIL_CHECKING_ENABLED 0x00000020u
+#define HEAP_FREE_CHECKING_ENABLED 0x00000040u
+#define HEAP_VALIDATE_PARAMETERS_ENABLED 0x40000000u
+#define FLG_HEAP_ENABLE_TAIL_CHECK 0x00000010u
+#define FLG_HEAP_ENABLE_FREE_CHECK 0x00000020u
+#define FLG_HEAP_VALIDATE_PARAMETERS 0x00000040u
 #define HEAP_GRANULE 16
 #define HEAP_SEGMENT_SIZE (1u << 20)
 #define HEAP_LARGE_THRESHOLD (HEAP_SEGMENT_SIZE / 2)
@@ -59,17 +66,45 @@ typedef struct HEAP_LARGE {
 MIME_STATIC_ASSERT(sizeof(HEAP_LARGE) % HEAP_GRANULE == 0, "HEAP_LARGE");
 
 typedef struct HEAP {
-    ULONG Signature;
-    ULONG Flags;
-    RTL_CRITICAL_SECTION Lock;
-    LIST_ENTRY Segments;
-    LIST_ENTRY LargeBlocks;
-    HEAP_BLOCK *Bins[HEAP_BINS];
-    ULONG64 BinMask[(HEAP_BINS + 63) / 64];
-    BOOLEAN Growable;
-    BOOLEAN External; /* memory supplied by the caller */
-    SIZE_T TotalSegments;
+  ULONG_PTR Entry[2];
+  ULONG SegmentSignature;
+  ULONG SegmentFlags;
+  LIST_ENTRY SegmentListEntry;
+  PVOID Heap;
+  PVOID BaseAddress;
+  ULONG NumberOfPages;
+  PVOID FirstEntry;
+  PVOID LastValidEntry;
+  ULONG NumberOfUnCommittedPages;
+  ULONG NumberOfUnCommittedRanges;
+  USHORT SegmentAllocatorBackTraceIndex;
+  USHORT Reserved;
+  LIST_ENTRY UCRSegmentList;
+  ULONG Flags;
+  ULONG ForceFlags;
+  ULONG Signature;
+  RTL_CRITICAL_SECTION Lock;
+  LIST_ENTRY Segments;
+  LIST_ENTRY LargeBlocks;
+  HEAP_BLOCK *Bins[HEAP_BINS];
+  ULONG64 BinMask[(HEAP_BINS + 63) / 64];
+  BOOLEAN Growable;
+  BOOLEAN External;
+  SIZE_T TotalSegments;
 } HEAP, *PHEAP;
+
+_Static_assert(
+  offsetof(HEAP, SegmentSignature) == (sizeof(PVOID) == 8 ? 0x10 : 0x08),
+  "HEAP.SegmentSignature"
+);
+_Static_assert(
+  offsetof(HEAP, Flags) == (sizeof(PVOID) == 8 ? 0x70 : 0x40),
+  "HEAP.Flags"
+);
+_Static_assert(
+  offsetof(HEAP, ForceFlags) == (sizeof(PVOID) == 8 ? 0x74 : 0x44),
+  "HEAP.ForceFlags"
+);
 
 static PHEAP g_heaps[64];
 static ULONG g_heap_count;
@@ -302,22 +337,43 @@ NTDLL_EXPORT PVOID NTAPI RtlCreateHeap(ULONG flags, PVOID base, SIZE_T reserve, 
     }
     PHEAP heap = base;
     memset(heap, 0, sizeof(*heap));
-    heap->Signature = HEAP_SIGNATURE;
-    heap->Flags = flags;
+    PPEB peb = NtCurrentPeb();
+    ULONG force_flags = 0;
+    if (peb && (peb->NtGlobalFlag & 0x70u)) {
+      if (peb->NtGlobalFlag & FLG_HEAP_ENABLE_TAIL_CHECK) {
+        force_flags |= HEAP_TAIL_CHECKING_ENABLED;
+      }
+      if (peb->NtGlobalFlag & FLG_HEAP_ENABLE_FREE_CHECK) {
+        force_flags |= HEAP_FREE_CHECKING_ENABLED;
+      }
+      if (peb->NtGlobalFlag & FLG_HEAP_VALIDATE_PARAMETERS) {
+        force_flags |= HEAP_VALIDATE_PARAMETERS_ENABLED;
+      }
+    }
+    SIZE_T header =
+      (sizeof(HEAP) + HEAP_GRANULE - 1) & ~(SIZE_T)(HEAP_GRANULE - 1);
+    heap->SegmentSignature = HEAP_SEGMENT_SIGNATURE;
+    InitializeListHead(&heap->SegmentListEntry);
+    heap->Heap = heap;
+    heap->BaseAddress = base;
+    heap->NumberOfPages = (ULONG)(size / 0x1000u);
+    heap->FirstEntry = (PUCHAR)base + header;
+    heap->LastValidEntry = (PUCHAR)base + size;
+    InitializeListHead(&heap->UCRSegmentList);
     heap->Growable = !reserve || (flags & HEAP_GROWABLE);
+    heap->Flags = (flags | (heap->Growable ? HEAP_GROWABLE : 0)) | force_flags;
+    heap->ForceFlags = force_flags;
+    heap->Signature = HEAP_SIGNATURE;
     heap->External = external;
     RtlInitializeCriticalSection(&heap->Lock);
     InitializeListHead(&heap->Segments);
     InitializeListHead(&heap->LargeBlocks);
-    /* the rest of the first region becomes the first segment. */
-    SIZE_T header = (sizeof(HEAP) + HEAP_GRANULE - 1) & ~(SIZE_T)(HEAP_GRANULE - 1);
     if (size > header + sizeof(HEAP_SEGMENT) + 4 * HEAP_GRANULE)
         add_region(heap, (PUCHAR)base + header, size - header, FALSE);
 
     RtlEnterCriticalSection(&g_heap_list_lock);
     if (g_heap_count < RTL_NUMBER_OF(g_heaps))
         g_heaps[g_heap_count++] = heap;
-    PPEB peb = NtCurrentPeb();
     peb->NumberOfHeaps = g_heap_count;
     peb->ProcessHeaps = (PVOID *)g_heaps;
     RtlLeaveCriticalSection(&g_heap_list_lock);
@@ -356,6 +412,7 @@ NTDLL_EXPORT PVOID NTAPI RtlDestroyHeap(PVOID handle)
         e = next;
     }
     RtlDeleteCriticalSection(&heap->Lock);
+    heap->SegmentSignature = 0;
     heap->Signature = 0;
     if (!heap->External) {
         PVOID base = heap;
@@ -685,17 +742,21 @@ NTDLL_EXPORT NTSTATUS NTAPI RtlSetHeapInformation(PVOID heap, ULONG klass, PVOID
     return STATUS_SUCCESS;
 }
 
-NTDLL_EXPORT NTSTATUS NTAPI RtlQueryHeapInformation(PVOID heap, ULONG klass, PVOID info, SIZE_T length,
-                                                    PSIZE_T returned)
+NTDLL_EXPORT NTSTATUS NTAPI RtlQueryHeapInformation(
+  PVOID heap, ULONG klass, PVOID info, SIZE_T length, PSIZE_T returned)
 {
-    /* HeapCompatibilityInformation: report the low fragmentation heap. */
-    if (klass == 0 && length >= sizeof(ULONG)) {
-        *(PULONG)info = 2;
-        if (returned)
-            *returned = sizeof(ULONG);
-        return STATUS_SUCCESS;
-    }
-    return STATUS_INVALID_PARAMETER;
+  (void)heap;
+  if (klass == 0) {
+    if (returned)
+      *returned = sizeof(ULONG);
+    if (length < sizeof(ULONG))
+      return STATUS_BUFFER_TOO_SMALL;
+    if (!info)
+      return STATUS_INVALID_PARAMETER;
+    *(PULONG)info = 2;
+    return STATUS_SUCCESS;
+  }
+  return STATUS_INVALID_PARAMETER;
 }
 
 void LdrpInitializeProcessHeap(void)

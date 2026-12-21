@@ -187,6 +187,7 @@ typedef struct _WLAN_INTERFACE_ENTRY {
   ULONG channel;
   BOOL mfp_negotiated;
   DWORD signal_quality;
+  DWORD wifi_phy_mask;
   DWORD location_privacy_flags;
   DWORD protected_scenario;
   BOOL movement_detector_active;
@@ -679,6 +680,7 @@ static void wlan_sync_ifaces_locked(BOOL force)
       memcpy(e->description, desc, (wcslen(desc) + 1) * sizeof(WCHAR));
       e->state = state;
       e->signal_quality = up ? 85u : 0u;
+      e->wifi_phy_mask = l->WifiPhyMask;
       if (up && !e->channel) {
         e->channel = 36u;
       }
@@ -708,6 +710,7 @@ static void wlan_sync_ifaces_locked(BOOL force)
     e->stored_radio_state = e->radio_sw_state;
     e->channel = up ? 36u : 0u;
     e->signal_quality = up ? 85u : 0u;
+    e->wifi_phy_mask = l->WifiPhyMask;
     seen_slot[slot] = TRUE;
   }
 
@@ -1208,6 +1211,63 @@ DWORD WINAPI WlanLowPrivSetInterface(
   );
 }
 
+static DWORD wlan_fill_phy_types(
+  DWORD phy_mask,
+  DWORD out[64],
+  DWORD *highest_phy
+) {
+  DWORD n = 0;
+  DWORD best = 7u;
+  if (!phy_mask) {
+    out[0] = 4u;
+    out[1] = 6u;
+    out[2] = 7u;
+    if (highest_phy) {
+      *highest_phy = 7u;
+    }
+    return 3u;
+  }
+  if (phy_mask & MIME_AFD_WIFI_PHY_B) {
+    out[n++] = 5u;
+    best = 5u;
+  }
+  if (phy_mask & MIME_AFD_WIFI_PHY_A) {
+    out[n++] = 4u;
+    best = 4u;
+  }
+  if (phy_mask & MIME_AFD_WIFI_PHY_G) {
+    out[n++] = 6u;
+    best = 6u;
+  }
+  if (phy_mask & MIME_AFD_WIFI_PHY_N) {
+    out[n++] = 7u;
+    best = 7u;
+  }
+  if (phy_mask & MIME_AFD_WIFI_PHY_AC) {
+    out[n++] = 8u;
+    best = 8u;
+  }
+  if (phy_mask & MIME_AFD_WIFI_PHY_AX) {
+    out[n++] = 10u;
+    best = 10u;
+  }
+  if (phy_mask & MIME_AFD_WIFI_PHY_BE) {
+    out[n++] = 11u;
+    best = 11u;
+  }
+  if (!n) {
+    out[0] = 4u;
+    out[1] = 6u;
+    out[2] = 7u;
+    n = 3u;
+    best = 7u;
+  }
+  if (highest_phy) {
+    *highest_phy = best;
+  }
+  return n;
+}
+
 DWORD WINAPI WlanGetInterfaceCapability(
   HANDLE client,
   const GUID *interface_guid,
@@ -1235,6 +1295,7 @@ DWORD WINAPI WlanGetInterfaceCapability(
     return ERROR_NOT_FOUND;
   }
 
+  DWORD phy_mask = iface->wifi_phy_mask;
   ReleaseSRWLockShared(&g_wlan_lock);
   WLAN_INTERFACE_CAPABILITY_ *cap =
     WlanAllocateMemory(sizeof(WLAN_INTERFACE_CAPABILITY_));
@@ -1246,10 +1307,8 @@ DWORD WINAPI WlanGetInterfaceCapability(
   cap->bDot11DSupported = TRUE;
   cap->dwMaxDesiredSsidListSize = 16;
   cap->dwMaxDesiredBssidListSize = 16;
-  cap->dwNumberOfSupportedPhys = 3;
-  cap->dot11PhyTypes[0] = 4;
-  cap->dot11PhyTypes[1] = 6;
-  cap->dot11PhyTypes[2] = 7;
+  cap->dwNumberOfSupportedPhys =
+    wlan_fill_phy_types(phy_mask, cap->dot11PhyTypes, nullptr);
   *capability = cap;
   return ERROR_SUCCESS;
 }
@@ -5698,7 +5757,14 @@ DWORD WINAPI WlanHostedNetworkQueryStatus(
   st->HostedNetworkState = g_hosted.state;
   st->IPDeviceID = g_hosted.ip_device_id;
   memcpy(st->wlanHostedNetworkBSSID, g_hosted.bssid, 6);
-  st->dot11PhyType = 7;
+  DWORD phy_mask = 0;
+  if (g_iface_count > 0 && g_ifaces[0].in_use) {
+    phy_mask = g_ifaces[0].wifi_phy_mask;
+  }
+  DWORD phys[64];
+  DWORD highest_phy = 7u;
+  wlan_fill_phy_types(phy_mask, phys, &highest_phy);
+  st->dot11PhyType = highest_phy;
   st->ulChannelFrequency = 2437000;
   st->dwNumberOfPeers = 0;
   ReleaseSRWLockShared(&g_wlan_lock);

@@ -15,6 +15,7 @@ typedef struct MimeAudioEndpoint {
     BOOL is_float;
     DWORD channel_mask; /* the speakers of the channels. */
     UINT32 form;        /* an EndpointFormFactor. */
+    UINT32 bus;         /* MIME_AUDIO_BUS_*. */
     WCHAR name[112];    /* as the host names it. */
     WCHAR adapter[64];  /* the card it belongs to, or the name again when the host does not tell. */
     WCHAR port[48];     /* the connector in use, such as "Speakers", or the name again. */

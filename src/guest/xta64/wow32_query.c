@@ -14,6 +14,7 @@
 enum {
     ProcessExceptionPort = 8,
     ProcessDeviceMap = 23,
+    ProcessCommandLineInformation = 60,
     ThreadSetTlsArrayAddress = 15,
     ThreadGroupInformation = 30,
     ThreadNameInformation = 38,
@@ -163,27 +164,42 @@ NTSTATUS Mx32QueryInformationProcess(const ULONG *a)
         return STATUS_DATATYPE_MISALIGNMENT;
     switch (klass) {
     case ProcessBasicInformation: {
-        /* the plain record, or the extended one: its size, the record, then flags. */
-        BOOLEAN extended = length == 32;
-        if (length != 24 && !extended)
-            return STATUS_INFO_LENGTH_MISMATCH;
-        PROCESS_BASIC_INFORMATION info;
-        status = NtQueryInformationProcess(process, klass, &info, sizeof(info), nullptr);
-        if (!NT_SUCCESS(status))
-            return status;
-        if (extended) {
-            out[0] = 32;
-            out[7] = 0;
-            out++;
-        }
-        out[0] = (ULONG)info.ExitStatus;
-        out[1] = peb32_of(process, info.UniqueProcessId);
-        out[2] = (ULONG)info.AffinityMask | (ULONG)((ULONG64)info.AffinityMask >> 32);
-        out[3] = (ULONG)info.BasePriority;
-        out[4] = (ULONG)info.UniqueProcessId;
-        out[5] = (ULONG)info.InheritedFromUniqueProcessId;
-        store32(a[4], length);
+      BOOLEAN extended = length == 32;
+      if (length != 24 && !extended)
+        return STATUS_INFO_LENGTH_MISMATCH;
+      struct {
+        SIZE_T Size;
+        PROCESS_BASIC_INFORMATION BasicInfo;
+        ULONG Flags;
+        ULONG Pad;
+      } ext = {};
+      PROCESS_BASIC_INFORMATION info;
+      if (extended) {
+        ext.Size = sizeof(ext);
+        status = NtQueryInformationProcess(process, klass, &ext, sizeof(ext),
+                                           nullptr);
+        info = ext.BasicInfo;
+      }
+      else {
+        status = NtQueryInformationProcess(process, klass, &info, sizeof(info),
+                                           nullptr);
+      }
+      if (!NT_SUCCESS(status))
         return status;
+      if (extended) {
+        out[0] = 32;
+        out[7] = ext.Flags;
+        out++;
+      }
+      out[0] = (ULONG)info.ExitStatus;
+      out[1] = peb32_of(process, info.UniqueProcessId);
+      out[2] = (ULONG)info.AffinityMask |
+               (ULONG)((ULONG64)info.AffinityMask >> 32);
+      out[3] = (ULONG)info.BasePriority;
+      out[4] = (ULONG)info.UniqueProcessId;
+      out[5] = (ULONG)info.InheritedFromUniqueProcessId;
+      store32(a[4], length);
+      return status;
     }
     case ProcessDebugPort: {
         ULONG_PTR port = 0;
@@ -197,14 +213,17 @@ NTSTATUS Mx32QueryInformationProcess(const ULONG *a)
         return status;
     }
     case ProcessDebugObjectHandle: {
-        HANDLE object = nullptr;
-        status = NtQueryInformationProcess(process, klass, &object, sizeof(object), nullptr);
-        if (length != sizeof(ULONG))
-            status = STATUS_INFO_LENGTH_MISMATCH;
-        else if (NT_SUCCESS(status) || status == STATUS_PORT_NOT_SET)
-            out[0] = (ULONG)(ULONG_PTR)object;
+      if (length != sizeof(ULONG)) {
         store32(a[4], sizeof(ULONG));
-        return status;
+        return STATUS_INFO_LENGTH_MISMATCH;
+      }
+      HANDLE object = nullptr;
+      status = NtQueryInformationProcess(process, klass, &object,
+                                         sizeof(object), nullptr);
+      if (NT_SUCCESS(status) || status == STATUS_PORT_NOT_SET)
+        out[0] = (ULONG)(ULONG_PTR)object;
+      store32(a[4], sizeof(ULONG));
+      return status;
     }
     case ProcessWow64Information:
         if (length != sizeof(ULONG))
@@ -259,7 +278,8 @@ NTSTATUS Mx32QueryInformationProcess(const ULONG *a)
     }
     case ProcessImageFileName:
     case ProcessImageFileNameWin32:
-        return query_string32(query_process_string, a);
+    case ProcessCommandLineInformation:
+      return query_string32(query_process_string, a);
     default:
         if (!listed(process_same, sizeof(process_same), klass))
             return STATUS_INVALID_INFO_CLASS;

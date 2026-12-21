@@ -282,15 +282,17 @@ SHSTDAPI HRESULT WINAPI DllGetVersion(SH_DLLVERSIONINFO *dvi)
     return E_INVALIDARG;
   }
 
-  dvi->dwMajorVersion = 10;
-  dvi->dwMinorVersion = 0;
-  dvi->dwBuildNumber = 26100;
+  dvi->dwMajorVersion = MIME_NT_MAJOR_VERSION;
+  dvi->dwMinorVersion = MIME_NT_MINOR_VERSION;
+  dvi->dwBuildNumber = MIME_NT_BUILD_NUMBER;
   dvi->dwPlatformID = 2;
 
   if (dvi->cbSize == sizeof(SH_DLLVERSIONINFO2)) {
     SH_DLLVERSIONINFO2 *dvi2 = (SH_DLLVERSIONINFO2 *)dvi;
     dvi2->dwFlags = 0;
-    dvi2->ullVersion = ((ULONGLONG)10 << 48) | ((ULONGLONG)26100 << 16);
+    dvi2->ullVersion = ((ULONGLONG)MIME_NT_MAJOR_VERSION << 48) |
+                       ((ULONGLONG)MIME_NT_MINOR_VERSION << 32) |
+                       ((ULONGLONG)MIME_NT_BUILD_NUMBER << 16);
   }
 
   return S_OK;

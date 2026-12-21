@@ -296,9 +296,76 @@ DWORD WINAPI GetTempPathW(DWORD size, LPWSTR buffer)
     return n;
 }
 
+static const BYTE g_system_temp_sd[] = {
+  0x01, 0x00, 0x04, 0x90, 0x14, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00,
+  0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x12, 0x00, 0x00, 0x00,
+  0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x12, 0x00, 0x00, 0x00,
+  0x02, 0x00, 0x34, 0x00, 0x02, 0x00, 0x00, 0x00,
+  0x00, 0x03, 0x14, 0x00, 0xff, 0x01, 0x1f, 0x00,
+  0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x12, 0x00, 0x00, 0x00,
+  0x00, 0x03, 0x18, 0x00, 0xff, 0x01, 0x1f, 0x00,
+  0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x00,
+  0x20, 0x02, 0x00, 0x00,
+};
+
+static BOOL caller_is_local_system(void)
+{
+  static const BYTE system_sid[12] = {
+    0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x12, 0x00, 0x00, 0x00,
+  };
+  HANDLE token = nullptr;
+  NTSTATUS st = NtOpenThreadToken(
+    NtCurrentThread(), 0x0008, TRUE, &token
+  );
+  if (!NT_SUCCESS(st)) {
+    st = NtOpenProcessToken(NtCurrentProcess(), 0x0008, &token);
+    if (!NT_SUCCESS(st)) {
+      return FALSE;
+    }
+  }
+  BYTE buf[128] = {};
+  ULONG ret = 0;
+  BOOL is_sys = FALSE;
+  if (NT_SUCCESS(NtQueryInformationToken(token, 1, buf, sizeof(buf), &ret)) &&
+      ret >= sizeof(PVOID) + sizeof(system_sid)) {
+    const BYTE *sid = *(const BYTE *const *)buf;
+    if (sid && memcmp(sid, system_sid, sizeof(system_sid)) == 0) {
+      is_sys = TRUE;
+    }
+  }
+  NtClose(token);
+  return is_sys;
+}
+
 DWORD WINAPI GetTempPath2W(DWORD size, LPWSTR buffer)
 {
-    return GetTempPathW(size, buffer);
+  if (caller_is_local_system()) {
+    WCHAR dir[MAX_PATH + 16];
+    windows_directory(dir, MAX_PATH);
+    SIZE_T len = wcslen(dir);
+    if (len && dir[len - 1] == L'\\') {
+      len--;
+    }
+    if (len + 12 < RTL_NUMBER_OF(dir)) {
+      wcscpy(dir + len, L"\\SystemTemp");
+      DWORD attrs = GetFileAttributesW(dir);
+      if (attrs == INVALID_FILE_ATTRIBUTES) {
+        SECURITY_ATTRIBUTES sa = {
+          sizeof(sa), (LPVOID)g_system_temp_sd, FALSE,
+        };
+        CreateDirectoryW(dir, &sa);
+      }
+      wcscat(dir, L"\\");
+      DWORD n = (DWORD)wcslen(dir);
+      if (n >= size || !buffer) {
+        return n + 1;
+      }
+      memcpy(buffer, dir, (n + 1) * sizeof(WCHAR));
+      return n;
+    }
+  }
+  return GetTempPathW(size, buffer);
 }
 
 DWORD WINAPI GetTempPathA(DWORD size, LPSTR buffer)

@@ -65,6 +65,7 @@ UINT32 MimeAudioEndpoints(BOOL capture, MimeAudioEndpoint *out)
             e.channel_mask = bit_count(d->channel_mask) == e.channels ? d->channel_mask : MimeAudioChannelMask(e.channels);
             /* windows has no form 0 or 7, and tells what it cannot name as speakers or a microphone too. */
             e.form = d->form >= 1 && d->form <= 9 && d->form != 7 ? d->form : capture ? 4 : 1;
+            e.bus = d->bus;
             /* one default device, moved to the front. */
             e.is_default = (d->flags & MIME_AUDIO_DEVICE_DEFAULT) && !(count && out[0].is_default);
             if (e.is_default && count) {
