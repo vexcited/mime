@@ -79,6 +79,7 @@ set(MIME_LIB ${CMAKE_BINARY_DIR}/lib)
 file(MAKE_DIRECTORY ${MIME_BUILD_GEN}/res/common ${MIME_BUILD_GEN}/res/x64 ${MIME_BUILD_GEN}/res/x86
     ${MIME_BUILD_GEN}/res/arm64 ${MIME_SYSTEM32} ${MIME_SYSTEM32}/drivers ${MIME_SYSX64} ${MIME_SYSX86}
     ${MIME_ROM} ${MIME_ROM}/windrivers ${MIME_ROM}/winroot ${MIME_ROM}/winwbem
+    ${MIME_ROM}/windefender ${MIME_SYSTEM32}/windefender ${MIME_SYSX64}/windefender
     ${MIME_ROM}/sysx64 ${MIME_ROM}/syswow64 ${MIME_ROM}/syswow64wbem
     ${MIME_LIB}/x64 ${MIME_LIB}/x86 ${CMAKE_BINARY_DIR}/guest/hives
     ${MIME_BUILD_GEN}/assets/messages ${MIME_BUILD_GEN}/assets/nls)
@@ -835,7 +836,7 @@ set(MIME_DUAL_ENTRY_X64
     windows.networking.connectivity.dll windows.networking.dll
     windows.system.diagnostics.dll windows.web.diagnostics.dll windows.web.dll
     windows.web.http.dll windows/explorer.exe windows/regedit.exe winmm.dll
-    winspool.drv winsta.dll wkssvc.dll wmvcore.dll wscript.exe wshom.ocx
+    winspool.drv winsta.dll wkssvc.dll wlanapi.dll wmvcore.dll wscript.exe wshom.ocx
     xcopy.exe xolehlp.dll zipfldr.dll)
 
 set(MIME_PCH_d3d11 src/guest/d3d11/d3d11_private.h)
@@ -1447,6 +1448,34 @@ mime_link(${MIME_OUT_${MIME_GUEST_ARCH}}/sppsvc.exe ${MIME_GUEST_ARCH} OBJECTS $
         ${MIME_LIB_${MIME_GUEST_ARCH}}/advapi32.lib
     FLAGS /subsystem:console,10.0 /entry:entry /base:0x7FF6A3000000 /highentropyva /dynamicbase /stack:0x100000,0x4000
     RESOURCE sppsvc.exe ROM ${MIME_ROM_${MIME_GUEST_ARCH}}/sppsvc.exe GROUPS guest)
+
+mime_objects(${MIME_GUEST_ARCH}-msmpeng ${MIME_GUEST_ARCH} SOURCES src/guest/services/stubs/msmpeng.c)
+mime_link(${MIME_OUT_${MIME_GUEST_ARCH}}/windefender/MsMpEng.exe ${MIME_GUEST_ARCH} OBJECTS ${MIME_GUEST_ARCH}-msmpeng ${MIME_GUEST_ARCH}-chkstk
+    LIBS ${MIME_LIB_${MIME_GUEST_ARCH}}/ntdll.lib ${MIME_LIB_${MIME_GUEST_ARCH}}/kernel32.lib
+        ${MIME_LIB_${MIME_GUEST_ARCH}}/advapi32.lib
+    FLAGS /subsystem:console,10.0 /entry:entry /base:0x7FF6A1000000 /highentropyva /dynamicbase /stack:0x100000,0x4000
+    RESOURCE_SCRIPT ${CMAKE_SOURCE_DIR}/src/guest/services/stubs/msmpeng.rc
+    ROM ${MIME_ROM}/windefender/MsMpEng.exe GROUPS guest)
+
+mime_objects(${MIME_GUEST_ARCH}-sechealth ${MIME_GUEST_ARCH} SOURCES src/guest/services/stubs/sechealth.c)
+mime_link(${MIME_OUT_${MIME_GUEST_ARCH}}/SecurityHealthService.exe ${MIME_GUEST_ARCH} OBJECTS ${MIME_GUEST_ARCH}-sechealth ${MIME_GUEST_ARCH}-chkstk
+    LIBS ${MIME_LIB_${MIME_GUEST_ARCH}}/ntdll.lib ${MIME_LIB_${MIME_GUEST_ARCH}}/kernel32.lib
+        ${MIME_LIB_${MIME_GUEST_ARCH}}/advapi32.lib
+    FLAGS /subsystem:console,10.0 /entry:entry /base:0x7FF6A2000000 /highentropyva /dynamicbase /stack:0x100000,0x4000
+    RESOURCE_SCRIPT ${CMAKE_SOURCE_DIR}/src/guest/services/stubs/sechealth.rc
+    ROM ${MIME_ROM_${MIME_GUEST_ARCH}}/SecurityHealthService.exe GROUPS guest)
+
+mime_glob(bfe_sources src/guest/bfe/*.c)
+mime_objects(${MIME_GUEST_ARCH}-bfe ${MIME_GUEST_ARCH} SOURCES ${bfe_sources} INCLUDES src/guest/bfe)
+mime_link(${MIME_OUT_${MIME_GUEST_ARCH}}/bfe.dll ${MIME_GUEST_ARCH}
+    OBJECTS ${MIME_GUEST_ARCH}-bfe ${MIME_GUEST_ARCH}-chkstk ${MIME_GUEST_ARCH}-loadconfig
+    LIBS ${MIME_LIB_${MIME_GUEST_ARCH}}/ntdll.lib ${MIME_LIB_${MIME_GUEST_ARCH}}/kernel32.lib
+        ${MIME_LIB_${MIME_GUEST_ARCH}}/advapi32.lib ${MIME_LIB_${MIME_GUEST_ARCH}}/rpcrt4.lib
+    FLAGS ${MIME_DLL_FLAGS_${MIME_GUEST_ARCH}} /entry:DllMain /base:0x7FEAE0000000
+        /def:${CMAKE_SOURCE_DIR}/src/guest/bfe/bfe.def /noimplib
+    DEPENDS ${CMAKE_SOURCE_DIR}/src/guest/bfe/bfe.def
+    RESOURCE_SCRIPT ${CMAKE_SOURCE_DIR}/src/guest/bfe/bfe.rc
+    ROM ${MIME_ROM_${MIME_GUEST_ARCH}}/bfe.dll GROUPS guest)
 
 mime_glob(msiexec_sources src/guest/msiexec/*.c)
 foreach(arch IN LISTS MIME_USER_ARCHS ITEMS x86)
@@ -2440,8 +2469,15 @@ set(boot_flags_fontdrvhost /subsystem:windows,10.0 /stack:0x80000,0x2000)
 set(boot_flags_dwm /subsystem:windows,10.0 /stack:0x80000,0x2000)
 foreach(program smss csrss wininit winlogon fontdrvhost dwm)
     mime_objects(${boot_arch}-${program} ${boot_arch} SOURCES src/guest/${program}/main.c)
-    mime_link(${MIME_OUT_${boot_arch}}/${program}.exe ${boot_arch} OBJECTS ${boot_arch}-${program}
-        LIBS ${MIME_LIB_${boot_arch}}/ntdll.lib
+    set(boot_objs ${boot_arch}-${program})
+    set(boot_libs ${MIME_LIB_${boot_arch}}/ntdll.lib)
+    if(program STREQUAL "wininit")
+        list(APPEND boot_objs ${boot_arch}-chkstk)
+        list(APPEND boot_libs ${MIME_LIB_${boot_arch}}/kernel32.lib
+            ${MIME_LIB_${boot_arch}}/advapi32.lib ${MIME_LIB_${boot_arch}}/rpcrt4.lib)
+    endif()
+    mime_link(${MIME_OUT_${boot_arch}}/${program}.exe ${boot_arch} OBJECTS ${boot_objs}
+        LIBS ${boot_libs}
         FLAGS ${boot_flags_${program}} /entry:entry /base:0x140000000 /highentropyva /dynamicbase
         ROM ${MIME_ROM_${boot_arch}}/${program}.exe GROUPS guest)
     if(boot_arch STREQUAL "x64")

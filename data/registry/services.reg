@@ -298,7 +298,7 @@
 "PlugPlayServiceType"=dword:00000003
 "RequiredPrivileges"=multi:"SeChangeNotifyPrivilege","SeImpersonatePrivilege","SeAuditPrivilege"
 "ServiceSidType"=dword:00000001
-"Start"=dword:00000003
+"Start"=dword:00000002
 "Type"=dword:00000020
 
 [HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Parameters]
@@ -832,10 +832,11 @@
 "Type"=dword:00000020
 
 [HKLM\SYSTEM\CurrentControlSet\Services\TBS\Parameters]
-"ServiceDll"=expand:"%SystemRoot%\\System32\\tbs.dll"
+"ServiceDll"=expand:"%SystemRoot%\\System32\\tbssvc.dll"
 "ServiceDllUnloadOnStop"=dword:00000001
 
 [HKLM\SYSTEM\CurrentControlSet\Services\wscsvc]
+"DelayedAutostart"=dword:00000001
 "DependOnService"=multi:"RpcSs"
 "Description"="Monitors and reports security health settings on the computer."
 "DisplayName"="Security Center"
@@ -844,12 +845,164 @@
 "ObjectName"="NT AUTHORITY\\LocalService"
 "RequiredPrivileges"=multi:"SeChangeNotifyPrivilege","SeImpersonatePrivilege"
 "ServiceSidType"=dword:00000001
-"Start"=dword:00000003
+"Start"=dword:00000002
 "Type"=dword:00000020
 
 [HKLM\SYSTEM\CurrentControlSet\Services\wscsvc\Parameters]
 "ServiceDll"=expand:"%SystemRoot%\\System32\\wscsvc.dll"
 "ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\WlanSvc]
+"DependOnService"=multi:"RpcSs"
+"Description"="The WLANSVC service provides the logic required to configure, discover, connect to, and disconnect from a wireless local area network (WLAN) as defined by IEEE 802.11 standards."
+"DisplayName"="WLAN AutoConfig"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k LocalSystemNetworkRestricted -p"
+"ObjectName"="LocalSystem"
+"RequiredPrivileges"=multi:"SeChangeNotifyPrivilege","SeImpersonatePrivilege","SeAuditPrivilege","SeTcbPrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000003
+"Type"=dword:00000010
+
+[HKLM\SYSTEM\CurrentControlSet\Services\WlanSvc\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\wlansvc.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\Schedule]
+"DependOnService"=multi:"RpcSs"
+"Description"="Enables a user to configure and schedule automated tasks on this computer."
+"DisplayName"="Task Scheduler"
+"ErrorControl"=dword:00000001
+"Group"="SchedulerGroup"
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k netsvcs -p"
+"ObjectName"="LocalSystem"
+"RequiredPrivileges"=multi:"SeAuditPrivilege","SeChangeNotifyPrivilege","SeImpersonatePrivilege","SeTcbPrivilege","SeAssignPrimaryTokenPrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000002
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\Schedule\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\schedsvc.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\Appinfo]
+"DependOnService"=multi:"RpcSs"
+"Description"="Facilitates the running of interactive applications with additional administrative privileges."
+"DisplayName"="Application Information"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k netsvcs -p"
+"ObjectName"="LocalSystem"
+"RequiredPrivileges"=multi:"SeAssignPrimaryTokenPrivilege","SeImpersonatePrivilege","SeTcbPrivilege","SeBackupPrivilege","SeRestorePrivilege","SeIncreaseQuotaPrivilege","SeChangeNotifyPrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000003
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\Appinfo\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\appinfo.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\NlaSvc]
+"DependOnService"=multi:"NSI","RpcSs","Tcpip","Dhcp","EventLog"
+"Description"="Collects and stores configuration information for the network and notifies programs when this information is modified."
+"DisplayName"="Network Location Awareness"
+"ErrorControl"=dword:00000001
+"Group"="NetworkProvider"
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k NetworkService -p"
+"ObjectName"="NT AUTHORITY\\NetworkService"
+"RequiredPrivileges"=multi:"SeChangeNotifyPrivilege","SeImpersonatePrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000002
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\nlasvc.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer]
+"DependOnService"=multi:"RpcSs"
+"Description"="Supports file, print, and named-pipe sharing over the network for this computer."
+"DisplayName"="Server"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k netsvcs -p"
+"ObjectName"="LocalSystem"
+"RequiredPrivileges"=multi:"SeChangeNotifyPrivilege","SeImpersonatePrivilege","SeAuditPrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000002
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\srvsvc.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Svchost]
+"LocalServiceNoNetworkFirewall"=multi:"BFE","MpsSvc"
+
+[HKLM\SYSTEM\CurrentControlSet\Services\BFE]
+"DependOnService"=multi:"RpcSs"
+"Description"="The Base Filtering Engine (BFE) is a service that manages firewall and Internet Protocol security (IPsec) policies and implements user mode filtering."
+"DisplayName"="Base Filtering Engine"
+"ErrorControl"=dword:00000001
+"Group"="NetworkProvider"
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k LocalServiceNoNetworkFirewall -p"
+"ObjectName"="NT AUTHORITY\\LocalService"
+"RequiredPrivileges"=multi:"SeAuditPrivilege","SeImpersonatePrivilege","SeChangeNotifyPrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000002
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\BFE\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\bfe.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\MpsSvc]
+"DependOnService"=multi:"BFE"
+"Description"="Windows Defender Firewall helps protect your computer by preventing unauthorized users from gaining access to your computer through the Internet or a network."
+"DisplayName"="Windows Defender Firewall"
+"ErrorControl"=dword:00000001
+"Group"="NetworkProvider"
+"ImagePath"=expand:"%SystemRoot%\\System32\\svchost.exe -k LocalServiceNoNetworkFirewall -p"
+"ObjectName"="NT AUTHORITY\\LocalService"
+"RequiredPrivileges"=multi:"SeAuditPrivilege","SeChangeNotifyPrivilege","SeImpersonatePrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000002
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\MpsSvc\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\mpssvc.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\WinDefend]
+"DependOnService"=multi:"RpcSs"
+"Description"="Helps protect users from malware and other potentially unwanted software"
+"DisplayName"="Microsoft Defender Antivirus Service"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"\"C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.24090.11-0\\MsMpEng.exe\""
+"LaunchProtected"=dword:00000003
+"ObjectName"="LocalSystem"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000002
+"Type"=dword:00000010
+
+[HKLM\SYSTEM\CurrentControlSet\Services\SecurityHealthService]
+"DependOnService"=multi:"RpcSs"
+"Description"="Windows Security Service handles unified device protection and health information"
+"DisplayName"="Windows Security Service"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"%SystemRoot%\\System32\\SecurityHealthService.exe"
+"ObjectName"="LocalSystem"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000003
+"Type"=dword:00000010
+
+[HKLM\SYSTEM\CurrentControlSet\Services\TrustedInstaller]
+"Description"="Enables installation, modification, and removal of Windows updates and optional components."
+"DisplayName"="Windows Modules Installer"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"%SystemRoot%\\servicing\\TrustedInstaller.exe"
+"ObjectName"="LocalSystem"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000003
+"Type"=dword:00000010
 
 [HKLM\SYSTEM\CurrentControlSet\Services\MMCSS]
 "Description"="Enables relative prioritization of work based on system-wide task priorities. This is intended mainly for multimedia applications. If this service is stopped, individual tasks resort to their default priority."
@@ -894,3 +1047,113 @@
 "Library"=expand:"%SystemRoot%\\System32\\perfnet.dll"
 "Object List"="52 262 330 1300"
 "Open"="OpenNetSvcsObject"
+
+[HKLM\SYSTEM\CurrentControlSet\Services\PlugPlay]
+"Description"="Handles hardware device detection and PnP configuration changes."
+"DisplayName"="Plug and Play"
+"ErrorControl"=dword:00000001
+"Group"="PlugPlay"
+"ImagePath"=expand:"%SystemRoot%\\system32\\svchost.exe -k DcomLaunch -p"
+"ObjectName"="LocalSystem"
+"RequiredPrivileges"=multi:"SeTcbPrivilege","SeSecurityPrivilege","SeTakeOwnershipPrivilege","SeLoadDriverPrivilege","SeBackupPrivilege","SeRestorePrivilege","SeAssignPrimaryTokenPrivilege","SeImpersonatePrivilege","SeUndockPrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000003
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\PlugPlay\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\umpnpmgr.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\Power]
+"Description"="Manages power policy and power scheme notifications."
+"DisplayName"="Power"
+"ErrorControl"=dword:00000001
+"Group"="PlugPlay"
+"ImagePath"=expand:"%SystemRoot%\\system32\\svchost.exe -k DcomLaunch -p"
+"ObjectName"="LocalSystem"
+"RequiredPrivileges"=multi:"SeAuditPrivilege","SeChangeNotifyPrivilege","SeCreateGlobalPrivilege","SeImpersonatePrivilege","SeLoadDriverPrivilege","SeShutdownPrivilege","SeTcbPrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000002
+"SvcHostSplitDisable"=dword:00000001
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\Power\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\umpo.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\BrokerInfrastructure]
+"Description"="Coordinates background work execution for host applications."
+"DisplayName"="Background Tasks Infrastructure Service"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"%SystemRoot%\\system32\\svchost.exe -k DcomLaunch -p"
+"ObjectName"="LocalSystem"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000002
+"SvcHostSplitDisable"=dword:00000001
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\BrokerInfrastructure\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\bisrv.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\SystemEventsBroker]
+"Description"="Coordinates background event delivery for system components."
+"DisplayName"="System Events Broker"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"%SystemRoot%\\system32\\svchost.exe -k DcomLaunch -p"
+"ObjectName"="LocalSystem"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000002
+"SvcHostSplitDisable"=dword:00000001
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\SystemEventsBroker\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\SystemEventsBrokerServer.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\LSM]
+"DependOnService"=multi:"RpcSs"
+"Description"="Manages local user session state and lifecycle."
+"DisplayName"="Local Session Manager"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"%SystemRoot%\\system32\\svchost.exe -k DcomLaunch -p"
+"ObjectName"="LocalSystem"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000002
+"SvcHostSplitDisable"=dword:00000001
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\LSM\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\lsm.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\ProfSvc]
+"DependOnService"=multi:"RpcSs"
+"Description"="Handles loading and unloading of user profiles."
+"DisplayName"="User Profile Service"
+"ErrorControl"=dword:00000001
+"Group"="ProfSvc_Group"
+"ImagePath"=expand:"%SystemRoot%\\system32\\svchost.exe -k netsvcs -p"
+"ObjectName"="LocalSystem"
+"RequiredPrivileges"=multi:"SeBackupPrivilege","SeRestorePrivilege","SeTakeOwnershipPrivilege","SeChangeNotifyPrivilege","SeImpersonatePrivilege","SeTcbPrivilege"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000002
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\ProfSvc\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\profsvc.dll"
+"ServiceDllUnloadOnStop"=dword:00000001
+
+[HKLM\SYSTEM\CurrentControlSet\Services\SamSs]
+"DependOnService"=multi:"RpcSs"
+"Description"="Manages security accounts database state for local security authority."
+"DisplayName"="Security Accounts Manager"
+"ErrorControl"=dword:00000001
+"ImagePath"=expand:"%SystemRoot%\\system32\\lsass.exe"
+"ObjectName"="LocalSystem"
+"ServiceSidType"=dword:00000001
+"Start"=dword:00000002
+"Type"=dword:00000020
+
+[HKLM\SYSTEM\CurrentControlSet\Services\SamSs\Parameters]
+"ServiceDll"=expand:"%SystemRoot%\\System32\\samsrv.dll"

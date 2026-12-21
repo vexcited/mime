@@ -53,8 +53,8 @@
 "ThreadingModel"="Both"
 
 [HKLM\SOFTWARE\Microsoft\WBEM]
-"BUILD"="26100.9278"
-"Build Version"="26100.9278"
+"BUILD"="26300.9457"
+"Build Version"="26300.9457"
 "Installation Directory"=expand:"%SystemRoot%\\System32\\wbem"
 
 [HKLM\SOFTWARE\Microsoft\WBEM\CIMOM]
@@ -64,7 +64,7 @@
 "Default Namespace"="root\\cimv2"
 
 [HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Svchost]
-"netsvcs"=multi:"Winmgmt","BITS"
+"netsvcs"=multi:"Winmgmt","BITS","Schedule","Appinfo","LanmanServer"
 
 [HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Svchost\netsvcs]
 "AuthenticationCapabilities"=dword:00003020

@@ -3,6 +3,8 @@
  * connection's thread. handles belong to the client process, not the connection, so any connection can use them.
  */
 #include "services.h"
+#include <mime/afd.h>
+#include <mime/ntapi.h>
 
 static CLIENT *g_clients;
 static WCHAR g_lock_owner[256];
@@ -1642,6 +1644,150 @@ void MainWake(void)
     WakeAllConditionVariable(&g_changed);
 }
 
+static BOOL host_has_net(BOOL *has_wifi)
+{
+  if (has_wifi) {
+    *has_wifi = FALSE;
+  }
+  static const WCHAR device[] = MIME_AFD_DEVICE;
+  UNICODE_STRING name = {
+    sizeof(device) - sizeof(WCHAR),
+    sizeof(device),
+    (PWSTR)device,
+  };
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &name, 0, nullptr, nullptr);
+  IO_STATUS_BLOCK io;
+  HANDLE afd = nullptr;
+  NTSTATUS st = NtCreateFile(
+    &afd, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oa, &io, nullptr, 0,
+    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+    FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0
+  );
+  if (!NT_SUCCESS(st)) {
+    return FALSE;
+  }
+  BOOL found_net = FALSE;
+  ULONG buf_sz = 65536;
+  MIME_AFD_CONFIG *cfg = SvcAllocZero(buf_sz);
+  if (cfg) {
+    NTSTATUS io_st = NtDeviceIoControlFile(
+      afd, nullptr, nullptr, nullptr, &io, IOCTL_AFD_CONFIG, nullptr, 0, cfg,
+      buf_sz
+    );
+    if (NT_SUCCESS(io_st) && io.Information >= sizeof(*cfg) &&
+        cfg->Size <= io.Information) {
+      const MIME_AFD_LINK *links = (const MIME_AFD_LINK *)(cfg + 1);
+      for (ULONG i = 0; i < cfg->Links; i++) {
+        if ((links[i].Flags & MIME_AFD_IF_LOOPBACK) ||
+            links[i].Type == MIME_AFD_LINK_LOOPBACK || !links[i].Index) {
+          continue;
+        }
+        found_net = TRUE;
+        if (links[i].Type == MIME_AFD_LINK_WIRELESS && has_wifi) {
+          *has_wifi = TRUE;
+        }
+      }
+    }
+    SvcFree(cfg);
+  }
+  NtClose(afd);
+  return found_net;
+}
+
+extern void RunAttachBuiltinHost(SERVICE *s);
+extern void UmpoStart(void);
+
+static void mark_one_builtin_running(const WCHAR *name)
+{
+  SERVICE *s = DbFind(name);
+  if (!s || !DbLoadRecord(s)) {
+    return;
+  }
+  if (s->Status.dwCurrentState == SERVICE_RUNNING) {
+    return;
+  }
+  RunAttachBuiltinHost(s);
+  if (s->Status.dwCurrentState == SERVICE_RUNNING) {
+    return;
+  }
+  DWORD old_state = s->Status.dwCurrentState;
+  s->Status.dwServiceType = s->Type;
+  s->Status.dwCurrentState = SERVICE_RUNNING;
+  s->Status.dwControlsAccepted = SERVICE_ACCEPT_SHUTDOWN;
+  s->Status.dwWin32ExitCode = 0;
+  s->Status.dwServiceSpecificExitCode = 0;
+  s->Status.dwCheckPoint = 0;
+  s->Status.dwWaitHint = 0;
+  s->StartState = SS_STARTED;
+  RunStateChanged(s, old_state);
+}
+
+static void mark_builtin_services_running(void)
+{
+  static const WCHAR *const k_builtin[] = {
+    L"EventLog",
+    L"Schedule",
+    L"Appinfo",
+    L"NlaSvc",
+    L"LanmanServer",
+    L"wscsvc",
+    L"TBS",
+    L"MpsSvc",
+    L"WinDefend",
+    L"SecurityHealthService",
+    L"PlugPlay",
+    L"Power",
+    L"BrokerInfrastructure",
+    L"SystemEventsBroker",
+    L"LSM",
+    L"ProfSvc",
+    L"SamSs",
+  };
+  BOOL has_wifi = FALSE;
+  host_has_net(&has_wifi);
+  EnterCriticalSection(&g_lock);
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(k_builtin); i++) {
+    mark_one_builtin_running(k_builtin[i]);
+  }
+  if (has_wifi) {
+    SERVICE *wlan = DbFind(L"WlanSvc");
+    if (wlan && DbLoadRecord(wlan)) {
+      wlan->Start = SERVICE_AUTO_START;
+    }
+    mark_one_builtin_running(L"WlanSvc");
+  }
+  LeaveCriticalSection(&g_lock);
+}
+
+static void ensure_system_temp(void)
+{
+  WCHAR dir[MAX_PATH_ + 16] = {};
+  UINT len = GetWindowsDirectoryW(dir, MAX_PATH_);
+  if (!len || len + 12 >= RTL_NUMBER_OF(dir)) {
+    return;
+  }
+  if (dir[len - 1] == L'\\') {
+    dir[--len] = 0;
+  }
+  wcscat(dir, L"\\SystemTemp");
+  if (GetFileAttributesW(dir) != INVALID_FILE_ATTRIBUTES) {
+    return;
+  }
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, FALSE};
+  if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &sd,
+        nullptr
+      )) {
+    sa.lpSecurityDescriptor = sd;
+  }
+  CreateDirectoryW(dir, &sa);
+  if (sd) {
+    LocalFree(sd);
+  }
+}
+
 void entry(void)
 {
     /* a second instance has nothing to do. */
@@ -1650,6 +1796,7 @@ void entry(void)
         CloseHandle(done);
         ExitProcess(0);
     }
+    ensure_system_temp();
     InitializeCriticalSection(&g_lock);
     InitializeConditionVariable(&g_changed);
     TimerInit();
@@ -1679,10 +1826,12 @@ void entry(void)
     SrvSvcStart();
     WevtSvcStart();
     NlaStart();
+    UmpoStart();
     /* clients wait on this event, set once every endpoint answers. it is created here or already was by a client. */
     HANDLE ready = SvcCreateWorldEvent(SCM_START_EVENT);
     if (ready)
         SetEvent(ready);
+    mark_builtin_services_running();
     BootStart();
     Sleep(INFINITE);
     ExitProcess(0);

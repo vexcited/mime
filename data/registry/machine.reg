@@ -8,8 +8,8 @@
 ; the version of the system. installers and the installation manager read the build and the display version, the
 ; others are what every version check of a program looks for.
 [HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion]
-"BuildLab"="26100.ge_release.240331-1435"
-"BuildLabEx"="26100.1.amd64fre.ge_release.240331-1435"
+"BuildLab"="26300.ge_release.240331-1435"
+"BuildLabEx"="26300.1.amd64fre.ge_release.240331-1435"
 "CompositionEditionID"="Enterprise"
 "CurrentVersion"="6.3"
 "DisplayVersion"="26H2"
@@ -20,7 +20,7 @@
 "UBR"=dword:000024f1
 
 [HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion]
-"BuildLabEx"="26100.1.x86fre.ge_release.240331-1435"
+"BuildLabEx"="26300.1.x86fre.ge_release.240331-1435"
 "ReleaseId"="2009"
 
 ; the shell that starts with the session, which userinit reads on windows.
@@ -149,13 +149,14 @@
 
 ; which services each svchost group runs, read by svchost when it hosts a group.
 [HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Svchost]
-"DcomLaunch"=multi:"DcomLaunch"
+"DcomLaunch"=multi:"DcomLaunch","PlugPlay","Power","BrokerInfrastructure","SystemEventsBroker","LSM"
 "LocalService"=multi:"NSI","bthserv"
-"LocalServiceAndNoImpersonation"=multi:"SCardSvr"
+"LocalServiceAndNoImpersonation"=multi:"SCardSvr","TBS"
 "LocalServiceNoNetwork"=multi:"CoreMessagingRegistrar"
-"LocalServiceNetworkRestricted"=multi:"Dhcp"
-"LocalSystemNetworkRestricted"=multi:"NgcSvc"
-"NetworkService"=multi:"CryptSvc","LanmanWorkstation","Dnscache","DoSvc"
+"LocalServiceNetworkRestricted"=multi:"Dhcp","EventLog","wscsvc"
+"LocalSystemNetworkRestricted"=multi:"NgcSvc","WlanSvc"
+"netsvcs"=multi:"Schedule","Appinfo","LanmanServer","ProfSvc"
+"NetworkService"=multi:"CryptSvc","LanmanWorkstation","Dnscache","DoSvc","NlaSvc"
 "RPCSS"=multi:"RpcEptMapper","RpcSs"
 "WerSvcGroup"=multi:"wersvc"
 
@@ -331,8 +332,26 @@
 [HKLM\SOFTWARE\WOW6432Node\Microsoft\Cryptography\OID\EncodingType 1\{CertDllVerifyRevocation,CertDllVerifyCTLUsage}\DEFAULT]
 "Dll"=multi:"C:\\Windows\\SysWOW64\\cryptnet.dll"
 
-; the subject interface package of portable executables, which crypt32 loads from wintrust as windows registers it.
-; the sealed digest and the packages of the other kinds of file are not there yet.
+; Subject interface packages for Windows Installer and portable executables.
+[HKLM\SOFTWARE\Microsoft\Cryptography\OID\EncodingType 0\CryptSIPDllCreateIndirectData\{000C10F1-0000-0000-C000-000000000046}]
+"Dll"="MSISIP.DLL"
+"FuncName"="MsiSIPCreateIndirectData"
+[HKLM\SOFTWARE\Microsoft\Cryptography\OID\EncodingType 0\CryptSIPDllGetSignedDataMsg\{000C10F1-0000-0000-C000-000000000046}]
+"Dll"="MSISIP.DLL"
+"FuncName"="MsiSIPGetSignedDataMsg"
+[HKLM\SOFTWARE\Microsoft\Cryptography\OID\EncodingType 0\CryptSIPDllIsMyFileType2\{000C10F1-0000-0000-C000-000000000046}]
+"Dll"="MSISIP.DLL"
+"FuncName"="MsiSIPIsMyTypeOfFile"
+[HKLM\SOFTWARE\Microsoft\Cryptography\OID\EncodingType 0\CryptSIPDllPutSignedDataMsg\{000C10F1-0000-0000-C000-000000000046}]
+"Dll"="MSISIP.DLL"
+"FuncName"="MsiSIPPutSignedDataMsg"
+[HKLM\SOFTWARE\Microsoft\Cryptography\OID\EncodingType 0\CryptSIPDllRemoveSignedDataMsg\{000C10F1-0000-0000-C000-000000000046}]
+"Dll"="MSISIP.DLL"
+"FuncName"="MsiSIPRemoveSignedDataMsg"
+[HKLM\SOFTWARE\Microsoft\Cryptography\OID\EncodingType 0\CryptSIPDllVerifyIndirectData\{000C10F1-0000-0000-C000-000000000046}]
+"Dll"="MSISIP.DLL"
+"FuncName"="MsiSIPVerifyIndirectData"
+
 [HKLM\SOFTWARE\Microsoft\Cryptography\OID\EncodingType 0\CryptSIPDllCreateIndirectData\{C689AAB8-8E78-11D0-8C47-00C04FC295EE}]
 "Dll"="WINTRUST.DLL"
 "FuncName"="CryptSIPCreateIndirectData"

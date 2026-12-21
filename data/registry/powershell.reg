@@ -16,7 +16,7 @@
 "ApplicationBase"=expand:"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0"
 "ConsoleHostAssemblyName"="Microsoft.PowerShell.ConsoleHost, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35, ProcessorArchitecture=msil"
 "ConsoleHostModuleName"=expand:"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\Microsoft.PowerShell.ConsoleHost.dll"
-"PowerShellVersion"="5.1.26100.8875"
+"PowerShellVersion"="5.1.26300.9457"
 "PSCompatibleVersion"="1.0, 2.0, 3.0, 4.0, 5.0, 5.1"
 "PSPluginWkrModuleName"=expand:"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\system.management.automation.dll"
 "RuntimeVersion"="v4.0.30319"

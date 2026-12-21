@@ -304,8 +304,9 @@ void RunStatusSnapshot(SERVICE *s, SERVICE_STATUS_PROCESS *out)
         if (out->dwCurrentState == SERVICE_STOPPED && out->dwWin32ExitCode == ERROR_SERVICE_NEVER_STARTED)
             out->dwWin32ExitCode = 0;
     }
-    if (s->Image && s->Status.dwCurrentState != SERVICE_STOPPED)
-        out->dwProcessId = s->Image->Pid;
+    if (s->Image && s->Status.dwCurrentState != SERVICE_STOPPED) {
+      out->dwProcessId = s->Image->Pid;
+    }
     out->dwServiceFlags = s->ServiceFlags;
 }
 
@@ -759,6 +760,31 @@ static WCHAR *image_key(const WCHAR *command)
 }
 
 static WCHAR *service_command(SERVICE *s, DWORD *error);
+static BOOL is_svchost(const WCHAR *command);
+static BOOL extract_svchost_group(
+  const WCHAR *command,
+  WCHAR *group,
+  SIZE_T cap
+);
+
+static BOOL same_shared_host(const WCHAR *a, const WCHAR *b)
+{
+  if (!a || !b) {
+    return FALSE;
+  }
+  if (!_wcsicmp(a, b)) {
+    return TRUE;
+  }
+  if (is_svchost(a) && is_svchost(b)) {
+    WCHAR ga[128] = {};
+    WCHAR gb[128] = {};
+    if (extract_svchost_group(a, ga, RTL_NUMBER_OF(ga)) &&
+        extract_svchost_group(b, gb, RTL_NUMBER_OF(gb))) {
+      return !_wcsicmp(ga, gb);
+    }
+  }
+  return FALSE;
+}
 
 static DWORD sid_type_of(SERVICE *s)
 {
@@ -792,10 +818,12 @@ static WCHAR **sid_services(SERVICE *s, DWORD *count)
     }
     for (SERVICE *t = path ? g_services : s; t && *count < capacity + 1; t = path ? t->Next : nullptr) {
         if (t != s) {
+            if (!DbLoadRecord(t))
+                continue;
             if (!(t->Type & SERVICE_WIN32_SHARE_PROCESS) || (RunStatusType(t) & SERVICE_WIN32_OWN_PROCESS))
                 continue;
             WCHAR *other = service_command(t, &error);
-            BOOL same = other && !_wcsicmp(other, path);
+            BOOL same = same_shared_host(other, path);
             SvcFree(other);
             if (!same)
                 continue;
@@ -854,10 +882,12 @@ static DWORD privilege_lists(SERVICE *s, WCHAR ***out, DWORD *count, BOOL *strip
     DWORD error = 0;
     WCHAR *path = shared ? service_command(s, &error) : nullptr;
     for (SERVICE *t = path ? g_services : nullptr; t && *count < capacity; t = t->Next) {
-        if (t == s || !(t->Type & SERVICE_WIN32_SHARE_PROCESS) || (RunStatusType(t) & SERVICE_WIN32_OWN_PROCESS))
+        if (t == s || !DbLoadRecord(t))
+            continue;
+        if (!(t->Type & SERVICE_WIN32_SHARE_PROCESS) || (RunStatusType(t) & SERVICE_WIN32_OWN_PROCESS))
             continue;
         WCHAR *other = service_command(t, &error);
-        BOOL same = other && !_wcsicmp(other, path);
+        BOOL same = same_shared_host(other, path);
         SvcFree(other);
         if (!same)
             continue;
@@ -906,6 +936,12 @@ static DWORD spawn_image(SERVICE *s, const WCHAR *command, IMAGE **out)
     DWORD privilege_count = 0;
     BOOL strip = FALSE;
     token_error = privilege_lists(s, &privileges, &privilege_count, &strip);
+    DWORD launch_protected = 0;
+    HKEY lp_key = DbOpenKey(s->Name, KEY_READ, FALSE);
+    if (lp_key) {
+        DbReadDword(lp_key, L"LaunchProtected", &launch_protected);
+        RegCloseKey(lp_key);
+    }
     LeaveCriticalSection(&g_lock);
     PSECURITY_DESCRIPTOR process_sd = nullptr;
     HANDLE token = nullptr;
@@ -919,11 +955,43 @@ static DWORD spawn_image(SERVICE *s, const WCHAR *command, IMAGE **out)
     if (token && privilege_count)
         token_error = AccessRemovePrivileges(token, (const WCHAR *const *)privileges, privilege_count, strip);
     SECURITY_ATTRIBUTES process_attributes = {sizeof(process_attributes), process_sd, FALSE};
-    STARTUPINFOW si = {sizeof(si)};
-    si.lpDesktop = L"";
+    STARTUPINFOEXW six = {};
+    six.StartupInfo.cb = sizeof(six.StartupInfo);
+    six.StartupInfo.lpDesktop = L"";
     PROCESS_INFORMATION pi = {};
     BOOL ok;
-    DWORD flags = DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT;
+    DWORD flags = DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT |
+                  CREATE_SUSPENDED;
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = nullptr;
+    DWORD prot_level = 0;
+    if (launch_protected >= 1 && launch_protected <= 3) {
+        SIZE_T attr_size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+        if (attr_size) {
+            attr_list = SvcAllocZero(attr_size);
+            if (attr_list &&
+                InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+                prot_level = launch_protected;
+                if (UpdateProcThreadAttribute(
+                      attr_list, 0, PROC_THREAD_ATTRIBUTE_PROTECTION_LEVEL,
+                      &prot_level, sizeof(prot_level), nullptr, nullptr
+                    )) {
+                    six.StartupInfo.cb = sizeof(six);
+                    six.lpAttributeList = attr_list;
+                    flags |= EXTENDED_STARTUPINFO_PRESENT;
+                }
+                else {
+                    DeleteProcThreadAttributeList(attr_list);
+                    SvcFree(attr_list);
+                    attr_list = nullptr;
+                }
+            }
+            else {
+                SvcFree(attr_list);
+                attr_list = nullptr;
+            }
+        }
+    }
     WCHAR directory[MAX_PATH_];
     UINT n = GetSystemDirectoryW(directory, RTL_NUMBER_OF(directory));
     /* a service has the environment of its account: the profile of the account, not the one the manager started in. */
@@ -947,7 +1015,11 @@ static DWORD spawn_image(SERVICE *s, const WCHAR *command, IMAGE **out)
     } else {
         ok = CreateProcessAsUserW(token, nullptr, line, process_sd ? &process_attributes : nullptr, nullptr, FALSE, flags,
                                   made ? environment : nullptr,
-                                  n ? directory : nullptr, &si, &pi);
+                                  n ? directory : nullptr, &six.StartupInfo, &pi);
+    }
+    if (attr_list) {
+        DeleteProcThreadAttributeList(attr_list);
+        SvcFree(attr_list);
     }
     free_lists(privileges, privilege_count);
     if (made)
@@ -967,12 +1039,13 @@ static DWORD spawn_image(SERVICE *s, const WCHAR *command, IMAGE **out)
         *out = nullptr;
         return error ? error : ERROR_SERVICE_LOGON_FAILED;
     }
-    CloseHandle(pi.hThread);
     img->Process = pi.hProcess;
     img->Pid = pi.dwProcessId;
     if (!RegisterWaitForSingleObject(&img->Wait, img->Process, process_wait, img, INFINITE, WT_EXECUTEONLYONCE)) {
         SvcLog("no wait on the process of %ls", s->Name);
     }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
     return ERROR_SUCCESS;
 }
 
@@ -1085,6 +1158,176 @@ BOOL RunImageExists(SERVICE *s)
         there = service_dll_present(s);
     SvcFree(command);
     return there;
+}
+
+static IMAGE *find_image(const WCHAR *key);
+
+static BOOL ensure_builtin_binary(const WCHAR *command)
+{
+  WCHAR exe[MAX_PATH_ + 2] = {};
+  if (*command == L'"') {
+    const WCHAR *end = wcschr(command + 1, L'"');
+    SIZE_T n = end ? (SIZE_T)(end - command - 1) : wcslen(command + 1);
+    if (!n || n >= MAX_PATH_) {
+      return FALSE;
+    }
+    memcpy(exe, command + 1, n * sizeof(WCHAR));
+    exe[n] = 0;
+  }
+  else {
+    SIZE_T n = 0;
+    while (command[n] && command[n] != L' ' && command[n] != L'\t' &&
+           n < MAX_PATH_) {
+      exe[n] = command[n];
+      n++;
+    }
+    exe[n] = 0;
+  }
+  if (!exe[0]) {
+    return FALSE;
+  }
+
+  DWORD attr = GetFileAttributesW(exe);
+  return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static BOOL extract_svchost_group(
+  const WCHAR *command,
+  WCHAR *group,
+  SIZE_T cap
+)
+{
+  group[0] = 0;
+  if (!command || !cap) {
+    return FALSE;
+  }
+  const WCHAR *p = command;
+  while (*p) {
+    while (*p == L' ' || *p == L'\t') {
+      p++;
+    }
+    if (!*p) {
+      break;
+    }
+    if ((*p == L'-' || *p == L'/') && (p[1] == L'k' || p[1] == L'K') &&
+        (p[2] == L' ' || p[2] == L'\t')) {
+      p += 2;
+      while (*p == L' ' || *p == L'\t') {
+        p++;
+      }
+      BOOL quoted = *p == L'"';
+      if (quoted) {
+        p++;
+      }
+      SIZE_T n = 0;
+      while (*p && (quoted ? *p != L'"' : (*p != L' ' && *p != L'\t'))) {
+        if (n + 1 < cap) {
+          group[n++] = *p;
+        }
+        p++;
+      }
+      group[n] = 0;
+      return n != 0;
+    }
+    if (*p == L'"') {
+      p++;
+      while (*p && *p != L'"') {
+        p++;
+      }
+      if (*p) {
+        p++;
+      }
+    }
+    else {
+      while (*p && *p != L' ' && *p != L'\t') {
+        p++;
+      }
+    }
+  }
+  return FALSE;
+}
+
+static IMAGE *find_svchost_group_image(const WCHAR *group)
+{
+  for (IMAGE *img = g_images; img; img = img->Next) {
+    if (img->Exited || img->Terminating || !img->Key ||
+        !is_svchost(img->Key)) {
+      continue;
+    }
+    WCHAR other[128];
+    if (extract_svchost_group(img->Key, other, RTL_NUMBER_OF(other)) &&
+        !_wcsicmp(other, group)) {
+      return img;
+    }
+  }
+  return nullptr;
+}
+
+void RunAttachBuiltinHost(SERVICE *s)
+{
+  if (!s || s->Image || (s->Type & SERVICE_DRIVER)) {
+    return;
+  }
+  DWORD error = 0;
+  WCHAR *command = service_command(s, &error);
+  if (!command) {
+    return;
+  }
+  BOOL svchost = is_svchost(command);
+  BOOL own = (s->Type & SERVICE_WIN32_OWN_PROCESS) != 0;
+  if (!svchost && !ensure_builtin_binary(command)) {
+    SvcFree(command);
+    return;
+  }
+  IMAGE *img = nullptr;
+  WCHAR group[128] = {};
+  BOOL has_group =
+    svchost && extract_svchost_group(command, group, RTL_NUMBER_OF(group));
+  if (!own) {
+    if (has_group) {
+      img = find_svchost_group_image(group);
+    }
+    if (!img) {
+      WCHAR *key = image_key(command);
+      img = key ? find_image(key) : nullptr;
+      SvcFree(key);
+    }
+  }
+  if (!img) {
+    WCHAR canonical[MAX_PATH_ + 160] = {};
+    const WCHAR *launch_cmd = command;
+    if (has_group) {
+      WCHAR sysdir[MAX_PATH_] = {};
+      if (GetSystemDirectoryW(sysdir, RTL_NUMBER_OF(sysdir))) {
+        _snwprintf(
+          canonical, RTL_NUMBER_OF(canonical) - 1,
+          L"%ls\\svchost.exe -k %ls -p", sysdir, group
+        );
+        canonical[RTL_NUMBER_OF(canonical) - 1] = 0;
+        launch_cmd = canonical;
+      }
+    }
+    if (spawn_image(s, launch_cmd, &img) != ERROR_SUCCESS) {
+      img = nullptr;
+    }
+  }
+  SvcFree(command);
+  if (img) {
+    s->Image = img;
+    img->Services++;
+  }
+}
+
+DWORD RunServiceHostPid(const WCHAR *name)
+{
+  DWORD pid = 0;
+  EnterCriticalSection(&g_lock);
+  SERVICE *s = DbFind(name);
+  if (s && s->Image && s->Image->Pid) {
+    pid = s->Image->Pid;
+  }
+  LeaveCriticalSection(&g_lock);
+  return pid;
 }
 
 static IMAGE *find_image(const WCHAR *key)
@@ -1954,8 +2197,27 @@ static DWORD judge_control(SERVICE *s, DWORD control, BOOL *answered_here)
 {
     *answered_here = FALSE;
     DWORD state = s->Status.dwCurrentState;
-    if (state == SERVICE_STOPPED || !s->Image)
-        return ERROR_SERVICE_NOT_ACTIVE;
+    if (state == SERVICE_STOPPED) {
+      return ERROR_SERVICE_NOT_ACTIVE;
+    }
+    if (!s->Image || !s->StatusId) {
+      if (control == SERVICE_CONTROL_INTERROGATE) {
+        *answered_here = TRUE;
+        return ERROR_SUCCESS;
+      }
+      if (control == SERVICE_CONTROL_SHUTDOWN && g_shutdown) {
+        s->Status.dwCurrentState = SERVICE_STOPPED;
+        s->Status.dwControlsAccepted = 0;
+        state_changed(s, state);
+        *answered_here = TRUE;
+        return ERROR_SUCCESS;
+      }
+      DWORD needed = accepted_bit_of(control);
+      if (needed && !(s->Status.dwControlsAccepted & needed)) {
+        return ERROR_INVALID_SERVICE_CONTROL;
+      }
+      return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+    }
     if (state == SERVICE_STOP_PENDING)
         return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
     if (state == SERVICE_START_PENDING && control != SERVICE_CONTROL_STOP) {

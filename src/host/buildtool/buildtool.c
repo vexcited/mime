@@ -821,6 +821,9 @@ static int cmd_rom(int argc, char **argv) {
     else if (strstr(file, "/syswow64wbem/")) {
       dir = "SysWOW64/wbem";
     }
+    else if (strstr(file, "/windefender/")) {
+      dir = "windefender";
+    }
     else if (strstr(file, "/sysx64/")) {
       dir = "SysX64";
     }
@@ -842,6 +845,13 @@ static int cmd_rom(int argc, char **argv) {
       else {
         snprintf(path, sizeof(path), "\\Windows\\System32\\config\\%s", name);
       }
+    }
+    else if (strcmp(dir, "windefender") == 0) {
+      snprintf(
+        path, sizeof(path),
+        "\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.24090.11-0\\%s",
+        name
+      );
     }
     else {
       snprintf(path, sizeof(path), "\\Windows\\%s\\%s", dir, name);

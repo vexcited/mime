@@ -148,22 +148,22 @@ static BOOL prompt_uac(HANDLE client, const WCHAR *application, const WCHAR *com
         MIME_SHELL_EVENT ev = {};
         r = NtUserMimeShell(MIME_SHELLOP_WAIT, 200, (PUCHAR)&ev, sizeof(ev));
         if (r == 1 && ev.Kind == MIME_SHELL_EVENT_DIALOG_ANSWERED && ev.Id == id) {
-            allowed = ev.Arg == 0;
-            break;
+            LeaveCriticalSection(&g_uac_lock);
+            return ev.Arg == 0;
         }
         if (r < 0)
             break;
-        if (client && WaitForSingleObject(client, 0) == WAIT_OBJECT_0) {
-            MimeShellDialog end = {.op = MIME_SHELL_DIALOG, .id = id, .kind = MIME_DIALOG_END};
-            NtUserMimeShell(MIME_SHELLOP_COMMAND, 0, (PUCHAR)&end, sizeof(end));
+        if (client && WaitForSingleObject(client, 0) == WAIT_OBJECT_0)
             break;
-        }
         waited += 200;
         if (waited >= 2000) {
             allowed = TRUE;
             break;
         }
     }
+    d.kind = MIME_DIALOG_END;
+    d.id = id;
+    NtUserMimeShell(MIME_SHELLOP_COMMAND, 0, (PUCHAR)&d, sizeof(d));
     LeaveCriticalSection(&g_uac_lock);
     return allowed;
 }

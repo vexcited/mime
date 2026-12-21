@@ -1053,8 +1053,15 @@ unsigned long WINAPI svcctl_RStartServiceA_s(SC_RPC_HANDLE service, unsigned lon
         return ERROR_CALL_NOT_IMPLEMENTED;                                                                             \
     }
 
-NOT_SERVED(RLockServiceDatabase)
-NOT_SERVED(RUnlockServiceDatabase)
+#define HOOKED_BY_EXT(name)                                                   \
+  unsigned long WINAPI svcctl_##name##_s(handle_t binding)                    \
+  {                                                                           \
+    (void)binding;                                                            \
+    return ERROR_CALL_NOT_IMPLEMENTED;                                        \
+  }
+
+HOOKED_BY_EXT(RLockServiceDatabase)
+HOOKED_BY_EXT(RUnlockServiceDatabase)
 NOT_SERVED(RNotifyBootConfigStatus)
 NOT_SERVED(RI_ScSetServiceBitsW)
 NOT_SERVED(ROpenSCManagerW)
@@ -1071,16 +1078,16 @@ NOT_SERVED(RGetServiceKeyNameA)
 NOT_SERVED(RI_ScGetCurrentGroupStateW)
 NOT_SERVED(REnumServiceGroupW)
 NOT_SERVED(RChangeServiceConfig2A)
-NOT_SERVED(RQueryServiceConfig2A)
-NOT_SERVED(REnumServicesStatusExA)
-NOT_SERVED(RI_ScQueryServiceTagInfo)
+HOOKED_BY_EXT(RQueryServiceConfig2A)
+HOOKED_BY_EXT(REnumServicesStatusExA)
+HOOKED_BY_EXT(RI_ScQueryServiceTagInfo)
 NOT_SERVED(RCreateServiceWOW64A)
 NOT_SERVED(RI_ScQueryServiceTagInfoEx)
-NOT_SERVED(RNotifyServiceStatusChange)
-NOT_SERVED(RGetNotifyResults)
-NOT_SERVED(RCloseNotifyHandle)
+HOOKED_BY_EXT(RNotifyServiceStatusChange)
+HOOKED_BY_EXT(RGetNotifyResults)
+HOOKED_BY_EXT(RCloseNotifyHandle)
 NOT_SERVED(RControlServiceExA)
-NOT_SERVED(RControlServiceExW)
+HOOKED_BY_EXT(RControlServiceExW)
 NOT_SERVED(RI_ScSendPnPMessage)
 NOT_SERVED(RI_ScValidatePnPService)
 NOT_SERVED(RI_ScRegisterPreshutdownRestart)
@@ -1235,8 +1242,1060 @@ static const BYTE g_endpoint_sd[] = {
     0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
 };
 
+#define SC_RPC_LOCK_MAGIC 0x4B4C4353u
+#define SC_RPC_NOTIFY_MAGIC 0x544E4353u
+
+typedef struct SC_RPC_LOCK_OBJ {
+  DWORD Magic;
+  DWORD Pid;
+} SC_RPC_LOCK_OBJ;
+
+typedef struct SC_RPC_NOTIFY_OBJ {
+  DWORD Magic;
+  DWORD Pid;
+  UINT64 HandleId;
+  DWORD Mask;
+  ULONGLONG ThreadId;
+  BOOL Cancelled;
+  LONG Refs;
+} SC_RPC_NOTIFY_OBJ;
+
+typedef struct NDR_R {
+  const BYTE *data;
+  ULONG len;
+  ULONG pos;
+  BOOL fail;
+} NDR_R;
+
+typedef struct NDR_W {
+  BYTE *data;
+  ULONG len;
+  ULONG cap;
+  BOOL fail;
+} NDR_W;
+
+static void ndr_r_align(NDR_R *r, ULONG a)
+{
+  ULONG p = (r->pos + a - 1u) & ~(a - 1u);
+  if (p > r->len) {
+    r->fail = TRUE;
+    return;
+  }
+  r->pos = p;
+}
+
+static BOOL ndr_r_bytes(NDR_R *r, void *dst, ULONG n)
+{
+  if (r->fail || n > r->len - r->pos) {
+    r->fail = TRUE;
+    return FALSE;
+  }
+  if (dst && n) {
+    memcpy(dst, r->data + r->pos, n);
+  }
+  r->pos += n;
+  return TRUE;
+}
+
+static BOOL ndr_r_u32(NDR_R *r, DWORD *out)
+{
+  ndr_r_align(r, 4);
+  return ndr_r_bytes(r, out, 4);
+}
+
+static BOOL ndr_r_u64(NDR_R *r, ULONGLONG *out)
+{
+  ndr_r_align(r, 8);
+  return ndr_r_bytes(r, out, 8);
+}
+
+static char *ndr_r_cstr(NDR_R *r)
+{
+  DWORD max_cnt = 0;
+  DWORD off = 0;
+  DWORD act = 0;
+  if (!ndr_r_u32(r, &max_cnt) || !ndr_r_u32(r, &off) || !ndr_r_u32(r, &act)) {
+    return nullptr;
+  }
+  if (act > 65536 || act > r->len - r->pos) {
+    r->fail = TRUE;
+    return nullptr;
+  }
+  char *s = SvcAllocZero(act + 1);
+  if (!s) {
+    r->fail = TRUE;
+    return nullptr;
+  }
+  if (act) {
+    memcpy(s, r->data + r->pos, act);
+    r->pos += act;
+  }
+  return s;
+}
+
+static WCHAR *ndr_r_wstr(NDR_R *r)
+{
+  DWORD max_cnt = 0;
+  DWORD off = 0;
+  DWORD act = 0;
+  if (!ndr_r_u32(r, &max_cnt) || !ndr_r_u32(r, &off) || !ndr_r_u32(r, &act)) {
+    return nullptr;
+  }
+  if (act > 32768 || act * 2u > r->len - r->pos) {
+    r->fail = TRUE;
+    return nullptr;
+  }
+  WCHAR *s = SvcAllocZero((act + 1) * sizeof(WCHAR));
+  if (!s) {
+    r->fail = TRUE;
+    return nullptr;
+  }
+  if (act) {
+    memcpy(s, r->data + r->pos, act * sizeof(WCHAR));
+    r->pos += act * sizeof(WCHAR);
+  }
+  return s;
+}
+
+static void ndr_w_reserve(NDR_W *w, ULONG extra)
+{
+  if (w->fail || w->len + extra <= w->cap) {
+    return;
+  }
+  ULONG nc = w->cap ? w->cap * 2 : 256;
+  while (nc < w->len + extra) {
+    nc *= 2;
+  }
+  BYTE *p = SvcAlloc(nc);
+  if (!p) {
+    w->fail = TRUE;
+    return;
+  }
+  if (w->data && w->len) {
+    memcpy(p, w->data, w->len);
+  }
+  SvcFree(w->data);
+  w->data = p;
+  w->cap = nc;
+}
+
+static void ndr_w_bytes(NDR_W *w, const void *src, ULONG n)
+{
+  if (!n || w->fail) {
+    return;
+  }
+  ndr_w_reserve(w, n);
+  if (w->fail) {
+    return;
+  }
+  if (src) {
+    memcpy(w->data + w->len, src, n);
+  }
+  else {
+    memset(w->data + w->len, 0, n);
+  }
+  w->len += n;
+}
+
+static void ndr_w_align(NDR_W *w, ULONG a)
+{
+  ULONG p = (w->len + a - 1u) & ~(a - 1u);
+  if (p > w->len) {
+    ndr_w_bytes(w, nullptr, p - w->len);
+  }
+}
+
+static void ndr_w_u32(NDR_W *w, DWORD v)
+{
+  ndr_w_align(w, 4);
+  ndr_w_bytes(w, &v, 4);
+}
+
+static void ndr_w_u64(NDR_W *w, ULONGLONG v)
+{
+  ndr_w_align(w, 8);
+  ndr_w_bytes(w, &v, 8);
+}
+
+static void ndr_w_wstr(NDR_W *w, const WCHAR *s)
+{
+  DWORD cnt = (DWORD)wcslen(s) + 1;
+  ndr_w_u32(w, cnt);
+  ndr_w_u32(w, 0);
+  ndr_w_u32(w, cnt);
+  ndr_w_bytes(w, s, cnt * sizeof(WCHAR));
+}
+
+static void ndr_w_ctx(
+  NDR_W *w,
+  RPC_BINDING_HANDLE binding,
+  NDR_SCONTEXT ctx,
+  NDR_RUNDOWN rundown
+)
+{
+  BYTE wire[cbNDRContext] = {};
+  if (ctx) {
+    NDRSContextMarshall2(binding, ctx, wire, rundown, nullptr, 0);
+  }
+  ndr_w_align(w, 4);
+  ndr_w_bytes(w, wire, sizeof(wire));
+}
+
+static void ndr_finish_reply(PRPC_MESSAGE m, NDR_W *w)
+{
+  if (w->fail) {
+    SvcFree(w->data);
+    RpcRaiseException(RPC_S_OUT_OF_MEMORY);
+  }
+  ULONG alloc_len = (w->len + 3u) & ~3u;
+  m->BufferLength = alloc_len ? alloc_len : 4;
+  RPC_STATUS st = I_RpcGetBuffer(m);
+  if (st != RPC_S_OK) {
+    SvcFree(w->data);
+    RpcRaiseException(st);
+  }
+  if (w->len) {
+    memcpy(m->Buffer, w->data, w->len);
+  }
+  if (alloc_len > w->len) {
+    memset((BYTE *)m->Buffer + w->len, 0, alloc_len - w->len);
+  }
+  m->BufferLength = w->len;
+  SvcFree(w->data);
+}
+
+static void WINAPI lock_obj_rundown(void *ctx)
+{
+  SC_RPC_LOCK_OBJ *lk = ctx;
+  if (!lk || lk->Magic != SC_RPC_LOCK_MAGIC) {
+    return;
+  }
+  SCM_WRITER req, rep;
+  ScmWriterInit(&req, 0);
+  MainRpcRequest(lk->Pid, SCM_OP_UNLOCK_DATABASE, &req, &rep);
+  SvcFree(req.Data);
+  SvcFree(rep.Data);
+  lk->Magic = 0;
+  SvcFree(lk);
+}
+
+static void notify_obj_release(SC_RPC_NOTIFY_OBJ *n)
+{
+  if (InterlockedDecrement(&n->Refs) == 0) {
+    n->Magic = 0;
+    SvcFree(n);
+  }
+}
+
+static void WINAPI notify_obj_rundown(void *ctx)
+{
+  SC_RPC_NOTIFY_OBJ *n = ctx;
+  if (!n || n->Magic != SC_RPC_NOTIFY_MAGIC) {
+    return;
+  }
+  EnterCriticalSection(&g_lock);
+  n->Cancelled = TRUE;
+  WakeAllConditionVariable(&g_changed);
+  LeaveCriticalSection(&g_lock);
+  notify_obj_release(n);
+}
+
+static char *narrow_of_chars(const WCHAR *s, UINT32 chars, DWORD *bytes_out)
+{
+  if (!s) {
+    *bytes_out = 0;
+    return nullptr;
+  }
+  int n = chars
+    ? WideCharToMultiByte(CP_ACP, 0, s, (int)chars, nullptr, 0, nullptr, nullptr)
+    : 0;
+  if (n < 0) {
+    n = 0;
+  }
+  BOOL add_nul = !chars || s[chars - 1] != 0;
+  DWORD total = (DWORD)n + (add_nul ? 1u : 0u);
+  char *out = SvcAllocZero(total ? total : 1);
+  if (!out) {
+    *bytes_out = 0;
+    return nullptr;
+  }
+  if (n > 0) {
+    WideCharToMultiByte(CP_ACP, 0, s, (int)chars, out, n, nullptr, nullptr);
+  }
+  *bytes_out = total;
+  return out;
+}
+
+static DWORD query_buffer_ansi(
+  DWORD level,
+  SCM_READER *r,
+  BYTE *buffer,
+  ULONG size,
+  ULONG *needed
+)
+{
+  UINT32 chars[2] = {0, 0};
+  const WCHAR *text[2] = {nullptr, nullptr};
+  DWORD head = 4;
+  DWORD reset = 0;
+  DWORD count = 0;
+  const UCHAR *actions = nullptr;
+  if (level == SERVICE_CONFIG_FAILURE_ACTIONS) {
+    head = 20;
+    reset = ScmGetU32(r);
+    text[0] = ScmGetChars(r, &chars[0]);
+    text[1] = ScmGetChars(r, &chars[1]);
+    count = ScmGetU32(r);
+    if (count > SVC_MAX_FAILURE_ACTIONS) {
+      return ERROR_INVALID_DATA;
+    }
+    actions = r->Data + r->Position;
+    for (DWORD i = 0; i < 2 * count; i++) {
+      ScmGetU32(r);
+    }
+  }
+  else {
+    text[0] = ScmGetChars(r, &chars[0]);
+  }
+  if (r->Failed) {
+    return ERROR_INVALID_DATA;
+  }
+  char *ansi[2] = {nullptr, nullptr};
+  DWORD bytes[2] = {0, 0};
+  for (int i = 0; i < 2; i++) {
+    if (text[i]) {
+      ansi[i] = narrow_of_chars(text[i], chars[i], &bytes[i]);
+      if (!ansi[i]) {
+        SvcFree(ansi[0]);
+        SvcFree(ansi[1]);
+        return ERROR_NOT_ENOUGH_MEMORY;
+      }
+    }
+  }
+  DWORD at[2] = {0, 0};
+  DWORD total = head + count * 8;
+  for (int i = 0; i < 2; i++) {
+    at[i] = ansi[i] ? total : 0;
+    total += bytes[i];
+  }
+  *needed = total;
+  if (size < total) {
+    SvcFree(ansi[0]);
+    SvcFree(ansi[1]);
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
+  memset(buffer, 0, total);
+  for (int i = 0; i < 2; i++) {
+    if (ansi[i] && bytes[i]) {
+      memcpy(buffer + at[i], ansi[i], bytes[i]);
+    }
+  }
+  SvcFree(ansi[0]);
+  SvcFree(ansi[1]);
+  if (level != SERVICE_CONFIG_FAILURE_ACTIONS) {
+    memcpy(buffer, &at[0], 4);
+    return ERROR_SUCCESS;
+  }
+  DWORD fields[5] = {reset, at[0], at[1], count, count ? head : 0};
+  memcpy(buffer, fields, sizeof(fields));
+  if (count) {
+    memcpy(buffer + head, actions, count * 8);
+  }
+  return ERROR_SUCCESS;
+}
+
+static DWORD pack_services_ansi(
+  SCM_READER *r,
+  BYTE *buffer,
+  ULONG size,
+  ULONG *needed,
+  ULONG *returned,
+  ULONG *resume
+)
+{
+  DWORD count = ScmGetU32(r);
+  if (r->Failed) {
+    return ERROR_INVALID_DATA;
+  }
+  struct ENTRY_A {
+    char *Name;
+    char *Display;
+    DWORD NameBytes;
+    DWORD DisplayBytes;
+    DWORD Status[9];
+  } *items = count ? SvcAllocZero(count * sizeof(*items)) : nullptr;
+  if (count && !items) {
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  DWORD err = ERROR_SUCCESS;
+  for (DWORD i = 0; i < count; i++) {
+    UINT32 nchars = 0;
+    UINT32 dchars = 0;
+    const WCHAR *nw = ScmGetChars(r, &nchars);
+    const WCHAR *dw = ScmGetChars(r, &dchars);
+    for (DWORD k = 0; k < 9; k++) {
+      items[i].Status[k] = ScmGetU32(r);
+    }
+    if (r->Failed) {
+      err = ERROR_INVALID_DATA;
+      break;
+    }
+    items[i].Name = narrow_of_chars(nw ? nw : L"", nchars, &items[i].NameBytes);
+    items[i].Display =
+      narrow_of_chars(dw ? dw : L"", dchars, &items[i].DisplayBytes);
+    if (!items[i].Name || !items[i].Display) {
+      err = ERROR_NOT_ENOUGH_MEMORY;
+      break;
+    }
+  }
+  if (err) {
+    for (DWORD i = 0; i < count; i++) {
+      SvcFree(items[i].Name);
+      SvcFree(items[i].Display);
+    }
+    SvcFree(items);
+    return err;
+  }
+  DWORD entry = 8 + 4 * 9;
+  DWORD fit = 0;
+  DWORD used = 0;
+  for (; fit < count; fit++) {
+    DWORD more = entry + items[fit].NameBytes + items[fit].DisplayBytes;
+    if (used + more > size) {
+      break;
+    }
+    used += more;
+  }
+  DWORD rest = 0;
+  for (DWORD i = fit; i < count; i++) {
+    rest += entry + items[i].NameBytes + items[i].DisplayBytes;
+  }
+  DWORD at = size;
+  for (DWORD i = 0; i < fit; i++) {
+    BYTE *e = buffer + i * entry;
+    DWORD offsets[2];
+    at -= items[i].NameBytes;
+    offsets[0] = at;
+    memcpy(buffer + at, items[i].Name, items[i].NameBytes);
+    at -= items[i].DisplayBytes;
+    offsets[1] = at;
+    memcpy(buffer + at, items[i].Display, items[i].DisplayBytes);
+    memcpy(e, offsets, 8);
+    memcpy(e + 8, items[i].Status, 36);
+  }
+  for (DWORD i = 0; i < count; i++) {
+    SvcFree(items[i].Name);
+    SvcFree(items[i].Display);
+  }
+  SvcFree(items);
+  *returned = fit;
+  *needed = rest;
+  if (fit < count) {
+    if (resume) {
+      *resume += fit;
+    }
+    return ERROR_MORE_DATA;
+  }
+  if (resume) {
+    *resume = 0;
+  }
+  return ERROR_SUCCESS;
+}
+
+static void hook_lock_db(PRPC_MESSAGE m, NDR_R *r, NDR_W *w)
+{
+  BYTE in_ctx[cbNDRContext];
+  if (!ndr_r_bytes(r, in_ctx, sizeof(in_ctx))) {
+    ndr_w_ctx(w, m->Handle, nullptr, nullptr);
+    ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+    return;
+  }
+  NDR_SCONTEXT sc =
+    NDRSContextUnmarshall2(m->Handle, in_ctx, m->DataRepresentation, nullptr, 0);
+  SC_RPC_OBJECT *o = sc ? object_of(sc->userContext) : nullptr;
+  DWORD error = ERROR_INVALID_HANDLE;
+  NDR_SCONTEXT out_ctx = nullptr;
+  if (o && o->Id) {
+    SCM_WRITER req, rep;
+    SCM_READER rr;
+    request_with(&req, o->Id);
+    error = call(SCM_OP_LOCK_DATABASE, &req, &rr, &rep);
+    SvcFree(rep.Data);
+    if (!error) {
+      SC_RPC_LOCK_OBJ *lk = SvcAllocZero(sizeof(*lk));
+      if (!lk) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+      }
+      else {
+        lk->Magic = SC_RPC_LOCK_MAGIC;
+        lk->Pid = caller_pid();
+        out_ctx = NDRSContextUnmarshall2(
+          m->Handle, nullptr, m->DataRepresentation, nullptr, 0
+        );
+        if (out_ctx) {
+          out_ctx->userContext = lk;
+        }
+        else {
+          lock_obj_rundown(lk);
+          error = ERROR_NOT_ENOUGH_MEMORY;
+        }
+      }
+    }
+  }
+  ndr_w_ctx(w, m->Handle, out_ctx, lock_obj_rundown);
+  ndr_w_u32(w, error);
+}
+
+static void hook_unlock_db(PRPC_MESSAGE m, NDR_R *r, NDR_W *w)
+{
+  BYTE in_ctx[cbNDRContext];
+  if (!ndr_r_bytes(r, in_ctx, sizeof(in_ctx))) {
+    ndr_w_ctx(w, m->Handle, nullptr, nullptr);
+    ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+    return;
+  }
+  NDR_SCONTEXT sc =
+    NDRSContextUnmarshall2(m->Handle, in_ctx, m->DataRepresentation, nullptr, 0);
+  SC_RPC_LOCK_OBJ *lk = sc ? (SC_RPC_LOCK_OBJ *)sc->userContext : nullptr;
+  DWORD error = ERROR_INVALID_SERVICE_LOCK;
+  if (lk && lk->Magic == SC_RPC_LOCK_MAGIC) {
+    SCM_WRITER req, rep;
+    SCM_READER rr;
+    ScmWriterInit(&req, 0);
+    error = call(SCM_OP_UNLOCK_DATABASE, &req, &rr, &rep);
+    SvcFree(rep.Data);
+    lk->Magic = 0;
+    SvcFree(lk);
+    sc->userContext = nullptr;
+  }
+  ndr_w_ctx(w, m->Handle, sc, lock_obj_rundown);
+  ndr_w_u32(w, error);
+}
+
+static void hook_query_config2_a(PRPC_MESSAGE m, NDR_R *r, NDR_W *w)
+{
+  BYTE in_ctx[cbNDRContext];
+  DWORD level = 0;
+  DWORD cb_buf = 0;
+  if (!ndr_r_bytes(r, in_ctx, sizeof(in_ctx)) || !ndr_r_u32(r, &level) ||
+      !ndr_r_u32(r, &cb_buf) || cb_buf > 8192) {
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+    return;
+  }
+  NDR_SCONTEXT sc =
+    NDRSContextUnmarshall2(m->Handle, in_ctx, m->DataRepresentation, nullptr, 0);
+  SC_RPC_OBJECT *o = sc ? object_of(sc->userContext) : nullptr;
+  BYTE *buf = cb_buf ? SvcAllocZero(cb_buf) : nullptr;
+  ULONG needed = 0;
+  DWORD error = ERROR_INVALID_HANDLE;
+  if (cb_buf && !buf) {
+    error = ERROR_NOT_ENOUGH_MEMORY;
+  }
+  else if (o && o->Id) {
+    BOOL number = level == SERVICE_CONFIG_DELAYED_AUTO_START_INFO ||
+                  level == SERVICE_CONFIG_FAILURE_ACTIONS_FLAG ||
+                  level == SERVICE_CONFIG_SERVICE_SID_INFO ||
+                  level == SERVICE_CONFIG_PRESHUTDOWN_INFO ||
+                  level == SERVICE_CONFIG_LAUNCH_PROTECTED ||
+                  level == SERVICE_CONFIG_PREFERRED_NODE;
+    if (!number && level != SERVICE_CONFIG_DESCRIPTION &&
+        level != SERVICE_CONFIG_FAILURE_ACTIONS &&
+        level != SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO) {
+      error = ERROR_INVALID_LEVEL;
+    }
+    else {
+      SCM_WRITER req, rep;
+      SCM_READER rr;
+      request_with(&req, o->Id);
+      ScmPutU32(&req, level);
+      error = call(SCM_OP_QUERY_CONFIG2, &req, &rr, &rep);
+      if (!error && number) {
+        DWORD val = ScmGetU32(&rr);
+        needed = sizeof(DWORD);
+        if (rr.Failed) {
+          error = ERROR_INVALID_DATA;
+        }
+        else if (cb_buf < sizeof(DWORD)) {
+          error = ERROR_INSUFFICIENT_BUFFER;
+        }
+        else {
+          memcpy(buf, &val, sizeof(val));
+        }
+      }
+      else if (!error) {
+        error = query_buffer_ansi(level, &rr, buf, cb_buf, &needed);
+      }
+      SvcFree(rep.Data);
+    }
+  }
+  ndr_w_u32(w, cb_buf);
+  ndr_w_bytes(w, buf, cb_buf);
+  ndr_w_u32(w, needed);
+  ndr_w_u32(w, error);
+  SvcFree(buf);
+}
+
+static void hook_enum_services_ex_a(PRPC_MESSAGE m, NDR_R *r, NDR_W *w)
+{
+  BYTE in_ctx[cbNDRContext];
+  DWORD info_level = 0;
+  DWORD svc_type = 0;
+  DWORD svc_state = 0;
+  DWORD cb_buf = 0;
+  DWORD resume_ref = 0;
+  DWORD resume_val = 0;
+  DWORD group_ref = 0;
+  if (!ndr_r_bytes(r, in_ctx, sizeof(in_ctx)) || !ndr_r_u32(r, &info_level) ||
+      !ndr_r_u32(r, &svc_type) || !ndr_r_u32(r, &svc_state) ||
+      !ndr_r_u32(r, &cb_buf) || !ndr_r_u32(r, &resume_ref)) {
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+    return;
+  }
+  if (resume_ref && !ndr_r_u32(r, &resume_val)) {
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+    return;
+  }
+  char *group_a = nullptr;
+  if (ndr_r_u32(r, &group_ref) && group_ref) {
+    group_a = ndr_r_cstr(r);
+  }
+  if (r->fail || cb_buf > 262144) {
+    SvcFree(group_a);
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+    return;
+  }
+  NDR_SCONTEXT sc =
+    NDRSContextUnmarshall2(m->Handle, in_ctx, m->DataRepresentation, nullptr, 0);
+  SC_RPC_OBJECT *o = sc ? object_of(sc->userContext) : nullptr;
+  BYTE *buf = cb_buf ? SvcAllocZero(cb_buf) : nullptr;
+  ULONG needed = 0;
+  ULONG returned = 0;
+  DWORD error = ERROR_INVALID_HANDLE;
+  if (cb_buf && !buf) {
+    error = ERROR_NOT_ENOUGH_MEMORY;
+  }
+  else if (info_level != 0) {
+    error = ERROR_INVALID_LEVEL;
+  }
+  else if (o && o->Id) {
+    WCHAR *group_w = group_a ? wide_of(group_a) : nullptr;
+    SCM_WRITER req, rep;
+    SCM_READER rr;
+    request_with(&req, o->Id);
+    ScmPutU32(&req, svc_type);
+    ScmPutU32(&req, svc_state);
+    ScmPutU32(&req, resume_ref ? resume_val : 0);
+    ScmPutString(&req, group_w);
+    SvcFree(group_w);
+    error = call(SCM_OP_ENUM_SERVICES, &req, &rr, &rep);
+    if (!error) {
+      error = pack_services_ansi(
+        &rr, buf, cb_buf, &needed, &returned, resume_ref ? &resume_val : nullptr
+      );
+    }
+    SvcFree(rep.Data);
+  }
+  SvcFree(group_a);
+  ndr_w_u32(w, cb_buf);
+  ndr_w_bytes(w, buf, cb_buf);
+  ndr_w_u32(w, needed);
+  ndr_w_u32(w, returned);
+  if (resume_ref) {
+    ndr_w_u32(w, 0x00020000u);
+    ndr_w_u32(w, resume_val);
+  }
+  else {
+    ndr_w_u32(w, 0);
+  }
+  ndr_w_u32(w, error);
+  SvcFree(buf);
+}
+
+static void hook_query_tag_info(PRPC_MESSAGE m, NDR_R *r, NDR_W *w)
+{
+  (void)m;
+  DWORD first = 0;
+  DWORD second = 0;
+  if (!ndr_r_u32(r, &first)) {
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+    return;
+  }
+  DWORD level = first;
+  if (level < 1 || level > 3) {
+    if (r->len >= 28) {
+      r->pos = 20;
+      if (!ndr_r_u32(r, &level)) {
+        ndr_w_u32(w, 0);
+        ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+        return;
+      }
+    }
+    else {
+      ndr_w_u32(w, 0);
+      ndr_w_u32(w, ERROR_INVALID_LEVEL);
+      return;
+    }
+  }
+  if (!ndr_r_u32(r, &second)) {
+    ndr_w_u32(w, level);
+    ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+    return;
+  }
+  DWORD pid = 0;
+  DWORD tag = 0;
+  if (level == 1) {
+    if (!ndr_r_u32(r, &pid) || !ndr_r_u32(r, &tag)) {
+      ndr_w_u32(w, level);
+      ndr_w_u32(w, 0);
+      ndr_w_u32(w, 0);
+      ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+      return;
+    }
+    WCHAR found[SVC_NAME_MAX + 1] = {};
+    BOOL ok = FALSE;
+    EnterCriticalSection(&g_lock);
+    DWORD self_pid = GetCurrentProcessId();
+    for (SERVICE *s = g_services; s; s = s->Next) {
+      if (s->Status.dwCurrentState == SERVICE_STOPPED) {
+        continue;
+      }
+      DWORD spid = s->Image ? s->Image->Pid : self_pid;
+      if (spid != pid) {
+        continue;
+      }
+      if (s->Tag == tag || (tag == 1 && !found[0])) {
+        SvcCopyName(found, s->Name, SVC_NAME_MAX);
+        ok = TRUE;
+        if (s->Tag == tag) {
+          break;
+        }
+      }
+    }
+    LeaveCriticalSection(&g_lock);
+    ndr_w_u32(w, level);
+    if (ok) {
+      ndr_w_u32(w, 1u);
+      ndr_w_u32(w, 0x00020000u);
+      ndr_w_wstr(w, found);
+      ndr_w_u32(w, ERROR_SUCCESS);
+    }
+    else {
+      ndr_w_u32(w, 0);
+      ndr_w_u32(w, 0);
+      ndr_w_u32(w, ERROR_NOT_FOUND);
+    }
+    return;
+  }
+  ndr_w_u32(w, level);
+  ndr_w_u32(w, 0);
+  ndr_w_u32(w, 0);
+  ndr_w_u32(w, ERROR_NOT_FOUND);
+}
+
+static GUID g_scm_process_guid;
+
+static void hook_notify_change(PRPC_MESSAGE m, NDR_R *r, NDR_W *w)
+{
+  BYTE in_ctx[cbNDRContext];
+  DWORD info_level = 0;
+  DWORD sw = 0;
+  DWORD ptr = 0;
+  ULONGLONG thread_id = 0;
+  DWORD mask = 0;
+  if (!ndr_r_bytes(r, in_ctx, sizeof(in_ctx)) || !ndr_r_u32(r, &info_level) ||
+      !ndr_r_u32(r, &sw) || !ndr_r_u32(r, &ptr)) {
+    GUID z = {};
+    ndr_w_bytes(w, &z, sizeof(z));
+    ndr_w_u32(w, 0);
+    ndr_w_ctx(w, m->Handle, nullptr, nullptr);
+    ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+    return;
+  }
+  if (ptr) {
+    if (!ndr_r_u64(r, &thread_id) || !ndr_r_u32(r, &mask)) {
+      GUID z = {};
+      ndr_w_bytes(w, &z, sizeof(z));
+      ndr_w_u32(w, 0);
+      ndr_w_ctx(w, m->Handle, nullptr, nullptr);
+      ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+      return;
+    }
+  }
+  NDR_SCONTEXT sc =
+    NDRSContextUnmarshall2(m->Handle, in_ctx, m->DataRepresentation, nullptr, 0);
+  SC_RPC_OBJECT *o = sc ? object_of(sc->userContext) : nullptr;
+  DWORD error = ERROR_INVALID_HANDLE;
+  NDR_SCONTEXT out_ctx = nullptr;
+  if (!g_scm_process_guid.Data1 && !g_scm_process_guid.Data2) {
+    UuidCreate(&g_scm_process_guid);
+  }
+  if (info_level != 2) {
+    error = ERROR_INVALID_LEVEL;
+  }
+  else if (o && o->Id) {
+    SC_RPC_NOTIFY_OBJ *n = SvcAllocZero(sizeof(*n));
+    if (!n) {
+      error = ERROR_NOT_ENOUGH_MEMORY;
+    }
+    else {
+      n->Magic = SC_RPC_NOTIFY_MAGIC;
+      n->Pid = caller_pid();
+      n->HandleId = o->Id;
+      n->Mask = mask;
+      n->ThreadId = thread_id;
+      n->Refs = 1;
+      out_ctx = NDRSContextUnmarshall2(
+        m->Handle, nullptr, m->DataRepresentation, nullptr, 0
+      );
+      if (out_ctx) {
+        out_ctx->userContext = n;
+        error = ERROR_SUCCESS;
+      }
+      else {
+        SvcFree(n);
+        error = ERROR_NOT_ENOUGH_MEMORY;
+      }
+    }
+  }
+  ndr_w_bytes(w, &g_scm_process_guid, sizeof(g_scm_process_guid));
+  ndr_w_u32(w, 0);
+  ndr_w_ctx(w, m->Handle, out_ctx, notify_obj_rundown);
+  ndr_w_u32(w, error);
+}
+
+static void hook_get_notify_results(PRPC_MESSAGE m, NDR_R *r, NDR_W *w)
+{
+  BYTE in_ctx[cbNDRContext];
+  if (!ndr_r_bytes(r, in_ctx, sizeof(in_ctx))) {
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+    return;
+  }
+  NDR_SCONTEXT sc =
+    NDRSContextUnmarshall2(m->Handle, in_ctx, m->DataRepresentation, nullptr, 0);
+  SC_RPC_NOTIFY_OBJ *n = sc ? (SC_RPC_NOTIFY_OBJ *)sc->userContext : nullptr;
+  if (!n || n->Magic != SC_RPC_NOTIFY_MAGIC) {
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, ERROR_INVALID_HANDLE);
+    return;
+  }
+  InterlockedIncrement(&n->Refs);
+  DWORD status_words[9] = {};
+  DWORD triggered = 0;
+  DWORD notify_status = ERROR_SUCCESS;
+  DWORD error = ERROR_SUCCESS;
+  for (;;) {
+    if (n->Cancelled || g_shutdown) {
+      notify_status = ERROR_REQUEST_ABORTED;
+      break;
+    }
+    SCM_WRITER req, rep;
+    SCM_READER rr;
+    request_with(&req, n->HandleId);
+    DWORD qerr = call(SCM_OP_QUERY_STATUS, &req, &rr, &rep);
+    if (!qerr) {
+      read_status(&rr, status_words, 9);
+      SvcFree(rep.Data);
+      DWORD state = status_words[1];
+      DWORD bit = (state >= 1 && state <= 7) ? (1u << (state - 1)) : 0;
+      if (bit && (n->Mask & bit)) {
+        triggered = bit;
+        break;
+      }
+    }
+    else {
+      SvcFree(rep.Data);
+      if (qerr != ERROR_INVALID_HANDLE) {
+        error = qerr;
+        break;
+      }
+    }
+    EnterCriticalSection(&g_lock);
+    if (!n->Cancelled && !g_shutdown) {
+      SleepConditionVariableCS(&g_changed, &g_lock, 1000);
+    }
+    LeaveCriticalSection(&g_lock);
+  }
+  ULONGLONG tid = n->ThreadId;
+  DWORD mask = n->Mask;
+  notify_obj_release(n);
+  if (error) {
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, error);
+    return;
+  }
+  ndr_w_u32(w, 0x00020000u);
+  ndr_w_u32(w, 1u);
+  ndr_w_u32(w, 1u);
+  ndr_w_u32(w, 2u);
+  ndr_w_u32(w, 2u);
+  ndr_w_u32(w, 0x00020004u);
+  ndr_w_u64(w, tid);
+  ndr_w_u32(w, mask);
+  ndr_w_bytes(w, nullptr, 32);
+  for (int i = 0; i < 9; i++) {
+    ndr_w_u32(w, status_words[i]);
+  }
+  ndr_w_u32(w, notify_status);
+  ndr_w_u32(w, 0);
+  ndr_w_u32(w, triggered);
+  ndr_w_u32(w, 0);
+  ndr_w_u32(w, ERROR_SUCCESS);
+}
+
+static void hook_close_notify(PRPC_MESSAGE m, NDR_R *r, NDR_W *w)
+{
+  BYTE in_ctx[cbNDRContext];
+  if (!ndr_r_bytes(r, in_ctx, sizeof(in_ctx))) {
+    ndr_w_ctx(w, m->Handle, nullptr, nullptr);
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+    return;
+  }
+  NDR_SCONTEXT sc =
+    NDRSContextUnmarshall2(m->Handle, in_ctx, m->DataRepresentation, nullptr, 0);
+  SC_RPC_NOTIFY_OBJ *n = sc ? (SC_RPC_NOTIFY_OBJ *)sc->userContext : nullptr;
+  DWORD error = ERROR_INVALID_HANDLE;
+  if (n && n->Magic == SC_RPC_NOTIFY_MAGIC) {
+    EnterCriticalSection(&g_lock);
+    n->Cancelled = TRUE;
+    WakeAllConditionVariable(&g_changed);
+    LeaveCriticalSection(&g_lock);
+    sc->userContext = nullptr;
+    notify_obj_release(n);
+    error = ERROR_SUCCESS;
+  }
+  ndr_w_ctx(w, m->Handle, sc, notify_obj_rundown);
+  ndr_w_u32(w, 0);
+  ndr_w_u32(w, error);
+}
+
+static void hook_control_service_ex_w(PRPC_MESSAGE m, NDR_R *r, NDR_W *w)
+{
+  BYTE in_ctx[cbNDRContext];
+  DWORD control = 0;
+  DWORD level = 0;
+  DWORD sw = 0;
+  DWORD ptr = 0;
+  DWORD reason = 0;
+  if (!ndr_r_bytes(r, in_ctx, sizeof(in_ctx)) || !ndr_r_u32(r, &control) ||
+      !ndr_r_u32(r, &level) || !ndr_r_u32(r, &sw) || !ndr_r_u32(r, &ptr)) {
+    ndr_w_u32(w, 1u);
+    ndr_w_u32(w, 0);
+    ndr_w_u32(w, ERROR_INVALID_PARAMETER);
+    return;
+  }
+  if (ptr) {
+    DWORD comment_ref = 0;
+    ndr_r_u32(r, &reason);
+    if (ndr_r_u32(r, &comment_ref) && comment_ref) {
+      WCHAR *comment = ndr_r_wstr(r);
+      SvcFree(comment);
+    }
+  }
+  NDR_SCONTEXT sc =
+    NDRSContextUnmarshall2(m->Handle, in_ctx, m->DataRepresentation, nullptr, 0);
+  SC_RPC_OBJECT *o = sc ? object_of(sc->userContext) : nullptr;
+  DWORD status_words[9] = {};
+  DWORD error = ERROR_INVALID_HANDLE;
+  if (level != 1) {
+    error = ERROR_INVALID_LEVEL;
+  }
+  else if (o && o->Id) {
+    SCM_WRITER req, rep;
+    SCM_READER rr;
+    request_with(&req, o->Id);
+    ScmPutU32(&req, control);
+    ScmPutU32(&req, level);
+    ScmPutU32(&req, reason);
+    error = call(SCM_OP_CONTROL_SERVICE, &req, &rr, &rep);
+    if (!error) {
+      read_status(&rr, status_words, 9);
+    }
+    SvcFree(rep.Data);
+  }
+  ndr_w_u32(w, level);
+  if (level == 1) {
+    ndr_w_u32(w, 0x00020000u);
+    for (int i = 0; i < 9; i++) {
+      ndr_w_u32(w, status_words[i]);
+    }
+  }
+  else {
+    ndr_w_u32(w, 0);
+  }
+  ndr_w_u32(w, error);
+}
+
+static int svcctl_ext_hook(PRPC_MESSAGE m)
+{
+  switch (m->ProcNum) {
+    case 3:
+    case 8:
+    case 38:
+    case 41:
+    case 43:
+    case 47:
+    case 48:
+    case 49:
+    case 51:
+      break;
+    default:
+      return 0;
+  }
+  NDR_R r = {(const BYTE *)m->Buffer, m->BufferLength, 0, FALSE};
+  NDR_W w = {};
+  switch (m->ProcNum) {
+    case 3:
+      hook_lock_db(m, &r, &w);
+      break;
+    case 8:
+      hook_unlock_db(m, &r, &w);
+      break;
+    case 38:
+      hook_query_config2_a(m, &r, &w);
+      break;
+    case 41:
+      hook_enum_services_ex_a(m, &r, &w);
+      break;
+    case 43:
+      hook_query_tag_info(m, &r, &w);
+      break;
+    case 47:
+      hook_notify_change(m, &r, &w);
+      break;
+    case 48:
+      hook_get_notify_results(m, &r, &w);
+      break;
+    case 49:
+      hook_close_notify(m, &r, &w);
+      break;
+    case 51:
+      hook_control_service_ex_w(m, &r, &w);
+      break;
+  }
+  ndr_finish_reply(m, &w);
+  return 1;
+}
+
 void RpcStart(void)
 {
+    svcctl_hook = svcctl_ext_hook;
     RPC_STATUS status = RpcServerUseProtseqEpW((RPC_WSTR)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
                                                (RPC_WSTR)L"ntsvcs", (void *)g_endpoint_sd);
     if (!status)

@@ -65,6 +65,15 @@
 [HKLM\SYSTEM\CurrentControlSet\Control\Lsa\AccessProviders\Windows NT Access Provider]
 "ProviderPath"=expand:"%SystemRoot%\\system32\\ntmarta.dll"
 
+[HKLM\SYSTEM\CurrentControlSet\Control\NetworkProvider\HwOrder]
+"ProviderOrder"="LanmanWorkstation"
+
+[HKLM\SYSTEM\CurrentControlSet\Control\NetworkProvider\Order]
+"ProviderOrder"="LanmanWorkstation"
+
+[HKLM\SYSTEM\CurrentControlSet\Control\NetworkProvider\ProviderOrder]
+"LanmanWorkstation"=dword:000007d0
+
 ; the service control manager reads this key and takes its defaults for the values it does not find.
 [HKLM\SYSTEM\CurrentControlSet\Control\SCMConfig]
 
