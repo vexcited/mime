@@ -51,38 +51,59 @@ void MmFreeSystemVa(PVOID va, SIZE_T pages)
     KeReleaseSpinLock(&g_lock, irql);
 }
 
-PVOID MmAllocateIndependentPages(SIZE_T bytes, ULONG node)
+ULONG64 MmAllocateContiguousNoZero(SIZE_T pages);
+
+PVOID MiAllocateSystemPages(SIZE_T pages, ULONG64 attrs, BOOLEAN zero)
 {
-    (void)node;
+  if (!pages)
+    return nullptr;
 #ifdef __x86_64__
-    ULONG64 took = KiForeignEnter(nullptr, nullptr);
+  ULONG64 took = KiCurrentThread() ? KiForeignEnter(nullptr, nullptr) : 0;
 #endif
-    SIZE_T count = BYTES_TO_PAGES(bytes);
-    PUCHAR va = MmAllocateSystemVa(count);
-    if (!va) {
-#ifdef __x86_64__
-        KiForeignLeave(took);
-#endif
-        return nullptr;
-    }
-    for (SIZE_T i = 0; i < count; i++) {
-        ULONG64 page = MmAllocatePage();
-        if (!page || !MiMapPage(MiKernelRoot(), (ULONG_PTR)va + i * PAGE_SIZE, page, MM_KERNEL_RW)) {
-            if (page)
-                MmFreePage(page);
-            for (SIZE_T j = 0; j < i; j++)
-                MmFreePage(MiUnmapPage(MiKernelRoot(), (ULONG_PTR)va + j * PAGE_SIZE, 0) & MM_PTE_ADDR_MASK);
-            MmFreeSystemVa(va, count);
-#ifdef __x86_64__
-            KiForeignLeave(took);
-#endif
-            return nullptr;
-        }
-    }
+  PUCHAR va = MmAllocateSystemVa(pages);
+  if (!va) {
 #ifdef __x86_64__
     KiForeignLeave(took);
 #endif
-    return va;
+    return nullptr;
+  }
+  ULONG64 contig = zero ? MmAllocateContiguous(pages)
+                        : MmAllocateContiguousNoZero(pages);
+  for (SIZE_T i = 0; i < pages; i++) {
+    ULONG64 page = contig ? contig + (i << PAGE_SHIFT)
+                          : (zero ? MmAllocatePage() : MmAllocatePageNoZero());
+    if (!page ||
+        !MiMapPage(MiKernelRoot(), (ULONG_PTR)va + i * PAGE_SIZE, page, attrs)) {
+      if (contig) {
+        for (SIZE_T j = 0; j < i; j++)
+          MiUnmapPage(MiKernelRoot(), (ULONG_PTR)va + j * PAGE_SIZE, 0);
+        MmFreeContiguous(contig, pages);
+      }
+      else {
+        if (page)
+          MmFreePage(page);
+        for (SIZE_T j = 0; j < i; j++)
+          MmFreePage(
+            MiUnmapPage(MiKernelRoot(), (ULONG_PTR)va + j * PAGE_SIZE, 0) &
+            MM_PTE_ADDR_MASK);
+      }
+      MmFreeSystemVa(va, pages);
+#ifdef __x86_64__
+      KiForeignLeave(took);
+#endif
+      return nullptr;
+    }
+  }
+#ifdef __x86_64__
+  KiForeignLeave(took);
+#endif
+  return va;
+}
+
+PVOID MmAllocateIndependentPages(SIZE_T bytes, ULONG node)
+{
+  (void)node;
+  return MiAllocateSystemPages(BYTES_TO_PAGES(bytes), MM_KERNEL_RW, TRUE);
 }
 
 static void unmap_and_free_range(ULONG_PTR va, SIZE_T count)
@@ -160,7 +181,7 @@ void MmFreeIndependentPages(PVOID va, SIZE_T bytes)
     if (!count)
         return;
 #ifdef __x86_64__
-    ULONG64 took = KiForeignEnter(nullptr, nullptr);
+    ULONG64 took = KiCurrentThread() ? KiForeignEnter(nullptr, nullptr) : 0;
 #endif
     unmap_and_free_range((ULONG_PTR)va, count);
     MmFreeSystemVa(va, count);

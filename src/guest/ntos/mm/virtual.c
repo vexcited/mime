@@ -900,8 +900,7 @@ static ULONG64 reprotect_pte(ULONG64 v, ULONG protect, BOOLEAN watch, PMMVAD vad
         if ((v & MM_PTE_SW_CODE) && (protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY |
                                                 PAGE_EXECUTE_WRITECOPY)))
             attrs = MI_PTE_SET_RO(attrs) | MM_PTE_SW_CODE;
-        if (((v & MM_PTE_SW_SHADOW) ||
-             ((vad->Flags & MM_VAD_GENUINE_SHADOW) && (v & MM_PTE_SW_SHARED))) &&
+        if (((v & MM_PTE_SW_SHADOW) || (vad->Flags & MM_VAD_GENUINE_SHADOW)) &&
             (protect & EXECUTABLE_PROTECTION)) {
           attrs = MI_PTE_SET_SHADOW_NX(attrs);
           if (protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))
@@ -1587,8 +1586,9 @@ NTSTATUS MiAllocateVirtualEx(PEPROCESS process, PVOID *base_io, SIZE_T *size_io,
             ExFreePool(vad);
     } else {
         PMMVAD vad = MiFindVad(as, start);
-        if (!vad || end > vad->EndVa || (vad->Flags & MM_VAD_PLACEHOLDER) || vad->Type == MiVadShared ||
-            vad->Type == MiVadImage)
+        if (!vad || end > vad->EndVa ||
+            (vad->Flags & (MM_VAD_PLACEHOLDER | MM_VAD_SHADOW_BACKING)) ||
+            vad->Type == MiVadShared || vad->Type == MiVadImage)
             status = STATUS_CONFLICTING_ADDRESSES;
         else if (reset && vad->Type == MiVadMapped && vad->Section && !vad->Section->File &&
                  !(vad->Section->Flags & (SEC_IMAGE | MI_SECTION_PHYSICAL))) {
@@ -1984,7 +1984,8 @@ NTSTATUS MiQueryVirtual(PEPROCESS process, PVOID base, PMEMORY_BASIC_INFORMATION
  */
 static ULONG image_touch_protect(PMMVAD vad, ULONG protect, BOOLEAN write)
 {
-    if (!write || vad->Type != MiVadImage)
+    if (!write || vad->Type != MiVadImage ||
+        (vad->Flags & MM_VAD_GENUINE_SHADOW))
         return protect;
     if ((protect & 0xFF) == PAGE_WRITECOPY)
         return (protect & ~0xFFu) | PAGE_READWRITE;
@@ -2453,6 +2454,9 @@ static BOOLEAN grow_user_stack(ULONG_PTR page)
     return !overflow;
 }
 
+void MiUserShadowNoteCowPage(PMMADDRESS_SPACE as, ULONG_PTR page,
+                             ULONG64 orig_pa);
+
 static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCESSOR_MODE mode)
 {
     if (va > MM_HIGHEST_USER_ADDRESS)
@@ -2493,20 +2497,21 @@ static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCE
             }
         } else if ((v & MM_PTE_VALID) && write && (v & MM_PTE_SW_COW) && !(v & MM_PTE_SW_SHARED)) {
             /* the page is the process's own already, a relocated image page for one: nothing to copy. */
+            if ((v & MM_PTE_SW_SHADOW) || (vad->Flags & MM_VAD_GENUINE_SHADOW))
+                MiUserShadowNoteCowPage(as, page, v & MM_PTE_ADDR_MASK);
             ULONG64 nv = MI_PTE_SET_RW(v & ~MM_PTE_SW_COW);
-            if (v & MM_PTE_SW_SHADOW)
-                nv = MI_PTE_CLEAR_SHADOW_NX(nv);
             MiUpgradePte(as->Root, page, nv, as->Asid);
             handled = TRUE;
         } else if ((v & MM_PTE_VALID) && write && (v & MM_PTE_SW_COW)) {
             ULONG64 pa = MmAllocatePageNoZero();
             if (pa) {
-                memcpy(HalPhysmap(pa), HalPhysmap(v & MM_PTE_ADDR_MASK), PAGE_SIZE);
+                ULONG64 orig_pa = v & MM_PTE_ADDR_MASK;
+                memcpy(HalPhysmap(pa), HalPhysmap(orig_pa), PAGE_SIZE);
+                if ((v & MM_PTE_SW_SHADOW) || (vad->Flags & MM_VAD_GENUINE_SHADOW))
+                    MiUserShadowNoteCowPage(as, page, orig_pa);
                 if (v & MM_PTE_SW_CODE)
                     code_log(as, page);
                 ULONG64 attrs = MI_PTE_SET_RW(v & ~(MM_PTE_ADDR_MASK | MM_PTE_SW_COW | MM_PTE_SW_SHARED | MM_PTE_SW_CODE));
-                if (v & MM_PTE_SW_SHADOW)
-                    attrs = MI_PTE_CLEAR_SHADOW_NX(attrs);
                 MiForgetLeafPfn(v, page);
                 MiRecordLeafPfn(pa, page, pte);
                 MiWritePte(as->Root, page, pa | attrs, as->Asid);
@@ -3207,35 +3212,27 @@ static NTSTATUS query_working_set_ex(PEPROCESS process, PVOID info,
                 ULONG64 pte = MiReadPte(as->Root, va & ~(ULONG_PTR)(PAGE_SIZE - 1));
                 ULONG prot = pte_committed(pte) ? MiPteToProtect(pte) : 0;
                 BOOLEAN view = vad->Type != MiVadPrivate;
-                /*
-                 * a page a view copied on write is the process's own, which windows reports as a private page. an
-                 * image mime relocated into pages of its own, where windows shares relocated pages, keeps the word.
-                 */
-                BOOLEAN own_relocation = vad->Type == MiVadImage && vad->Section &&
-                                         vad->StartVa != vad->Section->Image.ImageBase &&
-                                         !(vad->Flags & MM_VAD_RELOCATED_SHARED);
                 BOOLEAN shared =
-                  view && (vad->Type == MiVadShared || own_relocation ||
-                           !(pte & MM_PTE_VALID) || (pte & MM_PTE_SW_SHARED));
+                  view && (vad->Type == MiVadShared || !(pte & MM_PTE_VALID) ||
+                           (pte & MM_PTE_SW_SHARED));
                 BOOLEAN shared_original = shared && vad->Type == MiVadImage;
                 BOOLEAN live = (pte & MM_PTE_VALID) &&
                                !(pte & MM_PTE_SW_TRIMMED) &&
                                !(prot & (PAGE_NOACCESS | PAGE_GUARD));
                 if (live) {
-                  attributes = 1 | (ULONG64)(prot & 0x7FF) << 4;
-                  attributes |= shared
-                    ? 1ull << 1 | 1ull << 2 | 1ull << 3 | 1ull << 30 |
-                        1ull << 15
-                    : 5ull << 24;
-                  if (shared_original)
-                    attributes |= 1ull << 28;
+                  attributes =
+                    1 | ((ULONG64)(prot & 0x7FF) << 4) | (5ull << 24);
+                  if (shared) {
+                    attributes |= (1ull << 1) | (1ull << 2) | (1ull << 3) |
+                                  (1ull << 15);
+                    if (shared_original)
+                      attributes |= 1ull << 30;
+                  }
                   if (page_locked(process, va & ~(ULONG_PTR)(PAGE_SIZE - 1)))
                     attributes |= 1ull << 22;
                 }
                 else if (shared) {
-                  attributes = 1ull << 30 | 1ull << 15;
-                  if (shared_original)
-                    attributes |= 1ull << 28;
+                  attributes = 1ull << 15;
                 }
             }
             MiUnlockAddressSpace(as);
@@ -3285,9 +3282,13 @@ static SIZE_T gather_working_set(PMMADDRESS_SPACE as, ULONG_PTR *resume, ULONG_P
             for (SIZE_T k = 0; k < count; k++) {
                 if (!(pte[k] & MM_PTE_VALID) || (pte[k] & MM_PTE_SW_TRIMMED))
                     continue;
-                ULONG_PTR flags = working_set_protection(MiPteToProtect(pte[k])) | 1u << 5;
-                if (vad->Type != MiVadPrivate)
-                    flags |= 1u << 8;
+                BOOLEAN shared =
+                  vad->Type != MiVadPrivate &&
+                  (vad->Type == MiVadShared || (pte[k] & MM_PTE_SW_SHARED));
+                ULONG_PTR flags =
+                  working_set_protection(MiPteToProtect(pte[k])) | (1u << 5);
+                if (shared)
+                  flags |= 1u << 8;
                 out[n++] = (va + (k << PAGE_SHIFT)) | flags;
                 if (n == maximum) {
                     *resume = va + ((k + 1) << PAGE_SHIFT);
@@ -3430,14 +3431,14 @@ ULONG MmQueryVmCounters(PEPROCESS process, PVOID out, ULONG length)
     return size;
 }
 
-static NTSTATUS probe_vm_query_buffers(PVOID info, SIZE_T length,
+static NTSTATUS probe_vm_query_buffers(PVOID info, SIZE_T length, SIZE_T align,
                                        PSIZE_T returned)
 {
   if (KeGetPreviousMode() != UserMode)
     return STATUS_SUCCESS;
 
   if (length) {
-    if ((ULONG_PTR)info & 7)
+    if (align > 1 && ((ULONG_PTR)info & (align - 1)))
       return STATUS_DATATYPE_MISALIGNMENT;
     if (!KiIsUserRange(info, length))
       return STATUS_ACCESS_VIOLATION;
@@ -3615,6 +3616,7 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base,
                                     SIZE_T length, PSIZE_T returned)
 {
   ACCESS_MASK access = PROCESS_QUERY_LIMITED_INFORMATION;
+  SIZE_T align = sizeof(ULONG);
 
   switch ((ULONG)klass) {
     case MemoryBasicInformation:
@@ -3628,6 +3630,7 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base,
       access = PROCESS_QUERY_INFORMATION;
       break;
     case MemoryMappedFilenameInformation:
+      align = sizeof(USHORT);
       break;
     case MemoryRegionInformation:
       if (length < 0x18)
@@ -3670,7 +3673,7 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base,
       return STATUS_INVALID_INFO_CLASS;
   }
 
-  NTSTATUS status = probe_vm_query_buffers(info, length, returned);
+  NTSTATUS status = probe_vm_query_buffers(info, length, align, returned);
   if (!NT_SUCCESS(status))
     return status;
 
@@ -3724,6 +3727,9 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base,
       end_va = vad->EndVa;
       sec_offset = vad->SectionOffset;
       init_prot = vad->InitialProtect;
+    }
+    else {
+      status = STATUS_INVALID_ADDRESS;
     }
     MiUnlockAddressSpace(as);
 

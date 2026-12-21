@@ -45,7 +45,14 @@ PMDL NTAPI IoAllocateMdl(PVOID va, ULONG length, BOOLEAN secondary, BOOLEAN char
 
 void NTAPI IoFreeMdl(PMDL mdl)
 {
-    ExFreePool(mdl);
+  if (mdl &&
+      (mdl->MdlFlags &
+       (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL)) ==
+        (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL) &&
+      mdl->MappedSystemVa) {
+    MmUnmapLockedPages(mdl->MappedSystemVa, mdl);
+  }
+  ExFreePool(mdl);
 }
 
 SIZE_T NTAPI MmSizeOfMdl(PVOID base, SIZE_T length)
@@ -147,35 +154,87 @@ void NTAPI MmUnlockPages(PMDL mdl)
     }
 }
 
-/* a second mapping of the frames in system space, writable whatever the first one is. */
-PVOID NTAPI MmMapLockedPagesSpecifyCache(PMDL mdl, KPROCESSOR_MODE mode, MEMORY_CACHING_TYPE cache, PVOID address,
-                                         ULONG bugcheck, ULONG priority)
+static BOOLEAN mdl_va_is_4k_mapped(ULONG_PTR va, SIZE_T pages)
 {
-    if (mode == UserMode)
-        return MiMapMdlInUserSpace(mdl, MDL_PFNS(mdl), MDL_PAGES(mdl), cache,
-                                   address, priority);
-    if (mode != KernelMode)
-        return nullptr;
-    if (mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL))
-        return mdl->MappedSystemVa;
-    SIZE_T pages = MDL_PAGES(mdl);
-    ULONG64 frames[64], *list = pages <= RTL_NUMBER_OF(frames) ? frames : ExAllocatePool2(POOL_FLAG_NON_PAGED, pages * 8, KI_TAG('M', 'm', 'M', 'l'));
-    if (!list)
-        return nullptr;
-    for (SIZE_T i = 0; i < pages; i++)
-        list[i] = MDL_PFNS(mdl)[i] << PAGE_SHIFT;
-    ULONG64 attrs = MM_KERNEL_RW | (cache == MmCached ? 0 : MM_PTE_UNCACHED);
-    PUCHAR va = MmMapPagesInSystem(list, pages, attrs);
-    if (list != frames)
-        ExFreePool(list);
-    if (!va) {
-        if (bugcheck)
-            KeBugCheckEx(0x00000041, (ULONG_PTR)mdl, pages, 0, 0); /* MUST_SUCCEED_POOL_EMPTY */
-        return nullptr;
-    }
-    mdl->MappedSystemVa = va + mdl->ByteOffset;
-    mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
+  ULONG64 ram_start = KiPhysmapBase + HalBootInfo->ram_base;
+  ULONG64 span = (ULONG64)pages << PAGE_SHIFT;
+  if (va + span < va)
+    return FALSE;
+  if (va < ram_start + HalBootInfo->ram_size && va + span > ram_start)
+    return FALSE;
+  ULONG64 *root = MiKernelRoot();
+  for (SIZE_T i = 0; i < pages; i++) {
+    ULONG_PTR pva = va + (i << PAGE_SHIFT);
+    if (!MiWalk(root, pva, FALSE, 3))
+      return FALSE;
+  }
+  return TRUE;
+}
+
+static BOOLEAN mdl_has_hidden_pfn(PMDL mdl, SIZE_T pages)
+{
+  const ULONG64 *pfns = MDL_PFNS(mdl);
+  for (SIZE_T i = 0; i < pages; i++) {
+    if (MiIsHiddenPhysical(pfns[i] << PAGE_SHIFT))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static PUCHAR map_mdl_system_alias(PMDL mdl, ULONG64 attrs)
+{
+  SIZE_T pages = MDL_PAGES(mdl);
+  if (mdl_has_hidden_pfn(mdl, pages))
+    return nullptr;
+  ULONG64 frames[64];
+  ULONG64 *list =
+    pages <= RTL_NUMBER_OF(frames)
+      ? frames
+      : ExAllocatePool2(POOL_FLAG_NON_PAGED, pages * sizeof(ULONG64),
+                        KI_TAG('M', 'm', 'M', 'l'));
+  if (!list)
+    return nullptr;
+  for (SIZE_T i = 0; i < pages; i++)
+    list[i] = MDL_PFNS(mdl)[i] << PAGE_SHIFT;
+  PUCHAR va = MmMapPagesInSystem(list, pages, attrs);
+  if (list != frames)
+    ExFreePool(list);
+  return va;
+}
+
+PVOID NTAPI MmMapLockedPagesSpecifyCache(PMDL mdl, KPROCESSOR_MODE mode,
+                                         MEMORY_CACHING_TYPE cache,
+                                         PVOID address, ULONG bugcheck,
+                                         ULONG priority)
+{
+  SIZE_T pages = MDL_PAGES(mdl);
+  if (mode == UserMode) {
+    if (mdl_has_hidden_pfn(mdl, pages))
+      ExRaiseStatus(STATUS_ACCESS_VIOLATION);
+    return MiMapMdlInUserSpace(mdl, MDL_PFNS(mdl), pages, cache,
+                               address, priority);
+  }
+  if (mode != KernelMode)
+    return nullptr;
+  if (mdl_has_hidden_pfn(mdl, pages))
+    return nullptr;
+  if (mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA)
     return mdl->MappedSystemVa;
+  if ((mdl->MdlFlags & MDL_SOURCE_IS_NONPAGED_POOL) && mdl->MappedSystemVa &&
+      cache == MmCached &&
+      mdl_va_is_4k_mapped((ULONG_PTR)PAGE_ALIGN(mdl->MappedSystemVa), pages)) {
+    return mdl->MappedSystemVa;
+  }
+  ULONG64 attrs = MM_KERNEL_RW | (cache == MmCached ? 0 : MM_PTE_UNCACHED);
+  PUCHAR va = map_mdl_system_alias(mdl, attrs);
+  if (!va) {
+    if (bugcheck)
+      KeBugCheckEx(0x00000041, (ULONG_PTR)mdl, pages, 0, 0);
+    return nullptr;
+  }
+  mdl->MappedSystemVa = va + mdl->ByteOffset;
+  mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
+  return mdl->MappedSystemVa;
 }
 
 PVOID NTAPI MmMapLockedPages(PMDL mdl, KPROCESSOR_MODE mode)
@@ -255,14 +314,10 @@ void NTAPI MmUnmapLockedPages(PVOID base, PMDL mdl)
 
 NTSTATUS NTAPI MmProtectMdlSystemAddress(PMDL mdl, ULONG protect)
 {
-  if (!(mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA))
+  if (!(mdl->MdlFlags &
+        (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL)) ||
+      !mdl->MappedSystemVa) {
     return STATUS_NOT_MAPPED_VIEW_;
-  ULONG_PTR va = (ULONG_PTR)PAGE_ALIGN(mdl->MappedSystemVa);
-  ULONG64 ram_start = MIME_KVA_PHYSMAP + HalBootInfo->ram_base;
-  if ((va >= ram_start && va - ram_start < HalBootInfo->ram_size) ||
-      (va >= MIME_KVA_PHYSMAP && va - MIME_KVA_PHYSMAP < 0x8000000000ull &&
-       !MiWalk(MiKernelRoot(), va, FALSE, 3))) {
-    return STATUS_NOT_SUPPORTED;
   }
   if (protect >= 0x800u || (protect & PAGE_GUARD))
     return STATUS_INVALID_PAGE_PROTECTION;
@@ -271,18 +326,22 @@ NTSTATUS NTAPI MmProtectMdlSystemAddress(PMDL mdl, ULONG protect)
   BOOLEAN want_exec = base == PAGE_EXECUTE || base == PAGE_EXECUTE_READ;
   BOOLEAN want_rwx =
     base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
-  if (want_rwx)
+  BOOLEAN hvci = VslIsHvciEnabled();
+  if (want_rwx && hvci)
     return STATUS_INVALID_PAGE_PROTECTION;
   ULONG64 attrs = base == PAGE_READONLY    ? MM_KERNEL_RO
                   : base == PAGE_READWRITE ? MM_KERNEL_RW
                   : want_exec              ? MM_KERNEL_RX
+                  : want_rwx               ? MM_KERNEL_RWX
                                            : 0;
   if (!noaccess && !attrs)
     return STATUS_INVALID_PAGE_PROTECTION;
   if (!noaccess && (protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE)))
     attrs |= MM_PTE_UNCACHED;
   SIZE_T pages = MDL_PAGES(mdl);
-  if (VslIsHvciEnabled()) {
+  if (mdl_has_hidden_pfn(mdl, pages))
+    return STATUS_INVALID_PAGE_PROTECTION;
+  if (hvci) {
     if (want_exec) {
       for (SIZE_T i = 0; i < pages; i++) {
         PMMPFN p = MiGetPfn(MDL_PFNS(mdl)[i] << PAGE_SHIFT);
@@ -296,6 +355,21 @@ NTSTATUS NTAPI MmProtectMdlSystemAddress(PMDL mdl, ULONG protect)
         if (p && (p->Flags & MM_PFN_HVCI_EXEC))
           return STATUS_INVALID_PAGE_PROTECTION;
       }
+    }
+  }
+  ULONG_PTR va = (ULONG_PTR)PAGE_ALIGN(mdl->MappedSystemVa);
+  if (!mdl_va_is_4k_mapped(va, pages)) {
+    if ((mdl->MdlFlags & MDL_SOURCE_IS_NONPAGED_POOL) &&
+        !(mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA)) {
+      PUCHAR alias = map_mdl_system_alias(mdl, noaccess ? MM_KERNEL_RO : attrs);
+      if (!alias)
+        return STATUS_INSUFFICIENT_RESOURCES;
+      mdl->MappedSystemVa = alias + mdl->ByteOffset;
+      mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
+      va = (ULONG_PTR)alias;
+    }
+    else {
+      return STATUS_NOT_SUPPORTED;
     }
   }
   ULONG64 *root = MiKernelRoot();
@@ -389,15 +463,19 @@ static RESERVED_MAPPING *find_reserved(PVOID base, ULONG tag)
     return nullptr;
 }
 
-/* the pages of an mdl at base, the ones past them up to the end of the range unmapped. */
-static void map_mdl_at(PUCHAR base, SIZE_T room, PMDL mdl, ULONG64 attrs)
+static BOOLEAN map_mdl_at(PUCHAR base, SIZE_T room, PMDL mdl, ULONG64 attrs)
 {
-    SIZE_T pages = MDL_PAGES(mdl);
-    if (pages > room)
-        pages = room;
-    unmap_range(base, room);
-    for (SIZE_T i = 0; i < pages; i++)
-        MiMapPageView(MiKernelRoot(), (ULONG_PTR)base + i * PAGE_SIZE, MDL_PFNS(mdl)[i] << PAGE_SHIFT, attrs);
+  SIZE_T pages = MDL_PAGES(mdl);
+  if (pages > room)
+    pages = room;
+  if (mdl_has_hidden_pfn(mdl, pages))
+    return FALSE;
+  unmap_range(base, room);
+  for (SIZE_T i = 0; i < pages; i++) {
+    MiMapPageView(MiKernelRoot(), (ULONG_PTR)base + i * PAGE_SIZE,
+                  MDL_PFNS(mdl)[i] << PAGE_SHIFT, attrs);
+  }
+  return TRUE;
 }
 
 PVOID NTAPI MmAllocateMappingAddress(SIZE_T bytes, ULONG tag)
@@ -442,14 +520,17 @@ void NTAPI MmFreeMappingAddress(PVOID base, ULONG tag)
     MmFreeSystemVa(taken.Base, taken.Pages);
 }
 
-PVOID NTAPI MmMapLockedPagesWithReservedMapping(PVOID base, ULONG tag, PMDL mdl, MEMORY_CACHING_TYPE cache)
+PVOID NTAPI MmMapLockedPagesWithReservedMapping(PVOID base, ULONG tag, PMDL mdl,
+                                                MEMORY_CACHING_TYPE cache)
 {
-    RESERVED_MAPPING *r = find_reserved(base, tag);
-    if (!r || MDL_PAGES(mdl) > r->Pages)
-        return nullptr;
-    map_mdl_at(r->Base, r->Pages, mdl, MM_KERNEL_RW | (cache == MmCached ? 0 : MM_PTE_UNCACHED));
-    mdl->MdlFlags |= MDL_PARTIAL_HAS_BEEN_MAPPED;
-    return r->Base + mdl->ByteOffset;
+  RESERVED_MAPPING *r = find_reserved(base, tag);
+  if (!r || MDL_PAGES(mdl) > r->Pages)
+    return nullptr;
+  ULONG64 attrs = MM_KERNEL_RW | (cache == MmCached ? 0 : MM_PTE_UNCACHED);
+  if (!map_mdl_at(r->Base, r->Pages, mdl, attrs))
+    return nullptr;
+  mdl->MdlFlags |= MDL_PARTIAL_HAS_BEEN_MAPPED;
+  return r->Base + mdl->ByteOffset;
 }
 
 void NTAPI MmUnmapReservedMapping(PVOID base, ULONG tag, PMDL mdl)
@@ -471,40 +552,94 @@ void NTAPI MmUnmapReservedMapping(PVOID base, ULONG tag, PMDL mdl)
 
 static PUCHAR g_dump_window;
 
-static void map_dump(PUCHAR base, SIZE_T room, PMDL mdl, ULONG flags)
+static BOOLEAN dump_mdl_pfn_valid(ULONG64 pfn)
 {
+  if (!HalBootInfo || pfn >= (1ull << (48 - PAGE_SHIFT)))
+    return FALSE;
+  ULONG64 pa = pfn << PAGE_SHIFT;
+  if (MiIsHiddenPhysical(pa))
+    return FALSE;
+  if (HalBootInfo->low_base_size && pa >= HalBootInfo->low_base_phys &&
+      pa < HalBootInfo->low_base_phys + HalBootInfo->low_base_size) {
+    return TRUE;
+  }
+  if (HalBootInfo->low_ram_size && pa >= HalBootInfo->low_ram_base &&
+      pa < HalBootInfo->low_ram_base + HalBootInfo->low_ram_size) {
+    return TRUE;
+  }
+  if (HalBootInfo->acpi_reclaim_size &&
+      pa >= HalBootInfo->acpi_reclaim_base &&
+      pa < HalBootInfo->acpi_reclaim_base + HalBootInfo->acpi_reclaim_size) {
+    return TRUE;
+  }
+  ULONG64 phys_ram =
+    (HalBootInfo->phys_ram_size &&
+     HalBootInfo->phys_ram_size <= HalBootInfo->ram_size)
+      ? HalBootInfo->phys_ram_size
+      : HalBootInfo->ram_size;
+  return phys_ram && pa >= HalBootInfo->ram_base &&
+         pa < HalBootInfo->ram_base + phys_ram;
+}
+
+static BOOLEAN dump_mdl_pfns_valid(PMDL mdl, SIZE_T room)
+{
+  SIZE_T pages = MDL_PAGES(mdl);
+  if (!pages)
+    return FALSE;
+  if (pages > room)
+    pages = room;
+  const ULONG64 *pfns = MDL_PFNS(mdl);
+  for (SIZE_T i = 0; i < pages; i++) {
+    if (!dump_mdl_pfn_valid(pfns[i]))
+      return FALSE;
+  }
+  return TRUE;
+}
+
+static BOOLEAN map_dump(PUCHAR base, SIZE_T room, PMDL mdl, ULONG flags)
+{
+  if (flags & DUMP_UNMAP) {
     mdl->MappedSystemVa = base + mdl->ByteOffset;
-    if (flags & DUMP_UNMAP) {
-        unmap_range(base, room);
-        mdl->MdlFlags &= ~(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED);
-        return;
-    }
-    map_mdl_at(base, room, mdl, MM_KERNEL_RW);
-    mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL;
+    unmap_range(base, room);
+    mdl->MdlFlags &= ~(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED);
+    return TRUE;
+  }
+  if (!dump_mdl_pfns_valid(mdl, room) ||
+      !map_mdl_at(base, room, mdl, MM_KERNEL_RW)) {
+    unmap_range(base, room);
+    mdl->MappedSystemVa = nullptr;
+    mdl->MdlFlags &= ~(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL);
+    return FALSE;
+  }
+  mdl->MappedSystemVa = base + mdl->ByteOffset;
+  mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL;
+  return TRUE;
 }
 
 void NTAPI MmMapMemoryDumpMdl(PMDL mdl)
 {
-    if (!g_dump_window) {
-        PUCHAR window = MmAllocateSystemVa(DUMP_WINDOW_PAGES);
-        if (!window || !__atomic_compare_exchange_n(&g_dump_window, &(PUCHAR){nullptr}, window, FALSE, __ATOMIC_ACQ_REL,
-                                                    __ATOMIC_ACQUIRE)) {
-            if (window)
-                MmFreeSystemVa(window, DUMP_WINDOW_PAGES);
-            if (!g_dump_window)
-                return;
-        }
+  if (!g_dump_window) {
+    PUCHAR window = MmAllocateSystemVa(DUMP_WINDOW_PAGES);
+    if (!window ||
+        !__atomic_compare_exchange_n(&g_dump_window, &(PUCHAR){nullptr},
+                                     window, FALSE, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE)) {
+      if (window)
+        MmFreeSystemVa(window, DUMP_WINDOW_PAGES);
+      if (!g_dump_window)
+        return;
     }
-    map_dump(g_dump_window, DUMP_WINDOW_PAGES, mdl, 0);
+  }
+  map_dump(g_dump_window, DUMP_WINDOW_PAGES, mdl, 0);
 }
 
-/* the caller's window, one MmAllocateMappingAddress gave of the size it says. */
-NTSTATUS NTAPI MmMapMemoryDumpMdlEx(PVOID base, ULONG pages, PMDL mdl, ULONG flags)
+NTSTATUS NTAPI MmMapMemoryDumpMdlEx(PVOID base, ULONG pages, PMDL mdl,
+                                    ULONG flags)
 {
-    if (flags & ~DUMP_UNMAP)
-        return STATUS_INVALID_PARAMETER_4;
-    map_dump(base, pages, mdl, flags);
-    return STATUS_SUCCESS;
+  if (flags & ~DUMP_UNMAP)
+    return STATUS_INVALID_PARAMETER_4;
+  return map_dump(base, pages, mdl, flags) ? STATUS_SUCCESS
+                                           : STATUS_ACCESS_VIOLATION;
 }
 
 /*
@@ -565,6 +700,9 @@ NTSTATUS NTAPI MmAllocateMdlForIoSpace(
       return STATUS_INVALID_PARAMETER;
     if ((list[i].PhysicalAddress.QuadPart & (PAGE_SIZE - 1)) ||
         (list[i].NumberOfBytes & (PAGE_SIZE - 1)))
+      return STATUS_INVALID_PARAMETER;
+    if (MiIsHiddenPhysicalRange((ULONG64)list[i].PhysicalAddress.QuadPart,
+                                list[i].NumberOfBytes))
       return STATUS_INVALID_PARAMETER;
     if (total_bytes + list[i].NumberOfBytes < total_bytes)
       return STATUS_INTEGER_OVERFLOW;

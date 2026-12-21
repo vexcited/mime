@@ -153,20 +153,35 @@ static PKLDR_DATA_TABLE_ENTRY module_by_name(const char *name)
     return nullptr;
 }
 
+PKLDR_DATA_TABLE_ENTRY MiLookupVisibleModule(ULONG_PTR address)
+{
+  PLIST_ENTRY head = MiLoadedModuleList();
+  for (PLIST_ENTRY l = head->Flink; l != head; l = l->Flink) {
+    PKLDR_DATA_TABLE_ENTRY m =
+      CONTAINING_RECORD(l, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+    if (address >= (ULONG_PTR)m->DllBase &&
+        address < (ULONG_PTR)m->DllBase + m->SizeOfImage) {
+      return m;
+    }
+  }
+  return nullptr;
+}
+
 PKLDR_DATA_TABLE_ENTRY MiLookupModule(ULONG_PTR address)
 {
-    PLIST_ENTRY head = MiLoadedModuleList();
-    for (PLIST_ENTRY l = head->Flink; l != head; l = l->Flink) {
-        PKLDR_DATA_TABLE_ENTRY m = CONTAINING_RECORD(l, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
-        if (address >= (ULONG_PTR)m->DllBase && address < (ULONG_PTR)m->DllBase + m->SizeOfImage)
-            return m;
+  PKLDR_DATA_TABLE_ENTRY m = MiLookupVisibleModule(address);
+  if (m)
+    return m;
+  for (PLIST_ENTRY l = g_backing_modules.Flink; l != &g_backing_modules;
+       l = l->Flink) {
+    PKLDR_DATA_TABLE_ENTRY b =
+      CONTAINING_RECORD(l, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+    if (address >= (ULONG_PTR)b->DllBase &&
+        address < (ULONG_PTR)b->DllBase + b->SizeOfImage) {
+      return b;
     }
-    for (PLIST_ENTRY l = g_backing_modules.Flink; l != &g_backing_modules; l = l->Flink) {
-        PKLDR_DATA_TABLE_ENTRY m = CONTAINING_RECORD(l, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
-        if (address >= (ULONG_PTR)m->DllBase && address < (ULONG_PTR)m->DllBase + m->SizeOfImage)
-            return m;
-    }
-    return nullptr;
+  }
+  return nullptr;
 }
 
 static PVOID find_export_in(PKLDR_DATA_TABLE_ENTRY module, const char *name, USHORT ordinal, BOOLEAN by_ordinal,

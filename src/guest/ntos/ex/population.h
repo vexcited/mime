@@ -18,7 +18,6 @@ static const struct {
     {L"NTPNP_PCI0005", 2},
     {L"0000000b", 1},
     {L"0000002f", 1},
-    {L"RaidPort0", 7},
     {L"NTPNP_PCI0006", 2},
     {L"0000001b", 1},
     {L"00000009", 1},

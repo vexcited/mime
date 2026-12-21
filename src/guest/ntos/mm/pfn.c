@@ -1012,10 +1012,92 @@ typedef struct CONTIG_ALLOC {
   PVOID Va;
   ULONG64 Pa;
   SIZE_T Pages;
+  BOOLEAN LowMem;
 } CONTIG_ALLOC;
 
 static LIST_ENTRY g_contig_list;
 static KSPIN_LOCK g_contig_lock;
+
+#define LOW_CONTIG_BASE 0x100000ull
+#define LOW_CONTIG_MAX_PAGES 4096u
+#define LOW_CONTIG_WORDS (LOW_CONTIG_MAX_PAGES / 64u)
+static ULONG64 g_low_contig_base;
+static ULONG64 g_low_contig_pages;
+static ULONG64 g_low_contig_bitmap[LOW_CONTIG_WORDS];
+static KSPIN_LOCK g_low_contig_lock;
+
+static ULONG64 alloc_low_contiguous(SIZE_T pages, ULONG64 low_pa,
+                                    ULONG64 high_pa, ULONG64 boundary_pages)
+{
+  if (!g_low_contig_pages || !pages || pages > g_low_contig_pages)
+    return 0;
+  ULONG64 slice_end = g_low_contig_base + (g_low_contig_pages << PAGE_SHIFT) - 1;
+  ULONG64 min_pa = low_pa > g_low_contig_base ? low_pa : g_low_contig_base;
+  ULONG64 max_pa = high_pa < slice_end ? high_pa : slice_end;
+  ULONG64 alloc_bytes = (ULONG64)pages << PAGE_SHIFT;
+  if (min_pa > max_pa || max_pa - min_pa < alloc_bytes - 1)
+    return 0;
+  ULONG64 max_span = max_pa - g_low_contig_base;
+  if (max_span < PAGE_SIZE - 1)
+    return 0;
+  ULONG64 min_idx = (min_pa - g_low_contig_base) >> PAGE_SHIFT;
+  ULONG64 max_idx = (max_span - (PAGE_SIZE - 1)) >> PAGE_SHIFT;
+  if (max_idx < min_idx || max_idx - min_idx + 1 < pages)
+    return 0;
+
+  ULONG64 base_pfn = g_low_contig_base >> PAGE_SHIFT;
+  KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_low_contig_lock);
+  for (ULONG64 idx = min_idx; idx + pages <= max_idx + 1;) {
+    if (boundary_pages) {
+      ULONG64 pfn = base_pfn + idx;
+      ULONG64 mask = ~(boundary_pages - 1);
+      if ((pfn & mask) != ((pfn + pages - 1) & mask)) {
+        ULONG64 next_pfn = (pfn + boundary_pages) & mask;
+        if (next_pfn < base_pfn)
+          break;
+        idx = next_pfn - base_pfn;
+        continue;
+      }
+    }
+    BOOLEAN free_run = TRUE;
+    ULONG64 bad = 0;
+    for (ULONG64 k = 0; k < pages; k++) {
+      ULONG64 bit = idx + k;
+      if ((g_low_contig_bitmap[bit >> 6] >> (bit & 63u)) & 1ull) {
+        free_run = FALSE;
+        bad = bit;
+        break;
+      }
+    }
+    if (!free_run) {
+      idx = bad + 1;
+      continue;
+    }
+    for (ULONG64 k = 0; k < pages; k++) {
+      ULONG64 bit = idx + k;
+      g_low_contig_bitmap[bit >> 6] |= 1ull << (bit & 63u);
+    }
+    KeReleaseSpinLock(&g_low_contig_lock, irql);
+    return g_low_contig_base + (idx << PAGE_SHIFT);
+  }
+  KeReleaseSpinLock(&g_low_contig_lock, irql);
+  return 0;
+}
+
+static void free_low_contiguous(ULONG64 pa, SIZE_T pages)
+{
+  if (!g_low_contig_pages || pa < g_low_contig_base)
+    return;
+  ULONG64 idx = (pa - g_low_contig_base) >> PAGE_SHIFT;
+  if (idx + pages > g_low_contig_pages)
+    return;
+  KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_low_contig_lock);
+  for (SIZE_T k = 0; k < pages; k++) {
+    ULONG64 bit = idx + k;
+    g_low_contig_bitmap[bit >> 6] &= ~(1ull << (bit & 63u));
+  }
+  KeReleaseSpinLock(&g_low_contig_lock, irql);
+}
 
 static BOOLEAN alloc_block_range(ULONG64 pages, ULONG64 min_idx,
                                  ULONG64 max_idx, ULONG64 boundary_pages,
@@ -1149,33 +1231,55 @@ PVOID MiAllocateContiguousMemory(SIZE_T size, PHYSICAL_ADDRESS lowest,
   ULONG64 high_pa = (ULONG64)highest.QuadPart;
   if (low_pa > high_pa)
     return nullptr;
-  ULONG64 ram_end = g_ram_base + (g_ram_pages << PAGE_SHIFT) - 1;
-  ULONG64 min_pa = low_pa > g_ram_base ? low_pa : g_ram_base;
-  ULONG64 max_pa = high_pa < ram_end ? high_pa : ram_end;
-  if (min_pa > max_pa || max_pa - min_pa < alloc_bytes - 1)
-    return nullptr;
-  ULONG64 max_span = max_pa - g_ram_base;
-  if (max_span < PAGE_SIZE - 1)
-    return nullptr;
-  ULONG64 min_idx = (min_pa - g_ram_base) >> PAGE_SHIFT;
-  ULONG64 max_idx = (max_span - (PAGE_SIZE - 1)) >> PAGE_SHIFT;
-  if (max_idx < min_idx || max_idx - min_idx + 1 < pages)
-    return nullptr;
   ULONG64 boundary_pages = bnd >> PAGE_SHIFT;
+  ULONG64 pa = 0;
+  BOOLEAN low_mem = FALSE;
+
+  if (high_pa < g_ram_base) {
+    pa = alloc_low_contiguous(pages, low_pa, high_pa, boundary_pages);
+    if (!pa)
+      return nullptr;
+    low_mem = TRUE;
+  }
+  else {
+    ULONG64 ram_end = g_ram_base + (g_ram_pages << PAGE_SHIFT) - 1;
+    ULONG64 min_pa = low_pa > g_ram_base ? low_pa : g_ram_base;
+    ULONG64 max_pa = high_pa < ram_end ? high_pa : ram_end;
+    if (min_pa <= max_pa && max_pa - min_pa >= alloc_bytes - 1) {
+      ULONG64 max_span = max_pa - g_ram_base;
+      if (max_span >= PAGE_SIZE - 1) {
+        ULONG64 min_idx = (min_pa - g_ram_base) >> PAGE_SHIFT;
+        ULONG64 max_idx = (max_span - (PAGE_SIZE - 1)) >> PAGE_SHIFT;
+        if (max_idx >= min_idx && max_idx - min_idx + 1 >= pages) {
+          pa = allocate_contiguous_range(pages, min_idx, max_idx,
+                                         boundary_pages);
+        }
+      }
+    }
+    if (!pa && g_low_contig_pages && low_pa < g_ram_base) {
+      pa = alloc_low_contiguous(pages, low_pa, high_pa, boundary_pages);
+      if (pa)
+        low_mem = TRUE;
+    }
+    if (!pa)
+      return nullptr;
+  }
 
   CONTIG_ALLOC *entry = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*entry),
                                         KI_TAG('M', 'm', 'C', 'm'));
-  if (!entry)
-    return nullptr;
-  PVOID va = MmAllocateSystemVa(pages);
-  if (!va) {
-    ExFreePool(entry);
+  if (!entry) {
+    if (low_mem)
+      free_low_contiguous(pa, pages);
+    else
+      MmFreeContiguous(pa, pages);
     return nullptr;
   }
-  ULONG64 pa = allocate_contiguous_range(pages, min_idx, max_idx,
-                                         boundary_pages);
-  if (!pa) {
-    MmFreeSystemVa(va, pages);
+  PVOID va = MmAllocateSystemVa(pages);
+  if (!va) {
+    if (low_mem)
+      free_low_contiguous(pa, pages);
+    else
+      MmFreeContiguous(pa, pages);
     ExFreePool(entry);
     return nullptr;
   }
@@ -1186,14 +1290,20 @@ PVOID MiAllocateContiguousMemory(SIZE_T size, PHYSICAL_ADDRESS lowest,
       for (SIZE_T j = 0; j < i; j++)
         MiUnmapPage(MiKernelRoot(), (ULONG_PTR)va + (j << PAGE_SHIFT), 0);
       MmFreeSystemVa(va, pages);
-      MmFreeContiguous(pa, pages);
+      if (low_mem)
+        free_low_contiguous(pa, pages);
+      else
+        MmFreeContiguous(pa, pages);
       ExFreePool(entry);
       return nullptr;
     }
   }
+  if (low_mem)
+    memset(va, 0, pages << PAGE_SHIFT);
   entry->Va = va;
   entry->Pa = pa;
   entry->Pages = pages;
+  entry->LowMem = low_mem;
   KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_contig_lock);
   InsertHeadList(&g_contig_list, &entry->Link);
   KeReleaseSpinLock(&g_contig_lock, irql);
@@ -1279,7 +1389,10 @@ void NTAPI MmFreeContiguousMemory(PVOID va)
     MiUnmapPage(MiKernelRoot(), (ULONG_PTR)found->Va + (i << PAGE_SHIFT), 0);
 #endif
   MmFreeSystemVa(found->Va, found->Pages);
-  MmFreeContiguous(found->Pa, found->Pages);
+  if (found->LowMem)
+    free_low_contiguous(found->Pa, found->Pages);
+  else
+    MmFreeContiguous(found->Pa, found->Pages);
   ExFreePool(found);
 }
 
@@ -1339,9 +1452,17 @@ static LARGE_INTEGER mm_get_physical_address_impl(PVOID va)
 #endif
 }
 
+ULONG64 MiGetPhysicalAddressRaw(PVOID va)
+{
+  return (ULONG64)mm_get_physical_address_impl(va).QuadPart;
+}
+
 LARGE_INTEGER NTAPI MmGetPhysicalAddress(PVOID va)
 {
-  return mm_get_physical_address_impl(va);
+  LARGE_INTEGER r = mm_get_physical_address_impl(va);
+  if (r.QuadPart && MiIsHiddenPhysical((ULONG64)r.QuadPart))
+    r.QuadPart = 0;
+  return r;
 }
 
 void MmInitialize(MimeBootInfo *boot)
@@ -1357,6 +1478,23 @@ void MmInitialize(MimeBootInfo *boot)
         InitializeListHead(&g_spare[i]);
     }
     InitializeListHead(&g_contig_list);
+    g_low_contig_base = 0;
+    g_low_contig_pages = 0;
+    memset(g_low_contig_bitmap, 0, sizeof(g_low_contig_bitmap));
+    KeInitializeSpinLock(&g_low_contig_lock);
+    if (boot->low_ram_base && boot->low_ram_size >= PAGE_SIZE) {
+      ULONG64 base = boot->low_ram_base;
+      ULONG64 end = boot->low_ram_base + boot->low_ram_size;
+      if (base < LOW_CONTIG_BASE)
+        base = LOW_CONTIG_BASE;
+      if (end > base) {
+        ULONG64 avail = (end - base) >> PAGE_SHIFT;
+        if (avail > LOW_CONTIG_MAX_PAGES)
+          avail = LOW_CONTIG_MAX_PAGES;
+        g_low_contig_base = base;
+        g_low_contig_pages = avail;
+      }
+    }
 
     /* the pfn database follows what the loader used. the host's ram starts zeroed, so it needs no clearing. */
     ULONG64 db_phys = boot->first_free_phys;
@@ -1413,8 +1551,14 @@ void MmInitialize(MimeBootInfo *boot)
     MiMapPfnDatabase(db_phys, g_ram_base, db_bytes);
     MiMarkKernelTables();
     for (ULONG64 i = 0; i < start; i++) {
-      if (!g_pfn[i].PteAddress)
-        MiResetPfnMapping(&g_pfn[i], index_to_pa(i));
+      ULONG64 pa = index_to_pa(i);
+      if (MiIsHiddenPhysical(pa)) {
+        g_pfn[i].PteAddress = 0;
+        g_pfn[i].PteFrame = 0;
+      }
+      else if (!g_pfn[i].PteAddress) {
+        MiResetPfnMapping(&g_pfn[i], pa);
+      }
     }
 #endif
 }

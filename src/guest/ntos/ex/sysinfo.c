@@ -612,7 +612,8 @@ static void fit_madt(UCHAR *madt, ULONG size)
 }
 
 #ifdef __aarch64__
-/* an arm64 host has no acpi tables of its own, so these are the reference machine's. */
+void KiCacheFirmwareDirectory(void) {}
+
 ULONG KiFirmwareAcpiCount(VOID)
 {
     return ACPI_TABLE_COUNT;
@@ -626,37 +627,342 @@ const UCHAR *KiFirmwareAcpi(ULONG index, PULONG signature, PULONG size)
     *size = acpi_tables[index].Size;
     return acpi_tables[index].Data;
 }
-#else
-/* the firmware of the machine mime runs on. the host read it and starts no machine without it. */
-static const MimeFirmware *host_firmware(VOID)
+
+ULONG64 KiFirmwareAcpiPhys(ULONG index)
 {
-    static const MimeFirmware *found;
-    static BOOLEAN looked;
-    if (!looked) {
-        looked = TRUE;
-        if (HalBootInfo->firmware_phys && HalBootInfo->firmware_size) {
-            const MimeFirmware *firmware = (const MimeFirmware *)HalPhysmap(HalBootInfo->firmware_phys);
-            if (firmware->magic == MIME_FIRMWARE_MAGIC)
-                found = firmware;
-        }
+  (void)index;
+  return 0;
+}
+
+const UCHAR *KiFirmwareSmbios(PULONG length_out)
+{
+  if (length_out)
+    *length_out = 0;
+  return nullptr;
+}
+#else
+PVOID NTAPI MmMapIoSpace(ULONG64 address, SIZE_T size,
+                         MEMORY_CACHING_TYPE cache);
+void NTAPI MmUnmapIoSpace(PVOID base, SIZE_T size);
+
+typedef struct KI_FIRMWARE_TABLE {
+  ULONG Signature;
+  ULONG Length;
+  ULONG64 Phys;
+  UCHAR *Data;
+  PVOID View;
+} KI_FIRMWARE_TABLE;
+
+static struct {
+  BOOLEAN Ready;
+  ULONG Count;
+  ULONG Capacity;
+  KI_FIRMWARE_TABLE *Tables;
+  UCHAR *SmbiosData;
+  ULONG SmbiosLength;
+} g_fw_cache;
+
+static void fw_add_table(ULONG sig, ULONG len, ULONG64 phys, const UCHAR *src)
+{
+  if (!src || len < 4u)
+    return;
+  if (g_fw_cache.Count >= g_fw_cache.Capacity) {
+    ULONG next_cap = g_fw_cache.Capacity ? g_fw_cache.Capacity * 2u : 32u;
+    KI_FIRMWARE_TABLE *next = ExAllocatePool2(
+      POOL_FLAG_NON_PAGED, (SIZE_T)next_cap * sizeof(*next),
+      KI_TAG('F', 'w', 'T', 'b'));
+    if (!next)
+      return;
+    if (g_fw_cache.Tables) {
+      memcpy(next, g_fw_cache.Tables,
+             (SIZE_T)g_fw_cache.Count * sizeof(*next));
+      ExFreePool(g_fw_cache.Tables);
     }
-    return found;
+    g_fw_cache.Tables = next;
+    g_fw_cache.Capacity = next_cap;
+  }
+  UCHAR *copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, len,
+                                KI_TAG('F', 'w', 'T', 'b'));
+  if (!copy)
+    return;
+  memcpy(copy, src, len);
+  g_fw_cache.Tables[g_fw_cache.Count++] = (KI_FIRMWARE_TABLE){
+    .Signature = sig,
+    .Length = len,
+    .Phys = phys,
+    .Data = copy,
+    .View = nullptr,
+  };
+}
+
+static const UCHAR *reclaim_ptr(const UCHAR *base_va, ULONG64 base_pa,
+                                ULONG64 size, ULONG64 pa, ULONG64 need)
+{
+  if (!base_va || pa < base_pa || pa - base_pa > size ||
+      need > size - (pa - base_pa))
+    return nullptr;
+  return base_va + (pa - base_pa);
+}
+
+static void fw_record_reclaim_table(const UCHAR *base_va, ULONG64 base_pa,
+                                    ULONG64 size, ULONG64 pa,
+                                    BOOLEAN update_only)
+{
+  const UCHAR *hdr = reclaim_ptr(base_va, base_pa, size, pa, 8u);
+  if (!hdr)
+    return;
+  ULONG sig = 0, len = 0;
+  memcpy(&sig, hdr, 4u);
+  memcpy(&len, hdr + 4u, 4u);
+  if (len < 36u || !reclaim_ptr(base_va, base_pa, size, pa, len))
+    return;
+  if (update_only) {
+    for (ULONG i = 0; i < g_fw_cache.Count; i++) {
+      if (g_fw_cache.Tables[i].Signature == sig &&
+          g_fw_cache.Tables[i].Length == len &&
+          g_fw_cache.Tables[i].Phys >= HalBootInfo->ram_base) {
+        g_fw_cache.Tables[i].Phys = pa;
+        memcpy(g_fw_cache.Tables[i].Data, hdr, len);
+        return;
+      }
+    }
+    if (sig != 0x54445353u) {
+      for (ULONG i = 0; i < g_fw_cache.Count; i++) {
+        if (g_fw_cache.Tables[i].Signature == sig &&
+            g_fw_cache.Tables[i].Phys >= HalBootInfo->ram_base) {
+          g_fw_cache.Tables[i].Phys = pa;
+          if (len != g_fw_cache.Tables[i].Length) {
+            UCHAR *copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, len,
+                                          KI_TAG('F', 'w', 'T', 'b'));
+            if (copy) {
+              memcpy(copy, hdr, len);
+              ExFreePool(g_fw_cache.Tables[i].Data);
+              g_fw_cache.Tables[i].Data = copy;
+              g_fw_cache.Tables[i].Length = len;
+            }
+          }
+          else {
+            memcpy(g_fw_cache.Tables[i].Data, hdr, len);
+          }
+          return;
+        }
+      }
+    }
+    fw_add_table(sig, len, pa, hdr);
+    return;
+  }
+  fw_add_table(sig, len, pa, hdr);
+}
+
+void KiCacheFirmwareDirectory(void)
+{
+  if (g_fw_cache.Ready || !HalBootInfo)
+    return;
+  g_fw_cache.Ready = TRUE;
+
+  if (HalBootInfo->firmware_phys &&
+      HalBootInfo->firmware_size >= sizeof(MimeFirmware)) {
+    const MimeFirmware *fw =
+      (const MimeFirmware *)HalPhysmap(HalBootInfo->firmware_phys);
+    if (fw->magic == MIME_FIRMWARE_MAGIC &&
+        sizeof(MimeFirmware) + (ULONG64)fw->count * sizeof(MimeFirmwareTable) <=
+          HalBootInfo->firmware_size) {
+      for (ULONG i = 0; i < fw->count; i++) {
+        ULONG off = fw->tables[i].offset;
+        ULONG len = fw->tables[i].length;
+        if ((ULONG64)off + len > HalBootInfo->firmware_size)
+          continue;
+        fw_add_table(fw->tables[i].signature, len,
+                     HalBootInfo->firmware_phys + off,
+                     (const UCHAR *)fw + off);
+      }
+      if (fw->smbios_length > sizeof(MimeFirmwareSmbios) &&
+          (ULONG64)fw->smbios_offset + fw->smbios_length <=
+            HalBootInfo->firmware_size) {
+        UCHAR *sb = ExAllocatePool2(POOL_FLAG_NON_PAGED, fw->smbios_length,
+                                    KI_TAG('F', 'w', 'S', 'b'));
+        if (sb) {
+          memcpy(sb, (const UCHAR *)fw + fw->smbios_offset, fw->smbios_length);
+          g_fw_cache.SmbiosData = sb;
+          g_fw_cache.SmbiosLength = fw->smbios_length;
+        }
+      }
+    }
+  }
+
+  ULONG64 rbase = HalBootInfo->acpi_reclaim_base;
+  ULONG64 rsize = HalBootInfo->acpi_reclaim_size;
+  if (rbase && rsize && (HalBootInfo->rsdp_phys || HalBootInfo->smbios_phys)) {
+    const UCHAR *rva = (const UCHAR *)MmMapIoSpace(rbase, (SIZE_T)rsize,
+                                                   MmCached);
+    if (rva) {
+      if (HalBootInfo->rsdp_phys) {
+        UCHAR rsdp_buf[36] = {};
+        BOOLEAN have_rsdp = FALSE;
+        const UCHAR *rsdp =
+          reclaim_ptr(rva, rbase, rsize, HalBootInfo->rsdp_phys, 20u);
+        if (rsdp) {
+          ULONG copy_len =
+            reclaim_ptr(rva, rbase, rsize, HalBootInfo->rsdp_phys, 36u) ? 36u
+                                                                        : 20u;
+          memcpy(rsdp_buf, rsdp, copy_len);
+          have_rsdp = TRUE;
+        }
+        else {
+          ULONG64 rsdp_page = HalBootInfo->rsdp_phys & ~(ULONG64)(PAGE_SIZE - 1);
+          ULONG64 rsdp_off = HalBootInfo->rsdp_phys & (PAGE_SIZE - 1);
+          SIZE_T map_len = rsdp_off + 36u <= PAGE_SIZE ? PAGE_SIZE
+                                                       : PAGE_SIZE * 2u;
+          const UCHAR *mapped = (const UCHAR *)MmMapIoSpace(rsdp_page, map_len,
+                                                            MmCached);
+          if (mapped) {
+            memcpy(rsdp_buf, mapped + rsdp_off, 36u);
+            MmUnmapIoSpace((PVOID)mapped, map_len);
+            have_rsdp = TRUE;
+          }
+        }
+        if (have_rsdp && memcmp(rsdp_buf, "RSD PTR ", 8u) == 0) {
+          BOOLEAN update_only = g_fw_cache.Count != 0;
+          ULONG64 xsdt_pa = 0;
+          ULONG rsdt_pa = 0;
+          memcpy(&rsdt_pa, rsdp_buf + 16u, 4u);
+          if (rsdp_buf[15] >= 2u)
+            memcpy(&xsdt_pa, rsdp_buf + 24u, 8u);
+          if (rsdt_pa)
+            fw_record_reclaim_table(rva, rbase, rsize, rsdt_pa, update_only);
+          if (xsdt_pa) {
+            fw_record_reclaim_table(rva, rbase, rsize, xsdt_pa, update_only);
+            const UCHAR *xsdt = reclaim_ptr(rva, rbase, rsize, xsdt_pa, 36u);
+            if (xsdt) {
+              ULONG xlen = 0;
+              memcpy(&xlen, xsdt + 4u, 4u);
+              if (xlen >= 36u &&
+                  reclaim_ptr(rva, rbase, rsize, xsdt_pa, xlen)) {
+                ULONG n = (xlen - 36u) / 8u;
+                for (ULONG i = 0; i < n; i++) {
+                  ULONG64 tpa = 0;
+                  memcpy(&tpa, xsdt + 36u + (SIZE_T)i * 8u, 8u);
+                  fw_record_reclaim_table(rva, rbase, rsize, tpa, update_only);
+                  const UCHAR *fadt = reclaim_ptr(rva, rbase, rsize, tpa, 44u);
+                  if (fadt && memcmp(fadt, "FACP", 4u) == 0) {
+                    ULONG flen = 0;
+                    memcpy(&flen, fadt + 4u, 4u);
+                    ULONG64 facs_pa = 0;
+                    ULONG64 dsdt_pa = 0;
+                    if (flen >= 140u &&
+                        reclaim_ptr(rva, rbase, rsize, tpa, 140u)) {
+                      memcpy(&facs_pa, fadt + 132u, 8u);
+                    }
+                    if (!facs_pa) {
+                      ULONG facs32 = 0;
+                      memcpy(&facs32, fadt + 36u, 4u);
+                      facs_pa = facs32;
+                    }
+                    if (facs_pa) {
+                      fw_record_reclaim_table(rva, rbase, rsize, facs_pa,
+                                              update_only);
+                    }
+                    if (flen >= 148u &&
+                        reclaim_ptr(rva, rbase, rsize, tpa, 148u)) {
+                      memcpy(&dsdt_pa, fadt + 140u, 8u);
+                    }
+                    if (!dsdt_pa) {
+                      ULONG dsdt32 = 0;
+                      memcpy(&dsdt32, fadt + 40u, 4u);
+                      dsdt_pa = dsdt32;
+                    }
+                    if (dsdt_pa) {
+                      fw_record_reclaim_table(rva, rbase, rsize, dsdt_pa,
+                                              update_only);
+                    }
+                  }
+                }
+              }
+            }
+          }
+          else if (rsdt_pa) {
+            const UCHAR *rsdt = reclaim_ptr(rva, rbase, rsize, rsdt_pa, 36u);
+            if (rsdt) {
+              ULONG rlen = 0;
+              memcpy(&rlen, rsdt + 4u, 4u);
+              if (rlen >= 36u &&
+                  reclaim_ptr(rva, rbase, rsize, rsdt_pa, rlen)) {
+                ULONG n = (rlen - 36u) / 4u;
+                for (ULONG i = 0; i < n; i++) {
+                  ULONG tpa = 0;
+                  memcpy(&tpa, rsdt + 36u + (SIZE_T)i * 4u, 4u);
+                  fw_record_reclaim_table(rva, rbase, rsize, tpa, update_only);
+                }
+              }
+            }
+          }
+        }
+      }
+      if (!g_fw_cache.SmbiosData && HalBootInfo->smbios_phys &&
+          HalBootInfo->smbios_size) {
+        const UCHAR *src = reclaim_ptr(rva, rbase, rsize,
+                                       HalBootInfo->smbios_phys,
+                                       HalBootInfo->smbios_size);
+        if (src) {
+          ULONG total =
+            (ULONG)sizeof(MimeFirmwareSmbios) + HalBootInfo->smbios_size;
+          UCHAR *sb = ExAllocatePool2(POOL_FLAG_NON_PAGED, total,
+                                      KI_TAG('F', 'w', 'S', 'b'));
+          if (sb) {
+            MimeFirmwareSmbios hdr = {
+              .used20 = 0,
+              .major = HalBootInfo->smbios_major ? HalBootInfo->smbios_major
+                                                 : 3u,
+              .minor = HalBootInfo->smbios_minor,
+              .revision = HalBootInfo->smbios_revision,
+              .length = HalBootInfo->smbios_size,
+            };
+            memcpy(sb, &hdr, sizeof(hdr));
+            memcpy(sb + sizeof(hdr), src, HalBootInfo->smbios_size);
+            g_fw_cache.SmbiosData = sb;
+            g_fw_cache.SmbiosLength = total;
+          }
+        }
+      }
+      MmUnmapIoSpace((PVOID)rva, (SIZE_T)rsize);
+    }
+  }
 }
 
 ULONG KiFirmwareAcpiCount(VOID)
 {
-    const MimeFirmware *firmware = host_firmware();
-    return firmware ? firmware->count : 0;
+  if (!g_fw_cache.Ready)
+    KiCacheFirmwareDirectory();
+  return g_fw_cache.Count;
 }
 
 const UCHAR *KiFirmwareAcpi(ULONG index, PULONG signature, PULONG size)
 {
-    const MimeFirmware *firmware = host_firmware();
-    if (!firmware || index >= firmware->count)
-        return nullptr;
-    *signature = firmware->tables[index].signature;
-    *size = firmware->tables[index].length;
-    return (const UCHAR *)firmware + firmware->tables[index].offset;
+  if (!g_fw_cache.Ready)
+    KiCacheFirmwareDirectory();
+  if (index >= g_fw_cache.Count)
+    return nullptr;
+  *signature = g_fw_cache.Tables[index].Signature;
+  *size = g_fw_cache.Tables[index].Length;
+  return g_fw_cache.Tables[index].Data;
+}
+
+ULONG64 KiFirmwareAcpiPhys(ULONG index)
+{
+  if (!g_fw_cache.Ready)
+    KiCacheFirmwareDirectory();
+  if (index >= g_fw_cache.Count)
+    return 0;
+  return g_fw_cache.Tables[index].Phys;
+}
+
+const UCHAR *KiFirmwareSmbios(PULONG length_out)
+{
+  if (!g_fw_cache.Ready)
+    KiCacheFirmwareDirectory();
+  if (length_out)
+    *length_out = g_fw_cache.SmbiosLength;
+  return g_fw_cache.SmbiosData;
 }
 #endif
 
@@ -677,6 +983,7 @@ static BOOLEAN acpi_id_match(const UCHAR *field, SIZE_T field_len,
 PVOID NTAPI HalAcpiGetTableEx(PVOID loader_block, ULONG signature, PCSTR oem_id,
                               PCSTR oem_table_id)
 {
+  (void)loader_block;
   ULONG count = KiFirmwareAcpiCount();
   for (ULONG i = 0; i < count; i++) {
     ULONG sig = 0, size = 0;
@@ -688,6 +995,28 @@ PVOID NTAPI HalAcpiGetTableEx(PVOID loader_block, ULONG signature, PCSTR oem_id,
     if (oem_table_id &&
         (size < 24 || !acpi_id_match(table + 16, 8, oem_table_id)))
       continue;
+#ifndef __aarch64__
+    ULONG64 pa = KiFirmwareAcpiPhys(i);
+    if (pa && pa < 0x100000000ull && !MiIsHiddenPhysical(pa)) {
+      PVOID view =
+        __atomic_load_n(&g_fw_cache.Tables[i].View, __ATOMIC_ACQUIRE);
+      if (!view) {
+        view = MmMapIoSpace(pa, size, MmCached);
+        if (view) {
+          PVOID expected = nullptr;
+          if (!__atomic_compare_exchange_n(&g_fw_cache.Tables[i].View,
+                                           &expected, view, FALSE,
+                                           __ATOMIC_ACQ_REL,
+                                           __ATOMIC_ACQUIRE)) {
+            MmUnmapIoSpace(view, size);
+            view = expected;
+          }
+        }
+      }
+      if (view)
+        return view;
+    }
+#endif
     return (PVOID)table;
   }
   return nullptr;
@@ -843,10 +1172,10 @@ static NTSTATUS query_firmware_tables(PVOID info, ULONG length, PULONG returned)
     ULONG table_size = smb_build(table, sizeof(table));
     ULONG data_size = offsetof(RAW_SMBIOS_DATA, SMBIOSTableData) + table_size;
 #else
-    const MimeFirmware *firmware = host_firmware();
-    if (!firmware || !firmware->smbios_length)
+    ULONG data_size = 0;
+    const UCHAR *smbios_data = KiFirmwareSmbios(&data_size);
+    if (!smbios_data || !data_size)
         return firmware_refused(STATUS_NOT_FOUND, header_size, returned);
-    ULONG data_size = firmware->smbios_length;
 #endif
     ULONG need = header_size + data_size;
     if (header.TableBufferLength < data_size || length < need) {
@@ -870,7 +1199,7 @@ static NTSTATUS query_firmware_tables(PVOID info, ULONG length, PULONG returned)
     built->Length = table_size;
     memcpy(built->SMBIOSTableData, table, table_size);
 #else
-    memcpy(out + header_size, (const UCHAR *)firmware + firmware->smbios_offset, data_size);
+    memcpy(out + header_size, smbios_data, data_size);
 #endif
     status = copy_info(info, out, need, length, returned);
     ExFreePool(out);
@@ -1866,6 +2195,8 @@ static ULONG64 processor_idle_time(PKPRCB prcb)
 }
 
 /* Size queries must work even for classes with no live counters. */
+static NTSTATUS probe_pages(PVOID info, ULONG length);
+
 static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG returned, NTSTATUS *status)
 {
     ULONG count = HalBootInfo->cpu_count;
@@ -1887,10 +2218,21 @@ static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG r
     case 207: /* a zero dword on the reference machine. */
         size = 4;
         break;
-    case 60: /* SystemNumaAvailableMemory: the highest node, and with the room for it the free memory of node 0. */
-        b.Quads[1] = (ULONG64)MmGetAvailablePages() << PAGE_SHIFT;
-        size = length < 0x10 ? 4 : 0x10;
-        break;
+    case 60: {
+      ULONG nodes = HalBootInfo && HalBootInfo->cpu_node_count > 1u
+                      ? HalBootInfo->cpu_node_count
+                      : 1u;
+      if (nodes > 31u)
+        nodes = 31u;
+      b.Longs[0] = nodes - 1u;
+      ULONG64 avail = (ULONG64)MmGetAvailablePages() << PAGE_SHIFT;
+      ULONG64 per_node = avail / nodes;
+      for (ULONG n = 0; n < nodes; n++)
+        b.Quads[1 + n] = per_node;
+      ULONG full = 8u + 8u * nodes;
+      size = length < 0x10u ? 4u : (length < full ? (8u + ((length - 8u) & ~7u)) : full);
+      break;
+    }
     case 117: { /* SystemBootEntropyInformation */
       ULONG need = 0x448;
       if (length != need) {
@@ -2070,7 +2412,7 @@ static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG r
         size = header + count * 8;
         break;
     }
-    case 101: { /* SystemNumaProximityNodeInformation: the node of a proximity domain, and only domain 0 is there. */
+    case 101: {
         struct {
             ULONG NodeProximityId;
             USHORT NodeNumber, Pad;
@@ -2083,8 +2425,18 @@ static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG r
             return TRUE;
         }
         *status = KiCopyFromUser(&map, info, sizeof(map));
-        if (NT_SUCCESS(*status))
-            *status = map.NodeProximityId ? STATUS_NOT_FOUND : KiCopyToUser((PUCHAR)info + 4, &b, sizeof(USHORT));
+        if (NT_SUCCESS(*status)) {
+            ULONG nodes = HalBootInfo && HalBootInfo->cpu_node_count > 1u
+                            ? HalBootInfo->cpu_node_count
+                            : 1u;
+            if (map.NodeProximityId >= nodes) {
+              *status = STATUS_NOT_FOUND;
+            }
+            else {
+              USHORT num = (USHORT)map.NodeProximityId;
+              *status = KiCopyToUser((PUCHAR)info + 4, &num, sizeof(num));
+            }
+        }
         return TRUE;
     }
     case 195: /* SystemWriteConstraintInformation: no policy. */
@@ -2290,7 +2642,9 @@ static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG r
     }
     case 184: /* SystemPhysicalMemoryInformation: the total, and the lowest and highest addresses. */
         b.Quads[0] = (ULONG64)MmGetTotalPages() << PAGE_SHIFT;
-        b.Quads[1] = HalBootInfo ? HalBootInfo->ram_base : PAGE_SIZE;
+        b.Quads[1] = (HalBootInfo && HalBootInfo->low_base_size)
+                       ? HalBootInfo->low_base_phys
+                       : (HalBootInfo ? HalBootInfo->ram_base : PAGE_SIZE);
         b.Quads[2] = (((ULONG64)highest_physical_page() + 1) << PAGE_SHIFT) - 1;
         size = 0x18;
         break;
@@ -2332,15 +2686,25 @@ static BOOLEAN query_small_block(ULONG klass, PVOID info, ULONG length, PULONG r
         *status = refuse_sized(0x20, STATUS_UNSUCCESSFUL, 0x20, length, returned);
         return TRUE;
     case 221: { /* SystemShadowStackInformation */
-#ifdef __x86_64__
-      ULONG regs[4] = {};
-      KiCpuid(7, 0, regs);
-      b.Longs[0] = (regs[2] & (1u << 7)) ? 3u : 0u;
-#else
-      b.Longs[0] = 0;
-#endif
+      NTSTATUS pr = KiProbeQueryBuffer(info, length, sizeof(ULONG), TRUE);
+      if (NT_SUCCESS(pr))
+        pr = probe_pages(info, length);
+      if (NT_SUCCESS(pr))
+        pr = KiProbeReturnLength(returned);
+      if (!NT_SUCCESS(pr)) {
+        *status = pr;
+        return TRUE;
+      }
       size = 4;
-      break;
+      if (returned)
+        KiCopyToUser(returned, &size, sizeof(size));
+      if (length != size) {
+        *status = STATUS_INFO_LENGTH_MISMATCH;
+        return TRUE;
+      }
+      b.Longs[0] = KiHasCetShadowStack() ? 3u : 0u;
+      *status = KiCopyToUser(info, &b, size);
+      return TRUE;
     }
     case 243: /* a block of zeros on the reference machine. */
     case 250:
@@ -2535,10 +2899,6 @@ static NTSTATUS query_late_class(ULONG klass, PVOID info, ULONG length, PULONG r
         size = 0x20;
         answer = STATUS_UNSUCCESSFUL;
         break;
-    case 0xdd: /* SystemShadowStackInformation: reflects host CPUID CET_SS support. */
-        b.Longs[0] = KiHasCetShadowStack() ? 1 : 0;
-        size = 4;
-        break;
     case 0xe1: /* SystemAcpiAuditInformation */
         b.Longs[0] = 1u;
         b.Longs[1] = 1u;
@@ -2571,10 +2931,31 @@ static NTSTATUS query_late_class(ULONG klass, PVOID info, ULONG length, PULONG r
     case 0xe6:
         return STATUS_INVALID_PARAMETER;
     case 0xe8:
-    case 0xec:
     case 0xed:
         answer = STATUS_NOT_SUPPORTED;
         break;
+    case 0xec: {
+      ULONG flags = 0;
+      if (HalBootInfo) {
+        BOOLEAN hvci = HalBootInfo->hvci_enabled || VslIsHvciEnabled();
+        if (HalBootInfo->vbs_enabled)
+          flags |= 1u << 0;
+        if (hvci)
+          flags |= 1u << 1;
+        if (HalBootInfo->host_iommu)
+          flags |= 1u << 2;
+        if (HalBootInfo->sb_enabled)
+          flags |= 1u << 3;
+        if (HalBootInfo->vbs_enabled && hvci &&
+            HalBootInfo->host_iommu && HalBootInfo->sb_enabled) {
+          flags |= 1u << 24;
+        }
+      }
+      b.Longs[0] = flags;
+      size = 4;
+      exact = FALSE;
+      break;
+    }
     case 0xeb:
         answer = STATUS_ACCESS_DENIED;
         break;
@@ -2612,6 +2993,51 @@ static ULONG64 topo_all(void)
 {
     ULONG n = HalBootInfo->cpu_count;
     return n >= 64 ? ~0ull : (1ull << n) - 1;
+}
+
+static ULONG topo_package_id(ULONG i)
+{
+  if (HalBootInfo && HalBootInfo->cpu_package_count && i < 64u)
+    return HalBootInfo->cpu_package[i];
+  return 0;
+}
+
+static ULONG topo_node_id(ULONG i)
+{
+  if (HalBootInfo && HalBootInfo->cpu_node_count && i < 64u)
+    return HalBootInfo->cpu_node[i];
+  return 0;
+}
+
+static ULONG topo_node_count(void)
+{
+  if (HalBootInfo && HalBootInfo->cpu_node_count > 1u) {
+    ULONG n = HalBootInfo->cpu_node_count;
+    return n > MAXIMUM_PROCESSORS ? MAXIMUM_PROCESSORS : n;
+  }
+  return 1u;
+}
+
+static ULONG64 topo_package_mask(ULONG pkg)
+{
+  ULONG count = HalBootInfo->cpu_count;
+  ULONG64 mask = 0;
+  for (ULONG j = 0; j < count && j < 64u; j++) {
+    if (topo_package_id(j) == pkg)
+      mask |= 1ull << j;
+  }
+  return mask;
+}
+
+static ULONG64 topo_node_mask(ULONG node)
+{
+  ULONG count = HalBootInfo->cpu_count;
+  ULONG64 mask = 0;
+  for (ULONG j = 0; j < count && j < 64u; j++) {
+    if (topo_node_id(j) == node)
+      mask |= 1ull << j;
+  }
+  return mask;
 }
 
 static ULONG topo_apic_id(ULONG i)
@@ -2700,18 +3126,19 @@ static NTSTATUS query_logical_processors(PVOID info, ULONG length,
   KI_CACHE caches[TOPO_MAX_CACHES];
   ULONG count = HalBootInfo->cpu_count;
   ULONG smt = KiProcessorSmtBits();
-  ULONG need = (count * (1 + 2 * TOPO_MAX_CACHES) + 2) * 32;
+  ULONG need = (count * (3 + 2 * TOPO_MAX_CACHES) + 2) * 32;
   PUCHAR out = ExAllocatePool2(POOL_FLAG_NON_PAGED, need,
                                KI_TAG('T', 'o', 'p', 'o'));
   if (!out)
     return STATUS_INSUFFICIENT_RESOURCES;
   PUCHAR at = out;
   for (ULONG i = 0; i < count; i++) {
+    ULONG64 pkg = topo_package_mask(topo_package_id(i));
+    if (topo_first(i, pkg))
+      at = topo_old_record(at, pkg, 3, nullptr);
     ULONG64 core = topo_sharing(i, smt);
     if (!topo_first(i, core))
       continue;
-    if (!(topo_all() & ~core & ~((1ull << i) - 1)))
-      at = topo_old_record(at, topo_all(), 3, nullptr);
     PUCHAR record = at;
     at = topo_old_record(at, core, 0, nullptr);
     record[16] = (core & (core - 1)) != 0;
@@ -2729,7 +3156,15 @@ static NTSTATUS query_logical_processors(PVOID info, ULONG length,
         at = topo_old_record(at, mask, 2, &caches[k]);
     }
   }
-    at = topo_old_record(at, topo_all(), 1, nullptr);
+  for (ULONG i = 0; i < count; i++) {
+    ULONG node_id = topo_node_id(i);
+    ULONG64 nmask = topo_node_mask(node_id);
+    if (topo_first(i, nmask)) {
+      PUCHAR rec = at;
+      at = topo_old_record(at, nmask, 1, nullptr);
+      memcpy(rec + 16, &node_id, sizeof(node_id));
+    }
+  }
     need = (ULONG)(at - out);
     if (returned)
         KiCopyToUser(returned, &need, sizeof(need));
@@ -2789,7 +3224,7 @@ static NTSTATUS query_logical_processors_ex(ULONG relationship, PVOID info, ULON
     ULONG count = HalBootInfo->cpu_count;
     ULONG smt = KiProcessorSmtBits();
     ULONG mod_bits = KiProcessorModuleBits();
-    ULONG need = count * (0x60 + TOPO_MAX_CACHES * 0x38) +
+    ULONG need = count * (0x90 + TOPO_MAX_CACHES * 0x38) +
                  TOPO_MAX_CACHES * 0x38 + 0x100;
     PUCHAR out = ExAllocatePool2(POOL_FLAG_NON_PAGED, need,
                                  KI_TAG('T', 'o', 'p', 'o'));
@@ -2798,10 +3233,20 @@ static NTSTATUS query_logical_processors_ex(ULONG relationship, PVOID info, ULON
     BOOLEAN all = relationship == ALL;
     ULONG64 everyone = topo_all();
     PUCHAR at = out;
-    if (all || relationship == PACKAGE)
-      at = topo_ex_record(at, PACKAGE, 0x30, 30, everyone);
-    if (relationship == DIE)
-      at = topo_ex_record(at, DIE, 0x30, 30, everyone);
+    if (all || relationship == PACKAGE) {
+      for (ULONG i = 0; i < count; i++) {
+        ULONG64 pkg = topo_package_mask(topo_package_id(i));
+        if (topo_first(i, pkg))
+          at = topo_ex_record(at, PACKAGE, 0x30, 30, pkg);
+      }
+    }
+    if (relationship == DIE) {
+      for (ULONG i = 0; i < count; i++) {
+        ULONG64 die = topo_node_mask(topo_node_id(i));
+        if (topo_first(i, die))
+          at = topo_ex_record(at, DIE, 0x30, 30, die);
+      }
+    }
     for (ULONG i = 0; i < count; i++) {
       ULONG64 core = topo_sharing(i, smt);
       if (topo_first(i, core)) {
@@ -2823,8 +3268,17 @@ static NTSTATUS query_logical_processors_ex(ULONG relationship, PVOID info, ULON
           at = topo_ex_cache(at, &caches[k], mask);
       }
     }
-    if (all || relationship == NODE || relationship == NODE_EX)
-        at = topo_ex_record(at, NODE, 0x30, 30, everyone);
+    if (all || relationship == NODE || relationship == NODE_EX) {
+      for (ULONG i = 0; i < count; i++) {
+        ULONG node_id = topo_node_id(i);
+        ULONG64 nmask = topo_node_mask(node_id);
+        if (topo_first(i, nmask)) {
+          PUCHAR rec = at;
+          at = topo_ex_record(at, NODE, 0x30, 30, nmask);
+          memcpy(rec + 8, &node_id, sizeof(node_id));
+        }
+      }
+    }
     if (all || relationship == GROUP) {
         PUCHAR group = at;
         at = topo_ex_record(at, GROUP, 0x50, 0, 0);
@@ -2866,6 +3320,7 @@ static NTSTATUS query_cpu_sets(PVOID info, ULONG length, PULONG returned)
       sets[i].LogicalProcessorIndex = (UCHAR)i;
       sets[i].CoreIndex = (UCHAR)__builtin_ctzll(core);
       sets[i].LastLevelCacheIndex = (UCHAR)__builtin_ctzll(last);
+      sets[i].NumaNodeIndex = (UCHAR)topo_node_id(i);
       sets[i].EfficiencyClass = topo_efficiency_class(i);
     }
     if (returned)
@@ -3093,6 +3548,52 @@ static NTSTATUS query_trace(PVOID info, ULONG length, PULONG returned)
             status = KiCopyToUser((PUCHAR)info + 8, &source, __builtin_offsetof(typeof(source), Name) + sizeof(source.Name));
         break;
     }
+    case 14: {
+      extern NTSTATUS EtwQueryPmcEvents(USHORT logger, PULONG out_events,
+                                        ULONG cap, PULONG out_count);
+      if (length < 0x10)
+        break;
+      ULONG64 handle = 0;
+      status = KiCopyFromUser(&handle, (PUCHAR)info + 8, sizeof(handle));
+      if (!NT_SUCCESS(status))
+        break;
+      ULONG events[4] = {};
+      ULONG count = 0;
+      ULONG cap = (length - 0x10) >> 2;
+      if (cap > RTL_NUMBER_OF(events))
+        cap = RTL_NUMBER_OF(events);
+      status = EtwQueryPmcEvents((USHORT)handle, events, cap, &count);
+      if (status == STATUS_SUCCESS || status == STATUS_BUFFER_TOO_SMALL) {
+        told = 0x10 + count * sizeof(ULONG);
+        if (status == STATUS_SUCCESS && count)
+          status = KiCopyToUser((PUCHAR)info + 0x10, events,
+                                count * sizeof(ULONG));
+      }
+      break;
+    }
+    case 15: {
+      extern NTSTATUS EtwQueryPmcCounters(USHORT logger, PULONG out_counters,
+                                          ULONG cap, PULONG out_count);
+      if (length < 0x10)
+        break;
+      ULONG64 handle = 0;
+      status = KiCopyFromUser(&handle, (PUCHAR)info + 8, sizeof(handle));
+      if (!NT_SUCCESS(status))
+        break;
+      ULONG counters[32] = {};
+      ULONG count = 0;
+      ULONG cap = (length - 0x10) >> 2;
+      if (cap > RTL_NUMBER_OF(counters))
+        cap = RTL_NUMBER_OF(counters);
+      status = EtwQueryPmcCounters((USHORT)handle, counters, cap, &count);
+      if (status == STATUS_SUCCESS || status == STATUS_BUFFER_TOO_SMALL) {
+        told = 0x10 + count * sizeof(ULONG);
+        if (status == STATUS_SUCCESS && count)
+          status = KiCopyToUser((PUCHAR)info + 0x10, counters,
+                                count * sizeof(ULONG));
+      }
+      break;
+    }
     case 18:
         status = STATUS_NOT_SUPPORTED;
         break;
@@ -3160,7 +3661,7 @@ static NTSTATUS query_isolated_user_mode(BOOLEAN has_trustlet,
 
 static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID info, ULONG length, PULONG returned)
 {
-    if ((ULONG)klass >= 0xd8 && (ULONG)klass <= 0xf7)
+    if ((ULONG)klass >= 0xd8 && (ULONG)klass <= 0xf7 && (ULONG)klass != 0xdd)
         return query_late_class((ULONG)klass, info, length, returned);
     switch ((ULONG)klass) {
     case SystemHandleInformation:
@@ -3215,7 +3716,9 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         b.PageSize = PAGE_SIZE;
         b.NumberOfPhysicalPages = (ULONG)MmGetTotalPages();
         b.LowestPhysicalPageNumber =
-          HalBootInfo ? (ULONG)(HalBootInfo->ram_base >> PAGE_SHIFT) : 1u;
+          (HalBootInfo && HalBootInfo->low_base_size)
+            ? (ULONG)(HalBootInfo->low_base_phys >> PAGE_SHIFT)
+            : (HalBootInfo ? (ULONG)(HalBootInfo->ram_base >> PAGE_SHIFT) : 1u);
         b.HighestPhysicalPageNumber = highest_physical_page();
         b.AllocationGranularity = 0x10000;
         b.MinimumUserModeAddress = 0x10000;
@@ -3382,13 +3885,25 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
     case SystemLogicalProcessorInformation:
         return query_logical_processors(info, length, returned);
     case SystemNumaHighestNodeInformation: {
-        /* the highest node, and with the room for it the processors of node 0 as a group affinity. */
+      ULONG nodes = topo_node_count();
+      struct {
+        ULONG HighestNode, Hole;
         struct {
-            ULONG HighestNode, Hole;
-            ULONG64 Mask;
-            USHORT Group, Reserved[3];
-        } map = {.Mask = topo_all()};
-        return copy_info(info, &map, length < sizeof(map) ? sizeof(ULONG) : sizeof(map), length, returned);
+          ULONG64 Mask;
+          USHORT Group, Reserved[3];
+        } Affinity[MAXIMUM_PROCESSORS];
+      } map = {};
+      map.HighestNode = nodes - 1u;
+      for (ULONG n = 0; n < nodes; n++)
+        map.Affinity[n].Mask = topo_node_mask(n);
+      ULONG full = 8u + nodes * (ULONG)sizeof(map.Affinity[0]);
+      ULONG size = length < 8u + sizeof(map.Affinity[0])
+                     ? (ULONG)sizeof(ULONG)
+                     : (length < full ? (8u + ((length - 8u) /
+                                               sizeof(map.Affinity[0])) *
+                                                (ULONG)sizeof(map.Affinity[0]))
+                                      : full);
+      return copy_info(info, &map, size, length, returned);
     }
     case SystemFirmwareTableInformation:
         return query_firmware_tables(info, length, returned);
@@ -3455,12 +3970,12 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
     case 179: /* SystemSecureBootPlatformManifestInformation */
       return (NTSTATUS)0xC0EB0006;
     case SystemSecureBootInformation: {
-        /* SecureBootEnabled and SecureBootCapable from host UEFI runtime state. */
-        UCHAR secure[2] = {
-            HalBootInfo->sb_enabled ? 1 : 0,
-            (HalBootInfo->host_uefi && (HalBootInfo->sb_flags & 1u)) ? 1 : 0,
-        };
-        return copy_info(info, secure, sizeof(secure), length, returned);
+      UCHAR secure[2] = {
+        HalBootInfo->sb_enabled ? 1u : 0u,
+        ((HalBootInfo->sb_flags & 1u) != 0 || HalBootInfo->host_uefi) ? 1u
+                                                                      : 0u,
+      };
+      return copy_info(info, secure, sizeof(secure), length, returned);
     }
     case 44: /* SystemCurrentTimeZoneInformation */
         return ExQueryTimeZoneInformation(FALSE, info, length, returned);
@@ -3524,39 +4039,33 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         if (!NT_SUCCESS(status))
             return status;
         if (file->WriteAccess || file->SharedWrite) {
-            status = STATUS_SHARING_VIOLATION;
+          status = STATUS_SHARING_VIOLATION;
         }
-        else if (cert.Kind == 1) {
-            status = (NTSTATUS)0xC0E90002;
-        }
-        else if (cert.Kind == 0 || cert.Kind == 2) {
-            PUCHAR headers = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE,
-                                             KI_TAG('C', 'i', 'H', 'd'));
-            MI_IMAGE_INFO image;
-            ULONG got = 0;
-            if (!headers) {
-                status = STATUS_INSUFFICIENT_RESOURCES;
-            }
-            else if (!NT_SUCCESS(IoReadFileObject(file, headers, PAGE_SIZE, 0,
-                                                  &got)) ||
-                     !NT_SUCCESS(MiParseImageHeaders(headers, got, &image))) {
-                status = STATUS_INVALID_IMAGE_FORMAT;
-            }
-            else {
-                UCHAR req = cert.Kind == 2 ? 12u : 8u;
-                status = SeCiValidateFileObject(file, 1, req, nullptr, nullptr,
-                                                nullptr, nullptr, nullptr,
-                                                nullptr);
-            }
-            if (headers)
-                ExFreePool(headers);
+        else {
+          PUCHAR headers = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE,
+                                           KI_TAG('C', 'i', 'H', 'd'));
+          MI_IMAGE_INFO image;
+          ULONG got = 0;
+          if (!headers) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+          }
+          else if (!NT_SUCCESS(IoReadFileObject(file, headers, PAGE_SIZE, 0,
+                                                &got)) ||
+                   !NT_SUCCESS(MiParseImageHeaders(headers, got, &image))) {
+            status = STATUS_INVALID_IMAGE_FORMAT;
+          }
+          else {
+            UCHAR req = cert.Kind == 2 ? 12u : 8u;
+            status = SeCiValidateFileObject(file, 1, req, nullptr, nullptr,
+                                            nullptr, nullptr, nullptr, nullptr);
+          }
+          if (headers)
+            ExFreePool(headers);
         }
         ObDereferenceObject(file);
         return status;
     }
     case 162: { /* SystemTpmInformation */
-      if (KeGetPreviousMode() != KernelMode)
-        return STATUS_ACCESS_DENIED;
       ULONG64 present = 0;
       HalHypercall(MIME_HC_TPM, MIME_TPM_OP_PRESENT, 0, 0, 0, 0, 0, &present);
       ULONG flags = (present ? 1u : 0u) | 2u;
@@ -3632,8 +4141,12 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
           KiCopyToUser(returned, &zero, sizeof(zero));
         return STATUS_INVALID_PARAMETER_2;
       }
-      if (!KiQueryHypervisorLeaves(leaves, 7))
-        return copy_info(info, out, sizeof(out), length, returned);
+      if (!KiQueryHypervisorLeaves(leaves, 7)) {
+        ULONG zero = 0;
+        if (returned)
+          KiCopyToUser(returned, &zero, sizeof(zero));
+        return STATUS_NOT_IMPLEMENTED;
+      }
       static const UCHAR order[7] = {0, 1, 2, 3, 6, 4, 5};
       for (ULONG i = 0; i < 7; i++)
         memcpy(out[i], leaves[order[i]], sizeof(out[i]));
@@ -3928,7 +4441,8 @@ static NTSTATUS query_as_windows(ULONG klass, PVOID info, ULONG length, PULONG r
      */
     BOOLEAN known = klass != SystemFirmwareTableInformation && klass != 117 &&
                     klass != 103 && klass != 143 && klass != 148 &&
-                    klass != 166 && klass != 171 &&
+                    klass != 162 && klass != 166 && klass != 171 &&
+                    klass != SystemHypervisorDetailInformation &&
                     PspClassAnswer(ExpSystemClassRuns,
                                    RTL_NUMBER_OF(ExpSystemClassRuns), klass,
                                    length, &reference);

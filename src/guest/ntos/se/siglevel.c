@@ -906,60 +906,6 @@ NTSTATUS NTAPI SeGetCachedSigningLevel(PFILE_OBJECT file, PULONG flags, PUCHAR l
 
 /* ------------------------------------------------------------------ CiValidateFileObject */
 
-typedef struct CI_BLOB_ {
-    ULONG Length;
-    ULONG Pad;
-    PUCHAR Data;
-} CI_BLOB_;
-MIME_STATIC_ASSERT(sizeof(CI_BLOB_) == 16, "CI_BLOB");
-
-typedef struct CI_STRING_ {
-    const UCHAR *Pointer;
-    USHORT Length;
-    UCHAR Tag;
-    UCHAR Pad[5];
-} CI_STRING_;
-MIME_STATIC_ASSERT(sizeof(CI_STRING_) == 16, "CI_STRING");
-
-typedef struct CI_CHAIN_MEMBER_ {
-    ULONG DigestId;
-    ULONG DigestSize;
-    UCHAR DigestBuffer[64];
-    CI_STRING_ SubjectName;
-    CI_STRING_ IssuerName;
-    CI_BLOB_ Certificate;
-} CI_CHAIN_MEMBER_;
-MIME_STATIC_ASSERT(sizeof(CI_CHAIN_MEMBER_) == 120, "CI_CHAIN_MEMBER");
-
-typedef struct CI_CHAIN_INFO_HEADER_ {
-    ULONG BufferSize;
-    ULONG Pad04;
-    CI_BLOB_ *PtrToPublicKeys;
-    ULONG NumberOfPublicKeys;
-    ULONG Pad14;
-    CI_BLOB_ *PtrToEKUs;
-    ULONG NumberOfEKUs;
-    ULONG Pad24;
-    CI_CHAIN_MEMBER_ *PtrToCertChainMembers;
-    ULONG NumberOfCertChainMembers;
-    ULONG RootPolicy;
-    CI_BLOB_ SignerPolicy;
-    UCHAR Reserved[32];
-} CI_CHAIN_INFO_HEADER_;
-MIME_STATIC_ASSERT(sizeof(CI_CHAIN_INFO_HEADER_) == 104, "CI_CHAIN_INFO_HEADER");
-
-typedef struct CI_POLICY_INFO_ {
-    ULONG StructSize;
-    NTSTATUS VerificationStatus;
-    ULONG Flags;
-    ULONG Pad0C;
-    CI_CHAIN_INFO_HEADER_ *CertChainInfo;
-    LARGE_INTEGER RevocationTime;
-    LARGE_INTEGER NotBeforeTime;
-    LARGE_INTEGER NotAfterTime;
-} CI_POLICY_INFO_;
-MIME_STATIC_ASSERT(sizeof(CI_POLICY_INFO_) == 48, "CI_POLICY_INFO");
-
 #define CI_CHAIN_TAG 0x72634943u /* 'CIcr' */
 #define STATUS_INVALID_IMAGE_HASH_ ((NTSTATUS)0xC0000428L)
 
@@ -1070,8 +1016,11 @@ static void cache_signing_entry(const SIGNING_ENTRY *entry)
         ExFreePool(copy);
 }
 
-static NTSTATUS build_policy_info(CERT *chain[], ULONG chain_count, const UCHAR *root_spki, ULONG root_spki_size,
-                                  ULONG pi_flags, ULONG root_policy, PVOID policy_out)
+static NTSTATUS build_policy_info(CERT *chain[], ULONG chain_count,
+                                  const UCHAR *root_spki, ULONG root_spki_size,
+                                  const UCHAR *signer_policy,
+                                  ULONG signer_policy_size, ULONG pi_flags,
+                                  ULONG root_policy, PVOID policy_out)
 {
     CERT *leaf = chain[0];
     TLV ekus[16];
@@ -1085,6 +1034,8 @@ static NTSTATUS build_policy_info(CERT *chain[], ULONG chain_count, const UCHAR 
         payload += (chain[i]->KeyInfo.Total + 3) & ~(SIZE_T)3;
     if (root_spki)
         payload += (root_spki_size + 3) & ~(SIZE_T)3;
+    if (signer_policy && signer_policy_size)
+        payload += ((SIZE_T)signer_policy_size + 3) & ~(SIZE_T)3;
     payload += (SIZE_T)chain_count * sizeof(CI_CHAIN_MEMBER_);
 
     const UCHAR *subj_p[16] = {}, *iss_p[16] = {};
@@ -1130,6 +1081,12 @@ static NTSTATUS build_policy_info(CERT *chain[], ULONG chain_count, const UCHAR 
         pk_arr[chain_count].Length = root_spki_size;
         pk_arr[chain_count].Data = cursor;
         cursor += (root_spki_size + 3) & ~(SIZE_T)3;
+    }
+    if (signer_policy && signer_policy_size) {
+        memcpy(cursor, signer_policy, signer_policy_size);
+        chain_hdr->SignerPolicy.Length = signer_policy_size;
+        chain_hdr->SignerPolicy.Data = cursor;
+        cursor += ((SIZE_T)signer_policy_size + 3) & ~(SIZE_T)3;
     }
 
     cursor = (PUCHAR)(((ULONG_PTR)cursor + 7) & ~(ULONG_PTR)7);
@@ -1284,7 +1241,8 @@ static NTSTATUS verify_pkcs9_countersign(const TLV *cs_si,
     st_time.QuadPart = 0;
 
   if (tsa_policy_out) {
-    status = build_policy_info(tchain, tcc, tspki, tspki_sz, tflags, trpol,
+    status = build_policy_info(tchain, tcc, tspki, tspki_sz, sattrs.Start,
+                               (ULONG)sattrs.Total, tflags, trpol,
                                tsa_policy_out);
     if (!NT_SUCCESS(status))
       goto done;
@@ -1435,6 +1393,7 @@ static NTSTATUS verify_rfc3161_token(const TLV *ci, const TLV *outer_sig,
                   st_time.QuadPart = 0;
                 if (tsa_policy_out) {
                   status = build_policy_info(tchain, tcc, tspki, tspki_sz,
+                                             sattrs.Start, (ULONG)sattrs.Total,
                                              tflags, trpol, tsa_policy_out);
                 }
                 else {
@@ -1674,8 +1633,9 @@ static NTSTATUS verify_authenticode_pkcs7(const UCHAR *der_bytes, ULONG der_size
         mime_hash(&mime_sha256, leaf->Tbs.Start, leaf->Tbs.Total, out_leaf_thumb);
 
     if (signer_policy_out) {
-        status = build_policy_info(chain, chain_count, root_spki, root_spki_size, pi_flags, root_policy,
-                                   signer_policy_out);
+        status = build_policy_info(chain, chain_count, root_spki, root_spki_size,
+                                   attributes.Start, (ULONG)attributes.Total,
+                                   pi_flags, root_policy, signer_policy_out);
         if (!NT_SUCCESS(status))
             goto done;
     }
@@ -1881,8 +1841,9 @@ static NTSTATUS verify_catalog_blob(const UCHAR *der_bytes, ULONG der_size, cons
         mime_hash(&mime_sha256, leaf->Tbs.Start, leaf->Tbs.Total, out_leaf_thumb);
 
     if (signer_policy_out) {
-        status = build_policy_info(chain, chain_count, root_spki, root_spki_size, pi_flags, root_policy,
-                                   signer_policy_out);
+        status = build_policy_info(chain, chain_count, root_spki, root_spki_size,
+                                   attributes.Start, (ULONG)attributes.Total,
+                                   pi_flags, root_policy, signer_policy_out);
         if (!NT_SUCCESS(status))
             goto done;
     }

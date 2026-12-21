@@ -556,83 +556,72 @@ static BOOLEAN physical_range_safe_mmio(ULONG64 pa)
     if (pa >= base && pa < base + 0x5000ULL)
       return TRUE;
   }
-  if (HalBootInfo->firmware_phys && HalBootInfo->firmware_size >= sizeof(MimeFirmware)) {
-    const MimeFirmware *fw = (const MimeFirmware *)HalPhysmap(HalBootInfo->firmware_phys);
-    if (fw->magic == MIME_FIRMWARE_MAGIC && fw->count &&
-        sizeof(MimeFirmware) + (ULONG64)fw->count * sizeof(MimeFirmwareTable) <=
-          HalBootInfo->firmware_size) {
-      const MimeFirmwareTable *t = (const MimeFirmwareTable *)(fw + 1);
-      ULONG64 ram_base = HalBootInfo->ram_base;
-      ULONG64 ram_end = ram_base + HalBootInfo->ram_size;
-      for (ULONG i = 0; i < fw->count; i++) {
-        if ((ULONG64)t[i].offset + t[i].length > HalBootInfo->firmware_size)
-          continue;
-        if (t[i].signature == 0x324d5054u && t[i].length >= 0x34u) {
-          ULONG64 ctrl = 0;
-          memcpy(&ctrl, (const UCHAR *)fw + t[i].offset + 0x28u, sizeof(ctrl));
-          if (mmio_window_contains(pa, ctrl, 0x5000ULL, ram_base, ram_end))
+  ULONG64 ram_base = HalBootInfo->ram_base;
+  ULONG64 ram_end = ram_base + HalBootInfo->ram_size;
+  ULONG acpi_count = KiFirmwareAcpiCount();
+  for (ULONG i = 0; i < acpi_count; i++) {
+    ULONG sig = 0, len = 0;
+    const UCHAR *tbl = KiFirmwareAcpi(i, &sig, &len);
+    if (!tbl)
+      continue;
+    if (sig == 0x324d5054u && len >= 0x34u) {
+      ULONG64 ctrl = 0;
+      memcpy(&ctrl, tbl + 0x28u, sizeof(ctrl));
+      if (mmio_window_contains(pa, ctrl, 0x5000ULL, ram_base, ram_end))
+        return TRUE;
+    }
+    else if (sig == 0x54455048u && len >= 0x34u) {
+      ULONG64 hpet = 0;
+      memcpy(&hpet, tbl + 0x2Cu, sizeof(hpet));
+      if (mmio_window_contains(pa, hpet, 0x1000ULL, ram_base, ram_end))
+        return TRUE;
+    }
+    else if (sig == 0x53525649u && len > 0x30u) {
+      for (ULONG off = 0x30u; off + 4u <= len;) {
+        UCHAR type = tbl[off];
+        USHORT elen = 0;
+        memcpy(&elen, tbl + off + 2u, sizeof(elen));
+        if (elen < 4u || elen > len - off)
+          break;
+        if ((type == 0x10u || type == 0x11u || type == 0x40u) &&
+            elen >= 0x10u) {
+          ULONG64 iommu = 0;
+          memcpy(&iommu, tbl + off + 8u, sizeof(iommu));
+          if (mmio_window_contains(pa, iommu, 0x4000ULL, ram_base, ram_end))
             return TRUE;
         }
-        else if (t[i].signature == 0x54455048u && t[i].length >= 0x34u) {
-          ULONG64 hpet = 0;
-          memcpy(&hpet, (const UCHAR *)fw + t[i].offset + 0x2Cu, sizeof(hpet));
-          if (mmio_window_contains(pa, hpet, 0x1000ULL, ram_base, ram_end))
+        off += elen;
+      }
+    }
+    else if (sig == 0x52414D44u && len > 0x30u) {
+      for (ULONG off = 0x30u; off + 4u <= len;) {
+        USHORT type = 0, elen = 0;
+        memcpy(&type, tbl + off, sizeof(type));
+        memcpy(&elen, tbl + off + 2u, sizeof(elen));
+        if (elen < 4u || elen > len - off)
+          break;
+        if (type == 0u && elen >= 0x10u) {
+          ULONG64 drhd = 0;
+          memcpy(&drhd, tbl + off + 8u, sizeof(drhd));
+          if (mmio_window_contains(pa, drhd, 0x1000ULL, ram_base, ram_end))
             return TRUE;
         }
-        else if (t[i].signature == 0x53525649u && t[i].length > 0x30u) {
-          const UCHAR *tbl = (const UCHAR *)fw + t[i].offset;
-          for (ULONG off = 0x30u; off + 4u <= t[i].length;) {
-            UCHAR type = tbl[off];
-            USHORT elen = 0;
-            memcpy(&elen, tbl + off + 2u, sizeof(elen));
-            if (elen < 4u || elen > t[i].length - off)
-              break;
-            if ((type == 0x10u || type == 0x11u || type == 0x40u) &&
-                elen >= 0x10u) {
-              ULONG64 iommu = 0;
-              memcpy(&iommu, tbl + off + 8u, sizeof(iommu));
-              if (mmio_window_contains(pa, iommu, 0x4000ULL, ram_base,
-                                       ram_end))
-                return TRUE;
-            }
-            off += elen;
-          }
+        off += elen;
+      }
+    }
+    else if (sig == 0x43495041u && len > 0x2Cu) {
+      for (ULONG off = 0x2Cu; len - off >= 2u;) {
+        UCHAR type = tbl[off];
+        UCHAR elen = tbl[off + 1u];
+        if (elen < 2u || elen > len - off)
+          break;
+        if (type == 1u && elen >= 12u) {
+          ULONG ioapic = 0;
+          memcpy(&ioapic, tbl + off + 4u, sizeof(ioapic));
+          if (mmio_window_contains(pa, ioapic, 0x1000ULL, ram_base, ram_end))
+            return TRUE;
         }
-        else if (t[i].signature == 0x52414D44u && t[i].length > 0x30u) {
-          const UCHAR *tbl = (const UCHAR *)fw + t[i].offset;
-          for (ULONG off = 0x30u; off + 4u <= t[i].length;) {
-            USHORT type = 0, elen = 0;
-            memcpy(&type, tbl + off, sizeof(type));
-            memcpy(&elen, tbl + off + 2u, sizeof(elen));
-            if (elen < 4u || elen > t[i].length - off)
-              break;
-            if (type == 0u && elen >= 0x10u) {
-              ULONG64 drhd = 0;
-              memcpy(&drhd, tbl + off + 8u, sizeof(drhd));
-              if (mmio_window_contains(pa, drhd, 0x1000ULL, ram_base,
-                                       ram_end))
-                return TRUE;
-            }
-            off += elen;
-          }
-        }
-        else if (t[i].signature == 0x43495041u && t[i].length > 0x2Cu) {
-          const UCHAR *tbl = (const UCHAR *)fw + t[i].offset;
-          for (ULONG off = 0x2Cu; t[i].length - off >= 2u;) {
-            UCHAR type = tbl[off];
-            UCHAR elen = tbl[off + 1u];
-            if (elen < 2u || elen > t[i].length - off)
-              break;
-            if (type == 1u && elen >= 12u) {
-              ULONG ioapic = 0;
-              memcpy(&ioapic, tbl + off + 4u, sizeof(ioapic));
-              if (mmio_window_contains(pa, ioapic, 0x1000ULL, ram_base,
-                                       ram_end))
-                return TRUE;
-            }
-            off += elen;
-          }
-        }
+        off += elen;
       }
     }
   }
@@ -661,6 +650,100 @@ PVOID NTAPI MmMapIoSpace(ULONG64 address, SIZE_T size,
                          MEMORY_CACHING_TYPE cache);
 void NTAPI MmUnmapIoSpace(PVOID base, SIZE_T size);
 BOOLEAN MiUserShadowIsHiddenVa(PEPROCESS process, ULONG_PTR va);
+static BOOLEAN kernel_stack_overlaps(ULONG_PTR base_va, ULONG_PTR end_va)
+{
+  ULONG n = KeNumberProcessors;
+  if (n > MAXIMUM_PROCESSORS)
+    n = MAXIMUM_PROCESSORS;
+  for (ULONG i = 0; i < n; i++) {
+    PKPRCB prcb = KiProcessorBlock[i];
+    if (!prcb)
+      continue;
+#ifdef __x86_64__
+    PKPCR pcr = CONTAINING_RECORD(prcb, KPCR, Prcb);
+    if ((ULONG64)pcr->TssBase > MIME_USER_ADDRESS_LIMIT) {
+      static const ULONG ist_off[4] = {0x24, 0x2C, 0x34, 0x3C};
+      static const ULONG64 ist_size[4] = {8192, 1024, 8192, 4096};
+      for (ULONG k = 0; k < 4; k++) {
+        ULONG_PTR top = (ULONG_PTR)*(const ULONG64 *)(pcr->TssBase + ist_off[k]);
+        if (top > ist_size[k] && base_va < top && end_va > top - ist_size[k])
+          return TRUE;
+      }
+    }
+    if (prcb->DpcStack) {
+      ULONG_PTR top = (ULONG_PTR)prcb->DpcStack;
+      if (top > 0x6000u && base_va < top && end_va > top - 0x6000u)
+        return TRUE;
+    }
+    if (prcb->IsrStack) {
+      ULONG_PTR top = (ULONG_PTR)prcb->IsrStack;
+      if (top > 0x6000u && base_va < top && end_va > top - 0x6000u)
+        return TRUE;
+    }
+#endif
+    PKTHREAD special[2] = {prcb->IdleThread, prcb->CurrentThread};
+    for (ULONG k = 0; k < 2; k++) {
+      PKTHREAD t = special[k];
+      if (!t)
+        continue;
+      ULONG_PTR lo = (ULONG_PTR)t->StackLimit;
+      ULONG_PTR hi = (ULONG_PTR)t->StackBase;
+      if ((ULONG_PTR)t->InitialStack > hi)
+        hi = (ULONG_PTR)t->InitialStack;
+      if (lo && hi > lo && base_va < hi && end_va > lo)
+        return TRUE;
+    }
+  }
+
+  BOOLEAN found = FALSE;
+  ULONG64 state = KiAcquireDispatcherLock();
+  PLIST_ENTRY phead = PsActiveProcessList();
+  for (PLIST_ENTRY pe = phead->Flink; pe != phead && !found; pe = pe->Flink) {
+    PEPROCESS proc = CONTAINING_RECORD(pe, EPROCESS, ActiveProcessLinks);
+    PLIST_ENTRY thead = &proc->Pcb.ThreadListHead;
+    for (PLIST_ENTRY te = thead->Flink; te != thead; te = te->Flink) {
+      PKTHREAD t = CONTAINING_RECORD(te, KTHREAD, ThreadListEntry);
+      ULONG_PTR lo = (ULONG_PTR)t->StackLimit;
+      ULONG_PTR hi = (ULONG_PTR)t->StackBase;
+      if ((ULONG_PTR)t->InitialStack > hi)
+        hi = (ULONG_PTR)t->InitialStack;
+      if (lo && hi > lo && base_va < hi && end_va > lo) {
+        found = TRUE;
+        break;
+      }
+    }
+  }
+  KiReleaseDispatcherLock(state);
+  return found;
+}
+
+void MiSanitizeKernelStackRead(ULONG_PTR base_va, PVOID kernel_buf, SIZE_T size)
+{
+  if (!kernel_buf || size < sizeof(ULONG64) ||
+      base_va <= MIME_USER_ADDRESS_LIMIT) {
+    return;
+  }
+  ULONG_PTR end_va = base_va + size;
+  if (end_va < base_va)
+    return;
+  if (!kernel_stack_overlaps(base_va, end_va))
+    return;
+
+  PUCHAR buf = (PUCHAR)kernel_buf;
+  SIZE_T off = (8u - (base_va & 7u)) & 7u;
+  for (; off + 8u <= size; off += 8u) {
+    ULONG64 val = 0;
+    memcpy(&val, buf + off, sizeof(val));
+    if (val <= MIME_USER_ADDRESS_LIMIT)
+      continue;
+    if ((ULONG64)((LONG64)(val << 16) >> 16) != val)
+      continue;
+    ULONG64 canon = MiCanonicalizeKernelFrame(val);
+    if (canon && canon != val)
+      memcpy(buf + off, &canon, sizeof(canon));
+  }
+}
+
 void MiUserShadowSanitizeUserStackRead(PEPROCESS process, ULONG_PTR base_va,
                                        PVOID kernel_buf, SIZE_T size);
 
@@ -679,23 +762,28 @@ BOOLEAN MiIsHiddenPhysical(ULONG64 pa)
     return FALSE;
   if (HalIsRomPhysical(pa))
     return TRUE;
-  if (HalBootInfo->rom_size &&
-      pa_in_range(pa, MIME_ROM_BASE, HalBootInfo->rom_size))
+  ULONG64 rom_base =
+    HalBootInfo->rom_phys ? HalBootInfo->rom_phys : MIME_ROM_BASE;
+  if (HalBootInfo->rom_size && pa_in_range(pa, rom_base, HalBootInfo->rom_size))
     return TRUE;
-  ULONG64 boot_pa = HalPhysicalOf(HalBootInfo);
+  ULONG64 boot_pa =
+    HalBootInfoPhys ? HalBootInfoPhys : HalPhysicalOf(HalBootInfo);
   ULONG64 boot_len = HalBootInfo->size > sizeof(MimeBootInfo)
                        ? HalBootInfo->size
                        : sizeof(MimeBootInfo);
   if (pa_in_range(pa, boot_pa, boot_len))
     return TRUE;
+  if (pa_in_range(pa, HalBootInfo->boot_stack_phys,
+                  HalBootInfo->boot_stack_size))
+    return TRUE;
   if (pa_in_range(pa, HalBootInfo->shared_phys, sizeof(MimeSharedPage)))
     return TRUE;
-  if (HalBootInfo->firmware_phys) {
-    ULONG64 fw_len = HalBootInfo->firmware_size ? HalBootInfo->firmware_size
-                                                : PAGE_SIZE;
-    if (pa_in_range(pa, HalBootInfo->firmware_phys, fw_len))
+  if (HalBootInfo->firmware_phys && HalBootInfo->firmware_size) {
+    if (pa_in_range(pa, HalBootInfo->firmware_phys, HalBootInfo->firmware_size))
       return TRUE;
   }
+  if (pa_in_range(pa, MIME_WINDOW_BASE, MIME_WINDOW_SIZE))
+    return TRUE;
   if (pa_in_range(pa, HalBootInfo->kernel_phys, HalBootInfo->kernel_size))
     return TRUE;
   if (MiIsBackingImagePhysical(pa))
@@ -720,6 +808,39 @@ BOOLEAN MiIsHiddenPhysicalRange(ULONG64 pa, SIZE_T size)
   return FALSE;
 }
 
+static ULONG64 reported_phys_ram_size(void)
+{
+  if (!HalBootInfo)
+    return 0;
+  if (HalBootInfo->phys_ram_size &&
+      HalBootInfo->phys_ram_size <= HalBootInfo->ram_size)
+    return HalBootInfo->phys_ram_size;
+  return HalBootInfo->ram_size;
+}
+
+static BOOLEAN physical_range_low_or_acpi(ULONG64 pa, ULONG64 *seg_end)
+{
+  if (!HalBootInfo)
+    return FALSE;
+  if (HalBootInfo->low_base_size && pa >= HalBootInfo->low_base_phys &&
+      pa < HalBootInfo->low_base_phys + HalBootInfo->low_base_size) {
+    *seg_end = HalBootInfo->low_base_phys + HalBootInfo->low_base_size;
+    return TRUE;
+  }
+  if (HalBootInfo->low_ram_size && pa >= HalBootInfo->low_ram_base &&
+      pa < HalBootInfo->low_ram_base + HalBootInfo->low_ram_size) {
+    *seg_end = HalBootInfo->low_ram_base + HalBootInfo->low_ram_size;
+    return TRUE;
+  }
+  if (HalBootInfo->acpi_reclaim_size &&
+      pa >= HalBootInfo->acpi_reclaim_base &&
+      pa < HalBootInfo->acpi_reclaim_base + HalBootInfo->acpi_reclaim_size) {
+    *seg_end = HalBootInfo->acpi_reclaim_base + HalBootInfo->acpi_reclaim_size;
+    return TRUE;
+  }
+  return FALSE;
+}
+
 static NTSTATUS mm_copy_memory_impl(PVOID target, ULONG64 source, SIZE_T size,
                                     ULONG flags, PSIZE_T copied)
 {
@@ -737,7 +858,7 @@ static NTSTATUS mm_copy_memory_impl(PVOID target, ULONG64 source, SIZE_T size,
     if (source < 0x10000000000ULL && source + size > 0xFD00000000ULL)
       return STATUS_INVALID_ADDRESS;
     ULONG64 ram_base = HalBootInfo->ram_base;
-    ULONG64 ram_end = ram_base + HalBootInfo->ram_size;
+    ULONG64 ram_end = ram_base + reported_phys_ram_size();
     for (SIZE_T done = 0; done < size;) {
       ULONG64 pa = source + done;
       if (MiIsHiddenPhysical(pa))
@@ -745,10 +866,22 @@ static NTSTATUS mm_copy_memory_impl(PVOID target, ULONG64 source, SIZE_T size,
       SIZE_T chunk = PAGE_SIZE - (pa & (PAGE_SIZE - 1));
       if (chunk > size - done)
         chunk = size - done;
+      ULONG64 low_end = 0;
       if (pa >= ram_base && pa < ram_end) {
         if (pa + chunk > ram_end)
           chunk = (SIZE_T)(ram_end - pa);
         memcpy((PUCHAR)target + done, HalPhysmap(pa), chunk);
+      }
+      else if (physical_range_low_or_acpi(pa, &low_end)) {
+        if (pa + chunk > low_end)
+          chunk = (SIZE_T)(low_end - pa);
+        PVOID mapped = MmMapIoSpace(pa & ~(ULONG64)(PAGE_SIZE - 1), PAGE_SIZE,
+                                    MmCached);
+        if (!mapped)
+          return done ? STATUS_PARTIAL_COPY : STATUS_INSUFFICIENT_RESOURCES;
+        memcpy((PUCHAR)target + done,
+               (const UCHAR *)mapped + (pa & (PAGE_SIZE - 1)), chunk);
+        MmUnmapIoSpace(mapped, PAGE_SIZE);
       }
       else if (physical_range_safe_mmio(pa)) {
         PVOID mapped = MmMapIoSpace(pa & ~(ULONG64)(PAGE_SIZE - 1), PAGE_SIZE,
@@ -789,12 +922,12 @@ static NTSTATUS mm_copy_memory_impl(PVOID target, ULONG64 source, SIZE_T size,
       PKLDR_DATA_TABLE_ENTRY mod = MiLookupModule(va);
       if (mod && (mod == MiBackingKernelModule() || MiIsBackingModule(mod)))
         return done ? STATUS_PARTIAL_COPY : STATUS_ACCESS_VIOLATION;
-      if (va >= MIME_KVA_PHYSMAP && va < MIME_KVA_PHYSMAP + 0x8000000000ull) {
-        ULONG64 phys_va = va - MIME_KVA_PHYSMAP;
+      if (va >= KiPhysmapBase && va < KiPhysmapBase + 0x8000000000ull) {
+        ULONG64 phys_va = va - KiPhysmapBase;
         if (MiIsHiddenPhysical(phys_va) ||
             (HalBootInfo &&
              (phys_va < HalBootInfo->first_free_phys ||
-              phys_va >= HalBootInfo->ram_base + HalBootInfo->ram_size)))
+              phys_va >= HalBootInfo->ram_base + reported_phys_ram_size())))
           return done ? STATUS_PARTIAL_COPY : STATUS_ACCESS_VIOLATION;
       }
       if (!MmIsAddressValid((PVOID)va) &&
@@ -804,6 +937,7 @@ static NTSTATUS mm_copy_memory_impl(PVOID target, ULONG64 source, SIZE_T size,
       if (pa.QuadPart && MiIsHiddenPhysical((ULONG64)pa.QuadPart))
         return done ? STATUS_PARTIAL_COPY : STATUS_ACCESS_VIOLATION;
       memcpy((PUCHAR)target + done, (PVOID)va, chunk);
+      MiSanitizeKernelStackRead(va, (PUCHAR)target + done, chunk);
     }
     done += chunk;
     *copied = done;
@@ -909,19 +1043,121 @@ typedef struct _PHYSICAL_MEMORY_RANGE {
     LARGE_INTEGER NumberOfBytes;
 } PHYSICAL_MEMORY_RANGE, *PPHYSICAL_MEMORY_RANGE;
 
-/* the ram of the machine as one range, and the empty one that ends the list, in pool the caller frees. */
+typedef struct _PHYS_SEG {
+  ULONG64 Start;
+  ULONG64 End;
+} PHYS_SEG;
+
+static void subtract_phys_range(PHYS_SEG *segs, ULONG *count, ULONG max_segs,
+                                ULONG64 base, ULONG64 len)
+{
+  if (!base || !len)
+    return;
+  ULONG64 hide_start = base & ~(ULONG64)(PAGE_SIZE - 1);
+  ULONG64 hide_end = ROUND_TO_PAGES(base + len);
+  if (hide_end <= hide_start)
+    return;
+  ULONG i = 0;
+  while (i < *count) {
+    ULONG64 s = segs[i].Start;
+    ULONG64 e = segs[i].End;
+    if (hide_end <= s || hide_start >= e) {
+      i++;
+      continue;
+    }
+    if (hide_start <= s && hide_end >= e) {
+      (*count)--;
+      for (ULONG j = i; j < *count; j++)
+        segs[j] = segs[j + 1];
+      continue;
+    }
+    if (hide_start <= s) {
+      segs[i].Start = hide_end;
+      i++;
+      continue;
+    }
+    if (hide_end >= e) {
+      segs[i].End = hide_start;
+      i++;
+      continue;
+    }
+    if (*count < max_segs) {
+      for (ULONG j = *count; j > i + 1; j--)
+        segs[j] = segs[j - 1];
+      segs[i].End = hide_start;
+      segs[i + 1].Start = hide_end;
+      segs[i + 1].End = e;
+      (*count)++;
+      i += 2;
+    }
+    else {
+      segs[i].Start = hide_end;
+      i++;
+    }
+  }
+}
+
 PPHYSICAL_MEMORY_RANGE NTAPI MmGetPhysicalMemoryRanges(void)
 {
+  ULONG64 phys_ram = reported_phys_ram_size();
+  PHYS_SEG segs[16] = {};
+  ULONG count = 0;
+  if (HalBootInfo->low_base_size) {
+    segs[count].Start = HalBootInfo->low_base_phys;
+    segs[count].End = HalBootInfo->low_base_phys + HalBootInfo->low_base_size;
+    count++;
+  }
+  if (HalBootInfo->low_ram_size) {
+    segs[count].Start = HalBootInfo->low_ram_base;
+    segs[count].End = HalBootInfo->low_ram_base + HalBootInfo->low_ram_size;
+    count++;
+  }
+  if (phys_ram) {
+    segs[count].Start = HalBootInfo->ram_base;
+    segs[count].End = HalBootInfo->ram_base + phys_ram;
+    count++;
+  }
+  if (HalBootInfo->first_free_phys > HalBootInfo->ram_base) {
+    subtract_phys_range(segs, &count, RTL_NUMBER_OF(segs),
+                        HalBootInfo->ram_base,
+                        HalBootInfo->first_free_phys - HalBootInfo->ram_base);
+  }
+  ULONG64 rom_base =
+    HalBootInfo->rom_phys ? HalBootInfo->rom_phys : MIME_ROM_BASE;
+  if (HalBootInfo->rom_size) {
+    subtract_phys_range(segs, &count, RTL_NUMBER_OF(segs), rom_base,
+                        HalBootInfo->rom_size);
+  }
+  ULONG64 boot_pa =
+    HalBootInfoPhys ? HalBootInfoPhys : HalPhysicalOf(HalBootInfo);
+  ULONG64 boot_len = HalBootInfo->size > sizeof(MimeBootInfo)
+                       ? HalBootInfo->size
+                       : sizeof(MimeBootInfo);
+  subtract_phys_range(segs, &count, RTL_NUMBER_OF(segs), boot_pa, boot_len);
+  subtract_phys_range(segs, &count, RTL_NUMBER_OF(segs),
+                      HalBootInfo->boot_stack_phys,
+                      HalBootInfo->boot_stack_size);
+  subtract_phys_range(segs, &count, RTL_NUMBER_OF(segs),
+                      HalBootInfo->shared_phys, sizeof(MimeSharedPage));
+  if (HalBootInfo->firmware_phys && HalBootInfo->firmware_size) {
+    subtract_phys_range(segs, &count, RTL_NUMBER_OF(segs),
+                        HalBootInfo->firmware_phys,
+                        HalBootInfo->firmware_size);
+  }
+  subtract_phys_range(segs, &count, RTL_NUMBER_OF(segs),
+                      HalBootInfo->kernel_phys, HalBootInfo->kernel_size);
+  subtract_phys_range(segs, &count, RTL_NUMBER_OF(segs), MIME_WINDOW_BASE,
+                      MIME_WINDOW_SIZE);
+
   PPHYSICAL_MEMORY_RANGE ranges = ExAllocatePool2(
-    POOL_FLAG_NON_PAGED, 2 * sizeof(*ranges), KI_TAG('M', 'm', 'P', 'h'));
+    POOL_FLAG_NON_PAGED, (SIZE_T)(count + 1u) * sizeof(*ranges),
+    KI_TAG('M', 'm', 'P', 'h'));
   if (!ranges)
     return nullptr;
-  ULONG64 phys_ram = (HalBootInfo->phys_ram_size &&
-                      HalBootInfo->phys_ram_size <= HalBootInfo->ram_size)
-                       ? HalBootInfo->phys_ram_size
-                       : HalBootInfo->ram_size;
-  ranges[0].BaseAddress.QuadPart = (LONGLONG)HalBootInfo->ram_base;
-  ranges[0].NumberOfBytes.QuadPart = (LONGLONG)phys_ram;
+  for (ULONG i = 0; i < count; i++) {
+    ranges[i].BaseAddress.QuadPart = (LONGLONG)segs[i].Start;
+    ranges[i].NumberOfBytes.QuadPart = (LONGLONG)(segs[i].End - segs[i].Start);
+  }
   return ranges;
 }
 
@@ -935,7 +1171,6 @@ PPHYSICAL_MEMORY_RANGE NTAPI MmGetPhysicalMemoryRangesEx2(PVOID partition, ULONG
     return partition || (flags & ~3u) ? nullptr : MmGetPhysicalMemoryRanges();
 }
 
-/* the va a physical page is mapped at, from the pte address of its pfn entry, as windows does. */
 PVOID NTAPI MmGetVirtualForPhysical(LARGE_INTEGER address)
 {
   ULONG64 pa = (ULONG64)address.QuadPart;
@@ -948,11 +1183,13 @@ PVOID NTAPI MmGetVirtualForPhysical(LARGE_INTEGER address)
       pfn->PteAddress < MmPteBase + 0x8000000000ull &&
       (pfn->PteAddress & 7ull) == 0) {
     ULONG64 off = pfn->PteAddress - MmPteBase;
-    return (PVOID)((ULONG64)(((LONG64)(off << 25)) >> 16) + (pa & 0xFFF));
+    ULONG64 va = (ULONG64)(((LONG64)(off << 25)) >> 16) + (pa & 0xFFF);
+    if (va < KiPhysmapBase || va >= KiPhysmapBase + 0x8000000000ull)
+      return (PVOID)va;
   }
+#else
+  (void)pfn;
 #endif
-  if (pfn)
-    return HalPhysmap(pa);
   return nullptr;
 }
 
@@ -1866,32 +2103,108 @@ NTSTATUS NTAPI KeDeregisterNmiCallback(PVOID handle)
     return STATUS_SUCCESS;
 }
 
+typedef struct _NMI_SAVED_SLOT {
+  ULONG64 *Addr;
+  ULONG64 Orig;
+} NMI_SAVED_SLOT;
+
+static ULONG64 nmi_stack_top(PKPCR pcr, ULONG64 sp)
+{
+  PKTHREAD thread = KiCurrentThread();
+  if ((ULONG64)thread > MIME_USER_ADDRESS_LIMIT) {
+    ULONG64 lim = (ULONG64)(ULONG_PTR)thread->StackLimit;
+    ULONG64 hi = (ULONG64)(ULONG_PTR)thread->StackBase;
+    if ((ULONG64)(ULONG_PTR)thread->InitialStack > hi)
+      hi = (ULONG64)(ULONG_PTR)thread->InitialStack;
+    if (lim && hi > lim && sp >= lim && sp < hi)
+      return hi;
+  }
+#ifdef __x86_64__
+  PKPRCB prcb = pcr ? pcr->CurrentPrcb : nullptr;
+  if (prcb) {
+    if (prcb->DpcStack) {
+      ULONG64 hi = (ULONG64)(ULONG_PTR)prcb->DpcStack;
+      if (hi > 0x6000u && sp >= hi - 0x6000u && sp < hi)
+        return hi;
+    }
+    if (prcb->IsrStack) {
+      ULONG64 hi = (ULONG64)(ULONG_PTR)prcb->IsrStack;
+      if (hi > 0x6000u && sp >= hi - 0x6000u && sp < hi)
+        return hi;
+    }
+  }
+  if (pcr && (ULONG64)pcr->TssBase > MIME_USER_ADDRESS_LIMIT) {
+    static const ULONG ist_off[4] = {0x24, 0x2C, 0x34, 0x3C};
+    static const ULONG64 ist_size[4] = {8192, 1024, 8192, 4096};
+    for (ULONG i = 0; i < 4; i++) {
+      ULONG64 hi = *(const ULONG64 *)(pcr->TssBase + ist_off[i]);
+      if (hi > ist_size[i] && sp >= hi - ist_size[i] && sp < hi)
+        return hi;
+    }
+  }
+#else
+  (void)pcr;
+#endif
+  return 0;
+}
+
 void KiHandleNmi(PKTRAP_FRAME frame)
 {
-    PKPCR pcr = KeGetPcr();
-    KIRQL saved_irql = pcr->Irql;
-    pcr->Irql = HIGH_LEVEL;
-    ULONG64 saved_rip = 0;
-    BOOLEAN restored = TRUE;
-    if (frame && !KI_TRAP_FROM_USER(frame)) {
-        saved_rip = frame->Rip;
-        ULONG64 canon = MiCanonicalizeKernelFrame(saved_rip);
-        if (canon && canon != saved_rip) {
-            frame->Rip = canon;
-            restored = FALSE;
+  PKPCR pcr = KeGetPcr();
+  KIRQL saved_irql = pcr->Irql;
+  pcr->Irql = HIGH_LEVEL;
+  ULONG64 saved_rip = 0;
+  BOOLEAN restored = TRUE;
+  NMI_SAVED_SLOT saved[96];
+  ULONG saved_count = 0;
+
+  if (frame && !KI_TRAP_FROM_USER(frame)) {
+    saved_rip = frame->Rip;
+    ULONG64 canon = MiCanonicalizeKernelFrame(saved_rip);
+    if (canon && canon != saved_rip) {
+      frame->Rip = canon;
+      restored = FALSE;
+    }
+    ULONG64 sp = frame->Rsp & ~7ull;
+    ULONG64 top = sp > MIME_USER_ADDRESS_LIMIT ? nmi_stack_top(pcr, sp) : 0;
+    if (top > sp) {
+      if (top - sp > 0x6000u)
+        top = sp + 0x6000u;
+      for (ULONG64 a = sp; a + 8u <= top && saved_count < RTL_NUMBER_OF(saved);) {
+        if ((a == sp || (a & (PAGE_SIZE - 1u)) == 0) &&
+            !MmIsAddressMappedNoFault((PVOID)(ULONG_PTR)a)) {
+          a = (a & ~(ULONG64)(PAGE_SIZE - 1u)) + PAGE_SIZE;
+          continue;
         }
+        ULONG64 v = *(const ULONG64 *)(ULONG_PTR)a;
+        if (v > MIME_USER_ADDRESS_LIMIT &&
+            (ULONG64)((LONG64)(v << 16) >> 16) == v) {
+          ULONG64 c = MiCanonicalizeKernelFrame(v);
+          if (c && c != v) {
+            saved[saved_count].Addr = (ULONG64 *)(ULONG_PTR)a;
+            saved[saved_count].Orig = v;
+            saved_count++;
+            *(ULONG64 *)(ULONG_PTR)a = c;
+          }
+        }
+        a += 8u;
+      }
     }
-    __atomic_fetch_add(&g_nmi_active, 1, __ATOMIC_SEQ_CST);
-    BOOLEAN handled = FALSE;
-    for (KNMI_HANDLER_CALLBACK *c = __atomic_load_n(&g_nmi_callbacks, __ATOMIC_ACQUIRE); c;
-         c = __atomic_load_n(&c->Next, __ATOMIC_ACQUIRE)) {
-        if (c->Callback && ((PNMI_CALLBACK_)c->Callback)(c->Context, handled))
-            handled = TRUE;
-    }
-    __atomic_fetch_sub(&g_nmi_active, 1, __ATOMIC_RELEASE);
-    if (!restored)
-        frame->Rip = saved_rip;
-    pcr->Irql = saved_irql;
+  }
+  __atomic_fetch_add(&g_nmi_active, 1, __ATOMIC_SEQ_CST);
+  BOOLEAN handled = FALSE;
+  for (KNMI_HANDLER_CALLBACK *c = __atomic_load_n(&g_nmi_callbacks,
+                                                  __ATOMIC_ACQUIRE);
+       c; c = __atomic_load_n(&c->Next, __ATOMIC_ACQUIRE)) {
+    if (c->Callback && ((PNMI_CALLBACK_)c->Callback)(c->Context, handled))
+      handled = TRUE;
+  }
+  __atomic_fetch_sub(&g_nmi_active, 1, __ATOMIC_RELEASE);
+  for (ULONG i = saved_count; i > 0; i--)
+    *saved[i - 1].Addr = saved[i - 1].Orig;
+  if (!restored)
+    frame->Rip = saved_rip;
+  pcr->Irql = saved_irql;
 }
 
 /*
@@ -2022,20 +2335,29 @@ NTSTATUS NTAPI KeExpandKernelStackAndCalloutEx(PEXPAND_STACK_CALLOUT callout,
   PVOID old_initial = thread->InitialStack;
   PVOID old_base = thread->StackBase;
   PVOID old_limit = thread->StackLimit;
+  ULONG64 irq_state = KiDisableInterrupts();
   thread->InitialStack = (PVOID)new_top;
   thread->StackBase = (PVOID)new_top;
   thread->StackLimit = mem;
+#ifdef __x86_64__
+  PKPCR pcr = KeGetPcr();
+  ULONG64 old_rsp_base =
+    pcr->CurrentPrcb->RspBase ? pcr->CurrentPrcb->RspBase : (ULONG64)old_initial;
+  ULONG64 old_tss_rsp0 =
+    *(ULONG64 *)(pcr->Tss + 4) ? *(ULONG64 *)(pcr->Tss + 4) : (ULONG64)old_initial;
+  pcr->CurrentPrcb->RspBase = (ULONG64)new_top;
+  *(ULONG64 *)(pcr->Tss + 4) = (ULONG64)new_top;
+#endif
+  KiRestoreInterrupts(irq_state);
   call_on_expanded_stack(callout, parameter, new_top);
-  ULONG64 irq_state = KiDisableInterrupts();
+  irq_state = KiDisableInterrupts();
   thread->InitialStack = old_initial;
   thread->StackBase = old_base;
   thread->StackLimit = old_limit;
 #ifdef __x86_64__
-  PKPCR pcr = KeGetPcr();
-  if (pcr->CurrentPrcb->RspBase == (ULONG64)new_top) {
-    pcr->CurrentPrcb->RspBase = (ULONG64)old_initial;
-    *(ULONG64 *)(pcr->Tss + 4) = (ULONG64)old_initial;
-  }
+  pcr = KeGetPcr();
+  pcr->CurrentPrcb->RspBase = old_rsp_base;
+  *(ULONG64 *)(pcr->Tss + 4) = old_tss_rsp0;
 #endif
   KiRestoreInterrupts(irq_state);
   ExFreePool(mem);

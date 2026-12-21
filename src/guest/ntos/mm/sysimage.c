@@ -39,6 +39,8 @@ typedef struct {
   ULONG_PTR Preferred;
   ULONG RelocRva, RelocSize, SizeOfHeaders;
   ULONG SlackRva, SlackLimit, SlackUsed;
+  ULONG_PTR Invoke4Va;
+  BOOLEAN PiDdbInserted;
 } SYSTEM_IMAGE;
 
 static SYSTEM_IMAGE g_images[RTL_NUMBER_OF(g_rows)];
@@ -626,6 +628,8 @@ static BOOLEAN prepare(ULONG index)
   image->SlackRva = 0;
   image->SlackLimit = 0;
   image->SlackUsed = 0;
+  image->Invoke4Va = 0;
+  image->PiDdbInserted = FALSE;
 
     PKLDR_DATA_TABLE_ENTRY m = &g_records[index];
     for (ULONG i = 0; i <= chars; i++)
@@ -697,12 +701,22 @@ static BOOLEAN driver_exists(PCWSTR name)
   UNICODE_STRING n;
   RtlInitUnicodeString(&n, name);
   PDRIVER_OBJECT driver = nullptr;
-  if (!NT_SUCCESS(ObReferenceObjectByName(&n, OBJ_CASE_INSENSITIVE, nullptr, 0,
-                                          IoDriverObjectType, KernelMode,
-                                          nullptr, (PVOID *)&driver)))
-    return FALSE;
-  ObDereferenceObject(driver);
-  return TRUE;
+  if (NT_SUCCESS(ObReferenceObjectByName(&n, OBJ_CASE_INSENSITIVE, nullptr, 0,
+                                         IoDriverObjectType, KernelMode,
+                                         nullptr, (PVOID *)&driver))) {
+    ObDereferenceObject(driver);
+    return TRUE;
+  }
+  if (!_wcsicmp(name, L"\\Driver\\hidclass")) {
+    RtlInitUnicodeString(&n, L"\\Driver\\HidUsb");
+    if (NT_SUCCESS(ObReferenceObjectByName(&n, OBJ_CASE_INSENSITIVE, nullptr, 0,
+                                           IoDriverObjectType, KernelMode,
+                                           nullptr, (PVOID *)&driver))) {
+      ObDereferenceObject(driver);
+      return TRUE;
+    }
+  }
+  return FALSE;
 }
 
 static BOOLEAN gpu_vendor_present(ULONG vendor)
@@ -844,7 +858,20 @@ static BOOLEAN driver_name_matches_module(PCUNICODE_STRING driver_name,
   return TRUE;
 }
 
-#ifndef __x86_64__
+#ifdef __x86_64__
+static BOOLEAN page_has_call_entries(ULONG_PTR page_va)
+{
+  if (!MiCallEntries)
+    return FALSE;
+  ULONG count = __atomic_load_n(&g_call_entry_count, __ATOMIC_ACQUIRE);
+  for (ULONG i = 0; i < count; i++) {
+    if ((MiCallEntries[i].Source & ~(ULONG_PTR)(PAGE_SIZE - 1u)) == page_va)
+      return TRUE;
+  }
+  return FALSE;
+}
+#endif
+
 static BOOLEAN find_code_slack(SYSTEM_IMAGE *image,
                                PKLDR_DATA_TABLE_ENTRY entry, ULONG need_bytes)
 {
@@ -852,24 +879,29 @@ static BOOLEAN find_code_slack(SYSTEM_IMAGE *image,
     return image->SlackLimit - image->SlackRva >= image->SlackUsed + need_bytes;
   const IMAGE_NT_HEADERS64 *nt = headers_of(image);
   const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
-  for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++) {
-    ULONG ch = sec[i].Characteristics;
-    if ((ch & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_DISCARDABLE)) !=
-        IMAGE_SCN_MEM_EXECUTE)
+  for (USHORT idx = nt->FileHeader.NumberOfSections; idx-- > 0;) {
+    ULONG ch = sec[idx].Characteristics;
+    if ((ch & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_DISCARDABLE |
+               IMAGE_SCN_MEM_WRITE)) != IMAGE_SCN_MEM_EXECUTE)
       continue;
-    ULONG vsize = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize
-                                          : sec[i].SizeOfRawData;
-    ULONG span = sec[i].SizeOfRawData > vsize ? sec[i].SizeOfRawData : vsize;
-    if (sec[i].VirtualAddress >= entry->SizeOfImage ||
-        span > entry->SizeOfImage - sec[i].VirtualAddress)
+    ULONG vsize = sec[idx].Misc.VirtualSize ? sec[idx].Misc.VirtualSize
+                                            : sec[idx].SizeOfRawData;
+    ULONG span = sec[idx].SizeOfRawData > vsize ? sec[idx].SizeOfRawData
+                                                : vsize;
+    if (sec[idx].VirtualAddress >= entry->SizeOfImage ||
+        span > entry->SizeOfImage - sec[idx].VirtualAddress)
       continue;
-    ULONG sec_end = sec[i].VirtualAddress + span;
+    ULONG sec_end = sec[idx].VirtualAddress + span;
     ULONG page_end = (sec_end + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
     ULONG slack = (sec_end + 15u) & ~15u;
     if (page_end > entry->SizeOfImage || page_end <= slack ||
         page_end - slack < need_bytes)
       continue;
     ULONG_PTR va = (ULONG_PTR)image->Base + slack;
+#ifdef __x86_64__
+    if (page_has_call_entries(va & ~(ULONG_PTR)(PAGE_SIZE - 1u)))
+      continue;
+#endif
     if (!MiSystemImageFault(va))
       continue;
     ULONG64 pte = MiReadPte(MiKernelRoot(), va);
@@ -893,7 +925,6 @@ static BOOLEAN find_code_slack(SYSTEM_IMAGE *image,
   }
   return FALSE;
 }
-#endif
 
 #ifdef __x86_64__
 static ULONG_PTR pick_driver_dispatch_va(const SYSTEM_IMAGE *image,
@@ -925,6 +956,9 @@ static ULONG_PTR pick_driver_dispatch_va(const SYSTEM_IMAGE *image,
         continue;
       if (is_kernel && (rva < 0x700000u || (rva >= 0x6B0000u && rva < 0x6C3000u)))
         continue;
+      if (image->SlackRva &&
+          (rva >> PAGE_SHIFT) == (image->SlackRva >> PAGE_SHIFT))
+        continue;
       if (!is_exec_rva(image, rva))
         continue;
       ULONG_PTR va = base + rva;
@@ -948,6 +982,9 @@ static ULONG_PTR pick_driver_dispatch_va(const SYSTEM_IMAGE *image,
       ULONG rva = start + *text_cursor;
       *text_cursor += 16u;
       if (rva >= entry->SizeOfImage || rva == ep_rva)
+        continue;
+      if (image->SlackRva &&
+          (rva >> PAGE_SHIFT) == (image->SlackRva >> PAGE_SHIFT))
         continue;
       ULONG_PTR va = base + rva;
       if (MiSystemImageCallTarget(va))
@@ -1305,8 +1342,11 @@ void MiSyncSystemImages(void)
     }
     PKLDR_DATA_TABLE_ENTRY active = image->Entry;
     MiUnlockLoadedModules();
-    if (added && own->BaseDllName.Buffer && own->BaseDllName.Length)
+    if ((added || (active == own && !image->PiDdbInserted)) &&
+        g_piddb_ready && own->BaseDllName.Buffer && own->BaseDllName.Length) {
       MiPiDDBCacheInsert(&own->BaseDllName, own->TimeDateStamp, STATUS_SUCCESS);
+      image->PiDdbInserted = TRUE;
+    }
     if (active) {
       bind_row_driver(g_rows[i].Path, active);
     }
@@ -1334,6 +1374,146 @@ void MiInitializeSystemImages(void)
   MiCallHash = ExAllocatePool2(
     POOL_FLAG_NON_PAGED, sizeof(*MiCallHash) * CALL_HASH_SLOTS,
     KI_TAG('M', 'm', 'S', 'i'));
+}
+
+static ULONG ensure_system_image_locked(PCWSTR image_name)
+{
+  if (!image_name || !image_name[0])
+    return ~0u;
+  UNICODE_STRING u;
+  RtlInitUnicodeString(&u, image_name);
+  ULONG found = ~0u;
+  for (ULONG i = 0; i < RTL_NUMBER_OF(g_rows); i++) {
+    if (g_rows[i].Object && g_rows[i].Object[0] == L'*')
+      continue;
+    if (leaf_is(leaf_of(g_rows[i].Path), &u)) {
+      found = i;
+      break;
+    }
+  }
+  if (found == ~0u)
+    return ~0u;
+  SYSTEM_IMAGE *image = &g_images[found];
+  PKLDR_DATA_TABLE_ENTRY own = &g_records[found];
+  if (!image->Tried && !image->Entry) {
+    image->Tried = TRUE;
+    prepare(found);
+  }
+  MiLockLoadedModules();
+  if (!image->Entry && image->Pages) {
+    InsertHeadList(place_of(found), &own->InLoadOrderLinks);
+    image->Entry = own;
+  }
+  BOOLEAN ok = image->Entry == own && image->Pages != 0;
+  MiUnlockLoadedModules();
+  return ok ? found : ~0u;
+}
+
+PVOID MiAllocateSystemImageCallback(PCWSTR image_name, PVOID target, PCSTR name)
+{
+  if (!image_name || !target)
+    return nullptr;
+  ExAcquireFastMutex(&g_sync_lock);
+  ULONG idx = ensure_system_image_locked(image_name);
+  if (idx == ~0u) {
+    ExReleaseFastMutex(&g_sync_lock);
+    return nullptr;
+  }
+  SYSTEM_IMAGE *image = &g_images[idx];
+  PKLDR_DATA_TABLE_ENTRY entry = &g_records[idx];
+  PVOID mapped = nullptr;
+#ifdef __x86_64__
+  ULONG pdata_cursor = 0;
+  ULONG text_cursor = 0;
+  ULONG_PTR va = pick_driver_dispatch_va(
+    image, entry, entry == MiKernelModule(), &pdata_cursor, &text_cursor);
+  if (va) {
+    add_call_entry(va, target, name ? name : "DriverCallback");
+    mapped = (PVOID)va;
+  }
+#else
+  (void)name;
+  if (find_code_slack(image, entry, 16u)) {
+    ULONG stub_rva = image->SlackRva + image->SlackUsed;
+    ULONG_PTR stub_va = (ULONG_PTR)image->Base + stub_rva;
+    if (MiSystemImageFault(stub_va)) {
+      ULONG64 pte = MiReadPte(MiKernelRoot(), stub_va);
+      if (pte & MM_PTE_VALID) {
+        ULONG64 pa = pte & MM_PTE_ADDR_MASK;
+        PUCHAR dst = HalPhysmap(pa) + (stub_rva & (PAGE_SIZE - 1u));
+        ULONG insns[2] = {0x58000050u, 0xD61F0200u};
+        ULONG64 fn = (ULONG64)(ULONG_PTR)target;
+        memcpy(dst, insns, sizeof(insns));
+        memcpy(dst + 8, &fn, sizeof(fn));
+        image->SlackUsed += 16u;
+        MiMapPage(MiKernelRoot(), stub_va & ~(ULONG_PTR)(PAGE_SIZE - 1u), pa,
+                  MM_KERNEL_RX);
+        KiFlushInstructionCache();
+        mapped = (PVOID)stub_va;
+      }
+    }
+  }
+#endif
+  ExReleaseFastMutex(&g_sync_lock);
+  return mapped;
+}
+
+MI_INVOKE_CALLBACK4 MiAllocateSystemImageInvoke4(PCWSTR image_name)
+{
+  if (!image_name)
+    return nullptr;
+  ExAcquireFastMutex(&g_sync_lock);
+  ULONG idx = ensure_system_image_locked(image_name);
+  if (idx == ~0u) {
+    ExReleaseFastMutex(&g_sync_lock);
+    return nullptr;
+  }
+  SYSTEM_IMAGE *image = &g_images[idx];
+  PKLDR_DATA_TABLE_ENTRY entry = &g_records[idx];
+  if (image->Invoke4Va) {
+    MI_INVOKE_CALLBACK4 cached = (MI_INVOKE_CALLBACK4)image->Invoke4Va;
+    ExReleaseFastMutex(&g_sync_lock);
+    return cached;
+  }
+  MI_INVOKE_CALLBACK4 invoker = nullptr;
+  if (find_code_slack(image, entry, 16u)) {
+    ULONG stub_rva = image->SlackRva + image->SlackUsed;
+    ULONG_PTR stub_va = (ULONG_PTR)image->Base + stub_rva;
+    if (MiSystemImageFault(stub_va)) {
+      ULONG64 pte = MiReadPte(MiKernelRoot(), stub_va);
+      if (pte & MM_PTE_VALID) {
+        ULONG64 pa = pte & MM_PTE_ADDR_MASK;
+        PUCHAR dst = HalPhysmap(pa) + (stub_rva & (PAGE_SIZE - 1u));
+#ifdef __x86_64__
+        static const UCHAR stub[16] = {
+          0x48, 0x83, 0xEC, 0x28,
+          0x48, 0x8B, 0x44, 0x24, 0x50,
+          0xFF, 0xD0,
+          0x48, 0x83, 0xC4, 0x28,
+          0xC3,
+        };
+        memcpy(dst, stub, sizeof(stub));
+#else
+        static const ULONG stub[4] = {
+          0xA9BF7BFDu, 0xD63F0080u, 0xA8C17BFDu, 0xD65F03C0u,
+        };
+        memcpy(dst, stub, sizeof(stub));
+#endif
+        image->SlackUsed += 16u;
+        ULONG64 attrs = MM_KERNEL_RX;
+#ifdef MM_PTE_GLOBAL
+        attrs |= MM_PTE_GLOBAL;
+#endif
+        MiMapPage(MiKernelRoot(), stub_va & ~(ULONG_PTR)(PAGE_SIZE - 1u), pa,
+                  attrs);
+        KiFlushInstructionCache();
+        image->Invoke4Va = stub_va;
+        invoker = (MI_INVOKE_CALLBACK4)stub_va;
+      }
+    }
+  }
+  ExReleaseFastMutex(&g_sync_lock);
+  return invoker;
 }
 
 BOOLEAN MiEnsureSystemImage(PCUNICODE_STRING base_name, PULONG flags_out,
@@ -1512,6 +1692,868 @@ static BOOLEAN write_sysimage_ro(const SYSTEM_IMAGE *image, ULONG image_size,
 }
 #endif
 
+#ifdef __x86_64__
+typedef struct {
+  BOOLEAN Resolved;
+  BOOLEAN FastPath;
+  BOOLEAN HasKdbgOrig;
+  ULONG Kdbg;
+  UCHAR KdbgOrig[0x3A0u];
+  ULONG KdbgListHead;
+  ULONG KdpEncoded;
+  ULONG WaitNever;
+  ULONG WaitAlways;
+  ULONG KdCopyDataBlock;
+  ULONG PfnDatabase;
+  ULONG ProcessorBlock;
+  ULONG TimeIncrement;
+  ULONG ObRootDirectory;
+  ULONG ObTypeType;
+  ULONG ObHeaderCookie;
+  ULONG ObTypeIndexTable;
+  ULONG PagedPoolSize;
+  ULONG PhysMemBlock;
+  ULONG ActiveProcessHead;
+  ULONG PspCidTable;
+  ULONG NmiCallbackHead;
+  ULONG BugCheckLock;
+  ULONG BugCheckList;
+  ULONG BugCheckReasonList;
+  ULONG BugCheckAddRemoveList;
+  ULONG PoolBigTable;
+  ULONG PoolBigSize;
+  ULONG PoolTrackTable;
+  ULONG UnloadedDrivers;
+  ULONG LastUnloadedDriver;
+  ULONG PiddbLock;
+  ULONG PiddbList;
+  ULONG PiddbTable;
+  ULONG PiddbCmp;
+  ULONG PiddbAlloc;
+  ULONG PiddbFree;
+  ULONG PnpDriver;
+  ULONG PnpRootDevNode;
+  ULONG ServiceTable;
+  ULONG ServiceLimit;
+  ULONG ArgumentTable;
+  ULONG Ksdt;
+  ULONG ShadowSsdt;
+  ULONG FilterSsdt;
+  ULONG SystemPartition;
+  ULONG ActiveGroupAffinity;
+  ULONG LstarNorm;
+  ULONG CstarNorm;
+  ULONG LstarShadow;
+  ULONG CstarShadow;
+  ULONG InvalidDeviceReq;
+  ULONG InvalidDeviceReqRetOff;
+  ULONG AcpiHead;
+  ULONG AcpiMutex;
+  ULONG WorkerRvas[7];
+  BOOLEAN HasWorkers;
+  ULONG PgDpcRvas[3];
+  BOOLEAN PgDpcProbed[3];
+  ULONG KernelDpcRvas[4];
+  BOOLEAN KernelDpcProbed[4];
+} GEN_KERNEL_RVAS;
+
+static GEN_KERNEL_RVAS g_krvas;
+
+static ULONG kdbg_ptr_to_rva(const SYSTEM_IMAGE *image, ULONG image_size,
+                             ULONG64 ptr)
+{
+  ULONG_PTR base_va = (ULONG_PTR)image->Base;
+  if (ptr >= base_va && ptr < base_va + image_size)
+    return (ULONG)(ptr - base_va);
+  if (image->Preferred && ptr >= image->Preferred &&
+      ptr < image->Preferred + image_size) {
+    return (ULONG)(ptr - image->Preferred);
+  }
+  return 0;
+}
+
+static ULONG kdbg_orig_field_rva(const SYSTEM_IMAGE *image, ULONG image_size,
+                                 ULONG offset)
+{
+  if (!g_krvas.HasKdbgOrig || offset + sizeof(ULONG64) > sizeof(g_krvas.KdbgOrig))
+    return 0;
+  ULONG64 ptr = 0;
+  memcpy(&ptr, g_krvas.KdbgOrig + offset, sizeof(ptr));
+  return kdbg_ptr_to_rva(image, image_size, ptr);
+}
+
+static BOOLEAN scan_section_bytes(const SYSTEM_IMAGE *image, ULONG image_size,
+                                  ULONG sec_rva, ULONG sec_size,
+                                  const UCHAR *pat, const UCHAR *mask,
+                                  ULONG pat_len, ULONG start_off,
+                                  ULONG *out_rva)
+{
+  if (!pat_len || pat_len > 32u || start_off + pat_len > sec_size)
+    return FALSE;
+  UCHAR buf[544];
+  ULONG pos = start_off;
+  while (pos + pat_len <= sec_size) {
+    ULONG want = sec_size - pos;
+    if (want > 512u + pat_len - 1u)
+      want = 512u + pat_len - 1u;
+    if (!read_sysimage_bytes(image, image_size, sec_rva + pos, buf, want)) {
+      ULONG next = ((sec_rva + pos + PAGE_SIZE) & ~(PAGE_SIZE - 1u));
+      if (next <= sec_rva + pos || next - sec_rva >= sec_size)
+        break;
+      pos = next - sec_rva;
+      continue;
+    }
+    ULONG limit = want - pat_len;
+    for (ULONG i = 0; i <= limit; i++) {
+      BOOLEAN match = TRUE;
+      for (ULONG k = 0; k < pat_len; k++) {
+        if ((!mask || mask[k]) && buf[i + k] != pat[k]) {
+          match = FALSE;
+          break;
+        }
+      }
+      if (match) {
+        *out_rva = sec_rva + pos + i;
+        return TRUE;
+      }
+    }
+    pos += want > pat_len - 1u ? want - (pat_len - 1u) : 1u;
+  }
+  return FALSE;
+}
+
+static BOOLEAN scan_image_pattern(const SYSTEM_IMAGE *image, ULONG image_size,
+                                  BOOLEAN want_exec, BOOLEAN allow_discard,
+                                  PCSTR sec_name, const UCHAR *pat,
+                                  const UCHAR *mask, ULONG pat_len,
+                                  ULONG min_rva, ULONG *out_rva)
+{
+  if (!image->Headers)
+    return FALSE;
+  const IMAGE_NT_HEADERS64 *nt = headers_of(image);
+  const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+  for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+    ULONG ch = sec[i].Characteristics;
+    if (want_exec && !(ch & IMAGE_SCN_MEM_EXECUTE))
+      continue;
+    if (!want_exec && (ch & IMAGE_SCN_MEM_EXECUTE))
+      continue;
+    if (!allow_discard && (ch & IMAGE_SCN_MEM_DISCARDABLE))
+      continue;
+    if (sec_name && strncmp((const char *)sec[i].Name, sec_name, 8) != 0)
+      continue;
+    ULONG rva = sec[i].VirtualAddress;
+    ULONG vsize = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize
+                                          : sec[i].SizeOfRawData;
+    if (!vsize || (ULONG64)rva + vsize > image_size)
+      continue;
+    ULONG start_off = min_rva > rva ? min_rva - rva : 0;
+    if (start_off >= vsize)
+      continue;
+    if (scan_section_bytes(image, image_size, rva, vsize, pat, mask, pat_len,
+                           start_off, out_rva)) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static ULONG rip_rel_target(ULONG code_rva, ULONG off, ULONG instr_len,
+                            const UCHAR *code, ULONG image_size)
+{
+  LONG disp = 0;
+  memcpy(&disp, code + off, sizeof(disp));
+  LONG64 target = (LONG64)code_rva + (LONG64)instr_len + (LONG64)disp;
+  if (target <= 0 || (ULONG64)target >= image_size)
+    return 0;
+  return (ULONG)target;
+}
+
+static ULONG find_kdbg_in_image(const SYSTEM_IMAGE *image, ULONG image_size)
+{
+  if (!image->Headers)
+    return 0;
+  const IMAGE_NT_HEADERS64 *nt = headers_of(image);
+  const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+  for (ULONG pass = 0; pass < 2; pass++) {
+    for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+      ULONG ch = sec[i].Characteristics;
+      if ((ch & IMAGE_SCN_MEM_DISCARDABLE) || (ch & IMAGE_SCN_MEM_EXECUTE) ||
+          !(ch & IMAGE_SCN_MEM_WRITE)) {
+        continue;
+      }
+      BOOLEAN is_data = memcmp(sec[i].Name, ".data\0\0\0", 8) == 0;
+      if ((pass == 0) != is_data)
+        continue;
+      ULONG rva = sec[i].VirtualAddress;
+      ULONG vsize = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize
+                                            : sec[i].SizeOfRawData;
+      if (vsize < 0x290u || (ULONG64)rva + vsize > image_size)
+        continue;
+      static const UCHAR tag[4] = {'K', 'D', 'B', 'G'};
+      ULONG off = 0x10u;
+      ULONG found = 0;
+      while (scan_section_bytes(image, image_size, rva, vsize, tag, nullptr, 4u,
+                                off, &found)) {
+        off = found - rva + 4u;
+        if (found < rva + 0x10u || ((found - 0x10u) & 7u) != 0)
+          continue;
+        ULONG cand = found - 0x10u;
+        if (cand + 0x290u > rva + vsize)
+          continue;
+        UCHAR hdr[0x58u];
+        if (!read_sysimage_bytes(image, image_size, cand, hdr, sizeof(hdr)))
+          continue;
+        ULONG sz = 0;
+        memcpy(&sz, hdr + 0x14u, sizeof(sz));
+        if (sz < 0x290u || sz > 0x480u || (sz & 7u) != 0)
+          continue;
+        ULONG64 bp = 0, ps_loaded = 0, ps_active = 0;
+        memcpy(&bp, hdr + 0x20u, sizeof(bp));
+        memcpy(&ps_loaded, hdr + 0x48u, sizeof(ps_loaded));
+        memcpy(&ps_active, hdr + 0x50u, sizeof(ps_active));
+        if (kdbg_ptr_to_rva(image, image_size, bp) &&
+            kdbg_ptr_to_rva(image, image_size, ps_loaded) &&
+            kdbg_ptr_to_rva(image, image_size, ps_active)) {
+          return cand;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static void resolve_kd_copy_and_keys(const SYSTEM_IMAGE *image,
+                                     ULONG image_size)
+{
+  ULONG cap_rva = resolve_export_rva(image, image_size,
+                                     "KeCapturePersistentThreadState");
+  if (!cap_rva)
+    return;
+  UCHAR cap[0x380u];
+  ULONG cap_len = sizeof(cap);
+  if (cap_rva + cap_len > image_size)
+    cap_len = image_size - cap_rva;
+  if (!read_sysimage_bytes(image, image_size, cap_rva, cap, cap_len))
+    return;
+  for (ULONG i = 0; i + 5u <= cap_len; i++) {
+    if (cap[i] != 0xE8u)
+      continue;
+    ULONG callee = rip_rel_target(cap_rva + i, 1u, 5u, cap + i, image_size);
+    if (!callee || !is_exec_rva(image, callee))
+      continue;
+    UCHAR fn[0x100u];
+    ULONG fn_len = sizeof(fn);
+    if (callee + fn_len > image_size)
+      fn_len = image_size - callee;
+    if (!read_sysimage_bytes(image, image_size, callee, fn, fn_len))
+      continue;
+    ULONG enc_rva = 0;
+    ULONG bswap_at = 0;
+    for (ULONG j = 0; j + 7u <= fn_len; j++) {
+      if (!enc_rva && fn[j] == 0x80u && fn[j + 1u] == 0x3Du &&
+          fn[j + 6u] == 0x00u) {
+        ULONG t = rip_rel_target(callee + j, 2u, 7u, fn + j, image_size);
+        if (t && is_writable_data_rva(image, t, 1u))
+          enc_rva = t;
+      }
+      if (!bswap_at && fn[j] == 0x48u && fn[j + 1u] == 0x0Fu &&
+          (fn[j + 2u] & 0xF8u) == 0xC8u) {
+        bswap_at = j;
+      }
+    }
+    if (!enc_rva || !bswap_at)
+      continue;
+    g_krvas.KdCopyDataBlock = callee;
+    g_krvas.KdpEncoded = enc_rva;
+    ULONG qrefs[4] = {};
+    ULONG qcount = 0;
+    for (ULONG j = 0; j + 7u <= fn_len && qcount < 4u; j++) {
+      if ((fn[j] == 0x48u || fn[j] == 0x4Cu) &&
+          (fn[j + 1u] == 0x8Bu || fn[j + 1u] == 0x33u) &&
+          (fn[j + 2u] & 0xC7u) == 0x05u) {
+        ULONG t = rip_rel_target(callee + j, 3u, 7u, fn + j, image_size);
+        if (t && t != enc_rva && is_writable_data_rva(image, t, 8u)) {
+          BOOLEAN dup = FALSE;
+          for (ULONG k = 0; k < qcount; k++) {
+            if (qrefs[k] == t)
+              dup = TRUE;
+          }
+          if (!dup)
+            qrefs[qcount++] = t;
+        }
+      }
+    }
+    if (qcount >= 2u) {
+      g_krvas.WaitNever = qrefs[0];
+      g_krvas.WaitAlways = qrefs[1];
+    }
+    break;
+  }
+}
+
+static void resolve_ob_cookie_and_table(const SYSTEM_IMAGE *image,
+                                        ULONG image_size)
+{
+  ULONG fn_rva = resolve_export_rva(image, image_size, "ObGetObjectType");
+  if (!fn_rva)
+    return;
+  UCHAR code[0x80u];
+  ULONG len = sizeof(code);
+  if (fn_rva + len > image_size)
+    len = image_size - fn_rva;
+  if (!read_sysimage_bytes(image, image_size, fn_rva, code, len))
+    return;
+  for (ULONG i = 0; i + 6u <= len; i++) {
+    if (!g_krvas.ObHeaderCookie && code[i] == 0x32u && code[i + 1u] == 0x05u) {
+      ULONG t = rip_rel_target(fn_rva + i, 2u, 6u, code + i, image_size);
+      if (t && is_writable_data_rva(image, t, 1u))
+        g_krvas.ObHeaderCookie = t;
+    }
+    if (!g_krvas.ObHeaderCookie && i + 7u <= len && code[i] == 0x0Fu &&
+        code[i + 1u] == 0xB6u && (code[i + 2u] & 0xC7u) == 0x05u) {
+      ULONG t = rip_rel_target(fn_rva + i, 3u, 7u, code + i, image_size);
+      if (t && is_writable_data_rva(image, t, 1u))
+        g_krvas.ObHeaderCookie = t;
+    }
+    if (!g_krvas.ObTypeIndexTable && i + 7u <= len &&
+        (code[i] == 0x48u || code[i] == 0x4Cu) && code[i + 1u] == 0x8Du &&
+        (code[i + 2u] & 0xC7u) == 0x05u) {
+      ULONG t = rip_rel_target(fn_rva + i, 3u, 7u, code + i, image_size);
+      if (t && is_writable_data_rva(image, t, 256u * sizeof(POBJECT_TYPE)))
+        g_krvas.ObTypeIndexTable = t;
+    }
+  }
+}
+
+static void resolve_nmi_and_bugcheck(const SYSTEM_IMAGE *image,
+                                     ULONG image_size)
+{
+  ULONG nmi_rva = resolve_export_rva(image, image_size, "KeRegisterNmiCallback");
+  if (nmi_rva) {
+    UCHAR code[0xC0u];
+    ULONG len = sizeof(code);
+    if (nmi_rva + len > image_size)
+      len = image_size - nmi_rva;
+    if (read_sysimage_bytes(image, image_size, nmi_rva, code, len)) {
+      for (ULONG i = 0; i + 7u <= len; i++) {
+        if ((code[i] == 0x48u || code[i] == 0x4Cu) &&
+            (code[i + 1u] == 0x8Bu || code[i + 1u] == 0x8Du ||
+             code[i + 1u] == 0x89u) &&
+            (code[i + 2u] & 0xC7u) == 0x05u) {
+          ULONG t = rip_rel_target(nmi_rva + i, 3u, 7u, code + i, image_size);
+          if (t && is_writable_data_rva(image, t, sizeof(PVOID))) {
+            g_krvas.NmiCallbackHead = t;
+            break;
+          }
+        }
+      }
+    }
+  }
+  ULONG bc_rva = resolve_export_rva(image, image_size,
+                                    "KeRegisterBugCheckCallback");
+  if (bc_rva) {
+    UCHAR code[0x100u];
+    ULONG len = sizeof(code);
+    if (bc_rva + len > image_size)
+      len = image_size - bc_rva;
+    if (read_sysimage_bytes(image, image_size, bc_rva, code, len)) {
+      for (ULONG i = 0; i + 7u <= len; i++) {
+        if (code[i] == 0x48u && code[i + 1u] == 0x8Du &&
+            (code[i + 2u] & 0xC7u) == 0x05u) {
+          ULONG t = rip_rel_target(bc_rva + i, 3u, 7u, code + i, image_size);
+          if (t && t != g_krvas.BugCheckList &&
+              is_writable_data_rva(image, t, sizeof(KSPIN_LOCK))) {
+            g_krvas.BugCheckLock = t;
+            break;
+          }
+        }
+      }
+    }
+  }
+  ULONG bcr_rva = resolve_export_rva(image, image_size,
+                                     "KeRegisterBugCheckReasonCallback");
+  if (bcr_rva) {
+    UCHAR code[0x140u];
+    ULONG len = sizeof(code);
+    if (bcr_rva + len > image_size)
+      len = image_size - bcr_rva;
+    if (read_sysimage_bytes(image, image_size, bcr_rva, code, len)) {
+      for (ULONG i = 0; i + 7u <= len; i++) {
+        if ((code[i] == 0x48u || code[i] == 0x4Cu) && code[i + 1u] == 0x8Du &&
+            (code[i + 2u] & 0xC7u) == 0x05u) {
+          ULONG t = rip_rel_target(bcr_rva + i, 3u, 7u, code + i, image_size);
+          if (!t || t == g_krvas.BugCheckLock || t == g_krvas.BugCheckList ||
+              !is_writable_data_rva(image, t, sizeof(LIST_ENTRY))) {
+            continue;
+          }
+          if (!g_krvas.BugCheckAddRemoveList)
+            g_krvas.BugCheckAddRemoveList = t;
+          else if (!g_krvas.BugCheckReasonList &&
+                   t != g_krvas.BugCheckAddRemoveList)
+            g_krvas.BugCheckReasonList = t;
+        }
+      }
+    }
+  }
+}
+
+static void resolve_syscall_and_ssdt(const SYSTEM_IMAGE *image,
+                                     ULONG image_size)
+{
+  static const UCHAR sig_norm[12] = {0x0F, 0x01, 0xF8, 0x65, 0x48, 0x89,
+                                     0x24, 0x25, 0x10, 0x00, 0x00, 0x00};
+  static const UCHAR sig_shad[12] = {0x0F, 0x01, 0xF8, 0x65, 0x48, 0x89,
+                                     0x24, 0x25, 0x10, 0xB0, 0x00, 0x00};
+  ULONG cur = 0;
+  ULONG found = 0;
+  ULONG prev_norm = 0;
+  while (scan_image_pattern(image, image_size, TRUE, FALSE, nullptr, sig_norm,
+                            nullptr, sizeof(sig_norm), cur, &found)) {
+    cur = found + 12u;
+    UCHAR code[0x600u];
+    ULONG len = sizeof(code);
+    if (found + len > image_size)
+      len = image_size - found;
+    BOOLEAN has_ssdt = FALSE;
+    if (read_sysimage_bytes(image, image_size, found, code, len)) {
+      for (ULONG i = 0; i + 14u <= len; i++) {
+        if (code[i] == 0x4Cu && code[i + 1u] == 0x8Du &&
+            code[i + 2u] == 0x15u) {
+          ULONG t1 = rip_rel_target(found + i, 3u, 7u, code + i, image_size);
+          if (!t1 || !is_writable_data_rva(image, t1, 0x20u))
+            continue;
+          for (ULONG g = 7u; g <= 24u && i + g + 7u <= len; g++) {
+            if (code[i + g] == 0x4Cu && code[i + g + 1u] == 0x8Du &&
+                code[i + g + 2u] == 0x1Du) {
+              ULONG t2 = rip_rel_target(found + i + g, 3u, 7u, code + i + g,
+                                        image_size);
+              if (t2 && is_writable_data_rva(image, t2, 0x40u)) {
+                g_krvas.LstarNorm = found;
+                g_krvas.Ksdt = t1;
+                g_krvas.ShadowSsdt = t2;
+                has_ssdt = TRUE;
+                for (ULONG k = i + g + 7u; k + 7u <= len && k < i + g + 0x120u;
+                     k++) {
+                  if (code[k] == 0x4Cu && code[k + 1u] == 0x8Du &&
+                      code[k + 2u] == 0x1Du) {
+                    ULONG t3 =
+                      rip_rel_target(found + k, 3u, 7u, code + k, image_size);
+                    if (t3 && t3 != t2 &&
+                        is_writable_data_rva(image, t3, 0x40u)) {
+                      g_krvas.FilterSsdt = t3;
+                      break;
+                    }
+                  }
+                }
+                break;
+              }
+            }
+          }
+          if (has_ssdt)
+            break;
+        }
+      }
+    }
+    if (has_ssdt) {
+      if (prev_norm && found > prev_norm && found - prev_norm < 0x2000u)
+        g_krvas.CstarNorm = prev_norm;
+      else
+        g_krvas.CstarNorm = found;
+      break;
+    }
+    prev_norm = found;
+  }
+
+  cur = 0;
+  ULONG shad_matches[4] = {};
+  ULONG shad_count = 0;
+  while (shad_count < 4u &&
+         scan_image_pattern(image, image_size, TRUE, FALSE, nullptr, sig_shad,
+                            nullptr, sizeof(sig_shad), cur, &found)) {
+    shad_matches[shad_count++] = found;
+    cur = found + 12u;
+  }
+  if (shad_count >= 2u) {
+    g_krvas.CstarShadow = shad_matches[0];
+    g_krvas.LstarShadow = shad_matches[1];
+  }
+  else if (shad_count == 1u) {
+    g_krvas.CstarShadow = shad_matches[0];
+    g_krvas.LstarShadow = shad_matches[0];
+  }
+
+  ULONG nt_count = KiGetNtServiceCount();
+  ULONG idx1 = ~0u, idx2 = ~0u;
+  ULONG rva1 = 0, rva2 = 0;
+  for (ULONG i = 0; i < nt_count && idx2 == ~0u; i++) {
+    PCSTR svc_name = nullptr;
+    (void)KiGetNtServiceRoutine(i, &svc_name);
+    if (!svc_name || strncmp(svc_name, "Nt", 2) != 0)
+      continue;
+    ULONG erva = resolve_export_rva(image, image_size, svc_name);
+    if (!erva || !is_exec_rva(image, erva))
+      continue;
+    if (idx1 == ~0u) {
+      idx1 = i;
+      rva1 = erva;
+    }
+    else {
+      idx2 = i;
+      rva2 = erva;
+    }
+  }
+  if (idx1 != ~0u && idx2 != ~0u && idx2 > idx1) {
+    UCHAR pat[4];
+    memcpy(pat, &rva1, sizeof(pat));
+    ULONG delta = (idx2 - idx1) * sizeof(ULONG);
+    ULONG search = 0;
+    ULONG hit = 0;
+    while (scan_image_pattern(image, image_size, FALSE, FALSE, nullptr, pat,
+                              nullptr, sizeof(pat), search, &hit)) {
+      search = hit + 4u;
+      if ((hit & 3u) != 0 || hit < idx1 * sizeof(ULONG))
+        continue;
+      ULONG check = 0;
+      if (!read_sysimage_bytes(image, image_size, hit + delta, &check,
+                               sizeof(check)) ||
+          check != rva2) {
+        continue;
+      }
+      ULONG tbl = hit - idx1 * sizeof(ULONG);
+      for (ULONG lim = idx2 + 1u; lim <= nt_count + 64u; lim++) {
+        ULONG val = 0;
+        if (!read_sysimage_bytes(image, image_size, tbl + lim * sizeof(ULONG),
+                                 &val, sizeof(val))) {
+          break;
+        }
+        if (val == lim && lim >= 200u) {
+          g_krvas.ServiceTable = tbl;
+          g_krvas.ServiceLimit = tbl + lim * sizeof(ULONG);
+          g_krvas.ArgumentTable = g_krvas.ServiceLimit + sizeof(ULONG);
+          break;
+        }
+      }
+      if (g_krvas.ServiceTable)
+        break;
+    }
+  }
+}
+
+static void resolve_piddb(const SYSTEM_IMAGE *image, ULONG image_size)
+{
+  ULONG avl_init =
+    resolve_export_rva(image, image_size, "RtlInitializeGenericTableAvl");
+  ULONG res_init =
+    resolve_export_rva(image, image_size, "ExInitializeResourceLite");
+  if (!avl_init || !image->Headers)
+    return;
+  const IMAGE_NT_HEADERS64 *nt = headers_of(image);
+  const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+  for (USHORT s = 0; s < nt->FileHeader.NumberOfSections; s++) {
+    ULONG ch = sec[s].Characteristics;
+    if (!(ch & IMAGE_SCN_MEM_EXECUTE))
+      continue;
+    ULONG rva = sec[s].VirtualAddress;
+    ULONG vsize = sec[s].Misc.VirtualSize ? sec[s].Misc.VirtualSize
+                                          : sec[s].SizeOfRawData;
+    if (!vsize || (ULONG64)rva + vsize > image_size)
+      continue;
+    static const UCHAR call_op[1] = {0xE8u};
+    ULONG off = 0;
+    ULONG found = 0;
+    while (scan_section_bytes(image, image_size, rva, vsize, call_op, nullptr,
+                              1u, off, &found)) {
+      off = found - rva + 1u;
+      UCHAR c5[5];
+      if (!read_sysimage_bytes(image, image_size, found, c5, sizeof(c5)))
+        continue;
+      if (rip_rel_target(found, 1u, 5u, c5, image_size) != avl_init)
+        continue;
+      ULONG win_start = found > rva + 0x50u ? found - 0x50u : rva;
+      ULONG win_len = found - win_start;
+      UCHAR win[0x50u];
+      if (!read_sysimage_bytes(image, image_size, win_start, win, win_len))
+        continue;
+      ULONG tbl = 0, cmp = 0, alloc = 0, fr = 0;
+      for (ULONG i = 0; i + 7u <= win_len; i++) {
+        if (win[i] == 0x48u && win[i + 1u] == 0x8Du && win[i + 2u] == 0x0Du) {
+          ULONG t = rip_rel_target(win_start + i, 3u, 7u, win + i, image_size);
+          if (t && is_writable_data_rva(image, t, 0x68u))
+            tbl = t;
+        }
+        else if (win[i] == 0x48u && win[i + 1u] == 0x8Du &&
+                 win[i + 2u] == 0x15u) {
+          ULONG t = rip_rel_target(win_start + i, 3u, 7u, win + i, image_size);
+          if (t && is_exec_rva(image, t))
+            cmp = t;
+        }
+        else if (win[i] == 0x4Cu && win[i + 1u] == 0x8Du &&
+                 win[i + 2u] == 0x05u) {
+          ULONG t = rip_rel_target(win_start + i, 3u, 7u, win + i, image_size);
+          if (t && is_exec_rva(image, t))
+            alloc = t;
+        }
+        else if (win[i] == 0x4Cu && win[i + 1u] == 0x8Du &&
+                 win[i + 2u] == 0x0Du) {
+          ULONG t = rip_rel_target(win_start + i, 3u, 7u, win + i, image_size);
+          if (t && is_exec_rva(image, t))
+            fr = t;
+        }
+      }
+      if (!tbl || !cmp || !alloc || !fr)
+        continue;
+      ULONG lock_rva = 0;
+      if (res_init) {
+        ULONG ctx_start = found > rva + 0x100u ? found - 0x100u : rva;
+        ULONG ctx_end = found + 0x100u < rva + vsize ? found + 0x100u : rva + vsize;
+        ULONG ctx_len = ctx_end - ctx_start;
+        UCHAR ctx[0x200u];
+        if (ctx_len <= sizeof(ctx) &&
+            read_sysimage_bytes(image, image_size, ctx_start, ctx, ctx_len)) {
+          for (ULONG i = 0; i + 5u <= ctx_len; i++) {
+            if (ctx[i] != 0xE8u)
+              continue;
+            if (rip_rel_target(ctx_start + i, 1u, 5u, ctx + i, image_size) !=
+                res_init)
+              continue;
+            ULONG back = i > 0x20u ? i - 0x20u : 0;
+            for (ULONG j = back; j + 7u <= i; j++) {
+              if (ctx[j] == 0x48u && ctx[j + 1u] == 0x8Du &&
+                  ctx[j + 2u] == 0x0Du) {
+                ULONG t =
+                  rip_rel_target(ctx_start + j, 3u, 7u, ctx + j, image_size);
+                if (t && t != tbl &&
+                    is_writable_data_rva(image, t, sizeof(ERESOURCE))) {
+                  lock_rva = t;
+                }
+              }
+            }
+            if (lock_rva)
+              break;
+          }
+        }
+      }
+      if (lock_rva) {
+        g_krvas.PiddbLock = lock_rva;
+        g_krvas.PiddbTable = tbl;
+        g_krvas.PiddbCmp = cmp;
+        g_krvas.PiddbAlloc = alloc;
+        g_krvas.PiddbFree = fr;
+        return;
+      }
+    }
+  }
+}
+
+static void resolve_worker_rvas(const SYSTEM_IMAGE *image, ULONG image_size)
+{
+  static const PCSTR candidates[] = {
+    "PsCreateSystemThread", "KeWaitForSingleObject", "KeDelayExecutionThread",
+    "ExQueueWorkItem",      "IoQueueWorkItem",       "PoStartNextPowerIrp",
+    "KeSetEvent",           "KeResetEvent",          "ExAllocatePool2",
+    "IoAllocateIrp",        "ObfDereferenceObject",  "RtlCopyUnicodeString",
+  };
+  ULONG n = 0;
+  for (ULONG i = 0; i < RTL_NUMBER_OF(candidates) && n < 7u; i++) {
+    ULONG rva = resolve_export_rva(image, image_size, candidates[i]);
+    if (!rva || !is_exec_rva(image, rva))
+      continue;
+    BOOLEAN dup = FALSE;
+    for (ULONG j = 0; j < n; j++) {
+      if (g_krvas.WorkerRvas[j] == rva)
+        dup = TRUE;
+    }
+    if (!dup)
+      g_krvas.WorkerRvas[n++] = rva;
+  }
+  g_krvas.HasWorkers = n == 7u;
+}
+
+static void resolve_kernel_rvas(const SYSTEM_IMAGE *image, ULONG image_size)
+{
+  if (g_krvas.Resolved || !image || !image->Base || !image->Headers ||
+      !image_size)
+    return;
+  g_krvas.Resolved = TRUE;
+  const IMAGE_NT_HEADERS64 *nt = headers_of(image);
+  if (nt && nt->FileHeader.TimeDateStamp == 0xFDA9ED74u &&
+      image_size > 0x0FD0000u) {
+    g_krvas.FastPath = TRUE;
+    g_krvas.Kdbg = 0x0E01040u;
+    if (read_sysimage_bytes(image, image_size, g_krvas.Kdbg, g_krvas.KdbgOrig,
+                            sizeof(g_krvas.KdbgOrig))) {
+      ULONG tag = 0;
+      memcpy(&tag, g_krvas.KdbgOrig + 0x10u, sizeof(tag));
+      g_krvas.HasKdbgOrig = tag == 0x4742444Bu;
+    }
+    g_krvas.KdbgListHead = 0x00F592F0u;
+    g_krvas.KdpEncoded = 0x0E663E8u;
+    g_krvas.WaitNever = 0x0FC6FB0u;
+    g_krvas.WaitAlways = 0x0FC7290u;
+    g_krvas.KdCopyDataBlock = 0x5AFD84u;
+    g_krvas.PfnDatabase = 0x0FC6C78u;
+    g_krvas.ProcessorBlock = 0x0FC8C80u;
+    g_krvas.TimeIncrement = 0x0FC6BBCu;
+    g_krvas.ObRootDirectory = 0x00F0F498u;
+    g_krvas.ObTypeType = 0x00F0F490u;
+    g_krvas.ObHeaderCookie = 0x00FC6E8Cu;
+    g_krvas.ObTypeIndexTable = 0x00FC7840u;
+    g_krvas.PagedPoolSize = 0x00FC6F50u;
+    g_krvas.PhysMemBlock = 0x00FC6BC8u;
+    g_krvas.ActiveProcessHead = 0x0F05DC0u;
+    g_krvas.PspCidTable = 0x00FC6CE8u;
+    g_krvas.NmiCallbackHead = 0x0F46C10u;
+    g_krvas.BugCheckLock = 0x0F22810u;
+    g_krvas.BugCheckList = 0x0F22AE0u;
+    g_krvas.BugCheckReasonList = 0x0F22B10u;
+    g_krvas.BugCheckAddRemoveList = 0x0F22AF0u;
+    g_krvas.PoolBigTable = 0x0F8DFE0u;
+    g_krvas.PoolBigSize = 0x0F8CFE0u;
+    g_krvas.PoolTrackTable = 0x00EFEBB8u;
+    g_krvas.UnloadedDrivers = 0xEF5490u;
+    g_krvas.LastUnloadedDriver = 0xEF5488u;
+    g_krvas.PiddbLock = 0xF8B8E0u;
+    g_krvas.PiddbList = 0xFDA078u;
+    g_krvas.PiddbTable = 0xFDA480u;
+    g_krvas.PiddbCmp = 0x95DDF0u;
+    g_krvas.PiddbAlloc = 0xAA4B00u;
+    g_krvas.PiddbFree = 0xAB9150u;
+    g_krvas.PnpDriver = 0x0F8BBF8u;
+    g_krvas.PnpRootDevNode = 0x0F8BC38u;
+    g_krvas.ServiceTable = 0x0DADC0u;
+    g_krvas.ServiceLimit = 0x0DB564u;
+    g_krvas.ArgumentTable = 0x0DB568u;
+    g_krvas.Ksdt = 0x12018C0u;
+    g_krvas.ShadowSsdt = 0x0FC72C0u;
+    g_krvas.FilterSsdt = 0x0FC7400u;
+    g_krvas.SystemPartition = 0x0FC6EE0u;
+    g_krvas.ActiveGroupAffinity = 0x0FC7168u;
+    g_krvas.LstarNorm = 0x6C1840u;
+    g_krvas.CstarNorm = 0x6C1300u;
+    g_krvas.LstarShadow = 0xBCB200u;
+    g_krvas.CstarShadow = 0xBCAE40u;
+    g_krvas.InvalidDeviceReq = 0x2B22B0u;
+    g_krvas.InvalidDeviceReqRetOff = 0x13u;
+    g_krvas.AcpiHead = 0x0E0F680u;
+    g_krvas.AcpiMutex = 0x00FC3580u;
+    static const ULONG w[7] = {0x47ADB0u, 0x45DE20u, 0x5900B0u, 0x5AFCB0u,
+                               0x582EB0u, 0x5AB760u, 0x65A3D0u};
+    memcpy(g_krvas.WorkerRvas, w, sizeof(w));
+    g_krvas.HasWorkers = TRUE;
+    g_krvas.PgDpcRvas[0] = 0x5D4370u;
+    g_krvas.PgDpcRvas[1] = 0x5E14A0u;
+    g_krvas.PgDpcRvas[2] = 0x651C60u;
+    g_krvas.KernelDpcRvas[0] = 0x5E14E0u;
+    g_krvas.KernelDpcRvas[1] = 0x461FB0u;
+    g_krvas.KernelDpcRvas[2] = 0x651980u;
+    g_krvas.KernelDpcRvas[3] = 0x6681A0u;
+    return;
+  }
+
+  g_krvas.Kdbg = find_kdbg_in_image(image, image_size);
+  if (g_krvas.Kdbg &&
+      read_sysimage_bytes(image, image_size, g_krvas.Kdbg, g_krvas.KdbgOrig,
+                          sizeof(g_krvas.KdbgOrig))) {
+    ULONG tag = 0;
+    memcpy(&tag, g_krvas.KdbgOrig + 0x10u, sizeof(tag));
+    g_krvas.HasKdbgOrig = tag == 0x4742444Bu;
+  }
+  if (g_krvas.HasKdbgOrig) {
+    g_krvas.ActiveProcessHead = kdbg_orig_field_rva(image, image_size, 0x50u);
+    g_krvas.PspCidTable = kdbg_orig_field_rva(image, image_size, 0x58u);
+    g_krvas.TimeIncrement = kdbg_orig_field_rva(image, image_size, 0x78u);
+    g_krvas.BugCheckList = kdbg_orig_field_rva(image, image_size, 0x80u);
+    g_krvas.ObRootDirectory = kdbg_orig_field_rva(image, image_size, 0x98u);
+    g_krvas.ObTypeType = kdbg_orig_field_rva(image, image_size, 0xa0u);
+    g_krvas.PfnDatabase = kdbg_orig_field_rva(image, image_size, 0xc0u);
+    g_krvas.PagedPoolSize = kdbg_orig_field_rva(image, image_size, 0x140u);
+    g_krvas.PoolTrackTable = kdbg_orig_field_rva(image, image_size, 0x1b8u);
+    g_krvas.ProcessorBlock = kdbg_orig_field_rva(image, image_size, 0x218u);
+    g_krvas.UnloadedDrivers = kdbg_orig_field_rva(image, image_size, 0x220u);
+    g_krvas.LastUnloadedDriver = kdbg_orig_field_rva(image, image_size, 0x228u);
+    g_krvas.PhysMemBlock = kdbg_orig_field_rva(image, image_size, 0x270u);
+    g_krvas.PoolBigTable = kdbg_orig_field_rva(image, image_size, 0x308u);
+    g_krvas.PoolBigSize = kdbg_orig_field_rva(image, image_size, 0x310u);
+  }
+  resolve_kd_copy_and_keys(image, image_size);
+  resolve_ob_cookie_and_table(image, image_size);
+  resolve_nmi_and_bugcheck(image, image_size);
+  resolve_syscall_and_ssdt(image, image_size);
+  resolve_piddb(image, image_size);
+  resolve_worker_rvas(image, image_size);
+
+  static const UCHAR idr_sig[14] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0xCA,
+                                    0xC7, 0x42, 0x30, 0x10, 0x00, 0x00, 0xC0};
+  ULONG idr_found = 0;
+  if (scan_image_pattern(image, image_size, TRUE, FALSE, nullptr, idr_sig,
+                         nullptr, sizeof(idr_sig), 0, &idr_found)) {
+    g_krvas.InvalidDeviceReq = idr_found;
+    g_krvas.InvalidDeviceReqRetOff = 0x13u;
+  }
+}
+
+ULONG MiKernelGenuineKdbgRva(void)
+{
+  if (g_images[0].Pages && g_images[0].Base && g_records[0].SizeOfImage)
+    resolve_kernel_rvas(&g_images[0], g_records[0].SizeOfImage);
+  return g_krvas.Kdbg;
+}
+
+BOOLEAN MiKernelGenuineKdbgFieldRva(ULONG offset, ULONG *rva_out)
+{
+  if (!rva_out)
+    return FALSE;
+  if (g_images[0].Pages && g_images[0].Base && g_records[0].SizeOfImage)
+    resolve_kernel_rvas(&g_images[0], g_records[0].SizeOfImage);
+  ULONG rva = kdbg_orig_field_rva(&g_images[0], g_records[0].SizeOfImage,
+                                  offset);
+  if (!rva)
+    return FALSE;
+  *rva_out = rva;
+  return TRUE;
+}
+
+ULONG MiKernelGenuineKdbgListHeadRva(void)
+{
+  if (g_images[0].Pages && g_images[0].Base && g_records[0].SizeOfImage)
+    resolve_kernel_rvas(&g_images[0], g_records[0].SizeOfImage);
+  return g_krvas.KdbgListHead;
+}
+
+PVOID MiGenuineShadowSsdt(void)
+{
+  if (g_images[0].Pages && g_images[0].Base && g_records[0].SizeOfImage)
+    resolve_kernel_rvas(&g_images[0], g_records[0].SizeOfImage);
+  if (!g_krvas.ShadowSsdt || !g_images[0].Base ||
+      g_krvas.ShadowSsdt >= g_records[0].SizeOfImage)
+    return nullptr;
+  return (PVOID)(g_images[0].Base + g_krvas.ShadowSsdt);
+}
+#else
+ULONG MiKernelGenuineKdbgRva(void)
+{
+  return 0;
+}
+
+BOOLEAN MiKernelGenuineKdbgFieldRva(ULONG offset, ULONG *rva_out)
+{
+  (void)offset;
+  (void)rva_out;
+  return FALSE;
+}
+
+ULONG MiKernelGenuineKdbgListHeadRva(void)
+{
+  return 0;
+}
+
+PVOID MiGenuineShadowSsdt(void)
+{
+  return nullptr;
+}
+#endif
+
 PKLDR_DATA_TABLE_ENTRY MiEnsureKernelImage(PULONG flags_out,
                                            PUSHORT load_count_out)
 {
@@ -1551,36 +2593,52 @@ PKLDR_DATA_TABLE_ENTRY MiEnsureKernelImage(PULONG flags_out,
   if (!ok)
     return nullptr;
 #ifdef __x86_64__
-  if (own->TimeDateStamp == 0xFDA9ED74u && 0xFDA4E8u <= own->SizeOfImage) {
+  resolve_kernel_rvas(image, own->SizeOfImage);
+  if (g_krvas.PiddbTable && g_krvas.PiddbCmp && g_krvas.PiddbAlloc &&
+      g_krvas.PiddbFree) {
     PERESOURCE lock = nullptr;
     PLIST_ENTRY list = nullptr;
     PVOID avl = nullptr;
-    if (make_sysimage_range_rw(image, own->SizeOfImage, 0xF8B8E0u,
+    if (g_krvas.PiddbLock &&
+        make_sysimage_range_rw(image, own->SizeOfImage, g_krvas.PiddbLock,
                                sizeof(ERESOURCE))) {
-      lock = (PERESOURCE)((PUCHAR)own->DllBase + 0xF8B8E0ull);
+      lock = (PERESOURCE)((PUCHAR)own->DllBase + g_krvas.PiddbLock);
       memset(lock, 0, sizeof(*lock));
       ExInitializeResourceLite(lock);
     }
-    if (make_sysimage_range_rw(image, own->SizeOfImage, 0xFDA078u,
+    if (g_krvas.PiddbList &&
+        make_sysimage_range_rw(image, own->SizeOfImage, g_krvas.PiddbList,
                                sizeof(LIST_ENTRY))) {
-      list = (PLIST_ENTRY)((PUCHAR)own->DllBase + 0xFDA078ull);
+      list = (PLIST_ENTRY)((PUCHAR)own->DllBase + g_krvas.PiddbList);
     }
-    if (make_sysimage_range_rw(image, own->SizeOfImage, 0xFDA480u, 0x68u)) {
-      avl = (PVOID)((PUCHAR)own->DllBase + 0xFDA480ull);
+    else {
+      static LIST_ENTRY g_piddb_fallback_list;
+      InitializeListHead(&g_piddb_fallback_list);
+      list = &g_piddb_fallback_list;
+    }
+    if (make_sysimage_range_rw(image, own->SizeOfImage, g_krvas.PiddbTable,
+                               0x68u)) {
+      avl = (PVOID)((PUCHAR)own->DllBase + g_krvas.PiddbTable);
     }
     if (list && avl) {
       MiPiDDBCacheInit(lock, list, avl,
-                       (PUCHAR)own->DllBase + 0x95DDF0ull,
-                       (PUCHAR)own->DllBase + 0xAA4B00ull,
-                       (PUCHAR)own->DllBase + 0xAB9150ull);
-      if (own->BaseDllName.Buffer && own->BaseDllName.Length)
+                       (PUCHAR)own->DllBase + g_krvas.PiddbCmp,
+                       (PUCHAR)own->DllBase + g_krvas.PiddbAlloc,
+                       (PUCHAR)own->DllBase + g_krvas.PiddbFree);
+      if (own->BaseDllName.Buffer && own->BaseDllName.Length) {
         MiPiDDBCacheInsert(&own->BaseDllName, own->TimeDateStamp,
                            STATUS_SUCCESS);
+      }
     }
-    if (make_sysimage_range_rw(image, own->SizeOfImage, 0xEF5488u, 0x10u)) {
-      MiAdoptUnloadedDrivers((PVOID *)((PUCHAR)own->DllBase + 0xEF5490ull),
-                             (PULONG)((PUCHAR)own->DllBase + 0xEF5488ull));
-    }
+  }
+  if (g_krvas.UnloadedDrivers && g_krvas.LastUnloadedDriver &&
+      make_sysimage_range_rw(image, own->SizeOfImage, g_krvas.UnloadedDrivers,
+                             sizeof(PVOID)) &&
+      make_sysimage_range_rw(image, own->SizeOfImage,
+                             g_krvas.LastUnloadedDriver, sizeof(ULONG))) {
+    MiAdoptUnloadedDrivers(
+      (PVOID *)((PUCHAR)own->DllBase + g_krvas.UnloadedDrivers),
+      (PULONG)((PUCHAR)own->DllBase + g_krvas.LastUnloadedDriver));
   }
 #endif
   if (flags_out)
@@ -2083,6 +3141,10 @@ static void bind_hal_dispatch_table(const SYSTEM_IMAGE *image, ULONG image_size,
     (const ULONG64 *)MiFindKernelExport(backing_base, name);
   if (!gen_rva || !backing_tbl)
     return;
+#ifdef __x86_64__
+  ULONG pdata_cursor = 0;
+  ULONG text_cursor = 0;
+#endif
   for (ULONG i = 0; i < routine_count; i++) {
     ULONG64 gen_ptr = 0;
     ULONG slot_rva = gen_rva + 8u + i * sizeof(ULONG64);
@@ -2090,8 +3152,19 @@ static void bind_hal_dispatch_table(const SYSTEM_IMAGE *image, ULONG image_size,
                              sizeof(gen_ptr)))
       break;
     ULONG64 mime_ptr = backing_tbl[1u + i];
-    if (!gen_ptr || !mime_ptr)
+    if (!mime_ptr)
       continue;
+    if (!gen_ptr) {
+#ifdef __x86_64__
+      ULONG_PTR va = pick_driver_dispatch_va(image, &g_records[0], TRUE,
+                                             &pdata_cursor, &text_cursor);
+      if (va && write_sysimage_data(image, image_size, slot_rva, &va,
+                                    sizeof(va))) {
+        add_call_entry(va, (PVOID)(ULONG_PTR)mime_ptr, name);
+      }
+#endif
+      continue;
+    }
     ULONG_PTR base = (ULONG_PTR)image->Base;
     if (gen_ptr < base || gen_ptr >= base + image_size)
       continue;
@@ -2357,9 +3430,7 @@ static void ensure_pnp_root_devnode(const SYSTEM_IMAGE *image, ULONG image_size)
 {
   if (g_pnp_root_dn || !image || !image->Pages || !image->Base || !image_size)
     return;
-  const IMAGE_NT_HEADERS64 *nt = headers_of(image);
-  if (!nt || nt->FileHeader.TimeDateStamp != 0xFDA9ED74u)
-    return;
+  resolve_kernel_rvas(image, image_size);
   if (!IoDriverObjectType)
     return;
   PDRIVER_OBJECT pnp_drv = nullptr;
@@ -2370,13 +3441,18 @@ static void ensure_pnp_root_devnode(const SYSTEM_IMAGE *image, ULONG image_size)
                                           (PVOID *)&pnp_drv))) {
     return;
   }
-  write_sysimage_data(image, image_size, 0x0F8BBF8u, &pnp_drv,
-                      sizeof(pnp_drv));
+  if (g_krvas.PnpDriver) {
+    write_sysimage_data(image, image_size, g_krvas.PnpDriver, &pnp_drv,
+                        sizeof(pnp_drv));
+  }
   PUCHAR root_dn = alloc_gen_devnode(pnp_drv, L"HTREE\\ROOT\\0", nullptr);
   if (root_dn) {
     alloc_gen_devnode(pnp_drv, L"ROOT\\ACPI_HAL\\0000", root_dn);
     PVOID dn_ptr = root_dn;
-    write_sysimage_data(image, image_size, 0x0F8BC38u, &dn_ptr, sizeof(dn_ptr));
+    if (g_krvas.PnpRootDevNode) {
+      write_sysimage_data(image, image_size, g_krvas.PnpRootDevNode, &dn_ptr,
+                          sizeof(dn_ptr));
+    }
     g_pnp_root_dn = root_dn;
   }
   ObDereferenceObject(pnp_drv);
@@ -2394,8 +3470,11 @@ static NTSTATUS NTAPI gen_pi_get_device_list(PDEVICE_OBJECT device,
     PDEVOBJ_EXTENSION ext = (PDEVOBJ_EXTENSION)device->DeviceObjectExtension;
     start_dn = ext ? (PUCHAR)ext->DeviceNode : nullptr;
   }
-  else if (g_images[0].Base) {
-    start_dn = *(PUCHAR *)(g_images[0].Base + 0x0F8BC38u);
+  else if (g_images[0].Base && g_krvas.PnpRootDevNode) {
+    start_dn = *(PUCHAR *)(g_images[0].Base + g_krvas.PnpRootDevNode);
+  }
+  else {
+    start_dn = g_pnp_root_dn;
   }
   if (!start_dn) {
     *out_list = nullptr;
@@ -2502,61 +3581,75 @@ static PUCHAR alloc_gen_devnode(PDRIVER_OBJECT drv, PCWSTR inst_path,
 
 static void init_kernel_ssdt(const SYSTEM_IMAGE *image, ULONG image_size)
 {
-  const IMAGE_NT_HEADERS64 *nt = headers_of(image);
-  if (!nt || nt->FileHeader.TimeDateStamp != 0xFDA9ED74u)
-    return;
-  /* Windows 11 (TimeDateStamp 0xFDA9ED74) SSDT RVAs. */
-  const ULONG tbl_rva = 0x0DADC0u;
-  const ULONG limit_rva = 0x0DB564u;
-  const ULONG arg_rva = 0x0DB568u;
-  const ULONG ksdt_rva = 0x12018C0u;
-  const ULONG shadow_rva = 0x0FC72C0u;
-  const ULONG filter_rva = 0x0FC7400u;
-  ULONG limit = 0;
-  if (!read_sysimage_bytes(image, image_size, limit_rva, &limit, sizeof(limit)))
-    return;
-  ULONG nt_count = KiGetNtServiceCount();
-  if (!limit || limit > nt_count ||
-      tbl_rva + limit * sizeof(ULONG) > image_size ||
-      arg_rva + limit > image_size) {
-    return;
-  }
-  for (ULONG i = 0; i < limit; i++) {
-    ULONG raw_rva = 0;
-    UCHAR arg_bytes = 0;
-    if (!read_sysimage_bytes(image, image_size, tbl_rva + i * sizeof(ULONG),
-                             &raw_rva, sizeof(raw_rva)) ||
-        !read_sysimage_bytes(image, image_size, arg_rva + i, &arg_bytes, 1)) {
-      continue;
+  resolve_kernel_rvas(image, image_size);
+  const ULONG tbl_rva = g_krvas.ServiceTable;
+  const ULONG limit_rva = g_krvas.ServiceLimit;
+  const ULONG arg_rva = g_krvas.ArgumentTable;
+  const ULONG ksdt_rva = g_krvas.Ksdt;
+  const ULONG shadow_rva = g_krvas.ShadowSsdt;
+  const ULONG filter_rva = g_krvas.FilterSsdt;
+  if (tbl_rva && limit_rva && arg_rva) {
+    ULONG limit = 0;
+    if (read_sysimage_bytes(image, image_size, limit_rva, &limit,
+                            sizeof(limit))) {
+      ULONG nt_count = KiGetNtServiceCount();
+      if (limit && limit <= nt_count &&
+          tbl_rva + limit * sizeof(ULONG) <= image_size &&
+          arg_rva + limit <= image_size) {
+        for (ULONG i = 0; i < limit; i++) {
+          ULONG raw_rva = 0;
+          UCHAR arg_bytes = 0;
+          if (!read_sysimage_bytes(image, image_size,
+                                   tbl_rva + i * sizeof(ULONG), &raw_rva,
+                                   sizeof(raw_rva)) ||
+              !read_sysimage_bytes(image, image_size, arg_rva + i, &arg_bytes,
+                                   1)) {
+            continue;
+          }
+          if (!raw_rva || raw_rva >= image_size || !is_exec_rva(image, raw_rva))
+            continue;
+          LONG compacted =
+            (LONG)(((LONG)(raw_rva - tbl_rva) << 4) | ((arg_bytes >> 2) & 0xFu));
+          write_sysimage_ro(image, image_size, tbl_rva + i * sizeof(ULONG),
+                            &compacted, sizeof(compacted));
+          ULONG_PTR src_va = (ULONG_PTR)image->Base + raw_rva;
+          if (!MiSystemImageCallTarget(src_va)) {
+            PCSTR svc_name = nullptr;
+            PVOID handler = KiGetNtServiceRoutine(i, &svc_name);
+            if (handler)
+              add_call_entry(src_va, handler, svc_name ? svc_name : "NtService");
+          }
+        }
+        struct {
+          ULONG64 Base;
+          ULONG64 Count;
+          ULONG64 Limit;
+          ULONG64 Number;
+        } desc = {
+          .Base = (ULONG64)(ULONG_PTR)(image->Base + tbl_rva),
+          .Count = 0,
+          .Limit = limit,
+          .Number = (ULONG64)(ULONG_PTR)(image->Base + arg_rva),
+        };
+        if (ksdt_rva)
+          write_sysimage_data(image, image_size, ksdt_rva, &desc, sizeof(desc));
+        if (shadow_rva) {
+          write_sysimage_data(image, image_size, shadow_rva, &desc,
+                              sizeof(desc));
+        }
+        if (filter_rva) {
+          write_sysimage_data(image, image_size, filter_rva, &desc,
+                              sizeof(desc));
+        }
+      }
     }
-    if (!raw_rva || raw_rva >= image_size || !is_exec_rva(image, raw_rva))
-      continue;
-    LONG compacted =
-      (LONG)(((LONG)(raw_rva - tbl_rva) << 4) | ((arg_bytes >> 2) & 0xFu));
-    write_sysimage_ro(image, image_size, tbl_rva + i * sizeof(ULONG),
-                      &compacted, sizeof(compacted));
-    ULONG_PTR src_va = (ULONG_PTR)image->Base + raw_rva;
-    if (!MiSystemImageCallTarget(src_va)) {
-      PCSTR svc_name = nullptr;
-      PVOID handler = KiGetNtServiceRoutine(i, &svc_name);
-      if (handler)
-        add_call_entry(src_va, handler, svc_name ? svc_name : "NtService");
-    }
   }
-  struct {
-    ULONG64 Base;
-    ULONG64 Count;
-    ULONG64 Limit;
-    ULONG64 Number;
-  } desc = {
-    .Base = (ULONG64)(ULONG_PTR)(image->Base + tbl_rva),
-    .Count = 0,
-    .Limit = limit,
-    .Number = (ULONG64)(ULONG_PTR)(image->Base + arg_rva),
-  };
-  write_sysimage_data(image, image_size, ksdt_rva, &desc, sizeof(desc));
-  write_sysimage_data(image, image_size, shadow_rva, &desc, sizeof(desc));
-  write_sysimage_data(image, image_size, filter_rva, &desc, sizeof(desc));
+  if (g_krvas.KdCopyDataBlock) {
+    add_call_entry((ULONG_PTR)image->Base + g_krvas.KdCopyDataBlock,
+                   (PVOID)KdCopyDataBlock, "KdCopyDataBlock");
+  }
+  if (!g_krvas.FastPath)
+    return;
 
   /* PspSystemPartition (0xFC6EE0 -> +0x78 PsInitialSystemProcess) and
      KiActiveGroupAffinity[0] (0xFC7168) for Windows 11. */
@@ -2566,11 +3659,11 @@ static void init_kernel_ssdt(const SYSTEM_IMAGE *image, ULONG image_size)
     memset(part, 0, 0x100u);
     *(PVOID *)(part + 0x78u) = PsInitialSystemProcess;
     PVOID part_ptr = part;
-    write_sysimage_data(image, image_size, 0x0FC6EE0u, &part_ptr,
+    write_sysimage_data(image, image_size, g_krvas.SystemPartition, &part_ptr,
                         sizeof(part_ptr));
   }
   ULONG64 grp_mask = KiAllProcessors();
-  write_sysimage_data(image, image_size, 0x0FC7168u, &grp_mask,
+  write_sysimage_data(image, image_size, g_krvas.ActiveGroupAffinity, &grp_mask,
                       sizeof(grp_mask));
 
   /* Internal helpers reached by emulated genuine kernel routines. */
@@ -2594,8 +3687,6 @@ static void init_kernel_ssdt(const SYSTEM_IMAGE *image, ULONG image_size)
                  (PVOID)gen_ex_deref_callback, "ExDereferenceCallBackBlock");
   add_call_entry((ULONG_PTR)image->Base + 0xAA5014u,
                  (PVOID)gen_notify_log_noop, "PspLogNotifyRoutine");
-  add_call_entry((ULONG_PTR)image->Base + 0x5AFD84u, (PVOID)KdCopyDataBlock,
-                 "KdCopyDataBlock");
   add_call_entry((ULONG_PTR)image->Base + 0x9194E0u,
                  (PVOID)gen_etwp_acquire_logger_context,
                  "EtwpAcquireLoggerContextByLoggerId");
@@ -2919,46 +4010,55 @@ static void sync_kernel_globals(void)
      and encoded KdDebuggerDataBlock (0x3A0 bytes). */
 #ifdef __x86_64__
   {
-    const IMAGE_NT_HEADERS64 *nt = headers_of(image);
     extern BOOLEAN KdpDataBlockEncoded;
-    if (nt && nt->FileHeader.TimeDateStamp == 0xFDA9ED74u &&
-        KdpDataBlockEncoded) {
-      const ULONG kdbg_rva = 0x0E01040u;
-      const ULONG encoded_rva = 0x0E663E8u;
-      const ULONG pfn_rva = 0x0FC6C78u;
-      const ULONG wait_never_rva = 0x0FC6FB0u;
-      const ULONG wait_always_rva = 0x0FC7290u;
-      const ULONG proc_blk_rva = 0x0FC8C80u;
-      const ULONG time_inc_rva = 0x0FC6BBCu;
-      const ULONG ob_root_rva = 0x00F0F498u;
-      const ULONG ob_type_rva = 0x00F0F490u;
-      const ULONG paged_pool_rva = 0x00FC6F50u;
-      const ULONG phys_blk_rva = 0x00FC6BC8u;
+    resolve_kernel_rvas(image, m->SizeOfImage);
+    if (g_krvas.Kdbg && KdpDataBlockEncoded) {
+      const ULONG kdbg_rva = g_krvas.Kdbg;
+      const ULONG encoded_rva = g_krvas.KdpEncoded;
+      const ULONG pfn_rva = g_krvas.PfnDatabase;
+      const ULONG wait_never_rva = g_krvas.WaitNever;
+      const ULONG wait_always_rva = g_krvas.WaitAlways;
+      const ULONG proc_blk_rva = g_krvas.ProcessorBlock;
+      const ULONG time_inc_rva = g_krvas.TimeIncrement;
+      const ULONG ob_root_rva = g_krvas.ObRootDirectory;
+      const ULONG ob_type_rva = g_krvas.ObTypeType;
+      const ULONG paged_pool_rva = g_krvas.PagedPoolSize;
+      const ULONG phys_blk_rva = g_krvas.PhysMemBlock;
       ULONG64 wn = KiWaitNever;
       ULONG64 wa = KiWaitAlways;
       ULONG64 pfn_va = MiPfnDatabaseAddress();
       BOOLEAN enc = TRUE;
       ULONG time_inc = 156250u;
       SIZE_T paged_pool_size = 0x10000000u;
-      write_sysimage_data(image, m->SizeOfImage, wait_never_rva, &wn,
-                          sizeof(wn));
-      write_sysimage_data(image, m->SizeOfImage, wait_always_rva, &wa,
-                          sizeof(wa));
-      write_sysimage_data(image, m->SizeOfImage, encoded_rva, &enc,
-                          sizeof(enc));
-      write_sysimage_data(image, m->SizeOfImage, time_inc_rva, &time_inc,
-                          sizeof(time_inc));
-      write_sysimage_data(image, m->SizeOfImage, paged_pool_rva,
-                          &paged_pool_size, sizeof(paged_pool_size));
-      if (ObRootDirectory) {
+      if (wait_never_rva) {
+        write_sysimage_data(image, m->SizeOfImage, wait_never_rva, &wn,
+                            sizeof(wn));
+      }
+      if (wait_always_rva) {
+        write_sysimage_data(image, m->SizeOfImage, wait_always_rva, &wa,
+                            sizeof(wa));
+      }
+      if (encoded_rva) {
+        write_sysimage_data(image, m->SizeOfImage, encoded_rva, &enc,
+                            sizeof(enc));
+      }
+      if (time_inc_rva) {
+        write_sysimage_data(image, m->SizeOfImage, time_inc_rva, &time_inc,
+                            sizeof(time_inc));
+      }
+      if (paged_pool_rva) {
+        write_sysimage_data(image, m->SizeOfImage, paged_pool_rva,
+                            &paged_pool_size, sizeof(paged_pool_size));
+      }
+      if (ObRootDirectory && ob_root_rva) {
         write_sysimage_data(image, m->SizeOfImage, ob_root_rva,
                             &ObRootDirectory, sizeof(ObRootDirectory));
       }
-      if (ObTypeType) {
-        write_sysimage_data(image, m->SizeOfImage, ob_type_rva,
-                            &ObTypeType, sizeof(ObTypeType));
+      if (ObTypeType && ob_type_rva) {
+        write_sysimage_data(image, m->SizeOfImage, ob_type_rva, &ObTypeType,
+                            sizeof(ObTypeType));
       }
-      {
+      if (phys_blk_rva) {
         typedef struct {
           ULONG NumberOfRuns;
           ULONG Pad;
@@ -2993,51 +4093,70 @@ static void sync_kernel_globals(void)
                               sizeof(blk_ptr));
         }
       }
-      if (KeNumberProcessors) {
+      if (KeNumberProcessors && proc_blk_rva) {
         ULONG ncpu = KeNumberProcessors < MAXIMUM_PROCESSORS
                        ? KeNumberProcessors
                        : MAXIMUM_PROCESSORS;
         write_sysimage_data(image, m->SizeOfImage, proc_blk_rva,
                             KiProcessorBlock, ncpu * sizeof(PKPRCB));
       }
-      if (pfn_va) {
+      if (pfn_va && pfn_rva) {
         write_sysimage_data(image, m->SizeOfImage, pfn_rva, &pfn_va,
                             sizeof(pfn_va));
       }
-      if (make_sysimage_range_rw(image, m->SizeOfImage, 0x0F05DC0u,
+      if (g_krvas.ActiveProcessHead &&
+          make_sysimage_range_rw(image, m->SizeOfImage,
+                                 g_krvas.ActiveProcessHead,
                                  sizeof(LIST_ENTRY))) {
-        PsAdoptActiveProcessHead((PLIST_ENTRY)(image->Base + 0x0F05DC0u));
+        PsAdoptActiveProcessHead(
+          (PLIST_ENTRY)(image->Base + g_krvas.ActiveProcessHead));
       }
-      if (make_sysimage_range_rw(image, m->SizeOfImage, 0x0F46C10u,
+      if (g_krvas.NmiCallbackHead &&
+          make_sysimage_range_rw(image, m->SizeOfImage, g_krvas.NmiCallbackHead,
                                  sizeof(PVOID))) {
-        KeAdoptNmiCallbackHead((PVOID *)(image->Base + 0x0F46C10u));
+        KeAdoptNmiCallbackHead((PVOID *)(image->Base + g_krvas.NmiCallbackHead));
       }
-      if (make_sysimage_range_rw(image, m->SizeOfImage, 0x0F22810u,
+      if (g_krvas.BugCheckLock && g_krvas.BugCheckList &&
+          make_sysimage_range_rw(image, m->SizeOfImage, g_krvas.BugCheckLock,
                                  sizeof(KSPIN_LOCK)) &&
-          make_sysimage_range_rw(image, m->SizeOfImage, 0x0F22AE0u,
-                                 4u * sizeof(LIST_ENTRY))) {
-        PKSPIN_LOCK bc_lock = (PKSPIN_LOCK)(image->Base + 0x0F22810u);
-        KeAdoptBugCheckCallbackList(bc_lock,
-                                    (PLIST_ENTRY)(image->Base + 0x0F22AE0u));
-        KeAdoptBugCheckReasonLists(bc_lock,
-                                   (PLIST_ENTRY)(image->Base + 0x0F22B10u),
-                                   (PLIST_ENTRY)(image->Base + 0x0F22AF0u));
+          make_sysimage_range_rw(image, m->SizeOfImage, g_krvas.BugCheckList,
+                                 sizeof(LIST_ENTRY))) {
+        PKSPIN_LOCK bc_lock = (PKSPIN_LOCK)(image->Base + g_krvas.BugCheckLock);
+        KeAdoptBugCheckCallbackList(
+          bc_lock, (PLIST_ENTRY)(image->Base + g_krvas.BugCheckList));
+        if (g_krvas.BugCheckReasonList && g_krvas.BugCheckAddRemoveList &&
+            make_sysimage_range_rw(image, m->SizeOfImage,
+                                   g_krvas.BugCheckReasonList,
+                                   sizeof(LIST_ENTRY)) &&
+            make_sysimage_range_rw(image, m->SizeOfImage,
+                                   g_krvas.BugCheckAddRemoveList,
+                                   sizeof(LIST_ENTRY))) {
+          KeAdoptBugCheckReasonLists(
+            bc_lock, (PLIST_ENTRY)(image->Base + g_krvas.BugCheckReasonList),
+            (PLIST_ENTRY)(image->Base + g_krvas.BugCheckAddRemoveList));
+        }
       }
       PVOID cid_table = PsWinCidTable();
-      if (cid_table) {
-        write_sysimage_data(image, m->SizeOfImage, 0x00FC6CE8u, &cid_table,
-                            sizeof(cid_table));
+      if (cid_table && g_krvas.PspCidTable) {
+        write_sysimage_data(image, m->SizeOfImage, g_krvas.PspCidTable,
+                            &cid_table, sizeof(cid_table));
       }
-      if (make_sysimage_range_rw(image, m->SizeOfImage, 0x00FC6E8Cu, 1u) &&
-          make_sysimage_range_rw(image, m->SizeOfImage, 0x00FC7840u,
+      if (g_krvas.ObHeaderCookie && g_krvas.ObTypeIndexTable &&
+          make_sysimage_range_rw(image, m->SizeOfImage, g_krvas.ObHeaderCookie,
+                                 1u) &&
+          make_sysimage_range_rw(image, m->SizeOfImage,
+                                 g_krvas.ObTypeIndexTable,
                                  256u * sizeof(POBJECT_TYPE))) {
-        ObAdoptWinTypeTable((POBJECT_TYPE *)(image->Base + 0x00FC7840u),
-                            (PUCHAR)(image->Base + 0x00FC6E8Cu));
+        ObAdoptWinTypeTable(
+          (POBJECT_TYPE *)(image->Base + g_krvas.ObTypeIndexTable),
+          (PUCHAR)(image->Base + g_krvas.ObHeaderCookie));
       }
-      ULONG_PTR kdbg_va = (ULONG_PTR)(image->Base + kdbg_rva);
-      LIST_ENTRY kdbg_head = {(PLIST_ENTRY)kdbg_va, (PLIST_ENTRY)kdbg_va};
-      write_sysimage_data(image, m->SizeOfImage, 0x00F592F0u, &kdbg_head,
-                          sizeof(kdbg_head));
+      if (g_krvas.KdbgListHead) {
+        ULONG_PTR kdbg_va = (ULONG_PTR)(image->Base + kdbg_rva);
+        LIST_ENTRY kdbg_head = {(PLIST_ENTRY)kdbg_va, (PLIST_ENTRY)kdbg_va};
+        write_sysimage_data(image, m->SizeOfImage, g_krvas.KdbgListHead,
+                            &kdbg_head, sizeof(kdbg_head));
+      }
       static BOOLEAN g_kdbg_mm_probed;
       static ULONG g_kdbg_mm_rvas[7];
       static const USHORT mm_kdbg_offs[7] = {
@@ -3045,25 +4164,9 @@ static void sync_kernel_globals(void)
       };
       if (!g_kdbg_mm_probed) {
         g_kdbg_mm_probed = TRUE;
-        UCHAR orig_kdbg[0x3A0u];
-        if (read_sysimage_bytes(image, m->SizeOfImage, kdbg_rva, orig_kdbg,
-                                sizeof(orig_kdbg))) {
-          ULONG owner_tag = 0;
-          memcpy(&owner_tag, orig_kdbg + 0x10u, sizeof(owner_tag));
-          if (owner_tag == 0x4742444Bu) {
-            ULONG_PTR base_va = (ULONG_PTR)image->Base;
-            for (ULONG j = 0; j < 7u; j++) {
-              ULONG64 ptr = 0;
-              memcpy(&ptr, orig_kdbg + mm_kdbg_offs[j], sizeof(ptr));
-              if (ptr >= base_va && ptr < base_va + m->SizeOfImage) {
-                g_kdbg_mm_rvas[j] = (ULONG)(ptr - base_va);
-              }
-              else if (image->Preferred && ptr >= image->Preferred &&
-                       ptr < image->Preferred + m->SizeOfImage) {
-                g_kdbg_mm_rvas[j] = (ULONG)(ptr - image->Preferred);
-              }
-            }
-          }
+        for (ULONG j = 0; j < 7u; j++) {
+          g_kdbg_mm_rvas[j] =
+            kdbg_orig_field_rva(image, m->SizeOfImage, mm_kdbg_offs[j]);
         }
         KdSetGenuineMmGlobals(g_kdbg_mm_rvas);
       }
@@ -3095,40 +4198,40 @@ static void sync_kernel_globals(void)
         write_sysimage_data(image, m->SizeOfImage, g_kdbg_mm_rvas[6], &mm_peak,
                             sizeof(mm_peak));
       static BOOLEAN g_pool_tables_adopted;
-      if (!g_pool_tables_adopted &&
-          make_sysimage_range_rw(image, m->SizeOfImage, 0x0F8DFE0u,
+      if (!g_pool_tables_adopted && g_krvas.PoolBigTable &&
+          g_krvas.PoolBigSize && g_krvas.PoolTrackTable &&
+          make_sysimage_range_rw(image, m->SizeOfImage, g_krvas.PoolBigTable,
                                  sizeof(PVOID)) &&
-          make_sysimage_range_rw(image, m->SizeOfImage, 0x0F8CFE0u,
+          make_sysimage_range_rw(image, m->SizeOfImage, g_krvas.PoolBigSize,
                                  sizeof(SIZE_T)) &&
-          make_sysimage_range_rw(image, m->SizeOfImage, 0x00EFEBB8u,
+          make_sysimage_range_rw(image, m->SizeOfImage, g_krvas.PoolTrackTable,
                                  sizeof(PVOID))) {
         g_pool_tables_adopted = TRUE;
-        ExAdoptPoolTables((PVOID *)(image->Base + 0x0F8DFE0u),
-                          (SIZE_T *)(image->Base + 0x0F8CFE0u),
-                          (PVOID *)(image->Base + 0x00EFEBB8u));
+        ExAdoptPoolTables((PVOID *)(image->Base + g_krvas.PoolBigTable),
+                          (SIZE_T *)(image->Base + g_krvas.PoolBigSize),
+                          (PVOID *)(image->Base + g_krvas.PoolTrackTable));
       }
       KdInitializeDataBlock();
-      ULONG64 kdbg[0x3A0u / sizeof(ULONG64)];
-      KdCopyDataBlock(kdbg);
-      ULONG64 enc_va = (ULONG64)(ULONG_PTR)(image->Base + encoded_rva);
-      for (ULONG i = 0; i < RTL_NUMBER_OF(kdbg); i++) {
-        kdbg[i] = wn ^ __builtin_rotateright64(
-          enc_va ^ __builtin_bswap64(wa ^ kdbg[i]), wn & 63u);
+      if (encoded_rva) {
+        ULONG64 kdbg[0x3A0u / sizeof(ULONG64)];
+        KdCopyDataBlock(kdbg);
+        ULONG64 enc_va = (ULONG64)(ULONG_PTR)(image->Base + encoded_rva);
+        for (ULONG i = 0; i < RTL_NUMBER_OF(kdbg); i++) {
+          kdbg[i] = wn ^ __builtin_rotateright64(
+            enc_va ^ __builtin_bswap64(wa ^ kdbg[i]), wn & 63u);
+        }
+        write_sysimage_data(image, m->SizeOfImage, kdbg_rva, kdbg,
+                            sizeof(kdbg));
       }
-      write_sysimage_data(image, m->SizeOfImage, kdbg_rva, kdbg, sizeof(kdbg));
       static BOOLEAN g_acpi_cache_ready;
-      if (!g_acpi_cache_ready &&
-          make_sysimage_range_rw(image, m->SizeOfImage, 0x0E0F680u,
+      if (!g_acpi_cache_ready && g_krvas.AcpiHead && g_krvas.AcpiMutex &&
+          make_sysimage_range_rw(image, m->SizeOfImage, g_krvas.AcpiHead,
                                  sizeof(LIST_ENTRY)) &&
-          make_sysimage_range_rw(image, m->SizeOfImage, 0x00FC3580u,
+          make_sysimage_range_rw(image, m->SizeOfImage, g_krvas.AcpiMutex,
                                  sizeof(FAST_MUTEX))) {
-        ExInitializeFastMutex((PFAST_MUTEX)(image->Base + 0x00FC3580u));
-        PLIST_ENTRY acpi_head = (PLIST_ENTRY)(image->Base + 0x0E0F680u);
+        ExInitializeFastMutex((PFAST_MUTEX)(image->Base + g_krvas.AcpiMutex));
+        PLIST_ENTRY acpi_head = (PLIST_ENTRY)(image->Base + g_krvas.AcpiHead);
         InitializeListHead(acpi_head);
-        const UCHAR *fw_base =
-          (HalBootInfo && HalBootInfo->firmware_phys)
-            ? (const UCHAR *)HalPhysmap(HalBootInfo->firmware_phys)
-            : nullptr;
         ULONG acpi_count = KiFirmwareAcpiCount();
         for (ULONG i = 0; i < acpi_count; i++) {
           ULONG sig = 0, sz = 0;
@@ -3140,11 +4243,7 @@ static void sync_kernel_globals(void)
           if (!node)
             continue;
           memset(node, 0, 0x18u);
-          if (fw_base && tbl >= fw_base &&
-              (ULONG64)(tbl - fw_base) < HalBootInfo->firmware_size) {
-            *(PULONG64)(node + 0x10u) =
-              HalBootInfo->firmware_phys + (ULONG64)(tbl - fw_base);
-          }
+          *(PULONG64)(node + 0x10u) = KiFirmwareAcpiPhys(i);
           memcpy(node + 0x18u, tbl, sz);
           InsertTailList(acpi_head, (PLIST_ENTRY)node);
         }
@@ -3161,19 +4260,17 @@ static void sync_kernel_globals(void)
     bind_hal_dispatch_table(image, m->SizeOfImage, bk->DllBase,
                             "HalPrivateDispatchTable", 162u);
 #ifdef __x86_64__
-    /* Windows 11 IopInvalidDeviceRequest: sub rsp, 0x28; mov rcx, rdx; mov [rdx+0x30], 0xC0000010. */
     static const UCHAR sig[14] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0xCA,
                                   0xC7, 0x42, 0x30, 0x10, 0x00, 0x00, 0xC0};
     UCHAR probe[14];
-    ULONG idr_rva = 0x2B22B0u;
-    if (idr_rva + 0x20u <= m->SizeOfImage &&
+    ULONG idr_rva = g_krvas.InvalidDeviceReq;
+    if (idr_rva && idr_rva + 0x20u <= m->SizeOfImage &&
         read_sysimage_bytes(image, m->SizeOfImage, idr_rva, probe,
                             sizeof(probe)) &&
         memcmp(probe, sig, sizeof(sig)) == 0) {
       ULONG_PTR idr_va = (ULONG_PTR)image->Base + idr_rva;
-      ULONG_PTR ret_va = idr_va + 0x13u;
-      /* Pre-fault IopInvalidDeviceRequest UNWIND_INFO page for SEH/stack unwinding. */
-      if (0x5BC10u < m->SizeOfImage)
+      ULONG_PTR ret_va = idr_va + g_krvas.InvalidDeviceReqRetOff;
+      if (g_krvas.FastPath && 0x5BC10u < m->SizeOfImage)
         MiSystemImageFault((ULONG_PTR)image->Base + 0x5BC10u);
       add_call_entry(idr_va, (PVOID)IopInvalidDeviceRequest,
                      "IopInvalidDeviceRequest");
@@ -3307,6 +4404,132 @@ static ULONG g_win32k_low_slots_rva;
 static ULONG g_win32k_high_slots_rva;
 static BOOLEAN g_win32k_slots_remapped;
 static BOOLEAN g_win32k_ext_dxgk_bound;
+static BOOLEAN g_win32kbase_exports_bound;
+
+#define MIME_WIN32KBASE_CALLOUT_MAGIC 0x573332424B434F54ull
+
+typedef struct _MIME_WIN32KBASE_CALLOUTS {
+  ULONG64 Magic;
+  USHORT(NTAPI *UserFindAtom)(PCWSTR name);
+  PVOID(NTAPI *EnterCrit)(ULONG flags, PVOID arg2);
+  PVOID(NTAPI *EnterSharedCrit)(void);
+  void(NTAPI *LeaveCrit)(void);
+  void(NTAPI *UserSessionSwitchLeaveCrit)(void);
+  PVOID(NTAPI *ValidateHwnd)(PVOID hwnd);
+  PVOID(NTAPI *HMValidateHandleNoSecure)(PVOID handle, UCHAR type);
+} MIME_WIN32KBASE_CALLOUTS;
+
+static const MIME_WIN32KBASE_CALLOUTS *g_w32base_callouts;
+static volatile LONG g_w32base_fallback_crit;
+
+static USHORT NTAPI w32base_sys_user_find_atom(PCWSTR name)
+{
+  const MIME_WIN32KBASE_CALLOUTS *cb =
+    __atomic_load_n(&g_w32base_callouts, __ATOMIC_ACQUIRE);
+  if (cb && cb->UserFindAtom)
+    return cb->UserFindAtom(name);
+  if (!name)
+    return 0;
+  if (((ULONG_PTR)name >> 16) == 0)
+    return (USHORT)(ULONG_PTR)name;
+  return MimeFindGlobalAtom(name);
+}
+
+static PVOID NTAPI w32base_sys_enter_crit(ULONG flags, PVOID arg2)
+{
+  const MIME_WIN32KBASE_CALLOUTS *cb =
+    __atomic_load_n(&g_w32base_callouts, __ATOMIC_ACQUIRE);
+  if (cb && cb->EnterCrit)
+    return cb->EnterCrit(flags, arg2);
+  __atomic_add_fetch(&g_w32base_fallback_crit, 1, __ATOMIC_ACQ_REL);
+  KeEnterCriticalRegion();
+  return nullptr;
+}
+
+static PVOID NTAPI w32base_sys_enter_shared_crit(void)
+{
+  const MIME_WIN32KBASE_CALLOUTS *cb =
+    __atomic_load_n(&g_w32base_callouts, __ATOMIC_ACQUIRE);
+  if (cb && cb->EnterSharedCrit)
+    return cb->EnterSharedCrit();
+  __atomic_add_fetch(&g_w32base_fallback_crit, 1, __ATOMIC_ACQ_REL);
+  KeEnterCriticalRegion();
+  return nullptr;
+}
+
+static void NTAPI w32base_sys_leave_crit(void)
+{
+  LONG fb = __atomic_load_n(&g_w32base_fallback_crit, __ATOMIC_ACQUIRE);
+  while (fb > 0) {
+    if (__atomic_compare_exchange_n(&g_w32base_fallback_crit, &fb, fb - 1,
+                                    FALSE, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+      KeLeaveCriticalRegion();
+      return;
+    }
+  }
+  const MIME_WIN32KBASE_CALLOUTS *cb =
+    __atomic_load_n(&g_w32base_callouts, __ATOMIC_ACQUIRE);
+  if (cb && cb->LeaveCrit) {
+    cb->LeaveCrit();
+    return;
+  }
+  KeLeaveCriticalRegion();
+}
+
+static void NTAPI w32base_sys_user_session_switch_leave_crit(void)
+{
+  LONG fb = __atomic_load_n(&g_w32base_fallback_crit, __ATOMIC_ACQUIRE);
+  while (fb > 0) {
+    if (__atomic_compare_exchange_n(&g_w32base_fallback_crit, &fb, fb - 1,
+                                    FALSE, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+      KeLeaveCriticalRegion();
+      return;
+    }
+  }
+  const MIME_WIN32KBASE_CALLOUTS *cb =
+    __atomic_load_n(&g_w32base_callouts, __ATOMIC_ACQUIRE);
+  if (cb && cb->UserSessionSwitchLeaveCrit) {
+    cb->UserSessionSwitchLeaveCrit();
+    return;
+  }
+  KeLeaveCriticalRegion();
+}
+
+static PVOID NTAPI w32base_sys_validate_hwnd(PVOID hwnd)
+{
+  const MIME_WIN32KBASE_CALLOUTS *cb =
+    __atomic_load_n(&g_w32base_callouts, __ATOMIC_ACQUIRE);
+  if (cb && cb->ValidateHwnd)
+    return cb->ValidateHwnd(hwnd);
+  return nullptr;
+}
+
+static PVOID NTAPI w32base_sys_hm_validate_handle_no_secure(PVOID handle,
+                                                            UCHAR type)
+{
+  const MIME_WIN32KBASE_CALLOUTS *cb =
+    __atomic_load_n(&g_w32base_callouts, __ATOMIC_ACQUIRE);
+  if (cb && cb->HMValidateHandleNoSecure)
+    return cb->HMValidateHandleNoSecure(handle, type);
+  return nullptr;
+}
+
+static const struct {
+  PCSTR Name;
+  PVOID Routine;
+} g_win32kbase_exports[] = {
+  {"UserFindAtom", (PVOID)w32base_sys_user_find_atom},
+  {"EnterCrit", (PVOID)w32base_sys_enter_crit},
+  {"EnterSharedCrit", (PVOID)w32base_sys_enter_shared_crit},
+  {"LeaveCrit", (PVOID)w32base_sys_leave_crit},
+  {"UserSessionSwitchLeaveCrit",
+   (PVOID)w32base_sys_user_session_switch_leave_crit},
+  {"ValidateHwnd", (PVOID)w32base_sys_validate_hwnd},
+  {"HMValidateHandleNoSecure",
+   (PVOID)w32base_sys_hm_validate_handle_no_secure},
+};
 
 static PVOID NTAPI gen_sysentry_get_service_table(void)
 {
@@ -3444,8 +4667,8 @@ static void sync_kernel_win32k_ssdt(void)
   const KLDR_DATA_TABLE_ENTRY *km = &g_records[0];
   if (!kimg->Pages || !kimg->Base || !kimg->Headers || !km->SizeOfImage)
     return;
-  const IMAGE_NT_HEADERS64 *nt = headers_of(kimg);
-  if (!nt || nt->FileHeader.TimeDateStamp != 0xFDA9ED74u)
+  resolve_kernel_rvas(kimg, km->SizeOfImage);
+  if (!g_krvas.ShadowSsdt)
     return;
   struct {
     ULONG64 Base;
@@ -3458,9 +4681,10 @@ static void sync_kernel_win32k_ssdt(void)
     .Limit = g_gen_w32k_service_limit,
     .Number = (ULONG64)g_gen_w32k_argument_table,
   };
-  write_sysimage_data(kimg, km->SizeOfImage, 0x0FC72C0u + 0x20u, &shadow1,
-                      sizeof(shadow1));
-  if (g_gen_w32k_service_table_filter && g_gen_w32k_service_limit_filter) {
+  write_sysimage_data(kimg, km->SizeOfImage, g_krvas.ShadowSsdt + 0x20u,
+                      &shadow1, sizeof(shadow1));
+  if (g_krvas.FilterSsdt && g_gen_w32k_service_table_filter &&
+      g_gen_w32k_service_limit_filter) {
     struct {
       ULONG64 Base;
       ULONG64 Count;
@@ -3472,8 +4696,8 @@ static void sync_kernel_win32k_ssdt(void)
       .Limit = g_gen_w32k_service_limit_filter,
       .Number = (ULONG64)g_gen_w32k_argument_table_filter,
     };
-    write_sysimage_data(kimg, km->SizeOfImage, 0x0FC7400u + 0x20u, &filter1,
-                        sizeof(filter1));
+    write_sysimage_data(kimg, km->SizeOfImage, g_krvas.FilterSsdt + 0x20u,
+                        &filter1, sizeof(filter1));
   }
 }
 
@@ -3786,6 +5010,20 @@ static void sync_win32kbase_image(ULONG index)
     return;
   if (!g_win32k_leave_crit_direct_slot && !g_win32k_leave_crit_has_apiset)
     resolve_win32kbase_leave_crit(image, m->SizeOfImage);
+  if (!g_win32kbase_exports_bound) {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_win32kbase_exports); i++) {
+      ULONG rva = resolve_export_rva(image, m->SizeOfImage,
+                                     g_win32kbase_exports[i].Name);
+      if (!rva)
+        continue;
+      ULONG_PTR gen_va = (ULONG_PTR)image->Base + rva;
+      if (!MiSystemImageCallTarget(gen_va)) {
+        add_call_entry(gen_va, g_win32kbase_exports[i].Routine,
+                       g_win32kbase_exports[i].Name);
+      }
+    }
+    g_win32kbase_exports_bound = TRUE;
+  }
   if (g_win32k_leave_crit_has_apiset && g_win32k_leave_crit_iat_rva &&
       !g_win32k_leave_crit_iat_bound) {
     ULONG w32_size = 0;
@@ -3811,6 +5049,14 @@ static void sync_win32kbase_image(ULONG index)
 PVOID *NTAPI MiGetWin32kLeaveCritCallback(PVOID base_api_set_table)
 {
 #ifdef __x86_64__
+  if (base_api_set_table &&
+      (ULONG_PTR)base_api_set_table > MIME_USER_ADDRESS_LIMIT &&
+      *(const ULONG64 *)base_api_set_table == MIME_WIN32KBASE_CALLOUT_MAGIC) {
+    __atomic_store_n(
+      &g_w32base_callouts,
+      (const MIME_WIN32KBASE_CALLOUTS *)base_api_set_table, __ATOMIC_RELEASE);
+    return nullptr;
+  }
   PVOID *direct = __atomic_load_n(&g_win32k_leave_crit_direct_slot,
                                   __ATOMIC_ACQUIRE);
   if (direct)
@@ -3868,13 +5114,12 @@ static BOOLEAN arm_kernel_lstar_virt(const SYSTEM_IMAGE *image,
                                      const KLDR_DATA_TABLE_ENTRY *m,
                                      ULONG64 *lstar_out, ULONG64 *cstar_out)
 {
-  const IMAGE_NT_HEADERS64 *nt = headers_of(image);
-  if (!nt || nt->FileHeader.TimeDateStamp != 0xFDA9ED74u)
-    return FALSE;
-
+  resolve_kernel_rvas(image, m->SizeOfImage);
   BOOLEAN shadow = (KiKernelVaShadowFlags() & 1u) != 0;
-  ULONG lstar_rva = shadow ? 0xBCB200u : 0x6C1840u;
-  ULONG cstar_rva = shadow ? 0xBCAE40u : 0x6C1300u;
+  ULONG lstar_rva = shadow ? g_krvas.LstarShadow : g_krvas.LstarNorm;
+  ULONG cstar_rva = shadow ? g_krvas.CstarShadow : g_krvas.CstarNorm;
+  if (!lstar_rva || !cstar_rva)
+    return FALSE;
 
   static const UCHAR sig_norm[12] = {0x0F, 0x01, 0xF8, 0x65, 0x48, 0x89,
                                      0x24, 0x25, 0x10, 0x00, 0x00, 0x00};
@@ -3935,13 +5180,15 @@ static BOOLEAN arm_kernel_idt_traps(const SYSTEM_IMAGE *image,
                                     PVOID *gates, ULONG64 *lstar_out,
                                     ULONG64 *cstar_out)
 {
-  const IMAGE_NT_HEADERS64 *nt = headers_of(image);
-  if (!nt || nt->FileHeader.TimeDateStamp != 0xFDA9ED74u)
+  resolve_kernel_rvas(image, m->SizeOfImage);
+  if (!g_krvas.FastPath)
     return FALSE;
 
   BOOLEAN shadow = (KiKernelVaShadowFlags() & 1u) != 0;
-  ULONG lstar_rva = shadow ? 0xBCB200u : 0x6C1840u;
-  ULONG cstar_rva = shadow ? 0xBCAE40u : 0x6C1300u;
+  ULONG lstar_rva = shadow ? g_krvas.LstarShadow : g_krvas.LstarNorm;
+  ULONG cstar_rva = shadow ? g_krvas.CstarShadow : g_krvas.CstarNorm;
+  if (!lstar_rva || !cstar_rva)
+    return FALSE;
   static const UCHAR sig_norm[12] = {0x0F, 0x01, 0xF8, 0x65, 0x48, 0x89,
                                      0x24, 0x25, 0x10, 0x00, 0x00, 0x00};
   static const UCHAR sig_shad[12] = {0x0F, 0x01, 0xF8, 0x65, 0x48, 0x89,
@@ -4443,22 +5690,17 @@ PVOID MiGenuineKernelThreadStart(PVOID routine, BOOLEAN idle)
   const KLDR_DATA_TABLE_ENTRY *m = &g_records[0];
   if (!image->Pages || !image->Base || !m->SizeOfImage)
     return routine;
-  const IMAGE_NT_HEADERS64 *nt = image->Headers ? headers_of(image) : nullptr;
 #ifdef __x86_64__
-  if (nt && nt->FileHeader.TimeDateStamp == 0xFDA9ED74u) {
-    static const ULONG worker_rvas[] = {
-      0x47ADB0u, 0x45DE20u, 0x5900B0u, 0x5AFCB0u,
-      0x582EB0u, 0x5AB760u, 0x65A3D0u,
-    };
-    ULONG rva = idle ? 0x65A3D0u
-                     : worker_rvas[((addr >> 4) ^ (addr >> 12)) %
-                                   RTL_NUMBER_OF(worker_rvas)];
-    if (rva < m->SizeOfImage)
+  resolve_kernel_rvas(image, m->SizeOfImage);
+  if (g_krvas.HasWorkers) {
+    ULONG rva = idle ? g_krvas.WorkerRvas[6]
+                     : g_krvas.WorkerRvas[((addr >> 4) ^ (addr >> 12)) %
+                                          RTL_NUMBER_OF(g_krvas.WorkerRvas)];
+    if (rva && rva < m->SizeOfImage)
       return (PVOID)((ULONG_PTR)image->Base + rva);
   }
 #else
   (void)idle;
-  (void)nt;
 #endif
   ULONG fallback = resolve_export_rva(image, m->SizeOfImage,
                                       "PsCreateSystemThread");
@@ -4482,17 +5724,13 @@ BOOLEAN MiBackingCanonicalTable(ULONG64 out[7])
   const KLDR_DATA_TABLE_ENTRY *m = &g_records[0];
   if (!image->Pages || !image->Base || !m->SizeOfImage)
     return FALSE;
-  const IMAGE_NT_HEADERS64 *nt = image->Headers ? headers_of(image) : nullptr;
-  if (!nt || nt->FileHeader.TimeDateStamp != 0xFDA9ED74u)
+  resolve_kernel_rvas(image, m->SizeOfImage);
+  if (!g_krvas.HasWorkers)
     return FALSE;
-  static const ULONG worker_rvas[7] = {
-    0x47ADB0u, 0x45DE20u, 0x5900B0u, 0x5AFCB0u,
-    0x582EB0u, 0x5AB760u, 0x65A3D0u,
-  };
   for (ULONG i = 0; i < 7; i++) {
-    if (worker_rvas[i] >= m->SizeOfImage)
+    if (!g_krvas.WorkerRvas[i] || g_krvas.WorkerRvas[i] >= m->SizeOfImage)
       return FALSE;
-    out[i] = (ULONG64)(ULONG_PTR)image->Base + worker_rvas[i];
+    out[i] = (ULONG64)(ULONG_PTR)image->Base + g_krvas.WorkerRvas[i];
   }
   return TRUE;
 #else
@@ -4506,32 +5744,47 @@ PVOID MiBindPatchGuardDpcRoutine(ULONG index, PVOID backing_routine)
 #ifdef __x86_64__
   const SYSTEM_IMAGE *image = &g_images[0];
   const KLDR_DATA_TABLE_ENTRY *m = &g_records[0];
-  const IMAGE_NT_HEADERS64 *nt = image->Headers ? headers_of(image) : nullptr;
-  if (!backing_routine || !image->Pages || !image->Base || !nt ||
-      nt->FileHeader.TimeDateStamp != 0xFDA9ED74u)
+  if (!backing_routine || !image->Pages || !image->Base || !image->Headers)
     return backing_routine;
+  resolve_kernel_rvas(image, m->SizeOfImage);
 
   static const struct {
-    ULONG Rva;
     UCHAR SigLen;
     UCHAR Sig[12];
     PCSTR Name;
   } routines[3] = {
-    {0x5D4370u, 5, {0x33, 0xC0, 0x87, 0x02, 0xC3}, "KiPgDpcRoutine0"},
-    {0x5E14A0u, 12,
+    {5, {0x33, 0xC0, 0x87, 0x02, 0xC3}, "KiPgDpcRoutine0"},
+    {12,
      {0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8B, 0xC2, 0xBA, 0x01, 0x00, 0x00, 0x00},
      "KiPgDpcRoutine1"},
-    {0x651C60u, 12,
+    {12,
      {0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8, 0x20, 0x03, 0x00, 0x00, 0x80, 0xF7},
      "KiPgDpcRoutine2"},
   };
   ULONG slot = index % RTL_NUMBER_OF(routines);
-  ULONG rva = routines[slot].Rva;
-  UCHAR probe[12] = {};
-  if (rva + routines[slot].SigLen <= m->SizeOfImage &&
+  ULONG rva = g_krvas.PgDpcRvas[slot];
+  if (!g_krvas.PgDpcProbed[slot]) {
+    g_krvas.PgDpcProbed[slot] = TRUE;
+    UCHAR probe[12] = {};
+    BOOLEAN matched =
+      rva && rva + routines[slot].SigLen <= m->SizeOfImage &&
       read_sysimage_bytes(image, m->SizeOfImage, rva, probe,
                           routines[slot].SigLen) &&
-      memcmp(probe, routines[slot].Sig, routines[slot].SigLen) == 0) {
+      memcmp(probe, routines[slot].Sig, routines[slot].SigLen) == 0;
+    if (!matched) {
+      ULONG found = 0;
+      if (scan_image_pattern(image, m->SizeOfImage, TRUE, FALSE, nullptr,
+                             routines[slot].Sig, nullptr, routines[slot].SigLen,
+                             0, &found)) {
+        rva = found;
+      }
+      else {
+        rva = 0;
+      }
+      g_krvas.PgDpcRvas[slot] = rva;
+    }
+  }
+  if (rva && rva < m->SizeOfImage) {
     ULONG_PTR va = (ULONG_PTR)image->Base + rva;
     MiSystemImageFault(va);
     add_call_entry(va, backing_routine, routines[slot].Name);
@@ -4548,35 +5801,58 @@ PVOID MiBindKernelDpcRoutine(ULONG slot, PVOID backing_routine)
 #ifdef __x86_64__
   const SYSTEM_IMAGE *image = &g_images[0];
   const KLDR_DATA_TABLE_ENTRY *m = &g_records[0];
-  const IMAGE_NT_HEADERS64 *nt = image->Headers ? headers_of(image) : nullptr;
-  if (!backing_routine || !image->Pages || !image->Base || !nt ||
-      nt->FileHeader.TimeDateStamp != 0xFDA9ED74u)
+  if (!backing_routine || !image->Pages || !image->Base || !image->Headers)
     return backing_routine;
+  resolve_kernel_rvas(image, m->SizeOfImage);
 
   static const struct {
-    ULONG Rva;
     UCHAR Sig[12];
+    UCHAR Mask[12];
     PCSTR Name;
   } routines[4] = {
-    {0x5E14E0u,
-     {0x48, 0x83, 0xEC, 0x28, 0xBA, 0x01, 0x00, 0x00, 0x00, 0x8B, 0xC2, 0xF0},
+    {{0x48, 0x83, 0xEC, 0x28, 0xBA, 0x01, 0x00, 0x00, 0x00, 0x8B, 0xC2, 0xF0},
+     {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
      "ExpTimerDpcRoutine"},
-    {0x461FB0u,
-     {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0x8A, 0x30, 0x04, 0x00},
+    {{0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0x8A, 0x30, 0x04, 0x00},
+     {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
      "IopTimerDispatch"},
-    {0x651980u,
-     {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0xCA, 0xE8, 0xC8, 0xD3, 0xDE, 0xFF},
+    {{0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0xCA, 0xE8, 0xC8, 0xD3, 0xDE, 0xFF},
+     {1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0},
      "CmFcpFlushDpc"},
-    {0x6681A0u,
-     {0x48, 0x83, 0xEC, 0x28, 0xBA, 0x01, 0x00, 0x00, 0x00, 0x33, 0xC0, 0xF0},
+    {{0x48, 0x83, 0xEC, 0x28, 0xBA, 0x01, 0x00, 0x00, 0x00, 0x33, 0xC0, 0xF0},
+     {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
      "KiKernelDpc3"},
   };
   ULONG idx = slot % RTL_NUMBER_OF(routines);
-  ULONG rva = routines[idx].Rva;
-  UCHAR probe[12] = {};
-  if (rva + sizeof(probe) <= m->SizeOfImage &&
-      read_sysimage_bytes(image, m->SizeOfImage, rva, probe, sizeof(probe)) &&
-      memcmp(probe, routines[idx].Sig, sizeof(probe)) == 0) {
+  ULONG rva = g_krvas.KernelDpcRvas[idx];
+  if (!g_krvas.KernelDpcProbed[idx]) {
+    g_krvas.KernelDpcProbed[idx] = TRUE;
+    UCHAR probe[12] = {};
+    BOOLEAN matched = FALSE;
+    if (rva && rva + sizeof(probe) <= m->SizeOfImage &&
+        read_sysimage_bytes(image, m->SizeOfImage, rva, probe, sizeof(probe))) {
+      matched = TRUE;
+      for (ULONG k = 0; k < sizeof(probe); k++) {
+        if (routines[idx].Mask[k] && probe[k] != routines[idx].Sig[k]) {
+          matched = FALSE;
+          break;
+        }
+      }
+    }
+    if (!matched) {
+      ULONG found = 0;
+      if (scan_image_pattern(image, m->SizeOfImage, TRUE, FALSE, nullptr,
+                             routines[idx].Sig, routines[idx].Mask,
+                             sizeof(probe), 0, &found)) {
+        rva = found;
+      }
+      else {
+        rva = 0;
+      }
+      g_krvas.KernelDpcRvas[idx] = rva;
+    }
+  }
+  if (rva && rva < m->SizeOfImage) {
     ULONG_PTR va = (ULONG_PTR)image->Base + rva;
     MiSystemImageFault(va);
     add_call_entry(va, backing_routine, routines[idx].Name);
@@ -4629,6 +5905,8 @@ static ULONG backing_frame_hash(ULONG64 frame)
          (BACKING_FRAME_SLOTS - 1u);
 }
 
+static volatile LONG g_unmap_backing_physmap;
+
 static void record_backing_frames(PKLDR_DATA_TABLE_ENTRY backing)
 {
   if (!backing || !backing->DllBase || !backing->SizeOfImage ||
@@ -4654,12 +5932,14 @@ static void record_backing_frames(PKLDR_DATA_TABLE_ENTRY backing)
       frames = expected;
     }
   }
+  BOOLEAN do_unmap =
+    __atomic_load_n(&g_unmap_backing_physmap, __ATOMIC_ACQUIRE) != 0;
+  BOOLEAN unmapped_any = FALSE;
   ULONG_PTR base = (ULONG_PTR)backing->DllBase & ~(ULONG_PTR)(PAGE_SIZE - 1);
   ULONG_PTR end = ROUND_TO_PAGES((ULONG_PTR)backing->DllBase +
                                  backing->SizeOfImage);
   for (ULONG_PTR va = base; va < end; va += PAGE_SIZE) {
-    LARGE_INTEGER pa = MmGetPhysicalAddress((PVOID)va);
-    ULONG64 frame = (ULONG64)pa.QuadPart & ~(ULONG64)(PAGE_SIZE - 1);
+    ULONG64 frame = MiGetPhysicalAddressRaw((PVOID)va) & ~(ULONG64)(PAGE_SIZE - 1);
     if (!frame)
       continue;
     ULONG slot = backing_frame_hash(frame);
@@ -4680,8 +5960,59 @@ static void record_backing_frames(PKLDR_DATA_TABLE_ENTRY backing)
     }
     if (!inserted)
       __atomic_store_n(&g_backing_frame_overflow, 1u, __ATOMIC_RELEASE);
+#ifdef __x86_64__
+    if (do_unmap && MiUnmapPhysmapPageNoFlush(frame))
+      unmapped_any = TRUE;
+#endif
   }
+#ifdef __x86_64__
+  if (unmapped_any)
+    MiFlushTlbAll();
+#else
+  (void)do_unmap;
+  (void)unmapped_any;
+#endif
 }
+
+#ifdef __x86_64__
+void MiEnableBackingImagePhysmapUnmap(void)
+{
+  __atomic_store_n(&g_unmap_backing_physmap, 1, __ATOMIC_RELEASE);
+}
+
+void MiUnmapAllBackingImagesFromPhysmap(void)
+{
+  MiEnableBackingImagePhysmapUnmap();
+  BOOLEAN unmapped_any = FALSE;
+  volatile ULONG64 *frames =
+    __atomic_load_n(&g_backing_frames, __ATOMIC_ACQUIRE);
+  if (frames) {
+    for (ULONG i = 0; i < BACKING_FRAME_SLOTS; i++) {
+      ULONG64 frame = __atomic_load_n(&frames[i], __ATOMIC_ACQUIRE);
+      if (frame && MiUnmapPhysmapPageNoFlush(frame))
+        unmapped_any = TRUE;
+    }
+  }
+  if (__atomic_load_n(&g_backing_frame_overflow, __ATOMIC_ACQUIRE)) {
+    ULONG count = __atomic_load_n(&g_backing_image_count, __ATOMIC_ACQUIRE);
+    for (ULONG b = 0; b < count; b++) {
+      PKLDR_DATA_TABLE_ENTRY m = g_backing_images[b];
+      if (!m || !m->DllBase || !m->SizeOfImage || m == MiBackingKernelModule())
+        continue;
+      ULONG_PTR base = (ULONG_PTR)m->DllBase & ~(ULONG_PTR)(PAGE_SIZE - 1);
+      ULONG_PTR end = ROUND_TO_PAGES((ULONG_PTR)m->DllBase + m->SizeOfImage);
+      for (ULONG_PTR va = base; va < end; va += PAGE_SIZE) {
+        ULONG64 frame =
+          MiGetPhysicalAddressRaw((PVOID)va) & ~(ULONG64)(PAGE_SIZE - 1);
+        if (frame && MiUnmapPhysmapPageNoFlush(frame))
+          unmapped_any = TRUE;
+      }
+    }
+  }
+  if (unmapped_any)
+    MiFlushTlbAll();
+}
+#endif
 
 BOOLEAN MiIsBackingImagePhysical(ULONG64 pa)
 {
@@ -4711,8 +6042,8 @@ BOOLEAN MiIsBackingImagePhysical(ULONG64 pa)
     ULONG_PTR base = (ULONG_PTR)m->DllBase & ~(ULONG_PTR)(PAGE_SIZE - 1);
     ULONG_PTR end = ROUND_TO_PAGES((ULONG_PTR)m->DllBase + m->SizeOfImage);
     for (ULONG_PTR va = base; va < end; va += PAGE_SIZE) {
-      LARGE_INTEGER p = MmGetPhysicalAddress((PVOID)va);
-      if (((ULONG64)p.QuadPart & ~(ULONG64)(PAGE_SIZE - 1)) == frame)
+      if ((MiGetPhysicalAddressRaw((PVOID)va) & ~(ULONG64)(PAGE_SIZE - 1)) ==
+          frame)
         return TRUE;
     }
   }

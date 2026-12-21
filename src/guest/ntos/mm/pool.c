@@ -4,7 +4,7 @@
  */
 #include "../ntos.h"
 
-#define POOL_MAGIC 0x504Du
+#define POOL_MAGIC 0xB39Au
 
 typedef struct POOL_HEADER {
     ULONG Tag;
@@ -71,7 +71,7 @@ typedef struct POOL_BIG_BLOCK {
   BOOLEAN Used;
   BOOLEAN Paged;
   BOOLEAN SysVa;
-  UCHAR Pad;
+  BOOLEAN Exec;
 } POOL_BIG_BLOCK;
 
 #define POOL_BIG_INITIAL 16384u
@@ -235,7 +235,7 @@ static BOOLEAN big_grow(ULONG target_cap)
       wnext[slot] = (WIN_POOL_BIG_PAGE){
         .Va = g_big[i].Address,
         .Key = g_big[i].Tag,
-        .Pattern = g_big[i].Paged ? 1u : 512u,
+        .Pattern = g_big[i].Paged ? 1u : (g_big[i].Exec ? 0u : 512u),
         .NumberOfBytes = g_big[i].Pages * PAGE_SIZE,
       };
     }
@@ -262,7 +262,7 @@ static BOOLEAN big_grow(ULONG target_cap)
 }
 
 static BOOLEAN big_insert(PVOID address, SIZE_T size, SIZE_T pages, ULONG tag,
-                          BOOLEAN paged, BOOLEAN sysva)
+                          BOOLEAN paged, BOOLEAN sysva, BOOLEAN exec)
 {
   for (;;) {
     ULONG64 state = KiAcquireRawLock(&g_big_lock);
@@ -296,12 +296,13 @@ static BOOLEAN big_insert(PVOID address, SIZE_T size, SIZE_T pages, ULONG tag,
       .Used = TRUE,
       .Paged = paged,
       .SysVa = sysva,
+      .Exec = exec,
     };
     if (g_win_big) {
       g_win_big[slot] = (WIN_POOL_BIG_PAGE){
         .Va = address,
         .Key = tag,
-        .Pattern = paged ? 1u : 512u,
+        .Pattern = paged ? 1u : (exec ? 0u : 512u),
         .NumberOfBytes = pages * PAGE_SIZE,
       };
     }
@@ -501,32 +502,47 @@ static BOOLEAN refill(int cls)
 }
 
 ULONG64 MmAllocateContiguousNoZero(SIZE_T pages);
+PVOID MiAllocateSystemPages(SIZE_T pages, ULONG64 attrs, BOOLEAN zero);
 
-/* inline, so that the return address of the verifying pool is that of the caller of the exported function. */
-[[clang::always_inline]] static inline PVOID pool_alloc(SIZE_T size, ULONG tag, BOOLEAN zero, BOOLEAN paged)
+[[clang::always_inline]] static inline PVOID pool_alloc(SIZE_T size, ULONG tag,
+                                                        BOOLEAN zero,
+                                                        BOOLEAN paged,
+                                                        BOOLEAN nx)
 {
     if (size > POOL_MAX_REQUEST)
         return nullptr;
     if (size == 0)
         size = 1;
+    BOOLEAN hvci = HalBootInfo && HalBootInfo->hvci_enabled;
+    BOOLEAN exec = !nx && !paged && !hvci;
     SIZE_T total = size + sizeof(POOL_HEADER);
-    int cls = class_for(total);
+    int cls = exec ? -1 : class_for(total);
     if (cls < 0) {
       SIZE_T pages = BYTES_TO_PAGES(size);
-      ULONG64 pa = zero ? MmAllocateContiguous(pages)
-                        : MmAllocateContiguousNoZero(pages);
+      ULONG64 pa = 0;
       PVOID va = nullptr;
       BOOLEAN sysva = FALSE;
-      if (pa) {
-        va = HalPhysmap(pa);
-      }
-      else {
-        va = MmAllocateIndependentPages(pages * PAGE_SIZE, (ULONG)-1);
+      if (exec || !paged) {
+        ULONG64 attrs = exec ? MM_KERNEL_RWX : MM_KERNEL_RW;
+        va = MiAllocateSystemPages(pages, attrs, zero);
         if (!va)
           return nullptr;
         sysva = TRUE;
       }
-      if (!big_insert(va, size, pages, tag, paged, sysva)) {
+      else {
+        pa = zero ? MmAllocateContiguous(pages)
+                  : MmAllocateContiguousNoZero(pages);
+        if (pa) {
+          va = HalPhysmap(pa);
+        }
+        else {
+          va = MiAllocateSystemPages(pages, MM_KERNEL_RW, zero);
+          if (!va)
+            return nullptr;
+          sysva = TRUE;
+        }
+      }
+      if (!big_insert(va, size, pages, tag, paged, sysva, exec)) {
         if (sysva)
           MmFreeIndependentPages(va, pages * PAGE_SIZE);
         else
@@ -628,27 +644,35 @@ ULONG64 MmAllocateContiguousNoZero(SIZE_T pages);
     __atomic_fetch_sub(&g_pool_bytes, g_class_size[cls], __ATOMIC_RELAXED);
 }
 
+static inline BOOLEAN pool_type_is_nx(POOL_TYPE type)
+{
+  return (type & 1) != 0 || (type & NonPagedPoolNx) != 0;
+}
+
 PVOID NTAPI ExAllocatePool2(POOL_FLAGS flags, SIZE_T size, ULONG tag)
 {
-    PVOID p = pool_alloc(size, tag, !(flags & POOL_FLAG_UNINITIALIZED), !!(flags & POOL_FLAG_PAGED));
-    if (!p && (flags & POOL_FLAG_RAISE_ON_FAILURE))
-        ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES);
-    return p;
+  BOOLEAN paged = (flags & POOL_FLAG_PAGED) != 0;
+  BOOLEAN nx = !(flags & POOL_FLAG_NON_PAGED_EXECUTE);
+  PVOID p = pool_alloc(size, tag, !(flags & POOL_FLAG_UNINITIALIZED), paged, nx);
+  if (!p && (flags & POOL_FLAG_RAISE_ON_FAILURE))
+    ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES);
+  return p;
 }
 
 PVOID NTAPI ExAllocatePoolWithTag(POOL_TYPE type, SIZE_T size, ULONG tag)
 {
-    return pool_alloc(size, tag, FALSE, type & 1);
+  return pool_alloc(size, tag, FALSE, (type & 1) != 0, pool_type_is_nx(type));
 }
 
 PVOID NTAPI ExAllocatePool(POOL_TYPE type, SIZE_T size)
 {
-    return pool_alloc(size, KI_TAG('N', 'o', 'n', 'e'), FALSE, type & 1);
+  return pool_alloc(size, KI_TAG('N', 'o', 'n', 'e'), FALSE, (type & 1) != 0,
+                    pool_type_is_nx(type));
 }
 
 PVOID NTAPI ExAllocatePoolZero(POOL_TYPE type, SIZE_T size, ULONG tag)
 {
-    return pool_alloc(size, tag, TRUE, type & 1);
+  return pool_alloc(size, tag, TRUE, (type & 1) != 0, pool_type_is_nx(type));
 }
 
 void NTAPI ExFreePoolWithTag(PVOID p, ULONG tag)
@@ -690,7 +714,7 @@ BOOLEAN MmIsNonPagedPoolNx(PVOID address)
 
 PVOID MimeRtlAllocate(SIZE_T size)
 {
-    return pool_alloc(size, KI_TAG('R', 't', 'l', ' '), TRUE, FALSE);
+  return pool_alloc(size, KI_TAG('R', 't', 'l', ' '), TRUE, FALSE, TRUE);
 }
 
 void MimeRtlFree(PVOID p)

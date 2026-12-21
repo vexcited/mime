@@ -259,7 +259,8 @@ ULONG64 MiSectionPteAttrs(PSECTION s, ULONG protect, ULONG64 pa, BOOLEAN shared)
         !(s->Flags & (MI_SECTION_WRITABLE_WINDOW | MI_SECTION_PHYSICAL)))
         attrs = MI_PTE_SET_RO(attrs) | MM_PTE_SW_COW;
     if (s->ShadowBacking &&
-        (protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY)))
+        (protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                    PAGE_EXECUTE_WRITECOPY | PAGE_EXECUTE_READWRITE)))
         attrs = MI_PTE_SET_SHADOW_NX(attrs);
     return attrs;
 }

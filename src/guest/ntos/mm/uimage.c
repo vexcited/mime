@@ -5,6 +5,8 @@
 #ifdef __x86_64__
 
 #define SHADOW_TAG KI_TAG('M', 'm', 'U', 's')
+#define SHADOW_VA_LOWEST  0x00007E0000000000ull
+#define SHADOW_VA_HIGHEST 0x00007EFFFFFF0000ull
 #define SHADOW_THUNK_PAGES 16u
 #define SHADOW_THUNK_STRIDE 16u
 #define SHADOW_THUNK_MAX \
@@ -967,21 +969,344 @@ static void shadow_table_remove_range(PMMADDRESS_SPACE as, ULONG_PTR start,
   ExFreePool(t);
 }
 
-static BOOLEAN pte_allows_shadow_redirect(PMMADDRESS_SPACE as, ULONG_PTR pc)
+typedef struct _MI_SHADOW_COW_PAGE {
+  struct _MI_SHADOW_COW_PAGE *Next;
+  PMMADDRESS_SPACE As;
+  ULONG_PTR Page;
+  UCHAR Orig[PAGE_SIZE];
+} MI_SHADOW_COW_PAGE;
+
+static MI_SHADOW_COW_PAGE *g_shadow_cow;
+static volatile LONG g_shadow_cow_lock;
+static volatile ULONG g_shadow_cow_count;
+
+void MiUserShadowNoteCowPage(PMMADDRESS_SPACE as, ULONG_PTR page,
+                             ULONG64 orig_pa)
 {
+  if (!as || !orig_pa)
+    return;
+  page &= ~(ULONG_PTR)(PAGE_SIZE - 1);
+  ULONG64 state = KiAcquireRawLock(&g_shadow_cow_lock);
+  for (MI_SHADOW_COW_PAGE *e = g_shadow_cow; e; e = e->Next) {
+    if (e->As == as && e->Page == page) {
+      KiReleaseRawLock(&g_shadow_cow_lock, state);
+      return;
+    }
+  }
+  KiReleaseRawLock(&g_shadow_cow_lock, state);
+
+  MI_SHADOW_COW_PAGE *cp = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*cp),
+                                           SHADOW_TAG);
+  if (!cp)
+    return;
+  cp->As = as;
+  cp->Page = page;
+  memcpy(cp->Orig, HalPhysmap(orig_pa), PAGE_SIZE);
+
+  state = KiAcquireRawLock(&g_shadow_cow_lock);
+  for (MI_SHADOW_COW_PAGE *e = g_shadow_cow; e; e = e->Next) {
+    if (e->As == as && e->Page == page) {
+      KiReleaseRawLock(&g_shadow_cow_lock, state);
+      ExFreePool(cp);
+      return;
+    }
+  }
+  cp->Next = g_shadow_cow;
+  g_shadow_cow = cp;
+  __atomic_fetch_add(&g_shadow_cow_count, 1u, __ATOMIC_RELEASE);
+  KiReleaseRawLock(&g_shadow_cow_lock, state);
+}
+
+static BOOLEAN shadow_cow_copy_window(PMMADDRESS_SPACE as, ULONG_PTR page,
+                                      ULONG start_off, ULONG len, PUCHAR out)
+{
+  if (!__atomic_load_n(&g_shadow_cow_count, __ATOMIC_ACQUIRE))
+    return FALSE;
+  if (start_off + len > PAGE_SIZE)
+    return FALSE;
+  ULONG64 state = KiAcquireRawLock(&g_shadow_cow_lock);
+  for (MI_SHADOW_COW_PAGE *e = g_shadow_cow; e; e = e->Next) {
+    if (e->As == as && e->Page == page) {
+      memcpy(out, e->Orig + start_off, len);
+      KiReleaseRawLock(&g_shadow_cow_lock, state);
+      return TRUE;
+    }
+  }
+  KiReleaseRawLock(&g_shadow_cow_lock, state);
+  return FALSE;
+}
+
+static void shadow_cow_remove_range(PMMADDRESS_SPACE as, ULONG_PTR start,
+                                    ULONG_PTR end)
+{
+  if (!__atomic_load_n(&g_shadow_cow_count, __ATOMIC_ACQUIRE))
+    return;
+  MI_SHADOW_COW_PAGE *drop = nullptr;
+  ULONG dropped = 0;
+  ULONG64 state = KiAcquireRawLock(&g_shadow_cow_lock);
+  MI_SHADOW_COW_PAGE **link = &g_shadow_cow;
+  while (*link) {
+    MI_SHADOW_COW_PAGE *e = *link;
+    if (e->As == as && e->Page >= start && e->Page < end) {
+      *link = e->Next;
+      e->Next = drop;
+      drop = e;
+      dropped++;
+    }
+    else {
+      link = &e->Next;
+    }
+  }
+  if (dropped)
+    __atomic_fetch_sub(&g_shadow_cow_count, dropped, __ATOMIC_RELEASE);
+  KiReleaseRawLock(&g_shadow_cow_lock, state);
+  while (drop) {
+    MI_SHADOW_COW_PAGE *next = drop->Next;
+    ExFreePool(drop);
+    drop = next;
+  }
+}
+
+static ULONG64 *trap_reg_slot(PKTRAP_FRAME frame, ULONG reg)
+{
+  switch (reg & 15u) {
+    case X86_RAX: return &frame->Rax;
+    case X86_RCX: return &frame->Rcx;
+    case X86_RDX: return &frame->Rdx;
+    case X86_RBX: return &frame->Rbx;
+    case X86_RBP: return &frame->Rbp;
+    case X86_RSI: return &frame->Rsi;
+    case X86_RDI: return &frame->Rdi;
+    case X86_R8:  return &frame->R8;
+    case X86_R9:  return &frame->R9;
+    case X86_R10: return &frame->R10;
+    case X86_R11: return &frame->R11;
+    case X86_R12: return &frame->R12;
+    case X86_R13: return &frame->R13;
+    case X86_R14: return &frame->R14;
+    case X86_R15: return &frame->R15;
+    default:      return nullptr;
+  }
+}
+
+static BOOLEAN emulate_shadow_patch(PKTRAP_FRAME frame, ULONG_PTR pc,
+                                    BOOLEAN wow64)
+{
+  for (ULONG hops = 0; hops < 2u; hops++) {
+    UCHAR code[16] = {};
+    ULONG have = sizeof(code);
+    while (have && !NT_SUCCESS(KiCopyFromUser(code, (PVOID)pc, have)))
+      have >>= 1;
+    if (!have)
+      return FALSE;
+    if (code[0] == 0xE9u && have >= 5u) {
+      LONG rel = 0;
+      memcpy(&rel, code + 1, sizeof(rel));
+      ULONG_PTR target = pc + 5u + (LONG_PTR)rel;
+      if (wow64)
+        target &= 0xFFFFFFFFull;
+      frame->Rip = target;
+      return TRUE;
+    }
+    if (code[0] == 0xEBu && have >= 2u) {
+      SCHAR rel = (SCHAR)code[1];
+      ULONG_PTR target = pc + 2u + (LONG_PTR)rel;
+      if (wow64)
+        target &= 0xFFFFFFFFull;
+      if ((target & ~(ULONG_PTR)(PAGE_SIZE - 1)) ==
+            (pc & ~(ULONG_PTR)(PAGE_SIZE - 1)) &&
+          hops == 0u) {
+        pc = target;
+        continue;
+      }
+      frame->Rip = target;
+      return TRUE;
+    }
+    if (code[0] == 0xFFu && have >= 6u && code[1] == 0x25u) {
+      LONG disp = 0;
+      memcpy(&disp, code + 2, sizeof(disp));
+      if (wow64) {
+        ULONG ptr_va = (ULONG)disp;
+        ULONG target32 = 0;
+        if (!NT_SUCCESS(KiCopyFromUser(&target32, (PVOID)(ULONG_PTR)ptr_va,
+                                       sizeof(target32))))
+          return FALSE;
+        frame->Rip = (ULONG_PTR)target32;
+        return TRUE;
+      }
+      ULONG_PTR ptr_va = pc + 6u + (LONG_PTR)disp;
+      ULONG_PTR target = 0;
+      if (!NT_SUCCESS(KiCopyFromUser(&target, (PVOID)ptr_va, sizeof(target))))
+        return FALSE;
+      frame->Rip = target;
+      return TRUE;
+    }
+    if (!wow64 && have >= 12u && code[0] == 0x48u && code[1] == 0xB8u &&
+        code[10] == 0xFFu && code[11] == 0xE0u) {
+      ULONG64 target = 0;
+      memcpy(&target, code + 2, sizeof(target));
+      frame->Rax = target;
+      frame->Rip = target;
+      return TRUE;
+    }
+    if (!wow64 && have >= 13u && code[0] == 0x49u &&
+        (code[1] == 0xBBu || code[1] == 0xBAu) && code[10] == 0x41u &&
+        code[11] == 0xFFu &&
+        ((code[1] == 0xBBu && code[12] == 0xE3u) ||
+         (code[1] == 0xBAu && code[12] == 0xE2u))) {
+      ULONG64 target = 0;
+      memcpy(&target, code + 2, sizeof(target));
+      if (code[1] == 0xBBu)
+        frame->R11 = target;
+      else
+        frame->R10 = target;
+      frame->Rip = target;
+      return TRUE;
+    }
+    if (have >= 6u && code[0] == 0x68u && code[5] == 0xC3u) {
+      ULONG target32 = 0;
+      memcpy(&target32, code + 1, sizeof(target32));
+      frame->Rip = (ULONG_PTR)target32;
+      return TRUE;
+    }
+    if (!wow64 && have >= 14u && code[0] == 0x68u && code[5] == 0xC7u &&
+        code[6] == 0x44u && code[7] == 0x24u && code[8] == 0x04u &&
+        code[13] == 0xC3u) {
+      ULONG lo = 0, hi = 0;
+      memcpy(&lo, code + 1, sizeof(lo));
+      memcpy(&hi, code + 9, sizeof(hi));
+      frame->Rip = ((ULONG64)hi << 32) | lo;
+      return TRUE;
+    }
+    if (code[0] == 0xC3u ||
+        (have >= 3u && (code[0] == 0x31u || code[0] == 0x33u) &&
+         code[1] == 0xC0u && code[2] == 0xC3u) ||
+        (have >= 6u && code[0] == 0xB8u && code[5] == 0xC3u) ||
+        (!wow64 && have >= 4u && code[0] == 0x48u &&
+         (code[1] == 0x31u || code[1] == 0x33u) && code[2] == 0xC0u &&
+         code[3] == 0xC3u) ||
+        (!wow64 && have >= 11u && code[0] == 0x48u && code[1] == 0xB8u &&
+         code[10] == 0xC3u)) {
+      ULONG_PTR ret_va = 0;
+      SIZE_T step = wow64 ? 4u : 8u;
+      if (!NT_SUCCESS(KiCopyFromUser(&ret_va, (PVOID)frame->Rsp, step)))
+        return FALSE;
+      if (code[0] == 0x31u || code[0] == 0x33u ||
+          (code[0] == 0x48u && (code[1] == 0x31u || code[1] == 0x33u))) {
+        frame->Rax = 0;
+      }
+      else if (code[0] == 0xB8u) {
+        ULONG imm = 0;
+        memcpy(&imm, code + 1, sizeof(imm));
+        frame->Rax = imm;
+      }
+      else if (code[0] == 0x48u && code[1] == 0xB8u) {
+        ULONG64 imm = 0;
+        memcpy(&imm, code + 2, sizeof(imm));
+        frame->Rax = imm;
+      }
+      frame->Rsp += step;
+      frame->Rip = ret_va;
+      return TRUE;
+    }
+    break;
+  }
+  return FALSE;
+}
+
+static BOOLEAN unwind_shadow_prologue(PKTRAP_FRAME frame, const UCHAR *orig,
+                                      ULONG len, ULONG_PTR start_va,
+                                      BOOLEAN wow64)
+{
+  struct {
+    UCHAR Kind;
+    UCHAR Reg;
+    ULONG64 Delta;
+  } ops[16];
+  ULONG nops = 0;
+  ULONG at = 0;
+  while (at < len) {
+    UCHAR buf[16] = {};
+    ULONG chunk = len - at;
+    if (chunk > sizeof(buf))
+      chunk = sizeof(buf);
+    memcpy(buf, orig + at, chunk);
+    X86Insn insn;
+    if (!x86_decode(&insn, buf, start_va + at, wow64 ? 0 : 1) ||
+        insn.len == 0 || at + insn.len > len)
+      return FALSE;
+    if (insn.map == 0 && insn.opcode >= 0x50u && insn.opcode <= 0x57u) {
+      if (nops >= RTL_NUMBER_OF(ops))
+        return FALSE;
+      ops[nops].Kind = 1u;
+      ops[nops].Reg =
+        (UCHAR)((insn.opcode - 0x50u) | ((insn.rex & 1u) ? 8u : 0u));
+      ops[nops].Delta = 0;
+      nops++;
+    }
+    else if (insn.map == 0 && (insn.opcode == 0x83u || insn.opcode == 0x81u) &&
+             insn.mod == 3 && insn.rm == X86_RSP &&
+             (insn.reg == 5u || insn.reg == 0u)) {
+      if (nops >= RTL_NUMBER_OF(ops))
+        return FALSE;
+      LONGLONG imm = insn.opcode == 0x83u ? (LONGLONG)(SCHAR)insn.imm
+                                          : (LONGLONG)(LONG)insn.imm;
+      ops[nops].Kind = 2u;
+      ops[nops].Reg = 0;
+      ops[nops].Delta = insn.reg == 5u ? (ULONG64)imm : (ULONG64)(-imm);
+      nops++;
+    }
+    at += insn.len;
+  }
+  SIZE_T step = wow64 ? 4u : 8u;
+  KTRAP_FRAME saved = *frame;
+  for (ULONG i = nops; i > 0; i--) {
+    if (ops[i - 1].Kind == 2u) {
+      frame->Rsp += ops[i - 1].Delta;
+    }
+    else if (ops[i - 1].Kind == 1u) {
+      ULONG64 val = 0;
+      if (!NT_SUCCESS(KiCopyFromUser(&val, (PVOID)frame->Rsp, step))) {
+        *frame = saved;
+        return FALSE;
+      }
+      ULONG64 *slot = trap_reg_slot(frame, ops[i - 1].Reg);
+      if (slot)
+        *slot = val;
+      frame->Rsp += step;
+    }
+  }
+  return TRUE;
+}
+
+static BOOLEAN pte_allows_shadow_redirect(PMMADDRESS_SPACE as, ULONG_PTR pc,
+                                          BOOLEAN *private_out,
+                                          ULONG64 *pa_out)
+{
+  if (private_out)
+    *private_out = FALSE;
+  if (pa_out)
+    *pa_out = 0;
   ULONG64 *pte = MiWalk(as->Root, pc & ~(ULONG_PTR)(PAGE_SIZE - 1), FALSE, 3);
   if (!pte)
     return FALSE;
   ULONG64 v = __atomic_load_n(pte, __ATOMIC_RELAXED);
-  if (v & MM_PTE_VALID)
-    return (v & MM_PTE_SW_SHADOW) != 0 && MI_PTE_IS_USER(v);
+  if (v & MM_PTE_VALID) {
+    if ((v & MM_PTE_SW_SHADOW) == 0 || !MI_PTE_IS_USER(v))
+      return FALSE;
+    if (private_out)
+      *private_out = (v & MM_PTE_SW_SHARED) == 0;
+    if (pa_out)
+      *pa_out = v & MM_PTE_ADDR_MASK;
+    return TRUE;
+  }
   if (!(v & MM_SWPTE_COMMITTED) || !(v & MM_SWPTE_SECTION))
     return FALSE;
   ULONG prot = (ULONG)((v & MM_SWPTE_PROT_MASK) >> MM_SWPTE_PROT_SHIFT);
   if ((prot & 0xFFu) == PAGE_NOACCESS || (prot & PAGE_GUARD))
     return FALSE;
   return (prot & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
-                  PAGE_EXECUTE_WRITECOPY)) != 0;
+                  PAGE_EXECUTE_WRITECOPY | PAGE_EXECUTE_READWRITE)) != 0;
 }
 
 BOOLEAN KiFastUserShadowFault(PKTRAP_FRAME frame)
@@ -1003,9 +1328,12 @@ BOOLEAN KiFastUserShadowFault(PKTRAP_FRAME frame)
     KiRestoreInterrupts(state);
     return FALSE;
   }
-  ULONG_PTR target = pte_allows_shadow_redirect(as, pc)
-    ? shadow_table_lookup(as->ShadowTable, pc)
-    : 0;
+  BOOLEAN priv = FALSE;
+  ULONG_PTR target = 0;
+  if (pte_allows_shadow_redirect(as, pc, &priv, nullptr) &&
+      (!priv || !__atomic_load_n(&g_shadow_cow_count, __ATOMIC_ACQUIRE))) {
+    target = shadow_table_lookup(as->ShadowTable, pc);
+  }
   __atomic_store_n(&slot->As, nullptr, __ATOMIC_RELEASE);
   KiRestoreInterrupts(state);
   if (!target)
@@ -1021,11 +1349,24 @@ static BOOLEAN alloc_hidden_region(PEPROCESS process, SIZE_T size,
   PVOID base = nullptr;
   SIZE_T sz = size;
   MI_EXTENDED ext = {};
-  if (below_limit && process->AddressSpace.AllocationLimit)
-    ext.Highest = process->AddressSpace.AllocationLimit - 1;
-  NTSTATUS st = MiAllocateVirtualEx(process, &base, &sz,
-                                    MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
-                                    protect, 0, &ext);
+  NTSTATUS st = STATUS_NO_MEMORY;
+  if (!below_limit && !process->AddressSpace.AllocationLimit) {
+    ext.Lowest = SHADOW_VA_LOWEST;
+    ext.Highest = SHADOW_VA_HIGHEST - 1u;
+    st = MiAllocateVirtualEx(process, &base, &sz,
+                             MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
+                             protect, 0, &ext);
+  }
+  if (!NT_SUCCESS(st)) {
+    base = nullptr;
+    sz = size;
+    memset(&ext, 0, sizeof(ext));
+    if (below_limit && process->AddressSpace.AllocationLimit)
+      ext.Highest = process->AddressSpace.AllocationLimit - 1;
+    st = MiAllocateVirtualEx(process, &base, &sz,
+                             MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
+                             protect, 0, &ext);
+  }
   if (!NT_SUCCESS(st))
     return FALSE;
   PMMADDRESS_SPACE as = &process->AddressSpace;
@@ -2094,11 +2435,30 @@ static MI_SHADOW_MODULE *ensure_shadow_module(PEPROCESS process,
   PVOID backing_base = nullptr;
   SIZE_T view_size = 0;
   MI_EXTENDED ext = {.OnDemand = TRUE, .AsSection = FALSE, .NoNotify = TRUE};
-  if (!meta->IsWow64)
-    ext.Highest = 0x7FFFFFFEFFFFull;
-  NTSTATUS st = MiMapViewOfSectionEx(
-    backing_sec, process, &backing_base, 0, &view_size, PAGE_EXECUTE_WRITECOPY,
-    MEM_DIFFERENT_IMAGE_BASE_OK, 0, &ext);
+  NTSTATUS st = STATUS_NO_MEMORY;
+  if (!meta->IsWow64 && backing_sec->Image.Relocatable) {
+    ULONG_PTR pref = 0;
+    SIZE_T img_bytes = (SIZE_T)backing_sec->PageCount << PAGE_SHIFT;
+    MiLockAddressSpace(as);
+    NTSTATUS fs = MiFindFreeRangeEx(as, img_bytes, 0x10000u, SHADOW_VA_LOWEST,
+                                    SHADOW_VA_HIGHEST - 1u, TRUE, &pref);
+    MiUnlockAddressSpace(as);
+    if (NT_SUCCESS(fs)) {
+      backing_base = (PVOID)pref;
+      ext.Highest = SHADOW_VA_HIGHEST - 1u;
+      st = MiMapViewOfSectionEx(
+        backing_sec, process, &backing_base, 0, &view_size,
+        PAGE_EXECUTE_WRITECOPY, MEM_DIFFERENT_IMAGE_BASE_OK, 0, &ext);
+    }
+  }
+  if (!NT_SUCCESS(st)) {
+    backing_base = nullptr;
+    view_size = 0;
+    ext.Highest = meta->IsWow64 ? 0 : 0x7FFFFFFEFFFFull;
+    st = MiMapViewOfSectionEx(
+      backing_sec, process, &backing_base, 0, &view_size,
+      PAGE_EXECUTE_WRITECOPY, MEM_DIFFERENT_IMAGE_BASE_OK, 0, &ext);
+  }
   if (!NT_SUCCESS(st)) {
     shadow_lock_release(as);
     return nullptr;
@@ -2178,23 +2538,48 @@ NTSTATUS MiUserShadowPrepareExe(PEPROCESS process)
 
   PVOID backing_base = nullptr;
   SIZE_T view_size = 0;
-  ULONG_PTR limit;
-  if (meta->IsWow64) {
-    limit = as->AllocationLimit ? as->AllocationLimit - 1u : 0x7FFEFFFFull;
+  NTSTATUS st = STATUS_NO_MEMORY;
+  if (!meta->IsWow64 && gen_sec->ShadowBacking->Image.Relocatable) {
+    ULONG_PTR pref = 0;
+    SIZE_T img_bytes = (SIZE_T)gen_sec->ShadowBacking->PageCount << PAGE_SHIFT;
+    MiLockAddressSpace(as);
+    NTSTATUS fs = MiFindFreeRangeEx(as, img_bytes, 0x10000u, SHADOW_VA_LOWEST,
+                                    SHADOW_VA_HIGHEST - 1u, TRUE, &pref);
+    MiUnlockAddressSpace(as);
+    if (NT_SUCCESS(fs)) {
+      backing_base = (PVOID)pref;
+      MI_EXTENDED bext = {
+        .Highest = SHADOW_VA_HIGHEST - 1u,
+        .OnDemand = TRUE,
+        .AsSection = FALSE,
+        .NoNotify = TRUE,
+      };
+      st = MiMapViewOfSectionEx(
+        gen_sec->ShadowBacking, process, &backing_base, 0, &view_size,
+        PAGE_EXECUTE_WRITECOPY, MEM_DIFFERENT_IMAGE_BASE_OK, 0, &bext);
+    }
   }
-  else {
-    limit = process->NtdllBase ? (ULONG_PTR)process->NtdllBase - 1u
-                               : 0x7FF7FFFF0000ull;
+  if (!NT_SUCCESS(st)) {
+    backing_base = nullptr;
+    view_size = 0;
+    ULONG_PTR limit;
+    if (meta->IsWow64) {
+      limit = as->AllocationLimit ? as->AllocationLimit - 1u : 0x7FFEFFFFull;
+    }
+    else {
+      limit = process->NtdllBase ? (ULONG_PTR)process->NtdllBase - 1u
+                                 : 0x7FF7FFFF0000ull;
+    }
+    MI_EXTENDED ext = {
+      .Highest = limit,
+      .OnDemand = TRUE,
+      .AsSection = FALSE,
+      .NoNotify = TRUE,
+    };
+    st = MiMapViewOfSectionEx(
+      gen_sec->ShadowBacking, process, &backing_base, 0, &view_size,
+      PAGE_EXECUTE_WRITECOPY, MEM_DIFFERENT_IMAGE_BASE_OK, 0, &ext);
   }
-  MI_EXTENDED ext = {
-    .Highest = limit,
-    .OnDemand = TRUE,
-    .AsSection = FALSE,
-    .NoNotify = TRUE,
-  };
-  NTSTATUS st = MiMapViewOfSectionEx(
-    gen_sec->ShadowBacking, process, &backing_base, 0, &view_size,
-    PAGE_EXECUTE_WRITECOPY, MEM_DIFFERENT_IMAGE_BASE_OK, 0, &ext);
   if (!NT_SUCCESS(st))
     return st;
 
@@ -2556,7 +2941,37 @@ BOOLEAN MiUserShadowFault(PKTRAP_FRAME frame)
   ULONG_PTR genuine_base = 0;
   ULONG_PTR genuine_end = 0;
   PSECTION gen_sec = nullptr;
-  if (!is_thunk && pte_allows_shadow_redirect(as, pc)) {
+  BOOLEAN is_priv = FALSE;
+  ULONG64 cur_pa = 0;
+  BOOLEAN has_cow = FALSE;
+  BOOLEAN patched = FALSE;
+  UCHAR orig_win[48] = {};
+  UCHAR cur_win[48] = {};
+  ULONG win_rel = 0;
+  BOOLEAN wow64 = PspIsWow64Process(process);
+  if (!is_thunk && pte_allows_shadow_redirect(as, pc, &is_priv, &cur_pa)) {
+    if (is_priv && cur_pa) {
+      ULONG_PTR page = pc & ~(ULONG_PTR)(PAGE_SIZE - 1);
+      ULONG off = (ULONG)(pc & (PAGE_SIZE - 1));
+      ULONG win_start = off > 32u ? off - 32u : 0u;
+      ULONG win_end = off + 16u <= PAGE_SIZE ? off + 16u : PAGE_SIZE;
+      ULONG win_len = win_end - win_start;
+      if (shadow_cow_copy_window(as, page, win_start, win_len, orig_win)) {
+        has_cow = TRUE;
+        win_rel = off - win_start;
+        memcpy(cur_win, (const UCHAR *)HalPhysmap(cur_pa) + win_start, win_len);
+        ULONG avail = win_end - off;
+        ULONG cmp_len = avail < 5u ? avail : 5u;
+        UCHAR ibuf[16] = {};
+        memcpy(ibuf, cur_win + win_rel, avail);
+        X86Insn insn;
+        if (x86_decode(&insn, ibuf, pc, wow64 ? 0 : 1) && insn.len > 0 &&
+            insn.len <= avail) {
+          cmp_len = insn.len;
+        }
+        patched = memcmp(cur_win + win_rel, orig_win + win_rel, cmp_len) != 0;
+      }
+    }
     cached = shadow_table_lookup(as->ShadowTable, pc);
     if (!cached) {
       PMMVAD vad = MiFindVad(as, pc);
@@ -2571,6 +2986,18 @@ BOOLEAN MiUserShadowFault(PKTRAP_FRAME frame)
   }
   MiUnlockAddressSpace(as);
 
+  if (patched) {
+    if (emulate_shadow_patch(frame, pc, wow64)) {
+      if (gen_sec)
+        ObDereferenceObject(gen_sec);
+      return TRUE;
+    }
+    if (cur_win[win_rel] != orig_win[win_rel]) {
+      if (gen_sec)
+        ObDereferenceObject(gen_sec);
+      return FALSE;
+    }
+  }
   if (cached) {
     frame->Rip = cached;
     return TRUE;
@@ -2638,6 +3065,53 @@ BOOLEAN MiUserShadowFault(PKTRAP_FRAME frame)
     return TRUE;
   }
 
+  if (has_cow && win_rel > 0) {
+    ULONG max_back = win_rel < 32u ? win_rel : 32u;
+    for (ULONG k = 1u; k <= max_back; k++) {
+      ULONG exp_idx = win_rel - k;
+      if (cur_win[exp_idx] == orig_win[exp_idx])
+        continue;
+      ULONG_PTR exp_va = pc - k;
+      if (exp_va < genuine_base)
+        break;
+      MiLockAddressSpace(as);
+      ULONG_PTR exp_target = shadow_table_lookup(as->ShadowTable, exp_va);
+      MiUnlockAddressSpace(as);
+      if (exp_target) {
+        if (unwind_shadow_prologue(frame, orig_win + exp_idx, k, exp_va,
+                                   meta->IsWow64)) {
+          if (!try_register_backing_pdata(process, frame, mod, exp_target))
+            frame->Rip = exp_target;
+          shadow_lock_release(as);
+          ObDereferenceObject(gen_sec);
+          return TRUE;
+        }
+        continue;
+      }
+      ULONG exp_rva = (ULONG)(exp_va - genuine_base);
+      BOOLEAN is_fwd = FALSE;
+      for (ULONG j = 0; j < meta->Count; j++) {
+        if (meta->Entries[j].GenRva == exp_rva &&
+            meta->Entries[j].Kind == MI_SHADOW_KIND_FORWARDER) {
+          is_fwd = TRUE;
+          break;
+        }
+      }
+      if (is_fwd) {
+        KTRAP_FRAME saved = *frame;
+        if (unwind_shadow_prologue(frame, orig_win + exp_idx, k, exp_va,
+                                   meta->IsWow64)) {
+          if (resolve_meta_forwarder(process, frame, mod, meta, exp_rva)) {
+            shadow_lock_release(as);
+            ObDereferenceObject(gen_sec);
+            return TRUE;
+          }
+          *frame = saved;
+        }
+      }
+    }
+  }
+
   shadow_lock_release(as);
   ObDereferenceObject(gen_sec);
   return FALSE;
@@ -2658,6 +3132,7 @@ void MiUserShadowUnmap(PEPROCESS process, ULONG_PTR genuine_base)
       *link = drop->Next;
       backing_base = drop->BackingBase;
       shadow_table_remove_range(as, drop->GenuineBase, drop->GenuineEnd);
+      shadow_cow_remove_range(as, drop->GenuineBase, drop->GenuineEnd);
       break;
     }
   }
@@ -2913,6 +3388,7 @@ ULONG_PTR MiUserShadowGenuineToBacking(PEPROCESS process, ULONG_PTR va)
 
 void MiUserShadowDestroyAddressSpace(PMMADDRESS_SPACE as)
 {
+  shadow_cow_remove_range(as, 0, ~(ULONG_PTR)0);
   if (as->ShadowTable) {
     ExFreePool(as->ShadowTable);
     as->ShadowTable = nullptr;
@@ -2945,6 +3421,14 @@ NTSTATUS MiTryCreateShadowImageSection(PFILE_OBJECT file,
   (void)flags;
   *out = nullptr;
   return STATUS_NOT_SUPPORTED;
+}
+
+void MiUserShadowNoteCowPage(PMMADDRESS_SPACE as, ULONG_PTR page,
+                             ULONG64 orig_pa)
+{
+  (void)as;
+  (void)page;
+  (void)orig_pa;
 }
 
 BOOLEAN KiFastUserShadowFault(PKTRAP_FRAME frame)

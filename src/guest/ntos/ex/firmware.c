@@ -184,149 +184,107 @@ static EFI_VAR *variable_find(PCWSTR name, const GUID *guid)
     return nullptr;
 }
 
-/* ------------------------------------------------------------------ the non volatile part on the drive */
-
-/*
- * two slots, each a header and every non volatile variable, written alternately. the header holds a sequence
- * number and a crc, so a write cut short leaves the previous slot to be read.
- */
-#define NV_MAGIC 0x4946454Du /* "MEFI". */
-#define NV_VERSION 1
 #define NV_RECORD_HEADER 28
-
-typedef struct NV_HEADER {
-    ULONG Magic;
-    ULONG Version;
-    ULONG64 Sequence;
-    ULONG Length;
-    ULONG Crc;
-} NV_HEADER;
-
-#define NV_SLOT_BYTES (sizeof(NV_HEADER) + EFI_NV_CAPACITY)
-
-static ULONG64 g_nv_sequence;
 
 static ULONG crc32(ULONG crc, const UCHAR *p, SIZE_T size)
 {
-    static const ULONG nibble[16] = {0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4,
-                                     0x4db26158, 0x5005713c, 0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
-                                     0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c};
-    crc = ~crc;
-    while (size--) {
-        crc ^= *p++;
-        crc = nibble[crc & 15] ^ (crc >> 4);
-        crc = nibble[crc & 15] ^ (crc >> 4);
-    }
-    return ~crc;
-}
-
-static ULONG header_crc(const NV_HEADER *header, const UCHAR *payload)
-{
-    NV_HEADER copy = *header;
-    copy.Crc = 0;
-    return crc32(crc32(0, (const UCHAR *)&copy, sizeof(copy)), payload, header->Length);
-}
-
-static NTSTATUS nv_open(BOOLEAN create, PFILE_OBJECT *file)
-{
-    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\Windows\\System32\\config\\efivars.nvram");
-    OBJECT_ATTRIBUTES attributes;
-    InitializeObjectAttributes(&attributes, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
-    HANDLE handle;
-    IO_STATUS_BLOCK io;
-    NTSTATUS status = IopCreateFile(&handle, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, &attributes, &io,
-                                    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, create ? FILE_OPEN_IF : FILE_OPEN,
-                                    FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH,
-                                    KernelMode);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = ObReferenceHandle(handle, IoFileObjectTypeObject, KernelMode, (PVOID *)file, nullptr);
-    ZwClose(handle);
-    return status;
+  static const ULONG nibble[16] = {
+    0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac,
+    0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+    0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
+    0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
+  };
+  crc = ~crc;
+  while (size--) {
+    crc ^= *p++;
+    crc = nibble[crc & 15] ^ (crc >> 4);
+    crc = nibble[crc & 15] ^ (crc >> 4);
+  }
+  return ~crc;
 }
 
 static ULONG serialize(PUCHAR out)
 {
-    ULONG at = 0;
-    for (PLIST_ENTRY e = g_variables.Flink; e != &g_variables; e = e->Flink) {
-        EFI_VAR *var = CONTAINING_RECORD(e, EFI_VAR, Link);
-        if (var->HostMirrored || !(var->Attributes & EFI_VARIABLE_NON_VOLATILE))
-            continue;
-        ULONG name_bytes = (var->NameChars + 1) * sizeof(WCHAR);
-        if (out) {
-            memcpy(out + at, &var->Attributes, 4);
-            memcpy(out + at + 4, &name_bytes, 4);
-            memcpy(out + at + 8, &var->DataSize, 4);
-            memcpy(out + at + 12, &var->Guid, 16);
-            memcpy(out + at + NV_RECORD_HEADER, var->Name, name_bytes);
-            memset(out + at + NV_RECORD_HEADER + name_bytes, 0, align4(name_bytes) - name_bytes);
-            memcpy(out + at + NV_RECORD_HEADER + align4(name_bytes), var->Data, var->DataSize);
-            memset(out + at + NV_RECORD_HEADER + align4(name_bytes) + var->DataSize, 0,
-                   align4(var->DataSize) - var->DataSize);
-        }
-        at += NV_RECORD_HEADER + align4(name_bytes) + align4(var->DataSize);
+  ULONG at = 0;
+  for (PLIST_ENTRY e = g_variables.Flink; e != &g_variables; e = e->Flink) {
+    EFI_VAR *var = CONTAINING_RECORD(e, EFI_VAR, Link);
+    if (var->HostMirrored || !(var->Attributes & EFI_VARIABLE_NON_VOLATILE)) {
+      continue;
     }
-    return at;
+    ULONG name_bytes = (var->NameChars + 1) * sizeof(WCHAR);
+    if (out) {
+      memcpy(out + at, &var->Attributes, 4);
+      memcpy(out + at + 4, &name_bytes, 4);
+      memcpy(out + at + 8, &var->DataSize, 4);
+      memcpy(out + at + 12, &var->Guid, 16);
+      memcpy(out + at + NV_RECORD_HEADER, var->Name, name_bytes);
+      memset(out + at + NV_RECORD_HEADER + name_bytes, 0,
+             align4(name_bytes) - name_bytes);
+      memcpy(out + at + NV_RECORD_HEADER + align4(name_bytes), var->Data,
+             var->DataSize);
+      memset(out + at + NV_RECORD_HEADER + align4(name_bytes) + var->DataSize,
+             0, align4(var->DataSize) - var->DataSize);
+    }
+    at += NV_RECORD_HEADER + align4(name_bytes) + align4(var->DataSize);
+  }
+  return at;
 }
 
-/* writes every non volatile variable to the slot the newest write did not use. */
 static NTSTATUS nv_save(void)
 {
-    ULONG length = serialize(nullptr);
-    if (length > EFI_NV_CAPACITY)
-        return STATUS_DISK_FULL;
-    PUCHAR block = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(NV_HEADER) + length, KI_TAG('E', 'f', 'i', 'N'));
-    if (!block)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    serialize(block + sizeof(NV_HEADER));
-    NV_HEADER header = {NV_MAGIC, NV_VERSION, g_nv_sequence + 1, length, 0};
-    header.Crc = header_crc(&header, block + sizeof(NV_HEADER));
-    memcpy(block, &header, sizeof(header));
-    PFILE_OBJECT file;
-    NTSTATUS status = nv_open(TRUE, &file);
-    if (NT_SUCCESS(status)) {
-        IO_STACK_LOCATION params = {};
-        params.Parameters.Write.Length = sizeof(NV_HEADER) + length;
-        params.Parameters.Write.ByteOffset.QuadPart = (LONGLONG)((header.Sequence & 1) * NV_SLOT_BYTES);
-        IO_STATUS_BLOCK io = {};
-        status = IopSynchronousRequest(file, IRP_MJ_WRITE, 0, block, sizeof(NV_HEADER) + length, &params, &io);
-        if (NT_SUCCESS(status) && io.Information != sizeof(NV_HEADER) + length)
-            status = STATUS_DISK_FULL;
-        if (NT_SUCCESS(status))
-            status = IopSynchronousRequest(file, IRP_MJ_FLUSH_BUFFERS, 0, nullptr, 0, nullptr, nullptr);
-        ObDereferenceObject(file);
+  ULONG length = serialize(nullptr);
+  if (length > EFI_NV_CAPACITY) {
+    return STATUS_DISK_FULL;
+  }
+  PUCHAR block = nullptr;
+  if (length) {
+    block = ExAllocatePool2(POOL_FLAG_NON_PAGED, length,
+                            KI_TAG('E', 'f', 'i', 'N'));
+    if (!block) {
+      return STATUS_INSUFFICIENT_RESOURCES;
     }
+    serialize(block);
+  }
+  ULONG64 page_pa = MmAllocateContiguous(1);
+  if (!page_pa) {
+    if (block) {
+      ExFreePool(block);
+    }
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  PUCHAR page = HalPhysmap(page_pa);
+  NTSTATUS status = STATUS_SUCCESS;
+  if (!length) {
+    ULONG64 res = HalMimeHypercall(MIME_HC_EFI_NVRAM, MIME_EFI_NVRAM_WRITE,
+                                   page_pa, 0, 0, 0, 0, nullptr);
+    if (res != MIME_HC_STATUS_OK) {
+      status = STATUS_IO_DEVICE_ERROR;
+    }
+  }
+  else {
+    for (ULONG off = 0; off < length;) {
+      ULONG chunk = length - off;
+      if (chunk > MIME_PAGE_SIZE) {
+        chunk = (ULONG)MIME_PAGE_SIZE;
+      }
+      memcpy(page, block + off, chunk);
+      ULONG64 res = HalMimeHypercall(MIME_HC_EFI_NVRAM, MIME_EFI_NVRAM_WRITE,
+                                     page_pa, chunk, off, length, 0, nullptr);
+      if (res != MIME_HC_STATUS_OK) {
+        status = STATUS_IO_DEVICE_ERROR;
+        break;
+      }
+      off += chunk;
+    }
+  }
+  MmFreeContiguous(page_pa, 1);
+  if (block) {
     ExFreePool(block);
-    if (NT_SUCCESS(status))
-        g_nv_sequence = header.Sequence;
-    else
-        KiLogPrintf("firmware: variables not saved: %08x", status);
-    return status;
-}
-
-/* the newest slot that is whole, or nothing. */
-static PUCHAR nv_read_slot(PFILE_OBJECT file, ULONG64 file_size, ULONG slot, NV_HEADER *header)
-{
-    ULONG64 offset = (ULONG64)slot * NV_SLOT_BYTES;
-    ULONG got;
-    if (file_size < offset + sizeof(NV_HEADER) ||
-        !NT_SUCCESS(IoReadFileObject(file, header, sizeof(*header), offset, &got)) || got != sizeof(*header) ||
-        header->Magic != NV_MAGIC || header->Version != NV_VERSION || header->Length > EFI_NV_CAPACITY ||
-        file_size < offset + sizeof(NV_HEADER) + header->Length)
-        return nullptr;
-    PUCHAR payload = ExAllocatePool2(POOL_FLAG_NON_PAGED, header->Length + 1, KI_TAG('E', 'f', 'i', 'N'));
-    if (!payload)
-        return nullptr;
-    if (header->Length && (!NT_SUCCESS(IoReadFileObject(file, payload, header->Length, offset + sizeof(NV_HEADER), &got)) ||
-                           got != header->Length)) {
-        ExFreePool(payload);
-        return nullptr;
-    }
-    if (header_crc(header, payload) != header->Crc) {
-        ExFreePool(payload);
-        return nullptr;
-    }
-    return payload;
+  }
+  if (!NT_SUCCESS(status)) {
+    KiLogPrintf("firmware: variables not saved: %08x", status);
+  }
+  return status;
 }
 
 static BOOLEAN read_only(PCWSTR name, const GUID *guid);
@@ -376,35 +334,47 @@ static void nv_parse(const UCHAR *p, ULONG length)
 
 static void nv_load(void)
 {
-    PFILE_OBJECT file;
-    if (!NT_SUCCESS(nv_open(FALSE, &file)))
-        return;
-    ULONG64 size;
-    if (NT_SUCCESS(IoQueryFileSize(file, &size))) {
-        NV_HEADER best = {}, header;
-        PUCHAR payload = nullptr;
-        for (ULONG slot = 0; slot < 2; slot++) {
-            PUCHAR candidate = nv_read_slot(file, size, slot, &header);
-            if (!candidate)
-                continue;
-            if (!payload || header.Sequence > best.Sequence) {
-                if (payload)
-                    ExFreePool(payload);
-                payload = candidate;
-                best = header;
-            } else {
-                ExFreePool(candidate);
-            }
-        }
-        if (payload) {
-            nv_parse(payload, best.Length);
-            g_nv_sequence = best.Sequence;
-            ExFreePool(payload);
-        } else if (size) {
-            KiLogPrintf("firmware: the saved variables are damaged and left out");
-        }
+  ULONG64 page_pa = MmAllocateContiguous(1);
+  if (!page_pa) {
+    return;
+  }
+  PUCHAR page = HalPhysmap(page_pa);
+  ULONG64 total = 0;
+  ULONG64 res = HalMimeHypercall(MIME_HC_EFI_NVRAM, MIME_EFI_NVRAM_READ,
+                                 page_pa, MIME_PAGE_SIZE, 0, 0, 0, &total);
+  if (res != MIME_HC_STATUS_OK || !total || total > EFI_NV_CAPACITY) {
+    MmFreeContiguous(page_pa, 1);
+    return;
+  }
+  PUCHAR payload = ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)total + 1,
+                                   KI_TAG('E', 'f', 'i', 'N'));
+  if (!payload) {
+    MmFreeContiguous(page_pa, 1);
+    return;
+  }
+  ULONG first = total < MIME_PAGE_SIZE ? (ULONG)total : (ULONG)MIME_PAGE_SIZE;
+  memcpy(payload, page, first);
+  BOOLEAN ok = TRUE;
+  for (ULONG off = first; off < (ULONG)total;) {
+    ULONG chunk = (ULONG)total - off;
+    if (chunk > MIME_PAGE_SIZE) {
+      chunk = (ULONG)MIME_PAGE_SIZE;
     }
-    ObDereferenceObject(file);
+    ULONG64 got_total = 0;
+    res = HalMimeHypercall(MIME_HC_EFI_NVRAM, MIME_EFI_NVRAM_READ, page_pa,
+                           chunk, off, 0, 0, &got_total);
+    if (res != MIME_HC_STATUS_OK || got_total != total) {
+      ok = FALSE;
+      break;
+    }
+    memcpy(payload + off, page, chunk);
+    off += chunk;
+  }
+  MmFreeContiguous(page_pa, 1);
+  if (ok) {
+    nv_parse(payload, (ULONG)total);
+  }
+  ExFreePool(payload);
 }
 
 /* ------------------------------------------------------------------ the variable services */

@@ -318,6 +318,10 @@ typedef struct ETW_SESSION {
     ULONG LbrOptions;
     USHORT LbrEventCount;
     USHORT LbrEvents[4];
+    USHORT PmcEventCount;
+    ULONG PmcEvents[4];
+    USHORT PmcCounterCount;
+    ULONG PmcCounters[ETW_MAX_PMC_SOURCES];
     USHORT StackTraceCount;
     USHORT StackTraceIds[ETW_MAX_STACK_TRACE_IDS];
     SD_BLOB *SecurityDescriptor;
@@ -382,6 +386,34 @@ static ULONG g_eresource_contention = 1;
 static ULONG g_eresource_timeout = 1;
 static ULONG g_pmc_profile_count;
 static ULONG g_pmc_profile_sources[ETW_MAX_PMC_SOURCES];
+static volatile LONG g_syscall_pmc_active;
+static volatile LONG g_syscall_lbr_active;
+static ULONG64 g_pmc_dummy_state[8];
+static volatile LONG g_pmc_in_call[MAXIMUM_PROCESSORS];
+
+static void recompute_syscall_pmc_active(void)
+{
+  LONG pmc_active = 0;
+  LONG lbr_active = 0;
+  for (ULONG i = 0; i < ETW_MAX_LOGGERS; i++) {
+    ETW_SESSION *s = g_sessions[i];
+    if (!s || s->Stopping)
+      continue;
+    if (s->LbrEventCount)
+      lbr_active = 1;
+    if (!pmc_active && s->PmcCounterCount && s->PmcEventCount &&
+        ((s->GroupMasks[2] & 0x40u) || (s->EnableFlags & 0x80u))) {
+      for (ULONG j = 0; j < s->PmcEventCount; j++) {
+        if ((s->PmcEvents[j] & 0xFFFFu) == 0x0F33u) {
+          pmc_active = 1;
+          break;
+        }
+      }
+    }
+  }
+  __atomic_store_n(&g_syscall_pmc_active, pmc_active, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_syscall_lbr_active, lbr_active, __ATOMIC_RELEASE);
+}
 
 static const GUID g_system_trace_guid = {
   0x9e814aad, 0x3204, 0x11d2, {0x9a, 0x82, 0x00, 0x60, 0x08, 0xa8, 0x69, 0x39}
@@ -2001,6 +2033,7 @@ static NTSTATUS logger_control(ULONG code, PVOID in, ULONG in_len, PVOID out,
       }
       if (ext && ext->StackCaching)
         s->StackCaching = TRUE;
+      recompute_syscall_pmc_active();
     }
     else if (code == ETW_INCREMENT_TRACE_FILE) {
       flush(s);
@@ -2033,6 +2066,7 @@ static NTSTATUS logger_control(ULONG code, PVOID in, ULONG in_len, PVOID out,
       detach_consumers(s);
       close_log_file(s);
       g_sessions[s->Id] = nullptr;
+      recompute_syscall_pmc_active();
       while (!IsListEmpty(&s->Ready)) {
         ExFreePool(
             CONTAINING_RECORD(RemoveHeadList(&s->Ready), ETW_BUFFER, Link));
@@ -4337,6 +4371,11 @@ static ULONG etw_max_pmc_counter(void)
   return KiProcessorMaxPmcCounters();
 }
 
+#ifdef __x86_64__
+extern BOOLEAN KiQueryArchLbrCaps(PULONG depth_mask, PULONG caps_ebx);
+extern ULONG KiQueryAmdLbrV2Depth(void);
+#endif
+
 void EtwQueryLastBranchInfo(PULONG stack_size, PULONG supported_options)
 {
   ULONG depth = 0;
@@ -4345,39 +4384,21 @@ void EtwQueryLastBranchInfo(PULONG stack_size, PULONG supported_options)
   PKPRCB prcb = KeGetCurrentPrcb();
   UCHAR vendor = prcb ? prcb->CpuVendor : 0;
   if (vendor == 1) {
-    ULONG ext0[4] = {};
-    KiCpuid(0x80000000u, 0, ext0);
-    if (ext0[0] >= 0x80000022u) {
-      ULONG ext22[4] = {};
-      KiCpuid(0x80000022u, 0, ext22);
-      if (ext22[0] & 2u) {
-        depth = (ext22[1] >> 4) & 0x3Fu;
-        if (depth)
-          opts = 0x1FFu;
-      }
-    }
+    depth = KiQueryAmdLbrV2Depth();
+    if (depth)
+      opts = 0x1FFu;
   }
   else if (vendor == 2) {
-    ULONG leaf0[4] = {};
-    KiCpuid(0, 0, leaf0);
-    if (leaf0[0] >= 7u) {
-      ULONG leaf7[4] = {};
-      KiCpuid(7, 0, leaf7);
-      if (leaf7[3] & 0x80000u) {
-        ULONG leaf1c[4] = {};
-        KiCpuid(0x1Cu, 0, leaf1c);
-        ULONG bits = leaf1c[0] & 0xFFu;
-        if (bits) {
-          ULONG msb = 31u - (ULONG)__builtin_clz(bits);
-          ULONG caps = leaf1c[1];
-          depth = 8u * msb + 8u;
-          opts = ((caps & 1u) ? 0x3FFu : 0x3FCu) & 0x603u;
-          if (caps & 2u)
-            opts = (caps & 1u) ? 0x3FFu : 0x3FCu;
-          if (!(caps & 4u))
-            opts &= ~0x200u;
-        }
-      }
+    ULONG bits = 0;
+    ULONG caps = 0;
+    if (KiQueryArchLbrCaps(&bits, &caps) && bits) {
+      ULONG msb = 31u - (ULONG)__builtin_clz(bits);
+      depth = 8u * msb + 8u;
+      opts = ((caps & 1u) ? 0x3FFu : 0x3FCu) & 0x603u;
+      if (caps & 2u)
+        opts = (caps & 1u) ? 0x3FFu : 0x3FCu;
+      if (!(caps & 4u))
+        opts &= ~0x200u;
     }
     if (!depth && prcb && prcb->CpuType == 6) {
       UCHAR model = (UCHAR)(prcb->CpuStep >> 8);
@@ -4535,6 +4556,208 @@ ULONG EtwQueryPmcProfileSources(PULONG out_sources, ULONG cap)
   return count;
 }
 
+NTSTATUS EtwQueryPmcEvents(USHORT logger, PULONG out_events, ULONG cap,
+                           PULONG out_count)
+{
+  USHORT id = logger == 0xFFFF ? 0 : logger;
+  NTSTATUS status = STATUS_SUCCESS;
+  ULONG count = 0;
+
+  lock();
+  ETW_SESSION *s = session_by_id(id);
+  if (!s) {
+    status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+  }
+  else if (!control_allowed()) {
+    status = STATUS_ACCESS_DENIED;
+  }
+  else {
+    count = s->PmcEventCount;
+    if (count > cap)
+      status = STATUS_BUFFER_TOO_SMALL;
+    else if (count)
+      memcpy(out_events, s->PmcEvents, count * sizeof(ULONG));
+  }
+  unlock();
+  if (out_count)
+    *out_count = count;
+  return status;
+}
+
+NTSTATUS EtwQueryPmcCounters(USHORT logger, PULONG out_counters, ULONG cap,
+                             PULONG out_count)
+{
+  USHORT id = logger == 0xFFFF ? 0 : logger;
+  NTSTATUS status = STATUS_SUCCESS;
+  ULONG count = 0;
+
+  lock();
+  ETW_SESSION *s = session_by_id(id);
+  if (!s) {
+    status = STATUS_WMI_INSTANCE_NOT_FOUND_;
+  }
+  else if (!control_allowed()) {
+    status = STATUS_ACCESS_DENIED;
+  }
+  else {
+    count = s->PmcCounterCount;
+    if (count > cap)
+      status = STATUS_BUFFER_TOO_SMALL;
+    else if (count)
+      memcpy(out_counters, s->PmcCounters, count * sizeof(ULONG));
+  }
+  unlock();
+  if (out_count)
+    *out_count = count;
+  return status;
+}
+
+typedef struct _ETW_HAL_PRIVATE_DISPATCH {
+  ULONG Version;
+  PVOID Routines[162];
+} ETW_HAL_PRIVATE_DISPATCH;
+
+extern ETW_HAL_PRIVATE_DISPATCH HalPrivateDispatchTable;
+
+typedef void(NTAPI *ETW_HAL_COLLECT_PMC_COUNTERS)(PVOID pmc_state,
+                                                  PULONG64 counters);
+typedef BOOLEAN(NTAPI *ETW_HAL_CLEAR_LBR_STACK)(void);
+
+typedef struct __attribute__((packed)) _ETW_SYSCALL_PMC_BUFFER {
+  ULONG Marker;
+  USHORT Size;
+  USHORT HookId;
+  ULONG64 TimeStamp;
+  ULONG64 Counters[ETW_MAX_PMC_SOURCES];
+  PVOID SystemCallAddress;
+} ETW_SYSCALL_PMC_BUFFER;
+MIME_STATIC_ASSERT(
+  offsetof(ETW_SYSCALL_PMC_BUFFER, Counters) -
+    offsetof(ETW_SYSCALL_PMC_BUFFER, HookId) == 0x0Au,
+  "PMC HookId offset");
+
+static ETW_SYSCALL_PMC_BUFFER g_pmc_buffers[MAXIMUM_PROCESSORS];
+static PVOID g_etw_gen_ntos_code;
+
+static PVOID etw_genuine_ntos_code(void)
+{
+  PVOID cached = __atomic_load_n(&g_etw_gen_ntos_code, __ATOMIC_ACQUIRE);
+  if (cached)
+    return cached;
+  PVOID fn = MiKernelGenuineExport("KeSetEvent");
+  if (!fn)
+    fn = MiKernelGenuineExport("KeBugCheckEx");
+  if (!fn) {
+    PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
+    if (km && km->DllBase && km->SizeOfImage > 0x1000u)
+      fn = (PUCHAR)km->DllBase + 0x1000u;
+  }
+  if (fn)
+    __atomic_store_n(&g_etw_gen_ntos_code, fn, __ATOMIC_RELEASE);
+  return fn ? fn : (PVOID)EtwTraceSystemCallEnter;
+}
+
+static PVOID etw_hal_private_routine(ULONG slot, ULONG offset)
+{
+  PVOID gen_tbl = MiFindGenuineKernelExport("HalPrivateDispatchTable");
+  if (gen_tbl) {
+    PVOID gen_fn = __atomic_load_n(
+      (PVOID *)((PUCHAR)gen_tbl + offset), __ATOMIC_ACQUIRE);
+    PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
+    BOOLEAN in_gen = km && km->DllBase &&
+      (ULONG_PTR)gen_fn >= (ULONG_PTR)km->DllBase &&
+      (ULONG_PTR)gen_fn < (ULONG_PTR)km->DllBase + km->SizeOfImage;
+    if (gen_fn && !in_gen)
+      return gen_fn;
+  }
+  return __atomic_load_n(&HalPrivateDispatchTable.Routines[slot],
+                         __ATOMIC_ACQUIRE);
+}
+
+static void etw_clear_lbr_stack(void)
+{
+  MIME_STATIC_ASSERT(
+    offsetof(ETW_HAL_PRIVATE_DISPATCH, Routines[127]) == 0x400u,
+    "HalClearLastBranchRecordStack offset");
+  ETW_HAL_CLEAR_LBR_STACK clear =
+    (ETW_HAL_CLEAR_LBR_STACK)etw_hal_private_routine(127u, 0x400u);
+  if (clear)
+    clear();
+}
+
+BOOLEAN EtwSyscallPmcActive(void)
+{
+  return __atomic_load_n(&g_syscall_pmc_active, __ATOMIC_ACQUIRE) != 0 ||
+         __atomic_load_n(&g_syscall_lbr_active, __ATOMIC_ACQUIRE) != 0;
+}
+
+__attribute__((noinline))
+PVOID EtwTraceSystemCallEnter(PVOID genuine_routine, PVOID backing_routine)
+{
+  BOOLEAN pmc_active =
+    __atomic_load_n(&g_syscall_pmc_active, __ATOMIC_ACQUIRE) != 0;
+  BOOLEAN lbr_active =
+    __atomic_load_n(&g_syscall_lbr_active, __ATOMIC_ACQUIRE) != 0;
+  if (!pmc_active && !lbr_active)
+    return backing_routine;
+  ULONG cpu = KeGetCurrentProcessorNumber();
+  if (cpu >= MAXIMUM_PROCESSORS)
+    return backing_routine;
+  if (__atomic_exchange_n(&g_pmc_in_call[cpu], 1, __ATOMIC_ACQ_REL) != 0)
+    return backing_routine;
+
+  typedef struct __attribute__((aligned(8))) _ETW_SYSCALL_TRACE_FRAME {
+    ULONG64 HookId;
+    ULONG64 Magic;
+    PVOID KernelReturn;
+    ULONG64 Padding[8];
+    PVOID SystemCallSlot;
+  } ETW_SYSCALL_TRACE_FRAME;
+  MIME_STATIC_ASSERT(
+    offsetof(ETW_SYSCALL_TRACE_FRAME, HookId) == 0x00u, "HookId offset");
+  MIME_STATIC_ASSERT(
+    offsetof(ETW_SYSCALL_TRACE_FRAME, Magic) == 0x08u, "Magic offset");
+  MIME_STATIC_ASSERT(
+    offsetof(ETW_SYSCALL_TRACE_FRAME, KernelReturn) == 0x10u,
+    "KernelReturn offset");
+  MIME_STATIC_ASSERT(
+    offsetof(ETW_SYSCALL_TRACE_FRAME, SystemCallSlot) == 0x58u,
+    "SystemCallSlot offset");
+
+  PVOID initial = genuine_routine ? genuine_routine : backing_routine;
+  ETW_SYSCALL_TRACE_FRAME frame = {};
+  frame.HookId = 0x0F33ull;
+  frame.Magic = 0x00501802ull;
+  frame.KernelReturn = etw_genuine_ntos_code();
+  frame.SystemCallSlot = initial;
+
+  __asm__ volatile("" : "+m"(frame) : : "memory");
+  if (pmc_active) {
+    ETW_SYSCALL_PMC_BUFFER *buf = &g_pmc_buffers[cpu];
+    memset(buf, 0, sizeof(*buf));
+    buf->Marker = 0xC0110002u;
+    buf->Size = (USHORT)sizeof(*buf);
+    buf->HookId = 0x0F33u;
+    buf->TimeStamp = qpc();
+    buf->SystemCallAddress = initial;
+    ETW_HAL_COLLECT_PMC_COUNTERS collect =
+      (ETW_HAL_COLLECT_PMC_COUNTERS)etw_hal_private_routine(72u, 0x248u);
+    if (collect)
+      collect(g_pmc_dummy_state, buf->Counters);
+  }
+  if (lbr_active)
+    etw_clear_lbr_stack();
+  __asm__ volatile("" : "+m"(frame) : : "memory");
+
+  PVOID after = frame.SystemCallSlot;
+  __atomic_store_n(&g_pmc_in_call[cpu], 0, __ATOMIC_RELEASE);
+  if (after && after != initial) {
+    ULONG_PTR mapped = MiSystemImageCallTarget((ULONG_PTR)after);
+    return mapped ? (PVOID)mapped : after;
+  }
+  return backing_routine;
+}
+
 NTSTATUS EtwQueryLoggerSecurity(USHORT logger, ULONG sec_info, PVOID out,
                                 PULONG length)
 {
@@ -4645,6 +4868,7 @@ NTSTATUS EtwSetPerformanceTraceInformation(PVOID info, ULONG length)
     else {
       memcpy(s->GroupMasks, masks, sizeof(masks));
       s->EnableFlags = masks[0];
+      recompute_syscall_pmc_active();
       status = STATUS_SUCCESS;
     }
     unlock();
@@ -4702,7 +4926,20 @@ NTSTATUS EtwSetPerformanceTraceInformation(PVOID info, ULONG length)
       return status;
     ULONG count = rem >> 2;
     ULONG lbr_ev[4] = {};
+    ULONG pmc_ev[4] = {};
+    ULONG pmc_cnt[ETW_MAX_PMC_SOURCES] = {};
     USHORT stack_ids[ETW_MAX_STACK_TRACE_IDS];
+    if (sub_class == 14 && count && count <= 4) {
+      status = KiCopyFromUser(pmc_ev, (PUCHAR)info + 16, count * sizeof(ULONG));
+      if (!NT_SUCCESS(status))
+        return status;
+    }
+    if (sub_class == 15 && count && count <= ETW_MAX_PMC_SOURCES) {
+      status = KiCopyFromUser(pmc_cnt, (PUCHAR)info + 16,
+                              count * sizeof(ULONG));
+      if (!NT_SUCCESS(status))
+        return status;
+    }
     if (sub_class == 20 && count && count <= 4) {
       status = KiCopyFromUser(lbr_ev, (PUCHAR)info + 16, count * sizeof(ULONG));
       if (!NT_SUCCESS(status))
@@ -4719,6 +4956,7 @@ NTSTATUS EtwSetPerformanceTraceInformation(PVOID info, ULONG length)
     }
     USHORT id = perf_logger_id(get64(hdr, 8));
 
+    BOOLEAN clear_lbr = FALSE;
     lock();
     ETW_SESSION *s = session_by_id(id);
     if (!s) {
@@ -4739,13 +4977,29 @@ NTSTATUS EtwSetPerformanceTraceInformation(PVOID info, ULONG length)
       }
     }
     else if (sub_class == 14) {
-      status = (count && count <= 4) ? STATUS_SUCCESS
-                                     : STATUS_INVALID_PARAMETER;
+      if (count && count <= 4) {
+        s->PmcEventCount = (USHORT)count;
+        memcpy(s->PmcEvents, pmc_ev, count * sizeof(ULONG));
+        recompute_syscall_pmc_active();
+        status = STATUS_SUCCESS;
+      }
+      else {
+        status = STATUS_INVALID_PARAMETER;
+      }
     }
     else if (sub_class == 15) {
       ULONG max_pmc = etw_max_pmc_counter();
-      status = (count && count <= max_pmc) ? STATUS_SUCCESS
-                                           : STATUS_INVALID_PARAMETER;
+      if (max_pmc > ETW_MAX_PMC_SOURCES)
+        max_pmc = ETW_MAX_PMC_SOURCES;
+      if (count && count <= max_pmc) {
+        s->PmcCounterCount = (USHORT)count;
+        memcpy(s->PmcCounters, pmc_cnt, count * sizeof(ULONG));
+        recompute_syscall_pmc_active();
+        status = STATUS_SUCCESS;
+      }
+      else {
+        status = STATUS_INVALID_PARAMETER;
+      }
     }
     else if (sub_class == 20) {
       ULONG lbr_opts = 0;
@@ -4760,6 +5014,8 @@ NTSTATUS EtwSetPerformanceTraceInformation(PVOID info, ULONG length)
         for (ULONG i = 0; i < count; i++)
           s->LbrEvents[i] = (USHORT)lbr_ev[i];
         s->LbrEventCount = (USHORT)count;
+        recompute_syscall_pmc_active();
+        clear_lbr = count > 0;
         status = STATUS_SUCCESS;
       }
     }
@@ -4767,6 +5023,8 @@ NTSTATUS EtwSetPerformanceTraceInformation(PVOID info, ULONG length)
       status = STATUS_INVALID_PARAMETER;
     }
     unlock();
+    if (clear_lbr)
+      etw_clear_lbr_stack();
     return status;
   }
   case 7: {
@@ -4936,6 +5194,7 @@ NTSTATUS EtwSetPerformanceTraceInformation(PVOID info, ULONG length)
       return status;
     USHORT id = perf_logger_id(get64(buf, 8));
 
+    BOOLEAN clear_lbr = FALSE;
     lock();
     ETW_SESSION *s = session_by_id(id);
     if (!s) {
@@ -4956,6 +5215,7 @@ NTSTATUS EtwSetPerformanceTraceInformation(PVOID info, ULONG length)
       }
       else {
         s->LbrOptions = opts;
+        clear_lbr = opts != 0;
         status = STATUS_SUCCESS;
       }
     }
@@ -4963,6 +5223,8 @@ NTSTATUS EtwSetPerformanceTraceInformation(PVOID info, ULONG length)
       status = STATUS_DRIVER_UNABLE_TO_LOAD_;
     }
     unlock();
+    if (clear_lbr)
+      etw_clear_lbr_stack();
     return status;
   }
   case 25: {
