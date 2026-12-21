@@ -37,6 +37,7 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
             --no-install-recommends "${pkgs[@]}"
           id=$(dpkg-query -W -f='${Package}=${Version}\n' "${pkgs[@]}" \
+            libc6-dev linux-libc-dev 'libstdc++-*-dev' 'libclang-common-*-dev' \
             | sha256sum | cut -c 1-16)
           echo "key=build-v3-${id}-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
           echo "prefix=build-v3-${id}-" >> "$GITHUB_OUTPUT"
