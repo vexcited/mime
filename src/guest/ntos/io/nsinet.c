@@ -1689,6 +1689,53 @@ static NTSTATUS neighbor_get(
   return STATUS_NSI_NOT_FOUND;
 }
 
+typedef struct _NSI_PROBE_BUF {
+  MimeNetAddr Target;
+  MimeNetAddr Local;
+  UCHAR Payload;
+} NSI_PROBE_BUF;
+
+static void probe_neighbor_host(const NSI_NET *net, const NSI_IF *a,
+                                ULONG family, const UCHAR *addr, ULONG len)
+{
+  if (!a || a->Loopback || !addr)
+    return;
+  NSI_PROBE_BUF *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p),
+                                     KI_TAG('N', 's', 'i', 'P'));
+  if (!p)
+    return;
+  ULONG off = family == NSI_AF_INET ? 2u : 6u;
+  p->Target.family = (USHORT)family;
+  p->Target.data[0] = 0u;
+  p->Target.data[1] = 9u;
+  memcpy(p->Target.data + off, addr, len);
+
+  BOOLEAN has_local = FALSE;
+  for (ULONG i = 0; i < net->AddressCount; i++) {
+    const NSI_ADDRESS *e = &net->Addresses[i];
+    if (&net->Ifs[e->If] == a && e->Family == family) {
+      p->Local.family = (USHORT)family;
+      memcpy(p->Local.data + off, e->Bytes, len);
+      has_local = TRUE;
+      break;
+    }
+  }
+
+  ULONG64 sock = 0;
+  ULONG64 hc = HalHypercallUnlocked(MIME_HC_NET_SOCKET, family, 2u, 17u,
+                                    0, 0, 0, &sock);
+  if (hc == MIME_HC_STATUS_OK && sock) {
+    if (has_local) {
+      HalHypercallUnlocked(MIME_HC_NET_BIND, sock, HalPhysicalOf(&p->Local), 0,
+                           0, 0, 0, nullptr);
+    }
+    HalHypercallUnlocked(MIME_HC_NET_SEND, sock, HalPhysicalOf(&p->Payload), 1,
+                         0, HalPhysicalOf(&p->Target), 0, nullptr);
+    HalHypercallUnlocked(MIME_HC_NET_CLOSE, sock, 0, 0, 0, 0, 0, nullptr);
+  }
+  ExFreePool(p);
+}
+
 static NTSTATUS resolve_neighbor(
   const NSI_NET *net, ULONG module, ULONG table, const UCHAR *key, PUCHAR rw,
   PUCHAR dynamic, PUCHAR fixed)
@@ -1709,20 +1756,44 @@ static NTSTATUS resolve_neighbor(
       return STATUS_SUCCESS;
     }
   }
-  put32(fixed, 0, a->Index);
-  put32(dynamic, 12, 1);
   for (ULONG i = 0; i < net->AddressCount; i++) {
     const NSI_ADDRESS *e = &net->Addresses[i];
     if (&net->Ifs[e->If] != a || e->Family != family ||
         memcmp(e->Bytes, key + 16, len)) {
       continue;
     }
+    put32(fixed, 0, a->Index);
+    put32(dynamic, 12, 1);
     USHORT mac_len = (USHORT)a->MacLength;
     memcpy(rw, a->Mac, a->MacLength);
     put32(dynamic, 0, 6);
     memcpy(dynamic + 10, &mac_len, sizeof(mac_len));
     return STATUS_SUCCESS;
   }
+  if (!a->Loopback) {
+    probe_neighbor_host(net, a, family, key + 16, len);
+    for (int attempt = 0; attempt < 2; attempt++) {
+      LARGE_INTEGER delay = {.QuadPart = -350000LL};
+      KeDelayExecutionThread(KernelMode, FALSE, &delay);
+      const NSI_NET *fresh = NsiNetCurrent(TRUE, module);
+      if (!fresh)
+        break;
+      net = fresh;
+      a = if_by_luid(net, luid);
+      if (!a)
+        return STATUS_NSI_NOT_FOUND;
+      for (ULONG i = 0; i < g_neighbor_count; i++) {
+        const NSI_NEIGHBOR *nb = &g_neighbors[i];
+        if (&net->Ifs[nb->If] == a && nb->Family == family &&
+            !memcmp(nb->Bytes, key + 16, len)) {
+          neighbor_fill(net, nb, nullptr, rw, dynamic, fixed);
+          return STATUS_SUCCESS;
+        }
+      }
+    }
+  }
+  put32(fixed, 0, a->Index);
+  put32(dynamic, 12, 1);
   dynamic[9] = 1;
   return STATUS_SUCCESS;
 }

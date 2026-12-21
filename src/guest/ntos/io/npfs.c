@@ -953,6 +953,8 @@ static NTSTATUS NTAPI np_cleanup(PDEVICE_OBJECT device, PIRP irp)
                 fail_all(&in->ToServer.Readers, STATUS_PIPE_BROKEN);
         }
         release_instance(in);
+    } else if (file->FsContext && file->FsContext2 == END_ROOT) {
+        ExFreePool(file->FsContext);
     }
     file->FsContext = nullptr;
     unlock();
@@ -988,7 +990,8 @@ static NTSTATUS NTAPI np_query(PDEVICE_OBJECT device, PIRP irp)
     PFILE_OBJECT file = stack->FileObject;
     PVOID buf = irp->AssociatedIrp.SystemBuffer;
     ULONG length = stack->Parameters.QueryFile.Length;
-    NP_INSTANCE *in = file->FsContext;
+    NP_INSTANCE *in =
+      file->FsContext2 == END_ROOT ? nullptr : file->FsContext;
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     ULONG_PTR info = 0;
     lock();
@@ -1056,7 +1059,10 @@ static NTSTATUS NTAPI np_query(PDEVICE_OBJECT device, PIRP irp)
             FILE_STANDARD_INFORMATION *s = buf;
             memset(s, 0, sizeof(*s));
             s->NumberOfLinks = 1;
-            if (in) {
+            if (file->FsContext2 == END_ROOT) {
+                s->Directory = TRUE;
+            }
+            else if (in) {
                 s->EndOfFile.QuadPart = read_queue(in, file)->Bytes;
                 s->AllocationSize.QuadPart = in->Pipe->InQuota + in->Pipe->OutQuota;
             }
@@ -1075,7 +1081,8 @@ static NTSTATUS NTAPI np_set(PDEVICE_OBJECT device, PIRP irp)
 {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
     PFILE_OBJECT file = stack->FileObject;
-    NP_INSTANCE *in = file->FsContext;
+    NP_INSTANCE *in =
+      file->FsContext2 == END_ROOT ? nullptr : file->FsContext;
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     lock();
     if (stack->Parameters.SetFile.FileInformationClass == FilePipeInformation) {
@@ -1096,6 +1103,267 @@ static NTSTATUS NTAPI np_set(PDEVICE_OBJECT device, PIRP irp)
     return complete_irp(irp, status, 0);
 }
 
+typedef struct NP_ROOT_DIR {
+  ULONG Index;
+  BOOLEAN Queried;
+  ULONG PatternChars;
+  WCHAR Pattern[260];
+} NP_ROOT_DIR;
+
+static BOOLEAN np_name_matches(
+  const WCHAR *pat, ULONG plen, const WCHAR *name, ULONG nlen)
+{
+  ULONG p = 0;
+  ULONG n = 0;
+  ULONG star_p = (ULONG)-1;
+  ULONG star_n = 0;
+
+  while (n < nlen) {
+    if (p < plen) {
+      WCHAR c = pat[p];
+      if (c == L'*' || c == L'<') {
+        star_p = p++;
+        star_n = n;
+        continue;
+      }
+      if (c == L'?' || c == L'>' || (c == L'"' && name[n] == L'.') ||
+          RtlUpcaseUnicodeChar(c) == RtlUpcaseUnicodeChar(name[n])) {
+        p++;
+        n++;
+        continue;
+      }
+    }
+    if (star_p != (ULONG)-1) {
+      p = star_p + 1;
+      n = ++star_n;
+      continue;
+    }
+    return FALSE;
+  }
+
+  while (p < plen &&
+         (pat[p] == L'*' || pat[p] == L'<' || pat[p] == L'>' ||
+          pat[p] == L'"' ||
+          (pat[p] == L'.' && p + 1 < plen &&
+           (pat[p + 1] == L'*' || pat[p + 1] == L'<')))) {
+    p++;
+  }
+  return p == plen;
+}
+
+static ULONG np_dir_entry_size(
+  FILE_INFORMATION_CLASS klass, ULONG name_bytes)
+{
+  ULONG base;
+  switch (klass) {
+    case FileDirectoryInformation:
+      base = (ULONG)offsetof(FILE_DIRECTORY_INFORMATION, FileName);
+      break;
+    case FileFullDirectoryInformation:
+      base = (ULONG)offsetof(FILE_FULL_DIR_INFORMATION, FileName);
+      break;
+    case FileIdFullDirectoryInformation:
+      base = (ULONG)offsetof(FILE_ID_FULL_DIR_INFORMATION, FileName);
+      break;
+    case FileBothDirectoryInformation:
+      base = (ULONG)offsetof(FILE_BOTH_DIR_INFORMATION, FileName);
+      break;
+    case FileIdBothDirectoryInformation:
+      base = (ULONG)offsetof(FILE_ID_BOTH_DIR_INFORMATION, FileName);
+      break;
+    case FileNamesInformation:
+      base = (ULONG)offsetof(FILE_NAMES_INFORMATION, FileName);
+      break;
+    default:
+      return 0;
+  }
+  return base + name_bytes;
+}
+
+static void np_write_dir_entry(
+  PUCHAR out, FILE_INFORMATION_CLASS klass, const NP_PIPE *pipe, ULONG index)
+{
+  ULONG name_bytes = pipe->Name.Length;
+  memset(out, 0, np_dir_entry_size(klass, 0));
+
+  if (klass == FileNamesInformation) {
+    PFILE_NAMES_INFORMATION n = (PFILE_NAMES_INFORMATION)out;
+    n->FileIndex = index;
+    n->FileNameLength = name_bytes;
+    memcpy(n->FileName, pipe->Name.Buffer, name_bytes);
+    return;
+  }
+
+  PFILE_DIRECTORY_INFORMATION d = (PFILE_DIRECTORY_INFORMATION)out;
+  d->FileIndex = index;
+  d->EndOfFile.QuadPart = (LONGLONG)pipe->Instances;
+  d->AllocationSize.QuadPart = (LONGLONG)(LONG)pipe->MaxInstances;
+  d->FileAttributes = FILE_ATTRIBUTE_NORMAL;
+  d->FileNameLength = name_bytes;
+
+  switch (klass) {
+    case FileDirectoryInformation:
+      memcpy(d->FileName, pipe->Name.Buffer, name_bytes);
+      break;
+    case FileFullDirectoryInformation:
+      memcpy(
+        ((PFILE_FULL_DIR_INFORMATION)out)->FileName,
+        pipe->Name.Buffer, name_bytes);
+      break;
+    case FileIdFullDirectoryInformation:
+      ((PFILE_ID_FULL_DIR_INFORMATION)out)->FileId.QuadPart =
+        (LONGLONG)(ULONG_PTR)pipe;
+      memcpy(
+        ((PFILE_ID_FULL_DIR_INFORMATION)out)->FileName,
+        pipe->Name.Buffer, name_bytes);
+      break;
+    case FileBothDirectoryInformation:
+      memcpy(
+        ((PFILE_BOTH_DIR_INFORMATION)out)->FileName,
+        pipe->Name.Buffer, name_bytes);
+      break;
+    case FileIdBothDirectoryInformation:
+      ((PFILE_ID_BOTH_DIR_INFORMATION)out)->FileId.QuadPart =
+        (LONGLONG)(ULONG_PTR)pipe;
+      memcpy(
+        ((PFILE_ID_BOTH_DIR_INFORMATION)out)->FileName,
+        pipe->Name.Buffer, name_bytes);
+      break;
+    default:
+      break;
+  }
+}
+
+static NTSTATUS NTAPI np_directory(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  PFILE_OBJECT file = stack->FileObject;
+
+  if (stack->MinorFunction != IRP_MN_QUERY_DIRECTORY) {
+    return complete_irp(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+  }
+  if (file->FsContext2 != END_ROOT) {
+    return complete_irp(irp, STATUS_INVALID_PARAMETER, 0);
+  }
+
+  FILE_INFORMATION_CLASS klass =
+    stack->Parameters.QueryDirectory.FileInformationClass;
+  ULONG base_size = np_dir_entry_size(klass, 0);
+  if (!base_size) {
+    return complete_irp(irp, STATUS_INVALID_INFO_CLASS, 0);
+  }
+
+  PUCHAR out = irp->UserBuffer
+    ? (PUCHAR)irp->UserBuffer
+    : (PUCHAR)irp->AssociatedIrp.SystemBuffer;
+  ULONG length = stack->Parameters.QueryDirectory.Length;
+  if (!out || length < base_size) {
+    return complete_irp(irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+  }
+
+  lock();
+  NP_ROOT_DIR *dir = (NP_ROOT_DIR *)file->FsContext;
+  if (!dir) {
+    dir = ExAllocatePool2(
+      POOL_FLAG_NON_PAGED, sizeof(*dir), KI_TAG('N', 'p', 'D', 'r'));
+    if (!dir) {
+      unlock();
+      return complete_irp(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+    }
+    memset(dir, 0, sizeof(*dir));
+    file->FsContext = dir;
+  }
+
+  BOOLEAN first_query = !dir->Queried;
+  if (first_query || (stack->Flags & SL_RESTART_SCAN)) {
+    dir->Index = 0;
+  }
+  if (stack->Flags & SL_INDEX_SPECIFIED) {
+    dir->Index = stack->Parameters.QueryDirectory.FileIndex;
+  }
+
+  PUNICODE_STRING pattern = stack->Parameters.QueryDirectory.FileName;
+  if (pattern && pattern->Length) {
+    const WCHAR *src = pattern->Buffer;
+    ULONG n = pattern->Length / sizeof(WCHAR);
+    while (n && *src == L'\\') {
+      src++;
+      n--;
+    }
+    if (n > RTL_NUMBER_OF(dir->Pattern)) {
+      n = RTL_NUMBER_OF(dir->Pattern);
+    }
+    if (n) {
+      memcpy(dir->Pattern, src, n * sizeof(WCHAR));
+      dir->PatternChars = n;
+    }
+    else {
+      dir->Pattern[0] = L'*';
+      dir->PatternChars = 1;
+    }
+  }
+  else if (first_query) {
+    dir->Pattern[0] = L'*';
+    dir->PatternChars = 1;
+  }
+  dir->Queried = TRUE;
+
+  ULONG used = 0;
+  ULONG last = (ULONG)-1;
+  ULONG count = 0;
+  ULONG cur = 0;
+  BOOLEAN single = (stack->Flags & SL_RETURN_SINGLE_ENTRY) != 0;
+  NTSTATUS status = STATUS_SUCCESS;
+
+  for (PLIST_ENTRY l = g_pipes.Flink; l != &g_pipes; l = l->Flink) {
+    NP_PIPE *p = CONTAINING_RECORD(l, NP_PIPE, Links);
+    if (!p->Name.Length) {
+      continue;
+    }
+    if (cur < dir->Index) {
+      cur++;
+      continue;
+    }
+
+    ULONG nchars = p->Name.Length / sizeof(WCHAR);
+    if (!np_name_matches(
+          dir->Pattern, dir->PatternChars, p->Name.Buffer, nchars)) {
+      cur++;
+      dir->Index = cur;
+      continue;
+    }
+
+    ULONG size = np_dir_entry_size(klass, p->Name.Length);
+    ULONG aligned = (used + 7u) & ~7u;
+    if (aligned + size > length) {
+      if (count == 0) {
+        status = STATUS_BUFFER_OVERFLOW;
+      }
+      break;
+    }
+
+    if (last != (ULONG)-1) {
+      *(PULONG)(out + last) = aligned - last;
+    }
+    np_write_dir_entry(out + aligned, klass, p, cur);
+    last = aligned;
+    used = aligned + size;
+    count++;
+    cur++;
+    dir->Index = cur;
+    if (single) {
+      break;
+    }
+  }
+
+  unlock();
+  if (count == 0 && status == STATUS_SUCCESS) {
+    status = first_query ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
+  }
+  return complete_irp(irp, status, used);
+}
+
 static NTSTATUS NTAPI NpfsDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 {
     driver->MajorFunction[IRP_MJ_CREATE] = np_create;
@@ -1104,6 +1372,7 @@ static NTSTATUS NTAPI NpfsDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING reg
     driver->MajorFunction[IRP_MJ_CLOSE] = np_close;
     driver->MajorFunction[IRP_MJ_QUERY_INFORMATION] = np_query;
     driver->MajorFunction[IRP_MJ_SET_INFORMATION] = np_set;
+    driver->MajorFunction[IRP_MJ_DIRECTORY_CONTROL] = np_directory;
     driver->MajorFunction[IRP_MJ_QUERY_SECURITY] = np_query_security;
     driver->MajorFunction[IRP_MJ_SET_SECURITY] = np_set_security;
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Device\\NamedPipe");
@@ -1252,12 +1521,18 @@ NTSTATUS NpfsReadWrite(PFILE_OBJECT file, BOOLEAN write, HANDLE event, PVOID apc
         }
     }
     lock();
-    NP_INSTANCE *in = file->FsContext;
-    if (!in || file->FsContext2 == END_ROOT) {
+    if (file->FsContext2 == END_ROOT) {
         unlock();
         if (copy)
             ExFreePool(copy);
-        return call_done(&call, in ? STATUS_INVALID_PARAMETER : STATUS_PIPE_DISCONNECTED, 0);
+        return call_done(&call, STATUS_INVALID_PARAMETER, 0);
+    }
+    NP_INSTANCE *in = file->FsContext;
+    if (!in) {
+        unlock();
+        if (copy)
+            ExFreePool(copy);
+        return call_done(&call, STATUS_PIPE_DISCONNECTED, 0);
     }
     BOOLEAN server = file->FsContext2 == END_SERVER;
     if (write) {
@@ -1571,10 +1846,14 @@ NTSTATUS NpfsFsControl(PFILE_OBJECT file, HANDLE event, PVOID apc_routine, PVOID
         return immediate(r, status, 0);
     }
     lock();
-    NP_INSTANCE *in = file->FsContext;
-    if (!in || file->FsContext2 == END_ROOT) {
+    if (file->FsContext2 == END_ROOT) {
         unlock();
-        return immediate(r, in ? STATUS_INVALID_PARAMETER : STATUS_PIPE_DISCONNECTED, 0);
+        return immediate(r, STATUS_INVALID_PARAMETER, 0);
+    }
+    NP_INSTANCE *in = file->FsContext;
+    if (!in) {
+        unlock();
+        return immediate(r, STATUS_PIPE_DISCONNECTED, 0);
     }
     switch (code) {
     case FSCTL_PIPE_LISTEN:
@@ -1689,7 +1968,8 @@ NTSTATUS NpfsCancel(PFILE_OBJECT file, PEPROCESS process, BOOLEAN one, PVOID apc
       return ms_cancel(file, process, one, apc_context);
     NTSTATUS found = STATUS_NOT_FOUND;
     lock();
-    NP_INSTANCE *in = file->FsContext;
+    NP_INSTANCE *in =
+      file->FsContext2 == END_ROOT ? nullptr : file->FsContext;
     if (in) {
         LIST_ENTRY *lists[3] = {&in->ToServer.Readers, &in->ToClient.Readers, &in->Listeners};
         for (int i = 0; i < 3; i++) {

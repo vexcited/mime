@@ -49,15 +49,51 @@ static void drive_pnp_register(ULONG letter, const MimeFsDrive *drive,
 {
   if (!g_pnp_ready || g_pnp_registered[letter])
     return;
+  UCHAR bus_type = 0;
+  if (drive->has_drive) {
+    bus_type = drive->drive.bus_type;
+    if (!bus_type)
+      bus_type = drive->drive.is_nvme ? 0x11u : 0x0Bu;
+  }
+  else if (drive->flags & MIME_FS_DRIVE_REMOVABLE) {
+    bus_type = 0x07u;
+  }
+  BOOLEAN is_usb = (bus_type == 0x07u);
+  BOOLEAN is_sd = (bus_type == 0x0Cu || bus_type == 0x0Du);
+  BOOLEAN is_nvme = !is_usb && !is_sd &&
+                    ((drive->has_drive && drive->drive.is_nvme != 0) ||
+                     bus_type == 0x11u);
+
   PCWSTR parent = L"ACPI\\PNP0A08\\0";
   WCHAR prefix[32] = {};
 #if !defined(__aarch64__)
   const IOP_PCI_DEVICE *list = nullptr;
   ULONG pcnt = IopPciDevices(&list);
   const IOP_PCI_DEVICE *ctrl = nullptr;
-  for (ULONG i = 0; i < pcnt && (!ctrl || ctrl->Subclass != 0x08); i++) {
-    if (list[i].Class == 0x01 && (!ctrl || list[i].Subclass == 0x08))
-      ctrl = &list[i];
+  if (is_usb) {
+    for (ULONG i = 0; i < pcnt; i++) {
+      if (list[i].Class == 0x0C && list[i].Subclass == 0x03) {
+        if (!ctrl || list[i].Interface == 0x30)
+          ctrl = &list[i];
+        if (ctrl->Interface == 0x30)
+          break;
+      }
+    }
+  }
+  else if (is_sd) {
+    for (ULONG i = 0; i < pcnt; i++) {
+      if (list[i].Class == 0x08 && list[i].Subclass == 0x05) {
+        ctrl = &list[i];
+        break;
+      }
+    }
+  }
+  else {
+    UCHAR want_sub = is_nvme ? 0x08u : 0x06u;
+    for (ULONG i = 0; i < pcnt && (!ctrl || ctrl->Subclass != want_sub); i++) {
+      if (list[i].Class == 0x01 && (!ctrl || list[i].Subclass == want_sub))
+        ctrl = &list[i];
+    }
   }
   if (ctrl) {
     parent = ctrl->Instance;
@@ -80,9 +116,18 @@ static void drive_pnp_register(ULONG letter, const MimeFsDrive *drive,
   PCWSTR vol_parent = parent;
   if (!cd) {
     const MimeBootDrive *ed = &drive->drive;
-    BOOLEAN is_nvme = drive->has_drive && ed->is_nvme != 0;
-    PCWSTR ven = is_nvme ? L"NVMe" : L"ATA";
-    PCWSTR ven8 = is_nvme ? L"NVMe____" : L"ATA_____";
+    PCWSTR bus_enum = is_usb ? L"USBSTOR" : is_sd ? L"SD" : L"SCSI";
+    PCWSTR ven = is_usb ? L"USB"
+               : is_sd ? (bus_type == 0x0Cu ? L"SD" : L"MMC")
+               : is_nvme ? L"NVMe"
+               : (bus_type == 0x01u ? L"SCSI" : L"ATA");
+    PCWSTR ven8 = is_usb ? L"USB_____"
+                : is_sd ? (bus_type == 0x0Cu ? L"SD______" : L"MMC_____")
+                : is_nvme ? L"NVMe____"
+                : (bus_type == 0x01u ? L"SCSI____" : L"ATA_____");
+    PCWSTR compat = is_usb ? L"USBSTOR\\Disk\0USBSTOR\\RAW\0"
+                  : is_sd ? L"SD\\Disk\0SD\\RAW\0"
+                          : L"SCSI\\Disk\0SCSI\\RAW\0";
     WCHAR friendly[64] = {}, prod[24] = {}, rev4[8] = {};
     if (drive->has_drive) {
       widen_ascii(friendly, RTL_NUMBER_OF(friendly), ed->model);
@@ -100,27 +145,39 @@ static void drive_pnp_register(ULONG letter, const MimeFsDrive *drive,
     prod16[16] = 0;
     WCHAR rev1[2] = {rev4[0], 0};
     _snwprintf(g_pnp_disk[letter], RTL_NUMBER_OF(g_pnp_disk[letter]) - 1,
-               L"SCSI\\Disk&Ven_%ls&Prod_%ls\\%ls&%06X", ven, prod, prefix,
-               letter);
+               L"%ls\\Disk&Ven_%ls&Prod_%ls\\%ls&%06X", bus_enum, ven, prod,
+               prefix, letter);
     WCHAR hwids[512] = {};
     ULONG at = 0;
     if (rev4[0]) {
       at += (ULONG)_snwprintf(hwids + at, RTL_NUMBER_OF(hwids) - at - 2,
-                              L"SCSI\\Disk%ls%ls%ls", ven8, prod16, rev4) + 1;
+                              L"%ls\\Disk%ls%ls%ls", bus_enum, ven8, prod16,
+                              rev4) +
+            1;
     }
     at += (ULONG)_snwprintf(hwids + at, RTL_NUMBER_OF(hwids) - at - 2,
-                            L"SCSI\\Disk%ls%ls", ven8, prod16) + 1;
+                            L"%ls\\Disk%ls%ls", bus_enum, ven8, prod16) +
+          1;
     at += (ULONG)_snwprintf(hwids + at, RTL_NUMBER_OF(hwids) - at - 2,
-                            L"SCSI\\Disk%ls", ven8) + 1;
+                            L"%ls\\Disk%ls", bus_enum, ven8) +
+          1;
     at += (ULONG)_snwprintf(hwids + at, RTL_NUMBER_OF(hwids) - at - 2,
-                            L"SCSI\\%ls%ls%ls", ven8, prod16, rev1) + 1;
+                            L"%ls\\%ls%ls%ls", bus_enum, ven8, prod16, rev1) +
+          1;
     at += (ULONG)_snwprintf(hwids + at, RTL_NUMBER_OF(hwids) - at - 2,
-                            L"%ls%ls%ls", ven8, prod16, rev1) + 1;
+                            L"%ls%ls%ls", ven8, prod16, rev1) +
+          1;
+    if (is_usb) {
+      at += (ULONG)_snwprintf(hwids + at, RTL_NUMBER_OF(hwids) - at - 2,
+                              L"USBSTOR\\GenDisk") +
+            1;
+    }
     at += (ULONG)_snwprintf(hwids + at, RTL_NUMBER_OF(hwids) - at - 2,
-                            L"GenDisk") + 1;
+                            L"GenDisk") +
+          1;
     hwids[at] = 0;
     MIME_DEVICE_PROPERTIES dp = {
-      L"Disk drive", hwids, L"SCSI\\Disk\0SCSI\\RAW\0", L"DiskDrive",
+      L"Disk drive", hwids, compat, L"DiskDrive",
       DISK_CLASS, L"(Standard disk drives)", L"disk", nullptr,
       L"{00000000-0000-0000-ffff-ffffffffffff}", friendly,
     };

@@ -28,6 +28,7 @@
 #define STATUS_FLT_INVALID_ASYNCHRONOUS_REQUEST ((NTSTATUS)0xC01C0003L)
 #define STATUS_FLT_DISALLOW_FAST_IO ((NTSTATUS)0xC01C0004L)
 #define STATUS_PORT_DISCONNECTED_ ((NTSTATUS)0xC0000037L)
+#define STATUS_CONNECTION_REFUSED_ ((NTSTATUS)0xC0000236L)
 #define STATUS_INVALID_BUFFER_SIZE_ ((NTSTATUS)0xC0000206L)
 #define STATUS_INVALID_PARAMETER_1_ ((NTSTATUS)0xC00000EFL)
 #define STATUS_INVALID_PARAMETER_2_ ((NTSTATUS)0xC00000F0L)
@@ -56,6 +57,9 @@ NTKERNELAPI PEPROCESS NTAPI IoThreadToProcess(PETHREAD thread);
 NTKERNELAPI NTSTATUS NTAPI IoGetDiskDeviceObject(PDEVICE_OBJECT fs_device,
                                                  PDEVICE_OBJECT *disk);
 NTKERNELAPI void NTAPI FsRtlRegisterFltMgrCalls(PVOID calls);
+NTKERNELAPI NTSTATUS NTAPI ZwCreateDirectoryObject(
+    PHANDLE directory_handle, ACCESS_MASK desired_access,
+    POBJECT_ATTRIBUTES object_attributes);
 NTKERNELAPI NTSTATUS NTAPI ZwOpenSymbolicLinkObject(
     PHANDLE link_handle, ACCESS_MASK desired_access,
     POBJECT_ATTRIBUTES object_attributes);
@@ -304,6 +308,110 @@ static PVOID flt_mdl_va(PMDL mdl)
 #define FLT_FSTYPE_OPENAFS 29u
 #define FLT_FSTYPE_CIMFS 30u
 
+NTKERNELAPI NTSTATUS NTAPI IoCreateDriver(PCWSTR name, PDRIVER_INITIALIZE init,
+                                          PDRIVER_OBJECT *out);
+#if !defined(__aarch64__)
+NTKERNELAPI LONG NTAPI RtlCompareAltitudes(PCUNICODE_STRING first,
+                                           PCUNICODE_STRING second);
+#endif
+
+static LONG flt_compare_altitudes(PCUNICODE_STRING first,
+                                  PCUNICODE_STRING second)
+{
+#if !defined(__aarch64__)
+  return RtlCompareAltitudes(first, second);
+#else
+  const WCHAR *a = first->Buffer;
+  const WCHAR *b = second->Buffer;
+  LONG na = first->Length / sizeof(WCHAR);
+  LONG nb = second->Length / sizeof(WCHAR);
+  LONG wa = 0;
+  LONG wb = 0;
+  while (wa < na && a[wa] != L'.') {
+    wa++;
+  }
+  while (wb < nb && b[wb] != L'.') {
+    wb++;
+  }
+  while (wa > 0 && *a == L'0') {
+    a++;
+    wa--;
+    na--;
+  }
+  while (wb > 0 && *b == L'0') {
+    b++;
+    wb--;
+    nb--;
+  }
+  if (wa != wb) {
+    return wa > wb ? 1 : -1;
+  }
+  for (LONG i = 0; i < wa; i++) {
+    if (a[i] != b[i]) {
+      return a[i] > b[i] ? 1 : -1;
+    }
+  }
+  LONG fa = na - wa - 1 > 0 ? na - wa - 1 : 0;
+  LONG fb = nb - wb - 1 > 0 ? nb - wb - 1 : 0;
+  for (LONG i = na - 1; i > wa && a[i] == L'0'; i--) {
+    fa--;
+  }
+  for (LONG i = nb - 1; i > wb && b[i] == L'0'; i--) {
+    fb--;
+  }
+  for (LONG i = 0; i < fa && i < fb; i++) {
+    if (a[wa + 1 + i] != b[wb + 1 + i]) {
+      return a[wa + 1 + i] > b[wb + 1 + i] ? 1 : -1;
+    }
+  }
+  if (fa == fb) {
+    return 0;
+  }
+  return fa > fb ? 1 : -1;
+#endif
+}
+
+typedef NTSTATUS(NTAPI *PFLT_FILTER_UNLOAD_CALLBACK)(ULONG flags);
+typedef void(NTAPI *PFLT_CONTEXT_CLEANUP_CALLBACK)(PVOID context,
+                                                   USHORT context_type);
+typedef PVOID(NTAPI *PFLT_CONTEXT_ALLOCATE_CALLBACK)(POOL_TYPE pool_type,
+                                                     SIZE_T size,
+                                                     USHORT context_type);
+typedef void(NTAPI *PFLT_CONTEXT_FREE_CALLBACK)(PVOID pool,
+                                                USHORT context_type);
+
+typedef struct _FLT_CONTEXT_REGISTRATION {
+  USHORT ContextType;
+  USHORT Flags;
+  PFLT_CONTEXT_CLEANUP_CALLBACK ContextCleanupCallback;
+  SIZE_T Size;
+  ULONG PoolTag;
+  PFLT_CONTEXT_ALLOCATE_CALLBACK ContextAllocateCallback;
+  PFLT_CONTEXT_FREE_CALLBACK ContextFreeCallback;
+  PVOID Reserved1;
+} FLT_CONTEXT_REGISTRATION;
+MIME_STATIC_ASSERT(sizeof(FLT_CONTEXT_REGISTRATION) == 0x38,
+                   "FLT_CONTEXT_REGISTRATION");
+
+#define FLT_CONTEXT_END 0xFFFFu
+#define FLT_MAX_CTX_REGS 16u
+
+typedef struct _FLT_PORT FLT_PORT, *PFLT_PORT;
+typedef NTSTATUS(NTAPI *PFLT_CONNECT_NOTIFY)(
+  PFLT_PORT client_port, PVOID server_cookie, PVOID conn_ctx,
+  ULONG conn_ctx_size, PVOID *conn_cookie);
+typedef void(NTAPI *PFLT_DISCONNECT_NOTIFY)(PVOID conn_cookie);
+typedef NTSTATUS(NTAPI *PFLT_MESSAGE_NOTIFY)(
+  PVOID port_cookie, PVOID in_buf, ULONG in_len, PVOID out_buf, ULONG out_len,
+  PULONG ret_out_len);
+
+#define IOCTL_FLT_SEND_MESSAGE     0x0008801Bu
+#define IOCTL_FLT_GET_MESSAGE_WIN  0x0008401Fu
+#define IOCTL_FLT_GET_MESSAGE      0x0008801Fu
+#define IOCTL_FLT_REPLY_MESSAGE    0x00088023u
+#define FLT_PORT_CONNECT_ACCESS    0x00000001u
+#define FLT_PORT_ALL_ACCESS_MASK   0x001F0001u
+
 typedef struct _FLT_FILTER FLT_FILTER, *PFLT_FILTER;
 typedef struct _FLT_VOLUME FLT_VOLUME, *PFLT_VOLUME;
 typedef struct _FLT_INSTANCE FLT_INSTANCE, *PFLT_INSTANCE;
@@ -358,11 +466,18 @@ typedef struct _FLT_FILTER {
   LIST_ENTRY Instances;
   PDRIVER_OBJECT Driver;
   const void *Registration;
+  PFLT_FILTER_UNLOAD_CALLBACK FilterUnloadCallback;
   PFLT_INSTANCE_SETUP_CALLBACK InstanceSetupCallback;
   PFLT_INSTANCE_QUERY_TEARDOWN_CALLBACK InstanceQueryTeardownCallback;
   PFLT_INSTANCE_TEARDOWN_CALLBACK InstanceTeardownStartCallback;
   PFLT_INSTANCE_TEARDOWN_CALLBACK InstanceTeardownCompleteCallback;
   PFLT_TRANSACTION_NOTIFICATION_CALLBACK TransactionNotificationCallback;
+  FLT_CONTEXT_REGISTRATION Contexts[FLT_MAX_CTX_REGS];
+  ULONG ContextCount;
+  UNICODE_STRING DefaultInstanceName;
+  PWCHAR DefaultInstanceNameBuf;
+  UNICODE_STRING DefaultAltitude;
+  PWCHAR DefaultAltitudeBuf;
   FLT_OPERATION_REGISTRATION Operations[FLT_MAX_OPS];
   UCHAR OpMap[256];
   ULONG OperationCount;
@@ -400,16 +515,48 @@ typedef struct _FLT_INSTANCE {
   BOOLEAN InHash;
 } FLT_INSTANCE, *PFLT_INSTANCE;
 
-typedef struct _FLT_PORT {
+typedef struct FLT_PORT_MSG {
+  LIST_ENTRY MsgLinks;
+  LIST_ENTRY ReplyLinks;
+  ULONGLONG MessageId;
+  PUCHAR Data;
+  ULONG DataLength;
+  PVOID ReplyBuf;
+  ULONG ReplyCap;
+  ULONG ReplyWritten;
+  NTSTATUS ReplyStatus;
+  BOOLEAN ExpectReply;
+  BOOLEAN Delivered;
+  BOOLEAN Replied;
+  KEVENT DoneEvent;
+} FLT_PORT_MSG;
+
+struct _FLT_PORT {
   FLT_OBJ_HDR Hdr;
+  LIST_ENTRY Links;
+  LIST_ENTRY Clients;
   PFLT_FILTER Filter;
+  struct _FLT_PORT *Server;
+  PDEVICE_OBJECT DeviceObject;
+  PSECURITY_DESCRIPTOR SecurityDescriptor;
+  UNICODE_STRING Name;
+  PWCHAR NameBuf;
   PVOID Cookie;
-  PVOID ConnectNotify;
-  PVOID DisconnectNotify;
-  PVOID MessageNotify;
+  PVOID ConnectionCookie;
+  PFLT_CONNECT_NOTIFY ConnectNotify;
+  PFLT_DISCONNECT_NOTIFY DisconnectNotify;
+  PFLT_MESSAGE_NOTIFY MessageNotify;
+  FAST_MUTEX Lock;
+  KEVENT MessageReady;
+  LIST_ENTRY MessageQueue;
+  LIST_ENTRY ReplyQueue;
+  volatile LONG64 NextMessageId;
   LONG MaxConnections;
+  LONG ConnectionCount;
+  BOOLEAN IsClient;
+  BOOLEAN Disconnected;
   BOOLEAN Closed;
-} FLT_PORT, *PFLT_PORT;
+};
 
 typedef struct FLT_CTX_HDR {
   ULONG Magic;
@@ -418,6 +565,7 @@ typedef struct FLT_CTX_HDR {
   volatile LONG Refs;
   PFLT_FILTER Filter;
   SIZE_T Size;
+  PFLT_CONTEXT_CLEANUP_CALLBACK CleanupCallback;
 } FLT_CTX_HDR;
 
 #define FLT_VOL_BUCKETS 64u
@@ -430,6 +578,9 @@ typedef struct FLT_CTX_HDR {
 
 static LIST_ENTRY g_filters = {&g_filters, &g_filters};
 static LIST_ENTRY g_volumes = {&g_volumes, &g_volumes};
+static LIST_ENTRY g_ports = {&g_ports, &g_ports};
+static PDRIVER_OBJECT g_flt_port_driver;
+static PDEVICE_OBJECT g_flt_msg_device;
 static LIST_ENTRY g_volume_buckets[FLT_VOL_BUCKETS];
 static LIST_ENTRY g_instance_buckets[FLT_INST_BUCKETS];
 static LIST_ENTRY g_ctx_buckets[FLT_CTX_BUCKETS];
@@ -527,7 +678,16 @@ void NTAPI FltObjectDereference(PVOID flt_object)
     return;
   if (__atomic_sub_fetch(&hdr->Refs, 1, __ATOMIC_ACQ_REL) != 0)
     return;
-  if (hdr->Magic == FLT_MAGIC_VOLUME) {
+  if (hdr->Magic == FLT_MAGIC_FILTER) {
+    PFLT_FILTER flt = flt_object;
+    if (flt->DefaultInstanceNameBuf) {
+      ExFreePool(flt->DefaultInstanceNameBuf);
+    }
+    if (flt->DefaultAltitudeBuf) {
+      ExFreePool(flt->DefaultAltitudeBuf);
+    }
+  }
+  else if (hdr->Magic == FLT_MAGIC_VOLUME) {
     PFLT_VOLUME vol = flt_object;
     if (vol->NameBuf)
       ExFreePool(vol->NameBuf);
@@ -540,6 +700,15 @@ void NTAPI FltObjectDereference(PVOID flt_object)
       ExFreePool(inst->InstanceNameBuf);
     if (inst->AltitudeBuf)
       ExFreePool(inst->AltitudeBuf);
+  }
+  else if (hdr->Magic == FLT_MAGIC_PORT) {
+    PFLT_PORT port = flt_object;
+    if (port->NameBuf) {
+      ExFreePool(port->NameBuf);
+    }
+    if (port->SecurityDescriptor) {
+      ExFreePool(port->SecurityDescriptor);
+    }
   }
   hdr->Magic = 0;
   ExFreePool(flt_object);
@@ -567,6 +736,130 @@ PVOID NTAPI FltGetRoutineAddress(PCSTR name)
     return name ? own_export(name) : nullptr;
 }
 
+static BOOLEAN flt_read_reg_sz(PCWSTR key_path, PCWSTR value_name,
+                               PWCHAR out_buf, ULONG out_chars,
+                               USHORT *out_bytes)
+{
+  UNICODE_STRING kname;
+  RtlInitUnicodeString(&kname, key_path);
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(
+    &oa, &kname, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
+  HANDLE key = nullptr;
+  if (!NT_SUCCESS(ZwOpenKey(&key, 0x00020019u, &oa))) {
+    return FALSE;
+  }
+  UNICODE_STRING vname;
+  RtlInitUnicodeString(&vname, value_name);
+  UCHAR raw[512];
+  ULONG result_len = 0;
+  NTSTATUS st = ZwQueryValueKey(key, &vname, 2u, raw, sizeof(raw), &result_len);
+  ZwClose(key);
+  if (!NT_SUCCESS(st) || result_len < 12u) {
+    return FALSE;
+  }
+  ULONG type = *(ULONG *)(raw + 4);
+  ULONG data_len = *(ULONG *)(raw + 8);
+  if ((type != 1u && type != 2u) || data_len < sizeof(WCHAR) ||
+      12u + data_len > result_len) {
+    return FALSE;
+  }
+  const WCHAR *src = (const WCHAR *)(raw + 12);
+  ULONG chars = data_len / sizeof(WCHAR);
+  while (chars > 0 && src[chars - 1] == 0) {
+    chars--;
+  }
+  if (!chars || chars >= out_chars) {
+    return FALSE;
+  }
+  memcpy(out_buf, src, chars * sizeof(WCHAR));
+  out_buf[chars] = 0;
+  *out_bytes = (USHORT)(chars * sizeof(WCHAR));
+  return TRUE;
+}
+
+static void flt_filter_leaf_name(PFLT_FILTER filter, const WCHAR **out_buf,
+                                 USHORT *out_bytes);
+
+static void flt_load_filter_reg_defaults(PFLT_FILTER f)
+{
+  const WCHAR *leaf = nullptr;
+  USHORT leaf_bytes = 0;
+  flt_filter_leaf_name(f, &leaf, &leaf_bytes);
+  ULONG leaf_chars = leaf_bytes / sizeof(WCHAR);
+
+  WCHAR inst_buf[128] = {};
+  USHORT inst_bytes = 0;
+  WCHAR alt_buf[64] = {};
+  USHORT alt_bytes = 0;
+
+  if (leaf && leaf_chars && leaf_chars < 64) {
+    WCHAR key_path[256] = {};
+    static const WCHAR svc_pfx[] =
+      L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
+    static const WCHAR inst_sfx[] = L"\\Instances";
+    ULONG pos = 0;
+    ULONG pfx_len = RTL_NUMBER_OF(svc_pfx) - 1;
+    memcpy(key_path + pos, svc_pfx, pfx_len * sizeof(WCHAR));
+    pos += pfx_len;
+    memcpy(key_path + pos, leaf, leaf_chars * sizeof(WCHAR));
+    pos += leaf_chars;
+    ULONG sfx_len = RTL_NUMBER_OF(inst_sfx) - 1;
+    memcpy(key_path + pos, inst_sfx, sfx_len * sizeof(WCHAR));
+    pos += sfx_len;
+    key_path[pos] = 0;
+
+    if (flt_read_reg_sz(
+          key_path, L"DefaultInstance", inst_buf, RTL_NUMBER_OF(inst_buf),
+          &inst_bytes)) {
+      ULONG inst_chars = inst_bytes / sizeof(WCHAR);
+      if (pos + 1 + inst_chars < RTL_NUMBER_OF(key_path)) {
+        key_path[pos] = L'\\';
+        memcpy(key_path + pos + 1, inst_buf, inst_chars * sizeof(WCHAR));
+        key_path[pos + 1 + inst_chars] = 0;
+        flt_read_reg_sz(
+          key_path, L"Altitude", alt_buf, RTL_NUMBER_OF(alt_buf), &alt_bytes);
+      }
+    }
+  }
+
+  if (!inst_bytes && leaf_bytes) {
+    ULONG copy_chars = leaf_chars < RTL_NUMBER_OF(inst_buf) - 1
+                         ? leaf_chars
+                         : RTL_NUMBER_OF(inst_buf) - 1;
+    memcpy(inst_buf, leaf, copy_chars * sizeof(WCHAR));
+    inst_buf[copy_chars] = 0;
+    inst_bytes = (USHORT)(copy_chars * sizeof(WCHAR));
+  }
+  if (!alt_bytes) {
+    static const WCHAR def_alt[] = L"320000";
+    memcpy(alt_buf, def_alt, sizeof(def_alt));
+    alt_bytes = (USHORT)(sizeof(def_alt) - sizeof(WCHAR));
+  }
+
+  if (inst_bytes) {
+    f->DefaultInstanceNameBuf = ExAllocatePool2(
+      POOL_FLAG_NON_PAGED, inst_bytes + sizeof(WCHAR), FLT_TAG);
+    if (f->DefaultInstanceNameBuf) {
+      memcpy(f->DefaultInstanceNameBuf, inst_buf, inst_bytes);
+      f->DefaultInstanceNameBuf[inst_bytes / sizeof(WCHAR)] = 0;
+      f->DefaultInstanceName.Buffer = f->DefaultInstanceNameBuf;
+      f->DefaultInstanceName.Length = inst_bytes;
+      f->DefaultInstanceName.MaximumLength =
+        (USHORT)(inst_bytes + sizeof(WCHAR));
+    }
+  }
+  f->DefaultAltitudeBuf = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, alt_bytes + sizeof(WCHAR), FLT_TAG);
+  if (f->DefaultAltitudeBuf) {
+    memcpy(f->DefaultAltitudeBuf, alt_buf, alt_bytes);
+    f->DefaultAltitudeBuf[alt_bytes / sizeof(WCHAR)] = 0;
+    f->DefaultAltitude.Buffer = f->DefaultAltitudeBuf;
+    f->DefaultAltitude.Length = alt_bytes;
+    f->DefaultAltitude.MaximumLength = (USHORT)(alt_bytes + sizeof(WCHAR));
+  }
+}
+
 NTSTATUS NTAPI FltRegisterFilter(PDRIVER_OBJECT driver, const void *registration, PFLT_FILTER *filter)
 {
     if (!filter)
@@ -586,6 +879,22 @@ NTSTATUS NTAPI FltRegisterFilter(PDRIVER_OBJECT driver, const void *registration
     if (registration) {
         const UCHAR *reg = registration;
         USHORT reg_size = *(const USHORT *)reg;
+        if (reg_size >= 0x10u) {
+            const FLT_CONTEXT_REGISTRATION *ctxs =
+                *(const FLT_CONTEXT_REGISTRATION *const *)(reg + 0x08);
+            if (ctxs) {
+                for (ULONG i = 0; i < FLT_MAX_CTX_REGS; i++) {
+                    if (ctxs[i].ContextType == FLT_CONTEXT_END) {
+                        break;
+                    }
+                    f->Contexts[f->ContextCount++] = ctxs[i];
+                }
+            }
+        }
+        if (reg_size >= 0x20u) {
+            f->FilterUnloadCallback =
+                *(PFLT_FILTER_UNLOAD_CALLBACK const *)(reg + 0x18);
+        }
         if (reg_size >= 0x28u)
             f->InstanceSetupCallback = *(PFLT_INSTANCE_SETUP_CALLBACK const *)(reg + 0x20);
         if (reg_size >= 0x30u)
@@ -615,6 +924,7 @@ NTSTATUS NTAPI FltRegisterFilter(PDRIVER_OBJECT driver, const void *registration
             }
         }
     }
+    flt_load_filter_reg_defaults(f);
     ExAcquireFastMutex(&g_lock);
     InsertTailList(&g_filters, &f->Links);
     ExReleaseFastMutex(&g_lock);
@@ -1009,31 +1319,74 @@ void NTAPI FltReleaseFileNameInformation(PFLT_FILE_NAME_INFORMATION info)
 /* the volume share and the parts of the name: the final component, its extension and the parent directory. */
 NTSTATUS NTAPI FltParseFileNameInformation(PFLT_FILE_NAME_INFORMATION info)
 {
-    UNICODE_STRING *name = &info->Name;
-    USHORT n = name->Length / sizeof(WCHAR), slashes = 0, volume_end = n, last = 0;
-    for (USHORT i = 0; i < n; i++) {
-        if (name->Buffer[i] != L'\\')
-            continue;
-        if (++slashes == 3)
-            volume_end = i;
-        last = i;
+  if (!info) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  UNICODE_STRING *name = &info->Name;
+  info->Volume = (UNICODE_STRING){};
+  info->Share = (UNICODE_STRING){};
+  info->Extension = (UNICODE_STRING){};
+  info->Stream = (UNICODE_STRING){};
+  info->FinalComponent = (UNICODE_STRING){};
+  info->ParentDir = (UNICODE_STRING){};
+
+  USHORT n = name->Length / sizeof(WCHAR);
+  USHORT slashes = 0;
+  USHORT volume_end = n;
+  USHORT last = 0;
+  for (USHORT i = 0; i < n; i++) {
+    if (name->Buffer[i] != L'\\') {
+      continue;
     }
-    info->Volume = (UNICODE_STRING){(USHORT)(volume_end * sizeof(WCHAR)), (USHORT)(volume_end * sizeof(WCHAR)), name->Buffer};
-    USHORT final = last + 1 < n ? last + 1 : n;
-    info->FinalComponent = (UNICODE_STRING){(USHORT)((n - final) * sizeof(WCHAR)), (USHORT)((n - final) * sizeof(WCHAR)),
-                                            name->Buffer + final};
-    USHORT parent = volume_end < last ? volume_end : last;
-    info->ParentDir = (UNICODE_STRING){(USHORT)((final - parent) * sizeof(WCHAR)),
-                                       (USHORT)((final - parent) * sizeof(WCHAR)), name->Buffer + parent};
-    for (USHORT i = n; i > final; i--) {
-        if (name->Buffer[i - 1] == L'.') {
-            info->Extension = (UNICODE_STRING){(USHORT)((n - i) * sizeof(WCHAR)), (USHORT)((n - i) * sizeof(WCHAR)),
-                                               name->Buffer + i};
-            break;
-        }
+    if (++slashes == 3) {
+      volume_end = i;
     }
-    info->NamesParsed = 0x0F;
+    last = i;
+  }
+  info->Volume = (UNICODE_STRING){
+    (USHORT)(volume_end * sizeof(WCHAR)),
+    (USHORT)(volume_end * sizeof(WCHAR)),
+    name->Buffer,
+  };
+  if (slashes < 3) {
+    info->NamesParsed = 0x0Fu;
     return STATUS_SUCCESS;
+  }
+  USHORT final = (last + 1 < n) ? (USHORT)(last + 1) : n;
+  info->FinalComponent = (UNICODE_STRING){
+    (USHORT)((n - final) * sizeof(WCHAR)),
+    (USHORT)((n - final) * sizeof(WCHAR)),
+    name->Buffer + final,
+  };
+  info->ParentDir = (UNICODE_STRING){
+    (USHORT)((final - volume_end) * sizeof(WCHAR)),
+    (USHORT)((final - volume_end) * sizeof(WCHAR)),
+    name->Buffer + volume_end,
+  };
+  USHORT ext_end = n;
+  for (USHORT i = final; i < n; i++) {
+    if (name->Buffer[i] == L':') {
+      ext_end = i;
+      info->Stream = (UNICODE_STRING){
+        (USHORT)((n - i) * sizeof(WCHAR)),
+        (USHORT)((n - i) * sizeof(WCHAR)),
+        name->Buffer + i,
+      };
+      break;
+    }
+  }
+  for (USHORT i = ext_end; i > final; i--) {
+    if (name->Buffer[i - 1] == L'.') {
+      info->Extension = (UNICODE_STRING){
+        (USHORT)((ext_end - i) * sizeof(WCHAR)),
+        (USHORT)((ext_end - i) * sizeof(WCHAR)),
+        name->Buffer + i,
+      };
+      break;
+    }
+  }
+  info->NamesParsed = 0x0Fu;
+  return STATUS_SUCCESS;
 }
 
 PEPROCESS NTAPI FltGetRequestorProcess(FLT_CALLBACK_DATA *data)
@@ -1321,6 +1674,574 @@ NTSTATUS NTAPI FltGetFilterInformation(PFLT_FILTER filter, ULONG info_class,
   return STATUS_INVALID_PARAMETER;
 }
 
+static void flt_port_wake_all(PFLT_PORT client)
+{
+  ExAcquireFastMutex(&client->Lock);
+  client->Closed = TRUE;
+  while (!IsListEmpty(&client->MessageQueue)) {
+    PLIST_ENTRY e = RemoveHeadList(&client->MessageQueue);
+    FLT_PORT_MSG *msg = CONTAINING_RECORD(e, FLT_PORT_MSG, MsgLinks);
+    msg->MsgLinks.Flink = nullptr;
+    msg->MsgLinks.Blink = nullptr;
+    if (!msg->ExpectReply) {
+      if (msg->Data) {
+        ExFreePool(msg->Data);
+      }
+      ExFreePool(msg);
+    }
+  }
+  while (!IsListEmpty(&client->ReplyQueue)) {
+    PLIST_ENTRY e = RemoveHeadList(&client->ReplyQueue);
+    FLT_PORT_MSG *msg = CONTAINING_RECORD(e, FLT_PORT_MSG, ReplyLinks);
+    msg->ReplyLinks.Flink = nullptr;
+    msg->ReplyLinks.Blink = nullptr;
+    msg->ReplyStatus = STATUS_PORT_DISCONNECTED_;
+    msg->Replied = TRUE;
+    KeSetEvent(&msg->DoneEvent, IO_NO_INCREMENT, FALSE);
+  }
+  KeSetEvent(&client->MessageReady, IO_NO_INCREMENT, FALSE);
+  ExReleaseFastMutex(&client->Lock);
+}
+
+static PSECURITY_DESCRIPTOR flt_clone_sd(PSECURITY_DESCRIPTOR src)
+{
+  if (!src)
+    return nullptr;
+  USHORT ctrl = *(const USHORT *)((const UCHAR *)src + 2);
+  if (ctrl & 0x8000u) {
+    ULONG len = RtlLengthSecurityDescriptor(src);
+    if (!len || len > 0x10000u)
+      return nullptr;
+    PVOID copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, len, FLT_SD_TAG);
+    if (copy)
+      memcpy(copy, src, len);
+    return copy;
+  }
+  ULONG len = 0;
+  NTSTATUS st = RtlAbsoluteToSelfRelativeSD(src, nullptr, &len);
+  if (st != STATUS_BUFFER_TOO_SMALL || !len || len > 0x10000u)
+    return nullptr;
+  PVOID copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, len, FLT_SD_TAG);
+  if (!copy)
+    return nullptr;
+  if (!NT_SUCCESS(RtlAbsoluteToSelfRelativeSD(src, copy, &len))) {
+    ExFreePool(copy);
+    return nullptr;
+  }
+  return copy;
+}
+
+static BOOLEAN flt_port_name_equal(PCUNICODE_STRING a, PCUNICODE_STRING b)
+{
+  if (!a || !b || !a->Buffer || !b->Buffer || a->Length != b->Length)
+    return FALSE;
+  USHORT chars = a->Length / sizeof(WCHAR);
+  return _wcsnicmp(a->Buffer, b->Buffer, chars) == 0;
+}
+
+static NTSTATUS flt_parse_port_ea(PIRP irp, PIO_STACK_LOCATION stack,
+                                  PWCHAR *name_buf_out,
+                                  UNICODE_STRING *name_out, PVOID *ctx_out,
+                                  ULONG *ctx_len_out)
+{
+  *name_buf_out = nullptr;
+  *ctx_out = nullptr;
+  *ctx_len_out = 0;
+  const UCHAR *ea = irp->AssociatedIrp.SystemBuffer;
+  ULONG ea_len = stack->Parameters.Create.EaLength;
+  if (!ea || ea_len < 16u)
+    return STATUS_INVALID_PARAMETER;
+  const UCHAR *found = nullptr;
+  ULONG off = 0;
+  while (off + 8u <= ea_len) {
+    ULONG next = *(const ULONG *)(ea + off);
+    UCHAR nlen = ea[off + 5u];
+    USHORT vlen = *(const USHORT *)(ea + off + 6u);
+    ULONG val_off = off + 8u + (ULONG)nlen + 1u;
+    if (val_off > ea_len || val_off + vlen > ea_len)
+      return STATUS_INVALID_PARAMETER;
+    if (nlen == 7u && memcmp(ea + off + 8u, "FLTPORT", 7) == 0) {
+      found = ea + off;
+      break;
+    }
+    if (!next || next > ea_len - off)
+      break;
+    off += next;
+  }
+  if (!found)
+    return STATUS_INVALID_PARAMETER;
+
+  USHORT vlen = *(const USHORT *)(found + 6u);
+  const UCHAR *val = found + 16u;
+  BOOLEAN wow64 = IoIs32bitProcess(irp);
+  ULONG hdr_size = wow64 ? 0x10u : 0x18u;
+  if (vlen < hdr_size)
+    return STATUS_INVALID_PARAMETER;
+
+  ULONG_PTR ustr_addr = 0;
+  USHORT ctx_size = 0;
+  if (wow64) {
+    ustr_addr = *(const ULONG *)(val + 0x00u);
+    ctx_size = *(const USHORT *)(val + 0x08u);
+  }
+  else {
+    ustr_addr = *(const ULONG64 *)(val + 0x00u);
+    ctx_size = *(const USHORT *)(val + 0x10u);
+  }
+  if (!ustr_addr || (ULONG)hdr_size + ctx_size > vlen)
+    return STATUS_INVALID_PARAMETER;
+
+  USHORT str_len = 0;
+  ULONG_PTR str_buf = 0;
+  if (irp->RequestorMode == UserMode) {
+    if (wow64) {
+      struct {
+        USHORT Length;
+        USHORT MaximumLength;
+        ULONG Buffer;
+      } us32 = {};
+      if (ustr_addr + sizeof(us32) > 0x7FFFFFFF0000ull ||
+          !NT_SUCCESS(MimeCopyFromUser(&us32, (PVOID)ustr_addr, sizeof(us32)))) {
+        return STATUS_ACCESS_VIOLATION;
+      }
+      str_len = us32.Length;
+      str_buf = us32.Buffer;
+    }
+    else {
+      UNICODE_STRING us = {};
+      if (ustr_addr + sizeof(us) > 0x7FFFFFFF0000ull ||
+          !NT_SUCCESS(MimeCopyFromUser(&us, (PVOID)ustr_addr, sizeof(us)))) {
+        return STATUS_ACCESS_VIOLATION;
+      }
+      str_len = us.Length;
+      str_buf = (ULONG_PTR)us.Buffer;
+    }
+  }
+  else {
+    const UNICODE_STRING *us = (const UNICODE_STRING *)ustr_addr;
+    str_len = us->Length;
+    str_buf = (ULONG_PTR)us->Buffer;
+  }
+
+  if (!str_len || (str_len & 1u) || str_len > 2048u || !str_buf)
+    return STATUS_OBJECT_NAME_INVALID;
+
+  PWCHAR copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, str_len + sizeof(WCHAR),
+                                FLT_TAG);
+  if (!copy)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  if (irp->RequestorMode == UserMode) {
+    if (str_buf + str_len < str_buf ||
+        str_buf + str_len > 0x7FFFFFFF0000ull ||
+        !NT_SUCCESS(MimeCopyFromUser(copy, (PVOID)str_buf, str_len))) {
+      ExFreePool(copy);
+      return STATUS_ACCESS_VIOLATION;
+    }
+  }
+  else {
+    memcpy(copy, (PVOID)str_buf, str_len);
+  }
+  copy[str_len / sizeof(WCHAR)] = 0;
+  *name_buf_out = copy;
+  name_out->Buffer = copy;
+  name_out->Length = str_len;
+  name_out->MaximumLength = (USHORT)(str_len + sizeof(WCHAR));
+  if (ctx_size) {
+    *ctx_out = (PVOID)(val + hdr_size);
+    *ctx_len_out = ctx_size;
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS flt_port_check_access(PFLT_PORT server, PIRP irp)
+{
+  if (irp->RequestorMode == KernelMode || !server->SecurityDescriptor)
+    return STATUS_SUCCESS;
+  SECURITY_SUBJECT_CONTEXT subject = {};
+  SeCaptureSubjectContext(&subject);
+  SeLockSubjectContext(&subject);
+  static GENERIC_MAPPING port_map = {
+    0x00120001u,
+    0x00120001u,
+    0x00120001u,
+    FLT_PORT_ALL_ACCESS_MASK,
+  };
+  ACCESS_MASK granted = 0;
+  NTSTATUS acc_st = STATUS_ACCESS_DENIED;
+  BOOLEAN ok = SeAccessCheck(server->SecurityDescriptor, &subject, TRUE,
+                             FLT_PORT_CONNECT_ACCESS, 0, nullptr, &port_map,
+                             UserMode, &granted, &acc_st);
+  SeUnlockSubjectContext(&subject);
+  SeReleaseSubjectContext(&subject);
+  return ok ? STATUS_SUCCESS : acc_st;
+}
+
+static NTSTATUS NTAPI flt_port_create(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  PWCHAR name_buf = nullptr;
+  UNICODE_STRING port_name = {};
+  PVOID conn_ctx = nullptr;
+  ULONG conn_len = 0;
+  NTSTATUS st = flt_parse_port_ea(irp, stack, &name_buf, &port_name,
+                                  &conn_ctx, &conn_len);
+  if (!NT_SUCCESS(st)) {
+    irp->IoStatus.Status = st;
+    irp->IoStatus.Information = 0;
+    IofCompleteRequest(irp, IO_NO_INCREMENT);
+    return st;
+  }
+
+  PFLT_PORT server = nullptr;
+  ExAcquireFastMutex(&g_lock);
+  for (PLIST_ENTRY e = g_ports.Flink; e != &g_ports; e = e->Flink) {
+    PFLT_PORT p = CONTAINING_RECORD(e, FLT_PORT, Links);
+    if (!p->Closed && flt_port_name_equal(&p->Name, &port_name)) {
+      FltObjectReference(p);
+      server = p;
+      break;
+    }
+  }
+  ExReleaseFastMutex(&g_lock);
+  ExFreePool(name_buf);
+
+  if (!server) {
+    irp->IoStatus.Status = STATUS_OBJECT_NAME_NOT_FOUND;
+    irp->IoStatus.Information = 0;
+    IofCompleteRequest(irp, IO_NO_INCREMENT);
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+
+  st = flt_port_check_access(server, irp);
+  if (!NT_SUCCESS(st)) {
+    FltObjectDereference(server);
+    irp->IoStatus.Status = st;
+    irp->IoStatus.Information = 0;
+    IofCompleteRequest(irp, IO_NO_INCREMENT);
+    return st;
+  }
+
+  ExAcquireFastMutex(&server->Lock);
+  if (server->Closed || server->ConnectionCount >= server->MaxConnections) {
+    BOOLEAN closed = server->Closed;
+    ExReleaseFastMutex(&server->Lock);
+    FltObjectDereference(server);
+    st = closed ? STATUS_PORT_DISCONNECTED_ : STATUS_CONNECTION_REFUSED_;
+    irp->IoStatus.Status = st;
+    irp->IoStatus.Information = 0;
+    IofCompleteRequest(irp, IO_NO_INCREMENT);
+    return st;
+  }
+  PFLT_PORT client =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*client), FLT_TAG);
+  if (!client) {
+    ExReleaseFastMutex(&server->Lock);
+    FltObjectDereference(server);
+    irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+    irp->IoStatus.Information = 0;
+    IofCompleteRequest(irp, IO_NO_INCREMENT);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  memset(client, 0, sizeof(*client));
+  client->Hdr.Magic = FLT_MAGIC_PORT;
+  client->Hdr.Refs = 2;
+  client->Filter = server->Filter;
+  client->Server = server;
+  client->IsClient = TRUE;
+  ExInitializeFastMutex(&client->Lock);
+  KeInitializeEvent(&client->MessageReady, NotificationEvent, FALSE);
+  InitializeListHead(&client->MessageQueue);
+  InitializeListHead(&client->ReplyQueue);
+  server->ConnectionCount++;
+  InsertTailList(&server->Clients, &client->Links);
+  ExReleaseFastMutex(&server->Lock);
+
+  st = STATUS_SUCCESS;
+  if (server->ConnectNotify) {
+    st = server->ConnectNotify(
+      client, server->Cookie, conn_ctx, conn_len, &client->ConnectionCookie);
+  }
+  if (!NT_SUCCESS(st)) {
+    ExAcquireFastMutex(&server->Lock);
+    RemoveEntryList(&client->Links);
+    server->ConnectionCount--;
+    ExReleaseFastMutex(&server->Lock);
+    client->Closed = TRUE;
+    FltObjectDereference(server);
+    FltObjectDereference(client);
+    FltObjectDereference(client);
+    irp->IoStatus.Status = st;
+    irp->IoStatus.Information = 0;
+    IofCompleteRequest(irp, IO_NO_INCREMENT);
+    return st;
+  }
+  if (stack->FileObject) {
+    stack->FileObject->FsContext = client;
+  }
+  irp->IoStatus.Status = STATUS_SUCCESS;
+  irp->IoStatus.Information = FILE_OPENED;
+  IofCompleteRequest(irp, IO_NO_INCREMENT);
+  return STATUS_SUCCESS;
+}
+
+static void flt_port_disconnect_client(PFLT_PORT client)
+{
+  if (!client || client->Hdr.Magic != FLT_MAGIC_PORT || !client->IsClient) {
+    return;
+  }
+  PFLT_PORT server = client->Server;
+  BOOLEAN notify = FALSE;
+  PVOID cookie = nullptr;
+  ExAcquireFastMutex(&client->Lock);
+  if (!client->Disconnected) {
+    client->Disconnected = TRUE;
+    notify = TRUE;
+    cookie = client->ConnectionCookie;
+  }
+  ExReleaseFastMutex(&client->Lock);
+  flt_port_wake_all(client);
+  if (notify && server && server->DisconnectNotify) {
+    server->DisconnectNotify(cookie);
+  }
+}
+
+static NTSTATUS NTAPI flt_port_cleanup(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  PFLT_PORT client = stack->FileObject ? stack->FileObject->FsContext : nullptr;
+  if (client && client->Hdr.Magic == FLT_MAGIC_PORT && client->IsClient) {
+    flt_port_disconnect_client(client);
+  }
+  irp->IoStatus.Status = STATUS_SUCCESS;
+  irp->IoStatus.Information = 0;
+  IofCompleteRequest(irp, IO_NO_INCREMENT);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI flt_port_close(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  PFLT_PORT client = stack->FileObject ? stack->FileObject->FsContext : nullptr;
+  if (client && client->Hdr.Magic == FLT_MAGIC_PORT && client->IsClient) {
+    stack->FileObject->FsContext = nullptr;
+    flt_port_disconnect_client(client);
+    PFLT_PORT server = client->Server;
+    if (server) {
+      ExAcquireFastMutex(&server->Lock);
+      if (client->Links.Flink && client->Links.Blink) {
+        RemoveEntryList(&client->Links);
+        client->Links.Flink = nullptr;
+        client->Links.Blink = nullptr;
+        server->ConnectionCount--;
+      }
+      ExReleaseFastMutex(&server->Lock);
+      FltObjectDereference(server);
+    }
+    FltObjectDereference(client);
+  }
+  irp->IoStatus.Status = STATUS_SUCCESS;
+  irp->IoStatus.Information = 0;
+  IofCompleteRequest(irp, IO_NO_INCREMENT);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI flt_port_ioctl(PDEVICE_OBJECT device, PIRP irp)
+{
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  PFLT_PORT client = stack->FileObject ? stack->FileObject->FsContext : nullptr;
+  if (!client || client->Hdr.Magic != FLT_MAGIC_PORT || !client->IsClient ||
+      client->Closed || !client->Server) {
+    irp->IoStatus.Status = STATUS_PORT_DISCONNECTED_;
+    irp->IoStatus.Information = 0;
+    IofCompleteRequest(irp, IO_NO_INCREMENT);
+    return STATUS_PORT_DISCONNECTED_;
+  }
+  ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
+  ULONG in_len = stack->Parameters.DeviceIoControl.InputBufferLength;
+  ULONG out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
+  PVOID in_buf = irp->AssociatedIrp.SystemBuffer
+                   ? irp->AssociatedIrp.SystemBuffer
+                   : stack->Parameters.DeviceIoControl.Type3InputBuffer;
+  PVOID out_buf = irp->AssociatedIrp.SystemBuffer
+                    ? irp->AssociatedIrp.SystemBuffer
+                    : irp->UserBuffer;
+  NTSTATUS st = STATUS_INVALID_DEVICE_REQUEST;
+  ULONG_PTR info = 0;
+
+  if (code == IOCTL_FLT_SEND_MESSAGE) {
+    if (!client->Server->MessageNotify) {
+      st = STATUS_NOT_SUPPORTED;
+    }
+    else {
+      ULONG ret_len = 0;
+      st = client->Server->MessageNotify(
+        client->ConnectionCookie, in_buf, in_len, out_buf, out_len, &ret_len);
+      info = ret_len;
+    }
+  }
+  else if (code == IOCTL_FLT_GET_MESSAGE_WIN ||
+           code == IOCTL_FLT_GET_MESSAGE) {
+    const ULONG hdr_sz = 16u;
+    if (!out_buf || out_len < hdr_sz) {
+      st = STATUS_BUFFER_TOO_SMALL;
+    }
+    else {
+      for (;;) {
+        ExAcquireFastMutex(&client->Lock);
+        if (client->Closed) {
+          ExReleaseFastMutex(&client->Lock);
+          st = STATUS_PORT_DISCONNECTED_;
+          break;
+        }
+        if (!IsListEmpty(&client->MessageQueue)) {
+          FLT_PORT_MSG *msg = CONTAINING_RECORD(
+            client->MessageQueue.Flink, FLT_PORT_MSG, MsgLinks);
+          ULONG need = hdr_sz + msg->DataLength;
+          if (out_len < need) {
+            ExReleaseFastMutex(&client->Lock);
+            st = STATUS_BUFFER_TOO_SMALL;
+            info = need;
+            break;
+          }
+          RemoveEntryList(&msg->MsgLinks);
+          msg->MsgLinks.Flink = nullptr;
+          msg->MsgLinks.Blink = nullptr;
+          msg->Delivered = TRUE;
+          if (IsListEmpty(&client->MessageQueue)) {
+            KeClearEvent(&client->MessageReady);
+          }
+          PUCHAR dst = out_buf;
+          memset(dst, 0, hdr_sz);
+          ULONG rlen = msg->ExpectReply ? msg->ReplyCap : 0;
+          memcpy(dst, &rlen, 4);
+          memcpy(dst + 8, &msg->MessageId, 8);
+          if (msg->DataLength && msg->Data) {
+            memcpy(dst + hdr_sz, msg->Data, msg->DataLength);
+          }
+          info = need;
+          BOOLEAN free_now = !msg->ExpectReply;
+          ExReleaseFastMutex(&client->Lock);
+          if (free_now) {
+            if (msg->Data) {
+              ExFreePool(msg->Data);
+            }
+            ExFreePool(msg);
+          }
+          st = STATUS_SUCCESS;
+          break;
+        }
+        ExReleaseFastMutex(&client->Lock);
+        st = KeWaitForSingleObject(
+          &client->MessageReady, Executive, KernelMode, FALSE, nullptr);
+        if (!NT_SUCCESS(st)) {
+          break;
+        }
+      }
+    }
+  }
+  else if (code == IOCTL_FLT_REPLY_MESSAGE) {
+    const ULONG hdr_sz = 16u;
+    if (!in_buf || in_len < hdr_sz) {
+      st = STATUS_INVALID_PARAMETER;
+    }
+    else {
+      NTSTATUS reply_st = 0;
+      ULONGLONG msg_id = 0;
+      memcpy(&reply_st, in_buf, 4);
+      memcpy(&msg_id, (const UCHAR *)in_buf + 8, 8);
+      ULONG payload_len = in_len - hdr_sz;
+      ExAcquireFastMutex(&client->Lock);
+      FLT_PORT_MSG *found = nullptr;
+      for (PLIST_ENTRY e = client->ReplyQueue.Flink; e != &client->ReplyQueue;
+           e = e->Flink) {
+        FLT_PORT_MSG *m = CONTAINING_RECORD(e, FLT_PORT_MSG, ReplyLinks);
+        if (m->MessageId == msg_id) {
+          RemoveEntryList(&m->ReplyLinks);
+          m->ReplyLinks.Flink = nullptr;
+          m->ReplyLinks.Blink = nullptr;
+          found = m;
+          break;
+        }
+      }
+      if (!found) {
+        ExReleaseFastMutex(&client->Lock);
+        st = STATUS_FLT_NO_WAITER_FOR_REPLY;
+      }
+      else {
+        ULONG copy = payload_len < found->ReplyCap ? payload_len
+                                                   : found->ReplyCap;
+        if (copy && found->ReplyBuf) {
+          memcpy(found->ReplyBuf, (const UCHAR *)in_buf + hdr_sz, copy);
+        }
+        found->ReplyWritten = copy;
+        found->ReplyStatus = reply_st;
+        found->Replied = TRUE;
+        KeSetEvent(&found->DoneEvent, IO_NO_INCREMENT, FALSE);
+        ExReleaseFastMutex(&client->Lock);
+        st = STATUS_SUCCESS;
+      }
+    }
+  }
+
+  irp->IoStatus.Status = st;
+  irp->IoStatus.Information = info;
+  IofCompleteRequest(irp, IO_NO_INCREMENT);
+  return st;
+}
+
+static NTSTATUS NTAPI flt_port_driver_init(PDRIVER_OBJECT drv,
+                                           PUNICODE_STRING reg)
+{
+  (void)reg;
+  drv->MajorFunction[IRP_MJ_CREATE] = flt_port_create;
+  drv->MajorFunction[IRP_MJ_CLEANUP] = flt_port_cleanup;
+  drv->MajorFunction[IRP_MJ_CLOSE] = flt_port_close;
+  drv->MajorFunction[IRP_MJ_DEVICE_CONTROL] = flt_port_ioctl;
+  drv->MajorFunction[IRP_MJ_FILE_SYSTEM_CONTROL] = flt_port_ioctl;
+  return STATUS_SUCCESS;
+}
+
+static PDRIVER_OBJECT flt_ensure_port_driver(void)
+{
+  ExAcquireFastMutex(&g_lock);
+  if (!g_flt_port_driver) {
+    IoCreateDriver(nullptr, flt_port_driver_init, &g_flt_port_driver);
+  }
+  if (g_flt_port_driver && !g_flt_msg_device) {
+    UNICODE_STRING dir_name = RTL_CONSTANT_STRING(L"\\FileSystem\\Filters");
+    OBJECT_ATTRIBUTES dir_oa;
+    InitializeObjectAttributes(
+      &dir_oa, &dir_name,
+      OBJ_PERMANENT | OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+      nullptr, nullptr);
+    HANDLE dir_h = nullptr;
+    if (NT_SUCCESS(ZwCreateDirectoryObject(&dir_h, 0xF000Fu, &dir_oa)) &&
+        dir_h) {
+      ZwClose(dir_h);
+    }
+    UNICODE_STRING msg_name =
+      RTL_CONSTANT_STRING(L"\\FileSystem\\Filters\\FltMgrMsg");
+    PDEVICE_OBJECT dev = nullptr;
+    NTSTATUS st = IoCreateDevice(g_flt_port_driver, 0, &msg_name, 0x00000008u,
+                                 FILE_DEVICE_SECURE_OPEN, FALSE, &dev);
+    if (NT_SUCCESS(st) && dev) {
+      dev->Flags &= ~(ULONG)DO_DEVICE_INITIALIZING;
+      g_flt_msg_device = dev;
+      UNICODE_STRING dev_link = RTL_CONSTANT_STRING(L"\\Device\\FltMgrMsg");
+      UNICODE_STRING dos_link = RTL_CONSTANT_STRING(L"\\GLOBAL??\\FltMgrMsg");
+      IoCreateSymbolicLink(&dev_link, &msg_name);
+      IoCreateSymbolicLink(&dos_link, &msg_name);
+    }
+  }
+  PDRIVER_OBJECT drv = g_flt_port_driver;
+  ExReleaseFastMutex(&g_lock);
+  return drv;
+}
+
 NTSTATUS NTAPI FltCreateCommunicationPort(PFLT_FILTER filter,
                                           PFLT_PORT *server_port,
                                           POBJECT_ATTRIBUTES oa, PVOID cookie,
@@ -1329,41 +2250,112 @@ NTSTATUS NTAPI FltCreateCommunicationPort(PFLT_FILTER filter,
                                           PVOID message_cb,
                                           LONG max_connections)
 {
-  if (!filter || filter->Hdr.Magic != FLT_MAGIC_FILTER || !server_port || !oa ||
-      max_connections <= 0)
+  if (!filter || filter->Hdr.Magic != FLT_MAGIC_FILTER || !server_port ||
+      !oa || !oa->ObjectName || !oa->ObjectName->Buffer ||
+      !oa->ObjectName->Length || max_connections <= 0) {
     return STATUS_INVALID_PARAMETER;
-  PFLT_PORT port =
-      ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*port), FLT_TAG);
-  if (!port)
+  }
+  ensure_flt_lock();
+  if (!flt_ensure_port_driver() || !g_flt_msg_device) {
     return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  PFLT_PORT port =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*port), FLT_TAG);
+  if (!port) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
   memset(port, 0, sizeof(*port));
   port->Hdr.Magic = FLT_MAGIC_PORT;
   port->Hdr.Refs = 1;
   port->Filter = filter;
   port->Cookie = cookie;
-  port->ConnectNotify = connect_cb;
-  port->DisconnectNotify = disconnect_cb;
-  port->MessageNotify = message_cb;
+  port->ConnectNotify = (PFLT_CONNECT_NOTIFY)connect_cb;
+  port->DisconnectNotify = (PFLT_DISCONNECT_NOTIFY)disconnect_cb;
+  port->MessageNotify = (PFLT_MESSAGE_NOTIFY)message_cb;
   port->MaxConnections = max_connections;
+  ExInitializeFastMutex(&port->Lock);
+  InitializeListHead(&port->Clients);
+  InitializeListHead(&port->MessageQueue);
+  InitializeListHead(&port->ReplyQueue);
+
+  USHORT bytes = oa->ObjectName->Length;
+  port->NameBuf =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes + sizeof(WCHAR), FLT_TAG);
+  if (!port->NameBuf) {
+    ExFreePool(port);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  memcpy(port->NameBuf, oa->ObjectName->Buffer, bytes);
+  port->NameBuf[bytes / sizeof(WCHAR)] = 0;
+  port->Name.Buffer = port->NameBuf;
+  port->Name.Length = bytes;
+  port->Name.MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
+
+  if (oa->SecurityDescriptor) {
+    port->SecurityDescriptor = flt_clone_sd(oa->SecurityDescriptor);
+    if (!port->SecurityDescriptor) {
+      ExFreePool(port->NameBuf);
+      ExFreePool(port);
+      return STATUS_INVALID_SECURITY_DESCR;
+    }
+  }
+
+  ExAcquireFastMutex(&g_lock);
+  for (PLIST_ENTRY e = g_ports.Flink; e != &g_ports; e = e->Flink) {
+    PFLT_PORT existing = CONTAINING_RECORD(e, FLT_PORT, Links);
+    if (!existing->Closed && flt_port_name_equal(&existing->Name, &port->Name)) {
+      ExReleaseFastMutex(&g_lock);
+      if (port->SecurityDescriptor)
+        ExFreePool(port->SecurityDescriptor);
+      ExFreePool(port->NameBuf);
+      ExFreePool(port);
+      return STATUS_OBJECT_NAME_COLLISION;
+    }
+  }
+  InsertTailList(&g_ports, &port->Links);
+  ExReleaseFastMutex(&g_lock);
+
   *server_port = port;
   return STATUS_SUCCESS;
 }
 
 void NTAPI FltCloseCommunicationPort(PFLT_PORT server_port)
 {
-  if (!server_port || server_port->Hdr.Magic != FLT_MAGIC_PORT)
+  if (!server_port || server_port->Hdr.Magic != FLT_MAGIC_PORT) {
     return;
+  }
+  ExAcquireFastMutex(&g_lock);
+  if (server_port->Links.Flink && server_port->Links.Blink) {
+    RemoveEntryList(&server_port->Links);
+    server_port->Links.Flink = nullptr;
+    server_port->Links.Blink = nullptr;
+  }
+  ExReleaseFastMutex(&g_lock);
+
+  ExAcquireFastMutex(&server_port->Lock);
   server_port->Closed = TRUE;
+  for (PLIST_ENTRY e = server_port->Clients.Flink; e != &server_port->Clients;
+       e = e->Flink) {
+    PFLT_PORT client = CONTAINING_RECORD(e, FLT_PORT, Links);
+    flt_port_wake_all(client);
+  }
+  server_port->DeviceObject = nullptr;
+  ExReleaseFastMutex(&server_port->Lock);
+
   FltObjectDereference(server_port);
 }
 
 void NTAPI FltCloseClientPort(PFLT_FILTER filter, PFLT_PORT *client_port)
 {
   (void)filter;
-  if (!client_port || !*client_port)
+  if (!client_port || !*client_port) {
     return;
+  }
   PFLT_PORT port = *client_port;
   *client_port = nullptr;
+  if (port->Hdr.Magic == FLT_MAGIC_PORT) {
+    flt_port_wake_all(port);
+  }
   FltObjectDereference(port);
 }
 
@@ -1372,17 +2364,92 @@ NTSTATUS NTAPI FltSendMessage(PFLT_FILTER filter, PFLT_PORT *client_port,
                               PVOID reply_buf, PULONG reply_len,
                               PLARGE_INTEGER timeout)
 {
-  (void)sender_buf;
-  (void)sender_len;
-  (void)reply_buf;
-  (void)reply_len;
-  (void)timeout;
-  if (!filter || filter->Hdr.Magic != FLT_MAGIC_FILTER || !client_port)
+  if (!filter || filter->Hdr.Magic != FLT_MAGIC_FILTER || !client_port) {
     return STATUS_INVALID_PARAMETER;
-  if (!*client_port || (*client_port)->Hdr.Magic != FLT_MAGIC_PORT ||
-      (*client_port)->Closed)
+  }
+  PFLT_PORT port = *client_port;
+  if (!port || port->Hdr.Magic != FLT_MAGIC_PORT || !port->IsClient ||
+      port->Closed) {
     return STATUS_PORT_DISCONNECTED_;
-  return STATUS_PORT_DISCONNECTED_;
+  }
+  if (sender_len && !sender_buf) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  BOOLEAN expect_reply = (reply_buf != nullptr && reply_len != nullptr);
+  FLT_PORT_MSG *msg =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*msg), FLT_TAG);
+  if (!msg) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  memset(msg, 0, sizeof(*msg));
+  if (sender_len) {
+    msg->Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, sender_len, FLT_TAG);
+    if (!msg->Data) {
+      ExFreePool(msg);
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memcpy(msg->Data, sender_buf, sender_len);
+    msg->DataLength = sender_len;
+  }
+  msg->MessageId = (ULONGLONG)__atomic_add_fetch(
+    &port->NextMessageId, 1, __ATOMIC_RELAXED);
+  msg->ExpectReply = expect_reply;
+  if (expect_reply) {
+    msg->ReplyBuf = reply_buf;
+    msg->ReplyCap = *reply_len;
+    KeInitializeEvent(&msg->DoneEvent, NotificationEvent, FALSE);
+  }
+
+  FltObjectReference(port);
+  ExAcquireFastMutex(&port->Lock);
+  if (port->Closed) {
+    ExReleaseFastMutex(&port->Lock);
+    FltObjectDereference(port);
+    if (msg->Data) {
+      ExFreePool(msg->Data);
+    }
+    ExFreePool(msg);
+    return STATUS_PORT_DISCONNECTED_;
+  }
+  InsertTailList(&port->MessageQueue, &msg->MsgLinks);
+  if (expect_reply) {
+    InsertTailList(&port->ReplyQueue, &msg->ReplyLinks);
+  }
+  KeSetEvent(&port->MessageReady, IO_NO_INCREMENT, FALSE);
+  ExReleaseFastMutex(&port->Lock);
+
+  if (!expect_reply) {
+    FltObjectDereference(port);
+    return STATUS_SUCCESS;
+  }
+
+  NTSTATUS wst = KeWaitForSingleObject(
+    &msg->DoneEvent, Executive, KernelMode, FALSE, timeout);
+  ExAcquireFastMutex(&port->Lock);
+  if (msg->MsgLinks.Flink && msg->MsgLinks.Blink) {
+    RemoveEntryList(&msg->MsgLinks);
+    msg->MsgLinks.Flink = nullptr;
+    msg->MsgLinks.Blink = nullptr;
+  }
+  if (msg->ReplyLinks.Flink && msg->ReplyLinks.Blink) {
+    RemoveEntryList(&msg->ReplyLinks);
+    msg->ReplyLinks.Flink = nullptr;
+    msg->ReplyLinks.Blink = nullptr;
+  }
+  NTSTATUS result = msg->Replied ? msg->ReplyStatus
+                                 : (wst == STATUS_TIMEOUT
+                                      ? STATUS_TIMEOUT
+                                      : STATUS_PORT_DISCONNECTED_);
+  ULONG written = msg->Replied ? msg->ReplyWritten : 0;
+  ExReleaseFastMutex(&port->Lock);
+
+  *reply_len = written;
+  if (msg->Data) {
+    ExFreePool(msg->Data);
+  }
+  ExFreePool(msg);
+  FltObjectDereference(port);
+  return result;
 }
 
 NTSTATUS NTAPI FltAllocateContext(PFLT_FILTER filter, USHORT context_type,
@@ -1396,6 +2463,13 @@ NTSTATUS NTAPI FltAllocateContext(PFLT_FILTER filter, USHORT context_type,
       context_type != 8u && context_type != 16u && context_type != 32u &&
       context_type != 64u)
     return STATUS_INVALID_PARAMETER;
+  PFLT_CONTEXT_CLEANUP_CALLBACK cleanup = nullptr;
+  for (ULONG i = 0; i < filter->ContextCount; i++) {
+    if (filter->Contexts[i].ContextType == context_type) {
+      cleanup = filter->Contexts[i].ContextCleanupCallback;
+      break;
+    }
+  }
   ULONG64 flags = (pool_type & 1) ? POOL_FLAG_PAGED : POOL_FLAG_NON_PAGED;
   FLT_CTX_HDR *hdr =
       ExAllocatePool2(flags, sizeof(*hdr) + context_size, FLT_TAG);
@@ -1407,6 +2481,7 @@ NTSTATUS NTAPI FltAllocateContext(PFLT_FILTER filter, USHORT context_type,
   hdr->Refs = 1;
   hdr->Filter = filter;
   hdr->Size = context_size;
+  hdr->CleanupCallback = cleanup;
   *returned_context = hdr + 1;
   return STATUS_SUCCESS;
 }
@@ -1429,6 +2504,9 @@ void NTAPI FltReleaseContext(PVOID context)
   if (hdr->Magic != FLT_MAGIC_CTX)
     return;
   if (__atomic_sub_fetch(&hdr->Refs, 1, __ATOMIC_ACQ_REL) == 0) {
+    if (hdr->CleanupCallback) {
+      hdr->CleanupCallback(context, hdr->Type);
+    }
     hdr->Magic = 0;
     ExFreePool(hdr);
   }
@@ -2382,18 +3460,55 @@ static void flt_init_instance_strings(PFLT_INSTANCE inst, PFLT_FILTER filter,
     name_src = instance_name->Buffer;
     name_bytes = instance_name->Length;
   }
+  else if (filter->DefaultInstanceName.Buffer &&
+           filter->DefaultInstanceName.Length) {
+    name_src = filter->DefaultInstanceName.Buffer;
+    name_bytes = filter->DefaultInstanceName.Length;
+  }
   else {
     flt_filter_leaf_name(filter, &name_src, &name_bytes);
   }
   if (name_bytes) {
     inst->InstanceNameBuf = ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, name_bytes + sizeof(WCHAR), FLT_TAG);
+      POOL_FLAG_NON_PAGED, name_bytes + sizeof(WCHAR), FLT_TAG);
     if (inst->InstanceNameBuf) {
       memcpy(inst->InstanceNameBuf, name_src, name_bytes);
       inst->InstanceNameBuf[name_bytes / sizeof(WCHAR)] = 0;
       inst->InstanceName.Buffer = inst->InstanceNameBuf;
       inst->InstanceName.Length = name_bytes;
       inst->InstanceName.MaximumLength = (USHORT)(name_bytes + sizeof(WCHAR));
+    }
+  }
+
+  WCHAR reg_alt[64] = {};
+  USHORT reg_alt_bytes = 0;
+  if ((!altitude || !altitude->Buffer || !altitude->Length) &&
+      instance_name && instance_name->Buffer && instance_name->Length) {
+    const WCHAR *leaf = nullptr;
+    USHORT leaf_bytes = 0;
+    flt_filter_leaf_name(filter, &leaf, &leaf_bytes);
+    ULONG leaf_chars = leaf_bytes / sizeof(WCHAR);
+    ULONG iname_chars = instance_name->Length / sizeof(WCHAR);
+    if (leaf && leaf_chars && leaf_chars < 64 && iname_chars < 96) {
+      WCHAR key_path[256] = {};
+      static const WCHAR svc_pfx[] =
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
+      static const WCHAR inst_mid[] = L"\\Instances\\";
+      ULONG pos = 0;
+      ULONG pfx_len = RTL_NUMBER_OF(svc_pfx) - 1;
+      ULONG mid_len = RTL_NUMBER_OF(inst_mid) - 1;
+      memcpy(key_path + pos, svc_pfx, pfx_len * sizeof(WCHAR));
+      pos += pfx_len;
+      memcpy(key_path + pos, leaf, leaf_chars * sizeof(WCHAR));
+      pos += leaf_chars;
+      memcpy(key_path + pos, inst_mid, mid_len * sizeof(WCHAR));
+      pos += mid_len;
+      memcpy(key_path + pos, instance_name->Buffer,
+             iname_chars * sizeof(WCHAR));
+      pos += iname_chars;
+      key_path[pos] = 0;
+      flt_read_reg_sz(
+        key_path, L"Altitude", reg_alt, RTL_NUMBER_OF(reg_alt), &reg_alt_bytes);
     }
   }
 
@@ -2404,8 +3519,16 @@ static void flt_init_instance_strings(PFLT_INSTANCE inst, PFLT_FILTER filter,
     alt_src = altitude->Buffer;
     alt_bytes = altitude->Length;
   }
+  else if (reg_alt_bytes) {
+    alt_src = reg_alt;
+    alt_bytes = reg_alt_bytes;
+  }
+  else if (filter->DefaultAltitude.Buffer && filter->DefaultAltitude.Length) {
+    alt_src = filter->DefaultAltitude.Buffer;
+    alt_bytes = filter->DefaultAltitude.Length;
+  }
   inst->AltitudeBuf = ExAllocatePool2(
-      POOL_FLAG_NON_PAGED, alt_bytes + sizeof(WCHAR), FLT_TAG);
+    POOL_FLAG_NON_PAGED, alt_bytes + sizeof(WCHAR), FLT_TAG);
   if (inst->AltitudeBuf) {
     memcpy(inst->AltitudeBuf, alt_src, alt_bytes);
     inst->AltitudeBuf[alt_bytes / sizeof(WCHAR)] = 0;
@@ -2413,6 +3536,23 @@ static void flt_init_instance_strings(PFLT_INSTANCE inst, PFLT_FILTER filter,
     inst->Altitude.Length = alt_bytes;
     inst->Altitude.MaximumLength = (USHORT)(alt_bytes + sizeof(WCHAR));
   }
+}
+
+static void flt_insert_volume_instance_sorted(PFLT_VOLUME volume,
+                                              PFLT_INSTANCE inst)
+{
+  for (PLIST_ENTRY e = volume->Instances.Flink; e != &volume->Instances;
+       e = e->Flink) {
+    PFLT_INSTANCE other = CONTAINING_RECORD(e, FLT_INSTANCE, VolumeLinks);
+    if (flt_compare_altitudes(&inst->Altitude, &other->Altitude) > 0) {
+      inst->VolumeLinks.Flink = e;
+      inst->VolumeLinks.Blink = e->Blink;
+      e->Blink->Flink = &inst->VolumeLinks;
+      e->Blink = &inst->VolumeLinks;
+      return;
+    }
+  }
+  InsertTailList(&volume->Instances, &inst->VolumeLinks);
 }
 
 static NTSTATUS flt_attach_instance_ex(PFLT_FILTER filter, PFLT_VOLUME volume,
@@ -2523,7 +3663,7 @@ static NTSTATUS flt_attach_instance_ex(PFLT_FILTER filter, PFLT_VOLUME volume,
   }
   if (!inst->Detached) {
     InsertTailList(&filter->Instances, &inst->FilterLinks);
-    InsertTailList(&volume->Instances, &inst->VolumeLinks);
+    flt_insert_volume_instance_sorted(volume, inst);
     InsertTailList(&g_instance_buckets[ib], &inst->HashLinks);
     inst->InHash = TRUE;
     ExReleaseFastMutex(&g_lock);
@@ -2535,7 +3675,7 @@ static NTSTATUS flt_attach_instance_ex(PFLT_FILTER filter, PFLT_VOLUME volume,
   }
   if (!allow_duplicate) {
     InsertTailList(&filter->Instances, &inst->FilterLinks);
-    InsertTailList(&volume->Instances, &inst->VolumeLinks);
+    flt_insert_volume_instance_sorted(volume, inst);
     InsertTailList(&g_instance_buckets[ib], &inst->HashLinks);
     inst->InHash = TRUE;
   }
@@ -2565,9 +3705,27 @@ static inline const FLT_OPERATION_REGISTRATION *flt_find_op(
   return idx != 0xFFu ? &filter->Operations[idx] : nullptr;
 }
 
-static ULONG flt_snapshot_filters(UCHAR major, PFLT_FILTER *out, ULONG cap)
+static PCUNICODE_STRING flt_effective_altitude(PFLT_FILTER f, PFLT_VOLUME vol)
+{
+  if (vol) {
+    for (PLIST_ENTRY e = f->Instances.Flink; e != &f->Instances; e = e->Flink) {
+      PFLT_INSTANCE inst = CONTAINING_RECORD(e, FLT_INSTANCE, FilterLinks);
+      if (inst->Volume == vol && !inst->Detached && inst->Altitude.Length) {
+        return &inst->Altitude;
+      }
+    }
+  }
+  return &f->DefaultAltitude;
+}
+
+static ULONG flt_snapshot_filters(UCHAR major, PFLT_VOLUME vol,
+                                  PFLT_FILTER *out, ULONG cap)
 {
   ULONG n = 0;
+  UNICODE_STRING alts[32];
+  if (cap > RTL_NUMBER_OF(alts)) {
+    cap = RTL_NUMBER_OF(alts);
+  }
   ExAcquireFastMutex(&g_lock);
   for (PLIST_ENTRY e = g_filters.Flink; e != &g_filters && n < cap;
        e = e->Flink) {
@@ -2577,14 +3735,25 @@ static ULONG flt_snapshot_filters(UCHAR major, PFLT_FILTER *out, ULONG cap)
     if (!flt_find_op(f, major))
       continue;
     FltObjectReference(f);
-    out[n++] = f;
+    PCUNICODE_STRING alt = flt_effective_altitude(f, vol);
+    ULONG pos = n;
+    while (pos > 0 && flt_compare_altitudes(alt, &alts[pos - 1]) > 0) {
+      out[pos] = out[pos - 1];
+      alts[pos] = alts[pos - 1];
+      pos--;
+    }
+    out[pos] = f;
+    alts[pos] = *alt;
+    n++;
   }
   ExReleaseFastMutex(&g_lock);
   return n;
 }
 
-static void flt_fill_irp_params(UCHAR major, PIO_STACK_LOCATION stack, PIRP irp,
-                                FLT_IO_PARAMETER_BLOCK *iopb)
+static void flt_fill_irp_params(UCHAR major, PDEVICE_OBJECT device,
+                                PIO_STACK_LOCATION stack, PIRP irp,
+                                FLT_IO_PARAMETER_BLOCK *iopb,
+                                PULONG data_flags)
 {
   UCHAR *p = iopb->Parameters;
   if (major == IRP_MJ_CREATE) {
@@ -2602,6 +3771,9 @@ static void flt_fill_irp_params(UCHAR major, PIO_STACK_LOCATION stack, PIRP irp,
     *(FILE_INFORMATION_CLASS *)(p + 0x08) =
         stack->Parameters.QueryFile.FileInformationClass;
     *(PVOID *)(p + 0x10) = irp->AssociatedIrp.SystemBuffer;
+    if (irp->AssociatedIrp.SystemBuffer) {
+      *data_flags |= FLTFL_CALLBACK_DATA_SYSTEM_BUFFER;
+    }
   }
   else if (major == IRP_MJ_SET_INFORMATION) {
     *(ULONG *)(p + 0x00) = stack->Parameters.SetFile.Length;
@@ -2612,19 +3784,33 @@ static void flt_fill_irp_params(UCHAR major, PIO_STACK_LOCATION stack, PIRP irp,
     *(PVOID *)(p + 0x20) = irp->AssociatedIrp.SystemBuffer
                                ? irp->AssociatedIrp.SystemBuffer
                                : irp->UserBuffer;
+    if (irp->AssociatedIrp.SystemBuffer) {
+      *data_flags |= FLTFL_CALLBACK_DATA_SYSTEM_BUFFER;
+    }
   }
   else if (major == IRP_MJ_READ || major == IRP_MJ_WRITE) {
     *(ULONG *)(p + 0x00) = stack->Parameters.Read.Length;
     *(ULONG *)(p + 0x08) = stack->Parameters.Read.Key;
     *(LARGE_INTEGER *)(p + 0x10) = stack->Parameters.Read.ByteOffset;
-    *(PVOID *)(p + 0x18) = irp->UserBuffer;
+    BOOLEAN buffered =
+      ((irp->Flags & IRP_BUFFERED_IO) != 0) ||
+      (device && (device->Flags & DO_BUFFERED_IO) != 0) ||
+      (!irp->UserBuffer && irp->AssociatedIrp.SystemBuffer != nullptr);
+    PVOID buf = buffered ? irp->AssociatedIrp.SystemBuffer : irp->UserBuffer;
+    *(PVOID *)(p + 0x18) = buf;
     *(PMDL *)(p + 0x20) = irp->MdlAddress;
+    if (buffered && buf) {
+      *data_flags |= FLTFL_CALLBACK_DATA_SYSTEM_BUFFER;
+    }
   }
   else if (major == IRP_MJ_QUERY_VOLUME_INFORMATION) {
     *(ULONG *)(p + 0x00) = stack->Parameters.QueryVolume.Length;
     *(FS_INFORMATION_CLASS *)(p + 0x08) =
         stack->Parameters.QueryVolume.FsInformationClass;
     *(PVOID *)(p + 0x10) = irp->AssociatedIrp.SystemBuffer;
+    if (irp->AssociatedIrp.SystemBuffer) {
+      *data_flags |= FLTFL_CALLBACK_DATA_SYSTEM_BUFFER;
+    }
   }
   else if (major == IRP_MJ_DIRECTORY_CONTROL &&
            stack->MinorFunction == IRP_MN_QUERY_DIRECTORY) {
@@ -2646,6 +3832,9 @@ static void flt_fill_irp_params(UCHAR major, PIO_STACK_LOCATION stack, PIRP irp,
     *(ULONG *)(p + 0x10) = code;
     if (method == METHOD_BUFFERED) {
       *(PVOID *)(p + 0x18) = irp->AssociatedIrp.SystemBuffer;
+      if (irp->AssociatedIrp.SystemBuffer) {
+        *data_flags |= FLTFL_CALLBACK_DATA_SYSTEM_BUFFER;
+      }
     }
     else if (method == METHOD_NEITHER) {
       *(PVOID *)(p + 0x18) = stack->Parameters.DeviceIoControl.Type3InputBuffer;
@@ -2682,6 +3871,118 @@ static void flt_fill_irp_params(UCHAR major, PIO_STACK_LOCATION stack, PIRP irp,
   }
 }
 
+static void flt_sync_dirty_to_irp(UCHAR major, PDEVICE_OBJECT device,
+                                  PIO_STACK_LOCATION stack, PIRP irp,
+                                  FLT_CALLBACK_DATA *data)
+{
+  FLT_IO_PARAMETER_BLOCK *iopb = data->Iopb;
+  UCHAR *p = iopb->Parameters;
+  irp->Flags = iopb->IrpFlags;
+  stack->MinorFunction = iopb->MinorFunction;
+  stack->Flags = iopb->OperationFlags;
+  stack->FileObject = iopb->TargetFileObject;
+  irp->IoStatus = data->IoStatus;
+
+  if (major == IRP_MJ_CREATE) {
+    stack->Parameters.Create.SecurityContext = *(PIO_SECURITY_CONTEXT *)(p + 0x00);
+    stack->Parameters.Create.Options = *(ULONG *)(p + 0x08);
+    stack->Parameters.Create.FileAttributes = *(USHORT *)(p + 0x10);
+    stack->Parameters.Create.ShareAccess = *(USHORT *)(p + 0x12);
+    stack->Parameters.Create.EaLength = *(ULONG *)(p + 0x18);
+    irp->AssociatedIrp.SystemBuffer = *(PVOID *)(p + 0x20);
+    irp->Overlay.AllocationSize = *(LARGE_INTEGER *)(p + 0x28);
+  }
+  else if (major == IRP_MJ_QUERY_INFORMATION) {
+    stack->Parameters.QueryFile.Length = *(ULONG *)(p + 0x00);
+    stack->Parameters.QueryFile.FileInformationClass =
+      *(FILE_INFORMATION_CLASS *)(p + 0x08);
+    irp->AssociatedIrp.SystemBuffer = *(PVOID *)(p + 0x10);
+  }
+  else if (major == IRP_MJ_SET_INFORMATION) {
+    stack->Parameters.SetFile.Length = *(ULONG *)(p + 0x00);
+    stack->Parameters.SetFile.FileInformationClass =
+      *(FILE_INFORMATION_CLASS *)(p + 0x08);
+    stack->Parameters.SetFile.FileObject = *(PFILE_OBJECT *)(p + 0x10);
+    stack->Parameters.SetFile.ReplaceIfExists = *(UCHAR *)(p + 0x18);
+    if (irp->AssociatedIrp.SystemBuffer ||
+        (data->Flags & FLTFL_CALLBACK_DATA_SYSTEM_BUFFER)) {
+      irp->AssociatedIrp.SystemBuffer = *(PVOID *)(p + 0x20);
+    }
+    else {
+      irp->UserBuffer = *(PVOID *)(p + 0x20);
+    }
+  }
+  else if (major == IRP_MJ_READ || major == IRP_MJ_WRITE) {
+    stack->Parameters.Read.Length = *(ULONG *)(p + 0x00);
+    stack->Parameters.Read.Key = *(ULONG *)(p + 0x08);
+    stack->Parameters.Read.ByteOffset = *(LARGE_INTEGER *)(p + 0x10);
+    BOOLEAN buffered =
+      ((data->Flags & FLTFL_CALLBACK_DATA_SYSTEM_BUFFER) != 0) ||
+      ((irp->Flags & IRP_BUFFERED_IO) != 0) ||
+      (device && (device->Flags & DO_BUFFERED_IO) != 0);
+    if (buffered) {
+      irp->AssociatedIrp.SystemBuffer = *(PVOID *)(p + 0x18);
+    }
+    else {
+      irp->UserBuffer = *(PVOID *)(p + 0x18);
+    }
+    irp->MdlAddress = *(PMDL *)(p + 0x20);
+  }
+  else if (major == IRP_MJ_QUERY_VOLUME_INFORMATION) {
+    stack->Parameters.QueryVolume.Length = *(ULONG *)(p + 0x00);
+    stack->Parameters.QueryVolume.FsInformationClass =
+      *(FS_INFORMATION_CLASS *)(p + 0x08);
+    irp->AssociatedIrp.SystemBuffer = *(PVOID *)(p + 0x10);
+  }
+  else if (major == IRP_MJ_DIRECTORY_CONTROL &&
+           stack->MinorFunction == IRP_MN_QUERY_DIRECTORY) {
+    stack->Parameters.QueryDirectory.Length = *(ULONG *)(p + 0x00);
+    stack->Parameters.QueryDirectory.FileName = *(PUNICODE_STRING *)(p + 0x08);
+    stack->Parameters.QueryDirectory.FileInformationClass =
+      *(FILE_INFORMATION_CLASS *)(p + 0x10);
+    stack->Parameters.QueryDirectory.FileIndex = *(ULONG *)(p + 0x18);
+    irp->UserBuffer = *(PVOID *)(p + 0x20);
+    irp->MdlAddress = *(PMDL *)(p + 0x28);
+  }
+  else if (major == IRP_MJ_FILE_SYSTEM_CONTROL ||
+           major == IRP_MJ_DEVICE_CONTROL ||
+           major == IRP_MJ_INTERNAL_DEVICE_CONTROL) {
+    ULONG code = *(ULONG *)(p + 0x10);
+    ULONG method = code & 3u;
+    stack->Parameters.DeviceIoControl.OutputBufferLength = *(ULONG *)(p + 0x00);
+    stack->Parameters.DeviceIoControl.InputBufferLength = *(ULONG *)(p + 0x08);
+    stack->Parameters.DeviceIoControl.IoControlCode = code;
+    if (method == METHOD_BUFFERED) {
+      irp->AssociatedIrp.SystemBuffer = *(PVOID *)(p + 0x18);
+    }
+    else if (method == METHOD_NEITHER) {
+      stack->Parameters.DeviceIoControl.Type3InputBuffer = *(PVOID *)(p + 0x18);
+      irp->UserBuffer = *(PVOID *)(p + 0x20);
+      irp->MdlAddress = *(PMDL *)(p + 0x28);
+    }
+    else {
+      irp->AssociatedIrp.SystemBuffer = *(PVOID *)(p + 0x18);
+      irp->UserBuffer = *(PVOID *)(p + 0x20);
+      irp->MdlAddress = *(PMDL *)(p + 0x28);
+    }
+  }
+  else if (major == IRP_MJ_QUERY_SECURITY) {
+    stack->Parameters.Others.Argument1 =
+      (PVOID)(ULONG_PTR)(*(ULONG *)(p + 0x00));
+    stack->Parameters.Others.Argument2 =
+      (PVOID)(ULONG_PTR)(*(ULONG *)(p + 0x08));
+    irp->UserBuffer = *(PVOID *)(p + 0x10);
+    irp->MdlAddress = *(PMDL *)(p + 0x18);
+  }
+  else if (major == IRP_MJ_SET_SECURITY) {
+    stack->Parameters.Others.Argument1 =
+      (PVOID)(ULONG_PTR)(*(ULONG *)(p + 0x00));
+    stack->Parameters.Others.Argument2 = *(PVOID *)(p + 0x08);
+  }
+}
+
+static void NTAPI flt_post_irp(PDEVICE_OBJECT device, PIRP irp, PVOID post_ctx);
+
 static NTSTATUS NTAPI flt_pre_irp(PDEVICE_OBJECT device, PIRP irp,
                                   PVOID *post_ctx, BOOLEAN *complete)
 {
@@ -2695,15 +3996,14 @@ static NTSTATUS NTAPI flt_pre_irp(PDEVICE_OBJECT device, PIRP irp,
   UCHAR major = stack->MajorFunction;
   if (!__atomic_load_n(&g_active_op_counts[major], __ATOMIC_ACQUIRE))
     return STATUS_SUCCESS;
-  PFLT_FILTER list[8];
-  ULONG count = flt_snapshot_filters(major, list, RTL_NUMBER_OF(list));
-  if (!count)
+  PFLT_VOLUME vol = flt_find_or_create_volume(device);
+  if (!vol)
     return STATUS_SUCCESS;
 
-  PFLT_VOLUME vol = flt_find_or_create_volume(device);
-  if (!vol) {
-    for (ULONG i = 0; i < count; i++)
-      FltObjectDereference(list[i]);
+  PFLT_FILTER list[16];
+  ULONG count = flt_snapshot_filters(major, vol, list, RTL_NUMBER_OF(list));
+  if (!count) {
+    FltObjectDereference(vol);
     return STATUS_SUCCESS;
   }
 
@@ -2733,12 +4033,13 @@ static NTSTATUS NTAPI flt_pre_irp(PDEVICE_OBJECT device, PIRP irp,
     w.InlineIopb.OperationFlags = stack->Flags;
     w.InlineIopb.TargetFileObject = stack->FileObject;
     w.InlineIopb.TargetInstance = inst;
-    flt_fill_irp_params(major, stack, irp, &w.InlineIopb);
 
     w.Data.Flags = FLTFL_CALLBACK_DATA_IRP_OPERATION;
     w.Data.Thread = cur_thread;
     w.Data.IoStatus = irp->IoStatus;
     w.Data.RequestorMode = irp->RequestorMode;
+    flt_fill_irp_params(
+      major, device, stack, irp, &w.InlineIopb, &w.Data.Flags);
 
     FLT_RELATED_OBJECTS related = {
       .Size = sizeof(related),
@@ -2762,6 +4063,11 @@ static NTSTATUS NTAPI flt_pre_irp(PDEVICE_OBJECT device, PIRP irp,
                             nullptr);
       action = w.PendingStatus;
       comp_ctx = w.PendingContext;
+    }
+
+    if (FltIsCallbackDataDirty(&w.Data)) {
+      flt_sync_dirty_to_irp(major, device, stack, irp, &w.Data);
+      FltClearCallbackDataDirty(&w.Data);
     }
 
     if (action == FLT_PREOP_COMPLETE) {
@@ -2808,13 +4114,8 @@ static NTSTATUS NTAPI flt_pre_irp(PDEVICE_OBJECT device, PIRP irp,
   FltObjectDereference(vol);
 
   if (*complete && post_list) {
-    for (ULONG i = post_list->Count; i > 0; i--) {
-      FLT_POST_ENTRY *pe = &post_list->Entries[i - 1];
-      FltObjectDereference(pe->Instance);
-      FltObjectDereference(pe->Volume);
-      FltObjectDereference(pe->Filter);
-    }
-    flt_free_post_list(post_list);
+    flt_post_irp(device, irp, post_list);
+    result = irp->IoStatus.Status;
     post_list = nullptr;
   }
   *post_ctx = post_list;
@@ -2877,16 +4178,15 @@ static NTSTATUS NTAPI flt_pre_section_sync(PFILE_OBJECT file, ULONG sync_type,
   if (!dev)
     return STATUS_SUCCESS;
 
-  PFLT_FILTER list[8];
-  ULONG count = flt_snapshot_filters(IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
-                                     list, RTL_NUMBER_OF(list));
-  if (!count)
+  PFLT_VOLUME vol = flt_find_or_create_volume(dev);
+  if (!vol)
     return STATUS_SUCCESS;
 
-  PFLT_VOLUME vol = flt_find_or_create_volume(dev);
-  if (!vol) {
-    for (ULONG i = 0; i < count; i++)
-      FltObjectDereference(list[i]);
+  PFLT_FILTER list[16];
+  ULONG count = flt_snapshot_filters(IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
+                                     vol, list, RTL_NUMBER_OF(list));
+  if (!count) {
+    FltObjectDereference(vol);
     return STATUS_SUCCESS;
   }
 
@@ -3049,15 +4349,15 @@ static void NTAPI flt_release_section_sync(PFILE_OBJECT file)
                            : file->DeviceObject;
   if (!dev)
     return;
-  PFLT_FILTER list[8];
-  ULONG count = flt_snapshot_filters(
-      IRP_MJ_RELEASE_FOR_SECTION_SYNCHRONIZATION, list, RTL_NUMBER_OF(list));
-  if (!count)
-    return;
   PFLT_VOLUME vol = flt_find_or_create_volume(dev);
-  if (!vol) {
-    for (ULONG i = 0; i < count; i++)
-      FltObjectDereference(list[i]);
+  if (!vol)
+    return;
+  PFLT_FILTER list[16];
+  ULONG count = flt_snapshot_filters(
+      IRP_MJ_RELEASE_FOR_SECTION_SYNCHRONIZATION, vol, list,
+      RTL_NUMBER_OF(list));
+  if (!count) {
+    FltObjectDereference(vol);
     return;
   }
   PETHREAD cur_thread = PsGetCurrentThread();
@@ -7075,6 +8375,7 @@ NTSTATUS NTAPI DllInitialize(PUNICODE_STRING registry)
   (void)registry;
   ensure_flt_lock();
   register_fltmgr_calls();
+  flt_ensure_port_driver();
   return STATUS_SUCCESS;
 }
 

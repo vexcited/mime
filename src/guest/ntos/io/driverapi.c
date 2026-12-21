@@ -188,6 +188,7 @@ typedef struct KERNEL_EA_FILE {
   LIST_ENTRY Links;
   ULONG Volume;
   ULONG64 FileId;
+  PWSTR Path;
   LIST_ENTRY Items;
 } KERNEL_EA_FILE;
 
@@ -222,6 +223,124 @@ static BOOLEAN ea_name_eq(const char *a, ULONG alen, const char *b, ULONG blen)
       return FALSE;
   }
   return TRUE;
+}
+
+static BOOLEAN ea_name_prefix(const char *name, ULONG nlen, const char *prefix,
+                              ULONG plen)
+{
+  if (nlen < plen)
+    return FALSE;
+  for (ULONG i = 0; i < plen; i++) {
+    UCHAR ca = (UCHAR)name[i];
+    UCHAR cb = (UCHAR)prefix[i];
+    if (ca >= 'a' && ca <= 'z')
+      ca -= 'a' - 'A';
+    if (cb >= 'a' && cb <= 'z')
+      cb -= 'a' - 'A';
+    if (ca != cb)
+      return FALSE;
+  }
+  return TRUE;
+}
+
+static PCWSTR ea_strip_path_prefix(PCWSTR path)
+{
+  if (!path)
+    return L"";
+  if (path[0] == L'\\' && path[1] == L'?' && path[2] == L'?' &&
+      path[3] == L'\\' && path[4] && path[5] == L':') {
+    return path + 6;
+  }
+  if (path[0] && path[1] == L':')
+    return path + 2;
+  static const WCHAR dev_prefix[] = L"\\Device\\HarddiskVolume";
+  ULONG plen = (ULONG)(RTL_NUMBER_OF(dev_prefix) - 1u);
+  if (!_wcsnicmp(path, dev_prefix, plen)) {
+    PCWSTR p = path + plen;
+    while (*p >= L'0' && *p <= L'9')
+      p++;
+    if (*p == L'\\')
+      return p;
+  }
+  return path;
+}
+
+static BOOLEAN ea_path_eq(PCWSTR a, PCWSTR b)
+{
+  if (!a || !b)
+    return FALSE;
+  a = ea_strip_path_prefix(a);
+  b = ea_strip_path_prefix(b);
+  while (*a == L'\\')
+    a++;
+  while (*b == L'\\')
+    b++;
+  if (!*a || !*b)
+    return FALSE;
+  return _wcsicmp(a, b) == 0;
+}
+
+static PWSTR ea_dup_file_path(PFILE_OBJECT file)
+{
+  if (!file || !file->FileName.Buffer || !file->FileName.Length)
+    return nullptr;
+  ULONG chars = file->FileName.Length / sizeof(WCHAR);
+  PWSTR copy = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                               (SIZE_T)(chars + 1u) * sizeof(WCHAR), EA_TAG);
+  if (!copy)
+    return nullptr;
+  memcpy(copy, file->FileName.Buffer, chars * sizeof(WCHAR));
+  copy[chars] = 0;
+  return copy;
+}
+
+void IoPurgeKernelEas(PCWSTR path)
+{
+  if (!path || !path[0])
+    return;
+  LIST_ENTRY dead_items;
+  LIST_ENTRY dead_files;
+  InitializeListHead(&dead_items);
+  InitializeListHead(&dead_files);
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_ea_lock, &irql);
+  for (PLIST_ENTRY fe = g_ea_files.Flink; fe != &g_ea_files;) {
+    PLIST_ENTRY fnext = fe->Flink;
+    KERNEL_EA_FILE *f = CONTAINING_RECORD(fe, KERNEL_EA_FILE, Links);
+    if (f->Path && ea_path_eq(f->Path, path)) {
+      for (PLIST_ENTRY ie = f->Items.Flink; ie != &f->Items;) {
+        PLIST_ENTRY inext = ie->Flink;
+        KERNEL_EA_ITEM *it = CONTAINING_RECORD(ie, KERNEL_EA_ITEM, Links);
+        if (ea_name_prefix(it->Name, it->NameLength, "$Kernel.Purge.", 14u)) {
+          RemoveEntryList(&it->Links);
+          InsertTailList(&dead_items, &it->Links);
+        }
+        ie = inext;
+      }
+      if (IsListEmpty(&f->Items)) {
+        RemoveEntryList(&f->Links);
+        InsertTailList(&dead_files, &f->Links);
+      }
+    }
+    fe = fnext;
+  }
+  KeReleaseSpinLock(&g_ea_lock, irql);
+
+  while (!IsListEmpty(&dead_items)) {
+    PLIST_ENTRY e = RemoveHeadList(&dead_items);
+    KERNEL_EA_ITEM *it = CONTAINING_RECORD(e, KERNEL_EA_ITEM, Links);
+    if (it->Value)
+      ExFreePoolWithTag(it->Value, EA_TAG);
+    ExFreePoolWithTag(it, EA_TAG);
+  }
+  while (!IsListEmpty(&dead_files)) {
+    PLIST_ENTRY e = RemoveHeadList(&dead_files);
+    KERNEL_EA_FILE *f = CONTAINING_RECORD(e, KERNEL_EA_FILE, Links);
+    if (f->Path)
+      ExFreePoolWithTag(f->Path, EA_TAG);
+    ExFreePoolWithTag(f, EA_TAG);
+  }
 }
 
 static KERNEL_EA_FILE *ea_find_file_locked(ULONG vol, ULONG64 fid)
@@ -399,6 +518,9 @@ NTSTATUS NTAPI FsRtlSetKernelEaFile(PFILE_OBJECT file, PVOID buffer,
     pos += next;
   }
 
+  PWSTR path_copy = ea_dup_file_path(file);
+  PWSTR old_path = nullptr;
+
   KIRQL irql;
   KeAcquireSpinLock(&g_ea_lock, &irql);
   KERNEL_EA_FILE *f = ea_find_file_locked(vol, fid);
@@ -406,12 +528,23 @@ NTSTATUS NTAPI FsRtlSetKernelEaFile(PFILE_OBJECT file, PVOID buffer,
     f = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*f), EA_TAG);
     if (!f) {
       KeReleaseSpinLock(&g_ea_lock, irql);
+      if (path_copy)
+        ExFreePoolWithTag(path_copy, EA_TAG);
       return STATUS_INSUFFICIENT_RESOURCES;
     }
     f->Volume = vol;
     f->FileId = fid;
+    f->Path = path_copy;
+    path_copy = nullptr;
     InitializeListHead(&f->Items);
     InsertTailList(&g_ea_files, &f->Links);
+  }
+  else if (path_copy) {
+    if (!f->Path || !ea_path_eq(f->Path, path_copy)) {
+      old_path = f->Path;
+      f->Path = path_copy;
+      path_copy = nullptr;
+    }
   }
 
   pos = 0;
@@ -467,5 +600,9 @@ NTSTATUS NTAPI FsRtlSetKernelEaFile(PFILE_OBJECT file, PVOID buffer,
     pos += next;
   }
   KeReleaseSpinLock(&g_ea_lock, irql);
+  if (path_copy)
+    ExFreePoolWithTag(path_copy, EA_TAG);
+  if (old_path)
+    ExFreePoolWithTag(old_path, EA_TAG);
   return st;
 }

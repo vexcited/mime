@@ -986,7 +986,181 @@ static BOOLEAN ndis_find_if(const GUID *guid, NSI_IF *out)
   return best != nullptr;
 }
 
+NTSTATUS NTAPI ZwOpenKey(PHANDLE handle, ACCESS_MASK access,
+                         POBJECT_ATTRIBUTES attributes);
+NTSTATUS NTAPI ZwEnumerateKey(HANDLE key, ULONG index, ULONG klass, PVOID info,
+                              ULONG length, PULONG returned);
+NTSTATUS NTAPI ZwQueryValueKey(HANDLE key, PUNICODE_STRING name, ULONG klass,
+                               PVOID info, ULONG length, PULONG returned);
+
+static BOOLEAN ndis_lookup_perm_mac(ULONG index, UCHAR out[6])
+{
+  MIME_AFD_CONFIG *c = AfdCopyConfig();
+  if (!c) {
+    return FALSE;
+  }
+  BOOLEAN found = FALSE;
+  SIZE_T room = c->Size > sizeof(*c) ? c->Size - sizeof(*c) : 0;
+  ULONG count = c->Links;
+  if (count > room / sizeof(MimeNetLink)) {
+    count = (ULONG)(room / sizeof(MimeNetLink));
+  }
+  const MimeNetLink *links = (const MimeNetLink *)(c + 1);
+  for (ULONG i = 0; i < count; i++) {
+    if (links[i].index != index) {
+      continue;
+    }
+    const UCHAR *p = links[i].perm_mac;
+    if ((p[0] | p[1] | p[2] | p[3] | p[4] | p[5]) != 0) {
+      memcpy(out, p, 6);
+      found = TRUE;
+    }
+    break;
+  }
+  ExFreePool(c);
+  return found;
+}
+
+static int hex_nibble(WCHAR ch)
+{
+  if (ch >= L'0' && ch <= L'9') {
+    return ch - L'0';
+  }
+  if (ch >= L'a' && ch <= L'f') {
+    return ch - L'a' + 10;
+  }
+  if (ch >= L'A' && ch <= L'F') {
+    return ch - L'A' + 10;
+  }
+  return -1;
+}
+
+static BOOLEAN parse_reg_mac(PCWSTR text, ULONG chars, UCHAR out[6])
+{
+  UCHAR bytes[6] = {};
+  ULONG nibs = 0;
+  for (ULONG i = 0; i < chars && text[i]; i++) {
+    WCHAR ch = text[i];
+    if (ch == L'-' || ch == L':' || ch == L' ') {
+      continue;
+    }
+    int v = hex_nibble(ch);
+    if (v < 0 || nibs >= 12) {
+      return FALSE;
+    }
+    if ((nibs & 1u) == 0) {
+      bytes[nibs >> 1] = (UCHAR)(v << 4);
+    }
+    else {
+      bytes[nibs >> 1] |= (UCHAR)v;
+    }
+    nibs++;
+  }
+  if (nibs != 12) {
+    return FALSE;
+  }
+  if ((bytes[0] & 1u) != 0 ||
+      (bytes[0] | bytes[1] | bytes[2] | bytes[3] | bytes[4] | bytes[5]) == 0) {
+    return FALSE;
+  }
+  memcpy(out, bytes, 6);
+  return TRUE;
+}
+
+static BOOLEAN ndis_lookup_reg_mac(const GUID *guid, UCHAR out[6])
+{
+  static const WCHAR class_path[] =
+    L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Class"
+    L"\\{4d36e972-e325-11ce-bfc1-08002be10318}";
+  WCHAR want[48];
+  _snwprintf(want, RTL_NUMBER_OF(want) - 1,
+             L"{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+             guid->Data1, guid->Data2, guid->Data3, guid->Data4[0],
+             guid->Data4[1], guid->Data4[2], guid->Data4[3], guid->Data4[4],
+             guid->Data4[5], guid->Data4[6], guid->Data4[7]);
+  want[RTL_NUMBER_OF(want) - 1] = 0;
+
+  UNICODE_STRING root_u;
+  RtlInitUnicodeString(&root_u, class_path);
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &root_u,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr,
+                             nullptr);
+  HANDLE root = nullptr;
+  if (!NT_SUCCESS(ZwOpenKey(&root, 0x00020019u, &oa))) {
+    return FALSE;
+  }
+
+  BOOLEAN found = FALSE;
+  UCHAR kbuf[256];
+  UCHAR vbuf[256];
+  UNICODE_STRING id_val = RTL_CONSTANT_STRING(L"NetCfgInstanceId");
+  UNICODE_STRING addr_val = RTL_CONSTANT_STRING(L"NetworkAddress");
+  for (ULONG idx = 0; idx < 64 && !found; idx++) {
+    ULONG got = 0;
+    if (!NT_SUCCESS(ZwEnumerateKey(root, idx, 0, kbuf, sizeof(kbuf), &got))) {
+      break;
+    }
+    ULONG name_len = 0;
+    memcpy(&name_len, kbuf + 12, sizeof(name_len));
+    if (!name_len || 16u + name_len > sizeof(kbuf) - 2u) {
+      continue;
+    }
+    WCHAR sub[64] = {};
+    ULONG chars = name_len / sizeof(WCHAR);
+    if (chars >= RTL_NUMBER_OF(sub)) {
+      continue;
+    }
+    memcpy(sub, kbuf + 16, chars * sizeof(WCHAR));
+    UNICODE_STRING sub_u;
+    RtlInitUnicodeString(&sub_u, sub);
+    OBJECT_ATTRIBUTES sub_oa;
+    InitializeObjectAttributes(&sub_oa, &sub_u,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, root,
+                               nullptr);
+    HANDLE sk = nullptr;
+    if (!NT_SUCCESS(ZwOpenKey(&sk, 0x00020019u, &sub_oa))) {
+      continue;
+    }
+    ULONG vgot = 0;
+    if (NT_SUCCESS(ZwQueryValueKey(sk, &id_val, 2, vbuf, sizeof(vbuf) - 2,
+                                   &vgot)) &&
+        vgot > 12u) {
+      ULONG vtype = 0, vlen = 0;
+      memcpy(&vtype, vbuf + 4, 4);
+      memcpy(&vlen, vbuf + 8, 4);
+      if (vtype == 1u && vlen >= 2u && 12u + vlen <= sizeof(vbuf) - 2u) {
+        vbuf[12u + vlen] = 0;
+        vbuf[12u + vlen + 1] = 0;
+        if (_wcsicmp((PCWSTR)(vbuf + 12), want) == 0) {
+          ULONG agot = 0;
+          if (NT_SUCCESS(ZwQueryValueKey(sk, &addr_val, 2, vbuf,
+                                         sizeof(vbuf) - 2, &agot)) &&
+              agot > 12u) {
+            ULONG atype = 0, alen = 0;
+            memcpy(&atype, vbuf + 4, 4);
+            memcpy(&alen, vbuf + 8, 4);
+            if (atype == 1u && alen >= 2u &&
+                12u + alen <= sizeof(vbuf) - 2u) {
+              vbuf[12u + alen] = 0;
+              vbuf[12u + alen + 1] = 0;
+              found = parse_reg_mac((PCWSTR)(vbuf + 12),
+                                    alen / sizeof(WCHAR), out);
+            }
+          }
+          ZwClose(sk);
+          break;
+        }
+      }
+    }
+    ZwClose(sk);
+  }
+  ZwClose(root);
+  return found;
+}
+
 static BOOLEAN ndis_query_oid(const NSI_ADAPTER_INFO *info,
+                              const UCHAR *perm_mac, ULONG perm_len,
                               const NSI_IF *iface, ULONG oid, ULONG max_out,
                               UCHAR reply[256], const void **out_src,
                               ULONG *out_need)
@@ -997,6 +1171,9 @@ static BOOLEAN ndis_query_oid(const NSI_ADAPTER_INFO *info,
 
   switch (oid) {
   case OID_802_3_PERMANENT_ADDRESS:
+    src = perm_mac;
+    need = perm_len;
+    break;
   case OID_802_3_CURRENT_ADDRESS:
   case OID_802_11_MAC_ADDRESS:
     src = info->Mac;
@@ -1053,9 +1230,9 @@ static BOOLEAN ndis_query_oid(const NSI_ADAPTER_INFO *info,
     *(ULONG *)reply = 65536u;
     break;
   case OID_GEN_VENDOR_ID:
-    reply[0] = info->Mac[0];
-    reply[1] = info->Mac[1];
-    reply[2] = info->Mac[2];
+    reply[0] = perm_len >= 1 ? perm_mac[0] : 0;
+    reply[1] = perm_len >= 2 ? perm_mac[1] : 0;
+    reply[2] = perm_len >= 3 ? perm_mac[2] : 0;
     reply[3] = 0;
     break;
   case OID_GEN_VENDOR_DESCRIPTION:
@@ -1177,6 +1354,19 @@ static NTSTATUS NTAPI ndis_device_control(PDEVICE_OBJECT device, PIRP irp)
   ULONG mac_bytes = iface.MacLength > 8 ? 8 : iface.MacLength;
   memcpy(info.Mac, iface.Mac, mac_bytes);
   info.MacLength = mac_bytes;
+  UCHAR perm_mac[8] = {};
+  ULONG perm_len = mac_bytes;
+  if (ndis_lookup_perm_mac(iface.Index, perm_mac)) {
+    perm_len = 6;
+  }
+  else {
+    memcpy(perm_mac, info.Mac, mac_bytes);
+  }
+  UCHAR reg_mac[6] = {};
+  if (ndis_lookup_reg_mac(&iface.Guid, reg_mac)) {
+    memcpy(info.Mac, reg_mac, 6);
+    info.MacLength = 6;
+  }
   ULONG di = 0;
   while (di < 63 && iface.Description[di]) {
     info.Description[di] =
@@ -1212,7 +1402,8 @@ static NTSTATUS NTAPI ndis_device_control(PDEVICE_OBJECT device, PIRP irp)
     UCHAR reply[256];
     const void *src = nullptr;
     ULONG need = 0;
-    if (!ndis_query_oid(&info, &iface, oid, out, reply, &src, &need))
+    if (!ndis_query_oid(&info, perm_mac, perm_len, &iface, oid, out, reply,
+                        &src, &need))
       return complete_irp(irp, STATUS_NOT_SUPPORTED);
     if (!need)
       return complete_irp_info(irp, STATUS_SUCCESS, 0);
@@ -1251,8 +1442,8 @@ static NTSTATUS NTAPI ndis_device_control(PDEVICE_OBJECT device, PIRP irp)
     UCHAR reply[256];
     const void *src = nullptr;
     ULONG need = 0;
-    if (!ndis_query_oid(&info, &iface, oids[i], sizeof(ULONG64), reply, &src,
-                        &need))
+    if (!ndis_query_oid(&info, perm_mac, perm_len, &iface, oids[i],
+                        sizeof(ULONG64), reply, &src, &need))
       continue;
     ULONG entry = 8u + need;
     ULONG aligned = (entry + 3u) & ~3u;

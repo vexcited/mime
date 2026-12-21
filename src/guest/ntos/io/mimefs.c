@@ -1,5 +1,28 @@
 #include "../ntos.h"
 
+extern void IoPurgeKernelEas(PCWSTR path);
+
+static void purge_file_kernel_eas(PFILE_OBJECT file)
+{
+  if (!file || !file->FileName.Buffer || !file->FileName.Length)
+    return;
+  ULONG chars = file->FileName.Length / sizeof(WCHAR);
+  WCHAR stack_buf[260];
+  PWSTR buf = stack_buf;
+  if (chars >= RTL_NUMBER_OF(stack_buf)) {
+    buf = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                          (SIZE_T)(chars + 1u) * sizeof(WCHAR),
+                          KI_TAG('N', 't', 'f', 's'));
+    if (!buf)
+      return;
+  }
+  memcpy(buf, file->FileName.Buffer, chars * sizeof(WCHAR));
+  buf[chars] = 0;
+  IoPurgeKernelEas(buf);
+  if (buf != stack_buf)
+    ExFreePool(buf);
+}
+
 #define MIMEFS_CHUNK (128 * 1024)
 #define STATUS_USER_MAPPED_FILE ((NTSTATUS)0xC0000243L)
 #define STATUS_CANNOT_DELETE ((NTSTATUS)0xC0000121L)
@@ -25,6 +48,7 @@ typedef struct MIMEFS_COUNTERS {
 typedef struct MIMEFS_VOLUME {
     ULONG HostVolume;
     ULONG Serial;
+    ULONG64 VolumeSerial64;
     BOOLEAN Raw;     /* the disk device, \\.\PhysicalDrive0, which has the volume's drive behind it. */
     BOOLEAN Control; /* the \Ntfs file system control device registered with IoRegisterFileSystem. */
     BOOLEAN Esp;     /* EFI System Partition volume (GPT partition 2). */
@@ -40,6 +64,8 @@ typedef struct MIMEFS_VOLUME {
 static NTSTATUS volume_bytes(MIMEFS_VOLUME *vol, ULONGLONG *bytes);
 static BOOLEAN stat_name(ULONG volume, const WCHAR *path, ULONG chars, MimeFsInfo *info);
 static NTSTATUS volume_size(MIMEFS_VOLUME *vol, ULONG64 host, MimeFsVolumeInfo *out);
+static void usn_record(ULONG volume, ULONG64 file_id, PCUNICODE_STRING path,
+                       ULONG reason, ULONG attrs);
 
 typedef struct ESP_NODE ESP_NODE;
 
@@ -380,6 +406,7 @@ static NTSTATUS complete(PIRP irp, NTSTATUS status, ULONG_PTR info)
 static PDRIVER_OBJECT g_driver;
 static PDRIVER_OBJECT g_disk_driver;
 static PDRIVER_OBJECT g_volmgr_driver;
+static PDRIVER_OBJECT g_raid_driver;
 volatile LONG MimeFsAllowCmJournal;
 
 static BOOLEAN is_cm_journal_path(const WCHAR *name, ULONG chars)
@@ -422,7 +449,8 @@ static BOOLEAN is_mimefs_device(PDEVICE_OBJECT dev)
     return FALSE;
   if (dev->DriverObject == g_driver ||
       (g_disk_driver && dev->DriverObject == g_disk_driver) ||
-      (g_volmgr_driver && dev->DriverObject == g_volmgr_driver))
+      (g_volmgr_driver && dev->DriverObject == g_volmgr_driver) ||
+      (g_raid_driver && dev->DriverObject == g_raid_driver))
     return TRUE;
   if (dev->Vpb && dev->Vpb->DeviceObject &&
       dev->Vpb->DeviceObject->DriverObject == g_driver)
@@ -2160,13 +2188,21 @@ opened:
             file->SharedDelete = FALSE;
         }
     }
-    if (action == FILE_CREATED)
+    if (action == FILE_CREATED) {
         FsNotifyReport(vol->HostVolume, &file->FileName, FILE_ACTION_ADDED,
                        fcb->Directory ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME);
+        usn_record(vol->HostVolume, fcb->FileId, &file->FileName,
+                   0x80000100u,
+                   fcb->Directory ? FILE_ATTRIBUTE_DIRECTORY
+                                  : FILE_ATTRIBUTE_ARCHIVE);
+    }
     else if (action == FILE_OVERWRITTEN || action == FILE_SUPERSEDED) {
         FsNotifyReport(vol->HostVolume, &file->FileName, FILE_ACTION_MODIFIED,
                        FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        usn_record(vol->HostVolume, fcb->FileId, &file->FileName,
+                   0x00000005u, FILE_ATTRIBUTE_ARCHIVE);
         SeForgetSigningLevel(fcb->FileId);
+        purge_file_kernel_eas(file);
     }
     return complete(irp, STATUS_SUCCESS, action);
 }
@@ -2180,8 +2216,11 @@ static NTSTATUS NTAPI mimefs_cleanup(PDEVICE_OBJECT device, PIRP irp)
     /* the last handle is closing: flush its buffer before anything can look at the file again. */
     if (fcb && !fcb->Rom && !fcb->EspNode && !fcb->Directory)
         FsWbClose(&fcb->Wb);
-    if (fcb && fcb->Modified && !fcb->Rom && !fcb->EspNode && !fcb->Directory)
+    if (fcb && fcb->Modified && !fcb->Rom && !fcb->EspNode && !fcb->Directory) {
         add_attributes(file, fcb, FILE_ATTRIBUTE_ARCHIVE);
+        usn_record(fcb->Volume, fcb->FileId, &file->FileName,
+                   0x80000001u, FILE_ATTRIBUTE_ARCHIVE);
+    }
     /* and the open no longer stands in the way of others. */
     if (fcb && !fcb->Rom && !fcb->EspNode)
         share_close(fcb);
@@ -2223,6 +2262,10 @@ static NTSTATUS NTAPI mimefs_close(PDEVICE_OBJECT device, PIRP irp)
             if (hs == MIME_HC_STATUS_OK) {
                 FsNotifyReport(fcb->Volume, &file->FileName, FILE_ACTION_REMOVED,
                                fcb->Directory ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME);
+                usn_record(fcb->Volume, fcb->FileId, &file->FileName,
+                           0x80000200u,
+                           fcb->Directory ? FILE_ATTRIBUTE_DIRECTORY
+                                          : FILE_ATTRIBUTE_ARCHIVE);
                 SeForgetSigningLevel(fcb->FileId);
             }
         }
@@ -2293,7 +2336,10 @@ static NTSTATUS mimefs_append(PIRP irp, PIO_STACK_LOCATION stack, MIMEFS_FCB *fc
         PFILE_OBJECT file = stack->FileObject;
         if (file->Flags & FO_SYNCHRONOUS_IO)
             file->CurrentByteOffset.QuadPart = (LONGLONG)end;
+        purge_file_kernel_eas(file);
         FsNotifyReport(fcb->Volume, &file->FileName, FILE_ACTION_MODIFIED, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        usn_record(fcb->Volume, fcb->FileId, &file->FileName,
+                   0x00000003u, FILE_ATTRIBUTE_ARCHIVE);
     }
     return complete(irp, status, done);
 }
@@ -2328,6 +2374,16 @@ static ULONG gpt_crc(const UCHAR *data, ULONG length)
             crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1)));
     }
     return ~crc;
+}
+
+static ULONG64 make_volume_serial64(ULONG serial)
+{
+  return ((ULONG64)(serial ^ 0x5A3C9E17u) << 32) | (ULONG64)serial;
+}
+
+static void put16(UCHAR *at, USHORT value)
+{
+  memcpy(at, &value, sizeof(value));
 }
 
 static void put32(UCHAR *at, ULONG value)
@@ -2419,8 +2475,70 @@ static void extra_drive_guid(const MIMEFS_VOLUME *vol, UCHAR out[16])
   memcpy(out, &g, 16);
 }
 
+static void fill_ntfs_vbr(UCHAR vbr[512], ULONG64 part_start,
+                          ULONG64 part_sectors, ULONG64 serial64)
+{
+  memset(vbr, 0, 512);
+  vbr[0] = 0xEB;
+  vbr[1] = 0x52;
+  vbr[2] = 0x90;
+  memcpy(vbr + 3, "NTFS    ", 8);
+  put16(vbr + 0x0B, 512u);
+  vbr[0x0D] = 8u;
+  vbr[0x15] = 0xF8u;
+  put16(vbr + 0x18, 63u);
+  put16(vbr + 0x1A, 255u);
+  put32(vbr + 0x1C, part_start > 0xFFFFFFFFull ? 0xFFFFFFFFu : (ULONG)part_start);
+  vbr[0x24] = 0x80u;
+  vbr[0x26] = 0x80u;
+  ULONG64 total_sec = part_sectors > 1ull ? part_sectors - 1ull : 0ull;
+  put64(vbr + 0x28, total_sec);
+  ULONG64 clusters = total_sec / 8ull;
+  ULONG64 mft_lcn = clusters > 0x200000ull ? 786432ull : clusters / 4ull;
+  if (mft_lcn < 4ull)
+    mft_lcn = 4ull;
+  put64(vbr + 0x30, mft_lcn);
+  put64(vbr + 0x38, 2ull);
+  vbr[0x40] = 0xF6u;
+  vbr[0x44] = 1u;
+  put64(vbr + 0x48, serial64);
+  vbr[510] = 0x55;
+  vbr[511] = 0xAA;
+}
+
+static void fill_fat32_vbr(UCHAR vbr[512], ULONG64 part_start,
+                           ULONG64 part_sectors, ULONG serial32)
+{
+  memset(vbr, 0, 512);
+  vbr[0] = 0xEB;
+  vbr[1] = 0x58;
+  vbr[2] = 0x90;
+  memcpy(vbr + 3, "MSDOS5.0", 8);
+  put16(vbr + 0x0B, 512u);
+  vbr[0x0D] = 2u;
+  put16(vbr + 0x0E, 32u);
+  vbr[0x10] = 2u;
+  vbr[0x15] = 0xF8u;
+  put16(vbr + 0x18, 63u);
+  put16(vbr + 0x1A, 255u);
+  put32(vbr + 0x1C, (ULONG)part_start);
+  put32(vbr + 0x20, (ULONG)part_sectors);
+  ULONG fat_sectors = (ULONG)(((part_sectors / 2ull) * 4ull + 511ull) / 512ull);
+  put32(vbr + 0x24, fat_sectors);
+  put32(vbr + 0x2C, 2u);
+  put16(vbr + 0x30, 1u);
+  put16(vbr + 0x32, 6u);
+  vbr[0x40] = 0x80u;
+  vbr[0x42] = 0x29u;
+  put32(vbr + 0x43, serial32);
+  memcpy(vbr + 0x47, "SYSTEM     ", 11);
+  memcpy(vbr + 0x52, "FAT32   ", 8);
+  vbr[510] = 0x55;
+  vbr[511] = 0xAA;
+}
+
 static NTSTATUS disk_read(PIRP irp, PIO_STACK_LOCATION stack,
-                          MIMEFS_VOLUME *vol)
+                          MIMEFS_VOLUME *vol, BOOLEAN volume_view)
 {
   ULONG length = stack->Parameters.Read.Length;
   ULONG64 offset = (ULONG64)stack->Parameters.Read.ByteOffset.QuadPart;
@@ -2428,16 +2546,34 @@ static NTSTATUS disk_read(PIRP irp, PIO_STACK_LOCATION stack,
   NTSTATUS status = disk_total_bytes(vol, &bytes);
   if (!NT_SUCCESS(status))
     return complete(irp, status, 0);
-  if (offset >= bytes)
+
+  ULONG64 total = bytes / 512ull;
+  ULONG64 last = total > GPT_FIRST + 1ull ? total - GPT_FIRST : GPT_FIRST + 1ull;
+  ULONG64 view_lba = 0;
+  ULONGLONG view_bytes = bytes;
+  if (volume_view) {
+    if (vol->Esp) {
+      view_lba = 208896ull;
+      view_bytes = (395263ull - 208896ull + 1ull) * 512ull;
+    }
+    else if (vol->HostVolume >= MIME_FS_VOLUME_DRIVE) {
+      view_lba = 2048ull;
+      view_bytes = last >= 2048ull ? (last - 2048ull + 1ull) * 512ull : 0ull;
+    }
+    else {
+      view_lba = 411648ull;
+      view_bytes = last >= 411648ull ? (last - 411648ull + 1ull) * 512ull : 0ull;
+    }
+  }
+  if (offset >= view_bytes)
     return complete(irp, STATUS_END_OF_FILE, 0);
-  if (length > bytes - offset)
-    length = (ULONG)(bytes - offset);
+  if (length > view_bytes - offset)
+    length = (ULONG)(view_bytes - offset);
   if (!length)
     return complete(irp, STATUS_SUCCESS, 0);
+  ULONG64 disk_offset = view_lba * 512ull + offset;
 
-  ULONG64 total = bytes / 512;
-  ULONG64 last = total > GPT_FIRST + 1 ? total - GPT_FIRST : GPT_FIRST + 1;
-  ULONG area_size = 512 + 512 + 512 + GPT_AREA;
+  ULONG area_size = 512 + 512 + 512 + 512 + 512 + GPT_AREA;
   UCHAR *area = ExAllocatePool2(POOL_FLAG_NON_PAGED, area_size,
                                 KI_TAG('D', 's', 'k', 'S'));
   if (!area)
@@ -2445,7 +2581,9 @@ static NTSTATUS disk_read(PIRP irp, PIO_STACK_LOCATION stack,
   UCHAR *mbr = area;
   UCHAR *header = area + 512;
   UCHAR *backup = area + 1024;
-  UCHAR *entries = area + 1536;
+  UCHAR *ntfs_vbr = area + 1536;
+  UCHAR *fat32_vbr = area + 2048;
+  UCHAR *entries = area + 2560;
   memset(area, 0, area_size);
 
   /* protective mbr covers the disk with a single type 0xee partition. */
@@ -2463,11 +2601,19 @@ static NTSTATUS disk_read(PIRP irp, PIO_STACK_LOCATION stack,
   mbr[510] = 0x55;
   mbr[511] = 0xAA;
 
+  ULONG64 ntfs_start = 0;
+  ULONG64 ntfs_sectors = 0;
+  BOOLEAN has_esp = FALSE;
+  ULONG64 serial64 = vol->VolumeSerial64 ? vol->VolumeSerial64
+                                         : make_volume_serial64(vol->Serial);
   if (vol->HostVolume >= MIME_FS_VOLUME_DRIVE) {
     if (last > 2048ull) {
       gpt_entry(vol, entries + 0 * 128, 1, gpt_basic, 2048ull, last, 0,
                 L"Basic data partition");
       extra_drive_guid(vol, entries + 16);
+      ntfs_start = 2048ull;
+      ntfs_sectors = last - 2048ull + 1ull;
+      fill_ntfs_vbr(ntfs_vbr, ntfs_start, ntfs_sectors, serial64);
     }
   }
   else {
@@ -2477,60 +2623,72 @@ static NTSTATUS disk_read(PIRP irp, PIO_STACK_LOCATION stack,
               L"EFI system partition");
     gpt_entry(vol, entries + 2 * 128, 3, gpt_msr, 395264ull, 411647ull,
               0x8000000000000000ull, L"Microsoft reserved partition");
-    if (last > 411648ull)
+    ULONG esp_serial = vol->Esp ? vol->Serial : (vol->Serial ^ 0x45535032u);
+    fill_fat32_vbr(fat32_vbr, 208896ull, 395263ull - 208896ull + 1ull,
+                   esp_serial);
+    has_esp = TRUE;
+    if (last > 411648ull) {
       gpt_entry(vol, entries + 3 * 128, 4, gpt_basic, 411648ull, last, 0,
                 L"Basic data partition");
+      ntfs_start = 411648ull;
+      ntfs_sectors = last - 411648ull + 1ull;
+      fill_ntfs_vbr(ntfs_vbr, ntfs_start, ntfs_sectors, serial64);
+    }
   }
 
-    memcpy(header, "EFI PART", 8);
-    put32(header + 8, 0x00010000);
-    put32(header + 12, 92);
-    put32(header + 20, 0);
-    put64(header + 24, 1);
-    put64(header + 32, (ULONG64)(total - 1));
-    put64(header + 40, GPT_FIRST);
-    put64(header + 48, last);
-    gpt_guid(vol, header + 56, 0);
-    put64(header + 72, 2);
-    put32(header + 80, GPT_ENTRIES);
-    put32(header + 84, 128);
-    put32(header + 88, gpt_crc(entries, GPT_AREA));
-    put32(header + 16, gpt_crc(header, 92));
+  memcpy(header, "EFI PART", 8);
+  put32(header + 8, 0x00010000);
+  put32(header + 12, 92);
+  put32(header + 20, 0);
+  put64(header + 24, 1);
+  put64(header + 32, (ULONG64)(total - 1));
+  put64(header + 40, GPT_FIRST);
+  put64(header + 48, last);
+  gpt_guid(vol, header + 56, 0);
+  put64(header + 72, 2);
+  put32(header + 80, GPT_ENTRIES);
+  put32(header + 84, 128);
+  put32(header + 88, gpt_crc(entries, GPT_AREA));
+  put32(header + 16, gpt_crc(header, 92));
 
-    memcpy(backup, header, 512);
-    put32(backup + 16, 0);
-    put64(backup + 24, total - 1);
-    put64(backup + 32, 1);
-    put64(backup + 72, total >= 67 ? total - 33 : 2);
-    put32(backup + 16, gpt_crc(backup, 92));
+  memcpy(backup, header, 512);
+  put32(backup + 16, 0);
+  put64(backup + 24, total - 1);
+  put64(backup + 32, 1);
+  put64(backup + 72, total >= 67 ? total - 33 : 2);
+  put32(backup + 16, gpt_crc(backup, 92));
 
-    struct {
-      ULONG64 At;
-      ULONG Length;
-      PUCHAR Data;
-    } parts[5] = {
-      {0, 512, mbr},
-      {512, 512, header},
-      {1024, GPT_AREA, entries},
-      {total >= 67 ? (total - 33) * 512 : 0, total >= 67 ? GPT_AREA : 0,
-       entries},
-      {total >= 67 ? (total - 1) * 512 : 0, total >= 67 ? 512 : 0, backup},
-    };
-    PUCHAR out = irp->UserBuffer;
-    memset(out, 0, length);
-    for (ULONG i = 0; i < RTL_NUMBER_OF(parts); i++) {
-      if (!parts[i].Length)
-        continue;
-      ULONG64 from = parts[i].At, to = parts[i].At + parts[i].Length;
-      if (offset + length <= from || offset >= to)
-        continue;
-      ULONG64 start = offset > from ? offset : from;
-      ULONG64 end = offset + length < to ? offset + length : to;
-      memcpy(out + (start - offset), parts[i].Data + (start - from),
-             (SIZE_T)(end - start));
-    }
-    ExFreePool(area);
-    return complete(irp, STATUS_SUCCESS, length);
+  struct {
+    ULONG64 At;
+    ULONG Length;
+    PUCHAR Data;
+  } parts[9] = {
+    {0, 512, mbr},
+    {512, 512, header},
+    {1024, GPT_AREA, entries},
+    {has_esp ? 208896ull * 512ull : 0, has_esp ? 512u : 0u, fat32_vbr},
+    {has_esp ? (208896ull + 6ull) * 512ull : 0, has_esp ? 512u : 0u, fat32_vbr},
+    {ntfs_sectors ? ntfs_start * 512ull : 0, ntfs_sectors ? 512u : 0u, ntfs_vbr},
+    {ntfs_sectors > 1ull ? (ntfs_start + ntfs_sectors - 1ull) * 512ull : 0,
+     ntfs_sectors > 1ull ? 512u : 0u, ntfs_vbr},
+    {total >= 67 ? (total - 33) * 512 : 0, total >= 67 ? GPT_AREA : 0, entries},
+    {total >= 67 ? (total - 1) * 512 : 0, total >= 67 ? 512 : 0, backup},
+  };
+  PUCHAR out = irp->UserBuffer;
+  memset(out, 0, length);
+  for (ULONG i = 0; i < RTL_NUMBER_OF(parts); i++) {
+    if (!parts[i].Length)
+      continue;
+    ULONG64 from = parts[i].At, to = parts[i].At + parts[i].Length;
+    if (disk_offset + length <= from || disk_offset >= to)
+      continue;
+    ULONG64 start = disk_offset > from ? disk_offset : from;
+    ULONG64 end = disk_offset + length < to ? disk_offset + length : to;
+    memcpy(out + (start - disk_offset), parts[i].Data + (start - from),
+           (SIZE_T)(end - start));
+  }
+  ExFreePool(area);
+  return complete(irp, STATUS_SUCCESS, length);
 }
 
 static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp);
@@ -2563,11 +2721,16 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
     BOOLEAN write = stack->MajorFunction == IRP_MJ_WRITE;
     if (!fcb) {
         MIMEFS_VOLUME *raw = device->DeviceExtension;
-        if (!raw->Raw)
+        if (raw->Control)
             return complete(irp, STATUS_INVALID_HANDLE, 0);
+        if (raw->Raw) {
+            if (write)
+                return complete(irp, STATUS_SUCCESS, stack->Parameters.Write.Length);
+            return disk_read(irp, stack, raw, FALSE);
+        }
         if (write)
-            return complete(irp, STATUS_SUCCESS, stack->Parameters.Write.Length);
-        return disk_read(irp, stack, raw);
+            return complete(irp, STATUS_ACCESS_DENIED, 0);
+        return disk_read(irp, stack, raw, TRUE);
     }
     if (fcb->Directory)
         return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
@@ -2650,9 +2813,14 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
         FsCacheInvalidate(fcb->Volume, fcb->FileId);
         NTSTATUS kept;
         if (fcb->Buffered && FsWbWrite(&fcb->Wb, offset, user, length, &kept)) {
-            if (NT_SUCCESS(kept))
+            if (NT_SUCCESS(kept)) {
+                purge_file_kernel_eas(stack->FileObject);
                 FsNotifyReport(fcb->Volume, &stack->FileObject->FileName, FILE_ACTION_MODIFIED,
                                FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+                usn_record(fcb->Volume, fcb->FileId,
+                           &stack->FileObject->FileName, 0x00000003u,
+                           FILE_ATTRIBUTE_ARCHIVE);
+            }
             return complete(irp, kept, NT_SUCCESS(kept) ? length : 0);
         }
     }
@@ -2691,9 +2859,13 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
     ExFreePool(bounce);
     if (NT_SUCCESS(status) && !write && done == 0)
         status = STATUS_END_OF_FILE;
-    if (write && done)
+    if (write && done) {
+        purge_file_kernel_eas(stack->FileObject);
         FsNotifyReport(fcb->Volume, &stack->FileObject->FileName, FILE_ACTION_MODIFIED,
                        FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        usn_record(fcb->Volume, fcb->FileId, &stack->FileObject->FileName,
+                   0x00000003u, FILE_ATTRIBUTE_ARCHIVE);
+    }
     return complete(irp, status, done);
 }
 
@@ -2900,6 +3072,12 @@ static NTSTATUS NTAPI mimefs_query_info(PDEVICE_OBJECT device, PIRP irp)
         }
         PFILE_NAME_INFORMATION n = (PFILE_NAME_INFORMATION)out;
         ULONG name_len = file->FileName.Length;
+        /* Only the volume root keeps a trailing separator. */
+        while (name_len > sizeof(WCHAR) &&
+          file->FileName.Buffer[name_len / sizeof(WCHAR) - 1] == '\\') {
+          name_len -= sizeof(WCHAR);
+        }
+
         if (!name_len) {
             n->FileNameLength = 2;
             if (length >= offsetof(FILE_NAME_INFORMATION, FileName) + 2) {
@@ -2940,7 +3118,7 @@ static NTSTATUS NTAPI mimefs_query_info(PDEVICE_OBJECT device, PIRP irp)
         PFILE_ID_INFORMATION id = (PFILE_ID_INFORMATION)out;
         MIMEFS_VOLUME *vol = device->DeviceExtension;
         memset(id, 0, sizeof(*id));
-        id->VolumeSerialNumber = vol->Serial;
+        id->VolumeSerialNumber = vol->VolumeSerial64;
         memcpy(id->FileId, &info->file_id, sizeof(info->file_id));
         written = sizeof(FILE_ID_INFORMATION);
         break;
@@ -2974,13 +3152,12 @@ static NTSTATUS NTAPI mimefs_query_info(PDEVICE_OBJECT device, PIRP irp)
         status = query_links(file, fcb, out, length, &written);
         break;
     case FileAllInformation: {
-        ULONG need = sizeof(FILE_BASIC_INFORMATION) + sizeof(FILE_STANDARD_INFORMATION) + sizeof(FILE_INTERNAL_INFORMATION) +
-                     sizeof(ULONG) * 3 + sizeof(LARGE_INTEGER) + sizeof(ULONG) * 2 + sizeof(ULONG);
-        if (length < need) {
+        ULONG hdr = 100u;
+        if (length < hdr) {
             status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
-        memset(out, 0, need);
+        memset(out, 0, hdr);
         fill_basic(info, (PFILE_BASIC_INFORMATION)out);
         PFILE_STANDARD_INFORMATION s = (PFILE_STANDARD_INFORMATION)(out + 40);
         s->AllocationSize.QuadPart = (LONGLONG)info->allocation_size;
@@ -2988,8 +3165,47 @@ static NTSTATUS NTAPI mimefs_query_info(PDEVICE_OBJECT device, PIRP irp)
         s->NumberOfLinks = info->links ? info->links : 1;
         s->DeletePending = fcb->DeleteOnClose;
         s->Directory = fcb->Directory;
-        ((PFILE_INTERNAL_INFORMATION)(out + 64))->IndexNumber.QuadPart = (LONGLONG)info->file_id;
-        written = need;
+        ((PFILE_INTERNAL_INFORMATION)(out + 64))->IndexNumber.QuadPart =
+          (LONGLONG)info->file_id;
+        *(PULONG)(out + 72) = 0u;
+        *(PULONG)(out + 76) = fcb->Access;
+        *(PLONGLONG)(out + 80) = file->CurrentByteOffset.QuadPart;
+        ULONG mode = 0u;
+        if (file->Flags & FO_SYNCHRONOUS_IO) {
+          mode |= (file->Flags & FO_ALERTABLE_IO) ? FILE_SYNCHRONOUS_IO_ALERT
+                                                  : FILE_SYNCHRONOUS_IO_NONALERT;
+        }
+        if (file->Flags & FO_NO_INTERMEDIATE_BUFFERING)
+          mode |= FILE_NO_INTERMEDIATE_BUFFERING;
+        if (file->Flags & 0x10u)
+          mode |= FILE_WRITE_THROUGH;
+        if (file->Flags & 0x20u)
+          mode |= FILE_SEQUENTIAL_ONLY;
+        *(PULONG)(out + 88) = mode;
+        *(PULONG)(out + 92) =
+          file->DeviceObject ? file->DeviceObject->AlignmentRequirement : 0u;
+        PFILE_NAME_INFORMATION fn = (PFILE_NAME_INFORMATION)(out + 96);
+        ULONG name_len = file->FileName.Length;
+        ULONG room = length - hdr;
+        if (!name_len) {
+          fn->FileNameLength = sizeof(WCHAR);
+          if (room >= sizeof(WCHAR)) {
+            fn->FileName[0] = L'\\';
+            written = hdr + sizeof(WCHAR);
+          }
+          else {
+            written = hdr;
+            status = STATUS_BUFFER_OVERFLOW;
+          }
+        }
+        else {
+          fn->FileNameLength = name_len;
+          ULONG copy = name_len < room ? name_len : room;
+          memcpy(fn->FileName, file->FileName.Buffer, copy);
+          written = hdr + copy;
+          if (copy < name_len)
+            status = STATUS_BUFFER_OVERFLOW;
+        }
         break;
     }
     case FileStreamInformation: {
@@ -3052,7 +3268,7 @@ static NTSTATUS NTAPI mimefs_query_info(PDEVICE_OBJECT device, PIRP irp)
         /* the volume's device type and characteristics as ntfs gives them for c: on windows 11, FILE_DEVICE_SECURE_OPEN. */
         *(PULONG)(out + 68) = device->DeviceType == FILE_DEVICE_CD_ROM ? FILE_DEVICE_CD_ROM : FILE_DEVICE_DISK;
         *(PULONG)(out + 72) = 0x100;
-        *(PLONGLONG)(out + 80) = (LONGLONG)vol->Serial;
+        *(PULONG64)(out + 80) = vol->VolumeSerial64;
         memcpy(out + 88, &info->file_id, sizeof(info->file_id));
         written = 104;
         break;
@@ -3091,6 +3307,32 @@ static BOOLEAN stat_name(ULONG volume, const WCHAR *path, ULONG chars, MimeFsInf
     return found;
 }
 
+static NTSTATUS target_directory_handle(PDEVICE_OBJECT device,
+                                        PFILE_OBJECT dir, PULONG64 handle)
+{
+  /* A zero handle tells the host to use the source directory. */
+  if (!dir) {
+    *handle = 0;
+    return STATUS_SUCCESS;
+  }
+
+  MIMEFS_FCB *fcb = dir->FsContext;
+  if (!fcb || IoGetBaseFileSystemDeviceObject(dir) != device) {
+    return STATUS_NOT_SAME_DEVICE;
+  }
+  if (fcb->Rom || fcb->EspNode || !fcb->Directory) {
+    return STATUS_NOT_A_DIRECTORY;
+  }
+
+  NTSTATUS status = ensure_host(fcb, dir);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  *handle = fcb->HostHandle;
+  return *handle ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
 /*
  * moves the file into the directory the i/o manager opened for it. the leaf is the part of the new name after its
  * last backslash, and the file object takes its new name in the directory.
@@ -3099,12 +3341,12 @@ static NTSTATUS rename_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MI
                                     const UCHAR *in, ULONG length)
 {
     PFILE_OBJECT dir = stack->Parameters.SetFile.FileObject;
-    MIMEFS_FCB *dfcb = dir ? dir->FsContext : nullptr;
-    /* no directory is a new name in the file's own. */
-    if (dir && (!dfcb || dir->DeviceObject != device))
-        return STATUS_NOT_SAME_DEVICE;
-    if (dir && (dfcb->Rom || dfcb->EspNode || !dfcb->Directory))
-        return STATUS_NOT_A_DIRECTORY;
+    ULONG64 directory;
+    NTSTATUS status = target_directory_handle(device, dir, &directory);
+    if (!NT_SUCCESS(status)) {
+      return status;
+    }
+
     const WCHAR *name = (const WCHAR *)(in + 20);
     ULONG chars = *(PULONG)(in + 16) / sizeof(WCHAR), start = chars;
     while (start && name[start - 1] != '\\')
@@ -3139,9 +3381,12 @@ static NTSTATUS rename_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MI
         FsWbSyncPath(fcb->Volume, &file->FileName, TRUE);
     else
         FsWbSync(&fcb->Wb);
-    ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_RENAME, fcb->HostHandle, dfcb ? dfcb->HostHandle : 0, HalPhysicalOf(text), leaf,
-                                      stack->Parameters.SetFile.ReplaceIfExists ? MIME_FS_RENAME_REPLACE : 0, 0, nullptr);
-    NTSTATUS status = host_status(hs, FALSE);
+    ULONG flags = stack->Parameters.SetFile.ReplaceIfExists
+      ? MIME_FS_RENAME_REPLACE : 0;
+    ULONG64 hs = HalHypercallUnlocked(
+      MIME_HC_FS_RENAME, fcb->HostHandle, directory, HalPhysicalOf(text),
+      leaf, flags, 0, nullptr);
+    status = host_status(hs, FALSE);
     if (NT_SUCCESS(status)) {
         /* the volume relative name: the directory's, a backslash and the leaf. */
         PCUNICODE_STRING where = dir ? &dir->FileName : &file->FileName;
@@ -3236,11 +3481,12 @@ static NTSTATUS link_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MIME
             return allowed;
     }
     PFILE_OBJECT dir = stack->Parameters.SetFile.FileObject;
-    MIMEFS_FCB *dfcb = dir ? dir->FsContext : nullptr;
-    if (dir && (!dfcb || dir->DeviceObject != device))
-        return STATUS_NOT_SAME_DEVICE;
-    if (dir && (dfcb->Rom || dfcb->EspNode || !dfcb->Directory))
-        return STATUS_NOT_A_DIRECTORY;
+    ULONG64 directory;
+    NTSTATUS status = target_directory_handle(device, dir, &directory);
+    if (!NT_SUCCESS(status)) {
+      return status;
+    }
+
     const WCHAR *name = (const WCHAR *)(in + 20);
     ULONG chars = *(const ULONG *)(in + 16) / sizeof(WCHAR), start = chars;
     while (start && name[start - 1] != '\\')
@@ -3274,9 +3520,10 @@ static NTSTATUS link_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MIME
     FsWbSync(&fcb->Wb);
     ULONG64 host_flags = ((flags & FILE_LINK_REPLACE_IF_EXISTS) ? MIME_FS_LINK_REPLACE : 0) |
                          ((flags & FILE_LINK_IGNORE_READONLY_ATTRIBUTE) ? MIME_FS_LINK_IGNORE_READONLY : 0);
-    ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_LINK, fcb->HostHandle, dfcb ? dfcb->HostHandle : 0, HalPhysicalOf(text),
-                                      leaf, host_flags, 0, nullptr);
-    NTSTATUS status = host_status(hs, FALSE);
+    ULONG64 hs = HalHypercallUnlocked(
+      MIME_HC_FS_LINK, fcb->HostHandle, directory, HalPhysicalOf(text),
+      leaf, host_flags, 0, nullptr);
+    status = host_status(hs, FALSE);
     if (NT_SUCCESS(status)) {
         ULONG added_chars;
         PWCHAR added = name_in_directory(file, dir, text, leaf, &added_chars);
@@ -3340,9 +3587,12 @@ static NTSTATUS NTAPI mimefs_set_info(PDEVICE_OBJECT device, PIRP irp)
         ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_SET_SIZE, fcb->HostHandle, size, 0, 0, 0, 0, nullptr);
         if (hs == MIME_HC_STATUS_OK) {
             /* a size that changes marks the file for archiving at once, as on ntfs. */
+            purge_file_kernel_eas(stack->FileObject);
             add_attributes(stack->FileObject, fcb, FILE_ATTRIBUTE_ARCHIVE);
             FsNotifyReport(fcb->Volume, &stack->FileObject->FileName, FILE_ACTION_MODIFIED,
                            FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+            usn_record(fcb->Volume, fcb->FileId, &stack->FileObject->FileName,
+                       0x00000006u, FILE_ATTRIBUTE_ARCHIVE);
         }
         return complete(irp, host_status(hs, FALSE), 0);
     }
@@ -3383,8 +3633,16 @@ static NTSTATUS NTAPI mimefs_set_info(PDEVICE_OBJECT device, PIRP irp)
         /* ntfs marks a file it renames for archiving, not a directory. */
         if (NT_SUCCESS(status) && !fcb->Directory)
             add_attributes(file, fcb, FILE_ATTRIBUTE_ARCHIVE);
-        if (NT_SUCCESS(status) && from.Buffer)
-            FsNotifyRename(fcb->Volume, &from, &file->FileName, fcb->Directory);
+        if (NT_SUCCESS(status)) {
+            ULONG rattr = fcb->Directory ? FILE_ATTRIBUTE_DIRECTORY
+                                         : FILE_ATTRIBUTE_ARCHIVE;
+            if (from.Buffer) {
+                FsNotifyRename(fcb->Volume, &from, &file->FileName, fcb->Directory);
+                usn_record(fcb->Volume, fcb->FileId, &from, 0x00001000u, rattr);
+            }
+            usn_record(fcb->Volume, fcb->FileId, &file->FileName,
+                       0x80002000u, rattr);
+        }
         ExFreePool(from.Buffer);
         return complete(irp, status, 0);
     }
@@ -5037,7 +5295,29 @@ static NTSTATUS ata_pass_through(PIRP irp, PIO_STACK_LOCATION stack,
 }
 
 #define IOCTL_SCSI_PASS_THROUGH 0x0004D004u
+#define IOCTL_SCSI_MINIPORT 0x0004D008u
 #define IOCTL_SCSI_PASS_THROUGH_DIRECT 0x0004D014u
+#define IOCTL_SCSI_MINIPORT_IDENTIFY 0x001B0501u
+#define IOCTL_SCSI_MINIPORT_READ_SMART_ATTRIBS 0x001B0502u
+#define IOCTL_SCSI_MINIPORT_READ_SMART_THRESHOLDS 0x001B0503u
+#define IOCTL_SCSI_MINIPORT_ENABLE_SMART 0x001B0504u
+#define IOCTL_SCSI_MINIPORT_DISABLE_SMART 0x001B0505u
+#define IOCTL_SCSI_MINIPORT_RETURN_STATUS 0x001B0506u
+#define IOCTL_SCSI_MINIPORT_ENABLE_DISABLE_AUTOSAVE 0x001B0507u
+#define IOCTL_SCSI_MINIPORT_SAVE_ATTRIBUTE_VALUES 0x001B0508u
+#define IOCTL_SCSI_MINIPORT_EXECUTE_OFFLINE_DIAGS 0x001B0509u
+#define IOCTL_SCSI_MINIPORT_ENABLE_DISABLE_AUTO_OFFLINE 0x001B050Au
+#define IOCTL_SCSI_MINIPORT_READ_SMART_LOG 0x001B050Bu
+#define NVME_PASS_THROUGH_SRB_IO_CODE 0xE0002000u
+
+typedef struct MIMEFS_SRB_IO_CONTROL {
+  ULONG HeaderLength;
+  UCHAR Signature[8];
+  ULONG Timeout;
+  ULONG ControlCode;
+  ULONG ReturnCode;
+  ULONG Length;
+} MIMEFS_SRB_IO_CONTROL;
 #define IOCTL_SCSI_GET_ADDRESS 0x00041018u
 
 static void scsi_fill_inquiry(const MimeBootDrive *d, const UCHAR *cdb,
@@ -5131,16 +5411,20 @@ static NTSTATUS scsi_pass_through(PIRP irp, PIO_STACK_LOCATION stack,
     return complete(irp, STATUS_REVISION_MISMATCH, 0);
   ULONG xfer = 0;
   memcpy(&xfer, raw + 12, 4);
+  UCHAR sense_len = raw[7];
+  ULONG sense_off = 0;
   ULONG_PTR data_ref = 0;
   UCHAR cdb[16] = {};
   if (wow64) {
     ULONG ref32 = 0;
     memcpy(&ref32, raw + 20, 4);
     data_ref = ref32;
+    memcpy(&sense_off, raw + 24, 4);
     memcpy(cdb, raw + 28, 16);
   }
   else {
     memcpy(&data_ref, raw + 24, 8);
+    memcpy(&sense_off, raw + 32, 4);
     memcpy(cdb, raw + 36, 16);
   }
 
@@ -5157,6 +5441,9 @@ static NTSTATUS scsi_pass_through(PIRP irp, PIO_STACK_LOCATION stack,
 
   UCHAR reply[512] = {};
   ULONG produced = 0;
+  BOOLEAN emit_ata_sense = FALSE;
+  UCHAR sense_desc[22] = {};
+  UCHAR scsi_status = 0;
   UCHAR op = cdb[0];
   if (op == 0x12u) {
     scsi_fill_inquiry(d, cdb, reply, &produced);
@@ -5223,8 +5510,12 @@ static NTSTATUS scsi_pass_through(PIRP irp, PIO_STACK_LOCATION stack,
     }
   }
   else if (op == 0x85u || op == 0xA1u) {
+    if (d->is_nvme) {
+      return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+    }
     UCHAR features = op == 0x85u ? cdb[4] : cdb[3];
     UCHAR cmd = op == 0x85u ? cdb[14] : cdb[9];
+    BOOLEAN ck_cond = (cdb[2] & 0x20u) != 0;
     if (cmd == ATA_CMD_IDENTIFY) {
       drive_identify(vol, d, reply);
       produced = 512;
@@ -5242,6 +5533,32 @@ static NTSTATUS scsi_pass_through(PIRP irp, PIO_STACK_LOCATION stack,
     else if (cmd == ATA_CMD_SMART &&
              features == ATA_SUBCMD_SMART_RETURN_STATUS) {
       produced = 0;
+      emit_ata_sense = TRUE;
+      sense_desc[0] = 0x72u;
+      sense_desc[1] = ck_cond ? 0x01u : 0x00u;
+      sense_desc[2] = 0x00u;
+      sense_desc[3] = 0x1Du;
+      sense_desc[7] = 14u;
+      sense_desc[8] = 0x09u;
+      sense_desc[9] = 0x0Cu;
+      sense_desc[17] = 0x4Fu;
+      sense_desc[19] = 0xC2u;
+      sense_desc[21] = 0x50u;
+      if (ck_cond) {
+        scsi_status = 0x02u;
+      }
+    }
+    else if (ck_cond) {
+      emit_ata_sense = TRUE;
+      sense_desc[0] = 0x72u;
+      sense_desc[1] = 0x01u;
+      sense_desc[2] = 0x00u;
+      sense_desc[3] = 0x1Du;
+      sense_desc[7] = 14u;
+      sense_desc[8] = 0x09u;
+      sense_desc[9] = 0x0Cu;
+      sense_desc[21] = 0x50u;
+      scsi_status = 0x02u;
     }
   }
   else if (op != 0x00u) {
@@ -5252,15 +5569,147 @@ static NTSTATUS scsi_pass_through(PIRP irp, PIO_STACK_LOCATION stack,
   NTSTATUS st = STATUS_SUCCESS;
   if (copy)
     st = ata_write_data(irp, data, direct_buf, direct, reply, copy);
-  raw[2] = 0;
+  raw[2] = scsi_status;
   memcpy(raw + 12, &copy, 4);
   ULONG info = hdr;
+  if (emit_ata_sense && sense_len && sense_off >= hdr &&
+      sense_off <= out_len && sense_len <= out_len - sense_off) {
+    ULONG scopy = sizeof(sense_desc) < sense_len ? sizeof(sense_desc)
+                                                 : sense_len;
+    memset(raw + sense_off, 0, sense_len);
+    memcpy(raw + sense_off, sense_desc, scopy);
+    ULONG send = sense_off + scopy;
+    if (send > info) {
+      info = send;
+    }
+  }
   if (!direct && copy) {
     ULONG end = (ULONG)data_ref + copy;
     if (end > info)
       info = end;
   }
   return complete(irp, st, NT_SUCCESS(st) ? info : 0);
+}
+
+static NTSTATUS scsi_miniport(PIRP irp, PIO_STACK_LOCATION stack,
+                              MIMEFS_VOLUME *vol)
+{
+  const MimeBootDrive *d = vol_drive(vol);
+  ULONG in_len = stack->Parameters.DeviceIoControl.InputBufferLength;
+  ULONG out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
+  PUCHAR raw = (PUCHAR)irp->AssociatedIrp.SystemBuffer;
+  if (!raw || in_len < sizeof(MIMEFS_SRB_IO_CONTROL) ||
+      out_len < sizeof(MIMEFS_SRB_IO_CONTROL)) {
+    return complete(irp, STATUS_BUFFER_TOO_SMALL,
+                    sizeof(MIMEFS_SRB_IO_CONTROL));
+  }
+  MIMEFS_SRB_IO_CONTROL *srb = (MIMEFS_SRB_IO_CONTROL *)raw;
+  if (srb->HeaderLength < sizeof(MIMEFS_SRB_IO_CONTROL)) {
+    return complete(irp, STATUS_INVALID_PARAMETER, 0);
+  }
+  ULONG code = srb->ControlCode;
+  if (code == NVME_PASS_THROUGH_SRB_IO_CODE) {
+    if (!d->is_nvme) {
+      srb->ReturnCode = 1u;
+      return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+    }
+    const ULONG nvme_hdr = 0x98u;
+    if (in_len < nvme_hdr || out_len < nvme_hdr) {
+      return complete(irp, STATUS_BUFFER_TOO_SMALL, nvme_hdr);
+    }
+    ULONG *nvme_cmd = (ULONG *)(raw + 0x34);
+    ULONG *cpl = (ULONG *)(raw + 0x74);
+    ULONG data_buf_len = 0;
+    memcpy(&data_buf_len, raw + 0x8C, 4);
+    ULONG avail = out_len - nvme_hdr;
+    if (data_buf_len && data_buf_len < avail) {
+      avail = data_buf_len;
+    }
+    UCHAR opcode = (UCHAR)(nvme_cmd[0] & 0xFFu);
+    ULONG cdw10 = nvme_cmd[10];
+    UCHAR page[4096];
+    ULONG payload = 0;
+    if (opcode == NVME_OPCODE_IDENTIFY) {
+      payload = 4096;
+      if ((cdw10 & 0xFFu) == NVME_CNS_CONTROLLER) {
+        nvme_identify_controller(vol, d, page);
+      }
+      else if ((cdw10 & 0xFFu) == NVME_CNS_NAMESPACE) {
+        nvme_identify_namespace(vol, d, page);
+      }
+      else {
+        memset(page, 0, sizeof(page));
+      }
+    }
+    else if (opcode == NVME_OPCODE_GET_LOG_PAGE) {
+      payload = 512;
+      if ((cdw10 & 0xFFu) == NVME_LOG_PAGE_SMART_HEALTH) {
+        nvme_smart_log(vol, d, page);
+      }
+      else {
+        memset(page, 0, sizeof(page));
+      }
+    }
+    else {
+      payload = avail <= sizeof(page) ? avail : 512;
+      memset(page, 0, payload);
+    }
+    ULONG copy = avail < payload ? avail : payload;
+    memset(cpl, 0, 16);
+    if (copy) {
+      memcpy(raw + nvme_hdr, page, copy);
+    }
+    ULONG total = nvme_hdr + copy;
+    memcpy(raw + 0x94, &total, 4);
+    srb->ReturnCode = 0;
+    return complete(irp, STATUS_SUCCESS, total);
+  }
+
+  if (code >= IOCTL_SCSI_MINIPORT_IDENTIFY &&
+      code <= IOCTL_SCSI_MINIPORT_READ_SMART_LOG) {
+    if (d->is_nvme) {
+      srb->ReturnCode = 1u;
+      return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+    }
+    ULONG hdr = sizeof(MIMEFS_SRB_IO_CONTROL);
+    UCHAR page[512] = {};
+    ULONG payload = 0;
+    if (code == IOCTL_SCSI_MINIPORT_IDENTIFY) {
+      drive_identify(vol, d, page);
+      payload = 512;
+    }
+    else if (code == IOCTL_SCSI_MINIPORT_READ_SMART_ATTRIBS) {
+      drive_smart(vol, d, page);
+      payload = 512;
+    }
+    else if (code == IOCTL_SCSI_MINIPORT_READ_SMART_THRESHOLDS) {
+      drive_smart_thresholds(page);
+      payload = 512;
+    }
+    else if (code == IOCTL_SCSI_MINIPORT_RETURN_STATUS) {
+      page[3] = 0x4Fu;
+      page[4] = 0xC2u;
+      payload = 8;
+    }
+    else if (code == IOCTL_SCSI_MINIPORT_READ_SMART_LOG) {
+      payload = 512;
+    }
+    ULONG need = hdr + 16 + payload;
+    if (out_len < need) {
+      return complete(irp, STATUS_BUFFER_TOO_SMALL, need);
+    }
+    PUCHAR outp = raw + hdr;
+    memset(outp, 0, 16 + payload);
+    *(ULONG *)outp = payload;
+    if (payload) {
+      memcpy(outp + 16, page, payload);
+    }
+    srb->ReturnCode = 0;
+    return complete(irp, STATUS_SUCCESS, need);
+  }
+
+  srb->ReturnCode = 1u;
+  return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }
 
 static ULONG scsi_port_for_volume(const MIMEFS_VOLUME *v);
@@ -5702,6 +6151,8 @@ static NTSTATUS NTAPI mimefs_device_control(PDEVICE_OBJECT device, PIRP irp)
       return ata_pass_through(irp, stack, vol, TRUE);
     case IOCTL_SCSI_PASS_THROUGH:
       return scsi_pass_through(irp, stack, vol, FALSE);
+    case IOCTL_SCSI_MINIPORT:
+      return scsi_miniport(irp, stack, vol);
     case IOCTL_SCSI_PASS_THROUGH_DIRECT:
       return scsi_pass_through(irp, stack, vol, TRUE);
     case IOCTL_SCSI_GET_ADDRESS: {
@@ -6083,18 +6534,175 @@ typedef struct MIMEFS_USN_JOURNAL_DATA {
 
 #define USN_JOURNAL_DATA_V0_SIZE 56
 #define USN_JOURNAL_DATA_V1_SIZE 64
+#define USN_RING_CAP 1024u
+#define USN_NAME_MAX 128u
+#define USN_HOST_CURSOR_TAG (2ull << 48)
+#define USN_SNAP_MAX_ENTRIES 16384u
+#define USN_SNAP_MAX_DIRS 4096u
+#define USN_SNAP_MAX_DEPTH 16u
+#define USN_REASON_CLOSE 0x80000000u
+
+typedef struct MIMEFS_USN_ENTRY {
+  LONG64 Usn;
+  ULONG64 FileId;
+  ULONG64 ParentFileId;
+  ULONG64 TimeStamp;
+  ULONG Reason;
+  ULONG Attributes;
+  USHORT NameChars;
+  WCHAR Name[USN_NAME_MAX];
+} MIMEFS_USN_ENTRY;
+
+typedef struct MIMEFS_USN_SNAP_ENTRY {
+  ULONG64 FileId;
+  ULONG64 ParentFileId;
+  ULONG64 TimeStamp;
+  ULONG Attributes;
+  ULONG NameOffset;
+  USHORT NameChars;
+} MIMEFS_USN_SNAP_ENTRY;
+
+typedef struct MIMEFS_USN_SNAP {
+  MIMEFS_USN_SNAP_ENTRY *Entries;
+  WCHAR *Names;
+  ULONG Count;
+  ULONG Gen;
+} MIMEFS_USN_SNAP;
+
+static FAST_MUTEX g_usn_lock;
+static BOOLEAN g_usn_ready;
+static MIMEFS_USN_ENTRY *g_usn_ring;
+static ULONG g_usn_head;
+static ULONG g_usn_count;
+static LONG64 g_usn_first = 0x10000000ll;
+static LONG64 g_usn_next = 0x10000000ll;
+static ULONG g_usn_snap_gen = 1u;
+static MIMEFS_USN_SNAP g_usn_snap;
+
+static void usn_initialize(void)
+{
+  ExInitializeFastMutex(&g_usn_lock);
+  g_usn_ring = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*g_usn_ring) * USN_RING_CAP,
+    KI_TAG('U', 's', 'n', 'J'));
+  g_usn_ready = TRUE;
+}
 
 static ULONG64 usn_journal_id(const MIMEFS_VOLUME *vol)
 {
   return rom_base_filetime() ^ ((ULONG64)vol->Serial << 16);
 }
 
-static LONG64 usn_next_value(const MIMEFS_VOLUME *vol)
+static ULONG usn_record_size(USHORT ver, ULONG name_chars)
 {
-  ULONG64 writes = 0;
-  for (ULONG i = 0; i < MIMEFS_MAX_CPUS; i++)
-    writes += vol->Counters[i].Writes;
-  return 0x10000000ll + (LONG64)writes * 0x60;
+  ULONG hdr = ver >= 3u ? 76u : 60u;
+  return (hdr + name_chars * sizeof(WCHAR) + 7u) & ~7u;
+}
+
+static ULONG usn_emit_record(
+  PUCHAR dst, ULONG cap, USHORT ver, ULONG64 frn, ULONG64 parent_frn,
+  LONG64 usn, ULONG64 ts, ULONG reason, ULONG attrs, const WCHAR *name,
+  ULONG name_chars)
+{
+  ULONG rec_len = usn_record_size(ver, name_chars);
+  if (rec_len > cap)
+    return 0;
+  memset(dst, 0, rec_len);
+  ULONG name_bytes = name_chars * sizeof(WCHAR);
+  *(PULONG)(dst + 0) = rec_len;
+  *(PUSHORT)(dst + 4) = ver >= 3u ? 3u : 2u;
+  *(PUSHORT)(dst + 6) = 0u;
+  if (ver >= 3u) {
+    *(PULONG64)(dst + 8) = frn;
+    *(PULONG64)(dst + 24) = parent_frn;
+    memcpy(dst + 40, &usn, sizeof(usn));
+    *(PULONG64)(dst + 48) = ts;
+    *(PULONG)(dst + 56) = reason;
+    *(PULONG)(dst + 68) = attrs;
+    *(PUSHORT)(dst + 72) = (USHORT)name_bytes;
+    *(PUSHORT)(dst + 74) = 76u;
+    memcpy(dst + 76, name, name_bytes);
+  }
+  else {
+    *(PULONG64)(dst + 8) = frn;
+    *(PULONG64)(dst + 16) = parent_frn;
+    memcpy(dst + 24, &usn, sizeof(usn));
+    *(PULONG64)(dst + 32) = ts;
+    *(PULONG)(dst + 40) = reason;
+    *(PULONG)(dst + 52) = attrs;
+    *(PUSHORT)(dst + 56) = (USHORT)name_bytes;
+    *(PUSHORT)(dst + 58) = 60u;
+    memcpy(dst + 60, name, name_bytes);
+  }
+  return rec_len;
+}
+
+static ULONG64 usn_parent_frn_for_path(const WCHAR *path, ULONG slash)
+{
+  ULONG plen = slash;
+  while (plen && path[plen - 1] == L'\\')
+    plen--;
+  if (!plen)
+    return (5ull << 48) | 5ull;
+  ULONG64 h = 0xCBF29CE484222325ull;
+  for (ULONG i = 0; i < plen; i++) {
+    WCHAR c = fold(path[i]);
+    h = (h ^ (ULONG64)c) * 0x100000001B3ull;
+  }
+  ULONG64 low = h & 0xFFFFFFFFFFFFull;
+  if (low < 0x100u)
+    low += 0x100u;
+  return (1ull << 48) | low;
+}
+
+static void usn_record(ULONG volume, ULONG64 file_id, PCUNICODE_STRING path,
+                       ULONG reason, ULONG attrs)
+{
+  if (!g_usn_ready || !g_usn_ring || volume != MIME_FS_VOLUME_SYSTEM ||
+      !path || !path->Buffer || !path->Length)
+    return;
+  ULONG chars = path->Length / sizeof(WCHAR);
+  while (chars && path->Buffer[chars - 1] == L'\\')
+    chars--;
+  if (!chars)
+    return;
+  ULONG slash = chars;
+  while (slash && path->Buffer[slash - 1] != L'\\')
+    slash--;
+  ULONG leaf = chars - slash;
+  if (!leaf)
+    return;
+  if (leaf > USN_NAME_MAX)
+    leaf = USN_NAME_MAX;
+  LARGE_INTEGER now;
+  KeQuerySystemTime(&now);
+  ULONG64 parent_frn = usn_parent_frn_for_path(path->Buffer, slash);
+  ULONG step = usn_record_size(2u, leaf);
+
+  ExAcquireFastMutex(&g_usn_lock);
+  ULONG slot;
+  if (g_usn_count < USN_RING_CAP) {
+    slot = (g_usn_head + g_usn_count) % USN_RING_CAP;
+    g_usn_count++;
+  }
+  else {
+    slot = g_usn_head;
+    g_usn_head = (g_usn_head + 1u) % USN_RING_CAP;
+  }
+  MIMEFS_USN_ENTRY *e = &g_usn_ring[slot];
+  e->Usn = g_usn_next;
+  e->FileId = file_id ? file_id : ((1ull << 48) | (ULONG64)(g_usn_next & 0xFFFFFFFFFFull));
+  e->ParentFileId = parent_frn;
+  e->TimeStamp = (ULONG64)now.QuadPart;
+  e->Reason = reason;
+  e->Attributes = attrs ? attrs : FILE_ATTRIBUTE_ARCHIVE;
+  e->NameChars = (USHORT)leaf;
+  memcpy(e->Name, path->Buffer + slash, leaf * sizeof(WCHAR));
+  g_usn_next += (LONG64)step;
+  g_usn_first = g_usn_ring[g_usn_head].Usn;
+  if (reason & (0x00000100u | 0x00000200u | 0x00002000u))
+    g_usn_snap_gen++;
+  ExReleaseFastMutex(&g_usn_lock);
 }
 
 static NTSTATUS query_usn_journal(PIRP irp, MIMEFS_VOLUME *vol, ULONG length)
@@ -6103,16 +6711,21 @@ static NTSTATUS query_usn_journal(PIRP irp, MIMEFS_VOLUME *vol, ULONG length)
     return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
   if (length < USN_JOURNAL_DATA_V0_SIZE)
     return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+  LONG64 first = 0, next = 0;
+  ExAcquireFastMutex(&g_usn_lock);
+  first = g_usn_count ? g_usn_ring[g_usn_head].Usn : g_usn_first;
+  next = g_usn_next;
+  ExReleaseFastMutex(&g_usn_lock);
   MIMEFS_USN_JOURNAL_DATA d = {};
   d.UsnJournalID = usn_journal_id(vol);
-  d.FirstUsn = 0;
-  d.NextUsn = usn_next_value(vol);
-  d.LowestValidUsn = 0;
+  d.FirstUsn = first;
+  d.NextUsn = next;
+  d.LowestValidUsn = first;
   d.MaxUsn = 0x00000FFFFFFF0000ll;
   d.MaximumSize = 0x2000000;
   d.AllocationDelta = 0x800000;
   d.MinSupportedMajorVersion = 2;
-  d.MaxSupportedMajorVersion = 4;
+  d.MaxSupportedMajorVersion = 3;
   ULONG size = length >= sizeof(d)             ? sizeof(d)
              : length >= USN_JOURNAL_DATA_V1_SIZE ? USN_JOURNAL_DATA_V1_SIZE
                                                   : USN_JOURNAL_DATA_V0_SIZE;
@@ -6160,17 +6773,224 @@ static NTSTATUS read_usn_journal(PIRP irp, PIO_STACK_LOCATION stack,
     return complete(irp, STATUS_INVALID_PARAMETER, 0);
   if (out_length < sizeof(LONG64))
     return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
-  UCHAR req[40] = {};
-  NTSTATUS st = fsctl_read_in(irp, stack, req, sizeof(req));
+  UCHAR req[44] = {};
+  ULONG take = in_length >= 44u ? 44u : 40u;
+  NTSTATUS st = fsctl_read_in(irp, stack, req, take);
   if (!NT_SUCCESS(st))
     return complete(irp, st, 0);
+  LONG64 start_usn = 0;
+  ULONG reason_mask = 0;
+  ULONG only_close = 0;
   ULONG64 req_id = 0;
+  memcpy(&start_usn, req + 0, sizeof(start_usn));
+  memcpy(&reason_mask, req + 8, sizeof(reason_mask));
+  memcpy(&only_close, req + 12, sizeof(only_close));
   memcpy(&req_id, req + 32, sizeof(req_id));
   if (req_id != usn_journal_id(vol))
     return complete(irp, STATUS_INVALID_PARAMETER, 0);
-  LONG64 next = usn_next_value(vol);
-  st = fsctl_write_out(irp, &next, sizeof(next));
-  return complete(irp, st, NT_SUCCESS(st) ? sizeof(next) : 0);
+  USHORT ver = 2u;
+  if (take >= 44u) {
+    USHORT min_v = 0, max_v = 0;
+    memcpy(&min_v, req + 40, sizeof(min_v));
+    memcpy(&max_v, req + 42, sizeof(max_v));
+    if (min_v > max_v || max_v < 2u || min_v > 3u)
+      return complete(irp, STATUS_INVALID_PARAMETER, 0);
+    ver = min_v >= 3u ? 3u : 2u;
+  }
+  ULONG cap = out_length > (1024u * 1024u) ? (1024u * 1024u) : out_length;
+  PUCHAR buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, cap, KI_TAG('U', 's', 'n', 'J'));
+  if (!buf)
+    return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+
+  ULONG pos = sizeof(LONG64);
+  LONG64 next_usn = 0;
+  ExAcquireFastMutex(&g_usn_lock);
+  next_usn = g_usn_next;
+  for (ULONG i = 0; i < g_usn_count; i++) {
+    const MIMEFS_USN_ENTRY *e =
+      &g_usn_ring[(g_usn_head + i) % USN_RING_CAP];
+    if (e->Usn < start_usn)
+      continue;
+    if (reason_mask && !(e->Reason & reason_mask))
+      continue;
+    if (only_close && !(e->Reason & USN_REASON_CLOSE))
+      continue;
+    ULONG written = usn_emit_record(
+      buf + pos, cap - pos, ver, e->FileId, e->ParentFileId, e->Usn,
+      e->TimeStamp, e->Reason, e->Attributes, e->Name, e->NameChars);
+    if (!written) {
+      if (pos == sizeof(LONG64)) {
+        ExReleaseFastMutex(&g_usn_lock);
+        ExFreePool(buf);
+        return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+      }
+      next_usn = e->Usn;
+      break;
+    }
+    pos += written;
+  }
+  ExReleaseFastMutex(&g_usn_lock);
+  memcpy(buf, &next_usn, sizeof(next_usn));
+  st = fsctl_write_out(irp, buf, pos);
+  ExFreePool(buf);
+  return complete(irp, st, NT_SUCCESS(st) ? pos : 0);
+}
+
+typedef struct USN_BFS_DIR {
+  ULONG PathOffset;
+  USHORT PathChars;
+  UCHAR Depth;
+  ULONG64 FileId;
+} USN_BFS_DIR;
+
+static void usn_build_host_snapshot(ULONG gen)
+{
+  MimeFsOpen *req = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*req), KI_TAG('U', 's', 'n', 'S'));
+  MimeFsDirEntry *batch = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, DIR_BATCH * sizeof(*batch), KI_TAG('U', 's', 'n', 'S'));
+  USN_BFS_DIR *q = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, USN_SNAP_MAX_DIRS * sizeof(*q),
+    KI_TAG('U', 's', 'n', 'S'));
+  ULONG qbuf_cap = 131072u;
+  WCHAR *qpaths = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, qbuf_cap * sizeof(WCHAR), KI_TAG('U', 's', 'n', 'S'));
+  MIMEFS_USN_SNAP_ENTRY *entries = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, USN_SNAP_MAX_ENTRIES * sizeof(*entries),
+    KI_TAG('U', 's', 'n', 'S'));
+  ULONG names_cap = 262144u;
+  WCHAR *names = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, names_cap * sizeof(WCHAR), KI_TAG('U', 's', 'n', 'S'));
+  if (!req || !batch || !q || !qpaths || !entries || !names) {
+    if (req) ExFreePool(req);
+    if (batch) ExFreePool(batch);
+    if (q) ExFreePool(q);
+    if (qpaths) ExFreePool(qpaths);
+    if (entries) ExFreePool(entries);
+    if (names) ExFreePool(names);
+    return;
+  }
+
+  ULONG qhead = 0, qtail = 0, qpath_used = 0;
+  ULONG ecount = 0, names_used = 0;
+  qpaths[qpath_used++] = L'\\';
+  q[qtail++] = (USN_BFS_DIR){0u, 1u, 0u, (5ull << 48) | 5ull};
+
+  while (qhead < qtail && ecount < USN_SNAP_MAX_ENTRIES) {
+    USN_BFS_DIR cur = q[qhead++];
+    if (cur.PathChars > RTL_NUMBER_OF(req->path))
+      continue;
+    memset(req, 0, sizeof(*req));
+    req->volume = MIME_FS_VOLUME_SYSTEM;
+    req->flags = MIME_FS_OPEN_READ | MIME_FS_OPEN_DIRECTORY;
+    req->disposition = MIME_FS_DISP_OPEN;
+    req->path_chars = cur.PathChars;
+    memcpy(req->path, qpaths + cur.PathOffset, cur.PathChars * sizeof(WCHAR));
+    if (HalHypercallUnlocked(MIME_HC_FS_OPEN, HalPhysicalOf(req), 0, 0, 0, 0,
+                             0, nullptr) != MIME_HC_STATUS_OK ||
+        !req->handle_out)
+      continue;
+    ULONG64 dir_handle = req->handle_out;
+    ULONG64 parent_id = cur.Depth == 0 ? ((5ull << 48) | 5ull)
+                                       : (req->info_out.file_id ? req->info_out.file_id : cur.FileId);
+    ULONG dindex = 0;
+    for (;;) {
+      ULONG64 got = 0;
+      ULONG64 hs = HalHypercallUnlocked(
+        MIME_HC_FS_READDIR, dir_handle, dindex, HalPhysicalOf(batch),
+        DIR_BATCH, 0, 0, &got);
+      if (hs != MIME_HC_STATUS_OK || !got || got > DIR_BATCH)
+        break;
+      for (ULONG b = 0; b < (ULONG)got && ecount < USN_SNAP_MAX_ENTRIES; b++) {
+        const MimeFsDirEntry *de = &batch[b];
+        ULONG nlen = de->name_chars;
+        if (!nlen || nlen > 255u)
+          continue;
+        if ((nlen == 1u && de->name[0] == L'.') ||
+            (nlen == 2u && de->name[0] == L'.' && de->name[1] == L'.'))
+          continue;
+        WCHAR full[520];
+        ULONG flen = 0;
+        if (cur.PathChars == 1u && qpaths[cur.PathOffset] == L'\\') {
+          if (1u + nlen <= RTL_NUMBER_OF(full)) {
+            full[0] = L'\\';
+            memcpy(full + 1, de->name, nlen * sizeof(WCHAR));
+            flen = 1u + nlen;
+          }
+        }
+        else if (cur.PathChars + 1u + nlen <= RTL_NUMBER_OF(full)) {
+          memcpy(full, qpaths + cur.PathOffset, cur.PathChars * sizeof(WCHAR));
+          full[cur.PathChars] = L'\\';
+          memcpy(full + cur.PathChars + 1u, de->name, nlen * sizeof(WCHAR));
+          flen = cur.PathChars + 1u + nlen;
+        }
+        if (flen && is_cm_journal_path(full, flen))
+          continue;
+        BOOLEAN is_dir = (de->info.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        BOOLEAN is_rp =
+          (de->info.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if (!is_dir && flen && HalRomFind(full, flen))
+          continue;
+        if (names_used + nlen <= names_cap) {
+          MIMEFS_USN_SNAP_ENTRY *se = &entries[ecount++];
+          se->FileId = de->info.file_id
+                         ? de->info.file_id
+                         : ((2ull << 48) | (0x10000ull + ecount));
+          se->ParentFileId = parent_id;
+          se->TimeStamp = de->info.change_time ? de->info.change_time
+                                               : de->info.write_time;
+          se->Attributes = de->info.attributes
+                             ? de->info.attributes
+                             : (is_dir ? FILE_ATTRIBUTE_DIRECTORY
+                                       : FILE_ATTRIBUTE_ARCHIVE);
+          se->NameOffset = names_used;
+          se->NameChars = (USHORT)nlen;
+          memcpy(names + names_used, de->name, nlen * sizeof(WCHAR));
+          names_used += nlen;
+        }
+        if (is_dir && !is_rp && flen && cur.Depth + 1u < USN_SNAP_MAX_DEPTH &&
+            qtail < USN_SNAP_MAX_DIRS && qpath_used + flen <= qbuf_cap) {
+          memcpy(qpaths + qpath_used, full, flen * sizeof(WCHAR));
+          q[qtail++] = (USN_BFS_DIR){
+            qpath_used, (USHORT)flen, (UCHAR)(cur.Depth + 1u),
+            de->info.file_id,
+          };
+          qpath_used += flen;
+        }
+      }
+      dindex += (ULONG)got;
+      if (got < DIR_BATCH)
+        break;
+    }
+    HalHypercallUnlocked(MIME_HC_FS_CLOSE, dir_handle, 0, 0, 0, 0, 0, nullptr);
+  }
+
+  ExFreePool(req);
+  ExFreePool(batch);
+  ExFreePool(q);
+  ExFreePool(qpaths);
+
+  ExAcquireFastMutex(&g_usn_lock);
+  if (g_usn_snap.Entries)
+    ExFreePool(g_usn_snap.Entries);
+  if (g_usn_snap.Names)
+    ExFreePool(g_usn_snap.Names);
+  g_usn_snap.Entries = entries;
+  g_usn_snap.Names = names;
+  g_usn_snap.Count = ecount;
+  g_usn_snap.Gen = gen;
+  ExReleaseFastMutex(&g_usn_lock);
+}
+
+static LONG64 usn_latest_for_file_locked(ULONG64 file_id)
+{
+  for (ULONG i = g_usn_count; i-- > 0;) {
+    const MIMEFS_USN_ENTRY *e =
+      &g_usn_ring[(g_usn_head + i) % USN_RING_CAP];
+    if (e->FileId == file_id)
+      return e->Usn;
+  }
+  return 0;
 }
 
 static NTSTATUS enum_usn_data(PIRP irp, PIO_STACK_LOCATION stack,
@@ -6183,16 +7003,27 @@ static NTSTATUS enum_usn_data(PIRP irp, PIO_STACK_LOCATION stack,
     return complete(irp, STATUS_INVALID_PARAMETER, 0);
   if (out_length < sizeof(ULONG64))
     return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
-  UCHAR req[24] = {};
-  NTSTATUS st = fsctl_read_in(irp, stack, req, sizeof(req));
+  UCHAR req[28] = {};
+  ULONG take = in_length >= 28u ? 28u : 24u;
+  NTSTATUS st = fsctl_read_in(irp, stack, req, take);
   if (!NT_SUCCESS(st))
     return complete(irp, st, 0);
   ULONG64 start_frn = 0;
-  memcpy(&start_frn, req, sizeof(start_frn));
-  ULONG64 low_frn = start_frn & 0xFFFFFFFFFFFFull;
-  if (low_frn >= 0x1000ull && (low_frn - 0x1000ull) > 0xFFFFFFFFull)
-    return complete(irp, STATUS_END_OF_FILE, 0);
-  ULONG idx = low_frn >= 0x1000ull ? (ULONG)(low_frn - 0x1000ull) : 0u;
+  LONG64 low_usn = 0;
+  LONG64 high_usn = 0;
+  memcpy(&start_frn, req + 0, sizeof(start_frn));
+  memcpy(&low_usn, req + 8, sizeof(low_usn));
+  memcpy(&high_usn, req + 16, sizeof(high_usn));
+  USHORT ver = 2u;
+  if (take >= 28u) {
+    USHORT min_v = 0, max_v = 0;
+    memcpy(&min_v, req + 24, sizeof(min_v));
+    memcpy(&max_v, req + 26, sizeof(max_v));
+    if (min_v > max_v || max_v < 2u || min_v > 3u)
+      return complete(irp, STATUS_INVALID_PARAMETER, 0);
+    ver = min_v >= 3u ? 3u : 2u;
+  }
+
   ULONG cap = out_length > (1024u * 1024u) ? (1024u * 1024u) : out_length;
   PUCHAR buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, cap, KI_TAG('N', 't', 'f', 's'));
   if (!buf)
@@ -6200,56 +7031,107 @@ static NTSTATUS enum_usn_data(PIRP irp, PIO_STACK_LOCATION stack,
   ULONG pos = sizeof(ULONG64);
   ULONG emitted = 0;
   ULONG64 next_frn = start_frn;
-  for (;; idx++) {
-    const MimeRomEntry *rom = HalRomEntry(idx);
-    if (!rom)
-      break;
-    if (!mime_rom_visible(rom, HalBootInfo->rom_hardware))
-      continue;
-    ULONG plen = 0;
-    while (plen < sizeof(rom->path) && rom->path[plen])
-      plen++;
-    ULONG slash = plen;
-    while (slash && rom->path[slash - 1] != '\\')
-      slash--;
-    ULONG leaf_chars = plen - slash;
-    if (!leaf_chars || leaf_chars > 255u)
-      continue;
-    ULONG name_bytes = leaf_chars * sizeof(WCHAR);
-    ULONG rec_len = (60u + name_bytes + 7u) & ~7u;
-    if (pos + rec_len > cap) {
-      if (!emitted) {
-        ExFreePool(buf);
-        return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
-      }
-      break;
+  BOOLEAN in_host = (start_frn >> 48) == 2ull;
+  ULONG host_idx = in_host ? (ULONG)(start_frn & 0xFFFFFFFFFFFFull) : 0u;
+
+  if (!in_host) {
+    ULONG64 low_frn = start_frn & 0xFFFFFFFFFFFFull;
+    if (low_frn >= 0x1000ull && (low_frn - 0x1000ull) > 0xFFFFFFFFull) {
+      ExFreePool(buf);
+      return complete(irp, STATUS_END_OF_FILE, 0);
     }
-    PUCHAR rec = buf + pos;
-    memset(rec, 0, rec_len);
-    ULONG64 frn = (1ull << 48) | (0x1000ull + idx);
-    ULONG64 parent_frn = (5ull << 48) | 5ull;
-    ULONG64 created = 0, written = 0;
-    rom_timestamps(rom->path, rom->genuine ? rom->genuine_size : rom->size,
-                   &created, &written);
-    LONG64 usn = (LONG64)(idx + 1u) * 0x60ll;
-    *(PULONG)(rec + 0) = rec_len;
-    *(PUSHORT)(rec + 4) = 2u;
-    *(PUSHORT)(rec + 6) = 0u;
-    *(PULONG64)(rec + 8) = frn;
-    *(PULONG64)(rec + 16) = parent_frn;
-    memcpy(rec + 24, &usn, sizeof(usn));
-    *(PULONG64)(rec + 32) = created;
-    *(PULONG)(rec + 40) = 0x80000100u;
-    *(PULONG)(rec + 52) = FILE_ATTRIBUTE_ARCHIVE;
-    *(PUSHORT)(rec + 56) = (USHORT)name_bytes;
-    *(PUSHORT)(rec + 58) = 60u;
-    PWCHAR dst = (PWCHAR)(rec + 60);
-    for (ULONG k = 0; k < leaf_chars; k++)
-      dst[k] = (WCHAR)(UCHAR)rom->path[slash + k];
-    pos += rec_len;
-    emitted++;
-    next_frn = (1ull << 48) | (0x1000ull + idx + 1u);
+    ULONG idx = low_frn >= 0x1000ull ? (ULONG)(low_frn - 0x1000ull) : 0u;
+    BOOLEAN rom_done = FALSE;
+    for (;; idx++) {
+      const MimeRomEntry *rom = HalRomEntry(idx);
+      if (!rom) {
+        rom_done = TRUE;
+        break;
+      }
+      if (!mime_rom_visible(rom, HalBootInfo->rom_hardware))
+        continue;
+      ULONG plen = 0;
+      while (plen < sizeof(rom->path) && rom->path[plen])
+        plen++;
+      ULONG slash = plen;
+      while (slash && rom->path[slash - 1] != '\\')
+        slash--;
+      ULONG leaf_chars = plen - slash;
+      if (!leaf_chars || leaf_chars > 255u)
+        continue;
+      LONG64 usn = (LONG64)(idx + 1u) * 0x60ll;
+      if (usn < low_usn || (high_usn > 0 && usn > high_usn))
+        continue;
+      WCHAR wname[256];
+      for (ULONG k = 0; k < leaf_chars; k++)
+        wname[k] = (WCHAR)(UCHAR)rom->path[slash + k];
+      ULONG64 frn = (1ull << 48) | (0x1000ull + idx);
+      ULONG64 parent_frn = (5ull << 48) | 5ull;
+      ULONG64 created = 0, written_t = 0;
+      rom_timestamps(rom->path, rom->genuine ? rom->genuine_size : rom->size,
+                     &created, &written_t);
+      ULONG rlen = usn_emit_record(
+        buf + pos, cap - pos, ver, frn, parent_frn, usn, created,
+        0x80000100u, FILE_ATTRIBUTE_ARCHIVE, wname, leaf_chars);
+      if (!rlen) {
+        if (!emitted) {
+          ExFreePool(buf);
+          return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+        }
+        break;
+      }
+      pos += rlen;
+      emitted++;
+      next_frn = (1ull << 48) | (0x1000ull + idx + 1u);
+    }
+    if (rom_done) {
+      in_host = TRUE;
+      host_idx = 0u;
+      next_frn = USN_HOST_CURSOR_TAG;
+    }
   }
+
+  if (in_host) {
+    ULONG need_gen = 0;
+    BOOLEAN rebuild = FALSE;
+    ExAcquireFastMutex(&g_usn_lock);
+    need_gen = g_usn_snap_gen;
+    if (!g_usn_snap.Entries || (host_idx == 0u && g_usn_snap.Gen != need_gen))
+      rebuild = TRUE;
+    ExReleaseFastMutex(&g_usn_lock);
+    if (rebuild)
+      usn_build_host_snapshot(need_gen);
+
+    ExAcquireFastMutex(&g_usn_lock);
+    for (; host_idx < g_usn_snap.Count; host_idx++) {
+      const MIMEFS_USN_SNAP_ENTRY *se = &g_usn_snap.Entries[host_idx];
+      LONG64 usn = usn_latest_for_file_locked(se->FileId);
+      if (!usn)
+        usn = 0x200000ll + (LONG64)host_idx * 0x60ll;
+      if (usn < low_usn || (high_usn > 0 && usn > high_usn)) {
+        next_frn = USN_HOST_CURSOR_TAG | (ULONG64)(host_idx + 1u);
+        continue;
+      }
+      ULONG rlen = usn_emit_record(
+        buf + pos, cap - pos, ver, se->FileId, se->ParentFileId, usn,
+        se->TimeStamp, 0x80000100u, se->Attributes,
+        g_usn_snap.Names + se->NameOffset, se->NameChars);
+      if (!rlen) {
+        if (!emitted) {
+          ExReleaseFastMutex(&g_usn_lock);
+          ExFreePool(buf);
+          return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+        }
+        next_frn = USN_HOST_CURSOR_TAG | (ULONG64)host_idx;
+        break;
+      }
+      pos += rlen;
+      emitted++;
+      next_frn = USN_HOST_CURSOR_TAG | (ULONG64)(host_idx + 1u);
+    }
+    ExReleaseFastMutex(&g_usn_lock);
+  }
+
   if (!emitted) {
     ExFreePool(buf);
     return complete(irp, STATUS_END_OF_FILE, 0);
@@ -6638,9 +7520,7 @@ static NTSTATUS ntfs_volume_data(PIRP irp, MIMEFS_VOLUME *vol, ULONG length)
   if (!out)
     return complete(irp, STATUS_INVALID_USER_BUFFER, 0);
   memset(out, 0, 96u);
-  ULONG64 full_serial =
-    ((ULONG64)(vol->Serial ^ 0x5A3C9E17u) << 32) | (ULONG64)vol->Serial;
-  *(PULONG64)(out + 0) = full_serial;
+  *(PULONG64)(out + 0) = vol->VolumeSerial64;
   *(PULONG64)(out + 8) = total_sectors;
   *(PULONG64)(out + 16) = total_clusters;
   *(PULONG64)(out + 24) = free_clusters;
@@ -6789,6 +7669,7 @@ static NTSTATUS mount_volume_pair(PDRIVER_OBJECT fs_driver, PCWSTR name,
   MIMEFS_VOLUME *vol = fs_vdo->DeviceExtension;
   vol->HostVolume = host_volume;
   vol->Serial = serial;
+  vol->VolumeSerial64 = make_volume_serial64(serial);
   vol->Esp = esp;
   if (label && label[0]) {
     ULONG chars = (ULONG)wcslen(label);
@@ -6886,6 +7767,7 @@ static NTSTATUS create_raw_disk(PDRIVER_OBJECT driver, ULONG disk_num,
   MIMEFS_VOLUME *vol = device->DeviceExtension;
   vol->HostVolume = host_volume;
   vol->Serial = serial;
+  vol->VolumeSerial64 = make_volume_serial64(serial);
   vol->DriveFlags = drive_flags;
   vol->Raw = TRUE;
   if (d)
@@ -6949,6 +7831,7 @@ static void sync_drive_raw_disk(const MimeFsDrive *drive, BOOLEAN gone)
   }
   MIMEFS_VOLUME *rvol = g_raw_disks[idx]->DeviceExtension;
   rvol->Serial = drive->serial;
+  rvol->VolumeSerial64 = make_volume_serial64(drive->serial);
   rvol->DriveFlags = drive->flags;
   rvol->Drive = drive->drive;
   rvol->HasDrive = drive->has_drive ? TRUE : FALSE;
@@ -6995,6 +7878,7 @@ NTSTATUS MimeFsDriveVolume(const MimeFsDrive *drive, BOOLEAN gone,
   }
   vol->HostVolume = drive->volume;
   vol->Serial = drive->serial;
+  vol->VolumeSerial64 = make_volume_serial64(drive->serial);
   vol->DriveFlags = drive->flags;
   vol->Drive = drive->drive;
   vol->HasDrive = drive->has_drive ? TRUE : FALSE;
@@ -7027,10 +7911,38 @@ static NTSTATUS create_esp_volume(PDRIVER_OBJECT driver, ULONG serial)
                            nullptr);
 }
 
+static NTSTATUS create_raid_port(PDRIVER_OBJECT driver, ULONG serial)
+{
+  UNICODE_STRING n;
+  RtlInitUnicodeString(&n, L"\\Device\\RaidPort0");
+  PDEVICE_OBJECT device = nullptr;
+  PDRIVER_OBJECT owner = g_raid_driver ? g_raid_driver : driver;
+  NTSTATUS status = IoCreateDevice(
+    owner, sizeof(MIMEFS_VOLUME), &n, 0x00000004u, 0, FALSE, &device);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  MIMEFS_VOLUME *vol = device->DeviceExtension;
+  vol->HostVolume = MIME_FS_VOLUME_SYSTEM;
+  vol->Serial = serial;
+  vol->VolumeSerial64 = make_volume_serial64(serial);
+  vol->Raw = TRUE;
+  vol->Drive = HalBootInfo->drive;
+  vol->HasDrive = TRUE;
+  device->Flags &= ~DO_DEVICE_INITIALIZING;
+  ObCreateSymbolicLink(L"\\GLOBAL??\\Scsi0:", L"\\Device\\RaidPort0");
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS create_disk(PDRIVER_OBJECT driver, ULONG serial)
 {
-  return create_raw_disk(driver, 0, MIME_FS_VOLUME_SYSTEM, serial, 0,
-                         &HalBootInfo->drive, TRUE, FALSE, nullptr);
+  NTSTATUS status = create_raw_disk(
+    driver, 0, MIME_FS_VOLUME_SYSTEM, serial, 0, &HalBootInfo->drive, TRUE,
+    FALSE, nullptr);
+  if (NT_SUCCESS(status)) {
+    create_raid_port(driver, serial);
+  }
+  return status;
 }
 
 /* the file system control device, \Ntfs, registered with IoRegisterFileSystem so FS filters see it. */
@@ -7124,6 +8036,7 @@ NTSTATUS MimeFsDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
     FsWbInitialize();
     FsNotifyInitialize();
     FsLocksInitialize();
+    usn_initialize();
     driver->MajorFunction[IRP_MJ_CREATE] = mimefs_create;
     driver->MajorFunction[IRP_MJ_CLEANUP] = mimefs_cleanup;
     driver->MajorFunction[IRP_MJ_CLOSE] = mimefs_close;
@@ -7154,6 +8067,10 @@ NTSTATUS MimeFsDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
     }
     IoCreateDriver(L"\\Driver\\disk", storage_driver_copy, &g_disk_driver);
     IoCreateDriver(L"\\Driver\\volmgr", volmgr_driver_init, &g_volmgr_driver);
+    IoCreateDriver(
+      HalBootInfo->drive.is_nvme ? L"\\Driver\\stornvme"
+                                 : L"\\Driver\\storahci",
+      storage_driver_copy, &g_raid_driver);
     ULONG serial = HalBootInfo->volume_serial;
     NTSTATUS status = create_volume(driver, L"\\Device\\HarddiskVolume1",
                                     MIME_FS_VOLUME_SYSTEM, "", serial);

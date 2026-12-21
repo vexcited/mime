@@ -766,6 +766,18 @@ static NTSTATUS check_replaced_name(HANDLE root, PWCHAR name, ULONG bytes)
     return status == STATUS_ACCESS_DENIED ? status : STATUS_SUCCESS;
 }
 
+static BOOLEAN is_disk_rename_or_link(PFILE_OBJECT file,
+                                      FILE_INFORMATION_CLASS klass)
+{
+  if (klass != FileRenameInformation && klass != FileRenameInformationEx &&
+      klass != FileLinkInformation && klass != FileLinkInformationEx) {
+    return FALSE;
+  }
+
+  PDEVICE_OBJECT fs = IoGetBaseFileSystemDeviceObject(file);
+  return fs && fs->DeviceType == FILE_DEVICE_DISK_FILE_SYSTEM;
+}
+
 /*
  * rename and link give the file system the directory the new name goes in, opened here, and the name in it. a name
  * that starts with a backslash is a full path, one given with a root directory is relative to that directory, and
@@ -819,7 +831,9 @@ static NTSTATUS retarget_file(PFILE_OBJECT file, PUCHAR buf, ULONG length, FILE_
     } else {
         if (!root && slash < 2)
             return STATUS_OBJECT_NAME_INVALID;
-        UNICODE_STRING parent = {(USHORT)((slash - 1) * sizeof(WCHAR)), (USHORT)((slash - 1) * sizeof(WCHAR)), name};
+        /* The last separator distinguishes the root from the volume. */
+        USHORT parent_bytes = (USHORT)(slash * sizeof(WCHAR));
+        UNICODE_STRING parent = {parent_bytes, parent_bytes, name};
         OBJECT_ATTRIBUTES oa;
         InitializeObjectAttributes(&oa, &parent, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, root, nullptr);
         IO_STATUS_BLOCK io;
@@ -840,7 +854,8 @@ static NTSTATUS retarget_file(PFILE_OBJECT file, PUCHAR buf, ULONG length, FILE_
         status = ObReferenceHandle(h, IoFileObjectTypeObject, KernelMode, (PVOID *)&directory, nullptr);
     }
     if (NT_SUCCESS(status)) {
-        if (directory->DeviceObject != file->DeviceObject) {
+        if (IoGetBaseFileSystemDeviceObject(directory) !=
+            IoGetBaseFileSystemDeviceObject(file)) {
             status = STATUS_NOT_SAME_DEVICE;
         } else if (link && user && replace && !NT_SUCCESS(status = check_replaced_name(root, name, name_length))) {
             /* the program may not delete what the link would replace. */
@@ -924,11 +939,11 @@ NTSTATUS NTAPI NtSetInformationFile(HANDLE handle, PIO_STATUS_BLOCK iosb, PVOID 
             /* port and key, handled by the i/o manager itself. */
             status = length >= 2 * sizeof(PVOID) ? IopSetCompletion(file, ((HANDLE *)buf)[0], ((PVOID *)buf)[1])
                                                  : STATUS_INFO_LENGTH_MISMATCH;
-        } else if ((klass == FileRenameInformation || klass == FileRenameInformationEx || klass == FileLinkInformation ||
-                    klass == FileLinkInformationEx) &&
-                   file->DeviceObject && file->DeviceObject->DeviceType == FILE_DEVICE_DISK_FILE_SYSTEM) {
-            status = retarget_file(file, buf, length, klass, granted);
-        } else {
+        }
+        else if (is_disk_rename_or_link(file, klass)) {
+          status = retarget_file(file, buf, length, klass, granted);
+        }
+        else {
             IO_STACK_LOCATION params;
             memset(&params, 0, sizeof(params));
             params.Parameters.SetFile.Length = length;
@@ -982,10 +997,10 @@ NTSTATUS NTAPI IoSetInformation(PFILE_OBJECT file, FILE_INFORMATION_CLASS klass,
             file->Flags = mode & FILE_SYNCHRONOUS_IO_ALERT ? file->Flags | FO_ALERTABLE_IO : file->Flags & ~FO_ALERTABLE_IO;
         return STATUS_SUCCESS;
     }
-    if ((klass == FileRenameInformation || klass == FileRenameInformationEx || klass == FileLinkInformation ||
-         klass == FileLinkInformationEx) &&
-        file->DeviceObject && file->DeviceObject->DeviceType == FILE_DEVICE_DISK_FILE_SYSTEM)
-        return retarget_file(file, info, length, klass, ~(ACCESS_MASK)0);
+    if (is_disk_rename_or_link(file, klass)) {
+      return retarget_file(file, info, length, klass, ~(ACCESS_MASK)0);
+    }
+
     IO_STACK_LOCATION params;
     memset(&params, 0, sizeof(params));
     params.Parameters.SetFile.Length = length;

@@ -2,7 +2,7 @@
 #include <mime/afd.h>
 #include "rtl.h"
 
-#define WSK_TAG 'ksWM'
+#define WSK_TAG 'ksW '
 
 #define WSK_AF_UNSPEC 0
 #define WSK_AF_INET 2

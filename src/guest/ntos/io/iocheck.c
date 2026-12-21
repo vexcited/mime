@@ -396,19 +396,436 @@ NTSTATUS NTAPI IoTestDependency(PDEVICE_OBJECT dependent, PDEVICE_OBJECT provide
     return STATUS_SUCCESS;
 }
 
-/* the input/output memory management unit of a device's domain, which the guest's devices are not given. */
-NTSTATUS NTAPI IoGetIommuInterface(ULONG version, PVOID interface)
+typedef struct _MIME_IOMMU_OBJ {
+  ULONG Magic;
+  ULONG Type;
+} MIME_IOMMU_OBJ;
+
+#define MIME_IOMMU_DOMAIN_MAGIC 0x4D4F4D49u
+#define MIME_IOMMU_DEV_MAGIC    0x56444D49u
+
+static NTSTATUS NTAPI iommu_create_domain(BOOLEAN contiguous, PVOID *domain_out)
 {
-  if (!interface || version != 1)
+  (void)contiguous;
+  if (!domain_out)
     return STATUS_INVALID_PARAMETER;
-  return STATUS_NOT_SUPPORTED;
+  MIME_IOMMU_OBJ *d = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*d),
+                                      KI_TAG('I', 'o', 'm', 'D'));
+  if (!d)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  d->Magic = MIME_IOMMU_DOMAIN_MAGIC;
+  *domain_out = d;
+  return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI IoGetIommuInterfaceEx(ULONG version, ULONG64 flags, PVOID interface)
+static NTSTATUS NTAPI iommu_create_domain_ex(ULONG domain_type, ULONG flags,
+                                             PVOID logical_alloc_cfg,
+                                             PVOID reserved, PVOID *domain_out)
 {
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
-        KeBugCheckEx(0x121, 1, KeGetCurrentIrql(), 0, 0);
+  (void)flags;
+  (void)logical_alloc_cfg;
+  (void)reserved;
+  if (!domain_out)
+    return STATUS_INVALID_PARAMETER;
+  MIME_IOMMU_OBJ *d = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*d),
+                                      KI_TAG('I', 'o', 'm', 'D'));
+  if (!d)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  d->Magic = MIME_IOMMU_DOMAIN_MAGIC;
+  d->Type = domain_type;
+  *domain_out = d;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI iommu_delete_domain(PVOID domain)
+{
+  if (!domain)
+    return STATUS_INVALID_PARAMETER;
+  MIME_IOMMU_OBJ *d = (MIME_IOMMU_OBJ *)domain;
+  if (d->Magic == MIME_IOMMU_DOMAIN_MAGIC) {
+    d->Magic = 0;
+    ExFreePool(d);
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI iommu_attach_device(PVOID domain, PDEVICE_OBJECT pdo,
+                                          ULONG input_id, ULONG mapping_count)
+{
+  (void)input_id;
+  (void)mapping_count;
+  return (domain && pdo) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_attach_device_ex(PVOID domain, PVOID iommu_device)
+{
+  return (domain && iommu_device) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_detach_device(PVOID domain, PDEVICE_OBJECT pdo,
+                                          ULONG input_id)
+{
+  (void)input_id;
+  return (domain && pdo) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_detach_device_ex(PVOID domain, PVOID iommu_device)
+{
+  return (domain && iommu_device) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_flush_domain(PVOID domain)
+{
+  return domain ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_flush_domain_va(PVOID domain, BOOLEAN last_level,
+                                            ULONG va_count, PVOID va_list)
+{
+  (void)last_level;
+  (void)va_count;
+  (void)va_list;
+  return domain ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_query_input_mappings(PDEVICE_OBJECT pdo,
+                                                 PVOID mappings, ULONG length,
+                                                 PULONG return_length)
+{
+  (void)mappings;
+  (void)length;
+  if (!pdo)
+    return STATUS_INVALID_PARAMETER;
+  if (return_length)
+    *return_length = 0;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI iommu_map_logical_range(PVOID domain, ULONG permissions,
+                                              PMDL mdl, PULONG64 logical_addr)
+{
+  (void)permissions;
+  if (!domain || !mdl || !logical_addr)
+    return STATUS_INVALID_PARAMETER;
+  *logical_addr = (ULONG64)MmGetPhysicalAddress(mdl->StartVa).QuadPart;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI iommu_map_logical_range_ex(PVOID domain,
+                                                 ULONG permissions,
+                                                 PVOID phys_addr,
+                                                 PVOID min_addr, PVOID max_addr,
+                                                 PVOID boundary,
+                                                 PULONG64 logical_out)
+{
+  (void)permissions;
+  (void)phys_addr;
+  (void)min_addr;
+  (void)max_addr;
+  (void)boundary;
+  if (!domain)
+    return STATUS_INVALID_PARAMETER;
+  if (logical_out)
+    *logical_out = 0;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI iommu_unmap_logical_range(PVOID domain,
+                                                ULONG64 logical_addr,
+                                                SIZE_T page_count)
+{
+  (void)logical_addr;
+  (void)page_count;
+  return domain ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_map_identity_range(PVOID domain, ULONG permissions,
+                                               PMDL mdl)
+{
+  (void)permissions;
+  return (domain && mdl) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_map_identity_range_ex(PVOID domain,
+                                                  ULONG permissions,
+                                                  PVOID phys_addr)
+{
+  (void)permissions;
+  (void)phys_addr;
+  return domain ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_unmap_identity_range(PVOID domain, PMDL mdl)
+{
+  return (domain && mdl) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_unmap_identity_range_ex(PVOID domain,
+                                                    PVOID phys_addr)
+{
+  (void)phys_addr;
+  return domain ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_set_fault_reporting(PDEVICE_OBJECT pdo,
+                                                ULONG mapping_id,
+                                                BOOLEAN enable, PVOID cfg)
+{
+  (void)mapping_id;
+  (void)enable;
+  (void)cfg;
+  return pdo ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_set_fault_reporting_ex(PVOID iommu_device,
+                                                   BOOLEAN enable, PVOID cfg)
+{
+  (void)enable;
+  (void)cfg;
+  return iommu_device ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_configure_domain(PVOID domain, PVOID cfg)
+{
+  (void)cfg;
+  return domain ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static void NTAPI iommu_query_domain_types(PVOID iommu_device,
+                                           PULONG available_domains)
+{
+  (void)iommu_device;
+  if (available_domains)
+    *available_domains = 0x7u;
+}
+
+static NTSTATUS NTAPI iommu_register_state_cb(PVOID callback, PVOID context,
+                                              PVOID iommu_device,
+                                              PULONG initial_state)
+{
+  (void)callback;
+  (void)context;
+  if (!iommu_device)
+    return STATUS_INVALID_PARAMETER;
+  if (initial_state)
+    *initial_state = 0x7u;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI iommu_unregister_state_cb(PVOID callback,
+                                                PVOID iommu_device)
+{
+  (void)callback;
+  return iommu_device ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_reserve_range(PVOID domain, SIZE_T size,
+                                          PULONG64 min_addr, PULONG64 max_addr,
+                                          ULONG alignment, PVOID *token_out)
+{
+  (void)size;
+  (void)min_addr;
+  (void)max_addr;
+  (void)alignment;
+  if (!domain || !token_out)
+    return STATUS_INVALID_PARAMETER;
+  *token_out = domain;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI iommu_free_reserved_range(PVOID token)
+{
+  return token ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_map_reserved_range(PVOID token, ULONG permissions,
+                                               PVOID phys_addr,
+                                               PULONG64 logical_out)
+{
+  (void)permissions;
+  (void)phys_addr;
+  if (!token)
+    return STATUS_INVALID_PARAMETER;
+  if (logical_out)
+    *logical_out = 0;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI iommu_unmap_reserved_range(PVOID token)
+{
+  return token ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI iommu_create_device(PDEVICE_OBJECT pdo, PVOID cfg,
+                                          PVOID *device_out)
+{
+  (void)cfg;
+  if (!pdo || !device_out)
+    return STATUS_INVALID_PARAMETER;
+  MIME_IOMMU_OBJ *dev = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*dev),
+                                        KI_TAG('I', 'o', 'm', 'V'));
+  if (!dev)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  dev->Magic = MIME_IOMMU_DEV_MAGIC;
+  *device_out = dev;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI iommu_delete_device(PVOID iommu_device)
+{
+  if (!iommu_device)
+    return STATUS_INVALID_PARAMETER;
+  MIME_IOMMU_OBJ *dev = (MIME_IOMMU_OBJ *)iommu_device;
+  if (dev->Magic == MIME_IOMMU_DEV_MAGIC) {
+    dev->Magic = 0;
+    ExFreePool(dev);
+  }
+  return STATUS_SUCCESS;
+}
+
+typedef struct _MIME_DMA_IOMMU_V1 {
+  PVOID CreateDomain;
+  PVOID DeleteDomain;
+  PVOID AttachDevice;
+  PVOID DetachDevice;
+  PVOID FlushDomain;
+  PVOID FlushDomainByVaList;
+  PVOID QueryInputMappings;
+  PVOID MapLogicalRange;
+  PVOID UnmapLogicalRange;
+  PVOID MapIdentityRange;
+  PVOID UnmapIdentityRange;
+  PVOID SetDeviceFaultReporting;
+  PVOID ConfigureDomain;
+} MIME_DMA_IOMMU_V1;
+
+typedef struct _MIME_DMA_IOMMU_V2 {
+  PVOID CreateDomainEx;
+  PVOID DeleteDomain;
+  PVOID AttachDeviceEx;
+  PVOID DetachDeviceEx;
+  PVOID FlushDomain;
+  PVOID FlushDomainByVaList;
+  PVOID QueryInputMappings;
+  PVOID MapLogicalRangeEx;
+  PVOID UnmapLogicalRange;
+  PVOID MapIdentityRangeEx;
+  PVOID UnmapIdentityRangeEx;
+  PVOID SetDeviceFaultReportingEx;
+  PVOID ConfigureDomain;
+  PVOID QueryAvailableDomainTypes;
+  PVOID RegisterInterfaceStateChangeCallback;
+  PVOID UnregisterInterfaceStateChangeCallback;
+  PVOID ReserveLogicalAddressRange;
+  PVOID FreeReservedLogicalAddressRange;
+  PVOID MapReservedLogicalRange;
+  PVOID UnmapReservedLogicalRange;
+  PVOID CreateDevice;
+  PVOID DeleteDevice;
+} MIME_DMA_IOMMU_V2;
+
+typedef struct _MIME_DMA_IOMMU_INTERFACE {
+  ULONG Version;
+  ULONG Pad;
+  MIME_DMA_IOMMU_V1 V1;
+} MIME_DMA_IOMMU_INTERFACE;
+
+typedef struct _MIME_DMA_IOMMU_INTERFACE_EX {
+  SIZE_T Size;
+  ULONG Version;
+  ULONG Pad;
+  union {
+    MIME_DMA_IOMMU_V1 V1;
+    MIME_DMA_IOMMU_V2 V2;
+  };
+} MIME_DMA_IOMMU_INTERFACE_EX;
+
+static void fill_iommu_v1(MIME_DMA_IOMMU_V1 *v1)
+{
+  v1->CreateDomain = (PVOID)iommu_create_domain;
+  v1->DeleteDomain = (PVOID)iommu_delete_domain;
+  v1->AttachDevice = (PVOID)iommu_attach_device;
+  v1->DetachDevice = (PVOID)iommu_detach_device;
+  v1->FlushDomain = (PVOID)iommu_flush_domain;
+  v1->FlushDomainByVaList = (PVOID)iommu_flush_domain_va;
+  v1->QueryInputMappings = (PVOID)iommu_query_input_mappings;
+  v1->MapLogicalRange = (PVOID)iommu_map_logical_range;
+  v1->UnmapLogicalRange = (PVOID)iommu_unmap_logical_range;
+  v1->MapIdentityRange = (PVOID)iommu_map_identity_range;
+  v1->UnmapIdentityRange = (PVOID)iommu_unmap_identity_range;
+  v1->SetDeviceFaultReporting = (PVOID)iommu_set_fault_reporting;
+  v1->ConfigureDomain = (PVOID)iommu_configure_domain;
+}
+
+static void fill_iommu_v2(MIME_DMA_IOMMU_V2 *v2)
+{
+  v2->CreateDomainEx = (PVOID)iommu_create_domain_ex;
+  v2->DeleteDomain = (PVOID)iommu_delete_domain;
+  v2->AttachDeviceEx = (PVOID)iommu_attach_device_ex;
+  v2->DetachDeviceEx = (PVOID)iommu_detach_device_ex;
+  v2->FlushDomain = (PVOID)iommu_flush_domain;
+  v2->FlushDomainByVaList = (PVOID)iommu_flush_domain_va;
+  v2->QueryInputMappings = (PVOID)iommu_query_input_mappings;
+  v2->MapLogicalRangeEx = (PVOID)iommu_map_logical_range_ex;
+  v2->UnmapLogicalRange = (PVOID)iommu_unmap_logical_range;
+  v2->MapIdentityRangeEx = (PVOID)iommu_map_identity_range_ex;
+  v2->UnmapIdentityRangeEx = (PVOID)iommu_unmap_identity_range_ex;
+  v2->SetDeviceFaultReportingEx = (PVOID)iommu_set_fault_reporting_ex;
+  v2->ConfigureDomain = (PVOID)iommu_configure_domain;
+  v2->QueryAvailableDomainTypes = (PVOID)iommu_query_domain_types;
+  v2->RegisterInterfaceStateChangeCallback = (PVOID)iommu_register_state_cb;
+  v2->UnregisterInterfaceStateChangeCallback = (PVOID)iommu_unregister_state_cb;
+  v2->ReserveLogicalAddressRange = (PVOID)iommu_reserve_range;
+  v2->FreeReservedLogicalAddressRange = (PVOID)iommu_free_reserved_range;
+  v2->MapReservedLogicalRange = (PVOID)iommu_map_reserved_range;
+  v2->UnmapReservedLogicalRange = (PVOID)iommu_unmap_reserved_range;
+  v2->CreateDevice = (PVOID)iommu_create_device;
+  v2->DeleteDevice = (PVOID)iommu_delete_device;
+}
+
+NTSTATUS NTAPI IoGetIommuInterface(ULONG version, PVOID interface)
+{
+  if (!interface || version != 1u)
+    return STATUS_INVALID_PARAMETER;
+  if (!HalBootInfo || !HalBootInfo->host_iommu)
     return STATUS_NOT_SUPPORTED;
+  MIME_DMA_IOMMU_INTERFACE *out = (MIME_DMA_IOMMU_INTERFACE *)interface;
+  memset(out, 0, sizeof(*out));
+  out->Version = 1u;
+  fill_iommu_v1(&out->V1);
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI IoGetIommuInterfaceEx(ULONG version, ULONG64 flags,
+                                     PVOID interface)
+{
+  (void)flags;
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    KeBugCheckEx(0x121, 1, KeGetCurrentIrql(), 0, 0);
+  if (!interface)
+    return STATUS_INVALID_PARAMETER;
+  if (version != 1u && version != 2u)
+    return STATUS_INVALID_PARAMETER;
+  if (!HalBootInfo || !HalBootInfo->host_iommu)
+    return STATUS_NOT_SUPPORTED;
+  MIME_DMA_IOMMU_INTERFACE_EX *out = (MIME_DMA_IOMMU_INTERFACE_EX *)interface;
+  if (version == 1u) {
+    SIZE_T sz = offsetof(MIME_DMA_IOMMU_INTERFACE_EX, V1) +
+                sizeof(MIME_DMA_IOMMU_V1);
+    memset(out, 0, sz);
+    out->Size = sz;
+    out->Version = 1u;
+    fill_iommu_v1(&out->V1);
+  }
+  else {
+    SIZE_T sz = offsetof(MIME_DMA_IOMMU_INTERFACE_EX, V2) +
+                sizeof(MIME_DMA_IOMMU_V2);
+    memset(out, 0, sz);
+    out->Size = sz;
+    out->Version = 2u;
+    fill_iommu_v2(&out->V2);
+  }
+  return STATUS_SUCCESS;
 }
 
 typedef struct _IRP_CRYPTO_EXT {

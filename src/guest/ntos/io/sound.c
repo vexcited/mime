@@ -17,8 +17,12 @@ static WCHAR g_now[MAX_ENDPOINTS][INSTANCE_CHARS];
 static PDEVICE_OBJECT g_known_pdo[MAX_ENDPOINTS];
 static PDEVICE_OBJECT g_now_pdo[MAX_ENDPOINTS];
 static ULONG g_known_count;
-static PDRIVER_OBJECT g_audio_driver;
+static PDRIVER_OBJECT g_hda_driver;
+static PDRIVER_OBJECT g_usb_driver;
+static PDRIVER_OBJECT g_bth_driver;
 static ULONG g_pdo_seq;
+static WCHAR g_found_usb_hub[200];
+static WCHAR g_found_bth_bus[200];
 
 static NTSTATUS NTAPI audio_pdo_ok(PDEVICE_OBJECT device, PIRP irp)
 {
@@ -38,49 +42,139 @@ static NTSTATUS audio_driver_entry(PDRIVER_OBJECT driver, PUNICODE_STRING reg)
   return STATUS_SUCCESS;
 }
 
-static PDRIVER_OBJECT audio_driver(void)
+static PDRIVER_OBJECT ensure_bus_driver(PDRIVER_OBJECT *slot, PCWSTR drv_name)
 {
-  if (g_audio_driver)
-    return g_audio_driver;
-  UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Driver\\HDAudBus");
+  if (*slot) {
+    return *slot;
+  }
+  UNICODE_STRING name;
+  RtlInitUnicodeString(&name, drv_name);
   PVOID obj = nullptr;
   if (NT_SUCCESS(ObReferenceObjectByName(&name, OBJ_CASE_INSENSITIVE, nullptr,
                                          0, IoDriverObjectType, KernelMode,
                                          nullptr, &obj))) {
-    g_audio_driver = (PDRIVER_OBJECT)obj;
+    *slot = (PDRIVER_OBJECT)obj;
     ObDereferenceObject(obj);
-    return g_audio_driver;
+    return *slot;
   }
-  if (NT_SUCCESS(IoCreateDriver(L"\\Driver\\HDAudBus", audio_driver_entry,
-                                &g_audio_driver)))
-    return g_audio_driver;
+  if (NT_SUCCESS(IoCreateDriver(drv_name, audio_driver_entry, slot))) {
+    return *slot;
+  }
   return nullptr;
 }
 
-static PCWSTR audio_parent_instance(void)
+static PDRIVER_OBJECT audio_driver_for_bus(ULONG bus)
 {
+  if (bus == MIME_AUDIO_BUS_USB) {
+    return ensure_bus_driver(&g_usb_driver, L"\\Driver\\usbaudio");
+  }
+  if (bus == MIME_AUDIO_BUS_BLUETOOTH) {
+    return ensure_bus_driver(&g_bth_driver, L"\\Driver\\BthA2dp");
+  }
+  return ensure_bus_driver(&g_hda_driver, L"\\Driver\\HDAudBus");
+}
+
+static void find_bus_nodes_cb(PCWSTR instance, PCWSTR klass)
+{
+  (void)klass;
+  if (!g_found_usb_hub[0] && !_wcsnicmp(instance, L"USB\\ROOT_HUB", 12)) {
+    _snwprintf(g_found_usb_hub, RTL_NUMBER_OF(g_found_usb_hub) - 1,
+               L"%ls", instance);
+    g_found_usb_hub[RTL_NUMBER_OF(g_found_usb_hub) - 1] = 0;
+  }
+  if (!g_found_bth_bus[0] &&
+      (!_wcsnicmp(instance, L"BTH\\MS_BTHBRB\\", 14) ||
+       !_wcsnicmp(instance, L"BTH\\", 4))) {
+    _snwprintf(g_found_bth_bus, RTL_NUMBER_OF(g_found_bth_bus) - 1,
+               L"%ls", instance);
+    g_found_bth_bus[RTL_NUMBER_OF(g_found_bth_bus) - 1] = 0;
+  }
+}
+
+static PCWSTR audio_parent_instance(ULONG bus, WCHAR out[200])
+{
+  out[0] = 0;
   const IOP_PCI_DEVICE *list = nullptr;
   ULONG count = IopPciDevices(&list);
+  PCWSTR hda = nullptr;
+  PCWSTR sof = nullptr;
+  PCWSTR usb_pci = nullptr;
   for (ULONG i = 0; i < count; i++) {
-    if (list[i].Class == 0x04 && list[i].Subclass == 0x03)
-      return list[i].Instance;
+    if (list[i].Class == 0x04 && list[i].Subclass == 0x03 && !hda) {
+      hda = list[i].Instance;
+    }
+    if (list[i].Class == 0x04 &&
+        (list[i].Subclass == 0x01 || list[i].Subclass == 0x80) && !sof) {
+      sof = list[i].Instance;
+    }
+    if (list[i].Class == 0x0C && list[i].Subclass == 0x03 && !usb_pci) {
+      usb_pci = list[i].Instance;
+    }
   }
-  return nullptr;
+  if (bus == MIME_AUDIO_BUS_USB || bus == MIME_AUDIO_BUS_BLUETOOTH) {
+    g_found_usb_hub[0] = 0;
+    g_found_bth_bus[0] = 0;
+    IopPnpEachDevice(find_bus_nodes_cb);
+    if (bus == MIME_AUDIO_BUS_USB) {
+      if (g_found_usb_hub[0]) {
+        wcscpy(out, g_found_usb_hub);
+        return out;
+      }
+      if (usb_pci) {
+        return usb_pci;
+      }
+    }
+    else {
+      if (g_found_bth_bus[0]) {
+        wcscpy(out, g_found_bth_bus);
+        return out;
+      }
+      PCWSTR bth_parent = g_found_usb_hub[0] ? g_found_usb_hub : usb_pci;
+      static const WCHAR bth_inst[] = L"BTH\\MS_BTHBRB\\6&1a2b3c4d&0&1";
+      static const WCHAR bth_hwids[] = L"BTH\\MS_BTHBRB\0";
+      MIME_DEVICE_PROPERTIES bprops = {
+        .DeviceDesc = L"Microsoft Bluetooth Enumerator",
+        .HardwareIds = bth_hwids,
+        .CompatibleIds = bth_hwids,
+        .Class = L"Bluetooth",
+        .ClassGuid = L"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}",
+        .Manufacturer = L"Microsoft",
+        .Service = L"BthEnum",
+      };
+      if (NT_SUCCESS(MimePnpAddDevice(bth_inst, bth_parent, &bprops))) {
+        wcscpy(out, bth_inst);
+        return out;
+      }
+      if (bth_parent) {
+        return bth_parent;
+      }
+    }
+  }
+  return hda ? hda : (sof ? sof : usb_pci);
 }
 
-static PDEVICE_OBJECT create_audio_pdo(WCHAR out[48])
+static PDEVICE_OBJECT create_audio_pdo(ULONG bus, WCHAR out[48])
 {
-  PDRIVER_OBJECT drv = audio_driver();
-  if (!drv)
+  PDRIVER_OBJECT drv = audio_driver_for_bus(bus);
+  if (!drv) {
     return nullptr;
+  }
   ULONG id = ++g_pdo_seq;
-  _snwprintf(out, 47, L"\\Device\\HDAudioPdo%u", id);
+  PCWSTR fmt = L"\\Device\\HDAudioPdo%u";
+  if (bus == MIME_AUDIO_BUS_USB) {
+    fmt = L"\\Device\\USBAudioPdo%u";
+  }
+  else if (bus == MIME_AUDIO_BUS_BLUETOOTH) {
+    fmt = L"\\Device\\BthAudioPdo%u";
+  }
+  _snwprintf(out, 47, fmt, id);
   out[47] = 0;
   UNICODE_STRING u;
   RtlInitUnicodeString(&u, out);
   PDEVICE_OBJECT dev = nullptr;
-  if (!NT_SUCCESS(IoCreateDevice(drv, 0, &u, 0x0000001Du, 0, FALSE, &dev)))
+  if (!NT_SUCCESS(IoCreateDevice(drv, 0, &u, 0x0000001Du, 0, FALSE, &dev))) {
     return nullptr;
+  }
   dev->Flags &= ~(ULONG)DO_DEVICE_INITIALIZING;
   return dev;
 }
@@ -118,9 +212,11 @@ static PDEVICE_OBJECT add_endpoint(PCWSTR instance, const MimeAudioDevice *d,
     .Manufacturer = L"Microsoft",
     .FriendlyName = name,
   };
-  if (NT_SUCCESS(MimePnpAddDevice(instance, audio_parent_instance(), &props))) {
+  WCHAR parent_buf[200];
+  PCWSTR parent = audio_parent_instance(d->bus, parent_buf);
+  if (NT_SUCCESS(MimePnpAddDevice(instance, parent, &props))) {
     WCHAR pdo_name[48] = {};
-    PDEVICE_OBJECT pdo = create_audio_pdo(pdo_name);
+    PDEVICE_OBJECT pdo = create_audio_pdo(d->bus, pdo_name);
     if (pdo) {
       MimePnpAddInterface(
         instance,

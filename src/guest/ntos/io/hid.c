@@ -481,12 +481,13 @@ static void arrived(const MimeInputEvent *ev)
     PCWSTR usb_parent = usb_root_hub_instance(root_hub) ? root_hub : nullptr;
     WCHAR device[32];
     MimePnpAddDevice(p->UsbInstance, usb_parent, &usb);
-    _snwprintf(device, RTL_NUMBER_OF(device), L"\\Device\\XusbPad%u", p->Slot);
+    _snwprintf(device, RTL_NUMBER_OF(device), L"\\Device\\USBPDO-%u",
+               16u + p->Slot);
     MimePnpAddInterface(p->UsbInstance, &GUID_DEVINTERFACE_XUSB, device);
     MimePnpAddDevice(p->GameInstance, p->UsbInstance, &game);
     MimePnpAddDevice(p->HidInstance, p->GameInstance, &hid);
-    _snwprintf(device, RTL_NUMBER_OF(device), L"\\Device\\HidGamePad%u",
-               p->Slot);
+    _snwprintf(device, RTL_NUMBER_OF(device), L"\\Device\\_HID%08X",
+               1u + p->Slot);
     MimePnpAddInterface(p->HidInstance, &GUID_DEVINTERFACE_HID, device);
 }
 
@@ -1144,8 +1145,14 @@ static NTSTATUS NTAPI PadDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING regi
     for (ULONG i = 0; i < MAX_PADS; i++) {
         for (ULONG kind = KIND_HID; kind <= KIND_XUSB; kind++) {
             WCHAR buffer[32];
-            _snwprintf(buffer, RTL_NUMBER_OF(buffer), kind == KIND_HID ? L"\\Device\\HidGamePad%u" : L"\\Device\\XusbPad%u",
-                       i);
+            if (kind == KIND_HID) {
+              _snwprintf(buffer, RTL_NUMBER_OF(buffer), L"\\Device\\_HID%08X",
+                         1u + i);
+            }
+            else {
+              _snwprintf(buffer, RTL_NUMBER_OF(buffer), L"\\Device\\USBPDO-%u",
+                         16u + i);
+            }
             UNICODE_STRING name;
             RtlInitUnicodeString(&name, buffer);
             PDEVICE_OBJECT *device = kind == KIND_HID ? &g_hid[i] : &g_xusb[i];

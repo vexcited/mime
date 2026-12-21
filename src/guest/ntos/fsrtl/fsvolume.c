@@ -16,7 +16,6 @@
 
 NTSTATUS NTAPI IoVolumeDeviceToGuid(PDEVICE_OBJECT device, GUID *guid);
 BOOLEAN NTAPI IoSetThreadHardErrorMode(BOOLEAN enable);
-PDEVICE_OBJECT NTAPI IoGetBaseFileSystemDeviceObject(PFILE_OBJECT file);
 NTSTATUS CcChangeBackingFileObject(PFILE_OBJECT current, PFILE_OBJECT replacement);
 
 NTSTATUS NTAPI FsRtlIssueDeviceIoControl(PDEVICE_OBJECT device, ULONG code, UCHAR flags, PVOID in, ULONG in_size,

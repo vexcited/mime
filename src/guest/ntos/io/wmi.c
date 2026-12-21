@@ -588,18 +588,12 @@ MIME_STATIC_ASSERT(sizeof(WMI_MONITOR_ID) == 0x82, "WMI_MONITOR_ID");
 
 static const UCHAR *smbios_raw_data(PULONG length_out)
 {
-  if (!HalBootInfo->firmware_phys ||
-      HalBootInfo->firmware_size < sizeof(MimeFirmware))
+  ULONG len = 0;
+  const UCHAR *raw = KiFirmwareSmbios(&len);
+  if (!raw || len <= sizeof(MimeFirmwareSmbios))
     return nullptr;
-  const MimeFirmware *fw =
-    (const MimeFirmware *)HalPhysmap(HalBootInfo->firmware_phys);
-  if (!fw || fw->magic != MIME_FIRMWARE_MAGIC ||
-      fw->smbios_length <= sizeof(MimeFirmwareSmbios) ||
-      (ULONG64)fw->smbios_offset + fw->smbios_length >
-        HalBootInfo->firmware_size)
-    return nullptr;
-  *length_out = fw->smbios_length;
-  return (const UCHAR *)fw + fw->smbios_offset;
+  *length_out = len;
+  return raw;
 }
 
 static const char *smbios_get_str(const UCHAR *entry, const UCHAR *end,

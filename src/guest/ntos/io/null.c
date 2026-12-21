@@ -166,31 +166,69 @@ static NTSTATUS codec_ioctl(ULONG code, PUCHAR buf, ULONG in_len, ULONG out_len,
     return STATUS_INVALID_DEVICE_REQUEST;
 }
 
+extern BOOLEAN KiIsMimeInternalUserCaller(ULONG64 pc);
+
+static UCHAR g_codec_channel_tag;
+
+static BOOLEAN has_codec_ea(const void *buf, ULONG len)
+{
+  if (!buf || len < 16u)
+    return FALSE;
+  const UCHAR *p = (const UCHAR *)buf;
+  UCHAR name_len = p[5];
+  if (name_len != 7u || 8u + (ULONG)name_len + 1u > len)
+    return FALSE;
+  return memcmp(p + 8, "MFCodec", 7) == 0;
+}
+
+static BOOLEAN is_codec_open_allowed(PIRP irp, PIO_STACK_LOCATION stack)
+{
+  if (!has_codec_ea(irp->AssociatedIrp.SystemBuffer,
+                    stack->Parameters.Create.EaLength)) {
+    return FALSE;
+  }
+  if (irp->RequestorMode == KernelMode)
+    return TRUE;
+  PKTHREAD t = KiCurrentThread();
+  return t && t->TrapFrame &&
+         KiIsMimeInternalUserCaller(KI_TRAP_PC(t->TrapFrame));
+}
+
 static NTSTATUS NTAPI null_request(PDEVICE_OBJECT device, PIRP irp)
 {
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
-    NTSTATUS status = STATUS_SUCCESS;
-    ULONG_PTR information = 0;
-    switch (stack->MajorFunction) {
-    case IRP_MJ_DEVICE_CONTROL: {
-        ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
-        if (code >= IOCTL_MIME_CODEC_OPEN && code <= IOCTL_MIME_CODEC_READ) {
-            status = codec_ioctl(code, irp->AssociatedIrp.SystemBuffer,
-                                 stack->Parameters.DeviceIoControl.InputBufferLength,
-                                 stack->Parameters.DeviceIoControl.OutputBufferLength, &information);
-        } else {
-            status = STATUS_INVALID_DEVICE_REQUEST;
-        }
-        break;
+  (void)device;
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  NTSTATUS status = STATUS_SUCCESS;
+  ULONG_PTR information = 0;
+  switch (stack->MajorFunction) {
+  case IRP_MJ_DEVICE_CONTROL: {
+    ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
+    if (stack->FileObject &&
+        stack->FileObject->FsContext == &g_codec_channel_tag &&
+        code >= IOCTL_MIME_CODEC_OPEN && code <= IOCTL_MIME_CODEC_READ) {
+      status = codec_ioctl(
+        code, irp->AssociatedIrp.SystemBuffer,
+        stack->Parameters.DeviceIoControl.InputBufferLength,
+        stack->Parameters.DeviceIoControl.OutputBufferLength, &information);
     }
-    case IRP_MJ_CREATE:
-        if (stack->Parameters.Create.Options & FILE_DIRECTORY_FILE)
-            status = STATUS_NOT_A_DIRECTORY;
-        else if (stack->FileObject->FileName.Length)
-            status = STATUS_OBJECT_NAME_NOT_FOUND;
-        else
-            information = FILE_OPENED;
-        break;
+    else {
+      status = STATUS_INVALID_DEVICE_REQUEST;
+    }
+    break;
+  }
+  case IRP_MJ_CREATE:
+    if (stack->Parameters.Create.Options & FILE_DIRECTORY_FILE) {
+      status = STATUS_NOT_A_DIRECTORY;
+    }
+    else if (stack->FileObject->FileName.Length) {
+      status = STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    else {
+      if (is_codec_open_allowed(irp, stack))
+        stack->FileObject->FsContext = &g_codec_channel_tag;
+      information = FILE_OPENED;
+    }
+    break;
     case IRP_MJ_READ:
         if (stack->Parameters.Read.Length)
             status = STATUS_END_OF_FILE;
@@ -266,8 +304,241 @@ void IopInitializeNull(void)
 #define IOCTL_TPM_CREATE_WINDOWS_KEY 0x0022C19Cu
 #define IOCTL_TPM_TEST_INTERRUPT     0x0022C1A0u
 
-/* the interface a tpm is reached through: a machine's own chip is discrete. tbs.dll names the same value. */
 #define TPM_IFACE_DISCRETE 1
+
+static void tpm_be16(PUCHAR p, USHORT v)
+{
+  p[0] = (UCHAR)(v >> 8);
+  p[1] = (UCHAR)v;
+}
+
+static void tpm_be32(PUCHAR p, ULONG v)
+{
+  p[0] = (UCHAR)(v >> 24);
+  p[1] = (UCHAR)(v >> 16);
+  p[2] = (UCHAR)(v >> 8);
+  p[3] = (UCHAR)v;
+}
+
+static ULONG tpm_get_be32(const UCHAR *p)
+{
+  return ((ULONG)p[0] << 24) | ((ULONG)p[1] << 16) | ((ULONG)p[2] << 8) |
+         (ULONG)p[3];
+}
+
+static BOOLEAN tpm_submit_cmd(const UCHAR *cmd, ULONG cmd_len, PUCHAR rsp,
+                              ULONG rsp_cap, PULONG rsp_len)
+{
+  if (!cmd || !rsp || cmd_len < 10 || cmd_len > PAGE_SIZE || rsp_cap < 10)
+    return FALSE;
+  ULONG64 in_page = MmAllocatePage();
+  ULONG64 out_page = MmAllocatePage();
+  if (!in_page || !out_page) {
+    if (in_page)
+      MmFreePage(in_page);
+    if (out_page)
+      MmFreePage(out_page);
+    return FALSE;
+  }
+  memcpy(HalPhysmap(in_page), cmd, cmd_len);
+  ULONG cap = rsp_cap < PAGE_SIZE ? rsp_cap : PAGE_SIZE;
+  ULONG64 got = 0;
+  ULONG64 hc = HalHypercallUnlocked(MIME_HC_TPM, MIME_TPM_OP_SUBMIT, in_page,
+                                    cmd_len, out_page, cap, 0, &got);
+  BOOLEAN ok = hc == MIME_HC_STATUS_OK && got >= 10 && got <= cap;
+  if (ok) {
+    memcpy(rsp, HalPhysmap(out_page), (SIZE_T)got);
+    if (rsp_len)
+      *rsp_len = (ULONG)got;
+  }
+  MmFreePage(in_page);
+  MmFreePage(out_page);
+  return ok;
+}
+
+static void tpm_flush_handle(ULONG handle)
+{
+  UCHAR cmd[14];
+  UCHAR rsp[32];
+  ULONG rlen = 0;
+  tpm_be16(cmd + 0, 0x8001u);
+  tpm_be32(cmd + 2, sizeof(cmd));
+  tpm_be32(cmd + 6, 0x00000165u);
+  tpm_be32(cmd + 10, handle);
+  tpm_submit_cmd(cmd, sizeof(cmd), rsp, sizeof(rsp), &rlen);
+}
+
+static NTSTATUS tpm_create_windows_key(ULONG key)
+{
+  ULONG64 present = 0;
+  HalHypercall(MIME_HC_TPM, MIME_TPM_OP_PRESENT, 0, 0, 0, 0, 0, &present);
+  if (!present)
+    return STATUS_NOT_SUPPORTED;
+
+  UCHAR *rsp = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE,
+                               KI_TAG('T', 'p', 'm', 'K'));
+  if (!rsp)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  UCHAR read_pub[14];
+  ULONG rlen = 0;
+  tpm_be16(read_pub + 0, 0x8001u);
+  tpm_be32(read_pub + 2, sizeof(read_pub));
+  tpm_be32(read_pub + 6, 0x00000173u);
+  tpm_be32(read_pub + 10, key);
+  if (!tpm_submit_cmd(read_pub, sizeof(read_pub), rsp, PAGE_SIZE, &rlen)) {
+    ExFreePool(rsp);
+    return STATUS_IO_DEVICE_ERROR;
+  }
+  ULONG rc = tpm_get_be32(rsp + 6);
+  if (rc == 0u) {
+    ExFreePool(rsp);
+    return STATUS_SUCCESS;
+  }
+  BOOLEAN is_handle_rc =
+    rc == 0x0000018Bu || rc == 0x0000008Bu ||
+    ((rc & 0x80u) != 0 && (rc & 0x3Fu) == 0x0Bu);
+  if (!is_handle_rc) {
+    ExFreePool(rsp);
+    return STATUS_IO_DEVICE_ERROR;
+  }
+
+  static const UCHAR ek_policy[32] = {
+    0x83, 0x71, 0x97, 0x67, 0x44, 0x84, 0xB3, 0xF8,
+    0x1A, 0x90, 0xCC, 0x8D, 0x46, 0xA5, 0xD7, 0x24,
+    0xFD, 0x52, 0xD7, 0x6E, 0x06, 0x52, 0x0B, 0x64,
+    0xF2, 0xA1, 0xDA, 0x1B, 0x33, 0x14, 0x69, 0xAA,
+  };
+  BOOLEAN is_ek = key == 0x81010001u;
+  UCHAR *cmd = ExAllocatePool2(POOL_FLAG_NON_PAGED, 512,
+                               KI_TAG('T', 'p', 'm', 'C'));
+  if (!cmd) {
+    ExFreePool(rsp);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  ULONG off = 0;
+  tpm_be16(cmd + off, 0x8002u);
+  off += 2;
+  off += 4;
+  tpm_be32(cmd + off, 0x00000131u);
+  off += 4;
+  tpm_be32(cmd + off, is_ek ? 0x4000000Bu : 0x40000001u);
+  off += 4;
+  tpm_be32(cmd + off, 9u);
+  off += 4;
+  tpm_be32(cmd + off, 0x40000009u);
+  off += 4;
+  tpm_be16(cmd + off, 0u);
+  off += 2;
+  cmd[off++] = 0u;
+  tpm_be16(cmd + off, 0u);
+  off += 2;
+  tpm_be16(cmd + off, 4u);
+  off += 2;
+  tpm_be16(cmd + off, 0u);
+  off += 2;
+  tpm_be16(cmd + off, 0u);
+  off += 2;
+
+  ULONG pub_len_off = off;
+  off += 2;
+  ULONG pub_start = off;
+  tpm_be16(cmd + off, 0x0001u);
+  off += 2;
+  tpm_be16(cmd + off, 0x000Bu);
+  off += 2;
+  tpm_be32(cmd + off, is_ek ? 0x000300B2u : 0x00030472u);
+  off += 4;
+  if (is_ek) {
+    tpm_be16(cmd + off, sizeof(ek_policy));
+    off += 2;
+    memcpy(cmd + off, ek_policy, sizeof(ek_policy));
+    off += sizeof(ek_policy);
+  }
+  else {
+    tpm_be16(cmd + off, 0u);
+    off += 2;
+  }
+  tpm_be16(cmd + off, 0x0006u);
+  off += 2;
+  tpm_be16(cmd + off, 128u);
+  off += 2;
+  tpm_be16(cmd + off, 0x0043u);
+  off += 2;
+  tpm_be16(cmd + off, 0x0010u);
+  off += 2;
+  tpm_be16(cmd + off, 2048u);
+  off += 2;
+  tpm_be32(cmd + off, 0u);
+  off += 4;
+  if (is_ek) {
+    tpm_be16(cmd + off, 256u);
+    off += 2;
+    memset(cmd + off, 0, 256u);
+    off += 256u;
+  }
+  else {
+    tpm_be16(cmd + off, 0u);
+    off += 2;
+  }
+  tpm_be16(cmd + pub_len_off, (USHORT)(off - pub_start));
+
+  tpm_be16(cmd + off, 0u);
+  off += 2;
+  tpm_be32(cmd + off, 0u);
+  off += 4;
+  tpm_be32(cmd + 2, off);
+
+  NTSTATUS status = STATUS_IO_DEVICE_ERROR;
+  if (tpm_submit_cmd(cmd, off, rsp, PAGE_SIZE, &rlen) && rlen >= 14) {
+    rc = tpm_get_be32(rsp + 6);
+    if (rc == 0u) {
+      ULONG obj_handle = tpm_get_be32(rsp + 10);
+      UCHAR evict[35];
+      ULONG eoff = 0;
+      tpm_be16(evict + eoff, 0x8002u);
+      eoff += 2;
+      tpm_be32(evict + eoff, sizeof(evict));
+      eoff += 4;
+      tpm_be32(evict + eoff, 0x00000120u);
+      eoff += 4;
+      tpm_be32(evict + eoff, 0x40000001u);
+      eoff += 4;
+      tpm_be32(evict + eoff, obj_handle);
+      eoff += 4;
+      tpm_be32(evict + eoff, 9u);
+      eoff += 4;
+      tpm_be32(evict + eoff, 0x40000009u);
+      eoff += 4;
+      tpm_be16(evict + eoff, 0u);
+      eoff += 2;
+      evict[eoff++] = 0u;
+      tpm_be16(evict + eoff, 0u);
+      eoff += 2;
+      tpm_be32(evict + eoff, key);
+      if (tpm_submit_cmd(evict, sizeof(evict), rsp, PAGE_SIZE, &rlen)) {
+        ULONG erc = tpm_get_be32(rsp + 6);
+        if (erc == 0u || erc == 0x0000014Cu)
+          status = STATUS_SUCCESS;
+      }
+      tpm_flush_handle(obj_handle);
+    }
+  }
+  ExFreePool(cmd);
+  ExFreePool(rsp);
+  return status;
+}
+
+static ULONG tpm_device_iface(void)
+{
+#ifdef __x86_64__
+  return TPM_IFACE_DISCRETE;
+#else
+  return HalBootInfo->host_tpm_interface ? (ULONG)HalBootInfo->host_tpm_interface
+                                         : TPM_IFACE_DISCRETE;
+#endif
+}
 
 static NTSTATUS NTAPI tpm_request(PDEVICE_OBJECT device, PIRP irp)
 {
@@ -350,17 +621,20 @@ static NTSTATUS NTAPI tpm_request(PDEVICE_OBJECT device, PIRP irp)
                 ULONG key = *(PULONG)buf;
                 if (key != 0x81000001u && key != 0x81010001u)
                     status = STATUS_INVALID_PARAMETER;
+                else
+                    status = tpm_create_windows_key(key);
             }
         } else if (code == IOCTL_TPM_GET_DEVICEINFO) {
-            /* 16-byte TPM_DEVICE_INFO matching Windows 11 tpm.sys (structVersion, tpmVersion, interfaceType, impRev). */
             if (out_len < 16 || !buf) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
                 ULONG64 present = 0;
                 HalHypercall(MIME_HC_TPM, MIME_TPM_OP_PRESENT, 0, 0, 0, 0, 0, &present);
                 ULONG ver = HalBootInfo->host_tpm_version ? (ULONG)HalBootInfo->host_tpm_version : 2u;
-                ULONG iface = HalBootInfo->host_tpm_interface ? (ULONG)HalBootInfo->host_tpm_interface : TPM_IFACE_DISCRETE;
-                ULONG info[4] = {1, present ? ver : 0u, present ? iface : 0u, 0};
+                ULONG iface = tpm_device_iface();
+                ULONG imp_rev = HalBootInfo->host_tpm_imp_rev;
+                ULONG info[4] = {1u, present ? ver : 0u, present ? iface : 0u,
+                                 present ? imp_rev : 0u};
                 memcpy(buf, info, sizeof(info));
                 information = sizeof(info);
             }
@@ -477,10 +751,9 @@ static ULONG NTAPI tbs_get_device_info(ULONG size, PVOID info)
     return TBS_E_TPM_NOT_FOUND;
   ULONG ver =
     HalBootInfo->host_tpm_version ? (ULONG)HalBootInfo->host_tpm_version : 2u;
-  ULONG iface = HalBootInfo->host_tpm_interface
-                  ? (ULONG)HalBootInfo->host_tpm_interface
-                  : TPM_IFACE_DISCRETE;
-  ULONG out[4] = {1u, ver, iface, 0u};
+  ULONG iface = tpm_device_iface();
+  ULONG imp_rev = HalBootInfo->host_tpm_imp_rev;
+  ULONG out[4] = {1u, ver, iface, imp_rev};
   memcpy(info, out, sizeof(out));
   return TBS_SUCCESS;
 }

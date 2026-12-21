@@ -130,11 +130,17 @@ BOOLEAN NTAPI IoIsFileObjectIgnoringSharing(PFILE_OBJECT file)
 /* the file system device the volume is mounted with, else the device the file object was opened on. */
 PDEVICE_OBJECT NTAPI IoGetBaseFileSystemDeviceObject(PFILE_OBJECT file)
 {
-    if (file->Vpb && file->Vpb->DeviceObject)
-        return file->Vpb->DeviceObject;
-    if ((file->Flags & FO_DIRECT_DEVICE_OPEN_) || !file->DeviceObject->Vpb || !file->DeviceObject->Vpb->DeviceObject)
-        return file->DeviceObject;
-    return file->DeviceObject->Vpb->DeviceObject;
+  if (file->Vpb && file->Vpb->DeviceObject) {
+    return file->Vpb->DeviceObject;
+  }
+
+  PDEVICE_OBJECT device = file->DeviceObject;
+  if (!device || (file->Flags & FO_DIRECT_DEVICE_OPEN_) ||
+      !device->Vpb || !device->Vpb->DeviceObject) {
+    return device;
+  }
+
+  return device->Vpb->DeviceObject;
 }
 
 NTSTATUS NTAPI IoGetDeviceNumaNode(PDEVICE_OBJECT pdo, PUSHORT node)

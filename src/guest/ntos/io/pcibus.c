@@ -4,8 +4,6 @@
 PVOID NTAPI MmMapIoSpace(ULONG64 address, SIZE_T size, MEMORY_CACHING_TYPE cache);
 void NTAPI MmUnmapIoSpace(PVOID base, SIZE_T size);
 
-#define PCI_ROOT L"ACPI\\PNP0A08\\0"
-
 static IOP_PCI_DEVICE *g_devices;
 static ULONG g_count;
 
@@ -512,11 +510,16 @@ static void find_ecam(void)
           continue;
         ULONG64 start = base + ((ULONG64)start_bus << 20);
         ULONG64 end = base + (((ULONG64)end_bus + 1) << 20);
+        if (start < base || end <= start)
+          continue;
         BOOLEAN ram = start < HalBootInfo->ram_base + HalBootInfo->ram_size &&
                       end > HalBootInfo->ram_base;
         BOOLEAN windows = start < MIME_WINDOW_BASE + MIME_WINDOW_SIZE &&
                           end > MIME_WINDOW_BASE;
-        if (ram || windows)
+        BOOLEAN rom = start < MIME_ROM_BASE + HalBootInfo->rom_size &&
+                      end > MIME_ROM_BASE;
+        BOOLEAN apic = start < 0x100000000ull && end > 0xFEC00000ull;
+        if (ram || windows || rom || apic)
           continue;
         if (g_ecam_count < RTL_NUMBER_OF(g_ecams)) {
           g_ecams[g_ecam_count++] =
@@ -632,7 +635,14 @@ static void name(IOP_PCI_DEVICE *d)
         return;
     }
     const IOP_PCI_DEVICE *parent = d->Parent >= 0 ? &g_devices[d->Parent] : nullptr;
-    IopParentIdPrefix(parent ? parent->Instance : PCI_ROOT, parent ? parent->Level : 3, prefix, RTL_NUMBER_OF(prefix));
+    WCHAR seg_root[32] = {};
+    if (!parent) {
+      _snwprintf(seg_root, RTL_NUMBER_OF(seg_root) - 1, L"ACPI\\PNP0A08\\%u",
+                 d->Segment);
+    }
+    IopParentIdPrefix(parent ? parent->Instance : seg_root,
+                      parent ? parent->Level : 3, prefix,
+                      RTL_NUMBER_OF(prefix));
     ULONG length = 0;
     for (const IOP_PCI_DEVICE *p = d; p && length + 2 < RTL_NUMBER_OF(slots); p = p->Parent >= 0 ? &g_devices[p->Parent] : nullptr)
         length += (ULONG)_snwprintf(slots + length, RTL_NUMBER_OF(slots) - 1 - length, L"%02X", p->Devfn);
@@ -686,6 +696,7 @@ static void add(USHORT segment, ULONG bus, ULONG devfn, LONG parent)
     return;
   IOP_PCI_DEVICE *d = &g_devices[g_count];
   memset(d, 0, sizeof(*d));
+  d->Segment = segment;
   d->Bus = (UCHAR)bus;
   d->Devfn = (UCHAR)devfn;
   d->Parent = parent;
