@@ -1440,6 +1440,18 @@ bool mime_hv_msr_write(MimeVcpu *vcpu, uint32_t idx, uint64_t val)
     pthread_mutex_lock(&vm->hv_lock);
     vm->hv_tsc_invariant_ctl = val;
     pthread_mutex_unlock(&vm->hv_lock);
+#ifdef __linux__
+    {
+      alignas(struct kvm_msrs) uint8_t inv_buf[sizeof(struct kvm_msrs) +
+                                               sizeof(struct kvm_msr_entry)];
+      memset(inv_buf, 0, sizeof(inv_buf));
+      struct kvm_msrs *inv_msr = (struct kvm_msrs *)inv_buf;
+      inv_msr->nmsrs = 1;
+      inv_msr->entries[0].index = MIME_HV_MSR_TSC_INVARIANT_CONTROL;
+      inv_msr->entries[0].data = val;
+      (void)ioctl(vcpu->fd, KVM_SET_MSRS, inv_msr);
+    }
+#endif
     return true;
   default: {
     if (idx >= MIME_HV_MSR_SINT0 && idx <= MIME_HV_MSR_SINT15) {

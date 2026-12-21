@@ -4140,6 +4140,17 @@ static bool setup_vcpu(MimeVcpu *vcpu)
         return false;
     }
 
+    if (vm->hv_vbs_active) {
+      alignas(struct kvm_msrs) uint8_t inv_buf[sizeof(struct kvm_msrs) +
+                                               sizeof(struct kvm_msr_entry)];
+      memset(inv_buf, 0, sizeof(inv_buf));
+      struct kvm_msrs *inv_msr = (struct kvm_msrs *)inv_buf;
+      inv_msr->nmsrs = 1;
+      inv_msr->entries[0].index = MIME_HV_MSR_TSC_INVARIANT_CONTROL;
+      inv_msr->entries[0].data = vm->hv_tsc_invariant_ctl;
+      (void)ioctl(vcpu->fd, KVM_SET_MSRS, inv_msr);
+    }
+
     struct kvm_sregs sregs;
     if (ioctl(vcpu->fd, KVM_GET_SREGS, &sregs) != 0) {
         free(cpuid);
