@@ -1120,16 +1120,21 @@ static NTSTATUS key_get_security(PVOID object, PVOID *blob)
                                          &pre.CallContext, object,
                                          &pre.ObjectContext, &cb_state);
     if (cb_pre == STATUS_CALLBACK_BYPASS_) {
-      if (pre.SecurityDescriptor && sd_len) {
-        NTSTATUS cap = SeSdCapture(pre.SecurityDescriptor, KernelMode,
-                                   (SD_BLOB **)blob);
-        if (!NT_SUCCESS(cap))
-          return cap;
+      NTSTATUS st = STATUS_SUCCESS;
+      if (pre.SecurityDescriptor && sd_len)
+        st = SeSdCapture(pre.SecurityDescriptor, KernelMode, (SD_BLOB **)blob);
+      NTSTATUS post = CmpCallPostCallback(REG_NT_POST_QUERY_KEY_SECURITY,
+                                          object, st, &pre, &cb_state);
+      if (NT_SUCCESS(st) && !NT_SUCCESS(post) && *blob) {
+        SeSdDereference(*blob);
+        *blob = nullptr;
       }
-      return STATUS_SUCCESS;
+      return post;
     }
-    if (!NT_SUCCESS(cb_pre))
-      return cb_pre;
+    if (!NT_SUCCESS(cb_pre)) {
+      return CmpCallPostCallback(REG_NT_POST_QUERY_KEY_SECURITY, object,
+                                 cb_pre, &pre, &cb_state);
+    }
   }
   CM_KEY_BODY *body = object;
   ExAcquireFastMutex(&CmpLock);
@@ -1196,10 +1201,14 @@ static NTSTATUS key_put_security(PVOID object, PVOID blob)
     NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_SET_KEY_SECURITY, &pre,
                                          &pre.CallContext, object,
                                          &pre.ObjectContext, &cb_state);
-    if (cb_pre == STATUS_CALLBACK_BYPASS_)
-      return STATUS_SUCCESS;
-    if (!NT_SUCCESS(cb_pre))
-      return cb_pre;
+    if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+      return CmpCallPostCallback(REG_NT_POST_SET_KEY_SECURITY, object,
+                                 STATUS_SUCCESS, &pre, &cb_state);
+    }
+    if (!NT_SUCCESS(cb_pre)) {
+      return CmpCallPostCallback(REG_NT_POST_SET_KEY_SECURITY, object, cb_pre,
+                                 &pre, &cb_state);
+    }
   }
   CM_KEY_BODY *body = object;
   ExAcquireFastMutex(&CmpLock);
@@ -1455,10 +1464,14 @@ ULONG CmQueryKeyObjectName(PVOID key, PWCHAR out, ULONG capacity)
       ULONG copy = chars < capacity ? chars : capacity;
       if (copy && name_info->Buffer)
         memcpy(out, name_info->Buffer, copy * sizeof(WCHAR));
+      NTSTATUS post = CmpCallPostCallback(REG_NT_POST_QUERY_KEY_NAME, key,
+                                          STATUS_SUCCESS, &pre, &cb_state);
       ExFreePool(name_info);
-      return chars;
+      return NT_SUCCESS(post) ? chars : 0;
     }
     if (!NT_SUCCESS(cb_pre)) {
+      CmpCallPostCallback(REG_NT_POST_QUERY_KEY_NAME, key, cb_pre, &pre,
+                          &cb_state);
       ExFreePool(name_info);
       return 0;
     }
@@ -2203,15 +2216,15 @@ NTSTATUS NTAPI NtCreateKey(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTE
         status = cb_pre;
     } else {
         status = open_key(&oa, pre.DesiredAccess, &ctx, &h);
-        if (has_cb) {
-            PVOID opened = NT_SUCCESS(status) ? ref_key_for_cb(h) : nullptr;
-            status = CmpCallPostCallback(REG_NT_POST_CREATE_KEY_EX, opened, status, &pre, &cb_state);
-            if (opened)
-                ObDereferenceObject(opened);
-            if (!NT_SUCCESS(status) && h) {
-                ObCloseHandle(h, ctx.Mode);
-                h = nullptr;
-            }
+    }
+    if (has_cb) {
+        PVOID opened = NT_SUCCESS(status) && h ? ref_key_for_cb(h) : nullptr;
+        status = CmpCallPostCallback(REG_NT_POST_CREATE_KEY_EX, opened, status, &pre, &cb_state);
+        if (opened)
+            ObDereferenceObject(opened);
+        if (!NT_SUCCESS(status) && h) {
+            ObCloseHandle(h, ctx.Mode);
+            h = nullptr;
         }
     }
     if (root_obj)
@@ -2279,15 +2292,15 @@ NTSTATUS NTAPI NtOpenKeyEx(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTE
             ctx = (CM_PARSE_CONTEXT){FALSE, FALSE, options, 0};
             status = open_key(&oa, pre.DesiredAccess, &ctx, &h);
         }
-        if (has_cb) {
-            PVOID opened = NT_SUCCESS(status) ? ref_key_for_cb(h) : nullptr;
-            status = CmpCallPostCallback(REG_NT_POST_OPEN_KEY_EX, opened, status, &pre, &cb_state);
-            if (opened)
-                ObDereferenceObject(opened);
-            if (!NT_SUCCESS(status) && h) {
-                ObCloseHandle(h, mode);
-                h = nullptr;
-            }
+    }
+    if (has_cb) {
+        PVOID opened = NT_SUCCESS(status) && h ? ref_key_for_cb(h) : nullptr;
+        status = CmpCallPostCallback(REG_NT_POST_OPEN_KEY_EX, opened, status, &pre, &cb_state);
+        if (opened)
+            ObDereferenceObject(opened);
+        if (!NT_SUCCESS(status) && h) {
+            ObCloseHandle(h, mode);
+            h = nullptr;
         }
     }
     if (root_obj)
@@ -2323,13 +2336,11 @@ NTSTATUS NTAPI NtQueryKey(HANDLE key, ULONG klass, PVOID info, ULONG length, PUL
     if (cb_obj) {
         NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_QUERY_KEY, &pre, &pre.CallContext, cb_obj,
                                              &pre.ObjectContext, &cb_state);
-        if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+        if (cb_pre == STATUS_CALLBACK_BYPASS_ || !NT_SUCCESS(cb_pre)) {
+            NTSTATUS st = cb_pre == STATUS_CALLBACK_BYPASS_ ? STATUS_SUCCESS : cb_pre;
+            st = CmpCallPostCallback(REG_NT_POST_QUERY_KEY, cb_obj, st, &pre, &cb_state);
             ObDereferenceObject(cb_obj);
-            return STATUS_SUCCESS;
-        }
-        if (!NT_SUCCESS(cb_pre)) {
-            ObDereferenceObject(cb_obj);
-            return cb_pre;
+            return st;
         }
     }
     CM_KEY_BODY *body;
@@ -2398,13 +2409,12 @@ NTSTATUS NTAPI NtSetInformationKey(HANDLE key, ULONG klass, PVOID info,
     NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_SET_INFORMATION_KEY, &pre,
                                          &pre.CallContext, cb_obj,
                                          &pre.ObjectContext, &cb_state);
-    if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+    if (cb_pre == STATUS_CALLBACK_BYPASS_ || !NT_SUCCESS(cb_pre)) {
+      NTSTATUS st = cb_pre == STATUS_CALLBACK_BYPASS_ ? STATUS_SUCCESS : cb_pre;
+      st = CmpCallPostCallback(REG_NT_POST_SET_INFORMATION_KEY, cb_obj, st,
+                               &pre, &cb_state);
       ObDereferenceObject(cb_obj);
-      return STATUS_SUCCESS;
-    }
-    if (!NT_SUCCESS(cb_pre)) {
-      ObDereferenceObject(cb_obj);
-      return cb_pre;
+      return st;
     }
   }
   CM_KEY_BODY *body;
@@ -2465,13 +2475,12 @@ NTSTATUS NTAPI NtEnumerateKey(HANDLE key, ULONG index, ULONG klass, PVOID info,
     NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_ENUMERATE_KEY, &pre,
                                          &pre.CallContext, cb_obj,
                                          &pre.ObjectContext, &cb_state);
-    if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+    if (cb_pre == STATUS_CALLBACK_BYPASS_ || !NT_SUCCESS(cb_pre)) {
+      NTSTATUS st = cb_pre == STATUS_CALLBACK_BYPASS_ ? STATUS_SUCCESS : cb_pre;
+      st = CmpCallPostCallback(REG_NT_POST_ENUMERATE_KEY, cb_obj, st, &pre,
+                               &cb_state);
       ObDereferenceObject(cb_obj);
-      return STATUS_SUCCESS;
-    }
-    if (!NT_SUCCESS(cb_pre)) {
-      ObDereferenceObject(cb_obj);
-      return cb_pre;
+      return st;
     }
   }
   CM_KEY_BODY *body;
@@ -2547,15 +2556,12 @@ NTSTATUS NTAPI NtQueryValueKey(HANDLE key, PUNICODE_STRING name, ULONG klass, PV
     if (cb_obj) {
         NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_QUERY_VALUE_KEY, &pre, &pre.CallContext, cb_obj,
                                              &pre.ObjectContext, &cb_state);
-        if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+        if (cb_pre == STATUS_CALLBACK_BYPASS_ || !NT_SUCCESS(cb_pre)) {
+            NTSTATUS st = cb_pre == STATUS_CALLBACK_BYPASS_ ? STATUS_SUCCESS : cb_pre;
+            st = CmpCallPostCallback(REG_NT_POST_QUERY_VALUE_KEY, cb_obj, st, &pre, &cb_state);
             ObDereferenceObject(cb_obj);
             KiFreeCapturedString(&captured);
-            return STATUS_SUCCESS;
-        }
-        if (!NT_SUCCESS(cb_pre)) {
-            ObDereferenceObject(cb_obj);
-            KiFreeCapturedString(&captured);
-            return cb_pre;
+            return st;
         }
     }
     CM_KEY_BODY *body;
@@ -2612,13 +2618,12 @@ NTSTATUS NTAPI NtEnumerateValueKey(HANDLE key, ULONG index, ULONG klass,
     NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_ENUMERATE_VALUE_KEY, &pre,
                                          &pre.CallContext, cb_obj,
                                          &pre.ObjectContext, &cb_state);
-    if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+    if (cb_pre == STATUS_CALLBACK_BYPASS_ || !NT_SUCCESS(cb_pre)) {
+      NTSTATUS st = cb_pre == STATUS_CALLBACK_BYPASS_ ? STATUS_SUCCESS : cb_pre;
+      st = CmpCallPostCallback(REG_NT_POST_ENUMERATE_VALUE_KEY, cb_obj, st,
+                               &pre, &cb_state);
       ObDereferenceObject(cb_obj);
-      return STATUS_SUCCESS;
-    }
-    if (!NT_SUCCESS(cb_pre)) {
-      ObDereferenceObject(cb_obj);
-      return cb_pre;
+      return st;
     }
   }
   CM_KEY_BODY *body;
@@ -2860,11 +2865,11 @@ NTSTATUS NTAPI NtQueryMultipleValueKey(HANDLE key, KEY_VALUE_ENTRY *entries, ULO
                 status = STATUS_BUFFER_OVERFLOW;
         }
     }
-    if (do_op && cb_obj)
+    if (cb_obj) {
       status = CmpCallPostCallback(REG_NT_POST_QUERY_MULTIPLE_VALUE_KEY, cb_obj,
                                    status, &pre, &cb_state);
-    if (cb_obj)
       ObDereferenceObject(cb_obj);
+    }
     if (data)
         ExFreePool(data);
     for (ULONG i = 0; names && i < count; i++)
@@ -2934,11 +2939,11 @@ NTSTATUS NTAPI NtSetValueKey(HANDLE key, PUNICODE_STRING name, ULONG title_index
             }
             unlock_key(body);
         }
-        if (cb_obj)
-            status = CmpCallPostCallback(REG_NT_POST_SET_VALUE_KEY, cb_obj, status, &pre, &cb_state);
     }
-    if (cb_obj)
+    if (cb_obj) {
+        status = CmpCallPostCallback(REG_NT_POST_SET_VALUE_KEY, cb_obj, status, &pre, &cb_state);
         ObDereferenceObject(cb_obj);
+    }
     ExFreePool(copy);
     KiFreeCapturedString(&captured);
     return status;
@@ -2956,15 +2961,12 @@ NTSTATUS NTAPI NtDeleteValueKey(HANDLE key, PUNICODE_STRING name)
     if (cb_obj) {
         NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_DELETE_VALUE_KEY, &pre, &pre.CallContext, cb_obj,
                                              &pre.ObjectContext, &cb_state);
-        if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+        if (cb_pre == STATUS_CALLBACK_BYPASS_ || !NT_SUCCESS(cb_pre)) {
+            NTSTATUS st = cb_pre == STATUS_CALLBACK_BYPASS_ ? STATUS_SUCCESS : cb_pre;
+            st = CmpCallPostCallback(REG_NT_POST_DELETE_VALUE_KEY, cb_obj, st, &pre, &cb_state);
             ObDereferenceObject(cb_obj);
             KiFreeCapturedString(&captured);
-            return STATUS_SUCCESS;
-        }
-        if (!NT_SUCCESS(cb_pre)) {
-            ObDereferenceObject(cb_obj);
-            KiFreeCapturedString(&captured);
-            return cb_pre;
+            return st;
         }
     }
     CM_KEY_BODY *body;
@@ -3112,13 +3114,11 @@ NTSTATUS NTAPI NtDeleteKey(HANDLE key)
     if (cb_obj) {
         NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_DELETE_KEY, &pre, &pre.CallContext, cb_obj,
                                              &pre.ObjectContext, &cb_state);
-        if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+        if (cb_pre == STATUS_CALLBACK_BYPASS_ || !NT_SUCCESS(cb_pre)) {
+            NTSTATUS st = cb_pre == STATUS_CALLBACK_BYPASS_ ? STATUS_SUCCESS : cb_pre;
+            st = CmpCallPostCallback(REG_NT_POST_DELETE_KEY, cb_obj, st, &pre, &cb_state);
             ObDereferenceObject(cb_obj);
-            return STATUS_SUCCESS;
-        }
-        if (!NT_SUCCESS(cb_pre)) {
-            ObDereferenceObject(cb_obj);
-            return cb_pre;
+            return st;
         }
     }
     CM_KEY_BODY *body;
@@ -3166,13 +3166,12 @@ NTSTATUS NTAPI NtFlushKey(HANDLE key)
     NTSTATUS cb_pre = CmpCallPreCallback(REG_NT_PRE_FLUSH_KEY, &pre,
                                          &pre.CallContext, cb_obj,
                                          &pre.ObjectContext, &cb_state);
-    if (cb_pre == STATUS_CALLBACK_BYPASS_) {
+    if (cb_pre == STATUS_CALLBACK_BYPASS_ || !NT_SUCCESS(cb_pre)) {
+      NTSTATUS st = cb_pre == STATUS_CALLBACK_BYPASS_ ? STATUS_SUCCESS : cb_pre;
+      st = CmpCallPostCallback(REG_NT_POST_FLUSH_KEY, cb_obj, st, &pre,
+                               &cb_state);
       ObDereferenceObject(cb_obj);
-      return STATUS_SUCCESS;
-    }
-    if (!NT_SUCCESS(cb_pre)) {
-      ObDereferenceObject(cb_obj);
-      return cb_pre;
+      return st;
     }
   }
   CM_KEY_BODY *body;
@@ -3672,9 +3671,10 @@ NTSTATUS NTAPI NtLoadKeyEx(POBJECT_ATTRIBUTES target, POBJECT_ATTRIBUTES source,
         if (NT_SUCCESS(status))
           status = ObStoreHandle(root, h);
       }
-      if (has_cb)
-        status = CmpCallPostCallback(REG_NT_POST_LOAD_KEY, nullptr, status,
-                                     &pre, &cb_state);
+    }
+    if (has_cb) {
+      status = CmpCallPostCallback(REG_NT_POST_LOAD_KEY, nullptr, status,
+                                   &pre, &cb_state);
     }
     if (target_path)
         ExFreePool(target_path);
@@ -3704,9 +3704,8 @@ static NTSTATUS unload_key_notify(POBJECT_ATTRIBUTES target, HANDLE event)
     status = STATUS_SUCCESS;
   else if (!NT_SUCCESS(cb_pre))
     status = cb_pre;
-  else
-    status = CmpCallPostCallback(REG_NT_POST_UNLOAD_KEY, body, status, &pre,
-                                 &cb_state);
+  status = CmpCallPostCallback(REG_NT_POST_UNLOAD_KEY, body, status, &pre,
+                               &cb_state);
   ObDereferenceObject(body);
   return status;
 }

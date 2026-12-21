@@ -326,6 +326,9 @@ static const SCHAR g_class_base[] = {8, 4, 8, 13, 24, 6, 10};
 static void process_delete(PVOID object)
 {
     PEPROCESS process = object;
+    /* A process that never started a thread skips PspProcessExit. */
+    if (process->HandleTable.Entries)
+        ObKillProcessHandles(process);
     if (process->UniqueProcessId) {
         PspFreeId(process->UniqueProcessId);
         process->UniqueProcessId = nullptr;

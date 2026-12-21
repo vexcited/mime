@@ -176,18 +176,34 @@ static PHANDLE_TABLE table_for(HANDLE handle, KPROCESSOR_MODE mode, PEPROCESS *o
 
 static NTSTATUS create_handle(PEPROCESS process, PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle);
 
-/* the object callbacks drivers registered see each handle to a process or a thread, before and after. */
-static NTSTATUS create_handle_seen(PEPROCESS process, PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle,
-                                   BOOLEAN duplicate, PEPROCESS source)
+static ACCESS_MASK own_rights(const OBJECT_TYPE *type, ACCESS_MASK access);
+
+static NTSTATUS create_handle_seen(PEPROCESS process, PVOID object,
+                                   ACCESS_MASK access, ULONG attributes,
+                                   PHANDLE handle, BOOLEAN duplicate,
+                                   PEPROCESS source)
 {
-    if (!ObpObjectCallbacksPresent(object))
-        return create_handle(process, object, access, attributes, handle);
-    BOOLEAN kernel_handle = process == PsInitialSystemProcess && (attributes & OBJ_KERNEL_HANDLE);
-    OB_CALL_STATE state = {};
-    access = ObpCallPreCallbacks(object, access, duplicate, kernel_handle, source, process, &state);
-    NTSTATUS status = create_handle(process, object, access, attributes, handle);
-    ObpCallPostCallbacks(object, access, status, duplicate, kernel_handle, &state);
-    return status;
+  OBJECT_HEADER *header = OBJECT_TO_HEADER(object);
+  if (header->Type->Init.GenericMapping[3]) {
+    access = own_rights(header->Type, access);
+  }
+  else if (access &
+           (GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL)) {
+    access = ObMapGenericAccess(header->Type, access);
+  }
+  if (header->Type->Init.ImplyAccess)
+    access = header->Type->Init.ImplyAccess(access);
+  if (!ObpObjectCallbacksPresent(object))
+    return create_handle(process, object, access, attributes, handle);
+  BOOLEAN kernel_handle =
+    process == PsInitialSystemProcess && (attributes & OBJ_KERNEL_HANDLE);
+  OB_CALL_STATE state = {};
+  access = ObpCallPreCallbacks(object, access, duplicate, kernel_handle, source,
+                               process, &state);
+  NTSTATUS status = create_handle(process, object, access, attributes, handle);
+  ObpCallPostCallbacks(object, NT_SUCCESS(status) ? access : 0, status,
+                       duplicate, kernel_handle, &state);
+  return status;
 }
 
 NTSTATUS ObCreateHandle(PEPROCESS process, PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle)
@@ -204,8 +220,6 @@ NTSTATUS ObpCreateDuplicateHandle(PEPROCESS source, PEPROCESS process, PVOID obj
 static NTSTATUS create_handle(PEPROCESS process, PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle)
 {
     OBJECT_HEADER *header = OBJECT_TO_HEADER(object);
-    if (header->Type->Init.ImplyAccess)
-        access = header->Type->Init.ImplyAccess(access);
     PHANDLE_TABLE table = &process->HandleTable;
     PHANDLE_TABLE_ENTRY prepared = nullptr;
     ULONG prepared_capacity = 0;
@@ -969,15 +983,18 @@ NTSTATUS NTAPI ObOpenObjectByName(POBJECT_ATTRIBUTES attributes, POBJECT_TYPE ty
     return ObInsertObject(object, granted, attrs, handle);
 }
 
-NTSTATUS NTAPI ObOpenObjectByPointer(PVOID object, ULONG attributes, PVOID access_state, ACCESS_MASK access,
-                                     POBJECT_TYPE type, KPROCESSOR_MODE mode, PHANDLE handle)
+NTSTATUS NTAPI ObOpenObjectByPointer(PVOID object, ULONG attributes,
+                                     PVOID access_state, ACCESS_MASK access,
+                                     POBJECT_TYPE type, KPROCESSOR_MODE mode,
+                                     PHANDLE handle)
 {
-    if (type && OBJECT_TO_HEADER(object)->Type != type)
-        return STATUS_OBJECT_TYPE_MISMATCH;
-    ObReferenceObject(object);
-    if (mode == UserMode)
-        attributes &= ~OBJ_KERNEL_HANDLE;
-    return ObInsertObject(object, access, attributes, handle);
+  if (type && OBJECT_TO_HEADER(object)->Type != type)
+    return STATUS_OBJECT_TYPE_MISMATCH;
+  access = ObMapGenericAccess(OBJECT_TO_HEADER(object)->Type, access);
+  ObReferenceObject(object);
+  if (mode == UserMode)
+    attributes &= ~OBJ_KERNEL_HANDLE;
+  return ObInsertObject(object, access, attributes, handle);
 }
 
 #define DUPLICATE_CLOSE_SOURCE 0x00000001
@@ -1589,6 +1606,12 @@ NTSTATUS NTAPI NtCompareObjects(HANDLE first, HANDLE second)
     return status;
 }
 
+static BOOLEAN object_has_queryable_name(const OBJECT_HEADER *h)
+{
+  return h->Type == IoFileObjectTypeObject || h->Type == CmKeyType ||
+         h->Directory != nullptr;
+}
+
 NTSTATUS NTAPI NtQueryObject(HANDLE handle, OBJECT_INFORMATION_CLASS klass, PVOID info, ULONG length,
                              PULONG returned)
 {
@@ -1612,9 +1635,7 @@ NTSTATUS NTAPI NtQueryObject(HANDLE handle, OBJECT_INFORMATION_CLASS klass, PVOI
             ObDereferenceObject(object);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        if (OBJECT_TO_HEADER(object)->Type == IoFileObjectTypeObject ||
-            OBJECT_TO_HEADER(object)->Type == CmKeyType ||
-            OBJECT_TO_HEADER(object)->Directory)
+        if (object_has_queryable_name(OBJECT_TO_HEADER(object)))
           ObpQueryNameString(object, &name, buf, 1024);
 
         ULONG need = name.Length ? (ULONG)sizeof(OBJECT_NAME_INFORMATION) +
@@ -1674,13 +1695,15 @@ NTSTATUS NTAPI NtQueryObject(HANDLE handle, OBJECT_INFORMATION_CLASS klass, PVOI
           basic.Attributes |= OBJ_PERMANENT;
         if (h->Flags & OB_FLAG_EXCLUSIVE)
           basic.Attributes |= OBJ_EXCLUSIVE;
-        if (h->Directory) {
+        if (object_has_queryable_name(h)) {
           WCHAR text[512];
-          UNICODE_STRING name;
+          UNICODE_STRING name = {};
           if (NT_SUCCESS(ObpQueryNameString(object, &name, text,
-                                            RTL_NUMBER_OF(text))))
+                                            RTL_NUMBER_OF(text))) &&
+              name.Length) {
             basic.NameInfoSize = (ULONG)sizeof(UNICODE_STRING) + name.Length +
                                  sizeof(WCHAR);
+          }
         }
         if (h->Type)
           basic.TypeInfoSize = 0x68 + h->Type->Name.Length + sizeof(WCHAR);

@@ -717,6 +717,52 @@ static ULONG process_sid(PEPROCESS process, UCHAR sid[SEP_SID_MAX])
     return length;
 }
 
+static BOOLEAN is_service_account_sid(const UCHAR *sid)
+{
+  static const UCHAR local_service[12] = {
+    1, 1, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0,
+  };
+  static const UCHAR network_service[12] = {
+    1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0,
+  };
+  if (SepSidEqual(sid, local_service) || SepSidEqual(sid, network_service))
+    return TRUE;
+  if (sid[0] == 1 && sid[1] == 6 && sid[2] == 0 && sid[3] == 0 &&
+      sid[4] == 0 && sid[5] == 0 && sid[6] == 0 && sid[7] == 5) {
+    ULONG sub0 = 0;
+    memcpy(&sub0, sid + 8, sizeof(sub0));
+    if (sub0 == 80u)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static BOOLEAN server_sid_matches(PEPROCESS process, const UCHAR *wanted_sid)
+{
+  PTOKEN token = SepReferencePrimaryToken(process);
+  if (!token)
+    return FALSE;
+  BOOLEAN matched = FALSE;
+  ExAcquireFastMutex(&SeLock);
+  for (ULONG i = 0; i < token->GroupCount && !matched; i++) {
+    const SEP_GROUP *g = &token->Groups[i];
+    if (i && (!(g->Attributes & SE_GROUP_ENABLED) ||
+              (g->Attributes & SE_GROUP_USE_FOR_DENY_ONLY))) {
+      continue;
+    }
+    if (SepSidEqual(g->Sid, wanted_sid))
+      matched = TRUE;
+  }
+  if (!matched && token->GroupCount &&
+      SepSidEqual(token->Groups[0].Sid, SeSidSystem) &&
+      is_service_account_sid(wanted_sid)) {
+    matched = TRUE;
+  }
+  ExReleaseFastMutex(&SeLock);
+  ObDereferenceObject(token);
+  return matched;
+}
+
 /* ------------------------------------------------------------------ connecting */
 
 static NTSTATUS connect(PHANDLE handle, PUNICODE_STRING name, POBJECT_ATTRIBUTES client_attributes, PVOID port_attributes,
@@ -777,9 +823,8 @@ static NTSTATUS connect(PHANDLE handle, PUNICODE_STRING name, POBJECT_ATTRIBUTES
     ACCESS_MASK granted;
     status = ObCheckOpenAccess(server_port, PORT_CONNECT, KeGetPreviousMode(), &granted);
     if (NT_SUCCESS(status) && required_sid) {
-        UCHAR sid[SEP_SID_MAX];
-        if (!process_sid(server_port->Owner, sid) || !SepSidEqual(sid, wanted_sid))
-            status = STATUS_SERVER_SID_MISMATCH;
+      if (!server_sid_matches(server_port->Owner, wanted_sid))
+        status = STATUS_SERVER_SID_MISMATCH;
     }
     ALPC_PORT *client = nullptr, *server = nullptr;
     if (NT_SUCCESS(status))
@@ -2614,9 +2659,7 @@ NTSTATUS NTAPI NtSecureConnectPort(PHANDLE port_handle,
     if (data)
       ExFreePool(data);
     if (required_server_sid) {
-      UCHAR sid[SEP_SID_MAX];
-      if (!process_sid(PsInitialSystemProcess, sid) ||
-          !SepSidEqual(sid, wanted_sid)) {
+      if (!server_sid_matches(PsInitialSystemProcess, wanted_sid)) {
         ObDereferenceObject(server_port);
         return STATUS_SERVER_SID_MISMATCH;
       }
@@ -2639,8 +2682,7 @@ NTSTATUS NTAPI NtSecureConnectPort(PHANDLE port_handle,
   status = ObCheckOpenAccess(server_port, PORT_CONNECT, KeGetPreviousMode(),
                              &granted);
   if (NT_SUCCESS(status) && required_server_sid) {
-    UCHAR sid[SEP_SID_MAX];
-    if (!process_sid(server_port->Owner, sid) || !SepSidEqual(sid, wanted_sid))
+    if (!server_sid_matches(server_port->Owner, wanted_sid))
       status = STATUS_SERVER_SID_MISMATCH;
   }
 

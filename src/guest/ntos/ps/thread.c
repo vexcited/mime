@@ -139,8 +139,10 @@ void PsInitializeIdleThread(void)
                                    sizeof(ETHREAD), (PVOID *)&idle)))
       return;
     initialize_idle(idle,
-                    (PVOID)(MIME_KVA_PHYSMAP + HalBootInfo->boot_stack_phys + HalBootInfo->boot_stack_size),
-                    (PVOID)(MIME_KVA_PHYSMAP + HalBootInfo->boot_stack_phys), KeGetCurrentPrcb());
+                    (PVOID)((ULONG_PTR)HalPhysmap(HalBootInfo->boot_stack_phys) +
+                            HalBootInfo->boot_stack_size),
+                    HalPhysmap(HalBootInfo->boot_stack_phys),
+                    KeGetCurrentPrcb());
 }
 
 /* returns the top of the idle thread's stack, where the secondary processor starts. */

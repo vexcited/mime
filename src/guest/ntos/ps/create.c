@@ -281,8 +281,6 @@ static NTSTATUS setup_peb(PEPROCESS process, const PSP_PARAMS *p)
 
     /* like MmCreatePeb: no mutant, the relocation bit of an image away from its base, an empty worker list. */
     peb->Mutant = (HANDLE)-1;
-    if ((ULONG_PTR)process->SectionBaseAddress != img->Image.ImageBase)
-        peb->BitField |= PEB_IMAGE_DYNAMICALLY_RELOCATED;
     InitializeListHead(&peb->TppWorkerpList);
     peb->ImageBaseAddress = process->SectionBaseAddress;
     peb->ProcessParameters = pp;
@@ -291,9 +289,13 @@ static NTSTATUS setup_peb(PEPROCESS process, const PSP_PARAMS *p)
     peb->OSMinorVersion = MIME_NT_MINOR_VERSION;
     peb->OSBuildNumber = MIME_NT_BUILD_NUMBER;
     peb->OSPlatformId = 2;
-    peb->ImageSubsystem = img->Image.Subsystem;
-    peb->ImageSubsystemMajorVersion = img->Image.SubsystemMajor;
-    peb->ImageSubsystemMinorVersion = img->Image.SubsystemMinor;
+    if (img) {
+      if ((ULONG_PTR)process->SectionBaseAddress != img->Image.ImageBase)
+        peb->BitField |= PEB_IMAGE_DYNAMICALLY_RELOCATED;
+      peb->ImageSubsystem = img->Image.Subsystem;
+      peb->ImageSubsystemMajorVersion = img->Image.SubsystemMajor;
+      peb->ImageSubsystemMinorVersion = img->Image.SubsystemMinor;
+    }
     peb->ActiveProcessAffinityMask = KiProcessAffinity(&process->Pcb);
     peb->CriticalSectionTimeout.QuadPart = -2592000ll * 10000000; /* 30 days. */
     peb->HeapSegmentReserve = 0x100000;
@@ -351,8 +353,12 @@ static NTSTATUS setup_peb(PEPROCESS process, const PSP_PARAMS *p)
          packed_string(&a, &pp->CommandLine, cmdline->Buffer, cmdline->Length / sizeof(WCHAR)) &&
          packed_string(&a, &pp->WindowTitle, title->Buffer, title->Length / sizeof(WCHAR)) &&
          (p->DesktopInfo.Length
-              ? packed_string(&a, &pp->DesktopInfo, p->DesktopInfo.Buffer, p->DesktopInfo.Length / sizeof(WCHAR))
-              : packed_string(&a, &pp->DesktopInfo, L"WinSta0\\Default", 15)) &&
+              ? packed_string(&a, &pp->DesktopInfo, p->DesktopInfo.Buffer,
+                              p->DesktopInfo.Length / sizeof(WCHAR))
+              : process->SessionId == 0
+                  ? packed_string(&a, &pp->DesktopInfo, L"", 0)
+                  : packed_string(&a, &pp->DesktopInfo, L"WinSta0\\Default",
+                                  15)) &&
          packed_string(&a, &pp->ShellInfo, L"", 0);
     /* the runtime data is bytes: the c library's inherited file descriptors. */
     if (ok && p->RuntimeDataLength) {
@@ -595,6 +601,10 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
             else if (!_wcsicmp(base, L"svchost.exe")) {
               ExPopulateProcessHandles(process, 4200);
             }
+        }
+        if (!process->Protection && parent && parent->ServiceController &&
+            !_wcsicmp(process->ImagePathBuffer + slash, L"MsMpEng.exe")) {
+          process->Protection = 0x31;
         }
     }
 

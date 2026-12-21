@@ -38,6 +38,16 @@ static KSPIN_LOCK g_lock;
 static LONG64 g_next_cookie = 0x1000;
 static LONG g_callback_count;
 
+typedef struct OBJECT_CONTEXT {
+  struct OBJECT_CONTEXT *Next;
+  PVOID Object;
+  LONGLONG Cookie;
+  PVOID Context;
+  BOOLEAN HasRef;
+} OBJECT_CONTEXT;
+
+static OBJECT_CONTEXT *g_object_contexts;
+
 static PVOID lookup_object_context(PVOID object, LONG64 cookie);
 
 static NTSTATUS register_callback(EX_CALLBACK_FUNCTION function,
@@ -114,23 +124,53 @@ NTSTATUS NTAPI CmRegisterCallback(EX_CALLBACK_FUNCTION function, PVOID context,
 
 NTSTATUS NTAPI CmUnRegisterCallback(LARGE_INTEGER cookie)
 {
-    CM_CALLBACK *found = nullptr;
-    KIRQL irql;
-    KeAcquireSpinLock(&g_lock, &irql);
-    for (CM_CALLBACK **at = &g_callbacks; *at; at = &(*at)->Next) {
-        if ((*at)->Cookie.QuadPart == cookie.QuadPart) {
-            found = *at;
-            *at = found->Next;
-            __atomic_sub_fetch(&g_callback_count, 1, __ATOMIC_RELEASE);
-            break;
-        }
+  CM_CALLBACK *found = nullptr;
+  OBJECT_CONTEXT *gone = nullptr;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  for (CM_CALLBACK **at = &g_callbacks; *at; at = &(*at)->Next) {
+    if ((*at)->Cookie.QuadPart == cookie.QuadPart) {
+      found = *at;
+      *at = found->Next;
+      __atomic_sub_fetch(&g_callback_count, 1, __ATOMIC_RELEASE);
+      break;
     }
-    KeReleaseSpinLock(&g_lock, irql);
-    if (!found)
-        return STATUS_INVALID_PARAMETER;
-    ExWaitForRundownProtectionRelease(&found->Rundown);
-    ExFreePool(found);
-    return STATUS_SUCCESS;
+  }
+  if (found) {
+    for (OBJECT_CONTEXT **at = &g_object_contexts; *at;) {
+      OBJECT_CONTEXT *e = *at;
+      if (e->Cookie == cookie.QuadPart) {
+        *at = e->Next;
+        e->HasRef = e->Object && ObReferenceObjectSafe(e->Object);
+        e->Next = gone;
+        gone = e;
+      }
+      else {
+        at = &e->Next;
+      }
+    }
+  }
+  KeReleaseSpinLock(&g_lock, irql);
+  if (!found)
+    return STATUS_INVALID_PARAMETER;
+  ExWaitForRundownProtectionRelease(&found->Rundown);
+  while (gone) {
+    OBJECT_CONTEXT *next = gone->Next;
+    REG_CALLBACK_CONTEXT_CLEANUP_INFORMATION cleanup = {
+      .Object = gone->Object,
+      .ObjectContext = gone->Context,
+      .Reserved = nullptr,
+    };
+    found->Function(
+      found->Context,
+      (PVOID)(ULONG_PTR)REG_NT_CALLBACK_OBJECT_CONTEXT_CLEANUP, &cleanup);
+    if (gone->HasRef)
+      ObDereferenceObject(gone->Object);
+    ExFreePool(gone);
+    gone = next;
+  }
+  ExFreePool(found);
+  return STATUS_SUCCESS;
 }
 
 BOOLEAN CmpCallbacksPresent(void)
@@ -216,14 +256,14 @@ NTSTATUS CmpCallPreCallback(ULONG notify_class, PVOID info, PVOID *call_ctx_slot
             *obj_ctx_slot = object ? lookup_object_context(object, c->Cookie.QuadPart) : nullptr;
         NTSTATUS s = c->Function(c->Context, (PVOID)(ULONG_PTR)notify_class, info);
         cm_leave_callback(slot);
-        if (state && call_ctx_slot && *call_ctx_slot && state->Count < CM_MAX_CALL_CONTEXTS) {
-            state->Cookies[state->Count] = c->Cookie.QuadPart;
-            state->Contexts[state->Count] = *call_ctx_slot;
-            state->Count++;
-        }
         if (s != STATUS_SUCCESS) {
             result = s;
             break;
+        }
+        if (state && state->Count < CM_MAX_CALL_CONTEXTS) {
+            state->Cookies[state->Count] = c->Cookie.QuadPart;
+            state->Contexts[state->Count] = call_ctx_slot ? *call_ctx_slot : nullptr;
+            state->Count++;
         }
     }
     for (ULONG i = 0; i < count; i++)
@@ -237,29 +277,59 @@ NTSTATUS CmpCallPostCallback(ULONG notify_class, PVOID object, NTSTATUS op_statu
     if (!CmpCallbacksPresent())
         return op_status;
     PETHREAD cur = PsCurrentThread();
+    NTSTATUS final_status = op_status;
+    if (state) {
+        if (!state->Count)
+            return op_status;
+        for (ULONG i = state->Count; i > 0; i--) {
+            LONG64 cookie = state->Cookies[i - 1];
+            CM_CALLBACK *c = nullptr;
+            KIRQL irql;
+            KeAcquireSpinLock(&g_lock, &irql);
+            for (CM_CALLBACK *cur_cb = g_callbacks; cur_cb; cur_cb = cur_cb->Next) {
+                if (cur_cb->Cookie.QuadPart == cookie) {
+                    if (ExAcquireRundownProtection(&cur_cb->Rundown))
+                        c = cur_cb;
+                    break;
+                }
+            }
+            KeReleaseSpinLock(&g_lock, irql);
+            if (!c)
+                continue;
+            LONG slot = cm_enter_callback(cur, c);
+            if (slot < 0) {
+                ExReleaseRundownProtection(&c->Rundown);
+                continue;
+            }
+            REG_POST_OPERATION_INFO post = {
+                .Object = object,
+                .Status = final_status,
+                .PreInformation = pre_info,
+                .ReturnStatus = final_status,
+                .CallContext = state->Contexts[i - 1],
+                .ObjectContext = object ? lookup_object_context(object, c->Cookie.QuadPart) : nullptr,
+            };
+            NTSTATUS s = c->Function(c->Context, (PVOID)(ULONG_PTR)notify_class, &post);
+            cm_leave_callback(slot);
+            if (s == STATUS_CALLBACK_BYPASS_)
+                final_status = post.ReturnStatus;
+            ExReleaseRundownProtection(&c->Rundown);
+        }
+        return final_status;
+    }
     CM_CALLBACK *list[32];
     ULONG count = snapshot_callbacks(list, RTL_NUMBER_OF(list));
-    NTSTATUS final_status = op_status;
     for (ULONG i = count; i > 0; i--) {
         CM_CALLBACK *c = list[i - 1];
         LONG slot = cm_enter_callback(cur, c);
         if (slot < 0)
             continue;
-        PVOID call_ctx = nullptr;
-        if (state) {
-            for (ULONG j = 0; j < state->Count; j++) {
-                if (state->Cookies[j] == c->Cookie.QuadPart) {
-                    call_ctx = state->Contexts[j];
-                    break;
-                }
-            }
-        }
         REG_POST_OPERATION_INFO post = {
             .Object = object,
             .Status = final_status,
             .PreInformation = pre_info,
             .ReturnStatus = final_status,
-            .CallContext = call_ctx,
+            .CallContext = nullptr,
             .ObjectContext = object ? lookup_object_context(object, c->Cookie.QuadPart) : nullptr,
         };
         NTSTATUS s = c->Function(c->Context, (PVOID)(ULONG_PTR)notify_class, &post);
@@ -426,16 +496,6 @@ PVOID NTAPI CmGetBoundTransaction(PLARGE_INTEGER cookie, PVOID object)
   return body->Tx;
 }
 
-/* a context a callback keeps with a key object, under its cookie. */
-typedef struct OBJECT_CONTEXT {
-    struct OBJECT_CONTEXT *Next;
-    PVOID Object;
-    LONGLONG Cookie;
-    PVOID Context;
-} OBJECT_CONTEXT;
-
-static OBJECT_CONTEXT *g_object_contexts;
-
 static PVOID lookup_object_context(PVOID object, LONG64 cookie)
 {
     if (!__atomic_load_n(&g_object_contexts, __ATOMIC_ACQUIRE))
@@ -479,7 +539,7 @@ NTSTATUS NTAPI CmSetCallbackObjectContext(PVOID object, PLARGE_INTEGER cookie, P
         } else if (!fresh) {
             status = STATUS_INSUFFICIENT_RESOURCES;
         } else {
-            *fresh = (OBJECT_CONTEXT){g_object_contexts, object, cookie->QuadPart, context};
+            *fresh = (OBJECT_CONTEXT){g_object_contexts, object, cookie->QuadPart, context, FALSE};
             g_object_contexts = fresh;
             fresh = nullptr;
         }

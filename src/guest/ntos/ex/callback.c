@@ -243,18 +243,30 @@ void NTAPI SeUnregisterImageVerificationCallback(PVOID handle)
     ExUnregisterCallback(handle);
 }
 
-typedef struct _SE_IMAGE_VERIFICATION_DRIVER_INFO {
-  ULONG Version;
-  ULONG Size;
-  UNICODE_STRING ImagePath;
-  PVOID ImageBase;
-  SIZE_T ImageSize;
-  UCHAR SigningLevel;
-  UCHAR SignatureType;
-  USHORT Reserved;
-  ULONG Flags;
-  PFILE_OBJECT FileObject;
-} SE_IMAGE_VERIFICATION_DRIVER_INFO;
+typedef enum _BDCB_CLASSIFICATION {
+  BdCbClassificationUnknownImage = 0,
+  BdCbClassificationKnownGoodImage,
+  BdCbClassificationKnownBadImage,
+  BdCbClassificationKnownBadImageBootCritical,
+  BdCbClassificationEnd,
+} BDCB_CLASSIFICATION;
+
+typedef struct _BDCB_IMAGE_INFORMATION {
+  BDCB_CLASSIFICATION Classification;
+  ULONG ImageFlags;
+  UNICODE_STRING ImageName;
+  UNICODE_STRING RegistryPath;
+  UNICODE_STRING CertificatePublisher;
+  UNICODE_STRING CertificateIssuer;
+  PVOID ImageHash;
+  PVOID CertificateThumbprint;
+  ULONG ImageHashAlgorithm;
+  ULONG ThumbprintHashAlgorithm;
+  ULONG ImageHashLength;
+  ULONG CertificateThumbprintLength;
+} BDCB_IMAGE_INFORMATION, *PBDCB_IMAGE_INFORMATION;
+MIME_STATIC_ASSERT(sizeof(BDCB_IMAGE_INFORMATION) == 0x68u,
+                   "BDCB_IMAGE_INFORMATION");
 
 typedef struct _SE_IMAGE_VERIFICATION_BLOCK_INFO {
   ULONG Version;
@@ -265,23 +277,150 @@ typedef struct _SE_IMAGE_VERIFICATION_BLOCK_INFO {
   UNICODE_STRING ImagePath;
 } SE_IMAGE_VERIFICATION_BLOCK_INFO;
 
+static void ci_string_to_unicode(const CI_STRING_ *src, PWSTR buf, ULONG cap,
+                                 PUNICODE_STRING out)
+{
+  if (!src || !src->Pointer || !src->Length || !buf || cap < 2)
+    return;
+  ULONG n = 0;
+  if (src->Tag == 0x1Eu) {
+    ULONG pairs = src->Length / 2u;
+    for (ULONG i = 0; i < pairs && n + 1 < cap; i++) {
+      buf[n++] = (WCHAR)(((USHORT)src->Pointer[i * 2u] << 8) |
+                         src->Pointer[i * 2u + 1u]);
+    }
+  }
+  else {
+    ULONG i = 0;
+    while (i < src->Length && n + 1 < cap) {
+      UCHAR c = src->Pointer[i++];
+      if (c < 0x80u) {
+        buf[n++] = (WCHAR)c;
+      }
+      else if ((c & 0xE0u) == 0xC0u && i < src->Length) {
+        ULONG cp = ((ULONG)(c & 0x1Fu) << 6) | (src->Pointer[i++] & 0x3Fu);
+        buf[n++] = (WCHAR)cp;
+      }
+      else if ((c & 0xF0u) == 0xE0u && i + 1 < src->Length) {
+        ULONG cp = ((ULONG)(c & 0x0Fu) << 12) |
+                   ((ULONG)(src->Pointer[i] & 0x3Fu) << 6) |
+                   (src->Pointer[i + 1] & 0x3Fu);
+        i += 2;
+        buf[n++] = (WCHAR)cp;
+      }
+      else {
+        buf[n++] = (WCHAR)c;
+      }
+    }
+  }
+  buf[n] = 0;
+  out->Buffer = buf;
+  out->Length = (USHORT)(n * sizeof(WCHAR));
+  out->MaximumLength = (USHORT)((n + 1u) * sizeof(WCHAR));
+}
+
+static void build_service_reg_path(PCUNICODE_STRING image_name, PWSTR buf,
+                                   ULONG cap, PUNICODE_STRING out)
+{
+  static const WCHAR prefix[] =
+    L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
+  const ULONG prefix_len = RTL_NUMBER_OF(prefix) - 1u;
+  if (!image_name || !image_name->Buffer || !image_name->Length ||
+      cap <= prefix_len + 1u)
+    return;
+  ULONG chars = image_name->Length / sizeof(WCHAR);
+  ULONG start = chars;
+  while (start > 0 && image_name->Buffer[start - 1] != L'\\')
+    start--;
+  ULONG end = chars;
+  for (ULONG i = chars; i > start; i--) {
+    if (image_name->Buffer[i - 1] == L'.') {
+      end = i - 1;
+      break;
+    }
+  }
+  if (end <= start)
+    return;
+  ULONG stem_len = end - start;
+  if (prefix_len + stem_len + 1u > cap)
+    stem_len = cap - prefix_len - 1u;
+  memcpy(buf, prefix, prefix_len * sizeof(WCHAR));
+  memcpy(buf + prefix_len, image_name->Buffer + start,
+         stem_len * sizeof(WCHAR));
+  ULONG total = prefix_len + stem_len;
+  buf[total] = 0;
+  out->Buffer = buf;
+  out->Length = (USHORT)(total * sizeof(WCHAR));
+  out->MaximumLength = (USHORT)((total + 1u) * sizeof(WCHAR));
+}
+
 void SeNotifyImageVerificationDriverInfo(PCUNICODE_STRING path, PVOID base,
                                          SIZE_T size, PFILE_OBJECT file,
                                          UCHAR sig_level, UCHAR sig_type)
 {
-  if (!ExCbSeImageVerificationDriverInfo)
+  (void)base;
+  (void)size;
+  (void)sig_level;
+  (void)sig_type;
+  if (!ExCbSeImageVerificationDriverInfo ||
+      IsListEmpty(&ExCbSeImageVerificationDriverInfo->RegisteredCallbacks))
     return;
-  SE_IMAGE_VERIFICATION_DRIVER_INFO info = {};
-  info.Version = 1;
-  info.Size = sizeof(info);
-  if (path)
-    info.ImagePath = *path;
-  info.ImageBase = base;
-  info.ImageSize = size;
-  info.SigningLevel = sig_level;
-  info.SignatureType = sig_type;
-  info.FileObject = file;
-  ExNotifyCallback(ExCbSeImageVerificationDriverInfo, &info, nullptr);
+
+  typedef struct _BDCB_SCRATCH {
+    WCHAR RegPath[260];
+    WCHAR Publisher[256];
+    WCHAR Issuer[256];
+    UCHAR ImageHash[64];
+  } BDCB_SCRATCH;
+  BDCB_SCRATCH *scratch = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*scratch),
+                                          KI_TAG('B', 'd', 'C', 'b'));
+  if (!scratch)
+    return;
+
+  BDCB_IMAGE_INFORMATION bdcb = {};
+  if (path && path->Buffer && path->Length)
+    bdcb.ImageName = *path;
+  else if (file && file->FileName.Buffer && file->FileName.Length)
+    bdcb.ImageName = file->FileName;
+  build_service_reg_path(&bdcb.ImageName, scratch->RegPath,
+                         RTL_NUMBER_OF(scratch->RegPath), &bdcb.RegistryPath);
+
+  CI_POLICY_INFO_ policy = {};
+  if (file) {
+    ULONG hash_len = sizeof(scratch->ImageHash);
+    ULONG hash_alg = 0;
+    NTSTATUS st = SeCiValidateFileObject(file, 0, 0, &policy, nullptr, nullptr,
+                                         scratch->ImageHash, &hash_len,
+                                         &hash_alg);
+    if (NT_SUCCESS(st)) {
+      if (hash_len && hash_len <= sizeof(scratch->ImageHash)) {
+        bdcb.ImageHash = scratch->ImageHash;
+        bdcb.ImageHashLength = hash_len;
+        bdcb.ImageHashAlgorithm = hash_alg;
+      }
+      CI_CHAIN_INFO_HEADER_ *hdr = policy.CertChainInfo;
+      if (hdr && hdr->PtrToCertChainMembers && hdr->NumberOfCertChainMembers) {
+        const CI_CHAIN_MEMBER_ *leaf = &hdr->PtrToCertChainMembers[0];
+        if (leaf->DigestSize && leaf->DigestSize <= sizeof(leaf->DigestBuffer)) {
+          bdcb.CertificateThumbprint = (PVOID)leaf->DigestBuffer;
+          bdcb.CertificateThumbprintLength = leaf->DigestSize;
+          bdcb.ThumbprintHashAlgorithm = leaf->DigestId;
+        }
+        ci_string_to_unicode(&leaf->SubjectName, scratch->Publisher,
+                             RTL_NUMBER_OF(scratch->Publisher),
+                             &bdcb.CertificatePublisher);
+        ci_string_to_unicode(&leaf->IssuerName, scratch->Issuer,
+                             RTL_NUMBER_OF(scratch->Issuer),
+                             &bdcb.CertificateIssuer);
+      }
+    }
+  }
+
+  ExNotifyCallback(ExCbSeImageVerificationDriverInfo,
+                   (PVOID)(ULONG_PTR)SE_IMAGE_TYPE_DRIVER, &bdcb);
+  if (policy.CertChainInfo)
+    ExFreePool(policy.CertChainInfo);
+  ExFreePool(scratch);
 }
 
 void SeNotifyImageVerificationBlockInfo(PFILE_OBJECT file, NTSTATUS status)

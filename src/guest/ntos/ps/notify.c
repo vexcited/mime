@@ -54,6 +54,7 @@ typedef void(NTAPI *PLOAD_IMAGE_NOTIFY_ROUTINE)(PUNICODE_STRING name,
 #define IMAGE_INFO_EXTENDED_INFO_PRESENT (1u << 10)
 #define IMAGE_INFO_SIGNATURE_LEVEL_SHIFT 12
 #define IMAGE_INFO_SIGNATURE_TYPE_SHIFT 16
+#define PS_IMAGE_NOTIFY_CONFLICTING_ARCHITECTURE 0x1u
 
 typedef struct PS_NOTIFY_BLOCK {
   EX_RUNDOWN_REF Rundown;
@@ -267,19 +268,42 @@ NTSTATUS PspNotifyProcessCreate(PEPROCESS process, PCUNICODE_STRING image,
   info.CreationStatus = STATUS_SUCCESS;
   PS_NOTIFY_BLOCK *list[NOTIFY_SLOTS];
   ULONG count = snapshot_notify(g_process, list);
+  ULONG notified = 0;
   for (ULONG i = 0; i < count; i++) {
     PS_NOTIFY_BLOCK *blk = list[i];
     if (blk->Flags & 2) {
       ((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)blk->Routine)(
           process, process->UniqueProcessId, &info);
+      if (!NT_SUCCESS(info.CreationStatus))
+        break;
     }
     else {
       ((PCREATE_PROCESS_NOTIFY_ROUTINE)blk->Routine)(
           process->InheritedFromUniqueProcessId, process->UniqueProcessId,
           TRUE);
     }
-    ExReleaseRundownProtection(&blk->Rundown);
+    notified = i + 1;
   }
+  if (!NT_SUCCESS(info.CreationStatus)) {
+    for (ULONG i = notified; i > 0; i--) {
+      PS_NOTIFY_BLOCK *blk = list[i - 1];
+      if (blk->Flags & 2) {
+        ((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)blk->Routine)(
+            process, process->UniqueProcessId, nullptr);
+      }
+      else {
+        ((PCREATE_PROCESS_NOTIFY_ROUTINE)blk->Routine)(
+            process->InheritedFromUniqueProcessId, process->UniqueProcessId,
+            FALSE);
+      }
+    }
+    __atomic_store_n(&process->CreateNotifyReported, FALSE, __ATOMIC_RELEASE);
+  }
+  else {
+    __atomic_store_n(&process->CreateNotifyReported, TRUE, __ATOMIC_RELEASE);
+  }
+  for (ULONG i = 0; i < count; i++)
+    ExReleaseRundownProtection(&list[i]->Rundown);
   return info.CreationStatus;
 }
 
@@ -287,6 +311,10 @@ void PspNotifyProcess(PEPROCESS process, BOOLEAN create)
 {
   if (create) {
     PspNotifyProcessCreate(process, nullptr, nullptr);
+    return;
+  }
+  if (!__atomic_exchange_n(&process->CreateNotifyReported, FALSE,
+                           __ATOMIC_ACQ_REL)) {
     return;
   }
   PS_NOTIFY_BLOCK *list[NOTIFY_SLOTS];
@@ -322,10 +350,56 @@ void PspNotifyThread(PETHREAD thread, BOOLEAN create)
   }
 }
 
+static USHORT image_pe_machine(PVOID base, SIZE_T size, BOOLEAN system_mode)
+{
+  if (!base || size < sizeof(IMAGE_DOS_HEADER))
+    return 0;
+  IMAGE_DOS_HEADER dos = {};
+  if (system_mode) {
+    memcpy(&dos, base, sizeof(dos));
+  }
+  else {
+    if (!NT_SUCCESS(MimeCopyFromUser(&dos, base, sizeof(dos))))
+      return 0;
+  }
+  if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 ||
+      (SIZE_T)dos.e_lfanew + sizeof(ULONG) + sizeof(IMAGE_FILE_HEADER) > size) {
+    return 0;
+  }
+  struct {
+    ULONG Signature;
+    IMAGE_FILE_HEADER FileHeader;
+  } hdr = {};
+  if (system_mode) {
+    memcpy(&hdr, (const UCHAR *)base + dos.e_lfanew, sizeof(hdr));
+  }
+  else {
+    if (!NT_SUCCESS(MimeCopyFromUser(&hdr, (const UCHAR *)base + dos.e_lfanew,
+                                     sizeof(hdr)))) {
+      return 0;
+    }
+  }
+  if (hdr.Signature != IMAGE_NT_SIGNATURE)
+    return 0;
+  return hdr.FileHeader.Machine;
+}
+
 void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base,
                     SIZE_T size, PFILE_OBJECT file)
 {
-  if (!name || !name->Length)
+  WCHAR full_buf[512];
+  UNICODE_STRING copy = {};
+  if (name && name->Buffer && name->Length)
+    copy = *name;
+  if (file) {
+    UNICODE_STRING resolved = {};
+    if (NT_SUCCESS(ObpQueryNameString(file, &resolved, full_buf,
+                                      RTL_NUMBER_OF(full_buf))) &&
+        resolved.Length) {
+      copy = resolved;
+    }
+  }
+  if (!copy.Buffer || !copy.Length)
     return;
   UCHAR sig_level = 0;
   UCHAR sig_type = 0;
@@ -348,6 +422,21 @@ void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base,
     }
   }
   BOOLEAN system_mode = !process || (ULONG_PTR)base > MIME_USER_ADDRESS_LIMIT;
+  USHORT img_machine = image_pe_machine(base, size, system_mode);
+  BOOLEAN conflicting_arch = FALSE;
+  if (img_machine) {
+    if (system_mode) {
+      conflicting_arch = img_machine != MIME_NATIVE_MACHINE;
+    }
+    else {
+      USHORT proc_machine =
+        process->Machine ? process->Machine : MIME_NATIVE_MACHINE;
+      if (img_machine != proc_machine &&
+          !(PspIsWow64Process(process) && img_machine == MIME_NATIVE_MACHINE)) {
+        conflicting_arch = TRUE;
+      }
+    }
+  }
   IMAGE_INFO_EX info = {};
   info.Size = sizeof(info);
   info.ImageInfo.Properties =
@@ -358,15 +447,6 @@ void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base,
   info.ImageInfo.ImageBase = base;
   info.ImageInfo.ImageSize = size;
   info.FileObject = file;
-  WCHAR full_buf[512];
-  UNICODE_STRING copy = *name;
-  if (file) {
-    UNICODE_STRING resolved = {};
-    if (NT_SUCCESS(ObpQueryNameString(file, &resolved, full_buf,
-                                      RTL_NUMBER_OF(full_buf))) &&
-        resolved.Length)
-      copy = resolved;
-  }
   if (!process) {
     PKLDR_DATA_TABLE_ENTRY mod = MiLookupModule((ULONG_PTR)base);
     if (mod && mod->BaseDllName.Buffer && mod->BaseDllName.Length) {
@@ -402,8 +482,11 @@ void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base,
   ULONG count = snapshot_notify(g_image, list);
   for (ULONG i = 0; i < count; i++) {
     PS_NOTIFY_BLOCK *blk = list[i];
-    ((PLOAD_IMAGE_NOTIFY_ROUTINE)blk->Routine)(
-        &copy, process ? process->UniqueProcessId : nullptr, &info.ImageInfo);
+    if (!conflicting_arch ||
+        (blk->Flags & PS_IMAGE_NOTIFY_CONFLICTING_ARCHITECTURE)) {
+      ((PLOAD_IMAGE_NOTIFY_ROUTINE)blk->Routine)(
+          &copy, process ? process->UniqueProcessId : nullptr, &info.ImageInfo);
+    }
     ExReleaseRundownProtection(&blk->Rundown);
   }
 }

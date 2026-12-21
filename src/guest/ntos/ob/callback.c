@@ -300,8 +300,7 @@ ACCESS_MASK ObpCallPreCallbacks(PVOID object, ACCESS_MASK access,
       state->Contexts[state->Count] = info.CallContext;
       state->Count++;
     }
-    if (!kernel_handle)
-      access &= parameters.DesiredAccess;
+    access &= parameters.DesiredAccess;
   }
   ExReleaseResourceLite(&g_resource);
   KeLeaveCriticalRegion();

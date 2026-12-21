@@ -113,6 +113,17 @@ NTSTATUS CmpMapRegistryView(CM_KEY_BODY *root, ULONG view, PWCHAR path, ULONG *l
     if (!classes)
         point = prefix(full, chars, L"\\Machine\\Software");
     BOOLEAN named = point && prefix(full + point, chars - point, marker);
+
+    /* A recursive create can name the view already chosen for SOFTWARE. */
+    if (view == 32 && !*physical && named &&
+        root_length == point + marker_length &&
+        prefix(full + root_length, chars - root_length, marker)) {
+      chars -= marker_length;
+      memmove(full + root_length, full + root_length + marker_length,
+              (chars - root_length) * sizeof(WCHAR));
+      *physical = TRUE;
+    }
+
     /*
      * windows keeps a link below Wow6432Node for each subtree the views share, which leads to the one key both have,
      * however the node was reached: the wow64 of a 32-bit program writes the node into every path below SOFTWARE and
