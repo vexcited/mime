@@ -3341,14 +3341,17 @@ bool mime_msr_init_vcpu(MimeVcpu *vcpu, const struct kvm_cpuid2 *cpuid)
   st->aperf_last_mono_ns = now_mono;
   st->aperf_last_cpu_ns = monotonic_ns(CLOCK_THREAD_CPUTIME_ID);
 
-  uint64_t base_khz = __atomic_load_n(&vm->tsc_hz, __ATOMIC_RELAXED) / 1000ull;
+  uint64_t base_khz = 0;
+  if (!__atomic_load_n(&vm->tsc_scaled, __ATOMIC_ACQUIRE)) {
+    base_khz = __atomic_load_n(&vm->tsc_hz, __ATOMIC_RELAXED) / 1000ull;
 #ifdef KVM_GET_TSC_KHZ
-  if (!base_khz) {
-    int khz = ioctl(vcpu->fd, KVM_GET_TSC_KHZ, 0);
-    if (khz > 0)
-      base_khz = (uint64_t)khz;
-  }
+    if (!base_khz) {
+      int khz = ioctl(vcpu->fd, KVM_GET_TSC_KHZ, 0);
+      if (khz > 0)
+        base_khz = (uint64_t)khz;
+    }
 #endif
+  }
   if (!base_khz)
     base_khz = cfg->nominal_mhz * 1000ull;
   if (!base_khz) {

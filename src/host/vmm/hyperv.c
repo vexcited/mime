@@ -71,7 +71,8 @@ static uint64_t hv_mul_high(uint64_t a, uint64_t b)
 static uint64_t hv_now(MimeVm *vm)
 {
 #if defined(__linux__) && defined(__x86_64__)
-  if (vm->tsc_hz > 10000000ull && vm->boot && vm->boot->boot_counter) {
+  if (!vm->tsc_scaled && vm->tsc_hz > 10000000ull &&
+      vm->boot && vm->boot->boot_counter) {
     uint64_t scale = hv_hns_scale(vm->tsc_hz);
     uint64_t base = hv_mul_high(vm->boot->boot_counter, scale);
     uint64_t cur = hv_mul_high(__rdtsc(), scale);
@@ -791,7 +792,7 @@ static bool hv_write_ref_tsc_page_locked(MimeVm *vm, uint64_t gpa)
     return true;
   uint64_t scale = hv_hns_scale(vm->tsc_hz);
   int64_t offset;
-  if (vm->boot && vm->boot->boot_counter) {
+  if (vm->boot && (vm->boot->boot_counter || vm->tsc_scaled)) {
     uint64_t base = hv_mul_high(vm->boot->boot_counter, scale);
     offset = (int64_t)(0ull - base);
   }

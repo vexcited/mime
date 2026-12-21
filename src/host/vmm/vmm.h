@@ -242,6 +242,8 @@ struct MimeVm {
     uint32_t free_slots[MIME_VMM_MAX_WINDOWS];
     uint32_t free_slot_count;
     uint64_t tsc_hz;
+    uint32_t tsc_target_khz;
+    bool tsc_scaled;
     bool huge_pages; /* RAM is backed by transparent huge pages. */
     bool sync_sregs;
     uint32_t max_apic_id;

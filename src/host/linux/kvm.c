@@ -3145,6 +3145,20 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
         mime_warn("KVM_XEN_HVM_CONFIG failed: %s", strerror(errno));
     }
 #endif
+#if defined(KVM_CAP_TSC_CONTROL) && defined(KVM_SET_TSC_KHZ)
+    if (ioctl(vm->vm_fd, KVM_CHECK_EXTENSION, KVM_CAP_TSC_CONTROL) > 0) {
+      const char *env_tsc = getenv("MIME_TSC_KHZ");
+      if (!env_tsc || strcmp(env_tsc, "native") != 0) {
+        uint32_t target = 900000u;
+        if (env_tsc && *env_tsc) {
+          unsigned long parsed = strtoul(env_tsc, nullptr, 10);
+          if (parsed >= 500000ul && parsed <= 10000000ul)
+            target = (uint32_t)parsed;
+        }
+        vm->tsc_target_khz = target;
+      }
+    }
+#endif
 #ifdef KVM_CAP_XSAVE2
     int xsz = ioctl(vm->vm_fd, KVM_CHECK_EXTENSION, KVM_CAP_XSAVE2);
     if (xsz > (int)sizeof(struct kvm_xsave))
@@ -4121,6 +4135,32 @@ static bool setup_vcpu(MimeVcpu *vcpu)
         e->ebx = hv[1];
         e->ecx = hv[2];
         e->edx = hv[3];
+      }
+    }
+#if defined(KVM_SET_TSC_KHZ) && defined(KVM_GET_TSC_KHZ)
+    if (vm->tsc_target_khz) {
+      int cur_khz = ioctl(vcpu->fd, KVM_GET_TSC_KHZ, 0);
+      if (cur_khz > 0 && (uint32_t)cur_khz > vm->tsc_target_khz &&
+          ioctl(vcpu->fd, KVM_SET_TSC_KHZ, (unsigned long)vm->tsc_target_khz) == 0) {
+        __atomic_store_n(&vm->tsc_scaled, true, __ATOMIC_RELEASE);
+      }
+    }
+#endif
+    if (__atomic_load_n(&vm->tsc_scaled, __ATOMIC_ACQUIRE) &&
+        vm->tsc_target_khz) {
+      for (uint32_t i = 0; i < cpuid->nent; i++) {
+        struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
+        if (e->function == 0x15u && e->index == 0u && e->eax && e->ebx &&
+            e->ecx) {
+          uint64_t crystal_khz = (uint64_t)e->ecx / 1000ull;
+          if (crystal_khz) {
+            e->eax = (uint32_t)crystal_khz;
+            e->ebx = vm->tsc_target_khz;
+          }
+        }
+        else if (e->function == 0x16u && e->index == 0u && e->eax) {
+          e->eax = vm->tsc_target_khz / 1000u;
+        }
       }
     }
 #ifdef KVM_CAP_ENFORCE_PV_FEATURE_CPUID
@@ -5722,6 +5762,26 @@ static void handle_hypercall_exit(MimeVcpu *vcpu)
 }
 #endif
 
+static bool guest_translate(MimeVm *vm, uint64_t cr3, uint64_t va, uint64_t *pa);
+
+static bool vcpu_rip_in_hv_page(MimeVcpu *vcpu, uint64_t rip)
+{
+  MimeVm *vm = vcpu->vm;
+  uint64_t hv_gpa = __atomic_load_n(&vm->hv_hypercall_gpa, __ATOMIC_ACQUIRE);
+  if (!hv_gpa)
+    return false;
+  uint64_t cr3 = vm->sync_sregs ? vcpu->run->s.regs.sregs.cr3 : 0;
+  if (!cr3) {
+    struct kvm_sregs sr;
+    if (ioctl(vcpu->fd, KVM_GET_SREGS, &sr) != 0)
+      return false;
+    cr3 = sr.cr3;
+  }
+  uint64_t rip_pa = 0;
+  return guest_translate(vm, cr3, rip, &rip_pa) &&
+         (rip_pa & ~0xFFFull) == hv_gpa;
+}
+
 #if defined(KVM_EXIT_XEN) && defined(KVM_EXIT_XEN_HCALL)
 static void handle_xen_hcall_exit(MimeVcpu *vcpu)
 {
@@ -5732,7 +5792,11 @@ static void handle_xen_hcall_exit(MimeVcpu *vcpu)
     hv_enabled = (vm->hv_hypercall_msr & 1ull) != 0;
     pthread_mutex_unlock(&vm->hv_lock);
   }
-  if (!vm->hv_vbs_active || vcpu->run->xen.u.hcall.cpl != 0u || !hv_enabled) {
+  bool allow_hv = vm->hv_vbs_active &&
+                  vcpu->run->xen.u.hcall.cpl == 0u &&
+                  hv_enabled &&
+                  vcpu_rip_in_hv_page(vcpu, vcpu->run->s.regs.regs.rip);
+  if (!allow_hv) {
     uint64_t fallback = vm->hv_vbs_active
       ? (uint64_t)MIME_HV_INVALID_HYPERCALL_CODE
       : (uint64_t)-1000ll;
@@ -6471,7 +6535,21 @@ static void *vcpu_main(void *arg)
         struct timespec now;
         clock_gettime(CLOCK_REALTIME, &now);
         vm->boot->boot_filetime = mime_unix_to_filetime(now);
-        vm->boot->boot_counter = __rdtsc();
+        uint64_t boot_tsc = 0;
+        bool got_boot_tsc = false;
+        if (__atomic_load_n(&vm->tsc_scaled, __ATOMIC_ACQUIRE)) {
+          alignas(struct kvm_msrs) uint8_t tbuf[sizeof(struct kvm_msrs) +
+                                                sizeof(struct kvm_msr_entry)];
+          memset(tbuf, 0, sizeof(tbuf));
+          struct kvm_msrs *tmsr = (struct kvm_msrs *)tbuf;
+          tmsr->nmsrs = 1;
+          tmsr->entries[0].index = 0x10u;
+          if (ioctl(vcpu->fd, KVM_GET_MSRS, tmsr) == 1) {
+            boot_tsc = tmsr->entries[0].data;
+            got_boot_tsc = true;
+          }
+        }
+        vm->boot->boot_counter = got_boot_tsc ? boot_tsc : __rdtsc();
     }
     /* the boot CPU waits for all vCPUs to exist; secondary CPUs wait for the guest to start them. */
     pthread_mutex_lock(&vm->lock);
