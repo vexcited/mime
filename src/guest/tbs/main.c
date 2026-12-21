@@ -39,21 +39,31 @@ static HANDLE host_tpm_handle(void);
 
 TBS_RESULT WINAPI Tbsi_GetDeviceInfo(UINT32 size, PVOID info)
 {
-    if (!info || size < sizeof(TPM_DEVICE_INFO))
-        return TBS_E_BAD_PARAMETER;
-    HANDLE hw = host_tpm_handle();
-    if (hw == INVALID_HANDLE_VALUE)
-        return TBS_E_TPM_NOT_FOUND;
-    TPM_DEVICE_INFO *device = info;
-    DWORD got = 0;
-    if (DeviceIoControl(hw, IOCTL_TPM_GET_DEVICEINFO, nullptr, 0, device, sizeof(*device), &got, nullptr) &&
-        got >= sizeof(*device) && device->tpmVersion)
-        return TBS_SUCCESS;
-    device->structVersion = 1;
-    device->tpmVersion = 2; /* TPM_VERSION_20 */
-    device->tpmInterfaceType = MIME_TPM_INTERFACE_TYPE;
-    device->tpmImpRevision = 0;
+  if (!info || size < sizeof(TPM_DEVICE_INFO)) {
+    return TBS_E_BAD_PARAMETER;
+  }
+  HANDLE hw = host_tpm_handle();
+  if (hw == INVALID_HANDLE_VALUE) {
+    return TBS_E_TPM_NOT_FOUND;
+  }
+  TPM_DEVICE_INFO *device = info;
+  DWORD got = 0;
+  if (DeviceIoControl(
+        hw, IOCTL_TPM_GET_DEVICEINFO, nullptr, 0, device, sizeof(*device), &got,
+        nullptr
+      ) &&
+      got >= sizeof(*device) && device->tpmVersion) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+    defined(_M_IX86)
+    device->tpmInterfaceType = 1;
+#endif
     return TBS_SUCCESS;
+  }
+  device->structVersion = 1;
+  device->tpmVersion = 2;
+  device->tpmInterfaceType = 1;
+  device->tpmImpRevision = 0;
+  return TBS_SUCCESS;
 }
 
 BOOL WINAPI Tbsi_Is_Tpm_Present(void)

@@ -4,6 +4,7 @@
  * the session cache fail; the ClientHello parsers, random bits and constant answers are real.
  */
 #include <mime/win32/sspi.h>
+#include <mime/win32/wincrypt.h>
 #include <mime/win32/winnls.h>
 
 #define SECPKG_INTERFACE_VERSION 0x00010000
@@ -19,11 +20,6 @@ typedef struct _X509Certificate {
     PSTR pszSubject;
     PVOID pPublicKey;
 } X509Certificate, *PX509Certificate;
-
-typedef struct _CRYPTOAPI_BLOB {
-    DWORD cbData;
-    BYTE *pbData;
-} CRYPT_DATA_BLOB;
 
 typedef struct _SCH_EXTENSION_DATA {
     WORD ExtensionType;
@@ -70,18 +66,25 @@ __declspec(dllexport) NTSTATUS NTAPI SpUserModeInitialize(ULONG lsa_version, PUL
  */
 __declspec(dllexport) BOOL WINAPI SslEmptyCacheW(LPWSTR target, DWORD flags)
 {
-    static const WCHAR ready[] = L"\\SECURITY\\LSA_AUTHENTICATION_INITIALIZED";
-    UNICODE_STRING name = {sizeof(ready) - sizeof(WCHAR), sizeof(ready), (PWSTR)ready};
-    OBJECT_ATTRIBUTES oa;
-    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
-    HANDLE event;
-    NTSTATUS status = NtOpenEvent(&event, SYNCHRONIZE, &oa);
-    if (NT_SUCCESS(status)) {
-        NtClose(event);
-        status = STATUS_NOT_SUPPORTED;
-    }
-    SetLastError((DWORD)status);
-    return FALSE;
+  (void)target;
+  (void)flags;
+  static const WCHAR ready[] = L"\\SECURITY\\LSA_AUTHENTICATION_INITIALIZED";
+  UNICODE_STRING name = {
+    sizeof(ready) - sizeof(WCHAR),
+    sizeof(ready),
+    (PWSTR)ready,
+  };
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+  HANDLE event = nullptr;
+  NTSTATUS status = NtOpenEvent(&event, SYNCHRONIZE, &oa);
+  if (NT_SUCCESS(status)) {
+    NtClose(event);
+    SetLastError(ERROR_SUCCESS);
+    return TRUE;
+  }
+  SetLastError((DWORD)status);
+  return FALSE;
 }
 
 __declspec(dllexport) BOOL WINAPI SslEmptyCacheA(LPSTR target, DWORD flags)
@@ -107,12 +110,172 @@ __declspec(dllexport) BOOL WINAPI SslEmptyCacheA(LPSTR target, DWORD flags)
 
 /* ------------------------------------------------------------------ certificates and keys */
 
-/* decoding needs crypt32's certificate parser, which schannel cannot use yet. */
-__declspec(dllexport) BOOL WINAPI SslCrackCertificate(PUCHAR certificate, DWORD size, DWORD flags,
-                                                      PX509Certificate *result)
+typedef PCCERT_CONTEXT(WINAPI *CERT_CREATE_CTX_FN)(
+  DWORD encoding,
+  const BYTE *encoded,
+  DWORD size
+);
+typedef BOOL(WINAPI *CERT_FREE_CTX_FN)(PCCERT_CONTEXT ctx);
+typedef DWORD(WINAPI *CERT_NAME_TO_STR_A_FN)(
+  DWORD encoding,
+  PCERT_NAME_BLOB name,
+  DWORD type,
+  LPSTR out,
+  DWORD size
+);
+typedef HCERTSTORE(WINAPI *CERT_OPEN_STORE_FN)(
+  LPCSTR provider,
+  DWORD encoding,
+  HCRYPTPROV_LEGACY prov,
+  DWORD flags,
+  const void *para
+);
+typedef PCCERT_CONTEXT(WINAPI *CERT_ENUM_CERTS_FN)(
+  HCERTSTORE store,
+  PCCERT_CONTEXT prev
+);
+typedef BOOL(WINAPI *CERT_CLOSE_STORE_FN)(HCERTSTORE store, DWORD flags);
+
+static HMODULE load_crypt32(void)
 {
+  static HMODULE mod;
+  if (!mod) {
+    mod = LoadLibraryW(L"crypt32.dll");
+  }
+  return mod;
+}
+
+static DWORD map_sig_alg(const char *oid)
+{
+  if (!oid) {
+    return 0;
+  }
+  if (!strcmp(oid, "1.2.840.113549.1.1.4")) {
+    return CALG_MD5;
+  }
+  if (!strcmp(oid, "1.2.840.113549.1.1.5")) {
+    return CALG_SHA1;
+  }
+  if (!strcmp(oid, "1.2.840.113549.1.1.11")) {
+    return CALG_SHA_256;
+  }
+  if (!strcmp(oid, "1.2.840.113549.1.1.12")) {
+    return CALG_SHA_384;
+  }
+  if (!strcmp(oid, "1.2.840.113549.1.1.13")) {
+    return CALG_SHA_512;
+  }
+  if (!strcmp(oid, "1.2.840.10045.4.3.2") ||
+      !strcmp(oid, "1.2.840.10045.4.3.3") ||
+      !strcmp(oid, "1.2.840.10045.4.3.4")) {
+    return CALG_ECDSA;
+  }
+  return CALG_RSA_SIGN;
+}
+
+__declspec(dllexport) BOOL WINAPI SslCrackCertificate(
+  PUCHAR certificate,
+  DWORD size,
+  DWORD flags,
+  PX509Certificate *result
+)
+{
+  (void)flags;
+  if (!certificate || !size || !result) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  *result = nullptr;
+  HMODULE crypt32 = load_crypt32();
+  CERT_CREATE_CTX_FN create_ctx = crypt32
+    ? (CERT_CREATE_CTX_FN)(void *)GetProcAddress(
+        crypt32, "CertCreateCertificateContext"
+      )
+    : nullptr;
+  CERT_FREE_CTX_FN free_ctx = crypt32
+    ? (CERT_FREE_CTX_FN)(void *)GetProcAddress(
+        crypt32, "CertFreeCertificateContext"
+      )
+    : nullptr;
+  CERT_NAME_TO_STR_A_FN name_to_str = crypt32
+    ? (CERT_NAME_TO_STR_A_FN)(void *)GetProcAddress(crypt32, "CertNameToStrA")
+    : nullptr;
+  if (!create_ctx || !free_ctx || !name_to_str) {
     SetLastError(ERROR_NOT_SUPPORTED);
     return FALSE;
+  }
+
+  PCCERT_CONTEXT ctx = create_ctx(X509_ASN_ENCODING, certificate, size);
+  if (!ctx || !ctx->pCertInfo) {
+    DWORD err = GetLastError();
+    if (ctx) {
+      free_ctx(ctx);
+    }
+    SetLastError(err ? err : ERROR_INVALID_DATA);
+    return FALSE;
+  }
+
+  const CERT_INFO *info = ctx->pCertInfo;
+  DWORD issuer_len = name_to_str(
+    X509_ASN_ENCODING, (PCERT_NAME_BLOB)&info->Issuer, CERT_X500_NAME_STR,
+    nullptr, 0
+  );
+  DWORD subject_len = name_to_str(
+    X509_ASN_ENCODING, (PCERT_NAME_BLOB)&info->Subject, CERT_X500_NAME_STR,
+    nullptr, 0
+  );
+  if (!issuer_len) {
+    issuer_len = 1;
+  }
+  if (!subject_len) {
+    subject_len = 1;
+  }
+
+  SIZE_T total = sizeof(X509Certificate) + issuer_len + subject_len;
+  PX509Certificate out = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, total);
+  if (!out) {
+    free_ctx(ctx);
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return FALSE;
+  }
+
+  out->Version = info->dwVersion;
+  if (info->SerialNumber.pbData && info->SerialNumber.cbData) {
+    DWORD copy = info->SerialNumber.cbData;
+    if (copy > sizeof(out->SerialNumber)) {
+      copy = sizeof(out->SerialNumber);
+    }
+    memcpy(out->SerialNumber, info->SerialNumber.pbData, copy);
+  }
+  out->SignatureAlgorithm = map_sig_alg(info->SignatureAlgorithm.pszObjId);
+  out->ValidFrom = info->NotBefore;
+  out->ValidUntil = info->NotAfter;
+  out->pszIssuer = (PSTR)(out + 1);
+  out->pszSubject = out->pszIssuer + issuer_len;
+  name_to_str(
+    X509_ASN_ENCODING, (PCERT_NAME_BLOB)&info->Issuer, CERT_X500_NAME_STR,
+    out->pszIssuer, issuer_len
+  );
+  name_to_str(
+    X509_ASN_ENCODING, (PCERT_NAME_BLOB)&info->Subject, CERT_X500_NAME_STR,
+    out->pszSubject, subject_len
+  );
+  if (info->SubjectPublicKeyInfo.PublicKey.pbData &&
+      info->SubjectPublicKeyInfo.PublicKey.cbData) {
+    DWORD pk_len = info->SubjectPublicKeyInfo.PublicKey.cbData;
+    out->pPublicKey = LocalAlloc(LMEM_FIXED, pk_len);
+    if (!out->pPublicKey) {
+      LocalFree(out);
+      free_ctx(ctx);
+      SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+      return FALSE;
+    }
+    memcpy(out->pPublicKey, info->SubjectPublicKeyInfo.PublicKey.pbData, pk_len);
+  }
+
+  free_ctx(ctx);
+  *result = out;
+  return TRUE;
 }
 
 /* the certificate and its key come from LocalAlloc. */
@@ -165,15 +328,59 @@ __declspec(dllexport) BOOLEAN WINAPI SslFreeCustomBuffer(PVOID context, PVOID pa
     return FALSE;
 }
 
-/* a serialized crypt32 store, which schannel cannot open yet. */
-__declspec(dllexport) SECURITY_STATUS WINAPI SslDeserializeCertificateStore(CRYPT_DATA_BLOB store,
-                                                                            const void **certificate)
+__declspec(dllexport) SECURITY_STATUS WINAPI SslDeserializeCertificateStore(
+  CRYPT_DATA_BLOB store,
+  const void **certificate
+)
 {
-    if (!certificate)
-        return SEC_E_INVALID_PARAMETER;
-    if (!store.pbData)
-        return SEC_E_NO_CREDENTIALS;
+  if (!certificate) {
+    return SEC_E_INVALID_PARAMETER;
+  }
+  *certificate = nullptr;
+  if (!store.pbData || !store.cbData) {
+    return SEC_E_NO_CREDENTIALS;
+  }
+  HMODULE crypt32 = load_crypt32();
+  CERT_OPEN_STORE_FN open_store = crypt32
+    ? (CERT_OPEN_STORE_FN)(void *)GetProcAddress(crypt32, "CertOpenStore")
+    : nullptr;
+  CERT_ENUM_CERTS_FN enum_certs = crypt32
+    ? (CERT_ENUM_CERTS_FN)(void *)GetProcAddress(
+        crypt32, "CertEnumCertificatesInStore"
+      )
+    : nullptr;
+  CERT_CLOSE_STORE_FN close_store = crypt32
+    ? (CERT_CLOSE_STORE_FN)(void *)GetProcAddress(crypt32, "CertCloseStore")
+    : nullptr;
+  CERT_CREATE_CTX_FN create_ctx = crypt32
+    ? (CERT_CREATE_CTX_FN)(void *)GetProcAddress(
+        crypt32, "CertCreateCertificateContext"
+      )
+    : nullptr;
+  if (!open_store || !enum_certs || !close_store) {
     return SEC_E_UNSUPPORTED_FUNCTION;
+  }
+
+  DWORD enc = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+  HCERTSTORE hstore = open_store((LPCSTR)(ULONG_PTR)6, enc, 0, 0, &store);
+  if (hstore) {
+    PCCERT_CONTEXT cert = enum_certs(hstore, nullptr);
+    close_store(hstore, 0);
+    if (!cert) {
+      return SEC_E_NO_CREDENTIALS;
+    }
+    *certificate = cert;
+    return SEC_E_OK;
+  }
+
+  if (create_ctx) {
+    PCCERT_CONTEXT cert = create_ctx(enc, store.pbData, store.cbData);
+    if (cert) {
+      *certificate = cert;
+      return SEC_E_OK;
+    }
+  }
+  return SEC_E_INVALID_TOKEN;
 }
 
 /* ------------------------------------------------------------------ ClientHello parsing */

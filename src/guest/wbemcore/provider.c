@@ -5,6 +5,7 @@
 #include <mime/win32/iphlpapi.h>
 #include <mime/ntrtl.h>
 #include <mime/ntapi.h>
+#include <mime/abi.h>
 
 DECLSPEC_IMPORT BOOL WINAPI GetUserNameW(LPWSTR buffer, LPDWORD size);
 
@@ -1724,7 +1725,7 @@ static BOOL memory_enum(WNs *ns, WObj *c, WEmit emit, void *context)
                     put_str(o, L"CreationClassName", L"Win32_PhysicalMemory");
                     put_uint(o, L"Capacity", cap);
                     put_uint(o, L"FormFactor", p[14]);
-                    put_uint(o, L"MemoryType", p[18]);
+                    put_uint(o, L"MemoryType", p[18] <= 25 ? p[18] : 0);
                     put_uint(o, L"SMBIOSMemoryType", p[18]);
                     put_uint(o, L"TypeDetail", *(const USHORT *)(p + 19));
                     put_uint(o, L"TotalWidth", *(const USHORT *)(p + 8));
@@ -1770,6 +1771,20 @@ static BOOL memory_enum(WNs *ns, WObj *c, WEmit emit, void *context)
 
 /* ------------------------------------------------------------------ Win32_Battery */
 
+static BOOL query_power_telemetry(MimePowerThermal *out)
+{
+  memset(out, 0, sizeof(*out));
+  typedef NTSTATUS (NTAPI *PFN_NT_POWER_INFO)(
+    ULONG, PVOID, ULONG, PVOID, ULONG);
+  PFN_NT_POWER_INFO power_info = (PFN_NT_POWER_INFO)(void *)GetProcAddress(
+    GetModuleHandleW(L"ntdll.dll"), "NtPowerInformation");
+  if (!power_info) {
+    return FALSE;
+  }
+  ULONG in[2] = {65u, 0u};
+  return power_info(87u, in, sizeof(in), out, sizeof(*out)) == 0;
+}
+
 static BOOL battery_enum(WNs *ns, WObj *c, WEmit emit, void *context)
 {
     struct {
@@ -1803,6 +1818,11 @@ static BOOL battery_enum(WNs *ns, WObj *c, WEmit emit, void *context)
         bs.MaxCapacity = 100;
         bs.RemainingCapacity = sps.BatteryLifePercent <= 100 ? sps.BatteryLifePercent : 100;
     }
+    MimePowerThermal pt = {};
+    BOOL have_pt = query_power_telemetry(&pt);
+    ULONG design_cap = (have_pt && pt.battery_design_mwh)
+      ? pt.battery_design_mwh
+      : bs.MaxCapacity;
     ULONG pct = bs.MaxCapacity ? (ULONG)((ULONGLONG)bs.RemainingCapacity * 100ull / bs.MaxCapacity) : 100;
     if (pct > 100)
         pct = 100;
@@ -1817,7 +1837,10 @@ static BOOL battery_enum(WNs *ns, WObj *c, WEmit emit, void *context)
     put_str(o, L"SystemCreationClassName", L"Win32_ComputerSystem");
     put_uint(o, L"BatteryStatus", bs.Charging ? 6 : bs.AcOnLine ? 2 : 1);
     put_uint(o, L"Chemistry", 6);
-    put_uint(o, L"DesignCapacity", bs.MaxCapacity);
+    put_uint(o, L"DesignCapacity", design_cap);
+    if (have_pt && pt.battery_voltage_mv) {
+      put_uint(o, L"DesignVoltage", pt.battery_voltage_mv);
+    }
     put_uint(o, L"EstimatedChargeRemaining", pct);
     put_uint(o, L"EstimatedRunTime", bs.EstimatedTime == 0xFFFFFFFFu ? 71582788u : bs.EstimatedTime / 60u);
     put_bool(o, L"PowerOnline", bs.AcOnLine != 0);
@@ -2702,9 +2725,9 @@ static BOOL diskdrive_enum(WNs *ns, WObj *c, WEmit emit, void *context)
 {
   (void)ns;
   BOOL more = TRUE;
-  WCHAR used_pnp[16][256];
+  WCHAR used_pnp[26][256];
   UINT used_count = 0;
-  for (ULONG drive_idx = 0; drive_idx < 16 && more; drive_idx++) {
+  for (ULONG drive_idx = 0; drive_idx < 26 && more; drive_idx++) {
     WCHAR dev_path[32];
     _snwprintf(
       dev_path, RTL_NUMBER_OF(dev_path) - 1, L"\\\\.\\PHYSICALDRIVE%lu",
@@ -2877,7 +2900,7 @@ static BOOL physmedia_enum(WNs *ns, WObj *c, WEmit emit, void *context)
 {
   (void)ns;
   BOOL more = TRUE;
-  for (ULONG drive_idx = 0; drive_idx < 16 && more; drive_idx++) {
+  for (ULONG drive_idx = 0; drive_idx < 26 && more; drive_idx++) {
     WCHAR dev_path[32];
     _snwprintf(
       dev_path, RTL_NUMBER_OF(dev_path) - 1, L"\\\\.\\PHYSICALDRIVE%lu",
@@ -3078,7 +3101,7 @@ static void put_partition(
 static BOOL partition_enum(WNs *ns, WObj *c, WEmit emit, void *context)
 {
   BOOL more = TRUE;
-  for (ULONG drive_idx = 0; drive_idx < 16 && more; drive_idx++) {
+  for (ULONG drive_idx = 0; drive_idx < 26 && more; drive_idx++) {
     WCHAR dev_path[32];
     _snwprintf(
       dev_path, RTL_NUMBER_OF(dev_path) - 1, L"\\\\.\\PHYSICALDRIVE%lu",
@@ -4885,24 +4908,138 @@ static BOOL sl_product_enum(WNs *ns, WObj *c, WEmit emit, void *context)
   return more;
 }
 
-static void sc2_timestamp(WCHAR out[48])
+static void defender_signature_time(FILETIME *out)
 {
-  static const WCHAR *const days[] = {
+  static FILETIME cached;
+  static BOOL ready;
+  if (ready) {
+    *out = cached;
+    return;
+  }
+  FILETIME ft = {};
+  BOOL loaded = FALSE;
+  HKEY key = nullptr;
+  if (!RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows Defender\\Signature Updates", 0,
+        KEY_READ, &key
+      )) {
+    DWORD type = 0;
+    DWORD sz = sizeof(ft);
+    if (!RegQueryValueExW(
+          key, L"SignaturesLastUpdated", nullptr, &type, (BYTE *)&ft, &sz
+        ) &&
+        type == REG_BINARY && sz == sizeof(ft) &&
+        (ft.dwLowDateTime || ft.dwHighDateTime)) {
+      loaded = TRUE;
+    }
+    RegCloseKey(key);
+  }
+  if (!loaded) {
+    FILETIME now = {};
+    GetSystemTimeAsFileTime(&now);
+    ULONGLONG now64 = ((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    ULONGLONG sig64 = now64 > 108000000000ULL ? now64 - 108000000000ULL : now64;
+    DWORD install_sec = 0;
+    HKEY cv = nullptr;
+    if (!RegOpenKeyExW(
+          HKEY_LOCAL_MACHINE,
+          L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0, KEY_READ, &cv
+        )) {
+      DWORD sz = sizeof(install_sec);
+      if (!RegQueryValueExW(
+            cv, L"InstallDate", nullptr, nullptr, (BYTE *)&install_sec, &sz
+          ) &&
+          install_sec) {
+        ULONGLONG inst64 =
+          ((ULONGLONG)install_sec + 11644473600ULL) * 10000000ULL +
+          432000000000ULL;
+        if (inst64 <= now64) {
+          sig64 = inst64;
+        }
+      }
+      RegCloseKey(cv);
+    }
+    ft.dwLowDateTime = (DWORD)sig64;
+    ft.dwHighDateTime = (DWORD)(sig64 >> 32);
+    HKEY wkey = nullptr;
+    if (!RegCreateKeyExW(
+          HKEY_LOCAL_MACHINE,
+          L"SOFTWARE\\Microsoft\\Windows Defender\\Signature Updates", 0,
+          nullptr, 0, KEY_WRITE, nullptr, &wkey, nullptr
+        )) {
+      RegSetValueExW(
+        wkey, L"SignaturesLastUpdated", 0, REG_BINARY, (const BYTE *)&ft,
+        sizeof(ft)
+      );
+      RegCloseKey(wkey);
+    }
+  }
+  cached = ft;
+  ready = TRUE;
+  *out = ft;
+}
+
+static void sc2_format_timestamp(const FILETIME *ft, WCHAR out[48])
+{
+  static const WCHAR *const days[7] = {
     L"Sun", L"Mon", L"Tue", L"Wed", L"Thu", L"Fri", L"Sat",
   };
-  static const WCHAR *const mons[] = {
+  static const WCHAR *const mons[12] = {
     L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
     L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec",
   };
   SYSTEMTIME st = {};
-  GetSystemTime(&st);
+  FileTimeToSystemTime(ft, &st);
   const WCHAR *day = st.wDayOfWeek < 7 ? days[st.wDayOfWeek] : days[0];
   const WCHAR *mon =
     (st.wMonth >= 1 && st.wMonth <= 12) ? mons[st.wMonth - 1] : mons[0];
   _snwprintf(
     out, 47, L"%ls, %02u %ls %04u %02u:%02u:%02u GMT", day, st.wDay, mon,
-    st.wYear, st.wHour, st.wMinute, st.wSecond);
+    st.wYear, st.wHour, st.wMinute, st.wSecond
+  );
   out[47] = 0;
+}
+
+static void defender_exe_path(WCHAR out[MAX_PATH])
+{
+  static const WCHAR k_default[] =
+    L"C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.24090.11-0\\MsMpEng.exe";
+  wcscpy(out, k_default);
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Services\\WinDefend", 0, KEY_READ, &key
+      )) {
+    return;
+  }
+  WCHAR raw[MAX_PATH] = {};
+  DWORD type = 0;
+  DWORD sz = sizeof(raw) - sizeof(WCHAR);
+  if (!RegQueryValueExW(
+        key, L"ImagePath", nullptr, &type, (BYTE *)raw, &sz
+      ) &&
+      (type == REG_SZ || type == REG_EXPAND_SZ) && raw[0]) {
+    raw[sz / sizeof(WCHAR)] = 0;
+    WCHAR expanded[MAX_PATH] = {};
+    const WCHAR *src = raw;
+    if (type == REG_EXPAND_SZ &&
+        ExpandEnvironmentStringsW(raw, expanded, RTL_NUMBER_OF(expanded))) {
+      src = expanded;
+    }
+    if (*src == L'"') {
+      src++;
+    }
+    SIZE_T n = 0;
+    while (src[n] && src[n] != L'"' && n + 1 < MAX_PATH) {
+      out[n] = src[n];
+      n++;
+    }
+    if (n) {
+      out[n] = 0;
+    }
+  }
+  RegCloseKey(key);
 }
 
 static BOOL sc2_defender_enum(WNs *ns, WObj *c, WEmit emit, void *context)
@@ -4914,14 +5051,16 @@ static BOOL sc2_defender_enum(WNs *ns, WObj *c, WEmit emit, void *context)
   if (!o) {
     return TRUE;
   }
+  FILETIME sig_ft = {};
+  defender_signature_time(&sig_ft);
   WCHAR ts[48] = {};
-  sc2_timestamp(ts);
+  sc2_format_timestamp(&sig_ft, ts);
+  WCHAR exe[MAX_PATH] = {};
+  defender_exe_path(exe);
   put_str(o, L"instanceGuid", L"{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}");
   put_str(o, L"displayName", L"Windows Defender");
   put_str(o, L"pathToSignedProductExe", L"windowsdefender://");
-  put_str(
-    o, L"pathToSignedReportingExe",
-    L"%ProgramFiles%\\Windows Defender\\MsMpeng.exe");
+  put_str(o, L"pathToSignedReportingExe", exe);
   put_uint(o, L"productState", 0x061000u);
   put_str(o, L"timestamp", ts);
   BOOL more = emit(context, o);
@@ -6314,52 +6453,17 @@ static BOOL assoc_usb_dev_enum(WNs *ns, WObj *c, WEmit emit, void *context)
   return more;
 }
 
-static BOOL thermal_enum(WNs *ns, WObj *c, WEmit emit, void *context)
+static BOOL emit_thermal_zone(
+  WObj *c, WEmit emit, void *context, const WCHAR *inst, ULONG temp_dk,
+  ULONG crit_dk, ULONG passive_dk)
 {
-  (void)ns;
-  ULONG temp_tenths_k = 3102u;
-  HANDLE hd = CreateFileW(
-    L"\\\\.\\PHYSICALDRIVE0", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-    OPEN_EXISTING, 0, nullptr);
-  if (hd != INVALID_HANDLE_VALUE) {
-    ULONG q[3] = {50, 0, 0};
-    BYTE tbuf[128] = {};
-    DWORD got = 0;
-    if (DeviceIoControl(
-          hd, 0x002D1400, q, sizeof(q), tbuf, sizeof(tbuf), &got, nullptr) &&
-        got >= 40) {
-      SHORT celsius = 0;
-      memcpy(&celsius, tbuf + 26, sizeof(celsius));
-      if (celsius > 0 && celsius < 120) {
-        temp_tenths_k = (ULONG)(celsius * 10 + 2732);
-      }
-    }
-    CloseHandle(hd);
-  }
-
-  WCHAR inst[192] = L"ACPI\\ThermalZone\\THRM_0";
-  HKEY hk = nullptr;
-  if (RegOpenKeyExW(
-        HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\PNP0C0B",
-        0, KEY_READ, &hk) == 0) {
-    WCHAR sub[64] = {};
-    DWORD len = RTL_NUMBER_OF(sub);
-    if (RegEnumKeyExW(hk, 0, sub, &len, nullptr, nullptr, nullptr, nullptr) ==
-        0) {
-      _snwprintf(
-        inst, RTL_NUMBER_OF(inst) - 1, L"ACPI\\PNP0C0B\\%ls_0", sub);
-      inst[RTL_NUMBER_OF(inst) - 1] = 0;
-    }
-    RegCloseKey(hk);
-  }
-
   ULONG trips[1] = {3432u};
   WObj *o = wo_spawn(c);
   put_bool(o, L"Active", TRUE);
   put_str(o, L"InstanceName", inst);
-  put_uint(o, L"CurrentTemperature", temp_tenths_k);
-  put_uint(o, L"CriticalTripPoint", 3732u);
-  put_uint(o, L"PassiveTripPoint", 3632u);
+  put_uint(o, L"CurrentTemperature", temp_dk);
+  put_uint(o, L"CriticalTripPoint", crit_dk);
+  put_uint(o, L"PassiveTripPoint", passive_dk);
   put_uint(o, L"ActiveTripPointCount", 1u);
   put_u32_array(o, L"ActiveTripPoint", trips, 1);
   put_uint(o, L"SamplingPeriod", 0u);
@@ -6370,6 +6474,126 @@ static BOOL thermal_enum(WNs *ns, WObj *c, WEmit emit, void *context)
   BOOL more = emit(context, o);
   wo_free(o);
   return more;
+}
+
+static BOOL thermal_enum(WNs *ns, WObj *c, WEmit emit, void *context)
+{
+  (void)ns;
+  MimePowerThermal pt = {};
+  if (query_power_telemetry(&pt) && pt.thermal_zone_count > 0) {
+    ULONG count = pt.thermal_zone_count;
+    if (count > MIME_THERMAL_MAX_ZONES) {
+      count = MIME_THERMAL_MAX_ZONES;
+    }
+    ULONG emitted = 0;
+    BOOL more = TRUE;
+    for (ULONG i = 0; i < count && more; i++) {
+      const MimeThermalZone *z = &pt.thermal_zones[i];
+      if (!z->valid || z->temp_dk <= 2000u || z->temp_dk >= 4500u) {
+        continue;
+      }
+      ULONG crit_dk = (z->crit_dk > 2500u && z->crit_dk < 5000u)
+        ? z->crit_dk
+        : 3732u;
+      ULONG passive_dk = (z->passive_dk > 2500u && z->passive_dk < 5000u)
+        ? z->passive_dk
+        : 3632u;
+      WCHAR zname[40] = {};
+      ULONG zn = 0;
+      for (ULONG k = 0; k < 31 && z->name[k]; k++) {
+        char ch = z->name[k];
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+          zname[zn++] = (WCHAR)(UCHAR)ch;
+        }
+      }
+      zname[zn] = 0;
+      WCHAR inst[192] = {};
+      if (zname[0]) {
+        _snwprintf(
+          inst, RTL_NUMBER_OF(inst) - 1, L"ACPI\\ThermalZone\\%ls_%lu",
+          zname, (unsigned long)emitted);
+      }
+      else {
+        _snwprintf(
+          inst, RTL_NUMBER_OF(inst) - 1, L"ACPI\\ThermalZone\\TZ%02lu_0",
+          (unsigned long)emitted);
+      }
+      inst[RTL_NUMBER_OF(inst) - 1] = 0;
+      more = emit_thermal_zone(
+        c, emit, context, inst, z->temp_dk, crit_dk, passive_dk);
+      emitted++;
+    }
+    if (emitted > 0) {
+      return more;
+    }
+  }
+
+  ULONG temp_tenths_k = 3102u;
+  ULONG crit_dk = 3732u;
+  ULONG passive_dk = 3632u;
+  BOOL have_temp = FALSE;
+
+  typedef NTSTATUS (NTAPI *PFN_NT_POWER_INFO)(
+    ULONG, PVOID, ULONG, PVOID, ULONG);
+  PFN_NT_POWER_INFO power_info = (PFN_NT_POWER_INFO)(void *)GetProcAddress(
+    GetModuleHandleW(L"ntdll.dll"), "NtPowerInformation");
+  if (power_info) {
+    ULONG in[2] = {64u, 0u};
+    ULONG out[4] = {};
+    if (power_info(87u, in, sizeof(in), out, sizeof(out)) == 0 &&
+        out[0] && out[1] > 2000u && out[1] < 4500u) {
+      temp_tenths_k = out[1];
+      have_temp = TRUE;
+      if (out[2] > 2500u && out[2] < 5000u) {
+        crit_dk = out[2];
+      }
+      if (out[3] > 2500u && out[3] < 5000u) {
+        passive_dk = out[3];
+      }
+    }
+  }
+
+  if (!have_temp) {
+    HANDLE hd = CreateFileW(
+      L"\\\\.\\PHYSICALDRIVE0", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+      OPEN_EXISTING, 0, nullptr);
+    if (hd != INVALID_HANDLE_VALUE) {
+      ULONG q[3] = {52u, 0u, 0u};
+      BYTE tbuf[128] = {};
+      DWORD got = 0;
+      if (DeviceIoControl(
+            hd, 0x002D1400, q, sizeof(q), tbuf, sizeof(tbuf), &got, nullptr) &&
+          got >= 40) {
+        SHORT celsius = 0;
+        memcpy(&celsius, tbuf + 26, sizeof(celsius));
+        if (celsius > 0 && celsius < 120) {
+          temp_tenths_k = (ULONG)(celsius * 10 + 2732);
+        }
+      }
+      CloseHandle(hd);
+    }
+  }
+
+  WCHAR inst[192] = L"ACPI\\ThermalZone\\THRM_0";
+  HKEY hk = nullptr;
+  if (RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\ThermalZone", 0, KEY_READ,
+        &hk) == 0) {
+    WCHAR sub[64] = {};
+    DWORD len = RTL_NUMBER_OF(sub);
+    if (RegEnumKeyExW(hk, 0, sub, &len, nullptr, nullptr, nullptr, nullptr) ==
+        0) {
+      _snwprintf(
+        inst, RTL_NUMBER_OF(inst) - 1, L"ACPI\\ThermalZone\\%ls_0", sub);
+      inst[RTL_NUMBER_OF(inst) - 1] = 0;
+    }
+    RegCloseKey(hk);
+  }
+
+  return emit_thermal_zone(
+    c, emit, context, inst, temp_tenths_k, crit_dk, passive_dk);
 }
 
 static BOOL monitor_id_cb(const PNP_DEV *d, void *raw)
@@ -6487,6 +6711,159 @@ static BOOL monitor_basic_enum(WNs *ns, WObj *c, WEmit emit, void *context)
   return pnp_walk_enum(L"DISPLAY", monitor_basic_cb, &cx);
 }
 
+typedef struct BRIGHTNESS_CTX {
+  WObj *cls;
+  WEmit emit;
+  void *context;
+  BYTE level;
+  BOOL emitted;
+} BRIGHTNESS_CTX;
+
+static BOOL emit_brightness_obj(
+  WObj *cls, WEmit emit, void *context, const WCHAR *inst, BYTE level)
+{
+  BYTE levels[101];
+  for (UINT i = 0; i <= 100; i++) {
+    levels[i] = (BYTE)i;
+  }
+  WObj *o = wo_spawn(cls);
+  put_bool(o, L"Active", TRUE);
+  put_str(o, L"InstanceName", inst);
+  put_uint(o, L"CurrentBrightness", level);
+  put_bytes(o, L"Level", levels, RTL_NUMBER_OF(levels));
+  put_uint(o, L"Levels", RTL_NUMBER_OF(levels));
+  BOOL more = emit(context, o);
+  wo_free(o);
+  return more;
+}
+
+static BOOL monitor_brightness_cb(const PNP_DEV *d, void *raw)
+{
+  BRIGHTNESS_CTX *cx = raw;
+  if (cx->emitted) {
+    return TRUE;
+  }
+  BOOL is_mon = (d->pnp_class && wb_eq(d->pnp_class, L"Monitor")) ||
+    (d->class_guid &&
+     wb_eq(d->class_guid, L"{4d36e96e-e325-11ce-bfc1-08002be10318}"));
+  if (!is_mon) {
+    return TRUE;
+  }
+  WCHAR inst[400];
+  _snwprintf(inst, RTL_NUMBER_OF(inst) - 1, L"%ls_0", d->id);
+  inst[RTL_NUMBER_OF(inst) - 1] = 0;
+  cx->emitted = TRUE;
+  return emit_brightness_obj(cx->cls, cx->emit, cx->context, inst, cx->level);
+}
+
+static BOOL monitor_brightness_enum(
+  WNs *ns, WObj *c, WEmit emit, void *context)
+{
+  (void)ns;
+  MimePowerThermal pt = {};
+  if (!query_power_telemetry(&pt) || !pt.backlight_present) {
+    return TRUE;
+  }
+  ULONG pct = 100u;
+  if (pt.backlight_max > 0) {
+    pct = (ULONG)(((ULONGLONG)pt.backlight_level * 100ull +
+                   pt.backlight_max / 2ull) / pt.backlight_max);
+    if (pct > 100u) {
+      pct = 100u;
+    }
+  }
+  BRIGHTNESS_CTX cx = {c, emit, context, (BYTE)pct, FALSE};
+  BOOL more = pnp_walk_enum(L"DISPLAY", monitor_brightness_cb, &cx);
+  if (more && !cx.emitted) {
+    more = emit_brightness_obj(
+      c, emit, context, L"DISPLAY\\Default_Monitor\\0_0", (BYTE)pct);
+  }
+  return more;
+}
+
+static BOOL monitor_brightness_methods_cb(const PNP_DEV *d, void *raw)
+{
+  BRIGHTNESS_CTX *cx = raw;
+  if (cx->emitted) {
+    return TRUE;
+  }
+  BOOL is_mon = (d->pnp_class && wb_eq(d->pnp_class, L"Monitor")) ||
+    (d->class_guid &&
+     wb_eq(d->class_guid, L"{4d36e96e-e325-11ce-bfc1-08002be10318}"));
+  if (!is_mon) {
+    return TRUE;
+  }
+  WCHAR inst[400];
+  _snwprintf(inst, RTL_NUMBER_OF(inst) - 1, L"%ls_0", d->id);
+  inst[RTL_NUMBER_OF(inst) - 1] = 0;
+  cx->emitted = TRUE;
+  WObj *o = wo_spawn(cx->cls);
+  put_bool(o, L"Active", TRUE);
+  put_str(o, L"InstanceName", inst);
+  BOOL more = cx->emit(cx->context, o);
+  wo_free(o);
+  return more;
+}
+
+static BOOL monitor_brightness_methods_enum(
+  WNs *ns, WObj *c, WEmit emit, void *context)
+{
+  (void)ns;
+  MimePowerThermal pt = {};
+  if (!query_power_telemetry(&pt) || !pt.backlight_present) {
+    return TRUE;
+  }
+  BRIGHTNESS_CTX cx = {c, emit, context, 0, FALSE};
+  BOOL more = pnp_walk_enum(L"DISPLAY", monitor_brightness_methods_cb, &cx);
+  if (more && !cx.emitted) {
+    WObj *o = wo_spawn(c);
+    put_bool(o, L"Active", TRUE);
+    put_str(o, L"InstanceName", L"DISPLAY\\Default_Monitor\\0_0");
+    more = emit(context, o);
+    wo_free(o);
+  }
+  return more;
+}
+
+static HRESULT monitor_brightness_method(
+  WNs *ns, const WCHAR *key, const WCHAR *method, WObj *in, WObj **out)
+{
+  (void)key;
+  if (!wb_eq(method, L"WmiSetBrightness")) {
+    return WBEM_E_INVALID_METHOD;
+  }
+  WProp *p = in ? wo_prop(in, L"Brightness") : nullptr;
+  ULONG pct = 100u;
+  if (p && !wv_is_null(&p->value)) {
+    if (p->value.vt == VT_UI1) {
+      pct = p->value.bVal;
+    }
+    else if (p->value.vt == VT_I4 || p->value.vt == VT_UI4) {
+      pct = (ULONG)p->value.lVal;
+    }
+    else if (p->value.vt == VT_I8 || p->value.vt == VT_UI8) {
+      pct = (ULONG)p->value.ullVal;
+    }
+  }
+  if (pct > 100u) {
+    pct = 100u;
+  }
+  typedef NTSTATUS (NTAPI *PFN_NT_POWER_INFO)(
+    ULONG, PVOID, ULONG, PVOID, ULONG);
+  PFN_NT_POWER_INFO power_info = (PFN_NT_POWER_INFO)(void *)GetProcAddress(
+    GetModuleHandleW(L"ntdll.dll"), "NtPowerInformation");
+  if (power_info) {
+    ULONG req[2] = {66u, pct};
+    power_info(87u, req, sizeof(req), nullptr, 0);
+  }
+  WObj *cls = wr_find_class(ns, L"WmiMonitorBrightnessMethods");
+  WMeth *m = cls ? wo_meth(cls, method) : nullptr;
+  *out = (m && m->out)
+    ? wo_spawn(m->out)
+    : wo_new(FALSE, L"__PARAMETERS", nullptr);
+  return S_OK;
+}
+
 static BOOL ms_sysinfo_enum(WNs *ns, WObj *c, WEmit emit, void *context)
 {
   (void)ns;
@@ -6555,6 +6932,11 @@ static BOOL wmi_battery_enum(WNs *ns, WObj *c, WEmit emit, void *context)
       ? (ULONG)sps.BatteryLifePercent * 500u
       : 50000u;
   }
+  MimePowerThermal pt = {};
+  BOOL have_pt = query_power_telemetry(&pt);
+  ULONG voltage = (have_pt && pt.battery_voltage_mv)
+    ? pt.battery_voltage_mv
+    : 11400u;
   WObj *o = wo_spawn(c);
   put_bool(o, L"Active", TRUE);
   put_str(o, L"InstanceName", L"ACPI\\PNP0C0A\\1_0");
@@ -6568,7 +6950,7 @@ static BOOL wmi_battery_enum(WNs *ns, WObj *c, WEmit emit, void *context)
   put_int(o, L"ChargeRate", bs.Charging ? (LONGLONG)bs.Rate : 0);
   put_int(o, L"DischargeRate", bs.Discharging ? (LONGLONG)bs.Rate : 0);
   put_uint(o, L"Tag", bs.Tag ? bs.Tag : 1u);
-  put_uint(o, L"Voltage", 11400u);
+  put_uint(o, L"Voltage", voltage);
   BOOL more = emit(context, o);
   wo_free(o);
   return more;
@@ -6578,9 +6960,9 @@ static BOOL storage_predict_enum(WNs *ns, WObj *c, WEmit emit, void *context)
 {
   (void)ns;
   BOOL more = TRUE;
-  WCHAR used_pnp[16][256];
+  WCHAR used_pnp[26][256];
   UINT used_count = 0;
-  for (ULONG drive_idx = 0; drive_idx < 16 && more; drive_idx++) {
+  for (ULONG drive_idx = 0; drive_idx < 26 && more; drive_idx++) {
     WCHAR dev_path[32];
     _snwprintf(
       dev_path, RTL_NUMBER_OF(dev_path) - 1, L"\\\\.\\PHYSICALDRIVE%lu",
@@ -7156,10 +7538,10 @@ static BOOL msft_storage_disk_enum(
 {
   ULONG boot_disk = get_boot_disk_number();
   BOOL more = TRUE;
-  WCHAR used_pnp[16][256];
+  WCHAR used_pnp[26][256];
   UINT used_count = 0;
 
-  for (ULONG drive_idx = 0; drive_idx < 16 && more; drive_idx++) {
+  for (ULONG drive_idx = 0; drive_idx < 26 && more; drive_idx++) {
     WCHAR dev_path[32];
     _snwprintf(
       dev_path, RTL_NUMBER_OF(dev_path) - 1, L"\\\\.\\PHYSICALDRIVE%lu",
@@ -7393,6 +7775,441 @@ static BOOL msft_physdisk_enum(WNs *ns, WObj *c, WEmit emit, void *context)
   return msft_storage_disk_enum(c, TRUE, emit, context);
 }
 
+static BOOL sc2_firewall_enum(WNs *ns, WObj *c, WEmit emit, void *context)
+{
+  (void)c;
+  (void)emit;
+  (void)context;
+  if (!ns || !ns->path || _wcsicmp(ns->path, L"root\\SecurityCenter2") != 0) {
+    return TRUE;
+  }
+  return TRUE;
+}
+
+static BOOL get_current_user_sid(WCHAR *out, ULONG cap)
+{
+  if (!out || !cap) {
+    return FALSE;
+  }
+  out[0] = 0;
+  HANDLE tok = nullptr;
+  if (!NT_SUCCESS(NtOpenProcessToken(GetCurrentProcess(), 0x0008, &tok))) {
+    return FALSE;
+  }
+  BYTE buf[256] = {};
+  ULONG ret = 0;
+  BOOL ok = FALSE;
+  if (NT_SUCCESS(NtQueryInformationToken(tok, 1, buf, sizeof(buf), &ret)) &&
+      ret >= sizeof(PVOID)) {
+    const BYTE *sid = *(const BYTE *const *)buf;
+    if (sid) {
+      ok = format_sid_text(sid, 68, out, cap);
+    }
+  }
+  NtClose(tok);
+  return ok;
+}
+
+static BOOL emit_user_account(
+  WObj *c,
+  WEmit emit,
+  void *context,
+  const WCHAR *domain,
+  const WCHAR *name,
+  const WCHAR *desc,
+  const WCHAR *sid,
+  BOOL disabled
+)
+{
+  WObj *o = wo_spawn(c);
+  if (!o) {
+    return TRUE;
+  }
+  WCHAR caption[160];
+  _snwprintf(caption, RTL_NUMBER_OF(caption) - 1, L"%ls\\%ls", domain, name);
+  caption[RTL_NUMBER_OF(caption) - 1] = 0;
+  put_uint(o, L"AccountType", 512);
+  put_str(o, L"Caption", caption);
+  put_str(o, L"Description", desc);
+  put_bool(o, L"Disabled", disabled);
+  put_str(o, L"Domain", domain);
+  put_str(o, L"FullName", L"");
+  put_bool(o, L"LocalAccount", TRUE);
+  put_bool(o, L"Lockout", FALSE);
+  put_str(o, L"Name", name);
+  put_bool(o, L"PasswordChangeable", TRUE);
+  put_bool(o, L"PasswordExpires", FALSE);
+  put_bool(o, L"PasswordRequired", !disabled);
+  put_str(o, L"SID", sid);
+  put_uint(o, L"SIDType", 1);
+  put_str(o, L"Status", disabled ? L"Degraded" : L"OK");
+  BOOL more = emit(context, o);
+  wo_free(o);
+  return more;
+}
+
+static BOOL useraccount_enum(WNs *ns, WObj *c, WEmit emit, void *context)
+{
+  (void)ns;
+  WCHAR domain[64] = L"DESKTOP";
+  DWORD dlen = RTL_NUMBER_OF(domain);
+  if (!GetComputerNameW(domain, &dlen) || !domain[0]) {
+    wcscpy(domain, L"DESKTOP");
+  }
+  WCHAR cur_user[64] = L"User";
+  DWORD ulen = RTL_NUMBER_OF(cur_user);
+  if (!GetUserNameW(cur_user, &ulen) || !cur_user[0]) {
+    wcscpy(cur_user, L"User");
+  }
+  WCHAR cur_sid[128] = {};
+  WCHAR dom_sid[128] = L"S-1-5-21-1000000000-1000000000-1000000000";
+  if (get_current_user_sid(cur_sid, RTL_NUMBER_OF(cur_sid)) &&
+      _wcsnicmp(cur_sid, L"S-1-5-21-", 9) == 0) {
+    WCHAR *dash = wcsrchr(cur_sid, L'-');
+    if (dash && (SIZE_T)(dash - cur_sid) < RTL_NUMBER_OF(dom_sid)) {
+      SIZE_T n = (SIZE_T)(dash - cur_sid);
+      memcpy(dom_sid, cur_sid, n * sizeof(WCHAR));
+      dom_sid[n] = 0;
+    }
+  }
+  else {
+    _snwprintf(cur_sid, RTL_NUMBER_OF(cur_sid) - 1, L"%ls-1001", dom_sid);
+    cur_sid[RTL_NUMBER_OF(cur_sid) - 1] = 0;
+  }
+
+  static const struct {
+    const WCHAR *name;
+    const WCHAR *desc;
+    DWORD rid;
+  } k_builtin[] = {
+    {L"Administrator", L"Built-in account for administering the computer/domain", 500},
+    {L"DefaultAccount", L"A user account managed by the system.", 503},
+    {L"Guest", L"Built-in account for guest access to the computer/domain", 501},
+    {L"WDAGUtilityAccount", L"A user account managed and used by the system for Windows Defender Application Guard scenarios.", 504},
+  };
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(k_builtin); i++) {
+    WCHAR sid[144];
+    _snwprintf(sid, RTL_NUMBER_OF(sid) - 1, L"%ls-%lu", dom_sid, k_builtin[i].rid);
+    sid[RTL_NUMBER_OF(sid) - 1] = 0;
+    if (!emit_user_account(
+          c, emit, context, domain, k_builtin[i].name, k_builtin[i].desc, sid,
+          TRUE
+        )) {
+      return FALSE;
+    }
+  }
+  if (_wcsicmp(cur_user, L"Administrator") != 0 &&
+      _wcsicmp(cur_user, L"SYSTEM") != 0) {
+    if (!emit_user_account(
+          c, emit, context, domain, cur_user, L"", cur_sid, FALSE
+        )) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+static BOOL startupcmd_enum(WNs *ns, WObj *c, WEmit emit, void *context)
+{
+  (void)ns;
+  WCHAR domain[64] = L"DESKTOP";
+  DWORD dlen = RTL_NUMBER_OF(domain);
+  GetComputerNameW(domain, &dlen);
+  WCHAR cur_user[64] = L"User";
+  DWORD ulen = RTL_NUMBER_OF(cur_user);
+  GetUserNameW(cur_user, &ulen);
+  WCHAR cur_sid[128] = {};
+  get_current_user_sid(cur_sid, RTL_NUMBER_OF(cur_sid));
+  WCHAR user_qual[140];
+  _snwprintf(user_qual, RTL_NUMBER_OF(user_qual) - 1, L"%ls\\%ls", domain, cur_user);
+  user_qual[RTL_NUMBER_OF(user_qual) - 1] = 0;
+
+  static const struct {
+    HKEY root;
+    const WCHAR *subkey;
+    const WCHAR *loc;
+    BOOL per_user;
+  } k_locs[] = {
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+     L"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", FALSE},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+     L"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce", FALSE},
+    {HKEY_LOCAL_MACHINE,
+     L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+     L"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+     FALSE},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+     L"HKU\\.DEFAULT\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", TRUE},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+     L"HKU\\.DEFAULT\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+     TRUE},
+  };
+
+  for (SIZE_T i = 0; i < RTL_NUMBER_OF(k_locs); i++) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(k_locs[i].root, k_locs[i].subkey, 0, KEY_READ, &key)) {
+      continue;
+    }
+    for (DWORD idx = 0;; idx++) {
+      WCHAR vname[128] = {};
+      DWORD vname_n = RTL_NUMBER_OF(vname);
+      DWORD type = 0;
+      WCHAR val[512] = {};
+      DWORD val_sz = sizeof(val) - sizeof(WCHAR);
+      LONG err = RegEnumValueW(
+        key, idx, vname, &vname_n, nullptr, &type, (BYTE *)val, &val_sz
+      );
+      if (err != ERROR_SUCCESS) {
+        break;
+      }
+      if (type != REG_SZ && type != REG_EXPAND_SZ) {
+        continue;
+      }
+      val[val_sz / sizeof(WCHAR)] = 0;
+      WObj *o = wo_spawn(c);
+      if (!o) {
+        continue;
+      }
+      put_str(o, L"Name", vname);
+      put_str(o, L"Caption", vname);
+      put_str(o, L"Description", vname);
+      put_str(o, L"Command", val);
+      put_str(o, L"Location", k_locs[i].loc);
+      put_str(o, L"User", k_locs[i].per_user ? user_qual : L"Public");
+      if (k_locs[i].per_user && cur_sid[0]) {
+        put_str(o, L"UserSID", cur_sid);
+      }
+      BOOL more = emit(context, o);
+      wo_free(o);
+      if (!more) {
+        RegCloseKey(key);
+        return FALSE;
+      }
+    }
+    RegCloseKey(key);
+  }
+  return TRUE;
+}
+
+static void format_qfe_date(DWORD unix_sec, WCHAR *out, SIZE_T cap)
+{
+  FILETIME ft = {};
+  if (unix_sec) {
+    LONGLONG t = ((LONGLONG)unix_sec + 11644473600LL) * 10000000LL;
+    ft.dwLowDateTime = (DWORD)t;
+    ft.dwHighDateTime = (DWORD)(t >> 32);
+  }
+  else {
+    GetSystemTimeAsFileTime(&ft);
+  }
+  SYSTEMTIME st = {};
+  FileTimeToSystemTime(&ft, &st);
+  _snwprintf(out, cap - 1, L"%u/%u/%04u", st.wMonth, st.wDay, st.wYear);
+  out[cap - 1] = 0;
+}
+
+static BOOL emit_qfe(
+  WObj *c,
+  WEmit emit,
+  void *context,
+  const WCHAR *cs_name,
+  const WCHAR *kb,
+  const WCHAR *desc,
+  const WCHAR *installed_on
+)
+{
+  WObj *o = wo_spawn(c);
+  if (!o) {
+    return TRUE;
+  }
+  put_str(o, L"CSName", cs_name);
+  put_str(o, L"Caption", L"https://support.microsoft.com/");
+  put_str(o, L"Description", desc);
+  put_str(o, L"FixComments", L"");
+  put_str(o, L"HotFixID", kb);
+  put_str(o, L"InstalledBy", L"NT AUTHORITY\\SYSTEM");
+  put_str(o, L"InstalledOn", installed_on);
+  put_str(o, L"Name", kb);
+  put_str(o, L"ServicePackInEffect", L"");
+  BOOL more = emit(context, o);
+  wo_free(o);
+  return more;
+}
+
+static BOOL qfe_enum(WNs *ns, WObj *c, WEmit emit, void *context)
+{
+  (void)ns;
+  WCHAR cs_name[64] = L"DESKTOP";
+  DWORD clen = RTL_NUMBER_OF(cs_name);
+  GetComputerNameW(cs_name, &clen);
+
+  DWORD install_date = 0;
+  HKEY cv = nullptr;
+  if (!RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0, KEY_READ, &cv
+      )) {
+    DWORD sz = sizeof(install_date);
+    RegQueryValueExW(
+      cv, L"InstallDate", nullptr, nullptr, (BYTE *)&install_date, &sz
+    );
+    RegCloseKey(cv);
+  }
+  WCHAR date_str[32] = {};
+  format_qfe_date(install_date, date_str, RTL_NUMBER_OF(date_str));
+
+  UINT emitted = 0;
+  HKEY pkg_key = nullptr;
+  if (!RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages",
+        0, KEY_READ, &pkg_key
+      )) {
+    WCHAR seen[16][16] = {};
+    UINT seen_cnt = 0;
+    for (DWORD i = 0; seen_cnt < 16; i++) {
+      WCHAR sub[256] = {};
+      DWORD sub_n = RTL_NUMBER_OF(sub);
+      if (RegEnumKeyExW(
+            pkg_key, i, sub, &sub_n, nullptr, nullptr, nullptr, nullptr
+          )) {
+        break;
+      }
+      const WCHAR *kb = wcsstr(sub, L"KB");
+      if (!kb) {
+        continue;
+      }
+      WCHAR id[16] = {};
+      SIZE_T k = 0;
+      id[k++] = L'K';
+      id[k++] = L'B';
+      for (const WCHAR *p = kb + 2;
+           *p >= L'0' && *p <= L'9' && k + 1 < RTL_NUMBER_OF(id); p++) {
+        id[k++] = *p;
+      }
+      if (k < 6) {
+        continue;
+      }
+      BOOL dup = FALSE;
+      for (UINT j = 0; j < seen_cnt; j++) {
+        if (_wcsicmp(seen[j], id) == 0) {
+          dup = TRUE;
+          break;
+        }
+      }
+      if (dup) {
+        continue;
+      }
+      wcscpy(seen[seen_cnt++], id);
+      emitted++;
+      if (!emit_qfe(c, emit, context, cs_name, id, L"Security Update", date_str)) {
+        RegCloseKey(pkg_key);
+        return FALSE;
+      }
+    }
+    RegCloseKey(pkg_key);
+  }
+  if (!emitted) {
+    if (!emit_qfe(
+          c, emit, context, cs_name, L"KB5054156", L"Update", date_str
+        )) {
+      return FALSE;
+    }
+    if (!emit_qfe(
+          c, emit, context, cs_name, L"KB5062553", L"Security Update", date_str
+        )) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+static BOOL defender_service_running(void)
+{
+  SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+  if (!scm) {
+    return TRUE;
+  }
+  BOOL running = TRUE;
+  SC_HANDLE svc = OpenServiceW(scm, L"WinDefend", SERVICE_QUERY_STATUS);
+  if (svc) {
+    SERVICE_STATUS st = {};
+    if (QueryServiceStatus(svc, &st)) {
+      running = st.dwCurrentState == SERVICE_RUNNING;
+    }
+    CloseServiceHandle(svc);
+  }
+  CloseServiceHandle(scm);
+  return running;
+}
+
+static BOOL mp_computer_status_enum(WNs *ns, WObj *c, WEmit emit, void *context)
+{
+  if (!ns || !ns->path ||
+      _wcsicmp(ns->path, L"root\\Microsoft\\Windows\\Defender") != 0) {
+    return TRUE;
+  }
+  WObj *o = wo_spawn(c);
+  if (!o) {
+    return TRUE;
+  }
+  BOOL active = defender_service_running();
+  FILETIME sig_ft = {};
+  defender_signature_time(&sig_ft);
+  FILETIME now = {};
+  GetSystemTimeAsFileTime(&now);
+  ULONGLONG now64 = ((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime;
+  ULONGLONG sig64 =
+    ((ULONGLONG)sig_ft.dwHighDateTime << 32) | sig_ft.dwLowDateTime;
+  DWORD sig_age =
+    now64 > sig64 ? (DWORD)((now64 - sig64) / 864000000000ULL) : 0;
+  WCHAR comp_id[64] = L"00000000-0000-0000-0000-000000000000";
+  HKEY ck = nullptr;
+  if (!RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Cryptography", 0, KEY_READ,
+        &ck
+      )) {
+    DWORD sz = sizeof(comp_id) - sizeof(WCHAR);
+    DWORD type = 0;
+    if (!RegQueryValueExW(
+          ck, L"MachineGuid", nullptr, &type, (BYTE *)comp_id, &sz
+        ) &&
+        type == REG_SZ) {
+      comp_id[sz / sizeof(WCHAR)] = 0;
+    }
+    RegCloseKey(ck);
+  }
+  put_str(o, L"AMEngineVersion", L"1.1.24090.11");
+  put_str(o, L"AMProductVersion", L"4.18.24090.11");
+  put_str(o, L"AMRunningMode", L"Normal");
+  put_bool(o, L"AMServiceEnabled", active);
+  put_str(o, L"AMServiceVersion", L"4.18.24090.11");
+  put_bool(o, L"AntispywareEnabled", active);
+  put_uint(o, L"AntispywareSignatureAge", sig_age);
+  put_datetime(o, L"AntispywareSignatureLastUpdated", &sig_ft);
+  put_str(o, L"AntispywareSignatureVersion", L"1.421.112.0");
+  put_bool(o, L"AntivirusEnabled", active);
+  put_uint(o, L"AntivirusSignatureAge", sig_age);
+  put_datetime(o, L"AntivirusSignatureLastUpdated", &sig_ft);
+  put_str(o, L"AntivirusSignatureVersion", L"1.421.112.0");
+  put_bool(o, L"BehaviorMonitorEnabled", active);
+  put_str(o, L"ComputerID", comp_id);
+  put_uint(o, L"ComputerState", 0);
+  put_bool(o, L"DefenderSignaturesOutOfDate", FALSE);
+  put_bool(o, L"IoavProtectionEnabled", active);
+  put_bool(o, L"IsTamperProtected", TRUE);
+  put_bool(o, L"IsVirtualMachine", FALSE);
+  put_bool(o, L"NISEnabled", active);
+  put_str(o, L"NISEngineVersion", L"1.1.24090.11");
+  put_str(o, L"NISSignatureVersion", L"1.421.112.0");
+  put_bool(o, L"OnAccessProtectionEnabled", active);
+  put_bool(o, L"RealTimeProtectionEnabled", active);
+  put_str(o, L"TamperProtectionSource", L"UI");
+  BOOL more = emit(context, o);
+  wo_free(o);
+  return more;
+}
+
 static const Native NATIVES[] = {
   {L"Win32_OperatingSystem", os_enum, nullptr},
   {L"Win32_ComputerSystem", computer_enum, nullptr},
@@ -7432,6 +8249,9 @@ static const Native NATIVES[] = {
   {L"MSAcpi_ThermalZoneTemperature", thermal_enum, nullptr},
   {L"WmiMonitorID", monitor_id_enum, nullptr},
   {L"WmiMonitorBasicDisplayParams", monitor_basic_enum, nullptr},
+  {L"WmiMonitorBrightness", monitor_brightness_enum, nullptr},
+  {L"WmiMonitorBrightnessMethods", monitor_brightness_methods_enum,
+   monitor_brightness_method},
   {L"MS_SystemInformation", ms_sysinfo_enum, nullptr},
   {L"BatteryStatus", wmi_battery_enum, nullptr},
   {L"MSStorageDriver_FailurePredictStatus", storage_predict_enum, nullptr},
@@ -7444,6 +8264,11 @@ static const Native NATIVES[] = {
   {L"SoftwareLicensingProduct", sl_product_enum, nullptr},
   {L"AntiVirusProduct", sc2_defender_enum, nullptr},
   {L"AntiSpywareProduct", sc2_defender_enum, nullptr},
+  {L"FirewallProduct", sc2_firewall_enum, nullptr},
+  {L"Win32_UserAccount", useraccount_enum, nullptr},
+  {L"Win32_StartupCommand", startupcmd_enum, nullptr},
+  {L"Win32_QuickFixEngineering", qfe_enum, nullptr},
+  {L"MSFT_MpComputerStatus", mp_computer_status_enum, nullptr},
 };
 
 static const Native *find_native(const WCHAR *name)

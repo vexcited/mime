@@ -178,9 +178,9 @@ static void patch_field(BUF *b, ULONG at, ULONG length, ULONG offset)
 
 static void put_version(BUF *b)
 {
-    put8(b, 10);
-    put8(b, 0);
-    put16(b, 26100);
+    put8(b, MIME_NT_MAJOR_VERSION);
+    put8(b, MIME_NT_MINOR_VERSION);
+    put16(b, MIME_NT_BUILD_NUMBER);
     put8(b, 0);
     put8(b, 0);
     put8(b, 0);

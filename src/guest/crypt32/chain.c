@@ -906,110 +906,469 @@ static BOOL dns_matches(LPCWSTR pattern, LPCWSTR host)
     return !_wcsicmp(pattern, host);
 }
 
+static BOOL parse_ipv4(LPCWSTR s, BYTE out[4])
+{
+  DWORD val = 0;
+  int parts = 0;
+  int digits = 0;
+  for (;; s++) {
+    if (*s >= L'0' && *s <= L'9') {
+      if (digits && !val) {
+        return FALSE;
+      }
+      val = val * 10u + (DWORD)(*s - L'0');
+      if (val > 255u) {
+        return FALSE;
+      }
+      digits++;
+    }
+    else if (*s == L'.' || *s == 0) {
+      if (!digits || parts >= 4) {
+        return FALSE;
+      }
+      out[parts++] = (BYTE)val;
+      if (*s == 0) {
+        return parts == 4;
+      }
+      val = 0;
+      digits = 0;
+    }
+    else {
+      return FALSE;
+    }
+  }
+}
+
+static BOOL parse_ipv6(LPCWSTR s, BYTE out[16])
+{
+  WCHAR buf[64];
+  SIZE_T len = wcslen(s);
+  if (len >= 2 && s[0] == L'[' && s[len - 1] == L']') {
+    s++;
+    len -= 2;
+  }
+  if (!len || len >= RTL_NUMBER_OF(buf)) {
+    return FALSE;
+  }
+  memcpy(buf, s, len * sizeof(WCHAR));
+  buf[len] = 0;
+
+  WORD groups[8] = {0};
+  int count = 0;
+  int compress = -1;
+  LPCWSTR p = buf;
+  if (p[0] == L':') {
+    if (p[1] != L':') {
+      return FALSE;
+    }
+    compress = 0;
+    p += 2;
+  }
+  while (*p) {
+    if (count >= 8) {
+      return FALSE;
+    }
+    if (wcschr(p, L'.')) {
+      BYTE v4[4];
+      if (count > 6 || !parse_ipv4(p, v4)) {
+        return FALSE;
+      }
+      groups[count++] = (WORD)(((WORD)v4[0] << 8) | v4[1]);
+      groups[count++] = (WORD)(((WORD)v4[2] << 8) | v4[3]);
+      break;
+    }
+    DWORD val = 0;
+    int digits = 0;
+    while (*p && *p != L':') {
+      DWORD d = 0;
+      if (*p >= L'0' && *p <= L'9') {
+        d = (DWORD)(*p - L'0');
+      }
+      else if (*p >= L'a' && *p <= L'f') {
+        d = (DWORD)(*p - L'a' + 10);
+      }
+      else if (*p >= L'A' && *p <= L'F') {
+        d = (DWORD)(*p - L'A' + 10);
+      }
+      else {
+        return FALSE;
+      }
+      if (++digits > 4) {
+        return FALSE;
+      }
+      val = (val << 4) | d;
+      p++;
+    }
+    if (!digits) {
+      return FALSE;
+    }
+    groups[count++] = (WORD)val;
+    if (*p == L':') {
+      p++;
+      if (*p == L':') {
+        if (compress >= 0) {
+          return FALSE;
+        }
+        compress = count;
+        p++;
+      }
+      else if (!*p) {
+        return FALSE;
+      }
+    }
+  }
+  if (compress >= 0) {
+    if (count >= 8) {
+      return FALSE;
+    }
+    int tail = count - compress;
+    int shift = 8 - count;
+    for (int i = tail - 1; i >= 0; i--) {
+      groups[compress + shift + i] = groups[compress + i];
+    }
+    for (int i = 0; i < shift; i++) {
+      groups[compress + i] = 0;
+    }
+  }
+  else if (count != 8) {
+    return FALSE;
+  }
+  for (int i = 0; i < 8; i++) {
+    out[i * 2] = (BYTE)(groups[i] >> 8);
+    out[i * 2 + 1] = (BYTE)groups[i];
+  }
+  return TRUE;
+}
+
 static BOOL server_name_matches(PCCERT_CONTEXT cert, LPCWSTR host)
 {
-    const CERT_INFO *info = cert->pCertInfo;
-    PCERT_EXTENSION ext = CertFindExtension(szOID_SUBJECT_ALT_NAME2, info->cExtension, info->rgExtension);
-    BOOL had_dns = FALSE, found = FALSE;
-    if (ext) {
-        DWORD size;
-        CERT_ALT_NAME_INFO *names = CrDecodeAlloc(X509_ALTERNATE_NAME, ext->Value.pbData, ext->Value.cbData, 0, &size);
-        for (DWORD i = 0; names && i < names->cAltEntry && !found; i++)
-            if (names->rgAltEntry[i].dwAltNameChoice == CERT_ALT_NAME_DNS_NAME) {
-                had_dns = TRUE;
-                found = dns_matches(names->rgAltEntry[i].pwszDNSName, host);
-            }
-        CrFree(names);
+  BYTE ip[16];
+  DWORD ip_len = 0;
+  if (parse_ipv4(host, ip)) {
+    ip_len = 4;
+  }
+  else if (parse_ipv6(host, ip)) {
+    ip_len = 16;
+  }
+
+  const CERT_INFO *info = cert->pCertInfo;
+  PCERT_EXTENSION ext = CertFindExtension(
+    szOID_SUBJECT_ALT_NAME2, info->cExtension, info->rgExtension
+  );
+  BOOL had_san = FALSE;
+  BOOL found = FALSE;
+  if (ext) {
+    DWORD size = 0;
+    CERT_ALT_NAME_INFO *names = CrDecodeAlloc(
+      X509_ALTERNATE_NAME, ext->Value.pbData, ext->Value.cbData, 0, &size
+    );
+    for (DWORD i = 0; names && i < names->cAltEntry && !found; i++) {
+      DWORD choice = names->rgAltEntry[i].dwAltNameChoice;
+      if (choice == CERT_ALT_NAME_DNS_NAME) {
+        had_san = TRUE;
+        if (!ip_len) {
+          found = dns_matches(names->rgAltEntry[i].pwszDNSName, host);
+        }
+      }
+      else if (choice == CERT_ALT_NAME_IP_ADDRESS) {
+        had_san = TRUE;
+        if (ip_len && names->rgAltEntry[i].IPAddress.cbData == ip_len &&
+            names->rgAltEntry[i].IPAddress.pbData &&
+            !memcmp(names->rgAltEntry[i].IPAddress.pbData, ip, ip_len)) {
+          found = TRUE;
+        }
+      }
     }
-    if (found || had_dns)
-        return found;
-    DWORD n = CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, 0, szOID_COMMON_NAME, nullptr, 0);
-    WCHAR *cn = CrAlloc(n * sizeof(WCHAR));
-    if (!cn)
-        return FALSE;
-    CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, 0, szOID_COMMON_NAME, cn, n);
-    found = cn[0] && dns_matches(cn, host);
-    CrFree(cn);
+    CrFree(names);
+  }
+  if (found || had_san) {
     return found;
+  }
+  DWORD n = CertGetNameStringW(
+    cert, CERT_NAME_ATTR_TYPE, 0, szOID_COMMON_NAME, nullptr, 0
+  );
+  WCHAR *cn = CrAlloc(n * sizeof(WCHAR));
+  if (!cn) {
+    return FALSE;
+  }
+  CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, 0, szOID_COMMON_NAME, cn, n);
+  found = cn[0] && (ip_len ? !_wcsicmp(cn, host) : dns_matches(cn, host));
+  CrFree(cn);
+  return found;
 }
 
-/*
- * whether the chain ends in a Microsoft program root, a certificate the system trusts for its own code, known by its
- * SHA-1 hash. these are the five the Windows root store keeps: Microsoft Root Authority, Microsoft Authenticode Root
- * Authority, Microsoft Root Certificate Authority and its 2010 and 2011 successors. test roots and the program's key
- * lists are not checked.
- */
+typedef struct AUTHENTICODE_EXTRA_PARA {
+  DWORD cbSize;
+  DWORD dwRegPolicySettings;
+  void *pSignerInfo;
+} AUTHENTICODE_EXTRA_PARA;
+
+typedef struct AUTHENTICODE_EXTRA_STATUS {
+  DWORD cbSize;
+  BOOL fCommercial;
+} AUTHENTICODE_EXTRA_STATUS;
+
+#define WTPF_OFFLINEOK_IND_ 0x00000008u
+#define WTPF_OFFLINEOK_COM_ 0x00000010u
+#define WTPF_TRUSTTEST_ 0x00000020u
+#define WTPF_TESTCANBEVALID_ 0x00000080u
+#define WTPF_IGNOREEXPIRATION_ 0x00000100u
+#define WTPF_IGNOREREVOKATION_ 0x00000200u
+
+static BOOL cert_has_explicit_usage(
+  PCCERT_CONTEXT cert,
+  const CERT_USAGE_MATCH *usage
+)
+{
+  const CERT_INFO *info = cert->pCertInfo;
+  PCERT_EXTENSION ext = CertFindExtension(
+    szOID_ENHANCED_KEY_USAGE, info->cExtension, info->rgExtension
+  );
+  if (ext && usages_allow(ext->Value.pbData, ext->Value.cbData, usage)) {
+    return TRUE;
+  }
+  DWORD size = 0;
+  BYTE *prop = usage_property(cert, CERT_ENHKEY_USAGE_PROP_ID, &size);
+  BOOL ok = prop && usages_allow(prop, size, usage);
+  CrFree(prop);
+  return ok;
+}
+
+static DWORD apply_reg_policy_flags(DWORD flags, DWORD reg)
+{
+  if (reg & WTPF_IGNOREEXPIRATION_) {
+    flags |= CERT_CHAIN_POLICY_IGNORE_NOT_TIME_VALID_FLAG |
+             CERT_CHAIN_POLICY_IGNORE_NOT_TIME_NESTED_FLAG;
+  }
+  if (reg & (WTPF_IGNOREREVOKATION_ | WTPF_OFFLINEOK_IND_ |
+             WTPF_OFFLINEOK_COM_)) {
+    flags |= CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS;
+  }
+  if (reg & WTPF_TRUSTTEST_) {
+    flags |= CERT_CHAIN_POLICY_TRUST_TESTROOT_FLAG;
+  }
+  if (reg & WTPF_TESTCANBEVALID_) {
+    flags |= CERT_CHAIN_POLICY_ALLOW_TESTROOT_FLAG;
+  }
+  return flags;
+}
+
+static DWORD check_chain_usages(
+  PCCERT_CHAIN_CONTEXT chain,
+  const CERT_USAGE_MATCH *usage,
+  BOOL require_leaf_explicit,
+  LONG *chain_index,
+  LONG *element_index
+)
+{
+  if (!chain->cChain || !chain->rgpChain[0]->cElement) {
+    return 0;
+  }
+  const CERT_SIMPLE_CHAIN *simple = chain->rgpChain[0];
+  for (DWORD e = 0; e < simple->cElement; e++) {
+    PCCERT_CONTEXT cert = simple->rgpElement[e]->pCertContext;
+    if (!CrUsageAllowed(cert, usage) ||
+        (e == 0 && require_leaf_explicit &&
+         !cert_has_explicit_usage(cert, usage))) {
+      *chain_index = 0;
+      *element_index = (LONG)e;
+      return CERT_E_WRONG_USAGE;
+    }
+  }
+  return 0;
+}
+
+static BOOL cert_in_ntauth(PCCERT_CONTEXT cert)
+{
+  static const DWORD locs[2] = {
+    CERT_SYSTEM_STORE_LOCAL_MACHINE_ENTERPRISE,
+    CERT_SYSTEM_STORE_LOCAL_MACHINE,
+  };
+  for (DWORD i = 0; i < RTL_NUMBER_OF(locs); i++) {
+    HCERTSTORE store = open_system(locs[i], L"NTAuth");
+    if (!store) {
+      continue;
+    }
+    BOOL ok = store_has(store, cert);
+    CertCloseStore(store, 0);
+    if (ok) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
 static BOOL microsoft_root(PCCERT_CHAIN_CONTEXT chain)
 {
-    static const BYTE roots[][20] = {
-        {0xA4, 0x34, 0x89, 0x15, 0x9A, 0x52, 0x0F, 0x0D, 0x93, 0xD0, 0x32, 0xCC, 0xAF, 0x37, 0xE7, 0xFE, 0x20, 0xA8, 0xB4, 0x19},
-        {0x7F, 0x88, 0xCD, 0x72, 0x23, 0xF3, 0xC8, 0x13, 0x81, 0x8C, 0x99, 0x46, 0x14, 0xA8, 0x9C, 0x99, 0xFA, 0x3B, 0x52, 0x47},
-        {0xCD, 0xD4, 0xEE, 0xAE, 0x60, 0x00, 0xAC, 0x7F, 0x40, 0xC3, 0x80, 0x2C, 0x17, 0x1E, 0x30, 0x14, 0x80, 0x30, 0xC0, 0x72},
-        {0x3B, 0x1E, 0xFD, 0x3A, 0x66, 0xEA, 0x28, 0xB1, 0x66, 0x97, 0x39, 0x47, 0x03, 0xA7, 0x2C, 0xA3, 0x40, 0xA0, 0x5B, 0xD5},
-        {0x8F, 0x43, 0x28, 0x8A, 0xD2, 0x72, 0xF3, 0x10, 0x3B, 0x6F, 0xB1, 0x42, 0x84, 0x85, 0xEA, 0x30, 0x14, 0xC0, 0xBC, 0xFE},
-    };
-    if (!chain->cChain || !chain->rgpChain[0]->cElement)
-        return FALSE;
-    const CERT_SIMPLE_CHAIN *simple = chain->rgpChain[0];
-    PCCERT_CONTEXT root = simple->rgpElement[simple->cElement - 1]->pCertContext;
-    BYTE hash[20];
-    DWORD size = sizeof(hash);
-    if (!CryptHashCertificate(0, CALG_SHA1, 0, root->pbCertEncoded, root->cbCertEncoded, hash, &size))
-        return FALSE;
-    for (DWORD i = 0; i < RTL_NUMBER_OF(roots); i++)
-        if (!memcmp(hash, roots[i], sizeof(hash)))
-            return TRUE;
+  static const BYTE roots[][20] = {
+    {0xA4, 0x34, 0x89, 0x15, 0x9A, 0x52, 0x0F, 0x0D, 0x93, 0xD0,
+     0x32, 0xCC, 0xAF, 0x37, 0xE7, 0xFE, 0x20, 0xA8, 0xB4, 0x19},
+    {0x7F, 0x88, 0xCD, 0x72, 0x23, 0xF3, 0xC8, 0x13, 0x81, 0x8C,
+     0x99, 0x46, 0x14, 0xA8, 0x9C, 0x99, 0xFA, 0x3B, 0x52, 0x47},
+    {0xCD, 0xD4, 0xEE, 0xAE, 0x60, 0x00, 0xAC, 0x7F, 0x40, 0xC3,
+     0x80, 0x2C, 0x17, 0x1E, 0x30, 0x14, 0x80, 0x30, 0xC0, 0x72},
+    {0x3B, 0x1E, 0xFD, 0x3A, 0x66, 0xEA, 0x28, 0xB1, 0x66, 0x97,
+     0x39, 0x47, 0x03, 0xA7, 0x2C, 0xA3, 0x40, 0xA0, 0x5B, 0xD5},
+    {0x8F, 0x43, 0x28, 0x8A, 0xD2, 0x72, 0xF3, 0x10, 0x3B, 0x6F,
+     0xB1, 0x42, 0x84, 0x85, 0xEA, 0x30, 0x14, 0xC0, 0xBC, 0xFE},
+  };
+  if (!chain->cChain || !chain->rgpChain[0]->cElement) {
     return FALSE;
+  }
+  const CERT_SIMPLE_CHAIN *simple = chain->rgpChain[0];
+  PCCERT_CONTEXT root = simple->rgpElement[simple->cElement - 1]->pCertContext;
+  BYTE hash[20];
+  DWORD size = sizeof(hash);
+  if (!CryptHashCertificate(
+        0, CALG_SHA1, 0, root->pbCertEncoded, root->cbCertEncoded, hash, &size
+      )) {
+    return FALSE;
+  }
+  for (DWORD i = 0; i < RTL_NUMBER_OF(roots); i++) {
+    if (!memcmp(hash, roots[i], sizeof(hash))) {
+      return TRUE;
+    }
+  }
+  return FALSE;
 }
 
-BOOL WINAPI CertVerifyCertificateChainPolicy(LPCSTR pszPolicyOID, PCCERT_CHAIN_CONTEXT pChainContext,
-                                             PCERT_CHAIN_POLICY_PARA pPolicyPara,
-                                             PCERT_CHAIN_POLICY_STATUS pPolicyStatus)
+BOOL WINAPI CertVerifyCertificateChainPolicy(
+  LPCSTR pszPolicyOID,
+  PCCERT_CHAIN_CONTEXT pChainContext,
+  PCERT_CHAIN_POLICY_PARA pPolicyPara,
+  PCERT_CHAIN_POLICY_STATUS pPolicyStatus
+)
 {
-    if (!pChainContext || !pPolicyStatus || pPolicyStatus->cbSize < FIELD_OFFSET(CERT_CHAIN_POLICY_STATUS,
-                                                                                   pvExtraPolicyStatus))
-        return CrFail(E_INVALIDARG);
-    ULONG_PTR policy = (ULONG_PTR)pszPolicyOID;
-    if (!IS_INTRESOURCE(pszPolicyOID) || !policy || policy > 9)
-        return CrFail(ERROR_FILE_NOT_FOUND);
-    DWORD flags = pPolicyPara ? pPolicyPara->dwFlags : 0;
-    LONG chain_index = -1, element_index = -1;
-    DWORD error = 0;
-    if (policy == 4 || policy == 9) {
-        const SSL_EXTRA_CERT_CHAIN_POLICY_PARA *ssl = pPolicyPara ? pPolicyPara->pvExtraPolicyPara : nullptr;
-        DWORD checks = ssl ? ssl->fdwChecks : 0;
-        if (checks & SECURITY_FLAG_IGNORE_UNKNOWN_CA)
-            flags |= CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG;
-        if (checks & SECURITY_FLAG_IGNORE_CERT_DATE_INVALID)
-            flags |= CERT_CHAIN_POLICY_IGNORE_NOT_TIME_VALID_FLAG;
-        if (checks & SECURITY_FLAG_IGNORE_WRONG_USAGE)
-            flags |= CERT_CHAIN_POLICY_IGNORE_WRONG_USAGE_FLAG;
-        if (checks & SECURITY_FLAG_IGNORE_REVOCATION)
-            flags |= SSL_IGNORE_REVOCATION;
-        error = base_policy(pChainContext, flags, &chain_index, &element_index);
-        if (!error && ssl && ssl->pwszServerName && ssl->pwszServerName[0] &&
-            ssl->dwAuthType != AUTHTYPE_CLIENT && !(checks & SECURITY_FLAG_IGNORE_CERT_CN_INVALID) &&
-            pChainContext->cChain && pChainContext->rgpChain[0]->cElement &&
-            !server_name_matches(pChainContext->rgpChain[0]->rgpElement[0]->pCertContext, ssl->pwszServerName)) {
-            error = CERT_E_CN_NO_MATCH;
-            chain_index = 0;
-            element_index = 0;
-        }
-    } else if (policy == 5) {
-        if (first_error(pChainContext, CERT_TRUST_INVALID_BASIC_CONSTRAINTS, &chain_index, &element_index))
-            error = TRUST_E_BASIC_CONSTRAINTS;
-    } else {
-        error = base_policy(pChainContext, flags, &chain_index, &element_index);
-        if (!error && policy == 7 && !microsoft_root(pChainContext)) {
-            error = CERT_E_UNTRUSTEDROOT;
-            chain_index = 0;
-            element_index = pChainContext->cChain ? (LONG)pChainContext->rgpChain[0]->cElement - 1 : 0;
-        }
+  if (!pChainContext || !pPolicyStatus ||
+      pPolicyStatus->cbSize <
+        FIELD_OFFSET(CERT_CHAIN_POLICY_STATUS, pvExtraPolicyStatus)) {
+    return CrFail(E_INVALIDARG);
+  }
+  ULONG_PTR policy = (ULONG_PTR)pszPolicyOID;
+  if (!IS_INTRESOURCE(pszPolicyOID) || !policy || policy > 9) {
+    return CrFail(ERROR_FILE_NOT_FOUND);
+  }
+  DWORD flags = pPolicyPara ? pPolicyPara->dwFlags : 0;
+  LONG chain_index = -1;
+  LONG element_index = -1;
+  DWORD error = 0;
+  if (policy == 4 || policy == 9) {
+    const SSL_EXTRA_CERT_CHAIN_POLICY_PARA *ssl =
+      pPolicyPara ? pPolicyPara->pvExtraPolicyPara : nullptr;
+    DWORD checks = ssl ? ssl->fdwChecks : 0;
+    if (checks & SECURITY_FLAG_IGNORE_UNKNOWN_CA) {
+      flags |= CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG;
     }
-    pPolicyStatus->dwError = error;
-    pPolicyStatus->lChainIndex = error ? chain_index : -1;
-    pPolicyStatus->lElementIndex = error ? element_index : -1;
-    return TRUE;
+    if (checks & SECURITY_FLAG_IGNORE_CERT_DATE_INVALID) {
+      flags |= CERT_CHAIN_POLICY_IGNORE_NOT_TIME_VALID_FLAG;
+    }
+    if (checks & SECURITY_FLAG_IGNORE_WRONG_USAGE) {
+      flags |= CERT_CHAIN_POLICY_IGNORE_WRONG_USAGE_FLAG;
+    }
+    if (checks & SECURITY_FLAG_IGNORE_REVOCATION) {
+      flags |= SSL_IGNORE_REVOCATION;
+    }
+    error = base_policy(pChainContext, flags, &chain_index, &element_index);
+    if (!error && ssl && ssl->pwszServerName && ssl->pwszServerName[0] &&
+        ssl->dwAuthType != AUTHTYPE_CLIENT &&
+        !(checks & SECURITY_FLAG_IGNORE_CERT_CN_INVALID) &&
+        pChainContext->cChain && pChainContext->rgpChain[0]->cElement &&
+        !server_name_matches(
+          pChainContext->rgpChain[0]->rgpElement[0]->pCertContext,
+          ssl->pwszServerName
+        )) {
+      error = CERT_E_CN_NO_MATCH;
+      chain_index = 0;
+      element_index = 0;
+    }
+  }
+  else if (policy == 2 || policy == 3) {
+    const AUTHENTICODE_EXTRA_PARA *extra =
+      pPolicyPara ? pPolicyPara->pvExtraPolicyPara : nullptr;
+    DWORD reg = (extra && extra->cbSize >= sizeof(DWORD) * 2)
+                  ? extra->dwRegPolicySettings
+                  : 0;
+    flags = apply_reg_policy_flags(flags, reg);
+    error = base_policy(pChainContext, flags, &chain_index, &element_index);
+    if (error == (DWORD)CRYPT_E_REVOKED && (reg & WTPF_IGNOREREVOKATION_)) {
+      error = 0;
+    }
+    if (!error && !(flags & CERT_CHAIN_POLICY_IGNORE_WRONG_USAGE_FLAG)) {
+      if (policy == 2) {
+        static LPSTR code_ekus[] = {
+          "1.3.6.1.5.5.7.3.3",
+          "1.3.6.1.4.1.311.2.1.21",
+          "1.3.6.1.4.1.311.2.1.22",
+        };
+        CERT_USAGE_MATCH match = {
+          USAGE_MATCH_TYPE_OR, {RTL_NUMBER_OF(code_ekus), code_ekus}
+        };
+        error = check_chain_usages(
+          pChainContext, &match, FALSE, &chain_index, &element_index
+        );
+      }
+      else {
+        static LPSTR ts_ekus[] = {
+          "1.3.6.1.5.5.7.3.8",
+          "1.3.6.1.4.1.311.10.3.2",
+        };
+        CERT_USAGE_MATCH match = {
+          USAGE_MATCH_TYPE_OR, {RTL_NUMBER_OF(ts_ekus), ts_ekus}
+        };
+        error = check_chain_usages(
+          pChainContext, &match, TRUE, &chain_index, &element_index
+        );
+      }
+    }
+    if (policy == 2 && pPolicyStatus->cbSize >= sizeof(CERT_CHAIN_POLICY_STATUS) &&
+        pPolicyStatus->pvExtraPolicyStatus) {
+      AUTHENTICODE_EXTRA_STATUS *st = pPolicyStatus->pvExtraPolicyStatus;
+      if (st->cbSize >= sizeof(*st)) {
+        static LPSTR comm_eku[] = {"1.3.6.1.4.1.311.2.1.22"};
+        CERT_USAGE_MATCH comm = {USAGE_MATCH_TYPE_OR, {1, comm_eku}};
+        st->fCommercial =
+          pChainContext->cChain && pChainContext->rgpChain[0]->cElement &&
+          cert_has_explicit_usage(
+            pChainContext->rgpChain[0]->rgpElement[0]->pCertContext, &comm
+          );
+      }
+    }
+  }
+  else if (policy == 5) {
+    if (first_error(
+          pChainContext, CERT_TRUST_INVALID_BASIC_CONSTRAINTS,
+          &chain_index, &element_index
+        )) {
+      error = TRUST_E_BASIC_CONSTRAINTS;
+    }
+  }
+  else if (policy == 6) {
+    error = base_policy(pChainContext, flags, &chain_index, &element_index);
+    if (!error && !(flags & CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG) &&
+        pChainContext->cChain && pChainContext->rgpChain[0]->cElement) {
+      const CERT_SIMPLE_CHAIN *simple = pChainContext->rgpChain[0];
+      DWORD ca_idx = simple->cElement > 1 ? 1u : 0u;
+      if (!cert_in_ntauth(simple->rgpElement[ca_idx]->pCertContext)) {
+        error = CERT_E_UNTRUSTEDCA;
+        chain_index = 0;
+        element_index = (LONG)ca_idx;
+      }
+    }
+  }
+  else {
+    error = base_policy(pChainContext, flags, &chain_index, &element_index);
+    if (!error && policy == 7 && !microsoft_root(pChainContext)) {
+      error = CERT_E_UNTRUSTEDROOT;
+      chain_index = 0;
+      element_index =
+        pChainContext->cChain ? (LONG)pChainContext->rgpChain[0]->cElement - 1
+                              : 0;
+    }
+  }
+  pPolicyStatus->dwError = error;
+  pPolicyStatus->lChainIndex = error ? chain_index : -1;
+  pPolicyStatus->lElementIndex = error ? element_index : -1;
+  return TRUE;
 }
 
 /* ------------------------------------------------------------------ CertFindChainInStore */

@@ -13,6 +13,7 @@ WINTRUSTAPI BOOL WINAPI CryptCATAdminCalcHashFromFileHandle2(
 #define STATE_MAGIC 0x54535457
 #define WSS_VERIFY_SPECIFIC 0x00000001u
 #define WSS_GET_SECONDARY_SIG_COUNT 0x00000002u
+#define SGNR_TYPE_TIMESTAMP 0x00000010u
 
 typedef struct WT_SIGNATURE_SETTINGS {
   DWORD cbStruct;
@@ -22,6 +23,23 @@ typedef struct WT_SIGNATURE_SETTINGS {
   DWORD dwVerifiedSigIndex;
   PVOID pCryptoPolicy;
 } WT_SIGNATURE_SETTINGS;
+
+typedef struct WT_VERIFY_META {
+  BOOL HasSignedData;
+  DWORD SecondarySigs;
+  DWORD VerifiedSigIndex;
+  BOOL HasTimestamp;
+  FILETIME VerifyTime;
+  PCMSG_SIGNER_INFO SignerInfo;
+  BOOL HasCounterSigner;
+  FILETIME CounterTime;
+  PCCERT_CHAIN_CONTEXT CounterChain;
+  PCMSG_SIGNER_INFO CounterSignerInfo;
+} WT_VERIFY_META;
+
+extern void WtPushVerifyMeta(WT_VERIFY_META *meta);
+extern void WtPopVerifyMeta(WT_VERIFY_META *meta);
+extern void WtFreeVerifyMeta(WT_VERIFY_META *meta);
 
 typedef struct WT_DRIVER_VER_MAJORMINOR {
   DWORD dwMajor;
@@ -46,8 +64,13 @@ typedef struct WT_DRIVER_VER_INFO {
 typedef struct WT_STATE {
   CRYPT_PROVIDER_DATA Data;
   CRYPT_PROVIDER_SGNR Signer;
+  CRYPT_PROVIDER_SGNR CounterSigner;
+  GUID ActionId;
   DWORD Magic;
   PCCERT_CHAIN_CONTEXT Chain;
+  PCCERT_CHAIN_CONTEXT CounterChain;
+  PCMSG_SIGNER_INFO SignerInfo;
+  PCMSG_SIGNER_INFO CounterSignerInfo;
   CRYPT_PROVIDER_CERT Certs[];
 } WT_STATE;
 
@@ -56,22 +79,46 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, PVOID reserved)
   return TRUE;
 }
 
+static void fill_provider_certs(
+  CRYPT_PROVIDER_CERT *dst, PCCERT_CHAIN_CONTEXT chain, DWORD count)
+{
+  for (DWORD i = 0; i < count; i++) {
+    PCERT_CHAIN_ELEMENT elem = chain->rgpChain[0]->rgpElement[i];
+    CRYPT_PROVIDER_CERT *cert = &dst[i];
+    cert->cbStruct = sizeof(*cert);
+    cert->pCert = elem->pCertContext;
+    cert->pChainElement = elem;
+    cert->fSelfSigned =
+      (elem->TrustStatus.dwInfoStatus & CERT_TRUST_IS_SELF_SIGNED) != 0;
+    cert->fTrustedRoot = cert->fSelfSigned &&
+      !(elem->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT);
+    cert->fCommercial = TRUE;
+  }
+}
+
 static WT_STATE *state_open(
-  WINTRUST_DATA *data, PCCERT_CHAIN_CONTEXT chain, LONG result)
+  const GUID *action, WINTRUST_DATA *data, PCCERT_CHAIN_CONTEXT chain,
+  WT_VERIFY_META *meta, LONG result)
 {
   DWORD count = chain && chain->cChain ? chain->rgpChain[0]->cElement : 0;
-  SIZE_T alloc_size = sizeof(WT_STATE) + count * sizeof(CRYPT_PROVIDER_CERT);
+  PCCERT_CHAIN_CONTEXT counter_chain =
+    meta && meta->HasCounterSigner ? meta->CounterChain : nullptr;
+  DWORD counter_count = counter_chain && counter_chain->cChain
+    ? counter_chain->rgpChain[0]->cElement
+    : 0;
+  SIZE_T alloc_size = sizeof(WT_STATE) +
+    (count + counter_count) * sizeof(CRYPT_PROVIDER_CERT);
   WT_STATE *state = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, alloc_size);
   if (!state) {
     return nullptr;
   }
 
-  static GUID generic = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+  state->ActionId = *action;
   state->Magic = STATE_MAGIC;
   state->Chain = chain;
   state->Data.cbStruct = sizeof(state->Data);
   state->Data.pWintrustData = data;
-  state->Data.pgActionID = &generic;
+  state->Data.pgActionID = &state->ActionId;
   state->Data.dwEncoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
   state->Data.dwSubjectChoice = data->dwUnionChoice;
   state->Data.dwProvFlags = data->dwProvFlags;
@@ -81,27 +128,49 @@ static WT_STATE *state_open(
   }
   GetSystemTimeAsFileTime(&state->Data.sftSystemTime);
 
-  if (chain) {
+  if (chain || (meta && meta->SignerInfo)) {
     state->Data.csSigners = 1;
     state->Data.pasSigners = &state->Signer;
     state->Signer.cbStruct = sizeof(state->Signer);
-    state->Signer.sftVerifyAsOf = state->Data.sftSystemTime;
+    state->Signer.sftVerifyAsOf = meta && meta->HasTimestamp
+      ? meta->VerifyTime
+      : state->Data.sftSystemTime;
     state->Signer.csCertChain = count;
-    state->Signer.pasCertChain = state->Certs;
+    state->Signer.pasCertChain = count ? state->Certs : nullptr;
     state->Signer.pChainContext = chain;
     state->Signer.dwError = (DWORD)result;
 
-    for (DWORD i = 0; i < count; i++) {
-      PCERT_CHAIN_ELEMENT elem = chain->rgpChain[0]->rgpElement[i];
-      CRYPT_PROVIDER_CERT *cert = &state->Certs[i];
-      cert->cbStruct = sizeof(*cert);
-      cert->pCert = elem->pCertContext;
-      cert->pChainElement = elem;
-      cert->fSelfSigned =
-        (elem->TrustStatus.dwInfoStatus & CERT_TRUST_IS_SELF_SIGNED) != 0;
-      cert->fTrustedRoot = cert->fSelfSigned &&
-        !(elem->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT);
-      cert->fCommercial = TRUE;
+    if (meta && meta->SignerInfo) {
+      state->SignerInfo = meta->SignerInfo;
+      state->Signer.psSigner = meta->SignerInfo;
+      meta->SignerInfo = nullptr;
+    }
+    if (chain && count) {
+      fill_provider_certs(state->Certs, chain, count);
+    }
+
+    if (meta && meta->HasCounterSigner) {
+      state->Signer.csCounterSigners = 1;
+      state->Signer.pasCounterSigners = &state->CounterSigner;
+      state->CounterSigner.cbStruct = sizeof(state->CounterSigner);
+      state->CounterSigner.sftVerifyAsOf = meta->CounterTime;
+      state->CounterSigner.dwSignerType = SGNR_TYPE_TIMESTAMP;
+      state->CounterSigner.csCertChain = counter_count;
+      state->CounterSigner.pasCertChain =
+        counter_count ? &state->Certs[count] : nullptr;
+      state->CounterSigner.pChainContext = counter_chain;
+      state->CounterSigner.dwError = 0;
+
+      state->CounterChain = counter_chain;
+      meta->CounterChain = nullptr;
+      if (meta->CounterSignerInfo) {
+        state->CounterSignerInfo = meta->CounterSignerInfo;
+        state->CounterSigner.psSigner = meta->CounterSignerInfo;
+        meta->CounterSignerInfo = nullptr;
+      }
+      if (counter_chain && counter_count) {
+        fill_provider_certs(&state->Certs[count], counter_chain, counter_count);
+      }
     }
   }
 
@@ -122,6 +191,15 @@ static LONG state_close(WINTRUST_DATA *data)
   state->Magic = 0;
   if (state->Chain) {
     CertFreeCertificateChain(state->Chain);
+  }
+  if (state->CounterChain) {
+    CertFreeCertificateChain(state->CounterChain);
+  }
+  if (state->SignerInfo) {
+    LocalFree(state->SignerInfo);
+  }
+  if (state->CounterSignerInfo) {
+    LocalFree(state->CounterSignerInfo);
   }
   LocalFree(state);
   data->hWVTStateData = nullptr;
@@ -249,7 +327,8 @@ static LONG verify_file(
   BOOL owned = !file;
   if (owned) {
     file = CreateFileW(
-      info->pcwszFilePath, GENERIC_READ, FILE_SHARE_READ, nullptr,
+      info->pcwszFilePath, GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
       OPEN_EXISTING, 0, nullptr);
   }
   if (file == INVALID_HANDLE_VALUE) {
@@ -425,7 +504,8 @@ static LONG verify_catalog_member(
     BOOL owned = !has_member_file;
     if (owned) {
       member = CreateFileW(
-        info->pcwszMemberFilePath, GENERIC_READ, FILE_SHARE_READ, nullptr,
+        info->pcwszMemberFilePath, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, 0, nullptr);
     }
     if (member == INVALID_HANDLE_VALUE) {
@@ -467,7 +547,8 @@ static LONG verify_catalog(
   }
 
   HANDLE file = CreateFileW(
-    info->pcwszCatalogFilePath, GENERIC_READ, FILE_SHARE_READ, nullptr,
+    info->pcwszCatalogFilePath, GENERIC_READ,
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
     OPEN_EXISTING, 0, nullptr);
   if (file == INVALID_HANDLE_VALUE) {
     return HRESULT_FROM_WIN32(GetLastError());
@@ -570,7 +651,7 @@ LONG WINAPI WinVerifyTrust(HWND window, GUID *action, PVOID input)
     PCCERT_CHAIN_CONTEXT chain = nullptr;
     LONG result = WtVerifyHttps(data, &chain);
     if (data->dwStateAction != WTD_STATEACTION_VERIFY ||
-        !state_open(data, chain, result)) {
+        !state_open(action, data, chain, nullptr, result)) {
       if (chain) {
         CertFreeCertificateChain(chain);
       }
@@ -593,9 +674,6 @@ LONG WINAPI WinVerifyTrust(HWND window, GUID *action, PVOID input)
     if (sig->cbStruct < sizeof(*sig)) {
       return E_INVALIDARG;
     }
-    if ((sig->dwFlags & WSS_VERIFY_SPECIFIC) && sig->dwIndex > 0) {
-      return TRUST_E_NOSIGNATURE;
-    }
   }
 
   if (data->dwUnionChoice != WTD_CHOICE_FILE &&
@@ -616,14 +694,21 @@ LONG WINAPI WinVerifyTrust(HWND window, GUID *action, PVOID input)
 
   BOOL need_chain = keep_state || (is_driver && data->pPolicyCallbackData);
   PCCERT_CHAIN_CONTEXT chain = nullptr;
+  WT_VERIFY_META meta = {};
+  WtPushVerifyMeta(&meta);
   LONG result = verify(data, need_chain ? &chain : nullptr);
+  WtPopVerifyMeta(&meta);
 
   if (sig) {
+    if ((sig->dwFlags & WSS_VERIFY_SPECIFIC) && sig->dwIndex > 0 &&
+        !meta.HasSignedData) {
+      result = TRUST_E_NOSIGNATURE;
+    }
     if (sig->dwFlags & WSS_GET_SECONDARY_SIG_COUNT) {
-      sig->cSecondarySigs = 0;
+      sig->cSecondarySigs = meta.SecondarySigs;
     }
     if (!result) {
-      sig->dwVerifiedSigIndex = 0;
+      sig->dwVerifiedSigIndex = meta.VerifiedSigIndex;
     }
   }
 
@@ -632,15 +717,20 @@ LONG WINAPI WinVerifyTrust(HWND window, GUID *action, PVOID input)
   }
 
   if (keep_state) {
-    if (!state_open(data, chain, result)) {
+    if (!state_open(action, data, chain, &meta, result)) {
+      WtFreeVerifyMeta(&meta);
       if (chain) {
         CertFreeCertificateChain(chain);
       }
       return E_OUTOFMEMORY;
     }
+    WtFreeVerifyMeta(&meta);
   }
-  else if (chain) {
-    CertFreeCertificateChain(chain);
+  else {
+    WtFreeVerifyMeta(&meta);
+    if (chain) {
+      CertFreeCertificateChain(chain);
+    }
   }
   return result;
 }

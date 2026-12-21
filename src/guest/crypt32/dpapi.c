@@ -246,7 +246,7 @@ static BOOL memory_key(DWORD flags, MimeAes *aes, BYTE iv[16])
     BYTE boot[32], key[32], context[32] = {};
     MimeHashCtx ctx;
     mime_sha256.init(&ctx);
-    mime_sha256.update(&ctx, "mime memory protection", 22);
+    mime_sha256.update(&ctx, "Memory protection", 17);
     mime_sha256.update(&ctx, guid, sizeof(guid));
     mime_sha256.update(&ctx, &day.BootTime, sizeof(day.BootTime));
     mime_sha256.final(&ctx, boot);
