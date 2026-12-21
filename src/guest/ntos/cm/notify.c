@@ -285,7 +285,7 @@ void CmpNotifyDelete(CM_KEY_BODY *body)
 /* an ending thread's posts end with STATUS_NOTIFY_CLEANUP, without the apc. */
 void CmNotifyRunDown(PETHREAD thread)
 {
-    if (IsListEmpty(&CmpPosts))
+    if (!thread->Tcb.RegistryNotify)
         return;
     ExAcquireFastMutex(&CmpLock);
     for (PLIST_ENTRY e = CmpPosts.Flink; e != &CmpPosts;) {
@@ -450,6 +450,7 @@ NTSTATUS NTAPI NtNotifyChangeMultipleKeys(HANDLE key, ULONG count, POBJECT_ATTRI
     }
     if (!agnostic) {
         post->Thread = PsCurrentThread();
+        post->Thread->Tcb.RegistryNotify = TRUE;
         ObReferenceObject(post->Thread);
         post->Process = PsCurrentProcess();
         ObReferenceObject(post->Process);

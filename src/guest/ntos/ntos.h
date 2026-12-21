@@ -287,6 +287,8 @@ typedef struct _KTHREAD {
     BOOLEAN UserDrLoaded;
     /* KeSetKernelStackSwapEnable: what the thread asked for, as kernel stacks are never swapped out here. */
     BOOLEAN StackSwapDisabled;
+    /* the thread waits for changes of registry keys, see CmNotifyRunDown. */
+    BOOLEAN RegistryNotify;
     /* x64: what r8 to r11 and xmm0 to xmm5 of the frame last held that a system service does not save. */
     ULONG64 ServiceStale[4];
     M128A ServiceStaleXmm[6];
