@@ -4425,12 +4425,21 @@ HWND NTAPI NtUserGetAncestor(HWND hwnd, UINT flags)
     return h;
 }
 
+/* measured on windows 11: the procedure of a window is hidden from other processes, for reads and writes alike. */
+static BOOLEAN proc_hidden(const WND *w)
+{
+    if (!w->Thread || w->Thread->Process == W32GetProcess())
+        return FALSE;
+    W32SetLastError(ERROR_ACCESS_DENIED);
+    return TRUE;
+}
+
 static LONG_PTR get_long(WND *w, int index, BOOL ansi, BOOLEAN *ok)
 {
     *ok = TRUE;
     switch (index) {
     case GWLP_WNDPROC:
-        return (LONG_PTR)w->Proc;
+        return proc_hidden(w) ? 0 : (LONG_PTR)w->Proc;
     case GWLP_HINSTANCE:
         return (LONG_PTR)w->Instance;
     case GWLP_HWNDPARENT:
@@ -4460,6 +4469,8 @@ static LONG_PTR set_long(WND *w, int index, LONG_PTR value, BOOL ansi, SIZE_T si
     LONG_PTR old;
     switch (index) {
     case GWLP_WNDPROC: {
+        if (proc_hidden(w))
+            return 0;
         /* measured on windows 11: the old procedure comes back as GetWindowLongPtr of the same kind shows it. */
         old = (LONG_PTR)CallProcShown(w->Class, w->Proc, w->Ansi, ansi != 0, CALLPROC_WINDOW,
                                       (w->Fnid & 0x2FFF) != FNID_EDIT);
