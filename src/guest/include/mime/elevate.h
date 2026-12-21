@@ -49,7 +49,11 @@ static inline DWORD MimeLaunchElevated(LPCWSTR application, LPCWSTR command_line
     }
     HANDLE pipe = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 40 && pipe == INVALID_HANDLE_VALUE; attempt++) {
-        pipe = CreateFileW(SCM_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        // WOW64 otherwise drops disabled privileges on a second runas.
+        pipe = CreateFileW(SCM_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0,
+                           nullptr, OPEN_EXISTING,
+                           SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION,
+                           nullptr);
         if (pipe == INVALID_HANDLE_VALUE) {
             if (GetLastError() != ERROR_PIPE_BUSY)
                 return 1722; /* RPC_S_SERVER_UNAVAILABLE */

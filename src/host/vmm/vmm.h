@@ -14,7 +14,11 @@
 
 #define MIME_VMM_MAX_VCPUS 64
 #define MIME_VMM_FALLBACK_RAM (4ull << 30)
+#ifdef __x86_64__
+#define MIME_VMM_MAX_RAM (MIME_ROM_BASE - MIME_RAM_BASE)
+#else
 #define MIME_VMM_MAX_RAM (MIME_WINDOW_BASE - MIME_RAM_BASE)
+#endif
 
 /* physical layout used by the loader at the start of guest ram. */
 #define MIME_LAYOUT_SHARED 0x0000ull
@@ -218,6 +222,7 @@ struct MimeVm {
     const MimePaths *paths;
     uint8_t *ram;
     uint64_t ram_size;
+    uint64_t phys_ram_size;
     MimeBootInfo *boot;
     void *firmware; /* MimeFirmware read from this machine, copied into ram and freed, zero without one. */
     size_t firmware_size;
@@ -241,8 +246,26 @@ struct MimeVm {
     bool sync_sregs;
     uint32_t max_apic_id;
     uint32_t nodes_per_pkg;
+    uint32_t pkg_count;
+    uint32_t cores_per_pkg;
+    uint32_t logical_per_pkg;
     bool has_module_level;
     uint32_t module_shift;
+    uint64_t physmap_base;
+    uint64_t pci_mmio_floor;
+    uint64_t low_base_phys;
+    uint64_t low_base_size;
+    uint64_t low_ram_base;
+    uint64_t low_ram_size;
+    uint64_t acpi_reclaim_base;
+    uint64_t acpi_reclaim_size;
+    uint64_t acpi_rsdp_phys;
+    uint64_t acpi_smbios_phys;
+    uint32_t acpi_smbios_size;
+    uint8_t acpi_smbios_major;
+    uint8_t acpi_smbios_minor;
+    uint8_t acpi_smbios_revision;
+    uint8_t acpi_smbios_pad;
 #endif
     /* the framework fixes the topology once a vCPU runs: every one is created before the first runs. */
     pthread_cond_t vcpu_cond;
@@ -273,6 +296,8 @@ struct MimeVm {
     uint64_t hpet_counter_base;
     uint64_t hpet_int_status;
     uint32_t hpet_block_id;
+    uint32_t hpet_period_fs;
+    uint64_t hpet_freq_hz;
     uint16_t pm_tmr_port;
     bool pm_tmr_32bit;
     uint64_t pm_tmr_start_ns;
@@ -294,6 +319,9 @@ struct MimeVm {
 #ifdef __linux__
     uint8_t *bios_rom_slot;
     uint8_t *low_bda_slot;
+    uint8_t *low_base_slot;
+    uint8_t *low_ram_slot;
+    uint8_t *acpi_reclaim_slot;
 #endif
     MimeFsHandle **fs_handles[MIME_VMM_FS_CHUNKS];
     uint32_t fs_handle_slots; /* in the chunks made so far. */
@@ -323,6 +351,7 @@ struct MimeVm {
     bool hv_host_apicv;
     bool hv_host_pmu;
     bool hv_is_amd;
+    uint8_t hv_host_virt_caps;
     uint8_t hv_phys_bits;
     uint64_t hv_guest_os_id;
     uint64_t hv_hypercall_msr;
@@ -384,6 +413,7 @@ static inline MimeFsHandle **mime_fs_handle_slot(MimeVm *vm, uint32_t index)
 /* machine.c, shared by every host. */
 uint64_t mime_unix_to_filetime(struct timespec ts);
 bool mime_vm_init_boot(MimeVm *vm);
+void mime_vm_publish_acpi_reclaim(MimeVm *vm);
 void mime_vm_record_kernel_text(MimeVm *vm);
 void mime_tpm_crb_init(MimeVm *vm);
 bool mime_tpm_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool write,
@@ -450,10 +480,7 @@ bool mime_vm_load_kernel(MimeVm *vm);
 /* vcpu.c */
 bool mime_vcpu_start(MimeVcpu *vcpu);
 void mime_vcpu_kick(MimeVcpu *vcpu);
-/*
- * what a host thread sleeps on until the guest or the host wakes it. on x64 the guest wakes it with a write of number to
- * MIME_VK_KICK_PORT, which kvm takes without leaving the kernel.
- */
+/* Host thread wake primitive signalled by host or caller-gated guest I/O. */
 typedef struct MimeWake MimeWake;
 MimeWake *mime_wake_create_port(MimeVm *vm, uint16_t port, uint32_t number);
 MimeWake *mime_wake_create(MimeVm *vm, uint32_t number);

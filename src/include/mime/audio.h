@@ -52,6 +52,10 @@ typedef struct MimeAudioHeader {
 #define MIME_AUDIO_FORM_SPDIF 8u
 #define MIME_AUDIO_FORM_DISPLAY 9u
 
+#define MIME_AUDIO_BUS_HDA 0u
+#define MIME_AUDIO_BUS_USB 1u
+#define MIME_AUDIO_BUS_BLUETOOTH 2u
+
 typedef struct MimeAudioDevice {
     uint32_t id;
     uint32_t flags;
@@ -63,7 +67,7 @@ typedef struct MimeAudioDevice {
     uint32_t valid_bits;   /* of those that carry sound, 0 when all of them do. */
     uint32_t channel_mask; /* the speakers of the channels in order, as the SPEAKER_* bits of windows. 0 when unknown. */
     uint32_t form;         /* MIME_AUDIO_FORM_*. */
-    uint32_t reserved;
+    uint32_t bus;          /* MIME_AUDIO_BUS_*. */
     /* UTF-8, each ends with a zero. */
     char name[104];
     char adapter[64]; /* the card the device belongs to, empty when the host does not tell. */

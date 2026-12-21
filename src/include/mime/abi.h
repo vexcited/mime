@@ -19,10 +19,7 @@
 
 /* guest physical layout. */
 #ifdef __x86_64__
-/*
- * x64 reserves the first 4 GiB for system files and the KVM APIC page at 0xfee00000, so guest RAM never has to split around it.
- */
-#define MIME_ROM_BASE 0x10000000ull /* the system files, read only, below RAM. */
+#define MIME_ROM_BASE 0x3FF0000000ull
 #define MIME_RAM_BASE 0x100000000ull
 #define MIME_APIC_BASE 0xFEE00000ull /* the local apic registers, also mapped at physmap + this. */
 /*
@@ -73,7 +70,7 @@
 #define MIME_USER_KUSER_SHARED 0x7FFE0000ull
 #define MIME_USER_ADDRESS_LIMIT 0x00007FFFFFFFFFFFull
 
-#define MIME_BOOT_MAGIC 0x544F4F42454D494Dull /* "MIMEBOOT". */
+#define MIME_BOOT_MAGIC 0x9E3779B97F4A7C15ull
 #define MIME_BOOT_MAX_RANGES 16
 
 typedef struct MimeMemRange {
@@ -438,13 +435,25 @@ typedef struct MimeBootEdid {
   uint8_t data[256];
 } MimeBootEdid;
 
+#define MIME_BOOT_HIDS 8
+
+#define MIME_HID_BUS_USB 0x0003u
+#define MIME_HID_BUS_BLUETOOTH 0x0005u
+#define MIME_HID_BUS_I8042 0x0011u
+#define MIME_HID_BUS_I2C 0x0018u
+
+#define MIME_HID_FLAG_KEYBOARD (1u << 0)
+#define MIME_HID_FLAG_MOUSE (1u << 1)
+#define MIME_HID_FLAG_TOUCHPAD (1u << 2)
+
 typedef struct MimeBootHid {
   uint16_t bus;
   uint16_t vendor_id;
   uint16_t product_id;
   uint8_t present;
-  uint8_t pad;
+  uint8_t flags;
   char name[64];
+  char serial[32];
 } MimeBootHid;
 
 typedef struct MimeFirmwareEdids {
@@ -471,7 +480,7 @@ typedef struct MimeBootInfo {
 
     uint64_t firmware_phys; /* MimeFirmware, also mapped read only at physmap + firmware_phys; zero without one. */
     uint32_t firmware_size;
-    uint32_t firmware_padding;
+    uint32_t firmware_header_size;
     uint8_t monitor_edid[256]; /* the host panel's edid (128 or 256 bytes), empty when it has none. */
     uint32_t monitor_edid_size;
 
@@ -607,17 +616,137 @@ typedef struct MimeBootInfo {
     uint8_t kernel_signed;
     uint8_t kernel_sig_level;
     uint8_t kernel_sig_type;
-    uint8_t vbs_pad[2];
+    uint8_t host_virt_caps; /* bit 0=host VT-x/AMD-V, bit 1=host SLAT. */
+    uint8_t vbs_pad;
     uint32_t kernel_sec_dir_off;
     uint32_t kernel_sec_dir_size;
     uint64_t kernel_cookie;
     uint64_t boot_entropy[2];
+    uint32_t host_tpm_imp_rev;
+    uint32_t host_tpm_imp_pad;
+    uint16_t os_major;
+    uint16_t os_minor;
+    uint32_t os_build;
+    uint32_t os_ubr;
+    uint32_t os_ver_pad;
+    uint64_t apic_hz;
+    uint32_t cpu_package_count;
+    uint32_t cpu_node_count;
+    uint8_t cpu_package[64];
+    uint8_t cpu_node[64];
+    uint64_t physmap_base;
+    uint64_t low_base_phys;
+    uint64_t low_base_size;
+    uint64_t low_ram_base;
+    uint64_t low_ram_size;
+    uint64_t acpi_reclaim_base;
+    uint64_t acpi_reclaim_size;
+    uint64_t pci_mmio_floor;
+    uint64_t rsdp_phys;
+    uint64_t smbios_phys;
+    uint32_t smbios_size;
+    uint8_t smbios_major;
+    uint8_t smbios_minor;
+    uint8_t smbios_revision;
+    uint8_t host_lid_present;
+    uint8_t host_backlight_present;
+    uint8_t host_power_pad[3];
+    uint32_t host_backlight_level;
+    uint32_t host_backlight_max;
+    uint32_t wifi_phy_mask;
+    uint32_t hid_count;
+    MimeBootHid hids[MIME_BOOT_HIDS];
 } MimeBootInfo;
+
+#define MIME_THERMAL_MAX_ZONES 8
+
+enum {
+  MIME_POWER_OP_QUERY = 0,
+  MIME_POWER_OP_SET_BACKLIGHT = 1,
+};
+
+typedef struct MimeThermalZone {
+  char name[32];
+  uint32_t temp_dk;
+  uint32_t crit_dk;
+  uint32_t passive_dk;
+  uint32_t valid;
+} MimeThermalZone;
+
+typedef struct MimePowerThermal {
+  uint8_t ac_online;
+  uint8_t battery_present;
+  uint8_t battery_charging;
+  uint8_t battery_discharging;
+  uint32_t battery_design_mwh;
+  uint32_t battery_full_mwh;
+  uint32_t battery_now_mwh;
+  uint32_t battery_voltage_mv;
+  uint32_t battery_rate_mw;
+  uint32_t thermal_valid;
+  uint32_t thermal_temp_dk;
+  uint32_t thermal_crit_dk;
+  uint32_t thermal_passive_dk;
+  uint8_t lid_present;
+  uint8_t lid_open;
+  uint8_t backlight_present;
+  uint8_t power_pad;
+  uint32_t backlight_level;
+  uint32_t backlight_max;
+  uint32_t thermal_zone_count;
+  uint32_t thermal_zone_pad;
+  MimeThermalZone thermal_zones[MIME_THERMAL_MAX_ZONES];
+} MimePowerThermal;
+
+#define MIME_BTH_MAX_DEVICES 16
+
+enum {
+  MIME_BTH_DEV_CONNECTED = 1u << 0,
+  MIME_BTH_DEV_REMEMBERED = 1u << 1,
+  MIME_BTH_DEV_AUTHENTICATED = 1u << 2,
+};
+
+enum {
+  MIME_BTH_RADIO_PRESENT = 1u << 0,
+  MIME_BTH_RADIO_POWERED = 1u << 1,
+  MIME_BTH_RADIO_CONNECTABLE = 1u << 2,
+  MIME_BTH_RADIO_DISCOVERABLE = 1u << 3,
+};
+
+typedef struct MimeBluetoothDevice {
+  uint64_t address;
+  uint32_t class_of_device;
+  uint32_t flags;
+  uint16_t vendor_id;
+  uint16_t product_id;
+  char name[64];
+} MimeBluetoothDevice;
+
+typedef struct MimeBluetoothInfo {
+  uint32_t flags;
+  uint32_t class_of_device;
+  uint64_t address;
+  uint16_t manufacturer;
+  uint16_t lmp_subversion;
+  uint8_t lmp_version;
+  uint8_t bt_major;
+  uint8_t bt_minor;
+  uint8_t device_count;
+  char name[64];
+  MimeBluetoothDevice devices[MIME_BTH_MAX_DEVICES];
+} MimeBluetoothInfo;
 
 /* MIME_HC_TPM operations. */
 enum {
     MIME_TPM_OP_PRESENT = 0, /* () -> 1 when the host exposed a hardware TPM 2.0, 0 otherwise */
     MIME_TPM_OP_SUBMIT = 1,  /* (in_pa, in_len, out_pa, out_cap) -> response bytes */
+};
+
+#define MIME_EFI_NVRAM_MAX 0x40000u
+
+enum {
+  MIME_EFI_NVRAM_READ = 0,
+  MIME_EFI_NVRAM_WRITE = 1,
 };
 
 /* MIME_HC_CODEC operations (host-accelerated Media Foundation H.264 / AAC decoders). */
@@ -869,6 +998,9 @@ enum {
     MIME_HC_TPM = 0xA1,            /* (MIME_TPM_OP_*, in_pa, in_len, out_pa, out_cap) host TPM 2.0 passthrough (/dev/tpmrm0 + WBCL) */
     MIME_HC_CODEC = 0xA2,          /* (MIME_CODEC_OP_*, ...) host H.264 / AAC codec decode for Media Foundation MFTs */
     MIME_HC_EXEC_TRAP = 0xA3,      /* MimeExecTrapConfig pa, size: host EPT execute-only trap registration */
+    MIME_HC_EFI_NVRAM = 0xA4,      /* (MIME_EFI_NVRAM_*, pa, len, offset, total) -> bytes */
+    MIME_HC_POWER_THERMAL = 0xA5,  /* (MimePowerThermal pa, size, op, arg) -> bytes written */
+    MIME_HC_BLUETOOTH = 0xA6,      /* (MimeBluetoothInfo pa, size) -> bytes written */
 
     MIME_HC_WIN_CREATE = 0x20,  /* (window_id) */
     MIME_HC_WIN_DESTROY = 0x21, /* (window_id) */
@@ -1154,6 +1286,16 @@ enum {
     MIME_NET_LINK_PPP = 5,
 };
 
+enum {
+  MIME_WIFI_PHY_A = 1u << 0,
+  MIME_WIFI_PHY_B = 1u << 1,
+  MIME_WIFI_PHY_G = 1u << 2,
+  MIME_WIFI_PHY_N = 1u << 3,
+  MIME_WIFI_PHY_AC = 1u << 4,
+  MIME_WIFI_PHY_AX = 1u << 5,
+  MIME_WIFI_PHY_BE = 1u << 6,
+};
+
 typedef struct MimeNetLink {
     char name[16];
     uint32_t index;
@@ -1164,7 +1306,7 @@ typedef struct MimeNetLink {
     uint8_t mac_length;
     uint8_t mac[8];
     uint8_t duplex; /* 0 unknown, 1 half, 2 full. */
-    uint8_t pad[6];
+    uint8_t perm_mac[6];
     /* what the link received and sent since the host started it. packets count every kind, multicast included. */
     uint64_t rx_bytes;
     uint64_t rx_packets;
@@ -1180,6 +1322,8 @@ typedef struct MimeNetLink {
     uint32_t dhcp_lease;    /* seconds the lease lasts. */
     uint64_t dhcp_obtained; /* seconds since 1970. */
     char description[64];   /* host NIC hardware description from PCI/sysfs, empty when virtual/unknown. */
+    uint32_t wifi_phy_mask; /* MIME_WIFI_PHY_* */
+    uint32_t wifi_phy_pad;
 } MimeNetLink;
 
 enum {
@@ -1605,6 +1749,7 @@ typedef struct MimeRect {
 #define MIME_MAX_MONITORS 8
 #define MIME_MONITOR_PRIMARY 1
 #define MIME_MONITOR_HDR 2 /* shows high dynamic range content now. */
+#define MIME_MONITOR_HAS_GPU 4
 
 /*
  * what a monitor can show: CIE xy chromaticities in millionths and luminances in ten thousandths of a nit, all 0
@@ -1625,6 +1770,7 @@ typedef struct MimeMonitor {
     MimeRect work; /* without panels and docks, in the virtual screen too. */
     uint16_t name[32]; /* the host's name for it, such as eDP-1. */
     MimeMonitorColor color;
+    uint32_t gpu_index;
 } MimeMonitor;
 
 enum {

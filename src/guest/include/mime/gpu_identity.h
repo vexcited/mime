@@ -7,43 +7,127 @@ static inline ULONG64 MimeDefaultWarpVersion(void)
          ((ULONG64)MIME_NT_BUILD_NUMBER << 16);
 }
 
+static inline ULONG MimeGpuHashLower(const char *text, ULONG length)
+{
+  ULONG h = 2166136261u;
+  for (ULONG i = 0; i < length; i++) {
+    UCHAR c = (UCHAR)text[i];
+    if (c >= 'A' && c <= 'Z') {
+      c = (UCHAR)(c - 'A' + 'a');
+    }
+    h = (h ^ c) * 16777619u;
+  }
+  return h;
+}
+
 static inline BOOL MimeGpuCodename(const char *text, ULONG length)
 {
-    if (length > 5 && (!memcmp(text, "RADV ", 5) || !memcmp(text, "LLVM ", 5)))
-        return TRUE;
-    if (length > 4 && !memcmp(text, "NVK ", 4))
-        return TRUE;
-    for (ULONG i = 0; i < length; i++)
-        if (!((text[i] >= 'A' && text[i] <= 'Z') || (text[i] >= '0' && text[i] <= '9') || text[i] == ' ' ||
-              text[i] == '-'))
-            return FALSE;
-    return length != 0;
+  static const struct {
+    UCHAR len;
+    ULONG hash;
+  } tags[] = {
+    {4, 0xAA00CCE7u},
+    {4, 0x9FAA943Au},
+    {4, 0x1119A78Cu},
+    {3, 0x147922EAu},
+    {3, 0x1D29D8B0u},
+    {4, 0xBD1B8E57u},
+    {6, 0xE05BB9DBu},
+    {5, 0xCE279BDFu},
+    {10, 0x6FC990D7u},
+    {11, 0x74428FEAu},
+    {8, 0x33A6ED85u},
+    {5, 0xA19A8CA6u},
+    {5, 0x54F7C149u},
+    {4, 0x25857FF8u},
+    {5, 0x22F4EBECu},
+    {8, 0x31A116F7u},
+    {11, 0x472BD8E9u},
+    {5, 0xC6919DDDu},
+    {6, 0xCA61390Au},
+    {4, 0x2EA984A6u},
+    {8, 0xC321286Eu},
+    {7, 0x6C718E96u},
+    {8, 0x5F87CC70u},
+    {8, 0xDF6E01A9u},
+    {9, 0x17CEB3F7u},
+    {7, 0x3F94A192u},
+    {4, 0x03E34570u},
+    {8, 0x85FC5836u},
+    {5, 0x20F00917u},
+    {5, 0xFC59438Fu},
+    {9, 0xF90BC918u},
+    {3, 0x9AFD41A0u},
+    {3, 0x333905DCu},
+    {3, 0x4ED8C069u},
+    {3, 0xC5827318u},
+    {3, 0x376F2622u},
+    {3, 0x5A53BA69u},
+    {3, 0x4F764297u},
+    {3, 0x83C21EEDu},
+    {3, 0x28540A37u},
+    {3, 0x29540BCAu},
+    {3, 0xC22B7DE5u},
+    {3, 0x7304909Cu},
+    {3, 0x0C76A410u},
+    {3, 0x7BE106ABu},
+    {3, 0x2BF42C22u},
+    {3, 0xEE924B53u},
+    {3, 0x7E7F8A9Cu},
+    {3, 0xC3CB0C92u},
+    {3, 0x4D172602u},
+    {3, 0x63B0A36Cu},
+    {3, 0x01920FC1u},
+    {3, 0x97FD093Cu},
+    {3, 0xBA33C012u},
+  };
+  if (!length) {
+    return FALSE;
+  }
+  for (ULONG i = 0; i < (ULONG)(sizeof(tags) / sizeof(tags[0])); i++) {
+    ULONG n = tags[i].len;
+    if (length >= n &&
+        (length == n || text[n] == ' ' || text[n] == '-' ||
+         text[n] == '/' || text[n] == ',') &&
+        MimeGpuHashLower(text, n) == tags[i].hash) {
+      return TRUE;
+    }
+  }
+  return FALSE;
 }
 
 static inline void MimeGpuName(const char *name, WCHAR *out, ULONG count)
 {
   ULONG length = 0;
-  while (name[length])
+  while (name[length]) {
     length++;
-  if (length > 5 && !memcmp(name, "Mesa ", 5)) {
+  }
+  if (length > 5 && MimeGpuHashLower(name, 5) == 0x66425D45u) {
     name += 5;
     length -= 5;
   }
-  if (length > 3 && name[length - 1] == ')') {
+  while (length > 3 && name[length - 1] == ')') {
     ULONG open = length - 1;
-    while (open && name[open] != '(')
+    while (open && name[open] != '(') {
       open--;
+    }
     if (open > 1 && name[open - 1] == ' ' &&
-        MimeGpuCodename(name + open + 1, length - open - 2))
+        MimeGpuCodename(name + open + 1, length - open - 2)) {
       length = open - 1;
+    }
+    else {
+      break;
+    }
   }
   ULONG n = 0;
-  for (; n < length && n + 1 < count; n++)
+  for (; n < length && n + 1 < count; n++) {
     out[n] = (WCHAR)(unsigned char)name[n];
+  }
   out[n] = 0;
   for (ULONG i = 0; i + 2 < n; i++) {
-    if (out[i] != '(')
+    if (out[i] != '(') {
       continue;
+    }
     if (out[i + 1] == 'r' && out[i + 2] == ')') {
       out[i + 1] = 'R';
     }

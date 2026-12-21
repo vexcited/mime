@@ -200,6 +200,14 @@ typedef struct MIME_AFD_INTERFACE {
 #define MIME_AFD_LINK_TUNNEL 4
 #define MIME_AFD_LINK_PPP 5
 
+#define MIME_AFD_WIFI_PHY_A (1u << 0)
+#define MIME_AFD_WIFI_PHY_B (1u << 1)
+#define MIME_AFD_WIFI_PHY_G (1u << 2)
+#define MIME_AFD_WIFI_PHY_N (1u << 3)
+#define MIME_AFD_WIFI_PHY_AC (1u << 4)
+#define MIME_AFD_WIFI_PHY_AX (1u << 5)
+#define MIME_AFD_WIFI_PHY_BE (1u << 6)
+
 typedef struct MIME_AFD_LINK {
     CHAR Name[16];
     ULONG Index;
@@ -225,6 +233,8 @@ typedef struct MIME_AFD_LINK {
     ULONG DhcpLease;      /* seconds the lease lasts */
     ULONG64 DhcpObtained; /* seconds since 1970 */
     CHAR Description[64]; /* host NIC hardware description, empty when unknown */
+    ULONG WifiPhyMask;
+    ULONG WifiPhyPad;
 } MIME_AFD_LINK;
 
 #define MIME_AFD_ADDR_DYNAMIC 0x1

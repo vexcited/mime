@@ -32,6 +32,7 @@ typedef struct MimeMsrVmConfig {
   uint8_t max_virt_bits;
   bool umsr_ok;
   bool enable_pmu;
+  bool kvm_has_pmu;
   bool emulate_intel_pmu;
   bool emulate_amd_pmu;
   bool amd_perf_ext_core;
@@ -63,9 +64,23 @@ typedef struct MimeMsrVmConfig {
   bool has_nx;
   bool has_turbo;
   bool has_hw_pstate;
+  bool has_hwp;
+  bool has_hwp_notify;
+  bool has_hwp_activity_window;
+  bool has_hwp_epp;
+  bool has_hwp_pkg_req;
+  bool has_cppc;
   bool host_svm_enabled;
   bool has_tsc_rate_msr;
   bool mwait_enabled;
+  uint8_t hwp_min_perf;
+  uint8_t hwp_eff_perf;
+  uint8_t hwp_nom_perf;
+  uint8_t hwp_max_perf;
+  uint8_t cppc_min_perf;
+  uint8_t cppc_low_nonlin_perf;
+  uint8_t cppc_nom_perf;
+  uint8_t cppc_max_perf;
   uint32_t therm_thresholds;
   uint64_t supported_xss;
   uint32_t intel_pmu_ver;
@@ -151,6 +166,15 @@ typedef struct MimeMsrVcpuState {
   uint64_t pkg_therm_status;
   uint64_t pkg_therm_intr;
   uint64_t ia32_xss;
+  uint64_t hwp_pm_enable;
+  uint64_t hwp_request_pkg;
+  uint64_t hwp_interrupt;
+  uint64_t hwp_request;
+  uint64_t hwp_ctl;
+  uint64_t hwp_status;
+  uint64_t cppc_enable;
+  uint64_t cppc_req;
+  uint64_t cppc_status;
   bool lstar_valid;
   bool cstar_valid;
   bool debugctl_hw_synced;
@@ -175,6 +199,7 @@ typedef struct MimeMsrSyncOps {
   uint64_t (*read_tsc)(void *ctx);
   uint64_t (*read_aperf)(void *ctx, uint64_t tsc);
   uint64_t (*read_rip)(void *ctx);
+  bool (*read_branch)(void *ctx, uint64_t *from_out, uint64_t *to_out);
   bool (*hv_read)(void *ctx, uint32_t idx, uint64_t *out);
   bool (*hv_write)(void *ctx, uint32_t idx, uint64_t val);
   bool (*exec_trap_redirect)(void *ctx, bool is_lstar, uint64_t guest_va,
@@ -217,7 +242,8 @@ bool mime_msr_access_pure(const MimeMsrVmConfig *cfg, bool hv_vbs_active,
 
 bool mime_msr_init_vm(MimeVm *vm, const struct kvm_cpuid2 *cpuid,
                       uint64_t phys_ram, bool umsr_ok, bool enable_pmu,
-                      bool intel_vmx, bool intel_waitpkg, bool intel_arch_lbr,
+                      bool kvm_has_pmu, bool emulate_intel_pmu, bool intel_vmx,
+                      bool intel_waitpkg, bool intel_arch_lbr,
                       bool emulate_intel_arch_lbr, bool host_svm_enabled,
                       bool mwait_enabled);
 

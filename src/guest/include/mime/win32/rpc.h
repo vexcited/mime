@@ -964,9 +964,9 @@ RPCRTAPI void RPC_ENTRY I_RpcFree(void *object);
 RPCRTAPI void RPC_ENTRY I_RpcPauseExecution(ULONG milliseconds);
 RPCRTAPI RPC_STATUS RPC_ENTRY I_RpcGetExtendedError(void);
 RPCRTAPI RPC_BINDING_HANDLE RPC_ENTRY I_RpcGetCurrentCallHandle(void);
-/* mime only: the wait function a thread uses for replies, so it keeps serving its windows meanwhile. */
-RPCRTAPI void RPC_ENTRY I_RpcMimeSetWaitFunction(DWORD(WINAPI *function)(DWORD, const HANDLE *, DWORD, void *),
-                                                 void *context, void *previous[2]);
+RPCRTAPI void RPC_ENTRY I_RpcSetAsyncWaitHook(
+  DWORD(WINAPI *function)(DWORD, const HANDLE *, DWORD, void *),
+  void *context, void *previous[2]);
 RPCRTAPI RPC_STATUS RPC_ENTRY I_RpcAsyncSetHandle(PRPC_MESSAGE message, PRPC_ASYNC_STATE async);
 RPCRTAPI RPC_STATUS RPC_ENTRY I_RpcAsyncAbortCall(PRPC_ASYNC_STATE async, ULONG code);
 RPCRTAPI RPC_STATUS RPC_ENTRY I_RpcOpenClientProcess(void *binding, ULONG access, void **process);

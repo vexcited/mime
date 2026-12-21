@@ -1379,6 +1379,8 @@ NTKERNELAPI PIRP NTAPI IoBuildDeviceIoControlRequest(ULONG code, PDEVICE_OBJECT 
                                                      PVOID output, ULONG out_len, BOOLEAN internal, PKEVENT event,
                                                      PIO_STATUS_BLOCK iosb);
 NTKERNELAPI PDEVICE_OBJECT NTAPI IoGetRelatedDeviceObject(PFILE_OBJECT file);
+NTKERNELAPI PDEVICE_OBJECT NTAPI IoGetBaseFileSystemDeviceObject(
+  PFILE_OBJECT file);
 NTKERNELAPI PDEVICE_OBJECT NTAPI IoGetAttachedDevice(PDEVICE_OBJECT device);
 NTKERNELAPI PDEVICE_OBJECT NTAPI IoAttachDeviceToDeviceStack(PDEVICE_OBJECT source, PDEVICE_OBJECT target);
 NTKERNELAPI void NTAPI IoDetachDevice(PDEVICE_OBJECT target);
