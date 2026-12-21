@@ -11,6 +11,7 @@
  */
 #include "d3d11_private.h"
 #include <mime/vblank.h>
+#include <mime/win32/winspool.h>
 
 #define MAX_IMAGES 8
 #define SEMAPHORES 16
@@ -930,22 +931,42 @@ static BOOL fullscreen_style(LONG style, LONG ex_style)
 
 static void enter_fullscreen(D3dSwapChain *sc, IDXGIOutput *output)
 {
-    LONG style = GetWindowLongW(sc->window, GWL_STYLE), ex_style = GetWindowLongW(sc->window, GWL_EXSTYLE);
-    if (!fullscreen_style(style, ex_style)) {
-        GetWindowRect(sc->window, &sc->windowed_rect);
-        sc->windowed_style = style;
-        sc->windowed_ex_style = ex_style;
-        sc->windowed_saved = TRUE;
-        SetWindowLongW(sc->window, GWL_STYLE, style & 0x7F30FFFF);
-        SetWindowLongW(sc->window, GWL_EXSTYLE, ex_style & 0xFFFFF87E);
+  LONG style = GetWindowLongW(sc->window, GWL_STYLE);
+  LONG ex_style = GetWindowLongW(sc->window, GWL_EXSTYLE);
+  if (!fullscreen_style(style, ex_style)) {
+    GetWindowRect(sc->window, &sc->windowed_rect);
+    sc->windowed_style = style;
+    sc->windowed_ex_style = ex_style;
+    sc->windowed_saved = TRUE;
+    SetWindowLongW(sc->window, GWL_STYLE, style & 0x7F30FFFF);
+    SetWindowLongW(sc->window, GWL_EXSTYLE, ex_style & 0xFFFFF87E);
+  }
+
+  DXGI_OUTPUT_DESC desc;
+  if (FAILED(output->lpVtbl->GetDesc(output, &desc)))
+    return;
+
+  RECT r = desc.DesktopCoordinates;
+  LONG width = r.right - r.left;
+  LONG height = r.bottom - r.top;
+  UINT flags = SWP_NOACTIVATE | SWP_FRAMECHANGED;
+
+  /* GetDesc and the default window size limits use scaled desktop units.
+     A game targeting the current display mode needs its full pixel size. */
+  if (sc->desc.Width > (UINT)width || sc->desc.Height > (UINT)height) {
+    DEVMODEW mode = {.dmSize = sizeof(mode)};
+    if (EnumDisplaySettingsW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &mode) &&
+        sc->desc.Width == mode.dmPelsWidth &&
+        sc->desc.Height == mode.dmPelsHeight) {
+      width = mode.dmPelsWidth;
+      height = mode.dmPelsHeight;
+      flags |= SWP_NOSENDCHANGING;
     }
-    DXGI_OUTPUT_DESC desc;
-    if (FAILED(output->lpVtbl->GetDesc(output, &desc)))
-        return;
-    RECT r = desc.DesktopCoordinates;
-    SetWindowPos(sc->window, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                 SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    SetWindowPos(sc->window, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+  }
+
+  SetWindowPos(sc->window, HWND_TOPMOST, r.left, r.top, width, height, flags);
+  SetWindowPos(sc->window, nullptr, 0, 0, 0, 0,
+               SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
 }
 
 /* an output released by its swap chain shows gdi's gamma again. */

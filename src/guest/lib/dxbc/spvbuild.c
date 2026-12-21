@@ -515,7 +515,7 @@ uint32_t *spv_finish(SpvBuilder *b, size_t *words)
     size_t at = 0;
     out[at++] = SpvMagicNumber;
     out[at++] = 0x00010600;
-    out[at++] = 0x4D494D45; /* generator: mime. */
+    out[at++] = 0;
     out[at++] = b->next_id;
     out[at++] = 0;
     for (int i = 0; i < SECTION_COUNT; i++) {

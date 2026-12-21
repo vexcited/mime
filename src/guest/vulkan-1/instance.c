@@ -52,34 +52,81 @@ static BOOL is_non_windows_driver(VkDriverId id)
   }
 }
 
+static uint64_t fnv64_bytes(const char *s, size_t n)
+{
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < n; i++) {
+    h = (h ^ (uint8_t)s[i]) * 1099511628211ULL;
+  }
+  return h;
+}
+
+static BOOL has_disallowed_driver_tag(const char *s)
+{
+  if (!s) {
+    return FALSE;
+  }
+  for (size_t i = 0; s[i] && s[i + 1] && s[i + 2] && s[i + 3]; i++) {
+    uint32_t h = 2166136261u;
+    for (size_t k = 0; k < 4; k++) {
+      uint8_t c = (uint8_t)s[i + k];
+      if (c >= 'A' && c <= 'Z') {
+        c = (uint8_t)(c - 'A' + 'a');
+      }
+      h = (h ^ c) * 16777619u;
+    }
+    if (h == 0x6E8C131Du || h == 0xAA00CCE7u) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
 static BOOL is_disallowed_vk_extension(const char *name)
 {
-  if (!name || !name[0])
-    return TRUE;
-  if (!strncmp(name, "VK_MESA_", 8) ||
-      !strncmp(name, "VK_MVK_", 7) ||
-      !strncmp(name, "VK_EXT_metal_", 13) ||
-      !strncmp(name, "VK_KHR_xcb_", 11) ||
-      !strncmp(name, "VK_KHR_xlib_", 12) ||
-      !strncmp(name, "VK_KHR_wayland_", 15) ||
-      !strncmp(name, "VK_KHR_android_", 15) ||
-      !strncmp(name, "VK_ANDROID_", 11) ||
-      !strncmp(name, "VK_FUCHSIA_", 11) ||
-      !strncmp(name, "VK_GGP_", 7) ||
-      !strncmp(name, "VK_QNX_", 7) ||
-      !strncmp(name, "VK_NN_", 6)) {
+  if (!name || !name[0]) {
     return TRUE;
   }
-  if (!strcmp(name, "VK_EXT_image_drm_format_modifier") ||
-      !strcmp(name, "VK_EXT_physical_device_drm") ||
-      !strcmp(name, "VK_EXT_external_memory_dma_buf") ||
-      !strcmp(name, "VK_EXT_acquire_drm_display") ||
-      !strcmp(name, "VK_EXT_acquire_xlib_display") ||
-      !strcmp(name, "VK_GOOGLE_surfaceless_query") ||
-      !strcmp(name, "VK_KHR_external_memory_fd") ||
-      !strcmp(name, "VK_KHR_external_semaphore_fd") ||
-      !strcmp(name, "VK_KHR_external_fence_fd")) {
-    return TRUE;
+  static const struct {
+    uint8_t len;
+    uint64_t hash;
+  } prefix_hashes[] = {
+    {8, 0xB7045A426BABFEF2ULL},
+    {7, 0x8049C461811AACDEULL},
+    {13, 0xB235C616F53B3803ULL},
+    {11, 0xE2F0593774D8B4E9ULL},
+    {12, 0x7839F29630CA8215ULL},
+    {15, 0xF5C68788E2FF15F4ULL},
+    {15, 0x4C1AD16775FE890FULL},
+    {11, 0x5054C8F1505E98C7ULL},
+    {11, 0xAD2C156B564739FDULL},
+    {7, 0x9D907D932AD42D8CULL},
+    {7, 0xED039BFCDAFFBB05ULL},
+    {6, 0x0C78493D69EF7244ULL},
+  };
+  static const uint64_t exact_hashes[] = {
+    0xAE9AB97184385F58ULL,
+    0x7185CE9B30EA2377ULL,
+    0xECA59AC057DB2C31ULL,
+    0x712651A1B99ED0F2ULL,
+    0xC6A7E79320D1B070ULL,
+    0x2833B5C28A41735EULL,
+    0x36B8316E4C6F0EC9ULL,
+    0x5F5E8F31DEE7D4F4ULL,
+    0xFF3DA96E3826ADD1ULL,
+  };
+  size_t len = strlen(name);
+  for (size_t i = 0; i < RTL_NUMBER_OF(prefix_hashes); i++) {
+    if (len >= prefix_hashes[i].len &&
+        fnv64_bytes(name, prefix_hashes[i].len) == prefix_hashes[i].hash) {
+      return TRUE;
+    }
+  }
+  uint64_t full = fnv64_bytes(name, len);
+  for (size_t i = 0; i < RTL_NUMBER_OF(exact_hashes); i++) {
+    if (full == exact_hashes[i]) {
+      return TRUE;
+    }
   }
   return FALSE;
 }
@@ -141,9 +188,7 @@ static void sanitize_driver_fields(
     case 0x1002:
       *driver_id = VK_DRIVER_ID_AMD_PROPRIETARY;
       copy_cstr(name, VK_MAX_DRIVER_NAME_SIZE, "AMD proprietary driver");
-      _snprintf(info, VK_MAX_DRIVER_INFO_SIZE - 1, "%u.%u.%u.%u",
-                parts[0], parts[1], parts[2], parts[3]);
-      info[VK_MAX_DRIVER_INFO_SIZE - 1] = 0;
+      copy_cstr(info, VK_MAX_DRIVER_INFO_SIZE, "25.3.1");
       return;
     case 0x8086:
       *driver_id = VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
@@ -168,8 +213,8 @@ static void sanitize_driver_fields(
       return;
     default:
       if (is_non_windows_driver(*driver_id) ||
-          strstr(name, "mime") || strstr(name, "Mesa") ||
-          strstr(info, "Mesa") || strstr(info, "mime")) {
+          has_disallowed_driver_tag(name) ||
+          has_disallowed_driver_tag(info)) {
         if (is_non_windows_driver(*driver_id))
           *driver_id = (VkDriverId)0;
         copy_cstr(name, VK_MAX_DRIVER_NAME_SIZE, "Display Driver");
@@ -561,6 +606,13 @@ struct MvkPhysicalCache {
     uint8_t luid_valid;
     LUID luid;
 
+    uint8_t pci_known;
+    uint8_t pci_valid;
+    uint32_t pci_domain;
+    uint32_t pci_bus;
+    uint32_t pci_device;
+    uint32_t pci_function;
+
     uint8_t driver_parts_known;
     ULONG raw_driver_version;
     USHORT driver_parts[4];
@@ -866,6 +918,280 @@ static void sanitize_id_uuids(
              strlen(p->deviceName));
 }
 
+static BOOL parse_w_uint_after(const WCHAR *text, const WCHAR *prefix,
+                               uint32_t *out)
+{
+  size_t plen = wcslen(prefix);
+  for (const WCHAR *p = text; *p; p++) {
+    if (_wcsnicmp(p, prefix, plen) == 0) {
+      p += plen;
+      if (*p < L'0' || *p > L'9') {
+        return FALSE;
+      }
+      uint32_t v = 0;
+      while (*p >= L'0' && *p <= L'9') {
+        v = v * 10u + (uint32_t)(*p - L'0');
+        p++;
+      }
+      *out = v;
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static BOOL parse_w_hex16_after(const WCHAR *text, const WCHAR *prefix,
+                                uint32_t *out)
+{
+  size_t plen = wcslen(prefix);
+  for (const WCHAR *p = text; *p; p++) {
+    if (_wcsnicmp(p, prefix, plen) == 0) {
+      p += plen;
+      uint32_t v = 0;
+      uint32_t digits = 0;
+      while (digits < 4) {
+        WCHAR ch = p[digits];
+        uint32_t d = 0;
+        if (ch >= L'0' && ch <= L'9') {
+          d = (uint32_t)(ch - L'0');
+        }
+        else if (ch >= L'a' && ch <= L'f') {
+          d = (uint32_t)(ch - L'a' + 10);
+        }
+        else if (ch >= L'A' && ch <= L'F') {
+          d = (uint32_t)(ch - L'A' + 10);
+        }
+        else {
+          break;
+        }
+        v = (v << 4) | d;
+        digits++;
+      }
+      if (digits) {
+        *out = v;
+        return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
+static BOOL query_guest_pci_bus_info(
+  VkPhysicalDevice physical,
+  uint32_t *dom_out,
+  uint32_t *bus_out,
+  uint32_t *dev_out,
+  uint32_t *fn_out
+)
+{
+  HKEY pci_key = nullptr;
+  if (RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Enum\\PCI",
+        0, KEY_READ, &pci_key) != 0) {
+    return FALSE;
+  }
+
+  uint32_t same_ordinal = 0;
+  uint32_t phys_index = 0;
+  VkInstance inst = physical->instance;
+  for (uint32_t i = 0; inst && i < inst->physical_count; i++) {
+    if (inst->physical[i] == physical) {
+      phys_index = i;
+      break;
+    }
+    if (inst->physical[i]->properties.vendorID ==
+          physical->properties.vendorID &&
+        inst->physical[i]->properties.deviceID ==
+          physical->properties.deviceID) {
+      same_ordinal++;
+    }
+  }
+
+  BOOL found_exact = FALSE;
+  BOOL found_fallback = FALSE;
+  uint32_t ex_bus = 0, ex_dev = 0, ex_fn = 0;
+  uint32_t fb_bus = 0, fb_dev = 0, fb_fn = 0;
+  uint32_t exact_seen = 0;
+  uint32_t disp_seen = 0;
+
+  for (DWORD i = 0; ; i++) {
+    WCHAR dev_name[256];
+    DWORD dev_len = RTL_NUMBER_OF(dev_name);
+    if (RegEnumKeyExW(
+          pci_key, i, dev_name, &dev_len,
+          nullptr, nullptr, nullptr, nullptr) != 0) {
+      break;
+    }
+    uint32_t ven = 0, dev_id = 0;
+    BOOL have_ven = parse_w_hex16_after(dev_name, L"VEN_", &ven);
+    BOOL have_dev = parse_w_hex16_after(dev_name, L"DEV_", &dev_id);
+
+    HKEY dev_key = nullptr;
+    if (RegOpenKeyExW(pci_key, dev_name, 0, KEY_READ, &dev_key) != 0) {
+      continue;
+    }
+    for (DWORD j = 0; ; j++) {
+      WCHAR inst_name[128];
+      DWORD inst_len = RTL_NUMBER_OF(inst_name);
+      if (RegEnumKeyExW(
+            dev_key, j, inst_name, &inst_len,
+            nullptr, nullptr, nullptr, nullptr) != 0) {
+        break;
+      }
+      HKEY inst_key = nullptr;
+      if (RegOpenKeyExW(dev_key, inst_name, 0, KEY_READ, &inst_key) != 0) {
+        continue;
+      }
+      WCHAR cls[64] = {};
+      DWORD bytes = sizeof(cls) - sizeof(WCHAR), rtype = 0;
+      BOOL is_disp = FALSE;
+      if (RegQueryValueExW(
+            inst_key, L"ClassGUID", nullptr, &rtype,
+            (BYTE *)cls, &bytes) == 0 && rtype == REG_SZ &&
+          _wcsicmp(cls, L"{4d36e968-e325-11ce-bfc1-08002be10318}") == 0) {
+        is_disp = TRUE;
+      }
+      else {
+        bytes = sizeof(cls) - sizeof(WCHAR);
+        if (RegQueryValueExW(
+              inst_key, L"Class", nullptr, &rtype,
+              (BYTE *)cls, &bytes) == 0 && rtype == REG_SZ &&
+            _wcsicmp(cls, L"Display") == 0) {
+          is_disp = TRUE;
+        }
+      }
+      if (is_disp) {
+        uint32_t bus = 0, dev = 0, fn = 0;
+        BOOL have_bdf = FALSE;
+        WCHAR loc[256] = {};
+        bytes = sizeof(loc) - sizeof(WCHAR);
+        if (RegQueryValueExW(
+              inst_key, L"LocationInformation", nullptr, &rtype,
+              (BYTE *)loc, &bytes) == 0 && rtype == REG_SZ &&
+            parse_w_uint_after(loc, L"PCI bus ", &bus) &&
+            parse_w_uint_after(loc, L"device ", &dev) &&
+            parse_w_uint_after(loc, L"function ", &fn)) {
+          have_bdf = TRUE;
+        }
+        else {
+          DWORD reg_bus = 0, reg_addr = 0;
+          bytes = sizeof(reg_bus);
+          BOOL ok_bus = RegQueryValueExW(
+            inst_key, L"BusNumber", nullptr, &rtype,
+            (BYTE *)&reg_bus, &bytes) == 0 && rtype == REG_DWORD;
+          bytes = sizeof(reg_addr);
+          BOOL ok_addr = RegQueryValueExW(
+            inst_key, L"Address", nullptr, &rtype,
+            (BYTE *)&reg_addr, &bytes) == 0 && rtype == REG_DWORD;
+          if (ok_bus && ok_addr) {
+            bus = reg_bus;
+            dev = (reg_addr >> 16) & 0xFFFFu;
+            fn = reg_addr & 0xFFFFu;
+            have_bdf = TRUE;
+          }
+        }
+        if (have_bdf) {
+          if (!found_fallback && disp_seen == phys_index) {
+            fb_bus = bus;
+            fb_dev = dev;
+            fb_fn = fn;
+            found_fallback = TRUE;
+          }
+          disp_seen++;
+          if (!found_exact && have_ven && have_dev &&
+              ven == physical->properties.vendorID &&
+              dev_id == physical->properties.deviceID) {
+            if (exact_seen == same_ordinal) {
+              ex_bus = bus;
+              ex_dev = dev;
+              ex_fn = fn;
+              found_exact = TRUE;
+            }
+            exact_seen++;
+          }
+        }
+      }
+      RegCloseKey(inst_key);
+    }
+    RegCloseKey(dev_key);
+  }
+  RegCloseKey(pci_key);
+
+  if (found_exact) {
+    *dom_out = 0;
+    *bus_out = ex_bus;
+    *dev_out = ex_dev;
+    *fn_out = ex_fn;
+    return TRUE;
+  }
+  if (found_fallback) {
+    *dom_out = 0;
+    *bus_out = fb_bus;
+    *dev_out = fb_dev;
+    *fn_out = fb_fn;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static BOOL resolve_pci_bus_info(
+  VkPhysicalDevice physical,
+  uint32_t *dom_out,
+  uint32_t *bus_out,
+  uint32_t *dev_out,
+  uint32_t *fn_out
+)
+{
+  MvkPhysicalCache *c = physical_cache(physical);
+  if (c) {
+    AcquireSRWLockShared(&c->lock);
+    uint8_t known = c->pci_known;
+    uint8_t valid = c->pci_valid;
+    uint32_t dom = c->pci_domain;
+    uint32_t bus = c->pci_bus;
+    uint32_t dev = c->pci_device;
+    uint32_t fn = c->pci_function;
+    ReleaseSRWLockShared(&c->lock);
+    if (known) {
+      if (valid) {
+        *dom_out = dom;
+        *bus_out = bus;
+        *dev_out = dev;
+        *fn_out = fn;
+      }
+      return valid != 0;
+    }
+  }
+
+  uint32_t dom = 0, bus = 0, dev = 0, fn = 0;
+  BOOL ok = query_guest_pci_bus_info(physical, &dom, &bus, &dev, &fn);
+  if (ok && c) {
+    AcquireSRWLockExclusive(&c->lock);
+    if (!c->pci_known) {
+      c->pci_domain = dom;
+      c->pci_bus = bus;
+      c->pci_device = dev;
+      c->pci_function = fn;
+      c->pci_valid = 1;
+      c->pci_known = 1;
+    }
+    else {
+      dom = c->pci_domain;
+      bus = c->pci_bus;
+      dev = c->pci_device;
+      fn = c->pci_function;
+    }
+    ReleaseSRWLockExclusive(&c->lock);
+  }
+  if (ok) {
+    *dom_out = dom;
+    *bus_out = bus;
+    *dev_out = dev;
+    *fn_out = fn;
+  }
+  return ok;
+}
+
 static BOOL sanitize_props_chain(
   VkPhysicalDevice physical,
   VkBaseOutStructure *next
@@ -926,6 +1252,21 @@ static BOOL sanitize_props_chain(
         all_cacheable = FALSE;
       }
       sanitize_id_uuids(physical, p11->deviceUUID, p11->driverUUID, &luid, ok);
+    }
+    else if (s->sType ==
+             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT) {
+      VkPhysicalDevicePCIBusInfoPropertiesEXT *pci =
+        (VkPhysicalDevicePCIBusInfoPropertiesEXT *)s;
+      uint32_t dom = 0, bus = 0, dev = 0, fn = 0;
+      if (resolve_pci_bus_info(physical, &dom, &bus, &dev, &fn)) {
+        pci->pciDomain = dom;
+        pci->pciBus = bus;
+        pci->pciDevice = dev;
+        pci->pciFunction = fn;
+      }
+      else {
+        all_cacheable = FALSE;
+      }
     }
   }
   return all_cacheable;

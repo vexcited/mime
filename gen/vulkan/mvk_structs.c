@@ -26182,7 +26182,6 @@ const char *const mvk_supported_extensions[] = {
     "VK_EXT_device_generated_commands",
     "VK_KHR_device_fault",
     "VK_KHR_maintenance8",
-    "VK_MESA_image_alignment_control",
     "VK_KHR_shader_fma",
     "VK_NV_push_constant_bank",
     "VK_EXT_ray_tracing_invocation_reorder",

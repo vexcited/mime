@@ -7,6 +7,7 @@
 #include "opengl32.h"
 
 #include <mime/glcompat.h>
+#include <mime/gpu_identity.h>
 
 #define INFO_CAPACITY (128u << 10)
 
@@ -2272,8 +2273,31 @@ GLAPI void APIENTRY glProgramUniformMatrix4x3dv(GLuint program, GLint l, GLsizei
  * the binary of a program is its shader sources and the bindings made before the link, in a format of this driver: a
  * program loaded from it links again on the host. a binary kept from another driver version or another driver does not load.
  */
-#define PROGRAM_BINARY_FORMAT 0x4D494D31
-static const char g_binary_magic[8] = {'M', 'I', 'M', 'E', 'P', 'B', '1', 0};
+static const uint8_t g_binary_magic[8] = {
+  0xD3u, 0x4Bu, 0xA9u, 0x17u, 0x01u, 0x00u, 0x00u, 0x00u,
+};
+
+GLenum gl_program_binary_format(void)
+{
+  if (MimeArm64Machine()) {
+    return 0x8FC0u;
+  }
+  uint32_t vendor = GlDev.hdr ? GlDev.hdr->vendor_id : 0u;
+  switch (vendor) {
+    case 0x10DEu:
+      return 0x8E21u;
+    case 0x1002u:
+      return 0x904Au;
+    case 0x8086u:
+      return 0x0001u;
+    case 0x5143u:
+      return 0x8FC0u;
+    case 0x13B5u:
+      return 0x8F61u;
+    default:
+      return 0x8E21u;
+  }
+}
 
 static SIZE_T binary_size(const GlProgram *p)
 {
@@ -2322,8 +2346,9 @@ GLAPI void APIENTRY glGetProgramBinary(GLuint name, GLsizei size, GLsizei *lengt
     at = binary_put(at, p->frag_bindings, p->frag_bindings_len);
     if (length)
         *length = (GLsizei)need;
-    if (format)
-        *format = PROGRAM_BINARY_FORMAT;
+    if (format) {
+      *format = gl_program_binary_format();
+    }
 }
 
 GLAPI void APIENTRY glProgramBinary(GLuint name, GLenum format, const void *binary, GLsizei size)
@@ -2334,7 +2359,7 @@ GLAPI void APIENTRY glProgramBinary(GLuint name, GLenum format, const void *bina
         gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
-    if (format != PROGRAM_BINARY_FORMAT) {
+    if (format != gl_program_binary_format()) {
         gl_error(ctx, GL_INVALID_ENUM);
         return;
     }

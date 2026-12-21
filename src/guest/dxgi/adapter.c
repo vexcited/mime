@@ -72,21 +72,106 @@ static HRESULT STDMETHODCALLTYPE adapter_get_parent(IDXGIAdapter4 *iface, REFIID
     return factory->lpVtbl->QueryInterface(factory, riid, parent);
 }
 
-/* index n - 1 finds the monitor whose device is \\.\DISPLAYn. */
 typedef struct FIND_MONITOR {
-    UINT index;
-    HMONITOR monitor;
+  UINT index;
+  UINT seen;
+  UINT owned_mask;
+  BOOL filter_mask;
+  HMONITOR monitor;
 } FIND_MONITOR;
 
-static BOOL CALLBACK find_monitor(HMONITOR monitor, HDC dc, LPRECT rect, LPARAM param)
+typedef struct DXGI_DC_PATH_INFO {
+  LUID SourceAdapterId;
+  UINT32 SourceId;
+  UINT32 SourceModeIdx;
+  UINT32 SourceStatusFlags;
+  UCHAR TargetInfo[48];
+  UINT32 Flags;
+} DXGI_DC_PATH_INFO;
+
+static BOOL adapter_monitor_mask(LUID luid, UINT *mask_out)
 {
-    FIND_MONITOR *find = (FIND_MONITOR *)param;
-    UINT number;
-    if (DxgiMonitorNumber(monitor, &number) && number == find->index + 1) {
-        find->monitor = monitor;
-        return FALSE;
-    }
+  typedef LONG(WINAPI *GET_SIZES_FN)(UINT32, UINT32 *, UINT32 *);
+  typedef LONG(WINAPI *QUERY_DC_FN)(UINT32, UINT32 *, void *, UINT32 *, void *,
+                                    void *);
+  HMODULE user32 = GetModuleHandleW(L"user32.dll");
+  if (!user32)
+    user32 = LoadLibraryW(L"user32.dll");
+  if (!user32)
+    return FALSE;
+  GET_SIZES_FN get_sizes =
+    (GET_SIZES_FN)GetProcAddress(user32, "GetDisplayConfigBufferSizes");
+  QUERY_DC_FN query_dc =
+    (QUERY_DC_FN)GetProcAddress(user32, "QueryDisplayConfig");
+  if (!get_sizes || !query_dc)
+    return FALSE;
+  UINT32 path_count = 0;
+  UINT32 mode_count = 0;
+  if (get_sizes(2u, &path_count, &mode_count) != 0)
+    return FALSE;
+  if (!path_count) {
+    *mask_out = 0;
     return TRUE;
+  }
+  if (path_count > 32)
+    path_count = 32;
+  if (mode_count > 64)
+    mode_count = 64;
+  DXGI_DC_PATH_INFO paths[32];
+  UCHAR modes[64][64];
+  if (query_dc(2u, &path_count, paths, &mode_count, modes, nullptr) != 0)
+    return FALSE;
+  const DxgiVulkan *vk = DxgiGetVulkan();
+  BOOL any_known = FALSE;
+  UINT mask = 0;
+  for (UINT32 i = 0; i < path_count; i++) {
+    LUID pid = paths[i].SourceAdapterId;
+    if (pid.LowPart == luid.LowPart && pid.HighPart == luid.HighPart) {
+      any_known = TRUE;
+      if (paths[i].SourceId < 32u)
+        mask |= 1u << paths[i].SourceId;
+      continue;
+    }
+    if (!any_known && vk) {
+      for (UINT j = 0; j < vk->listed; j++) {
+        LUID gl = vk->list[j]->desc.AdapterLuid;
+        if (gl.LowPart == pid.LowPart && gl.HighPart == pid.HighPart) {
+          any_known = TRUE;
+          break;
+        }
+      }
+    }
+  }
+  if (!any_known)
+    return FALSE;
+  *mask_out = mask;
+  return TRUE;
+}
+
+static BOOL CALLBACK find_monitor(HMONITOR monitor, HDC dc, LPRECT rect,
+                                  LPARAM param)
+{
+  (void)dc;
+  (void)rect;
+  FIND_MONITOR *find = (FIND_MONITOR *)param;
+  UINT number = 0;
+  if (!DxgiMonitorNumber(monitor, &number) || number == 0)
+    return TRUE;
+  if (find->filter_mask) {
+    if (number - 1 >= 32 || !(find->owned_mask & (1u << (number - 1))))
+      return TRUE;
+    if (find->seen == find->index) {
+      find->monitor = monitor;
+      return FALSE;
+    }
+    find->seen++;
+    return TRUE;
+  }
+  if (number == find->index + 1) {
+    find->monitor = monitor;
+    return FALSE;
+  }
+  return TRUE;
 }
 
 static BOOL adapter_has_display(const DxgiGpu *gpu)
@@ -143,7 +228,11 @@ static HRESULT STDMETHODCALLTYPE adapter_enum_outputs(
   DxgiAdapter *adapter = impl(iface);
   if (!adapter_has_display(adapter->gpu))
     return DXGI_ERROR_NOT_FOUND;
-  FIND_MONITOR find = {index, nullptr};
+  FIND_MONITOR find = {index, 0, 0, FALSE, nullptr};
+  find.filter_mask = adapter_monitor_mask(adapter->gpu->desc.AdapterLuid,
+                                          &find.owned_mask);
+  if (find.filter_mask && !find.owned_mask)
+    return DXGI_ERROR_NOT_FOUND;
   EnumDisplayMonitors(nullptr, nullptr, find_monitor, (LPARAM)&find);
   if (!find.monitor)
     return DXGI_ERROR_NOT_FOUND;

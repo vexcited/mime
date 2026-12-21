@@ -233,11 +233,11 @@ static char *lift_source(const char *src, size_t len, bool fragment, const MimeG
     int builtin = fragment ? fragment_builtin(text) : 0;
     if (builtin) {
         if (builtin == 1) {
-            buf_str(&out, "#define gl_FragColor mime_FragColor\n");
-            buf_str(&decl, "layout(location = 0) out vec4 mime_FragColor;\n");
+            buf_str(&out, "#define gl_FragColor cg_FragColor\n");
+            buf_str(&decl, "layout(location = 0) out vec4 cg_FragColor;\n");
         } else {
-            buf_str(&out, "#define gl_FragData mime_FragData\n");
-            buf_fmt(&decl, "layout(location = 0) out vec4 mime_FragData[%d];\n", frag_data_count(text));
+            buf_str(&out, "#define gl_FragData cg_FragData\n");
+            buf_fmt(&decl, "layout(location = 0) out vec4 cg_FragData[%d];\n", frag_data_count(text));
         }
     }
 

@@ -268,7 +268,8 @@ static HRESULT STDMETHODCALLTYPE output_find_closest_matching_mode1(IDXGIOutput6
 {
     if (!mode || !closest)
         return DXGI_ERROR_INVALID_CALL;
-    if ((!mode->Width) != (!mode->Height) || (!mode->RefreshRate.Numerator) != (!mode->RefreshRate.Denominator))
+    if ((!mode->Width) != (!mode->Height) ||
+        (mode->RefreshRate.Numerator && !mode->RefreshRate.Denominator))
         return DXGI_ERROR_INVALID_CALL;
     if (mode->Format == DXGI_FORMAT_UNKNOWN && !device)
         return DXGI_ERROR_INVALID_CALL;

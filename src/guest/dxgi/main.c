@@ -221,10 +221,19 @@ static UINT describe(DxgiGpu *gpu, UINT index, KmtAdapterSlot *kmt,
   ULONG64 shared = 0;
   for (UINT i = 0; i < gpu->memory.memoryHeapCount; i++) {
     const VkMemoryHeap *heap = &gpu->memory.memoryHeaps[i];
-    if (heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-      dedicated += heap->size;
-    else
+    if (heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+      if (gpu->properties.vendorID == 0x10DEu) {
+        if (heap->size > dedicated) {
+          dedicated = heap->size;
+        }
+      }
+      else {
+        dedicated += heap->size;
+      }
+    }
+    else {
       shared += heap->size;
+    }
   }
   KmtAdapterSlot *slot =
     pick_gpu_slot(kmt, kmt_count, desc->VendorId, desc->DeviceId);

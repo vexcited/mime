@@ -876,8 +876,9 @@ GLAPI void APIENTRY glFinish(void)
 
 static const char *gl_vendor_text(void)
 {
-  if (MimeArm64Machine())
+  if (MimeArm64Machine()) {
     return "Qualcomm";
+  }
 
   switch (GlDev.hdr->vendor_id) {
     case 0x10DE:
@@ -890,10 +891,8 @@ static const char *gl_vendor_text(void)
       return "Qualcomm";
     case 0x13B5:
       return "ARM";
-    case 0x10005:
-      return "Microsoft Corporation";
     default:
-      return "Unknown";
+      return "Microsoft Corporation";
   }
 }
 
@@ -929,28 +928,48 @@ static const char *gl_version_text(GlContext *ctx)
     USHORT parts[4] = {31, 0, 63, 7};
     ULONG vendor = GlDev.hdr->vendor_id;
     ULONG drv = GlDev.hdr->driver_version;
-    if (!MimeArm64Machine())
+    BOOL arm64 = MimeArm64Machine();
+    if (!arm64) {
       MimeGpuDriverVersion(vendor, drv, parts);
-    if (!MimeArm64Machine() && vendor == 0x10DE) {
+    }
+    if (arm64 || vendor == 0x5143) {
+      _snprintf(
+        ctx->version, sizeof(ctx->version) - 1,
+        "%d.%d.0 Qualcomm %u.%u.%u.%u", ctx->major, ctx->minor,
+        parts[0], parts[1], parts[2], parts[3]
+      );
+    }
+    else if (vendor == 0x10DE) {
       ULONG nv_maj = 0, nv_min = 0;
       MimeGpuNvidiaVersion(drv, &nv_maj, &nv_min);
-      _snprintf(ctx->version, sizeof(ctx->version) - 1,
-                "%d.%d.0 NVIDIA %lu.%02lu", ctx->major, ctx->minor,
-                nv_maj, nv_min);
+      _snprintf(
+        ctx->version, sizeof(ctx->version) - 1,
+        "%d.%d.0 NVIDIA %lu.%02lu", ctx->major, ctx->minor, nv_maj, nv_min
+      );
     }
-    else if (!MimeArm64Machine() && vendor == 0x1002) {
+    else if (vendor == 0x1002) {
       const char *prof = (ctx->profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB)
         ? "Core"
         : "Compatibility";
-      _snprintf(ctx->version, sizeof(ctx->version) - 1,
-                "%d.%d.0 %s Profile Context %u.%u.%u.%u",
-                ctx->major, ctx->minor, prof,
-                parts[0], parts[1], parts[2], parts[3]);
+      _snprintf(
+        ctx->version, sizeof(ctx->version) - 1,
+        "%d.%d.0 %s Profile Context %u.%u.%u.%u", ctx->major, ctx->minor,
+        prof, parts[0], parts[1], parts[2], parts[3]
+      );
+    }
+    else if (vendor == 0x8086) {
+      _snprintf(
+        ctx->version, sizeof(ctx->version) - 1,
+        "%d.%d.0 - Build %u.%u.%u.%u", ctx->major, ctx->minor,
+        parts[0], parts[1], parts[2], parts[3]
+      );
     }
     else {
-      _snprintf(ctx->version, sizeof(ctx->version) - 1,
-                "%d.%d.0 - Build %u.%u.%u.%u", ctx->major, ctx->minor,
-                parts[0], parts[1], parts[2], parts[3]);
+      _snprintf(
+        ctx->version, sizeof(ctx->version) - 1,
+        "%d.%d.0 %u.%u.%u.%u", ctx->major, ctx->minor,
+        parts[0], parts[1], parts[2], parts[3]
+      );
     }
     ctx->version[sizeof(ctx->version) - 1] = 0;
   }
@@ -1020,6 +1039,7 @@ static GLint gl_enum_of_bool(BOOL b)
 
 /* values as doubles; the typed getters convert. returns the count, 0 if pname is unknown. */
 extern int gl_wgl_format_samples(int format);
+extern GLenum gl_program_binary_format(void);
 
 static int get_values(GlContext *ctx, GLenum pname, GLdouble *v, BOOL *colors)
 {
@@ -1428,12 +1448,14 @@ static int get_values(GlContext *ctx, GLenum pname, GLdouble *v, BOOL *colors)
         v[0] = 0;
         return 1;
     case GL_NUM_SHADER_BINARY_FORMATS:
+      v[0] = 0;
+      return 1;
     case GL_NUM_PROGRAM_BINARY_FORMATS:
-        v[0] = 1;
-        return 1;
+      v[0] = 1;
+      return 1;
     case GL_PROGRAM_BINARY_FORMATS:
-        v[0] = 0x4D494D31;
-        return 1;
+      v[0] = (GLdouble)gl_program_binary_format();
+      return 1;
     case GL_MAX_UNIFORM_BLOCK_SIZE:
         v[0] = 16384;
         return 1;

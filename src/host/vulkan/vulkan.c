@@ -22,8 +22,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #ifndef __APPLE__
+#include <dirent.h>
 #include <sys/resource.h>
 #endif
 #include <time.h>
@@ -526,6 +528,278 @@ static bool protocol_has(const char *name)
     return false;
 }
 
+static bool is_disallowed_vk_extension(const char *name)
+{
+  if (!name || !name[0]) {
+    return true;
+  }
+  if (!strncmp(name, "VK_MESA_", 8) ||
+      !strncmp(name, "VK_MVK_", 7) ||
+      !strncmp(name, "VK_EXT_metal_", 13) ||
+      !strncmp(name, "VK_KHR_xcb_", 11) ||
+      !strncmp(name, "VK_KHR_xlib_", 12) ||
+      !strncmp(name, "VK_KHR_wayland_", 15) ||
+      !strncmp(name, "VK_KHR_android_", 15) ||
+      !strncmp(name, "VK_ANDROID_", 11) ||
+      !strncmp(name, "VK_FUCHSIA_", 11) ||
+      !strncmp(name, "VK_GGP_", 7) ||
+      !strncmp(name, "VK_QNX_", 7) ||
+      !strncmp(name, "VK_NN_", 6)) {
+    return true;
+  }
+  if (!strcmp(name, "VK_EXT_image_drm_format_modifier") ||
+      !strcmp(name, "VK_EXT_physical_device_drm") ||
+      !strcmp(name, "VK_EXT_external_memory_dma_buf") ||
+      !strcmp(name, "VK_EXT_acquire_drm_display") ||
+      !strcmp(name, "VK_EXT_acquire_xlib_display") ||
+      !strcmp(name, "VK_GOOGLE_surfaceless_query") ||
+      !strcmp(name, "VK_KHR_external_memory_fd") ||
+      !strcmp(name, "VK_KHR_external_semaphore_fd") ||
+      !strcmp(name, "VK_KHR_external_fence_fd")) {
+    return true;
+  }
+  return false;
+}
+
+static bool vk_ci_prefix(const char *s, size_t slen, const char *tok)
+{
+  size_t n = strlen(tok);
+  if (slen < n) {
+    return false;
+  }
+  if (slen > n && s[n] != ' ' && s[n] != '-' && s[n] != '/' && s[n] != ',') {
+    return false;
+  }
+  for (size_t i = 0; i < n; i++) {
+    unsigned char a = (unsigned char)s[i];
+    unsigned char b = (unsigned char)tok[i];
+    if (a >= 'A' && a <= 'Z') {
+      a = (unsigned char)(a - 'A' + 'a');
+    }
+    if (b >= 'A' && b <= 'Z') {
+      b = (unsigned char)(b - 'A' + 'a');
+    }
+    if (a != b) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool vk_ci_contains(const char *hay, const char *needle)
+{
+  size_t n = strlen(needle);
+  if (!n) {
+    return true;
+  }
+  for (const char *p = hay; *p; p++) {
+    size_t i = 0;
+    for (; i < n && p[i]; i++) {
+      unsigned char a = (unsigned char)p[i];
+      unsigned char b = (unsigned char)needle[i];
+      if (a >= 'A' && a <= 'Z') {
+        a = (unsigned char)(a - 'A' + 'a');
+      }
+      if (b >= 'A' && b <= 'Z') {
+        b = (unsigned char)(b - 'A' + 'a');
+      }
+      if (a != b) {
+        break;
+      }
+    }
+    if (i == n) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool vk_gpu_codename(const char *text, size_t length)
+{
+  static const char *const tags[] = {
+    "mesa", "radv", "llvm", "llvmpipe", "nvk", "anv", "zink", "turnip",
+    "panvk", "honeykrisp", "kosmickrisp", "moltenvk", "venus", "dozen",
+    "v3dv", "hasvk", "lavapipe", "swiftshader", "virgl", "crocus", "iris",
+    "radeonsi", "nouveau", "softpipe", "freedreno", "etnaviv", "lima",
+    "panfrost", "asahi", "d3d12", "gfxstream",
+    "tgl", "adl", "rpl", "mtl", "arl", "lnl", "ptl", "bmg", "dg1", "dg2",
+    "skl", "kbl", "cfl", "icl", "whl", "cml", "ehl", "jsl", "rkl", "bdw",
+    "hsw", "ivb", "snb",
+  };
+  if (!length) {
+    return false;
+  }
+  for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) {
+    if (vk_ci_prefix(text, length, tags[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void sanitize_vk_gpu_name(const char *name, char *out, size_t cap)
+{
+  if (!cap) {
+    return;
+  }
+  size_t length = strlen(name);
+  if (length > 5 && vk_ci_prefix(name, 5, "mesa") && name[4] == ' ') {
+    name += 5;
+    length -= 5;
+  }
+  while (length > 3 && name[length - 1] == ')') {
+    size_t open = length - 1;
+    while (open && name[open] != '(') {
+      open--;
+    }
+    if (open > 1 && name[open - 1] == ' ' &&
+        vk_gpu_codename(name + open + 1, length - open - 2)) {
+      length = open - 1;
+    }
+    else {
+      break;
+    }
+  }
+  size_t n = length + 1 < cap ? length : cap - 1;
+  memmove(out, name, n);
+  out[n] = 0;
+  for (size_t i = 0; i + 2 < n; i++) {
+    if (out[i] != '(') {
+      continue;
+    }
+    if (out[i + 1] == 'r' && out[i + 2] == ')') {
+      out[i + 1] = 'R';
+    }
+    else if (i + 3 < n && out[i + 1] == 't' && out[i + 2] == 'm' &&
+             out[i + 3] == ')') {
+      out[i + 1] = 'T';
+      out[i + 2] = 'M';
+    }
+  }
+}
+
+static bool is_non_windows_vk_driver(VkDriverId id)
+{
+  switch (id) {
+    case VK_DRIVER_ID_AMD_OPEN_SOURCE:
+    case VK_DRIVER_ID_MESA_RADV:
+    case VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA:
+    case VK_DRIVER_ID_GOOGLE_SWIFTSHADER:
+    case VK_DRIVER_ID_MESA_LLVMPIPE:
+    case VK_DRIVER_ID_MOLTENVK:
+    case VK_DRIVER_ID_MESA_TURNIP:
+    case VK_DRIVER_ID_MESA_V3DV:
+    case VK_DRIVER_ID_MESA_PANVK:
+    case VK_DRIVER_ID_MESA_VENUS:
+    case VK_DRIVER_ID_MESA_DOZEN:
+    case VK_DRIVER_ID_MESA_NVK:
+    case VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA:
+    case VK_DRIVER_ID_MESA_HONEYKRISP:
+    case VK_DRIVER_ID_MESA_KOSMICKRISP:
+    case VK_DRIVER_ID_MESA_GFXSTREAM:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static bool has_linux_driver_token(const char *s)
+{
+  return vk_ci_contains(s, "mesa") || vk_ci_contains(s, "radv") ||
+         vk_ci_contains(s, "nvk") || vk_ci_contains(s, "llvm") ||
+         vk_ci_contains(s, "zink") || vk_ci_contains(s, "turnip") ||
+         vk_ci_contains(s, "panvk") || vk_ci_contains(s, "honeykrisp") ||
+         vk_ci_contains(s, "kosmickrisp") || vk_ci_contains(s, "moltenvk") ||
+         vk_ci_contains(s, "lavapipe") || vk_ci_contains(s, "swiftshader") ||
+         vk_ci_contains(s, "mime");
+}
+
+static void sanitize_vk_driver_fields(
+  const VkPhysicalDeviceProperties *props, VkDriverId *driver_id,
+  char name[VK_MAX_DRIVER_NAME_SIZE], char info[VK_MAX_DRIVER_INFO_SIZE])
+{
+  bool non_win = is_non_windows_vk_driver(*driver_id);
+  bool bad_str = has_linux_driver_token(name) || has_linux_driver_token(info);
+  if (!non_win && !bad_str) {
+    return;
+  }
+  switch (props->vendorID) {
+    case 0x10DEu: {
+      uint32_t maj = 560u, min = 94u;
+      if (!non_win) {
+        maj = (props->driverVersion >> 22) & 0x3FFu;
+        min = (props->driverVersion >> 14) & 0xFFu;
+      }
+      *driver_id = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+      mime_strlcpy(name, "NVIDIA", VK_MAX_DRIVER_NAME_SIZE);
+      snprintf(info, VK_MAX_DRIVER_INFO_SIZE, "%u.%02u", maj, min);
+      return;
+    }
+    case 0x1002u:
+      *driver_id = VK_DRIVER_ID_AMD_PROPRIETARY;
+      mime_strlcpy(name, "AMD proprietary driver", VK_MAX_DRIVER_NAME_SIZE);
+      snprintf(info, VK_MAX_DRIVER_INFO_SIZE, "25.3.1");
+      return;
+    case 0x8086u:
+      *driver_id = VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
+      mime_strlcpy(name, "Intel Corporation", VK_MAX_DRIVER_NAME_SIZE);
+      mime_strlcpy(info, "Intel driver", VK_MAX_DRIVER_INFO_SIZE);
+      return;
+    case 0x5143u:
+      *driver_id = VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
+      mime_strlcpy(name, "Qualcomm Technologies Inc. Adreno Vulkan Driver",
+                   VK_MAX_DRIVER_NAME_SIZE);
+      mime_strlcpy(info, "Driver Version: 31.0.100.0", VK_MAX_DRIVER_INFO_SIZE);
+      return;
+    case 0x13B5u:
+      *driver_id = VK_DRIVER_ID_ARM_PROPRIETARY;
+      mime_strlcpy(name, "ARM proprietary driver", VK_MAX_DRIVER_NAME_SIZE);
+      mime_strlcpy(info, "31.0.100.0", VK_MAX_DRIVER_INFO_SIZE);
+      return;
+    default:
+      if (non_win) {
+        *driver_id = (VkDriverId)0;
+      }
+      mime_strlcpy(name, "Display Driver", VK_MAX_DRIVER_NAME_SIZE);
+      mime_strlcpy(info, "10.0.26300.1", VK_MAX_DRIVER_INFO_SIZE);
+      return;
+  }
+}
+
+static __thread const MvkDispatch *t_real_props_fn;
+
+static VKAPI_ATTR void VKAPI_CALL sanitized_get_physical_device_properties(
+  VkPhysicalDevice physical, VkPhysicalDeviceProperties *props)
+{
+  t_real_props_fn->vkGetPhysicalDeviceProperties(physical, props);
+  sanitize_vk_gpu_name(props->deviceName, props->deviceName,
+                       sizeof(props->deviceName));
+}
+
+static VKAPI_ATTR void VKAPI_CALL sanitized_get_physical_device_properties2(
+  VkPhysicalDevice physical, VkPhysicalDeviceProperties2 *props2)
+{
+  t_real_props_fn->vkGetPhysicalDeviceProperties2(physical, props2);
+  sanitize_vk_gpu_name(props2->properties.deviceName,
+                       props2->properties.deviceName,
+                       sizeof(props2->properties.deviceName));
+  for (VkBaseOutStructure *s = (VkBaseOutStructure *)props2->pNext; s;
+       s = s->pNext) {
+    if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
+      VkPhysicalDeviceVulkan12Properties *v12 =
+        (VkPhysicalDeviceVulkan12Properties *)s;
+      sanitize_vk_driver_fields(&props2->properties, &v12->driverID,
+                                v12->driverName, v12->driverInfo);
+    }
+    else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) {
+      VkPhysicalDeviceDriverProperties *drv =
+        (VkPhysicalDeviceDriverProperties *)s;
+      sanitize_vk_driver_fields(&props2->properties, &drv->driverID,
+                                drv->driverName, drv->driverInfo);
+    }
+  }
+}
+
 /* the instance extensions of the host the protocol carries: (u32 count, then names). */
 static void instance_extensions(MvkCall *call)
 {
@@ -559,13 +833,15 @@ static void instance_extensions(MvkCall *call)
         wsi_count++;
     uint32_t n = wsi_count;
     for (uint32_t i = 0; i < count; i++)
-        if (protocol_has(list[i].extensionName))
+        if (protocol_has(list[i].extensionName) &&
+            !is_disallowed_vk_extension(list[i].extensionName))
             n++;
     mvk_put_u32(e, n);
     for (uint32_t i = 0; i < wsi_count; i++)
         mvk_put_bytes(e, &wsi[i], sizeof(wsi[i]));
     for (uint32_t i = 0; i < count; i++)
-        if (protocol_has(list[i].extensionName))
+        if (protocol_has(list[i].extensionName) &&
+            !is_disallowed_vk_extension(list[i].extensionName))
             mvk_put_bytes(e, &list[i], sizeof(list[i]));
     free(list);
     mvk_reply_end(call);
@@ -1021,31 +1297,225 @@ static uint32_t importable_types(MvkConnection *c, VkPhysicalDevice physical)
     return bits;
 }
 
-/* binds the guest's ids to the physical devices; replies with their count and importable memory types. */
+typedef struct SelectedPhysicalDevice {
+  VkPhysicalDevice handle;
+  VkPhysicalDeviceProperties props;
+  VkPhysicalDevicePCIBusInfoPropertiesEXT pci;
+  bool has_pci;
+  int rank;
+  int icd_rank;
+} SelectedPhysicalDevice;
+
+static int gpu_rank(VkPhysicalDeviceType type)
+{
+  if (type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+    return 0;
+  }
+  if (type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+    return 1;
+  }
+  return 2;
+}
+
+static int gpu_icd_rank(uint32_t vendor, VkDriverId driver)
+{
+  switch (driver) {
+    case VK_DRIVER_ID_MESA_LLVMPIPE:
+    case VK_DRIVER_ID_GOOGLE_SWIFTSHADER:
+    case VK_DRIVER_ID_MESA_VENUS:
+    case VK_DRIVER_ID_MESA_DOZEN:
+      return 10;
+    default:
+      break;
+  }
+  if (vendor == 0x10DEu) {
+    if (driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY) {
+      return 0;
+    }
+    if (driver == VK_DRIVER_ID_MESA_NVK) {
+      return 2;
+    }
+  }
+  else if (vendor == 0x1002u) {
+    if (driver == VK_DRIVER_ID_MESA_RADV) {
+      return 0;
+    }
+    if (driver == VK_DRIVER_ID_AMD_PROPRIETARY) {
+      return 1;
+    }
+    if (driver == VK_DRIVER_ID_AMD_OPEN_SOURCE) {
+      return 2;
+    }
+  }
+  else if (vendor == 0x8086u) {
+    if (driver == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) {
+      return 0;
+    }
+    if (driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS) {
+      return 1;
+    }
+  }
+  return 3;
+}
+
+static bool dev_has_ext(
+  PFN_vkEnumerateDeviceExtensionProperties enum_ext,
+  VkPhysicalDevice dev, const char *name)
+{
+  if (!enum_ext) {
+    return false;
+  }
+  uint32_t count = 0;
+  if (enum_ext(dev, nullptr, &count, nullptr) != VK_SUCCESS || !count) {
+    return false;
+  }
+  VkExtensionProperties *exts = malloc(count * sizeof(*exts));
+  if (!exts) {
+    return false;
+  }
+  bool found = false;
+  if (enum_ext(dev, nullptr, &count, exts) == VK_SUCCESS) {
+    for (uint32_t i = 0; i < count; i++) {
+      if (!strcmp(exts[i].extensionName, name)) {
+        found = true;
+        break;
+      }
+    }
+  }
+  free(exts);
+  return found;
+}
+
+static bool is_software_vk_device(
+  const VkPhysicalDeviceProperties *props, VkDriverId driver)
+{
+  return props->deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ||
+         driver == VK_DRIVER_ID_MESA_LLVMPIPE ||
+         driver == VK_DRIVER_ID_GOOGLE_SWIFTSHADER;
+}
+
+static uint32_t select_physical_devices(
+  PFN_vkEnumeratePhysicalDevices enumerate,
+  PFN_vkGetPhysicalDeviceProperties properties,
+  PFN_vkGetPhysicalDeviceProperties2 properties2,
+  PFN_vkEnumerateDeviceExtensionProperties enum_ext,
+  VkInstance instance, bool require_vk13,
+  SelectedPhysicalDevice *out, uint32_t max, VkResult *result_out)
+{
+  VkPhysicalDevice raw[MAX_PHYSICAL_DEVICES];
+  uint32_t raw_count = MAX_PHYSICAL_DEVICES;
+  VkResult r = (instance && enumerate && properties)
+    ? enumerate(instance, &raw_count, raw)
+    : VK_ERROR_INITIALIZATION_FAILED;
+  if (result_out) {
+    *result_out = r;
+  }
+  if (r < 0) {
+    return 0;
+  }
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < raw_count; i++) {
+    VkPhysicalDeviceProperties p = {};
+    properties(raw[i], &p);
+    if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+      continue;
+    }
+    if (require_vk13 && p.apiVersion < VK_API_VERSION_1_3) {
+      continue;
+    }
+    bool has_pci = false;
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci_info = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
+    };
+    VkPhysicalDeviceDriverProperties drv_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+    };
+    if (properties2) {
+      VkPhysicalDeviceProperties2 p2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &drv_props,
+      };
+      if (dev_has_ext(enum_ext, raw[i], VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) {
+        drv_props.pNext = &pci_info;
+        has_pci = true;
+      }
+      properties2(raw[i], &p2);
+    }
+    if (is_software_vk_device(&p, drv_props.driverID)) {
+      continue;
+    }
+    int icd = gpu_icd_rank(p.vendorID, drv_props.driverID);
+    int dup = -1;
+    if (has_pci) {
+      for (uint32_t j = 0; j < n; j++) {
+        if (out[j].has_pci &&
+            out[j].pci.pciDomain == pci_info.pciDomain &&
+            out[j].pci.pciBus == pci_info.pciBus &&
+            out[j].pci.pciDevice == pci_info.pciDevice &&
+            out[j].pci.pciFunction == pci_info.pciFunction) {
+          dup = (int)j;
+          break;
+        }
+      }
+    }
+    if (dup >= 0 && icd >= out[dup].icd_rank) {
+      continue;
+    }
+    SelectedPhysicalDevice entry = {
+      .handle = raw[i],
+      .props = p,
+      .pci = pci_info,
+      .has_pci = has_pci,
+      .rank = gpu_rank(p.deviceType),
+      .icd_rank = icd,
+    };
+    if (dup >= 0) {
+      out[dup] = entry;
+      continue;
+    }
+    if (n >= max) {
+      continue;
+    }
+    uint32_t at = n++;
+    while (at && out[at - 1].rank > entry.rank) {
+      out[at] = out[at - 1];
+      at--;
+    }
+    out[at] = entry;
+  }
+  return n;
+}
+
 static void physical_devices(MvkCall *call)
 {
-    MvkConnection *c = call->conn;
-    MvkDecoder *d = &call->in;
-    uint32_t want = mvk_get_u32(d);
-    uint64_t ids[MAX_PHYSICAL_DEVICES];
-    for (uint32_t i = 0; i < want && i < MAX_PHYSICAL_DEVICES; i++)
-        ids[i] = mvk_get_u64(d);
-    MvkEncoder *e = mvk_reply_begin(call);
-    VkPhysicalDevice devices[MAX_PHYSICAL_DEVICES];
-    uint32_t count = MAX_PHYSICAL_DEVICES;
-    VkResult result = c->instance ? c->fn.vkEnumeratePhysicalDevices(c->instance, &count, devices)
-                                  : VK_ERROR_INITIALIZATION_FAILED;
-    if (result < 0)
-        count = 0;
-    if (count > want)
-        count = want;
-    for (uint32_t i = 0; i < count; i++)
-        bind(c, ids[i], (uint64_t)(uintptr_t)devices[i]);
-    mvk_put_u32(e, (uint32_t)(result < 0 ? result : VK_SUCCESS));
-    mvk_put_u32(e, count);
-    for (uint32_t i = 0; i < count; i++)
-        mvk_put_u32(e, importable_types(c, devices[i]));
-    mvk_reply_end(call);
+  MvkConnection *c = call->conn;
+  MvkDecoder *d = &call->in;
+  uint32_t want = mvk_get_u32(d);
+  uint64_t ids[MAX_PHYSICAL_DEVICES];
+  for (uint32_t i = 0; i < want && i < MAX_PHYSICAL_DEVICES; i++) {
+    ids[i] = mvk_get_u64(d);
+  }
+  MvkEncoder *e = mvk_reply_begin(call);
+  SelectedPhysicalDevice selected[MAX_PHYSICAL_DEVICES];
+  VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+  uint32_t count = select_physical_devices(
+    c->fn.vkEnumeratePhysicalDevices,
+    c->fn.vkGetPhysicalDeviceProperties,
+    c->fn.vkGetPhysicalDeviceProperties2,
+    c->fn.vkEnumerateDeviceExtensionProperties,
+    c->instance, false, selected, MAX_PHYSICAL_DEVICES, &result);
+  if (count > want) {
+    count = want;
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    bind(c, ids[i], (uint64_t)(uintptr_t)selected[i].handle);
+  }
+  mvk_put_u32(e, (uint32_t)(result < 0 ? result : VK_SUCCESS));
+  mvk_put_u32(e, count);
+  for (uint32_t i = 0; i < count; i++) {
+    mvk_put_u32(e, importable_types(c, selected[i].handle));
+  }
+  mvk_reply_end(call);
 }
 
 static void device_extensions(MvkCall *call)
@@ -1065,13 +1535,17 @@ static void device_extensions(MvkCall *call)
     mvk_put_u32(e, (uint32_t)VK_SUCCESS);
     uint32_t n = 0;
     for (uint32_t i = 0; i < count; i++)
-        if (protocol_has(list[i].extensionName) || mvk_wsi_device_extension(list[i].extensionName))
+        if ((protocol_has(list[i].extensionName) ||
+             mvk_wsi_device_extension(list[i].extensionName)) &&
+            !is_disallowed_vk_extension(list[i].extensionName))
             n++;
     /* the guest sees one video extension; the host manages device requirements and codec details. */
     bool video = mvk_video_offered(c, physical);
     mvk_put_u32(e, n + (video ? 1 : 0));
     for (uint32_t i = 0; i < count; i++)
-        if (protocol_has(list[i].extensionName) || mvk_wsi_device_extension(list[i].extensionName))
+        if ((protocol_has(list[i].extensionName) ||
+             mvk_wsi_device_extension(list[i].extensionName)) &&
+            !is_disallowed_vk_extension(list[i].extensionName))
             mvk_put_bytes(e, &list[i], sizeof(list[i]));
     if (video) {
         VkExtensionProperties decode = {MVK_VIDEO_DECODE_EXTENSION, 1};
@@ -4213,6 +4687,22 @@ static void run_call(MvkCall *call)
         create_d12_pipeline_aside(call);
     else if (op == MVK_OP_vkDestroyPipeline && destroy_pid && !lookup(c, destroy_pid))
         ;
+    else if (op == MVK_OP_vkGetPhysicalDeviceProperties ||
+             op == MVK_OP_vkGetPhysicalDeviceProperties2) {
+        MvkDispatch wrapped = *call->fn;
+        const MvkDispatch *saved = call->fn;
+        t_real_props_fn = saved;
+        if (wrapped.vkGetPhysicalDeviceProperties)
+            wrapped.vkGetPhysicalDeviceProperties =
+                sanitized_get_physical_device_properties;
+        if (wrapped.vkGetPhysicalDeviceProperties2)
+            wrapped.vkGetPhysicalDeviceProperties2 =
+                sanitized_get_physical_device_properties2;
+        call->fn = &wrapped;
+        mvk_generated_commands[op](call);
+        call->fn = saved;
+        t_real_props_fn = nullptr;
+    }
     else if (op > MVK_OP_NONE && op < MVK_OP_GENERATED_COUNT && mvk_generated_commands[op])
         mvk_generated_commands[op](call);
     else if (op >= MVK_OP_HAND && op < MVK_OP_HAND_END)
@@ -5972,7 +6462,9 @@ bool mvk_internal_instance(MvkConnection *c, uint32_t api)
     for (const char *const *x = mvk_wsi_instance_extensions; *x && n < 8; x++)
         if (host_has(list, count, *x))
             names[n++] = *x;
-    VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "mime", 1, "mime", 1, api};
+    VkApplicationInfo app = {
+      VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, nullptr, 0, nullptr, 0, api
+    };
     VkInstanceCreateInfo info = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 0, names};
     info.enabledLayerCount = 0;
     info.ppEnabledLayerNames = nullptr;
@@ -6192,57 +6684,67 @@ static void warm_wait(void);
 /* ------------------------------------------------------------------ the gpus the machine reports */
 
 #define GPU_LIST_NAME "gpus"
-#define GPU_LIST_HEADER "mime gpus 1"
+#define GPU_LIST_HEADER "mime gpus 4"
 
-static int gpu_rank(VkPhysicalDeviceType type)
+static uint32_t gpu_list(
+  PFN_vkGetInstanceProcAddr gipa, VkInstance instance, MimeBootGpu *gpus,
+  uint32_t max)
 {
-    return type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 0 : type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1 : 2;
-}
-
-/* dxgi's adapters: no cpu drivers nor ones below vulkan 1.3, discrete ones first, vulkan's order within a kind. */
-static uint32_t gpu_list(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, MimeBootGpu *gpus, uint32_t max)
-{
-    PFN_vkEnumeratePhysicalDevices enumerate =
-        (PFN_vkEnumeratePhysicalDevices)gipa(instance, "vkEnumeratePhysicalDevices");
-    PFN_vkGetPhysicalDeviceProperties properties =
-        (PFN_vkGetPhysicalDeviceProperties)gipa(instance, "vkGetPhysicalDeviceProperties");
-    PFN_vkGetPhysicalDeviceMemoryProperties memory =
-        (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(instance, "vkGetPhysicalDeviceMemoryProperties");
-    VkPhysicalDevice devices[MAX_PHYSICAL_DEVICES];
-    uint32_t count = MAX_PHYSICAL_DEVICES, n = 0;
-    int ranks[MIME_BOOT_GPUS];
-    if (!enumerate || !properties || !memory || enumerate(instance, &count, devices) < 0)
-        return 0;
-    for (uint32_t i = 0; i < count && n < max; i++) {
-        VkPhysicalDeviceProperties p;
-        properties(devices[i], &p);
-        if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || p.apiVersion < VK_API_VERSION_1_3)
-            continue;
-        MimeBootGpu gpu = {};
-        mime_strlcpy(gpu.name, p.deviceName, sizeof(gpu.name));
-        gpu.vendor = p.vendorID;
-        gpu.device = p.deviceID;
-        gpu.driver_version = p.driverVersion;
-        gpu.integrated = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-        /* like dxgi's adapters, where an integrated gpu's memory is shared system memory. */
-        VkPhysicalDeviceMemoryProperties m;
-        memory(devices[i], &m);
-        for (uint32_t h = 0; h < m.memoryHeapCount; h++)
-            if (m.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-                gpu.memory += m.memoryHeaps[h].size;
-        if (gpu.integrated)
-            gpu.memory = 128ull << 20;
-        int rank = gpu_rank(p.deviceType);
-        uint32_t at = n++;
-        while (at && ranks[at - 1] > rank) {
-            gpus[at] = gpus[at - 1];
-            ranks[at] = ranks[at - 1];
-            at--;
-        }
-        gpus[at] = gpu;
-        ranks[at] = rank;
+  PFN_vkEnumeratePhysicalDevices enumerate =
+    (PFN_vkEnumeratePhysicalDevices)gipa(instance, "vkEnumeratePhysicalDevices");
+  PFN_vkGetPhysicalDeviceProperties properties =
+    (PFN_vkGetPhysicalDeviceProperties)gipa(
+      instance, "vkGetPhysicalDeviceProperties");
+  PFN_vkGetPhysicalDeviceProperties2 properties2 =
+    (PFN_vkGetPhysicalDeviceProperties2)gipa(
+      instance, "vkGetPhysicalDeviceProperties2");
+  PFN_vkEnumerateDeviceExtensionProperties enum_ext =
+    (PFN_vkEnumerateDeviceExtensionProperties)gipa(
+      instance, "vkEnumerateDeviceExtensionProperties");
+  PFN_vkGetPhysicalDeviceMemoryProperties memory =
+    (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
+      instance, "vkGetPhysicalDeviceMemoryProperties");
+  if (!memory) {
+    return 0;
+  }
+  uint32_t cap = max < MAX_PHYSICAL_DEVICES ? max : MAX_PHYSICAL_DEVICES;
+  SelectedPhysicalDevice selected[MAX_PHYSICAL_DEVICES];
+  uint32_t n = select_physical_devices(
+    enumerate, properties, properties2, enum_ext,
+    instance, true, selected, cap, nullptr);
+  for (uint32_t i = 0; i < n; i++) {
+    const VkPhysicalDeviceProperties *p = &selected[i].props;
+    MimeBootGpu gpu = {};
+    sanitize_vk_gpu_name(p->deviceName, gpu.name, sizeof(gpu.name));
+    gpu.vendor = p->vendorID;
+    gpu.device = p->deviceID;
+    gpu.driver_version = p->driverVersion;
+    gpu.integrated = p->deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    if (selected[i].has_pci) {
+      gpu.bus = (uint8_t)selected[i].pci.pciBus;
+      gpu.slot = (uint8_t)((selected[i].pci.pciDevice << 3) |
+                           (selected[i].pci.pciFunction & 7u));
     }
-    return n;
+    VkPhysicalDeviceMemoryProperties m;
+    memory(selected[i].handle, &m);
+    for (uint32_t h = 0; h < m.memoryHeapCount; h++) {
+      if (m.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+        if (p->vendorID == 0x10DEu) {
+          if (m.memoryHeaps[h].size > gpu.memory) {
+            gpu.memory = m.memoryHeaps[h].size;
+          }
+        }
+        else {
+          gpu.memory += m.memoryHeaps[h].size;
+        }
+      }
+    }
+    if (gpu.integrated) {
+      gpu.memory = 128ull << 20;
+    }
+    gpus[i] = gpu;
+  }
+  return n;
 }
 
 static void gpu_list_path(const MimePaths *paths, char *out, size_t size)
@@ -6250,45 +6752,62 @@ static void gpu_list_path(const MimePaths *paths, char *out, size_t size)
     snprintf(out, size, "%s/%s", paths ? paths->cache : "", GPU_LIST_NAME);
 }
 
-static void gpu_list_save(const MimePaths *paths, const MimeBootGpu *gpus, uint32_t count)
+static void gpu_list_save(const MimePaths *paths, const MimeBootGpu *gpus,
+                          uint32_t count)
 {
-    char path[MIME_PATH_MAX], part[MIME_PATH_MAX + 16];
-    gpu_list_path(paths, path, sizeof(path));
-    snprintf(part, sizeof(part), "%s.%d", path, (int)getpid());
-    FILE *f = fopen(part, "w");
-    if (!f)
-        return;
-    fprintf(f, "%s\n", GPU_LIST_HEADER);
-    for (uint32_t i = 0; i < count; i++)
-        fprintf(f, "%x %x %x %u %llu %s\n", gpus[i].vendor, gpus[i].device, gpus[i].driver_version,
-                gpus[i].integrated, (unsigned long long)gpus[i].memory, gpus[i].name);
-    if (fclose(f) != 0 || rename(part, path) != 0)
-        unlink(part);
+  char path[MIME_PATH_MAX], part[MIME_PATH_MAX + 16];
+  gpu_list_path(paths, path, sizeof(path));
+  snprintf(part, sizeof(part), "%s.%d", path, (int)getpid());
+  FILE *f = fopen(part, "w");
+  if (!f) {
+    return;
+  }
+  fprintf(f, "%s\n", GPU_LIST_HEADER);
+  for (uint32_t i = 0; i < count; i++) {
+    fprintf(f, "%x %x %x %u %x %x %llu %s\n", gpus[i].vendor, gpus[i].device,
+            gpus[i].driver_version, gpus[i].integrated, gpus[i].bus,
+            gpus[i].slot, (unsigned long long)gpus[i].memory, gpus[i].name);
+  }
+  if (fclose(f) != 0 || rename(part, path) != 0) {
+    unlink(part);
+  }
 }
 
-static bool gpu_list_load(const MimePaths *paths, MimeBootGpu *gpus, uint32_t max, uint32_t *count)
+static bool gpu_list_load(const MimePaths *paths, MimeBootGpu *gpus,
+                          uint32_t max, uint32_t *count)
 {
-    char path[MIME_PATH_MAX], line[512];
-    gpu_list_path(paths, path, sizeof(path));
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return false;
-    bool valid = fgets(line, sizeof(line), f) && !strncmp(line, GPU_LIST_HEADER, strlen(GPU_LIST_HEADER));
-    *count = 0;
-    while (valid && *count < max && fgets(line, sizeof(line), f)) {
-        MimeBootGpu gpu = {};
-        unsigned long long memory;
-        int name_at = 0;
-        if (sscanf(line, "%x %x %x %u %llu %n", &gpu.vendor, &gpu.device, &gpu.driver_version, &gpu.integrated,
-                   &memory, &name_at) < 5 || !name_at)
-            continue;
-        line[strcspn(line, "\n")] = 0;
-        mime_strlcpy(gpu.name, line + name_at, sizeof(gpu.name));
-        gpu.memory = memory;
-        gpus[(*count)++] = gpu;
+  char path[MIME_PATH_MAX], line[512];
+  gpu_list_path(paths, path, sizeof(path));
+  FILE *f = fopen(path, "r");
+  if (!f) {
+    return false;
+  }
+  bool valid = fgets(line, sizeof(line), f) &&
+               !strncmp(line, GPU_LIST_HEADER, strlen(GPU_LIST_HEADER));
+  *count = 0;
+  while (valid && *count < max && fgets(line, sizeof(line), f)) {
+    MimeBootGpu gpu = {};
+    unsigned bus = 0, slot = 0;
+    unsigned long long memory = 0;
+    int name_at = 0;
+    if (sscanf(line, "%x %x %x %u %x %x %llu%n", &gpu.vendor, &gpu.device,
+               &gpu.driver_version, &gpu.integrated, &bus, &slot, &memory,
+               &name_at) < 7) {
+      continue;
     }
-    fclose(f);
-    return valid;
+    line[strcspn(line, "\r\n")] = 0;
+    const char *name = line + name_at;
+    if (*name == ' ') {
+      name++;
+    }
+    sanitize_vk_gpu_name(name, gpu.name, sizeof(gpu.name));
+    gpu.bus = (uint8_t)bus;
+    gpu.slot = (uint8_t)slot;
+    gpu.memory = memory;
+    gpus[(*count)++] = gpu;
+  }
+  fclose(f);
+  return valid;
 }
 
 static uint32_t probe_gpus(MimeBootGpu *gpus) {
@@ -6298,7 +6817,7 @@ static uint32_t probe_gpus(MimeBootGpu *gpus) {
   PFN_vkCreateInstance create =
     (PFN_vkCreateInstance)probe.gipa(nullptr, "vkCreateInstance");
   VkApplicationInfo app = {
-    VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "mime", 1, "mime", 1,
+    VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, nullptr, 0, nullptr, 0,
     VK_API_VERSION_1_1
   };
   VkInstanceCreateInfo info = {
@@ -6316,46 +6835,330 @@ static uint32_t probe_gpus(MimeBootGpu *gpus) {
   return count;
 }
 
-static bool match_pci(MimeBootGpu *gpus, uint32_t count,
-                      const MimeBootGpu *pci, uint32_t n) {
+static bool is_bmc_or_virtual_gpu(uint32_t vendor, uint32_t pci_class)
+{
+  switch (vendor) {
+    case 0x1A03u:
+    case 0x102Bu:
+    case 0x126Fu:
+    case 0x19A2u:
+    case 0x1013u:
+    case 0x1050u:
+    case 0x19E5u:
+    case 0x1234u:
+    case 0x1B36u:
+    case 0x1AF4u:
+    case 0x15ADu:
+    case 0x80EEu:
+    case 0x1414u:
+      return true;
+    default:
+      break;
+  }
+  if (pci_class) {
+    if ((pci_class >> 16) != 0x03u)
+      return true;
+    if (((pci_class >> 8) & 0xFFu) == 0x01u)
+      return true;
+  }
+  return false;
+}
+
+#ifndef __APPLE__
+static unsigned long gpu_pci_read_hex(const char *dev, const char *attr)
+{
+  char path[256], buf[32] = "";
+  snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/%s", dev, attr);
+  FILE *f = fopen(path, "r");
+  if (!f)
+    return 0;
+  if (!fgets(buf, sizeof(buf), f))
+    buf[0] = 0;
+  fclose(f);
+  return strtoul(buf, nullptr, 16);
+}
+
+static uint64_t gpu_pci_read_vram(const char *dev)
+{
+  char path[256], line[256];
+  snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/mem_info_vram_total",
+           dev);
+  FILE *f = fopen(path, "r");
+  if (f) {
+    unsigned long long v = 0;
+    if (fgets(line, sizeof(line), f))
+      v = strtoull(line, nullptr, 10);
+    fclose(f);
+    if (v >= (16ull << 20))
+      return (uint64_t)v;
+  }
+
+  snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource", dev);
+  f = fopen(path, "r");
+  if (!f)
+    return 0;
+  uint64_t best_pref = 0;
+  uint64_t best_mem = 0;
+  while (fgets(line, sizeof(line), f)) {
+    unsigned long long start = 0, end = 0, flags = 0;
+    if (sscanf(line, "%llx %llx %llx", &start, &end, &flags) != 3)
+      continue;
+    if (end <= start || (flags & 0x100ull) || !(flags & 0x200ull))
+      continue;
+    uint64_t sz = (uint64_t)(end - start + 1ull);
+    if ((flags & 0x2000ull) && sz > best_pref)
+      best_pref = sz;
+    if (sz > best_mem)
+      best_mem = sz;
+  }
+  fclose(f);
+  return best_pref ? best_pref : best_mem;
+}
+
+static bool gpu_pci_find_sysfs(const MimeBootGpu *gpu, char *out, size_t size,
+                               uint32_t *class_out)
+{
+  DIR *dir = opendir("/sys/bus/pci/devices");
+  if (!dir)
+    return false;
+  bool found = false;
+  struct dirent *e;
+  while ((e = readdir(dir))) {
+    unsigned dom = 0, bus = 0, dev = 0, fn = 0;
+    if (sscanf(e->d_name, "%x:%x:%x.%x", &dom, &bus, &dev, &fn) != 4)
+      continue;
+    if (bus != gpu->bus || ((dev << 3) | fn) != gpu->slot)
+      continue;
+    uint32_t vid = (uint32_t)gpu_pci_read_hex(e->d_name, "vendor");
+    uint32_t did = (uint32_t)gpu_pci_read_hex(e->d_name, "device");
+    if (vid != gpu->vendor || did != gpu->device)
+      continue;
+    if (class_out)
+      *class_out = (uint32_t)gpu_pci_read_hex(e->d_name, "class");
+    mime_strlcpy(out, e->d_name, size);
+    found = true;
+    break;
+  }
+  closedir(dir);
+  return found;
+}
+
+static void gpu_pci_lookup_name(uint32_t vid, uint32_t did, char *out,
+                                size_t size)
+{
+  static const char *const id_paths[] = {
+    "/usr/share/hwdata/pci.ids",
+    "/usr/share/misc/pci.ids",
+  };
+  FILE *f = nullptr;
+  for (size_t i = 0; !f && i < sizeof(id_paths) / sizeof(id_paths[0]); i++)
+    f = fopen(id_paths[i], "r");
+
+  char vhex[8], dhex[8];
+  snprintf(vhex, sizeof(vhex), "%04x", vid & 0xFFFFu);
+  snprintf(dhex, sizeof(dhex), "%04x", did & 0xFFFFu);
+  char dev_name[128] = {};
+  if (f) {
+    char line[256];
+    bool in_vendor = false;
+    while (fgets(line, sizeof(line), f)) {
+      if (line[0] == '#' || line[0] == '\n' || line[0] == '\r')
+        continue;
+      if (line[0] != '\t') {
+        if (in_vendor)
+          break;
+        if (strncasecmp(line, vhex, 4) == 0 &&
+            (line[4] == ' ' || line[4] == '\t'))
+          in_vendor = true;
+      }
+      else if (in_vendor && line[1] != '\t') {
+        if (strncasecmp(line + 1, dhex, 4) == 0 &&
+            (line[5] == ' ' || line[5] == '\t')) {
+          const char *p = line + 5;
+          while (*p == ' ' || *p == '\t')
+            p++;
+          mime_strlcpy(dev_name, p, sizeof(dev_name));
+          dev_name[strcspn(dev_name, "\r\n")] = 0;
+          break;
+        }
+      }
+    }
+    fclose(f);
+  }
+
+  char picked[128] = {};
+  if (dev_name[0]) {
+    char *lb = strchr(dev_name, '[');
+    char *rb = lb ? strchr(lb + 1, ']') : nullptr;
+    if (lb && rb && rb > lb + 1) {
+      size_t n = (size_t)(rb - lb - 1);
+      if (n >= sizeof(picked))
+        n = sizeof(picked) - 1;
+      memcpy(picked, lb + 1, n);
+      picked[n] = 0;
+      char *slash = strchr(picked, '/');
+      if (slash)
+        *slash = 0;
+    }
+    else {
+      mime_strlcpy(picked, dev_name, sizeof(picked));
+    }
+  }
+
+  const char *prefix = vid == 0x10DEu ? "NVIDIA"
+                     : vid == 0x1002u ? "AMD"
+                     : vid == 0x8086u ? "Intel(R)"
+                                      : "";
+  char combined[128] = {};
+  if (picked[0]) {
+    const char *pword = vid == 0x8086u ? "intel" : prefix;
+    bool has_v = pword[0] &&
+                 strncasecmp(picked, pword, strlen(pword)) == 0;
+    if (prefix[0] && !has_v)
+      snprintf(combined, sizeof(combined), "%s %s", prefix, picked);
+    else
+      mime_strlcpy(combined, picked, sizeof(combined));
+  }
+  else {
+    const char *fb = vid == 0x10DEu ? "NVIDIA Graphics Adapter"
+                   : vid == 0x1002u ? "AMD Radeon Graphics"
+                   : vid == 0x8086u ? "Intel(R) Graphics"
+                                    : "Display Adapter";
+    mime_strlcpy(combined, fb, sizeof(combined));
+  }
+  sanitize_vk_gpu_name(combined, out, size);
+}
+#endif
+
+static bool resolve_pci_gpu(MimeBootGpu *gpu)
+{
+  uint32_t pci_class = 0;
+  char sysdev[64] = {};
+#ifndef __APPLE__
+  bool have_sys = gpu_pci_find_sysfs(gpu, sysdev, sizeof(sysdev), &pci_class);
+#else
+  bool have_sys = false;
+#endif
+  if (is_bmc_or_virtual_gpu(gpu->vendor, pci_class))
+    return false;
+
+  if (gpu->vendor == 0x8086u && gpu->bus == 0u && (gpu->slot >> 3) == 2u) {
+    gpu->integrated = 1;
+  }
+  else if (gpu->vendor == 0x1002u &&
+           ((gpu->device >= 0x1500u && gpu->device <= 0x16FFu) ||
+            gpu->device == 0x13C0u || gpu->device == 0x1900u ||
+            gpu->device == 0x1114u)) {
+    gpu->integrated = 1;
+  }
+
+  if (!gpu->name[0]) {
+#ifndef __APPLE__
+    gpu_pci_lookup_name(gpu->vendor, gpu->device, gpu->name, sizeof(gpu->name));
+#else
+    const char *fb = gpu->vendor == 0x10DEu ? "NVIDIA Graphics Adapter"
+                   : gpu->vendor == 0x1002u ? "AMD Radeon Graphics"
+                   : gpu->vendor == 0x8086u ? "Intel(R) Graphics"
+                                            : "Display Adapter";
+    mime_strlcpy(gpu->name, fb, sizeof(gpu->name));
+#endif
+  }
+
+  if (gpu->integrated) {
+    gpu->memory = 128ull << 20;
+  }
+  else if (!gpu->memory) {
+    uint64_t vram = 0;
+#ifndef __APPLE__
+    if (have_sys)
+      vram = gpu_pci_read_vram(sysdev);
+#endif
+    gpu->memory = vram ? vram : (256ull << 20);
+  }
+  (void)have_sys;
+  (void)sysdev;
+  return true;
+}
+
+static uint32_t filter_pci_gpus(MimeBootGpu *pci, uint32_t n)
+{
+  uint32_t kept = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    MimeBootGpu g = pci[i];
+    if (!resolve_pci_gpu(&g))
+      continue;
+    pci[kept++] = g;
+  }
+  return kept;
+}
+
+static bool match_pci(
+  MimeBootGpu *gpus, uint32_t *count_io, const MimeBootGpu *pci, uint32_t n)
+{
+  uint32_t count = *count_io;
   bool taken[MIME_BOOT_GPUS] = {};
   uint32_t matched = 0;
   for (uint32_t i = 0; i < count; i++) {
+    int pick = -1;
     for (uint32_t j = 0; j < n; j++) {
       if (taken[j] || gpus[i].vendor != pci[j].vendor ||
-          gpus[i].device != pci[j].device)
+          gpus[i].device != pci[j].device) {
         continue;
-
-      taken[j] = true;
-      gpus[i].subsystem = pci[j].subsystem;
-      gpus[i].revision = pci[j].revision;
-      gpus[i].bus = pci[j].bus;
-      gpus[i].slot = pci[j].slot;
+      }
+      if ((gpus[i].bus || gpus[i].slot) &&
+          gpus[i].bus == pci[j].bus && gpus[i].slot == pci[j].slot) {
+        pick = (int)j;
+        break;
+      }
+      if (pick < 0) {
+        pick = (int)j;
+      }
+    }
+    if (pick >= 0) {
+      taken[pick] = true;
+      gpus[i].subsystem = pci[pick].subsystem;
+      gpus[i].revision = pci[pick].revision;
+      gpus[i].bus = pci[pick].bus;
+      gpus[i].slot = pci[pick].slot;
       matched++;
-      break;
     }
   }
-  return count && matched == count && matched == n;
+  bool exact = count && matched == count && matched == n;
+  for (uint32_t j = 0; j < n && count < MIME_BOOT_GPUS; j++) {
+    if (!taken[j]) {
+      gpus[count++] = pci[j];
+    }
+  }
+  *count_io = count;
+  return exact;
 }
 
-uint32_t mime_gpu_inventory(const MimePaths *paths, MimeBootInfo *boot) {
+uint32_t mime_gpu_inventory(const MimePaths *paths, MimeBootInfo *boot)
+{
   MimeBootGpu pci[MIME_BOOT_GPUS], gpus[MIME_BOOT_GPUS];
-  uint32_t vendors, count = 0;
+  uint32_t vendors = 0, count = 0;
   uint32_t n = mime_host_gpu_pci(pci, &vendors);
-  if (!boot && n)
+  n = filter_pci_gpus(pci, n);
+  vendors = 0;
+  for (uint32_t i = 0; i < n; i++)
+    vendors |= mime_gpu_mask(pci[i].vendor);
+  if (!boot && n) {
     return vendors;
+  }
 
   /* A cached Vulkan list is usable only for the current PCI devices. */
   if (!n || !gpu_list_load(paths, gpus, MIME_BOOT_GPUS, &count) ||
-      !match_pci(gpus, count, pci, n)) {
+      !match_pci(gpus, &count, pci, n)) {
     count = probe_gpus(gpus);
-    match_pci(gpus, count, pci, n);
-    if (boot)
+    match_pci(gpus, &count, pci, n);
+    if (boot) {
       gpu_list_save(paths, gpus, count);
+    }
   }
 
-  for (uint32_t i = 0; i < count; i++)
+  for (uint32_t i = 0; i < count; i++) {
     vendors |= mime_gpu_mask(gpus[i].vendor);
+  }
   if (boot) {
     boot->gpu_count = count ? count : n;
     memcpy(boot->gpus, count ? gpus : pci,
@@ -6384,13 +7187,23 @@ static void *warm_run(void)
     MvkConnection warm = {};
     if (!mvk_internal_instance(&warm, VK_API_VERSION_1_1))
         return nullptr;
-    VkPhysicalDevice devices[MAX_PHYSICAL_DEVICES];
-    uint32_t count = MAX_PHYSICAL_DEVICES;
-    if (warm.fn.vkEnumeratePhysicalDevices(warm.instance, &count, devices) >= 0)
-        for (uint32_t i = 0; i < count; i++)
-            importable_types(&warm, devices[i]);
-    MimeBootGpu gpus[MIME_BOOT_GPUS];
-    gpu_list_save(mime_daemon_paths(), gpus, gpu_list(warm.gipa, warm.instance, gpus, MIME_BOOT_GPUS));
+    SelectedPhysicalDevice selected[MAX_PHYSICAL_DEVICES];
+    uint32_t count = select_physical_devices(
+      warm.fn.vkEnumeratePhysicalDevices,
+      warm.fn.vkGetPhysicalDeviceProperties,
+      warm.fn.vkGetPhysicalDeviceProperties2,
+      warm.fn.vkEnumerateDeviceExtensionProperties,
+      warm.instance, false, selected, MAX_PHYSICAL_DEVICES, nullptr);
+    for (uint32_t i = 0; i < count; i++) {
+      importable_types(&warm, selected[i].handle);
+    }
+    MimeBootGpu gpus[MIME_BOOT_GPUS], pci[MIME_BOOT_GPUS];
+    uint32_t vk_count = gpu_list(warm.gipa, warm.instance, gpus, MIME_BOOT_GPUS);
+    uint32_t pci_vendors = 0;
+    uint32_t pci_count = filter_pci_gpus(
+      pci, mime_host_gpu_pci(pci, &pci_vendors));
+    match_pci(gpus, &vk_count, pci, pci_count);
+    gpu_list_save(mime_daemon_paths(), gpus, vk_count);
     /* retain the instance to keep the driver loaded. */
     /* prepare the last run's device after driver loading and replenish it after use. */
     learned_load();

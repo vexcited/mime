@@ -685,16 +685,16 @@ static void generate_fragment_epilogue(Plan *p, int fragment_output, int outputs
 {
     if (!fragment_output)
         return;
-    const char *first = fragment_output == 1 ? "mime_FragColor" : "mime_FragData[0]";
+    const char *first = fragment_output == 1 ? "cg_FragColor" : "cg_FragData[0]";
     str_fmt(&p->epilogue[1], "    {\n        float a = %s.a;\n        int f = int(cg_ff_u[%d].x + 0.5);\n", first, MIME_GLC_STATE0);
     str_fmt(&p->epilogue[1], "        float r = cg_ff_u[%d].y;\n", MIME_GLC_STATE0);
     str_cat(&p->epilogue[1], "        bool pass = f == 7 ? true : f == 0 ? false : f == 1 ? a < r : f == 2 ? a == r : f == 3 ? a <= r : "
             "f == 4 ? a > r : f == 5 ? a != r : a >= r;\n        if (!pass) discard;\n    }\n");
     str_fmt(&p->epilogue[1], "    if (cg_ff_u[%d].x != 0.0) {\n", MIME_GLC_STATE1);
     if (fragment_output == 1) {
-        str_cat(&p->epilogue[1], "        mime_FragColor = clamp(mime_FragColor, 0.0, 1.0);\n");
+        str_cat(&p->epilogue[1], "        cg_FragColor = clamp(cg_FragColor, 0.0, 1.0);\n");
     } else {
-        str_fmt(&p->epilogue[1], "        for (int i = 0; i < %d; i++) mime_FragData[i] = clamp(mime_FragData[i], 0.0, 1.0);\n", outputs);
+        str_fmt(&p->epilogue[1], "        for (int i = 0; i < %d; i++) cg_FragData[i] = clamp(cg_FragData[i], 0.0, 1.0);\n", outputs);
     }
     str_cat(&p->epilogue[1], "    }\n");
     need(p, MIME_GLC_STATE1 + 1);

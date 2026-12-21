@@ -157,45 +157,84 @@ static void init_clock(uint32_t bits, bool khr)
     g_clock_bits = width;
 }
 
+static bool gpu_ci_prefix(const char *s, size_t slen, const char *tok)
+{
+  size_t n = strlen(tok);
+  if (slen < n) {
+    return false;
+  }
+  if (slen > n && s[n] != ' ' && s[n] != '-' && s[n] != '/' && s[n] != ',') {
+    return false;
+  }
+  for (size_t i = 0; i < n; i++) {
+    unsigned char a = (unsigned char)s[i];
+    unsigned char b = (unsigned char)tok[i];
+    if (a >= 'A' && a <= 'Z') {
+      a = (unsigned char)(a - 'A' + 'a');
+    }
+    if (b >= 'A' && b <= 'Z') {
+      b = (unsigned char)(b - 'A' + 'a');
+    }
+    if (a != b) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool gpu_codename(const char *text, size_t length)
 {
-  if (length > 5 && (!memcmp(text, "RADV ", 5) || !memcmp(text, "LLVM ", 5)))
-    return true;
-  if (length > 4 && !memcmp(text, "NVK ", 4))
-    return true;
-  for (size_t i = 0; i < length; i++) {
-    char c = text[i];
-    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' ||
-          c == '-'))
-      return false;
+  static const char *const tags[] = {
+    "mesa", "radv", "llvm", "llvmpipe", "nvk", "anv", "zink", "turnip",
+    "panvk", "honeykrisp", "kosmickrisp", "moltenvk", "venus", "dozen",
+    "v3dv", "hasvk", "lavapipe", "swiftshader", "virgl", "crocus", "iris",
+    "radeonsi", "nouveau", "softpipe", "freedreno", "etnaviv", "lima",
+    "panfrost", "asahi", "d3d12", "gfxstream",
+    "tgl", "adl", "rpl", "mtl", "arl", "lnl", "ptl", "bmg", "dg1", "dg2",
+    "skl", "kbl", "cfl", "icl", "whl", "cml", "ehl", "jsl", "rkl", "bdw",
+    "hsw", "ivb", "snb",
+  };
+  if (!length) {
+    return false;
   }
-  return length != 0;
+  for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) {
+    if (gpu_ci_prefix(text, length, tags[i])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static void sanitize_gpu_name(const char *name, char *out, size_t cap)
 {
-  if (!cap)
+  if (!cap) {
     return;
+  }
   size_t length = strlen(name);
-  if (length > 5 && !memcmp(name, "Mesa ", 5)) {
+  if (length > 5 && gpu_ci_prefix(name, 5, "mesa") && name[4] == ' ') {
     name += 5;
     length -= 5;
   }
-  if (length > 3 && name[length - 1] == ')') {
+  while (length > 3 && name[length - 1] == ')') {
     size_t open = length - 1;
-    while (open && name[open] != '(')
+    while (open && name[open] != '(') {
       open--;
+    }
     if (open > 1 && name[open - 1] == ' ' &&
-        gpu_codename(name + open + 1, length - open - 2))
+        gpu_codename(name + open + 1, length - open - 2)) {
       length = open - 1;
+    }
+    else {
+      break;
+    }
   }
-  size_t n = 0;
-  for (; n < length && n + 1 < cap; n++)
-    out[n] = name[n];
+  size_t n = length + 1 < cap ? length : cap - 1;
+  memmove(out, name, n);
   out[n] = 0;
   for (size_t i = 0; i + 2 < n; i++) {
-    if (out[i] != '(')
+    if (out[i] != '(') {
       continue;
+    }
     if (out[i + 1] == 'r' && out[i + 2] == ')') {
       out[i + 1] = 'R';
     }
@@ -207,29 +246,86 @@ static void sanitize_gpu_name(const char *name, char *out, size_t cap)
   }
 }
 
+static int gpu_icd_rank(uint32_t vendor, VkDriverId driver)
+{
+  switch (driver) {
+    case VK_DRIVER_ID_MESA_LLVMPIPE:
+    case VK_DRIVER_ID_GOOGLE_SWIFTSHADER:
+    case VK_DRIVER_ID_MESA_VENUS:
+    case VK_DRIVER_ID_MESA_DOZEN:
+      return 10;
+    default:
+      break;
+  }
+  if (vendor == 0x10DEu) {
+    if (driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY) {
+      return 0;
+    }
+    if (driver == VK_DRIVER_ID_MESA_NVK) {
+      return 2;
+    }
+  }
+  else if (vendor == 0x1002u) {
+    if (driver == VK_DRIVER_ID_MESA_RADV) {
+      return 0;
+    }
+    if (driver == VK_DRIVER_ID_AMD_PROPRIETARY) {
+      return 1;
+    }
+    if (driver == VK_DRIVER_ID_AMD_OPEN_SOURCE) {
+      return 2;
+    }
+  }
+  else if (vendor == 0x8086u) {
+    if (driver == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) {
+      return 0;
+    }
+    if (driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS) {
+      return 1;
+    }
+  }
+  return 3;
+}
+
 static void init_device(void)
 {
     glslang_initialize_process();
     if (!mvk_internal_instance(&g_vk, VK_API_VERSION_1_3))
         return;
-    uint32_t count = 8;
-    VkPhysicalDevice devices[8];
+    uint32_t count = 16;
+    VkPhysicalDevice devices[16];
     if (g_vk.fn.vkEnumeratePhysicalDevices(g_vk.instance, &count, devices) < 0 || !count)
         return;
-    /* Prefer discrete GPU, then non-CPU GPU, and CPU only as last resort. */
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     for (int pass = 0; pass < 3 && !physical; pass++) {
+      int best_icd = 0;
       for (uint32_t i = 0; i < count; i++) {
         VkPhysicalDeviceProperties p;
         g_vk.fn.vkGetPhysicalDeviceProperties(devices[i], &p);
-        if (p.apiVersion < VK_API_VERSION_1_3)
+        if (p.apiVersion < VK_API_VERSION_1_3) {
           continue;
-        if (pass == 0 && p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+        }
+        if (pass == 0 && p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
           continue;
-        if (pass == 1 && p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
+        }
+        if (pass == 1 && p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
           continue;
-        physical = devices[i];
-        break;
+        }
+        VkPhysicalDeviceDriverProperties drv = {
+          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+        };
+        if (g_vk.fn.vkGetPhysicalDeviceProperties2) {
+          VkPhysicalDeviceProperties2 p2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &drv,
+          };
+          g_vk.fn.vkGetPhysicalDeviceProperties2(devices[i], &p2);
+        }
+        int icd = gpu_icd_rank(p.vendorID, drv.driverID);
+        if (!physical || icd < best_icd) {
+          physical = devices[i];
+          best_icd = icd;
+        }
       }
     }
     if (!physical) {
