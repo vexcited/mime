@@ -548,16 +548,32 @@ static bool load(void)
     return true;
 }
 
-bool mime_pipewire_start(void)
+/* A vcpu calls in here, and the threads the library starts take the affinity
+ * of their creator whatever the default is. */
+static cpu_set_t lift_pin(void)
 {
-    pthread_mutex_lock(&g_lock);
-    bool first = !g_started;
-    g_started = true;
-    pthread_mutex_unlock(&g_lock);
-    if (!first)
-        return g_alive;
-    if (!load())
-        return false;
+  cpu_set_t pin;
+  CPU_ZERO(&pin);
+  pthread_getaffinity_np(pthread_self(), sizeof(pin), &pin);
+
+  pthread_attr_t attr;
+  if (!pthread_getattr_default_np(&attr)) {
+    cpu_set_t all;
+    if (!pthread_attr_getaffinity_np(&attr, sizeof(all), &all))
+      pthread_setaffinity_np(pthread_self(), sizeof(all), &all);
+    pthread_attr_destroy(&attr);
+  }
+  return pin;
+}
+
+static void restore_pin(const cpu_set_t *pin)
+{
+  if (CPU_COUNT(pin))
+    pthread_setaffinity_np(pthread_self(), sizeof(*pin), pin);
+}
+
+static bool start_loop(void)
+{
     pw.init(nullptr, nullptr);
     struct pw_thread_loop *loop = pw.thread_loop_new("mime-audio-devices", nullptr);
     struct pw_context *context = loop ? pw.context_new(pw.thread_loop_get_loop(loop), nullptr, 0) : nullptr;
@@ -588,6 +604,23 @@ bool mime_pipewire_start(void)
     }
     pthread_mutex_unlock(&g_lock);
     return true;
+}
+
+bool mime_pipewire_start(void)
+{
+    pthread_mutex_lock(&g_lock);
+    bool first = !g_started;
+    g_started = true;
+    pthread_mutex_unlock(&g_lock);
+    if (!first)
+        return g_alive;
+    if (!load())
+        return false;
+
+    cpu_set_t pin = lift_pin();
+    bool ok = start_loop();
+    restore_pin(&pin);
+    return ok;
 }
 
 static uint32_t form_of(const char *type)
@@ -1263,6 +1296,8 @@ MimePwStream *mime_pipewire_open(const MimePwProgram *program, bool capture, uin
     /* the period of windows' own mixer. */
     char latency[32];
     snprintf(latency, sizeof(latency), "%u/%u", rate / 100, rate);
+    /* The first stream starts the thread that plays all of them. */
+    cpu_set_t pin = lift_pin();
     pw.thread_loop_lock(g_loop);
     s->client = client_get(program);
     bool ok = s->client != nullptr;
@@ -1289,6 +1324,7 @@ MimePwStream *mime_pipewire_open(const MimePwProgram *program, bool capture, uin
     if (!ok && s->client)
         client_put(s->client);
     pw.thread_loop_unlock(g_loop);
+    restore_pin(&pin);
     if (!ok) {
         free(s);
         return nullptr;
