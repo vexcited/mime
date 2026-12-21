@@ -1,12 +1,19 @@
 #include "vmm.h"
+#include "../rom.h"
 
 #include <mime/hyperv.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #ifdef __APPLE__
 #include <Hypervisor/Hypervisor.h>
+#endif
+
+#ifdef __linux__
+#include <linux/kvm.h>
+#include <sys/ioctl.h>
 #endif
 
 #if defined(__x86_64__)
@@ -204,6 +211,237 @@ void mime_hv_destroy(MimeVm *vm)
   pthread_mutex_destroy(&vm->hv_lock);
 }
 
+static uint16_t hv_rd16(const uint8_t *p)
+{
+  return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t hv_rd32(const uint8_t *p)
+{
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+         ((uint32_t)p[3] << 24);
+}
+
+static bool hv_parse_vs_fixed(const uint8_t *buf, size_t len, uint32_t *major,
+                              uint32_t *minor, uint32_t *build, uint32_t *ubr)
+{
+  for (size_t off = 0; off + 52u <= len; off += 4u) {
+    if (hv_rd32(buf + off) != 0xFEEF04BDu ||
+        hv_rd32(buf + off + 4u) != 0x00010000u) {
+      continue;
+    }
+    uint32_t ms = hv_rd32(buf + off + 8u);
+    uint32_t ls = hv_rd32(buf + off + 12u);
+    uint32_t b = ls >> 16;
+    if (!b) {
+      continue;
+    }
+    *major = ms >> 16;
+    *minor = ms & 0xFFFFu;
+    *build = b;
+    *ubr = ls & 0xFFFFu;
+    return true;
+  }
+  return false;
+}
+
+static bool hv_rva_to_file_off(const uint8_t *secs, uint16_t nsec,
+                               uint32_t rva, size_t len, uint64_t *off_out)
+{
+  for (uint16_t i = 0; i < nsec; i++) {
+    const uint8_t *s = secs + (size_t)i * 40u;
+    uint32_t vsz = hv_rd32(s + 8u);
+    uint32_t va = hv_rd32(s + 12u);
+    uint32_t rsz = hv_rd32(s + 16u);
+    uint32_t rptr = hv_rd32(s + 20u);
+    uint32_t span = vsz > rsz ? vsz : rsz;
+    if (rva >= va && rva - va < span &&
+        (uint64_t)(rva - va) + len <= rsz) {
+      *off_out = (uint64_t)rptr + (uint64_t)(rva - va);
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool hv_pread_rva(int fd, const uint8_t *secs, uint16_t nsec,
+                         bool mapped, const uint8_t *img, size_t img_sz,
+                         uint32_t rva, void *dst, size_t len)
+{
+  if (mapped) {
+    if (!img || (uint64_t)rva + len > img_sz) {
+      return false;
+    }
+    memcpy(dst, img + rva, len);
+    return true;
+  }
+  uint64_t off = 0;
+  if (!hv_rva_to_file_off(secs, nsec, rva, len, &off)) {
+    return false;
+  }
+  return pread(fd, dst, len, (off_t)off) == (ssize_t)len;
+}
+
+static bool hv_read_pe_version(int fd, const uint8_t *img, size_t img_sz,
+                               bool mapped, uint32_t *major, uint32_t *minor,
+                               uint32_t *build, uint32_t *ubr)
+{
+  uint8_t hdr[4096] = {};
+  if (mapped) {
+    if (!img || img_sz < 0x200u) {
+      return false;
+    }
+    size_t copy_sz = img_sz < sizeof(hdr) ? img_sz : sizeof(hdr);
+    memcpy(hdr, img, copy_sz);
+  }
+  else {
+    ssize_t got = pread(fd, hdr, sizeof(hdr), 0);
+    if (got < 0x200) {
+      return false;
+    }
+  }
+  if (hv_rd16(hdr) != 0x5A4Du) {
+    return false;
+  }
+  uint32_t pe = hv_rd32(hdr + 0x3Cu);
+  if (pe > sizeof(hdr) - 0x100u || hv_rd32(hdr + pe) != 0x00004550u) {
+    return false;
+  }
+  uint16_t nsec = hv_rd16(hdr + pe + 6u);
+  uint16_t opt_sz = hv_rd16(hdr + pe + 20u);
+  uint16_t magic = hv_rd16(hdr + pe + 24u);
+  uint32_t dd_off = magic == 0x20Bu ? 112u : (magic == 0x10Bu ? 96u : 0u);
+  if (!dd_off || opt_sz < dd_off + 3u * 8u) {
+    return false;
+  }
+  uint32_t num_dd = hv_rd32(hdr + pe + 24u + dd_off - 4u);
+  if (num_dd <= 2u) {
+    return false;
+  }
+  uint32_t rsrc_rva = hv_rd32(hdr + pe + 24u + dd_off + 2u * 8u);
+  if (!rsrc_rva) {
+    return false;
+  }
+  uint32_t sec_off = pe + 24u + opt_sz;
+  if (!mapped && (nsec == 0u || sec_off + (uint32_t)nsec * 40u > sizeof(hdr))) {
+    return false;
+  }
+  const uint8_t *secs = hdr + sec_off;
+
+  uint8_t dir1[16];
+  if (!hv_pread_rva(fd, secs, nsec, mapped, img, img_sz, rsrc_rva, dir1,
+                    sizeof(dir1))) {
+    return false;
+  }
+  uint16_t named1 = hv_rd16(dir1 + 12u);
+  uint16_t id1 = hv_rd16(dir1 + 14u);
+  uint32_t ver_off = 0;
+  for (uint16_t i = 0; i < id1; i++) {
+    uint8_t ent[8];
+    uint32_t ent_rva = rsrc_rva + 16u + ((uint32_t)named1 + i) * 8u;
+    if (!hv_pread_rva(fd, secs, nsec, mapped, img, img_sz, ent_rva, ent,
+                      sizeof(ent))) {
+      return false;
+    }
+    if (hv_rd32(ent) == 16u && (hv_rd32(ent + 4u) & 0x80000000u)) {
+      ver_off = hv_rd32(ent + 4u) & 0x7FFFFFFFu;
+      break;
+    }
+  }
+  if (!ver_off) {
+    return false;
+  }
+
+  uint8_t dir2[24];
+  if (!hv_pread_rva(fd, secs, nsec, mapped, img, img_sz, rsrc_rva + ver_off,
+                    dir2, sizeof(dir2))) {
+    return false;
+  }
+  uint32_t cnt2 = (uint32_t)hv_rd16(dir2 + 12u) + hv_rd16(dir2 + 14u);
+  uint32_t lang_dir = hv_rd32(dir2 + 20u);
+  if (!cnt2 || !(lang_dir & 0x80000000u)) {
+    return false;
+  }
+
+  uint8_t dir3[24];
+  if (!hv_pread_rva(fd, secs, nsec, mapped, img, img_sz,
+                    rsrc_rva + (lang_dir & 0x7FFFFFFFu), dir3, sizeof(dir3))) {
+    return false;
+  }
+  uint32_t cnt3 = (uint32_t)hv_rd16(dir3 + 12u) + hv_rd16(dir3 + 14u);
+  uint32_t leaf = hv_rd32(dir3 + 20u);
+  if (!cnt3 || (leaf & 0x80000000u)) {
+    return false;
+  }
+
+  uint8_t data_ent[16];
+  if (!hv_pread_rva(fd, secs, nsec, mapped, img, img_sz, rsrc_rva + leaf,
+                    data_ent, sizeof(data_ent))) {
+    return false;
+  }
+  uint32_t data_rva = hv_rd32(data_ent);
+  uint32_t data_sz = hv_rd32(data_ent + 4u);
+  if (!data_rva || data_sz < 52u) {
+    return false;
+  }
+  uint8_t vbuf[2048];
+  size_t read_sz = data_sz < sizeof(vbuf) ? data_sz : sizeof(vbuf);
+  if (!hv_pread_rva(fd, secs, nsec, mapped, img, img_sz, data_rva, vbuf,
+                    read_sz)) {
+    return false;
+  }
+  return hv_parse_vs_fixed(vbuf, read_sz, major, minor, build, ubr);
+}
+
+static void hv_resolve_guest_version(MimeVm *vm, uint32_t *major,
+                                     uint32_t *minor, uint32_t *build,
+                                     uint32_t *ubr)
+{
+  *major = 10u;
+  *minor = 0u;
+  *build = 26300u;
+  *ubr = 9457u;
+  if (vm && vm->boot && vm->boot->os_build) {
+    *major = vm->boot->os_major ? vm->boot->os_major : 10u;
+    *minor = vm->boot->os_minor;
+    *build = vm->boot->os_build;
+    *ubr = vm->boot->os_ubr;
+    return;
+  }
+  uint32_t maj = 0, min = 0, bld = 0, rev = 0;
+  bool found = false;
+  const MimeRomEntry *entry =
+    mime_rom_find("\\Windows\\System32\\ntoskrnl.exe");
+  if (entry && entry->genuine) {
+    int fd = mime_genuine_dup(entry->genuine - 1u, nullptr, 0);
+    if (fd >= 0) {
+      found = hv_read_pe_version(fd, nullptr, 0, false, &maj, &min, &bld, &rev);
+      close(fd);
+    }
+  }
+  if (!found && vm && vm->boot && vm->boot->kernel_phys &&
+      vm->boot->kernel_size) {
+    const uint8_t *img =
+      mime_vm_phys(vm, vm->boot->kernel_phys, vm->boot->kernel_size);
+    if (img) {
+      found = hv_read_pe_version(-1, img, (size_t)vm->boot->kernel_size, true,
+                                 &maj, &min, &bld, &rev);
+    }
+  }
+  if (found && bld) {
+    *major = maj ? maj : 10u;
+    *minor = min;
+    *build = bld == 26100u ? 26300u : bld;
+    *ubr = rev;
+    if (vm && vm->boot) {
+      vm->boot->os_major = (uint16_t)*major;
+      vm->boot->os_minor = (uint16_t)*minor;
+      vm->boot->os_build = *build;
+      vm->boot->os_ubr = *ubr;
+    }
+  }
+}
+
 void mime_hv_cpuid_leaf(MimeVm *vm, uint32_t leaf, uint32_t out[4])
 {
   out[0] = out[1] = out[2] = out[3] = 0;
@@ -218,12 +456,15 @@ void mime_hv_cpuid_leaf(MimeVm *vm, uint32_t leaf, uint32_t out[4])
   case 0x40000001u:
     out[0] = 0x31237648u;
     break;
-  case 0x40000002u:
-    out[0] = 26300u;
-    out[1] = 0x000A0000u;
+  case 0x40000002u: {
+    uint32_t major, minor, build, ubr;
+    hv_resolve_guest_version(vm, &major, &minor, &build, &ubr);
+    out[0] = build;
+    out[1] = (major << 16) | (minor & 0xFFFFu);
     out[2] = 0u;
-    out[3] = 9457u;
+    out[3] = ubr & 0x00FFFFFFu;
     break;
+  }
   case 0x40000003u:
     out[0] = 0x0000BFFFu;
     out[1] = 0x00039137u;
@@ -236,6 +477,8 @@ void mime_hv_cpuid_leaf(MimeVm *vm, uint32_t leaf, uint32_t out[4])
     break;
   case 0x40000004u:
     out[0] = 0x00000C2Cu;
+    if (vm && vm->hv_host_apicv)
+      out[0] &= ~(1u << 3);
     out[1] = 0xFFFFFFFFu;
     out[2] = phys_bits & 0x7Fu;
     out[3] = 0u;
@@ -781,9 +1024,37 @@ bool mime_hv_msr_read(MimeVcpu *vcpu, uint32_t idx, uint64_t *val)
     *val = vcpu->hv_npiep_config;
     return true;
   case MIME_HV_MSR_ICR:
+#ifdef __linux__
+    if (vcpu->fd >= 0) {
+      struct kvm_lapic_state lapic;
+      if (ioctl(vcpu->fd, KVM_GET_LAPIC, &lapic) == 0) {
+        uint32_t lo = 0, hi = 0;
+        memcpy(&lo, lapic.regs + 0x300, sizeof(lo));
+        memcpy(&hi, lapic.regs + 0x310, sizeof(hi));
+        *val = ((uint64_t)hi << 32) | lo;
+        return true;
+      }
+    }
+#endif
     *val = vcpu->hv_icr;
     return true;
   case MIME_HV_MSR_TPR:
+#ifdef __linux__
+    if (vcpu->fd >= 0) {
+      struct kvm_lapic_state lapic;
+      if (ioctl(vcpu->fd, KVM_GET_LAPIC, &lapic) == 0) {
+        uint32_t tpr = 0;
+        memcpy(&tpr, lapic.regs + 0x080, sizeof(tpr));
+        *val = tpr & 0xFFull;
+        return true;
+      }
+      struct kvm_sregs sregs;
+      if (ioctl(vcpu->fd, KVM_GET_SREGS, &sregs) == 0) {
+        *val = (sregs.cr8 & 0xFull) << 4;
+        return true;
+      }
+    }
+#endif
     *val = vcpu->hv_tpr;
     return true;
   case MIME_HV_MSR_GUEST_IDLE:
@@ -875,6 +1146,110 @@ bool mime_hv_msr_read(MimeVcpu *vcpu, uint32_t idx, uint64_t *val)
   }
 }
 
+#ifdef __linux__
+static bool hv_vcpu_is_x2apic(MimeVcpu *vcpu)
+{
+  if (vcpu->fd < 0)
+    return false;
+  _Alignas(struct kvm_msrs) uint8_t buf[sizeof(struct kvm_msrs) +
+                                        sizeof(struct kvm_msr_entry)] = {};
+  struct kvm_msrs *m = (struct kvm_msrs *)buf;
+  m->nmsrs = 1;
+  m->entries[0].index = 0x1Bu;
+  if (ioctl(vcpu->fd, KVM_GET_MSRS, m) != 1)
+    return false;
+  return (m->entries[0].data & (1ull << 10)) != 0ull;
+}
+
+static void hv_send_msi(MimeVm *vm, uint32_t dest, bool logical,
+                        uint32_t vector, uint32_t deliv, uint32_t lo)
+{
+  if (vm->vm_fd < 0)
+    return;
+  struct kvm_msi msi = {};
+  msi.address_lo = 0xFEE00000u | ((dest & 0xFFu) << 12) |
+                   (logical ? (1u << 2) : 0u) |
+                   (deliv == 1u ? (1u << 3) : 0u);
+  msi.address_hi = dest & 0xFFFFFF00u;
+  msi.data = (vector & 0xFFu) | ((deliv & 0x7u) << 8) |
+             (lo & 0x8000u) | (1u << 14);
+  (void)ioctl(vm->vm_fd, KVM_SIGNAL_MSI, &msi);
+}
+
+static void hv_deliver_icr_target(MimeVm *vm, MimeVcpu *target,
+                                  uint32_t vector, uint32_t deliv, uint32_t lo)
+{
+  if (!target || target->fd < 0)
+    return;
+  if (deliv == 4u) {
+    (void)ioctl(target->fd, KVM_NMI);
+    return;
+  }
+  if ((deliv == 0u || deliv == 1u) && vector >= 16u)
+    hv_send_msi(vm, target->apic_id, false, vector, deliv, lo);
+}
+
+static void hv_write_icr(MimeVcpu *vcpu, uint64_t val)
+{
+  MimeVm *vm = vcpu->vm;
+  uint32_t lo = (uint32_t)(val & 0xFFFFFFFFull) & ~(1u << 12);
+  uint32_t hi = (uint32_t)(val >> 32);
+  vcpu->hv_icr = ((uint64_t)hi << 32) | lo;
+
+  if (vcpu->fd >= 0) {
+    struct kvm_lapic_state lapic;
+    if (ioctl(vcpu->fd, KVM_GET_LAPIC, &lapic) == 0) {
+      memcpy(lapic.regs + 0x300, &lo, sizeof(lo));
+      memcpy(lapic.regs + 0x310, &hi, sizeof(hi));
+      (void)ioctl(vcpu->fd, KVM_SET_LAPIC, &lapic);
+    }
+  }
+
+  uint32_t vector = lo & 0xFFu;
+  uint32_t deliv = (lo >> 8) & 0x7u;
+  bool logical = ((lo >> 11) & 1u) != 0u;
+  uint32_t shorthand = (lo >> 18) & 0x3u;
+  if (deliv != 0u && deliv != 1u && deliv != 4u)
+    return;
+
+  if (shorthand == 1u) {
+    hv_deliver_icr_target(vm, vcpu, vector, deliv, lo);
+    return;
+  }
+  if (shorthand == 2u || shorthand == 3u) {
+    for (uint32_t i = 0; i < vm->vcpu_count; i++) {
+      if (shorthand == 3u && i == vcpu->index)
+        continue;
+      hv_deliver_icr_target(vm, &vm->vcpus[i], vector, deliv, lo);
+    }
+    return;
+  }
+
+  bool x2apic = hv_vcpu_is_x2apic(vcpu);
+  uint32_t dest = 0;
+  bool bcast = false;
+  if (x2apic && (hi & 0x00FFFFFFu) != 0u) {
+    dest = hi;
+    bcast = hi == 0xFFFFFFFFu;
+  }
+  else {
+    dest = (hi >> 24) & 0xFFu;
+    bcast = dest == 0xFFu;
+  }
+
+  if (logical) {
+    if (deliv == 4u || vector >= 16u)
+      hv_send_msi(vm, dest, true, vector, deliv, lo);
+    return;
+  }
+
+  for (uint32_t i = 0; i < vm->vcpu_count; i++) {
+    if (bcast || vm->vcpus[i].apic_id == dest)
+      hv_deliver_icr_target(vm, &vm->vcpus[i], vector, deliv, lo);
+  }
+}
+#endif
+
 bool mime_hv_msr_write(MimeVcpu *vcpu, uint32_t idx, uint64_t val)
 {
   MimeVm *vm = vcpu->vm;
@@ -913,15 +1288,55 @@ bool mime_hv_msr_write(MimeVcpu *vcpu, uint32_t idx, uint64_t val)
     return true;
   }
   case MIME_HV_MSR_EOI:
+#ifdef __linux__
+    if (vcpu->fd >= 0) {
+      struct kvm_lapic_state lapic;
+      if (ioctl(vcpu->fd, KVM_GET_LAPIC, &lapic) == 0) {
+        for (int i = 7; i >= 0; i--) {
+          uint32_t isr = 0;
+          memcpy(&isr, lapic.regs + 0x100 + i * 0x10, sizeof(isr));
+          if (isr) {
+            int bit = 31 - __builtin_clz(isr);
+            isr &= ~(1u << bit);
+            memcpy(lapic.regs + 0x100 + i * 0x10, &isr, sizeof(isr));
+            (void)ioctl(vcpu->fd, KVM_SET_LAPIC, &lapic);
+            break;
+          }
+        }
+      }
+    }
+#endif
+    return true;
   case MIME_HV_MSR_EOM:
     return true;
   case MIME_HV_MSR_ICR:
-    vcpu->hv_icr = val;
+#ifdef __linux__
+    hv_write_icr(vcpu, val);
+#else
+    vcpu->hv_icr = val & ~(1ull << 12);
+#endif
     return true;
   case MIME_HV_MSR_TPR:
     if (val & ~0xFFull)
       return false;
     vcpu->hv_tpr = val;
+#ifdef __linux__
+    if (vcpu->fd >= 0) {
+      struct kvm_sregs sregs;
+      if (ioctl(vcpu->fd, KVM_GET_SREGS, &sregs) == 0) {
+        sregs.cr8 = (val >> 4) & 0xFull;
+        (void)ioctl(vcpu->fd, KVM_SET_SREGS, &sregs);
+      }
+      if (val & 0xFull) {
+        struct kvm_lapic_state lapic;
+        if (ioctl(vcpu->fd, KVM_GET_LAPIC, &lapic) == 0) {
+          uint32_t tpr = (uint32_t)(val & 0xFFu);
+          memcpy(lapic.regs + 0x080, &tpr, sizeof(tpr));
+          (void)ioctl(vcpu->fd, KVM_SET_LAPIC, &lapic);
+        }
+      }
+    }
+#endif
     return true;
   case MIME_HV_MSR_NPIEP_CONFIG:
     if ((val & ~0x8000000Full) || (vcpu->hv_npiep_config & 0x80000000ull))

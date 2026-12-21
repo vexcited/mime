@@ -67,30 +67,102 @@ static void map_page(TableAlloc *ta, uint64_t root, uint64_t va, uint64_t pa, ui
     pt[(va >> 12) & 0x1FF] = (pa & PTE_ADDR_MASK) | attrs | PTE_P | PTE_A;
 }
 
-static void map_physmap(TableAlloc *ta, uint64_t root, uint64_t ram_base, uint64_t ram_size)
+static void map_physmap(
+  TableAlloc *ta, uint64_t root, uint64_t physmap_base,
+  uint64_t ram_base, uint64_t ram_size, uint64_t fine_end)
 {
-    for (uint64_t pa = ram_base; pa < ram_base + ram_size; pa += 1ull << 21) {
-        uint64_t va = MIME_KVA_PHYSMAP + pa;
+  uint64_t ram_end = ram_base + ram_size;
+  if (fine_end > ram_end) {
+    fine_end = ram_end;
+  }
+  for (uint64_t pa = ram_base; pa < fine_end; pa += MIME_PAGE_SIZE) {
+    map_page(ta, root, physmap_base + pa, pa, PTE_RW | PTE_G | PTE_NX | PTE_D);
+  }
+  for (uint64_t pa = fine_end; pa < ram_end; pa += 1ull << 21) {
+    uint64_t va = physmap_base + pa;
+    uint64_t *pd = walk(ta, root, va, 2);
+    pd[(va >> 21) & 0x1FF] =
+      pa | PTE_P | PTE_RW | PTE_PS | PTE_G | PTE_NX | PTE_A | PTE_D;
+  }
+}
+
+static void map_low_physmap(
+  TableAlloc *ta, uint64_t root, uint64_t physmap_base,
+  const MimeBootInfo *boot)
+{
+  map_page(ta, root, physmap_base, 0ull, PTE_G | PTE_NX);
+  if (boot->low_base_size) {
+    uint64_t end = boot->low_base_phys + boot->low_base_size;
+    for (uint64_t pa = boot->low_base_phys; pa < end; pa += MIME_PAGE_SIZE) {
+      map_page(ta, root, physmap_base + pa, pa,
+               PTE_RW | PTE_G | PTE_NX | PTE_D);
+    }
+  }
+  for (uint64_t pa = 0xE0000ull; pa < 0x100000ull; pa += MIME_PAGE_SIZE) {
+    map_page(ta, root, physmap_base + pa, pa, PTE_G | PTE_NX);
+  }
+  if (boot->low_ram_size) {
+    uint64_t start = boot->low_ram_base;
+    uint64_t end = start + boot->low_ram_size;
+    uint64_t split = MIME_ALIGN_UP(start, 1ull << 21);
+    if (split > end) {
+      split = end;
+    }
+    for (uint64_t pa = start; pa < split; pa += MIME_PAGE_SIZE) {
+      map_page(ta, root, physmap_base + pa, pa,
+               PTE_RW | PTE_G | PTE_NX | PTE_D);
+    }
+    uint64_t tail = MIME_ALIGN_DOWN(end, 1ull << 21);
+    for (uint64_t pa = split; pa < tail; pa += 1ull << 21) {
+      uint64_t va = physmap_base + pa;
+      uint64_t *pd = walk(ta, root, va, 2);
+      pd[(va >> 21) & 0x1FF] =
+        pa | PTE_P | PTE_RW | PTE_PS | PTE_G | PTE_NX | PTE_A | PTE_D;
+    }
+    for (uint64_t pa = tail > split ? tail : split; pa < end;
+         pa += MIME_PAGE_SIZE) {
+      map_page(ta, root, physmap_base + pa, pa,
+               PTE_RW | PTE_G | PTE_NX | PTE_D);
+    }
+  }
+  if (boot->acpi_reclaim_size) {
+    uint64_t start = boot->acpi_reclaim_base;
+    uint64_t end = start + boot->acpi_reclaim_size;
+    if ((start & ((1ull << 21) - 1ull)) == 0 &&
+        (end & ((1ull << 21) - 1ull)) == 0) {
+      for (uint64_t pa = start; pa < end; pa += 1ull << 21) {
+        uint64_t va = physmap_base + pa;
         uint64_t *pd = walk(ta, root, va, 2);
-        pd[(va >> 21) & 0x1FF] = pa | PTE_P | PTE_RW | PTE_PS | PTE_G | PTE_NX | PTE_A | PTE_D;
+        pd[(va >> 21) & 0x1FF] =
+          pa | PTE_P | PTE_RW | PTE_PS | PTE_G | PTE_NX | PTE_A | PTE_D;
+      }
     }
+    else {
+      for (uint64_t pa = start; pa < end; pa += MIME_PAGE_SIZE) {
+        map_page(ta, root, physmap_base + pa, pa,
+                 PTE_RW | PTE_G | PTE_NX | PTE_D);
+      }
+    }
+  }
 }
 
-/* the file window range, read only in 1 GiB pages. */
-static void map_windows(TableAlloc *ta, uint64_t root)
+static void map_windows(TableAlloc *ta, uint64_t root, uint64_t physmap_base)
 {
-    for (uint64_t pa = MIME_WINDOW_BASE; pa < MIME_WINDOW_BASE + MIME_WINDOW_SIZE; pa += 1ull << 30) {
-        uint64_t va = MIME_KVA_PHYSMAP + pa;
-        uint64_t *pdpt = walk(ta, root, va, 1);
-        pdpt[(va >> 30) & 0x1FF] = pa | PTE_P | PTE_PS | PTE_G | PTE_NX | PTE_A;
-    }
+  for (uint64_t pa = MIME_WINDOW_BASE;
+       pa < MIME_WINDOW_BASE + MIME_WINDOW_SIZE; pa += 1ull << 30) {
+    uint64_t va = physmap_base + pa;
+    uint64_t *pdpt = walk(ta, root, va, 1);
+    pdpt[(va >> 30) & 0x1FF] = pa | PTE_P | PTE_PS | PTE_G | PTE_NX | PTE_A;
+  }
 }
 
-/* the system files, read only, at physmap + rom_phys. */
-static void map_rom(TableAlloc *ta, uint64_t root, uint64_t pa, uint64_t size)
+static void map_rom(
+  TableAlloc *ta, uint64_t root, uint64_t physmap_base,
+  uint64_t pa, uint64_t size)
 {
-    for (uint64_t off = 0; off < size; off += MIME_PAGE_SIZE)
-        map_page(ta, root, MIME_KVA_PHYSMAP + pa + off, pa + off, PTE_G | PTE_NX);
+  for (uint64_t off = 0; off < size; off += MIME_PAGE_SIZE) {
+    map_page(ta, root, physmap_base + pa + off, pa + off, PTE_G | PTE_NX);
+  }
 }
 
 static uint64_t host_random_u64(void)
@@ -110,8 +182,22 @@ static uint64_t host_random_u64(void)
 
 static int pick_self_map_slot(void)
 {
-  /* Windows keeps the self map at fixed slot 493, and its MmPteBase constant is compiled in. */
-  return 493;
+  uint64_t r = host_random_u64() % 232ull;
+  int slot = (int)(260ull + r);
+  if (slot >= 444)
+    slot++;
+  return slot;
+}
+
+static int pick_physmap_slot(int self_slot)
+{
+  for (int tries = 0; tries < 64; tries++) {
+    int slot = (int)(257ull + (host_random_u64() % 237ull));
+    if (slot != 444 && slot != self_slot) {
+      return slot;
+    }
+  }
+  return self_slot == 257 ? 258 : 257;
 }
 
 static uint64_t pick_kernel_virt(uint64_t span, uint32_t reloc_size)
@@ -270,22 +356,34 @@ bool mime_vm_load_kernel(MimeVm *vm)
   }
 
   uint64_t tables = MIME_ALIGN_UP(kernel_phys + span, 1ull << 21);
-  uint64_t table_pages = 1 + 16 + (vm->ram_size >> 30) + 2 +
-                         (boot->rom_size >> 21) + 2 + (span >> 21) + 16;
+  uint64_t pre_tables_2m = (tables - boot->ram_base) >> 21;
+  uint64_t table_pages = 1 + 16 + (vm->ram_size >> 30) + 4 +
+                         (boot->rom_size >> 21) + 4 + (span >> 21) +
+                         pre_tables_2m + 64;
+  uint64_t first_free_phys =
+    MIME_ALIGN_UP(tables + table_pages * MIME_PAGE_SIZE, 1ull << 21);
   TableAlloc ta = {vm, tables, tables + table_pages * MIME_PAGE_SIZE};
   uint64_t root = alloc_table(&ta);
   uint64_t *root_table = table_ptr(&ta, root);
-  static const int kernel_slots[] = {256, 444, 495, 496, 498, 499, 501};
-  for (size_t i = 0; i < sizeof(kernel_slots) / sizeof(kernel_slots[0]); i++)
+  static const int kernel_slots[] = {444, 495, 496, 498, 499};
+  for (size_t i = 0; i < sizeof(kernel_slots) / sizeof(kernel_slots[0]); i++) {
     root_table[kernel_slots[i]] = alloc_table(&ta) | PTE_P | PTE_RW | PTE_A;
+  }
   int self_slot = pick_self_map_slot();
+  int physmap_slot = pick_physmap_slot(self_slot);
   uint64_t pte_base = 0xFFFF000000000000ull | ((uint64_t)self_slot << 39);
+  uint64_t physmap_base =
+    0xFFFF000000000000ull | ((uint64_t)physmap_slot << 39);
+  root_table[physmap_slot] = alloc_table(&ta) | PTE_P | PTE_RW | PTE_A;
   root_table[self_slot] = root | PTE_P | PTE_RW | PTE_A | PTE_D | PTE_NX;
-    map_physmap(&ta, root, boot->ram_base, boot->ram_size);
-    map_rom(&ta, root, boot->rom_phys, MIME_ALIGN_UP(boot->rom_size, MIME_PAGE_SIZE));
-    map_windows(&ta, root);
-    /* the local apic registers, for a guest the host leaves in xapic mode. */
-    map_page(&ta, root, MIME_KVA_PHYSMAP + MIME_APIC_BASE, MIME_APIC_BASE, PTE_RW | PTE_G | PTE_NX | PTE_D);
+  map_low_physmap(&ta, root, physmap_base, boot);
+  map_physmap(&ta, root, physmap_base, boot->ram_base, boot->ram_size,
+              first_free_phys);
+  map_rom(&ta, root, physmap_base, boot->rom_phys,
+          MIME_ALIGN_UP(boot->rom_size, MIME_PAGE_SIZE));
+  map_windows(&ta, root, physmap_base);
+  map_page(&ta, root, physmap_base + MIME_APIC_BASE, MIME_APIC_BASE,
+           PTE_RW | PTE_G | PTE_NX | PTE_D);
 
     for (uint64_t off = 0; off < MIME_ALIGN_UP((uint64_t)headers_size, MIME_PAGE_SIZE); off += MIME_PAGE_SIZE)
         map_page(&ta, root, kernel_virt + off, kernel_phys + off, PTE_G | PTE_NX);
@@ -323,7 +421,11 @@ bool mime_vm_load_kernel(MimeVm *vm)
   boot->kernel_size = span;
   boot->ttbr1_phys = root;
   boot->pte_base = pte_base;
-  boot->first_free_phys = MIME_ALIGN_UP(ta.next, 1ull << 21);
+  boot->physmap_base = physmap_base;
+  boot->first_free_phys = first_free_phys;
+  vm->physmap_base = physmap_base;
+  vm->boot_stack_top =
+    physmap_base + boot->boot_stack_phys + boot->boot_stack_size;
     boot->reserved_count = 0;
     vm->kernel_entry = kernel_virt + entry_rva;
     if (text_start < text_end) {

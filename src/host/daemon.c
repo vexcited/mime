@@ -628,6 +628,7 @@ static void *accept_thread(void *arg)
                 continue;
             break;
         }
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -695,6 +696,7 @@ static bool listen_socket(const MimePaths *paths)
     g_listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (g_listen_fd < 0)
         return false;
+    fcntl(g_listen_fd, F_SETFD, FD_CLOEXEC);
     struct sockaddr_un addr = {};
     addr.sun_family = AF_UNIX;
     mime_strlcpy(addr.sun_path, paths->socket, sizeof(addr.sun_path));

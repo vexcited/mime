@@ -110,16 +110,12 @@ static uint64_t available_bytes(uint64_t *swap_free, uint64_t *swap_total)
     return (uint64_t)avail * 1024;
 }
 
-/*
- * a machine started in a cgroup with a memory limit, a systemd scope with MemoryMax= or MemoryHigh= for one, gets no
- * more than its limits leave: what each ancestor with a limit still has, its page cache counted as free since the
- * kernel drops that first. a margin stays for what the host process itself allocates in it.
- */
 #define CGROUP_LEVELS 16
 #define CGROUP_MARGIN (256ull << 20)
 
 typedef struct CgroupLimit {
-    int max, high, current, stat;
+  int max, high, current, stat;
+  int swap_max, swap_high, swap_current;
 } CgroupLimit;
 
 static CgroupLimit g_limits[CGROUP_LEVELS];
@@ -135,83 +131,157 @@ static uint64_t read_number(int fd)
     return strtoull(text, nullptr, 10);
 }
 
-static uint64_t read_file_cache(int fd)
+static uint64_t read_bound(int max_fd, int high_fd)
 {
-    char text[256];
-    ssize_t n = fd >= 0 ? pread(fd, text, sizeof(text) - 1, 0) : -1;
-    if (n <= 0)
-        return 0;
-    text[n] = 0;
-    const char *f = strstr(text, "\nfile ");
-    return f ? strtoull(f + 6, nullptr, 10) : 0;
+  uint64_t max = read_number(max_fd);
+  uint64_t high = read_number(high_fd);
+  return MIME_MIN(max, high);
+}
+
+static uint64_t read_cache(int fd, uint64_t *anon)
+{
+  char text[512] = "\n";
+  ssize_t n = pread(fd, text + 1, sizeof(text) - 2, 0);
+  if (n <= 0) {
+    return 0;
+  }
+  text[n + 1] = 0;
+  const char *a = strstr(text, "\nanon ");
+  const char *f = strstr(text, "\nfile ");
+  *anon = a ? strtoull(a + 6, nullptr, 10) : 0;
+  return f ? strtoull(f + 6, nullptr, 10) : 0;
+}
+
+static void add_limit(int dir)
+{
+  const int flags = O_RDONLY | O_CLOEXEC;
+  CgroupLimit l = {
+    .max = openat(dir, "memory.max", flags),
+    .high = openat(dir, "memory.high", flags),
+    .swap_max = openat(dir, "memory.swap.max", flags),
+    .swap_high = openat(dir, "memory.swap.high", flags),
+  };
+  if (read_bound(l.max, l.high) == UINT64_MAX &&
+      read_bound(l.swap_max, l.swap_high) == UINT64_MAX) {
+    int files[] = {l.max, l.high, l.swap_max, l.swap_high};
+    for (size_t i = 0; i < sizeof(files) / sizeof(*files); i++) {
+      if (files[i] >= 0) {
+        close(files[i]);
+      }
+    }
+    return;
+  }
+  l.current = openat(dir, "memory.current", flags);
+  l.stat = openat(dir, "memory.stat", flags);
+  l.swap_current = openat(dir, "memory.swap.current", flags);
+  g_limits[g_limit_count++] = l;
 }
 
 static void open_limits(void)
 {
-    g_limit_count = 0;
-    char line[512] = {}, path[640];
-    FILE *f = fopen("/proc/self/cgroup", "r");
-    if (!f)
-        return;
-    while (fgets(line, sizeof(line), f) && strncmp(line, "0::", 3))
-        ;
-    fclose(f);
-    if (strncmp(line, "0::", 3))
-        return;
-    char *group = line + 3;
-    group[strcspn(group, "\n")] = 0;
-    while (*group && g_limit_count < CGROUP_LEVELS) {
-        CgroupLimit l;
-        snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.max", group);
-        l.max = open(path, O_RDONLY | O_CLOEXEC);
-        snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.high", group);
-        l.high = open(path, O_RDONLY | O_CLOEXEC);
-        if (MIME_MIN(read_number(l.max), read_number(l.high)) != UINT64_MAX) {
-            snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.current", group);
-            l.current = open(path, O_RDONLY | O_CLOEXEC);
-            snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.stat", group);
-            l.stat = open(path, O_RDONLY | O_CLOEXEC);
-            g_limits[g_limit_count++] = l;
-        } else {
-            if (l.max >= 0)
-                close(l.max);
-            if (l.high >= 0)
-                close(l.high);
-        }
-        char *slash = strrchr(group, '/');
-        if (!slash)
-            break;
-        *slash = 0;
+  g_limit_count = 0;
+  char line[512] = {}, path[640];
+  FILE *f = fopen("/proc/self/cgroup", "r");
+  if (!f) {
+    return;
+  }
+  while (fgets(line, sizeof(line), f) && strncmp(line, "0::", 3))
+    ;
+  fclose(f);
+  if (strncmp(line, "0::", 3)) {
+    return;
+  }
+  char *group = line + 3;
+  group[strcspn(group, "\n")] = 0;
+  while (*group && g_limit_count < CGROUP_LEVELS) {
+    snprintf(path, sizeof(path), "/sys/fs/cgroup%s", group);
+    int dir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir >= 0) {
+      add_limit(dir);
+      close(dir);
     }
+    char *slash = strrchr(group, '/');
+    if (!slash) {
+      break;
+    }
+    *slash = 0;
+  }
 }
 
-static uint64_t cgroup_room(void)
+static uint64_t usable_swap(uint64_t free)
 {
-    if (g_limit_count < 0)
-        open_limits();
-    uint64_t room = UINT64_MAX;
-    for (int i = 0; i < g_limit_count; i++) {
-        uint64_t limit = MIME_MIN(read_number(g_limits[i].max), read_number(g_limits[i].high));
-        uint64_t current = read_number(g_limits[i].current), cache = read_file_cache(g_limits[i].stat);
-        uint64_t used = current > cache ? current - cache : 0;
-        uint64_t left = limit > used + CGROUP_MARGIN ? limit - used - CGROUP_MARGIN : 0;
-        room = MIME_MIN(room, left);
+  for (int i = 0; i < g_limit_count && free; i++) {
+    const CgroupLimit *group = &g_limits[i];
+    uint64_t limit = read_bound(group->swap_max, group->swap_high);
+    if (limit == UINT64_MAX) {
+      continue;
     }
-    return room;
+    uint64_t used = read_number(group->swap_current);
+    uint64_t left = limit > used ? limit - used : 0;
+    free = MIME_MIN(free, left);
+  }
+  return free / 2;
 }
 
-/* the lock is held. what the guest was granted and has not touched yet is still counted as free. */
+static uint64_t limit_room(const CgroupLimit *group, uint64_t swap,
+                           uint64_t *capacity)
+{
+  uint64_t max = read_number(group->max);
+  uint64_t high = read_number(group->high);
+  *capacity = MIME_MIN(max, high);
+  if (*capacity == UINT64_MAX) {
+    return UINT64_MAX;
+  }
+
+  uint64_t current = read_number(group->current);
+  uint64_t anon = 0;
+  uint64_t cache = read_cache(group->stat, &anon);
+  uint64_t used = current > cache ? current - cache : 0;
+
+  // memory.high triggers reclaim. Only pageable grants can use swap.
+  // Leave half the anonymous pages resident and always honor memory.max.
+  if (high < max && swap) {
+    uint64_t reclaim = MIME_MIN(swap, anon / 2);
+    *capacity += MIME_MIN(reclaim, max - high);
+  }
+  uint64_t left = *capacity > used ? *capacity - used : 0;
+  return left > CGROUP_MARGIN ? left - CGROUP_MARGIN : 0;
+}
+
+static uint64_t cgroup_room(uint64_t swap)
+{
+  uint64_t room = UINT64_MAX;
+  for (int i = 0; i < g_limit_count; i++) {
+    uint64_t capacity;
+    uint64_t left = limit_room(&g_limits[i], swap, &capacity);
+    room = MIME_MIN(room, left);
+  }
+  return room;
+}
+
+static uint64_t available_room(bool pageable, uint64_t *swap_limit)
+{
+  if (g_limit_count < 0) {
+    open_limits();
+  }
+  uint64_t swap = 0, total = 0;
+  uint64_t avail = available_bytes(pageable ? &swap : nullptr, &total);
+  if (swap_limit) {
+    *swap_limit = total / 2;
+  }
+  swap = usable_swap(swap);
+  avail += swap;
+  avail = avail > g_floor ? avail - g_floor : 0;
+  uint64_t room = cgroup_room(swap);
+  return MIME_MIN(avail, room);
+}
+
 static uint64_t grantable(MimeVm *vm, uint64_t *swap_limit)
 {
-    uint64_t swap = 0, swap_total = 0;
-    uint64_t avail = available_bytes(&swap, &swap_total);
-    if (swap_limit)
-        *swap_limit = swap_total / 2;
-    avail += swap / 2;
-    avail = avail > g_floor ? avail - g_floor : 0;
-    avail = MIME_MIN(avail, cgroup_room());
-    uint64_t credit = __atomic_load_n(&vm->shared->memory_credit, __ATOMIC_ACQUIRE);
-    return avail > credit ? avail - credit : 0;
+  uint64_t avail = available_room(true, swap_limit);
+  uint64_t credit = __atomic_load_n(&vm->shared->memory_credit,
+                                     __ATOMIC_ACQUIRE);
+  return avail > credit ? avail - credit : 0;
 }
 
 uint64_t mime_memory_grant(MimeVm *vm, uint64_t want)
@@ -229,22 +299,18 @@ uint64_t mime_memory_grant(MimeVm *vm, uint64_t want)
 /* memory the GPU driver pins for the guest cannot be swapped out, so swap does not count here. */
 uint64_t mime_memory_room(void)
 {
-    pthread_mutex_lock(&g_grant_lock);
-    uint64_t avail = available_bytes(nullptr, nullptr);
-    avail = avail > g_floor ? avail - g_floor : 0;
-    avail = MIME_MIN(avail, cgroup_room());
-    pthread_mutex_unlock(&g_grant_lock);
-    return avail;
+  pthread_mutex_lock(&g_grant_lock);
+  uint64_t avail = available_room(false, nullptr);
+  pthread_mutex_unlock(&g_grant_lock);
+  return avail;
 }
 
 uint64_t mime_memory_pageable_room(void)
 {
-    pthread_mutex_lock(&g_grant_lock);
-    uint64_t swap = 0, avail = available_bytes(&swap, nullptr) + swap / 2;
-    avail = avail > g_floor ? avail - g_floor : 0;
-    avail = MIME_MIN(avail, cgroup_room());
-    pthread_mutex_unlock(&g_grant_lock);
-    return avail;
+  pthread_mutex_lock(&g_grant_lock);
+  uint64_t avail = available_room(true, nullptr);
+  pthread_mutex_unlock(&g_grant_lock);
+  return avail;
 }
 
 void mime_memory_publish(MimeVm *vm)
@@ -290,21 +356,47 @@ static void drop_window_mappings(MimeVm *vm)
  * the stall figures lag, a burst of writeback shows in them, and a desktop that swaps a little always has some, so they
  * count only when MemAvailable is no longer plentiful and after they have been seen twice in a row.
  */
-static uint32_t classify(uint32_t level, const HostMemory *m, uint64_t low_mb, uint64_t critical_mb)
+static uint32_t classify(uint32_t level, const HostMemory *m, bool stall)
 {
-    static uint32_t stalled;
-    stalled = m->some > 10.0 || m->full > 2.0 ? stalled + 1 : 0;
-    bool stall = stalled >= 2;
-    bool critical = m->available_mb < critical_mb || (stall && m->available_mb < m->total_mb / 5 && (m->full > 5.0 || m->some > 30.0));
-    bool low = m->available_mb < low_mb || (stall && m->available_mb < m->total_mb * 3 / 10);
-    if (level == MIME_MEMORY_NORMAL)
-        return critical ? MIME_MEMORY_CRITICAL : low ? MIME_MEMORY_LOW : MIME_MEMORY_NORMAL;
-    /* leaving needs a margin. */
-    bool still_critical = critical || m->available_mb < critical_mb * 14 / 10;
-    bool still_low = low || m->available_mb < low_mb * 14 / 10 || (m->some > 4.0 && m->available_mb < m->total_mb * 3 / 10);
-    if (level == MIME_MEMORY_CRITICAL && still_critical)
-        return MIME_MEMORY_CRITICAL;
-    return still_low ? MIME_MEMORY_LOW : MIME_MEMORY_NORMAL;
+  uint64_t low_mb = MIME_MAX(768, m->total_mb * 12 / 100);
+  uint64_t critical_mb = MIME_MAX(384, m->total_mb * 5 / 100);
+  bool critical = m->available_mb < critical_mb ||
+    (stall && m->available_mb < m->total_mb / 5 &&
+     (m->full > 5.0 || m->some > 30.0));
+  bool low = m->available_mb < low_mb ||
+    (stall && m->available_mb < m->total_mb * 3 / 10);
+  if (level == MIME_MEMORY_NORMAL) {
+    return critical ? MIME_MEMORY_CRITICAL :
+      low ? MIME_MEMORY_LOW : MIME_MEMORY_NORMAL;
+  }
+
+  // Leaving a pressure level needs a margin.
+  bool still_critical = critical || m->available_mb < critical_mb * 14 / 10;
+  bool still_low = low || m->available_mb < low_mb * 14 / 10 ||
+    (m->some > 4.0 && m->available_mb < m->total_mb * 3 / 10);
+  if (level == MIME_MEMORY_CRITICAL && still_critical) {
+    return MIME_MEMORY_CRITICAL;
+  }
+  return still_low ? MIME_MEMORY_LOW : MIME_MEMORY_NORMAL;
+}
+
+static uint32_t memory_pressure(uint32_t level, const HostMemory *host)
+{
+  static uint32_t stalled;
+  stalled = host->some > 10.0 || host->full > 2.0 ? stalled + 1 : 0;
+  uint32_t want = classify(level, host, stalled >= 2);
+
+  // The host and each parent cgroup can run short independently.
+  for (int i = 0; i < g_limit_count && want != MIME_MEMORY_CRITICAL; i++) {
+    uint64_t capacity;
+    uint64_t left = limit_room(&g_limits[i], 0, &capacity);
+    HostMemory group = *host;
+    group.total_mb = MIME_MIN(host->total_mb, capacity >> 20);
+    group.available_mb = left >> 20;
+    uint32_t local = classify(level, &group, stalled >= 2);
+    want = MIME_MAX(want, local);
+  }
+  return want;
 }
 
 static void *monitor_main(void *arg)
@@ -323,9 +415,7 @@ static void *monitor_main(void *arg)
         HostMemory m;
         if (!read_host(&m))
             continue;
-        uint64_t low_mb = MIME_MAX(768, m.total_mb * 12 / 100);
-        uint64_t critical_mb = MIME_MAX(384, m.total_mb * 5 / 100);
-        uint32_t want = classify(level, &m, low_mb, critical_mb);
+        uint32_t want = memory_pressure(level, &m);
         uint64_t now = now_ms();
         bool changed = want != level;
         bool again = want != MIME_MEMORY_NORMAL && now - asked_ms >= REPEAT_MS;
