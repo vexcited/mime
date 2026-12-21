@@ -201,6 +201,7 @@ static ULONG kmt_luid_basic(void)
 typedef struct KMT_ADAPTER {
   ULONG Luid;
   ULONG Type;
+  ULONG DisplaySources;
   ULONG Vendor, Device, SubVendor, SubSystem, Revision, Bus;
   ULONG Wddm;
   ULONG64 UmdVersion;
@@ -276,6 +277,51 @@ static void basic(KMT_ADAPTER *a, ULONG luid, ULONG type, ULONG wddm, const WCHA
  * answers of the basic adapters were read on windows 11, those of a gpu follow the same layouts with what the host
  * tells of it.
  */
+static MimeMonitor *g_kmt_mon_page;
+static FAST_MUTEX g_kmt_mon_lock;
+static volatile LONG g_kmt_mon_lock_state;
+
+static void kmt_mon_lock_init(void)
+{
+  if (__atomic_load_n(&g_kmt_mon_lock_state, __ATOMIC_ACQUIRE) == 2)
+    return;
+  LONG expected = 0;
+  if (__atomic_compare_exchange_n(&g_kmt_mon_lock_state, &expected, 1, FALSE,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    ExInitializeFastMutex(&g_kmt_mon_lock);
+    __atomic_store_n(&g_kmt_mon_lock_state, 2, __ATOMIC_RELEASE);
+    return;
+  }
+  while (__atomic_load_n(&g_kmt_mon_lock_state, __ATOMIC_ACQUIRE) != 2) {
+  }
+}
+
+static ULONG kmt_query_monitors(MimeMonitor *out, ULONG cap)
+{
+  if (!out || !cap)
+    return 0;
+  ULONG n = cap < MIME_MAX_MONITORS ? cap : MIME_MAX_MONITORS;
+  kmt_mon_lock_init();
+  ExAcquireFastMutex(&g_kmt_mon_lock);
+  if (!g_kmt_mon_page)
+    g_kmt_mon_page = MmAllocateContiguousPages(4096);
+  ULONG count = 0;
+  if (g_kmt_mon_page) {
+    ULONG64 value = 0;
+    memset(g_kmt_mon_page, 0, n * sizeof(MimeMonitor));
+    if (HalMimeHypercall(
+          MIME_HC_MONITORS,
+          (ULONG64)MmGetPhysicalAddress(g_kmt_mon_page).QuadPart, n, 0, 0, 0,
+          0, &value) == MIME_HC_STATUS_OK &&
+        value > 0 && value <= n) {
+      count = (ULONG)value;
+      memcpy(out, g_kmt_mon_page, count * sizeof(MimeMonitor));
+    }
+  }
+  ExReleaseFastMutex(&g_kmt_mon_lock);
+  return count;
+}
+
 static ULONG canonical_gpu_order(ULONG order[MIME_BOOT_GPUS])
 {
   ULONG cnt = HalBootInfo->gpu_count < MIME_BOOT_GPUS
@@ -293,6 +339,27 @@ static ULONG canonical_gpu_order(ULONG order[MIME_BOOT_GPUS])
   return out;
 }
 
+static ULONG canonical_index_for_raw(const ULONG order[MIME_BOOT_GPUS],
+                                     ULONG gpu_n, ULONG raw_gpu)
+{
+  for (ULONG i = 0; i < gpu_n; i++) {
+    if (order[i] == raw_gpu)
+      return i;
+  }
+  return 0;
+}
+
+static ULONG monitor_owner_canonical(const MimeMonitor *m,
+                                     const ULONG order[MIME_BOOT_GPUS],
+                                     ULONG gpu_n)
+{
+  if (m && (m->flags & MIME_MONITOR_HAS_GPU) &&
+      m->gpu_index < HalBootInfo->gpu_count) {
+    return canonical_index_for_raw(order, gpu_n, m->gpu_index);
+  }
+  return 0;
+}
+
 static ULONG adapters(KMT_ADAPTER *list)
 {
   ULONG n = 0;
@@ -300,6 +367,7 @@ static ULONG adapters(KMT_ADAPTER *list)
     basic(&list[n], kmt_luid_basic(),
           ADAPTER_DISPLAY | ADAPTER_POST | ADAPTER_ACG, WDDM_1_3,
           L"Microsoft Basic Render Driver");
+    list[n].DisplaySources = 1;
     list[n].Place[0] = 0;
     list[n].Place[1] = 3;
     list[n].Place[2] = 0;
@@ -307,12 +375,34 @@ static ULONG adapters(KMT_ADAPTER *list)
   }
   ULONG order[MIME_BOOT_GPUS];
   ULONG gpu_n = canonical_gpu_order(order);
+  ULONG sources[MIME_BOOT_GPUS] = {};
+  if (gpu_n) {
+    MimeMonitor mons[MIME_MAX_MONITORS];
+    ULONG mon_count = kmt_query_monitors(mons, MIME_MAX_MONITORS);
+    if (!mon_count) {
+      sources[0] = 1;
+    }
+    else {
+      for (ULONG m = 0; m < mon_count; m++) {
+        ULONG owner = monitor_owner_canonical(&mons[m], order, gpu_n);
+        if (owner < gpu_n)
+          sources[owner]++;
+      }
+      ULONG total = 0;
+      for (ULONG i = 0; i < gpu_n; i++)
+        total += sources[i];
+      if (!total)
+        sources[0] = 1;
+    }
+  }
   for (ULONG i = 0; i < gpu_n; i++) {
     const MimeBootGpu *gpu = &HalBootInfo->gpus[order[i]];
     KMT_ADAPTER *a = &list[n++];
     memset(a, 0, sizeof(*a));
     a->Luid = kmt_luid_gpu(i);
-    a->Type = ADAPTER_RENDER | ADAPTER_ACG | (i ? 0 : ADAPTER_DISPLAY);
+    a->Type = ADAPTER_RENDER | ADAPTER_ACG |
+              (sources[i] ? ADAPTER_DISPLAY : 0);
+    a->DisplaySources = sources[i];
     a->Vendor = gpu->vendor;
     a->Device = gpu->device;
     a->SubVendor = gpu->subsystem & 0xFFFF;
@@ -387,10 +477,27 @@ UINT KmtDefaultAdapterHandle(void)
     return handle_of(0);
 }
 
+ULONG KmtMonitorAdapterLuid(ULONG display)
+{
+  if (!HalBootInfo || !HalBootInfo->gpu_count)
+    return kmt_luid_basic();
+  ULONG order[MIME_BOOT_GPUS];
+  ULONG gpu_n = canonical_gpu_order(order);
+  if (!gpu_n)
+    return kmt_luid_basic();
+  MimeMonitor mons[MIME_MAX_MONITORS];
+  ULONG mon_count = kmt_query_monitors(mons, MIME_MAX_MONITORS);
+  if (display < mon_count) {
+    ULONG owner = monitor_owner_canonical(&mons[display], order, gpu_n);
+    if (owner < gpu_n)
+      return kmt_luid_gpu(owner);
+  }
+  return kmt_luid_gpu(0);
+}
+
 ULONG KmtPrimaryAdapterLuid(void)
 {
-  return HalBootInfo && HalBootInfo->gpu_count ? kmt_luid_gpu(0) :
-    kmt_luid_basic();
+  return KmtMonitorAdapterLuid(0);
 }
 
 BOOLEAN KmtAdapterInfoByLuid(ULONG luid, ULONG ids[6], WCHAR name[128], BOOLEAN *software)
@@ -459,8 +566,11 @@ static UINT adapter_infos(KMT_ADAPTERINFO *infos, ULONG64 filter, BOOLEAN source
         BOOLEAN display_only = (list[i].Type & ADAPTER_DISPLAY) && !(list[i].Type & ADAPTER_RENDER);
         if (display_only && !(filter & FILTER_DISPLAY_ONLY))
             continue;
+        ULONG src_cnt = sources && (list[i].Type & ADAPTER_DISPLAY)
+                          ? (list[i].DisplaySources ? list[i].DisplaySources : 1)
+                          : 0;
         infos[count++] = (KMT_ADAPTERINFO){handle_of(i), {list[i].Luid, 0},
-                                           sources && (list[i].Type & ADAPTER_DISPLAY) ? 1 : 0, FALSE};
+                                           src_cnt, FALSE};
     }
     return count;
 }

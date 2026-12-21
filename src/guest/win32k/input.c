@@ -5,6 +5,252 @@
 #include "win32k.h"
 #include "mime_svc_win32k.h"
 
+NTKERNELAPI PDEVICE_OBJECT NTAPI IoGetAttachedDeviceReference(
+  PDEVICE_OBJECT device);
+#if !defined(__aarch64__)
+NTKERNELAPI BOOLEAN NTAPI IoCancelIrp(PIRP irp);
+#endif
+NTKERNELAPI LONG NTAPI KeReadStateEvent(PKEVENT event);
+
+extern BOOLEAN RawInputEventEx(
+  const MimeInputEvent *ev, BOOLEAN injected, ULONG extra);
+
+#ifndef STATUS_MORE_PROCESSING_REQUIRED
+#define STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xC0000016L)
+#endif
+
+#define IOCTL_INTERNAL_KEYBOARD_INJECT 0x000B02FCu
+#define IOCTL_INTERNAL_MOUSE_INJECT    0x000F02FCu
+
+typedef struct _W32_MOUSE_INPUT_DATA {
+  USHORT UnitId;
+  USHORT Flags;
+  union {
+    ULONG Buttons;
+    struct {
+      USHORT ButtonFlags;
+      USHORT ButtonData;
+    };
+  };
+  ULONG RawButtons;
+  LONG LastX;
+  LONG LastY;
+  ULONG ExtraInformation;
+} W32_MOUSE_INPUT_DATA;
+
+typedef struct _W32_KEYBOARD_INPUT_DATA {
+  USHORT UnitId;
+  USHORT MakeCode;
+  USHORT Flags;
+  USHORT Reserved;
+  ULONG ExtraInformation;
+} W32_KEYBOARD_INPUT_DATA;
+
+static PFILE_OBJECT g_mou_class_file;
+static PDEVICE_OBJECT g_mou_class_dev;
+static PFILE_OBJECT g_kbd_class_file;
+static PDEVICE_OBJECT g_kbd_class_dev;
+
+static NTSTATUS NTAPI input_class_read_done(
+  PDEVICE_OBJECT device, PIRP irp, PVOID context)
+{
+  (void)device;
+  (void)irp;
+  KeSetEvent((PKEVENT)context, IO_NO_INCREMENT, FALSE);
+  return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static void input_class_ensure_open(
+  PCWSTR dev_name, PFILE_OBJECT *file_out, PDEVICE_OBJECT *dev_out)
+{
+  if (*dev_out) {
+    return;
+  }
+  UNICODE_STRING name;
+  RtlInitUnicodeString(&name, dev_name);
+  PFILE_OBJECT fo = nullptr;
+  PDEVICE_OBJECT dev = nullptr;
+  if (NT_SUCCESS(IoGetDeviceObjectPointer(&name, FILE_READ_DATA, &fo, &dev))) {
+    *file_out = fo;
+    *dev_out = dev;
+  }
+}
+
+static NTSTATUS input_class_inject(
+  PDEVICE_OBJECT top, PDEVICE_OBJECT base_dev, ULONG ioctl,
+  PVOID pkt, ULONG pkt_len)
+{
+  KEVENT ev;
+  KeInitializeEvent(&ev, NotificationEvent, FALSE);
+  IO_STATUS_BLOCK iosb = {};
+  PIRP irp = IoBuildDeviceIoControlRequest(
+    ioctl, top, pkt, pkt_len, nullptr, 0, TRUE, &ev, &iosb);
+  if (!irp) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  NTSTATUS st = IofCallDriver(top, irp);
+  if (st == STATUS_PENDING) {
+    KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, nullptr);
+    st = iosb.Status;
+  }
+  if (!NT_SUCCESS(st) && base_dev && base_dev != top) {
+    KeInitializeEvent(&ev, NotificationEvent, FALSE);
+    memset(&iosb, 0, sizeof(iosb));
+    irp = IoBuildDeviceIoControlRequest(
+      ioctl, base_dev, pkt, pkt_len, nullptr, 0, TRUE, &ev, &iosb);
+    if (irp) {
+      st = IofCallDriver(base_dev, irp);
+      if (st == STATUS_PENDING) {
+        KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, nullptr);
+        st = iosb.Status;
+      }
+    }
+  }
+  return st;
+}
+
+static BOOLEAN input_class_roundtrip(
+  PCWSTR dev_name, PFILE_OBJECT *file_slot, PDEVICE_OBJECT *dev_slot,
+  ULONG inject_ioctl, PVOID in_pkt, PVOID out_pkt, ULONG pkt_len)
+{
+  input_class_ensure_open(dev_name, file_slot, dev_slot);
+  if (!*dev_slot || !*file_slot) {
+    memcpy(out_pkt, in_pkt, pkt_len);
+    return TRUE;
+  }
+  PDEVICE_OBJECT base_dev = *dev_slot;
+  PFILE_OBJECT fo = *file_slot;
+  PDEVICE_OBJECT top = IoGetAttachedDeviceReference(base_dev);
+  if (!top) {
+    memcpy(out_pkt, in_pkt, pkt_len);
+    return TRUE;
+  }
+  PIRP read_irp = IoAllocateIrp((CCHAR)(top->StackSize + 1), FALSE);
+  if (!read_irp) {
+    ObDereferenceObject(top);
+    memcpy(out_pkt, in_pkt, pkt_len);
+    return TRUE;
+  }
+  KEVENT done;
+  KeInitializeEvent(&done, NotificationEvent, FALSE);
+  read_irp->AssociatedIrp.SystemBuffer = out_pkt;
+  read_irp->RequestorMode = KernelMode;
+  read_irp->Tail.Overlay.Thread = PsGetCurrentThread();
+  read_irp->Tail.Overlay.OriginalFileObject = fo;
+  PIO_STACK_LOCATION next = IoGetNextIrpStackLocation(read_irp);
+  next->MajorFunction = IRP_MJ_READ;
+  next->FileObject = fo;
+  next->Parameters.Read.Length = pkt_len;
+  next->CompletionRoutine = input_class_read_done;
+  next->Context = &done;
+  next->Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
+
+  NTSTATUS rst = IofCallDriver(top, read_irp);
+  NTSTATUS ist = STATUS_SUCCESS;
+  if (rst == STATUS_PENDING) {
+    ist = input_class_inject(top, base_dev, inject_ioctl, in_pkt, pkt_len);
+    if (!KeReadStateEvent(&done)) {
+#if !defined(__aarch64__)
+      IoCancelIrp(read_irp);
+#else
+      PIRP cl = IoAllocateIrp((CCHAR)(top->StackSize + 1), FALSE);
+      if (cl) {
+        KEVENT cev;
+        KeInitializeEvent(&cev, NotificationEvent, FALSE);
+        PIO_STACK_LOCATION cs = IoGetNextIrpStackLocation(cl);
+        cs->MajorFunction = IRP_MJ_CLEANUP;
+        cs->FileObject = fo;
+        cs->CompletionRoutine = input_class_read_done;
+        cs->Context = &cev;
+        cs->Control =
+          SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
+        if (IofCallDriver(top, cl) == STATUS_PENDING) {
+          KeWaitForSingleObject(&cev, Executive, KernelMode, FALSE, nullptr);
+        }
+        IoFreeIrp(cl);
+      }
+#endif
+      KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
+    }
+    rst = read_irp->IoStatus.Status;
+  }
+  else {
+    KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
+    rst = read_irp->IoStatus.Status;
+  }
+  ULONG_PTR got = read_irp->IoStatus.Information;
+  IoFreeIrp(read_irp);
+  ObDereferenceObject(top);
+
+  if (NT_SUCCESS(rst) && got >= pkt_len) {
+    return TRUE;
+  }
+  if (NT_SUCCESS(ist) && rst == STATUS_CANCELLED) {
+    return FALSE;
+  }
+  memcpy(out_pkt, in_pkt, pkt_len);
+  return TRUE;
+}
+
+static BOOLEAN route_host_event(MimeInputEvent *ev, ULONG *extra_out)
+{
+  *extra_out = 0;
+  if (ev->type == MIME_INPUT_MOUSE_MOVE || ev->type == MIME_INPUT_MOUSE_DOWN ||
+      ev->type == MIME_INPUT_MOUSE_UP || ev->type == MIME_INPUT_MOUSE_WHEEL) {
+    W32_MOUSE_INPUT_DATA in_pkt = {};
+    W32_MOUSE_INPUT_DATA out_pkt = {};
+    in_pkt.Flags = MOUSE_MOVE_RELATIVE;
+    in_pkt.LastX = ev->dx;
+    in_pkt.LastY = ev->dy;
+    if (ev->type == MIME_INPUT_MOUSE_DOWN || ev->type == MIME_INPUT_MOUSE_UP) {
+      static const USHORT down_flags[] = {
+        0, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN,
+        RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_BUTTON_4_DOWN,
+        RI_MOUSE_BUTTON_5_DOWN,
+      };
+      if (ev->button >= 1 && ev->button <= 5) {
+        in_pkt.ButtonFlags = (USHORT)(ev->type == MIME_INPUT_MOUSE_DOWN
+                                        ? down_flags[ev->button]
+                                        : (down_flags[ev->button] << 1));
+      }
+    }
+    else if (ev->type == MIME_INPUT_MOUSE_WHEEL) {
+      in_pkt.ButtonFlags = (ev->flags & 1) ? RI_MOUSE_HWHEEL : RI_MOUSE_WHEEL;
+      in_pkt.ButtonData = (USHORT)(SHORT)ev->wheel;
+    }
+    if (!input_class_roundtrip(
+          L"\\Device\\PointerClass0", &g_mou_class_file, &g_mou_class_dev,
+          IOCTL_INTERNAL_MOUSE_INJECT, &in_pkt, &out_pkt, sizeof(in_pkt))) {
+      return FALSE;
+    }
+    if (out_pkt.LastX != ev->dx || out_pkt.LastY != ev->dy) {
+      ev->x += out_pkt.LastX - ev->dx;
+      ev->y += out_pkt.LastY - ev->dy;
+      ev->dx = out_pkt.LastX;
+      ev->dy = out_pkt.LastY;
+    }
+    *extra_out = out_pkt.ExtraInformation;
+    return TRUE;
+  }
+  if (ev->type == MIME_INPUT_KEY_DOWN || ev->type == MIME_INPUT_KEY_UP) {
+    W32_KEYBOARD_INPUT_DATA in_pkt = {};
+    W32_KEYBOARD_INPUT_DATA out_pkt = {};
+    in_pkt.MakeCode = (USHORT)(ev->scancode & 0xFFu);
+    in_pkt.Flags = (USHORT)((ev->type == MIME_INPUT_KEY_UP ? 0x0001u : 0u) |
+                            ((ev->scancode & 0x100u) ? 0x0002u : 0u));
+    if (!input_class_roundtrip(
+          L"\\Device\\KeyboardClass0", &g_kbd_class_file, &g_kbd_class_dev,
+          IOCTL_INTERNAL_KEYBOARD_INJECT, &in_pkt, &out_pkt, sizeof(in_pkt))) {
+      return FALSE;
+    }
+    ev->scancode = (ULONG)(out_pkt.MakeCode & 0xFFu) |
+                   ((out_pkt.Flags & 0x0002u) ? 0x100u : 0u);
+    *extra_out = out_pkt.ExtraInformation;
+    return TRUE;
+  }
+  return TRUE;
+}
+
 POINT InputCursorPos;
 ULONG InputHostPress;
 POINT InputPressPos;
@@ -684,7 +930,7 @@ static void dispatch_event(const MimeInputEvent *in, BOOLEAN injected, ULONG_PTR
             return;
         break;
     }
-    BOOLEAN no_legacy = RawInputEvent(ev, injected);
+    BOOLEAN no_legacy = RawInputEventEx(ev, injected, (ULONG)extra);
     if (no_legacy && (ev->type == MIME_INPUT_KEY_DOWN || ev->type == MIME_INPUT_KEY_UP))
         g_key_dropped = TRUE;
     if (ev->type != MIME_INPUT_KEY_DOWN && ev->type != MIME_INPUT_KEY_UP)
@@ -993,12 +1239,16 @@ static void NTAPI input_thread(PVOID context)
                 break;
             if (count > INPUT_BATCH)
                 count = INPUT_BATCH;
-            UserEnter();
             for (ULONG64 i = 0; i < count; i++) {
                 guest_time(&g_events[i]);
-                dispatch_event(&g_events[i], FALSE, 0);
+                ULONG extra = 0;
+                if (!route_host_event(&g_events[i], &extra)) {
+                    continue;
+                }
+                UserEnter();
+                dispatch_event(&g_events[i], FALSE, extra);
+                UserLeave();
             }
-            UserLeave();
         }
     }
     (void)context;

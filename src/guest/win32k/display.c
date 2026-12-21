@@ -43,9 +43,20 @@ typedef struct {
     DWORD width, height, hz;
 } SIZE_MODE;
 
+ULONG KmtPrimaryAdapterLuid(void);
+ULONG KmtMonitorAdapterLuid(ULONG display);
+BOOLEAN KmtAdapterIndexByLuid(ULONG luid, LONG *gpu_index, BOOLEAN *software);
+BOOLEAN KmtAdapterInfoByLuid(
+  ULONG luid,
+  ULONG ids[6],
+  WCHAR name[128],
+  BOOLEAN *software
+);
+
 static struct {
     BOOLEAN read;
     UCHAR primary;
+    UCHAR object_driver[10];
     ULONG spares;
     UCHAR spare[MAX_SPARES];
     UCHAR spare_object[MAX_SPARES];   /* the video object of each one. */
@@ -115,29 +126,49 @@ static UCHAR video_driver(ULONG object)
 /* the registry is read once and outside the user lock. */
 static void video_read(void)
 {
-    if (g_video.read)
-        return;
-    UCHAR primary = video_driver(0), spare[MAX_SPARES], objects[MAX_SPARES];
-    ULONG spares = 0;
-    for (ULONG object = 1; object < 10 && spares < MAX_SPARES; object++) {
-        UCHAR driver = video_driver(object);
-        if (driver != DRIVER_NONE) {
-            objects[spares] = (UCHAR)object;
-            spare[spares++] = driver;
-        }
+  if (g_video.read) {
+    return;
+  }
+  UCHAR drivers[10];
+  for (ULONG object = 0; object < 10; object++) {
+    drivers[object] = video_driver(object);
+  }
+  UCHAR primary = drivers[0];
+  UCHAR spare[MAX_SPARES];
+  UCHAR objects[MAX_SPARES];
+  ULONG spares = 0;
+  for (ULONG object = 1; object < 10 && spares < MAX_SPARES; object++) {
+    if (drivers[object] != DRIVER_NONE) {
+      objects[spares] = (UCHAR)object;
+      spare[spares++] = drivers[object];
     }
-    UserEnter();
-    if (!g_video.read) {
-        g_video.primary = primary == DRIVER_BASIC ? DRIVER_BASIC : DRIVER_GPU;
-        for (ULONG i = 0; i < spares; i++) {
-            g_video.spare[i] = spare[i];
-            g_video.spare_object[i] = objects[i];
-            g_video.spare_mode[i] = (SIZE_MODE){800, 600, 30};
-        }
-        g_video.spares = spares;
-        g_video.read = TRUE;
+  }
+  UserEnter();
+  if (!g_video.read) {
+    g_video.primary = primary == DRIVER_BASIC ? DRIVER_BASIC : DRIVER_GPU;
+    memcpy(g_video.object_driver, drivers, sizeof(g_video.object_driver));
+    for (ULONG i = 0; i < spares; i++) {
+      g_video.spare[i] = spare[i];
+      g_video.spare_object[i] = objects[i];
+      g_video.spare_mode[i] = (SIZE_MODE){800, 600, 30};
     }
-    UserLeave();
+    g_video.spares = spares;
+    g_video.read = TRUE;
+  }
+  UserLeave();
+}
+
+static ULONG monitor_video_object(ULONG display, const UCHAR drivers[10])
+{
+  ULONG luid = KmtMonitorAdapterLuid(display);
+  LONG gpu_index = -1;
+  BOOLEAN is_sw = FALSE;
+  if (KmtAdapterIndexByLuid(luid, &gpu_index, &is_sw) && !is_sw &&
+      gpu_index >= 0 && gpu_index < 10 &&
+      drivers[gpu_index] != DRIVER_NONE) {
+    return (ULONG)gpu_index;
+  }
+  return 0;
 }
 
 /* ------------------------------------------------------------------ the modes of a display */
@@ -602,29 +633,58 @@ NTSTATUS NTAPI NtUserEnumDisplayDevices(PUNICODE_STRING device, DWORD index, DIS
     DISPLAY_DEVICEW d = {};
     video_read();
     if (!device) {
-        MIME_MONITOR_INFO monitor;
-        UserEnter();
-        ULONG monitors = MonitorCount(), object = 0;
-        BOOLEAN found = TRUE;
-        if (index < monitors) {
-            found = MonitorGet(index, &monitor);
-            d.StateFlags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | (index == 0 ? DISPLAY_DEVICE_PRIMARY_DEVICE : 0);
-        } else if (index - monitors < g_video.spares) {
-            object = g_video.spare_object[index - monitors];
-            d.StateFlags = 0;
-        } else {
-            found = FALSE;
+      MIME_MONITOR_INFO monitor;
+      UCHAR drivers[10];
+      UserEnter();
+      ULONG monitors = MonitorCount();
+      memcpy(drivers, g_video.object_driver, sizeof(drivers));
+      BOOLEAN found = FALSE;
+      if (index < monitors) {
+        found = MonitorGet(index, &monitor);
+        d.StateFlags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP |
+                       (index == 0 ? DISPLAY_DEVICE_PRIMARY_DEVICE : 0);
+      }
+      UserLeave();
+      ULONG object = 0;
+      if (index < monitors) {
+        if (found) {
+          object = monitor_video_object(index, drivers);
         }
-        UserLeave();
-        if (!found || !adapter_device(object, &d))
-            return STATUS_UNSUCCESSFUL;
-        if (index < monitors)
-            memcpy(d.DeviceName, monitor.Device, sizeof(d.DeviceName));
-        else
-            _snwprintf(d.DeviceName, RTL_NUMBER_OF(d.DeviceName) - 1, L"\\\\.\\DISPLAY%u", index + 1);
-        d.DeviceName[RTL_NUMBER_OF(d.DeviceName) - 1] = 0;
-        if (flags & EDD_GET_DEVICE_INTERFACE_NAME)
-            memset(d.DeviceID, 0, sizeof(d.DeviceID));
+      }
+      else {
+        ULONG used_mask = 0;
+        for (ULONG m = 0; m < monitors; m++) {
+          used_mask |= 1u << monitor_video_object(m, drivers);
+        }
+        ULONG spare_idx = index - monitors;
+        ULONG seen = 0;
+        for (ULONG obj = 0; obj < 10; obj++) {
+          if (drivers[obj] == DRIVER_NONE || (used_mask & (1u << obj))) {
+            continue;
+          }
+          if (seen == spare_idx) {
+            object = obj;
+            d.StateFlags = 0;
+            found = TRUE;
+            break;
+          }
+          seen++;
+        }
+      }
+      if (!found || !adapter_device(object, &d)) {
+        return STATUS_UNSUCCESSFUL;
+      }
+      if (index < monitors) {
+        memcpy(d.DeviceName, monitor.Device, sizeof(d.DeviceName));
+      }
+      else {
+        _snwprintf(d.DeviceName, RTL_NUMBER_OF(d.DeviceName) - 1,
+                   L"\\\\.\\DISPLAY%u", index + 1);
+      }
+      d.DeviceName[RTL_NUMBER_OF(d.DeviceName) - 1] = 0;
+      if (flags & EDD_GET_DEVICE_INTERFACE_NAME) {
+        memset(d.DeviceID, 0, sizeof(d.DeviceID));
+      }
     } else {
         ULONG number = device_number(device);
         UserEnter();
@@ -859,16 +919,6 @@ LONG NTAPI NtUserChangeDisplaySettings(PUNICODE_STRING device, DEVMODEW *user_mo
 #define DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL 10
 #define DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED 11
 
-ULONG KmtPrimaryAdapterLuid(void);
-BOOLEAN KmtAdapterIndexByLuid(ULONG luid, LONG *gpu_index, BOOLEAN *software);
-BOOLEAN KmtAdapterInfoByLuid(
-  ULONG luid,
-  ULONG ids[6],
-  WCHAR name[128],
-  BOOLEAN *software
-);
-#define QDC_ADAPTER_LUID KmtPrimaryAdapterLuid()
-
 static BOOLEAN pci_instance_for_ids(
   const ULONG ids[6],
   WCHAR *instance_path,
@@ -983,7 +1033,7 @@ static void config_record(ULONG display, PUCHAR r)
     *(PULONG64)(r + REC_FLAGS) = QDC_ACTIVE_PATH | QDC_SOURCE_IN_USE | QDC_TARGET_IN_USE | QDC_TARGET_AVAILABLE |
                                  QDC_DESKTOP_IMAGE | QDC_SCALING_ACTIVE | QDC_SCALING_DATABASE | QDC_SOURCE_MODE |
                                  QDC_SOURCE_POSITION | QDC_VSYNC_REFRESH;
-    *(PULONG64)(r + REC_ADAPTER) = QDC_ADAPTER_LUID;
+    *(PULONG64)(r + REC_ADAPTER) = KmtMonitorAdapterLuid(display);
     *(PULONG)(r + REC_SOURCE) = display;
     *(PULONG)(r + REC_TARGET) = display;
     QDC_SIGNAL s = signal_of(mode.width, mode.height, mode.hz ? mode.hz : 60);
@@ -1210,9 +1260,10 @@ NTSTATUS NTAPI NtUserDisplayConfigGetDeviceInfo(PVOID user_packet)
         ULONG flags = *(PULONG)(p40 + 36);
         if (!(flags & 2)) {
             if (flags & 1) {
-                *(PULONG)(p40 + 8) = QDC_ADAPTER_LUID;
+                ULONG disp_id = *(PULONG)(p40 + 20);
+                *(PULONG)(p40 + 8) = KmtMonitorAdapterLuid(disp_id);
                 *(PLONG)(p40 + 12) = 0;
-                *(PULONG)(p40 + 16) = *(PULONG)(p40 + 20);
+                *(PULONG)(p40 + 16) = disp_id;
             } else {
                 *(PULONG)(p40 + 20) = *(PULONG)(p40 + 16);
             }
@@ -1266,7 +1317,9 @@ NTSTATUS NTAPI NtUserDisplayConfigGetDeviceInfo(PVOID user_packet)
         ULONG count = config_paths();
         DISPLAY_MODE native = {};
         MIME_MONITOR_INFO info = {};
-        BOOLEAN has_disp = (!is_sw && h.Id != ~0u && h.Id < count && display_current(h.Id, TRUE, &native) &&
+        BOOLEAN has_disp = (!is_sw && h.Id != ~0u && h.Id < count &&
+                            KmtMonitorAdapterLuid(h.Id) == h.AdapterLow &&
+                            display_current(h.Id, TRUE, &native) &&
                             MonitorGet(h.Id, &info));
         UserLeave();
         if (has_disp) {
@@ -1302,7 +1355,6 @@ NTSTATUS NTAPI NtUserDisplayConfigGetDeviceInfo(PVOID user_packet)
         ExFreePool(p);
         return st;
     }
-    BOOLEAN ours = h.AdapterLow == QDC_ADAPTER_LUID && !h.AdapterHigh;
     LONG gpu_index = -1;
     BOOLEAN is_sw = FALSE;
     BOOLEAN valid_gpu = !h.AdapterHigh &&
@@ -1312,7 +1364,10 @@ NTSTATUS NTAPI NtUserDisplayConfigGetDeviceInfo(PVOID user_packet)
     ULONG count = config_paths();
     DISPLAY_MODE native;
     MIME_MONITOR_INFO info;
-    BOOLEAN known = ours && h.Id < count && display_current(h.Id, TRUE, &native) && MonitorGet(h.Id, &info);
+    BOOLEAN ours = !h.AdapterHigh && h.Id < count &&
+                   h.AdapterLow == KmtMonitorAdapterLuid(h.Id);
+    BOOLEAN known = ours && display_current(h.Id, TRUE, &native) &&
+                    MonitorGet(h.Id, &info);
     ULONG generation = MonitorGeneration();
     UCHAR packet[420] = {};
     BOOLEAN cached = known && h.Type == DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME && g_target_names[h.Id].Valid &&
@@ -1323,7 +1378,7 @@ NTSTATUS NTAPI NtUserDisplayConfigGetDeviceInfo(PVOID user_packet)
     if (h.Type == DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME && !known)
         return STATUS_UNSUCCESSFUL;
     if (h.Type == DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME
-          ? (!ours && !valid_gpu)
+          ? (!valid_gpu && (h.AdapterHigh || h.AdapterLow != KmtPrimaryAdapterLuid()))
           : !known)
         return STATUS_INVALID_PARAMETER;
     memcpy(packet, &h, sizeof(h));

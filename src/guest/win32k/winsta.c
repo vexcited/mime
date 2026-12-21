@@ -5,7 +5,20 @@
  */
 #include "win32k.h"
 
+#define WINSTA_ROOT_S0 L"\\Sessions\\0\\Windows\\WindowStations\\"
 #define WINSTA_ROOT L"\\Sessions\\1\\Windows\\WindowStations\\"
+
+NTKERNELAPI ULONG NTAPI PsGetProcessSessionId(PEPROCESS process);
+NTKERNELAPI PVOID NTAPI PsReferencePrimaryToken(PEPROCESS process);
+NTKERNELAPI void NTAPI PsDereferencePrimaryToken(PVOID token);
+#ifdef __x86_64__
+NTKERNELAPI NTSTATUS NTAPI SeQuerySessionIdToken(PVOID token, PULONG session);
+NTKERNELAPI NTSTATUS NTAPI SeQueryAuthenticationIdToken(PVOID token, PLUID id);
+NTKERNELAPI NTSTATUS NTAPI ZwCreateDirectoryObject(
+  PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes);
+#else
+NTKERNELAPI NTSTATUS NTAPI ObCreateDirectory(PCWSTR path);
+#endif
 #ifndef WINSTA_ALL_ACCESS
 #define WINSTA_ALL_ACCESS 0x37F
 #endif
@@ -45,6 +58,7 @@ typedef struct W32WINSTA {
     LIST_ENTRY Links;
     LIST_ENTRY Desktops;
     ULONG Flags;
+    ULONG SessionId;
     WCHAR Name[64];
 } W32WINSTA;
 
@@ -116,16 +130,80 @@ static void copy_name(WCHAR *out, const WCHAR *name, ULONG chars)
     out[chars] = 0;
 }
 
-/* create or open a window station; *created distinguishes the two. */
-static NTSTATUS winsta_by_name(PCWSTR name, ULONG chars, BOOLEAN create, BOOLEAN create_only, W32WINSTA **out,
-                               BOOLEAN *created)
+static BOOLEAN g_session0_dirs_ready;
+
+static void ensure_session0_dir(void)
+{
+  if (g_session0_dirs_ready)
+    return;
+  static const PCWSTR dirs[] = {
+    L"\\Sessions\\0",
+    L"\\Sessions\\0\\Windows",
+    L"\\Sessions\\0\\Windows\\WindowStations",
+  };
+  for (ULONG i = 0; i < RTL_NUMBER_OF(dirs); i++) {
+#ifdef __x86_64__
+    UNICODE_STRING us;
+    RtlInitUnicodeString(&us, dirs[i]);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(
+      &oa, &us, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_PERMANENT,
+      nullptr, nullptr);
+    HANDLE h = nullptr;
+    if (NT_SUCCESS(ZwCreateDirectoryObject(&h, 0xF000Fu, &oa)))
+      ZwClose(h);
+#else
+    ObCreateDirectory(dirs[i]);
+#endif
+  }
+  g_session0_dirs_ready = TRUE;
+}
+
+static void process_session_and_luid(PEPROCESS proc, PULONG session_out,
+                                     PULONG luid_low_out)
+{
+  ULONG session = 1;
+  ULONG luid_low = 0x3e7u;
+  if (!proc)
+    proc = PsGetCurrentProcess();
+  if (proc) {
+#ifdef __x86_64__
+    PVOID token = PsReferencePrimaryToken(proc);
+    if (token) {
+      ULONG tok_sess = 1;
+      if (NT_SUCCESS(SeQuerySessionIdToken(token, &tok_sess)))
+        session = tok_sess;
+      LUID auth = {};
+      if (NT_SUCCESS(SeQueryAuthenticationIdToken(token, &auth)))
+        luid_low = auth.LowPart;
+      PsDereferencePrimaryToken(token);
+    }
+    else {
+      session = PsGetProcessSessionId(proc);
+    }
+#else
+    session = PsGetProcessSessionId(proc);
+#endif
+  }
+  if (session_out)
+    *session_out = session;
+  if (luid_low_out)
+    *luid_low_out = luid_low;
+}
+
+static NTSTATUS winsta_by_name_in(ULONG session, PCWSTR name, ULONG chars,
+                                  BOOLEAN create, BOOLEAN create_only,
+                                  W32WINSTA **out, BOOLEAN *created)
 {
     types();
+    PCWSTR root = session == 0 ? WINSTA_ROOT_S0 : WINSTA_ROOT;
+    if (session == 0)
+      ensure_session0_dir();
     WCHAR path[160];
-    ULONG prefix = (ULONG)wcslen(WINSTA_ROOT);
+    ULONG prefix = (ULONG)wcslen(root);
     if (!chars || chars > 63)
         return STATUS_OBJECT_NAME_INVALID;
-    memcpy(path, WINSTA_ROOT, prefix * sizeof(WCHAR));
+    memcpy(path, root, prefix * sizeof(WCHAR));
     memcpy(path + prefix, name, chars * sizeof(WCHAR));
     path[prefix + chars] = 0;
     UNICODE_STRING us;
@@ -153,6 +231,7 @@ static NTSTATUS winsta_by_name(PCWSTR name, ULONG chars, BOOLEAN create, BOOLEAN
         return status;
     memset(w, 0, sizeof(*w));
     InitializeListHead(&w->Desktops);
+    w->SessionId = session;
     copy_name(w->Name, name, chars);
     UserEnter();
     InsertTailList(&g_winstas, &w->Links);
@@ -167,6 +246,13 @@ static NTSTATUS winsta_by_name(PCWSTR name, ULONG chars, BOOLEAN create, BOOLEAN
     if (created)
         *created = TRUE;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS winsta_by_name(PCWSTR name, ULONG chars, BOOLEAN create,
+                               BOOLEAN create_only, W32WINSTA **out,
+                               BOOLEAN *created)
+{
+  return winsta_by_name_in(1, name, chars, create, create_only, out, created);
 }
 
 static W32DESKTOP *find_desktop(W32WINSTA *w, PCWSTR name, ULONG chars)
@@ -238,28 +324,53 @@ static void interactive(void)
 
 static void start_objects(W32PROCESS *p, W32WINSTA **winsta, W32DESKTOP **desktop)
 {
-    interactive();
-    *winsta = nullptr;
-    *desktop = nullptr;
-    PCWSTR info = p->DesktopInfo, slash = wcschr(info, L'\\');
-    if (info[0] && slash) {
-        W32WINSTA *w;
-        if (NT_SUCCESS(winsta_by_name(info, (ULONG)(slash - info), FALSE, FALSE, &w, nullptr))) {
-            W32DESKTOP *d;
-            if (NT_SUCCESS(desktop_in(w, slash + 1, (ULONG)wcslen(slash + 1), FALSE, &d, nullptr))) {
-                *winsta = w;
-                *desktop = d;
-                return;
-            }
-            ObDereferenceObject(w);
-        }
+  interactive();
+  *winsta = nullptr;
+  *desktop = nullptr;
+  ULONG session = 1;
+  ULONG luid_low = 0x3e7u;
+  process_session_and_luid(p ? p->Process : nullptr, &session, &luid_low);
+  PCWSTR info = p->DesktopInfo, slash = wcschr(info, L'\\');
+  if (info[0] && slash) {
+    W32WINSTA *w;
+    if (NT_SUCCESS(winsta_by_name_in(session, info, (ULONG)(slash - info),
+                                     FALSE, FALSE, &w, nullptr))) {
+      W32DESKTOP *d;
+      if (NT_SUCCESS(desktop_in(w, slash + 1, (ULONG)wcslen(slash + 1), FALSE,
+                                &d, nullptr))) {
+        *winsta = w;
+        *desktop = d;
+        return;
+      }
+      ObDereferenceObject(w);
     }
-    if (g_winsta0 && g_default) {
-        ObReferenceObject(g_winsta0);
-        ObReferenceObject(g_default);
-        *winsta = g_winsta0;
-        *desktop = g_default;
+  }
+  if (session == 0) {
+    WCHAR svc_name[48] = {};
+    _snwprintf(svc_name, RTL_NUMBER_OF(svc_name) - 1, L"Service-0x0-%x$",
+               luid_low);
+    W32WINSTA *w = nullptr;
+    BOOLEAN created = FALSE;
+    if (NT_SUCCESS(winsta_by_name_in(0, svc_name, (ULONG)wcslen(svc_name), TRUE,
+                                     FALSE, &w, &created))) {
+      if (created) {
+        w->Flags = 0;
+      }
+      W32DESKTOP *d = nullptr;
+      if (NT_SUCCESS(desktop_in(w, L"Default", 7, TRUE, &d, nullptr))) {
+        *winsta = w;
+        *desktop = d;
+        return;
+      }
+      ObDereferenceObject(w);
     }
+  }
+  if (g_winsta0 && g_default) {
+    ObReferenceObject(g_winsta0);
+    ObReferenceObject(g_default);
+    *winsta = g_winsta0;
+    *desktop = g_default;
+  }
 }
 
 static W32WINSTA *process_winsta(W32PROCESS *p)
@@ -401,16 +512,22 @@ HWINSTA NTAPI NtUserCreateWindowStation(POBJECT_ATTRIBUTES attributes, ACCESS_MA
         W32SetLastError(status_error(status));
         return nullptr;
     }
-    /* an unnamed station belongs to the caller's logon session. */
-    static const WCHAR service[] = L"Service-0x0-3e8d2$";
+    ULONG session = 1;
+    ULONG luid_low = 0x3e8d2u;
+    process_session_and_luid(PsGetCurrentProcess(), &session, &luid_low);
+    WCHAR service[48] = {};
     if (!chars) {
-        leaf = service;
-        chars = RTL_NUMBER_OF(service) - 1;
+      _snwprintf(service, RTL_NUMBER_OF(service) - 1, L"Service-0x0-%x$",
+                 luid_low);
+      leaf = service;
+      chars = (ULONG)wcslen(service);
     }
     W32WINSTA *w;
     BOOLEAN created;
-    status = winsta_by_name(leaf, chars, TRUE, (oa.Attributes & OBJ_OPENIF) == 0 && (locale & CWF_CREATE_ONLY),
-                            &w, &created);
+    status = winsta_by_name_in(
+      session, leaf, chars, TRUE,
+      (oa.Attributes & OBJ_OPENIF) == 0 && (locale & CWF_CREATE_ONLY),
+      &w, &created);
     free_name(&name);
     if (!NT_SUCCESS(status)) {
         W32SetLastError(status == STATUS_OBJECT_NAME_COLLISION ? ERROR_ALREADY_EXISTS : status_error(status));
@@ -450,8 +567,12 @@ HWINSTA NTAPI NtUserOpenWindowStation(POBJECT_ATTRIBUTES attributes, ACCESS_MASK
         return nullptr;
     }
     interactive();
+    ULONG session = 1;
+    process_session_and_luid(PsGetCurrentProcess(), &session, nullptr);
     W32WINSTA *w;
-    status = winsta_by_name(leaf, chars, FALSE, FALSE, &w, nullptr);
+    status = winsta_by_name_in(session, leaf, chars, FALSE, FALSE, &w, nullptr);
+    if (!NT_SUCCESS(status) && session == 0)
+      status = winsta_by_name_in(1, leaf, chars, FALSE, FALSE, &w, nullptr);
     free_name(&name);
     if (!NT_SUCCESS(status)) {
         W32SetLastError(ERROR_FILE_NOT_FOUND);
@@ -833,8 +954,12 @@ NTSTATUS NTAPI NtUserBuildNameList(HWINSTA handle, ULONG length, PVOID buffer, P
             }
         }
     } else {
+        ULONG session = 1;
+        process_session_and_luid(PsGetCurrentProcess(), &session, nullptr);
         for (PLIST_ENTRY l = g_winstas.Flink; l != &g_winstas; l = l->Flink) {
             W32WINSTA *each = CONTAINING_RECORD(l, W32WINSTA, Links);
+            if (each->SessionId != session)
+              continue;
             ULONG n = (ULONG)wcslen(each->Name) + 1;
             if ((at + n + 1) * sizeof(WCHAR) + 8 <= 4096) {
                 memcpy(names + at, each->Name, n * sizeof(WCHAR));

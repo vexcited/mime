@@ -7,8 +7,291 @@
 static WND *g_desktop;
 static ULONG g_cascade;
 
+#define MIME_WIN32KBASE_CALLOUT_MAGIC 0x573332424B434F54ull
+
+typedef struct _WIN_PROP {
+  HANDLE hData;
+  ATOM atomKey;
+  USHORT fs;
+  ULONG pad;
+} WIN_PROP;
+MIME_STATIC_ASSERT(sizeof(WIN_PROP) == 0x10, "WIN_PROP");
+
+typedef struct _WIN_PROPLIST {
+  ULONG cEntries;
+  ULONG iFirstFree;
+  WIN_PROP aprop[1];
+} WIN_PROPLIST;
+
+typedef struct _WIN_PROPLIST_WRAPPER {
+  ULONG cEntries;
+  ULONG iFirstFree;
+  ULONG64 reserved[2];
+  WIN_PROPLIST *PropList;
+} WIN_PROPLIST_WRAPPER;
+MIME_STATIC_ASSERT(offsetof(WIN_PROPLIST_WRAPPER, PropList) == 0x18,
+                   "WIN_PROPLIST_WRAPPER PropList");
+
+typedef struct _WIN_TAGWND {
+  HANDLE HeadHandle;
+  ULONG LockObj;
+  ULONG Pad0C;
+  PVOID ThreadInfo;
+  PVOID Desktop;
+  PVOID Self;
+  UCHAR Reserved[0x68];
+  PVOID PropListPtr;
+  UCHAR Tail[0x70];
+} WIN_TAGWND;
+MIME_STATIC_ASSERT(offsetof(WIN_TAGWND, PropListPtr) == 0x90,
+                   "WIN_TAGWND PropListPtr");
+
+typedef struct _WND_TAGWND_NODE {
+  LIST_ENTRY Links;
+  WND *Wnd;
+  WIN_TAGWND TagWnd;
+  WIN_PROPLIST_WRAPPER Wrapper;
+  WIN_PROPLIST *PropList;
+  ULONG PropCapacity;
+} WND_TAGWND_NODE;
+
+typedef struct _MIME_WIN32KBASE_CALLOUTS {
+  ULONG64 Magic;
+  USHORT(NTAPI *UserFindAtom)(PCWSTR name);
+  PVOID(NTAPI *EnterCrit)(ULONG flags, PVOID arg2);
+  PVOID(NTAPI *EnterSharedCrit)(void);
+  void(NTAPI *LeaveCrit)(void);
+  void(NTAPI *UserSessionSwitchLeaveCrit)(void);
+  PVOID(NTAPI *ValidateHwnd)(PVOID hwnd);
+  PVOID(NTAPI *HMValidateHandleNoSecure)(PVOID handle, UCHAR type);
+} MIME_WIN32KBASE_CALLOUTS;
+
+NTKERNELAPI PVOID *NTAPI
+MiGetWin32kLeaveCritCallback(PVOID base_api_set_table);
+
+static LIST_ENTRY g_tagwnd_list = {&g_tagwnd_list, &g_tagwnd_list};
+static KSPIN_LOCK g_tagwnd_lock;
+static volatile LONG g_w32base_registered;
+
+static ULONG wnd_nt_build_number(void)
+{
+#ifdef __x86_64__
+  ULONG build = *(const volatile ULONG *)(ULONG_PTR)0xFFFFF78000000260ull;
+  if (build)
+    return build & 0xFFFFu;
+#endif
+  return 26100u;
+}
+
+static WND_TAGWND_NODE *wnd_find_tagwnd_locked(WND *w)
+{
+  for (PLIST_ENTRY e = g_tagwnd_list.Flink; e != &g_tagwnd_list; e = e->Flink) {
+    WND_TAGWND_NODE *node = CONTAINING_RECORD(e, WND_TAGWND_NODE, Links);
+    if (node->Wnd == w)
+      return node;
+  }
+  return nullptr;
+}
+
+static WIN_TAGWND *wnd_sync_tagwnd(WND *w)
+{
+  if (!w)
+    return nullptr;
+
+  ULONG prop_count = w->PropCount;
+  ATOM aff_user_atom = w->DisplayAffinity ? AtomFind(L"SysDispAffinity") : 0;
+  ATOM aff_global_atom =
+    w->DisplayAffinity ? MimeFindGlobalAtom(L"SysDispAffinity") : 0;
+  ATOM aff_atom = aff_user_atom ? aff_user_atom : aff_global_atom;
+  ULONG total = 0;
+  for (ULONG i = 0; i < prop_count; i++) {
+    ATOM a = w->Props[i].Atom;
+    if (aff_atom && (a == aff_user_atom || a == aff_global_atom))
+      continue;
+    total++;
+  }
+  if (aff_atom)
+    total++;
+  ULONG cap = total ? total : 1u;
+
+  SIZE_T pl_size =
+    sizeof(WIN_PROPLIST) + (SIZE_T)(cap - 1u) * sizeof(WIN_PROP);
+  WIN_PROPLIST *pl = W32Alloc(pl_size);
+  if (!pl)
+    return nullptr;
+
+  pl->cEntries = cap;
+  ULONG out_idx = 0;
+  for (ULONG i = 0; i < prop_count; i++) {
+    ATOM a = w->Props[i].Atom;
+    if (aff_atom && (a == aff_user_atom || a == aff_global_atom))
+      continue;
+    pl->aprop[out_idx].hData = w->Props[i].Data;
+    pl->aprop[out_idx].atomKey = a;
+    pl->aprop[out_idx].fs = 0;
+    pl->aprop[out_idx].pad = 0;
+    out_idx++;
+  }
+  if (aff_atom) {
+    pl->aprop[out_idx].hData = (HANDLE)(ULONG_PTR)w->DisplayAffinity;
+    pl->aprop[out_idx].atomKey = aff_atom;
+    pl->aprop[out_idx].fs = 1u;
+    pl->aprop[out_idx].pad = 0;
+    out_idx++;
+  }
+  pl->iFirstFree = out_idx;
+
+  WND_TAGWND_NODE *fresh = W32Alloc(sizeof(*fresh));
+  WIN_PROPLIST *old_pl = nullptr;
+  BOOLEAN new_layout = wnd_nt_build_number() >= 0x55F0u;
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_tagwnd_lock, &irql);
+  WND_TAGWND_NODE *node = wnd_find_tagwnd_locked(w);
+  if (!node) {
+    node = fresh;
+    fresh = nullptr;
+    if (node) {
+      node->Wnd = w;
+      InsertTailList(&g_tagwnd_list, &node->Links);
+    }
+  }
+  WIN_TAGWND *ret = nullptr;
+  if (node) {
+    old_pl = node->PropList;
+    node->PropList = pl;
+    node->PropCapacity = cap;
+    pl = nullptr;
+    node->TagWnd.HeadHandle = WndHandle(w);
+    node->TagWnd.LockObj = 1u;
+    node->TagWnd.ThreadInfo = w->Thread;
+    node->TagWnd.Desktop = g_desktop;
+    node->TagWnd.Self = &node->TagWnd;
+    node->Wrapper.cEntries = node->PropList->cEntries;
+    node->Wrapper.iFirstFree = node->PropList->iFirstFree;
+    node->Wrapper.PropList = node->PropList;
+    node->TagWnd.PropListPtr =
+      new_layout ? (PVOID)&node->Wrapper : (PVOID)node->PropList;
+    ret = &node->TagWnd;
+  }
+  KeReleaseSpinLock(&g_tagwnd_lock, irql);
+
+  if (fresh)
+    W32Free(fresh);
+  if (pl)
+    W32Free(pl);
+  if (old_pl)
+    W32Free(old_pl);
+  return ret;
+}
+
+static void wnd_free_tagwnd(WND *w)
+{
+  if (!w)
+    return;
+  WND_TAGWND_NODE *dead = nullptr;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_tagwnd_lock, &irql);
+  dead = wnd_find_tagwnd_locked(w);
+  if (dead)
+    RemoveEntryList(&dead->Links);
+  KeReleaseSpinLock(&g_tagwnd_lock, irql);
+  if (dead) {
+    if (dead->PropList)
+      W32Free(dead->PropList);
+    W32Free(dead);
+  }
+}
+
+static USHORT NTAPI w32base_user_find_atom(PCWSTR name)
+{
+  if (!name)
+    return 0;
+  if (((ULONG_PTR)name >> 16) == 0)
+    return (USHORT)(ULONG_PTR)name;
+  ATOM atom = AtomFind(name);
+  if (!atom)
+    atom = MimeFindGlobalAtom(name);
+  return atom;
+}
+
+static PVOID NTAPI w32base_enter_crit(ULONG flags, PVOID arg2)
+{
+  (void)flags;
+  (void)arg2;
+  UserEnter();
+  return PsGetCurrentThreadWin32Thread();
+}
+
+static PVOID NTAPI w32base_enter_shared_crit(void)
+{
+  UserEnter();
+  return PsGetCurrentThreadWin32Thread();
+}
+
+static void NTAPI w32base_leave_crit(void)
+{
+  UserLeave();
+}
+
+static void NTAPI w32base_user_session_switch_leave_crit(void)
+{
+  UserLeave();
+}
+
+static PVOID NTAPI w32base_validate_hwnd(PVOID hwnd)
+{
+  WND *w = WndLookup((HWND)hwnd);
+  if (!w && hwnd) {
+    w = (WND *)UserLookup((HANDLE)hwnd, USER_TYPE_WINDOW);
+    if (!w && g_desktop && (HWND)hwnd == WndHandle(g_desktop))
+      w = g_desktop;
+  }
+  if (!w)
+    return nullptr;
+  return wnd_sync_tagwnd(w);
+}
+
+static PVOID NTAPI w32base_hm_validate_handle_no_secure(PVOID handle,
+                                                        UCHAR type)
+{
+  if (!handle)
+    return nullptr;
+  if (type == USER_TYPE_WINDOW)
+    return w32base_validate_hwnd(handle);
+  if (type == 0) {
+    PVOID tw = w32base_validate_hwnd(handle);
+    if (tw)
+      return tw;
+  }
+  return UserLookup((HANDLE)handle, type);
+}
+
+static const MIME_WIN32KBASE_CALLOUTS g_w32base_callouts = {
+  MIME_WIN32KBASE_CALLOUT_MAGIC,
+  w32base_user_find_atom,
+  w32base_enter_crit,
+  w32base_enter_shared_crit,
+  w32base_leave_crit,
+  w32base_user_session_switch_leave_crit,
+  w32base_validate_hwnd,
+  w32base_hm_validate_handle_no_secure,
+};
+
+static void w32base_register_callouts_once(void)
+{
+  if (__atomic_load_n(&g_w32base_registered, __ATOMIC_ACQUIRE))
+    return;
+  LONG expected = 0;
+  if (__atomic_compare_exchange_n(&g_w32base_registered, &expected, 1, FALSE,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    MiGetWin32kLeaveCritCallback((PVOID)&g_w32base_callouts);
+  }
+}
+
 WND *WndLookup(HWND hwnd)
 {
+    w32base_register_callouts_once();
     if (!hwnd)
         return nullptr;
     WND *w = (WND *)UserLookup(hwnd, USER_TYPE_WINDOW);
@@ -23,6 +306,7 @@ WND *WndLookup(HWND hwnd)
 
 WND *WndDesktop(void)
 {
+    w32base_register_callouts_once();
     if (g_desktop)
         return g_desktop;
     WND *w = W32Alloc(sizeof(WND));
@@ -2834,6 +3118,7 @@ static void free_window(WND *w)
     DndWindowDestroyed(w);
     TrayWindowDestroyed(w);
     ImeWindowDestroyed(w);
+    wnd_free_tagwnd(w);
     PropFreeWindow(w);
     W32Free(w->ShutdownReason);
     W32Free(w->MessageFilter);
@@ -4912,6 +5197,7 @@ BOOL NTAPI NtUserSetWindowDisplayAffinity(HWND hwnd, DWORD affinity)
         w->PropCount--;
       }
     }
+    wnd_sync_tagwnd(w);
   }
   UserLeave();
   if (error)

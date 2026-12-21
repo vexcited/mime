@@ -6,6 +6,8 @@
 #include <mime/win32/objbase.h>
 #include <mime/win32/shellapi.h>
 #include <mime/win32/commctrl.h>
+#include <mime/win32/rpc.h>
+#include <mime/win32/rpcndr.h>
 #include <rtl.h>
 
 #define MAX_ICONS 256
@@ -536,6 +538,384 @@ static DWORD WINAPI broker_thread(void *unused)
     return 0;
 }
 
+WINUSERAPI int WINAPI MessageBoxTimeoutW(
+  HWND owner,
+  LPCWSTR text,
+  LPCWSTR caption,
+  UINT style,
+  WORD language,
+  DWORD timeout
+);
+
+#define WTS_MSG_MAGIC 0x5754534Du
+#define WTS_MSG_MAX_TEXT (64u * 1024u)
+#define WTS_IDASYNC 32001u
+
+typedef struct WTS_MSG_REQ {
+  DWORD Magic;
+  DWORD Style;
+  DWORD TimeoutMs;
+  DWORD Wait;
+  DWORD TitleBytes;
+  DWORD TextBytes;
+} WTS_MSG_REQ;
+
+typedef struct WTS_MSG_RESP {
+  DWORD Magic;
+  DWORD Result;
+  DWORD Error;
+} WTS_MSG_RESP;
+
+typedef struct WTS_ASYNC_MSG {
+  DWORD Style;
+  DWORD TimeoutMs;
+  PWSTR Title;
+  PWSTR Text;
+} WTS_ASYNC_MSG;
+
+typedef RPC_STATUS(RPC_ENTRY *RPC_USE_PROTSEQ_EP_W)(
+  RPC_WSTR protseq,
+  unsigned int max_calls,
+  RPC_WSTR endpoint,
+  void *sd
+);
+typedef RPC_STATUS(RPC_ENTRY *RPC_REGISTER_IF3)(
+  RPC_IF_HANDLE if_spec,
+  UUID *type_uuid,
+  RPC_MGR_EPV *epv,
+  unsigned int flags,
+  unsigned int max_calls,
+  unsigned int max_rpc_size,
+  RPC_IF_CALLBACK_FN *callback,
+  void *sd
+);
+typedef RPC_STATUS(RPC_ENTRY *RPC_INQ_PID)(
+  RPC_BINDING_HANDLE binding,
+  unsigned long *pid
+);
+typedef RPC_STATUS(RPC_ENTRY *RPC_IMPERSONATE)(RPC_BINDING_HANDLE binding);
+typedef RPC_STATUS(RPC_ENTRY *RPC_REVERT)(void);
+typedef RPC_STATUS(RPC_ENTRY *RPC_GET_BUFFER)(RPC_MESSAGE *msg);
+typedef BOOL(WINAPI *ADV_OPEN_PROC_TOKEN)(HANDLE proc, DWORD access, PHANDLE tok);
+typedef BOOL(WINAPI *ADV_OPEN_THREAD_TOKEN)(
+  HANDLE thread,
+  DWORD access,
+  BOOL open_as_self,
+  PHANDLE tok
+);
+typedef BOOL(WINAPI *ADV_GET_TOKEN_INFO)(
+  HANDLE tok,
+  DWORD klass,
+  LPVOID info,
+  DWORD len,
+  PDWORD ret
+);
+typedef BOOL(WINAPI *ADV_SID_TO_STR_W)(PSID sid, LPWSTR *out);
+typedef BOOL(WINAPI *ADV_SDDL_TO_SD_W)(
+  LPCWSTR sddl,
+  DWORD rev,
+  PSECURITY_DESCRIPTOR *sd,
+  PULONG size
+);
+
+static DWORD g_wmsg_session_id;
+static RPC_INQ_PID g_wmsg_inq_pid;
+static RPC_IMPERSONATE g_wmsg_impersonate;
+static RPC_REVERT g_wmsg_revert;
+static RPC_GET_BUFFER g_wmsg_get_buffer;
+static ADV_OPEN_THREAD_TOKEN g_wmsg_open_thread_token;
+static ADV_GET_TOKEN_INFO g_wmsg_get_token_info;
+
+static DWORD WINAPI wmsg_async_thread(void *param)
+{
+  WTS_ASYNC_MSG *m = (WTS_ASYNC_MSG *)param;
+  MessageBoxTimeoutW(nullptr, m->Text, m->Title, m->Style, 0, m->TimeoutMs);
+  HeapFree(GetProcessHeap(), 0, m);
+  return 0;
+}
+
+static BOOL wmsg_sid_is_system(const BYTE *sid)
+{
+  static const BYTE k_system[12] = {
+    0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x12, 0x00, 0x00, 0x00,
+  };
+  return sid && memcmp(sid, k_system, sizeof(k_system)) == 0;
+}
+
+static BOOL wmsg_sid_is_admins(const BYTE *sid)
+{
+  static const BYTE k_admins[16] = {
+    0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+    0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00,
+  };
+  return sid && memcmp(sid, k_admins, sizeof(k_admins)) == 0;
+}
+
+static RPC_STATUS RPC_ENTRY wmsg_allow_caller(RPC_IF_HANDLE iface, void *ctx)
+{
+  (void)iface;
+  if (!g_wmsg_inq_pid) {
+    return ERROR_ACCESS_DENIED;
+  }
+  unsigned long client_pid = 0;
+  if (g_wmsg_inq_pid(ctx, &client_pid) != RPC_S_OK || !client_pid) {
+    return ERROR_ACCESS_DENIED;
+  }
+  DWORD client_sid = 0;
+  if (ProcessIdToSessionId(client_pid, &client_sid) &&
+      client_sid == g_wmsg_session_id) {
+    return RPC_S_OK;
+  }
+  if (!g_wmsg_impersonate || !g_wmsg_revert || !g_wmsg_open_thread_token ||
+      !g_wmsg_get_token_info) {
+    return ERROR_ACCESS_DENIED;
+  }
+  if (g_wmsg_impersonate(ctx) != RPC_S_OK) {
+    return ERROR_ACCESS_DENIED;
+  }
+  HANDLE tok = nullptr;
+  BOOL opened = g_wmsg_open_thread_token(
+    GetCurrentThread(), 0x0008, TRUE, &tok
+  );
+  g_wmsg_revert();
+  if (!opened || !tok) {
+    return ERROR_ACCESS_DENIED;
+  }
+
+  BOOL allowed = FALSE;
+  BYTE ubuf[128] = {};
+  DWORD uret = 0;
+  if (g_wmsg_get_token_info(tok, 1, ubuf, sizeof(ubuf), &uret) &&
+      uret >= sizeof(PVOID)) {
+    const BYTE *sid = *(const BYTE *const *)ubuf;
+    if (wmsg_sid_is_system(sid)) {
+      allowed = TRUE;
+    }
+  }
+  if (!allowed) {
+    DWORD gret = 0;
+    g_wmsg_get_token_info(tok, 2, nullptr, 0, &gret);
+    if (gret >= sizeof(DWORD)) {
+      BYTE *gbuf = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, gret);
+      if (gbuf && g_wmsg_get_token_info(tok, 2, gbuf, gret, &gret)) {
+        DWORD count = *(const DWORD *)gbuf;
+        typedef struct {
+          const BYTE *Sid;
+          DWORD Attributes;
+        } SID_ATTR_;
+        const SID_ATTR_ *groups =
+          (const SID_ATTR_ *)(gbuf + sizeof(ULONG_PTR));
+        for (DWORD i = 0; i < count; i++) {
+          if ((groups[i].Attributes & 0x04) &&
+              !(groups[i].Attributes & 0x10) &&
+              wmsg_sid_is_admins(groups[i].Sid)) {
+            allowed = TRUE;
+            break;
+          }
+        }
+      }
+      if (gbuf) {
+        HeapFree(GetProcessHeap(), 0, gbuf);
+      }
+    }
+  }
+  CloseHandle(tok);
+  return allowed ? RPC_S_OK : ERROR_ACCESS_DENIED;
+}
+
+static void __RPC_STUB wmsg_dispatch(PRPC_MESSAGE msg)
+{
+  WTS_MSG_RESP resp = {WTS_MSG_MAGIC, 0, ERROR_INVALID_PARAMETER};
+  if (msg && msg->Buffer && msg->BufferLength >= sizeof(WTS_MSG_REQ)) {
+    const WTS_MSG_REQ *req = (const WTS_MSG_REQ *)msg->Buffer;
+    SIZE_T need = sizeof(WTS_MSG_REQ) + (SIZE_T)req->TitleBytes +
+                  (SIZE_T)req->TextBytes;
+    if (req->Magic == WTS_MSG_MAGIC && !(req->TitleBytes & 1) &&
+        !(req->TextBytes & 1) && req->TitleBytes <= WTS_MSG_MAX_TEXT &&
+        req->TextBytes <= WTS_MSG_MAX_TEXT && need <= msg->BufferLength) {
+      SIZE_T alloc_sz = sizeof(WTS_ASYNC_MSG) + (SIZE_T)req->TitleBytes +
+                        (SIZE_T)req->TextBytes + 4;
+      WTS_ASYNC_MSG *m = HeapAlloc(
+        GetProcessHeap(), HEAP_ZERO_MEMORY, alloc_sz
+      );
+      if (!m) {
+        resp.Error = ERROR_NOT_ENOUGH_MEMORY;
+      }
+      else {
+        m->Style = req->Style;
+        m->TimeoutMs = req->TimeoutMs;
+        m->Title = (PWSTR)(m + 1);
+        m->Text = m->Title + req->TitleBytes / sizeof(WCHAR) + 1;
+        const BYTE *payload = (const BYTE *)(req + 1);
+        if (req->TitleBytes) {
+          memcpy(m->Title, payload, req->TitleBytes);
+        }
+        if (req->TextBytes) {
+          memcpy(m->Text, payload + req->TitleBytes, req->TextBytes);
+        }
+        if (!req->Wait) {
+          HANDLE t = CreateThread(
+            nullptr, 0, wmsg_async_thread, m, 0, nullptr
+          );
+          if (t) {
+            CloseHandle(t);
+            resp.Result = WTS_IDASYNC;
+            resp.Error = ERROR_SUCCESS;
+          }
+          else {
+            resp.Error = GetLastError();
+            HeapFree(GetProcessHeap(), 0, m);
+          }
+        }
+        else {
+          int res = MessageBoxTimeoutW(
+            nullptr, m->Text, m->Title, m->Style, 0, m->TimeoutMs
+          );
+          resp.Result = (DWORD)res;
+          resp.Error = res ? ERROR_SUCCESS : GetLastError();
+          HeapFree(GetProcessHeap(), 0, m);
+        }
+      }
+    }
+  }
+  if (msg && g_wmsg_get_buffer) {
+    msg->BufferLength = sizeof(resp);
+    if (g_wmsg_get_buffer(msg) == RPC_S_OK && msg->Buffer) {
+      memcpy(msg->Buffer, &resp, sizeof(resp));
+    }
+  }
+}
+
+static RPC_DISPATCH_FUNCTION g_wmsg_dispatch_fns[1] = {wmsg_dispatch};
+static RPC_DISPATCH_TABLE g_wmsg_dispatch = {1, g_wmsg_dispatch_fns, 0};
+
+static RPC_SERVER_INTERFACE g_wmsg_ifspec = {
+  sizeof(RPC_SERVER_INTERFACE),
+  {
+    {0x29770a8f, 0x829b, 0x4158, {0x90, 0xa2, 0x78, 0xcd, 0x48, 0x85, 0x01, 0xf7}},
+    {1, 0},
+  },
+  {
+    {0x8A885D04, 0x1CEB, 0x11C9, {0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60}},
+    {2, 0},
+  },
+  &g_wmsg_dispatch,
+  0,
+  0,
+  0,
+  nullptr,
+  0,
+};
+
+static PSECURITY_DESCRIPTOR build_wmsg_sd(HMODULE advapi32)
+{
+  ADV_SDDL_TO_SD_W sddl_to_sd = advapi32
+    ? (ADV_SDDL_TO_SD_W)(void *)GetProcAddress(
+        advapi32, "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+      )
+    : nullptr;
+  if (!sddl_to_sd) {
+    return nullptr;
+  }
+  ADV_OPEN_PROC_TOKEN open_proc = (ADV_OPEN_PROC_TOKEN)(void *)GetProcAddress(
+    advapi32, "OpenProcessToken"
+  );
+  ADV_SID_TO_STR_W sid_to_str = (ADV_SID_TO_STR_W)(void *)GetProcAddress(
+    advapi32, "ConvertSidToStringSidW"
+  );
+  WCHAR sddl[256] = L"D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)";
+  if (open_proc && g_wmsg_get_token_info && sid_to_str) {
+    HANDLE tok = nullptr;
+    if (open_proc(GetCurrentProcess(), 0x0008, &tok)) {
+      BYTE ubuf[128] = {};
+      DWORD ret = 0;
+      if (g_wmsg_get_token_info(tok, 1, ubuf, sizeof(ubuf), &ret) &&
+          ret >= sizeof(PVOID)) {
+        LPWSTR user_sid = nullptr;
+        if (sid_to_str(*(PSID *)ubuf, &user_sid) && user_sid) {
+          _snwprintf(
+            sddl, RTL_NUMBER_OF(sddl) - 1,
+            L"D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;%ls)", user_sid
+          );
+          sddl[RTL_NUMBER_OF(sddl) - 1] = 0;
+          LocalFree(user_sid);
+        }
+      }
+      CloseHandle(tok);
+    }
+  }
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  return sddl_to_sd(sddl, 1, &sd, nullptr) ? sd : nullptr;
+}
+
+static DWORD WINAPI wts_msg_server_thread(void *unused)
+{
+  (void)unused;
+  ProcessIdToSessionId(GetCurrentProcessId(), &g_wmsg_session_id);
+  HMODULE rpcrt4 = LoadLibraryW(L"rpcrt4.dll");
+  HMODULE advapi32 = LoadLibraryW(L"advapi32.dll");
+  if (!rpcrt4 || !advapi32) {
+    return 0;
+  }
+
+  RPC_USE_PROTSEQ_EP_W use_ep = (RPC_USE_PROTSEQ_EP_W)(void *)GetProcAddress(
+    rpcrt4, "RpcServerUseProtseqEpW"
+  );
+  RPC_REGISTER_IF3 reg_if = (RPC_REGISTER_IF3)(void *)GetProcAddress(
+    rpcrt4, "RpcServerRegisterIf3"
+  );
+  g_wmsg_inq_pid = (RPC_INQ_PID)(void *)GetProcAddress(
+    rpcrt4, "I_RpcBindingInqLocalClientPID"
+  );
+  g_wmsg_impersonate = (RPC_IMPERSONATE)(void *)GetProcAddress(
+    rpcrt4, "RpcImpersonateClient"
+  );
+  g_wmsg_revert = (RPC_REVERT)(void *)GetProcAddress(
+    rpcrt4, "RpcRevertToSelf"
+  );
+  g_wmsg_get_buffer = (RPC_GET_BUFFER)(void *)GetProcAddress(
+    rpcrt4, "I_RpcGetBuffer"
+  );
+  g_wmsg_open_thread_token = (ADV_OPEN_THREAD_TOKEN)(void *)GetProcAddress(
+    advapi32, "OpenThreadToken"
+  );
+  g_wmsg_get_token_info = (ADV_GET_TOKEN_INFO)(void *)GetProcAddress(
+    advapi32, "GetTokenInformation"
+  );
+  if (!use_ep || !reg_if || !g_wmsg_get_buffer) {
+    return 0;
+  }
+
+  WCHAR endpoint[32];
+  _snwprintf(
+    endpoint, RTL_NUMBER_OF(endpoint) - 1, L"WMsgKRpc%02lx",
+    (unsigned long)g_wmsg_session_id
+  );
+  endpoint[RTL_NUMBER_OF(endpoint) - 1] = 0;
+
+  PSECURITY_DESCRIPTOR sd = build_wmsg_sd(advapi32);
+  if (!sd) {
+    return 0;
+  }
+  RPC_STATUS st = use_ep(
+    (RPC_WSTR)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
+    (RPC_WSTR)endpoint, sd
+  );
+  if (st == RPC_S_DUPLICATE_ENDPOINT) {
+    st = RPC_S_OK;
+  }
+  if (st == RPC_S_OK) {
+    reg_if(
+      (RPC_IF_HANDLE)&g_wmsg_ifspec, nullptr, nullptr,
+      RPC_IF_AUTOLISTEN | RPC_IF_ALLOW_LOCAL_ONLY |
+        RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH | RPC_IF_SEC_NO_CACHE,
+      RPC_C_LISTEN_MAX_CALLS_DEFAULT, (unsigned int)-1,
+      wmsg_allow_caller, sd
+    );
+  }
+  return 0;
+}
+
 void ShellStartStartup(HWND tray_window);
 
 /* the explorer.exe that starts with the session is its shell and owns the taskbar, which the machine does not show. */
@@ -558,6 +938,12 @@ void ShellRun(void)
     HANDLE broker = CreateThread(nullptr, 0, broker_thread, nullptr, 0, nullptr);
     if (broker)
         CloseHandle(broker);
+    HANDLE wts_srv = CreateThread(
+      nullptr, 0, wts_msg_server_thread, nullptr, 0, nullptr
+    );
+    if (wts_srv) {
+      CloseHandle(wts_srv);
+    }
     /* programs put their icons back when a taskbar appears. */
     SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(L"TaskbarCreated"), 0, 0);
     ShellStartStartup(window);

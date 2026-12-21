@@ -82,10 +82,20 @@ static void input_device_name(BOOLEAN keyboard, WCHAR *out, ULONG chars)
   PCWSTR suffix = keyboard
     ? L"{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"
     : L"{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
-  _snwprintf(
-    out, chars - 1, L"\\\\?\\HID#VID_%04X&PID_%04X#7&%08x&0&%04u#%ls",
-    vid, pid, id, is_mouse ? 1u : 0u, suffix
-  );
+  if (hid && !virt && hid->bus == 0x0005u) {
+    _snwprintf(
+      out, chars - 1,
+      L"\\\\?\\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0002%04X_PID&%04X"
+      L"#8&%08x&0&%04u#%ls",
+      vid, pid, id, is_mouse ? 1u : 0u, suffix
+    );
+  }
+  else {
+    _snwprintf(
+      out, chars - 1, L"\\\\?\\HID#VID_%04X&PID_%04X#7&%08x&0&%04u#%ls",
+      vid, pid, id, is_mouse ? 1u : 0u, suffix
+    );
+  }
   out[chars - 1] = 0;
 }
 
@@ -522,7 +532,7 @@ static BOOLEAN deliver(PACKET *packet, USHORT usage)
 }
 
 /* return false to keep the legacy messages for this host event. */
-BOOLEAN RawInputEvent(const MimeInputEvent *ev, BOOLEAN injected)
+BOOLEAN RawInputEventEx(const MimeInputEvent *ev, BOOLEAN injected, ULONG extra)
 {
     PACKET packet = {};
     packet.Device = injected ? nullptr : (ev->type == MIME_INPUT_KEY_DOWN || ev->type == MIME_INPUT_KEY_UP)
@@ -533,6 +543,7 @@ BOOLEAN RawInputEvent(const MimeInputEvent *ev, BOOLEAN injected)
     case MIME_INPUT_KEY_UP: {
         BOOLEAN up = ev->type == MIME_INPUT_KEY_UP;
         packet.Type = RIM_TYPEKEYBOARD;
+        packet.Keyboard.ExtraInformation = extra;
         UINT vk = ev->vk;
         /* raw input reports the generic modifier keys. */
         if (vk == VK_LSHIFT || vk == VK_RSHIFT)
@@ -564,6 +575,7 @@ BOOLEAN RawInputEvent(const MimeInputEvent *ev, BOOLEAN injected)
         packet.Mouse.usFlags = MOUSE_MOVE_RELATIVE;
         packet.Mouse.lLastX = ev->dx;
         packet.Mouse.lLastY = ev->dy;
+        packet.Mouse.ulExtraInformation = extra;
         return deliver(&packet, 2);
     case MIME_INPUT_MOUSE_DOWN:
     case MIME_INPUT_MOUSE_UP: {
@@ -573,16 +585,23 @@ BOOLEAN RawInputEvent(const MimeInputEvent *ev, BOOLEAN injected)
             return FALSE;
         packet.Type = RIM_TYPEMOUSE;
         packet.Mouse.usButtonFlags = (USHORT)(ev->type == MIME_INPUT_MOUSE_DOWN ? DOWN[ev->button] : DOWN[ev->button] << 1);
+        packet.Mouse.ulExtraInformation = extra;
         return deliver(&packet, 2);
     }
     case MIME_INPUT_MOUSE_WHEEL:
         packet.Type = RIM_TYPEMOUSE;
         packet.Mouse.usButtonFlags = (ev->flags & 1) ? RI_MOUSE_HWHEEL : RI_MOUSE_WHEEL;
         packet.Mouse.usButtonData = (USHORT)(SHORT)ev->wheel;
+        packet.Mouse.ulExtraInformation = extra;
         return deliver(&packet, 2);
     default:
         return FALSE;
     }
+}
+
+BOOLEAN RawInputEvent(const MimeInputEvent *ev, BOOLEAN injected)
+{
+    return RawInputEventEx(ev, injected, 0);
 }
 
 /* reading packets. */
