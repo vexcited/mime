@@ -1009,6 +1009,13 @@ void NTAPI W32TimeChange(void);
 BOOLEAN QueueWindowOperation(W32THREAD *t, HWND hwnd, UINT command, const WINDOWPLACEMENT *placement);
 void QueuePostInput(W32THREAD *t, const MimeInputEvent *ev, WPARAM mouse_state, ULONG origin, ULONG_PTR extra);
 DWORD W32TickCount(void);
+
+/* KeQueryInterruptTime only moves with the clock tick, too coarse for a wait. */
+static inline ULONG64 W32InterruptTime(void)
+{
+  ULONG64 counter;
+  return KeQueryInterruptTimePrecise(&counter);
+}
 /* tick count of the last host or injected input event. */
 extern DWORD InputLastTime;
 void GdiWindowDestroyed(struct WND *w);

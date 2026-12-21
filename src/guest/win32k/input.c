@@ -1013,7 +1013,7 @@ static void queue_mouse_refresh(void)
     MimeInputEvent ev = {.type = MIME_INPUT_MOUSE_MOVE, .x = InputCursorPos.x, .y = InputCursorPos.y};
     WND *top = WndChildFromPoint(WndDesktop(), InputCursorPos, FALSE);
     ev.window_id = top ? (uint32_t)(ULONG_PTR)WndHandle(top) : 0;
-    ev.time_ms = (uint64_t)(KeQueryInterruptTime() / 10000);
+    ev.time_ms = (uint64_t)(W32InterruptTime() / 10000);
     if (InputAsyncKeys[VK_SHIFT] & 0x80)
         ev.modifiers |= MIME_MOD_SHIFT;
     if (InputAsyncKeys[VK_CONTROL] & 0x80)
@@ -1148,7 +1148,7 @@ void InputReleaseLeftButton(void)
                          .y = InputCursorPos.y};
     WND *top = WndChildFromPoint(WndDesktop(), InputCursorPos, FALSE);
     ev.window_id = top ? (uint32_t)(ULONG_PTR)WndHandle(top) : 0;
-    ev.time_ms = (uint64_t)(KeQueryInterruptTime() / 10000);
+    ev.time_ms = (uint64_t)(W32InterruptTime() / 10000);
     dispatch_event(&ev, FALSE, 0);
 }
 
@@ -1169,7 +1169,7 @@ UINT NTAPI NtUserSendInput(UINT count, const INPUT *user_inputs, int size)
         MimeInputEvent ev;
         UserEnter();
         if (injected_event(&in, &ev)) {
-            ev.time_ms = (uint64_t)(KeQueryInterruptTime() / 10000);
+            ev.time_ms = (uint64_t)(W32InterruptTime() / 10000);
             ULONG_PTR extra = in.type == INPUT_KEYBOARD ? in.ki.dwExtraInfo : in.mi.dwExtraInfo;
             dispatch_event(&ev, TRUE, extra);
         }
@@ -1219,7 +1219,7 @@ static void NTAPI input_thread(PVOID context)
         LONG64 due = g_input_due;
         LARGE_INTEGER timeout;
         if (due) {
-            LONG64 left = due - (LONG64)(KeQueryInterruptTime() / 10000);
+            LONG64 left = due - (LONG64)(W32InterruptTime() / 10000);
             timeout.QuadPart = -(left > 0 ? left : 0) * 10000;
         }
         NTSTATUS status = KeWaitForMultipleObjects(2, objects, WaitAny, Executive, KernelMode, FALSE,

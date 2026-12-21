@@ -1198,6 +1198,7 @@ NTKERNELAPI void NTAPI KeQuerySystemTimePrecise(PLARGE_INTEGER time);
 NTKERNELAPI void NTAPI KeQueryTickCount(PLARGE_INTEGER count);
 NTKERNELAPI ULONG NTAPI NtGetTickCount(void);
 NTKERNELAPI ULONGLONG NTAPI KeQueryInterruptTime(void);
+NTKERNELAPI ULONGLONG NTAPI KeQueryInterruptTimePrecise(PULONG64 qpc);
 NTKERNELAPI LARGE_INTEGER NTAPI KeQueryPerformanceCounter(PLARGE_INTEGER frequency);
 NTKERNELAPI ULONG NTAPI KeQueryTimeIncrement(void);
 NTKERNELAPI void NTAPI KeEnterCriticalRegion(void);

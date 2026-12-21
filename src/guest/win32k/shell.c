@@ -181,7 +181,7 @@ void ShellFreeProcess(W32PROCESS *p)
 static LONG wait_event(ULONG timeout_ms, PUCHAR out)
 {
     ULONG pid = current_pid();
-    ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_ms * 10000;
+    ULONGLONG deadline = W32InterruptTime() + (ULONGLONG)timeout_ms * 10000;
     for (;;) {
         MIME_SHELL_EVENT e;
         BOOLEAN found = FALSE;
@@ -201,7 +201,7 @@ static LONG wait_event(ULONG timeout_ms, PUCHAR out)
         if (timeout_ms == 0xFFFFFFFF) {
             t.QuadPart = -100000000; /* ten seconds, looking again for a thread that was alerted. */
         } else {
-            ULONGLONG now = KeQueryInterruptTime();
+            ULONGLONG now = W32InterruptTime();
             if (now >= deadline)
                 return 0;
             t.QuadPart = -(LONGLONG)(deadline - now);

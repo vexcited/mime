@@ -183,7 +183,7 @@ NTSTATUS NTAPI NtGdiMimeGpuKick(void)
 
 NTSTATUS GpuWaitEvent(PKEVENT event, ULONG64 deadline, ULONG *sleeps)
 {
-  ULONG64 now = KeQueryInterruptTime();
+  ULONG64 now = W32InterruptTime();
   if (now >= deadline)
     return STATUS_TIMEOUT;
 
@@ -213,7 +213,7 @@ NTSTATUS NTAPI NtGdiMimeGpuWait(ULONG64 fence, ULONG timeout_100ns)
 
   MimeGpuHeader *h = g->Header;
   PKEVENT event = HalMimeGetGpuEvent();
-  ULONG64 deadline = KeQueryInterruptTime() + timeout_100ns;
+  ULONG64 deadline = W32InterruptTime() + timeout_100ns;
   ULONG sleeps = 0;
   NTSTATUS status = STATUS_SUCCESS;
 

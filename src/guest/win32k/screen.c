@@ -1371,7 +1371,7 @@ static void hold_area(WND *top, WND *w, MIME_PRESENT_LAYER *out)
       now.left == shown.left && now.top == shown.top &&
       now.right >= shown.right && now.bottom >= shown.bottom &&
       !same_rect(&now, &shown);
-    ULONGLONG time = KeQueryInterruptTime();
+    ULONGLONG time = W32InterruptTime();
     if (h && h->Grew && time >= h->Until)
         grew = FALSE;
     if (h && !(h->Grew ? grew : shrank)) {
@@ -1555,7 +1555,7 @@ void ScreenHeldFlush(WND *top)
         HELD *h = &g_held[i];
         if (h->Top != top)
             continue;
-        if (h->Grew && KeQueryInterruptTime() >= h->Until)
+        if (h->Grew && W32InterruptTime() >= h->Until)
             h->Left = h->Now;
         if (same_rect(&h->Left, &h->Shown))
             continue;

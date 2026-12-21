@@ -219,7 +219,7 @@ static NTSTATUS wait_events(MvkHeader *h, ULONG64 seen, ULONG timeout_100ns)
 {
   PKEVENT event = HalMimeGetGpuEvent();
   ULONG64 deadline = timeout_100ns == 0xFFFFFFFF ? UINT64_MAX
-    : KeQueryInterruptTime() + timeout_100ns;
+    : W32InterruptTime() + timeout_100ns;
   ULONG sleeps = 0;
   for (;;) {
     if (__atomic_load_n(&h->events, __ATOMIC_ACQUIRE) != seen)
@@ -256,7 +256,7 @@ NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_100ns)
 
   PKEVENT event = HalMimeGetGpuEvent();
   ULONG64 deadline = timeout_100ns == 0xFFFFFFFF ? UINT64_MAX
-    : KeQueryInterruptTime() + timeout_100ns;
+    : W32InterruptTime() + timeout_100ns;
   ULONG sleeps = 0;
   NTSTATUS status = STATUS_SUCCESS;
   for (;;) {

@@ -55,7 +55,7 @@ static struct {
 
 static ULONG64 now_ms(void)
 {
-    return KeQueryInterruptTime() / 10000;
+    return W32InterruptTime() / 10000;
 }
 
 static MimeTrayCommand *new_command(void)

@@ -1984,7 +1984,7 @@ volatile LONG CursorStarting; /* how many processes show the starting cursor, re
 
 static LONG64 tick(void)
 {
-    return (LONG64)(KeQueryInterruptTime() / 10000);
+    return (LONG64)(W32InterruptTime() / 10000);
 }
 
 static struct STARTING *starting_of(PEPROCESS process)

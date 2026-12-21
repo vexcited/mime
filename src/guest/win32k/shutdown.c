@@ -102,7 +102,7 @@ static ULONG64 ms_left(const MX_SHUTDOWN_CONTEXT *ctx, ULONG64 wanted)
 {
     if (!ctx->Deadline)
         return wanted;
-    ULONG64 now = KeQueryInterruptTime() / 10000;
+    ULONG64 now = W32InterruptTime() / 10000;
     ULONG64 left = ctx->Deadline > now ? ctx->Deadline - now : 0;
     return left < wanted ? left : wanted;
 }

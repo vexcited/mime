@@ -24,7 +24,7 @@ static ULONG queue_status(W32THREAD *t, ULONG flags, BOOL clear)
   if (WndFindNeedsPaint(t, nullptr))
     pending |= QS_PAINT;
   if (TimerNextDue(t) >= 0 &&
-      (LONG64)(KeQueryInterruptTime() / 10000) >= TimerNextDue(t))
+      (LONG64)(W32InterruptTime() / 10000) >= TimerNextDue(t))
     pending |= QS_TIMER;
   ULONG r = MAKELONG(t->ChangeBits & flags, pending & flags);
   if (clear)

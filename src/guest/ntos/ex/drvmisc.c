@@ -372,7 +372,7 @@ ULONGLONG NTAPI KeQueryInterruptTimePrecise(PULONG64 qpc)
     LARGE_INTEGER counter = KeQueryPerformanceCounter(nullptr);
     if (qpc)
         *qpc = (ULONG64)counter.QuadPart;
-    return KeQueryInterruptTime();
+    return KiQueryInterruptTime();
 }
 
 ULONGLONG NTAPI KeQueryUnbiasedInterruptTimePrecise(PULONG64 qpc)

@@ -481,7 +481,7 @@ static ULONG g_timer_serial = 1;
 
 static ULONG64 now_ms(void)
 {
-    return KeQueryInterruptTime() / 10000;
+    return W32InterruptTime() / 10000;
 }
 
 static TIMER *find_timer(W32THREAD *t, HWND hwnd, UINT_PTR id, BOOLEAN system)
