@@ -5429,9 +5429,6 @@ void MiInstallKernelTraps(void)
   install_kernel_kvas_traps();
 #endif
   PspNormalizeKernelThreadStarts();
-#ifdef __x86_64__
-  KiCanonicalizeSleepingSystemStacks();
-#endif
 }
 
 PVOID MiFindGenuineKernelExport(const char *name)

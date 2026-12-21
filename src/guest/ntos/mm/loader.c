@@ -937,7 +937,7 @@ static NTSTATUS load_image(PCUNICODE_STRING path, ULONG depth, PKLDR_DATA_TABLE_
                               RtlEqualUnicodeString(&leaf_name, &wdfldr_name, TRUE);
     BOOLEAN foreign = NT_SUCCESS(status) && (!rom_file || callback_bridge);
     if (foreign) {
-        KiNoteForeignImage(base, info.SizeOfImage);
+        KiNoteForeignImage(base, info.SizeOfImage, rom_file);
         /* a driver of another maker walks the list from its first instruction. */
         if (!rom_file)
             MiSyncSystemImages();

@@ -68,14 +68,25 @@ static struct {
     ULONG_PTR Start, End;
 } g_images[FOREIGN_IMAGES];
 static ULONG g_image_count;
+static BOOLEAN g_driver_loaded;
 
-void KiNoteForeignImage(PVOID base, SIZE_T size)
+/* mime's own drivers that call back through the stubs are noted too. */
+void KiNoteForeignImage(PVOID base, SIZE_T size, BOOLEAN rom_file)
 {
+    if (!rom_file && !g_driver_loaded) {
+        g_driver_loaded = TRUE;
+        KiCanonicalizeSleepingStacks();
+    }
     if (g_image_count < FOREIGN_IMAGES) {
         g_images[g_image_count].Start = (ULONG_PTR)base;
         g_images[g_image_count].End = (ULONG_PTR)base + size;
         __atomic_store_n(&g_image_count, g_image_count + 1, __ATOMIC_RELEASE);
     }
+}
+
+BOOLEAN KiForeignDriverLoaded(void)
+{
+    return g_driver_loaded;
 }
 
 BOOLEAN KiIsForeignCode(ULONG_PTR pc)

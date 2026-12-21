@@ -455,6 +455,16 @@ static void unmask_thread_stack(PKTHREAD t)
   t->MaskedStackCount = 0;
 }
 
+/*
+ * the trap frame at the top of a thread's stack, below a windows
+ * _KTRAP_FRAME of 0x190 bytes that drivers find through KPRCB.RspBase.
+ */
+static ULONG_PTR base_trap_frame(PUCHAR top)
+{
+  ULONG_PTR shown = (ULONG_PTR)(top - 0x190) & ~(ULONG_PTR)15;
+  return (shown - KTRAP_FRAME_SIZE) & ~(ULONG_PTR)15;
+}
+
 static void mask_thread_stack(PKTHREAD t)
 {
   if (!t || t->IdleThread || t->State != Waiting || t->MaskedStackCount)
@@ -472,7 +482,11 @@ static void mask_thread_stack(PKTHREAD t)
   ULONG64 lo = g_bk_code_lo;
   ULONG64 span = g_bk_code_span;
   BOOLEAN fast = g_bk_canon_ready;
-  for (ULONG64 a = sp & ~7ull; a + 8u <= top && n < RTL_NUMBER_OF(t->MaskedStack);
+  /* the user's registers above hold no return address of the kernel. */
+  ULONG64 end = top;
+  if (t->XSaveArea)
+    end = base_trap_frame((PUCHAR)t->InitialStack);
+  for (ULONG64 a = sp & ~7ull; a + 8u <= end && n < RTL_NUMBER_OF(t->MaskedStack);
        a += 8u) {
     ULONG64 v = *(const ULONG64 *)(ULONG_PTR)a;
     if (v - lo < span) {
@@ -496,20 +510,26 @@ void KiCompleteContextSwitch(void)
     return;
   PKTHREAD prev = g_prev_switched[cpu];
   g_prev_switched[cpu] = nullptr;
-  if (prev)
+  /* only a foreign driver can read the stack of a sleeping thread. */
+  if (prev && KiForeignDriverLoaded())
     mask_thread_stack(prev);
 }
 
-void KiCanonicalizeSleepingSystemStacks(void)
+/* with the kernel lock, as the first foreign driver loads. */
+void KiCanonicalizeSleepingStacks(void)
 {
   if (!PsInitialSystemProcess || !ensure_bk_code_bounds())
     return;
   ULONG64 s = KiAcquireDispatcherLock();
-  PLIST_ENTRY head = &PsInitialSystemProcess->Pcb.ThreadListHead;
-  for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
-    PKTHREAD t = CONTAINING_RECORD(e, KTHREAD, ThreadListEntry);
-    if (t->State == Waiting && !t->IdleThread)
-      mask_thread_stack(t);
+  PLIST_ENTRY processes = PsActiveProcessList();
+  for (PLIST_ENTRY p = processes->Flink; p != processes; p = p->Flink) {
+    PEPROCESS process = CONTAINING_RECORD(p, EPROCESS, ActiveProcessLinks);
+    PLIST_ENTRY head = &process->Pcb.ThreadListHead;
+    for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+      PKTHREAD t = CONTAINING_RECORD(e, KTHREAD, ThreadListEntry);
+      if (t->State == Waiting && !t->IdleThread)
+        mask_thread_stack(t);
+    }
   }
   KiReleaseDispatcherLock(s);
 }

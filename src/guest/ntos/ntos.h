@@ -766,7 +766,8 @@ void KiForeignLeave(ULONG64 took);
 BOOLEAN KiIsForeignCaller(ULONG_PTR return_address);
 void KiForeignTrapTaken(PKTRAP_FRAME frame);
 void KiForeignRestore(PCONTEXT context);
-void KiNoteForeignImage(PVOID base, SIZE_T size);
+void KiNoteForeignImage(PVOID base, SIZE_T size, BOOLEAN rom_file);
+BOOLEAN KiForeignDriverLoaded(void);
 BOOLEAN KiIsForeignCode(ULONG_PTR pc);
 PVOID KiForeignImport(PVOID target, const char *name);
 PVOID KiForeignStubTarget(ULONG_PTR pc);
@@ -862,7 +863,7 @@ void KiInitializeProcessor(PKPCR pcr);
 #ifdef __x86_64__
 void KiMigrateBootProcessor(void);
 void KiCompleteContextSwitch(void);
-void KiCanonicalizeSleepingSystemStacks(void);
+void KiCanonicalizeSleepingStacks(void);
 #endif
 void KiStartProcessors(void);
 void KiSecondaryStartup(void);
