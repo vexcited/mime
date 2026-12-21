@@ -105,8 +105,12 @@ UINT WINAPI MsiEnableLogW(DWORD mode, LPCWSTR path, DWORD attributes)
         return ERROR_CALL_NOT_IMPLEMENTED;
     HANDLE file = nullptr;
     if (path) {
-        file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                           attributes & INSTALLLOGATTRIBUTES_APPEND ? OPEN_ALWAYS : CREATE_ALWAYS, 0, nullptr);
+        /* A bootstrapper can hold the log open throughout installation. */
+        DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        DWORD disposition = attributes & INSTALLLOGATTRIBUTES_APPEND
+          ? OPEN_ALWAYS : CREATE_ALWAYS;
+        file = CreateFileW(
+          path, GENERIC_WRITE, share, nullptr, disposition, 0, nullptr);
         if (file == INVALID_HANDLE_VALUE)
             return ERROR_INSTALL_LOG_FAILURE;
         LARGE_INTEGER zero = {}, position;

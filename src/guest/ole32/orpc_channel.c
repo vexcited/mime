@@ -77,7 +77,8 @@ static SET_WAIT_FUNCTION wait_hook(void)
     static SET_WAIT_FUNCTION hook;
     static BOOL looked;
     if (!looked) {
-        hook = (SET_WAIT_FUNCTION)GetProcAddress(GetModuleHandleW(L"rpcrt4.dll"), "I_RpcMimeSetWaitFunction");
+        hook = (SET_WAIT_FUNCTION)GetProcAddress(
+          GetModuleHandleW(L"rpcrt4.dll"), "I_RpcSetAsyncWaitHook");
         looked = TRUE;
     }
     return hook;

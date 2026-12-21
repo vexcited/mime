@@ -235,7 +235,6 @@ typedef struct MIME_MSI_PACKAGE {
     MIME_MSI_COMPONENT_REQUEST *ComponentRequests;
     ULONG ComponentRequestCount;
     ULONG SessionKind;
-    struct MIME_MSI_QUEUED_ACTION *Queued;
     struct MIME_MSI_CAHOST *Host;
 } MIME_MSI_PACKAGE;
 
@@ -244,9 +243,12 @@ typedef struct MIME_MSI_CA_ROW {
     UINT Type;
 } MIME_MSI_CA_ROW;
 
-/* a deferred action, run with the script or on its rollback or commit. */
+typedef UINT (*MIME_MSI_QUEUED)(MIME_MSI_PACKAGE *package, UINT_PTR argument);
+
 typedef struct MIME_MSI_SCRIPT_ACTION {
     struct MIME_MSI_SCRIPT_ACTION *Next;
+    MIME_MSI_QUEUED Run;
+    UINT_PTR Argument;
     MIME_MSI_CA_ROW Row;
     PWSTR Data;
 } MIME_MSI_SCRIPT_ACTION;
@@ -353,6 +355,8 @@ UINT MimeMsiCatalogPath(PCWSTR product, WCHAR path[96]);
 UINT MimeMsiWriteRegistry(MIME_MSI_PACKAGE *package, HKEY root, PCWSTR path, PCWSTR name,
                          DWORD type, const void *data, DWORD bytes);
 UINT MimeMsiMakeDirectory(MIME_MSI_PACKAGE *package, PCWSTR path);
+UINT MimeMsiApplyPermissions(MIME_MSI_PACKAGE *package, PCWSTR table,
+                             PCWSTR key, PCWSTR name);
 UINT MimeMsiNoteNewFile(MIME_MSI_PACKAGE *package, PCWSTR path);
 UINT MimeMsiBackupFile(MIME_MSI_PACKAGE *package, PCWSTR path, BOOL *existed);
 UINT MimeMsiRemoveFile(MIME_MSI_PACKAGE *package, PCWSTR path);
@@ -360,7 +364,6 @@ UINT MimeMsiRemoveDirectory(MIME_MSI_PACKAGE *package, PCWSTR path);
 UINT MimeMsiDeleteRegistryValue(MIME_MSI_PACKAGE *package, HKEY root, PCWSTR path, PCWSTR name);
 UINT MimeMsiDeleteRegistryTree(MIME_MSI_PACKAGE *package, HKEY root, PCWSTR path, ULONG depth);
 typedef UINT (*MIME_MSI_UNDO)(void *context, BOOL rollback);
-typedef UINT (*MIME_MSI_QUEUED)(MIME_MSI_PACKAGE *package, UINT_PTR argument);
 UINT MimeMsiNoteUndo(MIME_MSI_PACKAGE *package, MIME_MSI_UNDO undo, void *context);
 UINT MimeMsiQueueAction(MIME_MSI_PACKAGE *package, MIME_MSI_QUEUED run, UINT_PTR argument);
 UINT MimeMsiServiceAction(MIME_MSI_PACKAGE *package, PCWSTR action);

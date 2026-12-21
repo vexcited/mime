@@ -1073,12 +1073,18 @@ static GpStatus load_file(const WCHAR *file, GImage **image)
 
 static GpStatus load_stream(IStream *stream, GImage **image)
 {
-    BYTE *data;
-    SIZE_T size;
-    GpStatus st = gp_read_stream(stream, &data, &size);
-    if (st != Ok)
-        return st;
-    return gp_decode_bytes(data, size, image);
+  /* Image streams can still be at the end after the caller wrote them. */
+  LARGE_INTEGER zero = {};
+  stream->lpVtbl->Seek(stream, zero, STREAM_SEEK_SET, nullptr);
+
+  BYTE *data;
+  SIZE_T size;
+  GpStatus st = gp_read_stream(stream, &data, &size);
+  if (st != Ok) {
+    return st;
+  }
+
+  return gp_decode_bytes(data, size, image);
 }
 
 static GpStatus bitmap_only(GImage *image, GpBitmap **bitmap)

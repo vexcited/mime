@@ -1530,18 +1530,25 @@ static HRESULT ServiceAnswer(WH_ANSWER_JOB *job, void **out)
     return hr;
 }
 
-static DWORD WINAPI AnswerWorker(LPVOID parameter)
+WINBASEAPI BOOL WINAPI TrySubmitThreadpoolCallback(
+  void (WINAPI *callback)(void *, void *), void *context, void *environment
+);
+WINBASEAPI BOOL WINAPI CallbackMayRunLong(void *instance);
+
+static void WINAPI AnswerWorker(void *instance, void *parameter)
 {
-    WH_ANSWER_JOB *job = parameter;
-    void *result = nullptr;
-    HRESULT hr = ServiceAnswer(job, &result);
-    if (hr < 0)
-        hr = StaticStage(job->Manager, job->Flags, &job->Url, &result);
-    SLOT(job->Completion, 3, HRESULT(WINAPI *)(void *, HRESULT, void *))(job->Completion, hr, result);
-    if (result)
-        InterfaceRelease(result);
-    JobFree(job);
-    return 0;
+  WH_ANSWER_JOB *job = parameter;
+  void *result = nullptr;
+  CallbackMayRunLong(instance);
+  HRESULT hr = ServiceAnswer(job, &result);
+  if (hr < 0)
+    hr = StaticStage(job->Manager, job->Flags, &job->Url, &result);
+
+  typedef HRESULT (WINAPI *RESOLVED)(void *, HRESULT, void *);
+  SLOT(job->Completion, 3, RESOLVED)(job->Completion, hr, result);
+  if (result)
+    InterfaceRelease(result);
+  JobFree(job);
 }
 
 /*
@@ -1597,8 +1604,8 @@ static HRESULT ClientStage(WH_MANAGER *manager, DWORD flags, const WH_RESOLVE_UR
     if (completion && (detect || script)) {
         InterfaceAddRef(completion);
         job->Completion = completion;
-        if (QueueUserWorkItem(AnswerWorker, job, WT_EXECUTELONGFUNCTION))
-            return HR_PENDING;
+        if (TrySubmitThreadpoolCallback(AnswerWorker, job, nullptr))
+          return HR_PENDING;
         JobFree(job);
         return E_OUTOFMEMORY;
     }

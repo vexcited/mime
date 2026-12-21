@@ -658,8 +658,13 @@ static UINT create_folders(MIME_MSI_PACKAGE *package)
             continue;
         PWSTR path = nullptr;
         error = MimeMsiDirectoryPath(package, directory, FALSE, &path);
-        if (!error)
-            error = MimeMsiMakeDirectory(package, path);
+        if (!error) {
+          error = MimeMsiMakeDirectory(package, path);
+        }
+        if (!error) {
+          error = MimeMsiApplyPermissions(package, L"CreateFolder",
+                                          directory, path);
+        }
         MimeMsiFree(path);
     }
     return error;

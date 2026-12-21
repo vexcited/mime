@@ -607,6 +607,29 @@ void MimeMsiClearScript(MIME_MSI_PACKAGE *package)
     free_list(&package->Commit);
 }
 
+static void append_action(MIME_MSI_PACKAGE *package,
+                          MIME_MSI_SCRIPT_ACTION *action)
+{
+  if (!package->DeferredTail) {
+    package->DeferredTail = &package->Deferred;
+  }
+  *package->DeferredTail = action;
+  package->DeferredTail = &action->Next;
+}
+
+UINT MimeMsiQueueAction(MIME_MSI_PACKAGE *package, MIME_MSI_QUEUED run,
+                        UINT_PTR argument)
+{
+  MIME_MSI_SCRIPT_ACTION *action = MimeMsiAllocate(sizeof(*action));
+  if (!action) {
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  action->Run = run;
+  action->Argument = argument;
+  append_action(package, action);
+  return ERROR_SUCCESS;
+}
+
 static UINT schedule(MIME_MSI_PACKAGE *package, const MIME_MSI_CA_ROW *row)
 {
     MIME_MSI_SCRIPT_ACTION *action = MimeMsiAllocate(sizeof(*action));
@@ -622,51 +645,54 @@ static UINT schedule(MIME_MSI_PACKAGE *package, const MIME_MSI_CA_ROW *row)
         free_action(action);
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    if (row->Type & CA_ROLLBACK) {
-        /* the last scheduled is the first rolled back. */
-        action->Next = package->Rollback;
-        package->Rollback = action;
-    } else if (row->Type & CA_COMMIT) {
+    if (row->Type & CA_COMMIT) {
         MIME_MSI_SCRIPT_ACTION **tail = &package->Commit;
         while (*tail)
             tail = &(*tail)->Next;
         *tail = action;
-    } else {
-        if (!package->DeferredTail)
-            package->DeferredTail = &package->Deferred;
-        *package->DeferredTail = action;
-        package->DeferredTail = &action->Next;
+    }
+    else {
+      append_action(package, action);
     }
     return ERROR_SUCCESS;
 }
 
 UINT MimeMsiRunScript(MSIHANDLE handle, MIME_MSI_PACKAGE *package)
 {
-    UINT error = ERROR_SUCCESS;
-    for (;;) {
-        AcquireSRWLockExclusive(&MimeMsiLock);
-        MIME_MSI_SCRIPT_ACTION *action = package->Deferred;
-        if (action) {
-            package->Deferred = action->Next;
-            if (!package->Deferred)
-                package->DeferredTail = &package->Deferred;
-            action->Next = nullptr;
-        }
-        ReleaseSRWLockExclusive(&MimeMsiLock);
-        if (!action)
-            break;
-        UINT result = run_scheduled(package, action, 2);
-        WCHAR text[512];
-        _snwprintf(text, RTL_NUMBER_OF(text), L"Deferred action %s returned %u", action->Row.Name, result);
-        info_message(handle, text);
-        BOOL ignore = !!(action->Row.Type & CA_CONTINUE);
-        free_action(action);
-        if (result && !ignore && result != ERROR_NO_MORE_ITEMS) {
-            error = result;
-            break;
-        }
+  UINT error = ERROR_SUCCESS;
+  AcquireSRWLockExclusive(&MimeMsiLock);
+  while (!error && package->Deferred) {
+    MIME_MSI_SCRIPT_ACTION *action = package->Deferred;
+    package->Deferred = action->Next;
+    if (!package->Deferred) {
+      package->DeferredTail = &package->Deferred;
     }
-    return error;
+
+    // Roll back only the part of the installation script we reached.
+    if (action->Row.Type & CA_ROLLBACK) {
+      action->Next = package->Rollback;
+      package->Rollback = action;
+      continue;
+    }
+    if (action->Run) {
+      error = action->Run(package, action->Argument);
+    }
+    else {
+      ReleaseSRWLockExclusive(&MimeMsiLock);
+      UINT result = run_scheduled(package, action, 2);
+      WCHAR text[512];
+      _snwprintf(text, RTL_NUMBER_OF(text), L"Deferred action %s returned %u",
+                 action->Row.Name, result);
+      info_message(handle, text);
+      AcquireSRWLockExclusive(&MimeMsiLock);
+      if (!(action->Row.Type & CA_CONTINUE) && result != ERROR_NO_MORE_ITEMS) {
+        error = result;
+      }
+    }
+    free_action(action);
+  }
+  ReleaseSRWLockExclusive(&MimeMsiLock);
+  return error;
 }
 
 static UINT run_list(MIME_MSI_PACKAGE *package, MIME_MSI_SCRIPT_ACTION **list, ULONG kind)

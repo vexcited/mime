@@ -658,8 +658,9 @@ RPCRTAPI RPC_STATUS RPC_ENTRY I_RpcSendReceive(RPC_MESSAGE *message)
  * mime specific: sets the function a thread waits for its call replies with, so a thread with windows can keep serving
  * them. it is called like WaitForMultipleObjects without wait all.
  */
-RPCRTAPI void RPC_ENTRY I_RpcMimeSetWaitFunction(DWORD(WINAPI *function)(DWORD, const HANDLE *, DWORD, void *), void *context,
-                                                 void *previous[2])
+RPCRTAPI void RPC_ENTRY I_RpcSetAsyncWaitHook(
+  DWORD(WINAPI *function)(DWORD, const HANDLE *, DWORD, void *),
+  void *context, void *previous[2])
 {
     RPC_THREAD *t = RpcpThread();
     if (!t)

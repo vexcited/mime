@@ -5,6 +5,7 @@
 #include <mime/win32/msi.h>
 #include <mime/win32/winuser.h>
 #include <rtl.h>
+#include "action.h"
 #include "service.h"
 
 #ifndef ADVERTISEFLAGS_MACHINEASSIGN
@@ -16,7 +17,24 @@ MSIAPI UINT WINAPI MsiAdvertiseProductExW(LPCWSTR package, LPCWSTR script, LPCWS
 #define ERROR_SUCCESS_REBOOT_REQUIRED 3010L
 #define ERROR_SUCCESS_REBOOT_INITIATED 1641L
 
-MSIAPI UINT WINAPI MsiCustomActionServer(LPCWSTR pipe);
+MSIAPI HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **out);
+
+/* The system msi.dll export table has no MsiCustomActionServer entry. */
+static UINT run_action_server(LPCWSTR pipe)
+{
+  IClassFactory *factory;
+  HRESULT hr = DllGetClassObject(
+    &CLSID_MsiInstaller, &IID_MsiActionFactory, (void **)&factory);
+  if (FAILED(hr)) {
+    return ERROR_INSTALL_FAILURE;
+  }
+
+  const MSI_ACTION_FACTORY_VTBL *vtbl =
+    (const MSI_ACTION_FACTORY_VTBL *)factory->lpVtbl;
+  UINT result = vtbl->Run(factory, pipe);
+  factory->lpVtbl->Release(factory);
+  return result;
+}
 
 enum { ACTION_NONE, ACTION_INSTALL, ACTION_REMOVE, ACTION_REPAIR, ACTION_ADMIN, ACTION_ADVERTISE, ACTION_PATCH,
        ACTION_SERVER, ACTION_HELP, ACTION_REGISTER, ACTION_SERVICE };
@@ -464,7 +482,8 @@ void entry(void)
         ExitProcess(ERROR_INVALID_COMMAND_LINE);
     }
     if (command.Action == ACTION_SERVER) {
-        status = command.Pipe ? MsiCustomActionServer(command.Pipe) : ERROR_INVALID_COMMAND_LINE;
+        status = command.Pipe ? run_action_server(command.Pipe)
+                              : ERROR_INVALID_COMMAND_LINE;
         ExitProcess(status);
     }
     if (command.Action == ACTION_SERVICE) {

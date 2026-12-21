@@ -26,7 +26,7 @@ EXPORTS
     I_RpcGetBufferWithObject=_I_RpcGetBufferWithObject@8
     I_RpcGetCurrentCallHandle=_I_RpcGetCurrentCallHandle@0
     I_RpcMapWin32Status=_I_RpcMapWin32Status@4
-    I_RpcMimeSetWaitFunction=_I_RpcMimeSetWaitFunction@12
+    I_RpcSetAsyncWaitHook=_I_RpcSetAsyncWaitHook@12
     I_RpcNegotiateTransferSyntax=_I_RpcNegotiateTransferSyntax@4
     I_RpcOpenClientProcess=_I_RpcOpenClientProcess@12
     I_RpcPauseExecution=_I_RpcPauseExecution@4

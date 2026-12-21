@@ -349,4 +349,4 @@ EXPORTS
     UuidIsNil@8
     UuidToStringA@8
     UuidToStringW@8
-    I_RpcMimeSetWaitFunction@12
+    I_RpcSetAsyncWaitHook@12

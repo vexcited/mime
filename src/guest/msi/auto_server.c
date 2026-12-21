@@ -3,6 +3,7 @@
  * host of components calls, and the registration of the class.
  */
 #include "automation.h"
+#include "../msiexec/action.h"
 
 /* ------------------------------------------------------------------ the class factory */
 
@@ -10,7 +11,9 @@ static LONG factory_references;
 
 static HRESULT WINAPI factory_query_interface(IClassFactory *self, REFIID iid, void **out)
 {
-    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IClassFactory)) {
+    if (IsEqualGUID(iid, &IID_IUnknown) ||
+        IsEqualGUID(iid, &IID_IClassFactory) ||
+        IsEqualGUID(iid, &IID_MsiActionFactory)) {
         *out = self;
         self->lpVtbl->AddRef(self);
         return S_OK;
@@ -59,24 +62,34 @@ static HRESULT WINAPI factory_lock_server(IClassFactory *self, BOOL lock)
     return S_OK;
 }
 
-static const IClassFactoryVtbl factory_vtbl = {
-    factory_query_interface, factory_add_ref, factory_release, factory_create_instance, factory_lock_server,
+UINT WINAPI MsiCustomActionServer(LPCWSTR pipe);
+
+static UINT WINAPI factory_run(IClassFactory *self, LPCWSTR pipe)
+{
+  return MsiCustomActionServer(pipe);
+}
+
+static const MSI_ACTION_FACTORY_VTBL factory_vtbl = {
+  .base = {
+    factory_query_interface, factory_add_ref, factory_release,
+    factory_create_instance, factory_lock_server,
+  },
+  .Run = factory_run,
 };
 
-static IClassFactory factory = {&factory_vtbl};
+static IClassFactory factory = {&factory_vtbl.base};
 
 MSIAPI HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **out)
 {
-    if (!out)
-        return E_INVALIDARG;
+  if (!out) {
+    return E_INVALIDARG;
+  }
+  if (!IsEqualGUID(clsid, &CLSID_MsiInstaller)) {
     *out = nullptr;
-    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IClassFactory))
-        return E_NOINTERFACE;
-    if (!IsEqualGUID(clsid, &IID_AutoInstaller))
-        return CLASS_E_CLASSNOTAVAILABLE;
-    factory_add_ref(&factory);
-    *out = &factory;
-    return S_OK;
+    return CLASS_E_CLASSNOTAVAILABLE;
+  }
+
+  return factory_query_interface(&factory, iid, out);
 }
 
 MSIAPI HRESULT WINAPI DllCanUnloadNow(void)

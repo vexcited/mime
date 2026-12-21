@@ -32,22 +32,6 @@ typedef struct MIME_MSI_CHANGE {
     void *UndoContext;
 } MIME_MSI_CHANGE;
 
-/* an action that waits for the files, such as starting a service the package has just installed. */
-typedef struct MIME_MSI_QUEUED_ACTION {
-    struct MIME_MSI_QUEUED_ACTION *Next;
-    MIME_MSI_QUEUED Run;
-    UINT_PTR Argument;
-} MIME_MSI_QUEUED_ACTION;
-
-static void free_queue(MIME_MSI_PACKAGE *package)
-{
-    while (package->Queued) {
-        MIME_MSI_QUEUED_ACTION *action = package->Queued;
-        package->Queued = action->Next;
-        MimeMsiFree(action);
-    }
-}
-
 static void free_plan(MIME_MSI_PACKAGE *package)
 {
     while (package->Files) {
@@ -197,7 +181,6 @@ UINT MimeMsiFinishTransaction(MIME_MSI_PACKAGE *package, BOOL commit)
         MimeMsiFree(change);
     }
     free_plan(package);
-    free_queue(package);
     if (package->TransactionActive && commit && !error)
         package->TransactionCommitted = TRUE;
     package->TransactionActive = FALSE;
@@ -339,21 +322,6 @@ UINT MimeMsiCreateRegistryKey(MIME_MSI_PACKAGE *package, HKEY root, PCWSTR path)
     change->RegistryKind = 2;
     change->Root = root;
     push_change(package, change);
-    return ERROR_SUCCESS;
-}
-
-/* queued actions run in order once the files are in place. */
-UINT MimeMsiQueueAction(MIME_MSI_PACKAGE *package, MIME_MSI_QUEUED run, UINT_PTR argument)
-{
-    MIME_MSI_QUEUED_ACTION *action = MimeMsiAllocate(sizeof(*action));
-    if (!action)
-        return ERROR_NOT_ENOUGH_MEMORY;
-    action->Run = run;
-    action->Argument = argument;
-    MIME_MSI_QUEUED_ACTION **tail = &package->Queued;
-    while (*tail)
-        tail = &(*tail)->Next;
-    *tail = action;
     return ERROR_SUCCESS;
 }
 
@@ -1603,10 +1571,8 @@ UINT MimeMsiWriteInstalledFile(MIME_MSI_PACKAGE *package, const void *data, SIZE
     return copy_planned_file(package, &file);
 }
 
-static UINT execute_files(MIME_MSI_PACKAGE *package)
+static UINT install_files(MIME_MSI_PACKAGE *package, UINT_PTR argument)
 {
-    if (!package->FilesQueued && !package->Queued)
-        return ERROR_SUCCESS;
     UINT error = ERROR_SUCCESS;
     if (package->FilesQueued) {
         /* a cabinet or a source file nobody needs is not read, the letters of the mode may keep every file in it. */
@@ -1644,24 +1610,12 @@ static UINT execute_files(MIME_MSI_PACKAGE *package)
         }
         free_plan(package);
     }
-    while (!error && package->Queued) {
-        MIME_MSI_QUEUED_ACTION *action = package->Queued;
-        package->Queued = action->Next;
-        error = action->Run(package, action->Argument);
-        MimeMsiFree(action);
-    }
-    if (error) {
-        UINT rollback = MimeMsiFinishTransaction(package, FALSE);
-        if (rollback)
-            DbgPrint("msi: rollback failed with error %u after installation error %u\n", rollback, error);
-    }
     return error;
 }
 
-/* an action that reads or loads what the package installs needs the files in place, which they are at InstallFiles. */
 UINT MimeMsiInstallQueuedFiles(MIME_MSI_PACKAGE *package)
 {
-    return execute_files(package);
+  return install_files(package, 0);
 }
 
 UINT MimeMsiStandardAction(MIME_MSI_PACKAGE *package, PCWSTR action)
@@ -1747,20 +1701,23 @@ UINT MimeMsiStandardAction(MIME_MSI_PACKAGE *package, PCWSTR action)
     if (!package->TransactionActive)
         return ERROR_FUNCTION_NOT_CALLED;
     if (files) {
-        if (package->FilesQueued)
-            return ERROR_INSTALL_ALREADY_RUNNING;
-        UINT error = rebuild_plan(package);
-        if (!error)
-            package->FilesQueued = TRUE;
-        return error;
+      if (package->FilesQueued) {
+        return ERROR_INSTALL_ALREADY_RUNNING;
+      }
+      UINT error = rebuild_plan(package);
+      if (!error) {
+        error = MimeMsiQueueAction(package, install_files, 0);
+        package->FilesQueued = !error;
+      }
+      return error;
     }
-    UINT error = execute_files(package);
-    /* deferred actions run now, without the lock, and the transaction ends after them. */
-    if (!error && (package->Deferred || (finalize && package->Commit)))
-        return MIME_MSI_SCRIPT_PENDING;
-    if (!error && finalize) {
-        error = MimeMsiFinishTransaction(package, TRUE);
-        MimeMsiClearScript(package);
+    if (package->Deferred || (finalize && package->Commit)) {
+      return MIME_MSI_SCRIPT_PENDING;
     }
+    if (!finalize) {
+      return ERROR_SUCCESS;
+    }
+    UINT error = MimeMsiFinishTransaction(package, TRUE);
+    MimeMsiClearScript(package);
     return error;
 }

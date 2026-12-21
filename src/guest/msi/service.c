@@ -1017,22 +1017,20 @@ static UINT key_file_path(MIME_MSI_PACKAGE *package, PCWSTR component, PWSTR *pa
     return ERROR_INSTALL_PACKAGE_INVALID;
 }
 
-/* permissions on a service are not applied. */
-static UINT check_permissions(MIME_MSI_PACKAGE *package)
+static UINT check_legacy_permissions(MIME_MSI_PACKAGE *package)
 {
-    static const PCWSTR tables[] = {L"LockPermissions", L"MsiLockPermissionsEx"};
-    for (ULONG i = 0; i < RTL_NUMBER_OF(tables); i++) {
-        MIME_MSI_TABLE *table;
-        UINT error = optional_table(package, tables[i], &table);
-        if (error)
-            return error;
-        for (ULONG row = 0; table && row < table->Rows; row++) {
-            PCWSTR owner = text_of(package, table, row, L"Table");
-            if (owner && !wcscmp(owner, L"ServiceInstall"))
-                return ERROR_CALL_NOT_IMPLEMENTED;
-        }
+  MIME_MSI_TABLE *table;
+  UINT error = optional_table(package, L"LockPermissions", &table);
+  if (error) {
+    return error;
+  }
+  for (ULONG row = 0; table && row < table->Rows; row++) {
+    PCWSTR owner = text_of(package, table, row, L"Table");
+    if (owner && !wcscmp(owner, L"ServiceInstall")) {
+      return ERROR_CALL_NOT_IMPLEMENTED;
     }
-    return ERROR_SUCCESS;
+  }
+  return ERROR_SUCCESS;
 }
 
 static UINT install_services(MIME_MSI_PACKAGE *package)
@@ -1040,7 +1038,7 @@ static UINT install_services(MIME_MSI_PACKAGE *package)
     MIME_MSI_TABLE *table;
     UINT error = optional_table(package, L"ServiceInstall", &table);
     if (!error && table && table->Rows)
-        error = check_permissions(package);
+        error = check_legacy_permissions(package);
     for (ULONG row = 0; table && !error && row < table->Rows; row++) {
         PCWSTR component = text_of(package, table, row, L"Component_");
         PCWSTR raw_name = text_of(package, table, row, L"Name");
@@ -1100,6 +1098,11 @@ static UINT install_services(MIME_MSI_PACKAGE *package)
             service.Vital = control != MSI_NULL_INTEGER && (control & 0x8000);
             service.Error = control == MSI_NULL_INTEGER ? 1 : (DWORD)control & ~0x8000u;
             DWORD failure = install_one(package, &service);
+            if (!failure) {
+              PCWSTR key = text_of(package, table, row, L"ServiceInstall");
+              error = MimeMsiApplyPermissions(package, L"ServiceInstall",
+                                              key, service.Name);
+            }
             if (failure) {
                 /* only a vital service, or one that is severe about errors, takes the install down with it. */
                 BOOL fatal = service.Vital || service.Error > 1;
