@@ -2264,6 +2264,8 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
     VkExtent2D area = render_area(c, &layers);
     UINT samples = 0;
     c->rp_wrote_uav = c->rp_wrote_so = FALSE;
+    D3dPassFormats formats = {};
+    formats.color_count = c->rtv_count;
     for (UINT i = 0; i < c->rtv_count; i++) {
         colors[i] = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         D3dView *v = c->rtv[i];
@@ -2273,6 +2275,7 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
         colors[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        formats.colors[i] = v->format;
         samples = v->samples;
         D3dContextUse(c, v->resource);
     }
@@ -2288,11 +2291,19 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
         depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         stencil = depth;
         samples = c->dsv->samples;
-        if (c->dsv->range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
+        if (c->dsv->range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
             info.pDepthAttachment = &depth;
-        if (c->dsv->range.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT)
+            formats.depth = c->dsv->format;
+        }
+        if (c->dsv->range.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
             info.pStencilAttachment = &stencil;
+            formats.stencil = c->dsv->format;
+        }
         D3dContextUse(c, c->dsv->resource);
+    }
+    if (memcmp(&formats, &c->pass_formats, sizeof(formats))) {
+        c->pass_formats = formats;
+        c->shaders_dirty = TRUE;
     }
     /* consume any matching queued clears as LOAD_OP_CLEAR. */
     if (c->pending_clear_count) {
@@ -2666,7 +2677,17 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
     VkShaderEXT ps_shader = !ps ? VK_NULL_HANDLE : c->bound_dual ? D3dShaderDual(ps) : ps->shader;
     if (gs_shader != c->bound_gs || ps_shader != c->bound_ps)
         c->shaders_dirty = TRUE;
-    if (c->shaders_dirty || c->compute_bound) {
+    BOOL rebind = c->shaders_dirty || c->compute_bound;
+    VkPipeline pipeline = rebind || c->pipeline_waiting
+                              ? D3dPipelineFor(c, c->bound_dual, &c->pipeline_waiting) : VK_NULL_HANDLE;
+    if (pipeline) {
+        vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        c->bound_gs = gs_shader;
+        c->bound_ps = ps_shader;
+        c->shaders_dirty = FALSE;
+        c->compute_bound = FALSE;
+    }
+    else if (rebind) {
         VkShaderStageFlagBits stages[7] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
                                            VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
                                            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_TASK_BIT_EXT,

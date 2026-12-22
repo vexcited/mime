@@ -25,6 +25,11 @@
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_win32.h>
 
+WINBASEAPI BOOL WINAPI TrySubmitThreadpoolCallback(
+  void (WINAPI *callback)(void *, void *), void *context, void *environment
+);
+WINBASEAPI BOOL WINAPI CallbackMayRunLong(void *instance);
+
 #define D3D_MAX(a, b) ((a) > (b) ? (a) : (b))
 #define D3D_MIN(a, b) ((a) < (b) ? (a) : (b))
 #define D3D_ALIGN(v, a) (((v) + (a)-1) & ~((UINT64)(a)-1))
@@ -92,6 +97,8 @@
     X(vkUpdateDescriptorSets)                                                                                          \
     X(vkCreateShadersEXT)                                                                                              \
     X(vkDestroyShaderEXT)                                                                                              \
+    X(vkCreateGraphicsPipelines)                                                                                       \
+    X(vkDestroyPipeline)                                                                                               \
     X(vkCreateQueryPool)                                                                                               \
     X(vkDestroyQueryPool)                                                                                              \
     X(vkGetQueryPoolResults)                                                                                           \
@@ -117,6 +124,7 @@
     X(vkCmdUpdateBuffer)                                                                                               \
     X(vkCmdFillBuffer)                                                                                                 \
     X(vkCmdBindShadersEXT)                                                                                             \
+    X(vkCmdBindPipeline)                                                                                               \
     X(vkCmdBindDescriptorSets)                                                                                         \
     X(vkCmdPushDescriptorSetKHR)                                                                                       \
     X(vkCmdBindVertexBuffers2)                                                                                         \
@@ -205,6 +213,8 @@ typedef struct D3dVk {
     PFN_vkMxShareImportMemory vkMxShareImportMemory;
     PFN_vkMxShareExportSemaphore vkMxShareExportSemaphore;
     PFN_vkMxShareImportSemaphore vkMxShareImportSemaphore;
+    PFN_vkMxBuildSerial vkMxBuildSerial;
+    PFN_vkMxBuildStatus vkMxBuildStatus;
 } D3dVk;
 
 /* ------------------------------------------------------------------ formats */
@@ -535,6 +545,15 @@ typedef struct D3dInputLayout {
 
 typedef enum D3dStage { D3D_VS, D3D_HS, D3D_DS, D3D_GS, D3D_PS, D3D_CS, D3D_STAGES } D3dStage;
 
+/* what a shader was made from, kept for its variants and pipelines. */
+typedef struct D3dShaderCode {
+    LONG refs;
+    SIZE_T length;
+    BYTE bytes[];
+} D3dShaderCode;
+
+typedef struct D3dPipeline D3dPipeline;
+
 typedef struct D3dShader {
     union {
         ID3D11VertexShader vs;
@@ -562,18 +581,43 @@ typedef struct D3dShader {
     UINT so_count;
     UINT so_strides[D3D11_SO_BUFFER_SLOT_COUNT];
     VkShaderEXT so_variants[8];
+    /* NULL for stream output and compute shaders, which never go in pipelines. */
+    D3dShaderCode *code;
+    /* never used again after the shader. */
+    UINT64 id;
+    /* the pipelines the shader is in, guarded by the device's pipeline lock. */
+    D3dPipeline **pipelines;
+    UINT pipeline_count, pipeline_capacity;
     /*
-     * a pixel shader with a second output keeps its source: blending with that output takes it at location 0 and
-     * index 1 in vulkan, which is another shader, compiled on the first draw that blends so.
+     * a pixel shader with a second output: blending with that output takes it at location 0 and index 1 in vulkan,
+     * which is another shader, compiled on the first draw that blends so.
      */
-    void *dual_source;
-    SIZE_T dual_source_length;
+    BOOL second_output;
     VkShaderEXT dual;
     D3d10Iface d3d10;
 } D3dShader;
 
 VkShaderEXT D3dShaderVariant(D3dShader *shader, UINT primitive);
 VkShaderEXT D3dShaderDual(D3dShader *shader);
+extern const VkShaderStageFlagBits D3dStageBits[D3D_STAGES];
+void D3dShaderCodeRelease(D3dShaderCode *code);
+/* 0 when it worked. the info is freed with dxbc_free either way. */
+int D3dShaderCompile(D3dDevice *device, const D3dShaderCode *code, BOOL dual, DxbcShaderInfo *info);
+
+/* the formats of a render pass, unused ones undefined. */
+typedef struct D3dPassFormats {
+    VkFormat colors[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    VkFormat depth, stencil;
+    UINT color_count, pad;
+} D3dPassFormats;
+
+/*
+ * the pipeline of the bound shaders, null while the draw has to use the shaders on their own. waiting then says that
+ * a later draw may get one.
+ */
+VkPipeline D3dPipelineFor(D3dContext *c, BOOL dual, BOOL *waiting);
+void D3dPipelinesForget(D3dShader *shader);
+void D3dPipelinesDestroy(D3dDevice *device);
 
 /* per stage table of the heap indices the shader reads, laid out as dxbc.h says. */
 typedef struct D3dBindingTable {
@@ -642,6 +686,7 @@ typedef enum D3dGarbageType {
     D3D_GARBAGE_BUFFER_VIEW,
     D3D_GARBAGE_SAMPLER,
     D3D_GARBAGE_SHADER,
+    D3D_GARBAGE_PIPELINE,
     D3D_GARBAGE_QUERY_POOL,
     D3D_GARBAGE_MEMORY,
     D3D_GARBAGE_HEAP,
@@ -697,6 +742,15 @@ struct D3dDevice {
     BOOL has_video;
     /* features the shared device enables for direct3d 12, whose state shader objects need before every draw. */
     BOOL has_vrs, has_conservative, has_mesh;
+
+    /* whole pipelines, built aside by one worker, see pipeline.c. */
+    BOOL has_pipelines;
+    LONG64 shader_ids;
+    SRWLOCK pipeline_lock;
+    CONDITION_VARIABLE pipeline_idle;
+    D3dPipeline **pipelines;
+    D3dPipeline *pipeline_first, *pipeline_last;
+    BOOL pipeline_worker;
 
     /* all of the process's devices on the adapter share the queue, for context and swap chain submissions alike. */
     SRWLOCK *queue_lock;
@@ -1038,6 +1092,8 @@ struct D3dContext {
     BOOL compute_bound;
     /* the bound shaders, to avoid redundant binds. */
     VkShaderEXT bound_gs, bound_ps, bound_cs;
+    BOOL pipeline_waiting;
+    D3dPassFormats pass_formats;
     BOOL bound_dual;
     /* the stages with a shader, and those with constant buffers of their own binding. */
     UINT shader_stages, cb_stages;

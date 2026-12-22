@@ -253,6 +253,8 @@ static HRESULT acquire_vulkan_device(D3dDevice *device, IDXGIAdapter *adapter, c
 #define X(name) vk->name = (PFN_##name)vk->vkGetDeviceProcAddr(vk->device, #name);
     D3D_VK_DEVICE_FUNCS(X)
 #undef X
+    vk->vkMxBuildSerial = (PFN_vkMxBuildSerial)vk->vkGetDeviceProcAddr(vk->device, "vkMxBuildSerial");
+    vk->vkMxBuildStatus = (PFN_vkMxBuildStatus)vk->vkGetDeviceProcAddr(vk->device, "vkMxBuildStatus");
     vk->vkMxShareExportMemory = (PFN_vkMxShareExportMemory)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareExportMemory");
     vk->vkMxShareImportMemory = (PFN_vkMxShareImportMemory)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareImportMemory");
     vk->vkMxShareExportSemaphore =
@@ -265,6 +267,7 @@ static HRESULT acquire_vulkan_device(D3dDevice *device, IDXGIAdapter *adapter, c
     device->queue_family = shared.vk->QueueFamily;
 #define COPY(field) device->field = p->field
     COPY(has_depth_clip);
+    COPY(has_pipelines);
     COPY(has_custom_border);
     COPY(has_transform_feedback);
     COPY(has_conditional);
@@ -367,6 +370,7 @@ static void destroy_device(D3dDevice *device)
         device->completed = device->next_serial;
         if (device->immediate)
             D3dContextDestroy(device->immediate);
+        D3dPipelinesDestroy(device);
         D3dCollectGarbage(device);
         D3dVideoDeviceDestroy(device);
         D3dQueryPoolsDestroy(device);

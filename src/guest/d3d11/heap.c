@@ -465,6 +465,9 @@ static void destroy(D3dDevice *device, D3dGarbage *g)
     case D3D_GARBAGE_SHADER:
         vk->vkDestroyShaderEXT(vk->device, (VkShaderEXT)g->handle, nullptr);
         break;
+    case D3D_GARBAGE_PIPELINE:
+        vk->vkDestroyPipeline(vk->device, (VkPipeline)g->handle, nullptr);
+        break;
     case D3D_GARBAGE_QUERY_POOL:
         vk->vkDestroyQueryPool(vk->device, (VkQueryPool)g->handle, nullptr);
         break;

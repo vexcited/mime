@@ -468,11 +468,6 @@ static UINT64 fence_value(D3dFence *f)
 
 static UINT64 STDMETHODCALLTYPE fence_get_completed_value(ID3D11Fence *iface) { return fence_value(fence_impl(iface)); }
 
-WINBASEAPI BOOL WINAPI TrySubmitThreadpoolCallback(
-  void (WINAPI *callback)(void *, void *), void *context, void *environment
-);
-WINBASEAPI BOOL WINAPI CallbackMayRunLong(void *instance);
-
 typedef struct FenceWait {
   D3dFence *fence;
   UINT64 value;

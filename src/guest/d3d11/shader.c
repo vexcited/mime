@@ -44,13 +44,14 @@ static ULONG STDMETHODCALLTYPE shader_add_ref(void *iface) { return InterlockedI
 static void shader_destroy(D3dShader *shader)
 {
     D3dDevice *device = shader->child.device;
+    D3dPipelinesForget(shader);
     D3dDefer(device, device->next_serial, D3D_GARBAGE_SHADER, (UINT64)shader->shader);
     for (UINT i = 0; i < RTL_NUMBER_OF(shader->so_variants); i++)
         if (shader->so_variants[i] && shader->so_variants[i] != shader->shader)
             D3dDefer(device, device->next_serial, D3D_GARBAGE_SHADER, (UINT64)shader->so_variants[i]);
     if (shader->dual)
         D3dDefer(device, device->next_serial, D3D_GARBAGE_SHADER, (UINT64)shader->dual);
-    HeapFree(GetProcessHeap(), 0, shader->dual_source);
+    D3dShaderCodeRelease(shader->code);
     HeapFree(GetProcessHeap(), 0, shader->so_source);
     HeapFree(GetProcessHeap(), 0, shader->so_entries);
     dxbc_free(&shader->info, &g_d3d_allocator);
@@ -101,7 +102,7 @@ static const DxbcProgram PROGRAMS[D3D_STAGES] = {DXBC_VERTEX, DXBC_HULL,  DXBC_D
 static const char *const STAGE_NAMES[D3D_STAGES] = {
   "vertex", "hull", "domain", "geometry", "pixel", "compute"
 };
-static const VkShaderStageFlagBits VK_STAGES[D3D_STAGES] = {
+const VkShaderStageFlagBits D3dStageBits[D3D_STAGES] = {
     VK_SHADER_STAGE_VERTEX_BIT,   VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
     VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,             VK_SHADER_STAGE_COMPUTE_BIT,
 };
@@ -202,7 +203,7 @@ static VkShaderEXT make_shader(D3dDevice *device, D3dStage stage, const DxbcShad
 {
     VkDescriptorSetLayout sets[3] = {device->heap_layout, device->table_layout, device->cb_layout};
     VkShaderCreateInfoEXT create = {VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT};
-    create.stage = VK_STAGES[stage];
+    create.stage = D3dStageBits[stage];
     create.nextStage = next_stages(device, stage);
     create.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
     create.codeSize = info->spirv_words * 4;
@@ -227,6 +228,20 @@ static void gpu_options(const D3dDevice *device, DxbcCompileOptions *options)
   options->inf_nan_widths = device->inf_nan_widths;
   options->direct_cb = device->cb_layout != VK_NULL_HANDLE;
   options->raw_access_chains = device->has_raw_access_chains;
+}
+
+void D3dShaderCodeRelease(D3dShaderCode *code)
+{
+    if (code && !InterlockedDecrement(&code->refs))
+        HeapFree(GetProcessHeap(), 0, code);
+}
+
+int D3dShaderCompile(D3dDevice *device, const D3dShaderCode *code, BOOL dual, DxbcShaderInfo *info)
+{
+    DxbcCompileOptions options = {};
+    gpu_options(device, &options);
+    options.dual_source = dual;
+    return dxbc_compile(code->bytes, code->length, &options, info, &g_d3d_allocator);
 }
 
 static DxbcCompileOptions so_options(const D3dShader *shader)
@@ -278,16 +293,13 @@ VkShaderEXT D3dShaderVariant(D3dShader *shader, UINT primitive)
 /* the pixel shader whose second output is the second source of the blend. the plain one when it has no such output. */
 VkShaderEXT D3dShaderDual(D3dShader *shader)
 {
-    if (!shader->dual_source)
+    if (!shader->second_output)
         return shader->shader;
     if (shader->dual)
         return shader->dual;
-    DxbcCompileOptions options = {};
-    gpu_options(shader->child.device, &options);
-    options.dual_source = 1;
     DxbcShaderInfo info;
     VkShaderEXT variant = VK_NULL_HANDLE;
-    if (!dxbc_compile(shader->dual_source, shader->dual_source_length, &options, &info, &g_d3d_allocator))
+    if (!D3dShaderCompile(shader->child.device, shader->code, TRUE, &info))
         variant = make_shader(shader->child.device, D3D_PS, &info);
     dxbc_free(&info, &g_d3d_allocator);
     if (!variant)
@@ -331,7 +343,7 @@ static BOOL keep_declaration(D3dShader *shader, const D3D11_SO_DECLARATION_ENTRY
 static void free_shader(D3dShader *shader)
 {
     dxbc_free(&shader->info, &g_d3d_allocator);
-    HeapFree(GetProcessHeap(), 0, shader->dual_source);
+    D3dShaderCodeRelease(shader->code);
     HeapFree(GetProcessHeap(), 0, shader->so_source);
     HeapFree(GetProcessHeap(), 0, shader->so_entries);
     HeapFree(GetProcessHeap(), 0, shader);
@@ -405,16 +417,19 @@ HRESULT D3dCreateShader(D3dDevice *device, D3dStage stage, const void *bytecode,
     }
     if (shader->so_source)
         shader->so_variants[3] = shader->shader;
-    for (UINT i = 0; stage == D3D_PS && !shader->dual_source && i < shader->info.outputs.count; i++)
-        if (shader->info.outputs.elements[i].reg == 1 && (shader->dual_source = HeapAlloc(GetProcessHeap(), 0, length))) {
-            memcpy(shader->dual_source, bytecode, length);
-            shader->dual_source_length = length;
-        }
+    if (stage != D3D_CS && !with_so && (shader->code = HeapAlloc(GetProcessHeap(), 0, sizeof(D3dShaderCode) + length))) {
+        shader->code->refs = 1;
+        shader->code->length = length;
+        memcpy(shader->code->bytes, bytecode, length);
+        for (UINT i = 0; stage == D3D_PS && i < shader->info.outputs.count; i++)
+            shader->second_output |= shader->info.outputs.elements[i].reg == 1;
+    }
     /* the driver has the spir-v now, the rest of the info is still needed. */
     g_d3d_allocator.free(nullptr, shader->info.spirv);
     shader->info.spirv = nullptr;
     shader->iface.vs.lpVtbl = &shader_vtbl;
     shader->stage = stage;
+    shader->id = InterlockedIncrement64(&device->shader_ids);
     D3dChildInit(&shader->child, device);
     *out = shader;
     return S_OK;
