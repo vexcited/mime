@@ -1193,7 +1193,7 @@ static uint32_t system_input(Compiler *c, uint32_t sv, Kind *kind)
         uint32_t index =
             spv_load(&c->b, c->t_i32, builtin(c, SpvBuiltInInstanceIndex, SpvStorageClassInput, c->t_i32));
         uint32_t base = spv_load(&c->b, c->t_i32, builtin(c, SpvBuiltInBaseInstance, SpvStorageClassInput, c->t_i32));
-        return spv_op1(&c->b, SpvOpBitcast, c->t_u32, spv_op2(&c->b, SpvOpISub, c->t_i32, index, base));
+        return spv_op1(&c->b, SpvOpBitcast, c->t_u32, spv_instance_id(&c->b, c->t_i32, index, base));
     }
     case SV_MIME_POINT_COORD: {
         *kind = K_FLOAT;

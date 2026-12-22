@@ -198,7 +198,7 @@ static void arena_free(void *ctx, void *ptr)
 }
 
 #define D12_SHADER_CACHE_MAGIC 0x56505344u /* "DSPV" */
-#define D12_SHADER_CACHE_VERSION 2u
+#define D12_SHADER_CACHE_VERSION 3u
 #define D12_SHADER_CACHE_MAX_RAM (96ull << 20)
 #define D12_SHADER_CACHE_MAX_FILE (768ull << 20)
 #define D12_SHADER_CHUNK_SIZE (2u << 20)
