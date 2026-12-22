@@ -1897,6 +1897,33 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
             info.pNext = &splits;
           }
         }
+        /* draws in a row are recorded as one call. */
+        VkPhysicalDeviceMultiDrawFeaturesEXT multi = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT
+        };
+        if (host_has(list, count, VK_EXT_MULTI_DRAW_EXTENSION_NAME)) {
+          VkPhysicalDeviceFeatures2 f2 = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &multi
+          };
+          c->fn.vkGetPhysicalDeviceFeatures2(physical, &f2);
+        }
+        if (multi.multiDraw) {
+          bool has = false;
+          for (uint32_t i = 0; i < n; i++)
+            has |= !strcmp(names[i], VK_EXT_MULTI_DRAW_EXTENSION_NAME);
+          if (!has)
+            names[n++] = VK_EXT_MULTI_DRAW_EXTENSION_NAME;
+          VkBaseOutStructure *s = (VkBaseOutStructure *)info.pNext;
+          while (s && s->sType != multi.sType)
+            s = s->pNext;
+          if (s) {
+            ((VkPhysicalDeviceMultiDrawFeaturesEXT *)s)->multiDraw = VK_TRUE;
+          }
+          else {
+            multi.pNext = (void *)info.pNext;
+            info.pNext = &multi;
+          }
+        }
         const char *present = present_extension(c->host_instance, list, count);
         info.enabledLayerCount = 0;
         /* timeline semaphores hand presents to the presenting thread: on whenever the GPU has them. */
@@ -1977,6 +2004,8 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
                            c->fn.vkGetSemaphoreCounterValue;
             c->gpl = enable_gpl;
             c->splits = splits.maintenance7;
+            c->merges_draws = multi.multiDraw && c->fn.vkCmdDrawMultiEXT &&
+                              c->fn.vkCmdDrawMultiIndexedEXT;
             c->present_fences = maintenance.swapchainMaintenance1;
             mvk_budget_hook(c, &info);
             if (c->host_import && c->fn.vkCreateBuffer && import_device_add(c->device, c->fn.vkCreateBuffer))
@@ -2256,6 +2285,7 @@ static void device_adopt(MvkConnection *c, MvkDecoder *d, uint64_t id, MvkConnec
     c->hdr_metadata = s->hdr_metadata;
     c->gpl = s->gpl;
     c->splits = s->splits;
+    c->merges_draws = s->merges_draws;
     c->host_import = s->host_import;
     c->vram_maps = s->vram_maps;
     c->import_alignment = s->import_alignment;
@@ -2654,6 +2684,7 @@ static void destroy_device(MvkCall *call)
     forget_pool(c, VK_NULL_HANDLE);
     mvk_split_close(c);
     c->splits = false;
+    c->merges_draws = false;
     mvk_budget_forget(c->device);
     import_device_forget(c->device);
     c->fn.vkDestroyDevice(c->device, nullptr);
@@ -4138,6 +4169,62 @@ static uint64_t await_id_aside(MvkConnection *c, uint64_t id)
     return handle ? handle : table_get(c, id);
 }
 
+/* The draw index is the one thing that tells merged draws from single ones. */
+static bool reads_draw_index(const uint32_t *code, size_t words)
+{
+  enum {
+    OP_CAPABILITY = 17, OP_FUNCTION = 54, OP_DECORATE = 71,
+    OP_MEMBER_DECORATE = 72, DRAW_PARAMETERS = 4427, BUILT_IN = 11,
+    DRAW_INDEX = 4426
+  };
+  bool capable = false;
+  uint32_t length;
+  for (size_t i = 5; i < words; i += length) {
+    uint32_t op = code[i] & 0xffff;
+    length = code[i] >> 16;
+    if (!length || length > words - i)
+      return true;
+    if (op == OP_CAPABILITY) {
+      capable |= length > 1 && code[i + 1] == DRAW_PARAMETERS;
+      continue;
+    }
+    if (!capable || op == OP_FUNCTION)
+      return false;
+    uint32_t at = op == OP_DECORATE ? 2 : op == OP_MEMBER_DECORATE ? 3 : 0;
+    if (at && length > at + 1 && code[i + at] == BUILT_IN &&
+        code[i + at + 1] == DRAW_INDEX)
+      return true;
+  }
+  return false;
+}
+
+static void note_shader(MvkConnection *c, const void *code, size_t size)
+{
+  if (c->merges_draws && code && reads_draw_index(code, size / 4))
+    c->merges_draws = false;
+}
+
+/* a stage may bring its code along, or only its name. */
+static void note_stages(MvkConnection *c,
+                        const VkGraphicsPipelineCreateInfo *info)
+{
+  for (uint32_t i = 0; info->pStages && i < info->stageCount; i++) {
+    const VkBaseInStructure *s = info->pStages[i].pNext;
+    for (; s; s = s->pNext) {
+      if (s->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+        const VkShaderModuleCreateInfo *m = (const void *)s;
+        note_shader(c, m->pCode, m->codeSize);
+      }
+      else if (
+        s->sType ==
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT
+      ) {
+        c->merges_draws = false;
+      }
+    }
+  }
+}
+
 static bool links_libraries(const void *next)
 {
     for (const VkBaseInStructure *s = next; s; s = s->pNext)
@@ -4175,11 +4262,22 @@ static void create_pipelines_aside(MvkCall *call)
         job->infos = mvk_alloc(&d, (size_t)job->count * info_size);
         for (uint32_t i = 0; job->infos && i < job->count; i++) {
             if (shaders) {
-                mvk_get_VkShaderCreateInfoEXT(&d, &((VkShaderCreateInfoEXT *)job->infos)[i]);
+                VkShaderCreateInfoEXT *info =
+                  &((VkShaderCreateInfoEXT *)job->infos)[i];
+                mvk_get_VkShaderCreateInfoEXT(&d, info);
+                if (d.error)
+                    break;
+                if (info->codeType == VK_SHADER_CODE_TYPE_SPIRV_EXT)
+                    note_shader(c, info->pCode, info->codeSize);
+                else
+                    c->merges_draws = false;
             } else if (graphics) {
                 VkGraphicsPipelineCreateInfo *info = &((VkGraphicsPipelineCreateInfo *)job->infos)[i];
                 mvk_get_VkGraphicsPipelineCreateInfo(&d, info);
+                if (d.error)
+                    break;
                 job->libraries |= links_libraries(info->pNext);
+                note_stages(c, info);
             } else {
                 mvk_get_VkComputePipelineCreateInfo(&d, &((VkComputePipelineCreateInfo *)job->infos)[i]);
             }
@@ -4964,6 +5062,15 @@ static void run_call(MvkCall *call)
         VkPipelineCache cache = (VkPipelineCache)mvk_get_handle(&peek, 0);
         if (!peek.error && cache)
             mvk_d12pipe_forget_cache(c, cache);
+    } else if (op == MVK_OP_vkCreateShaderModule && c->merges_draws) {
+        MvkDecoder peek = call->in;
+        VkShaderModuleCreateInfo info;
+        mvk_get_handle(&peek, 1);
+        if (mvk_get_u32(&peek)) {
+            mvk_get_VkShaderModuleCreateInfo(&peek, &info);
+            if (!peek.error)
+                note_shader(c, info.pCode, info.codeSize);
+        }
     } else if (op == MVK_OP_vkDestroyPipeline) {
         MvkDecoder peek = call->in;
         mvk_get_handle(&peek, 1);
@@ -5265,6 +5372,59 @@ static MVK_NOINLINE bool replay_scissor(
 }
 
 /*
+ * Draws with nothing between them, from the one at p on. A driver records them
+ * for 3 ns each as one call, for 19 ns as calls of their own.
+ */
+static MVK_NOINLINE const uint8_t *replay_draws(
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *p,
+  const uint8_t *end)
+{
+  union {
+    VkMultiDrawInfoEXT plain[64];
+    VkMultiDrawIndexedInfoEXT indexed[64];
+  } draws;
+  struct {
+    MvkStreamCommand h;
+    uint32_t w[6];
+  } r;
+  MvkStreamCommand h;
+  memcpy(&h, p, sizeof(h));
+  bool indexed = h.op == MVK_OP_vkCmdDrawIndexed;
+  uint32_t instances = 0, first = 0, n = 0;
+  for (; n < 64 && (size_t)(end - p) >= h.size; n++, p += h.size) {
+    if (indexed)
+      memcpy(&r, p, 32);
+    else
+      memcpy(&r, p, 24);
+    uint32_t base = r.w[indexed ? 4 : 3];
+    if (r.h.op != h.op || r.h.size != h.size ||
+        (n && (r.w[1] != instances || base != first)))
+      break;
+    instances = r.w[1];
+    first = base;
+    if (indexed)
+      draws.indexed[n] =
+        (VkMultiDrawIndexedInfoEXT){r.w[2], r.w[0], (int32_t)r.w[3]};
+    else
+      draws.plain[n] = (VkMultiDrawInfoEXT){r.w[2], r.w[0]};
+  }
+  if (indexed)
+    c->fn.vkCmdDrawMultiIndexedEXT(buffer, n, draws.indexed, instances, first,
+                                   sizeof(draws.indexed[0]), nullptr);
+  else
+    c->fn.vkCmdDrawMultiEXT(buffer, n, draws.plain, instances, first,
+                            sizeof(draws.plain[0]));
+  return p;
+}
+
+/* Whether the record at p is another one of h's kind and size. */
+static inline bool repeats(const MvkStreamCommand *h, const uint8_t *p,
+                           const uint8_t *end)
+{
+  return (size_t)(end - p) >= h->size && !memcmp(p, h, sizeof(*h));
+}
+
+/*
  * Records the driver can take straight from the stream, while no pipeline is
  * missing. Stops at the first one that needs more and returns its place. This
  * runs three or more times a draw, so what it keeps fits in the registers a
@@ -5298,6 +5458,10 @@ static MVK_NOINLINE __attribute__((aligned(64))) const uint8_t *replay_common(
       uint32_t w[6];
       if (RARE(h.size != RECORD_SIZE(w)))
         return p;
+      if (repeats(&h, next, end) && c->merges_draws) {
+        next = replay_draws(c, buffer, p, end);
+        break;
+      }
       memcpy(w, in, sizeof(w));
       fn->vkCmdDrawIndexed(buffer, w[0], w[1], w[2], (int32_t)w[3], w[4]);
       break;
@@ -5306,6 +5470,10 @@ static MVK_NOINLINE __attribute__((aligned(64))) const uint8_t *replay_common(
       uint32_t w[4];
       if (RARE(h.size != RECORD_SIZE(w)))
         return p;
+      if (repeats(&h, next, end) && c->merges_draws) {
+        next = replay_draws(c, buffer, p, end);
+        break;
+      }
       memcpy(w, in, sizeof(w));
       fn->vkCmdDraw(buffer, w[0], w[1], w[2], w[3]);
       break;
