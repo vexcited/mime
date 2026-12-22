@@ -8,6 +8,7 @@
  */
 #include "../gpu/gpu.h"
 #include "../gpu/shader.h"
+#include "../vulkan/await.h"
 #include "../vulkan/mvk_host.h"
 #include "spirv_patch.h"
 #include "dmabuf.h"
@@ -49,6 +50,7 @@ enum {
 #define BLOCK_BYTES (64ull << 20)
 #define SETS_PER_POOL 256
 #define MAX_COMPILERS 4
+#define PIECE_HELPERS 3
 
 /* ---------------------------------------------------------------- device */
 
@@ -68,6 +70,7 @@ static VkPhysicalDeviceProperties g_props;
 static bool g_polygon_mode, g_depth_clamp, g_clip_control, g_null_descriptor, g_logic_op, g_storage;
 static bool g_geometry, g_tessellation, g_xfb, g_queries, g_generated_query, g_fp64, g_dual_blend, g_cube_array;
 static bool g_native_doubles, g_pipeline_robustness, g_d24s8, g_dynamic_blend;
+static bool g_pieces; /* a pass takes commands and secondary command buffers. */
 static uint32_t g_viewports = 1;
 static PFN_vkGetMemoryHostPointerPropertiesEXT g_host_pointer;
 static VkPipelineCache g_cache;
@@ -390,6 +393,10 @@ static void init_device(void)
                                       VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
     if (maintenance5)
       names[n++] = VK_KHR_MAINTENANCE_5_EXTENSION_NAME;
+    bool maintenance7 = has_extension(list, ne,
+                                      VK_KHR_MAINTENANCE_7_EXTENSION_NAME);
+    if (maintenance7)
+      names[n++] = VK_KHR_MAINTENANCE_7_EXTENSION_NAME;
     bool clock_khr = has_extension(list, ne,
                                    VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
     bool clock_ext = has_extension(list, ne,
@@ -449,6 +456,12 @@ static void init_device(void)
     };
     if (maintenance5)
       all.pNext = &m5;
+    VkPhysicalDeviceMaintenance7FeaturesKHR m7 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR,
+      .pNext = all.pNext
+    };
+    if (maintenance7)
+      all.pNext = &m7;
     VkPhysicalDevicePipelineRobustnessFeaturesEXT pipe_robust = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT,
       .pNext = all.pNext
@@ -589,6 +602,11 @@ static void init_device(void)
     if (m5.maintenance5) {
       m5.pNext = on.pNext;
       on.pNext = &m5;
+    }
+    g_pieces = m7.maintenance7;
+    if (g_pieces) {
+      m7.pNext = on.pNext;
+      on.pNext = &m7;
     }
     if (pv.provokingVertexLast) {
       VkPhysicalDeviceProvokingVertexPropertiesEXT props = {
@@ -1110,6 +1128,7 @@ typedef struct Program {
     uint32_t uniform_size, dynamic_blocks;
     bool compute, writes_guest, writes_images;
     bool samples_only; /* it reads nothing but uniform buffers and textures. */
+    uint32_t set_words; /* of the key of its set. */
     uint64_t serial;
     VkPipeline compute_pipeline;
     struct PipelineBase *bases;
@@ -1167,6 +1186,7 @@ typedef struct Batch {
     uint32_t ring_start; /* where the uniform ring was when it began. */
     VkDescriptorPool pools[16];
     uint32_t pool_count;
+    struct Piece *pieces; /* it executes them. */
 } Batch;
 
 /* What the command buffer has set last. Only differences are recorded. */
@@ -1194,6 +1214,7 @@ typedef struct SetCache {
   uint32_t count;
   VkDescriptorPool pools[SET_SLOTS / 256 + 16];
   uint32_t pool_count;
+  uint32_t dropped; /* times it was emptied. */
 } SetCache;
 
 typedef struct SavedCommand {
@@ -1244,11 +1265,89 @@ typedef struct MipPass {
   bool tried;
 } MipPass;
 
+typedef struct DrawState {
+    uint32_t pipeline_id;
+    bool draw_uniforms;
+    bool robust_vertex, bound_robust;
+    VkPipeline bound, compute_bound;
+    VkPrimitiveTopology topology;
+    VkBuffer index_buffer;
+    VkIndexType index_type;
+    Program *program;
+    MimeGpuDepthStencilCreate depth;
+    bool has_depth;
+    uint32_t front_ref, back_ref;
+    MimeGpuSetRaster raster;
+    VkViewport viewport;
+    MimeGpuRect scissor;
+    bool has_scissor;
+    /* viewports and scissors that differ from the one the plain commands set for all. */
+    VkViewport viewport_own[MIME_GPU_MAX_VIEWPORTS];
+    MimeGpuRect scissor_own[MIME_GPU_MAX_VIEWPORTS];
+    uint32_t viewport_own_mask, scissor_own_mask;
+    float blend[4];
+    MimeGpuMem vb[MIME_GPU_MAX_ATTRIBS];
+    uint32_t vb_mask, vb_dirty;
+    uint32_t uniform_bytes, uniform_range;
+    uint32_t offsets[1 + MIME_GPU_MAX_UNIFORM_BLOCKS];
+    struct {
+      VkBuffer buffer;
+      uint32_t stages, range;
+    } dynamic[MIME_GPU_MAX_UNIFORM_BLOCKS];
+    bool uniforms_placed;
+    MimeGpuMem uniform_buffers[MIME_GPU_STAGES][MIME_GPU_MAX_UNIFORM_BLOCKS];
+    uint32_t uniform_buffer_mask[MIME_GPU_STAGES];
+    Binding tex[MIME_GPU_STAGES][MIME_GPU_MAX_TEXTURES];
+    uint32_t tex_mask[MIME_GPU_STAGES];
+    MimeGpuSetStorageBuffer storage[MIME_GPU_MAX_STORAGE_BLOCKS];
+    MimeGpuSetImage images[MIME_GPU_MAX_IMAGES];
+    VkDescriptorSet set;
+    bool set_has_general;
+    const Program *images_ready; /* its textures need no barrier. */
+    RecordedState recorded;
+    uint32_t dirty;
+    uint8_t uniforms[UNIFORM_TABLE_BYTES]; /* last, only its start is copied. */
+} DrawState;
+
 typedef struct Channel {
+    /* the recorders of pieces have a copy of all before `thread`. */
     uint32_t id;
     MimeVm *vm;
     MimeGpuHeader *hdr;
     uint8_t *ring;
+    VkBuffer blocks[MIME_GPU_MAX_BLOCKS];
+    uint8_t *block_base[MIME_GPU_MAX_BLOCKS];
+    uint64_t block_size[MIME_GPU_MAX_BLOCKS];
+    GeometryPage geometry[GEOMETRY_PAGES];
+    uint64_t geometry_head;
+    CachedRange *cached;
+    uint64_t submitted;            /* the last value of the timeline submitted. */
+    /* the uniform ring, host visible. */
+    VkBuffer uniforms;
+    uint8_t *uniforms_map;
+
+    Texture *textures;
+    uint32_t textures_cap;
+    Program **programs;
+    uint32_t programs_cap;
+    Pipeline *pipelines;
+    uint32_t pipelines_cap;
+    MimeGpuDepthStencilCreate *depth_states;
+    uint32_t depth_states_cap;
+    VkSampler *samplers;
+    uint32_t samplers_cap;
+    Surface *surfaces;
+    uint32_t surfaces_cap;
+
+    /* the guest's pass and whether rendering to it is open. */
+    MimeGpuPass pass;
+    bool pass_live, rendering;
+    VkFormat pass_color[MIME_GPU_MAX_COLORS], pass_depth, pass_stencil;
+    uint32_t pass_samples;
+    VkFormat open_depth, open_stencil; /* what rendering was opened with. */
+
+    pthread_t thread, retirer;
+    MimeWake *kick;
     VkBuffer scratch;
     VkDeviceSize scratch_size;
     Alloc scratch_memory;
@@ -1256,22 +1355,13 @@ typedef struct Channel {
     uint64_t storage_offsets[MIME_GPU_MAX_STORAGE_BLOCKS];
     uint32_t resident, pixel_count;
     uint32_t bound_slots, candidate;
-    GeometryPage geometry[GEOMETRY_PAGES];
-    uint64_t geometry_head;
-    CachedRange cached[GEOMETRY_SLOTS];
-    VkBuffer blocks[MIME_GPU_MAX_BLOCKS];
     VkDeviceMemory block_memory[MIME_GPU_MAX_BLOCKS];
-    uint8_t *block_base[MIME_GPU_MAX_BLOCKS];
-    uint64_t block_size[MIME_GPU_MAX_BLOCKS];
 
-    pthread_t thread, retirer;
-    MimeWake *kick;
     volatile bool stop;
 
     VkCommandPool pool;
     VkSemaphore timeline;
     uint64_t deferred_fence;
-    uint64_t submitted;            /* the last value of the timeline submitted. */
     volatile uint64_t completed;   /* the last one the GPU passed. */
     uint64_t batch_ns, last_submit_ns;
     pthread_mutex_t retire_lock;
@@ -1292,75 +1382,22 @@ typedef struct Channel {
     SetCache sets;
     const uint8_t *unmixed, *unmixed_end; /* no run of mixed draws in here. */
 
-    /* the uniform ring, host visible. */
-    VkBuffer uniforms;
     VkDeviceMemory uniforms_mem;
-    uint8_t *uniforms_map;
     uint32_t ring_head;
+    uint32_t ring_end; /* where the part of a recorder ends, else 0. */
 
-    Texture *textures;
-    uint32_t textures_cap;
-    Program **programs;
-    uint32_t programs_cap;
-    Pipeline *pipelines;
-    uint32_t pipelines_cap;
-    MimeGpuDepthStencilCreate *depth_states;
-    uint32_t depth_states_cap;
-    VkSampler *samplers;
-    uint32_t samplers_cap;
-    Surface *surfaces;
-    uint32_t surfaces_cap;
-
-    /* the guest's pass and whether rendering to it is open. */
-    MimeGpuPass pass;
-    bool pass_live, rendering;
+    /* the pieces of the open pass, in order. */
+    struct Piece *pieces, *last_piece;
+    struct Piece *ring_piece; /* the first that may still read the ring. */
+    struct Piece *free_pieces;
+    uint64_t skimmed; /* the ring is in pieces or done with up to here. */
+    uint64_t pieces_done;
+    struct Channel *recorders[1 + PIECE_HELPERS];
+    Batch piece_batch; /* of a recorder. */
+    const uint8_t *uncut, *uncut_end; /* no run of draws worth it in here. */
     uint32_t writes;
-    VkFormat pass_color[MIME_GPU_MAX_COLORS], pass_depth, pass_stencil;
-    uint32_t pass_samples;
 
-    struct {
-        uint32_t pipeline_id;
-        bool draw_uniforms;
-        bool robust_vertex, bound_robust;
-        VkPipeline bound, compute_bound;
-        VkPrimitiveTopology topology;
-        VkBuffer index_buffer;
-        VkIndexType index_type;
-        Program *program;
-        MimeGpuDepthStencilCreate depth;
-        bool has_depth;
-        uint32_t front_ref, back_ref;
-        MimeGpuSetRaster raster;
-        VkViewport viewport;
-        MimeGpuRect scissor;
-        bool has_scissor;
-        /* viewports and scissors that differ from the one the plain commands set for all. */
-        VkViewport viewport_own[MIME_GPU_MAX_VIEWPORTS];
-        MimeGpuRect scissor_own[MIME_GPU_MAX_VIEWPORTS];
-        uint32_t viewport_own_mask, scissor_own_mask;
-        float blend[4];
-        MimeGpuMem vb[MIME_GPU_MAX_ATTRIBS];
-        uint32_t vb_mask, vb_dirty;
-        uint8_t uniforms[UNIFORM_TABLE_BYTES];
-        uint32_t uniform_bytes, uniform_range;
-        uint32_t offsets[1 + MIME_GPU_MAX_UNIFORM_BLOCKS];
-        struct {
-          VkBuffer buffer;
-          uint32_t stages, range;
-        } dynamic[MIME_GPU_MAX_UNIFORM_BLOCKS];
-        bool uniforms_placed;
-        MimeGpuMem uniform_buffers[MIME_GPU_STAGES][MIME_GPU_MAX_UNIFORM_BLOCKS];
-        uint32_t uniform_buffer_mask[MIME_GPU_STAGES];
-        Binding tex[MIME_GPU_STAGES][MIME_GPU_MAX_TEXTURES];
-        uint32_t tex_mask[MIME_GPU_STAGES];
-        MimeGpuSetStorageBuffer storage[MIME_GPU_MAX_STORAGE_BLOCKS];
-        MimeGpuSetImage images[MIME_GPU_MAX_IMAGES];
-        VkDescriptorSet set;
-        bool set_has_general;
-        const Program *images_ready; /* its textures need no barrier. */
-        RecordedState recorded;
-        uint32_t dirty;
-    } st;
+    DrawState st;
 
     MipPass mip;
     VkPipeline clear_pipelines[16];
@@ -1400,6 +1437,21 @@ typedef struct Channel {
         bool separate;
     } stages;
 } Channel;
+
+/* A run of draws recorded apart, see the pieces below. */
+typedef struct Piece {
+  struct Piece *next, *queued;
+  Channel *channel;
+  VkCommandPool pool;
+  VkCommandBuffer cmd;
+  const uint8_t *data;
+  uint32_t size;
+  uint64_t get; /* where it is in the ring. */
+  uint32_t ring_at, ring_used, ring_end;
+  bool failed;
+  uint32_t done;
+  DrawState st;
+} Piece;
 
 enum {
     WRITE_NONE = 0,
@@ -1589,8 +1641,15 @@ static void collect(Channel *c)
     c->garbage_count = keep;
 }
 
+static void piece_put(Channel *c, struct Piece *x);
+
 static void recycle(Channel *c, Batch *b)
 {
+    while (b->pieces) {
+      struct Piece *x = b->pieces;
+      b->pieces = x->next;
+      piece_put(c, x);
+    }
     for (uint32_t i = 0; i < b->pool_count; i++)
       spare_pool(c, b->pools[i]);
     b->pool_count = 0;
@@ -1617,11 +1676,25 @@ static void wait_value(Channel *c, uint64_t value)
         ;
 }
 
-/* starts recording on a free command buffer. */
-static Batch *batch(Channel *c)
+/* The next draw sets all of its state again. */
+static void forget_state(Channel *c)
 {
-    if (c->batch)
-        return c->batch;
+  c->st.dirty = DIRTY_ALL;
+  c->st.vb_dirty = UINT32_MAX;
+  c->st.images_ready = nullptr;
+  c->st.recorded = (RecordedState){};
+  c->st.bound = VK_NULL_HANDLE;
+  c->st.compute_bound = VK_NULL_HANDLE;
+  c->st.index_buffer = VK_NULL_HANDLE;
+  c->st.program = nullptr;
+  c->st.set = VK_NULL_HANDLE;
+  c->st.set_has_general = false;
+  c->st.uniforms_placed = false;
+}
+
+/* starts recording on a free command buffer. */
+static Batch *start_batch(Channel *c)
+{
     c->saved.batch = nullptr;
     Batch *pick = nullptr;
     for (int i = 0; i < MAX_BATCHES && !pick; i++)
@@ -1650,21 +1723,16 @@ static Batch *batch(Channel *c)
     pick->had_layout_transition = false;
     pick->ring_start = c->ring_head;
     c->batch = pick;
-    c->st.dirty = DIRTY_ALL;
-    c->st.vb_dirty = UINT32_MAX;
-    c->st.images_ready = nullptr;
-    c->st.recorded = (RecordedState){};
-    c->st.bound = VK_NULL_HANDLE;
-    c->st.compute_bound = VK_NULL_HANDLE;
-    c->st.index_buffer = VK_NULL_HANDLE;
-    c->st.program = nullptr;
-    c->st.set = VK_NULL_HANDLE;
-    c->st.set_has_general = false;
-    c->st.uniforms_placed = false;
+    forget_state(c);
     return pick;
 }
 
-static VkCommandBuffer cbuf(Channel *c)
+static inline Batch *batch(Channel *c)
+{
+  return c->batch ? c->batch : start_batch(c);
+}
+
+static inline VkCommandBuffer cbuf(Channel *c)
 {
     return batch(c)->cmd;
 }
@@ -2167,6 +2235,13 @@ static void *ring_alloc_range(Channel *c, uint32_t bytes, uint32_t span,
     bytes = (bytes + align - 1) & ~(align - 1);
     if (span < bytes)
       span = bytes;
+    if (c->ring_end) {
+      if (bytes > c->ring_end - c->ring_head)
+        return nullptr;
+      *offset = c->ring_head;
+      c->ring_head += bytes;
+      return c->uniforms_map + *offset;
+    }
     for (;;) {
         Batch *oldest = nullptr;
         uint64_t done = __atomic_load_n(&c->completed, __ATOMIC_ACQUIRE);
@@ -3127,8 +3202,10 @@ static bool program_objects(Program *p, MimeShaderResult *r)
     p->binding_count = r->binding_count;
     r->bindings = nullptr;
     p->samples_only = !p->compute;
+    p->set_words = 1;
     for (uint32_t i = 0; i < p->binding_count; i++) {
       const MimeShaderBinding *m = &p->bindings[i];
+      p->set_words += m->kind == MIME_SHADER_TEXTURE ? m->count * 2 : 1;
       if (m->kind != MIME_SHADER_UNIFORMS && m->kind != MIME_SHADER_TEXTURE &&
           (m->kind != MIME_SHADER_BLOCK || m->binding > p->dynamic_blocks))
         p->samples_only = false;
@@ -3781,11 +3858,20 @@ static VkPipeline pipeline_variant(Pipeline *pl, uint32_t fill, bool clamp,
   uint32_t i = (clamp ? 1 : 0) | (fill ? 2 : 0) | (zero_to_one ? 4 : 0) |
                (draw_uniforms ? 8 : 0) | (robust_vertex ? 16 : 0);
   PipelineBase *b = pl->base;
-  if (!b->variants[i])
-    b->variants[i] = build_pipeline(pl->program, &b->desc, fill, clamp,
-                                    zero_to_one, draw_uniforms,
-                                    robust_vertex);
-  return b->variants[i];
+  VkPipeline pipeline = __atomic_load_n(&b->variants[i], __ATOMIC_ACQUIRE);
+  if (pipeline)
+    return pipeline;
+
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&lock);
+  pipeline = b->variants[i];
+  if (!pipeline) {
+    pipeline = build_pipeline(pl->program, &b->desc, fill, clamp, zero_to_one,
+                              draw_uniforms, robust_vertex);
+    __atomic_store_n(&b->variants[i], pipeline, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&lock);
+  return pipeline;
 }
 
 static VkFilter filter(uint8_t f)
@@ -4116,6 +4202,8 @@ static bool begin_rendering_ex(Channel *c, bool clear_only,
 
     VkRenderingInfo info = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .flags = g_pieces ? VK_RENDERING_CONTENTS_INLINE_BIT_KHR |
+                            VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT : 0,
         .renderArea = {{0, 0}, {c->pass.width ? c->pass.width : 1, c->pass.height ? c->pass.height : 1}},
         .layerCount = 1,
         .colorAttachmentCount = MIME_GPU_MAX_COLORS,
@@ -4125,6 +4213,8 @@ static bool begin_rendering_ex(Channel *c, bool clear_only,
     };
     g_vk.fn.vkCmdBeginRendering(cbuf(c), &info);
     c->rendering = true;
+    c->open_depth = use_depth ? c->pass_depth : VK_FORMAT_UNDEFINED;
+    c->open_stencil = use_stencil ? c->pass_stencil : VK_FORMAT_UNDEFINED;
     for (int i = 0; i < MIME_GPU_MAX_COLORS; i++) {
       if (att_tex[i] && (!clear_only || c->pass.color[i].load == LOAD_CLEAR)) {
         att_tex[i]->img->write_stage |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -4178,8 +4268,11 @@ static bool pass_has_clear(Channel *c)
   return false;
 }
 
+static void end_pieces(Channel *c);
+
 static void end_rendering(Channel *c)
 {
+    end_pieces(c);
     if (!c->rendering) {
         if (!pass_has_clear(c) || !begin_rendering_ex(c, true, nullptr, 0))
             return;
@@ -4295,6 +4388,7 @@ static void drop_sets(Channel *c)
     defer(c, (Garbage){.pool = k->pools[i]});
   k->pool_count = 0;
   k->count = 0;
+  k->dropped++;
   memset(k->slots, 0, sizeof(k->slots));
 }
 
@@ -7720,6 +7814,498 @@ static bool wait_for_work(Channel *c, uint64_t get)
     return !__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE);
 }
 
+/* ---------------------------------------------------------------- pieces */
+
+/*
+ * With the guest ahead, the channel's thread only follows the state through a
+ * run of draws and cuts it into pieces. Each is recorded into a secondary
+ * command buffer, on any thread, by a recorder that starts from that state.
+ */
+#define PIECE_SIZE 12288u
+#define PIECE_MIN 4096u
+#define PIECE_AHEAD 16384u /* the guest is this far ahead. */
+#define PIECE_UNIFORMS (256u << 10)
+#define PIECE_SPIN_NS 60000u
+
+static pthread_mutex_t g_piece_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_piece_work = PTHREAD_COND_INITIALIZER;
+static pthread_once_t g_piece_once = PTHREAD_ONCE_INIT;
+static Piece *g_piece_first, *g_piece_last;
+static uint64_t g_pieces_queued;
+static uint32_t g_piece_sleepers;
+
+static void copy_state(DrawState *to, const DrawState *from)
+{
+  memcpy(to, from, offsetof(DrawState, uniforms) + from->uniform_bytes);
+}
+
+/* Hands the ring back up to the first piece that may still read it. */
+static void publish_ring_locked(Channel *c)
+{
+  while (c->ring_piece && c->ring_piece->done)
+    c->ring_piece = c->ring_piece->next;
+  uint64_t get = c->ring_piece ? c->ring_piece->get : c->skimmed;
+  __atomic_store_n(&c->hdr->get, get, __ATOMIC_RELEASE);
+}
+
+static void publish_ring(Channel *c, uint64_t get)
+{
+  if (!c->pieces) {
+    __atomic_store_n(&c->hdr->get, get, __ATOMIC_RELEASE);
+    return;
+  }
+  pthread_mutex_lock(&g_piece_lock);
+  c->skimmed = get;
+  publish_ring_locked(c);
+  pthread_mutex_unlock(&g_piece_lock);
+}
+
+static bool begin_piece(const Channel *c, Piece *x)
+{
+  if (x->pool) {
+    if (g_vk.fn.vkResetCommandPool(g_vk.device, x->pool, 0) != VK_SUCCESS)
+      return false;
+  }
+  else {
+    VkCommandPoolCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .queueFamilyIndex = g_family
+    };
+    if (g_vk.fn.vkCreateCommandPool(g_vk.device, &info, nullptr, &x->pool) !=
+        VK_SUCCESS)
+      return false;
+  }
+  if (!x->cmd) {
+    VkCommandBufferAllocateInfo info = {
+      VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, x->pool,
+      VK_COMMAND_BUFFER_LEVEL_SECONDARY, 1
+    };
+    if (g_vk.fn.vkAllocateCommandBuffers(g_vk.device, &info, &x->cmd) !=
+        VK_SUCCESS)
+      return false;
+  }
+
+  VkCommandBufferInheritanceRenderingInfo rendering = {
+    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+    .flags = VK_RENDERING_CONTENTS_INLINE_BIT_KHR,
+    .colorAttachmentCount = MIME_GPU_MAX_COLORS,
+    .pColorAttachmentFormats = c->pass_color,
+    .depthAttachmentFormat = c->open_depth,
+    .stencilAttachmentFormat = c->open_stencil,
+    .rasterizationSamples = (VkSampleCountFlagBits)c->pass_samples
+  };
+  VkCommandBufferInheritanceInfo inherit = {
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, &rendering
+  };
+  VkCommandBufferBeginInfo begin = {
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+    VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT | MVK_BEGIN_UNTIMED,
+    &inherit
+  };
+  return g_vk.fn.vkBeginCommandBuffer(x->cmd, &begin) == VK_SUCCESS;
+}
+
+static bool run_piece(Channel *c, Piece *x, uint32_t recorder)
+{
+  Channel *w = c->recorders[recorder];
+  if (!w)
+    w = c->recorders[recorder] = calloc(1, sizeof(*w));
+  if (!w || !begin_piece(c, x))
+    return false;
+
+  memcpy(w, c, offsetof(Channel, thread));
+  w->completed = __atomic_load_n(&c->completed, __ATOMIC_ACQUIRE);
+  if (w->sets.dropped != c->sets.dropped) {
+    drop_sets(w);
+    w->sets.dropped = c->sets.dropped;
+  }
+  if (w->garbage_count)
+    collect(w);
+
+  w->piece_batch.cmd = x->cmd;
+  w->batch = &w->piece_batch;
+  copy_state(&w->st, &x->st);
+  forget_state(w);
+  w->unmixed = w->unmixed_end = nullptr;
+  w->ring_head = x->ring_at;
+  w->ring_end = x->ring_end;
+
+  for (uint32_t at = 0; at < x->size && !w->hdr->lost;)
+    at += execute(w, (const MimeGpuCmd *)(x->data + at), x->size - at);
+  return g_vk.fn.vkEndCommandBuffer(x->cmd) == VK_SUCCESS;
+}
+
+/* Records the oldest piece nobody has taken, false if there is none. The
+ * first recorder of a channel belongs to its own thread. */
+static bool help_pieces(uint32_t recorder, const Channel *only)
+{
+  if (!__atomic_load_n(&g_pieces_queued, __ATOMIC_ACQUIRE))
+    return false;
+  pthread_mutex_lock(&g_piece_lock);
+  Piece **link = &g_piece_first, *before = nullptr;
+  while (*link && only && (*link)->channel != only) {
+    before = *link;
+    link = &before->queued;
+  }
+  Piece *x = *link;
+  if (x) {
+    *link = x->queued;
+    if (g_piece_last == x)
+      g_piece_last = before;
+    __atomic_sub_fetch(&g_pieces_queued, 1, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&g_piece_lock);
+  if (!x)
+    return false;
+
+  Channel *c = x->channel;
+  bool ok = run_piece(c, x, recorder);
+  pthread_mutex_lock(&g_piece_lock);
+  x->failed = !ok;
+  x->done = 1;
+  publish_ring_locked(c);
+  __atomic_add_fetch(&c->pieces_done, 1, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&g_piece_lock);
+  return true;
+}
+
+static void *piece_main(void *arg)
+{
+  uint32_t recorder = (uint32_t)(uintptr_t)arg;
+  mime_set_thread_name("mime-gpu-split");
+  for (;;) {
+    if (help_pieces(recorder, nullptr) ||
+        mvk_await(&g_pieces_queued, 0, PIECE_SPIN_NS))
+      continue;
+    pthread_mutex_lock(&g_piece_lock);
+    g_piece_sleepers++;
+    while (!g_piece_first)
+      pthread_cond_wait(&g_piece_work, &g_piece_lock);
+    g_piece_sleepers--;
+    pthread_mutex_unlock(&g_piece_lock);
+  }
+  return nullptr;
+}
+
+static void start_piece_helpers(void)
+{
+  long count = sysconf(_SC_NPROCESSORS_ONLN) / 4;
+  for (long i = 1; i <= MIME_MIN(count, PIECE_HELPERS); i++) {
+    pthread_t thread;
+    if (pthread_create(&thread, nullptr, piece_main, (void *)(uintptr_t)i))
+      break;
+    pthread_detach(thread);
+  }
+}
+
+static void piece_put(Channel *c, Piece *x)
+{
+  x->next = c->free_pieces;
+  c->free_pieces = x;
+}
+
+static void free_piece(Piece *x)
+{
+  if (x->pool)
+    g_vk.fn.vkDestroyCommandPool(g_vk.device, x->pool, nullptr);
+  free(x);
+}
+
+/* Starts a piece with the state as it is now. */
+static Piece *piece_get(Channel *c, const uint8_t *data, uint64_t get)
+{
+  uint32_t at;
+  if (!ring_alloc_range(c, PIECE_UNIFORMS,
+                        PIECE_UNIFORMS + UNIFORM_TABLE_BYTES, &at, true))
+    return nullptr;
+  Piece *x = c->free_pieces;
+  if (x)
+    c->free_pieces = x->next;
+  else
+    x = calloc(1, sizeof(*x));
+  if (!x) {
+    c->ring_head = at;
+    return nullptr;
+  }
+  x->next = x->queued = nullptr;
+  x->channel = c;
+  x->data = data;
+  x->get = get;
+  x->ring_at = x->ring_used = at;
+  x->ring_end = at + PIECE_UNIFORMS;
+  x->done = 0;
+  copy_state(&x->st, &c->st);
+  return x;
+}
+
+/* Gives back what a piece cannot need of the uniform ring. */
+static void trim_piece(Channel *c, Piece *x)
+{
+  x->ring_end = c->ring_head = x->ring_used;
+}
+
+static void send_piece(Channel *c, Piece *x, uint32_t size)
+{
+  x->size = size;
+  pthread_mutex_lock(&g_piece_lock);
+  if (c->pieces)
+    c->last_piece->next = x;
+  else
+    c->pieces = x;
+  c->last_piece = x;
+  if (!c->ring_piece)
+    c->ring_piece = x;
+  c->skimmed = x->get + size;
+  if (g_piece_first)
+    g_piece_last->queued = x;
+  else
+    g_piece_first = x;
+  g_piece_last = x;
+  __atomic_add_fetch(&g_pieces_queued, 1, __ATOMIC_RELEASE);
+  bool wake = g_piece_sleepers != 0;
+  pthread_mutex_unlock(&g_piece_lock);
+  if (wake)
+    pthread_cond_signal(&g_piece_work);
+}
+
+/* Executes the pieces of the open pass once they are recorded. */
+static void end_pieces(Channel *c)
+{
+  Piece *x = c->pieces;
+  if (!x)
+    return;
+  VkCommandBuffer list[64];
+  uint32_t n = 0;
+  for (; x; x = x->next) {
+    for (;;) {
+      uint64_t done = __atomic_load_n(&c->pieces_done, __ATOMIC_ACQUIRE);
+      if (__atomic_load_n(&x->done, __ATOMIC_ACQUIRE))
+        break;
+      if (!help_pieces(0, c))
+        mvk_await(&c->pieces_done, done, PIECE_SPIN_NS);
+    }
+    if (x->failed)
+      lose(c, "cannot record draws");
+    else
+      list[n++] = x->cmd;
+    if (n && (n == 64 || !x->next)) {
+      g_vk.fn.vkCmdExecuteCommands(c->batch->cmd, n, list);
+      n = 0;
+    }
+  }
+
+  pthread_mutex_lock(&g_piece_lock);
+  publish_ring_locked(c);
+  c->last_piece->next = c->batch->pieces;
+  c->batch->pieces = c->pieces;
+  c->pieces = c->last_piece = c->ring_piece = nullptr;
+  pthread_mutex_unlock(&g_piece_lock);
+  forget_state(c);
+}
+
+/* Whether a recorder can draw with nothing else done before. */
+static bool piece_ready(Channel *c)
+{
+  if (!c->st.pipeline_id)
+    return false;
+  Pipeline *pl = &c->pipelines[c->st.pipeline_id];
+  Program *p = pl->valid ? pl->program : nullptr;
+  return p && p->samples_only && p->set_words <= SET_KEY_WORDS &&
+         images_ready(c, p) &&
+         pipeline_variant(pl, c->st.raster.fill, !(c->st.raster.depth_clip & 1),
+                          c->st.raster.zero_to_one, false, false);
+}
+
+/* The most a draw can take of the uniform ring, lists and indices included. */
+static uint32_t draw_room(const Channel *c, uint32_t count)
+{
+  const Program *p = c->pipelines[c->st.pipeline_id].program;
+  uint32_t align = (uint32_t)g_props.limits.minUniformBufferOffsetAlignment;
+  align = MIME_MAX(align, 16u);
+  uint32_t room = 128 + (count <= 128 ? count * 12 : 0);
+  if (p->uniform_size) {
+    uint32_t bytes = MIME_MAX(c->st.uniform_bytes, p->uniform_size);
+    room += MIME_MAX(bytes, p->draw_stride) + align;
+  }
+  return (room + align - 1) & ~(align - 1);
+}
+
+enum { SKIM_ON, SKIM_CUT, SKIM_STOP };
+
+/* Whether a command only changes what the next draw uses. */
+static bool sets_state(uint32_t op)
+{
+  switch (op) {
+  case MIME_GPU_NOP:
+  case MIME_GPU_SET_PIPELINE:
+  case MIME_GPU_SET_DEPTH_STENCIL:
+  case MIME_GPU_SET_RASTER:
+  case MIME_GPU_SET_VIEWPORT:
+  case MIME_GPU_SET_VIEWPORT_INDEXED:
+  case MIME_GPU_SET_SCISSOR:
+  case MIME_GPU_SET_SCISSOR_INDEXED:
+  case MIME_GPU_SET_BLEND_COLOR:
+  case MIME_GPU_SET_VERTEX_BUFFER:
+  case MIME_GPU_SET_UNIFORMS:
+  case MIME_GPU_SET_UNIFORM_BUFFER:
+  case MIME_GPU_SET_TEXTURE:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/* Follows a command without recording it. */
+static int skim(Channel *c, const MimeGpuCmd *cmd, Piece *x)
+{
+  if (sets_state(cmd->op)) {
+    execute(c, cmd, cmd->size);
+    return SKIM_ON;
+  }
+
+  uint32_t count;
+  switch (cmd->op) {
+  case MIME_GPU_DRAW:
+    if (cmd->size < sizeof(MimeGpuDraw))
+      return SKIM_STOP;
+    count = ((const MimeGpuDraw *)cmd)->count;
+    break;
+  case MIME_GPU_DRAW_INDEXED:
+    if (cmd->size < sizeof(MimeGpuDrawIndexed))
+      return SKIM_STOP;
+    count = ((const MimeGpuDrawIndexed *)cmd)->count;
+    break;
+  default:
+    return SKIM_STOP;
+  }
+
+  if (c->st.dirty & (DIRTY_PIPELINE | DIRTY_RASTER | DIRTY_TEXTURES)) {
+    if (!piece_ready(c))
+      return SKIM_STOP;
+    c->st.dirty = 0;
+  }
+  uint32_t room = draw_room(c, count);
+  if (room > x->ring_end - x->ring_used)
+    return SKIM_CUT;
+  x->ring_used += room;
+  return SKIM_ON;
+}
+
+/* Turns the commands at the front of the ring into pieces, as far as they
+ * can be. Gives the bytes it took. */
+static uint32_t cut_pieces(Channel *c, uint64_t get, uint32_t available)
+{
+  const uint8_t *start = c->ring + get % MIME_GPU_RING_SIZE;
+  if (!g_pieces || (start >= c->uncut && start < c->uncut_end) ||
+      c->resident || c->pixel_count || c->candidate ||
+      c->active_query_count || c->xfb.requested)
+    return 0;
+
+  pthread_once(&g_piece_once, start_piece_helpers);
+  Piece *x = piece_get(c, start, get), *tail = nullptr;
+  if (!x)
+    return 0;
+  bool sent = false;
+  c->st.dirty |= DIRTY_PIPELINE;
+  const uint8_t *at = start, *end = start + available;
+  while ((size_t)(end - at) >= sizeof(MimeGpuCmd)) {
+    const MimeGpuCmd *cmd = (const MimeGpuCmd *)at;
+    if (cmd->size < sizeof(MimeGpuCmd) || (cmd->size & 7) ||
+        cmd->size > end - at)
+      break;
+
+    Piece *open = tail ? tail : x;
+    int result = skim(c, cmd, open);
+    if (result == SKIM_STOP || (result == SKIM_CUT && at == open->data))
+      break;
+    if (result == SKIM_ON)
+      at += cmd->size;
+
+    /* What follows a cut may be too little for a piece of its own. */
+    if (tail && (result == SKIM_CUT || at - tail->data >= PIECE_MIN)) {
+      send_piece(c, x, (uint32_t)(tail->data - x->data));
+      sent = true;
+      x = tail;
+      tail = nullptr;
+    }
+    if (!tail && (result == SKIM_CUT || at - x->data >= PIECE_SIZE)) {
+      trim_piece(c, x);
+      tail = piece_get(c, at, get + (uint64_t)(at - start));
+      if (!tail)
+        break;
+    }
+  }
+
+  if (!sent && at - start < PIECE_MIN) {
+    copy_state(&c->st, &x->st);
+    c->ring_head = x->ring_at;
+    c->uncut = start;
+    c->uncut_end = at + 1;
+    if (tail)
+      piece_put(c, tail);
+    piece_put(c, x);
+    return 0;
+  }
+
+  if (tail) {
+    trim_piece(c, tail);
+    if (tail->ring_at == x->ring_end) {
+      x->ring_end = tail->ring_end;
+      piece_put(c, tail);
+    }
+    else {
+      send_piece(c, x, (uint32_t)(tail->data - x->data));
+      x = tail;
+    }
+  }
+  else {
+    trim_piece(c, x);
+  }
+  if (at > x->data)
+    send_piece(c, x, (uint32_t)(at - x->data));
+  else
+    piece_put(c, x);
+  return (uint32_t)(at - start);
+}
+
+/* Ends the pieces before a command that is not for them. Gives false when the
+ * thread did something else for now. */
+static bool leave_pieces(Channel *c, uint32_t op, uint32_t available)
+{
+  if (sets_state(op))
+    return true;
+  bool draws = op == MIME_GPU_DRAW || op == MIME_GPU_DRAW_INDEXED;
+  if (draws && available < PIECE_AHEAD && help_pieces(0, c))
+    return false;
+  end_pieces(c);
+  return true;
+}
+
+static void close_pieces(Channel *c)
+{
+  for (int i = 0; i < MAX_BATCHES; i++)
+    recycle(c, &c->batches[i]);
+  while (c->free_pieces) {
+    Piece *x = c->free_pieces;
+    c->free_pieces = x->next;
+    free_piece(x);
+  }
+  for (int i = 0; i <= PIECE_HELPERS; i++) {
+    Channel *w = c->recorders[i];
+    if (!w)
+      continue;
+    drop_sets(w);
+    for (uint32_t k = 0; k < w->garbage_count; k++)
+      destroy_garbage(&w->garbage[k]);
+    for (uint32_t k = 0; k < w->spare_count; k++)
+      g_vk.fn.vkDestroyDescriptorPool(g_vk.device, w->spare_pools[k], nullptr);
+    free(w->sets.entries);
+    free(w->garbage);
+    free(w->spare_pools);
+    free(w);
+  }
+}
+
 static void *channel_main(void *arg)
 {
     Channel *c = arg;
@@ -7740,9 +8326,17 @@ static void *channel_main(void *arg)
             uint64_t available = put - get;
             if (available > MIME_GPU_RING_SIZE - pos)
                 available = MIME_GPU_RING_SIZE - pos;
+            if (available >= PIECE_AHEAD && c->rendering) {
+              uint32_t cut = cut_pieces(c, get, (uint32_t)available);
+              get += cut;
+              if (cut)
+                continue;
+            }
+            if (c->pieces && !leave_pieces(c, cmd->op, (uint32_t)available))
+              continue;
             get += execute(c, cmd, (uint32_t)available);
             if ((n & 127) == 127 || get == put)
-                __atomic_store_n(&c->hdr->get, get, __ATOMIC_RELEASE);
+                publish_ring(c, get);
         }
         if (c->deferred_fence)
           commit(c, 0);
@@ -7991,8 +8585,13 @@ uint64_t mime_gpu_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *channel
     if (!base)
         return MIME_HC_STATUS_INVALID;
     Channel *c = calloc(1, sizeof(Channel));
-    if (!c)
+    CachedRange *cached = calloc(GEOMETRY_SLOTS, sizeof(*cached));
+    if (!c || !cached) {
+      free(c);
+      free(cached);
       return MIME_HC_STATUS_NO_MEMORY;
+    }
+    c->cached = cached;
     c->vm = vm;
     c->hdr = (MimeGpuHeader *)base;
     c->hdr->vendor_id = g_props.vendorID;
@@ -8062,6 +8661,7 @@ uint64_t mime_gpu_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *channel
             g_vk.fn.vkDestroyBuffer(g_vk.device, c->blocks[0], nullptr);
             g_vk.fn.vkFreeMemory(g_vk.device, c->block_memory[0], nullptr);
         }
+        free(cached);
         free(c);
         return MIME_HC_STATUS_NO_MEMORY;
     }
@@ -8137,6 +8737,7 @@ void mime_gpu_close(uint64_t channel)
         g_vk.fn.vkDestroyPipelineLayout(g_vk.device, c->clear_layout, nullptr);
     drop_sets(c);
     free(c->sets.entries);
+    close_pieces(c);
     for (uint32_t i = 0; i < c->garbage_count; i++)
         destroy_garbage(&c->garbage[i]);
     for (int i = 0; i < MAX_BATCHES; i++)
@@ -8178,6 +8779,7 @@ void mime_gpu_close(uint64_t channel)
     free(c->surfaces);
     free(c->garbage);
     free(c->spare_pools);
+    free(c->cached);
     mime_wake_destroy(c->vm, c->kick);
     pthread_mutex_destroy(&c->retire_lock);
     pthread_cond_destroy(&c->retire_cond);
