@@ -111,9 +111,8 @@ static void ref_view(D3dContext *c, D3dView **slot, D3dView *v)
     *slot = v;
 }
 
-static void update_vb_high(D3dContext *c)
+static void update_vb_high(D3dContext *c, UINT high)
 {
-    UINT high = D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
     while (high && !c->vb[high - 1])
         high--;
     c->vb_high = high;
@@ -356,6 +355,7 @@ static void begin_commands(D3dContext *c)
                          VK_ACCESS_2_MEMORY_READ_BIT |
                          VK_ACCESS_2_MEMORY_WRITE_BIT);
       }
+      c->hazard_epoch++;
       if (!active)
         reset_hazards(c);
       else
@@ -367,7 +367,7 @@ fresh:
     c->shaders_dirty = TRUE;
     c->bound_gs = c->bound_ps = c->bound_cs = VK_NULL_HANDLE;
     c->ia_dirty = c->vertex_input_dirty = TRUE;
-    c->rs_dirty = c->om_dirty = c->viewports_dirty = TRUE;
+    c->rs_dirty = c->om_dirty = c->blend_dirty = c->viewports_dirty = TRUE;
     c->heap_bound[0] = c->heap_bound[1] = FALSE;
     c->tables_bound[0] = c->tables_bound[1] = FALSE;
     memset(c->pushed_cb, 0, sizeof(c->pushed_cb));
@@ -387,6 +387,7 @@ static void reset_hazards(D3dContext *c)
     c->hazard_count = 0;
     c->hazard_write_count = 0;
     c->hazard_oldest_serial = 0;
+    c->hazard_epoch++;
     c->touched_shared = FALSE;
     c->draw_hazards_clean = FALSE;
 }
@@ -464,6 +465,8 @@ static void check_read_hazard(D3dContext *c, const D3dResource *r, VkPipelineSta
 {
     if (!r || !c->hazard_count)
         return;
+    if (r->read_epoch == c->hazard_epoch && (r->read_stages & dst_stage) == dst_stage)
+        return;
     struct D3dHazardEntry *e = hazard_find(c, r->id);
     if (!e || !e->write_stages || (e->visible_to & dst_stage) == dst_stage)
         return;
@@ -510,17 +513,29 @@ static void emit_scoped_barrier(D3dContext *c, VkCommandBuffer cmd, VkPipelineSt
     }
 }
 
-static void mark_read(D3dContext *c, const D3dResource *r, VkPipelineStageFlags2 stage)
+/* a resource knows the reads it has in the table since the last write of any. */
+static void mark_read(D3dContext *c, D3dResource *r, VkPipelineStageFlags2 stage)
 {
     if (!r || c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE)
         return;
     if (r->usage == D3D11_USAGE_IMMUTABLE || r->buf.cb_chunk)
         return;
+    UINT64 serial = c->child.device->next_serial;
+    if (serial != c->hazard_serial) {
+      c->hazard_serial = serial;
+      c->hazard_epoch++;
+    }
+    if (r->read_epoch == c->hazard_epoch && (r->read_stages & stage) == stage)
+      return;
     struct D3dHazardEntry *e = hazard_get(c, r->id);
     if (e) {
       e->read_stages |= stage;
-      UINT64 serial = c->child.device->next_serial;
       e->serial = serial;
+      if (r->read_epoch != c->hazard_epoch) {
+        r->read_epoch = c->hazard_epoch;
+        r->read_stages = 0;
+      }
+      r->read_stages |= stage;
       if (!c->hazard_oldest_serial || serial < c->hazard_oldest_serial)
         c->hazard_oldest_serial = serial;
       if (r->misc & D3D_SHARE_MISC)
@@ -542,6 +557,7 @@ static void mark_write(D3dContext *c, const D3dResource *r, UINT sub, VkPipeline
         e->write_sub = sub;
     if (!e->write_stages)
         c->hazard_write_count++;
+    c->hazard_epoch++;
     e->write_stages = stage;
     e->write_access = access;
     e->visible_to = 0;
@@ -823,7 +839,7 @@ static void unbind_inputs(D3dContext *c, D3dResource *r)
             ref_resource(&c->vb[i], nullptr);
             c->ia_dirty = TRUE;
             c->draw_hazards_clean = FALSE;
-            update_vb_high(c);
+            update_vb_high(c, c->vb_high);
         }
     if (c->ib == r) {
         ref_resource(&c->ib, nullptr);
@@ -897,7 +913,7 @@ static void set_constant_buffers(D3dContext *c, D3dStage stage, UINT slot, UINT 
         return;
     if (!s->shader || (changed_mask & ~s->shader->info.direct_cb_mask))
         s->table_valid = FALSE;
-    c->draw_hazards_clean = FALSE;
+    c->stages_fresh |= 1u << stage;
 }
 
 static void set_shader_resources(D3dContext *c, D3dStage stage, UINT slot, UINT count,
@@ -920,7 +936,7 @@ static void set_shader_resources(D3dContext *c, D3dStage stage, UINT slot, UINT 
     if (!changed)
         return;
     s->table_valid = FALSE;
-    c->draw_hazards_clean = FALSE;
+    c->stages_fresh |= 1u << stage;
 }
 
 static void set_samplers(D3dContext *c, D3dStage stage, UINT slot, UINT count, ID3D11SamplerState *const *samplers)
@@ -951,8 +967,12 @@ static void set_shader(D3dContext *c, D3dStage stage, void *iface)
         end_rendering(c);
     ref_D3dShader(c, &c->stages[stage].shader, shader);
     c->stages[stage].table_valid = FALSE;
+    c->shader_stages = (c->shader_stages & ~(1u << stage)) | (UINT)!!shader << stage;
+    c->cb_stages = (c->cb_stages & ~(1u << stage)) | (UINT)(shader && shader->info.direct_cb_mask) << stage;
     c->shaders_dirty = TRUE;
-    c->draw_hazards_clean = FALSE;
+    c->stages_fresh |= 1u << stage;
+    if (stage == D3D_GS)
+        c->draw_hazards_clean = FALSE;
     if (stage == D3D_HS || stage == D3D_GS)
         c->rs_dirty = TRUE;
 }
@@ -1118,13 +1138,11 @@ static void STDMETHODCALLTYPE ia_set_vertex_buffers(ID3D11DeviceContext4 *iface,
         c->vb_stride[k] = stride;
         c->vb_offset[k] = offset;
         c->vb_version[k] = ~0u;
+        c->vb_fresh |= 1u << k;
         changed = TRUE;
     }
-    if (!changed)
-        return;
-    update_vb_high(c);
-    c->ia_dirty = TRUE;
-    c->draw_hazards_clean = FALSE;
+    if (changed)
+        update_vb_high(c, D3D_MAX(c->vb_high, slot + count));
 }
 
 static void STDMETHODCALLTYPE ia_set_index_buffer(ID3D11DeviceContext4 *iface, ID3D11Buffer *buffer,
@@ -1141,8 +1159,7 @@ static void STDMETHODCALLTYPE ia_set_index_buffer(ID3D11DeviceContext4 *iface, I
     c->ib_format = format;
     c->ib_offset = offset;
     c->ib_version = ~0u;
-    c->ia_dirty = TRUE;
-    c->draw_hazards_clean = FALSE;
+    c->ib_fresh = TRUE;
 }
 
 static void STDMETHODCALLTYPE ia_set_primitive_topology(ID3D11DeviceContext4 *iface,
@@ -1291,7 +1308,7 @@ static void STDMETHODCALLTYPE om_set_blend_state(ID3D11DeviceContext4 *iface, ID
     ref_D3dBlendState(c, &c->blend, b);
     memcpy(c->blend_factor, f, sizeof(c->blend_factor));
     c->sample_mask = mask;
-    c->om_dirty = TRUE;
+    c->blend_dirty = TRUE;
 }
 
 static void STDMETHODCALLTYPE om_set_depth_stencil_state(ID3D11DeviceContext4 *iface, ID3D11DepthStencilState *state,
@@ -1780,10 +1797,9 @@ static void emit_rasterizer(D3dContext *c, VkCommandBuffer cmd)
         vk->vkCmdSetRasterizationStreamEXT(cmd, c->dyn.stream);
 }
 
-static void emit_output_merger(D3dContext *c, VkCommandBuffer cmd)
+static void emit_depth_stencil(D3dContext *c, VkCommandBuffer cmd)
 {
-    D3dDevice *device = c->child.device;
-    D3dVk *vk = &device->vk;
+    D3dVk *vk = &c->child.device->vk;
     const D3D11_DEPTH_STENCIL_DESC *ds = c->depth_stencil ? &c->depth_stencil->desc : &DEFAULT_DS;
     BOOL has_depth = c->dsv && (c->dsv->range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT);
     BOOL has_stencil = c->dsv && (c->dsv->range.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT);
@@ -1817,14 +1833,19 @@ static void emit_output_merger(D3dContext *c, VkCommandBuffer cmd)
         vk->vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, c->dyn.write_mask);
     if (DYN_CHANGED(reference, c->stencil_ref & 0xFF))
         vk->vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, c->dyn.reference);
+}
 
+static void emit_blend(D3dContext *c, VkCommandBuffer cmd)
+{
+    D3dDevice *device = c->child.device;
+    D3dVk *vk = &device->vk;
     const D3D11_BLEND_DESC1 *blend = c->blend ? &c->blend->desc : nullptr;
+    /* only the targets drawn to are kept up, but for a new command buffer. */
+    UINT count = c->state_dirty ? 8 : c->rtv_count;
     VkBool32 enables[8];
     VkColorBlendEquationEXT equations[8];
     VkColorComponentFlags masks[8];
-    VkBool32 logic = FALSE;
-    VkLogicOp op = VK_LOGIC_OP_NO_OP;
-    for (UINT i = 0; i < 8; i++) {
+    for (UINT i = 0; i < count; i++) {
         const D3D11_RENDER_TARGET_BLEND_DESC1 *t = blend ? &blend->RenderTarget[i] : nullptr;
         enables[i] = t && t->BlendEnable;
         equations[i] = (VkColorBlendEquationEXT){
@@ -1835,22 +1856,26 @@ static void emit_output_merger(D3dContext *c, VkCommandBuffer cmd)
             t ? blend_factor(t->DestBlendAlpha, TRUE) : VK_BLEND_FACTOR_ZERO,
             t ? (VkBlendOp)(t->BlendOpAlpha - 1) : VK_BLEND_OP_ADD};
         masks[i] = t ? t->RenderTargetWriteMask & 0xF : 0xF;
-        if (t && t->LogicOpEnable) {
-            logic = TRUE;
-            static const VkLogicOp LOGIC[] = {
-                VK_LOGIC_OP_CLEAR,      VK_LOGIC_OP_SET,           VK_LOGIC_OP_COPY,         VK_LOGIC_OP_COPY_INVERTED,
-                VK_LOGIC_OP_NO_OP,      VK_LOGIC_OP_INVERT,        VK_LOGIC_OP_AND,          VK_LOGIC_OP_NAND,
-                VK_LOGIC_OP_OR,         VK_LOGIC_OP_NOR,           VK_LOGIC_OP_XOR,          VK_LOGIC_OP_EQUIVALENT,
-                VK_LOGIC_OP_AND_REVERSE, VK_LOGIC_OP_AND_INVERTED, VK_LOGIC_OP_OR_REVERSE,  VK_LOGIC_OP_OR_INVERTED};
-            op = LOGIC[t->LogicOp & 15];
-        }
     }
-    if (dyn_changed_bytes(c, c->dyn.blend_enables, enables, sizeof(enables)))
-        vk->vkCmdSetColorBlendEnableEXT(cmd, 0, 8, enables);
-    if (dyn_changed_bytes(c, c->dyn.equations, equations, sizeof(equations)))
-        vk->vkCmdSetColorBlendEquationEXT(cmd, 0, 8, equations);
-    if (dyn_changed_bytes(c, c->dyn.color_masks, masks, sizeof(masks)))
-        vk->vkCmdSetColorWriteMaskEXT(cmd, 0, 8, masks);
+    /* direct3d has one logic operation for all targets. */
+    VkBool32 logic = blend && blend->RenderTarget[0].LogicOpEnable;
+    VkLogicOp op = VK_LOGIC_OP_NO_OP;
+    if (logic) {
+        static const VkLogicOp LOGIC[] = {
+            VK_LOGIC_OP_CLEAR,      VK_LOGIC_OP_SET,           VK_LOGIC_OP_COPY,         VK_LOGIC_OP_COPY_INVERTED,
+            VK_LOGIC_OP_NO_OP,      VK_LOGIC_OP_INVERT,        VK_LOGIC_OP_AND,          VK_LOGIC_OP_NAND,
+            VK_LOGIC_OP_OR,         VK_LOGIC_OP_NOR,           VK_LOGIC_OP_XOR,          VK_LOGIC_OP_EQUIVALENT,
+            VK_LOGIC_OP_AND_REVERSE, VK_LOGIC_OP_AND_INVERTED, VK_LOGIC_OP_OR_REVERSE,  VK_LOGIC_OP_OR_INVERTED};
+        op = LOGIC[blend->RenderTarget[0].LogicOp & 15];
+    }
+    if (count) {
+        if (dyn_changed_bytes(c, c->dyn.blend_enables, enables, count * sizeof(*enables)))
+            vk->vkCmdSetColorBlendEnableEXT(cmd, 0, count, enables);
+        if (dyn_changed_bytes(c, c->dyn.equations, equations, count * sizeof(*equations)))
+            vk->vkCmdSetColorBlendEquationEXT(cmd, 0, count, equations);
+        if (dyn_changed_bytes(c, c->dyn.color_masks, masks, count * sizeof(*masks)))
+            vk->vkCmdSetColorWriteMaskEXT(cmd, 0, count, masks);
+    }
     if (device->has_logic_op) {
         if (DYN_CHANGED(logic, (UINT)logic))
             vk->vkCmdSetLogicOpEnableEXT(cmd, logic);
@@ -2001,15 +2026,21 @@ static void build_table(D3dContext *c, D3dStage stage, D3dBindingTable *t)
         D3dResource *r;
         t->entries[k] = table_value(c, stage, info->table_entries[k], &r);
         s->table_resources[k] = r;
-        if (r && r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+        if (r && r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+            r->buf.in_table = TRUE;
             s->table_versions[k] = r->buf.version;
+        }
         D3dContextUse(c, r);
     }
 }
 
 /* stale when a buffer the table read was renamed since. */
-static BOOL table_stale(const D3dStageState *s)
+static BOOL table_stale(const D3dDevice *device, D3dStageState *s)
 {
+    UINT moves = __atomic_load_n(&device->table_moves, __ATOMIC_RELAXED);
+    if (s->table_moves == moves)
+        return FALSE;
+    s->table_moves = moves;
     for (UINT k = 0; k < s->shader->info.table_count; k++) {
         const D3dResource *r = s->table_resources[k];
         if (r && r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER && r->buf.version != s->table_versions[k])
@@ -2023,21 +2054,16 @@ static void emit_direct_cbs(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
     D3dDevice *device = c->child.device;
     if (!device->cb_layout)
         return;
-    UINT first = compute ? D3D_CS : D3D_VS, last = compute ? D3D_CS : D3D_PS;
     VkDescriptorBufferInfo infos[DXBC_DIRECT_CB_BINDINGS];
     VkWriteDescriptorSet writes[DXBC_DIRECT_CB_BINDINGS];
     UINT n = 0;
-    for (UINT stage = first; stage <= last; stage++) {
-        D3dStageState *s = &c->stages[stage];
-        if (!s->shader)
-            continue;
-        UINT mask = s->shader->info.direct_cb_mask;
-        while (mask) {
+    for (UINT stages = c->cb_stages & (compute ? 1u << D3D_CS : ~(1u << D3D_CS)); stages; stages &= stages - 1) {
+        D3dStageState *s = &c->stages[__builtin_ctz(stages)];
+        const DxbcShaderInfo *info = &s->shader->info;
+        UINT first = (UINT)dxbc_direct_cb_binding(info->program, 0);
+        for (UINT mask = info->direct_cb_mask; mask; mask &= mask - 1) {
             UINT slot = (UINT)__builtin_ctz(mask);
-            mask &= mask - 1;
-            int binding = dxbc_direct_cb_binding(s->shader->info.program, slot);
-            if (binding < 0)
-                continue;
+            UINT binding = first + slot;
             D3dResource *r = s->cb[slot];
             VkBuffer buf = VK_NULL_HANDLE;
             VkDeviceSize off = 0, rng = VK_WHOLE_SIZE;
@@ -2067,7 +2093,7 @@ static void emit_direct_cbs(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
             c->pushed_cb[compute][binding].valid = TRUE;
             infos[n] = (VkDescriptorBufferInfo){buf, off, rng};
             writes[n] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            writes[n].dstBinding = (UINT)binding;
+            writes[n].dstBinding = binding;
             writes[n].descriptorCount = 1;
             writes[n].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             writes[n].pBufferInfo = &infos[n];
@@ -2088,13 +2114,12 @@ static BOOL emit_tables(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
 {
     D3dDevice *device = c->child.device;
     BOOL changed = FALSE;
-    UINT first = compute ? D3D_CS : D3D_VS, last = compute ? D3D_CS : D3D_PS;
+    UINT first = compute ? D3D_CS : D3D_VS;
     UINT64 epoch = c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE ? device->next_serial : c->list_id;
-    for (UINT stage = first; stage <= last; stage++) {
+    for (UINT stages = c->shader_stages & (compute ? 1u << D3D_CS : ~(1u << D3D_CS)); stages; stages &= stages - 1) {
+        UINT stage = (UINT)__builtin_ctz(stages);
         D3dStageState *s = &c->stages[stage];
-        if (!s->shader)
-            continue;
-        if (s->table_valid && !table_stale(s)) {
+        if (s->table_valid && !table_stale(device, s)) {
             if (s->table_epoch != epoch) {
                 for (UINT k = 0; k < s->shader->info.table_count; k++)
                     D3dContextUse(c, s->table_resources[k]);
@@ -2326,7 +2351,7 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
     c->rendering = TRUE;
     c->targets_dirty = FALSE;
     if (c->render_samples != samples || c->render_color_count != c->rtv_count)
-        c->om_dirty = TRUE;
+        c->om_dirty = c->blend_dirty = TRUE;
     /* pixel shaders may read the sample count from their table. */
     if (c->render_samples != samples)
         c->stages[D3D_PS].table_valid = FALSE;
@@ -2463,6 +2488,52 @@ static void check_stage_hazards(D3dContext *c, D3dStage stage, BOOL include_uav,
     }
 }
 
+/* whether what was bound since the last draw waits for no write. */
+static BOOL inputs_ready(D3dContext *c)
+{
+    if (!c->hazard_write_count)
+        return TRUE;
+    VkPipelineStageFlags2 src_s = 0, dst_s = 0;
+    VkAccessFlags2 src_a = 0;
+    for (UINT m = c->vb_fresh; m; m &= m - 1)
+        check_read_hazard(c, c->vb[__builtin_ctz(m)], VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT, &src_s, &src_a, &dst_s);
+    if (c->ib_fresh)
+        check_read_hazard(c, c->ib, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT, &src_s, &src_a, &dst_s);
+    for (UINT st = D3D_VS; st <= D3D_PS; st++)
+        if (c->stages_fresh & (1u << st))
+            check_stage_hazards(c, st, FALSE, &src_s, &src_a, &dst_s);
+    return !src_s;
+}
+
+/* after the tables, which say what the stages read. */
+static void mark_stage(D3dContext *c, D3dStage stage)
+{
+    D3dStageState *s = &c->stages[stage];
+    if (!s->shader)
+        return;
+    for (UINT m = s->shader->info.direct_cb_mask; m; m &= m - 1)
+        mark_read(c, s->cb[__builtin_ctz(m)], STAGE_VK[stage]);
+    for (UINT k = 0; k < s->shader->info.table_count; k++)
+        mark_read(c, s->table_resources[k], STAGE_VK[stage]);
+}
+
+static void mark_inputs(D3dContext *c)
+{
+    for (UINT m = c->vb_fresh; m; m &= m - 1)
+        mark_read(c, c->vb[__builtin_ctz(m)], VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT);
+    if (c->ib_fresh)
+        mark_read(c, c->ib, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT);
+    if (c->stages_fresh) {
+        for (UINT st = D3D_VS; st <= D3D_PS; st++)
+            if (c->stages_fresh & (1u << st))
+                mark_stage(c, st);
+        if (writes_views(c))
+            c->rp_wrote_uav = TRUE;
+    }
+    c->vb_fresh = c->stages_fresh = 0;
+    c->ib_fresh = FALSE;
+}
+
 static BOOL dsv_read_only(const D3dContext *c)
 {
   if (!c->dsv)
@@ -2489,17 +2560,26 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
     D3dVk *vk = &device->vk;
     if (!c->stages[D3D_VS].shader)
         return FALSE;
+    if (c->draw_hazards_clean && (c->vb_fresh || c->ib_fresh || c->stages_fresh) && !inputs_ready(c))
+        c->draw_hazards_clean = FALSE;
     if (__builtin_expect(
             c->rendering && c->cmd && c->draw_hazards_clean && !indirect &&
             !c->targets_dirty && !c->shaders_dirty && !c->compute_bound &&
             !c->state_dirty && !c->rs_dirty && !c->om_dirty &&
             !c->viewports_dirty && !c->vertex_input_dirty && !c->query_count &&
-            !c->xfb_active && !streams_out(c),
+            !c->xfb_active && !streams_out(c) &&
+            !(c->blend_dirty && dual_source(c) != c->bound_dual),
             1)) {
         VkCommandBuffer cmd = c->cmd->buffer;
         if (!emit_tables(c, cmd, FALSE))
             return FALSE;
+        if (c->blend_dirty) {
+            emit_blend(c, cmd);
+            c->blend_dirty = FALSE;
+        }
         emit_buffers(c, cmd);
+        if (c->vb_fresh || c->ib_fresh || c->stages_fresh)
+            mark_inputs(c);
         return TRUE;
     }
     begin_commands(c);
@@ -2580,7 +2660,8 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
     D3dShader *gs = c->stages[D3D_GS].shader;
     VkShaderEXT gs_shader = gs ? D3dShaderVariant(gs, input_primitive(c)) : VK_NULL_HANDLE;
     D3dShader *ps = c->stages[D3D_PS].shader;
-    VkShaderEXT ps_shader = !ps ? VK_NULL_HANDLE : dual_source(c) ? D3dShaderDual(ps) : ps->shader;
+    c->bound_dual = dual_source(c);
+    VkShaderEXT ps_shader = !ps ? VK_NULL_HANDLE : c->bound_dual ? D3dShaderDual(ps) : ps->shader;
     if (gs_shader != c->bound_gs || ps_shader != c->bound_ps)
         c->shaders_dirty = TRUE;
     if (c->shaders_dirty || c->compute_bound) {
@@ -2619,8 +2700,12 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
         c->rs_dirty = FALSE;
     }
     if (c->state_dirty || c->om_dirty) {
-        emit_output_merger(c, cmd);
+        emit_depth_stencil(c, cmd);
         c->om_dirty = FALSE;
+    }
+    if (c->state_dirty || c->blend_dirty) {
+        emit_blend(c, cmd);
+        c->blend_dirty = FALSE;
     }
     if (c->state_dirty || c->viewports_dirty) {
         UINT layers;
@@ -2645,27 +2730,21 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
       if (indirect)
         mark_read(c, indirect, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
       if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
-        for (UINT st = D3D_VS; st <= D3D_PS; st++) {
-          D3dStageState *s = &c->stages[st];
-          if (!s->shader)
-            continue;
-          VkPipelineStageFlags2 vkst = STAGE_VK[st];
-          UINT cb_mask = s->shader->info.direct_cb_mask;
-          while (cb_mask) {
-            UINT slot = (UINT)__builtin_ctz(cb_mask);
-            cb_mask &= cb_mask - 1;
-            mark_read(c, s->cb[slot], vkst);
-          }
-          for (UINT k = 0; k < s->shader->info.table_count; k++)
-            mark_read(c, s->table_resources[k], vkst);
-        }
+        for (UINT st = D3D_VS; st <= D3D_PS; st++)
+          mark_stage(c, st);
         if (writes_views(c))
           c->rp_wrote_uav = TRUE;
         if (so)
           c->rp_wrote_so = TRUE;
-        if (c->rendering && !indirect)
+        if (c->rendering && !indirect) {
           c->draw_hazards_clean = TRUE;
+          c->vb_fresh = c->stages_fresh = 0;
+          c->ib_fresh = FALSE;
+        }
       }
+    }
+    else {
+      mark_inputs(c);
     }
     return TRUE;
 }
@@ -2909,14 +2988,23 @@ static void STDMETHODCALLTYPE get_predication(ID3D11DeviceContext4 *iface, ID3D1
 static void STDMETHODCALLTYPE map_unmap(ID3D11DeviceContext4 *iface, ID3D11Resource *resource, UINT sub)
 {
     D3D_SYNC(impl(iface));
-    D3dCtxUnmap(impl(iface), resource, sub);
+    D3dResource *r = D3dResourceFrom(resource);
+    if (r && r->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
+        D3dCtxUnmap(impl(iface), resource, sub);
 }
 
 static HRESULT STDMETHODCALLTYPE map(ID3D11DeviceContext4 *iface, ID3D11Resource *resource, UINT sub,
                                      D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE *mapped)
 {
     D3D_SYNC(impl(iface));
-    return D3dCtxMap(impl(iface), resource, sub, type, flags, mapped);
+    D3dContext *c = impl(iface);
+    D3dResource *r = D3dResourceFrom(resource);
+    if (type == D3D11_MAP_WRITE_DISCARD && r && mapped && !sub && c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE &&
+        r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER && D3dBufferDiscardSlice(c->child.device, r)) {
+        *mapped = (D3D11_MAPPED_SUBRESOURCE){r->buf.mapped, r->buf.size, r->buf.size};
+        return S_OK;
+    }
+    return D3dCtxMap(c, resource, sub, type, flags, mapped);
 }
 
 static void STDMETHODCALLTYPE copy_subresource_region(ID3D11DeviceContext4 *iface, ID3D11Resource *dst,
@@ -3156,6 +3244,7 @@ static void clear_state(D3dContext *c)
             ref_view(c, &st->uav[i], nullptr);
         st->table_valid = FALSE;
     }
+    c->shader_stages = c->cb_stages = 0;
     ref_D3dInputLayout(c, &c->layout, nullptr);
     for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++) {
         ref_resource(&c->vb[i], nullptr);
@@ -3185,7 +3274,7 @@ static void clear_state(D3dContext *c)
     set_predication(&c->iface, nullptr, FALSE);
     c->outputs_dirty = TRUE;
     c->targets_dirty = c->shaders_dirty = c->ia_dirty = c->vertex_input_dirty = TRUE;
-    c->rs_dirty = c->om_dirty = c->viewports_dirty = TRUE;
+    c->rs_dirty = c->om_dirty = c->blend_dirty = c->viewports_dirty = TRUE;
     c->draw_hazards_clean = FALSE;
 }
 

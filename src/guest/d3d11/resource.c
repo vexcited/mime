@@ -109,7 +109,7 @@ BOOL D3dBufferDiscardCb(D3dDevice *device, D3dResource *r, BOOL *retired)
     r->buf.buffer = slice.buffer;
     r->buf.offset = slice.offset;
     r->buf.mapped = slice.mapped;
-    r->buf.version++;
+    D3dBufferMoved(device, r);
     return TRUE;
 }
 
@@ -170,7 +170,7 @@ BOOL D3dBufferRename(D3dDevice *device, D3dResource *r)
     r->buf.buffer = next.buffer;
     r->buf.offset = next.offset;
     r->buf.mapped = next.mapped;
-    r->buf.version++;
+    D3dBufferMoved(device, r);
     return TRUE;
 }
 

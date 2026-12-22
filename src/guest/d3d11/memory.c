@@ -512,27 +512,20 @@ BOOL D3dRingChunkAlloc(D3dRingChunk *chunk, VkDeviceSize size, VkDeviceSize alig
 
 /* ------------------------------------------------------------------ the constant buffer ring */
 
-#define CB_CHUNK_SIZE (4ull << 20)
 #define CB_WINDOW ((VkDeviceSize)D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16)
-#define CB_STEP 256
 /* each chunk takes an eighth of the uniform buffer heap in descriptors, so at most six. */
 #define CB_CHUNKS_MAX 6
-
-struct D3dCbChunk {
-    D3dCbChunk *next;
-    D3dAllocation alloc;
-    VkDeviceSize head;
-    UINT64 serial;
-    LONG pins;
-    UINT cbv_base;
-};
 
 static D3dCbChunk *cb_chunk(D3dDevice *device)
 {
     UINT64 completed = D3dCompleted(device);
     for (D3dCbChunk **link = &device->cb_chunks; *link; link = &(*link)->next) {
         D3dCbChunk *chunk = *link;
-        if (chunk->serial <= completed && !chunk->pins) {
+        AcquireSRWLockShared(&device->cb_lock);
+        LONG freed = chunk->freed;
+        UINT64 serial = D3D_MAX(chunk->serial, chunk->freed_serial);
+        ReleaseSRWLockShared(&device->cb_lock);
+        if (serial <= completed && chunk->pins == freed) {
             *link = chunk->next;
             chunk->next = nullptr;
             chunk->head = 0;
@@ -545,8 +538,8 @@ static D3dCbChunk *cb_chunk(D3dDevice *device)
     if (!chunk)
         return nullptr;
     /* an extra window past the last slice keeps every descriptor inside the buffer. */
-    UINT count = (UINT)(CB_CHUNK_SIZE / CB_STEP);
-    if (FAILED(D3dAllocBuffer(device, D3D_MEMORY_UPLOAD, CB_CHUNK_SIZE + CB_WINDOW, CB_STEP, &chunk->alloc))) {
+    UINT count = (UINT)(D3D_CB_CHUNK_SIZE / D3D_CB_STEP);
+    if (FAILED(D3dAllocBuffer(device, D3D_MEMORY_UPLOAD, D3D_CB_CHUNK_SIZE + CB_WINDOW, D3D_CB_STEP, &chunk->alloc))) {
         HeapFree(GetProcessHeap(), 0, chunk);
         return nullptr;
     }
@@ -556,61 +549,24 @@ static D3dCbChunk *cb_chunk(D3dDevice *device)
         HeapFree(GetProcessHeap(), 0, chunk);
         return nullptr;
     }
-    D3dHeapWriteBuffers(device, chunk->cbv_base, chunk->alloc.buffer, chunk->alloc.offset, CB_STEP, CB_WINDOW, count);
+    D3dHeapWriteBuffers(device, chunk->cbv_base, chunk->alloc.buffer, chunk->alloc.offset, D3D_CB_STEP, CB_WINDOW, count);
     device->cb_chunk_count++;
     return chunk;
 }
 
-BOOL D3dCbAlloc(D3dDevice *device, VkDeviceSize size, D3dCbSlice *out, BOOL *retired)
-{
-    *retired = FALSE;
-    if (size > CB_WINDOW)
-        return FALSE;
-    size = D3D_ALIGN(size, CB_STEP);
-    AcquireSRWLockExclusive(&device->cb_lock);
-    D3dCbChunk *chunk = device->cb_current;
-    if (!chunk || chunk->head + size > CB_CHUNK_SIZE) {
-        D3dCbChunk *next = cb_chunk(device);
-        if (!next) {
-            ReleaseSRWLockExclusive(&device->cb_lock);
-            return FALSE;
-        }
-        if (chunk) {
-            chunk->serial = D3D_MAX(chunk->serial, device->next_serial);
-            chunk->next = device->cb_chunks;
-            device->cb_chunks = chunk;
-            *retired = TRUE;
-        }
-        chunk = device->cb_current = next;
-    }
-    VkDeviceSize offset = chunk->head;
-    chunk->head += size;
-    chunk->pins++;
-    out->chunk = chunk;
-    out->buffer = chunk->alloc.buffer;
-    out->offset = chunk->alloc.offset + offset;
-    out->mapped = chunk->alloc.mapped + offset;
-    out->cbv = chunk->cbv_base + (UINT)(offset / CB_STEP);
-    ReleaseSRWLockExclusive(&device->cb_lock);
-    return TRUE;
-}
-
-/* allocates a fresh CB slice and unpins the previous chunk under one lock acquisition. */
+/* a fresh slice for the immediate context, which gives back the one it had. */
 BOOL D3dCbReplace(D3dDevice *device, D3dCbChunk *old_chunk, UINT64 old_serial, VkDeviceSize size, D3dCbSlice *out,
                   BOOL *retired)
 {
     *retired = FALSE;
     if (size > CB_WINDOW)
         return FALSE;
-    size = D3D_ALIGN(size, CB_STEP);
-    AcquireSRWLockExclusive(&device->cb_lock);
+    size = D3D_ALIGN(size, D3D_CB_STEP);
     D3dCbChunk *chunk = device->cb_current;
-    if (!chunk || chunk->head + size > CB_CHUNK_SIZE) {
+    if (!chunk || chunk->head + size > D3D_CB_CHUNK_SIZE) {
         D3dCbChunk *next = cb_chunk(device);
-        if (!next) {
-            ReleaseSRWLockExclusive(&device->cb_lock);
+        if (!next)
             return FALSE;
-        }
         if (chunk) {
             chunk->serial = D3D_MAX(chunk->serial, device->next_serial);
             chunk->next = device->cb_chunks;
@@ -630,19 +586,18 @@ BOOL D3dCbReplace(D3dDevice *device, D3dCbChunk *old_chunk, UINT64 old_serial, V
     out->buffer = chunk->alloc.buffer;
     out->offset = chunk->alloc.offset + offset;
     out->mapped = chunk->alloc.mapped + offset;
-    out->cbv = chunk->cbv_base + (UINT)(offset / CB_STEP);
-    ReleaseSRWLockExclusive(&device->cb_lock);
+    out->cbv = chunk->cbv_base + (UINT)(offset / D3D_CB_STEP);
     return TRUE;
 }
 
-/* the gpu may read the chunk until serial. */
+/* the gpu may read the chunk until serial. any thread may ask. */
 void D3dCbUnpin(D3dDevice *device, D3dCbChunk *chunk, UINT64 serial)
 {
     if (!chunk)
         return;
     AcquireSRWLockExclusive(&device->cb_lock);
-    chunk->serial = D3D_MAX(chunk->serial, serial);
-    chunk->pins--;
+    chunk->freed_serial = D3D_MAX(chunk->freed_serial, serial);
+    chunk->freed++;
     ReleaseSRWLockExclusive(&device->cb_lock);
 }
 

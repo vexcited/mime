@@ -322,6 +322,9 @@ struct D3dResource {
     UINT eviction_priority;
     /* the submission after which the gpu no longer reads or writes it. */
     UINT64 last_use;
+    /* the stages the immediate context has reads of it noted for, while its hazard_epoch is this one. */
+    UINT64 read_epoch;
+    VkPipelineStageFlags2 read_stages;
     /* unique monotonic id, so context hazard tables never hold dangling pointers. */
     UINT64 id;
     /* the last recording command list to note its use, so each list notes it once. */
@@ -335,6 +338,8 @@ struct D3dResource {
         BYTE *mapped;
         /* changes with each rename, so contexts rebind. */
         UINT version;
+        /* a binding table named it. */
+        BOOL in_table;
         /* ranges left behind by renames, for reuse. */
         void *spares;
         /* uniform buffer descriptor of the whole current range, made on first bind. */
@@ -735,11 +740,13 @@ struct D3dDevice {
     D3dRingChunk *ring_chunks;
     D3dRingChunk *ring_current;
 
-    /* where dynamic constant buffers go when discarded. */
+    /* where dynamic constant buffers go when discarded. the lock is for what other threads give back. */
     SRWLOCK cb_lock;
     D3dCbChunk *cb_chunks;
     D3dCbChunk *cb_current;
     UINT cb_chunk_count;
+    /* renames of buffers that tables name. */
+    UINT table_moves;
 
     D3dHeap heap;
     VkDescriptorSetLayout heap_layout;
@@ -864,11 +871,58 @@ typedef struct D3dCbSlice {
     BYTE *mapped;
     UINT cbv;
 } D3dCbSlice;
+
+/*
+ * the immediate context takes slices and gives most of them back, without the lock. what other threads give back
+ * is counted apart, so one count alone may be below zero.
+ */
+struct D3dCbChunk {
+    D3dCbChunk *next;
+    D3dAllocation alloc;
+    VkDeviceSize head;
+    UINT64 serial;
+    LONG pins;
+    UINT cbv_base;
+    UINT64 freed_serial;
+    LONG freed;
+};
+
+#define D3D_CB_CHUNK_SIZE (4ull << 20)
+#define D3D_CB_STEP 256
+
 /* *retired says the previous chunk was retired, and the caller must submit. */
-BOOL D3dCbAlloc(D3dDevice *device, VkDeviceSize size, D3dCbSlice *out, BOOL *retired);
 BOOL D3dCbReplace(D3dDevice *device, D3dCbChunk *old_chunk, UINT64 old_serial, VkDeviceSize size, D3dCbSlice *out,
                   BOOL *retired);
 void D3dCbUnpin(D3dDevice *device, D3dCbChunk *chunk, UINT64 serial);
+
+/* a new range for the buffer: contexts rebind it, tables that name it are stale. */
+static inline void D3dBufferMoved(D3dDevice *device, D3dResource *r)
+{
+    r->buf.version++;
+    if (r->buf.in_table)
+        __atomic_fetch_add(&device->table_moves, 1, __ATOMIC_RELAXED);
+}
+
+/* the discard of a buffer that has a slice, while the chunk has another. */
+static inline BOOL D3dBufferDiscardSlice(D3dDevice *device, D3dResource *r)
+{
+    D3dCbChunk *old = r->buf.cb_chunk, *chunk = device->cb_current;
+    VkDeviceSize size = D3D_ALIGN(r->buf.size, D3D_CB_STEP);
+    if (!old || chunk->head + size > D3D_CB_CHUNK_SIZE)
+        return FALSE;
+    VkDeviceSize offset = chunk->head;
+    chunk->head = offset + size;
+    chunk->pins++;
+    old->serial = D3D_MAX(old->serial, D3D_MAX(r->last_use, device->next_serial));
+    old->pins--;
+    r->buf.cb_chunk = chunk;
+    r->buf.cb_cbv = chunk->cbv_base + (UINT)(offset / D3D_CB_STEP);
+    r->buf.buffer = chunk->alloc.buffer;
+    r->buf.offset = chunk->alloc.offset + offset;
+    r->buf.mapped = chunk->alloc.mapped + offset;
+    D3dBufferMoved(device, r);
+    return TRUE;
+}
 
 /* for CheckFormatSupport. */
 UINT D3dFormatSupport(D3dDevice *device, DXGI_FORMAT format, UINT *support2);
@@ -888,6 +942,7 @@ typedef struct D3dStageState {
     UINT table_versions[DXBC_TABLE_DWORDS];
     /* the submission or command list the table's resources were last marked used for. */
     UINT64 table_epoch;
+    UINT table_moves;
     D3dResource *cb[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
     UINT cb_first[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
     UINT cb_count[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
@@ -933,8 +988,14 @@ struct D3dContext {
     UINT hazard_count;
     UINT hazard_write_count;
     UINT64 hazard_oldest_serial;
+    /* goes up when a write is noted or the table changes otherwise. */
+    UINT64 hazard_epoch;
+    UINT64 hazard_serial;
     BOOL touched_shared;
+    /* the inputs of draws are looked at, but for those bound since. */
     BOOL draw_hazards_clean;
+    UINT vb_fresh, stages_fresh;
+    BOOL ib_fresh;
     BOOL rp_dsv_store;
     BOOL rp_wrote_uav;
     BOOL rp_wrote_so;
@@ -968,6 +1029,9 @@ struct D3dContext {
     BOOL compute_bound;
     /* the bound shaders, to avoid redundant binds. */
     VkShaderEXT bound_gs, bound_ps, bound_cs;
+    BOOL bound_dual;
+    /* the stages with a shader, and those with constant buffers of their own binding. */
+    UINT shader_stages, cb_stages;
     BOOL xfb_active;
     UINT render_samples;
     UINT render_color_count;
@@ -1005,7 +1069,7 @@ struct D3dContext {
     D3dView *dsv;
     D3dView *om_uav[D3D11_1_UAV_SLOT_COUNT];
     UINT om_uav_start;
-    BOOL targets_dirty, rs_dirty, om_dirty, viewports_dirty;
+    BOOL targets_dirty, rs_dirty, om_dirty, blend_dirty, viewports_dirty;
     /* every resource bound for output, to check inputs against. */
     D3dResource *outputs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT + 1 + 2 * D3D11_1_UAV_SLOT_COUNT +
                          D3D11_SO_BUFFER_SLOT_COUNT];
