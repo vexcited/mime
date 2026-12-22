@@ -74,13 +74,14 @@ UINT D9RenderStateGroups(D3DRENDERSTATETYPE state)
     case D3DRS_SRCBLENDALPHA:
     case D3DRS_DESTBLENDALPHA:
     case D3DRS_BLENDOPALPHA:
+    case D3DRS_BLENDFACTOR:
+    case D3DRS_MULTISAMPLEMASK:
+        return D9_STATES_BLEND;
     case D3DRS_COLORWRITEENABLE:
     case D3DRS_COLORWRITEENABLE1:
     case D3DRS_COLORWRITEENABLE2:
     case D3DRS_COLORWRITEENABLE3:
-    case D3DRS_BLENDFACTOR:
-    case D3DRS_MULTISAMPLEMASK:
-        return D9_STATES_BLEND;
+        return D9_STATES_BLEND | D9_STATES_SETUP;
     case D3DRS_ZENABLE:
     case D3DRS_ZWRITEENABLE:
     case D3DRS_ZFUNC:
@@ -114,9 +115,9 @@ UINT D9RenderStateGroups(D3DRENDERSTATETYPE state)
     case D3DRS_FOGSTART:
     case D3DRS_FOGEND:
     case D3DRS_FOGDENSITY:
-        return D9_STATES_INTERNAL;
+        return D9_STATES_INTERNAL | D9_STATES_SETUP;
     default:
-        return 0;
+        return D9_STATES_SETUP;
     }
 }
 
@@ -588,8 +589,42 @@ static void ps_key(D9Device *d, D9Shader *shader, D3DPRIMITIVETYPE type, const D
     key->point_sprite = type == D3DPT_POINTLIST && rs[D3DRS_POINTSPRITEENABLE];
 }
 
-/* FALSE when the draw cannot be made. */
-static BOOL prepare(D9Device *d, D3DPRIMITIVETYPE type)
+static void bind_states(D9Device *d)
+{
+    ID3D11DeviceContext1 *ctx = d->context;
+    if (d->state_groups & D9_STATES_BLEND) {
+        D3DCOLOR f = d->render_states[D3DRS_BLENDFACTOR];
+        FLOAT factor[4] = {((f >> 16) & 0xFF) / 255.0f, ((f >> 8) & 0xFF) / 255.0f, (f & 0xFF) / 255.0f,
+                           (f >> 24) / 255.0f};
+        ID3D11BlendState *blend = blend_state(d);
+        if (blend != d->bound_blend || f != d->bound_blend_factor ||
+            d->render_states[D3DRS_MULTISAMPLEMASK] != d->bound_sample_mask) {
+            ctx->lpVtbl->OMSetBlendState(ctx, blend, factor, d->render_states[D3DRS_MULTISAMPLEMASK]);
+            d->bound_blend = blend;
+            d->bound_blend_factor = f;
+            d->bound_sample_mask = d->render_states[D3DRS_MULTISAMPLEMASK];
+        }
+    }
+    if (d->state_groups & D9_STATES_DEPTH) {
+        ID3D11DepthStencilState *depth = depth_state(d);
+        if (depth != d->bound_depth || (d->render_states[D3DRS_STENCILREF] & 0xFF) != d->bound_stencil_ref) {
+            ctx->lpVtbl->OMSetDepthStencilState(ctx, depth, d->render_states[D3DRS_STENCILREF] & 0xFF);
+            d->bound_depth = depth;
+            d->bound_stencil_ref = d->render_states[D3DRS_STENCILREF] & 0xFF;
+        }
+    }
+    if (d->state_groups & D9_STATES_RASTER) {
+        ID3D11RasterizerState *raster = raster_state(d);
+        if (raster != d->bound_raster) {
+            ctx->lpVtbl->RSSetState(ctx, raster);
+            d->bound_raster = raster;
+        }
+    }
+    d->state_groups = 0;
+}
+
+/* Everything but the buffers and the constants. */
+static BOOL set_up(D9Device *d, D3DPRIMITIVETYPE type)
 {
     ID3D11DeviceContext1 *ctx = d->context;
     if (!d->decl)
@@ -608,7 +643,7 @@ static BOOL prepare(D9Device *d, D3DPRIMITIVETYPE type)
     }
     if (!vs_shader || !ps_shader)
         return FALSE;
-    if ((vs_shader->ff || ps_shader->ff) && (d->ff_dirty || d->states_dirty || d->viewport_dirty)) {
+    if ((vs_shader->ff || ps_shader->ff) && (d->ff_dirty || (d->state_groups & D9_STATES_SETUP) || d->viewport_dirty)) {
         D9UpdateFFConstants(d);
         if (vs_shader->ff)
             d->vs_consts_dirty = TRUE;
@@ -655,30 +690,6 @@ static BOOL prepare(D9Device *d, D3DPRIMITIVETYPE type)
         ctx->lpVtbl->IASetPrimitiveTopology(ctx, topo);
         d->bound_topology = topo;
     }
-    if (d->streams_dirty) {
-        for (UINT i = 0; i < D9_MAX_STREAMS; i++) {
-            if (!(d->streams_dirty & (1u << i)))
-                continue;
-            D9Buffer *b = d->streams[i].buffer;
-            ID3D11Buffer *buffer = b ? b->buffer : nullptr;
-            UINT stride = d->streams[i].stride, offset = d->streams[i].offset;
-            ctx->lpVtbl->IASetVertexBuffers(ctx, i, 1, &buffer, &stride, &offset);
-        }
-        d->streams_dirty = 0;
-    }
-    for (UINT i = 0; i < D9_MAX_STREAMS; i++)
-        if (d->streams[i].buffer)
-            d->streams[i].buffer->used = TRUE;
-    if (d->indices_dirty) {
-        D9Buffer *b = d->indices;
-        ctx->lpVtbl->IASetIndexBuffer(ctx, b ? b->buffer : nullptr,
-                                      b && b->base.d3d_format == D3DFMT_INDEX32 ? DXGI_FORMAT_R32_UINT
-                                                                                 : DXGI_FORMAT_R16_UINT,
-                                      0);
-        d->indices_dirty = FALSE;
-    }
-    if (d->indices)
-        d->indices->used = TRUE;
     /*
      * the srgb view of the targets only matters to a draw that writes color: one that writes none, as a depth pass
      * does, leaves the views as they are, which spares the render pass that a change of them ends.
@@ -697,14 +708,6 @@ static BOOL prepare(D9Device *d, D3DPRIMITIVETYPE type)
         bind_viewport(d);
         d->internal_dirty = TRUE;
     }
-    if (d->vs_consts_dirty) {
-        upload_constants(d, FALSE, vs->info, vs_shader->ff);
-        d->vs_consts_dirty = FALSE;
-    }
-    if (d->ps_consts_dirty) {
-        upload_constants(d, TRUE, ps->info, ps_shader->ff);
-        d->ps_consts_dirty = FALSE;
-    }
     if ((d->state_groups & D9_STATES_INTERNAL) || d->internal_dirty || d->ff_dirty || vs_shader->ff != d->bound_vs_ff) {
         upload_internal(d, FALSE, vs_shader->ff);
         upload_internal(d, TRUE, FALSE);
@@ -712,38 +715,60 @@ static BOOL prepare(D9Device *d, D3DPRIMITIVETYPE type)
         d->internal_dirty = FALSE;
         d->ff_dirty = FALSE;
     }
-    if (d->state_groups & D9_STATES_BLEND) {
-        D3DCOLOR f = d->render_states[D3DRS_BLENDFACTOR];
-        FLOAT factor[4] = {((f >> 16) & 0xFF) / 255.0f, ((f >> 8) & 0xFF) / 255.0f, (f & 0xFF) / 255.0f,
-                           (f >> 24) / 255.0f};
-        ID3D11BlendState *blend = blend_state(d);
-        if (blend != d->bound_blend || f != d->bound_blend_factor ||
-            d->render_states[D3DRS_MULTISAMPLEMASK] != d->bound_sample_mask) {
-            ctx->lpVtbl->OMSetBlendState(ctx, blend, factor, d->render_states[D3DRS_MULTISAMPLEMASK]);
-            d->bound_blend = blend;
-            d->bound_blend_factor = f;
-            d->bound_sample_mask = d->render_states[D3DRS_MULTISAMPLEMASK];
-        }
-    }
-    if (d->state_groups & D9_STATES_DEPTH) {
-        ID3D11DepthStencilState *depth = depth_state(d);
-        if (depth != d->bound_depth || (d->render_states[D3DRS_STENCILREF] & 0xFF) != d->bound_stencil_ref) {
-            ctx->lpVtbl->OMSetDepthStencilState(ctx, depth, d->render_states[D3DRS_STENCILREF] & 0xFF);
-            d->bound_depth = depth;
-            d->bound_stencil_ref = d->render_states[D3DRS_STENCILREF] & 0xFF;
-        }
-    }
-    if (d->state_groups & D9_STATES_RASTER) {
-        ID3D11RasterizerState *raster = raster_state(d);
-        if (raster != d->bound_raster) {
-            ctx->lpVtbl->RSSetState(ctx, raster);
-            d->bound_raster = raster;
-        }
-    }
-    d->state_groups = 0;
-    d->states_dirty = FALSE;
+    bind_states(d);
+    d->bound_ps_ff = ps_shader->ff;
     bind_textures(d, ps, vs);
+    d->state_groups = 0;
+    d->setup_dirty = FALSE;
+    d->setup_type = type;
     return TRUE;
+}
+
+static void bind_buffers(D9Device *d)
+{
+  ID3D11DeviceContext1 *ctx = d->context;
+  for (UINT m = d->streams_dirty & ((1u << D9_MAX_STREAMS) - 1); m; m &= m - 1) {
+    UINT i = (UINT)__builtin_ctz(m), stride = d->streams[i].stride, offset = d->streams[i].offset;
+    D9Buffer *b = d->streams[i].buffer;
+    ID3D11Buffer *buffer = b ? b->buffer : nullptr;
+    ctx->lpVtbl->IASetVertexBuffers(ctx, i, 1, &buffer, &stride, &offset);
+  }
+  d->streams_dirty = 0;
+  for (UINT m = d->streams_bound; m; m &= m - 1)
+    d->streams[__builtin_ctz(m)].buffer->used = TRUE;
+
+  D9Buffer *b = d->indices;
+  if (d->indices_dirty) {
+    BOOL wide = b && b->base.d3d_format == D3DFMT_INDEX32;
+    ctx->lpVtbl->IASetIndexBuffer(ctx, b ? b->buffer : nullptr, wide ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
+    d->indices_dirty = FALSE;
+  }
+  if (b)
+    b->used = TRUE;
+}
+
+/* FALSE when the draw cannot be made. */
+static BOOL prepare(D9Device *d, D3DPRIMITIVETYPE type)
+{
+  if (d->setup_dirty || type != d->setup_type || (d->state_groups & D9_STATES_SETUP) || d->ff_dirty ||
+      d->targets_dirty || d->viewport_dirty || d->internal_dirty) {
+    d->setup_dirty = TRUE;
+    if (!set_up(d, type))
+      return FALSE;
+  }
+  else if (d->state_groups) {
+    bind_states(d);
+  }
+  bind_buffers(d);
+  if (d->vs_consts_dirty) {
+    upload_constants(d, FALSE, d->bound_vs->info, d->bound_vs_ff);
+    d->vs_consts_dirty = FALSE;
+  }
+  if (d->ps_consts_dirty) {
+    upload_constants(d, TRUE, d->bound_ps->info, d->bound_ps_ff);
+    d->ps_consts_dirty = FALSE;
+  }
+  return TRUE;
 }
 
 BOOL D9PrepareDraw(D9Device *d, D3DPRIMITIVETYPE type) { return prepare(d, type); }
@@ -901,6 +926,7 @@ void D9ResetBindings(D9Device *d)
 {
     d->bound_vs = d->bound_ps = nullptr;
     d->bound_layout = nullptr;
+    d->setup_dirty = TRUE;
     d->bound_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     d->bound_blend = nullptr;
     d->bound_depth = nullptr;
@@ -912,7 +938,6 @@ void D9ResetBindings(D9Device *d)
     d->indices_dirty = TRUE;
     d->targets_dirty = TRUE;
     d->viewport_dirty = TRUE;
-    d->states_dirty = TRUE;
     d->state_groups = D9_STATES_ALL;
     d->internal_dirty = TRUE;
     d->vs_consts_dirty = d->ps_consts_dirty = TRUE;

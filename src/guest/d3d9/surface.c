@@ -362,8 +362,10 @@ HRESULT D9SurfaceUnlock(D9Surface *s)
         D9SurfaceUpload(s, &s->memory->lock_rect);
         s->memory_valid = TRUE;
     }
-    if (s->container && !(s->memory->lock_flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE)))
+    if (s->container && !(s->memory->lock_flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE))) {
         s->container->autogen_dirty = TRUE;
+        s->base.device->setup_dirty = TRUE;
+    }
     return D3D_OK;
 }
 

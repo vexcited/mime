@@ -248,12 +248,13 @@ typedef struct D9Ring {
     UINT size, used;
 } D9Ring;
 
-/* render state groups, so draws rebuild only the state objects that changed. */
+/* render state groups, so draws rebuild only the state objects that changed. SETUP is all the rest a draw sets up. */
 #define D9_STATES_BLEND 1u
 #define D9_STATES_DEPTH 2u
 #define D9_STATES_RASTER 4u
 #define D9_STATES_INTERNAL 8u
-#define D9_STATES_ALL 15u
+#define D9_STATES_SETUP 16u
+#define D9_STATES_ALL 31u
 UINT D9RenderStateGroups(D3DRENDERSTATETYPE state);
 
 typedef struct D9StateEntry {
@@ -319,11 +320,14 @@ struct D9Device {
     float ps_f[D9_PS_CONSTANTS][4];
     int ps_i[16][4];
     BOOL ps_b[16];
-    BOOL targets_dirty, viewport_dirty, states_dirty, ff_dirty, vs_consts_dirty, ps_consts_dirty;
+    BOOL targets_dirty, viewport_dirty, ff_dirty, vs_consts_dirty, ps_consts_dirty;
     /* D9_STATES_* groups changed since the last draw. */
     UINT state_groups;
-    UINT samplers_dirty, textures_dirty, streams_dirty;
+    UINT streams_dirty, streams_bound;
     BOOL indices_dirty;
+    /* shaders, their layout, textures or samplers changed since the last draw, which was of setup_type. */
+    BOOL setup_dirty;
+    D3DPRIMITIVETYPE setup_type;
     HCURSOR cursor;
     BOOL cursor_shown;
 
@@ -349,7 +353,7 @@ struct D9Device {
     D3D11_PRIMITIVE_TOPOLOGY bound_topology;
     ID3D11ShaderResourceView *bound_srvs[D9_MAX_SAMPLERS];
     ID3D11SamplerState *bound_samplers[D9_MAX_SAMPLERS];
-    BOOL bound_srgb, bound_vs_ff;
+    BOOL bound_srgb, bound_vs_ff, bound_ps_ff;
     ID3D11BlendState *bound_blend;
     ID3D11DepthStencilState *bound_depth;
     ID3D11RasterizerState *bound_raster;

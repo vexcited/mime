@@ -150,6 +150,7 @@ void D9DeviceSetStream(D9Device *d, UINT stream, D9Buffer *b, UINT offset, UINT 
     d->streams[stream].offset = b ? offset : 0;
     d->streams[stream].stride = b ? stride : 0;
     d->streams_dirty |= 1u << stream;
+    d->streams_bound = (d->streams_bound & ~(1u << stream)) | (UINT)!!b << stream;
 }
 
 void D9DeviceSetIndices(D9Device *d, D9Buffer *b)
@@ -192,8 +193,9 @@ static void unbind_resources(D9Device *d)
         d->stream_freq[i] = 1;
     }
     set_buffer(&d->indices, nullptr);
-    d->textures_dirty = ~0u;
+    d->setup_dirty = TRUE;
     d->streams_dirty = ~0u;
+    d->streams_bound = 0;
     d->indices_dirty = TRUE;
 }
 
@@ -1319,7 +1321,6 @@ static HRESULT STDMETHODCALLTYPE device_set_render_state(IDirect3DDevice9Ex *ifa
     D9Lock(d);
     if (d->render_states[state] != value) {
         d->render_states[state] = value;
-        d->states_dirty = TRUE;
         d->state_groups |= D9RenderStateGroups(state);
     }
     D9Unlock(d);
@@ -1440,7 +1441,7 @@ static HRESULT STDMETHODCALLTYPE device_set_texture(IDirect3DDevice9Ex *iface, D
     }
     if (d->textures[slot] != t) {
         set_texture(&d->textures[slot], t);
-        d->textures_dirty |= 1u << slot;
+        d->setup_dirty = TRUE;
     }
     D9Unlock(d);
     return D3D_OK;
@@ -1500,7 +1501,7 @@ static HRESULT STDMETHODCALLTYPE device_set_sampler_state(IDirect3DDevice9Ex *if
     D9Lock(d);
     if (d->sampler_states[slot][type] != value) {
         d->sampler_states[slot][type] = value;
-        d->samplers_dirty |= 1u << slot;
+        d->setup_dirty = TRUE;
     }
     D9Unlock(d);
     return D3D_OK;
@@ -1679,6 +1680,7 @@ static HRESULT STDMETHODCALLTYPE device_set_vertex_declaration(IDirect3DDevice9E
         return D3D_OK;
     }
     set_decl(&d->decl, D9VertexDeclFrom(declaration));
+    d->setup_dirty = TRUE;
     D9Unlock(d);
     return D3D_OK;
 }
@@ -1727,8 +1729,10 @@ static HRESULT STDMETHODCALLTYPE device_set_fvf(IDirect3DDevice9Ex *iface, DWORD
     }
     if (v && d->recording)
         D9RecordDecl(d->recording, v);
-    else if (v)
+    else if (v) {
         set_decl(&d->decl, v);
+        d->setup_dirty = TRUE;
+    }
     D9Unlock(d);
     return hr;
 }
@@ -1773,6 +1777,7 @@ static HRESULT STDMETHODCALLTYPE device_set_vertex_shader(IDirect3DDevice9Ex *if
         return D3D_OK;
     }
     set_shader(&d->vs, s);
+    d->setup_dirty = TRUE;
     d->vs_consts_dirty = TRUE;
     D9Unlock(d);
     return D3D_OK;
@@ -1903,6 +1908,7 @@ static HRESULT STDMETHODCALLTYPE device_set_stream_source_freq(IDirect3DDevice9E
         return D3D_OK;
     }
     d->stream_freq[stream] = setting;
+    d->setup_dirty = TRUE;
     return D3D_OK;
 }
 
@@ -1963,6 +1969,7 @@ static HRESULT STDMETHODCALLTYPE device_set_pixel_shader(IDirect3DDevice9Ex *ifa
         return D3D_OK;
     }
     set_shader(&d->ps, s);
+    d->setup_dirty = TRUE;
     d->ps_consts_dirty = TRUE;
     D9Unlock(d);
     return D3D_OK;

@@ -183,7 +183,7 @@ static DWORD STDMETHODCALLTYPE texture_set_lod(IDirect3DBaseTexture9 *iface, DWO
     if (lod != t->lod) {
         t->lod = lod;
         drop_views(t);
-        t->base.device->textures_dirty = ~0u;
+        t->base.device->setup_dirty = TRUE;
     }
     D9Unlock(t->base.device);
     return old;
@@ -757,6 +757,7 @@ HRESULT D9UpdateTexture(D9Device *device, D9Texture *s, D9Texture *t)
             *saved = keep;
         }
     t->autogen_dirty = TRUE;
+    t->base.device->setup_dirty = TRUE;
     return D3D_OK;
 }
 
