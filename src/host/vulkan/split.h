@@ -37,6 +37,7 @@ typedef struct MvkBufferPool {
   MvkStreamStatus status;
   uint64_t submitted; /* the ticket of its last submit, see submit.h. */
   struct MvkPiece *pieces; /* what the host split its commands into. */
+  size_t bytes, last_bytes; /* of its stream, and of the one before. */
 } MvkBufferPool;
 
 void mvk_run_stream(MvkStreamState *st, const MvkStreamPart *part);

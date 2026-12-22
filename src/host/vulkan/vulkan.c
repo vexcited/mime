@@ -2861,6 +2861,7 @@ typedef struct MvkRecord {
 } MvkRecord;
 
 #define RECORD_ASIDE_MIN 4096u
+#define SPLIT_MIN 65536u /* shorter ones record faster in one go. */
 #define RECORD_FREE_MAX 32u
 #define RECORD_STREAM_CACHE_MAX (4u << 20)
 
@@ -3221,7 +3222,11 @@ static void record(MvkCall *call)
   if (!(flags & MVK_RECORD_CONTINUE_BIT)) {
     mvk_submit_wait(c, entry->secondary ? ~0ull : entry->submitted);
     mvk_split_release(c, entry);
+    entry->bytes = 0;
   }
+  entry->bytes += total;
+  if (!(flags & MVK_RECORD_MORE_BIT))
+    entry->last_bytes = entry->bytes;
   MvkRecord *rec = nullptr;
   /* Consecutive segments from a single recorder share a command pool.
    * Handing each to a separate worker only adds waits. */
@@ -3261,6 +3266,7 @@ static void record(MvkCall *call)
     /* the host is behind with a stream that comes in segments. */
     if (mvk_split_active(c, entry) ||
         (flags == MVK_RECORD_MORE_BIT && !parallel &&
+         (!entry->last_bytes || entry->last_bytes > SPLIT_MIN) &&
          mvk_split_begin(c, entry, &info))) {
       mvk_split_segment(c, entry, view, direct ? slot : nullptr, serial,
                         flags, call->more);
