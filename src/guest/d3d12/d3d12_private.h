@@ -273,6 +273,8 @@ struct D12Heap {
     BOOL internal;
     /* in system memory, since video memory had no room for it. */
     BOOL demoted;
+    /* an upload heap in video memory the cpu maps. */
+    BOOL local;
     /* over memory that denies buffers, to clear it when the heap is made. */
     VkBuffer zero_buffer;
     struct D12Heap *next;
@@ -306,7 +308,7 @@ D12Heap *D12HeapFrom(ID3D12Heap *iface);
 typedef struct D12Allocation {
     D12Heap *heap;
     UINT64 offset, size;
-    BOOL fresh; /* never used before, so mapped memory is still zero from the driver. */
+    BOOL fresh; /* mapped memory that is still zero from the driver. */
 } D12Allocation;
 
 HRESULT D12Alloc(D12Device *device, D12MemoryKind kind, UINT type_bits, UINT64 size, UINT64 align, BOOL image,
@@ -1123,6 +1125,8 @@ struct D12Device {
     SRWLOCK memory_lock;
     D12Heap *internal_heaps;
     UINT buffer_types[D12_MEMORY_KINDS];
+    UINT buffer_bits; /* the memory types a buffer of any use may have. */
+    UINT64 local_upload; /* bytes of video memory in upload heaps. */
     SRWLOCK address_lock;
     D12Heap **address_heaps;
     UINT address_count, address_capacity;

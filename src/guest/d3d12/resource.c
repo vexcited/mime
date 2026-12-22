@@ -18,7 +18,8 @@ static int pick_type(D12Device *device, D12MemoryKind kind, UINT allowed)
 {
     static const VkMemoryPropertyFlags wanted[D12_MEMORY_KINDS][3] = {
         [D12_MEMORY_DEVICE] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, 0},
-        [D12_MEMORY_UPLOAD] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, 0},
+        [D12_MEMORY_UPLOAD] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0},
         [D12_MEMORY_READBACK] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0},
@@ -26,7 +27,9 @@ static int pick_type(D12Device *device, D12MemoryKind kind, UINT allowed)
     for (UINT w = 0; w < 3 && wanted[kind][w]; w++)
         for (UINT i = 0; i < device->memory.memoryTypeCount; i++) {
             VkMemoryPropertyFlags flags = device->memory.memoryTypes[i].propertyFlags;
-            /* upload memory is better kept out of video memory the cpu cannot see. */
+            /* video memory goes to upload heaps by a budget, see local_upload. */
+            if (kind == D12_MEMORY_UPLOAD && !w && (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                continue;
             if ((allowed & (1u << i)) && (flags & wanted[kind][w]) == wanted[kind][w])
                 return (int)i;
         }
@@ -52,6 +55,31 @@ static int system_type(D12Device *device, UINT allowed)
             break;
     }
     return found;
+}
+
+/*
+ * takes room for an upload heap in video memory the cpu maps, where the gpu
+ * reads constants and vertices without crossing the bus. a sixteenth of it at
+ * most, as programs also keep their textures' upload copies in such heaps.
+ */
+static int local_upload(D12Device *device, UINT allowed, UINT64 size)
+{
+  const VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  if (device->properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+    return -1;
+
+  for (UINT i = 0; i < device->memory.memoryTypeCount; i++) {
+    const VkMemoryType *t = &device->memory.memoryTypes[i];
+    if (!(allowed & (1u << i)) || (t->propertyFlags & wanted) != wanted)
+      continue;
+    UINT64 most = device->memory.memoryHeaps[t->heapIndex].size / 16;
+    if (__atomic_add_fetch(&device->local_upload, size, __ATOMIC_RELAXED) <= most)
+      return (int)i;
+    __atomic_sub_fetch(&device->local_upload, size, __ATOMIC_RELAXED);
+    return -1;
+  }
+  return -1;
 }
 
 /* custom heaps go by their cpu page property. */
@@ -188,6 +216,8 @@ static void heap_destroy(D12Heap *heap)
     }
     D12Defer(device, VK_OBJECT_TYPE_BUFFER, (UINT64)heap->zero_buffer);
     D12Defer(device, VK_OBJECT_TYPE_DEVICE_MEMORY, (UINT64)heap->memory);
+    if (heap->local)
+        __atomic_sub_fetch(&device->local_upload, heap->desc.SizeInBytes, __ATOMIC_RELAXED);
     HeapFree(GetProcessHeap(), 0, heap->free);
 }
 
@@ -287,6 +317,7 @@ static HRESULT heap_init(D12Device *device, D12Heap *heap, D12MemoryKind kind, i
         vk->vkGetBufferMemoryRequirements(vk->device, probe, &req);
         vk->vkDestroyBuffer(vk->device, probe, nullptr);
         allowed &= req.memoryTypeBits;
+        device->buffer_bits = req.memoryTypeBits;
         type = device->buffer_types[kind] != ~0u ? (int)device->buffer_types[kind] : pick_type(device, kind, req.memoryTypeBits);
         if (type < 0)
             return E_OUTOFMEMORY;
@@ -297,8 +328,18 @@ static HRESULT heap_init(D12Device *device, D12Heap *heap, D12MemoryKind kind, i
     flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo alloc = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
     alloc.allocationSize = heap->desc.SizeInBytes;
+    UINT mapped = heap->desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS ? allowed : allowed & device->buffer_bits;
+    int local = kind == D12_MEMORY_UPLOAD ? local_upload(device, mapped, heap->desc.SizeInBytes) : -1;
+    if (local >= 0) {
+      alloc.memoryTypeIndex = (UINT)local;
+      heap->local = vk->vkAllocateMemory(vk->device, &alloc, nullptr, &heap->memory) == VK_SUCCESS;
+      if (heap->local)
+        heap->type = (UINT)local;
+      else
+        __atomic_sub_fetch(&device->local_upload, heap->desc.SizeInBytes, __ATOMIC_RELAXED);
+    }
     alloc.memoryTypeIndex = type;
-    if (vk->vkAllocateMemory(vk->device, &alloc, nullptr, &heap->memory) != VK_SUCCESS) {
+    if (!heap->local && vk->vkAllocateMemory(vk->device, &alloc, nullptr, &heap->memory) != VK_SUCCESS) {
         int system = demote && kind == D12_MEMORY_DEVICE ? system_type(device, allowed) : -1;
         alloc.memoryTypeIndex = (UINT)system;
         if (system < 0 || vk->vkAllocateMemory(vk->device, &alloc, nullptr, &heap->memory) != VK_SUCCESS)
@@ -355,12 +396,14 @@ static HRESULT heap_create(D12Device *device, const D3D12_HEAP_DESC *desc, BOOL 
 
 /*
  * a new heap starts zeroed, and windows' drivers clear it even when the program says it need not be: programs read
- * what they never wrote there, and memory the driver hands out again holds what was there before. memory the cpu
- * maps is new pages already, the rest is cleared by the device's own commands before any queue uses the heap.
+ * what they never wrote there, and memory the driver hands out again holds what was there before. system memory the
+ * cpu maps is new pages already, the rest is cleared by the device's own commands before any queue uses the heap.
  */
 static void zero_heap(D12Device *device, D12Heap *heap)
 {
     D12Vk *vk = &device->vk;
+    if (heap->local)
+        memset(heap->mapped, 0, (SIZE_T)heap->desc.SizeInBytes);
     if (heap->mapped)
         return;
     VkBuffer buffer = heap->buffer;
@@ -470,7 +513,7 @@ static BOOL take_internal(D12Device *device, D12MemoryKind kind, UINT type_bits,
             continue;
         UINT64 offset;
         if (take_range(heap, size, align, &offset)) {
-            *out = (D12Allocation){heap, offset, size, offset >= heap->handed_out};
+            *out = (D12Allocation){heap, offset, size, !heap->local && offset >= heap->handed_out};
             heap->handed_out = D12_MAX(heap->handed_out, offset + size);
             return TRUE;
         }
@@ -519,7 +562,7 @@ HRESULT D12Alloc(D12Device *device, D12MemoryKind kind, UINT type_bits, UINT64 s
     device->internal_heaps = heap;
     UINT64 offset = 0;
     take_range(heap, size, align, &offset);
-    *out = (D12Allocation){heap, offset, size, offset >= heap->handed_out};
+    *out = (D12Allocation){heap, offset, size, !heap->local && offset >= heap->handed_out};
     heap->handed_out = D12_MAX(heap->handed_out, offset + size);
     ReleaseSRWLockExclusive(&device->memory_lock);
     return S_OK;
@@ -1431,10 +1474,10 @@ static HRESULT create_buffer(D12Device *device, D12Resource *resource, D12Heap *
     resource->va = h->va + resource->alloc.offset;
     resource->mapped = h->mapped ? h->mapped + resource->alloc.offset : nullptr;
     /*
-     * committed resources start zeroed like on windows, even in reused memory. mapped memory no resource had before
-     * is already zero, since vulkan-1.dll makes it from new pages, and clearing it would fault in pages the program
-     * may overwrite at once, as a 64 MiB upload does. D3D12_HEAP_FLAG_CREATE_NOT_ZEROED skips the clear of mapped
-     * memory only: windows' drivers clear video memory anyway, and programs read what they never wrote there.
+     * committed resources start zeroed like on windows, even in reused memory. mapped system memory no resource had
+     * before is already zero, since vulkan-1.dll makes it from new pages, and clearing it would fault in pages the
+     * program may overwrite at once, as a 64 MiB upload does. D3D12_HEAP_FLAG_CREATE_NOT_ZEROED skips the clear of
+     * mapped memory only: windows' drivers clear video memory anyway, and programs read what they never wrote there.
      */
     if (resource->mapped && (resource->alloc.fresh || (resource->heap_flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)))
         ;
