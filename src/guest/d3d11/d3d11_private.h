@@ -1108,6 +1108,8 @@ struct D3dContext {
     /* the device's one recursive lock, held by Enter and by every call while protected_ is set. */
     CRITICAL_SECTION lock;
     BOOL protected_;
+    /* no call since the last draw could change what the next one needs. */
+    BOOL settled;
 
     VkCommandPool pool;
     D3dCommandBuffer *buffers;
@@ -1278,14 +1280,22 @@ extern const MimeAllocator g_d3d_allocator;
  * holds the device lock for the length of a call. immediate context calls take it only while multithread protection
  * is on, which costs a load and a branch when off. device calls that make objects or ask questions always take it,
  * unless the device is single threaded. put D3D_SYNC at the top of an immediate context method or D3D_DEVICE_SYNC at
- * the top of a device method: the lock is released when the scope ends, however it ends.
+ * the top of a device method: the lock is released when the scope ends, however it ends. D3D_SYNC_SETTLED is for
+ * the methods that leave bindings, state and buffer ranges alone.
  */
-static inline CRITICAL_SECTION *D3dSyncEnter(D3dContext *context)
+static inline CRITICAL_SECTION *D3dSyncEnterSettled(D3dContext *context)
 {
     if (!__atomic_load_n(&context->protected_, __ATOMIC_RELAXED))
         return nullptr;
     EnterCriticalSection(&context->lock);
     return &context->lock;
+}
+
+static inline CRITICAL_SECTION *D3dSyncEnter(D3dContext *context)
+{
+    CRITICAL_SECTION *held = D3dSyncEnterSettled(context);
+    context->settled = FALSE;
+    return held;
 }
 
 static inline CRITICAL_SECTION *D3dDeviceSyncEnter(D3dDevice *device)
@@ -1303,6 +1313,8 @@ static inline void D3dSyncLeave(CRITICAL_SECTION **held)
 }
 
 #define D3D_SYNC(context) CRITICAL_SECTION *d3d_held_ __attribute__((cleanup(D3dSyncLeave))) = D3dSyncEnter(context)
+#define D3D_SYNC_SETTLED(context)                                                                                      \
+    CRITICAL_SECTION *d3d_held_ __attribute__((cleanup(D3dSyncLeave))) = D3dSyncEnterSettled(context)
 #define D3D_DEVICE_SYNC(device)                                                                                        \
     CRITICAL_SECTION *d3d_held_ __attribute__((cleanup(D3dSyncLeave))) = D3dDeviceSyncEnter(device)
 

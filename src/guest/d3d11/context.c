@@ -640,6 +640,7 @@ static void end_rendering(D3dContext *c)
         end_stream_output(c, c->cmd->buffer);
     c->child.device->vk.vkCmdEndRendering(c->cmd->buffer);
     c->rendering = FALSE;
+    c->settled = FALSE;
     c->draw_hazards_clean = FALSE;
     if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
         for (UINT i = 0; i < c->rtv_count; i++)
@@ -2719,8 +2720,10 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
         emit_buffers(c, cmd);
         if (c->vb_fresh || c->ib_fresh || c->stages_fresh)
             mark_inputs(c);
+        c->settled = c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE;
         return TRUE;
     }
+    c->settled = FALSE;
     begin_commands(c);
     if (!c->cmd)
         return FALSE;
@@ -2898,6 +2901,11 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
     return TRUE;
 }
 
+static inline BOOL ready_to_draw(D3dContext *c)
+{
+  return __builtin_expect(c->settled, 1) || prepare_draw(c, nullptr);
+}
+
 /* on deferred contexts, a draw that wrote views ends rendering so later work sees its writes. */
 static void finish_draw(D3dContext *c)
 {
@@ -2907,9 +2915,9 @@ static void finish_draw(D3dContext *c)
 
 static void STDMETHODCALLTYPE draw(ID3D11DeviceContext4 *iface, UINT count, UINT start)
 {
-    D3D_SYNC(impl(iface));
+    D3D_SYNC_SETTLED(impl(iface));
     D3dContext *c = impl(iface);
-    if (!count || !prepare_draw(c, nullptr))
+    if (!count || !ready_to_draw(c))
         return;
     c->child.device->vk.vkCmdDraw(c->cmd->buffer, count, 1, start, 0);
     finish_draw(c);
@@ -2917,9 +2925,9 @@ static void STDMETHODCALLTYPE draw(ID3D11DeviceContext4 *iface, UINT count, UINT
 
 static void STDMETHODCALLTYPE draw_indexed(ID3D11DeviceContext4 *iface, UINT count, UINT start, INT base)
 {
-    D3D_SYNC(impl(iface));
+    D3D_SYNC_SETTLED(impl(iface));
     D3dContext *c = impl(iface);
-    if (!count || !c->ib || !prepare_draw(c, nullptr))
+    if (!count || !c->ib || !ready_to_draw(c))
         return;
     c->child.device->vk.vkCmdDrawIndexed(c->cmd->buffer, count, 1, start, base, 0);
     finish_draw(c);
@@ -2928,9 +2936,9 @@ static void STDMETHODCALLTYPE draw_indexed(ID3D11DeviceContext4 *iface, UINT cou
 static void STDMETHODCALLTYPE draw_instanced(ID3D11DeviceContext4 *iface, UINT count, UINT instances, UINT start,
                                              UINT start_instance)
 {
-    D3D_SYNC(impl(iface));
+    D3D_SYNC_SETTLED(impl(iface));
     D3dContext *c = impl(iface);
-    if (!count || !instances || !prepare_draw(c, nullptr))
+    if (!count || !instances || !ready_to_draw(c))
         return;
     c->child.device->vk.vkCmdDraw(c->cmd->buffer, count, instances, start, start_instance);
     finish_draw(c);
@@ -2939,9 +2947,9 @@ static void STDMETHODCALLTYPE draw_instanced(ID3D11DeviceContext4 *iface, UINT c
 static void STDMETHODCALLTYPE draw_indexed_instanced(ID3D11DeviceContext4 *iface, UINT count, UINT instances,
                                                      UINT start, INT base, UINT start_instance)
 {
-    D3D_SYNC(impl(iface));
+    D3D_SYNC_SETTLED(impl(iface));
     D3dContext *c = impl(iface);
-    if (!count || !instances || !c->ib || !prepare_draw(c, nullptr))
+    if (!count || !instances || !c->ib || !ready_to_draw(c))
         return;
     c->child.device->vk.vkCmdDrawIndexed(c->cmd->buffer, count, instances, start, base, start_instance);
     finish_draw(c);
@@ -3136,20 +3144,33 @@ static void STDMETHODCALLTYPE get_predication(ID3D11DeviceContext4 *iface, ID3D1
 
 static void STDMETHODCALLTYPE map_unmap(ID3D11DeviceContext4 *iface, ID3D11Resource *resource, UINT sub)
 {
-    D3D_SYNC(impl(iface));
+    D3D_SYNC_SETTLED(impl(iface));
     D3dResource *r = D3dResourceFrom(resource);
-    if (r && r->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
+    if (r && r->dimension != D3D11_RESOURCE_DIMENSION_BUFFER) {
+        impl(iface)->settled = FALSE;
         D3dCtxUnmap(impl(iface), resource, sub);
+    }
 }
 
 static HRESULT STDMETHODCALLTYPE map(ID3D11DeviceContext4 *iface, ID3D11Resource *resource, UINT sub,
                                      D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE *mapped)
 {
-    D3D_SYNC(impl(iface));
+    D3D_SYNC_SETTLED(impl(iface));
     D3dContext *c = impl(iface);
     D3dResource *r = D3dResourceFrom(resource);
-    if (type == D3D11_MAP_WRITE_DISCARD && r && mapped && !sub && c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE &&
-        r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER && D3dBufferDiscardSlice(c->child.device, r)) {
+    BOOL whole = r && mapped && !sub &&
+                 c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE &&
+                 r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER;
+    if (type == D3D11_MAP_WRITE_NO_OVERWRITE && whole &&
+        r->usage == D3D11_USAGE_DYNAMIC && r->buf.mapped) {
+        *mapped = (D3D11_MAPPED_SUBRESOURCE){
+          r->buf.mapped, r->buf.size, r->buf.size
+        };
+        return S_OK;
+    }
+    c->settled = FALSE;
+    if (type == D3D11_MAP_WRITE_DISCARD && whole &&
+        D3dBufferDiscardSlice(c->child.device, r)) {
         *mapped = (D3D11_MAPPED_SUBRESOURCE){r->buf.mapped, r->buf.size, r->buf.size};
         return S_OK;
     }
