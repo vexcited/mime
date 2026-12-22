@@ -2838,44 +2838,6 @@ VKAPI_ATTR void VKAPI_CALL vkCmdCopyGpaSessionResultsAMD(VkCommandBuffer command
     mvk_cmd_end(commandBuffer, e);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkWriteSamplerDescriptorsEXT(VkDevice device, uint32_t samplerCount, const VkSamplerCreateInfo * pSamplers, const VkHostAddressRangeEXT * pDescriptors)
-{
-    MvkEncoder *e = mvk_call_begin(MVK_OP_vkWriteSamplerDescriptorsEXT);
-    mvk_put_handle(e, 1, mvk_dispatch_id(device));
-    mvk_put_u32(e, (uint32_t)(samplerCount));
-    mvk_put_u32(e, pSamplers ? 1 : 0);
-    if (pSamplers) {
-        for (uint32_t i = 0; i < (uint32_t)(samplerCount); i++)
-            mvk_put_VkSamplerCreateInfo(e, &pSamplers[i]);
-    }
-    mvk_put_u32(e, pDescriptors ? 1 : 0);
-    if (pDescriptors) {
-        for (uint32_t i = 0; i < (uint32_t)(samplerCount); i++)
-            mvk_put_VkHostAddressRangeEXT(e, &pDescriptors[i]);
-    }
-    mvk_call_end(e);
-    return VK_SUCCESS;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL vkWriteResourceDescriptorsEXT(VkDevice device, uint32_t resourceCount, const VkResourceDescriptorInfoEXT * pResources, const VkHostAddressRangeEXT * pDescriptors)
-{
-    MvkEncoder *e = mvk_call_begin(MVK_OP_vkWriteResourceDescriptorsEXT);
-    mvk_put_handle(e, 1, mvk_dispatch_id(device));
-    mvk_put_u32(e, (uint32_t)(resourceCount));
-    mvk_put_u32(e, pResources ? 1 : 0);
-    if (pResources) {
-        for (uint32_t i = 0; i < (uint32_t)(resourceCount); i++)
-            mvk_put_VkResourceDescriptorInfoEXT(e, &pResources[i]);
-    }
-    mvk_put_u32(e, pDescriptors ? 1 : 0);
-    if (pDescriptors) {
-        for (uint32_t i = 0; i < (uint32_t)(resourceCount); i++)
-            mvk_put_VkHostAddressRangeEXT(e, &pDescriptors[i]);
-    }
-    mvk_call_end(e);
-    return VK_SUCCESS;
-}
-
 VKAPI_ATTR void VKAPI_CALL vkCmdBindSamplerHeapEXT(VkCommandBuffer commandBuffer, const VkBindHeapInfoEXT * pBindInfo)
 {
     MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdBindSamplerHeapEXT);
@@ -2902,7 +2864,9 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBindResourceHeapEXT(VkCommandBuffer commandBuffe
     mvk_cmd_end(commandBuffer, e);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkCmdPushDataEXT(VkCommandBuffer commandBuffer, const VkPushDataInfoEXT * pPushDataInfo)
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkCmdPushDataEXT(
+  VkCommandBuffer commandBuffer, const VkPushDataInfoEXT *pPushDataInfo
+)
 {
     MvkEncoder *e = mvk_cmd_begin(commandBuffer, MVK_OP_vkCmdPushDataEXT);
     if (!e)

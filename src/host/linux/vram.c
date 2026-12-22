@@ -170,3 +170,21 @@ void mvk_vram_remove(MvkConnection *c, VkDeviceMemory memory)
   }
   pthread_mutex_unlock(&vm->window_lock);
 }
+
+bool mvk_vram_write(MvkConnection *c, uint64_t pa, const void *data,
+                    size_t size)
+{
+  MimeVm *vm = c->vm;
+  bool written = false;
+  pthread_mutex_lock(&vm->window_lock);
+  for (uint32_t i = 0; i < g_block_count && !written; i++) {
+    VramBlock *b = &g_blocks[i];
+    if (b->conn != c || pa < b->pa || pa - b->pa > b->size ||
+        size > b->size - (pa - b->pa))
+      continue;
+    memcpy(host_of(vm, pa), data, size);
+    written = true;
+  }
+  pthread_mutex_unlock(&vm->window_lock);
+  return written;
+}

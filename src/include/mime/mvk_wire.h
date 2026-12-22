@@ -146,8 +146,12 @@ enum {
     MVK_OP_HDR_METADATA,            /* the mastering display a swapchain's frames were made for. */
     MVK_OP_D12_CREATE_GRAPHICS_PIPELINE, /* host-side DXIL->SPIR-V + GPL graphics pipeline creation. */
     MVK_OP_D12_CREATE_COMPUTE_PIPELINE,  /* host-side DXIL->SPIR-V compute pipeline creation. */
+    MVK_OP_WRITE_DESCRIPTORS,       /* heap descriptors, returned or written to mapped video memory. */
     MVK_OP_HAND_END,
 };
+
+/* the most descriptors one MVK_OP_WRITE_DESCRIPTORS makes. */
+#define MVK_DESCRIPTOR_BATCH 64u
 
 /* Chunks are linked by guest physical address. */
 #define MVK_STREAM_CHUNK (64u << 10)
@@ -218,6 +222,18 @@ _Static_assert(sizeof(MvkPushHead) == 32, "push head wire size");
 _Static_assert(sizeof(MvkPushWrite) == 64, "push write wire size");
 
 #define MVK_PUSH_WRITES 16
+
+/* Push data without a chain. The bytes come after it, then their size once
+ * more. */
+typedef struct MvkPushData {
+  uint32_t has_info, chain;
+  uint32_t offset, pad;
+  uint64_t size;
+} MvkPushData;
+
+#define MVK_PUSH_DATA_MAX 256
+
+_Static_assert(sizeof(MvkPushData) == 24, "push data wire size");
 
 /* One memory barrier without extension chains or resource barriers. */
 typedef struct MvkMemoryBarrier {

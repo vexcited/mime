@@ -225,6 +225,7 @@ typedef struct Memory {
     void *base;      /* guest ram the host imported or video memory, NULL when the guest cannot map it. */
     VkDeviceSize size;
     BOOL vram;
+    ULONG64 pa;
 } Memory;
 
 static Map g_memory;
@@ -254,6 +255,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryA
             return failed;
         }
     }
+    m->pa = pa;
     uint64_t id = mvk_new_id();
     MvkEncoder *e = mvk_device_begin(device, MVK_OP_ALLOCATE_MEMORY);
     mvk_put_u64(e, id);
@@ -1786,6 +1788,85 @@ VKAPI_ATTR void VKAPI_CALL vkGetDescriptorEXT(VkDevice device, const VkDescripto
     else
         memset(out, 0, size);
     mvk_call_done(d);
+}
+
+static MvkEncoder *begin_descriptors(VkDevice device, uint64_t pa,
+                                     uint32_t count,
+                                     const VkSamplerCreateInfo *samplers)
+{
+  MvkEncoder *e = mvk_device_begin(device, MVK_OP_WRITE_DESCRIPTORS);
+  mvk_put_u64(e, pa);
+  mvk_put_u32(e, samplers != nullptr);
+  mvk_put_u32(e, count);
+  return e;
+}
+
+static VkResult write_descriptors(VkDevice device, uint32_t count,
+                                  const VkSamplerCreateInfo *samplers,
+                                  const VkResourceDescriptorInfoEXT *resources,
+                                  const VkHostAddressRangeEXT *out)
+{
+  for (uint32_t at = 0; at < count;) {
+    uint32_t n = min(count - at, MVK_DESCRIPTOR_BATCH);
+    MvkEncoder *e = begin_descriptors(device, 0, n, samplers);
+    for (uint32_t i = at; i < at + n; i++) {
+      mvk_put_u64(e, out[i].size);
+      if (samplers)
+        mvk_put_VkSamplerCreateInfo(e, &samplers[i]);
+      else
+        mvk_put_VkResourceDescriptorInfoEXT(e, &resources[i]);
+    }
+    MvkDecoder *d = mvk_call_wait(e);
+    VkResult result = d ? (VkResult)mvk_get_u32(d) : VK_ERROR_DEVICE_LOST;
+    if (result == VK_SUCCESS)
+      for (uint32_t i = at; i < at + n; i++)
+        mvk_get_bytes(d, out[i].address, out[i].size);
+    mvk_call_done(d);
+    if (result != VK_SUCCESS)
+      return result;
+    at += n;
+  }
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkMxWriteDescriptors(
+  VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, uint32_t count,
+  const VkSamplerCreateInfo *samplers,
+  const VkResourceDescriptorInfoEXT *resources, VkDeviceSize size)
+{
+  Memory *m = map_get(&g_memory, (uint64_t)memory);
+  if (!m || !m->vram)
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+
+  for (uint32_t at = 0; at < count;) {
+    uint32_t n = min(count - at, MVK_DESCRIPTOR_BATCH);
+    MvkEncoder *e =
+      begin_descriptors(device, m->pa + offset + at * size, n, samplers);
+    for (uint32_t i = at; i < at + n; i++) {
+      mvk_put_u64(e, size);
+      if (samplers)
+        mvk_put_VkSamplerCreateInfo(e, &samplers[i]);
+      else
+        mvk_put_VkResourceDescriptorInfoEXT(e, &resources[i]);
+    }
+    mvk_call_end(e);
+    at += n;
+  }
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkWriteSamplerDescriptorsEXT(
+  VkDevice device, uint32_t count, const VkSamplerCreateInfo *samplers,
+  const VkHostAddressRangeEXT *out)
+{
+  return write_descriptors(device, count, samplers, nullptr, out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkWriteResourceDescriptorsEXT(
+  VkDevice device, uint32_t count, const VkResourceDescriptorInfoEXT *resources,
+  const VkHostAddressRangeEXT *out)
+{
+  return write_descriptors(device, count, nullptr, resources, out);
 }
 
 /* capture and replay needs ids stable across runs, which the protocol does not keep. */

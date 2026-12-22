@@ -438,3 +438,35 @@ VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSet(
   }
   mvk_raw_vkCmdPushDescriptorSet(buffer, point, layout, set, count, writes);
 }
+
+VKAPI_ATTR void VKAPI_CALL vkCmdPushDataEXT(
+  VkCommandBuffer buffer, const VkPushDataInfoEXT *info
+)
+{
+  size_t size = info ? info->data.size : 0;
+  if (!size || size > MVK_PUSH_DATA_MAX || (size & 3) || info->pNext ||
+      !info->data.address) {
+    mvk_raw_vkCmdPushDataEXT(buffer, info);
+    return;
+  }
+
+  uint32_t padded = ((uint32_t)size + 7u) & ~7u;
+  MvkPushData *p = reserve(
+    buffer, MVK_OP_vkCmdPushDataEXT, sizeof(*p) + padded + sizeof(uint64_t)
+  );
+  if (!p)
+    return;
+
+  *p = (MvkPushData){1, 0, info->offset, 0, size};
+  const uint8_t *from = info->data.address;
+  uint8_t *to = (uint8_t *)(p + 1);
+  size_t at = 0;
+  for (; at + 8 <= size; at += 8)
+    MVK_COPY(to + at, from + at, 8);
+  if (at < size) {
+    uint32_t last;
+    MVK_COPY(&last, from + at, 4);
+    MVK_COPY(to + at, &(uint64_t){last}, 8);
+  }
+  MVK_COPY(to + padded, &(uint64_t){size}, 8);
+}

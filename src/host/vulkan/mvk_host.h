@@ -258,6 +258,9 @@ bool mvk_vram_place(MvkConnection *c, uint64_t pa, uint64_t size,
                     VkDeviceMemory memory);
 /* before the memory is freed. */
 void mvk_vram_remove(MvkConnection *c, VkDeviceMemory memory);
+/* false when the range is not mapped video memory of this connection. */
+bool mvk_vram_write(MvkConnection *c, uint64_t pa, const void *data,
+                    size_t size);
 #endif
 
 /* vkshare.c: memory and semaphores shared across process devices. */

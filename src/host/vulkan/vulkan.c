@@ -3732,6 +3732,59 @@ static void get_descriptor(MvkCall *call)
     mvk_reply_end(call);
 }
 
+#define DESCRIPTOR_BYTES 256u
+
+static void write_descriptors(MvkCall *call)
+{
+  MvkConnection *c = call->conn;
+  MvkDecoder *d = &call->in;
+  uint64_t pa = mvk_get_u64(d);
+  bool sampler = mvk_get_u32(d) != 0;
+  uint32_t n = mvk_get_u32(d);
+  if (n > MVK_DESCRIPTOR_BATCH) {
+    mvk_malformed(call, "descriptor writes");
+    return;
+  }
+
+  VkSamplerCreateInfo *samplers = mvk_alloc(d, (n + 1) * sizeof(*samplers));
+  VkResourceDescriptorInfoEXT *resources =
+    mvk_alloc(d, (n + 1) * sizeof(*resources));
+  VkHostAddressRangeEXT *out = mvk_alloc(d, (n + 1) * sizeof(*out));
+  uint8_t *bytes = mvk_alloc(d, (n + 1) * DESCRIPTOR_BYTES);
+  for (uint32_t i = 0; i < n && !d->error; i++) {
+    uint64_t size = mvk_get_u64(d);
+    if (size > DESCRIPTOR_BYTES)
+      size = DESCRIPTOR_BYTES;
+    out[i] = (VkHostAddressRangeEXT){bytes + i * DESCRIPTOR_BYTES, size};
+    if (sampler)
+      mvk_get_VkSamplerCreateInfo(d, &samplers[i]);
+    else
+      mvk_get_VkResourceDescriptorInfoEXT(d, &resources[i]);
+  }
+
+  VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+  if (!d->error && c->device && c->fn.vkWriteResourceDescriptorsEXT)
+    result = sampler
+      ? c->fn.vkWriteSamplerDescriptorsEXT(c->device, n, samplers, out)
+      : c->fn.vkWriteResourceDescriptorsEXT(c->device, n, resources, out);
+  if (call->header.reply == MVK_NO_REPLY) {
+#ifdef __linux__
+    for (uint32_t i = 0; i < n && result == VK_SUCCESS; i++) {
+      mvk_vram_write(c, pa, out[i].address, out[i].size);
+      pa += out[i].size;
+    }
+#endif
+    mvk_check(call, result, "vkWriteResourceDescriptorsEXT");
+    return;
+  }
+
+  MvkEncoder *e = mvk_reply_begin(call);
+  mvk_put_u32(e, (uint32_t)result);
+  for (uint32_t i = 0; i < n && result == VK_SUCCESS; i++)
+    mvk_put_bytes(e, out[i].address, out[i].size);
+  mvk_reply_end(call);
+}
+
 static void signal_semaphore(MvkCall *call)
 {
     VkSemaphoreSignalInfo info;
@@ -4821,6 +4874,7 @@ static void run_hand(MvkCall *call)
     case MVK_OP_PRESENT: mvk_wsi_present(call); break;
     case MVK_OP_HDR_METADATA: mvk_wsi_hdr_metadata(call); break;
     case MVK_OP_GET_DESCRIPTOR: get_descriptor(call); break;
+    case MVK_OP_WRITE_DESCRIPTORS: write_descriptors(call); break;
     case MVK_OP_WATCH_SEMAPHORES: watch_semaphores(call); break;
     case MVK_OP_MIRROR_SEMAPHORE: mirror_semaphore(call); break;
     case MVK_OP_VIDEO_CAPS: mvk_video_caps(call); break;
@@ -4849,6 +4903,7 @@ static bool runs_beside_submits(uint32_t op)
     case MVK_OP_ALLOCATE_DESCRIPTOR_SETS:
     case MVK_OP_RESET_DESCRIPTOR_POOL:
     case MVK_OP_GET_DESCRIPTOR:
+    case MVK_OP_WRITE_DESCRIPTORS:
     case MVK_OP_vkUpdateDescriptorSets:
         return true;
     default:
@@ -5096,6 +5151,24 @@ static MVK_NOINLINE bool replay_push_descriptor(
   return true;
 }
 
+static MVK_NOINLINE bool replay_push_data(
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *in, size_t payload)
+{
+  MvkPushData push;
+  if (payload < sizeof(push))
+    return false;
+  memcpy(&push, in, sizeof(push));
+  if (!push.has_info || push.chain || !c->fn.vkCmdPushDataEXT ||
+      push.size > payload - sizeof(push))
+    return false;
+  VkPushDataInfoEXT info = {
+    VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, nullptr, push.offset,
+    {in + sizeof(push), push.size}
+  };
+  c->fn.vkCmdPushDataEXT(buffer, &info);
+  return true;
+}
+
 static MVK_NOINLINE bool replay_vertex_binding(
   MvkConnection *c, VkCommandBuffer buffer, const uint8_t *in)
 {
@@ -5274,6 +5347,10 @@ static MVK_NOINLINE __attribute__((aligned(64))) const uint8_t *replay_common(
     }
     case MVK_OP_vkCmdPushDescriptorSet:
       if (!replay_push_descriptor(c, buffer, in, h.size - sizeof(h)))
+        return p;
+      break;
+    case MVK_OP_vkCmdPushDataEXT:
+      if (!replay_push_data(c, buffer, in, h.size - sizeof(h)))
         return p;
       break;
     case MVK_OP_vkCmdBindVertexBuffers2:

@@ -4106,190 +4106,6 @@ void mvk_get_VkGpaDeviceGetClockInfoAMD(MvkDecoder *d, VkGpaDeviceGetClockInfoAM
     s->engineClockFrequency = (uint32_t)mvk_get_u32(d);
 }
 
-void mvk_put_VkHostAddressRangeEXT(MvkEncoder *e, const VkHostAddressRangeEXT *s)
-{
-    mvk_put_blob(e, s->address, s->size);
-    mvk_put_u64(e, (uint64_t)(s->size));
-}
-
-void mvk_get_VkHostAddressRangeEXT(MvkDecoder *d, VkHostAddressRangeEXT *s)
-{
-    s->address = (void *)mvk_get_blob(d, NULL);
-    s->size = (size_t)mvk_get_u64(d);
-}
-
-void mvk_put_VkResourceDescriptorInfoEXT(MvkEncoder *e, const VkResourceDescriptorInfoEXT *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_u32(e, (uint32_t)(s->type));
-    switch ((int)(s->type)) {
-    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-    case VK_DESCRIPTOR_TYPE_BLOCK_MATCH_IMAGE_QCOM:
-    case VK_DESCRIPTOR_TYPE_SAMPLE_WEIGHT_IMAGE_QCOM:
-        mvk_put_u32(e, s->data.pImage ? 1 : 0);
-        if (s->data.pImage)
-            mvk_put_VkImageDescriptorInfoEXT(e, s->data.pImage);
-        break;
-    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-        mvk_put_u32(e, s->data.pTexelBuffer ? 1 : 0);
-        if (s->data.pTexelBuffer)
-            mvk_put_VkTexelBufferDescriptorInfoEXT(e, s->data.pTexelBuffer);
-        break;
-    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
-    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-        mvk_put_u32(e, s->data.pAddressRange ? 1 : 0);
-        if (s->data.pAddressRange)
-            mvk_put_VkDeviceAddressRangeKHR(e, s->data.pAddressRange);
-        break;
-    case VK_DESCRIPTOR_TYPE_TENSOR_ARM:
-        mvk_put_u32(e, s->data.pTensorARM ? 1 : 0);
-        if (s->data.pTensorARM)
-            mvk_put_VkTensorViewCreateInfoARM(e, s->data.pTensorARM);
-        break;
-    default:
-        break;
-    }
-}
-
-void mvk_get_VkResourceDescriptorInfoEXT(MvkDecoder *d, VkResourceDescriptorInfoEXT *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
-    s->pNext = mvk_get_chain(d);
-    s->type = (VkDescriptorType)mvk_get_u32(d);
-    switch ((int)(s->type)) {
-    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-    case VK_DESCRIPTOR_TYPE_BLOCK_MATCH_IMAGE_QCOM:
-    case VK_DESCRIPTOR_TYPE_SAMPLE_WEIGHT_IMAGE_QCOM:
-        if (mvk_get_u32(d)) {
-            VkImageDescriptorInfoEXT *item = mvk_alloc(d, sizeof(VkImageDescriptorInfoEXT));
-            mvk_get_VkImageDescriptorInfoEXT(d, item);
-            s->data.pImage = item;
-        } else {
-            s->data.pImage = NULL;
-        }
-        break;
-    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-        if (mvk_get_u32(d)) {
-            VkTexelBufferDescriptorInfoEXT *item = mvk_alloc(d, sizeof(VkTexelBufferDescriptorInfoEXT));
-            mvk_get_VkTexelBufferDescriptorInfoEXT(d, item);
-            s->data.pTexelBuffer = item;
-        } else {
-            s->data.pTexelBuffer = NULL;
-        }
-        break;
-    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
-    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-        if (mvk_get_u32(d)) {
-            VkDeviceAddressRangeKHR *item = mvk_alloc(d, sizeof(VkDeviceAddressRangeKHR));
-            mvk_get_VkDeviceAddressRangeKHR(d, item);
-            s->data.pAddressRange = item;
-        } else {
-            s->data.pAddressRange = NULL;
-        }
-        break;
-    case VK_DESCRIPTOR_TYPE_TENSOR_ARM:
-        if (mvk_get_u32(d)) {
-            VkTensorViewCreateInfoARM *item = mvk_alloc(d, sizeof(VkTensorViewCreateInfoARM));
-            mvk_get_VkTensorViewCreateInfoARM(d, item);
-            s->data.pTensorARM = item;
-        } else {
-            s->data.pTensorARM = NULL;
-        }
-        break;
-    default:
-        memset(&s->data, 0, sizeof(s->data));
-        break;
-    }
-}
-
-void mvk_put_VkResourceDescriptorDataEXT(MvkEncoder *e, const VkResourceDescriptorDataEXT *s)
-{
-    mvk_put_bytes(e, s, sizeof(*s));
-}
-
-void mvk_get_VkResourceDescriptorDataEXT(MvkDecoder *d, VkResourceDescriptorDataEXT *s)
-{
-    mvk_get_bytes(d, s, sizeof(*s));
-}
-
-void mvk_put_VkImageDescriptorInfoEXT(MvkEncoder *e, const VkImageDescriptorInfoEXT *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_u32(e, s->pView ? 1 : 0);
-    if (s->pView) {
-        for (uint32_t i = 0; i < (uint32_t)(1); i++)
-            mvk_put_VkImageViewCreateInfo(e, &s->pView[i]);
-    }
-    mvk_put_u32(e, (uint32_t)(s->layout));
-}
-
-void mvk_get_VkImageDescriptorInfoEXT(MvkDecoder *d, VkImageDescriptorInfoEXT *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT;
-    s->pNext = mvk_get_chain(d);
-    if (mvk_get_u32(d)) {
-        VkImageViewCreateInfo *items = mvk_alloc(d, (size_t)(1) * sizeof(VkImageViewCreateInfo));
-        for (uint32_t i = 0; i < (uint32_t)(1); i++)
-            mvk_get_VkImageViewCreateInfo(d, &items[i]);
-        s->pView = items;
-    } else {
-        s->pView = NULL;
-    }
-    s->layout = (VkImageLayout)mvk_get_u32(d);
-}
-
-void mvk_put_VkTexelBufferDescriptorInfoEXT(MvkEncoder *e, const VkTexelBufferDescriptorInfoEXT *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_u32(e, (uint32_t)(s->format));
-    mvk_put_VkDeviceAddressRangeKHR(e, &s->addressRange);
-}
-
-void mvk_get_VkTexelBufferDescriptorInfoEXT(MvkDecoder *d, VkTexelBufferDescriptorInfoEXT *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT;
-    s->pNext = mvk_get_chain(d);
-    s->format = (VkFormat)mvk_get_u32(d);
-    mvk_get_VkDeviceAddressRangeKHR(d, (VkDeviceAddressRangeKHR *)&s->addressRange);
-}
-
-void mvk_put_VkDeviceAddressRangeKHR(MvkEncoder *e, const VkDeviceAddressRangeKHR *s)
-{
-    mvk_put_u64(e, (uint64_t)(s->address));
-    mvk_put_u64(e, (uint64_t)(s->size));
-}
-
-void mvk_get_VkDeviceAddressRangeKHR(MvkDecoder *d, VkDeviceAddressRangeKHR *s)
-{
-    s->address = (VkDeviceAddress)mvk_get_u64(d);
-    s->size = (VkDeviceSize)mvk_get_u64(d);
-}
-
-void mvk_put_VkTensorViewCreateInfoARM(MvkEncoder *e, const VkTensorViewCreateInfoARM *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_u64(e, (uint64_t)(s->flags));
-    mvk_put_handle(e, 0, (uint64_t)(s->tensor));
-    mvk_put_u32(e, (uint32_t)(s->format));
-}
-
-void mvk_get_VkTensorViewCreateInfoARM(MvkDecoder *d, VkTensorViewCreateInfoARM *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_TENSOR_VIEW_CREATE_INFO_ARM;
-    s->pNext = mvk_get_chain(d);
-    s->flags = (VkTensorViewCreateFlagsARM)mvk_get_u64(d);
-    s->tensor = (VkTensorARM)mvk_get_handle(d, 0);
-    s->format = (VkFormat)mvk_get_u32(d);
-}
-
 void mvk_put_VkBindHeapInfoEXT(MvkEncoder *e, const VkBindHeapInfoEXT *s)
 {
     mvk_put_chain(e, s->pNext);
@@ -4305,6 +4121,18 @@ void mvk_get_VkBindHeapInfoEXT(MvkDecoder *d, VkBindHeapInfoEXT *s)
     mvk_get_VkDeviceAddressRangeKHR(d, (VkDeviceAddressRangeKHR *)&s->heapRange);
     s->reservedRangeOffset = (VkDeviceSize)mvk_get_u64(d);
     s->reservedRangeSize = (VkDeviceSize)mvk_get_u64(d);
+}
+
+void mvk_put_VkDeviceAddressRangeKHR(MvkEncoder *e, const VkDeviceAddressRangeKHR *s)
+{
+    mvk_put_u64(e, (uint64_t)(s->address));
+    mvk_put_u64(e, (uint64_t)(s->size));
+}
+
+void mvk_get_VkDeviceAddressRangeKHR(MvkDecoder *d, VkDeviceAddressRangeKHR *s)
+{
+    s->address = (VkDeviceAddress)mvk_get_u64(d);
+    s->size = (VkDeviceSize)mvk_get_u64(d);
 }
 
 void mvk_put_VkPushDataInfoEXT(MvkEncoder *e, const VkPushDataInfoEXT *s)
@@ -4329,6 +4157,18 @@ void mvk_put_VkHostAddressRangeConstEXT(MvkEncoder *e, const VkHostAddressRangeC
 }
 
 void mvk_get_VkHostAddressRangeConstEXT(MvkDecoder *d, VkHostAddressRangeConstEXT *s)
+{
+    s->address = (void *)mvk_get_blob(d, NULL);
+    s->size = (size_t)mvk_get_u64(d);
+}
+
+void mvk_put_VkHostAddressRangeEXT(MvkEncoder *e, const VkHostAddressRangeEXT *s)
+{
+    mvk_put_blob(e, s->address, s->size);
+    mvk_put_u64(e, (uint64_t)(s->size));
+}
+
+void mvk_get_VkHostAddressRangeEXT(MvkDecoder *d, VkHostAddressRangeEXT *s)
 {
     s->address = (void *)mvk_get_blob(d, NULL);
     s->size = (size_t)mvk_get_u64(d);
@@ -5247,6 +5087,15 @@ void mvk_put_VkPerformanceValueINTEL(MvkEncoder *e, const VkPerformanceValueINTE
 {
     mvk_put_u32(e, (uint32_t)(s->type));
     switch ((int)(s->type)) {
+    case VK_PERFORMANCE_VALUE_TYPE_UINT32_INTEL:
+        mvk_put_u32(e, s->data.value32);
+        break;
+    case VK_PERFORMANCE_VALUE_TYPE_UINT64_INTEL:
+        mvk_put_u64(e, s->data.value64);
+        break;
+    case VK_PERFORMANCE_VALUE_TYPE_BOOL_INTEL:
+        mvk_put_u32(e, s->data.valueBool);
+        break;
     default:
         mvk_put_bytes(e, &s->data, sizeof(s->data));
         break;
@@ -5257,6 +5106,15 @@ void mvk_get_VkPerformanceValueINTEL(MvkDecoder *d, VkPerformanceValueINTEL *s)
 {
     s->type = (VkPerformanceValueTypeINTEL)mvk_get_u32(d);
     switch ((int)(s->type)) {
+    case VK_PERFORMANCE_VALUE_TYPE_UINT32_INTEL:
+        s->data.value32 = mvk_get_u32(d);
+        break;
+    case VK_PERFORMANCE_VALUE_TYPE_UINT64_INTEL:
+        s->data.value64 = mvk_get_u64(d);
+        break;
+    case VK_PERFORMANCE_VALUE_TYPE_BOOL_INTEL:
+        s->data.valueBool = mvk_get_u32(d);
+        break;
     default:
         mvk_get_bytes(d, &s->data, sizeof(s->data));
         break;
@@ -7618,6 +7476,115 @@ void mvk_get_VkCooperativeMatrixProperties2EXT(MvkDecoder *d, VkCooperativeMatri
     s->ResultType = (VkComponentTypeKHR)mvk_get_u32(d);
 }
 
+void mvk_put_VkCommandBufferAllocateInfo(MvkEncoder *e, const VkCommandBufferAllocateInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_handle(e, 0, (uint64_t)(s->commandPool));
+    mvk_put_u32(e, (uint32_t)(s->level));
+    mvk_put_u32(e, (uint32_t)(s->commandBufferCount));
+}
+
+void mvk_get_VkCommandBufferAllocateInfo(MvkDecoder *d, VkCommandBufferAllocateInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->commandPool = (VkCommandPool)mvk_get_handle(d, 0);
+    s->level = (VkCommandBufferLevel)mvk_get_u32(d);
+    s->commandBufferCount = (uint32_t)mvk_get_u32(d);
+}
+
+void mvk_put_VkDescriptorSetAllocateInfo(MvkEncoder *e, const VkDescriptorSetAllocateInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_handle(e, 0, (uint64_t)(s->descriptorPool));
+    mvk_put_u32(e, (uint32_t)(s->descriptorSetCount));
+    mvk_put_u32(e, s->pSetLayouts ? 1 : 0);
+    if (s->pSetLayouts) {
+        for (uint32_t i = 0; i < (uint32_t)(s->descriptorSetCount); i++)
+            mvk_put_handle(e, 0, (uint64_t)(s->pSetLayouts[i]));
+    }
+}
+
+void mvk_get_VkDescriptorSetAllocateInfo(MvkDecoder *d, VkDescriptorSetAllocateInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->descriptorPool = (VkDescriptorPool)mvk_get_handle(d, 0);
+    s->descriptorSetCount = (uint32_t)mvk_get_u32(d);
+    if (mvk_get_u32(d)) {
+        VkDescriptorSetLayout *items = mvk_alloc(d, (size_t)(s->descriptorSetCount) * sizeof(VkDescriptorSetLayout));
+        for (uint32_t i = 0; i < (uint32_t)(s->descriptorSetCount); i++)
+            items[i] = (VkDescriptorSetLayout)mvk_get_handle(d, 0);
+        s->pSetLayouts = items;
+    } else {
+        s->pSetLayouts = NULL;
+    }
+}
+
+void mvk_put_VkMemoryAllocateInfo(MvkEncoder *e, const VkMemoryAllocateInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_u64(e, (uint64_t)(s->allocationSize));
+    mvk_put_u32(e, (uint32_t)(s->memoryTypeIndex));
+}
+
+void mvk_get_VkMemoryAllocateInfo(MvkDecoder *d, VkMemoryAllocateInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->allocationSize = (VkDeviceSize)mvk_get_u64(d);
+    s->memoryTypeIndex = (uint32_t)mvk_get_u32(d);
+}
+
+void mvk_put_VkCommandBufferBeginInfo(MvkEncoder *e, const VkCommandBufferBeginInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_u32(e, (uint32_t)(s->flags));
+    mvk_put_u32(e, s->pInheritanceInfo ? 1 : 0);
+    if (s->pInheritanceInfo) {
+        for (uint32_t i = 0; i < (uint32_t)(1); i++)
+            mvk_put_VkCommandBufferInheritanceInfo(e, &s->pInheritanceInfo[i]);
+    }
+}
+
+void mvk_get_VkCommandBufferBeginInfo(MvkDecoder *d, VkCommandBufferBeginInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->flags = (VkCommandBufferUsageFlags)mvk_get_u32(d);
+    if (mvk_get_u32(d)) {
+        VkCommandBufferInheritanceInfo *items = mvk_alloc(d, (size_t)(1) * sizeof(VkCommandBufferInheritanceInfo));
+        for (uint32_t i = 0; i < (uint32_t)(1); i++)
+            mvk_get_VkCommandBufferInheritanceInfo(d, &items[i]);
+        s->pInheritanceInfo = items;
+    } else {
+        s->pInheritanceInfo = NULL;
+    }
+}
+
+void mvk_put_VkCommandBufferInheritanceInfo(MvkEncoder *e, const VkCommandBufferInheritanceInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_handle(e, 0, (uint64_t)(s->renderPass));
+    mvk_put_u32(e, (uint32_t)(s->subpass));
+    mvk_put_handle(e, 0, (uint64_t)(s->framebuffer));
+    mvk_put_u32(e, (uint32_t)(s->occlusionQueryEnable));
+    mvk_put_u32(e, (uint32_t)(s->queryFlags));
+    mvk_put_u32(e, (uint32_t)(s->pipelineStatistics));
+}
+
+void mvk_get_VkCommandBufferInheritanceInfo(MvkDecoder *d, VkCommandBufferInheritanceInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->renderPass = (VkRenderPass)mvk_get_handle(d, 0);
+    s->subpass = (uint32_t)mvk_get_u32(d);
+    s->framebuffer = (VkFramebuffer)mvk_get_handle(d, 0);
+    s->occlusionQueryEnable = (VkBool32)mvk_get_u32(d);
+    s->queryFlags = (VkQueryControlFlags)mvk_get_u32(d);
+    s->pipelineStatistics = (VkQueryPipelineStatisticFlags)mvk_get_u32(d);
+}
+
 void mvk_put_VkDescriptorPoolCreateInfo(MvkEncoder *e, const VkDescriptorPoolCreateInfo *s)
 {
     mvk_put_chain(e, s->pNext);
@@ -7660,6 +7627,217 @@ void mvk_get_VkDescriptorPoolSize(MvkDecoder *d, VkDescriptorPoolSize *s)
     s->descriptorCount = (uint32_t)mvk_get_u32(d);
 }
 
+void mvk_put_VkDeviceCreateInfo(MvkEncoder *e, const VkDeviceCreateInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_u32(e, (uint32_t)(s->flags));
+    mvk_put_u32(e, (uint32_t)(s->queueCreateInfoCount));
+    mvk_put_u32(e, s->pQueueCreateInfos ? 1 : 0);
+    if (s->pQueueCreateInfos) {
+        for (uint32_t i = 0; i < (uint32_t)(s->queueCreateInfoCount); i++)
+            mvk_put_VkDeviceQueueCreateInfo(e, &s->pQueueCreateInfos[i]);
+    }
+    mvk_put_u32(e, (uint32_t)(s->enabledLayerCount));
+    mvk_put_u32(e, s->ppEnabledLayerNames ? 1 : 0);
+    if (s->ppEnabledLayerNames)
+        for (uint32_t i = 0; i < (uint32_t)(s->enabledLayerCount); i++)
+            mvk_put_string(e, s->ppEnabledLayerNames[i]);
+    mvk_put_u32(e, (uint32_t)(s->enabledExtensionCount));
+    mvk_put_u32(e, s->ppEnabledExtensionNames ? 1 : 0);
+    if (s->ppEnabledExtensionNames)
+        for (uint32_t i = 0; i < (uint32_t)(s->enabledExtensionCount); i++)
+            mvk_put_string(e, s->ppEnabledExtensionNames[i]);
+    mvk_put_u32(e, s->pEnabledFeatures ? 1 : 0);
+    if (s->pEnabledFeatures) {
+        for (uint32_t i = 0; i < (uint32_t)(1); i++)
+            mvk_put_VkPhysicalDeviceFeatures(e, &s->pEnabledFeatures[i]);
+    }
+}
+
+void mvk_get_VkDeviceCreateInfo(MvkDecoder *d, VkDeviceCreateInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->flags = (VkDeviceCreateFlags)mvk_get_u32(d);
+    s->queueCreateInfoCount = (uint32_t)mvk_get_u32(d);
+    if (mvk_get_u32(d)) {
+        VkDeviceQueueCreateInfo *items = mvk_alloc(d, (size_t)(s->queueCreateInfoCount) * sizeof(VkDeviceQueueCreateInfo));
+        for (uint32_t i = 0; i < (uint32_t)(s->queueCreateInfoCount); i++)
+            mvk_get_VkDeviceQueueCreateInfo(d, &items[i]);
+        s->pQueueCreateInfos = items;
+    } else {
+        s->pQueueCreateInfos = NULL;
+    }
+    s->enabledLayerCount = (uint32_t)mvk_get_u32(d);
+    if (mvk_get_u32(d)) {
+        const char **strings = mvk_alloc(d, sizeof(char *) * (size_t)(s->enabledLayerCount));
+        for (uint32_t i = 0; i < (uint32_t)(s->enabledLayerCount); i++)
+            strings[i] = mvk_get_string(d);
+        s->ppEnabledLayerNames = strings;
+    } else {
+        s->ppEnabledLayerNames = NULL;
+    }
+    s->enabledExtensionCount = (uint32_t)mvk_get_u32(d);
+    if (mvk_get_u32(d)) {
+        const char **strings = mvk_alloc(d, sizeof(char *) * (size_t)(s->enabledExtensionCount));
+        for (uint32_t i = 0; i < (uint32_t)(s->enabledExtensionCount); i++)
+            strings[i] = mvk_get_string(d);
+        s->ppEnabledExtensionNames = strings;
+    } else {
+        s->ppEnabledExtensionNames = NULL;
+    }
+    if (mvk_get_u32(d)) {
+        VkPhysicalDeviceFeatures *items = mvk_alloc(d, (size_t)(1) * sizeof(VkPhysicalDeviceFeatures));
+        for (uint32_t i = 0; i < (uint32_t)(1); i++)
+            mvk_get_VkPhysicalDeviceFeatures(d, &items[i]);
+        s->pEnabledFeatures = items;
+    } else {
+        s->pEnabledFeatures = NULL;
+    }
+}
+
+void mvk_put_VkDeviceQueueCreateInfo(MvkEncoder *e, const VkDeviceQueueCreateInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_u32(e, (uint32_t)(s->flags));
+    mvk_put_u32(e, (uint32_t)(s->queueFamilyIndex));
+    mvk_put_u32(e, (uint32_t)(s->queueCount));
+    mvk_put_u32(e, s->pQueuePriorities ? 1 : 0);
+    if (s->pQueuePriorities) {
+        mvk_put_bytes(e, s->pQueuePriorities, (size_t)(s->queueCount) * 4);
+    }
+}
+
+void mvk_get_VkDeviceQueueCreateInfo(MvkDecoder *d, VkDeviceQueueCreateInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->flags = (VkDeviceQueueCreateFlags)mvk_get_u32(d);
+    s->queueFamilyIndex = (uint32_t)mvk_get_u32(d);
+    s->queueCount = (uint32_t)mvk_get_u32(d);
+    if (mvk_get_u32(d)) {
+        void *items = mvk_alloc(d, (size_t)(s->queueCount) * sizeof(float));
+        mvk_get_bytes(d, items, (size_t)(s->queueCount) * sizeof(float));
+        s->pQueuePriorities = items;
+    } else {
+        s->pQueuePriorities = NULL;
+    }
+}
+
+void mvk_put_VkEventCreateInfo(MvkEncoder *e, const VkEventCreateInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_u32(e, (uint32_t)(s->flags));
+}
+
+void mvk_get_VkEventCreateInfo(MvkDecoder *d, VkEventCreateInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->flags = (VkEventCreateFlags)mvk_get_u32(d);
+}
+
+void mvk_put_VkFenceCreateInfo(MvkEncoder *e, const VkFenceCreateInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_u32(e, (uint32_t)(s->flags));
+}
+
+void mvk_get_VkFenceCreateInfo(MvkDecoder *d, VkFenceCreateInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->flags = (VkFenceCreateFlags)mvk_get_u32(d);
+}
+
+void mvk_put_VkInstanceCreateInfo(MvkEncoder *e, const VkInstanceCreateInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_u32(e, (uint32_t)(s->flags));
+    mvk_put_u32(e, s->pApplicationInfo ? 1 : 0);
+    if (s->pApplicationInfo) {
+        for (uint32_t i = 0; i < (uint32_t)(1); i++)
+            mvk_put_VkApplicationInfo(e, &s->pApplicationInfo[i]);
+    }
+    mvk_put_u32(e, (uint32_t)(s->enabledLayerCount));
+    mvk_put_u32(e, s->ppEnabledLayerNames ? 1 : 0);
+    if (s->ppEnabledLayerNames)
+        for (uint32_t i = 0; i < (uint32_t)(s->enabledLayerCount); i++)
+            mvk_put_string(e, s->ppEnabledLayerNames[i]);
+    mvk_put_u32(e, (uint32_t)(s->enabledExtensionCount));
+    mvk_put_u32(e, s->ppEnabledExtensionNames ? 1 : 0);
+    if (s->ppEnabledExtensionNames)
+        for (uint32_t i = 0; i < (uint32_t)(s->enabledExtensionCount); i++)
+            mvk_put_string(e, s->ppEnabledExtensionNames[i]);
+}
+
+void mvk_get_VkInstanceCreateInfo(MvkDecoder *d, VkInstanceCreateInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->flags = (VkInstanceCreateFlags)mvk_get_u32(d);
+    if (mvk_get_u32(d)) {
+        VkApplicationInfo *items = mvk_alloc(d, (size_t)(1) * sizeof(VkApplicationInfo));
+        for (uint32_t i = 0; i < (uint32_t)(1); i++)
+            mvk_get_VkApplicationInfo(d, &items[i]);
+        s->pApplicationInfo = items;
+    } else {
+        s->pApplicationInfo = NULL;
+    }
+    s->enabledLayerCount = (uint32_t)mvk_get_u32(d);
+    if (mvk_get_u32(d)) {
+        const char **strings = mvk_alloc(d, sizeof(char *) * (size_t)(s->enabledLayerCount));
+        for (uint32_t i = 0; i < (uint32_t)(s->enabledLayerCount); i++)
+            strings[i] = mvk_get_string(d);
+        s->ppEnabledLayerNames = strings;
+    } else {
+        s->ppEnabledLayerNames = NULL;
+    }
+    s->enabledExtensionCount = (uint32_t)mvk_get_u32(d);
+    if (mvk_get_u32(d)) {
+        const char **strings = mvk_alloc(d, sizeof(char *) * (size_t)(s->enabledExtensionCount));
+        for (uint32_t i = 0; i < (uint32_t)(s->enabledExtensionCount); i++)
+            strings[i] = mvk_get_string(d);
+        s->ppEnabledExtensionNames = strings;
+    } else {
+        s->ppEnabledExtensionNames = NULL;
+    }
+}
+
+void mvk_put_VkApplicationInfo(MvkEncoder *e, const VkApplicationInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_string(e, s->pApplicationName);
+    mvk_put_u32(e, (uint32_t)(s->applicationVersion));
+    mvk_put_string(e, s->pEngineName);
+    mvk_put_u32(e, (uint32_t)(s->engineVersion));
+    mvk_put_u32(e, (uint32_t)(s->apiVersion));
+}
+
+void mvk_get_VkApplicationInfo(MvkDecoder *d, VkApplicationInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->pApplicationName = mvk_get_string(d);
+    s->applicationVersion = (uint32_t)mvk_get_u32(d);
+    s->pEngineName = mvk_get_string(d);
+    s->engineVersion = (uint32_t)mvk_get_u32(d);
+    s->apiVersion = (uint32_t)mvk_get_u32(d);
+}
+
+void mvk_put_VkSemaphoreCreateInfo(MvkEncoder *e, const VkSemaphoreCreateInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_u32(e, (uint32_t)(s->flags));
+}
+
+void mvk_get_VkSemaphoreCreateInfo(MvkDecoder *d, VkSemaphoreCreateInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->flags = (VkSemaphoreCreateFlags)mvk_get_u32(d);
+}
+
 void mvk_put_VkExtensionProperties(MvkEncoder *e, const VkExtensionProperties *s)
 {
     mvk_put_bytes(e, s->extensionName, (size_t)(VK_MAX_EXTENSION_NAME_SIZE) * sizeof((s->extensionName)[0]));
@@ -7670,6 +7848,84 @@ void mvk_get_VkExtensionProperties(MvkDecoder *d, VkExtensionProperties *s)
 {
     mvk_get_bytes(d, s->extensionName, (size_t)(VK_MAX_EXTENSION_NAME_SIZE) * sizeof((s->extensionName)[0]));
     s->specVersion = (uint32_t)mvk_get_u32(d);
+}
+
+void mvk_put_VkLayerProperties(MvkEncoder *e, const VkLayerProperties *s)
+{
+    mvk_put_bytes(e, s->layerName, (size_t)(VK_MAX_EXTENSION_NAME_SIZE) * sizeof((s->layerName)[0]));
+    mvk_put_u32(e, (uint32_t)(s->specVersion));
+    mvk_put_u32(e, (uint32_t)(s->implementationVersion));
+    mvk_put_bytes(e, s->description, (size_t)(VK_MAX_DESCRIPTION_SIZE) * sizeof((s->description)[0]));
+}
+
+void mvk_get_VkLayerProperties(MvkDecoder *d, VkLayerProperties *s)
+{
+    mvk_get_bytes(d, s->layerName, (size_t)(VK_MAX_EXTENSION_NAME_SIZE) * sizeof((s->layerName)[0]));
+    s->specVersion = (uint32_t)mvk_get_u32(d);
+    s->implementationVersion = (uint32_t)mvk_get_u32(d);
+    mvk_get_bytes(d, s->description, (size_t)(VK_MAX_DESCRIPTION_SIZE) * sizeof((s->description)[0]));
+}
+
+void mvk_put_VkPhysicalDeviceGroupProperties(MvkEncoder *e, const VkPhysicalDeviceGroupProperties *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_u32(e, (uint32_t)(s->physicalDeviceCount));
+    mvk_put_bytes(e, s->physicalDevices, (size_t)(VK_MAX_DEVICE_GROUP_SIZE) * sizeof((s->physicalDevices)[0]));
+    mvk_put_u32(e, (uint32_t)(s->subsetAllocation));
+}
+
+void mvk_get_VkPhysicalDeviceGroupProperties(MvkDecoder *d, VkPhysicalDeviceGroupProperties *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+    s->pNext = mvk_get_chain(d);
+    s->physicalDeviceCount = (uint32_t)mvk_get_u32(d);
+    mvk_get_bytes(d, s->physicalDevices, (size_t)(VK_MAX_DEVICE_GROUP_SIZE) * sizeof((s->physicalDevices)[0]));
+    s->subsetAllocation = (VkBool32)mvk_get_u32(d);
+}
+
+void mvk_put_VkMappedMemoryRange(MvkEncoder *e, const VkMappedMemoryRange *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_handle(e, 0, (uint64_t)(s->memory));
+    mvk_put_u64(e, (uint64_t)(s->offset));
+    mvk_put_u64(e, (uint64_t)(s->size));
+}
+
+void mvk_get_VkMappedMemoryRange(MvkDecoder *d, VkMappedMemoryRange *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    s->pNext = mvk_get_chain(d);
+    s->memory = (VkDeviceMemory)mvk_get_handle(d, 0);
+    s->offset = (VkDeviceSize)mvk_get_u64(d);
+    s->size = (VkDeviceSize)mvk_get_u64(d);
+}
+
+void mvk_put_VkAccelerationStructureCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkAccelerationStructureCaptureDescriptorDataInfoEXT *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_handle(e, 0, (uint64_t)(s->accelerationStructure));
+    mvk_put_handle(e, 0, (uint64_t)(s->accelerationStructureNV));
+}
+
+void mvk_get_VkAccelerationStructureCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkAccelerationStructureCaptureDescriptorDataInfoEXT *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT;
+    s->pNext = mvk_get_chain(d);
+    s->accelerationStructure = (VkAccelerationStructureKHR)mvk_get_handle(d, 0);
+    s->accelerationStructureNV = (VkAccelerationStructureNV)mvk_get_handle(d, 0);
+}
+
+void mvk_put_VkBufferCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkBufferCaptureDescriptorDataInfoEXT *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_handle(e, 0, (uint64_t)(s->buffer));
+}
+
+void mvk_get_VkBufferCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkBufferCaptureDescriptorDataInfoEXT *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_BUFFER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT;
+    s->pNext = mvk_get_chain(d);
+    s->buffer = (VkBuffer)mvk_get_handle(d, 0);
 }
 
 void mvk_put_VkDescriptorGetInfoEXT(MvkEncoder *e, const VkDescriptorGetInfoEXT *s)
@@ -7717,8 +7973,11 @@ void mvk_put_VkDescriptorGetInfoEXT(MvkEncoder *e, const VkDescriptorGetInfoEXT 
         if (s->data.pStorageBuffer)
             mvk_put_VkDescriptorAddressInfoEXT(e, s->data.pStorageBuffer);
         break;
+    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_NV:
+        mvk_put_u64(e, s->data.accelerationStructure);
+        break;
     default:
-        mvk_put_bytes(e, &s->data, sizeof(s->data));
         break;
     }
 }
@@ -7801,8 +8060,12 @@ void mvk_get_VkDescriptorGetInfoEXT(MvkDecoder *d, VkDescriptorGetInfoEXT *s)
             s->data.pStorageBuffer = NULL;
         }
         break;
+    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_NV:
+        s->data.accelerationStructure = mvk_get_u64(d);
+        break;
     default:
-        mvk_get_bytes(d, &s->data, sizeof(s->data));
+        memset(&s->data, 0, sizeof(s->data));
         break;
     }
 }
@@ -7834,152 +8097,21 @@ void mvk_get_VkDescriptorAddressInfoEXT(MvkDecoder *d, VkDescriptorAddressInfoEX
     s->format = (VkFormat)mvk_get_u32(d);
 }
 
-void mvk_put_VkSemaphoreWaitInfo(MvkEncoder *e, const VkSemaphoreWaitInfo *s)
+void mvk_put_VkDeviceQueueInfo2(MvkEncoder *e, const VkDeviceQueueInfo2 *s)
 {
     mvk_put_chain(e, s->pNext);
     mvk_put_u32(e, (uint32_t)(s->flags));
-    mvk_put_u32(e, (uint32_t)(s->semaphoreCount));
-    mvk_put_u32(e, s->pSemaphores ? 1 : 0);
-    if (s->pSemaphores) {
-        for (uint32_t i = 0; i < (uint32_t)(s->semaphoreCount); i++)
-            mvk_put_handle(e, 0, (uint64_t)(s->pSemaphores[i]));
-    }
-    mvk_put_u32(e, s->pValues ? 1 : 0);
-    if (s->pValues) {
-        mvk_put_bytes(e, s->pValues, (size_t)(s->semaphoreCount) * 8);
-    }
+    mvk_put_u32(e, (uint32_t)(s->queueFamilyIndex));
+    mvk_put_u32(e, (uint32_t)(s->queueIndex));
 }
 
-void mvk_get_VkSemaphoreWaitInfo(MvkDecoder *d, VkSemaphoreWaitInfo *s)
+void mvk_get_VkDeviceQueueInfo2(MvkDecoder *d, VkDeviceQueueInfo2 *s)
 {
-    s->sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    s->sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2;
     s->pNext = mvk_get_chain(d);
-    s->flags = (VkSemaphoreWaitFlags)mvk_get_u32(d);
-    s->semaphoreCount = (uint32_t)mvk_get_u32(d);
-    if (mvk_get_u32(d)) {
-        VkSemaphore *items = mvk_alloc(d, (size_t)(s->semaphoreCount) * sizeof(VkSemaphore));
-        for (uint32_t i = 0; i < (uint32_t)(s->semaphoreCount); i++)
-            items[i] = (VkSemaphore)mvk_get_handle(d, 0);
-        s->pSemaphores = items;
-    } else {
-        s->pSemaphores = NULL;
-    }
-    if (mvk_get_u32(d)) {
-        void *items = mvk_alloc(d, (size_t)(s->semaphoreCount) * sizeof(uint64_t));
-        mvk_get_bytes(d, items, (size_t)(s->semaphoreCount) * sizeof(uint64_t));
-        s->pValues = items;
-    } else {
-        s->pValues = NULL;
-    }
-}
-
-void mvk_put_VkMappedMemoryRange(MvkEncoder *e, const VkMappedMemoryRange *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_handle(e, 0, (uint64_t)(s->memory));
-    mvk_put_u64(e, (uint64_t)(s->offset));
-    mvk_put_u64(e, (uint64_t)(s->size));
-}
-
-void mvk_get_VkMappedMemoryRange(MvkDecoder *d, VkMappedMemoryRange *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-    s->pNext = mvk_get_chain(d);
-    s->memory = (VkDeviceMemory)mvk_get_handle(d, 0);
-    s->offset = (VkDeviceSize)mvk_get_u64(d);
-    s->size = (VkDeviceSize)mvk_get_u64(d);
-}
-
-void mvk_put_VkSubmitInfo2(MvkEncoder *e, const VkSubmitInfo2 *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_u32(e, (uint32_t)(s->flags));
-    mvk_put_u32(e, (uint32_t)(s->waitSemaphoreInfoCount));
-    mvk_put_u32(e, s->pWaitSemaphoreInfos ? 1 : 0);
-    if (s->pWaitSemaphoreInfos) {
-        for (uint32_t i = 0; i < (uint32_t)(s->waitSemaphoreInfoCount); i++)
-            mvk_put_VkSemaphoreSubmitInfo(e, &s->pWaitSemaphoreInfos[i]);
-    }
-    mvk_put_u32(e, (uint32_t)(s->commandBufferInfoCount));
-    mvk_put_u32(e, s->pCommandBufferInfos ? 1 : 0);
-    if (s->pCommandBufferInfos) {
-        for (uint32_t i = 0; i < (uint32_t)(s->commandBufferInfoCount); i++)
-            mvk_put_VkCommandBufferSubmitInfo(e, &s->pCommandBufferInfos[i]);
-    }
-    mvk_put_u32(e, (uint32_t)(s->signalSemaphoreInfoCount));
-    mvk_put_u32(e, s->pSignalSemaphoreInfos ? 1 : 0);
-    if (s->pSignalSemaphoreInfos) {
-        for (uint32_t i = 0; i < (uint32_t)(s->signalSemaphoreInfoCount); i++)
-            mvk_put_VkSemaphoreSubmitInfo(e, &s->pSignalSemaphoreInfos[i]);
-    }
-}
-
-void mvk_get_VkSubmitInfo2(MvkDecoder *d, VkSubmitInfo2 *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    s->pNext = mvk_get_chain(d);
-    s->flags = (VkSubmitFlags)mvk_get_u32(d);
-    s->waitSemaphoreInfoCount = (uint32_t)mvk_get_u32(d);
-    if (mvk_get_u32(d)) {
-        VkSemaphoreSubmitInfo *items = mvk_alloc(d, (size_t)(s->waitSemaphoreInfoCount) * sizeof(VkSemaphoreSubmitInfo));
-        for (uint32_t i = 0; i < (uint32_t)(s->waitSemaphoreInfoCount); i++)
-            mvk_get_VkSemaphoreSubmitInfo(d, &items[i]);
-        s->pWaitSemaphoreInfos = items;
-    } else {
-        s->pWaitSemaphoreInfos = NULL;
-    }
-    s->commandBufferInfoCount = (uint32_t)mvk_get_u32(d);
-    if (mvk_get_u32(d)) {
-        VkCommandBufferSubmitInfo *items = mvk_alloc(d, (size_t)(s->commandBufferInfoCount) * sizeof(VkCommandBufferSubmitInfo));
-        for (uint32_t i = 0; i < (uint32_t)(s->commandBufferInfoCount); i++)
-            mvk_get_VkCommandBufferSubmitInfo(d, &items[i]);
-        s->pCommandBufferInfos = items;
-    } else {
-        s->pCommandBufferInfos = NULL;
-    }
-    s->signalSemaphoreInfoCount = (uint32_t)mvk_get_u32(d);
-    if (mvk_get_u32(d)) {
-        VkSemaphoreSubmitInfo *items = mvk_alloc(d, (size_t)(s->signalSemaphoreInfoCount) * sizeof(VkSemaphoreSubmitInfo));
-        for (uint32_t i = 0; i < (uint32_t)(s->signalSemaphoreInfoCount); i++)
-            mvk_get_VkSemaphoreSubmitInfo(d, &items[i]);
-        s->pSignalSemaphoreInfos = items;
-    } else {
-        s->pSignalSemaphoreInfos = NULL;
-    }
-}
-
-void mvk_put_VkSemaphoreSubmitInfo(MvkEncoder *e, const VkSemaphoreSubmitInfo *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_handle(e, 0, (uint64_t)(s->semaphore));
-    mvk_put_u64(e, (uint64_t)(s->value));
-    mvk_put_u64(e, (uint64_t)(s->stageMask));
-    mvk_put_u32(e, (uint32_t)(s->deviceIndex));
-}
-
-void mvk_get_VkSemaphoreSubmitInfo(MvkDecoder *d, VkSemaphoreSubmitInfo *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    s->pNext = mvk_get_chain(d);
-    s->semaphore = (VkSemaphore)mvk_get_handle(d, 0);
-    s->value = (uint64_t)mvk_get_u64(d);
-    s->stageMask = (VkPipelineStageFlags2)mvk_get_u64(d);
-    s->deviceIndex = (uint32_t)mvk_get_u32(d);
-}
-
-void mvk_put_VkCommandBufferSubmitInfo(MvkEncoder *e, const VkCommandBufferSubmitInfo *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_handle(e, 1, mvk_dispatch_id(s->commandBuffer));
-    mvk_put_u32(e, (uint32_t)(s->deviceMask));
-}
-
-void mvk_get_VkCommandBufferSubmitInfo(MvkDecoder *d, VkCommandBufferSubmitInfo *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-    s->pNext = mvk_get_chain(d);
-    s->commandBuffer = (VkCommandBuffer)mvk_get_handle(d, 1);
-    s->deviceMask = (uint32_t)mvk_get_u32(d);
+    s->flags = (VkDeviceQueueCreateFlags)mvk_get_u32(d);
+    s->queueFamilyIndex = (uint32_t)mvk_get_u32(d);
+    s->queueIndex = (uint32_t)mvk_get_u32(d);
 }
 
 void mvk_put_VkImageCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkImageCaptureDescriptorDataInfoEXT *s)
@@ -7995,17 +8127,30 @@ void mvk_get_VkImageCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkImageCaptureDe
     s->image = (VkImage)mvk_get_handle(d, 0);
 }
 
-void mvk_put_VkEventCreateInfo(MvkEncoder *e, const VkEventCreateInfo *s)
+void mvk_put_VkImageViewCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkImageViewCaptureDescriptorDataInfoEXT *s)
 {
     mvk_put_chain(e, s->pNext);
-    mvk_put_u32(e, (uint32_t)(s->flags));
+    mvk_put_handle(e, 0, (uint64_t)(s->imageView));
 }
 
-void mvk_get_VkEventCreateInfo(MvkDecoder *d, VkEventCreateInfo *s)
+void mvk_get_VkImageViewCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkImageViewCaptureDescriptorDataInfoEXT *s)
 {
-    s->sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+    s->sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT;
     s->pNext = mvk_get_chain(d);
-    s->flags = (VkEventCreateFlags)mvk_get_u32(d);
+    s->imageView = (VkImageView)mvk_get_handle(d, 0);
+}
+
+void mvk_put_VkSamplerCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkSamplerCaptureDescriptorDataInfoEXT *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_handle(e, 0, (uint64_t)(s->sampler));
+}
+
+void mvk_get_VkSamplerCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkSamplerCaptureDescriptorDataInfoEXT *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_SAMPLER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT;
+    s->pNext = mvk_get_chain(d);
+    s->sampler = (VkSampler)mvk_get_handle(d, 0);
 }
 
 void mvk_put_VkMemoryMapInfo(MvkEncoder *e, const VkMemoryMapInfo *s)
@@ -8025,21 +8170,6 @@ void mvk_get_VkMemoryMapInfo(MvkDecoder *d, VkMemoryMapInfo *s)
     s->memory = (VkDeviceMemory)mvk_get_handle(d, 0);
     s->offset = (VkDeviceSize)mvk_get_u64(d);
     s->size = (VkDeviceSize)mvk_get_u64(d);
-}
-
-void mvk_put_VkSemaphoreSignalInfo(MvkEncoder *e, const VkSemaphoreSignalInfo *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_handle(e, 0, (uint64_t)(s->semaphore));
-    mvk_put_u64(e, (uint64_t)(s->value));
-}
-
-void mvk_get_VkSemaphoreSignalInfo(MvkDecoder *d, VkSemaphoreSignalInfo *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
-    s->pNext = mvk_get_chain(d);
-    s->semaphore = (VkSemaphore)mvk_get_handle(d, 0);
-    s->value = (uint64_t)mvk_get_u64(d);
 }
 
 void mvk_put_VkBindSparseInfo(MvkEncoder *e, const VkBindSparseInfo *s)
@@ -8241,218 +8371,6 @@ void mvk_get_VkSparseImageMemoryBind(MvkDecoder *d, VkSparseImageMemoryBind *s)
     s->flags = (VkSparseMemoryBindFlags)mvk_get_u32(d);
 }
 
-void mvk_put_VkDescriptorSetAllocateInfo(MvkEncoder *e, const VkDescriptorSetAllocateInfo *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_handle(e, 0, (uint64_t)(s->descriptorPool));
-    mvk_put_u32(e, (uint32_t)(s->descriptorSetCount));
-    mvk_put_u32(e, s->pSetLayouts ? 1 : 0);
-    if (s->pSetLayouts) {
-        for (uint32_t i = 0; i < (uint32_t)(s->descriptorSetCount); i++)
-            mvk_put_handle(e, 0, (uint64_t)(s->pSetLayouts[i]));
-    }
-}
-
-void mvk_get_VkDescriptorSetAllocateInfo(MvkDecoder *d, VkDescriptorSetAllocateInfo *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    s->pNext = mvk_get_chain(d);
-    s->descriptorPool = (VkDescriptorPool)mvk_get_handle(d, 0);
-    s->descriptorSetCount = (uint32_t)mvk_get_u32(d);
-    if (mvk_get_u32(d)) {
-        VkDescriptorSetLayout *items = mvk_alloc(d, (size_t)(s->descriptorSetCount) * sizeof(VkDescriptorSetLayout));
-        for (uint32_t i = 0; i < (uint32_t)(s->descriptorSetCount); i++)
-            items[i] = (VkDescriptorSetLayout)mvk_get_handle(d, 0);
-        s->pSetLayouts = items;
-    } else {
-        s->pSetLayouts = NULL;
-    }
-}
-
-void mvk_put_VkFenceCreateInfo(MvkEncoder *e, const VkFenceCreateInfo *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_u32(e, (uint32_t)(s->flags));
-}
-
-void mvk_get_VkFenceCreateInfo(MvkDecoder *d, VkFenceCreateInfo *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    s->pNext = mvk_get_chain(d);
-    s->flags = (VkFenceCreateFlags)mvk_get_u32(d);
-}
-
-void mvk_put_VkSamplerCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkSamplerCaptureDescriptorDataInfoEXT *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_handle(e, 0, (uint64_t)(s->sampler));
-}
-
-void mvk_get_VkSamplerCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkSamplerCaptureDescriptorDataInfoEXT *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_SAMPLER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT;
-    s->pNext = mvk_get_chain(d);
-    s->sampler = (VkSampler)mvk_get_handle(d, 0);
-}
-
-void mvk_put_VkLayerProperties(MvkEncoder *e, const VkLayerProperties *s)
-{
-    mvk_put_bytes(e, s->layerName, (size_t)(VK_MAX_EXTENSION_NAME_SIZE) * sizeof((s->layerName)[0]));
-    mvk_put_u32(e, (uint32_t)(s->specVersion));
-    mvk_put_u32(e, (uint32_t)(s->implementationVersion));
-    mvk_put_bytes(e, s->description, (size_t)(VK_MAX_DESCRIPTION_SIZE) * sizeof((s->description)[0]));
-}
-
-void mvk_get_VkLayerProperties(MvkDecoder *d, VkLayerProperties *s)
-{
-    mvk_get_bytes(d, s->layerName, (size_t)(VK_MAX_EXTENSION_NAME_SIZE) * sizeof((s->layerName)[0]));
-    s->specVersion = (uint32_t)mvk_get_u32(d);
-    s->implementationVersion = (uint32_t)mvk_get_u32(d);
-    mvk_get_bytes(d, s->description, (size_t)(VK_MAX_DESCRIPTION_SIZE) * sizeof((s->description)[0]));
-}
-
-void mvk_put_VkAccelerationStructureCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkAccelerationStructureCaptureDescriptorDataInfoEXT *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_handle(e, 0, (uint64_t)(s->accelerationStructure));
-    mvk_put_handle(e, 0, (uint64_t)(s->accelerationStructureNV));
-}
-
-void mvk_get_VkAccelerationStructureCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkAccelerationStructureCaptureDescriptorDataInfoEXT *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT;
-    s->pNext = mvk_get_chain(d);
-    s->accelerationStructure = (VkAccelerationStructureKHR)mvk_get_handle(d, 0);
-    s->accelerationStructureNV = (VkAccelerationStructureNV)mvk_get_handle(d, 0);
-}
-
-void mvk_put_VkPhysicalDeviceGroupProperties(MvkEncoder *e, const VkPhysicalDeviceGroupProperties *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_u32(e, (uint32_t)(s->physicalDeviceCount));
-    mvk_put_bytes(e, s->physicalDevices, (size_t)(VK_MAX_DEVICE_GROUP_SIZE) * sizeof((s->physicalDevices)[0]));
-    mvk_put_u32(e, (uint32_t)(s->subsetAllocation));
-}
-
-void mvk_get_VkPhysicalDeviceGroupProperties(MvkDecoder *d, VkPhysicalDeviceGroupProperties *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
-    s->pNext = mvk_get_chain(d);
-    s->physicalDeviceCount = (uint32_t)mvk_get_u32(d);
-    mvk_get_bytes(d, s->physicalDevices, (size_t)(VK_MAX_DEVICE_GROUP_SIZE) * sizeof((s->physicalDevices)[0]));
-    s->subsetAllocation = (VkBool32)mvk_get_u32(d);
-}
-
-void mvk_put_VkSemaphoreCreateInfo(MvkEncoder *e, const VkSemaphoreCreateInfo *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_u32(e, (uint32_t)(s->flags));
-}
-
-void mvk_get_VkSemaphoreCreateInfo(MvkDecoder *d, VkSemaphoreCreateInfo *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    s->pNext = mvk_get_chain(d);
-    s->flags = (VkSemaphoreCreateFlags)mvk_get_u32(d);
-}
-
-void mvk_put_VkDeviceCreateInfo(MvkEncoder *e, const VkDeviceCreateInfo *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_u32(e, (uint32_t)(s->flags));
-    mvk_put_u32(e, (uint32_t)(s->queueCreateInfoCount));
-    mvk_put_u32(e, s->pQueueCreateInfos ? 1 : 0);
-    if (s->pQueueCreateInfos) {
-        for (uint32_t i = 0; i < (uint32_t)(s->queueCreateInfoCount); i++)
-            mvk_put_VkDeviceQueueCreateInfo(e, &s->pQueueCreateInfos[i]);
-    }
-    mvk_put_u32(e, (uint32_t)(s->enabledLayerCount));
-    mvk_put_u32(e, s->ppEnabledLayerNames ? 1 : 0);
-    if (s->ppEnabledLayerNames)
-        for (uint32_t i = 0; i < (uint32_t)(s->enabledLayerCount); i++)
-            mvk_put_string(e, s->ppEnabledLayerNames[i]);
-    mvk_put_u32(e, (uint32_t)(s->enabledExtensionCount));
-    mvk_put_u32(e, s->ppEnabledExtensionNames ? 1 : 0);
-    if (s->ppEnabledExtensionNames)
-        for (uint32_t i = 0; i < (uint32_t)(s->enabledExtensionCount); i++)
-            mvk_put_string(e, s->ppEnabledExtensionNames[i]);
-    mvk_put_u32(e, s->pEnabledFeatures ? 1 : 0);
-    if (s->pEnabledFeatures) {
-        for (uint32_t i = 0; i < (uint32_t)(1); i++)
-            mvk_put_VkPhysicalDeviceFeatures(e, &s->pEnabledFeatures[i]);
-    }
-}
-
-void mvk_get_VkDeviceCreateInfo(MvkDecoder *d, VkDeviceCreateInfo *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    s->pNext = mvk_get_chain(d);
-    s->flags = (VkDeviceCreateFlags)mvk_get_u32(d);
-    s->queueCreateInfoCount = (uint32_t)mvk_get_u32(d);
-    if (mvk_get_u32(d)) {
-        VkDeviceQueueCreateInfo *items = mvk_alloc(d, (size_t)(s->queueCreateInfoCount) * sizeof(VkDeviceQueueCreateInfo));
-        for (uint32_t i = 0; i < (uint32_t)(s->queueCreateInfoCount); i++)
-            mvk_get_VkDeviceQueueCreateInfo(d, &items[i]);
-        s->pQueueCreateInfos = items;
-    } else {
-        s->pQueueCreateInfos = NULL;
-    }
-    s->enabledLayerCount = (uint32_t)mvk_get_u32(d);
-    if (mvk_get_u32(d)) {
-        const char **strings = mvk_alloc(d, sizeof(char *) * (size_t)(s->enabledLayerCount));
-        for (uint32_t i = 0; i < (uint32_t)(s->enabledLayerCount); i++)
-            strings[i] = mvk_get_string(d);
-        s->ppEnabledLayerNames = strings;
-    } else {
-        s->ppEnabledLayerNames = NULL;
-    }
-    s->enabledExtensionCount = (uint32_t)mvk_get_u32(d);
-    if (mvk_get_u32(d)) {
-        const char **strings = mvk_alloc(d, sizeof(char *) * (size_t)(s->enabledExtensionCount));
-        for (uint32_t i = 0; i < (uint32_t)(s->enabledExtensionCount); i++)
-            strings[i] = mvk_get_string(d);
-        s->ppEnabledExtensionNames = strings;
-    } else {
-        s->ppEnabledExtensionNames = NULL;
-    }
-    if (mvk_get_u32(d)) {
-        VkPhysicalDeviceFeatures *items = mvk_alloc(d, (size_t)(1) * sizeof(VkPhysicalDeviceFeatures));
-        for (uint32_t i = 0; i < (uint32_t)(1); i++)
-            mvk_get_VkPhysicalDeviceFeatures(d, &items[i]);
-        s->pEnabledFeatures = items;
-    } else {
-        s->pEnabledFeatures = NULL;
-    }
-}
-
-void mvk_put_VkDeviceQueueCreateInfo(MvkEncoder *e, const VkDeviceQueueCreateInfo *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_u32(e, (uint32_t)(s->flags));
-    mvk_put_u32(e, (uint32_t)(s->queueFamilyIndex));
-    mvk_put_u32(e, (uint32_t)(s->queueCount));
-    mvk_put_u32(e, s->pQueuePriorities ? 1 : 0);
-    if (s->pQueuePriorities) {
-        mvk_put_bytes(e, s->pQueuePriorities, (size_t)(s->queueCount) * 4);
-    }
-}
-
-void mvk_get_VkDeviceQueueCreateInfo(MvkDecoder *d, VkDeviceQueueCreateInfo *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    s->pNext = mvk_get_chain(d);
-    s->flags = (VkDeviceQueueCreateFlags)mvk_get_u32(d);
-    s->queueFamilyIndex = (uint32_t)mvk_get_u32(d);
-    s->queueCount = (uint32_t)mvk_get_u32(d);
-    if (mvk_get_u32(d)) {
-        void *items = mvk_alloc(d, (size_t)(s->queueCount) * sizeof(float));
-        mvk_get_bytes(d, items, (size_t)(s->queueCount) * sizeof(float));
-        s->pQueuePriorities = items;
-    } else {
-        s->pQueuePriorities = NULL;
-    }
-}
-
 void mvk_put_VkSubmitInfo(MvkEncoder *e, const VkSubmitInfo *s)
 {
     mvk_put_chain(e, s->pNext);
@@ -8520,6 +8438,113 @@ void mvk_get_VkSubmitInfo(MvkDecoder *d, VkSubmitInfo *s)
     }
 }
 
+void mvk_put_VkSubmitInfo2(MvkEncoder *e, const VkSubmitInfo2 *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_u32(e, (uint32_t)(s->flags));
+    mvk_put_u32(e, (uint32_t)(s->waitSemaphoreInfoCount));
+    mvk_put_u32(e, s->pWaitSemaphoreInfos ? 1 : 0);
+    if (s->pWaitSemaphoreInfos) {
+        for (uint32_t i = 0; i < (uint32_t)(s->waitSemaphoreInfoCount); i++)
+            mvk_put_VkSemaphoreSubmitInfo(e, &s->pWaitSemaphoreInfos[i]);
+    }
+    mvk_put_u32(e, (uint32_t)(s->commandBufferInfoCount));
+    mvk_put_u32(e, s->pCommandBufferInfos ? 1 : 0);
+    if (s->pCommandBufferInfos) {
+        for (uint32_t i = 0; i < (uint32_t)(s->commandBufferInfoCount); i++)
+            mvk_put_VkCommandBufferSubmitInfo(e, &s->pCommandBufferInfos[i]);
+    }
+    mvk_put_u32(e, (uint32_t)(s->signalSemaphoreInfoCount));
+    mvk_put_u32(e, s->pSignalSemaphoreInfos ? 1 : 0);
+    if (s->pSignalSemaphoreInfos) {
+        for (uint32_t i = 0; i < (uint32_t)(s->signalSemaphoreInfoCount); i++)
+            mvk_put_VkSemaphoreSubmitInfo(e, &s->pSignalSemaphoreInfos[i]);
+    }
+}
+
+void mvk_get_VkSubmitInfo2(MvkDecoder *d, VkSubmitInfo2 *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    s->pNext = mvk_get_chain(d);
+    s->flags = (VkSubmitFlags)mvk_get_u32(d);
+    s->waitSemaphoreInfoCount = (uint32_t)mvk_get_u32(d);
+    if (mvk_get_u32(d)) {
+        VkSemaphoreSubmitInfo *items = mvk_alloc(d, (size_t)(s->waitSemaphoreInfoCount) * sizeof(VkSemaphoreSubmitInfo));
+        for (uint32_t i = 0; i < (uint32_t)(s->waitSemaphoreInfoCount); i++)
+            mvk_get_VkSemaphoreSubmitInfo(d, &items[i]);
+        s->pWaitSemaphoreInfos = items;
+    } else {
+        s->pWaitSemaphoreInfos = NULL;
+    }
+    s->commandBufferInfoCount = (uint32_t)mvk_get_u32(d);
+    if (mvk_get_u32(d)) {
+        VkCommandBufferSubmitInfo *items = mvk_alloc(d, (size_t)(s->commandBufferInfoCount) * sizeof(VkCommandBufferSubmitInfo));
+        for (uint32_t i = 0; i < (uint32_t)(s->commandBufferInfoCount); i++)
+            mvk_get_VkCommandBufferSubmitInfo(d, &items[i]);
+        s->pCommandBufferInfos = items;
+    } else {
+        s->pCommandBufferInfos = NULL;
+    }
+    s->signalSemaphoreInfoCount = (uint32_t)mvk_get_u32(d);
+    if (mvk_get_u32(d)) {
+        VkSemaphoreSubmitInfo *items = mvk_alloc(d, (size_t)(s->signalSemaphoreInfoCount) * sizeof(VkSemaphoreSubmitInfo));
+        for (uint32_t i = 0; i < (uint32_t)(s->signalSemaphoreInfoCount); i++)
+            mvk_get_VkSemaphoreSubmitInfo(d, &items[i]);
+        s->pSignalSemaphoreInfos = items;
+    } else {
+        s->pSignalSemaphoreInfos = NULL;
+    }
+}
+
+void mvk_put_VkSemaphoreSubmitInfo(MvkEncoder *e, const VkSemaphoreSubmitInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_handle(e, 0, (uint64_t)(s->semaphore));
+    mvk_put_u64(e, (uint64_t)(s->value));
+    mvk_put_u64(e, (uint64_t)(s->stageMask));
+    mvk_put_u32(e, (uint32_t)(s->deviceIndex));
+}
+
+void mvk_get_VkSemaphoreSubmitInfo(MvkDecoder *d, VkSemaphoreSubmitInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->semaphore = (VkSemaphore)mvk_get_handle(d, 0);
+    s->value = (uint64_t)mvk_get_u64(d);
+    s->stageMask = (VkPipelineStageFlags2)mvk_get_u64(d);
+    s->deviceIndex = (uint32_t)mvk_get_u32(d);
+}
+
+void mvk_put_VkCommandBufferSubmitInfo(MvkEncoder *e, const VkCommandBufferSubmitInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_handle(e, 1, mvk_dispatch_id(s->commandBuffer));
+    mvk_put_u32(e, (uint32_t)(s->deviceMask));
+}
+
+void mvk_get_VkCommandBufferSubmitInfo(MvkDecoder *d, VkCommandBufferSubmitInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->commandBuffer = (VkCommandBuffer)mvk_get_handle(d, 1);
+    s->deviceMask = (uint32_t)mvk_get_u32(d);
+}
+
+void mvk_put_VkSemaphoreSignalInfo(MvkEncoder *e, const VkSemaphoreSignalInfo *s)
+{
+    mvk_put_chain(e, s->pNext);
+    mvk_put_handle(e, 0, (uint64_t)(s->semaphore));
+    mvk_put_u64(e, (uint64_t)(s->value));
+}
+
+void mvk_get_VkSemaphoreSignalInfo(MvkDecoder *d, VkSemaphoreSignalInfo *s)
+{
+    s->sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+    s->pNext = mvk_get_chain(d);
+    s->semaphore = (VkSemaphore)mvk_get_handle(d, 0);
+    s->value = (uint64_t)mvk_get_u64(d);
+}
+
 void mvk_put_VkMemoryUnmapInfo(MvkEncoder *e, const VkMemoryUnmapInfo *s)
 {
     mvk_put_chain(e, s->pNext);
@@ -8535,203 +8560,203 @@ void mvk_get_VkMemoryUnmapInfo(MvkDecoder *d, VkMemoryUnmapInfo *s)
     s->memory = (VkDeviceMemory)mvk_get_handle(d, 0);
 }
 
-void mvk_put_VkInstanceCreateInfo(MvkEncoder *e, const VkInstanceCreateInfo *s)
+void mvk_put_VkSemaphoreWaitInfo(MvkEncoder *e, const VkSemaphoreWaitInfo *s)
 {
     mvk_put_chain(e, s->pNext);
     mvk_put_u32(e, (uint32_t)(s->flags));
-    mvk_put_u32(e, s->pApplicationInfo ? 1 : 0);
-    if (s->pApplicationInfo) {
-        for (uint32_t i = 0; i < (uint32_t)(1); i++)
-            mvk_put_VkApplicationInfo(e, &s->pApplicationInfo[i]);
+    mvk_put_u32(e, (uint32_t)(s->semaphoreCount));
+    mvk_put_u32(e, s->pSemaphores ? 1 : 0);
+    if (s->pSemaphores) {
+        for (uint32_t i = 0; i < (uint32_t)(s->semaphoreCount); i++)
+            mvk_put_handle(e, 0, (uint64_t)(s->pSemaphores[i]));
     }
-    mvk_put_u32(e, (uint32_t)(s->enabledLayerCount));
-    mvk_put_u32(e, s->ppEnabledLayerNames ? 1 : 0);
-    if (s->ppEnabledLayerNames)
-        for (uint32_t i = 0; i < (uint32_t)(s->enabledLayerCount); i++)
-            mvk_put_string(e, s->ppEnabledLayerNames[i]);
-    mvk_put_u32(e, (uint32_t)(s->enabledExtensionCount));
-    mvk_put_u32(e, s->ppEnabledExtensionNames ? 1 : 0);
-    if (s->ppEnabledExtensionNames)
-        for (uint32_t i = 0; i < (uint32_t)(s->enabledExtensionCount); i++)
-            mvk_put_string(e, s->ppEnabledExtensionNames[i]);
+    mvk_put_u32(e, s->pValues ? 1 : 0);
+    if (s->pValues) {
+        mvk_put_bytes(e, s->pValues, (size_t)(s->semaphoreCount) * 8);
+    }
 }
 
-void mvk_get_VkInstanceCreateInfo(MvkDecoder *d, VkInstanceCreateInfo *s)
+void mvk_get_VkSemaphoreWaitInfo(MvkDecoder *d, VkSemaphoreWaitInfo *s)
 {
-    s->sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    s->sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
     s->pNext = mvk_get_chain(d);
-    s->flags = (VkInstanceCreateFlags)mvk_get_u32(d);
+    s->flags = (VkSemaphoreWaitFlags)mvk_get_u32(d);
+    s->semaphoreCount = (uint32_t)mvk_get_u32(d);
     if (mvk_get_u32(d)) {
-        VkApplicationInfo *items = mvk_alloc(d, (size_t)(1) * sizeof(VkApplicationInfo));
-        for (uint32_t i = 0; i < (uint32_t)(1); i++)
-            mvk_get_VkApplicationInfo(d, &items[i]);
-        s->pApplicationInfo = items;
+        VkSemaphore *items = mvk_alloc(d, (size_t)(s->semaphoreCount) * sizeof(VkSemaphore));
+        for (uint32_t i = 0; i < (uint32_t)(s->semaphoreCount); i++)
+            items[i] = (VkSemaphore)mvk_get_handle(d, 0);
+        s->pSemaphores = items;
     } else {
-        s->pApplicationInfo = NULL;
+        s->pSemaphores = NULL;
     }
-    s->enabledLayerCount = (uint32_t)mvk_get_u32(d);
     if (mvk_get_u32(d)) {
-        const char **strings = mvk_alloc(d, sizeof(char *) * (size_t)(s->enabledLayerCount));
-        for (uint32_t i = 0; i < (uint32_t)(s->enabledLayerCount); i++)
-            strings[i] = mvk_get_string(d);
-        s->ppEnabledLayerNames = strings;
+        void *items = mvk_alloc(d, (size_t)(s->semaphoreCount) * sizeof(uint64_t));
+        mvk_get_bytes(d, items, (size_t)(s->semaphoreCount) * sizeof(uint64_t));
+        s->pValues = items;
     } else {
-        s->ppEnabledLayerNames = NULL;
-    }
-    s->enabledExtensionCount = (uint32_t)mvk_get_u32(d);
-    if (mvk_get_u32(d)) {
-        const char **strings = mvk_alloc(d, sizeof(char *) * (size_t)(s->enabledExtensionCount));
-        for (uint32_t i = 0; i < (uint32_t)(s->enabledExtensionCount); i++)
-            strings[i] = mvk_get_string(d);
-        s->ppEnabledExtensionNames = strings;
-    } else {
-        s->ppEnabledExtensionNames = NULL;
+        s->pValues = NULL;
     }
 }
 
-void mvk_put_VkApplicationInfo(MvkEncoder *e, const VkApplicationInfo *s)
+void mvk_put_VkResourceDescriptorInfoEXT(MvkEncoder *e, const VkResourceDescriptorInfoEXT *s)
 {
     mvk_put_chain(e, s->pNext);
-    mvk_put_string(e, s->pApplicationName);
-    mvk_put_u32(e, (uint32_t)(s->applicationVersion));
-    mvk_put_string(e, s->pEngineName);
-    mvk_put_u32(e, (uint32_t)(s->engineVersion));
-    mvk_put_u32(e, (uint32_t)(s->apiVersion));
+    mvk_put_u32(e, (uint32_t)(s->type));
+    switch ((int)(s->type)) {
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+    case VK_DESCRIPTOR_TYPE_BLOCK_MATCH_IMAGE_QCOM:
+    case VK_DESCRIPTOR_TYPE_SAMPLE_WEIGHT_IMAGE_QCOM:
+        mvk_put_u32(e, s->data.pImage ? 1 : 0);
+        if (s->data.pImage)
+            mvk_put_VkImageDescriptorInfoEXT(e, s->data.pImage);
+        break;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+        mvk_put_u32(e, s->data.pTexelBuffer ? 1 : 0);
+        if (s->data.pTexelBuffer)
+            mvk_put_VkTexelBufferDescriptorInfoEXT(e, s->data.pTexelBuffer);
+        break;
+    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+        mvk_put_u32(e, s->data.pAddressRange ? 1 : 0);
+        if (s->data.pAddressRange)
+            mvk_put_VkDeviceAddressRangeKHR(e, s->data.pAddressRange);
+        break;
+    case VK_DESCRIPTOR_TYPE_TENSOR_ARM:
+        mvk_put_u32(e, s->data.pTensorARM ? 1 : 0);
+        if (s->data.pTensorARM)
+            mvk_put_VkTensorViewCreateInfoARM(e, s->data.pTensorARM);
+        break;
+    default:
+        break;
+    }
 }
 
-void mvk_get_VkApplicationInfo(MvkDecoder *d, VkApplicationInfo *s)
+void mvk_get_VkResourceDescriptorInfoEXT(MvkDecoder *d, VkResourceDescriptorInfoEXT *s)
 {
-    s->sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    s->sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
     s->pNext = mvk_get_chain(d);
-    s->pApplicationName = mvk_get_string(d);
-    s->applicationVersion = (uint32_t)mvk_get_u32(d);
-    s->pEngineName = mvk_get_string(d);
-    s->engineVersion = (uint32_t)mvk_get_u32(d);
-    s->apiVersion = (uint32_t)mvk_get_u32(d);
+    s->type = (VkDescriptorType)mvk_get_u32(d);
+    switch ((int)(s->type)) {
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+    case VK_DESCRIPTOR_TYPE_BLOCK_MATCH_IMAGE_QCOM:
+    case VK_DESCRIPTOR_TYPE_SAMPLE_WEIGHT_IMAGE_QCOM:
+        if (mvk_get_u32(d)) {
+            VkImageDescriptorInfoEXT *item = mvk_alloc(d, sizeof(VkImageDescriptorInfoEXT));
+            mvk_get_VkImageDescriptorInfoEXT(d, item);
+            s->data.pImage = item;
+        } else {
+            s->data.pImage = NULL;
+        }
+        break;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+        if (mvk_get_u32(d)) {
+            VkTexelBufferDescriptorInfoEXT *item = mvk_alloc(d, sizeof(VkTexelBufferDescriptorInfoEXT));
+            mvk_get_VkTexelBufferDescriptorInfoEXT(d, item);
+            s->data.pTexelBuffer = item;
+        } else {
+            s->data.pTexelBuffer = NULL;
+        }
+        break;
+    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+        if (mvk_get_u32(d)) {
+            VkDeviceAddressRangeKHR *item = mvk_alloc(d, sizeof(VkDeviceAddressRangeKHR));
+            mvk_get_VkDeviceAddressRangeKHR(d, item);
+            s->data.pAddressRange = item;
+        } else {
+            s->data.pAddressRange = NULL;
+        }
+        break;
+    case VK_DESCRIPTOR_TYPE_TENSOR_ARM:
+        if (mvk_get_u32(d)) {
+            VkTensorViewCreateInfoARM *item = mvk_alloc(d, sizeof(VkTensorViewCreateInfoARM));
+            mvk_get_VkTensorViewCreateInfoARM(d, item);
+            s->data.pTensorARM = item;
+        } else {
+            s->data.pTensorARM = NULL;
+        }
+        break;
+    default:
+        memset(&s->data, 0, sizeof(s->data));
+        break;
+    }
 }
 
-void mvk_put_VkDeviceQueueInfo2(MvkEncoder *e, const VkDeviceQueueInfo2 *s)
+void mvk_put_VkResourceDescriptorDataEXT(MvkEncoder *e, const VkResourceDescriptorDataEXT *s)
+{
+    mvk_put_bytes(e, s, sizeof(*s));
+}
+
+void mvk_get_VkResourceDescriptorDataEXT(MvkDecoder *d, VkResourceDescriptorDataEXT *s)
+{
+    mvk_get_bytes(d, s, sizeof(*s));
+}
+
+void mvk_put_VkImageDescriptorInfoEXT(MvkEncoder *e, const VkImageDescriptorInfoEXT *s)
 {
     mvk_put_chain(e, s->pNext);
-    mvk_put_u32(e, (uint32_t)(s->flags));
-    mvk_put_u32(e, (uint32_t)(s->queueFamilyIndex));
-    mvk_put_u32(e, (uint32_t)(s->queueIndex));
-}
-
-void mvk_get_VkDeviceQueueInfo2(MvkDecoder *d, VkDeviceQueueInfo2 *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2;
-    s->pNext = mvk_get_chain(d);
-    s->flags = (VkDeviceQueueCreateFlags)mvk_get_u32(d);
-    s->queueFamilyIndex = (uint32_t)mvk_get_u32(d);
-    s->queueIndex = (uint32_t)mvk_get_u32(d);
-}
-
-void mvk_put_VkMemoryAllocateInfo(MvkEncoder *e, const VkMemoryAllocateInfo *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_u64(e, (uint64_t)(s->allocationSize));
-    mvk_put_u32(e, (uint32_t)(s->memoryTypeIndex));
-}
-
-void mvk_get_VkMemoryAllocateInfo(MvkDecoder *d, VkMemoryAllocateInfo *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    s->pNext = mvk_get_chain(d);
-    s->allocationSize = (VkDeviceSize)mvk_get_u64(d);
-    s->memoryTypeIndex = (uint32_t)mvk_get_u32(d);
-}
-
-void mvk_put_VkCommandBufferAllocateInfo(MvkEncoder *e, const VkCommandBufferAllocateInfo *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_handle(e, 0, (uint64_t)(s->commandPool));
-    mvk_put_u32(e, (uint32_t)(s->level));
-    mvk_put_u32(e, (uint32_t)(s->commandBufferCount));
-}
-
-void mvk_get_VkCommandBufferAllocateInfo(MvkDecoder *d, VkCommandBufferAllocateInfo *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    s->pNext = mvk_get_chain(d);
-    s->commandPool = (VkCommandPool)mvk_get_handle(d, 0);
-    s->level = (VkCommandBufferLevel)mvk_get_u32(d);
-    s->commandBufferCount = (uint32_t)mvk_get_u32(d);
-}
-
-void mvk_put_VkImageViewCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkImageViewCaptureDescriptorDataInfoEXT *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_handle(e, 0, (uint64_t)(s->imageView));
-}
-
-void mvk_get_VkImageViewCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkImageViewCaptureDescriptorDataInfoEXT *s)
-{
-    s->sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT;
-    s->pNext = mvk_get_chain(d);
-    s->imageView = (VkImageView)mvk_get_handle(d, 0);
-}
-
-void mvk_put_VkCommandBufferBeginInfo(MvkEncoder *e, const VkCommandBufferBeginInfo *s)
-{
-    mvk_put_chain(e, s->pNext);
-    mvk_put_u32(e, (uint32_t)(s->flags));
-    mvk_put_u32(e, s->pInheritanceInfo ? 1 : 0);
-    if (s->pInheritanceInfo) {
+    mvk_put_u32(e, s->pView ? 1 : 0);
+    if (s->pView) {
         for (uint32_t i = 0; i < (uint32_t)(1); i++)
-            mvk_put_VkCommandBufferInheritanceInfo(e, &s->pInheritanceInfo[i]);
+            mvk_put_VkImageViewCreateInfo(e, &s->pView[i]);
     }
+    mvk_put_u32(e, (uint32_t)(s->layout));
 }
 
-void mvk_get_VkCommandBufferBeginInfo(MvkDecoder *d, VkCommandBufferBeginInfo *s)
+void mvk_get_VkImageDescriptorInfoEXT(MvkDecoder *d, VkImageDescriptorInfoEXT *s)
 {
-    s->sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    s->sType = VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT;
     s->pNext = mvk_get_chain(d);
-    s->flags = (VkCommandBufferUsageFlags)mvk_get_u32(d);
     if (mvk_get_u32(d)) {
-        VkCommandBufferInheritanceInfo *items = mvk_alloc(d, (size_t)(1) * sizeof(VkCommandBufferInheritanceInfo));
+        VkImageViewCreateInfo *items = mvk_alloc(d, (size_t)(1) * sizeof(VkImageViewCreateInfo));
         for (uint32_t i = 0; i < (uint32_t)(1); i++)
-            mvk_get_VkCommandBufferInheritanceInfo(d, &items[i]);
-        s->pInheritanceInfo = items;
+            mvk_get_VkImageViewCreateInfo(d, &items[i]);
+        s->pView = items;
     } else {
-        s->pInheritanceInfo = NULL;
+        s->pView = NULL;
     }
+    s->layout = (VkImageLayout)mvk_get_u32(d);
 }
 
-void mvk_put_VkCommandBufferInheritanceInfo(MvkEncoder *e, const VkCommandBufferInheritanceInfo *s)
+void mvk_put_VkTexelBufferDescriptorInfoEXT(MvkEncoder *e, const VkTexelBufferDescriptorInfoEXT *s)
 {
     mvk_put_chain(e, s->pNext);
-    mvk_put_handle(e, 0, (uint64_t)(s->renderPass));
-    mvk_put_u32(e, (uint32_t)(s->subpass));
-    mvk_put_handle(e, 0, (uint64_t)(s->framebuffer));
-    mvk_put_u32(e, (uint32_t)(s->occlusionQueryEnable));
-    mvk_put_u32(e, (uint32_t)(s->queryFlags));
-    mvk_put_u32(e, (uint32_t)(s->pipelineStatistics));
+    mvk_put_u32(e, (uint32_t)(s->format));
+    mvk_put_VkDeviceAddressRangeKHR(e, &s->addressRange);
 }
 
-void mvk_get_VkCommandBufferInheritanceInfo(MvkDecoder *d, VkCommandBufferInheritanceInfo *s)
+void mvk_get_VkTexelBufferDescriptorInfoEXT(MvkDecoder *d, VkTexelBufferDescriptorInfoEXT *s)
 {
-    s->sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+    s->sType = VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT;
     s->pNext = mvk_get_chain(d);
-    s->renderPass = (VkRenderPass)mvk_get_handle(d, 0);
-    s->subpass = (uint32_t)mvk_get_u32(d);
-    s->framebuffer = (VkFramebuffer)mvk_get_handle(d, 0);
-    s->occlusionQueryEnable = (VkBool32)mvk_get_u32(d);
-    s->queryFlags = (VkQueryControlFlags)mvk_get_u32(d);
-    s->pipelineStatistics = (VkQueryPipelineStatisticFlags)mvk_get_u32(d);
+    s->format = (VkFormat)mvk_get_u32(d);
+    mvk_get_VkDeviceAddressRangeKHR(d, (VkDeviceAddressRangeKHR *)&s->addressRange);
 }
 
-void mvk_put_VkBufferCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkBufferCaptureDescriptorDataInfoEXT *s)
+void mvk_put_VkTensorViewCreateInfoARM(MvkEncoder *e, const VkTensorViewCreateInfoARM *s)
 {
     mvk_put_chain(e, s->pNext);
-    mvk_put_handle(e, 0, (uint64_t)(s->buffer));
+    mvk_put_u64(e, (uint64_t)(s->flags));
+    mvk_put_handle(e, 0, (uint64_t)(s->tensor));
+    mvk_put_u32(e, (uint32_t)(s->format));
 }
 
-void mvk_get_VkBufferCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkBufferCaptureDescriptorDataInfoEXT *s)
+void mvk_get_VkTensorViewCreateInfoARM(MvkDecoder *d, VkTensorViewCreateInfoARM *s)
 {
-    s->sType = VK_STRUCTURE_TYPE_BUFFER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT;
+    s->sType = VK_STRUCTURE_TYPE_TENSOR_VIEW_CREATE_INFO_ARM;
     s->pNext = mvk_get_chain(d);
-    s->buffer = (VkBuffer)mvk_get_handle(d, 0);
+    s->flags = (VkTensorViewCreateFlagsARM)mvk_get_u64(d);
+    s->tensor = (VkTensorARM)mvk_get_handle(d, 0);
+    s->format = (VkFormat)mvk_get_u32(d);
 }
 
 void mvk_put_VkBufferUsageFlags2CreateInfo(MvkEncoder *e, const VkBufferUsageFlags2CreateInfo *s)
@@ -18745,14 +18770,25 @@ void mvk_put_VkDescriptorSetAndBindingMappingEXT(MvkEncoder *e, const VkDescript
     case VK_DESCRIPTOR_MAPPING_SOURCE_RESOURCE_HEAP_DATA_EXT:
         mvk_put_VkDescriptorMappingSourceHeapDataEXT(e, &s->sourceData.heapData);
         break;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_DATA_EXT:
+        mvk_put_u32(e, s->sourceData.pushDataOffset);
+        break;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT:
+        mvk_put_u32(e, s->sourceData.pushAddressOffset);
+        break;
     case VK_DESCRIPTOR_MAPPING_SOURCE_INDIRECT_ADDRESS_EXT:
         mvk_put_VkDescriptorMappingSourceIndirectAddressEXT(e, &s->sourceData.indirectAddress);
         break;
     case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_SHADER_RECORD_INDEX_EXT:
         mvk_put_VkDescriptorMappingSourceShaderRecordIndexEXT(e, &s->sourceData.shaderRecordIndex);
         break;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_DATA_EXT:
+        mvk_put_u32(e, s->sourceData.shaderRecordDataOffset);
+        break;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_ADDRESS_EXT:
+        mvk_put_u32(e, s->sourceData.shaderRecordAddressOffset);
+        break;
     default:
-        mvk_put_bytes(e, &s->sourceData, sizeof(s->sourceData));
         break;
     }
 }
@@ -18782,14 +18818,26 @@ void mvk_get_VkDescriptorSetAndBindingMappingEXT(MvkDecoder *d, VkDescriptorSetA
     case VK_DESCRIPTOR_MAPPING_SOURCE_RESOURCE_HEAP_DATA_EXT:
         mvk_get_VkDescriptorMappingSourceHeapDataEXT(d, &s->sourceData.heapData);
         break;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_DATA_EXT:
+        s->sourceData.pushDataOffset = mvk_get_u32(d);
+        break;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT:
+        s->sourceData.pushAddressOffset = mvk_get_u32(d);
+        break;
     case VK_DESCRIPTOR_MAPPING_SOURCE_INDIRECT_ADDRESS_EXT:
         mvk_get_VkDescriptorMappingSourceIndirectAddressEXT(d, &s->sourceData.indirectAddress);
         break;
     case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_SHADER_RECORD_INDEX_EXT:
         mvk_get_VkDescriptorMappingSourceShaderRecordIndexEXT(d, &s->sourceData.shaderRecordIndex);
         break;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_DATA_EXT:
+        s->sourceData.shaderRecordDataOffset = mvk_get_u32(d);
+        break;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_ADDRESS_EXT:
+        s->sourceData.shaderRecordAddressOffset = mvk_get_u32(d);
+        break;
     default:
-        mvk_get_bytes(d, &s->sourceData, sizeof(s->sourceData));
+        memset(&s->sourceData, 0, sizeof(s->sourceData));
         break;
     }
 }
@@ -19606,10 +19654,6 @@ size_t mvk_struct_size(VkStructureType type)
     case VK_STRUCTURE_TYPE_GPA_SESSION_CREATE_INFO_AMD: return sizeof(VkGpaSessionCreateInfoAMD);
     case VK_STRUCTURE_TYPE_GPA_DEVICE_CLOCK_MODE_INFO_AMD: return sizeof(VkGpaDeviceClockModeInfoAMD);
     case VK_STRUCTURE_TYPE_GPA_DEVICE_GET_CLOCK_INFO_AMD: return sizeof(VkGpaDeviceGetClockInfoAMD);
-    case VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT: return sizeof(VkResourceDescriptorInfoEXT);
-    case VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT: return sizeof(VkImageDescriptorInfoEXT);
-    case VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: return sizeof(VkTexelBufferDescriptorInfoEXT);
-    case VK_STRUCTURE_TYPE_TENSOR_VIEW_CREATE_INFO_ARM: return sizeof(VkTensorViewCreateInfoARM);
     case VK_STRUCTURE_TYPE_BIND_HEAP_INFO_EXT: return sizeof(VkBindHeapInfoEXT);
     case VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT: return sizeof(VkPushDataInfoEXT);
     case VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT: return sizeof(VkSamplerCustomBorderColorCreateInfoEXT);
@@ -19728,38 +19772,42 @@ size_t mvk_struct_size(VkStructureType type)
     case VK_STRUCTURE_TYPE_COMPUTE_OCCUPANCY_PRIORITY_PARAMETERS_NV: return sizeof(VkComputeOccupancyPriorityParametersNV);
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_INFO_2_EXT: return sizeof(VkPhysicalDeviceCooperativeMatrixInfo2EXT);
     case VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_2_EXT: return sizeof(VkCooperativeMatrixProperties2EXT);
+    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: return sizeof(VkCommandBufferAllocateInfo);
+    case VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: return sizeof(VkDescriptorSetAllocateInfo);
+    case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: return sizeof(VkMemoryAllocateInfo);
+    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: return sizeof(VkCommandBufferBeginInfo);
+    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO: return sizeof(VkCommandBufferInheritanceInfo);
     case VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: return sizeof(VkDescriptorPoolCreateInfo);
+    case VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: return sizeof(VkDeviceCreateInfo);
+    case VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: return sizeof(VkDeviceQueueCreateInfo);
+    case VK_STRUCTURE_TYPE_EVENT_CREATE_INFO: return sizeof(VkEventCreateInfo);
+    case VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: return sizeof(VkFenceCreateInfo);
+    case VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: return sizeof(VkInstanceCreateInfo);
+    case VK_STRUCTURE_TYPE_APPLICATION_INFO: return sizeof(VkApplicationInfo);
+    case VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: return sizeof(VkSemaphoreCreateInfo);
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES: return sizeof(VkPhysicalDeviceGroupProperties);
+    case VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: return sizeof(VkMappedMemoryRange);
+    case VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: return sizeof(VkAccelerationStructureCaptureDescriptorDataInfoEXT);
+    case VK_STRUCTURE_TYPE_BUFFER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: return sizeof(VkBufferCaptureDescriptorDataInfoEXT);
     case VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT: return sizeof(VkDescriptorGetInfoEXT);
     case VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT: return sizeof(VkDescriptorAddressInfoEXT);
-    case VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO: return sizeof(VkSemaphoreWaitInfo);
-    case VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: return sizeof(VkMappedMemoryRange);
+    case VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2: return sizeof(VkDeviceQueueInfo2);
+    case VK_STRUCTURE_TYPE_IMAGE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: return sizeof(VkImageCaptureDescriptorDataInfoEXT);
+    case VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: return sizeof(VkImageViewCaptureDescriptorDataInfoEXT);
+    case VK_STRUCTURE_TYPE_SAMPLER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: return sizeof(VkSamplerCaptureDescriptorDataInfoEXT);
+    case VK_STRUCTURE_TYPE_MEMORY_MAP_INFO: return sizeof(VkMemoryMapInfo);
+    case VK_STRUCTURE_TYPE_BIND_SPARSE_INFO: return sizeof(VkBindSparseInfo);
+    case VK_STRUCTURE_TYPE_SUBMIT_INFO: return sizeof(VkSubmitInfo);
     case VK_STRUCTURE_TYPE_SUBMIT_INFO_2: return sizeof(VkSubmitInfo2);
     case VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO: return sizeof(VkSemaphoreSubmitInfo);
     case VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO: return sizeof(VkCommandBufferSubmitInfo);
-    case VK_STRUCTURE_TYPE_IMAGE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: return sizeof(VkImageCaptureDescriptorDataInfoEXT);
-    case VK_STRUCTURE_TYPE_EVENT_CREATE_INFO: return sizeof(VkEventCreateInfo);
-    case VK_STRUCTURE_TYPE_MEMORY_MAP_INFO: return sizeof(VkMemoryMapInfo);
     case VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO: return sizeof(VkSemaphoreSignalInfo);
-    case VK_STRUCTURE_TYPE_BIND_SPARSE_INFO: return sizeof(VkBindSparseInfo);
-    case VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: return sizeof(VkDescriptorSetAllocateInfo);
-    case VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: return sizeof(VkFenceCreateInfo);
-    case VK_STRUCTURE_TYPE_SAMPLER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: return sizeof(VkSamplerCaptureDescriptorDataInfoEXT);
-    case VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: return sizeof(VkAccelerationStructureCaptureDescriptorDataInfoEXT);
-    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES: return sizeof(VkPhysicalDeviceGroupProperties);
-    case VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: return sizeof(VkSemaphoreCreateInfo);
-    case VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: return sizeof(VkDeviceCreateInfo);
-    case VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: return sizeof(VkDeviceQueueCreateInfo);
-    case VK_STRUCTURE_TYPE_SUBMIT_INFO: return sizeof(VkSubmitInfo);
     case VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO: return sizeof(VkMemoryUnmapInfo);
-    case VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: return sizeof(VkInstanceCreateInfo);
-    case VK_STRUCTURE_TYPE_APPLICATION_INFO: return sizeof(VkApplicationInfo);
-    case VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2: return sizeof(VkDeviceQueueInfo2);
-    case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: return sizeof(VkMemoryAllocateInfo);
-    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: return sizeof(VkCommandBufferAllocateInfo);
-    case VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: return sizeof(VkImageViewCaptureDescriptorDataInfoEXT);
-    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: return sizeof(VkCommandBufferBeginInfo);
-    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO: return sizeof(VkCommandBufferInheritanceInfo);
-    case VK_STRUCTURE_TYPE_BUFFER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: return sizeof(VkBufferCaptureDescriptorDataInfoEXT);
+    case VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO: return sizeof(VkSemaphoreWaitInfo);
+    case VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT: return sizeof(VkResourceDescriptorInfoEXT);
+    case VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT: return sizeof(VkImageDescriptorInfoEXT);
+    case VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: return sizeof(VkTexelBufferDescriptorInfoEXT);
+    case VK_STRUCTURE_TYPE_TENSOR_VIEW_CREATE_INFO_ARM: return sizeof(VkTensorViewCreateInfoARM);
     case VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO: return sizeof(VkBufferUsageFlags2CreateInfo);
     case VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR: return sizeof(VkImageCreateFlags2CreateInfoKHR);
     case VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR: return sizeof(VkImageUsageFlags2CreateInfoKHR);
@@ -20374,7 +20422,6 @@ size_t mvk_struct_flat_size(VkStructureType type)
     case VK_STRUCTURE_TYPE_ACQUIRE_PROFILING_LOCK_INFO_KHR: return sizeof(VkAcquireProfilingLockInfoKHR);
     case VK_STRUCTURE_TYPE_GPA_DEVICE_CLOCK_MODE_INFO_AMD: return sizeof(VkGpaDeviceClockModeInfoAMD);
     case VK_STRUCTURE_TYPE_GPA_DEVICE_GET_CLOCK_INFO_AMD: return sizeof(VkGpaDeviceGetClockInfoAMD);
-    case VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: return sizeof(VkTexelBufferDescriptorInfoEXT);
     case VK_STRUCTURE_TYPE_BIND_HEAP_INFO_EXT: return sizeof(VkBindHeapInfoEXT);
     case VK_STRUCTURE_TYPE_MULTISAMPLE_PROPERTIES_EXT: return sizeof(VkMultisamplePropertiesEXT);
     case VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR: return sizeof(VkAccelerationStructureBuildSizesInfoKHR);
@@ -20427,12 +20474,13 @@ size_t mvk_struct_flat_size(VkStructureType type)
     case VK_STRUCTURE_TYPE_COMPUTE_OCCUPANCY_PRIORITY_PARAMETERS_NV: return sizeof(VkComputeOccupancyPriorityParametersNV);
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_INFO_2_EXT: return sizeof(VkPhysicalDeviceCooperativeMatrixInfo2EXT);
     case VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_2_EXT: return sizeof(VkCooperativeMatrixProperties2EXT);
-    case VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT: return sizeof(VkDescriptorAddressInfoEXT);
+    case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: return sizeof(VkMemoryAllocateInfo);
     case VK_STRUCTURE_TYPE_EVENT_CREATE_INFO: return sizeof(VkEventCreateInfo);
     case VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: return sizeof(VkFenceCreateInfo);
     case VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: return sizeof(VkSemaphoreCreateInfo);
+    case VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT: return sizeof(VkDescriptorAddressInfoEXT);
     case VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2: return sizeof(VkDeviceQueueInfo2);
-    case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: return sizeof(VkMemoryAllocateInfo);
+    case VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: return sizeof(VkTexelBufferDescriptorInfoEXT);
     case VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO: return sizeof(VkBufferUsageFlags2CreateInfo);
     case VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR: return sizeof(VkImageCreateFlags2CreateInfoKHR);
     case VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR: return sizeof(VkImageUsageFlags2CreateInfoKHR);
@@ -21020,10 +21068,6 @@ void mvk_put_chain_struct(MvkEncoder *e, const VkBaseInStructure *s)
     case VK_STRUCTURE_TYPE_GPA_SESSION_CREATE_INFO_AMD: mvk_put_VkGpaSessionCreateInfoAMD(e, (const VkGpaSessionCreateInfoAMD *)s); break;
     case VK_STRUCTURE_TYPE_GPA_DEVICE_CLOCK_MODE_INFO_AMD: mvk_put_VkGpaDeviceClockModeInfoAMD(e, (const VkGpaDeviceClockModeInfoAMD *)s); break;
     case VK_STRUCTURE_TYPE_GPA_DEVICE_GET_CLOCK_INFO_AMD: mvk_put_VkGpaDeviceGetClockInfoAMD(e, (const VkGpaDeviceGetClockInfoAMD *)s); break;
-    case VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT: mvk_put_VkResourceDescriptorInfoEXT(e, (const VkResourceDescriptorInfoEXT *)s); break;
-    case VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT: mvk_put_VkImageDescriptorInfoEXT(e, (const VkImageDescriptorInfoEXT *)s); break;
-    case VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: mvk_put_VkTexelBufferDescriptorInfoEXT(e, (const VkTexelBufferDescriptorInfoEXT *)s); break;
-    case VK_STRUCTURE_TYPE_TENSOR_VIEW_CREATE_INFO_ARM: mvk_put_VkTensorViewCreateInfoARM(e, (const VkTensorViewCreateInfoARM *)s); break;
     case VK_STRUCTURE_TYPE_BIND_HEAP_INFO_EXT: mvk_put_VkBindHeapInfoEXT(e, (const VkBindHeapInfoEXT *)s); break;
     case VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT: mvk_put_VkPushDataInfoEXT(e, (const VkPushDataInfoEXT *)s); break;
     case VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT: mvk_put_VkSamplerCustomBorderColorCreateInfoEXT(e, (const VkSamplerCustomBorderColorCreateInfoEXT *)s); break;
@@ -21142,38 +21186,42 @@ void mvk_put_chain_struct(MvkEncoder *e, const VkBaseInStructure *s)
     case VK_STRUCTURE_TYPE_COMPUTE_OCCUPANCY_PRIORITY_PARAMETERS_NV: mvk_put_VkComputeOccupancyPriorityParametersNV(e, (const VkComputeOccupancyPriorityParametersNV *)s); break;
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_INFO_2_EXT: mvk_put_VkPhysicalDeviceCooperativeMatrixInfo2EXT(e, (const VkPhysicalDeviceCooperativeMatrixInfo2EXT *)s); break;
     case VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_2_EXT: mvk_put_VkCooperativeMatrixProperties2EXT(e, (const VkCooperativeMatrixProperties2EXT *)s); break;
+    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: mvk_put_VkCommandBufferAllocateInfo(e, (const VkCommandBufferAllocateInfo *)s); break;
+    case VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: mvk_put_VkDescriptorSetAllocateInfo(e, (const VkDescriptorSetAllocateInfo *)s); break;
+    case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: mvk_put_VkMemoryAllocateInfo(e, (const VkMemoryAllocateInfo *)s); break;
+    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: mvk_put_VkCommandBufferBeginInfo(e, (const VkCommandBufferBeginInfo *)s); break;
+    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO: mvk_put_VkCommandBufferInheritanceInfo(e, (const VkCommandBufferInheritanceInfo *)s); break;
     case VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: mvk_put_VkDescriptorPoolCreateInfo(e, (const VkDescriptorPoolCreateInfo *)s); break;
+    case VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: mvk_put_VkDeviceCreateInfo(e, (const VkDeviceCreateInfo *)s); break;
+    case VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: mvk_put_VkDeviceQueueCreateInfo(e, (const VkDeviceQueueCreateInfo *)s); break;
+    case VK_STRUCTURE_TYPE_EVENT_CREATE_INFO: mvk_put_VkEventCreateInfo(e, (const VkEventCreateInfo *)s); break;
+    case VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: mvk_put_VkFenceCreateInfo(e, (const VkFenceCreateInfo *)s); break;
+    case VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: mvk_put_VkInstanceCreateInfo(e, (const VkInstanceCreateInfo *)s); break;
+    case VK_STRUCTURE_TYPE_APPLICATION_INFO: mvk_put_VkApplicationInfo(e, (const VkApplicationInfo *)s); break;
+    case VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: mvk_put_VkSemaphoreCreateInfo(e, (const VkSemaphoreCreateInfo *)s); break;
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES: mvk_put_VkPhysicalDeviceGroupProperties(e, (const VkPhysicalDeviceGroupProperties *)s); break;
+    case VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: mvk_put_VkMappedMemoryRange(e, (const VkMappedMemoryRange *)s); break;
+    case VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: mvk_put_VkAccelerationStructureCaptureDescriptorDataInfoEXT(e, (const VkAccelerationStructureCaptureDescriptorDataInfoEXT *)s); break;
+    case VK_STRUCTURE_TYPE_BUFFER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: mvk_put_VkBufferCaptureDescriptorDataInfoEXT(e, (const VkBufferCaptureDescriptorDataInfoEXT *)s); break;
     case VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT: mvk_put_VkDescriptorGetInfoEXT(e, (const VkDescriptorGetInfoEXT *)s); break;
     case VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT: mvk_put_VkDescriptorAddressInfoEXT(e, (const VkDescriptorAddressInfoEXT *)s); break;
-    case VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO: mvk_put_VkSemaphoreWaitInfo(e, (const VkSemaphoreWaitInfo *)s); break;
-    case VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: mvk_put_VkMappedMemoryRange(e, (const VkMappedMemoryRange *)s); break;
+    case VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2: mvk_put_VkDeviceQueueInfo2(e, (const VkDeviceQueueInfo2 *)s); break;
+    case VK_STRUCTURE_TYPE_IMAGE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: mvk_put_VkImageCaptureDescriptorDataInfoEXT(e, (const VkImageCaptureDescriptorDataInfoEXT *)s); break;
+    case VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: mvk_put_VkImageViewCaptureDescriptorDataInfoEXT(e, (const VkImageViewCaptureDescriptorDataInfoEXT *)s); break;
+    case VK_STRUCTURE_TYPE_SAMPLER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: mvk_put_VkSamplerCaptureDescriptorDataInfoEXT(e, (const VkSamplerCaptureDescriptorDataInfoEXT *)s); break;
+    case VK_STRUCTURE_TYPE_MEMORY_MAP_INFO: mvk_put_VkMemoryMapInfo(e, (const VkMemoryMapInfo *)s); break;
+    case VK_STRUCTURE_TYPE_BIND_SPARSE_INFO: mvk_put_VkBindSparseInfo(e, (const VkBindSparseInfo *)s); break;
+    case VK_STRUCTURE_TYPE_SUBMIT_INFO: mvk_put_VkSubmitInfo(e, (const VkSubmitInfo *)s); break;
     case VK_STRUCTURE_TYPE_SUBMIT_INFO_2: mvk_put_VkSubmitInfo2(e, (const VkSubmitInfo2 *)s); break;
     case VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO: mvk_put_VkSemaphoreSubmitInfo(e, (const VkSemaphoreSubmitInfo *)s); break;
     case VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO: mvk_put_VkCommandBufferSubmitInfo(e, (const VkCommandBufferSubmitInfo *)s); break;
-    case VK_STRUCTURE_TYPE_IMAGE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: mvk_put_VkImageCaptureDescriptorDataInfoEXT(e, (const VkImageCaptureDescriptorDataInfoEXT *)s); break;
-    case VK_STRUCTURE_TYPE_EVENT_CREATE_INFO: mvk_put_VkEventCreateInfo(e, (const VkEventCreateInfo *)s); break;
-    case VK_STRUCTURE_TYPE_MEMORY_MAP_INFO: mvk_put_VkMemoryMapInfo(e, (const VkMemoryMapInfo *)s); break;
     case VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO: mvk_put_VkSemaphoreSignalInfo(e, (const VkSemaphoreSignalInfo *)s); break;
-    case VK_STRUCTURE_TYPE_BIND_SPARSE_INFO: mvk_put_VkBindSparseInfo(e, (const VkBindSparseInfo *)s); break;
-    case VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: mvk_put_VkDescriptorSetAllocateInfo(e, (const VkDescriptorSetAllocateInfo *)s); break;
-    case VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: mvk_put_VkFenceCreateInfo(e, (const VkFenceCreateInfo *)s); break;
-    case VK_STRUCTURE_TYPE_SAMPLER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: mvk_put_VkSamplerCaptureDescriptorDataInfoEXT(e, (const VkSamplerCaptureDescriptorDataInfoEXT *)s); break;
-    case VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: mvk_put_VkAccelerationStructureCaptureDescriptorDataInfoEXT(e, (const VkAccelerationStructureCaptureDescriptorDataInfoEXT *)s); break;
-    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES: mvk_put_VkPhysicalDeviceGroupProperties(e, (const VkPhysicalDeviceGroupProperties *)s); break;
-    case VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: mvk_put_VkSemaphoreCreateInfo(e, (const VkSemaphoreCreateInfo *)s); break;
-    case VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: mvk_put_VkDeviceCreateInfo(e, (const VkDeviceCreateInfo *)s); break;
-    case VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: mvk_put_VkDeviceQueueCreateInfo(e, (const VkDeviceQueueCreateInfo *)s); break;
-    case VK_STRUCTURE_TYPE_SUBMIT_INFO: mvk_put_VkSubmitInfo(e, (const VkSubmitInfo *)s); break;
     case VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO: mvk_put_VkMemoryUnmapInfo(e, (const VkMemoryUnmapInfo *)s); break;
-    case VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: mvk_put_VkInstanceCreateInfo(e, (const VkInstanceCreateInfo *)s); break;
-    case VK_STRUCTURE_TYPE_APPLICATION_INFO: mvk_put_VkApplicationInfo(e, (const VkApplicationInfo *)s); break;
-    case VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2: mvk_put_VkDeviceQueueInfo2(e, (const VkDeviceQueueInfo2 *)s); break;
-    case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: mvk_put_VkMemoryAllocateInfo(e, (const VkMemoryAllocateInfo *)s); break;
-    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: mvk_put_VkCommandBufferAllocateInfo(e, (const VkCommandBufferAllocateInfo *)s); break;
-    case VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: mvk_put_VkImageViewCaptureDescriptorDataInfoEXT(e, (const VkImageViewCaptureDescriptorDataInfoEXT *)s); break;
-    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: mvk_put_VkCommandBufferBeginInfo(e, (const VkCommandBufferBeginInfo *)s); break;
-    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO: mvk_put_VkCommandBufferInheritanceInfo(e, (const VkCommandBufferInheritanceInfo *)s); break;
-    case VK_STRUCTURE_TYPE_BUFFER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: mvk_put_VkBufferCaptureDescriptorDataInfoEXT(e, (const VkBufferCaptureDescriptorDataInfoEXT *)s); break;
+    case VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO: mvk_put_VkSemaphoreWaitInfo(e, (const VkSemaphoreWaitInfo *)s); break;
+    case VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT: mvk_put_VkResourceDescriptorInfoEXT(e, (const VkResourceDescriptorInfoEXT *)s); break;
+    case VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT: mvk_put_VkImageDescriptorInfoEXT(e, (const VkImageDescriptorInfoEXT *)s); break;
+    case VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: mvk_put_VkTexelBufferDescriptorInfoEXT(e, (const VkTexelBufferDescriptorInfoEXT *)s); break;
+    case VK_STRUCTURE_TYPE_TENSOR_VIEW_CREATE_INFO_ARM: mvk_put_VkTensorViewCreateInfoARM(e, (const VkTensorViewCreateInfoARM *)s); break;
     case VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO: mvk_put_VkBufferUsageFlags2CreateInfo(e, (const VkBufferUsageFlags2CreateInfo *)s); break;
     case VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR: mvk_put_VkImageCreateFlags2CreateInfoKHR(e, (const VkImageCreateFlags2CreateInfoKHR *)s); break;
     case VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR: mvk_put_VkImageUsageFlags2CreateInfoKHR(e, (const VkImageUsageFlags2CreateInfoKHR *)s); break;
@@ -22279,26 +22327,6 @@ void *mvk_get_chain_struct(MvkDecoder *d, VkStructureType type)
         mvk_get_VkGpaDeviceGetClockInfoAMD(d, v);
         return v;
     }
-    case VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT: {
-        VkResourceDescriptorInfoEXT *v = mvk_alloc(d, sizeof(VkResourceDescriptorInfoEXT));
-        mvk_get_VkResourceDescriptorInfoEXT(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT: {
-        VkImageDescriptorInfoEXT *v = mvk_alloc(d, sizeof(VkImageDescriptorInfoEXT));
-        mvk_get_VkImageDescriptorInfoEXT(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: {
-        VkTexelBufferDescriptorInfoEXT *v = mvk_alloc(d, sizeof(VkTexelBufferDescriptorInfoEXT));
-        mvk_get_VkTexelBufferDescriptorInfoEXT(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_TENSOR_VIEW_CREATE_INFO_ARM: {
-        VkTensorViewCreateInfoARM *v = mvk_alloc(d, sizeof(VkTensorViewCreateInfoARM));
-        mvk_get_VkTensorViewCreateInfoARM(d, v);
-        return v;
-    }
     case VK_STRUCTURE_TYPE_BIND_HEAP_INFO_EXT: {
         VkBindHeapInfoEXT *v = mvk_alloc(d, sizeof(VkBindHeapInfoEXT));
         mvk_get_VkBindHeapInfoEXT(d, v);
@@ -22889,9 +22917,89 @@ void *mvk_get_chain_struct(MvkDecoder *d, VkStructureType type)
         mvk_get_VkCooperativeMatrixProperties2EXT(d, v);
         return v;
     }
+    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: {
+        VkCommandBufferAllocateInfo *v = mvk_alloc(d, sizeof(VkCommandBufferAllocateInfo));
+        mvk_get_VkCommandBufferAllocateInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: {
+        VkDescriptorSetAllocateInfo *v = mvk_alloc(d, sizeof(VkDescriptorSetAllocateInfo));
+        mvk_get_VkDescriptorSetAllocateInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: {
+        VkMemoryAllocateInfo *v = mvk_alloc(d, sizeof(VkMemoryAllocateInfo));
+        mvk_get_VkMemoryAllocateInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: {
+        VkCommandBufferBeginInfo *v = mvk_alloc(d, sizeof(VkCommandBufferBeginInfo));
+        mvk_get_VkCommandBufferBeginInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO: {
+        VkCommandBufferInheritanceInfo *v = mvk_alloc(d, sizeof(VkCommandBufferInheritanceInfo));
+        mvk_get_VkCommandBufferInheritanceInfo(d, v);
+        return v;
+    }
     case VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: {
         VkDescriptorPoolCreateInfo *v = mvk_alloc(d, sizeof(VkDescriptorPoolCreateInfo));
         mvk_get_VkDescriptorPoolCreateInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: {
+        VkDeviceCreateInfo *v = mvk_alloc(d, sizeof(VkDeviceCreateInfo));
+        mvk_get_VkDeviceCreateInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: {
+        VkDeviceQueueCreateInfo *v = mvk_alloc(d, sizeof(VkDeviceQueueCreateInfo));
+        mvk_get_VkDeviceQueueCreateInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_EVENT_CREATE_INFO: {
+        VkEventCreateInfo *v = mvk_alloc(d, sizeof(VkEventCreateInfo));
+        mvk_get_VkEventCreateInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: {
+        VkFenceCreateInfo *v = mvk_alloc(d, sizeof(VkFenceCreateInfo));
+        mvk_get_VkFenceCreateInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: {
+        VkInstanceCreateInfo *v = mvk_alloc(d, sizeof(VkInstanceCreateInfo));
+        mvk_get_VkInstanceCreateInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_APPLICATION_INFO: {
+        VkApplicationInfo *v = mvk_alloc(d, sizeof(VkApplicationInfo));
+        mvk_get_VkApplicationInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: {
+        VkSemaphoreCreateInfo *v = mvk_alloc(d, sizeof(VkSemaphoreCreateInfo));
+        mvk_get_VkSemaphoreCreateInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES: {
+        VkPhysicalDeviceGroupProperties *v = mvk_alloc(d, sizeof(VkPhysicalDeviceGroupProperties));
+        mvk_get_VkPhysicalDeviceGroupProperties(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: {
+        VkMappedMemoryRange *v = mvk_alloc(d, sizeof(VkMappedMemoryRange));
+        mvk_get_VkMappedMemoryRange(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: {
+        VkAccelerationStructureCaptureDescriptorDataInfoEXT *v = mvk_alloc(d, sizeof(VkAccelerationStructureCaptureDescriptorDataInfoEXT));
+        mvk_get_VkAccelerationStructureCaptureDescriptorDataInfoEXT(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_BUFFER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: {
+        VkBufferCaptureDescriptorDataInfoEXT *v = mvk_alloc(d, sizeof(VkBufferCaptureDescriptorDataInfoEXT));
+        mvk_get_VkBufferCaptureDescriptorDataInfoEXT(d, v);
         return v;
     }
     case VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT: {
@@ -22904,14 +23012,39 @@ void *mvk_get_chain_struct(MvkDecoder *d, VkStructureType type)
         mvk_get_VkDescriptorAddressInfoEXT(d, v);
         return v;
     }
-    case VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO: {
-        VkSemaphoreWaitInfo *v = mvk_alloc(d, sizeof(VkSemaphoreWaitInfo));
-        mvk_get_VkSemaphoreWaitInfo(d, v);
+    case VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2: {
+        VkDeviceQueueInfo2 *v = mvk_alloc(d, sizeof(VkDeviceQueueInfo2));
+        mvk_get_VkDeviceQueueInfo2(d, v);
         return v;
     }
-    case VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: {
-        VkMappedMemoryRange *v = mvk_alloc(d, sizeof(VkMappedMemoryRange));
-        mvk_get_VkMappedMemoryRange(d, v);
+    case VK_STRUCTURE_TYPE_IMAGE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: {
+        VkImageCaptureDescriptorDataInfoEXT *v = mvk_alloc(d, sizeof(VkImageCaptureDescriptorDataInfoEXT));
+        mvk_get_VkImageCaptureDescriptorDataInfoEXT(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: {
+        VkImageViewCaptureDescriptorDataInfoEXT *v = mvk_alloc(d, sizeof(VkImageViewCaptureDescriptorDataInfoEXT));
+        mvk_get_VkImageViewCaptureDescriptorDataInfoEXT(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_SAMPLER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: {
+        VkSamplerCaptureDescriptorDataInfoEXT *v = mvk_alloc(d, sizeof(VkSamplerCaptureDescriptorDataInfoEXT));
+        mvk_get_VkSamplerCaptureDescriptorDataInfoEXT(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_MEMORY_MAP_INFO: {
+        VkMemoryMapInfo *v = mvk_alloc(d, sizeof(VkMemoryMapInfo));
+        mvk_get_VkMemoryMapInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_BIND_SPARSE_INFO: {
+        VkBindSparseInfo *v = mvk_alloc(d, sizeof(VkBindSparseInfo));
+        mvk_get_VkBindSparseInfo(d, v);
+        return v;
+    }
+    case VK_STRUCTURE_TYPE_SUBMIT_INFO: {
+        VkSubmitInfo *v = mvk_alloc(d, sizeof(VkSubmitInfo));
+        mvk_get_VkSubmitInfo(d, v);
         return v;
     }
     case VK_STRUCTURE_TYPE_SUBMIT_INFO_2: {
@@ -22929,74 +23062,9 @@ void *mvk_get_chain_struct(MvkDecoder *d, VkStructureType type)
         mvk_get_VkCommandBufferSubmitInfo(d, v);
         return v;
     }
-    case VK_STRUCTURE_TYPE_IMAGE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: {
-        VkImageCaptureDescriptorDataInfoEXT *v = mvk_alloc(d, sizeof(VkImageCaptureDescriptorDataInfoEXT));
-        mvk_get_VkImageCaptureDescriptorDataInfoEXT(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_EVENT_CREATE_INFO: {
-        VkEventCreateInfo *v = mvk_alloc(d, sizeof(VkEventCreateInfo));
-        mvk_get_VkEventCreateInfo(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_MEMORY_MAP_INFO: {
-        VkMemoryMapInfo *v = mvk_alloc(d, sizeof(VkMemoryMapInfo));
-        mvk_get_VkMemoryMapInfo(d, v);
-        return v;
-    }
     case VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO: {
         VkSemaphoreSignalInfo *v = mvk_alloc(d, sizeof(VkSemaphoreSignalInfo));
         mvk_get_VkSemaphoreSignalInfo(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_BIND_SPARSE_INFO: {
-        VkBindSparseInfo *v = mvk_alloc(d, sizeof(VkBindSparseInfo));
-        mvk_get_VkBindSparseInfo(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: {
-        VkDescriptorSetAllocateInfo *v = mvk_alloc(d, sizeof(VkDescriptorSetAllocateInfo));
-        mvk_get_VkDescriptorSetAllocateInfo(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: {
-        VkFenceCreateInfo *v = mvk_alloc(d, sizeof(VkFenceCreateInfo));
-        mvk_get_VkFenceCreateInfo(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_SAMPLER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: {
-        VkSamplerCaptureDescriptorDataInfoEXT *v = mvk_alloc(d, sizeof(VkSamplerCaptureDescriptorDataInfoEXT));
-        mvk_get_VkSamplerCaptureDescriptorDataInfoEXT(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: {
-        VkAccelerationStructureCaptureDescriptorDataInfoEXT *v = mvk_alloc(d, sizeof(VkAccelerationStructureCaptureDescriptorDataInfoEXT));
-        mvk_get_VkAccelerationStructureCaptureDescriptorDataInfoEXT(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES: {
-        VkPhysicalDeviceGroupProperties *v = mvk_alloc(d, sizeof(VkPhysicalDeviceGroupProperties));
-        mvk_get_VkPhysicalDeviceGroupProperties(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: {
-        VkSemaphoreCreateInfo *v = mvk_alloc(d, sizeof(VkSemaphoreCreateInfo));
-        mvk_get_VkSemaphoreCreateInfo(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: {
-        VkDeviceCreateInfo *v = mvk_alloc(d, sizeof(VkDeviceCreateInfo));
-        mvk_get_VkDeviceCreateInfo(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: {
-        VkDeviceQueueCreateInfo *v = mvk_alloc(d, sizeof(VkDeviceQueueCreateInfo));
-        mvk_get_VkDeviceQueueCreateInfo(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_SUBMIT_INFO: {
-        VkSubmitInfo *v = mvk_alloc(d, sizeof(VkSubmitInfo));
-        mvk_get_VkSubmitInfo(d, v);
         return v;
     }
     case VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO: {
@@ -23004,49 +23072,29 @@ void *mvk_get_chain_struct(MvkDecoder *d, VkStructureType type)
         mvk_get_VkMemoryUnmapInfo(d, v);
         return v;
     }
-    case VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: {
-        VkInstanceCreateInfo *v = mvk_alloc(d, sizeof(VkInstanceCreateInfo));
-        mvk_get_VkInstanceCreateInfo(d, v);
+    case VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO: {
+        VkSemaphoreWaitInfo *v = mvk_alloc(d, sizeof(VkSemaphoreWaitInfo));
+        mvk_get_VkSemaphoreWaitInfo(d, v);
         return v;
     }
-    case VK_STRUCTURE_TYPE_APPLICATION_INFO: {
-        VkApplicationInfo *v = mvk_alloc(d, sizeof(VkApplicationInfo));
-        mvk_get_VkApplicationInfo(d, v);
+    case VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT: {
+        VkResourceDescriptorInfoEXT *v = mvk_alloc(d, sizeof(VkResourceDescriptorInfoEXT));
+        mvk_get_VkResourceDescriptorInfoEXT(d, v);
         return v;
     }
-    case VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2: {
-        VkDeviceQueueInfo2 *v = mvk_alloc(d, sizeof(VkDeviceQueueInfo2));
-        mvk_get_VkDeviceQueueInfo2(d, v);
+    case VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT: {
+        VkImageDescriptorInfoEXT *v = mvk_alloc(d, sizeof(VkImageDescriptorInfoEXT));
+        mvk_get_VkImageDescriptorInfoEXT(d, v);
         return v;
     }
-    case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: {
-        VkMemoryAllocateInfo *v = mvk_alloc(d, sizeof(VkMemoryAllocateInfo));
-        mvk_get_VkMemoryAllocateInfo(d, v);
+    case VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: {
+        VkTexelBufferDescriptorInfoEXT *v = mvk_alloc(d, sizeof(VkTexelBufferDescriptorInfoEXT));
+        mvk_get_VkTexelBufferDescriptorInfoEXT(d, v);
         return v;
     }
-    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: {
-        VkCommandBufferAllocateInfo *v = mvk_alloc(d, sizeof(VkCommandBufferAllocateInfo));
-        mvk_get_VkCommandBufferAllocateInfo(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: {
-        VkImageViewCaptureDescriptorDataInfoEXT *v = mvk_alloc(d, sizeof(VkImageViewCaptureDescriptorDataInfoEXT));
-        mvk_get_VkImageViewCaptureDescriptorDataInfoEXT(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: {
-        VkCommandBufferBeginInfo *v = mvk_alloc(d, sizeof(VkCommandBufferBeginInfo));
-        mvk_get_VkCommandBufferBeginInfo(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO: {
-        VkCommandBufferInheritanceInfo *v = mvk_alloc(d, sizeof(VkCommandBufferInheritanceInfo));
-        mvk_get_VkCommandBufferInheritanceInfo(d, v);
-        return v;
-    }
-    case VK_STRUCTURE_TYPE_BUFFER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT: {
-        VkBufferCaptureDescriptorDataInfoEXT *v = mvk_alloc(d, sizeof(VkBufferCaptureDescriptorDataInfoEXT));
-        mvk_get_VkBufferCaptureDescriptorDataInfoEXT(d, v);
+    case VK_STRUCTURE_TYPE_TENSOR_VIEW_CREATE_INFO_ARM: {
+        VkTensorViewCreateInfoARM *v = mvk_alloc(d, sizeof(VkTensorViewCreateInfoARM));
+        mvk_get_VkTensorViewCreateInfoARM(d, v);
         return v;
     }
     case VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO: {
@@ -26182,6 +26230,7 @@ const char *const mvk_supported_extensions[] = {
     "VK_EXT_device_generated_commands",
     "VK_KHR_device_fault",
     "VK_KHR_maintenance8",
+    "VK_MESA_image_alignment_control",
     "VK_KHR_shader_fma",
     "VK_NV_push_constant_bank",
     "VK_EXT_ray_tracing_invocation_reorder",

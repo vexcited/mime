@@ -113,6 +113,11 @@ static inline MvkEncoder *mvk_device_begin(VkDevice device, uint32_t op)
 uint64_t mvk_call_end(MvkEncoder *e);
 MvkDecoder *mvk_call_wait(MvkEncoder *e);
 MvkDecoder *mvk_call_try_wait(MvkEncoder *e);
+VKAPI_ATTR VkResult VKAPI_CALL vkMxWriteDescriptors(
+  VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, uint32_t count,
+  const VkSamplerCreateInfo *samplers,
+  const VkResourceDescriptorInfoEXT *resources, VkDeviceSize size
+);
 VKAPI_ATTR VkResult VKAPI_CALL vkMxPollSemaphore(
   VkDevice device, VkSemaphore semaphore, uint64_t target, uint64_t *value
 );
@@ -284,6 +289,8 @@ VKAPI_ATTR void VKAPI_CALL mvk_raw_vkCmdBindVertexBuffers2(
   const VkBuffer *buffers, const VkDeviceSize *offsets,
   const VkDeviceSize *sizes, const VkDeviceSize *strides
 );
+VKAPI_ATTR void VKAPI_CALL mvk_raw_vkCmdPushDataEXT(
+    VkCommandBuffer buffer, const VkPushDataInfoEXT *info);
 VKAPI_ATTR void VKAPI_CALL mvk_raw_vkCmdPushDescriptorSet(
   VkCommandBuffer buffer, VkPipelineBindPoint point, VkPipelineLayout layout,
   uint32_t set, uint32_t count, const VkWriteDescriptorSet *writes

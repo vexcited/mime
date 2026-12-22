@@ -19,6 +19,16 @@ typedef VkResult(VKAPI_PTR *PFN_vkMxPollSemaphore)(
 typedef uint64_t(VKAPI_PTR *PFN_vkMxBuildSerial)(VkDevice device);
 typedef VkResult(VKAPI_PTR *PFN_vkMxBuildStatus)(VkDevice device, uint64_t before, uint64_t last);
 
+/*
+ * heap descriptors written to mapped video memory in the order of the submits
+ * around it, with no wait. fails when the memory is not mapped video memory.
+ */
+typedef VkResult(VKAPI_PTR *PFN_vkMxWriteDescriptors)(
+  VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, uint32_t count,
+  const VkSamplerCreateInfo *samplers,
+  const VkResourceDescriptorInfoEXT *resources, VkDeviceSize size
+);
+
 /* keeps memory allocated with VkExportMemoryAllocateInfo for opaque descriptors under the id. */
 typedef VkResult(VKAPI_PTR *PFN_vkMxShareExportMemory)(VkDevice device, VkDeviceMemory memory, uint64_t id);
 /* new device memory from the one kept under the id, with the exporter's size and type. */

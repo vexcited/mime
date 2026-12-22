@@ -158,6 +158,7 @@ const MvkProc mvk_share_procs[] = {
     {"vkMxBuildSerial", (PFN_vkVoidFunction)vkMxBuildSerial},
     {"vkMxBuildStatus", (PFN_vkVoidFunction)vkMxBuildStatus},
     {"vkMxPollSemaphore", (PFN_vkVoidFunction)vkMxPollSemaphore},
+    {"vkMxWriteDescriptors", (PFN_vkVoidFunction)vkMxWriteDescriptors},
     {"vkMxShareExportMemory", (PFN_vkVoidFunction)vkMxShareExportMemory},
     {"vkMxShareImportMemory", (PFN_vkVoidFunction)vkMxShareImportMemory},
     {"vkMxShareExportSemaphore", (PFN_vkVoidFunction)vkMxShareExportSemaphore},

@@ -10120,80 +10120,6 @@ static void run_vkCmdCopyGpaSessionResultsAMD(MvkCall *c)
     c->fn->vkCmdCopyGpaSessionResultsAMD(commandBuffer, gpaSession);
 }
 
-static void run_vkWriteSamplerDescriptorsEXT(MvkCall *c)
-{
-    MvkDecoder *d = &c->in;
-    VkDevice device;
-    uint32_t samplerCount;
-    VkSamplerCreateInfo * pSamplers;
-    VkHostAddressRangeEXT * pDescriptors;
-    device = (VkDevice)mvk_get_handle(d, 1);
-    samplerCount = (uint32_t)mvk_get_u32(d);
-    if (mvk_get_u32(d)) {
-        VkSamplerCreateInfo *items = mvk_alloc(d, (size_t)(samplerCount) * sizeof(VkSamplerCreateInfo));
-        for (uint32_t i = 0; i < (uint32_t)(samplerCount); i++)
-            mvk_get_VkSamplerCreateInfo(d, &items[i]);
-        pSamplers = items;
-    } else {
-        pSamplers = NULL;
-    }
-    if (mvk_get_u32(d)) {
-        VkHostAddressRangeEXT *items = mvk_alloc(d, (size_t)(samplerCount) * sizeof(VkHostAddressRangeEXT));
-        for (uint32_t i = 0; i < (uint32_t)(samplerCount); i++)
-            mvk_get_VkHostAddressRangeEXT(d, &items[i]);
-        pDescriptors = items;
-    } else {
-        pDescriptors = NULL;
-    }
-    if (d->error) {
-        mvk_malformed(c, "vkWriteSamplerDescriptorsEXT");
-        return;
-    }
-    if (!c->fn->vkWriteSamplerDescriptorsEXT) {
-        mvk_unsupported(c, "vkWriteSamplerDescriptorsEXT");
-        return;
-    }
-    VkResult result = c->fn->vkWriteSamplerDescriptorsEXT(device, samplerCount, pSamplers, pDescriptors);
-    mvk_check(c, result, "vkWriteSamplerDescriptorsEXT");
-}
-
-static void run_vkWriteResourceDescriptorsEXT(MvkCall *c)
-{
-    MvkDecoder *d = &c->in;
-    VkDevice device;
-    uint32_t resourceCount;
-    VkResourceDescriptorInfoEXT * pResources;
-    VkHostAddressRangeEXT * pDescriptors;
-    device = (VkDevice)mvk_get_handle(d, 1);
-    resourceCount = (uint32_t)mvk_get_u32(d);
-    if (mvk_get_u32(d)) {
-        VkResourceDescriptorInfoEXT *items = mvk_alloc(d, (size_t)(resourceCount) * sizeof(VkResourceDescriptorInfoEXT));
-        for (uint32_t i = 0; i < (uint32_t)(resourceCount); i++)
-            mvk_get_VkResourceDescriptorInfoEXT(d, &items[i]);
-        pResources = items;
-    } else {
-        pResources = NULL;
-    }
-    if (mvk_get_u32(d)) {
-        VkHostAddressRangeEXT *items = mvk_alloc(d, (size_t)(resourceCount) * sizeof(VkHostAddressRangeEXT));
-        for (uint32_t i = 0; i < (uint32_t)(resourceCount); i++)
-            mvk_get_VkHostAddressRangeEXT(d, &items[i]);
-        pDescriptors = items;
-    } else {
-        pDescriptors = NULL;
-    }
-    if (d->error) {
-        mvk_malformed(c, "vkWriteResourceDescriptorsEXT");
-        return;
-    }
-    if (!c->fn->vkWriteResourceDescriptorsEXT) {
-        mvk_unsupported(c, "vkWriteResourceDescriptorsEXT");
-        return;
-    }
-    VkResult result = c->fn->vkWriteResourceDescriptorsEXT(device, resourceCount, pResources, pDescriptors);
-    mvk_check(c, result, "vkWriteResourceDescriptorsEXT");
-}
-
 static void run_vkCmdBindSamplerHeapEXT(MvkCall *c)
 {
     MvkDecoder *d = &c->in;
@@ -16820,8 +16746,6 @@ const MvkRun mvk_generated_commands[MVK_OP_GENERATED_COUNT] = {
     [MVK_OP_vkGetGpaSessionResultsAMD] = run_vkGetGpaSessionResultsAMD,
     [MVK_OP_vkResetGpaSessionAMD] = run_vkResetGpaSessionAMD,
     [MVK_OP_vkCmdCopyGpaSessionResultsAMD] = run_vkCmdCopyGpaSessionResultsAMD,
-    [MVK_OP_vkWriteSamplerDescriptorsEXT] = run_vkWriteSamplerDescriptorsEXT,
-    [MVK_OP_vkWriteResourceDescriptorsEXT] = run_vkWriteResourceDescriptorsEXT,
     [MVK_OP_vkCmdBindSamplerHeapEXT] = run_vkCmdBindSamplerHeapEXT,
     [MVK_OP_vkCmdBindResourceHeapEXT] = run_vkCmdBindResourceHeapEXT,
     [MVK_OP_vkCmdPushDataEXT] = run_vkCmdPushDataEXT,
@@ -17270,8 +17194,6 @@ const char *const mvk_generated_names[MVK_OP_GENERATED_COUNT] = {
     [MVK_OP_vkGetGpaSessionResultsAMD] = "vkGetGpaSessionResultsAMD",
     [MVK_OP_vkResetGpaSessionAMD] = "vkResetGpaSessionAMD",
     [MVK_OP_vkCmdCopyGpaSessionResultsAMD] = "vkCmdCopyGpaSessionResultsAMD",
-    [MVK_OP_vkWriteSamplerDescriptorsEXT] = "vkWriteSamplerDescriptorsEXT",
-    [MVK_OP_vkWriteResourceDescriptorsEXT] = "vkWriteResourceDescriptorsEXT",
     [MVK_OP_vkCmdBindSamplerHeapEXT] = "vkCmdBindSamplerHeapEXT",
     [MVK_OP_vkCmdBindResourceHeapEXT] = "vkCmdBindResourceHeapEXT",
     [MVK_OP_vkCmdPushDataEXT] = "vkCmdPushDataEXT",

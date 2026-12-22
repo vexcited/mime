@@ -208,251 +208,249 @@ enum {
     MVK_OP_vkGetGpaSessionResultsAMD = 201,
     MVK_OP_vkResetGpaSessionAMD = 202,
     MVK_OP_vkCmdCopyGpaSessionResultsAMD = 203,
-    MVK_OP_vkWriteSamplerDescriptorsEXT = 204,
-    MVK_OP_vkWriteResourceDescriptorsEXT = 205,
-    MVK_OP_vkCmdBindSamplerHeapEXT = 206,
-    MVK_OP_vkCmdBindResourceHeapEXT = 207,
-    MVK_OP_vkCmdPushDataEXT = 208,
-    MVK_OP_vkGetImageOpaqueCaptureDataEXT = 209,
-    MVK_OP_vkGetPhysicalDeviceDescriptorSizeEXT = 210,
-    MVK_OP_vkRegisterCustomBorderColorEXT = 211,
-    MVK_OP_vkUnregisterCustomBorderColorEXT = 212,
-    MVK_OP_vkGetTensorOpaqueCaptureDataARM = 213,
-    MVK_OP_vkCmdSetSampleLocationsEXT = 214,
-    MVK_OP_vkGetPhysicalDeviceMultisamplePropertiesEXT = 215,
-    MVK_OP_vkCreateAccelerationStructureKHR = 216,
-    MVK_OP_vkDestroyAccelerationStructureKHR = 217,
-    MVK_OP_vkCmdBuildAccelerationStructuresKHR = 218,
-    MVK_OP_vkCmdBuildAccelerationStructuresIndirectKHR = 219,
-    MVK_OP_vkBuildAccelerationStructuresKHR = 220,
-    MVK_OP_vkCopyAccelerationStructureKHR = 221,
-    MVK_OP_vkCopyAccelerationStructureToMemoryKHR = 222,
-    MVK_OP_vkCopyMemoryToAccelerationStructureKHR = 223,
-    MVK_OP_vkWriteAccelerationStructuresPropertiesKHR = 224,
-    MVK_OP_vkCmdCopyAccelerationStructureKHR = 225,
-    MVK_OP_vkCmdCopyAccelerationStructureToMemoryKHR = 226,
-    MVK_OP_vkCmdCopyMemoryToAccelerationStructureKHR = 227,
-    MVK_OP_vkGetAccelerationStructureDeviceAddressKHR = 228,
-    MVK_OP_vkCmdWriteAccelerationStructuresPropertiesKHR = 229,
-    MVK_OP_vkGetDeviceAccelerationStructureCompatibilityKHR = 230,
-    MVK_OP_vkGetAccelerationStructureBuildSizesKHR = 231,
-    MVK_OP_vkCmdTraceRaysKHR = 232,
-    MVK_OP_vkCreateRayTracingPipelinesKHR = 233,
-    MVK_OP_vkGetRayTracingShaderGroupHandlesKHR = 234,
-    MVK_OP_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR = 235,
-    MVK_OP_vkCmdTraceRaysIndirectKHR = 236,
-    MVK_OP_vkGetRayTracingShaderGroupStackSizeKHR = 237,
-    MVK_OP_vkCmdSetRayTracingPipelineStackSizeKHR = 238,
-    MVK_OP_vkGetImageDrmFormatModifierPropertiesEXT = 239,
-    MVK_OP_vkCreateValidationCacheEXT = 240,
-    MVK_OP_vkDestroyValidationCacheEXT = 241,
-    MVK_OP_vkMergeValidationCachesEXT = 242,
-    MVK_OP_vkGetValidationCacheDataEXT = 243,
-    MVK_OP_vkCmdBindShadingRateImageNV = 244,
-    MVK_OP_vkCmdSetViewportShadingRatePaletteNV = 245,
-    MVK_OP_vkCmdSetCoarseSampleOrderNV = 246,
-    MVK_OP_vkCreateAccelerationStructureNV = 247,
-    MVK_OP_vkDestroyAccelerationStructureNV = 248,
-    MVK_OP_vkGetAccelerationStructureMemoryRequirementsNV = 249,
-    MVK_OP_vkBindAccelerationStructureMemoryNV = 250,
-    MVK_OP_vkCmdBuildAccelerationStructureNV = 251,
-    MVK_OP_vkCmdCopyAccelerationStructureNV = 252,
-    MVK_OP_vkCmdTraceRaysNV = 253,
-    MVK_OP_vkCreateRayTracingPipelinesNV = 254,
-    MVK_OP_vkGetAccelerationStructureHandleNV = 255,
-    MVK_OP_vkCmdWriteAccelerationStructuresPropertiesNV = 256,
-    MVK_OP_vkCompileDeferredNV = 257,
-    MVK_OP_vkCmdWriteBufferMarkerAMD = 258,
-    MVK_OP_vkCmdWriteBufferMarker2AMD = 259,
-    MVK_OP_vkCmdDrawMeshTasksNV = 260,
-    MVK_OP_vkCmdDrawMeshTasksIndirectNV = 261,
-    MVK_OP_vkCmdDrawMeshTasksIndirectCountNV = 262,
-    MVK_OP_vkCmdSetExclusiveScissorEnableNV = 263,
-    MVK_OP_vkCmdSetExclusiveScissorNV = 264,
-    MVK_OP_vkUninitializePerformanceApiINTEL = 265,
-    MVK_OP_vkAcquirePerformanceConfigurationINTEL = 266,
-    MVK_OP_vkReleasePerformanceConfigurationINTEL = 267,
-    MVK_OP_vkQueueSetPerformanceConfigurationINTEL = 268,
-    MVK_OP_vkGetPerformanceParameterINTEL = 269,
-    MVK_OP_vkGetPhysicalDeviceFragmentShadingRatesKHR = 270,
-    MVK_OP_vkCmdSetFragmentShadingRateKHR = 271,
-    MVK_OP_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV = 272,
-    MVK_OP_vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV = 273,
-    MVK_OP_vkCreateDeferredOperationKHR = 274,
-    MVK_OP_vkDestroyDeferredOperationKHR = 275,
-    MVK_OP_vkGetDeferredOperationMaxConcurrencyKHR = 276,
-    MVK_OP_vkGetDeferredOperationResultKHR = 277,
-    MVK_OP_vkDeferredOperationJoinKHR = 278,
-    MVK_OP_vkGetPipelineExecutablePropertiesKHR = 279,
-    MVK_OP_vkGetPipelineExecutableStatisticsKHR = 280,
-    MVK_OP_vkGetPipelineExecutableInternalRepresentationsKHR = 281,
-    MVK_OP_vkGetGeneratedCommandsMemoryRequirementsNV = 282,
-    MVK_OP_vkCmdPreprocessGeneratedCommandsNV = 283,
-    MVK_OP_vkCmdExecuteGeneratedCommandsNV = 284,
-    MVK_OP_vkCmdBindPipelineShaderGroupNV = 285,
-    MVK_OP_vkCreateIndirectCommandsLayoutNV = 286,
-    MVK_OP_vkDestroyIndirectCommandsLayoutNV = 287,
-    MVK_OP_vkCmdSetDepthBias2EXT = 288,
-    MVK_OP_vkQueueSetPerfHintQCOM = 289,
-    MVK_OP_vkSetLatencySleepModeLegacyNV = 290,
-    MVK_OP_vkLatencySleepLegacyNV = 291,
-    MVK_OP_vkSetLatencyMarkerLegacyNV = 292,
-    MVK_OP_vkQueueNotifyOutOfBandLegacyNV = 293,
-    MVK_OP_vkGetSleepStatusLegacyNV = 294,
-    MVK_OP_vkShutdownLatencyDeviceLegacyNV = 295,
-    MVK_OP_vkGetDescriptorSetLayoutSizeEXT = 296,
-    MVK_OP_vkGetDescriptorSetLayoutBindingOffsetEXT = 297,
-    MVK_OP_vkCmdBindDescriptorBuffersEXT = 298,
-    MVK_OP_vkCmdSetDescriptorBufferOffsetsEXT = 299,
-    MVK_OP_vkCmdBindDescriptorBufferEmbeddedSamplersEXT = 300,
-    MVK_OP_vkCmdBindIndexBuffer3KHR = 301,
-    MVK_OP_vkCmdBindVertexBuffers3KHR = 302,
-    MVK_OP_vkCmdDrawIndirect2KHR = 303,
-    MVK_OP_vkCmdDrawIndexedIndirect2KHR = 304,
-    MVK_OP_vkCmdDispatchIndirect2KHR = 305,
-    MVK_OP_vkCmdCopyMemoryKHR = 306,
-    MVK_OP_vkCmdCopyMemoryToImageKHR = 307,
-    MVK_OP_vkCmdCopyImageToMemoryKHR = 308,
-    MVK_OP_vkCmdUpdateMemoryKHR = 309,
-    MVK_OP_vkCmdFillMemoryKHR = 310,
-    MVK_OP_vkCmdCopyQueryPoolResultsToMemoryKHR = 311,
-    MVK_OP_vkCmdDrawIndirectCount2KHR = 312,
-    MVK_OP_vkCmdDrawIndexedIndirectCount2KHR = 313,
-    MVK_OP_vkCmdBeginConditionalRendering2EXT = 314,
-    MVK_OP_vkCmdBindTransformFeedbackBuffers2EXT = 315,
-    MVK_OP_vkCmdBeginTransformFeedback2EXT = 316,
-    MVK_OP_vkCmdEndTransformFeedback2EXT = 317,
-    MVK_OP_vkCmdDrawIndirectByteCount2EXT = 318,
-    MVK_OP_vkCmdDrawMeshTasksIndirect2EXT = 319,
-    MVK_OP_vkCmdDrawMeshTasksIndirectCount2EXT = 320,
-    MVK_OP_vkCmdWriteMarkerToMemoryAMD = 321,
-    MVK_OP_vkCreateAccelerationStructure2KHR = 322,
-    MVK_OP_vkCmdSetFragmentShadingRateEnumNV = 323,
-    MVK_OP_vkCmdDrawMeshTasksEXT = 324,
-    MVK_OP_vkCmdDrawMeshTasksIndirectEXT = 325,
-    MVK_OP_vkCmdDrawMeshTasksIndirectCountEXT = 326,
-    MVK_OP_vkCmdSetVertexInputEXT = 327,
-    MVK_OP_vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI = 328,
-    MVK_OP_vkCmdSubpassShadingHUAWEI = 329,
-    MVK_OP_vkCmdBindInvocationMaskHUAWEI = 330,
-    MVK_OP_vkGetPipelinePropertiesEXT = 331,
-    MVK_OP_vkCmdSetPatchControlPointsEXT = 332,
-    MVK_OP_vkCmdSetLogicOpEXT = 333,
-    MVK_OP_vkCmdSetColorWriteEnableEXT = 334,
-    MVK_OP_vkCmdTraceRaysIndirect2KHR = 335,
-    MVK_OP_vkCmdDrawMultiEXT = 336,
-    MVK_OP_vkCmdDrawMultiIndexedEXT = 337,
-    MVK_OP_vkCreateMicromapEXT = 338,
-    MVK_OP_vkDestroyMicromapEXT = 339,
-    MVK_OP_vkCmdBuildMicromapsEXT = 340,
-    MVK_OP_vkBuildMicromapsEXT = 341,
-    MVK_OP_vkCopyMicromapEXT = 342,
-    MVK_OP_vkCopyMicromapToMemoryEXT = 343,
-    MVK_OP_vkCopyMemoryToMicromapEXT = 344,
-    MVK_OP_vkWriteMicromapsPropertiesEXT = 345,
-    MVK_OP_vkCmdCopyMicromapEXT = 346,
-    MVK_OP_vkCmdCopyMicromapToMemoryEXT = 347,
-    MVK_OP_vkCmdCopyMemoryToMicromapEXT = 348,
-    MVK_OP_vkCmdWriteMicromapsPropertiesEXT = 349,
-    MVK_OP_vkGetDeviceMicromapCompatibilityEXT = 350,
-    MVK_OP_vkGetMicromapBuildSizesEXT = 351,
-    MVK_OP_vkCmdDrawClusterHUAWEI = 352,
-    MVK_OP_vkCmdDrawClusterIndirectHUAWEI = 353,
-    MVK_OP_vkSetDeviceMemoryPriorityEXT = 354,
-    MVK_OP_vkCmdSetDispatchParametersARM = 355,
-    MVK_OP_vkGetDescriptorSetLayoutHostMappingInfoVALVE = 356,
-    MVK_OP_vkCmdCopyMemoryIndirectNV = 357,
-    MVK_OP_vkCmdCopyMemoryToImageIndirectNV = 358,
-    MVK_OP_vkCmdDecompressMemoryNV = 359,
-    MVK_OP_vkCmdDecompressMemoryIndirectCountNV = 360,
-    MVK_OP_vkGetPipelineIndirectMemoryRequirementsNV = 361,
-    MVK_OP_vkCmdUpdatePipelineIndirectBufferNV = 362,
-    MVK_OP_vkGetPipelineIndirectDeviceAddressNV = 363,
-    MVK_OP_vkCmdSetDepthClampEnableEXT = 364,
-    MVK_OP_vkCmdSetPolygonModeEXT = 365,
-    MVK_OP_vkCmdSetRasterizationSamplesEXT = 366,
-    MVK_OP_vkCmdSetSampleMaskEXT = 367,
-    MVK_OP_vkCmdSetAlphaToCoverageEnableEXT = 368,
-    MVK_OP_vkCmdSetAlphaToOneEnableEXT = 369,
-    MVK_OP_vkCmdSetLogicOpEnableEXT = 370,
-    MVK_OP_vkCmdSetColorBlendEnableEXT = 371,
-    MVK_OP_vkCmdSetColorBlendEquationEXT = 372,
-    MVK_OP_vkCmdSetColorWriteMaskEXT = 373,
-    MVK_OP_vkCmdSetTessellationDomainOriginEXT = 374,
-    MVK_OP_vkCmdSetRasterizationStreamEXT = 375,
-    MVK_OP_vkCmdSetConservativeRasterizationModeEXT = 376,
-    MVK_OP_vkCmdSetExtraPrimitiveOverestimationSizeEXT = 377,
-    MVK_OP_vkCmdSetDepthClipEnableEXT = 378,
-    MVK_OP_vkCmdSetSampleLocationsEnableEXT = 379,
-    MVK_OP_vkCmdSetColorBlendAdvancedEXT = 380,
-    MVK_OP_vkCmdSetProvokingVertexModeEXT = 381,
-    MVK_OP_vkCmdSetLineRasterizationModeEXT = 382,
-    MVK_OP_vkCmdSetLineStippleEnableEXT = 383,
-    MVK_OP_vkCmdSetDepthClipNegativeOneToOneEXT = 384,
-    MVK_OP_vkCmdSetViewportWScalingEnableNV = 385,
-    MVK_OP_vkCmdSetViewportSwizzleNV = 386,
-    MVK_OP_vkCmdSetCoverageToColorEnableNV = 387,
-    MVK_OP_vkCmdSetCoverageToColorLocationNV = 388,
-    MVK_OP_vkCmdSetCoverageModulationModeNV = 389,
-    MVK_OP_vkCmdSetCoverageModulationTableEnableNV = 390,
-    MVK_OP_vkCmdSetCoverageModulationTableNV = 391,
-    MVK_OP_vkCmdSetShadingRateImageEnableNV = 392,
-    MVK_OP_vkCmdSetRepresentativeFragmentTestEnableNV = 393,
-    MVK_OP_vkCmdSetCoverageReductionModeNV = 394,
-    MVK_OP_vkGetShaderModuleIdentifierEXT = 395,
-    MVK_OP_vkGetShaderModuleCreateInfoIdentifierEXT = 396,
-    MVK_OP_vkGetPhysicalDeviceOpticalFlowImageFormatsNV = 397,
-    MVK_OP_vkCreateOpticalFlowSessionNV = 398,
-    MVK_OP_vkDestroyOpticalFlowSessionNV = 399,
-    MVK_OP_vkBindOpticalFlowSessionImageNV = 400,
-    MVK_OP_vkCmdOpticalFlowExecuteNV = 401,
-    MVK_OP_vkCreateShadersEXT = 402,
-    MVK_OP_vkDestroyShaderEXT = 403,
-    MVK_OP_vkGetShaderBinaryDataEXT = 404,
-    MVK_OP_vkCmdBindShadersEXT = 405,
-    MVK_OP_vkCmdSetDepthClampRangeEXT = 406,
-    MVK_OP_vkGetPhysicalDeviceCooperativeVectorPropertiesNV = 407,
-    MVK_OP_vkConvertCooperativeVectorMatrixNV = 408,
-    MVK_OP_vkCmdConvertCooperativeVectorMatrixNV = 409,
-    MVK_OP_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR = 410,
-    MVK_OP_vkCmdSetAttachmentFeedbackLoopEnableEXT = 411,
-    MVK_OP_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR = 412,
-    MVK_OP_vkGetCalibratedTimestampsKHR = 413,
-    MVK_OP_vkCmdSetDescriptorBufferOffsets2EXT = 414,
-    MVK_OP_vkCmdBindDescriptorBufferEmbeddedSamplers2EXT = 415,
-    MVK_OP_vkCmdCopyMemoryIndirectKHR = 416,
-    MVK_OP_vkCmdCopyMemoryToImageIndirectKHR = 417,
-    MVK_OP_vkCmdDecompressMemoryEXT = 418,
-    MVK_OP_vkCmdDecompressMemoryIndirectCountEXT = 419,
-    MVK_OP_vkGetClusterAccelerationStructureBuildSizesNV = 420,
-    MVK_OP_vkCmdBuildClusterAccelerationStructureIndirectNV = 421,
-    MVK_OP_vkGetPartitionedAccelerationStructuresBuildSizesNV = 422,
-    MVK_OP_vkCmdBuildPartitionedAccelerationStructuresNV = 423,
-    MVK_OP_vkGetGeneratedCommandsMemoryRequirementsEXT = 424,
-    MVK_OP_vkCmdPreprocessGeneratedCommandsEXT = 425,
-    MVK_OP_vkCmdExecuteGeneratedCommandsEXT = 426,
-    MVK_OP_vkCreateIndirectCommandsLayoutEXT = 427,
-    MVK_OP_vkDestroyIndirectCommandsLayoutEXT = 428,
-    MVK_OP_vkCreateIndirectExecutionSetEXT = 429,
-    MVK_OP_vkDestroyIndirectExecutionSetEXT = 430,
-    MVK_OP_vkUpdateIndirectExecutionSetPipelineEXT = 431,
-    MVK_OP_vkUpdateIndirectExecutionSetShaderEXT = 432,
-    MVK_OP_vkGetDeviceFaultReportsKHR = 433,
-    MVK_OP_vkGetDeviceFaultDebugInfoKHR = 434,
-    MVK_OP_vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV = 435,
-    MVK_OP_vkEnumeratePhysicalDeviceQueueFamilyPerformanceCountersByRegionARM = 436,
-    MVK_OP_vkEnumeratePhysicalDeviceShaderInstrumentationMetricsARM = 437,
-    MVK_OP_vkCreateShaderInstrumentationARM = 438,
-    MVK_OP_vkDestroyShaderInstrumentationARM = 439,
-    MVK_OP_vkCmdBeginShaderInstrumentationARM = 440,
-    MVK_OP_vkCmdEndShaderInstrumentationARM = 441,
-    MVK_OP_vkClearShaderInstrumentationMetricsARM = 442,
-    MVK_OP_vkCmdBeginCustomResolveEXT = 443,
-    MVK_OP_vkCmdEndRendering2KHR = 444,
-    MVK_OP_vkCmdSetComputeOccupancyPriorityNV = 445,
-    MVK_OP_vkGetPhysicalDeviceCooperativeMatrixProperties2EXT = 446,
-    MVK_OP_vkCmdSetPrimitiveRestartIndexEXT = 447,
-    MVK_OP_GENERATED_COUNT = 448,
+    MVK_OP_vkCmdBindSamplerHeapEXT = 204,
+    MVK_OP_vkCmdBindResourceHeapEXT = 205,
+    MVK_OP_vkCmdPushDataEXT = 206,
+    MVK_OP_vkGetImageOpaqueCaptureDataEXT = 207,
+    MVK_OP_vkGetPhysicalDeviceDescriptorSizeEXT = 208,
+    MVK_OP_vkRegisterCustomBorderColorEXT = 209,
+    MVK_OP_vkUnregisterCustomBorderColorEXT = 210,
+    MVK_OP_vkGetTensorOpaqueCaptureDataARM = 211,
+    MVK_OP_vkCmdSetSampleLocationsEXT = 212,
+    MVK_OP_vkGetPhysicalDeviceMultisamplePropertiesEXT = 213,
+    MVK_OP_vkCreateAccelerationStructureKHR = 214,
+    MVK_OP_vkDestroyAccelerationStructureKHR = 215,
+    MVK_OP_vkCmdBuildAccelerationStructuresKHR = 216,
+    MVK_OP_vkCmdBuildAccelerationStructuresIndirectKHR = 217,
+    MVK_OP_vkBuildAccelerationStructuresKHR = 218,
+    MVK_OP_vkCopyAccelerationStructureKHR = 219,
+    MVK_OP_vkCopyAccelerationStructureToMemoryKHR = 220,
+    MVK_OP_vkCopyMemoryToAccelerationStructureKHR = 221,
+    MVK_OP_vkWriteAccelerationStructuresPropertiesKHR = 222,
+    MVK_OP_vkCmdCopyAccelerationStructureKHR = 223,
+    MVK_OP_vkCmdCopyAccelerationStructureToMemoryKHR = 224,
+    MVK_OP_vkCmdCopyMemoryToAccelerationStructureKHR = 225,
+    MVK_OP_vkGetAccelerationStructureDeviceAddressKHR = 226,
+    MVK_OP_vkCmdWriteAccelerationStructuresPropertiesKHR = 227,
+    MVK_OP_vkGetDeviceAccelerationStructureCompatibilityKHR = 228,
+    MVK_OP_vkGetAccelerationStructureBuildSizesKHR = 229,
+    MVK_OP_vkCmdTraceRaysKHR = 230,
+    MVK_OP_vkCreateRayTracingPipelinesKHR = 231,
+    MVK_OP_vkGetRayTracingShaderGroupHandlesKHR = 232,
+    MVK_OP_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR = 233,
+    MVK_OP_vkCmdTraceRaysIndirectKHR = 234,
+    MVK_OP_vkGetRayTracingShaderGroupStackSizeKHR = 235,
+    MVK_OP_vkCmdSetRayTracingPipelineStackSizeKHR = 236,
+    MVK_OP_vkGetImageDrmFormatModifierPropertiesEXT = 237,
+    MVK_OP_vkCreateValidationCacheEXT = 238,
+    MVK_OP_vkDestroyValidationCacheEXT = 239,
+    MVK_OP_vkMergeValidationCachesEXT = 240,
+    MVK_OP_vkGetValidationCacheDataEXT = 241,
+    MVK_OP_vkCmdBindShadingRateImageNV = 242,
+    MVK_OP_vkCmdSetViewportShadingRatePaletteNV = 243,
+    MVK_OP_vkCmdSetCoarseSampleOrderNV = 244,
+    MVK_OP_vkCreateAccelerationStructureNV = 245,
+    MVK_OP_vkDestroyAccelerationStructureNV = 246,
+    MVK_OP_vkGetAccelerationStructureMemoryRequirementsNV = 247,
+    MVK_OP_vkBindAccelerationStructureMemoryNV = 248,
+    MVK_OP_vkCmdBuildAccelerationStructureNV = 249,
+    MVK_OP_vkCmdCopyAccelerationStructureNV = 250,
+    MVK_OP_vkCmdTraceRaysNV = 251,
+    MVK_OP_vkCreateRayTracingPipelinesNV = 252,
+    MVK_OP_vkGetAccelerationStructureHandleNV = 253,
+    MVK_OP_vkCmdWriteAccelerationStructuresPropertiesNV = 254,
+    MVK_OP_vkCompileDeferredNV = 255,
+    MVK_OP_vkCmdWriteBufferMarkerAMD = 256,
+    MVK_OP_vkCmdWriteBufferMarker2AMD = 257,
+    MVK_OP_vkCmdDrawMeshTasksNV = 258,
+    MVK_OP_vkCmdDrawMeshTasksIndirectNV = 259,
+    MVK_OP_vkCmdDrawMeshTasksIndirectCountNV = 260,
+    MVK_OP_vkCmdSetExclusiveScissorEnableNV = 261,
+    MVK_OP_vkCmdSetExclusiveScissorNV = 262,
+    MVK_OP_vkUninitializePerformanceApiINTEL = 263,
+    MVK_OP_vkAcquirePerformanceConfigurationINTEL = 264,
+    MVK_OP_vkReleasePerformanceConfigurationINTEL = 265,
+    MVK_OP_vkQueueSetPerformanceConfigurationINTEL = 266,
+    MVK_OP_vkGetPerformanceParameterINTEL = 267,
+    MVK_OP_vkGetPhysicalDeviceFragmentShadingRatesKHR = 268,
+    MVK_OP_vkCmdSetFragmentShadingRateKHR = 269,
+    MVK_OP_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV = 270,
+    MVK_OP_vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV = 271,
+    MVK_OP_vkCreateDeferredOperationKHR = 272,
+    MVK_OP_vkDestroyDeferredOperationKHR = 273,
+    MVK_OP_vkGetDeferredOperationMaxConcurrencyKHR = 274,
+    MVK_OP_vkGetDeferredOperationResultKHR = 275,
+    MVK_OP_vkDeferredOperationJoinKHR = 276,
+    MVK_OP_vkGetPipelineExecutablePropertiesKHR = 277,
+    MVK_OP_vkGetPipelineExecutableStatisticsKHR = 278,
+    MVK_OP_vkGetPipelineExecutableInternalRepresentationsKHR = 279,
+    MVK_OP_vkGetGeneratedCommandsMemoryRequirementsNV = 280,
+    MVK_OP_vkCmdPreprocessGeneratedCommandsNV = 281,
+    MVK_OP_vkCmdExecuteGeneratedCommandsNV = 282,
+    MVK_OP_vkCmdBindPipelineShaderGroupNV = 283,
+    MVK_OP_vkCreateIndirectCommandsLayoutNV = 284,
+    MVK_OP_vkDestroyIndirectCommandsLayoutNV = 285,
+    MVK_OP_vkCmdSetDepthBias2EXT = 286,
+    MVK_OP_vkQueueSetPerfHintQCOM = 287,
+    MVK_OP_vkSetLatencySleepModeLegacyNV = 288,
+    MVK_OP_vkLatencySleepLegacyNV = 289,
+    MVK_OP_vkSetLatencyMarkerLegacyNV = 290,
+    MVK_OP_vkQueueNotifyOutOfBandLegacyNV = 291,
+    MVK_OP_vkGetSleepStatusLegacyNV = 292,
+    MVK_OP_vkShutdownLatencyDeviceLegacyNV = 293,
+    MVK_OP_vkGetDescriptorSetLayoutSizeEXT = 294,
+    MVK_OP_vkGetDescriptorSetLayoutBindingOffsetEXT = 295,
+    MVK_OP_vkCmdBindDescriptorBuffersEXT = 296,
+    MVK_OP_vkCmdSetDescriptorBufferOffsetsEXT = 297,
+    MVK_OP_vkCmdBindDescriptorBufferEmbeddedSamplersEXT = 298,
+    MVK_OP_vkCmdBindIndexBuffer3KHR = 299,
+    MVK_OP_vkCmdBindVertexBuffers3KHR = 300,
+    MVK_OP_vkCmdDrawIndirect2KHR = 301,
+    MVK_OP_vkCmdDrawIndexedIndirect2KHR = 302,
+    MVK_OP_vkCmdDispatchIndirect2KHR = 303,
+    MVK_OP_vkCmdCopyMemoryKHR = 304,
+    MVK_OP_vkCmdCopyMemoryToImageKHR = 305,
+    MVK_OP_vkCmdCopyImageToMemoryKHR = 306,
+    MVK_OP_vkCmdUpdateMemoryKHR = 307,
+    MVK_OP_vkCmdFillMemoryKHR = 308,
+    MVK_OP_vkCmdCopyQueryPoolResultsToMemoryKHR = 309,
+    MVK_OP_vkCmdDrawIndirectCount2KHR = 310,
+    MVK_OP_vkCmdDrawIndexedIndirectCount2KHR = 311,
+    MVK_OP_vkCmdBeginConditionalRendering2EXT = 312,
+    MVK_OP_vkCmdBindTransformFeedbackBuffers2EXT = 313,
+    MVK_OP_vkCmdBeginTransformFeedback2EXT = 314,
+    MVK_OP_vkCmdEndTransformFeedback2EXT = 315,
+    MVK_OP_vkCmdDrawIndirectByteCount2EXT = 316,
+    MVK_OP_vkCmdDrawMeshTasksIndirect2EXT = 317,
+    MVK_OP_vkCmdDrawMeshTasksIndirectCount2EXT = 318,
+    MVK_OP_vkCmdWriteMarkerToMemoryAMD = 319,
+    MVK_OP_vkCreateAccelerationStructure2KHR = 320,
+    MVK_OP_vkCmdSetFragmentShadingRateEnumNV = 321,
+    MVK_OP_vkCmdDrawMeshTasksEXT = 322,
+    MVK_OP_vkCmdDrawMeshTasksIndirectEXT = 323,
+    MVK_OP_vkCmdDrawMeshTasksIndirectCountEXT = 324,
+    MVK_OP_vkCmdSetVertexInputEXT = 325,
+    MVK_OP_vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI = 326,
+    MVK_OP_vkCmdSubpassShadingHUAWEI = 327,
+    MVK_OP_vkCmdBindInvocationMaskHUAWEI = 328,
+    MVK_OP_vkGetPipelinePropertiesEXT = 329,
+    MVK_OP_vkCmdSetPatchControlPointsEXT = 330,
+    MVK_OP_vkCmdSetLogicOpEXT = 331,
+    MVK_OP_vkCmdSetColorWriteEnableEXT = 332,
+    MVK_OP_vkCmdTraceRaysIndirect2KHR = 333,
+    MVK_OP_vkCmdDrawMultiEXT = 334,
+    MVK_OP_vkCmdDrawMultiIndexedEXT = 335,
+    MVK_OP_vkCreateMicromapEXT = 336,
+    MVK_OP_vkDestroyMicromapEXT = 337,
+    MVK_OP_vkCmdBuildMicromapsEXT = 338,
+    MVK_OP_vkBuildMicromapsEXT = 339,
+    MVK_OP_vkCopyMicromapEXT = 340,
+    MVK_OP_vkCopyMicromapToMemoryEXT = 341,
+    MVK_OP_vkCopyMemoryToMicromapEXT = 342,
+    MVK_OP_vkWriteMicromapsPropertiesEXT = 343,
+    MVK_OP_vkCmdCopyMicromapEXT = 344,
+    MVK_OP_vkCmdCopyMicromapToMemoryEXT = 345,
+    MVK_OP_vkCmdCopyMemoryToMicromapEXT = 346,
+    MVK_OP_vkCmdWriteMicromapsPropertiesEXT = 347,
+    MVK_OP_vkGetDeviceMicromapCompatibilityEXT = 348,
+    MVK_OP_vkGetMicromapBuildSizesEXT = 349,
+    MVK_OP_vkCmdDrawClusterHUAWEI = 350,
+    MVK_OP_vkCmdDrawClusterIndirectHUAWEI = 351,
+    MVK_OP_vkSetDeviceMemoryPriorityEXT = 352,
+    MVK_OP_vkCmdSetDispatchParametersARM = 353,
+    MVK_OP_vkGetDescriptorSetLayoutHostMappingInfoVALVE = 354,
+    MVK_OP_vkCmdCopyMemoryIndirectNV = 355,
+    MVK_OP_vkCmdCopyMemoryToImageIndirectNV = 356,
+    MVK_OP_vkCmdDecompressMemoryNV = 357,
+    MVK_OP_vkCmdDecompressMemoryIndirectCountNV = 358,
+    MVK_OP_vkGetPipelineIndirectMemoryRequirementsNV = 359,
+    MVK_OP_vkCmdUpdatePipelineIndirectBufferNV = 360,
+    MVK_OP_vkGetPipelineIndirectDeviceAddressNV = 361,
+    MVK_OP_vkCmdSetDepthClampEnableEXT = 362,
+    MVK_OP_vkCmdSetPolygonModeEXT = 363,
+    MVK_OP_vkCmdSetRasterizationSamplesEXT = 364,
+    MVK_OP_vkCmdSetSampleMaskEXT = 365,
+    MVK_OP_vkCmdSetAlphaToCoverageEnableEXT = 366,
+    MVK_OP_vkCmdSetAlphaToOneEnableEXT = 367,
+    MVK_OP_vkCmdSetLogicOpEnableEXT = 368,
+    MVK_OP_vkCmdSetColorBlendEnableEXT = 369,
+    MVK_OP_vkCmdSetColorBlendEquationEXT = 370,
+    MVK_OP_vkCmdSetColorWriteMaskEXT = 371,
+    MVK_OP_vkCmdSetTessellationDomainOriginEXT = 372,
+    MVK_OP_vkCmdSetRasterizationStreamEXT = 373,
+    MVK_OP_vkCmdSetConservativeRasterizationModeEXT = 374,
+    MVK_OP_vkCmdSetExtraPrimitiveOverestimationSizeEXT = 375,
+    MVK_OP_vkCmdSetDepthClipEnableEXT = 376,
+    MVK_OP_vkCmdSetSampleLocationsEnableEXT = 377,
+    MVK_OP_vkCmdSetColorBlendAdvancedEXT = 378,
+    MVK_OP_vkCmdSetProvokingVertexModeEXT = 379,
+    MVK_OP_vkCmdSetLineRasterizationModeEXT = 380,
+    MVK_OP_vkCmdSetLineStippleEnableEXT = 381,
+    MVK_OP_vkCmdSetDepthClipNegativeOneToOneEXT = 382,
+    MVK_OP_vkCmdSetViewportWScalingEnableNV = 383,
+    MVK_OP_vkCmdSetViewportSwizzleNV = 384,
+    MVK_OP_vkCmdSetCoverageToColorEnableNV = 385,
+    MVK_OP_vkCmdSetCoverageToColorLocationNV = 386,
+    MVK_OP_vkCmdSetCoverageModulationModeNV = 387,
+    MVK_OP_vkCmdSetCoverageModulationTableEnableNV = 388,
+    MVK_OP_vkCmdSetCoverageModulationTableNV = 389,
+    MVK_OP_vkCmdSetShadingRateImageEnableNV = 390,
+    MVK_OP_vkCmdSetRepresentativeFragmentTestEnableNV = 391,
+    MVK_OP_vkCmdSetCoverageReductionModeNV = 392,
+    MVK_OP_vkGetShaderModuleIdentifierEXT = 393,
+    MVK_OP_vkGetShaderModuleCreateInfoIdentifierEXT = 394,
+    MVK_OP_vkGetPhysicalDeviceOpticalFlowImageFormatsNV = 395,
+    MVK_OP_vkCreateOpticalFlowSessionNV = 396,
+    MVK_OP_vkDestroyOpticalFlowSessionNV = 397,
+    MVK_OP_vkBindOpticalFlowSessionImageNV = 398,
+    MVK_OP_vkCmdOpticalFlowExecuteNV = 399,
+    MVK_OP_vkCreateShadersEXT = 400,
+    MVK_OP_vkDestroyShaderEXT = 401,
+    MVK_OP_vkGetShaderBinaryDataEXT = 402,
+    MVK_OP_vkCmdBindShadersEXT = 403,
+    MVK_OP_vkCmdSetDepthClampRangeEXT = 404,
+    MVK_OP_vkGetPhysicalDeviceCooperativeVectorPropertiesNV = 405,
+    MVK_OP_vkConvertCooperativeVectorMatrixNV = 406,
+    MVK_OP_vkCmdConvertCooperativeVectorMatrixNV = 407,
+    MVK_OP_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR = 408,
+    MVK_OP_vkCmdSetAttachmentFeedbackLoopEnableEXT = 409,
+    MVK_OP_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR = 410,
+    MVK_OP_vkGetCalibratedTimestampsKHR = 411,
+    MVK_OP_vkCmdSetDescriptorBufferOffsets2EXT = 412,
+    MVK_OP_vkCmdBindDescriptorBufferEmbeddedSamplers2EXT = 413,
+    MVK_OP_vkCmdCopyMemoryIndirectKHR = 414,
+    MVK_OP_vkCmdCopyMemoryToImageIndirectKHR = 415,
+    MVK_OP_vkCmdDecompressMemoryEXT = 416,
+    MVK_OP_vkCmdDecompressMemoryIndirectCountEXT = 417,
+    MVK_OP_vkGetClusterAccelerationStructureBuildSizesNV = 418,
+    MVK_OP_vkCmdBuildClusterAccelerationStructureIndirectNV = 419,
+    MVK_OP_vkGetPartitionedAccelerationStructuresBuildSizesNV = 420,
+    MVK_OP_vkCmdBuildPartitionedAccelerationStructuresNV = 421,
+    MVK_OP_vkGetGeneratedCommandsMemoryRequirementsEXT = 422,
+    MVK_OP_vkCmdPreprocessGeneratedCommandsEXT = 423,
+    MVK_OP_vkCmdExecuteGeneratedCommandsEXT = 424,
+    MVK_OP_vkCreateIndirectCommandsLayoutEXT = 425,
+    MVK_OP_vkDestroyIndirectCommandsLayoutEXT = 426,
+    MVK_OP_vkCreateIndirectExecutionSetEXT = 427,
+    MVK_OP_vkDestroyIndirectExecutionSetEXT = 428,
+    MVK_OP_vkUpdateIndirectExecutionSetPipelineEXT = 429,
+    MVK_OP_vkUpdateIndirectExecutionSetShaderEXT = 430,
+    MVK_OP_vkGetDeviceFaultReportsKHR = 431,
+    MVK_OP_vkGetDeviceFaultDebugInfoKHR = 432,
+    MVK_OP_vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV = 433,
+    MVK_OP_vkEnumeratePhysicalDeviceQueueFamilyPerformanceCountersByRegionARM = 434,
+    MVK_OP_vkEnumeratePhysicalDeviceShaderInstrumentationMetricsARM = 435,
+    MVK_OP_vkCreateShaderInstrumentationARM = 436,
+    MVK_OP_vkDestroyShaderInstrumentationARM = 437,
+    MVK_OP_vkCmdBeginShaderInstrumentationARM = 438,
+    MVK_OP_vkCmdEndShaderInstrumentationARM = 439,
+    MVK_OP_vkClearShaderInstrumentationMetricsARM = 440,
+    MVK_OP_vkCmdBeginCustomResolveEXT = 441,
+    MVK_OP_vkCmdEndRendering2KHR = 442,
+    MVK_OP_vkCmdSetComputeOccupancyPriorityNV = 443,
+    MVK_OP_vkGetPhysicalDeviceCooperativeMatrixProperties2EXT = 444,
+    MVK_OP_vkCmdSetPrimitiveRestartIndexEXT = 445,
+    MVK_OP_GENERATED_COUNT = 446,
 };
 
 void mvk_put_VkPhysicalDeviceFeatures(MvkEncoder *e, const VkPhysicalDeviceFeatures *s);
@@ -773,26 +771,16 @@ void mvk_put_VkGpaDeviceClockModeInfoAMD(MvkEncoder *e, const VkGpaDeviceClockMo
 void mvk_get_VkGpaDeviceClockModeInfoAMD(MvkDecoder *d, VkGpaDeviceClockModeInfoAMD *s);
 void mvk_put_VkGpaDeviceGetClockInfoAMD(MvkEncoder *e, const VkGpaDeviceGetClockInfoAMD *s);
 void mvk_get_VkGpaDeviceGetClockInfoAMD(MvkDecoder *d, VkGpaDeviceGetClockInfoAMD *s);
-void mvk_put_VkHostAddressRangeEXT(MvkEncoder *e, const VkHostAddressRangeEXT *s);
-void mvk_get_VkHostAddressRangeEXT(MvkDecoder *d, VkHostAddressRangeEXT *s);
-void mvk_put_VkResourceDescriptorInfoEXT(MvkEncoder *e, const VkResourceDescriptorInfoEXT *s);
-void mvk_get_VkResourceDescriptorInfoEXT(MvkDecoder *d, VkResourceDescriptorInfoEXT *s);
-void mvk_put_VkResourceDescriptorDataEXT(MvkEncoder *e, const VkResourceDescriptorDataEXT *s);
-void mvk_get_VkResourceDescriptorDataEXT(MvkDecoder *d, VkResourceDescriptorDataEXT *s);
-void mvk_put_VkImageDescriptorInfoEXT(MvkEncoder *e, const VkImageDescriptorInfoEXT *s);
-void mvk_get_VkImageDescriptorInfoEXT(MvkDecoder *d, VkImageDescriptorInfoEXT *s);
-void mvk_put_VkTexelBufferDescriptorInfoEXT(MvkEncoder *e, const VkTexelBufferDescriptorInfoEXT *s);
-void mvk_get_VkTexelBufferDescriptorInfoEXT(MvkDecoder *d, VkTexelBufferDescriptorInfoEXT *s);
-void mvk_put_VkDeviceAddressRangeKHR(MvkEncoder *e, const VkDeviceAddressRangeKHR *s);
-void mvk_get_VkDeviceAddressRangeKHR(MvkDecoder *d, VkDeviceAddressRangeKHR *s);
-void mvk_put_VkTensorViewCreateInfoARM(MvkEncoder *e, const VkTensorViewCreateInfoARM *s);
-void mvk_get_VkTensorViewCreateInfoARM(MvkDecoder *d, VkTensorViewCreateInfoARM *s);
 void mvk_put_VkBindHeapInfoEXT(MvkEncoder *e, const VkBindHeapInfoEXT *s);
 void mvk_get_VkBindHeapInfoEXT(MvkDecoder *d, VkBindHeapInfoEXT *s);
+void mvk_put_VkDeviceAddressRangeKHR(MvkEncoder *e, const VkDeviceAddressRangeKHR *s);
+void mvk_get_VkDeviceAddressRangeKHR(MvkDecoder *d, VkDeviceAddressRangeKHR *s);
 void mvk_put_VkPushDataInfoEXT(MvkEncoder *e, const VkPushDataInfoEXT *s);
 void mvk_get_VkPushDataInfoEXT(MvkDecoder *d, VkPushDataInfoEXT *s);
 void mvk_put_VkHostAddressRangeConstEXT(MvkEncoder *e, const VkHostAddressRangeConstEXT *s);
 void mvk_get_VkHostAddressRangeConstEXT(MvkDecoder *d, VkHostAddressRangeConstEXT *s);
+void mvk_put_VkHostAddressRangeEXT(MvkEncoder *e, const VkHostAddressRangeEXT *s);
+void mvk_get_VkHostAddressRangeEXT(MvkDecoder *d, VkHostAddressRangeEXT *s);
 void mvk_put_VkSamplerCustomBorderColorCreateInfoEXT(MvkEncoder *e, const VkSamplerCustomBorderColorCreateInfoEXT *s);
 void mvk_get_VkSamplerCustomBorderColorCreateInfoEXT(MvkDecoder *d, VkSamplerCustomBorderColorCreateInfoEXT *s);
 void mvk_put_VkSampleLocationsInfoEXT(MvkEncoder *e, const VkSampleLocationsInfoEXT *s);
@@ -1093,36 +1081,62 @@ void mvk_put_VkPhysicalDeviceCooperativeMatrixInfo2EXT(MvkEncoder *e, const VkPh
 void mvk_get_VkPhysicalDeviceCooperativeMatrixInfo2EXT(MvkDecoder *d, VkPhysicalDeviceCooperativeMatrixInfo2EXT *s);
 void mvk_put_VkCooperativeMatrixProperties2EXT(MvkEncoder *e, const VkCooperativeMatrixProperties2EXT *s);
 void mvk_get_VkCooperativeMatrixProperties2EXT(MvkDecoder *d, VkCooperativeMatrixProperties2EXT *s);
+void mvk_put_VkCommandBufferAllocateInfo(MvkEncoder *e, const VkCommandBufferAllocateInfo *s);
+void mvk_get_VkCommandBufferAllocateInfo(MvkDecoder *d, VkCommandBufferAllocateInfo *s);
+void mvk_put_VkDescriptorSetAllocateInfo(MvkEncoder *e, const VkDescriptorSetAllocateInfo *s);
+void mvk_get_VkDescriptorSetAllocateInfo(MvkDecoder *d, VkDescriptorSetAllocateInfo *s);
+void mvk_put_VkMemoryAllocateInfo(MvkEncoder *e, const VkMemoryAllocateInfo *s);
+void mvk_get_VkMemoryAllocateInfo(MvkDecoder *d, VkMemoryAllocateInfo *s);
+void mvk_put_VkCommandBufferBeginInfo(MvkEncoder *e, const VkCommandBufferBeginInfo *s);
+void mvk_get_VkCommandBufferBeginInfo(MvkDecoder *d, VkCommandBufferBeginInfo *s);
+void mvk_put_VkCommandBufferInheritanceInfo(MvkEncoder *e, const VkCommandBufferInheritanceInfo *s);
+void mvk_get_VkCommandBufferInheritanceInfo(MvkDecoder *d, VkCommandBufferInheritanceInfo *s);
 void mvk_put_VkDescriptorPoolCreateInfo(MvkEncoder *e, const VkDescriptorPoolCreateInfo *s);
 void mvk_get_VkDescriptorPoolCreateInfo(MvkDecoder *d, VkDescriptorPoolCreateInfo *s);
 void mvk_put_VkDescriptorPoolSize(MvkEncoder *e, const VkDescriptorPoolSize *s);
 void mvk_get_VkDescriptorPoolSize(MvkDecoder *d, VkDescriptorPoolSize *s);
+void mvk_put_VkDeviceCreateInfo(MvkEncoder *e, const VkDeviceCreateInfo *s);
+void mvk_get_VkDeviceCreateInfo(MvkDecoder *d, VkDeviceCreateInfo *s);
+void mvk_put_VkDeviceQueueCreateInfo(MvkEncoder *e, const VkDeviceQueueCreateInfo *s);
+void mvk_get_VkDeviceQueueCreateInfo(MvkDecoder *d, VkDeviceQueueCreateInfo *s);
+void mvk_put_VkEventCreateInfo(MvkEncoder *e, const VkEventCreateInfo *s);
+void mvk_get_VkEventCreateInfo(MvkDecoder *d, VkEventCreateInfo *s);
+void mvk_put_VkFenceCreateInfo(MvkEncoder *e, const VkFenceCreateInfo *s);
+void mvk_get_VkFenceCreateInfo(MvkDecoder *d, VkFenceCreateInfo *s);
+void mvk_put_VkInstanceCreateInfo(MvkEncoder *e, const VkInstanceCreateInfo *s);
+void mvk_get_VkInstanceCreateInfo(MvkDecoder *d, VkInstanceCreateInfo *s);
+void mvk_put_VkApplicationInfo(MvkEncoder *e, const VkApplicationInfo *s);
+void mvk_get_VkApplicationInfo(MvkDecoder *d, VkApplicationInfo *s);
+void mvk_put_VkSemaphoreCreateInfo(MvkEncoder *e, const VkSemaphoreCreateInfo *s);
+void mvk_get_VkSemaphoreCreateInfo(MvkDecoder *d, VkSemaphoreCreateInfo *s);
 void mvk_put_VkExtensionProperties(MvkEncoder *e, const VkExtensionProperties *s);
 void mvk_get_VkExtensionProperties(MvkDecoder *d, VkExtensionProperties *s);
+void mvk_put_VkLayerProperties(MvkEncoder *e, const VkLayerProperties *s);
+void mvk_get_VkLayerProperties(MvkDecoder *d, VkLayerProperties *s);
+void mvk_put_VkPhysicalDeviceGroupProperties(MvkEncoder *e, const VkPhysicalDeviceGroupProperties *s);
+void mvk_get_VkPhysicalDeviceGroupProperties(MvkDecoder *d, VkPhysicalDeviceGroupProperties *s);
+void mvk_put_VkMappedMemoryRange(MvkEncoder *e, const VkMappedMemoryRange *s);
+void mvk_get_VkMappedMemoryRange(MvkDecoder *d, VkMappedMemoryRange *s);
+void mvk_put_VkAccelerationStructureCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkAccelerationStructureCaptureDescriptorDataInfoEXT *s);
+void mvk_get_VkAccelerationStructureCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkAccelerationStructureCaptureDescriptorDataInfoEXT *s);
+void mvk_put_VkBufferCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkBufferCaptureDescriptorDataInfoEXT *s);
+void mvk_get_VkBufferCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkBufferCaptureDescriptorDataInfoEXT *s);
 void mvk_put_VkDescriptorGetInfoEXT(MvkEncoder *e, const VkDescriptorGetInfoEXT *s);
 void mvk_get_VkDescriptorGetInfoEXT(MvkDecoder *d, VkDescriptorGetInfoEXT *s);
 void mvk_put_VkDescriptorDataEXT(MvkEncoder *e, const VkDescriptorDataEXT *s);
 void mvk_get_VkDescriptorDataEXT(MvkDecoder *d, VkDescriptorDataEXT *s);
 void mvk_put_VkDescriptorAddressInfoEXT(MvkEncoder *e, const VkDescriptorAddressInfoEXT *s);
 void mvk_get_VkDescriptorAddressInfoEXT(MvkDecoder *d, VkDescriptorAddressInfoEXT *s);
-void mvk_put_VkSemaphoreWaitInfo(MvkEncoder *e, const VkSemaphoreWaitInfo *s);
-void mvk_get_VkSemaphoreWaitInfo(MvkDecoder *d, VkSemaphoreWaitInfo *s);
-void mvk_put_VkMappedMemoryRange(MvkEncoder *e, const VkMappedMemoryRange *s);
-void mvk_get_VkMappedMemoryRange(MvkDecoder *d, VkMappedMemoryRange *s);
-void mvk_put_VkSubmitInfo2(MvkEncoder *e, const VkSubmitInfo2 *s);
-void mvk_get_VkSubmitInfo2(MvkDecoder *d, VkSubmitInfo2 *s);
-void mvk_put_VkSemaphoreSubmitInfo(MvkEncoder *e, const VkSemaphoreSubmitInfo *s);
-void mvk_get_VkSemaphoreSubmitInfo(MvkDecoder *d, VkSemaphoreSubmitInfo *s);
-void mvk_put_VkCommandBufferSubmitInfo(MvkEncoder *e, const VkCommandBufferSubmitInfo *s);
-void mvk_get_VkCommandBufferSubmitInfo(MvkDecoder *d, VkCommandBufferSubmitInfo *s);
+void mvk_put_VkDeviceQueueInfo2(MvkEncoder *e, const VkDeviceQueueInfo2 *s);
+void mvk_get_VkDeviceQueueInfo2(MvkDecoder *d, VkDeviceQueueInfo2 *s);
 void mvk_put_VkImageCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkImageCaptureDescriptorDataInfoEXT *s);
 void mvk_get_VkImageCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkImageCaptureDescriptorDataInfoEXT *s);
-void mvk_put_VkEventCreateInfo(MvkEncoder *e, const VkEventCreateInfo *s);
-void mvk_get_VkEventCreateInfo(MvkDecoder *d, VkEventCreateInfo *s);
+void mvk_put_VkImageViewCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkImageViewCaptureDescriptorDataInfoEXT *s);
+void mvk_get_VkImageViewCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkImageViewCaptureDescriptorDataInfoEXT *s);
+void mvk_put_VkSamplerCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkSamplerCaptureDescriptorDataInfoEXT *s);
+void mvk_get_VkSamplerCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkSamplerCaptureDescriptorDataInfoEXT *s);
 void mvk_put_VkMemoryMapInfo(MvkEncoder *e, const VkMemoryMapInfo *s);
 void mvk_get_VkMemoryMapInfo(MvkDecoder *d, VkMemoryMapInfo *s);
-void mvk_put_VkSemaphoreSignalInfo(MvkEncoder *e, const VkSemaphoreSignalInfo *s);
-void mvk_get_VkSemaphoreSignalInfo(MvkDecoder *d, VkSemaphoreSignalInfo *s);
 void mvk_put_VkBindSparseInfo(MvkEncoder *e, const VkBindSparseInfo *s);
 void mvk_get_VkBindSparseInfo(MvkDecoder *d, VkBindSparseInfo *s);
 void mvk_put_VkSparseBufferMemoryBindInfo(MvkEncoder *e, const VkSparseBufferMemoryBindInfo *s);
@@ -1135,46 +1149,30 @@ void mvk_put_VkSparseImageMemoryBindInfo(MvkEncoder *e, const VkSparseImageMemor
 void mvk_get_VkSparseImageMemoryBindInfo(MvkDecoder *d, VkSparseImageMemoryBindInfo *s);
 void mvk_put_VkSparseImageMemoryBind(MvkEncoder *e, const VkSparseImageMemoryBind *s);
 void mvk_get_VkSparseImageMemoryBind(MvkDecoder *d, VkSparseImageMemoryBind *s);
-void mvk_put_VkDescriptorSetAllocateInfo(MvkEncoder *e, const VkDescriptorSetAllocateInfo *s);
-void mvk_get_VkDescriptorSetAllocateInfo(MvkDecoder *d, VkDescriptorSetAllocateInfo *s);
-void mvk_put_VkFenceCreateInfo(MvkEncoder *e, const VkFenceCreateInfo *s);
-void mvk_get_VkFenceCreateInfo(MvkDecoder *d, VkFenceCreateInfo *s);
-void mvk_put_VkSamplerCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkSamplerCaptureDescriptorDataInfoEXT *s);
-void mvk_get_VkSamplerCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkSamplerCaptureDescriptorDataInfoEXT *s);
-void mvk_put_VkLayerProperties(MvkEncoder *e, const VkLayerProperties *s);
-void mvk_get_VkLayerProperties(MvkDecoder *d, VkLayerProperties *s);
-void mvk_put_VkAccelerationStructureCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkAccelerationStructureCaptureDescriptorDataInfoEXT *s);
-void mvk_get_VkAccelerationStructureCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkAccelerationStructureCaptureDescriptorDataInfoEXT *s);
-void mvk_put_VkPhysicalDeviceGroupProperties(MvkEncoder *e, const VkPhysicalDeviceGroupProperties *s);
-void mvk_get_VkPhysicalDeviceGroupProperties(MvkDecoder *d, VkPhysicalDeviceGroupProperties *s);
-void mvk_put_VkSemaphoreCreateInfo(MvkEncoder *e, const VkSemaphoreCreateInfo *s);
-void mvk_get_VkSemaphoreCreateInfo(MvkDecoder *d, VkSemaphoreCreateInfo *s);
-void mvk_put_VkDeviceCreateInfo(MvkEncoder *e, const VkDeviceCreateInfo *s);
-void mvk_get_VkDeviceCreateInfo(MvkDecoder *d, VkDeviceCreateInfo *s);
-void mvk_put_VkDeviceQueueCreateInfo(MvkEncoder *e, const VkDeviceQueueCreateInfo *s);
-void mvk_get_VkDeviceQueueCreateInfo(MvkDecoder *d, VkDeviceQueueCreateInfo *s);
 void mvk_put_VkSubmitInfo(MvkEncoder *e, const VkSubmitInfo *s);
 void mvk_get_VkSubmitInfo(MvkDecoder *d, VkSubmitInfo *s);
+void mvk_put_VkSubmitInfo2(MvkEncoder *e, const VkSubmitInfo2 *s);
+void mvk_get_VkSubmitInfo2(MvkDecoder *d, VkSubmitInfo2 *s);
+void mvk_put_VkSemaphoreSubmitInfo(MvkEncoder *e, const VkSemaphoreSubmitInfo *s);
+void mvk_get_VkSemaphoreSubmitInfo(MvkDecoder *d, VkSemaphoreSubmitInfo *s);
+void mvk_put_VkCommandBufferSubmitInfo(MvkEncoder *e, const VkCommandBufferSubmitInfo *s);
+void mvk_get_VkCommandBufferSubmitInfo(MvkDecoder *d, VkCommandBufferSubmitInfo *s);
+void mvk_put_VkSemaphoreSignalInfo(MvkEncoder *e, const VkSemaphoreSignalInfo *s);
+void mvk_get_VkSemaphoreSignalInfo(MvkDecoder *d, VkSemaphoreSignalInfo *s);
 void mvk_put_VkMemoryUnmapInfo(MvkEncoder *e, const VkMemoryUnmapInfo *s);
 void mvk_get_VkMemoryUnmapInfo(MvkDecoder *d, VkMemoryUnmapInfo *s);
-void mvk_put_VkInstanceCreateInfo(MvkEncoder *e, const VkInstanceCreateInfo *s);
-void mvk_get_VkInstanceCreateInfo(MvkDecoder *d, VkInstanceCreateInfo *s);
-void mvk_put_VkApplicationInfo(MvkEncoder *e, const VkApplicationInfo *s);
-void mvk_get_VkApplicationInfo(MvkDecoder *d, VkApplicationInfo *s);
-void mvk_put_VkDeviceQueueInfo2(MvkEncoder *e, const VkDeviceQueueInfo2 *s);
-void mvk_get_VkDeviceQueueInfo2(MvkDecoder *d, VkDeviceQueueInfo2 *s);
-void mvk_put_VkMemoryAllocateInfo(MvkEncoder *e, const VkMemoryAllocateInfo *s);
-void mvk_get_VkMemoryAllocateInfo(MvkDecoder *d, VkMemoryAllocateInfo *s);
-void mvk_put_VkCommandBufferAllocateInfo(MvkEncoder *e, const VkCommandBufferAllocateInfo *s);
-void mvk_get_VkCommandBufferAllocateInfo(MvkDecoder *d, VkCommandBufferAllocateInfo *s);
-void mvk_put_VkImageViewCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkImageViewCaptureDescriptorDataInfoEXT *s);
-void mvk_get_VkImageViewCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkImageViewCaptureDescriptorDataInfoEXT *s);
-void mvk_put_VkCommandBufferBeginInfo(MvkEncoder *e, const VkCommandBufferBeginInfo *s);
-void mvk_get_VkCommandBufferBeginInfo(MvkDecoder *d, VkCommandBufferBeginInfo *s);
-void mvk_put_VkCommandBufferInheritanceInfo(MvkEncoder *e, const VkCommandBufferInheritanceInfo *s);
-void mvk_get_VkCommandBufferInheritanceInfo(MvkDecoder *d, VkCommandBufferInheritanceInfo *s);
-void mvk_put_VkBufferCaptureDescriptorDataInfoEXT(MvkEncoder *e, const VkBufferCaptureDescriptorDataInfoEXT *s);
-void mvk_get_VkBufferCaptureDescriptorDataInfoEXT(MvkDecoder *d, VkBufferCaptureDescriptorDataInfoEXT *s);
+void mvk_put_VkSemaphoreWaitInfo(MvkEncoder *e, const VkSemaphoreWaitInfo *s);
+void mvk_get_VkSemaphoreWaitInfo(MvkDecoder *d, VkSemaphoreWaitInfo *s);
+void mvk_put_VkResourceDescriptorInfoEXT(MvkEncoder *e, const VkResourceDescriptorInfoEXT *s);
+void mvk_get_VkResourceDescriptorInfoEXT(MvkDecoder *d, VkResourceDescriptorInfoEXT *s);
+void mvk_put_VkResourceDescriptorDataEXT(MvkEncoder *e, const VkResourceDescriptorDataEXT *s);
+void mvk_get_VkResourceDescriptorDataEXT(MvkDecoder *d, VkResourceDescriptorDataEXT *s);
+void mvk_put_VkImageDescriptorInfoEXT(MvkEncoder *e, const VkImageDescriptorInfoEXT *s);
+void mvk_get_VkImageDescriptorInfoEXT(MvkDecoder *d, VkImageDescriptorInfoEXT *s);
+void mvk_put_VkTexelBufferDescriptorInfoEXT(MvkEncoder *e, const VkTexelBufferDescriptorInfoEXT *s);
+void mvk_get_VkTexelBufferDescriptorInfoEXT(MvkDecoder *d, VkTexelBufferDescriptorInfoEXT *s);
+void mvk_put_VkTensorViewCreateInfoARM(MvkEncoder *e, const VkTensorViewCreateInfoARM *s);
+void mvk_get_VkTensorViewCreateInfoARM(MvkDecoder *d, VkTensorViewCreateInfoARM *s);
 void mvk_put_VkBufferUsageFlags2CreateInfo(MvkEncoder *e, const VkBufferUsageFlags2CreateInfo *s);
 void mvk_get_VkBufferUsageFlags2CreateInfo(MvkDecoder *d, VkBufferUsageFlags2CreateInfo *s);
 void mvk_put_VkImageCreateFlags2CreateInfoKHR(MvkEncoder *e, const VkImageCreateFlags2CreateInfoKHR *s);
