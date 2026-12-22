@@ -347,6 +347,7 @@ typedef struct MimeGpuProgramInfo {
     uint32_t storage_count, storage_offset; /* MimeGpuStorageBlockInfo array. */
     uint32_t local_size[3];                 /* compute: the work group size. */
     uint32_t counter_count, counter_offset; /* MimeGpuCounterInfo array. */
+    uint32_t vertex_index;                  /* the vertex shader reads it. */
 } MimeGpuProgramInfo;
 
 /* a shader storage block. the declared size leaves out a trailing unsized array. */

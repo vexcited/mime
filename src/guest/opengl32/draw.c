@@ -621,12 +621,22 @@ typedef struct Source {
     uint8_t format;
 } Source;
 
-/* copied vertex data starts at vertex rebase, so data bound in place is shifted by as many vertices. */
+/* Copied vertex data starts at vertex rebase, so data bound in place is
+ * shifted by as many vertices. A program that reads gl_VertexID keeps the
+ * numbers of its vertices, and the copies skip those before the first. */
 typedef struct DrawRange {
-    uint32_t first, count; /* vertices the draw reads. */
-    uint32_t instances, base_instance;
-    uint32_t rebase;       /* first when anything is copied, else 0. */
+  uint32_t first, count; /* vertices the draw reads. */
+  uint32_t instances, base_instance;
+  uint32_t rebase, skip;
 } DrawRange;
+
+static void place_copies(const GlProgram *p, DrawRange *r)
+{
+  if (p->vertex_index)
+    r->skip = r->first;
+  else
+    r->rebase = r->first;
+}
 
 /*
  * integer data feeding a float input is converted to floats in the copy when the host cannot do it on the way: Metal
@@ -683,8 +693,11 @@ static double widen(const uint8_t *p, GLenum type, BOOL normalized)
     }
 }
 
-/* copies count vertices starting at first into the stream, tightly packed and aligned. */
-static BOOL copy_attrib(const GlVertexAttrib *a, const uint8_t *base, uint32_t first, uint32_t count, Source *s)
+/* Copies count vertices starting at first into the stream, tightly packed and
+ * aligned, behind room for as many as it skips. */
+static BOOL copy_attrib(const GlVertexAttrib *a, const uint8_t *base,
+                        uint32_t first, uint32_t count, uint32_t skip,
+                        Source *s)
 {
     uint32_t elem = element_bytes(a);
     uint32_t src_stride = a->stride ? (uint32_t)a->stride : elem;
@@ -692,11 +705,13 @@ static BOOL copy_attrib(const GlVertexAttrib *a, const uint8_t *base, uint32_t f
     uint32_t out_elem = dbl ? (uint32_t)a->size * 4 : elem;
     uint32_t stride = a->is_long ? (out_elem + 7) & ~7u : (out_elem + 3) & ~3u;
     GlMem mem;
-    if (!gl_stream_alloc((uint64_t)stride * (count ? count : 1), 16, &mem))
+    uint64_t room = (uint64_t)skip + (count ? count : 1);
+    if (!gl_stream_alloc(room * stride, 16, &mem))
         return FALSE;
     const uint8_t *src = base + (uint64_t)first * src_stride;
     s->copied = TRUE;
     s->mem = gl_mem(&mem);
+    mem.ptr += (uint64_t)skip * stride;
     s->stride = stride;
     if (!dbl && src_stride == elem && stride == elem) {
       memcpy(mem.ptr, src, (SIZE_T)count * elem);
@@ -863,7 +878,8 @@ static BOOL client_vertices(uint32_t slot, const GlVertexInput *in,
   const GlVertexAttrib *a = &in->attribs[slot];
   uint32_t width = element_bytes(a);
   uint32_t stride = a->stride ? (uint32_t)a->stride : width;
-  if (a->divisor || a->is_long || !r->count || a->type == GL_DOUBLE ||
+  if (a->divisor || a->is_long || !r->count || r->skip ||
+      a->type == GL_DOUBLE ||
       (stride & 3) || stride > 256 || stride < width || widened(a))
     return FALSE;
 
@@ -974,6 +990,7 @@ static BOOL setup_vertices(GlContext *ctx, GlProgram *p, const GlVertexInput *in
         uint32_t stride = a->stride ? (uint32_t)a->stride : elem;
         uint32_t first = a->divisor ? r->base_instance : r->first;
         uint32_t count = a->divisor ? (r->instances + a->divisor - 1) / a->divisor : r->count;
+        uint32_t skip = a->divisor ? r->base_instance : r->skip;
         if (a->buffer) {
             GlBuffer *b = gl_buffer(ctx, a->buffer);
             if (!b || !b->mem.ptr)
@@ -987,7 +1004,7 @@ static BOOL setup_vertices(GlContext *ctx, GlProgram *p, const GlVertexInput *in
                 s->stride = stride;
                 continue;
             }
-            if (!copy_attrib(a, b->mem.ptr + offset, first, count, s))
+            if (!copy_attrib(a, b->mem.ptr + offset, first, count, skip, s))
                 return FALSE;
             continue;
         }
@@ -995,7 +1012,7 @@ static BOOL setup_vertices(GlContext *ctx, GlProgram *p, const GlVertexInput *in
             return FALSE;
         if (client_vertices(l, in, r, src, &m))
           continue;
-        if (!copy_attrib(a, a->pointer, first, count, s))
+        if (!copy_attrib(a, a->pointer, first, count, skip, s))
             return FALSE;
     }
     return TRUE;
@@ -1722,7 +1739,7 @@ static void draw_arrays(GLenum mode, GLint first, GLsizei count,
   BOOL bound = reuse_vertices(ctx, p, &in);
   BOOL copy = !bound && prepare_copies(ctx, &in);
   if (copy)
-    r.rebase = r.first;
+    place_copies(p, &r);
   Source src[MIME_GPU_MAX_ATTRIBS];
   if ((!bound && !setup_vertices(ctx, p, &in, &r, src)) ||
       !prepare(ctx, p, &in, bound ? nullptr : src)) {
@@ -1731,7 +1748,7 @@ static void draw_arrays(GLenum mode, GLint first, GLsizei count,
   }
   if (notes_draws())
     note_draw(ctx, &in, &r);
-  uint32_t start = copy ? 0 : r.first;
+  uint32_t start = r.first - r.rebase;
   if (needs_conversion(mode, in.order)) {
     GlMem idx;
     uint32_t n, prim;
@@ -2067,7 +2084,7 @@ static void draw_elements(GLenum mode, GLsizei count, GLenum type,
     }
     r.first = (uint32_t)((int64_t)lo + base_vertex);
     r.count = hi - lo + 1;
-    r.rebase = r.first;
+    place_copies(p, &r);
   }
   Source src[MIME_GPU_MAX_ATTRIBS];
   if ((!bound && !setup_vertices(ctx, p, &in, &r, src)) ||
@@ -2215,11 +2232,46 @@ GLAPI void APIENTRY glMultiDrawElementsBaseVertex(
 
 /* ---------------------------------------------------------------- indirect draws */
 
+static uint32_t command_size(GLenum type)
+{
+  return type ? sizeof(DrawElementsCommand) : sizeof(DrawArraysCommand);
+}
+
+static void draw_command(GLenum mode, GLenum type, const uint8_t *at)
+{
+  if (type) {
+    DrawElementsCommand c;
+    memcpy(&c, at, sizeof(c));
+    ULONG_PTR first = (ULONG_PTR)c.first_index * index_size(type);
+    draw_elements(mode, (GLsizei)c.count, type, (const void *)first,
+                  (GLsizei)c.instances, c.base_vertex, c.base_instance,
+                  nullptr);
+  }
+  else {
+    DrawArraysCommand c;
+    memcpy(&c, at, sizeof(c));
+    draw_arrays(mode, (GLint)c.first, (GLsizei)c.count, (GLsizei)c.instances,
+                c.base_instance);
+  }
+}
+
+/* A compatible context also takes the commands from its own memory. */
 static void indirect_draw(GlContext *ctx, GLenum mode, GLenum type,
                           GLintptr offset, GLsizei n, GLsizei stride,
                           BOOL counted, GLintptr parameter)
 {
   GlBuffer *b = gl_buffer(ctx, ctx->draw_indirect_buffer);
+  if (!b && !counted && offset &&
+      ctx->profile != WGL_CONTEXT_CORE_PROFILE_BIT_ARB) {
+    if (n < 0 || stride < 0 || (stride & 3)) {
+      gl_error(ctx, GL_INVALID_VALUE);
+      return;
+    }
+    uint32_t step = stride ? (uint32_t)stride : command_size(type);
+    for (GLsizei i = 0; i < n; i++)
+      draw_command(mode, type, (const uint8_t *)offset + (SIZE_T)i * step);
+    return;
+  }
   GlBuffer *p = counted ? gl_buffer(ctx, ctx->parameter_buffer) : nullptr;
   if (!b || !b->mem.ptr || (counted && (!p || !p->mem.ptr))) {
     gl_error(ctx, GL_INVALID_OPERATION);
@@ -2234,8 +2286,7 @@ static void indirect_draw(GlContext *ctx, GLenum mode, GLenum type,
   if (!n)
     return;
 
-  uint32_t size = type ? sizeof(DrawElementsCommand) :
-                         sizeof(DrawArraysCommand);
+  uint32_t size = command_size(type);
   uint32_t step = stride ? (uint32_t)stride : size;
   uint64_t end = (uint64_t)offset + (uint64_t)(n - 1) * step + size;
   if (end <= b->size && (!p || gl_host_has(MIME_GPU_FEATURE_INDIRECT_COUNT))) {
@@ -2264,23 +2315,8 @@ static void indirect_draw(GlContext *ctx, GLenum mode, GLenum type,
     return;
   }
   gl_buffer_read_ready(b);
-  for (GLsizei i = 0; i < n; i++) {
-    const uint8_t *at = b->mem.ptr + offset + (uint64_t)i * step;
-    if (type) {
-      DrawElementsCommand c;
-      memcpy(&c, at, sizeof(c));
-      ULONG_PTR first = (ULONG_PTR)c.first_index * index_size(type);
-      draw_elements(mode, (GLsizei)c.count, type, (const void *)first,
-                    (GLsizei)c.instances, c.base_vertex, c.base_instance,
-                    nullptr);
-    }
-    else {
-      DrawArraysCommand c;
-      memcpy(&c, at, sizeof(c));
-      draw_arrays(mode, (GLint)c.first, (GLsizei)c.count, (GLsizei)c.instances,
-                  c.base_instance);
-    }
-  }
+  for (GLsizei i = 0; i < n; i++)
+    draw_command(mode, type, b->mem.ptr + offset + (uint64_t)i * step);
 }
 
 static void indirect_elements(GlContext *ctx, GLenum mode, GLenum type,

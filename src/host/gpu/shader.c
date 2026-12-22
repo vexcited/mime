@@ -372,7 +372,7 @@ typedef struct Program {
     unsigned uniform_count, uniform_cap;
     Attrib *attribs;
     unsigned attrib_count;
-    bool flat_inputs;
+    bool flat_inputs, vertex_index;
     uint32_t uniform_bytes;
     struct {
         char *name;
@@ -981,8 +981,9 @@ static spvc_compiler msl_compiler(spvc_context ctx, const uint32_t *spirv, size_
 }
 
 /* glslang gives every vertex shader the instance index. NVIDIA's cards spend
- * 140 ns more on each draw of a shader that has it and never reads it. */
-static void drop_unread_inputs(uint32_t *words, size_t *count)
+ * 140 ns more on each draw of a shader that has it and never reads it.
+ * Gives whether the vertex index is read. */
+static bool drop_unread_inputs(uint32_t *words, size_t *count)
 {
   size_t n = *count, entry = 0, body = 0;
   SpvId drop[2] = {};
@@ -990,7 +991,7 @@ static void drop_unread_inputs(uint32_t *words, size_t *count)
     const uint32_t *a = words + i;
     uint32_t len = a[0] >> 16, op = a[0] & 0xFFFF;
     if (!len || len > n - i)
-      return;
+      return false;
     if (op == SpvOpEntryPoint)
       entry = i;
     if (op == SpvOpDecorate && len == 4 && a[2] == SpvDecorationBuiltIn) {
@@ -1003,14 +1004,16 @@ static void drop_unread_inputs(uint32_t *words, size_t *count)
       body = i;
   }
   if (!entry || !body)
-    return;
+    return false;
 
+  bool vertex_index = drop[1];
   for (size_t i = body; i < n; i++)
     for (int k = 0; k < 2; k++)
       if (words[i] == drop[k])
         drop[k] = 0;
+  vertex_index = vertex_index && !drop[1];
   if (!drop[0] && !drop[1])
-    return;
+    return vertex_index;
 
   size_t to = 5;
   for (size_t i = 5, len; i < n; i += len) {
@@ -1038,6 +1041,7 @@ static void drop_unread_inputs(uint32_t *words, size_t *count)
     to += kept;
   }
   *count = to;
+  return vertex_index;
 }
 
 /* writes assigned locations and bindings into SPIR-V decorations. */
@@ -1453,6 +1457,7 @@ static void write_info(Program *p, bool ok, MimeShaderResult *out)
     buf_add(&b, &info, sizeof(info));
     info.status = ok ? 0 : 1;
     info.flat_inputs = p->flat_inputs;
+    info.vertex_index = p->vertex_index;
     info.attrib_count = ok ? p->attrib_count : 0;
     info.attrib_offset = (uint32_t)b.len;
     for (unsigned i = 0; i < info.attrib_count; i++)
@@ -1588,11 +1593,11 @@ bool mime_shader_compile_stages(const char *vs, size_t vs_len, const char *fs, s
     spvc_context_create(&ctx);
     spvc_compiler vc = msl_compiler(ctx, vspv, vwords, true);
     spvc_compiler fc = msl_compiler(ctx, fspv, fwords, false);
+    p.vertex_index = drop_unread_inputs(vspv, &vwords);
 #ifdef __APPLE__
     free(vspv);
     free(fspv);
 #else
-    drop_unread_inputs(vspv, &vwords);
     out->spirv[0] = vspv;
     out->spirv[1] = fspv;
     out->spirv_words[0] = vwords;

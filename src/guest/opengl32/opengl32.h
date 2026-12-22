@@ -377,7 +377,7 @@ typedef struct GlProgram {
     GlAttrib *attribs;
     uint32_t attrib_count;
     uint32_t attrib_mask;  /* locations the vertex stage reads. */
-    BOOL flat_inputs;
+    BOOL flat_inputs, vertex_index;
     /* the fixed function built-ins of GLSL the program reads, see compatglsl.c: the locations of its built-in inputs and
        the array of uniforms they are read from. */
     uint32_t cg_attribs;

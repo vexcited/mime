@@ -735,6 +735,7 @@ static void take_reflection(GlProgram *p)
     const MimeGpuProgramInfo *info = (const MimeGpuProgramInfo *)base;
     p->link_status = info->status == 0;
     p->flat_inputs = info->flat_inputs != 0;
+    p->vertex_index = info->vertex_index != 0;
     if (info->log_bytes)
         p->log = gl_strdup((const char *)base + info->log_offset);
     if (!p->link_status) {
