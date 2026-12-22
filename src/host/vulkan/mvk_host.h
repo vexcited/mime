@@ -88,6 +88,7 @@ struct MvkConnection {
     volatile bool watch_stop;
     bool watch_in_vk;
     bool wake_pending;
+    uint64_t watch_calls; /* times the watcher was asked to look again. */
     pthread_mutex_t watch_lock;
     pthread_cond_t watch_cond;
     pthread_cond_t watch_round;

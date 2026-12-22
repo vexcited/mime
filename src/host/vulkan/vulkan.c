@@ -5,6 +5,7 @@
  */
 #include "../gpu/gpu.h"
 #include "../rom_hardware.h"
+#include "await.h"
 #include "display.h"
 #include "mvk_host.h"
 #include "video.h"
@@ -4127,9 +4128,13 @@ typedef struct MvkWatch {
   uint8_t extra_rounds;
   bool brief;
   bool fast;
+  bool hot;
   uint64_t polled_at;
   uint64_t armed_at;
 } MvkWatch;
+
+#define WATCH_HOT_NS 60000u
+#define WATCH_POLL_NS 100000u
 
 /* Extend only a repeated check for the next value on a timeline whose
  * last signal arrived quickly without an event waiter. */
@@ -4170,6 +4175,7 @@ static void mirror_set_observed(MvkConnection *c, MvkWatch *w, uint64_t value)
   }
   if (w->armed_at) {
     w->fast = now >= w->armed_at && now - w->armed_at < 1000000ull;
+    w->hot = w->fast && now - w->armed_at < WATCH_HOT_NS;
     w->armed_at = w->target > value ? now : 0;
   }
   __atomic_store_n(&c->header->mirror[w->slot], value, __ATOMIC_SEQ_CST);
@@ -4183,8 +4189,27 @@ static void mirror_set_observed(MvkConnection *c, MvkWatch *w, uint64_t value)
   }
 }
 
+/* A signal that comes within microseconds is over before a wait in the
+ * driver has gone to sleep. False when it takes longer than that. */
+static bool poll_watch(MvkConnection *c, VkSemaphore semaphore, uint64_t value,
+                       uint64_t calls)
+{
+  uint64_t until = mime_now_ns() + WATCH_POLL_NS;
+  for (uint32_t spin = 1;; spin++) {
+    uint64_t now = 0;
+    if (c->fn.vkGetSemaphoreCounterValue(c->device, semaphore, &now) !=
+          VK_SUCCESS || now >= value ||
+        __atomic_load_n(&c->watch_calls, __ATOMIC_ACQUIRE) != calls)
+      return true;
+    mvk_rest(&c->watch_calls, calls, 300);
+    if (!(spin & 15u) && mime_now_ns() >= until)
+      return false;
+  }
+}
+
 static void wake_watcher_locked(MvkConnection *c)
 {
+  __atomic_add_fetch(&c->watch_calls, 1, __ATOMIC_RELEASE);
   pthread_cond_signal(&c->watch_cond);
   if (c->watch_in_vk && !c->wake_pending) {
     c->wake_pending = true;
@@ -4205,6 +4230,7 @@ static void *watcher_main(void *arg)
   VkSemaphore *semaphores = nullptr;
   uint64_t *values = nullptr;
   uint32_t capacity = 0;
+  bool hot = false;
 
   for (;;) {
     pthread_mutex_lock(&c->watch_lock);
@@ -4214,6 +4240,14 @@ static void *watcher_main(void *arg)
         i++;
       if (i < c->watch_count)
         break;
+      if (hot) {
+        hot = false;
+        uint64_t calls = c->watch_calls;
+        pthread_mutex_unlock(&c->watch_lock);
+        mvk_await(&c->watch_calls, calls, WATCH_HOT_NS);
+        pthread_mutex_lock(&c->watch_lock);
+        continue;
+      }
       pthread_cond_wait(&c->watch_cond, &c->watch_lock);
     }
 
@@ -4230,6 +4264,7 @@ static void *watcher_main(void *arg)
 
     uint32_t n = 0;
     bool fast_watch = false;
+    hot = false;
     for (uint32_t i = 0; i < c->watch_count; i++) {
       /* Adjacent submissions often signal the same timelines. Keep them in
        * an existing wait without starting a wait for an idle timeline. */
@@ -4240,6 +4275,8 @@ static void *watcher_main(void *arg)
         continue;
       if (active && w->fast)
         fast_watch = true;
+      if (active && w->hot)
+        hot = true;
       if (w->extra_rounds)
         w->extra_rounds--;
       semaphores[n] = w->semaphore;
@@ -4249,6 +4286,7 @@ static void *watcher_main(void *arg)
     values[n++] = c->wake_value + 1;
     c->wake_pending = false;
     c->watch_in_vk = true;
+    uint64_t calls = c->watch_calls;
     pthread_mutex_unlock(&c->watch_lock);
 
     VkSemaphoreWaitInfo wait = {
@@ -4263,8 +4301,10 @@ static void *watcher_main(void *arg)
      * The last semaphore always belongs to the watcher itself. */
     bool brief = n == 2 && fast_watch &&
       __atomic_load_n(&c->header->wait_events, __ATOMIC_ACQUIRE);
-    if (!brief ||
-        c->fn.vkWaitSemaphores(c->device, &wait, 450000) == VK_TIMEOUT)
+    hot = hot && n == 2 && poll_watch(c, semaphores[0], values[0], calls);
+    if (!hot &&
+        (!brief ||
+         c->fn.vkWaitSemaphores(c->device, &wait, 450000) == VK_TIMEOUT))
       c->fn.vkWaitSemaphores(c->device, &wait, 1000000000ull);
 
     /* Query counters outside watch_lock so mvk_mirror_arm never stalls. */
@@ -6434,17 +6474,8 @@ static void *connection_main(void *arg)
             }
             if (spin_ns &&
                 !__atomic_load_n(&h->wait_events, __ATOMIC_ACQUIRE)) {
-                uint64_t until = mime_now_ns() + spin_ns;
-                for (unsigned spin = 0; put == get; spin++) {
-                    if ((spin & 63u) == 63u && mime_now_ns() >= until)
-                        break;
-#if defined(__x86_64__)
-                    __builtin_ia32_pause();
-#else
-                    __asm__ volatile("yield");
-#endif
-                    put = __atomic_load_n(&h->put, __ATOMIC_ACQUIRE);
-                }
+                mvk_await(&h->put, get, spin_ns);
+                put = __atomic_load_n(&h->put, __ATOMIC_ACQUIRE);
             }
             if (put != get) {
                 if (spin_ns < 250000u) {
