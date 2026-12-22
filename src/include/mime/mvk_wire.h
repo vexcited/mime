@@ -63,6 +63,8 @@ _Static_assert(sizeof(MvkHeader) <= MVK_HEADER_SIZE, "the header fits its page")
 /* NtGdiMimeVkWait with this serial bit waits for events to differ from the remaining bits. */
 #define MVK_WAIT_EVENTS (1ull << 63)
 #define MVK_WAIT_SECONDARY (1ull << 62)
+/* in the size of a block: a place for video memory, with no memory of its own. */
+#define MVK_BLOCK_VRAM 1u
 
 /*
  * Generated calls start with their Vulkan dispatch handle. Handwritten calls

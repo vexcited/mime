@@ -263,7 +263,7 @@ bool mime_window_bus_fault(void *address)
     return true;
 }
 
-static bool reserve(MimeVm *vm)
+bool mime_window_reserve(MimeVm *vm)
 {
     if (vm->window_host)
         return true;
@@ -300,7 +300,7 @@ uint64_t mime_window_map(MimeVm *vm, int file, bool writable, uint64_t *ipa_out)
     struct stat st;
     if (fstat(file, &st) != 0 || st.st_size <= 0)
         return MIME_HC_STATUS_INVALID;
-    if (vm->window_count == MIME_VMM_MAX_WINDOWS || !reserve(vm))
+    if (vm->window_count == MIME_VMM_MAX_WINDOWS || !mime_window_reserve(vm))
         return MIME_HC_STATUS_NO_MEMORY;
     /* whole pages: the bytes of the last one past the end of the file read as zeros. */
     uint64_t size = MIME_ALIGN_UP((uint64_t)st.st_size, (uint64_t)MIME_PAGE_SIZE);
@@ -311,7 +311,7 @@ uint64_t mime_window_map(MimeVm *vm, int file, bool writable, uint64_t *ipa_out)
             break;
         ipa = vm->windows[at].ipa + MIME_ALIGN_UP(vm->windows[at].size, (uint64_t)MIME_WINDOW_ALIGN);
     }
-    if (ipa + size > MIME_WINDOW_BASE + MIME_WINDOW_SIZE)
+    if (ipa + size > MIME_WINDOW_VRAM)
         return MIME_HC_STATUS_NO_MEMORY;
     uint64_t end = MIME_ALIGN_UP(ipa + size - MIME_WINDOW_BASE, WINDOW_CHUNK);
     if (!register_to(vm, end))
@@ -407,15 +407,9 @@ static void *warm_main(void *arg)
     return nullptr;
 }
 
-/* queues window prefetch; a full queue leaves the window to fault normally. */
-void mime_window_warm(MimeVm *vm, uint64_t ipa)
+/* a full queue leaves the pages to fault normally. */
+void mime_window_prefault(MimeVm *vm, uint64_t ipa, uint64_t size)
 {
-    uint64_t size = 0;
-    for (uint32_t i = 0; i < vm->window_count; i++)
-        if (vm->windows[i].ipa == ipa)
-            size = vm->windows[i].size;
-    if (!size || size > (64ull << 20))
-        return;
     pthread_mutex_lock(&g_warm_lock);
     if (g_warm_tail - g_warm_head < WARM_QUEUE) {
         g_warm[g_warm_tail++ % WARM_QUEUE] = (typeof(g_warm[0])){vm, ipa, size};
@@ -428,6 +422,16 @@ void mime_window_warm(MimeVm *vm, uint64_t ipa)
         pthread_cond_signal(&g_warm_cond);
     }
     pthread_mutex_unlock(&g_warm_lock);
+}
+
+void mime_window_warm(MimeVm *vm, uint64_t ipa)
+{
+    uint64_t size = 0;
+    for (uint32_t i = 0; i < vm->window_count; i++)
+        if (vm->windows[i].ipa == ipa)
+            size = vm->windows[i].size;
+    if (size && size <= (64ull << 20))
+        mime_window_prefault(vm, ipa, size);
 }
 
 /* KVM maps windows at creation, so window faults need no lazy fill. */

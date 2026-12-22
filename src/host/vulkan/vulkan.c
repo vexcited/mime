@@ -166,8 +166,13 @@ static void destroy_leftovers(MvkConnection *c)
         if (c->live[i].handle)
             c->live[n++] = c->live[i];
     qsort(c->live, n, sizeof(*c->live), by_kind);
-    for (size_t i = 0; i < n && c->device; i++)
+    for (size_t i = 0; i < n && c->device; i++) {
+#ifdef __linux__
+        if (c->live[i].kind == MVK_KIND_VkDeviceMemory)
+            mvk_vram_remove(c, (VkDeviceMemory)c->live[i].handle);
+#endif
         mvk_destroy_kind(&c->fn, c->device, (int)c->live[i].kind, c->live[i].handle);
+    }
     free(c->live);
     c->live = nullptr;
     c->live_size = c->live_used = 0;
@@ -1130,6 +1135,48 @@ static bool has_pageable(MvkConnection *c, VkPhysicalDevice physical, const VkEx
     return pageable.pageableDeviceLocalMemory;
 }
 
+/* whether the driver maps memory at an address it is told, and leaves the address taken once it is unmapped. */
+static bool has_placed_maps(MvkConnection *c, VkPhysicalDevice physical, const VkExtensionProperties *list, uint32_t count)
+{
+    if (!host_has(list, count, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) ||
+        !host_has(list, count, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME))
+        return false;
+    VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
+    VkPhysicalDeviceFeatures2 supported = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &placed};
+    c->fn.vkGetPhysicalDeviceFeatures2(physical, &supported);
+    VkPhysicalDeviceMapMemoryPlacedPropertiesEXT limits = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &limits};
+    c->fn.vkGetPhysicalDeviceProperties2(physical, &props);
+    return placed.memoryMapPlaced && placed.memoryUnmapReserve &&
+           limits.minPlacedMemoryMapAlignment <= MIME_WINDOW_ALIGN;
+}
+
+/* the types of video memory the guest can map, which guest ram cannot stand in for. */
+static uint32_t vram_types(MvkConnection *c, VkPhysicalDevice physical, uint32_t importable)
+{
+    uint32_t bits = 0;
+#ifdef __linux__
+    uint32_t count = 0;
+    c->fn.vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr);
+    VkExtensionProperties *list = calloc(count ? count : 1, sizeof(*list));
+    c->fn.vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, list);
+    bool placed = has_placed_maps(c, physical, list, count);
+    free(list);
+    if (!placed)
+        return 0;
+    const VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkPhysicalDeviceMemoryProperties memory;
+    c->fn.vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+    for (uint32_t i = 0; i < memory.memoryTypeCount; i++)
+        if (memory.memoryTypes[i].propertyFlags == wanted)
+            bits |= 1u << i;
+#endif
+    return bits & ~importable;
+}
+
 /* creates a temporary device to query which memory types can import host memory for guest mappings. */
 static uint32_t probe_importable_types(MvkConnection *c, VkPhysicalDevice physical)
 {
@@ -1506,7 +1553,9 @@ static void physical_devices(MvkCall *call)
   mvk_put_u32(e, (uint32_t)(result < 0 ? result : VK_SUCCESS));
   mvk_put_u32(e, count);
   for (uint32_t i = 0; i < count; i++) {
-    mvk_put_u32(e, importable_types(c, selected[i].handle));
+    uint32_t importable = importable_types(c, selected[i].handle);
+    mvk_put_u32(e, importable);
+    mvk_put_u32(e, vram_types(c, selected[i].handle, importable));
   }
   mvk_reply_end(call);
 }
@@ -1755,6 +1804,30 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
             if (!chained) {
                 pageable.pNext = (void *)info.pNext;
                 info.pNext = &pageable;
+            }
+        }
+        VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT, nullptr, VK_TRUE, VK_FALSE, VK_TRUE};
+        c->vram_maps = has_placed_maps(c, physical, list, count);
+        if (c->vram_maps) {
+            bool named_map = false, named_placed = false;
+            for (uint32_t i = 0; i < n; i++) {
+                named_map |= !strcmp(names[i], VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);
+                named_placed |= !strcmp(names[i], VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME);
+            }
+            if (!named_map)
+                names[n++] = VK_KHR_MAP_MEMORY_2_EXTENSION_NAME;
+            if (!named_placed)
+                names[n++] = VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;
+            VkBaseOutStructure *s = (VkBaseOutStructure *)info.pNext;
+            while (s && s->sType != placed.sType)
+                s = s->pNext;
+            if (s) {
+                ((VkPhysicalDeviceMapMemoryPlacedFeaturesEXT *)s)->memoryMapPlaced = VK_TRUE;
+                ((VkPhysicalDeviceMapMemoryPlacedFeaturesEXT *)s)->memoryUnmapReserve = VK_TRUE;
+            } else {
+                placed.pNext = (void *)info.pNext;
+                info.pNext = &placed;
             }
         }
         bool timeline_extension = host_has(list, count, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
@@ -2184,6 +2257,7 @@ static void device_adopt(MvkConnection *c, MvkDecoder *d, uint64_t id, MvkConnec
     c->gpl = s->gpl;
     c->splits = s->splits;
     c->host_import = s->host_import;
+    c->vram_maps = s->vram_maps;
     c->import_alignment = s->import_alignment;
     c->video = s->video;
     c->fn = s->fn;
@@ -2642,7 +2716,10 @@ void mvk_prefault(void *host, uint64_t span)
     }
 }
 
-/* mapped guest memory is contiguous guest RAM imported by the host; other allocations belong to the driver. */
+/*
+ * mapped guest memory is contiguous guest RAM imported by the host, or video memory mapped at the range the guest
+ * reserved for it. other allocations belong to the driver.
+ */
 static void allocate_memory(MvkCall *call)
 {
     MvkConnection *c = call->conn;
@@ -2657,6 +2734,18 @@ static void allocate_memory(MvkCall *call)
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImportMemoryHostPointerInfoEXT import = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
     if (!d->error && c->device) {
+#ifdef __linux__
+        if (pa >= MIME_WINDOW_BASE) {
+            if (c->vram_maps && span >= info.allocationSize) {
+                info.allocationSize = span;
+                result = c->fn.vkAllocateMemory(c->device, &info, nullptr, &memory);
+                if (result == VK_SUCCESS && !mvk_vram_place(c, pa, span, memory)) {
+                    c->fn.vkFreeMemory(c->device, memory, nullptr);
+                    result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                }
+            }
+        } else
+#endif
         if (pa) {
             void *host = mime_vm_phys(c->vm, pa, span);
             if (host && c->host_import && span % c->import_alignment == 0 && span >= info.allocationSize) {
@@ -2690,6 +2779,9 @@ static void free_memory(MvkCall *call)
     uint64_t id = mvk_get_u64(&call->in);
     VkDeviceMemory memory = (VkDeviceMemory)lookup(c, id);
     if (memory && c->device) {
+#ifdef __linux__
+        mvk_vram_remove(c, memory);
+#endif
         c->fn.vkFreeMemory(c->device, memory, nullptr);
         mvk_forget(c, (uint64_t)memory);
     }

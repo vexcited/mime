@@ -16,6 +16,11 @@ uint64_t mime_vk_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *connecti
 void mime_vk_kick(uint64_t connection);
 void mime_vk_close(uint64_t connection);
 void mime_vk_close_all(void);
+#ifdef __linux__
+/* linux/vram.c: guest addresses for video memory. */
+uint64_t mime_vk_reserve(MimeVm *vm, uint64_t size, uint64_t *pa);
+uint64_t mime_vk_release(MimeVm *vm, uint64_t pa);
+#endif
 /* releases host storage when the last shared Direct3D resource or fence handle closes. */
 void mime_vk_share_free(uint64_t id);
 /* moves the layer of a window that presents to where the guest has it now; the image stays. */

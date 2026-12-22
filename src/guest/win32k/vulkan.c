@@ -13,6 +13,7 @@ typedef struct VK_BLOCK {
     SIZE_T Size;
     PVOID Section;
     PVOID User;
+    BOOLEAN Vram; /* Pa is a range of the host's for video memory. */
 } VK_BLOCK;
 
 /* how many processes hold a connection, so the screen need not look for presenting windows when none does. */
@@ -35,21 +36,30 @@ static void free_block(VK_BLOCK *b, BOOLEAN unmap)
         ObDereferenceObject(b->Section);
     if (b->Kernel)
         MmFreeContiguousPages(b->Kernel, b->Size);
+    if (b->Vram)
+        HalMimeHypercallUnlocked(MIME_HC_VK_RELEASE, b->Pa, 0, 0, 0, 0, 0, nullptr);
     b->User = b->Section = b->Kernel = nullptr;
+    b->Vram = FALSE;
 }
 
 /*
  * made before the user lock is taken: clearing tens of megabytes takes a tenth of a second while the host backs the
  * pages again, which no other thread waits for.
  */
-static NTSTATUS alloc_block(VK_BLOCK *b, SIZE_T size)
+static NTSTATUS alloc_block(VK_BLOCK *b, SIZE_T size, BOOLEAN vram)
 {
     memset(b, 0, sizeof(*b));
     b->Size = size;
-    b->Kernel = MmAllocateContiguousPagesUnlocked(size);
-    if (!b->Kernel)
-        return STATUS_NO_MEMORY;
-    b->Pa = (ULONG64)MmGetPhysicalAddress(b->Kernel).QuadPart;
+    if (vram) {
+        if (HalMimeHypercallUnlocked(MIME_HC_VK_RESERVE, size, 0, 0, 0, 0, 0, &b->Pa) != MIME_HC_STATUS_OK)
+            return STATUS_NO_MEMORY;
+        b->Vram = TRUE;
+    } else {
+        b->Kernel = MmAllocateContiguousPagesUnlocked(size);
+        if (!b->Kernel)
+            return STATUS_NO_MEMORY;
+        b->Pa = (ULONG64)MmGetPhysicalAddress(b->Kernel).QuadPart;
+    }
     NTSTATUS status = MmCreatePhysicalSection(b->Pa, size, &b->Section);
     if (NT_SUCCESS(status))
         status = MmMapSharedSectionUser(b->Section, PsGetCurrentProcess(), &b->User, TRUE);
@@ -84,7 +94,7 @@ NTSTATUS NTAPI NtGdiMimeVkOpen(PVOID *base)
   if (!v)
     return STATUS_NO_MEMORY;
 
-  status = alloc_block(&v->Main, MVK_CONNECTION_SIZE);
+  status = alloc_block(&v->Main, MVK_CONNECTION_SIZE, FALSE);
   if (!NT_SUCCESS(status)) {
     W32Free(v);
     return status;
@@ -124,16 +134,18 @@ NTSTATUS NTAPI NtGdiMimeVkOpen(PVOID *base)
   return copy_user_ptr(base, user);
 }
 
-/* shared process memory for mapped buffers or command streams. */
+/* shared process memory for mapped buffers or command streams, or a place for video memory with MVK_BLOCK_VRAM. */
 NTSTATUS NTAPI NtGdiMimeVkAlloc(SIZE_T size, PVOID *base, PULONG64 pa)
 {
-    if (size < 0x1000 || size > (256u << 20))
+    BOOLEAN vram = (size & MVK_BLOCK_VRAM) != 0;
+    size &= ~(SIZE_T)MVK_BLOCK_VRAM;
+    if (size < 0x1000 || size > (vram ? 2048u << 20 : 256u << 20))
         return STATUS_INVALID_PARAMETER;
     size = (size + 0xFFFF) & ~(SIZE_T)0xFFFF;
     if (!process_vk())
         return STATUS_INVALID_DEVICE_STATE;
     VK_BLOCK *b = W32Alloc(sizeof(VK_BLOCK));
-    NTSTATUS status = b ? alloc_block(b, size) : STATUS_NO_MEMORY;
+    NTSTATUS status = b ? alloc_block(b, size, vram) : STATUS_NO_MEMORY;
     UserEnter();
     W32VK *v = process_vk();
     if (NT_SUCCESS(status) && v) {
@@ -157,7 +169,10 @@ NTSTATUS NTAPI NtGdiMimeVkAlloc(SIZE_T size, PVOID *base, PULONG64 pa)
     return STATUS_SUCCESS;
 }
 
-/* free only after the host stops using the block, as required by Vulkan-1.dll. */
+/*
+ * memory of the guest is freed only after the host stops using the block, as required by Vulkan-1.dll. video memory
+ * goes from the process ahead of the call that frees it, the host keeps the range until then.
+ */
 NTSTATUS NTAPI NtGdiMimeVkFree(PVOID base)
 {
     UserEnter();

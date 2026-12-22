@@ -257,6 +257,10 @@ static bool spillable(const BudgetDevice *d, const VkMemoryAllocateInfo *info)
 {
     if (d->spill < 0)
         return false;
+    /* what the guest maps has to stay in memory of that kind. */
+    if (d->memory.memoryTypes[info->memoryTypeIndex].propertyFlags &
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+        return false;
     for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
         if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO ||
             s->sType == VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO)

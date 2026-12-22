@@ -52,6 +52,8 @@ struct MvkConnection {
     VkPhysicalDevice physical_device;
     MvkDispatch fn;
     bool host_import; /* the device imports guest memory. */
+    bool vram_maps;   /* and maps its video memory where the guest reads and writes it. */
+    uint32_t vram_blocks;
     bool timelines;   /* the device has timeline semaphores, whether the guest asked for them or not. */
     bool hdr_metadata; /* and VK_EXT_hdr_metadata. */
     bool present_fences;
@@ -249,6 +251,14 @@ void mvk_wsi_chain_present(MvkConnection *c, MvkImageChain *s, VkQueue queue,
                            uint32_t family, const MvkTarget *target, bool sync);
 void mvk_wsi_chain_destroy(MvkConnection *c, MvkImageChain *s);
 
+
+#ifdef __linux__
+/* linux/vram.c: maps the memory at a range the guest reserved. */
+bool mvk_vram_place(MvkConnection *c, uint64_t pa, uint64_t size,
+                    VkDeviceMemory memory);
+/* before the memory is freed. */
+void mvk_vram_remove(MvkConnection *c, VkDeviceMemory memory);
+#endif
 
 /* vkshare.c: memory and semaphores shared across process devices. */
 /* after the device is made: the driver calls the guest's sharing requests go through. */

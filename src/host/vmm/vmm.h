@@ -624,6 +624,10 @@ uint64_t mime_window_unmap(MimeVm *vm, uint64_t ipa);
 void mime_window_unmap_all(MimeVm *vm);
 #ifdef __linux__
 void mime_window_warm(MimeVm *vm, uint64_t ipa);
+/* maps the pages into the tables of the guest in the background. */
+void mime_window_prefault(MimeVm *vm, uint64_t ipa, uint64_t size);
+/* takes the host addresses behind the range, under window_lock. */
+bool mime_window_reserve(MimeVm *vm);
 /* reports pages lost to host file changes before releasing them. */
 uint64_t mime_window_lost(MimeVm *vm, uint64_t pa);
 /* the fatal signal handler, for a bus error on a window: the page is replaced by zeros and true is returned. */

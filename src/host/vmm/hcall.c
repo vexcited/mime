@@ -1766,6 +1766,20 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
     case MIME_HC_VK_CLOSE:
         mime_vk_close(regs[1]);
         break;
+    case MIME_HC_VK_RESERVE:
+#ifdef __linux__
+        status = mime_vk_reserve(vm, regs[1], &value);
+#else
+        status = MIME_HC_STATUS_UNSUPPORTED;
+#endif
+        break;
+    case MIME_HC_VK_RELEASE:
+#ifdef __linux__
+        status = mime_vk_release(vm, regs[1]);
+#else
+        status = MIME_HC_STATUS_UNSUPPORTED;
+#endif
+        break;
     case MIME_HC_GFX_SHARE_FREE:
         mime_vk_share_free(regs[1]);
         break;

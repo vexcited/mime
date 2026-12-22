@@ -381,9 +381,11 @@ static VkResult load_physical_devices(VkInstance instance)
     MvkDecoder *d = mvk_call_wait(e);
     VkResult r = d ? (VkResult)mvk_get_u32(d) : VK_ERROR_INITIALIZATION_FAILED;
     uint32_t n = d ? mvk_get_u32(d) : 0;
-    uint32_t importable[16] = {};
-    for (uint32_t i = 0; i < n && i < 16; i++)
+    uint32_t importable[16] = {}, vram[16] = {};
+    for (uint32_t i = 0; i < n && i < 16; i++) {
         importable[i] = d ? mvk_get_u32(d) : 0;
+        vram[i] = d ? mvk_get_u32(d) : 0;
+    }
     mvk_call_done(d);
     if (r != VK_SUCCESS)
         return r;
@@ -405,6 +407,7 @@ static VkResult load_physical_devices(VkInstance instance)
       p->obj.loader_magic = MVK_LOADER_MAGIC;
       p->obj.id = ids[i];
       p->instance = instance;
+      p->vram_types = vram[i];
       mvk_raw_vkGetPhysicalDeviceProperties(p, &p->properties);
       ULONG raw_driver = p->properties.driverVersion;
       USHORT parts[4] = {31, 0, 63, 7};
@@ -445,9 +448,9 @@ static VkResult load_physical_devices(VkInstance instance)
       }
       instance->physical[instance->physical_count++] = p;
       mvk_raw_vkGetPhysicalDeviceMemoryProperties(p, &p->memory);
-      /* the guest cannot map memory the host cannot import from guest ram. */
+      /* the guest maps its ram the host imports, and video memory the host maps for it. */
       for (uint32_t t = 0; t < p->memory.memoryTypeCount; t++) {
-        if (!(found_imp[i] & (1u << t))) {
+        if (!((found_imp[i] | p->vram_types) & (1u << t))) {
           p->memory.memoryTypes[t].propertyFlags &=
             ~(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |

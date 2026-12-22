@@ -37,6 +37,7 @@ struct VkPhysicalDevice_T {
     VkPhysicalDeviceProperties properties;
     VkPhysicalDeviceMemoryProperties memory;
     uint32_t memory_known;
+    uint32_t vram_types; /* video memory the host maps at an MVK_BLOCK_VRAM block. */
     MvkPhysicalCache *cache;
 };
 

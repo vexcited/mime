@@ -222,8 +222,9 @@ VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue2(VkDevice device, const VkDeviceQueu
 /* ------------------------------------------------------------------ memory */
 
 typedef struct Memory {
-    void *base;      /* guest ram the host imported, NULL when the guest cannot map it. */
+    void *base;      /* guest ram the host imported or video memory, NULL when the guest cannot map it. */
     VkDeviceSize size;
+    BOOL vram;
 } Memory;
 
 static Map g_memory;
@@ -244,10 +245,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryA
     if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
         /* fresh kernel pages come zeroed, and d3d12 relies on that for its buffers. */
         span = (info->allocationSize + 0xFFFF) & ~(VkDeviceSize)0xFFFF;
-        m->base = mvk_block_alloc((SIZE_T)span, &pa);
+        m->vram = (physical->vram_types >> info->memoryTypeIndex) & 1;
+        m->base = (SIZE_T)span == span
+          ? mvk_block_alloc((SIZE_T)span | (m->vram ? MVK_BLOCK_VRAM : 0), &pa) : nullptr;
         if (!m->base) {
+            VkResult failed = m->vram ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_OUT_OF_HOST_MEMORY;
             zfree(m);
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
+            return failed;
         }
     }
     uint64_t id = mvk_new_id();
@@ -289,12 +293,15 @@ VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice device, VkDeviceMemory memory, 
     if (!memory)
         return;
     Memory *m = map_take(&g_memory, (uint64_t)memory);
+    /* no access may be left when the host takes the memory away. */
+    if (m && m->vram)
+        mvk_block_free(m->base);
     MvkEncoder *e = mvk_device_begin(device, MVK_OP_FREE_MEMORY);
     mvk_put_u64(e, (uint64_t)memory);
     mvk_call_end(e);
     mvk_memory_changed();
     /* the ram is released once the host freed its import. */
-    if (m && m->base)
+    if (m && m->base && !m->vram)
         mvk_block_free_after(m->base, mvk_last_serial());
     zfree(m);
     mvk_free_id((uint64_t)memory);

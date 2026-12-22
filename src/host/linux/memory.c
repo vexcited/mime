@@ -349,7 +349,7 @@ static uint64_t now_ms(void)
 static void drop_window_mappings(MimeVm *vm)
 {
     if (vm->window_host)
-        madvise(vm->window_host, MIME_WINDOW_SIZE, MADV_DONTNEED);
+        madvise(vm->window_host, MIME_WINDOW_VRAM - MIME_WINDOW_BASE, MADV_DONTNEED);
 }
 
 /*
