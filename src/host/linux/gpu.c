@@ -1643,6 +1643,9 @@ enum {
 /* A pass that costs less than this is not worth handing to other threads. */
 #define PIECE_COST 24000u
 
+/* Pieces also need this many bytes of commands to be waiting. */
+#define PIECE_AHEAD 16384u
+
 /* ---------------------------------------------------------------- batches */
 
 static void defer(Channel *c, Garbage g)
@@ -6369,6 +6372,107 @@ static uint32_t mixed_draws(Channel *c, const MimeGpuCmd *first,
   return used;
 }
 
+static inline void set_uniform_buffer(Channel *c,
+                                      const MimeGpuSetUniformBuffer *b)
+{
+  c->pass_cost += COST_UNIFORM_BUFFER;
+  uint32_t slot = b->slot;
+  uint32_t stages = (b->stages & 3) | ((b->stages & ~3u) ? 1u : 0);
+  for (int stage = 0; stage < MIME_GPU_STAGES; stage++) {
+    if (!(stages & (1u << stage)))
+      continue;
+    c->st.uniform_buffers[stage][slot] = b->mem;
+    c->st.uniform_buffer_mask[stage] |= 1u << slot;
+  }
+
+  const Program *p = c->st.program;
+  if (p && slot < p->dynamic_blocks && c->st.dynamic[slot].stages == stages) {
+    uint64_t offset;
+    VkBuffer buf = heap(c, &b->mem, c->st.dynamic[slot].range, &offset);
+    if (buf && buf == c->st.dynamic[slot].buffer) {
+      c->st.offsets[slot + 1] = (uint32_t)offset;
+      c->st.dirty |= DIRTY_UNIFORMS;
+      return;
+    }
+  }
+  c->st.dirty |= DIRTY_SET;
+}
+
+static bool wants_pieces(const Channel *c, uint64_t ahead)
+{
+  return ahead >= PIECE_AHEAD && c->rendering &&
+         MIME_MAX(c->pass_cost, c->pass_costs[c->pass_slot]) >= PIECE_COST;
+}
+
+/*
+ * The draws after a complete one often move only their uniform buffers.
+ * Returns the end of those recorded here.
+ */
+static uint32_t range_draws(Channel *c, const MimeGpuCmd *first,
+                            uint32_t used, uint32_t available)
+{
+  enum { limit = 64 };
+  Program *p = c->st.program;
+  if (!p || !p->dynamic_blocks || c->xfb.requested || c->resident ||
+      c->candidate || c->pixel_count)
+    return used;
+
+  for (uint32_t n = 0; n < limit && !wants_pieces(c, available - used); n++) {
+    const uint8_t *base = (const uint8_t *)first;
+    const MimeGpuCmd *cmd = (const MimeGpuCmd *)(base + used);
+    while (available - used >= sizeof(MimeGpuSetUniformBuffer) &&
+           cmd->op == MIME_GPU_SET_UNIFORM_BUFFER &&
+           cmd->size == sizeof(MimeGpuSetUniformBuffer)) {
+      const MimeGpuSetUniformBuffer *b = (const MimeGpuSetUniformBuffer *)cmd;
+      if (b->slot >= p->dynamic_blocks)
+        break;
+      set_uniform_buffer(c, b);
+      used += cmd->size;
+      cmd = (const MimeGpuCmd *)(base + used);
+    }
+    if (c->st.dirty != DIRTY_UNIFORMS || available - used < first->size ||
+        cmd->op != first->op || cmd->size != first->size)
+      break;
+
+    /* A run of draws alone is better as one. */
+    uint32_t end = used + cmd->size;
+    if (available - end >= sizeof(*cmd) &&
+        ((const MimeGpuCmd *)(base + end))->op == cmd->op)
+      break;
+
+    VkCommandBuffer cb = cbuf(c);
+    if (cmd->op == MIME_GPU_DRAW) {
+      const MimeGpuDraw *d = (const MimeGpuDraw *)cmd;
+      if (!d->count)
+        break;
+      bind_resources(c, cb, p, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      set_topology(c, d->primitive);
+      g_vk.fn.vkCmdDraw(cb, d->count, d->instances ? d->instances : 1,
+                        d->first, d->base_instance);
+    }
+    else {
+      const MimeGpuDrawIndexed *d = (const MimeGpuDrawIndexed *)cmd;
+      uint32_t size = d->index_type ? 4 : 2;
+      VkIndexType type = d->index_type ? VK_INDEX_TYPE_UINT32
+                                        : VK_INDEX_TYPE_UINT16;
+      uint64_t off;
+      VkBuffer buf = geometry_buffer(c, &d->indices, (uint64_t)d->count * size,
+                                     &off);
+      if (!d->count || !buf || buf != c->st.index_buffer ||
+          type != c->st.index_type || off / size > UINT32_MAX)
+        break;
+      bind_resources(c, cb, p, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      set_topology(c, d->primitive);
+      g_vk.fn.vkCmdDrawIndexed(cb, d->count, d->instances ? d->instances : 1,
+                               (uint32_t)(off / size), d->base_vertex,
+                               d->base_instance);
+    }
+    c->st.dirty = 0;
+    used = end;
+  }
+  return used;
+}
+
 static uint32_t draw(Channel *c, const MimeGpuDraw *d, uint32_t available)
 {
   if (!d->count)
@@ -6395,6 +6499,7 @@ static uint32_t draw(Channel *c, const MimeGpuDraw *d, uint32_t available)
   if (n == 1) {
     g_vk.fn.vkCmdDraw(cbuf(c), d->count, instances, d->first,
                       d->base_instance);
+    return range_draws(c, &d->cmd, d->cmd.size, available);
   }
   else {
     static_assert(offsetof(MimeGpuDraw, count) ==
@@ -6473,6 +6578,7 @@ static uint32_t draw_indexed(Channel *c, const MimeGpuDrawIndexed *d,
   if (n == 1) {
     g_vk.fn.vkCmdDrawIndexed(cbuf(c), d->count, instances, first,
                              d->base_vertex, d->base_instance);
+    return range_draws(c, &d->cmd, d->cmd.size, available);
   }
   else {
     info[0] = (VkMultiDrawIndexedInfoEXT){first, d->count, d->base_vertex};
@@ -8100,37 +8206,14 @@ static uint32_t execute(Channel *c, const MimeGpuCmd *cmd, uint32_t available)
         set_uniforms(c, u, n);
         break;
     }
-    case MIME_GPU_SET_UNIFORM_BUFFER: {
+    case MIME_GPU_SET_UNIFORM_BUFFER:
         NEED(MimeGpuSetUniformBuffer);
-        c->pass_cost += COST_UNIFORM_BUFFER;
-        const MimeGpuSetUniformBuffer *binding = BODY(MimeGpuSetUniformBuffer);
-        if (binding->slot >= MIME_GPU_MAX_UNIFORM_BLOCKS) {
+        if (BODY(MimeGpuSetUniformBuffer)->slot >= MIME_GPU_MAX_UNIFORM_BLOCKS) {
             lose(c, "uniform buffer slot");
             return cmd->size;
         }
-        uint32_t stages = (binding->stages & 3) | ((binding->stages & ~3u) ? 1u : 0);
-        for (int stage = 0; stage < MIME_GPU_STAGES; stage++) {
-            if (!(stages & (1u << stage)))
-                continue;
-            c->st.uniform_buffers[stage][binding->slot] = binding->mem;
-            c->st.uniform_buffer_mask[stage] |= 1u << binding->slot;
-        }
-        uint32_t slot = binding->slot;
-        const Program *p = c->st.program;
-        if (p && slot < p->dynamic_blocks &&
-            c->st.dynamic[slot].stages == stages) {
-          uint64_t offset;
-          VkBuffer buf = heap(c, &binding->mem, c->st.dynamic[slot].range,
-                              &offset);
-          if (buf && buf == c->st.dynamic[slot].buffer) {
-            c->st.offsets[slot + 1] = (uint32_t)offset;
-            c->st.dirty |= DIRTY_UNIFORMS;
-            break;
-          }
-        }
-        c->st.dirty |= DIRTY_SET;
+        set_uniform_buffer(c, BODY(MimeGpuSetUniformBuffer));
         break;
-    }
     case MIME_GPU_SET_TEXTURE: {
         NEED(MimeGpuSetTexture);
         c->pass_cost += COST_TEXTURE;
@@ -8288,7 +8371,6 @@ static bool wait_for_work(Channel *c, uint64_t get)
  */
 #define PIECE_SIZE 12288u
 #define PIECE_MIN 4096u
-#define PIECE_AHEAD 16384u /* the guest is this far ahead. */
 #define PIECE_UNIFORMS (256u << 10)
 #define PIECE_SPIN_NS 60000u
 
@@ -8792,9 +8874,7 @@ static void *channel_main(void *arg)
             uint64_t available = put - get;
             if (available > MIME_GPU_RING_SIZE - pos)
                 available = MIME_GPU_RING_SIZE - pos;
-            if (available >= PIECE_AHEAD && c->rendering &&
-                MIME_MAX(c->pass_cost, c->pass_costs[c->pass_slot]) >=
-                  PIECE_COST) {
+            if (wants_pieces(c, available)) {
               uint32_t cut = cut_pieces(c, get, (uint32_t)available);
               get += cut;
               if (cut)
