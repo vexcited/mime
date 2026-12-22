@@ -200,8 +200,14 @@ typedef struct MvkD12HostStage {
     uint32_t dxil_size;
     const void *bindings;
     const void *dxil;
+    /* where its descriptors are in descriptor heaps, null for a pipeline with a layout. */
+    uint64_t mapping_id;
+    const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping;
 } MvkD12HostStage;
 
+/* mappings live until the connection's pipelines are closed. both are for the connection's thread. */
+void mvk_d12pipe_map(MvkCall *call);
+const VkShaderDescriptorSetAndBindingMappingInfoEXT *mvk_d12pipe_mapping(MvkConnection *c, uint64_t id);
 void mvk_d12pipe_preregister(MvkConnection *c, uint32_t stage_count, const MvkD12HostStage *stages);
 VkResult mvk_d12pipe_graphics(MvkConnection *c, VkDevice device, VkPipelineCache cache,
                               const VkGraphicsPipelineCreateInfo *info, uint32_t stage_count,

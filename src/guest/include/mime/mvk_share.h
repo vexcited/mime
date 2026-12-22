@@ -52,13 +52,20 @@ typedef struct MvkD12Stage {
     uint32_t binding_count;
     uint32_t binding_stride;
     uint32_t sample_count;
-    uint32_t flags; /* bit0=dual_source, bit1=nonconstant_offsets, bit2=compute_derivatives, bit3=residency, bit4=mesh_derivatives */
+    uint32_t flags; /* bit0=dual_source, bit1=nonconstant_offsets, bit2=compute_derivatives, bit3=residency, bit4=mesh_derivatives, bit5=heap */
     uint32_t inf_nan_widths;
     uint32_t wave_size;
     uint32_t wave_min;
     uint32_t wave_max;
     uint32_t wave_stages;
+    uint64_t mapping; /* an id given to vkMxD12Mapping, 0 for a pipeline with a layout. */
 } MvkD12Stage;
+
+/* keeps where shaders find their descriptors under the id, which stands for the same mappings from then on. */
+typedef void(VKAPI_PTR *PFN_vkMxD12Mapping)(
+  VkDevice device, uint64_t id,
+  const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping
+);
 
 typedef VkResult(VKAPI_PTR *PFN_vkMxCreateD12GraphicsPipeline)(VkDevice device, VkPipelineCache cache,
                                                                const VkGraphicsPipelineCreateInfo *info,

@@ -155,6 +155,9 @@ typedef struct HotGfxEntry {
     bool busy;
     struct HotGfxEntry *qnext;
 
+    /* the pipeline's descriptor heap mappings, null with a layout. */
+    const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping;
+
     /* borrowed SPIR-V pointers into pc->stages (live until mvk_d12pipe_close). */
     const uint32_t *vs_spirv, *ps_spirv;
     uint32_t vs_words, ps_words;
@@ -194,8 +197,17 @@ typedef struct HotGfxEntry {
 #define HOT_CHUNK_IDS (1u << HOT_CHUNK_BITS)
 #define HOT_MAX_CHUNKS 256u
 
+/* a root signature's mappings, whose memory holds all they point to. */
+typedef struct MappingEntry {
+  struct MappingEntry *next;
+  uint64_t id;
+  VkShaderDescriptorSetAndBindingMappingInfoEXT info;
+  uint8_t memory[];
+} MappingEntry;
+
 typedef struct MvkD12PipeCache {
     MvkConnection *conn;
+    MappingEntry *mappings[256];
     pthread_mutex_t stage_lock;
     pthread_cond_t stage_cond;
     StageEntry **stages;
@@ -455,8 +467,7 @@ static void stage_key(const MvkD12HostStage *s, uint64_t *o0, uint64_t *o1)
     uint64_t h0 = 0xcbf29ce484222325ull, h1 = 0x84222325cbf29ce4ull;
     uint32_t meta[6] = {s->stage, s->dxil_size, s->binding_count, s->sample_count, s->flags, s->inf_nan_widths};
     hash_mix(&h0, &h1, meta, sizeof(meta));
-    if (s->vk_stage == VK_SHADER_STAGE_COMPUTE_BIT)
-      hash_u32(&h0, &h1, DXIL_COMPUTE_REVISION);
+    hash_u32(&h0, &h1, DXIL_REVISION);
     if (s->binding_count && s->bindings)
         hash_mix(&h0, &h1, s->bindings, (size_t)s->binding_count * sizeof(DxbcRootBinding));
     if (s->dxil_size && s->dxil)
@@ -515,6 +526,8 @@ typedef struct CompiledStage {
     uint32_t spirv_words;
     uint32_t required_wave;
     VkShaderStageFlagBits vk_stage;
+    uint64_t mapping_id;
+    const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping;
 } CompiledStage;
 
 static uint32_t resolve_wave_size(const MvkD12HostStage *s, uint32_t wmin, uint32_t wmax, uint32_t wpref, bool *ok)
@@ -562,6 +575,7 @@ static bool compile_dxil_raw(const MvkD12HostStage *s, uint32_t **out_spirv, uin
     opt.compute_derivatives = (s->flags & 4u) != 0;
     opt.residency = (s->flags & 8u) != 0;
     opt.mesh_derivatives = (s->flags & 16u) != 0;
+    opt.heap = opt.raw_access_chains = (s->flags & 32u) != 0;
     opt.inf_nan_widths = s->inf_nan_widths;
 
     HostArena *a = arena_get();
@@ -627,6 +641,8 @@ static bool get_stage(MvkD12PipeCache *pc, const MvkD12HostStage *s, bool cache_
 {
     memset(out, 0, sizeof(*out));
     out->vk_stage = (VkShaderStageFlagBits)s->vk_stage;
+    out->mapping = s->mapping;
+    out->mapping_id = s->mapping_id;
     if (s->h0) {
         out->h0 = s->h0;
         out->h1 = s->h1;
@@ -777,8 +793,66 @@ static bool gpl_put_locked(MvkD12PipeCache *pc, GplEntry *e)
     return true;
 }
 
+void mvk_d12pipe_map(MvkCall *call)
+{
+  MvkDecoder *in = &call->in;
+  MvkD12PipeCache *pc = cache_of(call->conn);
+  uint64_t id = mvk_get_u64(in);
+  if (!pc || mvk_d12pipe_mapping(call->conn, id))
+    return;
+
+  size_t size = (size_t)(in->end - in->p), arena = size * 8 + 4096;
+  size_t at = (size + 15) & ~(size_t)15;
+  MappingEntry *e = calloc(1, sizeof(*e) + at + arena);
+  if (!e) {
+    mvk_check(call, VK_ERROR_OUT_OF_HOST_MEMORY, "d12pipe mapping");
+    return;
+  }
+  memcpy(e->memory, in->p, size);
+  MvkDecoder d = {
+    e->memory, e->memory, e->memory + size, 0, call->conn,
+    e->memory + at, 0, arena,
+  };
+  mvk_get_VkShaderDescriptorSetAndBindingMappingInfoEXT(&d, &e->info);
+  if (d.error || !id) {
+    mvk_malformed(call, "d12pipe mapping");
+    free(e);
+    return;
+  }
+  e->id = id;
+  e->next = pc->mappings[id & 255];
+  pc->mappings[id & 255] = e;
+}
+
+const VkShaderDescriptorSetAndBindingMappingInfoEXT *mvk_d12pipe_mapping(
+  MvkConnection *c, uint64_t id
+)
+{
+  MvkD12PipeCache *pc = id ? cache_of(c) : nullptr;
+  MappingEntry *e = pc ? pc->mappings[id & 255] : nullptr;
+  while (e && e->id != id)
+    e = e->next;
+  return e ? &e->info : nullptr;
+}
+
+/* a pipeline with descriptor heaps has no layout, and a flag past the first 32. */
+static VkResult create_graphics(
+  MvkConnection *c, VkDevice device, VkPipelineCache cache, bool heaps,
+  const VkGraphicsPipelineCreateInfo *info, VkPipeline *out
+)
+{
+  VkGraphicsPipelineCreateInfo ci = *info;
+  VkPipelineCreateFlags2CreateInfo flags = {
+    VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, ci.pNext,
+    ci.flags | VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT,
+  };
+  if (heaps)
+    ci.pNext = &flags;
+  return c->fn.vkCreateGraphicsPipelines(device, cache, 1, &ci, nullptr, out);
+}
+
 static VkPipeline gpl_get_or_create(MvkConnection *c, MvkD12PipeCache *pc, VkDevice device, VkPipelineCache cache,
-                                    uint32_t kind, VkPipelineLayout layout, uint64_t h0, uint64_t h1,
+                                    uint32_t kind, VkPipelineLayout layout, bool heaps, uint64_t h0, uint64_t h1,
                                     const VkGraphicsPipelineCreateInfo *ci)
 {
     if (!h0)
@@ -806,7 +880,7 @@ static VkPipeline gpl_get_or_create(MvkConnection *c, MvkD12PipeCache *pc, VkDev
     pthread_mutex_unlock(&pc->gpl_lock);
 
     VkPipeline lib = VK_NULL_HANDLE;
-    VkResult r = c->fn.vkCreateGraphicsPipelines(device, cache, 1, ci, nullptr, &lib);
+    VkResult r = create_graphics(c, device, cache, heaps, ci, &lib);
     if (r != VK_SUCCESS)
         lib = VK_NULL_HANDLE;
 
@@ -861,10 +935,17 @@ static const void *find_pnext(const void *pnext, VkStructureType stype)
     return nullptr;
 }
 
-static void fill_stage_ci(const CompiledStage *cs, VkShaderModuleCreateInfo *sm,
-                          VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *wave,
-                          VkPipelineShaderStageCreateInfo *out)
+/* what a stage's creation info points to. */
+typedef struct StageChain {
+    VkShaderModuleCreateInfo module;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave;
+    VkShaderDescriptorSetAndBindingMappingInfoEXT mapping;
+} StageChain;
+
+static void fill_stage_ci(const CompiledStage *cs, StageChain *chain, VkPipelineShaderStageCreateInfo *out)
 {
+    VkShaderModuleCreateInfo *sm = &chain->module;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *wave = &chain->wave;
     memset(sm, 0, sizeof(*sm));
     sm->sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     sm->codeSize = (size_t)cs->spirv_words * 4u;
@@ -878,6 +959,11 @@ static void fill_stage_ci(const CompiledStage *cs, VkShaderModuleCreateInfo *sm,
         wave->pNext = sm;
         wave->requiredSubgroupSize = cs->required_wave;
         out->pNext = wave;
+    }
+    if (cs->mapping) {
+        chain->mapping = *cs->mapping;
+        chain->mapping.pNext = out->pNext;
+        out->pNext = &chain->mapping;
     }
     out->stage = cs->vk_stage;
     out->pName = "main";
@@ -918,6 +1004,7 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT))
         return VK_ERROR_FEATURE_NOT_PRESENT;
 
+    bool heaps = vs->mapping != nullptr;
     VkPipelineCreateFlags base_flags =
         (info->flags & ~VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT) | VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
 
@@ -954,7 +1041,7 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
     vi_ci.pVertexInputState = info->pVertexInputState;
     vi_ci.pInputAssemblyState = info->pInputAssemblyState;
     vi_ci.pDynamicState = vi_dyn_n ? &vi_dyn : nullptr;
-    VkPipeline vi_lib = gpl_get_or_create(c, pc, device, cache, GPL_VI, VK_NULL_HANDLE, vh0, vh1, &vi_ci);
+    VkPipeline vi_lib = gpl_get_or_create(c, pc, device, cache, GPL_VI, VK_NULL_HANDLE, heaps, vh0, vh1, &vi_ci);
     if (!vi_lib)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -974,6 +1061,7 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
     uint64_t ph0 = 0x3030303030303035ull, ph1 = 0x4040404040404047ull;
     hash_u32(&ph0, &ph1, (uint32_t)base_flags);
     hash_u64(&ph0, &ph1, (uint64_t)(uintptr_t)info->layout);
+    hash_u64(&ph0, &ph1, vs->mapping_id);
     hash_u64(&ph0, &ph1, vs->h0);
     hash_u64(&ph0, &ph1, vs->h1);
     hash_u32(&ph0, &ph1, vs->required_wave);
@@ -1006,10 +1094,9 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
     hash_u32(&ph0, &ph1, rend->viewMask);
     hash_mix(&ph0, &ph1, pr_dyns, pr_dyn_n * sizeof(VkDynamicState));
 
-    VkShaderModuleCreateInfo vs_sm;
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo vs_wave;
+    StageChain vs_chain;
     VkPipelineShaderStageCreateInfo vs_stage;
-    fill_stage_ci(vs, &vs_sm, &vs_wave, &vs_stage);
+    fill_stage_ci(vs, &vs_chain, &vs_stage);
     VkPipelineRenderingCreateInfo pr_rend = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, rend->viewMask};
     VkGraphicsPipelineLibraryCreateInfoEXT pr_gpl = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
                                                      &pr_rend,
@@ -1021,7 +1108,7 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
     pr_ci.pRasterizationState = rs;
     pr_ci.pDynamicState = pr_dyn_n ? &pr_dyn : nullptr;
     pr_ci.layout = info->layout;
-    VkPipeline pr_lib = gpl_get_or_create(c, pc, device, cache, GPL_PRERAST, info->layout, ph0, ph1, &pr_ci);
+    VkPipeline pr_lib = gpl_get_or_create(c, pc, device, cache, GPL_PRERAST, info->layout, heaps, ph0, ph1, &pr_ci);
     if (!pr_lib)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -1049,6 +1136,7 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
         hash_u32(&fh0, &fh1, 1);
         hash_u64(&fh0, &fh1, ps->h0);
         hash_u64(&fh0, &fh1, ps->h1);
+        hash_u64(&fh0, &fh1, ps->mapping_id);
         hash_u32(&fh0, &fh1, ps->required_wave);
     } else {
         hash_u32(&fh0, &fh1, 0);
@@ -1083,11 +1171,10 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
     hash_u32(&fh0, &fh1, (uint32_t)rend->stencilAttachmentFormat);
     hash_mix(&fh0, &fh1, fs_dyns, fs_dyn_n * sizeof(VkDynamicState));
 
-    VkShaderModuleCreateInfo ps_sm;
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo ps_wave;
+    StageChain ps_chain;
     VkPipelineShaderStageCreateInfo ps_stage;
     if (ps)
-        fill_stage_ci(ps, &ps_sm, &ps_wave, &ps_stage);
+        fill_stage_ci(ps, &ps_chain, &ps_stage);
     VkPipelineRenderingCreateInfo fs_rend = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, rend->viewMask,
                                              0, nullptr, rend->depthAttachmentFormat, rend->stencilAttachmentFormat};
     VkGraphicsPipelineLibraryCreateInfoEXT fs_gpl = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
@@ -1099,7 +1186,7 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
     fs_ci.pDepthStencilState = info->pDepthStencilState;
     fs_ci.pDynamicState = fs_dyn_n ? &fs_dyn : nullptr;
     fs_ci.layout = info->layout;
-    VkPipeline fs_lib = gpl_get_or_create(c, pc, device, cache, GPL_FS, info->layout, fh0, fh1, &fs_ci);
+    VkPipeline fs_lib = gpl_get_or_create(c, pc, device, cache, GPL_FS, info->layout, heaps, fh0, fh1, &fs_ci);
     if (!fs_lib)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -1139,7 +1226,7 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
     fo_ci.pMultisampleState = info->pMultisampleState;
     fo_ci.pColorBlendState = info->pColorBlendState;
     fo_ci.pDynamicState = fo_dyn_n ? &fo_dyn : nullptr;
-    VkPipeline fo_lib = gpl_get_or_create(c, pc, device, cache, GPL_FRAGOUT, VK_NULL_HANDLE, oh0, oh1, &fo_ci);
+    VkPipeline fo_lib = gpl_get_or_create(c, pc, device, cache, GPL_FRAGOUT, VK_NULL_HANDLE, heaps, oh0, oh1, &fo_ci);
     if (!fo_lib)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -1152,7 +1239,7 @@ static VkResult try_gpl_graphics(MvkConnection *c, MvkD12PipeCache *pc, VkDevice
         info->flags & ~(VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT),
     };
     final_ci.layout = info->layout;
-    return c->fn.vkCreateGraphicsPipelines(device, cache, 1, &final_ci, nullptr, out);
+    return create_graphics(c, device, cache, heaps, &final_ci, out);
 }
 
 static void hot_flag_set_locked(MvkD12PipeCache *pc, uint64_t id, uint8_t value)
@@ -1260,23 +1347,22 @@ static void retire_pipeline_locked(MvkD12PipeCache *pc, VkPipeline pipe)
 
 static VkPipeline compile_hot_monolithic(MvkConnection *c, const HotGfxEntry *e)
 {
-    VkShaderModuleCreateInfo sms[2];
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo waves[2];
+    StageChain chains[2];
     VkPipelineShaderStageCreateInfo stages[2];
     uint32_t stage_count = 0;
 
     CompiledStage vs = {
         .spirv = e->vs_spirv, .spirv_words = e->vs_words, .vk_stage = VK_SHADER_STAGE_VERTEX_BIT,
-        .required_wave = e->vs_wave,
+        .required_wave = e->vs_wave, .mapping = e->mapping,
     };
-    fill_stage_ci(&vs, &sms[stage_count], &waves[stage_count], &stages[stage_count]);
+    fill_stage_ci(&vs, &chains[stage_count], &stages[stage_count]);
     stage_count++;
     if (e->ps_spirv && e->ps_words) {
         CompiledStage ps = {
             .spirv = e->ps_spirv, .spirv_words = e->ps_words, .vk_stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-            .required_wave = e->ps_wave,
+            .required_wave = e->ps_wave, .mapping = e->mapping,
         };
-        fill_stage_ci(&ps, &sms[stage_count], &waves[stage_count], &stages[stage_count]);
+        fill_stage_ci(&ps, &chains[stage_count], &stages[stage_count]);
         stage_count++;
     }
 
@@ -1357,7 +1443,7 @@ static VkPipeline compile_hot_monolithic(MvkConnection *c, const HotGfxEntry *e)
     ci.layout = e->layout;
 
     VkPipeline mono = VK_NULL_HANDLE;
-    if (c->fn.vkCreateGraphicsPipelines(c->device, e->cache, 1, &ci, nullptr, &mono) != VK_SUCCESS)
+    if (create_graphics(c, c->device, e->cache, e->mapping != nullptr, &ci, &mono) != VK_SUCCESS)
         return VK_NULL_HANDLE;
     return mono;
 }
@@ -1447,6 +1533,7 @@ static void register_hot_gpl(MvkD12PipeCache *pc, VkPipelineCache cache, const V
     e->layout = info->layout;
     e->cache = cache;
     e->flags = info->flags;
+    e->mapping = vs->mapping;
     e->state = HOT_IDLE;
     e->vs_spirv = vs->spirv;
     e->vs_words = vs->spirv_words;
@@ -1638,15 +1725,14 @@ VkResult mvk_d12pipe_graphics(MvkConnection *c, VkDevice device, VkPipelineCache
     }
 
     /* monolithic fallback for tessellation, geometry, mesh, stream output, or drivers without GPL. */
-    VkShaderModuleCreateInfo sms[6];
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo waves[6];
+    StageChain chains[6];
     VkPipelineShaderStageCreateInfo vk_stages[6];
     for (uint32_t i = 0; i < stage_count; i++)
-        fill_stage_ci(&compiled[i], &sms[i], &waves[i], &vk_stages[i]);
+        fill_stage_ci(&compiled[i], &chains[i], &vk_stages[i]);
     VkGraphicsPipelineCreateInfo mono = *info;
     mono.stageCount = stage_count;
     mono.pStages = vk_stages;
-    return c->fn.vkCreateGraphicsPipelines(device, use_cache, 1, &mono, nullptr, out);
+    return create_graphics(c, device, use_cache, compiled[0].mapping != nullptr, &mono, out);
 }
 
 VkResult mvk_d12pipe_compute(MvkConnection *c, VkDevice device, VkPipelineCache cache,
@@ -1661,10 +1747,15 @@ VkResult mvk_d12pipe_compute(MvkConnection *c, VkDevice device, VkPipelineCache 
     if (!get_stage(pc, stage, true, &cs))
         return VK_ERROR_INITIALIZATION_FAILED;
 
-    VkShaderModuleCreateInfo sm;
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave;
+    StageChain chain;
     VkComputePipelineCreateInfo ci = *info;
-    fill_stage_ci(&cs, &sm, &wave, &ci.stage);
+    fill_stage_ci(&cs, &chain, &ci.stage);
+    VkPipelineCreateFlags2CreateInfo flags = {
+      VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, ci.pNext,
+      ci.flags | VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT,
+    };
+    if (cs.mapping)
+        ci.pNext = &flags;
     VkPipelineCache use_cache = pc->vk_cache ? pc->vk_cache : cache;
     VkResult r = c->fn.vkCreateComputePipelines(device, use_cache, 1, &ci, nullptr, out);
     free(cs.owned_spirv);
@@ -1791,6 +1882,12 @@ void mvk_d12pipe_close(MvkConnection *c)
         free(e);
     }
     free(pc->stages);
+    for (uint32_t i = 0; i < 256; i++)
+        while (pc->mappings[i]) {
+            MappingEntry *e = pc->mappings[i];
+            pc->mappings[i] = e->next;
+            free(e);
+        }
     pthread_cond_destroy(&pc->gpl_cond);
     pthread_mutex_destroy(&pc->gpl_lock);
     pthread_cond_destroy(&pc->stage_cond);

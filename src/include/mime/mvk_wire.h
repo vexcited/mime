@@ -146,6 +146,7 @@ enum {
     MVK_OP_HDR_METADATA,            /* the mastering display a swapchain's frames were made for. */
     MVK_OP_D12_CREATE_GRAPHICS_PIPELINE, /* host-side DXIL->SPIR-V + GPL graphics pipeline creation. */
     MVK_OP_D12_CREATE_COMPUTE_PIPELINE,  /* host-side DXIL->SPIR-V compute pipeline creation. */
+    MVK_OP_D12_MAPPING,             /* where the shaders of a root signature find their descriptors. */
     MVK_OP_WRITE_DESCRIPTORS,       /* heap descriptors, returned or written to mapped video memory. */
     MVK_OP_HAND_END,
 };

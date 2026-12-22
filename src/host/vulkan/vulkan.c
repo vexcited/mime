@@ -4202,7 +4202,7 @@ static void create_pipelines_aside(MvkCall *call)
     pool_push(job);
 }
 
-static void get_d12_stage(MvkDecoder *d, MvkD12HostStage *s)
+static void get_d12_stage(MvkConnection *c, MvkDecoder *d, MvkD12HostStage *s)
 {
     s->h0 = mvk_get_u64(d);
     s->h1 = mvk_get_u64(d);
@@ -4215,6 +4215,12 @@ static void get_d12_stage(MvkDecoder *d, MvkD12HostStage *s)
     s->wave_min = mvk_get_u32(d);
     s->wave_max = mvk_get_u32(d);
     s->wave_stages = mvk_get_u32(d);
+    s->mapping_id = mvk_get_u64(d);
+    s->mapping = mvk_d12pipe_mapping(c, s->mapping_id);
+    if (s->mapping_id && !s->mapping) {
+        d->error = 1;
+        return;
+    }
     s->binding_count = mvk_get_u32(d);
     s->binding_stride = mvk_get_u32(d);
     s->dxil_size = mvk_get_u32(d);
@@ -4265,7 +4271,7 @@ static void create_d12_pipeline_aside(MvkCall *call)
         job->d12_stage_count = nstages;
         job->d12_stages = nstages ? mvk_alloc(&d, sizeof(MvkD12HostStage) * nstages) : nullptr;
         for (uint32_t i = 0; job->d12_stages && i < nstages && !d.error; i++)
-            get_d12_stage(&d, &job->d12_stages[i]);
+            get_d12_stage(c, &d, &job->d12_stages[i]);
     } else {
         VkComputePipelineCreateInfo *info = mvk_alloc(&d, sizeof(*info));
         if (info)
@@ -4274,7 +4280,7 @@ static void create_d12_pipeline_aside(MvkCall *call)
         job->d12_stage_count = 1;
         job->d12_stages = mvk_alloc(&d, sizeof(MvkD12HostStage));
         if (job->d12_stages && !d.error)
-            get_d12_stage(&d, &job->d12_stages[0]);
+            get_d12_stage(c, &d, &job->d12_stages[0]);
     }
     job->ids = mvk_alloc(&d, sizeof(uint64_t));
     job->pipelines = mvk_alloc(&d, sizeof(VkPipeline));
@@ -4875,6 +4881,7 @@ static void run_hand(MvkCall *call)
     case MVK_OP_HDR_METADATA: mvk_wsi_hdr_metadata(call); break;
     case MVK_OP_GET_DESCRIPTOR: get_descriptor(call); break;
     case MVK_OP_WRITE_DESCRIPTORS: write_descriptors(call); break;
+    case MVK_OP_D12_MAPPING: mvk_d12pipe_map(call); break;
     case MVK_OP_WATCH_SEMAPHORES: watch_semaphores(call); break;
     case MVK_OP_MIRROR_SEMAPHORE: mirror_semaphore(call); break;
     case MVK_OP_VIDEO_CAPS: mvk_video_caps(call); break;

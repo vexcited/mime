@@ -78,6 +78,7 @@ static void put_d12_stage(MvkEncoder *e, const MvkD12Stage *s)
     mvk_put_u32(e, s->wave_min);
     mvk_put_u32(e, s->wave_max);
     mvk_put_u32(e, s->wave_stages);
+    mvk_put_u64(e, s->mapping);
     mvk_put_u32(e, s->binding_count);
     mvk_put_u32(e, s->binding_stride);
     mvk_put_u32(e, s->dxil_size);
@@ -142,6 +143,19 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxCreateD12ComputePipeline(VkDevice device, VkP
     return VK_SUCCESS;
 }
 
+static VKAPI_ATTR void VKAPI_CALL vkMxD12Mapping(
+  VkDevice device, uint64_t id,
+  const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping
+)
+{
+  MvkEncoder *e = mvk_device_begin(device, MVK_OP_D12_MAPPING);
+  if (!e)
+    return;
+  mvk_put_u64(e, id);
+  mvk_put_VkShaderDescriptorSetAndBindingMappingInfoEXT(e, mapping);
+  mvk_call_end(e);
+}
+
 static VKAPI_ATTR uint64_t VKAPI_CALL vkMxBuildSerial(VkDevice device)
 {
   (void)device;
@@ -165,5 +179,6 @@ const MvkProc mvk_share_procs[] = {
     {"vkMxShareImportSemaphore", (PFN_vkVoidFunction)vkMxShareImportSemaphore},
     {"vkMxCreateD12GraphicsPipeline", (PFN_vkVoidFunction)vkMxCreateD12GraphicsPipeline},
     {"vkMxCreateD12ComputePipeline", (PFN_vkVoidFunction)vkMxCreateD12ComputePipeline},
+    {"vkMxD12Mapping", (PFN_vkVoidFunction)vkMxD12Mapping},
     {nullptr, nullptr},
 };
