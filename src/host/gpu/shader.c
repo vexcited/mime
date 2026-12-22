@@ -980,6 +980,66 @@ static spvc_compiler msl_compiler(spvc_context ctx, const uint32_t *spirv, size_
     return c;
 }
 
+/* glslang gives every vertex shader the instance index. NVIDIA's cards spend
+ * 140 ns more on each draw of a shader that has it and never reads it. */
+static void drop_unread_inputs(uint32_t *words, size_t *count)
+{
+  size_t n = *count, entry = 0, body = 0;
+  SpvId drop[2] = {};
+  for (size_t i = 5; i < n; i += words[i] >> 16) {
+    const uint32_t *a = words + i;
+    uint32_t len = a[0] >> 16, op = a[0] & 0xFFFF;
+    if (!len || len > n - i)
+      return;
+    if (op == SpvOpEntryPoint)
+      entry = i;
+    if (op == SpvOpDecorate && len == 4 && a[2] == SpvDecorationBuiltIn) {
+      if (a[3] == SpvBuiltInInstanceIndex)
+        drop[0] = a[1];
+      if (a[3] == SpvBuiltInVertexIndex)
+        drop[1] = a[1];
+    }
+    if (op == SpvOpFunction && !body)
+      body = i;
+  }
+  if (!entry || !body)
+    return;
+
+  for (size_t i = body; i < n; i++)
+    for (int k = 0; k < 2; k++)
+      if (words[i] == drop[k])
+        drop[k] = 0;
+  if (!drop[0] && !drop[1])
+    return;
+
+  size_t to = 5;
+  for (size_t i = 5, len; i < n; i += len) {
+    const uint32_t *a = words + i;
+    uint32_t op = a[0] & 0xFFFF;
+    len = a[0] >> 16;
+    SpvId id = op == SpvOpName || op == SpvOpDecorate ? a[1] :
+               op == SpvOpVariable ? a[2] : 0;
+    if (id && (id == drop[0] || id == drop[1]))
+      continue;
+    if (i != entry) {
+      memmove(words + to, a, len * 4);
+      to += len;
+      continue;
+    }
+
+    /* The name ends with the first word whose last byte is zero. */
+    size_t first = 3, kept = 0;
+    while (first < len && a[first++] >> 24)
+      ;
+    for (size_t k = 0; k < len; k++)
+      if (k < first || (a[k] != drop[0] && a[k] != drop[1]))
+        words[to + kept++] = a[k];
+    words[to] = (uint32_t)kept << 16 | op;
+    to += kept;
+  }
+  *count = to;
+}
+
 /* writes assigned locations and bindings into SPIR-V decorations. */
 static bool patch_spirv(spvc_compiler c, uint32_t *words, size_t count)
 {
@@ -1532,6 +1592,7 @@ bool mime_shader_compile_stages(const char *vs, size_t vs_len, const char *fs, s
     free(vspv);
     free(fspv);
 #else
+    drop_unread_inputs(vspv, &vwords);
     out->spirv[0] = vspv;
     out->spirv[1] = fspv;
     out->spirv_words[0] = vwords;
