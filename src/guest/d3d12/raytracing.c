@@ -512,13 +512,15 @@ HRESULT D12RaysInit(D12Device *device)
     mime_free(&g_d12_allocator, code);
     if (vr != VK_SUCCESS)
         return E_OUTOFMEMORY;
-    VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CountPush)};
+    VkPushConstantRange range = {VK_SHADER_STAGE_ALL, 0, sizeof(CountPush)};
     VkPipelineLayoutCreateInfo layout = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layout.pushConstantRangeCount = 1;
     layout.pPushConstantRanges = &range;
-    if (vk->vkCreatePipelineLayout(vk->device, &layout, nullptr, &device->rays_count_layout) == VK_SUCCESS) {
+    if (device->direct_heaps ||
+        vk->vkCreatePipelineLayout(vk->device, &layout, nullptr, &device->rays_count_layout) == VK_SUCCESS) {
         VkComputePipelineCreateInfo info = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        info.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+        VkPipelineCreateFlags2CreateInfo flags;
+        info.pNext = D12PipelineFlags(device, &info.flags, &flags, nullptr);
         info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         info.stage.module = module;
@@ -546,6 +548,6 @@ void D12LimitRays(D12Device *device, VkCommandBuffer cmd, VkDeviceAddress src, U
     D12Vk *vk = &device->vk;
     CountPush push = {src, dst, count, stride, max_count};
     vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, device->rays_count_pipeline);
-    vk->vkCmdPushConstants(cmd, device->rays_count_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    D12PushRoot(device, cmd, device->rays_count_layout, 0, sizeof(push), &push);
     vk->vkCmdDispatch(cmd, (max_count + 63) / 64, 1, 1);
 }

@@ -539,21 +539,29 @@ static ULONG STDMETHODCALLTYPE root_add_ref(ID3D12RootSignature *iface)
     return InterlockedIncrement(&impl(iface)->child.refs);
 }
 
+static void root_free(D12RootSignature *root)
+{
+  HeapFree(GetProcessHeap(), 0, root->params);
+  HeapFree(GetProcessHeap(), 0, root->bindings);
+  HeapFree(GetProcessHeap(), 0, root->binding_stages);
+  HeapFree(GetProcessHeap(), 0, root->mappings);
+  HeapFree(GetProcessHeap(), 0, root->samplers);
+  HeapFree(GetProcessHeap(), 0, root->blob);
+  HeapFree(GetProcessHeap(), 0, root);
+}
+
 static ULONG STDMETHODCALLTYPE root_release(ID3D12RootSignature *iface)
 {
     D12RootSignature *root = impl(iface);
     ULONG refs = InterlockedDecrement(&root->child.refs);
     if (!refs) {
         D12Device *device = root->child.device;
-        D12Defer(device, VK_OBJECT_TYPE_PIPELINE_LAYOUT, (UINT64)root->layout);
+        if (root->layout)
+            D12Defer(device, VK_OBJECT_TYPE_PIPELINE_LAYOUT, (UINT64)root->layout);
         if (root->static_layout)
             D12Defer(device, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, (UINT64)root->static_layout);
-        HeapFree(GetProcessHeap(), 0, root->params);
-        HeapFree(GetProcessHeap(), 0, root->bindings);
-        HeapFree(GetProcessHeap(), 0, root->binding_stages);
-        HeapFree(GetProcessHeap(), 0, root->blob);
         D12ChildRelease(&root->child);
-        HeapFree(GetProcessHeap(), 0, root);
+        root_free(root);
     }
     return refs;
 }
@@ -669,6 +677,153 @@ static void static_sampler_desc(const D3D12_STATIC_SAMPLER_DESC1 *s, D3D12_SAMPL
     d->MaxLOD = s->MaxLOD;
 }
 
+static VkDescriptorSetAndBindingMappingEXT *add_mapping(
+  D12RootSignature *root, UINT set, UINT binding
+)
+{
+  VkDescriptorSetAndBindingMappingEXT *m =
+    &root->mappings[root->mapping.mappingCount++];
+  m->sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT;
+  m->descriptorSet = set;
+  m->firstBinding = binding;
+  m->bindingCount = 1;
+  m->resourceMask = VK_SPIRV_RESOURCE_TYPE_ALL_EXT;
+  m->source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT;
+  return m;
+}
+
+/* bindings of one mapping follow each other in the heap, so each has its own. */
+static void add_heap(
+  D12RootSignature *root, UINT set, UINT count, UINT offset, UINT stride
+)
+{
+  for (UINT i = 0; i < count; i++) {
+    VkDescriptorSetAndBindingMappingEXT *m = add_mapping(root, set, i);
+    m->sourceData.constantOffset.heapOffset = offset;
+    m->sourceData.constantOffset.heapArrayStride = stride;
+  }
+}
+
+static UINT64 hash_words(UINT64 hash, const void *data, SIZE_T size)
+{
+  for (SIZE_T i = 0; i < size / 4; i++) {
+    UINT word;
+    memcpy(&word, (const BYTE *)data + i * 4, 4);
+    hash = (hash ^ word) * 0x9e3779b97f4a7c15ull;
+    hash ^= hash >> 29;
+  }
+  return hash;
+}
+
+/*
+ * where shaders find each binding of the sets in dxbc.h with descriptor heaps. a local root signature only adds
+ * its samplers to a global one's.
+ */
+static HRESULT map_bindings(D12Device *device, D12RootSignature *root, BOOL local)
+{
+  root->mapping.sType =
+    VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT;
+  root->mappings = HeapAlloc(
+    GetProcessHeap(), HEAP_ZERO_MEMORY,
+    (2 + 2 * DXBC_HEAP_BINDINGS + root->param_count + root->static_count) *
+      sizeof(*root->mappings)
+  );
+  if (!root->mappings)
+    return E_OUTOFMEMORY;
+  root->mapping.pMappings = root->mappings;
+
+  if (!local) {
+    UINT first = device->heap_first;
+    add_heap(root, DXBC_ROOT_SET_RESOURCES, DXBC_HEAP_BINDINGS, first, D12_SLOT);
+    add_heap(root, DXBC_ROOT_SET_ATOMICS, DXBC_HEAP_BINDINGS, first, D12_SLOT);
+    add_heap(root, DXBC_ROOT_SET_RECORDS, 1, first - D12_SLOT, D12_SLOT);
+    add_heap(
+      root, DXBC_ROOT_SET_SAMPLERS, 1, device->sampler_first,
+      device->sampler_size
+    );
+  }
+
+  for (UINT i = 0; i < root->param_count && !local; i++) {
+    const D12RootParam *p = &root->params[i];
+    if (p->type != D3D12_ROOT_PARAMETER_TYPE_CBV &&
+        p->type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+      continue;
+    VkDescriptorSetAndBindingMappingEXT *m = add_mapping(
+      root, DXBC_ROOT_SET_CONSTANTS, p->push_offset / 4
+    );
+    if (p->type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+      m->source = VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT;
+      m->sourceData.pushAddressOffset = p->push_offset;
+      continue;
+    }
+    m->source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT;
+    m->sourceData.pushIndex.heapOffset = device->heap_first;
+    m->sourceData.pushIndex.pushOffset = p->push_offset;
+    m->sourceData.pushIndex.heapIndexStride = D12_SLOT;
+    m->sourceData.pushIndex.heapArrayStride = D12_SLOT;
+  }
+
+  UINT64 hash = 0x243f6a8885a308d3ull;
+  hash = hash_words(
+    hash, root->mappings, root->mapping.mappingCount * sizeof(*root->mappings)
+  );
+  for (UINT i = 0; i < root->static_count; i++) {
+    const D12SamplerInfo *s = &root->samplers[i];
+    UINT binding = (local ? DXBC_LOCAL_STATIC_SAMPLERS : 0) + i;
+    add_mapping(root, DXBC_ROOT_SET_STATIC_SAMPLERS, binding)
+      ->sourceData.constantOffset.pEmbeddedSampler = &s->info;
+    hash = hash_words(
+      hash, &s->info.flags,
+      sizeof(s->info) - offsetof(VkSamplerCreateInfo, flags)
+    );
+    hash = hash_words(
+      hash, &s->reduction.reductionMode, sizeof(s->reduction.reductionMode)
+    );
+    hash = hash_words(
+      hash, &s->border.customBorderColor, sizeof(s->border.customBorderColor)
+    );
+  }
+  root->mapping_id = hash ? hash : 1;
+  if (!local)
+    device->vk.vkMxD12Mapping(
+      device->vk.device, root->mapping_id, &root->mapping
+    );
+  return S_OK;
+}
+
+const void *D12PipelineFlags(
+  D12Device *device, VkPipelineCreateFlags *flags,
+  VkPipelineCreateFlags2CreateInfo *flags2, const void *next
+)
+{
+  if (!device->direct_heaps) {
+    *flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+    return next;
+  }
+  *flags2 = (VkPipelineCreateFlags2CreateInfo){
+    VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, next,
+    *flags | VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT,
+  };
+  return flags2;
+}
+
+void D12PushRoot(
+  D12Device *device, VkCommandBuffer cmd, VkPipelineLayout layout,
+  UINT offset, UINT size, const void *data
+)
+{
+  if (!device->direct_heaps) {
+    device->vk.vkCmdPushConstants(
+      cmd, layout, VK_SHADER_STAGE_ALL, offset, size, data
+    );
+    return;
+  }
+  VkPushDataInfoEXT info = {VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+  info.offset = offset;
+  info.data = (VkHostAddressRangeConstEXT){data, size};
+  device->vk.vkCmdPushDataEXT(cmd, &info);
+}
+
 HRESULT D12CreateRootSignature(D12Device *device, const void *blob, SIZE_T size, D12RootSignature **out)
 {
     D12Vk *vk = &device->vk;
@@ -683,16 +838,12 @@ HRESULT D12CreateRootSignature(D12Device *device, const void *blob, SIZE_T size,
         root->bindings = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, binding_capacity * sizeof(*root->bindings));
         root->binding_stages =
             HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, binding_capacity * sizeof(*root->binding_stages));
+        root->samplers = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (d.sampler_count + 1) * sizeof(*root->samplers));
         root->blob = HeapAlloc(GetProcessHeap(), 0, size);
     }
-    if (!root || !root->params || !root->bindings || !root->binding_stages || !root->blob) {
-        if (root) {
-            HeapFree(GetProcessHeap(), 0, root->params);
-            HeapFree(GetProcessHeap(), 0, root->bindings);
-            HeapFree(GetProcessHeap(), 0, root->binding_stages);
-            HeapFree(GetProcessHeap(), 0, root->blob);
-            HeapFree(GetProcessHeap(), 0, root);
-        }
+    if (!root || !root->params || !root->bindings || !root->binding_stages || !root->samplers || !root->blob) {
+        if (root)
+            root_free(root);
         root_desc_free(&d);
         return E_OUTOFMEMORY;
     }
@@ -780,24 +931,30 @@ HRESULT D12CreateRootSignature(D12Device *device, const void *blob, SIZE_T size,
     }
 
     /* static samplers are immutable samplers of their own set, embedded in the layout. */
-    VkSampler samplers[64];
-    UINT sampler_count = D12_MIN(d.sampler_count, 64u);
+    VkSampler samplers[DXBC_LOCAL_STATIC_SAMPLERS];
+    UINT sampler_count = D12_MIN(d.sampler_count, DXBC_LOCAL_STATIC_SAMPLERS);
     for (UINT i = 0; i < sampler_count; i++) {
         const D3D12_STATIC_SAMPLER_DESC1 *s = &d.samplers[i];
         D3D12_SAMPLER_DESC2 desc;
         static_sampler_desc(s, &desc);
-        samplers[i] = D12Sampler(device, &desc, nullptr);
+        if (device->direct_heaps)
+            D12FillSampler(device, &desc, &root->samplers[i]);
+        else
+            samplers[i] = D12Sampler(device, &desc, nullptr);
         DxbcRootBinding *b = &root->bindings[root->binding_count];
         b->type = DXBC_BIND_SAMPLER;
         b->source = DXBC_SOURCE_STATIC_SAMPLER;
         b->space = s->RegisterSpace;
         b->base = s->ShaderRegister;
         b->count = 1;
-        b->offset = i;
+        b->offset = i + (local && device->direct_heaps ? DXBC_LOCAL_STATIC_SAMPLERS : 0);
         root->binding_stages[root->binding_count++] = visibility_stages(s->ShaderVisibility);
     }
     root_desc_free(&d);
-    if (SUCCEEDED(hr) && sampler_count) {
+    root->static_count = sampler_count;
+    if (SUCCEEDED(hr) && device->direct_heaps)
+        hr = map_bindings(device, root, local);
+    if (SUCCEEDED(hr) && sampler_count && !device->direct_heaps) {
         VkDescriptorSetLayoutBinding binding = {0, VK_DESCRIPTOR_TYPE_SAMPLER, sampler_count, VK_SHADER_STAGE_ALL,
                                                 samplers};
         VkDescriptorSetLayoutCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -808,7 +965,7 @@ HRESULT D12CreateRootSignature(D12Device *device, const void *blob, SIZE_T size,
         if (vk->vkCreateDescriptorSetLayout(vk->device, &info, nullptr, &root->static_layout) != VK_SUCCESS)
             hr = E_OUTOFMEMORY;
     }
-    if (SUCCEEDED(hr)) {
+    if (SUCCEEDED(hr) && !device->direct_heaps) {
         VkDescriptorSetLayout sets[5] = {device->resource_layout, device->sampler_layout,
                                          root->static_layout ? root->static_layout : device->empty_layout,
                                          device->record_layout, device->atomic_layout};
@@ -825,14 +982,9 @@ HRESULT D12CreateRootSignature(D12Device *device, const void *blob, SIZE_T size,
     if (FAILED(hr)) {
         if (root->static_layout)
             vk->vkDestroyDescriptorSetLayout(vk->device, root->static_layout, nullptr);
-        HeapFree(GetProcessHeap(), 0, root->params);
-        HeapFree(GetProcessHeap(), 0, root->bindings);
-        HeapFree(GetProcessHeap(), 0, root->binding_stages);
-        HeapFree(GetProcessHeap(), 0, root->blob);
-        HeapFree(GetProcessHeap(), 0, root);
+        root_free(root);
         return hr;
     }
-    root->static_count = sampler_count;
     D12ChildInit(&root->child, device);
     *out = root;
     return S_OK;

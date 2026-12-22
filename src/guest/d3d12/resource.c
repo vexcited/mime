@@ -720,7 +720,7 @@ static BOOL image_info(D12Device *device, const D3D12_RESOURCE_DESC1 *desc, VkIm
                     desc->Format == DXGI_FORMAT_B8G8R8X8_UNORM || desc->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
     BOOL srgb_castable = is_rgba8 || is_bgra8;
     /* Atomic operations use a single 64-bit view of two 32-bit channels. */
-    if (device->atomic_stride && (info->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+    if (device->has_atomic64 && (info->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
         (info->format == VK_FORMAT_R32G32_UINT ||
          info->format == VK_FORMAT_R32G32_SINT))
       info->flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;

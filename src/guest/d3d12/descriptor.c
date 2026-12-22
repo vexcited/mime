@@ -3,6 +3,9 @@
  * records, then one mutable descriptor per slot, an image or a texel buffer, then the records describing the
  * buffers shaders read by device address: constant buffers, raw and structured views. a sampler heap is an array
  * of sampler descriptors. vkGetDescriptorEXT is a host round trip, so each view's bytes are made once and kept.
+ *
+ * on nvidia it is a VK_EXT_descriptor_heap heap instead, of one slot of D12_SLOT bytes per view. a buffer's
+ * descriptor is known, so the slot itself is the record shaders read where they need an address.
  */
 #include "d3d12_private.h"
 
@@ -110,9 +113,28 @@ static void image_descriptor(D12Device *device, VkDescriptorType type, VkImageVi
     device->vk.vkGetDescriptorEXT(device->vk.device, &info, descriptor_size(device, type), out);
 }
 
+static void slot_descriptor(
+  D12Device *device, const VkResourceDescriptorInfoEXT *info, BYTE *out
+)
+{
+  VkHostAddressRangeEXT to = {out, D12_SLOT};
+  memset(out, 0, D12_SLOT);
+  device->vk.vkWriteResourceDescriptorsEXT(device->vk.device, 1, info, &to);
+}
+
 static void address_descriptor(D12Device *device, VkDescriptorType type, VkDeviceAddress address,
                                VkDeviceSize range, VkFormat format, BYTE *out)
 {
+    if (device->direct_heaps) {
+        VkTexelBufferDescriptorInfoEXT texel = {VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT};
+        texel.format = format;
+        texel.addressRange = (VkDeviceAddressRangeEXT){address, range};
+        VkResourceDescriptorInfoEXT resource = {VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT};
+        resource.type = type;
+        resource.data.pTexelBuffer = &texel;
+        slot_descriptor(device, &resource, out);
+        return;
+    }
     VkDescriptorAddressInfoEXT addr = {VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT};
     addr.address = address;
     addr.range = range;
@@ -241,74 +263,158 @@ static VkSamplerAddressMode address_mode(D3D12_TEXTURE_ADDRESS_MODE mode)
     }
 }
 
-static VkSampler create_sampler(D12Device *device, const D3D12_SAMPLER_DESC2 *d)
+/* colors stay registered until the device goes, as root signatures and
+   descriptors keep their index. */
+static BOOL register_border(D12Device *device, D12SamplerInfo *out)
 {
-    VkSamplerCustomBorderColorCreateInfoEXT border = {VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
-    VkSamplerReductionModeCreateInfo reduction = {VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO};
-    VkSamplerCreateInfo info = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+  const VkClearColorValue *color = &out->border.customBorderColor;
+  VkBorderColor kind = out->info.borderColor;
+  BOOL ok = FALSE;
+
+  AcquireSRWLockExclusive(&device->border_lock);
+  for (UINT i = 0; i < device->border_count && !ok; i++) {
+    const D12BorderColor *b = &device->borders[i];
+    if (b->kind == kind && !memcmp(&b->color, color, sizeof(*color))) {
+      out->border_index.index = b->index;
+      ok = TRUE;
+    }
+  }
+  if (!ok && device->border_count == device->border_capacity) {
+    UINT capacity = D12_MAX(device->border_capacity * 2, 16u);
+    D12BorderColor *grown = device->borders
+      ? HeapReAlloc(
+          GetProcessHeap(), 0, device->borders, capacity * sizeof(*grown)
+        )
+      : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*grown));
+    if (grown) {
+      device->borders = grown;
+      device->border_capacity = capacity;
+    }
+  }
+  if (!ok && device->border_count < device->border_capacity) {
+    ok = device->vk.vkRegisterCustomBorderColorEXT(
+      device->vk.device, &out->border, FALSE, &out->border_index.index
+    ) == VK_SUCCESS;
+    if (ok)
+      device->borders[device->border_count++] = (D12BorderColor){
+        *color, kind, out->border_index.index
+      };
+  }
+  ReleaseSRWLockExclusive(&device->border_lock);
+  return ok;
+}
+
+/* a color of the program's own. a heap's descriptor names it by an index. */
+static void custom_border(D12Device *device, D12SamplerInfo *out)
+{
+  if (device->direct_heaps) {
+    if (!register_border(device, out)) {
+      out->info.borderColor =
+        out->info.borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT
+          ? VK_BORDER_COLOR_INT_OPAQUE_BLACK
+          : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+      return;
+    }
+    out->border_index.pNext = out->info.pNext;
+    out->info.pNext = &out->border_index;
+  }
+  out->border.pNext = (void *)out->info.pNext;
+  out->info.pNext = &out->border;
+}
+
+void D12FillSampler(D12Device *device, const D3D12_SAMPLER_DESC2 *d, D12SamplerInfo *out)
+{
+    *out = (D12SamplerInfo){
+        {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO},
+        {VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT},
+        {VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT},
+        {VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO},
+    };
+    VkSamplerCreateInfo *info = &out->info;
     UINT filter = d->Filter;
-    info.minFilter = filter & 0x10 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    info.magFilter = filter & 0x04 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    info.mipmapMode = filter & 0x01 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    info.addressModeU = address_mode(d->AddressU);
-    info.addressModeV = address_mode(d->AddressV);
-    info.addressModeW = address_mode(d->AddressW);
-    info.mipLodBias = d->MipLODBias;
+    info->minFilter = filter & 0x10 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    info->magFilter = filter & 0x04 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    info->mipmapMode = filter & 0x01 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    info->addressModeU = address_mode(d->AddressU);
+    info->addressModeV = address_mode(d->AddressV);
+    info->addressModeW = address_mode(d->AddressW);
+    info->mipLodBias = d->MipLODBias;
     if (filter & 0x40) {
-        info.anisotropyEnable = TRUE;
-        info.maxAnisotropy = (float)D12_MAX(1u, D12_MIN(d->MaxAnisotropy, 16u));
-        info.minFilter = info.magFilter = VK_FILTER_LINEAR;
+        info->anisotropyEnable = TRUE;
+        info->maxAnisotropy = (float)D12_MAX(1u, D12_MIN(d->MaxAnisotropy, 16u));
+        info->minFilter = info->magFilter = VK_FILTER_LINEAR;
         if (filter & 0x01)
-            info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+            info->mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     }
     UINT kind = (filter >> 7) & 3;
     if (kind == 1) {
-        info.compareEnable = TRUE;
-        info.compareOp = d->ComparisonFunc >= 1 && d->ComparisonFunc <= 8 ? (VkCompareOp)(d->ComparisonFunc - 1)
+        info->compareEnable = TRUE;
+        info->compareOp = d->ComparisonFunc >= 1 && d->ComparisonFunc <= 8 ? (VkCompareOp)(d->ComparisonFunc - 1)
                                                                           : VK_COMPARE_OP_NEVER;
     } else if (kind >= 2) {
-        reduction.reductionMode = kind == 2 ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX;
-        info.pNext = &reduction;
+        out->reduction.reductionMode = kind == 2 ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX;
+        info->pNext = &out->reduction;
     }
-    info.minLod = d->MinLOD;
-    info.maxLod = d->MaxLOD >= D3D12_FLOAT32_MAX ? VK_LOD_CLAMP_NONE : d->MaxLOD;
-    info.unnormalizedCoordinates = (d->Flags & D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES) != 0;
+    info->minLod = d->MinLOD;
+    info->maxLod = d->MaxLOD >= D3D12_FLOAT32_MAX ? VK_LOD_CLAMP_NONE : d->MaxLOD;
+    info->unnormalizedCoordinates = (d->Flags & D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES) != 0;
     if (d->Flags & D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR) {
         const UINT *c = d->UintBorderColor;
         if (!c[0] && !c[1] && !c[2] && !c[3])
-            info.borderColor = VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
+            info->borderColor = VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
         else if (!c[0] && !c[1] && !c[2] && c[3] == 1)
-            info.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+            info->borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
         else if (c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1)
-            info.borderColor = VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+            info->borderColor = VK_BORDER_COLOR_INT_OPAQUE_WHITE;
         else if (device->has_custom_border) {
-            info.borderColor = VK_BORDER_COLOR_INT_CUSTOM_EXT;
-            memcpy(border.customBorderColor.uint32, c, sizeof(UINT) * 4);
-            border.pNext = (void *)info.pNext;
-            info.pNext = &border;
+            info->borderColor = VK_BORDER_COLOR_INT_CUSTOM_EXT;
+            memcpy(out->border.customBorderColor.uint32, c, sizeof(UINT) * 4);
+            custom_border(device, out);
         } else {
-            info.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+            info->borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
         }
     } else {
         const FLOAT *c = d->FloatBorderColor;
         if (c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] == 0)
-            info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+            info->borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
         else if (c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] == 1)
-            info.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+            info->borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
         else if (c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1)
-            info.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+            info->borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
         else if (device->has_custom_border) {
-            info.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
-            memcpy(border.customBorderColor.float32, c, sizeof(FLOAT) * 4);
-            border.pNext = (void *)info.pNext;
-            info.pNext = &border;
+            info->borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+            memcpy(out->border.customBorderColor.float32, c, sizeof(FLOAT) * 4);
+            custom_border(device, out);
         } else {
-            info.borderColor = c[3] > 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+            info->borderColor = c[3] > 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
         }
     }
-    VkSampler sampler = VK_NULL_HANDLE;
-    device->vk.vkCreateSampler(device->vk.device, &info, nullptr, &sampler);
-    return sampler;
+}
+
+/* the sampler of an entry and its descriptor. a descriptor heap needs no sampler. */
+static BOOL create_sampler(D12Device *device, D12SamplerEntry *e)
+{
+  D12Vk *vk = &device->vk;
+  D12SamplerInfo make;
+  D12FillSampler(device, &e->desc, &make);
+  if (device->direct_heaps) {
+    VkHostAddressRangeEXT to = {e->descriptor, device->sampler_size};
+    return vk->vkWriteSamplerDescriptorsEXT(
+      vk->device, 1, &make.info, &to
+    ) == VK_SUCCESS;
+  }
+
+  if (vk->vkCreateSampler(
+    vk->device, &make.info, nullptr, &e->sampler
+  ) != VK_SUCCESS)
+    return FALSE;
+  VkDescriptorGetInfoEXT info = {VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT};
+  info.type = VK_DESCRIPTOR_TYPE_SAMPLER;
+  info.data.pSampler = &e->sampler;
+  vk->vkGetDescriptorEXT(
+    vk->device, &info, device->sampler_size, e->descriptor
+  );
+  return TRUE;
 }
 
 /* samplers are made once per description: Vulkan allows few and programs make the same ones over and over. */
@@ -336,7 +442,7 @@ VkSampler D12Sampler(D12Device *device, const D3D12_SAMPLER_DESC2 *desc, const B
             return e->sampler;
         }
     }
-    VkSampler sampler = VK_NULL_HANDLE;
+    D12SamplerEntry *made = nullptr;
     /* entries never move once handed out, so the list is sized to Vulkan's sampler limit. */
     if (!device->samplers) {
         device->sampler_capacity = device->properties.limits.maxSamplerAllocationCount;
@@ -344,21 +450,22 @@ VkSampler D12Sampler(D12Device *device, const D3D12_SAMPLER_DESC2 *desc, const B
         if (!device->samplers)
             device->sampler_capacity = 0;
     }
-    if (device->sampler_count < device->sampler_capacity && (sampler = create_sampler(device, &key))) {
-        D12SamplerEntry *e = &device->samplers[device->sampler_count++];
+    if (device->sampler_count < device->sampler_capacity) {
+        D12SamplerEntry *e = &device->samplers[device->sampler_count];
         e->desc = key;
-        e->sampler = sampler;
-        VkDescriptorGetInfoEXT info = {VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT};
-        info.type = VK_DESCRIPTOR_TYPE_SAMPLER;
-        info.data.pSampler = &e->sampler;
-        device->vk.vkGetDescriptorEXT(device->vk.device, &info, device->sampler_size, e->descriptor);
+        if (create_sampler(device, e)) {
+            device->sampler_count++;
+            made = e;
+        }
+    }
+    if (made) {
         if (descriptor)
-            *descriptor = e->descriptor;
+            *descriptor = made->descriptor;
     } else if (descriptor) {
         *descriptor = device->sampler_count ? device->samplers[0].descriptor : device->null_descriptors[D12_DESC_NONE];
     }
     ReleaseSRWLockExclusive(&device->sampler_lock);
-    return sampler;
+    return made ? made->sampler : VK_NULL_HANDLE;
 }
 
 /* ------------------------------------------------------------------ setup */
@@ -472,15 +579,119 @@ static HRESULT null_views(D12Device *device)
     return S_OK;
 }
 
+static UINT64 uniform_slot(VkDeviceAddress address, VkDeviceSize size)
+{
+  return address >> 4 | (size + 15) >> 4 << 45;
+}
+
+/* whether the gpu's descriptors are what the slots of a heap are filled with. */
+static BOOL known_descriptors(D12Device *device)
+{
+  static const VkDeviceAddressRangeEXT AT[] = {
+    {0x1000, 256}, {0x7654321000, 65536}, {0xfedcba9100, 48},
+  };
+  for (UINT i = 0; i < RTL_NUMBER_OF(AT); i++) {
+    UINT64 slots[2][D12_SLOT / 8], ours[2][D12_SLOT / 8] = {
+      {uniform_slot(AT[i].address, AT[i].size)}, {AT[i].address, AT[i].size},
+    };
+    VkResourceDescriptorInfoEXT info = {
+      VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT
+    };
+    info.data.pAddressRange = &AT[i];
+    info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    slot_descriptor(device, &info, (BYTE *)slots[0]);
+    info.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    slot_descriptor(device, &info, (BYTE *)slots[1]);
+    if (memcmp(slots, ours, sizeof(ours)))
+      return FALSE;
+  }
+
+  static const VkDescriptorType NULLS[] = {
+    VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+    VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+    VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+  };
+  static const UINT64 ZERO[D12_SLOT / 8];
+  for (UINT i = 0; i < RTL_NUMBER_OF(NULLS); i++) {
+    UINT64 slot[D12_SLOT / 8];
+    VkResourceDescriptorInfoEXT info = {
+      VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT
+    };
+    info.type = NULLS[i];
+    slot_descriptor(device, &info, (BYTE *)slot);
+    if (memcmp(slot, ZERO, sizeof(slot)))
+      return FALSE;
+  }
+  return TRUE;
+}
+
+/* the driver's own part of a heap comes first, so its place and the first slot's are the same in all. */
+static BOOL use_direct_heaps(D12Device *device)
+{
+  const MimeVkProfile *profile = device->shared.profile;
+  const VkPhysicalDeviceDescriptorHeapPropertiesEXT *p = &profile->heap;
+  if (!profile->has_descriptor_heap || !device->has_raw_access_chains ||
+      !device->has_null_descriptor || !device->vk.vkMxD12Mapping ||
+      p->maxPushDataSize < D12_PUSH_SIZE || p->bufferDescriptorSize != 16 ||
+      p->imageDescriptorSize != D12_SLOT || p->samplerDescriptorSize > 64 ||
+      p->imageDescriptorAlignment > D12_SLOT ||
+      p->bufferDescriptorAlignment > D12_SLOT)
+    return FALSE;
+
+  UINT64 reserved = D12_ALIGN(p->minResourceHeapReservedRange, 4096);
+  UINT64 samplers = D12_ALIGN(
+    p->minSamplerHeapReservedRangeWithEmbedded, p->samplerDescriptorSize
+  );
+  UINT64 sampler_slots = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE *
+    p->samplerDescriptorSize;
+  if (reserved + 1000001ull * D12_SLOT > p->maxResourceHeapSize ||
+      samplers + sampler_slots > p->maxSamplerHeapSize ||
+      !known_descriptors(device))
+    return FALSE;
+
+  /* a slot of the heap's own holds the descriptor of its records. */
+  device->heap_first = (UINT)reserved + D12_SLOT;
+  device->sampler_first = (UINT)samplers;
+  device->sampler_size = (UINT)p->samplerDescriptorSize;
+  device->mutable_stride = D12_SLOT;
+  return TRUE;
+}
+
+static HRESULT set_layouts(D12Device *device);
+
 HRESULT D12DescriptorsInit(D12Device *device)
 {
-    D12Vk *vk = &device->vk;
     device->heaps = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 256 * sizeof(void *));
     if (!device->heaps)
         return E_OUTOFMEMORY;
     /* id 0 means no heap, so no handle is 0. */
     device->heap_next_id = 1;
 
+    HRESULT hr;
+    device->direct_heaps = use_direct_heaps(device);
+    if (!device->direct_heaps && FAILED(hr = set_layouts(device)))
+        return hr;
+
+    /* what null views' records point to: 64 KiB of zeros so constant CBV loads need no per-load bounds check. */
+    hr = D12Alloc(device, D12_MEMORY_DEVICE, ~0u, 65536, 256, FALSE, &device->null_buffer);
+    if (FAILED(hr))
+        return hr;
+    device->null_address = device->null_buffer.heap->va + device->null_buffer.offset;
+    if (FAILED(hr = null_views(device)))
+        return hr;
+    for (UINT i = 0; i < 2; i++) {
+        D3D12_DESCRIPTOR_HEAP_DESC desc = {i ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                           1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 1};
+        if (FAILED(hr = create_heap(device, &desc, TRUE, &device->dummy_heaps[i])))
+            return hr;
+    }
+    return S_OK;
+}
+
+static HRESULT set_layouts(D12Device *device)
+{
+    D12Vk *vk = &device->vk;
     const VkPhysicalDeviceLimits *limits = &device->properties.limits;
     UINT count = 1000000;
     count = D12_MIN(count, limits->maxDescriptorSetSampledImages);
@@ -576,20 +787,6 @@ HRESULT D12DescriptorsInit(D12Device *device)
     address_descriptor(device, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 0, 0, VK_FORMAT_UNDEFINED,
                        device->null_descriptors[D12_DESC_STORAGE_TEXEL]);
     memcpy(device->null_descriptors[D12_DESC_NONE], device->null_descriptors[D12_DESC_SAMPLED_IMAGE], 64);
-
-    /* what null views' records point to: 64 KiB of zeros so constant CBV loads need no per-load bounds check. */
-    HRESULT hr = D12Alloc(device, D12_MEMORY_DEVICE, ~0u, 65536, 256, FALSE, &device->null_buffer);
-    if (FAILED(hr))
-        return hr;
-    device->null_address = device->null_buffer.heap->va + device->null_buffer.offset;
-    if (FAILED(hr = null_views(device)))
-        return hr;
-    for (UINT i = 0; i < 2; i++) {
-        D3D12_DESCRIPTOR_HEAP_DESC desc = {i ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                                           1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 1};
-        if (FAILED(hr = create_heap(device, &desc, TRUE, &device->dummy_heaps[i])))
-            return hr;
-    }
     return S_OK;
 }
 
@@ -655,15 +852,18 @@ void D12DescriptorsDestroy(D12Device *device)
     /* the device is idle, so what released heaps kept goes now. */
     sweep(device, TRUE);
     for (UINT i = 0; i < device->sampler_count; i++)
-        vk->vkDestroySampler(vk->device, device->samplers[i].sampler, nullptr);
+        if (device->samplers[i].sampler)
+            vk->vkDestroySampler(vk->device, device->samplers[i].sampler, nullptr);
+    for (UINT i = 0; i < device->border_count; i++)
+        vk->vkUnregisterCustomBorderColorEXT(vk->device, device->borders[i].index);
     HeapFree(GetProcessHeap(), 0, device->samplers);
+    HeapFree(GetProcessHeap(), 0, device->borders);
     HeapFree(GetProcessHeap(), 0, device->texels);
-    vk->vkDestroyDescriptorSetLayout(vk->device, device->resource_layout, nullptr);
-    vk->vkDestroyDescriptorSetLayout(vk->device, device->sampler_layout, nullptr);
-    vk->vkDestroyDescriptorSetLayout(vk->device, device->record_layout, nullptr);
-    if (device->atomic_layout)
-        vk->vkDestroyDescriptorSetLayout(vk->device, device->atomic_layout, nullptr);
-    vk->vkDestroyDescriptorSetLayout(vk->device, device->empty_layout, nullptr);
+    VkDescriptorSetLayout layouts[] = {device->resource_layout, device->sampler_layout, device->record_layout,
+                                       device->atomic_layout, device->empty_layout};
+    for (UINT i = 0; i < RTL_NUMBER_OF(layouts); i++)
+        if (layouts[i])
+            vk->vkDestroyDescriptorSetLayout(vk->device, layouts[i], nullptr);
     if (device->heaps) {
         D12DescriptorHeap ***pages = (D12DescriptorHeap ***)device->heaps;
         for (UINT i = 0; i < 256; i++)
@@ -831,7 +1031,7 @@ static int memory_type(D12Device *device, UINT allowed, VkMemoryPropertyFlags wa
 static HRESULT bound_buffer(
   D12Device *device,
   UINT64 size,
-  VkBufferUsageFlags usage,
+  VkBufferUsageFlags2 usage,
   VkMemoryPropertyFlags wanted,
   VkBuffer *buffer,
   VkDeviceMemory *memory,
@@ -843,9 +1043,16 @@ static HRESULT bound_buffer(
   *buffer = VK_NULL_HANDLE;
   *memory = VK_NULL_HANDLE;
 
+  VkBufferUsageFlags2CreateInfo wide = {
+    VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO
+  };
+  wide.usage = usage;
   VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   info.size = size;
-  info.usage = usage;
+  if (usage >> 32)
+    info.pNext = &wide;
+  else
+    info.usage = (VkBufferUsageFlags)usage;
   if (vk->vkCreateBuffer(vk->device, &info, nullptr, buffer) != VK_SUCCESS)
     return E_OUTOFMEMORY;
 
@@ -892,7 +1099,7 @@ static HRESULT alloc_staged(
   D12Device *device,
   D12DescriptorHeap *heap,
   UINT64 size,
-  VkBufferUsageFlags usage,
+  VkBufferUsageFlags2 usage,
   BOOL prefer_cached
 )
 {
@@ -971,11 +1178,14 @@ static HRESULT descriptor_buffer(
 )
 {
   D12Vk *vk = &device->vk;
-  VkBufferUsageFlags usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-    (samplers
-      ? VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT
-      : VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+  VkBufferUsageFlags2 usage = VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
+    (device->direct_heaps
+      ? VK_BUFFER_USAGE_2_DESCRIPTOR_HEAP_BIT_EXT |
+        VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT
+      : samplers
+      ? VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT
+      : VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+        VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT);
   const VkMemoryPropertyFlags direct_flags =
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | g_mapped;
   int type = -1;
@@ -1283,6 +1493,41 @@ void D12DescriptorsRemoveQueue(D12Queue *queue)
     HeapFree(GetProcessHeap(), 0, queue->uploads);
 }
 
+/* the slots of a descriptor heap, all null, which is all zero. */
+static HRESULT fill_direct_heap(
+  D12Device *device, D12DescriptorHeap *heap, UINT64 size, BOOL visible
+)
+{
+  UINT n = heap->desc.NumDescriptors;
+  BOOL samplers = heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+  heap->descriptors = heap->base;
+  if (visible) {
+    const VkPhysicalDeviceDescriptorHeapPropertiesEXT *p =
+      &device->shared.profile->heap;
+    UINT first = samplers ? device->sampler_first : device->heap_first;
+    heap->descriptors += first;
+    memset(heap->base, 0, (SIZE_T)size);
+    heap->bind = (VkBindHeapInfoEXT){VK_STRUCTURE_TYPE_BIND_HEAP_INFO_EXT};
+    heap->bind.heapRange = (VkDeviceAddressRangeEXT){
+      heap->address,
+      D12_MIN(size, samplers ? p->maxSamplerHeapSize : p->maxResourceHeapSize),
+    };
+    heap->bind.reservedRangeSize = samplers
+      ? p->minSamplerHeapReservedRangeWithEmbedded
+      : p->minResourceHeapReservedRange;
+    if (!samplers) {
+      UINT64 records[2] = {heap->address + first, (UINT64)n * D12_SLOT};
+      memcpy(heap->descriptors - D12_SLOT, records, sizeof(records));
+    }
+  }
+  if (samplers || visible)
+    return S_OK;
+  heap->infos = HeapAlloc(
+    GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)n * sizeof(*heap->infos)
+  );
+  return heap->infos ? S_OK : E_OUTOFMEMORY;
+}
+
 static HRESULT create_heap(D12Device *device, const D3D12_DESCRIPTOR_HEAP_DESC *desc, BOOL internal,
                            D12DescriptorHeap **out)
 {
@@ -1308,6 +1553,10 @@ static HRESULT create_heap(D12Device *device, const D3D12_DESCRIPTOR_HEAP_DESC *
     switch (desc->Type) {
     case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV:
         heap->stride = device->mutable_stride;
+        if (device->direct_heaps) {
+            size = (visible ? device->heap_first : 0) + (UINT64)n * D12_SLOT;
+            break;
+        }
         records = D12_ALIGN(device->record_offset + (UINT64)n * heap->stride, 64);
         size = records + (UINT64)n * sizeof(DxbcRecord);
         if (device->atomic_stride) {
@@ -1317,7 +1566,7 @@ static HRESULT create_heap(D12Device *device, const D3D12_DESCRIPTOR_HEAP_DESC *
         break;
     case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:
         heap->stride = device->sampler_size;
-        size = (UINT64)n * heap->stride;
+        size = (visible ? device->sampler_first : 0) + (UINT64)n * heap->stride;
         break;
     default:
         heap->targets = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)n * sizeof(*heap->targets));
@@ -1331,7 +1580,9 @@ static HRESULT create_heap(D12Device *device, const D3D12_DESCRIPTOR_HEAP_DESC *
         else if (!(heap->base = VirtualAlloc(nullptr, (SIZE_T)size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)))
             hr = E_OUTOFMEMORY;
     }
-    if (SUCCEEDED(hr) && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+    if (SUCCEEDED(hr) && device->direct_heaps && size) {
+        hr = fill_direct_heap(device, heap, size, visible);
+    } else if (SUCCEEDED(hr) && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         heap->descriptors = heap->base + device->record_offset;
         heap->records = (DxbcRecord *)(heap->base + records);
         if (heap->atomic_offset)
@@ -1383,7 +1634,10 @@ HRESULT D12CreateDescriptorHeap(D12Device *device, const D3D12_DESCRIPTOR_HEAP_D
 
 /* ------------------------------------------------------------------ writing descriptors */
 
-/* a cbv, srv or uav write fills its Vulkan descriptor, its record, its 64-bit texel view and the cpu heap info. */
+/*
+ * a cbv, srv or uav write fills its Vulkan descriptor, its record, its 64-bit texel view and the cpu heap info.
+ * a descriptor heap's slot is the descriptor, or the record without one.
+ */
 static void write_atomic_view(D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE dest, const BYTE *descriptor,
                               const DxbcRecord *record, const D12DescriptorInfo *info, const BYTE *atomic)
 {
@@ -1391,6 +1645,14 @@ static void write_atomic_view(D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE des
     D12DescriptorHeap *heap = D12HandleHeap(device, dest.ptr, &index);
     if (!heap || heap->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
         return;
+    if (device->direct_heaps) {
+        BYTE *slot = heap->descriptors + (SIZE_T)index * D12_SLOT;
+        memcpy(slot, descriptor ? descriptor : (const BYTE *)record, D12_SLOT);
+        touch(heap, slot, D12_SLOT);
+        if (heap->infos)
+            heap->infos[index] = info ? *info : (D12DescriptorInfo){};
+        return;
+    }
     memcpy(heap->descriptors + (SIZE_T)index * heap->stride, descriptor, heap->stride);
     heap->records[index] = *record;
     if (heap->atomics)
@@ -1421,6 +1683,14 @@ static DxbcRecord null_record(D12Device *device)
 
 void D12CreateCbv(D12Device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest)
 {
+    if (device->direct_heaps) {
+        /* shaders that index a constant buffer by thread read it by address, so a null one is zeros. */
+        UINT64 slot[D12_SLOT / 8] = {uniform_slot(device->null_address, 65536)};
+        if (desc && desc->BufferLocation && desc->SizeInBytes)
+            slot[0] = uniform_slot(desc->BufferLocation, desc->SizeInBytes);
+        write_view(device, dest, (const BYTE *)slot, nullptr, nullptr);
+        return;
+    }
     DxbcRecord record = null_record(device);
     if (desc && desc->BufferLocation && desc->SizeInBytes) {
         record.address = desc->BufferLocation;
@@ -1522,8 +1792,20 @@ static const BYTE *view_descriptor(D12Device *device, D12ImageView *view, BOOL s
 {
     if (!__atomic_load_n(&view->have[storage], __ATOMIC_ACQUIRE)) {
         BYTE tmp[64] = {};
-        image_descriptor(device, storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                         view->view, tmp);
+        VkDescriptorType type = storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        if (device->direct_heaps) {
+            VkImageViewCreateInfo info = view->info;
+            info.pNext = &view->usage;
+            VkImageDescriptorInfoEXT image = {VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT};
+            image.pView = &info;
+            image.layout = VK_IMAGE_LAYOUT_GENERAL;
+            VkResourceDescriptorInfoEXT resource = {VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT};
+            resource.type = type;
+            resource.data.pImage = &image;
+            slot_descriptor(device, &resource, tmp);
+        } else {
+            image_descriptor(device, type, view->view, tmp);
+        }
         AcquireSRWLockExclusive(&device->texel_lock);
         if (!view->have[storage]) {
             memcpy(view->descriptor[storage], tmp, sizeof(tmp));
@@ -1552,7 +1834,8 @@ void D12CreateSrv(D12Device *device, D12Resource *resource, const D3D12_SHADER_R
     /* shaders read the address of an acceleration structure from its record. */
     if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
         record.address = desc->RaytracingAccelerationStructure.Location;
-        write_view(device, dest, device->null_descriptors[D12_DESC_UNIFORM_TEXEL], &record, nullptr);
+        write_view(device, dest, device->direct_heaps ? nullptr : device->null_descriptors[D12_DESC_UNIFORM_TEXEL],
+                   &record, nullptr);
         return;
     }
     if (!resource) {
@@ -1583,6 +1866,9 @@ void D12CreateSrv(D12Device *device, D12Resource *resource, const D3D12_SHADER_R
         if (size && !raw && !d.Buffer.StructureByteStride) {
             texel_descriptor(device, FALSE, record.address, size, D3dGetFormat(d.Format)->vk, copy);
             descriptor = copy;
+        } else if (size && device->direct_heaps) {
+            record.stride = 0;
+            descriptor = nullptr;
         }
         D12DescriptorInfo info = {resource, nullptr, VK_FORMAT_UNDEFINED, {0}, size ? offset : 0, size,
                                   D12_DESC_UNIFORM_TEXEL};
@@ -1662,6 +1948,12 @@ void D12CreateUav(D12Device *device, D12Resource *resource, D12Resource *counter
     DxbcRecord record = null_record(device);
     if (!resource) {
         UINT dimension = desc && desc->ViewDimension < D12_NULL_DIMENSIONS ? desc->ViewDimension : 0;
+        /* the counter of a null buffer is one nobody reads. */
+        if (device->direct_heaps && dimension == D3D12_UAV_DIMENSION_BUFFER) {
+            record.address = 0;
+            write_view(device, dest, nullptr, &record, nullptr);
+            return;
+        }
         write_view(device, dest, device->null_views[1][dimension], &record, nullptr);
         return;
     }
@@ -1710,6 +2002,11 @@ void D12CreateUav(D12Device *device, D12Resource *resource, D12Resource *counter
                                  format == VK_FORMAT_R32G32_UINT ? VK_FORMAT_R64_UINT : VK_FORMAT_R64_SINT, atomic);
                 wide = TRUE;
             }
+        } else if (device->direct_heaps) {
+            record.stride = 0;
+            if (!size)
+                record.address = 0;
+            descriptor = nullptr;
         }
         D12DescriptorInfo info = {resource, nullptr, format, {0}, size ? offset : 0, size,
                                   D12_DESC_STORAGE_TEXEL};
@@ -2015,12 +2312,14 @@ static void copy_descriptors_raw(D12Device *device, D12DescriptorHeap *d, UINT d
         touch(d, d->descriptors + (SIZE_T)di * d->stride, (SIZE_T)count * d->stride);
     if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
         return;
-    if (d != s)
-        memcpy(&d->records[di], &s->records[si], count * sizeof(DxbcRecord));
-    else
-        memmove(&d->records[di], &s->records[si], count * sizeof(DxbcRecord));
-    if (do_touch)
-        touch(d, &d->records[di], count * sizeof(DxbcRecord));
+    if (d->records) {
+        if (d != s)
+            memcpy(&d->records[di], &s->records[si], count * sizeof(DxbcRecord));
+        else
+            memmove(&d->records[di], &s->records[si], count * sizeof(DxbcRecord));
+        if (do_touch)
+            touch(d, &d->records[di], count * sizeof(DxbcRecord));
+    }
     if (d->atomics && s->atomics) {
         if (d != s) {
             memcpy(d->atomics + (SIZE_T)di * device->atomic_stride, s->atomics + (SIZE_T)si * device->atomic_stride,
@@ -2050,7 +2349,7 @@ static void touch_range(D12Device *device, D12DescriptorHeap *d, UINT start, UIN
     if (!d || !d->dirty || !count)
         return;
     touch(d, d->descriptors + (SIZE_T)start * d->stride, (SIZE_T)count * d->stride);
-    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+    if (d->records) {
         touch(d, &d->records[start], count * sizeof(DxbcRecord));
         if (d->atomics)
             touch(d, d->atomics + (SIZE_T)start * device->atomic_stride, (SIZE_T)count * device->atomic_stride);

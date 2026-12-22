@@ -432,7 +432,8 @@ static VkIndirectCommandsLayoutEXT command_layout(D12Device *device, const D3D12
         if (param != ~0u) {
             if (!root || param >= root->param_count || !words)
                 return VK_NULL_HANDLE;
-            t->type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT;
+            t->type = device->direct_heaps ? VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_DATA_EXT
+                                           : VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT;
             pushes[i].updateRange = (VkPushConstantRange){VK_SHADER_STAGE_ALL, root->params[param].push_offset + dest * 4,
                                                            words * 4};
             if (pushes[i].updateRange.offset + pushes[i].updateRange.size > root->push_size)

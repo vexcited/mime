@@ -355,12 +355,10 @@ static void shader_cache_key(const D12Device *device, D12Stage stage, const void
         (UINT)device->has_atomic64,
         (UINT)device->has_shared_atomic64,
         (UINT)device->has_barycentrics,
+        (UINT)options->heap,
+        DXIL_REVISION,
     };
     hash_mix(&h0, &h1, meta, sizeof(meta));
-    if (stage == D12_CS) {
-      UINT32 revision = DXIL_COMPUTE_REVISION;
-      hash_mix(&h0, &h1, &revision, sizeof(revision));
-    }
     if (count)
         hash_mix(&h0, &h1, bindings, count * sizeof(*bindings));
     if (options->linked_inputs || options->per_primitive) {
@@ -560,6 +558,8 @@ typedef struct D12Shader {
     UINT *owned_spirv;
     /* the size a WaveSize attribute asks for, chained before the code. */
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave;
+    /* where its descriptors are with descriptor heaps, chained before both. */
+    VkShaderDescriptorSetAndBindingMappingInfoEXT mapping;
 } D12Shader;
 
 static VkPipelineShaderStageCreateInfo stage_info(const D12Shader *shader, VkShaderStageFlagBits stage)
@@ -569,6 +569,10 @@ static VkPipelineShaderStageCreateInfo stage_info(const D12Shader *shader, VkSha
     if (shader->wave.requiredSubgroupSize) {
         ((D12Shader *)shader)->wave.pNext = (void *)info.pNext;
         info.pNext = &shader->wave;
+    }
+    if (shader->mapping.mappingCount) {
+        ((D12Shader *)shader)->mapping.pNext = info.pNext;
+        info.pNext = &shader->mapping;
     }
     info.stage = stage;
     info.module = shader->module;
@@ -607,7 +611,9 @@ static HRESULT compile_stage(D12Device *device, D12PipelineState *state, D12Stag
         if (state->root->binding_stages[i] & (1u << stage))
             bindings[count++] = state->root->bindings[i];
 
+    shader->mapping = state->root->mapping;
     options->root_signature = 1;
+    options->heap = options->raw_access_chains = device->direct_heaps;
     options->root = bindings;
     options->root_count = count;
     options->nonconstant_offsets = device->has_maintenance8;
@@ -855,12 +861,9 @@ static BOOL dxbc_digest(const void *bytecode, SIZE_T length, UINT64 *d0, UINT64 
 static void host_stage_hash(const MvkD12Stage *s, UINT64 *o0, UINT64 *o1)
 {
     UINT64 h0 = 0xcbf29ce484222325ull, h1 = 0x84222325cbf29ce4ull;
-    UINT32 meta[6] = {s->stage, s->dxil_size, s->binding_count, s->sample_count, s->flags, s->inf_nan_widths};
+    UINT32 meta[7] = {s->stage, s->dxil_size, s->binding_count, s->sample_count, s->flags, s->inf_nan_widths,
+                      DXIL_REVISION};
     hash_mix(&h0, &h1, meta, sizeof(meta));
-    if (s->stage == D12_CS) {
-      UINT32 revision = DXIL_COMPUTE_REVISION;
-      hash_mix(&h0, &h1, &revision, sizeof(revision));
-    }
     if (s->binding_count && s->bindings)
         hash_mix(&h0, &h1, s->bindings, (SIZE_T)s->binding_count * sizeof(DxbcRootBinding));
     if (s->dxil_size && s->dxil) {
@@ -963,6 +966,8 @@ static HRESULT fill_host_stage(D12Device *device, D12PipelineState *state, D12St
         flags |= 8u;
     if (device->has_mesh_derivatives)
         flags |= 16u;
+    if (device->direct_heaps)
+        flags |= 32u;
     *out = (MvkD12Stage){
         .h0 = 0,
         .h1 = 0,
@@ -980,6 +985,7 @@ static HRESULT fill_host_stage(D12Device *device, D12PipelineState *state, D12St
         .wave_min = device->wave_min,
         .wave_max = device->wave_max,
         .wave_stages = device->wave_stages,
+        .mapping = state->root->mapping_id,
     };
     if (dedup) {
         host_stage_hash(out, &out->h0, &out->h1);
@@ -1014,7 +1020,8 @@ HRESULT D12CreateComputePipeline(D12Device *device, const D3D12_COMPUTE_PIPELINE
                              RTL_NUMBER_OF(stack_bindings), &heap_bindings, &hs);
         if (SUCCEEDED(hr)) {
             VkComputePipelineCreateInfo info = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            info.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+            /* the host adds the flag of descriptor heaps. */
+            info.flags = device->direct_heaps ? 0 : VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
             info.layout = state->root->layout;
             VkResult vr = device->vk.vkMxCreateD12ComputePipeline(
               device->vk.device, device->pipeline_cache, &info, &hs,
@@ -1036,7 +1043,8 @@ HRESULT D12CreateComputePipeline(D12Device *device, const D3D12_COMPUTE_PIPELINE
         hr = compile_stage(device, state, D12_CS, &desc->CS, &options, &shader);
         if (SUCCEEDED(hr)) {
             VkComputePipelineCreateInfo info = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            info.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+            VkPipelineCreateFlags2CreateInfo flags;
+            info.pNext = D12PipelineFlags(device, &info.flags, &flags, nullptr);
             info.stage = stage_info(&shader, VK_SHADER_STAGE_COMPUTE_BIT);
             info.layout = state->root->layout;
             VkResult vr = device->vk.vkCreateComputePipelines(
@@ -1575,9 +1583,12 @@ static HRESULT build_graphics(D12Device *device, D12PipelineState *state, const 
     state->stencil_format = rendering.stencilAttachmentFormat;
 
     VkGraphicsPipelineCreateInfo info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rendering};
-    info.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
     if (device->vrs_tier >= D3D12_VARIABLE_SHADING_RATE_TIER_2)
-        info.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+        info.flags = VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+    /* the host adds the flag of descriptor heaps to what it compiles. */
+    VkPipelineCreateFlags2CreateInfo flags;
+    if (!host_stages || !device->direct_heaps)
+        info.pNext = D12PipelineFlags(device, &info.flags, &flags, info.pNext);
     info.stageCount = host_stages ? 0 : stage_count;
     info.pStages = host_stages ? nullptr : stages;
     info.pVertexInputState = state->mesh ? nullptr : &vertex;

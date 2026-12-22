@@ -121,6 +121,13 @@
     X(vkCmdUpdateBuffer)                                                                                               \
     X(vkCmdBindPipeline)                                                                                               \
     X(vkCmdPushConstants)                                                                                              \
+    X(vkWriteResourceDescriptorsEXT)                                                                                   \
+    X(vkWriteSamplerDescriptorsEXT)                                                                                    \
+    X(vkRegisterCustomBorderColorEXT)                                                                                  \
+    X(vkUnregisterCustomBorderColorEXT)                                                                                \
+    X(vkCmdBindResourceHeapEXT)                                                                                        \
+    X(vkCmdBindSamplerHeapEXT)                                                                                         \
+    X(vkCmdPushDataEXT)                                                                                                \
     X(vkCmdBindDescriptorBuffersEXT)                                                                                   \
     X(vkCmdSetDescriptorBufferOffsetsEXT)                                                                              \
     X(vkCmdBindDescriptorBufferEmbeddedSamplersEXT)                                                                    \
@@ -228,6 +235,7 @@ typedef struct D12Vk {
     PFN_vkMxShareImportSemaphore vkMxShareImportSemaphore;
     PFN_vkMxCreateD12GraphicsPipeline vkMxCreateD12GraphicsPipeline;
     PFN_vkMxCreateD12ComputePipeline vkMxCreateD12ComputePipeline;
+    PFN_vkMxD12Mapping vkMxD12Mapping;
 } D12Vk;
 
 /* ------------------------------------------------------------------ objects */
@@ -463,6 +471,9 @@ typedef enum D12DescriptorKind {
     D12_DESC_RECORD,
 } D12DescriptorKind;
 
+/* the size of a slot of a descriptor heap. a buffer's holds its descriptor, then a counter's address. */
+#define D12_SLOT 32
+
 /* the view dimensions of shader resource and unordered access views, which share their numbers up to 3d. */
 #define D12_NULL_DIMENSIONS 11
 /* the images the stand ins of null views are views of: 1d, 2d and cube, 3d, multisampled 2d. */
@@ -531,6 +542,8 @@ typedef struct D12DescriptorHeap {
     UINT64 atomic_offset;
     D12DescriptorInfo *infos;
     D12TargetView *targets;
+    /* what a shader visible descriptor heap is bound with. */
+    VkBindHeapInfoEXT bind;
 } D12DescriptorHeap;
 
 HRESULT D12CreateDescriptorHeap(D12Device *device, const D3D12_DESCRIPTOR_HEAP_DESC *desc,
@@ -555,6 +568,16 @@ void D12CopyDescriptorsBatch(D12Device *device, UINT dst_count, const D3D12_CPU_
 const D12TargetView *D12TargetFrom(D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE handle);
 const D12DescriptorInfo *D12DescriptorInfoFrom(D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE handle);
 VkSampler D12Sampler(D12Device *device, const D3D12_SAMPLER_DESC2 *desc, const BYTE **descriptor);
+
+/* a sampler's creation info, which points into the structure. */
+typedef struct D12SamplerInfo {
+    VkSamplerCreateInfo info;
+    VkSamplerCustomBorderColorCreateInfoEXT border;
+    VkSamplerCustomBorderColorIndexCreateInfoEXT border_index;
+    VkSamplerReductionModeCreateInfo reduction;
+} D12SamplerInfo;
+
+void D12FillSampler(D12Device *device, const D3D12_SAMPLER_DESC2 *desc, D12SamplerInfo *out);
 HRESULT D12DescriptorsInit(D12Device *device);
 void D12DescriptorsDestroy(D12Device *device);
 
@@ -588,6 +611,11 @@ typedef struct D12RootSignature {
     UINT static_count;
     VkDescriptorSetLayout static_layout;
     VkPipelineLayout layout;
+    /* with descriptor heaps: where each binding of the shaders is, and the host's number for it. */
+    VkShaderDescriptorSetAndBindingMappingInfoEXT mapping;
+    VkDescriptorSetAndBindingMappingEXT *mappings;
+    D12SamplerInfo *samplers;
+    UINT64 mapping_id;
     /* the serialized form, to compare with the root signatures shaders carry. */
     void *blob;
     SIZE_T blob_size;
@@ -596,6 +624,12 @@ typedef struct D12RootSignature {
 HRESULT D12CreateRootSignature(D12Device *device, const void *blob, SIZE_T size, D12RootSignature **out);
 D12RootSignature *D12RootSignatureFrom(ID3D12RootSignature *iface);
 DxbcRootBinding *D12RootBindings(D12RootSignature *root, D12Stage stage, UINT *count);
+/* completes a pipeline's flags with how it finds descriptors, chaining flags2 before next when it takes more bits. */
+const void *D12PipelineFlags(D12Device *device, VkPipelineCreateFlags *flags,
+                             VkPipelineCreateFlags2CreateInfo *flags2, const void *next);
+/* writes root arguments. the layout is one with descriptor buffers only. */
+void D12PushRoot(D12Device *device, VkCommandBuffer cmd, VkPipelineLayout layout, UINT offset, UINT size,
+                 const void *data);
 /* parses an RTS0 part into a versioned description, in one block the caller frees. */
 HRESULT D12ParseRootSignature(const void *data, SIZE_T size, D3D12_VERSIONED_ROOT_SIGNATURE_DESC **out);
 HRESULT D12SerializeRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob,
@@ -1006,6 +1040,13 @@ typedef struct D12SamplerEntry {
     BYTE descriptor[64];
 } D12SamplerEntry;
 
+/* a border color registered for descriptor heaps, whose samplers name it by index. */
+typedef struct D12BorderColor {
+    VkClearColorValue color;
+    VkBorderColor kind;
+    UINT index;
+} D12BorderColor;
+
 /* an acceleration structure object over the memory at a gpu virtual address. */
 typedef struct D12AccelerationStructure {
     D3D12_GPU_VIRTUAL_ADDRESS va;
@@ -1086,6 +1127,7 @@ struct D12Device {
     BOOL has_atomic64, has_shared_atomic64;
     BOOL has_barycentrics, has_maintenance5, has_maintenance8, has_compute_derivatives, has_mesh_derivatives, has_msaa_storage;
     UINT inf_nan_widths;
+    BOOL has_raw_access_chains;
     /* variable rate shading: the Direct3D tier, rate image tile size, 4 pixel wide rates, per viewport rates. */
     UINT vrs_tier, vrs_tile;
     UINT conservative_tier;
@@ -1144,6 +1186,12 @@ struct D12Device {
     VkDescriptorSetLayout resource_layout, sampler_layout, record_layout, empty_layout;
     UINT mutable_stride;
     UINT record_offset;
+    /*
+     * descriptors are in VK_EXT_descriptor_heap heaps of slots of D12_SLOT bytes, whose layout is known. the first
+     * slot a program sees is at heap_first bytes of a heap.
+     */
+    BOOL direct_heaps;
+    UINT heap_first, sampler_first;
     /* 64-bit atomics of typed views: the set layout of their 64-bit views and one view's size, 0 without. */
     VkDescriptorSetLayout atomic_layout;
     UINT atomic_stride;
@@ -1162,6 +1210,9 @@ struct D12Device {
     SRWLOCK sampler_lock;
     D12SamplerEntry *samplers;
     UINT sampler_count, sampler_capacity;
+    SRWLOCK border_lock;
+    D12BorderColor *borders;
+    UINT border_count, border_capacity;
 
     /* fences waited on with events. the waiter thread serves them and waiter_wake wakes it. */
     SRWLOCK fence_lock;

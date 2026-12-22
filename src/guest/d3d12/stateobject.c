@@ -440,6 +440,7 @@ static HRESULT compile_shader(D12Device *device, D12StateObject *so, const SoSha
         options.root_signature = 1;
         options.root = all;
         options.root_count = global_count + local_count;
+        options.heap = options.raw_access_chains = device->direct_heaps;
         options.export_name = s->function;
         options.handle_bits = D12_HANDLE_SHIFT;
         options.increment_shift = D12_INCREMENT_SHIFT;
@@ -470,7 +471,30 @@ typedef struct Builder {
     UINT stage_count, group_count;
     /* per shader: its stage and the root signature it was compiled with. */
     UINT *stage_of_shader;
+    /* per stage: the mappings of the global and the local root signature. */
+    VkShaderDescriptorSetAndBindingMappingInfoEXT *mappings;
 } Builder;
+
+static HRESULT join_mappings(
+  const D12RootSignature *global, const D12RootSignature *local,
+  VkShaderDescriptorSetAndBindingMappingInfoEXT *out
+)
+{
+  UINT first = global->mapping.mappingCount;
+  UINT second = local ? local->mapping.mappingCount : 0;
+  VkDescriptorSetAndBindingMappingEXT *all = HeapAlloc(
+    GetProcessHeap(), 0, (first + second) * sizeof(*all)
+  );
+  if (!all)
+    return E_OUTOFMEMORY;
+  memcpy(all, global->mappings, first * sizeof(*all));
+  if (second)
+    memcpy(all + first, local->mappings, second * sizeof(*all));
+  *out = global->mapping;
+  out->mappingCount = first + second;
+  out->pMappings = all;
+  return S_OK;
+}
 
 /* compiles a shader at first use, with the local root signature of what uses it, and returns its stage. */
 static UINT use_shader(D12Device *device, D12StateObject *so, Builder *b, const WCHAR *name, UINT kind,
@@ -490,7 +514,17 @@ static UINT use_shader(D12Device *device, D12StateObject *so, Builder *b, const 
     st->sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     st->stage = stage_of(kind);
     st->pName = "main";
-    HRESULT r = compile_shader(device, so, s, s->local ? s->local : local, &st->module);
+    if (s->local)
+        local = s->local;
+    HRESULT r = S_OK;
+    if (device->direct_heaps) {
+        VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping = &b->mappings[b->stage_count];
+        if (!mapping->pMappings)
+            r = join_mappings(so->global_root, local, mapping);
+        st->pNext = mapping;
+    }
+    if (SUCCEEDED(r))
+        r = compile_shader(device, so, s, local, &st->module);
     if (FAILED(r)) {
         *hr = r;
         return VK_SHADER_UNUSED_KHR;
@@ -507,7 +541,7 @@ static void set_interface(D12StateObject *so, VkRayTracingPipelineInterfaceCreat
 
 static VkPipelineCreateFlags pipeline_flags(D12StateObject *so)
 {
-    VkPipelineCreateFlags flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+    VkPipelineCreateFlags flags = 0;
     if (so->pipeline_config.Flags & D3D12_RAYTRACING_PIPELINE_FLAG_SKIP_TRIANGLES)
         flags |= VK_PIPELINE_CREATE_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR;
     if (so->pipeline_config.Flags & D3D12_RAYTRACING_PIPELINE_FLAG_SKIP_PROCEDURAL_PRIMITIVES)
@@ -524,8 +558,10 @@ static HRESULT build_own(D12Device *device, D12StateObject *so, BOOL library, Vk
     b.stages = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, max_stages * sizeof(*b.stages));
     b.groups = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, max_groups * sizeof(*b.groups));
     b.stage_of_shader = HeapAlloc(GetProcessHeap(), 0, max_stages * sizeof(UINT));
+    b.mappings = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, max_stages * sizeof(*b.mappings));
     so->identified = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, max_groups * sizeof(SoGroup));
-    HRESULT hr = b.stages && b.groups && b.stage_of_shader && so->identified ? S_OK : E_OUTOFMEMORY;
+    HRESULT hr =
+        b.stages && b.groups && b.stage_of_shader && b.mappings && so->identified ? S_OK : E_OUTOFMEMORY;
     for (UINT i = 0; i < max_stages && b.stage_of_shader; i++)
         b.stage_of_shader[i] = ~0u;
 
@@ -574,6 +610,8 @@ static HRESULT build_own(D12Device *device, D12StateObject *so, BOOL library, Vk
         dyn.pDynamicStates = &dynamic;
         VkRayTracingPipelineCreateInfoKHR info = {VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
         info.flags = pipeline_flags(so) | (library ? VK_PIPELINE_CREATE_LIBRARY_BIT_KHR : 0);
+        VkPipelineCreateFlags2CreateInfo flags;
+        info.pNext = D12PipelineFlags(device, &info.flags, &flags, nullptr);
         info.stageCount = b.stage_count;
         info.pStages = b.stages;
         info.groupCount = b.group_count;
@@ -597,6 +635,9 @@ static HRESULT build_own(D12Device *device, D12StateObject *so, BOOL library, Vk
     HeapFree(GetProcessHeap(), 0, b.stages);
     HeapFree(GetProcessHeap(), 0, b.groups);
     HeapFree(GetProcessHeap(), 0, b.stage_of_shader);
+    for (UINT i = 0; b.mappings && i < max_stages; i++)
+        HeapFree(GetProcessHeap(), 0, (void *)b.mappings[i].pMappings);
+    HeapFree(GetProcessHeap(), 0, b.mappings);
     return hr;
 }
 
@@ -670,6 +711,8 @@ static HRESULT build_executable(D12Device *device, D12StateObject *so)
     dyn.pDynamicStates = &dynamic;
     VkRayTracingPipelineCreateInfoKHR info = {VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
     info.flags = pipeline_flags(so);
+    VkPipelineCreateFlags2CreateInfo flags;
+    info.pNext = D12PipelineFlags(device, &info.flags, &flags, nullptr);
     info.maxPipelineRayRecursionDepth = so->pipeline_config.MaxTraceRecursionDepth;
     info.pLibraryInfo = &link;
     info.pLibraryInterface = &iface;

@@ -609,7 +609,7 @@ static void set_root_address(D12CommandList *list, BOOL compute, UINT index, D3D
 
 static void set_offsets(D12CommandList *list, VkPipelineBindPoint point, D12RootSignature *root);
 
-/* binds the heaps' descriptor buffers, then points the bind point's sets at them per its root signature. */
+/* binds the heaps. descriptor buffers also have the bind point's sets pointed at them per its root signature. */
 static void bind_sets(D12CommandList *list, BOOL compute)
 {
     D12Device *device = list->child.device;
@@ -618,6 +618,13 @@ static void bind_sets(D12CommandList *list, BOOL compute)
     if (list->heaps_dirty) {
         D12DescriptorHeap *resources = list->heaps[0] ? list->heaps[0] : device->dummy_heaps[0];
         D12DescriptorHeap *samplers = list->heaps[1] ? list->heaps[1] : device->dummy_heaps[1];
+        list->heaps_dirty = FALSE;
+        if (device->direct_heaps) {
+            vk->vkCmdBindResourceHeapEXT(list->cmd, &resources->bind);
+            vk->vkCmdBindSamplerHeapEXT(list->cmd, &samplers->bind);
+            s->sets_dirty = FALSE;
+            return;
+        }
         VkDescriptorBufferBindingInfoEXT infos[2] = {{VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT},
                                                      {VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT}};
         infos[0].address = resources->address;
@@ -626,11 +633,14 @@ static void bind_sets(D12CommandList *list, BOOL compute)
         infos[1].address = samplers->address;
         infos[1].usage = VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         vk->vkCmdBindDescriptorBuffersEXT(list->cmd, 2, infos);
-        list->heaps_dirty = FALSE;
         list->graphics.sets_dirty = list->compute.sets_dirty = TRUE;
     }
     if (!s->sets_dirty || !s->root)
         return;
+    if (device->direct_heaps) {
+        s->sets_dirty = FALSE;
+        return;
+    }
     set_offsets(list, compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS, s->root);
     s->sets_dirty = FALSE;
 }
@@ -667,8 +677,7 @@ static void push_root(D12CommandList *list, BOOL compute)
         hi = D12_MIN(s->push_hi * 4, s->root->push_size);
     }
     if (hi > lo)
-        vk_of(list)->vkCmdPushConstants(list->cmd, s->root->layout, VK_SHADER_STAGE_ALL, lo, hi - lo,
-                                        (const BYTE *)s->push + lo);
+        D12PushRoot(list->child.device, list->cmd, s->root->layout, lo, hi - lo, (const BYTE *)s->push + lo);
     list->pushed_compute = compute;
     s->push_dirty = FALSE;
     s->push_lo = s->push_hi = 0;
@@ -3723,7 +3732,8 @@ static VkPipeline prepare_rays(D12CommandList *list)
         list->bound_rt = pipeline;
     }
     bind_sets(list, TRUE);
-    set_offsets(list, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, list->compute.root);
+    if (!list->child.device->direct_heaps)
+        set_offsets(list, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, list->compute.root);
     push_root(list, TRUE);
     vk->vkCmdSetRayTracingPipelineStackSizeKHR(list->cmd, (UINT32)D12StateObjectStackSize(list->rt_state));
     return pipeline;

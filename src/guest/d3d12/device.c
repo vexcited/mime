@@ -351,6 +351,7 @@ static HRESULT create_vulkan_device(D12Device *device, IDXGIAdapter *adapter, co
         (PFN_vkMxCreateD12GraphicsPipeline)vk->vkGetDeviceProcAddr(vk->device, "vkMxCreateD12GraphicsPipeline");
     vk->vkMxCreateD12ComputePipeline =
         (PFN_vkMxCreateD12ComputePipeline)vk->vkGetDeviceProcAddr(vk->device, "vkMxCreateD12ComputePipeline");
+    vk->vkMxD12Mapping = (PFN_vkMxD12Mapping)vk->vkGetDeviceProcAddr(vk->device, "vkMxD12Mapping");
 #define COPY(field) device->field = p->field
     COPY(has_depth_clip);
     COPY(has_custom_border);
@@ -381,6 +382,7 @@ static HRESULT create_vulkan_device(D12Device *device, IDXGIAdapter *adapter, co
     COPY(has_compute_derivatives);
     COPY(has_mesh_derivatives);
     COPY(has_msaa_storage);
+    COPY(has_raw_access_chains);
     COPY(vrs_tier);
     COPY(vrs_tile);
     COPY(conservative_tier);
