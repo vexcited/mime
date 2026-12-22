@@ -765,6 +765,21 @@ void KiReleaseKernelLock(void);
 void KiForeignRun(PKSTART_ROUTINE routine, PVOID context);
 ULONG64 KiForeignEnter(ULONG64 *to, const ULONG64 *from);
 void KiForeignLeave(ULONG64 took);
+#ifdef __x86_64__
+BOOLEAN KiForeignUnlock(PVOID routine);
+void KiForeignRelock(BOOLEAN unlocked);
+#else
+static inline BOOLEAN KiForeignUnlock(PVOID routine)
+{
+  (void)routine;
+  return FALSE;
+}
+
+static inline void KiForeignRelock(BOOLEAN unlocked)
+{
+  (void)unlocked;
+}
+#endif
 BOOLEAN KiIsForeignCaller(ULONG_PTR return_address);
 void KiForeignTrapTaken(PKTRAP_FRAME frame);
 void KiForeignRestore(PCONTEXT context);

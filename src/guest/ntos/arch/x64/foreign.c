@@ -380,6 +380,43 @@ void KiForeignRun(PKSTART_ROUTINE routine, PVOID context)
     thread->ForeignCount = 0;
 }
 
+/*
+ * a routine a driver's thread handed to an export runs without the kernel lock,
+ * as the thread does. for exports that hold nothing else across the call.
+ */
+BOOLEAN KiForeignUnlock(PVOID routine)
+{
+  PKTHREAD thread = KiCurrentThread();
+  if (!thread || !thread->ForeignUnlocked ||
+      !KiIsForeignCode((ULONG_PTR)routine))
+    return FALSE;
+
+  ULONG64 s = KiDisableInterrupts();
+  PKPCR pcr = KeGetPcr();
+  BOOLEAN unlock = (s & 0x200) && pcr->Irql < DISPATCH_LEVEL &&
+    KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number;
+  if (unlock)
+    release_lock(pcr);
+  KiRestoreInterrupts(s);
+  return unlock;
+}
+
+/* the routine may have left the lock held, as with a fault it handled. */
+void KiForeignRelock(BOOLEAN unlocked)
+{
+  if (!unlocked)
+    return;
+
+  ULONG64 s = KiDisableInterrupts();
+  PKPCR pcr = KeGetPcr();
+  if (KiKernelLock[KI_LOCK_OWNER] != pcr->Prcb.Number) {
+    pcr->UserMode = 0;
+    KiAcquireKernelLock();
+  }
+  pcr->Prcb.CurrentThread->ForeignKept = FALSE;
+  KiRestoreInterrupts(s);
+}
+
 /* the caller of an export is a foreign driver when the export was reached through KiForeignCallLocked. */
 BOOLEAN KiIsForeignCaller(ULONG_PTR return_address)
 {

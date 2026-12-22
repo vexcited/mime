@@ -1776,7 +1776,9 @@ BOOLEAN NTAPI ExEnumHandleTable(PHANDLE_TABLE table, EX_ENUMERATE_HANDLE_ROUTINE
         entry.LowValue = 1 | ((ULONG64)(attributes & 7) << 17) | ((header >> 4) << 20);
         entry.HighValue = access & WIN_GRANTED_ACCESS_BITS;
         HANDLE handle = INDEX_TO_HANDLE(index);
+        BOOLEAN unlocked = KiForeignUnlock((PVOID)routine);
         BOOLEAN stop = routine(table, &entry, handle, context);
+        KiForeignRelock(unlocked);
         ACCESS_MASK left = (ACCESS_MASK)(entry.HighValue & WIN_GRANTED_ACCESS_BITS);
         if (left != (access & WIN_GRANTED_ACCESS_BITS)) {
             state = ObLockHandleTable(table);

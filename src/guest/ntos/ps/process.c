@@ -145,7 +145,9 @@ BOOLEAN PsEnumWinCidTable(PVOID routine_ptr, PVOID context, PHANDLE found)
                      (0x1FFull << 1) | 1ull;
     entry.HighValue = 0;
     HANDLE cid = (HANDLE)(ULONG_PTR)(i * 4u);
+    BOOLEAN unlocked = KiForeignUnlock((PVOID)routine);
     BOOLEAN stop = routine(g_win_cid_table, &entry, cid, context);
+    KiForeignRelock(unlocked);
     ObDereferenceObject(object);
     if (stop) {
       if (found)
