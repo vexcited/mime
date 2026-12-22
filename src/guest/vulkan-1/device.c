@@ -632,11 +632,10 @@ void mvk_cmd_end_slow(VkCommandBuffer buffer, MvkEncoder *e)
 
 static Map g_pools;
 
-/* Recording threads only need space for a reset or a begin info with
- * inheritance. Neither chain is retained by vkBeginCommandBuffer. */
+/* Recording threads only need space for a reset or a begin info. */
 typedef union CommandCall {
   MvkCallHeader header;
-  uint8_t bytes[128];
+  uint8_t bytes[64 + MVK_BEGIN_MAX];
 } CommandCall;
 
 static MvkEncoder command_call(CommandCall *call, VkDevice device, uint32_t op)
@@ -777,14 +776,19 @@ VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
   stream_reset(buffer, FALSE);
   buffer->failed = 0;
   buffer->chunk_limit = MVK_STREAM_CHUNK / 2;
-  buffer->begin = *info;
-  buffer->begin.pNext = nullptr;
-  buffer->begin.pInheritanceInfo = nullptr;
-  if (buffer->secondary && info->pInheritanceInfo) {
-    buffer->inheritance = *info->pInheritanceInfo;
-    buffer->inheritance.pNext = nullptr;
-    buffer->begin.pInheritanceInfo = &buffer->inheritance;
-  }
+
+  /* the caller's structures are gone by the time the commands are sent. */
+  VkCommandBufferBeginInfo begin = *info;
+  begin.pNext = nullptr;
+  if (!buffer->secondary)
+    begin.pInheritanceInfo = nullptr;
+  MvkEncoder e = {
+    buffer->begin, buffer->begin, buffer->begin + sizeof(buffer->begin)
+  };
+  mvk_put_VkCommandBufferBeginInfo(&e, &begin);
+  if (e.overflow)
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+  buffer->begin_size = (uint32_t)(e.p - e.start);
   buffer->recording = 1;
   return VK_SUCCESS;
 }
@@ -816,7 +820,7 @@ static uint64_t record_commands(VkCommandBuffer buffer, uint64_t flags)
   CommandCall call;
   MvkEncoder e = command_call(&call, buffer->device, MVK_OP_RECORD);
   mvk_put_u64(&e, buffer->obj.id);
-  mvk_put_VkCommandBufferBeginInfo(&e, &buffer->begin);
+  mvk_put_bytes(&e, buffer->begin, buffer->begin_size);
   mvk_put_u64(&e, pa);
   mvk_put_u64(&e, buffer->bytes | flags);
   return mvk_call_end(&e);

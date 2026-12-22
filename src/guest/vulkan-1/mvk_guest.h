@@ -61,6 +61,8 @@ struct VkDevice_T {
 
 struct MvkCommandPool;
 
+#define MVK_BEGIN_MAX 512
+
 struct VkCommandBuffer_T {
   MvkObject obj;
   VkDevice device;
@@ -87,8 +89,8 @@ struct VkCommandBuffer_T {
   uint64_t read_serial;
   uint8_t *scratch;
   size_t scratch_size;
-  VkCommandBufferBeginInfo begin;
-  VkCommandBufferInheritanceInfo inheritance;
+  uint32_t begin_size;
+  _Alignas(8) uint8_t begin[MVK_BEGIN_MAX]; /* the encoded begin info. */
 };
 
 /* main.c: the connection and calls. */
