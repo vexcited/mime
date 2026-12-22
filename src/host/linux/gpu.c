@@ -67,7 +67,7 @@ static VkPhysicalDeviceMemoryProperties g_memory;
 static VkPhysicalDeviceProperties g_props;
 static bool g_polygon_mode, g_depth_clamp, g_clip_control, g_null_descriptor, g_logic_op, g_storage;
 static bool g_geometry, g_tessellation, g_xfb, g_queries, g_generated_query, g_fp64, g_dual_blend, g_cube_array;
-static bool g_native_doubles, g_pipeline_robustness, g_d24s8;
+static bool g_native_doubles, g_pipeline_robustness, g_d24s8, g_dynamic_blend;
 static uint32_t g_viewports = 1;
 static PFN_vkGetMemoryHostPointerPropertiesEXT g_host_pointer;
 static VkPipelineCache g_cache;
@@ -534,6 +534,11 @@ static void init_device(void)
     g_storage = all.features.fragmentStoresAndAtomics && all.features.vertexPipelineStoresAndAtomics;
     g_polygon_mode = eds3 && dyn3.extendedDynamicState3PolygonMode;
     g_depth_clamp = eds3 && dyn3.extendedDynamicState3DepthClampEnable;
+    /* Other drivers move dynamic blending into the fragment shader. */
+    g_dynamic_blend = eds3 && g_props.vendorID == 0x10DE &&
+                      dyn3.extendedDynamicState3ColorBlendEnable &&
+                      dyn3.extendedDynamicState3ColorBlendEquation &&
+                      dyn3.extendedDynamicState3ColorWriteMask;
     g_null_descriptor = robustness && robust.nullDescriptor;
     VkPhysicalDeviceRobustness2FeaturesEXT robust_on = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
@@ -544,6 +549,9 @@ static void init_device(void)
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, robustness ? &robust_on : nullptr};
     dyn3_on.extendedDynamicState3PolygonMode = g_polygon_mode;
     dyn3_on.extendedDynamicState3DepthClampEnable = g_depth_clamp;
+    dyn3_on.extendedDynamicState3ColorBlendEnable = g_dynamic_blend;
+    dyn3_on.extendedDynamicState3ColorBlendEquation = g_dynamic_blend;
+    dyn3_on.extendedDynamicState3ColorWriteMask = g_dynamic_blend;
     VkPhysicalDeviceDepthClipControlFeaturesEXT clip_on = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
         eds3 ? (void *)&dyn3_on : robustness ? (void *)&robust_on : nullptr, g_clip_control && clip.depthClipControl};
@@ -1068,6 +1076,7 @@ typedef struct Texture {
     VkImage image;
     ImageState *img;
     VkImageView sampled;
+    uint64_t serial; /* of the sampled view, never used again. */
     VkFormat format;
     VkImageAspectFlags aspect;
     VkImageViewType view_type;
@@ -1100,16 +1109,26 @@ typedef struct Program {
     uint32_t draw_stride, draw_slots;
     uint32_t uniform_size, dynamic_blocks;
     bool compute, writes_guest, writes_images;
+    bool samples_only; /* it reads nothing but uniform buffers and textures. */
+    uint64_t serial;
     VkPipeline compute_pipeline;
+    struct PipelineBase *bases;
 } Program;
 
 enum { PIPELINE_VARIANTS = 32 };
+
+/* The pipelines of a program that differ only in dynamic state. */
+typedef struct PipelineBase {
+  struct PipelineBase *next;
+  MimeGpuPipelineDesc desc;
+  VkPipeline variants[PIPELINE_VARIANTS];
+} PipelineBase;
 
 typedef struct Pipeline {
     bool valid;
     MimeGpuPipelineDesc desc;
     Program *program;
-    VkPipeline variants[PIPELINE_VARIANTS];
+    PipelineBase *base;
 } Pipeline;
 
 typedef struct Surface {
@@ -1135,6 +1154,7 @@ typedef struct Garbage {
     VkImageView view;
     VkBufferView buffer_view;
     VkPipeline pipeline;
+    VkDescriptorPool pool;
     Alloc mem;
 } Garbage;
 
@@ -1148,6 +1168,33 @@ typedef struct Batch {
     VkDescriptorPool pools[16];
     uint32_t pool_count;
 } Batch;
+
+/* What the command buffer has set last. Only differences are recorded. */
+typedef struct RecordedState {
+  bool depth, stencil, blend; /* whether the fields below are known. */
+  bool depth_test, depth_write, stencil_test;
+  uint8_t depth_func;
+  MimeGpuStencilFace faces[2];
+  uint32_t refs[2];
+  MimeGpuColorTarget color[MIME_GPU_MAX_COLORS];
+} RecordedState;
+
+#define SET_KEY_WORDS 48
+#define SET_SLOTS 4096
+
+/* Descriptor sets by content, kept until a generation is full. */
+typedef struct SetEntry {
+  VkDescriptorSet set;
+  uint64_t key[SET_KEY_WORDS];
+} SetEntry;
+
+typedef struct SetCache {
+  SetEntry *entries;
+  uint32_t slots[2 * SET_SLOTS]; /* entry and 1, by hash. */
+  uint32_t count;
+  VkDescriptorPool pools[SET_SLOTS / 256 + 16];
+  uint32_t pool_count;
+} SetCache;
 
 typedef struct SavedCommand {
   Batch *batch;
@@ -1242,6 +1289,8 @@ typedef struct Channel {
     uint32_t garbage_count, garbage_cap;
     VkDescriptorPool *spare_pools;
     uint32_t spare_count, spare_cap;
+    SetCache sets;
+    const uint8_t *unmixed, *unmixed_end; /* no run of mixed draws in here. */
 
     /* the uniform ring, host visible. */
     VkBuffer uniforms;
@@ -1291,7 +1340,7 @@ typedef struct Channel {
         uint32_t viewport_own_mask, scissor_own_mask;
         float blend[4];
         MimeGpuMem vb[MIME_GPU_MAX_ATTRIBS];
-        uint32_t vb_mask;
+        uint32_t vb_mask, vb_dirty;
         uint8_t uniforms[UNIFORM_TABLE_BYTES];
         uint32_t uniform_bytes, uniform_range;
         uint32_t offsets[1 + MIME_GPU_MAX_UNIFORM_BLOCKS];
@@ -1308,6 +1357,8 @@ typedef struct Channel {
         MimeGpuSetImage images[MIME_GPU_MAX_IMAGES];
         VkDescriptorSet set;
         bool set_has_general;
+        const Program *images_ready; /* its textures need no barrier. */
+        RecordedState recorded;
         uint32_t dirty;
     } st;
 
@@ -1504,7 +1555,20 @@ static void destroy_garbage(Garbage *g)
         g_vk.fn.vkDestroyImage(g_vk.device, g->image, nullptr);
     if (g->pipeline)
         g_vk.fn.vkDestroyPipeline(g_vk.device, g->pipeline, nullptr);
+    if (g->pool)
+        g_vk.fn.vkDestroyDescriptorPool(g_vk.device, g->pool, nullptr);
     release_alloc(&g->mem);
+}
+
+static void spare_pool(Channel *c, VkDescriptorPool pool)
+{
+  g_vk.fn.vkResetDescriptorPool(g_vk.device, pool, 0);
+  if (c->spare_count == c->spare_cap) {
+    c->spare_cap = c->spare_cap ? c->spare_cap * 2 : 16;
+    c->spare_pools = realloc(c->spare_pools,
+                             c->spare_cap * sizeof(VkDescriptorPool));
+  }
+  c->spare_pools[c->spare_count++] = pool;
 }
 
 /* releases resources held by completed batches. */
@@ -1513,8 +1577,12 @@ static void collect(Channel *c)
     uint64_t done = __atomic_load_n(&c->completed, __ATOMIC_ACQUIRE);
     uint32_t keep = 0;
     for (uint32_t i = 0; i < c->garbage_count; i++) {
-        if (c->garbage[i].value <= done)
+        if (c->garbage[i].value <= done) {
+          if (c->garbage[i].pool)
+            spare_pool(c, c->garbage[i].pool);
+          else
             destroy_garbage(&c->garbage[i]);
+        }
         else
             c->garbage[keep++] = c->garbage[i];
     }
@@ -1523,14 +1591,8 @@ static void collect(Channel *c)
 
 static void recycle(Channel *c, Batch *b)
 {
-    for (uint32_t i = 0; i < b->pool_count; i++) {
-        g_vk.fn.vkResetDescriptorPool(g_vk.device, b->pools[i], 0);
-        if (c->spare_count == c->spare_cap) {
-            c->spare_cap = c->spare_cap ? c->spare_cap * 2 : 16;
-            c->spare_pools = realloc(c->spare_pools, c->spare_cap * sizeof(VkDescriptorPool));
-        }
-        c->spare_pools[c->spare_count++] = b->pools[i];
-    }
+    for (uint32_t i = 0; i < b->pool_count; i++)
+      spare_pool(c, b->pools[i]);
     b->pool_count = 0;
     b->value = 0;
 }
@@ -1590,6 +1652,9 @@ static Batch *batch(Channel *c)
     pick->ring_start = c->ring_head;
     c->batch = pick;
     c->st.dirty = DIRTY_ALL;
+    c->st.vb_dirty = UINT32_MAX;
+    c->st.images_ready = nullptr;
+    c->st.recorded = (RecordedState){};
     c->st.bound = VK_NULL_HANDLE;
     c->st.compute_bound = VK_NULL_HANDLE;
     c->st.index_buffer = VK_NULL_HANDLE;
@@ -2181,7 +2246,7 @@ static VkImageViewType view_type(uint32_t type)
 }
 
 /* sampling uses the depth aspect of depth-stencil images, combining format and guest swizzles. */
-static VkImageView sampled_view(Texture *t)
+static void make_sampled_view(Texture *t)
 {
     VkComponentMapping base = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
                                VK_COMPONENT_SWIZZLE_A};
@@ -2209,9 +2274,10 @@ static VkImageView sampled_view(Texture *t)
         .subresourceRange = {aspect, t->base_level, t->is_view ? t->levels : VK_REMAINING_MIP_LEVELS, t->base_layer,
                              t->is_view ? t->layers : VK_REMAINING_ARRAY_LAYERS},
     };
-    VkImageView view = VK_NULL_HANDLE;
-    g_vk.fn.vkCreateImageView(g_vk.device, &info, nullptr, &view);
-    return view;
+    static uint64_t serial;
+    t->serial = __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED);
+    t->sampled = VK_NULL_HANDLE;
+    g_vk.fn.vkCreateImageView(g_vk.device, &info, nullptr, &t->sampled);
 }
 
 /* single-level, single-slice view for passes and blits. */
@@ -2615,7 +2681,7 @@ static bool texture_upgrade(Channel *c, Texture *t, bool need_storage,
       defer(c, (Garbage){.view = tex->sampled});
     tex->image = new_image;
     tex->mip_storage = mip_ok && !tex->is_view;
-    tex->sampled = sampled_view(tex);
+    make_sampled_view(tex);
   }
   c->st.dirty |= DIRTY_TEXTURES | DIRTY_SET;
   return true;
@@ -2629,7 +2695,7 @@ static void texture_swizzle(Channel *c, uint32_t id_, uint32_t swizzle)
     if (t->sampled)
         defer(c, (Garbage){.view = t->sampled});
     t->swizzle = swizzle;
-    t->sampled = sampled_view(t);
+    make_sampled_view(t);
     c->st.dirty |= DIRTY_TEXTURES;
 }
 
@@ -2647,7 +2713,7 @@ static void texture_create(Channel *c, const MimeGpuTextureCreate *t)
         return;
     }
     x->swizzle = t->swizzle;
-    x->sampled = sampled_view(x);
+    make_sampled_view(x);
     c->st.dirty |= DIRTY_TEXTURES;
 }
 
@@ -2710,7 +2776,7 @@ static void texture_view_create(Channel *c, const MimeGpuTextureView *v)
     x->samples = src->samples;
     x->swizzle = v->swizzle;
     x->is_view = true;
-    x->sampled = sampled_view(x);
+    make_sampled_view(x);
     c->st.dirty |= DIRTY_TEXTURES | DIRTY_SET;
 }
 
@@ -3061,6 +3127,13 @@ static bool program_objects(Program *p, MimeShaderResult *r)
     p->bindings = r->bindings;
     p->binding_count = r->binding_count;
     r->bindings = nullptr;
+    p->samples_only = !p->compute;
+    for (uint32_t i = 0; i < p->binding_count; i++) {
+      const MimeShaderBinding *m = &p->bindings[i];
+      if (m->kind != MIME_SHADER_UNIFORMS && m->kind != MIME_SHADER_TEXTURE &&
+          (m->kind != MIME_SHADER_BLOCK || m->binding > p->dynamic_blocks))
+        p->samples_only = false;
+    }
     if (p->compute) {
         VkPipelineRobustnessCreateInfoEXT robust_info = {
           .sType = VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT,
@@ -3293,6 +3366,14 @@ static void program_wait(Program *p)
 static void program_free(Program *p)
 {
     program_wait(p);
+    while (p->bases) {
+      PipelineBase *base = p->bases;
+      p->bases = base->next;
+      for (int i = 0; i < PIPELINE_VARIANTS; i++)
+        if (base->variants[i])
+          g_vk.fn.vkDestroyPipeline(g_vk.device, base->variants[i], nullptr);
+      free(base);
+    }
     for (int s = 0; s < MIME_GPU_STAGES; s++)
       if (p->draw_module[s])
         g_vk.fn.vkDestroyShaderModule(g_vk.device, p->draw_module[s], nullptr);
@@ -3326,7 +3407,9 @@ static void program_create(Channel *c, const MimeGpuProgramCreate *pc, bool comp
     Program **slotp = SLOT(c, programs, pc->id);
     if (*slotp)
         program_destroy(c, pc->id);
+    static uint64_t serial;
     Program *p = calloc(1, sizeof(Program));
+    p->serial = __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED);
     pthread_mutex_init(&p->lock, nullptr);
     pthread_cond_init(&p->cond, nullptr);
     p->compute = compute;
@@ -3454,6 +3537,8 @@ static uint32_t dynamic_count(void)
         n++;
     if (g_depth_clamp)
         n++;
+    if (g_dynamic_blend)
+        n += 3;
     return n;
 }
 
@@ -3465,6 +3550,11 @@ static const VkDynamicState *dynamic_states(VkDynamicState *buf)
         buf[n++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
     if (g_depth_clamp)
         buf[n++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
+    if (g_dynamic_blend) {
+        buf[n++] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT;
+        buf[n++] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT;
+        buf[n++] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT;
+    }
     return buf;
 }
 
@@ -3475,12 +3565,12 @@ static VkPrimitiveTopology class_topology(uint32_t topology_class)
                                  : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 }
 
-static VkPipeline build_pipeline(Pipeline *pl, uint32_t fill, bool clamp,
+static VkPipeline build_pipeline(const Program *p,
+                                 const MimeGpuPipelineDesc *d,
+                                 uint32_t fill, bool clamp,
                                  bool zero_to_one, bool draw_uniforms,
                                  bool robust_vertex)
 {
-    const MimeGpuPipelineDesc *d = &pl->desc;
-    Program *p = pl->program;
     VkSpecializationMapEntry spec_entries[MIME_GPU_MAX_ATTRIBS];
     uint32_t spec_data[MIME_GPU_MAX_ATTRIBS];
     uint32_t spec_count = 0;
@@ -3646,30 +3736,39 @@ static VkPipeline build_pipeline(Pipeline *pl, uint32_t fill, bool clamp,
     return pipeline;
 }
 
-static void pipeline_drop(Channel *c, Pipeline *pl)
+static PipelineBase *pipeline_base(Program *p, const MimeGpuPipelineDesc *d)
 {
-    for (int i = 0; i < PIPELINE_VARIANTS; i++)
-        if (pl->variants[i])
-            defer(c, (Garbage){.pipeline = pl->variants[i]});
-    memset(pl, 0, sizeof(*pl));
+  MimeGpuPipelineDesc key = *d;
+  for (int i = 0; g_dynamic_blend && i < MIME_GPU_MAX_COLORS; i++) {
+    key.color[i] = (MimeGpuColorTarget){
+      .format = d->color[i].format, .logic_op = d->color[i].logic_op
+    };
+  }
+  for (PipelineBase *b = p->bases; b; b = b->next)
+    if (!memcmp(&b->desc, &key, sizeof(key)))
+      return b;
+
+  PipelineBase *b = calloc(1, sizeof(*b));
+  b->desc = key;
+  b->next = p->bases;
+  p->bases = b;
+  /* prebuilds the most common pipeline variant. */
+  b->variants[0] = build_pipeline(p, &b->desc, 0, false, false, false, false);
+  return b;
 }
 
 static void pipeline_create(Channel *c, const MimeGpuPipelineCreate *pc)
 {
-    Pipeline *pl = SLOT(c, pipelines, pc->id);
-    if (c->st.pipeline_id == pc->id) {
-        c->st.pipeline_id = 0;
-        c->st.bound = VK_NULL_HANDLE;
-    }
-    pipeline_drop(c, pl);
-    Program *p = program_ready(c, pc->desc.program);
-    if (!p)
-        return;
-    pl->desc = pc->desc;
-    pl->program = p;
-    pl->valid = true;
-    /* prebuilds the most common pipeline variant. */
-    pl->variants[0] = build_pipeline(pl, 0, false, false, false, false);
+  Pipeline *pl = SLOT(c, pipelines, pc->id);
+  if (c->st.pipeline_id == pc->id) {
+    c->st.pipeline_id = 0;
+    c->st.bound = VK_NULL_HANDLE;
+  }
+  *pl = (Pipeline){};
+  Program *p = program_ready(c, pc->desc.program);
+  if (!p)
+    return;
+  *pl = (Pipeline){true, pc->desc, p, pipeline_base(p, &pc->desc)};
 }
 
 static VkPipeline pipeline_variant(Pipeline *pl, uint32_t fill, bool clamp,
@@ -3682,16 +3781,20 @@ static VkPipeline pipeline_variant(Pipeline *pl, uint32_t fill, bool clamp,
   robust_vertex = robust_vertex && g_pipeline_robustness;
   uint32_t i = (clamp ? 1 : 0) | (fill ? 2 : 0) | (zero_to_one ? 4 : 0) |
                (draw_uniforms ? 8 : 0) | (robust_vertex ? 16 : 0);
-  if (!pl->variants[i] && pl->program)
-    pl->variants[i] = build_pipeline(pl, fill, clamp, zero_to_one,
-                                     draw_uniforms, robust_vertex);
-  return pl->variants[i];
+  PipelineBase *b = pl->base;
+  if (!b->variants[i])
+    b->variants[i] = build_pipeline(pl->program, &b->desc, fill, clamp,
+                                    zero_to_one, draw_uniforms,
+                                    robust_vertex);
+  return b->variants[i];
 }
 
 static VkFilter filter(uint8_t f)
 {
     return f ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
 }
+
+static void drop_sets(Channel *c);
 
 static void sampler_create(Channel *c, const MimeGpuSamplerCreate *s)
 {
@@ -3700,6 +3803,7 @@ static void sampler_create(Channel *c, const MimeGpuSamplerCreate *s)
         /* descriptor sets in flight may name it. */
         commit(c, 0);
         wait_value(c, c->submitted);
+        drop_sets(c);
         g_vk.fn.vkDestroySampler(g_vk.device, *slotp, nullptr);
         *slotp = VK_NULL_HANDLE;
     }
@@ -3767,7 +3871,7 @@ static void surface_config(Channel *c, const MimeGpuSurfaceConfig *sc)
             return;
         }
         s->color.swizzle = 0x05040302;
-        s->color.sampled = sampled_view(&s->color);
+        make_sampled_view(&s->color);
         uint32_t ds = sc->depth_format && sc->stencil_format ?
                         (sc->depth_format == 255 && sc->stencil_format == 255 ?
                            255 : PIXEL_D32S8) :
@@ -4084,6 +4188,7 @@ static void end_rendering(Channel *c)
     scopes_suspend(c);
     g_vk.fn.vkCmdEndRendering(cbuf(c));
     c->rendering = false;
+    c->st.images_ready = nullptr;
     preserve_attachments(c);
 }
 
@@ -4123,43 +4228,113 @@ static void pass_begin(Channel *c, const MimeGpuPass *p)
 
 /* ---------------------------------------------------------------- state */
 
+static VkDescriptorPool take_pool(Channel *c)
+{
+  if (c->spare_count)
+    return c->spare_pools[--c->spare_count];
+
+  static const VkDescriptorPoolSize sizes[] = {
+    {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, SETS_PER_POOL * 4},
+    {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, SETS_PER_POOL * 4},
+    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SETS_PER_POOL * 16},
+    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS_PER_POOL * 4},
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, SETS_PER_POOL * 4},
+    {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, SETS_PER_POOL * 4},
+    {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, SETS_PER_POOL * 4}
+  };
+  VkDescriptorPoolCreateInfo info = {
+    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+    .maxSets = SETS_PER_POOL,
+    .poolSizeCount = sizeof(sizes) / sizeof(sizes[0]),
+    .pPoolSizes = sizes
+  };
+  VkDescriptorPool pool;
+  if (g_vk.fn.vkCreateDescriptorPool(g_vk.device, &info, nullptr, &pool) !=
+      VK_SUCCESS)
+    return VK_NULL_HANDLE;
+  return pool;
+}
+
+static VkDescriptorSet pool_set(VkDescriptorPool pool,
+                                VkDescriptorSetLayout layout)
+{
+  VkDescriptorSetAllocateInfo info = {
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1, &layout
+  };
+  VkDescriptorSet set;
+  if (g_vk.fn.vkAllocateDescriptorSets(g_vk.device, &info, &set) != VK_SUCCESS)
+    return VK_NULL_HANDLE;
+  return set;
+}
+
 static VkDescriptorSet allocate_set(Channel *c, VkDescriptorSetLayout layout)
 {
-    Batch *b = batch(c);
-    for (int attempt = 0; attempt < 2; attempt++) {
-        if (b->pool_count) {
-            VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
-                                              b->pools[b->pool_count - 1], 1, &layout};
-            VkDescriptorSet set;
-            if (g_vk.fn.vkAllocateDescriptorSets(g_vk.device, &ai, &set) == VK_SUCCESS)
-                return set;
-        }
-        if (b->pool_count == 16) {
-            /* submits the batch and starts another when descriptor capacity is exhausted. */
-            commit(c, 0);
-            b = batch(c);
-        }
-        VkDescriptorPool pool = VK_NULL_HANDLE;
-        if (c->spare_count) {
-            pool = c->spare_pools[--c->spare_count];
-        } else {
-            VkDescriptorPoolSize sizes[] = {
-                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, SETS_PER_POOL * 4},
-                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, SETS_PER_POOL * 4},
-                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SETS_PER_POOL * 16},
-                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS_PER_POOL * 4},
-                {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, SETS_PER_POOL * 4},
-                {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, SETS_PER_POOL * 4},
-                {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, SETS_PER_POOL * 4},
-            };
-            VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, SETS_PER_POOL, 7,
-                                             sizes};
-            if (g_vk.fn.vkCreateDescriptorPool(g_vk.device, &pi, nullptr, &pool) != VK_SUCCESS)
-                return VK_NULL_HANDLE;
-        }
-        b->pools[b->pool_count++] = pool;
+  Batch *b = batch(c);
+  for (int attempt = 0; attempt < 2; attempt++) {
+    VkDescriptorSet set = b->pool_count ?
+      pool_set(b->pools[b->pool_count - 1], layout) : VK_NULL_HANDLE;
+    if (set)
+      return set;
+    if (b->pool_count == 16) {
+      /* submits the batch and starts another when descriptor capacity is exhausted. */
+      commit(c, 0);
+      b = batch(c);
     }
-    return VK_NULL_HANDLE;
+    VkDescriptorPool pool = take_pool(c);
+    if (!pool)
+      return VK_NULL_HANDLE;
+    b->pools[b->pool_count++] = pool;
+  }
+  return VK_NULL_HANDLE;
+}
+
+/* The open batch can still use the sets, so their pools go after it. */
+static void drop_sets(Channel *c)
+{
+  SetCache *k = &c->sets;
+  for (uint32_t i = 0; i < k->pool_count; i++)
+    defer(c, (Garbage){.pool = k->pools[i]});
+  k->pool_count = 0;
+  k->count = 0;
+  memset(k->slots, 0, sizeof(k->slots));
+}
+
+static VkDescriptorSet cache_set(Channel *c, VkDescriptorSetLayout layout)
+{
+  SetCache *k = &c->sets;
+  if (!k->entries)
+    k->entries = malloc(SET_SLOTS * sizeof(*k->entries));
+  if (k->count == SET_SLOTS)
+    drop_sets(c);
+  for (int attempt = 0; attempt < 2; attempt++) {
+    VkDescriptorSet set = k->pool_count ?
+      pool_set(k->pools[k->pool_count - 1], layout) : VK_NULL_HANDLE;
+    if (set)
+      return set;
+    if (k->pool_count == sizeof(k->pools) / sizeof(k->pools[0]))
+      drop_sets(c);
+    VkDescriptorPool pool = take_pool(c);
+    if (!pool)
+      return VK_NULL_HANDLE;
+    k->pools[k->pool_count++] = pool;
+  }
+  return VK_NULL_HANDLE;
+}
+
+/* The slot of a key, which is empty if no set has it. */
+static uint32_t *find_set(SetCache *k, const uint64_t *key, uint32_t words)
+{
+  uint64_t hash = 0;
+  for (uint32_t i = 0; i < words; i++) {
+    hash = (hash ^ key[i]) * 0x9E3779B97F4A7C15ull;
+    hash ^= hash >> 32;
+  }
+  const uint32_t mask = sizeof(k->slots) / sizeof(k->slots[0]) - 1;
+  for (uint32_t i = (uint32_t)hash & mask;; i = (i + 1) & mask) {
+    if (!k->slots[i] || !memcmp(k->entries[k->slots[i] - 1].key, key,
+                                words * sizeof(*key)))
+      return &k->slots[i];
+  }
 }
 
 /* the texel buffers a sampler or an image of buffer type reads when nothing is bound: zeros. */
@@ -4208,9 +4383,47 @@ static VkPipelineStageFlags2 shader_stage_mask(const Program *p,
   return s ? s : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 }
 
+/* No layout changes while rendering is open, so textures that can be read
+ * once stay so until the bindings change. */
+static bool images_ready(Channel *c, const Program *p)
+{
+  if (!c->rendering || !p->samples_only || c->st.set_has_general)
+    return false;
+  if (c->st.images_ready == p &&
+      !(c->st.dirty & (DIRTY_TEXTURES | DIRTY_SET)))
+    return true;
+
+  for (uint32_t i = 0; i < p->binding_count; i++) {
+    const MimeShaderBinding *m = &p->bindings[i];
+    if (m->kind != MIME_SHADER_TEXTURE)
+      continue;
+    VkPipelineStageFlags2 stages = shader_stage_mask(p, m->stages);
+    int stage = (int)(m->binding - 16) / MIME_GPU_MAX_TEXTURES;
+    for (uint32_t e = 0; e < m->count; e++) {
+      uint32_t unit = m->slot + e;
+      if (unit >= MIME_GPU_MAX_TEXTURES)
+        break;
+      const Binding *b = &c->st.tex[stage][unit];
+      Texture *t = b->id ? texture_of(c, b->id, b->surface, false) : nullptr;
+      if (!t || !t->sampled)
+        continue;
+      if (t->img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+          (t->img->write_stage && (t->img->read_stages & stages) != stages))
+        return false;
+    }
+  }
+  c->st.images_ready = p;
+  return true;
+}
+
 static void prepare_images(Channel *c, Program *p, bool for_graphics,
                            ImageState **feedback, uint32_t *feedback_count)
 {
+  if (for_graphics && images_ready(c, p)) {
+    *feedback_count = 0;
+    return;
+  }
+
   ImageState *att_imgs[ATTACHMENTS + MIME_GPU_MAX_COLORS];
   uint32_t att_count = 0;
   if (for_graphics && c->pass_live) {
@@ -4377,12 +4590,101 @@ static void prepare_images(Channel *c, Program *p, bool for_graphics,
     *feedback_count = fb_count;
 }
 
-/* binds textures and named blocks; loose uniforms use a dynamic offset. */
-static bool write_set(Channel *c, Program *p, VkBuffer storage)
+/* The stage that uses the block holds its buffer. Both share the slot. */
+static VkBuffer block_buffer(Channel *c, const MimeShaderBinding *m,
+                             uint32_t *stages, uint64_t *offset,
+                             uint64_t *range)
 {
-    VkDescriptorSet set = allocate_set(c, p->set_layout);
-    if (!set)
-        return false;
+  uint32_t index = m->binding - 1;
+  /* the stages after the vertex one read the buffer the vertex stage has. */
+  *stages = (m->stages & 3) | ((m->stages & ~3u) ? 1u : 0);
+  *range = m->bytes ? m->bytes : 16;
+  for (int s = 0; s < MIME_GPU_STAGES; s++) {
+    if (!(*stages & (1u << s)) ||
+        !(c->st.uniform_buffer_mask[s] & (1u << index)))
+      continue;
+    VkBuffer buffer = heap(c, &c->st.uniform_buffers[s][index], *range, offset);
+    if (buffer)
+      return buffer;
+    break;
+  }
+  /* nothing bound reads zeros of the ring's start, as Metal would read nothing defined. */
+  *offset = 0;
+  return c->uniforms;
+}
+
+static void place_blocks(Channel *c, const Program *p)
+{
+  for (uint32_t i = 0; p->dynamic_blocks && i < p->binding_count; i++) {
+    const MimeShaderBinding *m = &p->bindings[i];
+    if (m->kind != MIME_SHADER_BLOCK || m->binding > p->dynamic_blocks)
+      continue;
+    uint64_t offset, range;
+    uint32_t index = m->binding - 1;
+    c->st.dynamic[index].buffer =
+      block_buffer(c, m, &c->st.dynamic[index].stages, &offset, &range);
+    c->st.dynamic[index].range = (uint32_t)range;
+    c->st.offsets[index + 1] = (uint32_t)offset;
+  }
+}
+
+static VkDescriptorImageInfo texture_info(Channel *c,
+                                          const MimeShaderBinding *m,
+                                          uint32_t e, uint64_t *serial)
+{
+  int stage = (int)(m->binding - 16) / MIME_GPU_MAX_TEXTURES;
+  uint32_t unit = m->slot + e;
+  const Binding *b = unit < MIME_GPU_MAX_TEXTURES ? &c->st.tex[stage][unit] :
+                                                    nullptr;
+  Texture *t = b && b->id ? texture_of(c, b->id, b->surface, false) : nullptr;
+  VkSampler sampler = b && b->sampler < c->samplers_cap &&
+                      c->samplers[b->sampler] ? c->samplers[b->sampler] :
+                                                g_default_sampler;
+  if (!t || !t->sampled)
+    t = dummy_for(m->gl_type);
+  bool general = t->img && t->img->layout == VK_IMAGE_LAYOUT_GENERAL;
+  *serial = t->serial;
+  return (VkDescriptorImageInfo){
+    sampler, t->sampled,
+    general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+  };
+}
+
+/* All that the set of a program holds, or nothing if it does not fit. */
+static uint32_t set_key(Channel *c, const Program *p, uint64_t *key,
+                        bool *any_general)
+{
+  uint32_t n = 0;
+  key[n++] = p->serial;
+  *any_general = false;
+  for (uint32_t i = 0; i < p->binding_count; i++) {
+    const MimeShaderBinding *m = &p->bindings[i];
+    uint32_t count = m->kind == MIME_SHADER_TEXTURE ? m->count * 2 : 1;
+    if (count > SET_KEY_WORDS - n)
+      return 0;
+    if (m->kind == MIME_SHADER_UNIFORMS) {
+      key[n++] = c->st.uniform_range;
+      continue;
+    }
+    if (m->kind == MIME_SHADER_BLOCK) {
+      key[n++] = (uint64_t)c->st.dynamic[m->binding - 1].buffer;
+      continue;
+    }
+    for (uint32_t e = 0; e < m->count; e++) {
+      uint64_t serial;
+      VkDescriptorImageInfo info = texture_info(c, m, e, &serial);
+      bool general = info.imageLayout == VK_IMAGE_LAYOUT_GENERAL;
+      *any_general |= general;
+      key[n++] = (uint64_t)info.sampler;
+      key[n++] = serial << 1 | general;
+    }
+  }
+  return n;
+}
+
+static void write_set(Channel *c, Program *p, VkDescriptorSet set,
+                      VkBuffer storage)
+{
     VkWriteDescriptorSet writes[1 + MIME_GPU_MAX_UNIFORM_BLOCKS + MIME_GPU_STAGES * MIME_GPU_MAX_TEXTURES +
                                 MIME_GPU_MAX_STORAGE_BLOCKS + MIME_GPU_MAX_IMAGES + MIME_GPU_MAX_COUNTER_BUFFERS];
     VkDescriptorBufferInfo buffers[1 + MIME_GPU_MAX_UNIFORM_BLOCKS + MIME_GPU_MAX_STORAGE_BLOCKS +
@@ -4473,58 +4775,69 @@ static bool write_set(Channel *c, Program *p, VkBuffer storage)
             };
             w->pBufferInfo = &buffers[nb++];
         } else if (m->kind == MIME_SHADER_BLOCK) {
-            w->descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            /* the stage that uses the block holds its buffer; both stages share the slot. */
             uint32_t index = m->binding - 1;
-            const MimeGpuMem *mem = nullptr;
-            /* the stages after the vertex one read the buffer the vertex stage has. */
-            uint32_t stages = (m->stages & 3) | ((m->stages & ~3u) ? 1u : 0);
-            for (int s = 0; s < MIME_GPU_STAGES && !mem; s++)
-                if ((stages & (1u << s)) && (c->st.uniform_buffer_mask[s] & (1u << index)))
-                    mem = &c->st.uniform_buffers[s][index];
-            uint64_t off = 0, range = m->bytes ? m->bytes : 16;
-            VkBuffer buf = mem ? heap(c, mem, range, &off) : VK_NULL_HANDLE;
-            if (!buf) {
-                /* nothing bound reads zeros of the ring's start, as Metal would read nothing defined. */
-                buf = c->uniforms;
-                off = 0;
+            bool dynamic = index < p->dynamic_blocks;
+            w->descriptorType = dynamic ?
+              VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC :
+              VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            VkDescriptorBufferInfo *info = &buffers[nb++];
+            if (dynamic) {
+              *info = (VkDescriptorBufferInfo){
+                c->st.dynamic[index].buffer, 0, c->st.dynamic[index].range
+              };
             }
-            if (index < p->dynamic_blocks) {
-              c->st.dynamic[index].buffer = buf;
-              c->st.dynamic[index].stages = stages;
-              c->st.dynamic[index].range = (uint32_t)range;
-              c->st.offsets[index + 1] = (uint32_t)off;
-              w->descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-              off = 0;
+            else {
+              uint32_t stages;
+              info->buffer = block_buffer(c, m, &stages, &info->offset,
+                                          &info->range);
             }
-            buffers[nb] = (VkDescriptorBufferInfo){buf, off, range};
-            w->pBufferInfo = &buffers[nb++];
+            w->pBufferInfo = info;
         } else {
             w->descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             w->pImageInfo = &images[ni];
-            int stage = (m->binding - 16) / MIME_GPU_MAX_TEXTURES;
             for (uint32_t e = 0; e < m->count; e++) {
-                uint32_t unit = m->slot + e;
-                Binding *b = unit < MIME_GPU_MAX_TEXTURES ? &c->st.tex[stage][unit] : nullptr;
-                Texture *t = b && b->id ? texture_of(c, b->id, b->surface, false) : nullptr;
-                VkSampler smp = b && b->sampler < c->samplers_cap && c->samplers[b->sampler] ? c->samplers[b->sampler]
-                                                                                            : g_default_sampler;
-                if (!t || !t->sampled)
-                    t = dummy_for(m->gl_type);
-                VkImageLayout layout = t->img ? t->img->layout :
-                                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                if (layout != VK_IMAGE_LAYOUT_GENERAL)
-                  layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                else
-                  any_general = true;
-                images[ni++] = (VkDescriptorImageInfo){smp, t->sampled, layout};
+              uint64_t serial;
+              images[ni] = texture_info(c, m, e, &serial);
+              any_general |= images[ni++].imageLayout ==
+                             VK_IMAGE_LAYOUT_GENERAL;
             }
         }
     }
     g_vk.fn.vkUpdateDescriptorSets(g_vk.device, nw, writes, 0, nullptr);
     c->st.set = set;
     c->st.set_has_general = any_general;
-    return true;
+}
+
+/* binds textures and named blocks; loose uniforms use a dynamic offset. */
+static bool place_set(Channel *c, Program *p, VkBuffer storage)
+{
+  place_blocks(c, p);
+  uint64_t key[SET_KEY_WORDS];
+  bool general;
+  uint32_t words = p->samples_only ? set_key(c, p, key, &general) : 0;
+  SetCache *k = &c->sets;
+  if (words) {
+    uint32_t at = *find_set(k, key, words);
+    if (at) {
+      c->st.set = k->entries[at - 1].set;
+      c->st.set_has_general = general;
+      return true;
+    }
+  }
+
+  VkDescriptorSet set = words ? cache_set(c, p->set_layout) :
+                                allocate_set(c, p->set_layout);
+  if (!set)
+    return false;
+  write_set(c, p, set, storage);
+  if (words) {
+    SetEntry *e = &k->entries[k->count];
+    uint32_t *slot = find_set(k, key, words);
+    e->set = set;
+    memcpy(e->key, key, words * sizeof(*key));
+    *slot = ++k->count;
+  }
+  return true;
 }
 
 static bool place_uniforms(Channel *c, Program *p)
@@ -4570,7 +4883,7 @@ static bool place_resources(Channel *c, Program *p, VkBuffer storage)
 
     if ((c->st.dirty & (DIRTY_SET | DIRTY_TEXTURES)) ||
         c->st.program != p || !c->st.set) {
-      if (!write_set(c, p, storage))
+      if (!place_set(c, p, storage))
         return false;
       c->st.program = p;
       c->st.dirty &= ~(DIRTY_SET | DIRTY_TEXTURES);
@@ -4594,6 +4907,132 @@ static void bind_resources(Channel *c, VkCommandBuffer cb, Program *p,
   const uint32_t *offsets = c->st.offsets + !p->uniform_size;
   g_vk.fn.vkCmdBindDescriptorSets(cb, point, p->layout, 0, 1, &c->st.set,
                                   count, offsets);
+}
+
+static void set_depth(Channel *c, VkCommandBuffer cb)
+{
+  const MimeGpuDepthStencilCreate *ds = &c->st.depth;
+  RecordedState *r = &c->st.recorded;
+  bool has_depth = c->st.has_depth && c->pass_depth != VK_FORMAT_UNDEFINED;
+  bool write = has_depth && ds->depth_write;
+  bool stencil = c->st.has_depth && c->pass_stencil != VK_FORMAT_UNDEFINED &&
+                 ds->stencil;
+  uint8_t func = c->st.has_depth ? ds->depth_func : VK_COMPARE_OP_ALWAYS;
+  if (!r->depth || r->depth_test != has_depth)
+    g_vk.fn.vkCmdSetDepthTestEnable(cb, has_depth);
+  if (!r->depth || r->depth_write != write)
+    g_vk.fn.vkCmdSetDepthWriteEnable(cb, write);
+  if (!r->depth || r->depth_func != func)
+    g_vk.fn.vkCmdSetDepthCompareOp(cb, (VkCompareOp)func);
+  if (!r->depth || r->stencil_test != stencil)
+    g_vk.fn.vkCmdSetStencilTestEnable(cb, stencil);
+  r->depth = true;
+  r->depth_test = has_depth;
+  r->depth_write = write;
+  r->depth_func = func;
+  r->stencil_test = stencil;
+  if (!stencil)
+    return;
+
+  const MimeGpuStencilFace *faces[2] = {&ds->front, &ds->back};
+  const uint32_t refs[2] = {c->st.front_ref, c->st.back_ref};
+  for (int f = 0; f < 2; f++) {
+    VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT :
+                                  VK_STENCIL_FACE_FRONT_BIT;
+    const MimeGpuStencilFace *s = faces[f], *old = &r->faces[f];
+    if (!r->stencil || s->func != old->func || s->fail != old->fail ||
+        s->depth_fail != old->depth_fail || s->pass != old->pass)
+      g_vk.fn.vkCmdSetStencilOp(cb, face, (VkStencilOp)s->fail,
+                                (VkStencilOp)s->pass,
+                                (VkStencilOp)s->depth_fail,
+                                (VkCompareOp)s->func);
+    if (!r->stencil || s->read_mask != old->read_mask)
+      g_vk.fn.vkCmdSetStencilCompareMask(cb, face, s->read_mask);
+    if (!r->stencil || s->write_mask != old->write_mask)
+      g_vk.fn.vkCmdSetStencilWriteMask(cb, face, s->write_mask);
+    if (!r->stencil || refs[f] != r->refs[f])
+      g_vk.fn.vkCmdSetStencilReference(cb, face, refs[f]);
+    r->faces[f] = *s;
+    r->refs[f] = refs[f];
+  }
+  r->stencil = true;
+}
+
+static void set_blend(Channel *c, VkCommandBuffer cb,
+                      const MimeGpuPipelineDesc *d)
+{
+  enum { ENABLE = 1, EQUATION = 2, MASK = 4 };
+  RecordedState *r = &c->st.recorded;
+  uint32_t first = MIME_GPU_MAX_COLORS, end = 0, changed = 0;
+  for (uint32_t i = 0; i < MIME_GPU_MAX_COLORS; i++) {
+    const MimeGpuColorTarget *t = &d->color[i];
+    MimeGpuColorTarget *old = &r->color[i];
+    uint32_t diff = r->blend ? 0 : ENABLE | EQUATION | MASK;
+    if (t->blend != old->blend)
+      diff |= ENABLE;
+    if (t->write_mask != old->write_mask)
+      diff |= MASK;
+    if (t->blend &&
+        (t->rgb_op != old->rgb_op || t->alpha_op != old->alpha_op ||
+         t->src_rgb != old->src_rgb || t->dst_rgb != old->dst_rgb ||
+         t->src_alpha != old->src_alpha || t->dst_alpha != old->dst_alpha))
+      diff |= EQUATION;
+    if (!diff)
+      continue;
+    /* The equation of a target that does not blend can stay as it is. */
+    if (diff & EQUATION)
+      *old = *t;
+    old->blend = t->blend;
+    old->write_mask = t->write_mask;
+    first = MIME_MIN(first, i);
+    end = i + 1;
+    changed |= diff;
+  }
+  r->blend = true;
+  if (!changed)
+    return;
+
+  VkBool32 on[MIME_GPU_MAX_COLORS];
+  VkColorBlendEquationEXT equation[MIME_GPU_MAX_COLORS];
+  VkColorComponentFlags mask[MIME_GPU_MAX_COLORS];
+  for (uint32_t i = first; i < end; i++) {
+    const MimeGpuColorTarget *t = &r->color[i];
+    on[i] = t->blend != 0;
+    mask[i] = write_mask(t->write_mask);
+    equation[i] = (VkColorBlendEquationEXT){
+      blend_factor(t->src_rgb), blend_factor(t->dst_rgb),
+      (VkBlendOp)t->rgb_op, blend_factor(t->src_alpha),
+      blend_factor(t->dst_alpha), (VkBlendOp)t->alpha_op
+    };
+  }
+  if (changed & ENABLE)
+    g_vk.fn.vkCmdSetColorBlendEnableEXT(cb, first, end - first, on + first);
+  if (changed & EQUATION)
+    g_vk.fn.vkCmdSetColorBlendEquationEXT(cb, first, end - first,
+                                          equation + first);
+  if (changed & MASK)
+    g_vk.fn.vkCmdSetColorWriteMaskEXT(cb, first, end - first, mask + first);
+}
+
+static void bind_vertices(Channel *c, VkCommandBuffer cb)
+{
+  uint32_t dirty = c->st.vb_dirty & c->st.vb_mask;
+  c->st.vb_dirty = 0;
+  while (dirty) {
+    VkBuffer buffers[MIME_GPU_MAX_ATTRIBS];
+    VkDeviceSize offsets[MIME_GPU_MAX_ATTRIBS];
+    uint32_t first = (uint32_t)__builtin_ctz(dirty), n = 0;
+    for (uint32_t i = first;
+         i < MIME_GPU_MAX_ATTRIBS && (dirty & (1u << i)); i++) {
+      dirty &= ~(1u << i);
+      buffers[n] = geometry_buffer(c, &c->st.vb[i], 0, &offsets[n]);
+      if (!buffers[n])
+        break;
+      n++;
+    }
+    if (n)
+      g_vk.fn.vkCmdBindVertexBuffers(cb, first, n, buffers, offsets);
+  }
 }
 
 static bool flush_state(Channel *c)
@@ -4626,26 +5065,10 @@ static bool flush_state(Channel *c)
         d |= DIRTY_BIND;
     }
     xfb_enter(c);
-    if (d & (DIRTY_DEPTH | DIRTY_PIPELINE)) {
-        const MimeGpuDepthStencilCreate *ds = &c->st.depth;
-        bool has_depth = c->pass_depth != VK_FORMAT_UNDEFINED, has_stencil = c->pass_stencil != VK_FORMAT_UNDEFINED;
-        g_vk.fn.vkCmdSetDepthTestEnable(cb, has_depth && c->st.has_depth);
-        g_vk.fn.vkCmdSetDepthWriteEnable(cb, has_depth && c->st.has_depth && ds->depth_write);
-        g_vk.fn.vkCmdSetDepthCompareOp(cb, c->st.has_depth ? (VkCompareOp)ds->depth_func : VK_COMPARE_OP_ALWAYS);
-        bool stencil = has_stencil && c->st.has_depth && ds->stencil;
-        g_vk.fn.vkCmdSetStencilTestEnable(cb, stencil);
-        const MimeGpuStencilFace *faces[2] = {&ds->front, &ds->back};
-        for (int f = 0; f < 2; f++) {
-            VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
-            const MimeGpuStencilFace *s = faces[f];
-            g_vk.fn.vkCmdSetStencilOp(cb, face, (VkStencilOp)s->fail, (VkStencilOp)s->pass, (VkStencilOp)s->depth_fail,
-                                      stencil ? (VkCompareOp)s->func : VK_COMPARE_OP_ALWAYS);
-            g_vk.fn.vkCmdSetStencilCompareMask(cb, face, s->read_mask);
-            g_vk.fn.vkCmdSetStencilWriteMask(cb, face, stencil ? s->write_mask : 0);
-        }
-        g_vk.fn.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, c->st.front_ref);
-        g_vk.fn.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, c->st.back_ref);
-    }
+    if (d & (DIRTY_DEPTH | DIRTY_PIPELINE))
+      set_depth(c, cb);
+    if (g_dynamic_blend && (d & DIRTY_PIPELINE))
+      set_blend(c, cb, &pl->desc);
     if (d & DIRTY_RASTER) {
         const MimeGpuSetRaster *r = &c->st.raster;
         g_vk.fn.vkCmdSetCullMode(cb, (VkCullModeFlags)r->cull);
@@ -4693,17 +5116,8 @@ static bool flush_state(Channel *c)
     }
     if (d & DIRTY_BLEND)
         g_vk.fn.vkCmdSetBlendConstants(cb, c->st.blend);
-    if (d & DIRTY_VB) {
-        for (uint32_t m = c->st.vb_mask, i; m; m &= m - 1) {
-            i = (uint32_t)__builtin_ctz(m);
-            uint64_t off;
-            VkBuffer buf = geometry_buffer(c, &c->st.vb[i], 0, &off);
-            if (buf) {
-                VkDeviceSize o = off;
-                g_vk.fn.vkCmdBindVertexBuffers(cb, i, 1, &buf, &o);
-            }
-        }
-    }
+    if (d & DIRTY_VB)
+      bind_vertices(c, cb);
     if (d & (DIRTY_BIND | DIRTY_UNIFORMS))
       bind_resources(c, cb, pl->program, VK_PIPELINE_BIND_POINT_GRAPHICS);
     c->st.dirty = 0;
@@ -4894,6 +5308,8 @@ static void clear(Channel *c, const MimeGpuClear *cl)
     g_vk.fn.vkCmdPushConstants(cb, c->clear_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                sizeof(push), push);
     g_vk.fn.vkCmdDraw(cb, 3, 1, 0, 0);
+    c->st.recorded = (RecordedState){};
+    c->st.vb_dirty = UINT32_MAX;
     c->st.dirty |= DIRTY_STATE | DIRTY_BIND;
 }
 
@@ -5302,13 +5718,38 @@ static bool triangle_indices(Channel *c, const MimeGpuCmd *cmd,
   return true;
 }
 
+/* A run too short for one of its draws is too short for the next ones. */
+static bool long_run(Channel *c, const MimeGpuCmd *first, uint32_t draws,
+                     bool uniforms, uint32_t available)
+{
+  const uint8_t *at = (const uint8_t *)first;
+  if (at >= c->unmixed && at < c->unmixed_end)
+    return false;
+
+  c->unmixed = at;
+  const uint8_t *end = at + available;
+  while (draws && (size_t)(end - at) >= sizeof(MimeGpuCmd)) {
+    const MimeGpuCmd *cmd = (const MimeGpuCmd *)at;
+    if (cmd->op == MIME_GPU_DRAW || cmd->op == MIME_GPU_DRAW_INDEXED)
+      draws--;
+    else if (cmd->op != MIME_GPU_SET_UNIFORMS || !uniforms)
+      break;
+    if (cmd->size < sizeof(MimeGpuCmd) || cmd->size > end - at)
+      break;
+    at += cmd->size;
+  }
+  c->unmixed_end = draws ? at : c->unmixed;
+  return !draws;
+}
+
 static uint32_t mixed_draws(Channel *c, const MimeGpuCmd *first,
                             const DrawGroup *group, uint32_t available)
 {
   enum { minimum = 16, capacity = 256, words = 4096 };
   if (available < minimum * sizeof(MimeGpuDraw) || g_indirect < minimum ||
       c->active_query_count || c->xfb.requested ||
-      !c->pass_live || !c->st.pipeline_id)
+      !c->pass_live || !c->st.pipeline_id ||
+      !long_run(c, first, minimum, group->stride != 0, available))
     return 0;
   Program *p = c->pipelines[c->st.pipeline_id].program;
   if (!p || p->max_draws < minimum || p->has_tess || p->has_geometry ||
@@ -5989,6 +6430,7 @@ static void cache_geometry(Channel *c, const MimeGpuBufferRange *cmd)
   uint32_t slot = cmd->mem.cache_id % GEOMETRY_SLOTS;
   c->cached[slot] = (CachedRange){cmd->mem, start, cmd->size};
   c->geometry_head = start + ((cmd->size + 15) & ~15ull);
+  c->st.vb_dirty = UINT32_MAX;
   c->st.dirty |= DIRTY_VB;
 }
 
@@ -7066,6 +7508,7 @@ static uint32_t execute(Channel *c, const MimeGpuCmd *cmd, uint32_t available)
         if (v->slot < MIME_GPU_MAX_ATTRIBS) {
             c->st.vb[v->slot] = v->mem;
             c->st.vb_mask |= 1u << v->slot;
+            c->st.vb_dirty |= 1u << v->slot;
             c->st.dirty |= DIRTY_VB;
         }
         break;
@@ -7409,7 +7852,7 @@ static void init_dummies(Channel *c)
                              true))
             continue;
         g_dummy[t].swizzle = 0x05040302;
-        g_dummy[t].sampled = sampled_view(&g_dummy[t]);
+        make_sampled_view(&g_dummy[t]);
         if (t != TEXTURE_2D_MS) {
           transition_image(c, g_dummy[t].img,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -7667,10 +8110,6 @@ void mime_gpu_close(uint64_t channel)
 
     for (uint32_t i = 0; i < c->textures_cap; i++)
         texture_free(nullptr, &c->textures[i]);
-    for (uint32_t i = 0; i < c->pipelines_cap; i++)
-        for (int k = 0; k < PIPELINE_VARIANTS; k++)
-            if (c->pipelines[i].variants[k])
-                g_vk.fn.vkDestroyPipeline(g_vk.device, c->pipelines[i].variants[k], nullptr);
     for (uint32_t i = 0; i < c->programs_cap; i++)
         if (c->programs[i])
             program_free(c->programs[i]);
@@ -7682,6 +8121,8 @@ void mime_gpu_close(uint64_t channel)
             g_vk.fn.vkDestroyPipeline(g_vk.device, c->clear_pipelines[i], nullptr);
     if (c->clear_layout)
         g_vk.fn.vkDestroyPipelineLayout(g_vk.device, c->clear_layout, nullptr);
+    drop_sets(c);
+    free(c->sets.entries);
     for (uint32_t i = 0; i < c->garbage_count; i++)
         destroy_garbage(&c->garbage[i]);
     for (int i = 0; i < MAX_BATCHES; i++)
