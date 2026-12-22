@@ -10,10 +10,25 @@
 typedef uint64_t __attribute__((may_alias, aligned(1))) u64u;
 typedef uint32_t __attribute__((may_alias, aligned(1))) u32u;
 
+#if defined(__SSE2__) && !defined(MIME_KERNEL) && !defined(MIME_KERNEL_LAYOUT)
+#define VECTOR_COPY
+typedef uint64_t __attribute__((vector_size(16), may_alias, aligned(1))) v16u;
+#endif
+
 void *memcpy(void *dst, const void *src, size_t n)
 {
     uint8_t *d = dst;
     const uint8_t *s = src;
+#ifdef VECTOR_COPY
+    /* memmove comes here with a source that the copy itself runs into. */
+    if (n >= 16 && n < 1024) {
+      v16u last = *(const v16u *)(s + n - 16);
+      for (size_t i = 0; i + 16 < n; i += 16)
+        *(v16u *)(d + i) = *(const v16u *)(s + i);
+      *(v16u *)(d + n - 16) = last;
+      return dst;
+    }
+#endif
 #ifdef __x86_64__
     if (n >= 64) {
         void *dd = d;
