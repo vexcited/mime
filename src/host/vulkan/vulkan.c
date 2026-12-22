@@ -8,6 +8,7 @@
 #include "await.h"
 #include "display.h"
 #include "mvk_host.h"
+#include "split.h"
 #include "submit.h"
 #include "video.h"
 #ifdef __linux__
@@ -173,23 +174,6 @@ static void destroy_leftovers(MvkConnection *c)
     pthread_mutex_unlock(&c->live_lock);
 }
 
-typedef struct MvkStreamStatus {
-  bool open;
-  bool in_rendering;
-  bool bad_gfx;
-  bool bad_comp;
-  bool failed;
-} MvkStreamStatus;
-
-typedef struct MvkBufferPool {
-  VkCommandBuffer buffer;
-  VkCommandPool pool;
-  uint32_t id;
-  bool secondary;
-  MvkStreamStatus status;
-  uint64_t submitted; /* the ticket of its last submit, see submit.h. */
-} MvkBufferPool;
-
 static void pool_of_put(MvkConnection *c, MvkBufferPool entry)
 {
   size_t mask = c->buffer_pool_size - 1;
@@ -285,6 +269,7 @@ static void bind(MvkConnection *c, uint64_t id, uint64_t handle)
 /* Free and destroy drain the workers before shifting a probe chain. */
 static void forget_buffer(MvkConnection *c, MvkBufferPool *entry)
 {
+  mvk_split_release(c, entry);
   table_set(c, entry->id, 0);
   c->secondary_count -= entry->secondary;
   size_t mask = c->buffer_pool_size - 1;
@@ -317,6 +302,11 @@ static uint64_t await_id_aside(MvkConnection *c, uint64_t id);
 
 /* the recording worker, separate from the connection thread. */
 static __thread bool t_recorder;
+
+void mvk_recorder_thread(void)
+{
+  t_recorder = true;
+}
 
 /*
  * an unbound id may be an asynchronous pipeline creation. the connection thread waits and binds it; recording
@@ -1806,6 +1796,34 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
                 enable_gpl = true;
             }
         }
+        /* lets the host put parts of a pass in command buffers of its own. */
+        VkPhysicalDeviceMaintenance7FeaturesKHR splits = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR
+        };
+        if (host_has(list, count, VK_KHR_MAINTENANCE_7_EXTENSION_NAME)) {
+          VkPhysicalDeviceFeatures2 f2 = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &splits
+          };
+          c->fn.vkGetPhysicalDeviceFeatures2(physical, &f2);
+        }
+        if (splits.maintenance7) {
+          bool has = false;
+          for (uint32_t i = 0; i < n; i++)
+            has |= !strcmp(names[i], VK_KHR_MAINTENANCE_7_EXTENSION_NAME);
+          if (!has)
+            names[n++] = VK_KHR_MAINTENANCE_7_EXTENSION_NAME;
+          VkBaseOutStructure *s = (VkBaseOutStructure *)info.pNext;
+          while (s && s->sType != splits.sType)
+            s = s->pNext;
+          if (s) {
+            ((VkPhysicalDeviceMaintenance7FeaturesKHR *)s)->maintenance7 =
+              VK_TRUE;
+          }
+          else {
+            splits.pNext = (void *)info.pNext;
+            info.pNext = &splits;
+          }
+        }
         const char *present = present_extension(c->host_instance, list, count);
         info.enabledLayerCount = 0;
         /* timeline semaphores hand presents to the presenting thread: on whenever the GPU has them. */
@@ -1885,6 +1903,7 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
             c->timelines = timeline.timelineSemaphore && c->fn.vkWaitSemaphores && c->fn.vkSignalSemaphore &&
                            c->fn.vkGetSemaphoreCounterValue;
             c->gpl = enable_gpl;
+            c->splits = splits.maintenance7;
             c->present_fences = maintenance.swapchainMaintenance1;
             mvk_budget_hook(c, &info);
             if (c->host_import && c->fn.vkCreateBuffer && import_device_add(c->device, c->fn.vkCreateBuffer))
@@ -2163,6 +2182,7 @@ static void device_adopt(MvkConnection *c, MvkDecoder *d, uint64_t id, MvkConnec
     c->dmabuf = s->dmabuf;
     c->hdr_metadata = s->hdr_metadata;
     c->gpl = s->gpl;
+    c->splits = s->splits;
     c->host_import = s->host_import;
     c->import_alignment = s->import_alignment;
     c->video = s->video;
@@ -2558,6 +2578,8 @@ static void destroy_device(MvkCall *call)
     mvk_video_close(c);
     destroy_leftovers(c);
     forget_pool(c, VK_NULL_HANDLE);
+    mvk_split_close(c);
+    c->splits = false;
     mvk_budget_forget(c->device);
     import_device_forget(c->device);
     c->fn.vkDestroyDevice(c->device, nullptr);
@@ -2701,7 +2723,7 @@ static void allocate_command_buffers(MvkCall *call)
     for (uint32_t i = 0; i < n; i++) {
       table_set(c, ids[i], (uint64_t)(uintptr_t)buffers[i]);
       pool_of_put(c, (MvkBufferPool){
-        buffers[i], info.commandPool, (uint32_t)ids[i], secondary, {}, 0
+        buffers[i], info.commandPool, (uint32_t)ids[i], secondary, {}, 0, nullptr
       });
     }
   }
@@ -2729,26 +2751,6 @@ static void free_command_buffers(MvkCall *call)
   }
   c->fn.vkFreeCommandBuffers(c->device, pool, n, buffers);
 }
-
-typedef struct MvkStreamState {
-  MvkConnection *conn;
-  VkCommandBuffer buffer;
-  uint8_t *arena;
-  size_t arena_size;
-  MvkStreamStatus status;
-} MvkStreamState;
-
-typedef struct MvkStreamPart {
-  const uint8_t *data;
-  size_t size;
-} MvkStreamPart;
-
-static void run_stream_part(MvkStreamState *st, const MvkStreamPart *part);
-
-typedef struct MvkStreamView {
-  uint32_t count;
-  MvkStreamPart parts[256];
-} MvkStreamView;
 
 /* A pool is recorded in order. Separate pools can use different workers. */
 typedef struct MvkRecord {
@@ -2837,7 +2839,7 @@ static void record_stream(
   }
 
   for (uint32_t i = 0; i < view->count && !st.status.failed; i++)
-    run_stream_part(&st, &view->parts[i]);
+    mvk_run_stream(&st, &view->parts[i]);
 
   if (flags & MVK_RECORD_MORE_BIT) {
     entry->status = st.status;
@@ -2871,7 +2873,7 @@ static void wait_record(MvkConnection *c, MvkRecord *r)
 static void *recorder_main(void *arena)
 {
   mime_set_thread_name("mime-vk-record");
-  t_recorder = true;
+  mvk_recorder_thread();
   for (;;) {
     pthread_mutex_lock(&g_record_lock);
     while (!g_record_first)
@@ -2949,6 +2951,42 @@ static void drain_records(MvkConnection *c)
     }
 }
 
+/* Whether a call can take away something a recording still needs. */
+static bool ends_recordings(uint32_t op)
+{
+    switch (op) {
+    case MVK_OP_RESET_COMMAND_BUFFER:
+    case MVK_OP_RESET_COMMAND_POOL:
+    case MVK_OP_ALLOCATE_COMMAND_BUFFERS:
+    case MVK_OP_FREE_COMMAND_BUFFERS:
+    case MVK_OP_DESTROY_COMMAND_POOL:
+    case MVK_OP_DESTROY_DEVICE:
+    case MVK_OP_FREE_MEMORY:
+    case MVK_OP_DESTROY_DESCRIPTOR_POOL:
+    case MVK_OP_RESET_DESCRIPTOR_POOL:
+    case MVK_OP_FREE_DESCRIPTOR_SETS:
+    case MVK_OP_DESTROY_EVENT:
+    case MVK_OP_vkTrimCommandPool:
+    case MVK_OP_vkDestroyPipeline:
+    case MVK_OP_vkDestroyPipelineLayout:
+    case MVK_OP_vkDestroyBuffer:
+    case MVK_OP_vkDestroyImage:
+    case MVK_OP_vkDestroyImageView:
+    case MVK_OP_vkDestroyBufferView:
+    case MVK_OP_vkDestroySampler:
+    case MVK_OP_vkDestroyDescriptorSetLayout:
+    case MVK_OP_vkDestroyQueryPool:
+    case MVK_OP_vkDestroyFramebuffer:
+    case MVK_OP_vkDestroyRenderPass:
+    case MVK_OP_vkDestroyShaderEXT:
+    case MVK_OP_vkDestroyAccelerationStructureKHR:
+    case MVK_OP_vkDestroyIndirectCommandsLayoutEXT:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool records_waited_for(MvkCall *call, uint32_t op)
 {
     MvkConnection *c = call->conn;
@@ -2975,32 +3013,8 @@ static bool records_waited_for(MvkCall *call, uint32_t op)
                 return true;
         return false;
     }
-    case MVK_OP_ALLOCATE_COMMAND_BUFFERS:
-    case MVK_OP_FREE_COMMAND_BUFFERS:
-    case MVK_OP_DESTROY_COMMAND_POOL:
-    case MVK_OP_DESTROY_DEVICE:
-    case MVK_OP_FREE_MEMORY:
-    case MVK_OP_DESTROY_DESCRIPTOR_POOL:
-    case MVK_OP_RESET_DESCRIPTOR_POOL:
-    case MVK_OP_FREE_DESCRIPTOR_SETS:
-    case MVK_OP_DESTROY_EVENT:
-    case MVK_OP_vkTrimCommandPool:
-    case MVK_OP_vkDestroyPipeline:
-    case MVK_OP_vkDestroyPipelineLayout:
-    case MVK_OP_vkDestroyBuffer:
-    case MVK_OP_vkDestroyImage:
-    case MVK_OP_vkDestroyImageView:
-    case MVK_OP_vkDestroyBufferView:
-    case MVK_OP_vkDestroySampler:
-    case MVK_OP_vkDestroyDescriptorSetLayout:
-    case MVK_OP_vkDestroyQueryPool:
-    case MVK_OP_vkDestroyFramebuffer:
-    case MVK_OP_vkDestroyRenderPass:
-    case MVK_OP_vkDestroyAccelerationStructureKHR:
-    case MVK_OP_vkDestroyIndirectCommandsLayoutEXT:
-        return true;
     default:
-        return false;
+        return ends_recordings(op);
     }
 }
 
@@ -3110,13 +3124,15 @@ static void record(MvkCall *call)
   if (!entry)
     return;
   VkCommandPool pool = entry->pool;
-  if (!(flags & MVK_RECORD_CONTINUE_BIT))
+  if (!(flags & MVK_RECORD_CONTINUE_BIT)) {
     mvk_submit_wait(c, entry->secondary ? ~0ull : entry->submitted);
+    mvk_split_release(c, entry);
+  }
   MvkRecord *rec = nullptr;
   /* Consecutive segments from a single recorder share a command pool.
    * Handing each to a separate worker only adds waits. */
   if (pool && total >= RECORD_ASIDE_MIN && !info.pInheritanceInfo &&
-      !call->submit_follows && (parallel || (!flags && call->record_follows)))
+      !mvk_split_active(c, entry) && !call->submit_follows && (parallel || (!flags && call->record_follows)))
     rec = record_alloc(c);
 
   /* A busy slot belongs to an earlier stream. Copy instead of waiting. */
@@ -3148,6 +3164,14 @@ static void record(MvkCall *call)
       drain_records(c);
     else if (last)
       wait_record(c, last);
+    /* the host is behind with a stream that comes in segments. */
+    if (mvk_split_active(c, entry) ||
+        (flags == MVK_RECORD_MORE_BIT && !parallel &&
+         mvk_split_begin(c, entry, &info))) {
+      mvk_split_segment(c, entry, view, direct ? slot : nullptr, serial,
+                        flags, call->more);
+      return;
+    }
     record_stream(c, entry, &info, view, d->arena + d->arena_used,
                   d->arena_size - d->arena_used, flags);
     if (rec)
@@ -3185,6 +3209,7 @@ static void reset_command_buffer(MvkCall *call)
   MvkBufferPool *entry = pool_of(c, buffer);
   if (entry) {
     mvk_submit_wait(c, entry->secondary ? ~0ull : entry->submitted);
+    mvk_split_release(c, entry);
     entry->status = (MvkStreamStatus){};
   }
   call->fn->vkResetCommandBuffer(buffer, flags);
@@ -3203,6 +3228,7 @@ static void reset_command_pool(MvkCall *call)
     MvkBufferPool *entry = &c->buffer_pools[i];
     if (entry->buffer && entry->pool == pool) {
       mvk_submit_wait(c, entry->secondary ? ~0ull : entry->submitted);
+      mvk_split_release(c, entry);
       entry->status = (MvkStreamStatus){};
     }
   }
@@ -4723,6 +4749,13 @@ static bool runs_beside_submits(uint32_t op)
     }
 }
 
+static bool tells_split(uint32_t op)
+{
+    return op == MVK_OP_vkCreateImage || op == MVK_OP_vkCreateImageView ||
+           op == MVK_OP_vkDestroyImage || op == MVK_OP_vkDestroyImageView ||
+           op == MVK_OP_vkCreateCommandPool;
+}
+
 static void run_call(MvkCall *call)
 {
     uint32_t op = call->header.op;
@@ -4739,6 +4772,8 @@ static void run_call(MvkCall *call)
     }
     if (c->records && records_waited_for(call, op))
         drain_records(c);
+    if (c->split && ends_recordings(op))
+        mvk_split_settle(c);
     if (c->submits && !runs_beside_submits(op))
         mvk_submit_wait(c, ~0ull);
     uint64_t destroy_pid = 0;
@@ -4799,6 +4834,8 @@ static void run_call(MvkCall *call)
         bind(c, destroy_pid, 0);
     if (call->in.error)
         mime_warn("vulkan: malformed call %#x", op);
+    else if (c->splits && tells_split(op))
+        mvk_split_note(call);
 }
 
 static bool is_gfx_draw_op(uint32_t op)
@@ -5157,7 +5194,7 @@ static MVK_NOINLINE __attribute__((aligned(64))) const uint8_t *replay_common(
   return p;
 }
 
-static void run_stream_part(MvkStreamState *st, const MvkStreamPart *part)
+void mvk_run_stream(MvkStreamState *st, const MvkStreamPart *part)
 {
     MvkConnection *c = st->conn;
     VkCommandBuffer buffer = st->buffer;
@@ -6508,6 +6545,8 @@ static void *connection_main(void *arg)
             }
             if (c->closing)
                 break;
+            if (c->split && mvk_split_help(c))
+                continue;
             if (saw_present) {
                 saw_present = false;
                 if (burst_calls < 2u) {
@@ -6806,6 +6845,7 @@ void mime_vk_close(uint64_t index)
 
 static void free_device_context(MvkConnection *c)
 {
+    mvk_split_settle(c);
     mvk_submit_close(c);
     drain_records(c);
     /* ensure any recorder worker that just hit records_pending == 0 has unlocked record_lock before freeing c. */
@@ -6821,6 +6861,8 @@ static void free_device_context(MvkConnection *c)
         mvk_d12pipe_close(c);
         mvk_video_close(c);
         destroy_leftovers(c);
+        forget_pool(c, VK_NULL_HANDLE);
+        mvk_split_close(c);
         mime_gpu_teardown_enter();
         mvk_budget_forget(c->device);
         import_device_forget(c->device);

@@ -50,6 +50,7 @@ struct MvkConnection {
     bool present_fences;
     bool dmabuf;
     bool gpl;          /* VK_EXT_graphics_pipeline_library with fast linking. */
+    bool splits;       /* a pass takes commands and secondary command buffers. */
     struct MvkD12PipeCache *d12pipe; /* host-side DXIL stage cache and GPL library cache; see d12pipe.c. */
     pthread_mutex_t queue_lock; /* the queues, which the presenting thread submits to as well. */
     uint32_t queue_count;
@@ -81,6 +82,7 @@ struct MvkConnection {
     /* the command pool of each command buffer, open addressing. */
     struct MvkBufferPool *buffer_pools;
     size_t buffer_pool_size, buffer_pool_used;
+    struct MvkSplit *split; /* split.c. */
     struct MvkSubmits *submits; /* submit.c. */
 
     /* timeline values the guest waits for, see vulkan.c. */
