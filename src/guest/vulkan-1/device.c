@@ -1563,18 +1563,20 @@ static VkResult wait_semaphores(
       }
     }
 
-    if (!waited && direct && info->semaphoreCount == 1) {
+    if (!waited && info->semaphoreCount == 1) {
       uint64_t freq = USER_SHARED_DATA->QpcFrequency;
       uint64_t prev_dur = __atomic_load_n(&g_mirrors[slots[0]].last_dur,
                                           __ATOMIC_RELAXED);
       if (prev_dur && prev_dur < freq * 250 / 1000000) {
         uint64_t spin_until = qpc_now() + freq * 100 / 1000000;
+        volatile uint64_t *value = &mvk_mirrors()[slots[0]];
         for (unsigned i = 0;; i++) {
+          uint64_t old = __atomic_load_n(value, __ATOMIC_ACQUIRE);
           if (slots_reached(info, slots)) {
             record_wait_dur(slots[0], start);
             return VK_SUCCESS;
           }
-          if (!(i & 31)) {
+          if (i >= 32 || !i) {
             if (mvk_lost())
               return VK_ERROR_DEVICE_LOST;
             if (!mvk_remaining(deadline)) {
@@ -1584,7 +1586,7 @@ static VkResult wait_semaphores(
             if (qpc_now() >= spin_until)
               break;
           }
-          mvk_spin(i);
+          mvk_rest(value, old, i);
         }
       }
     }

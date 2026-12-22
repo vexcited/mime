@@ -150,6 +150,32 @@ static inline void mvk_spin(unsigned round)
     YieldProcessor();
 }
 
+/*
+ * Waits a moment for the host to write a value. The core rests meanwhile and
+ * goes on some 200 ns after the write, where it has mwaitx.
+ */
+static inline void mvk_rest(volatile uint64_t *at, uint64_t old,
+                            unsigned round)
+{
+#if defined(__x86_64__) || defined(__i386__)
+  static int known;
+  int rests = __atomic_load_n(&known, __ATOMIC_RELAXED);
+  if (!rests) {
+    uint32_t a = 0x80000001, b, c = 0, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    rests = c >> 29 & 1 ? 1 : -1;
+    __atomic_store_n(&known, rests, __ATOMIC_RELAXED);
+  }
+  if (rests > 0 && round >= 32) {
+    __asm__ volatile("monitorx" ::"a"(at), "c"(0), "d"(0) : "memory");
+    if (__atomic_load_n(at, __ATOMIC_ACQUIRE) == old)
+      __asm__ volatile("mwaitx" ::"a"(0), "b"(12000), "c"(2) : "memory");
+    return;
+  }
+#endif
+  mvk_spin(round);
+}
+
 void *mvk_block_alloc(SIZE_T size, ULONG64 *pa);
 void mvk_block_free(void *base);
 void mvk_block_free_after(void *base, uint64_t serial);
