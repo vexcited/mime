@@ -1573,9 +1573,7 @@ bool mvk_split_begin(MvkConnection *c, MvkBufferPool *entry,
     mime_warn("vulkan: vkBeginCommandBuffer failed: %d", result);
   sp->buffer = entry->buffer;
   sp->family = (uint32_t)(family - 1);
-  sp->usage = info->flags &
-    (VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
-     VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+  sp->usage = info->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
   sp->status = (MvkStreamStatus){
     .open = result == VK_SUCCESS, .failed = result != VK_SUCCESS
   };

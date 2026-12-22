@@ -1643,8 +1643,7 @@ static Batch *batch(Channel *c)
         g_vk.fn.vkAllocateCommandBuffers(g_vk.device, &ai, &pick->cmd);
     }
     VkCommandBufferBeginInfo begin = {
-      VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
-      c->saved.recording ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+      VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, MVK_BEGIN_UNTIMED
     };
     g_vk.fn.vkBeginCommandBuffer(pick->cmd, &begin);
     pick->writes_guest = false;

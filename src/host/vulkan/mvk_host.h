@@ -13,6 +13,13 @@
 
 #define ARENA_SIZE (64u << 20)
 
+/*
+ * NVIDIA's driver tunes itself by timing each draw of some command buffers,
+ * and clears the sample counter of the program's occlusion query for it. It
+ * leaves out those that may run twice at once.
+ */
+#define MVK_BEGIN_UNTIMED VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
+
 typedef struct MvkConnection MvkConnection;
 
 struct MvkConnection {

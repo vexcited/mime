@@ -3110,6 +3110,8 @@ static void record(MvkCall *call)
   VkCommandBuffer buffer = (VkCommandBuffer)(uintptr_t)mvk_get_handle(d, 1);
   VkCommandBufferBeginInfo info;
   mvk_get_VkCommandBufferBeginInfo(d, &info);
+  info.flags &= ~VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  info.flags |= MVK_BEGIN_UNTIMED;
   uint64_t pa = mvk_get_u64(d);
   uint64_t bytes = mvk_get_u64(d);
   bool parallel = (bytes & MVK_RECORD_PARALLEL_BIT) != 0;
