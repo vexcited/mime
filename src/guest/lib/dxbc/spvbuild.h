@@ -118,6 +118,11 @@ void spv_return(SpvBuilder *b);
 void spv_function_begin(SpvBuilder *b, uint32_t id, uint32_t ret, uint32_t type);
 void spv_function_end(SpvBuilder *b);
 
+/* makes the functions smaller, and drops from the interface what they no
+ * longer use. */
+void spv_optimize(SpvBuilder *b, uint32_t main, uint32_t *interface,
+                  uint32_t *interface_count);
+
 /* allocated with the builder's allocator. */
 uint32_t *spv_finish(SpvBuilder *b, size_t *words);
 

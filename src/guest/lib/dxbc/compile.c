@@ -4608,6 +4608,7 @@ static int build(Compiler *c)
     spv_function_end(b);
     if (c->error)
         return -1;
+    spv_optimize(b, main, c->interface, &c->interface_count);
 
     static const uint32_t MODELS[] = {[DXBC_PIXEL] = SpvExecutionModelFragment,
                                       [DXBC_VERTEX] = SpvExecutionModelVertex,
