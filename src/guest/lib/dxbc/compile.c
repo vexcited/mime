@@ -140,6 +140,16 @@ typedef struct Compiler {
     uint32_t static_samplers;
     uint32_t records;
     uint32_t root_vec4_pointer, root_word_pointer;
+    /* with descriptor heaps: a sampler of each static one, a uniform buffer of each root parameter's dword. */
+    uint32_t static_sampler[DXBC_LOCAL_STATIC_SAMPLERS];
+    uint32_t root_cb[64];
+    /*
+     * whether threads run together may hold different values: in components of temporaries, in indexable ones, and
+     * in what the current instruction read. follows the code's order, not its flow.
+     */
+    uint8_t varying[MAX_TEMPS];
+    uint8_t varying_arrays[256];
+    int varies;
 
     /* built-in variables made at first use, inputs and outputs apart. */
     uint32_t builtins[2][64];
@@ -272,6 +282,29 @@ static void decorate1(Compiler *c, uint32_t id, uint32_t decoration, uint32_t va
     spv_decorate(&c->b, id, decoration, &value, 1);
 }
 
+static int heaps(const Compiler *c)
+{
+  return c->options && c->options->heap;
+}
+
+static void bind(Compiler *c, uint32_t var, uint32_t set, uint32_t binding)
+{
+  decorate1(c, var, SpvDecorationDescriptorSet, set);
+  decorate1(c, var, SpvDecorationBinding, binding);
+}
+
+/* the most a constant buffer holds. */
+static uint32_t constant_block(Compiler *c)
+{
+  uint32_t array = spv_type_array_unique(&c->b, c->t_vec[K_FLOAT][4], 4096);
+  decorate1(c, array, SpvDecorationArrayStride, 16);
+  uint32_t block = spv_type_struct_unique(&c->b, &array, 1);
+  uint32_t offset = 0;
+  spv_member_decorate(&c->b, block, 0, SpvDecorationOffset, &offset, 1);
+  spv_decorate(&c->b, block, SpvDecorationBlock, nullptr, 0);
+  return block;
+}
+
 /* d3d conditions test a register component against zero. */
 static uint32_t nonzero(Compiler *c, uint32_t value, uint32_t n)
 {
@@ -307,10 +340,9 @@ static uint32_t image_heap(Compiler *c, uint32_t image_type, uint32_t binding)
             return c->image_vars[i].var;
     uint32_t array = spv_type_runtime_array(&c->b, image_type);
     uint32_t var = global(c, SpvStorageClassUniformConstant, array, 0);
-    /* direct3d 12's descriptors are all of one mutable binding. */
+    /* descriptor buffers have direct3d 12's descriptors in one mutable binding. */
     int root = c->options && c->options->root_signature;
-    decorate1(c, var, SpvDecorationDescriptorSet, root ? DXBC_ROOT_SET_RESOURCES : DXBC_SET_HEAP);
-    decorate1(c, var, SpvDecorationBinding, root ? 0 : binding);
+    bind(c, var, root ? DXBC_ROOT_SET_RESOURCES : DXBC_SET_HEAP, root && !heaps(c) ? 0 : binding);
     if (c->image_var_count < 64) {
         c->image_vars[c->image_var_count].image_type = image_type;
         c->image_vars[c->image_var_count].binding = binding;
@@ -531,6 +563,14 @@ static uint32_t load_sampler(Compiler *c, const DxbcOperand *op)
     uint32_t ptr_type = spv_type_pointer(&c->b, SpvStorageClassUniformConstant, type);
     if (c->options && c->options->root_signature) {
         const DxbcRootBinding *b = root_binding(c, DXBC_BIND_SAMPLER, c->sampler_space[slot], c->sampler_lower[slot]);
+        if (b && b->source == DXBC_SOURCE_STATIC_SAMPLER && heaps(c)) {
+            uint32_t *var = &c->static_sampler[b->offset & (DXBC_LOCAL_STATIC_SAMPLERS - 1)];
+            if (!*var) {
+                *var = global(c, SpvStorageClassUniformConstant, type, 0);
+                bind(c, *var, DXBC_ROOT_SET_STATIC_SAMPLERS, b->offset);
+            }
+            return spv_load(&c->b, type, *var);
+        }
         if (b && b->source == DXBC_SOURCE_STATIC_SAMPLER) {
             if (!c->static_samplers) {
                 c->static_samplers =
@@ -618,6 +658,74 @@ static uint32_t root_array_pointer(Compiler *c, uint32_t element, uint32_t strid
     return *cached = spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, block);
 }
 
+/* a constant buffer descriptor's address and its size in vec4s. */
+static uint32_t uniform_address(Compiler *c, uint32_t slot, uint32_t *size)
+{
+  uint32_t lo = extract(c, c->t_u32, slot, 0);
+  uint32_t hi = extract(c, c->t_u32, slot, 1);
+  uint32_t t = c->t_u32;
+  uint32_t top = spv_op2(
+    &c->b, SpvOpBitwiseAnd, t, hi, uconst(c, 0x1FFF)
+  );
+  uint32_t address[2] = {
+    spv_op2(&c->b, SpvOpShiftLeftLogical, t, lo, uconst(c, 4)),
+    spv_op2(
+      &c->b, SpvOpBitwiseOr, t,
+      spv_op2(&c->b, SpvOpShiftLeftLogical, t, top, uconst(c, 4)),
+      spv_op2(&c->b, SpvOpShiftRightLogical, t, lo, uconst(c, 28))
+    ),
+  };
+  *size = spv_op2(&c->b, SpvOpShiftRightLogical, t, hi, uconst(c, 13));
+  return spv_op(
+    &c->b, SpvOpCompositeConstruct, c->t_vec[K_UINT][2], address, 2
+  );
+}
+
+/* a root parameter's constant buffer as a uniform one, with an array of them for a table. */
+static uint32_t root_cb_load(
+  Compiler *c, const DxbcRootBinding *b, const DxbcOperand *op,
+  uint32_t lower, uint32_t element
+)
+{
+  uint32_t v4 = c->t_vec[K_FLOAT][4], storage = SpvStorageClassUniform;
+  int table = b->source == DXBC_SOURCE_TABLE;
+  uint32_t at = b->push_offset / 4 & 63, *var = &c->root_cb[at];
+  if (!*var) {
+    uint32_t block = constant_block(c);
+    if (table)
+      block = spv_type_runtime_array(&c->b, block);
+    *var = global(c, storage, block, 0);
+    bind(c, *var, DXBC_ROOT_SET_CONSTANTS, at);
+  }
+
+  uint32_t indices[3], count = 0;
+  if (table) {
+    uint32_t index = uconst(c, b->offset + lower - b->base);
+    if (c->sm51 && op->index[1].relative) {
+      index = spv_op2(
+        &c->b, SpvOpIAdd, c->t_u32, index_value(c, &op->index[1]),
+        uconst(c, b->offset - b->base)
+      );
+    }
+    else if (c->sm51)
+      index = uconst(c, b->offset + op->index[1].immediate - b->base);
+    if (op->nonuniform)
+      nonuniform(c, index, DXBC_HEAP_UNIFORM_BUFFER);
+    indices[count++] = index;
+  }
+  indices[count++] = uconst(c, 0);
+  indices[count++] = element;
+
+  uint32_t ptr = spv_access(
+    &c->b, spv_type_pointer(&c->b, storage, v4), *var, indices, count
+  );
+  if (table && op->nonuniform)
+    nonuniform(c, ptr, DXBC_HEAP_UNIFORM_BUFFER);
+  return spv_load(&c->b, v4, ptr);
+}
+
+static int operand_varies(const Compiler *c, const DxbcOperand *op, uint32_t components);
+
 /* loads a constant buffer vec4 from the heap, a device address or the push constants. */
 static uint32_t cb_load(Compiler *c, uint32_t slot, uint32_t element, const DxbcOperand *op)
 {
@@ -635,14 +743,22 @@ static uint32_t cb_load(Compiler *c, uint32_t slot, uint32_t element, const Dxbc
                 parts[i] = push_word(c, spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, uconst(c, 4 * i)));
             return spv_op1(&c->b, SpvOpBitcast, v4, spv_op(&c->b, SpvOpCompositeConstruct, c->t_vec[K_UINT][4], parts, 4));
         }
+        /* threads that read different elements are slow with a uniform buffer. */
+        const DxbcOperand *at = op->index[c->sm51 ? 2 : 1].relative;
+        if (heaps(c) && !(at && operand_varies(c, at, 1)))
+            return root_cb_load(c, b, op, lower, element);
         /* table views go through their records, and out of bounds reads give zero. */
         uint32_t address, in = 0;
         if (b->source == DXBC_SOURCE_ADDRESS) {
             address = root_address(c, b);
         } else {
-            uint32_t record = heap_record(c, heap_index(c, DXBC_BIND_CBV, 0, space, lower, op), 0);
-            address = uvec2_of(c, record, 0);
-            uint32_t size = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, extract(c, c->t_u32, record, 2), uconst(c, 4));
+            uint32_t record = heap_record(c, heap_index(c, DXBC_BIND_CBV, 0, space, lower, op), 0), size;
+            if (heaps(c)) {
+                address = uniform_address(c, record, &size);
+            } else {
+                address = uvec2_of(c, record, 0);
+                size = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, extract(c, c->t_u32, record, 2), uconst(c, 4));
+            }
             in = spv_op2(&c->b, SpvOpULessThan, c->t_bool, element, size);
             element = spv_op3(&c->b, SpvOpSelect, c->t_u32, in, element, uconst(c, 0));
         }
@@ -663,15 +779,8 @@ static uint32_t cb_load(Compiler *c, uint32_t slot, uint32_t element, const Dxbc
         int binding = dxbc_direct_cb_binding(c->program, reg);
         if (binding >= 0 && reg < 14) {
             if (!c->direct_cb[reg]) {
-                uint32_t array = spv_type_array_unique(&c->b, v4, 4096);
-                decorate1(c, array, SpvDecorationArrayStride, 16);
-                uint32_t block = spv_type_struct_unique(&c->b, &array, 1);
-                uint32_t offset = 0;
-                spv_member_decorate(&c->b, block, 0, SpvDecorationOffset, &offset, 1);
-                spv_decorate(&c->b, block, SpvDecorationBlock, nullptr, 0);
-                c->direct_cb[reg] = global(c, SpvStorageClassUniform, block, 0);
-                decorate1(c, c->direct_cb[reg], SpvDecorationDescriptorSet, DXBC_SET_CB);
-                decorate1(c, c->direct_cb[reg], SpvDecorationBinding, (uint32_t)binding);
+                c->direct_cb[reg] = global(c, SpvStorageClassUniform, constant_block(c), 0);
+                bind(c, c->direct_cb[reg], DXBC_SET_CB, (uint32_t)binding);
                 c->info->direct_cb_mask |= 1u << reg;
             }
             uint32_t indices[2] = {uconst(c, 0), element};
@@ -681,15 +790,9 @@ static uint32_t cb_load(Compiler *c, uint32_t slot, uint32_t element, const Dxbc
         }
     }
     if (!c->cb_heap) {
-        uint32_t array = spv_type_array_unique(&c->b, v4, 4096);
-        decorate1(c, array, SpvDecorationArrayStride, 16);
-        uint32_t block = spv_type_struct_unique(&c->b, &array, 1);
-        uint32_t offset = 0;
-        spv_member_decorate(&c->b, block, 0, SpvDecorationOffset, &offset, 1);
-        spv_decorate(&c->b, block, SpvDecorationBlock, nullptr, 0);
-        c->cb_heap = global(c, SpvStorageClassUniform, spv_type_runtime_array(&c->b, block), 0);
-        decorate1(c, c->cb_heap, SpvDecorationDescriptorSet, DXBC_SET_HEAP);
-        decorate1(c, c->cb_heap, SpvDecorationBinding, DXBC_HEAP_UNIFORM_BUFFER);
+        uint32_t blocks = spv_type_runtime_array(&c->b, constant_block(c));
+        c->cb_heap = global(c, SpvStorageClassUniform, blocks, 0);
+        bind(c, c->cb_heap, DXBC_SET_HEAP, DXBC_HEAP_UNIFORM_BUFFER);
     }
     uint32_t index = heap_index(c, DXBC_BIND_CBV, DXBC_TABLE_CB + (slot & 15), space, lower, op);
     if (op->nonuniform)
@@ -703,13 +806,11 @@ static uint32_t cb_load(Compiler *c, uint32_t slot, uint32_t element, const Dxbc
 
 /*
  * a direct3d 12 raw or structured view, accessed by device address. root
- * descriptors are unchecked, a table view's record gives the size in bytes
- * and the counter's address.
+ * descriptors are unchecked, a table view's record gives the size in bytes.
  */
 typedef struct RootBuffer {
     uint32_t address;
     uint32_t size;
-    uint32_t counter;
 } RootBuffer;
 
 static int root_buffer(Compiler *c, const DxbcOperand *resource, RootBuffer *out)
@@ -727,14 +828,15 @@ static int root_buffer(Compiler *c, const DxbcOperand *resource, RootBuffer *out
     if (!b)
         return 0;
     if (b->source == DXBC_SOURCE_ADDRESS) {
-        *out = (RootBuffer){root_address(c, b), 0, 0};
+        *out = (RootBuffer){root_address(c, b), 0};
         return 1;
     }
+    if (heaps(c))
+        return 0;
     uint32_t index = heap_index(c, type, 0, r->space, r->lower, resource);
     uint32_t record = heap_record(c, index, 0);
     out->address = uvec2_of(c, record, 0);
     out->size = extract(c, c->t_u32, record, 2);
-    out->counter = uav ? uvec2_of(c, heap_record(c, index, 1), 0) : 0;
     return 1;
 }
 
@@ -751,20 +853,25 @@ static uint32_t root_word_pointer(Compiler *c, uint32_t address, uint32_t word)
     return spv_access(&c->b, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, c->t_u32), ptr, indices, 2);
 }
 
-/* direct3d 11 raw and structured views live in the storage buffer heap, aliased by vector width. */
-static int d3d11_ssbo(Compiler *c, const DxbcOperand *resource)
+/* raw and structured views in the storage buffer heap, aliased by vector width. */
+static int storage_view(Compiler *c, const DxbcOperand *resource)
 {
-    if (c->options && c->options->root_signature)
-        return 0;
-    if (resource->type == OPERAND_UNORDERED_ACCESS_VIEW) {
-        const Resource *r = &c->uav[resource->index[0].immediate & 63];
-        return r->raw || r->structured;
-    }
-    if (resource->type == OPERAND_RESOURCE) {
-        const Resource *r = &c->srv[resource->index[0].immediate & 127];
-        return r->raw || r->structured;
-    }
+  int uav = resource->type == OPERAND_UNORDERED_ACCESS_VIEW;
+  if (!uav && resource->type != OPERAND_RESOURCE)
     return 0;
+  const Resource *r = uav
+    ? &c->uav[resource->index[0].immediate & 63]
+    : &c->srv[resource->index[0].immediate & 127];
+  if (!r->raw && !r->structured)
+    return 0;
+  if (!c->options || !c->options->root_signature)
+    return 1;
+  if (!heaps(c))
+    return 0;
+  const DxbcRootBinding *b = root_binding(
+    c, uav ? DXBC_BIND_UAV : DXBC_BIND_SRV, r->space, r->lower
+  );
+  return b && b->source == DXBC_SOURCE_TABLE;
 }
 
 static uint32_t ssbo_heap_var(Compiler *c, int rw, uint32_t width_idx, uint32_t *block_out)
@@ -1090,6 +1197,31 @@ static uint32_t modify(Compiler *c, uint32_t value, Kind k, uint32_t n, uint32_t
     return value;
 }
 
+/* components has a bit for each of the first swizzled components read. */
+static int operand_varies(const Compiler *c, const DxbcOperand *op, uint32_t components)
+{
+  uint8_t read = 0;
+  for (uint32_t i = 0; i < 4; i++)
+    if (components & 1u << i)
+      read |= (uint8_t)(1u << (op->swizzle[i] & 3));
+
+  switch (op->type) {
+    case OPERAND_TEMP:
+      return op->index[0].immediate < MAX_TEMPS &&
+        c->varying[op->index[0].immediate] & read;
+    case OPERAND_INDEXABLE_TEMP:
+      return c->varying_arrays[op->index[0].immediate & 255];
+    case OPERAND_IMMEDIATE32:
+    case OPERAND_IMMEDIATE64:
+    case OPERAND_CONSTANT_BUFFER:
+    case OPERAND_IMMEDIATE_CONSTANT_BUFFER:
+    case OPERAND_INPUT_THREAD_GROUP_ID:
+      return 0;
+    default:
+      return 1;
+  }
+}
+
 /* destination component i reads source component swizzle[i], for the components the mask writes. */
 static uint32_t load(Compiler *c, const DxbcOperand *op, uint8_t mask, Kind k)
 {
@@ -1098,6 +1230,7 @@ static uint32_t load(Compiler *c, const DxbcOperand *op, uint8_t mask, Kind k)
     uint32_t n = popcount(mask);
     if (!n)
         n = 1, mask = 1;
+    c->varies |= operand_varies(c, op, mask);
     v = bitcast(c, v, stored, k, 4);
     uint32_t type = vec_type(c, k, n);
     uint32_t picks[4], count = 0;
@@ -1149,6 +1282,11 @@ static void store(Compiler *c, const DxbcInstruction *ins, const DxbcOperand *op
     uint32_t ptr = register_pointer(c, op);
     if (!ptr)
         return;
+    if (op->type == OPERAND_TEMP) {
+        uint8_t *varying = &c->varying[op->index[0].immediate];
+        *varying = (uint8_t)(c->varies ? *varying | mask : *varying & ~mask);
+    } else if (op->type == OPERAND_INDEXABLE_TEMP && c->varies)
+        c->varying_arrays[op->index[0].immediate & 255] = 1;
     value = bitcast(c, value, k, K_FLOAT, n);
     uint32_t fptr = spv_type_pointer(&c->b, SpvStorageClassPrivate, c->t_f32);
     uint32_t j = 0;
@@ -2968,7 +3106,7 @@ static void bufinfo(Compiler *c, const DxbcInstruction *ins)
     if (root_buffer(c, resource, &rb)) {
         /* a record has the size in bytes; root descriptors have none. */
         size = rb.size ? rb.size : uconst(c, 0);
-    } else if (d3d11_ssbo(c, resource)) {
+    } else if (storage_view(c, resource)) {
         uint32_t words = ssbo_length_words(c, resource, ssbo_index(c, resource));
         size = spv_op2(&c->b, SpvOpShiftLeftLogical, c->t_u32, words, uconst(c, 2));
     } else {
@@ -3067,7 +3205,7 @@ static uint32_t read_word(Compiler *c, const DxbcOperand *resource, uint32_t wor
         uint32_t v = spv_op(&c->b, SpvOpLoad, c->t_u32, w, 3);
         return in ? spv_op3(&c->b, SpvOpSelect, c->t_u32, in, v, uconst(c, 0)) : v;
     }
-    if (d3d11_ssbo(c, resource)) {
+    if (storage_view(c, resource)) {
         uint32_t ptr = ssbo_elem_ptr(c, resource, ssbo_index(c, resource), 0, word);
         return spv_load(&c->b, c->t_u32, ptr);
     }
@@ -3103,7 +3241,7 @@ static void write_word(Compiler *c, const DxbcOperand *resource, uint32_t word, 
         }
         return;
     }
-    if (d3d11_ssbo(c, resource)) {
+    if (storage_view(c, resource)) {
         uint32_t ptr = ssbo_elem_ptr(c, resource, ssbo_index(c, resource), 0, word);
         spv_store(&c->b, ptr, value);
         return;
@@ -3272,7 +3410,7 @@ static void load_words(Compiler *c, const DxbcInstruction *ins, int structured)
     const DxbcOperand *off = structured ? &ins->operands[2] : nullptr;
     uint32_t base = word_index(c, addr, off, stride);
     uint8_t mask = dst_mask(&ins->operands[0]);
-    if (d3d11_ssbo(c, resource)) {
+    if (storage_view(c, resource)) {
         uint8_t used = 0;
         for (uint32_t i = 0; i < 4; i++)
             if (mask & (1 << i))
@@ -3361,7 +3499,7 @@ static void store_words(Compiler *c, const DxbcInstruction *ins, int structured)
     uint32_t base = word_index(c, addr, off, stride);
     const DxbcOperand *value = &ins->operands[structured ? 3 : 2];
     uint8_t mask = dst_mask(resource);
-    if (d3d11_ssbo(c, resource)) {
+    if (storage_view(c, resource)) {
         uint32_t vals[4] = {0, 0, 0, 0};
         for (uint32_t i = 0; i < 4; i++)
             if (mask & (1 << i))
@@ -3497,7 +3635,7 @@ static uint32_t atomic_pointer(Compiler *c, const DxbcOperand *resource, const D
         }
         return root_word_pointer(c, rb.address, word);
     }
-    if (d3d11_ssbo(c, resource)) {
+    if (storage_view(c, resource)) {
         DxbcOperand offset = *address;
         offset.swizzle[0] = address->swizzle[1];
         *scope = SpvScopeDevice;
@@ -3600,14 +3738,16 @@ static void counter(Compiler *c, const DxbcInstruction *ins)
     const DxbcOperand *view = &ins->operands[1];
     uint32_t slot = view->index[0].immediate & 63;
     uint32_t ptr;
-    RootBuffer rb;
-    if (root_buffer(c, view, &rb)) {
+    if (c->options && c->options->root_signature) {
         /* in direct3d 12 the view's record holds the counter's address. */
-        if (!rb.counter) {
+        const Resource *r = &c->uav[slot];
+        const DxbcRootBinding *b = root_binding(c, DXBC_BIND_UAV, r->space, r->lower);
+        if (!b || b->source != DXBC_SOURCE_TABLE) {
             fail(c, "counter of a root descriptor");
             return;
         }
-        ptr = root_word_pointer(c, rb.counter, uconst(c, 0));
+        uint32_t index = heap_index(c, DXBC_BIND_UAV, 0, r->space, r->lower, view);
+        ptr = root_word_pointer(c, uvec2_of(c, heap_record(c, index, 1), 0), uconst(c, 0));
     } else {
         uint32_t image_type = spv_type_image(&c->b, c->t_u32, SpvDimBuffer, 0, 0, 0, 2, SpvImageFormatR32ui);
         spv_capability(&c->b, SpvCapabilityImageBuffer);
@@ -4118,6 +4258,7 @@ static int feedback(Compiler *c, const DxbcInstruction *ins, uint32_t at)
 
 static int instruction(Compiler *c, const DxbcInstruction *ins, uint32_t at)
 {
+    c->varies = 0;
     switch (ins->opcode) {
     case OP_ADD:
         alu2(c, ins, SpvOpFAdd, K_FLOAT);

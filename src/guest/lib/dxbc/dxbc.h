@@ -132,6 +132,14 @@ typedef struct DxbcRootBinding {
  * heap's records. a record describes the buffer behind a descriptor for
  * views read through device addresses: constant buffers, raw and
  * structured views.
+ *
+ * with VK_EXT_descriptor_heap the bindings are only names for the mappings
+ * of the root signature. the resource heap has a binding for each kind of
+ * descriptor, all over the same slots, each static sampler has its own, and
+ * constant buffers of root parameters are at the parameter's place in the
+ * push constants in dwords. buffer views are storage and uniform buffers.
+ * their slots hold the descriptor and a storage buffer's counter address, in
+ * the place it has in a record.
  */
 #define DXBC_ROOT_SET_RESOURCES 0
 #define DXBC_ROOT_SET_SAMPLERS 1
@@ -139,6 +147,10 @@ typedef struct DxbcRootBinding {
 #define DXBC_ROOT_SET_RECORDS 3
 /* 64-bit atomics on typed views use 64-bit texel views beside the heap's own, at the same index. */
 #define DXBC_ROOT_SET_ATOMICS 4
+#define DXBC_ROOT_SET_CONSTANTS 5
+
+/* the most static samplers in a root signature, and where a local one's start among the bindings. */
+#define DXBC_LOCAL_STATIC_SAMPLERS 64
 
 typedef struct DxbcRecord {
     uint64_t address;
@@ -156,6 +168,8 @@ typedef struct DxbcCompileOptions {
     uint32_t rasterized_stream;
     /* direct3d 12 binds through the root signature instead of the stage's table. */
     int root_signature;
+    /* the root signature finds descriptors in VK_EXT_descriptor_heap heaps. raw_access_chains is set too. */
+    int heap;
     const DxbcRootBinding *root;
     uint32_t root_count;
     /* direct3d 12 shaders know the render target sample count from their pipeline state. */
