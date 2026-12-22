@@ -194,19 +194,26 @@ typedef struct MvkVertexBinding {
 
 _Static_assert(sizeof(MvkVertexBinding) == 64, "vertex binding wire size");
 
-/* A push descriptor for one uniform or storage buffer. */
-typedef struct MvkPushBuffer {
+/* A push of descriptors that are one uniform or storage buffer each. The
+ * chain of a write is at the end of what comes before it. */
+typedef struct MvkPushHead {
   uint32_t point, pad;
   uint64_t layout;
   uint32_t set, writes, has_writes, chain;
+} MvkPushHead;
+
+typedef struct MvkPushWrite {
   uint64_t dst_set;
   uint32_t binding, element, count, type;
   uint32_t has_images, has_buffers;
   uint64_t buffer, offset, range;
-  uint32_t has_views, tail;
-} MvkPushBuffer;
+  uint32_t has_views, chain;
+} MvkPushWrite;
 
-_Static_assert(sizeof(MvkPushBuffer) == 96, "push buffer wire size");
+_Static_assert(sizeof(MvkPushHead) == 32, "push head wire size");
+_Static_assert(sizeof(MvkPushWrite) == 64, "push write wire size");
+
+#define MVK_PUSH_WRITES 16
 
 /* One memory barrier without extension chains or resource barriers. */
 typedef struct MvkMemoryBarrier {

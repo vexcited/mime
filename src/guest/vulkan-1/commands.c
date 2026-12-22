@@ -395,26 +395,46 @@ VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
   }
 }
 
+static inline bool push_buffer(
+  MvkPushWrite *p, const VkWriteDescriptorSet *w
+)
+{
+  const VkDescriptorBufferInfo *info = w->pBufferInfo;
+  if (w->pNext || w->descriptorCount != 1 || !info ||
+      (w->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+       w->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER))
+    return false;
+
+  *p = (MvkPushWrite){
+    0, w->dstBinding, w->dstArrayElement, 1, w->descriptorType,
+    0, 1, (uint64_t)info->buffer, info->offset, info->range
+  };
+  return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSet(
   VkCommandBuffer buffer, VkPipelineBindPoint point, VkPipelineLayout layout,
   uint32_t set, uint32_t count, const VkWriteDescriptorSet *writes
 )
 {
-  if (count != 1 || !writes || writes->pNext || writes->descriptorCount != 1 ||
-      (writes->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
-       writes->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) ||
-      !writes->pBufferInfo) {
-    mvk_raw_vkCmdPushDescriptorSet(buffer, point, layout, set, count, writes);
-    return;
-  }
+  if (count - 1 < MVK_PUSH_WRITES && writes) {
+    uint32_t size = sizeof(MvkPushHead) + count * sizeof(MvkPushWrite);
+    MvkPushHead *p = reserve(buffer, MVK_OP_vkCmdPushDescriptorSet, size);
+    if (!p)
+      return;
 
-  MvkPushBuffer *p = reserve(buffer, MVK_OP_vkCmdPushDescriptorSet, sizeof(*p));
-  if (p) {
-    const VkDescriptorBufferInfo *info = writes->pBufferInfo;
-    *p = (MvkPushBuffer){
-      point, 0, (uint64_t)layout, set, 1, 1, 0, 0,
-      writes->dstBinding, writes->dstArrayElement, 1, writes->descriptorType,
-      0, 1, (uint64_t)info->buffer, info->offset, info->range
-    };
+    *p = (MvkPushHead){point, 0, (uint64_t)layout, set, count, 1};
+    MvkPushWrite *w = (MvkPushWrite *)(p + 1);
+    uint32_t i = 0;
+    while (i < count && push_buffer(&w[i], &writes[i]))
+      i++;
+    if (i == count)
+      return;
+
+    /* a write of another kind takes the long way, over what is here. */
+    size += sizeof(MvkStreamCommand);
+    buffer->cur_chunk->used -= size;
+    buffer->bytes -= size;
   }
+  mvk_raw_vkCmdPushDescriptorSet(buffer, point, layout, set, count, writes);
 }

@@ -27,7 +27,6 @@
 #define PUSH_POINTS 2u
 #define PUSH_SETS 4u
 #define PUSH_BINDINGS 128u
-#define PUSH_WRITES 16u
 
 /* What a command means to the one that cuts the stream. */
 enum {
@@ -627,22 +626,19 @@ static inline uint64_t key_of(const uint8_t *payload, size_t size,
 /* A push stays until newer ones cover every binding it wrote. */
 static void log_push(StateLog *log, const uint8_t *at, MvkStreamCommand h)
 {
-  const size_t first = sizeof(h) + offsetof(MvkPushBuffer, binding);
-  const size_t stride = 64;
-  MvkPushBuffer push;
+  MvkPushHead push;
   if (h.size < sizeof(h) + sizeof(push))
     return;
   memcpy(&push, at + sizeof(h), sizeof(push));
-  uint32_t *slots[PUSH_WRITES];
+  uint32_t *slots[MVK_PUSH_WRITES];
   uint32_t count = push.writes;
-  bool known = count && count <= PUSH_WRITES && push.has_writes &&
+  const uint8_t *writes = at + sizeof(h) + sizeof(push);
+  bool known = count && count <= MVK_PUSH_WRITES && push.has_writes &&
     push.point < PUSH_POINTS && push.set < PUSH_SETS &&
-    h.size == sizeof(h) + sizeof(push) + (count - 1) * stride;
+    h.size == sizeof(h) + sizeof(push) + count * sizeof(MvkPushWrite);
   for (uint32_t i = 0; known && i < count; i++) {
-    struct {
-      uint32_t binding, element, count, type, has_images, has_buffers;
-    } w;
-    memcpy(&w, at + first + i * stride, sizeof(w));
+    MvkPushWrite w;
+    memcpy(&w, writes + i * sizeof(w), sizeof(w));
     known = w.binding < PUSH_BINDINGS && !w.element && w.count == 1 &&
       !w.has_images && w.has_buffers;
     if (known)

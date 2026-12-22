@@ -4955,26 +4955,39 @@ static MVK_NOINLINE bool replay_bind_sets(
 }
 
 static MVK_NOINLINE bool replay_push_descriptor(
-  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *in)
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *in, size_t payload)
 {
-  MvkPushBuffer d;
+  MvkPushHead d;
+  if (payload < sizeof(d))
+    return false;
   memcpy(&d, in, sizeof(d));
-  if (d.writes != 1 || !d.has_writes || d.chain || d.count != 1 ||
-      d.has_images || !d.has_buffers || d.has_views ||
-      (d.type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
-       d.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER))
+  uint64_t layout;
+  if (d.writes - 1 >= MVK_PUSH_WRITES || !d.has_writes || d.chain ||
+      payload != sizeof(d) + d.writes * sizeof(MvkPushWrite) ||
+      !c->fn.vkCmdPushDescriptorSet || !take_handle(c, d.layout, &layout))
     return false;
-  uint64_t layout, handle;
-  if (!c->fn.vkCmdPushDescriptorSet || !take_handle(c, d.layout, &layout) ||
-      !take_handle(c, d.buffer, &handle))
-    return false;
-  VkDescriptorBufferInfo info = {(VkBuffer)handle, d.offset, d.range};
-  VkWriteDescriptorSet write = {
-    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE,
-    d.binding, d.element, 1, d.type, nullptr, &info
-  };
+
+  VkDescriptorBufferInfo infos[MVK_PUSH_WRITES];
+  VkWriteDescriptorSet writes[MVK_PUSH_WRITES];
+  in += sizeof(d);
+  for (uint32_t i = 0; i < d.writes; i++, in += sizeof(MvkPushWrite)) {
+    MvkPushWrite w;
+    memcpy(&w, in, sizeof(w));
+    uint64_t handle;
+    if (w.count != 1 || w.has_images || !w.has_buffers || w.has_views ||
+        (w.chain && i + 1 < d.writes) ||
+        (w.type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+         w.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) ||
+        !take_handle(c, w.buffer, &handle))
+      return false;
+    infos[i] = (VkDescriptorBufferInfo){(VkBuffer)handle, w.offset, w.range};
+    writes[i] = (VkWriteDescriptorSet){
+      VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE,
+      w.binding, w.element, 1, w.type, nullptr, &infos[i]
+    };
+  }
   c->fn.vkCmdPushDescriptorSet(buffer, d.point, (VkPipelineLayout)layout,
-                               d.set, 1, &write);
+                               d.set, d.writes, writes);
   return true;
 }
 
@@ -5155,8 +5168,7 @@ static MVK_NOINLINE __attribute__((aligned(64))) const uint8_t *replay_common(
       break;
     }
     case MVK_OP_vkCmdPushDescriptorSet:
-      if (h.size != RECORD_SIZE(MvkPushBuffer) ||
-          !replay_push_descriptor(c, buffer, in))
+      if (!replay_push_descriptor(c, buffer, in, h.size - sizeof(h)))
         return p;
       break;
     case MVK_OP_vkCmdBindVertexBuffers2:
