@@ -136,6 +136,16 @@ void *memset(void *dst, int c, size_t n)
         n &= 63u;
     }
 #endif
+#ifdef VECTOR_COPY
+    if (n >= 16 && n < 1024) {
+      uint64_t v = (uint8_t)c * 0x0101010101010101ull;
+      v16u all = {v, v};
+      for (size_t i = 0; i + 16 < n; i += 16)
+        *(v16u *)(d + i) = all;
+      *(v16u *)(d + n - 16) = all;
+      return dst;
+    }
+#endif
 #ifdef __x86_64__
     if (n >= 64) {
         void *dd = d;
@@ -177,6 +187,16 @@ void *memset(void *dst, int c, size_t n)
 int memcmp(const void *a, const void *b, size_t n)
 {
     const uint8_t *x = a, *y = b;
+#ifdef VECTOR_COPY
+    while (n >= 16) {
+      v16u differ = *(const v16u *)x ^ *(const v16u *)y;
+      if (differ[0] | differ[1])
+        break;
+      x += 16;
+      y += 16;
+      n -= 16;
+    }
+#endif
     while (n >= 8 && *(const u64u *)x == *(const u64u *)y) {
         x += 8;
         y += 8;
