@@ -2735,7 +2735,8 @@ else()
     find_package(Threads REQUIRED)
     mime_glob(host_sources src/host/*.c src/host/linux/*.c src/host/vmm/*.c src/host/camera/*.c src/guest/lib/png/*.c)
     list(FILTER host_sources EXCLUDE REGEX "/host/vmm/(vm|vcpu|lazy|loader|window)[.]c$")
-    list(APPEND host_sources src/host/gpu/shader.c src/host/gpu/glsl_compat.c src/host/ui/pe_icon.c)
+    list(APPEND host_sources src/host/gpu/shader.c src/host/gpu/glsl_compat.c src/host/gpu/glsl_cache.c
+        src/host/ui/pe_icon.c)
 
     # the protocols of the compositor past the core one, from the descriptions kept in third_party/wayland-protocols.
     find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)

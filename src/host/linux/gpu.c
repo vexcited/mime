@@ -7,6 +7,7 @@
  * back buffers.
  */
 #include "../gpu/gpu.h"
+#include "../gpu/glsl_cache.h"
 #include "../gpu/shader.h"
 #include "../vulkan/await.h"
 #include "../vulkan/mvk_host.h"
@@ -3371,11 +3372,23 @@ static void compile_job(CompileJob *j)
                               j->extra[MIME_SHADER_EVALUATION] ? strlen(j->extra[MIME_SHADER_EVALUATION]) : 0,
                               j->extra[MIME_SHADER_GEOMETRY] ? strlen(j->extra[MIME_SHADER_GEOMETRY]) : 0};
     bool has_extra = j->extra[0] || j->extra[1] || j->extra[2];
-    if (j->compute)
-        mime_shader_compile_compute(j->vs, j->vs_len, &r);
-    else
-        mime_shader_compile_stages(j->vs, j->vs_len, j->fs, j->fs_len, has_extra ? &extra : nullptr, j->bindings,
-                                   j->bindings_len, &r);
+    MimeGlslKey key = mime_glsl_key();
+    mime_glsl_key_add(&key, &j->compute, sizeof(j->compute));
+    mime_glsl_key_add(&key, j->vs, j->vs_len);
+    mime_glsl_key_add(&key, j->fs, j->fs_len);
+    mime_glsl_key_add(&key, j->bindings, j->bindings_len);
+    mime_glsl_key_add(&key, extra.control, extra.control_len);
+    mime_glsl_key_add(&key, extra.evaluation, extra.evaluation_len);
+    mime_glsl_key_add(&key, extra.geometry, extra.geometry_len);
+    if (!mime_glsl_cache_get(&key, &r)) {
+        if (j->compute)
+            mime_shader_compile_compute(j->vs, j->vs_len, &r);
+        else
+            mime_shader_compile_stages(j->vs, j->vs_len, j->fs, j->fs_len, has_extra ? &extra : nullptr, j->bindings,
+                                       j->bindings_len, &r);
+        if (r.ok)
+            mime_glsl_cache_put(&key, &r);
+    }
     MimeGpuStageInfo stage = {};
     SpirvFeedback fb = {};
     bool ok = r.ok;
