@@ -1368,6 +1368,8 @@ typedef struct Channel {
     pthread_cond_t retire_cond;
     uint64_t retired;
     bool retire_stop;
+    uint64_t retire_calls; /* counts what the retirer was woken for. */
+    uint64_t after; /* where the ring goes on behind what runs now. */
     Batch batches[MAX_BATCHES];
     Batch *batch;                  /* recording, or null. */
     SavedCommand saved;
@@ -1663,6 +1665,38 @@ static VkResult wait_timeline(Channel *c, uint64_t value, uint64_t timeout)
     1, &c->timeline, &value
   };
   return g_vk.fn.vkWaitSemaphores(g_vk.device, &info, timeout);
+}
+
+/* A short batch is over before a wait in the driver has gone to sleep. */
+static bool brief_batches(const Channel *c)
+{
+  return __atomic_load_n(&c->batch_ns, __ATOMIC_RELAXED) < 500000;
+}
+
+/* Gives up early once the guest has put anything behind the position in put,
+ * which is null for a wait that nothing cuts short. */
+static VkResult poll_timeline(Channel *c, uint64_t value, uint64_t ns,
+                              const uint64_t *put)
+{
+  uint64_t until = now_ns() + ns;
+  for (uint32_t round = 1;; round++) {
+    uint64_t now = 0;
+    VkResult r = g_vk.fn.vkGetSemaphoreCounterValue(g_vk.device, c->timeline,
+                                                    &now);
+    if (r != VK_SUCCESS || now >= value)
+      return r;
+    if (put && __atomic_load_n(&c->hdr->put, __ATOMIC_ACQUIRE) != *put)
+      return VK_TIMEOUT;
+    if (!(round & 7) && now_ns() >= until)
+      return VK_TIMEOUT;
+    mvk_rest(&c->retire_calls, c->retire_calls, 300);
+  }
+}
+
+static void call_retirer(Channel *c)
+{
+  __atomic_add_fetch(&c->retire_calls, 1, __ATOMIC_RELEASE);
+  pthread_cond_broadcast(&c->retire_cond);
 }
 
 static void wait_value(Channel *c, uint64_t value)
@@ -2048,14 +2082,15 @@ static void submit_batch(Channel *c, Batch *b, uint64_t fence)
 
   b->value = value;
   pthread_mutex_lock(&c->retire_lock);
-  /* A waiting guest can resume without waking the retirement thread.
-   * Keep the new value private until all earlier results are delivered. */
+  /* A waiting guest can resume without waking the retirement thread, as long
+   * as this one has nothing else to do. Keep the new value private until all
+   * earlier results are delivered. */
   if (fence && c->retired == c->submitted &&
       c->fence_head == c->fence_tail &&
-      __atomic_load_n(&c->batch_ns, __ATOMIC_RELAXED) < 500000 &&
+      brief_batches(c) &&
       fence == __atomic_load_n(&c->hdr->want_fence, __ATOMIC_ACQUIRE)) {
     pthread_mutex_unlock(&c->retire_lock);
-    r = wait_timeline(c, value, 160000);
+    r = poll_timeline(c, value, 160000, &c->after);
     pthread_mutex_lock(&c->retire_lock);
     if (r == VK_SUCCESS) {
       record_batch_ns(c, now_ns() - submit_ns);
@@ -2077,7 +2112,7 @@ static void submit_batch(Channel *c, Batch *b, uint64_t fence)
     c->fence_tail++;
   }
   __atomic_store_n(&c->submitted, value, __ATOMIC_RELEASE);
-  pthread_cond_broadcast(&c->retire_cond);
+  call_retirer(c);
   pthread_mutex_unlock(&c->retire_lock);
 }
 
@@ -2104,7 +2139,7 @@ static void commit(Channel *c, uint64_t fence)
         c->fences[c->fence_tail % 256].value = c->submitted;
         c->fences[c->fence_tail % 256].fence = fence;
         c->fence_tail++;
-        pthread_cond_broadcast(&c->retire_cond);
+        call_retirer(c);
         pthread_mutex_unlock(&c->retire_lock);
         return;
       }
@@ -2143,6 +2178,8 @@ static void commit(Channel *c, uint64_t fence)
   submit_batch(c, b, fence);
 }
 
+#define RETIRE_HOT_NS 60000u
+
 /* signals guest fences as their batch timeline values complete. */
 static void *retire_main(void *arg)
 {
@@ -2151,29 +2188,34 @@ static void *retire_main(void *arg)
 
   pthread_mutex_lock(&c->retire_lock);
   for (;;) {
+    bool hot = true;
     while (!c->retire_stop && c->retired == c->submitted &&
-           c->fence_head == c->fence_tail)
+           c->fence_head == c->fence_tail) {
+      if (hot && brief_batches(c)) {
+        uint64_t calls = c->retire_calls;
+        pthread_mutex_unlock(&c->retire_lock);
+        hot = mvk_await(&c->retire_calls, calls, RETIRE_HOT_NS);
+        pthread_mutex_lock(&c->retire_lock);
+        continue;
+      }
       pthread_cond_wait(&c->retire_cond, &c->retire_lock);
+      hot = true;
+    }
     if (c->retire_stop && c->retired == c->submitted &&
         c->fence_head == c->fence_tail)
       break;
 
     uint64_t target = c->submitted;
-    bool brief = false;
-    if (c->fence_head != c->fence_tail) {
-      uint32_t first = c->fence_head % 256;
-      target = c->fences[first].value;
-      brief = c->fences[first].fence <=
-        __atomic_load_n(&c->hdr->want_fence, __ATOMIC_ACQUIRE);
-    }
+    if (c->fence_head != c->fence_tail)
+      target = c->fences[c->fence_head % 256].value;
     bool need_wait = target > c->retired;
     pthread_mutex_unlock(&c->retire_lock);
 
     VkResult r = VK_SUCCESS;
     if (need_wait) {
       r = VK_TIMEOUT;
-      if (brief && __atomic_load_n(&c->batch_ns, __ATOMIC_RELAXED) < 500000)
-        r = wait_timeline(c, target, 100000);
+      if (brief_batches(c))
+        r = poll_timeline(c, target, 100000, nullptr);
       if (r == VK_TIMEOUT)
         r = wait_timeline(c, target, 100000000);
     }
@@ -4001,6 +4043,7 @@ static void present(Channel *c, uint32_t id_, uint64_t fence)
                      VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                      false);
   }
+  c->after = 0; /* the present comes next, a wait would only hold it up. */
   commit(c, fence);
   if (s && s->live && s->chain && s->target.window)
     mvk_wsi_chain_present(&g_vk, s->chain, g_queue, g_family, &s->target,
@@ -7320,6 +7363,7 @@ static bool submit_single(Channel *c, const MimeGpuCmd *cmd,
       fence != __atomic_load_n(&c->hdr->want_fence, __ATOMIC_ACQUIRE))
     return false;
 
+  c->after += available - size;
   SavedCommand *s = &c->saved;
   uint64_t previous = c->submitted;
   if (s->batch && s->batch->value == previous &&
@@ -7783,9 +7827,7 @@ static bool wait_for_work(Channel *c, uint64_t get)
 {
     /* submits pending work before sleeping unless the guest immediately supplies more. */
     if (c->batch) {
-      uint64_t budget = __atomic_load_n(&c->batch_ns, __ATOMIC_RELAXED) < 500000
-                          ? 60000ull
-                          : 40000ull;
+      uint64_t budget = brief_batches(c) ? 60000 : 40000;
       uint64_t end = now_ns() + budget;
       for (;;) {
         for (int i = 0; i < 64; i++) {
@@ -7799,11 +7841,8 @@ static bool wait_for_work(Channel *c, uint64_t get)
       }
       commit(c, 0);
     }
-    for (int i = 0; i < 1024; i++) {
-        if (__atomic_load_n(&c->hdr->put, __ATOMIC_ACQUIRE) != get || __atomic_load_n(&c->stop, __ATOMIC_ACQUIRE))
-            return !__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE);
-        cpu_relax();
-    }
+    if (mvk_await(&c->hdr->put, get, brief_batches(c) ? 60000 : 10000))
+      return !__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE);
     __atomic_store_n(&c->hdr->host_idle, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&c->hdr->put, __ATOMIC_SEQ_CST) == get) {
         while (!__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE) && !mime_wake_wait(c->kick, 100) &&
@@ -8334,6 +8373,7 @@ static void *channel_main(void *arg)
             }
             if (c->pieces && !leave_pieces(c, cmd->op, (uint32_t)available))
               continue;
+            c->after = get + cmd->size;
             get += execute(c, cmd, (uint32_t)available);
             if ((n & 127) == 127 || get == put)
                 publish_ring(c, get);
@@ -8717,7 +8757,7 @@ void mime_gpu_close(uint64_t channel)
     wait_value(c, c->submitted);
     pthread_mutex_lock(&c->retire_lock);
     c->retire_stop = true;
-    pthread_cond_broadcast(&c->retire_cond);
+    call_retirer(c);
     pthread_mutex_unlock(&c->retire_lock);
     pthread_join(c->retirer, nullptr);
     destroy_queries(c);
