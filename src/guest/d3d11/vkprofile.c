@@ -63,6 +63,7 @@ typedef struct Request {
     VkPhysicalDeviceMaintenance8FeaturesKHR maintenance8;
     VkPhysicalDeviceFragmentShadingRateFeaturesKHR vrs;
     VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives;
+    VkPhysicalDeviceRawAccessChainsFeaturesNV raw_access_chains;
     VkPhysicalDeviceAccelerationStructureFeaturesKHR as;
     VkPhysicalDeviceRayQueryFeaturesKHR ray_query;
     VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR rt_maintenance;
@@ -165,6 +166,7 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     WANT(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, p->has_barycentrics = TRUE)
     WANT(VK_KHR_MAINTENANCE_8_EXTENSION_NAME, p->has_maintenance8 = TRUE)
     WANT(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, p->has_compute_derivatives = TRUE)
+    WANT(VK_NV_RAW_ACCESS_CHAINS_EXTENSION_NAME, p->has_raw_access_chains = TRUE)
     WANT(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, p->has_vrs = TRUE)
     WANT(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, p->has_maintenance5 = TRUE)
     WANT(VK_EXT_HDR_METADATA_EXTENSION_NAME, (void)0)
@@ -288,6 +290,10 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
         SET(r->derivatives, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR);
         LINK(r->derivatives);
     }
+    if (p->has_raw_access_chains) {
+        SET(r->raw_access_chains, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAW_ACCESS_CHAINS_FEATURES_NV);
+        LINK(r->raw_access_chains);
+    }
     if (p->has_rt) {
         SET(r->as, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR);
         SET(r->ray_query, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR);
@@ -399,6 +405,8 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     r->derivatives.computeDerivativeGroupQuads = FALSE;
     if (!r->derivatives.computeDerivativeGroupLinear)
         p->has_compute_derivatives = FALSE;
+    if (!r->raw_access_chains.shaderRawAccessChains)
+        p->has_raw_access_chains = FALSE;
     /* for copies between depth or stencil and color images. */
     if (!r->maintenance8.maintenance8)
         p->has_maintenance8 = FALSE;

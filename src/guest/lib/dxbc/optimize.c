@@ -295,6 +295,8 @@ static int is_literal(uint32_t op, uint32_t k)
     case SpvOpBranchConditional:
     case SpvOpSwitch:
       return k >= 1;
+    case SpvOpRawAccessChainNV:
+      return k == 4;
     default:
       return image_mask(op) == k;
   }
@@ -313,6 +315,7 @@ static int is_known(uint32_t op)
     case SpvOpImageTexelPointer:
     case SpvOpLoad:
     case SpvOpAccessChain:
+    case SpvOpRawAccessChainNV:
     case SpvOpArrayLength:
     case SpvOpVectorShuffle:
     case SpvOpCompositeConstruct:
@@ -409,6 +412,7 @@ static int is_pure(uint32_t op)
 {
   switch (op) {
     case SpvOpAccessChain:
+    case SpvOpRawAccessChainNV:
     case SpvOpArrayLength:
     case SpvOpExtInst:
     case SpvOpDot:

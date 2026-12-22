@@ -190,6 +190,8 @@ typedef struct DxbcCompileOptions {
     uint32_t inf_nan_widths;
     /* direct3d 11 constant buffers bound directly in set 2 via push descriptors instead of the heap. */
     int direct_cb;
+    /* the gpu has VK_NV_raw_access_chains. */
+    int raw_access_chains;
 } DxbcCompileOptions;
 
 /* what a stage slot holds, as the shader declares it. */

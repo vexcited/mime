@@ -281,6 +281,7 @@ static HRESULT acquire_vulkan_device(D3dDevice *device, IDXGIAdapter *adapter, c
     COPY(has_push_descriptor);
     if (!vk->vkCmdPushDescriptorSetKHR)
         device->has_push_descriptor = FALSE;
+    COPY(has_raw_access_chains);
     COPY(inf_nan_widths);
     COPY(has_video);
     COPY(has_vrs);

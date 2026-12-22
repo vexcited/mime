@@ -813,6 +813,37 @@ static uint32_t ssbo_elem_ptr(Compiler *c, const DxbcOperand *resource, uint32_t
     return resource->nonuniform ? nonuniform(c, ptr, DXBC_HEAP_STORAGE_BUFFER) : ptr;
 }
 
+/*
+ * lanes words from word base on, which may be at any word. nvidia checks each
+ * component against the size of the buffer.
+ */
+static uint32_t ssbo_raw_ptr(Compiler *c, const DxbcOperand *resource,
+                             uint32_t idx, uint32_t base, uint32_t lanes)
+{
+  int rw = resource->type == OPERAND_UNORDERED_ACCESS_VIEW;
+  uint32_t block, storage = SpvStorageClassStorageBuffer;
+  uint32_t var = ssbo_heap_var(c, rw, 0, &block);
+  uint32_t buffer = spv_access(&c->b, spv_type_pointer(&c->b, storage, block),
+                               var, &idx, 1);
+  if (resource->nonuniform)
+    nonuniform(c, buffer, DXBC_HEAP_STORAGE_BUFFER);
+
+  spv_capability(&c->b, SpvCapabilityRawAccessChainsNV);
+  spv_extension(&c->b, "SPV_NV_raw_access_chains");
+  uint32_t zero = uconst(c, 0);
+  uint32_t bytes = spv_op2(&c->b, SpvOpShiftLeftLogical, c->t_u32, base,
+                           uconst(c, 2));
+  uint32_t words[5] = {
+    buffer, zero, zero, bytes,
+    SpvRawAccessChainOperandsRobustnessPerComponentNVMask,
+  };
+  uint32_t type = spv_type_pointer(&c->b, storage, c->t_vec[K_UINT][lanes]);
+  uint32_t ptr = spv_op(&c->b, SpvOpRawAccessChainNV, type, words, 5);
+  return resource->nonuniform
+    ? nonuniform(c, ptr, DXBC_HEAP_STORAGE_BUFFER)
+    : ptr;
+}
+
 static uint32_t ssbo_length_words(Compiler *c, const DxbcOperand *resource, uint32_t idx)
 {
     int rw = resource->type == OPERAND_UNORDERED_ACCESS_VIEW;
@@ -3189,6 +3220,45 @@ static void ssbo_store_vec_dyn(Compiler *c, const DxbcOperand *resource, uint32_
     spv_label(&c->b, merge);
 }
 
+/* the bytes word first is aligned to when word 0 is aligned to align words. */
+static uint32_t raw_alignment(uint32_t align, uint32_t first)
+{
+  return 4 * (first & 1 ? 1 : first & 2 && align > 2 ? 2 : align);
+}
+
+/* the words named in used, and those between them. */
+static void ssbo_load_raw(Compiler *c, const DxbcOperand *resource,
+                          uint32_t idx, uint32_t base, uint8_t used,
+                          uint32_t align, uint32_t words[4])
+{
+  uint32_t first = (uint32_t)__builtin_ctz(used);
+  uint32_t lanes = 32 - (uint32_t)__builtin_clz(used) - first;
+  if (first)
+    base = spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, uconst(c, first));
+  uint32_t load[3] = {
+    ssbo_raw_ptr(c, resource, idx, base, lanes),
+    SpvMemoryAccessAlignedMask,
+    raw_alignment(align, first),
+  };
+  uint32_t v = spv_op(&c->b, SpvOpLoad, c->t_vec[K_UINT][lanes], load, 3);
+  for (uint32_t k = 0; k < lanes; k++)
+    words[first + k] = extract(c, c->t_u32, v, k);
+}
+
+static void ssbo_store_raw(Compiler *c, const DxbcOperand *resource,
+                           uint32_t idx, uint32_t base, uint32_t lanes,
+                           uint32_t align, const uint32_t vals[4])
+{
+  uint32_t type = c->t_vec[K_UINT][lanes];
+  uint32_t store[4] = {
+    ssbo_raw_ptr(c, resource, idx, base, lanes),
+    spv_op(&c->b, SpvOpCompositeConstruct, type, vals, lanes),
+    SpvMemoryAccessAlignedMask,
+    raw_alignment(align, 0),
+  };
+  spv_op_void(&c->b, SpvOpStore, store, 4);
+}
+
 /* ld_raw and ld_structured: reads the words the resource swizzle names. */
 static void load_words(Compiler *c, const DxbcInstruction *ins, int structured)
 {
@@ -3210,7 +3280,10 @@ static void load_words(Compiler *c, const DxbcInstruction *ins, int structured)
         uint32_t words[4] = {0, 0, 0, 0};
         int struct_safe4 = structured && align == 4 && stride % 16 == 0 && has_off && off_bytes + 16 <= stride;
         int struct_safe2 = structured && align >= 2 && stride % 8 == 0 && has_off;
-        if (used == 0xF || (struct_safe4 && popcount(used) >= 3)) {
+        int raw = c->options && c->options->raw_access_chains;
+        if (raw && !struct_safe4 && popcount(used) > 1) {
+            ssbo_load_raw(c, resource, idx, base, used, align, words);
+        } else if (used == 0xF || (struct_safe4 && popcount(used) >= 3)) {
             if (struct_safe4) {
                 uint32_t elem = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, uconst(c, 2));
                 uint32_t v4 = spv_load(&c->b, c->t_vec[K_UINT][4], ssbo_elem_ptr(c, resource, idx, 2, elem));
@@ -3295,6 +3368,12 @@ static void store_words(Compiler *c, const DxbcInstruction *ins, int structured)
         uint32_t idx = ssbo_index(c, resource);
         int struct_safe4 = structured && align == 4 && stride % 16 == 0 && has_off && off_bytes + 16 <= stride;
         int struct_safe2 = structured && align >= 2 && stride % 8 == 0 && has_off;
+        int raw = c->options && c->options->raw_access_chains;
+        /* masks of more than one component start at x and have no holes. */
+        if (raw && !struct_safe4 && mask > 1 && !(mask & (mask + 1))) {
+            ssbo_store_raw(c, resource, idx, base, popcount(mask), align, vals);
+            return;
+        }
         if (mask == 0xF) {
             if (struct_safe4) {
                 uint32_t elem = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, uconst(c, 2));

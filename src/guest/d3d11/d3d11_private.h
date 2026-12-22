@@ -687,6 +687,7 @@ struct D3dDevice {
     BOOL has_logic_op, has_depth_bounds, has_geometry, has_tessellation;
     BOOL has_null_descriptor;
     BOOL has_push_descriptor;
+    BOOL has_raw_access_chains;
     UINT inf_nan_widths;
     BOOL has_video;
     /* features the shared device enables for direct3d 12, whose state shader objects need before every draw. */

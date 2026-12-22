@@ -221,6 +221,14 @@ static VkShaderEXT make_shader(D3dDevice *device, D3dStage stage, const DxbcShad
     return shader;
 }
 
+/* what the device's gpu lets a shader use. */
+static void gpu_options(const D3dDevice *device, DxbcCompileOptions *options)
+{
+  options->inf_nan_widths = device->inf_nan_widths;
+  options->direct_cb = device->cb_layout != VK_NULL_HANDLE;
+  options->raw_access_chains = device->has_raw_access_chains;
+}
+
 static DxbcCompileOptions so_options(const D3dShader *shader)
 {
     DxbcCompileOptions options = {};
@@ -247,8 +255,7 @@ VkShaderEXT D3dShaderVariant(D3dShader *shader, UINT primitive)
     if (!gs)
         return shader->shader;
     DxbcCompileOptions options = so_options(shader);
-    options.inf_nan_widths = shader->child.device->inf_nan_widths;
-    options.direct_cb = shader->child.device->cb_layout != VK_NULL_HANDLE;
+    gpu_options(shader->child.device, &options);
     DxbcShaderInfo info;
     VkShaderEXT variant = VK_NULL_HANDLE;
     if (!dxbc_compile(gs, length, &options, &info, &g_d3d_allocator))
@@ -276,8 +283,7 @@ VkShaderEXT D3dShaderDual(D3dShader *shader)
     if (shader->dual)
         return shader->dual;
     DxbcCompileOptions options = {};
-    options.inf_nan_widths = shader->child.device->inf_nan_widths;
-    options.direct_cb = shader->child.device->cb_layout != VK_NULL_HANDLE;
+    gpu_options(shader->child.device, &options);
     options.dual_source = 1;
     DxbcShaderInfo info;
     VkShaderEXT variant = VK_NULL_HANDLE;
@@ -363,8 +369,7 @@ HRESULT D3dCreateShader(D3dDevice *device, D3dStage stage, const void *bytecode,
         shader->rasterized_stream = rasterized_stream;
         options = so_options(shader);
     }
-    options.inf_nan_widths = device->inf_nan_widths;
-    options.direct_cb = device->cb_layout != VK_NULL_HANDLE;
+    gpu_options(device, &options);
     const void *code = bytecode;
     SIZE_T code_length = length;
     void *passthrough = nullptr;

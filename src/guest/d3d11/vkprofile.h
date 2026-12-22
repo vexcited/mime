@@ -29,6 +29,8 @@ typedef struct MimeVkProfile {
     BOOL has_native16, has_waves, has_mesh;
     /* 64-bit atomics on typed views and on shared memory. */
     BOOL has_atomic64, has_shared_atomic64;
+    /* buffers read and written at any word with one check per component, on nvidia. */
+    BOOL has_raw_access_chains;
     BOOL has_barycentrics, has_maintenance5, has_maintenance8, has_compute_derivatives, has_mesh_derivatives, has_msaa_storage;
     /* float widths whose nans, infinities and signed zeros shaders can keep: 1 for 16, 2 for 32, 4 for 64 bits. */
     UINT inf_nan_widths;
