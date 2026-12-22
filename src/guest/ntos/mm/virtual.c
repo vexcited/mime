@@ -1958,6 +1958,8 @@ static BOOLEAN query_region(PMMADDRESS_SPACE as, ULONG_PTR va, PMEMORY_BASIC_INF
     info->RegionSize = end - va;
     info->State = committed ? MEM_COMMIT : MEM_RESERVE;
     info->Protect = prot;
+    if (committed && prot != PAGE_NOACCESS && vad->Section && (vad->Section->Flags & MI_SECTION_WRITE_COMBINE))
+        info->Protect |= PAGE_WRITECOMBINE;
     /* windows reports the shared user data page and the hypervisor's as private memory. */
     BOOLEAN system_page = vad->StartVa == MIME_USER_KUSER_SHARED || vad->StartVa == MIME_HYPERVISOR_SHARED_PAGE_VA;
     info->Type = vad->Type == MiVadImage ? MEM_IMAGE : vad->Type == MiVadPrivate || system_page ? MEM_PRIVATE : MEM_MAPPED;

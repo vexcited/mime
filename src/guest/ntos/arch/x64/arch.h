@@ -274,6 +274,7 @@ extern ULONG64 KiXsaveMask;
 
 #define MI_PTE_SET_RO(p) ((p) & ~MM_PTE_RW)
 #define MI_PTE_SET_RW(p) ((p) | MM_PTE_RW)
+#define MI_PTE_SET_WRITE_COMBINE(p) ((p) | MM_PTE_PWT)
 #define MI_PTE_IS_RO(p) (((p) & MM_PTE_RW) == 0)
 #define MI_PTE_IS_USER(p) (((p) & MM_PTE_USER) != 0)
 #define MI_PTE_SET_USER(p) ((p) | MM_PTE_USER)

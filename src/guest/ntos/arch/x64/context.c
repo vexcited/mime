@@ -1304,8 +1304,8 @@ void KiInitializeProcessorArch(void)
     KiWriteMsr(MSR_LSTAR, g_genuine_lstar ? g_genuine_lstar : (ULONG64)KiSystemCall64);
     KiWriteMsr(MSR_CSTAR, g_genuine_cstar ? g_genuine_cstar : (ULONG64)KiSystemCall32);
     KiWriteMsr(MSR_FMASK, 0x47700);
-    /* the default PAT, with write combining at index 4. */
-    KiWriteMsr(MSR_PAT, 0x0007040100070406ull);
+    /* write through and nothing else set in an entry means write combining, as on windows. */
+    KiWriteMsr(MSR_PAT, 0x0007010600070106ull);
     KiWriteMsr(MSR_SYSENTER_CS, 0);
     KiWriteMsr(MSR_SYSENTER_ESP, 0);
     KiWriteMsr(MSR_SYSENTER_EIP, 0);

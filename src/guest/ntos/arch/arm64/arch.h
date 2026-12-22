@@ -165,6 +165,7 @@ typedef struct _KJUMP_BUFFER {
 
 #define MI_PTE_SET_RO(p) ((p) | MM_PTE_AP_RO)
 #define MI_PTE_SET_RW(p) ((p) & ~MM_PTE_AP_RO)
+#define MI_PTE_SET_WRITE_COMBINE(p) (((p) & ~MM_PTE_ATTR(7)) | MM_PTE_UNCACHED)
 #define MI_PTE_IS_RO(p) (((p) & MM_PTE_AP_RO) != 0)
 #define MI_PTE_IS_USER(p) (((p) & MM_PTE_AP_EL0) != 0)
 #define MI_PTE_SET_USER(p) ((p) | MM_PTE_AP_EL0)

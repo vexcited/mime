@@ -262,6 +262,8 @@ ULONG64 MiSectionPteAttrs(PSECTION s, ULONG protect, ULONG64 pa, BOOLEAN shared)
         (protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
                     PAGE_EXECUTE_WRITECOPY | PAGE_EXECUTE_READWRITE)))
         attrs = MI_PTE_SET_SHADOW_NX(attrs);
+    if (s->Flags & MI_SECTION_WRITE_COMBINE)
+        attrs = MI_PTE_SET_WRITE_COMBINE(attrs);
     return attrs;
 }
 
@@ -2203,6 +2205,8 @@ NTSTATUS NTAPI MmCreatePhysicalSection(ULONG64 pa, SIZE_T size, PVOID *section)
         return status;
     memset(s, 0, sizeof(*s));
     s->Flags = SEC_COMMIT | MI_SECTION_PHYSICAL;
+    if (!MiGetPfn(pa))
+        s->Flags |= MI_SECTION_WRITE_COMBINE;
     s->Protect = PAGE_READWRITE;
     s->Size = size;
     s->PageCount = (ULONG)BYTES_TO_PAGES(size);
@@ -2947,7 +2951,7 @@ NTSTATUS NTAPI NtQuerySection(HANDLE handle, ULONG klass, PVOID info, SIZE_T len
     memset(&out, 0, sizeof(out));
     if (klass == 0) {
         out.basic.AllocationAttributes = s->Flags & ~(MI_SECTION_PHYSICAL | MI_SECTION_SHARE_SOURCE | MI_SECTION_WRITABLE_WINDOW |
-                                                     MI_SECTION_WRITE_BACK);
+                                                     MI_SECTION_WRITE_BACK | MI_SECTION_WRITE_COMBINE);
         /* windows names the file behind a section among its attributes, read on the sections of \KnownDlls. */
         if (s->File)
             out.basic.AllocationAttributes |= SEC_FILE;

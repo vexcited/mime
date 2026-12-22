@@ -1436,6 +1436,7 @@ typedef struct _MI_IMAGE_INFO {
 #define MI_SECTION_PHYSICAL 0x00000001 /* Flags: the pages belong to the creator. */
 #define MI_SECTION_SHARE_SOURCE 0x00000002 /* Flags: read-only data section whose pages are the file's own. */
 #define MI_SECTION_WRITABLE_WINDOW 0x00000004 /* Flags: the pages are the file's own and views write them, see IoGetFileWindowEx. */
+#define MI_SECTION_WRITE_COMBINE 0x00000010 /* Flags: the pages are memory of a device, past ram. */
 #define MI_SECTION_WRITE_BACK 0x00000008 /* Flags: the pages are a copy of a file that views write, see MiSectionWriteBack. */
 
 typedef struct _MI_SEGMENT {
