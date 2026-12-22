@@ -188,12 +188,29 @@ static BYTE *shadow_of(D3dResource *r)
     return r->buf.shadow;
 }
 
+/* the list reads bytes of its own, the buffer gets them once the list has run. */
+static void update_in_list(D3dContext *c, D3dResource *r, UINT offset, UINT size, const void *data)
+{
+    const D3dRingSlice *slice = D3dContextListRange(c, r);
+    const BYTE *old = slice ? slice->mapped : r->buf.shadow ? r->buf.shadow : r->buf.mapped;
+    slice = D3dContextListDiscard(c, r);
+    if (!slice)
+        return;
+    if (size < r->buf.size)
+        memcpy(slice->mapped, old, r->buf.size);
+    memcpy(slice->mapped + offset, data, size);
+}
+
 static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size, const void *data)
 {
     D3dDevice *device = c->child.device;
     if (offset >= r->buf.size || !size)
         return;
     size = D3D_MIN(size, r->buf.size - offset);
+    if (r->buf.mapped && c->type == D3D11_DEVICE_CONTEXT_DEFERRED) {
+        update_in_list(c, r, offset, size, data);
+        return;
+    }
     if (r->buf.mapped) {
         BOOL part = size < r->buf.size;
         BYTE *shadow = r->buf.gpu_written ? nullptr :

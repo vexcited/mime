@@ -171,15 +171,19 @@ BOOL D3dContextRingAlloc(D3dContext *c, VkDeviceSize size, VkDeviceSize align, D
 
 const D3dRingSlice *D3dContextListRange(const D3dContext *c, const D3dResource *r)
 {
-    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE || r->usage != D3D11_USAGE_DYNAMIC)
+    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE || !r->buf.mapped)
         return nullptr;
+    /* where the last list that looked had it, often the same place in this one. */
+    UINT hint = __atomic_load_n(&r->buf.list_range, __ATOMIC_RELAXED);
+    if (hint < c->list_range_count && c->list_ranges[hint].resource == r)
+        return &c->list_ranges[hint].slice;
     for (UINT i = 0; i < c->list_range_count; i++)
         if (c->list_ranges[i].resource == r)
             return &c->list_ranges[i].slice;
     return nullptr;
 }
 
-/* a deferred discard gives the buffer new bytes owned by the list, which later commands read. */
+/* a deferred discard or update gives the buffer new bytes owned by the list, which later commands read. */
 const D3dRingSlice *D3dContextListDiscard(D3dContext *c, D3dResource *r)
 {
     D3dRingSlice slice;
@@ -192,6 +196,7 @@ const D3dRingSlice *D3dContextListDiscard(D3dContext *c, D3dResource *r)
     for (UINT i = 0; i < c->list_range_count; i++)
         if (c->list_ranges[i].resource == r) {
             c->list_ranges[i].slice = slice;
+            __atomic_store_n(&r->buf.list_range, i, __ATOMIC_RELAXED);
             return &c->list_ranges[i].slice;
         }
     if (c->list_range_count == c->list_range_capacity) {
@@ -206,6 +211,7 @@ const D3dRingSlice *D3dContextListDiscard(D3dContext *c, D3dResource *r)
     }
     c->list_ranges[c->list_range_count].resource = r;
     c->list_ranges[c->list_range_count].slice = slice;
+    __atomic_store_n(&r->buf.list_range, c->list_range_count, __ATOMIC_RELAXED);
     return &c->list_ranges[c->list_range_count++].slice;
 }
 
@@ -3240,6 +3246,9 @@ typedef struct D3dCommandList {
     UINT chunk_count;
     D3dResource **resources;
     UINT resource_count;
+    /* the last bytes of the constant buffers it updates. */
+    struct D3dListRange *updates;
+    UINT update_count;
     IUnknown **held;
     UINT held_count;
     UINT64 last_serial;
@@ -3292,6 +3301,7 @@ static ULONG STDMETHODCALLTYPE list_release(void *iface)
     if (!cached)
         D3dDefer(device, list->last_serial, D3D_GARBAGE_COMMAND_POOL, (UINT64)list->pool);
     HeapFree(GetProcessHeap(), 0, list->held);
+    HeapFree(GetProcessHeap(), 0, list->updates);
     HeapFree(GetProcessHeap(), 0, list->chunks);
     HeapFree(GetProcessHeap(), 0, list->resources);
     D3dChildRelease(&list->child);
@@ -3352,6 +3362,10 @@ static void STDMETHODCALLTYPE execute_command_list(ID3D11DeviceContext4 *iface, 
     for (UINT i = 0; i < list->resource_count; i++)
         if (list->resources[i]->last_use < serial)
             list->resources[i]->last_use = serial;
+    for (UINT i = 0; i < list->update_count; i++) {
+        D3dResource *r = list->updates[i].resource;
+        D3dCtxUpdateSubresource(c, r->iface, 0, nullptr, list->updates[i].slice.mapped, r->buf.size, 0, 0);
+    }
     if (!restore)
         clear_state(c);
 }
@@ -3489,6 +3503,14 @@ static HRESULT STDMETHODCALLTYPE finish_command_list(ID3D11DeviceContext4 *iface
     c->list_resources = nullptr;
     c->list_resource_count = c->list_resource_capacity = 0;
     c->list_map_count = 0;
+    for (UINT i = 0; i < c->list_range_count; i++)
+        if (c->list_ranges[i].resource->usage != D3D11_USAGE_DYNAMIC)
+            c->list_ranges[list->update_count++] = c->list_ranges[i];
+    if (list->update_count) {
+        list->updates = c->list_ranges;
+        c->list_ranges = nullptr;
+        c->list_range_capacity = 0;
+    }
     c->list_range_count = 0;
     c->pending_barrier = FALSE;
     *out = &list->iface;

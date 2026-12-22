@@ -387,6 +387,8 @@ struct D3dResource {
         UINT version;
         /* a binding table named it. */
         BOOL in_table;
+        /* where the last command list to give it new bytes keeps them. */
+        UINT list_range;
         /* ranges left behind by renames, for reuse. */
         void *spares;
         /* uniform buffer descriptor of the whole current range, made on first bind. */
@@ -1227,7 +1229,7 @@ struct D3dContext {
     D3dResource **list_resources;
     UINT list_resource_count, list_resource_capacity;
     UINT64 list_id;
-    /* dynamic buffers a deferred context discarded, replaced by the list's own bytes. */
+    /* buffers a deferred context gave new bytes, which the list owns. */
     struct D3dListRange {
         D3dResource *resource;
         D3dRingSlice slice;
