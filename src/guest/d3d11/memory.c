@@ -9,10 +9,14 @@
 #include "d3d11_private.h"
 
 #define BLOCK_SIZE (64ull << 20)
+#define LOCAL_BLOCK_SIZE (16ull << 20)
 #define RING_CHUNK_SIZE (4ull << 20)
+/* chunks past these are upload memory, as when a program loads its textures. */
+#define RING_LOCAL_MAX 16
 /* a block empty this long is given back, looked for at most this often. */
 #define EMPTY_MS 2000
 #define SWEEP_MS 500
+#define LOCAL_RETRY_MS 1000
 
 typedef struct D3dRange {
     VkDeviceSize offset, size;
@@ -39,6 +43,7 @@ struct D3dRingChunk {
     VkDeviceSize head;
     UINT64 serial;
     VkDescriptorSet table_set;
+    BOOL local;
 };
 
 static const VkBufferUsageFlags BUFFER_USAGE =
@@ -64,6 +69,8 @@ static int pick_type(D3dDevice *device, D3dMemoryKind kind, UINT allowed)
         [D3D_MEMORY_READBACK] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0},
+        [D3D_MEMORY_LOCAL] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, 0},
     };
     for (UINT w = 0; w < 3 && wanted[kind][w]; w++)
         for (UINT i = 0; i < device->memory.memoryTypeCount; i++) {
@@ -207,6 +214,7 @@ void D3dMemorySweep(D3dDevice *device, BOOL now)
                 if (chunk->table_set)
                     device->vk.vkFreeDescriptorSets(device->vk.device, device->table_pool, 1, &chunk->table_set);
                 D3dFree(device, &chunk->alloc);
+                device->ring_local_count -= chunk->local;
                 HeapFree(GetProcessHeap(), 0, chunk);
             } else {
                 link = &chunk->next;
@@ -277,11 +285,12 @@ static HRESULT allocate(D3dDevice *device, D3dMemoryKind kind, BOOL image, UINT 
         }
     if (!block) {
         VkDeviceSize whole = D3D_ALIGN(size, 1 << 16);
-        block = new_block(device, kind, image, type, D3D_MAX(BLOCK_SIZE, whole));
+        VkDeviceSize usual = kind == D3D_MEMORY_LOCAL ? LOCAL_BLOCK_SIZE : BLOCK_SIZE;
+        block = new_block(device, kind, image, type, D3D_MAX(usual, whole));
         /* near the end of the budget, empty blocks go back and a block just big enough may still fit. */
         if (!block && sweep_blocks(device, TRUE))
-            block = new_block(device, kind, image, type, D3D_MAX(BLOCK_SIZE, whole));
-        if (!block && whole < BLOCK_SIZE)
+            block = new_block(device, kind, image, type, D3D_MAX(usual, whole));
+        if (!block && whole < usual)
             block = new_block(device, kind, image, type, whole);
         if (!block || !take_range(block, size, align, &offset)) {
             ReleaseSRWLockExclusive(&device->memory_lock);
@@ -304,6 +313,11 @@ HRESULT D3dAllocBuffer(D3dDevice *device, D3dMemoryKind kind, VkDeviceSize size,
     UINT type = device->buffer_types[kind];
     if (type == ~0u)
         return E_OUTOFMEMORY;
+    if (kind == D3D_MEMORY_LOCAL && (type == device->buffer_types[D3D_MEMORY_UPLOAD] ||
+                                     GetTickCount64() < device->local_retry)) {
+        kind = D3D_MEMORY_UPLOAD;
+        type = device->buffer_types[kind];
+    }
     /*
      * texel views, uniform buffers and whole-texel copies all align to 256 bytes. sizes round up too, so small
      * buffers leave no gaps in the free list.
@@ -314,6 +328,11 @@ HRESULT D3dAllocBuffer(D3dDevice *device, D3dMemoryKind kind, VkDeviceSize size,
     if (FAILED(hr) && kind == D3D_MEMORY_DEVICE && (other = system_type(device, device->buffer_bits)) >= 0 &&
         (UINT)other != type)
         hr = allocate(device, kind, FALSE, (UINT)other, D3D_ALIGN(size, align), align, out);
+    if (FAILED(hr) && kind == D3D_MEMORY_LOCAL) {
+        device->local_retry = GetTickCount64() + LOCAL_RETRY_MS;
+        hr = allocate(device, D3D_MEMORY_UPLOAD, FALSE, device->buffer_types[D3D_MEMORY_UPLOAD],
+                      D3D_ALIGN(size, align), align, out);
+    }
     return hr;
 }
 
@@ -420,6 +439,8 @@ HRESULT D3dMemoryInit(D3dDevice *device)
         return E_FAIL;
     if (device->buffer_types[D3D_MEMORY_READBACK] == ~0u)
         device->buffer_types[D3D_MEMORY_READBACK] = device->buffer_types[D3D_MEMORY_UPLOAD];
+    if (device->buffer_types[D3D_MEMORY_LOCAL] == ~0u)
+        device->buffer_types[D3D_MEMORY_LOCAL] = device->buffer_types[D3D_MEMORY_UPLOAD];
     return S_OK;
 }
 
@@ -428,22 +449,35 @@ HRESULT D3dMemoryInit(D3dDevice *device)
 static D3dRingChunk *ring_chunk(D3dDevice *device, VkDeviceSize size)
 {
     UINT64 completed = D3dCompleted(device);
+    /* the first one that fits, a local one when it can be. */
+    D3dRingChunk **found = nullptr;
     for (D3dRingChunk **link = &device->ring_chunks; *link; link = &(*link)->next) {
         D3dRingChunk *chunk = *link;
-        if (chunk->serial <= completed && chunk->alloc.size >= size) {
-            *link = chunk->next;
-            chunk->next = nullptr;
-            chunk->head = 0;
-            return chunk;
-        }
+        if (chunk->serial > completed || chunk->alloc.size < size)
+            continue;
+        if (!found || chunk->local)
+            found = link;
+        if (chunk->local)
+            break;
+    }
+    BOOL local = size <= RING_CHUNK_SIZE && device->ring_local_count < RING_LOCAL_MAX;
+    if (found && ((*found)->local || !local)) {
+        D3dRingChunk *chunk = *found;
+        *found = chunk->next;
+        chunk->next = nullptr;
+        chunk->head = 0;
+        return chunk;
     }
     D3dRingChunk *chunk = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*chunk));
     if (!chunk)
         return nullptr;
-    if (FAILED(D3dAllocBuffer(device, D3D_MEMORY_UPLOAD, D3D_MAX(RING_CHUNK_SIZE, size), 256, &chunk->alloc))) {
+    chunk->local = local;
+    if (FAILED(D3dAllocBuffer(device, local ? D3D_MEMORY_LOCAL : D3D_MEMORY_UPLOAD, D3D_MAX(RING_CHUNK_SIZE, size), 256,
+                              &chunk->alloc))) {
         HeapFree(GetProcessHeap(), 0, chunk);
         return nullptr;
     }
+    device->ring_local_count += local;
     return chunk;
 }
 
@@ -539,7 +573,7 @@ static D3dCbChunk *cb_chunk(D3dDevice *device)
         return nullptr;
     /* an extra window past the last slice keeps every descriptor inside the buffer. */
     UINT count = (UINT)(D3D_CB_CHUNK_SIZE / D3D_CB_STEP);
-    if (FAILED(D3dAllocBuffer(device, D3D_MEMORY_UPLOAD, D3D_CB_CHUNK_SIZE + CB_WINDOW, D3D_CB_STEP, &chunk->alloc))) {
+    if (FAILED(D3dAllocBuffer(device, D3D_MEMORY_LOCAL, D3D_CB_CHUNK_SIZE + CB_WINDOW, D3D_CB_STEP, &chunk->alloc))) {
         HeapFree(GetProcessHeap(), 0, chunk);
         return nullptr;
     }

@@ -574,6 +574,8 @@ static void mark_write(D3dContext *c, const D3dResource *r, UINT sub, VkPipeline
 void D3dContextSyncTransfer(D3dContext *c, VkCommandBuffer cmd, D3dResource *src, D3dResource *dst,
                             UINT dst_sub, VkPipelineStageFlags2 stage)
 {
+    if (dst && dst->dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+        dst->buf.gpu_written = TRUE;
     if (c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE)
         return;
     VkPipelineStageFlags2 src_s = 0, dst_s = 0;

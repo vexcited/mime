@@ -234,6 +234,7 @@ typedef enum D3dMemoryKind {
     D3D_MEMORY_DEVICE,   /* gpu memory, not mapped. */
     D3D_MEMORY_UPLOAD,   /* guest ram the cpu writes and the gpu reads. */
     D3D_MEMORY_READBACK, /* guest ram the gpu writes and the cpu reads, cached. */
+    D3D_MEMORY_LOCAL,    /* gpu memory the cpu writes and is slow to read, or upload memory without any. */
     D3D_MEMORY_KINDS
 } D3dMemoryKind;
 
@@ -336,6 +337,10 @@ struct D3dResource {
         VkBuffer buffer;
         VkDeviceSize offset;
         BYTE *mapped;
+        /* what the cpu wrote, from the first update of a part on. */
+        BYTE *shadow;
+        /* a copy may have changed the bytes since the cpu wrote them. */
+        BOOL gpu_written;
         /* changes with each rename, so contexts rebind. */
         UINT version;
         /* a binding table named it. */
@@ -727,6 +732,8 @@ struct D3dDevice {
     /* when empty blocks were last looked for, to give back the ones that stayed empty. */
     ULONGLONG blocks_swept;
     UINT buffer_types[D3D_MEMORY_KINDS];
+    /* when to ask for local memory again after there was none. */
+    ULONGLONG local_retry;
     UINT buffer_bits; /* the memory types buffers may take. */
     UINT image_type_device;
 
@@ -740,6 +747,7 @@ struct D3dDevice {
     UINT kept_format_count;
     D3dRingChunk *ring_chunks;
     D3dRingChunk *ring_current;
+    UINT ring_local_count;
 
     /* where dynamic constant buffers go when discarded. the lock is for what other threads give back. */
     SRWLOCK cb_lock;

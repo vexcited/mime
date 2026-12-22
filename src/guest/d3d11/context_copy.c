@@ -174,6 +174,20 @@ void D3dContextUnmapSurface(D3dContext *c, D3dResource *r) { D3dCtxUnmap(c, r->i
 
 /* ------------------------------------------------------------------ update */
 
+/*
+ * reading video memory back is slow, so a buffer updated in parts keeps its
+ * bytes here too.
+ */
+static BYTE *shadow_of(D3dResource *r)
+{
+    if (!r->buf.shadow) {
+        r->buf.shadow = HeapAlloc(GetProcessHeap(), 0, r->buf.size);
+        if (r->buf.shadow)
+            memcpy(r->buf.shadow, r->buf.mapped, r->buf.size);
+    }
+    return r->buf.shadow;
+}
+
 static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size, const void *data)
 {
     D3dDevice *device = c->child.device;
@@ -181,13 +195,17 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
         return;
     size = D3D_MIN(size, r->buf.size - offset);
     if (r->buf.mapped) {
+        BOOL part = size < r->buf.size;
+        BYTE *shadow = r->buf.gpu_written ? nullptr :
+                       part ? shadow_of(r) : r->buf.shadow;
+        if (shadow)
+            memcpy(shadow + offset, data, size);
         /* the gpu may be reading the mapped memory: take a new range and carry the old bytes over. */
         if (r->last_use > __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE)) {
             renaming(c);
-            BYTE *old = r->buf.mapped;
-            if (D3dBufferRename(device, r)) {
-                if (offset || size < r->buf.size)
-                    memcpy(r->buf.mapped, old, r->buf.size);
+            if ((!part || shadow) && D3dBufferRename(device, r)) {
+                if (part)
+                    memcpy(r->buf.mapped, shadow, r->buf.size);
             } else {
                 wait_idle(c, r, 0);
             }
