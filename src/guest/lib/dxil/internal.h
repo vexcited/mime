@@ -174,7 +174,7 @@ typedef struct Handle {
     uint32_t mem_block;
     uint32_t mem_address;
     uint32_t mem_size;
-    uint32_t mem_counter;
+    uint32_t mem_view;
     uint32_t cbv_block;
     uint32_t cbv_rows;
     uint32_t cbv_ptr_u32;
@@ -284,6 +284,16 @@ typedef struct Compiler {
     uint32_t static_samplers;
     uint32_t sampler_heap;
     uint32_t records;
+    /*
+     * with descriptor heaps: a sampler of each static one, a uniform buffer of each root parameter's dword, the
+     * heap's uniform buffers, and its storage buffers of words and qwords, to write and to read.
+     */
+    uint32_t static_sampler[2 * DXBC_LOCAL_STATIC_SAMPLERS];
+    uint32_t root_cb[64];
+    uint32_t cb_heap;
+    struct {
+        uint32_t var, block;
+    } storage[2][3];
     uint32_t root_vec4_pointer, root_word_pointer, root_qword_pointer, root_u64_pointer;
     uint32_t root_vec4_ro_pointer, root_word_ro_pointer, root_qword_ro_pointer, root_u64_ro_pointer;
     uint32_t sample_positions;

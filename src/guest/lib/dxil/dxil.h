@@ -8,6 +8,8 @@
 
 #include "../dxbc/dxbc.h"
 
+/* part of the keys of caches, for code that compiles to something else than before. */
+#define DXIL_REVISION 3u
 #define DXIL_COMPUTE_REVISION 1u
 
 /* whether the container holds dxil rather than dxbc. */
