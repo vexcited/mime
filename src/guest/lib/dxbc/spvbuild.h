@@ -97,6 +97,9 @@ uint32_t spv_const_composite_array(SpvBuilder *b, uint32_t type, const uint32_t 
 /* a global unique to its caller, never shared: struct types that get decorations, variables. */
 uint32_t spv_type_struct_unique(SpvBuilder *b, const uint32_t *members, uint32_t count);
 uint32_t spv_type_array_unique(SpvBuilder *b, uint32_t element, uint32_t length);
+/* the same with a length known later. */
+uint32_t spv_type_array_open(SpvBuilder *b, uint32_t element, size_t *at);
+void spv_type_array_close(SpvBuilder *b, size_t at, uint32_t length);
 uint32_t spv_type_runtime_array_unique(SpvBuilder *b, uint32_t element);
 uint32_t spv_variable(SpvBuilder *b, uint32_t pointer_type, uint32_t storage, uint32_t initializer);
 

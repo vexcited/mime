@@ -298,6 +298,20 @@ uint32_t spv_type_array_unique(SpvBuilder *b, uint32_t element, uint32_t length)
     return unique(b, SpvOpTypeArray, 0, w, 2);
 }
 
+uint32_t spv_type_array_open(SpvBuilder *b, uint32_t element, size_t *at)
+{
+    uint32_t one[2] = {spv_type_int(b, 32, 0), 1};
+    uint32_t w[2] = {element, unique(b, SpvOpConstant, 1, one, 2)};
+    *at = b->sections[SECTION_GLOBALS].count - 1;
+    return unique(b, SpvOpTypeArray, 0, w, 2);
+}
+
+void spv_type_array_close(SpvBuilder *b, size_t at, uint32_t length)
+{
+    if (!b->failed)
+        b->sections[SECTION_GLOBALS].words[at] = length;
+}
+
 uint32_t spv_type_runtime_array(SpvBuilder *b, uint32_t element)
 {
     return cached(b, SpvOpTypeRuntimeArray, 0, &element, 1);

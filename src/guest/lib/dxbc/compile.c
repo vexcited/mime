@@ -81,6 +81,7 @@ typedef struct Compiler {
     const char *error;
     /* compact table position plus one of each entry the code reads. */
     uint16_t table_map[DXBC_TABLE_DWORDS];
+    size_t table_length;
 
     /* double types are made at first use, with their capability. */
     uint32_t t_void, t_bool, t_f32, t_u32, t_i32;
@@ -2234,7 +2235,7 @@ static void make_registers(Compiler *c)
             c->tgsm[i] = global(c, SpvStorageClassWorkgroup, spv_type_array(&c->b, c->t_u32, c->tgsm_size[i]), 0);
     /* the stage's table, which direct3d 12 replaces with its root signature. */
     if (!c->options || !c->options->root_signature) {
-        uint32_t array = spv_type_array_unique(&c->b, c->t_vec[K_UINT][4], DXBC_TABLE_DWORDS / 4);
+        uint32_t array = spv_type_array_open(&c->b, c->t_vec[K_UINT][4], &c->table_length);
         decorate1(c, array, SpvDecorationArrayStride, 16);
         uint32_t block = spv_type_struct_unique(&c->b, &array, 1);
         uint32_t offset = 0;
@@ -4690,6 +4691,8 @@ static int build(Compiler *c)
     spv_function_end(b);
     if (c->error)
         return -1;
+    if (c->table && c->info->table_count)
+        spv_type_array_close(b, c->table_length, (c->info->table_count + 3) / 4);
     spv_optimize(b, main, c->interface, &c->interface_count);
 
     static const uint32_t MODELS[] = {[DXBC_PIXEL] = SpvExecutionModelFragment,
