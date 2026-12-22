@@ -46,6 +46,7 @@ enum {
 #define ATTACHMENTS (MIME_GPU_MAX_COLORS + 2)
 #define RING_BYTES (8u << 20)
 #define UNIFORM_TABLE_BYTES (16u << 10)
+#define CACHE_LINE 64u
 #define MIN_UNIFORM_DRAWS 4u
 #define MAX_BATCHES 8
 #define BLOCK_BYTES (64ull << 20)
@@ -1110,6 +1111,15 @@ typedef struct Texture {
     uint32_t base_level, base_layer; /* a view of another texture's storage starts here in it. */
 } Texture;
 
+#define QUICK_TEXTURES 5
+#define QUICK_BLOCKS 2
+
+/* A texture that a program with few of them samples. */
+typedef struct Sampled {
+  uint8_t stage, unit;
+  VkPipelineStageFlags2 stages;
+} Sampled;
+
 typedef struct Program {
     pthread_mutex_t lock;
     pthread_cond_t cond;
@@ -1129,6 +1139,9 @@ typedef struct Program {
     uint32_t uniform_size, dynamic_blocks;
     bool compute, writes_guest, writes_images;
     bool samples_only; /* it reads nothing but uniform buffers and textures. */
+    bool quick; /* few enough of them for a QuickSet. */
+    uint32_t sampled_count;
+    Sampled sampled[QUICK_TEXTURES];
     uint32_t set_words; /* of the key of its set. */
     uint64_t serial;
     VkPipeline compute_pipeline;
@@ -1215,6 +1228,18 @@ typedef struct SetEntry {
   uint64_t key[SET_KEY_WORDS];
 } SetEntry;
 
+/* A set by the names of its textures, checked with their serials. */
+typedef struct QuickSet {
+  uint64_t program;
+  uint32_t range, dropped;
+  VkDescriptorSet set;
+  VkBuffer blocks[QUICK_BLOCKS];
+  struct {
+    uint32_t id, sampler;
+    uint64_t serial;
+  } textures[QUICK_TEXTURES];
+} QuickSet;
+
 typedef struct SetCache {
   SetEntry *entries;
   uint32_t slots[2 * SET_SLOTS]; /* entry and 1, by hash. */
@@ -1222,6 +1247,7 @@ typedef struct SetCache {
   VkDescriptorPool pools[SET_SLOTS / 256 + 16];
   uint32_t pool_count;
   uint32_t dropped; /* times it was emptied. */
+  QuickSet quick[1024];
 } SetCache;
 
 typedef struct SavedCommand {
@@ -1313,7 +1339,8 @@ typedef struct DrawState {
     const Program *images_ready; /* its textures need no barrier. */
     RecordedState recorded;
     uint32_t dirty;
-    uint8_t uniforms[UNIFORM_TABLE_BYTES]; /* last, only its start is copied. */
+    /* Last, only its start is copied. A store across two pages is slow. */
+    alignas(4096) uint8_t uniforms[UNIFORM_TABLE_BYTES];
 } DrawState;
 
 typedef struct Channel {
@@ -1393,6 +1420,7 @@ typedef struct Channel {
 
     VkDeviceMemory uniforms_mem;
     uint32_t ring_head;
+    uint32_t ring_room; /* the head can go up to here without a check. */
     uint32_t ring_end; /* where the part of a recorder ends, else 0. */
 
     /* the pieces of the open pass, in order. */
@@ -1404,6 +1432,10 @@ typedef struct Channel {
     struct Channel *recorders[1 + PIECE_HELPERS];
     Batch piece_batch; /* of a recorder. */
     const uint8_t *uncut, *uncut_end; /* no run of draws worth it in here. */
+    uint32_t pass_cost; /* of the state set in the pass so far. */
+    uint32_t pass_slot;
+    uint32_t pass_costs[64]; /* of the last pass, by target. */
+    const PipelineBase *cost_base;
     uint32_t writes;
     MimeGpuPipelineDesc like; /* the last pipeline, new programs may be drawn with alike ones. */
 
@@ -1462,6 +1494,12 @@ typedef struct Piece {
   uint32_t done;
   DrawState st;
 } Piece;
+
+static void *zeroed_pages(size_t size)
+{
+  void *p = aligned_alloc(alignof(DrawState), size);
+  return p ? memset(p, 0, size) : nullptr;
+}
 
 enum {
     WRITE_NONE = 0,
@@ -1592,6 +1630,18 @@ static inline void cpu_relax(void)
     __asm__ volatile("yield");
 #endif
 }
+
+/* About the nanoseconds it takes to record what a command changes. */
+enum {
+  COST_STATE = 40,
+  COST_UNIFORM_BUFFER = 75,
+  COST_TEXTURE = 110,
+  COST_PIPELINE = 100,
+  COST_PROGRAM = 500
+};
+
+/* A pass that costs less than this is not worth handing to other threads. */
+#define PIECE_COST 24000u
 
 /* ---------------------------------------------------------------- batches */
 
@@ -1735,7 +1785,7 @@ static void forget_state(Channel *c)
 }
 
 /* starts recording on a free command buffer. */
-static Batch *start_batch(Channel *c)
+[[gnu::noinline]] static Batch *start_batch(Channel *c)
 {
     c->saved.batch = nullptr;
     Batch *pick = nullptr;
@@ -2280,14 +2330,21 @@ static void *ring_alloc_range(Channel *c, uint32_t bytes, uint32_t span,
                               uint32_t *offset, bool optional)
 {
     uint32_t align = (uint32_t)g_props.limits.minUniformBufferOffsetAlignment;
-    if (align < 16)
-        align = 16;
+    if (align < CACHE_LINE)
+        align = CACHE_LINE;
     bytes = (bytes + align - 1) & ~(align - 1);
     if (span < bytes)
       span = bytes;
     if (c->ring_end) {
       if (bytes > c->ring_end - c->ring_head)
         return nullptr;
+      *offset = c->ring_head;
+      c->ring_head += bytes;
+      return c->uniforms_map + *offset;
+    }
+    /* Batches only finish, so there is never less room than there was. */
+    if (c->ring_head + bytes < c->ring_room &&
+        c->ring_head + span <= RING_BYTES) {
       *offset = c->ring_head;
       c->ring_head += bytes;
       return c->uniforms_map + *offset;
@@ -2304,23 +2361,29 @@ static void *ring_alloc_range(Channel *c, uint32_t bytes, uint32_t span,
         if (!oldest)
             oldest = c->batch;
         uint32_t head = c->ring_head, start = UINT32_MAX;
+        uint32_t room = RING_BYTES + 1;
         if (!oldest) {
             start = head + span <= RING_BYTES ? head : 0;
         }
         else {
             uint32_t tail = oldest->ring_start;
             if (tail <= head) {
-                if (head + span <= RING_BYTES)
+                if (head + span <= RING_BYTES) {
                     start = head;
-                else if (bytes < tail)
+                }
+                else if (bytes < tail) {
                     start = 0;
+                    room = tail;
+                }
             }
             else if (head + bytes < tail && head + span <= RING_BYTES) {
                 start = head;
+                room = tail;
             }
         }
         if (start != UINT32_MAX) {
             c->ring_head = start + bytes;
+            c->ring_room = room;
             *offset = start;
             return c->uniforms_map + start;
         }
@@ -3162,6 +3225,50 @@ static void draw_uniform_module(Program *p, const MimeShaderResult *r)
   p->draw_slots = slots;
 }
 
+static VkPipelineStageFlags2 shader_stage_mask(const Program *p,
+                                               uint32_t stages)
+{
+  if (p->compute)
+    return VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+  VkPipelineStageFlags2 s = 0;
+  if (stages & MIME_SHADER_BIT_VERTEX)
+    s |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+  if (stages & MIME_SHADER_BIT_FRAGMENT)
+    s |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+  if (stages & MIME_SHADER_BIT_CONTROL)
+    s |= VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT;
+  if (stages & MIME_SHADER_BIT_EVALUATION)
+    s |= VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT;
+  if (stages & MIME_SHADER_BIT_GEOMETRY)
+    s |= VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT;
+  return s ? s : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+}
+
+static void list_sampled(Program *p)
+{
+  p->quick = false;
+  if (!p->samples_only || p->dynamic_blocks > QUICK_BLOCKS)
+    return;
+
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < p->binding_count; i++) {
+    const MimeShaderBinding *m = &p->bindings[i];
+    if (m->kind != MIME_SHADER_TEXTURE)
+      continue;
+    if (m->count > QUICK_TEXTURES - n ||
+        m->slot + m->count > MIME_GPU_MAX_TEXTURES)
+      return;
+    for (uint32_t e = 0; e < m->count; e++) {
+      p->sampled[n++] = (Sampled){
+        (uint8_t)((m->binding - 16) / MIME_GPU_MAX_TEXTURES),
+        (uint8_t)(m->slot + e), shader_stage_mask(p, m->stages)
+      };
+    }
+  }
+  p->sampled_count = n;
+  p->quick = true;
+}
+
 static bool program_objects(Program *p, MimeShaderResult *r)
 {
     for (int s = 0; s < (p->compute ? 1 : MIME_GPU_STAGES); s++) {
@@ -3261,6 +3368,7 @@ static bool program_objects(Program *p, MimeShaderResult *r)
           (m->kind != MIME_SHADER_BLOCK || m->binding > p->dynamic_blocks))
         p->samples_only = false;
     }
+    list_sampled(p);
     if (p->compute) {
         VkPipelineRobustnessCreateInfoEXT robust_info = {
           .sType = VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT,
@@ -4315,12 +4423,10 @@ static VkAttachmentStoreOp store_op(const MimeGpuAttachment *a, bool resolve,
 }
 
 /* begins rendering with the guest's load actions. */
-static bool begin_rendering_ex(Channel *c, bool clear_only,
-                               ImageState *const *feedback,
-                               uint32_t feedback_count)
+[[gnu::noinline]] static bool open_rendering(Channel *c, bool clear_only,
+                                             ImageState *const *feedback,
+                                             uint32_t feedback_count)
 {
-    if (c->rendering)
-        return true;
     if (!c->pass_live)
         return false;
     VkRenderingAttachmentInfo colors[MIME_GPU_MAX_COLORS] = {}, depth = {}, stencil = {};
@@ -4501,9 +4607,9 @@ static bool begin_rendering_ex(Channel *c, bool clear_only,
     return true;
 }
 
-static bool begin_rendering(Channel *c)
+static inline bool begin_rendering(Channel *c)
 {
-  return begin_rendering_ex(c, false, nullptr, 0);
+  return c->rendering || open_rendering(c, false, nullptr, 0);
 }
 
 static void preserve_attachments(Channel *c)
@@ -4528,12 +4634,14 @@ static void end_rendering(Channel *c)
 {
     end_pieces(c);
     if (!c->rendering) {
-        if (!pass_has_clear(c) || !begin_rendering_ex(c, true, nullptr, 0))
+        if (!pass_has_clear(c) || !open_rendering(c, true, nullptr, 0))
             return;
     }
     scopes_suspend(c);
     g_vk.fn.vkCmdEndRendering(cbuf(c));
     c->rendering = false;
+    c->pass_costs[c->pass_slot] = c->pass_cost;
+    c->pass_cost = 0;
     c->st.images_ready = nullptr;
     preserve_attachments(c);
 }
@@ -4549,6 +4657,8 @@ static VkFormat format_of(Channel *c, const MimeGpuAttachment *a, bool depth)
 static void pass_begin(Channel *c, const MimeGpuPass *p)
 {
     end_rendering(c);
+    c->pass_slot = (p->color[0].id * 31 + p->depth.id * 7 + p->width) %
+                   MIME_ARRAY_COUNT(c->pass_costs);
     c->pass = *p;
     c->pass_live = true;
     c->pass_samples = 0;
@@ -4711,23 +4821,15 @@ static Texture *dummy_for(uint32_t gl_type)
     }
 }
 
-static VkPipelineStageFlags2 shader_stage_mask(const Program *p,
-                                               uint32_t stages)
+static inline bool image_ready(Channel *c, const Binding *b,
+                               VkPipelineStageFlags2 stages)
 {
-  if (p->compute)
-    return VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-  VkPipelineStageFlags2 s = 0;
-  if (stages & MIME_SHADER_BIT_VERTEX)
-    s |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
-  if (stages & MIME_SHADER_BIT_FRAGMENT)
-    s |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-  if (stages & MIME_SHADER_BIT_CONTROL)
-    s |= VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT;
-  if (stages & MIME_SHADER_BIT_EVALUATION)
-    s |= VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT;
-  if (stages & MIME_SHADER_BIT_GEOMETRY)
-    s |= VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT;
-  return s ? s : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+  Texture *t = b->id ? texture_of(c, b->id, b->surface, false) : nullptr;
+  if (!t || !t->sampled)
+    return true;
+  const ImageState *img = t->img;
+  return img->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+         (!img->write_stage || (img->read_stages & stages) == stages);
 }
 
 /* No layout changes while rendering is open, so textures that can be read
@@ -4740,6 +4842,16 @@ static bool images_ready(Channel *c, const Program *p)
       !(c->st.dirty & (DIRTY_TEXTURES | DIRTY_SET)))
     return true;
 
+  if (p->quick) {
+    for (uint32_t i = 0; i < p->sampled_count; i++) {
+      const Sampled *s = &p->sampled[i];
+      if (!image_ready(c, &c->st.tex[s->stage][s->unit], s->stages))
+        return false;
+    }
+    c->st.images_ready = p;
+    return true;
+  }
+
   for (uint32_t i = 0; i < p->binding_count; i++) {
     const MimeShaderBinding *m = &p->bindings[i];
     if (m->kind != MIME_SHADER_TEXTURE)
@@ -4750,12 +4862,7 @@ static bool images_ready(Channel *c, const Program *p)
       uint32_t unit = m->slot + e;
       if (unit >= MIME_GPU_MAX_TEXTURES)
         break;
-      const Binding *b = &c->st.tex[stage][unit];
-      Texture *t = b->id ? texture_of(c, b->id, b->surface, false) : nullptr;
-      if (!t || !t->sampled)
-        continue;
-      if (t->img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
-          (t->img->write_stage && (t->img->read_stages & stages) != stages))
+      if (!image_ready(c, &c->st.tex[stage][unit], stages))
         return false;
     }
   }
@@ -5155,10 +5262,68 @@ static void write_set(Channel *c, Program *p, VkDescriptorSet set,
     c->st.set_has_general = any_general;
 }
 
-/* binds textures and named blocks; loose uniforms use a dynamic offset. */
-static bool place_set(Channel *c, Program *p, VkBuffer storage)
+/* Where the set of images that are ready would be. */
+static QuickSet *quick_slot(Channel *c, const Program *p)
 {
-  place_blocks(c, p);
+  if (!p->quick || c->st.images_ready != p)
+    return nullptr;
+  uint64_t hash = p->serial;
+  for (uint32_t i = 0; i < p->sampled_count; i++) {
+    const Binding *b = &c->st.tex[p->sampled[i].stage][p->sampled[i].unit];
+    if (b->surface)
+      return nullptr;
+    hash ^= b->id | (uint64_t)b->sampler << 32;
+    hash *= 0x9E3779B97F4A7C15ull;
+    hash ^= hash >> 32;
+  }
+  const uint32_t slots = sizeof(c->sets.quick) / sizeof(c->sets.quick[0]);
+  return &c->sets.quick[hash % slots];
+}
+
+static uint64_t texture_serial(Channel *c, uint32_t id)
+{
+  const Texture *t = id ? texture_of(c, id, false, false) : nullptr;
+  return t ? t->serial : 0;
+}
+
+static bool quick_matches(Channel *c, const Program *p, const QuickSet *q)
+{
+  if (q->program != p->serial || q->range != c->st.uniform_range ||
+      q->dropped != c->sets.dropped)
+    return false;
+  for (uint32_t i = 0; i < p->dynamic_blocks; i++) {
+    if (q->blocks[i] != c->st.dynamic[i].buffer)
+      return false;
+  }
+  for (uint32_t i = 0; i < p->sampled_count; i++) {
+    const Binding *b = &c->st.tex[p->sampled[i].stage][p->sampled[i].unit];
+    if (q->textures[i].id != b->id || q->textures[i].sampler != b->sampler ||
+        q->textures[i].serial != texture_serial(c, b->id))
+      return false;
+  }
+  return true;
+}
+
+static void quick_keep(Channel *c, const Program *p, QuickSet *q)
+{
+  q->program = p->serial;
+  q->range = c->st.uniform_range;
+  q->dropped = c->sets.dropped;
+  q->set = c->st.set;
+  for (uint32_t i = 0; i < p->dynamic_blocks; i++)
+    q->blocks[i] = c->st.dynamic[i].buffer;
+  for (uint32_t i = 0; i < p->sampled_count; i++) {
+    const Binding *b = &c->st.tex[p->sampled[i].stage][p->sampled[i].unit];
+    q->textures[i].id = b->id;
+    q->textures[i].sampler = b->sampler;
+    q->textures[i].serial = texture_serial(c, b->id);
+  }
+}
+
+/* Finds the set by all that it holds, or makes it. */
+[[gnu::noinline]] static bool full_set(Channel *c, Program *p,
+                                       VkBuffer storage, QuickSet *quick)
+{
   uint64_t key[SET_KEY_WORDS];
   bool general;
   uint32_t words = p->samples_only ? set_key(c, p, key, &general) : 0;
@@ -5168,6 +5333,8 @@ static bool place_set(Channel *c, Program *p, VkBuffer storage)
     if (at) {
       c->st.set = k->entries[at - 1].set;
       c->st.set_has_general = general;
+      if (quick)
+        quick_keep(c, p, quick);
       return true;
     }
   }
@@ -5183,7 +5350,21 @@ static bool place_set(Channel *c, Program *p, VkBuffer storage)
     e->set = set;
     memcpy(e->key, key, words * sizeof(*key));
     *slot = ++k->count;
+    if (quick)
+      quick_keep(c, p, quick);
   }
+  return true;
+}
+
+/* binds textures and named blocks; loose uniforms use a dynamic offset. */
+static bool place_set(Channel *c, Program *p, VkBuffer storage)
+{
+  place_blocks(c, p);
+  QuickSet *quick = quick_slot(c, p);
+  if (!quick || !quick_matches(c, p, quick))
+    return full_set(c, p, storage, quick);
+  c->st.set = quick->set;
+  c->st.set_has_general = false;
   return true;
 }
 
@@ -5205,9 +5386,11 @@ static bool place_uniforms(Channel *c, Program *p)
   if (!dst)
     return false;
 
-  memcpy(dst, c->st.uniforms, c->st.uniform_bytes);
+  /* Video memory takes whole cache lines much faster than parts of them. */
+  uint8_t *src = c->st.uniforms;
   if (used > c->st.uniform_bytes)
-    memset(dst + c->st.uniform_bytes, 0, used - c->st.uniform_bytes);
+    memset(src + c->st.uniform_bytes, 0, used - c->st.uniform_bytes);
+  memcpy(dst, src, (used + CACHE_LINE - 1) & ~(CACHE_LINE - 1));
   c->st.offsets[0] = offset;
   c->st.uniforms_placed = true;
   c->st.dirty |= DIRTY_UNIFORMS;
@@ -5382,6 +5565,68 @@ static void bind_vertices(Channel *c, VkCommandBuffer cb)
   }
 }
 
+/* A full uniform ring or descriptor pool can end rendering here. */
+[[gnu::noinline]] static bool place_images(Channel *c, Program *p)
+{
+  ImageState *feedback[ATTACHMENTS + MIME_GPU_MAX_COLORS];
+  uint32_t count = 0;
+  prepare_images(c, p, true, feedback, &count);
+  return place_resources(c, p, VK_NULL_HANDLE) &&
+         (c->rendering || open_rendering(c, false, feedback, count));
+}
+
+[[gnu::noinline]] static void set_raster(Channel *c, VkCommandBuffer cb,
+                                         bool clamp)
+{
+    const MimeGpuSetRaster *r = &c->st.raster;
+    g_vk.fn.vkCmdSetCullMode(cb, (VkCullModeFlags)r->cull);
+    /* both count windings on the framebuffer, where rows run the same way here. */
+    g_vk.fn.vkCmdSetFrontFace(cb, r->winding ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+    g_vk.fn.vkCmdSetRasterizerDiscardEnable(cb, (r->depth_clip & 2) != 0);
+    bool bias = r->depth_bias != 0.0f || r->slope_scale != 0.0f;
+    g_vk.fn.vkCmdSetDepthBiasEnable(cb, bias);
+    if (bias)
+        g_vk.fn.vkCmdSetDepthBias(cb, r->depth_bias, r->bias_clamp, r->slope_scale);
+    if (g_polygon_mode)
+        g_vk.fn.vkCmdSetPolygonModeEXT(cb, r->fill ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
+    if (g_depth_clamp)
+        g_vk.fn.vkCmdSetDepthClampEnableEXT(cb, clamp);
+}
+
+[[gnu::noinline]] static void set_viewports(Channel *c, VkCommandBuffer cb)
+{
+    VkViewport vs[MIME_GPU_MAX_VIEWPORTS];
+    for (uint32_t i = 0; i < g_viewports; i++) {
+        vs[i] = (c->st.viewport_own_mask & (1u << i)) ? c->st.viewport_own[i] : c->st.viewport;
+        if (vs[i].width <= 0)
+            vs[i].width = 1;
+        if (vs[i].height == 0)
+            vs[i].height = 1;
+    }
+    g_vk.fn.vkCmdSetViewport(cb, 0, g_viewports, vs);
+}
+
+[[gnu::noinline]] static void set_scissors(Channel *c, VkCommandBuffer cb)
+{
+    VkRect2D rects[MIME_GPU_MAX_VIEWPORTS];
+    for (uint32_t i = 0; i < g_viewports; i++) {
+        bool own = (c->st.scissor_own_mask & (1u << i)) != 0;
+        const MimeGpuRect *sc = own ? &c->st.scissor_own[i] : &c->st.scissor;
+        int64_t x0 = 0, y0 = 0, x1 = c->pass.width, y1 = c->pass.height;
+        if (own || c->st.has_scissor) {
+            x0 = sc->x > 0 ? sc->x : 0;
+            y0 = sc->y > 0 ? sc->y : 0;
+            int64_t r = (int64_t)sc->x + sc->width, b = (int64_t)sc->y + sc->height;
+            x1 = r < x1 ? r : x1;
+            y1 = b < y1 ? b : y1;
+        }
+        rects[i] = (VkRect2D){{0, 0}, {0, 0}};
+        if (x1 > x0 && y1 > y0)
+            rects[i] = (VkRect2D){{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
+    }
+    g_vk.fn.vkCmdSetScissor(cb, 0, g_viewports, rects);
+}
+
 static bool flush_state(Channel *c)
 {
     Pipeline *pl = &c->pipelines[c->st.pipeline_id];
@@ -5394,12 +5639,10 @@ static bool flush_state(Channel *c)
     );
     if (!pipeline)
         return false;
-    ImageState *feedback[ATTACHMENTS + MIME_GPU_MAX_COLORS];
-    uint32_t feedback_count = 0;
-    prepare_images(c, pl->program, true, feedback, &feedback_count);
-    /* A full uniform ring or descriptor pool can end rendering here. */
-    if (!place_resources(c, pl->program, VK_NULL_HANDLE) ||
-        !begin_rendering_ex(c, false, feedback, feedback_count))
+    bool ready = images_ready(c, pl->program) ?
+      place_resources(c, pl->program, VK_NULL_HANDLE) && begin_rendering(c) :
+      place_images(c, pl->program);
+    if (!ready)
         return false;
     VkCommandBuffer cb = cbuf(c);
     uint32_t d = c->st.dirty;
@@ -5416,51 +5659,12 @@ static bool flush_state(Channel *c)
       set_depth(c, cb);
     if (g_dynamic_blend && (d & DIRTY_PIPELINE))
       set_blend(c, cb, &pl->desc);
-    if (d & DIRTY_RASTER) {
-        const MimeGpuSetRaster *r = &c->st.raster;
-        g_vk.fn.vkCmdSetCullMode(cb, (VkCullModeFlags)r->cull);
-        /* both count windings on the framebuffer, where rows run the same way here. */
-        g_vk.fn.vkCmdSetFrontFace(cb, r->winding ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
-        g_vk.fn.vkCmdSetRasterizerDiscardEnable(cb, (r->depth_clip & 2) != 0);
-        bool bias = r->depth_bias != 0.0f || r->slope_scale != 0.0f;
-        g_vk.fn.vkCmdSetDepthBiasEnable(cb, bias);
-        if (bias)
-            g_vk.fn.vkCmdSetDepthBias(cb, r->depth_bias, r->bias_clamp, r->slope_scale);
-        if (g_polygon_mode)
-            g_vk.fn.vkCmdSetPolygonModeEXT(cb, r->fill ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
-        if (g_depth_clamp)
-            g_vk.fn.vkCmdSetDepthClampEnableEXT(cb, clamp);
-    }
-    if (d & DIRTY_VIEWPORT) {
-        VkViewport vs[MIME_GPU_MAX_VIEWPORTS];
-        for (uint32_t i = 0; i < g_viewports; i++) {
-            vs[i] = (c->st.viewport_own_mask & (1u << i)) ? c->st.viewport_own[i] : c->st.viewport;
-            if (vs[i].width <= 0)
-                vs[i].width = 1;
-            if (vs[i].height == 0)
-                vs[i].height = 1;
-        }
-        g_vk.fn.vkCmdSetViewport(cb, 0, g_viewports, vs);
-    }
-    if (d & DIRTY_SCISSOR) {
-        VkRect2D rects[MIME_GPU_MAX_VIEWPORTS];
-        for (uint32_t i = 0; i < g_viewports; i++) {
-            bool own = (c->st.scissor_own_mask & (1u << i)) != 0;
-            const MimeGpuRect *sc = own ? &c->st.scissor_own[i] : &c->st.scissor;
-            int64_t x0 = 0, y0 = 0, x1 = c->pass.width, y1 = c->pass.height;
-            if (own || c->st.has_scissor) {
-                x0 = sc->x > 0 ? sc->x : 0;
-                y0 = sc->y > 0 ? sc->y : 0;
-                int64_t r = (int64_t)sc->x + sc->width, b = (int64_t)sc->y + sc->height;
-                x1 = r < x1 ? r : x1;
-                y1 = b < y1 ? b : y1;
-            }
-            rects[i] = (VkRect2D){{0, 0}, {0, 0}};
-            if (x1 > x0 && y1 > y0)
-                rects[i] = (VkRect2D){{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
-        }
-        g_vk.fn.vkCmdSetScissor(cb, 0, g_viewports, rects);
-    }
+    if (d & DIRTY_RASTER)
+      set_raster(c, cb, clamp);
+    if (d & DIRTY_VIEWPORT)
+      set_viewports(c, cb);
+    if (d & DIRTY_SCISSOR)
+      set_scissors(c, cb);
     if (d & DIRTY_BLEND)
         g_vk.fn.vkCmdSetBlendConstants(cb, c->st.blend);
     if (d & DIRTY_VB)
@@ -7805,11 +8009,16 @@ static uint32_t execute(Channel *c, const MimeGpuCmd *cmd, uint32_t available)
         NEED(MimeGpuObject);
         uint32_t i = BODY(MimeGpuObject)->id;
         c->st.pipeline_id = i < c->pipelines_cap ? i : 0;
+        const PipelineBase *base = i < c->pipelines_cap ?
+          c->pipelines[i].base : nullptr;
+        c->pass_cost += base == c->cost_base ? COST_PIPELINE : COST_PROGRAM;
+        c->cost_base = base;
         c->st.dirty |= DIRTY_PIPELINE;
         break;
     }
     case MIME_GPU_SET_DEPTH_STENCIL: {
         NEED(MimeGpuSetDepthStencil);
+        c->pass_cost += COST_STATE;
         const MimeGpuSetDepthStencil *s = BODY(MimeGpuSetDepthStencil);
         c->st.has_depth = s->id < c->depth_states_cap;
         if (c->st.has_depth)
@@ -7821,11 +8030,13 @@ static uint32_t execute(Channel *c, const MimeGpuCmd *cmd, uint32_t available)
     }
     case MIME_GPU_SET_RASTER:
         NEED(MimeGpuSetRaster);
+        c->pass_cost += COST_STATE;
         c->st.raster = *BODY(MimeGpuSetRaster);
         c->st.dirty |= DIRTY_RASTER;
         break;
     case MIME_GPU_SET_VIEWPORT: {
         NEED(MimeGpuSetViewport);
+        c->pass_cost += COST_STATE;
         const MimeGpuSetViewport *v = BODY(MimeGpuSetViewport);
         c->st.viewport = (VkViewport){v->x, v->y, v->width, v->height, v->znear, v->zfar};
         c->st.dirty |= DIRTY_VIEWPORT;
@@ -7868,6 +8079,7 @@ static uint32_t execute(Channel *c, const MimeGpuCmd *cmd, uint32_t available)
         break;
     case MIME_GPU_SET_VERTEX_BUFFER: {
         NEED(MimeGpuSetVertexBuffer);
+        c->pass_cost += COST_STATE;
         const MimeGpuSetVertexBuffer *v = BODY(MimeGpuSetVertexBuffer);
         if (v->slot < MIME_GPU_MAX_ATTRIBS) {
             c->st.vb[v->slot] = v->mem;
@@ -7890,6 +8102,7 @@ static uint32_t execute(Channel *c, const MimeGpuCmd *cmd, uint32_t available)
     }
     case MIME_GPU_SET_UNIFORM_BUFFER: {
         NEED(MimeGpuSetUniformBuffer);
+        c->pass_cost += COST_UNIFORM_BUFFER;
         const MimeGpuSetUniformBuffer *binding = BODY(MimeGpuSetUniformBuffer);
         if (binding->slot >= MIME_GPU_MAX_UNIFORM_BLOCKS) {
             lose(c, "uniform buffer slot");
@@ -7920,6 +8133,7 @@ static uint32_t execute(Channel *c, const MimeGpuCmd *cmd, uint32_t available)
     }
     case MIME_GPU_SET_TEXTURE: {
         NEED(MimeGpuSetTexture);
+        c->pass_cost += COST_TEXTURE;
         const MimeGpuSetTexture *t = BODY(MimeGpuSetTexture);
         if (t->stage < MIME_GPU_STAGES && t->index < MIME_GPU_MAX_TEXTURES) {
             c->st.tex[t->stage][t->index] = (Binding){t->id, t->sampler, t->surface != 0};
@@ -8087,7 +8301,8 @@ static uint32_t g_piece_sleepers;
 
 static void copy_state(DrawState *to, const DrawState *from)
 {
-  memcpy(to, from, offsetof(DrawState, uniforms) + from->uniform_bytes);
+  memcpy(to, from, offsetof(DrawState, dirty) + sizeof(from->dirty));
+  memcpy(to->uniforms, from->uniforms, from->uniform_bytes);
 }
 
 /* Hands the ring back up to the first piece that may still read it. */
@@ -8160,7 +8375,7 @@ static bool run_piece(Channel *c, Piece *x, uint32_t recorder)
 {
   Channel *w = c->recorders[recorder];
   if (!w)
-    w = c->recorders[recorder] = calloc(1, sizeof(*w));
+    w = c->recorders[recorder] = zeroed_pages(sizeof(*w));
   if (!w || !begin_piece(c, x))
     return false;
 
@@ -8273,7 +8488,7 @@ static Piece *piece_get(Channel *c, const uint8_t *data, uint64_t get)
   if (x)
     c->free_pieces = x->next;
   else
-    x = calloc(1, sizeof(*x));
+    x = zeroed_pages(sizeof(*x));
   if (!x) {
     c->ring_head = at;
     return nullptr;
@@ -8577,7 +8792,9 @@ static void *channel_main(void *arg)
             uint64_t available = put - get;
             if (available > MIME_GPU_RING_SIZE - pos)
                 available = MIME_GPU_RING_SIZE - pos;
-            if (available >= PIECE_AHEAD && c->rendering) {
+            if (available >= PIECE_AHEAD && c->rendering &&
+                MIME_MAX(c->pass_cost, c->pass_costs[c->pass_slot]) >=
+                  PIECE_COST) {
               uint32_t cut = cut_pieces(c, get, (uint32_t)available);
               get += cut;
               if (cut)
@@ -8836,7 +9053,7 @@ uint64_t mime_gpu_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *channel
     uint8_t *base = mime_vm_phys(vm, pa, size);
     if (!base)
         return MIME_HC_STATUS_INVALID;
-    Channel *c = calloc(1, sizeof(Channel));
+    Channel *c = zeroed_pages(sizeof(Channel));
     CachedRange *cached = calloc(GEOMETRY_SLOTS, sizeof(*cached));
     if (!c || !cached) {
       free(c);
