@@ -196,9 +196,15 @@ uint64_t gl_batch_fence(void)
     return GlDev.fence + 1;
 }
 
+static BOOL reached(volatile uint64_t *at, uint64_t value)
+{
+  return !GlDev.open || __atomic_load_n(at, __ATOMIC_ACQUIRE) >= value ||
+         GlDev.hdr->lost;
+}
+
 BOOL gl_fence_done(uint64_t fence)
 {
-    return !GlDev.open || __atomic_load_n(&GlDev.hdr->done_fence, __ATOMIC_ACQUIRE) >= fence || GlDev.hdr->lost;
+  return reached(&GlDev.hdr->done_fence, fence);
 }
 
 /* asks the host to commit a fence it holds back while a pass goes on. */
@@ -217,32 +223,49 @@ void gl_want(uint64_t fence)
 
 static BOOL g_wait_slow;
 
-/* A short wait ends before a thread switch would. Once one has taken longer,
- * the next ones sleep soon. */
-GLenum gl_wait_until(uint64_t fence, uint64_t timeout)
+/* The kernel knows what is waited for by the value and kind. */
+static GLenum wait_value(volatile uint64_t *at, uint64_t value, uint64_t kind,
+                         uint64_t spin, uint64_t timeout)
 {
-  uint64_t start = gl_timestamp(), took;
-  uint64_t spin = __atomic_load_n(&g_wait_slow, __ATOMIC_RELAXED) ?
-                    WAIT_BRIEF_NS : WAIT_SPIN_NS;
-  for (unsigned round = 0; !gl_fence_done(fence); round++) {
-    took = gl_timestamp() - start;
+  uint64_t start = gl_timestamp();
+  for (unsigned round = 0; !reached(at, value); round++) {
+    uint64_t took = gl_timestamp() - start;
     if (took >= timeout)
       return GL_TIMEOUT_EXPIRED;
     if (took < spin) {
-      volatile uint64_t *at = &GlDev.hdr->done_fence;
       uint64_t done = __atomic_load_n(at, __ATOMIC_ACQUIRE);
-      if (done < fence)
+      if (done < value)
         host_rest(at, done, round);
       continue;
     }
     uint64_t left = timeout - took;
     ULONG ticks = left >= 1000000000 ? 10000000 : (ULONG)((left + 99) / 100);
-    if (!NT_SUCCESS(NtGdiMimeGpuWait(fence, ticks)))
+    if (!NT_SUCCESS(NtGdiMimeGpuWait(value | kind, ticks)))
       return GL_WAIT_FAILED;
   }
-  took = gl_timestamp() - start;
-  __atomic_store_n(&g_wait_slow, took >= WAIT_SPIN_NS, __ATOMIC_RELAXED);
   return GL_CONDITION_SATISFIED;
+}
+
+/* A short wait ends before a thread switch would. Once one has taken longer,
+ * the next ones sleep soon. */
+GLenum gl_wait_until(uint64_t fence, uint64_t timeout)
+{
+  uint64_t start = gl_timestamp();
+  uint64_t spin = __atomic_load_n(&g_wait_slow, __ATOMIC_RELAXED) ?
+                    WAIT_BRIEF_NS : WAIT_SPIN_NS;
+  GLenum r = wait_value(&GlDev.hdr->done_fence, fence, 0, spin, timeout);
+  if (r == GL_CONDITION_SATISFIED)
+    __atomic_store_n(&g_wait_slow, gl_timestamp() - start >= WAIT_SPIN_NS,
+                     __ATOMIC_RELAXED);
+  return r;
+}
+
+/* Waits until the host is done with one more program than it had. */
+BOOL gl_wait_program(uint64_t had)
+{
+  return wait_value(&GlDev.hdr->programs_done, had + 1,
+                    MIME_GPU_WAIT_PROGRAMS, WAIT_SPIN_NS, UINT64_MAX) ==
+         GL_CONDITION_SATISFIED;
 }
 
 void gl_wait(uint64_t fence)

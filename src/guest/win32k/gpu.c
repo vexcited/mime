@@ -212,19 +212,26 @@ NTSTATUS NTAPI NtGdiMimeGpuWait(ULONG64 fence, ULONG timeout_100ns)
     return STATUS_INVALID_DEVICE_STATE;
 
   MimeGpuHeader *h = g->Header;
+  volatile uint64_t *done = &h->done_fence, *wait = &h->wait_fence;
+  if (fence & MIME_GPU_WAIT_PROGRAMS) {
+    fence &= ~MIME_GPU_WAIT_PROGRAMS;
+    done = &h->programs_done;
+    wait = &h->wait_programs;
+  }
+
   PKEVENT event = HalMimeGetGpuEvent();
   ULONG64 deadline = W32InterruptTime() + timeout_100ns;
   ULONG sleeps = 0;
   NTSTATUS status = STATUS_SUCCESS;
 
-  while (__atomic_load_n(&h->done_fence, __ATOMIC_ACQUIRE) < fence) {
+  while (__atomic_load_n(done, __ATOMIC_ACQUIRE) < fence) {
     if (h->lost) {
       status = STATUS_DEVICE_REMOVED;
       break;
     }
     KeClearEvent(event);
-    __atomic_store_n(&h->wait_fence, fence, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&h->done_fence, __ATOMIC_SEQ_CST) >= fence)
+    __atomic_store_n(wait, fence, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(done, __ATOMIC_SEQ_CST) >= fence)
       break;
 
     status = GpuWaitEvent(event, deadline, &sleeps);
@@ -233,7 +240,7 @@ NTSTATUS NTAPI NtGdiMimeGpuWait(ULONG64 fence, ULONG timeout_100ns)
   }
 
   ULONG64 expected = fence;
-  __atomic_compare_exchange_n(&h->wait_fence, &expected, 0, FALSE,
+  __atomic_compare_exchange_n(wait, &expected, 0, FALSE,
                               __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
   return status;
 }

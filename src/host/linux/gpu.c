@@ -3353,6 +3353,15 @@ static bool stage_details(Program *p, MimeShaderResult *r, CompileJob *j, MimeGp
     return true;
 }
 
+static void program_done(Channel *c)
+{
+  uint64_t done =
+    __atomic_add_fetch(&c->hdr->programs_done, 1, __ATOMIC_SEQ_CST);
+  uint64_t wait = __atomic_load_n(&c->hdr->wait_programs, __ATOMIC_SEQ_CST);
+  if (wait && done >= wait)
+    mime_vm_raise_irq(c->vm, MIME_IRQ_GPU);
+}
+
 static void compile_job(CompileJob *j)
 {
     MimeShaderResult r;
@@ -3415,6 +3424,7 @@ static void compile_job(CompileJob *j)
         }
         __atomic_store_n(&((MimeGpuProgramInfo *)dst)->size, size, __ATOMIC_RELEASE);
     }
+    program_done(j->c);
     mime_shader_free(&r);
     pthread_mutex_lock(&j->p->lock);
     j->p->compiled = ok;
@@ -3433,7 +3443,7 @@ static void compile_job(CompileJob *j)
 
 static void *compiler_main(void *arg)
 {
-    mime_set_thread_name("mime-gpu-compile");
+    mime_set_thread_name("mime-gpu-comp");
     pthread_mutex_lock(&g_compile_lock);
     for (;;) {
         while (!g_compile_first)

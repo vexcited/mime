@@ -26,12 +26,16 @@
 #define MIME_GPU_UNIFORM_BUFFER 0
 #define MIME_GPU_MAX_UNIFORM_BLOCKS 12
 
+/* with this bit, what NtGdiMimeGpuWait waits for is a value of programs_done. */
+#define MIME_GPU_WAIT_PROGRAMS (1ull << 63)
+
 typedef struct MimeGpuHeader {
     /* written by the guest. */
     volatile uint64_t put;          /* bytes written to the ring since creation. */
     volatile uint64_t wait_fence;   /* a thread sleeps until this fence, 0 when none. */
     volatile uint64_t want_fence;   /* highest fence a thread waits for, so the host commits it early. */
-    uint64_t guest_pad[5];
+    volatile uint64_t wait_programs; /* like wait_fence, for programs_done. */
+    uint64_t guest_pad[4];
     /* written by the host. */
     volatile uint64_t get;          /* bytes executed. */
     volatile uint64_t done_fence;   /* last fence the GPU completed. */
@@ -42,7 +46,7 @@ typedef struct MimeGpuHeader {
     uint64_t timer_mask;
     float timer_period;
     uint32_t timer_bits;
-    uint64_t host_pad;
+    volatile uint64_t programs_done; /* goes up when the host is done with a program. */
     uint32_t vendor_id, driver_version;
     char renderer[256];
     uint32_t max_draws;

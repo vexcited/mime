@@ -870,15 +870,10 @@ BOOL gl_program_linked(GlProgram *p)
 {
     if (p->linking) {
         volatile MimeGpuProgramInfo *info = (volatile MimeGpuProgramInfo *)p->info.ptr;
-        for (int spin = 0; !__atomic_load_n(&info->size, __ATOMIC_ACQUIRE); spin++) {
-            if (GlDev.hdr->lost)
+        for (;;) {
+            uint64_t had = __atomic_load_n(&GlDev.hdr->programs_done, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&info->size, __ATOMIC_ACQUIRE) || GlDev.hdr->lost || !gl_wait_program(had))
                 break;
-            if (spin < 1000) {
-                NtYieldExecution();
-            } else {
-                LARGE_INTEGER t = {.QuadPart = -10000};
-                NtDelayExecution(FALSE, &t);
-            }
         }
         p->linking = FALSE;
         p->linked = TRUE;

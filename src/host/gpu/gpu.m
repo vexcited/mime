@@ -669,6 +669,15 @@ static void append_program_error(MimeShaderResult *result, const char *message)
     info->size = result->info_size = (uint32_t)size;
 }
 
+static void program_done(Channel *c)
+{
+  uint64_t done =
+    __atomic_add_fetch(&c->hdr->programs_done, 1, __ATOMIC_SEQ_CST);
+  uint64_t wait = __atomic_load_n(&c->hdr->wait_programs, __ATOMIC_SEQ_CST);
+  if (wait && done >= wait)
+    mime_vm_raise_irq(c->vm, MIME_IRQ_GPU);
+}
+
 static void compile_job(void *arg)
 {
     CompileJob *j = arg;
@@ -711,6 +720,7 @@ static void compile_job(void *arg)
             }
             __atomic_store_n(&((MimeGpuProgramInfo *)dst)->size, size, __ATOMIC_RELEASE);
         }
+        program_done(j->c);
         mime_shader_free(&r);
         dispatch_semaphore_signal(j->p->ready);
     }
