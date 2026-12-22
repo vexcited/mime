@@ -1190,6 +1190,9 @@ static uint32_t builtin(Compiler *c, uint32_t which, uint32_t storage, uint32_t 
         return c->builtins[output][which];
     uint32_t var = global(c, storage, type, 0);
     decorate1(c, var, SpvDecorationBuiltIn, which);
+    /* passes that draw a mesh again test for equal depth, and the gpu's compiler may turn each shader another way. */
+    if (output && which == SpvBuiltInPosition)
+        spv_decorate(&c->b, var, SpvDecorationInvariant, nullptr, 0);
     if (output && c->program == DXBC_GEOMETRY && c->raster_stream)
         decorate1(c, var, SpvDecorationStream, c->raster_stream);
     if (storage == SpvStorageClassInput && c->program == DXBC_PIXEL && type != c->t_bool &&
