@@ -490,27 +490,40 @@ static void stream_reset(VkCommandBuffer buffer, BOOL release)
   buffer->cur_chunk = nullptr;
 }
 
+/* A single recorder hands its first commands over as soon as the host has
+ * nothing left to do, then in batches of twice the size. */
+#define FIRST_BATCH 4096u
+
+static BOOL sends_batch(VkCommandBuffer buffer, BOOL parallel, BOOL full)
+{
+  if (buffer->secondary || !mvk_can_segment() ||
+      (buffer->cur_chunk->flags & MVK_CHUNK_SPANNED))
+    return FALSE;
+  /* Parallel recorders need larger batches to amortize worker handoffs. */
+  if (parallel)
+    return full && buffer->bytes >= MVK_STREAM_CHUNK;
+  if (buffer->bytes < buffer->batch)
+    return FALSE;
+  return full || mvk_done_serial() >= mvk_last_serial() ||
+    (!buffer->continuing && buffer->bytes >= MVK_STREAM_CHUNK / 2);
+}
+
 MvkStreamChunk *mvk_cmd_next(VkCommandBuffer buffer, uint32_t size)
 {
   cmd_mark_active(buffer);
   Chunk *cur = buffer->cur;
-  if (!buffer->chunk_limit) {
-    buffer->chunk_limit = MVK_STREAM_CHUNK / 2;
-    if (cur && size <= buffer->chunk_limit &&
-        cur->memory->used <= buffer->chunk_limit - size)
-      return cur->memory;
-  }
   BOOL parallel = __atomic_load_n(&g_active_pools, __ATOMIC_RELAXED) > 1;
   BOOL send = FALSE;
   if (cur) {
-    /* Start the host early for a single recorder. Parallel recorders
-     * need larger batches to amortize worker handoffs. */
-    buffer->chunk_limit = MVK_STREAM_CHUNK - sizeof(MvkStreamChunk);
-    uint32_t batch = parallel ? MVK_STREAM_CHUNK : MVK_STREAM_CHUNK / 4;
-    send = buffer->bytes >= batch && !buffer->secondary &&
-      !(cur->memory->flags & MVK_CHUNK_SPANNED) && mvk_can_segment();
-    if (!send && cur->memory->used <= buffer->chunk_limit - size)
+    const uint32_t cap = MVK_STREAM_CHUNK - sizeof(MvkStreamChunk);
+    uint32_t used = cur->memory->used;
+    BOOL full = used > cap - size;
+    send = sends_batch(buffer, parallel, full);
+    if (!send && !full) {
+      uint32_t next = used + size + FIRST_BATCH;
+      buffer->chunk_limit = next < cap ? next : cap;
       return cur->memory;
+    }
   }
 
   Chunk *next = cur ? cur->next : nullptr;
@@ -541,11 +554,14 @@ MvkStreamChunk *mvk_cmd_next(VkCommandBuffer buffer, uint32_t size)
       buffer->first = next;
       buffer->bytes = 0;
       buffer->continuing = TRUE;
+      if (buffer->batch < MVK_STREAM_CHUNK / 2)
+        buffer->batch *= 2;
     }
     else {
       cur->memory->next_pa = next->pa;
     }
   }
+  buffer->chunk_limit = FIRST_BATCH;
   return stream_use(buffer, next);
 }
 
@@ -775,7 +791,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
   cmd_clear_active(buffer);
   stream_reset(buffer, FALSE);
   buffer->failed = 0;
-  buffer->chunk_limit = MVK_STREAM_CHUNK / 2;
+  buffer->chunk_limit = buffer->batch = FIRST_BATCH;
 
   /* the caller's structures are gone by the time the commands are sent. */
   VkCommandBufferBeginInfo begin = *info;

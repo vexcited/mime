@@ -85,6 +85,7 @@ struct VkCommandBuffer_T {
   BOOLEAN failed;
   BOOLEAN continuing;
   uint32_t chunk_limit;
+  uint32_t batch;
   struct Chunk *first, *cur, *last;
   uint64_t read_serial;
   uint8_t *scratch;
