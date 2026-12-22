@@ -4761,218 +4761,314 @@ static bool is_comp_dispatch_op(uint32_t op)
     }
 }
 
-static inline uint64_t fast_handle(MvkConnection *c, const uint64_t *c0, uint64_t id, int *err)
+/* the handle of an id, if it has one and is among the first. */
+static inline bool peek_handle(const uint64_t *c0, uint64_t id, uint64_t *handle)
 {
-    if (__builtin_expect(id - 1u < CHUNK_IDS - 1u && c0 != nullptr, 1)) {
-        uint64_t h = __atomic_load_n(&c0[id], __ATOMIC_RELAXED);
-        if (__builtin_expect(h != 0, 1))
-            return h;
-    }
-    if (!id)
-        return 0;
-    uint64_t h = lookup(c, id);
-    if (!h)
-        *err = 1;
-    return h;
+  if (__builtin_expect(id >= CHUNK_IDS, 0))
+    return false;
+  *handle = __atomic_load_n(&c0[id], __ATOMIC_RELAXED);
+  return __builtin_expect(*handle != 0, 1);
+}
+
+/* false for an id that is not bound. no object is id 0. */
+static inline bool take_handle(MvkConnection *c, uint64_t id, uint64_t *handle)
+{
+  *handle = id ? lookup(c, id) : 0;
+  return !id || *handle;
+}
+
+#define RECORD_SIZE(type) (sizeof(MvkStreamCommand) + sizeof(type))
+#define RARE(x) __builtin_expect(!!(x), 0)
+
+/* The replay functions return false for a record that needs more than they do. */
+static MVK_NOINLINE bool replay_push_constants(
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *in, size_t payload)
+{
+  MvkPushConstants push;
+  uint64_t layout;
+  if (payload < sizeof(push))
+    return false;
+  memcpy(&push, in, sizeof(push));
+  if (push.size != push.blob_size || push.size > payload - sizeof(push) ||
+      !take_handle(c, push.layout, &layout))
+    return false;
+  c->fn.vkCmdPushConstants(buffer, (VkPipelineLayout)layout, push.stages,
+                           push.offset, push.size, in + sizeof(push));
+  return true;
+}
+
+static MVK_NOINLINE bool replay_bind_sets(
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *in, size_t payload)
+{
+  MvkBindSets b;
+  uint32_t dynamic[2];
+  if (payload < sizeof(b))
+    return false;
+  memcpy(&b, in, sizeof(b));
+  size_t used = sizeof(b) + (size_t)b.count * 8 + sizeof(dynamic);
+  if (!b.count || b.count > 4 || !b.has_sets || payload < used)
+    return false;
+  memcpy(dynamic, in + used - sizeof(dynamic), sizeof(dynamic));
+  if (dynamic[0] && (dynamic[0] > 4 || !dynamic[1] ||
+                     payload < used + (size_t)dynamic[0] * 4))
+    return false;
+
+  uint64_t layout, sets[4];
+  if (!take_handle(c, b.layout, &layout))
+    return false;
+  for (uint32_t i = 0; i < b.count; i++) {
+    uint64_t id;
+    memcpy(&id, in + sizeof(b) + i * 8, sizeof(id));
+    if (!take_handle(c, id, &sets[i]))
+      return false;
+  }
+  c->fn.vkCmdBindDescriptorSets(
+    buffer, (VkPipelineBindPoint)b.point, (VkPipelineLayout)layout, b.first,
+    b.count, (const VkDescriptorSet *)sets, dynamic[0],
+    dynamic[0] ? (const uint32_t *)(in + used) : nullptr);
+  return true;
+}
+
+static MVK_NOINLINE bool replay_push_descriptor(
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *in)
+{
+  MvkPushBuffer d;
+  memcpy(&d, in, sizeof(d));
+  if (d.writes != 1 || !d.has_writes || d.chain || d.count != 1 ||
+      d.has_images || !d.has_buffers || d.has_views ||
+      (d.type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+       d.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER))
+    return false;
+  uint64_t layout, handle;
+  if (!c->fn.vkCmdPushDescriptorSet || !take_handle(c, d.layout, &layout) ||
+      !take_handle(c, d.buffer, &handle))
+    return false;
+  VkDescriptorBufferInfo info = {(VkBuffer)handle, d.offset, d.range};
+  VkWriteDescriptorSet write = {
+    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE,
+    d.binding, d.element, 1, d.type, nullptr, &info
+  };
+  c->fn.vkCmdPushDescriptorSet(buffer, d.point, (VkPipelineLayout)layout,
+                               d.set, 1, &write);
+  return true;
+}
+
+static MVK_NOINLINE bool replay_vertex_binding(
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *in)
+{
+  MvkVertexBinding v;
+  memcpy(&v, in, sizeof(v));
+  uint64_t handle;
+  if (v.count != 1 || !v.has_buffers || !v.has_offsets || !v.has_sizes ||
+      !v.has_strides || !c->fn.vkCmdBindVertexBuffers2 ||
+      !take_handle(c, v.buffer, &handle))
+    return false;
+  VkBuffer vb = (VkBuffer)handle;
+  VkDeviceSize offset = v.offset, bytes = v.size, stride = v.stride;
+  c->fn.vkCmdBindVertexBuffers2(buffer, v.first, 1, &vb, &offset, &bytes,
+                                &stride);
+  return true;
+}
+
+static MVK_NOINLINE bool replay_vertex_buffer(
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *in)
+{
+  MvkVertexBuffer v;
+  memcpy(&v, in, sizeof(v));
+  uint64_t handle;
+  if (v.count != 1 || !v.has_buffers || !v.has_offsets ||
+      !take_handle(c, v.buffer, &handle))
+    return false;
+  VkBuffer vb = (VkBuffer)handle;
+  VkDeviceSize offset = v.offset;
+  c->fn.vkCmdBindVertexBuffers(buffer, v.first, 1, &vb, &offset);
+  return true;
+}
+
+static MVK_NOINLINE bool replay_index_buffer(
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *in)
+{
+  MvkBindIndex i;
+  memcpy(&i, in, sizeof(i));
+  uint64_t handle;
+  if (!take_handle(c, i.buffer, &handle))
+    return false;
+  c->fn.vkCmdBindIndexBuffer(buffer, (VkBuffer)handle, i.offset,
+                             (VkIndexType)i.type);
+  return true;
+}
+
+static MVK_NOINLINE bool replay_pipeline(
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *in)
+{
+  MvkBindPipeline b;
+  memcpy(&b, in, sizeof(b));
+  uint64_t pipeline;
+  if (!take_handle(c, b.pipeline, &pipeline))
+    return false;
+  c->fn.vkCmdBindPipeline(buffer, (VkPipelineBindPoint)b.point,
+                          (VkPipeline)pipeline);
+  if (b.pipeline && b.point == VK_PIPELINE_BIND_POINT_GRAPHICS && c->d12pipe)
+    mvk_d12pipe_touch(c, b.pipeline);
+  return true;
+}
+
+static MVK_NOINLINE bool replay_viewport(
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *in)
+{
+  MvkViewport1 v;
+  memcpy(&v, in, sizeof(v));
+  if (v.count != 1 || !v.has_viewports)
+    return false;
+  c->fn.vkCmdSetViewport(buffer, v.first, 1, &v.viewport);
+  return true;
+}
+
+static MVK_NOINLINE bool replay_scissor(
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *in)
+{
+  MvkScissor1 r;
+  memcpy(&r, in, sizeof(r));
+  if (r.count != 1 || !r.has_scissors)
+    return false;
+  c->fn.vkCmdSetScissor(buffer, r.first, 1, &r.scissor);
+  return true;
 }
 
 /*
- * Records the driver can take straight from the stream. Stops at the first one
- * that needs more and returns its place. A small frame keeps this loop fast.
+ * Records the driver can take straight from the stream, while no pipeline is
+ * missing. Stops at the first one that needs more and returns its place. This
+ * runs three or more times a draw, so what it keeps fits in the registers a
+ * driver call leaves alone, and the larger records have functions of their own.
+ * Starting on a cache line is worth two percent of a draw.
  */
-static __attribute__((noinline)) size_t replay_common(
-  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *stream, size_t at,
-  size_t size, bool *bad_gfx, bool *bad_comp)
+static MVK_NOINLINE __attribute__((aligned(64))) const uint8_t *replay_common(
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *p,
+  const uint8_t *end)
 {
   const MvkDispatch *fn = &c->fn;
   const uint64_t *c0 = __atomic_load_n(&c->handle_chunk0, __ATOMIC_ACQUIRE);
-  bool draws = !*bad_gfx;
+  if (!c0 || !fn->vkCmdDraw || !fn->vkCmdDrawIndexed || !fn->vkCmdDispatch ||
+      !fn->vkCmdPushConstants || !fn->vkCmdBindDescriptorSets ||
+      !fn->vkCmdBindVertexBuffers || !fn->vkCmdBindIndexBuffer ||
+      !fn->vkCmdBindPipeline || !fn->vkCmdSetViewport || !fn->vkCmdSetScissor)
+    return p;
 
-  while (size - at >= sizeof(MvkStreamCommand)) {
+  const uint8_t *in, *next;
+  for (; (size_t)(end - p) >= sizeof(MvkStreamCommand); p = next) {
     MvkStreamCommand h;
-    memcpy(&h, stream + at, sizeof(h));
-    if (h.size < sizeof(h) || (h.size & 7) || h.size > size - at)
-      return at;
+    memcpy(&h, p, sizeof(h));
+    if (RARE(h.size > (size_t)(end - p)))
+      return p;
+    in = p + sizeof(h);
+    next = p + h.size;
 
-    const uint8_t *in = stream + at + sizeof(h);
-    size_t payload = h.size - sizeof(h);
-    int err = 0;
-
+    /* every case checks the size it needs, a varying one its alignment too. */
     switch (h.op) {
     case MVK_OP_vkCmdDrawIndexed: {
-      uint32_t w[5];
-      if (!draws || payload < sizeof(w) || !fn->vkCmdDrawIndexed)
-        return at;
+      uint32_t w[6];
+      if (RARE(h.size != RECORD_SIZE(w)))
+        return p;
       memcpy(w, in, sizeof(w));
       fn->vkCmdDrawIndexed(buffer, w[0], w[1], w[2], (int32_t)w[3], w[4]);
       break;
     }
     case MVK_OP_vkCmdDraw: {
       uint32_t w[4];
-      if (!draws || payload < sizeof(w) || !fn->vkCmdDraw)
-        return at;
+      if (RARE(h.size != RECORD_SIZE(w)))
+        return p;
       memcpy(w, in, sizeof(w));
       fn->vkCmdDraw(buffer, w[0], w[1], w[2], w[3]);
       break;
     }
     case MVK_OP_vkCmdDispatch: {
-      uint32_t w[3];
-      if (*bad_comp || payload < sizeof(w) || !fn->vkCmdDispatch)
-        return at;
+      uint32_t w[4];
+      if (RARE(h.size != RECORD_SIZE(w)))
+        return p;
       memcpy(w, in, sizeof(w));
       fn->vkCmdDispatch(buffer, w[0], w[1], w[2]);
       break;
     }
     case MVK_OP_vkCmdPushConstants: {
       MvkPushConstants push;
-      if (payload < sizeof(push) || !fn->vkCmdPushConstants)
-        return at;
+      uint64_t layout;
+      if (RARE(h.size < RECORD_SIZE(push)) || RARE(h.size & 7))
+        return p;
       memcpy(&push, in, sizeof(push));
-      uint64_t layout = fast_handle(c, c0, push.layout, &err);
-      if (err || push.size != push.blob_size ||
-          push.size > payload - sizeof(push))
-        return at;
+      if (RARE(push.size > h.size - RECORD_SIZE(push)) ||
+          RARE(!peek_handle(c0, push.layout, &layout))) {
+        if (!replay_push_constants(c, buffer, in, h.size - sizeof(h)))
+          return p;
+        break;
+      }
       fn->vkCmdPushConstants(buffer, (VkPipelineLayout)layout, push.stages,
                              push.offset, push.size, in + sizeof(push));
       break;
     }
     case MVK_OP_vkCmdBindDescriptorSets: {
-      MvkBindSets b;
-      uint32_t dynamic[2];
-      if (payload < sizeof(b) + 16 || !fn->vkCmdBindDescriptorSets)
-        return at;
-      memcpy(&b, in, sizeof(b));
-      size_t used = sizeof(b) + (size_t)b.count * 8 + sizeof(dynamic);
-      if (!b.count || b.count > 4 || !b.has_sets || payload < used)
-        return at;
-      memcpy(dynamic, in + used - sizeof(dynamic), sizeof(dynamic));
-      if (dynamic[0] && (dynamic[0] > 4 || !dynamic[1] ||
-                         payload < used + (size_t)dynamic[0] * 4))
-        return at;
-
-      uint64_t layout = fast_handle(c, c0, b.layout, &err);
-      VkDescriptorSet sets[4];
-      for (uint32_t i = 0; i < b.count; i++) {
-        uint64_t id;
-        memcpy(&id, in + sizeof(b) + i * 8, sizeof(id));
-        sets[i] = (VkDescriptorSet)fast_handle(c, c0, id, &err);
+      struct {
+        MvkBindSets b;
+        uint64_t set;
+        uint32_t dynamic, pad;
+      } one;
+      uint64_t layout, set;
+      if (RARE(h.size < RECORD_SIZE(one)) || RARE(h.size & 7))
+        return p;
+      memcpy(&one, in, sizeof(one));
+      if (RARE(one.b.count != 1) || RARE(!one.b.has_sets) ||
+          RARE(one.dynamic > (h.size - RECORD_SIZE(one)) / 4) ||
+          RARE(!peek_handle(c0, one.b.layout, &layout)) ||
+          RARE(!peek_handle(c0, one.set, &set))) {
+        if (!replay_bind_sets(c, buffer, in, h.size - sizeof(h)))
+          return p;
+        break;
       }
-      if (err)
-        return at;
       fn->vkCmdBindDescriptorSets(
-        buffer, (VkPipelineBindPoint)b.point, (VkPipelineLayout)layout,
-        b.first, b.count, sets, dynamic[0],
-        dynamic[0] ? (const uint32_t *)(in + used) : nullptr);
+        buffer, (VkPipelineBindPoint)one.b.point, (VkPipelineLayout)layout,
+        one.b.first, 1, (const VkDescriptorSet *)&set, one.dynamic,
+        (const uint32_t *)(in + sizeof(one)));
       break;
     }
-    case MVK_OP_vkCmdPushDescriptorSet: {
-      MvkPushBuffer p;
-      if (payload != sizeof(p) || !fn->vkCmdPushDescriptorSet)
-        return at;
-      memcpy(&p, in, sizeof(p));
-      if (p.writes != 1 || !p.has_writes || p.chain || p.count != 1 ||
-          p.has_images || !p.has_buffers || p.has_views ||
-          (p.type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
-           p.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER))
-        return at;
-      uint64_t layout = fast_handle(c, c0, p.layout, &err);
-      VkDescriptorBufferInfo info = {
-        (VkBuffer)fast_handle(c, c0, p.buffer, &err), p.offset, p.range
-      };
-      if (err)
-        return at;
-      VkWriteDescriptorSet write = {
-        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE,
-        p.binding, p.element, 1, p.type, nullptr, &info
-      };
-      fn->vkCmdPushDescriptorSet(buffer, p.point, (VkPipelineLayout)layout,
-                                 p.set, 1, &write);
+    case MVK_OP_vkCmdPushDescriptorSet:
+      if (h.size != RECORD_SIZE(MvkPushBuffer) ||
+          !replay_push_descriptor(c, buffer, in))
+        return p;
       break;
-    }
-    case MVK_OP_vkCmdBindVertexBuffers2: {
-      MvkVertexBinding v;
-      if (payload != sizeof(v) || !fn->vkCmdBindVertexBuffers2)
-        return at;
-      memcpy(&v, in, sizeof(v));
-      VkBuffer vb = (VkBuffer)fast_handle(c, c0, v.buffer, &err);
-      if (err || v.count != 1 || !v.has_buffers || !v.has_offsets ||
-          !v.has_sizes || !v.has_strides)
-        return at;
-      VkDeviceSize offset = v.offset, bytes = v.size, stride = v.stride;
-      fn->vkCmdBindVertexBuffers2(buffer, v.first, 1, &vb, &offset, &bytes,
-                                  &stride);
+    case MVK_OP_vkCmdBindVertexBuffers2:
+      if (h.size != RECORD_SIZE(MvkVertexBinding) ||
+          !replay_vertex_binding(c, buffer, in))
+        return p;
       break;
-    }
-    case MVK_OP_vkCmdBindVertexBuffers: {
-      MvkVertexBuffer v;
-      if (payload != sizeof(v) || !fn->vkCmdBindVertexBuffers)
-        return at;
-      memcpy(&v, in, sizeof(v));
-      VkBuffer vb = (VkBuffer)fast_handle(c, c0, v.buffer, &err);
-      if (err || v.count != 1 || !v.has_buffers || !v.has_offsets)
-        return at;
-      VkDeviceSize offset = v.offset;
-      fn->vkCmdBindVertexBuffers(buffer, v.first, 1, &vb, &offset);
+    case MVK_OP_vkCmdBindVertexBuffers:
+      if (h.size != RECORD_SIZE(MvkVertexBuffer) ||
+          !replay_vertex_buffer(c, buffer, in))
+        return p;
       break;
-    }
-    case MVK_OP_vkCmdBindIndexBuffer: {
-      MvkBindIndex i;
-      if (payload != sizeof(i) || !fn->vkCmdBindIndexBuffer)
-        return at;
-      memcpy(&i, in, sizeof(i));
-      VkBuffer ib = (VkBuffer)fast_handle(c, c0, i.buffer, &err);
-      if (err)
-        return at;
-      fn->vkCmdBindIndexBuffer(buffer, ib, i.offset, (VkIndexType)i.type);
+    case MVK_OP_vkCmdBindIndexBuffer:
+      if (h.size != RECORD_SIZE(MvkBindIndex) ||
+          !replay_index_buffer(c, buffer, in))
+        return p;
       break;
-    }
-    case MVK_OP_vkCmdBindPipeline: {
-      MvkBindPipeline b;
-      if (payload != sizeof(b) || !fn->vkCmdBindPipeline)
-        return at;
-      memcpy(&b, in, sizeof(b));
-      uint64_t pipeline = fast_handle(c, c0, b.pipeline, &err);
-      if (err)
-        return at;
-      if (b.point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-        *bad_gfx = false;
-        draws = true;
-      }
-      else if (b.point == VK_PIPELINE_BIND_POINT_COMPUTE)
-        *bad_comp = false;
-      fn->vkCmdBindPipeline(buffer, (VkPipelineBindPoint)b.point,
-                            (VkPipeline)pipeline);
-      if (b.pipeline && b.point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
-          c->d12pipe)
-        mvk_d12pipe_touch(c, b.pipeline);
+    case MVK_OP_vkCmdBindPipeline:
+      if (h.size != RECORD_SIZE(MvkBindPipeline) ||
+          !replay_pipeline(c, buffer, in))
+        return p;
       break;
-    }
-    case MVK_OP_vkCmdSetViewport: {
-      MvkViewport1 v;
-      if (payload != sizeof(v) || !fn->vkCmdSetViewport)
-        return at;
-      memcpy(&v, in, sizeof(v));
-      if (v.count != 1 || !v.has_viewports)
-        return at;
-      fn->vkCmdSetViewport(buffer, v.first, 1, &v.viewport);
+    case MVK_OP_vkCmdSetViewport:
+      if (h.size != RECORD_SIZE(MvkViewport1) ||
+          !replay_viewport(c, buffer, in))
+        return p;
       break;
-    }
-    case MVK_OP_vkCmdSetScissor: {
-      MvkScissor1 r;
-      if (payload != sizeof(r) || !fn->vkCmdSetScissor)
-        return at;
-      memcpy(&r, in, sizeof(r));
-      if (r.count != 1 || !r.has_scissors)
-        return at;
-      fn->vkCmdSetScissor(buffer, r.first, 1, &r.scissor);
+    case MVK_OP_vkCmdSetScissor:
+      if (h.size != RECORD_SIZE(MvkScissor1) ||
+          !replay_scissor(c, buffer, in))
+        return p;
       break;
-    }
     default:
-      return at;
+      return p;
     }
-    at += h.size;
   }
-  return at;
+  return p;
 }
 
 static void run_stream_part(MvkStreamState *st, const MvkStreamPart *part)
@@ -4994,7 +5090,9 @@ static void run_stream_part(MvkStreamState *st, const MvkStreamPart *part)
     };
     size_t at = 0;
     for (;;) {
-        at = replay_common(c, buffer, stream, at, size, &bad_gfx, &bad_comp);
+        if (!bad_gfx && !bad_comp)
+            at = (size_t)(replay_common(c, buffer, stream + at,
+                                        stream + size) - stream);
         if (at + sizeof(MvkStreamCommand) > size)
             break;
         MvkStreamCommand h;
