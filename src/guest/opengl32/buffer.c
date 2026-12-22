@@ -85,7 +85,6 @@ static GlBuffer *make(GlContext *ctx, GLuint name)
             return nullptr;
         b->name = name;
         b->usage = GL_STATIC_DRAW;
-        b->geometry = 0;
         gl_name_set(&ctx->shared->buffers, name, b);
     }
     return b;
@@ -128,6 +127,7 @@ GLAPI void APIENTRY glDeleteBuffers(GLsizei n, const GLuint *buffers)
             gl_buffer_resolve(b, TRUE);
             gl_buffer_changed(b);
             gl_heap_free(&b->mem, b->last_use);
+            gl_free(b->reads.spans);
             gl_free(b);
         }
         gl_name_set(&ctx->shared->buffers, name, nullptr);
@@ -367,6 +367,248 @@ static BOOL rename(GlBuffer *b, uint64_t size, uint64_t keep)
     return TRUE;
 }
 
+/* A partial change that keeps less than this replaces the memory instead. */
+#define PART_KEEPS (64u << 10)
+
+static BOOL can_copy(const GlBuffer *b)
+{
+  return b->geometry_source && !b->gpu_write && b->size >= 4096 &&
+         !(b->storage_flags & GL_MAP_PERSISTENT_BIT) &&
+         (GlDev.features & MIME_GPU_FEATURE_GEOMETRY_CACHE);
+}
+
+/* The device lock is held. */
+void gl_buffer_copy(GlBuffer *b, uint64_t fence)
+{
+  if (!can_copy(b) || b->mapped)
+    return;
+  uint32_t id = gl_new_id(ID_GEOMETRY);
+  if (id >= MIME_GPU_MAX_COPIES) {
+    gl_free_id(ID_GEOMETRY, id);
+    return;
+  }
+  b->copy = id;
+  b->patched = FALSE;
+  MimeGpuBufferRange *c = gl_emit(MIME_GPU_CACHE_GEOMETRY, sizeof(*c));
+  c->mem = gl_mem(&b->mem);
+  c->mem.cache_id = id;
+  c->size = b->size;
+  b->last_use = fence;
+}
+
+static void forget_held(GlBuffer *b)
+{
+  if (!b->held.size)
+    return;
+  GlBuffer **link = &GlDev.held;
+  while (*link != b)
+    link = &(*link)->next_held;
+  *link = b->next_held;
+  b->held.size = 0;
+}
+
+void gl_buffer_drop(GlBuffer *b)
+{
+  gl_device_lock();
+  if (b->copy) {
+    forget_held(b);
+    MimeGpuObject *o = gl_emit(MIME_GPU_DROP_GEOMETRY, sizeof(*o));
+    o->id = b->copy;
+    gl_free_id(ID_GEOMETRY, b->copy);
+    b->copy = 0;
+  }
+  gl_device_unlock();
+}
+
+/* Batches without such a change after which draws need no notes. */
+#define TRACK_BATCHES 8
+
+/* The first draw of a batch to read the buffer starts the notes of it. */
+void gl_buffer_track(GlBuffer *b, uint64_t fence)
+{
+  if (fence - b->mixed > TRACK_BATCHES) {
+    b->mixed = 0;
+    return;
+  }
+  b->reads.fence = fence;
+  b->reads.count = 0;
+  GlDev.tracked = fence;
+}
+
+/* The first span that ends at start or behind it. */
+static uint32_t find_span(const GlReads *r, uint64_t start)
+{
+  uint32_t lo = 0, hi = r->count;
+  if (hi && r->spans[hi - 1].end < start)
+    return hi;
+  while (lo < hi) {
+    uint32_t mid = (lo + hi) / 2;
+    if (r->spans[mid].end < start)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+#define MAX_SPANS 4096
+
+void gl_buffer_note(GlBuffer *b, uint64_t start, uint64_t end)
+{
+  GlReads *r = &b->reads;
+  if (r->fence != gl_batch_fence())
+    return;
+
+  uint32_t at = find_span(r, start), last = at;
+  while (last < r->count && r->spans[last].start <= end)
+    last++;
+  if (last > at) {
+    GlSpan *s = &r->spans[at];
+    if (start < s->start)
+      s->start = start;
+    if (end < r->spans[last - 1].end)
+      end = r->spans[last - 1].end;
+    s->end = end;
+    memmove(s + 1, &r->spans[last], (r->count - last) * sizeof(*s));
+    r->count -= last - at - 1;
+    return;
+  }
+
+  if (r->count == r->cap) {
+    uint32_t cap = r->cap ? r->cap * 2 : 16;
+    GlSpan *spans = cap <= MAX_SPANS ?
+      gl_realloc(r->spans, cap * sizeof(*spans)) : nullptr;
+    if (!spans) {
+      /* Nothing is known to be unread any more. */
+      b->reads.fence = 0;
+      return;
+    }
+    r->spans = spans;
+    r->cap = cap;
+  }
+  memmove(&r->spans[at + 1], &r->spans[at],
+          (r->count - at) * sizeof(*r->spans));
+  r->spans[at] = (GlSpan){start, end};
+  r->count++;
+}
+
+static BOOL was_read(const GlBuffer *b, uint64_t start, uint64_t end)
+{
+  const GlReads *r = &b->reads;
+  uint32_t at = find_span(r, start + 1);
+  return at < r->count && r->spans[at].start < end;
+}
+
+static void emit_update(GlBuffer *b, const GlMem *mem, uint64_t offset,
+                        uint64_t size, uint32_t early)
+{
+  MimeGpuBufferCopy *c = gl_emit(MIME_GPU_UPDATE_GEOMETRY, sizeof(*c));
+  c->src = gl_mem(mem);
+  c->dst.cache_id = b->copy;
+  c->dst.offset = offset;
+  c->size = size;
+  c->early = early;
+}
+
+/* An update that is not early counts as a read, so that later ones to the
+ * same place do not run before it. */
+void gl_buffer_send_held(GlBuffer *b)
+{
+  uint64_t start = b->held_start, size = b->held.size;
+  if (!size)
+    return;
+  emit_update(b, &b->held, start, size, MIME_GPU_EARLY_NONE);
+  gl_buffer_note(b, start, start + size);
+  forget_held(b);
+}
+
+/* Draws that read more often from bigger ones should get the copy. */
+#define HOLD_BYTES (64u << 10)
+
+/* Whether the copy can follow a change of so many bytes. */
+static BOOL changes_part(const GlBuffer *b, uint64_t size)
+{
+  return size < b->size && b->size - size >= PART_KEEPS && can_copy(b);
+}
+
+/* Draws read the copy from here on, so the memory is free to change. The
+ * copy is made of the old memory, before the change. */
+static BOOL prepare_part(GlContext *ctx, GlBuffer *b)
+{
+  if (!in_use(b))
+    return TRUE;
+  GlMem mem;
+  if (!gl_heap_alloc(b->size, &mem)) {
+    gl_error(ctx, GL_OUT_OF_MEMORY);
+    return FALSE;
+  }
+  memcpy(mem.ptr, b->mem.ptr, (SIZE_T)b->size);
+  gl_device_lock();
+  if (!b->copy)
+    gl_buffer_copy(b, gl_batch_fence());
+  gl_heap_free(&b->mem, b->last_use);
+  b->mem = mem;
+  b->last_use = 0;
+  b->stage_fence = 0;
+  b->patched = TRUE;
+  __atomic_store_n(&GlDev.vertex_fence, 0, __ATOMIC_RELEASE);
+  gl_device_unlock();
+  ctx->dirty |= DIRTY_VERTEX;
+  return TRUE;
+}
+
+/* Sends the new bytes of a part to the copy. */
+static void update_copy(GlBuffer *b, const void *data, uint64_t offset,
+                        uint64_t size, BOOL ordered)
+{
+  if (!b->copy || !size)
+    return;
+  gl_device_lock();
+  GlMem mem;
+  if (!gl_stream_alloc(size, 16, &mem)) {
+    gl_buffer_changed(b);
+    gl_device_unlock();
+    return;
+  }
+  gl_copy_bytes(mem.ptr, data, (SIZE_T)size, PIXEL_COPY, UNCACHED_STREAM);
+  mem.size = size;
+  b->patched = TRUE;
+
+  uint64_t fence = gl_batch_fence(), end = offset + size;
+  uint64_t held_end = b->held_start + b->held.size;
+  if (b->held.size && offset <= b->held_start && end >= held_end)
+    forget_held(b);
+  else if (b->held.size && offset < held_end && end > b->held_start)
+    gl_buffer_send_held(b);
+
+  BOOL tracked = b->reads.fence == fence;
+  if (!ordered) {
+    emit_update(b, &mem, offset, size, MIME_GPU_EARLY_UNSYNCHRONIZED);
+    gl_buffer_note(b, offset, end);
+  }
+  else if (b->drawn != fence) {
+    emit_update(b, &mem, offset, size, MIME_GPU_EARLY_UNREAD);
+  }
+  else {
+    b->mixed = fence;
+    if (tracked && !was_read(b, offset, end)) {
+      emit_update(b, &mem, offset, size, MIME_GPU_EARLY_UNREAD);
+    }
+    else if (tracked && size <= HOLD_BYTES && mem.offset >= offset) {
+      gl_buffer_send_held(b);
+      b->held = mem;
+      b->held_start = offset;
+      b->next_held = GlDev.held;
+      GlDev.held = b;
+    }
+    else {
+      emit_update(b, &mem, offset, size, MIME_GPU_EARLY_NONE);
+      gl_buffer_note(b, offset, end);
+    }
+  }
+  gl_device_unlock();
+}
+
 GLAPI void APIENTRY glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage)
 {
     GL_CONTEXT_OR_RETURN();
@@ -376,6 +618,7 @@ GLAPI void APIENTRY glBufferData(GLenum target, GLsizeiptr size, const void *dat
         return;
     }
     b->usage = usage;
+    b->mapped = FALSE;
     if ((uint64_t)size != b->size || !b->mem.ptr || in_use(b)) {
         if (!rename(b, (uint64_t)size, 0)) {
             gl_error(ctx, GL_OUT_OF_MEMORY);
@@ -383,7 +626,8 @@ GLAPI void APIENTRY glBufferData(GLenum target, GLsizeiptr size, const void *dat
         }
     }
     if (data && size)
-        gl_copy_bytes(b->mem.ptr, data, (SIZE_T)size, PIXEL_COPY, TRUE);
+        gl_copy_bytes(b->mem.ptr, data, (SIZE_T)size, PIXEL_COPY,
+                      UNCACHED_HEAP);
     gl_buffer_changed(b);
     if (b->geometry_source)
       ctx->dirty |= DIRTY_VERTEX;
@@ -410,7 +654,8 @@ GLAPI void APIENTRY glBufferStorage(GLenum target, GLsizeiptr size, const void *
         return;
     }
     if (data)
-        gl_copy_bytes(b->mem.ptr, data, (SIZE_T)size, PIXEL_COPY, TRUE);
+        gl_copy_bytes(b->mem.ptr, data, (SIZE_T)size, PIXEL_COPY,
+                      UNCACHED_HEAP);
     b->usage = GL_STATIC_DRAW;
     b->immutable = TRUE;
     b->storage_flags = flags;
@@ -421,6 +666,8 @@ GLAPI void APIENTRY glBufferStorage(GLenum target, GLsizeiptr size, const void *
 
 static BOOL prepare_write(GlContext *ctx, GlBuffer *b, uint64_t size)
 {
+  if (changes_part(b, size))
+    return prepare_part(ctx, b);
   if (!in_use(b))
     return TRUE;
   if (b->storage_flags & GL_MAP_PERSISTENT_BIT) {
@@ -433,6 +680,18 @@ static BOOL prepare_write(GlContext *ctx, GlBuffer *b, uint64_t size)
   return FALSE;
 }
 
+static void finish_write(GlContext *ctx, GlBuffer *b, const void *data,
+                         uint64_t offset, uint64_t size)
+{
+  if (changes_part(b, size)) {
+    update_copy(b, data, offset, size, TRUE);
+    return;
+  }
+  gl_buffer_changed(b);
+  if (b->geometry_source)
+    ctx->dirty |= DIRTY_VERTEX;
+}
+
 GLAPI void APIENTRY glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data)
 {
     GL_CONTEXT_OR_RETURN();
@@ -441,7 +700,8 @@ GLAPI void APIENTRY glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr s
         gl_error(ctx, b ? GL_INVALID_VALUE : GL_INVALID_OPERATION);
         return;
     }
-    if (b->immutable && !(b->storage_flags & GL_DYNAMIC_STORAGE_BIT)) {
+    if ((b->immutable && !(b->storage_flags & GL_DYNAMIC_STORAGE_BIT)) ||
+        (b->mapped && !(b->map_access & GL_MAP_PERSISTENT_BIT))) {
         gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
@@ -449,10 +709,9 @@ GLAPI void APIENTRY glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr s
         return;
     if (!prepare_write(ctx, b, (uint64_t)size))
       return;
-    gl_copy_bytes(b->mem.ptr + offset, data, (SIZE_T)size, PIXEL_COPY, TRUE);
-    gl_buffer_changed(b);
-    if (b->geometry_source)
-      ctx->dirty |= DIRTY_VERTEX;
+    gl_copy_bytes(b->mem.ptr + offset, data, (SIZE_T)size, PIXEL_COPY,
+                  b->copy ? UNCACHED_STREAM : UNCACHED_HEAP);
+    finish_write(ctx, b, data, (uint64_t)offset, (uint64_t)size);
 }
 
 /* Reading a counter should leave the rest of the buffer on the GPU.
@@ -509,13 +768,33 @@ GLAPI void *APIENTRY glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr
             return nullptr;
         }
     }
+    b->map_access = access;
+    b->map_offset = (uint64_t)offset;
+    b->map_length = (uint64_t)length;
+    b->map_part = FALSE;
     BOOL persistent = (access & GL_MAP_PERSISTENT_BIT) != 0;
+    BOOL ordered = !(access & GL_MAP_UNSYNCHRONIZED_BIT);
     /* A staged copy can touch bytes outside the application's range. */
-    if ((access & GL_MAP_UNSYNCHRONIZED_BIT) &&
+    if (!ordered &&
         (b->staged || (b->stage_fence && !gl_fence_done(b->stage_fence))))
         gl_buffer_wait(b);
 
-    if (!persistent && !(access & GL_MAP_UNSYNCHRONIZED_BIT) && in_use(b)) {
+    if (!persistent && !(access & GL_MAP_WRITE_BIT)) {
+        if (ordered)
+            gl_buffer_read_ready(b);
+        b->mapped = TRUE;
+        return b->mem.ptr + offset;
+    }
+    if (!(access & GL_MAP_INVALIDATE_BUFFER_BIT) && (b->copy || ordered) &&
+        changes_part(b, (uint64_t)length)) {
+        if (ordered && !prepare_part(ctx, b))
+            return nullptr;
+        b->map_part = TRUE;
+        b->mapped = TRUE;
+        return b->mem.ptr + offset;
+    }
+
+    if (!persistent && ordered && in_use(b)) {
         uint64_t keep = (access & GL_MAP_INVALIDATE_BUFFER_BIT) ? 0 : b->size;
         if ((access & GL_MAP_READ_BIT) || b->immutable) {
             gl_buffer_wait(b);
@@ -525,9 +804,6 @@ GLAPI void *APIENTRY glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr
         }
     }
     b->mapped = TRUE;
-    b->map_access = access;
-    b->map_offset = (uint64_t)offset;
-    b->map_length = (uint64_t)length;
     gl_buffer_changed(b);
     return b->mem.ptr + offset;
 }
@@ -555,7 +831,13 @@ GLAPI GLboolean APIENTRY glUnmapBuffer(GLenum target)
         return GL_FALSE;
     }
     b->mapped = FALSE;
-    if (b->geometry_source)
+    if (b->map_part) {
+      if (!(b->map_access & GL_MAP_FLUSH_EXPLICIT_BIT))
+        update_copy(b, b->mem.ptr + b->map_offset, b->map_offset,
+                    b->map_length,
+                    !(b->map_access & GL_MAP_UNSYNCHRONIZED_BIT));
+    }
+    else if (b->geometry_source)
       ctx->dirty |= DIRTY_VERTEX;
     return GL_TRUE;
 }
@@ -579,6 +861,12 @@ void gl_buffer_flush_range(GlContext *ctx, GlBuffer *b, GLintptr offset,
     return;
 
   __atomic_thread_fence(__ATOMIC_RELEASE);
+  if (b->map_part) {
+    uint64_t start = b->map_offset + (uint64_t)offset;
+    update_copy(b, b->mem.ptr + start, start, (uint64_t)length,
+                !(b->map_access & GL_MAP_UNSYNCHRONIZED_BIT));
+    return;
+  }
   gl_buffer_changed(b);
   if (b->geometry_source)
     ctx->dirty |= DIRTY_VERTEX;
@@ -704,6 +992,7 @@ GLAPI void APIENTRY glCopyBufferSubData(
     dst->last_use = src->last_use = gl_batch_fence();
     dst->gpu_write = TRUE;
     gl_device_unlock();
+    gl_buffer_changed(dst);
   }
   else {
     gl_buffer_read_ready(src);
@@ -711,8 +1000,9 @@ GLAPI void APIENTRY glCopyBufferSubData(
       return;
     memmove(dst->mem.ptr + write_offset, src->mem.ptr + read_offset,
             (SIZE_T)size);
+    finish_write(ctx, dst, dst->mem.ptr + write_offset,
+                 (uint64_t)write_offset, (uint64_t)size);
   }
-  gl_buffer_changed(dst);
   ctx->dirty |= DIRTY_VERTEX;
 }
 

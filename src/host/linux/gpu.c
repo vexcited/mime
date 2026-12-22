@@ -948,6 +948,7 @@ typedef struct Block {
     VkDeviceMemory memory;
     VkDeviceSize size;
     uint32_t type;
+    VkBuffer buffer; /* over all of it, once it has geometry. */
     Range *free;
     uint32_t free_count, free_cap;
 } Block;
@@ -1055,11 +1056,41 @@ static bool allocate(const VkMemoryRequirements *req, VkMemoryPropertyFlags want
     return true;
 }
 
+static bool block_empty(const Block *b)
+{
+  return b->free_count == 1 && b->free[0].size == b->size;
+}
+
+/* One empty block of a type is enough to keep. */
+static void trim_blocks(Block *freed)
+{
+  if (!block_empty(freed))
+    return;
+  bool other = false;
+  Block **link = nullptr;
+  for (Block **at = &g_blocks; *at; at = &(*at)->next) {
+    if (*at == freed)
+      link = at;
+    else if ((*at)->type == freed->type && block_empty(*at))
+      other = true;
+  }
+  if (!other || !link)
+    return;
+
+  *link = freed->next;
+  if (freed->buffer)
+    g_vk.fn.vkDestroyBuffer(g_vk.device, freed->buffer, nullptr);
+  g_vk.fn.vkFreeMemory(g_vk.device, freed->memory, nullptr);
+  free(freed->free);
+  free(freed);
+}
+
 static void release_alloc(Alloc *a)
 {
     if (a->block) {
         pthread_mutex_lock(&g_blocks_lock);
         block_give(a->block, a->offset, a->size);
+        trim_blocks(a->block);
         pthread_mutex_unlock(&g_blocks_lock);
     } else if (a->memory) {
         g_vk.fn.vkFreeMemory(g_vk.device, a->memory, nullptr);
@@ -1199,6 +1230,12 @@ typedef struct Garbage {
 
 typedef struct Batch {
     VkCommandBuffer cmd;
+    VkCommandBuffer early; /* copies that run before cmd. */
+    bool has_early;
+    bool merged; /* it goes on behind a fence of the guest. */
+    VkBufferCopy early_copies[32]; /* since its last barrier. */
+    VkBuffer early_targets[32];
+    uint32_t early_count;
     uint64_t value;      /* of the channel's timeline, 0 while recording or free. */
     bool writes_guest;
     bool had_layout_transition;
@@ -1272,9 +1309,6 @@ typedef struct TimerBlock {
   MimeGpuMem result[TIMER_SLOTS];
 } TimerBlock;
 
-#define GEOMETRY_PAGES 4
-#define GEOMETRY_BYTES (GEOMETRY_PAGES * MIME_GPU_MAX_GEOMETRY)
-#define GEOMETRY_SLOTS 1024
 #define PIXEL_SLOTS 4
 
 static_assert(PIXEL_SLOTS <= MIME_GPU_MAX_STORAGE_BLOCKS);
@@ -1285,10 +1319,14 @@ typedef struct CachedRange {
   uint64_t start, size;
 } CachedRange;
 
-typedef struct GeometryPage {
+/* A guest buffer in video memory, as the commands so far leave it. */
+typedef struct GeometryCopy {
   VkBuffer buffer;
+  uint64_t base, size;
+  uint64_t used, late; /* the last batches to read it and copy into it. */
+  MimeGpuMem src;
   Alloc memory;
-} GeometryPage;
+} GeometryCopy;
 
 typedef struct MipPass {
   VkSampler sampler;
@@ -1352,9 +1390,8 @@ typedef struct Channel {
     VkBuffer blocks[MIME_GPU_MAX_BLOCKS];
     uint8_t *block_base[MIME_GPU_MAX_BLOCKS];
     uint64_t block_size[MIME_GPU_MAX_BLOCKS];
-    GeometryPage geometry[GEOMETRY_PAGES];
-    uint64_t geometry_head;
-    CachedRange *cached;
+    GeometryCopy *copies;
+    uint32_t copies_cap;
     uint64_t submitted;            /* the last value of the timeline submitted. */
     /* the uniform ring, host visible. */
     VkBuffer uniforms;
@@ -1510,6 +1547,7 @@ enum {
     WRITE_COMPUTE_SYNC = 1u << 4,
     WRITE_SHADER = 1u << 5,
     WRITE_ALL = 1u << 6,
+    WRITE_GEOMETRY = 1u << 7,
 };
 
 enum {
@@ -1579,25 +1617,27 @@ static VkBuffer heap(Channel *c, const MimeGpuMem *m, uint64_t size, uint64_t *o
     return c->blocks[m->block];
 }
 
-static GeometryPage *geometry_page(Channel *c, uint64_t pos)
+static GeometryCopy *geometry_copy(Channel *c, uint32_t id)
 {
-  return &c->geometry[pos / MIME_GPU_MAX_GEOMETRY % GEOMETRY_PAGES];
+  GeometryCopy *g = id < c->copies_cap ? &c->copies[id] : nullptr;
+  return g && g->buffer ? g : nullptr;
 }
 
 static VkBuffer geometry_buffer(Channel *c, const MimeGpuMem *m,
                                 uint64_t size, uint64_t *offset)
 {
-  if (m->cache_id) {
-    const CachedRange *g = &c->cached[m->cache_id % GEOMETRY_SLOTS];
-    uint64_t at = m->offset - g->src.offset;
-    if (m->cache_id == g->src.cache_id && m->block == g->src.block &&
-        c->geometry_head - g->start <= GEOMETRY_BYTES &&
-        at < g->size && size <= g->size - at) {
-      *offset = g->start % MIME_GPU_MAX_GEOMETRY + at;
-      return geometry_page(c, g->start)->buffer;
-    }
-  }
-  return heap(c, m, size, offset);
+  if (!m->cache_id)
+    return heap(c, m, size, offset);
+
+  GeometryCopy *g = geometry_copy(c, m->cache_id);
+  if (!g || m->offset > g->size || size > g->size - m->offset)
+    return VK_NULL_HANDLE;
+  /* Several recorders can note the same batch at once. */
+  uint64_t now = c->submitted + 1;
+  if (__atomic_load_n(&g->used, __ATOMIC_RELAXED) != now)
+    __atomic_store_n(&g->used, now, __ATOMIC_RELAXED);
+  *offset = g->base + m->offset;
+  return g->buffer;
 }
 
 static void *heap_ptr(Channel *c, const MimeGpuMem *m, uint64_t size)
@@ -1816,6 +1856,7 @@ static void forget_state(Channel *c)
     g_vk.fn.vkBeginCommandBuffer(pick->cmd, &begin);
     pick->writes_guest = false;
     pick->had_layout_transition = false;
+    pick->merged = false;
     pick->ring_start = c->ring_head;
     c->batch = pick;
     forget_state(c);
@@ -1851,7 +1892,7 @@ static void write_src(uint32_t writes, VkPipelineStageFlags2 *stage,
            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
       a |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     }
-    if (writes & WRITE_TRANSFER) {
+    if (writes & (WRITE_TRANSFER | WRITE_GEOMETRY)) {
       s |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
       a |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
     }
@@ -1901,7 +1942,7 @@ static void pass_barrier(Channel *c)
 {
   if (!c->writes)
     return;
-  if (c->writes & ~(WRITE_COLOR | WRITE_DEPTH)) {
+  if (c->writes & ~(WRITE_COLOR | WRITE_DEPTH | WRITE_GEOMETRY)) {
     barrier(c);
     return;
   }
@@ -1923,6 +1964,13 @@ static void pass_barrier(Channel *c)
                  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
     dst_access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+  }
+  if (c->writes & WRITE_GEOMETRY) {
+    src_stage |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    src_access |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    dst_stage |= VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
+    dst_access |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                  VK_ACCESS_2_INDEX_READ_BIT;
   }
   VkMemoryBarrier2 mb = {
     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -2098,6 +2146,7 @@ static void transition_image(Channel *c, ImageState *img,
 }
 
 static void end_rendering(Channel *c);
+static void early_barrier(VkCommandBuffer cmd);
 static void scopes_suspend(Channel *c);
 static void scopes_resume(Channel *c);
 static void queries_finish(Channel *c, uint64_t completed);
@@ -2121,13 +2170,15 @@ static void submit_batch(Channel *c, Batch *b, uint64_t fence)
     VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, c->timeline, value,
     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
   };
-  VkCommandBufferSubmitInfo cb = {
-    VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, b->cmd
+  VkCommandBufferSubmitInfo cb[2] = {
+    {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, b->early},
+    {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, b->cmd}
   };
   VkSubmitInfo2 submit = {
     VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr,
-    1, &cb, 1, &signal
+    b->has_early ? 2 : 1, b->has_early ? cb : cb + 1, 1, &signal
   };
+  b->has_early = false;
   uint64_t submit_ns = now_ns();
   b->submit_ns = submit_ns;
   __atomic_store_n(&c->last_submit_ns, submit_ns, __ATOMIC_RELEASE);
@@ -2222,6 +2273,10 @@ static void commit(Channel *c, uint64_t fence)
       VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mb
     };
     g_vk.fn.vkCmdPipelineBarrier2(b->cmd, &dep);
+  }
+  if (b->has_early) {
+    early_barrier(b->early);
+    g_vk.fn.vkEndCommandBuffer(b->early);
   }
   g_vk.fn.vkEndCommandBuffer(b->cmd);
   if (c->timers) {
@@ -6221,6 +6276,19 @@ static void *draw_commands(Channel *c, uint32_t n, uint32_t stride,
   return ring_alloc(c, n * stride, offset, true);
 }
 
+/* The indices in guest memory, if nothing has changed them since. */
+static const void *kept_indices(Channel *c, const MimeGpuMem *m,
+                                uint32_t bytes)
+{
+  const GeometryCopy *g = m->cache_id && m->block ?
+    geometry_copy(c, m->cache_id) : nullptr;
+  if (!g || m->offset > g->size || bytes > g->size - m->offset)
+    return nullptr;
+  MimeGpuMem src = g->src;
+  src.offset += m->offset;
+  return heap_ptr(c, &src, bytes);
+}
+
 /* Short strips and triangle lists can share an index buffer. Preserve
  * the provoking vertex and winding of each triangle, including odd ones. */
 static bool triangle_indices(Channel *c, const MimeGpuCmd *cmd,
@@ -6265,13 +6333,12 @@ static bool triangle_indices(Channel *c, const MimeGpuCmd *cmd,
     return false;
 
   const MimeGpuDrawIndexed *d = (const MimeGpuDrawIndexed *)cmd;
-  /* Only static buffers with an unmodified CPU copy have a cache ID. */
   if (d->primitive != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
-      !d->indices.cache_id || !d->count || d->count > 128 || d->count > room)
+      !d->count || d->count > 128 || d->count > room)
     return false;
 
   uint32_t bytes = d->index_type ? 4 : 2;
-  const void *src = heap_ptr(c, &d->indices, d->count * bytes);
+  const void *src = kept_indices(c, &d->indices, d->count * bytes);
   if (!src || d->indices.offset % bytes)
     return false;
   if (bytes == 4)
@@ -7037,8 +7104,9 @@ static void draw_xfb(Channel *c, const MimeGpuDrawXfb *d)
                                           d->stride ? d->stride : 4);
 }
 
-static bool local_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
-                         VkBuffer *out, Alloc *allocation)
+static bool local_buffer(VkDeviceSize size, VkMemoryPropertyFlags want,
+                         VkBufferUsageFlags usage, VkBuffer *out,
+                         Alloc *allocation)
 {
   VkBufferCreateInfo info = {
     .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -7057,7 +7125,7 @@ static bool local_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
   VkDeviceSize alignment = g_props.limits.bufferImageGranularity;
   req.alignment = MIME_MAX(req.alignment, alignment);
   req.size = (req.size + alignment - 1) & ~(alignment - 1);
-  if (!allocate(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory) ||
+  if (!allocate(&req, want, &memory) ||
       g_vk.fn.vkBindBufferMemory(g_vk.device, buffer, memory.memory,
                                 memory.offset) != VK_SUCCESS) {
     g_vk.fn.vkDestroyBuffer(g_vk.device, buffer, nullptr);
@@ -7070,41 +7138,274 @@ static bool local_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
   return true;
 }
 
-static void cache_geometry(Channel *c, const MimeGpuBufferRange *cmd)
+#define GEOMETRY_USAGE (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | \
+                        VK_BUFFER_USAGE_INDEX_BUFFER_BIT)
+
+static VkBuffer whole_block(Block *b)
 {
-  if (!cmd->size || cmd->size > MIME_GPU_MAX_GEOMETRY || !cmd->mem.cache_id)
-    return;
-
-  uint64_t offset;
-  VkBuffer src = heap(c, &cmd->mem, cmd->size, &offset);
-  if (!src)
-    return;
-  /* A mesh must fit on one page. Evicted meshes keep their heap backing. */
-  uint64_t start = c->geometry_head;
-  uint64_t dest = start % MIME_GPU_MAX_GEOMETRY;
-  if (dest + cmd->size > MIME_GPU_MAX_GEOMETRY) {
-    start += MIME_GPU_MAX_GEOMETRY - dest;
-    dest = 0;
+  if (b->buffer)
+    return b->buffer;
+  VkBufferCreateInfo info = {
+    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+    .size = b->size,
+    .usage = GEOMETRY_USAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+  };
+  VkBuffer buffer;
+  if (g_vk.fn.vkCreateBuffer(g_vk.device, &info, nullptr, &buffer) !=
+      VK_SUCCESS)
+    return VK_NULL_HANDLE;
+  VkMemoryRequirements req;
+  g_vk.fn.vkGetBufferMemoryRequirements(g_vk.device, buffer, &req);
+  if (req.size > b->size || !(req.memoryTypeBits & (1u << b->type)) ||
+      g_vk.fn.vkBindBufferMemory(g_vk.device, buffer, b->memory, 0) !=
+        VK_SUCCESS) {
+    g_vk.fn.vkDestroyBuffer(g_vk.device, buffer, nullptr);
+    return VK_NULL_HANDLE;
   }
-  GeometryPage *page = geometry_page(c, start);
-  VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-  if (!page->buffer && !local_buffer(MIME_GPU_MAX_GEOMETRY, usage,
-                                     &page->buffer, &page->memory))
-    return;
+  b->buffer = buffer;
+  return buffer;
+}
 
+/* Small copies share the buffer of their block, so meshes drawn after each
+ * other need no new binding. */
+static bool place_geometry(uint64_t size, VkMemoryPropertyFlags want,
+                           GeometryCopy *g)
+{
+  VkDeviceSize align = g_props.limits.bufferImageGranularity;
+  align = MIME_MAX(align, 256u);
+  VkMemoryRequirements req = {
+    (size + align - 1) & ~(align - 1), align, UINT32_MAX
+  };
+  if (req.size > BLOCK_BYTES / 4) {
+    g->base = 0;
+    return local_buffer(size, want, GEOMETRY_USAGE, &g->buffer, &g->memory);
+  }
+  if (!allocate(&req, want, &g->memory))
+    return false;
+  pthread_mutex_lock(&g_blocks_lock);
+  g->buffer = whole_block(g->memory.block);
+  pthread_mutex_unlock(&g_blocks_lock);
+  g->base = g->memory.offset;
+  if (g->buffer)
+    return true;
+  release_alloc(&g->memory);
+  return false;
+}
+
+static void drop_geometry(Channel *c, uint32_t id)
+{
+  GeometryCopy *g = geometry_copy(c, id);
+  if (!g)
+    return;
+  defer(c, (Garbage){
+    .buffer = g->memory.block ? VK_NULL_HANDLE : g->buffer, .mem = g->memory
+  });
+  *g = (GeometryCopy){};
+}
+
+/* The barrier around the copies that run before a batch. They wait for the
+ * draws of earlier batches, which can read the same buffers. */
+static void early_barrier(VkCommandBuffer cmd)
+{
+  VkPipelineStageFlags2 stages = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                                 VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+  VkMemoryBarrier2 mb = {
+    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+    .srcStageMask = stages,
+    .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    .dstStageMask = stages,
+    .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                     VK_ACCESS_2_INDEX_READ_BIT |
+                     VK_ACCESS_2_TRANSFER_WRITE_BIT
+  };
+  VkDependencyInfo dep = {
+    .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+    .memoryBarrierCount = 1,
+    .pMemoryBarriers = &mb
+  };
+  g_vk.fn.vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+static VkCommandBuffer early_commands(Channel *c)
+{
+  Batch *b = batch(c);
+  if (b->has_early)
+    return b->early;
+  if (!b->early) {
+    VkCommandBufferAllocateInfo info = {
+      VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, c->pool,
+      VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1
+    };
+    if (g_vk.fn.vkAllocateCommandBuffers(g_vk.device, &info, &b->early) !=
+        VK_SUCCESS)
+      return VK_NULL_HANDLE;
+  }
+  VkCommandBufferBeginInfo begin = {
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, MVK_BEGIN_UNTIMED
+  };
+  g_vk.fn.vkBeginCommandBuffer(b->early, &begin);
+  early_barrier(b->early);
+  b->has_early = true;
+  b->early_count = 0;
+  return b->early;
+}
+
+static bool overlap(const VkBufferCopy *a, const VkBufferCopy *b)
+{
+  return a->dstOffset < b->dstOffset + b->size &&
+         b->dstOffset < a->dstOffset + a->size;
+}
+
+/* Copies to a buffer nothing in the batch reads yet do not end its pass. */
+static void early_copy(Channel *c, VkBuffer src, VkBuffer dst,
+                       const VkBufferCopy *regions, uint32_t count)
+{
+  VkCommandBuffer cb = early_commands(c);
+  if (!cb) {
+    lose(c, "cannot record a copy");
+    return;
+  }
+  Batch *b = c->batch;
+  bool again = b->early_count + count > MIME_ARRAY_COUNT(b->early_copies);
+  for (uint32_t i = 0; i < count && !again; i++)
+    for (uint32_t k = 0; k < b->early_count && !again; k++)
+      again = b->early_targets[k] == dst &&
+              overlap(&regions[i], &b->early_copies[k]);
+  if (again) {
+    early_barrier(cb);
+    b->early_count = 0;
+  }
+  g_vk.fn.vkCmdCopyBuffer(cb, src, dst, count, regions);
+  for (uint32_t i = 0; i < count; i++) {
+    b->early_targets[b->early_count] = dst;
+    b->early_copies[b->early_count++] = regions[i];
+  }
+}
+
+/* What the draws need is part of the barrier before the pass goes on. */
+static void late_copy(Channel *c, VkBuffer src, const uint8_t *data,
+                      VkBuffer dst, const VkBufferCopy *regions,
+                      uint32_t count)
+{
   if (c->rendering)
     end_rendering(c);
   VkCommandBuffer cb = cbuf(c);
-  barrier(c);
-  VkBufferCopy copy = {offset, dest, cmd->size};
-  g_vk.fn.vkCmdCopyBuffer(cb, src, page->buffer, 1, &copy);
-  c->writes |= WRITE_TRANSFER;
-  uint32_t slot = cmd->mem.cache_id % GEOMETRY_SLOTS;
-  c->cached[slot] = (CachedRange){cmd->mem, start, cmd->size};
-  c->geometry_head = start + ((cmd->size + 15) & ~15ull);
+  VkMemoryBarrier2 mb = {
+    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+    .srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+    .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+    .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT
+  };
+  VkDependencyInfo dep = {
+    .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+    .memoryBarrierCount = 1,
+    .pMemoryBarriers = &mb
+  };
+  g_vk.fn.vkCmdPipelineBarrier2(cb, &dep);
+
+  /* Between draws, small data is faster in the commands themselves. */
+  bool small = true;
+  for (uint32_t i = 0; i < count && small; i++)
+    small = regions[i].size <= 16384 &&
+            !((regions[i].size | regions[i].dstOffset) & 3);
+  if (!small)
+    g_vk.fn.vkCmdCopyBuffer(cb, src, dst, count, regions);
+  else
+    for (uint32_t i = 0; i < count; i++)
+      g_vk.fn.vkCmdUpdateBuffer(cb, dst, regions[i].dstOffset,
+                                regions[i].size, data + regions[i].srcOffset);
+  c->writes |= WRITE_GEOMETRY;
+}
+
+static void cache_geometry(Channel *c, const MimeGpuBufferRange *cmd)
+{
+  uint32_t id = cmd->mem.cache_id;
+  uint64_t offset;
+  VkBuffer src = heap(c, &cmd->mem, cmd->size, &offset);
+  if (!src || !cmd->size || !id || id >= MIME_GPU_MAX_COPIES) {
+    lose(c, "invalid geometry");
+    return;
+  }
+
+  drop_geometry(c, id);
+  GeometryCopy g = {.size = cmd->size, .src = cmd->mem};
+  if (!place_geometry(g.size, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &g) &&
+      !place_geometry(g.size, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &g)) {
+    lose(c, "no memory for geometry");
+    return;
+  }
+  *SLOT(c, copies, id) = g;
+  VkBufferCopy region = {offset, g.base, g.size};
+  early_copy(c, src, g.buffer, &region, 1);
   c->st.vb_dirty = UINT32_MAX;
   c->st.dirty |= DIRTY_VB;
+}
+
+/* Whether an update can run before everything else in its batch. */
+static bool runs_early(Channel *c, const GeometryCopy *g, uint32_t early)
+{
+  uint64_t now = c->submitted + 1;
+  if (g->used != now)
+    return true;
+  if (early == MIME_GPU_EARLY_UNSYNCHRONIZED)
+    return g->late != now;
+  return early == MIME_GPU_EARLY_UNREAD && !c->batch->merged;
+}
+
+/* Takes every update at the front of the ring. Gives the bytes it took. */
+static uint32_t update_geometry(Channel *c, const MimeGpuBufferCopy *first,
+                                uint32_t available)
+{
+  VkBufferCopy regions[16];
+  VkBuffer from = VK_NULL_HANDLE, to = VK_NULL_HANDLE;
+  const uint8_t *data = nullptr;
+  uint32_t count = 0, at = 0;
+  bool early = false;
+  for (;;) {
+    const MimeGpuBufferCopy *u =
+      (const MimeGpuBufferCopy *)((const uint8_t *)first + at);
+    bool more = available - at >= sizeof(*u) && u->cmd.op == first->cmd.op &&
+                u->cmd.size == sizeof(*u);
+    VkBufferCopy region;
+    VkBuffer src = VK_NULL_HANDLE;
+    GeometryCopy *g = nullptr;
+    if (more) {
+      at += sizeof(*u);
+      region.size = u->size;
+      src = heap(c, &u->src, u->size, &region.srcOffset);
+      g = geometry_copy(c, u->dst.cache_id);
+      if (!src || !g || !u->size || u->dst.offset > g->size ||
+          u->size > g->size - u->dst.offset) {
+        lose(c, "invalid geometry update");
+        return first->cmd.size;
+      }
+      region.dstOffset = g->base + u->dst.offset;
+    }
+
+    bool now = more && runs_early(c, g, u->early);
+    bool joins = more && count < MIME_ARRAY_COUNT(regions) && src == from &&
+                 g->buffer == to && now == early;
+    for (uint32_t i = 0; i < count && joins; i++)
+      joins = !overlap(&regions[i], &region);
+    if (count && !joins) {
+      if (early)
+        early_copy(c, from, to, regions, count);
+      else
+        late_copy(c, from, data, to, regions, count);
+      count = 0;
+    }
+    if (!more)
+      return at;
+    from = src;
+    data = c->block_base[u->src.block];
+    to = g->buffer;
+    early = now;
+    if (!early)
+      g->late = c->submitted + 1;
+    regions[count++] = region;
+  }
 }
 
 static bool storage_scratch(Channel *c, VkDeviceSize bytes)
@@ -7118,9 +7419,10 @@ static bool storage_scratch(Channel *c, VkDeviceSize bytes)
 
   VkBuffer buffer;
   Alloc memory;
-  if (!local_buffer(size, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &buffer, &memory))
+  if (!local_buffer(size, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &buffer, &memory))
     return false;
 
   if (c->scratch)
@@ -7829,6 +8131,8 @@ static bool keep_storage(uint32_t op)
   case MIME_GPU_BUFFER_COPY:
   case MIME_GPU_TEXTURE_READ:
   case MIME_GPU_CACHE_GEOMETRY:
+  case MIME_GPU_UPDATE_GEOMETRY:
+  case MIME_GPU_DROP_GEOMETRY:
   case MIME_GPU_PIPELINE_CREATE:
   case MIME_GPU_DEPTH_STENCIL_CREATE:
   case MIME_GPU_SAMPLER_CREATE:
@@ -8002,8 +8306,11 @@ static uint32_t execute(Channel *c, const MimeGpuCmd *cmd, uint32_t available)
           (const MimeGpuCmd *)((const uint8_t *)cmd + cmd->size);
         if (available - cmd->size >= sizeof(*next) &&
             (next->op == MIME_GPU_MEMORY_BARRIER ||
-             next->op == MIME_GPU_FENCE))
+             next->op == MIME_GPU_FENCE)) {
           c->deferred_fence = value;
+          if (c->batch)
+            c->batch->merged = true;
+        }
         else
           commit(c, value);
         break;
@@ -8182,6 +8489,13 @@ static uint32_t execute(Channel *c, const MimeGpuCmd *cmd, uint32_t available)
     case MIME_GPU_CACHE_GEOMETRY:
         NEED(MimeGpuBufferRange);
         cache_geometry(c, BODY(MimeGpuBufferRange));
+        break;
+    case MIME_GPU_UPDATE_GEOMETRY:
+        NEED(MimeGpuBufferCopy);
+        return update_geometry(c, BODY(MimeGpuBufferCopy), available);
+    case MIME_GPU_DROP_GEOMETRY:
+        NEED(MimeGpuObject);
+        drop_geometry(c, BODY(MimeGpuObject)->id);
         break;
     case MIME_GPU_SET_VERTEX_BUFFER: {
         NEED(MimeGpuSetVertexBuffer);
@@ -9134,13 +9448,8 @@ uint64_t mime_gpu_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *channel
     if (!base)
         return MIME_HC_STATUS_INVALID;
     Channel *c = zeroed_pages(sizeof(Channel));
-    CachedRange *cached = calloc(GEOMETRY_SLOTS, sizeof(*cached));
-    if (!c || !cached) {
-      free(c);
-      free(cached);
+    if (!c)
       return MIME_HC_STATUS_NO_MEMORY;
-    }
-    c->cached = cached;
     c->vm = vm;
     c->hdr = (MimeGpuHeader *)base;
     c->hdr->vendor_id = g_props.vendorID;
@@ -9210,7 +9519,6 @@ uint64_t mime_gpu_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *channel
             g_vk.fn.vkDestroyBuffer(g_vk.device, c->blocks[0], nullptr);
             g_vk.fn.vkFreeMemory(g_vk.device, c->block_memory[0], nullptr);
         }
-        free(cached);
         free(c);
         return MIME_HC_STATUS_NO_MEMORY;
     }
@@ -9286,6 +9594,8 @@ void mime_gpu_close(uint64_t channel)
         g_vk.fn.vkDestroyPipelineLayout(g_vk.device, c->clear_layout, nullptr);
     drop_sets(c);
     free(c->sets.entries);
+    for (uint32_t i = 0; i < c->copies_cap; i++)
+      drop_geometry(c, i);
     close_pieces(c);
     for (uint32_t i = 0; i < c->garbage_count; i++)
         destroy_garbage(&c->garbage[i]);
@@ -9307,12 +9617,6 @@ void mime_gpu_close(uint64_t channel)
     if (c->scratch)
         g_vk.fn.vkDestroyBuffer(g_vk.device, c->scratch, nullptr);
     release_alloc(&c->scratch_memory);
-    for (uint32_t i = 0; i < GEOMETRY_PAGES; i++) {
-      GeometryPage *page = &c->geometry[i];
-      if (page->buffer)
-        g_vk.fn.vkDestroyBuffer(g_vk.device, page->buffer, nullptr);
-      release_alloc(&page->memory);
-    }
     destroy_ring(c);
     for (int i = 0; i < MIME_GPU_MAX_BLOCKS; i++) {
         if (c->blocks[i]) {
@@ -9328,7 +9632,7 @@ void mime_gpu_close(uint64_t channel)
     free(c->surfaces);
     free(c->garbage);
     free(c->spare_pools);
-    free(c->cached);
+    free(c->copies);
     mime_wake_destroy(c->vm, c->kick);
     pthread_mutex_destroy(&c->retire_lock);
     pthread_cond_destroy(&c->retire_cond);

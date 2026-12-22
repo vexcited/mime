@@ -691,7 +691,7 @@ static void upload_rows(MimeGpuTextureCopy copy, uint8_t *dst,
   while (left) {
     copy.height = left < rows ? left : rows;
     copy.image_bytes = copy.height * copy.row_bytes;
-    gl_copy_bytes(dst, src, copy.image_bytes, op, TRUE);
+    gl_copy_bytes(dst, src, copy.image_bytes, op, UNCACHED_HEAP);
     emit_copy(MIME_GPU_TEXTURE_UPLOAD, copy);
     left -= copy.height;
     if (left) {
@@ -749,7 +749,8 @@ static void upload_pixels(GlContext *ctx, GlTexture *t, GLint level,
         gl_device_unlock();
         return;
       }
-      gl_copy_bytes(upload.ptr, src->ptr, (SIZE_T)(image * d), op, TRUE);
+      gl_copy_bytes(upload.ptr, src->ptr, (SIZE_T)(image * d), op,
+                    UNCACHED_HEAP);
     }
     else {
       for (uint32_t k = 0; k < d; k++) {
@@ -757,7 +758,7 @@ static void upload_pixels(GlContext *ctx, GlTexture *t, GLint level,
           uint8_t *dst = upload.ptr + k * image + (uint64_t)r * row;
           const uint8_t *at = src->ptr + k * src->image + r * src->stride;
           if (op != PIXEL_CONVERT)
-            gl_copy_bytes(dst, at, row, op, TRUE);
+            gl_copy_bytes(dst, at, row, op, UNCACHED_HEAP);
           else
             gl_unpack_row(t->mtl_format, dst, format, type, at, w);
         }
@@ -1642,7 +1643,8 @@ static BOOL read_pixels(GlContext *ctx, PixelData *dst, uint32_t mtl,
       uint32_t start = i * step;
       uint32_t n = rows - start < step ? rows - start : step;
       uint32_t offset = start * row;
-      gl_copy_bytes(dst->ptr + offset, mem.ptr + offset, n * row, op, FALSE);
+      gl_copy_bytes(dst->ptr + offset, mem.ptr + offset, n * row, op,
+                    ALWAYS_CACHED);
     }
     gl_heap_free(&mem, fence);
     return TRUE;
@@ -1654,7 +1656,7 @@ static BOOL read_pixels(GlContext *ctx, PixelData *dst, uint32_t mtl,
   gl_wait(fence);
 
   if (op != PIXEL_CONVERT && packed) {
-    gl_copy_bytes(dst->ptr, mem.ptr, (SIZE_T)total, op, FALSE);
+    gl_copy_bytes(dst->ptr, mem.ptr, (SIZE_T)total, op, ALWAYS_CACHED);
   }
   else {
     for (uint32_t k = 0; k < copy.depth; k++) {
@@ -1662,7 +1664,7 @@ static BOOL read_pixels(GlContext *ctx, PixelData *dst, uint32_t mtl,
         const uint8_t *src = mem.ptr + k * image + (uint64_t)r * row;
         uint8_t *at = dst->ptr + k * dst->image + r * dst->stride;
         if (op != PIXEL_CONVERT)
-          gl_copy_bytes(at, src, row, op, FALSE);
+          gl_copy_bytes(at, src, row, op, ALWAYS_CACHED);
         else
           gl_pack_row(mtl, src, format, type, at, copy.width);
       }

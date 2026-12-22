@@ -150,7 +150,9 @@ enum {
     MIME_GPU_SET_VIEWPORT_INDEXED, /* MimeGpuSetViewportIndexed */
     MIME_GPU_SET_SCISSOR_INDEXED,  /* MimeGpuSetScissorIndexed */
     MIME_GPU_DRAW_XFB,             /* MimeGpuDrawXfb */
-    MIME_GPU_CACHE_GEOMETRY,
+    MIME_GPU_CACHE_GEOMETRY,       /* MimeGpuBufferRange to copy as cache_id */
+    MIME_GPU_UPDATE_GEOMETRY,      /* MimeGpuBufferCopy to such a copy */
+    MIME_GPU_DROP_GEOMETRY,        /* MimeGpuObject */
 };
 
 #define MIME_GPU_FEATURE_GEOMETRY_CACHE (1ull << 41)
@@ -159,13 +161,17 @@ enum {
 #define MIME_GPU_FEATURE_PIXEL_BUFFER (1ull << 44)
 #define MIME_GPU_FEATURE_PROVOKING_LAST (1ull << 45)
 #define MIME_GPU_FEATURE_TIMER (1ull << 46)
-#define MIME_GPU_MAX_GEOMETRY (16u << 20)
+#define MIME_GPU_MAX_COPIES (1u << 20)
 #define MIME_GPU_MAX_XFB_BUFFERS 4
 #define MIME_GPU_MAX_VIEWPORTS 16
 
 /* a viewport with a negative height flips the rows, and MimeGpuSetRaster says when depth runs 0 to 1: glClipControl. */
 #define MIME_GPU_FEATURE_CLIP_CONTROL (1ull << 40)
 
+/*
+ * with a cache_id the offset counts from the start of that copy. block is then
+ * 1 while the memory the copy was made from still holds the same bytes.
+ */
 typedef struct MimeGpuMem {
     uint32_t block;
     uint32_t cache_id;
@@ -257,12 +263,20 @@ typedef struct MimeGpuTextureCopy {
     uint32_t image_bytes;
 } MimeGpuTextureCopy;
 
+/* whether an update can run before the commands since the last fence. */
+enum {
+    MIME_GPU_EARLY_NONE = 0,
+    MIME_GPU_EARLY_UNREAD,         /* none of them uses what it replaces. */
+    MIME_GPU_EARLY_UNSYNCHRONIZED, /* the program says that none reads it. */
+};
+
 typedef struct MimeGpuBufferCopy {
     MimeGpuCmd cmd;
     MimeGpuMem src;
     MimeGpuMem dst;
     uint64_t size;
-    uint32_t local, pad;
+    uint32_t local;
+    uint32_t early; /* MIME_GPU_EARLY_* */
 } MimeGpuBufferCopy;
 
 /*

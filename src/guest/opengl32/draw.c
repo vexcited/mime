@@ -727,33 +727,33 @@ static BOOL copy_attrib(const GlVertexAttrib *a, const uint8_t *base, uint32_t f
     return TRUE;
 }
 
-/* Promote static data once it survives a batch without edits. */
+/* Data that stays the same for some batches moves to video memory. */
 static MimeGpuMem geometry(GlBuffer *b, uint64_t fence)
 {
-  MimeGpuMem mem = gl_mem(&b->mem);
   b->geometry_source = TRUE;
-  if (!b->gpu_write && !b->mapped && b->usage == GL_STATIC_DRAW &&
-      !(b->storage_flags & GL_MAP_PERSISTENT_BIT) &&
-      b->size >= 4096 && b->size <= MIME_GPU_MAX_GEOMETRY &&
-      (GlDev.features & MIME_GPU_FEATURE_GEOMETRY_CACHE)) {
-    if (!b->geometry)
-      b->geometry = UINT32_MAX;
-    else if (b->geometry == UINT32_MAX && b->last_use != fence) {
-      if (++GlDev.next_geometry == UINT32_MAX)
-        GlDev.next_geometry = 1;
-      b->geometry = GlDev.next_geometry;
-      b->stage_fence = fence;
-
-      MimeGpuBufferRange *cmd =
-        gl_emit(MIME_GPU_CACHE_GEOMETRY, sizeof(*cmd));
-      cmd->mem = mem;
-      cmd->mem.cache_id = b->geometry;
-      cmd->size = b->size;
-    }
-    if (b->geometry != UINT32_MAX)
-      mem.cache_id = b->geometry;
+  if (b->drawn != fence) {
+    uint32_t enough = b->usage == GL_STATIC_DRAW ? 1 : 2;
+    if (!b->copy && b->batches >= enough)
+      gl_buffer_copy(b, fence);
+    b->batches++;
+    b->drawn = fence;
+    if (b->copy && b->mixed)
+      gl_buffer_track(b, fence);
   }
+  if (b->copy)
+    return (MimeGpuMem){.cache_id = b->copy};
   b->last_use = fence;
+  return gl_mem(&b->mem);
+}
+
+/* The host can read indices that never changed from the original memory. */
+static MimeGpuMem index_data(GlBuffer *b, uint64_t fence)
+{
+  MimeGpuMem mem = geometry(b, fence);
+  if (mem.cache_id && !b->patched) {
+    mem.block = 1;
+    b->last_use = fence;
+  }
   return mem;
 }
 
@@ -763,6 +763,80 @@ static BOOL direct_attrib(const GlVertexAttrib *a)
   uint32_t stride = a->stride ? (uint32_t)a->stride : element_bytes(a);
   return a->buffer && !((ULONG_PTR)a->pointer & mask) && !(stride & mask) &&
          (a->type != GL_DOUBLE || a->is_long) && !widened(a);
+}
+
+FORCEINLINE BOOL notes_draws(void)
+{
+  return GlDev.tracked == gl_batch_fence();
+}
+
+/* Notes a read of the buffer. A held update that has all of the range is
+ * read in its place, any other one it touches is sent first. */
+static BOOL read_held(GlBuffer *b, uint64_t start, uint64_t end)
+{
+  if (b->held.size && end > b->held_start &&
+      start < b->held_start + b->held.size) {
+    if (start >= b->held_start && end <= b->held_start + b->held.size)
+      return TRUE;
+    gl_buffer_send_held(b);
+  }
+  gl_buffer_note(b, start, end);
+  return FALSE;
+}
+
+/* Notes what a draw reads of the buffers that change between draws. An empty
+ * range of vertices means that they are unknown. */
+[[gnu::noinline]] static void note_draw(GlContext *ctx,
+                                        const GlVertexInput *in,
+                                        const DrawRange *r)
+{
+  for (uint32_t m = in->mask; m; m &= m - 1) {
+    uint32_t l = (uint32_t)__builtin_ctz(m);
+    const GlVertexAttrib *a = &in->attribs[l];
+    if (!a->enabled || !direct_attrib(a))
+      continue;
+    GlBuffer *b = gl_buffer(ctx, a->buffer);
+    if (!b || !b->copy)
+      continue;
+
+    uint32_t bytes = element_bytes(a);
+    uint64_t stride = a->stride ? (uint64_t)a->stride : bytes;
+    uint64_t first = a->divisor ? r->base_instance : r->first;
+    uint64_t count = a->divisor ?
+      (r->instances + a->divisor - 1) / a->divisor : r->count;
+    uint64_t offset = (ULONG_PTR)a->pointer;
+    uint64_t start = offset + first * stride;
+    uint64_t end = start + (count - 1) * stride + bytes;
+    if (!r->count) {
+      start = 0;
+      end = b->size;
+    }
+    MimeGpuMem mem = {.cache_id = b->copy};
+    if (read_held(b, start, end)) {
+      mem = gl_mem(&b->held);
+      mem.offset -= b->held_start;
+    }
+    mem.offset += offset;
+    if (!a->divisor)
+      mem.offset += (uint64_t)r->rebase * stride;
+    if (!memcmp(&ctx->bound_vb[l], &mem, sizeof(mem)))
+      continue;
+
+    MimeGpuSetVertexBuffer *v =
+      gl_emit(MIME_GPU_SET_VERTEX_BUFFER, sizeof(*v));
+    v->slot = l;
+    v->mem = mem;
+    ctx->bound_vb[l] = mem;
+  }
+}
+
+/* The buffer is about to be read as indices from its copy. */
+static void note_indices(GlBuffer *b, uint64_t start, uint64_t end)
+{
+  if (read_held(b, start, end)) {
+    gl_buffer_send_held(b);
+    gl_buffer_note(b, start, end);
+  }
 }
 
 static BOOL client_data(uint32_t slot, const void *src, uint64_t size,
@@ -1655,6 +1729,8 @@ static void draw_arrays(GLenum mode, GLint first, GLsizei count,
     gl_device_unlock();
     return;
   }
+  if (notes_draws())
+    note_draw(ctx, &in, &r);
   uint32_t start = copy ? 0 : r.first;
   if (needs_conversion(mode, in.order)) {
     GlMem idx;
@@ -1827,7 +1903,12 @@ static BOOL draw_list(GlContext *ctx, GLenum mode, GLenum type, GLsizei n,
     goto fallback;
   MimeGpuMem mem = {};
   if (eb)
-    mem = geometry(eb, gl_batch_fence());
+    mem = index_data(eb, gl_batch_fence());
+  if (notes_draws()) {
+    note_draw(ctx, &in, &(DrawRange){.instances = 1});
+    if (eb)
+      note_indices(eb, 0, eb->size);
+  }
 
   MimeGpuDrawIndirect *d = gl_emit(MIME_GPU_DRAW_INDIRECT, sizeof(*d));
   d->primitive = mtl_primitive(mode);
@@ -1869,9 +1950,48 @@ static uint32_t index_size(GLenum type)
     return type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
 }
 
+typedef struct IndexRange {
+  uint32_t first, count;
+} IndexRange;
+
+/* Longer lists take the range the program gives, if it does. */
+#define SCAN_INDICES 16384
+
+[[gnu::noinline]] static const IndexRange *
+scan_indices(const GlContext *ctx, const void *data, GLenum type,
+             uint32_t count, IndexRange *out)
+{
+  uint32_t lo = UINT32_MAX, hi = 0;
+  if (type == GL_UNSIGNED_SHORT && !ctx->primitive_restart) {
+    typedef uint16_t Short __attribute__((aligned(1)));
+    const Short *v = data;
+    uint16_t low = UINT16_MAX, high = 0;
+    for (uint32_t i = 0; i < count; i++) {
+      low = v[i] < low ? v[i] : low;
+      high = v[i] > high ? v[i] : high;
+    }
+    lo = low;
+    hi = high;
+  }
+  else {
+    for (uint32_t i = 0; i < count; i++) {
+      uint32_t v = read_index(data, type, i);
+      if (ctx->primitive_restart && v == ctx->restart_index)
+        continue;
+      lo = v < lo ? v : lo;
+      hi = v > hi ? v : hi;
+    }
+  }
+  if (lo > hi || hi == UINT32_MAX)
+    return nullptr;
+  *out = (IndexRange){lo, hi - lo + 1};
+  return out;
+}
+
 static void draw_elements(GLenum mode, GLsizei count, GLenum type,
                           const void *indices, GLsizei instances,
-                          GLint base_vertex, GLuint base_instance)
+                          GLint base_vertex, GLuint base_instance,
+                          const IndexRange *range)
 {
   GL_CONTEXT_OR_RETURN();
   if (count < 0 || instances < 0) {
@@ -1956,6 +2076,7 @@ static void draw_elements(GLenum mode, GLsizei count, GLenum type,
     return;
   }
 
+  IndexRange found;
   MimeGpuMem mem;
   uint32_t n = (uint32_t)count, itype, prim = mtl_primitive(mode);
   if (convert) {
@@ -1985,9 +2106,22 @@ static void draw_elements(GLenum mode, GLsizei count, GLenum type,
     itype = size == 4;
   }
   else {
-    mem = geometry(eb, gl_batch_fence());
+    mem = index_data(eb, gl_batch_fence());
     mem.offset += (ULONG_PTR)indices;
     itype = type == GL_UNSIGNED_INT;
+    if (notes_draws())
+      note_indices(eb, (ULONG_PTR)indices,
+                   (ULONG_PTR)indices + (uint64_t)count * index_size(type));
+  }
+  if (notes_draws()) {
+    if (count <= SCAN_INDICES && !(eb && eb->gpu_write))
+      range = scan_indices(ctx, data, type, (uint32_t)count, &found);
+    DrawRange read = {0, 0, r.instances, base_instance, r.rebase};
+    if (range && (int64_t)range->first + base_vertex >= 0) {
+      read.first = (uint32_t)((int64_t)range->first + base_vertex);
+      read.count = range->count;
+    }
+    note_draw(ctx, &in, &read);
   }
   MimeGpuDrawIndexed *d =
       gl_emit(MIME_GPU_DRAW_INDEXED, sizeof(MimeGpuDrawIndexed));
@@ -2003,37 +2137,42 @@ static void draw_elements(GLenum mode, GLsizei count, GLenum type,
 
 GLAPI void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices)
 {
-    draw_elements(mode, count, type, indices, 1, 0, 0);
+    draw_elements(mode, count, type, indices, 1, 0, 0, nullptr);
 }
 
 GLAPI void APIENTRY glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type,
                                         const void *indices)
 {
-    draw_elements(mode, count, type, indices, 1, 0, 0);
+    IndexRange range = {start, end - start + 1};
+    draw_elements(mode, count, type, indices, 1, 0, 0,
+                  end >= start && range.count ? &range : nullptr);
 }
 
 GLAPI void APIENTRY glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void *indices,
                                             GLsizei instances)
 {
-    draw_elements(mode, count, type, indices, instances, 0, 0);
+    draw_elements(mode, count, type, indices, instances, 0, 0, nullptr);
 }
 
 GLAPI void APIENTRY glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices,
                                              GLint base_vertex)
 {
-    draw_elements(mode, count, type, indices, 1, base_vertex, 0);
+    draw_elements(mode, count, type, indices, 1, base_vertex, 0, nullptr);
 }
 
 GLAPI void APIENTRY glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type,
                                                   const void *indices, GLint base_vertex)
 {
-    draw_elements(mode, count, type, indices, 1, base_vertex, 0);
+    IndexRange range = {start, end - start + 1};
+    draw_elements(mode, count, type, indices, 1, base_vertex, 0,
+                  end >= start && range.count ? &range : nullptr);
 }
 
 GLAPI void APIENTRY glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices,
                                                       GLsizei instances, GLint base_vertex)
 {
-    draw_elements(mode, count, type, indices, instances, base_vertex, 0);
+    draw_elements(mode, count, type, indices, instances, base_vertex, 0,
+                  nullptr);
 }
 
 GLAPI void APIENTRY glMultiDrawElements(GLenum mode, const GLsizei *count,
@@ -2044,20 +2183,22 @@ GLAPI void APIENTRY glMultiDrawElements(GLenum mode, const GLsizei *count,
   DrawList list = {.count = count, .indices = indices};
   if (!type || !draw_list(ctx, mode, type, n, &list))
     for (GLsizei i = 0; i < n; i++)
-      draw_elements(mode, count[i], type, indices[i], 1, 0, 0);
+      draw_elements(mode, count[i], type, indices[i], 1, 0, 0, nullptr);
 }
 
 GLAPI void APIENTRY glDrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, const void *indices,
                                                         GLsizei instances, GLuint base_instance)
 {
-    draw_elements(mode, count, type, indices, instances, 0, base_instance);
+    draw_elements(mode, count, type, indices, instances, 0, base_instance,
+                  nullptr);
 }
 
 GLAPI void APIENTRY glDrawElementsInstancedBaseVertexBaseInstance(GLenum mode, GLsizei count, GLenum type,
                                                                   const void *indices, GLsizei instances,
                                                                   GLint base_vertex, GLuint base_instance)
 {
-    draw_elements(mode, count, type, indices, instances, base_vertex, base_instance);
+    draw_elements(mode, count, type, indices, instances, base_vertex,
+                  base_instance, nullptr);
 }
 
 GLAPI void APIENTRY glMultiDrawElementsBaseVertex(
@@ -2068,7 +2209,8 @@ GLAPI void APIENTRY glMultiDrawElementsBaseVertex(
   DrawList list = {.count = count, .indices = indices, .base = base_vertex};
   if (!type || !draw_list(ctx, mode, type, n, &list))
     for (GLsizei i = 0; i < n; i++)
-      draw_elements(mode, count[i], type, indices[i], 1, base_vertex[i], 0);
+      draw_elements(mode, count[i], type, indices[i], 1, base_vertex[i], 0,
+                    nullptr);
 }
 
 /* ---------------------------------------------------------------- indirect draws */
@@ -2129,7 +2271,8 @@ static void indirect_draw(GlContext *ctx, GLenum mode, GLenum type,
       memcpy(&c, at, sizeof(c));
       ULONG_PTR first = (ULONG_PTR)c.first_index * index_size(type);
       draw_elements(mode, (GLsizei)c.count, type, (const void *)first,
-                    (GLsizei)c.instances, c.base_vertex, c.base_instance);
+                    (GLsizei)c.instances, c.base_vertex, c.base_instance,
+                    nullptr);
     }
     else {
       DrawArraysCommand c;
@@ -2218,6 +2361,8 @@ void gl_draw_feedback(GlContext *ctx, GLenum mode, uint32_t object, uint32_t buf
         gl_device_unlock();
         return;
     }
+    if (notes_draws())
+      note_draw(ctx, &in, &r);
     MimeGpuDrawXfb *d = gl_emit(MIME_GPU_DRAW_XFB, sizeof(MimeGpuDrawXfb));
     d->primitive = mtl_primitive(mode);
     d->object = object;

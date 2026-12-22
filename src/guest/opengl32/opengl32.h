@@ -59,7 +59,8 @@ typedef struct GlMem {
     uint64_t size;
 } GlMem;
 
-enum { ID_TEXTURE, ID_PROGRAM, ID_PIPELINE, ID_DEPTH_STENCIL, ID_SAMPLER, ID_SURFACE, ID_XFB, ID_QUERY, ID_KINDS };
+enum { ID_TEXTURE, ID_PROGRAM, ID_PIPELINE, ID_DEPTH_STENCIL, ID_SAMPLER,
+       ID_SURFACE, ID_XFB, ID_QUERY, ID_GEOMETRY, ID_KINDS };
 
 typedef struct GlDevice {
     GL_LOCK lock;
@@ -75,9 +76,11 @@ typedef struct GlDevice {
     MimeGpuSetStorageBuffer storage[MIME_GPU_MAX_STORAGE_BLOCKS];
     uint64_t fence; /* the last fence emitted. */
     uint64_t vertex_fence;
+    uint64_t tracked; /* the last batch whose draws note what they read. */
+    struct GlBuffer *held;
     uint8_t *block_base[MIME_GPU_MAX_BLOCKS];
     uint64_t block_size[MIME_GPU_MAX_BLOCKS];
-    uint32_t block_count, next_geometry;
+    uint32_t block_count;
     uint64_t features; /* MIME_GPU_FEATURE_* the host announced when the channel opened. */
     uint32_t *free_ids[ID_KINDS];
     uint32_t free_count[ID_KINDS], free_cap[ID_KINDS], next_id[ID_KINDS];
@@ -140,6 +143,17 @@ uint64_t gl_cache_lookup(int kind, const void *key, SIZE_T size, BOOL *created);
 
 /* ---------------------------------------------------------------- objects */
 
+typedef struct GlSpan {
+  uint64_t start, end;
+} GlSpan;
+
+/* What the draws since a fence read of a buffer, in order and apart. */
+typedef struct GlReads {
+  uint64_t fence;
+  uint32_t count, cap;
+  GlSpan *spans;
+} GlReads;
+
 typedef struct GlBuffer {
     GLuint name;
     GLenum usage;
@@ -149,7 +163,17 @@ typedef struct GlBuffer {
     BOOL mapped;
     GLbitfield map_access;
     uint64_t map_offset, map_length;
-    uint32_t geometry; /* UINT32_MAX after the first static draw. */
+    /* its copy in video memory, and the batches that drew without one. */
+    uint32_t copy, batches;
+    uint64_t drawn; /* the last batch to read it for a draw. */
+    uint64_t mixed; /* the last one to change it after that. */
+    GlReads reads;
+    /* an update draws read where it is, so the copy can have it later. */
+    GlMem held;
+    uint64_t held_start;
+    struct GlBuffer *next_held;
+    BOOL patched; /* the copy no longer equals what it was made from. */
+    BOOL map_part; /* unmapping only updates the copy. */
     BOOL immutable;        /* made by glBufferStorage. */
     GLbitfield storage_flags;
     uint64_t staged, stage_fence;
@@ -157,12 +181,20 @@ typedef struct GlBuffer {
     BOOL geometry_source; /* a draw has read vertices or indices from it. */
 } GlBuffer;
 
+void gl_buffer_copy(GlBuffer *b, uint64_t fence);
+void gl_buffer_drop(GlBuffer *b);
+void gl_buffer_track(GlBuffer *b, uint64_t fence);
+void gl_buffer_note(GlBuffer *b, uint64_t start, uint64_t end);
+void gl_buffer_send_held(GlBuffer *b);
+
 /* Another context can replace the storage without drawing anything. */
 static inline void gl_buffer_changed(GlBuffer *b)
 {
   if (!b->geometry_source)
     return;
-  b->geometry = 0;
+  if (b->copy)
+    gl_buffer_drop(b);
+  b->batches = 0;
   __atomic_store_n(&GlDev.vertex_fence, 0, __ATOMIC_RELEASE);
 }
 
@@ -921,8 +953,14 @@ typedef enum GlPixelOp {
 } GlPixelOp;
 
 GlPixelOp gl_pixel_op(uint32_t mtl, GLenum format, GLenum type);
+/* From how many bytes on a copy writes past the cache. The stream takes so
+ * long to come around that its memory is never cached. */
+#define UNCACHED_HEAP ((SIZE_T)256 << 10)
+#define UNCACHED_STREAM ((SIZE_T)32 << 10)
+#define ALWAYS_CACHED ((SIZE_T)-1)
+
 void gl_copy_bytes(uint8_t *dst, const uint8_t *src, SIZE_T bytes,
-                   GlPixelOp op, BOOL stream_store);
+                   GlPixelOp op, SIZE_T uncached);
 GLenum gl_pixel_transfer_error(uint32_t mtl_format, GLenum format, GLenum type);
 void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type, const uint8_t *src, uint32_t width);
 void gl_pack_row(uint32_t src_format, const uint8_t *src, GLenum format, GLenum type, uint8_t *dst, uint32_t width);

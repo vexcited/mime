@@ -266,10 +266,10 @@ static inline Pixels swap_rb(Pixels p)
 }
 
 void gl_copy_bytes(uint8_t *dst, const uint8_t *src, SIZE_T bytes,
-                   GlPixelOp op, BOOL stream_store)
+                   GlPixelOp op, SIZE_T uncached)
 {
 #if defined(__i386__) || defined(__x86_64__)
-  if (stream_store && bytes >= (256u << 10) && !((ULONG_PTR)dst & 15)) {
+  if (bytes >= uncached && !((ULONG_PTR)dst & 15)) {
     typedef uint32_t Aligned __attribute__((vector_size(16), may_alias));
     while (bytes >= 64) {
       for (unsigned i = 0; i < 4; i++) {
@@ -285,7 +285,7 @@ void gl_copy_bytes(uint8_t *dst, const uint8_t *src, SIZE_T bytes,
     __asm__ volatile("sfence" ::: "memory");
   }
 #else
-  (void)stream_store;
+  (void)uncached;
 #endif
   if (op == PIXEL_COPY) {
     memcpy(dst, src, bytes);
@@ -721,7 +721,7 @@ void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type
     GlPixelOp op = gl_pixel_op(dst_format, format, type);
     if (op != PIXEL_CONVERT) {
       gl_copy_bytes(dst, src, (SIZE_T)width * gl_format_bytes(dst_format),
-                    op, TRUE);
+                    op, UNCACHED_HEAP);
       return;
     }
     if (dst_format == MTL_RGBA8UI || dst_format == MTL_R32UI) {
@@ -765,7 +765,7 @@ void gl_pack_row(uint32_t src_format, const uint8_t *src, GLenum format, GLenum 
     GlPixelOp op = gl_pixel_op(src_format, format, type);
     if (op != PIXEL_CONVERT) {
       gl_copy_bytes(dst, src, (SIZE_T)width * gl_format_bytes(src_format),
-                    op, FALSE);
+                    op, ALWAYS_CACHED);
       return;
     }
     uint32_t sb = gl_format_bytes(src_format), db = gl_client_pixel_bytes(format, type);

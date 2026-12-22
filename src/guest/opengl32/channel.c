@@ -176,6 +176,8 @@ static uint64_t g_stream_head, g_stream_tail, g_stream_marked;
 uint64_t gl_fence(void)
 {
     gl_device_lock();
+    while (GlDev.held)
+      gl_buffer_send_held(GlDev.held);
     uint64_t value = ++GlDev.fence;
     MimeGpuFence *f = gl_emit(MIME_GPU_FENCE, sizeof(MimeGpuFence));
     f->value = value;
@@ -547,6 +549,7 @@ static void trim_arrays(void)
   for (uint32_t i = 0; i < MIME_GPU_MAX_ATTRIBS; i++) {
     GlBuffer *b = &g_arrays[i].buffer;
     if (b->mem.size && gl_fence_done(b->last_use)) {
+      gl_buffer_drop(b);
       g_array_bytes -= b->mem.size;
       gl_heap_free(&b->mem, b->last_use);
     }
@@ -602,9 +605,10 @@ GlBuffer *gl_client_array(uint32_t slot, const uint8_t *src, uint64_t size)
     g_array_bytes += bytes;
   }
 
+  gl_buffer_drop(b);
+  b->batches = 0;
   b->usage = GL_STATIC_DRAW;
   b->size = size;
-  b->geometry = 0;
   memcpy(b->mem.ptr, src, (SIZE_T)size);
   return b;
 }
