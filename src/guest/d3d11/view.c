@@ -311,6 +311,7 @@ static BOOL view_format(const D3dResource *r, DXGI_FORMAT format, BOOL attachmen
     return TRUE;
 }
 
+/* also writes its descriptor when it has an index for one. */
 static VkResult image_view(D3dDevice *device, D3dView *view, VkImageViewType type, VkFormat format,
                            VkComponentMapping swizzle, VkImageUsageFlags usage)
 {
@@ -326,7 +327,10 @@ static VkResult image_view(D3dDevice *device, D3dView *view, VkImageViewType typ
     info.components = swizzle;
     info.subresourceRange = view->range;
     view->format = format;
-    return device->vk.vkCreateImageView(device->vk.device, &info, nullptr, &view->image_view);
+    VkResult result = device->vk.vkCreateImageView(device->vk.device, &info, nullptr, &view->image_view);
+    if (result == VK_SUCCESS && view->heap_index)
+        D3dHeapWriteImage(device, view->heap_kind, view->heap_index, &info, view->image_view);
+    return result;
 }
 
 /* writes the view of the buffer's current range to the view's own heap index. */
@@ -344,10 +348,11 @@ static BOOL buffer_view(D3dDevice *device, D3dView *view)
     info.format = view->format;
     info.offset = r->buf.offset + view->buffer_offset;
     info.range = view->buffer_size;
-    if (device->vk.vkCreateBufferView(device->vk.device, &info, nullptr, &view->buffer_view) != VK_SUCCESS)
+    if (!device->heap.direct &&
+        device->vk.vkCreateBufferView(device->vk.device, &info, nullptr, &view->buffer_view) != VK_SUCCESS)
         return FALSE;
     view->buffer_version = r->buf.version;
-    D3dHeapWriteTexel(device, view->heap_kind, view->heap_index, view->buffer_view);
+    D3dHeapWriteTexel(device, view->heap_kind, view->heap_index, &info, view->buffer_view);
     return TRUE;
 }
 
@@ -364,9 +369,8 @@ void D3dViewRefresh(D3dView *view)
         /* two contexts may read the view for the first time at once. */
         D3dDevice *device = view->child.device;
         AcquireSRWLockExclusive(&device->realize_lock);
-        if (!view->image_view && image_view(device, view, view->image_type, view->format, view->mapping,
-                                            VK_IMAGE_USAGE_SAMPLED_BIT) == VK_SUCCESS)
-            D3dHeapWriteImage(device, view->heap_kind, view->heap_index, view->image_view);
+        if (!view->image_view)
+            image_view(device, view, view->image_type, view->format, view->mapping, VK_IMAGE_USAGE_SAMPLED_BIT);
         ReleaseSRWLockExclusive(&device->realize_lock);
         return;
     }
@@ -530,13 +534,11 @@ static HRESULT init_srv(D3dDevice *device, D3dView *view, const D3D11_SHADER_RES
     view->mapping = mapping;
     view->format = format;
     /* a texture that waits for its image keeps waiting: the view gets its own when something reads it. */
-    if (!r->tex.kept && image_view(device, view, type, format, mapping, VK_IMAGE_USAGE_SAMPLED_BIT) != VK_SUCCESS)
-        return E_INVALIDARG;
     view->heap_kind = D3D_HEAP_SAMPLED_IMAGE;
     if (!(view->heap_index = D3dHeapAlloc(device, view->heap_kind)))
         return E_OUTOFMEMORY;
-    if (view->image_view)
-        D3dHeapWriteImage(device, view->heap_kind, view->heap_index, view->image_view);
+    if (!r->tex.kept && image_view(device, view, type, format, mapping, VK_IMAGE_USAGE_SAMPLED_BIT) != VK_SUCCESS)
+        return E_INVALIDARG;
     return S_OK;
 }
 
@@ -700,10 +702,11 @@ static HRESULT init_uav(D3dDevice *device, D3dView *view, const D3D11_UNORDERED_
             info.format = VK_FORMAT_R32_UINT;
             info.offset = view->counter.offset;
             info.range = 4;
-            if (device->vk.vkCreateBufferView(device->vk.device, &info, nullptr, &view->counter_view) != VK_SUCCESS ||
+            if ((!device->heap.direct &&
+                 device->vk.vkCreateBufferView(device->vk.device, &info, nullptr, &view->counter_view) != VK_SUCCESS) ||
                 !(view->counter_index = D3dHeapAlloc(device, D3D_HEAP_STORAGE_TEXEL)))
                 return E_OUTOFMEMORY;
-            D3dHeapWriteTexel(device, D3D_HEAP_STORAGE_TEXEL, view->counter_index, view->counter_view);
+            D3dHeapWriteTexel(device, D3D_HEAP_STORAGE_TEXEL, view->counter_index, &info, view->counter_view);
             VkCommandBuffer cmd = D3dInitCommands(device);
             device->vk.vkCmdFillBuffer(cmd, view->counter.buffer, view->counter.offset, 16, 0);
             D3dInitDone(device);
@@ -744,12 +747,11 @@ static HRESULT init_uav(D3dDevice *device, D3dView *view, const D3D11_UNORDERED_
     if (mip >= r->tex.mips || layer + layers > r->tex.layers || !layers)
         return E_INVALIDARG;
     view->range = (VkImageSubresourceRange){aspect, mip, 1, layer, layers};
-    if (image_view(device, view, type, format, swizzle, VK_IMAGE_USAGE_STORAGE_BIT) != VK_SUCCESS)
-        return E_INVALIDARG;
     view->heap_kind = D3D_HEAP_STORAGE_IMAGE;
     if (!(view->heap_index = D3dHeapAlloc(device, view->heap_kind)))
         return E_OUTOFMEMORY;
-    D3dHeapWriteImage(device, view->heap_kind, view->heap_index, view->image_view);
+    if (image_view(device, view, type, format, swizzle, VK_IMAGE_USAGE_STORAGE_BIT) != VK_SUCCESS)
+        return E_INVALIDARG;
     return S_OK;
 }
 

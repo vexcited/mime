@@ -253,6 +253,7 @@ static HRESULT acquire_vulkan_device(D3dDevice *device, IDXGIAdapter *adapter, c
 #define X(name) vk->name = (PFN_##name)vk->vkGetDeviceProcAddr(vk->device, #name);
     D3D_VK_DEVICE_FUNCS(X)
 #undef X
+    vk->vkMxWriteDescriptors = (PFN_vkMxWriteDescriptors)vk->vkGetDeviceProcAddr(vk->device, "vkMxWriteDescriptors");
     vk->vkMxBuildSerial = (PFN_vkMxBuildSerial)vk->vkGetDeviceProcAddr(vk->device, "vkMxBuildSerial");
     vk->vkMxBuildStatus = (PFN_vkMxBuildStatus)vk->vkGetDeviceProcAddr(vk->device, "vkMxBuildStatus");
     vk->vkMxShareExportMemory = (PFN_vkMxShareExportMemory)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareExportMemory");
@@ -284,6 +285,7 @@ static HRESULT acquire_vulkan_device(D3dDevice *device, IDXGIAdapter *adapter, c
     COPY(has_push_descriptor);
     if (!vk->vkCmdPushDescriptorSetKHR)
         device->has_push_descriptor = FALSE;
+    COPY(has_descriptor_heap);
     COPY(has_raw_access_chains);
     COPY(inf_nan_widths);
     COPY(has_video);

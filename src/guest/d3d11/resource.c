@@ -190,6 +190,7 @@ static void free_spares(D3dResource *r)
     r->buf.spares = nullptr;
 }
 
+/* 0 for none. */
 UINT D3dBufferCbv(D3dResource *r, UINT offset, UINT size)
 {
     if (offset >= r->buf.size)

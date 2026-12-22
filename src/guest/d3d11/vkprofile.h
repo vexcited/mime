@@ -27,6 +27,8 @@ typedef struct MimeVkProfile {
     BOOL has_conservative, has_patch_points, has_unused_attachments;
     /* direct3d 11 can link its shaders to pipelines that leave all their state dynamic. */
     BOOL has_pipelines;
+    /* direct3d 11 can index one descriptor heap in memory. */
+    BOOL has_descriptor_heap;
     /* shader model 6: 16-bit arithmetic, wave operations in every stage, mesh and amplification shaders. */
     BOOL has_native16, has_waves, has_mesh;
     /* 64-bit atomics on typed views and on shared memory. */
@@ -51,6 +53,7 @@ typedef struct MimeVkProfile {
     /* has_rt: acceleration structures and ray queries. */
     BOOL has_rt, has_rt_pipeline;
     VkPhysicalDeviceDescriptorBufferPropertiesEXT db;
+    VkPhysicalDeviceDescriptorHeapPropertiesEXT heap;
 
     UINT queue_family;
     UINT queue_count;

@@ -358,6 +358,7 @@ static void sampler_destroy(D3dObject *o)
     D3dSamplerState *state = (D3dSamplerState *)o;
     D3dDevice *device = o->child.device;
     D3dDefer(device, device->next_serial, D3D_GARBAGE_SAMPLER, (UINT64)state->sampler);
+    D3dDefer(device, device->next_serial, D3D_GARBAGE_BORDER_COLOR, state->border);
     D3dHeapFree(device, D3D_HEAP_SAMPLER, state->heap_index);
 }
 
@@ -394,8 +395,12 @@ static VkSamplerAddressMode address_mode(D3D11_TEXTURE_ADDRESS_MODE mode)
     }
 }
 
-static VkSampler create_sampler(D3dDevice *device, const D3D11_SAMPLER_DESC *d)
+/* the sampler and its descriptor. */
+static BOOL create_sampler(D3dDevice *device, const D3D11_SAMPLER_DESC *d, D3dSamplerState *state)
 {
+    D3dVk *vk = &device->vk;
+    VkSamplerCustomBorderColorIndexCreateInfoEXT index = {
+        VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT};
     VkSamplerCustomBorderColorCreateInfoEXT border = {VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
     VkSamplerReductionModeCreateInfo reduction = {VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO};
     VkSamplerCreateInfo info = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -433,14 +438,26 @@ static VkSampler create_sampler(D3dDevice *device, const D3D11_SAMPLER_DESC *d)
     else if (device->has_custom_border) {
         info.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
         memcpy(border.customBorderColor.float32, c, sizeof(FLOAT) * 4);
+        /* a heap descriptor names its color by an index. */
+        if (device->heap.direct) {
+            if (vk->vkRegisterCustomBorderColorEXT(vk->device, &border, FALSE, &index.index) != VK_SUCCESS)
+                return FALSE;
+            state->border = index.index + 1;
+            index.pNext = info.pNext;
+            info.pNext = &index;
+        }
         border.pNext = (void *)info.pNext;
         info.pNext = &border;
     } else {
         info.borderColor = c[3] > 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     }
-    VkSampler sampler = VK_NULL_HANDLE;
-    device->vk.vkCreateSampler(device->vk.device, &info, nullptr, &sampler);
-    return sampler;
+    if (!device->heap.direct && vk->vkCreateSampler(vk->device, &info, nullptr, &state->sampler) != VK_SUCCESS)
+        return FALSE;
+    state->heap_index = D3dHeapAlloc(device, D3D_HEAP_SAMPLER);
+    if (!state->heap_index)
+        return FALSE;
+    D3dHeapWriteSampler(device, state->heap_index, &info, state->sampler);
+    return TRUE;
 }
 
 HRESULT D3dCreateSamplerState(D3dDevice *device, const D3D11_SAMPLER_DESC *desc, D3dSamplerState **out)
@@ -459,16 +476,13 @@ HRESULT D3dCreateSamplerState(D3dDevice *device, const D3D11_SAMPLER_DESC *desc,
         if (state) {
             state->iface.lpVtbl = &sampler_vtbl;
             state->desc = d;
-            state->sampler = create_sampler(device, &d);
-            state->heap_index = state->sampler ? D3dHeapAlloc(device, D3D_HEAP_SAMPLER) : 0;
-            if (!state->heap_index) {
-                if (state->sampler)
-                    device->vk.vkDestroySampler(device->vk.device, state->sampler, nullptr);
+            if (!create_sampler(device, &d, state)) {
+                D3dDefer(device, 0, D3D_GARBAGE_SAMPLER, (UINT64)state->sampler);
+                D3dDefer(device, 0, D3D_GARBAGE_BORDER_COLOR, state->border);
                 HeapFree(GetProcessHeap(), 0, state);
                 state = nullptr;
             } else {
                 D3dChildInit(&state->child, device);
-                D3dHeapWriteSampler(device, state->heap_index, state->sampler);
                 state->next = device->sampler_states;
                 device->sampler_states = state;
                 found = (D3dObject *)state;

@@ -211,6 +211,17 @@ static VkShaderEXT make_shader(D3dDevice *device, D3dStage stage, const DxbcShad
     create.pName = "main";
     create.setLayoutCount = device->cb_layout ? 3 : 2;
     create.pSetLayouts = sets;
+    VkDescriptorSetAndBindingMappingEXT mappings[D3D_MAPPINGS_MAX];
+    VkShaderDescriptorSetAndBindingMappingInfoEXT mapping = {
+        VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT};
+    if (device->heap.direct) {
+        mapping.mappingCount = D3dHeapMappings(stage, info, device->heap.stride, device->heap.sampler_stride, mappings);
+        mapping.pMappings = mappings;
+        create.pNext = &mapping;
+        create.flags = VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT;
+        create.setLayoutCount = 0;
+        create.pSetLayouts = nullptr;
+    }
     VkShaderEXT shader = VK_NULL_HANDLE;
     VkResult result = device->vk.vkCreateShadersEXT(
       device->vk.device, 1, &create, nullptr, &shader);
@@ -226,7 +237,7 @@ static VkShaderEXT make_shader(D3dDevice *device, D3dStage stage, const DxbcShad
 static void gpu_options(const D3dDevice *device, DxbcCompileOptions *options)
 {
   options->inf_nan_widths = device->inf_nan_widths;
-  options->direct_cb = device->cb_layout != VK_NULL_HANDLE;
+  options->direct_cb = device->direct_cbs;
   options->raw_access_chains = device->has_raw_access_chains;
 }
 

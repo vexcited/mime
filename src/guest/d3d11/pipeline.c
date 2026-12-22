@@ -96,12 +96,23 @@ static BOOL create(D3dDevice *device, D3dPipeline *p, const DxbcShaderInfo *info
 {
     VkPipelineShaderStageCreateInfo stages[STAGES];
     VkShaderModuleCreateInfo modules[STAGES];
+    VkDescriptorSetAndBindingMappingEXT mappings[STAGES][D3D_MAPPINGS_MAX];
+    VkShaderDescriptorSetAndBindingMappingInfoEXT mapping[STAGES];
+    const D3dHeap *heap = &device->heap;
     for (UINT i = 0, n = 0; i < STAGES; i++) {
         if (!p->code[i])
             continue;
         modules[n] = (VkShaderModuleCreateInfo){VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         modules[n].codeSize = info[i].spirv_words * 4;
         modules[n].pCode = info[i].spirv;
+        if (heap->direct) {
+            mapping[n] = (VkShaderDescriptorSetAndBindingMappingInfoEXT){
+                VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT};
+            mapping[n].mappingCount =
+                D3dHeapMappings((D3dStage)i, &info[i], heap->stride, heap->sampler_stride, mappings[n]);
+            mapping[n].pMappings = mappings[n];
+            modules[n].pNext = &mapping[n];
+        }
         stages[n] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &modules[n]};
         stages[n].stage = D3dStageBits[i];
         stages[n++].pName = "main";
@@ -137,7 +148,11 @@ static BOOL create(D3dDevice *device, D3dPipeline *p, const DxbcShaderInfo *info
     rendering.depthAttachmentFormat = formats->depth;
     rendering.stencilAttachmentFormat = formats->stencil;
 
+    VkPipelineCreateFlags2CreateInfo flags = {VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, &rendering};
+    flags.flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
     VkGraphicsPipelineCreateInfo create = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rendering};
+    if (heap->direct)
+        create.pNext = &flags;
     create.stageCount = count;
     create.pStages = stages;
     create.pVertexInputState = &vertex;

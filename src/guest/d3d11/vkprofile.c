@@ -66,6 +66,7 @@ typedef struct Request {
     VkPhysicalDeviceFragmentShadingRateFeaturesKHR vrs;
     VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives;
     VkPhysicalDeviceRawAccessChainsFeaturesNV raw_access_chains;
+    VkPhysicalDeviceDescriptorHeapFeaturesEXT heap;
     VkPhysicalDeviceAccelerationStructureFeaturesKHR as;
     VkPhysicalDeviceRayQueryFeaturesKHR ray_query;
     VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR rt_maintenance;
@@ -88,6 +89,7 @@ typedef struct Props {
     VkPhysicalDevicePushDescriptorPropertiesKHR push_desc;
     VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR derivatives;
     VkPhysicalDeviceExtendedDynamicState3PropertiesEXT eds3;
+    VkPhysicalDeviceDescriptorHeapPropertiesEXT heap;
 } Props;
 
 /*
@@ -174,8 +176,10 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     WANT(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, p->has_maintenance5 = TRUE)
     WANT(VK_EXT_HDR_METADATA_EXTENSION_NAME, (void)0)
     WANT(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, p->has_push_descriptor = TRUE)
-    if (p->has_maintenance5)
+    if (p->has_maintenance5) {
         WANT(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME, p->has_dgc = TRUE)
+        WANT(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME, p->has_descriptor_heap = TRUE)
+    }
     /*
      * acceleration structures and ray queries need all of these. they cost the host driver about 30 ms of the 80 a
      * device takes, so they are only enabled when d3d12.dll is already loaded at device creation. a browser's
@@ -304,6 +308,10 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
     if (p->has_raw_access_chains) {
         SET(r->raw_access_chains, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAW_ACCESS_CHAINS_FEATURES_NV);
         LINK(r->raw_access_chains);
+    }
+    if (p->has_descriptor_heap) {
+        SET(r->heap, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT);
+        LINK(r->heap);
     }
     if (p->has_rt) {
         SET(r->as, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR);
@@ -461,6 +469,8 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
         PSET(props.derivatives, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_PROPERTIES_KHR);
     if (has_eds3)
         PSET(props.eds3, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT);
+    if (p->has_descriptor_heap)
+        PSET(props.heap, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_PROPERTIES_EXT);
 #undef PSET
     props.base = (VkPhysicalDeviceProperties2){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, chain};
     fn->properties2(physical, &props.base);
@@ -468,6 +478,12 @@ static HRESULT build(const Fns *fn, VkPhysicalDevice physical, MimeVkProfile *p,
         p->has_push_descriptor = FALSE;
     p->db = props.db;
     p->db.pNext = nullptr;
+    r->heap.descriptorHeapCaptureReplay = FALSE;
+    p->has_descriptor_heap = p->has_descriptor_heap && p->d3d11 && r->heap.descriptorHeap && p->has_maintenance5 &&
+                             p->has_null_descriptor && f12->bufferDeviceAddress;
+    r->heap.descriptorHeap = p->has_descriptor_heap;
+    p->heap = props.heap;
+    p->heap.pNext = nullptr;
     /* direct3d aligns scratch memory to 256 bytes. */
     if (props.as.minAccelerationStructureScratchOffsetAlignment > D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT)
         p->has_rt = p->has_rt_pipeline = FALSE;

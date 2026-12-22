@@ -371,6 +371,7 @@ fresh:
     c->heap_bound[0] = c->heap_bound[1] = FALSE;
     c->tables_bound[0] = c->tables_bound[1] = FALSE;
     memset(c->pushed_cb, 0, sizeof(c->pushed_cb));
+    c->push_known = 0;
     c->compute_bound = FALSE;
     c->table_chunk = nullptr;
     for (UINT i = 0; i < D3D_STAGES; i++)
@@ -1960,27 +1961,37 @@ static void emit_buffers(D3dContext *c, VkCommandBuffer cmd)
 
 /* ------------------------------------------------------------------ binding tables */
 
-/* also returns the resource behind the entry. */
-static UINT table_value(D3dContext *c, D3dStage stage, UINT entry, D3dResource **resource)
+/* 0 for none. */
+static UINT cb_value(D3dContext *c, const D3dStageState *s, UINT slot)
+{
+    D3dResource *r = s->cb[slot];
+    if (!r)
+        return 0;
+    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE && r->buf.cb_chunk && !s->cb_first[slot] &&
+        s->cb_count[slot] >= D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT)
+        return r->buf.cb_cbv;
+    const D3dRingSlice *slice = D3dContextListRange(c, r);
+    UINT first = s->cb_first[slot] * 16;
+    if (!slice)
+        return D3dBufferCbv(r, first, s->cb_count[slot] * 16);
+    return first < r->buf.size ? D3dCbvIndex(c->child.device, slice->buffer, slice->offset + first,
+                                             D3D_MIN(s->cb_count[slot] * 16, r->buf.size - first))
+                               : 0;
+}
+
+/* 0 for none of its kind. also returns the resource behind the entry. */
+static UINT table_value(D3dContext *c, D3dStage stage, UINT entry, UINT *heap_kind, D3dResource **resource)
 {
     D3dStageState *s = &c->stages[stage];
     const DxbcShaderInfo *info = &s->shader->info;
     *resource = nullptr;
+    *heap_kind = D3D_HEAP_SAMPLER;
     if (entry == DXBC_TABLE_SAMPLE_COUNT)
         return c->render_samples ? c->render_samples : 1;
     if (entry < DXBC_TABLE_SAMPLER) {
-        UINT i = entry - DXBC_TABLE_CB;
-        D3dResource *r = s->cb[i];
-        if (!r)
-            return 0;
-        *resource = r;
-        const D3dRingSlice *slice = D3dContextListRange(c, r);
-        UINT first = s->cb_first[i] * 16;
-        if (!slice)
-            return D3dBufferCbv(r, first, s->cb_count[i] * 16);
-        return first < r->buf.size ? D3dCbvIndex(c->child.device, slice->buffer, slice->offset + first,
-                                                 D3D_MIN(s->cb_count[i] * 16, r->buf.size - first))
-                                   : 0;
+        *resource = s->cb[entry - DXBC_TABLE_CB];
+        *heap_kind = D3D_HEAP_UNIFORM_BUFFER;
+        return cb_value(c, s, entry - DXBC_TABLE_CB);
     }
     if (entry < DXBC_TABLE_SRV) {
         D3dSamplerState *sampler = s->sampler[entry - DXBC_TABLE_SAMPLER];
@@ -1989,14 +2000,15 @@ static UINT table_value(D3dContext *c, D3dStage stage, UINT entry, D3dResource *
     if (entry < DXBC_TABLE_UAV) {
         UINT i = entry - DXBC_TABLE_SRV;
         D3dView *v = s->srv[i];
+        UINT kind = info->srv_kind[i] == DXBC_SLOT_STORAGE_BUFFER ? D3D_HEAP_STORAGE_BUFFER
+                    : info->srv_kind[i] == DXBC_SLOT_BUFFER       ? D3D_HEAP_UNIFORM_TEXEL
+                                                                  : D3D_HEAP_SAMPLED_IMAGE;
+        *heap_kind = kind;
         if (!v)
             return 0;
         D3dViewRefresh(v);
         *resource = v->resource;
         /* a view of the wrong kind for the shader's declaration reads as null. */
-        UINT kind = info->srv_kind[i] == DXBC_SLOT_STORAGE_BUFFER ? D3D_HEAP_STORAGE_BUFFER
-                    : info->srv_kind[i] == DXBC_SLOT_BUFFER       ? D3D_HEAP_UNIFORM_TEXEL
-                                                                  : D3D_HEAP_SAMPLED_IMAGE;
         /* a texture that got no image reads as none. */
         if (kind == D3D_HEAP_SAMPLED_IMAGE && !v->image_view)
             return 0;
@@ -2008,15 +2020,16 @@ static UINT table_value(D3dContext *c, D3dStage stage, UINT entry, D3dResource *
     BOOL counter = entry >= DXBC_TABLE_UAV_COUNTER;
     UINT i = counter ? entry - DXBC_TABLE_UAV_COUNTER : entry - DXBC_TABLE_UAV;
     D3dView *v = uavs[i];
+    UINT kind = info->uav_kind[i] == DXBC_SLOT_STORAGE_BUFFER ? D3D_HEAP_STORAGE_BUFFER
+                : info->uav_kind[i] == DXBC_SLOT_BUFFER       ? D3D_HEAP_STORAGE_TEXEL
+                                                              : D3D_HEAP_STORAGE_IMAGE;
+    *heap_kind = counter ? D3D_HEAP_STORAGE_TEXEL : kind;
     if (!v)
         return 0;
     D3dViewRefresh(v);
     *resource = v->resource;
     if (counter)
         return v->counter_index;
-    UINT kind = info->uav_kind[i] == DXBC_SLOT_STORAGE_BUFFER ? D3D_HEAP_STORAGE_BUFFER
-                : info->uav_kind[i] == DXBC_SLOT_BUFFER       ? D3D_HEAP_STORAGE_TEXEL
-                                                              : D3D_HEAP_STORAGE_IMAGE;
     return v->heap_kind == kind ? v->heap_index : 0;
 }
 
@@ -2026,7 +2039,8 @@ static void build_table(D3dContext *c, D3dStage stage, D3dBindingTable *t)
     const DxbcShaderInfo *info = &s->shader->info;
     for (UINT k = 0; k < info->table_count; k++) {
         D3dResource *r;
-        t->entries[k] = table_value(c, stage, info->table_entries[k], &r);
+        UINT kind, value = table_value(c, stage, info->table_entries[k], &kind, &r);
+        t->entries[k] = value ? value : c->child.device->heap.null[kind];
         s->table_resources[k] = r;
         if (r && r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
             r->buf.in_table = TRUE;
@@ -2054,7 +2068,7 @@ static BOOL table_stale(const D3dDevice *device, D3dStageState *s)
 static void emit_direct_cbs(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
 {
     D3dDevice *device = c->child.device;
-    if (!device->cb_layout)
+    if (!device->direct_cbs)
         return;
     VkDescriptorBufferInfo infos[DXBC_DIRECT_CB_BINDINGS];
     VkWriteDescriptorSet writes[DXBC_DIRECT_CB_BINDINGS];
@@ -2108,6 +2122,98 @@ static void emit_direct_cbs(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
     }
 }
 
+static void push(D3dContext *c, UINT at, UINT value, UINT64 *changed)
+{
+    UINT64 bit = 1ull << at;
+    if ((c->push_known & bit) && c->push[at] == value)
+        return;
+    c->push[at] = value;
+    c->push_known |= bit;
+    *changed |= bit;
+}
+
+/* the changed dwords, together with those of short gaps between them, which cost less than one more command. */
+static void send_pushes(D3dContext *c, VkCommandBuffer cmd, UINT64 changed)
+{
+    while (changed) {
+        UINT first = (UINT)__builtin_ctzll(changed);
+        UINT64 left = changed >> first, bridged = left | left << 1 | left << 2;
+        UINT64 run = left & ((~bridged & (bridged + 1)) - 1);
+        UINT end = first + D3D_PUSH_DWORDS - (UINT)__builtin_clzll(run);
+        UINT64 sent = (~0ull >> (D3D_PUSH_DWORDS - (end - first))) << first;
+        VkPushDataInfoEXT info = {VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+        info.offset = first * 4;
+        info.data = (VkHostAddressRangeConstEXT){&c->push[first], (end - first) * 4};
+        c->child.device->vk.vkCmdPushDataEXT(cmd, &info);
+        c->push_known |= sent;
+        changed &= ~sent;
+    }
+}
+
+static void mark_table_used(D3dContext *c, D3dStageState *s, UINT64 epoch)
+{
+    if (s->table_epoch == epoch)
+        return;
+    for (UINT k = 0; k < s->shader->info.table_count; k++)
+        D3dContextUse(c, s->table_resources[k]);
+    s->table_epoch = epoch;
+}
+
+/* emit_tables for the heap in memory: gives the shaders the indices of what is bound. */
+static BOOL emit_pushes(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
+{
+    D3dDevice *device = c->child.device;
+    D3dVk *vk = &device->vk;
+    UINT64 changed = 0, epoch = c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE ? device->next_serial : c->list_id;
+    if (!c->heap_bound[0]) {
+        vk->vkCmdBindResourceHeapEXT(cmd, &device->heap.resource_bind);
+        vk->vkCmdBindSamplerHeapEXT(cmd, &device->heap.sampler_bind);
+        c->heap_bound[0] = TRUE;
+    }
+    UINT stages = c->shader_stages & (compute ? 1u << D3D_CS : ~(1u << D3D_CS));
+    if (c->push_compute != compute) {
+        /* the other kind of work pushed over these stages' tables. */
+        c->push_compute = compute;
+        for (UINT left = stages; left; left &= left - 1)
+            c->stages[__builtin_ctz(left)].table_valid = FALSE;
+    }
+    for (; stages; stages &= stages - 1) {
+        UINT stage = (UINT)__builtin_ctz(stages);
+        D3dStageState *s = &c->stages[stage];
+        const DxbcShaderInfo *info = &s->shader->info;
+        const D3dPushLayout *layout = &D3dPushLayouts[stage];
+        if (s->table_valid && !table_stale(device, s)) {
+            mark_table_used(c, s, epoch);
+        } else {
+            D3dBindingTable table;
+            build_table(c, stage, &table);
+            s->table_epoch = epoch;
+            if (info->table_count <= layout->table_room) {
+                for (UINT k = 0; k < info->table_count; k++)
+                    push(c, layout->table + k, table.entries[k], &changed);
+            } else {
+                D3dRingSlice slice;
+                VkDeviceSize size = D3D_ALIGN(info->table_count * sizeof(UINT), 16);
+                if (!D3dContextRingAlloc(c, size, device->properties.limits.minUniformBufferOffsetAlignment, &slice)) {
+                    c->push_known &= ~changed;
+                    return FALSE;
+                }
+                memcpy(slice.mapped, table.entries, info->table_count * sizeof(UINT));
+                push(c, layout->table, (UINT)slice.address, &changed);
+                push(c, layout->table + 1u, (UINT)(slice.address >> 32), &changed);
+            }
+            s->table_valid = TRUE;
+        }
+        for (UINT mask = info->direct_cb_mask; mask; mask &= mask - 1) {
+            UINT slot = (UINT)__builtin_ctz(mask), index = cb_value(c, s, slot);
+            D3dContextUse(c, s->cb[slot]);
+            push(c, D3dPushCb(layout, slot), index ? index : device->heap.null[D3D_HEAP_UNIFORM_BUFFER], &changed);
+        }
+    }
+    send_pushes(c, cmd, changed);
+    return TRUE;
+}
+
 /*
  * uploads and binds the tables of stages whose bindings changed. the other
  * stages only mark their resources used, once per submission or list.
@@ -2115,6 +2221,8 @@ static void emit_direct_cbs(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
 static BOOL emit_tables(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
 {
     D3dDevice *device = c->child.device;
+    if (device->heap.direct)
+        return emit_pushes(c, cmd, compute);
     BOOL changed = FALSE;
     UINT first = compute ? D3D_CS : D3D_VS;
     UINT64 epoch = c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE ? device->next_serial : c->list_id;
@@ -2122,11 +2230,7 @@ static BOOL emit_tables(D3dContext *c, VkCommandBuffer cmd, BOOL compute)
         UINT stage = (UINT)__builtin_ctz(stages);
         D3dStageState *s = &c->stages[stage];
         if (s->table_valid && !table_stale(device, s)) {
-            if (s->table_epoch != epoch) {
-                for (UINT k = 0; k < s->shader->info.table_count; k++)
-                    D3dContextUse(c, s->table_resources[k]);
-                s->table_epoch = epoch;
-            }
+            mark_table_used(c, s, epoch);
             continue;
         }
         UINT count = s->shader->info.table_count;

@@ -126,6 +126,13 @@ WINBASEAPI BOOL WINAPI CallbackMayRunLong(void *instance);
     X(vkCmdBindShadersEXT)                                                                                             \
     X(vkCmdBindPipeline)                                                                                               \
     X(vkCmdBindDescriptorSets)                                                                                         \
+    X(vkCmdBindResourceHeapEXT)                                                                                        \
+    X(vkCmdBindSamplerHeapEXT)                                                                                         \
+    X(vkCmdPushDataEXT)                                                                                                \
+    X(vkGetBufferDeviceAddress)                                                                                        \
+    X(vkWriteResourceDescriptorsEXT)                                                                                   \
+    X(vkRegisterCustomBorderColorEXT)                                                                                  \
+    X(vkUnregisterCustomBorderColorEXT)                                                                                \
     X(vkCmdPushDescriptorSetKHR)                                                                                       \
     X(vkCmdBindVertexBuffers2)                                                                                         \
     X(vkCmdBindIndexBuffer)                                                                                            \
@@ -208,6 +215,7 @@ typedef struct D3dVk {
     PFN_vkMxVideoCreateSession vkMxVideoCreateSession;
     PFN_vkMxVideoDestroySession vkMxVideoDestroySession;
     PFN_vkMxVideoDecode vkMxVideoDecode;
+    PFN_vkMxWriteDescriptors vkMxWriteDescriptors;
     /* memory and semaphores shared with other devices, see mime/mvk_share.h. */
     PFN_vkMxShareExportMemory vkMxShareExportMemory;
     PFN_vkMxShareImportMemory vkMxShareImportMemory;
@@ -256,6 +264,7 @@ typedef struct D3dRingSlice {
     D3dRingChunk *chunk;
     VkBuffer buffer;
     VkDeviceSize offset;
+    VkDeviceAddress address;
     /* from the chunk's start, as the descriptors' dynamic offsets count. */
     VkDeviceSize chunk_offset;
     BYTE *mapped;
@@ -281,7 +290,7 @@ typedef struct D3dChild {
     MimePrivateData data;
 } D3dChild;
 
-/* descriptor array kinds. index 0 of each is the null descriptor. */
+/* descriptor array kinds. */
 enum {
     D3D_HEAP_SAMPLED_IMAGE,
     D3D_HEAP_STORAGE_IMAGE,
@@ -296,6 +305,20 @@ enum {
 typedef struct D3dHeap {
     SRWLOCK lock;
     VkDescriptorSet set;
+    /* instead of the set: descriptors in mapped video memory, and shaders given their indices as push data. */
+    BOOL direct;
+    /* a buffer's descriptor is its address and size as heap.c packs them, so it takes no call to write one. */
+    BOOL plain;
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    BYTE *mapped;
+    UINT stride, sampler_stride;
+    VkDeviceSize samplers;
+    VkBindHeapInfoEXT resource_bind, sampler_bind;
+    /* the index of each kind's null descriptor. */
+    UINT null[D3D_HEAP_KINDS];
+    /* where each kind's indices come from: every kind but samplers shares the descriptor heap. */
+    UINT pool[D3D_HEAP_KINDS];
     UINT capacity[D3D_HEAP_KINDS];
     UINT next[D3D_HEAP_KINDS];
     /* freed indices and the submission after which the gpu is done with each. */
@@ -306,13 +329,22 @@ typedef struct D3dHeap {
     } freed[D3D_HEAP_KINDS];
 } D3dHeap;
 
+/* a uniform buffer's descriptor, as nvidia packs it: the address and the size in units of 16 bytes. */
+static inline void D3dHeapWritePlain(const D3dHeap *heap, UINT index, VkDeviceAddress address, VkDeviceSize size)
+{
+    UINT64 *slot = (UINT64 *)(heap->mapped + (SIZE_T)index * heap->stride);
+    slot[0] = address >> 4 | (size + 15) >> 4 << 45;
+    slot[1] = 0;
+}
+
 UINT D3dHeapAlloc(D3dDevice *device, UINT kind);
 /* count consecutive indices, never freed. 0 when the heap is out of room. */
 UINT D3dHeapAllocRange(D3dDevice *device, UINT kind, UINT count);
 void D3dHeapFree(D3dDevice *device, UINT kind, UINT index);
-void D3dHeapWriteImage(D3dDevice *device, UINT kind, UINT index, VkImageView view);
-void D3dHeapWriteTexel(D3dDevice *device, UINT kind, UINT index, VkBufferView view);
-void D3dHeapWriteSampler(D3dDevice *device, UINT index, VkSampler sampler);
+void D3dHeapWriteImage(D3dDevice *device, UINT kind, UINT index, const VkImageViewCreateInfo *info, VkImageView view);
+void D3dHeapWriteTexel(D3dDevice *device, UINT kind, UINT index, const VkBufferViewCreateInfo *info,
+                       VkBufferView view);
+void D3dHeapWriteSampler(D3dDevice *device, UINT index, const VkSamplerCreateInfo *info, VkSampler sampler);
 void D3dHeapWriteBuffer(D3dDevice *device, UINT index, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize range);
 void D3dHeapWriteStorageBuffer(D3dDevice *device, UINT index, VkBuffer buffer, VkDeviceSize offset,
                                VkDeviceSize range);
@@ -526,6 +558,8 @@ typedef struct D3dSamplerState {
     D3D11_SAMPLER_DESC desc;
     VkSampler sampler;
     UINT heap_index;
+    /* one more than the index its border color is registered at, 0 without one. */
+    UINT border;
     D3d10Iface d3d10;
 } D3dSamplerState;
 
@@ -544,6 +578,28 @@ typedef struct D3dInputLayout {
 /* ------------------------------------------------------------------ shaders */
 
 typedef enum D3dStage { D3D_VS, D3D_HS, D3D_DS, D3D_GS, D3D_PS, D3D_CS, D3D_STAGES } D3dStage;
+
+/*
+ * where a stage's bindings are in the push data, in dwords. a table with more entries than fit is an address.
+ * constant buffer 0 of the pixel shader is next to that of the vertex shader, the others go away from there.
+ */
+typedef struct D3dPushLayout {
+    BYTE table, table_room, cbs;
+    signed char cb_step;
+} D3dPushLayout;
+
+#define D3D_PUSH_DWORDS 64
+extern const D3dPushLayout D3dPushLayouts[D3D_STAGES];
+
+static inline UINT D3dPushCb(const D3dPushLayout *layout, UINT slot)
+{
+    return (UINT)(layout->cbs + layout->cb_step * (int)slot);
+}
+
+/* tells the driver where the stage's shader finds its descriptors. returns how many mappings there are. */
+#define D3D_MAPPINGS_MAX (D3D_HEAP_KINDS + 1 + D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
+UINT D3dHeapMappings(D3dStage stage, const DxbcShaderInfo *info, UINT stride, UINT sampler_stride,
+                     VkDescriptorSetAndBindingMappingEXT out[D3D_MAPPINGS_MAX]);
 
 /* what a shader was made from, kept for its variants and pipelines. */
 typedef struct D3dShaderCode {
@@ -690,6 +746,7 @@ typedef enum D3dGarbageType {
     D3D_GARBAGE_QUERY_POOL,
     D3D_GARBAGE_MEMORY,
     D3D_GARBAGE_HEAP,
+    D3D_GARBAGE_BORDER_COLOR,
     D3D_GARBAGE_COMMAND_POOL,
     D3D_GARBAGE_SEMAPHORE,
     D3D_GARBAGE_SHARED_SEMAPHORE,
@@ -737,6 +794,7 @@ struct D3dDevice {
     BOOL has_logic_op, has_depth_bounds, has_geometry, has_tessellation;
     BOOL has_null_descriptor;
     BOOL has_push_descriptor;
+    BOOL has_descriptor_heap;
     BOOL has_raw_access_chains;
     UINT inf_nan_widths;
     BOOL has_video;
@@ -812,6 +870,8 @@ struct D3dDevice {
     UINT table_moves;
 
     D3dHeap heap;
+    /* the first constant buffer slots of each stage are bound on their own, not through its table. */
+    BOOL direct_cbs;
     VkDescriptorSetLayout heap_layout;
     VkDescriptorSetLayout table_layout;
     VkDescriptorSetLayout cb_layout;
@@ -906,6 +966,10 @@ HRESULT D3dAllocImage(D3dDevice *device, VkImage image, D3dAllocation *out);
 HRESULT D3dAllocImageShared(D3dDevice *device, VkImage image, UINT64 import_id, const MimeShareBlob *blob,
                             D3dAllocation *out, UINT *type_index);
 void D3dFree(D3dDevice *device, D3dAllocation *alloc);
+/* below zero when there is none. */
+int D3dMemoryType(D3dDevice *device, D3dMemoryKind kind, UINT allowed);
+/* of one of the blocks' buffers. */
+VkDeviceAddress D3dBufferAddress(D3dDevice *device, VkBuffer buffer);
 BOOL D3dRingAlloc(D3dDevice *device, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out);
 BOOL D3dRingAllocReserved(D3dDevice *device, VkDeviceSize reserved, VkDeviceSize used, VkDeviceSize align,
                           D3dRingSlice *out);
@@ -923,9 +987,10 @@ void D3dMemorySweep(D3dDevice *device, BOOL now);
 void D3dMemoryDestroy(D3dDevice *device);
 
 /*
- * a dynamic constant buffer's bytes after a discard: a slice of a chunk made
- * with one uniform buffer descriptor per 256 bytes. a chunk is reused once no
- * buffer is in it and the gpu is done with it.
+ * a dynamic constant buffer's bytes after a discard: a slice of a chunk that
+ * has a uniform buffer descriptor for every 256 bytes, written when a slice
+ * starts there or all at once. a chunk is reused once no buffer is in it and
+ * the gpu is done with it.
  */
 typedef struct D3dCbSlice {
     D3dCbChunk *chunk;
@@ -942,6 +1007,7 @@ typedef struct D3dCbSlice {
 struct D3dCbChunk {
     D3dCbChunk *next;
     D3dAllocation alloc;
+    VkDeviceAddress address;
     VkDeviceSize head;
     UINT64 serial;
     LONG pins;
@@ -957,6 +1023,13 @@ struct D3dCbChunk {
 BOOL D3dCbReplace(D3dDevice *device, D3dCbChunk *old_chunk, UINT64 old_serial, VkDeviceSize size, D3dCbSlice *out,
                   BOOL *retired);
 void D3dCbUnpin(D3dDevice *device, D3dCbChunk *chunk, UINT64 serial);
+
+/* the descriptor of the slice at offset, exactly as long as the buffer. */
+static inline void D3dCbDescribe(D3dDevice *device, const D3dCbChunk *chunk, VkDeviceSize offset, VkDeviceSize size)
+{
+    if (device->heap.plain)
+        D3dHeapWritePlain(&device->heap, chunk->cbv_base + (UINT)(offset / D3D_CB_STEP), chunk->address + offset, size);
+}
 
 /* a new range for the buffer: contexts rebind it, tables that name it are stale. */
 static inline void D3dBufferMoved(D3dDevice *device, D3dResource *r)
@@ -983,6 +1056,7 @@ static inline BOOL D3dBufferDiscardSlice(D3dDevice *device, D3dResource *r)
     r->buf.buffer = chunk->alloc.buffer;
     r->buf.offset = chunk->alloc.offset + offset;
     r->buf.mapped = chunk->alloc.mapped + offset;
+    D3dCbDescribe(device, chunk, offset, r->buf.size);
     D3dBufferMoved(device, r);
     return TRUE;
 }
@@ -1089,6 +1163,10 @@ struct D3dContext {
         VkDeviceSize offset, range;
         BOOL valid;
     } pushed_cb[2][DXBC_DIRECT_CB_BINDINGS];
+    /* the push data the command buffer has, the dwords known to be there, and whom it was last for. */
+    UINT push[D3D_PUSH_DWORDS];
+    UINT64 push_known;
+    BOOL push_compute;
     BOOL compute_bound;
     /* the bound shaders, to avoid redundant binds. */
     VkShaderEXT bound_gs, bound_ps, bound_cs;

@@ -29,6 +29,7 @@ struct D3dBlock {
     UINT type;
     VkDeviceMemory memory;
     VkBuffer buffer;
+    VkDeviceAddress address;
     BYTE *mapped;
     VkDeviceSize size;
     D3dRange *free;
@@ -40,6 +41,7 @@ struct D3dBlock {
 struct D3dRingChunk {
     D3dRingChunk *next;
     D3dAllocation alloc;
+    VkDeviceAddress address;
     VkDeviceSize head;
     UINT64 serial;
     VkDescriptorSet table_set;
@@ -58,10 +60,12 @@ static VkBufferUsageFlags buffer_usage(D3dDevice *device)
         usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
     if (device->has_conditional)
         usage |= VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
+    if (device->has_descriptor_heap)
+        usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     return usage;
 }
 
-static int pick_type(D3dDevice *device, D3dMemoryKind kind, UINT allowed)
+int D3dMemoryType(D3dDevice *device, D3dMemoryKind kind, UINT allowed)
 {
     static const VkMemoryPropertyFlags wanted[D3D_MEMORY_KINDS][3] = {
         [D3D_MEMORY_DEVICE] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, 0},
@@ -238,6 +242,9 @@ static D3dBlock *new_block(D3dDevice *device, D3dMemoryKind kind, BOOL image, UI
     block->type = type;
     block->size = size;
     VkMemoryAllocateFlagsInfo flags = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    BOOL addressed = !image && device->has_descriptor_heap;
+    if (addressed)
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags, size, type};
     if (vk->vkAllocateMemory(vk->device, &info, nullptr, &block->memory) != VK_SUCCESS)
         goto fail;
@@ -254,6 +261,10 @@ static D3dBlock *new_block(D3dDevice *device, D3dMemoryKind kind, BOOL image, UI
         if (vk->vkCreateBuffer(vk->device, &buffer, nullptr, &block->buffer) != VK_SUCCESS)
             goto fail;
         vk->vkBindBufferMemory(vk->device, block->buffer, block->memory, 0);
+        VkBufferDeviceAddressInfo at = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        at.buffer = block->buffer;
+        if (addressed)
+            block->address = vk->vkGetBufferDeviceAddress(vk->device, &at);
     }
     if (!add_free(block, 0, size))
         goto fail;
@@ -341,7 +352,7 @@ HRESULT D3dAllocImage(D3dDevice *device, VkImage image, D3dAllocation *out)
     D3dVk *vk = &device->vk;
     VkMemoryRequirements req;
     vk->vkGetImageMemoryRequirements(vk->device, image, &req);
-    int type = pick_type(device, D3D_MEMORY_DEVICE, req.memoryTypeBits);
+    int type = D3dMemoryType(device, D3D_MEMORY_DEVICE, req.memoryTypeBits);
     if (type < 0)
         return E_OUTOFMEMORY;
     HRESULT hr = allocate(device, D3D_MEMORY_DEVICE, TRUE, (UINT)type, req.size, req.alignment, out);
@@ -376,7 +387,7 @@ HRESULT D3dAllocImageShared(D3dDevice *device, VkImage image, UINT64 import_id, 
         if (vk->vkMxShareImportMemory(vk->device, import_id, image, size, type, &memory) != VK_SUCCESS)
             return E_FAIL;
     } else {
-        int picked = pick_type(device, D3D_MEMORY_DEVICE, req.memoryTypeBits);
+        int picked = D3dMemoryType(device, D3D_MEMORY_DEVICE, req.memoryTypeBits);
         if (picked < 0)
             return E_OUTOFMEMORY;
         type = (UINT)picked;
@@ -417,6 +428,17 @@ void D3dFree(D3dDevice *device, D3dAllocation *alloc)
     memset(alloc, 0, sizeof(*alloc));
 }
 
+VkDeviceAddress D3dBufferAddress(D3dDevice *device, VkBuffer buffer)
+{
+    VkDeviceAddress address = 0;
+    AcquireSRWLockShared(&device->memory_lock);
+    for (const D3dBlock *b = device->blocks; b && !address; b = b->next)
+        if (b->buffer == buffer)
+            address = b->address;
+    ReleaseSRWLockShared(&device->memory_lock);
+    return address;
+}
+
 /* picks each kind's buffer memory type from a probe buffer's requirements. */
 HRESULT D3dMemoryInit(D3dDevice *device)
 {
@@ -432,7 +454,7 @@ HRESULT D3dMemoryInit(D3dDevice *device)
     vk->vkDestroyBuffer(vk->device, probe, nullptr);
     device->buffer_bits = req.memoryTypeBits;
     for (UINT kind = 0; kind < D3D_MEMORY_KINDS; kind++) {
-        int type = pick_type(device, kind, req.memoryTypeBits);
+        int type = D3dMemoryType(device, kind, req.memoryTypeBits);
         device->buffer_types[kind] = type < 0 ? ~0u : (UINT)type;
     }
     if (device->buffer_types[D3D_MEMORY_DEVICE] == ~0u || device->buffer_types[D3D_MEMORY_UPLOAD] == ~0u)
@@ -478,6 +500,7 @@ static D3dRingChunk *ring_chunk(D3dDevice *device, VkDeviceSize size)
         return nullptr;
     }
     device->ring_local_count += local;
+    chunk->address = chunk->alloc.block->address + chunk->alloc.offset;
     return chunk;
 }
 
@@ -503,6 +526,7 @@ BOOL D3dRingAllocReserved(D3dDevice *device, VkDeviceSize reserved, VkDeviceSize
     chunk->head = offset + used;
     chunk->serial = device->next_serial;
     out->chunk = chunk;
+    out->address = chunk->address + offset;
     out->buffer = chunk->alloc.buffer;
     out->offset = chunk->alloc.offset + offset;
     out->chunk_offset = offset;
@@ -532,6 +556,7 @@ BOOL D3dRingChunkAllocReserved(D3dRingChunk *chunk, VkDeviceSize reserved, VkDev
         return FALSE;
     chunk->head = offset + used;
     out->chunk = chunk;
+    out->address = chunk->address + offset;
     out->buffer = chunk->alloc.buffer;
     out->offset = chunk->alloc.offset + offset;
     out->chunk_offset = offset;
@@ -583,7 +608,10 @@ static D3dCbChunk *cb_chunk(D3dDevice *device)
         HeapFree(GetProcessHeap(), 0, chunk);
         return nullptr;
     }
-    D3dHeapWriteBuffers(device, chunk->cbv_base, chunk->alloc.buffer, chunk->alloc.offset, D3D_CB_STEP, CB_WINDOW, count);
+    chunk->address = chunk->alloc.block->address + chunk->alloc.offset;
+    if (!device->heap.plain)
+        D3dHeapWriteBuffers(device, chunk->cbv_base, chunk->alloc.buffer, chunk->alloc.offset, D3D_CB_STEP, CB_WINDOW,
+                            count);
     device->cb_chunk_count++;
     return chunk;
 }
@@ -595,9 +623,9 @@ BOOL D3dCbReplace(D3dDevice *device, D3dCbChunk *old_chunk, UINT64 old_serial, V
     *retired = FALSE;
     if (size > CB_WINDOW)
         return FALSE;
-    size = D3D_ALIGN(size, D3D_CB_STEP);
+    VkDeviceSize taken = D3D_ALIGN(size, D3D_CB_STEP);
     D3dCbChunk *chunk = device->cb_current;
-    if (!chunk || chunk->head + size > D3D_CB_CHUNK_SIZE) {
+    if (!chunk || chunk->head + taken > D3D_CB_CHUNK_SIZE) {
         D3dCbChunk *next = cb_chunk(device);
         if (!next)
             return FALSE;
@@ -610,7 +638,7 @@ BOOL D3dCbReplace(D3dDevice *device, D3dCbChunk *old_chunk, UINT64 old_serial, V
         chunk = device->cb_current = next;
     }
     VkDeviceSize offset = chunk->head;
-    chunk->head += size;
+    chunk->head += taken;
     chunk->pins++;
     if (old_chunk) {
         old_chunk->serial = D3D_MAX(old_chunk->serial, old_serial);
@@ -621,6 +649,7 @@ BOOL D3dCbReplace(D3dDevice *device, D3dCbChunk *old_chunk, UINT64 old_serial, V
     out->offset = chunk->alloc.offset + offset;
     out->mapped = chunk->alloc.mapped + offset;
     out->cbv = chunk->cbv_base + (UINT)(offset / D3D_CB_STEP);
+    D3dCbDescribe(device, chunk, offset, size);
     return TRUE;
 }
 
