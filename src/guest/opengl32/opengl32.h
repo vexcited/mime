@@ -276,6 +276,8 @@ typedef struct GlUniform {
     GLenum type;
     GLint size;
     uint32_t offset, array_stride, matrix_stride;
+    uint32_t stride; /* from one element to the next, matrices aside. */
+    int kind;        /* the class of the components. */
     int32_t texture[MIME_GPU_STAGES];
     GLint *units;    /* samplers: the texture unit of each element, images: the image unit. */
     int32_t binding; /* layout(binding), -1 without one. */
@@ -917,7 +919,15 @@ BOOL gl_compute_get_indexed(GlContext *ctx, GLenum target, GLuint index, GLint *
 
 /* programs, program.c. */
 GlProgram *gl_program(GlContext *ctx, GLuint name);
-BOOL gl_program_ready(GlProgram *p);
+BOOL gl_program_linked(GlProgram *p);
+
+static inline BOOL gl_program_ready(GlProgram *p)
+{
+  if (p->linking)
+    return gl_program_linked(p);
+  return p->linked && p->link_status;
+}
+
 BOOL gl_program_link_sources(GlProgram *p, const char *vs, const char *fs);
 void gl_program_free_internal(GlProgram *p);
 

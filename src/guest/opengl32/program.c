@@ -786,6 +786,10 @@ static void take_reflection(GlProgram *p)
         x->offset = u[i].offset;
         x->array_stride = u[i].array_stride;
         x->matrix_stride = u[i].matrix_stride;
+        int cols, rows;
+        shape(x->type, &cols, &rows, &x->kind);
+        x->stride = x->array_stride ? x->array_stride :
+                      (uint32_t)rows * (x->kind == VALUES_DOUBLE ? 8 : 4);
         x->texture[0] = u[i].texture[0];
         x->texture[1] = u[i].texture[1];
         x->binding = u[i].binding;
@@ -862,7 +866,7 @@ static void take_reflection(GlProgram *p)
 }
 
 /* waits for an asynchronous link; TRUE when the program is usable. */
-BOOL gl_program_ready(GlProgram *p)
+BOOL gl_program_linked(GlProgram *p)
 {
     if (p->linking) {
         volatile MimeGpuProgramInfo *info = (volatile MimeGpuProgramInfo *)p->info.ptr;
@@ -1421,10 +1425,9 @@ static void put_uniform(GlContext *ctx, GlProgram *p, GLint location,
     return;
   }
 
-  int cols, rows, class;
-  shape(u->type, &cols, &rows, &class);
+  int class = u->kind;
   uint32_t size = class == 2 ? 8 : 4;
-  uint32_t stride = u->array_stride ? u->array_stride : (uint32_t)rows * size;
+  uint32_t stride = u->stride;
   uint32_t bytes = (uint32_t)n * size;
   for (GLsizei i = 0; i < count; i++) {
     uint8_t *dst = p->ublock + u->offset + (uint32_t)(element + i) * stride;
@@ -1435,6 +1438,8 @@ static void put_uniform(GlContext *ctx, GlProgram *p, GLint location,
       const uint8_t *src = (const uint8_t *)values + (SIZE_T)i * bytes;
       if (bytes == 4)
         __builtin_memcpy(dst, src, 4);
+      else if (bytes == 16)
+        __builtin_memcpy(dst, src, 16);
       else
         memcpy(dst, src, bytes);
       continue;
