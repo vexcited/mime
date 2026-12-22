@@ -1133,6 +1133,12 @@ typedef struct Program {
     uint64_t serial;
     VkPipeline compute_pipeline;
     struct PipelineBase *bases;
+    /* the rest is under g_warm_lock, see warmer_main. */
+    struct Program *warm_next;
+    int warm;
+    bool warm_base, dead;
+    bool grouped; /* atomic: draws with their own uniforms can go together. */
+    MimeGpuPipelineDesc like;
 } Program;
 
 enum { PIPELINE_VARIANTS = 32 };
@@ -1399,6 +1405,7 @@ typedef struct Channel {
     Batch piece_batch; /* of a recorder. */
     const uint8_t *uncut, *uncut_end; /* no run of draws worth it in here. */
     uint32_t writes;
+    MimeGpuPipelineDesc like; /* the last pipeline, new programs may be drawn with alike ones. */
 
     DrawState st;
 
@@ -3071,6 +3078,7 @@ typedef struct CompileJob {
     bool compute;
     MimeGpuMem result;
     uint32_t capacity;
+    MimeGpuPipelineDesc like;
 } CompileJob;
 
 static pthread_mutex_t g_compile_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3363,6 +3371,9 @@ static void program_done(Channel *c)
     mime_vm_raise_irq(c->vm, MIME_IRQ_GPU);
 }
 
+static void warm_later(Program *p, const MimeGpuProgramInfo *info,
+                       const MimeGpuPipelineDesc *like);
+
 static void compile_job(CompileJob *j)
 {
     MimeShaderResult r;
@@ -3438,6 +3449,8 @@ static void compile_job(CompileJob *j)
         __atomic_store_n(&((MimeGpuProgramInfo *)dst)->size, size, __ATOMIC_RELEASE);
     }
     program_done(j->c);
+    if (ok && !j->compute)
+        warm_later(j->p, (const MimeGpuProgramInfo *)r.info, &j->like);
     mime_shader_free(&r);
     pthread_mutex_lock(&j->p->lock);
     j->p->compiled = ok;
@@ -3495,6 +3508,31 @@ static void compile_async(CompileJob *j)
     pthread_mutex_unlock(&g_compile_lock);
 }
 
+enum { WARM_NONE, WARM_QUEUED, WARM_BASE, WARM_GROUPS };
+
+static pthread_mutex_t g_warm_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_warm_work = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_warm_done = PTHREAD_COND_INITIALIZER;
+static Program *g_warm_first;
+static int g_warmers;
+
+/* Whether a thread is at work on the program and frees it afterwards. */
+static bool warm_leave(Program *p)
+{
+  pthread_mutex_lock(&g_warm_lock);
+  if (p->warm == WARM_QUEUED) {
+    Program **at = &g_warm_first;
+    while (*at != p)
+      at = &(*at)->warm_next;
+    *at = p->warm_next;
+    p->warm = WARM_NONE;
+  }
+  p->dead = p->warm != WARM_NONE;
+  bool busy = p->dead;
+  pthread_mutex_unlock(&g_warm_lock);
+  return busy;
+}
+
 static void program_wait(Program *p)
 {
     pthread_mutex_lock(&p->lock);
@@ -3503,10 +3541,8 @@ static void program_wait(Program *p)
     pthread_mutex_unlock(&p->lock);
 }
 
-/* after the GPU is done with it: a pipeline of the program may be in flight. */
-static void program_free(Program *p)
+static void program_release(Program *p)
 {
-    program_wait(p);
     while (p->bases) {
       PipelineBase *base = p->bases;
       p->bases = base->next;
@@ -3536,6 +3572,14 @@ static void program_free(Program *p)
     free(p);
 }
 
+/* after the GPU is done with it: a pipeline of the program may be in flight. */
+static void program_free(Program *p)
+{
+  program_wait(p);
+  if (!warm_leave(p))
+    program_release(p);
+}
+
 static void program_destroy(Channel *c, uint32_t id_);
 
 static void program_create(Channel *c, const MimeGpuProgramCreate *pc, bool compute)
@@ -3560,6 +3604,7 @@ static void program_create(Channel *c, const MimeGpuProgramCreate *pc, bool comp
     j->c = c;
     j->p = p;
     j->compute = compute;
+    j->like = c->like;
     j->vs = strndup(data, pc->vertex_bytes);
     j->vs_len = strlen(j->vs);
     j->fs = strndup(data + pc->vertex_bytes, pc->fragment_bytes);
@@ -3877,6 +3922,147 @@ static VkPipeline build_pipeline(const Program *p,
     return pipeline;
 }
 
+/*
+ * Most of a pipeline's build is the code of its shaders, which the driver
+ * keeps and which depends on little else. So each program is built once ahead
+ * with a description that only fits it, and draws find the slow part done.
+ */
+static void *warmer_main(void *arg)
+{
+  mime_set_thread_name("mime-gpu-warm");
+  pthread_mutex_lock(&g_warm_lock);
+  for (;;) {
+    while (!g_warm_first)
+      pthread_cond_wait(&g_warm_work, &g_warm_lock);
+    Program *p = g_warm_first;
+    g_warm_first = p->warm_next;
+    bool base = p->warm_base;
+    p->warm = base ? WARM_BASE : WARM_GROUPS;
+    pthread_mutex_unlock(&g_warm_lock);
+
+    VkPipeline built[2] = {};
+    if (base)
+      built[0] = build_pipeline(p, &p->like, 0, false, false, false, false);
+
+    pthread_mutex_lock(&g_warm_lock);
+    p->warm = WARM_GROUPS;
+    pthread_cond_broadcast(&g_warm_done);
+    bool dead = p->dead;
+    pthread_mutex_unlock(&g_warm_lock);
+
+    if (p->draw_module[0] && !dead) {
+      built[1] = build_pipeline(p, &p->like, 0, false, false, true, false);
+      __atomic_store_n(&p->grouped, true, __ATOMIC_RELEASE);
+    }
+    for (int i = 0; i < 2; i++)
+      if (built[i])
+        g_vk.fn.vkDestroyPipeline(g_vk.device, built[i], nullptr);
+
+    pthread_mutex_lock(&g_warm_lock);
+    p->warm = WARM_NONE;
+    if (p->dead) {
+      pthread_mutex_unlock(&g_warm_lock);
+      program_release(p);
+      pthread_mutex_lock(&g_warm_lock);
+    }
+  }
+  return nullptr;
+}
+
+/* The formats of the vertices fit the shader, all else is a guess. */
+static bool fit_attribs(MimeGpuPipelineDesc *d, const MimeGpuProgramInfo *info)
+{
+  memset(d->attribs, 0, sizeof(d->attribs));
+  memset(d->layouts, 0, sizeof(d->layouts));
+  d->layouts[0].stride = 16;
+  const MimeGpuAttribInfo *a = (const MimeGpuAttribInfo *)
+    ((const uint8_t *)info + info->attrib_offset);
+
+  for (uint32_t i = 0; i < info->attrib_count; i++) {
+    uint8_t format;
+    uint32_t rows = 1;
+    switch (a[i].gl_type) {
+    case 0x8B69 ... 0x8B6A: /* GL_FLOAT_MAT4x2 and up */
+    case 0x8B5C:
+      rows++;
+      [[fallthrough]];
+    case 0x8B67 ... 0x8B68: /* GL_FLOAT_MAT3x2 and up */
+    case 0x8B5B:
+      rows++;
+      [[fallthrough]];
+    case 0x8B65 ... 0x8B66: /* GL_FLOAT_MAT2x3 and up */
+    case 0x8B5A:
+      rows++;
+      [[fallthrough]];
+    case 0x1406: /* GL_FLOAT */
+    case 0x8B50 ... 0x8B52:
+      format = 31;
+      break;
+    case 0x1404: /* GL_INT */
+    case 0x8B53 ... 0x8B55:
+      format = 35;
+      break;
+    case 0x1405: /* GL_UNSIGNED_INT */
+    case 0x8DC6 ... 0x8DC8:
+      format = 39;
+      break;
+    default:
+      return false;
+    }
+
+    rows *= a[i].array_size ? a[i].array_size : 1;
+    for (uint32_t at = a[i].location; rows; rows--, at++)
+      if (at < MIME_GPU_MAX_ATTRIBS)
+        d->attribs[at].format = format;
+  }
+  return true;
+}
+
+static void warm_later(Program *p, const MimeGpuProgramInfo *info,
+                       const MimeGpuPipelineDesc *like)
+{
+  p->like = *like;
+  if (!like->samples) {
+    p->like.samples = 1;
+    p->like.topology = 3;
+    p->like.color[0] = (MimeGpuColorTarget){.format = 70, .write_mask = 15};
+  }
+  if (!fit_attribs(&p->like, info)) {
+    __atomic_store_n(&p->grouped, p->draw_module[0] != VK_NULL_HANDLE,
+                     __ATOMIC_RELEASE);
+    return;
+  }
+
+  pthread_mutex_lock(&g_warm_lock);
+  if (g_warmers < g_compilers) {
+    pthread_t t;
+    if (!pthread_create(&t, nullptr, warmer_main, nullptr)) {
+      pthread_detach(t);
+      g_warmers++;
+    }
+  }
+  p->warm = WARM_QUEUED;
+  p->warm_base = true;
+  p->warm_next = nullptr;
+  Program **last = &g_warm_first;
+  while (*last)
+    last = &(*last)->warm_next;
+  *last = p;
+  pthread_cond_signal(&g_warm_work);
+  pthread_mutex_unlock(&g_warm_lock);
+}
+
+/* A draw needs the program now: one build is enough. */
+static void warm_wait(Program *p)
+{
+  pthread_mutex_lock(&g_warm_lock);
+  if (p->warm == WARM_QUEUED)
+    p->warm_base = false;
+  while (p->warm == WARM_BASE)
+    pthread_cond_wait(&g_warm_done, &g_warm_lock);
+  pthread_mutex_unlock(&g_warm_lock);
+}
+
 static PipelineBase *pipeline_base(Program *p, const MimeGpuPipelineDesc *d)
 {
   MimeGpuPipelineDesc key = *d;
@@ -3900,6 +4086,7 @@ static PipelineBase *pipeline_base(Program *p, const MimeGpuPipelineDesc *d)
 
 static void pipeline_create(Channel *c, const MimeGpuPipelineCreate *pc)
 {
+  c->like = pc->desc;
   Pipeline *pl = SLOT(c, pipelines, pc->id);
   if (c->st.pipeline_id == pc->id) {
     c->st.pipeline_id = 0;
@@ -3909,6 +4096,7 @@ static void pipeline_create(Channel *c, const MimeGpuPipelineCreate *pc)
   Program *p = program_ready(c, pc->desc.program);
   if (!p)
     return;
+  warm_wait(p);
   *pl = (Pipeline){true, pc->desc, p, pipeline_base(p, &pc->desc)};
 }
 
@@ -5644,7 +5832,8 @@ static DrawGroup draw_group(Channel *c, const MimeGpuCmd *cmd,
   if (next->op == cmd->op) {
     group.limit = MIME_MIN(available / size, p->max_draws);
   }
-  else if (next->op == MIME_GPU_SET_UNIFORMS && p->draw_module[0] &&
+  else if (next->op == MIME_GPU_SET_UNIFORMS &&
+           __atomic_load_n(&p->grouped, __ATOMIC_ACQUIRE) &&
            c->st.uniform_bytes && c->st.uniform_bytes <= p->draw_stride) {
     group.stride = p->draw_stride;
     group.uniform_bytes = c->st.uniform_bytes;
