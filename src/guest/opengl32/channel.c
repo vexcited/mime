@@ -314,8 +314,21 @@ typedef struct Range {
 
 static Range *g_ranges;
 static uint32_t g_range_count, g_range_cap;
-static Range *g_retired;
-static uint32_t g_retired_count, g_retired_cap;
+
+/* oldest first, so the ones the gpu passed are at the front. */
+static struct {
+  Range *items;
+  uint32_t head, count, cap;
+} g_retired;
+
+/* freed memory of a small size waits here for the next request of it. */
+#define BIN_STEP 256u
+#define BINS 64
+
+static struct {
+  Range *items;
+  uint32_t count, cap;
+} g_bins[BINS];
 
 static BOOL push_range(Range **list, uint32_t *count, uint32_t *cap, Range r)
 {
@@ -331,62 +344,145 @@ static BOOL push_range(Range **list, uint32_t *count, uint32_t *cap, Range r)
   return TRUE;
 }
 
+static BOOL before(const Range *r, uint32_t block, uint64_t offset)
+{
+  return r->block < block || (r->block == block && r->offset < offset);
+}
+
 /* keeps free ranges sorted by block and offset, merged with their neighbors. */
 static void heap_add_range(uint32_t block, uint64_t offset, uint64_t size)
 {
-    uint32_t i = 0;
-    while (i < g_range_count && (g_ranges[i].block < block || (g_ranges[i].block == block && g_ranges[i].offset < offset)))
-        i++;
-    if (i > 0 && g_ranges[i - 1].block == block && g_ranges[i - 1].offset + g_ranges[i - 1].size == offset) {
-        g_ranges[i - 1].size += size;
-        if (i < g_range_count && g_ranges[i].block == block && offset + size == g_ranges[i].offset) {
-            g_ranges[i - 1].size += g_ranges[i].size;
-            memmove(&g_ranges[i], &g_ranges[i + 1], (g_range_count - i - 1) * sizeof(Range));
-            g_range_count--;
-        }
-        return;
+  uint32_t i = 0, end = g_range_count;
+  while (i < end) {
+    uint32_t mid = i + (end - i) / 2;
+    if (before(&g_ranges[mid], block, offset))
+      i = mid + 1;
+    else
+      end = mid;
+  }
+
+  Range *next = i < g_range_count ? &g_ranges[i] : nullptr;
+  Range *last = i ? &g_ranges[i - 1] : nullptr;
+  BOOL joins_next = next && next->block == block &&
+                    offset + size == next->offset;
+  if (last && last->block == block && last->offset + last->size == offset) {
+    last->size += size;
+    if (joins_next) {
+      last->size += next->size;
+      memmove(next, next + 1, (g_range_count - i - 1) * sizeof(Range));
+      g_range_count--;
     }
-    if (i < g_range_count && g_ranges[i].block == block && offset + size == g_ranges[i].offset) {
-        g_ranges[i].offset = offset;
-        g_ranges[i].size += size;
-        return;
+    return;
+  }
+  if (joins_next) {
+    next->offset = offset;
+    next->size += size;
+    return;
+  }
+
+  if (!push_range(&g_ranges, &g_range_count, &g_range_cap, (Range){0}))
+    return;
+  memmove(&g_ranges[i + 1], &g_ranges[i],
+          (g_range_count - 1 - i) * sizeof(Range));
+  g_ranges[i] = (Range){block, offset, size, 0};
+}
+
+static void give(Range r)
+{
+  uint64_t bin = r.size / BIN_STEP - 1;
+  if (bin >= BINS || !push_range(&g_bins[bin].items, &g_bins[bin].count,
+                                 &g_bins[bin].cap, r))
+    heap_add_range(r.block, r.offset, r.size);
+}
+
+static void empty_bins(void)
+{
+  for (uint32_t i = 0; i < BINS; i++) {
+    while (g_bins[i].count) {
+      Range *r = &g_bins[i].items[--g_bins[i].count];
+      heap_add_range(r->block, r->offset, r->size);
     }
-    if (!push_range(&g_ranges, &g_range_count, &g_range_cap, (Range){0}))
+  }
+}
+
+static Range *retired(uint32_t i)
+{
+  return &g_retired.items[(g_retired.head + i) & (g_retired.cap - 1)];
+}
+
+static void retire(Range r)
+{
+  if (g_retired.count == g_retired.cap) {
+    uint32_t cap = g_retired.cap ? g_retired.cap * 2 : 64;
+    Range *items = gl_alloc(cap * sizeof(Range));
+    if (!items)
       return;
-    memmove(&g_ranges[i + 1], &g_ranges[i], (g_range_count - 1 - i) * sizeof(Range));
-    g_ranges[i] = (Range){block, offset, size, 0};
+    for (uint32_t i = 0; i < g_retired.count; i++)
+      items[i] = *retired(i);
+    gl_free(g_retired.items);
+    g_retired.items = items;
+    g_retired.cap = cap;
+    g_retired.head = 0;
+  }
+  g_retired.count++;
+  *retired(g_retired.count - 1) = r;
 }
 
 static void reclaim(void)
 {
-    for (uint32_t i = 0; i < g_retired_count;) {
-        if (gl_fence_done(g_retired[i].fence)) {
-            heap_add_range(g_retired[i].block, g_retired[i].offset, g_retired[i].size);
-            g_retired[i] = g_retired[--g_retired_count];
-        } else {
-            i++;
-        }
-    }
+  while (g_retired.count && gl_fence_done(retired(0)->fence)) {
+    give(*retired(0));
+    g_retired.head = (g_retired.head + 1) & (g_retired.cap - 1);
+    g_retired.count--;
+  }
 }
 
+/* An open batch can hold back older ranges that were freed after its own. */
+static void reclaim_all(void)
+{
+  uint32_t keep = 0;
+  for (uint32_t i = 0; i < g_retired.count; i++) {
+    Range r = *retired(i);
+    if (gl_fence_done(r.fence))
+      give(r);
+    else
+      *retired(keep++) = r;
+  }
+  g_retired.count = keep;
+}
+
+static BOOL first_fit(uint64_t size, GlMem *mem)
+{
+  for (uint32_t i = 0; i < g_range_count; i++) {
+    Range *r = &g_ranges[i];
+    if (r->size < size)
+      continue;
+    *mem = (GlMem){.block = r->block, .offset = r->offset};
+    r->offset += size;
+    r->size -= size;
+    if (!r->size) {
+      memmove(r, r + 1, (g_range_count - i - 1) * sizeof(Range));
+      g_range_count--;
+    }
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/* size is a multiple of BIN_STEP. */
 static BOOL take(uint64_t size, GlMem *mem)
 {
-    for (uint32_t i = 0; i < g_range_count; i++) {
-        if (g_ranges[i].size >= size) {
-            mem->block = g_ranges[i].block;
-            mem->offset = g_ranges[i].offset;
-            mem->ptr = GlDev.block_base[mem->block] + mem->offset;
-            mem->size = size;
-            g_ranges[i].offset += size;
-            g_ranges[i].size -= size;
-            if (!g_ranges[i].size) {
-                memmove(&g_ranges[i], &g_ranges[i + 1], (g_range_count - i - 1) * sizeof(Range));
-                g_range_count--;
-            }
-            return TRUE;
-        }
-    }
+  uint64_t bin = size / BIN_STEP - 1;
+  if (bin < BINS && g_bins[bin].count) {
+    const Range *r = &g_bins[bin].items[--g_bins[bin].count];
+    *mem = (GlMem){.block = r->block, .offset = r->offset};
+  }
+  else if (!first_fit(size, mem)) {
     return FALSE;
+  }
+  mem->ptr = GlDev.block_base[mem->block] + mem->offset;
+  mem->size = size;
+  return TRUE;
 }
 
 static BOOL grow(uint64_t size)
@@ -486,42 +582,46 @@ GlBuffer *gl_client_array(uint32_t slot, const uint8_t *src, uint64_t size)
 
 BOOL gl_heap_alloc(uint64_t size, GlMem *mem)
 {
-    if (!GlDev.open || size > MIME_GPU_MAX_BLOCK_SIZE)
-        return FALSE;
-    size = (size + 255) & ~255ull;
-    if (!size)
-        size = 256;
-    gl_device_lock();
-    reclaim();
-    BOOL ok = take(size, mem);
-    if (!ok && g_array_bytes) {
-      trim_arrays();
-      ok = take(size, mem);
-    }
-    if (!ok && g_retired_count) {
-      /* A nested allocation can belong to an unfinished draw. */
-      gl_wait(GlDev.lock.Depth == 1 ? gl_fence() : GlDev.fence);
-      reclaim();
-      ok = take(size, mem);
-    }
-    if (!ok && grow(size))
-        ok = take(size, mem);
-    gl_device_unlock();
-    return ok;
+  if (!GlDev.open || size > MIME_GPU_MAX_BLOCK_SIZE)
+    return FALSE;
+  size = (size + 255) & ~255ull;
+  if (!size)
+    size = 256;
+  gl_device_lock();
+  reclaim();
+  BOOL ok = take(size, mem);
+  if (!ok) {
+    trim_arrays();
+    reclaim_all();
+    empty_bins();
+    ok = take(size, mem);
+  }
+  if (!ok && g_retired.count) {
+    /* A nested allocation can belong to an unfinished draw. */
+    gl_wait(GlDev.lock.Depth == 1 ? gl_fence() : GlDev.fence);
+    reclaim_all();
+    empty_bins();
+    ok = take(size, mem);
+  }
+  if (!ok && grow(size))
+    ok = take(size, mem);
+  gl_device_unlock();
+  return ok;
 }
 
 void gl_heap_free(GlMem *mem, uint64_t fence)
 {
-    if (!mem->size)
-        return;
-    gl_device_lock();
-    uint64_t size = (mem->size + 255) & ~255ull;
-    if (gl_fence_done(fence))
-        heap_add_range(mem->block, mem->offset, size);
-    else
-        push_range(&g_retired, &g_retired_count, &g_retired_cap, (Range){mem->block, mem->offset, size, fence});
-    gl_device_unlock();
-    memset(mem, 0, sizeof(*mem));
+  if (!mem->size)
+    return;
+  gl_device_lock();
+  uint64_t size = (mem->size + 255) & ~255ull;
+  Range r = {mem->block, mem->offset, size, fence};
+  if (gl_fence_done(fence))
+    give(r);
+  else
+    retire(r);
+  gl_device_unlock();
+  memset(mem, 0, sizeof(*mem));
 }
 
 /* ---------------------------------------------------------------- caches */
