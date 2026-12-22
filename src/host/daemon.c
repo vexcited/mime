@@ -827,6 +827,11 @@ int mime_vmm_main(const MimePaths *paths, int lock_fd)
      * memory out to its page file. the vulkan budget holds the machine to what the host can take.
      */
     setenv("ANV_SYS_MEM_LIMIT", "100", 0);
+    /*
+     * the nvidia driver times every submit for statistics and reads the times back out of slow memory each 1024th, a
+     * stall of 2 ms.
+     */
+    setenv("__GL_4718a5", "0", 0);
 #endif
 
     if (!mime_paths_ensure(paths) || !listen_socket(paths))
