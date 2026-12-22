@@ -6892,6 +6892,14 @@ static void dispatch_call(MvkCall *call)
   }
 }
 
+/* Averages in the wait since from, a long one as 4 ms. */
+static void note_gap(uint32_t *gap, uint64_t from)
+{
+  uint64_t took = mime_now_ns() - from;
+  uint32_t last = took < 4000000u ? (uint32_t)took : 4000000u;
+  *gap = *gap ? *gap - *gap / 4 + last / 4 : last;
+}
+
 static void *connection_main(void *arg)
 {
     MvkConnection *c = arg;
@@ -6903,6 +6911,8 @@ static void *connection_main(void *arg)
     uint32_t busy_calls = 0;
     uint32_t burst_calls = 0;
     uint32_t spin_ns = 0;
+    /* how long the next call usually takes to come after one of each kind. */
+    uint32_t gaps[16] = {0}, *gap = gaps;
     bool saw_present = false;
     for (;;) {
         uint64_t put = __atomic_load_n(&h->put, __ATOMIC_ACQUIRE);
@@ -6934,6 +6944,9 @@ static void *connection_main(void *arg)
             else if (burst_calls >= 1u && spin_ns < 32000u) {
                 spin_ns = 32000u;
             }
+            if (*gap && *gap < 500000u && spin_ns < *gap * 2u)
+                spin_ns = *gap * 2u;
+            uint64_t idle_from = mime_now_ns();
             if (spin_ns &&
                 !__atomic_load_n(&h->wait_events, __ATOMIC_ACQUIRE)) {
                 mvk_await(&h->put, get, spin_ns);
@@ -6945,6 +6958,7 @@ static void *connection_main(void *arg)
                     if (spin_ns > 250000u)
                         spin_ns = 250000u;
                 }
+                note_gap(gap, idle_from);
             }
             else {
                 spin_ns = burst_calls >= 2u ? spin_ns / 2u : 0u;
@@ -6957,6 +6971,7 @@ static void *connection_main(void *arg)
                         ;
                 }
                 __atomic_store_n(&h->host_idle, 0, __ATOMIC_SEQ_CST);
+                note_gap(gap, idle_from);
                 continue;
             }
         }
@@ -7008,6 +7023,7 @@ static void *connection_main(void *arg)
             if (header.op == MVK_OP_PRESENT)
                 saw_present = true;
             burst_calls++;
+            gap = &gaps[header.op & 15];
             last_serial = header.serial;
             if (++busy_calls >= 256u) {
                 __atomic_store_n(&g_vk_busy, mime_now_ns(), __ATOMIC_RELAXED);
