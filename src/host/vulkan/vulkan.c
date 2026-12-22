@@ -3837,6 +3837,7 @@ typedef struct MvkJob {
     struct MvkJob *next, *prev; /* connection list in call order. */
     struct MvkJob *queued; /* worker pool list. */
     MvkConnection *conn;
+    uint64_t serial;
     uint32_t op;
     VkDevice device;
     VkPipelineCache cache;
@@ -3858,6 +3859,29 @@ static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_pool_work = PTHREAD_COND_INITIALIZER;
 static MvkJob *g_pool_first, *g_pool_last;
 static uint32_t g_pool_threads;
+
+/* tells the guest which creations are finished, under job_lock. */
+static void show_building(MvkConnection *c)
+{
+    MvkJob *job = c->jobs;
+    while (job && __atomic_load_n(&job->done, __ATOMIC_ACQUIRE))
+        job = job->next;
+    __atomic_store_n(&c->header->building, job ? job->serial : 0, __ATOMIC_RELEASE);
+}
+
+static void add_job(MvkConnection *c, MvkJob *job, uint64_t serial)
+{
+    job->serial = serial;
+    pthread_mutex_lock(&c->job_lock);
+    job->prev = c->last_job;
+    if (c->last_job)
+        c->last_job->next = job;
+    else
+        __atomic_store_n(&c->jobs, job, __ATOMIC_RELEASE);
+    c->last_job = job;
+    show_building(c);
+    pthread_mutex_unlock(&c->job_lock);
+}
 
 /* runs creation on a worker, or on a caller that needs the result before a worker starts. */
 static void run_job(MvkJob *job)
@@ -3881,6 +3905,9 @@ static void run_job(MvkJob *job)
     pthread_mutex_lock(&c->job_lock);
     __atomic_store_n(&job->done, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&c->jobs_finished, 1, __ATOMIC_RELEASE);
+    if (job->result != VK_SUCCESS && c->header->build_failed < job->serial)
+        __atomic_store_n(&c->header->build_failed, job->serial, __ATOMIC_RELEASE);
+    show_building(c);
     pthread_cond_broadcast(&c->job_done);
     pthread_mutex_unlock(&c->job_lock);
 }
@@ -4118,14 +4145,7 @@ static void create_pipelines_aside(MvkCall *call)
     /* the ids may be those of pipelines destroyed before: their lookups now wait for this creation. */
     for (uint32_t i = 0; i < job->count; i++)
         table_set(c, job->ids[i], 0);
-    pthread_mutex_lock(&c->job_lock);
-    job->prev = c->last_job;
-    if (c->last_job)
-        c->last_job->next = job;
-    else
-        __atomic_store_n(&c->jobs, job, __ATOMIC_RELEASE);
-    c->last_job = job;
-    pthread_mutex_unlock(&c->job_lock);
+    add_job(c, job, call->header.serial);
     pool_push(job);
 }
 
@@ -4221,14 +4241,7 @@ static void create_d12_pipeline_aside(MvkCall *call)
     }
     table_set(c, job->ids[0], 0);
     mvk_d12pipe_preregister(c, job->d12_stage_count, job->d12_stages);
-    pthread_mutex_lock(&c->job_lock);
-    job->prev = c->last_job;
-    if (c->last_job)
-        c->last_job->next = job;
-    else
-        __atomic_store_n(&c->jobs, job, __ATOMIC_RELEASE);
-    c->last_job = job;
-    pthread_mutex_unlock(&c->job_lock);
+    add_job(c, job, call->header.serial);
     pool_push(job);
 }
 

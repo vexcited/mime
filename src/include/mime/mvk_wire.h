@@ -51,7 +51,9 @@ typedef struct MvkHeader {
     volatile uint32_t lost;        /* the host stopped running this connection after an error. */
     volatile uint64_t events;      /* counts the watched semaphores that reached their values. */
     uint64_t segmented_recording;
-    uint64_t host_pad[3];
+    volatile uint64_t building;    /* serial of the first call whose shaders or pipelines are not built, 0 when none. */
+    volatile uint64_t build_failed; /* serial of the last call whose shaders or pipelines could not be built. */
+    uint64_t host_pad[1];
     /* mirrored timeline values advance with the host and never run ahead. */
     volatile uint64_t mirror[MVK_MIRRORS];
     /* Recording workers can still be reading a stream after done advances. */

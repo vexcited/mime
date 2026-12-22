@@ -12,6 +12,13 @@ typedef VkResult(VKAPI_PTR *PFN_vkMxPollSemaphore)(
   VkDevice device, VkSemaphore semaphore, uint64_t target, uint64_t *value
 );
 
+/*
+ * shaders and pipelines are built after their creation returned. the serial of the last call, and how the creations
+ * after one serial and up to another went: VK_NOT_READY until all are built.
+ */
+typedef uint64_t(VKAPI_PTR *PFN_vkMxBuildSerial)(VkDevice device);
+typedef VkResult(VKAPI_PTR *PFN_vkMxBuildStatus)(VkDevice device, uint64_t before, uint64_t last);
+
 /* keeps memory allocated with VkExportMemoryAllocateInfo for opaque descriptors under the id. */
 typedef VkResult(VKAPI_PTR *PFN_vkMxShareExportMemory)(VkDevice device, VkDeviceMemory memory, uint64_t id);
 /* new device memory from the one kept under the id, with the exporter's size and type. */

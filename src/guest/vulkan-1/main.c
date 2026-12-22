@@ -295,6 +295,17 @@ uint64_t mvk_last_serial(void)
     return __atomic_load_n(&g_serial, __ATOMIC_ACQUIRE);
 }
 
+/* the host lists a creation before it counts the call as done. */
+VkResult mvk_build_status(uint64_t before, uint64_t last)
+{
+  if (__atomic_load_n(&g_header->done, __ATOMIC_ACQUIRE) < last)
+    return VK_NOT_READY;
+  uint64_t building = __atomic_load_n(&g_header->building, __ATOMIC_ACQUIRE);
+  if (building && building <= last)
+    return VK_NOT_READY;
+  return __atomic_load_n(&g_header->build_failed, __ATOMIC_ACQUIRE) > before ? VK_ERROR_UNKNOWN : VK_SUCCESS;
+}
+
 void mvk_wait_serial(uint64_t serial)
 {
     /* a short spin catches a quick reply without sleeping. */

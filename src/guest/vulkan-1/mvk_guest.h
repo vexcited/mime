@@ -118,6 +118,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxPollSemaphore(
 );
 void mvk_call_done(MvkDecoder *d);
 uint64_t mvk_last_serial(void);
+VkResult mvk_build_status(uint64_t before, uint64_t last);
 void mvk_wait_serial(uint64_t serial);
 uint64_t mvk_events(void);
 void mvk_wait_events_enter(void);
