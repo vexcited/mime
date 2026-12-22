@@ -515,7 +515,9 @@ static void emit_scoped_barrier(D3dContext *c, VkCommandBuffer cmd, VkPipelineSt
     D3dBarrierScoped(cmd, c->child.device, src_s, src_a, dst_s, dst_a);
     for (UINT i = 0; i < c->hazard_count; i++) {
         struct D3dHazardEntry *e = &c->hazards[c->hazard_active[i]];
-        if (src_a && e->write_stages && (e->write_stages & src_s) == e->write_stages)
+        /* the stages may be there for a read, without this write. */
+        if (e->write_stages && !(e->write_stages & ~src_s) &&
+            !(e->write_access & ~src_a))
             e->visible_to |= dst_s;
     }
 }
