@@ -8,6 +8,7 @@
 #include "await.h"
 #include "display.h"
 #include "mvk_host.h"
+#include "submit.h"
 #include "video.h"
 #ifdef __linux__
 #include "../linux/dmabuf.h"
@@ -186,6 +187,7 @@ typedef struct MvkBufferPool {
   uint32_t id;
   bool secondary;
   MvkStreamStatus status;
+  uint64_t submitted; /* the ticket of its last submit, see submit.h. */
 } MvkBufferPool;
 
 static void pool_of_put(MvkConnection *c, MvkBufferPool entry)
@@ -2548,6 +2550,7 @@ static void destroy_device(MvkCall *call)
     uint64_t id = mvk_get_u64(&call->in);
     if (call->in.error || !c->device || lookup(c, id) != (uint64_t)(uintptr_t)c->device)
         return;
+    mvk_submit_close(c);
     mvk_wsi_close(c);
     stop_watcher(c);
     c->fn.vkDeviceWaitIdle(c->device);
@@ -2698,7 +2701,7 @@ static void allocate_command_buffers(MvkCall *call)
     for (uint32_t i = 0; i < n; i++) {
       table_set(c, ids[i], (uint64_t)(uintptr_t)buffers[i]);
       pool_of_put(c, (MvkBufferPool){
-        buffers[i], info.commandPool, (uint32_t)ids[i], secondary
+        buffers[i], info.commandPool, (uint32_t)ids[i], secondary, {}, 0
       });
     }
   }
@@ -3107,6 +3110,8 @@ static void record(MvkCall *call)
   if (!entry)
     return;
   VkCommandPool pool = entry->pool;
+  if (!(flags & MVK_RECORD_CONTINUE_BIT))
+    mvk_submit_wait(c, entry->secondary ? ~0ull : entry->submitted);
   MvkRecord *rec = nullptr;
   /* Consecutive segments from a single recorder share a command pool.
    * Handing each to a separate worker only adds waits. */
@@ -3178,8 +3183,10 @@ static void reset_command_buffer(MvkCall *call)
     return;
 
   MvkBufferPool *entry = pool_of(c, buffer);
-  if (entry)
+  if (entry) {
+    mvk_submit_wait(c, entry->secondary ? ~0ull : entry->submitted);
     entry->status = (MvkStreamStatus){};
+  }
   call->fn->vkResetCommandBuffer(buffer, flags);
 }
 
@@ -3193,8 +3200,11 @@ static void reset_command_pool(MvkCall *call)
     return;
 
   for (size_t i = 0; i < c->buffer_pool_size; i++) {
-    if (c->buffer_pools[i].buffer && c->buffer_pools[i].pool == pool)
-      c->buffer_pools[i].status = (MvkStreamStatus){};
+    MvkBufferPool *entry = &c->buffer_pools[i];
+    if (entry->buffer && entry->pool == pool) {
+      mvk_submit_wait(c, entry->secondary ? ~0ull : entry->submitted);
+      entry->status = (MvkStreamStatus){};
+    }
   }
   call->fn->vkResetCommandPool(c->device, pool, flags);
 }
@@ -3245,95 +3255,110 @@ static void arm_timeline_signals(
   }
 }
 
-static void queue_submit(MvkCall *call)
+void mvk_submit_run(MvkConnection *c, const MvkSubmit *submit)
 {
-    MvkDecoder *d = &call->in;
-    VkQueue queue = (VkQueue)(uintptr_t)mvk_get_handle(d, 1);
-    uint32_t count = mvk_get_u32(d);
-    VkSubmitInfo *submits = mvk_alloc(d, sizeof(VkSubmitInfo) * (count ? count : 1));
-    for (uint32_t i = 0; i < count; i++)
-        mvk_get_VkSubmitInfo(d, &submits[i]);
-    VkFence fence = (VkFence)mvk_get_handle(d, 0);
-    if (!d->error && queue) {
-        MvkConnection *c = call->conn;
-        if (c->records) {
-            for (uint32_t i = 0; i < count; i++) {
-                if (!submits[i].pCommandBuffers)
-                    continue;
-                for (uint32_t j = 0; j < submits[i].commandBufferCount; j++) {
-                    VkCommandBuffer cb = submits[i].pCommandBuffers[j];
-                    for (MvkRecord *r = c->records; r; r = r->next) {
-                        if (r->entry->buffer == cb) {
-                            if (!__atomic_load_n(&r->done, __ATOMIC_ACQUIRE))
-                                wait_record(c, r);
-                            break;
-                        }
-                    }
-                }
-            }
-            if (!__atomic_load_n(&c->records_pending, __ATOMIC_ACQUIRE))
-                drain_records(c);
-        }
-        pthread_mutex_lock(&c->queue_lock);
-        VkResult result = call->fn->vkQueueSubmit(queue, count, submits, fence);
-        pthread_mutex_unlock(&c->queue_lock);
-        if (result == VK_SUCCESS && c->watching) {
-          for (uint32_t i = 0; i < count; i++) {
-            arm_timeline_signals(
-              c,
-              submits[i].pNext,
-              submits[i].signalSemaphoreCount,
-              submits[i].pSignalSemaphores
-            );
-          }
-        }
-        mvk_check(call, result, "vkQueueSubmit");
+  bool second = submit->op == MVK_OP_QUEUE_SUBMIT2;
+  const VkSubmitInfo *infos = submit->submits;
+  const VkSubmitInfo2 *infos2 = submit->submits;
+  pthread_mutex_lock(&c->queue_lock);
+  VkResult result = second
+    ? c->fn.vkQueueSubmit2(submit->queue, submit->count, infos2, submit->fence)
+    : c->fn.vkQueueSubmit(submit->queue, submit->count, infos, submit->fence);
+  pthread_mutex_unlock(&c->queue_lock);
+  mvk_check(nullptr, result, second ? "vkQueueSubmit2" : "vkQueueSubmit");
+  if (result != VK_SUCCESS || !c->watching)
+    return;
+
+  for (uint32_t i = 0; i < submit->count; i++) {
+    if (!second) {
+      arm_timeline_signals(c, infos[i].pNext, infos[i].signalSemaphoreCount,
+                           infos[i].pSignalSemaphores);
+      continue;
     }
+    for (uint32_t j = 0; j < infos2[i].signalSemaphoreInfoCount; j++) {
+      const VkSemaphoreSubmitInfo *si = &infos2[i].pSignalSemaphoreInfos[j];
+      if (si->semaphore && si->value)
+        mvk_mirror_arm(c, si->semaphore, si->value);
+    }
+  }
 }
 
-static void queue_submit2(MvkCall *call)
+static bool decode_submit(MvkDecoder *d, uint32_t op, MvkSubmit *submit)
 {
-    MvkDecoder *d = &call->in;
-    VkQueue queue = (VkQueue)(uintptr_t)mvk_get_handle(d, 1);
-    uint32_t count = mvk_get_u32(d);
-    VkSubmitInfo2 *submits = mvk_alloc(d, sizeof(VkSubmitInfo2) * (count ? count : 1));
-    for (uint32_t i = 0; i < count; i++)
-        mvk_get_VkSubmitInfo2(d, &submits[i]);
-    VkFence fence = (VkFence)mvk_get_handle(d, 0);
-    if (!d->error && queue) {
-        MvkConnection *c = call->conn;
-        /* wait only for background recordings of command buffers actually referenced in this submission. */
-        if (c->records) {
-            for (uint32_t i = 0; i < count; i++) {
-                for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; j++) {
-                    VkCommandBuffer cb = submits[i].pCommandBufferInfos[j].commandBuffer;
-                    for (MvkRecord *r = c->records; r; r = r->next) {
-                        if (r->entry->buffer == cb) {
-                            if (!__atomic_load_n(&r->done, __ATOMIC_ACQUIRE))
-                                wait_record(c, r);
-                            break;
-                        }
-                    }
-                }
-            }
-            if (!__atomic_load_n(&c->records_pending, __ATOMIC_ACQUIRE))
-                drain_records(c);
-        }
-        pthread_mutex_lock(&call->conn->queue_lock);
-        VkResult result = call->fn->vkQueueSubmit2(queue, count, submits, fence);
-        pthread_mutex_unlock(&call->conn->queue_lock);
-        if (result == VK_SUCCESS && c->watching) {
-          for (uint32_t i = 0; i < count; i++) {
-            for (uint32_t j = 0; j < submits[i].signalSemaphoreInfoCount; j++) {
-              const VkSemaphoreSubmitInfo *si =
-                &submits[i].pSignalSemaphoreInfos[j];
-              if (si->semaphore && si->value)
-                mvk_mirror_arm(c, si->semaphore, si->value);
-            }
-          }
-        }
-        mvk_check(call, result, "vkQueueSubmit2");
+  *submit = (MvkSubmit){.op = op};
+  submit->queue = (VkQueue)(uintptr_t)mvk_get_handle(d, 1);
+  submit->count = mvk_get_u32(d);
+  size_t size = op == MVK_OP_QUEUE_SUBMIT2 ? sizeof(VkSubmitInfo2)
+                                           : sizeof(VkSubmitInfo);
+  submit->submits = mvk_alloc(d, size * MIME_MAX(submit->count, 1u));
+  for (uint32_t i = 0; i < submit->count && !d->error; i++) {
+    if (op == MVK_OP_QUEUE_SUBMIT2)
+      mvk_get_VkSubmitInfo2(d, &((VkSubmitInfo2 *)submit->submits)[i]);
+    else
+      mvk_get_VkSubmitInfo(d, &((VkSubmitInfo *)submit->submits)[i]);
+  }
+  submit->fence = (VkFence)mvk_get_handle(d, 0);
+  return !d->error && submit->queue;
+}
+
+/* Waits for the recording of a command buffer and keeps its ticket. */
+static void submit_buffer(MvkConnection *c, VkCommandBuffer buffer,
+                          uint64_t ticket)
+{
+  for (MvkRecord *r = c->records; r; r = r->next) {
+    if (r->entry->buffer == buffer) {
+      if (!__atomic_load_n(&r->done, __ATOMIC_ACQUIRE))
+        wait_record(c, r);
+      break;
     }
+  }
+  if (!ticket)
+    return;
+  MvkBufferPool *entry = pool_of(c, buffer);
+  if (entry)
+    entry->submitted = ticket;
+}
+
+static void submit_buffers(MvkConnection *c, const MvkSubmit *submit,
+                           uint64_t ticket)
+{
+  if (!ticket && !c->records)
+    return;
+  for (uint32_t i = 0; i < submit->count; i++) {
+    if (submit->op == MVK_OP_QUEUE_SUBMIT2) {
+      const VkSubmitInfo2 *info = &((const VkSubmitInfo2 *)submit->submits)[i];
+      for (uint32_t j = 0; j < info->commandBufferInfoCount; j++)
+        submit_buffer(c, info->pCommandBufferInfos[j].commandBuffer, ticket);
+    }
+    else {
+      const VkSubmitInfo *info = &((const VkSubmitInfo *)submit->submits)[i];
+      for (uint32_t j = 0;
+           info->pCommandBuffers && j < info->commandBufferCount; j++)
+        submit_buffer(c, info->pCommandBuffers[j], ticket);
+    }
+  }
+  if (c->records && !__atomic_load_n(&c->records_pending, __ATOMIC_ACQUIRE))
+    drain_records(c);
+}
+
+static void queue_submit(MvkCall *call)
+{
+  MvkConnection *c = call->conn;
+  uint32_t op = call->header.op;
+  MvkDecoder aside;
+  MvkSubmit *submit = mvk_submit_room(call, &aside);
+  if (submit && decode_submit(&aside, op, submit)) {
+    submit_buffers(c, submit, mvk_submit_ticket(c));
+    mvk_submit_send(c);
+    return;
+  }
+
+  MvkSubmit here;
+  if (!decode_submit(&call->in, op, &here))
+    return;
+  submit_buffers(c, &here, 0);
+  mvk_submit_wait(c, ~0ull);
+  mvk_submit_run(c, &here);
 }
 
 static void reply_result(MvkCall *call, VkResult result)
@@ -4631,8 +4656,8 @@ static void run_hand(MvkCall *call)
     case MVK_OP_RESET_COMMAND_BUFFER: reset_command_buffer(call); break;
     case MVK_OP_RESET_COMMAND_POOL: reset_command_pool(call); break;
     case MVK_OP_DESTROY_COMMAND_POOL: destroy_command_pool(call); break;
-    case MVK_OP_QUEUE_SUBMIT: queue_submit(call); break;
-    case MVK_OP_QUEUE_SUBMIT2: queue_submit2(call); break;
+    case MVK_OP_QUEUE_SUBMIT:
+    case MVK_OP_QUEUE_SUBMIT2: queue_submit(call); break;
     case MVK_OP_QUEUE_WAIT_IDLE: queue_wait_idle(call); break;
     case MVK_OP_QUEUE_BIND_SPARSE: queue_bind_sparse(call); break;
     case MVK_OP_DEVICE_WAIT_IDLE: device_wait_idle(call); break;
@@ -4679,6 +4704,25 @@ static void run_hand(MvkCall *call)
     }
 }
 
+/* Calls that take nothing from a submit another thread is still making. */
+static bool runs_beside_submits(uint32_t op)
+{
+    switch (op) {
+    case MVK_OP_RECORD:
+    case MVK_OP_RESET_COMMAND_BUFFER:
+    case MVK_OP_RESET_COMMAND_POOL:
+    case MVK_OP_QUEUE_SUBMIT:
+    case MVK_OP_QUEUE_SUBMIT2:
+    case MVK_OP_ALLOCATE_DESCRIPTOR_SETS:
+    case MVK_OP_RESET_DESCRIPTOR_POOL:
+    case MVK_OP_GET_DESCRIPTOR:
+    case MVK_OP_vkUpdateDescriptorSets:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void run_call(MvkCall *call)
 {
     uint32_t op = call->header.op;
@@ -4695,6 +4739,8 @@ static void run_call(MvkCall *call)
     }
     if (c->records && records_waited_for(call, op))
         drain_records(c);
+    if (c->submits && !runs_beside_submits(op))
+        mvk_submit_wait(c, ~0ull);
     uint64_t destroy_pid = 0;
     if (op == MVK_OP_vkDestroyPipelineLayout && c->d12pipe) {
         MvkDecoder peek = call->in;
@@ -6519,7 +6565,8 @@ static void *connection_main(void *arg)
             memcpy(c->call, c->ring + at, header.size);
             MvkCall call = {
               .conn = c, .fn = &c->fn, .header = header,
-              .ring_end = get + header.size
+              .ring_end = get + header.size,
+              .more = get + header.size < put
             };
             if (header.op == MVK_OP_RECORD && get + header.size < put) {
                 uint64_t next_get = get + header.size;
@@ -6759,6 +6806,7 @@ void mime_vk_close(uint64_t index)
 
 static void free_device_context(MvkConnection *c)
 {
+    mvk_submit_close(c);
     drain_records(c);
     /* ensure any recorder worker that just hit records_pending == 0 has unlocked record_lock before freeing c. */
     pthread_mutex_lock(&c->record_lock);

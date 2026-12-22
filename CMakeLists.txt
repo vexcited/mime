@@ -2698,7 +2698,7 @@ set_source_files_properties(src/host/vulkan/gamma.c PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/glslang")
 set_source_files_properties(src/host/vulkan/vulkan.c src/host/vulkan/budget.c src/host/vulkan/vkshare.c src/host/vulkan/vkwsi.c
     src/host/vulkan/d12pipe.c src/host/vulkan/video.c src/host/vulkan/video_h264.c src/host/vulkan/video_h265.c src/host/vulkan/video_vp9.c
-    src/host/vulkan/video_av1.c PROPERTIES
+    src/host/vulkan/video_av1.c src/host/vulkan/submit.c PROPERTIES
     COMPILE_OPTIONS -Wno-missing-field-initializers
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/khronos;${vulkan_gen};${CMAKE_SOURCE_DIR}/src/guest/lib")
 

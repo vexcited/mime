@@ -81,6 +81,7 @@ struct MvkConnection {
     /* the command pool of each command buffer, open addressing. */
     struct MvkBufferPool *buffer_pools;
     size_t buffer_pool_size, buffer_pool_used;
+    struct MvkSubmits *submits; /* submit.c. */
 
     /* timeline values the guest waits for, see vulkan.c. */
     pthread_t watcher;
@@ -128,6 +129,7 @@ typedef struct MvkCall {
     MvkEncoder out;
     uint64_t ring_end;
     int replying;
+    bool more; /* other calls wait behind this one. */
     bool submit_follows;
     bool record_follows;
 } MvkCall;
