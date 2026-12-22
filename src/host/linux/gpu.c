@@ -5304,10 +5304,25 @@ static void clear(Channel *c, const MimeGpuClear *cl)
         g_vk.fn.vkCmdSetPolygonModeEXT(cb, VK_POLYGON_MODE_FILL);
     if (g_depth_clamp)
         g_vk.fn.vkCmdSetDepthClampEnableEXT(cb, VK_FALSE);
+    g_vk.fn.vkCmdSetRasterizerDiscardEnable(cb, VK_FALSE);
+    if (g_dynamic_blend) {
+      const VkBool32 off[MIME_GPU_MAX_COLORS] = {};
+      const VkColorBlendEquationEXT equation[MIME_GPU_MAX_COLORS] = {};
+      VkColorComponentFlags masks[MIME_GPU_MAX_COLORS];
+      for (int i = 0; i < MIME_GPU_MAX_COLORS; i++)
+        masks[i] = mask & MIME_GPU_CLEAR_COLOR ? write_mask(cl->color_mask) : 0;
+      g_vk.fn.vkCmdSetColorBlendEnableEXT(cb, 0, MIME_GPU_MAX_COLORS, off);
+      g_vk.fn.vkCmdSetColorBlendEquationEXT(cb, 0, MIME_GPU_MAX_COLORS,
+                                            equation);
+      g_vk.fn.vkCmdSetColorWriteMaskEXT(cb, 0, MIME_GPU_MAX_COLORS, masks);
+    }
+    /* No query counts a clear, and no feedback captures it. */
+    scopes_suspend(c);
     float push[8] = {cl->color[0], cl->color[1], cl->color[2], cl->color[3], cl->depth};
     g_vk.fn.vkCmdPushConstants(cb, c->clear_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                sizeof(push), push);
     g_vk.fn.vkCmdDraw(cb, 3, 1, 0, 0);
+    scopes_resume(c);
     c->st.recorded = (RecordedState){};
     c->st.vb_dirty = UINT32_MAX;
     c->st.dirty |= DIRTY_STATE | DIRTY_BIND;
