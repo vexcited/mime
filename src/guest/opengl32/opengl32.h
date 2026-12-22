@@ -152,11 +152,14 @@ typedef struct GlBuffer {
     GLbitfield storage_flags;
     uint64_t staged, stage_fence;
     BOOL gpu_write;
+    BOOL geometry_source; /* a draw has read vertices or indices from it. */
 } GlBuffer;
 
 /* Another context can replace the storage without drawing anything. */
 static inline void gl_buffer_changed(GlBuffer *b)
 {
+  if (!b->geometry_source)
+    return;
   b->geometry = 0;
   __atomic_store_n(&GlDev.vertex_fence, 0, __ATOMIC_RELEASE);
 }

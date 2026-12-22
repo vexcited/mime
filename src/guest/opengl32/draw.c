@@ -731,6 +731,7 @@ static BOOL copy_attrib(const GlVertexAttrib *a, const uint8_t *base, uint32_t f
 static MimeGpuMem geometry(GlBuffer *b, uint64_t fence)
 {
   MimeGpuMem mem = gl_mem(&b->mem);
+  b->geometry_source = TRUE;
   if (!b->gpu_write && !b->mapped && b->usage == GL_STATIC_DRAW &&
       !(b->storage_flags & GL_MAP_PERSISTENT_BIT) &&
       b->size >= 4096 && b->size <= MIME_GPU_MAX_GEOMETRY &&

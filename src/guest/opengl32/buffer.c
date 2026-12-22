@@ -385,7 +385,8 @@ GLAPI void APIENTRY glBufferData(GLenum target, GLsizeiptr size, const void *dat
     if (data && size)
         gl_copy_bytes(b->mem.ptr, data, (SIZE_T)size, PIXEL_COPY, TRUE);
     gl_buffer_changed(b);
-    ctx->dirty |= DIRTY_VERTEX;
+    if (b->geometry_source)
+      ctx->dirty |= DIRTY_VERTEX;
 }
 
 #define STORAGE_FLAGS (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT | \
@@ -414,7 +415,8 @@ GLAPI void APIENTRY glBufferStorage(GLenum target, GLsizeiptr size, const void *
     b->immutable = TRUE;
     b->storage_flags = flags;
     gl_buffer_changed(b);
-    ctx->dirty |= DIRTY_VERTEX;
+    if (b->geometry_source)
+      ctx->dirty |= DIRTY_VERTEX;
 }
 
 static BOOL prepare_write(GlContext *ctx, GlBuffer *b, uint64_t size)
@@ -449,7 +451,8 @@ GLAPI void APIENTRY glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr s
       return;
     gl_copy_bytes(b->mem.ptr + offset, data, (SIZE_T)size, PIXEL_COPY, TRUE);
     gl_buffer_changed(b);
-    ctx->dirty |= DIRTY_VERTEX;
+    if (b->geometry_source)
+      ctx->dirty |= DIRTY_VERTEX;
 }
 
 /* Reading a counter should leave the rest of the buffer on the GPU.
@@ -552,7 +555,8 @@ GLAPI GLboolean APIENTRY glUnmapBuffer(GLenum target)
         return GL_FALSE;
     }
     b->mapped = FALSE;
-    ctx->dirty |= DIRTY_VERTEX;
+    if (b->geometry_source)
+      ctx->dirty |= DIRTY_VERTEX;
     return GL_TRUE;
 }
 
@@ -576,7 +580,8 @@ void gl_buffer_flush_range(GlContext *ctx, GlBuffer *b, GLintptr offset,
 
   __atomic_thread_fence(__ATOMIC_RELEASE);
   gl_buffer_changed(b);
-  ctx->dirty |= DIRTY_VERTEX;
+  if (b->geometry_source)
+    ctx->dirty |= DIRTY_VERTEX;
 }
 
 GLAPI void APIENTRY glFlushMappedBufferRange(GLenum target, GLintptr offset,
@@ -829,7 +834,8 @@ GLAPI void APIENTRY glClearBufferSubData(GLenum target, GLenum internal, GLintpt
     for (GLsizeiptr at = 0; at < size; at += bytes)
         memcpy(b->mem.ptr + offset + at, element, bytes);
     gl_buffer_changed(b);
-    ctx->dirty |= DIRTY_VERTEX;
+    if (b->geometry_source)
+      ctx->dirty |= DIRTY_VERTEX;
 }
 
 GLAPI void APIENTRY glClearBufferData(GLenum target, GLenum internal, GLenum format, GLenum type, const void *data)
