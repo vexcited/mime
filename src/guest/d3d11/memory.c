@@ -468,21 +468,23 @@ HRESULT D3dMemoryInit(D3dDevice *device)
 
 /* ------------------------------------------------------------------ the ring */
 
-static D3dRingChunk *ring_chunk(D3dDevice *device, VkDeviceSize size)
+static D3dRingChunk *ring_chunk(D3dDevice *device, VkDeviceSize size, BOOL far)
 {
     UINT64 completed = D3dCompleted(device);
     /* the first one that fits, a local one when it can be. */
     D3dRingChunk **found = nullptr;
     for (D3dRingChunk **link = &device->ring_chunks; *link; link = &(*link)->next) {
         D3dRingChunk *chunk = *link;
-        if (chunk->serial > completed || chunk->alloc.size < size)
+        if (chunk->serial > completed || chunk->alloc.size < size ||
+            (far && chunk->local))
             continue;
         if (!found || chunk->local)
             found = link;
         if (chunk->local)
             break;
     }
-    BOOL local = size <= RING_CHUNK_SIZE && device->ring_local_count < RING_LOCAL_MAX;
+    BOOL local = !far && size <= RING_CHUNK_SIZE &&
+                 device->ring_local_count < RING_LOCAL_MAX;
     if (found && ((*found)->local || !local)) {
         D3dRingChunk *chunk = *found;
         *found = chunk->next;
@@ -504,11 +506,13 @@ static D3dRingChunk *ring_chunk(D3dDevice *device, VkDeviceSize size)
     return chunk;
 }
 
-BOOL D3dRingAllocReserved(D3dDevice *device, VkDeviceSize reserved, VkDeviceSize used, VkDeviceSize align,
-                          D3dRingSlice *out)
+static BOOL ring_alloc(D3dDevice *device, VkDeviceSize reserved,
+                       VkDeviceSize used, VkDeviceSize align, BOOL far,
+                       D3dRingSlice *out)
 {
     AcquireSRWLockExclusive(&device->ring_lock);
-    D3dRingChunk *chunk = device->ring_current;
+    D3dRingChunk **current = far ? &device->ring_far : &device->ring_current;
+    D3dRingChunk *chunk = *current;
     if (!chunk || D3D_ALIGN(chunk->head, align) + reserved > chunk->alloc.size) {
         if (chunk) {
             /* reusable once what is recorded now has run. */
@@ -516,7 +520,7 @@ BOOL D3dRingAllocReserved(D3dDevice *device, VkDeviceSize reserved, VkDeviceSize
             chunk->next = device->ring_chunks;
             device->ring_chunks = chunk;
         }
-        chunk = device->ring_current = ring_chunk(device, reserved);
+        chunk = *current = ring_chunk(device, reserved, far);
         if (!chunk) {
             ReleaseSRWLockExclusive(&device->ring_lock);
             return FALSE;
@@ -535,15 +539,27 @@ BOOL D3dRingAllocReserved(D3dDevice *device, VkDeviceSize reserved, VkDeviceSize
     return TRUE;
 }
 
+BOOL D3dRingAllocReserved(D3dDevice *device, VkDeviceSize reserved, VkDeviceSize used, VkDeviceSize align,
+                          D3dRingSlice *out)
+{
+    return ring_alloc(device, reserved, used, align, FALSE, out);
+}
+
 BOOL D3dRingAlloc(D3dDevice *device, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out)
 {
-    return D3dRingAllocReserved(device, size, size, align, out);
+    return ring_alloc(device, size, size, align, FALSE, out);
+}
+
+BOOL D3dRingAllocFar(D3dDevice *device, VkDeviceSize size, VkDeviceSize align,
+                     D3dRingSlice *out)
+{
+    return ring_alloc(device, size, size, align, TRUE, out);
 }
 
 D3dRingChunk *D3dRingChunkNew(D3dDevice *device, VkDeviceSize size)
 {
     AcquireSRWLockExclusive(&device->ring_lock);
-    D3dRingChunk *chunk = ring_chunk(device, size);
+    D3dRingChunk *chunk = ring_chunk(device, size, FALSE);
     ReleaseSRWLockExclusive(&device->ring_lock);
     return chunk;
 }
@@ -724,6 +740,11 @@ void D3dMemoryDestroy(D3dDevice *device)
         device->ring_current->next = device->ring_chunks;
         device->ring_chunks = device->ring_current;
         device->ring_current = nullptr;
+    }
+    if (device->ring_far) {
+        device->ring_far->next = device->ring_chunks;
+        device->ring_chunks = device->ring_far;
+        device->ring_far = nullptr;
     }
     while (device->ring_chunks) {
         D3dRingChunk *chunk = device->ring_chunks;

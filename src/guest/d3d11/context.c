@@ -169,6 +169,20 @@ BOOL D3dContextRingAlloc(D3dContext *c, VkDeviceSize size, VkDeviceSize align, D
     return context_ring_alloc_reserved(c, size, size, align, out);
 }
 
+/*
+ * the gpu reads guest memory faster than the processor writes video memory,
+ * but draws would wait for it.
+ */
+BOOL D3dContextUploadAlloc(D3dContext *c, VkDeviceSize size, VkDeviceSize align,
+                           BOOL drawing, D3dRingSlice *out)
+{
+  if (size >= D3D_FAR_UPLOAD && !drawing &&
+      c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE &&
+      D3dRingAllocFar(c->child.device, size, align, out))
+    return TRUE;
+  return D3dContextRingAlloc(c, size, align, out);
+}
+
 const D3dRingSlice *D3dContextListRange(const D3dContext *c, const D3dResource *r)
 {
     if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE || !r->buf.mapped)

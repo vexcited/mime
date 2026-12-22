@@ -861,6 +861,8 @@ struct D3dDevice {
     UINT kept_format_count;
     D3dRingChunk *ring_chunks;
     D3dRingChunk *ring_current;
+    /* the ring's part in guest memory. */
+    D3dRingChunk *ring_far;
     UINT ring_local_count;
 
     /* where dynamic constant buffers go when discarded. the lock is for what other threads give back. */
@@ -973,6 +975,10 @@ int D3dMemoryType(D3dDevice *device, D3dMemoryKind kind, UINT allowed);
 /* of one of the blocks' buffers. */
 VkDeviceAddress D3dBufferAddress(D3dDevice *device, VkBuffer buffer);
 BOOL D3dRingAlloc(D3dDevice *device, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out);
+/* from guest memory, for uploads of at least so many bytes. */
+#define D3D_FAR_UPLOAD 65536
+BOOL D3dRingAllocFar(D3dDevice *device, VkDeviceSize size, VkDeviceSize align,
+                     D3dRingSlice *out);
 BOOL D3dRingAllocReserved(D3dDevice *device, VkDeviceSize reserved, VkDeviceSize used, VkDeviceSize align,
                           D3dRingSlice *out);
 /* chunks owned by command lists, made like the ring's and returned to it when the list is done. */
@@ -1323,6 +1329,10 @@ static inline void D3dContextUse(D3dContext *context, D3dResource *resource)
         D3dContextUseList(context, resource);
 }
 BOOL D3dContextRingAlloc(D3dContext *context, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out);
+/* for a program's bytes. drawing says that draws come before and after. */
+BOOL D3dContextUploadAlloc(D3dContext *context, VkDeviceSize size,
+                           VkDeviceSize align, BOOL drawing,
+                           D3dRingSlice *out);
 const D3dRingSlice *D3dContextListRange(const D3dContext *context, const D3dResource *resource);
 const D3dRingSlice *D3dContextListDiscard(D3dContext *context, D3dResource *resource);
 /* the vulkan range of a buffer as the commands being recorded see it. */

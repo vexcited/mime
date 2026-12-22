@@ -230,10 +230,13 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
         memcpy(r->buf.mapped + offset, data, size);
         return;
     }
+    BOOL drawing = c->rendering;
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return;
-    BOOL update = !(offset % 4) && !(size % 4) && size <= 65536;
+    /* a driver may take longest over the smallest ones that follow each other. */
+    BOOL update = !(offset % 4) && !(size % 4) && size <= 1024 &&
+                  (size > 256 || drawing);
     VkPipelineStageFlags2 stage = update ? VK_PIPELINE_STAGE_2_CLEAR_BIT :
                                           VK_PIPELINE_STAGE_2_COPY_BIT;
     D3dContextSyncTransfer(c, cmd, nullptr, r, ~0u, stage);
@@ -243,7 +246,7 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
     }
     else {
         D3dRingSlice slice;
-        if (!D3dContextRingAlloc(c, size, 16, &slice))
+        if (!D3dContextUploadAlloc(c, size, 16, drawing, &slice))
             return;
         memcpy(slice.mapped, data, size);
         VkBufferCopy copy = {slice.offset, r->buf.offset + offset, size};
@@ -288,7 +291,8 @@ static void update_texture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_
             return;
         UINT total_rows = rows + (rows + 1) / 2;
         D3dRingSlice packed;
-        if (!D3dContextRingAlloc(c, (VkDeviceSize)row * total_rows, 16, &packed))
+        if (!D3dContextUploadAlloc(c, (VkDeviceSize)row * total_rows, 16,
+                                   c->rendering, &packed))
             return;
         if (row_pitch == row)
             memcpy(packed.mapped, data, (SIZE_T)row * total_rows);
@@ -309,7 +313,9 @@ static void update_texture(D3dContext *c, D3dResource *r, UINT sub, const D3D11_
         return;
     }
     D3dRingSlice slice;
-    if (!D3dContextRingAlloc(c, (VkDeviceSize)row * rows * depth, D3D_MAX(f->block_bytes, 16), &slice))
+    if (!D3dContextUploadAlloc(c, (VkDeviceSize)row * rows * depth,
+                               D3D_MAX(f->block_bytes, 16), c->rendering,
+                               &slice))
         return;
     if (row_pitch == row && (depth == 1 || depth_pitch == row * rows)) {
         memcpy(slice.mapped, data, (SIZE_T)row * rows * depth);
