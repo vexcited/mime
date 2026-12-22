@@ -103,7 +103,7 @@ GLenum gl_wait_until(uint64_t fence, uint64_t timeout);
 BOOL gl_wait_program(uint64_t had);
 
 /* Hold the device lock until the body of this record is complete. */
-static inline void *gl_emit(uint32_t op, uint32_t size)
+FORCEINLINE void *gl_emit(uint32_t op, uint32_t size)
 {
   if (!GlDev.open || GlDev.hdr->lost || size > MIME_GPU_MAX_RECORD)
     return gl_discard_record(size);
@@ -473,7 +473,7 @@ BOOL WINAPI wglSwapBuffers(HDC dc);
 /* ---------------------------------------------------------------- contexts */
 
 enum {
-    DIRTY_PIPELINE = 1u << 0,   /* program, vertex formats, blend. */
+    DIRTY_PIPELINE = 1u << 0,   /* program, blend. */
     DIRTY_DEPTH = 1u << 1,
     DIRTY_RASTER = 1u << 2,
     DIRTY_VIEWPORT = 1u << 3,
@@ -673,6 +673,23 @@ typedef struct GlStages {
     GLuint active_program;     /* glActiveShaderProgram of the default pipeline. */
 } GlStages;
 
+/* What makes a pipeline: the color targets, then the vertex inputs in the
+ * order of mask. */
+typedef union GlPipelineItem {
+  MimeGpuColorTarget target;
+  struct {
+    uint32_t format, stride, divisor, unused;
+  } input;
+} GlPipelineItem;
+
+typedef struct GlPipelineKey {
+  uint32_t program, program_serial;
+  uint32_t mask, samples;
+  uint16_t depth_format, stencil_format, topology;
+  uint8_t provoking_last, colors;
+  GlPipelineItem items[MIME_GPU_MAX_COLORS + MIME_GPU_MAX_ATTRIBS];
+} GlPipelineKey;
+
 typedef struct GlContext {
     GlShared *shared;
     int pixel_format;
@@ -765,9 +782,9 @@ typedef struct GlContext {
 
     /* what the host has. */
     uint32_t dirty;
-    uint32_t pipeline_id, depth_id, pipeline_mask;
+    uint32_t pipeline_id, depth_id;
     BOOL direct_vertices;
-    MimeGpuPipelineDesc pipeline_desc;
+    GlPipelineKey pipeline;
     struct {
         uint32_t id, sampler;
     } bound_tex[MIME_GPU_STAGES][MIME_GPU_MAX_TEXTURES];
@@ -775,6 +792,8 @@ typedef struct GlContext {
     MimeGpuMem bound_vb[MIME_GPU_MAX_ATTRIBS];
     GlProgram *uniforms_of;
     uint32_t uniforms_serial;
+    GlProgram *textures_of;
+    uint32_t textures_serial;
     GLint last_viewport[4];
 
     /* the render pass in progress. */

@@ -146,7 +146,7 @@ static void client_state(GLenum array, BOOL on)
     GlVertexAttrib *a = client_array(ctx, array);
     if (a) {
         a->enabled = on;
-        ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+        ctx->dirty |= DIRTY_VERTEX;
         return;
     }
     int unused = gl_ff_unused_array(array);
@@ -158,7 +158,7 @@ static void client_state(GLenum array, BOOL on)
     /* the secondary color and fog coordinate arrays feed the built-in inputs of GLSL, which alias attributes 4 and 5. */
     if (array == GL_SECONDARY_COLOR_ARRAY || array == GL_FOG_COORD_ARRAY) {
         ctx->vao->attribs[array == GL_FOG_COORD_ARRAY ? 5 : 4].enabled = on;
-        ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+        ctx->dirty |= DIRTY_VERTEX;
     }
 }
 
@@ -200,7 +200,7 @@ static void array_pointer(GlContext *ctx, GlVertexAttrib *a, GLint size, GLenum 
     a->stride = stride;
     a->pointer = pointer;
     a->buffer = ctx->array_buffer;
-    ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_VERTEX;
 }
 
 static BOOL type_in(GLenum type, const GLenum *list, int count)

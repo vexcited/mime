@@ -15,10 +15,10 @@ void gl_invalidate_bindings(GlContext *ctx)
 {
     memset(ctx->bound_tex, 0xFF, sizeof(ctx->bound_tex));
     memset(ctx->bound_vb, 0xFF, sizeof(ctx->bound_vb));
-    memset(&ctx->pipeline_desc, 0, sizeof(ctx->pipeline_desc));
     ctx->pipeline_id = 0;
     ctx->depth_id = 0;
     ctx->uniforms_of = nullptr;
+    ctx->textures_of = nullptr;
 }
 
 /* ---------------------------------------------------------------- vertex arrays */
@@ -56,7 +56,7 @@ GLAPI void APIENTRY glBindVertexArray(GLuint name)
     }
     if (ctx->vao != v) {
         ctx->vao = v;
-        ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+        ctx->dirty |= DIRTY_VERTEX;
     }
 }
 
@@ -108,7 +108,7 @@ static void attrib_pointer(GLuint index, GLint size, GLenum type, BOOL normalize
     a->pointer = pointer;
     a->buffer = ctx->array_buffer;
     gl_vao_legacy_pointer(ctx->vao, index);
-    ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_VERTEX;
 }
 
 GLAPI void APIENTRY glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride,
@@ -142,7 +142,7 @@ GLAPI void APIENTRY glEnableVertexAttribArray(GLuint index)
         return;
     }
     ctx->vao->attribs[index].enabled = TRUE;
-    ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_VERTEX;
 }
 
 GLAPI void APIENTRY glDisableVertexAttribArray(GLuint index)
@@ -153,7 +153,7 @@ GLAPI void APIENTRY glDisableVertexAttribArray(GLuint index)
         return;
     }
     ctx->vao->attribs[index].enabled = FALSE;
-    ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_VERTEX;
 }
 
 GLAPI void APIENTRY glVertexAttribDivisor(GLuint index, GLuint divisor)
@@ -165,7 +165,7 @@ GLAPI void APIENTRY glVertexAttribDivisor(GLuint index, GLuint divisor)
     }
     ctx->vao->attribs[index].divisor = divisor;
     gl_vao_legacy_divisor(ctx->vao, index);
-    ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_VERTEX;
 }
 
 static void generic(GLuint index, GLdouble x, GLdouble y, GLdouble z,
@@ -949,15 +949,17 @@ static BOOL prepare_copies(GlContext *ctx, const GlVertexInput *in)
 
 static BOOL target_matches_pipeline(const GlContext *ctx)
 {
-  const MimeGpuPipelineDesc *d = &ctx->pipeline_desc;
+  const GlPipelineKey *k = &ctx->pipeline;
   const GlTarget *t = &ctx->target;
   uint32_t samples = t->samples ? t->samples : 1;
-  if (d->depth_format != t->depth_format ||
-      d->stencil_format != t->stencil_format ||
-      d->samples != samples)
+  if (k->depth_format != t->depth_format ||
+      k->stencil_format != t->stencil_format ||
+      k->samples != samples)
     return FALSE;
-  for (int i = 0; i < MIME_GPU_MAX_COLORS; i++) {
-    if (d->color[i].format != t->color_format[i])
+
+  for (uint32_t i = 0; i < MIME_GPU_MAX_COLORS; i++) {
+    uint32_t format = i < k->colors ? k->items[i].target.format : 0;
+    if (format != t->color_format[i])
       return FALSE;
   }
   return TRUE;
@@ -966,11 +968,10 @@ static BOOL target_matches_pipeline(const GlContext *ctx)
 static BOOL same_program(const GlContext *ctx, const GlProgram *p,
                          const GlVertexInput *in)
 {
-  const MimeGpuPipelineDesc *d = &ctx->pipeline_desc;
+  const GlPipelineKey *k = &ctx->pipeline;
   if (!ctx->pipeline_id || (ctx->dirty & DIRTY_PIPELINE) ||
-      d->program != p->id || d->program_serial != p->serial ||
-      d->provoking_last != in->provoking_last ||
-      ctx->pipeline_mask != in->mask)
+      k->program != p->id || k->program_serial != p->serial ||
+      k->provoking_last != in->provoking_last || k->mask != in->mask)
     return FALSE;
   if ((ctx->dirty & DIRTY_TARGET) && !target_matches_pipeline(ctx))
     return FALSE;
@@ -982,78 +983,120 @@ static BOOL same_pipeline(const GlContext *ctx, const GlProgram *p,
 {
   if (!same_program(ctx, p, in))
     return FALSE;
-  const MimeGpuPipelineDesc *d = &ctx->pipeline_desc;
 
-  for (uint32_t m = in->mask; m; m &= m - 1) {
+  const GlPipelineItem *item = ctx->pipeline.items + ctx->pipeline.colors;
+  for (uint32_t m = in->mask; m; m &= m - 1, item++) {
     uint32_t l = (uint32_t)__builtin_ctz(m);
     uint32_t divisor = src[l].constant ? 0 : in->attribs[l].divisor;
-    if (d->attribs[l].format != src[l].format ||
-        d->layouts[l].stride != src[l].stride ||
-        d->layouts[l].instance_divisor != divisor)
+    if (item->input.format != src[l].format ||
+        item->input.stride != src[l].stride ||
+        item->input.divisor != divisor)
       return FALSE;
   }
 
   return TRUE;
 }
 
-static void emit_pipeline(GlContext *ctx, GlProgram *p, const GlVertexInput *in, const Source *src)
+static uint32_t pipeline_key(GlContext *ctx, const GlProgram *p,
+                             const GlVertexInput *in, const Source *src,
+                             GlPipelineKey *k)
 {
-    if (same_pipeline(ctx, p, in, src))
-        return;
+  const GlTarget *t = &ctx->target;
+  uint32_t colors = MIME_GPU_MAX_COLORS;
+  while (colors && !t->color_format[colors - 1])
+    colors--;
 
-    MimeGpuPipelineDesc d;
-    memset(&d, 0, sizeof(d));
-    d.program = p->id;
-    d.program_serial = p->serial;
-    const GlTarget *t = &ctx->target;
-    uint8_t logic = gl_logic_op(ctx);
-    for (int i = 0; i < MIME_GPU_MAX_COLORS; i++) {
-        MimeGpuColorTarget *c = &d.color[i];
-        c->format = t->color_format[i];
-        if (!c->format)
-            continue;
-        const GLboolean *m = gl_color_mask_at(ctx, (unsigned)i);
-        c->write_mask = (uint8_t)((m[0] ? 8 : 0) | (m[1] ? 4 : 0) | (m[2] ? 2 : 0) | (m[3] ? 1 : 0));
-        c->logic_op = logic;
-        const GlBlend *blend = gl_blend_at(ctx, (unsigned)i);
-        if (blend->enabled && !logic) {
-            c->blend = 1;
-            c->rgb_op = blend_op(blend->eq_rgb);
-            c->alpha_op = blend_op(blend->eq_alpha);
-            c->src_rgb = blend_factor(blend->src_rgb);
-            c->dst_rgb = blend_factor(blend->dst_rgb);
-            c->src_alpha = blend_factor(blend->src_alpha);
-            c->dst_alpha = blend_factor(blend->dst_alpha);
-        }
+  k->program = p->id;
+  k->program_serial = p->serial;
+  k->mask = in->mask;
+  k->samples = t->samples ? t->samples : 1;
+  k->depth_format = t->depth_format;
+  k->stencil_format = t->stencil_format;
+  k->topology = (uint16_t)gl_pipeline_topology(ctx, p);
+  k->provoking_last = in->provoking_last;
+  k->colors = (uint8_t)colors;
+
+  uint8_t logic = gl_logic_op(ctx);
+  GlPipelineItem *item = k->items;
+  for (uint32_t i = 0; i < colors; i++, item++) {
+    MimeGpuColorTarget c = {.format = t->color_format[i]};
+    if (c.format) {
+      const GLboolean *m = gl_color_mask_at(ctx, i);
+      c.write_mask = (uint8_t)((m[0] ? 8 : 0) | (m[1] ? 4 : 0) |
+                               (m[2] ? 2 : 0) | (m[3] ? 1 : 0));
+      c.logic_op = logic;
+      const GlBlend *blend = gl_blend_at(ctx, i);
+      if (blend->enabled && !logic) {
+        c.blend = 1;
+        c.rgb_op = blend_op(blend->eq_rgb);
+        c.alpha_op = blend_op(blend->eq_alpha);
+        c.src_rgb = blend_factor(blend->src_rgb);
+        c.dst_rgb = blend_factor(blend->dst_rgb);
+        c.src_alpha = blend_factor(blend->src_alpha);
+        c.dst_alpha = blend_factor(blend->dst_alpha);
+      }
     }
-    d.depth_format = t->depth_format;
-    d.stencil_format = t->stencil_format;
-    d.samples = t->samples ? t->samples : 1;
-    d.topology = (uint16_t)gl_pipeline_topology(ctx, p);
-    d.provoking_last = in->provoking_last;
-    for (uint32_t m = in->mask; m; m &= m - 1) {
-        uint32_t l = (uint32_t)__builtin_ctz(m);
-        d.attribs[l].format = src[l].format;
-        d.attribs[l].slot = (uint8_t)l;
-        d.layouts[l].stride = src[l].constant ? 0 : src[l].stride;
-        d.layouts[l].instance_divisor = src[l].constant ? 0 : in->attribs[l].divisor;
-    }
-    ctx->pipeline_mask = in->mask;
-    if (ctx->pipeline_id && !memcmp(&d, &ctx->pipeline_desc, sizeof(d)))
-        return;
-    BOOL created;
-    uint32_t id = (uint32_t)gl_cache_lookup(ID_PIPELINE, &d, sizeof(d), &created);
-    if (created) {
-        MimeGpuPipelineCreate *c = gl_emit(MIME_GPU_PIPELINE_CREATE, sizeof(MimeGpuPipelineCreate));
-        c->id = id;
-        c->desc = d;
-    }
-    ctx->pipeline_desc = d;
-    if (id != ctx->pipeline_id) {
-        MimeGpuObject *o = gl_emit(MIME_GPU_SET_PIPELINE, sizeof(MimeGpuObject));
-        o->id = id;
-        ctx->pipeline_id = id;
-    }
+    item->target = c;
+  }
+
+  for (uint32_t m = in->mask; m; m &= m - 1, item++) {
+    uint32_t l = (uint32_t)__builtin_ctz(m);
+    BOOL constant = src[l].constant;
+    item->input.format = src[l].format;
+    item->input.stride = constant ? 0 : src[l].stride;
+    item->input.divisor = constant ? 0 : in->attribs[l].divisor;
+    item->input.unused = 0;
+  }
+  return (uint32_t)((uint8_t *)item - (uint8_t *)k);
+}
+
+static void create_pipeline(uint32_t id, const GlPipelineKey *k)
+{
+  MimeGpuPipelineCreate *c =
+      gl_emit(MIME_GPU_PIPELINE_CREATE, sizeof(MimeGpuPipelineCreate));
+  c->id = id;
+  MimeGpuPipelineDesc *d = &c->desc;
+  d->program = k->program;
+  d->program_serial = k->program_serial;
+  d->depth_format = k->depth_format;
+  d->stencil_format = k->stencil_format;
+  d->samples = k->samples;
+  d->topology = k->topology;
+  d->provoking_last = k->provoking_last;
+
+  const GlPipelineItem *item = k->items;
+  for (uint32_t i = 0; i < k->colors; i++, item++)
+    d->color[i] = item->target;
+  for (uint32_t m = k->mask; m; m &= m - 1, item++) {
+    uint32_t l = (uint32_t)__builtin_ctz(m);
+    d->attribs[l].format = (uint8_t)item->input.format;
+    d->attribs[l].slot = (uint8_t)l;
+    d->layouts[l].stride = item->input.stride;
+    d->layouts[l].instance_divisor = item->input.divisor;
+  }
+}
+
+static void emit_pipeline(GlContext *ctx, GlProgram *p, const GlVertexInput *in,
+                          const Source *src)
+{
+  if (same_pipeline(ctx, p, in, src))
+    return;
+
+  GlPipelineKey key;
+  uint32_t size = pipeline_key(ctx, p, in, src, &key);
+  if (ctx->pipeline_id && !memcmp(&key, &ctx->pipeline, size))
+    return;
+
+  BOOL created;
+  uint32_t id = (uint32_t)gl_cache_lookup(ID_PIPELINE, &key, size, &created);
+  if (created)
+    create_pipeline(id, &key);
+  memcpy(&ctx->pipeline, &key, size);
+  if (id != ctx->pipeline_id) {
+    MimeGpuObject *o = gl_emit(MIME_GPU_SET_PIPELINE, sizeof(MimeGpuObject));
+    o->id = id;
+    ctx->pipeline_id = id;
+  }
 }
 
 static void emit_depth(GlContext *ctx)
@@ -1287,8 +1330,12 @@ static void prepare_state(GlContext *ctx, GlProgram *p,
     memcpy(b->rgba, ctx->blend_color, sizeof(b->rgba));
   }
   emit_uniforms(ctx, p);
-  if (dirty & (DIRTY_TEXTURES | DIRTY_PIPELINE))
+  if ((dirty & DIRTY_TEXTURES) || ctx->textures_of != p ||
+      ctx->textures_serial != p->serial) {
     emit_textures(ctx, p);
+    ctx->textures_of = p;
+    ctx->textures_serial = p->serial;
+  }
   if (p->storage_count || p->counter_buffer_count)
     gl_emit_storage(ctx, p);
   if (p->images)

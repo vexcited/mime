@@ -144,9 +144,12 @@ static void set_capability(GLenum cap, BOOL on)
     GL_CONTEXT_OR_RETURN();
     uint32_t dirty = 0;
     if (cap == GL_BLEND) {
-        for (unsigned i = 0; i < MIME_GPU_MAX_COLORS; i++)
-            gl_blend_at(ctx, i)->enabled = on;
-        ctx->dirty |= DIRTY_PIPELINE;
+        for (unsigned i = 0; i < MIME_GPU_MAX_COLORS; i++) {
+            GlBlend *b = gl_blend_at(ctx, i);
+            if (b->enabled != on)
+                ctx->dirty |= DIRTY_PIPELINE;
+            b->enabled = on;
+        }
         return;
     }
     BOOL *p = capability(ctx, cap, &dirty);
@@ -279,12 +282,14 @@ static void blend_funcs(GlContext *ctx, int index, GLenum src_rgb, GLenum dst_rg
     }
     for (unsigned i = index < 0 ? 0 : (unsigned)index; i < (index < 0 ? MIME_GPU_MAX_COLORS : (unsigned)index + 1); i++) {
         GlBlend *b = gl_blend_at(ctx, i);
+        if (b->src_rgb == src_rgb && b->dst_rgb == dst_rgb && b->src_alpha == src_alpha && b->dst_alpha == dst_alpha)
+            continue;
         b->src_rgb = src_rgb;
         b->dst_rgb = dst_rgb;
         b->src_alpha = src_alpha;
         b->dst_alpha = dst_alpha;
+        ctx->dirty |= DIRTY_PIPELINE;
     }
-    ctx->dirty |= DIRTY_PIPELINE;
 }
 
 static void blend_equations(GlContext *ctx, int index, GLenum rgb, GLenum alpha)
@@ -295,10 +300,12 @@ static void blend_equations(GlContext *ctx, int index, GLenum rgb, GLenum alpha)
     }
     for (unsigned i = index < 0 ? 0 : (unsigned)index; i < (index < 0 ? MIME_GPU_MAX_COLORS : (unsigned)index + 1); i++) {
         GlBlend *b = gl_blend_at(ctx, i);
+        if (b->eq_rgb == rgb && b->eq_alpha == alpha)
+            continue;
         b->eq_rgb = rgb;
         b->eq_alpha = alpha;
+        ctx->dirty |= DIRTY_PIPELINE;
     }
-    ctx->dirty |= DIRTY_PIPELINE;
 }
 
 GLAPI void APIENTRY glBlendFunc(GLenum src, GLenum dst)

@@ -440,7 +440,7 @@ GLAPI void APIENTRY glPopClientAttrib(void)
         ctx->array_buffer = e->array_buffer;
         ctx->ff.client_unit = e->client_unit;
         memcpy(ctx->ff.unused_arrays, e->unused, sizeof(e->unused));
-        ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+        ctx->dirty |= DIRTY_VERTEX;
     }
     if (e->mask & GL_CLIENT_PIXEL_STORE_BIT) {
         ctx->pack_row_length = e->pack[0];

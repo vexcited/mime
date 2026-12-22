@@ -119,7 +119,7 @@ static BOOL set_format(GlContext *ctx, GlVertexArray *v, GLuint index, GLint siz
     v->long_mask = (uint16_t)((v->long_mask & ~(1u << index)) | (longs ? 1u << index : 0));
     v->relative_offset[index] = (uint16_t)relative;
     resolve(v, index);
-    ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_VERTEX;
     return TRUE;
 }
 
@@ -133,7 +133,7 @@ static void set_attrib_binding(GlContext *ctx, GlVertexArray *v, GLuint index, G
     }
     v->attrib_binding[index] = (uint8_t)(binding + 1);
     resolve(v, index);
-    ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_VERTEX;
 }
 
 static BOOL set_buffer(GlContext *ctx, GlVertexArray *v, GLuint binding, GLuint buffer, GLintptr offset, GLsizei stride)
@@ -147,7 +147,7 @@ static BOOL set_buffer(GlContext *ctx, GlVertexArray *v, GLuint binding, GLuint 
     b->offset = offset;
     b->stride = stride;
     resolve_binding(v, binding);
-    ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_VERTEX;
     return TRUE;
 }
 
@@ -192,7 +192,7 @@ static void set_divisor(GlContext *ctx, GlVertexArray *v, GLuint binding, GLuint
     }
     v->bindings[binding].divisor = divisor;
     resolve_binding(v, binding);
-    ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_VERTEX;
 }
 
 /* ---------------------------------------------------------------- the bound vertex array */
@@ -285,7 +285,7 @@ GLAPI void APIENTRY glEnableVertexArrayAttrib(GLuint array, GLuint index)
         return;
     }
     v->attribs[index].enabled = TRUE;
-    ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_VERTEX;
 }
 
 GLAPI void APIENTRY glDisableVertexArrayAttrib(GLuint array, GLuint index)
@@ -299,7 +299,7 @@ GLAPI void APIENTRY glDisableVertexArrayAttrib(GLuint array, GLuint index)
         return;
     }
     v->attribs[index].enabled = FALSE;
-    ctx->dirty |= DIRTY_VERTEX | DIRTY_PIPELINE;
+    ctx->dirty |= DIRTY_VERTEX;
 }
 
 GLAPI void APIENTRY glVertexArrayElementBuffer(GLuint array, GLuint buffer)
