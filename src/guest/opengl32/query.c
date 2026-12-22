@@ -18,7 +18,8 @@ enum { SLOT_SAMPLES, SLOT_ANY, SLOT_CONSERVATIVE, SLOT_PRIMITIVES, SLOT_WRITTEN,
 GLuint64 gl_timestamp(void)
 {
     LARGE_INTEGER counter, frequency;
-    if (!NT_SUCCESS(NtQueryPerformanceCounter(&counter, &frequency)) || frequency.QuadPart <= 0)
+    if (!RtlQueryPerformanceCounter(&counter) ||
+        !RtlQueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0)
         return 0;
     return (GLuint64)(counter.QuadPart / frequency.QuadPart) * 1000000000ull +
            (GLuint64)(counter.QuadPart % frequency.QuadPart) * 1000000000ull / frequency.QuadPart;

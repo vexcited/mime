@@ -252,7 +252,7 @@ static uint64_t submit(MvkEncoder *e, uint32_t reply)
             break;
         if (__atomic_load_n(&g_header->host_idle, __ATOMIC_SEQ_CST))
             NtGdiMimeVkKick();
-        mvk_spin(round++);
+        host_spin(round++);
     }
     if (MVK_RING_SIZE - at < size) {
         /* pad the end of the ring with a nop when one fits. */
@@ -301,7 +301,7 @@ void mvk_wait_serial(uint64_t serial)
     for (unsigned i = 0; i < 16000; i++) {
         if (__atomic_load_n(&g_header->done, __ATOMIC_ACQUIRE) >= serial)
             return;
-        mvk_spin(i);
+        host_spin(i);
     }
     while (__atomic_load_n(&g_header->done, __ATOMIC_ACQUIRE) < serial && !g_header->lost)
         NtGdiMimeVkWait(g_wait_flags | serial, 0xFFFFFFFF);
@@ -372,7 +372,7 @@ BOOL mvk_wait_events(uint64_t seen, uint64_t deadline, ULONG max_ms, BOOL spin)
         return NtGdiMimeVkWait(wait, ticks) == STATUS_SUCCESS;
       }
     }
-    mvk_spin(i);
+    host_spin(i);
   }
 }
 

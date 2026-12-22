@@ -1,5 +1,7 @@
 #include "opengl32.h"
 
+#include <mime/hostwait.h>
+
 GlDevice GlDev;
 
 #define STREAM_OFFSET (MIME_GPU_HEADER_SIZE + MIME_GPU_RING_SIZE)
@@ -210,7 +212,38 @@ void gl_want(uint64_t fence)
         ;
 }
 
+#define WAIT_SPIN_NS 160000u
+#define WAIT_BRIEF_NS 5000u
+
 static BOOL g_wait_slow;
+
+/* A short wait ends before a thread switch would. Once one has taken longer,
+ * the next ones sleep soon. */
+GLenum gl_wait_until(uint64_t fence, uint64_t timeout)
+{
+  uint64_t start = gl_timestamp(), took;
+  uint64_t spin = __atomic_load_n(&g_wait_slow, __ATOMIC_RELAXED) ?
+                    WAIT_BRIEF_NS : WAIT_SPIN_NS;
+  for (unsigned round = 0; !gl_fence_done(fence); round++) {
+    took = gl_timestamp() - start;
+    if (took >= timeout)
+      return GL_TIMEOUT_EXPIRED;
+    if (took < spin) {
+      volatile uint64_t *at = &GlDev.hdr->done_fence;
+      uint64_t done = __atomic_load_n(at, __ATOMIC_ACQUIRE);
+      if (done < fence)
+        host_rest(at, done, round);
+      continue;
+    }
+    uint64_t left = timeout - took;
+    ULONG ticks = left >= 1000000000 ? 10000000 : (ULONG)((left + 99) / 100);
+    if (!NT_SUCCESS(NtGdiMimeGpuWait(fence, ticks)))
+      return GL_WAIT_FAILED;
+  }
+  took = gl_timestamp() - start;
+  __atomic_store_n(&g_wait_slow, took >= WAIT_SPIN_NS, __ATOMIC_RELAXED);
+  return GL_CONDITION_SATISFIED;
+}
 
 void gl_wait(uint64_t fence)
 {
@@ -219,35 +252,8 @@ void gl_wait(uint64_t fence)
   gl_want(fence);
   gl_device_lock();
   gl_publish();
-  BOOL latest = fence == GlDev.fence;
   gl_device_unlock();
-
-  /* Short sync waits spin up to 160 us. Multi-ms frames sleep sooner. */
-  BOOL slow = !latest || __atomic_load_n(&g_wait_slow, __ATOMIC_RELAXED);
-  uint64_t start = latest ? gl_timestamp() : 0;
-  int rounds = slow ? 1 : 32;
-  int iters = slow ? 256 : 512;
-  for (int round = 0; round < rounds; round++) {
-    for (int i = 0; i < iters; i++) {
-      if (gl_fence_done(fence)) {
-        if (latest && slow)
-          __atomic_store_n(&g_wait_slow, FALSE, __ATOMIC_RELAXED);
-        return;
-      }
-      YieldProcessor();
-    }
-    if (slow || !start || gl_timestamp() - start >= 160000)
-      break;
-  }
-  while (!gl_fence_done(fence)) {
-    NTSTATUS s = NtGdiMimeGpuWait(fence, 10000000);
-    if (!NT_SUCCESS(s))
-      return;
-  }
-  if (latest && start) {
-    BOOL exceeded = gl_timestamp() - start >= 160000;
-    __atomic_store_n(&g_wait_slow, exceeded, __ATOMIC_RELAXED);
-  }
+  gl_wait_until(fence, UINT64_MAX);
 }
 
 /* ---------------------------------------------------------------- stream */

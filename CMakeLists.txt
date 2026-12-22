@@ -1623,7 +1623,7 @@ if(MIME_GUEST_ARCH STREQUAL "arm64")
     mime_dll(opengl32 arm64 BASE 0x7FF550000000 ENTRY /noentry
         SOURCES ${MIME_OPENGL32_SOURCES} ${MIME_GEN}/opengl32/procs.c ${MIME_GEN}/opengl32/dlist_gen.c ${MIME_GEN}/opengl32/x64_thunks.c
         OBJECTS arm64-ntsyscalls arm64-win32ksyscalls ${MIME_RUNTIME_arm64} OPTIONS ${opengl32_options}
-        INCLUDES ${opengl32_includes} DEF ${MIME_GEN}/opengl32/exports.def NOIMPLIB)
+        INCLUDES ${opengl32_includes} IMPORTS ntdll DEF ${MIME_GEN}/opengl32/exports.def NOIMPLIB)
     mime_dll(opengl32 x64 BASE 0x7FF540000000
         SOURCES src/guest/opengl32/x64/main.c src/guest/opengl32/x64/native.S ${MIME_GEN}/opengl32/x64_stubs.S
         OBJECTS x64-chkstk OPTIONS ${opengl32_options} INCLUDES ${opengl32_includes} IMPORTS ntdll kernel32
@@ -1632,7 +1632,7 @@ else()
     mime_dll(opengl32 x64 BASE 0x7FF550000000 ENTRY /noentry
         SOURCES ${MIME_OPENGL32_SOURCES} ${MIME_GEN}/opengl32/procs.c ${MIME_GEN}/opengl32/dlist_gen.c
         OBJECTS x64-ntsyscalls x64-win32ksyscalls ${MIME_RUNTIME_x64} OPTIONS ${opengl32_options}
-        INCLUDES ${opengl32_includes} DEF ${MIME_GEN}/opengl32/native.def NOIMPLIB)
+        INCLUDES ${opengl32_includes} IMPORTS ntdll DEF ${MIME_GEN}/opengl32/native.def NOIMPLIB)
 endif()
 
 foreach(arch IN LISTS MIME_USER_ARCHS)

@@ -1586,7 +1586,7 @@ static VkResult wait_semaphores(
             if (qpc_now() >= spin_until)
               break;
           }
-          mvk_rest(value, old, i);
+          host_rest(value, old, i);
         }
       }
     }

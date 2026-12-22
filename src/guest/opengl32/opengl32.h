@@ -99,6 +99,7 @@ uint64_t gl_batch_fence(void); /* the fence that will cover the commands written
 BOOL gl_fence_done(uint64_t fence);
 void gl_want(uint64_t fence);
 void gl_wait(uint64_t fence);
+GLenum gl_wait_until(uint64_t fence, uint64_t timeout);
 
 /* Hold the device lock until the body of this record is complete. */
 static inline void *gl_emit(uint32_t op, uint32_t size)
