@@ -73,7 +73,8 @@ static VkPhysicalDeviceMemoryProperties g_memory;
 static VkPhysicalDeviceProperties g_props;
 static bool g_polygon_mode, g_depth_clamp, g_clip_control, g_null_descriptor, g_logic_op, g_storage;
 static bool g_geometry, g_tessellation, g_xfb, g_queries, g_generated_query, g_fp64, g_dual_blend, g_cube_array;
-static bool g_native_doubles, g_pipeline_robustness, g_d24s8, g_dynamic_blend;
+static bool g_native_doubles, g_pipeline_robustness, g_d24s8, g_d24;
+static bool g_dynamic_blend;
 static bool g_pieces; /* a pass takes commands and secondary command buffers. */
 static uint32_t g_viewports = 1;
 static PFN_vkGetMemoryHostPointerPropertiesEXT g_host_pointer;
@@ -538,9 +539,12 @@ static void init_device(void)
                           VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
     }
     {
-      VkFormatProperties d24;
+      VkFormatProperties d24, alone;
       g_vk.fn.vkGetPhysicalDeviceFormatProperties(
         physical, VK_FORMAT_D24_UNORM_S8_UINT, &d24
+      );
+      g_vk.fn.vkGetPhysicalDeviceFormatProperties(
+        physical, VK_FORMAT_X8_D24_UNORM_PACK32, &alone
       );
       VkFormatFeatureFlags need =
         VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
@@ -548,6 +552,7 @@ static void init_device(void)
         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
       g_d24s8 = (d24.optimalTilingFeatures & need) == need;
+      g_d24 = g_d24s8 && (alone.optimalTilingFeatures & need) == need;
     }
     g_dual_blend = all.features.dualSrcBlend;
     g_cube_array = all.features.imageCubeArray;
@@ -767,6 +772,7 @@ static VkFormat pixel_format(uint32_t f)
     case 152: return VK_FORMAT_BC7_UNORM_BLOCK;
     case 153: return VK_FORMAT_BC7_SRGB_BLOCK;
     case 250: return VK_FORMAT_D16_UNORM;
+    case 251: return VK_FORMAT_X8_D24_UNORM_PACK32;
     case 252: return VK_FORMAT_D32_SFLOAT;
     case 253: return VK_FORMAT_S8_UINT;
     case 255: return g_d24s8 ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT;
@@ -819,6 +825,7 @@ static VkImageAspectFlags format_aspects(VkFormat f)
 {
     switch (f) {
     case VK_FORMAT_D16_UNORM:
+    case VK_FORMAT_X8_D24_UNORM_PACK32:
     case VK_FORMAT_D32_SFLOAT:
         return VK_IMAGE_ASPECT_DEPTH_BIT;
     case VK_FORMAT_S8_UINT:
@@ -3055,6 +3062,9 @@ static void texture_view_create(Channel *c, const MimeGpuTextureView *v)
 }
 
 static bool storage_scratch(Channel *c, VkDeviceSize bytes);
+static bool local_buffer(VkDeviceSize size, VkMemoryPropertyFlags want,
+                         VkBufferUsageFlags usage, VkBuffer *buffer,
+                         Alloc *memory);
 
 static void resolve_ranges(Channel *c, const MimeGpuBufferRange *range)
 {
@@ -5821,8 +5831,13 @@ static void bind_vertices(Channel *c, VkCommandBuffer cb)
     g_vk.fn.vkCmdSetRasterizerDiscardEnable(cb, (r->depth_clip & 2) != 0);
     bool bias = r->depth_bias != 0.0f || r->slope_scale != 0.0f;
     g_vk.fn.vkCmdSetDepthBiasEnable(cb, bias);
-    if (bias)
-        g_vk.fn.vkCmdSetDepthBias(cb, r->depth_bias, r->bias_clamp, r->slope_scale);
+    if (bias) {
+        /* NVIDIA's OpenGL moves a float by two steps for each unit. */
+        bool twice = g_props.vendorID == 0x10DE &&
+                     (c->pass_depth == VK_FORMAT_D32_SFLOAT ||
+                      c->pass_depth == VK_FORMAT_D32_SFLOAT_S8_UINT);
+        g_vk.fn.vkCmdSetDepthBias(cb, r->depth_bias * (twice ? 2 : 1), r->bias_clamp, r->slope_scale);
+    }
     if (g_polygon_mode)
         g_vk.fn.vkCmdSetPolygonModeEXT(cb, r->fill ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
     if (g_depth_clamp)
@@ -6117,6 +6132,165 @@ static void clear(Channel *c, const MimeGpuClear *cl)
 
 /* ---------------------------------------------------------------- blits */
 
+typedef struct Region {
+  int32_t x, y;
+  uint32_t width, height;
+} Region;
+
+/* The first sample of every pixel. */
+static void depth_resolve(Channel *c, Texture *src,
+                          const MimeGpuAttachment *from, Texture *dst,
+                          const MimeGpuAttachment *to, VkImageAspectFlags aspect,
+                          Region area)
+{
+  VkImageView view = attachment_view(src, from->level, from->slice);
+  VkImageView result = attachment_view(dst, to->level, to->slice);
+  if (!view || !result)
+    return;
+
+  VkPipelineStageFlags2 stages = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+  VkAccessFlags2 access = VK_ACCESS_2_MEMORY_READ_BIT |
+                          VK_ACCESS_2_MEMORY_WRITE_BIT;
+  ImageBarrierBatch barriers = {};
+  push_image_barrier(c, &barriers, src->img, VK_IMAGE_LAYOUT_GENERAL,
+                     stages, access, false);
+  push_image_barrier(c, &barriers, dst->img, VK_IMAGE_LAYOUT_GENERAL,
+                     stages, access, false);
+  flush_image_barriers(c, &barriers);
+
+  VkRenderingAttachmentInfo part = {
+    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+    .imageView = view,
+    .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+    .resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+    .resolveImageView = result,
+    .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+    .storeOp = VK_ATTACHMENT_STORE_OP_STORE
+  };
+  VkRenderingInfo info = {
+    .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+    .renderArea = {{area.x, area.y}, {area.width, area.height}},
+    .layerCount = 1,
+    .pDepthAttachment = aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? &part : nullptr,
+    .pStencilAttachment = aspect & VK_IMAGE_ASPECT_STENCIL_BIT ? &part :
+                                                                 nullptr
+  };
+  g_vk.fn.vkCmdBeginRendering(cbuf(c), &info);
+  g_vk.fn.vkCmdEndRendering(cbuf(c));
+  c->writes |= WRITE_ALL;
+  barrier(c);
+}
+
+/* Vulkan copies depth and stencil between two formats only through a buffer. */
+static bool depth_convert(Channel *c, Texture *src,
+                          const MimeGpuAttachment *from, Texture *dst,
+                          VkImageAspectFlags aspects, Region area)
+{
+  uint64_t texels = (uint64_t)area.width * area.height;
+  uint64_t stencil_at = (texels * 4 + 15) & ~15ull;
+  VkBuffer buffer;
+  Alloc memory;
+  if (!local_buffer(stencil_at + texels, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buffer, &memory))
+    return false;
+
+  VkBufferImageCopy out[2], in[2];
+  uint32_t count = 0;
+  for (int i = 0; i < 2; i++) {
+    VkImageAspectFlags aspect = i ? VK_IMAGE_ASPECT_STENCIL_BIT :
+                                    VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (!(aspects & aspect))
+      continue;
+    out[count] = (VkBufferImageCopy){
+      .bufferOffset = i ? stencil_at : 0,
+      .imageSubresource = {aspect, src->base_level + from->level,
+                           src->base_layer + from->slice, 1},
+      .imageOffset = {area.x, area.y, 0},
+      .imageExtent = {area.width, area.height, 1}
+    };
+    in[count] = out[count];
+    in[count].imageSubresource = (VkImageSubresourceLayers){aspect, 0, 0, 1};
+    in[count++].imageOffset = (VkOffset3D){0, 0, 0};
+  }
+
+  transition_image(c, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                   VK_ACCESS_2_TRANSFER_READ_BIT, false);
+  transition_image(c, dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                   VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
+  g_vk.fn.vkCmdCopyImageToBuffer(cbuf(c), src->image,
+                                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer,
+                                 count, out);
+  c->writes |= WRITE_TRANSFER;
+  barrier(c);
+  g_vk.fn.vkCmdCopyBufferToImage(cbuf(c), buffer, dst->image,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count,
+                                 in);
+  dst->img->write_stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+  dst->img->write_access = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  c->writes |= WRITE_TRANSFER;
+  defer(c, (Garbage){.buffer = buffer, .mem = memory});
+  return true;
+}
+
+static void blit_images(Channel *c, const MimeGpuBlit *b, Texture *src,
+                        Texture *dst, VkImageAspectFlags aspect);
+
+/* The source becomes an image of one sample in the destination's format. */
+static void depth_blit(Channel *c, const MimeGpuBlit *b, Texture *src,
+                       Texture *dst, VkImageAspectFlags aspect)
+{
+  uint32_t w = MIME_MAX(src->width >> b->src.level, 1u);
+  uint32_t h = MIME_MAX(src->height >> b->src.level, 1u);
+  int32_t left = MIME_MAX(MIME_MIN(b->src_x0, b->src_x1), 0);
+  int32_t top = MIME_MAX(MIME_MIN(b->src_y0, b->src_y1), 0);
+  int32_t right = MIME_MIN(MIME_MAX(b->src_x0, b->src_x1), (int32_t)w);
+  int32_t bottom = MIME_MIN(MIME_MAX(b->src_y0, b->src_y1), (int32_t)h);
+  if (left >= right || top >= bottom)
+    return;
+
+  Region area = {left, top, (uint32_t)(right - left),
+                 (uint32_t)(bottom - top)};
+  Texture resolved = {}, converted = {};
+  MimeGpuBlit moved = *b;
+  if (src->samples > 1) {
+    if (src->format == dst->format && left == b->dst_x0 &&
+        top == b->dst_y0 && right == b->dst_x1 && bottom == b->dst_y1 &&
+        b->src_x0 < b->src_x1 && b->src_y0 < b->src_y1) {
+      depth_resolve(c, src, &b->src, dst, &b->dst, aspect, area);
+      return;
+    }
+    if (!texture_make(&resolved, TEXTURE_2D, src->mtl_format, w, h, 1, 1, 1,
+                      true))
+      return;
+    moved.src = (MimeGpuAttachment){};
+    depth_resolve(c, src, &b->src, &resolved, &moved.src, aspect, area);
+    src = &resolved;
+  }
+  if (src->format != dst->format) {
+    if (!texture_make(&converted, TEXTURE_2D, dst->mtl_format, area.width,
+                      area.height, 1, 1, 1, false) ||
+        !depth_convert(c, src, &moved.src, &converted, aspect, area))
+      goto done;
+    src = &converted;
+    moved.src = (MimeGpuAttachment){};
+    moved.src_x0 -= left;
+    moved.src_x1 -= left;
+    moved.src_y0 -= top;
+    moved.src_y1 -= top;
+  }
+  blit_images(c, &moved, src, dst, aspect);
+
+done:
+  if (resolved.img)
+    texture_free(c, &resolved);
+  if (converted.img)
+    texture_free(c, &converted);
+}
+
 static void blit(Channel *c, const MimeGpuBlit *b)
 {
     end_rendering(c);
@@ -6124,9 +6298,6 @@ static void blit(Channel *c, const MimeGpuBlit *b)
     Texture *src = texture_of(c, b->src.id, b->src.surface, depth), *dst = texture_of(c, b->dst.id, b->dst.surface, depth);
     if (!src || !dst || b->src.level >= src->levels || b->dst.level >= dst->levels)
         return;
-    barrier(c);
-    int32_t sw = b->src_x1 - b->src_x0, sh = b->src_y1 - b->src_y0;
-    int32_t dw = b->dst_x1 - b->dst_x0, dh = b->dst_y1 - b->dst_y0;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     if (depth) {
         aspect = ((b->mask & MIME_GPU_CLEAR_DEPTH) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
@@ -6135,6 +6306,19 @@ static void blit(Channel *c, const MimeGpuBlit *b)
         if (!aspect)
             return;
     }
+    barrier(c);
+    if (depth && dst->samples == 1 && (src->samples > 1 || src->format != dst->format))
+        depth_blit(c, b, src, dst, aspect);
+    else
+        blit_images(c, b, src, dst, aspect);
+}
+
+static void blit_images(Channel *c, const MimeGpuBlit *b, Texture *src,
+                        Texture *dst, VkImageAspectFlags aspect)
+{
+    bool depth = !(aspect & VK_IMAGE_ASPECT_COLOR_BIT);
+    int32_t sw = b->src_x1 - b->src_x0, sh = b->src_y1 - b->src_y0;
+    int32_t dw = b->dst_x1 - b->dst_x0, dh = b->dst_y1 - b->dst_y0;
     bool same_img = src->img == dst->img;
     VkImageLayout src_layout = same_img ? VK_IMAGE_LAYOUT_GENERAL :
                                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -6169,27 +6353,23 @@ static void blit(Channel *c, const MimeGpuBlit *b)
         g_vk.fn.vkCmdCopyImage(cb, src->image, src_layout, dst->image, dst_layout, 1, &region);
     }
     else if (src->samples > 1 && dst->samples == 1 && !depth) {
-        /* resolves the entire source into an equally sized destination. */
-        int32_t w = (int32_t)(src->width < dst->width ? src->width : dst->width);
-        int32_t h = (int32_t)(src->height < dst->height ? src->height : dst->height);
-        if (src->format == dst->format) {
-            VkImageResolve region = {ss, {0, 0, 0}, ds, {0, 0, 0}, {(uint32_t)w, (uint32_t)h, 1}};
+        if (src->format == dst->format && sw == dw && sh == dh && sw > 0 && sh > 0) {
+            VkImageResolve region = {ss, {b->src_x0, b->src_y0, 0}, ds, {b->dst_x0, b->dst_y0, 0}, {(uint32_t)sw, (uint32_t)sh, 1}};
             g_vk.fn.vkCmdResolveImage(cb, src->image, src_layout, dst->image, dst_layout, 1,
                                       &region);
         }
         else {
-            /*
-             * Vulkan requires matching resolve formats; resolve to a temporary source-format image, then convert
-             * with a blit.
-             */
+            /* Vulkan resolves into the same format at the same size only. */
+            uint32_t w = MIME_MAX(src->width >> b->src.level, 1u);
+            uint32_t h = MIME_MAX(src->height >> b->src.level, 1u);
             Texture tmp;
-            if (!texture_make(&tmp, TEXTURE_2D, src->mtl_format, (uint32_t)w, (uint32_t)h, 1, 1, 1, false))
+            if (!texture_make(&tmp, TEXTURE_2D, src->mtl_format, w, h, 1, 1, 1, false))
                 return;
             transition_image(c, tmp.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                              VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                              VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
             VkImageSubresourceLayers whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            VkImageResolve region = {ss, {0, 0, 0}, whole, {0, 0, 0}, {(uint32_t)w, (uint32_t)h, 1}};
+            VkImageResolve region = {ss, {0, 0, 0}, whole, {0, 0, 0}, {w, h, 1}};
             g_vk.fn.vkCmdResolveImage(cb, src->image, src_layout, tmp.image,
                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                                       &region);
@@ -6198,11 +6378,12 @@ static void blit(Channel *c, const MimeGpuBlit *b)
             transition_image(c, tmp.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                              VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                              VK_ACCESS_2_TRANSFER_READ_BIT, false);
-            VkImageBlit copy = {whole, {{0, 0, 0}, {w, h, 1}}, ds, {{0, 0, 0}, {w, h, 1}}};
+            VkImageBlit copy = {whole, {{b->src_x0, b->src_y0, 0}, {b->src_x1, b->src_y1, 1}}, ds,
+                                {{b->dst_x0, b->dst_y0, 0}, {b->dst_x1, b->dst_y1, 1}}};
             g_vk.fn.vkCmdBlitImage(cb, tmp.image,
                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    dst->image, dst_layout, 1, &copy,
-                                   VK_FILTER_NEAREST);
+                                   b->linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
             texture_free(c, &tmp);
         }
     }
@@ -9680,6 +9861,8 @@ uint64_t mime_gpu_open(MimeVm *vm, uint64_t pa, uint64_t size, uint64_t *channel
                       sizeof(c->hdr->renderer));
     c->hdr->features = (g_storage ? MIME_GPU_FEATURE_COMPUTE : 0) | (g_clip_control ? MIME_GPU_FEATURE_CLIP_CONTROL : 0);
     c->hdr->features |= MIME_GPU_FEATURE_PIXEL_BUFFER;
+    if (g_d24)
+      c->hdr->features |= MIME_GPU_FEATURE_DEPTH24;
     if (g_clock_bits) {
       c->hdr->features |= MIME_GPU_FEATURE_TIMER;
       c->hdr->timer_mask = g_clock_mask;

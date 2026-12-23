@@ -162,6 +162,7 @@ enum {
 #define MIME_GPU_FEATURE_PIXEL_BUFFER (1ull << 44)
 #define MIME_GPU_FEATURE_PROVOKING_LAST (1ull << 45)
 #define MIME_GPU_FEATURE_TIMER (1ull << 46)
+#define MIME_GPU_FEATURE_DEPTH24 (1ull << 47) /* 251, 24 bits of depth, and 255, with stencil. */
 #define MIME_GPU_MAX_COPIES (1u << 20)
 #define MIME_GPU_MAX_XFB_BUFFERS 4
 #define MIME_GPU_MAX_VIEWPORTS 16
