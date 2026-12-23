@@ -8,14 +8,14 @@
 #include "opengl32.h"
 #include "dlist.h"
 
-BOOL gl_ff_grow(GlFixed *f);
+BOOL gl_ff_grow(GlContext *ctx);
 
 static inline void gl_ff_vertex(GlContext *ctx, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
     GlFixed *f = &ctx->ff;
     if (!f->in_begin)
         return;
-    if (f->vertex_count == f->vertex_cap && !gl_ff_grow(f))
+    if (f->vertex_count == f->vertex_cap && !gl_ff_grow(ctx))
         return;
     GlFfVertex *v = &f->vertices[f->vertex_count++];
     v->position[0] = x;
@@ -35,7 +35,7 @@ static inline void gl_ff_color(GlContext *ctx, GLfloat r, GLfloat g, GLfloat b, 
     f->current[0][1] = g;
     f->current[0][2] = b;
     f->current[0][3] = a;
-    f->varying |= 1;
+    f->varying |= f->vertex_count ? 1 : 0;
     if (f->color_material)
         gl_ff_track_color(ctx);
 }
@@ -46,7 +46,7 @@ static inline void gl_ff_normal(GlContext *ctx, GLfloat x, GLfloat y, GLfloat z)
     f->current[1][0] = x;
     f->current[1][1] = y;
     f->current[1][2] = z;
-    f->varying |= 2;
+    f->varying |= f->vertex_count ? 2 : 0;
 }
 
 /* FALSE when the unit does not exist. */
@@ -56,7 +56,7 @@ static inline BOOL gl_ff_texcoord(GlContext *ctx, GLuint unit, GLfloat s, GLfloa
     GLfloat *c;
     if (unit == 0) {
         c = f->current[2];
-        f->varying |= 4;
+        f->varying |= f->vertex_count ? 4 : 0;
     } else if (unit < FF_UNITS) {
         c = f->texcoord[unit];
     } else {

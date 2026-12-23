@@ -1,20 +1,67 @@
 /*
  * glBegin and glEnd, the fixed function client arrays and glArrayElement. vertices between glBegin and glEnd are
- * collected here and drawn at glEnd in one draw by gl_draw_immediate in draw.c.
+ * collected here and drawn at glEnd by gl_draw_immediate in draw.c, or before that when they are many.
  */
 #include "immediate.h"
 
-BOOL gl_ff_grow(GlFixed *f)
+/* How many vertices are collected before they are drawn. */
+#define PIECE (1u << 14)
+
+/* Draws the vertices so far and keeps those that the next ones need. */
+static BOOL draw_piece(GlContext *ctx)
 {
-    uint32_t cap = f->vertex_cap ? f->vertex_cap * 2 : 256;
-    if (cap < f->vertex_cap || cap > (0x40000000u / sizeof(GlFfVertex)))
-        return FALSE;
-    GlFfVertex *v = gl_realloc(f->vertices, (SIZE_T)cap * sizeof(GlFfVertex));
-    if (!v)
-        return FALSE;
-    f->vertices = v;
-    f->vertex_cap = cap;
+  GlFixed *f = &ctx->ff;
+  uint32_t count = f->vertex_count, drawn = count, keep = 0;
+  switch (f->begin_mode) {
+    case GL_POINTS:
+    case GL_LINES:
+    case GL_TRIANGLES:
+    case GL_QUADS:
+      drawn -= count % 12;
+      keep = count - drawn;
+      break;
+    case GL_LINE_STRIP:
+      keep = 1;
+      break;
+    case GL_TRIANGLE_STRIP:
+    case GL_QUAD_STRIP:
+      /* An even number keeps the winding. */
+      drawn &= ~1u;
+      keep = count - drawn + 2;
+      break;
+    case GL_TRIANGLE_FAN:
+    case GL_POLYGON:
+      keep = 1;
+      break;
+    default:
+      return FALSE;
+  }
+  if (gl_lines_wanted(ctx, f->begin_mode))
+    return FALSE;
+
+  gl_draw_vertices(ctx, f->begin_mode, f->vertices, drawn, f->varying);
+  BOOL fan = f->begin_mode == GL_TRIANGLE_FAN || f->begin_mode == GL_POLYGON;
+  memmove(f->vertices + fan, f->vertices + count - keep,
+          keep * sizeof(GlFfVertex));
+  f->vertex_count = fan + keep;
+  return TRUE;
+}
+
+BOOL gl_ff_grow(GlContext *ctx)
+{
+  GlFixed *f = &ctx->ff;
+  if (f->vertex_count >= PIECE && draw_piece(ctx))
     return TRUE;
+
+  uint32_t cap = f->vertex_cap ? f->vertex_cap * 2 : 256;
+  if (cap > 0x40000000u / sizeof(GlFfVertex))
+    return FALSE;
+  GlFfVertex *v = gl_realloc(f->vertices, (SIZE_T)cap * sizeof(GlFfVertex));
+  if (!v)
+    return FALSE;
+  f->vertices = v;
+  f->vertex_cap = cap;
+  return TRUE;
 }
 
 GLAPI void APIENTRY glBegin(GLenum mode)
