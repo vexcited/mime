@@ -2064,15 +2064,8 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
     MiUnlockAddressSpace(as);
     *base = (PVOID)va;
     *view_size = bytes;
-    if (image && !no_exec && !ext->NoNotify && PspImageNotifyRegistered()) {
-      BOOLEAN attach = process != (PEPROCESS)KiCurrentThread()->ApcStateProcess;
-      KAPC_STATE saved;
-      if (attach)
-        KeStackAttachProcess(&process->Pcb, &saved);
+    if (image && !no_exec && !ext->NoNotify && PspImageNotifyRegistered())
       PspNotifyImage(&s->FileName, process, (PVOID)va, bytes, s->File);
-      if (attach)
-        KeUnstackDetachProcess(&saved);
-    }
     if (!image)
         return STATUS_SUCCESS;
     /*

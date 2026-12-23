@@ -21,28 +21,51 @@ static inline ULONG table_index(ULONG_PTR va, int level)
     return (ULONG)((va >> (39 - 9 * level)) & 0x1FF);
 }
 
+/* returns the entry in place, another processor's when it came first. */
+static ULONG64 mi_install_table(ULONG64 *entry)
+{
+  ULONG64 pa = MmAllocatePage();
+  if (!pa)
+    return 0;
+
+  PMMPFN pfn = MiGetPfn(pa);
+  if (pfn)
+    pfn->Flags |= MM_PFN_PAGE_TABLE;
+  KiDataSyncBarrier();
+  ULONG64 nv = pa | MM_PTE_VALID | MM_PTE_TABLE;
+  ULONG64 expected = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
+  while (!(expected & MM_PTE_VALID)) {
+    if (__atomic_compare_exchange_n(entry, &expected, nv, FALSE,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return nv;
+  }
+
+  if (pfn)
+    pfn->Flags &= ~MM_PFN_PAGE_TABLE;
+  MmFreePage(pa);
+  return expected;
+}
+
 ULONG64 *MiWalk(ULONG64 *root, ULONG_PTR va, BOOLEAN create, int level)
 {
-    ULONG64 *table = root;
-    for (int l = 0; l < level; l++) {
-        ULONG64 *entry = &table[table_index(va, l)];
-        if (!(*entry & MM_PTE_VALID)) {
-            if (!create)
-                return nullptr;
-            ULONG64 pa = MmAllocatePage();
-            if (!pa)
-                return nullptr;
-            PMMPFN pfn = MiGetPfn(pa);
-            if (pfn)
-                pfn->Flags |= MM_PFN_PAGE_TABLE;
-            KiDataSyncBarrier();
-            *entry = pa | MM_PTE_VALID | MM_PTE_TABLE;
-        } else if (!(*entry & MM_PTE_TABLE)) {
-            return nullptr; /* block mapping, cannot descend. */
-        }
-        table = (ULONG64 *)HalPhysmap(*entry & MM_PTE_ADDR_MASK);
+  ULONG64 *table = root;
+
+  for (int l = 0; l < level; l++) {
+    ULONG64 *entry = &table[table_index(va, l)];
+    ULONG64 e = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
+    if (!(e & MM_PTE_VALID)) {
+      if (!create)
+        return nullptr;
+      e = mi_install_table(entry);
+      if (!e)
+        return nullptr;
     }
-    return &table[table_index(va, level)];
+    if (!MI_PTE_IS_TABLE(e, l))
+      return nullptr;
+    table = (ULONG64 *)HalPhysmap(e & MM_PTE_ADDR_MASK);
+  }
+
+  return &table[table_index(va, level)];
 }
 
 void MiRecordLeafPfn(ULONG64 pa, ULONG_PTR va, ULONG64 *pte)

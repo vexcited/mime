@@ -1,31 +1,42 @@
-/*
- * kernel pool. small allocations come from per size class slabs in physmap pages. allocations above
- * 2 KiB are whole page aligned pages, like on Windows, with their size kept in the pfn.
- */
 #include "../ntos.h"
 
-#define POOL_MAGIC 0xB39Au
+#define POOL_HDR_TYPE_FREE 0x00u
+#define POOL_HDR_TYPE_NONPAGED 0x02u
+#define POOL_HDR_TYPE_PAGED 0x03u
 
 typedef struct POOL_HEADER {
-    ULONG Tag;
-    USHORT Class;
-    USHORT Magic;
-    ULONG64 Size;
+  UCHAR PreviousSize;
+  UCHAR PoolIndex;
+  UCHAR BlockSize;
+  UCHAR PoolType;
+  ULONG PoolTag;
+  PVOID ProcessBilled;
 } POOL_HEADER;
 MIME_STATIC_ASSERT(sizeof(POOL_HEADER) == 16, "pool header");
 
 typedef struct POOL_FREE {
-    struct POOL_FREE *Next;
+  struct POOL_FREE *Next;
 } POOL_FREE;
 
-static constexpr ULONG g_class_size[] = {32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2064};
+static constexpr ULONG g_class_size[] = {
+  32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048,
+  2064,
+};
 #define POOL_CLASSES (sizeof(g_class_size) / sizeof(g_class_size[0]))
 static POOL_FREE *g_class_free[POOL_CLASSES];
-/* real locks, one a size class: a service without the kernel lock frees and allocates too. */
 static volatile LONG g_class_lock[POOL_CLASSES];
 static SIZE_T g_pool_bytes;
 
-#define POOL_CLASS_PAGED 0x8000u /* in POOL_HEADER.Class: asked as paged pool. */
+#define POOL_SLAB_WINDOW (MIME_KVA_SYSTEM + 0x6000000000ull)
+#define POOL_SLAB_MAX_PAGES (1u << 20)
+#define POOL_SLAB_RUN 4u
+
+/* class + 1 of each page, 0 for none. too large for the .data of windows. */
+static UCHAR *g_slab_class;
+static ULONG_PTR g_pool_va_base;
+static ULONG64 g_pool_va_next_page;
+
+ULONG64 MmAllocateContiguousNoZero(SIZE_T pages);
 
 /*
  * what SystemPoolTagInformation and SystemBigPoolInformation tell: the allocations and frees of each tag with the
@@ -89,27 +100,34 @@ static void ensure_win_track(void)
 {
   if (__atomic_load_n(&g_win_track, __ATOMIC_ACQUIRE))
     return;
-  SIZE_T pages = BYTES_TO_PAGES((SIZE_T)POOL_TAG_SLOTS * sizeof(WIN_POOL_TRACKER));
-  ULONG64 pa = MmAllocateContiguous(pages);
-  if (!pa)
+  SIZE_T pages =
+    BYTES_TO_PAGES((SIZE_T)POOL_TAG_SLOTS * sizeof(WIN_POOL_TRACKER));
+  WIN_POOL_TRACKER *tbl = MiAllocateSystemPages(pages, MM_KERNEL_RW, TRUE);
+  if (!tbl)
     return;
-  WIN_POOL_TRACKER *tbl = HalPhysmap(pa);
   for (ULONG i = 0; i < POOL_TAG_SLOTS; i++) {
     ULONG tag = __atomic_load_n(&g_tag_use[i].Tag, __ATOMIC_RELAXED);
     if (!tag)
       continue;
     tbl[i].Key = (LONG)tag;
-    tbl[i].NonPagedAllocs = (LONG)__atomic_load_n(&g_tag_use[i].Allocs[0], __ATOMIC_RELAXED);
-    tbl[i].NonPagedFrees = (LONG)__atomic_load_n(&g_tag_use[i].Frees[0], __ATOMIC_RELAXED);
-    tbl[i].NonPagedBytes = __atomic_load_n(&g_tag_use[i].Used[0], __ATOMIC_RELAXED);
-    tbl[i].PagedAllocs = __atomic_load_n(&g_tag_use[i].Allocs[1], __ATOMIC_RELAXED);
-    tbl[i].PagedFrees = __atomic_load_n(&g_tag_use[i].Frees[1], __ATOMIC_RELAXED);
-    tbl[i].PagedBytes = __atomic_load_n(&g_tag_use[i].Used[1], __ATOMIC_RELAXED);
+    tbl[i].NonPagedAllocs =
+      (LONG)__atomic_load_n(&g_tag_use[i].Allocs[0], __ATOMIC_RELAXED);
+    tbl[i].NonPagedFrees =
+      (LONG)__atomic_load_n(&g_tag_use[i].Frees[0], __ATOMIC_RELAXED);
+    tbl[i].NonPagedBytes =
+      __atomic_load_n(&g_tag_use[i].Used[0], __ATOMIC_RELAXED);
+    tbl[i].PagedAllocs =
+      __atomic_load_n(&g_tag_use[i].Allocs[1], __ATOMIC_RELAXED);
+    tbl[i].PagedFrees =
+      __atomic_load_n(&g_tag_use[i].Frees[1], __ATOMIC_RELAXED);
+    tbl[i].PagedBytes =
+      __atomic_load_n(&g_tag_use[i].Used[1], __ATOMIC_RELAXED);
   }
   WIN_POOL_TRACKER *expected = nullptr;
   if (!__atomic_compare_exchange_n(&g_win_track, &expected, tbl, FALSE,
-                                   __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-    MmFreeContiguous(pa, pages);
+                                   __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    MiFreeSystemPages(tbl, pages);
+  }
 }
 
 static POOL_TAG_USE *tag_use(ULONG tag, ULONG *slot_out)
@@ -204,13 +222,12 @@ static BOOLEAN big_grow(ULONG target_cap)
     return FALSE;
   SIZE_T wpages =
     BYTES_TO_PAGES((SIZE_T)target_cap * sizeof(WIN_POOL_BIG_PAGE));
-  ULONG64 wpa = MmAllocateContiguous(wpages);
-  if (!wpa) {
+  WIN_POOL_BIG_PAGE *wnext = MiAllocateSystemPages(wpages, MM_KERNEL_RW, TRUE);
+  if (!wnext) {
     MmFreeContiguous(pa, pages);
     return FALSE;
   }
   POOL_BIG_BLOCK *next = HalPhysmap(pa);
-  WIN_POOL_BIG_PAGE *wnext = HalPhysmap(wpa);
   for (ULONG i = 0; i < target_cap; i++)
     wnext[i].Va = (PVOID)1;
   POOL_BIG_BLOCK *old = nullptr;
@@ -219,7 +236,7 @@ static BOOLEAN big_grow(ULONG target_cap)
   ULONG64 state = KiAcquireRawLock(&g_big_lock);
   if (g_big_cap >= target_cap) {
     KiReleaseRawLock(&g_big_lock, state);
-    MmFreeContiguous(wpa, wpages);
+    MiFreeSystemPages(wnext, wpages);
     MmFreeContiguous(pa, pages);
     return TRUE;
   }
@@ -256,7 +273,7 @@ static BOOLEAN big_grow(ULONG target_cap)
   if (wold) {
     SIZE_T wold_pages =
       BYTES_TO_PAGES((SIZE_T)old_cap * sizeof(WIN_POOL_BIG_PAGE));
-    MmFreeContiguous(HalPhysicalOf(wold), wold_pages);
+    MiFreeSystemPages(wold, wold_pages);
   }
   return TRUE;
 }
@@ -456,192 +473,396 @@ static int class_for(SIZE_T total)
     return -1;
 }
 
-/* the pages come without the class lock held, which the page allocator never sees taken. */
+/* the class table is in place before the base that leads to it. */
+static ULONG_PTR slab_base(void)
+{
+  ULONG_PTR base = __atomic_load_n(&g_pool_va_base, __ATOMIC_ACQUIRE);
+  if (base)
+    return base;
+
+  SIZE_T pages = BYTES_TO_PAGES(POOL_SLAB_MAX_PAGES * sizeof(UCHAR));
+  ULONG64 pa = MmAllocateContiguous(pages);
+  if (!pa)
+    return 0;
+  UCHAR *table = nullptr;
+  if (!__atomic_compare_exchange_n(&g_slab_class, &table, HalPhysmap(pa),
+                                   FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    MmFreeContiguous(pa, pages);
+
+  /* one of the 128 large page slots in the first 256 MiB of the window. */
+  ULONG64 seed = HalBootInfo->boot_entropy[0] ^ HalBootInfo->boot_entropy[1] ^
+                 HalReadCounter();
+  ULONG_PTR next =
+    POOL_SLAB_WINDOW + (((seed * 0x9E3779B97F4A7C15ull) >> 57) << 21);
+  if (__atomic_compare_exchange_n(&g_pool_va_base, &base, next, FALSE,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return next;
+  return base;
+}
+
+static BOOLEAN slab_find(ULONG_PTR page_va, UCHAR *cls_out)
+{
+  ULONG_PTR base = __atomic_load_n(&g_pool_va_base, __ATOMIC_ACQUIRE);
+  if (!base || page_va < base ||
+      page_va >= base + ((ULONG_PTR)POOL_SLAB_MAX_PAGES << PAGE_SHIFT))
+    return FALSE;
+  UCHAR entry = __atomic_load_n(&g_slab_class[(page_va - base) >> PAGE_SHIFT],
+                                __ATOMIC_ACQUIRE);
+  if (!entry)
+    return FALSE;
+  *cls_out = (UCHAR)(entry - 1);
+  return TRUE;
+}
+
+static BOOLEAN slab_take_frames(ULONG64 *frames, SIZE_T pages)
+{
+  ULONG64 run = pages > 1 ? MmAllocateContiguous(pages) : 0;
+  for (SIZE_T i = 0; i < pages; i++) {
+    frames[i] = run ? run + (i << PAGE_SHIFT) : MmAllocatePage();
+    if (!frames[i]) {
+      MmFreePages(frames, (ULONG)i);
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+/* the frames come first: a refill without memory must not use up addresses. */
+static PUCHAR slab_map(int cls, SIZE_T pages)
+{
+  ULONG64 frames[POOL_SLAB_RUN];
+  ULONG_PTR base = slab_base();
+  if (!base || !slab_take_frames(frames, pages))
+    return nullptr;
+
+  ULONG64 first =
+    __atomic_fetch_add(&g_pool_va_next_page, pages, __ATOMIC_RELAXED);
+  if (first + pages > POOL_SLAB_MAX_PAGES) {
+    MmFreePages(frames, (ULONG)pages);
+    return nullptr;
+  }
+
+  ULONG_PTR va = base + (first << PAGE_SHIFT);
+  for (SIZE_T i = 0; i < pages; i++) {
+    if (!MiMapPage(MiKernelRoot(), va + (i << PAGE_SHIFT), frames[i],
+                   MM_KERNEL_RW)) {
+      while (i--)
+        MiUnmapPage(MiKernelRoot(), va + (i << PAGE_SHIFT), 0);
+      MmFreePages(frames, (ULONG)pages);
+      return nullptr;
+    }
+  }
+
+  for (SIZE_T i = 0; i < pages; i++) {
+    PMMPFN pfn = MiGetPfn(frames[i]);
+    if (pfn)
+      pfn->Flags |= MM_PFN_POOL;
+    __atomic_store_n(&g_slab_class[first + i], (UCHAR)(cls + 1),
+                     __ATOMIC_RELEASE);
+  }
+  return (PUCHAR)va;
+}
+
 static BOOLEAN refill(int cls)
 {
-    SIZE_T pages = g_class_size[cls] > 512 ? 4 : 1;
-    ULONG64 pa = MmAllocateContiguous(pages);
-    if (!pa)
-        return FALSE;
-    for (SIZE_T i = 0; i < pages; i++) {
-        PMMPFN p = MiGetPfn(pa + i * PAGE_SIZE);
-        if (p)
-            p->Flags |= MM_PFN_POOL;
+  SIZE_T pages = g_class_size[cls] > 512 ? POOL_SLAB_RUN : 1;
+  PUCHAR base = slab_map(cls, pages);
+  if (!base)
+    return FALSE;
+  ULONG slot_size = g_class_size[cls];
+  UCHAR blk_units = (UCHAR)(slot_size >> 4);
+  SIZE_T per_page = PAGE_SIZE / slot_size;
+  POOL_FREE *first = nullptr;
+  POOL_FREE *last = nullptr;
+  for (SIZE_T pg = 0; pg < pages; pg++) {
+    PUCHAR page = base + (pg << PAGE_SHIFT);
+    for (SIZE_T i = 0; i < per_page; i++) {
+      POOL_HEADER *h = (POOL_HEADER *)(page + i * slot_size);
+      h->PreviousSize = i ? blk_units : 0;
+      h->PoolIndex = 0;
+      h->BlockSize = blk_units;
+      h->PoolType = POOL_HDR_TYPE_FREE;
+      h->PoolTag = 0;
+      h->ProcessBilled = nullptr;
+      POOL_FREE *f = (POOL_FREE *)(h + 1);
+      f->Next = first;
+      if (!last)
+        last = f;
+      first = f;
     }
-    PUCHAR base = HalPhysmap(pa);
-    SIZE_T count = (pages * PAGE_SIZE) / g_class_size[cls];
-    POOL_FREE *first = nullptr, *last = (POOL_FREE *)base;
-    for (SIZE_T i = 0; i < count; i++) {
-        POOL_FREE *f = (POOL_FREE *)(base + i * g_class_size[cls]);
-        f->Next = first;
-        first = f;
+    SIZE_T rem = PAGE_SIZE - per_page * slot_size;
+    if (rem >= sizeof(POOL_HEADER)) {
+      POOL_HEADER *tail = (POOL_HEADER *)(page + per_page * slot_size);
+      tail->PreviousSize = blk_units;
+      tail->PoolIndex = 0;
+      tail->BlockSize = (UCHAR)(rem >> 4);
+      tail->PoolType = POOL_HDR_TYPE_FREE;
+      tail->PoolTag = 0;
+      tail->ProcessBilled = nullptr;
     }
-    ULONG64 state = KiAcquireRawLock(&g_class_lock[cls]);
-    last->Next = g_class_free[cls];
-    g_class_free[cls] = first;
-    KiReleaseRawLock(&g_class_lock[cls], state);
-    return TRUE;
+  }
+  ULONG64 state = KiAcquireRawLock(&g_class_lock[cls]);
+  last->Next = g_class_free[cls];
+  g_class_free[cls] = first;
+  KiReleaseRawLock(&g_class_lock[cls], state);
+  return TRUE;
 }
 
-/* above any real address space, and low enough that adding a header size cannot wrap. */
 #define POOL_MAX_REQUEST (1ull << 46)
 
-[[clang::noinline, noreturn]] __attribute__((cold)) static void bad_large_free(PVOID p, PVOID caller)
+[[clang::noinline, noreturn]] __attribute__((cold)) static void
+bad_large_free(PVOID p, PVOID caller)
 {
-    KiLogPrintf("pool: free of %p, a page aligned address that is not a large block, called from %p", p, caller);
-    KeBugCheckEx(0x000000C2, 7, (ULONG_PTR)p, (ULONG_PTR)caller, 0); /* BAD_POOL_CALLER, with the caller. */
-    __builtin_unreachable();
+  KiLogPrintf("pool: free of %p, a page aligned address that is not a large "
+              "block, called from %p",
+              p, caller);
+  KeBugCheckEx(0x000000C2, 7, (ULONG_PTR)p, (ULONG_PTR)caller, 0);
+  __builtin_unreachable();
 }
 
-[[clang::noinline, noreturn]] __attribute__((cold)) static void bad_header(PVOID p, const POOL_HEADER *h, PVOID caller)
+[[clang::noinline, noreturn]] __attribute__((cold)) static void
+bad_header(PVOID p, const POOL_HEADER *h, PVOID caller)
 {
-    KiLogPrintf("pool: free of %p with a damaged header, tag %08x, class %u, magic %04x, size %llu, called from %p", p,
-                h->Tag, h->Class, h->Magic, h->Size, caller);
-    KeBugCheckEx(0x00000019, 0x20, (ULONG_PTR)p, h->Magic, h->Class); /* BAD_POOL_HEADER. */
-    __builtin_unreachable();
+  KiLogPrintf("pool: free of %p with a damaged header, tag %08x, blk %u, "
+              "type %02x, prev %u, called from %p",
+              p, h->PoolTag, h->BlockSize, h->PoolType, h->PreviousSize,
+              caller);
+  KeBugCheckEx(0x00000019, 0x20, (ULONG_PTR)p, h->PoolType, h->BlockSize);
+  __builtin_unreachable();
 }
-
-ULONG64 MmAllocateContiguousNoZero(SIZE_T pages);
-PVOID MiAllocateSystemPages(SIZE_T pages, ULONG64 attrs, BOOLEAN zero);
 
 [[clang::always_inline]] static inline PVOID pool_alloc(SIZE_T size, ULONG tag,
                                                         BOOLEAN zero,
                                                         BOOLEAN paged,
                                                         BOOLEAN nx)
 {
-    if (size > POOL_MAX_REQUEST)
-        return nullptr;
-    if (size == 0)
-        size = 1;
-    BOOLEAN hvci = HalBootInfo && HalBootInfo->hvci_enabled;
-    BOOLEAN exec = !nx && !paged && !hvci;
-    SIZE_T total = size + sizeof(POOL_HEADER);
-    int cls = exec ? -1 : class_for(total);
-    if (cls < 0) {
-      SIZE_T pages = BYTES_TO_PAGES(size);
-      ULONG64 pa = 0;
-      PVOID va = nullptr;
-      BOOLEAN sysva = FALSE;
-      if (exec || !paged) {
-        ULONG64 attrs = exec ? MM_KERNEL_RWX : MM_KERNEL_RW;
-        va = MiAllocateSystemPages(pages, attrs, zero);
-        if (!va)
-          return nullptr;
-        sysva = TRUE;
-      }
-      else {
-        pa = zero ? MmAllocateContiguous(pages)
-                  : MmAllocateContiguousNoZero(pages);
-        if (pa) {
-          va = HalPhysmap(pa);
-        }
-        else {
-          va = MiAllocateSystemPages(pages, MM_KERNEL_RW, zero);
-          if (!va)
-            return nullptr;
-          sysva = TRUE;
-        }
-      }
-      if (!big_insert(va, size, pages, tag, paged, sysva, exec)) {
-        if (sysva)
-          MmFreeIndependentPages(va, pages * PAGE_SIZE);
-        else
-          MmFreeContiguous(pa, pages);
-        return nullptr;
-      }
-      if (sysva) {
-        for (SIZE_T i = 0; i < pages; i++) {
-          ULONG64 pte =
-            MiReadPte(MiKernelRoot(), (ULONG_PTR)va + (i << PAGE_SHIFT));
-          PMMPFN pfn = (pte & MM_PTE_VALID)
-                         ? MiGetPfn(pte & MM_PTE_ADDR_MASK)
-                         : nullptr;
-          if (pfn)
-            pfn->Flags |= MM_PFN_POOL;
-        }
-      }
-      else {
-        for (SIZE_T i = 0; i < pages; i++) {
-          PMMPFN pfn = MiGetPfn(pa + (i << PAGE_SHIFT));
-          if (pfn)
-            pfn->Flags |= MM_PFN_POOL;
-        }
-      }
-      count_alloc(tag, paged, pages * PAGE_SIZE);
-      __atomic_fetch_add(&g_pool_bytes, pages * PAGE_SIZE, __ATOMIC_RELAXED);
-      return va;
+  if (size > POOL_MAX_REQUEST)
+    return nullptr;
+  if (size == 0)
+    size = 1;
+  BOOLEAN hvci = HalBootInfo && HalBootInfo->hvci_enabled;
+  BOOLEAN exec = !nx && !paged && !hvci;
+  SIZE_T total = size + sizeof(POOL_HEADER);
+  int cls = exec ? -1 : class_for(total);
+  if (cls < 0) {
+    SIZE_T pages = BYTES_TO_PAGES(size);
+    ULONG64 attrs = exec ? MM_KERNEL_RWX : MM_KERNEL_RW;
+    PVOID va = MiAllocateSystemPages(pages, attrs, zero);
+    if (!va)
+      return nullptr;
+    if (!big_insert(va, size, pages, tag, paged, TRUE, exec)) {
+      MiFreeSystemPages(va, pages);
+      return nullptr;
     }
-    POOL_FREE *f;
-    for (;;) {
-        ULONG64 state = KiAcquireRawLock(&g_class_lock[cls]);
-        f = g_class_free[cls];
-        if (f)
-            g_class_free[cls] = f->Next;
-        KiReleaseRawLock(&g_class_lock[cls], state);
-        if (f)
-            break;
-        if (!refill(cls))
-            return nullptr;
+    for (SIZE_T i = 0; i < pages; i++) {
+      ULONG64 pte =
+        MiReadPte(MiKernelRoot(), (ULONG_PTR)va + (i << PAGE_SHIFT));
+      PMMPFN pfn =
+        (pte & MM_PTE_VALID) ? MiGetPfn(pte & MM_PTE_ADDR_MASK) : nullptr;
+      if (pfn)
+        pfn->Flags |= MM_PFN_POOL;
     }
-    __atomic_fetch_add(&g_pool_bytes, g_class_size[cls], __ATOMIC_RELAXED);
-    POOL_HEADER *h = (POOL_HEADER *)f;
-    h->Tag = tag;
-    h->Class = (USHORT)(cls | (paged ? POOL_CLASS_PAGED : 0));
-    h->Magic = POOL_MAGIC;
-    count_alloc(tag, paged, g_class_size[cls]);
-    h->Size = size;
-    PVOID body = h + 1;
-    if (zero)
-        memset(body, 0, size);
-    return body;
+    count_alloc(tag, paged, pages * PAGE_SIZE);
+    __atomic_fetch_add(&g_pool_bytes, pages * PAGE_SIZE, __ATOMIC_RELAXED);
+    return va;
+  }
+  POOL_FREE *f;
+  for (;;) {
+    ULONG64 state = KiAcquireRawLock(&g_class_lock[cls]);
+    f = g_class_free[cls];
+    if (f)
+      g_class_free[cls] = f->Next;
+    KiReleaseRawLock(&g_class_lock[cls], state);
+    if (f)
+      break;
+    if (!refill(cls))
+      return nullptr;
+  }
+  ULONG slot_size = g_class_size[cls];
+  UCHAR blk_units = (UCHAR)(slot_size >> 4);
+  __atomic_fetch_add(&g_pool_bytes, slot_size, __ATOMIC_RELAXED);
+  POOL_HEADER *h = (POOL_HEADER *)f - 1;
+  ULONG off = (ULONG)((ULONG_PTR)h & (PAGE_SIZE - 1));
+  h->PreviousSize = off ? blk_units : 0;
+  h->PoolIndex = 0;
+  h->BlockSize = blk_units;
+  h->PoolTag = tag;
+  h->ProcessBilled = nullptr;
+  __atomic_store_n(&h->PoolType,
+                   paged ? POOL_HDR_TYPE_PAGED : POOL_HDR_TYPE_NONPAGED,
+                   __ATOMIC_RELEASE);
+  count_alloc(tag, paged, slot_size);
+  f->Next = nullptr;
+  if (zero)
+    memset(f, 0, size);
+  return f;
+}
+
+static void free_big_now(PVOID address, SIZE_T pages)
+{
+  for (SIZE_T i = 0; i < pages; i++) {
+    ULONG64 pte =
+      MiReadPte(MiKernelRoot(), (ULONG_PTR)address + (i << PAGE_SHIFT));
+    PMMPFN pfn =
+      (pte & MM_PTE_VALID) ? MiGetPfn(pte & MM_PTE_ADDR_MASK) : nullptr;
+    if (pfn)
+      pfn->Flags &= ~MM_PFN_POOL;
+  }
+  MiFreeSystemPages(address, pages);
+}
+
+/*
+ * a driver may look at an object a moment after it was freed, so small runs of
+ * pages stay mapped for a while. the blocks themselves are left as they were.
+ */
+#define POOL_LATE_BLOCK_PAGES 16u
+#define POOL_LATE_ENTRIES 256u
+#define POOL_LATE_PAGES 16384u
+#define POOL_LATE_GRACE_HNS 2000000ull
+#define POOL_LATE_EXPIRE_HNS 50000000ull
+
+typedef struct POOL_LATE_FREE {
+  struct POOL_LATE_FREE *Next;
+  PVOID Address;
+  SIZE_T Pages;
+  ULONG64 FreedTimeHns;
+} POOL_LATE_FREE;
+
+static POOL_LATE_FREE *g_late_head;
+static POOL_LATE_FREE *g_late_tail;
+static ULONG g_late_count;
+static SIZE_T g_late_pages;
+static volatile LONG g_late_lock;
+
+/* the oldest block, once its time has come or too much memory waits. */
+static POOL_LATE_FREE *take_late_free(void)
+{
+  ULONG64 now = KiQueryInterruptTime();
+  ULONG64 state = KiAcquireRawLock(&g_late_lock);
+  POOL_LATE_FREE *late = g_late_head;
+  if (late) {
+    ULONG64 age = now > late->FreedTimeHns ? now - late->FreedTimeHns : 0;
+    ULONG64 least = g_late_count > POOL_LATE_ENTRIES ? POOL_LATE_GRACE_HNS
+                                                     : POOL_LATE_EXPIRE_HNS;
+    if (age >= least || g_late_pages > POOL_LATE_PAGES) {
+      g_late_head = late->Next;
+      if (!g_late_head)
+        g_late_tail = nullptr;
+      g_late_count--;
+      g_late_pages -= late->Pages;
+    }
+    else {
+      late = nullptr;
+    }
+  }
+  KiReleaseRawLock(&g_late_lock, state);
+  return late;
+}
+
+static BOOLEAN trim_late_free(void)
+{
+  POOL_LATE_FREE *late = take_late_free();
+  if (!late)
+    return FALSE;
+  free_big_now(late->Address, late->Pages);
+  ExFreePool(late);
+  return TRUE;
+}
+
+[[clang::noinline]] static BOOLEAN free_big_late(const POOL_BIG_BLOCK *blk)
+{
+  /* the interrupt time does not count from the boot yet. */
+  if (!KeBootFiletime)
+    return FALSE;
+  POOL_LATE_FREE *late =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED,
+                    sizeof(*late), KI_TAG('M', 'm', 'L', 'f'));
+  if (!late)
+    return FALSE;
+  late->Next = nullptr;
+  late->Address = blk->Address;
+  late->Pages = blk->Pages;
+  late->FreedTimeHns = KiQueryInterruptTime();
+  ULONG64 state = KiAcquireRawLock(&g_late_lock);
+  if (g_late_tail)
+    g_late_tail->Next = late;
+  else
+    g_late_head = late;
+  g_late_tail = late;
+  g_late_count++;
+  g_late_pages += late->Pages;
+  KiReleaseRawLock(&g_late_lock, state);
+  /* two for the one that came, so that a queue that grew gets short again. */
+  if (trim_late_free())
+    trim_late_free();
+  return TRUE;
+}
+
+BOOLEAN MmHasCachedBigPool(void)
+{
+  return __atomic_load_n(&g_late_count, __ATOMIC_ACQUIRE) != 0;
+}
+
+void MmTrimBigPoolCache(void)
+{
+  while (trim_late_free()) {
+  }
 }
 
 [[clang::always_inline]] static inline void pool_free(PVOID p, ULONG tag)
 {
-    if (!p)
-        return;
-    if (((ULONG_PTR)p & (PAGE_SIZE - 1)) == 0) {
-      POOL_BIG_BLOCK blk;
-      if (!big_remove(p, &blk))
-        bad_large_free(p, __builtin_return_address(0));
-      count_free(blk.Tag, blk.Paged, blk.Pages * PAGE_SIZE);
-      __atomic_fetch_sub(&g_pool_bytes, blk.Pages * PAGE_SIZE,
-                         __ATOMIC_RELAXED);
-      if (blk.SysVa) {
-        for (SIZE_T i = 0; i < blk.Pages; i++) {
-          ULONG64 pte =
-            MiReadPte(MiKernelRoot(), (ULONG_PTR)p + (i << PAGE_SHIFT));
-          PMMPFN pfn = (pte & MM_PTE_VALID)
-                         ? MiGetPfn(pte & MM_PTE_ADDR_MASK)
-                         : nullptr;
-          if (pfn)
-            pfn->Flags &= ~MM_PFN_POOL;
-        }
-        MmFreeIndependentPages(p, blk.Pages * PAGE_SIZE);
-      }
-      else {
-        ULONG64 pa = HalPhysicalOf(p);
-        for (SIZE_T i = 0; i < blk.Pages; i++) {
-          PMMPFN pfn = MiGetPfn(pa + (i << PAGE_SHIFT));
-          if (pfn)
-            pfn->Flags &= ~MM_PFN_POOL;
-        }
-        MmFreeContiguous(pa, blk.Pages);
-      }
-      return;
+  (void)tag;
+  if (!p)
+    return;
+  if (((ULONG_PTR)p & (PAGE_SIZE - 1)) == 0) {
+    POOL_BIG_BLOCK blk;
+    if (!big_remove(p, &blk))
+      bad_large_free(p, __builtin_return_address(0));
+    count_free(blk.Tag, blk.Paged, blk.Pages * PAGE_SIZE);
+    __atomic_fetch_sub(&g_pool_bytes, blk.Pages * PAGE_SIZE, __ATOMIC_RELAXED);
+    if (blk.SysVa) {
+      if (blk.Paged || blk.Pages > POOL_LATE_BLOCK_PAGES ||
+          !free_big_late(&blk))
+        free_big_now(blk.Address, blk.Pages);
     }
-    POOL_HEADER *h = (POOL_HEADER *)p - 1;
-    if (h->Magic != POOL_MAGIC || (h->Class & ~POOL_CLASS_PAGED) >= POOL_CLASSES)
-        bad_header(p, h, __builtin_return_address(0));
-    int cls = h->Class & ~POOL_CLASS_PAGED;
-    count_free(h->Tag, !!(h->Class & POOL_CLASS_PAGED), g_class_size[cls]);
-    h->Magic = 0;
-    POOL_FREE *f = (POOL_FREE *)h;
-    ULONG64 state = KiAcquireRawLock(&g_class_lock[cls]);
-    f->Next = g_class_free[cls];
-    g_class_free[cls] = f;
-    KiReleaseRawLock(&g_class_lock[cls], state);
-    __atomic_fetch_sub(&g_pool_bytes, g_class_size[cls], __ATOMIC_RELAXED);
+    else {
+      ULONG64 pa = HalPhysicalOf(p);
+      for (SIZE_T i = 0; i < blk.Pages; i++) {
+        PMMPFN pfn = MiGetPfn(pa + (i << PAGE_SHIFT));
+        if (pfn)
+          pfn->Flags &= ~MM_PFN_POOL;
+      }
+      MmFreeContiguous(pa, blk.Pages);
+    }
+    return;
+  }
+  ULONG_PTR addr = (ULONG_PTR)p;
+  ULONG_PTR page_va = addr & ~(ULONG_PTR)(PAGE_SIZE - 1);
+  ULONG off = (ULONG)(addr - page_va);
+  UCHAR cls = 0;
+  POOL_HEADER *h = (POOL_HEADER *)p - 1;
+  if (!slab_find(page_va, &cls) || cls >= POOL_CLASSES)
+    bad_header(p, h, __builtin_return_address(0));
+  ULONG slot_size = g_class_size[cls];
+  if (off < sizeof(POOL_HEADER) ||
+      ((off - sizeof(POOL_HEADER)) % slot_size) != 0 ||
+      (off - sizeof(POOL_HEADER) + slot_size) > PAGE_SIZE ||
+      h->BlockSize != (UCHAR)(slot_size >> 4)) {
+    bad_header(p, h, __builtin_return_address(0));
+  }
+  UCHAR pool_type =
+    __atomic_exchange_n(&h->PoolType, POOL_HDR_TYPE_FREE, __ATOMIC_ACQ_REL);
+  if (pool_type != POOL_HDR_TYPE_NONPAGED && pool_type != POOL_HDR_TYPE_PAGED)
+    bad_header(p, h, __builtin_return_address(0));
+  BOOLEAN paged = pool_type == POOL_HDR_TYPE_PAGED;
+  count_free(h->PoolTag, paged, slot_size);
+  h->ProcessBilled = nullptr;
+  POOL_FREE *f = (POOL_FREE *)p;
+  ULONG64 state = KiAcquireRawLock(&g_class_lock[cls]);
+  f->Next = g_class_free[cls];
+  g_class_free[cls] = f;
+  KiReleaseRawLock(&g_class_lock[cls], state);
+  __atomic_fetch_sub(&g_pool_bytes, slot_size, __ATOMIC_RELAXED);
 }
 
 static inline BOOLEAN pool_type_is_nx(POOL_TYPE type)
@@ -725,6 +946,7 @@ void MimeRtlFree(PVOID p)
 void ExInitializePool(void)
 {
   ensure_win_track();
+  slab_base();
   big_grow(POOL_BIG_INITIAL);
 }
 
@@ -753,8 +975,24 @@ SIZE_T NTAPI ExQueryPoolBlockSize(PVOID pool_block, PBOOLEAN quota_charged)
     KiReleaseRawLock(&g_big_lock, state);
     return found;
   }
+  ULONG_PTR addr = (ULONG_PTR)pool_block;
+  ULONG_PTR page_va = addr & ~(ULONG_PTR)(PAGE_SIZE - 1);
+  ULONG off = (ULONG)(addr - page_va);
+  UCHAR cls = 0;
+  if (!slab_find(page_va, &cls) || cls >= POOL_CLASSES)
+    return 0;
+  ULONG slot_size = g_class_size[cls];
+  if (off < sizeof(POOL_HEADER) ||
+      ((off - sizeof(POOL_HEADER)) % slot_size) != 0 ||
+      (off - sizeof(POOL_HEADER) + slot_size) > PAGE_SIZE) {
+    return 0;
+  }
   POOL_HEADER *h = (POOL_HEADER *)pool_block - 1;
-  if (h->Magic == POOL_MAGIC)
-    return (SIZE_T)h->Size;
-  return 0;
+  UCHAR pool_type = __atomic_load_n(&h->PoolType, __ATOMIC_ACQUIRE);
+  if (pool_type != POOL_HDR_TYPE_NONPAGED && pool_type != POOL_HDR_TYPE_PAGED) {
+    return 0;
+  }
+  if (h->BlockSize != (UCHAR)(slot_size >> 4))
+    return 0;
+  return ((SIZE_T)h->BlockSize << 4) - sizeof(POOL_HEADER);
 }

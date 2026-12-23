@@ -42,6 +42,8 @@ void MiAdoptLoadedModuleList(PLIST_ENTRY list_head, PERESOURCE resource)
 }
 
 #define MI_MAX_IMPORT_DEPTH 8
+#define IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY 0x0080
+#define LDRP_IMAGE_INTEGRITY_FORCED 0x20u
 
 static PIMAGE_NT_HEADERS64 image_headers(PVOID base)
 {
@@ -266,6 +268,9 @@ static PKLDR_DATA_TABLE_ENTRY alloc_module_entry(PVOID base, SIZE_T size,
     m->SizeOfImageNotRounded = nt->OptionalHeader.SizeOfImage;
     /* the flags of a driver a service loaded. */
     m->Flags = 0x49104000;
+    if (nt->OptionalHeader.DllCharacteristics &
+        IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY)
+        m->Flags |= LDRP_IMAGE_INTEGRITY_FORCED;
     m->LoadCount = 1;
     return m;
 }
@@ -275,8 +280,12 @@ static PKLDR_DATA_TABLE_ENTRY add_module(PVOID base, SIZE_T size, PVOID entry, P
     PKLDR_DATA_TABLE_ENTRY m = alloc_module_entry(base, size, entry, full_name);
     if (!m)
         return nullptr;
+    /* the place in the list brings the flags of its row. */
+    ULONG forced = m->Flags & LDRP_IMAGE_INTEGRITY_FORCED;
     ExAcquireFastMutex(&g_modules_lock);
-    InsertHeadList(MiPlaceLoadedModule(m), &m->InLoadOrderLinks);
+    PLIST_ENTRY place = MiPlaceLoadedModule(m);
+    m->Flags |= forced;
+    InsertHeadList(place, &m->InLoadOrderLinks);
     ExReleaseFastMutex(&g_modules_lock);
     return m;
 }
@@ -290,7 +299,7 @@ static PKLDR_DATA_TABLE_ENTRY add_backing_module(PVOID base, SIZE_T size,
     if (!m)
         return nullptr;
     if (flags)
-        m->Flags = flags;
+        m->Flags = flags | (m->Flags & LDRP_IMAGE_INTEGRITY_FORCED);
     if (load_count)
         m->LoadCount = load_count;
     ExAcquireFastMutex(&g_modules_lock);
@@ -719,6 +728,30 @@ static const char *import_host(const char *dll)
     return nullptr;
 }
 
+/*
+ * a genuine image that stands for this one keeps calls into its pages, so
+ * those stay and only the record goes.
+ */
+static void discard_export_driver(PKLDR_DATA_TABLE_ENTRY m)
+{
+  BOOLEAN shadowed = FALSE;
+  ExAcquireFastMutex(&g_modules_lock);
+  for (PLIST_ENTRY l = g_backing_modules.Flink; l != &g_backing_modules;
+       l = l->Flink) {
+    if (l == &m->InLoadOrderLinks) {
+      shadowed = TRUE;
+      break;
+    }
+  }
+  if (shadowed) {
+    RemoveEntryList(&m->InLoadOrderLinks);
+    InitializeListHead(&m->InLoadOrderLinks);
+  }
+  ExReleaseFastMutex(&g_modules_lock);
+  if (!shadowed)
+    MmUnloadSystemImage(m);
+}
+
 /* the module an import names: loaded already, or a file of System32\drivers or System32 that is loaded for it. */
 static PKLDR_DATA_TABLE_ENTRY import_module(const char *dll, ULONG depth, NTSTATUS *status)
 {
@@ -751,6 +784,7 @@ static PKLDR_DATA_TABLE_ENTRY import_module(const char *dll, ULONG depth, NTSTAT
             *status != STATUS_NO_SUCH_FILE)
             break;
     }
+    BOOLEAN loaded = NT_SUCCESS(*status);
     if (*status == STATUS_IMAGE_ALREADY_LOADED)
         *status = m ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
     if (!NT_SUCCESS(*status)) {
@@ -760,7 +794,7 @@ static PKLDR_DATA_TABLE_ENTRY import_module(const char *dll, ULONG depth, NTSTAT
     /* an export driver gets its DllInitialize with its registry path, as windows calls it. */
     NTSTATUS(NTAPI * initialize)(PUNICODE_STRING) =
         (NTSTATUS(NTAPI *)(PUNICODE_STRING))find_export_in(m, "DllInitialize", 0, FALSE, 0);
-    if (initialize) {
+    if (loaded && initialize) {
         /* MiFormDllRegistryPath of ntoskrnl: the services key and the name of the file without its extension. */
         WCHAR key[128] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
         ULONG at = (ULONG)wcslen(key);
@@ -769,7 +803,12 @@ static PKLDR_DATA_TABLE_ENTRY import_module(const char *dll, ULONG depth, NTSTAT
         key[at] = 0;
         UNICODE_STRING registry;
         RtlInitUnicodeString(&registry, key);
-        initialize(&registry);
+        *status = initialize(&registry);
+        if (!NT_SUCCESS(*status)) {
+            KiLogPrintf("DllInitialize of %s failed: %08x", dll, *status);
+            discard_export_driver(m);
+            return nullptr;
+        }
     }
     return m;
 }
@@ -1059,8 +1098,13 @@ static NTSTATUS load_image(PCUNICODE_STRING path, ULONG depth, PKLDR_DATA_TABLE_
         if (!shadowed)
             PspNotifyImage(path, nullptr, base, info.SizeOfImage, file_object);
     }
-    else
+    else {
+#ifdef __x86_64__
+        if (foreign)
+            KiForgetForeignImage(base, info.SizeOfImage);
+#endif
         free_image_pages(base, pages);
+    }
     ExFreePool(file);
     ObDereferenceObject(file_object);
     return status;
@@ -1222,6 +1266,9 @@ void MmUnloadSystemImage(PKLDR_DATA_TABLE_ENTRY m)
     MiRememberUnloadedDriver(&m->BaseDllName, m->DllBase, m->SizeOfImage);
     ExReleaseFastMutex(&g_modules_lock);
     unpin_file(m);
+#ifdef __x86_64__
+    KiForgetForeignImage(m->DllBase, m->SizeOfImage);
+#endif
     free_image_pages(m->DllBase, BYTES_TO_PAGES(m->SizeOfImage));
     m->DllBase = nullptr;
     m->SizeOfImage = 0;

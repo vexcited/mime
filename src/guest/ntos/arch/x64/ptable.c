@@ -86,6 +86,38 @@ static void mi_mark_pt_pfn(ULONG64 pa, ULONG64 entry_va, ULONG64 table_pa)
   MiSetPfnLocation(pfn, MM_PFN_LOC_ACTIVE);
 }
 
+static void mi_unmark_pt_pfn(ULONG64 pa)
+{
+  PMMPFN pfn = MiGetPfn(pa);
+  if (!pfn || !(pfn->Flags & MM_PFN_PAGE_TABLE))
+    return;
+  pfn->Flags &= ~MM_PFN_PAGE_TABLE;
+  MiResetPfnMapping(pfn, pa);
+}
+
+/* returns the entry in place, another processor's when it came first. */
+static ULONG64 mi_install_table(ULONG64 *entry, ULONG64 entry_va,
+                                ULONG64 table_pa, BOOLEAN user)
+{
+  ULONG64 pa = MmAllocatePage();
+  if (!pa)
+    return 0;
+
+  mi_mark_pt_pfn(pa, entry_va, table_pa);
+  ULONG64 nv = pa | MM_PTE_VALID | MM_PTE_RW | MM_PTE_ACCESSED |
+               (user ? MM_PTE_USER : 0);
+  ULONG64 expected = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
+  while (!(expected & MM_PTE_VALID)) {
+    if (__atomic_compare_exchange_n(entry, &expected, nv, FALSE,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return nv;
+  }
+
+  mi_unmark_pt_pfn(pa);
+  MmFreePage(pa);
+  return expected;
+}
+
 static void mi_map_pfn_range(ULONG64 start_va, ULONG64 db_phys,
                              ULONG64 db_bytes)
 {
@@ -120,6 +152,23 @@ void MiMapPfnDatabase(ULONG64 db_phys, ULONG64 ram_base, ULONG64 db_bytes)
   ULONG64 base = MiPfnDatabaseAddress();
   if (!base)
     base = MI_PFN_DATABASE_BASE;
+
+  ULONG64 low_bytes = index & ~(ULONG64)(PAGE_SIZE - 1);
+  if (low_bytes) {
+    ULONG64 zero_pa = MmAllocatePage();
+    if (zero_pa) {
+      for (ULONG64 off = 0; off < low_bytes; off += PAGE_SIZE) {
+        if (!off) {
+          MiMapPage(g_kernel_root, base, zero_pa,
+                    MM_KERNEL_RO | MM_PTE_GLOBAL);
+        }
+        else {
+          MiMapPageView(g_kernel_root, base + off, zero_pa,
+                        MM_KERNEL_RO | MM_PTE_GLOBAL);
+        }
+      }
+    }
+  }
 
   mi_map_pfn_range(base + index, db_phys, db_bytes);
   mi_mark_pt_pfn(g_kernel_root_phys, mi_pxe_base(), g_kernel_root_phys);
@@ -185,20 +234,18 @@ static ULONG64 *self_map_table(ULONG64 *table, ULONG64 table_pa, ULONG index,
                                ULONG level, ULONG_PTR target_va, BOOLEAN user)
 {
   ULONG64 *entry = &table[index];
-  if (*entry & MM_PTE_VALID) {
-    return MI_PTE_IS_TABLE(*entry, level)
-             ? (ULONG64 *)HalPhysmap(*entry & MM_PTE_ADDR_MASK)
-             : nullptr;
+  ULONG64 e = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
+  if (!(e & MM_PTE_VALID)) {
+    if (!user && level == 0)
+      return nullptr;
+    e = mi_install_table(entry, mi_level_entry_va(target_va, level), table_pa,
+                         user);
+    if (!e)
+      return nullptr;
   }
-  if (!user && level == 0)
-    return nullptr;
-  ULONG64 pa = MmAllocatePage();
-  if (!pa)
-    return nullptr;
-  mi_mark_pt_pfn(pa, mi_level_entry_va(target_va, level), table_pa);
-  *entry = pa | MM_PTE_VALID | MM_PTE_RW | MM_PTE_ACCESSED |
-           (user ? MM_PTE_USER : 0);
-  return (ULONG64 *)HalPhysmap(pa);
+  return MI_PTE_IS_TABLE(e, level)
+           ? (ULONG64 *)HalPhysmap(e & MM_PTE_ADDR_MASK)
+           : nullptr;
 }
 
 static ULONG_PTR canonical_va_from_indices(ULONG i0, ULONG i1, ULONG i2)
@@ -326,27 +373,28 @@ static inline ULONG table_index(ULONG_PTR va, int level)
 
 ULONG64 *MiWalk(ULONG64 *root, ULONG_PTR va, BOOLEAN create, int level)
 {
-    ULONG64 *table = root;
-    ULONG64 table_pa = HalPhysicalOf(root);
-    BOOLEAN user = va < 0x0000800000000000ull;
-    for (int l = 0; l < level; l++) {
-        ULONG64 *entry = &table[table_index(va, l)];
-        if (!(*entry & MM_PTE_VALID)) {
-            /* the kernel's root entries exist from boot, so every process shares them. */
-            if (!create || (!user && l == 0))
-                return nullptr;
-            ULONG64 pa = MmAllocatePage();
-            if (!pa)
-                return nullptr;
-            mi_mark_pt_pfn(pa, mi_level_entry_va(va, l), table_pa);
-            *entry = pa | MM_PTE_VALID | MM_PTE_RW | MM_PTE_ACCESSED | (user ? MM_PTE_USER : 0);
-        } else if (!MI_PTE_IS_TABLE(*entry, l)) {
-            return nullptr; /* large page, cannot descend */
-        }
-        table_pa = *entry & MM_PTE_ADDR_MASK;
-        table = (ULONG64 *)HalPhysmap(table_pa);
+  ULONG64 *table = root;
+  ULONG64 table_pa = HalPhysicalOf(root);
+  BOOLEAN user = va < 0x0000800000000000ull;
+
+  for (int l = 0; l < level; l++) {
+    ULONG64 *entry = &table[table_index(va, l)];
+    ULONG64 e = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
+    if (!(e & MM_PTE_VALID)) {
+      /* the kernel's root entries exist from boot, shared by every process. */
+      if (!create || (!user && l == 0))
+        return nullptr;
+      e = mi_install_table(entry, mi_level_entry_va(va, l), table_pa, user);
+      if (!e)
+        return nullptr;
     }
-    return &table[table_index(va, level)];
+    if (!MI_PTE_IS_TABLE(e, l))
+      return nullptr;
+    table_pa = e & MM_PTE_ADDR_MASK;
+    table = (ULONG64 *)HalPhysmap(table_pa);
+  }
+
+  return &table[table_index(va, level)];
 }
 
 static void flush_local_all(BOOLEAN global)
@@ -455,6 +503,9 @@ static void shootdown_target(BOOLEAN kernel, BOOLEAN flush_global,
       wait_mask &= wait_mask - 1;
     }
     else {
+      /* with interrupts off, two processors here would wait for each other. */
+      if (!KiInterruptsEnabled() && KeGetPcr()->FlushPending)
+        KiSettleTlbFlush();
       KiPause();
     }
   }
