@@ -981,7 +981,9 @@ GlPixelOp gl_pixel_op(uint32_t mtl, GLenum format, GLenum type);
 void gl_copy_bytes(uint8_t *dst, const uint8_t *src, SIZE_T bytes,
                    GlPixelOp op, SIZE_T uncached);
 GLenum gl_pixel_transfer_error(uint32_t mtl_format, GLenum format, GLenum type);
-void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type, const uint8_t *src, uint32_t width);
+/* with alpha the second channel of the destination takes the alpha of each pixel. */
+void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type, const uint8_t *src, uint32_t width,
+                   BOOL alpha);
 void gl_pack_row(uint32_t src_format, const uint8_t *src, GLenum format, GLenum type, uint8_t *dst, uint32_t width);
 BOOL gl_read_pixels_into(GlContext *ctx, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type,
                          void *pixels);

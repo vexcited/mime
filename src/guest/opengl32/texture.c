@@ -719,6 +719,7 @@ static void upload_pixels(GlContext *ctx, GlTexture *t, GLint level,
   uint64_t image = (uint64_t)row * rows;
   GlPixelOp op = compressed ? PIXEL_COPY :
                  gl_pixel_op(t->mtl_format, format, type);
+  BOOL alpha = t->swizzle == SWIZZLE(SW_R, SW_R, SW_R, SW_G);
 
   gl_device_lock();
   outside_pass(ctx);
@@ -762,7 +763,7 @@ static void upload_pixels(GlContext *ctx, GlTexture *t, GLint level,
           if (op != PIXEL_CONVERT)
             gl_copy_bytes(dst, at, row, op, UNCACHED_HEAP);
           else
-            gl_unpack_row(t->mtl_format, dst, format, type, at, w);
+            gl_unpack_row(t->mtl_format, dst, format, type, at, w, alpha);
         }
       }
     }

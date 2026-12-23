@@ -716,7 +716,8 @@ static void encode_client(GLenum format, GLenum type, const float c[4], uint8_t 
 
 /* ---------------------------------------------------------------- rows */
 
-void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type, const uint8_t *src, uint32_t width)
+void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type, const uint8_t *src, uint32_t width,
+                   BOOL alpha)
 {
     GlPixelOp op = gl_pixel_op(dst_format, format, type);
     if (op != PIXEL_CONVERT) {
@@ -752,6 +753,8 @@ void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type
     for (uint32_t x = 0; x < width; x++, src += sb, dst += db) {
         float c[4];
         decode(format, type, src, c);
+        if (alpha)
+            c[1] = c[3];
         encode_texel(dst_format, format, c, dst);
     }
 }

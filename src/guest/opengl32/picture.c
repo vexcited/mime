@@ -209,12 +209,12 @@ static BOOL picture_row(GLenum format, GLenum type, const uint8_t *src, uint32_t
     case GL_BGRA:
     case GL_RGB:
     case GL_BGR:
-        gl_unpack_row(MTL_RGBA8, dst, format, type, src, w);
+        gl_unpack_row(MTL_RGBA8, dst, format, type, src, w, FALSE);
         return TRUE;
     case GL_LUMINANCE:
     case GL_RED:
     case GL_ALPHA:
-        gl_unpack_row(MTL_R8, scratch, format, type, src, w);
+        gl_unpack_row(MTL_R8, scratch, format, type, src, w, FALSE);
         for (uint32_t x = 0; x < w; x++, dst += 4) {
             uint8_t v = scratch[x];
             dst[0] = format == GL_ALPHA ? 0 : v;
@@ -223,7 +223,7 @@ static BOOL picture_row(GLenum format, GLenum type, const uint8_t *src, uint32_t
         }
         return TRUE;
     case GL_LUMINANCE_ALPHA:
-        gl_unpack_row(MTL_RG8, scratch, format, type, src, w);
+        gl_unpack_row(MTL_RG8, scratch, format, type, src, w, FALSE);
         for (uint32_t x = 0; x < w; x++, dst += 4) {
             dst[0] = dst[1] = dst[2] = scratch[x * 2];
             dst[3] = scratch[x * 2 + 1];
