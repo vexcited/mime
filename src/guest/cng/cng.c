@@ -142,7 +142,7 @@ typedef struct ALG {
 typedef struct HASH {
   ULONG Magic;
   const ALG *Alg;
-  BOOLEAN Reusable;
+  BOOLEAN Reusable, Finalized;
   MimeHashCtx Ctx;
   MimeHmac *Hmac;
 } HASH;
@@ -692,7 +692,7 @@ NTSTATUS NTAPI BCryptHashData(PVOID handle, PUCHAR input, ULONG size, ULONG flag
 {
     (void)flags;
     HASH *h = hash_of(handle);
-    if (!h)
+    if (!h || h->Finalized)
         return STATUS_INVALID_HANDLE;
     if (size && !input)
         return STATUS_INVALID_PARAMETER;
@@ -708,7 +708,7 @@ NTSTATUS NTAPI BCryptFinishHash(PVOID handle, PUCHAR output, ULONG size, ULONG f
 {
     (void)flags;
     HASH *h = hash_of(handle);
-    if (!h)
+    if (!h || h->Finalized)
         return STATUS_INVALID_HANDLE;
     const MimeHashAlg *alg = h->Alg->Info->Hash;
     if (!output || size != alg->digest_size)
@@ -719,6 +719,7 @@ NTSTATUS NTAPI BCryptFinishHash(PVOID handle, PUCHAR output, ULONG size, ULONG f
         alg->final(&h->Ctx, output);
         alg->init(&h->Ctx);
     }
+    h->Finalized = !h->Reusable;
     return STATUS_SUCCESS;
 }
 
@@ -814,7 +815,8 @@ NTSTATUS NTAPI BCryptCreateMultiHash(PVOID algorithm, PVOID *handle,
   for (ULONG i = 0; i < count; i++) {
     HASH *slot = &mh->Slots[i];
     slot->Alg = a;
-    slot->Reusable = a->Reusable || (flags & BCRYPT_HASH_REUSABLE_FLAG);
+    /* a finished slot starts over, with the reusable flag or without. */
+    slot->Reusable = TRUE;
     if (a->Hmac) {
       slot->Hmac =
           ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*slot->Hmac), 'mHgC');

@@ -167,37 +167,75 @@ static SRWLOCK g_container_lock = SRWLOCK_INIT;
 
 NTSYSAPI NTSTATUS NTAPI RtlConvertSidToUnicodeString(PUNICODE_STRING out, PSID sid, BOOLEAN allocate);
 
+static DWORD profile_appdata(HANDLE token, WCHAR *base, DWORD size)
+{
+  static const WCHAR root[] = L"%systemroot%";
+  const SIZE_T skip = RTL_NUMBER_OF(root) - 1;
+  BYTE buffer[sizeof(PSID) * 2 + 68];
+  ULONG got = 0;
+  WCHAR text[96], key[200], windows[MAX_PATH];
+  UNICODE_STRING sid = {0, sizeof(text), text};
+  if (!NT_SUCCESS(NtQueryInformationToken(token, 1 /* TokenUser */, buffer,
+                                          sizeof(buffer), &got)) ||
+      !NT_SUCCESS(RtlConvertSidToUnicodeString(&sid, *(PSID *)buffer, FALSE)))
+    return 0;
+  text[sid.Length / sizeof(WCHAR)] = 0;
+  _snwprintf(key, RTL_NUMBER_OF(key),
+             L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+             L"\\ProfileList\\%ls", text);
+  key[RTL_NUMBER_OF(key) - 1] = 0;
+  DWORD bytes = size * sizeof(WCHAR);
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, key, L"ProfileImagePath",
+                   RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr, base,
+                   &bytes))
+    return 0;
+  /* stays unexpanded in an environment without SystemRoot. */
+  if (!_wcsnicmp(base, root, skip)) {
+    UINT n = GetSystemWindowsDirectoryW(windows, RTL_NUMBER_OF(windows));
+    SIZE_T length = n + wcslen(base + skip);
+    if (!n || length >= RTL_NUMBER_OF(windows) || length >= size)
+      return 0;
+    wcscat(windows, base + skip);
+    wcscpy(base, windows);
+  }
+  if (wcslen(base) + 17 >= size)
+    return 0;
+  wcscat(base, L"\\AppData\\Roaming");
+  return (DWORD)wcslen(base);
+}
+
 /*
- * the roaming application data of the user the thread acts for: an impersonated user's is in its profile, which a
- * service reaches its callers' keys through, as windows finds the folder from the token. the process's otherwise.
+ * the roaming application data of the user the thread acts for: an
+ * impersonated user's is in its profile, which a service reaches its callers'
+ * keys through, as windows finds the folder from the token. the process's
+ * otherwise, from its environment or, where that has none, from the profile
+ * of its own token.
  */
 static DWORD user_appdata(WCHAR *base, DWORD size)
 {
-    HANDLE token;
-    /* as the service where it may, else as the user it acts for, whose token a service account cannot always open. */
-    if (NT_SUCCESS(NtOpenThreadToken(NtCurrentThread(), 0x0008 /* TOKEN_QUERY */, TRUE, &token)) ||
-        NT_SUCCESS(NtOpenThreadToken(NtCurrentThread(), 0x0008 /* TOKEN_QUERY */, FALSE, &token))) {
-        BYTE buffer[sizeof(PSID) * 2 + 68];
-        ULONG got = 0;
-        WCHAR text[96], key[200];
-        UNICODE_STRING sid = {0, sizeof(text), text};
-        BOOL found = FALSE;
-        if (NT_SUCCESS(NtQueryInformationToken(token, 1 /* TokenUser */, buffer, sizeof(buffer), &got)) &&
-            NT_SUCCESS(RtlConvertSidToUnicodeString(&sid, *(PSID *)buffer, FALSE))) {
-            text[sid.Length / sizeof(WCHAR)] = 0;
-            _snwprintf(key, RTL_NUMBER_OF(key), L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\%ls", text);
-            key[RTL_NUMBER_OF(key) - 1] = 0;
-            DWORD bytes = size * sizeof(WCHAR);
-            found = !RegGetValueW(HKEY_LOCAL_MACHINE, key, L"ProfileImagePath", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
-                                  nullptr, base, &bytes);
-        }
-        NtClose(token);
-        if (found && wcslen(base) + 17 < size) {
-            wcscat(base, L"\\AppData\\Roaming");
-            return (DWORD)wcslen(base);
-        }
-    }
-    return GetEnvironmentVariableW(L"APPDATA", base, size);
+  HANDLE token;
+  /*
+   * as the service where it may, else as the user it acts for, whose token a
+   * service account cannot always open.
+   */
+  BOOL impersonated =
+    NT_SUCCESS(NtOpenThreadToken(NtCurrentThread(), TOKEN_QUERY, TRUE,
+                                 &token)) ||
+    NT_SUCCESS(NtOpenThreadToken(NtCurrentThread(), TOKEN_QUERY, FALSE,
+                                 &token));
+  DWORD length = 0;
+  if (impersonated) {
+    length = profile_appdata(token, base, size);
+    NtClose(token);
+  }
+  if (!length)
+    length = GetEnvironmentVariableW(L"APPDATA", base, size);
+  if (length || impersonated ||
+      !NT_SUCCESS(NtOpenProcessToken(NtCurrentProcess(), TOKEN_QUERY, &token)))
+    return length;
+  length = profile_appdata(token, base, size);
+  NtClose(token);
+  return length;
 }
 
 static BOOL container_dir(const PROVIDER *p, WCHAR *dir)

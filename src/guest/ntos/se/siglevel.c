@@ -1,5 +1,7 @@
 #include "ntos.h"
 #include <crypto/crypto.h>
+/* the kernel links the other parts of the library as objects, but not this. */
+#include <crypto/ec.c>
 
 #define SIGNING_FLAG_CACHE 0x4
 #define CACHE_FLAGS 0x8002
@@ -13,6 +15,8 @@
 #define CALG_SHA_256_ 0x800c
 #define CALG_SHA_384_ 0x800d
 #define CALG_SHA_512_ 0x800e
+#define ROOT_FLAGS_OTHER 0x10u /* a root that is not of microsoft. */
+#define ANY_ROOT 0xFFFFFFFFu
 #define MAX_SIGNATURE (8u << 20)
 #define CHUNK (256u << 10)
 #define FILE_READ_DATA_ 0x1
@@ -128,6 +132,17 @@ static const UCHAR OID_OIW_RSA_SHA1[] = {0x2b, 0x0e, 0x03, 0x02, 0x1d}; /* sha1W
 static const UCHAR OID_RSA_SHA256[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b};
 static const UCHAR OID_RSA_SHA384[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c};
 static const UCHAR OID_RSA_SHA512[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d};
+static const UCHAR OID_EC_KEY[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
+static const UCHAR OID_P256[] = {0x2a, 0x86, 0x48, 0xce,
+                                 0x3d, 0x03, 0x01, 0x07};
+static const UCHAR OID_P384[] = {0x2b, 0x81, 0x04, 0x00, 0x22};
+static const UCHAR OID_P521[] = {0x2b, 0x81, 0x04, 0x00, 0x23};
+static const UCHAR OID_ECDSA_SHA256[] = {0x2a, 0x86, 0x48, 0xce,
+                                         0x3d, 0x04, 0x03, 0x02};
+static const UCHAR OID_ECDSA_SHA384[] = {0x2a, 0x86, 0x48, 0xce,
+                                         0x3d, 0x04, 0x03, 0x03};
+static const UCHAR OID_ECDSA_SHA512[] = {0x2a, 0x86, 0x48, 0xce,
+                                         0x3d, 0x04, 0x03, 0x04};
 static const UCHAR OID_MESSAGE_DIGEST[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04};
 static const UCHAR OID_SIGNING_TIME[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05};
 static const UCHAR OID_PKCS9_COUNTERSIGN[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x06};
@@ -165,11 +180,14 @@ static const MimeHashAlg *hash_of(const TLV *algorithm)
     if (oid_is(&oid, OID_SHA1, sizeof(OID_SHA1)) || oid_is(&oid, OID_RSA_SHA1, sizeof(OID_RSA_SHA1)) ||
         oid_is(&oid, OID_OIW_RSA_SHA1, sizeof(OID_OIW_RSA_SHA1)))
         return &mime_sha1;
-    if (oid_is(&oid, OID_SHA256, sizeof(OID_SHA256)) || oid_is(&oid, OID_RSA_SHA256, sizeof(OID_RSA_SHA256)))
+    if (oid_is(&oid, OID_SHA256, sizeof(OID_SHA256)) || oid_is(&oid, OID_RSA_SHA256, sizeof(OID_RSA_SHA256)) ||
+        oid_is(&oid, OID_ECDSA_SHA256, sizeof(OID_ECDSA_SHA256)))
         return &mime_sha256;
-    if (oid_is(&oid, OID_SHA384, sizeof(OID_SHA384)) || oid_is(&oid, OID_RSA_SHA384, sizeof(OID_RSA_SHA384)))
+    if (oid_is(&oid, OID_SHA384, sizeof(OID_SHA384)) || oid_is(&oid, OID_RSA_SHA384, sizeof(OID_RSA_SHA384)) ||
+        oid_is(&oid, OID_ECDSA_SHA384, sizeof(OID_ECDSA_SHA384)))
         return &mime_sha384;
-    if (oid_is(&oid, OID_SHA512, sizeof(OID_SHA512)) || oid_is(&oid, OID_RSA_SHA512, sizeof(OID_RSA_SHA512)))
+    if (oid_is(&oid, OID_SHA512, sizeof(OID_SHA512)) || oid_is(&oid, OID_RSA_SHA512, sizeof(OID_RSA_SHA512)) ||
+        oid_is(&oid, OID_ECDSA_SHA512, sizeof(OID_ECDSA_SHA512)))
         return &mime_sha512;
     return nullptr;
 }
@@ -239,12 +257,92 @@ static MimeRsa *key_of(const TLV *info)
     return rsa;
 }
 
-/* a pkcs #1 v1.5 signature by a key over data. */
+/* the elliptic curve key of a subject public key info. */
+static BOOLEAN ec_key_of(const TLV *info, MimeEcKey *key)
+{
+  static const struct {
+    const UCHAR *Oid;
+    SIZE_T Size;
+    const MimeEcCurve *Curve;
+  } curves[] = {
+    {OID_P256, sizeof(OID_P256), &mime_p256},
+    {OID_P384, sizeof(OID_P384), &mime_p384},
+    {OID_P521, sizeof(OID_P521), &mime_p521},
+  };
+  DER d = der_of(info), alg;
+  TLV algorithm, oid, curve, bits;
+  if (!der_take(&d, 0x30, &algorithm) || !der_take(&d, 0x03, &bits) ||
+      bits.Length < 2 || bits.Content[0])
+    return FALSE;
+  alg = der_of(&algorithm);
+  if (!der_take(&alg, 0x06, &oid) ||
+      !oid_is(&oid, OID_EC_KEY, sizeof(OID_EC_KEY)) ||
+      !der_take(&alg, 0x06, &curve))
+    return FALSE;
+
+  memset(key, 0, sizeof(*key));
+  for (ULONG i = 0; i < RTL_NUMBER_OF(curves); i++)
+    if (oid_is(&curve, curves[i].Oid, curves[i].Size))
+      key->curve = curves[i].Curve;
+  if (!key->curve)
+    return FALSE;
+
+  /* only the uncompressed form of a point is used in certificates. */
+  SIZE_T size = mime_ec_size(key->curve);
+  if (bits.Length != 2 + 2 * size || bits.Content[1] != 0x04)
+    return FALSE;
+  memcpy(key->x, bits.Content + 2, size);
+  memcpy(key->y, bits.Content + 2 + size, size);
+  return TRUE;
+}
+
+/* a positive der integer, big endian and filled with zeros to a width. */
+static BOOLEAN der_fixed(DER *d, UCHAR *out, SIZE_T size)
+{
+  TLV t;
+  if (!der_take(d, 0x02, &t) || !t.Length || (t.Content[0] & 0x80))
+    return FALSE;
+  const UCHAR *p = t.Content;
+  SIZE_T n = t.Length;
+  while (n && !*p) {
+    p++;
+    n--;
+  }
+  if (n > size)
+    return FALSE;
+  memset(out, 0, size - n);
+  memcpy(out + size - n, p, n);
+  return TRUE;
+}
+
+static BOOLEAN verify_ecdsa(const MimeEcKey *key, const MimeHashAlg *alg,
+                            const UCHAR *data, SIZE_T size,
+                            const UCHAR *signature, SIZE_T signature_size)
+{
+  UCHAR hash[MIME_HASH_MAX_DIGEST], raw[2 * sizeof(key->x)];
+  SIZE_T width = mime_ec_size(key->curve);
+  DER d = {signature, signature_size}, parts;
+  TLV seq;
+  if (!der_take(&d, 0x30, &seq) || d.Size)
+    return FALSE;
+  parts = der_of(&seq);
+  if (!der_fixed(&parts, raw, width) ||
+      !der_fixed(&parts, raw + width, width) || parts.Size)
+    return FALSE;
+  mime_hash(alg, data, size, hash);
+  return mime_ecdsa_verify(key, hash, alg->digest_size, raw, 2 * width) ==
+         MIME_CRYPTO_OK;
+}
+
+/* a signature by a key over data, pkcs #1 v1.5 or ecdsa. */
 static BOOLEAN verify(const TLV *key_info, const TLV *algorithm, const UCHAR *data, SIZE_T size, const UCHAR *signature,
                       SIZE_T signature_size, const MimeHashAlg *alg)
 {
     if (!alg)
         alg = hash_of(algorithm);
+    MimeEcKey ec;
+    if (alg && ec_key_of(key_info, &ec))
+        return verify_ecdsa(&ec, alg, data, size, signature, signature_size);
     MimeRsa *rsa = alg ? key_of(key_info) : nullptr;
     if (!rsa)
         return FALSE;
@@ -308,18 +406,115 @@ NTSTATUS NTAPI ZwClose(HANDLE handle);
 #define CERT_CERT_PROP_ID 32
 #define KEY_READ_ 0x20019
 
-/* the roots of microsoft, by the sha-1 names their stores keep them under, with Windows ci.dll RootTable flags/policy. */
+/* the certificate of this root is in no store, code integrity holds its key. */
+static const UCHAR g_code_verification_key[] = {
+  0x30, 0x82, 0x02, 0x22, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,
+  0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00, 0x03, 0x82, 0x02, 0x0f, 0x00,
+  0x30, 0x82, 0x02, 0x0a, 0x02, 0x82, 0x02, 0x01, 0x00, 0xbd, 0x77, 0xc9,
+  0x1c, 0x7f, 0x15, 0x78, 0x38, 0xc5, 0x07, 0x43, 0x21, 0x5a, 0xfb, 0xe4,
+  0xcc, 0x3b, 0xc6, 0x55, 0x31, 0xfc, 0x21, 0x89, 0xb1, 0xbc, 0xe7, 0x01,
+  0x9c, 0xfb, 0x90, 0xbe, 0x20, 0x11, 0x55, 0x76, 0xa7, 0x4d, 0x02, 0xe7,
+  0xb2, 0xf4, 0x2e, 0x8d, 0xef, 0xb2, 0x87, 0x46, 0x56, 0xca, 0x47, 0xce,
+  0xc8, 0xc3, 0x63, 0xe3, 0x08, 0x03, 0x4b, 0x96, 0x06, 0xb9, 0x70, 0x22,
+  0x44, 0xe6, 0x4b, 0x7b, 0x44, 0x3f, 0x75, 0xb7, 0xb8, 0xa6, 0x2b, 0x91,
+  0x08, 0x41, 0xef, 0x4b, 0x07, 0x59, 0xd6, 0xa4, 0x19, 0x9d, 0xf6, 0xcb,
+  0xa4, 0xbb, 0x8e, 0x02, 0x65, 0x4d, 0xca, 0xde, 0x0f, 0xb4, 0x90, 0x22,
+  0xf1, 0xb5, 0x6b, 0x5c, 0x22, 0xf6, 0xca, 0xf9, 0x38, 0xaa, 0x28, 0x0b,
+  0x06, 0x2d, 0x3c, 0x19, 0x8d, 0xb7, 0x35, 0x5f, 0x83, 0xed, 0xdd, 0x65,
+  0x73, 0x84, 0x46, 0x92, 0x9f, 0x44, 0xe2, 0x89, 0x4a, 0x8c, 0xd5, 0x98,
+  0xa7, 0x6d, 0x3d, 0xe8, 0x19, 0xcb, 0x44, 0xad, 0x18, 0x0b, 0xea, 0x5c,
+  0x5f, 0x7c, 0x0b, 0xc3, 0x9a, 0x93, 0x68, 0x44, 0xf3, 0xb6, 0xbf, 0x97,
+  0x99, 0x30, 0x72, 0x3f, 0x28, 0x59, 0xd0, 0x70, 0xc8, 0x05, 0x57, 0x78,
+  0xf5, 0x4a, 0x82, 0x34, 0x0a, 0x24, 0xc1, 0x7a, 0xb0, 0x64, 0xa5, 0x3a,
+  0x6e, 0x12, 0xd5, 0x03, 0x61, 0x38, 0xbb, 0x0e, 0x2d, 0xfd, 0x85, 0x9c,
+  0xd6, 0x48, 0x75, 0x6a, 0x1c, 0xb2, 0xa2, 0xe8, 0x91, 0xfa, 0xb7, 0xe4,
+  0xf5, 0x3c, 0x5f, 0xfd, 0xc9, 0x40, 0xac, 0xc7, 0xa0, 0x42, 0xf5, 0x74,
+  0xd8, 0xb9, 0xdb, 0xd7, 0xfe, 0x73, 0x77, 0x1a, 0xe0, 0xc4, 0xb7, 0x09,
+  0xb1, 0x05, 0x9a, 0x6d, 0xe3, 0x5e, 0x80, 0x38, 0x75, 0x78, 0x52, 0xb6,
+  0x12, 0xd3, 0x79, 0xae, 0x43, 0xf7, 0x65, 0xa7, 0xd1, 0x16, 0x64, 0x69,
+  0x85, 0x8f, 0x78, 0x3a, 0xb8, 0x94, 0xbf, 0x45, 0x12, 0x62, 0x5a, 0x4d,
+  0x87, 0x48, 0xd6, 0xf8, 0x19, 0xbc, 0x59, 0x01, 0x06, 0xf5, 0x1a, 0xdb,
+  0x60, 0x29, 0x9f, 0x01, 0x3f, 0x6e, 0x73, 0xf9, 0xfd, 0x80, 0x45, 0xce,
+  0x95, 0xd7, 0x8a, 0xf6, 0x92, 0x0c, 0xc1, 0x73, 0x40, 0x2c, 0x6d, 0xaa,
+  0x32, 0xa6, 0xf1, 0x7f, 0x30, 0xf8, 0x90, 0xf1, 0xae, 0x45, 0x27, 0xb9,
+  0xb4, 0x0e, 0x30, 0x02, 0xbd, 0xc6, 0x0e, 0xec, 0x3c, 0x8c, 0x5b, 0xb6,
+  0x34, 0x85, 0xcf, 0x14, 0x0b, 0x0c, 0x50, 0x0d, 0xa9, 0xe2, 0x59, 0x91,
+  0x2e, 0xa8, 0x01, 0x39, 0xf4, 0x2c, 0x15, 0x63, 0x04, 0x80, 0xb8, 0x40,
+  0xdf, 0x62, 0xf7, 0xfe, 0xb7, 0x4c, 0x13, 0xa8, 0x2c, 0xa9, 0x66, 0x13,
+  0x38, 0x62, 0xfc, 0x40, 0x70, 0x62, 0x7b, 0x75, 0x77, 0xd5, 0x2b, 0x8e,
+  0x1b, 0xa5, 0x99, 0xe5, 0xb9, 0xb7, 0xc7, 0xad, 0xea, 0x01, 0xa0, 0x25,
+  0x7b, 0x58, 0x46, 0x52, 0x56, 0x54, 0xa2, 0xc9, 0x92, 0x2b, 0x58, 0x1d,
+  0x48, 0x51, 0xc0, 0x1f, 0xfe, 0x37, 0x00, 0xd1, 0xe2, 0xab, 0x10, 0xc2,
+  0xa9, 0x59, 0xe9, 0x42, 0x99, 0x6e, 0x8f, 0xb5, 0x1e, 0x47, 0x66, 0x74,
+  0x1e, 0x98, 0x76, 0x57, 0x57, 0x04, 0x5e, 0xbd, 0x2f, 0x85, 0x93, 0xd5,
+  0x0e, 0x0b, 0x9f, 0x2e, 0x7b, 0x26, 0x64, 0xa7, 0x86, 0x12, 0x09, 0x50,
+  0x63, 0xe7, 0xd1, 0xc7, 0x8e, 0x7e, 0x0e, 0x3b, 0x07, 0xe7, 0xbb, 0xe4,
+  0xcd, 0x1a, 0x40, 0xd4, 0x7a, 0xba, 0x05, 0x59, 0x4a, 0xd6, 0xd0, 0xee,
+  0xdc, 0x96, 0x5e, 0x22, 0x4a, 0x27, 0x1c, 0x45, 0xe3, 0xde, 0xda, 0xb2,
+  0xe9, 0xd3, 0x43, 0xfd, 0xe9, 0x6f, 0xc0, 0xc9, 0x7d, 0x1f, 0xfd, 0x9f,
+  0x90, 0x9c, 0x86, 0x20, 0x08, 0xcc, 0x74, 0xdc, 0x40, 0xa7, 0x29, 0xb3,
+  0xab, 0x58, 0x65, 0x6b, 0xb1, 0x02, 0x03, 0x01, 0x00, 0x01,
+};
+
+/*
+ * the roots of microsoft, by the sha-256 of their subject public key info, with
+ * the flags and the policy the root table of ci.dll gives them. ci.dll does not
+ * give files under the last three the level of microsoft.
+ */
 static const struct {
-    PCWSTR Thumb;
-    ULONG Flags;
-    ULONG RootPolicy;
+  UCHAR Key[32];
+  ULONG Flags;
+  ULONG RootPolicy;
+  UCHAR Level;
 } g_microsoft_roots[] = {
-    {L"8F43288AD272F3103B6FB1428485EA3014C0BCFE", 0x00000080, 7}, /* microsoft root certificate authority 2011. */
-    {L"3B1EFD3A66EA28B16697394703A72CA340A05BD5", 0x00000802, 6}, /* microsoft root certificate authority 2010. */
-    {L"CDD4EEAE6000AC7F40C3802C171E30148030C072", 0x00000002, 5}, /* microsoft root certificate authority. */
-    {L"A43489159A520F0D93D032CCAF37E7FE20A8B419", 0x00000002, 4}, /* microsoft root authority. */
-    {L"7F88CD7223F3C813818C994614A89C99FA3B5247", 0x00000002, 3}, /* microsoft authenticode(tm) root authority. */
-    {L"8FBE4D070EF8AB1BCCAF2A9D5CCAE7282A2C66B3", 0x00000008, 8}, /* microsoft code verification root. */
+  /* microsoft root certificate authority 2011. */
+  {{
+     0x02, 0x37, 0x6d, 0x09, 0x08, 0xac, 0x23, 0x04, 0x1c, 0xc7, 0xd6,
+     0x66, 0xd9, 0xda, 0xf1, 0x92, 0x55, 0x4f, 0x7f, 0xc3, 0x63, 0x17,
+     0xaa, 0x9c, 0xb8, 0x00, 0x90, 0x86, 0x16, 0xb2, 0x8a, 0xf8},
+   0x80, 7, LEVEL_MICROSOFT},
+  /* microsoft root certificate authority 2010. */
+  {{
+     0xc9, 0x90, 0x5b, 0x0e, 0xe0, 0x12, 0x02, 0x29, 0x3c, 0xa0, 0x26,
+     0xe6, 0x4f, 0x08, 0x41, 0x24, 0x42, 0xc5, 0x50, 0x4c, 0x06, 0xe4,
+     0x4c, 0xa7, 0xe9, 0x72, 0x6d, 0x61, 0xf2, 0x0e, 0x40, 0x89},
+   0x802, 6, LEVEL_MICROSOFT},
+  /* microsoft root certificate authority. */
+  {{
+     0xdf, 0x53, 0x0b, 0xac, 0x9f, 0xcd, 0x91, 0x4c, 0x25, 0x2c, 0x2f,
+     0xbd, 0xce, 0xdd, 0xc6, 0x18, 0x3d, 0x4a, 0xe8, 0xc6, 0x80, 0xad,
+     0x65, 0xf0, 0x3e, 0x20, 0x48, 0x61, 0xdd, 0x7b, 0x1c, 0x73},
+   0x2, 5, LEVEL_MICROSOFT},
+  /* microsoft root authority. */
+  {{
+     0x44, 0x62, 0xc1, 0x07, 0xc4, 0x85, 0xdd, 0x6a, 0x54, 0x43, 0xf5,
+     0xe7, 0xa1, 0x60, 0x44, 0x16, 0x03, 0x4a, 0x37, 0x4c, 0x3f, 0x4d,
+     0x10, 0x87, 0x5f, 0x1c, 0x37, 0x15, 0x02, 0x75, 0x63, 0xaf},
+   0x2, 4, LEVEL_MICROSOFT},
+  /* microsoft authenticode root authority. */
+  {{
+     0x85, 0xc4, 0xc9, 0xd9, 0x6a, 0xa2, 0xb0, 0x00, 0x3c, 0x7f, 0xf0,
+     0xea, 0x1e, 0xcf, 0x61, 0xc1, 0x12, 0x20, 0x54, 0x51, 0x3d, 0x7c,
+     0x8b, 0xb6, 0x63, 0x44, 0x49, 0xc9, 0xca, 0xac, 0x32, 0x8d},
+   0x2, 3, LEVEL_MICROSOFT},
+  /* microsoft code verification root. */
+  {{
+     0x29, 0x6b, 0x27, 0x40, 0x11, 0xcf, 0xcb, 0xaa, 0xf3, 0x37, 0xe9,
+     0xd7, 0x95, 0x0e, 0x25, 0x6a, 0x65, 0x1a, 0xa5, 0x07, 0x1a, 0x24,
+     0xe8, 0xa8, 0x39, 0x3e, 0x87, 0x24, 0x9b, 0x00, 0xd6, 0x2f},
+   0x8, 8, LEVEL_AUTHENTICODE},
+  /* microsoft ecc product root certificate authority 2018. */
+  {{
+     0x68, 0xde, 0xd9, 0xa2, 0x03, 0xff, 0x6e, 0x36, 0x7e, 0x12, 0xaa,
+     0x49, 0x97, 0x7c, 0xd2, 0x00, 0xf7, 0x12, 0x7a, 0x80, 0x0f, 0xaa,
+     0x6f, 0x85, 0x9f, 0x0b, 0xaf, 0xed, 0x82, 0x86, 0xa4, 0xfb},
+   0x0, 18, LEVEL_AUTHENTICODE},
+  /* microsoft identity verification root certificate authority 2020. */
+  {{
+     0xde, 0xdb, 0x13, 0xbc, 0xde, 0x23, 0x75, 0x99, 0x5a, 0x1c, 0x37,
+     0xbd, 0x68, 0xa7, 0xc4, 0xa8, 0x2a, 0xf5, 0xcb, 0xb9, 0xc4, 0xdf,
+     0x82, 0x1b, 0x62, 0xd5, 0x73, 0x30, 0x09, 0x02, 0x8f, 0x07},
+   0x8000, 22, LEVEL_AUTHENTICODE},
 };
 
 /* the encoded certificate among the serialized elements of a Blob value. */
@@ -341,6 +536,39 @@ static BOOLEAN blob_certificate(const UCHAR *blob, ULONG size, const UCHAR **cer
     return FALSE;
 }
 
+static BOOLEAN extract_cn(const TLV *name, const UCHAR **ptr, USHORT *len,
+                          UCHAR *tag);
+
+/* a certificate the code verification root of microsoft signed. */
+static BOOLEAN code_verified(const CERT *c)
+{
+  static const char root[] = "Microsoft Code Verification Root";
+  const UCHAR *name;
+  USHORT length;
+  UCHAR tag;
+  if (!extract_cn(&c->Issuer, &name, &length, &tag) ||
+      length != sizeof(root) - 1 || memcmp(name, root, length) ||
+      c->Signature.Length < 2 || c->Signature.Content[0])
+    return FALSE;
+  DER d = {g_code_verification_key, sizeof(g_code_verification_key)};
+  TLV key;
+  return der_take(&d, 0x30, &key) &&
+         verify(&key, &c->Algorithm, c->Tbs.Start, c->Tbs.Total,
+                c->Signature.Content + 1, c->Signature.Length - 1, nullptr);
+}
+
+static void copy_key(const UCHAR *key, SIZE_T size, PUCHAR *out,
+                     PULONG out_size)
+{
+  if (!out || !out_size || !size)
+    return;
+  *out = ExAllocatePool2(POOL_FLAG_PAGED, size, 'cSiC');
+  if (!*out)
+    return;
+  memcpy(*out, key, size);
+  *out_size = (ULONG)size;
+}
+
 /* the level of the root that issued the top of a chain: microsoft, another root of the machine, or none. */
 static UCHAR root_level_ex(const CERT *top, PUCHAR *root_spki, PULONG root_spki_size, PULONG out_flags,
                            PULONG out_root_policy)
@@ -350,7 +578,7 @@ static UCHAR root_level_ex(const CERT *top, PUCHAR *root_spki, PULONG root_spki_
     if (root_spki_size)
         *root_spki_size = 0;
     if (out_flags)
-        *out_flags = 0x10; /* non-Microsoft Authenticode root (MinCryptVerifyCertificateWithPolicy2). */
+        *out_flags = ROOT_FLAGS_OTHER;
     if (out_root_policy)
         *out_root_policy = 1; /* MINCRYPT_KNOWN_ROOT_NONE */
     static const PCWSTR stores[] = {L"ROOT", L"AuthRoot"};
@@ -385,28 +613,61 @@ static UCHAR root_level_ex(const CERT *top, PUCHAR *root_spki, PULONG root_spki_
                 !same(&root.Subject, &top->Issuer) || !signed_by(top, &root))
                 continue;
             level = LEVEL_AUTHENTICODE;
+            UCHAR hash[MIME_HASH_MAX_DIGEST];
+            mime_hash(&mime_sha256, root.KeyInfo.Start, root.KeyInfo.Total, hash);
             for (ULONG m = 0; m < RTL_NUMBER_OF(g_microsoft_roots); m++) {
-                if (!_wcsicmp(thumb, g_microsoft_roots[m].Thumb)) {
-                    level = LEVEL_MICROSOFT;
+                if (!memcmp(hash, g_microsoft_roots[m].Key, sizeof(g_microsoft_roots[m].Key))) {
+                    level = g_microsoft_roots[m].Level;
                     if (out_flags)
                         *out_flags = g_microsoft_roots[m].Flags;
                     if (out_root_policy)
                         *out_root_policy = g_microsoft_roots[m].RootPolicy;
                 }
             }
-            if (root_spki && root_spki_size && root.KeyInfo.Total > 0) {
-                PUCHAR copy = ExAllocatePool2(POOL_FLAG_PAGED, root.KeyInfo.Total, 'cSiC');
-                if (copy) {
-                    memcpy(copy, root.KeyInfo.Start, root.KeyInfo.Total);
-                    *root_spki = copy;
-                    *root_spki_size = (ULONG)root.KeyInfo.Total;
-                }
-            }
+            copy_key(root.KeyInfo.Start, root.KeyInfo.Total, root_spki, root_spki_size);
         }
         ZwClose(key);
     }
     ExFreePool(blob);
+    if (!level && code_verified(top)) {
+        level = LEVEL_AUTHENTICODE;
+        if (out_flags)
+            *out_flags = 0x8;
+        if (out_root_policy)
+            *out_root_policy = 8;
+        copy_key(g_code_verification_key, sizeof(g_code_verification_key), root_spki, root_spki_size);
+    }
     return level;
+}
+
+/* the cross certificate microsoft gave the root that issued a certificate. */
+static CERT *cross_certificate(CERT *certs, ULONG count, const CERT *top)
+{
+  for (ULONG i = 0; i < count; i++)
+    if (same(&certs[i].Subject, &top->Issuer) && code_verified(&certs[i]) &&
+        signed_by(top, &certs[i]))
+      return &certs[i];
+  return nullptr;
+}
+
+static BOOLEAN root_accepted(ULONG flags, ULONG roots)
+{
+  return roots == ANY_ROOT || (flags & roots) != 0;
+}
+
+/* the flags of the roots ci.dll takes for the policy a caller asks for. */
+static ULONG accepted_roots(ULONG policy_flags, UCHAR level)
+{
+  if (!(policy_flags & 7u))
+    return ANY_ROOT;
+  ULONG roots = 0x2Au;
+  if (policy_flags & 4u)
+    roots = 0x2u;
+  else if (policy_flags & 2u)
+    roots = 0x6Fu;
+  if ((policy_flags & 0x20u) || level == 2 || level == 3 || level == 7)
+    roots |= 0xA4FFu;
+  return roots;
 }
 
 /* A trusted root can terminate a chain before a cross-signed issuer. */
@@ -423,6 +684,17 @@ static UCHAR build_trusted_chain(CERT *certs, ULONG cert_count, CERT *leaf, CERT
     for (ULONG depth = 0; depth <= cert_count; depth++) {
         UCHAR level = root_level_ex(top, root_spki, root_spki_size, out_flags, out_root_policy);
         if (level) {
+            /* windows goes on to the root of microsoft when there is a way. */
+            CERT *cross = out_flags && *out_flags == ROOT_FLAGS_OTHER ? cross_certificate(certs, cert_count, top)
+                                                                      : nullptr;
+            if (cross) {
+                if (root_spki && *root_spki)
+                    ExFreePool(*root_spki);
+                level = root_level_ex(cross, root_spki, root_spki_size, out_flags, out_root_policy);
+                if (chain && n < max_chain)
+                    chain[n] = cross;
+                n++;
+            }
             if (out_chain_count)
                 *out_chain_count = n < max_chain ? n : max_chain;
             return level;
@@ -1497,9 +1769,9 @@ static NTSTATUS verify_timestamp(const TLV *uattrs, const TLV *outer_sig,
  */
 static NTSTATUS verify_authenticode_pkcs7(const UCHAR *der_bytes, ULONG der_size, const UCHAR *expected_hash,
                                           ULONG expected_hash_size, ULONG expected_alg, const IMAGE *image,
-                                          UCHAR requested_level, BOOLEAN allow_nested, PVOID signer_policy_out,
-                                          PVOID tsa_policy_out, PLARGE_INTEGER signing_time, PUCHAR out_hash,
-                                          PULONG out_hash_size, PULONG out_alg, UCHAR *out_level,
+                                          UCHAR requested_level, ULONG roots, BOOLEAN allow_nested,
+                                          PVOID signer_policy_out, PVOID tsa_policy_out, PLARGE_INTEGER signing_time,
+                                          PUCHAR out_hash, PULONG out_hash_size, PULONG out_alg, UCHAR *out_level,
                                           UCHAR out_leaf_thumb[32])
 {
     CERT *certs = ExAllocatePool2(POOL_FLAG_PAGED, 16 * sizeof(CERT), 'cSiC');
@@ -1618,7 +1890,7 @@ static NTSTATUS verify_authenticode_pkcs7(const UCHAR *der_bytes, ULONG der_size
     ULONG chain_count = 0, pi_flags = 0, root_policy = 1;
     UCHAR level = build_trusted_chain(certs, cert_count, leaf, chain, 16, &chain_count, &root_spki, &root_spki_size,
                                       &pi_flags, &root_policy);
-    if (!level)
+    if (!level || !root_accepted(pi_flags, roots))
         goto try_nested;
     if (level == LEVEL_MICROSOFT && has_usage(leaf, OID_WINDOWS_TCB, sizeof(OID_WINDOWS_TCB)))
         level = LEVEL_WINDOWS_TCB;
@@ -1670,9 +1942,9 @@ try_nested:
             DER vals = der_of(&set_t);
             while (der_take(&vals, 0x30, &nested)) {
                 NTSTATUS ns = verify_authenticode_pkcs7(nested.Start, (ULONG)nested.Total, expected_hash,
-                                                        expected_hash_size, expected_alg, image, requested_level, FALSE,
-                                                        signer_policy_out, tsa_policy_out, signing_time, out_hash,
-                                                        out_hash_size, out_alg, out_level, out_leaf_thumb);
+                                                        expected_hash_size, expected_alg, image, requested_level, roots,
+                                                        FALSE, signer_policy_out, tsa_policy_out, signing_time,
+                                                        out_hash, out_hash_size, out_alg, out_level, out_leaf_thumb);
                 if (NT_SUCCESS(ns) || ns == STATUS_BUFFER_TOO_SMALL) {
                     status = ns;
                     goto done;
@@ -1690,9 +1962,10 @@ done:
 
 static NTSTATUS verify_authenticode_blob(const UCHAR *table, ULONG table_size, const UCHAR *expected_hash,
                                          ULONG expected_hash_size, ULONG expected_alg, const IMAGE *image,
-                                         UCHAR requested_level, PVOID signer_policy_out, PVOID tsa_policy_out,
-                                         PLARGE_INTEGER signing_time, PUCHAR out_hash, PULONG out_hash_size,
-                                         PULONG out_alg, UCHAR *out_level, UCHAR out_leaf_thumb[32])
+                                         UCHAR requested_level, ULONG roots, PVOID signer_policy_out,
+                                         PVOID tsa_policy_out, PLARGE_INTEGER signing_time, PUCHAR out_hash,
+                                         PULONG out_hash_size, PULONG out_alg, UCHAR *out_level,
+                                         UCHAR out_leaf_thumb[32])
 {
     if (!table || table_size < 8)
         return STATUS_INVALID_IMAGE_HASH_;
@@ -1704,8 +1977,8 @@ static NTSTATUS verify_authenticode_blob(const UCHAR *table, ULONG table_size, c
     if (sig_len > table_size || sig_len < 8 || ctype != 2)
         return STATUS_INVALID_IMAGE_HASH_;
     return verify_authenticode_pkcs7(table + 8, sig_len - 8, expected_hash, expected_hash_size, expected_alg, image,
-                                     requested_level, TRUE, signer_policy_out, tsa_policy_out, signing_time, out_hash,
-                                     out_hash_size, out_alg, out_level, out_leaf_thumb);
+                                     requested_level, roots, TRUE, signer_policy_out, tsa_policy_out, signing_time,
+                                     out_hash, out_hash_size, out_alg, out_level, out_leaf_thumb);
 }
 
 /*
@@ -1713,7 +1986,7 @@ static NTSTATUS verify_authenticode_blob(const UCHAR *table, ULONG table_size, c
  * inside the signed CTL content. populates signer PolicyInfo, RFC 3161 TSA PolicyInfo, and SigningTime.
  */
 static NTSTATUS verify_catalog_blob(const UCHAR *der_bytes, ULONG der_size, const UCHAR *expected_hash,
-                                    ULONG expected_hash_size, ULONG match_offset, UCHAR requested_level,
+                                    ULONG expected_hash_size, ULONG match_offset, UCHAR requested_level, ULONG roots,
                                     PVOID signer_policy_out, PVOID tsa_policy_out, PLARGE_INTEGER signing_time,
                                     UCHAR *out_level, UCHAR out_leaf_thumb[32])
 {
@@ -1826,7 +2099,7 @@ static NTSTATUS verify_catalog_blob(const UCHAR *der_bytes, ULONG der_size, cons
     ULONG chain_count = 0, pi_flags = 0, root_policy = 1;
     UCHAR level = build_trusted_chain(certs, cert_count, leaf, chain, 16, &chain_count, &root_spki, &root_spki_size,
                                       &pi_flags, &root_policy);
-    if (!level)
+    if (!level || !root_accepted(pi_flags, roots))
         goto done;
     if (level == LEVEL_MICROSOFT && has_usage(leaf, OID_WINDOWS_TCB, sizeof(OID_WINDOWS_TCB)))
         level = LEVEL_WINDOWS_TCB;
@@ -2065,7 +2338,7 @@ cleanup:
 }
 
 static NTSTATUS lookup_hash_in_catalogs_once(const UCHAR *hash, ULONG hash_size, BOOLEAN reload,
-                                             UCHAR requested_level, PVOID signer_policy_out,
+                                             UCHAR requested_level, ULONG roots, PVOID signer_policy_out,
                                              PUNICODE_STRING catalog_name_out, PLARGE_INTEGER signing_time,
                                              PVOID tsa_policy_out, UCHAR *out_level, UCHAR out_leaf_thumb[32])
 {
@@ -2126,8 +2399,9 @@ static NTSTATUS lookup_hash_in_catalogs_once(const UCHAR *hash, ULONG hash_size,
             if (buf) {
                 if (NT_SUCCESS(read_at(fh, 0, buf, fsz)) && off + 2 + hash_size <= fsz && buf[off] == 0x04 &&
                     buf[off + 1] == (UCHAR)hash_size && !memcmp(buf + off + 2, hash, hash_size)) {
-                    status = verify_catalog_blob(buf, fsz, hash, hash_size, off, requested_level, signer_policy_out,
-                                                 tsa_policy_out, signing_time, out_level, out_leaf_thumb);
+                    status = verify_catalog_blob(buf, fsz, hash, hash_size, off, requested_level, roots,
+                                                 signer_policy_out, tsa_policy_out, signing_time, out_level,
+                                                 out_leaf_thumb);
                     if (NT_SUCCESS(status) && catalog_name_out)
                         RtlDuplicateUnicodeString(0, &fpath, catalog_name_out);
                 }
@@ -2143,30 +2417,31 @@ static NTSTATUS lookup_hash_in_catalogs_once(const UCHAR *hash, ULONG hash_size,
 }
 
 static NTSTATUS lookup_hash_in_catalogs(const UCHAR *hash, ULONG hash_size, BOOLEAN reload, UCHAR requested_level,
-                                        PVOID signer_policy_out, PUNICODE_STRING catalog_name_out,
+                                        ULONG roots, PVOID signer_policy_out, PUNICODE_STRING catalog_name_out,
                                         PLARGE_INTEGER signing_time, PVOID tsa_policy_out, UCHAR *out_level,
                                         UCHAR out_leaf_thumb[32])
 {
-    return lookup_hash_in_catalogs_once(hash, hash_size, reload, requested_level, signer_policy_out, catalog_name_out,
-                                         signing_time, tsa_policy_out, out_level, out_leaf_thumb);
+    return lookup_hash_in_catalogs_once(hash, hash_size, reload, requested_level, roots, signer_policy_out,
+                                         catalog_name_out, signing_time, tsa_policy_out, out_level, out_leaf_thumb);
 }
 
 NTSTATUS NTAPI SeCiVerifyHashInCatalog(PVOID hash, SIZE_T hash_size, ULONG algorithm, BOOLEAN reload, ULONG flags,
-                                       ULONG policy_flags, PVOID signer_policy_out, PUNICODE_STRING catalog_name_out,
+                                       ULONG roots, PVOID signer_policy_out, PUNICODE_STRING catalog_name_out,
                                        PLARGE_INTEGER signing_time, PVOID tsa_policy_out)
 {
     (void)algorithm;
     (void)flags;
-    (void)policy_flags;
+    /* ci.dll finds files in catalogs by their sha-1 or sha-256 only. */
     if (!hash || (hash_size != 20 && hash_size != 32))
-        return STATUS_NOT_FOUND;
+        return STATUS_INVALID_IMAGE_HASH_;
     PKTHREAD thread = KiCurrentThread();
     KPROCESSOR_MODE old_mode = thread->PreviousMode;
     thread->PreviousMode = KernelMode;
-    NTSTATUS status = lookup_hash_in_catalogs((const UCHAR *)hash, (ULONG)hash_size, reload, 0, signer_policy_out,
-                                              catalog_name_out, signing_time, tsa_policy_out, nullptr, nullptr);
+    NTSTATUS status = lookup_hash_in_catalogs((const UCHAR *)hash, (ULONG)hash_size, reload, 0, roots,
+                                              signer_policy_out, catalog_name_out, signing_time, tsa_policy_out,
+                                              nullptr, nullptr);
     thread->PreviousMode = old_mode;
-    return status;
+    return status == STATUS_NOT_FOUND ? STATUS_INVALID_IMAGE_HASH_ : status;
 }
 
 NTSTATUS NTAPI SeCiCheckSignedFile(PVOID hash, SIZE_T hash_size, ULONG algorithm, PVOID certificate, ULONG cert_size,
@@ -2178,9 +2453,9 @@ NTSTATUS NTAPI SeCiCheckSignedFile(PVOID hash, SIZE_T hash_size, ULONG algorithm
     KPROCESSOR_MODE old_mode = thread->PreviousMode;
     thread->PreviousMode = KernelMode;
     NTSTATUS status = verify_authenticode_blob((const UCHAR *)certificate, cert_size, (const UCHAR *)hash,
-                                               (ULONG)hash_size, algorithm, nullptr, 0, signer_policy_out,
-                                               tsa_policy_out, signing_time, nullptr, nullptr, nullptr, nullptr,
-                                               nullptr);
+                                               (ULONG)hash_size, algorithm, nullptr, 0, ANY_ROOT,
+                                               signer_policy_out, tsa_policy_out, signing_time, nullptr, nullptr,
+                                               nullptr, nullptr, nullptr);
     thread->PreviousMode = old_mode;
     return status;
 }
@@ -2361,6 +2636,7 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
       if (!NT_SUCCESS(status))
         goto done;
     }
+    ULONG roots = accepted_roots(policy_flags, requested_level);
     UCHAR level = 0;
     UCHAR sig_type = 0;
     status = STATUS_INVALID_IMAGE_HASH_;
@@ -2374,7 +2650,7 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
       }
       if (NT_SUCCESS(read_at(m.File, m.SignatureAt, table, m.SignatureSize))) {
         status = verify_authenticode_blob(
-            table, m.SignatureSize, nullptr, 0, 0, &m, requested_level,
+            table, m.SignatureSize, nullptr, 0, 0, &m, requested_level, roots,
             signer_policy_out, tsa_policy_out, signing_time, thumbprint,
             thumbprint_size, thumbprint_algorithm, &level, st.Thumbprint);
         if (NT_SUCCESS(status))
@@ -2390,8 +2666,8 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
           continue;
         status = lookup_hash_in_catalogs(
             img_hash, (ULONG)algs[a]->digest_size, FALSE, requested_level,
-            signer_policy_out, nullptr, signing_time, tsa_policy_out, &level,
-            st.Thumbprint);
+            roots, signer_policy_out, nullptr, signing_time, tsa_policy_out,
+            &level, st.Thumbprint);
         if (NT_SUCCESS(status)) {
           sig_type = level >= LEVEL_WINDOWS ? 7 : 3;
           if (thumbprint_algorithm)
@@ -2429,6 +2705,36 @@ done:
         ((policy_flags & 1u) || requested_level != 0))
       SeNotifyImageVerificationBlockInfo(file, status);
     return status;
+}
+
+BOOLEAN SeCiComputePeHash(PFILE_OBJECT file, PUCHAR hash_out, PULONG hash_len,
+                          PULONG hash_alg)
+{
+  if (!file || !hash_out || !hash_len || *hash_len < mime_sha256.digest_size)
+    return FALSE;
+  HANDLE h = nullptr;
+  if (!NT_SUCCESS(ObOpenObjectByPointer(file, OBJ_KERNEL_HANDLE, nullptr, 0,
+                                        IoFileObjectTypeObject, KernelMode,
+                                        &h))) {
+    return FALSE;
+  }
+  PKTHREAD thread = KiCurrentThread();
+  KPROCESSOR_MODE old_mode = thread->PreviousMode;
+  thread->PreviousMode = KernelMode;
+  BOOLEAN ok = FALSE;
+  SIGNING_ENTRY st = {};
+  if (NT_SUCCESS(file_state(h, &st))) {
+    IMAGE m = {h, st.Size.QuadPart};
+    if (image_layout(&m) && image_hash(&m, &mime_sha256, hash_out)) {
+      *hash_len = (ULONG)mime_sha256.digest_size;
+      if (hash_alg)
+        *hash_alg = calg_of(&mime_sha256);
+      ok = TRUE;
+    }
+  }
+  thread->PreviousMode = old_mode;
+  ZwClose(h);
+  return ok;
 }
 
 BOOLEAN SeGetFileSignatureInfo(PFILE_OBJECT file, PUCHAR level_out,

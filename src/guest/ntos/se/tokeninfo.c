@@ -501,6 +501,18 @@ static UCHAR (*g_lowbox_sids)[SEP_SID_MAX];
 static ULONG g_lowbox_count;
 static const UCHAR g_zero_pad[256];
 
+static NTSTATUS clear_rest(PVOID info, SIZE_T at, SIZE_T length)
+{
+  NTSTATUS status = STATUS_SUCCESS;
+  while (at < length && NT_SUCCESS(status)) {
+    SIZE_T chunk = length - at < sizeof(g_zero_pad) ? length - at
+                                                    : sizeof(g_zero_pad);
+    status = write_caller((PUCHAR)info + at, g_zero_pad, chunk);
+    at += chunk;
+  }
+  return status;
+}
+
 static ULONG lowbox_number(const UCHAR *package)
 {
   if (!g_lowbox_sids) {
@@ -1474,12 +1486,7 @@ NTSTATUS NTAPI NtQueryInformationToken(HANDLE handle, ULONG klass, PVOID info, U
         status = write_caller(
           info, buffer, measure.Written ? measure.Written : measure.Size);
         if (NT_SUCCESS(status) && klass == TokenSecurityAttributes) {
-          for (ULONG at = measure.Size; at < length && NT_SUCCESS(status);
-               at += sizeof(g_zero_pad)) {
-            ULONG chunk = length - at < sizeof(g_zero_pad) ? length - at
-                                                           : sizeof(g_zero_pad);
-            status = write_caller((PUCHAR)info + at, g_zero_pad, chunk);
-          }
+          status = clear_rest(info, measure.Size, length);
         }
         break;
       }
@@ -1579,12 +1586,8 @@ NTSTATUS NTAPI NtQuerySecurityAttributesToken(HANDLE handle, PUNICODE_STRING nam
             out_write(&o, value, values, sizeof(values));
         }
         status = write_caller(info, buffer, (SIZE_T)size);
-        for (ULONG at = (ULONG)size; at < length && NT_SUCCESS(status);
-             at += sizeof(g_zero_pad)) {
-          ULONG chunk = length - at < sizeof(g_zero_pad) ? length - at
-                                                         : sizeof(g_zero_pad);
-          status = write_caller((PUCHAR)info + at, g_zero_pad, chunk);
-        }
+        if (NT_SUCCESS(status))
+          status = clear_rest(info, (SIZE_T)size, length);
         ExFreePool(buffer);
     }
     ObDereferenceObject(token);
@@ -3021,12 +3024,8 @@ static NTSTATUS query_sec_attrs_with_extra(PTOKEN token, PUNICODE_STRING names,
           out_one_attr(&fill, arr + 0x28 * (total_pu + i), &matched.Items[i]);
       }
       status = write_caller(info, buf, measure.Size);
-      for (ULONG at = measure.Size; at < length && NT_SUCCESS(status);
-           at += sizeof(g_zero_pad)) {
-        ULONG chunk = length - at < sizeof(g_zero_pad) ? length - at
-                                                       : sizeof(g_zero_pad);
-        status = write_caller((PUCHAR)info + at, g_zero_pad, chunk);
-      }
+      if (NT_SUCCESS(status))
+        status = clear_rest(info, measure.Size, length);
       ExFreePool(buf);
     }
   }
