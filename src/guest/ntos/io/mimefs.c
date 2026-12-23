@@ -514,10 +514,166 @@ static void rom_timestamps(const char *path, ULONG64 size, ULONG64 *created,
                : base;
 }
 
+static BOOLEAN gpu_vendor_present(ULONG vendor)
+{
+  if (!HalBootInfo) {
+    return FALSE;
+  }
+  ULONG n = HalBootInfo->gpu_count;
+  if (n > MIME_BOOT_GPUS) {
+    n = MIME_BOOT_GPUS;
+  }
+  for (ULONG i = 0; i < n; i++) {
+    if (HalBootInfo->gpus[i].vendor == vendor) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static BOOLEAN vulkan_icd_override(const char *path, const char **out,
+                                   ULONG *len)
+{
+  static const char nv64[] =
+    "{\n"
+    "    \"file_format_version\": \"1.0.0\",\n"
+    "    \"ICD\": {\n"
+    "        \"library_path\": \".\\\\nvoglv64.dll\",\n"
+    "        \"api_version\": \"1.4.0\"\n"
+    "    }\n"
+    "}\n";
+  static const char nv32[] =
+    "{\n"
+    "    \"file_format_version\": \"1.0.0\",\n"
+    "    \"ICD\": {\n"
+    "        \"library_path\": \".\\\\nvoglv32.dll\",\n"
+    "        \"api_version\": \"1.4.0\"\n"
+    "    }\n"
+    "}\n";
+  static const char amd64[] =
+    "{\n"
+    "    \"file_format_version\": \"1.0.0\",\n"
+    "    \"ICD\": {\n"
+    "        \"library_path\": \".\\\\amdvlk64.dll\",\n"
+    "        \"api_version\": \"1.4.0\"\n"
+    "    }\n"
+    "}\n";
+  static const char amd32[] =
+    "{\n"
+    "    \"file_format_version\": \"1.0.0\",\n"
+    "    \"ICD\": {\n"
+    "        \"library_path\": \".\\\\amdvlk32.dll\",\n"
+    "        \"api_version\": \"1.4.0\"\n"
+    "    }\n"
+    "}\n";
+  static const char intel64[] =
+    "{\n"
+    "    \"file_format_version\": \"1.0.0\",\n"
+    "    \"ICD\": {\n"
+    "        \"library_path\": \".\\\\igvk64.dll\",\n"
+    "        \"api_version\": \"1.4.0\"\n"
+    "    }\n"
+    "}\n";
+  static const char intel32[] =
+    "{\n"
+    "    \"file_format_version\": \"1.0.0\",\n"
+    "    \"ICD\": {\n"
+    "        \"library_path\": \".\\\\igvk32.dll\",\n"
+    "        \"api_version\": \"1.4.0\"\n"
+    "    }\n"
+    "}\n";
+  if (!path) {
+    return FALSE;
+  }
+  const char *pick = nullptr;
+  if (!_stricmp(path, "\\Windows\\System32\\nv-vk64.json")) {
+    pick = nv64;
+  }
+  else if (!_stricmp(path, "\\Windows\\SysWOW64\\nv-vk32.json")) {
+    pick = nv32;
+  }
+  else if (!_stricmp(path, "\\Windows\\System32\\amd-vulkan64.json")) {
+    pick = amd64;
+  }
+  else if (!_stricmp(path, "\\Windows\\SysWOW64\\amd-vulkan32.json")) {
+    pick = amd32;
+  }
+  else if (!_stricmp(path, "\\Windows\\System32\\igvk64.json")) {
+    pick = intel64;
+  }
+  else if (!_stricmp(path, "\\Windows\\SysWOW64\\igvk32.json")) {
+    pick = intel32;
+  }
+  else if (!_stricmp(path, "\\Windows\\System32\\vulkan-icd.json") ||
+           !_stricmp(path, "\\Windows\\SysWOW64\\vulkan-icd.json")) {
+    BOOLEAN wow = !_strnicmp(path, "\\Windows\\SysWOW64\\", 18);
+    if (gpu_vendor_present(0x10DEu)) {
+      pick = wow ? nv32 : nv64;
+    }
+    else if (gpu_vendor_present(0x1002u)) {
+      pick = wow ? amd32 : amd64;
+    }
+    else if (gpu_vendor_present(0x8086u)) {
+      pick = wow ? intel32 : intel64;
+    }
+  }
+  if (!pick) {
+    return FALSE;
+  }
+  if (out) {
+    *out = pick;
+  }
+  if (len) {
+    *len = (ULONG)strlen(pick);
+  }
+  return TRUE;
+}
+
+static const MimeRomEntry *vulkan_icd_dll_alias(PCWSTR path, ULONG chars,
+                                                PCWSTR *alias)
+{
+  static const struct {
+    PCWSTR path;
+    ULONG vendor;
+    BOOLEAN wow;
+  } aliases[] = {
+    {L"\\Windows\\System32\\nvoglv64.dll", 0x10DEu, FALSE},
+    {L"\\Windows\\SysWOW64\\nvoglv32.dll", 0x10DEu, TRUE},
+    {L"\\Windows\\System32\\amdvlk64.dll", 0x1002u, FALSE},
+    {L"\\Windows\\SysWOW64\\amdvlk32.dll", 0x1002u, TRUE},
+    {L"\\Windows\\System32\\igvk64.dll", 0x8086u, FALSE},
+    {L"\\Windows\\SysWOW64\\igvk32.dll", 0x8086u, TRUE},
+  };
+  static const WCHAR vk64[] = L"\\Windows\\System32\\vulkan-1.dll";
+  static const WCHAR vk32[] = L"\\Windows\\SysWOW64\\vulkan-1.dll";
+  for (ULONG i = 0; i < RTL_NUMBER_OF(aliases); i++) {
+    ULONG n = (ULONG)wcslen(aliases[i].path);
+    if (chars == n && !_wcsnicmp(path, aliases[i].path, n) &&
+        gpu_vendor_present(aliases[i].vendor)) {
+      if (alias) {
+        *alias = aliases[i].path;
+      }
+      return aliases[i].wow
+        ? HalRomFind(vk32, RTL_NUMBER_OF(vk32) - 1)
+        : HalRomFind(vk64, RTL_NUMBER_OF(vk64) - 1);
+    }
+  }
+  return nullptr;
+}
+
+static ULONG64 rom_shown_size(const MimeRomEntry *rom)
+{
+  ULONG icd_len = 0;
+  if (vulkan_icd_override(rom->path, nullptr, &icd_len)) {
+    return icd_len;
+  }
+  return rom->genuine ? rom->genuine_size : rom->size;
+}
+
 static void rom_info(const MimeRomEntry *rom, MimeFsInfo *info)
 {
   memset(info, 0, sizeof(*info));
-  info->size = rom->genuine ? rom->genuine_size : rom->size;
+  info->size = rom_shown_size(rom);
   info->allocation_size = (info->size + PAGE_SIZE - 1) & ~(ULONG64)(PAGE_SIZE - 1);
   ULONG64 created = 0, written = 0;
   rom_timestamps(rom->path, info->size, &created, &written);
@@ -1273,7 +1429,7 @@ BOOLEAN IoGetFileWindowEx(PFILE_OBJECT file, BOOLEAN writable, ULONG64 minimum_s
         return FALSE;
     MIMEFS_FCB *fcb = file->FsContext;
     if (fcb->Rom) {
-        if (writable)
+        if (writable || vulkan_icd_override(fcb->Rom->path, nullptr, nullptr))
             return FALSE;
         /* a data section of a file of the manifest maps microsoft's copy. */
         if (fcb->Rom->genuine) {
@@ -1833,6 +1989,9 @@ static NTSTATUS NTAPI mimefs_create(PDEVICE_OBJECT device, PIRP irp)
             0);
         }
         const MimeRomEntry *rom = HalRomFind(file->FileName.Buffer, chars);
+        if (!rom) {
+          rom = vulkan_icd_dll_alias(file->FileName.Buffer, chars, nullptr);
+        }
         if (rom) {
             ExFreePool(req);
             return create_rom(irp, file, rom, access, options, disposition, security, check);
@@ -2475,6 +2634,408 @@ static void extra_drive_guid(const MIMEFS_VOLUME *vol, UCHAR out[16])
   memcpy(out, &g, 16);
 }
 
+static ULONG64 ntfs_mft_lcn(ULONG64 total_clusters)
+{
+  ULONG64 mft_lcn = total_clusters > 0x200000ull
+    ? 786432ull
+    : total_clusters / 4ull;
+  if (mft_lcn < 4ull) {
+    mft_lcn = 4ull;
+  }
+  return mft_lcn;
+}
+
+static ULONG64 ntfs_mft_valid_len(ULONG64 total_clusters, ULONG bpc)
+{
+  ULONG64 mft_valid = 256ull * 1024ull * 1024ull;
+  ULONG64 cap = (total_clusters * bpc) / 16ull;
+  if (mft_valid > cap) {
+    mft_valid = cap & ~4095ull;
+  }
+  if (mft_valid < 16384ull) {
+    mft_valid = 16384ull;
+  }
+  return mft_valid;
+}
+
+#define NTFS_UPCASE_LCN 6ull
+#define NTFS_UPCASE_END (NTFS_UPCASE_LCN + 32ull)
+
+static ULONG64 ntfs_mft_bitmap_bytes(ULONG64 mft_valid)
+{
+  return (mft_valid / 1024ull + 63ull) / 64ull * 8ull;
+}
+
+/* right before the mft, or on a tiny volume in the cluster after $MFTMirr. */
+static ULONG64 ntfs_mft_bitmap_lcn(ULONG64 mft_lcn, ULONG64 mft_valid)
+{
+  ULONG64 clusters = (ntfs_mft_bitmap_bytes(mft_valid) + 4095ull) / 4096ull;
+  return mft_lcn >= NTFS_UPCASE_END + clusters ? mft_lcn - clusters : 3ull;
+}
+
+typedef struct NTFS_GEOMETRY {
+  ULONG64 StartLba;
+  ULONG64 PartSectors;
+  ULONG64 TotalSectors;
+  ULONG64 TotalClusters;
+  ULONG64 MftLcn;
+  ULONG64 Mft2Lcn;
+  ULONG64 MftValidLen;
+} NTFS_GEOMETRY;
+
+static void ntfs_geometry_from_sectors(
+  ULONG64 start_lba, ULONG64 part_sectors, NTFS_GEOMETRY *out)
+{
+  ULONG64 total_sec = part_sectors > 1ull ? part_sectors - 1ull : 0ull;
+  ULONG64 clusters = total_sec / 8ull;
+  out->StartLba = start_lba;
+  out->PartSectors = part_sectors;
+  out->TotalSectors = total_sec;
+  out->TotalClusters = clusters;
+  out->MftLcn = ntfs_mft_lcn(clusters);
+  out->Mft2Lcn = 2ull;
+  out->MftValidLen = ntfs_mft_valid_len(clusters, 4096u);
+}
+
+static NTSTATUS ntfs_partition_geometry(
+  MIMEFS_VOLUME *vol, NTFS_GEOMETRY *out)
+{
+  ULONGLONG bytes = 0;
+  NTSTATUS st = disk_total_bytes(vol, &bytes);
+  if (!NT_SUCCESS(st)) {
+    return st;
+  }
+  ULONG64 total = bytes / 512ull;
+  ULONG64 last = total > GPT_FIRST + 1ull
+    ? total - GPT_FIRST
+    : GPT_FIRST + 1ull;
+  ULONG64 start = vol->HostVolume >= MIME_FS_VOLUME_DRIVE ? 2048ull : 411648ull;
+  ULONG64 sectors = last > start ? last - start + 1ull : 0ull;
+  ntfs_geometry_from_sectors(start, sectors, out);
+  return STATUS_SUCCESS;
+}
+
+static ULONG ntfs_signed_bytes(ULONG64 v)
+{
+  ULONG n = 1;
+  while (n < 8u && (v >> (n * 8u - 1u)) != 0ull) {
+    n++;
+  }
+  return n;
+}
+
+static ULONG ntfs_add_res_attr(
+  UCHAR *rec, ULONG pos, ULONG type, USHORT attr_id, UCHAR indexed,
+  const WCHAR *name, ULONG name_chars, const void *val, ULONG val_len)
+{
+  ULONG name_bytes = name_chars * 2u;
+  ULONG val_off = 24u + name_bytes;
+  ULONG total = (val_off + val_len + 7u) & ~7u;
+  UCHAR *a = rec + pos;
+  put32(a + 0, type);
+  put32(a + 4, total);
+  a[8] = 0;
+  a[9] = (UCHAR)name_chars;
+  put16(a + 10, 24u);
+  put16(a + 12, 0u);
+  put16(a + 14, attr_id);
+  put32(a + 16, val_len);
+  put16(a + 20, (USHORT)val_off);
+  a[22] = indexed;
+  a[23] = 0;
+  if (name_chars) {
+    memcpy(a + 24, name, name_bytes);
+  }
+  if (val_len) {
+    memcpy(a + val_off, val, val_len);
+  }
+  return pos + total;
+}
+
+static ULONG ntfs_add_nonres_attr(
+  UCHAR *rec, ULONG pos, ULONG type, USHORT attr_id, ULONG64 start_lcn,
+  ULONG64 clusters, ULONG64 real_size)
+{
+  if (!clusters) {
+    clusters = 1ull;
+  }
+  ULONG len_n = ntfs_signed_bytes(clusters);
+  ULONG off_n = ntfs_signed_bytes(start_lcn);
+  ULONG run_bytes = 1u + len_n + off_n + 1u;
+  ULONG total = (64u + run_bytes + 7u) & ~7u;
+  UCHAR *a = rec + pos;
+  put32(a + 0, type);
+  put32(a + 4, total);
+  a[8] = 1u;
+  a[9] = 0u;
+  put16(a + 10, 64u);
+  put16(a + 12, 0u);
+  put16(a + 14, attr_id);
+  put64(a + 16, 0ull);
+  put64(a + 24, clusters - 1ull);
+  put16(a + 32, 64u);
+  put16(a + 34, 0u);
+  put32(a + 36, 0u);
+  put64(a + 40, clusters * 4096ull);
+  put64(a + 48, real_size);
+  put64(a + 56, real_size);
+  UCHAR *r = a + 64;
+  *r++ = (UCHAR)((off_n << 4) | len_n);
+  for (ULONG i = 0; i < len_n; i++) {
+    *r++ = (UCHAR)((clusters >> (i * 8u)) & 0xFFu);
+  }
+  for (ULONG i = 0; i < off_n; i++) {
+    *r++ = (UCHAR)((start_lcn >> (i * 8u)) & 0xFFu);
+  }
+  *r = 0;
+  return pos + total;
+}
+
+static void fill_ntfs_mft_record(
+  UCHAR rec[1024], ULONG index, const MIMEFS_VOLUME *vol,
+  ULONG64 total_clusters, ULONG64 mft_lcn, ULONG64 mft_valid)
+{
+  static const PCWSTR names[12] = {
+    L"$MFT", L"$MFTMirr", L"$LogFile", L"$Volume",
+    L"$AttrDef", L".", L"$Bitmap", L"$Boot",
+    L"$BadClus", L"$Secure", L"$UpCase", L"$Extend",
+  };
+  memset(rec, 0, 1024);
+  BOOLEAN is_dir = (index == 5u || index == 11u);
+  USHORT seq = index == 5u || index >= 12u ? (USHORT)index : 1u;
+  USHORT links = index < 12u ? 1u : 0u;
+  USHORT flags = is_dir ? 0x0003u : 0x0001u;
+  ULONG64 vol_time = HalBootInfo && HalBootInfo->install_filetime
+    ? HalBootInfo->install_filetime
+    : KeBootFiletime;
+
+  memcpy(rec + 0, "FILE", 4);
+  put16(rec + 4, 0x0030u);
+  put16(rec + 6, 3u);
+  put64(rec + 8, 0x0000000000100000ull + (ULONG64)index * 0x100ull);
+  put16(rec + 16, seq);
+  put16(rec + 18, links);
+  put16(rec + 20, 0x0038u);
+  put16(rec + 22, flags);
+  put32(rec + 28, 1024u);
+  put64(rec + 32, 0ull);
+  put16(rec + 42, 0u);
+  put32(rec + 44, index);
+
+  ULONG pos = 0x38u;
+  USHORT attr_id = 0;
+
+  UCHAR si[72] = {};
+  put64(si + 0, vol_time);
+  put64(si + 8, vol_time);
+  put64(si + 16, vol_time);
+  put64(si + 24, vol_time);
+  put32(si + 32, 0x0006u);
+  put32(si + 52, 0x0100u);
+  pos = ntfs_add_res_attr(
+    rec, pos, 0x10u, attr_id++, 0, nullptr, 0, si, sizeof(si));
+
+  ULONG64 data_lcn = 0;
+  ULONG64 data_clusters = 0;
+  ULONG64 real_size = 0;
+  ULONG64 alloc_size = 0;
+  BOOLEAN nonres = FALSE;
+  ULONG64 mft_clusters = mft_valid / 4096ull;
+  if (mft_clusters < 4ull) {
+    mft_clusters = 4ull;
+  }
+  ULONG64 log_clusters = 16384ull;
+  if (total_clusters > 32ull && log_clusters > total_clusters / 16ull) {
+    log_clusters = total_clusters / 16ull;
+  }
+  if (log_clusters < 4ull) {
+    log_clusters = 4ull;
+  }
+
+  switch (index) {
+    case 0u:
+      nonres = TRUE;
+      data_lcn = mft_lcn;
+      data_clusters = mft_clusters;
+      real_size = mft_clusters * 4096ull;
+      alloc_size = real_size;
+      break;
+    case 1u:
+      nonres = TRUE;
+      data_lcn = 2ull;
+      data_clusters = 1ull;
+      real_size = 4096ull;
+      alloc_size = 4096ull;
+      break;
+    case 2u:
+      nonres = TRUE;
+      data_lcn = mft_lcn + mft_clusters;
+      if (total_clusters > log_clusters &&
+          data_lcn + log_clusters > total_clusters) {
+        data_lcn = total_clusters - log_clusters;
+      }
+      data_clusters = log_clusters;
+      real_size = log_clusters * 4096ull;
+      alloc_size = real_size;
+      break;
+    case 4u:
+      nonres = TRUE;
+      data_lcn = 4ull;
+      data_clusters = 1ull;
+      real_size = 2560ull;
+      alloc_size = 4096ull;
+      break;
+    case 6u: {
+      nonres = TRUE;
+      real_size = (total_clusters + 7ull) / 8ull;
+      if (!real_size) {
+        real_size = 4096ull;
+      }
+      data_clusters = (real_size + 4095ull) / 4096ull;
+      alloc_size = data_clusters * 4096ull;
+      data_lcn = mft_lcn + mft_clusters + log_clusters;
+      if (total_clusters > data_clusters &&
+          data_lcn + data_clusters > total_clusters) {
+        data_lcn = total_clusters - data_clusters;
+      }
+      break;
+    }
+    case 7u:
+      nonres = TRUE;
+      data_lcn = 0ull;
+      data_clusters = 2ull;
+      real_size = 8192ull;
+      alloc_size = 8192ull;
+      break;
+    case 10u:
+      nonres = TRUE;
+      data_lcn = NTFS_UPCASE_LCN;
+      data_clusters = NTFS_UPCASE_END - NTFS_UPCASE_LCN;
+      real_size = 131072ull;
+      alloc_size = 131072ull;
+      break;
+    default:
+      break;
+  }
+
+  if (index < 12u) {
+    PCWSTR nm = names[index];
+    ULONG nchars = (ULONG)wcslen(nm);
+    UCHAR fn[96] = {};
+    put64(fn + 0, (5ull << 48) | 5ull);
+    put64(fn + 8, vol_time);
+    put64(fn + 16, vol_time);
+    put64(fn + 24, vol_time);
+    put64(fn + 32, vol_time);
+    put64(fn + 40, alloc_size);
+    put64(fn + 48, real_size);
+    put32(fn + 56, is_dir ? (0x10000000u | 0x0006u) : 0x0006u);
+    fn[64] = (UCHAR)nchars;
+    fn[65] = 3u;
+    memcpy(fn + 66, nm, nchars * 2u);
+    pos = ntfs_add_res_attr(
+      rec, pos, 0x30u, attr_id++, 1u, nullptr, 0, fn, 66u + nchars * 2u);
+  }
+
+  if (index == 3u) {
+    ULONG64 ser64 = vol->VolumeSerial64
+      ? vol->VolumeSerial64
+      : make_volume_serial64(vol->Serial);
+    UCHAR oid[16] = {};
+    put64(oid + 0, ser64);
+    put64(oid + 8, ser64 ^ 0x4E544653564F4C33ull);
+    pos = ntfs_add_res_attr(
+      rec, pos, 0x40u, attr_id++, 0, nullptr, 0, oid, sizeof(oid));
+
+    ULONG lchars = (ULONG)wcslen(vol->Label);
+    if (lchars > 32u) {
+      lchars = 32u;
+    }
+    pos = ntfs_add_res_attr(
+      rec, pos, 0x60u, attr_id++, 0, nullptr, 0, vol->Label, lchars * 2u);
+
+    UCHAR vinfo[12] = {};
+    vinfo[8] = 3u;
+    vinfo[9] = 1u;
+    pos = ntfs_add_res_attr(
+      rec, pos, 0x70u, attr_id++, 0, nullptr, 0, vinfo, sizeof(vinfo));
+
+    pos = ntfs_add_res_attr(
+      rec, pos, 0x80u, attr_id++, 0, nullptr, 0, nullptr, 0);
+  }
+  else if (is_dir) {
+    static const WCHAR i30[4] = {L'$', L'I', L'3', L'0'};
+    UCHAR ir[48] = {};
+    put32(ir + 0, 0x30u);
+    put32(ir + 4, 1u);
+    put32(ir + 8, 4096u);
+    ir[12] = 1u;
+    put32(ir + 16, 16u);
+    put32(ir + 20, 32u);
+    put32(ir + 24, 32u);
+    put16(ir + 40, 16u);
+    put32(ir + 44, 2u);
+    pos = ntfs_add_res_attr(
+      rec, pos, 0x90u, attr_id++, 0, i30, 4u, ir, sizeof(ir));
+  }
+  else if (nonres) {
+    pos = ntfs_add_nonres_attr(
+      rec, pos, 0x80u, attr_id++, data_lcn, data_clusters, real_size);
+    if (index == 0u) {
+      ULONG64 bytes = ntfs_mft_bitmap_bytes(mft_valid);
+      pos = ntfs_add_nonres_attr(
+        rec, pos, 0xB0u, attr_id++, ntfs_mft_bitmap_lcn(mft_lcn, mft_valid),
+        (bytes + 4095ull) / 4096ull, bytes);
+    }
+  }
+  else {
+    pos = ntfs_add_res_attr(
+      rec, pos, 0x80u, attr_id++, 0, nullptr, 0, nullptr, 0);
+  }
+
+  put32(rec + pos, 0xFFFFFFFFu);
+  put32(rec + 24, pos + 8u);
+  put16(rec + 40, attr_id);
+
+  USHORT usn = (USHORT)(1u + index);
+  put16(rec + 0x30, usn);
+  rec[0x32] = rec[510];
+  rec[0x33] = rec[511];
+  rec[0x34] = rec[1022];
+  rec[0x35] = rec[1023];
+  put16(rec + 510, usn);
+  put16(rec + 1022, usn);
+}
+
+/* the records fill_ntfs_mft_record makes, all of them in use. */
+#define NTFS_MFT_RECORDS 16u
+
+static void overlay_ntfs_mft(
+  PUCHAR out, ULONG64 disk_offset, ULONG length, ULONG64 base_off,
+  ULONG rec_count, const MIMEFS_VOLUME *vol, ULONG64 total_clusters,
+  ULONG64 mft_lcn, ULONG64 mft_valid)
+{
+  ULONG64 region_end = base_off + (ULONG64)rec_count * 1024ull;
+  if (disk_offset + length <= base_off || disk_offset >= region_end) {
+    return;
+  }
+  ULONG64 start = disk_offset > base_off ? disk_offset : base_off;
+  ULONG64 end = disk_offset + length < region_end
+    ? disk_offset + length
+    : region_end;
+  ULONG first = (ULONG)((start - base_off) / 1024ull);
+  ULONG last_rec = (ULONG)((end - 1ull - base_off) / 1024ull);
+  UCHAR rec[1024];
+  for (ULONG idx = first; idx <= last_rec && idx < rec_count; idx++) {
+    fill_ntfs_mft_record(rec, idx, vol, total_clusters, mft_lcn, mft_valid);
+    ULONG64 rfrom = base_off + (ULONG64)idx * 1024ull;
+    ULONG64 rto = rfrom + 1024ull;
+    ULONG64 cs = start > rfrom ? start : rfrom;
+    ULONG64 ce = end < rto ? end : rto;
+    memcpy(out + (cs - disk_offset), rec + (cs - rfrom), (SIZE_T)(ce - cs));
+  }
+}
+
 static void fill_ntfs_vbr(UCHAR vbr[512], ULONG64 part_start,
                           ULONG64 part_sectors, ULONG64 serial64)
 {
@@ -2491,14 +3052,11 @@ static void fill_ntfs_vbr(UCHAR vbr[512], ULONG64 part_start,
   put32(vbr + 0x1C, part_start > 0xFFFFFFFFull ? 0xFFFFFFFFu : (ULONG)part_start);
   vbr[0x24] = 0x80u;
   vbr[0x26] = 0x80u;
-  ULONG64 total_sec = part_sectors > 1ull ? part_sectors - 1ull : 0ull;
-  put64(vbr + 0x28, total_sec);
-  ULONG64 clusters = total_sec / 8ull;
-  ULONG64 mft_lcn = clusters > 0x200000ull ? 786432ull : clusters / 4ull;
-  if (mft_lcn < 4ull)
-    mft_lcn = 4ull;
-  put64(vbr + 0x30, mft_lcn);
-  put64(vbr + 0x38, 2ull);
+  NTFS_GEOMETRY geo;
+  ntfs_geometry_from_sectors(part_start, part_sectors, &geo);
+  put64(vbr + 0x28, geo.TotalSectors);
+  put64(vbr + 0x30, geo.MftLcn);
+  put64(vbr + 0x38, geo.Mft2Lcn);
   vbr[0x40] = 0xF6u;
   vbr[0x44] = 1u;
   put64(vbr + 0x48, serial64);
@@ -2548,7 +3106,9 @@ static NTSTATUS disk_read(PIRP irp, PIO_STACK_LOCATION stack,
     return complete(irp, status, 0);
 
   ULONG64 total = bytes / 512ull;
-  ULONG64 last = total > GPT_FIRST + 1ull ? total - GPT_FIRST : GPT_FIRST + 1ull;
+  ULONG64 last = total > GPT_FIRST + 1ull
+    ? total - GPT_FIRST
+    : GPT_FIRST + 1ull;
   ULONG64 view_lba = 0;
   ULONGLONG view_bytes = bytes;
   if (volume_view) {
@@ -2658,11 +3218,20 @@ static NTSTATUS disk_read(PIRP irp, PIO_STACK_LOCATION stack,
   put64(backup + 72, total >= 67 ? total - 33 : 2);
   put32(backup + 16, gpt_crc(backup, 92));
 
+  static const UCHAR mft_bitmap[NTFS_MFT_RECORDS / 8u] = {0xFF, 0xFF};
+  NTFS_GEOMETRY geo = {};
+  ULONG64 mft_bitmap_at = 0;
+  if (ntfs_sectors > 1ull) {
+    ntfs_geometry_from_sectors(ntfs_start, ntfs_sectors, &geo);
+    mft_bitmap_at = geo.StartLba * 512ull +
+      ntfs_mft_bitmap_lcn(geo.MftLcn, geo.MftValidLen) * 4096ull;
+  }
+
   struct {
     ULONG64 At;
     ULONG Length;
-    PUCHAR Data;
-  } parts[9] = {
+    const UCHAR *Data;
+  } parts[10] = {
     {0, 512, mbr},
     {512, 512, header},
     {1024, GPT_AREA, entries},
@@ -2673,6 +3242,7 @@ static NTSTATUS disk_read(PIRP irp, PIO_STACK_LOCATION stack,
      ntfs_sectors > 1ull ? 512u : 0u, ntfs_vbr},
     {total >= 67 ? (total - 33) * 512 : 0, total >= 67 ? GPT_AREA : 0, entries},
     {total >= 67 ? (total - 1) * 512 : 0, total >= 67 ? 512 : 0, backup},
+    {mft_bitmap_at, mft_bitmap_at ? (ULONG)sizeof(mft_bitmap) : 0u, mft_bitmap},
   };
   PUCHAR out = irp->UserBuffer;
   memset(out, 0, length);
@@ -2686,6 +3256,16 @@ static NTSTATUS disk_read(PIRP irp, PIO_STACK_LOCATION stack,
     ULONG64 end = disk_offset + length < to ? disk_offset + length : to;
     memcpy(out + (start - disk_offset), parts[i].Data + (start - from),
            (SIZE_T)(end - start));
+  }
+  if (ntfs_sectors > 1ull) {
+    ULONG64 part_off = geo.StartLba * 512ull;
+    overlay_ntfs_mft(
+      out, disk_offset, length, part_off + geo.MftLcn * 4096ull,
+      NTFS_MFT_RECORDS, vol,
+      geo.TotalClusters, geo.MftLcn, geo.MftValidLen);
+    overlay_ntfs_mft(
+      out, disk_offset, length, part_off + geo.Mft2Lcn * 4096ull, 4u, vol,
+      geo.TotalClusters, geo.MftLcn, geo.MftValidLen);
   }
   ExFreePool(area);
   return complete(irp, STATUS_SUCCESS, length);
@@ -2767,6 +3347,18 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
     if (fcb->Rom) {
         if (write)
             return complete(irp, STATUS_ACCESS_DENIED, 0);
+        const char *icd_buf = nullptr;
+        ULONG icd_len = 0;
+        if (vulkan_icd_override(fcb->Rom->path, &icd_buf, &icd_len)) {
+          if (offset >= icd_len) {
+            return complete(irp, STATUS_END_OF_FILE, 0);
+          }
+          ULONG n = icd_len - (ULONG)offset < length
+            ? icd_len - (ULONG)offset
+            : length;
+          memcpy(user, icd_buf + offset, n);
+          return complete(irp, STATUS_SUCCESS, n);
+        }
         /* a file of the manifest has no bytes but microsoft's copy, read through the host handle. */
         if (fcb->Rom->genuine) {
             ULONG64 genuine = ensure_genuine(fcb);
@@ -2959,6 +3551,9 @@ static NTSTATUS query_links(PFILE_OBJECT file, MIMEFS_FCB *fcb, PUCHAR out, ULON
     return overflow ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 }
 
+static PWCHAR normalized_name(const MIMEFS_VOLUME *vol, const MIMEFS_FCB *fcb,
+                              PFILE_OBJECT file, PULONG bytes);
+
 static NTSTATUS NTAPI mimefs_query_info(PDEVICE_OBJECT device, PIRP irp)
 {
     MIMEFS_VOLUME *vol = device->DeviceExtension;
@@ -3063,18 +3658,26 @@ static NTSTATUS NTAPI mimefs_query_info(PDEVICE_OBJECT device, PIRP irp)
         written = sizeof(ULONG);
         break;
     case FileNameInformation:
-    /* the name with the case and long names it has on the volume; mime has no short names, and names are opened as
-     * they are on the host, so it is the opened name. */
     case FileNormalizedNameInformation: {
         if (length < offsetof(FILE_NAME_INFORMATION, FileName)) {
             status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
         PFILE_NAME_INFORMATION n = (PFILE_NAME_INFORMATION)out;
+        const WCHAR *name = file->FileName.Buffer;
         ULONG name_len = file->FileName.Length;
+        PWCHAR normalized = nullptr;
+        if (klass == FileNormalizedNameInformation) {
+          normalized = normalized_name(vol, fcb, file, &name_len);
+          if (!normalized) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+          }
+          name = normalized;
+        }
         /* Only the volume root keeps a trailing separator. */
         while (name_len > sizeof(WCHAR) &&
-          file->FileName.Buffer[name_len / sizeof(WCHAR) - 1] == '\\') {
+          name[name_len / sizeof(WCHAR) - 1] == '\\') {
           name_len -= sizeof(WCHAR);
         }
 
@@ -3087,15 +3690,21 @@ static NTSTATUS NTAPI mimefs_query_info(PDEVICE_OBJECT device, PIRP irp)
                 status = STATUS_BUFFER_OVERFLOW;
                 written = offsetof(FILE_NAME_INFORMATION, FileName);
             }
+            if (normalized) {
+              ExFreePool(normalized);
+            }
             break;
         }
         n->FileNameLength = name_len;
         ULONG room = length - (ULONG)offsetof(FILE_NAME_INFORMATION, FileName);
         ULONG copy = name_len < room ? name_len : room;
-        memcpy(n->FileName, file->FileName.Buffer, copy);
+        memcpy(n->FileName, name, copy);
         written = (ULONG)offsetof(FILE_NAME_INFORMATION, FileName) + copy;
         if (copy < name_len)
             status = STATUS_BUFFER_OVERFLOW;
+        if (normalized) {
+          ExFreePool(normalized);
+        }
         break;
     }
     case FileStandardLinkInformation: {
@@ -3849,6 +4458,158 @@ static BOOLEAN host_dir_entry(MIMEFS_FCB *fcb, ULONG index, MimeFsDirEntry *out)
     return TRUE;
 }
 
+typedef struct NAME_WALK {
+  MimeFsOpen Open;
+  WCHAR Typed[256];
+  WCHAR Pattern[256];
+  MimeFsDirEntry Batch[DIR_BATCH];
+} NAME_WALK;
+
+/* writes the letters the host stores over a leaf, which keeps its length. */
+static BOOLEAN stored_leaf(NAME_WALK *walk, ULONG volume, const WCHAR *dir,
+                           ULONG dir_chars, PWCHAR leaf, ULONG leaf_chars)
+{
+  MimeFsOpen *req = &walk->Open;
+  if (dir_chars > RTL_NUMBER_OF(req->path) ||
+      leaf_chars > RTL_NUMBER_OF(walk->Typed)) {
+    return FALSE;
+  }
+  memset(req, 0, sizeof(*req));
+  req->volume = volume;
+  req->flags = MIME_FS_OPEN_READ | MIME_FS_OPEN_DIRECTORY |
+    MIME_FS_OPEN_NO_ACCESS_TIME;
+  req->disposition = MIME_FS_DISP_OPEN;
+  req->path_chars = dir_chars;
+  memcpy(req->path, dir, dir_chars * sizeof(WCHAR));
+  if (HalHypercallUnlocked(MIME_HC_FS_OPEN, HalPhysicalOf(req), 0, 0, 0, 0, 0,
+                           nullptr) != MIME_HC_STATUS_OK ||
+      !req->handle_out) {
+    return FALSE;
+  }
+
+  ULONG bytes = leaf_chars * sizeof(WCHAR);
+  memcpy(walk->Typed, leaf, bytes);
+  memcpy(walk->Pattern, leaf, bytes);
+#if defined(__aarch64__)
+  /* a mac answers a plain name in the typed letters, a wildcard lists. */
+  walk->Pattern[0] = '?';
+#endif
+  BOOLEAN found = FALSE, exact = FALSE;
+  ULONG index = 0;
+  while (!exact) {
+    ULONG64 got = 0;
+    ULONG64 hs = HalHypercallUnlocked(
+      MIME_HC_FS_READDIR, req->handle_out, index, HalPhysicalOf(walk->Batch),
+      DIR_BATCH, HalPhysicalOf(walk->Pattern), leaf_chars, &got);
+    if (hs != MIME_HC_STATUS_OK || !got || got > DIR_BATCH) {
+      break;
+    }
+    for (ULONG i = 0; i < (ULONG)got && !exact; i++) {
+      const MimeFsDirEntry *de = &walk->Batch[i];
+      if (de->name_chars != leaf_chars) {
+        continue;
+      }
+      /* a linux host may hold names that differ only in case. */
+      exact = !memcmp(de->name, walk->Typed, bytes);
+      if (exact || (!found && name_matches(walk->Typed, leaf_chars, de->name,
+                                           leaf_chars))) {
+        memcpy(leaf, de->name, bytes);
+        found = TRUE;
+      }
+    }
+    index += (ULONG)got;
+    if (got < DIR_BATCH) {
+      break;
+    }
+  }
+  HalHypercallUnlocked(MIME_HC_FS_CLOSE, req->handle_out, 0, 0, 0, 0, 0,
+                       nullptr);
+  return found;
+}
+
+/* what is missing or out of reach keeps the typed letters from there on. */
+static void stored_path(ULONG volume, PWCHAR name, ULONG chars)
+{
+  NAME_WALK *walk = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*walk),
+                                    KI_TAG('N', 't', 'f', 's'));
+  if (!walk) {
+    return;
+  }
+  ULONG at = 0;
+  for (;;) {
+    ULONG dir = at;
+    while (at < chars && name[at] == '\\') {
+      at++;
+    }
+    ULONG end = at;
+    while (end < chars && name[end] != '\\') {
+      end++;
+    }
+    if (end == at || !at ||
+        !stored_leaf(walk, volume, name, dir ? dir : 1u, name + at,
+                     end - at)) {
+      break;
+    }
+    at = end;
+  }
+  ExFreePool(walk);
+}
+
+static BOOLEAN rom_spelling(const MimeRomEntry *rom, PWCHAR name, ULONG chars)
+{
+  if (chars > sizeof(rom->path) ||
+      (chars < sizeof(rom->path) && rom->path[chars])) {
+    return FALSE;
+  }
+  for (ULONG i = 0; i < chars; i++) {
+    if (fold((WCHAR)(UCHAR)rom->path[i]) != fold(name[i])) {
+      return FALSE;
+    }
+  }
+  for (ULONG i = 0; i < chars; i++) {
+    name[i] = (WCHAR)(UCHAR)rom->path[i];
+  }
+  return TRUE;
+}
+
+/* the opened name in the letters the volume keeps, in pool. */
+static PWCHAR normalized_name(const MIMEFS_VOLUME *vol, const MIMEFS_FCB *fcb,
+                              PFILE_OBJECT file, PULONG bytes)
+{
+  FsWbNameLock();
+  ULONG length = file->FileName.Length;
+  PWCHAR name = ExAllocatePool2(POOL_FLAG_NON_PAGED, length + sizeof(WCHAR),
+                                KI_TAG('N', 't', 'f', 's'));
+  if (name) {
+    memcpy(name, file->FileName.Buffer, length);
+  }
+  FsWbNameUnlock();
+  if (!name) {
+    return nullptr;
+  }
+  *bytes = length;
+
+  ULONG chars = length / sizeof(WCHAR);
+  while (chars > 1 && name[chars - 1] == '\\') {
+    chars--;
+  }
+  PCWSTR spelling = nullptr;
+  if (vol->Esp) {
+    const ESP_NODE *node = esp_find(name, chars);
+    spelling = node ? node->Path : nullptr;
+  }
+  else if (!fcb->Rom) {
+    stored_path(fcb->Volume, name, chars);
+  }
+  else if (!rom_spelling(fcb->Rom, name, chars)) {
+    vulkan_icd_dll_alias(name, chars, &spelling);
+  }
+  if (spelling) {
+    memcpy(name, spelling, chars * sizeof(WCHAR));
+  }
+  return name;
+}
+
 static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
 {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
@@ -4391,6 +5152,20 @@ static const char *drive_vendor_id(UCHAR bus)
 #define STORAGE_ADAPTER_TEMPERATURE_PROPERTY 51u
 #define STORAGE_DEVICE_TEMPERATURE_PROPERTY 52u
 #define STORAGE_TEMPERATURE_NOT_REPORTED ((SHORT)0x8000)
+
+typedef struct MIMEFS_WRITE_CACHE_PROPERTY {
+  ULONG Version;
+  ULONG Size;
+  ULONG WriteCacheType;
+  ULONG WriteCacheEnabled;
+  ULONG WriteCacheChangeable;
+  ULONG WriteThroughSupported;
+  BOOLEAN FlushCacheSupported;
+  BOOLEAN UserDefinedPowerProtection;
+  BOOLEAN NVCacheEnabled;
+} MIMEFS_WRITE_CACHE_PROPERTY;
+MIME_STATIC_ASSERT(sizeof(MIMEFS_WRITE_CACHE_PROPERTY) == 28,
+                   "STORAGE_WRITE_CACHE_PROPERTY size");
 
 typedef struct MIMEFS_TEMPERATURE_INFO {
   USHORT Index;
@@ -4975,8 +5750,16 @@ static NTSTATUS storage_query(PIRP irp, PIO_STACK_LOCATION stack,
     return finish_descriptor(irp, buf, at, length);
   }
   if (prop == STORAGE_DEVICE_WRITE_CACHE_PROPERTY) {
-    ULONG wc[6] = {24, 24, 2, 1, 1, 1};
-    return finish_descriptor(irp, wc, sizeof(wc), length);
+    MIMEFS_WRITE_CACHE_PROPERTY wc = {
+      .Version = sizeof(wc),
+      .Size = sizeof(wc),
+      .WriteCacheType = 2,
+      .WriteCacheEnabled = 1,
+      .WriteCacheChangeable = 1,
+      .WriteThroughSupported = 1,
+      .FlushCacheSupported = TRUE,
+    };
+    return finish_descriptor(irp, &wc, sizeof(wc), length);
   }
   if (prop == STORAGE_ACCESS_ALIGNMENT_PROPERTY) {
     ULONG logical = drive_sector_size(d);
@@ -5318,6 +6101,8 @@ typedef struct MIMEFS_SRB_IO_CONTROL {
   ULONG ReturnCode;
   ULONG Length;
 } MIMEFS_SRB_IO_CONTROL;
+#define IOCTL_SCSI_GET_INQUIRY_DATA 0x0004100Cu
+#define IOCTL_SCSI_GET_CAPABILITIES 0x00041010u
 #define IOCTL_SCSI_GET_ADDRESS 0x00041018u
 
 static void scsi_fill_inquiry(const MimeBootDrive *d, const UCHAR *cdb,
@@ -5609,7 +6394,7 @@ static NTSTATUS scsi_miniport(PIRP irp, PIO_STACK_LOCATION stack,
   }
   ULONG code = srb->ControlCode;
   if (code == NVME_PASS_THROUGH_SRB_IO_CODE) {
-    if (!d->is_nvme) {
+    if (!d->is_nvme || memcmp(srb->Signature, "NvmeMini", 8) != 0) {
       srb->ReturnCode = 1u;
       return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
     }
@@ -5667,7 +6452,7 @@ static NTSTATUS scsi_miniport(PIRP irp, PIO_STACK_LOCATION stack,
 
   if (code >= IOCTL_SCSI_MINIPORT_IDENTIFY &&
       code <= IOCTL_SCSI_MINIPORT_READ_SMART_LOG) {
-    if (d->is_nvme) {
+    if (d->is_nvme || memcmp(srb->Signature, "SCSIDISK", 8) != 0) {
       srb->ReturnCode = 1u;
       return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
     }
@@ -6155,6 +6940,59 @@ static NTSTATUS NTAPI mimefs_device_control(PDEVICE_OBJECT device, PIRP irp)
       return scsi_miniport(irp, stack, vol);
     case IOCTL_SCSI_PASS_THROUGH_DIRECT:
       return scsi_pass_through(irp, stack, vol, TRUE);
+    case IOCTL_SCSI_GET_INQUIRY_DATA: {
+      if (vol->Esp || vol->Control) {
+        return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+      }
+      const ULONG need = 60u;
+      if (length < need) {
+        return complete(irp, STATUS_BUFFER_TOO_SMALL, need);
+      }
+      UCHAR *out = irp->AssociatedIrp.SystemBuffer;
+      memset(out, 0, need);
+      out[0] = 1u;
+      out[4] = 1u;
+      out[5] = 255u;
+      *(ULONG *)(out + 8) = 12u;
+      UCHAR *inq_entry = out + 12;
+      inq_entry[0] = 0u;
+      inq_entry[1] = 0u;
+      inq_entry[2] = 0u;
+      inq_entry[3] = 1u;
+      UCHAR cdb[6] = {0x12u, 0u, 0u, 0u, 36u, 0u};
+      UCHAR inq_buf[96];
+      ULONG inq_len = 0;
+      scsi_fill_inquiry(vol_drive(vol), cdb, inq_buf, &inq_len);
+      if (inq_len > 36u) {
+        inq_len = 36u;
+      }
+      *(ULONG *)(inq_entry + 4) = inq_len;
+      *(ULONG *)(inq_entry + 8) = 0u;
+      memcpy(inq_entry + 12, inq_buf, inq_len);
+      return complete(irp, STATUS_SUCCESS, 24u + inq_len);
+    }
+    case IOCTL_SCSI_GET_CAPABILITIES: {
+      if (vol->Esp || vol->Control) {
+        return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+      }
+      const ULONG need = 24u;
+      if (length < need) {
+        return complete(irp, STATUS_BUFFER_TOO_SMALL, need);
+      }
+      const MimeBootDrive *d = vol_drive(vol);
+      ULONG max_xfer = d->is_nvme ? 0x00080000u : 0x00020000u;
+      UCHAR *out = irp->AssociatedIrp.SystemBuffer;
+      memset(out, 0, need);
+      *(ULONG *)(out + 0) = need;
+      *(ULONG *)(out + 4) = max_xfer;
+      *(ULONG *)(out + 8) = (max_xfer / 4096u) + 1u;
+      *(ULONG *)(out + 12) = 0u;
+      *(ULONG *)(out + 16) = d->is_nvme ? 3u : 1u;
+      out[20] = 1u;
+      out[21] = 0u;
+      out[22] = 0u;
+      return complete(irp, STATUS_SUCCESS, need);
+    }
     case IOCTL_SCSI_GET_ADDRESS: {
       if (length < 8)
         return complete(irp, STATUS_BUFFER_TOO_SMALL, 8);
@@ -7068,8 +7906,7 @@ static NTSTATUS enum_usn_data(PIRP irp, PIO_STACK_LOCATION stack,
       ULONG64 frn = (1ull << 48) | (0x1000ull + idx);
       ULONG64 parent_frn = (5ull << 48) | 5ull;
       ULONG64 created = 0, written_t = 0;
-      rom_timestamps(rom->path, rom->genuine ? rom->genuine_size : rom->size,
-                     &created, &written_t);
+      rom_timestamps(rom->path, rom_shown_size(rom), &created, &written_t);
       ULONG rlen = usn_emit_record(
         buf + pos, cap - pos, ver, frn, parent_frn, usn, created,
         0x80000100u, FILE_ATTRIBUTE_ARCHIVE, wname, leaf_chars);
@@ -7488,53 +8325,106 @@ static ULONG64 compressed_size(MIMEFS_FCB *fcb, const MimeFsInfo *info)
 }
 
 #define FSCTL_GET_NTFS_VOLUME_DATA 0x00090064u
+#define FSCTL_GET_NTFS_FILE_RECORD 0x00090068u
 
 static NTSTATUS ntfs_volume_data(PIRP irp, MIMEFS_VOLUME *vol, ULONG length)
 {
-  if (vol->Esp || vol->Raw)
+  if (vol->Esp || vol->Raw) {
     return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
-  if (length < 96u)
+  }
+  if (length < 96u) {
     return complete(irp, STATUS_BUFFER_TOO_SMALL, 96u);
-  MimeFsVolumeInfo info;
-  NTSTATUS st = volume_size(vol, 0, &info);
-  if (!NT_SUCCESS(st))
+  }
+  NTFS_GEOMETRY geo;
+  NTSTATUS st = ntfs_partition_geometry(vol, &geo);
+  if (!NT_SUCCESS(st)) {
     return complete(irp, st, 0);
-  ULONG bpc = info.bytes_per_unit ? info.bytes_per_unit : 4096u;
-  ULONG64 total_clusters = info.total_units;
-  ULONG64 free_clusters = info.free_units;
-  ULONG64 reserved = info.free_units > info.available_units
-    ? info.free_units - info.available_units : 0;
-  ULONG64 total_sectors = (total_clusters * bpc) / 512ull;
-  ULONG64 mft_lcn = total_clusters > 0x200000ull ? 786432ull
-                                                 : total_clusters / 4ull;
-  ULONG64 mft_valid = 256ull * 1024ull * 1024ull;
-  if (mft_valid > (total_clusters * bpc) / 16ull)
-    mft_valid = ((total_clusters * bpc) / 16ull) & ~4095ull;
-  if (mft_valid < 4096ull)
-    mft_valid = 4096ull;
-  ULONG64 zone_end = mft_lcn + 51200ull;
-  if (zone_end > total_clusters)
-    zone_end = total_clusters;
+  }
+  ULONG64 free_clusters = geo.TotalClusters / 2ull;
+  ULONG64 reserved = 0;
+  MimeFsVolumeInfo info;
+  if (NT_SUCCESS(volume_size(vol, 0, &info))) {
+    ULONG bpc = info.bytes_per_unit ? info.bytes_per_unit : 4096u;
+    free_clusters = (info.free_units * bpc) / 4096ull;
+    if (free_clusters > geo.TotalClusters) {
+      free_clusters = geo.TotalClusters;
+    }
+    ULONG64 avail = (info.available_units * bpc) / 4096ull;
+    if (free_clusters > avail) {
+      reserved = free_clusters - avail;
+    }
+  }
+  ULONG64 zone_end = geo.MftLcn + 51200ull;
+  if (zone_end > geo.TotalClusters) {
+    zone_end = geo.TotalClusters;
+  }
 
   UCHAR *out = irp->AssociatedIrp.SystemBuffer;
-  if (!out)
+  if (!out) {
     return complete(irp, STATUS_INVALID_USER_BUFFER, 0);
+  }
   memset(out, 0, 96u);
   *(PULONG64)(out + 0) = vol->VolumeSerial64;
-  *(PULONG64)(out + 8) = total_sectors;
-  *(PULONG64)(out + 16) = total_clusters;
+  *(PULONG64)(out + 8) = geo.TotalSectors;
+  *(PULONG64)(out + 16) = geo.TotalClusters;
   *(PULONG64)(out + 24) = free_clusters;
   *(PULONG64)(out + 32) = reserved;
   *(PULONG)(out + 40) = 512u;
-  *(PULONG)(out + 44) = bpc;
+  *(PULONG)(out + 44) = 4096u;
   *(PULONG)(out + 48) = 1024u;
   *(PULONG)(out + 52) = 0u;
-  *(PULONG64)(out + 56) = mft_valid;
-  *(PULONG64)(out + 64) = mft_lcn;
-  *(PULONG64)(out + 72) = 2ull;
-  *(PULONG64)(out + 80) = mft_lcn;
+  *(PULONG64)(out + 56) = geo.MftValidLen;
+  *(PULONG64)(out + 64) = geo.MftLcn;
+  *(PULONG64)(out + 72) = geo.Mft2Lcn;
+  *(PULONG64)(out + 80) = geo.MftLcn;
   *(PULONG64)(out + 88) = zone_end;
   return complete(irp, STATUS_SUCCESS, 96u);
+}
+
+static NTSTATUS ntfs_file_record(
+  PIRP irp, MIMEFS_VOLUME *vol, ULONG in_length, ULONG out_length)
+{
+  if (vol->Esp || vol->Raw) {
+    return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+  }
+  if (in_length < sizeof(ULONG64) || out_length < 16u) {
+    return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+  }
+  UCHAR *buf = irp->AssociatedIrp.SystemBuffer;
+  if (!buf) {
+    return complete(irp, STATUS_INVALID_USER_BUFFER, 0);
+  }
+
+  NTFS_GEOMETRY geo;
+  NTSTATUS st = ntfs_partition_geometry(vol, &geo);
+  if (!NT_SUCCESS(st)) {
+    return complete(irp, st, 0);
+  }
+
+  /* ntfs reads the low half of the number alone, the sequence is ignored. */
+  ULONG index = 0;
+  memcpy(&index, buf, sizeof(index));
+  if (index >= geo.MftValidLen / 1024ull) {
+    return complete(irp, STATUS_INVALID_PARAMETER, 0);
+  }
+  /* a free record is answered with the closest one in use below it. */
+  if (index >= NTFS_MFT_RECORDS) {
+    index = NTFS_MFT_RECORDS - 1u;
+  }
+
+  UCHAR rec[1024];
+  fill_ntfs_mft_record(
+    rec, index, vol, geo.TotalClusters, geo.MftLcn, geo.MftValidLen);
+  ULONG copy = out_length - 12u;
+  if (copy > sizeof(rec)) {
+    copy = sizeof(rec);
+  }
+  put64(buf + 0, index);
+  put32(buf + 8, sizeof(rec));
+  memcpy(buf + 12, rec, copy);
+  return complete(
+    irp, copy < sizeof(rec) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS,
+    12u + copy);
 }
 
 static NTSTATUS NTAPI mimefs_fs_control(PDEVICE_OBJECT device, PIRP irp)
@@ -7579,6 +8469,10 @@ static NTSTATUS NTAPI mimefs_fs_control(PDEVICE_OBJECT device, PIRP irp)
         return fs_statistics(irp, vol, length, TRUE);
     case FSCTL_GET_NTFS_VOLUME_DATA:
         return ntfs_volume_data(irp, vol, length);
+    case FSCTL_GET_NTFS_FILE_RECORD:
+        return ntfs_file_record(
+          irp, vol, stack->Parameters.DeviceIoControl.InputBufferLength,
+          length);
     case FSCTL_QUERY_USN_JOURNAL:
         return query_usn_journal(irp, vol, length);
     case FSCTL_READ_USN_JOURNAL:

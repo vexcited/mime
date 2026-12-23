@@ -78,6 +78,7 @@ typedef struct NP_QUEUE {
 typedef struct NP_PIPE {
     LIST_ENTRY Links;
     UNICODE_STRING Name;
+    LONGLONG FileId;
     ULONG Type;
     ULONG MaxInstances;
     ULONG Instances;
@@ -148,6 +149,12 @@ static FAST_MUTEX g_lock; /* almost always uncontended, since the kernel lock is
 static KMUTEX g_create_lock;
 static LIST_ENTRY g_pipes;
 static LIST_ENTRY g_host_pipes;
+static LONGLONG g_next_pipe_id;
+
+static LONGLONG alloc_pipe_id(void)
+{
+  return __atomic_add_fetch(&g_next_pipe_id, 1, __ATOMIC_RELAXED);
+}
 /* host arguments live in the kernel image, which is physically contiguous. */
 static UCHAR g_host_buffer[16384] __attribute__((aligned(64)));
 static MimeNetPoll g_host_poll __attribute__((aligned(16)));
@@ -606,6 +613,7 @@ static NTSTATUS create_server(PFILE_OBJECT file, const NP_CREATE *c, SD_BLOB *cr
         memcpy(p->Name.Buffer, name.Buffer, name.Length);
         p->Name.Length = name.Length;
         p->Name.MaximumLength = name.Length + sizeof(WCHAR);
+        p->FileId = alloc_pipe_id();
         p->Type = c->Type;
         p->MaxInstances = c->MaxInstances ? c->MaxInstances : 1;
         p->InQuota = c->InQuota;
@@ -776,6 +784,7 @@ static NTSTATUS open_host(PFILE_OBJECT file, PCUNICODE_STRING name, ULONG index)
     memset(p, 0, sizeof(*p));
     memcpy(text, name->Buffer, name->Length);
     p->Name = (UNICODE_STRING){name->Length, (USHORT)(name->Length + sizeof(WCHAR)), text};
+    p->FileId = alloc_pipe_id();
     p->Type = FILE_PIPE_BYTE_STREAM_TYPE;
     p->MaxInstances = 1;
     p->Instances = 1;
@@ -1211,8 +1220,7 @@ static void np_write_dir_entry(
         pipe->Name.Buffer, name_bytes);
       break;
     case FileIdFullDirectoryInformation:
-      ((PFILE_ID_FULL_DIR_INFORMATION)out)->FileId.QuadPart =
-        (LONGLONG)(ULONG_PTR)pipe;
+      ((PFILE_ID_FULL_DIR_INFORMATION)out)->FileId.QuadPart = pipe->FileId;
       memcpy(
         ((PFILE_ID_FULL_DIR_INFORMATION)out)->FileName,
         pipe->Name.Buffer, name_bytes);
@@ -1223,8 +1231,7 @@ static void np_write_dir_entry(
         pipe->Name.Buffer, name_bytes);
       break;
     case FileIdBothDirectoryInformation:
-      ((PFILE_ID_BOTH_DIR_INFORMATION)out)->FileId.QuadPart =
-        (LONGLONG)(ULONG_PTR)pipe;
+      ((PFILE_ID_BOTH_DIR_INFORMATION)out)->FileId.QuadPart = pipe->FileId;
       memcpy(
         ((PFILE_ID_BOTH_DIR_INFORMATION)out)->FileName,
         pipe->Name.Buffer, name_bytes);

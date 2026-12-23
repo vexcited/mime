@@ -1316,7 +1316,17 @@ DWORD WINAPI GetFinalPathNameByHandleW(HANDLE file, LPWSTR path, DWORD size, DWO
     }
     UCHAR buf[sizeof(FILE_NAME_INFORMATION) + MAX_PATH * 4 * sizeof(WCHAR)];
     IO_STATUS_BLOCK iosb;
-    NTSTATUS status = NtQueryInformationFile(file, &iosb, buf, sizeof(buf) - sizeof(WCHAR), FileNameInformation);
+    FILE_INFORMATION_CLASS info_class = (flags & FILE_NAME_OPENED)
+      ? FileNameInformation
+      : FileNormalizedNameInformation;
+    NTSTATUS status = NtQueryInformationFile(
+      file, &iosb, buf, sizeof(buf) - sizeof(WCHAR), info_class
+    );
+    if (!NT_SUCCESS(status) && info_class == FileNormalizedNameInformation) {
+      status = NtQueryInformationFile(
+        file, &iosb, buf, sizeof(buf) - sizeof(WCHAR), FileNameInformation
+      );
+    }
     if (!NT_SUCCESS(status)) {
         KbSetStatus(status);
         return 0;

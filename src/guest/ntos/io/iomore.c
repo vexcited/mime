@@ -293,8 +293,12 @@ NTSTATUS NTAPI IoReportDetectedDevice(PDRIVER_OBJECT driver, ULONG bus_type,
     return STATUS_INVALID_PARAMETER;
   if (*device)
     return STATUS_SUCCESS;
-  return IoCreateDevice(driver, 0, nullptr, FILE_DEVICE_UNKNOWN, 0, FALSE,
-                        device);
+  NTSTATUS st = IoCreateDevice(driver, 0, nullptr, FILE_DEVICE_UNKNOWN, 0,
+                               FALSE, device);
+  if (NT_SUCCESS(st) && *device) {
+    (*device)->Flags &= ~DO_DEVICE_INITIALIZING;
+  }
+  return st;
 }
 
 NTSTATUS NTAPI IoReportRootDevice(PDRIVER_OBJECT driver)

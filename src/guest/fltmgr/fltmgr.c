@@ -14,6 +14,8 @@
 #define STATUS_FLT_DUPLICATE_ENTRY ((NTSTATUS)0xC01C000DL)
 #define STATUS_FLT_CBDQ_DISABLED ((NTSTATUS)0xC01C000EL)
 #define STATUS_FLT_DO_NOT_ATTACH ((NTSTATUS)0xC01C000FL)
+#define INSTANCE_FLAG_DISABLE_AUTOMATIC_ATTACHMENT 0x1u
+#define INSTANCE_FLAG_DISABLE_MANUAL_ATTACHMENT 0x2u
 #define STATUS_FLT_DO_NOT_DETACH ((NTSTATUS)0xC01C0010L)
 #define STATUS_FLT_INSTANCE_ALTITUDE_COLLISION ((NTSTATUS)0xC01C0011L)
 #define STATUS_FLT_INSTANCE_NAME_COLLISION ((NTSTATUS)0xC01C0012L)
@@ -34,6 +36,8 @@
 #define STATUS_INVALID_PARAMETER_2_ ((NTSTATUS)0xC00000F0L)
 #define STATUS_INVALID_PARAMETER_3_ ((NTSTATUS)0xC00000F1L)
 #define STATUS_INVALID_PARAMETER_4_ ((NTSTATUS)0xC00000F2L)
+#define STATUS_INVALID_PARAMETER_11_ ((NTSTATUS)0xC00000F9L)
+#define STATUS_MORE_PROCESSING_REQUIRED_ ((NTSTATUS)0xC0000016L)
 #define STATUS_NO_MORE_ENTRIES_ ((NTSTATUS)0x8000001AL)
 #define STATUS_RANGE_NOT_LOCKED_ ((NTSTATUS)0xC000007EL)
 #define STATUS_IO_REPARSE_TAG_INVALID_ ((NTSTATUS)0xC0000276L)
@@ -276,6 +280,18 @@ static PVOID flt_mdl_va(PMDL mdl)
 #define FLTFL_CALLBACK_DATA_POST_OPERATION 0x00040000u
 #define FLTFL_CALLBACK_DATA_DRAINING_IO 0x00080000u
 
+#define FLTFL_IO_OPERATION_NON_CACHED 0x00000001u
+#define FLTFL_IO_OPERATION_PAGING 0x00000002u
+#define FLTFL_IO_OPERATION_DO_NOT_UPDATE_BYTE_OFFSET 0x00000004u
+#define FLTFL_IO_OPERATION_SYNCHRONOUS_PAGING 0x00000008u
+
+#define FO_WRITE_THROUGH_ 0x00000010u
+#define IRP_SYNCHRONOUS_PAGING_IO_ 0x00000040u
+#define SL_WRITE_THROUGH_ 0x04u
+#define SL_FORCE_ACCESS_CHECK_ 0x01u
+#define FILE_WRITE_TO_END_OF_FILE_ (-1)
+#define FILE_USE_FILE_POINTER_ (-2)
+
 #define FLT_FSTYPE_UNKNOWN 0u
 #define FLT_FSTYPE_RAW 1u
 #define FLT_FSTYPE_NTFS 2u
@@ -481,6 +497,7 @@ typedef struct _FLT_FILTER {
   FLT_OPERATION_REGISTRATION Operations[FLT_MAX_OPS];
   UCHAR OpMap[256];
   ULONG OperationCount;
+  ULONG DefaultInstanceFlags;
   BOOLEAN Filtering;
 } FLT_FILTER, *PFLT_FILTER;
 
@@ -778,8 +795,81 @@ static BOOLEAN flt_read_reg_sz(PCWSTR key_path, PCWSTR value_name,
   return TRUE;
 }
 
+static BOOLEAN flt_read_reg_dword(PCWSTR key_path, PCWSTR value_name,
+                                  PULONG out)
+{
+  UNICODE_STRING name;
+  RtlInitUnicodeString(&name, key_path);
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(
+    &oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
+  HANDLE key;
+  if (!NT_SUCCESS(ZwOpenKey(&key, 0x00020019u, &oa)))
+    return FALSE;
+  RtlInitUnicodeString(&name, value_name);
+  struct {
+    ULONG TitleIndex, Type, DataLength, Data;
+  } value;
+  ULONG result_len = 0;
+  NTSTATUS st = ZwQueryValueKey(key, &name, 2u, &value, sizeof(value),
+                                &result_len);
+  ZwClose(key);
+  if (!NT_SUCCESS(st) || value.Type != 4u ||
+      value.DataLength != sizeof(value.Data))
+    return FALSE;
+  *out = value.Data;
+  return TRUE;
+}
+
+static BOOLEAN flt_key_exists(PCWSTR key_path)
+{
+  UNICODE_STRING name;
+  RtlInitUnicodeString(&name, key_path);
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(
+    &oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
+  HANDLE key;
+  if (!NT_SUCCESS(ZwOpenKey(&key, 0x00020019u, &oa)))
+    return FALSE;
+  ZwClose(key);
+  return TRUE;
+}
+
 static void flt_filter_leaf_name(PFLT_FILTER filter, const WCHAR **out_buf,
                                  USHORT *out_bytes);
+
+/*
+ * the key of an instance, or the one that holds them all without a name. the
+ * Parameters key of the service comes first, and the service itself only when
+ * there are no instances there. the caller frees the path.
+ */
+static PWCHAR flt_instance_key(PFLT_FILTER filter, PCUNICODE_STRING instance)
+{
+  static const PCWSTR places[] = {L"\\Parameters\\Instances", L"\\Instances"};
+  const WCHAR *leaf = nullptr;
+  USHORT leaf_bytes = 0;
+  flt_filter_leaf_name(filter, &leaf, &leaf_bytes);
+  SIZE_T chars = 96 + leaf_bytes / sizeof(WCHAR) +
+                 (instance ? instance->Length / sizeof(WCHAR) : 0);
+  PWCHAR path = ExAllocatePool2(POOL_FLAG_PAGED, chars * sizeof(WCHAR),
+                                FLT_TAG);
+  if (!path)
+    return nullptr;
+  for (ULONG i = 0; i < RTL_NUMBER_OF(places); i++) {
+    int at = _snwprintf(
+      path, chars,
+      L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\%.*ls%ls",
+      (int)(leaf_bytes / sizeof(WCHAR)), leaf, places[i]);
+    if (!flt_key_exists(path))
+      continue;
+    if (instance)
+      _snwprintf(path + at, chars - at, L"\\%.*ls",
+                 (int)(instance->Length / sizeof(WCHAR)), instance->Buffer);
+    return path;
+  }
+  ExFreePool(path);
+  return nullptr;
+}
 
 static void flt_load_filter_reg_defaults(PFLT_FILTER f)
 {
@@ -793,33 +883,21 @@ static void flt_load_filter_reg_defaults(PFLT_FILTER f)
   WCHAR alt_buf[64] = {};
   USHORT alt_bytes = 0;
 
-  if (leaf && leaf_chars && leaf_chars < 64) {
-    WCHAR key_path[256] = {};
-    static const WCHAR svc_pfx[] =
-      L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
-    static const WCHAR inst_sfx[] = L"\\Instances";
-    ULONG pos = 0;
-    ULONG pfx_len = RTL_NUMBER_OF(svc_pfx) - 1;
-    memcpy(key_path + pos, svc_pfx, pfx_len * sizeof(WCHAR));
-    pos += pfx_len;
-    memcpy(key_path + pos, leaf, leaf_chars * sizeof(WCHAR));
-    pos += leaf_chars;
-    ULONG sfx_len = RTL_NUMBER_OF(inst_sfx) - 1;
-    memcpy(key_path + pos, inst_sfx, sfx_len * sizeof(WCHAR));
-    pos += sfx_len;
-    key_path[pos] = 0;
-
-    if (flt_read_reg_sz(
-          key_path, L"DefaultInstance", inst_buf, RTL_NUMBER_OF(inst_buf),
-          &inst_bytes)) {
-      ULONG inst_chars = inst_bytes / sizeof(WCHAR);
-      if (pos + 1 + inst_chars < RTL_NUMBER_OF(key_path)) {
-        key_path[pos] = L'\\';
-        memcpy(key_path + pos + 1, inst_buf, inst_chars * sizeof(WCHAR));
-        key_path[pos + 1 + inst_chars] = 0;
-        flt_read_reg_sz(
-          key_path, L"Altitude", alt_buf, RTL_NUMBER_OF(alt_buf), &alt_bytes);
-      }
+  PWCHAR key = flt_instance_key(f, nullptr);
+  if (key) {
+    flt_read_reg_sz(key, L"DefaultInstance", inst_buf, RTL_NUMBER_OF(inst_buf),
+                    &inst_bytes);
+    ExFreePool(key);
+  }
+  if (inst_bytes) {
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, inst_buf);
+    key = flt_instance_key(f, &name);
+    if (key) {
+      flt_read_reg_sz(key, L"Altitude", alt_buf, RTL_NUMBER_OF(alt_buf),
+                      &alt_bytes);
+      flt_read_reg_dword(key, L"Flags", &f->DefaultInstanceFlags);
+      ExFreePool(key);
     }
   }
 
@@ -860,9 +938,41 @@ static void flt_load_filter_reg_defaults(PFLT_FILTER f)
   }
 }
 
+/*
+ * FLT_REGISTRATION grows with its version. a filter that generates names also
+ * normalizes them, and one that does not has neither callback.
+ */
+static BOOLEAN flt_valid_registration(const UCHAR *reg)
+{
+  if (!reg)
+    return FALSE;
+  USHORT size = *(const USHORT *)reg;
+  USHORT version = *(const USHORT *)(reg + 0x02);
+  if ((version & 0xFF00u) != 0x0200u)
+    return FALSE;
+  USHORT need = version >= 0x0203u   ? 0x70u
+                : version == 0x0202u ? 0x68u
+                : version == 0x0201u ? 0x60u
+                                     : 0x58u;
+  if (size < need)
+    return FALSE;
+  PVOID generate = *(PVOID const *)(reg + 0x40);
+  PVOID normalize = *(PVOID const *)(reg + 0x48);
+  PVOID cleanup = *(PVOID const *)(reg + 0x50);
+  PVOID normalize_ex =
+    version >= 0x0202u ? *(PVOID const *)(reg + 0x60) : nullptr;
+  if (generate)
+    return normalize || normalize_ex;
+  return !normalize && !normalize_ex && !cleanup;
+}
+
 NTSTATUS NTAPI FltRegisterFilter(PDRIVER_OBJECT driver, const void *registration, PFLT_FILTER *filter)
 {
     if (!filter)
+        return STATUS_INVALID_PARAMETER;
+    *filter = nullptr;
+    const UCHAR *reg = registration;
+    if (!flt_valid_registration(reg))
         return STATUS_INVALID_PARAMETER;
     ensure_flt_lock();
     register_fltmgr_calls();
@@ -876,54 +986,36 @@ NTSTATUS NTAPI FltRegisterFilter(PDRIVER_OBJECT driver, const void *registration
     InitializeListHead(&f->Instances);
     f->Driver = driver;
     f->Registration = registration;
-    if (registration) {
-        const UCHAR *reg = registration;
-        USHORT reg_size = *(const USHORT *)reg;
-        if (reg_size >= 0x10u) {
-            const FLT_CONTEXT_REGISTRATION *ctxs =
-                *(const FLT_CONTEXT_REGISTRATION *const *)(reg + 0x08);
-            if (ctxs) {
-                for (ULONG i = 0; i < FLT_MAX_CTX_REGS; i++) {
-                    if (ctxs[i].ContextType == FLT_CONTEXT_END) {
-                        break;
-                    }
-                    f->Contexts[f->ContextCount++] = ctxs[i];
-                }
-            }
-        }
-        if (reg_size >= 0x20u) {
-            f->FilterUnloadCallback =
-                *(PFLT_FILTER_UNLOAD_CALLBACK const *)(reg + 0x18);
-        }
-        if (reg_size >= 0x28u)
-            f->InstanceSetupCallback = *(PFLT_INSTANCE_SETUP_CALLBACK const *)(reg + 0x20);
-        if (reg_size >= 0x30u)
-            f->InstanceQueryTeardownCallback =
-                *(PFLT_INSTANCE_QUERY_TEARDOWN_CALLBACK const *)(reg + 0x28);
-        if (reg_size >= 0x38u)
-            f->InstanceTeardownStartCallback =
-                *(PFLT_INSTANCE_TEARDOWN_CALLBACK const *)(reg + 0x30);
-        if (reg_size >= 0x40u)
-            f->InstanceTeardownCompleteCallback =
-                *(PFLT_INSTANCE_TEARDOWN_CALLBACK const *)(reg + 0x38);
-        if (reg_size >= 0x60u)
-            f->TransactionNotificationCallback =
-                *(PFLT_TRANSACTION_NOTIFICATION_CALLBACK const *)(reg + 0x58);
-        if (reg_size >= 0x18u) {
-            const FLT_OPERATION_REGISTRATION *ops =
-                *(const FLT_OPERATION_REGISTRATION *const *)(reg + 0x10);
-            if (ops) {
-                for (ULONG i = 0; i < FLT_MAX_OPS; i++) {
-                    if (ops[i].MajorFunction == IRP_MJ_OPERATION_END)
-                        break;
-                    ULONG idx = f->OperationCount++;
-                    f->Operations[idx] = ops[i];
-                    if (f->OpMap[ops[i].MajorFunction] == 0xFFu)
-                        f->OpMap[ops[i].MajorFunction] = (UCHAR)idx;
-                }
-            }
-        }
+    const FLT_CONTEXT_REGISTRATION *ctxs =
+      *(const FLT_CONTEXT_REGISTRATION *const *)(reg + 0x08);
+    for (ULONG i = 0; ctxs && i < FLT_MAX_CTX_REGS; i++) {
+      if (ctxs[i].ContextType == FLT_CONTEXT_END)
+        break;
+      f->Contexts[f->ContextCount++] = ctxs[i];
     }
+    const FLT_OPERATION_REGISTRATION *ops =
+      *(const FLT_OPERATION_REGISTRATION *const *)(reg + 0x10);
+    for (ULONG i = 0; ops && i < FLT_MAX_OPS; i++) {
+      if (ops[i].MajorFunction == IRP_MJ_OPERATION_END)
+        break;
+      ULONG idx = f->OperationCount++;
+      f->Operations[idx] = ops[i];
+      if (f->OpMap[ops[i].MajorFunction] == 0xFFu)
+        f->OpMap[ops[i].MajorFunction] = (UCHAR)idx;
+    }
+    f->FilterUnloadCallback =
+      *(PFLT_FILTER_UNLOAD_CALLBACK const *)(reg + 0x18);
+    f->InstanceSetupCallback =
+      *(PFLT_INSTANCE_SETUP_CALLBACK const *)(reg + 0x20);
+    f->InstanceQueryTeardownCallback =
+      *(PFLT_INSTANCE_QUERY_TEARDOWN_CALLBACK const *)(reg + 0x28);
+    f->InstanceTeardownStartCallback =
+      *(PFLT_INSTANCE_TEARDOWN_CALLBACK const *)(reg + 0x30);
+    f->InstanceTeardownCompleteCallback =
+      *(PFLT_INSTANCE_TEARDOWN_CALLBACK const *)(reg + 0x38);
+    if (*(const USHORT *)(reg + 0x02) >= 0x0201u)
+      f->TransactionNotificationCallback =
+        *(PFLT_TRANSACTION_NOTIFICATION_CALLBACK const *)(reg + 0x58);
     flt_load_filter_reg_defaults(f);
     ExAcquireFastMutex(&g_lock);
     InsertTailList(&g_filters, &f->Links);
@@ -2770,86 +2862,192 @@ NTSTATUS NTAPI FltGetDiskDeviceObject(PFLT_VOLUME volume,
   return NT_SUCCESS(status) ? STATUS_SUCCESS : STATUS_FLT_NO_DEVICE_OBJECT;
 }
 
-NTSTATUS NTAPI FltQueryInformationFile(PVOID instance, PFILE_OBJECT file, PVOID info, ULONG length,
-                                       FILE_INFORMATION_CLASS klass, PULONG returned)
+typedef void(NTAPI *PFLT_COMPLETED_ASYNC_IO_CALLBACK)(PFLT_CALLBACK_DATA data,
+                                                      PVOID context);
+
+static NTSTATUS flt_new_callback_data(PFLT_INSTANCE instance, PFILE_OBJECT file,
+                                      PFLT_CALLBACK_DATA *out);
+void NTAPI FltFreeCallbackData(PFLT_CALLBACK_DATA data);
+void NTAPI FltPerformSynchronousIo(PFLT_CALLBACK_DATA data);
+NTSTATUS NTAPI FltPerformAsynchronousIo(
+    PFLT_CALLBACK_DATA data, PFLT_COMPLETED_ASYNC_IO_CALLBACK callback_routine,
+    PVOID callback_context);
+
+NTSTATUS NTAPI FltQueryInformationFile(PVOID instance, PFILE_OBJECT file,
+                                       PVOID info, ULONG length,
+                                       FILE_INFORMATION_CLASS klass,
+                                       PULONG returned)
 {
-    HANDLE handle;
-    NTSTATUS status = file_handle(file, &handle);
-    if (!NT_SUCCESS(status))
-        return status;
-    IO_STATUS_BLOCK iosb = {};
-    status = ZwQueryInformationFile(handle, &iosb, info, length, klass);
-    ZwClose(handle);
+  if (returned)
+    *returned = 0;
+  /* the file system leaves the position to the i/o manager. */
+  if (klass == FilePositionInformation) {
+    if (length < sizeof(FILE_POSITION_INFORMATION))
+      return STATUS_INFO_LENGTH_MISMATCH;
+    ((PFILE_POSITION_INFORMATION)info)->CurrentByteOffset =
+        file->CurrentByteOffset;
     if (returned)
-        *returned = (ULONG)iosb.Information;
+      *returned = sizeof(FILE_POSITION_INFORMATION);
+    return STATUS_SUCCESS;
+  }
+
+  PFLT_CALLBACK_DATA data;
+  NTSTATUS status = flt_new_callback_data(instance, file, &data);
+  if (!NT_SUCCESS(status))
     return status;
+  FLT_IO_PARAMETER_BLOCK *iopb = data->Iopb;
+  if (klass == FileCaseSensitiveInformationForceAccessCheck) {
+    klass = FileCaseSensitiveInformation;
+    iopb->OperationFlags |= SL_FORCE_ACCESS_CHECK_;
+  }
+  iopb->MajorFunction = IRP_MJ_QUERY_INFORMATION;
+  *(ULONG *)(iopb->Parameters + 0x00) = length;
+  *(FILE_INFORMATION_CLASS *)(iopb->Parameters + 0x08) = klass;
+  *(PVOID *)(iopb->Parameters + 0x10) = info;
+  FltPerformSynchronousIo(data);
+  status = data->IoStatus.Status;
+  if (returned)
+    *returned = (ULONG)data->IoStatus.Information;
+  FltFreeCallbackData(data);
+  return status;
 }
 
-NTSTATUS NTAPI FltReadFile(PVOID instance, PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG length, PVOID buffer,
-                           ULONG flags, PULONG read, PVOID callback, PVOID context)
+typedef struct FLT_TRANSFER {
+  PFLT_COMPLETED_ASYNC_IO_CALLBACK Callback;
+  PVOID Context;
+} FLT_TRANSFER;
+
+static void NTAPI flt_transfer_done(PFLT_CALLBACK_DATA data, PVOID context)
 {
-    (void)instance;
-    (void)flags;
-    (void)context;
-    if (callback)
-        return STATUS_NOT_SUPPORTED;
-    HANDLE handle;
-    NTSTATUS status = file_handle(file, &handle);
-    if (!NT_SUCCESS(status))
-        return status;
-    IO_STATUS_BLOCK iosb = {};
-    status = ZwReadFile(handle, nullptr, nullptr, nullptr, &iosb, buffer, length, offset, nullptr);
-    ZwClose(handle);
-    if (read)
-        *read = (ULONG)iosb.Information;
+  FLT_TRANSFER *transfer = context;
+  transfer->Callback(data, transfer->Context);
+  ExFreePool(transfer);
+  FltFreeCallbackData(data);
+}
+
+/* where a transfer starts: the place it asks for, or the file's own. */
+static BOOLEAN flt_transfer_offset(BOOLEAN write, PFILE_OBJECT file,
+                                   const LARGE_INTEGER *asked,
+                                   LARGE_INTEGER *offset)
+{
+  BOOLEAN positioned = (file->Flags & FO_SYNCHRONOUS_IO) != 0;
+  if (!asked || (positioned && asked->QuadPart == FILE_USE_FILE_POINTER_)) {
+    *offset = file->CurrentByteOffset;
+    return positioned;
+  }
+  *offset = *asked;
+  return asked->QuadPart >= 0 ||
+         (write && asked->QuadPart == FILE_WRITE_TO_END_OF_FILE_);
+}
+
+static NTSTATUS flt_read_write(BOOLEAN write, PFLT_INSTANCE instance,
+                               PFILE_OBJECT file, PLARGE_INTEGER asked,
+                               ULONG length, PVOID buffer, ULONG flags,
+                               PULONG bytes,
+                               PFLT_COMPLETED_ASYNC_IO_CALLBACK callback,
+                               PVOID context, PULONG key, PMDL mdl)
+{
+  if (bytes)
+    *bytes = 0;
+  LARGE_INTEGER offset;
+  if (buffer && mdl)
+    return STATUS_INVALID_PARAMETER_11_;
+  if (!flt_transfer_offset(write, file, asked, &offset))
+    return STATUS_INVALID_PARAMETER_3_;
+  if (callback && (flags & FLTFL_IO_OPERATION_SYNCHRONOUS_PAGING))
+    return STATUS_INVALID_PARAMETER_6;
+  if (!callback && (flags & FLTFL_IO_OPERATION_PAGING))
+    flags |= FLTFL_IO_OPERATION_SYNCHRONOUS_PAGING;
+
+  PFLT_CALLBACK_DATA data;
+  NTSTATUS status = flt_new_callback_data(instance, file, &data);
+  if (!NT_SUCCESS(status))
     return status;
+  FLT_IO_PARAMETER_BLOCK *iopb = data->Iopb;
+  iopb->MajorFunction = write ? IRP_MJ_WRITE : IRP_MJ_READ;
+  iopb->IrpFlags = write ? IRP_WRITE_OPERATION : IRP_READ_OPERATION;
+  ULONG paging = FLTFL_IO_OPERATION_PAGING |
+                 FLTFL_IO_OPERATION_SYNCHRONOUS_PAGING;
+  if ((flags & (FLTFL_IO_OPERATION_NON_CACHED | paging)) ||
+      (file->Flags & FO_NO_INTERMEDIATE_BUFFERING))
+    iopb->IrpFlags |= IRP_NOCACHE;
+  if (flags & paging)
+    iopb->IrpFlags |= IRP_PAGING_IO;
+  if (flags & FLTFL_IO_OPERATION_SYNCHRONOUS_PAGING)
+    iopb->IrpFlags |= IRP_SYNCHRONOUS_PAGING_IO_;
+  if (write && (file->Flags & FO_WRITE_THROUGH_))
+    iopb->OperationFlags = SL_WRITE_THROUGH_;
+  *(ULONG *)(iopb->Parameters + 0x00) = length;
+  *(ULONG *)(iopb->Parameters + 0x08) = key ? *key : 0;
+  *(LARGE_INTEGER *)(iopb->Parameters + 0x10) = offset;
+  *(PVOID *)(iopb->Parameters + 0x18) = buffer;
+  *(PMDL *)(iopb->Parameters + 0x20) = mdl;
+
+  if (callback) {
+    FLT_TRANSFER *transfer = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                             sizeof(*transfer), FLT_TAG);
+    status = STATUS_INSUFFICIENT_RESOURCES;
+    if (transfer) {
+      *transfer = (FLT_TRANSFER){callback, context};
+      status = FltPerformAsynchronousIo(data, flt_transfer_done, transfer);
+    }
+    if (NT_SUCCESS(status))
+      return STATUS_PENDING;
+    if (transfer)
+      ExFreePool(transfer);
+    FltFreeCallbackData(data);
+    return status;
+  }
+
+  LARGE_INTEGER position = file->CurrentByteOffset;
+  FltPerformSynchronousIo(data);
+  if (flags & FLTFL_IO_OPERATION_DO_NOT_UPDATE_BYTE_OFFSET)
+    file->CurrentByteOffset = position;
+  status = data->IoStatus.Status;
+  if (bytes)
+    *bytes = (ULONG)data->IoStatus.Information;
+  FltFreeCallbackData(data);
+  return status;
 }
 
 NTSTATUS NTAPI FltReadFileEx(PVOID instance, PFILE_OBJECT file,
                              PLARGE_INTEGER offset, ULONG length, PVOID buffer,
-                             ULONG flags, PULONG read, PVOID callback,
+                             ULONG flags, PULONG read,
+                             PFLT_COMPLETED_ASYNC_IO_CALLBACK callback,
                              PVOID context, PULONG key, PMDL mdl)
 {
-  (void)key;
-  if (!buffer && mdl)
-    buffer = flt_mdl_va(mdl);
-  return FltReadFile(instance, file, offset, length, buffer, flags, read,
-                     callback, context);
+  return flt_read_write(FALSE, instance, file, offset, length, buffer, flags,
+                        read, callback, context, key, mdl);
 }
 
-NTSTATUS NTAPI FltWriteFile(PVOID instance, PFILE_OBJECT file,
-                            PLARGE_INTEGER offset, ULONG length, PVOID buffer,
-                            ULONG flags, PULONG written, PVOID callback,
-                            PVOID context)
+NTSTATUS NTAPI FltReadFile(PVOID instance, PFILE_OBJECT file,
+                           PLARGE_INTEGER offset, ULONG length, PVOID buffer,
+                           ULONG flags, PULONG read,
+                           PFLT_COMPLETED_ASYNC_IO_CALLBACK callback,
+                           PVOID context)
 {
-  (void)instance;
-  (void)flags;
-  (void)context;
-  if (callback)
-    return STATUS_NOT_SUPPORTED;
-  HANDLE handle;
-  NTSTATUS status = file_handle(file, &handle);
-  if (!NT_SUCCESS(status))
-    return status;
-  IO_STATUS_BLOCK iosb = {};
-  status = ZwWriteFile(handle, nullptr, nullptr, nullptr, &iosb, buffer, length,
-                       offset, nullptr);
-  ZwClose(handle);
-  if (written)
-    *written = (ULONG)iosb.Information;
-  return status;
+  return flt_read_write(FALSE, instance, file, offset, length, buffer, flags,
+                        read, callback, context, nullptr, nullptr);
 }
 
 NTSTATUS NTAPI FltWriteFileEx(PVOID instance, PFILE_OBJECT file,
                               PLARGE_INTEGER offset, ULONG length, PVOID buffer,
-                              ULONG flags, PULONG written, PVOID callback,
+                              ULONG flags, PULONG written,
+                              PFLT_COMPLETED_ASYNC_IO_CALLBACK callback,
                               PVOID context, PULONG key, PMDL mdl)
 {
-  (void)key;
-  if (!buffer && mdl)
-    buffer = flt_mdl_va(mdl);
-  return FltWriteFile(instance, file, offset, length, buffer, flags, written,
-                      callback, context);
+  return flt_read_write(TRUE, instance, file, offset, length, buffer, flags,
+                        written, callback, context, key, mdl);
+}
+
+NTSTATUS NTAPI FltWriteFile(PVOID instance, PFILE_OBJECT file,
+                            PLARGE_INTEGER offset, ULONG length, PVOID buffer,
+                            ULONG flags, PULONG written,
+                            PFLT_COMPLETED_ASYNC_IO_CALLBACK callback,
+                            PVOID context)
+{
+  return flt_read_write(TRUE, instance, file, offset, length, buffer, flags,
+                        written, callback, context, nullptr, nullptr);
 }
 
 NTSTATUS NTAPI FltSetInformationFile(PVOID instance, PFILE_OBJECT file,
@@ -3484,31 +3682,11 @@ static void flt_init_instance_strings(PFLT_INSTANCE inst, PFLT_FILTER filter,
   USHORT reg_alt_bytes = 0;
   if ((!altitude || !altitude->Buffer || !altitude->Length) &&
       instance_name && instance_name->Buffer && instance_name->Length) {
-    const WCHAR *leaf = nullptr;
-    USHORT leaf_bytes = 0;
-    flt_filter_leaf_name(filter, &leaf, &leaf_bytes);
-    ULONG leaf_chars = leaf_bytes / sizeof(WCHAR);
-    ULONG iname_chars = instance_name->Length / sizeof(WCHAR);
-    if (leaf && leaf_chars && leaf_chars < 64 && iname_chars < 96) {
-      WCHAR key_path[256] = {};
-      static const WCHAR svc_pfx[] =
-        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
-      static const WCHAR inst_mid[] = L"\\Instances\\";
-      ULONG pos = 0;
-      ULONG pfx_len = RTL_NUMBER_OF(svc_pfx) - 1;
-      ULONG mid_len = RTL_NUMBER_OF(inst_mid) - 1;
-      memcpy(key_path + pos, svc_pfx, pfx_len * sizeof(WCHAR));
-      pos += pfx_len;
-      memcpy(key_path + pos, leaf, leaf_chars * sizeof(WCHAR));
-      pos += leaf_chars;
-      memcpy(key_path + pos, inst_mid, mid_len * sizeof(WCHAR));
-      pos += mid_len;
-      memcpy(key_path + pos, instance_name->Buffer,
-             iname_chars * sizeof(WCHAR));
-      pos += iname_chars;
-      key_path[pos] = 0;
-      flt_read_reg_sz(
-        key_path, L"Altitude", reg_alt, RTL_NUMBER_OF(reg_alt), &reg_alt_bytes);
+    PWCHAR key = flt_instance_key(filter, instance_name);
+    if (key) {
+      flt_read_reg_sz(key, L"Altitude", reg_alt, RTL_NUMBER_OF(reg_alt),
+                      &reg_alt_bytes);
+      ExFreePool(key);
     }
   }
 
@@ -3690,6 +3868,21 @@ static PFLT_INSTANCE flt_find_or_attach_instance(PFLT_FILTER filter,
                                                  PFLT_VOLUME volume)
 {
   PFLT_INSTANCE inst = nullptr;
+  if (filter->DefaultInstanceFlags &
+      INSTANCE_FLAG_DISABLE_AUTOMATIC_ATTACHMENT) {
+    PLIST_ENTRY head = &g_instance_buckets[flt_inst_bucket(filter, volume)];
+    ExAcquireFastMutex(&g_lock);
+    for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+      PFLT_INSTANCE at = CONTAINING_RECORD(e, FLT_INSTANCE, HashLinks);
+      if (at->Filter == filter && at->Volume == volume && !at->Detached) {
+        FltObjectReference(at);
+        inst = at;
+        break;
+      }
+    }
+    ExReleaseFastMutex(&g_lock);
+    return inst;
+  }
   if (!NT_SUCCESS(flt_attach_instance_ex(filter, volume, nullptr, nullptr, 1u,
                                          FALSE, &inst)))
     return nullptr;
@@ -3718,8 +3911,26 @@ static PCUNICODE_STRING flt_effective_altitude(PFLT_FILTER f, PFLT_VOLUME vol)
   return &f->DefaultAltitude;
 }
 
+/* a request a filter makes: only the filters below its instance see it. */
+typedef struct FLT_BELOW_IO {
+  PFLT_INSTANCE Instance;
+  KEVENT Done;
+} FLT_BELOW_IO;
+
+/* the dispatch knows such a request by this routine and its context. */
+static NTSTATUS NTAPI flt_below_done(PDEVICE_OBJECT device, PIRP irp,
+                                     PVOID context)
+{
+  (void)device;
+  (void)irp;
+  FLT_BELOW_IO *below = context;
+  KeSetEvent(&below->Done, IO_NO_INCREMENT, FALSE);
+  return STATUS_MORE_PROCESSING_REQUIRED_;
+}
+
 static ULONG flt_snapshot_filters(UCHAR major, PFLT_VOLUME vol,
-                                  PFLT_FILTER *out, ULONG cap)
+                                  PFLT_INSTANCE below, PFLT_FILTER *out,
+                                  ULONG cap)
 {
   ULONG n = 0;
   UNICODE_STRING alts[32];
@@ -3727,6 +3938,10 @@ static ULONG flt_snapshot_filters(UCHAR major, PFLT_VOLUME vol,
     cap = RTL_NUMBER_OF(alts);
   }
   ExAcquireFastMutex(&g_lock);
+  PCUNICODE_STRING limit = nullptr;
+  if (below)
+    limit = below->Altitude.Length ? &below->Altitude
+                                   : &below->Filter->DefaultAltitude;
   for (PLIST_ENTRY e = g_filters.Flink; e != &g_filters && n < cap;
        e = e->Flink) {
     PFLT_FILTER f = CONTAINING_RECORD(e, FLT_FILTER, Links);
@@ -3734,8 +3949,10 @@ static ULONG flt_snapshot_filters(UCHAR major, PFLT_VOLUME vol,
       continue;
     if (!flt_find_op(f, major))
       continue;
-    FltObjectReference(f);
     PCUNICODE_STRING alt = flt_effective_altitude(f, vol);
+    if (limit && flt_compare_altitudes(alt, limit) >= 0)
+      continue;
+    FltObjectReference(f);
     ULONG pos = n;
     while (pos > 0 && flt_compare_altitudes(alt, &alts[pos - 1]) > 0) {
       out[pos] = out[pos - 1];
@@ -3981,6 +4198,58 @@ static void flt_sync_dirty_to_irp(UCHAR major, PDEVICE_OBJECT device,
   }
 }
 
+/* sends a read, a write or a query below the instance it is for. */
+static NTSTATUS flt_send_below(PFLT_CALLBACK_DATA data)
+{
+  FLT_IO_PARAMETER_BLOCK *iopb = data->Iopb;
+  PFILE_OBJECT file = iopb->TargetFileObject;
+  BOOLEAN transfer = iopb->MajorFunction != IRP_MJ_QUERY_INFORMATION;
+  PVOID buffer = *(PVOID *)(iopb->Parameters + (transfer ? 0x18 : 0x10));
+  PMDL mdl = transfer ? *(PMDL *)(iopb->Parameters + 0x20) : nullptr;
+  PDEVICE_OBJECT device = file ? IoGetBaseFileSystemDeviceObject(file)
+                               : nullptr;
+  memset(&data->IoStatus, 0, sizeof(data->IoStatus));
+  data->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+  if (!device)
+    return data->IoStatus.Status;
+
+  /* the file system takes a buffer, not an mdl. */
+  data->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+  if (!buffer && mdl) {
+    buffer = flt_mdl_va(mdl);
+    if (!buffer)
+      return data->IoStatus.Status;
+  }
+  PIRP irp = IoAllocateIrp(device->StackSize, FALSE);
+  if (!irp)
+    return data->IoStatus.Status;
+
+  FLT_BELOW_IO below = {.Instance = iopb->TargetInstance};
+  KeInitializeEvent(&below.Done, NotificationEvent, FALSE);
+  data->IoStatus.Status = STATUS_SUCCESS;
+  PIO_STACK_LOCATION stack = IoGetNextIrpStackLocation(irp);
+  stack->MajorFunction = iopb->MajorFunction;
+  flt_sync_dirty_to_irp(iopb->MajorFunction, device, stack, irp, data);
+  irp->Flags |= IRP_SYNCHRONOUS_API;
+  irp->UserBuffer = buffer;
+  irp->RequestorMode = data->RequestorMode;
+  irp->Tail.Overlay.Thread = PsGetCurrentThread();
+  irp->Tail.Overlay.OriginalFileObject = file;
+  IoSetCompletionRoutine(irp, flt_below_done, &below, TRUE, TRUE, TRUE);
+  if (IofCallDriver(device, irp) == STATUS_PENDING)
+    KeWaitForSingleObject(&below.Done, Executive, KernelMode, FALSE, nullptr);
+  data->IoStatus = irp->IoStatus;
+  irp->MdlAddress = nullptr;
+  IoFreeIrp(irp);
+
+  LONGLONG offset = *(LONGLONG *)(iopb->Parameters + 0x10);
+  if (transfer && offset >= 0 && NT_SUCCESS(data->IoStatus.Status) &&
+      !(iopb->IrpFlags & IRP_PAGING_IO) && (file->Flags & FO_SYNCHRONOUS_IO))
+    file->CurrentByteOffset.QuadPart =
+        offset + (LONGLONG)data->IoStatus.Information;
+  return data->IoStatus.Status;
+}
+
 static void NTAPI flt_post_irp(PDEVICE_OBJECT device, PIRP irp, PVOID post_ctx);
 
 static NTSTATUS NTAPI flt_pre_irp(PDEVICE_OBJECT device, PIRP irp,
@@ -3996,12 +4265,18 @@ static NTSTATUS NTAPI flt_pre_irp(PDEVICE_OBJECT device, PIRP irp,
   UCHAR major = stack->MajorFunction;
   if (!__atomic_load_n(&g_active_op_counts[major], __ATOMIC_ACQUIRE))
     return STATUS_SUCCESS;
+  const FLT_BELOW_IO *below =
+      stack->CompletionRoutine == flt_below_done ? stack->Context : nullptr;
+  if (below && !below->Instance)
+    return STATUS_SUCCESS;
   PFLT_VOLUME vol = flt_find_or_create_volume(device);
   if (!vol)
     return STATUS_SUCCESS;
 
   PFLT_FILTER list[16];
-  ULONG count = flt_snapshot_filters(major, vol, list, RTL_NUMBER_OF(list));
+  ULONG count = flt_snapshot_filters(major, vol, below ? below->Instance
+                                                       : nullptr,
+                                     list, RTL_NUMBER_OF(list));
   if (!count) {
     FltObjectDereference(vol);
     return STATUS_SUCCESS;
@@ -4035,6 +4310,8 @@ static NTSTATUS NTAPI flt_pre_irp(PDEVICE_OBJECT device, PIRP irp,
     w.InlineIopb.TargetInstance = inst;
 
     w.Data.Flags = FLTFL_CALLBACK_DATA_IRP_OPERATION;
+    if (below)
+      w.Data.Flags |= FLTFL_CALLBACK_DATA_GENERATED_IO;
     w.Data.Thread = cur_thread;
     w.Data.IoStatus = irp->IoStatus;
     w.Data.RequestorMode = irp->RequestorMode;
@@ -4184,7 +4461,7 @@ static NTSTATUS NTAPI flt_pre_section_sync(PFILE_OBJECT file, ULONG sync_type,
 
   PFLT_FILTER list[16];
   ULONG count = flt_snapshot_filters(IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
-                                     vol, list, RTL_NUMBER_OF(list));
+                                     vol, nullptr, list, RTL_NUMBER_OF(list));
   if (!count) {
     FltObjectDereference(vol);
     return STATUS_SUCCESS;
@@ -4354,7 +4631,7 @@ static void NTAPI flt_release_section_sync(PFILE_OBJECT file)
     return;
   PFLT_FILTER list[16];
   ULONG count = flt_snapshot_filters(
-      IRP_MJ_RELEASE_FOR_SECTION_SYNCHRONIZATION, vol, list,
+      IRP_MJ_RELEASE_FOR_SECTION_SYNCHRONIZATION, vol, nullptr, list,
       RTL_NUMBER_OF(list));
   if (!count) {
     FltObjectDereference(vol);
@@ -5743,6 +6020,31 @@ PVOID NTAPI FltRetrieveFileInfoOnCreateCompletion(PFLT_FILTER filter,
 
 /* ---------------- callback data alloc, i/o execution, cancel & redirection */
 
+/* with no instance, the request goes straight to the file system. */
+static NTSTATUS flt_new_callback_data(PFLT_INSTANCE instance, PFILE_OBJECT file,
+                                      PFLT_CALLBACK_DATA *out)
+{
+  if (instance && instance->Hdr.Magic != FLT_MAGIC_INSTANCE)
+    return STATUS_INVALID_PARAMETER;
+  FLT_CBD_WRAPPER *w =
+      ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*w), FLT_TAG);
+  if (!w)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  flt_cbd_init_wrapper(w, nullptr);
+  w->WrapperFlags = FLT_CBD_FLAG_ALLOCATED;
+  if (instance)
+    FltObjectReference(instance);
+  w->AllocInstance = instance;
+  w->Data.Flags = FLTFL_CALLBACK_DATA_IRP_OPERATION |
+                  FLTFL_CALLBACK_DATA_GENERATED_IO;
+  w->Data.Thread = PsGetCurrentThread();
+  w->Data.RequestorMode = KernelMode;
+  w->InlineIopb.TargetInstance = instance;
+  w->InlineIopb.TargetFileObject = file;
+  *out = &w->Data;
+  return STATUS_SUCCESS;
+}
+
 NTSTATUS NTAPI FltAllocateCallbackDataEx(PFLT_INSTANCE instance,
                                          PFILE_OBJECT file_object, ULONG flags,
                                          PFLT_CALLBACK_DATA *ret_data)
@@ -5751,25 +6053,9 @@ NTSTATUS NTAPI FltAllocateCallbackDataEx(PFLT_INSTANCE instance,
   if (!ret_data)
     return STATUS_INVALID_PARAMETER;
   *ret_data = nullptr;
-  if (!instance || instance->Hdr.Magic != FLT_MAGIC_INSTANCE)
+  if (!instance)
     return STATUS_INVALID_PARAMETER;
-
-  FLT_CBD_WRAPPER *w =
-      ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*w), FLT_TAG);
-  if (!w)
-    return STATUS_INSUFFICIENT_RESOURCES;
-  flt_cbd_init_wrapper(w, nullptr);
-  w->WrapperFlags = FLT_CBD_FLAG_ALLOCATED;
-  FltObjectReference(instance);
-  w->AllocInstance = instance;
-  w->Data.Flags = FLTFL_CALLBACK_DATA_IRP_OPERATION |
-                  FLTFL_CALLBACK_DATA_GENERATED_IO;
-  w->Data.Thread = PsGetCurrentThread();
-  w->Data.RequestorMode = KernelMode;
-  w->InlineIopb.TargetInstance = instance;
-  w->InlineIopb.TargetFileObject = file_object;
-  *ret_data = &w->Data;
-  return STATUS_SUCCESS;
+  return flt_new_callback_data(instance, file_object, ret_data);
 }
 
 NTSTATUS NTAPI FltAllocateCallbackData(PFLT_INSTANCE instance,
@@ -5808,39 +6094,10 @@ static NTSTATUS flt_exec_cbd_irp(PFLT_CALLBACK_DATA data)
   ULONG returned = 0;
 
   switch (iopb->MajorFunction) {
-  case IRP_MJ_READ: {
-    ULONG len = *(ULONG *)(p + 0x00);
-    ULONG key = *(ULONG *)(p + 0x08);
-    LARGE_INTEGER off = *(LARGE_INTEGER *)(p + 0x10);
-    PVOID buf = *(PVOID *)(p + 0x18);
-    PMDL mdl = *(PMDL *)(p + 0x20);
-    st = FltReadFileEx(inst, file, &off, len, buf, 0, &returned, nullptr,
-                       nullptr, &key, mdl);
-    data->IoStatus.Status = st;
-    data->IoStatus.Information = returned;
-    return st;
-  }
-  case IRP_MJ_WRITE: {
-    ULONG len = *(ULONG *)(p + 0x00);
-    ULONG key = *(ULONG *)(p + 0x08);
-    LARGE_INTEGER off = *(LARGE_INTEGER *)(p + 0x10);
-    PVOID buf = *(PVOID *)(p + 0x18);
-    PMDL mdl = *(PMDL *)(p + 0x20);
-    st = FltWriteFileEx(inst, file, &off, len, buf, 0, &returned, nullptr,
-                        nullptr, &key, mdl);
-    data->IoStatus.Status = st;
-    data->IoStatus.Information = returned;
-    return st;
-  }
-  case IRP_MJ_QUERY_INFORMATION: {
-    ULONG len = *(ULONG *)(p + 0x00);
-    FILE_INFORMATION_CLASS klass = *(FILE_INFORMATION_CLASS *)(p + 0x08);
-    PVOID buf = *(PVOID *)(p + 0x10);
-    st = FltQueryInformationFile(inst, file, buf, len, klass, &returned);
-    data->IoStatus.Status = st;
-    data->IoStatus.Information = returned;
-    return st;
-  }
+  case IRP_MJ_READ:
+  case IRP_MJ_WRITE:
+  case IRP_MJ_QUERY_INFORMATION:
+    return flt_send_below(data);
   case IRP_MJ_SET_INFORMATION: {
     ULONG len = *(ULONG *)(p + 0x00);
     FILE_INFORMATION_CLASS klass = *(FILE_INFORMATION_CLASS *)(p + 0x08);
@@ -6021,9 +6278,6 @@ void NTAPI FltPerformSynchronousIo(PFLT_CALLBACK_DATA data)
     return;
   flt_exec_cbd_irp(data);
 }
-
-typedef void(NTAPI *PFLT_COMPLETED_ASYNC_IO_CALLBACK)(PFLT_CALLBACK_DATA data,
-                                                      PVOID context);
 
 typedef struct _FLT_ASYNC_IO_CTX {
   WORK_QUEUE_ITEM WorkItem;
@@ -6340,6 +6594,22 @@ NTSTATUS NTAPI FltAttachVolume(PFLT_FILTER filter, PFLT_VOLUME volume,
                                PCUNICODE_STRING instance_name,
                                PFLT_INSTANCE *ret_instance)
 {
+  if (!filter || filter->Hdr.Magic != FLT_MAGIC_FILTER)
+    return STATUS_INVALID_PARAMETER;
+  ULONG flags = filter->DefaultInstanceFlags;
+  if (instance_name && instance_name->Buffer && instance_name->Length) {
+    flags = 0;
+    PWCHAR key = flt_instance_key(filter, instance_name);
+    if (key) {
+      flt_read_reg_dword(key, L"Flags", &flags);
+      ExFreePool(key);
+    }
+  }
+  if (flags & INSTANCE_FLAG_DISABLE_MANUAL_ATTACHMENT) {
+    if (ret_instance)
+      *ret_instance = nullptr;
+    return STATUS_FLT_DO_NOT_ATTACH;
+  }
   return flt_attach_instance_ex(filter, volume, nullptr, instance_name, 0x02u,
                                 TRUE, ret_instance);
 }

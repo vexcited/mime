@@ -34,7 +34,9 @@ static void NTAPI timer_dispatch(PKDPC dpc, PVOID context, PVOID argument1, PVOI
     for (PLIST_ENTRY e = g_timers.Flink; e != &g_timers && left; e = e->Flink) {
         PIO_TIMER timer = CONTAINING_RECORD(e, IO_TIMER, TimerList);
         if (timer->TimerFlag) {
-            timer->TimerRoutine(timer->DeviceObject, timer->Context);
+            KiInvokeCallback4((PVOID)timer->TimerRoutine, FALSE,
+                              (ULONG_PTR)timer->DeviceObject,
+                              (ULONG_PTR)timer->Context, 0, 0);
             left--;
         }
     }

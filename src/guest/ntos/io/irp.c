@@ -215,7 +215,10 @@ BOOLEAN NTAPI IoCancelIrp(PIRP irp)
     if (irp->CurrentLocation > irp->StackCount + 1)
         KeBugCheckEx(0x48, (ULONG_PTR)irp, (ULONG_PTR)routine, 0, 0); /* CANCEL_STATE_IN_COMPLETED_IRP. */
     irp->CancelIrql = irql;
-    routine(irp->Tail.Overlay.CurrentStackLocation->DeviceObject, irp);
+    KiInvokeCallback4((PVOID)routine, FALSE,
+                      (ULONG_PTR)irp->Tail.Overlay.CurrentStackLocation
+                        ->DeviceObject,
+                      (ULONG_PTR)irp, 0, 0);
     return TRUE;
 }
 

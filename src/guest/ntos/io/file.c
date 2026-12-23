@@ -1265,7 +1265,8 @@ static NTSTATUS buffered_control(PFILE_OBJECT file, ACCESS_MASK rights, UCHAR ma
         if ((NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) && out_len && io.Information)
             KiCopyToUser(output, buf, (ULONG)(io.Information < out_len ? io.Information : out_len));
     }
-    io.Status = status;
+    if (buf)
+        io.Status = status;
     store_iosb(iosb, &io);
     if (event) {
         PKEVENT ev;
@@ -1274,8 +1275,8 @@ static NTSTATUS buffered_control(PFILE_OBJECT file, ACCESS_MASK rights, UCHAR ma
             ObDereferenceObject(ev);
         }
     }
-    if (!NT_ERROR(status))
-        IopPostCompletion(file, apc_context, status, io.Information, TRUE);
+    if (!NT_ERROR(io.Status))
+        IopPostCompletion(file, apc_context, io.Status, io.Information, TRUE);
     if (buf)
         ExFreePool(buf);
     return status;

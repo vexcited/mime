@@ -86,10 +86,17 @@ typedef struct _PC_ADAPTER_EXT {
 static KSPIN_LOCK g_pc_lock = 0;
 static LIST_ENTRY g_pc_resources = {&g_pc_resources, &g_pc_resources};
 
+typedef NTSTATUS(NTAPI *PC_START_DEVICE)(
+  PDEVICE_OBJECT device,
+  PIRP irp,
+  PVOID resource_list
+);
+
 typedef struct _PC_COM_VTBL {
   NTSTATUS(NTAPI *QueryInterface)(PVOID self, const GUID *riid, PVOID *out);
   ULONG(NTAPI *AddRef)(PVOID self);
   ULONG(NTAPI *Release)(PVOID self);
+  PVOID Methods[16];
 } PC_COM_VTBL;
 
 typedef struct _PC_PORT_OBJ {
@@ -103,6 +110,17 @@ typedef struct _PC_REG_OBJ {
   volatile LONG Refs;
   HANDLE KeyHandle;
 } PC_REG_OBJ;
+
+/* the methods mime has nothing behind, an adapter calls them all the same. */
+static NTSTATUS NTAPI pc_refuse(void)
+{
+  return STATUS_NOT_IMPLEMENTED;
+}
+
+static ULONG_PTR NTAPI pc_nothing(void)
+{
+  return 0;
+}
 
 static NTSTATUS NTAPI pc_port_qi(PVOID self, const GUID *riid, PVOID *out)
 {
@@ -135,8 +153,36 @@ static ULONG NTAPI pc_port_release(PVOID self)
 static const PC_COM_VTBL g_pc_port_vtbl = {
   pc_port_qi,
   pc_port_addref,
-  pc_port_release
+  pc_port_release,
+  {[0 ... 15] = pc_refuse}
 };
+
+/* an IResourceList without an entry, plug and play has no resources to give. */
+static const PC_COM_VTBL g_pc_resources_vtbl = {
+  pc_port_qi,
+  pc_port_addref,
+  pc_port_release,
+  {
+    pc_nothing, /* NumberOfEntries */
+    pc_nothing, /* NumberOfEntriesOfType */
+    pc_nothing, /* FindTranslatedEntry */
+    pc_nothing, /* FindUntranslatedEntry */
+    pc_refuse,  /* AddEntry */
+    pc_refuse,  /* AddEntryFromParent */
+    pc_nothing, /* TranslatedList */
+    pc_nothing, /* UntranslatedList */
+  }
+};
+
+static PC_PORT_OBJ *pc_new_object(const PC_COM_VTBL *vtbl)
+{
+  PC_PORT_OBJ *obj = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*obj), PC_TAG);
+  if (obj) {
+    obj->Vtbl = vtbl;
+    obj->Refs = 1;
+  }
+  return obj;
+}
 
 static NTSTATUS NTAPI pc_reg_qi(PVOID self, const GUID *riid, PVOID *out)
 {
@@ -172,7 +218,8 @@ static ULONG NTAPI pc_reg_release(PVOID self)
 static const PC_COM_VTBL g_pc_reg_vtbl = {
   pc_reg_qi,
   pc_reg_addref,
-  pc_reg_release
+  pc_reg_release,
+  {[0 ... 15] = pc_refuse}
 };
 
 static NTSTATUS NTAPI pc_sync_completion(
@@ -209,6 +256,81 @@ NTSTATUS NTAPI PcForwardIrpSynchronous(PDEVICE_OBJECT device, PIRP irp)
   return st;
 }
 
+static void pc_free_list(PC_ADAPTER_EXT *ext, PLIST_ENTRY list)
+{
+  for (;;) {
+    KIRQL irql;
+    KeAcquireSpinLock(&ext->Lock, &irql);
+    PLIST_ENTRY entry = IsListEmpty(list) ? nullptr : RemoveHeadList(list);
+    KeReleaseSpinLock(&ext->Lock, irql);
+    if (!entry) {
+      return;
+    }
+    ExFreePoolWithTag(entry, PC_TAG);
+  }
+}
+
+/* forgets what the adapter registered when it started. */
+static void pc_stop(PC_ADAPTER_EXT *ext)
+{
+  pc_free_list(ext, &ext->Connections);
+  pc_free_list(ext, &ext->Subdevices);
+  ext->PowerMgmt = nullptr;
+  ext->PnpMgmt = nullptr;
+}
+
+static NTSTATUS pc_start(PDEVICE_OBJECT device, PIRP irp)
+{
+  PC_ADAPTER_EXT *ext = (PC_ADAPTER_EXT *)device->DeviceExtension;
+  NTSTATUS st = PcForwardIrpSynchronous(device, irp);
+  if (NT_SUCCESS(st) && ext->StartDevice) {
+    PC_PORT_OBJ *resources = pc_new_object(&g_pc_resources_vtbl);
+    st = resources
+      ? ((PC_START_DEVICE)ext->StartDevice)(device, irp, resources)
+      : STATUS_INSUFFICIENT_RESOURCES;
+    if (resources) {
+      pc_port_release(resources);
+    }
+    if (!NT_SUCCESS(st)) {
+      pc_stop(ext);
+    }
+  }
+  irp->IoStatus.Status = st;
+  IofCompleteRequest(irp, IO_NO_INCREMENT);
+  return st;
+}
+
+static NTSTATUS pc_pnp(PDEVICE_OBJECT device, PIRP irp)
+{
+  PC_ADAPTER_EXT *ext = (PC_ADAPTER_EXT *)device->DeviceExtension;
+  PDEVICE_OBJECT lower = ext->LowerDevice;
+  UCHAR minor = IoGetCurrentIrpStackLocation(irp)->MinorFunction;
+  switch (minor) {
+    case IRP_MN_START_DEVICE:
+      return pc_start(device, irp);
+    case IRP_MN_STOP_DEVICE:
+    case IRP_MN_SURPRISE_REMOVAL:
+    case IRP_MN_REMOVE_DEVICE:
+      pc_stop(ext);
+      irp->IoStatus.Status = STATUS_SUCCESS;
+      break;
+    case IRP_MN_QUERY_REMOVE_DEVICE:
+    case IRP_MN_CANCEL_REMOVE_DEVICE:
+    case IRP_MN_QUERY_STOP_DEVICE:
+    case IRP_MN_CANCEL_STOP_DEVICE:
+      irp->IoStatus.Status = STATUS_SUCCESS;
+      break;
+  }
+
+  IoSkipCurrentIrpStackLocation(irp);
+  NTSTATUS st = IofCallDriver(lower, irp);
+  if (minor == IRP_MN_REMOVE_DEVICE) {
+    IoDetachDevice(lower);
+    IoDeleteDevice(device);
+  }
+  return st;
+}
+
 NTSTATUS NTAPI PcDispatchIrp(PDEVICE_OBJECT device, PIRP irp)
 {
   if (!device || !irp) {
@@ -216,6 +338,9 @@ NTSTATUS NTAPI PcDispatchIrp(PDEVICE_OBJECT device, PIRP irp)
   }
   PC_ADAPTER_EXT *ext = (PC_ADAPTER_EXT *)device->DeviceExtension;
   if (ext && ext->Magic == PC_MAGIC && ext->LowerDevice) {
+    if (IoGetCurrentIrpStackLocation(irp)->MajorFunction == IRP_MJ_PNP) {
+      return pc_pnp(device, irp);
+    }
     IoSkipCurrentIrpStackLocation(irp);
     return IofCallDriver(ext->LowerDevice, irp);
   }
@@ -277,6 +402,10 @@ NTSTATUS NTAPI PcAddAdapterDevice(
   InitializeListHead(&ext->Connections);
   KeInitializeSpinLock(&ext->Lock);
   ext->LowerDevice = IoAttachDeviceToDeviceStack(fdo, physical_device);
+  if (!ext->LowerDevice) {
+    IoDeleteDevice(fdo);
+    return STATUS_NO_SUCH_DEVICE;
+  }
   fdo->Flags &= ~DO_DEVICE_INITIALIZING;
   return STATUS_SUCCESS;
 }
@@ -286,13 +415,10 @@ NTSTATUS NTAPI PcNewPort(PVOID *out_port, const GUID *class_id)
   if (!out_port || !class_id) {
     return STATUS_INVALID_PARAMETER;
   }
-  PC_PORT_OBJ *obj = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*obj), PC_TAG);
+  PC_PORT_OBJ *obj = pc_new_object(&g_pc_port_vtbl);
   if (!obj) {
     return STATUS_INSUFFICIENT_RESOURCES;
   }
-  memset(obj, 0, sizeof(*obj));
-  obj->Vtbl = &g_pc_port_vtbl;
-  obj->Refs = 1;
   obj->ClassId = *class_id;
   *out_port = obj;
   return STATUS_SUCCESS;

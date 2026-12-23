@@ -13,25 +13,51 @@
 #include "../se/se.h"
 
 #define INSTANCE_CHARS 200
-#define LINK_CHARS 260
-#define REFERENCE_CHARS 32
 #define CLASS_CHARS 40
+#define DEVICE_PATH_CHARS 128
+
+#define STATUS_NOINTERFACE ((NTSTATUS)0xC00002B9L)
+#define PNP_DETECTED_FATAL_ERROR 0xCA
+
+/* what comes of an interface a driver enables. */
+typedef enum PNP_GATE {
+  GATE_OPEN,
+  GATE_WAITS, /* it turns on once the device started. */
+  GATE_SHUT,
+} PNP_GATE;
 
 typedef struct DEVNODE {
     LIST_ENTRY Links;
     struct DEVNODE *Parent;
     WCHAR Instance[INSTANCE_CHARS];
     WCHAR Class[CLASS_CHARS]; /* the setup class, a guid in braces. */
-    WCHAR DevicePath[128];
+    WCHAR DevicePath[DEVICE_PATH_CHARS];
     PDEVICE_OBJECT Pdo;
     LIST_ENTRY Interfaces;
+    LIST_ENTRY Stack;    /* the drivers added to the device, from the bottom. */
+    PDEVICE_OBJECT Base; /* the device their stack stands on. */
+    PDEVICE_OBJECT Own;  /* made for the stack when no device of mime is. */
+    ULONG OwnNumber;
+    ULONG Refs;
+    ULONG Pass;
+    PNP_GATE Gate;
+    BOOLEAN Started, Surprised, Gone;
+    BOOLEAN Reported; /* by its bus driver. it holds its parent. */
+    BOOLEAN Missing;  /* its bus driver no longer reports it. */
+    BOOLEAN Rescan;   /* its drivers are to be asked for its children. */
 } DEVNODE;
+
+#define OWN_DEVICE_NAME L"\\Device\\%08x"
 
 typedef struct DEVINTERFACE {
     LIST_ENTRY Links;
     GUID Class;
-    WCHAR Link[LINK_CHARS]; /* the name in \GLOBAL??. */
-    WCHAR Reference[REFERENCE_CHARS]; /* the reference string, which ends the interface path. */
+    WCHAR Link[IOP_LINK_CHARS]; /* the name in \GLOBAL??. */
+    WCHAR Reference[IOP_REFERENCE_CHARS]; /* the reference string, which ends the interface path. */
+    WCHAR Target[DEVICE_PATH_CHARS]; /* the device the link leads to. */
+    BOOLEAN Registered; /* by a driver. */
+    BOOLEAN Enabled;
+    BOOLEAN Deferred; /* enabled before the device started. */
 } DEVINTERFACE;
 
 /*
@@ -49,9 +75,32 @@ static BOOLEAN g_ready;
 static ULONG g_generation = 1;
 static PNP_EPOCH *g_epoch;
 
+static LIST_ENTRY g_drivers = {&g_drivers, &g_drivers};
+/* the nodes out of the tree whose stack is still there. */
+static LIST_ENTRY g_leaving = {&g_leaving, &g_leaving};
+static PKTHREAD g_owner; /* the thread that works on the stacks. */
+static BOOLEAN g_dirty;  /* there is more for it to do. */
+static KEVENT g_idle;    /* signaled while there is no such thread. */
+
+static void stacks_changed(void);
+
+/* from irp.c, driverapi.c, po and ex. */
+NTSTATUS NTAPI IoSynchronousCallDriver(PDEVICE_OBJECT device, PIRP irp);
+PDEVICE_OBJECT NTAPI IoGetAttachedDeviceReference(PDEVICE_OBJECT device);
+POWER_STATE NTAPI PoSetPowerState(PDEVICE_OBJECT device, POWER_STATE_TYPE type,
+                                  POWER_STATE state);
+
+typedef struct _WORK_QUEUE_ITEM {
+  LIST_ENTRY List;
+  void(NTAPI *WorkerRoutine)(PVOID parameter);
+  PVOID Parameter;
+} WORK_QUEUE_ITEM;
+void NTAPI ExQueueWorkItem(WORK_QUEUE_ITEM *item, ULONG type);
+
 static void lock(void)
 {
     if (!g_ready) {
+        KeInitializeEvent(&g_idle, NotificationEvent, TRUE);
         KeInitializeGuardedMutex(&g_lock);
         g_ready = TRUE;
     }
@@ -96,6 +145,19 @@ static DEVNODE *find(PCWSTR instance)
     return nullptr;
 }
 
+/* lock held. the node a device object stands for, while it is in the tree. */
+static DEVNODE *node_of(PDEVICE_OBJECT device)
+{
+  PDEVOBJ_EXTENSION ext = device->DeviceObjectExtension;
+  for (LIST_ENTRY *e = g_devnodes.Flink; ext && e != &g_devnodes;
+       e = e->Flink) {
+    DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
+    if (ext->DeviceNode == d)
+      return d;
+  }
+  return nullptr;
+}
+
 /* ------------------------------------------------------------------ the registry */
 
 /* REG_SZ, or REG_MULTI_SZ when the value ends in two nulls. */
@@ -138,11 +200,37 @@ static void device_subkeys(PCWSTR instance)
         properties->Sd = sd;
 }
 
-/* adds a device under its parent, with the properties windows' installers would leave in its Enum key. */
-NTSTATUS NTAPI MimePnpAddDevice(PCWSTR instance, PCWSTR parent, const MIME_DEVICE_PROPERTIES *props)
+static DEVNODE *make_node(PCWSTR instance, PCWSTR klass)
 {
-    if (wcslen(instance) >= INSTANCE_CHARS)
-        return STATUS_NAME_TOO_LONG;
+  DEVNODE *d = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*d),
+                               KI_TAG('P', 'n', 'p', 'D'));
+  if (!d)
+    return nullptr;
+  wcscpy(d->Instance, instance);
+  if (klass && wcslen(klass) < CLASS_CHARS)
+    wcscpy(d->Class, klass);
+  InitializeListHead(&d->Interfaces);
+  InitializeListHead(&d->Stack);
+  d->Refs = 1;
+  return d;
+}
+
+static NTSTATUS insert_node(PCWSTR instance, PCWSTR parent, PCWSTR klass)
+{
+  DEVNODE *d = make_node(instance, klass);
+  if (!d)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  lock();
+  d->Parent = parent ? find(parent) : nullptr;
+  InsertTailList(&g_devnodes, &d->Links);
+  changed();
+  unlock();
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS write_properties(PCWSTR instance,
+                                 const MIME_DEVICE_PROPERTIES *props)
+{
     WCHAR path[INSTANCE_CHARS + 64] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\";
     wcscat(path, instance);
     /*
@@ -172,20 +260,20 @@ NTSTATUS NTAPI MimePnpAddDevice(PCWSTR instance, PCWSTR parent, const MIME_DEVIC
     device_subkeys(instance);
     if (locked)
         CmpUnlock();
-    DEVNODE *d = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*d), KI_TAG('P', 'n', 'p', 'D'));
-    if (!d)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    memset(d, 0, sizeof(*d));
-    memcpy(d->Instance, instance, (wcslen(instance) + 1) * sizeof(WCHAR));
-    if (props->ClassGuid && wcslen(props->ClassGuid) < CLASS_CHARS)
-        wcscpy(d->Class, props->ClassGuid);
-    InitializeListHead(&d->Interfaces);
-    lock();
-    d->Parent = parent ? find(parent) : nullptr;
-    InsertTailList(&g_devnodes, &d->Links);
-    changed();
-    unlock();
     return STATUS_SUCCESS;
+}
+
+/* adds a device under its parent, with the properties windows' installers would leave in its Enum key. */
+NTSTATUS NTAPI MimePnpAddDevice(PCWSTR instance, PCWSTR parent, const MIME_DEVICE_PROPERTIES *props)
+{
+    if (wcslen(instance) >= INSTANCE_CHARS)
+        return STATUS_NAME_TOO_LONG;
+    NTSTATUS status = write_properties(instance, props);
+    if (NT_SUCCESS(status))
+        status = insert_node(instance, parent, props->ClassGuid);
+    if (NT_SUCCESS(status))
+        stacks_changed();
+    return status;
 }
 
 /* shows the devices there are now to the visitor, which runs without the lock and may add interfaces and devices. */
@@ -223,21 +311,182 @@ static void interface_path(const DEVINTERFACE *i, PWSTR out, SIZE_T chars)
 
 static void notify(const DEVINTERFACE *i, BOOLEAN arrival)
 {
-    WCHAR path[LINK_CHARS + REFERENCE_CHARS + 2];
+    WCHAR path[IOP_INTERFACE_CHARS];
     interface_path(i, path, RTL_NUMBER_OF(path));
     IopPnpInterfaceChanged(&i->Class, path, arrival);
 }
 
-static void remove_interface(DEVINTERFACE *i)
+/* path has no \\?\ prefix. */
+static BOOLEAN path_matches(const DEVINTERFACE *i, PCWSTR path)
 {
-    notify(i, FALSE);
-    WCHAR path[LINK_CHARS + 16] = L"\\GLOBAL??\\";
-    wcscat(path, i->Link);
+    SIZE_T n = wcslen(i->Link);
+    if (_wcsnicmp(path, i->Link, n))
+        return FALSE;
+    if (!i->Reference[0])
+        return path[n] == 0;
+    return path[n] == L'\\' && same(path + n + 1, i->Reference);
+}
+
+/*
+ * windows names an interface by its instance id with # for \, then the class
+ * in braces. a reference string follows the path after a backslash: it is not
+ * part of the link, it is the name the device is opened with.
+ */
+static void make_link(PWSTR out, PCWSTR instance, const GUID *klass)
+{
+  SIZE_T n = 0;
+  for (; instance[n]; n++)
+    out[n] = instance[n] == L'\\' || instance[n] == L'/' ? L'#' : instance[n];
+  _snwprintf(out + n, IOP_LINK_CHARS - n,
+             L"#{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+             klass->Data1, klass->Data2, klass->Data3, klass->Data4[0],
+             klass->Data4[1], klass->Data4[2], klass->Data4[3],
+             klass->Data4[4], klass->Data4[5], klass->Data4[6],
+             klass->Data4[7]);
+}
+
+/* lock held. */
+static DEVINTERFACE *find_interface(DEVNODE *d, const GUID *klass,
+                                    PCWSTR reference)
+{
+  for (LIST_ENTRY *e = d->Interfaces.Flink; e != &d->Interfaces; e = e->Flink) {
+    DEVINTERFACE *i = CONTAINING_RECORD(e, DEVINTERFACE, Links);
+    if (!memcmp(&i->Class, klass, sizeof(*klass)) &&
+        same(i->Reference, reference))
+      return i;
+  }
+  return nullptr;
+}
+
+/* lock held. */
+static DEVINTERFACE *find_path(PCWSTR path, DEVNODE **owner)
+{
+  for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
+    DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
+    for (LIST_ENTRY *f = d->Interfaces.Flink; f != &d->Interfaces;
+         f = f->Flink) {
+      DEVINTERFACE *i = CONTAINING_RECORD(f, DEVINTERFACE, Links);
+      if (path_matches(i, path)) {
+        *owner = d;
+        return i;
+      }
+    }
+  }
+  return nullptr;
+}
+
+/* interfaces that differ in their reference string alone have one link. */
+static BOOLEAN link_in_use(const DEVNODE *d, const DEVINTERFACE *except)
+{
+  for (LIST_ENTRY *e = d->Interfaces.Flink; e != &d->Interfaces; e = e->Flink) {
+    DEVINTERFACE *i = CONTAINING_RECORD(e, DEVINTERFACE, Links);
+    if (i != except && i->Enabled && same(i->Link, except->Link))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static void link_name(const DEVINTERFACE *i, PWSTR path, PUNICODE_STRING name)
+{
+  wcscpy(path, L"\\GLOBAL??\\");
+  wcscat(path, i->Link);
+  RtlInitUnicodeString(name, path);
+}
+
+/* lock held. */
+static NTSTATUS enable_interface(DEVNODE *d, DEVINTERFACE *i)
+{
+  if (!link_in_use(d, i)) {
+    WCHAR path[IOP_LINK_CHARS + 16];
+    UNICODE_STRING name, target;
+    link_name(i, path, &name);
+    RtlInitUnicodeString(&target, i->Target);
+    NTSTATUS status = IoCreateSymbolicLink(&name, &target);
+    if (!NT_SUCCESS(status) && status != STATUS_OBJECT_NAME_COLLISION)
+      return status;
+  }
+  i->Enabled = TRUE;
+  notify(i, TRUE);
+  changed();
+  return STATUS_SUCCESS;
+}
+
+/* lock held. */
+static void disable_interface(DEVNODE *d, DEVINTERFACE *i)
+{
+  i->Deferred = FALSE;
+  if (!i->Enabled)
+    return;
+  notify(i, FALSE);
+  i->Enabled = FALSE;
+  if (!link_in_use(d, i)) {
+    WCHAR path[IOP_LINK_CHARS + 16];
     UNICODE_STRING name;
-    RtlInitUnicodeString(&name, path);
+    link_name(i, path, &name);
     IoDeleteSymbolicLink(&name);
-    RemoveEntryList(&i->Links);
-    ExFreePool(i);
+  }
+  changed();
+}
+
+static void remove_interface(DEVNODE *d, DEVINTERFACE *i)
+{
+  disable_interface(d, i);
+  RemoveEntryList(&i->Links);
+  ExFreePool(i);
+}
+
+static void unbind_device(PDEVICE_OBJECT device, DEVNODE *d)
+{
+  PDEVOBJ_EXTENSION ext = device ? device->DeviceObjectExtension : nullptr;
+  if (ext && ext->DeviceNode == d)
+    ext->DeviceNode = nullptr;
+}
+
+/* lock held. */
+static DEVNODE *reported_child(DEVNODE *bus, BOOLEAN missing)
+{
+  for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
+    DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
+    if (d->Reported && d->Parent == bus && (d->Missing || !missing))
+      return d;
+  }
+  return nullptr;
+}
+
+/* lock held. its drivers are told by a worker, the callers hold locks. */
+static void leave_node(DEVNODE *d)
+{
+  for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
+    DEVNODE *c = CONTAINING_RECORD(e, DEVNODE, Links);
+    if (c->Parent == d)
+      c->Parent = nullptr;
+  }
+  unbind_device(d->Pdo, d);
+  unbind_device(d->Base, d);
+  unbind_device(d->Own, d);
+  d->Pdo = nullptr;
+  d->Gone = TRUE;
+  while (!IsListEmpty(&d->Interfaces))
+    remove_interface(
+      d, CONTAINING_RECORD(d->Interfaces.Flink, DEVINTERFACE, Links));
+  RemoveEntryList(&d->Links);
+  if (d->Base || d->Own || d->Refs > 1)
+    InsertTailList(&g_leaving, &d->Links);
+  else
+    ExFreePool(d);
+  changed();
+}
+
+/* lock held. the devices a bus driver reported leave before their bus. */
+static void leave_tree(DEVNODE *d)
+{
+  for (BOOLEAN done = FALSE; !done;) {
+    DEVNODE *last = d;
+    for (DEVNODE *c; (c = reported_child(last, FALSE));)
+      last = c;
+    done = last == d;
+    leave_node(last);
+  }
 }
 
 /* removes a device and its children; like windows, their Enum keys stay. */
@@ -245,77 +494,52 @@ void NTAPI MimePnpRemoveDevice(PCWSTR instance)
 {
     lock();
     DEVNODE *d = find(instance);
-    if (d) {
-        for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes;) {
-            DEVNODE *c = CONTAINING_RECORD(e, DEVNODE, Links);
-            e = e->Flink;
-            if (c->Parent == d)
-                c->Parent = nullptr;
-        }
-        if (d->Pdo && d->Pdo->DeviceObjectExtension &&
-            ((PDEVOBJ_EXTENSION)d->Pdo->DeviceObjectExtension)->DeviceNode == d)
-            ((PDEVOBJ_EXTENSION)d->Pdo->DeviceObjectExtension)->DeviceNode = nullptr;
-        while (!IsListEmpty(&d->Interfaces))
-            remove_interface(CONTAINING_RECORD(d->Interfaces.Flink, DEVINTERFACE, Links));
-        RemoveEntryList(&d->Links);
-        ExFreePool(d);
-        changed();
-    }
+    if (d)
+        leave_tree(d);
     unlock();
+    stacks_changed();
 }
 
-/*
- * windows names an interface by its instance id with # for \, then the class in braces, lowercase as device paths
- * show it. a reference string follows the path after a backslash: it is not part of the link, it is the name the
- * device is opened with.
- */
 NTSTATUS NTAPI MimePnpAddInterfaceRef(PCWSTR instance, const GUID *klass, PCWSTR device, PCWSTR reference)
 {
-    if (reference && wcslen(reference) >= REFERENCE_CHARS)
+    if (!reference)
+        reference = L"";
+    if (wcslen(reference) >= IOP_REFERENCE_CHARS || wcslen(device) >= DEVICE_PATH_CHARS)
         return STATUS_NAME_TOO_LONG;
+    DEVINTERFACE *i = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*i), KI_TAG('P', 'n', 'p', 'I'));
+    if (!i)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    i->Class = *klass;
+    wcscpy(i->Reference, reference);
+    wcscpy(i->Target, device);
+    BOOLEAN bind_now = FALSE;
     lock();
     DEVNODE *d = find(instance);
-    if (!d) {
-        unlock();
-        return STATUS_NO_SUCH_DEVICE;
-    }
-    DEVINTERFACE *i = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*i), KI_TAG('P', 'n', 'p', 'I'));
-    if (!i) {
-        unlock();
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    memset(i, 0, sizeof(*i));
-    i->Class = *klass;
-    if (reference)
-        wcscpy(i->Reference, reference);
-    SIZE_T n = 0;
-    for (PCWSTR p = instance; *p && n < LINK_CHARS - 40; p++)
-        i->Link[n++] = *p == L'\\' ? L'#' : (WCHAR)towlower(*p);
-    _snwprintf(i->Link + n, LINK_CHARS - n, L"#{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
-                        klass->Data1, klass->Data2, klass->Data3, klass->Data4[0], klass->Data4[1], klass->Data4[2],
-                        klass->Data4[3], klass->Data4[4], klass->Data4[5], klass->Data4[6], klass->Data4[7]);
-    WCHAR path[LINK_CHARS + 16] = L"\\GLOBAL??\\";
-    wcscat(path, i->Link);
-    UNICODE_STRING link, target;
-    RtlInitUnicodeString(&link, path);
-    RtlInitUnicodeString(&target, device);
-    NTSTATUS status = IoCreateSymbolicLink(&link, &target);
-    BOOLEAN bind_now = FALSE;
+    NTSTATUS status = !d                                       ? STATUS_NO_SUCH_DEVICE
+                      : find_interface(d, klass, reference) ? STATUS_OBJECT_NAME_COLLISION
+                                                            : STATUS_SUCCESS;
     if (NT_SUCCESS(status)) {
-        if (device && _wcsicmp(device, L"\\Device\\Null") != 0 &&
-            !d->DevicePath[0] && wcslen(device) < RTL_NUMBER_OF(d->DevicePath)) {
+        make_link(i->Link, instance, klass);
+        /* device paths show in lowercase. */
+        for (PWSTR p = i->Link; *p; p++)
+            *p = (WCHAR)towlower(*p);
+        status = enable_interface(d, i);
+    }
+    if (NT_SUCCESS(status)) {
+        InsertTailList(&d->Interfaces, &i->Links);
+        if (_wcsicmp(device, L"\\Device\\Null") != 0 && !d->DevicePath[0]) {
             wcscpy(d->DevicePath, device);
             bind_now = TRUE;
         }
-        InsertTailList(&d->Interfaces, &i->Links);
-        notify(i, TRUE);
-        changed();
-    }
-    else {
-        ExFreePool(i);
     }
     unlock();
+    if (!NT_SUCCESS(status)) {
+        ExFreePool(i);
+        return status;
+    }
     if (bind_now) {
+        UNICODE_STRING target;
+        RtlInitUnicodeString(&target, device);
         PVOID obj = nullptr;
         if (NT_SUCCESS(ObReferenceObjectByName(&target, OBJ_CASE_INSENSITIVE,
                                                nullptr, 0, IoDeviceObjectType,
@@ -330,6 +554,7 @@ NTSTATUS NTAPI MimePnpAddInterfaceRef(PCWSTR instance, const GUID *klass, PCWSTR
             }
             unlock();
             ObDereferenceObject(dev);
+            stacks_changed();
         }
     }
     return status;
@@ -340,29 +565,27 @@ NTSTATUS NTAPI MimePnpAddInterface(PCWSTR instance, const GUID *klass, PCWSTR de
     return MimePnpAddInterfaceRef(instance, klass, device, nullptr);
 }
 
-static BOOLEAN path_matches(const DEVINTERFACE *i, PCWSTR path);
-
 ULONG IopPnpInterfaceList(const GUID *klass, PWSTR out, ULONG capacity)
 {
-    return IopPnpInterfaceListForPdo(klass, nullptr, out, capacity);
+    return IopPnpInterfaceListForPdo(klass, nullptr, 0, out, capacity);
 }
 
 ULONG IopPnpInterfaceListForPdo(const GUID *klass, PDEVICE_OBJECT pdo,
-                                PWSTR out, ULONG capacity)
+                                ULONG flags, PWSTR out, ULONG capacity)
 {
-    DEVNODE *filter = pdo && pdo->DeviceObjectExtension
-                          ? ((PDEVOBJ_EXTENSION)pdo->DeviceObjectExtension)->DeviceNode
-                          : nullptr;
     ULONG at = 0;
-    WCHAR path[LINK_CHARS + REFERENCE_CHARS + 2];
+    WCHAR path[IOP_INTERFACE_CHARS];
     lock();
+    DEVNODE *filter = pdo ? node_of(pdo) : nullptr;
     for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
         DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
-        if (filter && d != filter)
+        if (pdo && d != filter)
             continue;
         for (LIST_ENTRY *f = d->Interfaces.Flink; f != &d->Interfaces; f = f->Flink) {
             DEVINTERFACE *i = CONTAINING_RECORD(f, DEVINTERFACE, Links);
             if (memcmp(&i->Class, klass, sizeof(GUID)))
+                continue;
+            if (!i->Enabled && !(flags & DEVICE_INTERFACE_INCLUDE_NONACTIVE))
                 continue;
             interface_path(i, path, RTL_NUMBER_OF(path));
             ULONG n = (ULONG)wcslen(path);
@@ -392,18 +615,22 @@ void IopPnpAttachDeviceNode(PDEVICE_OBJECT device, PCUNICODE_STRING name)
     buf[chars] = 0;
     if (_wcsicmp(buf, L"\\Device\\Null") == 0)
         return;
+    BOOLEAN bound = FALSE;
     lock();
     for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
         DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
-        if (d->DevicePath[0] && same(d->DevicePath, buf)) {
+        if (!d->Reported && d->DevicePath[0] && same(d->DevicePath, buf)) {
             if (!((PDEVOBJ_EXTENSION)device->DeviceObjectExtension)->DeviceNode) {
                 ((PDEVOBJ_EXTENSION)device->DeviceObjectExtension)->DeviceNode = d;
                 d->Pdo = device;
+                bound = TRUE;
             }
             break;
         }
     }
     unlock();
+    if (bound)
+        stacks_changed();
 }
 
 void IopPnpDetachDeviceNode(PDEVICE_OBJECT device)
@@ -437,6 +664,7 @@ void IopPnpBindInstanceToDevice(PCWSTR instance, PDEVICE_OBJECT device)
         d->Pdo = device;
     }
     unlock();
+    stacks_changed();
 }
 
 static BOOLEAN lookup_devnode_instance(PDEVICE_OBJECT pdo, WCHAR *instance,
@@ -464,6 +692,9 @@ static BOOLEAN lookup_devnode_instance(PDEVICE_OBJECT pdo, WCHAR *instance,
                     pn = path_chars - 1;
                 memcpy(devpath, d->DevicePath, pn * sizeof(WCHAR));
                 devpath[pn] = 0;
+                if (!pn && pdo == d->Own)
+                    _snwprintf(devpath, path_chars, OWN_DEVICE_NAME,
+                               d->OwnNumber);
             }
             ok = TRUE;
             break;
@@ -536,6 +767,82 @@ static BOOLEAN parse_guid_string(PCWSTR s, GUID *out)
     return TRUE;
 }
 
+/* moves to the device above, FALSE at the top of the tree. */
+static BOOLEAN to_parent(WCHAR *instance)
+{
+  lock();
+  DEVNODE *d = find(instance);
+  DEVNODE *parent = d ? d->Parent : nullptr;
+  if (parent)
+    wcscpy(instance, parent->Instance);
+  unlock();
+  return parent != nullptr;
+}
+
+/* DEVICE_INSTALL_STATE, a device not installed counts for those below. */
+static NTSTATUS install_state(WCHAR *instance, PULONG state)
+{
+  *state = 0;
+  do {
+    ULONG flags = 0, reg_type = 0, size = 0;
+    NTSTATUS status = query_enum_value(instance, L"ConfigFlags", &reg_type,
+                                       &flags, sizeof(flags), &size);
+    if (!NT_SUCCESS(status))
+      return status;
+    if (reg_type != REG_DWORD || size != sizeof(flags))
+      *state = 2; /* InstallStateFailedInstall */
+    else if (flags & 0x20u) /* CONFIGFLAG_REINSTALL */
+      *state = 1;
+    else if (flags & 0x40u) /* CONFIGFLAG_FAILEDINSTALL */
+      *state = 2;
+    else if (flags & 0x400u) /* CONFIGFLAG_FINISH_INSTALL */
+      *state = 3;
+  } while (!*state && to_parent(instance));
+  return STATUS_SUCCESS;
+}
+
+/* DEVICE_REMOVAL_POLICY, decided by the closest device that can be removed. */
+static ULONG removal_policy(WCHAR *instance)
+{
+  do {
+    if (!_wcsnicmp(instance, L"USB\\VID_", 8))
+      return 3; /* RemovalPolicyExpectSurpriseRemoval */
+    ULONG caps = 0, reg_type = 0, size = 0;
+    NTSTATUS status = query_enum_value(instance, L"Capabilities", &reg_type,
+                                       &caps, sizeof(caps), &size);
+    if (NT_SUCCESS(status) && (caps & 4u)) /* CM_DEVCAP_REMOVABLE */
+      return 2; /* RemovalPolicyExpectOrderlyRemoval */
+  } while (to_parent(instance));
+  return 1; /* RemovalPolicyExpectNoRemoval */
+}
+
+/* DEVICE_REGISTRY_PROPERTY of wdm.h. */
+enum {
+  DevicePropertyDeviceDescription,
+  DevicePropertyHardwareID,
+  DevicePropertyCompatibleIDs,
+  DevicePropertyBootConfiguration,
+  DevicePropertyBootConfigurationTranslated,
+  DevicePropertyClassName,
+  DevicePropertyClassGuid,
+  DevicePropertyDriverKeyName,
+  DevicePropertyManufacturer,
+  DevicePropertyFriendlyName,
+  DevicePropertyLocationInformation,
+  DevicePropertyPhysicalDeviceObjectName,
+  DevicePropertyBusTypeGuid,
+  DevicePropertyLegacyBusType,
+  DevicePropertyBusNumber,
+  DevicePropertyEnumeratorName,
+  DevicePropertyAddress,
+  DevicePropertyUINumber,
+  DevicePropertyInstallState,
+  DevicePropertyRemovalPolicy,
+  DevicePropertyResourceRequirements,
+  DevicePropertyAllocatedResources,
+  DevicePropertyContainerID,
+};
+
 NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property,
                                  ULONG length, PVOID buffer, PULONG result)
 {
@@ -548,43 +855,47 @@ NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property,
         return STATUS_INVALID_DEVICE_REQUEST;
     ULONG reg_type = 0;
     switch (property & 0xFFFu) {
-    case 0: /* DevicePropertyDeviceDescription */
+    case DevicePropertyDeviceDescription:
         return query_enum_value(instance, L"DeviceDesc", &reg_type, buffer,
                                 length, result);
-    case 1: /* DevicePropertyHardwareID */
+    case DevicePropertyHardwareID:
         return query_enum_value(instance, L"HardwareID", &reg_type, buffer,
                                 length, result);
-    case 2: /* DevicePropertyCompatibleIDs */
+    case DevicePropertyCompatibleIDs:
         return query_enum_value(instance, L"CompatibleIDs", &reg_type, buffer,
                                 length, result);
-    case 4: /* DevicePropertyService */
-        return query_enum_value(instance, L"Service", &reg_type, buffer, length,
-                                result);
-    case 7: /* DevicePropertyClassName */
+    case DevicePropertyBootConfiguration:
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    /* a device without resources has an empty list, which is no error. */
+    case DevicePropertyBootConfigurationTranslated:
+    case DevicePropertyResourceRequirements:
+    case DevicePropertyAllocatedResources:
+        return STATUS_SUCCESS;
+    case DevicePropertyClassName:
         return query_enum_value(instance, L"Class", &reg_type, buffer, length,
                                 result);
-    case 8: /* DevicePropertyClassGuid */
+    case DevicePropertyClassGuid:
         return query_enum_value(instance, L"ClassGUID", &reg_type, buffer,
                                 length, result);
-    case 9: /* DevicePropertyDriverKeyName */
+    case DevicePropertyDriverKeyName:
         return query_enum_value(instance, L"Driver", &reg_type, buffer, length,
                                 result);
-    case 10: /* DevicePropertyManufacturer */
+    case DevicePropertyManufacturer:
         return query_enum_value(instance, L"Mfg", &reg_type, buffer, length,
                                 result);
-    case 11: /* DevicePropertyFriendlyName */
+    case DevicePropertyFriendlyName:
         return query_enum_value(instance, L"FriendlyName", &reg_type, buffer,
                                 length, result);
-    case 12: /* DevicePropertyLocationInformation */
+    case DevicePropertyLocationInformation:
         return query_enum_value(instance, L"LocationInformation", &reg_type,
                                 buffer, length, result);
-    case 13: { /* DevicePropertyPhysicalDeviceObjectName */
+    case DevicePropertyPhysicalDeviceObjectName: {
         if (!devpath[0])
-            return STATUS_OBJECT_NAME_NOT_FOUND;
+            return STATUS_SUCCESS;
         ULONG need = (ULONG)((wcslen(devpath) + 1) * sizeof(WCHAR));
         return copy_prop_bytes(devpath, need, length, buffer, result);
     }
-    case 14: { /* DevicePropertyBusTypeGuid */
+    case DevicePropertyBusTypeGuid: {
       static const GUID guid_pci = {
         0xc8ebdfb0, 0xb510, 0x11d0,
         {0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3}};
@@ -603,11 +914,11 @@ NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property,
                                                           : &guid_acpi;
       return copy_prop_bytes(g, sizeof(GUID), length, buffer, result);
     }
-    case 15: { /* DevicePropertyLegacyBusType */
+    case DevicePropertyLegacyBusType: {
       ULONG bus = !_wcsnicmp(instance, L"PCI\\", 4) ? 5u : 15u;
       return copy_prop_bytes(&bus, sizeof(bus), length, buffer, result);
     }
-    case 16: { /* DevicePropertyBusNumber */
+    case DevicePropertyBusNumber: {
       ULONG bus_num = 0;
       if (!_wcsnicmp(instance, L"PCI\\", 4)) {
         const IOP_PCI_DEVICE *list = nullptr;
@@ -621,7 +932,7 @@ NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property,
       }
       return copy_prop_bytes(&bus_num, sizeof(bus_num), length, buffer, result);
     }
-    case 17: { /* DevicePropertyEnumeratorName */
+    case DevicePropertyEnumeratorName: {
         WCHAR en[32] = {};
         ULONG n = 0;
         while (instance[n] && instance[n] != L'\\' &&
@@ -633,22 +944,28 @@ NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property,
         return copy_prop_bytes(en, (n + 1) * sizeof(WCHAR), length, buffer,
                                result);
     }
-    case 18: /* DevicePropertyAddress */
+    case DevicePropertyAddress:
         return query_enum_value(instance, L"Address", &reg_type, buffer, length,
                                 result);
-    case 19: /* DevicePropertyUINumber */
+    case DevicePropertyUINumber:
         return query_enum_value(instance, L"UINumber", &reg_type, buffer,
                                 length, result);
-    case 22: { /* DevicePropertyDeviceCharacteristics */
-        ULONG ch = pdo->Characteristics;
-        return copy_prop_bytes(&ch, sizeof(ch), length, buffer, result);
+    case DevicePropertyInstallState: {
+      ULONG state;
+      NTSTATUS status = install_state(instance, &state);
+      if (!NT_SUCCESS(status))
+        return status;
+      return copy_prop_bytes(&state, sizeof(state), length, buffer, result);
     }
-    case 23: { /* DevicePropertyDeviceType */
-        ULONG dt = pdo->DeviceType;
-        return copy_prop_bytes(&dt, sizeof(dt), length, buffer, result);
+    case DevicePropertyRemovalPolicy: {
+      ULONG policy = removal_policy(instance);
+      return copy_prop_bytes(&policy, sizeof(policy), length, buffer, result);
     }
+    case DevicePropertyContainerID:
+      return query_enum_value(instance, L"ContainerID", &reg_type, buffer,
+                              length, result);
     default:
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+        return STATUS_INVALID_PARAMETER_2;
     }
 }
 
@@ -689,25 +1006,25 @@ NTSTATUS IopPnpGetDevicePropertyData(PDEVICE_OBJECT pdo, const void *key,
     }
     if (memcmp(&pk->Fmtid, &devpkey_device, sizeof(GUID)))
         return STATUS_OBJECT_NAME_NOT_FOUND;
-    ULONG prop = 0xFFFFu;
+    PCWSTR value = nullptr;
     ULONG out_type = 18; /* DEVPROP_TYPE_STRING */
     switch (pk->Pid) {
     case 2:
-        prop = 0;
+        value = L"DeviceDesc";
         break;
     case 3:
-        prop = 1;
+        value = L"HardwareID";
         out_type = 0x2012;
         break;
     case 4:
-        prop = 2;
+        value = L"CompatibleIDs";
         out_type = 0x2012;
         break;
     case 6:
-        prop = 4;
+        value = L"Service";
         break;
     case 9:
-        prop = 7;
+        value = L"Class";
         break;
     case 10: {
         WCHAR gstr[64] = {};
@@ -724,31 +1041,41 @@ NTSTATUS IopPnpGetDevicePropertyData(PDEVICE_OBJECT pdo, const void *key,
         return copy_prop_bytes(&g, sizeof(g), size, data, required);
     }
     case 11:
-        prop = 9;
+        value = L"Driver";
         break;
     case 13:
-        prop = 10;
+        value = L"Mfg";
         break;
     case 14:
-        prop = 11;
+        value = L"FriendlyName";
         break;
     case 15:
-        prop = 12;
+        value = L"LocationInformation";
         break;
     case 16:
-        prop = 13;
+        if (!devpath[0])
+            return STATUS_OBJECT_NAME_NOT_FOUND;
         break;
     case 24:
-        prop = 17;
         break;
     case 30:
-        prop = 18;
+        value = L"Address";
         out_type = 7; /* DEVPROP_TYPE_UINT32 */
         break;
     default:
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
-    NTSTATUS status = IopPnpGetDeviceProperty(pdo, prop, size, data, required);
+    NTSTATUS status;
+    if (value) {
+        ULONG reg_type = 0;
+        status = query_enum_value(instance, value, &reg_type, data, size,
+                                  required);
+    }
+    else {
+        ULONG property = pk->Pid == 16 ? DevicePropertyPhysicalDeviceObjectName
+                                       : DevicePropertyEnumeratorName;
+        status = IopPnpGetDeviceProperty(pdo, property, size, data, required);
+    }
     if (type && (NT_SUCCESS(status) || status == STATUS_BUFFER_TOO_SMALL))
         *type = out_type;
     return status;
@@ -767,24 +1094,202 @@ void IopPnpEachInterface(const GUID *klass, NTSTATUS(NTAPI *visit)(PVOID context
     ExFreePool(list);
 }
 
-/* a \\??\\ or \\\\?\\ path of one of the interfaces. */
-BOOLEAN IopPnpInterfaceExists(PCUNICODE_STRING link)
+/* ------------------------------------------------------------------ interfaces of drivers */
+
+#define DEVICE_CLASSES_KEY                                                     \
+  L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\DeviceClasses\\"
+#define PARAMETERS_KEY L"\\Device Parameters"
+#define GUID_CHARS 38
+#define INTERFACE_KEY_CHARS (IOP_INTERFACE_CHARS + 160)
+
+/* takes the prefix off the name a driver has for an interface. */
+static NTSTATUS plain_path(PCUNICODE_STRING link, PWSTR path)
 {
-    WCHAR path[LINK_CHARS + REFERENCE_CHARS + 8];
-    ULONG n = link->Length / sizeof(WCHAR);
-    if (n < 4 || n >= RTL_NUMBER_OF(path))
-        return FALSE;
-    memcpy(path, link->Buffer + 4, (n - 4) * sizeof(WCHAR));
-    path[n - 4] = 0;
-    BOOLEAN found = FALSE;
+  static const PCWSTR prefixes[] = {
+    L"\\??\\", L"\\\\?\\", L"\\GLOBAL??\\",
+  };
+  if (!link || !link->Buffer || !link->Length)
+    return STATUS_INVALID_PARAMETER;
+  SIZE_T chars = link->Length / sizeof(WCHAR);
+  for (ULONG i = 0; i < RTL_NUMBER_OF(prefixes); i++) {
+    SIZE_T n = wcslen(prefixes[i]);
+    if (chars <= n || _wcsnicmp(link->Buffer, prefixes[i], n))
+      continue;
+    if (chars - n >= IOP_INTERFACE_CHARS)
+      break;
+    memcpy(path, link->Buffer + n, (chars - n) * sizeof(WCHAR));
+    path[chars - n] = 0;
+    return STATUS_SUCCESS;
+  }
+  return STATUS_OBJECT_NAME_INVALID;
+}
+
+/*
+ * an interface has a key for its device in the class, and one below it for
+ * its reference string, which is # alone without one. gives the length of the
+ * first, 0 for a path that names no class.
+ */
+static SIZE_T interface_key(PCWSTR path, PWSTR key)
+{
+  PCWSTR reference = wcschr(path, L'\\');
+  SIZE_T chars = reference ? (SIZE_T)(reference - path) : wcslen(path);
+  PCWSTR klass = path + chars - GUID_CHARS;
+  if (chars <= GUID_CHARS || klass[-1] != L'#' || klass[0] != L'{' ||
+      klass[GUID_CHARS - 1] != L'}')
+    return 0;
+
+  wcscpy(key, DEVICE_CLASSES_KEY);
+  SIZE_T at = wcslen(key);
+  memcpy(key + at, klass, GUID_CHARS * sizeof(WCHAR));
+  at += GUID_CHARS;
+  wcscpy(key + at, L"\\##?#");
+  at += 5;
+  memcpy(key + at, path, chars * sizeof(WCHAR));
+  at += chars;
+  wcscpy(key + at, L"\\#");
+  if (reference)
+    wcscat(key, reference + 1);
+  return at;
+}
+
+/* name is the path with its \\?\ prefix. */
+static NTSTATUS write_interface_keys(PCWSTR name, PCWSTR instance)
+{
+  WCHAR path[INTERFACE_KEY_CHARS];
+  SIZE_T device = interface_key(name + 4, path);
+  if (!device)
+    return STATUS_OBJECT_NAME_INVALID;
+
+  ExAcquireFastMutex(&CmpLock);
+  CM_NODE *key = CmpOpenPath(path, TRUE);
+  if (key)
+    set_value(key, L"SymbolicLink", name, FALSE);
+  wcscat(path, PARAMETERS_KEY);
+  BOOLEAN made = CmpOpenPath(path, TRUE) != nullptr;
+  path[device] = 0;
+  key = CmpOpenPath(path, TRUE);
+  if (key)
+    set_value(key, L"DeviceInstance", instance, FALSE);
+  CmpUnlock();
+  return key && made ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+/* an interface registered before is found again, and stays as it is. */
+NTSTATUS IopPnpRegisterInterface(PDEVICE_OBJECT pdo, const GUID *klass,
+                                 PCWSTR reference, PUNICODE_STRING link)
+{
+  WCHAR instance[INSTANCE_CHARS];
+  if (!lookup_devnode_instance(pdo, instance, RTL_NUMBER_OF(instance), nullptr,
+                               0))
+    return STATUS_INVALID_DEVICE_REQUEST;
+  DEVINTERFACE *fresh = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*fresh),
+                                        KI_TAG('P', 'n', 'p', 'I'));
+  if (!fresh)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  fresh->Class = *klass;
+  fresh->Registered = TRUE;
+  wcscpy(fresh->Reference, reference);
+  make_link(fresh->Link, instance, klass);
+
+  WCHAR name[IOP_INTERFACE_CHARS + 4] = L"\\\\?\\";
+  interface_path(fresh, name + 4, IOP_INTERFACE_CHARS);
+
+  UNICODE_STRING target;
+  NTSTATUS status = ObpQueryNameString(pdo, &target, fresh->Target,
+                                       DEVICE_PATH_CHARS);
+  if (NT_SUCCESS(status) && !target.Length)
+    status = STATUS_INVALID_DEVICE_REQUEST;
+  if (NT_SUCCESS(status))
+    status = write_interface_keys(name, instance);
+  if (NT_SUCCESS(status)) {
     lock();
-    for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes && !found; e = e->Flink) {
-        DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
-        for (LIST_ENTRY *f = d->Interfaces.Flink; f != &d->Interfaces && !found; f = f->Flink)
-            found = path_matches(CONTAINING_RECORD(f, DEVINTERFACE, Links), path);
+    DEVNODE *d = node_of(pdo);
+    DEVINTERFACE *known = d ? find_interface(d, klass, reference) : nullptr;
+    if (!d) {
+      status = STATUS_INVALID_DEVICE_REQUEST;
+    }
+    else if (!known) {
+      InsertTailList(&d->Interfaces, &fresh->Links);
+      fresh = nullptr;
+    }
+    else if (known->Registered && !known->Enabled) {
+      wcscpy(known->Target, fresh->Target);
     }
     unlock();
-    return found;
+  }
+  if (fresh)
+    ExFreePool(fresh);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  name[1] = L'?';
+  return RtlCreateUnicodeString(link, name) ? STATUS_SUCCESS
+                                            : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+NTSTATUS IopPnpSetInterfaceState(PCUNICODE_STRING link, BOOLEAN enable)
+{
+  WCHAR path[IOP_INTERFACE_CHARS];
+  NTSTATUS status = plain_path(link, path);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  lock();
+  DEVNODE *d;
+  DEVINTERFACE *i = find_path(path, &d);
+  if (!i)
+    status = STATUS_OBJECT_NAME_NOT_FOUND;
+  else if (!enable)
+    disable_interface(d, i);
+  else if (i->Enabled)
+    status = STATUS_OBJECT_NAME_EXISTS;
+  else if (d->Gate == GATE_SHUT)
+    status = STATUS_INVALID_DEVICE_REQUEST;
+  else if (d->Gate == GATE_WAITS)
+    i->Deferred = TRUE;
+  else
+    status = enable_interface(d, i);
+  unlock();
+  return status;
+}
+
+NTSTATUS IopPnpOpenInterfaceKey(PCUNICODE_STRING link, ACCESS_MASK access,
+                                PHANDLE key)
+{
+  WCHAR name[IOP_INTERFACE_CHARS + 4] = L"\\\\?\\";
+  WCHAR path[INTERFACE_KEY_CHARS], instance[INSTANCE_CHARS] = {};
+  NTSTATUS status = plain_path(link, name + 4);
+  if (!NT_SUCCESS(status))
+    return status;
+  if (!interface_key(name + 4, path))
+    return STATUS_OBJECT_NAME_INVALID;
+
+  /* the interfaces of mime's own devices get their keys here. */
+  lock();
+  DEVNODE *d;
+  DEVINTERFACE *i = find_path(name + 4, &d);
+  if (i && !i->Registered)
+    wcscpy(instance, d->Instance);
+  unlock();
+  if (instance[0])
+    write_interface_keys(name, instance);
+
+  ExAcquireFastMutex(&CmpLock);
+  BOOLEAN known = CmpOpenPath(path, FALSE) != nullptr;
+  wcscat(path, PARAMETERS_KEY);
+  if (known)
+    CmpOpenPath(path, TRUE);
+  CmpUnlock();
+  if (!known)
+    return STATUS_NOINTERFACE;
+
+  UNICODE_STRING text;
+  OBJECT_ATTRIBUTES attributes;
+  RtlInitUnicodeString(&text, path);
+  InitializeObjectAttributes(&attributes, &text,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr,
+                             nullptr);
+  return ZwOpenKey(key, access, &attributes);
 }
 
 /*
@@ -795,7 +1300,7 @@ NTSTATUS NTAPI IoGetDeviceInterfaceAlias(PUNICODE_STRING link, const GUID *klass
 {
     if (!link || !link->Buffer || !link->Length || link->Length > link->MaximumLength)
         return STATUS_INVALID_PARAMETER;
-    WCHAR path[LINK_CHARS + REFERENCE_CHARS + 8];
+    WCHAR path[IOP_INTERFACE_CHARS + 4];
     ULONG n = link->Length / sizeof(WCHAR);
     if (n < 5 || n >= RTL_NUMBER_OF(path) || link->Buffer[0] != L'\\' || link->Buffer[3] != L'\\' ||
         !((link->Buffer[1] == L'?' && link->Buffer[2] == L'?') || (link->Buffer[1] == L'\\' && link->Buffer[2] == L'?')))
@@ -816,7 +1321,7 @@ NTSTATUS NTAPI IoGetDeviceInterfaceAlias(PUNICODE_STRING link, const GUID *klass
             DEVINTERFACE *i = CONTAINING_RECORD(f, DEVINTERFACE, Links);
             if (memcmp(&i->Class, klass, sizeof(GUID)) || !same(i->Reference, from->Reference))
                 continue;
-            WCHAR out[LINK_CHARS + REFERENCE_CHARS + 8];
+            WCHAR out[IOP_INTERFACE_CHARS + 4];
             memcpy(out, link->Buffer, 4 * sizeof(WCHAR));
             interface_path(i, out + 4, RTL_NUMBER_OF(out) - 4);
             status = RtlCreateUnicodeString(alias, out) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
@@ -826,6 +1331,1431 @@ NTSTATUS NTAPI IoGetDeviceInterfaceAlias(PUNICODE_STRING link, const GUID *klass
     }
     unlock();
     return status;
+}
+
+/* ------------------------------------------------------------------ device stacks */
+
+#define ENUM_KEY L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\"
+#define CLASS_KEY                                                              \
+  L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Class\\"
+#define STACK_TAG KI_TAG('P', 'n', 'p', 'S')
+
+/* a driver with an AddDevice routine. */
+typedef struct PNP_DRIVER {
+  LIST_ENTRY Links;
+  PDRIVER_OBJECT Driver;
+} PNP_DRIVER;
+
+/* a driver of a stack, whose AddDevice is called once for it. */
+typedef struct PNP_LAYER {
+  LIST_ENTRY Links;
+  PDRIVER_OBJECT Driver;
+  BOOLEAN Absent; /* it has no device in the stack. */
+} PNP_LAYER;
+
+/* the registered drivers, each with its place in the stack of one device. */
+typedef struct PNP_PLAN {
+  ULONG Count;
+  ULONG Placed;
+  PDRIVER_OBJECT Function;
+  struct {
+    PDRIVER_OBJECT Driver;
+    ULONG Place; /* from 1 at the bottom, 0 without a place. */
+  } At[];
+} PNP_PLAN;
+
+typedef struct PNP_NAMES {
+  PWSTR Text;
+  ULONG Used, Room;
+} PNP_NAMES;
+
+static PDRIVER_OBJECT g_pnp_driver;
+static PDEVICE_OBJECT g_api_device;
+static ULONG g_pass;
+static LONG g_worker_queued;
+
+/* the strings of a value with an empty one after them, freed by the caller. */
+static PWSTR read_strings(PCWSTR key, PCWSTR name)
+{
+  ULONG type = 0, length = 0;
+  if (CmQueryValue(key, name, &type, nullptr, &length) !=
+      STATUS_BUFFER_OVERFLOW)
+    return nullptr;
+  if (type != REG_SZ && type != REG_EXPAND_SZ && type != REG_MULTI_SZ)
+    return nullptr;
+
+  PWSTR text = ExAllocatePool2(POOL_FLAG_PAGED,
+                               length + 3 * sizeof(WCHAR), STACK_TAG);
+  if (text && !NT_SUCCESS(CmQueryValue(key, name, &type, text, &length))) {
+    ExFreePool(text);
+    return nullptr;
+  }
+  return text;
+}
+
+static PWSTR enum_strings(PCWSTR instance, PCWSTR name)
+{
+  WCHAR key[INSTANCE_CHARS + 64] = ENUM_KEY;
+  wcscat(key, instance);
+  return read_strings(key, name);
+}
+
+static ULONG enum_dword(PCWSTR instance, PCWSTR name, ULONG missing)
+{
+  ULONG type = 0, value = 0, size = 0;
+  NTSTATUS status = query_enum_value(instance, name, &type, &value,
+                                     sizeof(value), &size);
+  return NT_SUCCESS(status) && type == REG_DWORD && size == sizeof(value)
+           ? value
+           : missing;
+}
+
+static void collect_name(PVOID context, PCWSTR name, ULONG chars)
+{
+  PNP_NAMES *names = context;
+  if (names->Used + chars + 2 > names->Room) {
+    ULONG room = (names->Used + chars + 2) * 2;
+    PWSTR text = ExAllocatePool2(POOL_FLAG_PAGED, room * sizeof(WCHAR),
+                                 STACK_TAG);
+    if (!text)
+      return;
+    if (names->Text) {
+      memcpy(text, names->Text, names->Used * sizeof(WCHAR));
+      ExFreePool(names->Text);
+    }
+    names->Text = text;
+    names->Room = room;
+  }
+  memcpy(names->Text + names->Used, name, chars * sizeof(WCHAR));
+  names->Used += chars + 1;
+}
+
+/* the names of the keys below a key, as read_strings gives strings. */
+static PWSTR list_subkeys(PCWSTR key)
+{
+  PNP_NAMES names = {};
+  CmEnumerateSubkeys(key, collect_name, &names);
+  return names.Text;
+}
+
+static PNP_PLAN *take_plan(void)
+{
+  lock();
+  ULONG count = 0;
+  for (LIST_ENTRY *e = g_drivers.Flink; e != &g_drivers; e = e->Flink)
+    count++;
+
+  PNP_PLAN *plan = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*plan) + count * sizeof(plan->At[0]),
+    STACK_TAG);
+  if (plan)
+    for (LIST_ENTRY *e = g_drivers.Flink; e != &g_drivers; e = e->Flink) {
+      PDRIVER_OBJECT driver = CONTAINING_RECORD(e, PNP_DRIVER, Links)->Driver;
+      ObReferenceObject(driver);
+      plan->At[plan->Count++].Driver = driver;
+    }
+  unlock();
+  return plan;
+}
+
+static void release_plan(PNP_PLAN *plan)
+{
+  for (ULONG i = 0; i < plan->Count; i++)
+    ObDereferenceObject(plan->At[i].Driver);
+  ExFreePool(plan);
+}
+
+static void place_driver(PNP_PLAN *plan, PCWSTR service, BOOLEAN function)
+{
+  UNICODE_STRING name;
+  RtlInitUnicodeString(&name, service);
+  for (ULONG i = 0; i < plan->Count; i++) {
+    PDRIVER_OBJECT driver = plan->At[i].Driver;
+    if (!RtlEqualUnicodeString(&driver->DriverExtension->ServiceKeyName, &name,
+                               TRUE))
+      continue;
+    if (!plan->At[i].Place)
+      plan->At[i].Place = ++plan->Placed;
+    if (function)
+      plan->Function = driver;
+    return;
+  }
+}
+
+/* finds the drivers the registry names for a device, in windows' order. */
+static void place_drivers(PNP_PLAN *plan, PCWSTR instance, PCWSTR klass)
+{
+  static const struct {
+    PCWSTR Value;
+    BOOLEAN Class;
+  } order[] = {
+    {L"LowerFilters", FALSE}, {L"LowerFilters", TRUE}, {L"Service", FALSE},
+    {L"UpperFilters", FALSE}, {L"UpperFilters", TRUE},
+  };
+  plan->Placed = 0;
+  plan->Function = nullptr;
+  for (ULONG i = 0; i < plan->Count; i++)
+    plan->At[i].Place = 0;
+
+  /* CONFIGFLAG_DISABLED and CONFIGFLAG_REMOVED. */
+  if (enum_dword(instance, L"ConfigFlags", 0) & 3)
+    return;
+
+  WCHAR class_key[128] = CLASS_KEY;
+  PWSTR guid = enum_strings(instance, L"ClassGUID");
+  PCWSTR name = guid ? guid : klass;
+  if (name && wcslen(name) < CLASS_CHARS)
+    wcscat(class_key, name);
+  else
+    class_key[0] = 0;
+  if (guid)
+    ExFreePool(guid);
+
+  for (ULONG i = 0; i < RTL_NUMBER_OF(order); i++) {
+    if (order[i].Class && !class_key[0])
+      continue;
+    PWSTR names = order[i].Class ? read_strings(class_key, order[i].Value)
+                                 : enum_strings(instance, order[i].Value);
+    if (!names)
+      continue;
+    BOOLEAN function = i == 2;
+    for (PWSTR s = names; *s; s += wcslen(s) + 1) {
+      place_driver(plan, s, function);
+      if (function)
+        break;
+    }
+    ExFreePool(names);
+  }
+}
+
+/* an installer registers a root device in the registry alone. */
+static void find_root_device(PNP_PLAN *plan, PCWSTR instance)
+{
+  lock();
+  BOOLEAN known = find(instance) != nullptr;
+  unlock();
+  if (known || enum_dword(instance, L"Phantom", 0))
+    return;
+  place_drivers(plan, instance, nullptr);
+  if (!plan->Placed)
+    return;
+  PWSTR klass = enum_strings(instance, L"ClassGUID");
+  insert_node(instance, nullptr, klass);
+  if (klass)
+    ExFreePool(klass);
+}
+
+static void find_root_devices(PNP_PLAN *plan)
+{
+  PWSTR ids = list_subkeys(ENUM_KEY L"ROOT");
+  for (PWSTR id = ids; id && *id; id += wcslen(id) + 1) {
+    WCHAR key[INSTANCE_CHARS + 64] = ENUM_KEY L"ROOT\\";
+    if (wcslen(id) + 6 >= INSTANCE_CHARS)
+      continue;
+    wcscat(key, id);
+    PWSTR list = list_subkeys(key);
+    for (PWSTR s = list; s && *s; s += wcslen(s) + 1) {
+      WCHAR instance[INSTANCE_CHARS] = L"ROOT\\";
+      if (wcslen(id) + wcslen(s) + 7 > INSTANCE_CHARS)
+        continue;
+      wcscat(instance, id);
+      wcscat(instance, L"\\");
+      wcscat(instance, s);
+      find_root_device(plan, instance);
+    }
+    if (list)
+      ExFreePool(list);
+  }
+  if (ids)
+    ExFreePool(ids);
+}
+
+static void rest(void)
+{
+  LARGE_INTEGER wait = {.QuadPart = -10 * 10000};
+  KeDelayExecutionThread(KernelMode, FALSE, &wait);
+}
+
+/* sends a request to the top of a stack and waits for it. */
+static NTSTATUS send_pnp(PDEVICE_OBJECT base, const IO_STACK_LOCATION *request,
+                         ULONG_PTR *information, BOOLEAN *pended)
+{
+  NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+  PDEVICE_OBJECT top = IoGetAttachedDeviceReference(base);
+  PIRP irp = IoAllocateIrp(top->StackSize, FALSE);
+  /* a removal that is not told leaves devices of a driver that may unload. */
+  while (!irp && request->MinorFunction == IRP_MN_REMOVE_DEVICE) {
+    rest();
+    irp = IoAllocateIrp(top->StackSize, FALSE);
+  }
+  if (irp) {
+    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    irp->Tail.Overlay.Thread = PsCurrentThread();
+    PIO_STACK_LOCATION next = IoGetNextIrpStackLocation(irp);
+    next->MajorFunction = IRP_MJ_PNP;
+    next->MinorFunction = request->MinorFunction;
+    next->Parameters = request->Parameters;
+    status = IoSynchronousCallDriver(top, irp);
+    if (information)
+      *information = irp->IoStatus.Information;
+    if (pended)
+      *pended = irp->PendingReturned;
+    IoFreeIrp(irp);
+  }
+  ObDereferenceObject(top);
+  return status;
+}
+
+static NTSTATUS pnp_request(PDEVICE_OBJECT base, UCHAR minor, BOOLEAN *pended)
+{
+  IO_STACK_LOCATION request = {.MinorFunction = minor};
+  return send_pnp(base, &request, nullptr, pended);
+}
+
+/* what a stack answers to a question, 0 for nothing. */
+static ULONG_PTR pnp_query(PDEVICE_OBJECT base,
+                           const IO_STACK_LOCATION *request)
+{
+  ULONG_PTR answer = 0;
+  return NT_SUCCESS(send_pnp(base, request, &answer, nullptr)) ? answer : 0;
+}
+
+/* a stack about to go takes no handle and no filter. */
+static void hold_stack(PDEVICE_OBJECT base, BOOLEAN hold)
+{
+  KIRQL irql;
+  KeAcquireSpinLock(&IopDatabaseLock, &irql);
+  for (PDEVICE_OBJECT d = base; d; d = d->AttachedDevice) {
+    PDEVOBJ_EXTENSION ext = d->DeviceObjectExtension;
+    if (hold)
+      ext->ExtensionFlags |= DOE_REMOVE_PENDING;
+    else
+      ext->ExtensionFlags &= ~DOE_REMOVE_PENDING;
+  }
+  KeReleaseSpinLock(&IopDatabaseLock, irql);
+}
+
+static BOOLEAN stack_in_use(PDEVICE_OBJECT base)
+{
+  BOOLEAN used = FALSE;
+  KIRQL irql;
+  KeAcquireSpinLock(&IopDatabaseLock, &irql);
+  for (PDEVICE_OBJECT d = base; d && !used; d = d->AttachedDevice)
+    used = d->ReferenceCount != 0;
+  KeReleaseSpinLock(&IopDatabaseLock, irql);
+  return used;
+}
+
+static PNP_LAYER *layer_of(DEVNODE *d, PDRIVER_OBJECT driver)
+{
+  for (LIST_ENTRY *e = d->Stack.Flink; e != &d->Stack; e = e->Flink) {
+    PNP_LAYER *layer = CONTAINING_RECORD(e, PNP_LAYER, Links);
+    if (layer->Driver == driver)
+      return layer;
+  }
+  return nullptr;
+}
+
+static void drop_layer(PNP_LAYER *layer)
+{
+  RemoveEntryList(&layer->Links);
+  ObDereferenceObject(layer->Driver);
+  ExFreePool(layer);
+}
+
+static void drop_base(DEVNODE *d)
+{
+  lock();
+  PDEVICE_OBJECT base = d->Base;
+  d->Base = nullptr;
+  unlock();
+  if (base)
+    ObDereferenceObject(base);
+}
+
+/* the device a bus driver reported is there without a stack as well. */
+static void clear_layers(DEVNODE *d)
+{
+  while (!IsListEmpty(&d->Stack))
+    drop_layer(CONTAINING_RECORD(d->Stack.Flink, PNP_LAYER, Links));
+  if (!d->Reported)
+    drop_base(d);
+}
+
+/*
+ * a driver that keeps its device past its removal would leave a stack that
+ * calls it after it unloads, so what is left goes here.
+ */
+static void sweep_stack(DEVNODE *d)
+{
+  for (;;) {
+    PDEVICE_OBJECT top = IoGetAttachedDeviceReference(d->Base);
+    PDEVOBJ_EXTENSION ext = top->DeviceObjectExtension;
+    PDEVICE_OBJECT below = top == d->Base ? nullptr : ext->AttachedTo;
+    BOOLEAN ours = below && layer_of(d, top->DriverObject);
+    if (ours) {
+      IoDetachDevice(below);
+      IoDeleteDevice(top);
+    }
+    ObDereferenceObject(top);
+    if (!ours)
+      return;
+  }
+}
+
+static void set_gate(DEVNODE *d, PNP_GATE gate)
+{
+  lock();
+  d->Gate = gate;
+  for (LIST_ENTRY *e = d->Interfaces.Flink; e != &d->Interfaces; e = e->Flink) {
+    DEVINTERFACE *i = CONTAINING_RECORD(e, DEVINTERFACE, Links);
+    if (gate == GATE_SHUT && i->Registered)
+      disable_interface(d, i);
+    if (gate != GATE_OPEN || !i->Deferred)
+      continue;
+    i->Deferred = FALSE;
+    NTSTATUS status = enable_interface(d, i);
+    if (!NT_SUCCESS(status))
+      KiLogPrintf("no link for %ls: %08x", i->Link, status);
+  }
+  unlock();
+}
+
+static void remove_stack(DEVNODE *d)
+{
+  BOOLEAN pended;
+  set_gate(d, GATE_SHUT);
+  hold_stack(d->Base, TRUE);
+  NTSTATUS status = pnp_request(d->Base, IRP_MN_REMOVE_DEVICE, &pended);
+  if (!NT_SUCCESS(status))
+    KiLogPrintf("the drivers of %ls failed to remove it: %08x", d->Instance,
+                status);
+
+  /* a driver that finishes on another thread detaches a little later. */
+  for (ULONG i = 0; pended && d->Base->AttachedDevice && i < 100; i++)
+    rest();
+  if (!pended)
+    sweep_stack(d);
+  hold_stack(d->Base, FALSE);
+  d->Started = d->Surprised = FALSE;
+}
+
+static void drop_own_device(DEVNODE *d)
+{
+  lock();
+  PDEVICE_OBJECT own = d->Own;
+  d->Own = nullptr;
+  unlock();
+  if (own)
+    IoDeleteDevice(own);
+}
+
+static void release_node(DEVNODE *d)
+{
+  while (d) {
+    lock();
+    BOOLEAN last = --d->Refs == 0;
+    unlock();
+    if (!last)
+      return;
+    DEVNODE *bus = d->Reported ? d->Parent : nullptr;
+    ExFreePool(d);
+    d = bus;
+  }
+}
+
+/* forgets a node out of the tree whose drivers left it. */
+static void bury(DEVNODE *d)
+{
+  clear_layers(d);
+  drop_base(d);
+  drop_own_device(d);
+  lock();
+  RemoveEntryList(&d->Links);
+  unlock();
+  release_node(d);
+}
+
+static BOOLEAN has_leaving_child(DEVNODE *bus)
+{
+  BOOLEAN found = FALSE;
+  lock();
+  for (LIST_ENTRY *e = g_leaving.Flink; e != &g_leaving && !found; e = e->Flink)
+    found = CONTAINING_RECORD(e, DEVNODE, Links)->Parent == bus;
+  unlock();
+  return found;
+}
+
+/* a bus with the devices its drivers reported, each after its parent. */
+typedef struct PNP_BRANCH {
+  ULONG Count;
+  DEVNODE *At[];
+} PNP_BRANCH;
+
+static PNP_BRANCH *take_branch(DEVNODE *bus)
+{
+  lock();
+  ULONG room = 1;
+  for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink)
+    room++;
+  PNP_BRANCH *branch = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED, sizeof(*branch) + room * sizeof(branch->At[0]),
+    STACK_TAG);
+  if (branch) {
+    bus->Refs++;
+    branch->At[branch->Count++] = bus;
+    for (ULONG i = 0; i < branch->Count; i++)
+      for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
+        DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
+        if (!d->Reported || d->Parent != branch->At[i])
+          continue;
+        d->Refs++;
+        branch->At[branch->Count++] = d;
+      }
+  }
+  unlock();
+  return branch;
+}
+
+static BOOLEAN may_go(DEVNODE *d)
+{
+  hold_stack(d->Base, TRUE);
+  if (has_leaving_child(d))
+    return FALSE;
+  if (d->Started &&
+      !NT_SUCCESS(pnp_request(d->Base, IRP_MN_QUERY_REMOVE_DEVICE, nullptr)))
+    return FALSE;
+  return !stack_in_use(d->Base);
+}
+
+/*
+ * removes a started stack its drivers agree to part with. the devices on a bus
+ * go first, its drivers report them again when they start again.
+ */
+static BOOLEAN take_down(DEVNODE *d)
+{
+  PNP_BRANCH *branch = take_branch(d);
+  if (!branch)
+    return FALSE;
+
+  BOOLEAN agreed = TRUE;
+  ULONG asked = branch->Count;
+  while (agreed && asked)
+    agreed = may_go(branch->At[--asked]);
+  for (; !agreed && asked < branch->Count; asked++) {
+    DEVNODE *stays = branch->At[asked];
+    hold_stack(stays->Base, FALSE);
+    if (stays->Started)
+      pnp_request(stays->Base, IRP_MN_CANCEL_REMOVE_DEVICE, nullptr);
+  }
+
+  for (ULONG i = branch->Count; i-- > 0;) {
+    DEVNODE *goes = branch->At[i];
+    if (agreed && i) {
+      lock();
+      if (!goes->Gone)
+        leave_node(goes);
+      unlock();
+    }
+    if (agreed)
+      remove_stack(goes);
+    if (agreed && i)
+      bury(goes);
+    release_node(goes);
+  }
+  ExFreePool(branch);
+  return agreed;
+}
+
+/* the names below are those of mime's own devices. */
+#define FIRST_OWN_DEVICE 0x80u
+
+static ULONG g_device_number = FIRST_OWN_DEVICE;
+
+static PDEVICE_OBJECT make_device(DEVNODE *d)
+{
+  PDEVICE_OBJECT device = nullptr;
+  NTSTATUS status = STATUS_OBJECT_NAME_COLLISION;
+  ULONG mine = 0;
+  if (!g_pnp_driver)
+    return nullptr;
+  while (status == STATUS_OBJECT_NAME_COLLISION) {
+    WCHAR text[32];
+    UNICODE_STRING name;
+    mine = g_device_number++;
+    _snwprintf(text, RTL_NUMBER_OF(text), OWN_DEVICE_NAME, mine);
+    RtlInitUnicodeString(&name, text);
+    status = IoCreateDevice(g_pnp_driver, 0, &name, FILE_DEVICE_CONTROLLER,
+                            FILE_AUTOGENERATED_DEVICE_NAME, FALSE, &device);
+  }
+  if (!NT_SUCCESS(status)) {
+    KiLogPrintf("no device object for %ls: %08x", d->Instance, status);
+    return nullptr;
+  }
+  device->Flags |= DO_BUS_ENUMERATED_DEVICE;
+  device->Flags &= ~DO_DEVICE_INITIALIZING;
+
+  lock();
+  BOOLEAN wanted = !d->Gone && !d->Pdo && !d->Own;
+  if (wanted) {
+    d->Own = d->Pdo = device;
+    d->OwnNumber = mine;
+    ((PDEVOBJ_EXTENSION)device->DeviceObjectExtension)->DeviceNode = d;
+    ObReferenceObject(device);
+  }
+  unlock();
+  if (wanted)
+    return device;
+  IoDeleteDevice(device);
+  return nullptr;
+}
+
+/* the physical device of a node, referenced. */
+static PDEVICE_OBJECT reference_device(DEVNODE *d)
+{
+  lock();
+  PDEVICE_OBJECT device = d->Pdo;
+  if (device)
+    ObReferenceObject(device);
+  unlock();
+  return device || d->Reported ? device : make_device(d);
+}
+
+static NTSTATUS add_device(DEVNODE *d, PDRIVER_OBJECT driver)
+{
+  PDRIVER_ADD_DEVICE add = driver->DriverExtension->AddDevice;
+  NTSTATUS status = (NTSTATUS)KiInvokeCallback4(
+    (PVOID)add, FALSE, (ULONG_PTR)driver, (ULONG_PTR)d->Base, 0, 0);
+  if (!NT_SUCCESS(status))
+    KiLogPrintf("%wZ did not take %ls: %08x", &driver->DriverName, d->Instance,
+                status);
+  return status;
+}
+
+static void build_stack(DEVNODE *d, PDEVICE_OBJECT device, PNP_PLAN *plan)
+{
+  if (d->Base != device) {
+    ObReferenceObject(device);
+    lock();
+    d->Base = device;
+    unlock();
+  }
+  set_gate(d, GATE_WAITS);
+  device->Flags |= DO_BUS_ENUMERATED_DEVICE;
+  device->Flags &= ~DO_DEVICE_INITIALIZING;
+
+  BOOLEAN added = FALSE, failed = FALSE;
+  for (ULONG place = 1; place <= plan->Placed; place++) {
+    ULONG i = 0;
+    while (plan->At[i].Place != place)
+      i++;
+    PDRIVER_OBJECT driver = plan->At[i].Driver;
+    PNP_LAYER *layer = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*layer),
+                                       STACK_TAG);
+    if (!layer) {
+      failed = TRUE;
+      break;
+    }
+    ObReferenceObject(driver);
+    layer->Driver = driver;
+    layer->Absent = failed || !NT_SUCCESS(add_device(d, driver));
+    InsertTailList(&d->Stack, &layer->Links);
+    if (!layer->Absent)
+      added = TRUE;
+    else if (driver == plan->Function)
+      failed = TRUE; /* a device works without a filter, not without this. */
+  }
+  if (!added) {
+    set_gate(d, GATE_SHUT);
+    return;
+  }
+
+  d->Started = TRUE;
+  if (!failed) {
+    NTSTATUS status = pnp_request(device, IRP_MN_START_DEVICE, nullptr);
+    if (NT_SUCCESS(status)) {
+      set_gate(d, GATE_OPEN);
+      d->Rescan = TRUE;
+      return;
+    }
+    KiLogPrintf("%ls did not start: %08x", d->Instance, status);
+  }
+  remove_stack(d);
+}
+
+/* builds the stack of a device, again when another driver belongs to it. */
+static void settle_node(DEVNODE *d, PNP_PLAN *plan)
+{
+  place_drivers(plan, d->Instance, d->Class);
+  if (!plan->Placed)
+    return;
+  PDEVICE_OBJECT device = reference_device(d);
+  if (!device)
+    return;
+  BOOLEAN current = d->Base == device;
+  for (ULONG i = 0; i < plan->Count && current; i++)
+    current = !plan->At[i].Place || layer_of(d, plan->At[i].Driver);
+  if (!current && (!d->Started || take_down(d))) {
+    clear_layers(d);
+    build_stack(d, device, plan);
+    if (d->Own != device)
+      drop_own_device(d);
+  }
+  ObDereferenceObject(device);
+}
+
+/* the next node of a list the pass has not seen, referenced. */
+static DEVNODE *next_node(LIST_ENTRY *list, ULONG pass)
+{
+  DEVNODE *next = nullptr;
+  lock();
+  for (LIST_ENTRY *e = list->Flink; e != list && !next; e = e->Flink) {
+    DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
+    if (d->Pass == pass)
+      continue;
+    d->Pass = pass;
+    d->Refs++;
+    next = d;
+  }
+  unlock();
+  return next;
+}
+
+/* a device object plugged in again stands for a node of its own by now. */
+static BOOLEAN device_taken(PDEVICE_OBJECT device)
+{
+  lock();
+  PDEVOBJ_EXTENSION ext = device->DeviceObjectExtension;
+  BOOLEAN taken = ext->DeviceNode != nullptr;
+  unlock();
+  return taken;
+}
+
+static void surprise(DEVNODE *d)
+{
+  if (!d->Started || d->Surprised)
+    return;
+  hold_stack(d->Base, TRUE);
+  pnp_request(d->Base, IRP_MN_SURPRISE_REMOVAL, nullptr);
+  d->Surprised = TRUE;
+}
+
+/* parts with the stack of a device that went, once no handle is open. */
+static void part_with(DEVNODE *d)
+{
+  if (d->Started && !d->Surprised && !d->Reported)
+    take_down(d);
+  surprise(d);
+  if (d->Started || d->Reported) {
+    hold_stack(d->Base, TRUE);
+    if (has_leaving_child(d) ||
+        (stack_in_use(d->Base) && !device_taken(d->Base)))
+      return;
+    remove_stack(d);
+  }
+  bury(d);
+}
+
+/* the devices that went from a bus all hear of it before the first removal. */
+static void part_with_leaving(void)
+{
+  ULONG pass = ++g_pass;
+  for (DEVNODE *d; (d = next_node(&g_leaving, pass)); release_node(d))
+    if (d->Reported)
+      surprise(d);
+  pass = ++g_pass;
+  for (DEVNODE *d; (d = next_node(&g_leaving, pass)); release_node(d))
+    part_with(d);
+}
+
+/* ------------------------------------------------------------------ devices on a bus */
+
+#define ENUM_ROOT L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Enum"
+#define PREFIX_CHARS 32
+#define ID_LIST_CHARS 1024
+#define ANY_SLASHES (-1)
+
+/*
+ * windows keeps an id with _ for its spaces, and takes none with a comma, a
+ * character outside ascii or another number of backslashes. a list of ids ends
+ * in an empty one.
+ */
+static BOOLEAN fix_id(PWSTR id, LONG slashes)
+{
+  BOOLEAN list = slashes == ANY_SLASHES;
+  ULONG room = list ? ID_LIST_CHARS : INSTANCE_CHARS;
+  LONG found = 0;
+  for (ULONG i = 0; i < room; i++) {
+    WCHAR c = id[i];
+    if (!c && list && id[i + 1])
+      continue;
+    if (!c)
+      return i && (list || found == slashes);
+    if (c < L' ' || c > 0x7F || c == L',')
+      return FALSE;
+    if (c == L' ')
+      id[i] = L'_';
+    if (c == L'\\')
+      found++;
+  }
+  return FALSE;
+}
+
+static PWSTR ask_id(PDEVICE_OBJECT device, BUS_QUERY_ID_TYPE type,
+                    LONG slashes)
+{
+  IO_STACK_LOCATION request = {.MinorFunction = IRP_MN_QUERY_ID};
+  request.Parameters.QueryId.IdType = type;
+  PWSTR id = (PWSTR)pnp_query(device, &request);
+  if (id && !fix_id(id, slashes)) {
+    ExFreePool(id);
+    return nullptr;
+  }
+  return id;
+}
+
+static PWSTR ask_text(PDEVICE_OBJECT device, DEVICE_TEXT_TYPE type)
+{
+  IO_STACK_LOCATION request = {.MinorFunction = IRP_MN_QUERY_DEVICE_TEXT};
+  request.Parameters.QueryDeviceText.DeviceTextType = type;
+  request.Parameters.QueryDeviceText.LocaleId =
+    HalBootInfo->locale_lcid ? HalBootInfo->locale_lcid : 0x0409;
+  return (PWSTR)pnp_query(device, &request);
+}
+
+static BOOLEAN ask_capabilities(PDEVICE_OBJECT device,
+                                DEVICE_CAPABILITIES *caps)
+{
+  *caps = (DEVICE_CAPABILITIES){
+    .Size = sizeof(*caps),
+    .Version = 1,
+    .Address = 0xFFFFFFFF,
+    .UINumber = 0xFFFFFFFF,
+  };
+  IO_STACK_LOCATION request = {.MinorFunction = IRP_MN_QUERY_CAPABILITIES};
+  request.Parameters.DeviceCapabilities.Capabilities = caps;
+  return NT_SUCCESS(send_pnp(device, &request, nullptr, nullptr));
+}
+
+static void set_enum_value(PCWSTR instance, PCWSTR name, ULONG type,
+                           const void *data, SIZE_T size)
+{
+  WCHAR key[INSTANCE_CHARS + 64] = ENUM_KEY;
+  wcscat(key, instance);
+  CmSetValue(key, name, type, data, (ULONG)size);
+}
+
+static void save_capabilities(PCWSTR instance, const DEVICE_CAPABILITIES *caps)
+{
+  /* the CM_DEVCAP bits of cfgmgr32.h. */
+  ULONG bits = caps->LockSupported | caps->EjectSupported << 1 |
+               caps->Removable << 2 | caps->DockDevice << 3 |
+               caps->UniqueID << 4 | caps->SilentInstall << 5 |
+               caps->RawDeviceOK << 6 | caps->SurpriseRemovalOK << 7 |
+               caps->HardwareDisabled << 8 | caps->NonDynamic << 9 |
+               caps->SecureDevice << 10;
+  set_enum_value(instance, L"Capabilities", REG_DWORD, &bits, sizeof(bits));
+  if (caps->Address != 0xFFFFFFFF)
+    set_enum_value(instance, L"Address", REG_DWORD, &caps->Address,
+                   sizeof(caps->Address));
+  if (caps->UINumber != 0xFFFFFFFF)
+    set_enum_value(instance, L"UINumber", REG_DWORD, &caps->UINumber,
+                   sizeof(caps->UINumber));
+}
+
+/* tells the devices of a bus from those of another one, for good. */
+static void parent_prefix(DEVNODE *bus, PWSTR prefix)
+{
+  ULONG unique = enum_dword(bus->Instance, L"UniqueParentID", 0xFFFFFFFF);
+  if (unique != 0xFFFFFFFF) {
+    _snwprintf(prefix, PREFIX_CHARS, L"%x", unique);
+    return;
+  }
+  PWSTR kept = enum_strings(bus->Instance, L"ParentIdPrefix");
+  BOOLEAN found = kept && *kept && wcslen(kept) < PREFIX_CHARS;
+  if (found)
+    wcscpy(prefix, kept);
+  if (kept)
+    ExFreePool(kept);
+  if (found)
+    return;
+
+  ULONG level = 0, hash = 0;
+  lock();
+  for (DEVNODE *d = bus; d; d = d->Parent)
+    level++;
+  unlock();
+  for (PCWSTR p = bus->Instance; *p; p++)
+    hash = 37 * hash + towupper(*p);
+  hash *= 0u - 314159269u;
+  if ((LONG)hash < 0)
+    hash = 0u - hash;
+  hash %= 1000000007u;
+
+  WCHAR counter[48];
+  _snwprintf(counter, RTL_NUMBER_OF(counter), L"NextParentID.%x.%x", hash,
+             level);
+  ULONG type = 0, number = 0, size = sizeof(number);
+  if (!NT_SUCCESS(CmQueryValue(ENUM_ROOT, counter, &type, &number, &size)) ||
+      type != REG_DWORD)
+    number = 0;
+  ULONG next = number + 1;
+  CmSetValue(ENUM_ROOT, counter, REG_DWORD, &next, sizeof(next));
+  _snwprintf(prefix, PREFIX_CHARS, L"%x&%x&%x", level, hash, number);
+  set_enum_value(bus->Instance, L"ParentIdPrefix", REG_SZ, prefix,
+                 (wcslen(prefix) + 1) * sizeof(WCHAR));
+}
+
+/* an id that is not unique in the machine follows the prefix of its bus. */
+static BOOLEAN name_child(DEVNODE *bus, PCWSTR device, PCWSTR id,
+                          BOOLEAN unique, PWSTR instance)
+{
+  WCHAR prefix[PREFIX_CHARS] = {};
+  if (unique && !id)
+    return FALSE;
+  if (!unique)
+    parent_prefix(bus, prefix);
+  int chars = _snwprintf(instance, INSTANCE_CHARS, L"%s\\%s%s%s", device,
+                         prefix, prefix[0] && id ? L"&" : L"", id ? id : L"");
+  return chars > 0 && chars < INSTANCE_CHARS;
+}
+
+/* the name of a device for its links, which a bus driver may leave to us. */
+static void name_device(PDEVICE_OBJECT device, PWSTR path)
+{
+  UNICODE_STRING name;
+  NTSTATUS status = ObpQueryNameString(device, &name, path, DEVICE_PATH_CHARS);
+  if (NT_SUCCESS(status) && name.Length)
+    return;
+  path[0] = 0;
+  if (!NT_SUCCESS(status) ||
+      !(device->Characteristics & FILE_AUTOGENERATED_DEVICE_NAME))
+    return;
+
+  do {
+    _snwprintf(path, DEVICE_PATH_CHARS, OWN_DEVICE_NAME, g_device_number++);
+    RtlInitUnicodeString(&name, path);
+    OBJECT_ATTRIBUTES attributes;
+    InitializeObjectAttributes(&attributes, &name,
+                               OBJ_PERMANENT | OBJ_KERNEL_HANDLE, nullptr,
+                               nullptr);
+    ObReferenceObject(device);
+    status = ObInsertObjectNamed(device, &attributes, 0, KernelMode, nullptr);
+  } while (status == STATUS_OBJECT_NAME_COLLISION);
+  if (NT_SUCCESS(status))
+    device->Flags |= DO_DEVICE_HAS_NAME;
+  else
+    path[0] = 0;
+}
+
+static NTSTATUS insert_child(DEVNODE *bus, PDEVICE_OBJECT device,
+                             PCWSTR instance, PCWSTR klass)
+{
+  PDEVOBJ_EXTENSION ext = device->DeviceObjectExtension;
+  DEVNODE *d = make_node(instance, klass);
+  if (!d)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  name_device(device, d->DevicePath);
+
+  lock();
+  BOOLEAN wanted = !bus->Gone && !ext->DeviceNode && !find(instance);
+  if (wanted) {
+    ObReferenceObject(device);
+    d->Pdo = d->Base = device;
+    ext->DeviceNode = d;
+    device->Flags |= DO_BUS_ENUMERATED_DEVICE;
+    bus->Refs++;
+    d->Parent = bus;
+    d->Reported = TRUE;
+    InsertTailList(&g_devnodes, &d->Links);
+    changed();
+  }
+  unlock();
+  if (wanted)
+    return STATUS_SUCCESS;
+  ExFreePool(d);
+  return STATUS_OBJECT_NAME_COLLISION;
+}
+
+static NTSTATUS describe_child(DEVNODE *bus, PDEVICE_OBJECT device,
+                               PCWSTR instance, const DEVICE_CAPABILITIES *caps)
+{
+  PWSTR known = enum_strings(instance, L"DeviceDesc");
+  PWSTR klass = enum_strings(instance, L"ClassGUID");
+  PWSTR text = ask_text(device, DeviceTextDescription);
+  PWSTR location = ask_text(device, DeviceTextLocationInformation);
+  PWSTR hardware = ask_id(device, BusQueryHardwareIDs, ANY_SLASHES);
+  PWSTR compatible = ask_id(device, BusQueryCompatibleIDs, ANY_SLASHES);
+
+  MIME_DEVICE_PROPERTIES props = {
+    .DeviceDesc = known ? nullptr : text,
+    .HardwareIds = hardware,
+    .CompatibleIds = compatible,
+    .Location = location,
+  };
+  NTSTATUS status = write_properties(instance, &props);
+  if (NT_SUCCESS(status)) {
+    save_capabilities(instance, caps);
+    status = insert_child(bus, device, instance, klass);
+  }
+
+  PWSTR strings[] = {known, klass, text, location, hardware, compatible};
+  for (ULONG i = 0; i < RTL_NUMBER_OF(strings); i++)
+    if (strings[i])
+      ExFreePool(strings[i]);
+  return status;
+}
+
+/* gives a node to a device its bus driver reported for the first time. */
+static void add_child(DEVNODE *bus, PDEVICE_OBJECT device)
+{
+  PWSTR device_id = ask_id(device, BusQueryDeviceID, 1);
+  DEVICE_CAPABILITIES caps;
+  BOOLEAN unique = ask_capabilities(device, &caps) && caps.UniqueID;
+  PWSTR id = ask_id(device, BusQueryInstanceID, 0);
+
+  WCHAR instance[INSTANCE_CHARS];
+  BOOLEAN named = device_id && name_child(bus, device_id, id, unique, instance);
+  if (named && unique) {
+    lock();
+    BOOLEAN taken = find(instance) != nullptr;
+    unlock();
+    if (taken)
+      named = name_child(bus, device_id, id, FALSE, instance);
+  }
+  NTSTATUS status = named ? describe_child(bus, device, instance, &caps)
+                          : STATUS_OBJECT_NAME_INVALID;
+  if (!NT_SUCCESS(status))
+    KiLogPrintf("no node for the device %ls on %ls: %08x",
+                named       ? instance
+                : device_id ? device_id
+                            : L"without an id",
+                bus->Instance, status);
+  if (device_id)
+    ExFreePool(device_id);
+  if (id)
+    ExFreePool(id);
+}
+
+/* asks the drivers of a device for the devices on it, and follows them. */
+static void enumerate_bus(DEVNODE *bus)
+{
+  IO_STACK_LOCATION request = {.MinorFunction = IRP_MN_QUERY_DEVICE_RELATIONS};
+  request.Parameters.QueryDeviceRelations.Type = BusRelations;
+  PDEVICE_RELATIONS found = (PDEVICE_RELATIONS)pnp_query(bus->Base, &request);
+  if (!found)
+    return;
+
+  lock();
+  for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
+    DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
+    d->Missing = d->Reported && d->Parent == bus;
+  }
+  for (ULONG i = 0; i < found->Count; i++) {
+    PDEVICE_OBJECT device = found->Objects[i];
+    if (!device)
+      KeBugCheckEx(PNP_DETECTED_FATAL_ERROR, 8, (ULONG_PTR)bus->Base,
+                   found->Count, i);
+    PDEVOBJ_EXTENSION ext = device->DeviceObjectExtension;
+    if (ext->ExtensionFlags & DOE_DELETE_PENDING)
+      KeBugCheckEx(PNP_DETECTED_FATAL_ERROR, 4, (ULONG_PTR)device, 0, 0);
+    DEVNODE *known = node_of(device);
+    if (known)
+      known->Missing = FALSE;
+  }
+  BOOLEAN lost = FALSE;
+  for (DEVNODE *d; (d = reported_child(bus, TRUE)); lost = TRUE)
+    leave_tree(d);
+  unlock();
+  if (lost)
+    part_with_leaving();
+
+  for (ULONG i = 0; i < found->Count; i++) {
+    PDEVICE_OBJECT device = found->Objects[i];
+    lock();
+    BOOLEAN known = node_of(device) != nullptr;
+    unlock();
+    if (!known)
+      add_child(bus, device);
+    ObDereferenceObject(device);
+  }
+  ExFreePool(found);
+}
+
+static void rescan(DEVNODE *d)
+{
+  lock();
+  BOOLEAN wanted = d->Rescan && !d->Gone;
+  d->Rescan = FALSE;
+  unlock();
+  if (wanted && d->Started)
+    enumerate_bus(d);
+}
+
+static void settle_all(void)
+{
+  part_with_leaving();
+  PNP_PLAN *plan = take_plan();
+  if (!plan)
+    return;
+  if (plan->Count) {
+    find_root_devices(plan);
+    ULONG pass = ++g_pass;
+    /* the devices found on a bus come after it, in the same pass. */
+    for (DEVNODE *d; (d = next_node(&g_devnodes, pass)); release_node(d)) {
+      settle_node(d, plan);
+      rescan(d);
+    }
+  }
+  release_plan(plan);
+}
+
+/* one thread at a time works on the stacks. lock held. */
+static BOOLEAN claim_stacks(void)
+{
+  if (g_owner)
+    return FALSE;
+  g_owner = KiCurrentThread();
+  KeClearEvent(&g_idle);
+  return TRUE;
+}
+
+/* does what came up in the meantime, then lets go of the stacks. */
+static void leave_stacks(void)
+{
+  for (;;) {
+    lock();
+    BOOLEAN done = !g_dirty;
+    g_dirty = FALSE;
+    if (done) {
+      g_owner = nullptr;
+      KeSetEvent(&g_idle, IO_NO_INCREMENT, FALSE);
+    }
+    unlock();
+    if (done)
+      return;
+    settle_all();
+  }
+}
+
+/* never waits: the thread that has the stacks does this work as well. */
+static void settle(void)
+{
+  lock();
+  g_dirty = TRUE;
+  BOOLEAN mine = claim_stacks();
+  unlock();
+  if (mine)
+    leave_stacks();
+}
+
+static void NTAPI settle_worker(PVOID context)
+{
+  __atomic_store_n(&g_worker_queued, 0, __ATOMIC_RELEASE);
+  settle();
+}
+
+static void settle_later(void)
+{
+  static WORK_QUEUE_ITEM item = {.WorkerRoutine = settle_worker};
+  if (!__atomic_exchange_n(&g_worker_queued, 1, __ATOMIC_ACQ_REL))
+    ExQueueWorkItem(&item, 1 /* DelayedWorkQueue */);
+}
+
+/* the callers may hold the registry, and drivers read it. */
+static void stacks_changed(void)
+{
+  lock();
+  BOOLEAN wanted = !IsListEmpty(&g_drivers) || !IsListEmpty(&g_leaving);
+  unlock();
+  if (wanted)
+    settle_later();
+}
+
+void IopPnpDeviceClosed(void)
+{
+  settle_later();
+}
+
+/*
+ * looks for the devices on a bus, and starts the drivers of the new ones. a
+ * thread that works on the stacks already does it for the caller.
+ */
+void IopPnpQueryBusRelations(PDEVICE_OBJECT device)
+{
+  lock();
+  DEVNODE *d = node_of(device);
+  if (d)
+    d->Rescan = TRUE;
+  unlock();
+  if (d)
+    settle();
+}
+
+void IopPnpStartDriver(PDRIVER_OBJECT driver)
+{
+  if (!driver->DriverExtension->AddDevice)
+    return;
+  PNP_DRIVER *record = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*record),
+                                       STACK_TAG);
+  if (!record) {
+    KiLogPrintf("no memory for the devices of %wZ", &driver->DriverName);
+    return;
+  }
+  ObReferenceObject(driver);
+  record->Driver = driver;
+  lock();
+  InsertTailList(&g_drivers, &record->Links);
+  unlock();
+  settle();
+}
+
+/* lock held. */
+static PNP_DRIVER *find_driver(PDRIVER_OBJECT driver)
+{
+  for (LIST_ENTRY *e = g_drivers.Flink; e != &g_drivers; e = e->Flink) {
+    PNP_DRIVER *record = CONTAINING_RECORD(e, PNP_DRIVER, Links);
+    if (record->Driver == driver)
+      return record;
+  }
+  return nullptr;
+}
+
+/*
+ * an AddDevice routine may ask for the unload itself, and its thread has the
+ * stacks. a chain of such requests ends with the time limit.
+ */
+static BOOLEAN wait_for_stacks(PKTHREAD requester)
+{
+  LARGE_INTEGER limit = {.QuadPart = -30ll * 10000000};
+  for (;;) {
+    lock();
+    PKTHREAD owner = g_owner;
+    BOOLEAN mine = claim_stacks();
+    unlock();
+    if (mine)
+      return TRUE;
+    if (owner == requester ||
+        KeWaitForSingleObject(&g_idle, Executive, KernelMode, FALSE, &limit) !=
+          STATUS_WAIT_0)
+      return FALSE;
+  }
+}
+
+/* takes a driver out of every stack. FALSE while one of its devices is used. */
+BOOLEAN IopPnpStopDriver(PDRIVER_OBJECT driver, PKTHREAD requester)
+{
+  lock();
+  BOOLEAN known = find_driver(driver) != nullptr;
+  unlock();
+  if (!known)
+    return TRUE;
+  if (!wait_for_stacks(requester))
+    return FALSE;
+
+  BOOLEAN free = TRUE;
+  part_with_leaving();
+  ULONG pass = ++g_pass;
+  for (DEVNODE *d; (d = next_node(&g_leaving, pass)); release_node(d))
+    if (layer_of(d, driver))
+      free = FALSE;
+  for (DEVNODE *d; free && (d = next_node(&g_devnodes, pass));
+       release_node(d)) {
+    PNP_LAYER *layer = layer_of(d, driver);
+    if (!layer)
+      continue;
+    if (layer->Absent || !d->Started)
+      drop_layer(layer);
+    else if (take_down(d))
+      clear_layers(d);
+    else
+      free = FALSE;
+  }
+
+  lock();
+  PNP_DRIVER *record = free ? find_driver(driver) : nullptr;
+  if (record)
+    RemoveEntryList(&record->Links);
+  /* the other drivers of these devices get their stacks back. */
+  g_dirty = TRUE;
+  unlock();
+  if (record) {
+    ObDereferenceObject(driver);
+    ExFreePool(record);
+  }
+  leave_stacks();
+  return free;
+}
+
+/* ------------------------------------------------------------------ physical devices */
+
+/* a device mime made for a node of the tree, whose driver is its bus driver. */
+BOOLEAN IopPnpIsPhysicalDevice(PDEVICE_OBJECT device)
+{
+  PDRIVER_OBJECT driver = device->DriverObject;
+  PDEVOBJ_EXTENSION ext = device->DeviceObjectExtension;
+  if (device == g_api_device || !driver ||
+      !(driver->Flags & DRVO_BUILTIN_DRIVER))
+    return FALSE;
+  return (device->Flags & DO_BUS_ENUMERATED_DEVICE) ||
+         (ext && ext->DeviceNode);
+}
+
+static PWSTR copy_string(PCWSTR text)
+{
+  SIZE_T size = (wcslen(text) + 1) * sizeof(WCHAR);
+  PWSTR copy = ExAllocatePool2(POOL_FLAG_PAGED, size, STACK_TAG);
+  if (copy)
+    memcpy(copy, text, size);
+  return copy;
+}
+
+static PWSTR query_id(PDEVICE_OBJECT device, BUS_QUERY_ID_TYPE type)
+{
+  WCHAR instance[INSTANCE_CHARS];
+  if (!lookup_devnode_instance(device, instance, RTL_NUMBER_OF(instance),
+                               nullptr, 0))
+    return nullptr;
+  PWSTR last = wcsrchr(instance, L'\\');
+  switch (type) {
+    case BusQueryDeviceID:
+      if (last)
+        *last = 0;
+      return copy_string(instance);
+    case BusQueryInstanceID:
+      return last ? copy_string(last + 1) : nullptr;
+    case BusQueryHardwareIDs:
+      return enum_strings(instance, L"HardwareID");
+    case BusQueryCompatibleIDs:
+      return enum_strings(instance, L"CompatibleIDs");
+    case BusQueryContainerID:
+      return enum_strings(instance, L"ContainerID");
+    default:
+      return nullptr;
+  }
+}
+
+static NTSTATUS query_capabilities(PDEVICE_OBJECT device,
+                                   PDEVICE_CAPABILITIES caps)
+{
+  if (!caps || caps->Version > 1 || (caps->Size && caps->Size < sizeof(*caps)))
+    return STATUS_UNSUCCESSFUL;
+  caps->Size = sizeof(*caps);
+  caps->Version = 1;
+  caps->Address = caps->UINumber = 0xFFFFFFFF;
+  caps->DeviceState[PowerSystemUnspecified] = PowerDeviceUnspecified;
+  caps->DeviceState[PowerSystemWorking] = PowerDeviceD0;
+  for (ULONG i = PowerSystemSleeping1; i < PowerSystemMaximum; i++)
+    caps->DeviceState[i] = PowerDeviceD3;
+  caps->SystemWake = PowerSystemUnspecified;
+  caps->DeviceWake = PowerDeviceUnspecified;
+  caps->D1Latency = caps->D2Latency = caps->D3Latency = 0;
+
+  WCHAR instance[INSTANCE_CHARS];
+  if (!lookup_devnode_instance(device, instance, RTL_NUMBER_OF(instance),
+                               nullptr, 0))
+    return STATUS_SUCCESS;
+  caps->Address = enum_dword(instance, L"Address", 0xFFFFFFFF);
+  caps->UINumber = enum_dword(instance, L"UINumber", 0xFFFFFFFF);
+
+  /* the CM_DEVCAP bits of cfgmgr32.h. */
+  ULONG bits = enum_dword(instance, L"Capabilities", 0);
+  caps->LockSupported = (bits & 0x1) != 0;
+  caps->EjectSupported = (bits & 0x2) != 0;
+  caps->Removable = (bits & 0x4) != 0;
+  caps->DockDevice = (bits & 0x8) != 0;
+  caps->UniqueID = (bits & 0x10) != 0;
+  caps->SilentInstall = (bits & 0x20) != 0;
+  caps->RawDeviceOK = (bits & 0x40) != 0;
+  caps->SurpriseRemovalOK = (bits & 0x80) != 0;
+  caps->HardwareDisabled = (bits & 0x100) != 0;
+  caps->NonDynamic = (bits & 0x200) != 0;
+  caps->SecureDevice = (bits & 0x400) != 0;
+  return STATUS_SUCCESS;
+}
+
+/* what the bus does not know keeps the status it came with. */
+static NTSTATUS bus_pnp(PDEVICE_OBJECT device, PIRP irp)
+{
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  NTSTATUS unchanged = irp->IoStatus.Status;
+  switch (stack->MinorFunction) {
+    case IRP_MN_START_DEVICE:
+    case IRP_MN_QUERY_REMOVE_DEVICE:
+    case IRP_MN_REMOVE_DEVICE:
+    case IRP_MN_CANCEL_REMOVE_DEVICE:
+    case IRP_MN_STOP_DEVICE:
+    case IRP_MN_QUERY_STOP_DEVICE:
+    case IRP_MN_CANCEL_STOP_DEVICE:
+    case IRP_MN_FILTER_RESOURCE_REQUIREMENTS:
+    case IRP_MN_DEVICE_USAGE_NOTIFICATION:
+    case IRP_MN_SURPRISE_REMOVAL:
+      return STATUS_SUCCESS;
+    case IRP_MN_QUERY_PNP_DEVICE_STATE:
+      irp->IoStatus.Information = 0;
+      return STATUS_SUCCESS;
+    case IRP_MN_QUERY_CAPABILITIES:
+      return query_capabilities(
+        device, stack->Parameters.DeviceCapabilities.Capabilities);
+    case IRP_MN_QUERY_DEVICE_RELATIONS: {
+      if (stack->Parameters.QueryDeviceRelations.Type != TargetDeviceRelation)
+        return unchanged;
+      PDEVICE_RELATIONS relations = ExAllocatePool2(
+        POOL_FLAG_PAGED, sizeof(*relations), STACK_TAG);
+      if (!relations)
+        return STATUS_INSUFFICIENT_RESOURCES;
+      ObReferenceObject(device);
+      relations->Count = 1;
+      relations->Objects[0] = device;
+      irp->IoStatus.Information = (ULONG_PTR)relations;
+      return STATUS_SUCCESS;
+    }
+    case IRP_MN_QUERY_ID: {
+      PWSTR id = query_id(device, stack->Parameters.QueryId.IdType);
+      if (!id)
+        return unchanged;
+      irp->IoStatus.Information = (ULONG_PTR)id;
+      return STATUS_SUCCESS;
+    }
+    default:
+      return unchanged;
+  }
+}
+
+static NTSTATUS bus_power(PDEVICE_OBJECT device, PIRP irp)
+{
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  switch (stack->MinorFunction) {
+    case IRP_MN_SET_POWER:
+      if (stack->Parameters.Power.Type == DevicePowerState)
+        PoSetPowerState(device, DevicePowerState,
+                        stack->Parameters.Power.State);
+      return STATUS_SUCCESS;
+    case IRP_MN_QUERY_POWER:
+      return STATUS_SUCCESS;
+    /* success here would tell the driver that its device woke the machine. */
+    default:
+      return irp->IoStatus.Status;
+  }
+}
+
+NTSTATUS NTAPI IopPnpBusDispatch(PDEVICE_OBJECT device, PIRP irp)
+{
+  UCHAR major = IoGetCurrentIrpStackLocation(irp)->MajorFunction;
+  NTSTATUS status = irp->IoStatus.Status;
+  if (major == IRP_MJ_PNP)
+    status = bus_pnp(device, irp);
+  else if (major == IRP_MJ_POWER)
+    status = bus_power(device, irp);
+  irp->IoStatus.Status = status;
+  IofCompleteRequest(irp, IO_NO_INCREMENT);
+  return status;
+}
+
+static NTSTATUS NTAPI pnp_pdo_dispatch(PDEVICE_OBJECT device, PIRP irp)
+{
+  return IopPnpIsPhysicalDevice(device) ? IopPnpBusDispatch(device, irp)
+                                        : IopInvalidDeviceRequest(device, irp);
 }
 
 /* ------------------------------------------------------------------ NtPlugPlayControl */
@@ -856,17 +2786,6 @@ static void append_path(MIME_PNP_REQUEST *r, ULONG capacity, ULONG *at, const DE
         r->Out[*at + prefix + n + ref] = 0;
     }
     *at += (ULONG)(prefix + n + ref + 1);
-}
-
-/* path has no \\?\ prefix. */
-static BOOLEAN path_matches(const DEVINTERFACE *i, PCWSTR path)
-{
-    SIZE_T n = wcslen(i->Link);
-    if (_wcsnicmp(path, i->Link, n))
-        return FALSE;
-    if (!i->Reference[0])
-        return path[n] == 0;
-    return path[n] == L'\\' && same(path + n + 1, i->Reference);
 }
 
 /*
@@ -926,7 +2845,7 @@ static NTSTATUS answer(MIME_PNP_REQUEST *r, ULONG capacity, MIME_PNP_CLASS klass
                 continue;
             for (LIST_ENTRY *f = d->Interfaces.Flink; f != &d->Interfaces; f = f->Flink) {
                 DEVINTERFACE *i = CONTAINING_RECORD(f, DEVINTERFACE, Links);
-                if (r->Flags || !memcmp(&i->Class, &r->Class, sizeof(GUID)))
+                if (i->Enabled && (r->Flags || !memcmp(&i->Class, &r->Class, sizeof(GUID))))
                     append_path(r, capacity, &at, i);
             }
         }
@@ -940,18 +2859,13 @@ static NTSTATUS answer(MIME_PNP_REQUEST *r, ULONG capacity, MIME_PNP_CLASS klass
         PCWSTR path = r->Instance;
         if (!wcsncmp(path, L"\\\\?\\", 4) || !wcsncmp(path, L"\\??\\", 4))
             path += 4;
-        for (LIST_ENTRY *e = g_devnodes.Flink; e != &g_devnodes; e = e->Flink) {
-            DEVNODE *d = CONTAINING_RECORD(e, DEVNODE, Links);
-            for (LIST_ENTRY *f = d->Interfaces.Flink; f != &d->Interfaces; f = f->Flink) {
-                DEVINTERFACE *i = CONTAINING_RECORD(f, DEVINTERFACE, Links);
-                if (path_matches(i, path)) {
-                    r->Class = i->Class;
-                    append(r, capacity, &at, nullptr, d->Instance);
-                    goto done;
-                }
-            }
-        }
-        return STATUS_NO_SUCH_DEVICE;
+        DEVNODE *d;
+        DEVINTERFACE *i = find_path(path, &d);
+        if (!i || !i->Enabled)
+            return STATUS_NO_SUCH_DEVICE;
+        r->Class = i->Class;
+        append(r, capacity, &at, nullptr, d->Instance);
+        break;
     }
     case MIME_PNP_RELATED: {
         DEVNODE *d = find(r->Instance), *related = nullptr;
@@ -983,7 +2897,6 @@ static NTSTATUS answer(MIME_PNP_REQUEST *r, ULONG capacity, MIME_PNP_CLASS klass
     default:
         return STATUS_INVALID_PARAMETER;
     }
-done:
     r->OutChars = at + (klass == MIME_PNP_LIST_INTERFACES || klass == MIME_PNP_LIST_DEVICES ? 1 : 0);
     if (r->OutChars > capacity)
         return STATUS_BUFFER_TOO_SMALL;
@@ -1387,6 +3300,8 @@ static NTSTATUS NTAPI deviceapi_request(PDEVICE_OBJECT device, PIRP irp)
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
     NTSTATUS status = STATUS_SUCCESS;
     ULONG_PTR information = 0;
+    if (device != g_api_device)
+        return IopInvalidDeviceRequest(device, irp);
     if (stack->MajorFunction == IRP_MJ_CREATE) {
         UNICODE_STRING api = RTL_CONSTANT_STRING(L"\\CMApi");
         if (!RtlEqualUnicodeString(&stack->FileObject->FileName, &api, TRUE))
@@ -1428,13 +3343,17 @@ static NTSTATUS NTAPI deviceapi_entry(PDRIVER_OBJECT driver, PUNICODE_STRING reg
     driver->MajorFunction[IRP_MJ_CLEANUP] = deviceapi_request;
     driver->MajorFunction[IRP_MJ_CLOSE] = deviceapi_request;
     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = deviceapi_request;
+    driver->MajorFunction[IRP_MJ_PNP] = pnp_pdo_dispatch;
+    driver->MajorFunction[IRP_MJ_POWER] = pnp_pdo_dispatch;
+    driver->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = pnp_pdo_dispatch;
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Device\\DeviceApi");
-    PDEVICE_OBJECT device;
-    return IoCreateDevice(driver, 0, &name, FILE_DEVICE_UNKNOWN, 0, FALSE, &device);
+    return IoCreateDevice(driver, 0, &name, FILE_DEVICE_UNKNOWN, 0, FALSE,
+                          &g_api_device);
 }
 
 void IopInitializeDeviceApi(void)
 {
-    if (!NT_SUCCESS(IoCreateDriver(L"\\Driver\\PnpManager", deviceapi_entry, nullptr)))
+    if (!NT_SUCCESS(IoCreateDriver(L"\\Driver\\PnpManager", deviceapi_entry,
+                                   &g_pnp_driver)))
         KiLogPrintf("the device api failed to start");
 }

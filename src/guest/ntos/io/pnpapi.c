@@ -1,10 +1,9 @@
 #include "../ntos.h"
 
 /*
- * the plug and play routines of drivers. mime's devices have no device nodes behind their objects, so a device given
- * as a physical device object is treated as windows treats one without a node. device interfaces are the ones of
- * mime's device tree in io/pnp.c, and a driver hears of them as windows tells it: the ones there at registration
- * at once, the later arrivals and removals from a system worker.
+ * the plug and play routines of drivers. device interfaces are the ones of mime's device tree in io/pnp.c, and a driver
+ * hears of them as windows tells it: the ones there at registration at once, the later arrivals and removals from a
+ * system worker.
  */
 #define STATUS_INVALID_DEVICE_REQUEST_ ((NTSTATUS)0xC0000010L)
 #define PNP_DETECTED_FATAL_ERROR 0xCA
@@ -204,7 +203,7 @@ static NTSTATUS NTAPI existing_interface(PVOID context, PCWSTR path)
 {
     void **args = context;
     PNP_ENTRY *e = args[0];
-    WCHAR buffer[300];
+    WCHAR buffer[IOP_INTERFACE_CHARS + 4];
     _snwprintf(buffer, RTL_NUMBER_OF(buffer), L"\\??\\%s", path);
     UNICODE_STRING link;
     RtlInitUnicodeString(&link, buffer);
@@ -282,19 +281,17 @@ NTSTATUS NTAPI IoUnregisterPlugPlayNotificationEx(PVOID entry)
 NTSTATUS NTAPI IoGetDeviceInterfaces(const GUID *klass, PDEVICE_OBJECT pdo,
                                      ULONG flags, PWSTR *list)
 {
-  (void)flags;
   *list = nullptr;
   if (pdo && !is_pdo(pdo))
     return STATUS_INVALID_DEVICE_REQUEST_;
   for (;;) {
-    ULONG needed = pdo ? IopPnpInterfaceListForPdo(klass, pdo, nullptr, 0)
-                       : IopPnpInterfaceList(klass, nullptr, 0);
+    ULONG needed = IopPnpInterfaceListForPdo(klass, pdo, flags, nullptr, 0);
     PWSTR buffer = ExAllocatePool2(POOL_FLAG_PAGED,
                                    (needed + 1) * sizeof(WCHAR), PNP_TAG);
     if (!buffer)
       return STATUS_INSUFFICIENT_RESOURCES;
-    ULONG got = pdo ? IopPnpInterfaceListForPdo(klass, pdo, buffer, needed + 1)
-                    : IopPnpInterfaceList(klass, buffer, needed + 1);
+    ULONG got = IopPnpInterfaceListForPdo(klass, pdo, flags, buffer,
+                                          needed + 1);
     if (got <= needed) {
       *list = buffer;
       return STATUS_SUCCESS;
@@ -303,20 +300,38 @@ NTSTATUS NTAPI IoGetDeviceInterfaces(const GUID *klass, PDEVICE_OBJECT pdo,
   }
 }
 
-NTSTATUS NTAPI IoRegisterDeviceInterface(PDEVICE_OBJECT pdo, const GUID *klass, PUNICODE_STRING reference,
+NTSTATUS NTAPI IoRegisterDeviceInterface(PDEVICE_OBJECT pdo, const GUID *klass,
+                                         PUNICODE_STRING reference,
                                          PUNICODE_STRING link)
 {
-    memset(link, 0, sizeof(*link));
+  if (!link)
+    return STATUS_INVALID_PARAMETER;
+  memset(link, 0, sizeof(*link));
+  if (!klass)
+    return STATUS_INVALID_PARAMETER;
+  if (!is_pdo(pdo))
     return STATUS_INVALID_DEVICE_REQUEST_;
+
+  WCHAR text[IOP_REFERENCE_CHARS] = {};
+  ULONG chars = reference && reference->Buffer
+                  ? reference->Length / sizeof(WCHAR)
+                  : 0;
+  if (chars >= RTL_NUMBER_OF(text) ||
+      (chars && reference->Length > reference->MaximumLength))
+    return STATUS_INVALID_PARAMETER;
+  for (ULONG i = 0; i < chars; i++) {
+    text[i] = reference->Buffer[i];
+    if (text[i] == L'\\' || text[i] == L'/')
+      return STATUS_INVALID_DEVICE_REQUEST_;
+  }
+  return IopPnpRegisterInterface(pdo, klass, text, link);
 }
 
-/* only mime's interfaces exist, and they are always on: turning one off fails quietly as windows lets it. */
+/* windows never lets a driver fail to turn an interface off. */
 NTSTATUS NTAPI IoSetDeviceInterfaceState(PUNICODE_STRING link, BOOLEAN enable)
 {
-    BOOLEAN known = IopPnpInterfaceExists(link);
-    if (!enable)
-        return STATUS_SUCCESS;
-    return known ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+  NTSTATUS status = IopPnpSetInterfaceState(link, enable);
+  return enable || NT_SUCCESS(status) ? status : STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI IoOpenDeviceRegistryKey(PDEVICE_OBJECT device, ULONG type,
@@ -353,10 +368,12 @@ NTSTATUS NTAPI IoOpenDeviceRegistryKey(PDEVICE_OBJECT device, ULONG type,
   }
   else if (kind == 2u) {
     /* PLUGPLAY_REGKEY_DRIVER opens Control\Class\<Driver>. */
+    enum { DevicePropertyDriverKeyName = 7 };
     WCHAR driver_key[128] = {};
     ULONG req = 0;
     NTSTATUS st = IopPnpGetDeviceProperty(
-      device, 9u, sizeof(driver_key) - sizeof(WCHAR), driver_key, &req);
+      device, DevicePropertyDriverKeyName, sizeof(driver_key) - sizeof(WCHAR),
+      driver_key, &req);
     if (!NT_SUCCESS(st) || !driver_key[0])
       return STATUS_OBJECT_NAME_NOT_FOUND;
     _snwprintf(
@@ -380,10 +397,14 @@ NTSTATUS NTAPI IoOpenDeviceRegistryKey(PDEVICE_OBJECT device, ULONG type,
   return st;
 }
 
-NTSTATUS NTAPI IoOpenDeviceInterfaceRegistryKey(PUNICODE_STRING link, ACCESS_MASK access, PHANDLE key)
+NTSTATUS NTAPI IoOpenDeviceInterfaceRegistryKey(PUNICODE_STRING link,
+                                                ACCESS_MASK access,
+                                                PHANDLE key)
 {
-    *key = nullptr;
-    return STATUS_OBJECT_NAME_NOT_FOUND;
+  if (!key)
+    return STATUS_INVALID_PARAMETER;
+  *key = nullptr;
+  return IopPnpOpenInterfaceKey(link, access, key);
 }
 
 NTSTATUS NTAPI IoGetDevicePropertyData(PDEVICE_OBJECT pdo, const void *key,
@@ -409,10 +430,36 @@ NTSTATUS NTAPI IoSetDevicePropertyData(PDEVICE_OBJECT pdo, const void *key,
   return STATUS_INVALID_DEVICE_REQUEST_;
 }
 
+typedef struct BUS_CHANGE {
+  WORK_QUEUE_ITEM Item;
+  PDEVICE_OBJECT Bus;
+} BUS_CHANGE;
+
+static void NTAPI rescan_bus(PVOID parameter)
+{
+  BUS_CHANGE *change = parameter;
+  IopPnpQueryBusRelations(change->Bus);
+  ObDereferenceObject(change->Bus);
+  ExFreePoolWithTag(change, PNP_TAG);
+}
+
+/* callable from a dpc and from inside a request, so a worker always asks. */
 void NTAPI IoInvalidateDeviceRelations(PDEVICE_OBJECT pdo, ULONG type)
 {
-  (void)type;
   require_valid_device(pdo);
+  if ((type != BusRelations && type != SingleBusRelations) || !is_pdo(pdo))
+    return;
+  BUS_CHANGE *change = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*change),
+                                       PNP_TAG);
+  if (!change) {
+    KiLogPrintf("no memory to look for the devices on %p", pdo);
+    return;
+  }
+  ObReferenceObject(pdo);
+  change->Bus = pdo;
+  change->Item.WorkerRoutine = rescan_bus;
+  change->Item.Parameter = change;
+  ExQueueWorkItem(&change->Item, 1 /* DelayedWorkQueue */);
 }
 
 void NTAPI IoInvalidateDeviceState(PDEVICE_OBJECT pdo)

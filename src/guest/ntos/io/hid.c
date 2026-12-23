@@ -335,6 +335,22 @@ static void deliver(PAD_FILE *f, const UCHAR *report)
 
 /* ------------------------------------------------------------ arrival and removal */
 
+static ULONG hid_uuid_hash(const char *tag, ULONG salt)
+{
+  ULONG64 h = 0xCBF29CE484222325ull;
+  if (HalBootInfo) {
+    for (ULONG i = 0; i < sizeof(HalBootInfo->system_uuid); i++) {
+      h = (h ^ HalBootInfo->system_uuid[i]) * 0x100000001B3ull;
+    }
+  }
+  for (const char *p = tag; p && *p; p++) {
+    h = (h ^ (UCHAR)*p) * 0x100000001B3ull;
+  }
+  h = (h ^ salt) * 0x100000001B3ull;
+  ULONG id = (ULONG)(h ^ (h >> 32));
+  return id ? id : 0x10000001u;
+}
+
 static BOOLEAN usb_root_hub_instance(WCHAR out[160])
 {
 #if !defined(__aarch64__)
@@ -343,7 +359,7 @@ static BOOLEAN usb_root_hub_instance(WCHAR out[160])
   for (ULONG i = 0; i < count; i++) {
     const IOP_PCI_DEVICE *d = &list[i];
     if (d->Class == 0x0C && d->Subclass == 0x03 && d->Interface == 0x30) {
-      WCHAR prefix[32] = L"4&1a2b3c4d&0";
+      WCHAR prefix[32] = {};
       IopParentIdPrefix(d->Instance, d->Level, prefix, RTL_NUMBER_OF(prefix));
       _snwprintf(out, 159, L"USB\\ROOT_HUB30\\%ls&0", prefix);
       out[159] = 0;
@@ -357,7 +373,7 @@ static BOOLEAN usb_root_hub_instance(WCHAR out[160])
 
 static void name_pad(PAD *p)
 {
-  ULONG tag = 0x2A3F1B0C ^ (g_connections * 0x9E3779B1);
+  ULONG tag = hid_uuid_hash("HID\\GAMEPAD", g_connections);
   PCWSTR iface = p->VendorId == 0x045Eu ? L"IG_00" : L"MI_00";
   _snwprintf(p->UsbInstance, RTL_NUMBER_OF(p->UsbInstance),
              L"USB\\VID_%04X&PID_%04X\\5&%08X&0&%u", p->VendorId, p->ProductId,
@@ -665,6 +681,10 @@ static NTSTATUS hid_control(PAD_FILE *f, PAD *p, ULONG code, const UCHAR *in, UL
         if (limit < 2 || limit > MAX_INPUT_BUFFERS)
             return answer(a, STATUS_INVALID_PARAMETER, 0);
         f->Limit = limit;
+        if (f->Count > limit) {
+          f->Head = (f->Head + f->Count - limit) % MAX_INPUT_BUFFERS;
+          f->Count = limit;
+        }
         return answer(a, STATUS_SUCCESS, 0);
     }
     case IOCTL_HID_GET_DRIVER_CONFIG:

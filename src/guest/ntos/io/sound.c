@@ -5,18 +5,17 @@
 #include <mime/pnp.h>
 
 #define INSTANCE_CHARS 72
-#define MAX_ENDPOINTS (MIME_AUDIO_MAX_DEVICES * 2)
 
 static const GUID DEVINTERFACE_AUDIO_RENDER = {0xE6327CAD, 0xDCEC, 0x4949, {0xAE, 0x8A, 0x99, 0x1E, 0x97, 0x6A, 0x79, 0xD2}};
 static const GUID DEVINTERFACE_AUDIO_CAPTURE = {0x2EEF81BE, 0x33FA, 0x4800, {0x96, 0x70, 0x1C, 0xD4, 0x74, 0x97, 0x2C, 0x3F}};
 
 /* only the thread of the host's changes runs here. */
 static MimeAudioDeviceList *g_list;
-static WCHAR g_known[MAX_ENDPOINTS][INSTANCE_CHARS];
-static WCHAR g_now[MAX_ENDPOINTS][INSTANCE_CHARS];
-static PDEVICE_OBJECT g_known_pdo[MAX_ENDPOINTS];
-static PDEVICE_OBJECT g_now_pdo[MAX_ENDPOINTS];
-static ULONG g_known_count;
+static WCHAR g_known[2][MIME_AUDIO_MAX_DEVICES][INSTANCE_CHARS];
+static WCHAR g_now[MIME_AUDIO_MAX_DEVICES][INSTANCE_CHARS];
+static PDEVICE_OBJECT g_known_pdo[2][MIME_AUDIO_MAX_DEVICES];
+static PDEVICE_OBJECT g_now_pdo[MIME_AUDIO_MAX_DEVICES];
+static ULONG g_known_count[2];
 static PDRIVER_OBJECT g_hda_driver;
 static PDRIVER_OBJECT g_usb_driver;
 static PDRIVER_OBJECT g_bth_driver;
@@ -91,6 +90,28 @@ static void find_bus_nodes_cb(PCWSTR instance, PCWSTR klass)
   }
 }
 
+static ULONG audio_uuid_hash(const char *tag, PCWSTR parent)
+{
+  ULONG64 h = 0xCBF29CE484222325ull;
+  if (HalBootInfo) {
+    for (ULONG i = 0; i < sizeof(HalBootInfo->system_uuid); i++) {
+      h = (h ^ HalBootInfo->system_uuid[i]) * 0x100000001B3ull;
+    }
+  }
+  for (const char *p = tag; p && *p; p++) {
+    h = (h ^ (UCHAR)*p) * 0x100000001B3ull;
+  }
+  if (parent && parent[0]) {
+    for (PCWSTR w = parent; *w; w++) {
+      WCHAR c = (WCHAR)towupper(*w);
+      h = (h ^ (UCHAR)(c & 0xFFu)) * 0x100000001B3ull;
+      h = (h ^ (UCHAR)(c >> 8)) * 0x100000001B3ull;
+    }
+  }
+  ULONG id = (ULONG)(h ^ (h >> 32));
+  return id ? id : 0x10000001u;
+}
+
 static PCWSTR audio_parent_instance(ULONG bus, WCHAR out[200])
 {
   out[0] = 0;
@@ -130,7 +151,11 @@ static PCWSTR audio_parent_instance(ULONG bus, WCHAR out[200])
         return out;
       }
       PCWSTR bth_parent = g_found_usb_hub[0] ? g_found_usb_hub : usb_pci;
-      static const WCHAR bth_inst[] = L"BTH\\MS_BTHBRB\\6&1a2b3c4d&0&1";
+      WCHAR bth_inst[96] = {};
+      _snwprintf(
+        bth_inst, RTL_NUMBER_OF(bth_inst) - 1, L"BTH\\MS_BTHBRB\\6&%08x&0&1",
+        audio_uuid_hash("BTH\\MS_BTHBRB", bth_parent));
+      bth_inst[RTL_NUMBER_OF(bth_inst) - 1] = 0;
       static const WCHAR bth_hwids[] = L"BTH\\MS_BTHBRB\0";
       MIME_DEVICE_PROPERTIES bprops = {
         .DeviceDesc = L"Microsoft Bluetooth Enumerator",
@@ -214,69 +239,75 @@ static PDEVICE_OBJECT add_endpoint(PCWSTR instance, const MimeAudioDevice *d,
   };
   WCHAR parent_buf[200];
   PCWSTR parent = audio_parent_instance(d->bus, parent_buf);
-  if (NT_SUCCESS(MimePnpAddDevice(instance, parent, &props))) {
-    WCHAR pdo_name[48] = {};
-    PDEVICE_OBJECT pdo = create_audio_pdo(d->bus, pdo_name);
-    if (pdo) {
-      MimePnpAddInterface(
-        instance,
-        capture ? &DEVINTERFACE_AUDIO_CAPTURE : &DEVINTERFACE_AUDIO_RENDER,
-        pdo_name);
-      return pdo;
+  if (!NT_SUCCESS(MimePnpAddDevice(instance, parent, &props)))
+    return nullptr;
+  WCHAR pdo_name[48] = {};
+  PDEVICE_OBJECT pdo = create_audio_pdo(d->bus, pdo_name);
+  const GUID *klass =
+      capture ? &DEVINTERFACE_AUDIO_CAPTURE : &DEVINTERFACE_AUDIO_RENDER;
+  if (pdo && NT_SUCCESS(MimePnpAddInterface(instance, klass, pdo_name)))
+    return pdo;
+  MimePnpRemoveDevice(instance);
+  if (pdo)
+    IoDeleteDevice(pdo);
+  return nullptr;
+}
+
+/* An endpoint that fails is tried again at the next change. */
+static void sync_direction(ULONG capture)
+{
+  ULONG count = 0;
+  ULONG listed = g_list->count < MIME_AUDIO_MAX_DEVICES
+                     ? g_list->count
+                     : MIME_AUDIO_MAX_DEVICES;
+  for (ULONG i = 0; i < listed; i++) {
+    MimeAudioDevice *d = &g_list->devices[i];
+    d->name[sizeof(d->name) - 1] = 0;
+    d->port[sizeof(d->port) - 1] = 0;
+    if (!d->id || !d->name[0])
+      continue;
+    ULONG twin = 0;
+    for (ULONG j = 0; j < i; j++)
+      twin += !strcmp(g_list->devices[j].name, d->name);
+    UCHAR g[16];
+    mime_audio_device_guid(g, d->name, capture, twin);
+    WCHAR *instance = g_now[count];
+    _snwprintf(instance, INSTANCE_CHARS,
+               L"SWD\\MMDEVAPI\\{0.0.%u.00000000}."
+               L"{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
+               L"%02x%02x%02x%02x%02x%02x}",
+               capture, g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8],
+               g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+    if (find_known(g_now, count, instance) >= 0)
+      continue;
+    LONG known = find_known(g_known[capture], g_known_count[capture], instance);
+    g_now_pdo[count] = known >= 0 ? g_known_pdo[capture][known]
+                                  : add_endpoint(instance, d, capture != 0);
+    if (g_now_pdo[count])
+      count++;
+  }
+  for (ULONG i = 0; i < g_known_count[capture]; i++) {
+    if (find_known(g_now, count, g_known[capture][i]) < 0) {
+      MimePnpRemoveDevice(g_known[capture][i]);
+      IoDeleteDevice(g_known_pdo[capture][i]);
     }
   }
-  return nullptr;
+  memcpy(g_known[capture], g_now, sizeof(g_now[0]) * count);
+  memcpy(g_known_pdo[capture], g_now_pdo, sizeof(g_now_pdo[0]) * count);
+  g_known_count[capture] = count;
 }
 
 void IopSyncAudioEndpoints(void)
 {
-    SIZE_T bytes = ROUND_TO_PAGES(sizeof(*g_list));
-    if (!g_list)
-        g_list = MmAllocateContiguousPages(bytes);
-    if (!g_list)
-        return;
-    ULONG count = 0;
-    for (ULONG capture = 0; capture < 2; capture++) {
-        memset(g_list, 0, sizeof(*g_list));
-        if (HalMimeHypercall(MIME_HC_AUDIO_DEVICES, HalPhysicalOf(g_list), bytes, capture, 0, 0, 0, nullptr) != MIME_HC_STATUS_OK)
-            continue;
-        ULONG listed = g_list->count < MIME_AUDIO_MAX_DEVICES ? g_list->count : MIME_AUDIO_MAX_DEVICES;
-        for (ULONG i = 0; i < listed; i++) {
-            MimeAudioDevice *d = &g_list->devices[i];
-            d->name[sizeof(d->name) - 1] = 0;
-            d->port[sizeof(d->port) - 1] = 0;
-            if (!d->id || !d->name[0])
-                continue;
-            ULONG twin = 0;
-            for (ULONG j = 0; j < i; j++)
-                twin += !strcmp(g_list->devices[j].name, d->name);
-            UCHAR g[16];
-            mime_audio_device_guid(g, d->name, capture, twin);
-            WCHAR *instance = g_now[count];
-            _snwprintf(instance, INSTANCE_CHARS,
-                       L"SWD\\MMDEVAPI\\{0.0.%u.00000000}.{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
-                       capture, g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12], g[13], g[14],
-                       g[15]);
-            if (find_known(g_now, count, instance) >= 0)
-              continue;
-            LONG old_idx = find_known(g_known, g_known_count, instance);
-            if (old_idx >= 0)
-              g_now_pdo[count] = g_known_pdo[old_idx];
-            else
-              g_now_pdo[count] = add_endpoint(instance, d, capture != 0);
-            count++;
-        }
-    }
-    for (ULONG i = 0; i < g_known_count; i++) {
-      if (find_known(g_now, count, g_known[i]) < 0) {
-        MimePnpRemoveDevice(g_known[i]);
-        if (g_known_pdo[i]) {
-          IoDeleteDevice(g_known_pdo[i]);
-          g_known_pdo[i] = nullptr;
-        }
-      }
-    }
-    memcpy(g_known, g_now, sizeof(g_known[0]) * count);
-    memcpy(g_known_pdo, g_now_pdo, sizeof(g_known_pdo[0]) * count);
-    g_known_count = count;
+  SIZE_T bytes = ROUND_TO_PAGES(sizeof(*g_list));
+  if (!g_list)
+    g_list = MmAllocateContiguousPages(bytes);
+  if (!g_list)
+    return;
+  for (ULONG capture = 0; capture < 2; capture++) {
+    memset(g_list, 0, sizeof(*g_list));
+    if (HalMimeHypercall(MIME_HC_AUDIO_DEVICES, HalPhysicalOf(g_list), bytes,
+                         capture, 0, 0, 0, nullptr) == MIME_HC_STATUS_OK)
+      sync_direction(capture);
+  }
 }

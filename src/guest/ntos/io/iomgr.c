@@ -31,10 +31,21 @@ typedef struct _OPEN_PACKET {
 
 NTSTATUS NTAPI IopInvalidDeviceRequest(PDEVICE_OBJECT device, PIRP irp)
 {
+    /* the drivers of mime leave the requests of their bus to this routine. */
+    UCHAR major = IoGetCurrentIrpStackLocation(irp)->MajorFunction;
+    if ((major == IRP_MJ_PNP || major == IRP_MJ_POWER ||
+         major == IRP_MJ_SYSTEM_CONTROL) && IopPnpIsPhysicalDevice(device))
+        return IopPnpBusDispatch(device, irp);
     irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
     irp->IoStatus.Information = 0;
     IofCompleteRequest(irp, IO_NO_INCREMENT);
     return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static void ready_device_objects(PDRIVER_OBJECT driver)
+{
+  for (PDEVICE_OBJECT d = driver->DeviceObject; d; d = d->NextDevice)
+    d->Flags &= ~(ULONG)DO_DEVICE_INITIALIZING;
 }
 
 NTSTATUS IoCreateDriver(PCWSTR name, PDRIVER_INITIALIZE init, PDRIVER_OBJECT *out)
@@ -60,6 +71,7 @@ NTSTATUS IoCreateDriver(PCWSTR name, PDRIVER_INITIALIZE init, PDRIVER_OBJECT *ou
       ObDereferenceObject(driver);
       return status;
     }
+    ready_device_objects(driver);
     if (out)
       *out = driver;
     return STATUS_SUCCESS;
@@ -113,6 +125,7 @@ NTSTATUS IoCreateDriver(PCWSTR name, PDRIVER_INITIALIZE init, PDRIVER_OBJECT *ou
     ObDereferenceObject(driver);
     return status;
   }
+  ready_device_objects(driver);
   MiBindDriverObject(driver);
   if (out)
     *out = driver;
@@ -218,9 +231,14 @@ static void decrement_device_ref(PDEVICE_OBJECT device)
     PDEVOBJ_EXTENSION ext = device_extension_of(device);
     BOOLEAN check = device->ReferenceCount == 0 && ext &&
                     (ext->ExtensionFlags & (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING));
+    BOOLEAN leaving = device->ReferenceCount == 0 && ext &&
+                      (ext->ExtensionFlags & DOE_REMOVE_PENDING);
     KeReleaseSpinLock(&IopDatabaseLock, irql);
     if (check)
         complete_unload_or_delete(device);
+    /* the removal of its stack waited for the last handle. */
+    if (leaving)
+        IopPnpDeviceClosed();
 }
 
 NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT driver, ULONG extension_size, PUNICODE_STRING name, ULONG type,
@@ -303,13 +321,31 @@ PDEVICE_OBJECT NTAPI IoGetAttachedDevice(PDEVICE_OBJECT device)
     return device;
 }
 
+/* unload, delete and remove pending, and a removal under way. */
+#define DOE_ATTACH_REFUSED 0x0Fu
+#define DOE_START_PENDING_ 0x10u
+#define MAX_ATTACH_STACK_SIZE 0x7D
+
 PDEVICE_OBJECT NTAPI IoAttachDeviceToDeviceStack(PDEVICE_OBJECT source, PDEVICE_OBJECT target)
 {
     KIRQL irql;
     KeAcquireSpinLock(&IopDatabaseLock, &irql);
     PDEVICE_OBJECT top = IoGetAttachedDevice(target);
+    PDEVOBJ_EXTENSION top_ext = device_extension_of(top);
+    if ((top->Flags & DO_DEVICE_INITIALIZING) ||
+        (top_ext && (top_ext->ExtensionFlags & DOE_ATTACH_REFUSED)) ||
+        top->StackSize >= MAX_ATTACH_STACK_SIZE) {
+      KeReleaseSpinLock(&IopDatabaseLock, irql);
+      return nullptr;
+    }
+    /* a device that has not started yet takes filters, which wait with it. */
+    if (top_ext && device_extension_of(source))
+      device_extension_of(source)->ExtensionFlags |=
+        top_ext->ExtensionFlags & DOE_START_PENDING_;
     top->AttachedDevice = source;
     source->StackSize = (CCHAR)(top->StackSize + 1);
+    if (top->AlignmentRequirement > source->AlignmentRequirement)
+        source->AlignmentRequirement = top->AlignmentRequirement;
     if (device_extension_of(source))
         device_extension_of(source)->AttachedTo = top;
     KeReleaseSpinLock(&IopDatabaseLock, irql);
@@ -427,6 +463,19 @@ void NTAPI IoFreeIrp(PIRP irp)
   ExFreePool(irp);
 }
 
+/* the kernel's own image is never foreign, so its routines skip that search. */
+static inline NTSTATUS call_irp_routine(PVOID routine, PDEVICE_OBJECT device,
+                                        PIRP irp, PVOID context)
+{
+#ifdef __x86_64__
+  if (HalBootInfo && (ULONG_PTR)routine - HalBootInfo->kernel_virt <
+                       HalBootInfo->kernel_size)
+    return ((PIO_COMPLETION_ROUTINE)routine)(device, irp, context);
+#endif
+  return (NTSTATUS)KiInvokeCallback4(routine, FALSE, (ULONG_PTR)device,
+                                     (ULONG_PTR)irp, (ULONG_PTR)context, 0);
+}
+
 NTSTATUS FASTCALL IofCallDriver(PDEVICE_OBJECT device, PIRP irp)
 {
   irp->CurrentLocation--;
@@ -436,7 +485,8 @@ NTSTATUS FASTCALL IofCallDriver(PDEVICE_OBJECT device, PIRP irp)
   stack->DeviceObject = device;
   if (irp->Tail.Overlay.Thread && !(irp->Flags & IRP_ASSOCIATED_IRP))
     IopLinkThreadIrp(irp);
-  return device->DriverObject->MajorFunction[stack->MajorFunction](device, irp);
+  PDRIVER_DISPATCH fn = device->DriverObject->MajorFunction[stack->MajorFunction];
+  return call_irp_routine((PVOID)fn, device, irp, nullptr);
 }
 
 #define STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xC0000016L)
@@ -456,7 +506,9 @@ void FASTCALL IofCompleteRequest(PIRP irp, CCHAR boost)
             PDEVICE_OBJECT dev = irp->Tail.Overlay.CurrentStackLocation < top
                                      ? irp->Tail.Overlay.CurrentStackLocation->DeviceObject
                                      : nullptr;
-            if (stack->CompletionRoutine(dev, irp, stack->Context) == STATUS_MORE_PROCESSING_REQUIRED)
+            NTSTATUS st = call_irp_routine((PVOID)stack->CompletionRoutine,
+                                           dev, irp, stack->Context);
+            if (st == STATUS_MORE_PROCESSING_REQUIRED)
                 return;
         }
     }
@@ -517,7 +569,6 @@ NTSTATUS IopSynchronousRequestMode(PFILE_OBJECT file, UCHAR major, UCHAR minor,
         status = local.Status;
     } else {
         local = irp->IoStatus;
-        local.Status = status;
     }
     if (iosb)
         *iosb = local;
@@ -612,15 +663,16 @@ static NTSTATUS driver_request(PFILE_OBJECT file, PIO_STACK_LOCATION params, ULO
             status = local.Status;
         } else {
             local = irp->IoStatus;
-            local.Status = status;
         }
         IoFreeIrp(irp);
+    } else {
+        local.Status = status;
     }
-    if (system && copy_back && !NT_ERROR(status) && local.Information) {
+    if (system && copy_back && !NT_ERROR(local.Status) && local.Information) {
         ULONG n = local.Information < copy_back ? (ULONG)local.Information : copy_back;
         NTSTATUS copied = mode == UserMode ? KiCopyToUser(user_buffer, system, n) : (memcpy(user_buffer, system, n), STATUS_SUCCESS);
         if (!NT_SUCCESS(copied))
-            status = copied;
+            status = local.Status = copied;
     }
     if (mdl) {
         if (mdl->MdlFlags & MDL_PAGES_LOCKED)
@@ -629,7 +681,6 @@ static NTSTATUS driver_request(PFILE_OBJECT file, PIO_STACK_LOCATION params, ULO
     }
     if (system)
         ExFreePool(system);
-    local.Status = status;
     *iosb = local;
     return status;
 }
@@ -777,7 +828,8 @@ static NTSTATUS parse_device(PVOID object, PVOID type, ULONG attributes, PUNICOD
     KIRQL irql;
     KeAcquireSpinLock(&IopDatabaseLock, &irql);
     PDEVOBJ_EXTENSION ext = device_extension_of(device);
-    if (ext && (ext->ExtensionFlags & (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING))) {
+    if (ext && (ext->ExtensionFlags & (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING |
+                                       DOE_REMOVE_PENDING))) {
         KeReleaseSpinLock(&IopDatabaseLock, irql);
         return STATUS_NO_SUCH_DEVICE;
     }

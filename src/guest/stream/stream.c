@@ -40,17 +40,54 @@ typedef struct _STREAM_ADAPTER_REG {
   ULONG ReadySignals;
 } STREAM_ADAPTER_REG, *PSTREAM_ADAPTER_REG;
 
+/* the extension of the devices made here, a driver may have others. */
+typedef struct _STREAM_DEVICE {
+  ULONG Magic;
+  PDEVICE_OBJECT Lower;
+} STREAM_DEVICE, *PSTREAM_DEVICE;
+
 static KSPIN_LOCK g_stream_lock = 0;
 static LIST_ENTRY g_stream_adapters = {
   &g_stream_adapters,
   &g_stream_adapters
 };
 
+static NTSTATUS stream_pass_down(
+  PDEVICE_OBJECT device_object,
+  PDEVICE_OBJECT lower,
+  PIRP irp
+) {
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  BOOLEAN pnp = stack->MajorFunction == IRP_MJ_PNP;
+  UCHAR minor = stack->MinorFunction;
+  NTSTATUS st;
+
+  /* the bus only has to answer the start, not a removal or a stop. */
+  if (pnp && ((minor >= IRP_MN_QUERY_REMOVE_DEVICE &&
+    minor <= IRP_MN_CANCEL_STOP_DEVICE) || minor == IRP_MN_SURPRISE_REMOVAL)) {
+    irp->IoStatus.Status = STATUS_SUCCESS;
+  }
+
+  IoSkipCurrentIrpStackLocation(irp);
+  st = IofCallDriver(lower, irp);
+  if (pnp && minor == IRP_MN_REMOVE_DEVICE) {
+    IoDetachDevice(lower);
+    IoDeleteDevice(device_object);
+  }
+  return st;
+}
+
 static NTSTATUS NTAPI stream_default_dispatch(
   PDEVICE_OBJECT device_object,
   PIRP irp
 ) {
-  (void)device_object;
+  PSTREAM_DEVICE device = (PSTREAM_DEVICE)device_object->DeviceExtension;
+  UCHAR major = IoGetCurrentIrpStackLocation(irp)->MajorFunction;
+
+  if (device && device->Magic == STREAM_TAG && (major == IRP_MJ_PNP ||
+    major == IRP_MJ_POWER || major == IRP_MJ_SYSTEM_CONTROL)) {
+    return stream_pass_down(device_object, device->Lower, irp);
+  }
   irp->IoStatus.Status = STATUS_SUCCESS;
   irp->IoStatus.Information = 0;
   IoCompleteRequest(irp, IO_NO_INCREMENT);
@@ -62,11 +99,16 @@ static NTSTATUS NTAPI stream_add_device(
   PDEVICE_OBJECT physical_device_object
 ) {
   PDEVICE_OBJECT fdo = NULL;
+  PSTREAM_DEVICE device;
   NTSTATUS st;
+
+  if (!physical_device_object) {
+    return STATUS_INVALID_PARAMETER;
+  }
 
   st = IoCreateDevice(
     driver_object,
-    sizeof(PVOID) * 8,
+    sizeof(STREAM_DEVICE),
     NULL,
     FILE_DEVICE_KS,
     0,
@@ -77,12 +119,12 @@ static NTSTATUS NTAPI stream_add_device(
     return st;
   }
 
-  if (physical_device_object) {
-    PDEVICE_OBJECT lower = IoAttachDeviceToDeviceStack(
-      fdo,
-      physical_device_object
-    );
-    *(PDEVICE_OBJECT *)fdo->DeviceExtension = lower;
+  device = (PSTREAM_DEVICE)fdo->DeviceExtension;
+  device->Magic = STREAM_TAG;
+  device->Lower = IoAttachDeviceToDeviceStack(fdo, physical_device_object);
+  if (!device->Lower) {
+    IoDeleteDevice(fdo);
+    return STATUS_NO_SUCH_DEVICE;
   }
 
   fdo->Flags &= ~DO_DEVICE_INITIALIZING;

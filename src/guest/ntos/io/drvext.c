@@ -206,6 +206,43 @@ NTSTATUS NTAPI ExCreateCallback(PCALLBACK_OBJECT *out, POBJECT_ATTRIBUTES attrib
                                 BOOLEAN multiple);
 PVOID NTAPI ExRegisterCallback(PCALLBACK_OBJECT callback, PCALLBACK_FUNCTION function, PVOID context);
 void NTAPI ExUnregisterCallback(PVOID registration);
+void NTAPI ExNotifyCallback(PVOID object, PVOID argument1, PVOID argument2);
+
+/* BDCB_CALLBACK_TYPE, the first argument of a boot driver callback. */
+#define BdCbStatusUpdate ((PVOID)0)
+#define BdCbInitializeImage ((PVOID)1)
+
+typedef enum _BDCB_STATUS_UPDATE_TYPE {
+  BdCbStatusPrepareForDependencyLoad,
+  BdCbStatusPrepareForDriverLoad,
+  BdCbStatusPrepareForUnload,
+} BDCB_STATUS_UPDATE_TYPE;
+
+typedef enum _BDCB_CLASSIFICATION {
+  BdCbClassificationUnknownImage,
+  BdCbClassificationKnownGoodImage,
+  BdCbClassificationKnownBadImage,
+  BdCbClassificationKnownBadImageBootCritical,
+} BDCB_CLASSIFICATION;
+
+typedef struct _BDCB_IMAGE_INFORMATION {
+  BDCB_CLASSIFICATION Classification;
+  ULONG ImageFlags;
+  UNICODE_STRING ImageName;
+  UNICODE_STRING RegistryPath;
+  UNICODE_STRING CertificatePublisher;
+  UNICODE_STRING CertificateIssuer;
+  PVOID ImageHash;
+  PVOID CertificateThumbprint;
+  ULONG ImageHashAlgorithm;
+  ULONG ThumbprintHashAlgorithm;
+  ULONG ImageHashLength;
+  ULONG CertificateThumbprintLength;
+} BDCB_IMAGE_INFORMATION;
+MIME_STATIC_ASSERT(sizeof(BDCB_IMAGE_INFORMATION) == 0x68,
+                   "BDCB_IMAGE_INFORMATION");
+
+#define BDCB_IMAGEFLAGS_FAILED_CODE_INTEGRITY 0x1
 
 static PCALLBACK_OBJECT g_boot_driver_callback;
 static BOOLEAN g_boot_driver_callbacks_closed;
@@ -233,10 +270,135 @@ void NTAPI IoUnregisterBootDriverCallback(PVOID registration)
     ExUnregisterCallback(registration);
 }
 
-/* the start of the system closes the boot driver callbacks. */
+/* PnpNotifyEarlyLaunchStatusUpdate. */
+static void notify_boot_status(BDCB_STATUS_UPDATE_TYPE status)
+{
+  if (g_boot_driver_callback)
+    ExNotifyCallback(g_boot_driver_callback, BdCbStatusUpdate, &status);
+}
+
+/*
+ * only the early launch drivers register. a dependency of a driver loads with
+ * it here, so both states of preparation come together.
+ */
 void IopCloseBootDriverCallbacks(void)
 {
-    g_boot_driver_callbacks_closed = TRUE;
+  g_boot_driver_callbacks_closed = TRUE;
+  notify_boot_status(BdCbStatusPrepareForDependencyLoad);
+  notify_boot_status(BdCbStatusPrepareForDriverLoad);
+}
+
+void IopFinishBootDriverCallbacks(void)
+{
+  notify_boot_status(BdCbStatusPrepareForUnload);
+}
+
+static void copy_certificate_name(const CI_STRING_ *name, PUNICODE_STRING out)
+{
+  if (!name->Pointer || !name->Length || name->Length > 0x7FFF)
+    return;
+  ULONG size = name->Length * sizeof(WCHAR), used = 0;
+  out->Buffer = ExAllocatePool2(POOL_FLAG_PAGED, size,
+                                KI_TAG('B', 'd', 'C', 'n'));
+  if (!out->Buffer)
+    return;
+  if (name->Tag == 0x1E) { /* BMPString, big endian. */
+    for (ULONG i = 0; i + 1 < name->Length; i += 2, used += sizeof(WCHAR))
+      out->Buffer[i / 2] =
+        (WCHAR)(name->Pointer[i] << 8 | name->Pointer[i + 1]);
+  }
+  else {
+    RtlUTF8ToUnicodeN(out->Buffer, size, &used, (PCCH)name->Pointer,
+                      name->Length);
+  }
+  out->Length = (USHORT)used;
+  out->MaximumLength = (USHORT)size;
+}
+
+/* PnpDriverImageLoadPolicy: bit 0 unknown, 1 bad but boot critical, 2 bad. */
+static ULONG driver_load_policy(void)
+{
+  static const PCWSTR keys[] = {
+    L"\\Registry\\Machine\\System\\CurrentControlSet\\Policies\\EarlyLaunch",
+    L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\EarlyLaunch",
+  };
+  ULONG policy = 3;
+  for (ULONG i = 0; i < RTL_NUMBER_OF(keys); i++) {
+    ULONG type, value, length = sizeof(value);
+    if (NT_SUCCESS(CmQueryValue(keys[i], L"DriverLoadPolicy", &type, &value,
+                                &length)) &&
+        type == 4 /* REG_DWORD */ && length == sizeof(value)) {
+      policy = value;
+      break;
+    }
+  }
+  if (policy == 8)
+    return 0;
+  return policy > 7 ? 3 : policy;
+}
+
+/* PnpNotifyEarlyLaunchImageLoad and PnpDoPolicyCheck. */
+BOOLEAN IopAskBootDriverCallbacks(PCUNICODE_STRING image,
+                                  PCUNICODE_STRING registry)
+{
+  if (!g_boot_driver_callback)
+    return TRUE;
+  BDCB_IMAGE_INFORMATION info = {};
+  info.ImageName = *image;
+  info.RegistryPath = *registry;
+  UCHAR hash[64];
+  ULONG hash_length = sizeof(hash), algorithm = 0;
+  CI_POLICY_INFO_ policy = {};
+  PFILE_OBJECT file;
+  /* a missing image fails its own load right after. */
+  if (!NT_SUCCESS(IopOpenFileObject(image, FILE_READ_DATA | SYNCHRONIZE,
+                                    FILE_NON_DIRECTORY_FILE, &file)))
+    return TRUE;
+  if (NT_SUCCESS(SeCiValidateFileObject(file, 0, 0, &policy, nullptr, nullptr,
+                                        hash, &hash_length, &algorithm))) {
+    if (hash_length && hash_length <= sizeof(hash)) {
+      info.ImageHash = hash;
+      info.ImageHashLength = hash_length;
+      info.ImageHashAlgorithm = algorithm;
+    }
+    const CI_CHAIN_INFO_HEADER_ *chain = policy.CertChainInfo;
+    if (chain && chain->PtrToCertChainMembers &&
+        chain->NumberOfCertChainMembers) {
+      const CI_CHAIN_MEMBER_ *leaf = &chain->PtrToCertChainMembers[0];
+      if (leaf->DigestSize && leaf->DigestSize <= sizeof(leaf->DigestBuffer)) {
+        info.CertificateThumbprint = (PVOID)leaf->DigestBuffer;
+        info.CertificateThumbprintLength = leaf->DigestSize;
+        info.ThumbprintHashAlgorithm = leaf->DigestId;
+      }
+      copy_certificate_name(&leaf->SubjectName, &info.CertificatePublisher);
+      copy_certificate_name(&leaf->IssuerName, &info.CertificateIssuer);
+    }
+  }
+  else {
+    info.ImageFlags = BDCB_IMAGEFLAGS_FAILED_CODE_INTEGRITY;
+  }
+  ObDereferenceObject(file);
+  PWSTR publisher = info.CertificatePublisher.Buffer;
+  PWSTR issuer = info.CertificateIssuer.Buffer;
+  ExNotifyCallback(g_boot_driver_callback, BdCbInitializeImage, &info);
+  if (publisher)
+    ExFreePool(publisher);
+  if (issuer)
+    ExFreePool(issuer);
+  if (policy.CertChainInfo)
+    ExFreePool(policy.CertChainInfo);
+  switch (info.Classification) {
+    case BdCbClassificationKnownGoodImage:
+      return TRUE;
+    case BdCbClassificationUnknownImage:
+      return (driver_load_policy() & 1) != 0;
+    case BdCbClassificationKnownBadImageBootCritical:
+      return (driver_load_policy() & 2) != 0;
+    case BdCbClassificationKnownBadImage:
+      return (driver_load_policy() & 4) != 0;
+    default:
+      return FALSE;
+  }
 }
 
 /* ------------------------------------------------------------------ threads and work */
