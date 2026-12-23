@@ -102,6 +102,7 @@ static BOOLEAN g_piddb_genuine;
 static BOOLEAN g_hal_tables_bound;
 static PDRIVER_DISPATCH g_genuine_invalid_device_req;
 static ULONG_PTR g_genuine_driver_entry_ret;
+static ULONG_PTR g_genuine_callback_ret;
 static ULONG g_ci_options_rva;
 static BOOLEAN g_ci_options_probed;
 #ifdef __x86_64__
@@ -994,6 +995,76 @@ static ULONG_PTR pick_driver_dispatch_va(const SYSTEM_IMAGE *image,
   }
   return 0;
 }
+
+/* sub rsp, 28h is all the unwind information of the function undoes. */
+static BOOLEAN has_callback_frame(const SYSTEM_IMAGE *image, ULONG image_size,
+                                  ULONG unwind_rva)
+{
+  UCHAR head[4];
+  if (!read_sysimage_bytes(image, image_size, unwind_rva, head, sizeof(head)))
+    return FALSE;
+  UCHAR version = head[0] & 7u;
+  if ((version != 1 && version != 2) || head[0] >> 3 || head[1] != 4 ||
+      head[3])
+    return FALSE;
+  ULONG frames = 0;
+  for (ULONG i = 0; i < head[2]; i++) {
+    UCHAR code[2];
+    if (!read_sysimage_bytes(image, image_size,
+                             unwind_rva + sizeof(head) + i * sizeof(code),
+                             code, sizeof(code)))
+      return FALSE;
+    /* version 2 tells where the epilogs are, which moves nothing. */
+    if (version == 2 && (code[1] & 0xFu) == 6)
+      continue;
+    if (code[0] != 4 || code[1] != 0x42)
+      return FALSE;
+    frames++;
+  }
+  return frames == 1;
+}
+
+/*
+ * an address after a call, for the callbacks of KiCallForeign4 to return to.
+ * the unwind information of the function describes the frame they leave.
+ */
+static ULONG_PTR pick_callback_return_va(const SYSTEM_IMAGE *image,
+                                         ULONG image_size)
+{
+  static const UCHAR prolog[] = {0x48, 0x83, 0xEC, 0x28};
+  static const UCHAR epilog[] = {0x48, 0x83, 0xC4, 0x28, 0xC3};
+  const ULONG call = 5u;
+  const IMAGE_NT_HEADERS64 *nt = headers_of(image);
+  if (!nt)
+    return 0;
+  IMAGE_DATA_DIRECTORY pdata =
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+  if (!pdata.VirtualAddress)
+    return 0;
+  for (ULONG i = 0; i < pdata.Size / 12u; i++) {
+    ULONG rf[3];
+    if (!read_sysimage_bytes(image, image_size, pdata.VirtualAddress + i * 12u,
+                             rf, sizeof(rf)))
+      return 0;
+    UCHAR code[64];
+    ULONG len = rf[1] - rf[0];
+    if (rf[1] <= rf[0] || len > sizeof(code) ||
+        len < sizeof(prolog) + call + sizeof(epilog) ||
+        !is_exec_rva(image, rf[0]) ||
+        !has_callback_frame(image, image_size, rf[2]) ||
+        !read_sysimage_bytes(image, image_size, rf[0], code, len) ||
+        memcmp(code, prolog, sizeof(prolog)) != 0)
+      continue;
+    for (ULONG at = sizeof(prolog) + call; at + sizeof(epilog) <= len; at++) {
+      ULONG_PTR va = (ULONG_PTR)image->Base + rf[0] + at;
+      if (code[at - call] == 0xE8 &&
+          memcmp(code + at, epilog, sizeof(epilog)) == 0 &&
+          !MiSystemImageCallTarget(va))
+        return va;
+    }
+  }
+  return 0;
+}
 #endif
 
 static void install_driver_trampolines(PDRIVER_OBJECT driver,
@@ -1745,6 +1816,8 @@ typedef struct {
   ULONG CstarNorm;
   ULONG LstarShadow;
   ULONG CstarShadow;
+  ULONG IsrThunks;
+  ULONG InterruptInitTable;
   ULONG InvalidDeviceReq;
   ULONG InvalidDeviceReqRetOff;
   ULONG AcpiHead;
@@ -2433,6 +2506,8 @@ static void resolve_kernel_rvas(const SYSTEM_IMAGE *image, ULONG image_size)
     g_krvas.CstarNorm = 0x6C1300u;
     g_krvas.LstarShadow = 0xBCB200u;
     g_krvas.CstarShadow = 0xBCAE40u;
+    g_krvas.IsrThunks = 0xBCA2C0u;
+    g_krvas.InterruptInitTable = 0x1008270u;
     g_krvas.InvalidDeviceReq = 0x2B22B0u;
     g_krvas.InvalidDeviceReqRetOff = 0x13u;
     g_krvas.AcpiHead = 0x0E0F680u;
@@ -2639,6 +2714,39 @@ PKLDR_DATA_TABLE_ENTRY MiEnsureKernelImage(PULONG flags_out,
     MiAdoptUnloadedDrivers(
       (PVOID *)((PUCHAR)own->DllBase + g_krvas.UnloadedDrivers),
       (PULONG)((PUCHAR)own->DllBase + g_krvas.LastUnloadedDriver));
+  }
+  {
+    const IMAGE_NT_HEADERS64 *knt = headers_of(image);
+    const IMAGE_SECTION_HEADER *ksec = IMAGE_FIRST_SECTION(knt);
+    ULONG ql_rva = 0;
+    const ULONG ql_len = 0x500u;
+    for (int pass = 0; pass < 2 && !ql_rva; pass++) {
+      for (USHORT i = 0; i < knt->FileHeader.NumberOfSections; i++) {
+        ULONG ch = ksec[i].Characteristics;
+        if (!(ch & IMAGE_SCN_MEM_WRITE) || (ch & IMAGE_SCN_MEM_EXECUTE) ||
+            (ch & IMAGE_SCN_MEM_DISCARDABLE)) {
+          continue;
+        }
+        if (pass == 0 && memcmp(ksec[i].Name, "CACHEALI", 8) != 0) {
+          continue;
+        }
+        if (pass == 1 && memcmp(ksec[i].Name, ".data", 5) != 0) {
+          continue;
+        }
+        ULONG vsz = ksec[i].Misc.VirtualSize ? ksec[i].Misc.VirtualSize
+                                             : ksec[i].SizeOfRawData;
+        if (vsz >= ql_len + 0x100u && vsz > ksec[i].SizeOfRawData + ql_len) {
+          ULONG end_rva = (ksec[i].VirtualAddress + vsz) & ~0x3Fu;
+          if (end_rva >= ksec[i].VirtualAddress + ksec[i].SizeOfRawData + ql_len) {
+            ql_rva = end_rva - ql_len;
+            break;
+          }
+        }
+      }
+    }
+    if (ql_rva && make_sysimage_range_rw(image, own->SizeOfImage, ql_rva, ql_len)) {
+      KiAdoptQueuedLocksTo((PUCHAR)own->DllBase + ql_rva, ql_len);
+    }
   }
 #endif
   if (flags_out)
@@ -3170,6 +3278,26 @@ static void bind_hal_dispatch_table(const SYSTEM_IMAGE *image, ULONG image_size,
       continue;
     if (!is_exec_rva(image, (ULONG)(gen_ptr - base)))
       continue;
+    ULONG_PTR existing = MiSystemImageCallTarget((ULONG_PTR)gen_ptr);
+    if (existing && existing != (ULONG_PTR)unbacked_system_image_stub) {
+      PVOID raw = (PVOID)existing;
+#ifdef __x86_64__
+      PVOID unwrapped = KiForeignStubTarget(existing);
+      if (unwrapped)
+        raw = unwrapped;
+#endif
+      if (raw != (PVOID)(ULONG_PTR)mime_ptr) {
+#ifdef __x86_64__
+        ULONG_PTR va = pick_driver_dispatch_va(image, &g_records[0], TRUE,
+                                               &pdata_cursor, &text_cursor);
+        if (va && write_sysimage_data(image, image_size, slot_rva, &va,
+                                      sizeof(va))) {
+          add_call_entry(va, (PVOID)(ULONG_PTR)mime_ptr, name);
+        }
+#endif
+      }
+      continue;
+    }
     add_call_entry((ULONG_PTR)gen_ptr, (PVOID)(ULONG_PTR)mime_ptr, name);
   }
 }
@@ -4278,6 +4406,16 @@ static void sync_kernel_globals(void)
       g_genuine_invalid_device_req = (PDRIVER_DISPATCH)idr_va;
       g_genuine_driver_entry_ret = ret_va;
     }
+    if (g_genuine_driver_entry_ret) {
+      g_genuine_callback_ret = g_genuine_driver_entry_ret;
+    }
+    else {
+      ULONG_PTR cb_ret = pick_callback_return_va(image, m->SizeOfImage);
+      if (cb_ret) {
+        cache_call_entry_raw(cb_ret, (ULONG_PTR)KiForeignCallbackReturn);
+        g_genuine_callback_ret = cb_ret;
+      }
+    }
     init_kernel_ssdt(image, m->SizeOfImage);
     ULONG zrva = resolve_export_rva(image, m->SizeOfImage, "RtlZeroMemory");
     if (zrva && !MiSystemImageCallTarget((ULONG_PTR)image->Base + zrva)) {
@@ -4288,6 +4426,191 @@ static void sync_kernel_globals(void)
     if (frva && !MiSystemImageCallTarget((ULONG_PTR)image->Base + frva)) {
       add_export_call_entry(image, m->SizeOfImage, frva,
                             (PVOID)gen_rtl_fill_memory, "RtlFillMemory");
+    }
+    /* Bind MmAllocateIndependentPages, MmAllocateIndependentPagesEx, and MmFreeIndependentPages */
+    {
+      ULONG alloc_rva = g_krvas.FastPath ? 0xAA42A0u : 0u;
+      ULONG alloc_ex_rva = g_krvas.FastPath ? 0xAA42BCu : 0u;
+      ULONG free_rva = g_krvas.FastPath ? 0x2065C0u : 0u;
+      if (!alloc_rva) {
+        static const UCHAR sig_alloc[] = {
+          0x48, 0x83, 0xEC, 0x28, 0x45, 0x33, 0xC9, 0x45, 0x33, 0xC0, 0xE8
+        };
+        static const UCHAR mask_alloc[] = {
+          1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+        };
+        ULONG hit = 0;
+        if (scan_image_pattern(image, m->SizeOfImage, TRUE, FALSE, "PAGE",
+                               sig_alloc, mask_alloc, sizeof(sig_alloc), 0,
+                               &hit)) {
+          UCHAR tail[9];
+          if (read_sysimage_bytes(image, m->SizeOfImage, hit + 11u, tail,
+                                  sizeof(tail)) &&
+              tail[4] == 0x48 && tail[5] == 0x83 && tail[6] == 0xC4 &&
+              tail[7] == 0x28 && tail[8] == 0xC3) {
+            LONG rel = 0;
+            memcpy(&rel, tail, sizeof(rel));
+            alloc_rva = hit;
+            alloc_ex_rva = (ULONG)((LONG64)hit + 15 + rel);
+          }
+        }
+      }
+      if (!free_rva) {
+        static const UCHAR sig_free[] = {
+          0x48, 0xF7, 0xC2, 0xFF, 0x0F, 0x00, 0x00, 0x48, 0x8B, 0xF9,
+          0x48, 0xB8, 0xF8, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00
+        };
+        static const UCHAR mask_free[] = {
+          1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+        };
+        ULONG hit = 0;
+        if (scan_image_pattern(image, m->SizeOfImage, TRUE, FALSE, ".text",
+                               sig_free, mask_free, sizeof(sig_free), 0,
+                               &hit) &&
+            hit > 0x23u) {
+          free_rva = hit - 0x23u;
+        }
+      }
+      if (alloc_rva && alloc_rva < m->SizeOfImage) {
+        add_call_entry((ULONG_PTR)image->Base + alloc_rva,
+                       (PVOID)MmAllocateIndependentPages,
+                       "MmAllocateIndependentPages");
+      }
+      if (alloc_ex_rva && alloc_ex_rva < m->SizeOfImage) {
+        add_call_entry((ULONG_PTR)image->Base + alloc_ex_rva,
+                       (PVOID)MmAllocateIndependentPages,
+                       "MmAllocateIndependentPagesEx");
+      }
+      if (free_rva && free_rva < m->SizeOfImage) {
+        add_call_entry((ULONG_PTR)image->Base + free_rva,
+                       (PVOID)MmFreeIndependentPages,
+                       "MmFreeIndependentPages");
+      }
+    }
+    {
+      extern PVOID NTAPI ObReferenceProcessHandleTable(PEPROCESS process);
+      extern void NTAPI PsReleaseProcessExitSynchronization(PEPROCESS process);
+      extern NTSTATUS NTAPI PspGetContextThreadInternal(
+        PETHREAD thread, PCONTEXT context, KPROCESSOR_MODE buffer_mode,
+        KPROCESSOR_MODE context_mode, BOOLEAN check);
+      extern NTSTATUS NTAPI PspSetContextThreadInternal(
+        PETHREAD thread, PCONTEXT context, KPROCESSOR_MODE buffer_mode,
+        KPROCESSOR_MODE context_mode, BOOLEAN check);
+
+      ULONG ref_ht_rva = 0;
+      ULONG ob_find_rva =
+        resolve_export_rva(image, m->SizeOfImage, "ObFindHandleForObject");
+      if (ob_find_rva) {
+        UCHAR code[64];
+        if (read_sysimage_bytes(image, m->SizeOfImage, ob_find_rva, code,
+                                sizeof(code))) {
+          for (ULONG pos = 0; pos + 8 <= sizeof(code); pos++) {
+            if (code[pos] == 0xE8u && code[pos + 5] == 0x48u &&
+                (code[pos + 6] == 0x8Bu || code[pos + 6] == 0x85u)) {
+              LONG rel = 0;
+              memcpy(&rel, code + pos + 1, sizeof(rel));
+              LONG64 dst = (LONG64)ob_find_rva + (LONG64)pos + 5 + rel;
+              if (dst > 0 && (ULONG64)dst < m->SizeOfImage &&
+                  is_exec_rva(image, (ULONG)dst)) {
+                ref_ht_rva = (ULONG)dst;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (!ref_ht_rva && g_krvas.FastPath)
+        ref_ht_rva = 0x8A7790u;
+      if (ref_ht_rva && ref_ht_rva < m->SizeOfImage) {
+        add_call_entry((ULONG_PTR)image->Base + ref_ht_rva,
+                       (PVOID)ObReferenceProcessHandleTable,
+                       "ObReferenceProcessHandleTable");
+      }
+
+      ULONG deref_ht_rva = g_krvas.FastPath ? 0x9FE3D0u : 0u;
+      if (!deref_ht_rva) {
+        static const UCHAR sig_deref[] = {
+          0x48, 0x83, 0xEC, 0x28, 0x48, 0x81, 0xC1, 0x00, 0x00, 0x00,
+          0x00, 0x0F, 0x0D, 0x09, 0x48, 0x8B, 0x01, 0x48, 0x83, 0xE0,
+          0xFE, 0x48, 0x8D, 0x50, 0xFE, 0xF0, 0x48, 0x0F, 0xB1, 0x11
+        };
+        static const UCHAR mask_deref[] = {
+          1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1,
+          1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+        };
+        ULONG hit = 0;
+        if (scan_image_pattern(image, m->SizeOfImage, TRUE, FALSE, "PAGE",
+                               sig_deref, mask_deref, sizeof(sig_deref), 0,
+                               &hit)) {
+          deref_ht_rva = hit;
+        }
+      }
+      if (deref_ht_rva && deref_ht_rva < m->SizeOfImage) {
+        add_call_entry((ULONG_PTR)image->Base + deref_ht_rva,
+                       (PVOID)PsReleaseProcessExitSynchronization,
+                       "ObDereferenceProcessHandleTable");
+      }
+
+      ULONG get_ctx_rva =
+        resolve_export_rva(image, m->SizeOfImage, "PsGetContextThread");
+      if (get_ctx_rva) {
+        ULONG impl =
+          resolve_wrapper_impl_rva(image, m->SizeOfImage, get_ctx_rva);
+        if (impl && impl < m->SizeOfImage) {
+          add_call_entry((ULONG_PTR)image->Base + impl,
+                         (PVOID)PspGetContextThreadInternal,
+                         "PspGetContextThreadInternal");
+        }
+      }
+      ULONG set_ctx_rva =
+        resolve_export_rva(image, m->SizeOfImage, "PsSetContextThread");
+      if (set_ctx_rva) {
+        ULONG impl =
+          resolve_wrapper_impl_rva(image, m->SizeOfImage, set_ctx_rva);
+        if (impl && impl < m->SizeOfImage) {
+          add_call_entry((ULONG_PTR)image->Base + impl,
+                         (PVOID)PspSetContextThreadInternal,
+                         "PspSetContextThreadInternal");
+        }
+      }
+
+      ULONG enum_th_rva = g_krvas.FastPath ? 0x935A20u : 0u;
+      if (!enum_th_rva) {
+        static const UCHAR sig_enum[] = {
+          0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x68,
+          0x10, 0x48, 0x89, 0x70, 0x18, 0x48, 0x89, 0x78, 0x20, 0x41,
+          0x56, 0x48, 0x83, 0xEC, 0x20, 0x33, 0xFF, 0x48, 0x8B, 0xEA,
+          0x33, 0xD2, 0x4D, 0x8B, 0xF0, 0x48, 0x8B, 0xF1, 0xE8
+        };
+        static const UCHAR mask_enum[] = {
+          1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+          1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+        };
+        ULONG hit = 0;
+        if (scan_image_pattern(image, m->SizeOfImage, TRUE, FALSE, "PAGE",
+                               sig_enum, mask_enum, sizeof(sig_enum), 0,
+                               &hit)) {
+          enum_th_rva = hit;
+        }
+      }
+      if (enum_th_rva && enum_th_rva < m->SizeOfImage) {
+        add_call_entry((ULONG_PTR)image->Base + enum_th_rva,
+                       (PVOID)PsEnumProcessThreads, "PsEnumProcessThreads");
+        UCHAR call_bytes[5];
+        if (read_sysimage_bytes(image, m->SizeOfImage, enum_th_rva + 0x26u,
+                                call_bytes, sizeof(call_bytes)) &&
+            call_bytes[0] == 0xE8u) {
+          LONG rel = 0;
+          memcpy(&rel, call_bytes + 1, sizeof(rel));
+          LONG64 next_dst = (LONG64)enum_th_rva + 0x2Bu + rel;
+          if (next_dst > 0 && (ULONG64)next_dst < m->SizeOfImage &&
+              is_exec_rva(image, (ULONG)next_dst)) {
+            add_call_entry((ULONG_PTR)image->Base + (ULONG)next_dst,
+                           (PVOID)PsGetNextProcessThread,
+                           "PsGetNextProcessThread");
+          }
+        }
+      }
     }
 #endif
   }
@@ -4305,6 +4628,11 @@ PDRIVER_DISPATCH MiKernelInvalidDeviceRequest(void)
 ULONG_PTR MiKernelDriverEntryReturn(void)
 {
   return g_genuine_driver_entry_ret;
+}
+
+ULONG_PTR MiKernelCallbackReturn(void)
+{
+  return g_genuine_callback_ret;
 }
 
 PVOID MiKernelGenuineExport(PCSTR name)
@@ -5174,6 +5502,138 @@ static BOOLEAN arm_kernel_lstar_virt(const SYSTEM_IMAGE *image,
   return TRUE;
 }
 
+static BOOLEAN is_trap_code_rva(const SYSTEM_IMAGE *image, ULONG rva)
+{
+  const IMAGE_NT_HEADERS64 *nt = headers_of(image);
+  const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+  for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+    if (memcmp(sec[i].Name, ".text\0\0", 8) != 0 &&
+        memcmp(sec[i].Name, "KVASCODE", 8) != 0)
+      continue;
+    if (rva >= sec[i].VirtualAddress &&
+        rva - sec[i].VirtualAddress < sec[i].Misc.VirtualSize)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+/*
+ * eight bytes per vector: a push of it and a jump to a tail they all share.
+ * KxUnexpectedInterrupt0 also pushes rbp, KiIsrThunkShadow does not.
+ */
+static BOOLEAN is_isr_thunk_array(const SYSTEM_IMAGE *image, ULONG image_size,
+                                  ULONG rva)
+{
+  ULONG tail = 0;
+  for (ULONG v = 0; v < 256u; v++) {
+    ULONG at = rva + 8u * v;
+    UCHAR code[8];
+    if (!is_trap_code_rva(image, at) ||
+        !read_sysimage_bytes(image, image_size, at, code, sizeof(code)) ||
+        code[0] != 0x6Au || code[1] != v)
+      return FALSE;
+    ULONG jmp = code[2] == 0x55u ? 3u : 2u;
+    if (code[jmp] != 0xE9u)
+      return FALSE;
+    ULONG to = rip_rel_target(at + jmp, 1u, 5u, code + jmp, image_size);
+    if (!is_trap_code_rva(image, to) || (v && to != tail))
+      return FALSE;
+    tail = to;
+  }
+  return TRUE;
+}
+
+static ULONG find_isr_thunks(const SYSTEM_IMAGE *image, ULONG image_size)
+{
+  static const struct {
+    PCSTR Section;
+    UCHAR Bytes[12];
+    UCHAR Mask[12];
+  } sigs[] = {
+    {"KVASCODE",
+     {0x6A, 0x00, 0xE9, 0, 0, 0, 0, 0, 0x6A, 0x01, 0xE9, 0},
+     {1, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0}},
+    {".text",
+     {0x6A, 0x00, 0x55, 0xE9, 0, 0, 0, 0, 0x6A, 0x01, 0x55, 0xE9},
+     {1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1}},
+  };
+  for (ULONG i = 0; i < RTL_NUMBER_OF(sigs); i++) {
+    ULONG from = 0;
+    ULONG found = 0;
+    while (scan_image_pattern(image, image_size, TRUE, FALSE, sigs[i].Section,
+                              sigs[i].Bytes, sigs[i].Mask,
+                              sizeof(sigs[i].Bytes), from, &found)) {
+      if (is_isr_thunk_array(image, image_size, found))
+        return found;
+      from = found + 1u;
+    }
+  }
+  return 0;
+}
+
+/*
+ * KiInterruptInitTable: vector, dpl and ist bytes, the handler and its shadow,
+ * in vector order up to an entry without a handler.
+ */
+static BOOLEAN read_interrupt_table(const SYSTEM_IMAGE *image,
+                                    ULONG image_size, ULONG rva,
+                                    ULONG handlers[256])
+{
+  memset(handlers, 0, 256u * sizeof(*handlers));
+  if (!rva)
+    return FALSE;
+  ULONG next = 0;
+  for (;; rva += 24u) {
+    ULONG64 entry[3];
+    if (!read_sysimage_bytes(image, image_size, rva, entry, sizeof(entry)))
+      return FALSE;
+    if (!entry[1])
+      break;
+    ULONG vector = (UCHAR)entry[0];
+    ULONG handler = kdbg_ptr_to_rva(image, image_size, entry[1]);
+    if (entry[0] >> 24 || vector < next || !is_trap_code_rva(image, handler))
+      return FALSE;
+    handlers[vector] = handler;
+    next = vector + 1u;
+  }
+  return handlers[0] && handlers[1] && handlers[2] && handlers[8] &&
+         handlers[13] && handlers[14];
+}
+
+static ULONG find_interrupt_table(const SYSTEM_IMAGE *image, ULONG image_size,
+                                  ULONG handlers[256])
+{
+  static const UCHAR sig[32] = {[24] = 1};
+  static const UCHAR mask[32] = {1, 1, 1, 1, 1, 1, 1, 1,
+                                 [24] = 1, [27] = 1, 1, 1, 1, 1};
+  ULONG from = 0;
+  ULONG found = 0;
+  while (scan_image_pattern(image, image_size, FALSE, TRUE, "INITDATA", sig,
+                            mask, sizeof(sig), from, &found)) {
+    if (!(found & 7u) &&
+        read_interrupt_table(image, image_size, found, handlers))
+      return found;
+    from = found + 1u;
+  }
+  return 0;
+}
+
+/* the known addresses of a build are only a first guess for the search. */
+static BOOLEAN resolve_idt_gates(const SYSTEM_IMAGE *image, ULONG image_size,
+                                 ULONG handlers[256])
+{
+  if (!g_krvas.IsrThunks ||
+      !is_isr_thunk_array(image, image_size, g_krvas.IsrThunks))
+    g_krvas.IsrThunks = find_isr_thunks(image, image_size);
+  if (!g_krvas.IsrThunks)
+    return FALSE;
+  if (!read_interrupt_table(image, image_size, g_krvas.InterruptInitTable,
+                            handlers))
+    g_krvas.InterruptInitTable =
+      find_interrupt_table(image, image_size, handlers);
+  return g_krvas.InterruptInitTable != 0;
+}
+
 /* the genuine idt, kept byte for byte, with every entry execute-trapped to mime's handler of its vector. */
 static BOOLEAN arm_kernel_idt_traps(const SYSTEM_IMAGE *image,
                                     const KLDR_DATA_TABLE_ENTRY *m,
@@ -5181,8 +5641,6 @@ static BOOLEAN arm_kernel_idt_traps(const SYSTEM_IMAGE *image,
                                     ULONG64 *cstar_out)
 {
   resolve_kernel_rvas(image, m->SizeOfImage);
-  if (!g_krvas.FastPath)
-    return FALSE;
 
   BOOLEAN shadow = (KiKernelVaShadowFlags() & 1u) != 0;
   ULONG lstar_rva = shadow ? g_krvas.LstarShadow : g_krvas.LstarNorm;
@@ -5201,22 +5659,10 @@ static BOOLEAN arm_kernel_idt_traps(const SYSTEM_IMAGE *image,
       memcmp(probe, shadow ? sig_shad : sig_norm, sizeof(probe)) != 0)
     return FALSE;
 
-  ULONG64 ilo = (ULONG64)(ULONG_PTR)image->Base;
-  ULONG64 ihi = ilo + m->SizeOfImage;
   /* the genuine windows gates: a thunk per vector, and the table of the ones that differ. */
-  const ULONG64 thunk_rva = 0xbca2c0u, table_rva = 0x1008270u, table_end = 0x1008680u;
-  if (ilo + thunk_rva + 256u * 8u > ihi || ilo + table_end > ihi)
+  ULONG handlers[256];
+  if (!resolve_idt_gates(image, m->SizeOfImage, handlers))
     return FALSE;
-  if (!MiSystemImageFault((ULONG_PTR)(ilo + table_rva)))
-    return FALSE;
-  ULONG64 overrides[256] = {};
-  const ULONG64 *tbl = (const ULONG64 *)(ULONG_PTR)(ilo + table_rva);
-  for (; (ULONG_PTR)(tbl + 3) <= ilo + table_end; tbl += 3) {
-    ULONG idx = *(const UCHAR *)tbl;
-    if (!tbl[1] || idx > 255u)
-      break;
-    overrides[idx] = tbl[1];
-  }
 
   extern void KiSystemCall64(void);
   extern void KiSystemCall32(void);
@@ -5230,13 +5676,13 @@ static BOOLEAN arm_kernel_idt_traps(const SYSTEM_IMAGE *image,
   MimeExecTrapConfig *cfg = (MimeExecTrapConfig *)HalPhysmap(cfg_pa);
   memset(cfg, 0, sizeof(*cfg));
 
+  ULONG64 base = (ULONG64)(ULONG_PTR)image->Base;
   ULONG_PTR vas[MIME_EXEC_TRAP_MAX_PAGES];
   ULONG page_count = 0;
   for (ULONG v = 0; v < 256u; v++) {
-    ULONG64 off = overrides[v] ? overrides[v] : ilo + thunk_rva + 8u * v;
+    ULONG64 off = base + (handlers[v] ? handlers[v]
+                                      : g_krvas.IsrThunks + 8u * v);
     PVOID target = KiIsrBase + v * 16;
-    if (off < ilo || off >= ihi)
-      off = (ULONG64)(ULONG_PTR)(KiIsrBase + v * 16);
     if (v == 1)
       target = KiDebugTrap;
     else if (v == 2)
@@ -5270,7 +5716,6 @@ static BOOLEAN arm_kernel_idt_traps(const SYSTEM_IMAGE *image,
     }
   }
   cfg->entry_count = 256u;
-  ULONG64 base = (ULONG64)(ULONG_PTR)image->Base;
   ULONG64 lstar_va = base + lstar_rva;
   ULONG64 cstar_va = base + cstar_rva;
   cfg->lstar_va = lstar_va;
@@ -5320,7 +5765,9 @@ static void install_kernel_kvas_traps(void)
   ULONG64 glstar = 0, gcstar = 0;
   if (arm_kernel_idt_traps(image, m, genuine_gates, &glstar, &gcstar)) {
     KiInstallGenuineTraps(genuine_gates, glstar, gcstar,
-                          (ULONG64)(ULONG_PTR)image->Base + 0xbca2c0u, 0x801u);
+                          (ULONG64)(ULONG_PTR)image->Base + g_krvas.IsrThunks,
+                          0x801u,
+                          TRUE);
     return;
   }
   const IMAGE_NT_HEADERS64 *nt = headers_of(image);
@@ -5419,7 +5866,7 @@ static void install_kernel_kvas_traps(void)
   ULONG64 cstar_va = (ULONG64)(base_va + 0x60u);
   arm_kernel_lstar_virt(image, m, &lstar_va, &cstar_va);
   KiInstallGenuineTraps(gates, lstar_va, cstar_va, (ULONG64)base_va,
-                        (ULONG64)off);
+                        (ULONG64)off, FALSE);
 }
 #endif
 
@@ -6238,6 +6685,28 @@ ULONG_PTR MiSystemImageCallTarget(ULONG_PTR pc)
   }
   return 0;
 }
+
+#ifdef __x86_64__
+/*
+ * mime's code behind an address of a windows image, called without the fault.
+ * the address may lead to one in another image first.
+ */
+PVOID MiDirectCallTarget(PVOID target)
+{
+  for (ULONG hop = 0; hop < 4; hop++) {
+    ULONG_PTR pc = (ULONG_PTR)target;
+    if (HalBootInfo && pc >= HalBootInfo->kernel_virt &&
+        pc < HalBootInfo->kernel_virt + HalBootInfo->kernel_size)
+      return target;
+    ULONG_PTR found = MiSystemImageCallTarget(pc);
+    if (!found)
+      return target;
+    PVOID export = KiForeignStubTarget(found);
+    target = export ? export : (PVOID)found;
+  }
+  return target;
+}
+#endif
 
 ULONG_PTR MiResolveUnbackedSystemImageCall(ULONG_PTR pc, ULONG_PTR caller)
 {

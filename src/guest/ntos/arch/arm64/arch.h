@@ -93,6 +93,12 @@ MIME_STATIC_ASSERT(sizeof(KTRAP_FRAME) == KTRAP_FRAME_SIZE, "trap size");
 #define KI_SERVICE_STACK_ARGS(f) ((f)->Sp)
 #define KI_SERVICE_RESULT(f) ((f)->X[0])
 #define KI_TRAP_IN_SERVICE(f) FALSE
+static inline BOOLEAN KiInstrumentReturnFast(PKTRAP_FRAME f, PVOID callback)
+{
+    (void)f;
+    (void)callback;
+    return TRUE;
+}
 static inline void KiInstrumentReturn(PKTRAP_FRAME f, PVOID callback)
 {
     (void)f;

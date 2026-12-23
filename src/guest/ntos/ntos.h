@@ -47,6 +47,11 @@ extern MimeSharedPage *HalSharedPage;
 extern ULONG64 KiPhysmapBase;
 extern ULONG64 KiApicEoiVa;
 extern ULONG64 HalBootInfoPhys;
+#ifdef __x86_64__
+extern ULONG64 KiRomMapBase;
+extern ULONG64 KiWindowMapBase;
+void HalSetRomView(PVOID va, ULONG64 phys, ULONG64 size);
+#endif
 
 ULONG64 HalHypercall(ULONG64 nr, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULONG64 a4, ULONG64 a5, ULONG64 a6,
                      PULONG64 value);
@@ -256,6 +261,7 @@ typedef struct _KTHREAD {
     BOOLEAN ForeignKept;  /* x64: a foreign driver's code without the lock left it held at dispatch level. */
     BOOLEAN ForeignUnlocked; /* x64: a foreign driver's system thread, whose code runs without the lock. */
     UCHAR ForeignCount;      /* x64: its frames that hold the lock for it, the first eight in ForeignFrames. */
+    BOOLEAN GenuineIdt;      /* x64: runs a foreign driver's code, see KiShowGenuineIdt. */
     ULONG_PTR ForeignFrames[8];
     ULONG64 KernelTime;
     ULONG64 UserTime;
@@ -289,6 +295,7 @@ typedef struct _KTHREAD {
     BOOLEAN StackSwapDisabled;
     /* the thread waits for changes of registry keys, see CmNotifyRunDown. */
     BOOLEAN RegistryNotify;
+    BOOLEAN ApcRundownDone;
     /* x64: what r8 to r11 and xmm0 to xmm5 of the frame last held that a system service does not save. */
     ULONG64 ServiceStale[4];
     M128A ServiceStaleXmm[6];
@@ -300,6 +307,8 @@ typedef struct _KTHREAD {
     } MaskedStack[48];
 #endif
     ULONG ThreadTag;
+    /* x64: the calls into foreign code on its stack, newest first. */
+    struct _KI_FOREIGN_SCOPE *ForeignScope;
 } KTHREAD;
 MIME_STATIC_ASSERT(offsetof(KTHREAD, Header) == 0x0, "Header");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, InitialStack) == 0x28, "InitialStack");
@@ -365,6 +374,8 @@ MIME_STATIC_ASSERT(offsetof(KPROCESS, Header) == 0x0, "Header");
 MIME_STATIC_ASSERT(offsetof(KPROCESS, DirectoryTableBase) == 0x28, "DirectoryTableBase");
 MIME_STATIC_ASSERT(offsetof(KPROCESS, ThreadListHead) == 0x30, "ThreadListHead");
 MIME_STATIC_ASSERT(offsetof(KPROCESS, BasePriority) == 0x90, "BasePriority");
+/* the size of windows' EPROCESS, which drivers may write to its end. */
+MIME_STATIC_ASSERT(offsetof(KPROCESS, PageDirectory) == 0x840, "KPROCESS private");
 
 #define MAXIMUM_PROCESSORS 64
 
@@ -409,6 +420,7 @@ typedef enum _KSPIN_LOCK_QUEUE_NUMBER {
 
 void KiInitializeLockQueue(PKSPIN_LOCK_QUEUE queue);
 void KiAdoptQueuedLocks(void);
+void KiAdoptQueuedLocksTo(PVOID backing, SIZE_T size);
 KIRQL FASTCALL KeAcquireQueuedSpinLock(ULONG number);
 void FASTCALL KeReleaseQueuedSpinLock(ULONG number, KIRQL irql);
 
@@ -636,7 +648,8 @@ typedef struct _KPCR {
     ULONG64 SavedInterruptState; /* interrupt flag before irql rose above DISPATCH_LEVEL. */
     volatile UCHAR GenericPending; /* a KeIpiGenericCall this processor has not joined yet, see KiJoinGenericCall. */
     volatile UCHAR HostAway; /* in a hypercall: the processor runs nothing and takes no interrupt until the host is done. */
-    UCHAR Reserved09A[0x6];
+    UCHAR GenuineIdt; /* the interrupt table it has loaded, see KiShowGenuineIdt. */
+    UCHAR Reserved09B[0x5];
   PVOID GenericXSave;
   union {
     volatile ULONG64 FlushRequest; /* KPCR_FLUSH_*, what the processor owes before using translations again. */
@@ -784,10 +797,13 @@ BOOLEAN KiIsForeignCaller(ULONG_PTR return_address);
 void KiForeignTrapTaken(PKTRAP_FRAME frame);
 void KiForeignRestore(PCONTEXT context);
 void KiNoteForeignImage(PVOID base, SIZE_T size, BOOLEAN rom_file);
+void KiForgetForeignImage(PVOID base, SIZE_T size);
 BOOLEAN KiForeignDriverLoaded(void);
 BOOLEAN KiIsForeignCode(ULONG_PTR pc);
 PVOID KiForeignImport(PVOID target, const char *name);
 PVOID KiForeignStubTarget(ULONG_PTR pc);
+BOOLEAN KiForeignTakeKept(void);
+void KiForeignGiveKept(BOOLEAN kept);
 void KiForeignRaiseIrql(void);
 void KiForeignLowerIrql(void);
 
@@ -918,6 +934,8 @@ LONG NTAPI KeReadStateQueue(PRKQUEUE queue);
 void KiInitializeTimers(void);
 void KiInitializeProcessorTimerTable(PKPRCB prcb);
 void KiRemoveTimer(PKTIMER timer);
+void KiAdjustAbsoluteTimers(LONGLONG delta_hns);
+void ExpInitializeWorkers(void);
 PKDPC KiEncodeTimerDpc(PKTIMER timer, PKDPC dpc);
 PKDPC KiDecodeTimerDpc(PKTIMER timer, PKDPC encoded);
 void KiClockInterrupt(PKTRAP_FRAME frame);
@@ -943,6 +961,13 @@ void KiInitializeUserFrame(PKTRAP_FRAME frame, ULONG64 pc, ULONG64 sp, ULONG64 a
 void KiInitializeUserContext(PCONTEXT context, ULONG64 pc, ULONG64 sp, ULONG64 arg0, ULONG64 arg1, ULONG64 teb);
 #define KI_USER_APC_SPECIAL 0x01u
 #define KI_USER_APC_NORMAL  0x02u
+
+/* KAPC_STATE.InProgressFlags. */
+#define KI_APC_NORMAL_IN_PROGRESS  0x01u
+#define KI_APC_SPECIAL_IN_PROGRESS 0x02u
+
+/* KTHREAD.MiscFlags: windows' ApcQueueable. */
+#define KI_THREAD_APC_QUEUEABLE (1u << 14)
 
 #define KI_USER_APC_FLAG_TEST_ALERT    0x01u
 #define KI_USER_APC_FLAG_SPECIAL       0x02u
@@ -1026,6 +1051,8 @@ BOOLEAN KiInsertQueueApc(PKAPC apc, KPRIORITY increment);
 void KeInitializeApc(PKAPC apc, PKTHREAD thread, KAPC_ENVIRONMENT env, PKKERNEL_ROUTINE kernel_routine,
                      PKRUNDOWN_ROUTINE rundown, PKNORMAL_ROUTINE normal, KPROCESSOR_MODE mode, PVOID context);
 BOOLEAN KeInsertQueueApc(PKAPC apc, PVOID arg1, PVOID arg2, KPRIORITY increment);
+void KiRundownThreadApcs(PKTHREAD thread);
+BOOLEAN NTAPI KeTestAlertThread(KPROCESSOR_MODE mode);
 void NTAPI KeSpecialUserApcKernelRoutine(PKAPC apc, PKNORMAL_ROUTINE *normal,
                                          PVOID *context, PVOID *arg1,
                                          PVOID *arg2);
@@ -1130,6 +1157,8 @@ void SeNotifyImageVerificationDriverInfo(PCUNICODE_STRING path, PVOID base,
                                          SIZE_T size, PFILE_OBJECT file,
                                          UCHAR sig_level, UCHAR sig_type);
 void SeNotifyImageVerificationBlockInfo(PFILE_OBJECT file, NTSTATUS status);
+BOOLEAN SeCiComputePeHash(PFILE_OBJECT file, PUCHAR hash_out, PULONG hash_len,
+                          PULONG hash_alg);
 void EtwQueryLastBranchInfo(PULONG stack_size, PULONG supported_options);
 ULONG_PTR VslRegisterSecureSystemProcess(PEPROCESS process);
 NTSTATUS VslProtectPhysicalPages(ULONG64 start_pfn, SIZE_T page_count,
@@ -1698,6 +1727,8 @@ ULONG64 MiPteEntryVa(ULONG_PTR va);
 
 PVOID MmAllocateSystemVa(SIZE_T pages);
 void MmFreeSystemVa(PVOID va, SIZE_T pages);
+PVOID MiAllocateSystemPages(SIZE_T pages, ULONG64 attrs, BOOLEAN zero);
+void MiFreeSystemPages(PVOID va, SIZE_T pages);
 PVOID MmMapPagesInSystem(const ULONG64 *pages, SIZE_T count, ULONG64 attrs);
 /* pages of their own outside the pools, as MmAllocateIndependentPages gives them; the node is not looked at. */
 PVOID MmAllocateIndependentPages(SIZE_T bytes, ULONG node);
@@ -1713,6 +1744,10 @@ PVOID NTAPI MmAllocateMappingAddress(SIZE_T bytes, ULONG tag);
 PVOID MmAllocateKernelStack(SIZE_T size, SIZE_T reserve, PVOID *limit, PVOID *top);
 BOOLEAN MmGrowKernelStack(PKTHREAD thread, SIZE_T bytes);
 void MmFreeKernelStack(PVOID allocation, PVOID limit, SIZE_T reserve);
+BOOLEAN MmHasCachedKernelStacks(void);
+void MmTrimKernelStackCache(void);
+BOOLEAN MmHasCachedBigPool(void);
+void MmTrimBigPoolCache(void);
 
 void ExInitializePool(void);
 SIZE_T ExQueryPoolUsage(void);
@@ -1857,6 +1892,7 @@ const ULONG64 *SeGetCiCallbacks(PULONG size_out);
 void KiInitializePatchGuard(void);
 #define DOE_UNLOAD_PENDING 0x00000001u
 #define DOE_DELETE_PENDING 0x00000002u
+#define DOE_REMOVE_PENDING 0x00000004u
 #define DRVO_UNLOAD_INVOKED 0x00000001u
 #define DRVO_BUILTIN_DRIVER 0x00000004u
 #define DRVO_BASE_FILESYSTEM_DRIVER_ 0x00000080u
@@ -1880,6 +1916,7 @@ BOOLEAN KiVirtualUnwindBounded(ULONG type, ULONG64 base, ULONG64 pc,
 NTSTATUS NTAPI IopInvalidDeviceRequest(PDEVICE_OBJECT device, PIRP irp);
 PDRIVER_DISPATCH MiKernelInvalidDeviceRequest(void);
 ULONG_PTR MiKernelDriverEntryReturn(void);
+ULONG_PTR MiKernelCallbackReturn(void);
 PVOID MiKernelGenuineExport(PCSTR name);
 ULONG MiKernelGenuineKdbgRva(void);
 BOOLEAN MiKernelGenuineKdbgFieldRva(ULONG offset, ULONG *rva_out);
@@ -1890,8 +1927,87 @@ ULONG64 MiGetPhysicalAddressRaw(PVOID va);
 NTSTATUS KiCallDriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry,
                            PDRIVER_INITIALIZE init, ULONG_PTR genuine_ret);
 void KiDriverEntryReturn(void);
+ULONG_PTR KiCallForeign4(PVOID target, ULONG_PTR genuine_ret, ULONG_PTR a1,
+                         ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4);
+ULONG_PTR KiCallForeign5(PVOID target, ULONG_PTR genuine_ret, ULONG_PTR a1,
+                         ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4,
+                         ULONG_PTR a5);
+void KiForeignCallbackReturn(void);
+ULONG_PTR KiRunForeignCallback(PVOID target, ULONG_PTR genuine_ret,
+                               ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3,
+                               ULONG_PTR a4);
+ULONG_PTR KiRunForeignCallback5(PVOID target, ULONG_PTR genuine_ret,
+                                ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3,
+                                ULONG_PTR a4, ULONG_PTR a5);
 void KiInstallGenuineTraps(PVOID *gates, ULONG64 lstar, ULONG64 cstar,
-                           ULONG64 kvas_start, ULONG64 kvas_size);
+                           ULONG64 kvas_start, ULONG64 kvas_size,
+                           BOOLEAN trapped);
+void KiLoadIdt(BOOLEAN genuine);
+BOOLEAN KiShowGenuineIdt(BOOLEAN show);
+PVOID MiDirectCallTarget(PVOID target);
+
+static inline BOOLEAN KiUseForeignCallbackTrampoline(PVOID target,
+                                                     BOOLEAN all_external)
+{
+  ULONG_PTR pc = (ULONG_PTR)target;
+  if (!pc)
+    return FALSE;
+  if (KiIsForeignCode(pc))
+    return TRUE;
+  if (!all_external)
+    return FALSE;
+  if (HalBootInfo && HalBootInfo->kernel_virt && HalBootInfo->kernel_size &&
+      pc >= HalBootInfo->kernel_virt &&
+      pc < HalBootInfo->kernel_virt + HalBootInfo->kernel_size) {
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static inline ULONG_PTR KiInvokeCallback4(PVOID target, BOOLEAN all_external,
+                                          ULONG_PTR a1, ULONG_PTR a2,
+                                          ULONG_PTR a3, ULONG_PTR a4)
+{
+  if (KiUseForeignCallbackTrampoline(target, all_external))
+    return KiRunForeignCallback(target, MiKernelCallbackReturn(), a1, a2, a3,
+                                a4);
+  return ((ULONG_PTR(NTAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR,
+                              ULONG_PTR))MiDirectCallTarget(target))(a1, a2,
+                                                                     a3, a4);
+}
+
+static inline ULONG_PTR KiInvokeCallback5(PVOID target, BOOLEAN all_external,
+                                          ULONG_PTR a1, ULONG_PTR a2,
+                                          ULONG_PTR a3, ULONG_PTR a4,
+                                          ULONG_PTR a5)
+{
+  if (KiUseForeignCallbackTrampoline(target, all_external)) {
+    return KiRunForeignCallback5(target, MiKernelCallbackReturn(), a1, a2, a3,
+                                 a4, a5);
+  }
+  return ((ULONG_PTR(NTAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR,
+                              ULONG_PTR))MiDirectCallTarget(target))(a1, a2, a3,
+                                                                     a4, a5);
+}
+#else
+static inline ULONG_PTR KiInvokeCallback4(PVOID target, BOOLEAN all_external,
+                                          ULONG_PTR a1, ULONG_PTR a2,
+                                          ULONG_PTR a3, ULONG_PTR a4)
+{
+  (void)all_external;
+  return ((ULONG_PTR(NTAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR,
+                              ULONG_PTR))target)(a1, a2, a3, a4);
+}
+
+static inline ULONG_PTR KiInvokeCallback5(PVOID target, BOOLEAN all_external,
+                                          ULONG_PTR a1, ULONG_PTR a2,
+                                          ULONG_PTR a3, ULONG_PTR a4,
+                                          ULONG_PTR a5)
+{
+  (void)all_external;
+  return ((ULONG_PTR(NTAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR,
+                              ULONG_PTR))target)(a1, a2, a3, a4, a5);
+}
 #endif
 
 void MmUnloadSystemImage(PKLDR_DATA_TABLE_ENTRY module);
@@ -1972,8 +2088,11 @@ BOOLEAN MiUserShadowExePending(PEPROCESS process);
 BOOLEAN MiUserShadowIsBackingVa(PEPROCESS process, ULONG_PTR va);
 ULONG_PTR MiUserShadowBackingToGenuine(PEPROCESS process, ULONG_PTR va);
 ULONG_PTR MiUserShadowGenuineToBacking(PEPROCESS process, ULONG_PTR va);
+BOOLEAN MiUserShadowInstrumentR10Fast(PEPROCESS process, ULONG64 rip,
+                                      ULONG64 *r10_out);
 void MiUserShadowSanitizeContext64(PEPROCESS process, PCONTEXT ctx);
 void MiUserShadowSanitizeThreadContext64(PETHREAD thread, PCONTEXT ctx);
+ULONG_PTR MiUserShadowSanitizeRip64(PEPROCESS process, ULONG_PTR rip);
 ULONG_PTR MiUserShadowRestoreRip64(PETHREAD thread, ULONG_PTR current_rip,
                                    ULONG_PTR requested_rip);
 void MiUserShadowSanitizeContext32(PEPROCESS process, PETHREAD thread,
@@ -2398,7 +2517,8 @@ typedef struct _ETHREAD {
             PVOID Win32StartAddress;
             UCHAR Reserved568[0x10];
             LIST_ENTRY ThreadListEntry; /* in EPROCESS. */
-            UCHAR Reserved588[0x18];
+            ULONG_PTR RundownProtect;
+            UCHAR Reserved590[0x10];
             ULONG CrossThreadFlags;
             UCHAR Reserved5A4[0x34];
             NTSTATUS ExitStatus;
@@ -2459,6 +2579,7 @@ MIME_STATIC_ASSERT(offsetof(ETHREAD, IrpList) == 0x540, "IrpList");
 MIME_STATIC_ASSERT(offsetof(ETHREAD, TopLevelIrp) == 0x550, "TopLevelIrp");
 MIME_STATIC_ASSERT(offsetof(ETHREAD, Win32StartAddress) == 0x560, "Win32StartAddress");
 MIME_STATIC_ASSERT(offsetof(ETHREAD, ThreadListEntry) == 0x578, "ThreadListEntry");
+MIME_STATIC_ASSERT(offsetof(ETHREAD, RundownProtect) == 0x588, "RundownProtect");
 MIME_STATIC_ASSERT(offsetof(ETHREAD, ExitStatus) == 0x5d8, "ExitStatus");
 MIME_STATIC_ASSERT(offsetof(ETHREAD, SharedSlot) == sizeof(KTHREAD), "ETHREAD private");
 
@@ -2880,13 +3001,29 @@ void KiInitGenericCallAreas(void);
 void IopPnpInterfaceChanged(const GUID *klass, PCWSTR path, BOOLEAN arrival);
 NTSTATUS IopPnpReportVolumeEvent(PDEVICE_OBJECT volume, PVOID notification, BOOLEAN wait);
 ULONG IopPnpInterfaceList(const GUID *klass, PWSTR out, ULONG capacity);
+#define DEVICE_INTERFACE_INCLUDE_NONACTIVE 0x1
 ULONG IopPnpInterfaceListForPdo(const GUID *klass, PDEVICE_OBJECT pdo,
-                                PWSTR out, ULONG capacity);
+                                ULONG flags, PWSTR out, ULONG capacity);
 void IopPnpEachInterface(const GUID *klass, NTSTATUS(NTAPI *visit)(PVOID context, PCWSTR path), PVOID context);
-BOOLEAN IopPnpInterfaceExists(PCUNICODE_STRING link);
+/* an interface path is a link, then a backslash and a reference string. */
+#define IOP_LINK_CHARS 260
+#define IOP_REFERENCE_CHARS 260
+#define IOP_INTERFACE_CHARS (IOP_LINK_CHARS + IOP_REFERENCE_CHARS)
+NTSTATUS IopPnpRegisterInterface(PDEVICE_OBJECT pdo, const GUID *klass,
+                                 PCWSTR reference, PUNICODE_STRING link);
+NTSTATUS IopPnpSetInterfaceState(PCUNICODE_STRING link, BOOLEAN enable);
+NTSTATUS IopPnpOpenInterfaceKey(PCUNICODE_STRING link, ACCESS_MASK access,
+                                PHANDLE key);
 void IopPnpAttachDeviceNode(PDEVICE_OBJECT device, PCUNICODE_STRING name);
 void IopPnpDetachDeviceNode(PDEVICE_OBJECT device);
 void IopPnpBindInstanceToDevice(PCWSTR instance, PDEVICE_OBJECT device);
+/* the stacks of the drivers that have an AddDevice routine. */
+void IopPnpStartDriver(PDRIVER_OBJECT driver);
+BOOLEAN IopPnpStopDriver(PDRIVER_OBJECT driver, PKTHREAD requester);
+void IopPnpDeviceClosed(void);
+void IopPnpQueryBusRelations(PDEVICE_OBJECT device);
+BOOLEAN IopPnpIsPhysicalDevice(PDEVICE_OBJECT device);
+NTSTATUS NTAPI IopPnpBusDispatch(PDEVICE_OBJECT device, PIRP irp);
 NTSTATUS IopPnpGetDeviceProperty(PDEVICE_OBJECT pdo, ULONG property,
                                  ULONG length, PVOID buffer, PULONG result);
 NTSTATUS IopPnpGetDevicePropertyData(PDEVICE_OBJECT pdo, const void *key,

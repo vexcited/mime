@@ -173,15 +173,32 @@ MIME_STATIC_ASSERT(sizeof(KTRAP_FRAME) == KTRAP_FRAME_SIZE, "trap size");
 PEPROCESS NTAPI PsGetCurrentProcess(void);
 ULONG_PTR MiUserShadowBackingToGenuine(PEPROCESS process, ULONG_PTR va);
 ULONG_PTR MiUserShadowGenuineToBacking(PEPROCESS process, ULONG_PTR va);
+BOOLEAN MiUserShadowInstrumentR10Fast(PEPROCESS process, ULONG64 rip,
+                                      ULONG64 *r10_out);
 
 static inline ULONG64 ki_instrument_r10(ULONG64 rip)
 {
   PEPROCESS proc = PsGetCurrentProcess();
+  ULONG64 r10 = rip;
+  if (MiUserShadowInstrumentR10Fast(proc, rip, &r10))
+    return r10;
   ULONG_PTR gen = MiUserShadowBackingToGenuine(proc, (ULONG_PTR)rip);
   if (gen && gen != (ULONG_PTR)rip &&
       MiUserShadowGenuineToBacking(proc, gen) == (ULONG_PTR)rip)
     return (ULONG64)gen;
   return rip;
+}
+
+static inline BOOLEAN KiInstrumentReturnFast(PKTRAP_FRAME f, PVOID callback)
+{
+  if (!callback || f->Cs != (KGDT64_R3_CODE | RPL_USER))
+    return TRUE;
+  ULONG64 r10 = f->Rip;
+  if (!MiUserShadowInstrumentR10Fast(PsGetCurrentProcess(), f->Rip, &r10))
+    return FALSE;
+  f->R10 = r10;
+  f->Rip = (ULONG64)callback;
+  return TRUE;
 }
 
 static inline void KiInstrumentReturn(PKTRAP_FRAME f, PVOID callback)
@@ -211,6 +228,20 @@ static inline void KiServiceExitVolatiles(PKTRAP_FRAME f)
  * the return of a system service through the instrumentation callback: the callback is
  * what sysret returns to, so rcx holds it too, and r10 where the service was going.
  */
+static inline BOOLEAN KiInstrumentServiceReturnFast(PKTRAP_FRAME f,
+                                                    PVOID callback)
+{
+  if (!callback || f->Cs != (KGDT64_R3_CODE | RPL_USER))
+    return TRUE;
+  ULONG64 r10 = f->Rip;
+  if (!MiUserShadowInstrumentR10Fast(PsGetCurrentProcess(), f->Rip, &r10))
+    return FALSE;
+  f->R10 = r10;
+  f->Rip = (ULONG64)callback;
+  f->Rcx = f->Rip;
+  return TRUE;
+}
+
 static inline void KiInstrumentServiceReturn(PKTRAP_FRAME f, PVOID callback)
 {
   if (callback && f->Cs == (KGDT64_R3_CODE | RPL_USER)) {

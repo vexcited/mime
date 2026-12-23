@@ -1122,9 +1122,11 @@ static BOOLEAN emulate_shadow_patch(PKTRAP_FRAME frame, ULONG_PTR pc,
       frame->Rip = target;
       return TRUE;
     }
-    if (code[0] == 0xFFu && have >= 6u && code[1] == 0x25u) {
+    /* the REX.W form reads the same pointer, one byte further on. */
+    ULONG rex = !wow64 && code[0] == 0x48u ? 1u : 0u;
+    if (have >= rex + 6u && code[rex] == 0xFFu && code[rex + 1u] == 0x25u) {
       LONG disp = 0;
-      memcpy(&disp, code + 2, sizeof(disp));
+      memcpy(&disp, code + rex + 2u, sizeof(disp));
       if (wow64) {
         ULONG ptr_va = (ULONG)disp;
         ULONG target32 = 0;
@@ -1134,7 +1136,7 @@ static BOOLEAN emulate_shadow_patch(PKTRAP_FRAME frame, ULONG_PTR pc,
         frame->Rip = (ULONG_PTR)target32;
         return TRUE;
       }
-      ULONG_PTR ptr_va = pc + 6u + (LONG_PTR)disp;
+      ULONG_PTR ptr_va = pc + rex + 6u + (LONG_PTR)disp;
       ULONG_PTR target = 0;
       if (!NT_SUCCESS(KiCopyFromUser(&target, (PVOID)ptr_va, sizeof(target))))
         return FALSE;
@@ -3069,7 +3071,7 @@ BOOLEAN MiUserShadowFault(PKTRAP_FRAME frame)
     ULONG max_back = win_rel < 32u ? win_rel : 32u;
     for (ULONG k = 1u; k <= max_back; k++) {
       ULONG exp_idx = win_rel - k;
-      if (cur_win[exp_idx] == orig_win[exp_idx])
+      if (memcmp(cur_win + exp_idx, orig_win + exp_idx, k) == 0)
         continue;
       ULONG_PTR exp_va = pc - k;
       if (exp_va < genuine_base)
@@ -3293,6 +3295,13 @@ static ULONG_PTR genuine_to_backing_unlocked(PMMADDRESS_SPACE as, ULONG_PTR va)
   return va;
 }
 
+static BOOLEAN shadow_can_lock_address_space(ULONG64 saved_flags)
+{
+  if (!(saved_flags & 0x200u) || KeGetCurrentIrql() >= DISPATCH_LEVEL)
+    return FALSE;
+  return KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number;
+}
+
 BOOLEAN MiUserShadowIsBackingVa(PEPROCESS process, ULONG_PTR va)
 {
   if (!process || !va || va > MIME_USER_ADDRESS_LIMIT)
@@ -3315,7 +3324,7 @@ BOOLEAN MiUserShadowIsBackingVa(PEPROCESS process, ULONG_PTR va)
 
   if (as->Lock.Owner == KiCurrentThread())
     return is_backing_va_unlocked(as, va);
-  if (KeGetCurrentIrql() >= DISPATCH_LEVEL)
+  if (!shadow_can_lock_address_space(state))
     return FALSE;
 
   MiLockAddressSpace(as);
@@ -3346,7 +3355,7 @@ ULONG_PTR MiUserShadowBackingToGenuine(PEPROCESS process, ULONG_PTR va)
 
   if (as->Lock.Owner == KiCurrentThread())
     return backing_to_genuine_unlocked(process, as, va);
-  if (KeGetCurrentIrql() >= DISPATCH_LEVEL)
+  if (!shadow_can_lock_address_space(state))
     return va;
 
   MiLockAddressSpace(as);
@@ -3377,13 +3386,40 @@ ULONG_PTR MiUserShadowGenuineToBacking(PEPROCESS process, ULONG_PTR va)
 
   if (as->Lock.Owner == KiCurrentThread())
     return genuine_to_backing_unlocked(as, va);
-  if (KeGetCurrentIrql() >= DISPATCH_LEVEL)
+  if (!shadow_can_lock_address_space(state))
     return va;
 
   MiLockAddressSpace(as);
   ULONG_PTR res = genuine_to_backing_unlocked(as, va);
   MiUnlockAddressSpace(as);
   return res;
+}
+
+BOOLEAN MiUserShadowInstrumentR10Fast(PEPROCESS process, ULONG64 rip,
+                                      ULONG64 *r10_out)
+{
+  *r10_out = rip;
+  if (!process || !rip || rip > MIME_USER_ADDRESS_LIMIT)
+    return TRUE;
+  PMMADDRESS_SPACE as = &process->AddressSpace;
+  if (!as->Root)
+    return TRUE;
+
+  ULONG64 state = KiDisableInterrupts();
+  MI_FAULT_GATE_SLOT *slot = &MiFaultGateSlots[KeGetCurrentPrcb()->Number];
+  __atomic_store_n(&slot->As, as, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&as->FaultGate, __ATOMIC_ACQUIRE) & MI_GATE_WRITER) {
+    __atomic_store_n(&slot->As, nullptr, __ATOMIC_RELEASE);
+    KiRestoreInterrupts(state);
+    return FALSE;
+  }
+  ULONG_PTR gen = backing_to_genuine_unlocked(process, as, (ULONG_PTR)rip);
+  if (gen && gen != (ULONG_PTR)rip &&
+      genuine_to_backing_unlocked(as, gen) == (ULONG_PTR)rip)
+    *r10_out = (ULONG64)gen;
+  __atomic_store_n(&slot->As, nullptr, __ATOMIC_RELEASE);
+  KiRestoreInterrupts(state);
+  return TRUE;
 }
 
 void MiUserShadowDestroyAddressSpace(PMMADDRESS_SPACE as)
@@ -3483,6 +3519,14 @@ ULONG_PTR MiUserShadowGenuineToBacking(PEPROCESS process, ULONG_PTR va)
 {
   (void)process;
   return va;
+}
+
+BOOLEAN MiUserShadowInstrumentR10Fast(PEPROCESS process, ULONG64 rip,
+                                      ULONG64 *r10_out)
+{
+  (void)process;
+  *r10_out = rip;
+  return TRUE;
 }
 
 #endif

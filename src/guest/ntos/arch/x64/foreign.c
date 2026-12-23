@@ -14,7 +14,7 @@ MIME_STATIC_ASSERT(offsetof(KTHREAD, ForeignKept) == KTHREAD_FOREIGN_KEPT, "KTHR
 #define FOREIGN_RECORDS 16384
 #define FOREIGN_HASH_SLOTS 32768u
 #define FOREIGN_STUB 32
-#define FOREIGN_IMAGES 8
+#define FOREIGN_FIRST_IMAGES 64u
 
 #define FOREIGN_FREE 1
 
@@ -64,11 +64,73 @@ static ULONG64 g_stub_pages[FOREIGN_RECORDS * FOREIGN_STUB / PAGE_SIZE];
 static USHORT *g_export_hash;
 static PUCHAR g_stubs;
 static ULONG g_count;
-static struct {
-    ULONG_PTR Start, End;
-} g_images[FOREIGN_IMAGES];
+/* a free slot has no Base. g_image_count is the most slots ever in use. */
+typedef struct _KI_FOREIGN_IMAGE {
+  ULONG_PTR Base;
+  SIZE_T Size;
+} KI_FOREIGN_IMAGE;
+
+static KI_FOREIGN_IMAGE g_first_images[FOREIGN_FIRST_IMAGES];
+static KI_FOREIGN_IMAGE *g_images = g_first_images;
+static ULONG g_image_room = FOREIGN_FIRST_IMAGES;
 static ULONG g_image_count;
+static volatile LONG g_images_lock;
 static BOOLEAN g_driver_loaded;
+
+/* g_images_lock held. FALSE when the table is full. */
+static BOOLEAN place_image(ULONG_PTR base, SIZE_T size)
+{
+  ULONG count = g_image_count;
+  ULONG slot = count;
+  for (ULONG i = 0; i < count; i++) {
+    if (g_images[i].Base == base) {
+      slot = i;
+      break;
+    }
+    if (!g_images[i].Base && slot == count)
+      slot = i;
+  }
+  if (slot == g_image_room)
+    return FALSE;
+  __atomic_store_n(&g_images[slot].Size, size, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_images[slot].Base, base, __ATOMIC_RELEASE);
+  if (slot == count)
+    __atomic_store_n(&g_image_count, count + 1, __ATOMIC_RELEASE);
+  return TRUE;
+}
+
+/*
+ * a full table is copied into one twice its size. the one before is never
+ * freed, as KiIsForeignCode may still read it without the lock.
+ */
+static void track_image(ULONG_PTR base, SIZE_T size)
+{
+  KI_FOREIGN_IMAGE *next = nullptr;
+  ULONG next_room = 0;
+  for (;;) {
+    ULONG64 state = KiAcquireRawLock(&g_images_lock);
+    BOOLEAN placed = place_image(base, size);
+    if (!placed && next_room > g_image_room) {
+      memcpy(next, g_images, g_image_count * sizeof(*next));
+      __atomic_store_n(&g_images, next, __ATOMIC_RELEASE);
+      g_image_room = next_room;
+      next = nullptr;
+      placed = place_image(base, size);
+    }
+    ULONG room = g_image_room;
+    KiReleaseRawLock(&g_images_lock, state);
+    if (next)
+      ExFreePool(next);
+    if (placed)
+      return;
+    next_room = room * 2u;
+    next = ExAllocatePool2(POOL_FLAG_NON_PAGED, next_room * sizeof(*next),
+                           KI_TAG('K', 'i', 'F', 'i'));
+    /* code nobody knows for foreign would run with the lock in any state. */
+    if (!next)
+      KeBugCheckEx(0x0000009A, base, size, room, 0);
+  }
+}
 
 /* mime's own drivers that call back through the stubs are noted too. */
 void KiNoteForeignImage(PVOID base, SIZE_T size, BOOLEAN rom_file)
@@ -77,25 +139,40 @@ void KiNoteForeignImage(PVOID base, SIZE_T size, BOOLEAN rom_file)
         g_driver_loaded = TRUE;
         KiCanonicalizeSleepingStacks();
     }
-    if (g_image_count < FOREIGN_IMAGES) {
-        g_images[g_image_count].Start = (ULONG_PTR)base;
-        g_images[g_image_count].End = (ULONG_PTR)base + size;
-        __atomic_store_n(&g_image_count, g_image_count + 1, __ATOMIC_RELEASE);
-    }
+    track_image((ULONG_PTR)base, size);
+}
+
+void KiForgetForeignImage(PVOID base, SIZE_T size)
+{
+  ULONG64 state = KiAcquireRawLock(&g_images_lock);
+  for (ULONG i = 0; i < g_image_count; i++) {
+    if (g_images[i].Base == (ULONG_PTR)base)
+      __atomic_store_n(&g_images[i].Base, 0, __ATOMIC_RELEASE);
+  }
+  KiReleaseRawLock(&g_images_lock, state);
 }
 
 BOOLEAN KiForeignDriverLoaded(void)
 {
-    return g_driver_loaded;
+  return g_driver_loaded;
 }
 
+/* takes no lock, as it is asked at any irql. */
 BOOLEAN KiIsForeignCode(ULONG_PTR pc)
 {
-    ULONG n = __atomic_load_n(&g_image_count, __ATOMIC_ACQUIRE);
-    for (ULONG i = 0; i < n; i++)
-        if (pc >= g_images[i].Start && pc < g_images[i].End)
-            return TRUE;
-    return FALSE;
+  /* the count first: the table read after it has room for as many. */
+  ULONG n = __atomic_load_n(&g_image_count, __ATOMIC_ACQUIRE);
+  KI_FOREIGN_IMAGE *images = __atomic_load_n(&g_images, __ATOMIC_ACQUIRE);
+  for (ULONG i = 0; i < n; i++) {
+    ULONG_PTR base = __atomic_load_n(&images[i].Base, __ATOMIC_ACQUIRE);
+    SIZE_T size = __atomic_load_n(&images[i].Size, __ATOMIC_ACQUIRE);
+    if (!base || pc - base >= size)
+      continue;
+    /* the slot may have gone to another image between the two reads. */
+    if (__atomic_load_n(&images[i].Base, __ATOMIC_RELAXED) == base)
+      return TRUE;
+  }
+  return FALSE;
 }
 
 /* an export may be data, as PsProcessType is: only code gets a stub. */
@@ -335,13 +412,60 @@ LONG_PTR FASTCALL KiForeignDereference(PVOID object)
 }
 
 /*
+ * a call into foreign code, on the stack of the caller, with the interrupt
+ * table that was shown before it.
+ */
+typedef struct _KI_FOREIGN_SCOPE {
+  struct _KI_FOREIGN_SCOPE *Next;
+  BOOLEAN Shown;
+} KI_FOREIGN_SCOPE;
+
+static void enter_scope(KI_FOREIGN_SCOPE *scope)
+{
+  PKTHREAD thread = KiCurrentThread();
+  scope->Shown = KiShowGenuineIdt(TRUE);
+  scope->Next = thread->ForeignScope;
+  thread->ForeignScope = scope;
+}
+
+static void leave_scope(KI_FOREIGN_SCOPE *scope)
+{
+  KiCurrentThread()->ForeignScope = scope->Next;
+  KiShowGenuineIdt(scope->Shown);
+}
+
+static BOOLEAN on_thread_stack(PKTHREAD thread, ULONG_PTR sp)
+{
+  return sp >= (ULONG_PTR)thread->StackLimit &&
+    sp < (ULONG_PTR)thread->InitialStack;
+}
+
+/* the calls an unwind leaves behind never return to leave_scope. */
+static void unwind_scopes(PKTHREAD thread, ULONG_PTR sp)
+{
+  BOOLEAN to_thread = on_thread_stack(thread, sp);
+  KI_FOREIGN_SCOPE *scope = thread->ForeignScope;
+  while (scope) {
+    /* one on another stack, as of an exception, is newer than the thread's. */
+    BOOLEAN on_thread = on_thread_stack(thread, (ULONG_PTR)scope);
+    if (on_thread == to_thread ? (ULONG_PTR)scope >= sp : on_thread)
+      break;
+    leave_scope(scope);
+    scope = thread->ForeignScope;
+  }
+}
+
+/*
  * an exception handled in a driver's code goes on in it from RtlRestoreContext, past the frames that took the lock
  * for the fault and for the calls between. with none of them left, the driver's code is back to running without it.
  */
 void KiForeignRestore(PCONTEXT context)
 {
     PKTHREAD thread = KiCurrentThread();
-    if (!thread || !thread->ForeignUnlocked)
+    if (!thread)
+        return;
+    unwind_scopes(thread, context->Rsp);
+    if (!thread->ForeignUnlocked)
         return;
     ULONG64 s = KiDisableInterrupts();
     PKPCR pcr = KeGetPcr();
@@ -364,6 +488,43 @@ void KiForeignRestore(PCONTEXT context)
     KiRestoreInterrupts(s);
 }
 
+/* a foreign driver's code sees windows' interrupt table and returns to an address of its kernel. */
+ULONG_PTR KiRunForeignCallback(PVOID target, ULONG_PTR genuine_ret,
+                               ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3,
+                               ULONG_PTR a4)
+{
+  KI_FOREIGN_SCOPE scope;
+  enter_scope(&scope);
+  ULONG_PTR result;
+  if (genuine_ret) {
+    result = KiCallForeign4(target, genuine_ret, a1, a2, a3, a4);
+  }
+  else {
+    result = ((ULONG_PTR(NTAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR,
+                                  ULONG_PTR))target)(a1, a2, a3, a4);
+  }
+  leave_scope(&scope);
+  return result;
+}
+
+ULONG_PTR KiRunForeignCallback5(PVOID target, ULONG_PTR genuine_ret,
+                                ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3,
+                                ULONG_PTR a4, ULONG_PTR a5)
+{
+  KI_FOREIGN_SCOPE scope;
+  enter_scope(&scope);
+  ULONG_PTR result;
+  if (genuine_ret) {
+    result = KiCallForeign5(target, genuine_ret, a1, a2, a3, a4, a5);
+  }
+  else {
+    result = ((ULONG_PTR(NTAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR,
+                                  ULONG_PTR))target)(a1, a2, a3, a4, a5);
+  }
+  leave_scope(&scope);
+  return result;
+}
+
 /* a system thread of a foreign driver, from KiThreadStartupC: its code runs without the kernel lock. */
 void KiForeignRun(PKSTART_ROUTINE routine, PVOID context)
 {
@@ -373,7 +534,7 @@ void KiForeignRun(PKSTART_ROUTINE routine, PVOID context)
     ULONG64 s = KiDisableInterrupts();
     release_lock(KeGetPcr());
     KiRestoreInterrupts(s);
-    routine(context);
+    KiInvokeCallback4((PVOID)routine, FALSE, (ULONG_PTR)context, 0, 0, 0);
     KiForeignEnter(nullptr, nullptr);
     thread->ForeignUnlocked = FALSE;
     thread->ForeignKept = FALSE;
@@ -421,6 +582,26 @@ void KiForeignRelock(BOOLEAN unlocked)
 BOOLEAN KiIsForeignCaller(ULONG_PTR return_address)
 {
     return KiIsForeignCode(return_address) || return_address == (ULONG_PTR)KiForeignReturn;
+}
+
+/* between the two, lowering the level does not let go of the lock. */
+BOOLEAN KiForeignTakeKept(void)
+{
+    PKTHREAD thread = KiCurrentThread();
+    BOOLEAN kept = thread->ForeignKept;
+    thread->ForeignKept = FALSE;
+    return kept;
+}
+
+void KiForeignGiveKept(BOOLEAN kept)
+{
+    if (!kept)
+        return;
+    ULONG64 s = KiDisableInterrupts();
+    PKPCR pcr = KeGetPcr();
+    if (KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number)
+        pcr->Prcb.CurrentThread->ForeignKept = TRUE;
+    KiRestoreInterrupts(s);
 }
 
 /*

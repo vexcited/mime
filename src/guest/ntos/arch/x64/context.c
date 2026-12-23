@@ -36,6 +36,7 @@ static DECLSPEC_ALIGN(PAGE_SIZE) ULONG64 g_idt[512];
 static DECLSPEC_ALIGN(PAGE_SIZE) ULONG64 g_idt_genuine[512];
 static ULONG64 *g_live_idt = g_idt;
 static ULONG64 *g_genuine_idt_pool;
+static BOOLEAN g_idt_trapped;
 ULONG64 KiGenuineKvasStart;
 ULONG64 KiGenuineKvasSize;
 static ULONG64 g_genuine_lstar;
@@ -711,6 +712,36 @@ static void set_gate(ULONG vector, PVOID handler, ULONG dpl, ULONG ist)
   set_gate_in(g_idt, vector, handler, dpl, ist);
 }
 
+/* interrupts off. */
+void KiLoadIdt(BOOLEAN genuine)
+{
+  ULONG64 *idt = g_idt_trapped && !genuine ? g_idt : g_live_idt;
+  struct __attribute__((packed)) {
+    USHORT Limit;
+    ULONG64 Base;
+  } idtr = {sizeof(g_idt) - 1, (ULONG64)idt};
+  KeGetPcr()->GenuineIdt = genuine;
+  __asm__ volatile("lidt %0" : : "m"(idtr) : "memory");
+}
+
+/*
+ * the handlers windows' table names are trapped by the host, and each
+ * interrupt or fault through one is an exit. only a foreign driver can look
+ * at the table, so it is loaded while a thread runs the code of one, and mime's
+ * own everywhere else. returns what the thread had.
+ */
+BOOLEAN KiShowGenuineIdt(BOOLEAN show)
+{
+  PKTHREAD thread = KiCurrentThread();
+  if (!thread || thread->GenuineIdt == show)
+    return show;
+  ULONG64 state = KiDisableInterrupts();
+  thread->GenuineIdt = show;
+  KiLoadIdt(show);
+  KiRestoreInterrupts(state);
+  return !show;
+}
+
 typedef ULONG_PTR(NTAPI *PKIPI_BROADCAST_WORKER)(ULONG_PTR argument);
 ULONG_PTR NTAPI KeIpiGenericCall(PKIPI_BROADCAST_WORKER worker,
                                  ULONG_PTR argument);
@@ -726,12 +757,8 @@ static ULONG_PTR NTAPI install_traps_ipi(ULONG_PTR context)
   GENUINE_TRAP_INSTALL *ctx = (GENUINE_TRAP_INSTALL *)context;
   for (ULONG64 p = ctx->KvasStart; p < ctx->KvasEnd; p += PAGE_SIZE)
     __asm__ volatile("invlpg (%0)" : : "r"(p) : "memory");
-  struct __attribute__((packed)) {
-    USHORT Limit;
-    ULONG64 Base;
-  } idtr = {sizeof(g_idt) - 1, (ULONG64)ctx->Idt};
-  __asm__ volatile("lidt %0" : : "m"(idtr) : "memory");
   KeGetPcr()->IdtBase = ctx->Idt;
+  KiLoadIdt(KeGetPcr()->GenuineIdt);
   if (g_genuine_lstar)
     KiWriteMsr(MSR_LSTAR, g_genuine_lstar);
   if (g_genuine_cstar)
@@ -740,7 +767,8 @@ static ULONG_PTR NTAPI install_traps_ipi(ULONG_PTR context)
 }
 
 void KiInstallGenuineTraps(PVOID *gates, ULONG64 lstar, ULONG64 cstar,
-                           ULONG64 kvas_start, ULONG64 kvas_size)
+                           ULONG64 kvas_start, ULONG64 kvas_size,
+                           BOOLEAN trapped)
 {
   if (!gates || !lstar || !cstar || !kvas_start || !kvas_size)
     return;
@@ -775,6 +803,8 @@ void KiInstallGenuineTraps(PVOID *gates, ULONG64 lstar, ULONG64 cstar,
     else if (v == 18)
       ist = 2;
     set_gate_in(target_idt, v, gates[v], dpl, ist);
+    if (trapped)
+      g_idt[v * 2] = (g_idt[v * 2] & ~(7ull << 32)) | (ULONG64)ist << 32;
   }
   ULONG64 kvas_page = kvas_start & ~(ULONG64)(PAGE_SIZE - 1u);
   ULONG64 kvas_end = (kvas_start + kvas_size + PAGE_SIZE - 1u) &
@@ -786,6 +816,7 @@ void KiInstallGenuineTraps(PVOID *gates, ULONG64 lstar, ULONG64 cstar,
   g_genuine_lstar = lstar;
   g_genuine_cstar = cstar;
   g_live_idt = target_idt;
+  g_idt_trapped = trapped;
   GENUINE_TRAP_INSTALL ctx = {
     .Idt = target_idt,
     .KvasStart = kvas_page,
@@ -1291,7 +1322,7 @@ void KiInitializeProcessorArch(void)
       USHORT limit;
       ULONG64 base;
     } gdtr = {11 * sizeof(ULONG64) - 1, (ULONG64)gdt},
-      idtr = {sizeof(g_idt) - 1, (ULONG64)active_idt};
+      idtr = {sizeof(g_idt) - 1, (ULONG64)(g_idt_trapped ? g_idt : active_idt)};
     /* loading gs zeroes its base, so it is written back right after. */
     __asm__ volatile("lgdt %0\n\t"
                      "lidt %1\n\t"
@@ -1724,7 +1755,13 @@ BOOLEAN KiSetupUserApc(PKTRAP_FRAME frame, PVOID dispatcher,
 {
   CONTEXT ctx;
   KiTrapFrameToContext(frame, &ctx, CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS);
-  KiGetThreadDebug(KiCurrentThread(), &ctx);
+  PKTHREAD thread = KiCurrentThread();
+  KiGetThreadDebug(thread, &ctx);
+  ULONG64 machine_rip = frame->Rip;
+  if (frame->Cs != (KGDT64_R3_CMCODE | RPL_USER)) {
+    MiUserShadowSanitizeThreadContext64((PETHREAD)thread, &ctx);
+    machine_rip = ctx.Rip;
+  }
 
   ULONG64 base_sp = user_stack(frame);
   ULONG64 top = base_sp;
@@ -1767,7 +1804,8 @@ BOOLEAN KiSetupUserApc(PKTRAP_FRAME frame, PVOID dispatcher,
       return FALSE;
     }
   }
-  if (!NT_SUCCESS(KiCopyToUser((PVOID)machine, &frame->Rip, sizeof(ULONG64))) ||
+  if (!NT_SUCCESS(KiCopyToUser((PVOID)machine, &machine_rip,
+                               sizeof(ULONG64))) ||
       !NT_SUCCESS(KiCopyToUser((PVOID)(machine + 0x18), &frame->Rsp,
                                sizeof(ULONG64))) ||
       !NT_SUCCESS(KiCopyToUser((PVOID)(sp + 0x4F0), resume, sizeof(resume))) ||
@@ -1804,6 +1842,17 @@ BOOLEAN KiSetupUserException(PKTRAP_FRAME frame, PVOID dispatcher, PEXCEPTION_RE
                            CONTEXT_DEBUG_REGISTERS);
     PKTHREAD thread = KiCurrentThread();
     KiGetThreadDebug(thread, &ctx);
+    ULONG64 machine_rip = frame->Rip;
+    EXCEPTION_RECORD user_record = *record;
+    if (frame->Cs != (KGDT64_R3_CMCODE | RPL_USER)) {
+      MiUserShadowSanitizeThreadContext64((PETHREAD)thread, &ctx);
+      machine_rip = ctx.Rip;
+      if (user_record.ExceptionAddress) {
+        user_record.ExceptionAddress = (PVOID)MiUserShadowSanitizeRip64(
+          (PEPROCESS)thread->Process,
+          (ULONG_PTR)user_record.ExceptionAddress);
+      }
+    }
     MIME_STATIC_ASSERT(sizeof(EXCEPTION_RECORD) <= 0xA0 && sizeof(CONTEXT) == 0x4D0, "dispatcher layout");
     ULONG64 sp = user_stack(frame), ctx_addr, machine_sp = frame->Rsp;
     /* under 32-bit code the frame is laid out from the stack pointer rounded down to 16, and its machine frame says
@@ -1832,11 +1881,12 @@ BOOLEAN KiSetupUserException(PKTRAP_FRAME frame, PVOID dispatcher, PEXCEPTION_RE
         ctx_addr = ((sp & ~15ull) - 0x5C0) & ~63ull;
     }
     ULONG64 rec = ctx_addr + 0x4F0, machine = ctx_addr + 0x590;
-    if (!NT_SUCCESS(KiCopyToUser((PVOID)machine, &frame->Rip,
+    if (!NT_SUCCESS(KiCopyToUser((PVOID)machine, &machine_rip,
                                  sizeof(ULONG64))) ||
         !NT_SUCCESS(KiCopyToUser((PVOID)(machine + 0x18), &machine_sp,
                                  sizeof(ULONG64))) ||
-        !NT_SUCCESS(KiCopyToUser((PVOID)rec, record, sizeof(*record))) ||
+        !NT_SUCCESS(KiCopyToUser((PVOID)rec, &user_record,
+                                 sizeof(user_record))) ||
         !NT_SUCCESS(KiCopyToUser((PVOID)(ctx_addr + sizeof(CONTEXT)), &tail, sizeof(tail))) ||
         !NT_SUCCESS(KiCopyToUser((PVOID)(ctx_addr + FIELD_OFFSET(CONTEXT, ContextFlags)), &ctx.ContextFlags,
                                  sizeof(ctx) - FIELD_OFFSET(CONTEXT, ContextFlags))))

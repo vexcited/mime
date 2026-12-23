@@ -204,6 +204,24 @@ typedef struct _MIME_FLTMGR_CALLS {
 
 static PVOID volatile g_fltmgr_calls;
 
+/* the filter manager calls the filters of foreign drivers itself. */
+static BOOLEAN enter_filters(void)
+{
+#ifdef __x86_64__
+  return KiForeignDriverLoaded() ? KiShowGenuineIdt(TRUE) : TRUE;
+#else
+  return TRUE;
+#endif
+}
+
+static void leave_filters(BOOLEAN shown)
+{
+#ifdef __x86_64__
+  if (!shown)
+    KiShowGenuineIdt(FALSE);
+#endif
+}
+
 void NTAPI FsRtlRegisterFltMgrCalls(PVOID calls)
 {
     __atomic_exchange_n(&g_fltmgr_calls, calls, __ATOMIC_ACQ_REL);
@@ -226,7 +244,10 @@ NTSTATUS FsRtlFltPreIrp(PDEVICE_OBJECT device, PIRP irp, PVOID *post_ctx, BOOLEA
     const MIME_FLTMGR_CALLS *calls = __atomic_load_n(&g_fltmgr_calls, __ATOMIC_ACQUIRE);
     if (!calls || calls->Magic != MIME_FLTMGR_MAGIC || !calls->PreIrp)
         return STATUS_SUCCESS;
-    return calls->PreIrp(device, irp, post_ctx, complete);
+    BOOLEAN shown = enter_filters();
+    NTSTATUS status = calls->PreIrp(device, irp, post_ctx, complete);
+    leave_filters(shown);
+    return status;
 }
 
 void FsRtlFltPostIrp(PDEVICE_OBJECT device, PIRP irp, PVOID post_ctx)
@@ -234,8 +255,11 @@ void FsRtlFltPostIrp(PDEVICE_OBJECT device, PIRP irp, PVOID post_ctx)
     if (!post_ctx)
         return;
     const MIME_FLTMGR_CALLS *calls = __atomic_load_n(&g_fltmgr_calls, __ATOMIC_ACQUIRE);
-    if (calls && calls->Magic == MIME_FLTMGR_MAGIC && calls->PostIrp)
+    if (calls && calls->Magic == MIME_FLTMGR_MAGIC && calls->PostIrp) {
+        BOOLEAN shown = enter_filters();
         calls->PostIrp(device, irp, post_ctx);
+        leave_filters(shown);
+    }
 }
 
 NTSTATUS FsRtlFltPreSectionSync(PFILE_OBJECT file, ULONG sync_type, ULONG protect,
@@ -246,7 +270,10 @@ NTSTATUS FsRtlFltPreSectionSync(PFILE_OBJECT file, ULONG sync_type, ULONG protec
     const MIME_FLTMGR_CALLS *calls = __atomic_load_n(&g_fltmgr_calls, __ATOMIC_ACQUIRE);
     if (!calls || calls->Magic != MIME_FLTMGR_MAGIC || !calls->PreSectionSync)
         return STATUS_SUCCESS;
-    return calls->PreSectionSync(file, sync_type, protect, alloc_attrs, post_ctx, complete);
+    BOOLEAN shown = enter_filters();
+    NTSTATUS status = calls->PreSectionSync(file, sync_type, protect, alloc_attrs, post_ctx, complete);
+    leave_filters(shown);
+    return status;
 }
 
 void FsRtlFltPostSectionSync(PFILE_OBJECT file, NTSTATUS status, PVOID post_ctx)
@@ -254,8 +281,11 @@ void FsRtlFltPostSectionSync(PFILE_OBJECT file, NTSTATUS status, PVOID post_ctx)
     if (!post_ctx)
         return;
     const MIME_FLTMGR_CALLS *calls = __atomic_load_n(&g_fltmgr_calls, __ATOMIC_ACQUIRE);
-    if (calls && calls->Magic == MIME_FLTMGR_MAGIC && calls->PostSectionSync)
+    if (calls && calls->Magic == MIME_FLTMGR_MAGIC && calls->PostSectionSync) {
+        BOOLEAN shown = enter_filters();
         calls->PostSectionSync(file, status, post_ctx);
+        leave_filters(shown);
+    }
 }
 
 void FsRtlFltReleaseSectionSync(PFILE_OBJECT file)

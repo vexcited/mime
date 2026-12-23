@@ -662,6 +662,15 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
                                            KI_TRAP_PC(frame))) {
           return 0;
         }
+        PVOID cb = current->ServiceInstrumented
+                     ? ((PEPROCESS)current->Process)->InstrumentationCallback
+                     : nullptr;
+        ULONG64 inst_r10 = KI_TRAP_PC(frame);
+        if (cb && frame->Cs == (KGDT64_R3_CODE | RPL_USER) &&
+            !MiUserShadowInstrumentR10Fast((PEPROCESS)current->Process,
+                                           inst_r10, &inst_r10)) {
+          return 0;
+        }
         ULONG64 answer;
         if (!g_win32.FastService ||
             pcr->Irql != PASSIVE_LEVEL || current->KernelApcPending || current->Terminating || current->UserApcPending ||
@@ -672,8 +681,11 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
 #ifdef __x86_64__
         KiServiceExitVolatiles(frame);
 #endif
-        if (current->ServiceInstrumented)
-            KiInstrumentServiceReturn(frame, ((PEPROCESS)current->Process)->InstrumentationCallback);
+        if (cb && frame->Cs == (KGDT64_R3_CODE | RPL_USER)) {
+          frame->R10 = inst_r10;
+          frame->Rip = (ULONG64)cb;
+          frame->Rcx = frame->Rip;
+        }
         return 1;
     }
     ULONG kind;
@@ -1051,10 +1063,13 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
                 while (held && ObDereferenceObjectFast(objects[held - 1]))
                     held--;
                 if (!held) {
-                    thread->FastService = FALSE;
-                    if (thread->ServiceInstrumented)
-                        KiInstrumentServiceReturn(frame, ((PEPROCESS)thread->Process)->InstrumentationCallback);
-                    return 1;
+                    if (!thread->ServiceInstrumented ||
+                        KiInstrumentServiceReturnFast(
+                          frame,
+                          ((PEPROCESS)thread->Process)->InstrumentationCallback)) {
+                        thread->FastService = FALSE;
+                        return 1;
+                    }
                 }
             }
         }

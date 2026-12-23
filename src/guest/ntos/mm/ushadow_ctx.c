@@ -164,6 +164,16 @@ static void ctx_cache_clear_32(PETHREAD thread, PEPROCESS process)
   ctx_cache_unlock(state);
 }
 
+ULONG_PTR MiUserShadowSanitizeRip64(PEPROCESS process, ULONG_PTR rip)
+{
+  if (!process_has_shadow(process) || !rip)
+    return rip;
+  if (!MiUserShadowIsBackingVa(process, rip))
+    return rip;
+  ULONG_PTR gen = MiUserShadowBackingToGenuine(process, rip);
+  return (gen && gen != rip) ? gen : rip;
+}
+
 void MiUserShadowSanitizeContext64(PEPROCESS process, PCONTEXT ctx)
 {
   if (!process_has_shadow(process) || !ctx)
@@ -400,6 +410,12 @@ void MiUserShadowSanitizeUserStackRead(PEPROCESS process, ULONG_PTR base_va,
 }
 
 #else
+
+ULONG_PTR MiUserShadowSanitizeRip64(PEPROCESS process, ULONG_PTR rip)
+{
+  (void)process;
+  return rip;
+}
 
 void MiUserShadowSanitizeContext64(PEPROCESS process, PCONTEXT ctx)
 {

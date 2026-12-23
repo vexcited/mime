@@ -143,6 +143,10 @@ typedef struct _PG_PAYLOAD {
 
   UCHAR HalDispatchHash[32];
   UCHAR HalPrivateDispatchHash[32];
+  PVOID GenuineHalDispatch;
+  PVOID GenuineHalPrivateDispatch;
+  UCHAR GenuineHalDispatchHash[32];
+  UCHAR GenuineHalPrivateDispatchHash[32];
   UCHAR CiCallbacksHash[32];
   ULONG CiCallbacksSize;
 
@@ -424,7 +428,8 @@ static void pg_unseal_payload(const PG_ENVELOPE *env, PG_PAYLOAD *plain)
   }
 }
 
-static void pg_hash_hal_private_dispatch(UCHAR out[32])
+static void pg_hash_hal_private_dispatch(const PG_HAL_PRIVATE_DISPATCH *tbl,
+                                         UCHAR out[32])
 {
   MIME_STATIC_ASSERT(
     offsetof(PG_HAL_PRIVATE_DISPATCH, Routines[72]) == 0x248,
@@ -434,12 +439,11 @@ static void pg_hash_hal_private_dispatch(UCHAR out[32])
     "HalClearLastBranchRecordStack offset");
   MimeHashCtx ctx;
   mime_sha256.init(&ctx);
-  mime_sha256.update(&ctx, &HalPrivateDispatchTable.Version,
-                     sizeof(HalPrivateDispatchTable.Version));
-  for (ULONG i = 0; i < RTL_NUMBER_OF(HalPrivateDispatchTable.Routines); i++) {
+  mime_sha256.update(&ctx, &tbl->Version, sizeof(tbl->Version));
+  for (ULONG i = 0; i < RTL_NUMBER_OF(tbl->Routines); i++) {
     if (i == 72u || i == 127u)
       continue;
-    PVOID fn = HalPrivateDispatchTable.Routines[i];
+    PVOID fn = tbl->Routines[i];
     mime_sha256.update(&ctx, &fn, sizeof(fn));
   }
   mime_sha256.final(&ctx, out);
@@ -463,11 +467,39 @@ static void pg_verify_fast(const PG_PAYLOAD *p)
                 PG_SUBTYPE_HAL_DISPATCH);
   }
 
-  pg_hash_hal_private_dispatch(hash);
+  pg_hash_hal_private_dispatch(&HalPrivateDispatchTable, hash);
   if (memcmp(hash, p->HalPrivateDispatchHash, 32) != 0) {
     pg_bugcheck((ULONG_PTR)&HalPrivateDispatchTable,
                 pg_hash_prefix(p->HalPrivateDispatchHash),
                 pg_hash_prefix(hash), PG_SUBTYPE_HAL_DISPATCH);
+  }
+
+  if (p->GenuineHalDispatch) {
+    ULONG_PTR va = (ULONG_PTR)p->GenuineHalDispatch;
+    if (!pg_page_mapped(va) ||
+        !pg_page_mapped(va + sizeof(PG_HAL_DISPATCH) - 1u)) {
+      pg_bugcheck(va, 1, 0, PG_SUBTYPE_HAL_DISPATCH);
+    }
+    mime_hash(&mime_sha256, p->GenuineHalDispatch, sizeof(PG_HAL_DISPATCH),
+              hash);
+    if (memcmp(hash, p->GenuineHalDispatchHash, 32) != 0) {
+      pg_bugcheck(va, pg_hash_prefix(p->GenuineHalDispatchHash),
+                  pg_hash_prefix(hash), PG_SUBTYPE_HAL_DISPATCH);
+    }
+  }
+
+  if (p->GenuineHalPrivateDispatch) {
+    ULONG_PTR va = (ULONG_PTR)p->GenuineHalPrivateDispatch;
+    if (!pg_page_mapped(va) ||
+        !pg_page_mapped(va + sizeof(PG_HAL_PRIVATE_DISPATCH) - 1u)) {
+      pg_bugcheck(va, 1, 0, PG_SUBTYPE_HAL_DISPATCH);
+    }
+    pg_hash_hal_private_dispatch(
+      (const PG_HAL_PRIVATE_DISPATCH *)p->GenuineHalPrivateDispatch, hash);
+    if (memcmp(hash, p->GenuineHalPrivateDispatchHash, 32) != 0) {
+      pg_bugcheck(va, pg_hash_prefix(p->GenuineHalPrivateDispatchHash),
+                  pg_hash_prefix(hash), PG_SUBTYPE_HAL_DISPATCH);
+    }
   }
 
   ULONG ci_size = 0;
@@ -492,7 +524,9 @@ static void pg_verify_fast(const PG_PAYLOAD *p)
   ULONG cpu = KeGetCurrentProcessorNumber();
   if (cpu < p->CpuCount) {
     PG_DESC_PTR idtr = {}, gdtr = {};
+    BOOLEAN shown = KiShowGenuineIdt(TRUE);
     __asm__ volatile("sidt %0" : "=m"(idtr));
+    KiShowGenuineIdt(shown);
     __asm__ volatile("sgdt %0" : "=m"(gdtr));
     const PG_CPU_BASELINE *cb = &p->Cpus[cpu];
     if (idtr.Base != cb->IdtBase || idtr.Limit != cb->IdtLimit) {
@@ -887,7 +921,27 @@ static BOOLEAN pg_capture_baseline(PG_PAYLOAD *p)
 
   mime_hash(&mime_sha256, &HalDispatchTable, sizeof(HalDispatchTable),
             p->HalDispatchHash);
-  pg_hash_hal_private_dispatch(p->HalPrivateDispatchHash);
+  pg_hash_hal_private_dispatch(&HalPrivateDispatchTable,
+                               p->HalPrivateDispatchHash);
+
+  PVOID gen_hal = MiFindGenuineKernelExport("HalDispatchTable");
+  if (gen_hal && gen_hal != &HalDispatchTable &&
+      pg_page_mapped((ULONG_PTR)gen_hal) &&
+      pg_page_mapped((ULONG_PTR)gen_hal + sizeof(PG_HAL_DISPATCH) - 1u)) {
+    p->GenuineHalDispatch = gen_hal;
+    mime_hash(&mime_sha256, gen_hal, sizeof(PG_HAL_DISPATCH),
+              p->GenuineHalDispatchHash);
+  }
+
+  PVOID gen_priv = MiFindGenuineKernelExport("HalPrivateDispatchTable");
+  if (gen_priv && gen_priv != &HalPrivateDispatchTable &&
+      pg_page_mapped((ULONG_PTR)gen_priv) &&
+      pg_page_mapped((ULONG_PTR)gen_priv +
+                     sizeof(PG_HAL_PRIVATE_DISPATCH) - 1u)) {
+    p->GenuineHalPrivateDispatch = gen_priv;
+    pg_hash_hal_private_dispatch((const PG_HAL_PRIVATE_DISPATCH *)gen_priv,
+                                 p->GenuineHalPrivateDispatchHash);
+  }
 
   ULONG ci_size = 0;
   const ULONG64 *ci = SeGetCiCallbacks(&ci_size);
@@ -897,7 +951,9 @@ static BOOLEAN pg_capture_baseline(PG_PAYLOAD *p)
 
 #ifdef __x86_64__
   PG_DESC_PTR idtr = {};
+  BOOLEAN shown = KiShowGenuineIdt(TRUE);
   __asm__ volatile("sidt %0" : "=m"(idtr));
+  KiShowGenuineIdt(shown);
   mime_hash(&mime_sha256, (const void *)idtr.Base, (SIZE_T)idtr.Limit + 1,
             p->IdtHash);
 

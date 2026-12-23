@@ -224,7 +224,8 @@ void KiKernelExceptionHandler(PKTRAP_FRAME frame)
         if (far <= MIME_USER_ADDRESS_LIMIT && thread && thread->FaultRecovery) {
             KJUMP_BUFFER *recovery = thread->FaultRecovery;
             thread->FaultRecovery = recovery->Outer;
-            KeGetPcr()->Irql = PASSIVE_LEVEL;
+            if (KeGetPcr()->Irql > APC_LEVEL)
+                KeGetPcr()->Irql = PASSIVE_LEVEL;
             KiEnableInterrupts();
             KiLongJump(recovery, 1);
         }

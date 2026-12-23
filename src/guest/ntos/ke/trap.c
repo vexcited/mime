@@ -291,8 +291,16 @@ void KiExitToUserMode(PKTRAP_FRAME frame)
         if (thread->ServiceExit) {
             thread->ServiceExit = FALSE;
             KiServiceExitVolatiles(frame);
-            if (thread->ServiceInstrumented)
-                KiInstrumentServiceReturn(frame, ((PEPROCESS)thread->Process)->InstrumentationCallback);
+            BOOLEAN blocked = FALSE;
+            if (thread->ServiceInstrumented) {
+                PVOID cb = ((PEPROCESS)thread->Process)->InstrumentationCallback;
+                if (!KiInstrumentServiceReturnFast(frame, cb)) {
+                    KiEnableInterrupts();
+                    KiInstrumentServiceReturn(frame, cb);
+                    KiDisableInterrupts();
+                    blocked = TRUE;
+                }
+            }
             EXCEPTION_RECORD step;
             if (KiServiceSingleStep(thread, frame, &step)) {
                 KiEnableInterrupts();
@@ -300,13 +308,20 @@ void KiExitToUserMode(PKTRAP_FRAME frame)
                     PspTerminateProcess(PsCurrentProcess(), step.ExceptionCode);
                 continue;
             }
+            if (blocked)
+                continue;
         }
 #endif
+        if (thread->InstrumentReturn) {
+            thread->InstrumentReturn = FALSE;
+            PVOID cb = ((PEPROCESS)thread->Process)->InstrumentationCallback;
+            if (!KiInstrumentReturnFast(frame, cb)) {
+                KiEnableInterrupts();
+                KiInstrumentReturn(frame, cb);
+                continue;
+            }
+        }
         break;
-    }
-    if (thread->InstrumentReturn) {
-        thread->InstrumentReturn = FALSE;
-        KiInstrumentReturn(frame, ((PEPROCESS)thread->Process)->InstrumentationCallback);
     }
     thread->PreviousMode = UserMode;
 }

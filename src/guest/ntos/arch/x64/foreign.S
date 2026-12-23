@@ -82,3 +82,37 @@ KiCallDriverEntry:
 KiDriverEntryReturn:
     addq    $0x28, %rsp
     ret
+
+    .globl  KiCallForeign4
+    .globl  KiCallForeign5
+    .globl  KiForeignCallbackReturn
+    .p2align 4
+KiCallForeign4:
+    movq    %rcx, %rax
+    movq    %rdx, %r10
+    movq    %r8, %rcx
+    movq    %r9, %rdx
+    movq    0x28(%rsp), %r8
+    movq    0x30(%rsp), %r9
+    subq    $0x28, %rsp
+    pushq   %r10
+    jmpq    *%rax
+
+    .p2align 4
+KiCallForeign5:
+    movq    %rcx, %rax
+    movq    %rdx, %r10
+    movq    %r8, %rcx
+    movq    %r9, %rdx
+    movq    0x28(%rsp), %r8
+    movq    0x30(%rsp), %r9
+    movq    0x38(%rsp), %r11
+    subq    $0x28, %rsp
+    movq    %r11, 0x20(%rsp)
+    pushq   %r10
+    jmpq    *%rax
+
+    .p2align 4
+KiForeignCallbackReturn:
+    addq    $0x28, %rsp
+    ret
