@@ -811,6 +811,8 @@ static HRESULT STDMETHODCALLTYPE device_get_render_target_data(IDirect3DDevice9E
         for (UINT y = 0; y < rows; y++)
             memcpy(t->memory->bytes + (SIZE_T)y * t->memory->pitch, s->memory->bytes + (SIZE_T)y * s->memory->pitch,
                    D9_MIN(s->memory->pitch, t->memory->pitch));
+        if (t->container && !t->level)
+            D9TextureDirty(t->container, t->face, nullptr);
     }
     D9Unlock(d);
     return hr;

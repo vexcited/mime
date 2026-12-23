@@ -327,6 +327,12 @@ static BOOL lockable(const D9Surface *s)
     return s->lockable;
 }
 
+/* only locks of level 0 say what changed, the other levels follow it. */
+static BOOL writes_level_0(const D9Surface *s, DWORD flags)
+{
+  return !s->level && !(flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE));
+}
+
 HRESULT D9SurfaceLock(D9Surface *s, D3DLOCKED_RECT *locked, const RECT *rect, DWORD flags)
 {
     const D9Format *f = s->base.format;
@@ -348,6 +354,8 @@ HRESULT D9SurfaceLock(D9Surface *s, D3DLOCKED_RECT *locked, const RECT *rect, DW
     s->memory->locked = TRUE;
     s->memory->lock_flags = flags;
     s->memory->lock_rect = r;
+    if (s->container && s->base.pool == D3DPOOL_SYSTEMMEM && writes_level_0(s, flags))
+        D9TextureDirty(s->container, s->face, &(D3DBOX){r.left, r.top, r.right, r.bottom, 0, 1});
     locked->pBits = D9MemoryAt(s->memory, f, r.left, r.top, 0);
     locked->Pitch = s->memory->pitch;
     return D3D_OK;
@@ -357,12 +365,20 @@ HRESULT D9SurfaceUnlock(D9Surface *s)
 {
     if (!s->memory->locked)
         return D3DERR_INVALIDCALL;
+    DWORD flags = s->memory->lock_flags;
     s->memory->locked = FALSE;
-    if (in_gpu(s) && !(s->memory->lock_flags & D3DLOCK_READONLY)) {
-        D9SurfaceUpload(s, &s->memory->lock_rect);
-        s->memory_valid = TRUE;
+    if (!in_gpu(s) || (flags & D3DLOCK_READONLY))
+        return D3D_OK;
+    if (s->base.pool == D3DPOOL_MANAGED && s->container) {
+        const RECT *r = &s->memory->lock_rect;
+        s->memory->changed = TRUE;
+        if (writes_level_0(s, flags))
+            D9TextureDirty(s->container, s->face, &(D3DBOX){r->left, r->top, r->right, r->bottom, 0, 1});
+        return D3D_OK;
     }
-    if (s->container && !(s->memory->lock_flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE))) {
+    D9SurfaceUpload(s, &s->memory->lock_rect);
+    s->memory_valid = TRUE;
+    if (s->container && !(flags & D3DLOCK_NO_DIRTY_UPDATE)) {
         s->container->autogen_dirty = TRUE;
         s->base.device->setup_dirty = TRUE;
     }

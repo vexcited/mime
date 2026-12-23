@@ -99,6 +99,8 @@ typedef struct D9Memory {
     DWORD lock_flags;
     RECT lock_rect;
     UINT lock_front, lock_back;
+    /* locked for writing since all of it was last uploaded, for managed textures. */
+    BOOL changed;
 } D9Memory;
 
 /* a texture level or face, or a standalone surface. */
@@ -136,6 +138,17 @@ typedef struct D9Volume {
     UINT width, height, depth;
 } D9Volume;
 
+/*
+ * the parts of level 0 that changed since they were last copied. like Windows, a seventh box makes it all of the
+ * texture, even one within the others.
+ */
+enum { D9_DIRTY_BOXES = 6, D9_ALL_DIRTY };
+
+typedef struct D9Dirty {
+    UINT count;
+    D3DBOX boxes[D9_DIRTY_BOXES];
+} D9Dirty;
+
 struct D9Texture {
     union {
         IDirect3DBaseTexture9 base;
@@ -155,6 +168,8 @@ struct D9Texture {
     D9Surface **surfaces;
     D9Volume **volumes;
     D9Memory *memory;
+    /* one a face, for system memory and managed textures. */
+    D9Dirty *dirty;
     ID3D11ShaderResourceView *srv, *srv_srgb;
 };
 
@@ -183,7 +198,8 @@ HRESULT D9CreateTexture(D9Device *device, D3DRESOURCETYPE type, UINT width, UINT
 ID3D11ShaderResourceView *D9TextureSrv(D9Texture *texture, BOOL srgb);
 void D9TexturePrepare(D9Texture *texture);
 HRESULT D9UpdateTexture(D9Device *device, D9Texture *source, D9Texture *dest);
-void D9UploadLevel(D9Texture *texture, UINT sub, UINT index, const RECT *rect);
+/* a null box is all of the texture. */
+void D9TextureDirty(D9Texture *texture, UINT face, const D3DBOX *box);
 D9Buffer *D9BufferFrom(void *iface);
 HRESULT D9CreateBuffer(D9Device *device, BOOL index, UINT size, DWORD usage, DWORD fvf, D3DFORMAT format,
                        D3DPOOL pool, D9Buffer **out);
