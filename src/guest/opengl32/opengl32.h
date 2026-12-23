@@ -977,8 +977,19 @@ int gl_sampler_state_value(const GlSamplerState *s, GLenum pname, GLfloat *v);
 uint32_t gl_unit_sampler(GlContext *ctx, GLuint unit, GlTexture *t); /* the sampler object bound to the unit or the texture's. */
 BOOL gl_texture_ready(GlContext *ctx, GlTexture *t);
 uint32_t gl_mtl_format(GLenum internal_format, GLenum format, GLenum type, uint32_t *swizzle, BOOL *compressed);
-BOOL gl_format_is_depth(uint32_t mtl_format);
+enum {
+  MTL_D16 = 250,
+  MTL_D24 = 251,
+  MTL_D32F = 252,
+  MTL_S8 = 253,
+  MTL_D24_S8 = 255,
+  MTL_D32F_S8 = 260,
+};
+
+GLint gl_format_size(GLenum internal, GLenum pname); /* one of GL_TEXTURE_*_SIZE and GL_TEXTURE_*_TYPE. */
+BOOL gl_format_is_depth(uint32_t mtl_format); /* or stencil. */
 BOOL gl_format_has_stencil(uint32_t mtl_format);
+BOOL gl_same_depth(uint32_t a, uint32_t b); /* whether depth can be copied as it is. */
 uint32_t gl_format_bytes(uint32_t mtl_format);
 uint32_t gl_dummy_texture(GlContext *ctx);
 GlRenderbuffer *gl_renderbuffer(GlContext *ctx, GLuint name);
