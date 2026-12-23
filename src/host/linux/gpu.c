@@ -51,6 +51,7 @@ enum {
 #define MIN_UNIFORM_DRAWS 4u
 #define MAX_BATCHES 8
 #define BLOCK_BYTES (64ull << 20)
+#define LARGE_BYTES (64u << 20)
 #define SETS_PER_POOL 256
 #define MAX_COMPILERS 4
 #define PIECE_HELPERS 3
@@ -3118,7 +3119,7 @@ static bool local_pixels(Channel *c, const MimeGpuMem *mem, uint64_t bytes,
     resolve_scratch(c);
   if (!c->pixel_count) {
     start = 0;
-    uint64_t size = MIME_MIN(bytes * PIXEL_SLOTS, MIME_GPU_MAX_BLOCK_SIZE);
+    uint64_t size = MIME_MIN(bytes * PIXEL_SLOTS, LARGE_BYTES);
     if (!storage_scratch(c, size))
       return false;
   }
@@ -3152,7 +3153,7 @@ static void texture_copy(Channel *c, const MimeGpuTextureCopy *t, bool upload)
     uint32_t slice = t->slice;
     bool store = !upload && (t->surface & MIME_GPU_COPY_LOCAL) &&
                  !(bytes & 3) && !(off & 3) && bytes &&
-                 bytes <= MIME_GPU_MAX_BLOCK_SIZE;
+                 bytes <= LARGE_BYTES;
     if (!upload && !store && (c->pixel_count || c->resident))
       resolve_scratch(c);
     bool local = (store || (upload && c->pixel_count)) &&
@@ -7942,7 +7943,7 @@ static VkBuffer local_storage(Channel *c, Program *p, const MimeGpuDispatch *d,
     const MimeGpuSetStorageBuffer *b = &c->st.storage[slot];
     uint64_t offset;
     total = (total + align - 1) & -align;
-    if (!b->staging || !b->size || b->size > MIME_GPU_MAX_BLOCK_SIZE - total ||
+    if (!b->staging || !b->size || b->size > LARGE_BYTES - total ||
         !heap(c, &b->mem, b->size, &offset))
       return VK_NULL_HANDLE;
     commands |= b->staging == MIME_GPU_STORAGE_COMMANDS;
@@ -7967,7 +7968,7 @@ static VkBuffer local_storage(Channel *c, Program *p, const MimeGpuDispatch *d,
     return VK_NULL_HANDLE;
   }
   uint64_t start = (total + align - 1) & -align;
-  if (reserve > MIME_GPU_MAX_BLOCK_SIZE - start)
+  if (reserve > LARGE_BYTES - start)
     reserve = 0;
   if (!storage_scratch(c, start + reserve))
     return VK_NULL_HANDLE;
@@ -9343,7 +9344,7 @@ static bool add_block(Channel *c, uint32_t index, uint64_t pa, uint64_t size)
     return false;
   }
 
-  bool large = size >= MIME_GPU_MAX_BLOCK_SIZE;
+  bool large = size >= LARGE_BYTES;
   if (large)
     mvk_prefault(base, size);
 

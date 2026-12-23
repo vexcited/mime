@@ -141,6 +141,9 @@ GLuint *gl_texture_slot(GlContext *ctx, GLenum target)
 
 /* ---------------------------------------------------------------- formats */
 
+/* The most that the layers of an image are copied together. */
+#define LAYERS_BYTES (64u << 20)
+
 #define SWIZZLE(r, g, b, a) ((uint32_t)(r) | (uint32_t)(g) << 8 | (uint32_t)(b) << 16 | (uint32_t)(a) << 24)
 enum { SW_ZERO, SW_ONE, SW_R, SW_G, SW_B, SW_A };
 
@@ -801,7 +804,7 @@ static void upload(GlContext *ctx, GlTexture *t, GLint level,
   if (d > 1 &&
       ((!volume && !gl_host_has(MIME_GPU_FEATURE_PIXEL_BUFFER)) ||
        (uint64_t)w * h * gl_format_bytes(t->mtl_format) >
-         MIME_GPU_MAX_BLOCK_SIZE / d)) {
+         LAYERS_BYTES / d)) {
     for (uint32_t k = 0; k < d; k++) {
       PixelData layer = src;
       layer.ptr += k * src.image;
@@ -1729,7 +1732,7 @@ BOOL gl_texture_read(GlContext *ctx, GlTexture *t, GLint level,
   }
 
   if (d > 1 && (!gl_host_has(MIME_GPU_FEATURE_PIXEL_BUFFER) ||
-                image > MIME_GPU_MAX_BLOCK_SIZE / (uint32_t)d)) {
+                image > LAYERS_BYTES / (uint32_t)d)) {
     copy.depth = 1;
     for (GLsizei k = 0; k < d; k++) {
       PixelData layer = dst;
