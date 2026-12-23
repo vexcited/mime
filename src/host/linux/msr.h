@@ -104,6 +104,7 @@ typedef struct MimeMsrVmConfig {
   uint64_t microcode_rev;
   uint64_t platform_id;
   uint64_t nominal_mhz;
+  uint64_t scaled_mhz;
   bool lstar_msr_virt;
   bool vcpu0_probed;
 } MimeMsrVmConfig;

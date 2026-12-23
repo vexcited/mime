@@ -656,17 +656,11 @@ static BOOLEAN has_slat(void)
       }
     }
   }
+  if (HalBootInfo && (HalBootInfo->host_virt_caps & 2u))
+    return TRUE;
   ULONG leaves[7][4] = {};
   BOOLEAN has_hv = KiQueryHypervisorLeaves(leaves, 7);
-  BOOLEAN hv =
-    VslIsVsmEnabled() || has_hv || (HalBootInfo && HalBootInfo->vbs_enabled);
-  if (hv) {
-    if (HalBootInfo && (HalBootInfo->host_virt_caps & 2u))
-      return TRUE;
-    if (VslIsVsmEnabled() || (has_hv && (leaves[6][0] & 0x08u) != 0))
-      return TRUE;
-  }
-  return FALSE;
+  return VslIsVsmEnabled() || (has_hv && (leaves[6][0] & 0x08u) != 0);
 }
 
 void KiSetProcessorFeatures(BOOLEAN *features)
@@ -718,20 +712,15 @@ UCHAR KiVirtualizationFlags(void)
     if (control & 1)
       flags |= 2;
   }
+  if (HalBootInfo && (HalBootInfo->host_virt_caps & 1u)) {
+    flags |= 1;
+    if (intel_like())
+      flags |= 2;
+  }
   ULONG leaves[7][4] = {};
   BOOLEAN has_hv = KiQueryHypervisorLeaves(leaves, 7);
-  BOOLEAN hv =
-    VslIsVsmEnabled() || has_hv || (HalBootInfo && HalBootInfo->vbs_enabled);
-  if (hv) {
-    if (HalBootInfo && (HalBootInfo->host_virt_caps & 1u)) {
-      flags |= 1;
-      if (intel_like())
-        flags |= 2;
-    }
-    if (!(flags & 1) &&
-        (VslIsVsmEnabled() || (has_hv && (leaves[6][0] & 0x08u))))
-      flags |= 1;
-  }
+  if (VslIsVsmEnabled() || (has_hv && (leaves[6][0] & 0x08u)))
+    flags |= 1;
   return flags;
 }
 
@@ -919,6 +908,10 @@ PCSTR KiProcessorSmbiosManufacturer(void)
     return "Advanced Micro Devices, Inc.";
   if (!strcmp(g_vendor, "HygonGenuine"))
     return "Hygon";
+  if (!strcmp(g_vendor, "  Shanghai  "))
+    return "Zhaoxin";
+  if (!strcmp(g_vendor, "CentaurHauls"))
+    return "VIA Technologies, Inc.";
   return g_vendor;
 }
 

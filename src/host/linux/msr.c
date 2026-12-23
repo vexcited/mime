@@ -602,8 +602,8 @@ MimeMsrAction mime_msr_classify(const MimeMsrVmConfig *cfg, bool hv_vbs_active,
         return MIME_MSR_ACTION_PASSTHROUGH;
       return MIME_MSR_ACTION_FAULT;
     case 0xE1u:
-      return (is_intel_like && cfg->intel_waitpkg) ? MIME_MSR_ACTION_EMULATE
-                                                   : MIME_MSR_ACTION_FAULT;
+      return cfg->intel_waitpkg ? MIME_MSR_ACTION_EMULATE
+                                : MIME_MSR_ACTION_FAULT;
     case 0xE7u:
     case 0xE8u:
       return cfg->has_aperf_mperf ? MIME_MSR_ACTION_EMULATE
@@ -874,9 +874,12 @@ void mime_msr_init_vcpu_state_pure(const MimeMsrVmConfig *cfg,
   }
 
   if (cfg->vendor == MIME_CPU_VENDOR_INTEL) {
-    uint64_t ratio = cfg->nominal_mhz ? (cfg->nominal_mhz + 50u) / 100u : 24u;
-    if (ratio < 8ull)
+    uint64_t eff_mhz = cfg->scaled_mhz ? cfg->scaled_mhz : cfg->nominal_mhz;
+    uint64_t ratio = eff_mhz ? (eff_mhz + 50u) / 100u : 24u;
+    if (!cfg->scaled_mhz && ratio < 8ull)
       ratio = 8ull;
+    else if (ratio < 1ull)
+      ratio = 1ull;
     if (ratio > 80ull)
       ratio = 80ull;
     st->perf_ctl = ratio << 8;
@@ -1647,6 +1650,9 @@ static uint64_t intel_rapl_energy_ticks(uint32_t idx)
   return (uint64_t)((((__uint128_t)ns * mw) / 61035156ull) & 0xFFFFFFFFull);
 }
 
+/* only P0 is defined in the P-state registers from 0xC0010064 on. */
+#define AMD_PSTATE_MAX 0ull
+
 static bool handle_amd_msr_pure(const MimeMsrVmConfig *cfg,
                                 MimeMsrVcpuState *st,
                                 const MimeMsrSyncOps *ops, uint32_t idx,
@@ -1699,7 +1705,7 @@ static bool handle_amd_msr_pure(const MimeMsrVmConfig *cfg,
     case 0xC0010061u:
       if (!cfg->has_hw_pstate || is_write)
         return false;
-      *data = 0;
+      *data = AMD_PSTATE_MAX << 4;
       return true;
     case 0xC0010062u:
       if (!cfg->has_hw_pstate)
@@ -1707,7 +1713,7 @@ static bool handle_amd_msr_pure(const MimeMsrVmConfig *cfg,
       if (is_write) {
         if (val & ~7ull)
           return false;
-        st->pstate_ctl = val;
+        st->pstate_ctl = val > AMD_PSTATE_MAX ? AMD_PSTATE_MAX : val;
       }
       else {
         *data = st->pstate_ctl;
@@ -1716,7 +1722,7 @@ static bool handle_amd_msr_pure(const MimeMsrVmConfig *cfg,
     case 0xC0010063u:
       if (!cfg->has_hw_pstate || is_write)
         return false;
-      *data = st->pstate_ctl & 7ull;
+      *data = st->pstate_ctl;
       return true;
     case 0xC0010114u:
       if (is_write) {
@@ -1763,9 +1769,11 @@ static bool handle_amd_msr_pure(const MimeMsrVmConfig *cfg,
     if (!cfg->has_hw_pstate || is_write)
       return false;
     if (idx == 0xC0010064u) {
-      uint64_t mhz = cfg->nominal_mhz ? cfg->nominal_mhz : 2500ull;
+      uint64_t mhz = cfg->scaled_mhz ? cfg->scaled_mhz
+                   : cfg->nominal_mhz ? cfg->nominal_mhz
+                   : 2500ull;
       if (cfg->family >= 0x1Au) {
-        uint64_t fid = mhz / 5ull;
+        uint64_t fid = (mhz + 2ull) / 5ull;
         if (fid < 1ull)
           fid = 1ull;
         if (fid > 0xFFFull)
@@ -1773,12 +1781,27 @@ static bool handle_amd_msr_pure(const MimeMsrVmConfig *cfg,
         *data = (1ull << 63) | fid;
       }
       else if (cfg->family >= 0x17u) {
-        uint64_t fid = mhz / 25ull;
-        if (fid < 16ull)
-          fid = 16ull;
-        if (fid > 255ull)
-          fid = 255ull;
-        *data = (1ull << 63) | (8ull << 8) | fid;
+        uint64_t best_fid = 16ull;
+        uint64_t best_did = 8ull;
+        uint64_t best_err = ~0ull;
+        for (uint64_t did = 8ull; did <= 16ull; did++) {
+          uint64_t fid = (mhz * did + 100ull) / 200ull;
+          if (fid < 16ull)
+            fid = 16ull;
+          if (fid > 255ull)
+            fid = 255ull;
+          uint64_t actual = (200ull * fid) / did;
+          uint64_t err = actual >= mhz ? actual - mhz : mhz - actual;
+          if (err < best_err) {
+            best_err = err;
+            best_fid = fid;
+            best_did = did;
+            if (!err)
+              break;
+          }
+        }
+        *data = (1ull << 63) | ((best_did & 0x3Full) << 8) |
+                (best_fid & 0xFFull);
       }
       else {
         uint64_t fid = mhz >= 1600ull ? (mhz / 100ull) - 16ull : 0ull;
@@ -1963,7 +1986,7 @@ bool mime_msr_access_pure(const MimeMsrVmConfig *cfg, bool hv_vbs_active,
       *data = cfg->platform_info;
       return true;
     case 0xE1u:
-      if (!is_intel_like || !cfg->intel_waitpkg)
+      if (!cfg->intel_waitpkg)
         return false;
       if (is_write) {
         if (val & 0xFFFFFFFF00000002ull)
@@ -2379,10 +2402,12 @@ bool mime_msr_access_pure(const MimeMsrVmConfig *cfg, bool hv_vbs_active,
       case 0x771u: {
         if (is_write)
           return false;
-        uint64_t nom_r = cfg->nominal_mhz ? (cfg->nominal_mhz + 50u) / 100u
-                                          : 24u;
-        if (nom_r < 8ull)
+        uint64_t eff_mhz = cfg->scaled_mhz ? cfg->scaled_mhz : cfg->nominal_mhz;
+        uint64_t nom_r = eff_mhz ? (eff_mhz + 50u) / 100u : 24u;
+        if (!cfg->scaled_mhz && nom_r < 8ull)
           nom_r = 8ull;
+        else if (nom_r < 1ull)
+          nom_r = 1ull;
         if (nom_r > 255ull)
           nom_r = 255ull;
         uint8_t hmin = cfg->hwp_min_perf ? cfg->hwp_min_perf : 8u;
@@ -3275,12 +3300,35 @@ bool mime_msr_init_vcpu(MimeVcpu *vcpu, const struct kvm_cpuid2 *cpuid)
             (ecam_base & ~0xFFFFFull) | ((uint64_t)bus_range << 2) | 1ull;
       }
     }
+    if (__atomic_load_n(&vm->tsc_scaled, __ATOMIC_ACQUIRE)) {
+      uint64_t scaled_hz = __atomic_load_n(&vm->tsc_hz, __ATOMIC_ACQUIRE);
+      if (!scaled_hz && vm->tsc_target_khz)
+        scaled_hz = (uint64_t)vm->tsc_target_khz * 1000ull;
+      uint64_t tsc_mhz = scaled_hz / 1000000ull;
+      if (tsc_mhz) {
+        cfg->scaled_mhz = tsc_mhz;
+        if (cfg->vendor == MIME_CPU_VENDOR_INTEL) {
+          uint64_t ratio = (tsc_mhz + 50ull) / 100ull;
+          if (ratio < 1ull)
+            ratio = 1ull;
+          if (ratio > 0xFFull)
+            ratio = 0xFFull;
+          cfg->platform_info = (cfg->platform_info & ~0xFF00ull) | (ratio << 8);
+          uint64_t eff = (cfg->platform_info >> 40) & 0xFFull;
+          if (eff > ratio) {
+            cfg->platform_info =
+                (cfg->platform_info & ~(0xFFull << 40)) | (ratio << 40);
+          }
+        }
+      }
+    }
     cfg->vcpu0_probed = true;
   }
   pthread_mutex_unlock(&vm->lock);
 
   mime_msr_init_vcpu_state_pure(cfg, st);
-  st->tsc_offset_zero = same_tsc;
+  st->tsc_offset_zero =
+      same_tsc && !__atomic_load_n(&vm->tsc_scaled, __ATOMIC_ACQUIRE);
   if (cpuid && mime_cpu_vendor_is_intel_like(cfg->vendor)) {
     const struct kvm_cpuid_entry2 *ea = cpuid_find(cpuid, 0xAu, 0u);
     if (ea && (ea->eax & 0xFFu) > 0u && ((ea->eax >> 8) & 0xFFu) > 0u) {
@@ -3342,7 +3390,10 @@ bool mime_msr_init_vcpu(MimeVcpu *vcpu, const struct kvm_cpuid2 *cpuid)
   st->aperf_last_cpu_ns = monotonic_ns(CLOCK_THREAD_CPUTIME_ID);
 
   uint64_t base_khz = 0;
-  if (!__atomic_load_n(&vm->tsc_scaled, __ATOMIC_ACQUIRE)) {
+  if (__atomic_load_n(&vm->tsc_scaled, __ATOMIC_ACQUIRE)) {
+    base_khz = __atomic_load_n(&vm->host_tsc_hz, __ATOMIC_ACQUIRE) / 1000ull;
+  }
+  else {
     base_khz = __atomic_load_n(&vm->tsc_hz, __ATOMIC_RELAXED) / 1000ull;
 #ifdef KVM_GET_TSC_KHZ
     if (!base_khz) {
@@ -3515,6 +3566,9 @@ static bool msr_probe_call_site(MimeVm *vm, uint64_t cr3, uint64_t rip,
   return false;
 }
 
+#define BRANCH_STACK_SLOTS 128u
+#define BRANCH_NEAR_SLOTS 32u
+
 static bool sync_read_branch(void *ctx, uint64_t *from_out, uint64_t *to_out)
 {
   MimeVcpu *vcpu = ctx;
@@ -3551,33 +3605,43 @@ static bool sync_read_branch(void *ctx, uint64_t *from_out, uint64_t *to_out)
   uint64_t best_from = 0;
   uint64_t best_to = 0;
 
-  uint64_t stack[32] = {};
-  size_t avail = MIME_PAGE_SIZE - (size_t)(rsp & (MIME_PAGE_SIZE - 1u));
-  size_t slots = avail / sizeof(uint64_t);
-  if (slots > 32u)
-    slots = 32u;
-  if (slots && msr_guest_read(vm, cr3, rsp, (uint8_t *)stack,
-                              slots * sizeof(uint64_t))) {
-    for (size_t k = 0; k < slots; k++) {
-      uint64_t f = 0;
-      uint64_t t = 0;
-      bool exact = false;
-      if (msr_probe_call_site(vm, cr3, rip, stack[k], vbits, is_kern, k == 0,
-                              &f, &t, &exact)) {
-        if (exact) {
-          *from_out = f;
-          *to_out = t;
-          return true;
-        }
-        if (!best_from) {
-          best_from = f;
-          best_to = t;
-        }
+  uint64_t stack[BRANCH_STACK_SLOTS] = {};
+  size_t got = 0;
+  /* the pages past the first may end the stack. */
+  while (got < sizeof(stack)) {
+    uint64_t va = rsp + got;
+    size_t chunk = MIME_PAGE_SIZE - (size_t)(va & (MIME_PAGE_SIZE - 1u));
+    if (chunk > sizeof(stack) - got)
+      chunk = sizeof(stack) - got;
+    if (!msr_guest_read(vm, cr3, va, (uint8_t *)stack + got, chunk))
+      break;
+    got += chunk;
+  }
+  size_t slots = got / sizeof(uint64_t);
+  size_t best_slot = BRANCH_STACK_SLOTS;
+  for (size_t k = 0; k < slots; k++) {
+    if (k == BRANCH_NEAR_SLOTS && best_from)
+      break;
+    uint64_t f = 0;
+    uint64_t t = 0;
+    bool exact = false;
+    if (msr_probe_call_site(vm, cr3, rip, stack[k], vbits, is_kern, k == 0,
+                            &f, &t, &exact)) {
+      if (exact) {
+        *from_out = f;
+        *to_out = t;
+        return true;
+      }
+      if (!best_from) {
+        best_from = f;
+        best_to = t;
+        best_slot = k;
       }
     }
   }
-  if (!best_from && rbp && (rbp & 7ull) == 0ull && rbp != rsp &&
-      mime_msr_is_canonical(rbp + 8ull, vbits)) {
+  /* a frame pointer is worth more than an inexact call site far up. */
+  if (best_slot >= BRANCH_NEAR_SLOTS && rbp && (rbp & 7ull) == 0ull &&
+      rbp != rsp && mime_msr_is_canonical(rbp + 8ull, vbits)) {
     uint64_t ret_va = 0;
     uint64_t f = 0;
     uint64_t t = 0;

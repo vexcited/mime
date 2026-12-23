@@ -828,18 +828,43 @@ void mime_host_tpm_wbcl(uint8_t *ram, uint64_t ram_base, MimeBootInfo *boot)
   }
 }
 
+#define SECURE_BOOT_VARIABLE \
+  "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+
 static bool read_efivar_u8(const char *path, uint8_t *out)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-        return false;
-    uint8_t buf[5];
-    ssize_t n = read(fd, buf, sizeof(buf));
-    close(fd);
-    if (n < 5)
-        return false;
-    *out = buf[4];
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return false;
+  uint8_t buf[5];
+  ssize_t n = read(fd, buf, sizeof(buf));
+  int error = n < 0 ? errno : EIO;
+  close(fd);
+  if (n < (ssize_t)sizeof(buf)) {
+    errno = error;
+    return false;
+  }
+  *out = buf[4];
+  return true;
+}
+
+static bool read_secure_boot(uint8_t *out)
+{
+  static bool warned;
+  if (read_efivar_u8(SECURE_BOOT_VARIABLE, out))
     return true;
+  if (errno == EACCES && !warned) {
+    warned = true;
+    mime_warn("cannot read %s: %s, the host's Secure Boot counts as off",
+              SECURE_BOOT_VARIABLE, strerror(EACCES));
+  }
+  return false;
+}
+
+static bool secure_boot_forced(void)
+{
+  const char *env = getenv("MIME_SECURE_BOOT");
+  return env && strcmp(env, "1") == 0;
 }
 
 void mime_host_uefi_state(MimeBootInfo *boot)
@@ -857,8 +882,7 @@ void mime_host_uefi_state(MimeBootInfo *boot)
       uint8_t bit;
     } vars[5] = {
       {
-        "/sys/firmware/efi/efivars/"
-        "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c",
+        SECURE_BOOT_VARIABLE,
         1u << 0,
       },
       {
@@ -891,11 +915,22 @@ void mime_host_uefi_state(MimeBootInfo *boot)
     };
     for (int i = 0; i < 5; i++) {
       uint8_t v = 0;
-      if (read_efivar_u8(vars[i].path, &v)) {
+      if (i == 0 ? read_secure_boot(&v) : read_efivar_u8(vars[i].path, &v)) {
         *dst[i] = v;
         boot->sb_flags |= vars[i].bit;
       }
     }
+    /* firmware enforces Secure Boot in neither setup nor audit mode. */
+    if (!boot->sb_enabled && secure_boot_forced()) {
+      boot->sb_enabled = 1;
+      boot->sb_setup_mode = 0;
+      boot->sb_audit_mode = 0;
+      boot->sb_flags |= vars[0].bit | vars[1].bit;
+      mime_warn("MIME_SECURE_BOOT=1: Secure Boot is on for the guest alone");
+    }
+  }
+  else if (secure_boot_forced()) {
+    mime_warn("MIME_SECURE_BOOT=1 is ignored, the host has no UEFI firmware");
   }
     /* host IOMMU presence from /sys/class/iommu. */
     boot->host_iommu = 0;
@@ -1962,6 +1997,13 @@ static void brand_leaves(void)
     }
 }
 
+static void host_leaf(uint32_t host_cpu, uint32_t leaf)
+{
+  uint32_t host[4];
+  host_cpuid_pinned(host_cpu, leaf, 0, host);
+  set_leaf(leaf, 0, false, host[0], host[1], host[2], host[3]);
+}
+
 /*
  * the host's processor as kvm runs it for a guest: its vendor, family, model, brand and the features kvm passes. the
  * leaves kvm empties or fills its own way answer as the host answers them, and no hypervisor is told.
@@ -1991,8 +2033,10 @@ static bool host_has_iommu(void)
   return found;
 }
 
-static bool host_tpm_rw_accessible(void)
+static bool host_tpm_rw_accessible(const MimeVm *vm)
 {
+  if (vm->tpm_fd >= 0)
+    return true;
   static const char *const paths[] = {"/dev/tpmrm0", "/dev/tpm0"};
   for (size_t i = 0; i < 2; i++) {
     int fd = open(paths[i], O_RDWR | O_CLOEXEC);
@@ -2009,14 +2053,12 @@ static void detect_host_vbs_policy(MimeVm *vm)
   mime_hv_init(vm);
   bool has_uefi = access("/sys/firmware/efi", F_OK) == 0;
   uint8_t sb = 0;
-  static const char *sb_path =
-      "/sys/firmware/efi/efivars/"
-      "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
-  bool has_sb = has_uefi && read_efivar_u8(sb_path, &sb) && sb == 1u;
+  bool has_sb = has_uefi && ((read_secure_boot(&sb) && sb == 1u) ||
+                             secure_boot_forced());
   uint64_t tpm_ver = 0;
   bool has_tpm2 =
       read_sysfs_u64("/sys/class/tpm/tpm0/tpm_version_major", 10, &tpm_ver) &&
-      tpm_ver >= 2u && host_tpm_rw_accessible();
+      tpm_ver >= 2u && host_tpm_rw_accessible(vm);
   vm->hv_host_iommu = host_has_iommu();
   bool has_slat = true;
   if (access("/sys/module/kvm_amd/parameters/npt", F_OK) == 0)
@@ -2380,10 +2422,8 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
         e->edx |= (1u << 28);
       else
         e->edx &= ~(1u << 28);
-      if (g_mwait_enabled && (host[2] & (1u << 3)))
-        e->ecx |= (1u << 3);
-      else
-        e->ecx &= ~(1u << 3);
+      /* Hyper-V hides MONITOR/MWAIT since CPUID VM exits disarm the monitor. */
+      e->ecx &= ~(1u << 3);
       if (g_emulate_intel_pmu && vendor_is_intel() &&
           (host[2] & (1u << 15)))
         e->ecx |= (1u << 15);
@@ -2421,6 +2461,8 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
       host_cpuid_pinned(cpu0, 7, e->index, host);
       if (e->index == 0)
         e->eax = host[0] < e->eax ? host[0] : e->eax;
+      else
+        e->eax &= host[0];
       e->ebx &= host[1];
       e->ecx &= host[2];
       e->edx &= host[3];
@@ -2475,19 +2517,10 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
       e->edx &= host[3];
     }
     if (e->function == 5u) {
-      if (g_mwait_enabled) {
-        host_cpuid(5, 0, host);
-        e->eax = host[0];
-        e->ebx = host[1];
-        e->ecx = host[2];
-        e->edx = host[3];
-      }
-      else {
-        e->eax = 0;
-        e->ebx = 0;
-        e->ecx = 0;
-        e->edx = 0;
-      }
+      e->eax = 0;
+      e->ebx = 0;
+      e->ecx = 0;
+      e->edx = 0;
     }
     if (e->function == 0x80000007u) {
       host_cpuid(0x80000007u, 0, host);
@@ -2593,7 +2626,15 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
       set_leaf(0xB, s, true, 0, 0, s, 0);
   }
 
+  uint32_t max_ext[4] = {};
+  host_cpuid_pinned(cpu0, 0x80000000u, 0, max_ext);
+  if ((vendor_is_intel_like() || vendor_is_amd_like()) &&
+      max_ext[0] >= 0x80000006u)
+    host_leaf(cpu0, 0x80000006u);
+
   if (vendor_is_intel_like()) {
+    if (vendor_is_intel() && max_std[0] >= 2u)
+      host_leaf(cpu0, 2u);
     if (g_emulate_intel_pmu && max_std[0] >= 0xAu) {
       host_cpuid_pinned(cpu0, 0xAu, 0, host);
       sanitize_intel_pmu_cpuid(host);
@@ -2671,8 +2712,11 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
     }
   }
   else if (vendor_is_amd_like()) {
-    uint32_t max_ext[4] = {};
-    host_cpuid(0x80000000u, 0, max_ext);
+    static const uint32_t leaves[] = {0x80000005u, 0x80000019u, 0x8000001Au};
+    for (size_t i = 0; i < sizeof(leaves) / sizeof(leaves[0]); i++) {
+      if (max_ext[0] >= leaves[i])
+        host_leaf(cpu0, leaves[i]);
+    }
     if (max_ext[0] >= 0x8000001Du) {
       for (uint32_t sub = 0; sub < 16u; sub++) {
         host_cpuid_pinned(cpu0, 0x8000001Du, sub, host);
@@ -3003,10 +3047,12 @@ static uint64_t compute_pci_mmio_floor(const MimePaths *paths)
   return floor;
 }
 
-bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
+bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size,
+                    int tpm_fd)
 {
     memset(vm, 0, sizeof(*vm));
     vm->paths = paths;
+    vm->tpm_fd = tpm_fd;
     uint64_t phys_ram = ram_size;
     /*
      * guest frames are anonymous MAP_NORESERVE memory swapped by the host, so size the slot to hold physical RAM plus
@@ -3148,14 +3194,15 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
 #if defined(KVM_CAP_TSC_CONTROL) && defined(KVM_SET_TSC_KHZ)
     if (ioctl(vm->vm_fd, KVM_CHECK_EXTENSION, KVM_CAP_TSC_CONTROL) > 0) {
       const char *env_tsc = getenv("MIME_TSC_KHZ");
-      if (!env_tsc || strcmp(env_tsc, "native") != 0) {
-        uint32_t target = 900000u;
-        if (env_tsc && *env_tsc) {
-          unsigned long parsed = strtoul(env_tsc, nullptr, 10);
-          if (parsed >= 500000ul && parsed <= 10000000ul)
-            target = (uint32_t)parsed;
-        }
-        vm->tsc_target_khz = target;
+      if (env_tsc && *env_tsc && strcmp(env_tsc, "native") != 0 &&
+          strcmp(env_tsc, "0") != 0) {
+        char *end = nullptr;
+        unsigned long parsed = strtoul(env_tsc, &end, 10);
+        if (!*end && parsed >= 500000ul && parsed <= 10000000ul)
+          vm->tsc_target_khz = (uint32_t)parsed;
+        else
+          mime_warn("MIME_TSC_KHZ=%s is not 500000 to 10000000, ignored",
+                    env_tsc);
       }
     }
 #endif
@@ -3172,7 +3219,7 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
                           kvm_has_pmu, g_emulate_intel_pmu, g_intel_vmx,
                           g_intel_waitpkg, g_intel_arch_lbr,
                           g_emulate_intel_arch_lbr, g_host_svm_enabled,
-                          g_mwait_enabled)) {
+                          false)) {
       mime_warn("x86 msr subsystem initialization failed");
     }
     g_apic_hz = 1000000000ull;
@@ -3969,6 +4016,59 @@ static void set_segment(struct kvm_segment *s, uint16_t selector, uint8_t type, 
     s->db = !code;
 }
 
+#if defined(KVM_SET_TSC_KHZ) && defined(KVM_GET_TSC_KHZ)
+/* the first vcpu decides for all: the machine has one counter frequency. */
+static bool scale_vcpu_tsc(MimeVcpu *vcpu, int host_khz)
+{
+  MimeVm *vm = vcpu->vm;
+  bool ok = true;
+  pthread_mutex_lock(&vm->lock);
+  uint32_t target = vm->tsc_target_khz;
+  if (target) {
+    bool set = host_khz > 0 && (uint32_t)host_khz > target &&
+               ioctl(vcpu->fd, KVM_SET_TSC_KHZ, (unsigned long)target) == 0;
+    if (vm->tsc_scaled) {
+      ok = set;
+      if (!ok)
+        mime_error("vcpu %u cannot run its counter at %u kHz", vcpu->index,
+                   target);
+    }
+    else if (set) {
+      __atomic_store_n(&vm->tsc_hz, (uint64_t)target * 1000ull,
+                       __ATOMIC_RELEASE);
+      __atomic_store_n(&vm->tsc_scaled, true, __ATOMIC_RELEASE);
+    }
+    else {
+      vm->tsc_target_khz = 0;
+      mime_warn("the counter stays at %d kHz, KVM cannot slow it to %u kHz",
+                host_khz, target);
+    }
+  }
+  pthread_mutex_unlock(&vm->lock);
+  return ok;
+}
+#endif
+
+/* leaf 0x15 may leave the crystal out, which then is one of a few. */
+static uint64_t tsc_crystal_hz(const MimeVm *vm,
+                               const struct kvm_cpuid_entry2 *e)
+{
+  static const uint32_t known[] = {19200000u, 24000000u, 25000000u, 38400000u};
+  if (e->ecx)
+    return e->ecx;
+  uint64_t host_hz = __atomic_load_n(&vm->host_tsc_hz, __ATOMIC_ACQUIRE);
+  if (!host_hz)
+    host_hz = vm->msr_cfg.nominal_mhz * 1000000ull;
+  uint64_t hz = (uint64_t)((__uint128_t)host_hz * e->eax / e->ebx);
+  for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+    uint64_t diff = hz > known[i] ? hz - known[i] : known[i] - hz;
+    if (diff < known[i] / 100u)
+      return known[i];
+  }
+  hz -= hz % 1000ull;
+  return hz ? hz : 24000000ull;
+}
+
 static bool setup_vcpu(MimeVcpu *vcpu)
 {
     MimeVm *vm = vcpu->vm;
@@ -4014,6 +4114,14 @@ static bool setup_vcpu(MimeVcpu *vcpu)
           e->ecx = h4[2];
           e->edx = h4[3];
         }
+      }
+      if (e->function == 0x80000005u || e->function == 0x80000006u) {
+        uint32_t legacy[4] = {};
+        host_cpuid_pinned(vcpu->host_cpu, e->function, 0, legacy);
+        e->eax = legacy[0];
+        e->ebx = legacy[1];
+        e->ecx = legacy[2];
+        e->edx = legacy[3];
       }
       if (vendor_is_intel_like() && e->function == 0xAu) {
         if (g_emulate_intel_pmu) {
@@ -4138,28 +4246,54 @@ static bool setup_vcpu(MimeVcpu *vcpu)
       }
     }
 #if defined(KVM_SET_TSC_KHZ) && defined(KVM_GET_TSC_KHZ)
-    if (vm->tsc_target_khz) {
-      int cur_khz = ioctl(vcpu->fd, KVM_GET_TSC_KHZ, 0);
-      if (cur_khz > 0 && (uint32_t)cur_khz > vm->tsc_target_khz &&
-          ioctl(vcpu->fd, KVM_SET_TSC_KHZ, (unsigned long)vm->tsc_target_khz) == 0) {
-        __atomic_store_n(&vm->tsc_scaled, true, __ATOMIC_RELEASE);
-      }
+    int cur_khz = ioctl(vcpu->fd, KVM_GET_TSC_KHZ, 0);
+    if (cur_khz > 0) {
+      uint64_t host_hz = (uint64_t)cur_khz * 1000ull;
+      uint64_t zero = 0;
+      __atomic_compare_exchange_n(&vm->host_tsc_hz, &zero, host_hz, false,
+                                  __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+    }
+    if (!scale_vcpu_tsc(vcpu, cur_khz)) {
+      free(cpuid);
+      return false;
     }
 #endif
-    if (__atomic_load_n(&vm->tsc_scaled, __ATOMIC_ACQUIRE) &&
-        vm->tsc_target_khz) {
+    if (__atomic_load_n(&vm->tsc_scaled, __ATOMIC_ACQUIRE)) {
+      uint64_t target_hz = (uint64_t)vm->tsc_target_khz * 1000ull;
+      uint32_t target_mhz = vm->tsc_target_khz / 1000u;
+      if (!target_mhz)
+        target_mhz = 1u;
+      if (target_mhz > 0xFFFFu)
+        target_mhz = 0xFFFFu;
       for (uint32_t i = 0; i < cpuid->nent; i++) {
         struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
-        if (e->function == 0x15u && e->index == 0u && e->eax && e->ebx &&
-            e->ecx) {
-          uint64_t crystal_khz = (uint64_t)e->ecx / 1000ull;
-          if (crystal_khz) {
-            e->eax = (uint32_t)crystal_khz;
-            e->ebx = vm->tsc_target_khz;
+        if (e->function == 0x15u && e->index == 0u && e->eax && e->ebx) {
+          uint64_t crystal = tsc_crystal_hz(vm, e);
+          uint64_t a = target_hz;
+          uint64_t b = crystal;
+          while (b) {
+            uint64_t t = a % b;
+            a = b;
+            b = t;
+          }
+          uint64_t num = target_hz / a;
+          uint64_t den = crystal / a;
+          while (num > 0xFFFFFFFFull || den > 0xFFFFFFFFull) {
+            num >>= 1;
+            den >>= 1;
+          }
+          if (num && den) {
+            e->eax = (uint32_t)den;
+            e->ebx = (uint32_t)num;
           }
         }
         else if (e->function == 0x16u && e->index == 0u && e->eax) {
-          e->eax = vm->tsc_target_khz / 1000u;
+          uint32_t orig_max = e->ebx & 0xFFFFu;
+          e->eax = target_mhz;
+          e->ebx = orig_max < target_mhz ? target_mhz : orig_max;
+          uint32_t bus = e->ecx & 0xFFFFu;
+          if (bus > target_mhz)
+            e->ecx = target_mhz < 100u ? target_mhz : 100u;
         }
       }
     }
@@ -5709,6 +5843,29 @@ static bool emulate_shadow_read(MimeVcpu *vcpu, const struct kvm_sregs *sregs,
 
 static bool handle_io(MimeVcpu *vcpu);
 
+static bool guest_translate(MimeVm *vm, uint64_t cr3, uint64_t va, uint64_t *pa);
+
+#if defined(KVM_EXIT_HYPERCALL) || \
+    (defined(KVM_EXIT_XEN) && defined(KVM_EXIT_XEN_HCALL))
+static bool vcpu_rip_in_hv_page(MimeVcpu *vcpu, uint64_t rip)
+{
+  MimeVm *vm = vcpu->vm;
+  uint64_t hv_gpa = __atomic_load_n(&vm->hv_hypercall_gpa, __ATOMIC_ACQUIRE);
+  if (!hv_gpa)
+    return false;
+  uint64_t cr3 = vm->sync_sregs ? vcpu->run->s.regs.sregs.cr3 : 0;
+  if (!cr3) {
+    struct kvm_sregs sr;
+    if (ioctl(vcpu->fd, KVM_GET_SREGS, &sr) != 0)
+      return false;
+    cr3 = sr.cr3;
+  }
+  uint64_t rip_pa = 0;
+  return guest_translate(vm, cr3, rip, &rip_pa) &&
+         (rip_pa & ~0xFFFull) == hv_gpa;
+}
+#endif
+
 #ifdef KVM_EXIT_HYPERCALL
 static bool vcpu_is_cpl0(MimeVcpu *vcpu)
 {
@@ -5733,23 +5890,31 @@ static void handle_hypercall_exit(MimeVcpu *vcpu)
     hv_enabled = (vm->hv_hypercall_msr & 1ull) != 0;
     pthread_mutex_unlock(&vm->hv_lock);
   }
-  if (!vm->hv_vbs_active || !vcpu_is_cpl0(vcpu) || !hv_enabled) {
+  bool allow_hv = vm->hv_vbs_active &&
+                  vcpu_is_cpl0(vcpu) &&
+                  hv_enabled &&
+                  vcpu_rip_in_hv_page(vcpu, vcpu->run->s.regs.regs.rip);
+  if (!allow_hv) {
     uint64_t fallback = vm->hv_vbs_active
       ? (uint64_t)MIME_HV_INVALID_HYPERCALL_CODE
       : (uint64_t)-1000ll;
-    uint64_t saved_rip = vcpu->run->s.regs.regs.rip;
-    uint64_t saved_rax = vcpu->run->s.regs.regs.rax;
-    vcpu->run->hypercall.ret = saved_rax;
+    struct kvm_regs saved_regs = vcpu->run->s.regs.regs;
+    if (saved_regs.rflags & 0x100ull) {
+      vcpu->run->s.regs.regs.rflags &= ~0x100ull;
+      vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+    }
+    vcpu->run->hypercall.ret = saved_regs.rax;
     __atomic_store_n(&vcpu->run->immediate_exit, 1, __ATOMIC_SEQ_CST);
     int r = ioctl(vcpu->fd, KVM_RUN, 0);
     int run_errno = errno;
     __atomic_store_n(&vcpu->run->immediate_exit, 0, __ATOMIC_SEQ_CST);
     if (r < 0 && run_errno != EINTR && run_errno != EAGAIN) {
+      vcpu->run->s.regs.regs = saved_regs;
+      vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
       vcpu->run->hypercall.ret = fallback;
       return;
     }
-    vcpu->run->s.regs.regs.rip = saved_rip;
-    vcpu->run->s.regs.regs.rax = saved_rax;
+    vcpu->run->s.regs.regs = saved_regs;
     vcpu->run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
     if (!inject_exception(vcpu, 6u, false, 0u)) {
       vcpu->run->s.regs.regs.rax = fallback;
@@ -5761,26 +5926,6 @@ static void handle_hypercall_exit(MimeVcpu *vcpu)
   vcpu->run->hypercall.ret = vcpu->run->s.regs.regs.rax;
 }
 #endif
-
-static bool guest_translate(MimeVm *vm, uint64_t cr3, uint64_t va, uint64_t *pa);
-
-static bool vcpu_rip_in_hv_page(MimeVcpu *vcpu, uint64_t rip)
-{
-  MimeVm *vm = vcpu->vm;
-  uint64_t hv_gpa = __atomic_load_n(&vm->hv_hypercall_gpa, __ATOMIC_ACQUIRE);
-  if (!hv_gpa)
-    return false;
-  uint64_t cr3 = vm->sync_sregs ? vcpu->run->s.regs.sregs.cr3 : 0;
-  if (!cr3) {
-    struct kvm_sregs sr;
-    if (ioctl(vcpu->fd, KVM_GET_SREGS, &sr) != 0)
-      return false;
-    cr3 = sr.cr3;
-  }
-  uint64_t rip_pa = 0;
-  return guest_translate(vm, cr3, rip, &rip_pa) &&
-         (rip_pa & ~0xFFFull) == hv_gpa;
-}
 
 #if defined(KVM_EXIT_XEN) && defined(KVM_EXIT_XEN_HCALL)
 static void handle_xen_hcall_exit(MimeVcpu *vcpu)
@@ -6545,26 +6690,82 @@ static void *vcpu_main(void *arg)
     if (vcpu->index == 0) {
         int khz = ioctl(vcpu->fd, KVM_GET_TSC_KHZ, 0);
         vm->tsc_hz = khz > 0 ? (uint64_t)khz * 1000 : 0;
+        if (!__atomic_load_n(&vm->host_tsc_hz, __ATOMIC_ACQUIRE) &&
+            vm->tsc_hz) {
+          __atomic_store_n(&vm->host_tsc_hz, vm->tsc_hz, __ATOMIC_RELEASE);
+        }
         vm->boot->timer_frequency = vm->tsc_hz;
         vm->boot->idle_mwaitx = g_mwaitx;
         struct timespec now;
         clock_gettime(CLOCK_REALTIME, &now);
         vm->boot->boot_filetime = mime_unix_to_filetime(now);
+        struct timespec mono_now;
         uint64_t boot_tsc = 0;
+        uint64_t host_boot_tsc = 0;
         bool got_boot_tsc = false;
-        if (__atomic_load_n(&vm->tsc_scaled, __ATOMIC_ACQUIRE)) {
+        bool scaled = __atomic_load_n(&vm->tsc_scaled, __ATOMIC_ACQUIRE);
+        if (scaled) {
           alignas(struct kvm_msrs) uint8_t tbuf[sizeof(struct kvm_msrs) +
                                                 sizeof(struct kvm_msr_entry)];
           memset(tbuf, 0, sizeof(tbuf));
           struct kvm_msrs *tmsr = (struct kvm_msrs *)tbuf;
           tmsr->nmsrs = 1;
           tmsr->entries[0].index = 0x10u;
+          host_boot_tsc = __rdtsc();
           if (ioctl(vcpu->fd, KVM_GET_MSRS, tmsr) == 1) {
             boot_tsc = tmsr->entries[0].data;
             got_boot_tsc = true;
+            /* KVM sampled the guest counter inside the ioctl. */
+            host_boot_tsc += (__rdtsc() - host_boot_tsc) / 2ull;
+          }
+          clock_gettime(CLOCK_MONOTONIC, &mono_now);
+        }
+        else {
+          host_boot_tsc = __rdtsc();
+          clock_gettime(CLOCK_MONOTONIC, &mono_now);
+        }
+        vm->hv_boot_host_tsc = host_boot_tsc;
+        vm->hv_boot_ns = (uint64_t)mono_now.tv_sec * 1000000000ull +
+                         (uint64_t)mono_now.tv_nsec;
+        vm->boot->boot_counter = got_boot_tsc ? boot_tsc : host_boot_tsc;
+        if (scaled && vm->tsc_hz) {
+          uint64_t mhz64 = vm->tsc_hz / 1000000ull;
+          uint16_t speed_mhz = mhz64 > 0xFFFFull ? 0xFFFFu : (uint16_t)mhz64;
+          if (speed_mhz) {
+            if (vm->boot->firmware_size >= sizeof(MimeFirmware)) {
+              uint8_t *fw_ram = vm->ram + MIME_LAYOUT_FIRMWARE;
+              MimeFirmware *fw = (MimeFirmware *)fw_ram;
+              if (fw->magic == MIME_FIRMWARE_MAGIC &&
+                  fw->smbios_length > sizeof(MimeFirmwareSmbios) &&
+                  (uint64_t)fw->smbios_offset + fw->smbios_length <=
+                      vm->boot->firmware_size) {
+                MimeFirmwareSmbios *sh =
+                    (MimeFirmwareSmbios *)(fw_ram + fw->smbios_offset);
+                uint32_t dlen =
+                    fw->smbios_length - (uint32_t)sizeof(MimeFirmwareSmbios);
+                if (sh->length && sh->length < dlen)
+                  dlen = sh->length;
+                mime_firmware_patch_smbios_speed(
+                    fw_ram + fw->smbios_offset + sizeof(MimeFirmwareSmbios),
+                    dlen, speed_mhz);
+              }
+            }
+            if (vm->acpi_smbios_phys && vm->acpi_smbios_size) {
+              uint8_t *dmi = mime_vm_phys(vm, vm->acpi_smbios_phys,
+                                          vm->acpi_smbios_size);
+              if (dmi) {
+                mime_firmware_patch_smbios_speed(dmi, vm->acpi_smbios_size,
+                                                 speed_mhz);
+              }
+            }
+            if (vm->bios_rom_ready && vm->acpi_smbios_phys > 0xFFFFFFFFull &&
+                vm->acpi_smbios_size && vm->acpi_smbios_size <= 0xE000u) {
+              mime_firmware_patch_smbios_speed(vm->bios_rom + 0x11000u,
+                                               vm->acpi_smbios_size,
+                                               speed_mhz);
+            }
           }
         }
-        vm->boot->boot_counter = got_boot_tsc ? boot_tsc : __rdtsc();
     }
     /* the boot CPU waits for all vCPUs to exist; secondary CPUs wait for the guest to start them. */
     pthread_mutex_lock(&vm->lock);

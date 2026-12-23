@@ -490,7 +490,7 @@ void HvlQueryVsmProtectionInfo(UCHAR out[4])
   ULONG leaves[7][4] = {};
   BOOLEAN have = KiQueryHypervisorLeaves(leaves, 7);
   BOOLEAN dma = have && (leaves[6][0] & 0x80u) != 0;
-  out[0] = (HvlpFlags & 2u) ? (UCHAR)dma : 0;
+  out[0] = dma || (HalBootInfo && HalBootInfo->host_iommu);
   out[1] = (UCHAR)dma;
   out[2] = (HvlpFlags & 0x00020000u) != 0;
   out[3] = (HvlpFlags & 0x01000000u) != 0;

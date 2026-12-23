@@ -9,6 +9,12 @@ MimeSharedPage *HalSharedPage;
 ULONG64 KiPhysmapBase = MIME_KVA_PHYSMAP;
 ULONG64 KiApicEoiVa = MIME_KVA_PHYSMAP + 0xFEE000B0ull;
 ULONG64 HalBootInfoPhys;
+#ifdef __x86_64__
+ULONG64 KiRomMapBase;
+ULONG64 KiWindowMapBase;
+static ULONG64 g_rom_map_phys;
+static ULONG64 g_rom_map_size;
+#endif
 
 static char g_log_buffer[1024];
 static ULONG64 g_freq;
@@ -42,6 +48,18 @@ PKEVENT NTAPI HalMimeGetGpuEvent(void)
 
 void *HalPhysmap(ULONG64 pa)
 {
+#ifdef __x86_64__
+  if (__builtin_expect(KiWindowMapBase && pa >= MIME_WINDOW_BASE &&
+                         pa - MIME_WINDOW_BASE < MIME_WINDOW_SIZE,
+                       0)) {
+    return (void *)(KiWindowMapBase + (pa - MIME_WINDOW_BASE));
+  }
+  if (__builtin_expect(KiRomMapBase && pa >= g_rom_map_phys &&
+                         pa - g_rom_map_phys < g_rom_map_size,
+                       0)) {
+    return (void *)(KiRomMapBase + (pa - g_rom_map_phys));
+  }
+#endif
   return (void *)(KiPhysmapBase + pa);
 }
 
@@ -81,6 +99,16 @@ ULONG64 HalHnsToCounter(ULONG64 hns)
 }
 
 static const MimeRomHeader *g_rom;
+
+#ifdef __x86_64__
+void HalSetRomView(PVOID va, ULONG64 phys, ULONG64 size)
+{
+  g_rom_map_phys = phys;
+  g_rom_map_size = size;
+  __atomic_store_n(&KiRomMapBase, (ULONG64)(ULONG_PTR)va, __ATOMIC_RELEASE);
+  g_rom = (const MimeRomHeader *)va;
+}
+#endif
 
 static WCHAR fold(WCHAR c)
 {
