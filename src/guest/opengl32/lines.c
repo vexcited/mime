@@ -289,6 +289,7 @@ void gl_lines_draw(GlContext *ctx, GLenum mode, const GlFfVertex *vertices, uint
         gl_draw_vertices(ctx, GL_TRIANGLES, out.vertices, out.count, 7);
         f->shade_model = shade;
         f->window_draw = FALSE;
+        f->dirty = TRUE;
     }
     gl_free(out.vertices);
 }
