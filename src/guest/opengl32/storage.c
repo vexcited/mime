@@ -38,11 +38,6 @@ static BOOL multisample_target(GLenum target)
     return target == GL_RENDERBUFFER || target == GL_TEXTURE_2D_MULTISAMPLE;
 }
 
-static BOOL color_renderable(uint32_t format)
-{
-    return format && !gl_format_is_depth(format) && !gl_format_has_stencil(format);
-}
-
 static BOOL known_target(GLenum target)
 {
     switch (target) {
@@ -100,16 +95,22 @@ GLAPI void APIENTRY glGetInternalformati64v(GLenum target, GLenum internal, GLen
         v[0] = supported ? internal : GL_NONE;
         break;
     case GL_INTERNALFORMAT_RED_SIZE:
+        v[0] = supported ? gl_format_size(internal, GL_TEXTURE_RED_SIZE) : 0;
+        break;
     case GL_INTERNALFORMAT_GREEN_SIZE:
+        v[0] = supported ? gl_format_size(internal, GL_TEXTURE_GREEN_SIZE) : 0;
+        break;
     case GL_INTERNALFORMAT_BLUE_SIZE:
+        v[0] = supported ? gl_format_size(internal, GL_TEXTURE_BLUE_SIZE) : 0;
+        break;
     case GL_INTERNALFORMAT_ALPHA_SIZE:
-        v[0] = supported && color_renderable(format) ? gl_format_bytes(format) * 8 / (format == 70 || format == 71 || format == 80 ? 4 : 1) : 0;
+        v[0] = supported ? gl_format_size(internal, GL_TEXTURE_ALPHA_SIZE) : 0;
         break;
     case GL_INTERNALFORMAT_DEPTH_SIZE:
-        v[0] = supported && gl_format_is_depth(format) ? 32 : 0;
+        v[0] = supported ? gl_format_size(internal, GL_TEXTURE_DEPTH_SIZE) : 0;
         break;
     case GL_INTERNALFORMAT_STENCIL_SIZE:
-        v[0] = supported && gl_format_has_stencil(format) ? 8 : 0;
+        v[0] = supported ? gl_format_size(internal, GL_TEXTURE_STENCIL_SIZE) : 0;
         break;
     case GL_COLOR_RENDERABLE:
     case GL_FRAMEBUFFER_RENDERABLE:

@@ -1388,7 +1388,7 @@ GLAPI void APIENTRY glGetTexLevelParameteriv(GLenum target, GLint level, GLenum 
         *params = (GLint)t->samples;
         break;
     default:
-        *params = defined ? 8 : 0;
+        *params = defined ? gl_format_size(t->internal_format, pname) : 0;
         break;
     }
 }

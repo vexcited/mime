@@ -161,8 +161,26 @@ GLAPI void APIENTRY glGetRenderbufferParameteriv(GLenum target, GLenum pname, GL
     case GL_RENDERBUFFER_SAMPLES:
         *params = r->samples > 1 ? (GLint)r->samples : 0;
         break;
+    case GL_RENDERBUFFER_RED_SIZE:
+        *params = gl_format_size(r->internal_format, GL_TEXTURE_RED_SIZE);
+        break;
+    case GL_RENDERBUFFER_GREEN_SIZE:
+        *params = gl_format_size(r->internal_format, GL_TEXTURE_GREEN_SIZE);
+        break;
+    case GL_RENDERBUFFER_BLUE_SIZE:
+        *params = gl_format_size(r->internal_format, GL_TEXTURE_BLUE_SIZE);
+        break;
+    case GL_RENDERBUFFER_ALPHA_SIZE:
+        *params = gl_format_size(r->internal_format, GL_TEXTURE_ALPHA_SIZE);
+        break;
+    case GL_RENDERBUFFER_DEPTH_SIZE:
+        *params = gl_format_size(r->internal_format, GL_TEXTURE_DEPTH_SIZE);
+        break;
+    case GL_RENDERBUFFER_STENCIL_SIZE:
+        *params = gl_format_size(r->internal_format, GL_TEXTURE_STENCIL_SIZE);
+        break;
     default:
-        *params = 8;
+        gl_error(ctx, GL_INVALID_ENUM);
         break;
     }
 }
@@ -450,6 +468,40 @@ GLAPI GLenum APIENTRY glCheckFramebufferStatus(GLenum target)
     return t.valid ? GL_FRAMEBUFFER_COMPLETE : GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
 }
 
+static GLint component(GLenum format, GLenum point, GLenum pname)
+{
+  switch (pname) {
+    case GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE:
+      return gl_format_size(format, GL_TEXTURE_RED_SIZE);
+    case GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE:
+      return gl_format_size(format, GL_TEXTURE_GREEN_SIZE);
+    case GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE:
+      return gl_format_size(format, GL_TEXTURE_BLUE_SIZE);
+    case GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE:
+      return gl_format_size(format, GL_TEXTURE_ALPHA_SIZE);
+    case GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE:
+      return gl_format_size(format, GL_TEXTURE_DEPTH_SIZE);
+    case GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE:
+      return gl_format_size(format, GL_TEXTURE_STENCIL_SIZE);
+    default:
+      if (point == GL_STENCIL_ATTACHMENT)
+        return GL_UNSIGNED_INT;
+      return gl_format_size(format, point == GL_DEPTH_ATTACHMENT ?
+                                      GL_TEXTURE_DEPTH_TYPE :
+                                      GL_TEXTURE_RED_TYPE);
+  }
+}
+
+static GLenum attachment_format(GlContext *ctx, const GlAttachment *a)
+{
+  if (a->type == ATTACH_TEXTURE) {
+    GlTexture *t = gl_texture(ctx, a->name);
+    return t ? t->internal_format : 0;
+  }
+  GlRenderbuffer *r = gl_renderbuffer(ctx, a->name);
+  return r ? r->internal_format : 0;
+}
+
 GLAPI void APIENTRY glGetFramebufferAttachmentParameteriv(GLenum target, GLenum point, GLenum pname, GLint *params)
 {
     GL_CONTEXT_OR_RETURN();
@@ -505,8 +557,17 @@ GLAPI void APIENTRY glGetFramebufferAttachmentParameteriv(GLenum target, GLenum 
     case GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING:
         *params = GL_LINEAR;
         break;
+    case GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE:
+    case GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE:
+    case GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE:
+    case GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE:
+    case GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE:
+    case GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE:
+    case GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE:
+        *params = a->type ? component(attachment_format(ctx, a), point, pname) : 0;
+        break;
     default:
-        *params = a->type ? 8 : 0;
+        *params = 0;
         break;
     }
 }

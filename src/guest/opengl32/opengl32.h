@@ -1001,6 +1001,12 @@ GLenum gl_pixel_transfer_error(uint32_t mtl_format, GLenum format, GLenum type);
 void gl_unpack_row(uint32_t dst_format, uint8_t *dst, GLenum format, GLenum type, const uint8_t *src, uint32_t width,
                    BOOL alpha);
 void gl_pack_row(uint32_t src_format, const uint8_t *src, GLenum format, GLenum type, uint8_t *dst, uint32_t width);
+void gl_unpack_depth_row(uint32_t format, uint8_t *dst, GLenum type, const uint8_t *src, uint32_t width);
+void gl_pack_depth_row(uint32_t format, const uint8_t *src, GLenum type, uint8_t *dst, uint32_t width);
+void gl_unpack_stencil_row(uint8_t *dst, GLenum type, const uint8_t *src, uint32_t width);
+void gl_pack_stencil_row(const uint8_t *src, GLenum type, uint8_t *dst, uint32_t width);
+float gl_half_to_float(uint16_t h);
+uint16_t gl_float_to_half(float f);
 BOOL gl_read_pixels_into(GlContext *ctx, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type,
                          void *pixels);
 
