@@ -179,7 +179,9 @@ typedef struct D9Buffer {
         IDirect3DIndexBuffer9 ib;
     } iface;
     D9Resource base;
+    /* the one drawn with, of the two below. updates of the ordered one follow the gpu's order, the direct one is mapped. */
     ID3D11Buffer *buffer;
+    ID3D11Buffer *ordered, *direct;
     UINT size;
     DWORD fvf;
     /* null for mapped buffers. the dirty range covers what locks changed. */
@@ -187,6 +189,9 @@ typedef struct D9Buffer {
     UINT dirty_lo, dirty_hi;
     BYTE *mapped_bytes;
     UINT locks;
+    /* of the locks held now, and how often one that kept no promise ended direct writes. */
+    BOOL discards, overwrites;
+    UINT fallbacks;
     BOOL mapped_once;
     /* drawn with since the last discard. */
     BOOL used;

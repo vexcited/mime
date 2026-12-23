@@ -2,7 +2,8 @@
  * vertex and index buffers. dynamic buffers are d3d11 dynamic buffers:
  * D3DLOCK_DISCARD renames them instead of waiting, and D3DLOCK_NOOVERWRITE
  * maps what the gpu may still read. other buffers keep a copy in memory,
- * uploaded on unlock in gpu order, so a lock never waits either.
+ * uploaded on unlock in gpu order, so a lock never waits either. dynamic ones
+ * the program may read have both.
  */
 #include "d3d9_private.h"
 
@@ -12,8 +13,10 @@ D9Buffer *D9BufferFrom(void *iface) { return iface ? impl(iface) : nullptr; }
 
 static void destroy(D9Buffer *b)
 {
-    if (b->buffer)
-        b->buffer->lpVtbl->Release(b->buffer);
+    if (b->ordered)
+        b->ordered->lpVtbl->Release(b->ordered);
+    if (b->direct)
+        b->direct->lpVtbl->Release(b->direct);
     if (b->memory)
         VirtualFree(b->memory, 0, MEM_RELEASE);
     D9ResourceClear(&b->base);
@@ -24,6 +27,11 @@ static void destroy_resource(D9Resource *r) { destroy(CONTAINING_RECORD(r, D9Buf
 
 /* mapped dynamic buffers have no copy in memory. */
 static BOOL mapped(const D9Buffer *b) { return b->memory == nullptr; }
+
+static BOOL readable_dynamic(const D9Buffer *b)
+{
+  return b->memory && (b->base.usage & D3DUSAGE_DYNAMIC) && b->base.pool == D3DPOOL_DEFAULT;
+}
 
 /* a plain lock of a dynamic buffer the gpu used waits for the gpu to finish. */
 static void wait_idle(D9Device *d)
@@ -73,14 +81,66 @@ static HRESULT lock(D9Buffer *b, UINT offset, UINT size, void **data, DWORD flag
         *data = b->mapped_bytes + offset;
         return D3D_OK;
     }
+    if (!b->locks)
+        b->discards = b->overwrites = FALSE;
     /* the dirty range grows to cover every lock until the last unlock. */
     if (!(flags & D3DLOCK_READONLY)) {
+        b->discards |= (flags & D3DLOCK_DISCARD) != 0;
+        b->overwrites |= !(flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE));
         b->dirty_lo = b->locks || b->dirty_hi ? D9_MIN(b->dirty_lo, offset) : offset;
         b->dirty_hi = D9_MAX(b->dirty_hi, offset + size);
     }
     b->locks++;
     *data = b->memory + offset;
     return D3D_OK;
+}
+
+static HRESULT make_buffer(D9Buffer *b, BOOL dynamic, ID3D11Buffer **out)
+{
+  ID3D11Device1 *d3d11 = b->base.device->d3d11;
+  BOOL index = b->base.type == D3DRTYPE_INDEXBUFFER;
+  D3D11_BUFFER_DESC desc = {D9_ALIGN(b->size, 4), dynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT,
+                            index ? D3D11_BIND_INDEX_BUFFER : D3D11_BIND_VERTEX_BUFFER,
+                            dynamic ? D3D11_CPU_ACCESS_WRITE : 0};
+  return d3d11->lpVtbl->CreateBuffer(d3d11, &desc, nullptr, out);
+}
+
+static void draw_with(D9Buffer *b, ID3D11Buffer *buffer)
+{
+  D9Device *d = b->base.device;
+  if (b->buffer == buffer)
+    return;
+  b->buffer = buffer;
+  for (UINT i = 0; i < D9_MAX_STREAMS; i++)
+    if (d->streams[i].buffer == b)
+      d->streams_dirty |= 1u << i;
+  if (d->indices == b)
+    d->indices_dirty = TRUE;
+}
+
+/*
+ * writes a readable dynamic buffer without the gpu's order, which locks that discard or promise not to overwrite
+ * allow. FALSE when the locks need the order. a direct buffer that starts without a discard gets all of the memory.
+ */
+static BOOL write_direct(D9Buffer *b)
+{
+  ID3D11DeviceContext1 *ctx = b->base.device->context;
+  BOOL enters = b->buffer != b->direct || !b->direct;
+  if (b->overwrites && !b->discards)
+    return FALSE;
+  if (enters && b->fallbacks > 3)
+    return FALSE;
+  if (!b->direct && FAILED(make_buffer(b, TRUE, &b->direct)))
+    return FALSE;
+  D3D11_MAPPED_SUBRESOURCE m;
+  if (FAILED(ctx->lpVtbl->Map(ctx, (ID3D11Resource *)b->direct, 0,
+                              enters || b->discards ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m)))
+    return FALSE;
+  UINT lo = b->discards ? b->dirty_lo : enters ? 0 : b->dirty_lo, hi = enters && !b->discards ? b->size : b->dirty_hi;
+  memcpy((BYTE *)m.pData + lo, b->memory + lo, hi - lo);
+  ctx->lpVtbl->Unmap(ctx, (ID3D11Resource *)b->direct, 0);
+  draw_with(b, b->direct);
+  return TRUE;
 }
 
 static HRESULT unlock(D9Buffer *b)
@@ -95,11 +155,18 @@ static HRESULT unlock(D9Buffer *b)
         b->mapped_bytes = nullptr;
         return D3D_OK;
     }
-    if (b->buffer && b->dirty_hi > b->dirty_lo) {
+    if (b->dirty_hi > b->dirty_lo && !(readable_dynamic(b) && write_direct(b))) {
+        if (b->buffer == b->direct) {
+            b->fallbacks++;
+            b->dirty_lo = 0;
+            b->dirty_hi = b->size;
+            draw_with(b, b->ordered);
+        }
         D3D11_BOX box = {b->dirty_lo, 0, 0, b->dirty_hi, 1, 1};
         d->context->lpVtbl->UpdateSubresource(d->context, (ID3D11Resource *)b->buffer, 0, &box,
                                               b->memory + b->dirty_lo, 0, 0);
     }
+    b->mapped_once |= b->dirty_hi > b->dirty_lo;
     b->dirty_lo = b->dirty_hi = 0;
     return D3D_OK;
 }
@@ -226,12 +293,10 @@ HRESULT D9CreateBuffer(D9Device *device, BOOL index, UINT size, DWORD usage, DWO
     b->fvf = index ? 0 : fvf;
     /* only write-only dynamic buffers are mapped, the others keep a copy in memory. */
     BOOL dynamic = (usage & D3DUSAGE_DYNAMIC) && (usage & D3DUSAGE_WRITEONLY) && pool == D3DPOOL_DEFAULT;
-    D3D11_BUFFER_DESC desc = {D9_ALIGN(size, 4), dynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT,
-                              index ? D3D11_BIND_INDEX_BUFFER : D3D11_BIND_VERTEX_BUFFER,
-                              dynamic ? D3D11_CPU_ACCESS_WRITE : 0};
-    HRESULT hr = device->d3d11->lpVtbl->CreateBuffer(device->d3d11, &desc, nullptr, &b->buffer);
+    HRESULT hr = make_buffer(b, dynamic, dynamic ? &b->direct : &b->ordered);
+    b->buffer = dynamic ? b->direct : b->ordered;
     if (SUCCEEDED(hr) && !dynamic) {
-        b->memory = VirtualAlloc(nullptr, desc.ByteWidth, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        b->memory = VirtualAlloc(nullptr, D9_ALIGN(size, 4), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!b->memory)
             hr = E_OUTOFMEMORY;
     }
