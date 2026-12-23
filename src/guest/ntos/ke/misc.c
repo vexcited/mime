@@ -103,14 +103,17 @@ void NTAPI KeAttachProcess(PRKPROCESS process)
     BOOLEAN attached = thread->ApcStateProcess != thread->Process;
     if (attached || KiCurrentIrql() >= DISPATCH_LEVEL)
         KeBugCheckEx(0x00000005, (ULONG_PTR)process, (ULONG_PTR)thread->ApcStateProcess, attached, KiCurrentIrql());
-    KiAttachProcess(process);
+    /* the thread was not attached, so nothing goes into the state. */
+    KAPC_STATE state;
+    KeStackAttachProcess(process, &state);
 }
 
 void NTAPI KeDetachProcess(void)
 {
-    PKTHREAD thread = KiCurrentThread();
-    if (thread->ApcStateProcess != thread->Process)
-        KiAttachProcess(thread->Process);
+    if (!KiCurrentThread()->ApcStateIndex)
+        return;
+    KAPC_STATE state = {};
+    KeUnstackDetachProcess(&state);
 }
 
 /* the kernel and user time of the thread in clock ticks. */
@@ -162,6 +165,19 @@ ULONG NTAPI KeReenterRetpolinedCode(void)
   return flags;
 }
 
+/* what stays pending in a list of user apcs one was taken from. */
+static UCHAR user_apcs_left(PLIST_ENTRY head, UCHAR pending)
+{
+    if (IsListEmpty(head))
+        return 0;
+    for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+        if (CONTAINING_RECORD(e, KAPC, ApcListEntry)->KernelRoutine ==
+            KeSpecialUserApcKernelRoutine)
+            return pending;
+    }
+    return pending & (UCHAR)~KI_USER_APC_SPECIAL;
+}
+
 BOOLEAN NTAPI KeRemoveQueueApc(PKAPC apc)
 {
     PKTHREAD thread = apc->Thread;
@@ -170,25 +186,24 @@ BOOLEAN NTAPI KeRemoveQueueApc(PKAPC apc)
     if (inserted) {
         apc->Inserted = FALSE;
         RemoveEntryList(&apc->ApcListEntry);
-        if (apc->ApcMode == KernelMode) {
-            if (IsListEmpty(&thread->ApcListHead[KernelMode]))
+        /* the same rule as KeInsertQueueApc for the list it was in. */
+        BOOLEAN saved = thread->ApcStateIndex != 0 &&
+                        apc->ApcStateIndex == OriginalApcEnvironment;
+        PLIST_ENTRY head = saved ? &thread->SavedApcListHead[apc->ApcMode]
+                                 : &thread->ApcListHead[apc->ApcMode];
+        if (apc->ApcMode == UserMode) {
+            if (saved)
+                thread->SavedUserApcPending =
+                    user_apcs_left(head, thread->SavedUserApcPending);
+            else
+                thread->UserApcPending =
+                    user_apcs_left(head, thread->UserApcPending);
+        }
+        else if (IsListEmpty(head)) {
+            if (saved)
+                thread->SavedKernelApcPending = FALSE;
+            else
                 thread->KernelApcPending = FALSE;
-        }
-        else if (IsListEmpty(&thread->ApcListHead[UserMode])) {
-            thread->UserApcPending = 0;
-        }
-        else if (apc->KernelRoutine == KeSpecialUserApcKernelRoutine) {
-            BOOLEAN more_special = FALSE;
-            PLIST_ENTRY head = &thread->ApcListHead[UserMode];
-            for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
-                if (CONTAINING_RECORD(e, KAPC, ApcListEntry)->KernelRoutine ==
-                    KeSpecialUserApcKernelRoutine) {
-                    more_special = TRUE;
-                    break;
-                }
-            }
-            if (!more_special)
-                thread->UserApcPending &= (UCHAR)~KI_USER_APC_SPECIAL;
         }
     }
     KiReleaseDispatcherLock(s);

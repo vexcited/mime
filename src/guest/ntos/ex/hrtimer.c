@@ -107,7 +107,8 @@ static void NTAPI timer2_dpc(PKDPC dpc, PVOID context, PVOID arg1, PVOID arg2)
         if (t->Callback) {
             t->InCallback = TRUE;
             KiReleaseDispatcherLock(s);
-            t->Callback(t, t->Context);
+            KiInvokeCallback4((PVOID)t->Callback, FALSE, (ULONG_PTR)t,
+                              (ULONG_PTR)t->Context, 0, 0);
             s = KiAcquireDispatcherLock();
             t->InCallback = FALSE;
         }

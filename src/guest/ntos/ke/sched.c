@@ -148,6 +148,8 @@ void KiInitializeThread(PKTHREAD thread, PKPROCESS process, PVOID stack_top, PVO
     InitializeListHead(&thread->MutantListHead);
     InitializeListHead(&thread->ApcListHead[KernelMode]);
     InitializeListHead(&thread->ApcListHead[UserMode]);
+    InitializeListHead(&thread->SavedApcListHead[KernelMode]);
+    InitializeListHead(&thread->SavedApcListHead[UserMode]);
     KeInitializeTimer(&thread->Timer);
     KeInitializeSemaphore(&thread->SuspendSemaphore, 0, 2);
     KeInitializeEvent(&thread->SuspendEvent, NotificationEvent, FALSE);
@@ -542,6 +544,7 @@ static void switch_to_thread(PKPRCB prcb, PKTHREAD next)
 #endif
     /* the level is the thread's while it runs: the next thread finds its own when it resumes, as windows keeps a wait irql. */
     KIRQL irql = KeGetPcr()->Irql;
+    old->WaitIrql = irql;
 #ifdef __x86_64__
     /*
      * the next thread lets go of the lock once, so a thread that took it more than once keeps the count for when it
@@ -554,6 +557,8 @@ static void switch_to_thread(PKPRCB prcb, PKTHREAD next)
     old->KernelLocked = owned && old != prcb->IdleThread;
     if (next != prcb->IdleThread && KeGetPcr()->FlushPending)
         KiSettleTlbFlush();
+    if (next->GenuineIdt != KeGetPcr()->GenuineIdt)
+        KiLoadIdt(next->GenuineIdt);
 #endif
     KiSwapContext(old, next);
     /* the thread may resume on another processor. */
@@ -790,7 +795,8 @@ void KiDeliverDpcs(void)
     PVOID a1 = dpc->SystemArgument1;
     PVOID a2 = dpc->SystemArgument2;
     KiReleaseDispatcherLock(s);
-    routine(dpc, ctx, a1, a2);
+    KiInvokeCallback4((PVOID)routine, FALSE, (ULONG_PTR)dpc, (ULONG_PTR)ctx,
+                      (ULONG_PTR)a1, (ULONG_PTR)a2);
   }
   prcb->InDpc = FALSE;
 #ifdef __x86_64__

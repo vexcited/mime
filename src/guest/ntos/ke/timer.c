@@ -9,6 +9,9 @@
  */
 #include "../ntos.h"
 
+/* TimerControlFlags in the header of a KTIMER: set for a system time. */
+#define KI_TIMER_ABSOLUTE 0x01u
+
 #ifndef __x86_64__
 static LIST_ENTRY g_timer_list; /* sorted by due interrupt time. */
 #else
@@ -461,6 +464,63 @@ void KiInsertTimer(PKTIMER timer, ULONG64 due)
 #endif
 }
 
+/* moves the absolute timers of a list out of the table, to be put back. */
+static void take_absolute_timers(PLIST_ENTRY from, PLIST_ENTRY to)
+{
+  PLIST_ENTRY e = from->Flink;
+  while (e != from) {
+    PKTIMER t = CONTAINING_RECORD(e, KTIMER, TimerListEntry);
+    e = e->Flink;
+    if (t->Header.Type != TimerNotificationObject &&
+        t->Header.Type != TimerSynchronizationObject)
+      continue;
+    if (!(t->Header.Signalling & KI_TIMER_ABSOLUTE))
+      continue;
+    KiRemoveTimer(t);
+    InsertTailList(to, &t->TimerListEntry);
+  }
+}
+
+/*
+ * timers are kept in interrupt time. a change of the system time moves the ones
+ * set for a system time by as much, and leaves the relative ones.
+ */
+void KiAdjustAbsoluteTimers(LONGLONG delta_hns)
+{
+  if (!delta_hns)
+    return;
+
+  LIST_ENTRY moved;
+  InitializeListHead(&moved);
+  ULONG64 s = KiAcquireDispatcherLock();
+#ifdef __x86_64__
+  for (ULONG i = 0; i < KeNumberProcessors; i++) {
+    PKPRCB prcb = KiProcessorBlock[i];
+    if (!prcb)
+      continue;
+    for (ULONG hand = 0; hand < 256; hand++)
+      take_absolute_timers(&prcb->TimerTable.TimerEntries[0][hand].Entry,
+                           &moved);
+  }
+#else
+  take_absolute_timers(&g_timer_list, &moved);
+#endif
+
+  while (!IsListEmpty(&moved)) {
+    PKTIMER t = CONTAINING_RECORD(RemoveHeadList(&moved), KTIMER,
+                                  TimerListEntry);
+    t->TimerListEntry.Flink = nullptr;
+    ULONG64 old_due = t->DueTime.QuadPart;
+    ULONG64 due = old_due - (ULONG64)delta_hns;
+    if (delta_hns > 0 && due > old_due)
+      due = 0;
+    else if (delta_hns < 0 && due < old_due)
+      due = ~0ull;
+    KiInsertTimer(t, due);
+  }
+  KiReleaseDispatcherLock(s);
+}
+
 void NTAPI KeInitializeTimerEx(PKTIMER timer, TIMER_TYPE type)
 {
     memset(timer, 0, sizeof(*timer));
@@ -479,10 +539,14 @@ BOOLEAN NTAPI KeSetTimerEx(PKTIMER timer, LARGE_INTEGER due, LONG period, PKDPC 
     ULONG64 s = KiAcquireDispatcherLock();
     BOOLEAN was_set = timer->TimerListEntry.Flink != nullptr;
     ULONG64 abs_due;
-    if (due.QuadPart < 0)
+    if (due.QuadPart < 0) {
         abs_due = KiQueryInterruptTime() + (ULONG64)(-due.QuadPart);
-    else
+        timer->Header.Signalling &= (UCHAR)~KI_TIMER_ABSOLUTE;
+    }
+    else {
         abs_due = (ULONG64)due.QuadPart > KeBootFiletime ? (ULONG64)due.QuadPart - KeBootFiletime : 0;
+        timer->Header.Signalling |= KI_TIMER_ABSOLUTE;
+    }
     timer->Header.SignalState = 0;
     timer->Dpc = KiEncodeTimerDpc(timer, dpc);
     timer->Period = period;
@@ -571,12 +635,18 @@ static void update_shared_time(ULONG64 counter)
                      __ATOMIC_RELEASE);
     __atomic_store_n(&SharedUserData->InterruptTime.High1Time,
                      (LONG)(now >> 32), __ATOMIC_RELEASE);
-    SharedUserData->SystemTime.High2Time = (LONG)(system >> 32);
-    SharedUserData->SystemTime.LowPart = (ULONG)system;
-    SharedUserData->SystemTime.High1Time = (LONG)(system >> 32);
-    SharedUserData->TickCount.High2Time = (LONG)(ticks >> 32);
-    SharedUserData->TickCount.LowPart = (ULONG)ticks;
-    SharedUserData->TickCount.High1Time = (LONG)(ticks >> 32);
+    __atomic_store_n(&SharedUserData->SystemTime.High2Time,
+                     (LONG)(system >> 32), __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->SystemTime.LowPart, (ULONG)system,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->SystemTime.High1Time,
+                     (LONG)(system >> 32), __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->TickCount.High2Time,
+                     (LONG)(ticks >> 32), __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->TickCount.LowPart, (ULONG)ticks,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&SharedUserData->TickCount.High1Time,
+                     (LONG)(ticks >> 32), __ATOMIC_RELEASE);
     __atomic_add_fetch(&SharedUserData->TimeUpdateLock, 1, __ATOMIC_RELEASE);
 }
 
@@ -699,8 +769,10 @@ void KiClockInterrupt(PKTRAP_FRAME frame)
               PKDPC dpc = KiDecodeTimerDpc(t, t->Dpc);
               if (dpc)
                 KeInsertQueueDpc(dpc, (PVOID)(ULONG_PTR)now, nullptr);
-              if (t->Period > 0)
+              if (t->Period > 0) {
+                t->Header.Signalling &= (UCHAR)~KI_TIMER_ABSOLUTE;
                 KiInsertTimer(t, now + (ULONG64)t->Period * 10000);
+              }
             }
           }
         }
@@ -722,8 +794,10 @@ void KiClockInterrupt(PKTRAP_FRAME frame)
         }
         if (t->Dpc)
             KeInsertQueueDpc(t->Dpc, (PVOID)(ULONG_PTR)now, nullptr);
-        if (t->Period > 0)
+        if (t->Period > 0) {
+            t->Header.Signalling &= (UCHAR)~KI_TIMER_ABSOLUTE;
             KiInsertTimer(t, now + (ULONG64)t->Period * 10000);
+        }
     }
 #endif
 

@@ -230,6 +230,8 @@ void KiInitializeProcessor(PKPCR pcr)
 static volatile LONG g_boot_stack_state;
 static BOOLEAN g_boot_remapped;
 static BOOLEAN g_shared_remapped;
+static BOOLEAN g_rom_remapped;
+static BOOLEAN g_window_remapped;
 
 static ULONG64 mix_va_entropy(ULONG64 x)
 {
@@ -246,11 +248,11 @@ static void remap_boot_and_shared(void)
   ULONG64 seed = HalBootInfo->boot_entropy[0] ^ HalBootInfo->boot_entropy[1] ^
                  HalReadCounter();
   ULONG64 base_slot = MIME_KVA_SYSTEM + 0x8000000000ull;
-  ULONG64 shared_pg = (mix_va_entropy(seed) & 0x03FFFFFFull) + 0x100u;
+  ULONG64 shared_pg = (mix_va_entropy(seed) & 0x01FFFE00ull) + 0x100u;
   ULONG64 boot_pg =
-    (mix_va_entropy(seed ^ 0x9E3779B97F4A7C15ull) & 0x03FFFFFFull) + 0x100u;
+    (mix_va_entropy(seed ^ 0x9E3779B97F4A7C15ull) & 0x01FFFE00ull) + 0x100u;
   if (boot_pg + 64u >= shared_pg && shared_pg + 64u >= boot_pg)
-    boot_pg = ((boot_pg + 0x1000u) & 0x03FFFFFFull) + 0x100u;
+    boot_pg = ((boot_pg + 0x1000u) & 0x01FFFE00ull) + 0x100u;
 
   ULONG64 shared_pa = HalBootInfo->shared_phys & ~(ULONG64)(PAGE_SIZE - 1);
   ULONG_PTR shared_va = (ULONG_PTR)(base_slot + (shared_pg << PAGE_SHIFT));
@@ -280,6 +282,62 @@ static void remap_boot_and_shared(void)
       HalBootInfo = (MimeBootInfo *)(boot_va + boot_off);
       g_boot_remapped = TRUE;
     }
+  }
+
+  ULONG64 rom_pa = HalBootInfo->rom_phys ? HalBootInfo->rom_phys
+                                         : MIME_ROM_BASE;
+  ULONG64 rom_len = ROUND_TO_PAGES(HalBootInfo->rom_size);
+  if (rom_len && rom_len <= 0x40000000ull) {
+    ULONG64 rom_slot =
+      mix_va_entropy(seed ^ 0x517CC1B727220A95ull) % 0xFE00ull;
+    ULONG_PTR rom_va =
+      (ULONG_PTR)(base_slot + 0x2000000000ull + (rom_slot << 21));
+    ULONG64 off = 0;
+    BOOLEAN ok = TRUE;
+    while (off < rom_len) {
+      if (((rom_va + off) & 0x1FFFFFull) == 0 &&
+          ((rom_pa + off) & 0x1FFFFFull) == 0 &&
+          rom_len - off >= 0x200000ull) {
+        ULONG64 *pde = MiWalk(MiKernelRoot(), rom_va + off, TRUE, 2);
+        if (!pde) {
+          ok = FALSE;
+          break;
+        }
+        *pde = (rom_pa + off) | MM_PTE_VALID | MM_PTE_ACCESSED |
+               MM_PTE_LARGE | MM_PTE_GLOBAL | MM_PTE_NX;
+        off += 0x200000ull;
+      }
+      else {
+        if (!MiMapPageView(MiKernelRoot(), rom_va + off, rom_pa + off,
+                           MM_KERNEL_RO)) {
+          ok = FALSE;
+          break;
+        }
+        off += PAGE_SIZE;
+      }
+    }
+    if (ok) {
+      HalSetRomView((PVOID)rom_va, rom_pa, rom_len);
+      g_rom_remapped = TRUE;
+    }
+  }
+
+  ULONG_PTR win_va = (ULONG_PTR)(base_slot + 0x4000000000ull);
+  BOOLEAN win_ok = TRUE;
+  for (ULONG64 off = 0; off < MIME_WINDOW_SIZE; off += 1ull << 30) {
+    ULONG64 *src = MiWalk(MiKernelRoot(),
+                          (ULONG_PTR)(KiPhysmapBase + MIME_WINDOW_BASE + off),
+                          FALSE, 1);
+    ULONG64 *dst = MiWalk(MiKernelRoot(), win_va + off, TRUE, 1);
+    if (!src || !(*src & MM_PTE_VALID) || !dst) {
+      win_ok = FALSE;
+      break;
+    }
+    *dst = *src;
+  }
+  if (win_ok) {
+    __atomic_store_n(&KiWindowMapBase, (ULONG64)win_va, __ATOMIC_RELEASE);
+    g_window_remapped = TRUE;
   }
 }
 
@@ -318,6 +376,25 @@ static void finalize_physmap_isolation(void)
   if (HalBootInfo->kernel_phys && HalBootInfo->kernel_size) {
     MiUnmapPhysmapRange(HalBootInfo->kernel_phys,
                         ROUND_TO_PAGES(HalBootInfo->kernel_size));
+  }
+  if (g_rom_remapped && HalBootInfo->rom_size) {
+    ULONG64 rom_pa = HalBootInfo->rom_phys ? HalBootInfo->rom_phys
+                                           : MIME_ROM_BASE;
+    MiUnmapPhysmapRange(rom_pa, ROUND_TO_PAGES(HalBootInfo->rom_size));
+  }
+  if (g_window_remapped) {
+    BOOLEAN any = FALSE;
+    for (ULONG64 off = 0; off < MIME_WINDOW_SIZE; off += 1ull << 30) {
+      ULONG64 *pdpt = MiWalk(
+        MiKernelRoot(), (ULONG_PTR)(KiPhysmapBase + MIME_WINDOW_BASE + off),
+        FALSE, 1);
+      if (pdpt && (*pdpt & MM_PTE_VALID)) {
+        __atomic_store_n(pdpt, 0ull, __ATOMIC_RELEASE);
+        any = TRUE;
+      }
+    }
+    if (any)
+      MiFlushTlbAll();
   }
   MiUnmapAllBackingImagesFromPhysmap();
 }
@@ -407,6 +484,7 @@ void KiInitializeKernel(MimeBootInfo *boot)
 static void KiPhase1Initialization(PVOID context)
 {
     PspStartReaper();
+    ExpInitializeWorkers();
     ExpStartEtw();
     ExpInitializeErrorPort();
     ExpCreateCallbacks();
@@ -427,11 +505,15 @@ static void KiPhase1Initialization(PVOID context)
     MiSyncSystemGlobals();
     MiInstallKernelTraps();
     /* boot export drivers loaded before any third-party driver or system image list sync. */
-    MmLoadExportDriver("FLTMGR.SYS");
-    MmLoadExportDriver("msrpc.sys");
-    MmLoadExportDriver("cng.sys");
-    MmLoadExportDriver("WDFLDR.SYS");
-    MmLoadExportDriver("NETIO.SYS");
+    static const char *const export_drivers[] = {
+      "FLTMGR.SYS", "msrpc.sys", "cng.sys", "WDFLDR.SYS", "NETIO.SYS",
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(export_drivers); i++) {
+      status = MmLoadExportDriver(export_drivers[i]);
+      if (!NT_SUCCESS(status))
+        KiLogPrintf("cannot load export driver %s: %08x", export_drivers[i],
+                    status);
+    }
 
     /* win32k is part of the base system image set (before third-party boot/system drivers's load order). */
     UNICODE_STRING win32k = RTL_CONSTANT_STRING(L"\\SystemRoot\\System32\\win32k.sys");
@@ -449,6 +531,15 @@ static void KiPhase1Initialization(PVOID context)
       KiLogPrintf("cannot load win32k.sys: %08x", status);
     }
 
+    /* a driver of a program finds in DriverEntry what one of windows finds. */
+    extern void ExInitializeAlpc(void);
+    ExInitializeAlpc();
+    extern void ExPopulateBootDevices(void);
+    ExPopulateBootDevices();
+    IopPublishDeviceLinks();
+    MiInitializePartitions();
+    MiSyncSystemImages();
+
 #ifdef __x86_64__
     finalize_physmap_isolation();
 #endif
@@ -461,10 +552,9 @@ static void KiPhase1Initialization(PVOID context)
     extern void PspCreateSubsystemProcess(void);
     PspCreateSubsystemProcess();
 
-    extern void ExPopulateReference(void);
-    ExPopulateReference();
-    IopPublishDeviceLinks();
-    MiInitializePartitions();
+    extern void ExPopulateSessionObjects(void);
+    ExPopulateSessionObjects();
+    /* the drivers loaded above may have made objects the list names. */
     MiSyncSystemImages();
 #ifdef MIME_KERNEL_LAYOUT
     MiFreeKernelInitialization();

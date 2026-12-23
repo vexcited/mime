@@ -57,8 +57,16 @@ void NTAPI KeLowerIrql(KIRQL irql)
     if (irql == PASSIVE_LEVEL && KiInterruptsEnabled() &&
         !KeGetCurrentPrcb()->DispatcherDepth) {
       PKTHREAD thread = KiCurrentThread();
-      if (thread && KiHasDeliverableKernelApc(thread))
+      if (thread && KiHasDeliverableKernelApc(thread)) {
+#ifdef __x86_64__
+        /* the apcs lower the level too, and must not let go of the lock. */
+        BOOLEAN kept = KiForeignTakeKept();
         KiDeliverApcs(KernelMode, nullptr);
+        KiForeignGiveKept(kept);
+#else
+        KiDeliverApcs(KernelMode, nullptr);
+#endif
+      }
     }
 #ifdef __x86_64__
     if (irql < DISPATCH_LEVEL)
@@ -144,6 +152,23 @@ void KiAdoptQueuedLocks(void)
     return;
   memcpy(pool, g_queued_locks, sizeof(g_queued_locks));
   g_queued_locks_ptr = pool;
+}
+
+void KiAdoptQueuedLocksTo(PVOID backing, SIZE_T size)
+{
+  if (!backing || size < sizeof(g_queued_locks)) {
+    return;
+  }
+  KI_QUEUED_LOCK *dst = (KI_QUEUED_LOCK *)backing;
+  memcpy(dst, g_queued_locks_ptr, sizeof(g_queued_locks));
+  g_queued_locks_ptr = dst;
+  for (ULONG i = 0; i < MAXIMUM_PROCESSORS; i++) {
+    PKPRCB prcb = KiProcessorBlock[i];
+    if (prcb) {
+      KiInitializeLockQueue(prcb->LockQueue);
+    }
+  }
+  KiInitializeLockQueue(KeGetPcr()->Prcb.LockQueue);
 }
 
 void KiInitializeLockQueue(PKSPIN_LOCK_QUEUE queue)
@@ -369,11 +394,26 @@ void NTAPI KeEnterCriticalRegion(void)
     KiCurrentThread()->KernelApcDisable--;
 }
 
+/*
+ * the apcs a region held back come as it is left. above passive level they
+ * stay pending, as on windows, and KeLowerIrql delivers them.
+ */
+static void deliver_held_apcs(PKTHREAD thread)
+{
+    if (!KiHasDeliverableKernelApc(thread) || !KiInterruptsEnabled())
+        return;
+    ULONG64 s = KiDisableInterrupts();
+    BOOLEAN now = KeGetPcr()->Irql == PASSIVE_LEVEL && !KiDispatcherLockHeld();
+    KiRestoreInterrupts(s);
+    if (now)
+        KiDeliverApcs(KernelMode, nullptr);
+}
+
 void NTAPI KeLeaveCriticalRegion(void)
 {
     PKTHREAD t = KiCurrentThread();
-    if (++t->KernelApcDisable == 0 && t->KernelApcPending && KeGetPcr()->Irql == PASSIVE_LEVEL)
-        KiDeliverApcs(KernelMode, nullptr);
+    if (++t->KernelApcDisable == 0 && t->KernelApcPending)
+        deliver_held_apcs(t);
 }
 
 void NTAPI KeEnterGuardedRegion(void)
@@ -384,11 +424,15 @@ void NTAPI KeEnterGuardedRegion(void)
 void NTAPI KeLeaveGuardedRegion(void)
 {
     PKTHREAD t = KiCurrentThread();
-    if (++t->SpecialApcDisable == 0 && t->KernelApcPending && KeGetPcr()->Irql == PASSIVE_LEVEL)
-        KiDeliverApcs(KernelMode, nullptr);
+    if (++t->SpecialApcDisable == 0 && t->KernelApcPending)
+        deliver_held_apcs(t);
 }
 
-/* fast mutexes are a count backed by a synchronization event. */
+/*
+ * fast mutexes are a count backed by a synchronization event. the owner is at
+ * apc level, which keeps every kernel apc away, and OldIrql is the level it
+ * came from. guarded mutexes are the same thing, as in windows 11.
+ */
 void NTAPI ExInitializeFastMutex(PFAST_MUTEX mutex)
 {
     mutex->Count = 1;
@@ -426,34 +470,44 @@ static BOOLEAN try_fast_mutex(PFAST_MUTEX mutex)
     return TRUE;
 }
 
+/* mime's own code also takes free mutexes at dispatch level, which stays. */
+static KIRQL raise_to_apc_level(void)
+{
+    KIRQL old = KiCurrentIrql();
+    return old < APC_LEVEL ? KfRaiseIrql(APC_LEVEL) : old;
+}
+
 BOOLEAN FASTCALL ExTryToAcquireFastMutex(PFAST_MUTEX mutex)
 {
-    KeEnterCriticalRegion();
-    if (try_fast_mutex(mutex))
+    KIRQL old = raise_to_apc_level();
+    if (try_fast_mutex(mutex)) {
+        mutex->OldIrql = old;
         return TRUE;
-    KeLeaveCriticalRegion();
+    }
+    if (old < APC_LEVEL)
+        KeLowerIrql(old);
     return FALSE;
 }
 
 BOOLEAN NTAPI KeTryToAcquireGuardedMutex(PKGUARDED_MUTEX mutex)
 {
-    KeEnterGuardedRegion();
-    if (try_fast_mutex(mutex))
-        return TRUE;
-    KeLeaveGuardedRegion();
-    return FALSE;
+    return ExTryToAcquireFastMutex(mutex);
 }
 
 void FASTCALL ExAcquireFastMutex(PFAST_MUTEX mutex)
 {
-    KeEnterCriticalRegion();
+    KIRQL old = raise_to_apc_level();
     ExAcquireFastMutexUnsafe(mutex);
+    mutex->OldIrql = old;
 }
 
 void FASTCALL ExReleaseFastMutex(PFAST_MUTEX mutex)
 {
+    /* the next owner writes its own level once the mutex is let go. */
+    KIRQL old = (KIRQL)mutex->OldIrql;
     ExReleaseFastMutexUnsafe(mutex);
-    KeLeaveCriticalRegion();
+    if (old < APC_LEVEL)
+        KeLowerIrql(old);
 }
 
 void NTAPI KeInitializeGuardedMutex(PKGUARDED_MUTEX mutex)
@@ -463,14 +517,12 @@ void NTAPI KeInitializeGuardedMutex(PKGUARDED_MUTEX mutex)
 
 void NTAPI KeAcquireGuardedMutex(PKGUARDED_MUTEX mutex)
 {
-    KeEnterGuardedRegion();
-    ExAcquireFastMutexUnsafe(mutex);
+    ExAcquireFastMutex(mutex);
 }
 
 void NTAPI KeReleaseGuardedMutex(PKGUARDED_MUTEX mutex)
 {
-    ExReleaseFastMutexUnsafe(mutex);
-    KeLeaveGuardedRegion();
+    ExReleaseFastMutex(mutex);
 }
 
 /* push locks, and eresources, which are only taken exclusive for now. */
