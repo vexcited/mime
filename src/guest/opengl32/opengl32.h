@@ -749,7 +749,8 @@ typedef union GlPipelineItem {
 
 typedef struct GlPipelineKey {
   uint32_t program, program_serial;
-  uint32_t mask, samples;
+  uint32_t mask;
+  uint16_t samples, no_alpha_test;
   uint16_t depth_format, stencil_format, topology;
   uint8_t provoking_last, colors;
   GlPipelineItem items[MIME_GPU_MAX_COLORS + MIME_GPU_MAX_ATTRIBS];

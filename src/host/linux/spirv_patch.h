@@ -30,6 +30,9 @@ typedef struct SpirvFeedback {
 /* fills the geometry and tessellation fields of info from the execution modes of a module. */
 void spirv_modes(const uint32_t *w, size_t n, MimeGpuStageInfo *info);
 
+/* Whether a pipeline can set constants of the module. */
+bool spirv_has_constants(const uint32_t *w, size_t n);
+
 /*
  * decorates the outputs named in names (NUL separated) for transform feedback and returns the new module, to be freed.
  * false with a reason in error when a name is not an output.

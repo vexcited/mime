@@ -427,7 +427,8 @@ typedef struct MimeGpuPipelineDesc {
     uint16_t depth_format, stencil_format;
     uint32_t samples;
     uint16_t topology; /* The high byte holds the patch size. */
-    uint8_t provoking_last, pad;
+    uint8_t provoking_last;
+    uint8_t no_alpha_test; /* The one of a compatibility program is off. */
     MimeGpuColorTarget color[MIME_GPU_MAX_COLORS];
     MimeGpuVertexAttrib attribs[MIME_GPU_MAX_ATTRIBS]; /* by location. */
     MimeGpuVertexLayout layouts[MIME_GPU_MAX_ATTRIBS]; /* by slot. */

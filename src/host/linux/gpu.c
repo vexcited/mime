@@ -1187,6 +1187,7 @@ typedef struct Program {
     bool compute, writes_guest, writes_images;
     bool samples_only; /* it reads nothing but uniform buffers and textures. */
     bool quick; /* few enough of them for a QuickSet. */
+    bool alpha_test; /* it does the one of OpenGL, unless told not to. */
     uint32_t sampled_count;
     Sampled sampled[QUICK_TEXTURES];
     uint32_t set_words; /* of the key of its set. */
@@ -1197,21 +1198,31 @@ typedef struct Program {
     struct Program *warm_next;
     int warm;
     bool warm_base, dead;
+    uint32_t leaning; /* threads that build variants without the alpha test. */
     bool grouped; /* atomic: draws with their own uniforms can go together. */
     MimeGpuPipelineDesc like;
 } Program;
 
-enum { PIPELINE_VARIANTS = 32 };
+enum {
+  VARIANT_CLAMP = 1,
+  VARIANT_LINES = 2,
+  VARIANT_ZERO_TO_ONE = 4,
+  VARIANT_GROUPED = 8,
+  VARIANT_ROBUST = 16,
+  PIPELINE_VARIANTS = 32
+};
 
 /* The pipelines of a program that differ only in dynamic state. */
 typedef struct PipelineBase {
   struct PipelineBase *next;
   MimeGpuPipelineDesc desc;
   VkPipeline variants[PIPELINE_VARIANTS];
+  VkPipeline lean[PIPELINE_VARIANTS]; /* without the alpha test. */
+  uint32_t lean_asked;
 } PipelineBase;
 
 typedef struct Pipeline {
-    bool valid;
+    bool valid, lean;
     MimeGpuPipelineDesc desc;
     Program *program;
     PipelineBase *base;
@@ -3353,6 +3364,8 @@ static bool program_objects(Program *p, MimeShaderResult *r)
         if (g_vk.fn.vkCreateShaderModule(g_vk.device, &info, nullptr, &p->module[s]) != VK_SUCCESS)
             return false;
     }
+    p->alpha_test = !p->compute &&
+                    spirv_has_constants(r->spirv[1], r->spirv_words[1]);
     for (int x = 0; x < MIME_SHADER_EXTRAS; x++) {
         if (!r->spirv_extra[x])
             continue;
@@ -3706,6 +3719,20 @@ static pthread_cond_t g_warm_done = PTHREAD_COND_INITIALIZER;
 static Program *g_warm_first;
 static int g_warmers;
 
+/* A pipeline to build without the alpha test. */
+typedef struct LeanJob {
+  struct LeanJob *next;
+  Program *program;
+  PipelineBase *base;
+  uint32_t variant;
+} LeanJob;
+static LeanJob *g_lean_first;
+
+static bool warm_busy(const Program *p)
+{
+  return p->warm != WARM_NONE || p->leaning;
+}
+
 /* Whether a thread is at work on the program and frees it afterwards. */
 static bool warm_leave(Program *p)
 {
@@ -3717,7 +3744,17 @@ static bool warm_leave(Program *p)
     *at = p->warm_next;
     p->warm = WARM_NONE;
   }
-  p->dead = p->warm != WARM_NONE;
+  for (LeanJob **at = &g_lean_first; *at;) {
+    LeanJob *j = *at;
+    if (j->program == p) {
+      *at = j->next;
+      free(j);
+    }
+    else {
+      at = &j->next;
+    }
+  }
+  p->dead = warm_busy(p);
   bool busy = p->dead;
   pthread_mutex_unlock(&g_warm_lock);
   return busy;
@@ -3736,9 +3773,12 @@ static void program_release(Program *p)
     while (p->bases) {
       PipelineBase *base = p->bases;
       p->bases = base->next;
-      for (int i = 0; i < PIPELINE_VARIANTS; i++)
+      for (int i = 0; i < PIPELINE_VARIANTS; i++) {
         if (base->variants[i])
           g_vk.fn.vkDestroyPipeline(g_vk.device, base->variants[i], nullptr);
+        if (base->lean[i])
+          g_vk.fn.vkDestroyPipeline(g_vk.device, base->lean[i], nullptr);
+      }
       free(base);
     }
     for (int s = 0; s < MIME_GPU_STAGES; s++)
@@ -3984,6 +4024,13 @@ static VkPipeline build_pipeline(const Program *p,
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, p->module[1], "main"};
     if (draw_uniforms && p->draw_module[1])
         stages[stage_count - 1].module = p->draw_module[1];
+    static const VkSpecializationMapEntry alpha_entry = {0, 0, sizeof(VkBool32)};
+    static const VkBool32 alpha_off = VK_FALSE;
+    static const VkSpecializationInfo no_alpha_test = {
+      1, &alpha_entry, sizeof(alpha_off), &alpha_off
+    };
+    if (d->no_alpha_test)
+        stages[stage_count - 1].pSpecializationInfo = &no_alpha_test;
     VkVertexInputBindingDescription binds[MIME_GPU_MAX_ATTRIBS];
     VkVertexInputBindingDivisorDescription divisors[MIME_GPU_MAX_ATTRIBS];
     VkVertexInputAttributeDescription attrs[MIME_GPU_MAX_ATTRIBS * 2];
@@ -4123,6 +4170,40 @@ static VkPipeline build_pipeline(const Program *p,
     return pipeline;
 }
 
+/* With g_warm_lock: frees a program that was left to its last thread. */
+static void warm_done(Program *p)
+{
+  if (!p->dead || warm_busy(p))
+    return;
+  pthread_mutex_unlock(&g_warm_lock);
+  program_release(p);
+  pthread_mutex_lock(&g_warm_lock);
+}
+
+/* With g_warm_lock, that it gives up during the build. */
+static void lean_build(void)
+{
+  LeanJob job = *g_lean_first;
+  free(g_lean_first);
+  g_lean_first = job.next;
+  Program *p = job.program;
+  p->leaning++;
+  pthread_mutex_unlock(&g_warm_lock);
+
+  MimeGpuPipelineDesc d = job.base->desc;
+  d.no_alpha_test = true;
+  VkPipeline pipeline = build_pipeline(
+    p, &d, job.variant & VARIANT_LINES ? 1 : 0, job.variant & VARIANT_CLAMP,
+    job.variant & VARIANT_ZERO_TO_ONE, job.variant & VARIANT_GROUPED,
+    job.variant & VARIANT_ROBUST
+  );
+  __atomic_store_n(&job.base->lean[job.variant], pipeline, __ATOMIC_RELEASE);
+
+  pthread_mutex_lock(&g_warm_lock);
+  p->leaning--;
+  warm_done(p);
+}
+
 /*
  * Most of a pipeline's build is the code of its shaders, which the driver
  * keeps and which depends on little else. So each program is built once ahead
@@ -4133,8 +4214,12 @@ static void *warmer_main(void *arg)
   mime_set_thread_name("mime-gpu-warm");
   pthread_mutex_lock(&g_warm_lock);
   for (;;) {
-    while (!g_warm_first)
+    while (!g_warm_first && !g_lean_first)
       pthread_cond_wait(&g_warm_work, &g_warm_lock);
+    if (!g_warm_first) {
+      lean_build();
+      continue;
+    }
     Program *p = g_warm_first;
     g_warm_first = p->warm_next;
     bool base = p->warm_base;
@@ -4161,13 +4246,41 @@ static void *warmer_main(void *arg)
 
     pthread_mutex_lock(&g_warm_lock);
     p->warm = WARM_NONE;
-    if (p->dead) {
-      pthread_mutex_unlock(&g_warm_lock);
-      program_release(p);
-      pthread_mutex_lock(&g_warm_lock);
-    }
+    warm_done(p);
   }
   return nullptr;
+}
+
+static void warmers_wake(void)
+{
+  if (g_warmers < g_compilers) {
+    pthread_t t;
+    if (!pthread_create(&t, nullptr, warmer_main, nullptr)) {
+      pthread_detach(t);
+      g_warmers++;
+    }
+  }
+  pthread_cond_signal(&g_warm_work);
+}
+
+/* Asks for a pipeline without the alpha test. Until it is there, the one with
+ * the test draws the same. */
+static void lean_ask(Program *p, PipelineBase *b, uint32_t variant)
+{
+  uint32_t bit = 1u << variant;
+  if ((__atomic_load_n(&b->lean_asked, __ATOMIC_RELAXED) & bit) ||
+      (__atomic_fetch_or(&b->lean_asked, bit, __ATOMIC_RELAXED) & bit))
+    return;
+
+  LeanJob *j = malloc(sizeof(*j));
+  *j = (LeanJob){nullptr, p, b, variant};
+  pthread_mutex_lock(&g_warm_lock);
+  LeanJob **last = &g_lean_first;
+  while (*last)
+    last = &(*last)->next;
+  *last = j;
+  warmers_wake();
+  pthread_mutex_unlock(&g_warm_lock);
 }
 
 /* The formats of the vertices fit the shader, all else is a guess. */
@@ -4223,6 +4336,7 @@ static bool warm_like(Program *p, const MimeGpuProgramInfo *info,
                       const MimeGpuPipelineDesc *like)
 {
   p->like = *like;
+  p->like.no_alpha_test = false;
   if (!like->samples) {
     p->like.samples = 1;
     p->like.topology = 3;
@@ -4257,13 +4371,6 @@ static void warm_later(Program *p, const MimeGpuProgramInfo *info,
     return;
 
   pthread_mutex_lock(&g_warm_lock);
-  if (g_warmers < g_compilers) {
-    pthread_t t;
-    if (!pthread_create(&t, nullptr, warmer_main, nullptr)) {
-      pthread_detach(t);
-      g_warmers++;
-    }
-  }
   p->warm = WARM_QUEUED;
   p->warm_base = true;
   p->warm_next = nullptr;
@@ -4271,7 +4378,7 @@ static void warm_later(Program *p, const MimeGpuProgramInfo *info,
   while (*last)
     last = &(*last)->warm_next;
   *last = p;
-  pthread_cond_signal(&g_warm_work);
+  warmers_wake();
   pthread_mutex_unlock(&g_warm_lock);
 }
 
@@ -4289,6 +4396,7 @@ static void warm_wait(Program *p)
 static PipelineBase *pipeline_base(Program *p, const MimeGpuPipelineDesc *d)
 {
   MimeGpuPipelineDesc key = *d;
+  key.no_alpha_test = false;
   for (int i = 0; g_dynamic_blend && i < MIME_GPU_MAX_COLORS; i++) {
     key.color[i] = (MimeGpuColorTarget){
       .format = d->color[i].format, .logic_op = d->color[i].logic_op
@@ -4320,7 +4428,10 @@ static void pipeline_create(Channel *c, const MimeGpuPipelineCreate *pc)
   if (!p)
     return;
   warm_wait(p);
-  *pl = (Pipeline){true, pc->desc, p, pipeline_base(p, &pc->desc)};
+  *pl = (Pipeline){
+    true, pc->desc.no_alpha_test && p->alpha_test, pc->desc, p,
+    pipeline_base(p, &pc->desc)
+  };
 }
 
 static VkPipeline pipeline_variant(Pipeline *pl, uint32_t fill, bool clamp,
@@ -4331,10 +4442,19 @@ static VkPipeline pipeline_variant(Pipeline *pl, uint32_t fill, bool clamp,
   clamp = clamp && !g_depth_clamp;
   fill = g_polygon_mode ? 0 : fill;
   robust_vertex = robust_vertex && g_pipeline_robustness;
-  uint32_t i = (clamp ? 1 : 0) | (fill ? 2 : 0) | (zero_to_one ? 4 : 0) |
-               (draw_uniforms ? 8 : 0) | (robust_vertex ? 16 : 0);
+  uint32_t i = (clamp ? VARIANT_CLAMP : 0) | (fill ? VARIANT_LINES : 0) |
+               (zero_to_one ? VARIANT_ZERO_TO_ONE : 0) |
+               (draw_uniforms ? VARIANT_GROUPED : 0) |
+               (robust_vertex ? VARIANT_ROBUST : 0);
   PipelineBase *b = pl->base;
-  VkPipeline pipeline = __atomic_load_n(&b->variants[i], __ATOMIC_ACQUIRE);
+  VkPipeline pipeline;
+  if (pl->lean) {
+    pipeline = __atomic_load_n(&b->lean[i], __ATOMIC_ACQUIRE);
+    if (pipeline)
+      return pipeline;
+    lean_ask(pl->program, b, i);
+  }
+  pipeline = __atomic_load_n(&b->variants[i], __ATOMIC_ACQUIRE);
   if (pipeline)
     return pipeline;
 

@@ -272,6 +272,18 @@ void spirv_modes(const uint32_t *w, size_t n, MimeGpuStageInfo *info)
 }
 
 /* names of the form "name", "name[0]" and "block.name". */
+bool spirv_has_constants(const uint32_t *w, size_t n)
+{
+  for (size_t i = 5; i < n && w[i] >> 16; i += w[i] >> 16) {
+    uint32_t op = w[i] & 0xFFFF;
+    if (op == SpvOpFunction)
+      break;
+    if (op == OpDecorate && w[i + 2] == SpvDecorationSpecId)
+      return true;
+  }
+  return false;
+}
+
 static bool name_matches(const char *want, const char *have)
 {
     size_t n = strlen(have);

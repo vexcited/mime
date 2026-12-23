@@ -10,6 +10,7 @@
 #include "opengl32.h"
 #include "dlist.h"
 #include "fixed.h"
+#include <mime/glcompat.h>
 
 void gl_invalidate_bindings(GlContext *ctx)
 {
@@ -1057,13 +1058,20 @@ static BOOL target_matches_pipeline(const GlContext *ctx)
   return TRUE;
 }
 
+static BOOL no_alpha_test(const GlContext *ctx, const GlProgram *p)
+{
+  return p->cg_slots > MIME_GLC_STATE1 &&
+         (!ctx->ff.alpha_test || ctx->ff.alpha_func == GL_ALWAYS);
+}
+
 static BOOL same_program(const GlContext *ctx, const GlProgram *p,
                          const GlVertexInput *in)
 {
   const GlPipelineKey *k = &ctx->pipeline;
   if (!ctx->pipeline_id || (ctx->dirty & DIRTY_PIPELINE) ||
       k->program != p->id || k->program_serial != p->serial ||
-      k->provoking_last != in->provoking_last || k->mask != in->mask)
+      k->provoking_last != in->provoking_last || k->mask != in->mask ||
+      k->no_alpha_test != no_alpha_test(ctx, p))
     return FALSE;
   if ((ctx->dirty & DIRTY_TARGET) && !target_matches_pipeline(ctx))
     return FALSE;
@@ -1101,7 +1109,8 @@ static uint32_t pipeline_key(GlContext *ctx, const GlProgram *p,
   k->program = p->id;
   k->program_serial = p->serial;
   k->mask = in->mask;
-  k->samples = t->samples ? t->samples : 1;
+  k->samples = (uint16_t)(t->samples ? t->samples : 1);
+  k->no_alpha_test = (uint16_t)no_alpha_test(ctx, p);
   k->depth_format = t->depth_format;
   k->stencil_format = t->stencil_format;
   k->topology = (uint16_t)gl_pipeline_topology(ctx, p);
@@ -1155,6 +1164,7 @@ static void create_pipeline(uint32_t id, const GlPipelineKey *k)
   d->samples = k->samples;
   d->topology = k->topology;
   d->provoking_last = k->provoking_last;
+  d->no_alpha_test = (uint8_t)k->no_alpha_test;
 
   const GlPipelineItem *item = k->items;
   for (uint32_t i = 0; i < k->colors; i++, item++)

@@ -681,12 +681,21 @@ static void generate_varyings(Plan *p)
     }
 }
 
+/* Metal has no such constants with a default. */
+#ifdef __APPLE__
+#define ALPHA_CONSTANT "const bool cg_ff_alpha = true;\n"
+#else
+#define ALPHA_CONSTANT \
+  "layout(constant_id = 0) const bool cg_ff_alpha = true;\n"
+#endif
+
 static void generate_fragment_epilogue(Plan *p, int fragment_output, int outputs)
 {
     if (!fragment_output)
         return;
+    str_cat(&p->globals[1], ALPHA_CONSTANT);
     const char *first = fragment_output == 1 ? "cg_FragColor" : "cg_FragData[0]";
-    str_fmt(&p->epilogue[1], "    {\n        float a = %s.a;\n        int f = int(cg_ff_u[%d].x + 0.5);\n", first, MIME_GLC_STATE0);
+    str_fmt(&p->epilogue[1], "    if (cg_ff_alpha) {\n        float a = %s.a;\n        int f = int(cg_ff_u[%d].x + 0.5);\n", first, MIME_GLC_STATE0);
     str_fmt(&p->epilogue[1], "        float r = cg_ff_u[%d].y;\n", MIME_GLC_STATE0);
     str_fmt(&p->epilogue[1],
             "        vec2 s = cg_ff_u[%d].zw;\n"
