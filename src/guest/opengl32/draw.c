@@ -2434,6 +2434,10 @@ void gl_draw_feedback(GlContext *ctx, GLenum mode, uint32_t object, uint32_t buf
 
 static const GlVertexAttrib g_no_attribs[MIME_GPU_MAX_ATTRIBS];
 
+static void draw_vertices(GlContext *ctx, GLenum mode,
+                          const GlFfVertex *vertices, uint32_t count,
+                          uint32_t varying, uint32_t *ends, uint32_t parts);
+
 /* one fixed function draw for the vertices collected between glBegin and glEnd. */
 void gl_draw_immediate(GlContext *ctx)
 {
@@ -2443,7 +2447,7 @@ void gl_draw_immediate(GlContext *ctx)
     if (gl_lines_wanted(ctx, f->begin_mode))
         gl_lines_draw(ctx, f->begin_mode, f->vertices, count);
     else
-        gl_draw_vertices(ctx, f->begin_mode, f->vertices, count, f->varying);
+        draw_vertices(ctx, f->begin_mode, f->vertices, count, f->varying, f->ends, f->parts);
 }
 
 /* the number of vertices that make whole primitives, and 0 when there are none. */
@@ -2564,7 +2568,9 @@ static BOOL batch_indices(GlDlBatch *b, GlIndexOrder order)
   BOOL strips = primitive == 2 || primitive == 4;
   if (strips)
     n += parts - 1;
-  if (!n || !gl_heap_alloc(n * 4, &b->idx[order].mem))
+  GlMem *mem = &b->idx[order].mem;
+  if (!n || !(b->once ? gl_stream_alloc(n * 4, 16, mem) :
+                        gl_heap_alloc(n * 4, mem)))
     return FALSE;
 
   uint32_t *d = (uint32_t *)b->idx[order].mem.ptr;
@@ -2683,10 +2689,13 @@ static BOOL draw_in_pieces(GlContext *ctx, GLenum mode, const GlFfVertex *vertic
     return TRUE;
 }
 
-/* one fixed function draw of vertices that are in a batch of their own. */
-void gl_draw_vertices(GlContext *ctx, GLenum mode, const GlFfVertex *vertices, uint32_t count, uint32_t varying)
+/* Several strips or fans end at ends. */
+static void draw_vertices(GlContext *ctx, GLenum mode,
+                          const GlFfVertex *vertices, uint32_t count,
+                          uint32_t varying, uint32_t *ends, uint32_t parts)
 {
-    count = gl_whole_primitives(mode, count);
+    if (parts < 2)
+      count = gl_whole_primitives(mode, count);
     if (!count)
         return;
     if (draw_in_pieces(ctx, mode, vertices, count, varying))
@@ -2737,10 +2746,26 @@ void gl_draw_vertices(GlContext *ctx, GLenum mode, const GlFfVertex *vertices, u
             memcpy(d + texcoord, v->texcoord, 16);
     }
     const uint32_t at[4] = {0, color, normal, texcoord};
-    draw_stored(ctx, p, &in, mode, count, gl_mem(&mem), TRUE, stride, at, constants, nullptr);
+    if (parts < 2)
+      draw_stored(ctx, p, &in, mode, count, gl_mem(&mem), TRUE, stride, at,
+                  constants, nullptr);
+    else {
+      GlDlBatch joined = {
+        .mode = mode, .count = count, .ends = ends, .parts = parts,
+        .once = TRUE
+      };
+      draw_stored(ctx, p, &in, mode, count, gl_mem(&mem), TRUE, stride, at,
+                  constants, &joined);
+    }
     if (heap)
         gl_heap_free(&mem, gl_batch_fence());
     gl_device_unlock();
+}
+
+/* one fixed function draw of vertices that are in a batch of their own. */
+void gl_draw_vertices(GlContext *ctx, GLenum mode, const GlFfVertex *vertices, uint32_t count, uint32_t varying)
+{
+  draw_vertices(ctx, mode, vertices, count, varying, nullptr, 0);
 }
 
 /* ---------------------------------------------------------------- display list batches */

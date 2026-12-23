@@ -318,10 +318,7 @@ BOOL gl_dl_vertex(GlContext *ctx, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
             b->failed = TRUE;
         } else if (!b->failed) {
             GlFfVertex *v = &b->vertices[b->vertex_count++];
-            v->position[0] = x;
-            v->position[1] = y;
-            v->position[2] = z;
-            v->position[3] = w;
+            gl_ff_put(v->position, x, y, z, w);
             memcpy(v->color, b->current, sizeof(b->current));
             for (int a = 0; a < 3; a++)
                 b->unknown[a] += !((b->known >> a) & 1);
@@ -349,10 +346,7 @@ static void put4(uint8_t *p, int first, GLfloat a, GLfloat b, GLfloat c, GLfloat
 BOOL gl_dl_color(GlContext *ctx, GLfloat r, GLfloat g, GLfloat b_, GLfloat a)
 {
     GlDlBuilder *b = ctx->dl.b;
-    b->current[0][0] = r;
-    b->current[0][1] = g;
-    b->current[0][2] = b_;
-    b->current[0][3] = a;
+    gl_ff_put(b->current[0], r, g, b_, a);
     b->known |= 1;
     if (ctx->dl.in_begin || b->pending) {
         b->set |= 1;
@@ -367,9 +361,7 @@ BOOL gl_dl_color(GlContext *ctx, GLfloat r, GLfloat g, GLfloat b_, GLfloat a)
 BOOL gl_dl_normal(GlContext *ctx, GLfloat x, GLfloat y, GLfloat z)
 {
     GlDlBuilder *b = ctx->dl.b;
-    b->current[1][0] = x;
-    b->current[1][1] = y;
-    b->current[1][2] = z;
+    gl_ff_put(b->current[1], x, y, z, 0);
     b->known |= 2;
     if (ctx->dl.in_begin || b->pending) {
         b->set |= 2;
@@ -385,10 +377,7 @@ BOOL gl_dl_texcoord(GlContext *ctx, GLuint unit, GLfloat s, GLfloat t, GLfloat r
 {
     GlDlBuilder *b = ctx->dl.b;
     if (unit == 0) {
-        b->current[2][0] = s;
-        b->current[2][1] = t;
-        b->current[2][2] = r;
-        b->current[2][3] = q;
+        gl_ff_put(b->current[2], s, t, r, q);
         b->known |= 4;
         if (ctx->dl.in_begin || b->pending) {
             b->set |= 4;

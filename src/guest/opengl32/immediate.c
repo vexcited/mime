@@ -7,6 +7,9 @@
 /* How many vertices are collected before they are drawn. */
 #define PIECE (1u << 14)
 
+/* A block of more vertices gains nothing from a draw with others. */
+#define SMALL_BLOCK 512
+
 /* Draws the vertices so far and keeps those that the next ones need. */
 static BOOL draw_piece(GlContext *ctx)
 {
@@ -50,6 +53,10 @@ static BOOL draw_piece(GlContext *ctx)
 BOOL gl_ff_grow(GlContext *ctx)
 {
   GlFixed *f = &ctx->ff;
+  if (f->closed) {
+    gl_ff_settle(ctx);
+    return TRUE;
+  }
   if (f->vertex_count >= PIECE && draw_piece(ctx))
     return TRUE;
 
@@ -64,36 +71,148 @@ BOOL gl_ff_grow(GlContext *ctx)
   return TRUE;
 }
 
+void gl_api_vertex_slow(GlContext *ctx, GLfloat x, GLfloat y, GLfloat z,
+                        GLfloat w)
+{
+  if (!ctx->dl.mode || !gl_dl_vertex(ctx, x, y, z, w))
+    gl_ff_vertex(ctx, x, y, z, w);
+}
+
+void gl_api_color_slow(GlContext *ctx, GLfloat r, GLfloat g, GLfloat b,
+                       GLfloat a)
+{
+  if (!gl_dl_color(ctx, r, g, b, a))
+    gl_ff_color(ctx, r, g, b, a);
+}
+
+void gl_api_normal_slow(GlContext *ctx, GLfloat x, GLfloat y, GLfloat z)
+{
+  if (!gl_dl_normal(ctx, x, y, z))
+    gl_ff_normal(ctx, x, y, z);
+}
+
+BOOL gl_api_texcoord_slow(GlContext *ctx, GLuint unit, GLfloat s, GLfloat t,
+                          GLfloat r, GLfloat q)
+{
+  if (gl_dl_texcoord(ctx, unit, s, t, r, q))
+    return unit < 32;
+  return gl_ff_texcoord(ctx, unit, s, t, r, q);
+}
+
+/* Strips and fans need to know where each of them ends. */
+static BOOL independent(GLenum mode)
+{
+  return mode == GL_POINTS || mode == GL_LINES || mode == GL_TRIANGLES ||
+         mode == GL_QUADS;
+}
+
+/* Draws what the blocks that ended collected and keeps the open one. */
+void gl_ff_settle(GlContext *ctx)
+{
+  GlFixed *f = &ctx->ff;
+  uint32_t open = f->in_begin ? f->vertex_count - f->closed : 0;
+  f->vertex_count = f->closed;
+  f->closed = 0;
+
+  /* The current values may have changed since the last block. */
+  GLfloat current[3][4];
+  BOOL changed = memcmp(f->current, f->closed_current, sizeof(current)) != 0;
+  if (changed) {
+    memcpy(current, f->current, sizeof(current));
+    memcpy(f->current, f->closed_current, sizeof(current));
+    if (f->color_material)
+      gl_ff_track_color(ctx);
+  }
+
+  uint32_t count = f->vertex_count;
+  gl_draw_immediate(ctx);
+  f->parts = 0;
+  if (changed) {
+    memcpy(f->current, current, sizeof(current));
+    if (f->color_material)
+      gl_ff_track_color(ctx);
+  }
+
+  if (open)
+    memmove(f->vertices, f->vertices + count, open * sizeof(GlFfVertex));
+  f->vertex_count = open;
+}
+
+static void begin(GlContext *ctx, GLenum mode)
+{
+  GlFixed *f = &ctx->ff;
+  if (f->closed && f->begin_mode != mode)
+    gl_ff_settle(ctx);
+
+  if (f->closed) {
+    const GlFfVertex *last = &f->vertices[f->closed - 1];
+    f->varying |= memcmp(f->current[0], last->color, 16) ? 1 : 0;
+    f->varying |= memcmp(f->current[1], last->normal, 16) ? 2 : 0;
+    f->varying |= memcmp(f->current[2], last->texcoord, 16) ? 4 : 0;
+  }
+  else
+    f->varying = 0;
+  f->in_begin = TRUE;
+  f->begin_mode = mode;
+  f->vertex_count = f->closed;
+}
+
+/* Whether the next block may join this one in a draw. */
+static BOOL joinable(GlContext *ctx, uint32_t added)
+{
+  GlFixed *f = &ctx->ff;
+  if (added > SMALL_BLOCK || f->closed >= PIECE || f->parts == FF_JOINED ||
+      ctx->dl.mode || ctx->dl.depth || f->render_mode != GL_RENDER ||
+      gl_lines_wanted(ctx, f->begin_mode))
+    return FALSE;
+
+  GlProgram *p = ctx->current_program;
+  return !p || (gl_program_ready(p) && !p->vertex_index &&
+                !p->primitive_index);
+}
+
+static void end(GlContext *ctx)
+{
+  GlFixed *f = &ctx->ff;
+  f->in_begin = FALSE;
+  uint32_t added = gl_whole_primitives(f->begin_mode,
+                                       f->vertex_count - f->closed);
+  if (added) {
+    f->closed += added;
+    if (!independent(f->begin_mode))
+      f->ends[f->parts++] = f->closed;
+    memcpy(f->closed_current, f->current, sizeof(f->current));
+    if (!joinable(ctx, added))
+      gl_ff_settle(ctx);
+  }
+  f->vertex_count = 0;
+
+  /* A huge batch does not keep its memory. */
+  if (f->vertex_cap > (1u << 16) && !f->closed) {
+    gl_free(f->vertices);
+    f->vertices = nullptr;
+    f->vertex_cap = 0;
+  }
+}
+
 GLAPI void APIENTRY glBegin(GLenum mode)
 {
-    GL_CONTEXT_OR_RETURN();
+    GL_CONTEXT_OUTSIDE_BEGIN();
     if (mode > GL_POLYGON) {
         gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
-    GlFixed *f = &ctx->ff;
-    f->in_begin = TRUE;
-    f->begin_mode = mode;
-    f->vertex_count = 0;
-    f->varying = 0;
+    begin(ctx, mode);
 }
 
 GLAPI void APIENTRY glEnd(void)
 {
-    GL_CONTEXT_ALLOWED_IN_BEGIN();
-    GlFixed *f = &ctx->ff;
-    if (!f->in_begin) {
+    GL_CONTEXT_FOR_VERTEX();
+    if (!ctx->ff.in_begin) {
         gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
-    f->in_begin = FALSE;
-    gl_draw_immediate(ctx);
-    /* a huge batch does not keep its memory. */
-    if (f->vertex_cap > (1u << 16)) {
-        gl_free(f->vertices);
-        f->vertices = nullptr;
-        f->vertex_cap = 0;
-    }
+    end(ctx);
 }
 
 GLAPI void APIENTRY glEdgeFlag(GLboolean flag)
@@ -111,40 +230,35 @@ GLAPI void APIENTRY glEdgeFlagv(const GLboolean *flag)
 /* a rectangle is a polygon of four vertices. */
 static void rectangle(GlContext *ctx, GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2)
 {
-    GlFixed *f = &ctx->ff;
-    f->in_begin = TRUE;
-    f->begin_mode = GL_POLYGON;
-    f->vertex_count = 0;
-    f->varying = 0;
+    begin(ctx, GL_POLYGON);
     gl_ff_vertex(ctx, x1, y1, 0, 1);
     gl_ff_vertex(ctx, x2, y1, 0, 1);
     gl_ff_vertex(ctx, x2, y2, 0, 1);
     gl_ff_vertex(ctx, x1, y2, 0, 1);
-    f->in_begin = FALSE;
-    gl_draw_immediate(ctx);
+    end(ctx);
 }
 
 GLAPI void APIENTRY glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2)
 {
-    GL_CONTEXT_OR_RETURN();
+    GL_CONTEXT_OUTSIDE_BEGIN();
     rectangle(ctx, x1, y1, x2, y2);
 }
 
 GLAPI void APIENTRY glRectd(GLdouble x1, GLdouble y1, GLdouble x2, GLdouble y2)
 {
-    GL_CONTEXT_OR_RETURN();
+    GL_CONTEXT_OUTSIDE_BEGIN();
     rectangle(ctx, (GLfloat)x1, (GLfloat)y1, (GLfloat)x2, (GLfloat)y2);
 }
 
 GLAPI void APIENTRY glRecti(GLint x1, GLint y1, GLint x2, GLint y2)
 {
-    GL_CONTEXT_OR_RETURN();
+    GL_CONTEXT_OUTSIDE_BEGIN();
     rectangle(ctx, (GLfloat)x1, (GLfloat)y1, (GLfloat)x2, (GLfloat)y2);
 }
 
 GLAPI void APIENTRY glRects(GLshort x1, GLshort y1, GLshort x2, GLshort y2)
 {
-    GL_CONTEXT_OR_RETURN();
+    GL_CONTEXT_OUTSIDE_BEGIN();
     rectangle(ctx, (GLfloat)x1, (GLfloat)y1, (GLfloat)x2, (GLfloat)y2);
 }
 

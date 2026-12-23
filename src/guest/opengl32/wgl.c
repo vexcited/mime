@@ -507,9 +507,7 @@ GLAPI HGLRC WINAPI wglCreateContextAttribsARB(HDC dc, HGLRC share, const int *at
 
 static void release_current(void)
 {
-    GlContext *ctx = gl_current();
-    if (!ctx)
-        return;
+    GL_CONTEXT_ALLOWED_IN_BEGIN();
     gl_device_lock();
     gl_flush_clears(ctx);
     gl_end_pass(ctx);
@@ -682,6 +680,8 @@ void gl_surface_to_bitmap(GlContext *ctx)
 GLAPI BOOL WINAPI wglSwapBuffers(HDC dc)
 {
     GlContext *ctx = gl_current();
+    if (ctx && ctx->ff.closed)
+      gl_ff_settle(ctx);
     GlSurface *s = nullptr;
     if (ctx && ctx->dc == dc)
       s = ctx->surface;
@@ -722,8 +722,8 @@ GLAPI BOOL WINAPI wglSwapLayerBuffers(HDC dc, UINT planes)
 
 GLAPI BOOL WINAPI wglSwapIntervalEXT(int interval)
 {
-    GlContext *ctx = gl_current();
-    if (!ctx || !ctx->surface)
+    GL_CONTEXT_ALLOWED_IN_BEGIN(FALSE);
+    if (!ctx->surface)
         return FALSE;
     ctx->swap_interval = interval;
     BOOL sync = interval != 0;

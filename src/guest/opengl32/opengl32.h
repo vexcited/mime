@@ -396,7 +396,7 @@ typedef struct GlProgram {
     GlAttrib *attribs;
     uint32_t attrib_count;
     uint32_t attrib_mask;  /* locations the vertex stage reads. */
-    BOOL flat_inputs, vertex_index;
+    BOOL flat_inputs, vertex_index, primitive_index;
     /* the fixed function built-ins of GLSL the program reads, see compatglsl.c: the locations of its built-in inputs and
        the array of uniforms they are read from. */
     uint32_t cg_attribs;
@@ -558,6 +558,7 @@ typedef struct GlBlend {
 #define FF_PROJECTION_DEPTH 10
 #define FF_TEXTURE_DEPTH 10
 #define FF_LIGHTS 8
+#define FF_JOINED 1024 /* strips and fans that join in one draw. */
 #define FF_STORED_CAPS 64
 #define FF_UNIFORM_SLOTS 112
 #define FF_CLIP_PLANES 6
@@ -602,9 +603,10 @@ typedef struct GlFixed {
     GLint modelview_depth, projection_depth, texture_depth[FF_UNITS]; /* entries below the top one. */
 
     /* current values: color, normal and the texture coordinate of unit 0 stay together for the vertex copy. */
+    GLfloat fog_coord;
     GLfloat current[3][4];
     GLfloat texcoord[FF_UNITS][4];
-    GLfloat secondary[4], fog_coord; /* kept, not read by the pipeline. */
+    GLfloat secondary[4]; /* kept, not read by the pipeline. */
     GLboolean edge_flag;
 
     /* between glBegin and glEnd. */
@@ -670,6 +672,11 @@ typedef struct GlFixed {
     GLfloat current_index, clear_index;
     GLuint index_mask;
     struct GlEvalState *eval;
+
+    /* the first vertices are of blocks that ended and were not drawn yet. strips and fans of them end at ends. */
+    uint32_t closed, parts;
+    GLfloat closed_current[3][4];
+    uint32_t ends[FF_JOINED];
 } GlFixed;
 
 typedef enum GlIndexOrder {
@@ -1089,6 +1096,7 @@ BOOL gl_cg_core_violation(const char *source);
 /* draws, draw.c. */
 void gl_invalidate_bindings(GlContext *ctx);
 void gl_draw_immediate(GlContext *ctx);
+void gl_ff_settle(GlContext *ctx);
 
 /* the fixed function pipeline, fixed.c, immediate.c and fixedshader.c. */
 void gl_ff_init(GlContext *ctx);
@@ -1134,21 +1142,30 @@ void gl_draw_vertices(GlContext *ctx, GLenum mode, const GlFfVertex *vertices, u
 void gl_dl_destroy(GlContext *ctx);
 void gl_dl_shared_destroy(GlShared *shared);
 
-/* between glBegin and glEnd only the vertex commands run: any other one is a GL_INVALID_OPERATION. */
-#define GL_CONTEXT_OR_RETURN(...)                                                                                      \
+/* the commands that only collect vertices. */
+#define GL_CONTEXT_FOR_VERTEX(...)                                                                                     \
     GlContext *ctx = gl_current();                                                                                     \
     if (!ctx)                                                                                                          \
-        return __VA_ARGS__;                                                                                            \
+        return __VA_ARGS__;
+
+/* the commands allowed between glBegin and glEnd. what other blocks collected is drawn before the state changes. */
+#define GL_CONTEXT_ALLOWED_IN_BEGIN(...)                                                                               \
+    GL_CONTEXT_FOR_VERTEX(__VA_ARGS__)                                                                                 \
+    if (ctx->ff.closed)                                                                                                \
+        gl_ff_settle(ctx);
+
+/* between glBegin and glEnd only the vertex commands run: any other one is a GL_INVALID_OPERATION. */
+#define GL_CONTEXT_OUTSIDE_BEGIN(...)                                                                                  \
+    GL_CONTEXT_FOR_VERTEX(__VA_ARGS__)                                                                                 \
     if (ctx->ff.in_begin) {                                                                                            \
         gl_error(ctx, GL_INVALID_OPERATION);                                                                           \
         return __VA_ARGS__;                                                                                            \
     }
 
-/* the commands allowed between glBegin and glEnd. */
-#define GL_CONTEXT_ALLOWED_IN_BEGIN(...)                                                                               \
-    GlContext *ctx = gl_current();                                                                                     \
-    if (!ctx)                                                                                                          \
-        return __VA_ARGS__;
+#define GL_CONTEXT_OR_RETURN(...)                                                                                      \
+    GL_CONTEXT_OUTSIDE_BEGIN(__VA_ARGS__)                                                                              \
+    if (ctx->ff.closed)                                                                                                \
+        gl_ff_settle(ctx);
 
 #ifndef MIME_GL_NO_RENAME
 /* the commands a display list compiles are exported by wrappers that record them, and implemented here under another name. */

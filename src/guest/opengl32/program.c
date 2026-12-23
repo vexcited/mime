@@ -609,6 +609,10 @@ static void link_stages(GlProgram *p, const char *vs, const char *fs, const char
     gl_free(p->main_source[1]);
     p->main_source[0] = vs ? gl_strdup(vs) : nullptr;
     p->main_source[1] = fs ? gl_strdup(fs) : nullptr;
+    const char *all[] = {vs, fs, control, evaluation, geometry};
+    p->primitive_index = FALSE;
+    for (int i = 0; i < 5; i++)
+      p->primitive_index |= all[i] && strstr(all[i], "gl_PrimitiveID");
     p->stage_mask = (vs ? 1u : 0) | (control ? 2u : 0) | (evaluation ? 4u : 0) | (geometry ? 8u : 0) | (fs ? 16u : 0);
     if (p->separable && (!control != !evaluation)) {
         /* a lone tessellation stage is linked with its partner in a pipeline, there is nothing for the host to build. */

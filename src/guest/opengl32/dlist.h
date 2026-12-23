@@ -141,6 +141,7 @@ typedef struct GlDlBatch {
     uint32_t idx_count[INDEX_ORDERS], idx_prim[INDEX_ORDERS];
     uint64_t last_use;
     BOOL settled;               /* drawn by more than one batch. */
+    BOOL once;                  /* drawn a single time, so its indices are in the stream. */
 } GlDlBatch;
 
 void gl_draw_batch(GlContext *ctx, GlDlBatch *b);
