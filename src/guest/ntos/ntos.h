@@ -3066,6 +3066,7 @@ void CmNotifyRunDown(PETHREAD thread);
 /* makes the registry journal durable before power off. */
 void CmpJournalShutdown(void);
 NTSTATUS CmQueryValue(PCWSTR key_path, PCWSTR name, PULONG type, PVOID data, PULONG length);
+ULONG64 CmChildrenStamp(PCWSTR key_path);
 NTSTATUS CmQueryValueUnlessBusy(PCWSTR key_path, PCWSTR name, PULONG type, PVOID data, PULONG length);
 NTSTATUS CmSetValue(PCWSTR key_path, PCWSTR name, ULONG type, const void *data, ULONG length);
 NTSTATUS CmDeleteValue(PCWSTR key_path, PCWSTR name);

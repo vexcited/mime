@@ -3241,6 +3241,21 @@ NTSTATUS CmQueryValue(PCWSTR key_path, PCWSTR name, PULONG type, PVOID data, PUL
     return status;
 }
 
+/* changes with every key added below the path, written or deleted. */
+ULONG64 CmChildrenStamp(PCWSTR key_path)
+{
+  ULONG64 stamp = 0;
+  ExAcquireFastMutex(&CmpLock);
+  CM_NODE *node = CmpOpenPath(key_path, FALSE);
+  if (node && NT_SUCCESS(CmpLoadChildren(node))) {
+    for (CM_NODE *c = node->Child; c; c = c->Next)
+      stamp = (stamp ^ c->NameHash ^ (ULONG64)c->LastWrite.QuadPart) *
+                0x9E3779B97F4A7C15ull + 1;
+  }
+  CmpUnlock();
+  return stamp;
+}
+
 /* for the file system, which is asked while the registry may be opening its own files: no answer from a thread that holds the registry. */
 NTSTATUS CmQueryValueUnlessBusy(PCWSTR key_path, PCWSTR name, PULONG type, PVOID data, PULONG length)
 {

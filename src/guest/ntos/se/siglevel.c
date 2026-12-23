@@ -45,6 +45,39 @@ typedef struct SIGNING_ENTRY {
 static SIGNING_ENTRY *g_entries;
 static KSPIN_LOCK g_lock;
 
+/*
+ * hashing a file and indexing the catalogs are long computations on memory
+ * nobody else sees, so the kernel lock is let go meanwhile, as KiCopyUnlocked
+ * does. interrupts are off then, which bounds what one turn may do.
+ */
+#define TURN_BYTES (16u << 10)
+#define TURN_ENTRIES 64u
+
+typedef struct TURN {
+  ULONG64 Interrupts;
+  BOOLEAN Held;
+} TURN;
+
+static TURN begin_turn(void)
+{
+  TURN turn = {.Interrupts = KiDisableInterrupts()};
+
+  turn.Held = KeGetPcr()->Irql < DISPATCH_LEVEL &&
+              KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number &&
+              !KiDispatcherLockHeld();
+  if (turn.Held)
+    KiReleaseKernelLock();
+
+  return turn;
+}
+
+static void end_turn(TURN turn)
+{
+  if (turn.Held)
+    KiAcquireKernelLock();
+  KiRestoreInterrupts(turn.Interrupts);
+}
+
 void *mime_crypto_alloc(size_t size)
 {
     void *p = ExAllocatePool2(POOL_FLAG_PAGED, size ? size : 1, 'cSiC');
@@ -569,6 +602,25 @@ static void copy_key(const UCHAR *key, SIZE_T size, PUCHAR *out,
   *out_size = (ULONG)size;
 }
 
+/* the level of a root whose key ci.dll knows, or none. */
+static UCHAR known_root_level(const CERT *root, PULONG out_flags,
+                              PULONG out_root_policy)
+{
+  UCHAR hash[MIME_HASH_MAX_DIGEST];
+  mime_hash(&mime_sha256, root->KeyInfo.Start, root->KeyInfo.Total, hash);
+  for (ULONG m = 0; m < RTL_NUMBER_OF(g_microsoft_roots); m++) {
+    if (memcmp(hash, g_microsoft_roots[m].Key,
+               sizeof(g_microsoft_roots[m].Key)))
+      continue;
+    if (out_flags)
+      *out_flags = g_microsoft_roots[m].Flags;
+    if (out_root_policy)
+      *out_root_policy = g_microsoft_roots[m].RootPolicy;
+    return g_microsoft_roots[m].Level;
+  }
+  return 0;
+}
+
 /* the level of the root that issued the top of a chain: microsoft, another root of the machine, or none. */
 static UCHAR root_level_ex(const CERT *top, PUCHAR *root_spki, PULONG root_spki_size, PULONG out_flags,
                            PULONG out_root_policy)
@@ -612,18 +664,9 @@ static UCHAR root_level_ex(const CERT *top, PUCHAR *root_spki, PULONG root_spki_
                 !blob_certificate(blob, length, &der, &der_size) || !cert_parse(der, der_size, &root) ||
                 !same(&root.Subject, &top->Issuer) || !signed_by(top, &root))
                 continue;
-            level = LEVEL_AUTHENTICODE;
-            UCHAR hash[MIME_HASH_MAX_DIGEST];
-            mime_hash(&mime_sha256, root.KeyInfo.Start, root.KeyInfo.Total, hash);
-            for (ULONG m = 0; m < RTL_NUMBER_OF(g_microsoft_roots); m++) {
-                if (!memcmp(hash, g_microsoft_roots[m].Key, sizeof(g_microsoft_roots[m].Key))) {
-                    level = g_microsoft_roots[m].Level;
-                    if (out_flags)
-                        *out_flags = g_microsoft_roots[m].Flags;
-                    if (out_root_policy)
-                        *out_root_policy = g_microsoft_roots[m].RootPolicy;
-                }
-            }
+            level = known_root_level(&root, out_flags, out_root_policy);
+            if (!level)
+              level = LEVEL_AUTHENTICODE;
             copy_key(root.KeyInfo.Start, root.KeyInfo.Total, root_spki, root_spki_size);
         }
         ZwClose(key);
@@ -638,6 +681,33 @@ static UCHAR root_level_ex(const CERT *top, PUCHAR *root_spki, PULONG root_spki_
         copy_key(g_code_verification_key, sizeof(g_code_verification_key), root_spki, root_spki_size);
     }
     return level;
+}
+
+/* the same for a root the signature brings along, which has to be known. */
+static UCHAR own_root_level(const CERT *certs, ULONG count, const CERT *top,
+                            PUCHAR *root_spki, PULONG root_spki_size,
+                            PULONG out_flags, PULONG out_root_policy)
+{
+  for (ULONG i = 0; i < count; i++) {
+    const CERT *root = &certs[i];
+    if (!same(&root->Subject, &root->Issuer) ||
+        !same(&root->Subject, &top->Issuer) || !signed_by(top, root))
+      continue;
+    UCHAR level = known_root_level(root, out_flags, out_root_policy);
+    if (level) {
+      copy_key(root->KeyInfo.Start, root->KeyInfo.Total, root_spki,
+               root_spki_size);
+      return level;
+    }
+  }
+  return 0;
+}
+
+/* changes with every certificate added to, changed in or taken from them. */
+static ULONG64 root_stores_stamp(void)
+{
+  return CmChildrenStamp(STORES L"ROOT\\Certificates") * 31 +
+         CmChildrenStamp(STORES L"AuthRoot\\Certificates");
 }
 
 /* the cross certificate microsoft gave the root that issued a certificate. */
@@ -683,6 +753,8 @@ static UCHAR build_trusted_chain(CERT *certs, ULONG cert_count, CERT *leaf, CERT
         chain[0] = leaf;
     for (ULONG depth = 0; depth <= cert_count; depth++) {
         UCHAR level = root_level_ex(top, root_spki, root_spki_size, out_flags, out_root_policy);
+        if (!level)
+          level = own_root_level(certs, cert_count, top, root_spki, root_spki_size, out_flags, out_root_policy);
         if (level) {
             /* windows goes on to the root of microsoft when there is a way. */
             CERT *cross = out_flags && *out_flags == ROOT_FLAGS_OTHER ? cross_certificate(certs, cert_count, top)
@@ -728,10 +800,17 @@ static UCHAR build_trusted_chain(CERT *certs, ULONG cert_count, CERT *leaf, CERT
 
 /* ------------------------------------------------------------------ the file */
 
+/* the digest last taken, a check often needs the same one again. */
+typedef struct DIGEST {
+  const MimeHashAlg *Alg;
+  UCHAR Value[MIME_HASH_MAX_DIGEST];
+} DIGEST;
+
 typedef struct IMAGE {
     HANDLE File;
     LONG64 Size;
     ULONG ChecksumAt, DirectoryAt, SignatureAt, SignatureSize;
+    DIGEST *Last;
 } IMAGE;
 
 static NTSTATUS read_at(HANDLE file, LONG64 offset, void *buffer, ULONG length)
@@ -768,9 +847,27 @@ static BOOLEAN image_layout(IMAGE *m)
     return TRUE;
 }
 
+static void hash_update(const MimeHashAlg *alg, MimeHashCtx *ctx,
+                        const UCHAR *data, ULONG length)
+{
+  while (length) {
+    ULONG n = length < TURN_BYTES ? length : TURN_BYTES;
+    TURN turn = begin_turn();
+
+    alg->update(ctx, data, n);
+    end_turn(turn);
+    data += n;
+    length -= n;
+  }
+}
+
 /* the authenticode hash: the file but its checksum, its certificate entry and the table itself. */
 static BOOLEAN image_hash(const IMAGE *m, const MimeHashAlg *alg, UCHAR *out)
 {
+    if (m->Last && m->Last->Alg == alg) {
+      memcpy(out, m->Last->Value, alg->digest_size);
+      return TRUE;
+    }
     UCHAR *buffer = ExAllocatePool2(POOL_FLAG_PAGED, CHUNK, 'cSiC');
     MimeHashCtx *ctx = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(MimeHashCtx), 'cSiC');
     BOOLEAN ok = buffer && ctx;
@@ -787,12 +884,16 @@ static BOOLEAN image_hash(const IMAGE *m, const MimeHashAlg *alg, UCHAR *out)
             ULONG n = ranges[r][1] - at < CHUNK ? (ULONG)(ranges[r][1] - at) : CHUNK;
             ok = NT_SUCCESS(read_at(m->File, at, buffer, n));
             if (ok)
-                alg->update(ctx, buffer, n);
+                hash_update(alg, ctx, buffer, n);
             at += n;
         }
     }
     if (ok)
         alg->final(ctx, out);
+    if (ok && m->Last) {
+      m->Last->Alg = alg;
+      memcpy(m->Last->Value, out, alg->digest_size);
+    }
     if (buffer)
         ExFreePool(buffer);
     if (ctx)
@@ -2152,6 +2253,7 @@ static CI_CAT_ENTRY_ *g_cat_entries;
 static ULONG g_cat_entry_count;
 static PWSTR *g_cat_names;
 static ULONG g_cat_count;
+static ULONG g_cat_generation; /* counts the indexes built. */
 
 static BOOLEAN catroot_stamp(LONGLONG *stamp)
 {
@@ -2197,14 +2299,49 @@ static void cat_sift(CI_CAT_ENTRY_ *e, ULONG at, ULONG count)
 
 static void cat_sort(CI_CAT_ENTRY_ *e, ULONG count)
 {
-    for (ULONG i = count / 2; i-- > 0;)
-        cat_sift(e, i, count);
-    for (ULONG i = count; i-- > 1;) {
-        CI_CAT_ENTRY_ t = e[0];
-        e[0] = e[i];
-        e[i] = t;
-        cat_sift(e, 0, i);
+    for (ULONG i = count / 2; i;) {
+        TURN turn = begin_turn();
+        for (ULONG n = 0; i && n < TURN_ENTRIES; n++)
+            cat_sift(e, --i, count);
+        end_turn(turn);
     }
+    for (ULONG i = count; i > 1;) {
+        TURN turn = begin_turn();
+        for (ULONG n = 0; i > 1 && n < TURN_ENTRIES; n++) {
+            CI_CAT_ENTRY_ t = e[0];
+            e[0] = e[--i];
+            e[i] = t;
+            cat_sift(e, 0, i);
+        }
+        end_turn(turn);
+    }
+}
+
+/* the digests of a catalog: every octet string as long as one. */
+static void index_catalog(const UCHAR *data, ULONG size, ULONG cat_index)
+{
+  for (ULONG i = 0; i + 22 <= size && g_cat_entry_count < CI_CAT_ENTRY_LIMIT;) {
+    TURN turn = begin_turn();
+    ULONG stop = size - i < TURN_BYTES ? size : i + TURN_BYTES;
+
+    while (i < stop && i + 22 <= size &&
+           g_cat_entry_count < CI_CAT_ENTRY_LIMIT) {
+      ULONG length = data[i] == 0x04 ? data[i + 1] : 0;
+
+      if ((length == 32 && i + 34 <= size) || length == 20) {
+        ULONG64 key;
+
+        memcpy(&key, data + i + 2, sizeof(key));
+        g_cat_entries[g_cat_entry_count++] =
+          (CI_CAT_ENTRY_){key, cat_index, i};
+        i += 2 + length;
+      }
+      else {
+        i++;
+      }
+    }
+    end_turn(turn);
+  }
 }
 
 static BOOLEAN ends_with_cat(const WCHAR *name, ULONG chars)
@@ -2231,6 +2368,7 @@ static void build_cat_index_locked(void)
     }
     g_cat_entry_count = 0;
     g_cat_count = 0;
+    g_cat_generation++;
 
     UNICODE_STRING dir_name = RTL_CONSTANT_STRING(CI_CATROOT_DIR);
     OBJECT_ATTRIBUTES oa;
@@ -2298,20 +2436,7 @@ static void build_cat_index_locked(void)
                                 ULONG cat_idx = g_cat_count++;
                                 g_cat_names[cat_idx] = full;
                                 full = nullptr;
-                                for (ULONG i = 0; i + 22 <= fsz && g_cat_entry_count < CI_CAT_ENTRY_LIMIT;) {
-                                    if (file_buf[i] == 0x04) {
-                                        ULONG dlen = file_buf[i + 1];
-                                        if ((dlen == 32 && i + 34 <= fsz) || (dlen == 20 && i + 22 <= fsz)) {
-                                            ULONG64 key;
-                                            memcpy(&key, file_buf + i + 2, sizeof(key));
-                                            g_cat_entries[g_cat_entry_count++] =
-                                                (CI_CAT_ENTRY_){key, cat_idx, i};
-                                            i += 2 + dlen;
-                                            continue;
-                                        }
-                                    }
-                                    i++;
-                                }
+                                index_catalog(file_buf, fsz, cat_idx);
                             }
                         }
                         ZwClose(fh);
@@ -2337,14 +2462,9 @@ cleanup:
     g_cat_loaded = TRUE;
 }
 
-static NTSTATUS lookup_hash_in_catalogs_once(const UCHAR *hash, ULONG hash_size, BOOLEAN reload,
-                                             UCHAR requested_level, ULONG roots, PVOID signer_policy_out,
-                                             PUNICODE_STRING catalog_name_out, PLARGE_INTEGER signing_time,
-                                             PVOID tsa_policy_out, UCHAR *out_level, UCHAR out_leaf_thumb[32])
+/* takes the lock of the index, which is up to date then. */
+static void lock_catalogs(BOOLEAN reload)
 {
-    NTSTATUS NTAPI RtlDuplicateUnicodeString(ULONG flags, PCUNICODE_STRING source, PUNICODE_STRING target);
-    if (!hash || (hash_size != 20 && hash_size != 32))
-        return STATUS_NOT_FOUND;
     if (!__atomic_load_n(&g_cat_lock_init, __ATOMIC_ACQUIRE)) {
         ExInitializeFastMutex(&g_cat_lock);
         __atomic_store_n(&g_cat_lock_init, TRUE, __ATOMIC_RELEASE);
@@ -2359,6 +2479,66 @@ static NTSTATUS lookup_hash_in_catalogs_once(const UCHAR *hash, ULONG hash_size,
             g_cat_stamp = stamp;
         }
     }
+}
+
+/*
+ * files with neither a signature that holds nor a place in a catalog, by all
+ * that took part in finding that out, which hashes the whole file twice. a
+ * file with no signature depends on the catalogs only.
+ */
+#define UNVERIFIED_FILES 1024u
+
+typedef struct UNVERIFIED_FILE {
+  LARGE_INTEGER FileId, Created, Changed, LastWrite, Size;
+  ULONG64 Stores;
+  ULONG Generation, Roots;
+  ULONG64 Level; /* as wide as this to leave no gap, they are compared whole. */
+} UNVERIFIED_FILE;
+
+static UNVERIFIED_FILE *g_unverified;
+
+static UNVERIFIED_FILE *unverified_slot(const UNVERIFIED_FILE *file)
+{
+  ULONG64 hash = ((ULONG64)file->FileId.QuadPart ^
+                  (ULONG64)file->Roots << 40 ^ file->Level << 56) *
+                 0x9E3779B97F4A7C15ull;
+
+  return &g_unverified[(ULONG)(hash >> 32) % UNVERIFIED_FILES];
+}
+
+/* fills in the generation of the catalogs, to note the file with. */
+static BOOLEAN known_unverified(UNVERIFIED_FILE *file)
+{
+  lock_catalogs(FALSE);
+  file->Generation = g_cat_generation;
+  BOOLEAN known =
+    g_unverified && !memcmp(unverified_slot(file), file, sizeof(*file));
+  ExReleaseFastMutex(&g_cat_lock);
+
+  return known;
+}
+
+static void note_unverified(const UNVERIFIED_FILE *file)
+{
+  ExAcquireFastMutex(&g_cat_lock);
+  if (!g_unverified)
+    g_unverified = ExAllocatePool2(
+      POOL_FLAG_PAGED, UNVERIFIED_FILES * sizeof(*g_unverified), 'cSiC'
+    );
+  if (g_unverified)
+    *unverified_slot(file) = *file;
+  ExReleaseFastMutex(&g_cat_lock);
+}
+
+static NTSTATUS lookup_hash_in_catalogs_once(const UCHAR *hash, ULONG hash_size, BOOLEAN reload,
+                                             UCHAR requested_level, ULONG roots, PVOID signer_policy_out,
+                                             PUNICODE_STRING catalog_name_out, PLARGE_INTEGER signing_time,
+                                             PVOID tsa_policy_out, UCHAR *out_level, UCHAR out_leaf_thumb[32])
+{
+    NTSTATUS NTAPI RtlDuplicateUnicodeString(ULONG flags, PCUNICODE_STRING source, PUNICODE_STRING target);
+    if (!hash || (hash_size != 20 && hash_size != 32))
+        return STATUS_NOT_FOUND;
+    lock_catalogs(reload);
 
     NTSTATUS status = STATUS_NOT_FOUND;
     if (!g_cat_entries || !g_cat_entry_count) {
@@ -2378,6 +2558,8 @@ static NTSTATUS lookup_hash_in_catalogs_once(const UCHAR *hash, ULONG hash_size,
     }
 
     for (ULONG i = lo; i < g_cat_entry_count && g_cat_entries[i].Key == key; i++) {
+        /* a catalog that cannot be read now is not the same as no catalog. */
+        status = STATUS_INVALID_IMAGE_HASH_;
         ULONG idx = g_cat_entries[i].CatIndex;
         ULONG off = g_cat_entries[i].Offset;
         PWSTR path = g_cat_names[idx];
@@ -2617,7 +2799,8 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
     if (!NT_SUCCESS(status))
         goto done;
 
-    IMAGE m = {h, st.Size.QuadPart};
+    DIGEST last = {};
+    IMAGE m = {.File = h, .Size = st.Size.QuadPart, .Last = &last};
     if (!image_layout(&m)) {
         status = STATUS_INVALID_IMAGE_HASH_;
         goto done;
@@ -2640,6 +2823,18 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
     UCHAR level = 0;
     UCHAR sig_type = 0;
     status = STATUS_INVALID_IMAGE_HASH_;
+    UNVERIFIED_FILE unverified = {
+      .FileId = st.FileId,
+      .Created = st.Created,
+      .Changed = st.Changed,
+      .LastWrite = st.LastWrite,
+      .Size = st.Size,
+      .Stores = m.SignatureSize ? root_stores_stamp() : 0,
+      .Roots = m.SignatureSize ? roots : 0,
+      .Level = m.SignatureSize ? requested_level : 0,
+    };
+    if (known_unverified(&unverified))
+      goto done;
     if (m.SignatureSize && m.SignatureSize <= MAX_SIGNATURE &&
         m.SignatureSize >= 8 &&
         (LONG64)m.SignatureAt + m.SignatureSize <= m.Size) {
@@ -2658,8 +2853,10 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
       }
     }
     if (!NT_SUCCESS(status) && status != STATUS_BUFFER_TOO_SMALL) {
+      BOOLEAN refused = status == STATUS_INVALID_IMAGE_HASH_;
       UCHAR img_hash[MIME_HASH_MAX_DIGEST];
       const MimeHashAlg *algs[2] = {&mime_sha256, &mime_sha1};
+      ULONG unlisted = 0;
       status = STATUS_INVALID_IMAGE_HASH_;
       for (ULONG a = 0; a < 2; a++) {
         if (!image_hash(&m, algs[a], img_hash))
@@ -2668,6 +2865,7 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
             img_hash, (ULONG)algs[a]->digest_size, FALSE, requested_level,
             roots, signer_policy_out, nullptr, signing_time, tsa_policy_out,
             &level, st.Thumbprint);
+        unlisted += status == STATUS_NOT_FOUND;
         if (NT_SUCCESS(status)) {
           sig_type = level >= LEVEL_WINDOWS ? 7 : 3;
           if (thumbprint_algorithm)
@@ -2686,6 +2884,8 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
           break;
         }
       }
+      if (refused && unlisted == RTL_NUMBER_OF(algs))
+        note_unverified(&unverified);
       if (!NT_SUCCESS(status) && status != STATUS_BUFFER_TOO_SMALL)
         status = STATUS_INVALID_IMAGE_HASH_;
     }
