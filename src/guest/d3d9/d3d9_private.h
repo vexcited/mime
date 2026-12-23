@@ -264,6 +264,7 @@ void D9ForgetSwapChain(D9Device *device, D9SwapChain *swapchain);
 #define D9_VS_CONSTANTS 256
 #define D9_PS_CONSTANTS 224
 
+/* bytes of draws from memory. the context reads them from the start, so that draws of one stride need no new binding. */
 typedef struct D9Ring {
     ID3D11Buffer *buffer;
     UINT size, used;
@@ -364,6 +365,9 @@ struct D9Device {
     UINT bound_bucket[2];
     ID3D11Buffer *zeros;
     D9Ring up_vertices, up_indices;
+    /* what the context reads from the rings, 0 for the program's own stream 0 and indices. */
+    UINT up_stride;
+    DXGI_FORMAT up_format;
     /* ProcessVertices' stream output and its readback copy. */
     ID3D11Buffer *processed, *processed_read;
     UINT processed_size;

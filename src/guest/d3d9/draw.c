@@ -724,13 +724,27 @@ static BOOL set_up(D9Device *d, D3DPRIMITIVETYPE type)
     return TRUE;
 }
 
-static void bind_buffers(D9Device *d)
+/* up_stride and up_format are not 0 for draws from memory, which read the rings. */
+static void bind_buffers(D9Device *d, UINT up_stride, DXGI_FORMAT up_format)
 {
   ID3D11DeviceContext1 *ctx = d->context;
+  if (d->up_stride != up_stride) {
+    d->up_stride = up_stride;
+    d->streams_dirty |= 1;
+  }
+  if (d->up_format != up_format) {
+    d->up_format = up_format;
+    d->indices_dirty = TRUE;
+  }
   for (UINT m = d->streams_dirty & ((1u << D9_MAX_STREAMS) - 1); m; m &= m - 1) {
     UINT i = (UINT)__builtin_ctz(m), stride = d->streams[i].stride, offset = d->streams[i].offset;
     D9Buffer *b = d->streams[i].buffer;
     ID3D11Buffer *buffer = b ? b->buffer : nullptr;
+    if (!i && up_stride) {
+      buffer = d->up_vertices.buffer;
+      stride = up_stride;
+      offset = 0;
+    }
     ctx->lpVtbl->IASetVertexBuffers(ctx, i, 1, &buffer, &stride, &offset);
   }
   d->streams_dirty = 0;
@@ -740,7 +754,11 @@ static void bind_buffers(D9Device *d)
   D9Buffer *b = d->indices;
   if (d->indices_dirty) {
     BOOL wide = b && b->base.d3d_format == D3DFMT_INDEX32;
-    ctx->lpVtbl->IASetIndexBuffer(ctx, b ? b->buffer : nullptr, wide ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
+    if (up_format)
+      ctx->lpVtbl->IASetIndexBuffer(ctx, d->up_indices.buffer, up_format, 0);
+    else
+      ctx->lpVtbl->IASetIndexBuffer(ctx, b ? b->buffer : nullptr, wide ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
+                                    0);
     d->indices_dirty = FALSE;
   }
   if (b)
@@ -748,7 +766,7 @@ static void bind_buffers(D9Device *d)
 }
 
 /* FALSE when the draw cannot be made. */
-static BOOL prepare(D9Device *d, D3DPRIMITIVETYPE type)
+static BOOL prepare(D9Device *d, D3DPRIMITIVETYPE type, UINT up_stride, DXGI_FORMAT up_format)
 {
   if (d->setup_dirty || type != d->setup_type || (d->state_groups & D9_STATES_SETUP) || d->ff_dirty ||
       d->targets_dirty || d->viewport_dirty || d->internal_dirty) {
@@ -759,7 +777,7 @@ static BOOL prepare(D9Device *d, D3DPRIMITIVETYPE type)
   else if (d->state_groups) {
     bind_states(d);
   }
-  bind_buffers(d);
+  bind_buffers(d, up_stride, up_format);
   if (d->vs_consts_dirty) {
     upload_constants(d, FALSE, d->bound_vs->info, d->bound_vs_ff);
     d->vs_consts_dirty = FALSE;
@@ -771,7 +789,7 @@ static BOOL prepare(D9Device *d, D3DPRIMITIVETYPE type)
   return TRUE;
 }
 
-BOOL D9PrepareDraw(D9Device *d, D3DPRIMITIVETYPE type) { return prepare(d, type); }
+BOOL D9PrepareDraw(D9Device *d, D3DPRIMITIVETYPE type) { return prepare(d, type, 0, d->up_format); }
 
 /* ------------------------------------------------------------------ the draws */
 
@@ -780,7 +798,7 @@ HRESULT D9Draw(D9Device *d, D3DPRIMITIVETYPE type, UINT start, UINT primitives)
     UINT vertices = D9VertexCount(type, primitives);
     if (!vertices)
         return type < D3DPT_POINTLIST || type > D3DPT_TRIANGLEFAN ? D3DERR_INVALIDCALL : D3D_OK;
-    if (prepare(d, type))
+    if (prepare(d, type, 0, d->up_format))
         d->context->lpVtbl->Draw(d->context, vertices, start);
     return D3D_OK;
 }
@@ -792,7 +810,7 @@ HRESULT D9DrawIndexed(D9Device *d, D3DPRIMITIVETYPE type, INT base, UINT start, 
         return D3DERR_INVALIDCALL;
     if (!indices)
         return type < D3DPT_POINTLIST || type > D3DPT_TRIANGLEFAN ? D3DERR_INVALIDCALL : D3D_OK;
-    if (!prepare(d, type))
+    if (!prepare(d, type, 0, DXGI_FORMAT_UNKNOWN))
         return D3D_OK;
     UINT instances = d->stream_freq[0] & D3DSTREAMSOURCE_INDEXEDDATA ? d->stream_freq[0] & 0x3FFFFFFF : 1;
     if (instances > 1 || (d->stream_freq[0] & D3DSTREAMSOURCE_INDEXEDDATA))
@@ -802,8 +820,8 @@ HRESULT D9DrawIndexed(D9Device *d, D3DPRIMITIVETYPE type, INT base, UINT start, 
     return D3D_OK;
 }
 
-/* draws from memory write to a ring the gpu reads, discarded when it wraps. */
-static BOOL ring_write(D9Device *d, D9Ring *ring, UINT bind, const void *data, UINT size, UINT *offset)
+/* draws from memory write to a ring the gpu reads, discarded when it wraps. first counts in units of the draw. */
+static BOOL ring_write(D9Device *d, D9Ring *ring, UINT bind, const void *data, UINT size, UINT unit, UINT *first)
 {
     ID3D11DeviceContext1 *ctx = d->context;
     if (!ring->buffer || size > ring->size) {
@@ -816,8 +834,11 @@ static BOOL ring_write(D9Device *d, D9Ring *ring, UINT bind, const void *data, U
             return FALSE;
         }
         ring->used = ring->size;
+        d->streams_dirty |= 1;
+        d->indices_dirty = TRUE;
     }
     D3D11_MAP map = D3D11_MAP_WRITE_NO_OVERWRITE;
+    ring->used = (ring->used + unit - 1) / unit * unit;
     if (ring->used + size > ring->size) {
         map = D3D11_MAP_WRITE_DISCARD;
         ring->used = 0;
@@ -827,16 +848,17 @@ static BOOL ring_write(D9Device *d, D9Ring *ring, UINT bind, const void *data, U
         return FALSE;
     memcpy((BYTE *)m.pData + ring->used, data, size);
     ctx->lpVtbl->Unmap(ctx, (ID3D11Resource *)ring->buffer, 0);
-    *offset = ring->used;
-    ring->used = D9_ALIGN(ring->used + size, 16);
+    *first = ring->used / unit;
+    ring->used += size;
     return TRUE;
 }
 
 /* like direct3d 9, draws from memory leave stream 0 unbound, and the indices for indexed ones. */
 static void unbind_up(D9Device *d, BOOL indexed)
 {
-    D9DeviceSetStream(d, 0, nullptr, 0, 0);
-    if (indexed)
+    if (d->streams[0].buffer)
+        D9DeviceSetStream(d, 0, nullptr, 0, 0);
+    if (indexed && d->indices)
         D9DeviceSetIndices(d, nullptr);
 }
 
@@ -848,17 +870,11 @@ HRESULT D9DrawUP(D9Device *d, D3DPRIMITIVETYPE type, UINT primitives, const void
     unbind_up(d, FALSE);
     if (!vertices)
         return D3D_OK;
-    UINT offset;
-    if (!ring_write(d, &d->up_vertices, D3D11_BIND_VERTEX_BUFFER, data, vertices * stride, &offset))
+    UINT first;
+    if (!ring_write(d, &d->up_vertices, D3D11_BIND_VERTEX_BUFFER, data, vertices * stride, stride, &first))
         return E_OUTOFMEMORY;
-    ID3D11DeviceContext1 *ctx = d->context;
-    ctx->lpVtbl->IASetVertexBuffers(ctx, 0, 1, &d->up_vertices.buffer, &stride, &offset);
-    d->streams_dirty |= 1;
-    if (prepare(d, type)) {
-        ctx->lpVtbl->IASetVertexBuffers(ctx, 0, 1, &d->up_vertices.buffer, &stride, &offset);
-        ctx->lpVtbl->Draw(ctx, vertices, 0);
-    }
-    d->streams_dirty |= 1;
+    if (prepare(d, type, stride, d->up_format))
+        d->context->lpVtbl->Draw(d->context, vertices, first);
     return D3D_OK;
 }
 
@@ -872,23 +888,14 @@ HRESULT D9DrawIndexedUP(D9Device *d, D3DPRIMITIVETYPE type, UINT min_index, UINT
     if (!count)
         return D3D_OK;
     UINT index_size = format == D3DFMT_INDEX32 ? 4 : 2;
-    UINT voffset, ioffset;
+    UINT vfirst, ifirst;
     /* only vertices from the lowest index on, indices made relative to it. */
     if (!ring_write(d, &d->up_vertices, D3D11_BIND_VERTEX_BUFFER, (const BYTE *)data + (SIZE_T)min_index * stride,
-                    vertex_count * stride, &voffset) ||
-        !ring_write(d, &d->up_indices, D3D11_BIND_INDEX_BUFFER, indices, count * index_size, &ioffset))
+                    vertex_count * stride, stride, &vfirst) ||
+        !ring_write(d, &d->up_indices, D3D11_BIND_INDEX_BUFFER, indices, count * index_size, index_size, &ifirst))
         return E_OUTOFMEMORY;
-    ID3D11DeviceContext1 *ctx = d->context;
-    d->streams_dirty |= 1;
-    d->indices_dirty = TRUE;
-    if (prepare(d, type)) {
-        ctx->lpVtbl->IASetVertexBuffers(ctx, 0, 1, &d->up_vertices.buffer, &stride, &voffset);
-        ctx->lpVtbl->IASetIndexBuffer(ctx, d->up_indices.buffer,
-                                      index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, ioffset);
-        ctx->lpVtbl->DrawIndexed(ctx, count, 0, -(INT)min_index);
-    }
-    d->streams_dirty |= 1;
-    d->indices_dirty = TRUE;
+    if (prepare(d, type, stride, index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT))
+        d->context->lpVtbl->DrawIndexed(d->context, count, ifirst, (INT)(vfirst - min_index));
     return D3D_OK;
 }
 
