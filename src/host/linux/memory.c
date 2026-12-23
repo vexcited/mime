@@ -18,10 +18,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/fs.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -432,10 +434,124 @@ static void *monitor_main(void *arg)
     }
 }
 
+#if defined(PAGEMAP_SCAN) && defined(MADV_COLLAPSE)
+#define HUGE_BLOCK (2ull << 20)
+#define HUGE_FILLED 448 /* of the 512 pages, fewer would grow the process. */
+#define HUGE_BATCH 4
+#define HUGE_NAP_MS 10 /* for each block, its pages are out of reach while they are copied. */
+#define HUGE_WAIT_MS 2000
+#define HUGE_LONGEST_WAIT_MS 64000
+
+static void nap_ms(uint32_t ms)
+{
+  struct timespec t = {ms / 1000, ms % 1000 * 1000000l};
+  nanosleep(&t, nullptr);
+}
+
+/* false when the host has no block to give. */
+static bool make_huge(MimeVm *vm, uint64_t block, uint32_t count,
+                      uint32_t *made)
+{
+  uint8_t *at = vm->ram + block * HUGE_BLOCK;
+  int failed = madvise(at, count * HUGE_BLOCK, MADV_COLLAPSE) ? errno : 0;
+  nap_ms(count * HUGE_NAP_MS);
+  if (!failed)
+    *made += count;
+  return failed != ENOMEM;
+}
+
+/* goes through the guest's memory once and returns the blocks it made huge. */
+static uint32_t huge_pass(MimeVm *vm, int pagemap)
+{
+  struct page_region found[256];
+  uintptr_t at = (uintptr_t)vm->ram, end = at + vm->ram_size;
+  uint64_t block = ~0ull, run = 0;
+  uint32_t pages = 0, count = 0, made = 0;
+
+  while (at < end && !vm->stopping) {
+    struct pm_scan_arg scan = {
+      .size = sizeof(scan),
+      .start = at,
+      .end = end,
+      .vec = (uintptr_t)found,
+      .vec_len = 256,
+      .category_inverted = PAGE_IS_HUGE,
+      .category_mask = PAGE_IS_PRESENT | PAGE_IS_HUGE,
+      .return_mask = PAGE_IS_PRESENT,
+    };
+    int n = ioctl(pagemap, PAGEMAP_SCAN, &scan);
+    if (n < 0 || scan.walk_end <= at)
+      break;
+    at = scan.walk_end;
+
+    for (int i = 0; i < n; i++) {
+      uint64_t from = found[i].start - (uintptr_t)vm->ram;
+      uint64_t to = found[i].end - (uintptr_t)vm->ram;
+      while (from < to) {
+        uint64_t next = MIME_MIN(to, (from / HUGE_BLOCK + 1) * HUGE_BLOCK);
+        if (from / HUGE_BLOCK != block) {
+          block = from / HUGE_BLOCK;
+          pages = 0;
+        }
+        uint32_t before = pages;
+        pages += (uint32_t)((next - from) / MIME_HOST_PAGE);
+        from = next;
+        if (before >= HUGE_FILLED || pages < HUGE_FILLED)
+          continue;
+
+        /* a call makes every processor of the host empty its lists. */
+        if (count && (block != run + count || count == HUGE_BATCH)) {
+          if (!make_huge(vm, run, count, &made))
+            return made;
+          count = 0;
+        }
+        if (!count++)
+          run = block;
+      }
+    }
+  }
+  if (count)
+    make_huge(vm, run, count, &made);
+  return made;
+}
+
+/*
+ * the kernel backs a block with a huge page at the first touch only when it has one at hand, which it rarely has on a
+ * host that is up for days, and then takes half an hour to replace the small ones. each miss of a processor's TLB
+ * costs the guest a walk through two sets of tables, so this does it within seconds. it keeps the priority of the
+ * others: it holds the lock of the address space, and set aside with it every vcpu that takes a fault would wait.
+ */
+static void *huge_main(void *arg)
+{
+  MimeVm *vm = arg;
+  mime_set_thread_name("mime-hugepages");
+  int pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+  uint32_t wait = HUGE_WAIT_MS;
+  while (pagemap >= 0) {
+    for (uint32_t slept = 0; slept < wait && !vm->stopping; slept += 500)
+      nap_ms(500);
+    if (vm->stopping)
+      break;
+    bool made = __atomic_load_n(&vm->shared->memory_pressure,
+                                __ATOMIC_RELAXED) == MIME_MEMORY_NORMAL &&
+      huge_pass(vm, pagemap);
+    wait = made ? HUGE_WAIT_MS : MIME_MIN(wait * 2, HUGE_LONGEST_WAIT_MS);
+  }
+  if (pagemap >= 0)
+    close(pagemap);
+  return nullptr;
+}
+#endif
+
 void mime_memory_monitor_start(MimeVm *vm)
 {
     mime_memory_publish(vm);
     pthread_t thread;
     if (pthread_create(&thread, nullptr, monitor_main, vm) == 0)
         pthread_detach(thread);
+#if defined(PAGEMAP_SCAN) && defined(MADV_COLLAPSE)
+    if (1u << vm->boot->memory_block_shift == HUGE_BLOCK &&
+        pthread_create(&thread, nullptr, huge_main, vm) == 0)
+      pthread_detach(thread);
+#endif
 }
