@@ -146,7 +146,10 @@ BOOLEAN PsEnumWinCidTable(PVOID routine_ptr, PVOID context, PHANDLE found)
     entry.HighValue = 0;
     HANDLE cid = (HANDLE)(ULONG_PTR)(i * 4u);
     BOOLEAN unlocked = KiForeignUnlock((PVOID)routine);
-    BOOLEAN stop = routine(g_win_cid_table, &entry, cid, context);
+    BOOLEAN stop =
+        KiInvokeCallback4((PVOID)routine, FALSE, (ULONG_PTR)g_win_cid_table,
+                          (ULONG_PTR)&entry, (ULONG_PTR)cid,
+                          (ULONG_PTR)context) != 0;
     KiForeignRelock(unlocked);
     ObDereferenceObject(object);
     if (stop) {
@@ -202,9 +205,10 @@ void PspFreeId(HANDLE id)
     KiReleaseRawLock(&g_cid_lock, state);
 }
 
+/* like the handle tables of windows, the two low bits of an id are ignored. */
 static PVOID lookup_cid(HANDLE id, POBJECT_TYPE type)
 {
-    ULONG i = (ULONG)((ULONG_PTR)id / 4);
+    ULONG_PTR i = (ULONG_PTR)id / 4;
     PVOID object = nullptr;
     ULONG64 state = KiAcquireRawLock(&g_cid_lock);
     if (i < g_cid_capacity && g_cid_table[i] && g_cid_table[i] != &g_reserved_id &&
@@ -325,6 +329,15 @@ void NTAPI MmSetProcessCallbackTable(PEPROCESS process, PVOID table)
 /* the base priority of the threads of each priority class. */
 static const SCHAR g_class_base[] = {8, 4, 8, 13, 24, 6, 10};
 
+/* a process that never got a thread ends with its last handle. */
+static void process_close(PEPROCESS closer, PVOID object, ULONG handles)
+{
+  (void)closer;
+  PEPROCESS process = object;
+  if (handles == 1 && !process->ThreadCount)
+    PspNotifyProcess(process, FALSE);
+}
+
 static void process_delete(PVOID object)
 {
     PEPROCESS process = object;
@@ -420,13 +433,13 @@ void PspProcessExit(PEPROCESS process)
       KiLogPrintf("process %u %s exited with status %08x",
                   (ULONG)(ULONG_PTR)process->UniqueProcessId,
                   process->ImageFileName, process->ExitStatus);
-    if (process->UniqueProcessId)
-        PspClearWinCid(process->UniqueProcessId);
     process->ExitStatusReady = TRUE;
     PspJobProcessExit(process);
     ExReleaseTimerResolution(process);
     PsWin32ProcessCallout(process, FALSE);
     PspNotifyProcess(process, FALSE);
+    if (process->UniqueProcessId)
+        PspClearWinCid(process->UniqueProcessId);
     extern void FASTCALL ExWaitForRundownProtectionRelease(PVOID ref);
     ExWaitForRundownProtectionRelease(&process->RundownProtect);
     ObKillProcessHandles(process);
@@ -471,7 +484,11 @@ NTSTATUS PspTerminateProcess(PEPROCESS process, NTSTATUS status)
         else
             KiInterruptThread(&t->Tcb);
     }
+    BOOLEAN threads = process->ThreadCount != 0;
     KiReleaseDispatcherLock(s);
+    /* no last thread will tell of the exit. */
+    if (!threads)
+      PspNotifyProcess(process, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -530,46 +547,96 @@ NTSTATUS NTAPI NtTerminateProcess(HANDLE handle, NTSTATUS exit_status)
     return STATUS_SUCCESS;
 }
 
-/* the image's device path, as SeLocateProcessImageName keeps it: \Device\HarddiskVolumeN then the path. bytes, no nul. */
-ULONG PsGetDeviceImagePath(PEPROCESS process, PWCHAR out, ULONG capacity)
+typedef struct PSP_NAME {
+  PWCHAR Text;
+  ULONG Chars, Capacity;
+} PSP_NAME;
+
+static void append_name(PSP_NAME *name, const WCHAR *text, ULONG chars)
 {
-    const WCHAR *path = process->ImagePath.Buffer;
-    ULONG n = process->ImagePath.Length, prefix = 0;
-    if (n >= 2 * sizeof(WCHAR) && path[1] == L':') {
-        WCHAR letter = path[0] & ~0x20;
-        ULONG host = letter == L'C' ? MIME_FS_VOLUME_SYSTEM
-                     : letter >= MIME_FS_DRIVE_FIRST && letter <= MIME_FS_DRIVE_LAST ? MIME_FS_VOLUME_DRIVE + letter - L'A'
-                                                                                     : MIME_FS_VOLUME_HOST;
-        WCHAR volume[40];
-        prefix = MimeFsVolumeDeviceName(host, volume, RTL_NUMBER_OF(volume)) * sizeof(WCHAR);
-        if (prefix > capacity)
-            return 0;
-        memcpy(out, volume, prefix);
-        path += 2;
-        n -= 2 * sizeof(WCHAR);
-    }
-    if (prefix + n > capacity)
-        n = capacity - prefix;
-    if (n && path)
-        memcpy((PUCHAR)out + prefix, path, n);
-    return prefix + n;
+  ULONG room = name->Capacity - name->Chars;
+  if (chars > room)
+    chars = room;
+  if (chars)
+    memcpy(name->Text + name->Chars, text, chars * sizeof(WCHAR));
+  name->Chars += chars;
 }
 
-/* the device path of a process's image in one pool block the caller frees, the string first and its text after. */
-NTSTATUS NTAPI SeLocateProcessImageName(PEPROCESS process, PUNICODE_STRING *name)
+static BOOLEAN name_starts(const WCHAR *path, ULONG chars, PCWSTR prefix)
 {
-    WCHAR path[MIME_IMAGE_NAME_CHARS + 64];
-    ULONG bytes = PsGetDeviceImagePath(process, path, sizeof(path));
-    PUNICODE_STRING s = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*s) + bytes + sizeof(WCHAR), KI_TAG('S', 'e', 'P', 'a'));
-    if (!s)
-        return STATUS_NO_MEMORY;
-    s->Buffer = (PWCHAR)(s + 1);
-    memcpy(s->Buffer, path, bytes);
-    s->Buffer[bytes / sizeof(WCHAR)] = 0;
-    s->Length = (USHORT)bytes;
-    s->MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
-    *name = s;
-    return STATUS_SUCCESS;
+  SIZE_T n = wcslen(prefix);
+  return chars >= n && !_wcsnicmp(path, prefix, n);
+}
+
+/*
+ * the image as SeLocateProcessImageName gives it, \Device\HarddiskVolumeN then
+ * the path. returns its bytes, with no nul.
+ */
+ULONG PsGetDeviceImagePath(PEPROCESS process, PWCHAR out, ULONG capacity)
+{
+  PSP_NAME name = {.Text = out, .Capacity = capacity / sizeof(WCHAR)};
+  PCUNICODE_STRING kept = process->SeAuditProcessCreationInfo;
+  if (kept && kept->Length) {
+    append_name(&name, kept->Buffer, kept->Length / sizeof(WCHAR));
+    return name.Chars * sizeof(WCHAR);
+  }
+
+  const WCHAR *path = process->ImagePath.Buffer;
+  ULONG n = path ? process->ImagePath.Length / sizeof(WCHAR) : 0;
+  if (!n)
+    return 0;
+  if (name_starts(path, n, L"\\??\\"))
+    path += 4, n -= 4;
+
+  BOOLEAN root = name_starts(path, n, L"\\SystemRoot\\");
+  if (root || (n >= 2 && path[1] == L':')) {
+    WCHAR letter = root ? L'C' : path[0] & ~0x20;
+    ULONG host = MIME_FS_VOLUME_HOST;
+    if (letter == L'C')
+      host = MIME_FS_VOLUME_SYSTEM;
+    else if (letter >= MIME_FS_DRIVE_FIRST && letter <= MIME_FS_DRIVE_LAST)
+      host = MIME_FS_VOLUME_DRIVE + letter - L'A';
+
+    WCHAR volume[40];
+    ULONG chars = MimeFsVolumeDeviceName(host, volume, RTL_NUMBER_OF(volume));
+    append_name(&name, volume, chars);
+    if (root)
+      append_name(&name, L"\\Windows", 8);
+    ULONG skip = root ? 11 : 2;
+    path += skip, n -= skip;
+  }
+  else if (process->ImageSection && path[0] == L'\\' &&
+           !name_starts(path, n, L"\\\\") &&
+           !name_starts(path, n, L"\\Device\\")) {
+    /* the name of a file object leaves out its volume. */
+    PCUNICODE_STRING device = &process->ImageSection->DeviceName;
+    append_name(&name, device->Buffer, device->Length / sizeof(WCHAR));
+  }
+  append_name(&name, path, n);
+  return name.Chars * sizeof(WCHAR);
+}
+
+/* one pool block the caller frees, the string first and its text after. */
+NTSTATUS NTAPI SeLocateProcessImageName(PEPROCESS process,
+                                        PUNICODE_STRING *name)
+{
+  WCHAR path[MIME_IMAGE_NAME_CHARS + 64];
+  ULONG bytes = PsGetDeviceImagePath(process, path, sizeof(path));
+  if (!bytes)
+    return STATUS_NOT_FOUND;
+
+  PUNICODE_STRING s =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*s) + bytes + sizeof(WCHAR),
+                    KI_TAG('P', 's', 'I', 'n'));
+  if (!s)
+    return STATUS_NO_MEMORY;
+  s->Buffer = (PWCHAR)(s + 1);
+  memcpy(s->Buffer, path, bytes);
+  s->Buffer[bytes / sizeof(WCHAR)] = 0;
+  s->Length = (USHORT)bytes;
+  s->MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
+  *name = s;
+  return STATUS_SUCCESS;
 }
 
 /* the file object of a process's image, referenced. */
@@ -807,7 +874,7 @@ static BOOLEAN query_more(PEPROCESS process, ULONG klass, PVOID info, ULONG leng
     if (klass != 50 && klass != 60 && klass != 88 && klass != 92 && klass != 94)
         return FALSE;
     PWCHAR text = nullptr;
-    if (klass == 50 || klass == 60) {
+    if (klass == 50) {
         text = ExAllocatePool2(POOL_FLAG_NON_PAGED, TEXT_BYTES + sizeof(WCHAR), KI_TAG('P', 's', 'P', 'a'));
         if (!text) {
             *result = STATUS_INSUFFICIENT_RESOURCES;
@@ -817,21 +884,10 @@ static BOOLEAN query_more(PEPROCESS process, ULONG klass, PVOID info, ULONG leng
     ULONG size = 0;
     NTSTATUS status;
     switch (klass) {
-    case 60: { /* a UNICODE_STRING and its text after it, its buffer pointing there. */
-        ULONG bytes = 0;
-        status = read_parameter_string(process, 0x70, text, TEXT_BYTES, &bytes);
-        size = sizeof(UNICODE_STRING) + bytes + sizeof(WCHAR);
-        if (NT_SUCCESS(status) && length < size)
-            status = STATUS_INFO_LENGTH_MISMATCH;
-        if (NT_SUCCESS(status)) {
-            text[bytes / sizeof(WCHAR)] = 0;
-            UNICODE_STRING us = {(USHORT)bytes, (USHORT)(bytes + sizeof(WCHAR)), (PWSTR)((PUCHAR)info + sizeof(UNICODE_STRING))};
-            status = KiCopyToUser(info, &us, sizeof(us));
-            if (NT_SUCCESS(status))
-                status = KiCopyToUser((PUCHAR)info + sizeof(us), text, bytes + sizeof(WCHAR));
-        }
-        break;
-    }
+    case 60:
+      status = PsQueryProcessCommandLine(process, info, length,
+                                         KeGetPreviousMode(), &size);
+      break;
     case 50: { /* the window flags, the title's length and the title, which only user mode may ask for. */
         if (KeGetPreviousMode() != UserMode) {
             status = STATUS_UNSUCCESSFUL;
@@ -1712,6 +1768,52 @@ static NTSTATUS set_code_integrity_process(HANDLE handle, PVOID info,
   return STATUS_NOT_SUPPORTED;
 }
 
+static NTSTATUS allocate_user_stack(HANDLE handle, PVOID info, ULONG length)
+{
+  struct {
+    ULONG PreferredNode;
+    ULONG Reserved[3];
+    SIZE_T ReserveSize;
+    ULONG_PTR ZeroBits;
+    PVOID StackBase;
+  } stack = {};
+  const ULONG head = FIELD_OFFSET(typeof(stack), ReserveSize);
+  NTSTATUS status = KiProbeQueryBuffer(info, length, sizeof(ULONG64), TRUE);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  if (handle != NtCurrentProcess()) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (length != sizeof(stack) && length != sizeof(stack) - head) {
+    return STATUS_INFO_LENGTH_MISMATCH;
+  }
+  ULONG skip = sizeof(stack) - length;
+  if (!NT_SUCCESS(KiCopyFromUser((PUCHAR)&stack + skip, info, length))) {
+    return STATUS_ACCESS_VIOLATION;
+  }
+  if (stack.PreferredNode > 1 || stack.Reserved[0] || stack.Reserved[1] ||
+      stack.Reserved[2] || !stack.ReserveSize) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  PEPROCESS process = PsCurrentProcess();
+  PVOID base = nullptr;
+  SIZE_T size = stack.ReserveSize;
+  if (stack.ZeroBits || process->Machine == IMAGE_FILE_MACHINE_I386) {
+    status = MiAllocateVirtualEx(process, &base, &size, MEM_RESERVE,
+                                 PAGE_READWRITE, stack.ZeroBits, nullptr);
+  }
+  else {
+    status = MiAllocateThreadMemory(process, &base, &size, MEM_RESERVE,
+                                    PAGE_READWRITE);
+  }
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  PVOID *out = (PVOID *)((PUCHAR)info + length - sizeof(PVOID));
+  return KiCopyToUser(out, &base, sizeof(base));
+}
+
 NTSTATUS NTAPI NtSetInformationProcess(HANDLE handle, PROCESSINFOCLASS klass,
                                        PVOID info, ULONG length)
 {
@@ -1801,6 +1903,8 @@ NTSTATUS NTAPI NtSetInformationProcess(HANDLE handle, PROCESSINFOCLASS klass,
         return SepSetProcessAccessToken(handle, info, length);
     if ((ULONG)klass == 40) /* ProcessInstrumentationCallback */
         return set_instrumentation_callback(handle, info, length);
+    if ((ULONG)klass == 41) /* ProcessThreadStackAllocation */
+        return allocate_user_stack(handle, info, length);
     if (klass == ProcessMitigationPolicy)
         return PspSetMitigationPolicy(handle, info, length);
     if ((ULONG)klass == 48) { /* ProcessTokenVirtualizationEnabled, as ntoskrnl sets it on the primary token. */
@@ -2748,10 +2852,12 @@ void PsInitialize(void)
     OBJECT_TYPE_INITIALIZER init = {};
     init.ValidAccessMask = PROCESS_ALL_ACCESS;
     init.DeleteProcedure = process_delete;
+    init.CloseProcedure = process_close;
     init.ImplyAccess = imply_process_access;
     init.WaitObject = process_wait_object;
     ObSetGenericMapping(&init, 0x20410, 0x20BEA, 0x121001, 0x1FFFFF);
     PsProcessTypeObject = ObCreateObjectType(L"Process", &init);
+    init.CloseProcedure = nullptr;
     init.ImplyAccess = imply_thread_access;
     init.ValidAccessMask = THREAD_ALL_ACCESS;
     init.DeleteProcedure = PspThreadDelete;

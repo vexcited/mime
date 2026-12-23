@@ -188,6 +188,8 @@ void PspThreadDelete(PVOID object)
       process->GoneCycleTime += thread->Tcb.CycleTime;
       KiReleaseDispatcherLock(s);
     }
+    extern void FASTCALL ExWaitForRundownProtectionRelease(PVOID ref);
+    ExWaitForRundownProtectionRelease(&thread->RundownProtect);
     if (thread->Tcb.StackAllocation) {
         PVOID alloc = thread->Tcb.StackAllocation;
         PVOID limit = thread->Tcb.StackLimit;
@@ -217,8 +219,12 @@ void PspThreadDelete(PVOID object)
  */
 static void NTAPI reaper(PVOID context)
 {
+    (void)context;
     for (;;) {
-        KeWaitForSingleObject(&g_reap_event, Executive, KernelMode, FALSE, nullptr);
+        LARGE_INTEGER timeout = {.QuadPart = -50000000ll};
+        BOOLEAN cached = MmHasCachedKernelStacks() || MmHasCachedBigPool();
+        KeWaitForSingleObject(&g_reap_event, Executive, KernelMode, FALSE,
+                              cached ? &timeout : nullptr);
         for (;;) {
             ULONG64 s = KiAcquireDispatcherLock();
             if (IsListEmpty(&g_dead_threads)) {
@@ -229,6 +235,8 @@ static void NTAPI reaper(PVOID context)
             KiReleaseDispatcherLock(s);
             ObDereferenceObject(t);
         }
+        MmTrimKernelStackCache();
+        MmTrimBigPoolCache();
     }
 }
 
@@ -255,6 +263,8 @@ static NTSTATUS allocate_thread(PEPROCESS process, BOOLEAN system,
         return status;
     memset(thread, 0, sizeof(*thread));
     InitializeListHead(&thread->IrpList);
+    /* KeyedWaitChain, a union with ExitTime until the thread ends. */
+    InitializeListHead((PLIST_ENTRY)((UCHAR *)thread + 0x4c8));
     PVOID limit, top;
     PVOID alloc = MmAllocateKernelStack(KERNEL_STACK_SIZE, KERNEL_STACK_RESERVE, &limit, &top);
     if (!alloc) {
@@ -273,7 +283,8 @@ static NTSTATUS allocate_thread(PEPROCESS process, BOOLEAN system,
         return status;
     }
     thread->SystemThread = system;
-    thread->Tcb.MiscFlags = (1u << 14) | (system ? (1u << 10) : 0u);
+    thread->Tcb.MiscFlags =
+      KI_THREAD_APC_QUEUEABLE | (system ? (1u << 10) : 0u);
     if (system)
       thread->CrossThreadFlags |= 0x10u;
     PVOID visible_start =
@@ -867,8 +878,10 @@ NTSTATUS PspCreateUserThread(PEPROCESS process, PVOID start, PVOID parameter,
     return status;
   }
 
-  if (!first)
+  if (!first ||
+      __atomic_load_n(&process->CreateNotifyReported, __ATOMIC_ACQUIRE)) {
     PspNotifyThread(thread, TRUE);
+  }
   if (!(flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED))
     KiStartThread(&thread->Tcb);
   *out = thread;
@@ -888,6 +901,20 @@ void KiAttachProcess(PKPROCESS process)
         PspCheckForSuspendApc(t);
 }
 
+static void move_apc_list(PLIST_ENTRY dst, PLIST_ENTRY src)
+{
+  if (IsListEmpty(src)) {
+    InitializeListHead(dst);
+    return;
+  }
+  dst->Flink = src->Flink;
+  dst->Blink = src->Blink;
+  dst->Flink->Blink = dst;
+  dst->Blink->Flink = dst;
+  InitializeListHead(src);
+}
+
+/* a nested attach keeps the state of the one around it in the caller's. */
 void NTAPI KeStackAttachProcess(PRKPROCESS process, PVOID state)
 {
   PKTHREAD t = KiCurrentThread();
@@ -897,17 +924,34 @@ void NTAPI KeStackAttachProcess(PRKPROCESS process, PVOID state)
     s->Process = (PKPROCESS)(ULONG_PTR)1;
     return;
   }
+  ULONG64 ds = KiAcquireDispatcherLock();
   if (t->ApcStateIndex == 0) {
+    move_apc_list(&t->SavedApcListHead[KernelMode],
+                  &t->ApcListHead[KernelMode]);
+    move_apc_list(&t->SavedApcListHead[UserMode], &t->ApcListHead[UserMode]);
     t->SavedApcProcess = t->ApcStateProcess;
-    InitializeListHead(&t->SavedApcListHead[0]);
-    InitializeListHead(&t->SavedApcListHead[1]);
+    t->SavedInProgressFlags = t->KernelApcInProgress;
+    t->SavedKernelApcPending = t->KernelApcPending;
+    t->SavedUserApcPending = t->UserApcPending;
     t->ApcStateIndex = 1;
-    s->Process = nullptr;
   }
   else {
+    move_apc_list(&s->ApcListHead[KernelMode], &t->ApcListHead[KernelMode]);
+    move_apc_list(&s->ApcListHead[UserMode], &t->ApcListHead[UserMode]);
     s->Process = t->ApcStateProcess;
+    s->InProgressFlags = t->KernelApcInProgress;
+    s->KernelApcPending = t->KernelApcPending;
+    s->UserApcPendingAll = t->UserApcPending;
   }
-  KiAttachProcess(process);
+  t->KernelApcInProgress = 0;
+  t->KernelApcPending = FALSE;
+  t->UserApcPending = 0;
+  t->ApcStateProcess = process;
+  if (process->DirectoryTableBase)
+    KiSwitchAddressSpace(process);
+  KiReleaseDispatcherLock(ds);
+  if (process == t->Process)
+    PspCheckForSuspendApc(t);
 }
 
 void NTAPI KeUnstackDetachProcess(PVOID state)
@@ -916,15 +960,54 @@ void NTAPI KeUnstackDetachProcess(PVOID state)
   PKAPC_STATE s = (PKAPC_STATE)state;
   if (s->Process == (PKPROCESS)(ULONG_PTR)1)
     return;
+  BOOLEAN passive = KiInterruptsEnabled() && KiCurrentIrql() == PASSIVE_LEVEL;
+  ULONG64 ds = KiAcquireDispatcherLock();
+  /* what was queued for the attached process runs in it. */
+  while (passive && KiHasDeliverableKernelApc(t)) {
+    KiReleaseDispatcherLock(ds);
+    KiDeliverApcs(KernelMode, nullptr);
+    ds = KiAcquireDispatcherLock();
+  }
+  /* INVALID_PROCESS_DETACH_ATTEMPT: not attached, or apcs are left. */
+  if (t->ApcStateIndex == 0 ||
+      (t->KernelApcInProgress & KI_APC_NORMAL_IN_PROGRESS) ||
+      !IsListEmpty(&t->ApcListHead[KernelMode]) ||
+      !IsListEmpty(&t->ApcListHead[UserMode]))
+    KeBugCheckEx(0x00000006, (ULONG_PTR)t->ApcStateProcess, t->ApcStateIndex,
+                 t->KernelApcInProgress, (ULONG_PTR)t);
+  PKPROCESS target;
   if (!s->Process) {
-    PKPROCESS orig = t->SavedApcProcess ? t->SavedApcProcess : t->Process;
+    target = t->SavedApcProcess;
+    move_apc_list(&t->ApcListHead[KernelMode],
+                  &t->SavedApcListHead[KernelMode]);
+    move_apc_list(&t->ApcListHead[UserMode], &t->SavedApcListHead[UserMode]);
+    t->KernelApcInProgress = t->SavedInProgressFlags;
+    t->UserApcPending = t->SavedUserApcPending;
     t->SavedApcProcess = nullptr;
+    t->SavedInProgressFlags = 0;
+    t->SavedKernelApcPending = FALSE;
+    t->SavedUserApcPending = 0;
     t->ApcStateIndex = 0;
-    KiAttachProcess(orig);
   }
   else {
-    KiAttachProcess(s->Process);
+    target = s->Process;
+    move_apc_list(&t->ApcListHead[KernelMode], &s->ApcListHead[KernelMode]);
+    move_apc_list(&t->ApcListHead[UserMode], &s->ApcListHead[UserMode]);
+    t->KernelApcInProgress = s->InProgressFlags;
+    t->UserApcPending = s->UserApcPendingAll;
   }
+  t->KernelApcPending = !IsListEmpty(&t->ApcListHead[KernelMode]);
+  if (IsListEmpty(&t->ApcListHead[UserMode]))
+    t->UserApcPending = 0;
+  BOOLEAN deliver = passive && KiHasDeliverableKernelApc(t);
+  t->ApcStateProcess = target;
+  if (target->DirectoryTableBase)
+    KiSwitchAddressSpace(target);
+  KiReleaseDispatcherLock(ds);
+  if (target == t->Process)
+    PspCheckForSuspendApc(t);
+  if (deliver)
+    KiDeliverApcs(KernelMode, nullptr);
 }
 
 void PspProcessExit(PEPROCESS process);
@@ -977,19 +1060,62 @@ static void release_user_memory(PEPROCESS process, PETHREAD thread)
     thread->NativeStackAllocation = nullptr;
 }
 
+/*
+ * the other threads of the process are on their way out by now, and use its
+ * address space until they have ended. the last one waits for them before it
+ * takes the space down.
+ */
+static void wait_for_siblings(PEPROCESS process, PETHREAD self)
+{
+  for (;;) {
+    PETHREAD sibling = nullptr;
+    ULONG64 s = KiAcquireDispatcherLock();
+    for (PLIST_ENTRY e = process->ThreadListHead.Flink;
+         e != &process->ThreadListHead; e = e->Flink) {
+      PETHREAD t = CONTAINING_RECORD(e, ETHREAD, ThreadListEntry);
+      if (t != self && !t->HasTerminated && ObReferenceObjectSafe(t)) {
+        sibling = t;
+        break;
+      }
+    }
+    KiReleaseDispatcherLock(s);
+    if (!sibling)
+      return;
+    KeWaitForSingleObject(sibling, Executive, KernelMode, FALSE, nullptr);
+    ObDereferenceObject(sibling);
+  }
+}
+
 /* terminates the current thread; the last thread also ends its process. */
 void PspExitThread(NTSTATUS status)
 {
     PETHREAD thread = PsCurrentThread();
-    PEPROCESS process = PsCurrentProcess();
-    if (thread->Cid.UniqueThread)
-        PspClearWinCid(thread->Cid.UniqueThread);
+    PEPROCESS process = CONTAINING_RECORD(thread->Tcb.Process, EPROCESS, Pcb);
+    /* INVALID_PROCESS_ATTACH_ATTEMPT: the thread ends attached to another. */
+    if (thread->Tcb.ApcStateIndex ||
+        thread->Tcb.ApcStateProcess != thread->Tcb.Process)
+        KeBugCheckEx(0x00000005, (ULONG_PTR)thread->Tcb.Process,
+                     (ULONG_PTR)thread->Tcb.ApcStateProcess,
+                     thread->Tcb.ApcStateIndex, (ULONG_PTR)thread);
     KeGetPcr()->Irql = PASSIVE_LEVEL;
     KiEnableInterrupts();
+    /* KERNEL_APC_PENDING_DURING_EXIT: a critical region was never left. */
+    if (thread->Tcb.KernelApcDisable || thread->Tcb.SpecialApcDisable)
+        KeBugCheckEx(0x00000020, 0,
+                     (USHORT)thread->Tcb.KernelApcDisable |
+                       (ULONG)(USHORT)thread->Tcb.SpecialApcDisable << 16,
+                     0, 1);
 
-    thread->ExitStatus = status;
     thread->Tcb.Terminating = TRUE;
+    extern void FASTCALL ExWaitForRundownProtectionRelease(PVOID ref);
+    ExWaitForRundownProtectionRelease(&thread->RundownProtect);
+    thread->ExitStatus = status;
+    /* no normal kernel apc comes from here to KiRundownThreadApcs. */
+    KeEnterCriticalRegion();
+    /* the routines may look the thread up by its id. */
     PspNotifyThread(thread, FALSE);
+    if (thread->Cid.UniqueThread)
+        PspClearWinCid(thread->Cid.UniqueThread);
     if (thread->Tcb.Win32Thread)
         PsWin32ThreadCallout(thread, FALSE);
     CmNotifyRunDown(thread);
@@ -1020,6 +1146,8 @@ void PspExitThread(NTSTATUS status)
         process->ExitStatus = status;
     }
     KiReleaseDispatcherLock(s);
+    if (last && !process->SystemProcess)
+        wait_for_siblings(process, thread);
 
     /* the debugger hears of the end of a thread, or of the process from its last thread, as DbgkExitThread does. */
     if (!process->SystemProcess && process->DebugPort)
@@ -1027,13 +1155,14 @@ void PspExitThread(NTSTATUS status)
     if (last && !process->SystemProcess)
         PspProcessExit(process);
 
+    KiRundownThreadApcs(&thread->Tcb);
+
     thread->ExitTime = KiQueryTickSystemTime();
     s = KiAcquireDispatcherLock();
     RemoveEntryList(&thread->Tcb.ThreadListEntry);
     thread->Tcb.Process->ActiveThreads--;
     thread->HasTerminated = TRUE;
     thread->CrossThreadFlags |= 0x1u;
-    thread->Tcb.MiscFlags &= ~(1u << 14);
     thread->Tcb.Header.SignalState = 1;
     KiSignalWaiters(&thread->Tcb.Header, 0);
     InsertTailList(&g_dead_threads, &thread->DeadLinks);
@@ -1289,7 +1418,8 @@ static void NTAPI suspend_normal_routine(PVOID context, PVOID arg1, PVOID arg2)
 {
     PKTHREAD thread = KiCurrentThread();
     ULONG64 state = KiAcquireDispatcherLock();
-    if (thread->SuspendApcActive || thread->ApcStateProcess != thread->Process) {
+    if (thread->SuspendApcActive || thread->Terminating ||
+        thread->ApcStateProcess != thread->Process) {
         KiReleaseDispatcherLock(state);
         return;
     }
@@ -1709,6 +1839,31 @@ typedef struct {
   USHORT Reserved[3];
 } PS_GROUP_AFFINITY;
 
+/* PsEnterPriorityRegion's in ps/psmore.c: depth, saved priority, saved flag. */
+#define PS_THREAD_PRIORITY_REGION_OFFSET 0x5e0u
+#define PS_THREAD_SAVED_IOPRIO_OFFSET 0x5e4u
+#define PS_THREAD_IOPRIO_BOOSTED_OFFSET 0x5e5u
+#define PS_IO_PRIORITY_NORMAL 2u
+
+static ULONG base_io_priority(PETHREAD thread)
+{
+  const UCHAR *raw = (const UCHAR *)thread;
+  return raw[PS_THREAD_IOPRIO_BOOSTED_OFFSET]
+           ? raw[PS_THREAD_SAVED_IOPRIO_OFFSET]
+           : thread->IoPriority;
+}
+
+/* as on windows, a priority region counts only for the thread that asks. */
+static ULONG effective_io_priority(PETHREAD thread)
+{
+  ULONG priority = base_io_priority(thread);
+  const volatile LONG *depth =
+    (const volatile LONG *)((UCHAR *)thread + PS_THREAD_PRIORITY_REGION_OFFSET);
+  if (priority < PS_IO_PRIORITY_NORMAL && thread == PsCurrentThread() && *depth)
+    return PS_IO_PRIORITY_NORMAL;
+  return priority;
+}
+
 static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, ULONG length, PULONG returned)
 {
     NTSTATUS status;
@@ -1761,7 +1916,7 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
         break;
     case ThreadTimes:
         out.times[0] = thread->CreateTime;
-        out.times[1] = thread->ExitTime;
+        out.times[1] = thread->HasTerminated ? thread->ExitTime : 0;
         /* windows charges whole clock ticks. */
         out.times[2] = thread->Tcb.KernelTime - thread->Tcb.KernelTime % KI_CLOCK_TICK_HNS;
         out.times[3] = thread->Tcb.UserTime - thread->Tcb.UserTime % KI_CLOCK_TICK_HNS;
@@ -1807,7 +1962,7 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
       size = sizeof(ULONG);
       break;
     case 22: /* ThreadIoPriority */
-        out.u32 = thread->IoPriority;
+        out.u32 = base_io_priority(thread);
         size = sizeof(ULONG);
         break;
     case 23: { /* ThreadCycleTime */
@@ -1877,9 +2032,12 @@ static NTSTATUS query_thread(HANDLE handle, THREADINFOCLASS klass, PVOID info, U
       out.u32 = 0;
       size = sizeof(ULONG);
       break;
-    case 54: /* the io and page priorities in effect: normal. */
-    case 55:
-        out.u32 = (ULONG)klass == 54 ? 2 : 5;
+    case 54:
+        out.u32 = effective_io_priority(thread);
+        size = sizeof(ULONG);
+        break;
+    case 55: /* only a job caps it, and no job here has that limit. */
+        out.u32 = thread->PagePriority;
         size = sizeof(ULONG);
         break;
     case 36: /* ThreadHeterogeneousCpuPolicy: dynamic. */

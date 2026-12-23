@@ -8,6 +8,7 @@ BOOLEAN FASTCALL ExAcquireRundownProtection(PEX_RUNDOWN_REF ref);
 void FASTCALL ExReleaseRundownProtection(PEX_RUNDOWN_REF ref);
 void FASTCALL ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF ref);
 
+NTSTATUS ObpCaptureNameString(PVOID object, PUNICODE_STRING name);
 NTSTATUS NTAPI SeGetCachedSigningLevel(PFILE_OBJECT file, PULONG flags,
                                        PUCHAR level, PUCHAR thumbprint,
                                        PULONG thumbprint_size,
@@ -15,7 +16,7 @@ NTSTATUS NTAPI SeGetCachedSigningLevel(PFILE_OBJECT file, PULONG flags,
 
 #define NOTIFY_SLOTS 64
 #define STATUS_INVALID_PARAMETER_2_ ((NTSTATUS)0xC00000F0L)
-#define IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY 0x0080
+#define LDRP_IMAGE_INTEGRITY_FORCED 0x20u
 #define PS_NOTIFY_TAG KI_TAG('P', 's', 'N', 't')
 
 typedef struct _PS_CREATE_NOTIFY_INFO {
@@ -52,6 +53,7 @@ typedef void(NTAPI *PLOAD_IMAGE_NOTIFY_ROUTINE)(PUNICODE_STRING name,
 #define IMAGE_ADDRESSING_MODE_32BIT 3
 #define IMAGE_INFO_SYSTEM_MODE (1u << 8)
 #define IMAGE_INFO_EXTENDED_INFO_PRESENT (1u << 10)
+#define IMAGE_INFO_MACHINE_TYPE_MISMATCH (1u << 11)
 #define IMAGE_INFO_SIGNATURE_LEVEL_SHIFT 12
 #define IMAGE_INFO_SIGNATURE_TYPE_SHIFT 16
 #define PS_IMAGE_NOTIFY_CONFLICTING_ARCHITECTURE 0x1u
@@ -78,10 +80,7 @@ static BOOLEAN verify_callback_routine(PVOID routine, BOOLEAN force_integrity)
     return FALSE;
   if (module == MiKernelModule() || module == MiBackingKernelModule())
     return TRUE;
-  PIMAGE_DOS_HEADER dos = module->DllBase;
-  PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)((PUCHAR)dos + dos->e_lfanew);
-  return (nt->OptionalHeader.DllCharacteristics &
-          IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY) != 0;
+  return (module->Flags & LDRP_IMAGE_INTEGRITY_FORCED) != 0;
 }
 
 static NTSTATUS add_notify(PS_NOTIFY_BLOCK **slots, PVOID routine, ULONG flags,
@@ -133,18 +132,29 @@ static NTSTATUS remove_notify(PS_NOTIFY_BLOCK **slots, PVOID routine,
   return STATUS_SUCCESS;
 }
 
-static ULONG snapshot_notify(PS_NOTIFY_BLOCK **slots, PS_NOTIFY_BLOCK **out)
+/*
+ * the routine of one slot, protected until released. the walks hold one at a
+ * time, so a routine may unregister another that has not run yet.
+ */
+static PS_NOTIFY_BLOCK *acquire_notify(PS_NOTIFY_BLOCK **slots, ULONG i)
 {
-  ULONG n = 0;
+  if (!__atomic_load_n(&slots[i], __ATOMIC_ACQUIRE))
+    return nullptr;
   KIRQL irql;
   KeAcquireSpinLock(&g_lock, &irql);
-  for (ULONG i = 0; i < NOTIFY_SLOTS; i++) {
-    PS_NOTIFY_BLOCK *blk = slots[i];
-    if (blk && ExAcquireRundownProtection(&blk->Rundown))
-      out[n++] = blk;
-  }
+  PS_NOTIFY_BLOCK *blk = slots[i];
+  if (blk && !ExAcquireRundownProtection(&blk->Rundown))
+    blk = nullptr;
   KeReleaseSpinLock(&g_lock, irql);
-  return n;
+  return blk;
+}
+
+static BOOLEAN any_notify(PS_NOTIFY_BLOCK **slots)
+{
+  for (ULONG i = 0; i < NOTIFY_SLOTS; i++)
+    if (__atomic_load_n(&slots[i], __ATOMIC_ACQUIRE))
+      return TRUE;
+  return FALSE;
 }
 
 static NTSTATUS set_process_notify(PVOID routine, ULONG flags, BOOLEAN remove)
@@ -252,58 +262,47 @@ void PspSyncImageNotify(PVOID routine, ULONG flags, BOOLEAN remove)
     add_notify(g_image, routine, flags, STATUS_INSUFFICIENT_RESOURCES);
 }
 
+/*
+ * PspCallProcessNotifyRoutines: the walk ends at the routine that refuses the
+ * process. its caller then ends the process, whose exit is told to them all.
+ */
 NTSTATUS PspNotifyProcessCreate(PEPROCESS process, PCUNICODE_STRING image,
                                 PCUNICODE_STRING command_line)
 {
-  PS_CREATE_NOTIFY_INFO info = {};
-  info.Size = sizeof(info);
-  info.ParentProcessId = process->InheritedFromUniqueProcessId;
-  info.CreatingThreadId.UniqueProcess = PsGetCurrentProcessId();
-  info.CreatingThreadId.UniqueThread = PsGetCurrentThreadId();
-  info.FileObject = process->ImageSection ? process->ImageSection->File
-                                          : nullptr;
-  info.Flags = image ? 1 : 0;
-  info.ImageFileName = image;
-  info.CommandLine = command_line;
-  info.CreationStatus = STATUS_SUCCESS;
-  PS_NOTIFY_BLOCK *list[NOTIFY_SLOTS];
-  ULONG count = snapshot_notify(g_process, list);
-  ULONG notified = 0;
-  for (ULONG i = 0; i < count; i++) {
-    PS_NOTIFY_BLOCK *blk = list[i];
+  PFILE_OBJECT file =
+    process->ImageSection ? process->ImageSection->File : nullptr;
+  PS_CREATE_NOTIFY_INFO info = {
+    .Size = sizeof(info),
+    .Flags = image ? 1 : 0,
+    .ParentProcessId = process->InheritedFromUniqueProcessId,
+    .CreatingThreadId = {PsGetCurrentProcessId(), PsGetCurrentThreadId()},
+    .FileObject = file,
+    .ImageFileName = image ? image : file ? &file->FileName : nullptr,
+    .CommandLine = command_line,
+    .CreationStatus = STATUS_SUCCESS,
+  };
+  __atomic_store_n(&process->CreateNotifyReported, TRUE, __ATOMIC_RELEASE);
+  if (!any_notify(g_process))
+    return STATUS_SUCCESS;
+
+  KeEnterCriticalRegion();
+  for (ULONG i = 0; i < NOTIFY_SLOTS && NT_SUCCESS(info.CreationStatus); i++) {
+    PS_NOTIFY_BLOCK *blk = acquire_notify(g_process, i);
+    if (!blk)
+      continue;
     if (blk->Flags & 2) {
-      ((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)blk->Routine)(
-          process, process->UniqueProcessId, &info);
-      if (!NT_SUCCESS(info.CreationStatus))
-        break;
+      KiInvokeCallback4(blk->Routine, FALSE, (ULONG_PTR)process,
+                        (ULONG_PTR)process->UniqueProcessId, (ULONG_PTR)&info,
+                        0);
     }
     else {
-      ((PCREATE_PROCESS_NOTIFY_ROUTINE)blk->Routine)(
-          process->InheritedFromUniqueProcessId, process->UniqueProcessId,
-          TRUE);
+      KiInvokeCallback4(blk->Routine, FALSE,
+                        (ULONG_PTR)process->InheritedFromUniqueProcessId,
+                        (ULONG_PTR)process->UniqueProcessId, TRUE, 0);
     }
-    notified = i + 1;
+    ExReleaseRundownProtection(&blk->Rundown);
   }
-  if (!NT_SUCCESS(info.CreationStatus)) {
-    for (ULONG i = notified; i > 0; i--) {
-      PS_NOTIFY_BLOCK *blk = list[i - 1];
-      if (blk->Flags & 2) {
-        ((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)blk->Routine)(
-            process, process->UniqueProcessId, nullptr);
-      }
-      else {
-        ((PCREATE_PROCESS_NOTIFY_ROUTINE)blk->Routine)(
-            process->InheritedFromUniqueProcessId, process->UniqueProcessId,
-            FALSE);
-      }
-    }
-    __atomic_store_n(&process->CreateNotifyReported, FALSE, __ATOMIC_RELEASE);
-  }
-  else {
-    __atomic_store_n(&process->CreateNotifyReported, TRUE, __ATOMIC_RELEASE);
-  }
-  for (ULONG i = 0; i < count; i++)
-    ExReleaseRundownProtection(&list[i]->Rundown);
+  KeLeaveCriticalRegion();
   return info.CreationStatus;
 }
 
@@ -314,43 +313,52 @@ void PspNotifyProcess(PEPROCESS process, BOOLEAN create)
     return;
   }
   if (!__atomic_exchange_n(&process->CreateNotifyReported, FALSE,
-                           __ATOMIC_ACQ_REL)) {
+                           __ATOMIC_ACQ_REL) ||
+      !any_notify(g_process)) {
     return;
   }
-  PS_NOTIFY_BLOCK *list[NOTIFY_SLOTS];
-  ULONG count = snapshot_notify(g_process, list);
-  for (ULONG i = 0; i < count; i++) {
-    PS_NOTIFY_BLOCK *blk = list[i];
+
+  KeEnterCriticalRegion();
+  for (ULONG i = 0; i < NOTIFY_SLOTS; i++) {
+    PS_NOTIFY_BLOCK *blk = acquire_notify(g_process, i);
+    if (!blk)
+      continue;
     if (blk->Flags & 2) {
-      ((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)blk->Routine)(
-          process, process->UniqueProcessId, nullptr);
+      KiInvokeCallback4(blk->Routine, FALSE, (ULONG_PTR)process,
+                        (ULONG_PTR)process->UniqueProcessId, 0, 0);
     }
     else {
-      ((PCREATE_PROCESS_NOTIFY_ROUTINE)blk->Routine)(
-          process->InheritedFromUniqueProcessId, process->UniqueProcessId,
-          FALSE);
+      KiInvokeCallback4(blk->Routine, FALSE,
+                        (ULONG_PTR)process->InheritedFromUniqueProcessId,
+                        (ULONG_PTR)process->UniqueProcessId, FALSE, 0);
     }
     ExReleaseRundownProtection(&blk->Rundown);
   }
+  KeLeaveCriticalRegion();
 }
 
 void PspNotifyThread(PETHREAD thread, BOOLEAN create)
 {
+  if (!any_notify(g_thread))
+    return;
   PEPROCESS owner = (PEPROCESS)thread->Tcb.Process;
   BOOLEAN is_system = owner && owner->SystemProcess;
-  PS_NOTIFY_BLOCK *list[NOTIFY_SLOTS];
-  ULONG count = snapshot_notify(g_thread, list);
-  for (ULONG i = 0; i < count; i++) {
-    PS_NOTIFY_BLOCK *blk = list[i];
+  KeEnterCriticalRegion();
+  for (ULONG i = 0; i < NOTIFY_SLOTS; i++) {
+    PS_NOTIFY_BLOCK *blk = acquire_notify(g_thread, i);
+    if (!blk)
+      continue;
     if (!is_system || !(blk->Flags & 1)) {
-      ((PCREATE_THREAD_NOTIFY_ROUTINE)blk->Routine)(
-          thread->Cid.UniqueProcess, thread->Cid.UniqueThread, create);
+      KiInvokeCallback4(blk->Routine, FALSE,
+                        (ULONG_PTR)thread->Cid.UniqueProcess,
+                        (ULONG_PTR)thread->Cid.UniqueThread, create, 0);
     }
     ExReleaseRundownProtection(&blk->Rundown);
   }
+  KeLeaveCriticalRegion();
 }
 
-static USHORT image_pe_machine(PVOID base, SIZE_T size, BOOLEAN system_mode)
+static USHORT read_pe_machine(PVOID base, SIZE_T size, BOOLEAN system_mode)
 {
   if (!base || size < sizeof(IMAGE_DOS_HEADER))
     return 0;
@@ -384,23 +392,39 @@ static USHORT image_pe_machine(PVOID base, SIZE_T size, BOOLEAN system_mode)
   return hdr.FileHeader.Machine;
 }
 
+/* the routines run in the process that maps the image, not its target. */
+static USHORT image_pe_machine(PEPROCESS process, PVOID base, SIZE_T size,
+                               BOOLEAN system_mode)
+{
+  if (system_mode || process == (PEPROCESS)KiCurrentThread()->ApcStateProcess)
+    return read_pe_machine(base, size, system_mode);
+  KAPC_STATE saved;
+  KeStackAttachProcess(&process->Pcb, &saved);
+  USHORT machine = read_pe_machine(base, size, FALSE);
+  KeUnstackDetachProcess(&saved);
+  return machine;
+}
+
 void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base,
                     SIZE_T size, PFILE_OBJECT file)
 {
   WCHAR full_buf[512];
+  PWSTR full_pool = nullptr;
   UNICODE_STRING copy = {};
   if (name && name->Buffer && name->Length)
     copy = *name;
   if (file) {
     UNICODE_STRING resolved = {};
-    if (NT_SUCCESS(ObpQueryNameString(file, &resolved, full_buf,
-                                      RTL_NUMBER_OF(full_buf))) &&
-        resolved.Length) {
-      copy = resolved;
+    NTSTATUS status = ObpQueryNameString(file, &resolved, full_buf,
+                                         RTL_NUMBER_OF(full_buf));
+    if (status == STATUS_BUFFER_TOO_SMALL) {
+      status = ObpCaptureNameString(file, &resolved);
+      if (NT_SUCCESS(status))
+        full_pool = resolved.Buffer;
     }
+    if (NT_SUCCESS(status) && resolved.Length)
+      copy = resolved;
   }
-  if (!copy.Buffer || !copy.Length)
-    return;
   UCHAR sig_level = 0;
   UCHAR sig_type = 0;
   if (file) {
@@ -422,7 +446,7 @@ void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base,
     }
   }
   BOOLEAN system_mode = !process || (ULONG_PTR)base > MIME_USER_ADDRESS_LIMIT;
-  USHORT img_machine = image_pe_machine(base, size, system_mode);
+  USHORT img_machine = image_pe_machine(process, base, size, system_mode);
   BOOLEAN conflicting_arch = FALSE;
   if (img_machine) {
     if (system_mode) {
@@ -442,6 +466,7 @@ void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base,
   info.ImageInfo.Properties =
     IMAGE_ADDRESSING_MODE_32BIT | IMAGE_INFO_EXTENDED_INFO_PRESENT |
     (system_mode ? IMAGE_INFO_SYSTEM_MODE : 0u) |
+    (conflicting_arch ? IMAGE_INFO_MACHINE_TYPE_MISMATCH : 0u) |
     ((ULONG)(sig_level & 0xFu) << IMAGE_INFO_SIGNATURE_LEVEL_SHIFT) |
     ((ULONG)(sig_type & 0x7u) << IMAGE_INFO_SIGNATURE_TYPE_SHIFT);
   info.ImageInfo.ImageBase = base;
@@ -478,23 +503,26 @@ void PspNotifyImage(PCUNICODE_STRING name, PEPROCESS process, PVOID base,
     SeNotifyImageVerificationDriverInfo(&copy, base, size, file, sig_level,
                                         sig_type);
   }
-  PS_NOTIFY_BLOCK *list[NOTIFY_SLOTS];
-  ULONG count = snapshot_notify(g_image, list);
-  for (ULONG i = 0; i < count; i++) {
-    PS_NOTIFY_BLOCK *blk = list[i];
+  KeEnterCriticalRegion();
+  for (ULONG i = 0; i < NOTIFY_SLOTS; i++) {
+    PS_NOTIFY_BLOCK *blk = acquire_notify(g_image, i);
+    if (!blk)
+      continue;
     if (!conflicting_arch ||
         (blk->Flags & PS_IMAGE_NOTIFY_CONFLICTING_ARCHITECTURE)) {
-      ((PLOAD_IMAGE_NOTIFY_ROUTINE)blk->Routine)(
-          &copy, process ? process->UniqueProcessId : nullptr, &info.ImageInfo);
+      KiInvokeCallback4(
+        blk->Routine, FALSE, (ULONG_PTR)&copy,
+        (ULONG_PTR)(process ? process->UniqueProcessId : nullptr),
+        (ULONG_PTR)&info.ImageInfo, 0);
     }
     ExReleaseRundownProtection(&blk->Rundown);
   }
+  KeLeaveCriticalRegion();
+  if (full_pool)
+    ExFreePool(full_pool);
 }
 
 BOOLEAN PspImageNotifyRegistered(void)
 {
-  for (ULONG i = 0; i < NOTIFY_SLOTS; i++)
-    if (__atomic_load_n(&g_image[i], __ATOMIC_ACQUIRE))
-      return TRUE;
-  return FALSE;
+  return any_notify(g_image);
 }

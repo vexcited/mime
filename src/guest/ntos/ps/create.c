@@ -34,7 +34,8 @@ typedef struct PSP_PARAMS {
 } PSP_PARAMS;
 
 NTSTATUS PspCreateProcessObject(PEPROCESS parent, PEPROCESS *out);
-void PspNotifyProcess(PEPROCESS process, BOOLEAN create);
+NTSTATUS NTAPI SeLocateProcessImageName(PEPROCESS process,
+                                        PUNICODE_STRING *name);
 
 /* user mode bump allocator used while building a new process. */
 typedef struct USER_ARENA {
@@ -275,7 +276,7 @@ static NTSTATUS setup_peb(PEPROCESS process, const PSP_PARAMS *p)
         ExFreePool(environment);
         return STATUS_NO_MEMORY;
     }
-    memset(peb, 0, sizeof(*peb));
+    memset(peb, 0, PAGE_SIZE);
     memset(pp, 0, sizeof(*pp));
     PSECTION img = process->ImageSection;
 
@@ -412,6 +413,42 @@ typedef struct PSP_CREATED_INFO {
     ULONG ParameterFlags;
 } PSP_CREATED_INFO;
 
+/*
+ * tells the drivers of the process and of its first thread, then the log. name
+ * is what the creator called the image, null when it named none.
+ */
+static NTSTATUS report_process(PEPROCESS process, PETHREAD thread,
+                               const PSP_PARAMS *p, PCUNICODE_STRING name)
+{
+  ULONG id = (ULONG)(ULONG_PTR)process->UniqueProcessId;
+  NTSTATUS status = PspNotifyProcessCreate(process, name, &p->CommandLine);
+  if (!NT_SUCCESS(status)) {
+    KiLogPrintf("a driver refused process %u (%wZ): %08x", id, &p->Image,
+                status);
+    return status;
+  }
+
+  PspNotifyThread(thread, TRUE);
+  /* the arguments help tell processes of one program apart in the log. */
+  UNICODE_STRING shown = p->CommandLine;
+  if (shown.Length > 300 * sizeof(WCHAR))
+    shown.Length = 300 * sizeof(WCHAR);
+  KiLogPrintf("created process %u (%wZ) %wZ", id, &p->Image, &shown);
+  return STATUS_SUCCESS;
+}
+
+/* the same for a process of the kernel, which only knows the dos path. */
+static NTSTATUS report_own_process(PEPROCESS process, PETHREAD thread,
+                                   const PSP_PARAMS *p)
+{
+  UNICODE_STRING name;
+  if (!NT_SUCCESS(dos_to_nt(&p->Image, &name)))
+    return report_process(process, thread, p, nullptr);
+  NTSTATUS status = report_process(process, thread, p, &name);
+  ExFreePool(name.Buffer);
+  return status;
+}
+
 static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG64 request_id, MIME_CONSOLE *console,
                                BOOLEAN suspended, PEPROCESS parent, PEPROCESS *out, PETHREAD *initial_thread,
                                SD_BLOB *process_offer, SD_BLOB *thread_offer, KPROCESSOR_MODE mode,
@@ -547,7 +584,6 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
     memcpy(process->ImagePathBuffer, image->Buffer, n * sizeof(WCHAR));
     process->ImagePathBuffer[n] = 0;
     RtlInitUnicodeString(&process->ImagePath, process->ImagePathBuffer);
-    NTSTATUS NTAPI SeLocateProcessImageName(PEPROCESS, PUNICODE_STRING *);
     SeLocateProcessImageName(process, &process->SeAuditProcessCreationInfo);
     SIZE_T slash = n;
     while (slash > 0 && image->Buffer[slash - 1] != '\\')
@@ -717,10 +753,8 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
         return status;
     }
     if (!defer_notify) {
-        status = PspNotifyProcessCreate(process, image, &p->CommandLine);
+        status = report_own_process(process, thread, p);
         if (!NT_SUCCESS(status)) {
-            KiLogPrintf("a driver refused process %u (%wZ): %08x", (ULONG)(ULONG_PTR)process->UniqueProcessId, image,
-                        status);
             if (file)
                 ObDereferenceObject(file);
             PspTerminateProcess(process, status);
@@ -728,12 +762,6 @@ static NTSTATUS create_process(const PSP_PARAMS *p, struct _TOKEN *token, ULONG6
             ObDereferenceObject(process);
             return status;
         }
-        PspNotifyThread(thread, TRUE);
-        /* the arguments help tell processes of one program apart in the log. */
-        UNICODE_STRING shown = p->CommandLine;
-        if (shown.Length > 300 * sizeof(WCHAR))
-            shown.Length = 300 * sizeof(WCHAR);
-        KiLogPrintf("created process %u (%wZ) %wZ", (ULONG)(ULONG_PTR)process->UniqueProcessId, image, &shown);
     }
     if (created) {
         created->File = file;
@@ -768,7 +796,7 @@ NTSTATUS PsStartBootProcess(PCWSTR image_path, PCWSTR cmdline, PEPROCESS parent,
     PETHREAD thread = nullptr;
     NTSTATUS status = create_process(&p, token, 0, nullptr, TRUE, parent,
                                      &process, &thread, nullptr, nullptr,
-                                     KernelMode, FALSE, 0, nullptr);
+                                     KernelMode, TRUE, 0, nullptr);
     if (!NT_SUCCESS(status)) {
         KiLogPrintf("cannot start boot process %ls: %08x", image_path, status);
         return status;
@@ -779,6 +807,13 @@ NTSTATUS PsStartBootProcess(PCWSTR image_path, PCWSTR cmdline, PEPROCESS parent,
     process->DefaultHardErrorMode = 1;
     thread->Tcb.BasePriority = base_priority;
     thread->Tcb.Priority = base_priority;
+    status = report_own_process(process, thread, &p);
+    if (!NT_SUCCESS(status)) {
+        PspTerminateProcess(process, status);
+        ObDereferenceObject(thread);
+        ObDereferenceObject(process);
+        return status;
+    }
     if (!suspended)
         PspResumeThread(thread);
     if (out_process)
@@ -1598,17 +1633,8 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
      * like PspInsertThread and NtCreateUserProcess of windows, the process and initial-thread notification
      * callbacks run before the creator's thread and process handles are created.
      */
-    status = PspNotifyProcessCreate(process, &params.Image, &params.CommandLine);
-    if (!NT_SUCCESS(status))
-        KiLogPrintf("a driver refused process %u (%wZ): %08x", (ULONG)(ULONG_PTR)process->UniqueProcessId,
-                    &params.Image, status);
-    if (NT_SUCCESS(status)) {
-        PspNotifyThread(thread, TRUE);
-        UNICODE_STRING shown = params.CommandLine;
-        if (shown.Length > 300 * sizeof(WCHAR))
-            shown.Length = 300 * sizeof(WCHAR);
-        KiLogPrintf("created process %u (%wZ) %wZ", (ULONG)(ULONG_PTR)process->UniqueProcessId, &params.Image, &shown);
-    }
+    status = report_process(process, thread, &params,
+                            attrs.Image.Length ? &attrs.Image : nullptr);
     free_params(&params);
     HANDLE ph = nullptr, th = nullptr, fh = nullptr, sh = nullptr;
     /* kernelbase asks for MAXIMUM_ALLOWED, which is everything for the creator of the process. */
@@ -1860,6 +1886,11 @@ NTSTATUS NTAPI NtCreateProcessEx(PHANDLE process_handle,
     if (NT_SUCCESS(status))
       ObAttachSecurity(process, final_sd);
   }
+  /* the creator gave a section and named no image. */
+  if (NT_SUCCESS(status) && process->ImageSection) {
+    SeLocateProcessImageName(process, &process->SeAuditProcessCreationInfo);
+    status = PspNotifyProcessCreate(process, nullptr, nullptr);
+  }
 
   if (process_sd)
     SeSdDereference(process_sd);
@@ -1885,12 +1916,14 @@ NTSTATUS NTAPI NtCreateProcessEx(PHANDLE process_handle,
   if (NT_SUCCESS(status)) {
     status = mode == UserMode ? KiCopyToUser(process_handle, &h, sizeof(h))
                               : (*process_handle = h, STATUS_SUCCESS);
-    if (!NT_SUCCESS(status))
-      ObCloseHandle(h, mode);
   }
   if (!NT_SUCCESS(status)) {
     PspTerminateProcess(process, status);
-    ObDereferenceObject(process);
+    /* the handle took over the reference. */
+    if (h)
+      ObCloseHandle(h, mode);
+    else
+      ObDereferenceObject(process);
   }
   return status;
 }
