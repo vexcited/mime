@@ -1320,8 +1320,8 @@ static bool host_wants_xapic(uint32_t max_apic_id)
 /*
  * mwait run by the guest itself: an idle processor that waits in it is woken by a write of another one with no
  * exit on either side, where a halt costs both an exit and the wait for a thread of the host. only mwaitx ends
- * such a wait by a timer of its own, so the guest is told of that one alone. it must be asked for before the
- * first vcpu exists.
+ * such a wait by a timer of its own, the guest arms its clock for the end of an mwait. it must be asked for before
+ * the first vcpu exists.
  */
 static bool configure_disabled_exits(MimeVm *vm, bool want_mwait)
 {
@@ -6696,6 +6696,7 @@ static void *vcpu_main(void *arg)
         }
         vm->boot->timer_frequency = vm->tsc_hz;
         vm->boot->idle_mwaitx = g_mwaitx;
+        vm->boot->idle_mwait = g_mwait_enabled && !g_mwaitx;
         struct timespec now;
         clock_gettime(CLOCK_REALTIME, &now);
         vm->boot->boot_filetime = mime_unix_to_filetime(now);

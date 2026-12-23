@@ -575,6 +575,9 @@ void KiSwapContext(PKTHREAD old, PKTHREAD next)
  * the watch may last five times longer. the host still sees a busy processor, and its own threads, which draw
  * and move data for the guest, find no free one when all of them watch. see longest_watch.
  *
+ * intel has no mwaitx, and mwait has no timer: the clock interrupt ends that watch. setting it is an exit, but the
+ * one of the last tick is often early enough, and a halt costs one here and one on the processor that wakes it.
+ *
  * hlt ends only on an interrupt taken with interrupts enabled. the clock and a request from another processor
  * work under the dispatcher lock alone. any other interrupt finds IdleSleeping and takes the kernel lock first,
  * see KiTrapCommon, and the processor holds it after. none of them delivers dpcs or switches threads here, see
@@ -609,16 +612,30 @@ static ULONG64 longest_watch(void)
   return halted >= wanted ? g_idle_poll_longest : g_idle_poll_crowded;
 }
 
+/* the clock interrupts this processor by then. */
+static void wake_by(PKPRCB prcb, ULONG64 counter)
+{
+  if (prcb->TimerArmed && prcb->TimerArmed <= counter)
+    return;
+  prcb->TimerArmed = counter;
+  HalArmTimer(counter);
+}
+
 void KiIdleWait(void)
 {
     PKPCR pcr = KeGetPcr();
     PKPRCB prcb = pcr->CurrentPrcb;
     BOOLEAN mwaitx = HalBootInfo->idle_mwaitx != 0;
+    BOOLEAN sleeps = mwaitx || HalBootInfo->idle_mwait;
     if (!prcb->IdlePoll) {
         g_idle_poll_shortest = HalBootInfo->timer_frequency / 80000; /* 12.5 microseconds */
-        /* 200 microseconds of spinning, a millisecond of mwaitx. */
-        g_idle_poll_crowded = HalBootInfo->timer_frequency / 5000;
-        g_idle_poll_longest = HalBootInfo->timer_frequency / (mwaitx ? 1000 : 5000);
+        /*
+         * mwait leaves the core to its other thread, so its watch costs little and runs long: 200 microseconds
+         * crowded, a millisecond at most. a plain hlt poll burns this thread alone, so it watches far shorter: 25
+         * microseconds crowded, 50 at most.
+         */
+        g_idle_poll_crowded = HalBootInfo->timer_frequency / (sleeps ? 5000 : 40000);
+        g_idle_poll_longest = HalBootInfo->timer_frequency / (sleeps ? 1000 : 20000);
         prcb->IdlePoll = g_idle_poll_shortest;
     }
     ULONG64 poll = prcb->IdlePoll;
@@ -630,7 +647,7 @@ void KiIdleWait(void)
         __atomic_store_n(&prcb->IdleState, KI_IDLE_POLLING, __ATOMIC_SEQ_CST);
     __asm__ volatile("sti" ::: "memory");
     ULONG64 since = HalReadCounter(), now = since;
-    ULONG64 spin = mwaitx && poll > g_idle_poll_shortest ? g_idle_poll_shortest : poll;
+    ULONG64 spin = sleeps && poll > g_idle_poll_shortest ? g_idle_poll_shortest : poll;
     while (now - since < spin) {
         for (int i = 0; i < KI_IDLE_PAUSE_ROW && !idle_work(pcr, prcb); i++)
             __builtin_ia32_pause();
@@ -646,14 +663,25 @@ void KiIdleWait(void)
         KiPullFromSlower(prcb);
     /*
      * the monitor is armed before the flags are read, so a write between the two ends the mwaitx at once. a
-     * pending interrupt ends it too, masked as it is, and is taken in the window after.
+     * pending interrupt ends it too, masked as it is, and is taken in the window after. mwait takes it itself, no
+     * interrupt gets between it and the sti before it.
      */
     while (now - since < poll && !idle_work(pcr, prcb)) {
-        __asm__ volatile("monitorx" ::"a"(&prcb->DispatchPending), "c"(0), "d"(0) : "memory");
+        if (!mwaitx)
+            wake_by(prcb, since + poll);
+        if (mwaitx)
+            __asm__ volatile("monitorx" ::"a"(&prcb->DispatchPending), "c"(0), "d"(0) : "memory");
+        else
+            __asm__ volatile("monitor" ::"a"(&prcb->DispatchPending), "c"(0), "d"(0) : "memory");
         if (idle_work(pcr, prcb))
             break;
-        __asm__ volatile("mwaitx" ::"a"(0), "b"((ULONG)(poll - (now - since))), "c"(3) : "memory");
-        __asm__ volatile("sti; nop; cli" ::: "memory");
+        if (mwaitx) {
+            __asm__ volatile("mwaitx" ::"a"(0), "b"((ULONG)(poll - (now - since))), "c"(3) : "memory");
+            __asm__ volatile("sti; nop; cli" ::: "memory");
+        }
+        else {
+            __asm__ volatile("sti; mwait; cli" ::"a"(0), "c"(0) : "memory");
+        }
         now = HalReadCounter();
     }
     if (!idle_work(pcr, prcb)) {

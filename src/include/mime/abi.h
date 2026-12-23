@@ -563,6 +563,8 @@ typedef struct MimeBootInfo {
     uint32_t display_ready;
     /* x64: mwaitx runs in the guest and never exits to the host, so an idle processor waits in it, see KiIdleWait. */
     uint32_t idle_mwaitx;
+    /* x64: mwait does too, where there is no mwaitx. nothing but an interrupt or a write ends it. */
+    uint32_t idle_mwait;
     /* the locale of the user and the code pages that follow from it, set at setup, see host/locale.c. */
     uint32_t locale_lcid;
     uint16_t ansi_code_page;
