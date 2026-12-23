@@ -8,6 +8,7 @@
 ; the version of the system. installers and the installation manager read the build and the display version, the
 ; others are what every version check of a program looks for.
 [HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion]
+"BuildGUID"="ffffffff-ffff-ffff-ffff-ffffffffffff"
 "BuildLab"="26300.ge_release.240331-1435"
 "BuildLabEx"="26300.1.amd64fre.ge_release.240331-1435"
 "CompositionEditionID"="Enterprise"
@@ -259,6 +260,7 @@
 
 ; keys that programs open and that are empty on a new machine.
 [HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\{Internet Settings,SideBySide,Uninstall}]
+[HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\SideBySide]
 [HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection]
 [HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\OEM]
 [HKLM\SOFTWARE\Microsoft\Cryptography]

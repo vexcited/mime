@@ -913,6 +913,41 @@ static void monitor_fill_id(const UCHAR *edid, WMI_MONITOR_ID *out,
   out->YearOfManufacture = (USHORT)(1990u + edid[17]);
 }
 
+#define MONITOR_NAME_CHARS 64
+
+/* The data and instance name of a monitor, counting only the valid ones. */
+static BOOLEAN monitor_instance(ULONG index, WMI_MONITOR_ID *id,
+                                WCHAR name[MONITOR_NAME_CHARS],
+                                PULONG name_bytes)
+{
+  ULONG count = monitor_edid_count(), valid = 0;
+  for (ULONG i = 0; i < count; i++) {
+    const UCHAR *edid = monitor_edid_at(i);
+    if (!edid || valid++ != index)
+      continue;
+    WCHAR pnp[8] = {};
+    monitor_fill_id(edid, id, pnp);
+    int n = _snwprintf(name, MONITOR_NAME_CHARS - 1,
+                       L"DISPLAY\\%ls\\4&10000000&0&UID%u_0", pnp, index);
+    *name_bytes = n > 0 ? (ULONG)n * sizeof(WCHAR) : 0;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static BOOLEAN find_monitor_instance(PUNICODE_STRING wanted,
+                                     WMI_MONITOR_ID *id)
+{
+  WCHAR text[MONITOR_NAME_CHARS];
+  ULONG bytes = 0;
+  for (ULONG i = 0; monitor_instance(i, id, text, &bytes); i++) {
+    UNICODE_STRING name = {(USHORT)bytes, (USHORT)bytes, text};
+    if (RtlEqualUnicodeString(&name, wanted, TRUE))
+      return TRUE;
+  }
+  return FALSE;
+}
+
 static NTSTATUS NTAPI monitor_wmi_entry(UCHAR action, PVOID data_path,
                                         ULONG size, PVOID buffer, PVOID context,
                                         PULONG returned)
@@ -947,23 +982,14 @@ static NTSTATUS NTAPI monitor_wmi_entry(UCHAR action, PVOID data_path,
 
   if (action == IRP_MN_QUERY_ALL_DATA) {
     WMI_MONITOR_ID ids[MIME_BOOT_EDIDS];
-    WCHAR names[MIME_BOOT_EDIDS][64];
+    WCHAR names[MIME_BOOT_EDIDS][MONITOR_NAME_CHARS];
     ULONG name_lens[MIME_BOOT_EDIDS];
     ULONG valid = 0;
 
-    for (ULONG i = 0; i < count && valid < MIME_BOOT_EDIDS; i++) {
-      const UCHAR *edid = monitor_edid_at(i);
-      if (!edid)
-        continue;
-      WCHAR pnp[8] = {};
-      monitor_fill_id(edid, &ids[valid], pnp);
-      int n = _snwprintf(names[valid], 63,
-                         L"DISPLAY\\%ls\\4&10000000&0&UID%u_0", pnp, valid);
-      if (n < 0)
-        n = 0;
-      name_lens[valid] = (ULONG)n * sizeof(WCHAR);
+    while (valid < MIME_BOOT_EDIDS &&
+           monitor_instance(valid, &ids[valid], names[valid],
+                            &name_lens[valid]))
       valid++;
-    }
     if (!valid)
       return STATUS_WMI_GUID_NOT_FOUND_;
 
@@ -1013,11 +1039,22 @@ static NTSTATUS NTAPI monitor_wmi_entry(UCHAR action, PVOID data_path,
   }
 
   if (action == IRP_MN_QUERY_SINGLE_INSTANCE) {
-    const UCHAR *edid = monitor_edid_at(0);
-    if (!edid)
-      return STATUS_WMI_INSTANCE_NOT_FOUND_;
     PWNODE_HEADER w = buffer;
     PULONG fields = (PULONG)(w + 1);
+    ULONG name_at = fields[0];
+    if (name_at > size || size - name_at < sizeof(USHORT))
+      return STATUS_WMI_INSTANCE_NOT_FOUND_;
+    USHORT name_bytes = *(PUSHORT)((PUCHAR)w + name_at);
+    if (size - name_at - sizeof(USHORT) < name_bytes)
+      return STATUS_WMI_INSTANCE_NOT_FOUND_;
+    UNICODE_STRING name = {
+      name_bytes,
+      name_bytes,
+      (PWSTR)((PUCHAR)w + name_at + sizeof(USHORT)),
+    };
+    WMI_MONITOR_ID id;
+    if (!find_monitor_instance(&name, &id))
+      return STATUS_WMI_INSTANCE_NOT_FOUND_;
     ULONG data_off = fields[2];
     ULONG need = data_off + sizeof(WMI_MONITOR_ID);
     if (size < need) {
@@ -1027,8 +1064,6 @@ static NTSTATUS NTAPI monitor_wmi_entry(UCHAR action, PVOID data_path,
       *returned = sizeof(WNODE_TOO_SMALL);
       return STATUS_SUCCESS;
     }
-    WMI_MONITOR_ID id;
-    monitor_fill_id(edid, &id, nullptr);
     fields[3] = sizeof(WMI_MONITOR_ID);
     memcpy((PUCHAR)w + data_off, &id, sizeof(WMI_MONITOR_ID));
     w->BufferSize = need;
@@ -1105,54 +1140,74 @@ NTSTATUS NTAPI IoWMISetNotificationCallback(PVOID object, WMI_NOTIFICATION_CALLB
     return STATUS_SUCCESS;
 }
 
-/*
- * WmipQueryAllData: each provider of the guid fills its own WNODE_ALL_DATA, chained after the one before by its
- * Linkage. a provider that wants more room answers WNODE_TOO_SMALL, and the whole size needed is given back.
- */
-static NTSTATUS query_all(WMI_BLOCK *b, PWNODE_HEADER out, ULONG size, PULONG returned)
+#define WNODE_ROOM_MIN 0x48u
+MIME_STATIC_ASSERT(sizeof(WNODE_TOO_SMALL) <= WNODE_ROOM_MIN,
+                   "WNODE_TOO_SMALL");
+
+/* The total with one more wnode, at an 8 byte boundary and never wrapped. */
+static ULONG add_wnode(ULONG total, ULONG bytes)
 {
-    WMI_PROVIDER *list[MAX_PROVIDERS];
-    ULONG n = providers_of(&b->Guid, list, MAX_PROVIDERS);
-    if (!n)
-        return STATUS_WMI_GUID_NOT_FOUND_;
-    ULONG used = 0, needed = 0;
-    PWNODE_HEADER previous = nullptr;
-    NTSTATUS status = STATUS_SUCCESS;
-    BOOLEAN small = FALSE;
-    for (ULONG i = 0; i < n; i++) {
-        ULONG room = size > used ? size - used : 0;
-        WNODE_HEADER local;
-        PWNODE_HEADER w = room >= sizeof(WNODE_HEADER) && !small ? (PWNODE_HEADER)((PUCHAR)out + used) : &local;
-        if (w == &local)
-            room = sizeof(local);
-        wnode_header(w, room, &b->Guid, WNODE_FLAG_ALL_DATA);
-        w->ProviderId = list[i]->ProviderId;
-        GUID path = b->Guid;
-        ULONG_PTR back;
-        NTSTATUS one = send_request(list[i], IRP_MN_QUERY_ALL_DATA, &path, room, w, &back);
-        if (NT_SUCCESS(one) && (w->Flags & WNODE_FLAG_TOO_SMALL)) {
-            small = TRUE;
-            needed += (((WNODE_TOO_SMALL *)w)->SizeNeeded + 7) & ~7u;
-        } else if (NT_SUCCESS(one) && w != &local) {
-            ULONG length = ((ULONG)back + 7) & ~7u;
-            if (previous)
-                previous->Linkage = (ULONG)((PUCHAR)w - (PUCHAR)previous);
-            previous = w;
-            used += length;
-            needed += length;
-        } else if (!NT_SUCCESS(one) && status == STATUS_SUCCESS) {
-            status = one;
-        }
-        provider_release(list[i]);
+  ULONG64 sum = ((ULONG64)total + bytes + 7) & ~7ull;
+  return sum > 0xFFFFFFF8u ? 0xFFFFFFF8u : (ULONG)sum;
+}
+
+/*
+ * WmipQueryAllData. Each provider fills its own WNODE_ALL_DATA, chained by
+ * Linkage. Once one needs more room, the rest only tell their size.
+ */
+static NTSTATUS query_all(WMI_BLOCK *b, PWNODE_HEADER out, ULONG size,
+                          PULONG returned)
+{
+  WMI_PROVIDER *list[MAX_PROVIDERS];
+  ULONG n = providers_of(&b->Guid, list, MAX_PROVIDERS);
+  ULONG total = 0;
+  PWNODE_HEADER previous = nullptr;
+  BOOLEAN small = FALSE;
+  for (ULONG i = 0; i < n; i++) {
+    ULONG64 local[WNODE_ROOM_MIN / sizeof(ULONG64)] = {};
+    BOOLEAN measure = small || size - total < WNODE_ROOM_MIN;
+    PWNODE_HEADER w = measure ? (PWNODE_HEADER)local
+                              : (PWNODE_HEADER)((PUCHAR)out + total);
+    ULONG room = measure ? sizeof(local) : size - total;
+    wnode_header(w, sizeof(*w), &b->Guid, WNODE_FLAG_ALL_DATA);
+    w->ProviderId = list[i]->ProviderId;
+    GUID path = b->Guid;
+    ULONG_PTR back;
+    NTSTATUS status = send_request(list[i], IRP_MN_QUERY_ALL_DATA, &path, room,
+                                   w, &back);
+    provider_release(list[i]);
+    if (!NT_SUCCESS(status))
+      continue;
+
+    BOOLEAN refused = (w->Flags & WNODE_FLAG_TOO_SMALL) != 0;
+    ULONG bytes = refused ? ((WNODE_TOO_SMALL *)w)->SizeNeeded : w->BufferSize;
+    if (refused ? bytes <= room : !((WNODE_ALL_DATA_FIXED *)w)->InstanceCount)
+      continue;
+    if (refused || measure) {
+      small = TRUE;
+      total = add_wnode(total, bytes < WNODE_ROOM_MIN ? WNODE_ROOM_MIN : bytes);
+      continue;
     }
-    if (small || needed > size) {
-        out->Flags |= WNODE_FLAG_TOO_SMALL;
-        ((WNODE_TOO_SMALL *)out)->SizeNeeded = needed;
-        *returned = sizeof(WNODE_TOO_SMALL);
-        return STATUS_SUCCESS;
-    }
-    *returned = used;
-    return previous ? STATUS_SUCCESS : status;
+    if (previous)
+      previous->Linkage = (ULONG)((PUCHAR)w - (PUCHAR)previous);
+    previous = w;
+    total = add_wnode(total, bytes);
+    if (total > size)
+      small = TRUE;
+  }
+  if (!total)
+    return STATUS_WMI_GUID_NOT_FOUND_;
+  if (!small) {
+    *returned = total;
+    return STATUS_SUCCESS;
+  }
+  if (total <= size)
+    total = add_wnode(size, 64);
+  out->BufferSize = sizeof(WNODE_TOO_SMALL);
+  out->Flags = WNODE_FLAG_TOO_SMALL;
+  ((WNODE_TOO_SMALL *)out)->SizeNeeded = total;
+  *returned = sizeof(WNODE_TOO_SMALL);
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI IoWMIQueryAllData(PVOID object, PULONG size, PVOID buffer)

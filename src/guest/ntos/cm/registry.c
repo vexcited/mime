@@ -8,60 +8,6 @@
 #include "../se/se.h"
 #include <mime/ntrtlsec.h>
 
-#undef REG_NT_PRE_DELETE_KEY
-#undef REG_NT_PRE_SET_VALUE_KEY
-#undef REG_NT_PRE_DELETE_VALUE_KEY
-#undef REG_NT_PRE_QUERY_KEY
-#undef REG_NT_PRE_QUERY_VALUE_KEY
-#undef REG_NT_KEY_HANDLE_CLOSE
-#undef REG_NT_POST_DELETE_KEY
-#undef REG_NT_POST_SET_VALUE_KEY
-#undef REG_NT_POST_DELETE_VALUE_KEY
-#undef REG_NT_POST_QUERY_KEY
-#undef REG_NT_POST_QUERY_VALUE_KEY
-#undef REG_NT_POST_KEY_HANDLE_CLOSE
-#undef REG_NT_PRE_CREATE_KEY_EX
-#undef REG_NT_PRE_OPEN_KEY_EX
-#undef REG_NT_POST_CREATE_KEY_EX
-#undef REG_NT_POST_OPEN_KEY_EX
-
-#define REG_NT_PRE_DELETE_KEY 0u
-#define REG_NT_PRE_SET_VALUE_KEY 1u
-#define REG_NT_PRE_DELETE_VALUE_KEY 2u
-#define REG_NT_PRE_SET_INFORMATION_KEY 3u
-#define REG_NT_PRE_ENUMERATE_KEY 5u
-#define REG_NT_PRE_ENUMERATE_VALUE_KEY 6u
-#define REG_NT_PRE_QUERY_KEY 7u
-#define REG_NT_PRE_QUERY_VALUE_KEY 8u
-#define REG_NT_PRE_QUERY_MULTIPLE_VALUE_KEY 9u
-#define REG_NT_KEY_HANDLE_CLOSE 14u
-#define REG_NT_POST_DELETE_KEY 15u
-#define REG_NT_POST_SET_VALUE_KEY 16u
-#define REG_NT_POST_DELETE_VALUE_KEY 17u
-#define REG_NT_POST_SET_INFORMATION_KEY 18u
-#define REG_NT_POST_ENUMERATE_KEY 20u
-#define REG_NT_POST_ENUMERATE_VALUE_KEY 21u
-#define REG_NT_POST_QUERY_KEY 22u
-#define REG_NT_POST_QUERY_VALUE_KEY 23u
-#define REG_NT_POST_QUERY_MULTIPLE_VALUE_KEY 24u
-#define REG_NT_POST_KEY_HANDLE_CLOSE 25u
-#define REG_NT_PRE_CREATE_KEY_EX 26u
-#define REG_NT_POST_CREATE_KEY_EX 27u
-#define REG_NT_PRE_OPEN_KEY_EX 28u
-#define REG_NT_POST_OPEN_KEY_EX 29u
-#define REG_NT_PRE_FLUSH_KEY 30u
-#define REG_NT_POST_FLUSH_KEY 31u
-#define REG_NT_PRE_LOAD_KEY 32u
-#define REG_NT_POST_LOAD_KEY 33u
-#define REG_NT_PRE_UNLOAD_KEY 34u
-#define REG_NT_POST_UNLOAD_KEY 35u
-#define REG_NT_PRE_QUERY_KEY_SECURITY 36u
-#define REG_NT_POST_QUERY_KEY_SECURITY 37u
-#define REG_NT_PRE_SET_KEY_SECURITY 38u
-#define REG_NT_POST_SET_KEY_SECURITY 39u
-#define REG_NT_PRE_QUERY_KEY_NAME 47u
-#define REG_NT_POST_QUERY_KEY_NAME 48u
-
 typedef struct REG_SET_INFO_KEY_INFO {
   PVOID Object;
   ULONG KeySetInformationClass;
@@ -1424,6 +1370,22 @@ static ULONG tx_full_path(CM_TX_KEY *tk, PWCHAR out, ULONG capacity)
   return total;
 }
 
+static ULONG key_full_path(CM_KEY_BODY *body, PWCHAR out, ULONG capacity)
+{
+  BOOLEAN held = CmpLock.Owner == KiCurrentThread();
+  if (!held)
+    ExAcquireFastMutex(&CmpLock);
+  ULONG chars;
+  if (body->TxKey && body->Tx && body->Tx->State == CM_TX_ACTIVE)
+    chars = tx_full_path(body->TxKey, out, capacity);
+  else
+    chars = CmpFullPath(body->Node ? body->Node : body->TxKey->RealNode, out,
+                        capacity);
+  if (!held)
+    ExReleaseFastMutex(&CmpLock);
+  return chars;
+}
+
 ULONG CmQueryKeyObjectName(PVOID key, PWCHAR out, ULONG capacity)
 {
   CM_KEY_BODY *body = key;
@@ -1476,10 +1438,7 @@ ULONG CmQueryKeyObjectName(PVOID key, PWCHAR out, ULONG capacity)
       return 0;
     }
   }
-  ULONG chars = body->TxKey && body->Tx && body->Tx->State == CM_TX_ACTIVE
-                  ? tx_full_path(body->TxKey, out, capacity)
-                  : CmpFullPath(body->Node ? body->Node : body->TxKey->RealNode,
-                                out, capacity);
+  ULONG chars = key_full_path(body, out, capacity);
   if (do_cb) {
     ULONG copy = chars < capacity ? chars : capacity;
     if (copy)

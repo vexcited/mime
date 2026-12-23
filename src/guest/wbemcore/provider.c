@@ -1485,7 +1485,9 @@ static BOOL processor_enum(WNs *ns, WObj *c, WEmit emit, void *context)
     : "a"(1), "c"(0));
   _snwprintf(cpuid_str, RTL_NUMBER_OF(cpuid_str) - 1, L"%08X%08X",
              l1[3], l1[0]);
-  vm_ext = ((l1[2] >> 5) & 1u) != 0;
+  if ((l1[2] >> 5) & 1u) {
+    vm_ext = TRUE;
+  }
   __asm__ volatile(
     "cpuid"
     : "=a"(ext0[0]), "=b"(ext0[1]), "=c"(ext0[2]), "=d"(ext0[3])
@@ -3709,6 +3711,7 @@ static BOOL netadapter_enum(WNs *ns, WObj *c, WEmit emit, void *context)
       put_uint(o, L"AdapterTypeID", 15);
     }
     BOOL physical = a->PhysicalAddressLength == 6;
+    BOOL enabled = a->OperStatus == IfOperStatusUp;
     if (get_if2) {
       MIB_IF_ROW2 row;
       memset(&row, 0, sizeof(row));
@@ -3716,10 +3719,11 @@ static BOOL netadapter_enum(WNs *ns, WObj *c, WEmit emit, void *context)
       row.InterfaceIndex = a->IfIndex;
       if (get_if2(&row) == NO_ERROR) {
         physical = row.InterfaceAndOperStatusFlags.HardwareInterface != 0;
+        enabled = row.AdminStatus == NET_IF_ADMIN_STATUS_UP;
       }
     }
     put_bool(o, L"PhysicalAdapter", physical);
-    put_bool(o, L"NetEnabled", a->OperStatus == IfOperStatusUp);
+    put_bool(o, L"NetEnabled", enabled);
     put_uint(
       o, L"NetConnectionStatus", a->OperStatus == IfOperStatusUp ? 2 : 7);
     put_uint(o, L"Speed", a->TransmitLinkSpeed);
@@ -4407,7 +4411,8 @@ static BOOL deviceguard_enum(WNs *ns, WObj *c, WEmit emit, void *context)
     }
   }
   else {
-    if (leaf1[2] & (1u << 5)) {
+    if ((leaf1[2] & (1u << 5)) || IsProcessorFeaturePresent(21) ||
+        IsProcessorFeaturePresent(20)) {
       base_virt_hw = TRUE;
     }
     unsigned int ext0[4] = {};
@@ -5764,7 +5769,7 @@ static BOOL monitor_cb(const PNP_DEV *d, void *raw)
   dev_id[RTL_NUMBER_OF(dev_id) - 1] = 0;
 
   ULONG width = 0, height = 0;
-  BYTE edid[256] = {};
+  BYTE edid[MIME_EDID_MAX] = {};
   ULONG edid_len = 0;
   WCHAR edid_name[32] = {};
   if (read_monitor_edid(d->key_path, edid, sizeof(edid), &edid_len)) {
@@ -6476,6 +6481,27 @@ static BOOL emit_thermal_zone(
   return more;
 }
 
+static BOOL is_acpi_tz_name(const char *s)
+{
+  if (!s || s[0] < 'A' || s[0] > 'Z') {
+    return FALSE;
+  }
+  for (ULONG k = 1; k < 4u; k++) {
+    char ch = s[k];
+    if (!((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) {
+      return FALSE;
+    }
+  }
+  if (s[4] != '\0') {
+    return FALSE;
+  }
+  if ((s[0] == 'A' && s[1] == 'C' && s[2] == 'P' && s[3] == 'I') ||
+      (s[0] == 'L' && s[1] == 'N' && s[2] == 'X')) {
+    return FALSE;
+  }
+  return TRUE;
+}
+
 static BOOL thermal_enum(WNs *ns, WObj *c, WEmit emit, void *context)
 {
   (void)ns;
@@ -6485,6 +6511,7 @@ static BOOL thermal_enum(WNs *ns, WObj *c, WEmit emit, void *context)
     if (count > MIME_THERMAL_MAX_ZONES) {
       count = MIME_THERMAL_MAX_ZONES;
     }
+    WCHAR used[MIME_THERMAL_MAX_ZONES][8] = {};
     ULONG emitted = 0;
     BOOL more = TRUE;
     for (ULONG i = 0; i < count && more; i++) {
@@ -6498,27 +6525,43 @@ static BOOL thermal_enum(WNs *ns, WObj *c, WEmit emit, void *context)
       ULONG passive_dk = (z->passive_dk > 2500u && z->passive_dk < 5000u)
         ? z->passive_dk
         : 3632u;
-      WCHAR zname[40] = {};
-      ULONG zn = 0;
-      for (ULONG k = 0; k < 31 && z->name[k]; k++) {
-        char ch = z->name[k];
-        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-            (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
-          zname[zn++] = (WCHAR)(UCHAR)ch;
+      WCHAR zname[8] = {};
+      if (is_acpi_tz_name(z->name)) {
+        for (ULONG k = 0; k < 4u; k++) {
+          zname[k] = (WCHAR)(UCHAR)z->name[k];
+        }
+        zname[4] = 0;
+        for (ULONG u = 0; u < emitted; u++) {
+          if (wcscmp(used[u], zname) == 0) {
+            zname[0] = 0;
+            break;
+          }
         }
       }
-      zname[zn] = 0;
+      if (!zname[0]) {
+        for (ULONG idx = 0; idx < 100u; idx++) {
+          WCHAR cand[8] = {};
+          _snwprintf(cand, RTL_NUMBER_OF(cand) - 1, L"TZ%02lu",
+                     (unsigned long)idx);
+          BOOL dup = FALSE;
+          for (ULONG u = 0; u < emitted; u++) {
+            if (wcscmp(used[u], cand) == 0) {
+              dup = TRUE;
+              break;
+            }
+          }
+          if (!dup) {
+            wcscpy(zname, cand);
+            break;
+          }
+        }
+      }
+      if (emitted < MIME_THERMAL_MAX_ZONES) {
+        wcscpy(used[emitted], zname);
+      }
       WCHAR inst[192] = {};
-      if (zname[0]) {
-        _snwprintf(
-          inst, RTL_NUMBER_OF(inst) - 1, L"ACPI\\ThermalZone\\%ls_%lu",
-          zname, (unsigned long)emitted);
-      }
-      else {
-        _snwprintf(
-          inst, RTL_NUMBER_OF(inst) - 1, L"ACPI\\ThermalZone\\TZ%02lu_0",
-          (unsigned long)emitted);
-      }
+      _snwprintf(
+        inst, RTL_NUMBER_OF(inst) - 1, L"ACPI\\ThermalZone\\%ls_0", zname);
       inst[RTL_NUMBER_OF(inst) - 1] = 0;
       more = emit_thermal_zone(
         c, emit, context, inst, z->temp_dk, crit_dk, passive_dk);
@@ -6611,7 +6654,7 @@ static BOOL monitor_id_cb(const PNP_DEV *d, void *raw)
 
   WCHAR mfr[8] = {}, prod[8] = {}, ser[32] = {}, uname[32] = {};
   ULONG week = 0, year = 2020;
-  BYTE edid[256] = {};
+  BYTE edid[MIME_EDID_MAX] = {};
   ULONG edid_len = 0;
   if (read_monitor_edid(d->key_path, edid, sizeof(edid), &edid_len)) {
     USHORT m = (USHORT)((edid[8] << 8) | edid[9]);
@@ -6679,7 +6722,7 @@ static BOOL monitor_basic_cb(const PNP_DEV *d, void *raw)
   inst[RTL_NUMBER_OF(inst) - 1] = 0;
 
   BYTE input_type = 1, max_h = 53, max_v = 30, gamma = 120;
-  BYTE edid[256] = {};
+  BYTE edid[MIME_EDID_MAX] = {};
   ULONG edid_len = 0;
   if (read_monitor_edid(d->key_path, edid, sizeof(edid), &edid_len)) {
     input_type = (edid[20] & 0x80u) ? 1u : 0u;

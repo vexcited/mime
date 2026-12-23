@@ -265,26 +265,55 @@ void CmpDropObjectContexts(PVOID object);
 #define REG_NT_PRE_DELETE_KEY 0u
 #define REG_NT_PRE_SET_VALUE_KEY 1u
 #define REG_NT_PRE_DELETE_VALUE_KEY 2u
-#define REG_NT_PRE_QUERY_KEY 4u
-#define REG_NT_PRE_QUERY_VALUE_KEY 5u
-#define REG_NT_KEY_HANDLE_CLOSE 15u
-#define REG_NT_POST_DELETE_KEY 16u
-#define REG_NT_POST_SET_VALUE_KEY 17u
-#define REG_NT_POST_DELETE_VALUE_KEY 18u
-#define REG_NT_POST_QUERY_KEY 20u
-#define REG_NT_POST_QUERY_VALUE_KEY 21u
-#define REG_NT_POST_KEY_HANDLE_CLOSE 31u
-#define REG_NT_PRE_CREATE_KEY_EX 36u
-#define REG_NT_PRE_OPEN_KEY_EX 37u
-#define REG_NT_POST_CREATE_KEY_EX 41u
-#define REG_NT_POST_OPEN_KEY_EX 42u
+#define REG_NT_PRE_SET_INFORMATION_KEY 3u
+#define REG_NT_PRE_ENUMERATE_KEY 5u
+#define REG_NT_PRE_ENUMERATE_VALUE_KEY 6u
+#define REG_NT_PRE_QUERY_KEY 7u
+#define REG_NT_PRE_QUERY_VALUE_KEY 8u
+#define REG_NT_PRE_QUERY_MULTIPLE_VALUE_KEY 9u
+#define REG_NT_KEY_HANDLE_CLOSE 14u
+#define REG_NT_POST_DELETE_KEY 15u
+#define REG_NT_POST_SET_VALUE_KEY 16u
+#define REG_NT_POST_DELETE_VALUE_KEY 17u
+#define REG_NT_POST_SET_INFORMATION_KEY 18u
+#define REG_NT_POST_ENUMERATE_KEY 20u
+#define REG_NT_POST_ENUMERATE_VALUE_KEY 21u
+#define REG_NT_POST_QUERY_KEY 22u
+#define REG_NT_POST_QUERY_VALUE_KEY 23u
+#define REG_NT_POST_QUERY_MULTIPLE_VALUE_KEY 24u
+#define REG_NT_POST_KEY_HANDLE_CLOSE 25u
+#define REG_NT_PRE_CREATE_KEY_EX 26u
+#define REG_NT_POST_CREATE_KEY_EX 27u
+#define REG_NT_PRE_OPEN_KEY_EX 28u
+#define REG_NT_POST_OPEN_KEY_EX 29u
+#define REG_NT_PRE_FLUSH_KEY 30u
+#define REG_NT_POST_FLUSH_KEY 31u
+#define REG_NT_PRE_LOAD_KEY 32u
+#define REG_NT_POST_LOAD_KEY 33u
+#define REG_NT_PRE_UNLOAD_KEY 34u
+#define REG_NT_POST_UNLOAD_KEY 35u
+#define REG_NT_PRE_QUERY_KEY_SECURITY 36u
+#define REG_NT_POST_QUERY_KEY_SECURITY 37u
+#define REG_NT_PRE_SET_KEY_SECURITY 38u
+#define REG_NT_POST_SET_KEY_SECURITY 39u
+#define REG_NT_PRE_QUERY_KEY_NAME 47u
+#define REG_NT_POST_QUERY_KEY_NAME 48u
 #define STATUS_CALLBACK_BYPASS_ ((NTSTATUS)0xC0000503L)
 
-#define CM_MAX_CALL_CONTEXTS 16
+/* one callback called before an operation, until its call after it. */
+typedef struct CM_CALL_FRAME {
+  struct CM_CALL_FRAME *NextActive;
+  struct CM_CALL_FRAME *Previous;
+  PETHREAD Thread;
+  struct CM_CALLBACK *Callback;
+  PVOID CallContext;
+} CM_CALL_FRAME;
+
+/* linked by address, so it stays in place between the two calls. */
 typedef struct CM_CALL_STATE {
-    ULONG Count;
-    LONG64 Cookies[CM_MAX_CALL_CONTEXTS];
-    PVOID Contexts[CM_MAX_CALL_CONTEXTS];
+  CM_CALL_FRAME *Last;
+  ULONG Count;
+  CM_CALL_FRAME Inline[8];
 } CM_CALL_STATE;
 
 typedef struct REG_DELETE_KEY_INFO {
@@ -373,6 +402,6 @@ BOOLEAN CmpCallbacksPresent(void);
 NTSTATUS CmpCallPreCallback(ULONG notify_class, PVOID info, PVOID *call_ctx_slot, PVOID object, PVOID *obj_ctx_slot,
                             CM_CALL_STATE *state);
 NTSTATUS CmpCallPostCallback(ULONG notify_class, PVOID object, NTSTATUS op_status, PVOID pre_info,
-                             const CM_CALL_STATE *state);
+                             CM_CALL_STATE *state);
 
 #endif

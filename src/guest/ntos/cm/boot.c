@@ -40,6 +40,14 @@ static void set_dword(PCWSTR path, PCWSTR name, ULONG value)
     set(path, name, REG_DWORD, &value, sizeof(value));
 }
 
+static void default_dword(PCWSTR path, PCWSTR name, ULONG value)
+{
+  CM_NODE *node = open_key(path);
+  if (node && NT_SUCCESS(CmpLoadValues(node)) &&
+      !CmpFindValue(node, name, (ULONG)wcslen(name)))
+    set_dword(path, name, value);
+}
+
 static void set_qword(PCWSTR path, PCWSTR name, ULONG64 value)
 {
     set(path, name, REG_QWORD, &value, sizeof(value));
@@ -480,11 +488,16 @@ static void hardware(void)
   }
   set_dword(CONTROL L"\\Session Manager\\Memory Management",
             L"PhysicalAddressExtension", 1);
-  set_dword(CONTROL L"\\Session Manager\\Power", L"HiberbootEnabled", 0);
+  default_dword(CONTROL L"\\Session Manager\\Power", L"HiberbootEnabled", 0);
   {
     extern NTSTATUS NTAPI RtlCmEncodeMemIoResource(
       PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor, UCHAR type,
       ULONGLONG length, ULONGLONG start);
+    typedef struct {
+      LARGE_INTEGER BaseAddress;
+      LARGE_INTEGER NumberOfBytes;
+    } PHYS_MEM_RANGE;
+    extern PHYS_MEM_RANGE *NTAPI MmGetPhysicalMemoryRanges(void);
     struct {
       ULONG Count;
       ULONG InterfaceType;
@@ -492,32 +505,57 @@ static void hardware(void)
       USHORT Version;
       USHORT Revision;
       ULONG PartialCount;
-      CM_PARTIAL_RESOURCE_DESCRIPTOR Desc[2];
+      CM_PARTIAL_RESOURCE_DESCRIPTOR Desc[16];
     } list = {
       .Count = 1,
       .InterfaceType = 0,
       .BusNumber = 0,
       .Version = 1,
       .Revision = 1,
-      .PartialCount = 1,
+      .PartialCount = 0,
     };
     static_assert(offsetof(typeof(list), Desc) == 20);
-    ULONG64 phys_ram = (HalBootInfo->phys_ram_size &&
-                        HalBootInfo->phys_ram_size <= HalBootInfo->ram_size)
-      ? HalBootInfo->phys_ram_size
-      : HalBootInfo->ram_size;
-    ULONG one_sz =
-      (ULONG)(offsetof(typeof(list), Desc) + sizeof(list.Desc[0]));
-    list.PartialCount = 1;
-    list.Desc[0].ShareDisposition = 1;
-    list.Desc[0].Flags = 0;
-    if (NT_SUCCESS(RtlCmEncodeMemIoResource(
-          &list.Desc[0], CmResourceTypeMemory, phys_ram,
-          HalBootInfo->ram_base))) {
+    static_assert(sizeof(list.Desc[0]) == 20);
+    PHYS_MEM_RANGE *ranges = MmGetPhysicalMemoryRanges();
+    ULONG desc_count = 0;
+    if (ranges) {
+      for (ULONG i = 0; ranges[i].NumberOfBytes.QuadPart > 0 &&
+                        desc_count < RTL_NUMBER_OF(list.Desc);
+           i++) {
+        list.Desc[desc_count].ShareDisposition = 1;
+        list.Desc[desc_count].Flags = 0;
+        if (NT_SUCCESS(RtlCmEncodeMemIoResource(
+              &list.Desc[desc_count], CmResourceTypeMemory,
+              (ULONGLONG)ranges[i].NumberOfBytes.QuadPart,
+              (ULONGLONG)ranges[i].BaseAddress.QuadPart))) {
+          desc_count++;
+        }
+      }
+      ExFreePool(ranges);
+    }
+    if (!desc_count) {
+      ULONG64 phys_ram = (HalBootInfo->phys_ram_size &&
+                          HalBootInfo->phys_ram_size <= HalBootInfo->ram_size)
+        ? HalBootInfo->phys_ram_size
+        : HalBootInfo->ram_size;
+      list.Desc[0].ShareDisposition = 1;
+      list.Desc[0].Flags = 0;
+      if (NT_SUCCESS(RtlCmEncodeMemIoResource(
+            &list.Desc[0], CmResourceTypeMemory, phys_ram,
+            HalBootInfo->ram_base))) {
+        desc_count = 1;
+      }
+    }
+    if (desc_count) {
+      list.PartialCount = desc_count;
+      ULONG list_sz = (ULONG)(offsetof(typeof(list), Desc) +
+                              desc_count * sizeof(list.Desc[0]));
       set(
         L"\\REGISTRY\\MACHINE\\HARDWARE\\RESOURCEMAP\\System Resources"
-        L"\\Physical Memory", L".Translated", 8, &list, one_sz);
+        L"\\Physical Memory", L".Translated", 8, &list, list_sz);
     }
+    ULONG one_sz =
+      (ULONG)(offsetof(typeof(list), Desc) + sizeof(list.Desc[0]));
     list.PartialCount = 1;
     list.Desc[0].ShareDisposition = 1;
     list.Desc[0].Flags = 0;
@@ -1547,6 +1585,7 @@ typedef struct {
   PCWSTR section;
   PCWSTR icd;
   PCWSTR inf;
+  PCWSTR image; /* the driver's file where its service has another name. */
 } GPU_DRIVER;
 
 static BOOLEAN intel_is_gen12_plus(const MimeBootGpu *gpu)
@@ -1587,12 +1626,18 @@ static BOOLEAN gpu_is_bmc_vendor(ULONG vendor)
          vendor == 0x126Fu || vendor == 0x19A2u;
 }
 
+static BOOLEAN gpu_is_virtual_vendor(ULONG vendor)
+{
+  return vendor == 0x1AF4u || vendor == 0x1B36u || vendor == 0x1234u ||
+         vendor == 0x15ADu || vendor == 0x80EEu;
+}
+
 static BOOLEAN gpu_is_valid_wddm(const MimeBootGpu *gpu)
 {
   if (!gpu || !gpu->vendor) {
     return FALSE;
   }
-  if (gpu_is_bmc_vendor(gpu->vendor)) {
+  if (gpu_is_bmc_vendor(gpu->vendor) || gpu_is_virtual_vendor(gpu->vendor)) {
     return FALSE;
   }
   if (!gpu->name[0] && !gpu->memory) {
@@ -1660,7 +1705,8 @@ static BOOLEAN amd_is_rdna2(const MimeBootGpu *gpu)
     return TRUE;
   }
   return dev == 0x1681u || dev == 0x164Eu || dev == 0x164Du ||
-         dev == 0x13C0u;
+         dev == 0x13C0u || dev == 0x163Fu || dev == 0x1435u ||
+         dev == 0x1506u;
 }
 
 static BOOLEAN amd_is_rdna1(const MimeBootGpu *gpu)
@@ -1705,7 +1751,8 @@ static PCWSTR gpu_bios_string(const MimeBootGpu *gpu)
     return gpu->integrated ? L"113-RAVEN-114" : L"113-D0003400-100";
   case 0x8086: {
     ULONG hi = (dev >> 8) & 0xFFu;
-    if (hi == 0x56u || hi == 0xE2u || hi == 0x64u || hi == 0x7Du) {
+    if (hi == 0x56u || hi == 0xE2u || hi == 0x64u || hi == 0x7Du ||
+        hi == 0xB0u) {
       return L"Intel(R) Arc Video BIOS";
     }
     return L"Intel Video BIOS";
@@ -1738,7 +1785,8 @@ static PCWSTR gpu_chip_type(const MimeBootGpu *gpu, PCWSTR name)
     return L"AMD Radeon Graphics Processor";
   case 0x8086: {
     ULONG hi = (gpu->device >> 8) & 0xFFu;
-    if (hi == 0x56u || hi == 0xE2u || hi == 0x64u || hi == 0x7Du) {
+    if (hi == 0x56u || hi == 0xE2u || hi == 0x64u || hi == 0x7Du ||
+        hi == 0xB0u) {
       return L"Intel(R) Arc Graphics Family";
     }
     return intel_is_gen12_plus(gpu) ? L"Intel(R) Iris(R) Xe Graphics Family"
@@ -1771,6 +1819,10 @@ static ULONG gpu_umd_list(const MimeBootGpu *gpu, BOOLEAN wow64, WCHAR out[256])
     L"igdumdim64.dll\0igd10iumd64.dll\0igd10iumd64.dll\0igd12umd64.dll\0";
   static const WCHAR int32[] =
     L"igdumdim32.dll\0igd10iumd32.dll\0igd10iumd32.dll\0igd12umd32.dll\0";
+  static const WCHAR qc64[] =
+    L"<>\0qcdx11arm64xum.dll\0qcdx11arm64xum.dll\0qcdx12arm64xum.dll\0";
+  static const WCHAR qc32[] =
+    L"<>\0qcdx11x86um.dll\0qcdx11x86um.dll\0qcdx12x86um.dll\0";
   static const WCHAR warp[] =
     L"d3d10warp.dll\0d3d10warp.dll\0d3d10warp.dll\0d3d10warp.dll\0";
   const WCHAR *src = warp;
@@ -1799,6 +1851,10 @@ static ULONG gpu_umd_list(const MimeBootGpu *gpu, BOOLEAN wow64, WCHAR out[256])
       bytes = wow64 ? sizeof(int32) : sizeof(int64);
     }
   }
+  else if (gpu->vendor == 0x5143) {
+    src = wow64 ? qc32 : qc64;
+    bytes = wow64 ? sizeof(qc32) : sizeof(qc64);
+  }
   memcpy(out, src, bytes);
   return bytes;
 }
@@ -1826,7 +1882,7 @@ static GPU_DRIVER gpu_driver(const MimeBootGpu *gpu)
   case 0x1002: {
     PCWSTR sec = L"ati2mtag_Polaris10";
     if (dev >= 0x7500u && dev <= 0x75FFu) {
-      sec = L"ati2mtag_R8000";
+      sec = L"ati2mtag_Navi48";
     }
     else if (amd_is_rdna3_plus(gpu)) {
       sec = L"ati2mtag_R7000";
@@ -1845,8 +1901,14 @@ static GPU_DRIVER gpu_driver(const MimeBootGpu *gpu)
   case 0x8086: {
     ULONG hi = (dev >> 8) & 0xFFu;
     PCWSTR sec = L"iCFL_w10_DS";
-    if (hi == 0x56u || hi == 0xE2u) {
+    if (hi == 0x56u) {
       sec = L"iDG2_w10_DS";
+    }
+    else if (hi == 0xE2u) {
+      sec = L"iBMG_w10_DS";
+    }
+    else if (hi == 0xB0u) {
+      sec = L"iPTL_w10_DS";
     }
     else if (hi == 0x64u) {
       sec = L"iLNL_w10_DS";
@@ -1862,8 +1924,12 @@ static GPU_DRIVER gpu_driver(const MimeBootGpu *gpu)
       sec, L"igvk", nullptr,
     };
   }
+  case 0x5143:
+    return (GPU_DRIVER){
+      L"QCDX", L"QCDX_Inst", nullptr, nullptr, L"qcdxkm8380",
+    };
   default:
-    return (GPU_DRIVER){L"BasicDisplay", L"MSBDA", L"vk-icd", L"display.inf"};
+    return (GPU_DRIVER){L"BasicDisplay", L"MSBDA", nullptr, L"display.inf"};
   }
 }
 #endif
@@ -2242,6 +2308,40 @@ static BOOLEAN is_connector_name(const USHORT *name)
   return FALSE;
 }
 
+typedef struct MonitorBlanking {
+  ULONG hblank, hfront, hsync;
+  ULONG vblank, vfront, vsync;
+  UCHAR sync;
+} MonitorBlanking;
+
+static MonitorBlanking monitor_blanking(ULONG width, ULONG height, ULONG hz,
+                                        BOOLEAN alternate)
+{
+  /* televisions and most displays announce the cta-861 timings at 60 Hz. */
+  if (hz == 60 && width == 1920 && height == 1080) {
+    return (MonitorBlanking){280, 88, 44, 45, 4, 5, 0x1E};
+  }
+  if (hz == 60 && width == 3840 && height == 2160 && alternate) {
+    return (MonitorBlanking){560, 176, 88, 90, 8, 10, 0x1E};
+  }
+  ULONG line_ns = (1000000000 / hz - 460000) / height;
+  ULONG vblank = 460000 / line_ns + 1;
+  /* reduced blanking v2 grows the front porch, which has 6 bits here. */
+  if (alternate && vblank <= 14 + 63) {
+    if (vblank < 15) {
+      vblank = 15;
+    }
+    return (MonitorBlanking){80, 8, 32, vblank, vblank - 14, 8, 0x1A};
+  }
+  ULONG vsync = width * 3 == height * 4 ? 4
+              : width * 10 == height * 16 ? 6
+              : 5;
+  if (vblank < 3 + vsync + 6) {
+    vblank = 3 + vsync + 6;
+  }
+  return (MonitorBlanking){160, 48, 32, vblank, 3, vsync, 0x1A};
+}
+
 static void monitor_edid(ULONG index, ULONG width, ULONG height, ULONG hz,
                          ULONG width_mm, ULONG height_mm, const USHORT *name,
                          UCHAR edid[128])
@@ -2262,9 +2362,25 @@ static void monitor_edid(ULONG index, ULONG width, ULONG height, ULONG hz,
     0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
     0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
   };
-  static const char *const vendors[] = {
-    "DEL", "SAM", "GSM", "ACR", "AUS", "LEN", "BOE",
-    "AUO", "HPN", "BNQ", "MSI", "AOC", "PHL", "VSC",
+  /* a model of each maker with 1080, 1440 and 2160 lines. */
+  static const struct {
+    char id[4];
+    char models[3][14];
+  } vendors[] = {
+    {"DEL", {"DELL P2419H", "DELL S2721DGF", "DELL U2720Q"}},
+    {"SAM", {"S24F350", "LC27G5xT", "U28E590"}},
+    {"GSM", {"LG FULL HD", "LG ULTRAGEAR", "LG HDR 4K"}},
+    {"ACR", {"KG241Q", "XB271HU", "XB273K"}},
+    {"AUS", {"ASUS VG249", "ASUS VG27A", "ASUS PA279"}},
+    {"LEN", {"LEN T24i-10", "LEN P27h-20", "LEN P27u-10"}},
+    {"BOE", {"NV156FHM-N61", "NE156QHM-NY1", "NE156QUM-N66"}},
+    {"AUO", {"B156HAN08.0", "B156QAN02.0", "B156ZAN03.2"}},
+    {"HPN", {"HP E243", "HP E27q G4", "HP Z27"}},
+    {"BNQ", {"BenQ GL2480", "BenQ EX2780Q", "BenQ EL2870U"}},
+    {"MSI", {"MSI G241", "MSI G273Q", "MSI MAG281URF"}},
+    {"AOC", {"24G2W1G4", "Q27G2G4", "U2790B"}},
+    {"PHL", {"PHL 243V7", "PHL 275E1", "PHL 276E8V"}},
+    {"VSC", {"VG2455 SERIES", "VX2758 SERIES", "VP2768-4K"}},
   };
   memset(edid, 0, 128);
   memcpy(edid, head, sizeof(head));
@@ -2275,7 +2391,8 @@ static void monitor_edid(ULONG index, ULONG width, ULONG height, ULONG hz,
   mime_sha256.update(&hctx, HalBootInfo->system_uuid, 16);
   mime_sha256.update(&hctx, &index, sizeof(index));
   mime_sha256.final(&hctx, digest);
-  const char *ven = vendors[digest[0] % RTL_NUMBER_OF(vendors)];
+  ULONG vendor = digest[0] % RTL_NUMBER_OF(vendors);
+  const char *ven = vendors[vendor].id;
   USHORT mfg = (USHORT)((((ULONG)(ven[0] - 'A' + 1) & 0x1Fu) << 10) |
                         (((ULONG)(ven[1] - 'A' + 1) & 0x1Fu) << 5) |
                         ((ULONG)(ven[2] - 'A' + 1) & 0x1Fu));
@@ -2310,18 +2427,12 @@ static void monitor_edid(ULONG index, ULONG width, ULONG height, ULONG hz,
   if (hz < 24 || hz > 500) {
     hz = 60;
   }
-  ULONG hblank = 160, hfront = 48, hsync = 32, vfront = 3;
-  ULONG vsync = width * 3 == height * 4 ? 4
-              : width * 10 == height * 16 ? 6
-              : 5;
-  ULONG vblank, clock;
+  MonitorBlanking b;
+  ULONG clock;
   for (;;) {
-    ULONG line_ns = (1000000000 / hz - 460000) / height;
-    vblank = 460000 / line_ns + 1;
-    if (vblank < vfront + vsync + 6) {
-      vblank = vfront + vsync + 6;
-    }
-    clock = (ULONG)((ULONG64)(width + hblank) * (height + vblank) * hz / 10000);
+    b = monitor_blanking(width, height, hz, digest[10] & 1);
+    clock = (ULONG)((ULONG64)(width + b.hblank) * (height + b.vblank) * hz /
+                    10000);
     if (clock <= 0xFFFF || hz == 60) {
       break;
     }
@@ -2334,20 +2445,22 @@ static void monitor_edid(ULONG index, ULONG width, ULONG height, ULONG hz,
   t[0] = (UCHAR)clock;
   t[1] = (UCHAR)(clock >> 8);
   t[2] = (UCHAR)width;
-  t[3] = (UCHAR)hblank;
-  t[4] = (UCHAR)((width >> 8) << 4 | hblank >> 8);
+  t[3] = (UCHAR)b.hblank;
+  t[4] = (UCHAR)((width >> 8) << 4 | b.hblank >> 8);
   t[5] = (UCHAR)height;
-  t[6] = (UCHAR)vblank;
-  t[7] = (UCHAR)((height >> 8) << 4 | vblank >> 8);
-  t[8] = (UCHAR)hfront;
-  t[9] = (UCHAR)hsync;
-  t[10] = (UCHAR)(vfront << 4 | vsync);
+  t[6] = (UCHAR)b.vblank;
+  t[7] = (UCHAR)((height >> 8) << 4 | b.vblank >> 8);
+  t[8] = (UCHAR)b.hfront;
+  t[9] = (UCHAR)b.hsync;
+  t[10] = (UCHAR)((b.vfront & 15) << 4 | (b.vsync & 15));
+  t[11] = (UCHAR)((b.hfront >> 8) << 6 | (b.hsync >> 8) << 4 |
+                  (b.vfront >> 4) << 2 | b.vsync >> 4);
   t[12] = (UCHAR)width_mm;
   t[13] = (UCHAR)height_mm;
   t[14] = (UCHAR)((width_mm >> 8 & 15) << 4 | (height_mm >> 8 & 15));
-  t[17] = 0x1A;
+  t[17] = b.sync;
   UCHAR *range = edid + 72;
-  ULONG line_khz = clock * 10 / (width + hblank);
+  ULONG line_khz = clock * 10 / (width + b.hblank);
   range[3] = 0xFD;
   range[5] = 48;
   range[6] = (UCHAR)(hz > 255 ? 255 : hz);
@@ -2367,8 +2480,11 @@ static void monitor_edid(ULONG index, ULONG width, ULONG height, ULONG hz,
     }
   }
   if (!chars) {
-    memcpy(label + 5, "Digital Panel", 13);
-    chars = 13;
+    ULONG lines = width < height ? width : height;
+    const char *model =
+      vendors[vendor].models[lines <= 1200 ? 0 : lines <= 1600 ? 1 : 2];
+    chars = (ULONG)strlen(model);
+    memcpy(label + 5, model, chars);
   }
   if (chars < 13) {
     label[5 + chars] = 0x0A;
@@ -2439,7 +2555,7 @@ static const MimeBootEdid *find_monitor_edid(const MimeMonitor *m, ULONG index)
     }
   }
   if (index < count && HalBootInfo->monitor_edids[index].size >= 128 &&
-      HalBootInfo->monitor_edids[index].size <= 256) {
+      HalBootInfo->monitor_edids[index].size <= MIME_EDID_MAX) {
     return &HalBootInfo->monitor_edids[index];
   }
   return nullptr;
@@ -2486,7 +2602,7 @@ static ULONG host_monitors(PCWSTR parent, ULONG level, LONG target_raw_gpu,
       }
     }
     ULONG slot = g_monitor_slot++;
-    UCHAR edid[256] = {};
+    UCHAR edid[MIME_EDID_MAX] = {};
     ULONG edid_len = 128;
     WCHAR number[8] = {}, instance[64] = {};
     ULONG mw = (ULONG)(m->rect.right - m->rect.left);
@@ -2537,14 +2653,10 @@ static ULONG host_monitors(PCWSTR parent, ULONG level, LONG target_raw_gpu,
                    m->name, edid);
       monitor_name(edid, name);
       _snwprintf(cls, RTL_NUMBER_OF(cls) - 2, L"MONITOR\\%ls", name);
-      if (is_connector_name(m->name)) {
-        memcpy(friendly, L"Digital Display", sizeof(L"Digital Display"));
-      }
-      else {
-        monitor_friendly(edid, friendly);
-        if (!friendly[0]) {
-          memcpy(friendly, L"Digital Display", sizeof(L"Digital Display"));
-        }
+      monitor_friendly(edid, friendly);
+      if (!friendly[0]) {
+        memcpy(friendly, L"Generic PnP Monitor",
+               sizeof(L"Generic PnP Monitor"));
       }
     }
     ULONG cls_len = (ULONG)wcslen(cls);
@@ -2812,18 +2924,32 @@ static void display_adapter(void)
       WCHAR img[120] = {};
       _snwprintf(
         img, RTL_NUMBER_OF(img) - 1,
-        L"\\SystemRoot\\System32\\drivers\\%ls.sys", driver.service);
+        L"\\SystemRoot\\System32\\drivers\\%ls.sys",
+        driver.image ? driver.image : driver.service);
       driver_service(driver.service, img, 3, L"Video", 1, nullptr, nullptr);
     }
     WCHAR icd[64] = {}, icd_wow[64] = {};
-    _snwprintf(icd, RTL_NUMBER_OF(icd) - 2,
-               L"C:\\Windows\\System32\\%ls64.json", driver.icd);
-    _snwprintf(icd_wow, RTL_NUMBER_OF(icd_wow) - 2,
-               L"C:\\Windows\\SysWOW64\\%ls32.json", driver.icd);
+    if (driver.icd) {
+      _snwprintf(icd, RTL_NUMBER_OF(icd) - 2,
+                 L"C:\\Windows\\System32\\%ls64.json", driver.icd);
+      _snwprintf(icd_wow, RTL_NUMBER_OF(icd_wow) - 2,
+                 L"C:\\Windows\\SysWOW64\\%ls32.json", driver.icd);
+    }
+    else {
+      wcscpy(icd, L"C:\\Windows\\System32\\vulkan-icd.json");
+      wcscpy(icd_wow, L"C:\\Windows\\SysWOW64\\vulkan-icd.json");
+    }
     WCHAR umd64[256] = {}, umd32[256] = {};
     ULONG umd64_bytes = gpu_umd_list(gpu, FALSE, umd64);
     ULONG umd32_bytes = gpu_umd_list(gpu, TRUE, umd32);
     PCWSTR bios = gpu_bios_string(gpu);
+    if (g == 0) {
+      WCHAR lines[64] = {};
+      _snwprintf(lines, RTL_NUMBER_OF(lines) - 2, L"%ls", bios);
+      set(L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System",
+          L"VideoBiosVersion", REG_MULTI_SZ, lines,
+          (ULONG)(wcslen(lines) + 2) * sizeof(WCHAR));
+    }
     PCWSTR dac = gpu_dac_type(gpu->vendor);
     PCWSTR chip = gpu_chip_type(gpu, name);
     PCWSTR targets[2] = {ckey, video_sub};
@@ -2843,10 +2969,11 @@ static void display_adapter(void)
       set_sz(targets[i], L"InfSection", REG_SZ, driver.section);
       set_qword(targets[i], L"HardwareInformation.qwMemorySize", ded_mem);
       set_dword(targets[i], L"HardwareInformation.MemorySize", mem32);
-      set_sz(targets[i], L"HardwareInformation.AdapterString", REG_SZ, name);
-      set_sz(targets[i], L"HardwareInformation.BiosString", REG_SZ, bios);
-      set_sz(targets[i], L"HardwareInformation.DacType", REG_SZ, dac);
-      set_sz(targets[i], L"HardwareInformation.ChipType", REG_SZ, chip);
+      set_sz(
+        targets[i], L"HardwareInformation.AdapterString", REG_BINARY, name);
+      set_sz(targets[i], L"HardwareInformation.BiosString", REG_BINARY, bios);
+      set_sz(targets[i], L"HardwareInformation.DacType", REG_BINARY, dac);
+      set_sz(targets[i], L"HardwareInformation.ChipType", REG_BINARY, chip);
       set(targets[i], L"UserModeDriverName", REG_MULTI_SZ, umd64, umd64_bytes);
       set(targets[i], L"UserModeDriverNameWow", REG_MULTI_SZ, umd32,
           umd32_bytes);
@@ -2855,6 +2982,11 @@ static void display_adapter(void)
       set(targets[i], L"VulkanDriverNameWoW", REG_MULTI_SZ, icd_wow,
           (ULONG)(wcslen(icd_wow) + 2) * sizeof(WCHAR));
     }
+    set_dword(
+      L"\\REGISTRY\\MACHINE\\SOFTWARE\\Khronos\\Vulkan\\Drivers", icd, 0);
+    set_dword(
+      L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\Khronos\\Vulkan\\Drivers",
+      icd_wow, 0);
   }
   video_device_map(gpu_n);
   directx_adapter(
@@ -3117,6 +3249,28 @@ static void acpi_description(void)
 static WCHAR g_hid_kbd_instance[128];
 static WCHAR g_hid_mou_instance[128];
 
+static ULONG pnp_uuid_hash(const char *tag, PCWSTR parent)
+{
+  ULONG64 h = 0xCBF29CE484222325ull;
+  if (HalBootInfo) {
+    for (ULONG i = 0; i < sizeof(HalBootInfo->system_uuid); i++) {
+      h = (h ^ HalBootInfo->system_uuid[i]) * 0x100000001B3ull;
+    }
+  }
+  for (const char *p = tag; p && *p; p++) {
+    h = (h ^ (UCHAR)*p) * 0x100000001B3ull;
+  }
+  if (parent && parent[0]) {
+    for (PCWSTR w = parent; *w; w++) {
+      WCHAR c = (WCHAR)towupper(*w);
+      h = (h ^ (UCHAR)(c & 0xFFu)) * 0x100000001B3ull;
+      h = (h ^ (UCHAR)(c >> 8)) * 0x100000001B3ull;
+    }
+  }
+  ULONG id = (ULONG)(h ^ (h >> 32));
+  return id ? id : 0x10000001u;
+}
+
 static ULONG hid_instance_hash(USHORT vid, USHORT pid, BOOLEAN is_mouse)
 {
   ULONG64 h = 0xCBF29CE484222325ull ^ HalBootInfo->install_filetime;
@@ -3286,7 +3440,7 @@ static void usb_root_hubs(const IOP_PCI_DEVICE *list, ULONG count)
     if (d->Class != 0x0C || d->Subclass != 0x03 || d->Interface != 0x30) {
       continue;
     }
-    WCHAR prefix[32] = L"4&1a2b3c4d&0";
+    WCHAR prefix[32] = {};
     IopParentIdPrefix(d->Instance, d->Level, prefix, RTL_NUMBER_OF(prefix));
     WCHAR instance[160] = {};
     _snwprintf(instance, RTL_NUMBER_OF(instance) - 1,
@@ -3633,10 +3787,14 @@ static USHORT bth_usb_vid_for_mfr(USHORT mfr)
 static void ensure_bth_enumerator(PCWSTR parent, WCHAR bth_out[96])
 {
   static BOOLEAN created;
-  static WCHAR bth_inst[96] = L"BTH\\MS_BTHBRB\\6&1a2b3c4d&0&1";
+  static WCHAR bth_inst[96];
   if (!created) {
     created = TRUE;
     PCWSTR bth_parent = g_bth_radio_inst[0] ? g_bth_radio_inst : parent;
+    _snwprintf(
+      bth_inst, RTL_NUMBER_OF(bth_inst) - 1, L"BTH\\MS_BTHBRB\\6&%08x&0&1",
+      pnp_uuid_hash("BTH\\MS_BTHBRB", bth_parent));
+    bth_inst[RTL_NUMBER_OF(bth_inst) - 1] = 0;
     static const WCHAR bth_hwids[] = L"BTH\\MS_BTHBRB\0";
     pnp(
       bth_inst, bth_parent, L"Microsoft Bluetooth Enumerator", bth_hwids,
@@ -4149,7 +4307,11 @@ static void devices(void)
   PCWSTR usb_hub = nullptr;
 #endif
   if (!usb_hub) {
-    static const WCHAR fallback_hub[] = L"USB\\ROOT_HUB30\\4&1a2b3c4d&0&0";
+    static WCHAR fallback_hub[64];
+    _snwprintf(
+      fallback_hub, RTL_NUMBER_OF(fallback_hub) - 1,
+      L"USB\\ROOT_HUB30\\4&%08x&0&0", pnp_uuid_hash("USB\\ROOT_HUB30", root));
+    fallback_hub[RTL_NUMBER_OF(fallback_hub) - 1] = 0;
     pnp(
       fallback_hub, root, L"USB Root Hub (USB 3.0)", L"USB\\ROOT_HUB30\0",
       L"USB", USB_CLASS, L"(Standard USB HUBs)", L"USBHUB3", L"");
@@ -5016,6 +5178,7 @@ static BOOLEAN g_have_nv;
 static BOOLEAN g_have_amd;
 static BOOLEAN g_have_intel64;
 static BOOLEAN g_have_inteln64;
+static BOOLEAN g_have_qc;
 static BOOLEAN g_have_nvme;
 static BOOLEAN g_have_ahci;
 static BOOLEAN g_have_netwtw;
@@ -5228,6 +5391,7 @@ static void drivers(void)
   g_have_amd = FALSE;
   g_have_intel64 = FALSE;
   g_have_inteln64 = FALSE;
+  g_have_qc = FALSE;
   g_have_nvme = HalBootInfo->drive.is_nvme != 0;
   g_have_ahci = HalBootInfo->drive.is_nvme == 0;
   g_have_netwtw = FALSE;
@@ -5349,6 +5513,10 @@ static void drivers(void)
       else if (gpu->vendor == 0x1002 && !g_have_amd) {
         IoCreateDriver(L"\\Driver\\amdkmdag", empty_driver, nullptr);
         g_have_amd = TRUE;
+      }
+      else if (gpu->vendor == 0x5143 && !g_have_qc) {
+        IoCreateDriver(L"\\Driver\\QCDX", empty_driver, nullptr);
+        g_have_qc = TRUE;
       }
       else if (gpu->vendor == 0x8086) {
         if (intel_is_gen12_plus(gpu)) {
@@ -5861,6 +6029,9 @@ void CmpSpecialize(void)
     }
     if (!g_have_inteln64) {
       delete_key_tree(SERVICES L"igdkmdn64");
+    }
+    if (!g_have_qc) {
+      delete_key_tree(SERVICES L"QCDX");
     }
     if (!g_have_nvme) {
       delete_key_tree(SERVICES L"stornvme");
