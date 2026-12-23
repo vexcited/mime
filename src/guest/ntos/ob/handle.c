@@ -178,6 +178,9 @@ static NTSTATUS create_handle(PEPROCESS process, PVOID object, ACCESS_MASK acces
 
 static ACCESS_MASK own_rights(const OBJECT_TYPE *type, ACCESS_MASK access);
 
+/* what ObpCallPreCallbacks counts when it had no memory for the calls. */
+#define OB_CALLS_FAILED 0xFFFFFFFFu
+
 static NTSTATUS create_handle_seen(PEPROCESS process, PVOID object,
                                    ACCESS_MASK access, ULONG attributes,
                                    PHANDLE handle, BOOLEAN duplicate,
@@ -195,14 +198,19 @@ static NTSTATUS create_handle_seen(PEPROCESS process, PVOID object,
     access = header->Type->Init.ImplyAccess(access);
   if (!ObpObjectCallbacksPresent(object))
     return create_handle(process, object, access, attributes, handle);
-  BOOLEAN kernel_handle =
-    process == PsInitialSystemProcess && (attributes & OBJ_KERNEL_HANDLE);
-  OB_CALL_STATE state = {};
+  /* every handle of the system process is a kernel one to the callbacks. */
+  BOOLEAN kernel_handle = process == PsInitialSystemProcess;
+  OB_CALL_STATE state;
+  KeEnterCriticalRegion();
   access = ObpCallPreCallbacks(object, access, duplicate, kernel_handle, source,
                                process, &state);
-  NTSTATUS status = create_handle(process, object, access, attributes, handle);
-  ObpCallPostCallbacks(object, NT_SUCCESS(status) ? access : 0, status,
-                       duplicate, kernel_handle, &state);
+  NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+  if (state.Count != OB_CALLS_FAILED) {
+    status = create_handle(process, object, access, attributes, handle);
+    ObpCallPostCallbacks(object, access, status, duplicate, kernel_handle,
+                         &state);
+  }
+  KeLeaveCriticalRegion();
   return status;
 }
 
@@ -1001,82 +1009,147 @@ NTSTATUS NTAPI ObOpenObjectByPointer(PVOID object, ULONG attributes,
 #define DUPLICATE_SAME_ACCESS 0x00000002
 #define DUPLICATE_SAME_ATTRIBUTES 0x00000004
 
-NTSTATUS ObDuplicateHandle(PEPROCESS source_process, HANDLE source, PEPROCESS target_process, PHANDLE target,
+typedef struct OB_DUPLICATE_SOURCE {
+  PEPROCESS Owner; /* of the table the handle is in, none for a pseudo one. */
+  PVOID Object;
+  ACCESS_MASK Granted;
+  ULONG Attributes;
+} OB_DUPLICATE_SOURCE;
+
+/*
+ * ObDuplicateObject: the process pseudo handle names the source process, while
+ * the thread one is the calling thread whatever the source process.
+ */
+static NTSTATUS reference_source(PEPROCESS process, HANDLE handle,
+                                 KPROCESSOR_MODE mode, OB_DUPLICATE_SOURCE *out)
+{
+  *out = (OB_DUPLICATE_SOURCE){};
+  if (handle == NtCurrentProcess() || handle == NtCurrentThread()) {
+    BOOLEAN thread = handle == NtCurrentThread();
+    out->Object = thread ? (PVOID)PsCurrentThread() : (PVOID)process;
+    out->Granted = thread ? THREAD_ALL_ACCESS : PROCESS_ALL_ACCESS;
+    ObReferenceObject(out->Object);
+    return STATUS_SUCCESS;
+  }
+
+  if ((LONG)(LONG_PTR)handle < 0) {
+    if (mode == UserMode)
+      return STATUS_INVALID_HANDLE;
+    process = PsInitialSystemProcess;
+  }
+
+  PHANDLE_TABLE table = &process->HandleTable;
+  ULONG_PTR index = HANDLE_TO_INDEX(handle);
+  ULONG64 state = ObLockHandleTable(table);
+  NTSTATUS status = STATUS_SUCCESS;
+  if (!table->Entries)
+    status = STATUS_PROCESS_IS_TERMINATING;
+  else if (!handle || index >= table->Capacity || !table->Entries[index].Object)
+    status = STATUS_INVALID_HANDLE;
+  else {
+    out->Owner = process;
+    out->Object = table->Entries[index].Object;
+    out->Granted = table->Entries[index].GrantedAccess;
+    out->Attributes = table->Entries[index].Attributes;
+    ObReferenceObject(out->Object);
+  }
+  ObUnlockHandleTable(table, state);
+  return status;
+}
+
+static NTSTATUS duplicate_access(PVOID object, ACCESS_MASK granted,
+                                 ACCESS_MASK wanted, KPROCESSOR_MODE mode,
+                                 ACCESS_MASK *access)
+{
+  const OBJECT_TYPE *type = OBJECT_TO_HEADER(object)->Type;
+  if (wanted & MAXIMUM_ALLOWED)
+    wanted = (wanted & ~MAXIMUM_ALLOWED) | granted;
+  else
+    wanted = ObMapGenericAccess(OBJECT_TO_HEADER(object)->Type, wanted);
+
+  /* a sandbox asks for synchronization rights that a mutex does not have. */
+  if (type->Init.ValidAccessMask)
+    wanted &= type->Init.ValidAccessMask | ACCESS_SYSTEM_SECURITY;
+
+  /*
+   * the rights beyond those of the source are checked as an open checks them.
+   * a section keeps to its source, so a read-only one never becomes writable.
+   */
+  if (mode == UserMode && (wanted & ~granted)) {
+    SD_BLOB *sd = nullptr;
+    /* keys and files check their own descriptor, nothing to repeat here. */
+    if (type != MmSectionType && type->Init.GenericMapping[3] &&
+        !type->Init.GetSecurity)
+      ObReferenceSecurity(object, &sd);
+    if (!sd)
+      return STATUS_ACCESS_DENIED;
+
+    ACCESS_MASK more;
+    NTSTATUS status =
+      ObCheckOpenAccess(object, wanted & ~granted, UserMode, &more);
+    SeSdDereference(sd);
+    if (!NT_SUCCESS(status))
+      return STATUS_ACCESS_DENIED;
+  }
+
+  *access = wanted;
+  return STATUS_SUCCESS;
+}
+
+static BOOLEAN table_gone(PEPROCESS process)
+{
+  ULONG64 state = ObLockHandleTable(&process->HandleTable);
+  BOOLEAN gone = process->HandleTable.Entries == nullptr;
+  ObUnlockHandleTable(&process->HandleTable, state);
+  return gone;
+}
+
+NTSTATUS ObDuplicateHandle(PEPROCESS source_process, HANDLE source,
+                           PEPROCESS target_process, PHANDLE target,
                            ACCESS_MASK access, ULONG attributes, ULONG options)
 {
-    PVOID object;
-    ACCESS_MASK granted = access;
-    ULONG source_attributes = 0;
-    NTSTATUS status;
-    if (source == NtCurrentProcess() || source == NtCurrentThread()) {
-        status = ObReferenceHandle(source, nullptr, KernelMode, &object, &granted);
-    } else {
-        PHANDLE_TABLE table = &source_process->HandleTable;
-        ULONG_PTR index = HANDLE_TO_INDEX(source);
-        ULONG64 state = ObLockHandleTable(table);
-        if (!source || index >= table->Capacity || !table->Entries[index].Object) {
-            ObUnlockHandleTable(table, state);
-            return STATUS_INVALID_HANDLE;
-        }
-        object = table->Entries[index].Object;
-        granted = table->Entries[index].GrantedAccess;
-        source_attributes = table->Entries[index].Attributes;
-        ObReferenceObject(object);
-        ObUnlockHandleTable(table, state);
-        status = STATUS_SUCCESS;
+  KPROCESSOR_MODE mode = KeGetPreviousMode();
+  if (mode == KernelMode && (attributes & OBJ_KERNEL_HANDLE))
+    target_process = PsInitialSystemProcess;
+
+  OB_DUPLICATE_SOURCE from;
+  NTSTATUS status = reference_source(source_process, source, mode, &from);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  if (options & DUPLICATE_SAME_ATTRIBUTES)
+    attributes = from.Attributes;
+  attributes &= ~OBJ_KERNEL_HANDLE;
+  if (target_process == PsInitialSystemProcess)
+    attributes |= OBJ_KERNEL_HANDLE;
+
+  BOOLEAN created = FALSE;
+  if (!target_process)
+    status = (options & DUPLICATE_CLOSE_SOURCE) ? STATUS_SUCCESS
+                                                : STATUS_INVALID_PARAMETER;
+  else if (table_gone(target_process))
+    status = STATUS_PROCESS_IS_TERMINATING;
+  else {
+    ACCESS_MASK granted = from.Granted;
+    if (!(options & DUPLICATE_SAME_ACCESS))
+      status = duplicate_access(from.Object, from.Granted, access, mode,
+                                &granted);
+    if (NT_SUCCESS(status) && target) {
+      status = ObpCreateDuplicateHandle(source_process, target_process,
+                                        from.Object, granted, attributes,
+                                        target);
+      created = NT_SUCCESS(status);
     }
-    if (!NT_SUCCESS(status))
-        return status;
-    if (options & DUPLICATE_SAME_ATTRIBUTES)
-        attributes = source_attributes;
-    if (!(options & DUPLICATE_SAME_ACCESS)) {
-        ACCESS_MASK wanted = access;
-        if (wanted & MAXIMUM_ALLOWED) {
-            wanted = (wanted & ~MAXIMUM_ALLOWED) | granted;
-        } else {
-            wanted = ObMapGenericAccess(OBJECT_TO_HEADER(object)->Type, wanted);
-        }
-        /* drop bits the type has no right for, like the sandbox's synchronization rights on a mutex. */
-        ULONG valid = OBJECT_TO_HEADER(object)->Type->Init.ValidAccessMask;
-        if (valid)
-            wanted &= valid | 0x01000000 /* ACCESS_SYSTEM_SECURITY */;
-        /*
-         * the rights a handle has beyond its source are checked against the descriptor of the object, as an open
-         * checks them. a section keeps to the rights of its source, so a read-only one cannot become writable.
-         */
-        if (KeGetPreviousMode() == UserMode && (wanted & ~granted)) {
-            NTSTATUS check = STATUS_ACCESS_DENIED;
-            SD_BLOB *sd = nullptr;
-            const OBJECT_TYPE *type = OBJECT_TO_HEADER(object)->Type;
-            /* the types that check their own descriptor, such as keys and files, have no check to repeat here. */
-            if (type != MmSectionType && type->Init.GenericMapping[3] && !type->Init.GetSecurity)
-                ObReferenceSecurity(object, &sd);
-            if (sd) {
-                ACCESS_MASK more;
-                check = ObCheckOpenAccess(object, wanted & ~granted, UserMode, &more);
-                SeSdDereference(sd);
-            }
-            if (!NT_SUCCESS(check)) {
-                ObDereferenceObject(object);
-                return STATUS_ACCESS_DENIED;
-            }
-        }
-        granted = wanted;
-    }
-    HANDLE h = nullptr;
-    if (target_process && target) {
-        status = ObpCreateDuplicateHandle(source_process, target_process, object, granted, attributes, &h);
-        if (!NT_SUCCESS(status)) {
-            ObDereferenceObject(object);
-            return status;
-        }
-        *target = h;
-    } else {
-        ObDereferenceObject(object);
-    }
-    if (options & DUPLICATE_CLOSE_SOURCE)
-        close_in_table(source_process, &source_process->HandleTable, HANDLE_TO_INDEX(source));
-    return STATUS_SUCCESS;
+  }
+  if (!created)
+    ObDereferenceObject(from.Object);
+
+  /* the source closes even when the duplicate failed. */
+  if ((options & DUPLICATE_CLOSE_SOURCE) && from.Owner &&
+      !(from.Attributes & OBJ_PROTECT_CLOSE))
+    close_in_table(from.Owner, &from.Owner->HandleTable,
+                   HANDLE_TO_INDEX(source));
+  return status;
 }
 
 NTSTATUS NTAPI NtDuplicateObject(HANDLE source_process_handle, HANDLE source, HANDLE target_process_handle,
@@ -1606,6 +1679,8 @@ NTSTATUS NTAPI NtCompareObjects(HANDLE first, HANDLE second)
     return status;
 }
 
+NTSTATUS ObpCaptureNameString(PVOID object, PUNICODE_STRING name);
+
 static BOOLEAN object_has_queryable_name(const OBJECT_HEADER *h)
 {
   return h->Type == IoFileObjectTypeObject || h->Type == CmKeyType ||
@@ -1629,43 +1704,37 @@ NTSTATUS NTAPI NtQueryObject(HANDLE handle, OBJECT_INFORMATION_CLASS klass, PVOI
     if (!NT_SUCCESS(status))
         return status;
     if (klass == ObjectNameInformation) {
-        UNICODE_STRING name = {};
-        PWSTR buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, 1024 * sizeof(WCHAR), KI_TAG('O', 'b', 'N', 'm'));
-        if (!buf) {
-            ObDereferenceObject(object);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        if (object_has_queryable_name(OBJECT_TO_HEADER(object)))
-          ObpQueryNameString(object, &name, buf, 1024);
+      UNICODE_STRING name = {};
+      if (object_has_queryable_name(OBJECT_TO_HEADER(object)))
+        status = ObpCaptureNameString(object, &name);
+      if (!NT_SUCCESS(status)) {
+        ObDereferenceObject(object);
+        return status;
+      }
 
-        ULONG need = name.Length ? (ULONG)sizeof(OBJECT_NAME_INFORMATION) +
-                                       name.Length + sizeof(WCHAR)
-                                 : (ULONG)sizeof(OBJECT_NAME_INFORMATION);
-
-        if (length < need) {
-          if (OBJECT_TO_HEADER(object)->Type == IoFileObjectTypeObject &&
-              length >= sizeof(OBJECT_NAME_INFORMATION))
-            status = STATUS_BUFFER_OVERFLOW;
-          else
-            status = STATUS_INFO_LENGTH_MISMATCH;
-        }
-        else if (!name.Length) {
-          OBJECT_NAME_INFORMATION oni = {};
-          status = KiCopyToUser(info, &oni, sizeof(oni));
-        }
-        else {
-          OBJECT_NAME_INFORMATION oni;
+      OBJECT_NAME_INFORMATION oni = {};
+      ULONG need = (ULONG)sizeof(oni) + name.MaximumLength;
+      if (length < need) {
+        if (OBJECT_TO_HEADER(object)->Type == IoFileObjectTypeObject &&
+            length >= sizeof(oni))
+          status = STATUS_BUFFER_OVERFLOW;
+        else
+          status = STATUS_INFO_LENGTH_MISMATCH;
+      }
+      else {
+        if (name.Length) {
           oni.Name.Length = name.Length;
-          oni.Name.MaximumLength = (USHORT)(name.Length + sizeof(WCHAR));
+          oni.Name.MaximumLength = name.MaximumLength;
           oni.Name.Buffer = (PWSTR)((PUCHAR)info + sizeof(oni));
-          status = KiCopyToUser(info, &oni, sizeof(oni));
-          if (NT_SUCCESS(status))
-            status = KiCopyToUser(oni.Name.Buffer, name.Buffer,
-                                  name.Length + sizeof(WCHAR));
         }
-        if (returned)
-          KiCopyToUser(returned, &need, sizeof(need));
-        ExFreePool(buf);
+        status = KiCopyToUser(info, &oni, sizeof(oni));
+        if (NT_SUCCESS(status))
+          status = KiCopyToUser(oni.Name.Buffer, name.Buffer,
+                                name.MaximumLength);
+      }
+      if (returned)
+        KiCopyToUser(returned, &need, sizeof(need));
+      KiFreeCapturedString(&name);
     }
     else if (klass == ObjectHandleFlagInformation ||
              klass == ObjectBasicInformation) {
@@ -1696,14 +1765,10 @@ NTSTATUS NTAPI NtQueryObject(HANDLE handle, OBJECT_INFORMATION_CLASS klass, PVOI
         if (h->Flags & OB_FLAG_EXCLUSIVE)
           basic.Attributes |= OBJ_EXCLUSIVE;
         if (object_has_queryable_name(h)) {
-          WCHAR text[512];
-          UNICODE_STRING name = {};
-          if (NT_SUCCESS(ObpQueryNameString(object, &name, text,
-                                            RTL_NUMBER_OF(text))) &&
-              name.Length) {
-            basic.NameInfoSize = (ULONG)sizeof(UNICODE_STRING) + name.Length +
-                                 sizeof(WCHAR);
-          }
+          UNICODE_STRING name;
+          ObpQueryNameString(object, &name, nullptr, 0);
+          if (name.Length)
+            basic.NameInfoSize = (ULONG)sizeof(name) + name.MaximumLength;
         }
         if (h->Type)
           basic.TypeInfoSize = 0x68 + h->Type->Name.Length + sizeof(WCHAR);
@@ -1777,7 +1842,10 @@ BOOLEAN NTAPI ExEnumHandleTable(PHANDLE_TABLE table, EX_ENUMERATE_HANDLE_ROUTINE
         entry.HighValue = access & WIN_GRANTED_ACCESS_BITS;
         HANDLE handle = INDEX_TO_HANDLE(index);
         BOOLEAN unlocked = KiForeignUnlock((PVOID)routine);
-        BOOLEAN stop = routine(table, &entry, handle, context);
+        BOOLEAN stop =
+            KiInvokeCallback4((PVOID)routine, FALSE, (ULONG_PTR)table,
+                              (ULONG_PTR)&entry, (ULONG_PTR)handle,
+                              (ULONG_PTR)context) != 0;
         KiForeignRelock(unlocked);
         ACCESS_MASK left = (ACCESS_MASK)(entry.HighValue & WIN_GRANTED_ACCESS_BITS);
         if (left != (access & WIN_GRANTED_ACCESS_BITS)) {

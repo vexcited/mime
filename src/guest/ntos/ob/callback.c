@@ -1,16 +1,11 @@
 #include "../ntos.h"
 
-/*
- * ObRegisterCallbacks: drivers see each handle to a process or a thread being created or duplicated, before and
- * after, and may take access away from it before. as on windows, only an image built to have its integrity
- * checked may register, an altitude belongs to one registration, and the callbacks run by altitude.
- */
-
 #define OB_OPERATION_HANDLE_CREATE 1
 #define OB_OPERATION_HANDLE_DUPLICATE 2
 #define OB_FLT_REGISTRATION_VERSION 0x0100
 #define STATUS_FLT_INSTANCE_ALTITUDE_COLLISION ((NTSTATUS)0xC01C0011L)
-#define IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY 0x0080
+#define LDRP_IMAGE_INTEGRITY_FORCED 0x20u
+#define OB_CALLS_FAILED 0xFFFFFFFFu
 
 typedef struct {
     ACCESS_MASK DesiredAccess;
@@ -60,6 +55,15 @@ typedef struct {
     OB_OPERATION_REGISTRATION *OperationRegistration;
 } OB_CALLBACK_REGISTRATION;
 
+typedef struct EX_RUNDOWN_REF {
+  ULONG_PTR Count;
+} EX_RUNDOWN_REF, *PEX_RUNDOWN_REF;
+
+void NTAPI ExInitializeRundownProtection(PEX_RUNDOWN_REF ref);
+BOOLEAN FASTCALL ExAcquireRundownProtection(PEX_RUNDOWN_REF ref);
+void FASTCALL ExReleaseRundownProtection(PEX_RUNDOWN_REF ref);
+void FASTCALL ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF ref);
+
 typedef struct _OB_CALLBACK_ENTRY OB_CALLBACK_ENTRY;
 
 typedef struct _OB_CALLBACK_ENTRY_ITEM {
@@ -70,7 +74,7 @@ typedef struct _OB_CALLBACK_ENTRY_ITEM {
   POBJECT_TYPE ObjectType;
   OB_PRE_CALLBACK PreOperation;
   OB_POST_CALLBACK PostOperation;
-  ULONG64 Reserved;
+  EX_RUNDOWN_REF Rundown;
 } OB_CALLBACK_ENTRY_ITEM;
 MIME_STATIC_ASSERT(offsetof(OB_CALLBACK_ENTRY_ITEM, CallbackEntry) == 0x18,
                    "OB_CALLBACK_ENTRY_ITEM.CallbackEntry");
@@ -80,6 +84,8 @@ MIME_STATIC_ASSERT(offsetof(OB_CALLBACK_ENTRY_ITEM, PreOperation) == 0x28,
                    "OB_CALLBACK_ENTRY_ITEM.PreOperation");
 MIME_STATIC_ASSERT(offsetof(OB_CALLBACK_ENTRY_ITEM, PostOperation) == 0x30,
                    "OB_CALLBACK_ENTRY_ITEM.PostOperation");
+MIME_STATIC_ASSERT(offsetof(OB_CALLBACK_ENTRY_ITEM, Rundown) == 0x38,
+                   "OB_CALLBACK_ENTRY_ITEM.Rundown");
 MIME_STATIC_ASSERT(sizeof(OB_CALLBACK_ENTRY_ITEM) == 0x40,
                    "OB_CALLBACK_ENTRY_ITEM");
 
@@ -94,22 +100,8 @@ MIME_STATIC_ASSERT(offsetof(OB_CALLBACK_ENTRY, Altitude) == 0x10,
                    "OB_CALLBACK_ENTRY.Altitude");
 MIME_STATIC_ASSERT(sizeof(OB_CALLBACK_ENTRY) == 0x20, "OB_CALLBACK_ENTRY");
 
-static ERESOURCE g_resource;
-static LONG g_ready;
+static KSPIN_LOCK g_lock;
 static volatile LONG g_total_callbacks;
-
-static void ensure_ready(void)
-{
-    if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 2)
-        return;
-    LONG expected = 0;
-    if (__atomic_compare_exchange_n(&g_ready, &expected, 1, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        ExInitializeResourceLite(&g_resource);
-        __atomic_store_n(&g_ready, 2, __ATOMIC_RELEASE);
-    }
-    while (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) != 2)
-        KiPause();
-}
 
 /* a callback must be code of an image whose integrity is checked. */
 static BOOLEAN verified_code(PVOID routine)
@@ -121,9 +113,7 @@ static BOOLEAN verified_code(PVOID routine)
         return FALSE;
     if (module == MiKernelModule() || module == MiBackingKernelModule())
         return TRUE;
-    PIMAGE_DOS_HEADER dos = module->DllBase;
-    PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)((PUCHAR)dos + dos->e_lfanew);
-    return (nt->OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY) != 0;
+    return (module->Flags & LDRP_IMAGE_INTEGRITY_FORCED) != 0;
 }
 
 extern POBJECT_TYPE ExDesktopObjectType;
@@ -166,9 +156,7 @@ NTSTATUS NTAPI ObRegisterCallbacks(OB_CALLBACK_REGISTRATION *registration,
 {
   if (!registration || !handle ||
       (registration->Version & 0xFF00) != OB_FLT_REGISTRATION_VERSION ||
-      !registration->OperationRegistrationCount ||
-      !registration->Altitude.Length ||
-      registration->Altitude.Length > 63 * sizeof(WCHAR))
+      !registration->OperationRegistrationCount)
     return STATUS_INVALID_PARAMETER;
   ULONG count = registration->OperationRegistrationCount;
   for (ULONG i = 0; i < count; i++) {
@@ -200,11 +188,6 @@ NTSTATUS NTAPI ObRegisterCallbacks(OB_CALLBACK_REGISTRATION *registration,
   entry->Altitude.Buffer = alt_buf;
 
   OB_CALLBACK_ENTRY_ITEM *items = (OB_CALLBACK_ENTRY_ITEM *)(entry + 1);
-  ensure_ready();
-  KeEnterCriticalRegion();
-  ExAcquireResourceExclusiveLite(&g_resource, TRUE);
-  NTSTATUS st = STATUS_SUCCESS;
-  ULONG inserted = 0;
   for (ULONG i = 0; i < count; i++) {
     OB_OPERATION_REGISTRATION *op = &registration->OperationRegistration[i];
     OB_CALLBACK_ENTRY_ITEM *it = &items[i];
@@ -214,24 +197,29 @@ NTSTATUS NTAPI ObRegisterCallbacks(OB_CALLBACK_REGISTRATION *registration,
     it->ObjectType = *op->ObjectType;
     it->PreOperation = op->PreOperation;
     it->PostOperation = op->PostOperation;
+    ExInitializeRundownProtection(&it->Rundown);
+  }
+
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  NTSTATUS st = STATUS_SUCCESS;
+  ULONG inserted = 0;
+  while (inserted < count) {
+    OB_CALLBACK_ENTRY_ITEM *it = &items[inserted];
     st = insert_callback_item(it->ObjectType, it);
     if (!NT_SUCCESS(st))
       break;
     inserted++;
   }
   if (!NT_SUCCESS(st)) {
-    for (ULONG i = 0; i < inserted; i++) {
-      RemoveEntryList(&items[i].EntryItemList);
-      items[i].Active = 0;
-    }
-    ExReleaseResourceLite(&g_resource);
-    KeLeaveCriticalRegion();
+    while (inserted)
+      RemoveEntryList(&items[--inserted].EntryItemList);
+    KeReleaseSpinLock(&g_lock, irql);
     ExFreePool(entry);
     return st;
   }
   __atomic_add_fetch(&g_total_callbacks, (LONG)count, __ATOMIC_RELEASE);
-  ExReleaseResourceLite(&g_resource);
-  KeLeaveCriticalRegion();
+  KeReleaseSpinLock(&g_lock, irql);
   *handle = entry;
   return STATUS_SUCCESS;
 }
@@ -243,18 +231,15 @@ void NTAPI ObUnRegisterCallbacks(PVOID handle)
   OB_CALLBACK_ENTRY *entry = (OB_CALLBACK_ENTRY *)handle;
   OB_CALLBACK_ENTRY_ITEM *items = (OB_CALLBACK_ENTRY_ITEM *)(entry + 1);
   ULONG count = entry->OperationRegistrationCount;
-  ensure_ready();
-  KeEnterCriticalRegion();
-  ExAcquireResourceExclusiveLite(&g_resource, TRUE);
   for (ULONG i = 0; i < count; i++) {
-    if (items[i].Active) {
-      RemoveEntryList(&items[i].EntryItemList);
-      items[i].Active = 0;
-      __atomic_sub_fetch(&g_total_callbacks, 1, __ATOMIC_RELEASE);
-    }
+    /* a walk of the list only stands on an item it protects. */
+    ExWaitForRundownProtectionRelease(&items[i].Rundown);
+    KIRQL irql;
+    KeAcquireSpinLock(&g_lock, &irql);
+    RemoveEntryList(&items[i].EntryItemList);
+    __atomic_sub_fetch(&g_total_callbacks, 1, __ATOMIC_RELEASE);
+    KeReleaseSpinLock(&g_lock, irql);
   }
-  ExReleaseResourceLite(&g_resource);
-  KeLeaveCriticalRegion();
   ExFreePool(entry);
 }
 
@@ -271,7 +256,71 @@ BOOLEAN ObpObjectCallbacksPresent(PVOID object)
   return type && !IsListEmpty(&type->CallbackList);
 }
 
-/* the access a handle gets after the pre operation callbacks took what they would from it. */
+/* the next callback of the operation past `last`, protected until released. */
+static OB_CALLBACK_ENTRY_ITEM *next_callback(POBJECT_TYPE type, ULONG operation,
+                                             OB_CALLBACK_ENTRY_ITEM *last)
+{
+  PLIST_ENTRY head = &type->CallbackList;
+  OB_CALLBACK_ENTRY_ITEM *found = nullptr;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_lock, &irql);
+  PLIST_ENTRY cur = last ? last->EntryItemList.Flink : head->Flink;
+  for (; cur != head && !found; cur = cur->Flink) {
+    OB_CALLBACK_ENTRY_ITEM *it =
+      CONTAINING_RECORD(cur, OB_CALLBACK_ENTRY_ITEM, EntryItemList);
+    if (it->Active && (it->Operations & operation) &&
+        ExAcquireRundownProtection(&it->Rundown))
+      found = it;
+  }
+  KeReleaseSpinLock(&g_lock, irql);
+  return found;
+}
+
+/* the last slot of the state leads to the calls the others have no room for. */
+#define CALLS_INLINE (OB_MAX_CALL_CONTEXTS - 1)
+
+typedef struct OB_CALL {
+  OB_CALLBACK_ENTRY_ITEM *Item;
+  PVOID Context;
+} OB_CALL;
+
+static BOOLEAN record_call(OB_CALL_STATE *state, OB_CALLBACK_ENTRY_ITEM *item,
+                           PVOID context)
+{
+  if (state->Count < CALLS_INLINE) {
+    state->Entries[state->Count] = item;
+    state->Contexts[state->Count++] = context;
+    return TRUE;
+  }
+
+  OB_CALL *calls = state->Entries[CALLS_INLINE];
+  ULONG_PTR capacity = (ULONG_PTR)state->Contexts[CALLS_INLINE];
+  ULONG used = state->Count - CALLS_INLINE;
+  if (used == capacity) {
+    ULONG_PTR grown = capacity ? capacity * 2 : OB_MAX_CALL_CONTEXTS;
+    OB_CALL *bigger =
+      ExAllocatePool2(POOL_FLAG_NON_PAGED, grown * sizeof(*bigger),
+                      KI_TAG('O', 'b', 'C', 'C'));
+    if (!bigger)
+      return FALSE;
+    if (calls) {
+      memcpy(bigger, calls, used * sizeof(*calls));
+      ExFreePool(calls);
+    }
+    calls = bigger;
+    state->Entries[CALLS_INLINE] = calls;
+    state->Contexts[CALLS_INLINE] = (PVOID)grown;
+  }
+  calls[used] = (OB_CALL){item, context};
+  state->Count++;
+  return TRUE;
+}
+
+/*
+ * the access a handle gets after the pre operation callbacks took what they
+ * would from it. those with a post operation stay protected until it ran, and
+ * the state counts OB_CALLS_FAILED when there is no memory to remember them.
+ */
 ACCESS_MASK ObpCallPreCallbacks(PVOID object, ACCESS_MASK access,
                                 BOOLEAN duplicate, BOOLEAN kernel_handle,
                                 PEPROCESS source, PEPROCESS target,
@@ -280,63 +329,68 @@ ACCESS_MASK ObpCallPreCallbacks(PVOID object, ACCESS_MASK access,
   POBJECT_TYPE type = OBJECT_TO_HEADER(object)->Type;
   ULONG operation =
     duplicate ? OB_OPERATION_HANDLE_DUPLICATE : OB_OPERATION_HANDLE_CREATE;
-  if (state)
-    state->Count = 0;
-  KeEnterCriticalRegion();
-  ExAcquireResourceSharedLite(&g_resource, TRUE);
-  PLIST_ENTRY head = &type->CallbackList;
-  ACCESS_MASK orig_access = access;
-  for (PLIST_ENTRY cur = head->Flink; cur != head; cur = cur->Flink) {
-    OB_CALLBACK_ENTRY_ITEM *it =
-      CONTAINING_RECORD(cur, OB_CALLBACK_ENTRY_ITEM, EntryItemList);
-    if (!it->Active || !(it->Operations & operation) || !it->PreOperation)
-      continue;
-    OB_PRE_PARAMETERS parameters = {access, orig_access, source, target};
-    OB_PRE_OPERATION_INFORMATION info = {
-      operation, kernel_handle ? 1u : 0u, object, type, nullptr, &parameters};
-    it->PreOperation(it->CallbackEntry->RegistrationContext, &info);
-    if (state && info.CallContext && state->Count < OB_MAX_CALL_CONTEXTS) {
-      state->Entries[state->Count] = it;
-      state->Contexts[state->Count] = info.CallContext;
-      state->Count++;
+  OB_PRE_PARAMETERS parameters = {access, access, source, target};
+  OB_PRE_OPERATION_INFORMATION info = {
+    operation, kernel_handle ? 1u : 0u, object, type, nullptr, &parameters};
+  *state = (OB_CALL_STATE){};
+
+  OB_CALLBACK_ENTRY_ITEM *it = next_callback(type, operation, nullptr);
+  while (it) {
+    info.CallContext = nullptr;
+    if (it->PreOperation) {
+      KiInvokeCallback4((PVOID)it->PreOperation, FALSE,
+                        (ULONG_PTR)it->CallbackEntry->RegistrationContext,
+                        (ULONG_PTR)&info, 0, 0);
     }
-    access &= parameters.DesiredAccess;
+
+    BOOLEAN post = it->PostOperation != nullptr;
+    if (post && !record_call(state, it, info.CallContext)) {
+      ExReleaseRundownProtection(&it->Rundown);
+      ObpCallPostCallbacks(object, 0, STATUS_INSUFFICIENT_RESOURCES, duplicate,
+                           kernel_handle, state);
+      state->Count = OB_CALLS_FAILED;
+      return 0;
+    }
+
+    OB_CALLBACK_ENTRY_ITEM *next = next_callback(type, operation, it);
+    if (!post)
+      ExReleaseRundownProtection(&it->Rundown);
+    it = next;
   }
-  ExReleaseResourceLite(&g_resource);
-  KeLeaveCriticalRegion();
-  return access;
+
+  /* windows ignores what the callbacks ask of a kernel handle. */
+  if (kernel_handle)
+    return access;
+  return access &
+         (parameters.DesiredAccess | (access & type->TypeInfo.RetainAccess));
 }
 
+/* the post operations of the callbacks the state names, the last first. */
 void ObpCallPostCallbacks(PVOID object, ACCESS_MASK granted, NTSTATUS result,
                           BOOLEAN duplicate, BOOLEAN kernel_handle,
                           const OB_CALL_STATE *state)
 {
-  POBJECT_TYPE type = OBJECT_TO_HEADER(object)->Type;
-  ULONG operation =
-    duplicate ? OB_OPERATION_HANDLE_DUPLICATE : OB_OPERATION_HANDLE_CREATE;
-  KeEnterCriticalRegion();
-  ExAcquireResourceSharedLite(&g_resource, TRUE);
-  PLIST_ENTRY head = &type->CallbackList;
-  for (PLIST_ENTRY cur = head->Flink; cur != head; cur = cur->Flink) {
-    OB_CALLBACK_ENTRY_ITEM *it =
-      CONTAINING_RECORD(cur, OB_CALLBACK_ENTRY_ITEM, EntryItemList);
-    if (!it->Active || !(it->Operations & operation) || !it->PostOperation)
-      continue;
-    PVOID call_ctx = nullptr;
-    if (state) {
-      for (ULONG j = 0; j < state->Count; j++) {
-        if (state->Entries[j] == it) {
-          call_ctx = state->Contexts[j];
-          break;
-        }
-      }
-    }
-    OB_POST_PARAMETERS parameters = {granted};
-    OB_POST_OPERATION_INFORMATION info = {
-      operation, kernel_handle ? 1u : 0u, object, type, call_ctx, result,
-      &parameters};
-    it->PostOperation(it->CallbackEntry->RegistrationContext, &info);
+  OB_CALL *more = state->Entries[CALLS_INLINE];
+  OB_POST_PARAMETERS parameters = {granted};
+  OB_POST_OPERATION_INFORMATION info = {
+    duplicate ? OB_OPERATION_HANDLE_DUPLICATE : OB_OPERATION_HANDLE_CREATE,
+    kernel_handle ? 1u : 0u,
+    object,
+    OBJECT_TO_HEADER(object)->Type,
+    nullptr,
+    result,
+    &parameters};
+
+  for (ULONG i = state->Count; i-- > 0;) {
+    OB_CALL call = i < CALLS_INLINE
+                     ? (OB_CALL){state->Entries[i], state->Contexts[i]}
+                     : more[i - CALLS_INLINE];
+    info.CallContext = call.Context;
+    KiInvokeCallback4((PVOID)call.Item->PostOperation, FALSE,
+                      (ULONG_PTR)call.Item->CallbackEntry->RegistrationContext,
+                      (ULONG_PTR)&info, 0, 0);
+    ExReleaseRundownProtection(&call.Item->Rundown);
   }
-  ExReleaseResourceLite(&g_resource);
-  KeLeaveCriticalRegion();
+  if (more)
+    ExFreePool(more);
 }

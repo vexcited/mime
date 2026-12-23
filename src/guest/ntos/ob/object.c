@@ -82,6 +82,11 @@ POBJECT_TYPE ObCreateObjectType(PCWSTR name, const OBJECT_TYPE_INITIALIZER *init
       !_wcsicmp(type->NameBuffer, L"Desktop")) {
     type->TypeInfo.ObjectTypeFlags |= 0x40u;
   }
+  /* the rights object callbacks cannot take, as PspInitPhase0 sets them. */
+  if (!_wcsicmp(type->NameBuffer, L"Process"))
+    type->TypeInfo.RetainAccess = 0x101000u;
+  else if (!_wcsicmp(type->NameBuffer, L"Thread"))
+    type->TypeInfo.RetainAccess = 0x101800u;
   GENERIC_MAPPING gm = mapping_of(type->NameBuffer, init->ValidAccessMask);
   type->TypeInfo.GenericMapping[0] = gm.GenericRead;
   type->TypeInfo.GenericMapping[1] = gm.GenericWrite;
@@ -380,9 +385,74 @@ BOOLEAN ObDereferenceObjectFast(PVOID object)
     return FALSE;
 }
 
+typedef struct _WORK_QUEUE_ITEM {
+  LIST_ENTRY List;
+  void(NTAPI *WorkerRoutine)(PVOID parameter);
+  PVOID Parameter;
+} WORK_QUEUE_ITEM;
+
+NTKERNELAPI void NTAPI ExQueueWorkItem(WORK_QUEUE_ITEM *item, ULONG type);
+BOOLEAN ExpWorkersStarted(void);
+
+/* the objects a worker has to delete, linked through HandleCount. */
+static OBJECT_HEADER *g_deferred;
+
+static void NTAPI delete_deferred(PVOID context)
+{
+  (void)context;
+  OBJECT_HEADER *h =
+    __atomic_exchange_n(&g_deferred, nullptr, __ATOMIC_ACQUIRE);
+  while (h) {
+    OBJECT_HEADER *next = (OBJECT_HEADER *)h->HandleCount;
+    h->HandleCount = 0;
+    delete_object(h);
+    h = next;
+  }
+}
+
+static WORK_QUEUE_ITEM g_deferred_item = {.WorkerRoutine = delete_deferred};
+static KDPC g_deferred_dpc;
+
+static void NTAPI queue_deferred(PRKDPC dpc, PVOID context, PVOID arg1,
+                                 PVOID arg2)
+{
+  (void)dpc, (void)context, (void)arg1, (void)arg2;
+  ExQueueWorkItem(&g_deferred_item, 0 /* CriticalWorkQueue */);
+}
+
+static void defer_delete(OBJECT_HEADER *h)
+{
+  OBJECT_HEADER *head = __atomic_load_n(&g_deferred, __ATOMIC_RELAXED);
+  do {
+    h->HandleCount = (LONG_PTR)head;
+  } while (!__atomic_compare_exchange_n(&g_deferred, &head, h, TRUE,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+  /* whoever finds the list empty wakes the worker for all of it. */
+  if (head)
+    return;
+  if (KiCurrentIrql() > DISPATCH_LEVEL)
+    KeInsertQueueDpc(&g_deferred_dpc, nullptr, nullptr);
+  else
+    ExQueueWorkItem(&g_deferred_item, 0 /* CriticalWorkQueue */);
+}
+
 void NTAPI ObDereferenceObjectDeferDelete(PVOID object)
 {
-    ObfDereferenceObject(object);
+  OBJECT_HEADER *h = OBJECT_TO_HEADER(object);
+  LONG_PTR count = __atomic_sub_fetch(&h->PointerCount, 1, __ATOMIC_ACQ_REL);
+  if (count > 0)
+    return;
+  /* REFERENCE_BY_POINTER. */
+  if (count < 0)
+    KeBugCheckEx(0x18, 0, (ULONG_PTR)object, 4, (ULONG_PTR)count);
+  if (h->HandleCount)
+    KeBugCheckEx(0x18, (ULONG_PTR)h->Type, (ULONG_PTR)object, 3,
+                 (ULONG_PTR)h->HandleCount);
+
+  if (KiCurrentIrql() == PASSIVE_LEVEL && !ExpWorkersStarted())
+    delete_object(h);
+  else
+    defer_delete(h);
 }
 
 NTSTATUS NTAPI ObReferenceObjectByPointer(PVOID object, ACCESS_MASK access, POBJECT_TYPE type, KPROCESSOR_MODE mode)
@@ -843,95 +913,150 @@ void ObMakeTemporaryObject(PVOID object)
         ObDereferenceObject(object);
 }
 
+/* a name and its nul fill at most what a UNICODE_STRING counts. */
+#define OB_NAME_CHARS_MAX (0xFFFEu / sizeof(WCHAR) - 1)
+
+static NTSTATUS name_room(PUNICODE_STRING name, ULONG chars, PWSTR buffer,
+                          ULONG buffer_chars)
+{
+  *name = (UNICODE_STRING){};
+  if (chars > OB_NAME_CHARS_MAX)
+    return STATUS_NAME_TOO_LONG;
+  name->Length = (USHORT)(chars * sizeof(WCHAR));
+  name->MaximumLength = (USHORT)(name->Length + sizeof(WCHAR));
+  if (chars >= buffer_chars)
+    return STATUS_BUFFER_TOO_SMALL;
+  name->Buffer = buffer;
+  return STATUS_SUCCESS;
+}
+
 /*
  * like IopQueryName, a file's name is its device's and its path on it, \Device\HarddiskVolume1\Windows\..., and like
  * CmpQueryKeyName a key's is its full path under \REGISTRY.
  */
-static NTSTATUS query_typed_name(PVOID object, PUNICODE_STRING name, PWSTR buffer, ULONG buffer_chars, BOOLEAN *done)
+static NTSTATUS query_typed_name(PVOID object, PUNICODE_STRING name,
+                                 PWSTR buffer, ULONG buffer_chars,
+                                 BOOLEAN *done)
 {
-    *done = TRUE;
-    POBJECT_TYPE type = OBJECT_TO_HEADER(object)->Type;
-    ULONG chars = 0;
-    if (type == IoFileObjectTypeObject) {
-        PFILE_OBJECT file = object;
-        UNICODE_STRING device = {};
-        if (file->DeviceObject && OBJECT_TO_HEADER(file->DeviceObject)->Directory &&
-            NT_SUCCESS(ObpQueryNameString(file->DeviceObject, &device, buffer, buffer_chars)))
-            chars = device.Length / sizeof(WCHAR);
-        ULONG path = file->FileName.Length / sizeof(WCHAR);
-        BOOLEAN slash = path && file->FileName.Buffer[0] != '\\' && chars;
-        if (chars + slash + path + 1 > buffer_chars)
-            return STATUS_NAME_TOO_LONG;
-        if (slash)
-            buffer[chars++] = '\\';
-        memcpy(buffer + chars, file->FileName.Buffer, path * sizeof(WCHAR));
-        chars += path;
-    } else if (type == CmKeyType) {
-        chars = CmQueryKeyObjectName(object, buffer, buffer_chars - 1);
-        if (chars > buffer_chars - 1)
-            chars = buffer_chars - 1;
-    } else {
-        *done = FALSE;
-        return STATUS_SUCCESS;
+  *done = TRUE;
+  POBJECT_TYPE type = OBJECT_TO_HEADER(object)->Type;
+  NTSTATUS status;
+  ULONG chars = 0;
+  if (type == IoFileObjectTypeObject) {
+    PFILE_OBJECT file = object;
+    UNICODE_STRING device = {};
+    if (file->DeviceObject && OBJECT_TO_HEADER(file->DeviceObject)->Directory) {
+      status = ObpQueryNameString(file->DeviceObject, &device, buffer,
+                                  buffer_chars);
+      if (!NT_SUCCESS(status) && status != STATUS_BUFFER_TOO_SMALL)
+        return status;
     }
-    buffer[chars] = 0;
-    name->Buffer = buffer;
-    name->Length = (USHORT)(chars * sizeof(WCHAR));
-    name->MaximumLength = (USHORT)((chars + 1) * sizeof(WCHAR));
+    chars = device.Length / sizeof(WCHAR);
+    ULONG path = file->FileName.Length / sizeof(WCHAR);
+    BOOLEAN slash = path && file->FileName.Buffer[0] != '\\' && chars;
+    status = name_room(name, chars + slash + path, buffer, buffer_chars);
+    if (!NT_SUCCESS(status))
+      return status;
+    if (slash)
+      buffer[chars++] = '\\';
+    memcpy(buffer + chars, file->FileName.Buffer, path * sizeof(WCHAR));
+    chars += path;
+  }
+  else if (type == CmKeyType) {
+    chars = CmQueryKeyObjectName(object, buffer,
+                                 buffer_chars ? buffer_chars - 1 : 0);
+    status = name_room(name, chars, buffer, buffer_chars);
+    if (!NT_SUCCESS(status))
+      return status;
+  }
+  else {
+    *done = FALSE;
     return STATUS_SUCCESS;
+  }
+  buffer[chars] = 0;
+  return STATUS_SUCCESS;
 }
 
-NTSTATUS ObpQueryNameString(PVOID object, PUNICODE_STRING name, PWSTR buffer, ULONG buffer_chars)
+/* a buffer too small still leaves the length of the whole name in name. */
+NTSTATUS ObpQueryNameString(PVOID object, PUNICODE_STRING name, PWSTR buffer,
+                            ULONG buffer_chars)
 {
-    BOOLEAN typed;
-    NTSTATUS typed_status = query_typed_name(object, name, buffer, buffer_chars, &typed);
-    if (typed)
-        return typed_status;
-    WCHAR tmp[512];
-    ULONG pos = RTL_NUMBER_OF(tmp);
-    OBJECT_HEADER *h = OBJECT_TO_HEADER(object);
-    tmp[--pos] = 0;
-    while (h && h->Directory && h->Name.Length) {
-        ULONG n = h->Name.Length / sizeof(WCHAR);
-        if (n + 1 >= pos)
-            return STATUS_NAME_TOO_LONG;
-        pos -= n;
-        memcpy(tmp + pos, h->Name.Buffer, n * sizeof(WCHAR));
-        tmp[--pos] = '\\';
-        h = OBJECT_TO_HEADER(h->Directory);
-        if (HEADER_TO_OBJECT(h) == ObRootDirectory)
-            break;
+  BOOLEAN typed;
+  NTSTATUS status = query_typed_name(object, name, buffer, buffer_chars,
+                                     &typed);
+  if (typed)
+    return status;
+
+  ULONG chars = 0;
+  OBJECT_HEADER *h = OBJECT_TO_HEADER(object);
+  while (h->Directory && h->Name.Length) {
+    chars += h->Name.Length / sizeof(WCHAR) + 1;
+    if (chars > OB_NAME_CHARS_MAX || h->Directory == ObRootDirectory)
+      break;
+    h = OBJECT_TO_HEADER(h->Directory);
+  }
+  status = name_room(name, chars, buffer, buffer_chars);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  buffer[chars] = 0;
+  h = OBJECT_TO_HEADER(object);
+  while (chars) {
+    ULONG n = h->Name.Length / sizeof(WCHAR);
+    chars -= n;
+    memcpy(buffer + chars, h->Name.Buffer, n * sizeof(WCHAR));
+    buffer[--chars] = '\\';
+    h = OBJECT_TO_HEADER(h->Directory);
+  }
+  return STATUS_SUCCESS;
+}
+
+/* the whole name in pool, for the caller to free. */
+NTSTATUS ObpCaptureNameString(PVOID object, PUNICODE_STRING name)
+{
+  ULONG capacity = 512;
+  for (;;) {
+    PWSTR buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                   capacity * sizeof(WCHAR),
+                                   KI_TAG('O', 'b', 'N', 'm'));
+    NTSTATUS status = buffer
+      ? ObpQueryNameString(object, name, buffer, capacity)
+      : STATUS_INSUFFICIENT_RESOURCES;
+    if (NT_SUCCESS(status) && name->Length)
+      return status;
+    if (buffer)
+      ExFreePool(buffer);
+    if (status != STATUS_BUFFER_TOO_SMALL) {
+      *name = (UNICODE_STRING){};
+      return status;
     }
-    ULONG len = RTL_NUMBER_OF(tmp) - 1 - pos;
-    if (len + 1 > buffer_chars)
-        return STATUS_BUFFER_TOO_SMALL;
-    memcpy(buffer, tmp + pos, (len + 1) * sizeof(WCHAR));
-    name->Buffer = buffer;
-    name->Length = (USHORT)(len * sizeof(WCHAR));
-    name->MaximumLength = (USHORT)((len + 1) * sizeof(WCHAR));
-    return STATUS_SUCCESS;
+    capacity = name->MaximumLength / sizeof(WCHAR);
+  }
 }
 
 /* windows' form: an OBJECT_NAME_INFORMATION with the name after it, an empty name for an unnamed object. */
-NTSTATUS NTAPI ObQueryNameString(PVOID object, POBJECT_NAME_INFORMATION info, ULONG length, PULONG returned)
+NTSTATUS NTAPI ObQueryNameString(PVOID object, POBJECT_NAME_INFORMATION info,
+                                 ULONG length, PULONG returned)
 {
-    WCHAR buffer[1024];
-    UNICODE_STRING name = {};
-    if (!NT_SUCCESS(ObpQueryNameString(object, &name, buffer, RTL_NUMBER_OF(buffer))))
-        name.Length = 0;
-    ULONG needed = sizeof(OBJECT_NAME_INFORMATION) + (name.Length ? name.Length + sizeof(WCHAR) : 0);
-    if (returned)
-        *returned = needed;
-    if (length < needed)
-        return STATUS_INFO_LENGTH_MISMATCH;
+  UNICODE_STRING name;
+  NTSTATUS status = ObpCaptureNameString(object, &name);
+  if (!NT_SUCCESS(status))
+    return status;
+  ULONG needed = sizeof(OBJECT_NAME_INFORMATION) + name.MaximumLength;
+  if (returned)
+    *returned = needed;
+  if (length < needed) {
+    status = STATUS_INFO_LENGTH_MISMATCH;
+  }
+  else {
     info->Name.Length = name.Length;
-    info->Name.MaximumLength = name.Length ? (USHORT)(name.Length + sizeof(WCHAR)) : 0;
+    info->Name.MaximumLength = name.MaximumLength;
     info->Name.Buffer = name.Length ? (PWSTR)(info + 1) : nullptr;
-    if (name.Length) {
-        memcpy(info->Name.Buffer, name.Buffer, name.Length);
-        info->Name.Buffer[name.Length / sizeof(WCHAR)] = 0;
-    }
-    return STATUS_SUCCESS;
+    if (name.Length)
+      memcpy(info->Name.Buffer, name.Buffer, name.MaximumLength);
+  }
+  KiFreeCapturedString(&name);
+  return status;
 }
 
 static void symlink_delete(PVOID object)
@@ -949,6 +1074,7 @@ static void directory_delete(PVOID object)
 void ObInitialize(void)
 {
     ObpInitializeSecurity();
+    KeInitializeDpc(&g_deferred_dpc, queue_deferred, nullptr);
     OBJECT_TYPE_INITIALIZER init = {};
     init.ValidAccessMask = DIRECTORY_ALL_ACCESS;
     ObSetGenericMapping(&init, 0x20000, 0x20000, 0x20000, 0xF0001);
