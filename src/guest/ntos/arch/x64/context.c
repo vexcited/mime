@@ -571,14 +571,15 @@ void KiSwapContext(PKTHREAD old, PKTHREAD next)
  * where the host lets mwaitx run in the guest the processor spins for the shortest watch only and sleeps in
  * mwaitx for the rest of it. a write of the line its flags are in wakes it in half a microsecond with no exit
  * on either side, and the timer of mwaitx ends the watch. the core is left to its other thread meanwhile, so
- * the watch may last five times longer.
+ * the watch may last five times longer. the host still sees a busy processor, and its own threads, which draw
+ * and move data for the guest, find no free one when all of them watch. see longest_watch.
  *
  * hlt ends only on an interrupt taken with interrupts enabled. the clock and a request from another processor
  * work under the dispatcher lock alone. any other interrupt finds IdleSleeping and takes the kernel lock first,
  * see KiTrapCommon, and the processor holds it after. none of them delivers dpcs or switches threads here, see
  * IdleWaiting: the idle loop does, once the wait is over.
  */
-static ULONG64 g_idle_poll_shortest, g_idle_poll_longest;
+static ULONG64 g_idle_poll_shortest, g_idle_poll_crowded, g_idle_poll_longest;
 
 /*
  * pause leaves the core to the other thread of it. the host counts the pauses that follow each other within
@@ -593,6 +594,20 @@ FORCEINLINE BOOLEAN idle_work(PKPCR pcr, PKPRCB prcb)
     return !pcr->IdleSleeping || prcb->DispatchPending || prcb->DpcPending;
 }
 
+/*
+ * the longest watch worth it now. a halted processor goes back to the host after a while, a watching one never
+ * does, so most must be halted before one watches for long.
+ */
+static ULONG64 longest_watch(void)
+{
+  ULONG halted = 0, wanted = KeNumberProcessors * 3 / 4;
+  for (ULONG i = 0; i < KeNumberProcessors; i++) {
+    PKPRCB p = KiProcessorBlock[i];
+    halted += p && p->IdleState == KI_IDLE_HALTED;
+  }
+  return halted >= wanted ? g_idle_poll_longest : g_idle_poll_crowded;
+}
+
 void KiIdleWait(void)
 {
     PKPCR pcr = KeGetPcr();
@@ -601,10 +616,13 @@ void KiIdleWait(void)
     if (!prcb->IdlePoll) {
         g_idle_poll_shortest = HalBootInfo->timer_frequency / 80000; /* 12.5 microseconds */
         /* 200 microseconds of spinning, a millisecond of mwaitx. */
+        g_idle_poll_crowded = HalBootInfo->timer_frequency / 5000;
         g_idle_poll_longest = HalBootInfo->timer_frequency / (mwaitx ? 1000 : 5000);
         prcb->IdlePoll = g_idle_poll_shortest;
     }
     ULONG64 poll = prcb->IdlePoll;
+    if (poll > g_idle_poll_crowded && poll > longest_watch())
+        poll = g_idle_poll_crowded;
     pcr->IdleSleeping = 1;
     prcb->IdleWaiting = TRUE;
     if (poll)
@@ -660,15 +678,16 @@ void KiIdleWait(void)
 void KiIdleHaltEnded(PKPRCB prcb, ULONG64 now, BOOLEAN by_request)
 {
     ULONG64 waited = now - prcb->HaltedSince, poll = prcb->IdlePoll;
+    ULONG64 longest = longest_watch();
     prcb->HaltedSince = 0;
-    if (waited > g_idle_poll_longest)
+    if (waited > longest)
         poll /= 2;
     else if (by_request)
         poll *= 2;
     if (poll < g_idle_poll_shortest)
         poll = g_idle_poll_shortest;
-    if (poll > g_idle_poll_longest)
-        poll = g_idle_poll_longest;
+    if (poll > longest)
+        poll = longest;
     prcb->IdlePoll = poll;
 }
 
