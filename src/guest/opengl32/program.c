@@ -622,12 +622,12 @@ static void link_stages(GlProgram *p, const char *vs, const char *fs, const char
         return;
     /* a separable program of one stage is built with stand-ins for the others. */
     char *standin = nullptr;
-    if (p->separable) {
-        if (!vs)
-            vs = fs ? (standin = gl_standin_vertex(fs)) : "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n";
-        if (!fs)
-            fs = "#version 330 core\nvoid main() { }\n";
-    }
+    if (p->separable && !vs)
+        vs = fs ? (standin = gl_standin_vertex(fs)) : "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n";
+    /* without a fragment shader only depth and stencil are defined, or the colors of the compatibility profile. */
+    if (vs && !fs)
+        fs = !p->separable && strstr(vs, "gl_FrontColor") ? "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n" :
+             "#version 330 core\nvoid main() { }\n";
     link_program(p, vs, fs, FALSE);
     gl_free(standin);
 }
