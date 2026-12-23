@@ -2762,7 +2762,8 @@ else()
       INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party")
     set_source_files_properties(src/host/linux/gpu.c PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers
         INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/khronos;${vulkan_gen};${CMAKE_SOURCE_DIR}/third_party/glslang")
-    set_source_files_properties(src/host/linux/dmabuf.c src/host/linux/vram.c PROPERTIES
+    set_source_files_properties(src/host/linux/dmabuf.c src/host/linux/vram.c
+      src/host/linux/pipeline_cache.c PROPERTIES
       COMPILE_OPTIONS -Wno-missing-field-initializers
       INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/khronos;${vulkan_gen}")
     set_source_files_properties(src/host/linux/wayland.c src/host/linux/dmabuf.c

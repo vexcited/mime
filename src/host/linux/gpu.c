@@ -13,6 +13,7 @@
 #include "../vulkan/mvk_host.h"
 #include "spirv_patch.h"
 #include "dmabuf.h"
+#include "pipeline_cache.h"
 
 #include <glslang/Include/glslang_c_interface.h>
 #include <glslang/Public/resource_limits_c.h>
@@ -662,8 +663,7 @@ static void init_device(void)
       init_clock(families[g_family].timestampValidBits, clock_khr);
     PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)g_vk.gipa(g_vk.instance, "vkGetDeviceProcAddr");
     g_host_pointer = (PFN_vkGetMemoryHostPointerPropertiesEXT)gdpa(device, "vkGetMemoryHostPointerPropertiesEXT");
-    VkPipelineCacheCreateInfo cache = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    g_vk.fn.vkCreatePipelineCache(device, &cache, nullptr, &g_cache);
+    g_cache = pipeline_cache_open(&g_vk, &g_props);
     g_clear_vs = internal_module(GLSLANG_STAGE_VERTEX,
                                  "#version 450\n"
                                  "layout(push_constant) uniform P { vec4 color; float depth; } p;\n"
@@ -3447,6 +3447,7 @@ static bool program_objects(Program *p, MimeShaderResult *r)
         };
         if (g_vk.fn.vkCreateComputePipelines(g_vk.device, g_cache, 1, &ci, nullptr, &p->compute_pipeline) != VK_SUCCESS)
             return false;
+        pipeline_cache_built();
     }
     return true;
 }
@@ -4086,6 +4087,7 @@ static VkPipeline build_pipeline(const Program *p,
     VkResult r = g_vk.fn.vkCreateGraphicsPipelines(g_vk.device, g_cache, 1, &info, nullptr, &pipeline);
     if (r != VK_SUCCESS)
         mime_warn("gpu: pipeline failed (%d)", (int)r);
+    pipeline_cache_built();
     return pipeline;
 }
 
