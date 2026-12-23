@@ -1284,6 +1284,7 @@ typedef struct SetCache {
   VkDescriptorPool pools[SET_SLOTS / 256 + 16];
   uint32_t pool_count;
   uint32_t dropped; /* times it was emptied. */
+  uint32_t followed; /* in a recorder, how often its channel's was. */
   QuickSet quick[1024];
 } SetCache;
 
@@ -8825,9 +8826,9 @@ static bool run_piece(Channel *c, Piece *x, uint32_t recorder)
 
   memcpy(w, c, offsetof(Channel, thread));
   w->completed = __atomic_load_n(&c->completed, __ATOMIC_ACQUIRE);
-  if (w->sets.dropped != c->sets.dropped) {
+  if (w->sets.followed != c->sets.dropped) {
     drop_sets(w);
-    w->sets.dropped = c->sets.dropped;
+    w->sets.followed = c->sets.dropped;
   }
   if (w->garbage_count)
     collect(w);
