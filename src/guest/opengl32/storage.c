@@ -118,7 +118,7 @@ GLAPI void APIENTRY glGetInternalformati64v(GLenum target, GLenum internal, GLen
         v[0] = supported && !compressed && !integer ? GL_FULL_SUPPORT : GL_NONE;
         break;
     case GL_DEPTH_RENDERABLE:
-        v[0] = supported && gl_format_is_depth(format) ? GL_FULL_SUPPORT : GL_NONE;
+        v[0] = supported && gl_format_is_depth(format) && format != MTL_S8 ? GL_FULL_SUPPORT : GL_NONE;
         break;
     case GL_STENCIL_RENDERABLE:
         v[0] = supported && gl_format_has_stencil(format) ? GL_FULL_SUPPORT : GL_NONE;

@@ -422,7 +422,7 @@ void gl_resolve_target(GlContext *ctx, BOOL draw, GlTarget *t, const void **owne
     }
     uint32_t aw, ah, as;
     if (resolve_attachment(ctx, &f->depth, &t->depth, &t->depth_format, &aw, &ah, &as)) {
-        if (!gl_format_is_depth(t->depth_format) || t->depth_format == 253) {
+        if (!gl_format_is_depth(t->depth_format) || t->depth_format == MTL_S8) {
             memset(&t->depth, 0, sizeof(t->depth));
             t->depth_format = 0;
         } else {
@@ -633,43 +633,30 @@ BOOL gl_read_source(GlContext *ctx, MimeGpuAttachment *a, uint32_t *format, uint
     return TRUE;
 }
 
-/*
- * the buffer depth or stencil reads come from, the read framebuffer's or the window's, and the format a copy of it
- * gives: only the depth or the stencil part of a combined format. flags is what the copy names.
- */
-BOOL gl_read_depth_source(GlContext *ctx, BOOL stencil, MimeGpuAttachment *a, uint32_t *format, uint32_t *flags,
-                          uint32_t *width, uint32_t *height)
+/* the image depth or stencil reads come from, the read framebuffer's or the window's. flags is what the copy names. */
+BOOL gl_read_depth_source(GlContext *ctx, GLenum format, MimeGpuAttachment *a,
+                          uint32_t *mtl, uint32_t *flags, uint32_t *width,
+                          uint32_t *height)
 {
-    memset(a, 0, sizeof(*a));
-    GlFramebuffer *f = ctx->read_fbo ? gl_framebuffer(ctx, ctx->read_fbo) : nullptr;
-    uint32_t mtl;
-    if (!f) {
-        GlSurface *s = ctx->surface;
-        if (!s || !(stencil ? s->stencil_format : s->depth_format))
-            return FALSE;
-        a->id = s->id;
-        mtl = stencil ? s->stencil_format : s->depth_format;
-        *flags = MIME_GPU_COPY_SURFACE_DEPTH;
-        *width = s->info.Width;
-        *height = s->info.Height;
-    } else {
-        uint16_t fmt;
-        uint32_t samples;
-        if (!resolve_attachment(ctx, stencil ? &f->stencil : &f->depth, a, &fmt, width, height, &samples) ||
-            samples > 1)
-            return FALSE;
-        mtl = fmt;
-        *flags = MIME_GPU_COPY_TEXTURE;
-    }
-    if (mtl == 260) {
-        mtl = stencil ? 253 : 252;
-        if (stencil)
-            *flags |= MIME_GPU_COPY_STENCIL;
-    } else if (stencil != (mtl == 253)) {
-        return FALSE;
-    }
-    *format = mtl;
-    return TRUE;
+  GlTarget t;
+  const void *owner;
+  uint32_t serial;
+  gl_resolve_target(ctx, FALSE, &t, &owner, &serial);
+  BOOL depth = format != GL_STENCIL_INDEX;
+  BOOL stencil = format != GL_DEPTH_COMPONENT;
+  if (t.samples > 1 || (depth && !t.depth.id) || (stencil && !t.stencil.id))
+    return FALSE;
+  if (depth && stencil &&
+      (t.depth.id != t.stencil.id || t.depth.level != t.stencil.level ||
+       t.depth.slice != t.stencil.slice))
+    return FALSE;
+
+  *a = depth ? t.depth : t.stencil;
+  *mtl = depth ? t.depth_format : t.stencil_format;
+  *flags = a->surface ? MIME_GPU_COPY_SURFACE_DEPTH : MIME_GPU_COPY_TEXTURE;
+  *width = t.width;
+  *height = t.height;
+  return TRUE;
 }
 
 /* ---------------------------------------------------------------- passes */
@@ -980,6 +967,50 @@ GLAPI void APIENTRY glClearBufferfi(GLenum buffer, GLint index, GLfloat depth, G
 
 /* ---------------------------------------------------------------- blits */
 
+static GLint scaled(GLint pixels, GLint from, GLint to)
+{
+  int64_t v = 2 * (int64_t)pixels * to + from;
+  return (GLint)(v / (2 * (int64_t)from));
+}
+
+/* One axis of a blit inside of low to high and of a source of size pixels. */
+static BOOL clip_axis(GLint s[2], GLint d[2], GLint size, GLint low,
+                      GLint high)
+{
+  if (d[0] > d[1]) {
+    GLint t = d[0];
+    d[0] = d[1];
+    d[1] = t;
+    t = s[0];
+    s[0] = s[1];
+    s[1] = t;
+  }
+  int way = s[0] < s[1] ? 1 : -1;
+  GLint from = (s[1] - s[0]) * way, to = d[1] - d[0];
+  if (!from || !to)
+    return FALSE;
+
+  if (d[0] < low) {
+    s[0] += way * scaled(low - d[0], to, from);
+    d[0] = low;
+  }
+  if (d[1] > high) {
+    s[1] -= way * scaled(d[1] - high, to, from);
+    d[1] = high;
+  }
+  GLint first = way > 0 ? -s[0] : s[0] - size;
+  GLint last = way > 0 ? s[1] - size : -s[1];
+  if (first > 0) {
+    s[0] += way * first;
+    d[0] += scaled(first, from, to);
+  }
+  if (last > 0) {
+    s[1] -= way * last;
+    d[1] -= scaled(last, from, to);
+  }
+  return d[0] < d[1] && (s[1] - s[0]) * way > 0;
+}
+
 GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1,
                                       GLint dy1, GLbitfield mask, GLenum filter)
 {
@@ -995,6 +1026,29 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
     uint32_t rf, rw, rh;
     if (!gl_read_source(ctx, &read, &rf, &rw, &rh) && (mask & GL_COLOR_BUFFER_BIT))
         return;
+    GLint x[4] = {sx0, sx1, dx0, dx1}, y[4] = {sy0, sy1, dy0, dy1};
+    GLint box[4] = {0, 0, (GLint)dst.width, (GLint)dst.height};
+    if (ctx->scissor_test) {
+        for (int i = 0; i < 2; i++) {
+            GLint low = ctx->scissor[i], high = low + ctx->scissor[i + 2];
+            box[i] = low > box[i] ? low : box[i];
+            box[i + 2] = high < box[i + 2] ? high : box[i + 2];
+        }
+    }
+    GLbitfield both = 0;
+    if ((mask & GL_DEPTH_BUFFER_BIT) && src.depth.id && dst.depth.id)
+        both |= GL_DEPTH_BUFFER_BIT;
+    if ((mask & GL_STENCIL_BUFFER_BIT) && src.stencil.id && dst.stencil.id)
+        both |= GL_STENCIL_BUFFER_BIT;
+    if ((both && filter != GL_NEAREST) ||
+        ((both & GL_DEPTH_BUFFER_BIT) && !gl_same_depth(src.depth_format, dst.depth_format))) {
+        gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
+    if (!clip_axis(x, x + 2, (GLint)src.width, box[0], box[2]) ||
+        !clip_axis(y, y + 2, (GLint)src.height, box[1], box[3]))
+        return;
+    GlFramebuffer *draw = ctx->draw_fbo ? gl_framebuffer(ctx, ctx->draw_fbo) : nullptr;
     gl_device_lock();
     gl_take_channel(ctx);
     gl_flush_clears(ctx);
@@ -1019,44 +1073,51 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1
             MimeGpuBlit *b = gl_emit(MIME_GPU_BLIT, sizeof(MimeGpuBlit));
             b->src = read;
             b->dst = dst.color[i];
-            b->src_x0 = sx0;
-            b->src_y0 = sy0;
-            b->src_x1 = sx1;
-            b->src_y1 = sy1;
-            b->dst_x0 = dx0;
-            b->dst_y0 = dy0;
-            b->dst_x1 = dx1;
-            b->dst_y1 = dy1;
+            b->src_x0 = x[0];
+            b->src_y0 = y[0];
+            b->src_x1 = x[1];
+            b->src_y1 = y[1];
+            b->dst_x0 = x[2];
+            b->dst_y0 = y[2];
+            b->dst_x1 = x[3];
+            b->dst_y1 = y[3];
             b->mask = MIME_GPU_CLEAR_COLOR;
             b->linear = filter == GL_LINEAR;
         }
     }
-    if ((mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) && src.depth.id && dst.depth.id) {
-        if (!ctx->draw_fbo && ctx->surface) {
-            if (mask & GL_DEPTH_BUFFER_BIT)
-              ctx->surface->invalidated &= ~GL_INVALID_DEPTH;
-            if (mask & GL_STENCIL_BUFFER_BIT)
-              ctx->surface->invalidated &= ~GL_INVALID_STENCIL;
-        }
-        else if (ctx->draw_fbo) {
-            GlFramebuffer *f = gl_framebuffer(ctx, ctx->draw_fbo);
-            if (f && (mask & GL_DEPTH_BUFFER_BIT))
-              consume_invalid(ctx, &f->depth, GL_INVALID_DEPTH);
-            if (f && (mask & GL_STENCIL_BUFFER_BIT))
-              consume_invalid(ctx, &f->stencil, GL_INVALID_STENCIL);
-        }
+    if (both & GL_DEPTH_BUFFER_BIT) {
+        if (!ctx->draw_fbo && ctx->surface)
+            ctx->surface->invalidated &= ~GL_INVALID_DEPTH;
+        else if (draw)
+            consume_invalid(ctx, &draw->depth, GL_INVALID_DEPTH);
+    }
+    if (both & GL_STENCIL_BUFFER_BIT) {
+        if (!ctx->draw_fbo && ctx->surface)
+            ctx->surface->invalidated &= ~GL_INVALID_STENCIL;
+        else if (draw)
+            consume_invalid(ctx, &draw->stencil, GL_INVALID_STENCIL);
+    }
+    /* One copy does for both when they share their images. */
+    BOOL one = both == (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT) &&
+               !memcmp(&src.depth, &src.stencil, sizeof(src.depth)) &&
+               !memcmp(&dst.depth, &dst.stencil, sizeof(dst.depth));
+    for (int i = 0; i < 2; i++) {
+        BOOL stencil = i == 1;
+        if (!(both & (stencil ? GL_STENCIL_BUFFER_BIT : GL_DEPTH_BUFFER_BIT)) || (one && stencil))
+            continue;
         MimeGpuBlit *b = gl_emit(MIME_GPU_BLIT, sizeof(MimeGpuBlit));
-        b->src = src.depth;
-        b->dst = dst.depth;
-        b->src_x0 = sx0;
-        b->src_y0 = sy0;
-        b->src_x1 = sx1;
-        b->src_y1 = sy1;
-        b->dst_x0 = dx0;
-        b->dst_y0 = dy0;
-        b->dst_x1 = dx1;
-        b->dst_y1 = dy1;
-        b->mask = MIME_GPU_CLEAR_DEPTH;
+        b->src = stencil ? src.stencil : src.depth;
+        b->dst = stencil ? dst.stencil : dst.depth;
+        b->src_x0 = x[0];
+        b->src_y0 = y[0];
+        b->src_x1 = x[1];
+        b->src_y1 = y[1];
+        b->dst_x0 = x[2];
+        b->dst_y0 = y[2];
+        b->dst_x1 = x[3];
+        b->dst_y1 = y[3];
+        b->mask = one ? MIME_GPU_CLEAR_DEPTH | MIME_GPU_CLEAR_STENCIL :
+                  stencil ? MIME_GPU_CLEAR_STENCIL : MIME_GPU_CLEAR_DEPTH;
     }
     gl_device_unlock();
 }

@@ -286,17 +286,19 @@ GLAPI BOOL WINAPI wglChoosePixelFormatARB(HDC dc, const int *iattribs, const FLO
 static void format_buffers(int pixel_format, uint32_t *depth, uint32_t *stencil)
 {
     PIXELFORMATDESCRIPTOR p;
+    uint32_t swizzle;
+    BOOL compressed;
     *depth = *stencil = 0;
     int base = wgl_format_base(pixel_format);
     if (!base)
         return;
     MimeDescribePixelFormat(base, &p);
     if (p.cDepthBits && p.cStencilBits)
-        *depth = *stencil = 260; /* MTLPixelFormatDepth32Float_Stencil8 */
+        *depth = *stencil = gl_mtl_format(GL_DEPTH24_STENCIL8, 0, 0, &swizzle, &compressed);
     else if (p.cDepthBits)
-        *depth = 252; /* MTLPixelFormatDepth32Float */
+        *depth = gl_mtl_format(GL_DEPTH_COMPONENT24, 0, 0, &swizzle, &compressed);
     else if (p.cStencilBits)
-        *stencil = 253; /* MTLPixelFormatStencil8 */
+        *stencil = MTL_S8;
 }
 
 static BOOL dc_bitmap(HDC dc, DIBSECTION *d)
