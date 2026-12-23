@@ -714,7 +714,8 @@ static BOOL copy_attrib(const GlVertexAttrib *a, const uint8_t *base,
     mem.ptr += (uint64_t)skip * stride;
     s->stride = stride;
     if (!dbl && src_stride == elem && stride == elem) {
-      memcpy(mem.ptr, src, (SIZE_T)count * elem);
+      gl_copy_bytes(mem.ptr, src, (SIZE_T)count * elem, PIXEL_COPY,
+                    UNCACHED_STREAM);
       return TRUE;
     }
 
@@ -866,7 +867,7 @@ static BOOL client_data(uint32_t slot, const void *src, uint64_t size,
   GlMem mem;
   if (!gl_stream_alloc(size, 16, &mem))
     return FALSE;
-  memcpy(mem.ptr, src, (SIZE_T)size);
+  gl_copy_bytes(mem.ptr, src, (SIZE_T)size, PIXEL_COPY, UNCACHED_STREAM);
   *data = gl_mem(&mem);
   return TRUE;
 }

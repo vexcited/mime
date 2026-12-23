@@ -535,14 +535,21 @@ static BOOL grow(uint64_t size)
     return TRUE;
 }
 
-#define CLIENT_BYTES (8u << 20)
+/* The most that small and large client arrays keep. */
+static const uint64_t g_array_limits[2] = {8u << 20, 256u << 20};
 
 static struct {
   const uint8_t *source;
   uint64_t size;
+  uint32_t changes, rest;
   GlBuffer buffer;
 } g_arrays[MIME_GPU_MAX_ATTRIBS];
-static uint64_t g_array_bytes;
+static uint64_t g_array_bytes[2];
+
+static BOOL large_array(uint64_t size)
+{
+  return size > g_array_limits[0] / 2;
+}
 
 static void trim_arrays(void)
 {
@@ -550,7 +557,7 @@ static void trim_arrays(void)
     GlBuffer *b = &g_arrays[i].buffer;
     if (b->mem.size && gl_fence_done(b->last_use)) {
       gl_buffer_drop(b);
-      g_array_bytes -= b->mem.size;
+      g_array_bytes[large_array(b->mem.size)] -= b->mem.size;
       gl_heap_free(&b->mem, b->last_use);
     }
   }
@@ -574,42 +581,63 @@ static BOOL equal_vertices(const uint8_t *a, const uint8_t *b, size_t size)
 }
 
 /* A client pointer can change between draws. Compare every byte, and
- * never grow the heap or stall an in-flight draw to cache an array. */
+ * never stall an in-flight draw to cache an array. */
 GlBuffer *gl_client_array(uint32_t slot, const uint8_t *src, uint64_t size)
 {
+  BOOL large = large_array(size);
+  uint64_t limit = g_array_limits[large];
   if (!(GlDev.features & MIME_GPU_FEATURE_GEOMETRY_CACHE) ||
-      !size || size > CLIENT_BYTES / 2)
+      !size || size > limit / 2)
     return nullptr;
   /* A constant attribute can come from a different stack slot each draw. */
   if (size > 16 &&
       (g_arrays[slot].source != src || g_arrays[slot].size != size)) {
     g_arrays[slot].source = src;
     g_arrays[slot].size = size;
+    g_arrays[slot].changes = g_arrays[slot].rest = 0;
+    return nullptr;
+  }
+  if (g_arrays[slot].rest) {
+    g_arrays[slot].rest--;
     return nullptr;
   }
 
   GlBuffer *b = &g_arrays[slot].buffer;
-  if (b->mem.ptr && b->size == size && equal_vertices(b->mem.ptr, src, size))
-    return b;
+  if (b->mem.ptr && b->size == size) {
+    if (equal_vertices(b->mem.ptr, src, size)) {
+      g_arrays[slot].changes = 0;
+      return b;
+    }
+    /* A large one that keeps changing is compared less and less. */
+    if (large) {
+      g_arrays[slot].rest = 1u << g_arrays[slot].changes;
+      if (g_arrays[slot].changes < 6)
+        g_arrays[slot].changes++;
+    }
+  }
   if (b->mem.ptr && !gl_fence_done(b->last_use))
     return nullptr;
 
   if (b->mem.size < size) {
     uint64_t bytes = (size + 255) & ~255ull;
-    g_array_bytes -= b->mem.size;
+    if (b->mem.size)
+      g_array_bytes[large_array(b->mem.size)] -= b->mem.size;
     gl_heap_free(&b->mem, b->last_use);
-    if (g_array_bytes + bytes > CLIENT_BYTES)
+    if (g_array_bytes[large] + bytes > limit)
       trim_arrays();
-    if (g_array_bytes + bytes > CLIENT_BYTES || !take(bytes, &b->mem))
+    if (g_array_bytes[large] + bytes > limit)
       return nullptr;
-    g_array_bytes += bytes;
+    if (!take(bytes, &b->mem) &&
+        !(large && grow(bytes) && take(bytes, &b->mem)))
+      return nullptr;
+    g_array_bytes[large] += bytes;
   }
 
   gl_buffer_drop(b);
   b->batches = 0;
   b->usage = GL_STATIC_DRAW;
   b->size = size;
-  memcpy(b->mem.ptr, src, (SIZE_T)size);
+  gl_copy_bytes(b->mem.ptr, src, (SIZE_T)size, PIXEL_COPY, UNCACHED_HEAP);
   return b;
 }
 
