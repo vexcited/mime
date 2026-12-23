@@ -588,6 +588,7 @@ static BOOL link_program(GlProgram *p, const char *vs, const char *fs, BOOL comp
     c->bindings_bytes = p->bindings_len;
     c->result = gl_mem(&p->info);
     c->result_capacity = INFO_CAPACITY;
+    c->background = p->background;
     char *body = (char *)(c + 1);
     memcpy(body, vs, vn);
     memcpy(body + vn, fs, fn);
@@ -864,6 +865,13 @@ static void take_reflection(GlProgram *p)
     p->ublock = gl_alloc(p->ublock_size + 16);
     p->ublock_dirty = TRUE;
     gl_program_take_stages(p, base, info);
+}
+
+BOOL gl_program_built(GlProgram *p)
+{
+  const MimeGpuProgramInfo *info = (const void *)p->info.ptr;
+  return !p->linking || GlDev.hdr->lost ||
+         __atomic_load_n(&info->size, __ATOMIC_ACQUIRE);
 }
 
 /* waits for an asynchronous link; TRUE when the program is usable. */

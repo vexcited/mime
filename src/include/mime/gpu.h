@@ -293,7 +293,7 @@ typedef struct MimeGpuProgramCreate {
     uint32_t bindings_bytes;
     MimeGpuMem result;
     uint32_t result_capacity;
-    uint32_t pad;
+    uint32_t background; /* the result waits for the first pipeline of the program too. */
 } MimeGpuProgramCreate;
 
 /*

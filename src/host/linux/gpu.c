@@ -3214,7 +3214,7 @@ typedef struct CompileJob {
     char *feedback, *fragment;
     size_t feedback_len, fragment_len;
     bool feedback_separate;
-    bool compute;
+    bool compute, background;
     MimeGpuMem result;
     uint32_t capacity;
     MimeGpuPipelineDesc like;
@@ -3556,6 +3556,8 @@ static void program_done(Channel *c)
     mime_vm_raise_irq(c->vm, MIME_IRQ_GPU);
 }
 
+static void warm_now(Program *p, const MimeGpuProgramInfo *info,
+                     const MimeGpuPipelineDesc *like);
 static void warm_later(Program *p, const MimeGpuProgramInfo *info,
                        const MimeGpuPipelineDesc *like);
 
@@ -3612,6 +3614,9 @@ static void compile_job(CompileJob *j)
     ok = ok && program_objects(j->p, &r);
     if (r.ok && !ok && !((MimeGpuProgramInfo *)r.info)->log_bytes)
         append_program_error(&r, "the gpu rejected a translated program");
+    bool background = ok && !j->compute && j->background;
+    if (background)
+        warm_now(j->p, (const MimeGpuProgramInfo *)r.info, &j->like);
     /* the info goes to the guest last: a nonzero size tells it the program is done. */
     uint8_t *dst = heap_ptr(j->c, &j->result, j->capacity);
     if (dst && j->capacity >= sizeof(MimeGpuProgramInfo)) {
@@ -3634,7 +3639,7 @@ static void compile_job(CompileJob *j)
         __atomic_store_n(&((MimeGpuProgramInfo *)dst)->size, size, __ATOMIC_RELEASE);
     }
     program_done(j->c);
-    if (ok && !j->compute)
+    if (ok && !j->compute && !background)
         warm_later(j->p, (const MimeGpuProgramInfo *)r.info, &j->like);
     mime_shader_free(&r);
     pthread_mutex_lock(&j->p->lock);
@@ -3789,6 +3794,7 @@ static void program_create(Channel *c, const MimeGpuProgramCreate *pc, bool comp
     j->c = c;
     j->p = p;
     j->compute = compute;
+    j->background = pc->background;
     j->like = c->like;
     j->vs = strndup(data, pc->vertex_bytes);
     j->vs_len = strlen(j->vs);
@@ -4213,8 +4219,8 @@ static bool fit_attribs(MimeGpuPipelineDesc *d, const MimeGpuProgramInfo *info)
   return true;
 }
 
-static void warm_later(Program *p, const MimeGpuProgramInfo *info,
-                       const MimeGpuPipelineDesc *like)
+static bool warm_like(Program *p, const MimeGpuProgramInfo *info,
+                      const MimeGpuPipelineDesc *like)
 {
   p->like = *like;
   if (!like->samples) {
@@ -4222,11 +4228,33 @@ static void warm_later(Program *p, const MimeGpuProgramInfo *info,
     p->like.topology = 3;
     p->like.color[0] = (MimeGpuColorTarget){.format = 70, .write_mask = 15};
   }
-  if (!fit_attribs(&p->like, info)) {
-    __atomic_store_n(&p->grouped, p->draw_module[0] != VK_NULL_HANDLE,
-                     __ATOMIC_RELEASE);
+  if (fit_attribs(&p->like, info))
+    return true;
+  __atomic_store_n(&p->grouped, p->draw_module[0] != VK_NULL_HANDLE,
+                   __ATOMIC_RELEASE);
+  return false;
+}
+
+static void warm_now(Program *p, const MimeGpuProgramInfo *info,
+                     const MimeGpuPipelineDesc *like)
+{
+  if (!warm_like(p, info, like))
     return;
+  for (int grouped = 0; grouped < (p->draw_module[0] ? 2 : 1); grouped++) {
+    VkPipeline pipeline = build_pipeline(p, &p->like, 0, false, false,
+                                         grouped, false);
+    if (pipeline)
+      g_vk.fn.vkDestroyPipeline(g_vk.device, pipeline, nullptr);
   }
+  __atomic_store_n(&p->grouped, p->draw_module[0] != VK_NULL_HANDLE,
+                   __ATOMIC_RELEASE);
+}
+
+static void warm_later(Program *p, const MimeGpuProgramInfo *info,
+                       const MimeGpuPipelineDesc *like)
+{
+  if (!warm_like(p, info, like))
+    return;
 
   pthread_mutex_lock(&g_warm_lock);
   if (g_warmers < g_compilers) {

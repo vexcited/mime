@@ -77,7 +77,7 @@ GLAPI void APIENTRY glClipPlane(GLenum plane, const GLdouble *equation)
         for (int j = 0; j < 4; j++)
             eye[j] = equation[j];
     }
-    f->dirty = TRUE;
+    gl_ff_changed(f, FF_PART_STATE);
 }
 
 GLAPI void APIENTRY glGetClipPlane(GLenum plane, GLdouble *equation)
@@ -91,12 +91,55 @@ GLAPI void APIENTRY glGetClipPlane(GLenum plane, GLdouble *equation)
         equation[i] = ctx->ff.clip_plane[plane - GL_CLIP_PLANE0][i];
 }
 
-BOOL gl_clip_planes_enabled(GlContext *ctx)
+/* a bit for each plane that is on. */
+uint32_t gl_clip_planes(GlContext *ctx)
 {
+    uint32_t planes = 0;
     for (int i = 0; i < FF_CLIP_PLANES; i++)
         if (gl_ff_stored(ctx, GL_CLIP_PLANE0 + (GLenum)i))
-            return TRUE;
+            planes |= 1u << i;
+    return planes;
+}
+
+/* What the hardware tests is alpha as the target stores it: cut off after
+ * four more bits, then rounded. Returns whether the target has such steps,
+ * the reference in them, and the scales for both parts. */
+BOOL gl_alpha_test(const GlContext *ctx, GLfloat test[4])
+{
+  uint32_t bits = 8;
+  switch (ctx->target.color_format[0]) {
+    case 20: case 60: case 110: /* 16 bits. */
+    case 25: case 65: case 115: /* 16 bits, float. */
+    case 55: case 105: case 125: /* 32 bits, float. */
+    case 92: case 93: /* RG11B10F and RGB9E5. */
+      bits = 0;
+      break;
+    case 90: case 94: /* RGB10A2 and BGR10A2. */
+      bits = 10;
+      break;
+  }
+
+  test[0] = ctx->ff.alpha_ref;
+  test[1] = test[2] = test[3] = 0;
+  if (!bits)
     return FALSE;
+
+  uint32_t cut = 16u << bits, levels = (1u << bits) - 1;
+  uint32_t ref = (uint32_t)(test[0] * (GLfloat)cut) * levels;
+  test[0] = (GLfloat)((2 * ref + cut - 1) / (2 * cut));
+  test[1] = (GLfloat)cut;
+  test[2] = (GLfloat)levels / (GLfloat)cut;
+  return TRUE;
+}
+
+/* The plane in the coordinates vertices are given in. */
+void gl_clip_plane(const GlFixed *f, uint32_t i, GLfloat *plane)
+{
+  const GLfloat *mv = f->modelview[f->modelview_depth];
+  const GLdouble *p = f->clip_plane[i];
+  for (int c = 0; c < 4; c++)
+    plane[c] = (GLfloat)(p[0] * mv[c * 4] + p[1] * mv[c * 4 + 1] +
+                         p[2] * mv[c * 4 + 2] + p[3] * mv[c * 4 + 3]);
 }
 
 /* ---------------------------------------------------------------- the logic operation */
@@ -158,7 +201,7 @@ GLAPI void APIENTRY glPolygonStipple(const GLubyte *mask)
     if (!mask && !ctx->pixel_unpack)
         return;
     unpack_mask(ctx, mask, ctx->ff.polygon_stipple);
-    ctx->ff.dirty = TRUE;
+    gl_ff_changed(&ctx->ff, FF_PART_STATE);
 }
 
 GLAPI void APIENTRY glGetPolygonStipple(GLubyte *mask)
@@ -184,14 +227,14 @@ GLAPI void APIENTRY glGetPolygonStipple(GLubyte *mask)
 }
 
 /* the mask as the shader reads it: for each row two numbers of sixteen bits, the bit of a column set when it is drawn. */
-void gl_stipple_pack(const GlContext *ctx, GLfloat (*u)[4])
+void gl_stipple_pack(const GlContext *ctx, GLfloat (*slots)[4])
 {
     for (int row = 0; row < 32; row++) {
         uint32_t bits = 0;
         for (int x = 0; x < 32; x++)
             if ((ctx->ff.polygon_stipple[row * 4 + (x >> 3)] >> (7 - (x & 7))) & 1)
                 bits |= 1u << x;
-        GLfloat *slot = u[FF_U_STIPPLE + row / 2] + (row & 1) * 2;
+        GLfloat *slot = slots[row / 2] + (row & 1) * 2;
         slot[0] = (GLfloat)(bits & 0xFFFF);
         slot[1] = (GLfloat)(bits >> 16);
     }

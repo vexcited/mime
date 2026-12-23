@@ -386,6 +386,7 @@ typedef struct GlProgram {
     uint32_t frag_bindings_len;
     GlMem info;            /* MimeGpuProgramInfo written by the host. */
     BOOL linking, linked, link_status, deleted;
+    BOOL background;       /* done only when its first draw is quick too. */
     BOOL validated, validate_status;
     char *log;
     GlUniform *uniforms, *samplers, *images;
@@ -588,6 +589,11 @@ typedef struct GlRaster {
     GLfloat zoom[2];
 } GlRaster;
 
+/* what a change of state concerns, so a draw only passes on what is new. */
+enum { FF_PART_MATRIX, FF_PART_LIGHT, FF_PART_MATERIAL, FF_PART_STATE, FF_PARTS };
+
+typedef struct GlFfVariant GlFfVariant; /* fixedprogram.c. */
+
 typedef struct GlFixed {
     GLenum matrix_mode;
     GLfloat modelview[FF_MODELVIEW_DEPTH][16];
@@ -638,6 +644,14 @@ typedef struct GlFixed {
     GLfloat uniforms[FF_UNIFORM_SLOTS][4];
     GLfloat constants[4][4];
 
+    /* the programs made for a state each, and the one of the last draw. a version counts the changes of a part. */
+    GlFfVariant **variants, *variant;
+    uint32_t variant_count;
+    uint32_t version[FF_PARTS];
+    uint32_t key_state, key_light;
+    uint64_t state_key, light_key;
+    uint32_t planes; /* the clip planes that are on, as of state_key. */
+
     /* a draw whose vertices are in window coordinates: pixel rectangles and lines that are wide or stippled. raster_op is
        a FF_RASTER value of fixed.h. */
     BOOL window_draw;
@@ -670,6 +684,7 @@ typedef struct GlVertexInput {
     BOOL fixed, provoking_last;
     GlIndexOrder order;
     uint32_t constant_mask; /* with constants: the locations they are for, 0 for all of them. */
+    uint32_t arrays; /* the locations of the fixed function that have a value for each vertex. */
 } GlVertexInput;
 
 /* the display list being compiled, and the one running, see dlist.c. */
@@ -1007,6 +1022,7 @@ static inline BOOL gl_program_ready(GlProgram *p)
   return p->linked && p->link_status;
 }
 
+BOOL gl_program_built(GlProgram *p); /* whether gl_program_ready would return at once. */
 BOOL gl_program_link_sources(GlProgram *p, const char *vs, const char *fs);
 void gl_program_free_internal(GlProgram *p);
 
@@ -1067,7 +1083,19 @@ int gl_ff_get(GlContext *ctx, GLenum pname, GLdouble *v, BOOL *colors);
 void gl_ff_track_color(GlContext *ctx);
 int gl_ff_unused_array(GLenum cap);
 GlProgram *gl_ff_begin_draw(GlContext *ctx, GlVertexInput *in, BOOL immediate, GLenum mode);
-void gl_ff_prepare(GlContext *ctx, GlProgram *p);
+GlProgram *gl_ff_prepare(GlContext *ctx, GlVertexInput *in, GLenum mode);
+
+static inline void gl_ff_changed(GlFixed *f, int part)
+{
+  f->dirty = TRUE;
+  f->version[part]++;
+}
+
+static inline void gl_ff_changed_all(GlFixed *f)
+{
+  for (int i = 0; i < FF_PARTS; i++)
+    gl_ff_changed(f, i);
+}
 BOOL gl_ff_stored(GlContext *ctx, GLenum cap);
 BOOL gl_ff_stored_in(const BOOL *stored, GLenum cap);
 

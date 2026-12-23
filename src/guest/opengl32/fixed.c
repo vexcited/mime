@@ -5,7 +5,7 @@
  */
 #include "fixed.h"
 
-#define DIRTY(ctx) ((ctx)->ff.dirty = TRUE)
+#define CHANGED(ctx, part) gl_ff_changed(&(ctx)->ff, FF_PART_##part)
 
 /* ---------------------------------------------------------------- initial state */
 
@@ -70,7 +70,7 @@ void gl_ff_init(GlContext *ctx)
     f->render_mode = GL_RENDER;
     f->logic_op = GL_COPY;
     memset(f->polygon_stipple, 0xFF, sizeof(f->polygon_stipple));
-    f->dirty = TRUE;
+    gl_ff_changed_all(f);
 }
 
 void gl_ff_destroy(GlContext *ctx)
@@ -86,6 +86,7 @@ void gl_ff_destroy(GlContext *ctx)
         gl_program_free_internal(f->program);
         f->program = nullptr;
     }
+    gl_ff_programs_free(f);
 }
 
 /* ---------------------------------------------------------------- matrices */
@@ -105,18 +106,23 @@ static double root(double x)
     return g;
 }
 
-/* r = a * b. */
-static void multiply(GLfloat *r, const GLfloat *a, const GLfloat *b)
+typedef GLfloat V4 __attribute__((vector_size(16), aligned(4)));
+
+static V4 splat(GLfloat x)
 {
-    GLfloat t[16];
-    for (int c = 0; c < 4; c++)
-        for (int row = 0; row < 4; row++) {
-            GLfloat s = 0;
-            for (int k = 0; k < 4; k++)
-                s += a[k * 4 + row] * b[c * 4 + k];
-            t[c * 4 + row] = s;
-        }
-    memcpy(r, t, sizeof(t));
+  return (V4){x, x, x, x};
+}
+
+/* r = a * b, and r may be one of them. */
+void gl_ff_multiply(GLfloat *r, const GLfloat *a, const GLfloat *b)
+{
+  V4 m[4];
+  memcpy(m, a, sizeof(m));
+  for (int c = 0; c < 16; c += 4) {
+    V4 column = m[0] * splat(b[c]) + m[1] * splat(b[c + 1]) +
+                m[2] * splat(b[c + 2]) + m[3] * splat(b[c + 3]);
+    memcpy(&r[c], &column, sizeof(column));
+  }
 }
 
 static GLint texture_unit(GlContext *ctx)
@@ -143,6 +149,13 @@ static GLfloat *current_matrix(GlContext *ctx, GLint **depth)
     }
 }
 
+/* the matrix mode decides what a change of its matrix concerns. */
+static void matrix_changed(GlContext *ctx)
+{
+  BOOL texture = ctx->ff.matrix_mode == GL_TEXTURE;
+  gl_ff_changed(&ctx->ff, texture ? FF_PART_STATE : FF_PART_MATRIX);
+}
+
 static GLfloat *top(GlContext *ctx)
 {
     GLint *depth;
@@ -163,7 +176,7 @@ GLAPI void APIENTRY glLoadIdentity(void)
 {
     GL_CONTEXT_OR_RETURN();
     memcpy(top(ctx), g_identity, sizeof(g_identity));
-    DIRTY(ctx);
+    matrix_changed(ctx);
 }
 
 GLAPI void APIENTRY glLoadMatrixf(const GLfloat *m)
@@ -172,7 +185,7 @@ GLAPI void APIENTRY glLoadMatrixf(const GLfloat *m)
     if (!m)
         return;
     memcpy(top(ctx), m, 16 * sizeof(GLfloat));
-    DIRTY(ctx);
+    matrix_changed(ctx);
 }
 
 GLAPI void APIENTRY glLoadMatrixd(const GLdouble *m)
@@ -183,14 +196,14 @@ GLAPI void APIENTRY glLoadMatrixd(const GLdouble *m)
     GLfloat *t = top(ctx);
     for (int i = 0; i < 16; i++)
         t[i] = (GLfloat)m[i];
-    DIRTY(ctx);
+    matrix_changed(ctx);
 }
 
 static void multiply_top(GlContext *ctx, const GLfloat *m)
 {
     GLfloat *t = top(ctx);
-    multiply(t, t, m);
-    DIRTY(ctx);
+    gl_ff_multiply(t, t, m);
+    matrix_changed(ctx);
 }
 
 GLAPI void APIENTRY glMultMatrixf(const GLfloat *m)
@@ -224,7 +237,7 @@ GLAPI void APIENTRY glLoadTransposeMatrixf(const GLfloat *m)
     if (!m)
         return;
     transpose(top(ctx), m);
-    DIRTY(ctx);
+    matrix_changed(ctx);
 }
 
 GLAPI void APIENTRY glLoadTransposeMatrixd(const GLdouble *m)
@@ -236,7 +249,7 @@ GLAPI void APIENTRY glLoadTransposeMatrixd(const GLdouble *m)
     for (int i = 0; i < 16; i++)
         f[i] = (GLfloat)m[i];
     transpose(top(ctx), f);
-    DIRTY(ctx);
+    matrix_changed(ctx);
 }
 
 GLAPI void APIENTRY glMultTransposeMatrixf(const GLfloat *m)
@@ -317,18 +330,18 @@ GLAPI void APIENTRY glPopMatrix(void)
         return;
     }
     --*depth;
-    DIRTY(ctx);
+    matrix_changed(ctx);
 }
 
 GLAPI void APIENTRY glTranslatef(GLfloat x, GLfloat y, GLfloat z)
 {
     GL_CONTEXT_OR_RETURN();
-    GLfloat m[16];
-    memcpy(m, g_identity, sizeof(m));
-    m[12] = x;
-    m[13] = y;
-    m[14] = z;
-    multiply_top(ctx, m);
+    V4 m[4];
+    GLfloat *t = top(ctx);
+    memcpy(m, t, sizeof(m));
+    m[3] = m[0] * splat(x) + m[1] * splat(y) + m[2] * splat(z) + m[3];
+    memcpy(&t[12], &m[3], sizeof(m[3]));
+    matrix_changed(ctx);
 }
 
 GLAPI void APIENTRY glTranslated(GLdouble x, GLdouble y, GLdouble z)
@@ -339,12 +352,13 @@ GLAPI void APIENTRY glTranslated(GLdouble x, GLdouble y, GLdouble z)
 GLAPI void APIENTRY glScalef(GLfloat x, GLfloat y, GLfloat z)
 {
     GL_CONTEXT_OR_RETURN();
-    GLfloat m[16];
-    memcpy(m, g_identity, sizeof(m));
-    m[0] = x;
-    m[5] = y;
-    m[10] = z;
-    multiply_top(ctx, m);
+    GLfloat *t = top(ctx);
+    for (int i = 0; i < 4; i++) {
+        t[i] *= x;
+        t[4 + i] *= y;
+        t[8 + i] *= z;
+    }
+    matrix_changed(ctx);
 }
 
 GLAPI void APIENTRY glScaled(GLdouble x, GLdouble y, GLdouble z)
@@ -493,7 +507,7 @@ GLAPI void APIENTRY glShadeModel(GLenum mode)
         return;
     }
     ctx->ff.shade_model = mode;
-    DIRTY(ctx);
+    CHANGED(ctx, STATE);
 }
 
 GLAPI void APIENTRY glAlphaFunc(GLenum func, GLfloat ref)
@@ -505,7 +519,7 @@ GLAPI void APIENTRY glAlphaFunc(GLenum func, GLfloat ref)
     }
     ctx->ff.alpha_func = func;
     ctx->ff.alpha_ref = ref < 0 ? 0 : ref > 1 ? 1 : ref;
-    DIRTY(ctx);
+    CHANGED(ctx, STATE);
 }
 
 /* integers that stand for colors span -1 to 1 over their range. */
@@ -590,7 +604,7 @@ static void tex_env(GlContext *ctx, GLenum target, GLenum pname, const GLfloat *
         gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
-    DIRTY(ctx);
+    CHANGED(ctx, STATE);
 }
 
 GLAPI void APIENTRY glTexEnvf(GLenum target, GLenum pname, GLfloat param)
@@ -708,7 +722,7 @@ static void fog(GlContext *ctx, GLenum pname, const GLfloat *v, BOOL color)
         gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
-    DIRTY(ctx);
+    CHANGED(ctx, STATE);
 }
 
 GLAPI void APIENTRY glFogf(GLenum pname, GLfloat param)
@@ -743,7 +757,7 @@ GLAPI void APIENTRY glFogiv(GLenum pname, const GLint *params)
 /* ---------------------------------------------------------------- lighting */
 
 /* the normal matrix: the inverse transpose of the upper 3x3 of the modelview matrix. */
-static void normal_matrix(const GLfloat *m, GLfloat *n)
+void gl_ff_normal_matrix(const GLfloat *m, GLfloat *n)
 {
     double a = m[0], b = m[4], c = m[8], d = m[1], e = m[5], f = m[9], g = m[2], h = m[6], i = m[10];
     double c00 = e * i - f * h, c01 = f * g - d * i, c02 = d * h - e * g;
@@ -823,10 +837,9 @@ static void light(GlContext *ctx, GLenum light_enum, GLenum pname, const GLfloat
         break;
     }
     case GL_SPOT_DIRECTION: {
-        GLfloat n[9];
-        normal_matrix(f->modelview[f->modelview_depth], n);
+        const GLfloat *m = f->modelview[f->modelview_depth];
         for (int row = 0; row < 3; row++)
-            l->spot_direction[row] = n[row] * v[0] + n[3 + row] * v[1] + n[6 + row] * v[2];
+            l->spot_direction[row] = m[row] * v[0] + m[4 + row] * v[1] + m[8 + row] * v[2];
         break;
     }
     case GL_SPOT_EXPONENT:
@@ -851,7 +864,7 @@ static void light(GlContext *ctx, GLenum light_enum, GLenum pname, const GLfloat
         l->attenuation[pname - GL_CONSTANT_ATTENUATION] = v[0];
         break;
     }
-    DIRTY(ctx);
+    CHANGED(ctx, LIGHT);
 }
 
 GLAPI void APIENTRY glLightf(GLenum l, GLenum pname, GLfloat param)
@@ -969,7 +982,7 @@ static void light_model(GlContext *ctx, GLenum pname, const GLfloat *v, BOOL vec
         gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
-    DIRTY(ctx);
+    gl_ff_changed_all(&ctx->ff);
 }
 
 GLAPI void APIENTRY glLightModelf(GLenum pname, GLfloat param)
@@ -1030,7 +1043,16 @@ static BOOL faces_back(GLenum face)
     return face == GL_BACK || face == GL_FRONT_AND_BACK;
 }
 
-/* a material parameter takes the current color while it is tracked, and keeps it afterwards. */
+/* the parameter of the front material that follows the color. */
+int gl_ff_tracked(const GlFixed *f)
+{
+  return faces_front(f->color_material_face) ? tracked_parameter(f) : 0;
+}
+
+/*
+ * a material parameter takes the current color while it is tracked, and keeps it afterwards. draws are given the color
+ * itself, so this is no change of the material.
+ */
 void gl_ff_track_color(GlContext *ctx)
 {
     GlFixed *f = &ctx->ff;
@@ -1048,7 +1070,7 @@ void gl_ff_track_color(GlContext *ctx)
         if (tracked == 4)
             memcpy(m->specular, f->current[0], 16);
     }
-    DIRTY(ctx);
+    f->dirty = TRUE;
 }
 
 GLAPI void APIENTRY glColorMaterial(GLenum face, GLenum mode)
@@ -1067,7 +1089,7 @@ GLAPI void APIENTRY glColorMaterial(GLenum face, GLenum mode)
     ctx->ff.color_material_mode = mode;
     if (ctx->ff.color_material)
         gl_ff_track_color(ctx);
-    DIRTY(ctx);
+    gl_ff_changed_all(&ctx->ff);
 }
 
 static int material_size(GLenum pname)
@@ -1124,7 +1146,7 @@ static void material(GlContext *ctx, GLenum face, GLenum pname, const GLfloat *v
         if (pname == GL_SHININESS)
             m->shininess = v[0];
     }
-    DIRTY(ctx);
+    CHANGED(ctx, MATERIAL);
 }
 
 GLAPI void APIENTRY glMaterialf(GLenum face, GLenum pname, GLfloat param)
@@ -1349,58 +1371,55 @@ BOOL gl_ff_stored_in(const BOOL *stored, GLenum cap)
     return i >= 0 && stored[i];
 }
 
+/* the switch of a capability of the fixed function pipeline, NULL for any other one. */
+static BOOL *capability(GlContext *ctx, GLenum cap)
+{
+  GlFixed *f = &ctx->ff;
+  GLint unit = texture_unit(ctx);
+  switch (cap) {
+    case GL_TEXTURE_1D:
+      return &f->texture_1d[unit];
+    case GL_TEXTURE_2D:
+      return &f->texture_2d[unit];
+    case GL_TEXTURE_3D:
+      return &f->texture_3d[unit];
+    case GL_LIGHTING:
+      return &f->lighting;
+    case GL_ALPHA_TEST:
+      return &f->alpha_test;
+    case GL_FOG:
+      return &f->fog;
+    case GL_NORMALIZE:
+      return &f->normalize;
+    case GL_RESCALE_NORMAL:
+      return &f->rescale_normal;
+    case GL_COLOR_MATERIAL:
+      return &f->color_material;
+    default:
+      break;
+  }
+  if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + FF_LIGHTS)
+    return &f->lights[cap - GL_LIGHT0].enabled;
+  int i = stored_index(cap);
+  return i < 0 ? nullptr : &f->stored[i];
+}
+
 /* TRUE when cap belongs to the fixed function pipeline, whatever it did. */
 BOOL gl_ff_capability(GlContext *ctx, GLenum cap, BOOL on)
 {
-    GlFixed *f = &ctx->ff;
-    GLint unit = texture_unit(ctx);
-    switch (cap) {
-    case GL_TEXTURE_1D:
-        f->texture_1d[unit] = on;
-        break;
-    case GL_TEXTURE_2D:
-        f->texture_2d[unit] = on;
-        break;
-    case GL_TEXTURE_3D:
-        f->texture_3d[unit] = on;
-        break;
-    case GL_LIGHTING:
-        f->lighting = on;
-        break;
-    case GL_ALPHA_TEST:
-        f->alpha_test = on;
-        break;
-    case GL_FOG:
-        f->fog = on;
-        break;
-    case GL_NORMALIZE:
-        f->normalize = on;
-        break;
-    case GL_RESCALE_NORMAL:
-        f->rescale_normal = on;
-        break;
-    case GL_COLOR_MATERIAL:
-        f->color_material = on;
-        if (on)
-            gl_ff_track_color(ctx);
-        break;
-    default:
-        if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + FF_LIGHTS) {
-            f->lights[cap - GL_LIGHT0].enabled = on;
-            break;
-        }
-        int i = stored_index(cap);
-        if (i < 0)
-            return FALSE;
-        f->stored[i] = on;
-        if (cap == GL_POLYGON_STIPPLE || (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + FF_CLIP_PLANES))
-            DIRTY(ctx);
-        else if (cap == GL_COLOR_LOGIC_OP)
-            ctx->dirty |= DIRTY_PIPELINE;
-        return TRUE;
-    }
-    DIRTY(ctx);
+  BOOL *slot = capability(ctx, cap);
+  if (!slot)
+    return FALSE;
+  if (*slot == on)
     return TRUE;
+
+  *slot = on;
+  if (cap == GL_COLOR_LOGIC_OP)
+    ctx->dirty |= DIRTY_PIPELINE;
+  if (cap == GL_COLOR_MATERIAL && on)
+    gl_ff_track_color(ctx);
+  gl_ff_changed_all(&ctx->ff);
+  return TRUE;
 }
 
 /* client states accepted but doing nothing: edge flags, color indexes, secondary colors, fog coordinates. */
@@ -1857,11 +1876,11 @@ void gl_ff_pack(GlContext *ctx, GLfloat (*u)[4])
     GlFixed *f = &ctx->ff;
     const GLfloat *mv = f->modelview[f->modelview_depth];
     GLfloat mvp[16];
-    multiply(mvp, f->projection[f->projection_depth], mv);
+    gl_ff_multiply(mvp, f->projection[f->projection_depth], mv);
     put_matrix(&u[FF_U_MVP], mvp);
     put_matrix(&u[FF_U_MV], mv);
     GLfloat n[9];
-    normal_matrix(mv, n);
+    gl_ff_normal_matrix(mv, n);
     for (int c = 0; c < 3; c++)
         set4(u[FF_U_NORMAL + c], n[c * 3], n[c * 3 + 1], n[c * 3 + 2], 0);
     put_matrix(&u[FF_U_TEXMAT], f->texture[0][f->texture_depth[0]]);
@@ -1875,7 +1894,7 @@ void gl_ff_pack(GlContext *ctx, GLfloat (*u)[4])
     GLfloat range = f->fog_end - f->fog_start;
     set4(u[FF_U_FOG], f->fog_density, f->fog_start, f->fog_end, range != 0 ? 1 / range : 0);
     memcpy(u[FF_U_FOG_COLOR], f->fog_color, 16);
-    set4(u[FF_U_MISC], gl_point_size(ctx), (GLfloat)tracked_parameter(f), f->local_viewer,
+    set4(u[FF_U_MISC], gl_point_size(ctx), (GLfloat)gl_ff_tracked(f), f->local_viewer,
          f->color_control == GL_SEPARATE_SPECULAR_COLOR);
     memcpy(u[FF_U_MODEL_AMBIENT], f->model_ambient, 16);
     const GlMaterial *mat = &f->material[0];
@@ -1903,14 +1922,13 @@ void gl_ff_pack(GlContext *ctx, GLfloat (*u)[4])
         set4(s[5], (GLfloat)cosine_of_cutoff, cutoff != 180, 0, 0);
         set4(s[6], l->attenuation[0], l->attenuation[1], l->attenuation[2], l->enabled);
     }
-    for (int i = 0; i < FF_CLIP_PLANES; i++) {
-        const GLdouble *p = f->clip_plane[i];
-        if (gl_ff_stored(ctx, GL_CLIP_PLANE0 + (GLenum)i))
-            set4(u[FF_U_CLIP + i], (GLfloat)p[0], (GLfloat)p[1], (GLfloat)p[2], (GLfloat)p[3]);
+    for (uint32_t i = 0; i < FF_CLIP_PLANES; i++) {
+        if (gl_ff_stored(ctx, GL_CLIP_PLANE0 + i))
+            gl_clip_plane(f, i, u[FF_U_CLIP + i]);
         else
             set4(u[FF_U_CLIP + i], 0, 0, 0, 0);
     }
-    gl_stipple_pack(ctx, u);
+    gl_stipple_pack(ctx, &u[FF_U_STIPPLE]);
 }
 
 double gl_ff_root(double x)
