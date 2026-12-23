@@ -48,14 +48,17 @@ static void emit_binding(GlContext *ctx, uint32_t slot,
     size = b->size - binding->offset;
     if (!binding->whole && binding->size < size)
       size = binding->size;
-    mem = gl_mem(&b->mem);
-    mem.offset += binding->offset;
     gl_buffer_gpu_write(b);
+    BOOL device = gl_buffer_device(b);
+    mem = device ? (MimeGpuMem){.cache_id = b->copy} : gl_mem(&b->mem);
+    mem.offset += binding->offset;
+    b->ahead = device;
     b->last_use = gl_batch_fence();
     BOOL commands = b->name == ctx->draw_indirect_buffer ||
                     b->name == ctx->dispatch_indirect_buffer ||
                     b->name == ctx->parameter_buffer;
-    if (local && (size >= (64u << 10) || commands) && !b->mapped &&
+    if (local && !device &&
+        (size >= (64u << 10) || commands) && !b->mapped &&
         !(b->storage_flags & GL_MAP_PERSISTENT_BIT)) {
       staging = commands ? MIME_GPU_STORAGE_COMMANDS : MIME_GPU_STORAGE_LOCAL;
       b->staged = GlDev.resolved + 1;
@@ -64,7 +67,8 @@ static void emit_binding(GlContext *ctx, uint32_t slot,
 
   MimeGpuSetStorageBuffer *last = &GlDev.storage[slot];
   if (last->mem.block == mem.block && last->mem.offset == mem.offset &&
-      last->size == size && last->staging == staging)
+      last->mem.cache_id == mem.cache_id && last->size == size &&
+      last->staging == staging)
     return;
 
   MimeGpuSetStorageBuffer *c = gl_emit(MIME_GPU_SET_STORAGE_BUFFER,
@@ -213,9 +217,7 @@ static void dispatch(GlContext *ctx, GLuint x, GLuint y, GLuint z,
     MimeGpuDispatchIndirect *d =
       gl_emit(MIME_GPU_DISPATCH_INDIRECT, sizeof(*d));
     d->base.program = p->id;
-    d->groups = gl_mem(&commands->mem);
-    d->groups.offset += offset;
-    commands->last_use = gl_batch_fence();
+    d->groups = gl_draw_source(commands, offset);
   }
   else {
     MimeGpuDispatch *d = gl_emit(MIME_GPU_DISPATCH, sizeof(*d));

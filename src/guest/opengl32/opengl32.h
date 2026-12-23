@@ -179,6 +179,11 @@ typedef struct GlBuffer {
     uint64_t staged, stage_fence;
     BOOL gpu_write;
     BOOL geometry_source; /* a draw has read vertices or indices from it. */
+    /* the copy is where shaders write, ahead of the memory once they did. */
+    BOOL device, ahead;
+    BOOL pinned; /* bound where only the memory works. */
+    uint64_t stored; /* the last batch to bind it as storage. */
+    uint32_t stores; /* such batches since the program last replaced it. */
 } GlBuffer;
 
 void gl_buffer_copy(GlBuffer *b, uint64_t fence);
@@ -186,14 +191,17 @@ void gl_buffer_drop(GlBuffer *b);
 void gl_buffer_track(GlBuffer *b, uint64_t fence);
 void gl_buffer_note(GlBuffer *b, uint64_t start, uint64_t end);
 void gl_buffer_send_held(GlBuffer *b);
+BOOL gl_buffer_device(GlBuffer *b);
+MimeGpuMem gl_draw_source(GlBuffer *b, uint64_t offset);
 
 /* Another context can replace the storage without drawing anything. */
 static inline void gl_buffer_changed(GlBuffer *b)
 {
-  if (!b->geometry_source)
-    return;
+  b->stores = 0;
   if (b->copy)
     gl_buffer_drop(b);
+  if (!b->geometry_source)
+    return;
   b->batches = 0;
   __atomic_store_n(&GlDev.vertex_fence, 0, __ATOMIC_RELEASE);
 }
@@ -204,6 +212,13 @@ static inline void gl_buffer_gpu_write(GlBuffer *b)
     b->gpu_write = TRUE;
     gl_buffer_changed(b);
   }
+}
+
+static inline void gl_buffer_pin(GlBuffer *b)
+{
+  b->pinned = TRUE;
+  if (b->device)
+    gl_buffer_changed(b);
 }
 
 static inline BOOL gl_buffer_staged(const GlBuffer *b)

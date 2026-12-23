@@ -225,6 +225,8 @@ static BOOL bind_to(GlContext *ctx, GlXfb *x, GLuint index, GLuint buffer, GLint
         if (!gl_buffer(ctx, buffer))
             return FALSE;
     }
+    if (buffer)
+        gl_buffer_pin(gl_buffer(ctx, buffer));
     x->buffer[index] = buffer;
     x->offset[index] = buffer ? offset : 0;
     x->size[index] = buffer ? size : 0;
@@ -368,6 +370,8 @@ void gl_xfb_prepare(GlContext *ctx)
             continue;
         b->last_use = gl_batch_fence();
         gl_buffer_gpu_write(b);
+        if (!b->pinned)
+            gl_buffer_pin(b);
         mem[i] = gl_mem(&b->mem);
         mem[i].offset += (uint64_t)x->offset[i];
         size[i] = x->size[i] ? (uint64_t)x->size[i] : b->size - (uint64_t)x->offset[i];

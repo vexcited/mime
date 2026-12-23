@@ -94,6 +94,8 @@ BOOL gl_texbuffer_ready(GlContext *ctx, GlTexture *t)
     uint64_t offset, size = range_of(t, b, &offset);
     if (!size)
         return FALSE;
+    if (!b->pinned)
+        gl_buffer_pin(b);
     GlMem mem = b->mem;
     mem.offset += offset;
     if (!t->id || t->tb.host.block != mem.block || t->tb.host.offset != mem.offset || t->tb.host.size != size ||
@@ -164,6 +166,7 @@ static void attach(GlContext *ctx, GlTexture *t, GLenum internal, GLuint buffer,
         gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
+    gl_buffer_pin(b);
     t->tb.buffer = buffer;
     t->tb.format = internal;
     t->tb.mtl = mtl;

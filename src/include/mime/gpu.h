@@ -153,6 +153,7 @@ enum {
     MIME_GPU_CACHE_GEOMETRY,       /* MimeGpuBufferRange to copy as cache_id */
     MIME_GPU_UPDATE_GEOMETRY,      /* MimeGpuBufferCopy to such a copy */
     MIME_GPU_DROP_GEOMETRY,        /* MimeGpuObject */
+    MIME_GPU_CACHE_STORAGE,        /* CACHE_GEOMETRY for what shaders write. */
 };
 
 #define MIME_GPU_FEATURE_GEOMETRY_CACHE (1ull << 41)

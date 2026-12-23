@@ -648,6 +648,8 @@ static BOOL pixel_copy(const PixelData *data, uint32_t texel, uint32_t row,
       data->image * depth > b->size - offset)
     return FALSE;
 
+  if (b->ahead)
+    gl_buffer_resolve(b, FALSE);
   b->last_use = gl_batch_fence();
   *mem = gl_mem(&b->mem);
   mem->offset += offset;

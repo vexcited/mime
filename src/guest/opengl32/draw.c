@@ -1320,6 +1320,8 @@ static BOOL emit_blocks(GlContext *ctx, GlProgram *p)
       return FALSE;
     }
 
+    if (buffer->ahead)
+      gl_buffer_resolve(buffer, FALSE);
     buffer->last_use = gl_batch_fence();
     MimeGpuMem mem = gl_mem(&buffer->mem);
     mem.offset += binding->offset;
@@ -1833,10 +1835,11 @@ static BOOL upload_draws(GlMem *mem, const DrawList *list, uint32_t n,
   return TRUE;
 }
 
-static MimeGpuMem draw_source(GlBuffer *b, uint64_t offset)
+MimeGpuMem gl_draw_source(GlBuffer *b, uint64_t offset)
 {
   b->last_use = gl_batch_fence();
-  MimeGpuMem mem = gl_mem(&b->mem);
+  MimeGpuMem mem = b->device ? (MimeGpuMem){.cache_id = b->copy} :
+                               gl_mem(&b->mem);
   mem.offset += offset;
   return mem;
 }
@@ -1932,7 +1935,7 @@ static BOOL draw_list(GlContext *ctx, GLenum mode, GLenum type, GLsizei n,
   d->count = n;
   d->stride = stride;
   d->local = local;
-  d->commands = list->commands ? draw_source(list->commands, list->offset)
+  d->commands = list->commands ? gl_draw_source(list->commands, list->offset)
                                : gl_mem(&upload);
   if (eb) {
     d->indices = mem;
@@ -1941,7 +1944,7 @@ static BOOL draw_list(GlContext *ctx, GLenum mode, GLenum type, GLsizei n,
   }
   if (list->parameter) {
     d->counted = TRUE;
-    d->parameter = draw_source(list->parameter, list->parameter_offset);
+    d->parameter = gl_draw_source(list->parameter, list->parameter_offset);
   }
 
 done:
