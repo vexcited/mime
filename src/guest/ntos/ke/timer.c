@@ -731,6 +731,8 @@ void KiClockInterrupt(PKTRAP_FRAME frame)
 #endif
         }
         cur->Quantum -= (LONG)elapsed;
+        if (KiFasterProcessorIdle(prcb))
+            prcb->DispatchPending = TRUE;
         if (cur->Quantum <= 0) {
             cur->Quantum = 0;
             /* A pinned waiter may need us to move to an idle CPU. */

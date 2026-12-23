@@ -901,6 +901,8 @@ void KiCanonicalizeSleepingStacks(void);
 void KiStartProcessors(void);
 void KiSecondaryStartup(void);
 void KiRequestDispatch(ULONG processor);
+BOOLEAN KiFasterProcessorIdle(PKPRCB prcb);
+void KiPullFromSlower(PKPRCB prcb);
 /* interrupts a processor, once the kernel lock is let go when this one holds it: it would only wait for it. */
 void KiSendIpi(ULONG processor);
 void KiInitializeScheduler(void);

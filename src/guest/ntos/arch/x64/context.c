@@ -642,6 +642,8 @@ void KiIdleWait(void)
             break;
     }
     __asm__ volatile("cli" ::: "memory");
+    if (!idle_work(pcr, prcb))
+        KiPullFromSlower(prcb);
     /*
      * the monitor is armed before the flags are read, so a write between the two ends the mwaitx at once. a
      * pending interrupt ends it too, masked as it is, and is taken in the window after.
