@@ -1518,12 +1518,12 @@ static BOOL needs_conversion(GLenum mode, GlIndexOrder order)
     case GL_TRIANGLE_FAN:
     case GL_POLYGON:
     case GL_QUADS:
+    case GL_QUAD_STRIP:
       return TRUE;
     case GL_LINES:
     case GL_LINE_STRIP:
     case GL_TRIANGLES:
     case GL_TRIANGLE_STRIP:
-    case GL_QUAD_STRIP:
       return order != INDEX_KEEP;
     default:
       return FALSE;
@@ -1690,16 +1690,17 @@ FORCEINLINE GlProgram *begin_draw(GlContext *ctx, GlVertexInput *in,
       return nullptr;
   }
   /* Quads need one provoking vertex for both triangles. Polygons
-   * always take the first vertex. Other draws can use native selection. */
-  in->provoking_last = FALSE;
+   * always take the first vertex. Other draws can use native selection,
+   * also when nothing is flat: it moves the depth of a pixel by a bit, and
+   * a pass over the same surface can be flat. */
+  BOOL last = ctx->provoking_vertex == GL_LAST_VERTEX_CONVENTION;
+  BOOL quad = mode == GL_QUADS || mode == GL_QUAD_STRIP;
+  in->provoking_last = last && !quad && mode != GL_POLYGON &&
+                       gl_host_has(MIME_GPU_FEATURE_PROVOKING_LAST);
   in->order = INDEX_KEEP;
   BOOL flat = in->fixed ? ctx->ff.shade_model == GL_FLAT : p->flat_inputs;
-  if (flat && mode != GL_POLYGON) {
-    BOOL last = ctx->provoking_vertex == GL_LAST_VERTEX_CONVENTION;
-    BOOL quad = mode == GL_QUADS || mode == GL_QUAD_STRIP;
-    if (last && !quad && gl_host_has(MIME_GPU_FEATURE_PROVOKING_LAST))
-      in->provoking_last = TRUE;
-    else if (!p->stage.control_vertices && !p->stage.geometry_vertices) {
+  if (flat && mode != GL_POLYGON && !in->provoking_last) {
+    if (!p->stage.control_vertices && !p->stage.geometry_vertices) {
       if (last)
         in->order = INDEX_LAST;
       else if (mode == GL_TRIANGLE_FAN || mode == GL_QUAD_STRIP)
