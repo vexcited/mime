@@ -393,16 +393,33 @@ static BOOL rename(GlBuffer *b, uint64_t size, uint64_t keep)
 static BOOL can_copy(const GlBuffer *b)
 {
   return b->geometry_source && !b->gpu_write && b->size >= 4096 &&
-         !(b->storage_flags & GL_MAP_PERSISTENT_BIT) &&
-         (GlDev.features & MIME_GPU_FEATURE_GEOMETRY_CACHE);
+         !(b->storage_flags & GL_MAP_PERSISTENT_BIT);
 }
 
-static void emit_cache(GlBuffer *b, uint32_t op)
+uint32_t gl_geometry_copy(const GlMem *mem, uint64_t size, uint32_t op)
 {
+  if (!(GlDev.features & MIME_GPU_FEATURE_GEOMETRY_CACHE))
+    return 0;
+  uint32_t id = gl_new_id(ID_GEOMETRY);
+  if (id >= MIME_GPU_MAX_COPIES) {
+    gl_free_id(ID_GEOMETRY, id);
+    return 0;
+  }
   MimeGpuBufferRange *c = gl_emit(op, sizeof(*c));
-  c->mem = gl_mem(&b->mem);
-  c->mem.cache_id = b->copy;
-  c->size = b->size;
+  c->mem = gl_mem(mem);
+  c->mem.cache_id = id;
+  c->size = size;
+  return id;
+}
+
+void gl_geometry_drop(uint32_t *copy)
+{
+  if (!*copy)
+    return;
+  MimeGpuObject *o = gl_emit(MIME_GPU_DROP_GEOMETRY, sizeof(*o));
+  o->id = *copy;
+  gl_free_id(ID_GEOMETRY, *copy);
+  *copy = 0;
 }
 
 /* The device lock is held. */
@@ -410,14 +427,10 @@ void gl_buffer_copy(GlBuffer *b, uint64_t fence)
 {
   if (!can_copy(b) || b->mapped)
     return;
-  uint32_t id = gl_new_id(ID_GEOMETRY);
-  if (id >= MIME_GPU_MAX_COPIES) {
-    gl_free_id(ID_GEOMETRY, id);
+  b->copy = gl_geometry_copy(&b->mem, b->size, MIME_GPU_CACHE_GEOMETRY);
+  if (!b->copy)
     return;
-  }
-  b->copy = id;
   b->patched = FALSE;
-  emit_cache(b, MIME_GPU_CACHE_GEOMETRY);
   b->last_use = fence;
 }
 
@@ -439,18 +452,14 @@ BOOL gl_buffer_device(GlBuffer *b)
   }
   if (b->stores <= 2)
     return FALSE;
-  uint32_t id = gl_new_id(ID_GEOMETRY);
-  if (id >= MIME_GPU_MAX_COPIES) {
-    gl_free_id(ID_GEOMETRY, id);
-    return FALSE;
-  }
 
   gl_buffer_resolve(b, FALSE);
   gl_buffer_drop(b);
-  b->copy = id;
+  b->copy = gl_geometry_copy(&b->mem, b->size, MIME_GPU_CACHE_STORAGE);
+  if (!b->copy)
+    return FALSE;
   b->device = b->patched = TRUE;
   b->mixed = 0;
-  emit_cache(b, MIME_GPU_CACHE_STORAGE);
   b->last_use = fence;
   __atomic_store_n(&GlDev.vertex_fence, 0, __ATOMIC_RELEASE);
   return TRUE;
@@ -475,10 +484,7 @@ void gl_buffer_drop(GlBuffer *b)
       gl_buffer_resolve(b, FALSE);
     b->device = FALSE;
     forget_held(b);
-    MimeGpuObject *o = gl_emit(MIME_GPU_DROP_GEOMETRY, sizeof(*o));
-    o->id = b->copy;
-    gl_free_id(ID_GEOMETRY, b->copy);
-    b->copy = 0;
+    gl_geometry_drop(&b->copy);
   }
   gl_device_unlock();
 }

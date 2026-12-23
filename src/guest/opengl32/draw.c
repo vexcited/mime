@@ -1560,16 +1560,11 @@ static uint64_t converted_count(GLenum mode, BOOL last, uint64_t count,
 }
 
 /* Put the provoking vertex first without changing the winding. */
-static BOOL convert_primitive(GLenum mode, GlIndexOrder order,
-                              const void *indices, GLenum type,
-                              uint32_t first, uint32_t count, GlMem *out,
-                              uint32_t *out_count, uint32_t *primitive)
+static uint32_t convert_indices(uint32_t *d, GLenum mode, GlIndexOrder order,
+                                const void *indices, GLenum type,
+                                uint32_t first, uint32_t count)
 {
   BOOL last = order == INDEX_LAST;
-  uint64_t n = converted_count(mode, last, count, primitive);
-  if (!n || n > UINT32_MAX || !gl_stream_alloc(n * 4, 16, out))
-    return FALSE;
-  uint32_t *d = (uint32_t *)out->ptr;
 #define IDX(i) (indices ? read_index(indices, type, (i)) : first + (i))
   uint32_t k = 0;
   switch (mode) {
@@ -1647,7 +1642,19 @@ static BOOL convert_primitive(GLenum mode, GlIndexOrder order,
     }
   }
 #undef IDX
-  *out_count = k;
+  return k;
+}
+
+static BOOL convert_primitive(GLenum mode, GlIndexOrder order,
+                              const void *indices, GLenum type,
+                              uint32_t first, uint32_t count, GlMem *out,
+                              uint32_t *out_count, uint32_t *primitive)
+{
+  uint64_t n = converted_count(mode, order == INDEX_LAST, count, primitive);
+  if (!n || n > UINT32_MAX || !gl_stream_alloc(n * 4, 16, out))
+    return FALSE;
+  *out_count = convert_indices((uint32_t *)out->ptr, mode, order, indices,
+                               type, first, count);
   return TRUE;
 }
 
@@ -2501,12 +2508,68 @@ static uint32_t remap_stored(GlContext *ctx, GlProgram *p, Source *src)
     return mask;
 }
 
+/* A list never changes, so what a second batch draws moves to video memory. */
+static MimeGpuMem list_memory(GlDlMem *m, BOOL settled)
+{
+  if (settled && !m->copy)
+    m->copy = gl_geometry_copy(&m->mem, m->mem.size, MIME_GPU_CACHE_GEOMETRY);
+  return m->copy ? (MimeGpuMem){.cache_id = m->copy} : gl_mem(&m->mem);
+}
+
+static BOOL batch_indexed(const GlDlBatch *b, GlIndexOrder order)
+{
+  return b->order || b->parts > 1 || needs_conversion(b->mode, order);
+}
+
+/* The indices of a batch in an order, made for the first draw with it. */
+static BOOL batch_indices(GlDlBatch *b, GlIndexOrder order)
+{
+  if (b->idx[order].mem.size)
+    return TRUE;
+
+  BOOL last = order == INDEX_LAST;
+  BOOL convert = needs_conversion(b->mode, order);
+  uint32_t primitive = mtl_primitive(b->mode);
+  uint32_t parts = b->parts > 1 ? b->parts : 1;
+  uint64_t n = 0;
+  for (uint32_t i = 0, start = 0; i < parts; i++) {
+    uint32_t end = parts > 1 ? b->ends[i] : b->count;
+    n += convert ? converted_count(b->mode, last, end - start, &primitive) :
+                   end - start;
+    start = end;
+  }
+  BOOL strips = primitive == 2 || primitive == 4;
+  if (strips)
+    n += parts - 1;
+  if (!n || !gl_heap_alloc(n * 4, &b->idx[order].mem))
+    return FALSE;
+
+  uint32_t *d = (uint32_t *)b->idx[order].mem.ptr;
+  uint32_t k = 0;
+  for (uint32_t i = 0, start = 0; i < parts; i++) {
+    uint32_t end = parts > 1 ? b->ends[i] : b->count;
+    if (i && strips)
+      d[k++] = UINT32_MAX;
+    if (convert)
+      k += convert_indices(d + k, b->mode, order,
+                           b->order ? b->order + start : nullptr,
+                           GL_UNSIGNED_INT, start, end - start);
+    else
+      for (uint32_t v = start; v < end; v++)
+        d[k++] = b->order ? b->order[v] : v;
+    start = end;
+  }
+  b->idx_count[order] = k;
+  b->idx_prim[order] = primitive;
+  return TRUE;
+}
+
 /*
  * the draw of count vertices that are in memory the gpu reads: stride bytes apart, the position first and the color, normal
  * and texture coordinate at the offsets in at when they are stored, else the three vectors of constants. a batch of a display
  * list keeps the indices it needs for its primitives.
  */
-static void draw_stored(GlContext *ctx, GlProgram *p, GlVertexInput *in, GLenum mode, uint32_t count, const GlMem *mem,
+static void draw_stored(GlContext *ctx, GlProgram *p, GlVertexInput *in, GLenum mode, uint32_t count, MimeGpuMem mem,
                         BOOL copied, uint32_t stride, const uint32_t at[4], const GlMem *constants, GlDlBatch *batch)
 {
     Source src[MIME_GPU_MAX_ATTRIBS];
@@ -2520,7 +2583,7 @@ static void draw_stored(GlContext *ctx, GlProgram *p, GlVertexInput *in, GLenum 
             continue;
         }
         src[l].copied = copied;
-        src[l].mem = gl_mem(mem);
+        src[l].mem = mem;
         src[l].mem.offset += at[l];
         src[l].stride = stride;
     }
@@ -2528,38 +2591,27 @@ static void draw_stored(GlContext *ctx, GlProgram *p, GlVertexInput *in, GLenum 
     in->mask = p->cg_attribs ? remap_stored(ctx, p, src) : 0xf;
     if (!prepare(ctx, p, in, src))
         return;
-    if (needs_conversion(mode, in->order)) {
-        GlMem idx = {};
-        uint32_t n = 0, prim = 0;
-        BOOL ok;
+    if (batch ? batch_indexed(batch, in->order) : needs_conversion(mode, in->order)) {
+        MimeGpuMem indices;
+        uint32_t n, prim;
         if (batch) {
-            GlIndexOrder slot = in->order;
-            if (!batch->idx[slot].size) {
-                GlMem temporary;
-                if (convert_primitive(mode, slot, nullptr, 0, 0, count,
-                                      &temporary, &n, &prim) &&
-                    gl_heap_alloc((uint64_t)n * 4, &batch->idx[slot])) {
-                    memcpy(batch->idx[slot].ptr, temporary.ptr, (size_t)n * 4);
-                    batch->idx_count[slot] = n;
-                    batch->idx_prim[slot] = prim;
-                }
-            }
-            ok = batch->idx[slot].size != 0;
-            idx = batch->idx[slot];
-            n = batch->idx_count[slot];
-            prim = batch->idx_prim[slot];
+            if (!batch_indices(batch, in->order))
+                return;
+            indices = list_memory(&batch->idx[in->order], batch->settled);
+            n = batch->idx_count[in->order];
+            prim = batch->idx_prim[in->order];
         } else {
-            ok = convert_primitive(mode, in->order, nullptr, 0, 0, count,
-                                   &idx, &n, &prim);
+            GlMem idx;
+            if (!convert_primitive(mode, in->order, nullptr, 0, 0, count, &idx, &n, &prim))
+                return;
+            indices = gl_mem(&idx);
         }
-        if (ok) {
-            MimeGpuDrawIndexed *d = gl_emit(MIME_GPU_DRAW_INDEXED, sizeof(MimeGpuDrawIndexed));
-            d->primitive = prim;
-            d->count = n;
-            d->index_type = 1;
-            d->instances = 1;
-            d->indices = gl_mem(&idx);
-        }
+        MimeGpuDrawIndexed *d = gl_emit(MIME_GPU_DRAW_INDEXED, sizeof(MimeGpuDrawIndexed));
+        d->primitive = prim;
+        d->count = n;
+        d->index_type = 1;
+        d->instances = 1;
+        d->indices = indices;
     } else {
         MimeGpuDraw *d = gl_emit(MIME_GPU_DRAW, sizeof(MimeGpuDraw));
         d->primitive = mtl_primitive(mode);
@@ -2659,7 +2711,7 @@ void gl_draw_vertices(GlContext *ctx, GLenum mode, const GlFfVertex *vertices, u
     memcpy(constants.ptr + 16, vertices[0].normal, 16);
     memcpy(constants.ptr + 32, vertices[0].texcoord, 16);
     const uint32_t at[4] = {0, color, normal, texcoord};
-    draw_stored(ctx, p, &in, mode, count, &mem, TRUE, stride, at, &constants, nullptr);
+    draw_stored(ctx, p, &in, mode, count, gl_mem(&mem), TRUE, stride, at, &constants, nullptr);
     if (heap)
         gl_heap_free(&mem, gl_batch_fence());
     gl_device_unlock();
@@ -2667,13 +2719,23 @@ void gl_draw_vertices(GlContext *ctx, GLenum mode, const GlFfVertex *vertices, u
 
 /* ---------------------------------------------------------------- display list batches */
 
+static void batch_memory_free(GlDlMem *m, uint64_t fence)
+{
+  gl_geometry_drop(&m->copy);
+  gl_heap_free(&m->mem, fence);
+}
+
 void gl_batch_free(GlDlBatch *b)
 {
     if (!b)
         return;
-    gl_heap_free(&b->vb, b->last_use);
+    gl_device_lock();
+    batch_memory_free(&b->vb, b->last_use);
     for (unsigned i = 0; i < INDEX_ORDERS; i++)
-      gl_heap_free(&b->idx[i], b->last_use);
+      batch_memory_free(&b->idx[i], b->last_use);
+    gl_device_unlock();
+    gl_free(b->order);
+    gl_free(b->ends);
     gl_free(b->cpu);
     gl_free(b);
 }
@@ -2691,7 +2753,7 @@ static GlFfVertex *batch_vertices(GlContext *ctx, const GlDlBatch *b, uint32_t *
             *d = b->cpu[i];
             continue;
         }
-        const uint8_t *s = b->vb.ptr + (uint64_t)i * b->stride;
+        const uint8_t *s = b->vb.mem.ptr + (uint64_t)(b->order ? b->order[i] : i) * b->stride;
         memcpy(d->position, s, 16);
         for (int a = 0; a < 3; a++) {
             GLfloat *to = a == 0 ? d->color : a == 1 ? d->normal : d->texcoord;
@@ -2715,7 +2777,7 @@ static GlFfVertex *batch_vertices(GlContext *ctx, const GlDlBatch *b, uint32_t *
 /* one fixed function draw of a batch of a display list. */
 void gl_draw_batch(GlContext *ctx, GlDlBatch *b)
 {
-    uint32_t count = gl_whole_primitives(b->mode, b->count);
+    uint32_t count = b->count;
     if (!count)
         return;
     if (b->cpu || b->mixed || gl_lines_wanted(ctx, b->mode)) {
@@ -2723,10 +2785,16 @@ void gl_draw_batch(GlContext *ctx, GlDlBatch *b)
         GlFfVertex *v = batch_vertices(ctx, b, &varying);
         if (!v)
             return;
-        if (gl_lines_wanted(ctx, b->mode))
-            gl_lines_draw(ctx, b->mode, v, count);
-        else
-            gl_draw_vertices(ctx, b->mode, v, count, varying);
+        BOOL lines = gl_lines_wanted(ctx, b->mode);
+        uint32_t parts = b->parts > 1 ? b->parts : 1;
+        for (uint32_t i = 0, start = 0; i < parts; i++) {
+            uint32_t end = parts > 1 ? b->ends[i] : count;
+            if (lines)
+                gl_lines_draw(ctx, b->mode, v + start, end - start);
+            else
+                gl_draw_vertices(ctx, b->mode, v + start, end - start, varying);
+            start = end;
+        }
         gl_free(v);
         return;
     }
@@ -2745,7 +2813,9 @@ void gl_draw_batch(GlContext *ctx, GlDlBatch *b)
     for (int a = 0; a < 3; a++)
         memcpy(constants.ptr + 16 * a, (b->dep >> a) & 1 ? ctx->ff.current[a] : b->constant[a], 16);
     const uint32_t at[4] = {0, b->offset[0], b->offset[1], b->offset[2]};
-    draw_stored(ctx, p, &in, b->mode, count, &b->vb, FALSE, b->stride, at, &constants, b);
-    b->last_use = gl_batch_fence();
+    uint64_t fence = gl_batch_fence();
+    b->settled |= b->last_use && b->last_use != fence;
+    b->last_use = fence;
+    draw_stored(ctx, p, &in, b->mode, count, list_memory(&b->vb, b->settled), FALSE, b->stride, at, &constants, b);
     gl_device_unlock();
 }

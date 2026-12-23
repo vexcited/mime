@@ -27,6 +27,15 @@ struct GlDlBuilder {
     GLenum begin_mode;
     GlFfVertex *vertices;
     uint32_t vertex_count, vertex_cap;
+    uint32_t first; /* the first vertex of the last glBegin. */
+
+    /* where each glBegin of a kind whose vertices depend on each other ends. */
+    uint32_t *ends;
+    uint32_t end_count, end_cap;
+
+    /* a table of the vertices of a batch, to store equal ones once. */
+    uint32_t *slots, *kept;
+    uint32_t slot_cap, kept_cap;
 
     /* what the list knows of the current color, normal and texture coordinate: known has a bit for each one it set, and
        unknown counts the vertices of the batch that were made before it did. */
@@ -171,6 +180,9 @@ static void builder_free(GlDlBuilder *b)
     gl_free(b->batches);
     gl_free(b->ops);
     gl_free(b->vertices);
+    gl_free(b->ends);
+    gl_free(b->slots);
+    gl_free(b->kept);
     gl_free(b);
 }
 
@@ -430,6 +442,83 @@ static BOOL attribute_differs(const GlFfVertex *v, uint32_t count, int a)
     return FALSE;
 }
 
+static uint32_t vertex_hash(const GlFfVertex *v, uint32_t varying)
+{
+  uint64_t h = 0;
+  const GLfloat *parts[] = {v->position, v->color, v->normal, v->texcoord};
+  for (int a = 0; a < 4; a++) {
+    if (a && !((varying >> (a - 1)) & 1))
+      continue;
+    uint64_t w[2];
+    memcpy(w, parts[a], 16);
+    h = (h ^ w[0]) * 0x9E3779B97F4A7C15ull;
+    h = (h ^ (h >> 29) ^ w[1]) * 0xD6E8FEB86659FD93ull;
+    h ^= h >> 32;
+  }
+  return (uint32_t)h;
+}
+
+static BOOL same_vertex(const GlFfVertex *v, const GlFfVertex *w,
+                        uint32_t varying)
+{
+  return !memcmp(v->position, w->position, 16) &&
+         (!(varying & 1) || !memcmp(v->color, w->color, 16)) &&
+         (!(varying & 2) || !memcmp(v->normal, w->normal, 16)) &&
+         (!(varying & 4) || !memcmp(v->texcoord, w->texcoord, 16));
+}
+
+static BOOL table_room(uint32_t **table, uint32_t *cap, uint32_t count)
+{
+  if (*cap >= count)
+    return TRUE;
+  uint32_t *grown = gl_alloc((SIZE_T)count * sizeof(uint32_t));
+  if (!grown)
+    return FALSE;
+  gl_free(*table);
+  *table = grown;
+  *cap = count;
+  return TRUE;
+}
+
+/* Gives where each vertex is when equal ones are stored once, and which ones
+ * are kept. NULL when that saves little. */
+static uint32_t *join_vertices(GlDlBuilder *b, const GlFfVertex *v,
+                               uint32_t count, uint32_t varying,
+                               uint32_t *kept)
+{
+  if (count < 12)
+    return nullptr;
+  uint32_t cap = 32;
+  while (cap < count * 2)
+    cap *= 2;
+  uint32_t *order = gl_alloc((SIZE_T)count * sizeof(uint32_t));
+  if (!order || !table_room(&b->slots, &b->slot_cap, cap) ||
+      !table_room(&b->kept, &b->kept_cap, count)) {
+    gl_free(order);
+    return nullptr;
+  }
+
+  memset(b->slots, 0, (SIZE_T)cap * sizeof(uint32_t));
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    uint32_t at = vertex_hash(&v[i], varying) & (cap - 1);
+    while (b->slots[at] &&
+           !same_vertex(&v[i], &v[b->kept[b->slots[at] - 1]], varying))
+      at = (at + 1) & (cap - 1);
+    if (!b->slots[at]) {
+      b->kept[n] = i;
+      b->slots[at] = ++n;
+    }
+    order[i] = b->slots[at] - 1;
+  }
+  if (n > count - count / 4) {
+    gl_free(order);
+    return nullptr;
+  }
+  *kept = n;
+  return order;
+}
+
 static BOOL builder_add_batch(GlDlBuilder *b, GlDlBatch *batch)
 {
     if (b->batch_count == b->batch_cap) {
@@ -472,7 +561,8 @@ static GlDlBatch *make_batch(GlDlBuilder *b, uint32_t first, uint32_t count, BOO
     }
     if (!count)
         return batch;
-    if (batch->mixed) {
+    /* a strip or a fan too large for a block is drawn from the cpu's copy. */
+    if (batch->mixed || count > MAX_WHOLE_VERTICES) {
         batch->cpu = gl_alloc((SIZE_T)count * sizeof(GlFfVertex));
         if (!batch->cpu) {
             gl_free(batch);
@@ -496,7 +586,9 @@ static GlDlBatch *make_batch(GlDlBuilder *b, uint32_t first, uint32_t count, BOO
         }
     }
     batch->stride = stride;
-    if (!gl_heap_alloc((uint64_t)count * stride, &batch->vb)) {
+    uint32_t stored = count;
+    batch->order = join_vertices(b, v, count, batch->varying, &stored);
+    if (!gl_heap_alloc((uint64_t)stored * stride, &batch->vb.mem)) {
         /* the buffer is not there: the vertices stay where the cpu has them. */
         batch->cpu = gl_alloc((SIZE_T)count * sizeof(GlFfVertex));
         if (!batch->cpu) {
@@ -506,15 +598,16 @@ static GlDlBatch *make_batch(GlDlBuilder *b, uint32_t first, uint32_t count, BOO
         memcpy(batch->cpu, v, (SIZE_T)count * sizeof(GlFfVertex));
         return batch;
     }
-    for (uint32_t i = 0; i < count; i++) {
-        uint8_t *d = batch->vb.ptr + (uint64_t)i * stride;
-        memcpy(d, v[i].position, 16);
+    for (uint32_t i = 0; i < stored; i++) {
+        uint8_t *d = batch->vb.mem.ptr + (uint64_t)i * stride;
+        const GlFfVertex *from = &v[batch->order ? b->kept[i] : i];
+        memcpy(d, from->position, 16);
         if (batch->offset[0])
-            memcpy(d + batch->offset[0], v[i].color, 16);
+            memcpy(d + batch->offset[0], from->color, 16);
         if (batch->offset[1])
-            memcpy(d + batch->offset[1], v[i].normal, 16);
+            memcpy(d + batch->offset[1], from->normal, 16);
         if (batch->offset[2])
-            memcpy(d + batch->offset[2], v[i].texcoord, 16);
+            memcpy(d + batch->offset[2], from->texcoord, 16);
     }
     return batch;
 }
@@ -531,12 +624,31 @@ static void emit_batch(GlContext *ctx, GlDlBatch *batch)
     memcpy(p, &batch, sizeof(batch));
 }
 
+static BOOL add_end(GlDlBuilder *b, uint32_t end)
+{
+  if (b->end_count == b->end_cap) {
+    uint32_t cap = b->end_cap ? b->end_cap * 2 : 64;
+    uint32_t *ends = gl_realloc(b->ends, (SIZE_T)cap * sizeof(uint32_t));
+    if (!ends)
+      return FALSE;
+    b->ends = ends;
+    b->end_cap = cap;
+  }
+  b->ends[b->end_count++] = end;
+  return TRUE;
+}
+
 static void begin_batch(GlContext *ctx, GLenum mode)
 {
     GlDlBuilder *b = ctx->dl.b;
     if (b->pending) {
-        if (b->begin_mode == mode && independent(mode) && b->vertex_count < (1u << 21)) {
+        /* what the vertices so far do not know has to stay unknown. */
+        uint32_t learned = 0;
+        for (int a = 0; a < 3; a++)
+            learned |= b->unknown[a] ? b->known & (1u << a) : 0;
+        if (b->begin_mode == mode && !learned && b->vertex_count < (1u << 21)) {
             b->pending = FALSE;
+            b->first = b->vertex_count;
             ctx->dl.in_begin = TRUE;
             return;
         }
@@ -545,6 +657,8 @@ static void begin_batch(GlContext *ctx, GLenum mode)
     ctx->dl.in_begin = TRUE;
     b->begin_mode = mode;
     b->vertex_count = 0;
+    b->first = 0;
+    b->end_count = 0;
     b->set = 0;
     b->unknown[0] = b->unknown[1] = b->unknown[2] = 0;
 }
@@ -555,7 +669,7 @@ static void bake_pending(GlContext *ctx)
     GlDlBuilder *b = ctx->dl.b;
     if (b->failed)
         return;
-    uint32_t count = gl_whole_primitives(b->begin_mode, b->vertex_count);
+    uint32_t count = b->vertex_count;
     if (independent(b->begin_mode) && count > CHUNK_VERTICES) {
         for (uint32_t first = 0; first < count; first += CHUNK_VERTICES) {
             uint32_t n = count - first < CHUNK_VERTICES ? count - first : CHUNK_VERTICES;
@@ -563,33 +677,31 @@ static void bake_pending(GlContext *ctx)
         }
         return;
     }
-    if (count > MAX_WHOLE_VERTICES) {
-        /* a strip or a fan that large is drawn from the cpu's copy of it. */
-        GlDlBatch *batch = gl_alloc(sizeof(GlDlBatch));
-        if (batch) {
-            batch->mode = b->begin_mode;
-            batch->count = count;
-            batch->cpu = gl_alloc((SIZE_T)count * sizeof(GlFfVertex));
-            if (!batch->cpu) {
-                gl_free(batch);
-                batch = nullptr;
-            } else {
-                memcpy(batch->cpu, b->vertices, (SIZE_T)count * sizeof(GlFfVertex));
-                for (int a = 0; a < 3; a++) {
-                    if (b->unknown[a] >= b->vertex_count)
-                        batch->dep |= 1u << a;
-                    else if (b->unknown[a])
-                        batch->mixed |= 1u << a, batch->prefix[a] = b->unknown[a];
-                }
-                batch->varying = 7 & ~batch->dep;
-                batch->set = b->set;
-                memcpy(batch->final, b->current, sizeof(batch->final));
-            }
-        }
-        emit_batch(ctx, batch);
+    if (b->end_count < 2) {
+        emit_batch(ctx, make_batch(b, 0, count, TRUE));
         return;
     }
-    emit_batch(ctx, make_batch(b, 0, count, TRUE));
+    for (uint32_t i = 0, start = 0; i < b->end_count;) {
+        uint32_t parts = 1;
+        while (i + parts < b->end_count && b->ends[i + parts] - start <= MAX_WHOLE_VERTICES)
+            parts++;
+        uint32_t end = b->ends[i + parts - 1];
+        GlDlBatch *batch = make_batch(b, start, end - start, end == count);
+        if (batch && parts > 1) {
+            batch->ends = gl_alloc((SIZE_T)parts * sizeof(uint32_t));
+            if (!batch->ends) {
+                gl_batch_free(batch);
+                batch = nullptr;
+            }
+            for (uint32_t k = 0; batch && k < parts; k++)
+                batch->ends[k] = b->ends[i + k] - start;
+            if (batch)
+                batch->parts = parts;
+        }
+        emit_batch(ctx, batch);
+        start = end;
+        i += parts;
+    }
 }
 
 static void flush_pending(GlContext *ctx)
@@ -609,13 +721,15 @@ static void end_batch(GlContext *ctx)
     GlDlBuilder *b = ctx->dl.b;
     ctx->dl.in_begin = FALSE;
     /* a part of a primitive at the end is dropped now, so the next glBegin of the kind starts on one. */
-    uint32_t whole = gl_whole_primitives(b->begin_mode, b->vertex_count);
+    uint32_t whole = b->first + gl_whole_primitives(b->begin_mode, b->vertex_count - b->first);
     if (whole < b->vertex_count) {
         b->vertex_count = whole;
         for (int a = 0; a < 3; a++)
             if (b->unknown[a] > whole)
                 b->unknown[a] = whole;
     }
+    if (!independent(b->begin_mode) && whole > b->first && !add_end(b, whole))
+        b->failed = TRUE;
     b->pending = TRUE;
 }
 

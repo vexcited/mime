@@ -118,6 +118,11 @@ int gl_read_array(GlContext *ctx, const GlVertexAttrib *a, GLint i, GLfloat *out
  * the mask of those that only the vertices after the first prefix[] do, which a batch in the buffer cannot hold, so it is kept
  * whole on the cpu. bit 0 of the masks is the color, 1 the normal and 2 the texture coordinate.
  */
+typedef struct GlDlMem {
+  GlMem mem;
+  uint32_t copy; /* what is in video memory once some batches read it. */
+} GlDlMem;
+
 typedef struct GlDlBatch {
     GLenum mode;
     uint32_t count;
@@ -127,11 +132,15 @@ typedef struct GlDlBatch {
     GLfloat constant[3][4];
     uint32_t set;               /* the attributes the batch set, which stay current when it ends. */
     GLfloat final[3][4];
-    GlMem vb;                   /* the vertices in the heap, size 0 when they are on the cpu. */
+    GlDlMem vb;                 /* the vertices in the heap, size 0 when they are on the cpu. */
+    uint32_t *order;            /* where each vertex is when equal ones are stored once. */
+    uint32_t *ends;             /* where each glBegin of a strip or a fan ends when there are several. */
+    uint32_t parts;
     GlFfVertex *cpu;
-    GlMem idx[INDEX_ORDERS];
+    GlDlMem idx[INDEX_ORDERS];
     uint32_t idx_count[INDEX_ORDERS], idx_prim[INDEX_ORDERS];
     uint64_t last_use;
+    BOOL settled;               /* drawn by more than one batch. */
 } GlDlBatch;
 
 void gl_draw_batch(GlContext *ctx, GlDlBatch *b);

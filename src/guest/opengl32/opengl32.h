@@ -186,6 +186,9 @@ typedef struct GlBuffer {
     uint32_t stores; /* such batches since the program last replaced it. */
 } GlBuffer;
 
+/* A copy of memory in video memory, 0 when there is none. */
+uint32_t gl_geometry_copy(const GlMem *mem, uint64_t size, uint32_t op);
+void gl_geometry_drop(uint32_t *copy);
 void gl_buffer_copy(GlBuffer *b, uint64_t fence);
 void gl_buffer_drop(GlBuffer *b);
 void gl_buffer_track(GlBuffer *b, uint64_t fence);
