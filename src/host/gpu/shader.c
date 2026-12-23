@@ -583,7 +583,7 @@ static int bound_location(const char *bindings, size_t len, const char *name)
 }
 
 /* preprocessing expands location macros and removes inactive declarations. */
-static bool explicit_input_location(const char *source, const char *name)
+static bool explicit_location(const char *source, const char *direction, const char *name)
 {
     unsigned braces = 0;
     bool input = false, layout = false, location = false, named = false;
@@ -592,6 +592,7 @@ static bool explicit_input_location(const char *source, const char *name)
             while (*s && *s != '\n') s++;
             continue;
         } else if (*s == '{') {
+            if (!braces && input && location && named) return true;
             braces++;
         } else if (*s == '}') {
             if (braces) braces--;
@@ -605,7 +606,7 @@ static bool explicit_input_location(const char *source, const char *name)
             const char *start = s;
             while (is_ident(*s)) s++;
             size_t length = (size_t)(s - start);
-            input |= length == 2 && !memcmp(start, "in", 2);
+            input |= length == strlen(direction) && !memcmp(start, direction, length);
             layout |= length == 6 && !memcmp(start, "layout", 6);
             location |= layout && length == 8 && !memcmp(start, "location", 8);
             named |= length == strlen(name) && !memcmp(start, name, length);
@@ -632,7 +633,7 @@ static bool assign_attribs(Program *p, spvc_compiler c, const char *bindings, si
         a->info.gl_type = gl_type_of(c, t);
         a->info.array_size = array_size_of(t) ? array_size_of(t) : 1;
         a->slots = (spvc_type_get_columns(t) > 1 ? spvc_type_get_columns(t) : 1) * a->info.array_size;
-        int loc = explicit_input_location(source, a->name) ?
+        int loc = explicit_location(source, "in", a->name) ?
             (int)spvc_compiler_get_decoration(c, in[i].id, SpvDecorationLocation) :
             bound_location(bindings, bindings_len, a->name);
         a->info.location = loc >= 0 && loc < MIME_GPU_MAX_ATTRIBS ? (uint32_t)loc : UINT32_MAX;
@@ -683,32 +684,6 @@ static bool flat_input(spvc_compiler fs, const spvc_reflected_resource *r)
   }
   return false;
 }
-
-/* matches fragment inputs to vertex outputs by name. */
-static void match_varyings(Program *p, spvc_compiler vs, spvc_compiler fs)
-{
-    size_t vn, fn;
-    const spvc_reflected_resource *out = resources(vs, SPVC_RESOURCE_TYPE_STAGE_OUTPUT, &vn);
-    spvc_reflected_resource *outs = malloc((vn ? vn : 1) * sizeof(*outs));
-    memcpy(outs, out, vn * sizeof(*outs));
-    const spvc_reflected_resource *in = resources(fs, SPVC_RESOURCE_TYPE_STAGE_INPUT, &fn);
-    for (size_t i = 0; i < fn; i++) {
-        if (is_builtin(fs, in[i].id))
-            continue;
-        if (!p->flat_inputs && flat_input(fs, &in[i]))
-          p->flat_inputs = true;
-        for (size_t j = 0; j < vn; j++) {
-            if (!is_builtin(vs, outs[j].id) && !strcmp(outs[j].name, in[i].name) &&
-                spvc_compiler_has_decoration(vs, outs[j].id, SpvDecorationLocation)) {
-                spvc_compiler_set_decoration(fs, in[i].id, SpvDecorationLocation,
-                                             spvc_compiler_get_decoration(vs, outs[j].id, SpvDecorationLocation));
-                break;
-            }
-        }
-    }
-    free(outs);
-}
-
 
 /*
  * the binding of layout(binding = n) on the declaration of name, read from the preprocessed source, or -1. glslang gives
@@ -1110,6 +1085,60 @@ static uint64_t type_slots(spvc_compiler c, spvc_type_id type_id)
   return slots * array;
 }
 
+/*
+ * The locations of an interface variable. False when they are not known. The
+ * outer dimension of an arrayed one counts vertices and takes no locations.
+ */
+static bool varying_span(spvc_compiler c, const spvc_reflected_resource *r,
+                         bool arrayed, uint32_t *first, uint32_t *end)
+{
+  *first = UINT32_MAX;
+  *end = 0;
+  bool has_loc = spvc_compiler_has_decoration(c, r->id, SpvDecorationLocation);
+  uint32_t loc = has_loc ?
+    spvc_compiler_get_decoration(c, r->id, SpvDecorationLocation) : 0;
+  spvc_type t = spvc_compiler_get_type_handle(c, r->type_id);
+  unsigned dims = spvc_type_get_num_array_dimensions(t);
+  arrayed = arrayed && dims;
+  if (spvc_type_get_basetype(t) != SPVC_BASETYPE_STRUCT) {
+    uint64_t slots = type_slots(c, r->type_id);
+    if (slots && arrayed)
+      slots /= spvc_type_get_array_dimension(t, dims - 1);
+    if (!has_loc || !slots || slots > UINT32_MAX - loc)
+      return false;
+    *first = loc;
+    *end = (uint32_t)(loc + slots);
+    return true;
+  }
+
+  if (dims > arrayed)
+    return false;
+  spvc_type_id base_id = r->base_type_id;
+  spvc_type base = spvc_compiler_get_type_handle(c, base_id);
+  unsigned members = spvc_type_get_num_member_types(base);
+  for (unsigned m = 0; m < members; m++) {
+    if (spvc_compiler_has_member_decoration(c, base_id, m,
+                                            SpvDecorationBuiltIn))
+      continue;
+    if (spvc_compiler_has_member_decoration(c, base_id, m,
+                                            SpvDecorationLocation))
+      loc = spvc_compiler_get_member_decoration(c, base_id, m,
+                                                SpvDecorationLocation);
+    else if (!has_loc)
+      return false;
+
+    uint64_t slots = type_slots(c, spvc_type_get_member_type(base, m));
+    if (!slots || slots > UINT32_MAX - loc)
+      return false;
+    if (loc < *first)
+      *first = loc;
+    loc += (uint32_t)slots;
+    if (loc > *end)
+      *end = loc;
+  }
+  return true;
+}
+
 /* Use a whole spare location for the flat draw index. */
 static uint32_t varying_end(spvc_compiler c, spvc_resource_type direction)
 {
@@ -1117,55 +1146,131 @@ static uint32_t varying_end(spvc_compiler c, spvc_resource_type direction)
   const spvc_reflected_resource *vars = resources(c, direction, &count);
   uint32_t end = 0;
   for (size_t i = 0; i < count; i++) {
-    SpvId id = vars[i].id;
-    if (is_builtin(c, id))
+    uint32_t first, last;
+    if (is_builtin(c, vars[i].id))
       continue;
-
-    spvc_type t = spvc_compiler_get_type_handle(c, vars[i].type_id);
-    if (spvc_type_get_basetype(t) == SPVC_BASETYPE_STRUCT) {
-      if (spvc_type_get_num_array_dimensions(t) > 0)
-        return UINT32_MAX;
-      bool has_loc = spvc_compiler_has_decoration(c, id, SpvDecorationLocation);
-      uint32_t next_loc = has_loc ?
-        spvc_compiler_get_decoration(c, id, SpvDecorationLocation) : 0;
-      spvc_type_id base_id = vars[i].base_type_id;
-      spvc_type base = spvc_compiler_get_type_handle(c, base_id);
-      unsigned members = spvc_type_get_num_member_types(base);
-      for (unsigned m = 0; m < members; m++) {
-        if (spvc_compiler_has_member_decoration(c, base_id, m,
-                                                SpvDecorationBuiltIn))
-          continue;
-        uint32_t loc;
-        if (spvc_compiler_has_member_decoration(c, base_id, m,
-                                                SpvDecorationLocation))
-          loc = spvc_compiler_get_member_decoration(c, base_id, m,
-                                                    SpvDecorationLocation);
-        else if (has_loc)
-          loc = next_loc;
-        else
-          return UINT32_MAX;
-
-        uint64_t slots = type_slots(c, spvc_type_get_member_type(base, m));
-        if (!slots || slots > UINT32_MAX - loc)
-          return UINT32_MAX;
-        next_loc = (uint32_t)(loc + slots);
-        if (next_loc > end)
-          end = next_loc;
-      }
-      continue;
-    }
-
-    if (!spvc_compiler_has_decoration(c, id, SpvDecorationLocation))
+    if (!varying_span(c, &vars[i], false, &first, &last))
       return UINT32_MAX;
-
-    uint64_t slots = type_slots(c, vars[i].type_id);
-    uint32_t loc = spvc_compiler_get_decoration(c, id, SpvDecorationLocation);
-    if (!slots || slots > UINT32_MAX - loc)
-      return UINT32_MAX;
-    if (loc + slots > end)
-      end = (uint32_t)(loc + slots);
+    if (last > end)
+      end = last;
   }
   return end;
+}
+
+typedef struct Varying {
+  spvc_reflected_resource r;
+  bool fixed, placed;
+  uint32_t first, count;
+} Varying;
+
+/* Locations from 64 on are never handed out, no device has as many. */
+static uint64_t span_mask(uint32_t first, uint32_t count)
+{
+  if (first >= 64)
+    return 0;
+  return (count >= 64 ? ~0ull : (1ull << count) - 1) << first;
+}
+
+static Varying *varyings(spvc_compiler c, spvc_resource_type direction,
+                         const char *source, size_t *count)
+{
+  size_t n, kept = 0;
+  const spvc_reflected_resource *list = resources(c, direction, &n);
+  Varying *v = calloc(n + 1, sizeof(*v));
+  bool input = direction == SPVC_RESOURCE_TYPE_STAGE_INPUT;
+  SpvExecutionModel model = spvc_compiler_get_execution_model(c);
+  bool arrayed = model == SpvExecutionModelTessellationControl ||
+    (input && (model == SpvExecutionModelTessellationEvaluation ||
+               model == SpvExecutionModelGeometry));
+  for (size_t i = 0; v && i < n; i++) {
+    uint32_t end;
+    if (is_builtin(c, list[i].id))
+      continue;
+    Varying *a = &v[kept++];
+    a->r = list[i];
+    bool per_vertex = arrayed &&
+      !spvc_compiler_has_decoration(c, a->r.id, SpvDecorationPatch);
+    bool known = varying_span(c, &a->r, per_vertex, &a->first, &end);
+    a->count = known && end > a->first ? end - a->first : 0;
+    /* What cannot be moved keeps the place the linker gave it. */
+    a->fixed = !a->count ||
+      !spvc_compiler_has_decoration(c, a->r.id, SpvDecorationLocation) ||
+      explicit_location(source, input ? "in" : "out", a->r.name);
+  }
+  *count = v ? kept : 0;
+  return v;
+}
+
+static void place(spvc_compiler c, Varying *v, uint32_t first, uint64_t *used)
+{
+  v->first = first;
+  v->placed = true;
+  *used |= span_mask(first, v->count);
+  spvc_compiler_set_decoration(c, v->r.id, SpvDecorationLocation, first);
+}
+
+static void place_free(spvc_compiler c, Varying *v, uint64_t *used)
+{
+  uint32_t first = v->first;
+  if (*used & span_mask(first, v->count))
+    for (first = 0; first < 64; first++)
+      if (!(*used & span_mask(first, v->count)))
+        break;
+  place(c, v, first, used);
+}
+
+/*
+ * Lines the inputs of a stage up with the outputs of the one before. Those
+ * that both name a location match by it, the others by name. Inputs that
+ * nothing writes get a place of their own.
+ */
+static void match_varyings(spvc_compiler from, const char *from_source,
+                           spvc_compiler to, const char *to_source)
+{
+  size_t outs, ins;
+  uint64_t used = 0;
+  Varying *out = varyings(from, SPVC_RESOURCE_TYPE_STAGE_OUTPUT, from_source,
+                          &outs);
+  Varying *in = varyings(to, SPVC_RESOURCE_TYPE_STAGE_INPUT, to_source, &ins);
+  for (size_t i = 0; i < outs; i++)
+    if (out[i].fixed)
+      used |= span_mask(out[i].first, out[i].count);
+
+  for (size_t i = 0; i < ins; i++) {
+    if (!in[i].fixed)
+      continue;
+    for (size_t k = 0; k < outs; k++)
+      if (!out[k].fixed && !strcmp(out[k].r.name, in[i].r.name) &&
+          !(used & span_mask(in[i].first, out[k].count)))
+        place(from, &out[k], in[i].first, &used);
+  }
+  for (size_t i = 0; i < ins; i++)
+    if (in[i].fixed)
+      used |= span_mask(in[i].first, in[i].count);
+  for (size_t k = 0; k < outs; k++)
+    if (!out[k].fixed && !out[k].placed)
+      place_free(from, &out[k], &used);
+
+  for (size_t i = 0; i < ins; i++)
+    for (size_t k = 0; k < outs && !in[i].fixed && !in[i].placed; k++)
+      if (out[k].count && !strcmp(out[k].r.name, in[i].r.name))
+        place(to, &in[i], out[k].first, &used);
+  for (size_t i = 0; i < ins; i++)
+    if (!in[i].fixed && !in[i].placed)
+      place_free(to, &in[i], &used);
+  free(out);
+  free(in);
+}
+
+static bool flat_inputs(spvc_compiler fs)
+{
+  size_t n;
+  const spvc_reflected_resource *in =
+    resources(fs, SPVC_RESOURCE_TYPE_STAGE_INPUT, &n);
+  for (size_t i = 0; i < n; i++)
+    if (!is_builtin(fs, in[i].id) && flat_input(fs, &in[i]))
+      return true;
+  return false;
 }
 
 /* Index a std140 array of the original uniform block by DrawIndex.
@@ -1619,11 +1724,19 @@ bool mime_shader_compile_stages(const char *vs, size_t vs_len, const char *fs, s
     }
     if (!assign_attribs(&p, vc, bindings, bindings_len, glslang_shader_get_preprocessed_code(vsh)))
         goto done;
-    /* the stages between the vertex and fragment ones get their locations from the linker. */
-    spvc_compiler last = xc[MIME_SHADER_GEOMETRY];
-    if (!last)
-      last = xc[MIME_SHADER_EVALUATION];
-    match_varyings(&p, last ? last : vc, fc);
+    spvc_compiler last = vc;
+    const char *last_source = glslang_shader_get_preprocessed_code(vsh);
+    for (int x = 0; x < MIME_SHADER_EXTRAS; x++) {
+      if (!xc[x])
+        continue;
+      const char *source = glslang_shader_get_preprocessed_code(xsh[x]);
+      match_varyings(last, last_source, xc[x], source);
+      last = xc[x];
+      last_source = source;
+    }
+    match_varyings(last, last_source, fc,
+                   glslang_shader_get_preprocessed_code(fsh));
+    p.flat_inputs = flat_inputs(fc);
     if (!bind_resources(&p, vc, MIME_GPU_STAGE_VERTEX, MIME_SHADER_BIT_VERTEX, SpvExecutionModelVertex,
                         glslang_shader_get_preprocessed_code(vsh)) ||
         !bind_resources(&p, fc, MIME_GPU_STAGE_FRAGMENT, MIME_SHADER_BIT_FRAGMENT, SpvExecutionModelFragment,

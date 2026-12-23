@@ -125,6 +125,14 @@ static inline bool isSameInterface(TIntermSymbol* symbol, EShLanguage stage, TIn
 }
 
 static bool isSameSymbol(TIntermSymbol* symbol1, EShLanguage stage1, TIntermSymbol* symbol2, EShLanguage stage2) {
+    // Between stages, locations on both sides are what matches.
+    const TQualifier& qualifier1 = symbol1->getQualifier();
+    const TQualifier& qualifier2 = symbol2->getQualifier();
+    if (stage1 != stage2 && (qualifier1.isPipeInput() || qualifier1.isPipeOutput()) &&
+        qualifier1.hasLocation() && qualifier2.hasLocation() &&
+        qualifier1.layoutLocation != qualifier2.layoutLocation)
+        return false;
+
     // If they are both blocks in the same shader interface,
     // match by the block-name, not the identifier name.
     if (symbol1->getType().getBasicType() == EbtBlock && symbol2->getType().getBasicType() == EbtBlock) {
@@ -161,8 +169,8 @@ void TIntermediate::checkStageIO(TInfoSink& infoSink, TIntermediate& unit) {
 
     // Check that all of our inputs have matching outputs from the previous stage.
     // Only do this for Vulkan, since GL_ARB_separate_shader_objects allows for
-    // the in/out to not match
-    if (spvVersion.vulkan > 0) {
+    // the in/out to not match, and so do drivers without it. Relaxed rules are for shaders made for OpenGL.
+    if (spvVersion.vulkan > 0 && !spvVersion.vulkanRelaxed) {
         for (auto& nextStageInterm : unitLinkerObjects) {
             auto* nextStageSymbol = nextStageInterm->getAsSymbolNode();
             bool found = false;
