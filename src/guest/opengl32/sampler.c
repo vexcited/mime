@@ -269,15 +269,9 @@ GLAPI void APIENTRY glSamplerParameterIuiv(GLuint sampler, GLenum pname, const G
     sampler_parameter(ctx, sampler, pname, v);
 }
 
-/* the parameter as floats, and the number of values. */
-static int sampler_value(GlContext *ctx, GLuint name, GLenum pname, GLfloat *v)
+/* the parameter as floats, and the number of values. 0 for others. */
+int gl_sampler_state_value(const GlSamplerState *s, GLenum pname, GLfloat *v)
 {
-    GlSamplerObject *o = sampler_of(ctx, name);
-    if (!o) {
-        gl_error(ctx, GL_INVALID_OPERATION);
-        return 0;
-    }
-    const GlSamplerState *s = &o->state;
     switch (pname) {
     case GL_TEXTURE_MIN_FILTER:
         v[0] = (GLfloat)s->min_filter;
@@ -316,9 +310,17 @@ static int sampler_value(GlContext *ctx, GLuint name, GLenum pname, GLfloat *v)
         memcpy(v, s->border, sizeof(s->border));
         return 4;
     default:
-        gl_error(ctx, GL_INVALID_ENUM);
         return 0;
     }
+}
+
+static int sampler_value(GlContext *ctx, GLuint name, GLenum pname, GLfloat *v)
+{
+  GlSamplerObject *o = sampler_of(ctx, name);
+  int count = o ? gl_sampler_state_value(&o->state, pname, v) : 0;
+  if (!count)
+    gl_error(ctx, o ? GL_INVALID_ENUM : GL_INVALID_OPERATION);
+  return count;
 }
 
 GLAPI void APIENTRY glGetSamplerParameterfv(GLuint sampler, GLenum pname, GLfloat *params)

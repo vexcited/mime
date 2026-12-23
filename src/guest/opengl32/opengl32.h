@@ -939,6 +939,7 @@ BOOL gl_vertex_binding_get(GlContext *ctx, GLenum pname, GLuint index, GLint64 *
 GlTexture *gl_unit_texture(GlContext *ctx, GLuint unit, GLenum sampler_type);
 uint32_t gl_texture_sampler(GlTexture *t);
 uint32_t gl_sampler_state_id(const GlSamplerState *s, const GlTexture *t);
+int gl_sampler_state_value(const GlSamplerState *s, GLenum pname, GLfloat *v);
 uint32_t gl_unit_sampler(GlContext *ctx, GLuint unit, GlTexture *t); /* the sampler object bound to the unit or the texture's. */
 BOOL gl_texture_ready(GlContext *ctx, GlTexture *t);
 uint32_t gl_mtl_format(GLenum internal_format, GLenum format, GLenum type, uint32_t *swizzle, BOOL *compressed);

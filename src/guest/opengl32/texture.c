@@ -1310,47 +1310,37 @@ GLAPI void APIENTRY glGetTexParameteriv(GLenum target, GLenum pname, GLint *para
         for (int i = 0; i < 4; i++)
             params[i] = (GLint)t->component_swizzle[i];
         break;
-    case GL_TEXTURE_MIN_FILTER:
-        *params = (GLint)t->sampler.min_filter;
-        break;
-    case GL_TEXTURE_MAG_FILTER:
-        *params = (GLint)t->sampler.mag_filter;
-        break;
-    case GL_TEXTURE_WRAP_S:
-        *params = (GLint)t->sampler.wrap_s;
-        break;
-    case GL_TEXTURE_WRAP_T:
-        *params = (GLint)t->sampler.wrap_t;
-        break;
-    case GL_TEXTURE_WRAP_R:
-        *params = (GLint)t->sampler.wrap_r;
-        break;
     case GL_TEXTURE_BASE_LEVEL:
         *params = t->base_level;
         break;
     case GL_TEXTURE_MAX_LEVEL:
         *params = t->max_level;
         break;
-    case GL_TEXTURE_COMPARE_MODE:
-        *params = (GLint)t->sampler.compare_mode;
-        break;
-    case GL_TEXTURE_COMPARE_FUNC:
-        *params = (GLint)t->sampler.compare_func;
-        break;
-    case GL_TEXTURE_IMMUTABLE_FORMAT:
-        *params = 0;
-        break;
     case GL_GENERATE_MIPMAP:
         *params = t->generate_mipmap;
         break;
-    default:
+    default: {
+        GLfloat v[4] = {};
+        int count = gl_sampler_state_value(&t->sampler, pname, v);
         *params = 0;
+        for (int i = 0; i < count; i++)
+            params[i] = pname == GL_TEXTURE_BORDER_COLOR ? (GLint)(v[i] * 2147483647.0) :
+                        (GLint)(v[i] + (v[i] < 0 ? -0.5f : 0.5f));
         break;
+    }
     }
 }
 
 GLAPI void APIENTRY glGetTexParameterfv(GLenum target, GLenum pname, GLfloat *params)
 {
+    GL_CONTEXT_OR_RETURN();
+    GlTexture *t = bound(ctx, target);
+    GLfloat f[4];
+    int values = t ? gl_sampler_state_value(&t->sampler, pname, f) : 0;
+    if (values) {
+        memcpy(params, f, (SIZE_T)values * sizeof(*f));
+        return;
+    }
     GLint v[4] = {};
     glGetTexParameteriv(target, pname, v);
     int count = pname == GL_TEXTURE_SWIZZLE_RGBA ? 4 : 1;
