@@ -1361,28 +1361,42 @@ SIZE_T NTAPI RtlCompareMemory(const void *a, const void *b, SIZE_T length)
 #define RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE 1
 #define RTL_DUPLICATE_UNICODE_STRING_ALLOCATE_NULL_STRING 2
 
-NTSTATUS NTAPI RtlDuplicateUnicodeString(ULONG flags, PCUNICODE_STRING source, PUNICODE_STRING target)
+NTSTATUS NTAPI RtlValidateUnicodeString(ULONG flags, PCUNICODE_STRING s);
+
+NTSTATUS NTAPI RtlDuplicateUnicodeString(ULONG flags, PCUNICODE_STRING source,
+                                         PUNICODE_STRING target)
 {
-    if (!source || !target || (flags & ~3u) || (source->Length & 1) || source->Length > source->MaximumLength)
-        return STATUS_INVALID_PARAMETER;
-    BOOLEAN terminate = (flags & RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE) != 0;
-    if (!source->Length && !(flags & RTL_DUPLICATE_UNICODE_STRING_ALLOCATE_NULL_STRING)) {
-        target->Length = target->MaximumLength = 0;
-        target->Buffer = nullptr;
-        return STATUS_SUCCESS;
-    }
-    ULONG size = source->Length + (terminate || !source->Length ? sizeof(WCHAR) : 0);
-    if (size > 0xFFFF)
-        return STATUS_NAME_TOO_LONG;
-    target->Buffer = ExAllocatePool2(POOL_FLAG_PAGED, size, KI_TAG('U', 's', 't', 'r'));
-    if (!target->Buffer)
-        return STATUS_NO_MEMORY;
-    memcpy(target->Buffer, source->Buffer, source->Length);
-    if (size > source->Length)
-        target->Buffer[source->Length / sizeof(WCHAR)] = 0;
-    target->Length = source->Length;
-    target->MaximumLength = (USHORT)size;
+  BOOLEAN terminate =
+    (flags & RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE) != 0;
+  BOOLEAN always =
+    (flags & RTL_DUPLICATE_UNICODE_STRING_ALLOCATE_NULL_STRING) != 0;
+  if ((flags & ~3u) || !target || (always && !terminate))
+    return STATUS_INVALID_PARAMETER;
+  NTSTATUS status = RtlValidateUnicodeString(0, source);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  USHORT length = source ? source->Length : 0;
+  if (terminate && length == 0xFFFE)
+    return STATUS_NAME_TOO_LONG;
+  if (!length && !always) {
+    *target = (UNICODE_STRING){};
     return STATUS_SUCCESS;
+  }
+
+  USHORT size = length + (terminate ? sizeof(WCHAR) : 0);
+  PWCHAR buffer = ExAllocatePool2(POOL_FLAG_PAGED, size,
+                                  KI_TAG('S', 't', 'r', 'g'));
+  if (!buffer)
+    return STATUS_NO_MEMORY;
+  if (length)
+    memcpy(buffer, source->Buffer, length);
+  if (terminate)
+    buffer[length / sizeof(WCHAR)] = 0;
+  target->Length = length;
+  target->MaximumLength = size;
+  target->Buffer = buffer;
+  return STATUS_SUCCESS;
 }
 
 /* the image a pc of the kernel or a driver is in, its base also in *base; nullptr outside any. */
@@ -1517,7 +1531,8 @@ void KiJoinGenericCall(void)
         KiPause();
     KIRQL old = pcr->Irql;
     pcr->Irql = IPI_LEVEL;
-    g_generic.Worker(g_generic.Argument);
+    KiInvokeCallback4((PVOID)g_generic.Worker, TRUE, g_generic.Argument, 0, 0,
+                      0);
     pcr->Irql = old;
     __atomic_sub_fetch(&g_generic.Running, 1, __ATOMIC_RELEASE);
 }
@@ -1594,7 +1609,8 @@ ULONG_PTR NTAPI KeIpiGenericCall(PKIPI_BROADCAST_WORKER worker, ULONG_PTR argume
     KIRQL saved_irql = pcr->Irql;
     pcr->Irql = IPI_LEVEL;
     __atomic_store_n(&g_generic.Arrived, 0, __ATOMIC_RELEASE);
-    ULONG_PTR answer = worker(argument);
+    ULONG_PTR answer =
+      KiInvokeCallback4((PVOID)worker, TRUE, argument, 0, 0, 0);
     pcr->Irql = saved_irql;
     while (__atomic_load_n(&g_generic.Running, __ATOMIC_ACQUIRE))
         KiPause();
@@ -2032,8 +2048,8 @@ BOOLEAN NTAPI KeDeregisterBugCheckReasonCallback(PKBUGCHECK_REASON_CALLBACK_RECO
 }
 
 /*
- * the routines an nmi runs, newest first. the machine never delivers one to the guest, so the list is kept and never
- * walked, which is also why taking a routine off need not wait for the processors windows visits before it frees it.
+ * the routines KiHandleNmi runs, newest first. it walks them without the lock,
+ * so taking one off waits for every walk to end before it frees it.
  */
 typedef struct _KNMI_HANDLER_CALLBACK {
     struct _KNMI_HANDLER_CALLBACK *Next;
@@ -2273,34 +2289,43 @@ void NTAPI MmFreePagesFromMdl(PMDL mdl)
 
 typedef void(NTAPI *PEXPAND_STACK_CALLOUT)(PVOID parameter);
 
+static void invoke_expanded_callout(PEXPAND_STACK_CALLOUT callout,
+                                    PVOID parameter)
+{
+  KiInvokeCallback4((PVOID)callout, FALSE, (ULONG_PTR)parameter, 0, 0, 0);
+}
+
 static void __attribute__((noinline))
 call_on_expanded_stack(PEXPAND_STACK_CALLOUT callout, PVOID parameter,
                        ULONG_PTR stack_top)
 {
 #ifdef __x86_64__
   ULONG_PTR target_sp = (stack_top & ~15ull) - 0x40ull;
+  PVOID invoke = (PVOID)invoke_expanded_callout;
   __asm__ volatile("movq %%rsp, %%rbx\n\t"
-                   "movq %%rdx, %%rsp\n\t"
+                   "movq %[sp], %%rsp\n\t"
                    "callq *%%rax\n\t"
                    "movq %%rbx, %%rsp\n\t"
-                   : "+a"(callout), "+c"(parameter), "+d"(target_sp)
-                   :
+                   : "+a"(invoke), "+c"(callout), "+d"(parameter)
+                   : [sp] "r"(target_sp)
                    : "rbx", "r8", "r9", "r10", "r11", "memory", "cc");
 #elif defined(__aarch64__)
   ULONG_PTR target_sp = stack_top & ~15ull;
   __asm__ volatile("mov x19, sp\n\t"
                    "mov sp, %0\n\t"
                    "mov x0, %2\n\t"
+                   "mov x1, %3\n\t"
                    "blr %1\n\t"
                    "mov sp, x19\n\t"
                    :
-                   : "r"(target_sp), "r"(callout), "r"(parameter)
+                   : "r"(target_sp), "r"(invoke_expanded_callout),
+                     "r"(callout), "r"(parameter)
                    : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8",
                      "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16",
                      "x17", "x19", "x30", "memory");
 #else
   (void)stack_top;
-  callout(parameter);
+  invoke_expanded_callout(callout, parameter);
 #endif
 }
 
@@ -2308,12 +2333,13 @@ NTSTATUS NTAPI KeExpandKernelStackAndCalloutEx(PEXPAND_STACK_CALLOUT callout,
                                                PVOID parameter, SIZE_T size,
                                                BOOLEAN wait, PVOID context)
 {
-  (void)wait;
   (void)context;
   if (!callout)
     return STATUS_INVALID_PARAMETER_1;
   if (size > 0x12000u)
     return STATUS_INVALID_PARAMETER_3;
+  if (wait && KeGetCurrentIrql() >= DISPATCH_LEVEL)
+    return STATUS_INVALID_PARAMETER_4;
   if (KeGetCurrentIrql() > DISPATCH_LEVEL)
     return (NTSTATUS)0xC0000148L;
   PKTHREAD thread = KiCurrentThread();
@@ -2321,7 +2347,7 @@ NTSTATUS NTAPI KeExpandKernelStackAndCalloutEx(PEXPAND_STACK_CALLOUT callout,
   ULONG_PTR limit = (ULONG_PTR)thread->StackLimit;
   ULONG_PTR base = (ULONG_PTR)thread->StackBase;
   if (sp > limit && sp <= base && (sp - limit) >= size + 0x1000u) {
-    callout(parameter);
+    invoke_expanded_callout(callout, parameter);
     return STATUS_SUCCESS;
   }
   SIZE_T alloc_size = ROUND_TO_PAGES(size + 0x4000u);

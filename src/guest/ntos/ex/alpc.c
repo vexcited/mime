@@ -22,6 +22,7 @@
 #define STATUS_SERVER_SID_MISMATCH ((NTSTATUS)0xC00002A0L)
 #define STATUS_MESSAGE_NOT_FOUND ((NTSTATUS)0xC0000109L)
 #define STATUS_REPLY_MESSAGE_MISMATCH ((NTSTATUS)0xC000021FL)
+#define STATUS_MESSAGE_LOST ((NTSTATUS)0xC0000701L)
 #define STATUS_ALPC_REPLY_MISMATCH ((NTSTATUS)0xC0000702L)
 #define STATUS_REQUEST_CANCELED ((NTSTATUS)0xC0000703L)
 #define STATUS_MESSAGE_RETRIEVED ((NTSTATUS)0x4000002EL)
@@ -163,8 +164,11 @@ typedef struct ALPC_MESSAGE {
     PVOID PortContext, MessageContext;
     ULONG Sequence;
     PEPROCESS Receiver;      /* the process that received it, for its reply. */
-    /* a sender that sleeps for the reply. */
-    BOOLEAN Waiting;
+    /* threads that use it across a yield, and whether it was freed then. */
+    ULONG Holds;
+    BOOLEAN Abandoned;
+    /* a sender that sleeps for the reply, and one that gave up on it. */
+    BOOLEAN Waiting, Left;
     KEVENT Done;
     NTSTATUS Status;
     struct ALPC_MESSAGE *Reply;
@@ -182,6 +186,7 @@ typedef struct ALPC_MESSAGE {
     ACCESS_MASK ObjectAccess;
     /* a connection request: the two ends of the connection to be. */
     ALPC_PORT *Client, *Server;
+    BOOLEAN Accepting;
     USHORT DataInfoOffset;
     PSECTION ClientViewSection;
     ULONG64 ClientViewOffset;
@@ -403,6 +408,10 @@ static void message_free(ALPC_MESSAGE *m)
         if (slot < g_next_id)
             g_next_id = slot;
     }
+    if (m->Holds) {
+        m->Abandoned = TRUE;
+        return;
+    }
     if (m->Data)
         ExFreePool(m->Data);
     if (m->From)
@@ -423,6 +432,16 @@ static void message_free(ALPC_MESSAGE *m)
         ObDereferenceObject(m->ClientViewSection);
     message_free(m->Reply);
     ExFreePool(m);
+}
+
+/* Drops a hold, and says whether the message is still there. */
+static BOOLEAN message_release(ALPC_MESSAGE *m)
+{
+  BOOLEAN alive = !m->Abandoned;
+
+  if (!--m->Holds && !alive)
+    message_free(m);
+  return alive;
 }
 
 /* An asynchronous reply inherits the request's slot when queued. */
@@ -466,7 +485,7 @@ static void complete(ALPC_MESSAGE *m, NTSTATUS status)
         return;
     }
     ALPC_PORT *from = m->From;
-    if (m->Reply && from && from->State == PORT_CONNECTED) {
+    if (m->Reply && from && !m->Left && from->State == PORT_CONNECTED) {
         ALPC_MESSAGE *reply = m->Reply;
         m->Reply = nullptr;
         reply->Sequence = ++from->Sequence;
@@ -477,6 +496,36 @@ static void complete(ALPC_MESSAGE *m, NTSTATUS status)
         enqueue(from->Kind == ALPC_KIND_SERVER ? from->Connection : from, reply);
     }
     message_free(m);
+}
+
+/* A sender stops waiting, and takes back what was not received yet. */
+static void leave(ALPC_MESSAGE *m)
+{
+  m->Waiting = FALSE;
+  m->Left = TRUE;
+  if (m->State == MSG_QUEUED) {
+    RemoveEntryList(&m->Links);
+    message_free(m);
+  }
+}
+
+/*
+ * AlpcpReceiveMessage cancels a message its receiver could not take. A
+ * sleeping sender wakes, another is told in its queue.
+ */
+static void lose(ALPC_MESSAGE *m)
+{
+  if (!m->Waiting && !m->Left && m->From &&
+      (m->Type & LPC_CONTINUATION_REQUIRED)) {
+    ALPC_MESSAGE *notice = notice_new(LPC_CANCELED, 0);
+    if (notice) {
+      notice->Id = m->Id;
+      notice->CallbackId = m->CallbackId;
+      notice->MessageContext = m->SenderMessageContext;
+      m->Reply = notice;
+    }
+  }
+  complete(m, STATUS_MESSAGE_LOST);
 }
 
 /* ------------------------------------------------------------------ ports */
@@ -514,64 +563,116 @@ static void port_delete(PVOID object)
         ObDereferenceObject(port->Owner);
 }
 
-/* the messages still waiting on a port that goes away: senders that sleep learn it. */
-static void fail_queue(ALPC_PORT *port, NTSTATUS status)
+static void refuse_connections(ALPC_PORT *port)
 {
-    LIST_ENTRY *e = port->Queue.Flink;
-    while (e != &port->Queue) {
-        ALPC_MESSAGE *m = CONTAINING_RECORD(e, ALPC_MESSAGE, Links);
-        e = e->Flink;
-        if (m->Type == LPC_CONNECTION_REQUEST) {
-            RemoveEntryList(&m->Links);
-            complete(m, status);
-        }
-    }
+  for (ULONG i = 1; i < g_message_capacity; i++) {
+    ALPC_MESSAGE *m = g_messages[i];
+    if (!m || m->Queue != port || m->Accepting || m->State == MSG_DONE ||
+        (m->Type & 0xFF) != LPC_CONNECTION_REQUEST)
+      continue;
+
+    if (m->State == MSG_QUEUED)
+      RemoveEntryList(&m->Links);
+    complete(m, STATUS_PORT_CONNECTION_REFUSED);
+  }
 }
 
-/* a communication port that is closed or disconnected: the peer is told, and senders waiting on it wake. */
+/* Fails what was sent on either port and has no answer yet. */
+static void fail_messages(ALPC_PORT *a, ALPC_PORT *b)
+{
+  for (ULONG i = 1; i < g_message_capacity; i++) {
+    ALPC_MESSAGE *m = g_messages[i];
+    if (!m || !m->From || (m->From != a && m->From != b) ||
+        m->State == MSG_DONE)
+      continue;
+
+    if (m->State == MSG_QUEUED)
+      RemoveEntryList(&m->Links);
+    complete(m, STATUS_PORT_DISCONNECTED);
+  }
+}
+
+/* The end that stays is told with the time the other one went. */
+static void tell_closed(ALPC_PORT *port)
+{
+  ALPC_PORT *queue = port->Kind == ALPC_KIND_SERVER ? port->Connection : port;
+  LARGE_INTEGER now;
+  ALPC_MESSAGE *closed = queue ? message_new() : nullptr;
+  if (!closed)
+    return;
+
+  closed->Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(now), TAG_ALPC);
+  if (!closed->Data) {
+    message_free(closed);
+    return;
+  }
+  KeQuerySystemTime(&now);
+  memcpy(closed->Data, &now, sizeof(now));
+  closed->DataLength = sizeof(now);
+  closed->Type = LPC_PORT_CLOSED;
+  closed->CallbackId = port->CloseCallbackId;
+  closed->PortContext = port->Context;
+  closed->Sequence = ++port->Sequence;
+  enqueue(queue, closed);
+}
+
+static void join_ports(ALPC_PORT *client, ALPC_PORT *server)
+{
+  client->Peer = server;
+  ObReferenceObject(server);
+  server->Peer = client;
+  ObReferenceObject(client);
+}
+
+/* Takes both ends apart. The caller holds a reference of its own to port. */
 static void disconnect(ALPC_PORT *port)
 {
-    if (port->State != PORT_CONNECTED)
-        return;
+  ALPC_PORT *peer = port->Peer;
+  if (!peer)
+    return;
+
+  BOOLEAN connected = peer->State == PORT_CONNECTED;
+  port->State = peer->State = PORT_DISCONNECTED;
+  port->Peer = peer->Peer = nullptr;
+
+  fail_messages(port, peer);
+  if (connected)
+    tell_closed(peer);
+
+  ObDereferenceObject(peer);
+  ObDereferenceObject(port);
+}
+
+static void drop_server_view(ALPC_MESSAGE *request)
+{
+  PVOID base = request->ServerViewClientBase;
+
+  request->ServerViewClientBase = nullptr;
+  if (base)
+    MiUnmapViewOfSection(request->Client->Owner, base);
+}
+
+static void refuse(ALPC_MESSAGE *request)
+{
+  drop_server_view(request);
+  complete(request, STATUS_PORT_CONNECTION_REFUSED);
+}
+
+static void shut_down(ALPC_PORT *port)
+{
+  ALPC_MESSAGE *pending = port->PendingConnect;
+
+  port->PendingConnect = nullptr;
+  if (pending)
+    refuse(pending);
+
+  if (port->Kind == ALPC_KIND_CONNECTION) {
     port->State = PORT_DISCONNECTED;
-    ALPC_PORT *peer = port->Peer;
-    port->Peer = nullptr;
-    /* requests from this end that wait for the other end get their answer now. */
-    for (ULONG i = 1; i < g_message_capacity; i++) {
-        ALPC_MESSAGE *m = g_messages[i];
-        if (!m || m->State == MSG_DONE || m->Type == LPC_CONNECTION_REQUEST)
-            continue;
-        if (m->From == port || (peer && m->From == peer)) {
-            if (m->State == MSG_QUEUED)
-                RemoveEntryList(&m->Links);
-            complete(m, STATUS_PORT_DISCONNECTED);
-        }
-    }
-    if (!peer)
-        return;
-    if (peer->State == PORT_CONNECTED) {
-        peer->State = PORT_DISCONNECTED;
-        peer->Peer = nullptr;
-        /* the end that stays is told with the time it happened, in the queue it receives from. */
-        ALPC_PORT *queue = peer->Kind == ALPC_KIND_SERVER ? peer->Connection : peer;
-        ALPC_MESSAGE *closed = queue ? message_new() : nullptr;
-        if (closed)
-            closed->Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, 8, TAG_ALPC);
-        if (closed && closed->Data) {
-            LARGE_INTEGER now;
-            KeQuerySystemTime(&now);
-            memcpy(closed->Data, &now, 8);
-            closed->DataLength = 8;
-            closed->Type = LPC_PORT_CLOSED;
-            closed->CallbackId = peer->CloseCallbackId;
-            closed->PortContext = peer->Context;
-            closed->Sequence = ++peer->Sequence;
-            enqueue(queue, closed);
-        } else {
-            message_free(closed);
-        }
-    }
-    ObDereferenceObject(peer);
+    refuse_connections(port);
+  }
+  else {
+    disconnect(port);
+  }
 }
 
 static void port_close(PEPROCESS process, PVOID object, ULONG handle_count);
@@ -596,21 +697,16 @@ static PVOID port_wait_object(PVOID object)
 
 static void port_close(PEPROCESS process, PVOID object, ULONG handle_count)
 {
-    ALPC_PORT *port = object;
-    if (port->Kind == ALPC_KIND_CSR || handle_count != 1)
-        return;
-    lpc_cleanup_terminate_ports(port);
-    if (port->PendingConnect) {
-        ALPC_MESSAGE *pending = port->PendingConnect;
-        port->PendingConnect = nullptr;
-        complete(pending, STATUS_PORT_CONNECTION_REFUSED);
-    }
-    if (port->Kind == ALPC_KIND_CONNECTION) {
-        port->State = PORT_DISCONNECTED;
-        fail_queue(port, STATUS_PORT_CONNECTION_REFUSED);
-        return;
-    }
-    disconnect(port);
+  ALPC_PORT *port = object;
+  if (port->Kind == ALPC_KIND_CSR || handle_count != 1)
+    return;
+
+  lpc_cleanup_terminate_ports(port);
+  shut_down(port);
+
+  /* What a connection port sent itself holds it. */
+  if (port->Kind == ALPC_KIND_CONNECTION)
+    fail_messages(port, port);
 }
 
 void ExInitializeAlpc(void)
@@ -765,6 +861,87 @@ static BOOLEAN server_sid_matches(PEPROCESS process, const UCHAR *wanted_sid)
 
 /* ------------------------------------------------------------------ connecting */
 
+/* The server's reply in the buffer of a synchronous request. */
+static NTSTATUS answer_connect(const ALPC_MESSAGE *request, PVOID message,
+                               PSIZE_T length, SIZE_T room)
+{
+  const ALPC_MESSAGE *reply = request->Reply;
+  SIZE_T total = sizeof(ALPC_PORT_HEADER) + reply->DataLength;
+  NTSTATUS status = length
+    ? write_caller(length, &total, sizeof(total)) : STATUS_SUCCESS;
+  if (!NT_SUCCESS(status))
+    return status;
+  if (room < total)
+    return STATUS_BUFFER_TOO_SMALL;
+
+  ALPC_PORT_HEADER out = {};
+  out.DataLength = (USHORT)reply->DataLength;
+  out.TotalLength = (USHORT)total;
+  out.Type = LPC_CONNECTION_REPLY;
+  out.Process = reply->Process;
+  out.Thread = reply->Thread;
+  out.MessageId = request->Id;
+  out.CallbackId = request->CallbackId;
+  status = write_caller(message, &out, sizeof(out));
+  if (NT_SUCCESS(status))
+    status = write_caller((PUCHAR)message + sizeof(out), reply->Data,
+                          reply->DataLength);
+  return status;
+}
+
+/*
+ * Without ALPC_MSGFLG_SYNC_REQUEST the reply comes as a message on the port,
+ * which rpcrt4 waits for with its completion port before an asynchronous call.
+ */
+static NTSTATUS post_connect_reply(ALPC_PORT *client,
+                                   const ALPC_MESSAGE *request)
+{
+  const ALPC_MESSAGE *reply = request->Reply;
+  ALPC_MESSAGE *note = notice_new(LPC_CONNECTION_REPLY, reply->DataLength);
+  if (!note)
+    return STATUS_INSUFFICIENT_RESOURCES;
+
+  if (reply->DataLength)
+    memcpy(note->Data, reply->Data, reply->DataLength);
+  note->Id = request->Id;
+  note->CallbackId = request->CallbackId;
+  note->Process = reply->Process;
+  note->Thread = reply->Thread;
+  note->Sequence = ++client->Sequence;
+  enqueue(client, note);
+  return STATUS_SUCCESS;
+}
+
+/* Hands the client its end last, so that a failure closes the connection. */
+static NTSTATUS open_client(PHANDLE handle, POBJECT_ATTRIBUTES attributes,
+                            ALPC_MESSAGE *request, BOOLEAN sync,
+                            PVOID message, PSIZE_T length, SIZE_T room)
+{
+  ALPC_PORT *client = request->Client;
+  ULONG kernel = attributes && KeGetPreviousMode() == KernelMode
+    ? attributes->Attributes & OBJ_KERNEL_HANDLE : 0;
+  HANDLE h;
+  ObReferenceObject(client);
+  NTSTATUS status = attributes && attributes->ObjectName
+    ? ObInsertObjectNamed(client, attributes, PORT_ALL_ACCESS, KernelMode, &h)
+    : ObInsertObject(client, PORT_ALL_ACCESS, kernel, &h);
+  if (!NT_SUCCESS(status)) {
+    disconnect(client);
+    return status;
+  }
+
+  client->Context = h;
+  if (!sync)
+    status = post_connect_reply(client, request);
+  else if (message)
+    status = answer_connect(request, message, length, room);
+  if (!NT_SUCCESS(status)) {
+    NtClose(h);
+    return status;
+  }
+  return ObStoreHandle(handle, h);
+}
+
 static NTSTATUS connect(PHANDLE handle, PUNICODE_STRING name, POBJECT_ATTRIBUTES client_attributes, PVOID port_attributes,
                         ULONG flags, PVOID required_sid, PVOID message, PSIZE_T length, PLARGE_INTEGER timeout)
 {
@@ -774,6 +951,11 @@ static NTSTATUS connect(PHANDLE handle, PUNICODE_STRING name, POBJECT_ATTRIBUTES
         return status;
     LARGE_INTEGER wait = {};
     if (timeout && !NT_SUCCESS(read_caller(&wait, timeout, sizeof(wait))))
+        return STATUS_ACCESS_VIOLATION;
+    BOOLEAN sync = (flags & ALPC_MSGFLG_SYNC_REQUEST) != 0;
+    SIZE_T room = (SIZE_T)-1;
+    if (sync && message && length &&
+        !NT_SUCCESS(read_caller(&room, length, sizeof(room))))
         return STATUS_ACCESS_VIOLATION;
     ALPC_PORT_HEADER header = {};
     PUCHAR data = nullptr;
@@ -866,76 +1048,25 @@ static NTSTATUS connect(PHANDLE handle, PUNICODE_STRING name, POBJECT_ATTRIBUTES
     request->Token = token;
     request->Level = pa.SecurityQos.ImpersonationLevel;
     request->TellToken = TRUE;
+    /* the listener may have closed while the request was made. */
+    if (server_port->State != PORT_OPEN) {
+        message_free(request);
+        ObDereferenceObject(server_port);
+        return STATUS_PORT_CONNECTION_REFUSED;
+    }
     enqueue(server_port, request);
     ObDereferenceObject(server_port);
 
     status = KeWaitForSingleObject(&request->Done, UserRequest, UserMode, FALSE, timeout ? &wait : nullptr);
     if (status != STATUS_WAIT_0 && request->State != MSG_DONE) {
         /* a request the server has not seen goes, one it holds is refused when it answers. */
-        request->Waiting = FALSE;
-        if (request->State == MSG_QUEUED) {
-            RemoveEntryList(&request->Links);
-            message_free(request);
-        }
+        leave(request);
         return status;
     }
     status = request->Status;
-    ALPC_MESSAGE *reply = request->Reply;
-    request->Reply = nullptr;
-    if (NT_SUCCESS(status)) {
-        HANDLE h;
-        ObReferenceObject(client);
-        status = client_attributes && client_attributes->ObjectName
-                     ? ObInsertObjectNamed(client, client_attributes, PORT_ALL_ACCESS, KernelMode, &h)
-                     : ObInsertObject(client, PORT_ALL_ACCESS,
-                                      KeGetPreviousMode() == KernelMode && client_attributes
-                                          ? client_attributes->Attributes & OBJ_KERNEL_HANDLE
-                                          : 0,
-                                      &h);
-        if (NT_SUCCESS(status)) {
-            client->Context = h;
-            status = ObStoreHandle(handle, h);
-        }
-        if (NT_SUCCESS(status) && message && reply) {
-            ALPC_PORT_HEADER out = {};
-            out.DataLength = (USHORT)reply->DataLength;
-            out.TotalLength = (USHORT)(sizeof(out) + reply->DataLength);
-            out.Type = LPC_CONNECTION_REPLY;
-            out.Process = reply->Process;
-            out.Thread = reply->Thread;
-            out.MessageId = request->Id;
-            out.CallbackId = request->CallbackId;
-            SIZE_T room = out.TotalLength;
-            if (NT_SUCCESS(write_caller(message, &out, sizeof(out))) &&
-                NT_SUCCESS(write_caller((PUCHAR)message + sizeof(out), reply->Data, reply->DataLength)) && length)
-                write_caller(length, &room, sizeof(room));
-        }
-        /*
-         * a connection asked for without ALPC_MSGFLG_SYNC_REQUEST is answered on the port: the reply of the server
-         * comes as a message there, which rpcrt4 waits for with its completion port before an asynchronous call.
-         */
-        if (NT_SUCCESS(status) && !(flags & ALPC_MSGFLG_SYNC_REQUEST)) {
-            ALPC_MESSAGE *note = message_new();
-            ULONG bytes = reply ? reply->DataLength : 0;
-            if (note && bytes)
-                note->Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, TAG_ALPC);
-            if (note && (!bytes || note->Data)) {
-                if (bytes)
-                    memcpy(note->Data, reply->Data, bytes);
-                note->DataLength = bytes;
-                note->Type = LPC_CONNECTION_REPLY;
-                note->Id = request->Id;
-                note->CallbackId = request->CallbackId;
-                note->Process = reply ? reply->Process : 0;
-                note->Thread = reply ? reply->Thread : 0;
-                note->Sequence = ++client->Sequence;
-                enqueue(client, note);
-            } else {
-                message_free(note);
-            }
-        }
-    }
-    message_free(reply);
+    if (NT_SUCCESS(status))
+        status = open_client(handle, client_attributes, request, sync,
+                             message, length, room);
     message_free(request);
     return status;
 }
@@ -1000,83 +1131,109 @@ NTSTATUS NTAPI NtAlpcConnectPortEx(PHANDLE handle, POBJECT_ATTRIBUTES connection
     return status;
 }
 
-NTSTATUS NTAPI NtAlpcAcceptConnectPort(PHANDLE handle, HANDLE connection_handle, ULONG flags,
-                                       POBJECT_ATTRIBUTES attributes, PVOID port_attributes, PVOID context,
-                                       PVOID request_message, PVOID message_attributes, BOOLEAN accept)
+static BOOLEAN can_accept(const ALPC_MESSAGE *request)
 {
-    ALPC_PORT_ATTRIBUTES pa;
-    NTSTATUS status = capture_port_attributes(port_attributes, &pa);
-    if (!NT_SUCCESS(status))
-        return status;
-    ALPC_PORT_HEADER header;
-    status = read_caller(&header, request_message, sizeof(header));
-    if (!NT_SUCCESS(status))
-        return status;
-    if (header.TotalLength < sizeof(header) + header.DataLength)
-        return STATUS_INVALID_PARAMETER;
-    ALPC_MESSAGE *reply = notice_new(LPC_CONNECTION_REPLY, header.DataLength);
-    if (!reply)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    status = read_caller(reply->Data, (PUCHAR)request_message + sizeof(header), header.DataLength);
-    if (!NT_SUCCESS(status)) {
-        message_free(reply);
-        return status;
-    }
-    ALPC_PORT *port;
+  return request && !request->Accepting && request->State == MSG_RECEIVED &&
+    (request->Type & 0xFF) == LPC_CONNECTION_REQUEST;
+}
+
+/* Hands the server its joined end. A failure takes the ports apart again. */
+static NTSTATUS open_server(PHANDLE handle, ALPC_PORT *server, BOOLEAN wow)
+{
+  HANDLE h;
+  ObReferenceObject(server);
+  NTSTATUS status = ObInsertObject(server, PORT_ALL_ACCESS, 0, &h);
+  if (!NT_SUCCESS(status)) {
+    disconnect(server);
+    return status;
+  }
+  if (!wow)
+    return ObStoreHandle(handle, h);
+
+  /* A 32-bit program keeps the handle in four bytes. */
+  ULONG narrow = (ULONG)(ULONG_PTR)h;
+  status = write_caller(handle, &narrow, sizeof(narrow));
+  if (!NT_SUCCESS(status))
+    NtClose(h);
+  return status;
+}
+
+NTSTATUS NTAPI NtAlpcAcceptConnectPort(PHANDLE handle,
+                                       HANDLE connection_handle, ULONG flags,
+                                       POBJECT_ATTRIBUTES attributes,
+                                       PVOID port_attributes, PVOID context,
+                                       PVOID request_message,
+                                       PVOID message_attributes,
+                                       BOOLEAN accept)
+{
+  ALPC_PORT_ATTRIBUTES pa;
+  NTSTATUS status = capture_port_attributes(port_attributes, &pa);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ALPC_PORT_HEADER header;
+  status = read_caller(&header, request_message, sizeof(header));
+  if (!NT_SUCCESS(status))
+    return status;
+  if (header.TotalLength < sizeof(header) + header.DataLength)
+    return STATUS_INVALID_PARAMETER;
+
+  ALPC_MESSAGE *reply = notice_new(LPC_CONNECTION_REPLY, header.DataLength);
+  if (!reply)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  status = read_caller(reply->Data, (PUCHAR)request_message + sizeof(header),
+                       header.DataLength);
+  ALPC_PORT *port = nullptr;
+  if (NT_SUCCESS(status))
     status = reference_port(connection_handle, &port);
-    if (!NT_SUCCESS(status)) {
-        message_free(reply);
-        return status;
-    }
-    ALPC_MESSAGE *request = message_find(header.MessageId);
-    if (port->Kind != ALPC_KIND_CONNECTION || !request || request->Type != (LPC_CONNECTION_REQUEST | LPC_CONTINUATION_REQUIRED) ||
-        request->State != MSG_RECEIVED || request->Queue != port) {
-        ObDereferenceObject(port);
-        message_free(reply);
-        return STATUS_ALPC_REPLY_MISMATCH;
-    }
-    reply->Process = (ULONG64)PsCurrentProcess()->UniqueProcessId;
-    reply->Thread = (ULONG64)PsCurrentThread()->Cid.UniqueThread;
-    request->Reply = reply;
-    ALPC_PORT *client = request->Client, *server = request->Server;
-    if (!accept || !request->Waiting || !client || !server) {
-        complete(request, STATUS_PORT_CONNECTION_REFUSED);
-        ObDereferenceObject(port);
-        return STATUS_SUCCESS;
-    }
-    server->Attributes = port_attributes ? pa : port->Attributes;
-    if (!server->Attributes.MaxMessageLength)
-        server->Attributes.MaxMessageLength = 0x1000;
-    server->Context = context;
-    HANDLE h = nullptr;
-    if (handle) {
-        ObReferenceObject(server);
-        status = ObInsertObject(server, PORT_ALL_ACCESS, 0, &h);
-        /* wow64 passes the place of the handle on: a 32-bit program keeps it in four bytes. */
-        if (NT_SUCCESS(status) && (flags & ALPC_MSGFLG_WOW64_CALL)) {
-            ULONG narrow = (ULONG)(ULONG_PTR)h;
-            status = write_caller(handle, &narrow, sizeof(narrow));
-            if (!NT_SUCCESS(status))
-                NtClose(h);
-        } else if (NT_SUCCESS(status)) {
-            status = ObStoreHandle(handle, h);
-        }
-    }
-    if (!NT_SUCCESS(status)) {
-        complete(request, STATUS_PORT_CONNECTION_REFUSED);
-        ObDereferenceObject(port);
-        return status;
-    }
-    client->State = server->State = PORT_CONNECTED;
-    client->Peer = server;
-    ObReferenceObject(server);
-    server->Peer = client;
-    ObReferenceObject(client);
-    /* the connection reply is the first message the client gets. */
-    client->Sequence = 1;
-    complete(request, STATUS_SUCCESS);
+  if (!NT_SUCCESS(status)) {
+    message_free(reply);
+    return status;
+  }
+
+  ALPC_MESSAGE *request = message_find(header.MessageId);
+  if (port->Kind != ALPC_KIND_CONNECTION || !can_accept(request) ||
+      request->Queue != port) {
     ObDereferenceObject(port);
-    return STATUS_SUCCESS;
+    message_free(reply);
+    return STATUS_ALPC_REPLY_MISMATCH;
+  }
+
+  reply->Process = (ULONG64)PsCurrentProcess()->UniqueProcessId;
+  reply->Thread = (ULONG64)PsCurrentThread()->Cid.UniqueThread;
+  request->Reply = reply;
+  request->Accepting = TRUE;
+  if (!accept || !request->Waiting) {
+    complete(request, STATUS_PORT_CONNECTION_REFUSED);
+    ObDereferenceObject(port);
+    return accept ? STATUS_PORT_DISCONNECTED : STATUS_SUCCESS;
+  }
+
+  ALPC_PORT *client = request->Client;
+  ALPC_PORT *server = request->Server;
+  server->Attributes = port_attributes ? pa : port->Attributes;
+  if (!server->Attributes.MaxMessageLength)
+    server->Attributes.MaxMessageLength = 0x1000;
+  server->Context = context;
+  client->State = server->State = PORT_CONNECTED;
+  join_ports(client, server);
+  /* The connection reply is the first message the client gets. */
+  client->Sequence = 1;
+
+  if (handle)
+    status = open_server(handle, server,
+                         (flags & ALPC_MSGFLG_WOW64_CALL) != 0);
+  if (NT_SUCCESS(status)) {
+    /* A client that left meanwhile closes its end. */
+    if (!request->Waiting)
+      disconnect(client);
+    complete(request, STATUS_SUCCESS);
+  }
+  else {
+    complete(request, STATUS_PORT_CONNECTION_REFUSED);
+  }
+  ObDereferenceObject(port);
+  return status;
 }
 
 /* ------------------------------------------------------------------ sections, views and security contexts */
@@ -1528,103 +1685,177 @@ static NTSTATUS attach(ALPC_MESSAGE *m, ALPC_PORT *port, PVOID user, BOOLEAN wow
     return STATUS_SUCCESS;
 }
 
-/* writes a message and the attributes the receiver allocated for it into the receiver's buffers. */
-static NTSTATUS deliver(ALPC_PORT *port, ALPC_MESSAGE *m, ULONG id, ULONG callback, PVOID buffer, PVOID attributes,
+static ALPC_PENDING *unlink_pending(ALPC_PORT *port, ULONG id)
+{
+  for (LIST_ENTRY *e = port->Handles.Flink;
+       e != &port->Handles;
+       e = e->Flink) {
+    ALPC_PENDING *p = CONTAINING_RECORD(e, ALPC_PENDING, Links);
+    if (p->MessageId == id) {
+      RemoveEntryList(&p->Links);
+      return p;
+    }
+  }
+  return nullptr;
+}
+
+static void free_pending(ALPC_PENDING *p)
+{
+  if (!p)
+    return;
+
+  ObDereferenceObject(p->Object);
+  ExFreePool(p);
+}
+
+static NTSTATUS write_message(PVOID buffer, const ALPC_MESSAGE *m, ULONG id,
+                              ULONG callback, BOOLEAN short_header)
+{
+  ALPC_PORT_HEADER out = {};
+  out.DataLength = (USHORT)m->DataLength;
+  out.TotalLength = (USHORT)(sizeof(out) + m->DataLength);
+  out.Type = m->Type;
+  out.DataInfoOffset = m->DataInfoOffset;
+  out.Process = m->Process;
+  out.Thread = m->Thread;
+  out.MessageId = id;
+  out.CallbackId = callback;
+
+  SIZE_T header = sizeof(out);
+  NTSTATUS status;
+  if (short_header) {
+    header = SHORT_HEADER_SIZE;
+    ALPC_PORT_HEADER32 small = {
+      out.DataLength, (USHORT)(header + m->DataLength), out.Type,
+      out.DataInfoOffset, (ULONG)out.Process, (ULONG)out.Thread, id, callback,
+    };
+    status = write_caller(buffer, &small, sizeof(small));
+  }
+  else {
+    status = write_caller(buffer, &out, sizeof(out));
+  }
+  if (NT_SUCCESS(status))
+    status = write_caller((PUCHAR)buffer + header, m->Data, m->DataLength);
+  return status;
+}
+
+/*
+ * Writes a message and the attributes the receiver allocated for it. Like
+ * AlpcpExposeAttributes, a view or a handle that cannot be made is left out of
+ * the valid attributes. When the receiver's memory fails, what was made for it
+ * goes again.
+ */
+static NTSTATUS deliver(ALPC_PORT *port, ALPC_MESSAGE *m, ULONG id,
+                        ULONG callback, PVOID buffer, PVOID attributes,
                         BOOLEAN wow, BOOLEAN short_header)
 {
-    ALPC_PORT_HEADER out = {};
-    out.DataLength = (USHORT)m->DataLength;
-    out.TotalLength = (USHORT)(sizeof(out) + m->DataLength);
-    out.Type = m->Type;
-    out.DataInfoOffset = m->DataInfoOffset;
-    out.Process = m->Process;
-    out.Thread = m->Thread;
-    out.MessageId = id;
-    out.CallbackId = callback;
-    NTSTATUS status;
-    if (short_header) {
-        ALPC_PORT_HEADER32 small = {out.DataLength, (USHORT)(SHORT_HEADER_SIZE + m->DataLength), out.Type,
-                                    m->DataInfoOffset, (ULONG)out.Process, (ULONG)out.Thread, id, callback};
-        status = write_caller(buffer, &small, sizeof(small));
-        if (NT_SUCCESS(status))
-            status = write_caller((PUCHAR)buffer + SHORT_HEADER_SIZE, m->Data, m->DataLength);
-    } else {
-        status = write_caller(buffer, &out, sizeof(out));
-        if (NT_SUCCESS(status))
-            status = write_caller((PUCHAR)buffer + sizeof(out), m->Data, m->DataLength);
-    }
-    if (!NT_SUCCESS(status) || !attributes)
-        return status;
-    ULONG allocated;
-    status = read_caller(&allocated, attributes, sizeof(allocated));
-    if (!NT_SUCCESS(status))
-        return status;
-    ULONG enabled = (m->Type & 0xFF) == LPC_CANCELED
-      ? allocated & ATTR_CONTEXT : allocated;
-    ULONG valid = 0;
-    if ((enabled & ATTR_SECURITY) && m->HasSecurity) {
-        ALPC_SECURITY_ATTRIBUTE sa = {};
-        status = write_attribute(attributes, allocated, ATTR_SECURITY, wow, &sa, sizeof(sa), g_security_fields);
-        valid |= ATTR_SECURITY;
-    }
-    if ((enabled & ATTR_VIEW) && m->View && NT_SUCCESS(status)) {
-        ALPC_VIEW_ATTRIBUTE va = {};
-        status = map_view(m->View, m->ViewSize, &va.ViewBase);
-        if (NT_SUCCESS(status)) {
-            va.ViewSize = m->ViewSize;
-            m->ReceiverView = va.ViewBase;
-            status = write_attribute(attributes, allocated, ATTR_VIEW, wow, &va, sizeof(va), g_view_fields);
-            valid |= ATTR_VIEW;
-        }
-    }
-    if ((enabled & ATTR_CONTEXT) && NT_SUCCESS(status) &&
-        m->Type != (LPC_CONNECTION_REQUEST | LPC_CONTINUATION_REQUIRED)) {
-        ALPC_CONTEXT_ATTRIBUTE ca = {m->PortContext, m->MessageContext, m->Sequence, id, callback, 0};
-        status = write_attribute(attributes, allocated, ATTR_CONTEXT, wow, &ca, sizeof(ca), g_context_fields);
-        valid |= ATTR_CONTEXT;
-    }
-    if ((enabled & ATTR_HANDLE) && m->Object && NT_SUCCESS(status) &&
-        (port->Attributes.Flags & ALPC_PORFLG_INDIRECT_HANDLES)) {
-        /* AlpcpExposeHandleAttribute: the count of the handles, which the receiver takes with the message's id. */
-        ALPC_PENDING *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p), TAG_ALPC);
-        if (!p) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-        } else {
-            p->MessageId = id;
-            p->Object = m->Object;
-            ObReferenceObject(p->Object);
-            p->ObjectType = m->ObjectType;
-            p->Access = m->ObjectAccess;
-            InsertTailList(&port->Handles, &p->Links);
-            ALPC_HANDLE_ATTRIBUTE ha = {ALPC_HANDLEFLG_INDIRECT, 0, 0, 1, 0};
-            status = write_attribute(attributes, allocated, ATTR_HANDLE, wow, &ha, sizeof(ha), g_handle_fields);
-            valid |= ATTR_HANDLE;
-        }
-    } else if ((enabled & ATTR_HANDLE) && m->Object && NT_SUCCESS(status)) {
-        ALPC_HANDLE_ATTRIBUTE ha = {};
-        HANDLE h;
-        /* the handle takes a reference of its own: the message keeps its one until it is freed. */
-        ObReferenceObject(m->Object);
-        status = ObCreateHandle(PsCurrentProcess(), m->Object, m->ObjectAccess, 0, &h);
-        if (!NT_SUCCESS(status))
-            ObDereferenceObject(m->Object);
-        if (NT_SUCCESS(status)) {
-            ha.Handle = (ULONG64)h;
-            ha.ObjectType = m->ObjectType;
-            ha.DesiredAccess = m->ObjectAccess;
-            status = write_attribute(attributes, allocated, ATTR_HANDLE, wow, &ha, sizeof(ha), g_handle_fields);
-            valid |= ATTR_HANDLE;
-        }
-    }
-    if ((enabled & ATTR_TOKEN) && m->Token && m->TellToken &&
-        NT_SUCCESS(status)) {
-        status = write_caller((PUCHAR)attributes + attribute_offset(allocated, ATTR_TOKEN, wow), m->TokenIds,
-                              sizeof(m->TokenIds));
-        valid |= ATTR_TOKEN;
-    }
-    if (NT_SUCCESS(status))
-        status = write_caller((PULONG)attributes + 1, &valid, sizeof(valid));
+  NTSTATUS status = write_message(buffer, m, id, callback, short_header);
+  if (!NT_SUCCESS(status) || !attributes)
     return status;
+
+  ULONG allocated;
+  status = read_caller(&allocated, attributes, sizeof(allocated));
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ULONG enabled = (m->Type & 0xFF) == LPC_CANCELED
+    ? allocated & ATTR_CONTEXT : allocated;
+  ULONG valid = 0;
+  PVOID view = nullptr;
+  HANDLE h = nullptr;
+  ALPC_PENDING *pending = nullptr;
+
+  if ((enabled & ATTR_SECURITY) && m->HasSecurity) {
+    ALPC_SECURITY_ATTRIBUTE sa = {};
+    status = write_attribute(attributes, allocated, ATTR_SECURITY, wow, &sa,
+                             sizeof(sa), g_security_fields);
+    valid |= ATTR_SECURITY;
+  }
+
+  if (NT_SUCCESS(status) && (enabled & ATTR_VIEW) && m->View &&
+      NT_SUCCESS(map_view(m->View, m->ViewSize, &view))) {
+    ALPC_VIEW_ATTRIBUTE va = {};
+    va.ViewBase = view;
+    va.ViewSize = m->ViewSize;
+    status = write_attribute(attributes, allocated, ATTR_VIEW, wow, &va,
+                             sizeof(va), g_view_fields);
+    valid |= ATTR_VIEW;
+  }
+
+  if (NT_SUCCESS(status) && (enabled & ATTR_CONTEXT) &&
+      (m->Type & 0xFF) != LPC_CONNECTION_REQUEST) {
+    ALPC_CONTEXT_ATTRIBUTE ca = {
+      m->PortContext, m->MessageContext, m->Sequence, id, callback, 0,
+    };
+    status = write_attribute(attributes, allocated, ATTR_CONTEXT, wow, &ca,
+                             sizeof(ca), g_context_fields);
+    valid |= ATTR_CONTEXT;
+  }
+
+  if (NT_SUCCESS(status) && (enabled & ATTR_HANDLE) && m->Object) {
+    ALPC_HANDLE_ATTRIBUTE ha = {};
+    if (port->Attributes.Flags & ALPC_PORFLG_INDIRECT_HANDLES) {
+      /* The receiver is told the count, and takes them with the id. */
+      pending = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pending),
+                                TAG_ALPC);
+      if (pending) {
+        pending->MessageId = id;
+        pending->Object = m->Object;
+        ObReferenceObject(pending->Object);
+        pending->ObjectType = m->ObjectType;
+        pending->Access = m->ObjectAccess;
+        ha.Flags = ALPC_HANDLEFLG_INDIRECT;
+        ha.ObjectType = 1;
+      }
+    }
+    else {
+      /* The handle takes a reference of its own. */
+      ObReferenceObject(m->Object);
+      if (NT_SUCCESS(ObCreateHandle(PsCurrentProcess(), m->Object,
+                                    m->ObjectAccess, 0, &h))) {
+        ha.Handle = (ULONG64)h;
+        ha.ObjectType = m->ObjectType;
+        ha.DesiredAccess = m->ObjectAccess;
+      }
+      else {
+        h = nullptr;
+        ObDereferenceObject(m->Object);
+      }
+    }
+    if (pending || h) {
+      status = write_attribute(attributes, allocated, ATTR_HANDLE, wow, &ha,
+                               sizeof(ha), g_handle_fields);
+      valid |= ATTR_HANDLE;
+    }
+  }
+
+  if (NT_SUCCESS(status) && (enabled & ATTR_TOKEN) && m->Token &&
+      m->TellToken) {
+    PUCHAR at = (PUCHAR)attributes +
+      attribute_offset(allocated, ATTR_TOKEN, wow);
+    status = write_caller(at, m->TokenIds, sizeof(m->TokenIds));
+    valid |= ATTR_TOKEN;
+  }
+
+  if (NT_SUCCESS(status))
+    status = write_caller((PULONG)attributes + 1, &valid, sizeof(valid));
+  if (!NT_SUCCESS(status)) {
+    free_pending(pending);
+    if (h)
+      NtClose(h);
+    if (view)
+      unmap_view(view);
+    return status;
+  }
+
+  if (view)
+    m->ReceiverView = view;
+  if (pending) {
+    /* An id comes again, so a handle never taken for it goes. */
+    free_pending(unlink_pending(port, id));
+    InsertTailList(&port->Handles, &pending->Links);
+  }
+  return STATUS_SUCCESS;
 }
 
 /* a thread that ends must not stay in a wait for a server, so the wait is a user mode one whatever the flags say. */
@@ -1633,112 +1864,278 @@ static NTSTATUS wait_flags(ULONG flags, PLARGE_INTEGER timeout, PKEVENT event)
     return KeWaitForSingleObject(event, UserRequest, UserMode, (flags & ALPC_MSGFLG_WAIT_ALERTABLE) != 0, timeout);
 }
 
-static NTSTATUS receive(ALPC_PORT *port, ULONG flags, PVOID buffer, PSIZE_T length, PVOID attributes,
-                        PLARGE_INTEGER timeout)
+static NTSTATUS probe_write(PVOID buffer, SIZE_T length)
 {
-    ALPC_PORT *queue = port->Kind == ALPC_KIND_SERVER ? port->Connection : port;
-    if (!queue)
-        return STATUS_INVALID_PARAMETER;
-    SIZE_T room = 0;
-    if (length && !NT_SUCCESS(read_caller(&room, length, sizeof(room))))
-        return STATUS_ACCESS_VIOLATION;
-    if (!length)
-        room = (SIZE_T)port->Attributes.MaxMessageLength + sizeof(ALPC_PORT_HEADER);
-    for (;;) {
-        if (!IsListEmpty(&queue->Queue))
-            break;
-        if (port->Kind == ALPC_KIND_CLIENT && port->State == PORT_DISCONNECTED)
-            return STATUS_PORT_DISCONNECTED;
-        KeResetEvent(&queue->Arrived);
-        NTSTATUS status = wait_flags(flags, timeout, &queue->Arrived);
-        if (status != STATUS_WAIT_0)
-            return status;
-    }
-    ALPC_MESSAGE *m = CONTAINING_RECORD(queue->Queue.Flink, ALPC_MESSAGE, Links);
-    SIZE_T header = SHORT_HEADER(flags) ? SHORT_HEADER_SIZE : sizeof(ALPC_PORT_HEADER);
-    if (room < header + m->DataLength) {
-        room = header + m->DataLength;
-        if (length)
-            write_caller(length, &room, sizeof(room));
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    RemoveEntryList(&m->Links);
-    if (IsListEmpty(&queue->Queue))
-        KeResetEvent(&queue->Arrived);
-    m->State = MSG_RECEIVED;
-    m->Receiver = PsCurrentProcess();
-    ULONG id = m->Id, callback = m->CallbackId;
-    BOOLEAN tracked = message_find(id) == m;
-    NTSTATUS status = deliver(port, m, id, callback, buffer, attributes, (flags & ALPC_MSGFLG_WOW64_CALL) != 0,
-                              SHORT_HEADER(flags));
-    /* a datagram, a reply or a notice is done once received. */
-    if (!tracked || !(m->Type & LPC_CONTINUATION_REQUIRED))
-        message_free(m);
-    return status;
+  if (KeGetPreviousMode() == KernelMode)
+    return STATUS_SUCCESS;
+
+  PUCHAR ends[] = {buffer, (PUCHAR)buffer + length - 1};
+  NTSTATUS status = STATUS_SUCCESS;
+  for (ULONG i = 0; i < RTL_NUMBER_OF(ends) && NT_SUCCESS(status); i++) {
+    UCHAR byte;
+    status = read_caller(&byte, ends[i], sizeof(byte));
+    if (NT_SUCCESS(status))
+      status = write_caller(ends[i], &byte, sizeof(byte));
+  }
+  return status;
 }
 
-/* a reply to a message this process received: the sender wakes, or gets it in its queue. */
-static NTSTATUS reply_to(ALPC_PORT *port, const ALPC_PORT_HEADER *header, PUCHAR data, PVOID attributes, BOOLEAN wow)
+/*
+ * As AlpcpReceiveMessage does before it takes a message: the header, the
+ * attributes and the length of the receiver must be writable.
+ */
+static NTSTATUS probe_receive(ULONG flags, PVOID buffer, PSIZE_T length,
+                              PVOID attributes, SIZE_T *room)
 {
-    ALPC_MESSAGE *m = message_find(header->MessageId);
-    if (!m || m->State != MSG_RECEIVED || m->Receiver != PsCurrentProcess() ||
-        (m->Type & 0xFF) == LPC_CONNECTION_REQUEST)
-        return STATUS_ALPC_REPLY_MISMATCH;
-    if (m->Status == STATUS_REQUEST_CANCELED) {
-      complete(m, STATUS_CANCELLED);
-      return STATUS_REQUEST_CANCELED;
-    }
-    if (!(m->Type & LPC_CONTINUATION_REQUIRED)) {
-        message_free(m);
-        return STATUS_SUCCESS;
-    }
-    ALPC_MESSAGE *reply = notice_new(
-      LPC_REPLY | (header->Type & LPC_NO_IMPERSONATE), 0);
-    if (!reply)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    reply->DataLength = header->DataLength;
-    reply->Data = data;
-    reply->Process = (ULONG64)PsCurrentProcess()->UniqueProcessId;
-    reply->Thread = (ULONG64)PsCurrentThread()->Cid.UniqueThread;
-    reply->MessageContext = m->SenderMessageContext;
-    if (attributes) {
-        ULONG head[2];
-        NTSTATUS status = read_caller(head, attributes, sizeof(head));
-        if (NT_SUCCESS(status) && (head[1] & head[0] & ATTR_VIEW)) {
-            ALPC_VIEW_ATTRIBUTE va;
-            status = read_attribute(&va, sizeof(va), attributes, head[0], ATTR_VIEW, wow, g_view_fields);
-            /* the view the request brought is let go of here, and one of this side may go back with the reply. */
-            if (NT_SUCCESS(status) && (va.Flags & ALPC_VIEWFLG_UNMAP_EXISTING) && m->ReceiverView) {
-                unmap_view(m->ReceiverView);
-                m->ReceiverView = nullptr;
-            }
-            if (NT_SUCCESS(status) && va.ViewBase) {
-                ALPC_VIEW *v = find_view(PsCurrentProcess(), va.ViewBase);
-                if (v) {
-                    reply->View = v->Section;
-                    ObReferenceObject(reply->View);
-                    reply->ViewSize = va.ViewSize && va.ViewSize <= v->Size ? va.ViewSize : v->Size;
-                }
-            }
-        }
-    }
-    if (attributes) {
-        ULONG head[2];
-        NTSTATUS status = read_caller(head, attributes, sizeof(head));
-        if (NT_SUCCESS(status) && (head[1] & head[0] & ATTR_HANDLE))
-            status = capture_handle(reply, attributes, head[0], wow);
-        if (!NT_SUCCESS(status)) {
-            /* the caller frees the data of a reply that failed. */
-            reply->Data = nullptr;
-            message_free(reply);
-            return status;
-        }
-    }
-    reply->Id = m->Id;
-    reply->CallbackId = m->CallbackId;
-    m->Reply = reply;
-    complete(m, STATUS_SUCCESS);
+  NTSTATUS status = probe_write(buffer, SHORT_HEADER(flags)
+    ? SHORT_HEADER_SIZE : sizeof(ALPC_PORT_HEADER));
+
+  if (NT_SUCCESS(status) && attributes) {
+    ULONG allocated;
+    status = read_caller(&allocated, attributes, sizeof(allocated));
+    if (NT_SUCCESS(status))
+      status = probe_write(attributes, attributes_size(
+        allocated, (flags & ALPC_MSGFLG_WOW64_CALL) != 0));
+  }
+
+  if (NT_SUCCESS(status) && length) {
+    status = read_caller(room, length, sizeof(*room));
+    if (NT_SUCCESS(status))
+      status = write_caller(length, room, sizeof(*room));
+  }
+  return status;
+}
+
+static LONGLONG time_left(LONGLONG timeout, ULONG64 start)
+{
+  if (timeout >= 0)
+    return timeout;
+
+  ULONG64 whole = 0 - (ULONG64)timeout;
+  ULONG64 spent = KiQueryInterruptTime() - start;
+  return spent < whole ? (LONGLONG)(spent - whole) : 0;
+}
+
+/* Another receiver may take the message that woke this one. */
+static NTSTATUS await_message(ALPC_PORT *port, ALPC_PORT *queue, ULONG flags,
+                              PLARGE_INTEGER timeout)
+{
+  ULONG64 start = KiQueryInterruptTime();
+
+  while (IsListEmpty(&queue->Queue)) {
+    if (port->Kind == ALPC_KIND_CLIENT && port->State == PORT_DISCONNECTED)
+      return STATUS_PORT_DISCONNECTED;
+
+    LARGE_INTEGER left = {};
+    if (timeout)
+      left.QuadPart = time_left(timeout->QuadPart, start);
+    KeResetEvent(&queue->Arrived);
+    NTSTATUS status = wait_flags(flags, timeout ? &left : nullptr,
+                                 &queue->Arrived);
+    if (status != STATUS_WAIT_0)
+      return status;
+  }
+  return STATUS_SUCCESS;
+}
+
+/* Hands the first message of the queue to the caller. */
+static NTSTATUS take_message(ALPC_PORT *port, ALPC_PORT *queue, ULONG flags,
+                             PVOID buffer, PVOID attributes,
+                             PVOID *port_context)
+{
+  ALPC_MESSAGE *m = CONTAINING_RECORD(queue->Queue.Flink, ALPC_MESSAGE, Links);
+  RemoveEntryList(&m->Links);
+  if (IsListEmpty(&queue->Queue))
+    KeResetEvent(&queue->Arrived);
+  m->State = MSG_RECEIVED;
+  m->Receiver = PsCurrentProcess();
+
+  PVOID context = m->PortContext;
+  BOOLEAN tracked = message_find(m->Id) == m;
+  m->Holds++;
+  NTSTATUS status = deliver(port, m, m->Id, m->CallbackId, buffer, attributes,
+                            (flags & ALPC_MSGFLG_WOW64_CALL) != 0,
+                            SHORT_HEADER(flags));
+  if (NT_SUCCESS(status) && port_context)
+    status = write_caller(port_context, &context, sizeof(context));
+  if (!message_release(m))
+    return status;
+
+  if (!NT_SUCCESS(status) && m->State == MSG_RECEIVED)
+    lose(m);
+  /* A datagram, a reply or a notice is done once received. */
+  else if (!tracked || !(m->Type & LPC_CONTINUATION_REQUIRED))
+    message_free(m);
+  return status;
+}
+
+static NTSTATUS receive(ALPC_PORT *port, ULONG flags, PVOID buffer,
+                        PSIZE_T length, PVOID attributes,
+                        PLARGE_INTEGER timeout)
+{
+  ALPC_PORT *queue = port->Kind == ALPC_KIND_SERVER ? port->Connection : port;
+  if (!queue)
+    return STATUS_INVALID_PARAMETER;
+
+  SIZE_T room = port->Attributes.MaxMessageLength + sizeof(ALPC_PORT_HEADER);
+  NTSTATUS status = probe_receive(flags, buffer, length, attributes, &room);
+  if (NT_SUCCESS(status))
+    status = await_message(port, queue, flags, timeout);
+  if (status != STATUS_SUCCESS)
+    return status;
+
+  ALPC_MESSAGE *m = CONTAINING_RECORD(queue->Queue.Flink, ALPC_MESSAGE, Links);
+  SIZE_T need = m->DataLength + (SHORT_HEADER(flags)
+    ? SHORT_HEADER_SIZE : sizeof(ALPC_PORT_HEADER));
+  if (room >= need)
+    return take_message(port, queue, flags, buffer, attributes, nullptr);
+
+  if (length)
+    status = write_caller(length, &need, sizeof(need));
+  return NT_SUCCESS(status) ? STATUS_BUFFER_TOO_SMALL : status;
+}
+
+/* The reply a sender slept for, in the room it gave before it sent. */
+static NTSTATUS receive_reply(ALPC_PORT *port, ALPC_MESSAGE *m, ULONG flags,
+                              PVOID buffer, PSIZE_T length, SIZE_T room,
+                              PVOID attributes)
+{
+  ALPC_MESSAGE *reply = m->Reply;
+  reply->PortContext = port->Context;
+  reply->Sequence = ++port->Sequence;
+  if (!buffer)
     return STATUS_SUCCESS;
+
+  SIZE_T total = reply->DataLength + (SHORT_HEADER(flags)
+    ? SHORT_HEADER_SIZE : sizeof(ALPC_PORT_HEADER));
+  NTSTATUS status = length
+    ? write_caller(length, &total, sizeof(total)) : STATUS_SUCCESS;
+  if (!NT_SUCCESS(status))
+    return status;
+  if (room < total)
+    return STATUS_BUFFER_TOO_SMALL;
+
+  return deliver(port, reply, m->Id, m->CallbackId, buffer, attributes,
+                 (flags & ALPC_MSGFLG_WOW64_CALL) != 0, SHORT_HEADER(flags));
+}
+
+/* The view a reply sends or lets go of, and the handle it carries. */
+static NTSTATUS attach_reply(ALPC_MESSAGE *m, ALPC_MESSAGE *reply,
+                             PVOID attributes, BOOLEAN wow)
+{
+  if (!attributes)
+    return STATUS_SUCCESS;
+
+  ULONG head[2];
+  NTSTATUS status = read_caller(head, attributes, sizeof(head));
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ULONG allocated = head[0];
+  ULONG valid = head[0] & head[1];
+  if (valid & ATTR_VIEW) {
+    ALPC_VIEW_ATTRIBUTE va;
+    status = read_attribute(&va, sizeof(va), attributes, allocated, ATTR_VIEW,
+                            wow, g_view_fields);
+    if (!NT_SUCCESS(status))
+      return status;
+
+    /* The view the request brought goes before one of this side is sent. */
+    PVOID received = m->ReceiverView;
+    if ((va.Flags & ALPC_VIEWFLG_UNMAP_EXISTING) && received) {
+      m->ReceiverView = nullptr;
+      unmap_view(received);
+    }
+
+    ALPC_VIEW *v = va.ViewBase
+      ? find_view(PsCurrentProcess(), va.ViewBase) : nullptr;
+    if (v) {
+      reply->View = v->Section;
+      ObReferenceObject(reply->View);
+      reply->ViewSize = va.ViewSize && va.ViewSize <= v->Size
+        ? va.ViewSize : v->Size;
+    }
+  }
+
+  return valid & ATTR_HANDLE
+    ? capture_handle(reply, attributes, allocated, wow) : STATUS_SUCCESS;
+}
+
+/*
+ * A reply to a message this process received: the sender wakes, or gets it in
+ * its queue. The data is the caller's to free when this fails.
+ */
+static NTSTATUS reply_to(ALPC_PORT *port, const ALPC_PORT_HEADER *header,
+                         PUCHAR data, PVOID attributes, BOOLEAN wow)
+{
+  ALPC_MESSAGE *m = message_find(header->MessageId);
+  if (!m || m->State != MSG_RECEIVED || m->Receiver != PsCurrentProcess() ||
+      (m->Type & 0xFF) == LPC_CONNECTION_REQUEST)
+    return STATUS_ALPC_REPLY_MISMATCH;
+
+  if (m->Status == STATUS_REQUEST_CANCELED) {
+    complete(m, STATUS_CANCELLED);
+    return STATUS_REQUEST_CANCELED;
+  }
+  if (!(m->Type & LPC_CONTINUATION_REQUIRED)) {
+    message_free(m);
+    if (data)
+      ExFreePool(data);
+    return STATUS_SUCCESS;
+  }
+
+  m->Holds++;
+  ALPC_MESSAGE *reply = notice_new(
+    LPC_REPLY | (header->Type & LPC_NO_IMPERSONATE), 0);
+  NTSTATUS status = reply
+    ? attach_reply(m, reply, attributes, wow) : STATUS_INSUFFICIENT_RESOURCES;
+  BOOLEAN alive = message_release(m);
+  /* The sender may have gone or cancelled while the attributes were read. */
+  if (NT_SUCCESS(status) && (!alive || m->State != MSG_RECEIVED)) {
+    status = STATUS_ALPC_REPLY_MISMATCH;
+  }
+  else if (NT_SUCCESS(status) && m->Status == STATUS_REQUEST_CANCELED) {
+    complete(m, STATUS_CANCELLED);
+    status = STATUS_REQUEST_CANCELED;
+  }
+  if (!NT_SUCCESS(status)) {
+    message_free(reply);
+    return status;
+  }
+
+  reply->Id = m->Id;
+  reply->CallbackId = m->CallbackId;
+  reply->DataLength = header->DataLength;
+  reply->Data = data;
+  reply->Process = (ULONG64)PsCurrentProcess()->UniqueProcessId;
+  reply->Thread = (ULONG64)PsCurrentThread()->Cid.UniqueThread;
+  reply->MessageContext = m->SenderMessageContext;
+  m->Reply = reply;
+  complete(m, STATUS_SUCCESS);
+  return STATUS_SUCCESS;
+}
+
+/* Queues a message at the peer, unless the connection ended meanwhile. */
+static BOOLEAN send_message(ALPC_PORT *port, ALPC_PORT *peer, ALPC_MESSAGE *m)
+{
+  if (port->Kind != ALPC_KIND_CONNECTION && port->State != PORT_CONNECTED)
+    return FALSE;
+
+  m->From = port;
+  ObReferenceObject(port);
+  m->To = peer;
+  ObReferenceObject(peer);
+  m->PortContext = peer->Context;
+  m->Sequence = ++peer->Sequence;
+  /*
+   * Measured: the token is told with the first message of a connection and
+   * after it changes.
+   */
+  m->TellToken = memcmp(peer->TokenIds, m->TokenIds, sizeof(m->TokenIds)) != 0;
+  memcpy(peer->TokenIds, m->TokenIds, sizeof(m->TokenIds));
+
+  enqueue(peer->Kind == ALPC_KIND_SERVER ? peer->Connection : peer, m);
+  return TRUE;
 }
 
 NTSTATUS NTAPI ExCsrSendWaitReceivePort(PVOID object, ULONG flags, PVOID send, PVOID send_attributes, PVOID receive,
@@ -1766,6 +2163,16 @@ NTSTATUS NTAPI NtAlpcSendWaitReceivePort(HANDLE handle, ULONG flags, PVOID send,
                                 : STATUS_INVALID_PARAMETER;
         ObDereferenceObject(port);
         return status;
+    }
+    /* the room for a reply is known before anything is sent. */
+    SIZE_T room = (SIZE_T)-1;
+    if (receive_buffer && (flags & ALPC_MSGFLG_SYNC_REQUEST)) {
+        status = probe_receive(flags, receive_buffer, length,
+                               receive_attributes, &room);
+        if (!NT_SUCCESS(status)) {
+            ObDereferenceObject(port);
+            return status;
+        }
     }
     ALPC_PORT_HEADER header;
     ULONG header_size = SHORT_HEADER(flags) ? SHORT_HEADER_SIZE : sizeof(header);
@@ -1813,10 +2220,12 @@ NTSTATUS NTAPI NtAlpcSendWaitReceivePort(HANDLE handle, ULONG flags, PVOID send,
         ObDereferenceObject(port);
         return STATUS_PORT_DISCONNECTED;
     }
+    ObReferenceObject(peer);
     ALPC_MESSAGE *m = message_new();
     if (!m) {
         if (data)
             ExFreePool(data);
+        ObDereferenceObject(peer);
         ObDereferenceObject(port);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1833,26 +2242,18 @@ NTSTATUS NTAPI NtAlpcSendWaitReceivePort(HANDLE handle, ULONG flags, PVOID send,
         m->Type = (header.Type & (LPC_KERNELMODE_MESSAGE | 0xFF)) | LPC_CONTINUATION_REQUIRED;
     m->Process = (ULONG64)PsCurrentProcess()->UniqueProcessId;
     m->Thread = (ULONG64)PsCurrentThread()->Cid.UniqueThread;
-    m->From = port;
-    ObReferenceObject(port);
-    m->To = peer;
-    ObReferenceObject(peer);
-    m->PortContext = peer->Context;
-    m->Sequence = ++peer->Sequence;
+    BOOLEAN sync = (flags & ALPC_MSGFLG_SYNC_REQUEST) &&
+      (m->Type & LPC_CONTINUATION_REQUIRED);
+    m->Waiting = sync;
     status = attach(m, port, send_attributes, (flags & ALPC_MSGFLG_WOW64_CALL) != 0);
-    /* measured: the token is told with the first message of a connection and after it changes. */
-    m->TellToken = memcmp(peer->TokenIds, m->TokenIds, sizeof(m->TokenIds)) != 0;
-    memcpy(peer->TokenIds, m->TokenIds, sizeof(m->TokenIds));
+    if (NT_SUCCESS(status) && !send_message(port, peer, m))
+        status = STATUS_PORT_DISCONNECTED;
+    ObDereferenceObject(peer);
     if (!NT_SUCCESS(status)) {
         message_free(m);
         ObDereferenceObject(port);
         return status;
     }
-    BOOLEAN sync = (flags & ALPC_MSGFLG_SYNC_REQUEST) &&
-      (m->Type & LPC_CONTINUATION_REQUIRED);
-    m->Waiting = sync;
-    ALPC_PORT *queue = peer->Kind == ALPC_KIND_SERVER ? peer->Connection : peer;
-    enqueue(queue, m);
     if (!sync) {
         status = receive_buffer ? receive(port, flags, receive_buffer, length, receive_attributes, until)
                                 : STATUS_SUCCESS;
@@ -1861,35 +2262,15 @@ NTSTATUS NTAPI NtAlpcSendWaitReceivePort(HANDLE handle, ULONG flags, PVOID send,
     }
     status = wait_flags(flags, until, &m->Done);
     if (status != STATUS_WAIT_0 && m->State != MSG_DONE) {
-        /* the sender leaves: a reply that comes later finds no one, and a message not received yet goes. */
-        m->Waiting = FALSE;
-        if (m->State == MSG_QUEUED) {
-            RemoveEntryList(&m->Links);
-            message_free(m);
-        }
+        /* a reply that comes later finds no one. */
+        leave(m);
         ObDereferenceObject(port);
         return status;
     }
     status = m->Status;
-    ALPC_MESSAGE *reply = m->Reply;
-    if (NT_SUCCESS(status) && reply) {
-        reply->PortContext = port->Context;
-        reply->Sequence = ++port->Sequence;
-        if (receive_buffer) {
-            SIZE_T room = 0;
-            if (length)
-                read_caller(&room, length, sizeof(room));
-            SIZE_T total = (SHORT_HEADER(flags) ? SHORT_HEADER_SIZE : sizeof(ALPC_PORT_HEADER)) + reply->DataLength;
-            if (length && room < total) {
-                status = STATUS_BUFFER_TOO_SMALL;
-            } else {
-                status = deliver(port, reply, m->Id, m->CallbackId, receive_buffer, receive_attributes,
-                                 (flags & ALPC_MSGFLG_WOW64_CALL) != 0, SHORT_HEADER(flags));
-                if (NT_SUCCESS(status) && length)
-                    write_caller(length, &total, sizeof(total));
-            }
-        }
-    }
+    if (NT_SUCCESS(status) && m->Reply)
+        status = receive_reply(port, m, flags, receive_buffer, length, room,
+                               receive_attributes);
     message_free(m);
     ObDereferenceObject(port);
     return status;
@@ -1953,12 +2334,7 @@ NTSTATUS NTAPI NtAlpcDisconnectPort(HANDLE port_handle, ULONG flags)
     NTSTATUS status = reference_port(port_handle, &port);
     if (!NT_SUCCESS(status))
         return status;
-    if (port->Kind == ALPC_KIND_CONNECTION) {
-        port->State = PORT_DISCONNECTED;
-        fail_queue(port, STATUS_PORT_CONNECTION_REFUSED);
-    } else {
-        disconnect(port);
-    }
+    shut_down(port);
     ObDereferenceObject(port);
     return STATUS_SUCCESS;
 }
@@ -2063,51 +2439,59 @@ NTSTATUS NTAPI NtAlpcOpenSenderThread(PHANDLE handle, HANDLE port_handle, PVOID 
     return open_sender(handle, port_handle, message, access, TRUE);
 }
 
-/* AlpcMessageHandleInformation: a handle a message carried, made in the receiver as the sender asked. */
-static NTSTATUS take_handle(HANDLE port_handle, PVOID message, PVOID info, ULONG length)
+/* AlpcMessageHandleInformation: a handle a message carried. */
+static NTSTATUS take_handle(HANDLE port_handle, PVOID message, PVOID info,
+                            ULONG length)
 {
-    struct {
-        ULONG Index, Flags, Handle, ObjectType;
-        ACCESS_MASK GrantedAccess;
-    } hi;
-    if (length < sizeof(hi))
-        return STATUS_INFO_LENGTH_MISMATCH;
-    ALPC_PORT_HEADER header;
-    NTSTATUS status = read_caller(&header, message, sizeof(header));
-    if (NT_SUCCESS(status))
-        status = read_caller(&hi, info, sizeof(hi));
-    if (!NT_SUCCESS(status))
-        return status;
-    ALPC_PORT *port;
-    status = reference_port(port_handle, &port);
-    if (!NT_SUCCESS(status))
-        return status;
-    ALPC_PENDING *found = nullptr;
-    for (LIST_ENTRY *e = port->Handles.Flink; e != &port->Handles && !found; e = e->Flink) {
-        ALPC_PENDING *p = CONTAINING_RECORD(e, ALPC_PENDING, Links);
-        if (p->MessageId == header.MessageId)
-            found = p;
-    }
-    if (!found || hi.Index) {
-        status = STATUS_NOT_FOUND;
-    } else {
-        HANDLE h;
-        /* the handle takes the reference the pending entry held. */
-        status = ObCreateHandle(PsCurrentProcess(), found->Object, found->Access, 0, &h);
-        if (NT_SUCCESS(status)) {
-            hi.Flags = 0;
-            hi.Handle = (ULONG)(ULONG_PTR)h;
-            hi.ObjectType = found->ObjectType;
-            hi.GrantedAccess = found->Access;
-            status = write_caller(info, &hi, sizeof(hi));
-        } else {
-            ObDereferenceObject(found->Object);
-        }
-        RemoveEntryList(&found->Links);
-        ExFreePool(found);
-    }
-    ObDereferenceObject(port);
+  struct {
+    ULONG Index, Flags, Handle, ObjectType;
+    ACCESS_MASK GrantedAccess;
+  } hi;
+  if (length < sizeof(hi))
+    return STATUS_INFO_LENGTH_MISMATCH;
+
+  ALPC_PORT_HEADER header;
+  NTSTATUS status = read_caller(&header, message, sizeof(header));
+  if (NT_SUCCESS(status))
+    status = read_caller(&hi, info, sizeof(hi));
+  if (!NT_SUCCESS(status))
     return status;
+
+  ALPC_PORT *port;
+  status = reference_port(port_handle, &port);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  ALPC_PENDING *p = hi.Index
+    ? nullptr : unlink_pending(port, header.MessageId);
+  if (!p) {
+    ObDereferenceObject(port);
+    return STATUS_NOT_FOUND;
+  }
+
+  HANDLE h;
+  ObReferenceObject(p->Object);
+  status = ObCreateHandle(PsCurrentProcess(), p->Object, p->Access, 0, &h);
+  if (NT_SUCCESS(status)) {
+    hi.Flags = 0;
+    hi.Handle = (ULONG)(ULONG_PTR)h;
+    hi.ObjectType = p->ObjectType;
+    hi.GrantedAccess = p->Access;
+    status = write_caller(info, &hi, sizeof(hi));
+    if (!NT_SUCCESS(status))
+      NtClose(h);
+  }
+  else {
+    ObDereferenceObject(p->Object);
+  }
+
+  /* The receiver may ask again for one it did not get. */
+  if (NT_SUCCESS(status))
+    free_pending(p);
+  else
+    InsertHeadList(&port->Handles, &p->Links);
+  ObDereferenceObject(port);
+  return status;
 }
 
 NTSTATUS NTAPI NtAlpcQueryInformationMessage(HANDLE port_handle, PVOID message, ULONG klass, PVOID info, ULONG length,
@@ -2299,12 +2683,19 @@ NTSTATUS NTAPI NtAlpcSetInformation(HANDLE port_handle, ULONG klass,
       else if (NT_SUCCESS(status)) {
         port->CompletionPort = object;
         port->CompletionKey = completion.Key;
+
+        /* A post can yield, and what arrives from now on posts its own. */
+        ULONG queued = 0;
         for (LIST_ENTRY *e = port->Queue.Flink;
              e != &port->Queue;
-             e = e->Flink) {
+             e = e->Flink)
+          queued++;
+
+        ObReferenceObject(object);
+        while (queued--)
           IopQueueCompletion(object, completion.Key, nullptr,
                              STATUS_SUCCESS, 0);
-        }
+        ObDereferenceObject(object);
       }
       break;
     }
@@ -2766,6 +3157,15 @@ NTSTATUS NTAPI NtSecureConnectPort(PHANDLE port_handle,
   request->EffectiveOnly = qos.EffectiveOnly;
   request->TellToken = TRUE;
 
+  /* The listener may have closed while the request was made. */
+  if (server_port->State != PORT_OPEN) {
+    message_free(request);
+    if (client_base)
+      MiUnmapViewOfSection(PsCurrentProcess(), client_base);
+    ObDereferenceObject(server_port);
+    return STATUS_PORT_CONNECTION_REFUSED;
+  }
+
   ULONG max_msg = (ULONG)server_port->Attributes.MaxMessageLength;
   enqueue(server_port, request);
   ObDereferenceObject(server_port);
@@ -2773,29 +3173,30 @@ NTSTATUS NTAPI NtSecureConnectPort(PHANDLE port_handle,
   status = KeWaitForSingleObject(&request->Done, UserRequest, UserMode,
                                  FALSE, nullptr);
   if (status != STATUS_WAIT_0 && request->State != MSG_DONE) {
-    request->Waiting = FALSE;
-    if (request->State == MSG_QUEUED) {
-      RemoveEntryList(&request->Links);
-      message_free(request);
-    }
+    PVOID server_base = request->ServerViewClientBase;
+    request->ServerViewClientBase = nullptr;
+    leave(request);
     if (client_base)
       MiUnmapViewOfSection(PsCurrentProcess(), client_base);
+    if (server_base)
+      MiUnmapViewOfSection(PsCurrentProcess(), server_base);
     return status;
   }
 
   status = request->Status;
-  ALPC_MESSAGE *reply = request->Reply;
-  request->Reply = nullptr;
-
+  HANDLE h = nullptr;
   if (NT_SUCCESS(status)) {
-    HANDLE h = nullptr;
     ObReferenceObject(client);
     status = ObInsertObject(client, PORT_ALL_ACCESS, 0, &h);
-    if (NT_SUCCESS(status)) {
-      client->Context = h;
-      status = ObStoreHandle(port_handle, h);
+    if (!NT_SUCCESS(status)) {
+      h = nullptr;
+      disconnect(client);
     }
-    if (NT_SUCCESS(status) && client_view) {
+  }
+
+  if (NT_SUCCESS(status)) {
+    client->Context = h;
+    if (client_view) {
       cv.ViewBase = client_base;
       cv.ViewSize = client_view_size;
       cv.ViewRemoteBase = request->ClientViewRemoteBase;
@@ -2808,24 +3209,29 @@ NTSTATUS NTAPI NtSecureConnectPort(PHANDLE port_handle,
     }
     if (NT_SUCCESS(status) && max_message_length)
       status = write_caller(max_message_length, &max_msg, sizeof(max_msg));
-    if (NT_SUCCESS(status) && reply && connection_information_length) {
-      ULONG copy_len = reply->DataLength < info_len
+    if (NT_SUCCESS(status) && connection_information_length) {
+      /* AlpcpReceiveLegacyConnectionReply cuts the reply to the room. */
+      const ALPC_MESSAGE *reply = request->Reply;
+      ULONG copied = reply->DataLength < info_len
         ? reply->DataLength : info_len;
-      if (copy_len && connection_information)
-        status = write_caller(connection_information, reply->Data, copy_len);
-      if (NT_SUCCESS(status)) {
-        ULONG out_len = reply->DataLength;
-        status = write_caller(connection_information_length, &out_len,
-                              sizeof(out_len));
-      }
+      status = write_caller(connection_information, reply->Data, copied);
+      if (NT_SUCCESS(status))
+        status = write_caller(connection_information_length, &copied,
+                              sizeof(copied));
     }
-  }
-  else {
-    if (client_base)
-      MiUnmapViewOfSection(PsCurrentProcess(), client_base);
+
+    /* The handle is told last, so that a failure closes the connection. */
+    if (NT_SUCCESS(status))
+      status = ObStoreHandle(port_handle, h);
+    else
+      NtClose(h);
   }
 
-  message_free(reply);
+  if (!NT_SUCCESS(status)) {
+    if (client_base)
+      MiUnmapViewOfSection(PsCurrentProcess(), client_base);
+    drop_server_view(request);
+  }
   message_free(request);
   return status;
 }
@@ -2837,39 +3243,13 @@ static NTSTATUS receive_lpc(ALPC_PORT *port, PVOID *port_context,
   if (!queue)
     return STATUS_INVALID_PARAMETER;
 
-  for (;;) {
-    if (!IsListEmpty(&queue->Queue))
-      break;
-    if (port->Kind == ALPC_KIND_CLIENT && port->State == PORT_DISCONNECTED)
-      return STATUS_PORT_DISCONNECTED;
-    KeResetEvent(&queue->Arrived);
-    NTSTATUS status = KeWaitForSingleObject(&queue->Arrived, UserRequest,
-                                            UserMode, FALSE, timeout);
-    if (status != STATUS_WAIT_0)
-      return status;
-  }
+  NTSTATUS status = probe_write(receive_message, sizeof(ALPC_PORT_HEADER));
+  if (NT_SUCCESS(status))
+    status = await_message(port, queue, 0, timeout);
+  if (status != STATUS_SUCCESS)
+    return status;
 
-  ALPC_MESSAGE *m = CONTAINING_RECORD(queue->Queue.Flink, ALPC_MESSAGE, Links);
-  RemoveEntryList(&m->Links);
-  if (IsListEmpty(&queue->Queue))
-    KeResetEvent(&queue->Arrived);
-
-  m->State = MSG_RECEIVED;
-  m->Receiver = PsCurrentProcess();
-  ULONG id = m->Id;
-  ULONG callback = m->CallbackId;
-  PVOID ctx = m->PortContext;
-  BOOLEAN tracked = message_find(id) == m;
-
-  NTSTATUS status = deliver(port, m, id, callback, receive_message, nullptr,
-                            FALSE, FALSE);
-  if (NT_SUCCESS(status) && port_context)
-    status = write_caller(port_context, &ctx, sizeof(ctx));
-
-  if (!tracked || !(m->Type & LPC_CONTINUATION_REQUIRED))
-    message_free(m);
-
-  return status;
+  return take_message(port, queue, 0, receive_message, nullptr, port_context);
 }
 
 static NTSTATUS lpc_reply_message(ALPC_PORT *port, PVOID reply_message)
@@ -2909,6 +3289,8 @@ static NTSTATUS lpc_send_message(ALPC_PORT *port, PVOID request_message,
 {
   ALPC_PORT_HEADER header = {};
   NTSTATUS status = read_caller(&header, request_message, sizeof(header));
+  if (NT_SUCCESS(status) && wait_reply)
+    status = probe_write(reply_message, sizeof(header));
   if (!NT_SUCCESS(status))
     return status;
   if (header.TotalLength < sizeof(header) + header.DataLength)
@@ -2939,10 +3321,12 @@ static NTSTATUS lpc_send_message(ALPC_PORT *port, PVOID request_message,
     return STATUS_PORT_DISCONNECTED;
   }
 
+  ObReferenceObject(peer);
   ALPC_MESSAGE *m = message_new();
   if (!m) {
     if (data)
       ExFreePool(data);
+    ObDereferenceObject(peer);
     return STATUS_INSUFFICIENT_RESOURCES;
   }
 
@@ -2954,47 +3338,34 @@ static NTSTATUS lpc_send_message(ALPC_PORT *port, PVOID request_message,
   m->Type |= header.Type & LPC_NO_IMPERSONATE;
   m->Process = (ULONG64)PsCurrentProcess()->UniqueProcessId;
   m->Thread = (ULONG64)PsCurrentThread()->Cid.UniqueThread;
-  m->From = port;
-  ObReferenceObject(port);
-  m->To = peer;
-  ObReferenceObject(peer);
-  m->PortContext = peer->Context;
-  m->Sequence = ++peer->Sequence;
 
   PTOKEN token = sender_token();
   token_ids(token, m->TokenIds);
   m->Token = token;
   m->Level = port->Attributes.SecurityQos.ImpersonationLevel;
   m->EffectiveOnly = port->Attributes.SecurityQos.EffectiveOnly;
-  m->TellToken = memcmp(peer->TokenIds, m->TokenIds, sizeof(m->TokenIds)) != 0;
-  memcpy(peer->TokenIds, m->TokenIds, sizeof(m->TokenIds));
   m->Waiting = wait_reply;
 
-  ALPC_PORT *queue = peer->Kind == ALPC_KIND_SERVER ? peer->Connection : peer;
-  enqueue(queue, m);
-
+  BOOLEAN sent = send_message(port, peer, m);
+  ObDereferenceObject(peer);
+  if (!sent) {
+    message_free(m);
+    return STATUS_PORT_DISCONNECTED;
+  }
   if (!wait_reply)
     return STATUS_SUCCESS;
 
   status = KeWaitForSingleObject(&m->Done, UserRequest, UserMode,
                                  FALSE, nullptr);
   if (status != STATUS_WAIT_0 && m->State != MSG_DONE) {
-    m->Waiting = FALSE;
-    if (m->State == MSG_QUEUED) {
-      RemoveEntryList(&m->Links);
-      message_free(m);
-    }
+    leave(m);
     return status;
   }
 
   status = m->Status;
-  ALPC_MESSAGE *reply = m->Reply;
-  if (NT_SUCCESS(status) && reply && reply_message) {
-    reply->PortContext = port->Context;
-    reply->Sequence = ++port->Sequence;
-    status = deliver(port, reply, m->Id, m->CallbackId, reply_message,
-                     nullptr, FALSE, FALSE);
-  }
+  if (NT_SUCCESS(status) && m->Reply)
+    status = receive_reply(port, m, 0, reply_message, nullptr, (SIZE_T)-1,
+                           nullptr);
   message_free(m);
   return status;
 }
@@ -3061,6 +3432,74 @@ NTSTATUS NTAPI NtListenPort(HANDLE port_handle, PVOID connection_request)
   }
 }
 
+/* The server's section in both processes. What is mapped here is told. */
+static NTSTATUS map_server_view(ALPC_MESSAGE *request, PVOID server_view,
+                                PVOID *base)
+{
+  LPC_PORT_VIEW sv = {};
+  NTSTATUS status = read_caller(&sv, server_view, sizeof(sv));
+  if (NT_SUCCESS(status) && sv.Length != sizeof(sv))
+    status = STATUS_INVALID_PARAMETER;
+  PSECTION section = nullptr;
+  if (NT_SUCCESS(status))
+    status = ObReferenceHandleFor(sv.SectionHandle,
+                                  SECTION_MAP_READ | SECTION_MAP_WRITE,
+                                  MmSectionType, KeGetPreviousMode(),
+                                  &section);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  PVOID local = nullptr;
+  PVOID remote = nullptr;
+  SIZE_T local_size = sv.ViewSize;
+  SIZE_T remote_size = sv.ViewSize;
+  status = MiMapViewOfSection(section, PsCurrentProcess(), &local,
+                              sv.SectionOffset, &local_size,
+                              PAGE_READWRITE, 0);
+  if (NT_SUCCESS(status)) {
+    *base = local;
+    status = MiMapViewOfSection(section, request->Client->Owner, &remote,
+                                sv.SectionOffset, &remote_size,
+                                PAGE_READWRITE, 0);
+  }
+  ObDereferenceObject(section);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  request->ServerViewClientBase = remote;
+  request->ServerViewSize = remote_size;
+  sv.ViewBase = local;
+  sv.ViewSize = local_size;
+  sv.ViewRemoteBase = remote;
+  return write_caller(server_view, &sv, sizeof(sv));
+}
+
+/* The client's section in the server. */
+static NTSTATUS map_client_view(ALPC_MESSAGE *request, PVOID client_view,
+                                PVOID *base)
+{
+  LPC_REMOTE_PORT_VIEW cv = {};
+  NTSTATUS status = read_caller(&cv, client_view, sizeof(cv));
+  if (NT_SUCCESS(status) && cv.Length != sizeof(cv))
+    status = STATUS_INVALID_PARAMETER;
+  if (!NT_SUCCESS(status) || !request->ClientViewSection)
+    return status;
+
+  PVOID mapped = nullptr;
+  SIZE_T size = request->ClientViewSize;
+  status = MiMapViewOfSection(request->ClientViewSection, PsCurrentProcess(),
+                              &mapped, request->ClientViewOffset, &size,
+                              PAGE_READWRITE, 0);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  *base = mapped;
+  request->ClientViewRemoteBase = mapped;
+  cv.ViewBase = mapped;
+  cv.ViewSize = size;
+  return write_caller(client_view, &cv, sizeof(cv));
+}
+
 NTSTATUS NTAPI NtAcceptConnectPort(PHANDLE port_handle,
                                    PVOID port_context,
                                    PVOID connection_request,
@@ -3090,10 +3529,7 @@ NTSTATUS NTAPI NtAcceptConnectPort(PHANDLE port_handle,
   }
 
   ALPC_MESSAGE *request = message_find(header.MessageId);
-  if (!request ||
-      (request->Type & 0xFF) != LPC_CONNECTION_REQUEST ||
-      request->State != MSG_RECEIVED ||
-      request->Receiver != PsCurrentProcess()) {
+  if (!can_accept(request) || request->Receiver != PsCurrentProcess()) {
     message_free(reply);
     return STATUS_REPLY_MESSAGE_MISMATCH;
   }
@@ -3101,103 +3537,44 @@ NTSTATUS NTAPI NtAcceptConnectPort(PHANDLE port_handle,
   reply->Process = (ULONG64)PsCurrentProcess()->UniqueProcessId;
   reply->Thread = (ULONG64)PsCurrentThread()->Cid.UniqueThread;
   request->Reply = reply;
-
-  ALPC_PORT *client = request->Client;
-  ALPC_PORT *server = request->Server;
-  if (!accept_connection || !request->Waiting || !client || !server) {
+  request->Accepting = TRUE;
+  if (!accept_connection || !request->Waiting) {
     complete(request, STATUS_PORT_CONNECTION_REFUSED);
-    return STATUS_SUCCESS;
+    return accept_connection ? STATUS_PORT_DISCONNECTED : STATUS_SUCCESS;
   }
 
-  if (server_view) {
-    LPC_PORT_VIEW sv = {};
-    status = read_caller(&sv, server_view, sizeof(sv));
-    if (NT_SUCCESS(status) && sv.Length != sizeof(sv))
-      status = STATUS_INVALID_PARAMETER;
-    PSECTION section = nullptr;
-    if (NT_SUCCESS(status))
-      status = ObReferenceHandleFor(sv.SectionHandle,
-                                    SECTION_MAP_READ | SECTION_MAP_WRITE,
-                                    MmSectionType, KeGetPreviousMode(),
-                                    &section);
-    if (NT_SUCCESS(status)) {
-      PVOID local_base = nullptr;
-      PVOID remote_base = nullptr;
-      SIZE_T local_size = sv.ViewSize;
-      SIZE_T remote_size = sv.ViewSize;
-      status = MiMapViewOfSection(section, PsCurrentProcess(), &local_base,
-                                  sv.SectionOffset, &local_size,
-                                  PAGE_READWRITE, 0);
-      if (NT_SUCCESS(status)) {
-        status = MiMapViewOfSection(section, client->Owner, &remote_base,
-                                    sv.SectionOffset, &remote_size,
-                                    PAGE_READWRITE, 0);
-        if (!NT_SUCCESS(status))
-          MiUnmapViewOfSection(PsCurrentProcess(), local_base);
-      }
-      ObDereferenceObject(section);
-      if (NT_SUCCESS(status)) {
-        sv.ViewBase = local_base;
-        sv.ViewSize = local_size;
-        sv.ViewRemoteBase = remote_base;
-        request->ServerViewClientBase = remote_base;
-        request->ServerViewSize = remote_size;
-        status = write_caller(server_view, &sv, sizeof(sv));
-      }
-    }
-    if (!NT_SUCCESS(status)) {
-      complete(request, STATUS_PORT_CONNECTION_REFUSED);
-      return status;
-    }
-  }
-
-  if (client_view) {
-    LPC_REMOTE_PORT_VIEW cv = {};
-    status = read_caller(&cv, client_view, sizeof(cv));
-    if (NT_SUCCESS(status) && cv.Length != sizeof(cv))
-      status = STATUS_INVALID_PARAMETER;
-    if (NT_SUCCESS(status) && request->ClientViewSection) {
-      PVOID mapped = nullptr;
-      SIZE_T size = request->ClientViewSize;
-      status = MiMapViewOfSection(request->ClientViewSection,
-                                  PsCurrentProcess(), &mapped,
-                                  request->ClientViewOffset, &size,
-                                  PAGE_READWRITE, 0);
-      if (NT_SUCCESS(status)) {
-        cv.ViewBase = mapped;
-        cv.ViewSize = size;
-        request->ClientViewRemoteBase = mapped;
-        status = write_caller(client_view, &cv, sizeof(cv));
-      }
-    }
-    if (!NT_SUCCESS(status)) {
-      complete(request, STATUS_PORT_CONNECTION_REFUSED);
-      return status;
-    }
-  }
-
+  ALPC_PORT *server = request->Server;
+  ObReferenceObject(server);
+  server->PendingConnect = request;
   server->Context = port_context;
-  if (request->Queue)
-    server->Attributes = request->Queue->Attributes;
+  server->Attributes = request->Queue->Attributes;
   if (!server->Attributes.MaxMessageLength)
     server->Attributes.MaxMessageLength = LPC_MAX_MESSAGE_LENGTH;
 
-  HANDLE h = nullptr;
-  ObReferenceObject(server);
-  status = ObInsertObject(server, PORT_ALL_ACCESS, 0, &h);
-  if (NT_SUCCESS(status))
-    status = ObStoreHandle(port_handle, h);
-  if (!NT_SUCCESS(status)) {
-    complete(request, STATUS_PORT_CONNECTION_REFUSED);
-    return status;
+  PVOID server_base = nullptr;
+  PVOID client_base = nullptr;
+  if (server_view)
+    status = map_server_view(request, server_view, &server_base);
+  if (NT_SUCCESS(status) && client_view)
+    status = map_client_view(request, client_view, &client_base);
+  if (NT_SUCCESS(status)) {
+    join_ports(request->Client, server);
+    status = open_server(port_handle, server, FALSE);
   }
 
-  client->Peer = server;
-  ObReferenceObject(server);
-  server->Peer = client;
-  ObReferenceObject(client);
-  server->PendingConnect = request;
-  return STATUS_SUCCESS;
+  if (!NT_SUCCESS(status)) {
+    /* The close of a handle that was not told refused the client already. */
+    if (server->PendingConnect) {
+      server->PendingConnect = nullptr;
+      refuse(request);
+    }
+    if (server_base)
+      MiUnmapViewOfSection(PsCurrentProcess(), server_base);
+    if (client_base)
+      MiUnmapViewOfSection(PsCurrentProcess(), client_base);
+  }
+  ObDereferenceObject(server);
+  return status;
 }
 
 NTSTATUS NTAPI NtCompleteConnectPort(HANDLE port_handle)
@@ -3221,6 +3598,11 @@ NTSTATUS NTAPI NtCompleteConnectPort(HANDLE port_handle)
     port->Peer->Sequence = 1;
   }
 
+  /* A client that left meanwhile closes its end. */
+  if (!request->Waiting) {
+    drop_server_view(request);
+    disconnect(request->Client);
+  }
   complete(request, STATUS_SUCCESS);
   ObDereferenceObject(port);
   return STATUS_SUCCESS;

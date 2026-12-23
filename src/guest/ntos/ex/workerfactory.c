@@ -31,11 +31,25 @@ void FASTCALL ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF ref);
 #define SHORTEST_IDLE_TIMEOUT (-10000000ll)
 #define WAIT_PACKETS 64
 
+/* A failed creation is tried again after 10 seconds, as on windows. */
+#define CREATION_RETRY (-100000000ll)
+
+typedef struct _WORK_QUEUE_ITEM {
+  LIST_ENTRY List;
+  void(NTAPI *WorkerRoutine)(PVOID parameter);
+  PVOID Parameter;
+} WORK_QUEUE_ITEM;
+NTKERNELAPI void NTAPI ExQueueWorkItem(WORK_QUEUE_ITEM *item, ULONG type);
+
 typedef struct WORKER_FACTORY {
     volatile LONG Lock;
     EX_RUNDOWN_REF Creation;
-    volatile LONG CheckQueued; /* on the list of the balancer. */
-    LIST_ENTRY CheckLinks;
+    volatile LONG CheckQueued; /* from the packet to the start of its check. */
+    WORK_QUEUE_ITEM Check;
+    WORK_QUEUE_ITEM Retry;
+    KTIMER RetryTimer;
+    KDPC RetryDpc;
+    BOOLEAN RetryArmed; /* holds a reference until the retry has run. */
     PVOID Port;
     PEPROCESS Process;
     PVOID StartRoutine, StartParameter;
@@ -82,34 +96,19 @@ typedef struct FILE_IO_COMPLETION_INFORMATION {
     IO_STATUS_BLOCK IoStatusBlock;
 } FILE_IO_COMPLETION_INFORMATION;
 
-/* ------------------------------------------------------------------ the balancer */
-
-/*
- * a packet is queued from wherever a request completes, where no thread can be made. the factory goes on a list and
- * one system thread starts the workers.
- */
-static volatile LONG g_check_lock;
-static LIST_ENTRY g_checks;
-static KSEMAPHORE g_check_count;
+/* ------------------------------------------------------------------ the workers */
 
 /* called by the port under its lock for each packet: the factory to check once the lock is let go, referenced. */
 PVOID ExWorkerFactoryPacketQueued(PVOID object)
 {
     WORKER_FACTORY *factory = object;
+    /* Pairs with the fence of a worker that leaves its wait. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!factory->BindingCount || factory->Waiting || factory->Shutdown ||
         __atomic_exchange_n(&factory->CheckQueued, 1, __ATOMIC_ACQ_REL))
         return nullptr;
     ObReferenceObject(factory);
     return factory;
-}
-
-void ExWorkerFactoryCheck(PVOID object)
-{
-    WORKER_FACTORY *factory = object;
-    ULONG64 state = KiAcquireRawLock(&g_check_lock);
-    InsertTailList(&g_checks, &factory->CheckLinks);
-    KiReleaseRawLock(&g_check_lock, state);
-    KeReleaseSemaphore(&g_check_count, 0, 1, FALSE);
 }
 
 static BOOLEAN wants_worker(WORKER_FACTORY *factory)
@@ -122,63 +121,121 @@ static BOOLEAN wants_worker(WORKER_FACTORY *factory)
     return factory->BindingCount && !factory->Waiting && !factory->Starting && IopCompletionDepth(factory->Port) > 0;
 }
 
-static void balance(WORKER_FACTORY *factory)
+/* The failures ExpWorkerFactoryCheckCreate does not try again. */
+static BOOLEAN creation_is_over(NTSTATUS status)
 {
-    for (;;) {
-        ULONG64 state = KiAcquireRawLock(&factory->Lock);
-        BOOLEAN start = wants_worker(factory) &&
-                        ExAcquireRundownProtection(&factory->Creation);
-        if (start) {
-            factory->Pending++;
-            factory->Starting++;
-            if (factory->Requests)
-                factory->Requests--;
-        } else {
-            factory->Requests = 0;
-        }
-        KiReleaseRawLock(&factory->Lock, state);
-        if (!start)
-            return;
-        PETHREAD thread;
-        NTSTATUS status = PspCreateUserThread(factory->Process, factory->StartRoutine, factory->StartParameter, 1,
-                                              factory->StackReserve, factory->StackCommit, &thread);
-        if (NT_SUCCESS(status)) {
-            /* the thread knows its factory before it runs. */
-            thread->WorkerFactory = factory;
-            ULONG64 s = KiAcquireDispatcherLock();
-            thread->Tcb.SuspendCount = 0;
-            KiReleaseDispatcherLock(s);
-            KiStartThread(&thread->Tcb);
-            ObDereferenceObject(thread);
-        }
-        state = KiAcquireRawLock(&factory->Lock);
-        factory->LastThreadCreationStatus = status;
-        if (!NT_SUCCESS(status)) {
-            factory->Pending--;
-            factory->Starting--;
-        }
-        KiReleaseRawLock(&factory->Lock, state);
-        ExReleaseRundownProtection(&factory->Creation);
-        if (!NT_SUCCESS(status))
-            return;
-    }
+  return status == STATUS_PROCESS_IS_TERMINATING ||
+         status == STATUS_UNSUCCESSFUL ||
+         status == STATUS_INVALID_PARAMETER_4 ||
+         status == (NTSTATUS)0xC000000A /* STATUS_BAD_INITIAL_PC */;
 }
 
-static void NTAPI balancer(PVOID context)
+static void balance(WORKER_FACTORY *factory)
 {
-    for (;;) {
-        KeWaitForSingleObject(&g_check_count, Executive, KernelMode, FALSE, nullptr);
-        ULONG64 state = KiAcquireRawLock(&g_check_lock);
-        WORKER_FACTORY *factory = IsListEmpty(&g_checks)
-                                      ? nullptr
-                                      : CONTAINING_RECORD(RemoveHeadList(&g_checks), WORKER_FACTORY, CheckLinks);
-        KiReleaseRawLock(&g_check_lock, state);
-        if (!factory)
-            continue;
-        __atomic_store_n(&factory->CheckQueued, 0, __ATOMIC_RELEASE);
-        balance(factory);
-        ObDereferenceObject(factory);
+  for (;;) {
+    ULONG64 state = KiAcquireRawLock(&factory->Lock);
+    BOOLEAN start = wants_worker(factory) &&
+                    ExAcquireRundownProtection(&factory->Creation);
+    BOOLEAN requested = start && factory->Requests;
+    if (start) {
+      factory->Pending++;
+      factory->Starting++;
+      if (requested)
+        factory->Requests--;
     }
+    else {
+      factory->Requests = 0;
+    }
+    KiReleaseRawLock(&factory->Lock, state);
+    if (!start)
+      return;
+
+    PETHREAD thread;
+    NTSTATUS status = PspCreateUserThread(
+      factory->Process, factory->StartRoutine, factory->StartParameter, 1,
+      factory->StackReserve, factory->StackCommit, &thread);
+    if (NT_SUCCESS(status)) {
+      /* the thread knows its factory before it runs. */
+      thread->WorkerFactory = factory;
+      ULONG64 s = KiAcquireDispatcherLock();
+      thread->Tcb.SuspendCount = 0;
+      KiReleaseDispatcherLock(s);
+      KiStartThread(&thread->Tcb);
+      ObDereferenceObject(thread);
+    }
+
+    BOOLEAN retry = FALSE;
+    state = KiAcquireRawLock(&factory->Lock);
+    factory->LastThreadCreationStatus = status;
+    if (!NT_SUCCESS(status)) {
+      factory->Pending--;
+      factory->Starting--;
+      if (!factory->Shutdown && !creation_is_over(status)) {
+        factory->Requests += requested;
+        retry = !factory->RetryArmed;
+        factory->RetryArmed = TRUE;
+      }
+    }
+    KiReleaseRawLock(&factory->Lock, state);
+    ExReleaseRundownProtection(&factory->Creation);
+    if (retry) {
+      ObReferenceObject(factory);
+      LARGE_INTEGER due = {.QuadPart = CREATION_RETRY};
+      KeSetTimer(&factory->RetryTimer, due, &factory->RetryDpc);
+    }
+    if (!NT_SUCCESS(status))
+      return;
+  }
+}
+
+static void NTAPI check_factory(PVOID object)
+{
+  WORKER_FACTORY *factory = object;
+  __atomic_store_n(&factory->CheckQueued, 0, __ATOMIC_SEQ_CST);
+  balance(factory);
+  ObDereferenceObject(factory);
+}
+
+static void NTAPI retry_factory(PVOID object)
+{
+  WORKER_FACTORY *factory = object;
+  ULONG64 state = KiAcquireRawLock(&factory->Lock);
+  factory->RetryArmed = FALSE;
+  KiReleaseRawLock(&factory->Lock, state);
+  balance(factory);
+  ObDereferenceObject(factory);
+}
+
+static void NTAPI retry_due(PKDPC dpc, PVOID context, PVOID argument1,
+                            PVOID argument2)
+{
+  (void)dpc;
+  (void)argument1;
+  (void)argument2;
+  ExQueueWorkItem(&((WORKER_FACTORY *)context)->Retry, 1);
+}
+
+/* The new thread's memory takes locks the caller of a completion may hold. */
+static BOOLEAN can_create_here(PKTHREAD thread)
+{
+  return KeGetCurrentIrql() == PASSIVE_LEVEL && KiInterruptsEnabled() &&
+         !thread->KernelApcDisable && !thread->SpecialApcDisable &&
+         thread->ApcStateProcess == thread->Process && !thread->Terminating;
+}
+
+void ExWorkerFactoryCheck(PVOID object)
+{
+  WORKER_FACTORY *factory = object;
+  PKTHREAD thread = KiCurrentThread();
+#ifdef __x86_64__
+  /* NtSetIoCompletion comes without the kernel lock a new thread needs. */
+  if (thread->FastService && KeGetCurrentIrql() == PASSIVE_LEVEL)
+    KiLeaveFastService(thread);
+#endif
+  if (can_create_here(thread))
+    check_factory(factory);
+  else
+    ExQueueWorkItem(&factory->Check, 1);
 }
 
 /* ------------------------------------------------------------------ the object */
@@ -192,6 +249,8 @@ static void shut_down(WORKER_FACTORY *factory)
     factory->ThreadMinimum = 0;
     factory->ThreadMaximum = 0;
     KiReleaseRawLock(&factory->Lock, state);
+    if (KeCancelTimer(&factory->RetryTimer))
+      ObDereferenceObject(factory);
     for (ULONG i = 0; i < waiting; i++)
         IopQueueCompletion(factory->Port, nullptr, nullptr, 0, 0);
 }
@@ -215,6 +274,11 @@ static void factory_delete(PVOID object)
         ObDereferenceObject(factory->Process);
 }
 
+static void NTAPI start_system_workers(PVOID context)
+{
+  (void)context;
+}
+
 void ExInitializeWorkerFactory(void)
 {
     OBJECT_TYPE_INITIALIZER init = {};
@@ -223,9 +287,10 @@ void ExInitializeWorkerFactory(void)
     init.DeleteProcedure = factory_delete;
     ObSetGenericMapping(&init, 0x20008, 0x20004, 0x20003, WORKER_FACTORY_ALL_ACCESS);
     ExWorkerFactoryType = ObCreateObjectType(L"TpWorkerFactory", &init);
-    InitializeListHead(&g_checks);
-    KeInitializeSemaphore(&g_check_count, 0, 0x7FFFFFFF);
-    PsCreateSystemThread(nullptr, 0, nullptr, nullptr, nullptr, balancer, nullptr);
+
+    /* The first item makes the system workers, which a completion could not. */
+    static WORK_QUEUE_ITEM first = {.WorkerRoutine = start_system_workers};
+    ExQueueWorkItem(&first, 1);
 }
 
 static NTSTATUS probe_write(PVOID address, SIZE_T length)
@@ -273,6 +338,12 @@ NTSTATUS NTAPI NtCreateWorkerFactory(PHANDLE handle, ACCESS_MASK access, POBJECT
     }
     memset(factory, 0, sizeof(*factory));
     ExInitializeRundownProtection(&factory->Creation);
+    factory->Check.WorkerRoutine = check_factory;
+    factory->Check.Parameter = factory;
+    factory->Retry.WorkerRoutine = retry_factory;
+    factory->Retry.Parameter = factory;
+    KeInitializeTimer(&factory->RetryTimer);
+    KeInitializeDpc(&factory->RetryDpc, retry_due, factory);
     factory->Port = port;
     factory->Process = process;
     factory->StartRoutine = start;
@@ -581,15 +652,23 @@ NTSTATUS NTAPI NtWaitForWorkViaWorkerFactory(HANDLE handle, PVOID packets, ULONG
         KiReleaseRawLock(&factory->Lock, state);
         status = IopRemoveCompletionPackets(factory->Port, taken, count, &got, worker ? &idle : nullptr);
         state = KiAcquireRawLock(&factory->Lock);
-        if (worker)
-            factory->Waiting--;
+        if (worker) {
+          factory->Waiting--;
+          /* A packet queued before this found a waiter and asked no one. */
+          __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+        BOOLEAN queued = worker && IopCompletionDepth(factory->Port) > 0;
         BOOLEAN leave = status == STATUS_TIMEOUT && worker && thread->WorkerReady &&
-                        factory->Total > factory->ThreadMinimum;
+                        factory->Total > factory->ThreadMinimum && !queued;
         if (leave)
             factory->Total--;
+        BOOLEAN check = queued && !factory->Waiting;
         KiReleaseRawLock(&factory->Lock, state);
-        if (status != STATUS_TIMEOUT || leave)
-            break;
+        if (status == STATUS_TIMEOUT && !leave)
+          continue;
+        if (check)
+          balance(factory);
+        break;
     }
     if (got) {
         status = KiCopyToUser(packets, taken, got * sizeof(*taken));

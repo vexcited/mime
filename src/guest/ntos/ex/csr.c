@@ -72,7 +72,6 @@ typedef struct CSR_PORT {
 #define CSR_BASE_NLS_GET_USER_INFO 0x1001b
 
 extern POBJECT_TYPE ExAlpcPortType;
-void ExInitializeAlpc(void);
 
 static POBJECT_TYPE g_port_type;
 static ULONG64 g_remote_next;
@@ -142,7 +141,6 @@ static void session(ULONG id, PCWSTR directory)
 
 void ExInitializeCsr(void)
 {
-    ExInitializeAlpc();
     g_port_type = ExAlpcPortType;
     /* the server has no address space here, so the addresses it tells of its views are only numbers. */
     g_remote_next = 0x20000000000ull + ((MiRandom() & 0xffffff) << 16);

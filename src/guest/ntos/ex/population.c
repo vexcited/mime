@@ -255,10 +255,15 @@ static void handles(void)
   }
 }
 
-void ExPopulateReference(void)
+void ExPopulateBootDevices(void)
 {
-    devices();
-    session_objects();
-    pool_blocks();
-    handles();
+  devices();
+  pool_blocks();
+}
+
+/* the handles go to the processes of the session, so it has to run. */
+void ExPopulateSessionObjects(void)
+{
+  session_objects();
+  handles();
 }

@@ -136,7 +136,12 @@ NTSTATUS NTAPI NtSetSystemTime(PLARGE_INTEGER system_time,
   ULONG64 now = KiQueryInterruptTime();
   ULONG64 target = (ULONG64)new_time.QuadPart;
   ULONG64 new_boot = target > now ? target - now : 0;
+  /* no timer is set between the change and the adjustment. */
+  ULONG64 lock = KiAcquireDispatcherLock();
+  LONGLONG delta = (LONGLONG)(new_boot - KeBootFiletime);
   __atomic_store_n(&KeBootFiletime, new_boot, __ATOMIC_RELEASE);
+  KiAdjustAbsoluteTimers(delta);
+  KiReleaseDispatcherLock(lock);
 
   if (SharedUserData) {
     ULONG64 sys = new_boot + now;
@@ -1057,11 +1062,24 @@ static NTSTATUS firmware_refused(NTSTATUS status, ULONG header_size, PULONG retu
     return status;
 }
 
+/* the root tables and what the FADT points to are read by name only. */
+static BOOLEAN acpi_table_listed(ULONG signature)
+{
+  return signature != 0x54445352u && signature != 0x54445358u &&
+         signature != 0x53434146u && signature != 0x54445344u;
+}
+
 static NTSTATUS query_acpi_tables(PVOID info, ULONG length, ULONG header_size, SYSTEM_FIRMWARE_TABLE_INFORMATION *header,
                                   PULONG returned)
 {
     if (header->Action == SystemFirmwareTable_Enumerate) {
-        ULONG count = KiFirmwareAcpiCount();
+        ULONG tables = KiFirmwareAcpiCount(), count = 0;
+        ULONG signature, size;
+        for (ULONG i = 0; i < tables; i++) {
+            if (KiFirmwareAcpi(i, &signature, &size) &&
+                acpi_table_listed(signature))
+                count++;
+        }
         ULONG need = header_size + count * sizeof(ULONG);
         if (header->TableBufferLength < count * sizeof(ULONG) || length < need) {
             header->TableBufferLength = count * sizeof(ULONG);
@@ -1076,10 +1094,10 @@ static NTSTATUS query_acpi_tables(PVOID info, ULONG length, ULONG header_size, S
         header->TableBufferLength = count * sizeof(ULONG);
         memcpy(out, header, header_size);
         ULONG at = header_size;
-        for (ULONG i = 0; i < count; i++) {
-            ULONG signature, size;
-            if (!KiFirmwareAcpi(i, &signature, &size))
-                break;
+        for (ULONG i = 0; i < tables && at < need; i++) {
+            if (!KiFirmwareAcpi(i, &signature, &size) ||
+                !acpi_table_listed(signature))
+                continue;
             memcpy(out + at, &signature, sizeof(ULONG));
             at += sizeof(ULONG);
         }
@@ -4041,6 +4059,10 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
         if (file->WriteAccess || file->SharedWrite) {
           status = STATUS_SHARING_VIOLATION;
         }
+        else if (cert.Kind == 1) {
+          /* no code integrity policy is signed by an enterprise. */
+          status = (NTSTATUS)0xC0E90002L;
+        }
         else {
           PUCHAR headers = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE,
                                            KI_TAG('C', 'i', 'H', 'd'));
@@ -4055,8 +4077,9 @@ static NTSTATUS query_system_information(SYSTEM_INFORMATION_CLASS klass, PVOID i
             status = STATUS_INVALID_IMAGE_FORMAT;
           }
           else {
-            UCHAR req = cert.Kind == 2 ? 12u : 8u;
-            status = SeCiValidateFileObject(file, 1, req, nullptr, nullptr,
+            /* a kernel image, or any image a trusted root signed. */
+            ULONG policy = cert.Kind == 0 ? 1u : 0x20u;
+            status = SeCiValidateFileObject(file, policy, 0, nullptr, nullptr,
                                             nullptr, nullptr, nullptr, nullptr);
           }
           if (headers)

@@ -147,29 +147,49 @@ void NTAPI ExUnregisterCallback(PVOID registration)
     ObDereferenceObject(callback);
 }
 
-/* below dispatch level each routine runs with the lock let go, counted busy so it is not freed under it. */
+typedef void (*REFRESH_ARGUMENT)(PVOID argument, const void *source);
+
+/*
+ * below dispatch level each routine runs with the lock let go, counted busy so
+ * it is not freed under it. refresh makes the second argument again before
+ * each routine, so none sees what another wrote there.
+ */
+static void notify_each(PCALLBACK_OBJECT callback, PVOID argument1,
+                        PVOID argument2, REFRESH_ARGUMENT refresh,
+                        const void *source)
+{
+  if (!callback || IsListEmpty(&callback->RegisteredCallbacks))
+    return;
+  KIRQL irql = KeAcquireSpinLockRaiseToDpc(&callback->Lock);
+  for (PLIST_ENTRY e = callback->RegisteredCallbacks.Flink;
+       e != &callback->RegisteredCallbacks; e = e->Flink) {
+    PCALLBACK_REGISTRATION r = CONTAINING_RECORD(e, CALLBACK_REGISTRATION,
+                                                 Link);
+    if (irql < DISPATCH_LEVEL) {
+      if (r->UnregisterWaiting)
+        continue;
+      r->Busy++;
+      KeReleaseSpinLock(&callback->Lock, irql);
+    }
+
+    if (refresh)
+      refresh(argument2, source);
+    KiInvokeCallback4((PVOID)r->CallbackFunction, FALSE,
+                      (ULONG_PTR)r->CallbackContext, (ULONG_PTR)argument1,
+                      (ULONG_PTR)argument2, 0);
+
+    if (irql < DISPATCH_LEVEL) {
+      irql = KeAcquireSpinLockRaiseToDpc(&callback->Lock);
+      if (--r->Busy == 0 && r->UnregisterWaiting)
+        KeSetEvent(&g_unregistered, IO_NO_INCREMENT, FALSE);
+    }
+  }
+  KeReleaseSpinLock(&callback->Lock, irql);
+}
+
 void NTAPI ExNotifyCallback(PVOID object, PVOID argument1, PVOID argument2)
 {
-    PCALLBACK_OBJECT callback = object;
-    if (!callback || IsListEmpty(&callback->RegisteredCallbacks))
-        return;
-    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&callback->Lock);
-    for (PLIST_ENTRY e = callback->RegisteredCallbacks.Flink; e != &callback->RegisteredCallbacks; e = e->Flink) {
-        PCALLBACK_REGISTRATION r = CONTAINING_RECORD(e, CALLBACK_REGISTRATION, Link);
-        if (irql == DISPATCH_LEVEL) {
-            r->CallbackFunction(r->CallbackContext, argument1, argument2);
-            continue;
-        }
-        if (r->UnregisterWaiting)
-            continue;
-        r->Busy++;
-        KeReleaseSpinLock(&callback->Lock, irql);
-        r->CallbackFunction(r->CallbackContext, argument1, argument2);
-        irql = KeAcquireSpinLockRaiseToDpc(&callback->Lock);
-        if (--r->Busy == 0 && r->UnregisterWaiting)
-            KeSetEvent(&g_unregistered, IO_NO_INCREMENT, FALSE);
-    }
-    KeReleaseSpinLock(&callback->Lock, irql);
+  notify_each(object, argument1, argument2, nullptr, nullptr);
 }
 
 /* the callbacks windows creates at boot and notifies itself, in its order. */
@@ -268,14 +288,16 @@ typedef struct _BDCB_IMAGE_INFORMATION {
 MIME_STATIC_ASSERT(sizeof(BDCB_IMAGE_INFORMATION) == 0x68u,
                    "BDCB_IMAGE_INFORMATION");
 
-typedef struct _SE_IMAGE_VERIFICATION_BLOCK_INFO {
-  ULONG Version;
+/* the information with everything it points to. */
+typedef struct IMAGE_REPORT {
+  BDCB_IMAGE_INFORMATION Info;
   ULONG Size;
-  NTSTATUS Status;
-  ULONG Flags;
-  PFILE_OBJECT FileObject;
-  UNICODE_STRING ImagePath;
-} SE_IMAGE_VERIFICATION_BLOCK_INFO;
+  UCHAR ImageHash[64];
+  UCHAR Thumbprint[64];
+  WCHAR Publisher[256];
+  WCHAR Issuer[256];
+  WCHAR ImageName[];
+} IMAGE_REPORT;
 
 static void ci_string_to_unicode(const CI_STRING_ *src, PWSTR buf, ULONG cap,
                                  PUNICODE_STRING out)
@@ -319,120 +341,120 @@ static void ci_string_to_unicode(const CI_STRING_ *src, PWSTR buf, ULONG cap,
   out->MaximumLength = (USHORT)((n + 1u) * sizeof(WCHAR));
 }
 
-static void build_service_reg_path(PCUNICODE_STRING image_name, PWSTR buf,
-                                   ULONG cap, PUNICODE_STRING out)
+static void refresh_report(PVOID argument, const void *source)
 {
-  static const WCHAR prefix[] =
-    L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
-  const ULONG prefix_len = RTL_NUMBER_OF(prefix) - 1u;
-  if (!image_name || !image_name->Buffer || !image_name->Length ||
-      cap <= prefix_len + 1u)
+  const IMAGE_REPORT *report = source;
+  IMAGE_REPORT *copy = argument;
+  memcpy(copy, report, report->Size);
+
+  BDCB_IMAGE_INFORMATION *info = &copy->Info;
+  if (info->ImageName.Buffer)
+    info->ImageName.Buffer = copy->ImageName;
+  if (info->CertificatePublisher.Buffer)
+    info->CertificatePublisher.Buffer = copy->Publisher;
+  if (info->CertificateIssuer.Buffer)
+    info->CertificateIssuer.Buffer = copy->Issuer;
+  if (info->ImageHash)
+    info->ImageHash = copy->ImageHash;
+  if (info->CertificateThumbprint)
+    info->CertificateThumbprint = copy->Thumbprint;
+}
+
+static void describe_signer(IMAGE_REPORT *report, const CI_POLICY_INFO_ *policy)
+{
+  const CI_CHAIN_INFO_HEADER_ *chain = policy->CertChainInfo;
+  if (!chain || !chain->PtrToCertChainMembers ||
+      !chain->NumberOfCertChainMembers)
     return;
-  ULONG chars = image_name->Length / sizeof(WCHAR);
-  ULONG start = chars;
-  while (start > 0 && image_name->Buffer[start - 1] != L'\\')
-    start--;
-  ULONG end = chars;
-  for (ULONG i = chars; i > start; i--) {
-    if (image_name->Buffer[i - 1] == L'.') {
-      end = i - 1;
-      break;
-    }
+
+  const CI_CHAIN_MEMBER_ *leaf = &chain->PtrToCertChainMembers[0];
+  BDCB_IMAGE_INFORMATION *info = &report->Info;
+  if (leaf->DigestSize && leaf->DigestSize <= sizeof(report->Thumbprint)) {
+    memcpy(report->Thumbprint, leaf->DigestBuffer, leaf->DigestSize);
+    info->CertificateThumbprint = report->Thumbprint;
+    info->CertificateThumbprintLength = leaf->DigestSize;
+    info->ThumbprintHashAlgorithm = leaf->DigestId;
   }
-  if (end <= start)
+  ci_string_to_unicode(&leaf->SubjectName, report->Publisher,
+                       RTL_NUMBER_OF(report->Publisher),
+                       &info->CertificatePublisher);
+  ci_string_to_unicode(&leaf->IssuerName, report->Issuer,
+                       RTL_NUMBER_OF(report->Issuer),
+                       &info->CertificateIssuer);
+}
+
+static void describe_file(IMAGE_REPORT *report, PFILE_OBJECT file,
+                          BOOLEAN blocked)
+{
+  ULONG length = sizeof(report->ImageHash);
+  ULONG algorithm = 0;
+  BOOLEAN hashed = FALSE;
+  if (!blocked) {
+    CI_POLICY_INFO_ policy = {};
+    NTSTATUS status = SeCiValidateFileObject(file, 0, 0, &policy, nullptr,
+                                             nullptr, report->ImageHash,
+                                             &length, &algorithm);
+    if (NT_SUCCESS(status)) {
+      hashed = length && length <= sizeof(report->ImageHash);
+      describe_signer(report, &policy);
+    }
+    if (policy.CertChainInfo)
+      ExFreePool(policy.CertChainInfo);
+  }
+  if (!hashed) {
+    length = sizeof(report->ImageHash);
+    hashed = SeCiComputePeHash(file, report->ImageHash, &length, &algorithm);
+  }
+  if (hashed) {
+    report->Info.ImageHash = report->ImageHash;
+    report->Info.ImageHashLength = length;
+    report->Info.ImageHashAlgorithm = algorithm;
+  }
+}
+
+/*
+ * code integrity leaves the classification, the flags and the registry path
+ * zero, and names no signer of a blocked image.
+ */
+static void report_image(PCALLBACK_OBJECT callback, ULONG type,
+                         PCUNICODE_STRING path, PFILE_OBJECT file)
+{
+  if (!callback || IsListEmpty(&callback->RegisteredCallbacks))
     return;
-  ULONG stem_len = end - start;
-  if (prefix_len + stem_len + 1u > cap)
-    stem_len = cap - prefix_len - 1u;
-  memcpy(buf, prefix, prefix_len * sizeof(WCHAR));
-  memcpy(buf + prefix_len, image_name->Buffer + start,
-         stem_len * sizeof(WCHAR));
-  ULONG total = prefix_len + stem_len;
-  buf[total] = 0;
-  out->Buffer = buf;
-  out->Length = (USHORT)(total * sizeof(WCHAR));
-  out->MaximumLength = (USHORT)((total + 1u) * sizeof(WCHAR));
+  PCUNICODE_STRING name = path;
+  if (file && file->FileName.Buffer && file->FileName.Length)
+    name = &file->FileName;
+  USHORT length = name && name->Buffer ? name->Length : 0;
+
+  ULONG size = (sizeof(IMAGE_REPORT) + length + 15u) & ~15u;
+  IMAGE_REPORT *report = ExAllocatePool2(POOL_FLAG_NON_PAGED, size * 2u,
+                                         KI_TAG('C', 'I', 's', 'c'));
+  if (!report)
+    return;
+  report->Size = size;
+  if (length) {
+    memcpy(report->ImageName, name->Buffer, length);
+    report->Info.ImageName = (UNICODE_STRING){length, length,
+                                              report->ImageName};
+  }
+  if (file)
+    describe_file(report, file, type == SE_IMAGE_TYPE_ALL);
+
+  notify_each(callback, (PVOID)(ULONG_PTR)type, (PUCHAR)report + size,
+              refresh_report, report);
+  ExFreePool(report);
 }
 
 void SeNotifyImageVerificationDriverInfo(PCUNICODE_STRING path, PVOID base,
                                          SIZE_T size, PFILE_OBJECT file,
                                          UCHAR sig_level, UCHAR sig_type)
 {
-  (void)base;
-  (void)size;
-  (void)sig_level;
-  (void)sig_type;
-  if (!ExCbSeImageVerificationDriverInfo ||
-      IsListEmpty(&ExCbSeImageVerificationDriverInfo->RegisteredCallbacks))
-    return;
-
-  typedef struct _BDCB_SCRATCH {
-    WCHAR RegPath[260];
-    WCHAR Publisher[256];
-    WCHAR Issuer[256];
-    UCHAR ImageHash[64];
-  } BDCB_SCRATCH;
-  BDCB_SCRATCH *scratch = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*scratch),
-                                          KI_TAG('B', 'd', 'C', 'b'));
-  if (!scratch)
-    return;
-
-  BDCB_IMAGE_INFORMATION bdcb = {};
-  if (path && path->Buffer && path->Length)
-    bdcb.ImageName = *path;
-  else if (file && file->FileName.Buffer && file->FileName.Length)
-    bdcb.ImageName = file->FileName;
-  build_service_reg_path(&bdcb.ImageName, scratch->RegPath,
-                         RTL_NUMBER_OF(scratch->RegPath), &bdcb.RegistryPath);
-
-  CI_POLICY_INFO_ policy = {};
-  if (file) {
-    ULONG hash_len = sizeof(scratch->ImageHash);
-    ULONG hash_alg = 0;
-    NTSTATUS st = SeCiValidateFileObject(file, 0, 0, &policy, nullptr, nullptr,
-                                         scratch->ImageHash, &hash_len,
-                                         &hash_alg);
-    if (NT_SUCCESS(st)) {
-      if (hash_len && hash_len <= sizeof(scratch->ImageHash)) {
-        bdcb.ImageHash = scratch->ImageHash;
-        bdcb.ImageHashLength = hash_len;
-        bdcb.ImageHashAlgorithm = hash_alg;
-      }
-      CI_CHAIN_INFO_HEADER_ *hdr = policy.CertChainInfo;
-      if (hdr && hdr->PtrToCertChainMembers && hdr->NumberOfCertChainMembers) {
-        const CI_CHAIN_MEMBER_ *leaf = &hdr->PtrToCertChainMembers[0];
-        if (leaf->DigestSize && leaf->DigestSize <= sizeof(leaf->DigestBuffer)) {
-          bdcb.CertificateThumbprint = (PVOID)leaf->DigestBuffer;
-          bdcb.CertificateThumbprintLength = leaf->DigestSize;
-          bdcb.ThumbprintHashAlgorithm = leaf->DigestId;
-        }
-        ci_string_to_unicode(&leaf->SubjectName, scratch->Publisher,
-                             RTL_NUMBER_OF(scratch->Publisher),
-                             &bdcb.CertificatePublisher);
-        ci_string_to_unicode(&leaf->IssuerName, scratch->Issuer,
-                             RTL_NUMBER_OF(scratch->Issuer),
-                             &bdcb.CertificateIssuer);
-      }
-    }
-  }
-
-  ExNotifyCallback(ExCbSeImageVerificationDriverInfo,
-                   (PVOID)(ULONG_PTR)SE_IMAGE_TYPE_DRIVER, &bdcb);
-  if (policy.CertChainInfo)
-    ExFreePool(policy.CertChainInfo);
-  ExFreePool(scratch);
+  report_image(ExCbSeImageVerificationDriverInfo, SE_IMAGE_TYPE_DRIVER, path,
+               file);
 }
 
 void SeNotifyImageVerificationBlockInfo(PFILE_OBJECT file, NTSTATUS status)
 {
-  if (!ExCbSeImageVerificationBlockInfo)
-    return;
-  SE_IMAGE_VERIFICATION_BLOCK_INFO info = {};
-  info.Version = 1;
-  info.Size = sizeof(info);
-  info.Status = status;
-  info.FileObject = file;
-  if (file)
-    info.ImagePath = file->FileName;
-  ExNotifyCallback(ExCbSeImageVerificationBlockInfo, &info, nullptr);
+  report_image(ExCbSeImageVerificationBlockInfo, SE_IMAGE_TYPE_ALL, nullptr,
+               file);
 }
