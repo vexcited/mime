@@ -742,7 +742,9 @@ static void begin(GlContext *ctx, const GlTarget *t, const void *owner,
 void gl_begin_pass(GlContext *ctx)
 {
     gl_take_channel(ctx);
-    if (ctx->pass_open && !GlDev.attachments_dirty) {
+    /* A clear of another target has to run before a draw can read it. */
+    BOOL open = ctx->pass_open && !ctx->pending_clear.mask;
+    if (open && !GlDev.attachments_dirty) {
       if (ctx->draw_fbo) {
         GlFramebuffer *f = gl_framebuffer(ctx, ctx->draw_fbo);
         if (f && f == ctx->target_owner && f->serial == ctx->target_serial)
@@ -760,7 +762,7 @@ void gl_begin_pass(GlContext *ctx)
         check_surface(ctx);
     gl_resolve_target(ctx, TRUE, &t, &owner, &serial);
     GlDev.attachments_dirty = FALSE;
-    if (ctx->pass_open && owner == ctx->target_owner && serial == ctx->target_serial &&
+    if (open && owner == ctx->target_owner && serial == ctx->target_serial &&
         !memcmp(&t, &ctx->target, sizeof(t)))
         return;
     gl_end_pass(ctx);
