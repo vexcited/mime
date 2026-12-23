@@ -3,6 +3,11 @@
  */
 #include "internal.h"
 
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(MIME_CRYPTO_PORTABLE)
+#define MIME_SHA_NI 1
+#include <immintrin.h>
+#endif
+
 /* ------------------------------------------------------------------ md4 */
 
 static void md4_block(uint32_t *h, const uint8_t *p)
@@ -87,8 +92,73 @@ static void md5_block(uint32_t *h, const uint8_t *p)
 
 /* ------------------------------------------------------------------ sha-1 */
 
+#ifdef MIME_SHA_NI
+/* leaf 7 has the sha instructions, leaf 1 ssse3 and sse4.1. */
+static bool has_sha(void)
+{
+  static int known;
+  int has = __atomic_load_n(&known, __ATOMIC_RELAXED);
+  if (!has) {
+    uint32_t a = 0, b, c, d, ecx;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+    bool leaf7 = a >= 7;
+    a = 1;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(ecx), "=d"(d));
+    a = 7;
+    c = 0;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    has = leaf7 && b >> 29 & 1 && ecx >> 9 & 1 && ecx >> 19 & 1 ? 1 : -1;
+    __atomic_store_n(&known, has, __ATOMIC_RELAXED);
+  }
+  return has > 0;
+}
+
+__attribute__((target("sha,ssse3,sse4.1")))
+static void sha1_block_fast(uint32_t *h, const uint8_t *p)
+{
+  const __m128i order = _mm_set_epi64x(0x0001020304050607, 0x08090a0b0c0d0e0f);
+  __m128i start = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)h), 0x1B);
+  __m128i start_e = _mm_set_epi32((int)h[4], 0, 0, 0);
+  __m128i w[4], state = start, before = start_e;
+  for (int i = 0; i < 4; i++)
+    w[i] = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)p + i), order);
+
+  for (int i = 0; i < 20; i++) {
+    __m128i e = i ? _mm_sha1nexte_epu32(before, w[0])
+                  : _mm_add_epi32(before, w[0]);
+    before = state;
+    if (i < 5)
+      state = _mm_sha1rnds4_epu32(state, e, 0);
+    else if (i < 10)
+      state = _mm_sha1rnds4_epu32(state, e, 1);
+    else if (i < 15)
+      state = _mm_sha1rnds4_epu32(state, e, 2);
+    else
+      state = _mm_sha1rnds4_epu32(state, e, 3);
+
+    __m128i next = _mm_xor_si128(_mm_sha1msg1_epu32(w[0], w[1]), w[2]);
+    next = _mm_sha1msg2_epu32(next, w[3]);
+    w[0] = w[1];
+    w[1] = w[2];
+    w[2] = w[3];
+    w[3] = next;
+  }
+
+  before = _mm_sha1nexte_epu32(before, start_e);
+  state = _mm_add_epi32(state, start);
+  _mm_storeu_si128((__m128i *)h, _mm_shuffle_epi32(state, 0x1B));
+  h[4] = (uint32_t)_mm_extract_epi32(before, 3);
+}
+#endif
+
 static void sha1_block(uint32_t *h, const uint8_t *p)
 {
+#ifdef MIME_SHA_NI
+    if (has_sha()) {
+      sha1_block_fast(h, p);
+      return;
+    }
+#endif
     uint32_t w[80];
     for (int i = 0; i < 16; i++)
         w[i] = load_be32(p + 4 * i);
@@ -139,8 +209,51 @@ static const uint32_t sha256_k[64] = {
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 };
 
+#ifdef MIME_SHA_NI
+__attribute__((target("sha,ssse3,sse4.1")))
+static void sha256_block_fast(uint32_t *h, const uint8_t *p)
+{
+  const __m128i order = _mm_set_epi64x(0x0c0d0e0f08090a0b, 0x0405060700010203);
+  __m128i low = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)h), 0xB1);
+  __m128i high =
+    _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(h + 4)), 0x1B);
+  __m128i abef = _mm_alignr_epi8(low, high, 8);
+  __m128i cdgh = _mm_blend_epi16(high, low, 0xF0);
+  __m128i w[4], start_abef = abef, start_cdgh = cdgh;
+  for (int i = 0; i < 4; i++)
+    w[i] = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)p + i), order);
+
+  for (int i = 0; i < 16; i++) {
+    __m128i k = _mm_add_epi32(
+      w[0], _mm_loadu_si128((const __m128i *)(sha256_k + 4 * i))
+    );
+    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, k);
+    abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(k, 0x0E));
+
+    __m128i next = _mm_add_epi32(_mm_sha256msg1_epu32(w[0], w[1]),
+                                 _mm_alignr_epi8(w[3], w[2], 4));
+    next = _mm_sha256msg2_epu32(next, w[3]);
+    w[0] = w[1];
+    w[1] = w[2];
+    w[2] = w[3];
+    w[3] = next;
+  }
+
+  low = _mm_shuffle_epi32(_mm_add_epi32(abef, start_abef), 0x1B);
+  high = _mm_shuffle_epi32(_mm_add_epi32(cdgh, start_cdgh), 0xB1);
+  _mm_storeu_si128((__m128i *)h, _mm_blend_epi16(low, high, 0xF0));
+  _mm_storeu_si128((__m128i *)(h + 4), _mm_alignr_epi8(high, low, 8));
+}
+#endif
+
 static void sha256_block(uint32_t *h, const uint8_t *p)
 {
+#ifdef MIME_SHA_NI
+    if (has_sha()) {
+      sha256_block_fast(h, p);
+      return;
+    }
+#endif
     uint32_t w[64];
     for (int i = 0; i < 16; i++)
         w[i] = load_be32(p + 4 * i);
