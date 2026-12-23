@@ -1,15 +1,26 @@
 /* system virtual address space: kernel stacks, driver images and other mappings outside the physmap. */
 #include "../ntos.h"
 
+/*
+ * a free range is in the list of its size and in the chains of both its ends,
+ * so neither side of a freed range nor one that fits takes a walk over all.
+ */
 typedef struct SYSVA_RANGE {
-    struct SYSVA_RANGE *Next;
-    ULONG_PTR Start;
-    SIZE_T Pages;
+  struct SYSVA_RANGE *Next, **Link;
+  struct SYSVA_RANGE *NextStart, *NextEnd;
+  ULONG_PTR Start;
+  SIZE_T Pages;
 } SYSVA_RANGE;
 
 #define SYSVA_LIMIT (MIME_KVA_SYSTEM + 0x6000000000ull)
 
-static SYSVA_RANGE *g_free_ranges;
+#define SYSVA_CHAINS 4096u
+#define SYSVA_EXACT 64u  /* below it a list holds one size. */
+#define SYSVA_SIZES 128u /* above it two for each power of two. */
+
+static SYSVA_RANGE *g_by_start[SYSVA_CHAINS], *g_by_end[SYSVA_CHAINS];
+static SYSVA_RANGE *g_by_size[SYSVA_SIZES];
+static ULONG64 g_sizes[SYSVA_SIZES / 64]; /* the lists that hold a range. */
 static ULONG_PTR g_bump = MIME_KVA_SYSTEM;
 static volatile LONG g_lock;
 
@@ -31,6 +42,80 @@ static ULONG g_kstack_head;
 static ULONG g_kstack_count;
 static volatile LONG g_kstack_lock;
 
+static ULONG chain_of(ULONG_PTR va)
+{
+  return (ULONG)((va >> PAGE_SHIFT) * 0x9E3779B97F4A7C15ull >> 52);
+}
+
+static ULONG size_list(SIZE_T pages)
+{
+  if (pages < SYSVA_EXACT)
+    return (ULONG)pages;
+  ULONG top = 63 - (ULONG)__builtin_clzll(pages);
+  ULONG list = SYSVA_EXACT + (top - 6) * 2 + (ULONG)(pages >> (top - 1) & 1);
+  return list < SYSVA_SIZES ? list : SYSVA_SIZES - 1;
+}
+
+static ULONG_PTR range_end(const SYSVA_RANGE *r)
+{
+  return r->Start + r->Pages * PAGE_SIZE;
+}
+
+static void insert_range(SYSVA_RANGE *r)
+{
+  ULONG list = size_list(r->Pages);
+  r->Next = g_by_size[list];
+  r->Link = &g_by_size[list];
+  if (r->Next)
+    r->Next->Link = &r->Next;
+  g_by_size[list] = r;
+  g_sizes[list / 64] |= 1ull << list % 64;
+
+  SYSVA_RANGE **chain = &g_by_start[chain_of(r->Start)];
+  r->NextStart = *chain;
+  *chain = r;
+  chain = &g_by_end[chain_of(range_end(r))];
+  r->NextEnd = *chain;
+  *chain = r;
+}
+
+static void remove_range(SYSVA_RANGE *r)
+{
+  ULONG list = size_list(r->Pages);
+  *r->Link = r->Next;
+  if (r->Next)
+    r->Next->Link = r->Link;
+  if (!g_by_size[list])
+    g_sizes[list / 64] &= ~(1ull << list % 64);
+
+  SYSVA_RANGE **at = &g_by_start[chain_of(r->Start)];
+  while (*at != r)
+    at = &(*at)->NextStart;
+  *at = r->NextStart;
+  at = &g_by_end[chain_of(range_end(r))];
+  while (*at != r)
+    at = &(*at)->NextEnd;
+  *at = r->NextEnd;
+}
+
+/* the last list has no upper bound, so its ranges are looked at as well. */
+static SYSVA_RANGE *find_range(SIZE_T pages)
+{
+  ULONG list = size_list(pages);
+  for (SYSVA_RANGE *r = g_by_size[list]; r; r = r->Next)
+    if (r->Pages >= pages)
+      return r;
+
+  for (ULONG i = ++list / 64; i < RTL_NUMBER_OF(g_sizes); i++) {
+    ULONG64 lists = g_sizes[i];
+    if (i == list / 64)
+      lists &= ~0ull << list % 64;
+    if (lists)
+      return g_by_size[i * 64 + (ULONG)__builtin_ctzll(lists)];
+  }
+  return nullptr;
+}
+
 PVOID MmAllocateSystemVa(SIZE_T pages)
 {
   SYSVA_RANGE *depleted = nullptr;
@@ -42,18 +127,16 @@ PVOID MmAllocateSystemVa(SIZE_T pages)
     KiSettleTlbFlush();
 #endif
 
-  SYSVA_RANGE **link = &g_free_ranges;
-  for (SYSVA_RANGE *r = g_free_ranges; r; link = &r->Next, r = r->Next) {
-    if (r->Pages < pages)
-      continue;
+  SYSVA_RANGE *r = pages ? find_range(pages) : nullptr;
+  if (r) {
+    remove_range(r);
     va = r->Start;
     r->Start += pages * PAGE_SIZE;
     r->Pages -= pages;
-    if (!r->Pages) {
-      *link = r->Next;
+    if (r->Pages)
+      insert_range(r);
+    else
       depleted = r;
-    }
-    break;
   }
 
   if (!va && pages <= (SYSVA_LIMIT - g_bump) >> PAGE_SHIFT) {
@@ -69,6 +152,8 @@ PVOID MmAllocateSystemVa(SIZE_T pages)
 
 void MmFreeSystemVa(PVOID va, SIZE_T pages)
 {
+  if (!pages)
+    return;
   SYSVA_RANGE *r = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r),
                                    KI_TAG('M', 'm', 'S', 'v'));
   if (!r)
@@ -76,35 +161,30 @@ void MmFreeSystemVa(PVOID va, SIZE_T pages)
   r->Start = (ULONG_PTR)va;
   r->Pages = pages;
 
-  /* no two ranges of the list touch, so there is one on each side at most. */
-  SYSVA_RANGE *merged = nullptr;
+  /* no two ranges touch, so there is one on each side at most. */
   ULONG64 state = KiAcquireRawLock(&g_lock);
-  for (SYSVA_RANGE **link = &g_free_ranges; *link;) {
-    SYSVA_RANGE *other = *link;
-    BOOLEAN below = other->Start + other->Pages * PAGE_SIZE == r->Start;
-    if (!below && r->Start + r->Pages * PAGE_SIZE != other->Start) {
-      link = &other->Next;
-      continue;
-    }
-    if (below)
-      r->Start = other->Start;
-    r->Pages += other->Pages;
-    *link = other->Next;
-    BOOLEAN both = merged != nullptr;
-    other->Next = merged;
-    merged = other;
-    if (both)
-      break;
+  SYSVA_RANGE *below = g_by_end[chain_of(r->Start)];
+  while (below && range_end(below) != r->Start)
+    below = below->NextEnd;
+  SYSVA_RANGE *above = g_by_start[chain_of(range_end(r))];
+  while (above && above->Start != range_end(r))
+    above = above->NextStart;
+  if (below) {
+    remove_range(below);
+    r->Start = below->Start;
+    r->Pages += below->Pages;
   }
-  r->Next = g_free_ranges;
-  g_free_ranges = r;
+  if (above) {
+    remove_range(above);
+    r->Pages += above->Pages;
+  }
+  insert_range(r);
   KiReleaseRawLock(&g_lock, state);
 
-  while (merged) {
-    SYSVA_RANGE *next = merged->Next;
-    ExFreePool(merged);
-    merged = next;
-  }
+  if (below)
+    ExFreePool(below);
+  if (above)
+    ExFreePool(above);
 }
 
 ULONG64 MmAllocateContiguousNoZero(SIZE_T pages);
