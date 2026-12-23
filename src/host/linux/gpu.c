@@ -62,7 +62,7 @@ static bool g_ok;
 static uint32_t g_multi_draw, g_indirect;
 static bool g_indirect_count;
 static bool g_draw_uniforms;
-static bool g_provoking_last;
+static bool g_provoking_last, g_bresenham;
 static PFN_vkGetCalibratedTimestampsKHR g_read_clock;
 static uint64_t g_clock_origin, g_clock_mask;
 static uint32_t g_clock_bits;
@@ -400,6 +400,10 @@ static void init_device(void)
                                       VK_KHR_MAINTENANCE_7_EXTENSION_NAME);
     if (maintenance7)
       names[n++] = VK_KHR_MAINTENANCE_7_EXTENSION_NAME;
+    bool line_ext = has_extension(list, ne,
+                                  VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME);
+    if (line_ext)
+      names[n++] = VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME;
     bool clock_khr = has_extension(list, ne,
                                    VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
     bool clock_ext = has_extension(list, ne,
@@ -471,6 +475,12 @@ static void init_device(void)
     };
     if (pipe_robust_ext)
       all.pNext = &pipe_robust;
+    VkPhysicalDeviceLineRasterizationFeaturesEXT lines = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT,
+      .pNext = all.pNext
+    };
+    if (line_ext)
+      all.pNext = &lines;
     g_vk.fn.vkGetPhysicalDeviceFeatures2(physical, &all);
     if (!v13.dynamicRendering || !v13.synchronization2 || !v12.timelineSemaphore) {
         mime_warn("gpu: opengl needs dynamic rendering and timeline semaphores");
@@ -605,6 +615,11 @@ static void init_device(void)
     if (m5.maintenance5) {
       m5.pNext = on.pNext;
       on.pNext = &m5;
+    }
+    g_bresenham = lines.bresenhamLines;
+    if (line_ext) {
+      lines.pNext = on.pNext;
+      on.pNext = &lines;
     }
     g_pieces = m7.maintenance7;
     if (g_pieces) {
@@ -4023,9 +4038,18 @@ static VkPipeline build_pipeline(const Program *p,
         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
       .provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
     };
+    /* OpenGL picks the pixels of its lines this way, except with samples. */
+    VkPipelineRasterizationLineStateCreateInfoEXT line = {
+      .sType =
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT,
+      .pNext = g_provoking_last && d->provoking_last ? &pv : nullptr,
+      .lineRasterizationMode = d->samples > 1 ?
+        VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT :
+        VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT
+    };
     VkPipelineRasterizationStateCreateInfo raster = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-        .pNext = g_provoking_last && d->provoking_last ? &pv : nullptr,
+        .pNext = g_bresenham ? &line : line.pNext,
         .depthClampEnable = clamp,
         .polygonMode = fill ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL,
         .lineWidth = 1.0f,
