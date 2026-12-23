@@ -252,7 +252,8 @@ void mime_vm_boot_status(MimeVm *vm, uint64_t what, const char *key, size_t leng
 
 extern void mime_firmware_normalize_connector(const char *src, char *dst,
                                               size_t cap);
-extern uint32_t mime_firmware_sanitize_edid(uint8_t raw[256], size_t length);
+extern uint32_t mime_firmware_sanitize_edid(uint8_t raw[MIME_EDID_MAX],
+                                            size_t length);
 extern size_t mime_firmware_sanitize_wbcl(uint8_t *buf, size_t len, size_t cap);
 
 static void apply_firmware_wbcl(MimeVm *vm)
@@ -791,7 +792,7 @@ static void load_host_drm_edids(MimeBootInfo *boot) {
         continue;
     }
     snprintf(path, sizeof(path), "/sys/class/drm/%s/edid", entry->d_name);
-    uint8_t raw[256] = {};
+    uint8_t raw[MIME_EDID_MAX] = {};
     size_t len = drm_read_file(path, raw, sizeof(raw));
     uint32_t keep = mime_firmware_sanitize_edid(raw, len);
     if (!keep)

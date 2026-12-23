@@ -34,6 +34,8 @@ extern void mime_firmware_normalize_connector(const char *src, char *dst,
 static bool tpm_available(const MimeVm *vm);
 static ssize_t tpm_execute_cmd(MimeVm *vm, const uint8_t *cmd, size_t cmd_len,
                                uint8_t *rsp, size_t rsp_cap);
+static void tpm_object_discard(MimeVm *vm, const uint8_t *cmd, uint8_t *rsp,
+                               size_t rsp_cap);
 
 static void normalize_monitor_names(MimeMonitor *dst, uint32_t count)
 {
@@ -682,6 +684,60 @@ static uint64_t set_host_backlight(uint64_t percent, uint64_t *value)
   return MIME_HC_STATUS_OK;
 }
 
+static bool thermal_is_acpi_name(const char *s)
+{
+  if (!s || strlen(s) != 4u)
+    return false;
+  if (s[0] < 'A' || s[0] > 'Z')
+    return false;
+  for (size_t i = 1; i < 4u; i++) {
+    char ch = s[i];
+    if (!((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')))
+      return false;
+  }
+  if (strcmp(s, "ACPI") == 0 || strncmp(s, "LNX", 3) == 0)
+    return false;
+  return true;
+}
+
+static bool thermal_name_used(const MimePowerThermal *pt, const char *name)
+{
+  for (uint32_t i = 0; i < pt->thermal_zone_count; i++) {
+    if (strcmp(pt->thermal_zones[i].name, name) == 0)
+      return true;
+  }
+  return false;
+}
+
+static void thermal_pick_acpi_name(const MimePowerThermal *pt,
+                                   const char *zone_dir, char out[32])
+{
+  if (zone_dir && zone_dir[0]) {
+    char p[320], apath[128] = {};
+    snprintf(p, sizeof(p), "/sys/class/thermal/%s/device/path", zone_dir);
+    if (hcall_read_str(p, apath, sizeof(apath)) &&
+        (strncmp(apath, "\\_TZ", 4) == 0 || strncmp(apath, "\\_SB", 4) == 0)) {
+      const char *seg = strrchr(apath, '.');
+      if (!seg)
+        seg = strrchr(apath, '\\');
+      seg = seg ? seg + 1 : apath;
+      if (thermal_is_acpi_name(seg) && !thermal_name_used(pt, seg)) {
+        mime_strlcpy(out, seg, 32u);
+        return;
+      }
+    }
+  }
+  for (uint32_t idx = 0; idx < 100u; idx++) {
+    char cand[8];
+    snprintf(cand, sizeof(cand), "TZ%02u", idx);
+    if (!thermal_name_used(pt, cand)) {
+      mime_strlcpy(out, cand, 32u);
+      return;
+    }
+  }
+  mime_strlcpy(out, "TZ00", 32u);
+}
+
 static void query_host_power_thermal(MimePowerThermal *out)
 {
   out->ac_online = 1;
@@ -885,9 +941,11 @@ static void query_host_power_thermal(MimePowerThermal *out)
           z_pass = mc_to_dk(tmc);
       }
       if (out->thermal_zone_count < MIME_THERMAL_MAX_ZONES) {
+        char aname[32] = {};
+        thermal_pick_acpi_name(out, e->d_name, aname);
         MimeThermalZone *z = &out->thermal_zones[out->thermal_zone_count++];
         memset(z, 0, sizeof(*z));
-        mime_strlcpy(z->name, ztype[0] ? ztype : e->d_name, sizeof(z->name));
+        mime_strlcpy(z->name, aname, sizeof(z->name));
         z->temp_dk = z_temp;
         z->crit_dk = z_crit;
         z->passive_dk = z_pass;
@@ -934,9 +992,11 @@ static void query_host_power_thermal(MimePowerThermal *out)
           out->thermal_crit_dk = 3732u;
           out->thermal_passive_dk = 3632u;
           if (out->thermal_zone_count < MIME_THERMAL_MAX_ZONES) {
+            char aname[32] = {};
+            thermal_pick_acpi_name(out, nullptr, aname);
             MimeThermalZone *z = &out->thermal_zones[out->thermal_zone_count++];
             memset(z, 0, sizeof(*z));
-            mime_strlcpy(z->name, name, sizeof(z->name));
+            mime_strlcpy(z->name, aname, sizeof(z->name));
             z->temp_dk = out->thermal_temp_dk;
             z->crit_dk = out->thermal_crit_dk;
             z->passive_dk = out->thermal_passive_dk;
@@ -1837,6 +1897,8 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
             pthread_mutex_lock(&vm->tpm_lock);
             ssize_t r = tpm_execute_cmd(vm, cmd_copy, (size_t)in_len, rsp,
                                         sizeof(rsp));
+            if (r >= 10 && (uint64_t)r > out_cap)
+                tpm_object_discard(vm, cmd_copy, rsp, sizeof(rsp));
             pthread_mutex_unlock(&vm->tpm_lock);
             if (r < 10) {
                 status = MIME_HC_STATUS_IO_ERROR;
@@ -2123,60 +2185,6 @@ bool mime_wbcl_replay_pcrs(const uint8_t *wbcl, size_t wbcl_len,
   return true;
 }
 
-static void tpm_patch_pcr_read(const MimeTpmPcrs *pcrs, uint8_t *rsp,
-                               size_t rsp_len)
-{
-  if (!pcrs->valid || rsp_len < 22u)
-    return;
-  if (tpm_be32(rsp + 6u) != 0u)
-    return;
-  uint32_t sel_count = tpm_be32(rsp + 14u);
-  if (sel_count > 16u)
-    return;
-  struct {
-    uint16_t alg;
-    uint8_t len;
-    uint8_t bits[4];
-  } sels[16] = {};
-  size_t pos = 18u;
-  for (uint32_t i = 0; i < sel_count; i++) {
-    if (pos + 3u > rsp_len)
-      return;
-    sels[i].alg = tpm_be16(rsp + pos);
-    sels[i].len = rsp[pos + 2u];
-    pos += 3u;
-    if (sels[i].len > 4u || pos + sels[i].len > rsp_len)
-      return;
-    memcpy(sels[i].bits, rsp + pos, sels[i].len);
-    pos += sels[i].len;
-  }
-  if (pos + 4u > rsp_len)
-    return;
-  uint32_t val_count = tpm_be32(rsp + pos);
-  pos += 4u;
-  uint32_t vidx = 0;
-  for (uint32_t i = 0; i < sel_count; i++) {
-    const MimeTpmPcrBank *b = tpm_find_bank_const(pcrs, sels[i].alg);
-    for (uint32_t byte_i = 0; byte_i < sels[i].len; byte_i++) {
-      for (uint32_t bit = 0; bit < 8u; bit++) {
-        if (!(sels[i].bits[byte_i] & (1u << bit)))
-          continue;
-        if (vidx >= val_count || pos + 2u > rsp_len)
-          return;
-        uint16_t dlen = tpm_be16(rsp + pos);
-        pos += 2u;
-        if (pos + dlen > rsp_len)
-          return;
-        uint32_t pcr = byte_i * 8u + bit;
-        if (b && pcr < 24u && dlen == b->digest_size)
-          memcpy(rsp + pos, b->values[pcr], dlen);
-        pos += dlen;
-        vidx++;
-      }
-    }
-  }
-}
-
 static ssize_t tpm_synth_pcr_read(const MimeTpmPcrs *pcrs, const uint8_t *cmd,
                                   size_t cmd_len, uint8_t *rsp,
                                   size_t rsp_cap)
@@ -2260,77 +2268,387 @@ static ssize_t tpm_synth_pcr_read(const MimeTpmPcrs *pcrs, const uint8_t *cmd,
   return (ssize_t)pos;
 }
 
-static void tpm_track_pcr_update(MimeTpmPcrs *pcrs, const uint8_t *cmd,
-                                 size_t cmd_len)
+enum {
+  TPM_CC_CREATE_PRIMARY = 0x131,
+  TPM_CC_SEQUENCE_COMPLETE = 0x13E,
+  TPM_CC_CREATE = 0x153,
+  TPM_CC_IMPORT = 0x156,
+  TPM_CC_LOAD = 0x157,
+  TPM_CC_HMAC_START = 0x15B,
+  TPM_CC_CONTEXT_LOAD = 0x161,
+  TPM_CC_CONTEXT_SAVE = 0x162,
+  TPM_CC_FLUSH_CONTEXT = 0x165,
+  TPM_CC_LOAD_EXTERNAL = 0x167,
+  TPM_CC_START_AUTH_SESSION = 0x176,
+  TPM_CC_GET_CAPABILITY = 0x17A,
+  TPM_CC_PCR_READ = 0x17E,
+  TPM_CC_EVENT_SEQUENCE_COMPLETE = 0x185,
+  TPM_CC_HASH_SEQUENCE_START = 0x186,
+  TPM_CC_CREATE_LOADED = 0x191,
+};
+
+enum {
+  TPM_RC_FLUSH_HANDLE = 0x1CB,
+  TPM_RC_OBJECT_MEMORY = 0x902,
+  TPM_RC_REFERENCE_H0 = 0x910,
+};
+
+#define TPM_TRANSIENT_FIRST 0x80000000u
+#define TPM_OBJECT_SLOTS 3u
+
+static bool tpm_is_transient(uint32_t handle)
 {
-  if (!pcrs->valid || cmd_len < 14u)
-    return;
-  uint16_t tag = tpm_be16(cmd);
-  uint32_t cc = tpm_be32(cmd + 6u);
-  uint32_t pcr = tpm_be32(cmd + 10u);
-  if (pcr >= 24u)
-    return;
-  if (cc == 0x0000013Du) {
-    for (uint32_t i = 0; i < pcrs->bank_count; i++)
-      memset(pcrs->banks[i].values[pcr], 0, pcrs->banks[i].digest_size);
-    pcrs->update_counter++;
-    return;
+  return handle >> 24 == TPM_TRANSIENT_FIRST >> 24;
+}
+
+static bool tpm_is_persistent(uint32_t handle)
+{
+  return handle >> 24 == 0x81u;
+}
+
+static uint32_t tpm_command_handles(uint32_t cc)
+{
+  switch (cc) {
+    case TPM_CC_CREATE_PRIMARY:
+    case TPM_CC_SEQUENCE_COMPLETE:
+    case TPM_CC_CREATE:
+    case 0x154: /* ECDH_ZGen */
+    case 0x155: /* HMAC */
+    case TPM_CC_IMPORT:
+    case TPM_CC_LOAD:
+    case 0x158: /* Quote */
+    case 0x159: /* RSA_Decrypt */
+    case TPM_CC_HMAC_START:
+    case 0x15C: /* SequenceUpdate */
+    case 0x15D: /* Sign */
+    case 0x15E: /* Unseal */
+    case TPM_CC_CONTEXT_SAVE:
+    case 0x163: /* ECDH_KeyGen */
+    case 0x164: /* EncryptDecrypt */
+    case 0x168: /* MakeCredential */
+    case 0x173: /* ReadPublic */
+    case 0x174: /* RSA_Encrypt */
+    case 0x177: /* VerifySignature */
+    case 0x18B: /* Commit */
+    case 0x18D: /* ZGen_2Phase */
+    case TPM_CC_CREATE_LOADED:
+    case 0x193: /* EncryptDecrypt2 */
+    case 0x199: /* ECC_Encrypt */
+    case 0x19A: /* ECC_Decrypt */
+      return 1;
+    case 0x120: /* EvictControl */
+    case 0x12F: /* FieldUpgradeStart */
+    case 0x133: /* GetCommandAuditDigest */
+    case 0x147: /* ActivateCredential */
+    case 0x148: /* Certify */
+    case 0x14A: /* CertifyCreation */
+    case 0x14B: /* Duplicate */
+    case 0x14C: /* GetTime */
+    case 0x150: /* ObjectChangeAuth */
+    case 0x151: /* PolicySecret */
+    case 0x152: /* Rewrap */
+    case 0x160: /* PolicySigned */
+    case TPM_CC_START_AUTH_SESSION:
+    case TPM_CC_EVENT_SEQUENCE_COMPLETE:
+    case 0x197: /* CertifyX509 */
+      return 2;
+    case 0x14D: /* GetSessionAuditDigest */
+    case 0x184: /* NV_Certify */
+    case 0x195: /* AC_Send */
+      return 3;
+    default:
+      return 0;
   }
-  if (cc != 0x00000182u)
-    return;
-  size_t pos = 14u;
-  if (tag == 0x8002u) {
-    if (pos + 4u > cmd_len)
-      return;
-    uint32_t auth_sz = tpm_be32(cmd + pos);
-    pos += 4u;
-    if (auth_sz > cmd_len - pos)
-      return;
-    pos += auth_sz;
+}
+
+static bool tpm_command_creates(uint32_t cc)
+{
+  switch (cc) {
+    case TPM_CC_CREATE_PRIMARY:
+    case TPM_CC_LOAD:
+    case TPM_CC_HMAC_START:
+    case TPM_CC_CONTEXT_LOAD:
+    case TPM_CC_LOAD_EXTERNAL:
+    case TPM_CC_HASH_SEQUENCE_START:
+    case TPM_CC_CREATE_LOADED:
+      return true;
+    default:
+      return false;
   }
-  if (pos + 4u > cmd_len)
-    return;
-  uint32_t count = tpm_be32(cmd + pos);
-  pos += 4u;
-  if (count > 16u)
-    return;
-  for (uint32_t i = 0; i < count; i++) {
-    if (pos + 2u > cmd_len)
-      return;
-    uint16_t alg = tpm_be16(cmd + pos);
-    pos += 2u;
-    uint16_t dsz = tpm_alg_digest_size(alg);
-    if (!dsz || pos + dsz > cmd_len)
-      return;
-    MimeTpmPcrBank *b = tpm_find_bank(pcrs, alg);
-    if (b && b->digest_size == dsz)
-      tpm_pcr_extend_bank(b, pcr, cmd + pos);
-    pos += dsz;
+}
+
+/* Create and Import build their object in a free slot and return no handle. */
+static bool tpm_command_needs_slot(uint32_t cc)
+{
+  return tpm_command_creates(cc) || cc == TPM_CC_CREATE ||
+         cc == TPM_CC_IMPORT || cc == TPM_CC_START_AUTH_SESSION;
+}
+
+static ssize_t tpm_transact(MimeVm *vm, const uint8_t *cmd, size_t cmd_len,
+                            uint8_t *rsp, size_t rsp_cap)
+{
+  if (write(vm->tpm_fd, cmd, cmd_len) != (ssize_t)cmd_len)
+    return -1;
+  return read(vm->tpm_fd, rsp, rsp_cap);
+}
+
+static ssize_t tpm_transact_handle(MimeVm *vm, uint32_t cc, uint32_t handle,
+                                   uint8_t *rsp, size_t rsp_cap)
+{
+  uint8_t cmd[14];
+  tpm_put_be16(cmd, 0x8001u);
+  tpm_put_be32(cmd + 2u, sizeof(cmd));
+  tpm_put_be32(cmd + 6u, cc);
+  tpm_put_be32(cmd + 10u, handle);
+  return tpm_transact(vm, cmd, sizeof(cmd), rsp, rsp_cap);
+}
+
+static ssize_t tpm_answer(uint8_t *rsp, uint32_t rc)
+{
+  tpm_put_be16(rsp, 0x8001u);
+  tpm_put_be32(rsp + 2u, 10u);
+  tpm_put_be32(rsp + 6u, rc);
+  return 10;
+}
+
+static MimeTpmObject *tpm_object_find(MimeVm *vm, uint32_t handle)
+{
+  uint32_t slot = handle - TPM_TRANSIENT_FIRST;
+  if (slot >= MIME_TPM_OBJECTS || !vm->tpm_objects[slot].used)
+    return nullptr;
+  return &vm->tpm_objects[slot];
+}
+
+/* the host reuses the live handle of an object that a TPM2_Clear removed. */
+static void tpm_object_bind(MimeVm *vm, MimeTpmObject *object, uint32_t live)
+{
+  for (uint32_t i = 0; i < MIME_TPM_OBJECTS; i++) {
+    MimeTpmObject *other = &vm->tpm_objects[i];
+    if (other->resident && other->live == live)
+      other->resident = false;
   }
-  pcrs->update_counter++;
+  object->used = true;
+  object->resident = true;
+  object->live = live;
+  object->context_len = 0;
+}
+
+static bool tpm_object_save(MimeVm *vm, MimeTpmObject *object)
+{
+  uint8_t rsp[4096];
+  ssize_t r = tpm_transact_handle(vm, TPM_CC_CONTEXT_SAVE, object->live, rsp,
+                                  sizeof(rsp));
+  bool gone = r < 0 ? errno == EINVAL
+                    : r >= 10 && tpm_be32(rsp + 6u) == TPM_RC_REFERENCE_H0;
+  if (gone) {
+    object->resident = false;
+    return true;
+  }
+  if (r <= 10 || tpm_be32(rsp + 6u))
+    return false;
+  uint32_t context_len = (uint32_t)r - 10u;
+  memcpy(object->context, rsp + 10u, context_len);
+  r = tpm_transact_handle(vm, TPM_CC_FLUSH_CONTEXT, object->live, rsp,
+                          sizeof(rsp));
+  if (r < 10 || tpm_be32(rsp + 6u))
+    return false;
+  object->context_len = context_len;
+  object->resident = false;
+  return true;
+}
+
+/* saves the least recently used objects, never one the command at now uses. */
+static bool tpm_objects_trim(MimeVm *vm, uint32_t max, uint64_t now)
+{
+  for (;;) {
+    uint32_t resident = 0;
+    MimeTpmObject *oldest = nullptr;
+    for (uint32_t i = 0; i < MIME_TPM_OBJECTS; i++) {
+      MimeTpmObject *object = &vm->tpm_objects[i];
+      if (!object->resident)
+        continue;
+      resident++;
+      if (object->last_use != now &&
+          (!oldest || object->last_use < oldest->last_use))
+        oldest = object;
+    }
+    if (resident <= max)
+      return true;
+    if (!oldest || !tpm_object_save(vm, oldest))
+      return false;
+  }
+}
+
+static bool tpm_object_load(MimeVm *vm, MimeTpmObject *object, uint64_t now)
+{
+  if (!object->context_len ||
+      !tpm_objects_trim(vm, TPM_OBJECT_SLOTS - 1u, now))
+    return false;
+  uint8_t cmd[10 + sizeof(object->context)];
+  uint8_t rsp[64];
+  size_t cmd_len = 10u + object->context_len;
+  tpm_put_be16(cmd, 0x8001u);
+  tpm_put_be32(cmd + 2u, (uint32_t)cmd_len);
+  tpm_put_be32(cmd + 6u, TPM_CC_CONTEXT_LOAD);
+  memcpy(cmd + 10u, object->context, object->context_len);
+  ssize_t r = tpm_transact(vm, cmd, cmd_len, rsp, sizeof(rsp));
+  if (r < 14 || tpm_be32(rsp + 6u))
+    return false;
+  tpm_object_bind(vm, object, tpm_be32(rsp + 10u));
+  return true;
+}
+
+static ssize_t tpm_object_flush(MimeVm *vm, uint32_t handle, uint8_t *rsp,
+                                size_t rsp_cap)
+{
+  MimeTpmObject *object = tpm_object_find(vm, handle);
+  if (!object)
+    return tpm_answer(rsp, TPM_RC_FLUSH_HANDLE);
+  if (object->resident) {
+    ssize_t r = tpm_transact_handle(vm, TPM_CC_FLUSH_CONTEXT, object->live,
+                                    rsp, rsp_cap);
+    if (r < 10 && !(r < 0 && errno == EINVAL))
+      return -1;
+    uint32_t rc = r < 10 ? 0u : tpm_be32(rsp + 6u);
+    if (rc && rc != TPM_RC_FLUSH_HANDLE)
+      return r;
+  }
+  memset(object, 0, sizeof(*object));
+  return tpm_answer(rsp, 0u);
+}
+
+/* the guest never learns the handle of a response it had no room for. */
+static void tpm_object_discard(MimeVm *vm, const uint8_t *cmd, uint8_t *rsp,
+                               size_t rsp_cap)
+{
+  if (!tpm_command_creates(tpm_be32(cmd + 6u)) || tpm_be32(rsp + 6u))
+    return;
+  uint32_t handle = tpm_be32(rsp + 10u);
+  if (tpm_is_transient(handle))
+    tpm_object_flush(vm, handle, rsp, rsp_cap);
+}
+
+static ssize_t tpm_objects_list(MimeVm *vm, uint32_t first, uint32_t max,
+                                uint8_t *rsp)
+{
+  uint32_t count = 0;
+  bool more = false;
+  for (uint32_t i = 0; i < MIME_TPM_OBJECTS; i++) {
+    uint32_t handle = TPM_TRANSIENT_FIRST + i;
+    if (!vm->tpm_objects[i].used || handle < first)
+      continue;
+    if (count == max) {
+      more = true;
+      break;
+    }
+    tpm_put_be32(rsp + 19u + count * 4u, handle);
+    count++;
+  }
+  uint32_t len = 19u + count * 4u;
+  tpm_answer(rsp, 0u);
+  tpm_put_be32(rsp + 2u, len);
+  rsp[10] = more ? 1u : 0u;
+  tpm_put_be32(rsp + 11u, 1u);
+  tpm_put_be32(rsp + 15u, count);
+  return (ssize_t)len;
+}
+
+/* a restarted machine inherits the descriptor and the objects left in it. */
+static void tpm_objects_reset(MimeVm *vm)
+{
+  static const uint8_t list[22] = {
+    0x80, 0x01, 0, 0, 0, 22, 0, 0, 0x01, 0x7A,
+    0, 0, 0, 1, 0x80, 0, 0, 0, 0, 0, 0, 16,
+  };
+  uint8_t rsp[128];
+  uint8_t flushed[32];
+  pthread_mutex_lock(&vm->tpm_lock);
+  memset(vm->tpm_objects, 0, sizeof(vm->tpm_objects));
+  ssize_t r = tpm_transact(vm, list, sizeof(list), rsp, sizeof(rsp));
+  if (r >= 19 && !tpm_be32(rsp + 6u)) {
+    uint32_t count = tpm_be32(rsp + 15u);
+    for (uint32_t i = 0; i < count && 23u + i * 4u <= (size_t)r; i++)
+      tpm_transact_handle(vm, TPM_CC_FLUSH_CONTEXT,
+                          tpm_be32(rsp + 19u + i * 4u), flushed,
+                          sizeof(flushed));
+  }
+  pthread_mutex_unlock(&vm->tpm_lock);
 }
 
 static ssize_t tpm_execute_cmd(MimeVm *vm, const uint8_t *cmd, size_t cmd_len,
                                uint8_t *rsp, size_t rsp_cap)
 {
-  if (cmd_len < 10u)
+  uint8_t live[4096];
+  if (cmd_len < 10u || cmd_len > sizeof(live) || rsp_cap < sizeof(live))
     return -1;
   uint32_t cc = tpm_be32(cmd + 6u);
-  ssize_t r = -1;
-  if (vm->tpm_fd >= 0) {
-    ssize_t w = write(vm->tpm_fd, cmd, cmd_len);
-    if (w == (ssize_t)cmd_len)
-      r = read(vm->tpm_fd, rsp, rsp_cap);
+  if (vm->tpm_fd < 0) {
+    if (cc == TPM_CC_PCR_READ && vm->tpm_pcrs.valid)
+      return tpm_synth_pcr_read(&vm->tpm_pcrs, cmd, cmd_len, rsp, rsp_cap);
+    return -1;
   }
-  else if (cc == 0x0000017Eu && vm->tpm_pcrs.valid) {
-    return tpm_synth_pcr_read(&vm->tpm_pcrs, cmd, cmd_len, rsp, rsp_cap);
+  if (cc == TPM_CC_FLUSH_CONTEXT && cmd_len >= 14u &&
+      tpm_is_transient(tpm_be32(cmd + 10u)))
+    return tpm_object_flush(vm, tpm_be32(cmd + 10u), rsp, rsp_cap);
+  if (cc == TPM_CC_GET_CAPABILITY && cmd_len >= 22u &&
+      tpm_be16(cmd) == 0x8001u && tpm_be32(cmd + 10u) == 1u &&
+      tpm_is_transient(tpm_be32(cmd + 14u)))
+    return tpm_objects_list(vm, tpm_be32(cmd + 14u), tpm_be32(cmd + 18u),
+                            rsp);
+
+  memcpy(live, cmd, cmd_len);
+  uint64_t now = ++vm->tpm_object_clock;
+  uint32_t handles = tpm_command_handles(cc);
+  /* the tpm loads a persistent object in a slot while a command uses it. */
+  uint32_t spare = tpm_command_needs_slot(cc) ? 1u : 0u;
+  MimeTpmObject *named[3] = {};
+  for (uint32_t i = 0; i < handles && 14u + i * 4u <= cmd_len; i++) {
+    uint32_t handle = tpm_be32(cmd + 10u + i * 4u);
+    if (tpm_is_persistent(handle))
+      spare++;
+    if (!tpm_is_transient(handle))
+      continue;
+    named[i] = tpm_object_find(vm, handle);
+    if (!named[i])
+      return tpm_answer(rsp, TPM_RC_REFERENCE_H0 + i);
+    named[i]->last_use = now;
   }
-  if (r >= 10 && tpm_be32(rsp + 6u) == 0u) {
-    if (cc == 0x0000017Eu)
-      tpm_patch_pcr_read(&vm->tpm_pcrs, rsp, (size_t)r);
-    else if (cc == 0x00000182u || cc == 0x0000013Du)
-      tpm_track_pcr_update(&vm->tpm_pcrs, cmd, cmd_len);
+  for (uint32_t i = 0; i < handles; i++) {
+    if (!named[i])
+      continue;
+    if (!named[i]->resident && !tpm_object_load(vm, named[i], now))
+      return tpm_answer(rsp, TPM_RC_REFERENCE_H0 + i);
+    tpm_put_be32(live + 10u + i * 4u, named[i]->live);
   }
+
+  MimeTpmObject *created = nullptr;
+  if (tpm_command_creates(cc)) {
+    for (uint32_t i = 0; i < MIME_TPM_OBJECTS && !created; i++) {
+      if (!vm->tpm_objects[i].used)
+        created = &vm->tpm_objects[i];
+    }
+    if (!created)
+      return tpm_answer(rsp, TPM_RC_OBJECT_MEMORY);
+  }
+  uint32_t keep = spare < TPM_OBJECT_SLOTS ? TPM_OBJECT_SLOTS - spare : 0u;
+  if (spare && !tpm_objects_trim(vm, keep, now))
+    return tpm_answer(rsp, TPM_RC_OBJECT_MEMORY);
+
+  ssize_t r = tpm_transact(vm, live, cmd_len, rsp, rsp_cap);
+  if (r < 10 || tpm_be32(rsp + 6u))
+    return r;
+  if (created && r >= 14 && tpm_is_transient(tpm_be32(rsp + 10u))) {
+    tpm_object_bind(vm, created, tpm_be32(rsp + 10u));
+    created->last_use = now;
+    tpm_put_be32(rsp + 10u,
+                 TPM_TRANSIENT_FIRST + (uint32_t)(created - vm->tpm_objects));
+  }
+  /* the tpm flushes a sequence object once it is complete. */
+  MimeTpmObject *ended = cc == TPM_CC_SEQUENCE_COMPLETE         ? named[0]
+                         : cc == TPM_CC_EVENT_SEQUENCE_COMPLETE ? named[1]
+                                                                : nullptr;
+  if (ended)
+    memset(ended, 0, sizeof(*ended));
   return r;
 }
 
@@ -2428,6 +2746,51 @@ static bool tpm_get_prop(MimeVm *vm, uint32_t prop, uint8_t out[4])
   return true;
 }
 
+#define TPM_CRB_SPAN 0x5000ull
+
+static bool tpm_crb_overlaps(uint64_t base, uint64_t start, uint64_t size)
+{
+  return base < start + size && base + TPM_CRB_SPAN > start;
+}
+
+/*
+ * firmware may put the crb in its own ram, where guest memory hides it here.
+ * pci is not up yet, and later moves its windows away from the crb.
+ */
+static bool tpm_crb_collides(const MimeVm *vm, uint64_t base)
+{
+  if (tpm_crb_overlaps(base, MIME_RAM_BASE, vm->ram_size) ||
+      tpm_crb_overlaps(base, MIME_WINDOW_BASE, MIME_WINDOW_SIZE)) {
+    return true;
+  }
+#ifdef __linux__
+  if (tpm_crb_overlaps(base, vm->low_ram_base, vm->low_ram_size) ||
+      tpm_crb_overlaps(base, vm->acpi_reclaim_base, vm->acpi_reclaim_size)) {
+    return true;
+  }
+#endif
+  const uint8_t *blob = vm->ram + MIME_LAYOUT_FIRMWARE;
+  const MimeFirmware *fw = (const MimeFirmware *)blob;
+  for (uint32_t i = 0; i < fw->count; i++) {
+    const MimeFirmwareTable *t = &fw->tables[i];
+    if (t->signature != 0x4746434Du ||
+        (uint64_t)t->offset + t->length > vm->boot->firmware_size) {
+      continue;
+    }
+    for (uint32_t at = 44; at + 16u <= t->length; at += 16) {
+      const uint8_t *e = blob + t->offset + at;
+      uint64_t ecam = 0;
+      memcpy(&ecam, e, sizeof(ecam));
+      if (e[11] >= e[10] &&
+          tpm_crb_overlaps(base, ecam + ((uint64_t)e[10] << 20),
+                           (e[11] - e[10] + 1ull) << 20)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 void mime_tpm_crb_init(MimeVm *vm) {
   MimeTpmCrb *crb = &vm->tpm_crb;
   memset(crb, 0, sizeof(*crb));
@@ -2521,7 +2884,8 @@ void mime_tpm_crb_init(MimeVm *vm) {
   }
   else if (has_acpi) {
     if (acpi_ca >= 0x100000ull && acpi_ca < MIME_RAM_BASE &&
-        (acpi_ca & 0xFFFull) < 0xF00ull) {
+        (acpi_ca & 0xFFFull) < 0xF00ull &&
+        !tpm_crb_collides(vm, acpi_ca & ~0xFFFull)) {
       crb->ctrl_area = acpi_ca;
       crb->base = acpi_ca & ~0xFFFull;
       if (start_method == 2u || start_method == 8u) {
@@ -2543,6 +2907,7 @@ void mime_tpm_crb_init(MimeVm *vm) {
   uint16_t vid = 0u;
   uint16_t did = 0x0001u;
   if (tpm_available(vm)) {
+    tpm_objects_reset(vm);
     uint8_t prop[4];
     if (tpm_get_prop(vm, 0x00000105u, prop)) {
       vid = tpm_vendor_vid(prop);
@@ -2572,14 +2937,12 @@ void mime_tpm_crb_init(MimeVm *vm) {
   crb->loc_state = 0x83u;
   crb->loc_sts[0] = 0x01u;
   crb->ctrl_sts = 0x02u;
-  uint32_t ca_page_off = (uint32_t)(crb->ctrl_area & 0xFFFull);
   uint32_t ca_room =
-    (ca_page_off + 0x40u < 0x1000u) ? (0x1000u - ca_page_off - 0x40u) : 0x40u;
-  uint32_t crb_buf_sz =
-    (uint32_t)MIME_MIN((uint64_t)sizeof(crb->data), (uint64_t)ca_room);
-  crb->cmd_size = crb_buf_sz;
+    0x1000u - ((uint32_t)(crb->ctrl_area & 0xFFFull) + 0x40u);
+  crb->data_cap = MIME_MIN((uint32_t)sizeof(crb->data), ca_room);
+  crb->cmd_size = crb->data_cap;
   crb->cmd_addr = crb->ctrl_area + 0x40ull;
-  crb->rsp_size = crb_buf_sz;
+  crb->rsp_size = crb->data_cap;
   crb->rsp_addr = crb->ctrl_area + 0x40ull;
   crb->initialized = true;
   if (is_tis) {
@@ -2608,13 +2971,7 @@ static void crb_set_loc_addrs(MimeTpmCrb *crb, uint32_t loc)
   uint64_t buf_addr = custom_loc0
                         ? crb->ctrl_area + 0x40ull
                         : crb->base + (uint64_t)loc * 0x1000ull + 0x80ull;
-  uint32_t buf_sz = (uint32_t)sizeof(crb->data);
-  if (custom_loc0) {
-    uint32_t page_off = (uint32_t)(crb->ctrl_area & 0xFFFull);
-    uint32_t room =
-      (page_off + 0x40u < 0x1000u) ? (0x1000u - page_off - 0x40u) : 0x40u;
-    buf_sz = (uint32_t)MIME_MIN((uint64_t)sizeof(crb->data), (uint64_t)room);
-  }
+  uint32_t buf_sz = custom_loc0 ? crb->data_cap : (uint32_t)sizeof(crb->data);
   crb->cmd_size = buf_sz;
   crb->rsp_size = buf_sz;
   crb->cmd_addr = buf_addr;
@@ -3091,11 +3448,7 @@ bool mime_tpm_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool is_write,
   bool custom_ca = (crb->ctrl_area & 0xFFFull) != 0x40ull;
   if (custom_ca) {
     uint64_t data_base = crb->ctrl_area + 0x40ull;
-    uint32_t data_cap = crb->cmd_size;
-    if (data_cap > sizeof(crb->data)) {
-      data_cap = (uint32_t)sizeof(crb->data);
-    }
-    if (addr >= data_base && addr + len <= data_base + data_cap) {
+    if (addr >= data_base && addr + len <= data_base + crb->data_cap) {
       pthread_mutex_lock(&vm->tpm_lock);
       if (crb_loc_active(crb, 0u)) {
         uint64_t doff = addr - data_base;

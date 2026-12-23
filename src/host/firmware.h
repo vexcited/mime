@@ -12,9 +12,10 @@
 /*
  * reads the acpi tables and the smbios of this machine into one MimeFirmware blob, with the edid of a panel when one
  * has it. false with an error when the tables or the smbios cannot be read. root is needed, the /sys/firmware tables
- * are root only.
+ * are root only. the TPM2 table is left out when the machine gets no tpm.
  */
-bool mime_firmware_build(MimeFirmware **out, size_t *size);
+bool mime_firmware_build(MimeFirmware **out, size_t *size,
+                         bool tpm_available);
 
 /* the firmware mime up saved for this start, false when there is none. */
 bool mime_firmware_load(const MimePaths *paths, MimeFirmware **out, size_t *size);

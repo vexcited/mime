@@ -68,10 +68,19 @@ static uint64_t hv_mul_high(uint64_t a, uint64_t b)
   return (uint64_t)(((__uint128_t)a * (__uint128_t)b) >> 64);
 }
 
-static uint64_t hv_now(MimeVm *vm)
+static uint64_t hv_clock(const MimeVm *vm)
 {
 #if defined(__linux__) && defined(__x86_64__)
-  if (!vm->tsc_scaled && vm->tsc_hz > 10000000ull &&
+  bool scaled = __atomic_load_n(&vm->tsc_scaled, __ATOMIC_ACQUIRE);
+  uint64_t host_hz = __atomic_load_n(&vm->host_tsc_hz, __ATOMIC_ACQUIRE);
+  if (scaled && host_hz && vm->hv_boot_host_tsc) {
+    uint64_t host_now = __rdtsc();
+    uint64_t dtsc = host_now >= vm->hv_boot_host_tsc
+                      ? host_now - vm->hv_boot_host_tsc
+                      : 0ull;
+    return (uint64_t)((__uint128_t)dtsc * 10000000ull / host_hz);
+  }
+  if (!scaled && vm->tsc_hz > 10000000ull &&
       vm->boot && vm->boot->boot_counter) {
     uint64_t scale = hv_hns_scale(vm->tsc_hz);
     uint64_t base = hv_mul_high(vm->boot->boot_counter, scale);
@@ -84,6 +93,19 @@ static uint64_t hv_now(MimeVm *vm)
   uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
   uint64_t boot = vm->hv_boot_ns;
   return ns >= boot ? (ns - boot) / 100ull : 0ull;
+}
+
+/* the counters of two sockets may differ, this time never steps back. */
+static uint64_t hv_now(MimeVm *vm)
+{
+  uint64_t now = hv_clock(vm);
+  uint64_t floor = __atomic_load_n(&vm->hv_now_floor, __ATOMIC_ACQUIRE);
+  while (now > floor) {
+    if (__atomic_compare_exchange_n(&vm->hv_now_floor, &floor, now, true,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return now;
+  }
+  return floor;
 }
 
 static uint64_t hv_vp_runtime(MimeVcpu *vcpu)
@@ -949,8 +971,9 @@ static uint64_t hv_apic_frequency(const MimeVm *vm)
       uint64_t tsc = 0;
 #ifdef __linux__
       if (vm) {
-        tsc = vm->tsc_hz ? vm->tsc_hz
-                         : vm->msr_cfg.nominal_mhz * 1000000ull;
+        tsc = vm->host_tsc_hz ? vm->host_tsc_hz
+            : (!vm->tsc_scaled && vm->tsc_hz) ? vm->tsc_hz
+            : vm->msr_cfg.nominal_mhz * 1000000ull;
       }
 #else
       (void)vm;

@@ -416,25 +416,53 @@ static bool edid_block_valid(const uint8_t *block) {
   return sum == 0;
 }
 
-uint32_t mime_firmware_sanitize_edid(uint8_t raw[256], size_t length) {
+static void edid_block_seal(uint8_t *block) {
+  uint8_t sum = 0;
+  for (uint32_t i = 0; i < 127; i++)
+    sum = (uint8_t)(sum + block[i]);
+  block[127] = (uint8_t)(0u - sum);
+}
+
+/* hdmi 2.1 displays leave 1 in the base block and give the count here. */
+static uint8_t *edid_extension_override(uint8_t *block) {
+  bool cta = block[0] == 0x02u && block[1] >= 3u && block[2] >= 7u;
+  bool eeodb = cta && block[4] >> 5 == 7u && (block[4] & 0x1Fu) >= 2u &&
+               block[5] == 0x78u && block[6];
+  return eeodb ? block + 6 : nullptr;
+}
+
+uint32_t mime_firmware_sanitize_edid(uint8_t raw[MIME_EDID_MAX],
+                                     size_t length) {
   static const uint8_t head[8] = {
     0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
   };
+  if (length > MIME_EDID_MAX)
+    length = MIME_EDID_MAX;
   if (length < 128 || memcmp(raw, head, sizeof(head)) != 0 ||
       !edid_block_valid(raw))
     return 0;
-  uint32_t keep = 128;
-  if (length >= 256 && raw[126] >= 1 && edid_block_valid(raw + 128))
-    keep = 256;
-  uint8_t want_ext = keep == 256 ? 1u : 0u;
-  if (raw[126] != want_ext) {
-    raw[126] = want_ext;
-    uint8_t sum = 0;
-    for (uint32_t i = 0; i < 127; i++)
-      sum = (uint8_t)(sum + raw[i]);
-    raw[127] = (uint8_t)(0u - sum);
+  uint32_t blocks = 1;
+  uint32_t want = 1u + raw[126];
+  uint8_t *override = nullptr;
+  while (blocks < want && (blocks + 1u) * 128u <= length &&
+         edid_block_valid(raw + blocks * 128u)) {
+    if (blocks == 1u) {
+      override = edid_extension_override(raw + 128);
+      if (override)
+        want = 1u + *override;
+    }
+    blocks++;
   }
-  return keep;
+  uint8_t extensions = (uint8_t)(blocks - 1u);
+  if (override && *override != extensions) {
+    *override = extensions;
+    edid_block_seal(raw + 128);
+  }
+  if (raw[126] > extensions) {
+    raw[126] = extensions;
+    edid_block_seal(raw);
+  }
+  return blocks * 128u;
 }
 
 typedef struct WbclAlg {
@@ -780,10 +808,10 @@ static size_t sanitize_wbcl_legacy(uint8_t *buf, size_t len, size_t cap) {
     bool keep = false;
     bool rewrite_img = false;
     const char *img_path = nullptr;
-    if (pcr == 0u || pcr == 2u || pcr == 3u || pcr == 6u) {
+    if (pcr <= 3u || pcr == 7u) {
       keep = true;
     }
-    else if (pcr == 1u || pcr == 7u) {
+    else if (pcr == 6u) {
       keep = !wbcl_has_linux_marker(ev, ev_size) &&
              !wbcl_has_non_ms_efi_path(ev, ev_size);
     }
@@ -943,10 +971,10 @@ size_t mime_firmware_sanitize_wbcl(uint8_t *buf, size_t len, size_t cap) {
     bool keep = false;
     bool rewrite_img = false;
     const char *img_path = nullptr;
-    if (pcr == 0u || pcr == 2u || pcr == 3u || pcr == 6u) {
+    if (pcr <= 3u || pcr == 7u) {
       keep = true;
     }
-    else if (pcr == 1u || pcr == 7u) {
+    else if (pcr == 6u) {
       keep = !wbcl_has_linux_marker(ev, ev_size) &&
              !wbcl_has_non_ms_efi_path(ev, ev_size);
     }
@@ -1111,6 +1139,38 @@ static void clamp_smbios_capture(uint8_t *dmi, size_t dmi_len)
   }
 }
 
+void mime_firmware_patch_smbios_speed(uint8_t *dmi, size_t dmi_len,
+                                      uint16_t speed_mhz)
+{
+  if (!dmi || !dmi_len || !speed_mhz)
+    return;
+  uint8_t *p = dmi;
+  uint8_t *end = dmi + dmi_len;
+  while (p + 4 <= end) {
+    uint8_t type = p[0];
+    uint8_t slen = p[1];
+    if (slen < 4 || p + slen > end)
+      break;
+    uint8_t *next = p + slen;
+    while (next + 1 < end && (next[0] != 0 || next[1] != 0))
+      next++;
+    uint8_t *str_end = next + 1 < end ? next + 2 : end;
+    if (type == 4u && slen >= 0x18u) {
+      uint16_t max_sp = le16_at(p + 0x14u);
+      uint16_t cur_sp = le16_at(p + 0x16u);
+      bool populated = slen < 0x19u || (p[0x18u] & 0x40u) != 0u;
+      if (populated || cur_sp) {
+        put_le16(p + 0x16u, speed_mhz);
+        if (max_sp < speed_mhz)
+          put_le16(p + 0x14u, speed_mhz);
+      }
+    }
+    if (type == 127u)
+      break;
+    p = str_end;
+  }
+}
+
 static void take_smbios(MimeFirmware *f, uint8_t *blob, size_t cap,
                         size_t *at) {
   uint8_t point[0x20] = {};
@@ -1183,7 +1243,7 @@ static void take_edid(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at) {
         continue;
     }
     snprintf(path, sizeof(path), "/sys/class/drm/%s/edid", entry->d_name);
-    uint8_t raw[256] = {};
+    uint8_t raw[MIME_EDID_MAX] = {};
     size_t length = 0;
     if (!read_path(path, raw, sizeof(raw), &length) || length < 128)
       continue;
@@ -1225,8 +1285,8 @@ typedef struct AcpiCandidate {
 static int acpi_priority(const char *name) {
   static const char *const core[] = {
     "FACP", "DSDT", "APIC", "MCFG", "TPM2", "DMAR", "IVRS", "FACS",
-    "BGRT", "HPET", "WAET", "WPBT", "FPDT", "WSMT", "SDEV", "LPIT",
-    "NHLT", "MSDM", "SRAT", "SLIT", "PPTT", "UEFI", "WDAT",
+    "BGRT", "HPET", "WPBT", "FPDT", "WSMT", "SDEV", "LPIT", "NHLT",
+    "MSDM", "SRAT", "SLIT", "PPTT", "UEFI", "WDAT",
   };
   for (size_t i = 0; i < sizeof(core) / sizeof(core[0]); i++) {
     if (memcmp(name, core[i], 4) == 0)
@@ -1698,7 +1758,7 @@ static void append_synth_xsdt(MimeFirmware *f, MimeFirmwareTable *tables,
 }
 
 static void take_acpi(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at,
-                      size_t tables_at) {
+                      size_t tables_at, bool tpm_available) {
   MimeFirmwareTable *tables = (MimeFirmwareTable *)(blob + tables_at);
   AcpiCandidate names[FIRMWARE_ACPI_MAX * 2];
   uint32_t count = 0;
@@ -1714,10 +1774,10 @@ static void take_acpi(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at,
   uint8_t xsdt_oem[36] = {};
   bool has_xsdt_oem = false;
   const uint8_t *oem_ref = nullptr;
-  bool tpm_available = access("/dev/tpmrm0", R_OK | W_OK) == 0 ||
-                       access("/dev/tpm0", R_OK | W_OK) == 0;
   for (uint32_t i = 0; i < count; i++) {
-    if (memcmp(names[i].name, "RSDT", 4) == 0)
+    /* WAET tells of the devices a hypervisor emulates, not of the machine. */
+    if (memcmp(names[i].name, "RSDT", 4) == 0 ||
+        memcmp(names[i].name, "WAET", 4) == 0)
       continue;
     if (!tpm_available && memcmp(names[i].name, "TPM2", 4) == 0)
       continue;
@@ -1784,7 +1844,8 @@ static void take_acpi(MimeFirmware *f, uint8_t *blob, size_t cap, size_t *at,
   append_synth_xsdt(f, tables, blob, cap, at, ref, real_count);
 }
 
-bool mime_firmware_build(MimeFirmware **out, size_t *size) {
+bool mime_firmware_build(MimeFirmware **out, size_t *size,
+                         bool tpm_available) {
   _Static_assert(sizeof(MimeFirmware) +
                    FIRMWARE_ACPI_MAX * sizeof(MimeFirmwareTable) <= 0x1000u,
                  "firmware header exceeds one page");
@@ -1801,7 +1862,7 @@ bool mime_firmware_build(MimeFirmware **out, size_t *size) {
   take_edid(f, blob, MIME_FIRMWARE_MAX, &at);
   take_wbcl(f, blob, MIME_FIRMWARE_MAX, &at);
   take_nvme_smart(f, blob, MIME_FIRMWARE_MAX, &at);
-  take_acpi(f, blob, MIME_FIRMWARE_MAX, &at, tables_at);
+  take_acpi(f, blob, MIME_FIRMWARE_MAX, &at, tables_at, tpm_available);
   const char *missing = !f->count
                           ? "acpi tables from /sys/firmware/acpi/tables"
                           : !f->smbios_length
@@ -1820,9 +1881,11 @@ bool mime_firmware_build(MimeFirmware **out, size_t *size) {
 
 #else
 
-bool mime_firmware_build(MimeFirmware **out, size_t *size) {
+bool mime_firmware_build(MimeFirmware **out, size_t *size,
+                         bool tpm_available) {
   (void)out;
   (void)size;
+  (void)tpm_available;
   return false;
 }
 

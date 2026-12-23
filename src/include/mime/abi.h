@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define MIME_ABI_VERSION 8
+#define MIME_ABI_VERSION 9
 
 /* guest physical layout. */
 #ifdef __x86_64__
@@ -432,12 +432,13 @@ typedef struct MimeBootEfiVar {
 } MimeBootEfiVar;
 
 #define MIME_BOOT_EDIDS 8
-#define MIME_FIRMWARE_EDIDS_MAGIC 0x53444945u
+#define MIME_EDID_MAX 512
+#define MIME_FIRMWARE_EDIDS_MAGIC 0x32444945u
 
 typedef struct MimeBootEdid {
   char connector[32];
   uint32_t size;
-  uint8_t data[256];
+  uint8_t data[MIME_EDID_MAX];
 } MimeBootEdid;
 
 #define MIME_BOOT_HIDS 8
@@ -486,7 +487,8 @@ typedef struct MimeBootInfo {
     uint64_t firmware_phys; /* MimeFirmware, also mapped read only at physmap + firmware_phys; zero without one. */
     uint32_t firmware_size;
     uint32_t firmware_header_size;
-    uint8_t monitor_edid[256]; /* the host panel's edid (128 or 256 bytes), empty when it has none. */
+    /* the host panel's edid in blocks of 128 bytes, empty when it has none. */
+    uint8_t monitor_edid[MIME_EDID_MAX];
     uint32_t monitor_edid_size;
 
     uint64_t ttbr1_phys;  /* kernel translation tables built by the vmm. */

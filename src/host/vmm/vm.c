@@ -203,10 +203,12 @@ uint64_t mime_vm_default_ram(void)
     return MIME_ALIGN_DOWN(MIME_MIN(mem, MIME_VMM_MAX_RAM), 2ull << 20);
 }
 
-bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size)
+bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size,
+                    int tpm_fd)
 {
     memset(vm, 0, sizeof(*vm));
     vm->paths = paths;
+    vm->tpm_fd = tpm_fd;
     vm->ram_size = ram_size;
     vm->vcpu_count = host_cpu_count();
     pthread_mutex_init(&vm->lock, nullptr);

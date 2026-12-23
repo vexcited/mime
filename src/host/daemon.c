@@ -843,9 +843,9 @@ int mime_vmm_main(const MimePaths *paths, int lock_fd)
     atexit(cleanup_files);
 
     mime_audio_prepare();
-    if (!mime_vm_create(&g_vm, paths, mime_vm_default_ram()))
+    if (!mime_vm_create(&g_vm, paths, mime_vm_default_ram(),
+                        mime_instance_take_tpm_fd()))
         return 1;
-    g_vm.tpm_fd = mime_instance_take_tpm_fd();
     int mimed_fd = mime_instance_take_mimed_fd();
 #ifdef __linux__
     mime_net_set_bind_fd(mime_instance_take_bind_fd());

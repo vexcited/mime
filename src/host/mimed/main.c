@@ -754,9 +754,13 @@ static void handle_client(int conn_fd, Session *sessions, SwapState *swap)
     return;
   }
 
+  int tpm_fd = open("/dev/tpmrm0", O_RDWR | O_CLOEXEC);
   MimeFirmware *fw = nullptr;
   size_t fw_size = 0;
-  if (!mime_firmware_build(&fw, &fw_size)) {
+  if (!mime_firmware_build(&fw, &fw_size, tpm_fd >= 0)) {
+    if (tpm_fd >= 0) {
+      close(tpm_fd);
+    }
     resp.status = EIO;
     mime_strlcpy(resp.error, "cannot read host firmware tables",
                  sizeof(resp.error));
@@ -768,6 +772,9 @@ static void handle_client(int conn_fd, Session *sessions, SwapState *swap)
   size_t pci_size = 0;
   if (!mime_pci_capture(&pci, &pci_size)) {
     free(fw);
+    if (tpm_fd >= 0) {
+      close(tpm_fd);
+    }
     resp.status = EIO;
     mime_strlcpy(resp.error, "cannot read host PCI configuration",
                  sizeof(resp.error));
@@ -787,6 +794,9 @@ static void handle_client(int conn_fd, Session *sessions, SwapState *swap)
     if (pci_fd >= 0) {
       close(pci_fd);
     }
+    if (tpm_fd >= 0) {
+      close(tpm_fd);
+    }
     resp.status = ENOMEM;
     mime_strlcpy(resp.error, "cannot allocate hardware table buffer",
                  sizeof(resp.error));
@@ -796,16 +806,18 @@ static void handle_client(int conn_fd, Session *sessions, SwapState *swap)
 
   int sess_pair[2] = {-1, -1};
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sess_pair) != 0) {
+    resp.status = errno;
     close(fw_fd);
     close(pci_fd);
-    resp.status = errno;
+    if (tpm_fd >= 0) {
+      close(tpm_fd);
+    }
     mime_strlcpy(resp.error, "cannot create session channel",
                  sizeof(resp.error));
     send_prepare_reply(conn_fd, &resp, nullptr, 0);
     return;
   }
 
-  int tpm_fd = open("/dev/tpmrm0", O_RDWR | O_CLOEXEC);
   int bind_fd = spawn_bind_helper(cred.uid, cred.gid);
 
   swap->idle_since_ns = 0;

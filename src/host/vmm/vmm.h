@@ -38,6 +38,9 @@
 #endif
 _Static_assert(MIME_LAYOUT_FIRMWARE + MIME_FIRMWARE_MAX <= MIME_LAYOUT_KERNEL,
                "firmware region overlaps kernel");
+_Static_assert(MIME_LAYOUT_BOOT_INFO + sizeof(MimeBootInfo) <=
+                 MIME_LAYOUT_SBKEYS,
+               "boot info overlaps the secure boot keys");
 
 typedef struct MimeVm MimeVm;
 
@@ -189,6 +192,7 @@ typedef struct MimeTpmCrb {
   uint64_t cmd_addr;
   uint32_t rsp_size;
   uint64_t rsp_addr;
+  uint32_t data_cap; /* bytes of the buffer behind ctrl_area, fixed at init. */
   uint8_t data[0x0F80];
   bool initialized;
 } MimeTpmCrb;
@@ -205,6 +209,18 @@ typedef struct MimeTpmPcrs {
   uint32_t update_counter;
   MimeTpmPcrBank banks[4];
 } MimeTpmPcrs;
+
+#define MIME_TPM_OBJECTS 32u
+
+/* a transient object of the guest, saved out of the host tpm when idle. */
+typedef struct MimeTpmObject {
+  bool used;
+  bool resident;
+  uint32_t live;
+  uint32_t context_len;
+  uint64_t last_use;
+  uint8_t context[4096 - 10];
+} MimeTpmObject;
 
 typedef struct MimePitChan {
   uint16_t reload;
@@ -242,6 +258,7 @@ struct MimeVm {
     uint32_t free_slots[MIME_VMM_MAX_WINDOWS];
     uint32_t free_slot_count;
     uint64_t tsc_hz;
+    uint64_t host_tsc_hz;
     uint32_t tsc_target_khz;
     bool tsc_scaled;
     bool huge_pages; /* RAM is backed by transparent huge pages. */
@@ -292,6 +309,8 @@ struct MimeVm {
     pthread_mutex_t tpm_lock;
     MimeTpmCrb tpm_crb;
     MimeTpmPcrs tpm_pcrs;
+    MimeTpmObject tpm_objects[MIME_TPM_OBJECTS];
+    uint64_t tpm_object_clock;
     uint64_t hpet_base;
     uint64_t hpet_start_ns;
     uint64_t hpet_gen_conf;
@@ -370,6 +389,8 @@ struct MimeVm {
     uint64_t hv_stats_pages[4];
     uint64_t hv_syndbg[6];
     uint64_t hv_boot_ns;
+    uint64_t hv_boot_host_tsc;
+    uint64_t hv_now_floor;
     uint64_t hv_cpu_mgmt_ver;
     uint64_t hv_vsm_partition_cfg;
     uint64_t hv_vsm_enabled_vtls;
@@ -424,6 +445,8 @@ void mime_wbcl_hash(uint16_t alg_id, uint16_t alg_size, const uint8_t *data,
                     size_t len, uint8_t *out);
 bool mime_wbcl_replay_pcrs(const uint8_t *wbcl, size_t wbcl_len,
                            MimeTpmPcrs *out);
+void mime_firmware_patch_smbios_speed(uint8_t *dmi, size_t dmi_len,
+                                      uint16_t speed_mhz);
 void mime_platform_timers_init(MimeVm *vm);
 bool mime_platform_mmio(MimeVm *vm, uint64_t addr, uint32_t len, bool write,
                         uint8_t *data);
@@ -445,7 +468,9 @@ void mime_host_wait_word(uint32_t *word, uint32_t value, uint64_t timeout_ns);
 void mime_host_wake_word(uint32_t *word);
 void mime_host_wake_word_one(uint32_t *word);
 uint64_t mime_vm_default_ram(void);
-bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size);
+/* tpm_fd is an open host /dev/tpmrm0, or -1. */
+bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size,
+                    int tpm_fd);
 bool mime_vm_start(MimeVm *vm);
 void mime_vm_request_stop(MimeVm *vm, int exit_code);
 void mime_vm_destroy(MimeVm *vm);
