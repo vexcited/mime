@@ -178,6 +178,85 @@ static UINT fallback_luid_base(void)
   return 0x00010000u;
 }
 
+#define DISPLAY_CLASS_KEY \
+  L"SYSTEM\\CurrentControlSet\\Control\\Class\\" \
+  L"{4d36e968-e325-11ce-bfc1-08002be10318}"
+
+static BOOL starts_with_ci(const WCHAR *s, const WCHAR *prefix, UINT *len_out)
+{
+  UINT i = 0;
+  while (prefix[i]) {
+    WCHAR a = s[i];
+    WCHAR b = prefix[i];
+    if (a >= L'A' && a <= L'Z')
+      a += L'a' - L'A';
+    if (b >= L'A' && b <= L'Z')
+      b += L'a' - L'A';
+    if (a != b)
+      return FALSE;
+    i++;
+  }
+  if (len_out)
+    *len_out = i;
+  return TRUE;
+}
+
+static BOOL hex_after_ci(const WCHAR **text, const WCHAR *tag, UINT *value)
+{
+  UINT skip;
+  if (!starts_with_ci(*text, tag, &skip))
+    return FALSE;
+  const WCHAR *s = *text + skip;
+  UINT v = 0;
+  for (;; s++) {
+    if (*s >= L'0' && *s <= L'9')
+      v = v << 4 | (UINT)(*s - L'0');
+    else if (*s >= L'A' && *s <= L'F')
+      v = v << 4 | (UINT)(*s - L'A' + 10);
+    else if (*s >= L'a' && *s <= L'f')
+      v = v << 4 | (UINT)(*s - L'a' + 10);
+    else
+      break;
+  }
+  if (s == *text + skip)
+    return FALSE;
+  *text = s;
+  *value = v;
+  return TRUE;
+}
+
+/* the display class keeps what the card's pci config space told at boot. */
+static void subsystem_from_class(DXGI_ADAPTER_DESC3 *desc)
+{
+  HKEY drivers;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, DISPLAY_CLASS_KEY, 0, KEY_READ,
+                    &drivers))
+    return;
+  for (DWORD i = 0; ; i++) {
+    WCHAR name[256];
+    WCHAR id[96];
+    DWORD len = RTL_NUMBER_OF(name);
+    if (RegEnumKeyExW(drivers, i, name, &len, nullptr, nullptr, nullptr,
+                      nullptr))
+      break;
+    DWORD size = sizeof(id);
+    if (RegGetValueW(drivers, name, L"MatchingDeviceId", RRF_RT_REG_SZ,
+                     nullptr, id, &size))
+      continue;
+    const WCHAR *s = id;
+    UINT vendor, device, subsys, rev;
+    if (hex_after_ci(&s, L"PCI\\VEN_", &vendor) &&
+        hex_after_ci(&s, L"&DEV_", &device) && vendor == desc->VendorId &&
+        device == desc->DeviceId && hex_after_ci(&s, L"&SUBSYS_", &subsys) &&
+        hex_after_ci(&s, L"&REV_", &rev)) {
+      desc->SubSysId = subsys;
+      desc->Revision = rev;
+      break;
+    }
+  }
+  RegCloseKey(drivers);
+}
+
 static KmtAdapterSlot *pick_gpu_slot(KmtAdapterSlot *kmt, UINT kmt_count,
                                      UINT vendor, UINT device)
 {
@@ -258,14 +337,20 @@ static UINT describe(DxgiGpu *gpu, UINT index, KmtAdapterSlot *kmt,
   if (slot) {
     desc->AdapterLuid = slot->luid;
     order = slot->order;
-    if (!MimeArm64Machine()) {
-      desc->SubSysId = slot->subsys;
-      desc->Revision = slot->rev;
-    }
   }
   else {
     desc->AdapterLuid.LowPart = fallback_base + index;
     desc->AdapterLuid.HighPart = 0;
+  }
+  if (!MimeArm64Machine()) {
+    if (slot && slot->vendor == desc->VendorId &&
+        slot->device == desc->DeviceId) {
+      desc->SubSysId = slot->subsys;
+      desc->Revision = slot->rev;
+    }
+    else {
+      subsystem_from_class(desc);
+    }
   }
   desc->Flags = DXGI_ADAPTER_FLAG3_SUPPORT_MONITORED_FENCES |
     DXGI_ADAPTER_FLAG3_SUPPORT_NON_MONITORED_FENCES |
@@ -414,29 +499,6 @@ static void describe_warp(DxgiVulkan *vk, DxgiGpu *gpu, LUID luid, UINT flags,
   desc->ComputePreemptionGranularity =
     DXGI_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
   gpu->umd_version = version;
-}
-
-#define DISPLAY_CLASS_KEY \
-  L"SYSTEM\\CurrentControlSet\\Control\\Class\\" \
-  L"{4d36e968-e325-11ce-bfc1-08002be10318}"
-
-static BOOL starts_with_ci(const WCHAR *s, const WCHAR *prefix, UINT *len_out)
-{
-  UINT i = 0;
-  while (prefix[i]) {
-    WCHAR a = s[i];
-    WCHAR b = prefix[i];
-    if (a >= L'A' && a <= L'Z')
-      a += L'a' - L'A';
-    if (b >= L'A' && b <= L'Z')
-      b += L'a' - L'A';
-    if (a != b)
-      return FALSE;
-    i++;
-  }
-  if (len_out)
-    *len_out = i;
-  return TRUE;
 }
 
 static BOOL resolve_video_key(WCHAR out[256])

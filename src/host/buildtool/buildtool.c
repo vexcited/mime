@@ -494,8 +494,6 @@ static uint32_t rom_hardware(const char *path) {
     {"nvapi.dll", MIME_GPU_NVIDIA},
     {"nv-vk64.json", MIME_GPU_NVIDIA},
     {"nv-vk32.json", MIME_GPU_NVIDIA},
-    {"vk-icd64.json", MIME_GPU_OTHER},
-    {"vk-icd32.json", MIME_GPU_OTHER},
   };
 
   const char *leaf = strrchr(path, '\\');

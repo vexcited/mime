@@ -139,18 +139,42 @@ static inline void MimeGpuName(const char *name, WCHAR *out, ULONG count)
   }
 }
 
+static inline ULONG MimeGpuMesaVersion(ULONG driver)
+{
+  return ((driver >> 22) & 0x3FFu) * 100u + ((driver >> 12) & 0x3FFu);
+}
+
+/* mesa's versions name no windows release, so each tells one of its time. */
 static inline ULONG MimeGpuNvidiaVersion(ULONG driver, ULONG *major_out,
                                          ULONG *minor_out)
 {
+  static const struct {
+    USHORT Mesa;
+    ULONG Release;
+  } releases[] = {
+    {0, 55599},
+    {2402, 56094},
+    {2403, 56636},
+    {2500, 57247},
+    {2501, 57652},
+    {2502, 58097},
+    {2503, 58180},
+  };
   ULONG major = (driver >> 22) & 0x3FFu;
   ULONG minor = (driver >> 14) & 0xFFu;
   if (minor > 99u)
     minor = 99u;
   ULONG combined = major * 100u + minor;
   if (combined < 45000u || combined > 99999u) {
-    major = 560u;
-    minor = 94u;
-    combined = 56094u;
+    ULONG mesa = MimeGpuMesaVersion(driver);
+    ULONG row = 0;
+    while (row + 1 < RTL_NUMBER_OF(releases) &&
+           mesa >= releases[row + 1].Mesa) {
+      row++;
+    }
+    combined = releases[row].Release;
+    major = combined / 100u;
+    minor = combined % 100u;
   }
   if (major_out)
     *major_out = major;
@@ -159,9 +183,75 @@ static inline ULONG MimeGpuNvidiaVersion(ULONG driver, ULONG *major_out,
   return combined;
 }
 
+typedef struct {
+  USHORT Mesa;
+  USHORT Year, Month, Revision;
+  USHORT Build, SubBuild;
+  USHORT VulkanPatch;
+  ULONG GlDate;
+} MIME_GPU_AMD_RELEASE;
+
+/*
+ * amd's own vulkan driver counts 2.0.patch, which is also what a program
+ * reads back, so a patch leads to the release that ships it.
+ */
+static inline const MIME_GPU_AMD_RELEASE *MimeGpuAmdRelease(ULONG driver)
+{
+  static const MIME_GPU_AMD_RELEASE releases[] = {
+    {0, 24, 7, 1, 11029, 1008, 302, 240711},
+    {2402, 24, 8, 1, 11037, 4004, 310, 240822},
+    {2403, 24, 12, 1, 12033, 1030, 317, 241127},
+    {2500, 25, 3, 1, 13031, 3015, 331, 250220},
+    {2501, 25, 5, 1, 21001, 9024, 342, 250417},
+    {2502, 25, 8, 1, 21025, 1024, 353, 250723},
+  };
+  ULONG mesa = MimeGpuMesaVersion(driver);
+  ULONG patch = driver & 0xFFFu;
+  BOOL own = mesa == 200u;
+  ULONG row = 0;
+  while (row + 1 < RTL_NUMBER_OF(releases) &&
+         (own ? patch >= releases[row + 1].VulkanPatch
+              : mesa >= releases[row + 1].Mesa)) {
+    row++;
+  }
+  return &releases[row];
+}
+
+static inline ULONG MimeGpuIntelBuild(ULONG driver)
+{
+  static const struct {
+    USHORT Mesa, Build;
+  } releases[] = {
+    {0, 5768},
+    {2402, 6127},
+    {2403, 6325},
+    {2500, 6647},
+    {2501, 6790},
+    {2502, 6987},
+    {2503, 7026},
+  };
+  if ((driver >> 14) == 101u && (driver & 0x3FFFu) >= 1000u) {
+    return driver & 0x3FFFu;
+  }
+  ULONG mesa = MimeGpuMesaVersion(driver);
+  ULONG row = 0;
+  while (row + 1 < RTL_NUMBER_OF(releases) &&
+         mesa >= releases[row + 1].Mesa) {
+    row++;
+  }
+  return releases[row].Build;
+}
+
 static inline void MimeGpuDriverVersion(ULONG vendor, ULONG driver,
                                         USHORT version[4])
 {
+  if (vendor == 0x5143) {
+    version[0] = 31;
+    version[1] = 0;
+    version[2] = 63;
+    version[3] = 7;
+    return;
+  }
   version[0] = 32;
   version[1] = 0;
   if (vendor == 0x10DE) {
@@ -170,28 +260,22 @@ static inline void MimeGpuDriverVersion(ULONG vendor, ULONG driver,
     version[3] = (USHORT)(n % 10000u);
     return;
   }
-  if (vendor == 0x8086 && (driver >> 14) == 101u &&
-      (driver & 0x3FFFu) >= 1000u) {
+  if (vendor == 0x1002) {
+    const MIME_GPU_AMD_RELEASE *release = MimeGpuAmdRelease(driver);
+    version[2] = release->Build;
+    version[3] = release->SubBuild;
+    return;
+  }
+  if (vendor == 0x8086) {
     version[2] = 101;
-    version[3] = (USHORT)(driver & 0x3FFFu);
+    version[3] = (USHORT)MimeGpuIntelBuild(driver);
     return;
   }
   ULONG major = (driver >> 22) & 0x7Fu;
   ULONG minor = (driver >> 12) & 0x3FFu;
   ULONG patch = driver & 0xFFFu;
-  if (vendor == 0x1002) {
-    version[2] = (USHORT)(10000u + (major % 50u) * 400u +
-      (minor % 30u) * 10u + (patch % 10u));
-    version[3] = (USHORT)(1000u + (patch * 10u) % 8000u);
-  }
-  else if (vendor == 0x8086) {
-    version[2] = 101;
-    version[3] = (USHORT)(5000u + (major * 100u + minor * 10u + patch) % 4000u);
-  }
-  else {
-    version[2] = (USHORT)(100u + major);
-    version[3] = (USHORT)(1000u + (minor * 100u + patch) % 8000u);
-  }
+  version[2] = (USHORT)(100u + major);
+  version[3] = (USHORT)(1000u + (minor * 100u + patch) % 8000u);
 }
 
 static inline ULONG MimeGpuVulkanDriverVersion(ULONG vendor, ULONG driver)
@@ -201,14 +285,17 @@ static inline ULONG MimeGpuVulkanDriverVersion(ULONG vendor, ULONG driver)
     MimeGpuNvidiaVersion(driver, &maj, &min);
     return (maj << 22) | (min << 14);
   }
-  if (vendor == 0x5143)
+  if (vendor == 0x5143) {
     return (31u << 22) | (63u << 12) | 7u;
+  }
+  if (vendor == 0x8086) {
+    return (101u << 14) | (MimeGpuIntelBuild(driver) & 0x3FFFu);
+  }
+  if (vendor == 0x1002) {
+    return (2u << 22) | MimeGpuAmdRelease(driver)->VulkanPatch;
+  }
   USHORT parts[4] = {};
   MimeGpuDriverVersion(vendor, driver, parts);
-  if (vendor == 0x8086)
-    return ((ULONG)parts[2] << 14) | ((ULONG)parts[3] & 0x3FFFu);
-  if (vendor == 0x1002)
-    return (2u << 22) | (280u + ((ULONG)parts[3] % 100u));
   return ((ULONG)parts[0] << 22) | ((ULONG)parts[2] << 12) |
          ((ULONG)parts[3] & 0xFFFu);
 }

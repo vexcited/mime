@@ -2568,7 +2568,7 @@ set_property(GLOBAL APPEND PROPERTY MIME_ROM_FILES ${CMAKE_SOURCE_DIR}/data/vulk
     ${CMAKE_SOURCE_DIR}/data/syswow64/vulkan-icd.json)
 
 if(MIME_GUEST_ARCH STREQUAL "x64")
-    foreach(icd nv-vk amd-vulkan igvk vk-icd)
+    foreach(icd nv-vk amd-vulkan igvk)
         configure_file(data/vulkan/vulkan-icd.json
             ${MIME_ROM_x64}/${icd}64.json COPYONLY)
         configure_file(data/syswow64/vulkan-icd.json

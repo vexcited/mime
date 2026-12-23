@@ -955,13 +955,15 @@ static const char *gl_version_text(GlContext *ctx)
       );
     }
     else if (vendor == 0x1002) {
+      const MIME_GPU_AMD_RELEASE *release = MimeGpuAmdRelease(drv);
       const char *prof = (ctx->profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB)
         ? "Core"
         : "Compatibility";
       _snprintf(
         ctx->version, sizeof(ctx->version) - 1,
-        "%d.%d.0 %s Profile Context %u.%u.%u.%u", ctx->major, ctx->minor,
-        prof, parts[0], parts[1], parts[2], parts[3]
+        "%d.%d.0 %s Profile Context %u.%u.%u.%lu", ctx->major, ctx->minor,
+        prof, release->Year, release->Month, release->Revision,
+        release->GlDate
       );
     }
     else if (vendor == 0x8086) {

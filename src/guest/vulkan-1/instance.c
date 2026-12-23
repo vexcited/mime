@@ -103,6 +103,7 @@ static BOOL is_disallowed_vk_extension(const char *name)
     {7, 0x9D907D932AD42D8CULL},
     {7, 0xED039BFCDAFFBB05ULL},
     {6, 0x0C78493D69EF7244ULL},
+    {9, 0x0E93FFEA4C6FC334ULL},
   };
   static const uint64_t exact_hashes[] = {
     0xAE9AB97184385F58ULL,
@@ -114,6 +115,18 @@ static BOOL is_disallowed_vk_extension(const char *name)
     0x36B8316E4C6F0EC9ULL,
     0x5F5E8F31DEE7D4F4ULL,
     0xFF3DA96E3826ADD1ULL,
+    0x09F73D40B6779DB3ULL,
+    0xE057EE3796C5D1E4ULL,
+    0x7BC547D85630BBCEULL,
+    0x5F4D5E4643836105ULL,
+    0x6732347DCA9DD5B1ULL,
+    0x253B339B1A4F8B8CULL,
+    0x7445945A17837668ULL,
+    0x7AE533A884C6F880ULL,
+    0xDBE94D3E50F25AE1ULL,
+    0xC527EF200B76C4AAULL,
+    0x6968D03590C73969ULL,
+    0xF1ACD14C74B48542ULL,
   };
   size_t len = strlen(name);
   for (size_t i = 0; i < RTL_NUMBER_OF(prefix_hashes); i++) {
@@ -171,13 +184,7 @@ static void sanitize_driver_fields(
   switch (props->vendorID) {
     case 0x10DE: {
       ULONG nv_maj = 0, nv_min = 0;
-      if (is_non_windows_driver(*driver_id)) {
-        nv_maj = 560u;
-        nv_min = 94u;
-      }
-      else {
-        MimeGpuNvidiaVersion(raw_driver, &nv_maj, &nv_min);
-      }
+      MimeGpuNvidiaVersion(raw_driver, &nv_maj, &nv_min);
       *driver_id = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
       copy_cstr(name, VK_MAX_DRIVER_NAME_SIZE, "NVIDIA");
       _snprintf(info, VK_MAX_DRIVER_INFO_SIZE - 1, "%lu.%02lu",
@@ -185,15 +192,21 @@ static void sanitize_driver_fields(
       info[VK_MAX_DRIVER_INFO_SIZE - 1] = 0;
       return;
     }
-    case 0x1002:
+    case 0x1002: {
+      const MIME_GPU_AMD_RELEASE *release = MimeGpuAmdRelease(raw_driver);
       *driver_id = VK_DRIVER_ID_AMD_PROPRIETARY;
       copy_cstr(name, VK_MAX_DRIVER_NAME_SIZE, "AMD proprietary driver");
-      copy_cstr(info, VK_MAX_DRIVER_INFO_SIZE, "25.3.1");
+      _snprintf(info, VK_MAX_DRIVER_INFO_SIZE - 1, "%u.%u.%u (LLPC)",
+                release->Year, release->Month, release->Revision);
+      info[VK_MAX_DRIVER_INFO_SIZE - 1] = 0;
       return;
+    }
     case 0x8086:
       *driver_id = VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
       copy_cstr(name, VK_MAX_DRIVER_NAME_SIZE, "Intel Corporation");
-      copy_cstr(info, VK_MAX_DRIVER_INFO_SIZE, "Intel driver");
+      _snprintf(info, VK_MAX_DRIVER_INFO_SIZE - 1, "%u.%u",
+                parts[2], parts[3]);
+      info[VK_MAX_DRIVER_INFO_SIZE - 1] = 0;
       return;
     case 0x5143:
       *driver_id = VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
