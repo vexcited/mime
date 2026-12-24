@@ -51,7 +51,6 @@ static KSPIN_LOCK g_lock;
  * does. interrupts are off then, which bounds what one turn may do.
  */
 #define TURN_BYTES (16u << 10)
-#define TURN_ENTRIES 64u
 
 typedef struct TURN {
   ULONG64 Interrupts;
@@ -2234,25 +2233,20 @@ done:
 
 /* ------------------------------------------------------------------ kernel CatRoot index */
 
+#define CI_CAT_NAME_CHARS 256u
 #define CI_CATROOT_DIR L"\\SystemRoot\\System32\\CatRoot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}"
-#define CI_CAT_ENTRY_LIMIT 0x100000u
-#define CI_CAT_FILE_LIMIT 0x4000u
-
-typedef struct CI_CAT_ENTRY_ {
-    ULONG64 Key;
-    ULONG CatIndex;
-    ULONG Offset;
-} CI_CAT_ENTRY_;
 
 static FAST_MUTEX g_cat_lock;
 static BOOLEAN g_cat_lock_init;
 static BOOLEAN g_cat_loaded;
 static BOOLEAN g_cat_has_dir;
 static LONGLONG g_cat_stamp;
-static CI_CAT_ENTRY_ *g_cat_entries;
+static MimeCatalogEntry *g_cat_entries; /* the names follow in the block. */
 static ULONG g_cat_entry_count;
-static PWSTR *g_cat_names;
+static const ULONG *g_cat_names;
 static ULONG g_cat_count;
+static const WCHAR *g_cat_text;
+static ULONG g_cat_text_chars;
 static ULONG g_cat_generation; /* counts the indexes built. */
 
 static BOOLEAN catroot_stamp(LONGLONG *stamp)
@@ -2274,207 +2268,89 @@ static BOOLEAN catroot_stamp(LONGLONG *stamp)
     return ok;
 }
 
-static BOOLEAN cat_entry_before(const CI_CAT_ENTRY_ *a, const CI_CAT_ENTRY_ *b)
+/* a hypercall takes a physical range, which pool is only within a page. */
+static BOOLEAN read_cat_index(ULONG64 offset, void *buffer, SIZE_T size)
 {
-    return a->Key != b->Key ? a->Key < b->Key : a->CatIndex != b->CatIndex ? a->CatIndex < b->CatIndex
-                                                                           : a->Offset < b->Offset;
-}
+  PUCHAR out = buffer;
 
-static void cat_sift(CI_CAT_ENTRY_ *e, ULONG at, ULONG count)
-{
-    for (;;) {
-        ULONG child = at * 2 + 1;
-        if (child >= count)
-            return;
-        if (child + 1 < count && cat_entry_before(&e[child], &e[child + 1]))
-            child++;
-        if (!cat_entry_before(&e[at], &e[child]))
-            return;
-        CI_CAT_ENTRY_ t = e[at];
-        e[at] = e[child];
-        e[child] = t;
-        at = child;
-    }
-}
+  while (size) {
+    SIZE_T part = PAGE_SIZE - ((ULONG_PTR)out & (PAGE_SIZE - 1));
+    ULONG64 done = 0;
 
-static void cat_sort(CI_CAT_ENTRY_ *e, ULONG count)
-{
-    for (ULONG i = count / 2; i;) {
-        TURN turn = begin_turn();
-        for (ULONG n = 0; i && n < TURN_ENTRIES; n++)
-            cat_sift(e, --i, count);
-        end_turn(turn);
-    }
-    for (ULONG i = count; i > 1;) {
-        TURN turn = begin_turn();
-        for (ULONG n = 0; i > 1 && n < TURN_ENTRIES; n++) {
-            CI_CAT_ENTRY_ t = e[0];
-            e[0] = e[--i];
-            e[i] = t;
-            cat_sift(e, 0, i);
-        }
-        end_turn(turn);
-    }
-}
-
-/* the digests of a catalog: every octet string as long as one. */
-static void index_catalog(const UCHAR *data, ULONG size, ULONG cat_index)
-{
-  for (ULONG i = 0; i + 22 <= size && g_cat_entry_count < CI_CAT_ENTRY_LIMIT;) {
-    TURN turn = begin_turn();
-    ULONG stop = size - i < TURN_BYTES ? size : i + TURN_BYTES;
-
-    while (i < stop && i + 22 <= size &&
-           g_cat_entry_count < CI_CAT_ENTRY_LIMIT) {
-      ULONG length = data[i] == 0x04 ? data[i + 1] : 0;
-
-      if ((length == 32 && i + 34 <= size) || length == 20) {
-        ULONG64 key;
-
-        memcpy(&key, data + i + 2, sizeof(key));
-        g_cat_entries[g_cat_entry_count++] =
-          (CI_CAT_ENTRY_){key, cat_index, i};
-        i += 2 + length;
-      }
-      else {
-        i++;
-      }
-    }
-    end_turn(turn);
+    if (part > size)
+      part = size;
+    if (HalHypercallUnlocked(MIME_HC_CATALOG_INDEX, offset,
+                             HalPhysicalOf(out), part, 0, 0, 0,
+                             &done) != MIME_HC_STATUS_OK || done != part)
+      return FALSE;
+    out += part;
+    offset += part;
+    size -= part;
   }
+
+  return TRUE;
 }
 
-static BOOLEAN ends_with_cat(const WCHAR *name, ULONG chars)
+/* the lock is held. */
+static void load_cat_index(void)
 {
-    if (chars < 5)
-        return FALSE;
-    const WCHAR *s = name + chars - 4;
-    return s[0] == L'.' && (s[1] == L'c' || s[1] == L'C') && (s[2] == L'a' || s[2] == L'A') &&
-           (s[3] == L't' || s[3] == L'T');
+  if (g_cat_entries)
+    ExFreePool(g_cat_entries);
+  g_cat_entries = nullptr;
+  g_cat_entry_count = 0;
+  g_cat_count = 0;
+  g_cat_generation++;
+  g_cat_loaded = TRUE;
+
+  /* the host reads what programs wrote. */
+  FsWbFlushAll();
+
+  MimeCatalogIndex *head =
+    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*head), 'cSiC');
+
+  if (!head || !read_cat_index(0, head, sizeof(*head)) || !head->text) {
+    if (head)
+      ExFreePool(head);
+    return;
+  }
+
+  SIZE_T entries = (SIZE_T)head->entries * sizeof(*g_cat_entries);
+  SIZE_T names = (SIZE_T)head->catalogs * sizeof(ULONG);
+  SIZE_T size = entries + names + (SIZE_T)head->text * sizeof(WCHAR);
+  PUCHAR block = ExAllocatePool2(POOL_FLAG_NON_PAGED, size, 'cSiC');
+
+  if (block && read_cat_index(sizeof(*head), block, size)) {
+    g_cat_entries = (MimeCatalogEntry *)block;
+    g_cat_entry_count = head->entries;
+    g_cat_names = (const ULONG *)(block + entries);
+    g_cat_count = head->catalogs;
+    g_cat_text = (const WCHAR *)(block + entries + names);
+    g_cat_text_chars = head->text;
+  }
+  else if (block) {
+    ExFreePool(block);
+  }
+  ExFreePool(head);
 }
 
-static void build_cat_index_locked(void)
-{
-    if (g_cat_entries) {
-        ExFreePool(g_cat_entries);
-        g_cat_entries = nullptr;
-    }
-    if (g_cat_names) {
-        for (ULONG i = 0; i < g_cat_count; i++)
-            if (g_cat_names[i])
-                ExFreePool(g_cat_names[i]);
-        ExFreePool(g_cat_names);
-        g_cat_names = nullptr;
-    }
-    g_cat_entry_count = 0;
-    g_cat_count = 0;
-    g_cat_generation++;
-
-    UNICODE_STRING dir_name = RTL_CONSTANT_STRING(CI_CATROOT_DIR);
-    OBJECT_ATTRIBUTES oa;
-    InitializeObjectAttributes(&oa, &dir_name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
-    IO_STATUS_BLOCK io = {};
-    HANDLE dir = nullptr;
-    NTSTATUS status = ZwCreateFile(&dir, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa, &io, nullptr, 0,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
-                                   FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
-    if (!NT_SUCCESS(status)) {
-        g_cat_loaded = TRUE;
-        return;
-    }
-
-    UCHAR *dir_buf = ExAllocatePool2(POOL_FLAG_PAGED, 65536, 'cSiC');
-    g_cat_entries = ExAllocatePool2(POOL_FLAG_PAGED, (SIZE_T)CI_CAT_ENTRY_LIMIT * sizeof(CI_CAT_ENTRY_), 'cSiC');
-    g_cat_names = ExAllocatePool2(POOL_FLAG_PAGED, (SIZE_T)CI_CAT_FILE_LIMIT * sizeof(PWSTR), 'cSiC');
-    UCHAR *file_buf = nullptr;
-    ULONG file_cap = 0;
-    if (!dir_buf || !g_cat_entries || !g_cat_names)
-        goto cleanup;
-
-    BOOLEAN restart = TRUE;
-    for (;;) {
-        status = ZwQueryDirectoryFile(dir, nullptr, nullptr, nullptr, &io, dir_buf, 65536, FileDirectoryInformation,
-                                      FALSE, nullptr, restart);
-        restart = FALSE;
-        if (!NT_SUCCESS(status) || !io.Information)
-            break;
-        PFILE_DIRECTORY_INFORMATION info = (PFILE_DIRECTORY_INFORMATION)dir_buf;
-        for (;;) {
-            ULONG chars = info->FileNameLength / sizeof(WCHAR);
-            if (!(info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && ends_with_cat(info->FileName, chars) &&
-                g_cat_count < CI_CAT_FILE_LIMIT) {
-                ULONG prefix_chars = (ULONG)(sizeof(CI_CATROOT_DIR) / sizeof(WCHAR) - 1);
-                SIZE_T full_chars = prefix_chars + 1 + chars;
-                PWSTR full = ExAllocatePool2(POOL_FLAG_PAGED, (full_chars + 1) * sizeof(WCHAR), 'cSiC');
-                if (full) {
-                    memcpy(full, CI_CATROOT_DIR, prefix_chars * sizeof(WCHAR));
-                    full[prefix_chars] = L'\\';
-                    memcpy(full + prefix_chars + 1, info->FileName, chars * sizeof(WCHAR));
-                    full[full_chars] = 0;
-
-                    UNICODE_STRING fpath = {(USHORT)(full_chars * sizeof(WCHAR)),
-                                            (USHORT)((full_chars + 1) * sizeof(WCHAR)), full};
-                    OBJECT_ATTRIBUTES foa;
-                    InitializeObjectAttributes(&foa, &fpath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr,
-                                               nullptr);
-                    HANDLE fh = nullptr;
-                    IO_STATUS_BLOCK fio = {};
-                    if (NT_SUCCESS(ZwCreateFile(&fh, FILE_READ_DATA | SYNCHRONIZE, &foa, &fio, nullptr, 0,
-                                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
-                                                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0))) {
-                        FILE_STANDARD_INFORMATION fsi = {};
-                        if (NT_SUCCESS(ZwQueryInformationFile(fh, &fio, &fsi, sizeof(fsi), FileStandardInformation)) &&
-                            fsi.EndOfFile.QuadPart >= 32 && fsi.EndOfFile.QuadPart <= MAX_SIGNATURE) {
-                            ULONG fsz = (ULONG)fsi.EndOfFile.QuadPart;
-                            if (fsz > file_cap) {
-                                if (file_buf)
-                                    ExFreePool(file_buf);
-                                file_cap = fsz > 0x100000 ? fsz : 0x100000;
-                                file_buf = ExAllocatePool2(POOL_FLAG_PAGED, file_cap, 'cSiC');
-                            }
-                            if (file_buf && NT_SUCCESS(read_at(fh, 0, file_buf, fsz))) {
-                                ULONG cat_idx = g_cat_count++;
-                                g_cat_names[cat_idx] = full;
-                                full = nullptr;
-                                index_catalog(file_buf, fsz, cat_idx);
-                            }
-                        }
-                        ZwClose(fh);
-                    }
-                    if (full)
-                        ExFreePool(full);
-                }
-            }
-            if (!info->NextEntryOffset)
-                break;
-            info = (PFILE_DIRECTORY_INFORMATION)((PUCHAR)info + info->NextEntryOffset);
-        }
-    }
-    if (g_cat_entry_count > 1)
-        cat_sort(g_cat_entries, g_cat_entry_count);
-
-cleanup:
-    if (file_buf)
-        ExFreePool(file_buf);
-    if (dir_buf)
-        ExFreePool(dir_buf);
-    ZwClose(dir);
-    g_cat_loaded = TRUE;
-}
-
-/* takes the lock of the index, which is up to date then. */
-static void lock_catalogs(BOOLEAN reload)
+static void lock_catalogs_as_they_are(void)
 {
     if (!__atomic_load_n(&g_cat_lock_init, __ATOMIC_ACQUIRE)) {
         ExInitializeFastMutex(&g_cat_lock);
         __atomic_store_n(&g_cat_lock_init, TRUE, __ATOMIC_RELEASE);
     }
     ExAcquireFastMutex(&g_cat_lock);
+}
+
+/* takes the lock of the index, which is up to date then. */
+static void lock_catalogs(BOOLEAN reload)
+{
+    lock_catalogs_as_they_are();
     if (!g_cat_loaded || reload || !g_cat_count) {
         LONGLONG stamp = 0;
         BOOLEAN have_dir = catroot_stamp(&stamp);
         if (!g_cat_loaded || have_dir != g_cat_has_dir || (have_dir && stamp != g_cat_stamp)) {
-            build_cat_index_locked();
+            load_cat_index();
             g_cat_has_dir = have_dir;
             g_cat_stamp = stamp;
         }
@@ -2506,11 +2382,14 @@ static UNVERIFIED_FILE *unverified_slot(const UNVERIFIED_FILE *file)
   return &g_unverified[(ULONG)(hash >> 32) % UNVERIFIED_FILES];
 }
 
-/* fills in the generation of the catalogs, to note the file with. */
+/*
+ * fills in the generation of the catalogs, to note the file with. an index not
+ * built yet, which a file with a good signature needs none of, is the next one.
+ */
 static BOOLEAN known_unverified(UNVERIFIED_FILE *file)
 {
-  lock_catalogs(FALSE);
-  file->Generation = g_cat_generation;
+  lock_catalogs_as_they_are();
+  file->Generation = g_cat_generation + !g_cat_loaded;
   BOOLEAN known =
     g_unverified && !memcmp(unverified_slot(file), file, sizeof(*file));
   ExReleaseFastMutex(&g_cat_lock);
@@ -2528,6 +2407,23 @@ static void note_unverified(const UNVERIFIED_FILE *file)
   if (g_unverified)
     *unverified_slot(file) = *file;
   ExReleaseFastMutex(&g_cat_lock);
+}
+
+static BOOLEAN cat_path(ULONG catalog, PWSTR path, ULONG chars)
+{
+  if (catalog >= g_cat_count || g_cat_names[catalog] >= g_cat_text_chars)
+    return FALSE;
+
+  const WCHAR *name = g_cat_text + g_cat_names[catalog];
+  SIZE_T left = g_cat_text_chars - g_cat_names[catalog];
+  SIZE_T length = wcsnlen(name, left);
+
+  if (length == left || RTL_NUMBER_OF(CI_CATROOT_DIR) + length + 1 > chars)
+    return FALSE;
+  wcscpy(path, CI_CATROOT_DIR L"\\");
+  wcscat(path, name);
+
+  return TRUE;
 }
 
 static NTSTATUS lookup_hash_in_catalogs_once(const UCHAR *hash, ULONG hash_size, BOOLEAN reload,
@@ -2551,19 +2447,20 @@ static NTSTATUS lookup_hash_in_catalogs_once(const UCHAR *hash, ULONG hash_size,
     ULONG lo = 0, hi = g_cat_entry_count;
     while (lo < hi) {
         ULONG mid = lo + (hi - lo) / 2;
-        if (g_cat_entries[mid].Key < key)
+        if (g_cat_entries[mid].key < key)
             lo = mid + 1;
         else
             hi = mid;
     }
 
-    for (ULONG i = lo; i < g_cat_entry_count && g_cat_entries[i].Key == key; i++) {
+    for (ULONG i = lo; i < g_cat_entry_count && g_cat_entries[i].key == key; i++) {
         /* a catalog that cannot be read now is not the same as no catalog. */
         status = STATUS_INVALID_IMAGE_HASH_;
-        ULONG idx = g_cat_entries[i].CatIndex;
-        ULONG off = g_cat_entries[i].Offset;
-        PWSTR path = g_cat_names[idx];
+        ULONG off = g_cat_entries[i].offset;
+        WCHAR path[RTL_NUMBER_OF(CI_CATROOT_DIR) + CI_CAT_NAME_CHARS];
         UNICODE_STRING fpath;
+        if (!cat_path(g_cat_entries[i].catalog, path, RTL_NUMBER_OF(path)))
+            continue;
         RtlInitUnicodeString(&fpath, path);
         OBJECT_ATTRIBUTES foa;
         InitializeObjectAttributes(&foa, &fpath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);

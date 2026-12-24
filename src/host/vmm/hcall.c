@@ -1543,6 +1543,9 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
         status = mime_fs_hcall(vm, nr, regs);
         value = regs[1];
         break;
+    case MIME_HC_CATALOG_INDEX:
+      status = mime_catalog_index_read(vm, regs[1], regs[2], regs[3], &value);
+      break;
     case MIME_HC_MEM_DISCARD: {
       uint64_t start = MIME_ALIGN_UP(regs[1], (uint64_t)MIME_HOST_PAGE);
       uint64_t end = MIME_ALIGN_DOWN(regs[1] + regs[2],

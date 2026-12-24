@@ -557,6 +557,10 @@ uint64_t mime_fs_drives(MimeVm *vm, uint64_t pa, uint64_t capacity, uint64_t *co
 bool mime_fs_letter_root(MimeVm *vm, char letter, char *out, size_t size);
 /* the letter of the host drive a host path is on and the length of its mount point, 0 when it is on none. */
 char mime_fs_drive_of(const char *host, size_t *root_length);
+/* catindex.c, the digests of the catalogs of C:, read ahead at the start. */
+void mime_catalog_index_start(MimeVm *vm);
+uint64_t mime_catalog_index_read(MimeVm *vm, uint64_t offset, uint64_t pa,
+                                 uint64_t length, uint64_t *done);
 /* fslink.c, hard links and ids. */
 uint64_t mime_fs_link(MimeVm *vm, MimeFsHandle *src, MimeFsHandle *dir, const char *leaf, uint32_t flags,
                       uint64_t *links);

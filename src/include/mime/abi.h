@@ -996,6 +996,7 @@ enum {
      * MIME_FS_VOLUME_GENUINE volume, to read, query and map read only. NOT_FOUND past the last entry.
      */
     MIME_HC_GENUINE_OPEN = 0x6D,
+    MIME_HC_CATALOG_INDEX = 0x72, /* offset, pa and length: the bytes read of the MimeCatalogIndex of C:, brought up to date by a read from the start. NOT_FOUND without catalogs. */
     MIME_HC_FS_DRIVES = 0x6E,   /* pa and capacity in entries: the MimeFsDrive of each host drive the guest has now, returns their count. */
     MIME_HC_FS_LINKS = 0x68,    /* handle, pa and capacity: every name of the file on its volume as MimeFsLinkName records, returns the bytes they need. */
     MIME_HC_FS_SET_REPARSE = 0x69, /* handle and MimeFsReparse pa: makes the empty file or directory a symbolic link or a junction. */
@@ -1516,6 +1517,27 @@ typedef struct MimeCtrlConsole {
 } MimeCtrlConsole;
 
 #define MIME_CTRL_MAX_MESSAGE 8192
+
+/*
+ * where the digests in the signed catalogs of C: are. the entries by key,
+ * catalog and offset follow, then where the name of each catalog starts in the
+ * text, a uint32_t each, and the text in UTF-16, each name with its zero.
+ */
+#define MIME_CATALOG_INDEX_VERSION 1
+
+typedef struct MimeCatalogIndex {
+  uint8_t stamp[32]; /* of the catalogs, for the host. */
+  uint32_t version;
+  uint32_t entries;
+  uint32_t catalogs;
+  uint32_t text; /* in characters. */
+} MimeCatalogIndex;
+
+typedef struct MimeCatalogEntry {
+  uint64_t key; /* the first bytes of the digest. */
+  uint32_t catalog;
+  uint32_t offset; /* of the octet string that holds it. */
+} MimeCatalogEntry;
 
 /*
  * file system channel. the host exposes volumes; paths are UTF-16LE,

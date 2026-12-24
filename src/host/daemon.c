@@ -846,6 +846,7 @@ int mime_vmm_main(const MimePaths *paths, int lock_fd)
     if (!mime_vm_create(&g_vm, paths, mime_vm_default_ram(),
                         mime_instance_take_tpm_fd()))
         return 1;
+    mime_catalog_index_start(&g_vm);
     int mimed_fd = mime_instance_take_mimed_fd();
 #ifdef __linux__
     mime_net_set_bind_fd(mime_instance_take_bind_fd());
