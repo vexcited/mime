@@ -997,6 +997,7 @@ enum {
      */
     MIME_HC_GENUINE_OPEN = 0x6D,
     MIME_HC_CATALOG_INDEX = 0x72, /* offset, pa and length: the bytes read of the MimeCatalogIndex of C:, brought up to date by a read from the start. NOT_FOUND without catalogs. */
+    MIME_HC_FS_SIGNATURE = 0x73, /* handle, MimeFsSignature pa and done: what the guest found out about the signature of the file, in this start or an earlier one. NOT_FOUND asks it to look, and to say what it found with done set. the host drops it once the file, the catalogs or the build of mime change. */
     MIME_HC_FS_DRIVES = 0x6E,   /* pa and capacity in entries: the MimeFsDrive of each host drive the guest has now, returns their count. */
     MIME_HC_FS_LINKS = 0x68,    /* handle, pa and capacity: every name of the file on its volume as MimeFsLinkName records, returns the bytes they need. */
     MIME_HC_FS_SET_REPARSE = 0x69, /* handle and MimeFsReparse pa: makes the empty file or directory a symbolic link or a junction. */
@@ -1538,6 +1539,15 @@ typedef struct MimeCatalogEntry {
   uint32_t catalog;
   uint32_t offset; /* of the octet string that holds it. */
 } MimeCatalogEntry;
+
+typedef struct MimeFsSignature {
+  uint64_t stores; /* stamp of the root certificates, from the guest. */
+  uint8_t level;   /* 0 without a signature that holds or a catalog. */
+  uint8_t type;
+  uint8_t has_thumbprint;
+  uint8_t reserved[5];
+  uint8_t thumbprint[32];
+} MimeFsSignature;
 
 /*
  * file system channel. the host exposes volumes; paths are UTF-16LE,

@@ -561,6 +561,11 @@ char mime_fs_drive_of(const char *host, size_t *root_length);
 void mime_catalog_index_start(MimeVm *vm);
 uint64_t mime_catalog_index_read(MimeVm *vm, uint64_t offset, uint64_t pa,
                                  uint64_t length, uint64_t *done);
+void mime_catalog_stamp(const MimePaths *paths, uint8_t stamp[static 32]);
+/* signatures.c, what the guest found out about the signatures of files. */
+void mime_signatures_start(MimeVm *vm);
+uint64_t mime_signature(MimeVm *vm, uint64_t handle, uint64_t pa, bool done);
+void mime_signatures_save(MimeVm *vm);
 /* fslink.c, hard links and ids. */
 uint64_t mime_fs_link(MimeVm *vm, MimeFsHandle *src, MimeFsHandle *dir, const char *leaf, uint32_t flags,
                       uint64_t *links);

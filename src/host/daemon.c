@@ -847,6 +847,7 @@ int mime_vmm_main(const MimePaths *paths, int lock_fd)
                         mime_instance_take_tpm_fd()))
         return 1;
     mime_catalog_index_start(&g_vm);
+    mime_signatures_start(&g_vm);
     int mimed_fd = mime_instance_take_mimed_fd();
 #ifdef __linux__
     mime_net_set_bind_fd(mime_instance_take_bind_fd());
@@ -898,6 +899,7 @@ int mime_vmm_main(const MimePaths *paths, int lock_fd)
 #ifdef __linux__
     int restart_bind_fd = g_vm.restart ? mime_net_take_bind_fd() : -1;
 #endif
+    mime_signatures_save(&g_vm);
     mime_vm_shutdown(&g_vm);
     if (g_vm.restart) {
         /* the files of the new machine are not this one's to remove on exit. */

@@ -2428,6 +2428,25 @@ static void note_unverified(const UNVERIFIED_FILE *file)
   ExReleaseFastMutex(&g_cat_lock);
 }
 
+/*
+ * windows keeps the level of a file in an extended attribute, the host does it
+ * here. what the last start found is only good for the catalogs it had.
+ */
+static BOOLEAN host_signature(PFILE_OBJECT file, MimeFsSignature *signature,
+                              BOOLEAN done)
+{
+  ULONG64 handle;
+
+  lock_catalogs_as_they_are();
+  BOOLEAN first = g_cat_generation + !g_cat_loaded == 1;
+  ExReleaseFastMutex(&g_cat_lock);
+
+  return first && NT_SUCCESS(MimeFsHostFile(file, &handle)) &&
+         HalHypercallUnlocked(MIME_HC_FS_SIGNATURE, handle,
+                              HalPhysicalOf(signature), done, 0, 0, 0,
+                              nullptr) == MIME_HC_STATUS_OK;
+}
+
 static BOOLEAN cat_path(ULONG catalog, PWSTR path, ULONG chars)
 {
   if (catalog >= g_cat_count || g_cat_names[catalog] >= g_cat_text_chars)
@@ -2711,9 +2730,31 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
 
     SIGNING_ENTRY st = {};
     UCHAR *table = nullptr;
+    MimeFsSignature *kept = nullptr;
     status = file_state(h, &st);
     if (!NT_SUCCESS(status))
         goto done;
+
+    /* only for those that want nothing but the level of the file. */
+    if (!policy_flags && !requested_level && !signer_policy_out &&
+        !tsa_policy_out && !signing_time && !thumbprint && !thumbprint_size &&
+        !thumbprint_algorithm)
+      kept = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*kept), 'cSiC');
+    if (kept) {
+      kept->stores = root_stores_stamp();
+      if (host_signature(file, kept, FALSE)) {
+        status = STATUS_INVALID_IMAGE_HASH_;
+        if (kept->level) {
+          st.Level = kept->level;
+          st.SignatureType = kept->type;
+          st.HasThumbprint = kept->has_thumbprint;
+          memcpy(st.Thumbprint, kept->thumbprint, sizeof(st.Thumbprint));
+          cache_signing_entry(&st);
+          status = STATUS_SUCCESS;
+        }
+        goto done;
+      }
+    }
 
     DIGEST last = {};
     IMAGE m = {.File = h, .Size = st.Size.QuadPart, .Last = &last};
@@ -2800,8 +2841,11 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
           break;
         }
       }
-      if (refused && unlisted == RTL_NUMBER_OF(algs))
+      if (refused && unlisted == RTL_NUMBER_OF(algs)) {
         note_unverified(&unverified);
+        if (kept)
+          host_signature(file, kept, TRUE);
+      }
       if (!NT_SUCCESS(status) && status != STATUS_BUFFER_TOO_SMALL)
         status = STATUS_INVALID_IMAGE_HASH_;
     }
@@ -2810,11 +2854,20 @@ NTSTATUS NTAPI SeCiValidateFileObject(PFILE_OBJECT file, ULONG policy_flags, UCH
       st.SignatureType = sig_type;
       st.HasThumbprint = TRUE;
       cache_signing_entry(&st);
+      if (kept) {
+        kept->level = level;
+        kept->type = sig_type;
+        kept->has_thumbprint = TRUE;
+        memcpy(kept->thumbprint, st.Thumbprint, sizeof(kept->thumbprint));
+        host_signature(file, kept, TRUE);
+      }
     }
 
 done:
     if (table)
         ExFreePool(table);
+    if (kept)
+      ExFreePool(kept);
     thread->PreviousMode = old_mode;
     ZwClose(h);
     if (!NT_SUCCESS(status) && status != STATUS_BUFFER_TOO_SMALL &&
@@ -2900,25 +2953,39 @@ BOOLEAN SeGetFileSignatureInfo(PFILE_OBJECT file, PUCHAR level_out,
   return TRUE;
 }
 
-UCHAR SeGetFileSigningLevel(PFILE_OBJECT file)
+static UCHAR checked_level(PFILE_OBJECT file, HANDLE h, UCHAR min_level)
 {
-  if (!file)
-    return 0;
+  SIGNING_ENTRY found = {};
+
+  /* the host may know the answer to the plain question from another start. */
+  if (NT_SUCCESS(SeCiValidateFileObject(file, 0, 0, nullptr, nullptr, nullptr,
+                                        nullptr, nullptr, nullptr)) &&
+      NT_SUCCESS(cached_level(h, &found)) && found.Level >= min_level)
+    return found.Level;
+
   UCHAR thumb[64] = {};
   ULONG thumb_size = sizeof(thumb), thumb_alg = 0;
-  NTSTATUS st = SeCiValidateFileObject(file, 0, LEVEL_AUTHENTICODE, nullptr,
-                                       nullptr, nullptr, thumb, &thumb_size,
-                                       &thumb_alg);
-  if (!NT_SUCCESS(st))
+
+  if (!NT_SUCCESS(SeCiValidateFileObject(file, 0, min_level, nullptr, nullptr,
+                                         nullptr, thumb, &thumb_size,
+                                         &thumb_alg)))
     return 0;
+
+  return NT_SUCCESS(cached_level(h, &found)) ? found.Level : min_level;
+}
+
+UCHAR SeGetFileSigningLevel(PFILE_OBJECT file)
+{
   HANDLE h = nullptr;
-  if (!NT_SUCCESS(ObOpenObjectByPointer(file, OBJ_KERNEL_HANDLE, nullptr, 0,
+
+  if (!file ||
+      !NT_SUCCESS(ObOpenObjectByPointer(file, OBJ_KERNEL_HANDLE, nullptr, 0,
                                         IoFileObjectTypeObject, KernelMode,
                                         &h)))
-    return LEVEL_AUTHENTICODE;
-  SIGNING_ENTRY found = {};
-  UCHAR level = NT_SUCCESS(cached_level(h, &found)) ? found.Level
-                                                    : LEVEL_AUTHENTICODE;
+    return 0;
+
+  UCHAR level = checked_level(file, h, LEVEL_AUTHENTICODE);
+
   ZwClose(h);
   return level;
 }
@@ -2942,17 +3009,7 @@ static UCHAR verify_system_binary(PCWSTR path, UCHAR min_level)
                                  (PVOID *)&file, nullptr);
   UCHAR level = 0;
   if (NT_SUCCESS(st) && file) {
-    UCHAR thumb[64] = {};
-    ULONG thumb_size = sizeof(thumb), thumb_alg = 0;
-    st = SeCiValidateFileObject(file, 0, min_level, nullptr, nullptr, nullptr,
-                                thumb, &thumb_size, &thumb_alg);
-    if (NT_SUCCESS(st)) {
-      SIGNING_ENTRY found = {};
-      if (NT_SUCCESS(cached_level(h, &found)))
-        level = found.Level;
-      else
-        level = min_level;
-    }
+    level = checked_level(file, h, min_level);
     ObDereferenceObject(file);
   }
   ZwClose(h);

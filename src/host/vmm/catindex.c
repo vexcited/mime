@@ -90,6 +90,13 @@ static Catalog *list_catalogs(int fd, size_t *count_out)
   return list;
 }
 
+static void free_catalogs(Catalog *list, size_t count)
+{
+  for (size_t i = 0; i < count; i++)
+    free(list[i].name);
+  free(list);
+}
+
 static void stamp_of(const Catalog *list, size_t count,
                      uint8_t stamp[static 32])
 {
@@ -247,9 +254,7 @@ static void refresh(const MimePaths *paths)
     free(g_index);
     g_index = nullptr;
   }
-  for (size_t i = 0; i < count; i++)
-    free(list[i].name);
-  free(list);
+  free_catalogs(list, count);
   if (dir >= 0)
     close(dir);
 }
@@ -272,6 +277,22 @@ void mime_catalog_index_start(MimeVm *vm)
 
   if (pthread_create(&thread, nullptr, start_main, vm) == 0)
     pthread_detach(thread);
+}
+
+void mime_catalog_stamp(const MimePaths *paths, uint8_t stamp[static 32])
+{
+  char path[MIME_PATH_MAX];
+
+  mime_path_join(path, sizeof(path), paths->drive_c, CATALOGS);
+
+  int dir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  size_t count = 0;
+  Catalog *list = dir >= 0 ? list_catalogs(dir, &count) : nullptr;
+
+  stamp_of(list, count, stamp);
+  free_catalogs(list, count);
+  if (dir >= 0)
+    close(dir);
 }
 
 /* a read from the start looks for changed catalogs first. */

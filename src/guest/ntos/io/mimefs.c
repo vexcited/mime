@@ -1607,6 +1607,29 @@ NTSTATUS MimeFsDirectoryVolume(PFILE_OBJECT file, PULONG volume, PULONG64 host_h
     return STATUS_SUCCESS;
 }
 
+NTSTATUS MimeFsHostFile(PFILE_OBJECT file, PULONG64 host_handle)
+{
+  if (!IopIsMimeFs(file) || !file->FsContext)
+    return STATUS_INVALID_DEVICE_REQUEST;
+
+  MIMEFS_FCB *fcb = file->FsContext;
+
+  if (fcb->Rom && !fcb->Directory) {
+    *host_handle = ensure_genuine(fcb);
+    return *host_handle ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+  }
+  if (fcb->Rom || fcb->EspNode || fcb->Directory || fcb->StatOnly)
+    return STATUS_INVALID_PARAMETER;
+
+  NTSTATUS status = ensure_host(fcb, file);
+
+  if (NT_SUCCESS(status))
+    status = FsWbSync(&fcb->Wb);
+  *host_handle = fcb->HostHandle;
+
+  return status;
+}
+
 /* as long as the attribute cache would keep an answer of the host, see io/fsattr.c. */
 #define OPEN_INFO_LIFE 5000000ll
 
