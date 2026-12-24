@@ -2852,6 +2852,17 @@ static int resource_slot(Compiler *c, const DxbcOperand *op, Resource **r)
     return -1;
 }
 
+static uint32_t sampled_image(Compiler *c, uint32_t type, uint32_t image,
+                              const DxbcOperand *resource,
+                              const DxbcOperand *sampler)
+{
+  uint32_t id = spv_op2(&c->b, SpvOpSampledImage,
+                        spv_type_sampled_image(&c->b, type), image,
+                        load_sampler(c, sampler));
+  int differs = resource->nonuniform || sampler->nonuniform;
+  return differs ? nonuniform(c, id, DXBC_HEAP_SAMPLED_IMAGE) : id;
+}
+
 /* texture results are swizzled by the resource operand. */
 static void store_texel(Compiler *c, const DxbcInstruction *ins, const DxbcOperand *resource, uint32_t vec4, Kind k)
 {
@@ -2899,8 +2910,7 @@ static void sample(Compiler *c, const DxbcInstruction *ins)
     int depth = ins->opcode == OP_SAMPLE_C || ins->opcode == OP_SAMPLE_C_LZ;
     uint32_t image_type;
     uint32_t image = load_srv(c, resource, depth, &image_type);
-    uint32_t si = spv_op2(&c->b, SpvOpSampledImage, spv_type_sampled_image(&c->b, image_type), image,
-                          load_sampler(c, sampler));
+    uint32_t si = sampled_image(c, image_type, image, resource, sampler);
     uint32_t n = coord_count(r->dim);
     uint32_t coord = load_first(c, address, n, K_FLOAT);
     uint32_t w[12], count = 0, operands = 0;
@@ -2968,8 +2978,7 @@ static void gather(Compiler *c, const DxbcInstruction *ins)
         return;
     uint32_t image_type;
     uint32_t image = load_srv(c, resource, cmp, &image_type);
-    uint32_t si = spv_op2(&c->b, SpvOpSampledImage, spv_type_sampled_image(&c->b, image_type), image,
-                          load_sampler(c, sampler));
+    uint32_t si = sampled_image(c, image_type, image, resource, sampler);
     uint32_t w[8], count = 0;
     w[count++] = si;
     w[count++] = load_first(c, address, coord_count(r->dim), K_FLOAT);
@@ -3137,8 +3146,7 @@ static void lod(Compiler *c, const DxbcInstruction *ins)
     spv_capability(&c->b, SpvCapabilityImageQuery);
     uint32_t image_type;
     uint32_t image = load_srv(c, resource, 0, &image_type);
-    uint32_t si = spv_op2(&c->b, SpvOpSampledImage, spv_type_sampled_image(&c->b, image_type), image,
-                          load_sampler(c, sampler));
+    uint32_t si = sampled_image(c, image_type, image, resource, sampler);
     uint32_t coord = load_first(c, &ins->operands[1], spatial_count(r->dim), K_FLOAT);
     uint32_t v2 = spv_op2(&c->b, SpvOpImageQueryLod, c->t_vec[K_FLOAT][2], si, coord);
     uint32_t zero = fconst(c, 0.0f);
