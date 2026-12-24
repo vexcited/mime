@@ -142,8 +142,10 @@ typedef struct CM_NODE {
     struct CM_NODE *Parent;
     struct CM_NODE *Child; /* first child, children sorted by name */
     struct CM_NODE *Next;
+    struct CM_NODE *LastLinked; /* keys often come in the order of names. */
     struct CM_NODE **ChildHash;
     ULONG ChildHashMask;
+    ULONG ChildHashUsed;
     ULONG NameHash;
     CM_HIVE *Hive; /* NULL for keys created since boot */
     ULONG Cell;

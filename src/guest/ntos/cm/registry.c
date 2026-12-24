@@ -234,13 +234,32 @@ static ULONG hash_name(const WCHAR *name, ULONG chars)
   return h;
 }
 
-static void invalidate_child_hash(CM_NODE *parent)
+static void drop_child_hash(CM_NODE *parent)
 {
-  if (parent && parent->ChildHash) {
+  if (parent->ChildHash)
     ExFreePool(parent->ChildHash);
-    parent->ChildHash = nullptr;
-    parent->ChildHashMask = 0;
+  parent->ChildHash = nullptr;
+  parent->ChildHashMask = 0;
+  parent->ChildHashUsed = 0;
+}
+
+/* before a child leaves. */
+static void forget_children(CM_NODE *parent)
+{
+  if (parent) {
+    parent->LastLinked = nullptr;
+    drop_child_hash(parent);
   }
+}
+
+static void hash_child(CM_NODE *parent, CM_NODE *child)
+{
+  ULONG slot = child->NameHash & parent->ChildHashMask;
+
+  while (parent->ChildHash[slot])
+    slot = (slot + 1u) & parent->ChildHashMask;
+  parent->ChildHash[slot] = child;
+  parent->ChildHashUsed++;
 }
 
 static void build_child_hash(CM_NODE *parent, ULONG count)
@@ -253,15 +272,11 @@ static void build_child_hash(CM_NODE *parent, ULONG count)
                                   KI_TAG('C', 'm', 'C', 'h'));
   if (!tbl)
     return;
-  ULONG mask = cap - 1u;
-  for (CM_NODE *c = parent->Child; c; c = c->Next) {
-    ULONG slot = c->NameHash & mask;
-    while (tbl[slot])
-      slot = (slot + 1u) & mask;
-    tbl[slot] = c;
-  }
   parent->ChildHash = tbl;
-  parent->ChildHashMask = mask;
+  parent->ChildHashMask = cap - 1u;
+  parent->ChildHashUsed = 0;
+  for (CM_NODE *c = parent->Child; c; c = c->Next)
+    hash_child(parent, c);
 }
 
 static LONG compare_names(const WCHAR *a, ULONG alen, const WCHAR *b, ULONG blen)
@@ -308,12 +323,21 @@ CM_NODE *CmpNewDetachedNode(CM_NODE *parent, const WCHAR *name, ULONG chars)
 
 static void link_child(CM_NODE *parent, CM_NODE *child)
 {
-    invalidate_child_hash(parent);
+    CM_NODE *last = parent->LastLinked;
     CM_NODE **link = &parent->Child;
+    if (last && compare_names(last->Name, last->NameLength, child->Name, child->NameLength) < 0)
+        link = &last->Next;
     while (*link && compare_names((*link)->Name, (*link)->NameLength, child->Name, child->NameLength) < 0)
         link = &(*link)->Next;
     child->Next = *link;
     *link = child;
+    parent->LastLinked = child;
+
+    /* a table three quarters full is made anew by the next search. */
+    if (parent->ChildHash && parent->ChildHashUsed >= (parent->ChildHashMask + 1) / 4 * 3)
+        drop_child_hash(parent);
+    else if (parent->ChildHash)
+        hash_child(parent, child);
 }
 
 void CmpLinkChild(CM_NODE *parent, CM_NODE *child)
@@ -2965,8 +2989,8 @@ static NTSTATUS delete_key(CM_NODE *node)
         status = CmpJournalAppend(node, CM_JOURNAL_DELETE_KEY, 0, nullptr, 0, nullptr, 0, changed);
         if (!NT_SUCCESS(status))
             return status;
-        invalidate_child_hash(node->Parent);
-        invalidate_child_hash(node);
+        forget_children(node->Parent);
+        forget_children(node);
         CM_NODE **link = &node->Parent->Child;
         while (*link != node)
             link = &(*link)->Next;
@@ -3903,8 +3927,8 @@ static NTSTATUS swap_subtree_locked(CM_NODE *node, CM_NODE *staged,
   node->Values = staged->Values;
   staged->Values = nullptr;
 
-  invalidate_child_hash(node);
-  invalidate_child_hash(staged);
+  forget_children(node);
+  forget_children(staged);
   node->Child = staged->Child;
   staged->Child = nullptr;
   for (CM_NODE *c = node->Child; c; c = c->Next) {
@@ -3998,7 +4022,7 @@ static NTSTATUS rename_node_locked(CM_NODE *node, const WCHAR *new_name,
     }
   }
 
-  invalidate_child_hash(node->Parent);
+  forget_children(node->Parent);
   CM_NODE **link = &node->Parent->Child;
   while (*link && *link != node)
     link = &(*link)->Next;
