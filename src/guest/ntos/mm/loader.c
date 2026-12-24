@@ -571,6 +571,7 @@ static NTSTATUS read_whole_file(PCUNICODE_STRING path, PUCHAR *data, ULONG *size
 }
 
 #define MM_PFN_HVCI_EXEC_ 0x40u
+#define IMAGE_RUN_PAGES 512u
 
 static void unlock_hvci_run(ULONG64 run_pfn, SIZE_T run_count)
 {
@@ -629,6 +630,40 @@ static NTSTATUS lock_exec_pages(PUCHAR base, ULONG first_page, ULONG last_page)
     }
   }
   return lock_hvci_run(run_pfn, run_count);
+}
+
+/*
+ * backs an image with zeroed pages. they come in physical runs, as the host
+ * protects the code of an image one run at a time.
+ */
+static BOOLEAN map_image_pages(PUCHAR base, SIZE_T pages)
+{
+  SIZE_T run = IMAGE_RUN_PAGES;
+
+  for (SIZE_T at = 0; at < pages;) {
+    while (run > pages - at)
+      run /= 2;
+
+    ULONG64 pa = run > 1 ? MmAllocateContiguous(run) : MmAllocatePage();
+
+    if (!pa) {
+      if (run == 1)
+        return FALSE;
+      run /= 2;
+      continue;
+    }
+    for (SIZE_T i = 0; i < run; i++) {
+      if (MiMapPage(MiKernelRoot(), (ULONG_PTR)base + (at + i) * PAGE_SIZE,
+                    pa + i * PAGE_SIZE, MM_KERNEL_RW))
+        continue;
+      for (; i < run; i++)
+        MmFreePage(pa + i * PAGE_SIZE);
+      return FALSE;
+    }
+    at += run;
+  }
+
+  return TRUE;
 }
 
 static void free_image_pages(PUCHAR base, SIZE_T pages)
@@ -922,17 +957,11 @@ static NTSTATUS load_image(PCUNICODE_STRING path, ULONG depth, PKLDR_DATA_TABLE_
         ObDereferenceObject(file_object);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    for (SIZE_T i = 0; i < pages; i++) {
-        ULONG64 pa = MmAllocatePage();
-        if (!pa || !MiMapPage(MiKernelRoot(), (ULONG_PTR)base + i * PAGE_SIZE, pa, MM_KERNEL_RW)) {
-            if (pa)
-                MmFreePage(pa);
-            free_image_pages(base, pages);
-            ExFreePool(file);
-            ObDereferenceObject(file_object);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        memset(base + i * PAGE_SIZE, 0, PAGE_SIZE);
+    if (!map_image_pages(base, pages)) {
+        free_image_pages(base, pages);
+        ExFreePool(file);
+        ObDereferenceObject(file_object);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
     memcpy(base, file, info.SizeOfHeaders < file_size ? info.SizeOfHeaders : file_size);
     PIMAGE_SECTION_HEADER sec = IMAGE_FIRST_SECTION(nt);
