@@ -821,7 +821,6 @@ static void handle_client(int conn_fd, Session *sessions, SwapState *swap)
   int bind_fd = spawn_bind_helper(cred.uid, cred.gid);
 
   swap->idle_since_ns = 0;
-  swap_ensure_initial(swap);
 
   int out_fds[5];
   int out_count = 0;
@@ -873,6 +872,7 @@ static void handle_client(int conn_fd, Session *sessions, SwapState *swap)
                sizeof(sessions[slot].vm_socket));
   mime_info("registered machine for uid %u (%s)", (unsigned)cred.uid,
             sessions[slot].vm_socket);
+  swap_ensure_initial(swap);
 }
 
 static int connect_verified_vm(const Session *s)
