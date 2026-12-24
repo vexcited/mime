@@ -1109,7 +1109,11 @@ struct D3dContext {
     CRITICAL_SECTION lock;
     BOOL protected_;
     /* no call since the last draw could change what the next one needs. */
-    BOOL settled;
+    enum { D3D_UNSETTLED, D3D_SETTLED, D3D_SETTLED_INDIRECT } settled;
+    /* the buffer the last draw read its arguments from, by id. */
+    UINT64 settled_from;
+    VkBuffer settled_args;
+    VkDeviceSize settled_base;
 
     VkCommandPool pool;
     D3dCommandBuffer *buffers;
@@ -1294,7 +1298,7 @@ static inline CRITICAL_SECTION *D3dSyncEnterSettled(D3dContext *context)
 static inline CRITICAL_SECTION *D3dSyncEnter(D3dContext *context)
 {
     CRITICAL_SECTION *held = D3dSyncEnterSettled(context);
-    context->settled = FALSE;
+    context->settled = D3D_UNSETTLED;
     return held;
 }
 
