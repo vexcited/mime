@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,7 @@
 
 #define POLL_MS 1000
 #define REPEAT_MS 4000 /* a host that stays short is asked again this often. */
+#define HOLES_MB 256
 
 typedef struct HostMemory {
     uint64_t total_mb, available_mb;
@@ -355,6 +357,23 @@ static void drop_window_mappings(MimeVm *vm)
 }
 
 /*
+ * a gpu driver frees most of what it takes to compile a shader, and malloc
+ * keeps the holes between what stays. it holds up the threads that allocate
+ * meanwhile, so it waits until the process has grown again.
+ */
+static void give_back_holes(void)
+{
+  static uint64_t kept_mb;
+  uint64_t held_mb = resident_mb();
+  kept_mb = MIME_MIN(kept_mb, held_mb);
+  if (held_mb - kept_mb < HOLES_MB) {
+    return;
+  }
+  malloc_trim(0);
+  kept_mb = resident_mb();
+}
+
+/*
  * the stall figures lag, a burst of writeback shows in them, and a desktop that swaps a little always has some, so they
  * count only when MemAvailable is no longer plentiful and after they have been seen twice in a row.
  */
@@ -424,8 +443,10 @@ static void *monitor_main(void *arg)
         if (!changed && !again)
             continue;
         /* the guest has nothing to give while this process holds little, but its programs still hear about the level. */
-        if (want != MIME_MEMORY_NORMAL && (changed || resident_mb() >= 256))
-            drop_window_mappings(vm);
+        if (want != MIME_MEMORY_NORMAL && (changed || resident_mb() >= 256)) {
+          drop_window_mappings(vm);
+          give_back_holes();
+        }
         level = want;
         asked_ms = now;
         __atomic_store_n(&vm->shared->memory_pressure, level, __ATOMIC_RELEASE);
