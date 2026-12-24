@@ -385,6 +385,25 @@ void D12FlushBarriers(D12CommandList *list)
         flush_pending_clears(list);
 }
 
+/* adds to the barrier before the next work, leaving outstanding clears to it. */
+static void add_mem_barrier(D12CommandList *list,
+                            VkPipelineStageFlags2 src_stage,
+                            VkAccessFlags2 src_access,
+                            VkPipelineStageFlags2 dst_stage,
+                            VkAccessFlags2 dst_access)
+{
+  if (list->rendering)
+    end_rendering(list);
+  if (!list->has_pending_mem) {
+    list->pending_mem = (VkMemoryBarrier2){VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    list->has_pending_mem = TRUE;
+  }
+  list->pending_mem.srcStageMask |= src_stage;
+  list->pending_mem.srcAccessMask |= src_access;
+  list->pending_mem.dstStageMask |= dst_stage;
+  list->pending_mem.dstAccessMask |= dst_access;
+}
+
 static void queue_mem_barrier(D12CommandList *list, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
                               VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access)
 {
@@ -392,14 +411,7 @@ static void queue_mem_barrier(D12CommandList *list, VkPipelineStageFlags2 src_st
         end_rendering(list);
     if (list->pending_clear_count)
         flush_pending_clears(list);
-    if (!list->has_pending_mem) {
-        list->pending_mem = (VkMemoryBarrier2){VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-        list->has_pending_mem = TRUE;
-    }
-    list->pending_mem.srcStageMask |= src_stage;
-    list->pending_mem.srcAccessMask |= src_access;
-    list->pending_mem.dstStageMask |= dst_stage;
-    list->pending_mem.dstAccessMask |= dst_access;
+    add_mem_barrier(list, src_stage, src_access, dst_stage, dst_access);
 }
 
 static void queue_img_reinit(D12CommandList *list, const D12Resource *resource, VkImageSubresourceRange range)
@@ -1272,13 +1284,13 @@ static void copy_fence(D12CommandList *list)
     VkPipelineStageFlags2 dst = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
                                 VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
                                 (device->has_rt_pipeline ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0);
-    queue_mem_barrier(list, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, dst,
-                      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
-                          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
-                          VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
-                          VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    add_mem_barrier(list, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, dst,
+                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                    VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                    VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
     list->copied = FALSE;
 }
 
@@ -1307,9 +1319,9 @@ static BOOL prepare_draw(D12CommandList *list)
     if (!list->open || !p || p->compute || !list->graphics.root)
         return FALSE;
     if (list->cs_uav_needs_gfx) {
-        queue_mem_barrier(list, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                          VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-                          VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+        add_mem_barrier(list, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
         list->cs_uav_needs_gfx = FALSE;
     }
     copy_fence(list);
@@ -2897,6 +2909,51 @@ static void state_scope_ex(D12Device *device, UINT state, BOOL is_image, BOOL ha
     *access |= a;
 }
 
+static BOOL clear_waits(const D12CommandList *list, const D12Resource *resource)
+{
+  for (UINT i = 0; resource && i < list->pending_clear_count; i++) {
+    if (list->pending_clears[i].target.resource->image == resource->image)
+      return TRUE;
+  }
+
+  return FALSE;
+}
+
+/*
+ * whether outstanding clears have to be done before a barrier. others order
+ * nothing the clears write, so the barrier may as well come first.
+ */
+static BOOL barrier_after_clears(
+  const D12CommandList *list,
+  UINT count,
+  const D3D12_RESOURCE_BARRIER *barriers
+)
+{
+  if (!list->pending_clear_count)
+    return FALSE;
+
+  for (UINT i = 0; i < count; i++) {
+    const D3D12_RESOURCE_BARRIER *r = &barriers[i];
+    if (r->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
+      continue;
+
+    switch (r->Type) {
+      case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
+        if (clear_waits(list, D12ResourceFrom(r->Transition.pResource)))
+          return TRUE;
+        break;
+      case D3D12_RESOURCE_BARRIER_TYPE_UAV:
+        if (clear_waits(list, D12ResourceFrom(r->UAV.pResource)))
+          return TRUE;
+        break;
+      default:
+        return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
 /*
  * every image stays in the general layout, so barriers only order memory, all of a call's in one: a transition
  * from the work of the state before to that of the state after, a uav barrier between view and acceleration
@@ -2920,8 +2977,9 @@ static void STDMETHODCALLTYPE list_resource_barrier(ID3D12GraphicsCommandList10 
         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
         VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT |
         VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-    /* Queuing this barrier emits outstanding clears as transfers. */
-    BOOL transfers = list->copied || list->pending_clear_count;
+    /* clears done on their own are transfers. */
+    BOOL clears = barrier_after_clears(list, count, barriers);
+    BOOL transfers = list->copied || clears;
     for (UINT i = 0; i < count; i++) {
         const D3D12_RESOURCE_BARRIER *r = &barriers[i];
         if (r->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
@@ -3008,7 +3066,10 @@ static void STDMETHODCALLTYPE list_resource_barrier(ID3D12GraphicsCommandList10 
     b.srcAccessMask &= write_access;
     if (!b.srcAccessMask)
         b.dstAccessMask = 0;
-    queue_mem_barrier(list, b.srcStageMask, b.srcAccessMask, b.dstStageMask, b.dstAccessMask);
+    if (clears)
+        flush_pending_clears(list);
+    add_mem_barrier(list, b.srcStageMask, b.srcAccessMask, b.dstStageMask,
+                    b.dstAccessMask);
 }
 
 /* vulkan stages for enhanced barrier sync scopes, including the commands mime runs for them. */
@@ -3107,18 +3168,24 @@ static void STDMETHODCALLTYPE list_barrier(ID3D12GraphicsCommandList10 *iface, U
         return;
     D12Device *device = list->child.device;
     VkMemoryBarrier2 b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    const UINT targets = D3D12_BARRIER_ACCESS_RENDER_TARGET |
+                         D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
+    BOOL clears = FALSE;
     for (UINT32 g = 0; g < count; g++) {
         for (UINT32 i = 0; i < groups[g].NumBarriers; i++) {
             switch (groups[g].Type) {
             case D3D12_BARRIER_TYPE_GLOBAL: {
                 const D3D12_GLOBAL_BARRIER *x = &groups[g].pGlobalBarriers[i];
                 add_enhanced(device, &b, x->SyncBefore, x->SyncAfter, x->AccessBefore, x->AccessAfter);
+                clears |= x->AccessBefore == D3D12_BARRIER_ACCESS_COMMON ||
+                          (x->AccessBefore & targets);
                 break;
             }
             case D3D12_BARRIER_TYPE_TEXTURE: {
                 const D3D12_TEXTURE_BARRIER *x = &groups[g].pTextureBarriers[i];
                 add_enhanced(device, &b, x->SyncBefore, x->SyncAfter, x->AccessBefore, x->AccessAfter);
                 D12Resource *r = D12ResourceFrom(x->pResource);
+                clears |= clear_waits(list, r);
                 if (image_needs_reinit(r) && (UINT)x->SyncAfter != (UINT)D3D12_BARRIER_SYNC_SPLIT &&
                     (x->LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED || (x->Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD)))
                     reinit_range(list, r, &x->Subresources);
@@ -3131,6 +3198,7 @@ static void STDMETHODCALLTYPE list_barrier(ID3D12GraphicsCommandList10 *iface, U
             }
             default:
                 add_enhanced(device, &b, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL, 0, 0);
+                clears = TRUE;
                 break;
             }
         }
@@ -3141,7 +3209,10 @@ static void STDMETHODCALLTYPE list_barrier(ID3D12GraphicsCommandList10 *iface, U
         b.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
     if (!b.srcAccessMask)
         b.dstAccessMask = 0;
-    queue_mem_barrier(list, b.srcStageMask, b.srcAccessMask, b.dstStageMask, b.dstAccessMask);
+    if (clears)
+        flush_pending_clears(list);
+    add_mem_barrier(list, b.srcStageMask, b.srcAccessMask, b.dstStageMask,
+                    b.dstAccessMask);
 }
 
 /* ------------------------------------------------------------------ root signatures and arguments */
