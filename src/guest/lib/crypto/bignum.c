@@ -307,59 +307,99 @@ int mime_bn_divmod(MimeBn *q, MimeBn *r, const MimeBn *a, const MimeBn *m)
 
 /* ------------------------------------------------------------------ montgomery arithmetic */
 
+/*
+ * the widest limb that has a product. numbers keep their 32-bit limbs, and k
+ * is a multiple of the ones a wide limb holds.
+ */
+#ifdef __SIZEOF_INT128__
+typedef uint64_t __attribute__((may_alias, aligned(4))) Limb;
+typedef unsigned __int128 Wide;
+#else
+typedef uint32_t Limb;
+typedef uint64_t Wide;
+#endif
+
+#define LIMB_BITS (8 * (uint32_t)sizeof(Limb))
+#define LIMB_WORDS ((uint32_t)(sizeof(Limb) / sizeof(uint32_t)))
+
 typedef struct Mont {
     uint32_t k;
-    uint32_t m0inv;
-    const uint32_t *m;
+    Limb m0inv;
+    uint32_t *m;
     uint32_t *r2;
     uint32_t *t;
     uint32_t *one;
+    uint32_t words;
 } Mont;
 
-/* out = a * b / r mod m on k limbs, the final subtraction chosen by mask. */
-static void mont_mul(const Mont *c, uint32_t *out, const uint32_t *a, const uint32_t *b)
+/* out = t mod m for t below 2m and its top limb, without a branch. */
+static void mont_reduce(const Mont *c, Limb *out, const Limb *t, Limb top)
 {
-    uint32_t k = c->k, *t = c->t;
-    const uint32_t *m = c->m;
-    memset(t, 0, (k + 2) * sizeof(uint32_t));
-    for (uint32_t i = 0; i < k; i++) {
-        uint64_t carry = 0;
-        for (uint32_t j = 0; j < k; j++) {
-            carry += (uint64_t)a[j] * b[i] + t[j];
-            t[j] = (uint32_t)carry;
-            carry >>= 32;
-        }
-        uint64_t v = (uint64_t)t[k] + carry;
-        t[k] = (uint32_t)v;
-        t[k + 1] = (uint32_t)(v >> 32);
-        uint32_t q = t[0] * c->m0inv;
-        v = (uint64_t)q * m[0] + t[0];
-        carry = v >> 32;
-        for (uint32_t j = 1; j < k; j++) {
-            v = (uint64_t)q * m[j] + t[j] + carry;
-            t[j - 1] = (uint32_t)v;
-            carry = v >> 32;
-        }
-        v = (uint64_t)t[k] + carry;
-        t[k - 1] = (uint32_t)v;
-        t[k] = t[k + 1] + (uint32_t)(v >> 32);
+  uint32_t k = c->k / LIMB_WORDS;
+  const Limb *m = (const Limb *)c->m;
+  Limb borrow = 0;
+
+  for (uint32_t i = 0; i < k; i++) {
+    Wide v = (Wide)t[i] - m[i] - borrow;
+
+    out[i] = (Limb)v;
+    borrow = (Limb)(v >> LIMB_BITS) & 1;
+  }
+
+  Limb keep = (Limb)0 - (Limb)(top < borrow);
+
+  for (uint32_t i = 0; i < k; i++)
+    out[i] = (out[i] & ~keep) | (t[i] & keep);
+}
+
+/* out = a * b / r mod m on k limbs. */
+static void mont_mul(const Mont *c, uint32_t *out, const uint32_t *a32,
+                     const uint32_t *b32)
+{
+  uint32_t k = c->k / LIMB_WORDS;
+  const Limb *a = (const Limb *)a32, *b = (const Limb *)b32;
+  const Limb *m = (const Limb *)c->m;
+  Limb *t = (Limb *)c->t;
+
+  memset(t, 0, (k + 1) * sizeof(Limb));
+  for (uint32_t i = 0; i < k; i++) {
+    Wide v = (Wide)a[0] * b[i] + t[0];
+    Limb q = (Limb)v * c->m0inv;
+    Wide w = (Wide)q * m[0] + (Limb)v;
+    Limb carry = (Limb)(v >> LIMB_BITS), reduced = (Limb)(w >> LIMB_BITS);
+
+    for (uint32_t j = 1; j < k; j++) {
+      v = (Wide)a[j] * b[i] + t[j];
+      v += carry;
+      carry = (Limb)(v >> LIMB_BITS);
+      w = (Wide)q * m[j] + (Limb)v;
+      w += reduced;
+      reduced = (Limb)(w >> LIMB_BITS);
+      t[j - 1] = (Limb)w;
     }
-    /* t < 2m: subtract into out, then keep t if that borrowed past the top limb. */
-    uint64_t borrow = 0;
-    for (uint32_t i = 0; i < k; i++) {
-        uint64_t v = (uint64_t)t[i] - m[i] - borrow;
-        out[i] = (uint32_t)v;
-        borrow = (v >> 32) & 1;
-    }
-    uint32_t keep = (uint32_t)0 - (uint32_t)((uint64_t)t[k] < borrow);
-    for (uint32_t i = 0; i < k; i++)
-        out[i] = (out[i] & ~keep) | (t[i] & keep);
+    v = (Wide)t[k] + carry + reduced;
+    t[k - 1] = (Limb)v;
+    t[k] = (Limb)(v >> LIMB_BITS);
+  }
+  mont_reduce(c, (Limb *)out, t, t[k]);
+}
+
+static void mont_double(const Mont *c, uint32_t *x32)
+{
+  uint32_t k = c->k / LIMB_WORDS;
+  Limb *x = (Limb *)x32, *t = (Limb *)c->t, carry = 0;
+
+  for (uint32_t i = 0; i < k; i++) {
+    t[i] = x[i] << 1 | carry;
+    carry = x[i] >> (LIMB_BITS - 1);
+  }
+  mont_reduce(c, x, t, carry);
 }
 
 static void mont_free(Mont *c)
 {
     if (c->r2) {
-        mime_wipe(c->r2, (3 * c->k + 2) * sizeof(uint32_t));
+        mime_wipe(c->r2, c->words * sizeof(uint32_t));
         mime_crypto_free(c->r2);
     }
     c->r2 = nullptr;
@@ -367,44 +407,46 @@ static void mont_free(Mont *c)
 
 static int mont_init(Mont *c, const MimeBn *m)
 {
-    uint32_t k = m->n;
-    memset(c, 0, sizeof(*c));
-    if (!k || !(m->d[0] & 1))
-        return MIME_CRYPTO_ERR_PARAM;
-    c->k = k;
-    c->m = m->d;
-    c->r2 = mime_crypto_alloc((3 * k + 2) * sizeof(uint32_t));
-    if (!c->r2)
-        return MIME_CRYPTO_ERR_NOMEM;
-    c->one = c->r2 + k;
-    c->t = c->one + k;
-    uint32_t inv = 1;
-    for (int i = 0; i < 5; i++)
-        inv *= 2 - m->d[0] * inv;
-    c->m0inv = (uint32_t)0 - inv;
-    memset(c->one, 0, k * sizeof(uint32_t));
-    c->one[0] = 1;
-    /* r^2 mod m: 1 doubled 64 k times, reduced each step. */
-    uint32_t *r2 = c->r2;
-    memset(r2, 0, k * sizeof(uint32_t));
-    r2[0] = 1;
-    for (uint32_t i = 0; i < 64 * k; i++) {
-        uint32_t carry = 0;
-        for (uint32_t j = 0; j < k; j++) {
-            uint32_t next = r2[j] >> 31;
-            r2[j] = (r2[j] << 1) | carry;
-            carry = next;
-        }
-        if (carry || cmp_limbs(r2, k, m->d, k) >= 0) {
-            uint64_t borrow = 0;
-            for (uint32_t j = 0; j < k; j++) {
-                uint64_t v = (uint64_t)r2[j] - m->d[j] - borrow;
-                r2[j] = (uint32_t)v;
-                borrow = (v >> 32) & 1;
-            }
-        }
-    }
-    return MIME_CRYPTO_OK;
+  uint32_t k = (m->n + LIMB_WORDS - 1) / LIMB_WORDS * LIMB_WORDS;
+
+  memset(c, 0, sizeof(*c));
+  if (!k || !(m->d[0] & 1))
+    return MIME_CRYPTO_ERR_PARAM;
+
+  c->k = k;
+  c->words = 4 * k + LIMB_WORDS;
+  c->r2 = mime_crypto_alloc(c->words * sizeof(uint32_t));
+  if (!c->r2)
+    return MIME_CRYPTO_ERR_NOMEM;
+  c->one = c->r2 + k;
+  c->m = c->one + k;
+  c->t = c->m + k;
+  memset(c->r2, 0, 3 * k * sizeof(uint32_t));
+  c->one[0] = 1;
+  memcpy(c->m, m->d, m->n * sizeof(uint32_t));
+
+  Limb low = *(const Limb *)c->m, inv = 1;
+
+  for (uint32_t bits = 1; bits < LIMB_BITS; bits *= 2)
+    inv *= 2 - low * inv;
+  c->m0inv = (Limb)0 - inv;
+
+  /*
+   * r^2 mod m is r in montgomery form. the largest power of two below m is
+   * doubled up to 2r, which is 2 there, and squared up to 2^bits, which is r.
+   */
+  uint32_t bits = 32 * k, top = mime_bn_bits(m) - 1;
+
+  c->r2[top / 32] = 1u << (top % 32);
+  for (uint32_t i = top; i <= bits; i++)
+    mont_double(c, c->r2);
+  for (uint32_t bit = 31 - (uint32_t)__builtin_clz(bits); bit; bit--) {
+    mont_mul(c, c->r2, c->r2, c->r2);
+    if (bits >> (bit - 1) & 1)
+      mont_double(c, c->r2);
+  }
+
+  return MIME_CRYPTO_OK;
 }
 
 static uint32_t exp_bit(const MimeBn *e, uint32_t bit)
@@ -424,8 +466,8 @@ static int mont_exp(const Mont *c, uint32_t *out, const uint32_t *base, const Mi
     mont_mul(c, table, c->one, c->r2);
     mont_mul(c, table + k, base, c->r2);
     if (!secret) {
-        memcpy(acc, table, k * sizeof(uint32_t));
-        for (uint32_t i = bits; i; i--) {
+        memcpy(acc, bits ? table + k : table, k * sizeof(uint32_t));
+        for (uint32_t i = bits ? bits - 1 : 0; i; i--) {
             mont_mul(c, acc, acc, acc);
             if (exp_bit(e, i - 1))
                 mont_mul(c, acc, acc, table + k);
