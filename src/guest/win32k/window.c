@@ -3312,6 +3312,13 @@ void WndDestroyThreadWindows(W32THREAD *t)
             free_window(w);
         }
     }
+    /* a thread can end in a call of user32 before the window it makes has a place in the tree. */
+    for (USER_OBJECT *o = nullptr; (o = UserNextLive(o, USER_TYPE_WINDOW)) != nullptr;) {
+        if (((WND *)o)->Thread != t)
+            continue;
+        free_window((WND *)o);
+        o = nullptr;
+    }
 }
 
 /* creation. */
