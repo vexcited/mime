@@ -2055,8 +2055,6 @@ static BOOLEAN render_raster(FONT_INSTANCE *fi, USHORT index, GLYPH *g)
     const FNT_INFO *fnt = &fi->Face->Fnt;
     const UCHAR *data = raster_data(fi);
     ULONG width, bits;
-    g->Index = index;
-    g->Advance = (SHORT)FontGlyphAdvance(fi, index);
     if (!FntGlyph(data, fnt, raster_index(fi, index), &width, &bits)) {
         g->Width = g->Height = 0;
         return TRUE;
@@ -2090,47 +2088,62 @@ static BOOLEAN render_raster(FONT_INSTANCE *fi, USHORT index, GLYPH *g)
     return TRUE;
 }
 
-static BOOLEAN render_glyph(FONT_INSTANCE *fi, USHORT index, GLYPH *g)
+/* sets the box of a glyph from its outline, and how the picture in it is made. */
+static void measure_glyph(FONT_INSTANCE *fi, USHORT index, GLYPH *g, MimeTtfRenderParams *params)
 {
-    if (fi->Face->Raster)
-        return render_raster(fi, index, g);
-    FONT_FACE *face = fi->Face;
-    MimeTtfRenderParams params = {fi->ScaleX * FontGlyphShrink(fi), fi->ScaleY * FontGlyphShrink(fi), 0, 0,
-                                  fi->SimItalic ? 0.2f : 0.0f};
-    FontBoldParams(fi, &params);
-    params.hinter = FontHinter(fi);
-    g->Index = index;
-    g->Advance = (SHORT)(FontGlyphAdvance(fi, index) + (fi->SimBold ? 1 : 0));
-    if (fi->Smooth >= FONT_SMOOTH_CLEARTYPE)
-        render_clear_type(fi, index, g);
-    if (fi->Smooth == FONT_SMOOTH_ALIASED)
-        return render_aliased(fi, index, g);
-    if (fi->Smooth == FONT_SMOOTH_GRAY && render_gray(fi, index, g))
-        return TRUE;
+    const MimeTtfFont *ttf = &fi->Face->Ttf;
+    *params = (MimeTtfRenderParams){fi->ScaleX * FontGlyphShrink(fi), fi->ScaleY * FontGlyphShrink(fi), 0, 0,
+                                    fi->SimItalic ? 0.2f : 0.0f};
+    FontBoldParams(fi, params);
+    params->hinter = FontHinter(fi);
     int x0, y0, x1, y1;
-    if (params.hinter && !mime_ttf_glyph_box_ex(&face->Ttf, index, &params, &x0, &y0, &x1, &y1))
-        params.hinter = nullptr;
-    if (!mime_ttf_glyph_box_ex(&face->Ttf, index, &params, &x0, &y0, &x1, &y1) || x1 <= x0 || y1 <= y0) {
-        g->Width = g->Height = 0;
-        return TRUE;
+    bool known = mime_ttf_glyph_box_ex(ttf, index, params, &x0, &y0, &x1, &y1);
+    if (!known && params->hinter) {
+        params->hinter = nullptr;
+        known = mime_ttf_glyph_box_ex(ttf, index, params, &x0, &y0, &x1, &y1);
     }
-    LONG w = x1 - x0, h = y1 - y0;
-    if (w > 4096 || h > 4096)
-        return FALSE;
-    UCHAR *cov = W32Alloc((SIZE_T)w * (SIZE_T)h);
-    if (!cov)
-        return FALSE;
-    if (!mime_ttf_render_glyph_ex(&face->Ttf, &FontAllocator, index, &params, cov, (int)w, (int)h, (int)w)) {
-        W32Free(cov);
-        g->Width = g->Height = 0;
-        return TRUE;
-    }
+    g->Width = g->Height = 0;
+    if (!known || x1 <= x0 || y1 <= y0 || x1 - x0 > 0x7FFF || y1 - y0 > 0x7FFF)
+        return;
     g->Left = (SHORT)x0;
     g->Top = (SHORT)y0;
-    g->Width = (USHORT)w;
-    g->Height = (USHORT)h;
-    g->Coverage = cov;
-    return TRUE;
+    g->Width = (USHORT)(x1 - x0);
+    g->Height = (USHORT)(y1 - y0);
+}
+
+/* the box of raster, aliased and gray glyphs is that of their picture. */
+static BOOLEAN box_needs_picture(const FONT_INSTANCE *fi)
+{
+    return fi->Face->Raster || fi->Smooth < FONT_SMOOTH_CLEARTYPE;
+}
+
+static void render_glyph(FONT_INSTANCE *fi, USHORT index, GLYPH *g)
+{
+    BOOLEAN done = FALSE;
+    if (fi->Face->Raster)
+        done = render_raster(fi, index, g);
+    else if (fi->Smooth == FONT_SMOOTH_ALIASED)
+        done = render_aliased(fi, index, g);
+    else if (fi->Smooth == FONT_SMOOTH_GRAY)
+        done = render_gray(fi, index, g);
+    else
+        render_clear_type(fi, index, g);
+    if (done)
+        return;
+    if (fi->Face->Raster || fi->Smooth == FONT_SMOOTH_ALIASED) {
+        g->Width = g->Height = 0;
+        return;
+    }
+    MimeTtfRenderParams params;
+    measure_glyph(fi, index, g, &params);
+    LONG w = g->Width, h = g->Height;
+    if (!w || w > 4096 || h > 4096)
+        return;
+    UCHAR *cov = W32Alloc((SIZE_T)w * (SIZE_T)h);
+    if (cov && mime_ttf_render_glyph_ex(&fi->Face->Ttf, &FontAllocator, index, &params, cov, (int)w, (int)h, (int)w))
+        g->Coverage = cov;
+    else
+        W32Free(cov);
 }
 
 /* the face's own glyph, without the linked fonts, as GetGlyphIndices gives it. */
@@ -2144,7 +2157,7 @@ USHORT FontGlyphIndex(FONT_INSTANCE *fi, ULONG codepoint)
     return entry >> 17 ? 0 : (USHORT)(entry - 1);
 }
 
-const GLYPH *FontGetGlyphIndex(FONT_INSTANCE *fi, USHORT index)
+const GLYPH *FontGetGlyphIndex(FONT_INSTANCE *fi, USHORT index, UCHAR need)
 {
     GLYPH **page = &fi->Pages[index >> 8];
     if (!*page) {
@@ -2153,22 +2166,28 @@ const GLYPH *FontGetGlyphIndex(FONT_INSTANCE *fi, USHORT index)
             return nullptr;
     }
     GLYPH *g = &(*page)[index & 0xFF];
+    if (g->Ready >= need)
+        return g;
     if (!g->Ready) {
-        if (!render_glyph(fi, index, g)) {
-            g->Width = g->Height = 0;
-            g->Advance = 0;
-        }
         g->Index = index;
-        g->Ready = 1;
+        g->Advance = (SHORT)(FontGlyphAdvance(fi, index) + (fi->SimBold && !fi->Face->Raster ? 1 : 0));
     }
+    if (need == GLYPH_BOX && box_needs_picture(fi))
+        need = GLYPH_PICTURE;
+    MimeTtfRenderParams params;
+    if (need == GLYPH_BOX)
+        measure_glyph(fi, index, g, &params);
+    else if (need == GLYPH_PICTURE)
+        render_glyph(fi, index, g);
+    g->Ready = need;
     return g;
 }
 
-const GLYPH *FontGetGlyph(FONT_INSTANCE *fi, ULONG codepoint)
+const GLYPH *FontGetGlyph(FONT_INSTANCE *fi, ULONG codepoint, UCHAR need)
 {
     FONT_INSTANCE *owner;
     USHORT index = FontLinkedGlyph(fi, codepoint, &owner);
-    return FontGetGlyphIndex(owner, index);
+    return FontGetGlyphIndex(owner, index, need);
 }
 
 /*
@@ -2196,7 +2215,7 @@ LONG FontTextWidth(FONT_INSTANCE *fi, PCWSTR text, ULONG count, LONG extra)
 {
     LONG w = 0;
     for (ULONG i = 0; i < count; i++) {
-        const GLYPH *g = FontGetGlyph(fi, text[i]);
+        const GLYPH *g = FontGetGlyph(fi, text[i], GLYPH_ADVANCE);
         if (g)
             w += g->Advance + extra;
     }

@@ -47,7 +47,8 @@ static LONG text_positions(DC *dc, FONT_INSTANCE *fi, PCWSTR text, ULONG count, 
     ULONG i = 0;
     while (i < count) {
         ULONG start = i, c = indices ? text[i++] : next_char(text, count, &i);
-        const GLYPH *g = indices ? FontGetGlyphIndex(fi, (USHORT)c) : FontGetGlyph(fi, c);
+        const GLYPH *g = indices ? FontGetGlyphIndex(fi, (USHORT)c, GLYPH_ADVANCE)
+                                 : FontGetGlyph(fi, c, GLYPH_ADVANCE);
         at += (LONG64)((g ? g->Advance : 0) + st->TextCharExtra) * 16;
         if (c == brk)
             at += share;
@@ -229,8 +230,8 @@ void TextDraw(DC *dc, LONG x, LONG y, UINT options, const RECT *rect, PCWSTR tex
     LONG pen = sx;
     ULONG i = 0;
     while (i < count) {
-        const GLYPH *g = (options & ETO_GLYPH_INDEX) ? FontGetGlyphIndex(fi, text[i++])
-                                                     : FontGetGlyph(fi, next_char(text, count, &i));
+        const GLYPH *g = (options & ETO_GLYPH_INDEX) ? FontGetGlyphIndex(fi, text[i++], GLYPH_PICTURE)
+                                                     : FontGetGlyph(fi, next_char(text, count, &i), GLYPH_PICTURE);
         if (g)
             DrawGlyph(dc->Surface, &clip, pen, baseline, g, pixel);
         pen = sx + pos[i - 1];
@@ -429,7 +430,8 @@ BOOL NTAPI NtGdiGetCharWidthW(HDC hdc, UINT first, UINT count, PWCHAR user_chars
             LONG overhang = (flags & MIME_GCW_OVERHANG) ? fi->Metrics.tmOverhang : 0;
             for (UINT i = 0; i < count; i++) {
                 ULONG c = chars ? chars[i] : first + i;
-                const GLYPH *g = (flags & MIME_GCW_INDICES) ? FontGetGlyphIndex(fi, (USHORT)c) : FontGetGlyph(fi, c);
+                const GLYPH *g = (flags & MIME_GCW_INDICES) ? FontGetGlyphIndex(fi, (USHORT)c, GLYPH_ADVANCE)
+                                                            : FontGetGlyph(fi, c, GLYPH_ADVANCE);
                 LONG w = (g ? g->Advance : 0) + overhang;
                 /*
                  * win32kfull's GrepGetCharWidthW scales the 28.4 advance by 1/16 and then by a device to world
@@ -470,7 +472,7 @@ BOOL NTAPI NtGdiGetCharABCWidthsW(HDC hdc, UINT first, ULONG count, PWCHAR user_
             for (ULONG i = 0; i < count; i++) {
                 ULONG c = chars ? chars[i] : first + i;
                 USHORT index = (flags & MIME_GCABCW_INDICES) ? (USHORT)c : FontGlyphIndex(fi, c);
-                const GLYPH *g = FontGetGlyphIndex(fi, index);
+                const GLYPH *g = FontGetGlyphIndex(fi, index, GLYPH_BOX);
                 LONG a = 0, b = 0, cw = g ? g->Advance : 0;
                 if (g && g->Width) {
                     a = g->Left;
@@ -845,7 +847,7 @@ BOOL NTAPI EngTextOut(SURFOBJ *pso, STROBJ *pstro, FONTOBJ *pfo, CLIPOBJ *pco,
       LONG px = pstro->rclBkGround.left;
       LONG base_y = pstro->rclBkGround.top + fi->Metrics.tmAscent;
       for (ULONG i = 0; i < pstro->cGlyphs; i++) {
-        const GLYPH *g = FontGetGlyph(fi, pstro->pwszOrg[i]);
+        const GLYPH *g = FontGetGlyph(fi, pstro->pwszOrg[i], GLYPH_PICTURE);
         if (!g) {
           continue;
         }
@@ -1514,7 +1516,7 @@ static ULONG fontobj_get_glyphs_impl(FONTOBJ *pfo, ULONG mode, ULONG count,
 
     UserEnter();
     FONT_INSTANCE *fi = fontobj_resolve_instance(&fo);
-    const GLYPH *g = fi ? FontGetGlyphIndex(fi, (USHORT)hg) : nullptr;
+    const GLYPH *g = fi ? FontGetGlyphIndex(fi, (USHORT)hg, GLYPH_PICTURE) : nullptr;
     ENG_GLYPHDATA gd;
     memset(&gd, 0, sizeof(gd));
     gd.hg = hg;

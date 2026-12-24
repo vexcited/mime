@@ -974,7 +974,7 @@ ULONG NTAPI NtGdiGetGlyphOutline(HDC hdc, WCHAR ch, UINT format, LPGLYPHMETRICS 
         m22 = c22;
     }
     USHORT index = (format & GGO_GLYPH_INDEX) ? ch : FontGlyphIndex(fi, ch);
-    const GLYPH *cached = FontGetGlyphIndex(fi, index);
+    const GLYPH *cached = FontGetGlyphIndex(fi, index, GLYPH_BOX);
     float sx = fi->ScaleX, sy = fi->ScaleY, shear = fi->SimItalic ? 0.2f : 0.0f;
     /* pixels before the matrix: x0 = X sx + shear Y sy, y0 = Y sy; then x' = x0 m11 + y0 m21, y' = x0 m12 + y0 m22. */
     GLYPH_XFORM t = {sx * m11, sx * m12, shear * sy * m11 + sy * m21, shear * sy * m12 + sy * m22};
@@ -1125,8 +1125,8 @@ ULONG NTAPI NtGdiGetGlyphOutline(HDC hdc, WCHAR ch, UINT format, LPGLYPHMETRICS 
                     memcpy(cov, bilevel, (SIZE_T)w * h);
                 } else if (counts) {
                     memcpy(cov, counts, (SIZE_T)w * h);
-                } else if (identity && cached && cached->Coverage && !cached->Gray && cached->Width == w &&
-                           cached->Height == h) {
+                } else if (identity && cached && FontGetGlyphIndex(fi, index, GLYPH_PICTURE)->Coverage &&
+                           !cached->Gray && cached->Width == w && cached->Height == h) {
                     memcpy(cov, cached->Coverage, (SIZE_T)w * h);
                 } else {
                     params.shift_x = 0;
@@ -2760,7 +2760,7 @@ UINT NTAPI NtGdiGetStringBitmapW(HDC hdc, LPWSTR user_str, UINT count,
 
   LONG total_w = 0;
   for (UINT i = 0; i < count; i++) {
-    const GLYPH *g = FontGetGlyph(fi, str[i]);
+    const GLYPH *g = FontGetGlyph(fi, str[i], GLYPH_BOX);
     if (g) {
       total_w += g->Advance > 0 ? g->Advance : (LONG)g->Width;
     }
@@ -2799,7 +2799,7 @@ UINT NTAPI NtGdiGetStringBitmapW(HDC hdc, LPWSTR user_str, UINT count,
   LONG pen_x = 0;
   LONG base_y = fi->Metrics.tmAscent;
   for (UINT i = 0; i < count; i++) {
-    const GLYPH *g = FontGetGlyph(fi, str[i]);
+    const GLYPH *g = FontGetGlyph(fi, str[i], GLYPH_PICTURE);
     if (!g) {
       continue;
     }

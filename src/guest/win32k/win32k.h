@@ -487,6 +487,13 @@ BOOLEAN AlphaBlendSurface(SURFACE *dst, const REGION *clip, const RECT *dst_rect
 
 /* fonts. */
 
+/* a glyph is made as far as a caller needs it, a picture at a large size takes long. */
+enum {
+    GLYPH_ADVANCE = 1,
+    GLYPH_BOX,
+    GLYPH_PICTURE,
+};
+
 typedef struct GLYPH {
     USHORT Index;
     SHORT Advance;   /* pixels. */
@@ -494,7 +501,7 @@ typedef struct GLYPH {
     SHORT Top;       /* bitmap offset from the baseline, negative is above. */
     USHORT Width;
     USHORT Height;
-    UCHAR Ready;     /* rendered. */
+    UCHAR Ready;     /* GLYPH_*, how much of it is set. */
     UCHAR Gray;      /* the coverage holds the gray levels of GDI, 0 to 15, not 0 to 255. */
     UCHAR *Coverage;
     /* ClearType levels from 0 to 6, three for each pixel from left to right, with a box of their own. */
@@ -559,8 +566,8 @@ typedef struct FONT_INSTANCE {
 
 void FontInitialize(void);
 FONT_INSTANCE *FontRealize(const LOGFONTW *lf, UINT dpi);
-const GLYPH *FontGetGlyph(FONT_INSTANCE *fi, ULONG codepoint);
-const GLYPH *FontGetGlyphIndex(FONT_INSTANCE *fi, USHORT index);
+const GLYPH *FontGetGlyph(FONT_INSTANCE *fi, ULONG codepoint, UCHAR need);
+const GLYPH *FontGetGlyphIndex(FONT_INSTANCE *fi, USHORT index, UCHAR need);
 USHORT FontGlyphIndex(FONT_INSTANCE *fi, ULONG codepoint); /* 0 for missing glyphs. */
 /* the glyph of a character in the font or in the font linked to it that has it, and the font it is in. */
 USHORT FontLinkedGlyph(FONT_INSTANCE *fi, ULONG codepoint, FONT_INSTANCE **owner);

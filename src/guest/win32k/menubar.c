@@ -547,7 +547,7 @@ void MenuBarPaint(WND *w, SURFACE *s, const REGION *clip, POINT origin)
         FrameDrawText(s, clip, fi, x, baseline, label, n, r.right, ColorToPixel(text));
         if (cues && underline >= 0 && (ULONG)underline < n) {
             LONG left = x + FontTextWidth(fi, label, (ULONG)underline, 0);
-            const GLYPH *g = FontGetGlyph(fi, label[underline]);
+            const GLYPH *g = FontGetGlyph(fi, label[underline], GLYPH_ADVANCE);
             LONG advance = g ? g->Advance : fi->Metrics.tmAveCharWidth;
             LONG thickness = W32Max(1, fi->UnderlineSize);
             RECT u = {left, baseline + fi->UnderlinePos, left + advance, baseline + fi->UnderlinePos + thickness};

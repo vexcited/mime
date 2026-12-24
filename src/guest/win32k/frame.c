@@ -941,7 +941,7 @@ void FrameDrawText(SURFACE *s, const REGION *clip, FONT_INSTANCE *fi, LONG x, LO
                    ULONG count, LONG max_right, ULONG pixel)
 {
     for (ULONG i = 0; i < count; i++) {
-        const GLYPH *g = FontGetGlyph(fi, text[i]);
+        const GLYPH *g = FontGetGlyph(fi, text[i], GLYPH_PICTURE);
         if (!g)
             continue;
         if (x + g->Advance > max_right)
@@ -963,7 +963,7 @@ static ULONG fit_title(FONT_INSTANCE *fi, PCWSTR text, ULONG count, LONG width, 
     ULONG n = 0;
     LONG used = 0;
     while (n < count && n + 3 < cap) {
-        const GLYPH *g = FontGetGlyph(fi, text[n]);
+        const GLYPH *g = FontGetGlyph(fi, text[n], GLYPH_ADVANCE);
         LONG adv = g ? g->Advance : 0;
         if (used + adv + dots > width)
             break;

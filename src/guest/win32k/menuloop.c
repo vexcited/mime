@@ -648,7 +648,7 @@ static void paint_level(LOOP *l, LEVEL *lv)
                 FrameDrawText(s, &text_clip, font, x, baseline, label, n, r.right, pixel);
             if (n && l->Cues && underline >= 0 && (ULONG)underline < n) {
                 LONG ux = x + FontTextWidth(font, label, (ULONG)underline, 0);
-                const GLYPH *g = FontGetGlyph(font, label[underline]);
+                const GLYPH *g = FontGetGlyph(font, label[underline], GLYPH_ADVANCE);
                 LONG advance = g ? g->Advance : font->Metrics.tmAveCharWidth;
                 RECT u = {ux, baseline + font->UnderlinePos, ux + advance,
                           baseline + font->UnderlinePos + W32Max(1, font->UnderlineSize)};
