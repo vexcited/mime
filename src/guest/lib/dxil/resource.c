@@ -1575,13 +1575,13 @@ static uint32_t structured_align(Compiler *c, const Handle *h, uint32_t offset_o
     return 4;
 }
 
-/* whether an integer is a multiple of four, as far as its last operations tell. */
-static int word_aligned(Compiler *c, uint32_t id, uint32_t depth)
+/* whether an integer is a multiple of a power of two up to 16. */
+static int multiple_of(Compiler *c, uint32_t id, uint32_t size, uint32_t depth)
 {
   if (dxil_is_undef(c, id))
     return 1;
   if (dxil_is_constant(c, id))
-    return !(dxil_constant(c, id, 1) & 3);
+    return !(dxil_constant(c, id, 1) & (size - 1));
   const DxValue *v = dx_value(&c->m, c->f, id);
   if (!depth || !v || v->kind != DV_INSTRUCTION)
     return 0;
@@ -1591,17 +1591,31 @@ static int word_aligned(Compiler *c, uint32_t id, uint32_t depth)
   uint32_t a = ins->ops[0], b = ins->ops[1];
   switch (ins->sub) {
     case DX_BIN_SHL:
-      return dxil_is_constant(c, b) && dxil_constant(c, b, 0) >= 2;
+      return dxil_is_constant(c, b) &&
+             dxil_constant(c, b, 0) >= (uint64_t)__builtin_ctz(size);
     case DX_BIN_ADD:
     case DX_BIN_SUB:
     case DX_BIN_OR:
-      return word_aligned(c, a, depth - 1) && word_aligned(c, b, depth - 1);
+      return multiple_of(c, a, size, depth - 1) &&
+             multiple_of(c, b, size, depth - 1);
     case DX_BIN_MUL:
     case DX_BIN_AND:
-      return word_aligned(c, a, depth - 1) || word_aligned(c, b, depth - 1);
+      return multiple_of(c, a, size, depth - 1) ||
+             multiple_of(c, b, size, depth - 1);
     default:
       return 0;
   }
+}
+
+/* what the place of an access is a multiple of within its buffer. */
+static uint32_t place_align(Compiler *c, const Handle *h, const DxInst *ins)
+{
+  if (h->r.kind == RK_STRUCTURED_BUFFER)
+    return structured_align(c, h, ins->ops[4]);
+  uint32_t size = 16;
+  while (size > 4 && !multiple_of(c, ins->ops[3], size, 8))
+    size /= 2;
+  return size;
 }
 
 /* the byte address of a view's words, which ignores the lowest bits as direct3d does. */
@@ -1610,7 +1624,7 @@ static uint32_t view_address(
 )
 {
   int structured = h->r.kind == RK_STRUCTURED_BUFFER;
-  if (word_aligned(c, ins->ops[structured ? 4 : 3], 8))
+  if (multiple_of(c, ins->ops[structured ? 4 : 3], 4, 8))
     return base;
   return spv_op2(&c->b, SpvOpBitwiseAnd, c->t_u32, base, dxil_uconst(c, ~3u));
 }
@@ -1620,6 +1634,67 @@ static uint32_t offset_by(Compiler *c, uint32_t base, uint32_t bytes)
   if (!bytes)
     return base;
   return spv_op2(&c->b, SpvOpIAdd, c->t_u32, base, dxil_uconst(c, bytes));
+}
+
+/*
+ * a byte address divided by a power of two it is a multiple of. shifts and
+ * offsets are taken apart instead of shifting back, which the driver cannot
+ * fold into the address it computes. 0 when it has no such parts.
+ */
+static uint32_t divided(
+  Compiler *c, uint32_t id, uint32_t shift, uint32_t depth
+)
+{
+  /* a constant may be an offset back. */
+  if (dxil_is_constant(c, id))
+    return dxil_uconst(
+      c, (uint32_t)((int32_t)dxil_constant(c, id, 0) >> shift)
+    );
+  const DxValue *v = dx_value(&c->m, c->f, id);
+  if (!depth || !v || v->kind != DV_INSTRUCTION)
+    return 0;
+  const DxInst *ins = &c->f->insts[v->inst];
+  if (ins->op != DI_BINOP)
+    return 0;
+
+  uint32_t a = ins->ops[0], b = ins->ops[1];
+  if (ins->sub == DX_BIN_SHL && dxil_is_constant(c, b)) {
+    uint32_t by = (uint32_t)dxil_constant(c, b, 0);
+    if (by < shift || by > 31)
+      return 0;
+    uint32_t x = dxil_value(c, a);
+    return by == shift ? x : spv_op2(
+      &c->b, SpvOpShiftLeftLogical, c->t_u32, x, dxil_uconst(c, by - shift)
+    );
+  }
+
+  if (ins->sub != DX_BIN_ADD && ins->sub != DX_BIN_OR)
+    return 0;
+  uint32_t x = divided(c, a, shift, depth - 1);
+  uint32_t y = x ? divided(c, b, shift, depth - 1) : 0;
+  SpvOp join = ins->sub == DX_BIN_OR ? SpvOpBitwiseOr : SpvOpIAdd;
+  return y ? spv_op2(&c->b, join, c->t_u32, x, y) : 0;
+}
+
+/* which array element of 8 or 16 bytes an access with that place_align starts at. */
+static uint32_t element_at(
+  Compiler *c, const Handle *h, const DxInst *ins, uint32_t base, uint32_t size
+)
+{
+  if (h->r.kind != RK_STRUCTURED_BUFFER) {
+    uint32_t shift = (uint32_t)__builtin_ctz(size);
+    uint32_t at = divided(c, ins->ops[3], shift, 8);
+    /* bits the address loses at its top do not count, flags may be there. */
+    return at ? spv_op2(
+      &c->b, SpvOpBitwiseAnd, c->t_u32, at, dxil_uconst(c, ~0u >> shift)
+    ) : spv_op2(
+      &c->b, SpvOpShiftRightLogical, c->t_u32, base, dxil_uconst(c, shift)
+    );
+  }
+  uint32_t each = h->r.stride / size, at = dxil_value(c, ins->ops[3]);
+  if (each != 1)
+    at = spv_op2(&c->b, SpvOpIMul, c->t_u32, at, dxil_uconst(c, each));
+  return offset_by(c, at, (uint32_t)dxil_constant(c, ins->ops[4], 0) / size);
 }
 
 static uint32_t word_to_member(Compiler *c, uint32_t wi, uint32_t type)
@@ -1650,7 +1725,7 @@ static int buffer_load(Compiler *c, const DxInst *ins, uint32_t op)
         return -1;
     uint32_t base = byte_address(c, h, ins->ops[3], ins->ops[4]);
     uint32_t mask = used_parts(c, ins);
-    uint32_t align = m.view ? structured_align(c, h, ins->ops[4]) : 4;
+    uint32_t align = m.view ? place_align(c, h, ins) : 4;
     if (op == 139) {
         mask &= (uint32_t)dxil_constant(c, ins->ops[5], 0xF) | 0x10;
         if (!m.view && ins->count > 6 && h->r.kind == RK_STRUCTURED_BUFFER && h->r.stride) {
@@ -1679,10 +1754,12 @@ static int buffer_load(Compiler *c, const DxInst *ins, uint32_t op)
         dxil_set_parts(c, ins->value, parts, 5);
         return 0;
     }
-    /* fast 128-bit vector load when 16-byte alignment is guaranteed and lane 3 is needed. */
-    if (!m.constants && !m.view && align >= 16 && (used4 & 0x8) && (used4 & 0x7) && type_bytes(c, dx0) == 4) {
+    /* a buffer at an address is only known to be aligned to a word, its elements may be whole rows still. */
+    uint32_t within = m.view || m.constants ? 4 : place_align(c, h, ins);
+    int halves = (used4 & 0x3) && (used4 & 0xC), pair_only = used4 == 0x3 || used4 == 0xC;
+    if (!m.constants && !m.view && within >= 16 && halves && type_bytes(c, dx0) == 4) {
         uint32_t v4 = c->t_uvec[4], in = 0;
-        uint32_t row = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, dxil_uconst(c, 4));
+        uint32_t row = element_at(c, h, ins, base, 16);
         if (m.size) {
             in = spv_op2(&c->b, SpvOpULessThan, c->t_bool, row,
                          spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, m.size, dxil_uconst(c, 4)));
@@ -1692,7 +1769,7 @@ static int buffer_load(Compiler *c, const DxInst *ins, uint32_t op)
         uint32_t w[3] = {ptr, dxil_uconst(c, 0), row};
         uint32_t elem =
             spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, v4), w, 3);
-        uint32_t l[3] = {elem, SpvMemoryAccessAlignedMask, 16};
+        uint32_t l[3] = {elem, SpvMemoryAccessAlignedMask, align};
         uint32_t v = spv_op(&c->b, SpvOpLoad, v4, l, 3);
         if (in)
             v = spv_op3(&c->b, SpvOpSelect, v4, in, v, spv_const_null(&c->b, v4));
@@ -1706,11 +1783,10 @@ static int buffer_load(Compiler *c, const DxInst *ins, uint32_t op)
         dxil_set_parts(c, ins->value, parts, 5);
         return 0;
     }
-    /* fast 64-bit vector load when 8-byte alignment is guaranteed for lanes 0..1 or 2..3. */
-    if (!m.constants && !m.view && align >= 8 && (used4 == 0x3 || used4 == 0xC) && type_bytes(c, dx0) == 4) {
+    if (!m.constants && !m.view && within >= 8 && pair_only && type_bytes(c, dx0) == 4) {
         uint32_t half = used4 == 0xC ? 1 : 0;
         uint32_t v2 = c->t_uvec[2], in = 0;
-        uint32_t pair = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, dxil_uconst(c, 3));
+        uint32_t pair = element_at(c, h, ins, base, 8);
         if (half)
             pair = spv_op2(&c->b, SpvOpIAdd, c->t_u32, pair, dxil_uconst(c, 1));
         if (m.size) {
@@ -1722,7 +1798,7 @@ static int buffer_load(Compiler *c, const DxInst *ins, uint32_t op)
         uint32_t w[3] = {ptr, dxil_uconst(c, 0), pair};
         uint32_t elem =
             spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, v2), w, 3);
-        uint32_t l[3] = {elem, SpvMemoryAccessAlignedMask, 8};
+        uint32_t l[3] = {elem, SpvMemoryAccessAlignedMask, align < 8 ? align : 8};
         uint32_t v = spv_op(&c->b, SpvOpLoad, v2, l, 3);
         if (in)
             v = spv_op3(&c->b, SpvOpSelect, v2, in, v, spv_const_null(&c->b, v2));
@@ -1787,7 +1863,7 @@ static int buffer_store(Compiler *c, const DxInst *ins, uint32_t op)
     if (memory_of(c, h, &m))
         return -1;
     uint32_t base = byte_address(c, h, ins->ops[3], ins->ops[4]);
-    uint32_t align = m.view ? structured_align(c, h, ins->ops[4]) : 4;
+    uint32_t align = m.view ? place_align(c, h, ins) : 4;
     if (!m.view && op == 140 && ins->count > 10 && h->r.kind == RK_STRUCTURED_BUFFER && h->r.stride) {
         uint32_t a = (uint32_t)dxil_constant(c, ins->ops[10], 4);
         if (a >= 16 && (h->r.stride & 15) == 0)
@@ -1807,8 +1883,8 @@ static int buffer_store(Compiler *c, const DxInst *ins, uint32_t op)
         view_store(c, &m, view_address(c, h, ins, base), align, words, count);
         return 0;
     }
-    /* fast 128-bit vector store when 16-byte alignment is guaranteed for 4 32-bit components. */
-    if (!m.view && align >= 16 && (mask & 0xF) == 0xF && v0 && type_bytes(c, v0->type) == 4) {
+    uint32_t within = m.view ? 4 : place_align(c, h, ins);
+    if (!m.view && within >= 16 && (mask & 0xF) == 0xF && v0 && type_bytes(c, v0->type) == 4) {
         uint32_t vals[4];
         for (uint32_t i = 0; i < 4; i++) {
             const DxValue *vi = dx_value(&c->m, c->f, ins->ops[5 + i]);
@@ -1822,7 +1898,7 @@ static int buffer_store(Compiler *c, const DxInst *ins, uint32_t op)
             vals[i] = val;
         }
         uint32_t v4 = c->t_uvec[4], merge = 0;
-        uint32_t row = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, dxil_uconst(c, 4));
+        uint32_t row = element_at(c, h, ins, base, 16);
         if (m.size) {
             uint32_t rows = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, m.size, dxil_uconst(c, 4));
             dxil_begin_if(c, spv_op2(&c->b, SpvOpULessThan, c->t_bool, row, rows), &merge);
@@ -1831,14 +1907,13 @@ static int buffer_store(Compiler *c, const DxInst *ins, uint32_t op)
         uint32_t w[3] = {ptr, dxil_uconst(c, 0), row};
         uint32_t elem =
             spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, v4), w, 3);
-        uint32_t st[4] = {elem, dxil_vector(c, c->t_u32, vals, 4), SpvMemoryAccessAlignedMask, 16};
+        uint32_t st[4] = {elem, dxil_vector(c, c->t_u32, vals, 4), SpvMemoryAccessAlignedMask, align};
         spv_op_void(&c->b, SpvOpStore, st, 4);
         if (merge)
             dxil_end_if(c, merge);
         return 0;
     }
-    /* fast 64-bit vector store when 8-byte alignment is guaranteed for 2 32-bit components. */
-    if (!m.view && align >= 8 && (mask & 0xF) == 0x3 && v0 && type_bytes(c, v0->type) == 4) {
+    if (!m.view && within >= 8 && (mask & 0xF) == 0x3 && v0 && type_bytes(c, v0->type) == 4) {
         uint32_t vals[2];
         for (uint32_t i = 0; i < 2; i++) {
             const DxValue *vi = dx_value(&c->m, c->f, ins->ops[5 + i]);
@@ -1852,7 +1927,7 @@ static int buffer_store(Compiler *c, const DxInst *ins, uint32_t op)
             vals[i] = val;
         }
         uint32_t v2 = c->t_uvec[2], merge = 0;
-        uint32_t pair = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, base, dxil_uconst(c, 3));
+        uint32_t pair = element_at(c, h, ins, base, 8);
         if (m.size) {
             uint32_t pairs = spv_op2(&c->b, SpvOpShiftRightLogical, c->t_u32, m.size, dxil_uconst(c, 3));
             dxil_begin_if(c, spv_op2(&c->b, SpvOpULessThan, c->t_bool, pair, pairs), &merge);
@@ -1861,7 +1936,7 @@ static int buffer_store(Compiler *c, const DxInst *ins, uint32_t op)
         uint32_t w[3] = {ptr, dxil_uconst(c, 0), pair};
         uint32_t elem =
             spv_op(&c->b, SpvOpAccessChain, spv_type_pointer(&c->b, SpvStorageClassPhysicalStorageBuffer, v2), w, 3);
-        uint32_t st[4] = {elem, dxil_vector(c, c->t_u32, vals, 2), SpvMemoryAccessAlignedMask, 8};
+        uint32_t st[4] = {elem, dxil_vector(c, c->t_u32, vals, 2), SpvMemoryAccessAlignedMask, align < 8 ? align : 8};
         spv_op_void(&c->b, SpvOpStore, st, 4);
         if (merge)
             dxil_end_if(c, merge);
@@ -1931,7 +2006,7 @@ static int buffer_vector(Compiler *c, const DxInst *ins, int store)
     uint32_t base = byte_address(c, h, ins->ops[3], ins->ops[4]), parts[4];
     uint32_t value = store ? dxil_value(c, ins->ops[5]) : 0, type = dxil_type(c, dx);
     uint32_t align_op = store ? 7 : 5;
-    uint32_t align = m.view ? structured_align(c, h, ins->ops[4]) : 4;
+    uint32_t align = m.view ? place_align(c, h, ins) : 4;
     if (!m.view && ins->count > align_op && h->r.kind == RK_STRUCTURED_BUFFER && h->r.stride) {
         uint32_t a = (uint32_t)dxil_constant(c, ins->ops[align_op], 4);
         if (a >= 16 && (h->r.stride & 15) == 0)
