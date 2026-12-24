@@ -7,6 +7,7 @@
 #include <linux/ethtool.h>
 #include <linux/sockios.h>
 #include <net/if.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -826,6 +827,62 @@ static bool pci_domain_remap(const PciDomainMapEntry *map, size_t count,
   return false;
 }
 
+#define CONFIG_READERS 8
+
+typedef char PciName[32];
+
+typedef struct ConfigReads {
+  MimePciHostFunction *functions;
+  const PciName *names;
+  uint32_t count;
+  uint32_t next;
+} ConfigReads;
+
+static void *read_functions(void *context)
+{
+  ConfigReads *reads = context;
+  uint32_t i;
+  while ((i = __atomic_fetch_add(&reads->next, 1, __ATOMIC_RELAXED)) <
+         reads->count) {
+    MimePciHostFunction *f = &reads->functions[i];
+    f->length = read_config(reads->names[i], f->config);
+    if (f->length < 64)
+      continue;
+    read_sizes(reads->names[i], f->sizes);
+    synthesize_host_caps(reads->names[i], f);
+  }
+  return nullptr;
+}
+
+/* A sleeping device takes 10 ms and more to wake for its read. */
+static void read_all_functions(MimePciCapture *capture, const PciName *names)
+{
+  ConfigReads reads = {
+    .functions = capture->functions,
+    .names = names,
+    .count = capture->count,
+  };
+  pthread_t readers[CONFIG_READERS];
+  uint32_t started = 0;
+  while (started < CONFIG_READERS && started + 1 < capture->count &&
+         pthread_create(&readers[started], nullptr, read_functions, &reads) ==
+           0)
+    started++;
+  read_functions(&reads);
+  while (started)
+    pthread_join(readers[--started], nullptr);
+
+  uint32_t kept = 0;
+  for (uint32_t i = 0; i < capture->count; i++) {
+    if (capture->functions[i].length < 64)
+      continue;
+    if (kept != i)
+      capture->functions[kept] = capture->functions[i];
+    kept++;
+  }
+  capture->count = kept;
+}
+
 bool mime_pci_capture(MimePciCapture **out, size_t *size)
 {
   DIR *dir = opendir(PCI_DEVICES);
@@ -837,6 +894,7 @@ bool mime_pci_capture(MimePciCapture **out, size_t *size)
   size_t ext_cap = 0;
   PciDomainMapEntry *dmap = nullptr;
   size_t dmap_count = 0;
+  PciName *names = nullptr;
   struct dirent *e;
 
   if (capture) {
@@ -911,12 +969,14 @@ bool mime_pci_capture(MimePciCapture **out, size_t *size)
       room = room ? room * 2 : 32;
       MimePciCapture *grown = realloc(
         capture, sizeof(*capture) + room * sizeof(MimePciHostFunction));
-      if (!grown) {
+      PciName *more = realloc(names, room * sizeof(*names));
+      capture = grown ? grown : capture;
+      names = more ? more : names;
+      if (!grown || !more) {
         free(capture);
         capture = nullptr;
         break;
       }
-      capture = grown;
     }
     MimePciHostFunction *f = &capture->functions[capture->count];
     memset(f, 0, sizeof(*f));
@@ -924,13 +984,12 @@ bool mime_pci_capture(MimePciCapture **out, size_t *size)
     f->bus = (uint8_t)bus;
     f->devfn = (uint8_t)devfn;
     f->parent = parent_of(e->d_name, domain);
-    f->length = read_config(e->d_name, f->config);
-    if (f->length < 64)
-      continue;
-    read_sizes(e->d_name, f->sizes);
-    synthesize_host_caps(e->d_name, f);
+    mime_strlcpy(names[capture->count], e->d_name, sizeof(names[0]));
     capture->count++;
   }
+  if (capture)
+    read_all_functions(capture, names);
+  free(names);
   free(dmap);
   if (dir)
     closedir(dir);
