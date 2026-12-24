@@ -1332,6 +1332,8 @@ void *D3dMultithreadInterface(D3dContext *context);
 BOOL D3dSetProtected(D3dContext *context, BOOL protect);
 /* records into the context's command buffer, ending rendering for transfers. */
 VkCommandBuffer D3dContextCommands(D3dContext *context, BOOL transfer);
+/* for transfers between buffers, which leave outstanding clears for the next pass. */
+VkCommandBuffer D3dContextBufferCommands(D3dContext *context);
 void D3dContextFlush(D3dContext *context);
 void D3dContextUnbindResource(D3dContext *context, D3dResource *resource);
 UINT64 D3dContextSubmit(D3dContext *context, const VkSemaphoreSubmitInfo *wait, const VkSemaphoreSubmitInfo *signal);

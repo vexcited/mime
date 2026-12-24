@@ -807,6 +807,14 @@ VkCommandBuffer D3dContextCommands(D3dContext *c, BOOL transfer)
     return c->cmd->buffer;
 }
 
+VkCommandBuffer D3dContextBufferCommands(D3dContext *c)
+{
+  begin_commands(c);
+  if (c->cmd)
+    end_rendering(c);
+  return D3dContextCommands(c, FALSE);
+}
+
 /* returns the serial the submission signals. */
 UINT64 D3dContextSubmit(D3dContext *c, const VkSemaphoreSubmitInfo *wait, const VkSemaphoreSubmitInfo *signal)
 {

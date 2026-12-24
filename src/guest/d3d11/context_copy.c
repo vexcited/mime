@@ -231,7 +231,7 @@ static void update_buffer(D3dContext *c, D3dResource *r, UINT offset, UINT size,
         return;
     }
     BOOL drawing = c->rendering;
-    VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
+    VkCommandBuffer cmd = D3dContextBufferCommands(c);
     if (!cmd)
         return;
     /* a driver may take longest over the smallest ones that follow each other. */
@@ -509,7 +509,7 @@ static void copy_buffer(D3dContext *c, D3dResource *dst, UINT x, D3dResource *sr
     if (right <= left || x >= dst->buf.size)
         return;
     UINT size = D3D_MIN(right - left, dst->buf.size - x);
-    VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
+    VkCommandBuffer cmd = D3dContextBufferCommands(c);
     if (!cmd)
         return;
     D3dContextSyncTransfer(c, cmd, src, dst, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
@@ -589,7 +589,7 @@ void D3dCtxCopyStructureCount(D3dContext *c, ID3D11Buffer *dst, UINT offset, ID3
     D3dView *v = D3dViewFrom(src, D3D_VIEW_UAV);
     if (!d || !v || !v->counter.block || offset + 4 > d->buf.size)
         return;
-    VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
+    VkCommandBuffer cmd = D3dContextBufferCommands(c);
     if (!cmd)
         return;
     D3dContextSyncTransfer(c, cmd, v->resource, d, ~0u, VK_PIPELINE_STAGE_2_COPY_BIT);
