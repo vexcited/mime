@@ -88,26 +88,36 @@ bool mime_ttf_cleartype_bitmap(const MimeTtfFont *font, const MimeAllocator *all
         mime_ttf_bitmap_free(alloc, &s);
         return false;
     }
-    static const int weight[5] = {4, 9, 10, 9, 4};
+    /* a level adds six samples of every row, so it is the difference of two running sums of the weighed rows. */
+    uint32_t *sums = mime_alloc(alloc, ((size_t)sw + 1) * sizeof(*sums));
+    if (!sums) {
+        mime_free(alloc, levels);
+        mime_ttf_bitmap_free(alloc, &s);
+        return false;
+    }
+    static const uint32_t weight[5] = {4, 9, 10, 9, 4};
+    uint8_t *to = levels;
     for (int py = py0; py < py1; py++) {
-        for (int k = 0; k < w * SUBPIXELS; k++) {
-            int stripe = px0 * SUBPIXELS + k;
-            int wx = 2 * stripe - 2 - s.x0;
-            int total = 0;
-            for (int r = 0; r < over_y; r++) {
-                int row = py * over_y + r - s.y0;
-                if (row < 0 || row >= sh)
-                    continue;
-                int level = 0;
-                for (int t = 0; t < 6; t++)
-                    if (wx + t >= 0 && wx + t < sw)
-                        level += s.data[(size_t)row * (size_t)sw + (size_t)(wx + t)];
-                total += over_y == 1 ? level : weight[r] * level;
-            }
-            levels[(size_t)(py - py0) * (size_t)w * SUBPIXELS + (size_t)k] =
-                (uint8_t)(over_y == 1 ? total : (total + 18) / 36);
+        __builtin_memset(sums, 0, ((size_t)sw + 1) * sizeof(*sums));
+        for (int r = 0; r < over_y; r++) {
+            int row = py * over_y + r - s.y0;
+            if (row < 0 || row >= sh)
+                continue;
+            const uint8_t *from = s.data + (size_t)row * (size_t)sw;
+            uint32_t scale = over_y == 1 ? 1 : weight[r];
+            for (int x = 0; x < sw; x++)
+                sums[x + 1] += scale * from[x];
+        }
+        for (int x = 0; x < sw; x++)
+            sums[x + 1] += sums[x];
+        int at = 2 * px0 * SUBPIXELS - 2 - s.x0;
+        for (int k = 0; k < w * SUBPIXELS; k++, at += 2) {
+            int lo = at < 0 ? 0 : at > sw ? sw : at, hi = at + 6 < 0 ? 0 : at + 6 > sw ? sw : at + 6;
+            uint32_t total = sums[hi] - sums[lo];
+            *to++ = (uint8_t)(over_y == 1 ? total : (total + 18) / 36);
         }
     }
+    mime_free(alloc, sums);
     mime_ttf_bitmap_free(alloc, &s);
     out->x0 = px0;
     out->y0 = py0;
