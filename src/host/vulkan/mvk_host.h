@@ -61,6 +61,7 @@ struct MvkConnection {
     bool gpl;          /* VK_EXT_graphics_pipeline_library with fast linking. */
     bool splits;       /* a pass takes commands and secondary command buffers. */
     bool merges_draws; /* VK_EXT_multi_draw, while no shader reads the draw index. */
+    bool merges_indirect; /* one indirect call may hold several draws. */
     struct MvkD12PipeCache *d12pipe; /* host-side DXIL stage cache and GPL library cache; see d12pipe.c. */
     pthread_mutex_t queue_lock; /* the queues, which the presenting thread submits to as well. */
     uint32_t queue_count;

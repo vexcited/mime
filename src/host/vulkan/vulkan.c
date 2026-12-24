@@ -1677,6 +1677,19 @@ static const char *present_extension(const HostInstance *hi,
   return nullptr;
 }
 
+static bool enables_multi_indirect(const VkDeviceCreateInfo *info)
+{
+  if (info->pEnabledFeatures)
+    return info->pEnabledFeatures->multiDrawIndirect;
+
+  for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
+    if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+      return ((const VkPhysicalDeviceFeatures2 *)s)->features.multiDrawIndirect;
+  }
+
+  return false;
+}
+
 /*
  * creates the requested device and binds queue ids from d. spare device requests have zero ids, so they bind
  * nothing.
@@ -2006,6 +2019,7 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
             c->splits = splits.maintenance7;
             c->merges_draws = multi.multiDraw && c->fn.vkCmdDrawMultiEXT &&
                               c->fn.vkCmdDrawMultiIndexedEXT;
+            c->merges_indirect = enables_multi_indirect(&info);
             c->present_fences = maintenance.swapchainMaintenance1;
             mvk_budget_hook(c, &info);
             if (c->host_import && c->fn.vkCreateBuffer && import_device_add(c->device, c->fn.vkCreateBuffer))
@@ -2286,6 +2300,7 @@ static void device_adopt(MvkConnection *c, MvkDecoder *d, uint64_t id, MvkConnec
     c->gpl = s->gpl;
     c->splits = s->splits;
     c->merges_draws = s->merges_draws;
+    c->merges_indirect = s->merges_indirect;
     c->host_import = s->host_import;
     c->vram_maps = s->vram_maps;
     c->import_alignment = s->import_alignment;
@@ -5425,6 +5440,53 @@ static inline bool repeats(const MvkStreamCommand *h, const uint8_t *p,
 }
 
 /*
+ * Indirect draws with nothing between them, from the one at p on, as one call
+ * when their arguments lie at even steps. Returns p when the first one needs
+ * more.
+ */
+static MVK_NOINLINE const uint8_t *replay_indirect(
+  MvkConnection *c, VkCommandBuffer buffer, const uint8_t *p,
+  const uint8_t *end)
+{
+  struct {
+    MvkStreamCommand h;
+    uint64_t buffer, offset;
+    uint32_t count, stride;
+  } first, r;
+  const uint64_t *c0 = __atomic_load_n(&c->handle_chunk0, __ATOMIC_ACQUIRE);
+  uint64_t args;
+  memcpy(&first, p, sizeof(first.h));
+  if (first.h.size != sizeof(first))
+    return p;
+  memcpy(&first, p, sizeof(first));
+  bool indexed = first.h.op == MVK_OP_vkCmdDrawIndexedIndirect;
+  PFN_vkCmdDrawIndirect draw =
+    indexed ? c->fn.vkCmdDrawIndexedIndirect : c->fn.vkCmdDrawIndirect;
+  if (!draw || !peek_handle(c0, first.buffer, &args))
+    return p;
+
+  p += sizeof(first);
+  uint64_t least = indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                           : sizeof(VkDrawIndirectCommand);
+  uint64_t last = first.offset;
+  bool merges = first.count == 1 && c->merges_draws && c->merges_indirect;
+  while (merges && repeats(&first.h, p, end) && first.count < 0xffff) {
+    memcpy(&r, p, sizeof(r));
+    uint64_t step = r.offset - last;
+    if (r.buffer != first.buffer || r.count != 1 || step < least ||
+        step > 256 || (step & 3) || (first.count > 1 && step != first.stride))
+      break;
+    first.stride = (uint32_t)step;
+    first.count++;
+    last = r.offset;
+    p += sizeof(r);
+  }
+
+  draw(buffer, (VkBuffer)args, first.offset, first.count, first.stride);
+  return p;
+}
+
+/*
  * Records the driver can take straight from the stream, while no pipeline is
  * missing. Stops at the first one that needs more and returns its place. This
  * runs three or more times a draw, so what it keeps fits in the registers a
@@ -5478,6 +5540,12 @@ static MVK_NOINLINE __attribute__((aligned(64))) const uint8_t *replay_common(
       fn->vkCmdDraw(buffer, w[0], w[1], w[2], w[3]);
       break;
     }
+    case MVK_OP_vkCmdDrawIndirect:
+    case MVK_OP_vkCmdDrawIndexedIndirect:
+      next = replay_indirect(c, buffer, p, end);
+      if (RARE(next == p))
+        return p;
+      break;
     case MVK_OP_vkCmdDispatch: {
       uint32_t w[4];
       if (RARE(h.size != RECORD_SIZE(w)))
