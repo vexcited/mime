@@ -1092,6 +1092,8 @@ typedef struct D3dStageState {
     UINT cb_first[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
     UINT cb_count[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
     D3dView *srv[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+    /* every slot from here on is empty. */
+    UINT srv_high;
     D3dSamplerState *sampler[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
     /* compute unordered access views. */
     D3dView *uav[D3D11_1_UAV_SLOT_COUNT];

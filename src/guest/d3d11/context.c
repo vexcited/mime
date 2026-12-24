@@ -111,6 +111,13 @@ static void ref_view(D3dContext *c, D3dView **slot, D3dView *v)
     *slot = v;
 }
 
+static void update_srv_high(D3dStageState *s, UINT high)
+{
+  while (high && !s->srv[high - 1])
+    high--;
+  s->srv_high = high;
+}
+
 static void update_vb_high(D3dContext *c, UINT high)
 {
     while (high && !c->vb[high - 1])
@@ -844,13 +851,15 @@ static void unbind_inputs(D3dContext *c, D3dResource *r)
 {
     if (!r)
         return;
-    for (UINT s = 0; s < D3D_STAGES; s++)
-        for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
+    for (UINT s = 0; s < D3D_STAGES; s++) {
+        update_srv_high(&c->stages[s], c->stages[s].srv_high);
+        for (UINT i = 0; i < c->stages[s].srv_high; i++)
             if (c->stages[s].srv[i] && c->stages[s].srv[i]->resource == r) {
                 ref_view(c, &c->stages[s].srv[i], nullptr);
                 c->stages[s].table_valid = FALSE;
                 c->draw_hazards_clean = FALSE;
             }
+    }
     if (r->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
         return;
     for (UINT s = 0; s < D3D_STAGES; s++)
@@ -961,6 +970,7 @@ static void set_shader_resources(D3dContext *c, D3dStage stage, UINT slot, UINT 
     }
     if (!changed)
         return;
+    s->srv_high = D3D_MAX(s->srv_high, slot + count);
     s->table_valid = FALSE;
     c->stages_fresh |= 1u << stage;
 }
@@ -3436,6 +3446,7 @@ static void clear_state(D3dContext *c)
             ref_resource(&st->cb[i], nullptr);
         for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
             ref_view(c, &st->srv[i], nullptr);
+        st->srv_high = 0;
         for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; i++)
             ref_D3dSamplerState(c, &st->sampler[i], nullptr);
         for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
