@@ -371,7 +371,35 @@ static inline ULONG table_index(ULONG_PTR va, int level)
     return (ULONG)((va >> (39 - 9 * level)) & 0x1FF);
 }
 
-ULONG64 *MiWalk(ULONG64 *root, ULONG_PTR va, BOOLEAN create, int level)
+/*
+ * a large page of a process keeps the table of its small pages, which stays
+ * true. whoever may change one of them puts the table back first. that needs no
+ * flush, every address still translates the same.
+ */
+ULONG64 MiLargePageTable(ULONG64 *entry, ULONG64 e, BOOLEAN split)
+{
+  while (e & MM_PTE_LARGE) {
+    ULONG64 pa = e & MM_PTE_ADDR_MASK;
+    ULONG64 frame = __atomic_load_n(&MiGetPfn(pa)->PteFrame, __ATOMIC_ACQUIRE);
+    ULONG64 table = (frame << PAGE_SHIFT) | MM_PTE_VALID | MM_PTE_RW |
+                    MM_PTE_ACCESSED | MM_PTE_USER;
+    if (split) {
+      if (__atomic_compare_exchange_n(entry, &e, table, FALSE,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return table;
+    }
+    else {
+      ULONG64 now = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
+      if (now == e)
+        return table;
+      e = now;
+    }
+  }
+  return e;
+}
+
+static ULONG64 *walk(ULONG64 *root, ULONG_PTR va, BOOLEAN create, int level,
+                     BOOLEAN split)
 {
   ULONG64 *table = root;
   ULONG64 table_pa = HalPhysicalOf(root);
@@ -388,13 +416,38 @@ ULONG64 *MiWalk(ULONG64 *root, ULONG_PTR va, BOOLEAN create, int level)
       if (!e)
         return nullptr;
     }
-    if (!MI_PTE_IS_TABLE(e, l))
-      return nullptr;
+    if (!MI_PTE_IS_TABLE(e, l)) {
+      if (!user || l != 2)
+        return nullptr;
+      e = MiLargePageTable(entry, e, split);
+    }
     table_pa = e & MM_PTE_ADDR_MASK;
     table = (ULONG64 *)HalPhysmap(table_pa);
   }
 
   return &table[table_index(va, level)];
+}
+
+ULONG64 *MiWalk(ULONG64 *root, ULONG_PTR va, BOOLEAN create, int level)
+{
+  return walk(root, va, create, level, TRUE);
+}
+
+ULONG64 *MiFindPte(ULONG64 *root, ULONG_PTR va)
+{
+  return walk(root, va, FALSE, 3, FALSE);
+}
+
+/* the small pages at va already map one run from pa with these attributes. */
+void MiMakeLargePage(ULONG64 *root, ULONG_PTR va, ULONG64 pa, ULONG64 attrs)
+{
+  ULONG64 *entry = walk(root, va, FALSE, 2, FALSE);
+  ULONG64 e = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
+  if (MiGetPfn(pa)->PteFrame != (e & MM_PTE_ADDR_MASK) >> PAGE_SHIFT)
+    return;
+  __atomic_compare_exchange_n(entry, &e,
+                              pa | attrs | MM_PTE_LARGE | MM_PTE_VALID, FALSE,
+                              __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
 static void flush_local_all(BOOLEAN global)
@@ -610,7 +663,7 @@ void KiSettleTlbFlush(void)
 
 ULONG64 MiReadPte(ULONG64 *root, ULONG_PTR va)
 {
-    ULONG64 *pte = MiWalk(root, va, FALSE, 3);
+    ULONG64 *pte = MiFindPte(root, va);
     return pte ? *pte : 0;
 }
 

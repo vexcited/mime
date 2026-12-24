@@ -655,6 +655,7 @@ typedef struct {
     ULONG64 *root;
     ULONG_PTR va;
     ULONG_PTR end;
+    BOOLEAN read; /* the entries are only read, large pages stay whole. */
 } PTE_CURSOR;
 
 /*
@@ -678,6 +679,10 @@ static ULONG64 *cursor_next(PTE_CURSOR *c, ULONG_PTR *va_out, SIZE_T *count)
         }
         table = HalPhysmap(e & MM_PTE_ADDR_MASK);
         e = table[pt_index(va, 2)];
+#ifdef __x86_64__
+        if (e & MM_PTE_VALID)
+            e = MiLargePageTable(&table[pt_index(va, 2)], e, !c->read);
+#endif
         if (!(e & MM_PTE_VALID) || !MI_PTE_IS_TABLE(e, 2)) {
             va = (va + MM_TABLE_SPAN) & ~(MM_TABLE_SPAN - 1);
             continue;
@@ -706,7 +711,7 @@ static BOOLEAN ensure_tables(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end
 /* counts private and section pages alike. */
 static SIZE_T count_committed(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
 {
-    PTE_CURSOR c = {as->Root, start, end};
+    PTE_CURSOR c = {as->Root, start, end, TRUE};
     SIZE_T committed = 0, count;
     ULONG_PTR va;
     for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));)
@@ -721,7 +726,7 @@ static SIZE_T count_committed(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR en
  */
 static SIZE_T count_view_commit(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
 {
-    PTE_CURSOR c = {as->Root, start, end};
+    PTE_CURSOR c = {as->Root, start, end, TRUE};
     SIZE_T charged = 0, count;
     ULONG_PTR va;
     for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));)
@@ -861,6 +866,10 @@ static void free_tables(ULONG64 *table, int level)
     /* the kernel half of an x64 root belongs to every process. */
     for (int i = 0; i < (level ? 512 : MI_USER_ROOT_ENTRIES); i++) {
         ULONG64 e = table[i];
+#ifdef __x86_64__
+        if (level == 2 && (e & MM_PTE_VALID))
+            e = MiLargePageTable(&table[i], e, FALSE);
+#endif
         if (!(e & MM_PTE_VALID) || !MI_PTE_IS_TABLE(e, level))
             continue;
         ULONG64 *child = HalPhysmap(e & MM_PTE_ADDR_MASK);
@@ -1927,7 +1936,7 @@ static BOOLEAN query_region(PMMADDRESS_SPACE as, ULONG_PTR va, PMEMORY_BASIC_INF
     ULONG prot = committed ? MiPteToProtect(pte) : 0;
     ULONG_PTR end = va + PAGE_SIZE, limit = vad->EndVa;
     /* the region extends while pages match the first one's state and protection. */
-    PTE_CURSOR c = {as->Root, end, limit};
+    PTE_CURSOR c = {as->Root, end, limit, TRUE};
     SIZE_T count;
     ULONG_PTR run_va;
     BOOLEAN stopped = FALSE;
@@ -2049,7 +2058,7 @@ static BOOLEAN demand_zero(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page, ULON
         return FALSE;
     /* a touch right where a recent window ended continues a sequential stream. */
     ULONG stream = (ULONG)-1;
-    for (ULONG i = 0; i < 8; i++)
+    for (ULONG i = 0; i < MM_FAULT_STREAMS; i++)
         if (as->LastFaultEnd[i] && page >= as->LastFaultEnd[i] && page < as->LastFaultEnd[i] + FAULT_WINDOW)
             stream = i;
     ULONG_PTR size = stream != (ULONG)-1 ? FAULT_WINDOW_SEQUENTIAL : FAULT_WINDOW;
@@ -2070,7 +2079,7 @@ static BOOLEAN demand_zero(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page, ULON
             break;
     }
     if (stream == (ULONG)-1)
-        stream = as->NextFaultStream++ & 7;
+        stream = as->NextFaultStream++ % MM_FAULT_STREAMS;
     as->LastFaultEnd[stream] = end;
     KiDataSyncBarrier();
     KiInstructionBarrier();
@@ -2180,6 +2189,69 @@ static BOOLEAN fast_section_fault(
     return TRUE;
 }
 
+static void count_mapped(PMMADDRESS_SPACE as, ULONG mapped)
+{
+  __atomic_add_fetch(&as->PageFaults, 1, __ATOMIC_RELAXED);
+  if (!mapped)
+    return;
+  MiAddResident(mapped);
+  SIZE_T now =
+    __atomic_add_fetch(&as->CommittedPages, mapped, __ATOMIC_RELAXED);
+  SIZE_T peak = __atomic_load_n(&as->PeakCommittedPages, __ATOMIC_RELAXED);
+  while (now > peak &&
+         !__atomic_compare_exchange_n(&as->PeakCommittedPages, &peak, now,
+                                      FALSE, __ATOMIC_RELAXED,
+                                      __ATOMIC_RELAXED))
+    ;
+}
+
+#ifdef __x86_64__
+/*
+ * a sequential stream gets a 2 MiB range that nobody touched yet as one large
+ * page. the table of its small pages is filled in first, see MiLargePageTable.
+ */
+static BOOLEAN large_fault(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page,
+                           ULONG64 *pte, ULONG64 v, BOOLEAN write)
+{
+  const ULONG pages = MM_TABLE_SPAN >> PAGE_SHIFT;
+  ULONG_PTR start = page & ~(MM_TABLE_SPAN - 1);
+  if (vad->Type != MiVadPrivate || (vad->Flags & MM_VAD_WRITE_WATCH) ||
+      v != sw_pte(PAGE_READWRITE) || start < vad->StartVa ||
+      vad->EndVa - start < MM_TABLE_SPAN)
+    return FALSE;
+
+  ULONG64 *first = pte - ((page - start) >> PAGE_SHIFT);
+  for (ULONG i = 0; i < pages; i++) {
+    if (__atomic_load_n(&first[i], __ATOMIC_RELAXED) != v)
+      return FALSE;
+  }
+
+  ULONG64 pa = MmTryAllocateLargePage(write);
+  if (!pa)
+    return FALSE;
+
+  ULONG64 attrs = MiProtectToPte(PAGE_READWRITE, TRUE);
+  ULONG mapped = 0;
+  for (ULONG i = 0; i < pages; i++) {
+    ULONG64 expected = v;
+    ULONG64 small = pa + ((ULONG64)i << PAGE_SHIFT);
+    if (__atomic_compare_exchange_n(&first[i], &expected,
+                                    small | attrs | MM_PTE_VALID, FALSE,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      MiRecordLeafPfn(small, start + ((ULONG_PTR)i << PAGE_SHIFT), &first[i]);
+      mapped++;
+    }
+    else {
+      MmFreeZeroedPagesQuiet(&small, 1);
+    }
+  }
+  if (mapped == pages)
+    MiMakeLargePage(as->Root, start, pa, attrs);
+  count_mapped(as, mapped);
+  return TRUE;
+}
+#endif
+
 /*
  * demand zero fault of a committed private page, without the kernel lock. it runs with interrupts off
  * from the start of the trap, as a reader of the address space gate: the lock holder sets the writer
@@ -2193,7 +2265,7 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
     PMMVAD vad = MiFindVad(as, page);
     if (!vad || (vad->Flags & MM_VAD_PLACEHOLDER))
         return FALSE;
-    ULONG64 *pte = MiWalk(as->Root, page, FALSE, 3);
+    ULONG64 *pte = MiFindPte(as->Root, page);
     if (!pte)
         return FALSE;
     ULONG64 v = __atomic_load_n(pte, __ATOMIC_RELAXED);
@@ -2244,11 +2316,17 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
 
     BOOLEAN watch = (vad->Flags & MM_VAD_WRITE_WATCH) != 0;
     ULONG stream = (ULONG)-1;
-    for (ULONG i = 0; i < 8; i++) {
+    for (ULONG i = 0; i < MM_FAULT_STREAMS; i++) {
         ULONG_PTR end = as->LastFaultEnd[i];
         if (end && page >= end && page < end + FAULT_WINDOW)
             stream = i;
     }
+#ifdef __x86_64__
+    if (stream != (ULONG)-1 && large_fault(as, vad, page, pte, v, write)) {
+        as->LastFaultEnd[stream] = (page & ~(MM_TABLE_SPAN - 1)) + MM_TABLE_SPAN;
+        return TRUE;
+    }
+#endif
     ULONG_PTR size = stream != (ULONG)-1 ? FAULT_WINDOW_SEQUENTIAL : FAULT_WINDOW;
     ULONG_PTR start = page & ~(size - 1), end = start + size;
     if (start < vad->StartVa)
@@ -2302,17 +2380,9 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
     if (unused)
         MmFreeZeroedPagesQuiet(spare, unused);
 
-    if (mapped) {
-        MiAddResident(mapped);
-        SIZE_T now = __atomic_add_fetch(&as->CommittedPages, mapped, __ATOMIC_RELAXED);
-        SIZE_T peak = __atomic_load_n(&as->PeakCommittedPages, __ATOMIC_RELAXED);
-        while (now > peak && !__atomic_compare_exchange_n(&as->PeakCommittedPages, &peak, now, FALSE,
-                                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-            ;
-    }
-    __atomic_add_fetch(&as->PageFaults, 1, __ATOMIC_RELAXED);
+    count_mapped(as, mapped);
     if (stream == (ULONG)-1)
-        stream = __atomic_fetch_add(&as->NextFaultStream, 1, __ATOMIC_RELAXED) & 7;
+        stream = __atomic_fetch_add(&as->NextFaultStream, 1, __ATOMIC_RELAXED) % MM_FAULT_STREAMS;
     as->LastFaultEnd[stream] = end;
     return TRUE;
 }
@@ -2476,7 +2546,7 @@ static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCE
     BOOLEAN handled = FALSE, grow = FALSE;
     as->PageFaults++;
     PMMVAD vad = MiFindVad(as, page);
-    ULONG64 *pte = vad && !(vad->Flags & MM_VAD_PLACEHOLDER) ? MiWalk(as->Root, page, FALSE, 3) : nullptr;
+    ULONG64 *pte = vad && !(vad->Flags & MM_VAD_PLACEHOLDER) ? MiFindPte(as->Root, page) : nullptr;
     if (pte) {
         ULONG64 v = *pte;
         ULONG sw_protect = (ULONG)((v & MM_SWPTE_PROT_MASK) >> MM_SWPTE_PROT_SHIFT);
@@ -3277,7 +3347,7 @@ static SIZE_T gather_working_set(PMMADDRESS_SPACE as, ULONG_PTR *resume, ULONG_P
         PMMVAD vad = as->Vads[i];
         if (vad->Flags & (MM_VAD_PLACEHOLDER | MM_VAD_SHADOW_BACKING))
             continue;
-        PTE_CURSOR c = {as->Root, vad->StartVa > *resume ? vad->StartVa : *resume, vad->EndVa};
+        PTE_CURSOR c = {as->Root, vad->StartVa > *resume ? vad->StartVa : *resume, vad->EndVa, TRUE};
         SIZE_T count;
         ULONG_PTR va;
         for (ULONG64 *pte; (pte = cursor_next(&c, &va, &count));)
@@ -3568,7 +3638,7 @@ static NTSTATUS query_physical_contiguity(PEPROCESS process, PVOID info,
     BOOLEAN non_resident = FALSE;
     BOOLEAN non_contig = FALSE;
     ULONG64 expected_pfn = ~0ull;
-    PTE_CURSOR c = {as->Root, va, va + unit};
+    PTE_CURSOR c = {as->Root, va, va + unit, TRUE};
     SIZE_T checked = 0;
     SIZE_T chunk = 0;
     ULONG_PTR cva = 0;

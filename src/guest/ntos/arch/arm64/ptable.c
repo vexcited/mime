@@ -135,6 +135,11 @@ void MiFlushTlbAll(void)
     KiInstructionBarrier();
 }
 
+ULONG64 *MiFindPte(ULONG64 *root, ULONG_PTR va)
+{
+  return MiWalk(root, va, FALSE, 3);
+}
+
 ULONG64 MiReadPte(ULONG64 *root, ULONG_PTR va)
 {
     ULONG64 *pte = MiWalk(root, va, FALSE, 3);

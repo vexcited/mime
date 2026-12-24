@@ -675,6 +675,43 @@ ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages, BOOLEAN write)
     return got;
 }
 
+#ifdef __x86_64__
+/* a zeroed 2 MiB run, or 0 without looking further when none is to spare. */
+ULONG64 MmTryAllocateLargePage(BOOLEAN write)
+{
+  const ULONG order = 9;
+  const SIZE_T bytes = PAGE_SIZE << order;
+  if (MmGetAvailablePages() <= MmGetTotalPages() / 16 ||
+      __atomic_load_n(&HalSharedPage->memory_pressure, __ATOMIC_ACQUIRE) !=
+        MIME_MEMORY_NORMAL)
+    return 0;
+
+  ULONG64 index;
+  BOOLEAN zeroed;
+  grant((((1ull << order) - 1) >> g_block_order) + 1);
+  ULONG64 state = pfn_lock();
+  BOOLEAN got = alloc_block(order, 1ull << order, &index, &zeroed);
+  if (got)
+    g_free_pages -= 1ull << order;
+  pfn_unlock(state);
+  if (!got)
+    return 0;
+
+  mark_allocated(index, 1ull << order);
+  ULONG64 pa = index_to_pa(index);
+  if (!zeroed) {
+    for (SIZE_T offset = 0; offset < bytes; offset += PAGE_SIZE)
+      zero_page_nosfence((PUCHAR)HalPhysmap(pa) + offset);
+    __asm__ volatile("sfence" ::: "memory");
+  }
+  else if (write) {
+    HalHypercall(MIME_HC_MEM_ADVISE, pa, bytes, MIME_MEM_BULK_WRITE, 0, 0, 0,
+                 nullptr);
+  }
+  return pa;
+}
+#endif
+
 /* never triggers a discard pass, for paths that run without the kernel lock. */
 static void free_pages(const ULONG64 *pages, ULONG count, BOOLEAN zero)
 {

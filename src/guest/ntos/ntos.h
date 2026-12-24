@@ -1355,6 +1355,8 @@ typedef struct _MMVAD_SPAN {
     ULONG_PTR End;
 } MMVAD_SPAN;
 
+#define MM_FAULT_STREAMS 32
+
 /*
  * vads sorted by address in two parallel arrays: lookup is a binary search and free space search scans
  * a dense array of ranges. inserting moves the tail, which is cheap even for the thousands of vads a
@@ -1386,7 +1388,7 @@ typedef struct _MMADDRESS_SPACE {
     /* the reservations the peb and the tebs sit in, see MiAllocatePebOrTeb. */
     struct _MI_TEB_REGION *TebRegions;
     FAST_MUTEX TebLock;
-    ULONG_PTR LastFaultEnd[8]; /* ends of recent demand zero windows, to spot sequential touching by several threads. */
+    ULONG_PTR LastFaultEnd[MM_FAULT_STREAMS]; /* ends of recent demand zero windows, to spot sequential touching by several threads. */
     ULONG NextFaultStream;
     /* counts lock-free faults in progress. the Lock holder sets the writer bit and waits for them to leave. */
     volatile ULONG FaultGate;
@@ -1635,6 +1637,7 @@ void MmFreePagesQuiet(const ULONG64 *pages, ULONG count);
 void MmFreeZeroedPagesQuiet(const ULONG64 *pages, ULONG count);
 #define MM_BATCH_PAGES 128
 ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages, BOOLEAN write);
+ULONG64 MmTryAllocateLargePage(BOOLEAN write);
 ULONG64 MmAllocateContiguous(SIZE_T pages); /* zeroed run. */
 void MmFreeContiguous(ULONG64 pa, SIZE_T pages);
 PVOID MiAllocateContiguousMemory(SIZE_T size, PHYSICAL_ADDRESS lowest,
@@ -1675,6 +1678,9 @@ void MiSetHypervisorSharedPage(ULONG64 pa); /* the page every new address space 
 ULONG_PTR MmHypervisorSharedPageVa(void);   /* where user mode sees it, 0 when the kernel made none. */
 
 ULONG64 *MiWalk(ULONG64 *root, ULONG_PTR va, BOOLEAN create, int level);
+ULONG64 *MiFindPte(ULONG64 *root, ULONG_PTR va); /* only to be read. */
+ULONG64 MiLargePageTable(ULONG64 *entry, ULONG64 e, BOOLEAN split);
+void MiMakeLargePage(ULONG64 *root, ULONG_PTR va, ULONG64 pa, ULONG64 attrs);
 BOOLEAN MiMapPage(ULONG64 *root, ULONG_PTR va, ULONG64 pa, ULONG64 attrs);
 BOOLEAN MiMapPageView(ULONG64 *root, ULONG_PTR va, ULONG64 pa, ULONG64 attrs);
 ULONG64 MiUnmapPage(ULONG64 *root, ULONG_PTR va, USHORT asid);
