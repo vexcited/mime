@@ -2064,9 +2064,26 @@ static int varying_op(uint64_t op)
   }
 }
 
+/* the operations that read a resource. */
+static int fetch_op(uint64_t op)
+{
+  switch (op) {
+    case 58:  /* cbufferLoad */
+    case 59:  /* cbufferLoadLegacy */
+    case 66:  /* textureLoad */
+    case 68:  /* bufferLoad */
+    case 139: /* rawBufferLoad */
+    case 303: /* rawBufferVectorLoad */
+      return 1;
+    default:
+      return op >= 60 && op <= 64;
+  }
+}
+
 /*
  * whether threads run together may hold different values of what an index is computed from. only its speed depends
- * on the answer, so branches are not followed and the search ends after a few values.
+ * on the answer, so branches are not followed and the search ends after a few values. what a resource holds is
+ * mostly the number of an object or a material, the same for threads run together.
  */
 static int varies(Compiler *c, uint32_t id, uint32_t *budget)
 {
@@ -2093,7 +2110,8 @@ static int varies(Compiler *c, uint32_t id, uint32_t *budget)
     case DI_CALL:
       if (count < 2 || varying_op(dxil_constant(c, ins->ops[1], 0)))
         return 1;
-      if (wave_op(dxil_constant(c, ins->ops[1], 0)))
+      if (wave_op(dxil_constant(c, ins->ops[1], 0)) ||
+          fetch_op(dxil_constant(c, ins->ops[1], 0)))
         return 0;
       first = 2;
       break;

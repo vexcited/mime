@@ -149,7 +149,7 @@ typedef struct Compiler {
      */
     uint8_t varying[MAX_TEMPS];
     uint8_t varying_arrays[256];
-    int varies;
+    int varies, fetches;
 
     /* built-in variables made at first use, inputs and outputs apart. */
     uint32_t builtins[2][64];
@@ -1284,8 +1284,8 @@ static void store(Compiler *c, const DxbcInstruction *ins, const DxbcOperand *op
         return;
     if (op->type == OPERAND_TEMP) {
         uint8_t *varying = &c->varying[op->index[0].immediate];
-        *varying = (uint8_t)(c->varies ? *varying | mask : *varying & ~mask);
-    } else if (op->type == OPERAND_INDEXABLE_TEMP && c->varies)
+        *varying = (uint8_t)(c->varies && !c->fetches ? *varying | mask : *varying & ~mask);
+    } else if (op->type == OPERAND_INDEXABLE_TEMP && c->varies && !c->fetches)
         c->varying_arrays[op->index[0].immediate & 255] = 1;
     value = bitcast(c, value, k, K_FLOAT, n);
     uint32_t fptr = spv_type_pointer(&c->b, SpvStorageClassPrivate, c->t_f32);
@@ -4256,9 +4256,25 @@ static int feedback(Compiler *c, const DxbcInstruction *ins, uint32_t at)
     return result;
 }
 
+/* whether an instruction gives what a resource holds, see fetch_op of dxil. */
+static int fetches(uint32_t opcode)
+{
+  switch (opcode) {
+    case OP_LD:
+    case OP_LD_MS:
+    case OP_LD_UAV_TYPED:
+    case OP_LD_RAW:
+    case OP_LD_STRUCTURED:
+      return 1;
+    default:
+      return opcode >= OP_SAMPLE && opcode <= OP_SAMPLE_B;
+  }
+}
+
 static int instruction(Compiler *c, const DxbcInstruction *ins, uint32_t at)
 {
     c->varies = 0;
+    c->fetches = fetches(ins->opcode);
     switch (ins->opcode) {
     case OP_ADD:
         alu2(c, ins, SpvOpFAdd, K_FLOAT);
