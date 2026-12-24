@@ -385,13 +385,32 @@ static BOOLEAN verify(const TLV *key_info, const TLV *algorithm, const UCHAR *da
     return ok;
 }
 
+/*
+ * the certificates found signed, by a hash of the certificate and of the key it
+ * was checked with. the chains of the catalogs share most of theirs.
+ */
+static UCHAR g_signed[256][32];
+
 /* a certificate signed by the key of another. */
 static BOOLEAN signed_by(const CERT *c, const CERT *issuer)
 {
-    if (c->Signature.Length < 2 || c->Signature.Content[0])
-        return FALSE;
-    return verify(&issuer->KeyInfo, &c->Algorithm, c->Tbs.Start, c->Tbs.Total, c->Signature.Content + 1,
-                  c->Signature.Length - 1, nullptr);
+  if (c->Signature.Length < 2 || c->Signature.Content[0])
+    return FALSE;
+
+  MimeHashCtx ctx;
+  UCHAR key[32];
+  mime_sha256.init(&ctx);
+  mime_sha256.update(&ctx, issuer->KeyInfo.Start, issuer->KeyInfo.Total);
+  mime_sha256.update(&ctx, c->Whole.Start, c->Whole.Total);
+  mime_sha256.final(&ctx, key);
+  if (!memcmp(g_signed[key[0]], key, sizeof(key)))
+    return TRUE;
+
+  if (!verify(&issuer->KeyInfo, &c->Algorithm, c->Tbs.Start, c->Tbs.Total,
+              c->Signature.Content + 1, c->Signature.Length - 1, nullptr))
+    return FALSE;
+  memcpy(g_signed[key[0]], key, sizeof(key));
+  return TRUE;
 }
 
 static BOOLEAN has_usage(const CERT *c, const UCHAR *usage, SIZE_T size)
