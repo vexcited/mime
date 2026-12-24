@@ -1629,6 +1629,17 @@ void mime_host_assets_sync(const MimePaths *paths) {
     return;
   }
 
+  /* The machine syncs as it starts, only a new drive needs it before. */
+  char arrow[MIME_PATH_MAX];
+  snprintf(
+      arrow, sizeof(arrow), "%s/Windows/Cursors/%s", paths->drive_c,
+      g_cursor_specs[0].win_name
+  );
+
+  if (access(arrow, F_OK) == 0) {
+    return;
+  }
+
   char cursor_theme[128];
   int cursor_size = 24;
   detect_cursor_settings(
