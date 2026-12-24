@@ -53,6 +53,7 @@ static struct {
 } g;
 
 typedef struct BATCH {
+    LONG Users; /* its workers and the thread that waits for them. */
     LONG Pending;
     KEVENT Done;
     ULONG Cancelled;
@@ -211,6 +212,18 @@ static void ctrl_shutdown(PEPROCESS process)
         kill_process(process, STATUS_CONTROL_C_EXIT);
 }
 
+static void finish_one(BATCH *batch)
+{
+  if (__atomic_sub_fetch(&batch->Pending, 1, __ATOMIC_SEQ_CST) == 0)
+    KeSetEvent(&batch->Done, 0, FALSE);
+}
+
+static void leave_batch(BATCH *batch)
+{
+  if (__atomic_sub_fetch(&batch->Users, 1, __ATOMIC_SEQ_CST) == 0)
+    ExFreePool(batch);
+}
+
 static void NTAPI process_worker(PVOID context)
 {
     WORKER *w = context;
@@ -240,8 +253,8 @@ static void NTAPI process_worker(PVOID context)
     BATCH *batch = w->Batch;
     ObDereferenceObject(process);
     ExFreePool(w);
-    if (__atomic_sub_fetch(&batch->Pending, 1, __ATOMIC_SEQ_CST) == 0)
-        KeSetEvent(&batch->Done, 0, FALSE);
+    finish_one(batch);
+    leave_batch(batch);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -285,37 +298,62 @@ static ULONG take_batch(PEPROCESS *out)
     return count;
 }
 
+static void start_worker(PEPROCESS process, BATCH *batch)
+{
+  WORKER *w = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*w),
+                              KI_TAG('S', 'h', 'W', 'k'));
+  if (w) {
+    w->Batch = batch;
+    w->Process = process;
+    ObReferenceObject(process);
+    __atomic_add_fetch(&batch->Users, 1, __ATOMIC_SEQ_CST);
+    if (NT_SUCCESS(PsCreateSystemThread(nullptr, 0, nullptr, nullptr, nullptr,
+                                        process_worker, w)))
+      return;
+    leave_batch(batch);
+    ObDereferenceObject(process);
+    ExFreePool(w);
+  }
+  PspTerminateProcess(process, STATUS_CONTROL_C_EXIT);
+  finish_one(batch);
+}
+
+/* a worker can outlast the wait for it, so the batch goes with its last user. */
 static NTSTATUS run_batch(PEPROCESS *processes, ULONG count)
 {
-    BATCH batch = {};
-    batch.Pending = (LONG)count;
-    KeInitializeEvent(&batch.Done, NotificationEvent, FALSE);
-    for (ULONG i = 0; i < count; i++) {
-        WORKER *w = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*w), KI_TAG('S', 'h', 'W', 'k'));
-        if (w) {
-            w->Batch = &batch;
-            w->Process = processes[i];
-            if (NT_SUCCESS(PsCreateSystemThread(nullptr, 0, nullptr, nullptr, nullptr, process_worker, w)))
-                continue;
-            ExFreePool(w);
-        }
-        PspTerminateProcess(processes[i], STATUS_CONTROL_C_EXIT);
-        ObDereferenceObject(processes[i]);
-        if (__atomic_sub_fetch(&batch.Pending, 1, __ATOMIC_SEQ_CST) == 0)
-            KeSetEvent(&batch.Done, 0, FALSE);
+  BATCH *batch = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*batch),
+                                 KI_TAG('S', 'h', 'B', 't'));
+  if (batch) {
+    batch->Pending = (LONG)count;
+    batch->Users = 1;
+    KeInitializeEvent(&batch->Done, NotificationEvent, FALSE);
+  }
+  for (ULONG i = 0; i < count; i++) {
+    if (batch)
+      start_worker(processes[i], batch);
+    else
+      PspTerminateProcess(processes[i], STATUS_CONTROL_C_EXIT);
+  }
+
+  BOOLEAN cancelled = FALSE;
+  if (batch) {
+    PVOID objects[2] = {&batch->Done, &g.Expire};
+    ULONG watched = KeReadStateEvent(&g.Expire) ? 1 : 2;
+    /* once time is up the workers end what they wait for and finish soon. */
+    if (wait_objects(objects, watched, ~0ull) != STATUS_WAIT_0 &&
+        wait_objects(objects, 1, 10000) != STATUS_WAIT_0) {
+      for (ULONG i = 0; i < count; i++) {
+        if (!processes[i]->Exited)
+          PspTerminateProcess(processes[i], STATUS_SYSTEM_SHUTDOWN);
+      }
+      wait_objects(objects, 1, 10000);
     }
-    PVOID objects[2] = {&batch.Done, &g.Expire};
-    if (wait_objects(objects, KeReadStateEvent(&g.Expire) ? 1 : 2, ~0ull) != STATUS_WAIT_0) {
-        /* time is up: the workers end what they wait for and finish soon. */
-        PVOID done[1] = {&batch.Done};
-        if (wait_objects(done, 1, 10000) != STATUS_WAIT_0) {
-            for (ULONG i = 0; i < count; i++)
-                if (!processes[i]->Exited)
-                    PspTerminateProcess(processes[i], STATUS_SYSTEM_SHUTDOWN);
-            wait_objects(done, 1, 10000);
-        }
-    }
-    return batch.Cancelled ? STATUS_CANCELLED : STATUS_SUCCESS;
+    cancelled = batch->Cancelled;
+    leave_batch(batch);
+  }
+  for (ULONG i = 0; i < count; i++)
+    ObDereferenceObject(processes[i]);
+  return cancelled ? STATUS_CANCELLED : STATUS_SUCCESS;
 }
 
 /* arms the limit of the whole shutdown, which ends every wait. */
