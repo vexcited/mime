@@ -138,7 +138,20 @@ void spv_keep_inf_nan(SpvBuilder *b, uint32_t main, uint32_t widths)
 
 void spv_extension(SpvBuilder *b, const char *name)
 {
-    spv_emit_string(b, SECTION_EXTENSIONS, SpvOpExtension, nullptr, 0, name, nullptr, 0);
+  SpvSection *s = &b->sections[SECTION_EXTENSIONS];
+  size_t at = s->count;
+  spv_emit_string(b, SECTION_EXTENSIONS, SpvOpExtension, nullptr, 0, name,
+                  nullptr, 0);
+
+  /* once is enough. */
+  size_t size = (s->count - at) * 4;
+  for (size_t i = 0; !b->failed && i < at; i += s->words[i] >> 16) {
+    if (s->words[i] == s->words[at] &&
+        !__builtin_memcmp(s->words + i, s->words + at, size)) {
+      s->count = at;
+      return;
+    }
+  }
 }
 
 void spv_decorate(SpvBuilder *b, uint32_t id, uint32_t decoration, const uint32_t *args, uint32_t count)
