@@ -192,13 +192,15 @@ void KiThreadStartupC(PKSTART_ROUTINE routine, PVOID context)
 
 /*
  * what a wakeup asks of every processor, kept in masks: reading it from each of them costs a cache miss a processor.
- * g_busy runs a thread, g_asked is told to dispatch. the dispatcher lock guards both.
+ * g_busy runs a thread, g_asked is told to dispatch, g_next has a NextThread. the dispatcher lock guards them.
  */
-static ULONG64 g_busy = 1, g_asked;
+static ULONG64 g_busy = 1, g_asked, g_next;
 static ULONG64 g_core[MAXIMUM_PROCESSORS]; /* the other processors of its core. */
 static UCHAR g_class[MAXIMUM_PROCESSORS];  /* its EfficiencyClass, higher for a faster one. */
 static UCHAR g_fastest_class;              /* 0 when all are alike. */
 static ULONG g_core_count;                 /* the processors g_core was worked out for. */
+static PKTHREAD g_ran[MAXIMUM_PROCESSORS]; /* the last thread but the idle one. */
+static ULONG64 g_kept[MAXIMUM_PROCESSORS]; /* the counter when it got its NextThread. */
 
 /* dispatcher lock held. */
 void KiInsertReadyThread(PKTHREAD thread)
@@ -290,9 +292,11 @@ static BOOLEAN core_free(ULONG i)
  * the processor that should run a thread just made ready: an idle one first, else the one running the lowest
  * priority below the thread's. none leaves it queued.
  *
- * a thread gets a whole core before it shares one, and a fast core before a slow one. then this processor comes
- * first, which needs no waking, then those still watching their flags, see KiIdleWait, then the halted ones, and
- * the processor the thread last ran on wins a tie. only the processors of the thread's affinity count.
+ * a thread gets a whole core before it shares one, and a fast core before a slow one. then the processor it left a
+ * moment ago comes first, whose caches still hold its data, then this one, which needs no waking, then those still
+ * watching their flags, see KiIdleWait, the longest idle of them first, as the others may get their thread back
+ * soon. then the halted ones, the last to halt first, as the others sleep deeper. the processor the thread last
+ * ran on wins a tie. only the processors of the thread's affinity count.
  */
 static PKPRCB pick_processor(PKTHREAD thread)
 {
@@ -307,12 +311,16 @@ static PKPRCB pick_processor(PKTHREAD thread)
     ULONG i = (ULONG)__builtin_ctzll(m);
     PKPRCB p = KiProcessorBlock[i];
     int rank = (core_free(i) ? 1 << 20 : 0) + (g_class[i] << 8);
-    if (i == self)
+    if (g_ran[i] == thread && p->IdleState != KI_IDLE_HALTED)
+      rank += 8;
+    else if (i == self)
       rank += 4;
     else
       rank += (p->IdleState == KI_IDLE_POLLING ? 2 : 0) +
               (i == thread->Processor);
-    if (rank > best) {
+    BOOLEAN longer = found && p->StartCycles < found->StartCycles;
+    if (rank > best ||
+        (rank == best && longer == (p->IdleState == KI_IDLE_POLLING))) {
       found = p;
       best = rank;
     }
@@ -395,6 +403,41 @@ void KiPullFromSlower(PKPRCB prcb)
   KiReleaseDispatcherLock(s);
 }
 
+/*
+ * a queued thread asks for its processor. one that watches its flags keeps it as its next thread: the thread that
+ * woke it often waits right after, and its processor would take the woken one before the other is there. a halted
+ * one needs longer than that, so the first to come takes it.
+ */
+static void find_processor(PKTHREAD thread)
+{
+  PKPRCB target = pick_processor(thread);
+  if (!target)
+    return;
+  ULONG64 bit = 1ull << target->Number;
+  if (!(g_busy & bit) && target->IdleState != KI_IDLE_HALTED) {
+    target->NextThread = thread;
+    g_kept[target->Number] = HalReadCounter();
+    g_next |= bit;
+  }
+  KiRequestDispatch(target->Number);
+}
+
+/*
+ * whether a processor other than this one keeps the thread as its next. one that takes longer than a wake is held
+ * up by the host, and the thread is anyone's.
+ */
+#define KI_KEPT_HNS 1000
+
+static BOOLEAN kept_elsewhere(PKTHREAD thread, ULONG number)
+{
+  for (ULONG64 m = g_next & ~(1ull << number); m; m &= m - 1) {
+    ULONG i = (ULONG)__builtin_ctzll(m);
+    if (KiProcessorBlock[i]->NextThread == thread)
+      return HalReadCounter() - g_kept[i] < HalHnsToCounter(KI_KEPT_HNS);
+  }
+  return FALSE;
+}
+
 /* dispatcher lock held. */
 void KiReadyThread(PKTHREAD thread)
 {
@@ -403,13 +446,18 @@ void KiReadyThread(PKTHREAD thread)
         return;
     }
     KiInsertReadyThread(thread);
-    PKPRCB target = pick_processor(thread);
-    if (target)
-        KiRequestDispatch(target->Number);
+    find_processor(thread);
 }
 
 static void remove_ready(PKTHREAD thread)
 {
+  for (ULONG64 m = g_next; m; m &= m - 1) {
+    ULONG i = (ULONG)__builtin_ctzll(m);
+    if (KiProcessorBlock[i]->NextThread != thread)
+      continue;
+    KiProcessorBlock[i]->NextThread = nullptr;
+    g_next &= ~(1ull << i);
+  }
   int priority = thread->Priority;
   RemoveEntryList(&thread->ReadyListEntry);
   InitializeListHead(&thread->ReadyListEntry);
@@ -522,9 +570,8 @@ static void set_affinity(PKTHREAD thread, ULONG64 mask)
         return;
     if (thread->State == Ready) {
         /* it may wait for a processor it can use now. */
-        PKPRCB target = pick_processor(thread);
-        if (target)
-            KiRequestDispatch(target->Number);
+        remove_ready(thread);
+        KiReadyThread(thread);
     } else if (thread->State == Running && !(mask >> thread->Processor & 1)) {
         if (thread == KeGetCurrentPrcb()->CurrentThread) {
             KiReadyThread(thread);
@@ -575,7 +622,7 @@ void KiStartThread(PKTHREAD thread)
 
 /*
  * the best ready thread a processor may run: the first of the highest queue, unless its affinity holds it to other
- * processors, which leaves it queued for them.
+ * processors or another one keeps it, which leaves it queued for them.
  */
 static PKTHREAD first_ready(PKPRCB prcb)
 {
@@ -586,7 +633,7 @@ static PKTHREAD first_ready(PKPRCB prcb)
             KiReadySummary &= ~(1u << prio);
         for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
             PKTHREAD thread = CONTAINING_RECORD(e, KTHREAD, ReadyListEntry);
-            if (thread->Affinity >> prcb->Number & 1)
+            if ((thread->Affinity >> prcb->Number & 1) && !kept_elsewhere(thread, prcb->Number))
                 return thread;
         }
         summary &= ~(1u << prio);
@@ -624,6 +671,8 @@ static void switch_to_thread(PKPRCB prcb, PKTHREAD next)
 {
     PKTHREAD old = prcb->CurrentThread;
     ULONG64 bit = 1ull << prcb->Number;
+    if (old != prcb->IdleThread)
+        g_ran[prcb->Number] = old;
     g_asked &= ~bit;
     prcb->DispatchPending = FALSE;
     if (next == old) {
@@ -696,6 +745,14 @@ void KiSwapThread(void)
   PKTHREAD next = first_ready(prcb);
   if (next)
     remove_ready(next);
+
+  /* a better thread came meanwhile, so the one kept looks for another. */
+  PKTHREAD kept = prcb->NextThread;
+  if (kept) {
+    prcb->NextThread = nullptr;
+    g_next &= ~(1ull << prcb->Number);
+    find_processor(kept);
+  }
   switch_to_thread(prcb, next ? next : prcb->IdleThread);
 }
 
