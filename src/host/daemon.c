@@ -762,6 +762,24 @@ static void on_fatal_signal(int sig, siginfo_t *info, void *context)
     raise(sig);
 }
 
+#ifdef __linux__
+/*
+ * the nvidia driver empties whole files when what it kept for every program on
+ * the computer passes 1 GB. a single game fills half of that, and all of them
+ * share one file here.
+ */
+static void own_shader_cache(const MimePaths *paths)
+{
+  char path[MIME_PATH_MAX];
+
+  mime_path_join(path, sizeof(path), paths->cache, "nvidia");
+  if (!getenv("__GL_SHADER_DISK_CACHE_PATH") && mime_mkdir_p(path, 0700)) {
+    setenv("__GL_SHADER_DISK_CACHE_PATH", path, 1);
+    setenv("__GL_SHADER_DISK_CACHE_SIZE", "8589934592", 0);
+  }
+}
+#endif
+
 int mime_vmm_main(const MimePaths *paths, int lock_fd)
 {
     g_paths = paths;
@@ -836,6 +854,9 @@ int mime_vmm_main(const MimePaths *paths, int lock_fd)
 
     if (!mime_paths_ensure(paths) || !listen_socket(paths))
         return 1;
+#ifdef __linux__
+    own_shader_cache(paths);
+#endif
     char pid[32];
     int n = snprintf(pid, sizeof(pid), "%d\n", (int)getpid());
     mime_write_file(paths->pidfile, pid, (size_t)n);
