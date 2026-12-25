@@ -242,6 +242,7 @@ static VkResult create_swapchain(D3dSwapChain *sc, VkPresentModeKHR mode)
                 chosen = VK_PRESENT_MODE_MAILBOX_KHR;
     sc->format = choose_format(sc, &sc->space);
     VkSwapchainCreateInfoKHR info = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    info.flags = VK_SWAPCHAIN_CREATE_COPIED_BIT_MIME;
     info.surface = sc->surface;
     /* the host copies a presented image out at once, so two are enough to draw one while the other shows. */
     info.minImageCount = D3D_MAX(caps.minImageCount, 2);

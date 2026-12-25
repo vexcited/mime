@@ -10,6 +10,7 @@
  */
 #include "mvk_guest.h"
 
+#include <mime/mvk_share.h>
 #include <mime/ntuser.h>
 #include <mime/win32/winuser.h>
 
@@ -246,7 +247,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwa
     MvkEncoder *e = mvk_device_begin(device, MVK_OP_CREATE_SWAPCHAIN);
     mvk_put_u64(e, device->obj.id);
     mvk_put_u64(e, s->id);
-    mvk_put_u32(e, info->flags);
+    BOOL copied = (info->flags & VK_SWAPCHAIN_CREATE_COPIED_BIT_MIME) != 0;
+    mvk_put_u32(e, info->flags & ~VK_SWAPCHAIN_CREATE_COPIED_BIT_MIME);
     mvk_put_u32(e, info->imageFormat);
     mvk_put_u32(e, info->imageColorSpace);
     mvk_put_u32(e, info->imageExtent.width);
@@ -267,6 +269,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwa
     for (uint32_t i = 0; i < s->count; i++)
         mvk_put_u64(e, s->images[i]);
     mvk_put_u32(e, info->compositeAlpha);
+    mvk_put_u32(e, copied);
     MvkDecoder *d = mvk_call_wait(e);
     VkResult r = d ? (VkResult)mvk_get_u32(d) : VK_ERROR_DEVICE_LOST;
     mvk_call_done(d);

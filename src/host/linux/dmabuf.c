@@ -17,6 +17,7 @@ typedef struct DmaImage {
   struct zwp_linux_buffer_params_v1 *params;
   struct wl_buffer *buffer;
   bool attached;
+  bool taken; /* a program draws into it. */
 } DmaImage;
 
 struct MvkDmaImages {
@@ -28,6 +29,8 @@ struct MvkDmaImages {
   PFN_vkGetMemoryFdKHR get_memory_fd;
   DmaImage slots[MVK_DMA_IMAGES];
   unsigned next;
+  int shown; /* captures can still read it. */
+  uint32_t users; /* the presenter, each image that is taken, a capture. */
 };
 
 bool mvk_dma_enable(const VkExtensionProperties *properties, uint32_t count,
@@ -179,31 +182,68 @@ static const struct zwp_linux_buffer_params_v1_listener imports = {
   .failed = failed
 };
 
+static void free_image(MvkConnection *c, DmaImage *slot)
+{
+  if (slot->fd >= 0)
+    close(slot->fd);
+  if (slot->image)
+    c->fn.vkDestroyImage(c->device, slot->image, nullptr);
+  if (slot->memory)
+    c->fn.vkFreeMemory(c->device, slot->memory, nullptr);
+  slot->fd = -1;
+  slot->image = VK_NULL_HANDLE;
+  slot->memory = VK_NULL_HANDLE;
+}
+
+/* The image that shows stays until mvk_dma_let_go. */
+void mvk_dma_keep(MvkDmaImages *set)
+{
+  __atomic_add_fetch(&set->users, 1, __ATOMIC_RELAXED);
+}
+
+void mvk_dma_let_go(MvkConnection *c, MvkDmaImages *set)
+{
+  if (__atomic_sub_fetch(&set->users, 1, __ATOMIC_ACQ_REL))
+    return;
+
+  for (unsigned i = 0; i < MVK_DMA_IMAGES; i++)
+    free_image(c, &set->slots[i]);
+  free(set);
+}
+
+/* The surface lets go at once, images a program or a capture has go later. */
 void mvk_dma_destroy(MvkConnection *c, MvkDmaImages *set)
 {
   if (set->frame)
     wl_callback_destroy(set->frame);
-
   for (unsigned i = 0; i < MVK_DMA_IMAGES; i++) {
     DmaImage *slot = &set->slots[i];
     if (slot->params)
       zwp_linux_buffer_params_v1_destroy(slot->params);
     if (slot->buffer)
       wl_buffer_destroy(slot->buffer);
-    if (slot->fd >= 0)
-      close(slot->fd);
-    if (slot->image)
-      c->fn.vkDestroyImage(c->device, slot->image, nullptr);
-    if (slot->memory)
-      c->fn.vkFreeMemory(c->device, slot->memory, nullptr);
+    if ((int)i != set->shown &&
+        !__atomic_load_n(&slot->taken, __ATOMIC_ACQUIRE))
+      free_image(c, slot);
   }
   if (set->events)
     wl_event_queue_destroy(set->events);
-  free(set);
+  mvk_dma_let_go(c, set);
+}
+
+/* Nothing of the gpu may use the image of a set that is gone. */
+void mvk_dma_give_back(MvkConnection *c, MvkDmaImages *set, int slot)
+{
+  __atomic_store_n(&set->slots[slot].taken, false, __ATOMIC_RELEASE);
+  mvk_dma_let_go(c, set);
 }
 
 enum { DRM_MOD_LINEAR = 0 };
 #define DRM_MOD_INVALID 0x00ffffffffffffffull
+
+/* Captures read the image that shows. */
+#define IMAGE_USAGE \
+  (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
 
 typedef struct DmaFormat {
   VkFormat vk;
@@ -227,7 +267,7 @@ static bool exportable(MvkConnection *c, VkFormat format, VkExtent2D extent,
   VkPhysicalDeviceImageFormatInfo2 info = {
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &external,
     format, VK_IMAGE_TYPE_2D,
-    VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, IMAGE_USAGE
   };
   VkExternalImageFormatProperties caps = {
     VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES
@@ -265,7 +305,8 @@ static struct zwp_linux_dmabuf_v1 *choose_modifier(MvkConnection *c,
   uint32_t cap = (uint32_t)(sizeof(formats) / sizeof(*formats));
   uint32_t count = list.drmFormatModifierCount < cap
     ? list.drmFormatModifierCount : cap;
-  VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+  VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+    VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
   if (blit)
     need |= VK_FORMAT_FEATURE_BLIT_DST_BIT;
 
@@ -312,7 +353,7 @@ static bool allocate_image(MvkConnection *c, MvkDmaImages *set, DmaImage *slot,
     .arrayLayers = 1,
     .samples = VK_SAMPLE_COUNT_1_BIT,
     .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-    .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    .usage = IMAGE_USAGE
   };
   VkDevice device = c->device;
   if (c->fn.vkCreateImage(device, &image, nullptr, &slot->image) != VK_SUCCESS)
@@ -383,6 +424,8 @@ static MvkDmaImages *create_set(MvkConnection *c,
     return nullptr;
   for (unsigned i = 0; i < MVK_DMA_IMAGES; i++)
     set->slots[i].fd = -1;
+  set->shown = -1;
+  set->users = 1;
   set->display = mime_wl_display();
   set->surface = surface;
   set->events = wl_display_create_queue(set->display);
@@ -498,6 +541,56 @@ MvkDmaImages *mvk_dma_create(MvkConnection *c, struct wl_surface *surface,
   return nullptr;
 }
 
+/* Release ends the compositor's ownership. Its GPU may still have readers,
+ * whose implicit fences must also complete before a write. */
+static unsigned vacant(const MvkDmaImages *set, struct pollfd *fds,
+                       unsigned *slots)
+{
+  unsigned count = 0;
+  for (unsigned j = 0; j < MVK_DMA_IMAGES; j++) {
+    unsigned i = (set->next + j) % MVK_DMA_IMAGES;
+    const DmaImage *slot = &set->slots[i];
+    if (slot->attached || (int)i == set->shown ||
+        __atomic_load_n(&slot->taken, __ATOMIC_ACQUIRE))
+      continue;
+    slots[count] = i;
+    fds[count++] = (struct pollfd){slot->fd, POLLOUT, 0};
+  }
+  return count;
+}
+
+/* The first of them no reader has left, -1 without one. */
+static int unread(MvkDmaImages *set, struct pollfd *fds, const unsigned *slots,
+                  unsigned count)
+{
+  if (!count || poll(fds, count, 0) <= 0)
+    return -1;
+  for (unsigned j = 0; j < count; j++) {
+    if (fds[j].revents & POLLOUT) {
+      set->next = (slots[j] + 1) % MVK_DMA_IMAGES;
+      return (int)slots[j];
+    }
+  }
+  return -1;
+}
+
+/* An image for the program to fill, -1 when none is free right now. */
+int mvk_dma_take(MvkDmaImages *set, VkImage *image)
+{
+  if (wl_display_dispatch_queue_pending(set->display, set->events) < 0)
+    return -1;
+
+  struct pollfd fds[MVK_DMA_IMAGES];
+  unsigned slots[MVK_DMA_IMAGES];
+  int i = unread(set, fds, slots, vacant(set, fds, slots));
+  if (i < 0)
+    return -1;
+  set->slots[i].taken = true;
+  mvk_dma_keep(set);
+  *image = set->slots[i].image;
+  return i;
+}
+
 int mvk_dma_acquire(MvkDmaImages *set)
 {
   uint64_t start = mime_now_ns();
@@ -505,29 +598,12 @@ int mvk_dma_acquire(MvkDmaImages *set)
     if (wl_display_dispatch_queue_pending(set->display, set->events) < 0)
       return -1;
 
-    /* Release ends the compositor's ownership. Its GPU may still have
-     * readers, whose implicit fences must also complete before a write. */
     struct pollfd fds[MVK_DMA_IMAGES];
     unsigned slots[MVK_DMA_IMAGES];
-    unsigned count = 0;
-    for (unsigned j = 0; j < MVK_DMA_IMAGES; j++) {
-      unsigned i = (set->next + j) % MVK_DMA_IMAGES;
-      if (!set->slots[i].attached) {
-        slots[count] = i;
-        fds[count++] = (struct pollfd){set->slots[i].fd, POLLOUT, 0};
-      }
-    }
-    if (count) {
-      int n = poll(fds, count, 0);
-      if (n < 0 && errno != EINTR)
-        return -1;
-      for (unsigned j = 0; n > 0 && j < count; j++) {
-        if (fds[j].revents & POLLOUT) {
-          set->next = (slots[j] + 1) % MVK_DMA_IMAGES;
-          return slots[j];
-        }
-      }
-    }
+    unsigned count = vacant(set, fds, slots);
+    int i = unread(set, fds, slots, count);
+    if (i >= 0)
+      return i;
     if (mime_now_ns() - start >= 100000000)
       return -1;
 
@@ -650,6 +726,12 @@ bool mvk_dma_present(MvkDmaImages *set, uint32_t index, bool mailbox)
 
   DmaImage *slot = &set->slots[index];
   slot->attached = true;
+  set->shown = -1;
+  if (slot->taken) {
+    set->shown = (int)index;
+    slot->taken = false;
+    __atomic_sub_fetch(&set->users, 1, __ATOMIC_RELAXED);
+  }
   wl_surface_attach(set->surface, slot->buffer, 0, 0);
   wl_surface_damage(set->surface, 0, 0, INT32_MAX, INT32_MAX);
   wl_surface_commit(set->surface);

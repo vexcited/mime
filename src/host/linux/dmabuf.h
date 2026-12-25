@@ -19,6 +19,10 @@ MvkDmaImages *mvk_dma_create(MvkConnection *c, struct wl_surface *surface,
                              VkExtent2D extent, VkFormat want, bool exact,
                              VkFormat *actual, VkImage *images);
 void mvk_dma_destroy(MvkConnection *c, MvkDmaImages *set);
+int mvk_dma_take(MvkDmaImages *set, VkImage *image);
+void mvk_dma_keep(MvkDmaImages *set);
+void mvk_dma_let_go(MvkConnection *c, MvkDmaImages *set);
+void mvk_dma_give_back(MvkConnection *c, MvkDmaImages *set, int slot);
 void mvk_dma_fence(MvkConnection *c, MvkDmaSync *sync, VkFence *out);
 bool mvk_dma_signal(MvkConnection *c, MvkDmaImages *set, uint32_t index,
                     MvkDmaSync *sync, VkFence fence);

@@ -8,6 +8,12 @@
 
 #include <vulkan/vulkan_core.h>
 
+/*
+ * a swapchain whose images only take a copy recorded anew after each acquire.
+ * the image behind one can then change from frame to frame.
+ */
+#define VK_SWAPCHAIN_CREATE_COPIED_BIT_MIME 0x40000000u
+
 typedef VkResult(VKAPI_PTR *PFN_vkMxPollSemaphore)(
   VkDevice device, VkSemaphore semaphore, uint64_t target, uint64_t *value
 );
