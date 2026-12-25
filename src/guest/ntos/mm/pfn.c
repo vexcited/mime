@@ -12,7 +12,7 @@ static SIZE_T g_free_pages;
 static SIZE_T g_total_pages;
 static SIZE_T g_db_extra_pages;
 static volatile SIZE_T g_freed_since_discard;
-static volatile SIZE_T g_freed_since_sweep; /* pages freed since a trim or sweep handed every free page back. */
+static volatile SIZE_T g_freed_since_sweep; /* pages freed since a trim or sweep handed the free pages back. */
 static ULONG g_discard_min_order = 4; /* 64 KiB blocks, or the host's memory block. */
 #define DISCARD_BATCH (384ull << 8) /* pages freed between discard passes, 384 MiB. */
 #define DISCARD_KEEP_FREE (384ull << 8) /* keep a 384 MiB hot pool of backed pages during active runs. */
@@ -328,8 +328,8 @@ static void mark_allocated(ULONG64 index, ULONG64 count)
  * blocks of a pass are taken off their lists and sent in one report, 255 runs to a hypercall, so the
  * pfn lock is held only to take and to put back. normally only blocks of 64 KiB and more go, or the
  * host's memory block when it is larger, as a smaller piece would split a huge page of the host for a
- * few kilobytes; a trim goes down to single pages. a block larger than a pass goes alone, when the
- * machine idles, so the kernel lock is never held long.
+ * few kilobytes. a block larger than a pass goes alone, when the machine idles, so the kernel lock is
+ * never held long.
  */
 #define DISCARD_PASS_BYTES (64ull << 20)
 #define REPORT_RUNS (PAGE_SIZE / sizeof(MimeReportRun))
@@ -339,19 +339,52 @@ static ULONG64 g_report_index[REPORT_RUNS];
 static volatile LONG g_report_busy;
 static volatile ULONG64 g_released_bytes;
 
-/* returns the bytes handed back. budget 0 means no limit, unlocked releases the kernel lock during the host's work. */
-static ULONG64 report_free(ULONG min_order, ULONG64 limit, BOOLEAN idle, BOOLEAN unlocked)
+/* the pfn lock is held. */
+static void take_block(PMMPFN p, ULONG at)
 {
-    SIZE_T keep_pages = idle ? DISCARD_IDLE_KEEP : (limit ? DISCARD_KEEP_FREE : 0);
-    if (keep_pages && backed_free_pages() <= keep_pages) {
+  ULONG64 bytes = PAGE_SIZE << p->Order;
+  RemoveEntryList(&p->ListEntry);
+  clear_pfn_free(p, FALSE);
+  g_report_index[at] = (ULONG64)(p - g_pfn);
+  g_report[at] = (MimeReportRun){index_to_pa(g_report_index[at]), bytes};
+}
+
+/* sends the runs taken and frees them again. false when the host refused. */
+static BOOLEAN send_report(ULONG count, BOOLEAN unlocked)
+{
+  ULONG64 released = 0, done = 0, pa = HalPhysicalOf(g_report);
+  ULONG64 status = unlocked ?
+    HalHypercallUnlocked(MIME_HC_MEM_REPORT, pa, count, 0, 0, 0, 0,
+                         &released) :
+    HalHypercall(MIME_HC_MEM_REPORT, pa, count, 0, 0, 0, 0, &released);
+  /* a refused report left the memory as it was, not zeroed. */
+  BOOLEAN zero = status == MIME_HC_STATUS_OK;
+  ULONG64 state = pfn_lock();
+  for (ULONG i = 0; i < count; i++) {
+    ULONG order = __builtin_ctzll(g_report[i].bytes >> PAGE_SHIFT);
+    if (zero)
+      uncharge(g_report_index[i], order);
+    free_block(g_report_index[i], order, zero);
+    done += g_report[i].bytes;
+  }
+  pfn_unlock(state);
+  if (zero)
+    __atomic_add_fetch(&g_released_bytes, done, __ATOMIC_RELAXED);
+  return zero;
+}
+
+static void discard_free(BOOLEAN idle)
+{
+    SIZE_T keep_pages = idle ? DISCARD_IDLE_KEEP : DISCARD_KEEP_FREE;
+    if (backed_free_pages() <= keep_pages) {
         __atomic_store_n(&g_freed_since_discard, 0, __ATOMIC_RELAXED);
-        return 0;
+        return;
     }
     if (__atomic_exchange_n(&g_report_busy, 1, __ATOMIC_ACQUIRE))
-        return 0;
-    ULONG64 budget = limit ? limit : ~0ull, done = 0;
+        return;
+    ULONG64 budget = DISCARD_PASS_BYTES;
     BOOLEAN left_some = FALSE, refused = FALSE;
-    for (ULONG order = min_order; order <= MM_MAX_ORDER && !left_some; order++) {
+    for (ULONG order = g_discard_min_order; order <= MM_MAX_ORDER && !left_some; order++) {
         ULONG64 bytes = (1ull << order) << PAGE_SHIFT;
         SIZE_T order_pages = (SIZE_T)1 << order;
         for (;;) {
@@ -359,45 +392,27 @@ static ULONG64 report_free(ULONG min_order, ULONG64 limit, BOOLEAN idle, BOOLEAN
             ULONG64 state = pfn_lock();
             /* blocks not handed back yet sit at the head. */
             while (count < REPORT_RUNS && !IsListEmpty(&g_free[order])) {
-                if (keep_pages && backed_free_pages() <= keep_pages + ((SIZE_T)count + 1u) * order_pages) {
+                if (backed_free_pages() <= keep_pages + ((SIZE_T)count + 1u) * order_pages) {
                     left_some = FALSE;
                     break;
                 }
                 PMMPFN p = CONTAINING_RECORD(g_free[order].Flink, MMPFN, ListEntry);
                 if (p->Flags & MM_PFN_DISCARDED)
                     break;
-                if (bytes > budget && !(idle && budget == limit && !count)) {
+                if (bytes > budget && !(idle && budget == DISCARD_PASS_BYTES && !count)) {
                     /* leave the rest for the next idle pass, not every free until then. */
                     g_freed_since_discard = DISCARD_IDLE;
                     left_some = TRUE;
                     break;
                 }
                 budget -= (bytes < budget ? bytes : budget);
-                RemoveEntryList(&p->ListEntry);
-                clear_pfn_free(p, FALSE);
-                g_report_index[count] = (ULONG64)(p - g_pfn);
-                g_report[count] = (MimeReportRun){index_to_pa(g_report_index[count]), bytes};
-                count++;
+                take_block(p, count++);
             }
             pfn_unlock(state);
             if (!count)
                 break;
-            ULONG64 released = 0;
-            ULONG64 status = unlocked ? HalHypercallUnlocked(MIME_HC_MEM_REPORT, HalPhysicalOf(g_report), count, 0, 0, 0, 0, &released)
-                                      : HalHypercall(MIME_HC_MEM_REPORT, HalPhysicalOf(g_report), count, 0, 0, 0, 0, &released);
-            /* a report the host refused leaves the memory as it was, so it must not be taken for zeros. */
-            BOOLEAN zero = status == MIME_HC_STATUS_OK;
-            state = pfn_lock();
-            for (ULONG i = 0; i < count; i++) {
-                if (zero)
-                    uncharge(g_report_index[i], order);
-                free_block(g_report_index[i], order, zero);
-            }
-            pfn_unlock(state);
-            if (zero)
-                done += count * bytes;
-            else
-                left_some = refused = TRUE; /* the host said no: a retry would find the same blocks again. */
+            if (!send_report(count, FALSE))
+                left_some = refused = TRUE; /* a retry would find the same blocks again. */
             if (left_some || budget == 0)
                 break;
         }
@@ -405,18 +420,55 @@ static ULONG64 report_free(ULONG min_order, ULONG64 limit, BOOLEAN idle, BOOLEAN
             break;
     }
     /* a pass that used its whole budget leaves the rest for the next idle pass. */
-    if (refused || (!left_some && budget))
-        __atomic_store_n(&g_freed_since_discard, 0, __ATOMIC_RELAXED);
-    else if (limit)
-        __atomic_store_n(&g_freed_since_discard, DISCARD_IDLE, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_released_bytes, done, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_freed_since_discard, refused || (!left_some && budget) ? 0 : DISCARD_IDLE,
+                     __ATOMIC_RELAXED);
     __atomic_store_n(&g_report_busy, 0, __ATOMIC_RELEASE);
-    return done;
 }
 
-static void discard_free(BOOLEAN idle)
+#define LOOK_ORDER 9
+
+/* whether at least so many pages of a range are free and the host's. */
+static BOOLEAN enough_free(ULONG64 at, ULONG64 end, ULONG64 least)
 {
-    report_free(g_discard_min_order, DISCARD_PASS_BYTES, idle, FALSE);
+  ULONG64 free = 0, state = KiDisableInterrupts();
+  BOOLEAN held = KeGetPcr()->Irql < DISPATCH_LEVEL &&
+    KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number &&
+    !KiDispatcherLockHeld();
+  if (held)
+    KiReleaseKernelLock();
+  /* without the pfn lock a page may change meanwhile, take_free looks again. */
+  while (at < end && free < least) {
+    ULONG flags = __atomic_load_n(&g_pfn[at].Flags, __ATOMIC_RELAXED);
+    ULONG order = __atomic_load_n(&g_pfn[at].Order, __ATOMIC_RELAXED);
+    if (!(flags & MM_PFN_FREE)) {
+      at++;
+      continue;
+    }
+    if (!(flags & MM_PFN_DISCARDED) && order >= HOST_PAGE_ORDER)
+      free += 1ull << order;
+    at += 1ull << order;
+  }
+  if (held)
+    KiAcquireKernelLock();
+  KiRestoreInterrupts(state);
+  return free >= least;
+}
+
+static ULONG64 take_free(ULONG64 at, ULONG64 end, ULONG *count)
+{
+  ULONG64 state = pfn_lock();
+  while (at < end && *count < REPORT_RUNS) {
+    PMMPFN p = &g_pfn[at];
+    if (!(p->Flags & MM_PFN_FREE)) {
+      at++;
+      continue;
+    }
+    at += 1ull << p->Order;
+    if (!(p->Flags & MM_PFN_DISCARDED) && p->Order >= HOST_PAGE_ORDER)
+      take_block(p, (*count)++);
+  }
+  pfn_unlock(state);
+  return at;
 }
 
 BOOLEAN MmDiscardIdleDue(void)
@@ -753,14 +805,42 @@ static void free_pages(const ULONG64 *pages, ULONG count, BOOLEAN zero)
 }
 
 /*
- * gives the host every free page, down to single ones, when it asks for memory back. returns the bytes the host
- * dropped now. the caller is a thread below dispatch level, so the kernel lock is let go while the host works.
+ * gives the host the free pages of every memory block of its that has a share
+ * of 1 / 2^share or more of them. the others stay whole: the guest uses their
+ * free pages first, and without its huge page each miss of a TLB in the block
+ * costs more.
  */
-ULONG64 MmReleaseFreeMemory(void)
+void MmReleaseFreeMemory(ULONG share)
 {
-    __atomic_store_n(&g_freed_since_sweep, 0, __ATOMIC_RELAXED);
-    drain_all_caches();
-    return report_free(HOST_PAGE_ORDER, 0, FALSE, TRUE);
+  __atomic_store_n(&g_freed_since_sweep, 0, __ATOMIC_RELAXED);
+  drain_all_caches();
+  if (__atomic_exchange_n(&g_report_busy, 1, __ATOMIC_ACQUIRE))
+    return;
+  BOOLEAN whole = g_block_order >= LOOK_ORDER, taken = TRUE;
+  ULONG64 size = 1ull << (whole ? g_block_order : LOOK_ORDER);
+  ULONG64 least = whole ? size >> share : 1;
+  ULONG count = 0;
+  for (ULONG64 at = 0; at < g_ram_pages && taken;) {
+    ULONG64 end = (at | (size - 1)) + 1;
+    if (end > g_ram_pages)
+      end = g_ram_pages;
+    if (!enough_free(at, end, least)) {
+      at = end;
+      continue;
+    }
+    while (at < end && taken) {
+      at = take_free(at, end, &count);
+      if (count == REPORT_RUNS) {
+        taken = send_report(count, TRUE);
+        count = 0;
+      }
+    }
+    /* a free run may reach past the block. */
+    at = (at + size - 1) & ~(size - 1);
+  }
+  if (count)
+    send_report(count, TRUE);
+  __atomic_store_n(&g_report_busy, 0, __ATOMIC_RELEASE);
 }
 
 SIZE_T MmFreedSinceSweep(void)

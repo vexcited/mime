@@ -1654,7 +1654,7 @@ ULONG64 MmGetAllocationFailures(void);
 void MmReturnCredit(void);
 void MmDiscardIdle(void); /* idle loop, interrupts disabled: hands freed memory back to the host. */
 BOOLEAN MmDiscardIdleDue(void); /* whether MmDiscardIdle has work, asked without the kernel lock. */
-ULONG64 MmReleaseFreeMemory(void); /* a trim: every free page to the host, returns the bytes it dropped. */
+void MmReleaseFreeMemory(ULONG share);
 SIZE_T MmFreedSinceSweep(void);    /* pages freed since every free page was last handed back. */
 ULONG64 MmGetReleasedBytes(void);  /* the total of what the host dropped since boot. */
 SIZE_T MmGetTotalPages(void);

@@ -1,6 +1,6 @@
 /*
  * gives memory back when the machine is short of it. the host watches its own memory and raises MIME_IRQ_MEMORY
- * with MimeSharedPage.memory_pressure; this thread then drops what the guest only caches and hands every free page
+ * with MimeSharedPage.memory_pressure; this thread then drops what the guest only caches and hands free pages
  * to the host. it also keeps the two memory resource notification events of windows, \KernelObjects\LowMemoryCondition
  * and \KernelObjects\HighMemoryCondition: low is set while the available memory is at or below the low threshold or
  * the host is short, high while it is above the high one and the host is not.
@@ -96,13 +96,13 @@ static void trim(ULONG level)
     /* low keeps a few windows for the files that are opened again at once, critical keeps none. */
     FsCacheTrim(level >= MIME_MEMORY_CRITICAL ? 0 : 16);
     MmReturnCredit();
-    MmReleaseFreeMemory();
+    MmReleaseFreeMemory(level >= MIME_MEMORY_CRITICAL ? 2 : 1);
 }
 
 /*
  * pieces smaller than a huge page of the host pile up as programs free memory in a scatter, and the usual hand back
  * leaves them. once nothing has been freed for a while they go too, which splits the huge pages of the host that are
- * partly in use. a busy machine never gets here, its next allocations would only fault them back.
+ * used for less than seven eighths. a busy machine never gets here, its next allocations would only fault them back.
  */
 static void sweep_when_quiet(void)
 {
@@ -110,7 +110,7 @@ static void sweep_when_quiet(void)
     if (freed != g_sweep_seen)
         g_sweep_quiet = 0;
     else if (freed >= SWEEP_MIN_PAGES && ++g_sweep_quiet >= SWEEP_QUIET_POLLS) {
-        MmReleaseFreeMemory();
+        MmReleaseFreeMemory(3);
         g_sweep_quiet = 0;
     }
     g_sweep_seen = MmFreedSinceSweep();
