@@ -65,17 +65,11 @@ HRESULT D3dCtxMap(D3dContext *c, ID3D11Resource *resource, UINT sub, D3D11_MAP t
         }
         if (type == D3D11_MAP_WRITE_DISCARD) {
             /* a range the gpu is not using, so the program never waits. */
-            BOOL retired;
-            if (D3dBufferDiscardCb(device, r, &retired)) {
-                if (retired)
-                    D3dContextFlush(c);
-            } else {
-                renaming(c);
-                UINT64 done =
-                  __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
-                if (r->last_use > done && !D3dBufferRename(device, r))
-                    hr = wait_idle(c, r, flags);
-            }
+            renaming(c);
+            UINT64 done =
+              __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
+            if (r->last_use > done && !D3dBufferRename(device, r))
+                hr = wait_idle(c, r, flags);
         } else if (type != D3D11_MAP_WRITE_NO_OVERWRITE) {
             hr = wait_idle(c, r, flags);
         }

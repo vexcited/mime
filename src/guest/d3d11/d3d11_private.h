@@ -258,7 +258,7 @@ typedef enum D3dMemoryKind {
 
 /* the upload ring holds per frame data, renamed buffers and descriptor tables. */
 typedef struct D3dRingChunk D3dRingChunk;
-typedef struct D3dCbChunk D3dCbChunk;
+typedef struct D3dSpares D3dSpares;
 
 typedef struct D3dRingSlice {
     D3dRingChunk *chunk;
@@ -338,8 +338,6 @@ static inline void D3dHeapWritePlain(const D3dHeap *heap, UINT index, VkDeviceAd
 }
 
 UINT D3dHeapAlloc(D3dDevice *device, UINT kind);
-/* count consecutive indices, never freed. 0 when the heap is out of room. */
-UINT D3dHeapAllocRange(D3dDevice *device, UINT kind, UINT count);
 void D3dHeapFree(D3dDevice *device, UINT kind, UINT index);
 void D3dHeapWriteImage(D3dDevice *device, UINT kind, UINT index, const VkImageViewCreateInfo *info, VkImageView view);
 void D3dHeapWriteTexel(D3dDevice *device, UINT kind, UINT index, const VkBufferViewCreateInfo *info,
@@ -348,9 +346,6 @@ void D3dHeapWriteSampler(D3dDevice *device, UINT index, const VkSamplerCreateInf
 void D3dHeapWriteBuffer(D3dDevice *device, UINT index, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize range);
 void D3dHeapWriteStorageBuffer(D3dDevice *device, UINT index, VkBuffer buffer, VkDeviceSize offset,
                                VkDeviceSize range);
-/* count uniform buffer descriptors from index, each stride bytes further in the buffer. */
-void D3dHeapWriteBuffers(D3dDevice *device, UINT index, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize stride,
-                         VkDeviceSize range, UINT count);
 
 struct D3dResource {
     ID3D11Resource *iface; /* a buffer or texture interface. */
@@ -372,7 +367,7 @@ struct D3dResource {
     UINT64 id;
     /* the last recording command list to note its use, so each list notes it once. */
     UINT64 list_mark;
-    /* buffer bytes live in a buffer block, or in the ring once renamed. */
+    /* buffer bytes live in a buffer block. */
     struct {
         UINT size, stride;
         D3dAllocation alloc;
@@ -389,13 +384,10 @@ struct D3dResource {
         BOOL in_table;
         /* where the last command list to give it new bytes keeps them. */
         UINT list_range;
-        /* ranges left behind by renames, for reuse. */
-        void *spares;
+        /* where renames take ranges from, once there was one. */
+        D3dSpares *spares;
         /* uniform buffer descriptor of the whole current range, made on first bind. */
         UINT cbv;
-        /* chunk and descriptor of a dynamic constant buffer discarded into the constant buffer ring. */
-        D3dCbChunk *cb_chunk;
-        UINT cb_cbv;
         /* stream output targets keep their written byte count here, after the data. */
         VkDeviceSize so_counter;
     } buf;
@@ -478,7 +470,8 @@ void D3dSubresourceDecompose(const D3dResource *resource, UINT index, UINT *mip,
 VkExtent3D D3dMipExtent(const D3dResource *resource, UINT mip);
 UINT D3dBufferCbv(D3dResource *resource, UINT offset, UINT size);
 BOOL D3dBufferRename(D3dDevice *device, D3dResource *resource);
-BOOL D3dBufferDiscardCb(D3dDevice *device, D3dResource *resource, BOOL *retired);
+void D3dSparesTrim(D3dDevice *device);
+void D3dSparesDestroy(D3dDevice *device);
 void D3dImageCopyRegions(const D3dResource *resource, UINT index, VkDeviceSize base, VkBufferImageCopy *regions,
                          UINT *count);
 
@@ -868,11 +861,11 @@ struct D3dDevice {
     D3dRingChunk *ring_far;
     UINT ring_local_count;
 
-    /* where dynamic constant buffers go when discarded. the lock is for what other threads give back. */
-    SRWLOCK cb_lock;
-    D3dCbChunk *cb_chunks;
-    D3dCbChunk *cb_current;
-    UINT cb_chunk_count;
+    /* what renames left behind, by size. */
+#define D3D_SPARE_BUCKETS 64
+    D3dSpares *spares[D3D_SPARE_BUCKETS];
+    /* a buffer that took from them was destroyed since the last trim. */
+    BOOL spares_left;
     /* renames of buffers that tables name. */
     UINT table_moves;
 
@@ -997,79 +990,95 @@ VkDescriptorSet D3dRingTableSet(D3dDevice *device, D3dRingChunk *chunk);
 void D3dMemorySweep(D3dDevice *device, BOOL now);
 void D3dMemoryDestroy(D3dDevice *device);
 
-/*
- * a dynamic constant buffer's bytes after a discard: a slice of a chunk that
- * has a uniform buffer descriptor for every 256 bytes, written when a slice
- * starts there or all at once. a chunk is reused once no buffer is in it and
- * the gpu is done with it.
- */
-typedef struct D3dCbSlice {
-    D3dCbChunk *chunk;
-    VkBuffer buffer;
-    VkDeviceSize offset;
-    BYTE *mapped;
-    UINT cbv;
-} D3dCbSlice;
+typedef struct D3dRange {
+    VkDeviceSize offset, size;
+} D3dRange;
 
-/*
- * the immediate context takes slices and gives most of them back, without the lock. what other threads give back
- * is counted apart, so one count alone may be below zero.
- */
-struct D3dCbChunk {
-    D3dCbChunk *next;
-    D3dAllocation alloc;
+struct D3dBlock {
+    D3dBlock *next;
+    D3dMemoryKind kind;
+    BOOL image;
+    UINT type;
+    VkDeviceMemory memory;
+    VkBuffer buffer;
     VkDeviceAddress address;
-    VkDeviceSize head;
-    UINT64 serial;
-    LONG pins;
-    UINT cbv_base;
-    UINT64 freed_serial;
-    LONG freed;
+    BYTE *mapped;
+    VkDeviceSize size;
+    D3dRange *free;
+    UINT free_count, free_capacity;
+    /* since when nothing is in the block, 0 while something is. */
+    ULONGLONG empty_since;
 };
 
-#define D3D_CB_CHUNK_SIZE (4ull << 20)
-#define D3D_CB_STEP 256
+/* a range that a rename left behind. small, a frame goes through thousands. */
+typedef struct D3dSpare {
+  D3dBlock *block;
+  UINT64 serial;
+  UINT offset, size;
+  /* whole-range descriptor, travels with the range. */
+  UINT cbv;
+} D3dSpare;
 
-/* *retired says the previous chunk was retired, and the caller must submit. */
-BOOL D3dCbReplace(D3dDevice *device, D3dCbChunk *old_chunk, UINT64 old_serial, VkDeviceSize size, D3dCbSlice *out,
-                  BOOL *retired);
-void D3dCbUnpin(D3dDevice *device, D3dCbChunk *chunk, UINT64 serial);
-
-/* the descriptor of the slice at offset, exactly as long as the buffer. */
-static inline void D3dCbDescribe(D3dDevice *device, const D3dCbChunk *chunk, VkDeviceSize offset, VkDeviceSize size)
+static inline D3dAllocation D3dSpareAlloc(const D3dSpare *spare)
 {
-    if (device->heap.plain)
-        D3dHeapWritePlain(&device->heap, chunk->cbv_base + (UINT)(offset / D3D_CB_STEP), chunk->address + offset, size);
+  const D3dBlock *block = spare->block;
+
+  return (D3dAllocation){
+    spare->block, block->memory, block->buffer, spare->offset, spare->size,
+    block->mapped + spare->offset
+  };
 }
 
-/* a new range for the buffer: contexts rebind it, tables that name it are stale. */
-static inline void D3dBufferMoved(D3dDevice *device, D3dResource *r)
+/* the spares of one size, in serial order. */
+struct D3dSpares {
+    D3dSpares *next;
+    UINT size;
+    /* a ring, its capacity is a power of two. */
+    UINT head, count, capacity;
+    D3dSpare *list;
+    /* the buffers that take from it, and those destroyed since the last trim. any thread may destroy one. */
+    LONG users, gone;
+};
+
+/* swaps the buffer's range for the one left behind the longest ago. */
+static inline void D3dBufferSwap(D3dDevice *device, D3dResource *r)
 {
-    r->buf.version++;
-    if (r->buf.in_table)
-        __atomic_fetch_add(&device->table_moves, 1, __ATOMIC_RELAXED);
+  D3dSpares *spares = r->buf.spares;
+  UINT mask = spares->capacity - 1;
+  D3dSpare next = spares->list[spares->head];
+  D3dSpare *tail = &spares->list[(spares->head + spares->count) & mask];
+
+  __builtin_prefetch(&spares->list[(spares->head + 4) & mask]);
+
+  /* the old range waits for what was recorded up to now. */
+  *tail = (D3dSpare){
+    r->buf.alloc.block, D3D_MAX(r->last_use, device->next_serial),
+    (UINT)r->buf.alloc.offset, (UINT)r->buf.alloc.size, r->buf.cbv
+  };
+  spares->head = (spares->head + 1) & mask;
+
+  /* contexts rebind it, and tables that name it are stale. */
+  r->buf.alloc = D3dSpareAlloc(&next);
+  r->buf.buffer = r->buf.alloc.buffer;
+  r->buf.offset = r->buf.alloc.offset;
+  r->buf.mapped = r->buf.alloc.mapped;
+  r->buf.cbv = next.cbv;
+  r->buf.version++;
+  if (r->buf.in_table)
+    __atomic_store_n(&device->table_moves, device->table_moves + 1,
+                     __ATOMIC_RELAXED);
 }
 
-/* the discard of a buffer that has a slice, while the chunk has another. */
-static inline BOOL D3dBufferDiscardSlice(D3dDevice *device, D3dResource *r)
+/* a discard that finds a range the gpu is done with, for the immediate context. */
+static inline BOOL D3dBufferDiscard(D3dDevice *device, D3dResource *r)
 {
-    D3dCbChunk *old = r->buf.cb_chunk, *chunk = device->cb_current;
-    VkDeviceSize size = D3D_ALIGN(r->buf.size, D3D_CB_STEP);
-    if (!old || chunk->head + size > D3D_CB_CHUNK_SIZE)
-        return FALSE;
-    VkDeviceSize offset = chunk->head;
-    chunk->head = offset + size;
-    chunk->pins++;
-    old->serial = D3D_MAX(old->serial, D3D_MAX(r->last_use, device->next_serial));
-    old->pins--;
-    r->buf.cb_chunk = chunk;
-    r->buf.cb_cbv = chunk->cbv_base + (UINT)(offset / D3D_CB_STEP);
-    r->buf.buffer = chunk->alloc.buffer;
-    r->buf.offset = chunk->alloc.offset + offset;
-    r->buf.mapped = chunk->alloc.mapped + offset;
-    D3dCbDescribe(device, chunk, offset, r->buf.size);
-    D3dBufferMoved(device, r);
-    return TRUE;
+  const D3dSpares *spares = r->buf.spares;
+  if (!spares || !spares->count ||
+      spares->list[spares->head].serial > device->completed)
+    return FALSE;
+  if (r->last_use > device->completed)
+    D3dBufferSwap(device, r);
+  return TRUE;
 }
 
 /* for CheckFormatSupport. */

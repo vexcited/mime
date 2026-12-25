@@ -7,19 +7,6 @@
 
 #define VTBL_FN(f) ((void *)(f))
 
-typedef struct D3dSpare {
-    D3dAllocation alloc;
-    UINT64 serial;
-    /* whole-range descriptor, travels with the range. */
-    UINT cbv;
-} D3dSpare;
-
-/* old ranges of renamed dynamic buffers, waiting for the gpu: a ring in release order, so in serial order. */
-typedef struct D3dSpares {
-    D3dSpare *list;
-    UINT head, count, capacity;
-} D3dSpares;
-
 static D3dResource *impl(ID3D11Resource *iface)
 {
     return CONTAINING_RECORD((void *)iface, D3dResource, u);
@@ -49,8 +36,6 @@ void D3dResourceAddRef(D3dResource *r) { InterlockedIncrement(&r->child.refs); }
 
 /* ------------------------------------------------------------------ destruction */
 
-static void free_spares(D3dResource *r);
-
 static void free_cbv(D3dDevice *device, UINT64 serial, UINT cbv)
 {
     if (cbv)
@@ -65,8 +50,11 @@ static void destroy(D3dResource *r)
     if (r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
         D3dDeferFree(device, serial, &r->buf.alloc);
         free_cbv(device, serial, r->buf.cbv);
-        D3dCbUnpin(device, r->buf.cb_chunk, serial);
-        free_spares(r);
+        if (r->buf.spares) {
+          InterlockedIncrement(&r->buf.spares->gone);
+          InterlockedDecrement(&r->buf.spares->users);
+          __atomic_store_n(&device->spares_left, TRUE, __ATOMIC_RELEASE);
+        }
         HeapFree(GetProcessHeap(), 0, r->buf.shadow);
     } else {
         D3dDefer(device, serial, D3D_GARBAGE_IMAGE, (UINT64)r->tex.image);
@@ -88,106 +76,117 @@ void D3dResourceRelease(D3dResource *r)
         destroy(r);
 }
 
-/* ------------------------------------------------------------------ dynamic buffer slices */
+/* ------------------------------------------------------------------ ranges left behind by renames */
 
-static D3dSpares *spares_of(D3dResource *r) { return (D3dSpares *)r->buf.spares; }
+static D3dSpares *spares_of(D3dDevice *device, UINT size)
+{
+  UINT bucket = (size / 4 * 0x9E3779B1u) >> 26;
+  D3dSpares *spares = device->spares[bucket];
+
+  while (spares && spares->size != size)
+    spares = spares->next;
+  if (spares)
+    return spares;
+
+  spares = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*spares));
+  if (!spares)
+    return nullptr;
+  spares->size = size;
+  spares->next = device->spares[bucket];
+  device->spares[bucket] = spares;
+  return spares;
+}
+
+static BOOL grow_spares(D3dSpares *spares)
+{
+  UINT capacity = spares->capacity ? spares->capacity * 2 : 16;
+  D3dSpare *list =
+    HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*list));
+
+  if (!list)
+    return FALSE;
+  for (UINT i = 0; i < spares->count; i++)
+    list[i] = spares->list[(spares->head + i) & (spares->capacity - 1)];
+  HeapFree(GetProcessHeap(), 0, spares->list);
+  spares->list = list;
+  spares->capacity = capacity;
+  spares->head = 0;
+  return TRUE;
+}
 
 /*
- * a discarded dynamic constant buffer takes a new slice of the constant buffer ring, whose descriptors already
- * exist. buffers on a range of their own keep using D3dBufferRename: those renamed before, and those the ring had
- * no slice left for.
+ * takes a range the gpu is done with, or a new one. buffers of one size share
+ * what they leave behind, so that the next range is always close in memory to
+ * the last one: a scene renames thousands a frame.
  */
-BOOL D3dBufferDiscardCb(D3dDevice *device, D3dResource *r, BOOL *retired)
-{
-    *retired = FALSE;
-    if (r->usage != D3D11_USAGE_DYNAMIC || !(r->bind & D3D11_BIND_CONSTANT_BUFFER) || r->buf.spares)
-        return FALSE;
-    D3dCbSlice slice;
-    if (!D3dCbReplace(device, r->buf.cb_chunk, D3D_MAX(r->last_use, device->next_serial), r->buf.size, &slice, retired))
-        return FALSE;
-    r->buf.cb_chunk = slice.chunk;
-    r->buf.cb_cbv = slice.cbv;
-    r->buf.buffer = slice.buffer;
-    r->buf.offset = slice.offset;
-    r->buf.mapped = slice.mapped;
-    D3dBufferMoved(device, r);
-    return TRUE;
-}
-
-/* takes a range the gpu is done with, or a new one. the old range waits for what was recorded up to now. */
 BOOL D3dBufferRename(D3dDevice *device, D3dResource *r)
 {
-    D3dSpares *spares = spares_of(r);
-    if (!spares) {
-        spares = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*spares));
-        if (!spares)
-            return FALSE;
-        r->buf.spares = spares;
-    }
-    /* asking the gpu for its progress costs a round trip, so only do it before growing. */
-    BOOL reuse = spares->count && (spares->list[spares->head].serial <= device->completed ||
-                                   spares->list[spares->head].serial <= D3dCompleted(device));
-    D3dAllocation next;
-    UINT cbv = 0;
-    if (reuse) {
-        next = spares->list[spares->head].alloc;
-        cbv = spares->list[spares->head].cbv;
-        spares->head = (spares->head + 1) % spares->capacity;
-        spares->count--;
-    } else if (FAILED(D3dAllocBuffer(device, D3D_MEMORY_LOCAL, r->buf.size, 256, &next))) {
-        return FALSE;
-    } else {
-        device->renames++;
-    }
-    if (spares->count == spares->capacity) {
-        UINT capacity = spares->capacity ? spares->capacity * 2 : 4;
-        D3dSpare *list = HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*list));
-        if (!list) {
-            D3dFree(device, &next);
-            free_cbv(device, 0, cbv);
-            return FALSE;
-        }
-        for (UINT i = 0; i < spares->count; i++)
-            list[i] = spares->list[(spares->head + i) % spares->capacity];
-        HeapFree(GetProcessHeap(), 0, spares->list);
-        spares->list = list;
-        spares->head = 0;
-        spares->capacity = capacity;
-    }
-    D3dSpare *tail = &spares->list[(spares->head + spares->count++) % spares->capacity];
-    tail->alloc = r->buf.alloc;
-    tail->serial = D3D_MAX(r->last_use, device->next_serial);
-    tail->cbv = r->buf.cbv;
-    /*
-     * a buffer the constant buffer ring had no slice left for leaves it. the ring's chunks come back only once no
-     * buffer sits in them, and a scene's buffers written once stay in theirs: the ones written every frame would
-     * wait for the gpu at each discard.
-     */
-    D3dCbUnpin(device, r->buf.cb_chunk, D3D_MAX(r->last_use, device->next_serial));
-    r->buf.cb_chunk = nullptr;
-    r->buf.cb_cbv = 0;
-    r->buf.cbv = cbv;
-    r->buf.alloc = next;
-    r->buf.buffer = next.buffer;
-    r->buf.offset = next.offset;
-    r->buf.mapped = next.mapped;
-    D3dBufferMoved(device, r);
-    return TRUE;
+  D3dSpares *spares = r->buf.spares;
+
+  if (!spares) {
+    spares = spares_of(device, r->buf.size);
+    if (!spares)
+      return FALSE;
+    InterlockedIncrement(&spares->users);
+    r->buf.spares = spares;
+  }
+
+  /* asking the gpu for its progress costs a round trip, so only do it before growing. */
+  if (!spares->count ||
+      (spares->list[spares->head].serial > device->completed &&
+       spares->list[spares->head].serial > D3dCompleted(device))) {
+    if (spares->count == spares->capacity && !grow_spares(spares))
+      return FALSE;
+    D3dAllocation fresh;
+    if (FAILED(D3dAllocBuffer(device, D3D_MEMORY_LOCAL, r->buf.size, 256, &fresh)))
+      return FALSE;
+    device->renames++;
+    spares->head = (spares->head - 1) & (spares->capacity - 1);
+    spares->list[spares->head] = (D3dSpare){
+      fresh.block, 0, (UINT)fresh.offset, (UINT)fresh.size
+    };
+    spares->count++;
+  }
+  D3dBufferSwap(device, r);
+  return TRUE;
 }
 
-static void free_spares(D3dResource *r)
+/* gives back the part of the spares that destroyed buffers were the reason for. */
+void D3dSparesTrim(D3dDevice *device)
 {
-    D3dSpares *spares = spares_of(r);
-    if (!spares)
-        return;
-    for (UINT i = 0; i < spares->count; i++) {
-        D3dSpare *spare = &spares->list[(spares->head + i) % spares->capacity];
-        D3dDeferFree(r->child.device, spare->serial, &spare->alloc);
-        free_cbv(r->child.device, spare->serial, spare->cbv);
+  if (!__atomic_load_n(&device->spares_left, __ATOMIC_RELAXED) ||
+      !__atomic_exchange_n(&device->spares_left, FALSE, __ATOMIC_ACQUIRE))
+    return;
+
+  for (UINT i = 0; i < D3D_SPARE_BUCKETS; i++) {
+    for (D3dSpares *spares = device->spares[i]; spares; spares = spares->next) {
+      UINT gone = (UINT)InterlockedExchange(&spares->gone, 0);
+      UINT users = (UINT)__atomic_load_n(&spares->users, __ATOMIC_RELAXED);
+      if (!gone)
+        continue;
+      UINT drop = (UINT)((UINT64)spares->count * gone / (users + gone));
+      for (; drop; drop--) {
+        D3dSpare *spare = &spares->list[spares->head];
+        D3dAllocation alloc = D3dSpareAlloc(spare);
+        D3dDeferFree(device, spare->serial, &alloc);
+        free_cbv(device, spare->serial, spare->cbv);
+        spares->head = (spares->head + 1) & (spares->capacity - 1);
+        spares->count--;
+      }
     }
-    HeapFree(GetProcessHeap(), 0, spares->list);
-    HeapFree(GetProcessHeap(), 0, spares);
-    r->buf.spares = nullptr;
+  }
+}
+
+void D3dSparesDestroy(D3dDevice *device)
+{
+  for (UINT i = 0; i < D3D_SPARE_BUCKETS; i++) {
+    while (device->spares[i]) {
+      D3dSpares *spares = device->spares[i];
+      device->spares[i] = spares->next;
+      HeapFree(GetProcessHeap(), 0, spares->list);
+      HeapFree(GetProcessHeap(), 0, spares);
+    }
+  }
 }
 
 /* 0 for none. */
@@ -197,8 +196,6 @@ UINT D3dBufferCbv(D3dResource *r, UINT offset, UINT size)
         return 0;
     size = D3D_MIN(size, r->buf.size - offset);
     UINT whole = D3D_MIN(r->buf.size, D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16);
-    if (r->buf.cb_chunk && !offset && D3D_MIN(size, whole) == whole)
-        return r->buf.cb_cbv;
     if (offset || D3D_MIN(size, whole) != whole)
         return D3dCbvIndex(r->child.device, r->buf.buffer, r->buf.offset + offset, size);
     /* the usual whole-range binding has its own descriptor, carried along by renames. */

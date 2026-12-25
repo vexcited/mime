@@ -372,6 +372,7 @@ static void destroy_device(D3dDevice *device)
         device->completed = device->next_serial;
         if (device->immediate)
             D3dContextDestroy(device->immediate);
+        D3dSparesDestroy(device);
         D3dPipelinesDestroy(device);
         D3dCollectGarbage(device);
         D3dVideoDeviceDestroy(device);

@@ -548,7 +548,7 @@ static void mark_read(D3dContext *c, D3dResource *r, VkPipelineStageFlags2 stage
 {
     if (!r || c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE)
         return;
-    if (r->usage == D3D11_USAGE_IMMUTABLE || r->buf.cb_chunk)
+    if (r->usage == D3D11_USAGE_IMMUTABLE)
         return;
     UINT64 serial = c->child.device->next_serial;
     if (serial != c->hazard_serial) {
@@ -854,6 +854,7 @@ VkCommandBuffer D3dContextBufferCommands(D3dContext *c)
 UINT64 D3dContextSubmit(D3dContext *c, const VkSemaphoreSubmitInfo *wait, const VkSemaphoreSubmitInfo *signal)
 {
     D3dDevice *device = c->child.device;
+    D3dSparesTrim(device);
     if (c->pending_clear_count)
         D3dContextFlushClears(c);
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -2091,9 +2092,9 @@ static UINT cb_value(D3dContext *c, const D3dStageState *s, UINT slot)
     D3dResource *r = s->cb[slot];
     if (!r)
         return 0;
-    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE && r->buf.cb_chunk && !s->cb_first[slot] &&
+    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE && r->buf.cbv && !s->cb_first[slot] &&
         s->cb_count[slot] >= D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT)
-        return r->buf.cb_cbv;
+        return r->buf.cbv;
     const D3dRingSlice *slice = D3dContextListRange(c, r);
     UINT first = s->cb_first[slot] * 16;
     if (!slice)
@@ -2709,8 +2710,7 @@ static void check_stage_hazards(D3dContext *c, D3dStage stage, BOOL include_uav,
         UINT slot = (UINT)__builtin_ctz(cb_mask);
         cb_mask &= cb_mask - 1;
         D3dResource *r = s->cb[slot];
-        if (r && !r->buf.cb_chunk)
-            check_read_hazard(c, r, st, src_s, src_a, dst_s);
+        check_read_hazard(c, r, st, src_s, src_a, dst_s);
     }
     for (UINT k = 0; k < info->table_count; k++) {
         UINT entry = info->table_entries[k];
@@ -2718,8 +2718,7 @@ static void check_stage_hazards(D3dContext *c, D3dStage stage, BOOL include_uav,
             continue;
         if (entry < DXBC_TABLE_SAMPLER) {
             D3dResource *r = s->cb[entry - DXBC_TABLE_CB];
-            if (r && !r->buf.cb_chunk)
-                check_read_hazard(c, r, st, src_s, src_a, dst_s);
+            check_read_hazard(c, r, st, src_s, src_a, dst_s);
         } else if (entry < DXBC_TABLE_SRV) {
             continue;
         } else if (entry < DXBC_TABLE_UAV) {
@@ -3302,7 +3301,7 @@ static HRESULT STDMETHODCALLTYPE map(ID3D11DeviceContext4 *iface, ID3D11Resource
     }
     c->settled = D3D_UNSETTLED;
     if (type == D3D11_MAP_WRITE_DISCARD && whole &&
-        D3dBufferDiscardSlice(c->child.device, r)) {
+        D3dBufferDiscard(c->child.device, r)) {
         *mapped = (D3D11_MAPPED_SUBRESOURCE){r->buf.mapped, r->buf.size, r->buf.size};
         return S_OK;
     }
@@ -4146,6 +4145,8 @@ void D3dContextDestroy(D3dContext *c)
     c->pending_clear_count = 0;
     leave_targets(c);
     clear_state(c);
+    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      D3dSparesTrim(device);
     D3dQueriesRelease(c);
     /* an unfinished recording never reached the gpu. */
     for (UINT i = 0; i < c->list_chunk_count; i++)
