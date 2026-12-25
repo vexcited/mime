@@ -638,6 +638,40 @@ void D3dContextMarkTransfer(D3dContext *c, D3dResource *src, D3dResource *dst, U
 
 static void end_stream_output(D3dContext *c, VkCommandBuffer cmd);
 
+static void draw_to(D3dView **slot, D3dView *view)
+{
+  if (view)
+    InterlockedIncrement(&view->lives);
+  D3dViewLetGo(*slot);
+  *slot = view;
+}
+
+static void leave_targets(D3dContext *c)
+{
+  for (UINT i = 0; i < c->pass_rtv_count; i++)
+    draw_to(&c->pass_rtv[i], nullptr);
+  c->pass_rtv_count = 0;
+  draw_to(&c->pass_dsv, nullptr);
+}
+
+/* whether a draw could go on in the open pass. */
+static BOOL pass_has_targets(const D3dContext *c)
+{
+  BOOL bound = c->dsv != nullptr;
+
+  if (!c->rendering || c->pass_dsv != c->dsv ||
+      c->pass_rtv_count != c->rtv_count)
+    return FALSE;
+  for (UINT i = 0; i < c->rtv_count; i++) {
+    if (c->pass_rtv[i] != c->rtv[i])
+      return FALSE;
+    bound |= c->rtv[i] != nullptr;
+  }
+
+  /* without attachments the viewport supplies the render area. */
+  return bound;
+}
+
 static void end_rendering(D3dContext *c)
 {
     if (!c->rendering)
@@ -650,19 +684,19 @@ static void end_rendering(D3dContext *c)
     c->settled = D3D_UNSETTLED;
     c->draw_hazards_clean = FALSE;
     if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
-        for (UINT i = 0; i < c->rtv_count; i++)
-            if (c->rtv[i])
-                mark_write(c, c->rtv[i]->resource, ~0u, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        for (UINT i = 0; i < c->pass_rtv_count; i++)
+            if (c->pass_rtv[i])
+                mark_write(c, c->pass_rtv[i]->resource, ~0u, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        if (c->dsv) {
+        if (c->pass_dsv) {
           VkPipelineStageFlags2 ds_st =
             VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
             VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
           if (c->rp_dsv_store)
-            mark_write(c, c->dsv->resource, ~0u, ds_st,
+            mark_write(c, c->pass_dsv->resource, ~0u, ds_st,
                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
           else
-            mark_read(c, c->dsv->resource, ds_st);
+            mark_read(c, c->pass_dsv->resource, ds_st);
         }
         if (c->rp_wrote_uav)
             for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
@@ -679,6 +713,7 @@ static void end_rendering(D3dContext *c)
     } else {
         c->pending_barrier = TRUE;
     }
+    leave_targets(c);
 }
 
 void D3dContextEndRendering(D3dContext *c) { end_rendering(c); }
@@ -1428,10 +1463,7 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
 {
     count = D3D_MIN(count, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
     D3dView *d = D3dViewFrom(depth, D3D_VIEW_DSV);
-    /* Finish the pass while its writes still refer to the old views. */
     BOOL same = c->rtv_count == count && c->dsv == d;
-    if (!same)
-      end_rendering(c);
     BOOL bound = d != nullptr;
     for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
         D3dView *v = i < count && views ? D3dViewFrom(views[i], D3D_VIEW_RTV) : nullptr;
@@ -1439,20 +1471,17 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
             unbind_inputs(c, v->resource, v);
             bound = TRUE;
         }
-        if (same && c->rtv[i] != v) {
-          end_rendering(c);
-          same = FALSE;
-        }
+        same &= c->rtv[i] == v;
         ref_view(c, &c->rtv[i], v);
     }
     c->rtv_count = count;
     if (d)
         unbind_inputs(c, d->resource, d);
     ref_view(c, &c->dsv, d);
-    /* Without attachments the viewport supplies the render area. */
     if (same && bound)
         return;
-    c->targets_dirty = TRUE;
+    /* games often bind others and come back without a draw in between. */
+    c->targets_dirty = !pass_has_targets(c);
     c->outputs_dirty = TRUE;
     c->draw_hazards_clean = FALSE;
 }
@@ -1465,8 +1494,7 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
 void D3dContextUnbindResource(D3dContext *c, D3dResource *r)
 {
     D3D_SYNC(c);
-    if (c->rendering && bound_as_output(c, r))
-      end_rendering(c);
+    end_rendering(c);
     unbind_inputs(c, r, nullptr);
     BOOL outputs = FALSE;
     for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
@@ -2564,6 +2592,10 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
     device->vk.vkCmdBeginRendering(cmd, &info);
     c->rendering = TRUE;
     c->targets_dirty = FALSE;
+    c->pass_rtv_count = c->rtv_count;
+    for (UINT i = 0; i < c->rtv_count; i++)
+      draw_to(&c->pass_rtv[i], c->rtv[i]);
+    draw_to(&c->pass_dsv, c->dsv);
     if (c->render_samples != samples || c->render_color_count != c->rtv_count)
         c->om_dirty = c->blend_dirty = TRUE;
     UINT depth_kind = c->dsv ? c->dsv->range.aspectMask |
@@ -3592,6 +3624,7 @@ static HRESULT STDMETHODCALLTYPE finish_command_list(ID3D11DeviceContext4 *iface
     if (c->rendering) {
         device->vk.vkCmdEndRendering(c->cmd->buffer);
         c->rendering = FALSE;
+        leave_targets(c);
     }
     D3dBarrier(c->cmd->buffer, device);
     device->vk.vkEndCommandBuffer(c->cmd->buffer);
@@ -4111,6 +4144,7 @@ void D3dContextDestroy(D3dContext *c)
     for (UINT i = 0; i < c->pending_clear_count; i++)
         c->pending_clears[i].view->iface.rtv.lpVtbl->Release(&c->pending_clears[i].view->iface.rtv);
     c->pending_clear_count = 0;
+    leave_targets(c);
     clear_state(c);
     D3dQueriesRelease(c);
     /* an unfinished recording never reached the gpu. */

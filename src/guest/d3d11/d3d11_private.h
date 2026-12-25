@@ -494,6 +494,8 @@ struct D3dView {
         ID3D11UnorderedAccessView1 uav;
     } iface;
     D3dChild child;
+    /* one for all references of the program, and one for each pass drawing to it. */
+    LONG lives;
     D3dViewKind kind;
     D3dResource *resource;
     union {
@@ -526,6 +528,7 @@ struct D3dView {
 
 D3dView *D3dViewFrom(void *iface, D3dViewKind kind);
 void D3dViewRefresh(D3dView *view);
+void D3dViewLetGo(D3dView *view);
 
 /* ------------------------------------------------------------------ states */
 
@@ -1231,6 +1234,10 @@ struct D3dContext {
     D3dView *om_uav[D3D11_1_UAV_SLOT_COUNT];
     UINT om_uav_start;
     BOOL targets_dirty, rs_dirty, om_dirty, blend_dirty, viewports_dirty;
+    /* what the open pass draws to. others may be bound until the next draw. */
+    D3dView *pass_rtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    UINT pass_rtv_count;
+    D3dView *pass_dsv;
     /* every resource bound for output, to check inputs against. */
     D3dResource *outputs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT + 1 + 2 * D3D11_1_UAV_SLOT_COUNT +
                          D3D11_SO_BUFFER_SLOT_COUNT];

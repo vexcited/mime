@@ -63,12 +63,18 @@ static void view_destroy(D3dView *view)
     HeapFree(GetProcessHeap(), 0, view);
 }
 
+void D3dViewLetGo(D3dView *view)
+{
+  if (view && !InterlockedDecrement(&view->lives))
+    view_destroy(view);
+}
+
 static ULONG STDMETHODCALLTYPE view_release(void *iface)
 {
     D3dView *view = impl(iface);
     ULONG refs = InterlockedDecrement(&view->child.refs);
     if (!refs)
-        view_destroy(view);
+        D3dViewLetGo(view);
     return refs;
 }
 
@@ -793,6 +799,7 @@ HRESULT D3dCreateView(D3dDevice *device, D3dViewKind kind, ID3D11Resource *resou
     if (!view)
         return E_OUTOFMEMORY;
     D3dChildInit(&view->child, device);
+    view->lives = 1;
     view->kind = kind;
     view->resource = r;
     D3dResourceAddRef(r);
