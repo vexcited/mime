@@ -217,7 +217,7 @@ void D12EndQuery(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYPE type
  * copies results in Direct3D's layout, then resets the queries for reuse. Direct3D lets a program resolve queries it
  * never ended, or resolved already, and gets whatever is there. a vulkan copy that waits for those would wait for
  * good, so only queries ended earlier on this command list use WAIT_BIT without a pipeline drain; others emit a
- * coalesced ALL_COMMANDS->COPY barrier and copy without waiting.
+ * coalesced barrier and copy without waiting.
  */
 void D12ResolveQueries(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT start, UINT count,
                        D12Resource *dst, UINT64 offset)
@@ -251,7 +251,13 @@ void D12ResolveQueries(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYP
         if (list->query_barrier_needed) {
             VkMemoryBarrier2 qb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             qb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            qb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            /*
+             * NVIDIA looks whether a result is ready the way it reads
+             * indirect arguments: a barrier for the copy alone loses it.
+             */
+            qb.dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                              VK_PIPELINE_STAGE_2_COPY_BIT;
+            qb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
             VkDependencyInfo qdep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
             qdep.memoryBarrierCount = 1;
             qdep.pMemoryBarriers = &qb;
