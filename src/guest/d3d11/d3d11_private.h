@@ -1194,6 +1194,8 @@ struct D3dContext {
     BOOL xfb_active;
     UINT render_samples;
     UINT render_color_count;
+    /* its depth view's aspects and read only flags. */
+    UINT render_depth;
 
     /* the input assembler. */
     D3dInputLayout *layout;

@@ -2566,6 +2566,12 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
     c->targets_dirty = FALSE;
     if (c->render_samples != samples || c->render_color_count != c->rtv_count)
         c->om_dirty = c->blend_dirty = TRUE;
+    UINT depth_kind = c->dsv ? c->dsv->range.aspectMask |
+                               c->dsv->desc.dsv.Flags << 16 : 0;
+    if (c->render_depth != depth_kind) {
+      c->render_depth = depth_kind;
+      c->om_dirty = TRUE;
+    }
     /* pixel shaders may read the sample count from their table. */
     if (c->render_samples != samples)
         c->stages[D3D_PS].table_valid = FALSE;
