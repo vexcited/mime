@@ -297,8 +297,17 @@ typedef struct PresentJob {
     PresentPoint ready;
 } PresentJob;
 
+/* The queue that shows images, and the presents on others since its last. */
+typedef struct DisplayQueue {
+  VkQueue queue;
+  uint32_t others;
+} DisplayQueue;
+
+#define DISPLAY_MOVES 64u
+
 typedef struct MvkWsi {
     Swapchain *swapchains;
+    DisplayQueue display[64]; /* by the first queue of a family. */
     /* the presenting thread and its presents, under lock. */
     pthread_t thread;
     bool running, busy, stop;
@@ -3397,6 +3406,38 @@ static bool start_presenting(MvkConnection *c, MvkWsi *w, uint32_t slot)
 }
 
 /*
+ * One queue for each family writes the images of the display and of captures.
+ * It is the one the program presents on, since the card needs some 65 us to go
+ * from one queue to another. Application waits stay on their original queue.
+ */
+static VkQueue display_queue(MvkConnection *c, MvkWsi *w, uint32_t slot)
+{
+  uint32_t first = 0;
+  while (c->queues[first].family != c->queues[slot].family)
+    first++;
+  VkQueue queue = c->queues[slot].queue;
+  if (!w)
+    return c->queues[first].queue;
+
+  DisplayQueue *d = &w->display[first];
+  if (!d->queue)
+    d->queue = queue;
+  if (d->queue == queue) {
+    d->others = 0;
+    return queue;
+  }
+  if (++d->others < DISPLAY_MOVES)
+    return d->queue;
+
+  mvk_wsi_drain(c);
+  pthread_mutex_lock(&c->queue_lock);
+  c->fn.vkQueueWaitIdle(d->queue);
+  pthread_mutex_unlock(&c->queue_lock);
+  *d = (DisplayQueue){queue};
+  return queue;
+}
+
+/*
  * (queue id, wait count, semaphore ids, timeline id and value or 0, count, then
  * (swapchain id, index, window, client rect) each)
  */
@@ -3432,15 +3473,7 @@ void mvk_wsi_present(MvkCall *call)
       waits.stages[waits.count++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     }
 
-    /* Each family uses one queue for display and capture image writes.
-     * Application waits stay on their original queue. */
-    VkQueue display = queue;
-    for (uint32_t i = 0; i < slot; i++) {
-      if (c->queues[i].family == family) {
-        display = c->queues[i].queue;
-        break;
-      }
-    }
+    VkQueue display = display_queue(c, w, slot);
 
     /* Consume binary semaphores before the guest can signal them again. */
     PresentPoint ready = {};
