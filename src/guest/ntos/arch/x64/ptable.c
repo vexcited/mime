@@ -307,12 +307,8 @@ BOOLEAN MiSelfMapFault(ULONG_PTR va)
       }
       else {
         if (as->CreationLock) {
-          ULONG_PTR expected = 0;
-          if (!__atomic_compare_exchange_n(&as->CreationLock->Value, &expected,
-                                           1, FALSE, __ATOMIC_ACQUIRE,
-                                           __ATOMIC_RELAXED)) {
+          if (!ExTryAcquirePushLockExclusiveEx(as->CreationLock, 0))
             return FALSE;
-          }
           creation_locked = TRUE;
         }
         if (!ExTryToAcquireFastMutex(&as->Lock)) {

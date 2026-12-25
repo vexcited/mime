@@ -1390,6 +1390,10 @@ NTKERNELAPI void FASTCALL ExfAcquirePushLockExclusive(PEX_PUSH_LOCK lock);
 NTKERNELAPI void FASTCALL ExfReleasePushLockExclusive(PEX_PUSH_LOCK lock);
 NTKERNELAPI void FASTCALL ExfAcquirePushLockShared(PEX_PUSH_LOCK lock);
 NTKERNELAPI void FASTCALL ExfReleasePushLockShared(PEX_PUSH_LOCK lock);
+NTKERNELAPI BOOLEAN NTAPI ExTryAcquirePushLockExclusiveEx(PEX_PUSH_LOCK lock,
+                                                          ULONG flags);
+NTKERNELAPI BOOLEAN NTAPI ExTryAcquirePushLockSharedEx(PEX_PUSH_LOCK lock,
+                                                       ULONG flags);
 NTKERNELAPI NTSTATUS NTAPI ExInitializeResourceLite(PERESOURCE resource);
 NTKERNELAPI NTSTATUS NTAPI ExDeleteResourceLite(PERESOURCE resource);
 NTKERNELAPI BOOLEAN NTAPI ExAcquireResourceExclusiveLite(PERESOURCE resource, BOOLEAN wait);

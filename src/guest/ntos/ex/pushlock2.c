@@ -2,8 +2,11 @@
 
 /*
  * the push lock routines past the plain ones of ke/irql.c: conversion, cache aware locks, and waiting on an address
- * guarded by a push lock. the word of a push lock is 1 when held exclusive and 0x11 when one thread holds it shared.
+ * guarded by a push lock. the word of a push lock is 1 when held exclusive and 0x11 when one thread holds it shared,
+ * and 2 more while threads wait for it.
  */
+#define PUSH_LOCK_LOCKED 1
+#define PUSH_LOCK_WAITING 2
 #define PUSH_LOCK_SHARED_ONE 0x11
 #define CACHE_AWARE_SLOTS 32
 #define PUSH_LOCK_FLAGS_VALID 7
@@ -26,8 +29,14 @@ static void check_flags(ULONG flags, PVOID lock)
 BOOLEAN NTAPI ExTryConvertPushLockSharedToExclusiveEx(PEX_PUSH_LOCK lock, ULONG flags)
 {
     check_flags(flags, lock);
-    ULONG_PTR expected = PUSH_LOCK_SHARED_ONE;
-    return __atomic_compare_exchange_n(&lock->Value, &expected, 1, FALSE, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    ULONG_PTR value = __atomic_load_n(&lock->Value, __ATOMIC_RELAXED);
+    while ((value & ~(ULONG_PTR)PUSH_LOCK_WAITING) == PUSH_LOCK_SHARED_ONE) {
+      ULONG_PTR next = value - PUSH_LOCK_SHARED_ONE + PUSH_LOCK_LOCKED;
+      if (__atomic_compare_exchange_n(&lock->Value, &value, next, TRUE,
+                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return TRUE;
+    }
+    return FALSE;
 }
 
 PVOID NTAPI ExAllocateCacheAwarePushLock(UCHAR flags)
@@ -90,7 +99,7 @@ void NTAPI ExReleaseCacheAwarePushLockSharedEx(PEX_PUSH_LOCK slot, ULONG flags)
 
 /*
  * waits while the value at the address still equals the one compared with, as WaitOnAddress does for user mode. the
- * waiter looks again each millisecond, the way mime's push locks wait, so an unblock needs no list of waiters.
+ * waiter looks again each millisecond, so an unblock needs no list of waiters.
  */
 NTSTATUS NTAPI ExBlockOnAddressPushLock(PEX_PUSH_LOCK lock, PVOID address, PVOID compare, SIZE_T size,
                                         PLARGE_INTEGER timeout)
@@ -121,34 +130,23 @@ void FASTCALL ExConvertPushLockExclusiveToShared(PEX_PUSH_LOCK lock)
 {
   if (!lock)
     return;
-  ULONG_PTR expected = 1;
-  __atomic_compare_exchange_n(&lock->Value, &expected, PUSH_LOCK_SHARED_ONE,
-                              FALSE, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+  /* a woken thread that wanted it exclusive marks itself waiting again. */
+  if (__atomic_exchange_n(&lock->Value, PUSH_LOCK_SHARED_ONE,
+                          __ATOMIC_RELEASE) & PUSH_LOCK_WAITING)
+    KiWakePushLock(lock);
 }
 
 BOOLEAN FASTCALL ExfTryAcquirePushLockShared(PEX_PUSH_LOCK lock)
 {
-  if (!lock)
-    return FALSE;
-  ULONG_PTR cur = __atomic_load_n(&lock->Value, __ATOMIC_RELAXED);
-  for (;;) {
-    if (cur == 1)
-      return FALSE;
-    ULONG_PTR next = (cur == 0) ? PUSH_LOCK_SHARED_ONE : (cur + 0x10);
-    if (__atomic_compare_exchange_n(&lock->Value, &cur, next, FALSE,
-                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-      return TRUE;
-    }
-  }
+  return lock && ExTryAcquirePushLockSharedEx(lock, 0);
 }
 
+/* for a driver that let the lock go in its own code and saw threads wait. */
 void FASTCALL ExfTryToWakePushLock(PEX_PUSH_LOCK lock)
 {
-  if (!lock)
-    return;
-  ULONG_PTR expected = 1;
-  __atomic_compare_exchange_n(&lock->Value, &expected, 0, FALSE,
-                              __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+  if (lock && __atomic_load_n(&lock->Value, __ATOMIC_ACQUIRE) ==
+              PUSH_LOCK_WAITING)
+    KiWakePushLock(lock);
 }
 
 BOOLEAN NTAPI ExTryAcquireCacheAwarePushLockExclusiveEx(PVOID lock,
@@ -159,9 +157,7 @@ BOOLEAN NTAPI ExTryAcquireCacheAwarePushLockExclusiveEx(PVOID lock,
     return FALSE;
   CACHE_AWARE_PUSH_LOCK *l = lock;
   for (ULONG i = 0; i < CACHE_AWARE_SLOTS; i++) {
-    ULONG_PTR expected = 0;
-    if (!__atomic_compare_exchange_n(&l->Locks[i]->Value, &expected, 1, FALSE,
-                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    if (!ExTryAcquirePushLockExclusiveEx(l->Locks[i], 0)) {
       while (i-- > 0)
         ExfReleasePushLockExclusive(l->Locks[i]);
       return FALSE;

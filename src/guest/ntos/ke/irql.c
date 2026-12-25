@@ -573,83 +573,191 @@ void NTAPI ExInitializePushLock(PEX_PUSH_LOCK lock)
 }
 
 /*
- * a push lock as windows lays one out: bit 0 locked, the count of shared owners from bit 4, so a lock held shared is
- * 0x11 and up. waiters poll, which windows does not; nothing outside these calls reads the word.
+ * a push lock as windows lays one out: bit 0 locked, bit 1 while threads wait
+ * for it, the count of shared owners from bit 4, so a lock held shared is 0x11
+ * and up. windows links the waiters into the word, here they stand in a table
+ * by the address of the lock. a free lock keeps bit 1 until a woken thread has
+ * taken it, and like a fast mutex it goes to whoever comes first.
  */
 #define PUSH_LOCK_LOCKED 1
+#define PUSH_LOCK_WAITING 2
 #define PUSH_LOCK_SHARE 0x10
+#define PUSH_WAIT_BUCKETS 64
 
-static void push_lock_pause(void)
+typedef struct {
+  LIST_ENTRY Links;
+  PEX_PUSH_LOCK Lock;
+  BOOLEAN Shared;
+  KEVENT Event;
+} PUSH_WAITER;
+
+typedef struct __attribute__((aligned(64))) {
+  volatile LONG Lock;
+  LIST_ENTRY Waiters;
+} PUSH_WAIT_BUCKET;
+
+static PUSH_WAIT_BUCKET g_push_waits[PUSH_WAIT_BUCKETS];
+
+static PUSH_WAIT_BUCKET *lock_push_waits(PEX_PUSH_LOCK lock, PULONG64 state)
 {
-    if (KiCurrentIrql() < DISPATCH_LEVEL) {
-        LARGE_INTEGER t = {.QuadPart = -10000};
-        KeDelayExecutionThread(KernelMode, FALSE, &t);
-    } else {
-        KiPause();
+  ULONG64 hash = ((ULONG_PTR)lock >> 3) * 0x9E3779B97F4A7C15ull;
+  PUSH_WAIT_BUCKET *bucket = &g_push_waits[hash >> 58];
+
+  *state = KiDisableInterrupts();
+  while (__atomic_exchange_n(&bucket->Lock, 1, __ATOMIC_ACQUIRE))
+    KiPause();
+  if (!bucket->Waiters.Flink)
+    InitializeListHead(&bucket->Waiters);
+
+  return bucket;
+}
+
+static void unlock_push_waits(PUSH_WAIT_BUCKET *bucket, ULONG64 state)
+{
+  __atomic_store_n(&bucket->Lock, 0, __ATOMIC_RELEASE);
+  KiRestoreInterrupts(state);
+}
+
+/* what the word becomes, 0 when the thread has to wait. */
+static ULONG_PTR push_lock_taken(ULONG_PTR value, BOOLEAN shared)
+{
+  ULONG_PTR held = value & ~(ULONG_PTR)PUSH_LOCK_WAITING;
+
+  if (!held)
+    return value | PUSH_LOCK_LOCKED | (shared ? PUSH_LOCK_SHARE : 0);
+  return shared && held >= PUSH_LOCK_SHARE ? value + PUSH_LOCK_SHARE : 0;
+}
+
+static BOOLEAN try_push_lock(PEX_PUSH_LOCK lock, BOOLEAN shared)
+{
+  ULONG_PTR value = __atomic_load_n(&lock->Value, __ATOMIC_RELAXED), next;
+
+  while ((next = push_lock_taken(value, shared)) != 0)
+    if (__atomic_compare_exchange_n(&lock->Value, &value, next, TRUE,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+      return TRUE;
+  return FALSE;
+}
+
+/* FALSE when the lock can be had by now. */
+static BOOLEAN join_push_waiters(PUSH_WAITER *waiter, BOOLEAN first)
+{
+  ULONG64 state;
+  PUSH_WAIT_BUCKET *bucket = lock_push_waits(waiter->Lock, &state);
+  volatile ULONG_PTR *word = &waiter->Lock->Value;
+  ULONG_PTR value = __atomic_load_n(word, __ATOMIC_RELAXED);
+  BOOLEAN joined = FALSE;
+
+  while (!joined && !push_lock_taken(value, waiter->Shared))
+    joined = value & PUSH_LOCK_WAITING ||
+      __atomic_compare_exchange_n(word, &value, value | PUSH_LOCK_WAITING,
+                                  TRUE, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+  if (joined && first)
+    InsertHeadList(&bucket->Waiters, &waiter->Links);
+  else if (joined)
+    InsertTailList(&bucket->Waiters, &waiter->Links);
+  unlock_push_waits(bucket, state);
+
+  return joined;
+}
+
+/*
+ * the first waiter, and with a shared one the shared ones right behind it. the
+ * lock may be gone by now unless there is a waiter left.
+ */
+void KiWakePushLock(PEX_PUSH_LOCK lock)
+{
+  ULONG64 state;
+  PUSH_WAIT_BUCKET *bucket = lock_push_waits(lock, &state);
+  LIST_ENTRY woken;
+  BOOLEAN shared = TRUE;
+
+  InitializeListHead(&woken);
+  for (PLIST_ENTRY e = bucket->Waiters.Flink, next; e != &bucket->Waiters;
+       e = next) {
+    PUSH_WAITER *waiter = CONTAINING_RECORD(e, PUSH_WAITER, Links);
+    next = e->Flink;
+    if (waiter->Lock != lock)
+      continue;
+    if (!IsListEmpty(&woken) && !(shared && waiter->Shared)) {
+      __atomic_fetch_or(&lock->Value, PUSH_LOCK_WAITING, __ATOMIC_RELAXED);
+      break;
     }
+    shared = waiter->Shared;
+    RemoveEntryList(e);
+    InsertTailList(&woken, e);
+  }
+  unlock_push_waits(bucket, state);
+
+  while (!IsListEmpty(&woken))
+    KeSetEvent(&CONTAINING_RECORD(RemoveHeadList(&woken), PUSH_WAITER,
+                                  Links)->Event, 0, FALSE);
+}
+
+static void acquire_push_lock(PEX_PUSH_LOCK lock, BOOLEAN shared)
+{
+  if (try_push_lock(lock, shared))
+    return;
+
+  if (KiCurrentIrql() >= DISPATCH_LEVEL) {
+    while (!try_push_lock(lock, shared))
+      KiPause();
+    return;
+  }
+
+  PUSH_WAITER waiter = {.Lock = lock, .Shared = shared};
+  BOOLEAN waited = FALSE;
+  KeInitializeEvent(&waiter.Event, SynchronizationEvent, FALSE);
+  do {
+    if (join_push_waiters(&waiter, waited)) {
+      KeWaitForSingleObject(&waiter.Event, WrPushLock, KernelMode, FALSE,
+                            nullptr);
+      waited = TRUE;
+    }
+  } while (!try_push_lock(lock, shared));
 }
 
 void FASTCALL ExfAcquirePushLockExclusive(PEX_PUSH_LOCK lock)
 {
-    ULONG_PTR expected = 0;
-    while (!__atomic_compare_exchange_n(&lock->Value, &expected, PUSH_LOCK_LOCKED, FALSE, __ATOMIC_ACQUIRE,
-                                        __ATOMIC_RELAXED)) {
-        expected = 0;
-        push_lock_pause();
-    }
+  acquire_push_lock(lock, FALSE);
 }
 
 void FASTCALL ExfReleasePushLockExclusive(PEX_PUSH_LOCK lock)
 {
-    __atomic_store_n(&lock->Value, 0, __ATOMIC_RELEASE);
+  if (__atomic_exchange_n(&lock->Value, 0, __ATOMIC_RELEASE) &
+      PUSH_LOCK_WAITING)
+    KiWakePushLock(lock);
 }
 
 void FASTCALL ExfAcquirePushLockShared(PEX_PUSH_LOCK lock)
 {
-    ULONG_PTR v = __atomic_load_n(&lock->Value, __ATOMIC_RELAXED);
-    for (;;) {
-        /* free, or held by readers only. */
-        if (v == 0 || (v & PUSH_LOCK_LOCKED && v >= PUSH_LOCK_SHARE)) {
-            ULONG_PTR next = v ? v + PUSH_LOCK_SHARE : PUSH_LOCK_SHARE | PUSH_LOCK_LOCKED;
-            if (__atomic_compare_exchange_n(&lock->Value, &v, next, TRUE, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-                return;
-            continue;
-        }
-        push_lock_pause();
-        v = __atomic_load_n(&lock->Value, __ATOMIC_RELAXED);
-    }
+  acquire_push_lock(lock, TRUE);
 }
 
 BOOLEAN NTAPI ExTryAcquirePushLockExclusiveEx(PEX_PUSH_LOCK lock, ULONG flags)
 {
-    (void)flags;
-    ULONG_PTR expected = 0;
-    return __atomic_compare_exchange_n(&lock->Value, &expected, PUSH_LOCK_LOCKED, FALSE, __ATOMIC_ACQUIRE,
-                                       __ATOMIC_RELAXED);
+  (void)flags;
+  return try_push_lock(lock, FALSE);
 }
 
 BOOLEAN NTAPI ExTryAcquirePushLockSharedEx(PEX_PUSH_LOCK lock, ULONG flags)
 {
-    (void)flags;
-    ULONG_PTR v = __atomic_load_n(&lock->Value, __ATOMIC_RELAXED);
-    while (v == 0 || (v & PUSH_LOCK_LOCKED && v >= PUSH_LOCK_SHARE)) {
-        ULONG_PTR next = v ? v + PUSH_LOCK_SHARE : PUSH_LOCK_SHARE | PUSH_LOCK_LOCKED;
-        if (__atomic_compare_exchange_n(&lock->Value, &v, next, TRUE, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-            return TRUE;
-    }
-    return FALSE;
+  (void)flags;
+  return try_push_lock(lock, TRUE);
 }
 
 void FASTCALL ExfReleasePushLockShared(PEX_PUSH_LOCK lock)
 {
-    ULONG_PTR v = __atomic_load_n(&lock->Value, __ATOMIC_RELAXED);
-    for (;;) {
-        ULONG_PTR next = v - PUSH_LOCK_SHARE;
-        if (next < PUSH_LOCK_SHARE)
-            next = 0;
-        if (__atomic_compare_exchange_n(&lock->Value, &v, next, TRUE, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-            return;
-    }
+  ULONG_PTR value = __atomic_load_n(&lock->Value, __ATOMIC_RELAXED), next;
+
+  do {
+    next = value - PUSH_LOCK_SHARE;
+    if (value < 2 * PUSH_LOCK_SHARE)
+      next = 0;
+  } while (!__atomic_compare_exchange_n(&lock->Value, &value, next, TRUE,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+  if (!next && value & PUSH_LOCK_WAITING)
+    KiWakePushLock(lock);
 }
 
 void FASTCALL ExfReleasePushLock(PEX_PUSH_LOCK lock)

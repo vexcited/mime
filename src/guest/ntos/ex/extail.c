@@ -343,9 +343,6 @@ NTSTATUS NTAPI EmClientRuleEvaluate(const GUID *rule, PVOID entries, ULONG count
     return STATUS_NOT_FOUND_;
 }
 
-BOOLEAN NTAPI ExTryAcquirePushLockExclusiveEx(PEX_PUSH_LOCK lock, ULONG flags);
-BOOLEAN NTAPI ExTryAcquirePushLockSharedEx(PEX_PUSH_LOCK lock, ULONG flags);
-
 /* one lock rather than one per processor, so a try takes it or not at once. */
 BOOLEAN NTAPI ExTryAcquireAutoExpandPushLockExclusive(AUTO_EXPAND_PUSH_LOCK *lock, ULONG flags)
 {

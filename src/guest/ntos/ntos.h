@@ -841,6 +841,7 @@ void KiSettleTlbFlush(void);
 void KiJoinGenericCall(void);
 /* arch/x64/entry.S: KiJoinGenericCall with every register and the extended state kept. */
 void KiGenericJoin(void);
+void KiWakePushLock(PEX_PUSH_LOCK lock);
 extern UCHAR KiHostAwayReady;
 
 FORCEINLINE ULONG64 KiAcquireDispatcherLock(void)
