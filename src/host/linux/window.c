@@ -320,8 +320,6 @@ uint64_t mime_window_map(MimeVm *vm, int file, bool writable, uint64_t *ipa_out)
                       MAP_SHARED | MAP_FIXED, file, 0);
     if (host == MAP_FAILED)
         return errno == ENOMEM ? MIME_HC_STATUS_NO_MEMORY : errno == EACCES ? MIME_HC_STATUS_ACCESS_DENIED : MIME_HC_STATUS_IO_ERROR;
-    if (size >= (16ull << 20))
-        madvise(host, size, MADV_RANDOM);
     memmove(&vm->windows[at + 1], &vm->windows[at], (vm->window_count - at) * sizeof(MimeFileWindow));
     static uint64_t next_id;
     vm->windows[at] = (MimeFileWindow){ipa, size, ++next_id, -1, -1, size};
@@ -401,6 +399,8 @@ static void *warm_main(void *arg)
         MimeVm *vm = g_warm[at].vm;
         uint64_t ipa = g_warm[at].ipa, size = g_warm[at].size;
         pthread_mutex_unlock(&g_warm_lock);
+        /* a file that is not in memory comes in large reads, not by the page. */
+        madvise(vm->window_host + (ipa - MIME_WINDOW_BASE), size, MADV_WILLNEED);
         mime_kvm_prefault(vm, ipa, size);
         pthread_mutex_lock(&g_warm_lock);
     }
