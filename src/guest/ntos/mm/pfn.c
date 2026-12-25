@@ -373,15 +373,115 @@ static BOOLEAN send_report(ULONG count, BOOLEAN unlocked)
   return zero;
 }
 
+#define WHOLE_ORDER 9
+#define WHOLE_PAGES (1u << WHOLE_ORDER)
+#define WHOLE_KEEP 192u /* 384 MiB. */
+#define WHOLE_WARM (128ull << 8) /* of the warm pool, for small pages. */
+
+/*
+ * a host that is up for days has few 2 MiB pages left, and one that is handed
+ * back rarely comes again. some that the guest frees wait here for the large
+ * pages of programs, where each miss of a TLB costs less with them.
+ */
+static ULONG g_whole[WHOLE_KEEP];
+static volatile ULONG g_whole_count;
+
+static SIZE_T whole_pages(void)
+{
+  return (SIZE_T)__atomic_load_n(&g_whole_count, __ATOMIC_RELAXED)
+    << WHOLE_ORDER;
+}
+
+/* the pfn lock is held. */
+static BOOLEAN take_whole(ULONG64 *index, BOOLEAN *zeroed)
+{
+  if (!g_whole_count)
+    return FALSE;
+  *index = (ULONG64)g_whole[--g_whole_count] << WHOLE_ORDER;
+  *zeroed = MiGetPfnLocation(&g_pfn[*index]) == MM_PFN_LOC_ZEROED;
+  return TRUE;
+}
+
+static void release_whole(void)
+{
+  ULONG64 state = pfn_lock(), index;
+  BOOLEAN zeroed;
+  while (take_whole(&index, &zeroed)) {
+    free_block(index, WHOLE_ORDER, FALSE);
+    g_free_pages += WHOLE_PAGES;
+  }
+  pfn_unlock(state);
+}
+
+/*
+ * keeps the free blocks a huge page of the host backs. with make the host backs
+ * others so, as long as it can. the caller owns the report.
+ */
+static void keep_whole(BOOLEAN make, BOOLEAN unlocked)
+{
+  if (g_block_order != WHOLE_ORDER ||
+      __atomic_load_n(&g_whole_count, __ATOMIC_RELAXED) == WHOLE_KEEP ||
+      __atomic_load_n(&HalSharedPage->memory_pressure, __ATOMIC_ACQUIRE) !=
+        MIME_MEMORY_NORMAL)
+    return;
+
+  ULONG count = 0, most = make ? WHOLE_KEEP : REPORT_RUNS;
+  BOOLEAN zeroed[REPORT_RUNS];
+  if (make)
+    grant(most);
+  ULONG64 state = pfn_lock();
+  while (count < most &&
+         alloc_block_mode(WHOLE_ORDER, WHOLE_PAGES, &g_report_index[count],
+                          &zeroed[count], make)) {
+    g_report[count] = (MimeReportRun){index_to_pa(g_report_index[count]),
+                                      WHOLE_PAGES << PAGE_SHIFT};
+    count++;
+  }
+  pfn_unlock(state);
+  if (!count)
+    return;
+
+  ULONG64 whole = 0, pa = HalPhysicalOf(g_report);
+  ULONG64 status = unlocked ?
+    HalHypercallUnlocked(MIME_HC_MEM_WHOLE, pa, count, make, 0, 0, 0,
+                         &whole) :
+    HalHypercall(MIME_HC_MEM_WHOLE, pa, count, make, 0, 0, 0, &whole);
+  state = pfn_lock();
+  for (ULONG i = 0; i < count; i++) {
+    if (status == MIME_HC_STATUS_OK && g_report[i].bytes &&
+        g_whole_count < WHOLE_KEEP) {
+      g_whole[g_whole_count++] = (ULONG)(g_report_index[i] >> WHOLE_ORDER);
+      g_free_pages -= WHOLE_PAGES;
+    }
+    else {
+      if (zeroed[i])
+        uncharge(g_report_index[i], WHOLE_ORDER);
+      free_block(g_report_index[i], WHOLE_ORDER, zeroed[i]);
+    }
+  }
+  pfn_unlock(state);
+}
+
+/* pages the guest keeps warm across idle, beside the whole blocks. */
+static SIZE_T idle_keep(void)
+{
+  SIZE_T whole = whole_pages();
+  return whole > DISCARD_IDLE_KEEP - WHOLE_WARM ? WHOLE_WARM :
+                                                 DISCARD_IDLE_KEEP - whole;
+}
+
 static void discard_free(BOOLEAN idle)
 {
-    SIZE_T keep_pages = idle ? DISCARD_IDLE_KEEP : DISCARD_KEEP_FREE;
+    SIZE_T keep_pages = idle ? idle_keep() : DISCARD_KEEP_FREE;
     if (backed_free_pages() <= keep_pages) {
         __atomic_store_n(&g_freed_since_discard, 0, __ATOMIC_RELAXED);
         return;
     }
     if (__atomic_exchange_n(&g_report_busy, 1, __ATOMIC_ACQUIRE))
         return;
+    keep_whole(FALSE, FALSE);
+    if (idle)
+      keep_pages = idle_keep();
     ULONG64 budget = DISCARD_PASS_BYTES;
     BOOLEAN left_some = FALSE, refused = FALSE;
     for (ULONG order = g_discard_min_order; order <= MM_MAX_ORDER && !left_some; order++) {
@@ -474,7 +574,20 @@ static ULONG64 take_free(ULONG64 at, ULONG64 end, ULONG *count)
 BOOLEAN MmDiscardIdleDue(void)
 {
     return g_freed_since_discard >= DISCARD_IDLE &&
-           backed_free_pages() > DISCARD_IDLE_KEEP;
+           backed_free_pages() > idle_keep();
+}
+
+/* the trim thread calls this now and then, the start once with make. */
+void MmKeepWholeBlocks(BOOLEAN make)
+{
+  static SIZE_T seen;
+  SIZE_T freed = __atomic_load_n(&g_freed_since_sweep, __ATOMIC_RELAXED);
+  if ((freed == seen && !make) ||
+      __atomic_exchange_n(&g_report_busy, 1, __ATOMIC_ACQUIRE))
+    return;
+  seen = freed;
+  keep_whole(make, !make);
+  __atomic_store_n(&g_report_busy, 0, __ATOMIC_RELEASE);
 }
 
 void MmDiscardIdle(void)
@@ -632,6 +745,7 @@ static ULONG64 cache_pop(MM_PAGE_CACHE *c)
 #ifdef __x86_64__
             if (!c->Count) {
                 MmReleaseSpans(FALSE);
+                release_whole();
                 state = pfn_lock();
                 c->Count = take_run(c->Pages);
                 pfn_unlock(state);
@@ -737,6 +851,20 @@ ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages, BOOLEAN write)
 }
 
 #ifdef __x86_64__
+/*
+ * a free 2 MiB run, one the host backs whole while more than so many of those
+ * are left. the pfn lock is held.
+ */
+static BOOLEAN take_large(ULONG64 *index, BOOLEAN *zeroed, ULONG leave)
+{
+  if (g_whole_count > leave && take_whole(index, zeroed))
+    return TRUE;
+  if (!alloc_block(WHOLE_ORDER, WHOLE_PAGES, index, zeroed))
+    return FALSE;
+  g_free_pages -= WHOLE_PAGES;
+  return TRUE;
+}
+
 /* a zeroed 2 MiB run, or 0 without looking further when none is to spare. */
 ULONG64 MmTryAllocateLargePage(BOOLEAN write)
 {
@@ -751,9 +879,7 @@ ULONG64 MmTryAllocateLargePage(BOOLEAN write)
   BOOLEAN zeroed;
   grant((((1ull << order) - 1) >> g_block_order) + 1);
   ULONG64 state = pfn_lock();
-  BOOLEAN got = alloc_block(order, 1ull << order, &index, &zeroed);
-  if (got)
-    g_free_pages -= 1ull << order;
+  BOOLEAN got = take_large(&index, &zeroed, 0);
   pfn_unlock(state);
   if (!got)
     return 0;
@@ -889,9 +1015,8 @@ ULONG64 MmReserveSpan(const ULONG64 *table)
   BOOLEAN zeroed;
   grant(((SPAN_PAGES - 1) >> g_block_order) + 1);
   ULONG64 state = pfn_lock();
-  BOOLEAN got = alloc_block(SPAN_ORDER, SPAN_PAGES, &index, &zeroed);
-  if (got)
-    g_free_pages -= SPAN_PAGES;
+  /* a program may never fill the range. */
+  BOOLEAN got = take_large(&index, &zeroed, WHOLE_KEEP / 2);
   pfn_unlock(state);
   if (!got)
     return 0;
@@ -1108,6 +1233,9 @@ void MmReleaseFreeMemory(ULONG share)
 {
   __atomic_store_n(&g_freed_since_sweep, 0, __ATOMIC_RELAXED);
   drain_all_caches();
+  if (__atomic_load_n(&HalSharedPage->memory_pressure, __ATOMIC_ACQUIRE) !=
+      MIME_MEMORY_NORMAL)
+    release_whole();
   if (__atomic_exchange_n(&g_report_busy, 1, __ATOMIC_ACQUIRE))
     return;
   BOOLEAN whole = g_block_order >= LOOK_ORDER, taken = TRUE;
@@ -1208,6 +1336,7 @@ static ULONG64 allocate_contiguous(SIZE_T pages, BOOLEAN unlocked, BOOLEAN zero)
 #ifdef __x86_64__
         MmReleaseSpans(FALSE);
 #endif
+        release_whole();
         state = pfn_lock();
         ok = alloc_block(order, pages, &index, &zeroed);
     }
@@ -1318,7 +1447,8 @@ SIZE_T MmGetFreePages(void)
     SIZE_T pages = __atomic_load_n(&g_free_pages, __ATOMIC_RELAXED);
     for (ULONG i = 0; i < KeNumberProcessors; i++)
         pages += g_cache[i].Count;
-    return pages + __atomic_load_n(&g_span_pages, __ATOMIC_RELAXED);
+    return pages + whole_pages() +
+      __atomic_load_n(&g_span_pages, __ATOMIC_RELAXED);
 }
 
 SIZE_T MmGetTotalPages(void)
@@ -1580,6 +1710,7 @@ static ULONG64 allocate_contiguous_range(SIZE_T pages, ULONG64 min_idx,
   if (!ok) {
     pfn_unlock(state);
     drain_caches();
+    release_whole();
     state = pfn_lock();
     ok = alloc_block_range(pages, min_idx, max_idx, boundary_pages, &index,
                            &zeroed);

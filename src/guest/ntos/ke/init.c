@@ -427,6 +427,8 @@ void KiInitializeKernel(MimeBootInfo *boot)
     *(volatile ULONG64 *)&boot->magic = 0;
 
     MmInitialize(boot);
+    /* before the start takes what whole blocks the host has. */
+    MmKeepWholeBlocks(TRUE);
     ExInitializePool();
 #ifdef __x86_64__
     KiMigrateBootProcessor();

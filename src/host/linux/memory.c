@@ -472,6 +472,84 @@ static void *monitor_main(void *arg)
 
 #if defined(PAGEMAP_SCAN) && defined(MADV_COLLAPSE)
 #define HUGE_BLOCK (2ull << 20)
+#define HUGE_ORDER 9
+#define HUGE_PLENTY 2048 /* 4 GB of them, a first touch finds one then. */
+
+/* 2 MiB blocks the kernel has free. */
+static uint64_t free_huge_blocks(void)
+{
+  FILE *f = fopen("/proc/buddyinfo", "r");
+  if (!f)
+    return 0;
+  uint64_t total = 0;
+  char line[512];
+  while (fgets(line, sizeof(line), f)) {
+    char *at = strstr(line, "zone"), *next;
+    if (!at)
+      continue;
+    at += 4 + strspn(at + 4, " ");
+    at += strcspn(at, " ");
+    for (uint32_t order = 0;; order++, at = next) {
+      uint64_t blocks = strtoull(at, &next, 10);
+      if (next == at)
+        break;
+      if (order >= HUGE_ORDER)
+        total += blocks << (order - HUGE_ORDER);
+    }
+  }
+  fclose(f);
+  return total;
+}
+
+static bool is_huge(int pagemap, const uint8_t *at)
+{
+  struct page_region found;
+  struct pm_scan_arg scan = {
+    .size = sizeof(scan),
+    .start = (uintptr_t)at,
+    .end = (uintptr_t)at + HUGE_BLOCK,
+    .vec = (uintptr_t)&found,
+    .vec_len = 1,
+    .category_mask = PAGE_IS_HUGE,
+    .return_mask = PAGE_IS_HUGE,
+  };
+  return ioctl(pagemap, PAGEMAP_SCAN, &scan) == 1 &&
+    found.end - found.start == HUGE_BLOCK;
+}
+
+uint32_t mime_memory_whole(MimeVm *vm, MimeReportRun *runs, uint32_t count,
+                           bool make)
+{
+  int pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+  uint32_t whole = 0;
+  uint64_t left = make ? free_huge_blocks() : 0;
+  if (left > HUGE_PLENTY)
+    left = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    uint64_t at = runs[i].pa - MIME_RAM_BASE;
+    bool huge = false;
+    if (pagemap >= 0 && runs[i].bytes == HUGE_BLOCK && at < vm->ram_size &&
+        at % HUGE_BLOCK == 0) {
+      uint8_t *block = vm->ram + at;
+      huge = is_huge(pagemap, block);
+      if (!huge && left) {
+        *(volatile uint8_t *)block = 0;
+        huge = is_huge(pagemap, block);
+        if (!huge)
+          mime_vm_discard(vm, runs[i].pa, HUGE_BLOCK);
+        left = huge ? left - 1 : 0;
+      }
+    }
+    if (huge)
+      whole++;
+    else
+      runs[i].bytes = 0;
+  }
+  if (pagemap >= 0)
+    close(pagemap);
+  return whole;
+}
+
 #define HUGE_FILLED 448 /* of the 512 pages, fewer would grow the process. */
 #define HUGE_FULL 512 /* on a host that is short. */
 #define HUGE_BATCH 4
@@ -578,6 +656,16 @@ static void *huge_main(void *arg)
   if (pagemap >= 0)
     close(pagemap);
   return nullptr;
+}
+#else
+uint32_t mime_memory_whole(MimeVm *vm, MimeReportRun *runs, uint32_t count,
+                           bool make)
+{
+  (void)vm;
+  (void)make;
+  for (uint32_t i = 0; i < count; i++)
+    runs[i].bytes = 0;
+  return 0;
 }
 #endif
 

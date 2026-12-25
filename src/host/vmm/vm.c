@@ -102,6 +102,14 @@ uint64_t mime_memory_grant(MimeVm *vm, uint64_t want)
     return want;
 }
 
+uint32_t mime_memory_whole(MimeVm *vm, MimeReportRun *runs, uint32_t count,
+                           bool make)
+{
+  for (uint32_t i = 0; i < count; i++)
+    runs[i].bytes = 0;
+  return 0;
+}
+
 uint64_t mime_memory_room(void)
 {
     return UINT64_MAX >> 1;

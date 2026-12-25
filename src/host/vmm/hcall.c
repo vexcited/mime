@@ -552,6 +552,21 @@ static uint64_t mem_report(MimeVm *vm, uint64_t pa, uint64_t count, uint64_t *re
     return MIME_HC_STATUS_OK;
 }
 
+static uint64_t mem_whole(MimeVm *vm, uint64_t pa, uint64_t count, bool make,
+                          uint64_t *whole)
+{
+  if (!count || count > MEM_REPORT_MAX)
+    return MIME_HC_STATUS_INVALID;
+  MimeReportRun *list = mime_vm_phys(vm, pa, count * sizeof(MimeReportRun));
+  if (!list)
+    return MIME_HC_STATUS_INVALID;
+  MimeReportRun runs[MEM_REPORT_MAX];
+  memcpy(runs, list, count * sizeof(MimeReportRun));
+  *whole = mime_memory_whole(vm, runs, (uint32_t)count, make);
+  memcpy(list, runs, count * sizeof(MimeReportRun));
+  return MIME_HC_STATUS_OK;
+}
+
 #ifdef __linux__
 static bool hcall_read_str(const char *path, char *out, size_t cap)
 {
@@ -1568,6 +1583,9 @@ void mime_hcall_dispatch(MimeVcpu *vcpu, uint64_t regs[8])
     }
     case MIME_HC_MEM_REPORT:
         status = mem_report(vm, regs[1], regs[2], &value);
+        break;
+    case MIME_HC_MEM_WHOLE:
+        status = mem_whole(vm, regs[1], regs[2], regs[3] != 0, &value);
         break;
     case MIME_HC_MEM_GRANT:
         value = mime_memory_grant(vm, regs[1]);

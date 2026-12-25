@@ -491,6 +491,9 @@ bool mime_genuine_open_all(MimeVm *vm);
 int mime_genuine_dup(uint32_t index, char *path, size_t size);
 /* host memory for guest RAM it has not used yet: what the host grants of want bytes, and what it could still grant. */
 uint64_t mime_memory_grant(MimeVm *vm, uint64_t want);
+/* clears the bytes of the runs no huge page backs and counts the others. */
+uint32_t mime_memory_whole(MimeVm *vm, MimeReportRun *runs, uint32_t count,
+                           bool make);
 void mime_memory_publish(MimeVm *vm);
 /* what the host process itself may still allocate before the desktop's floor or its cgroup's limit. */
 uint64_t mime_memory_room(void);

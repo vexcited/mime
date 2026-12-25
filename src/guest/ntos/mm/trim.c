@@ -136,6 +136,7 @@ static void worker(PVOID context)
 #ifdef __x86_64__
         MmReleaseSpans(TRUE);
 #endif
+        MmKeepWholeBlocks(FALSE);
         sweep_when_quiet();
         update_conditions();
         if (serial != g_seen_serial) {
