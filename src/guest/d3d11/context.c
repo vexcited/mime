@@ -2945,6 +2945,12 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
                         check_write_hazard(c, c->dsv->resource, ~0u, ds_st, &src_s, &src_a, &dst_s);
                 }
             }
+            /*
+             * a later draw of the pass may be the first that reads what was
+             * written, and a wait there would cut the pass in two.
+             */
+            if (src_a)
+              dst_s |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
             emit_scoped_barrier(c, cmd, src_s, src_a, dst_s);
         }
     }
