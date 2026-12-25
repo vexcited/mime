@@ -181,7 +181,7 @@ static void clear_pfn_free(PMMPFN p, BOOLEAN zero)
   p->WsIndex = 0;
   p->PteAddress = 0;
   p->Flags = 0;
-  p->Order = 0;
+  p->Span = 0;
   p->ShareCount = 0;
   p->Pad2 = 0;
   __atomic_store_n(&p->RefCount, 0, __ATOMIC_RELAXED);
@@ -311,7 +311,7 @@ static void mark_allocated(ULONG64 index, ULONG64 count)
     p->WsIndex = 0;
     p->PteAddress = 0;
     p->Flags = MM_PFN_ALLOCATED;
-    p->Order = 0;
+    p->Span = 0;
     p->ShareCount = 1;
     p->Pad2 = 0;
     __atomic_store_n(&p->RefCount, 1, __ATOMIC_RELAXED);
@@ -524,6 +524,7 @@ typedef struct DECLSPEC_ALIGN(64) _MM_PAGE_CACHE {
 } MM_PAGE_CACHE;
 
 static MM_PAGE_CACHE g_cache[MAXIMUM_PROCESSORS];
+static volatile LONG64 g_span_pages; /* free pages set aside, see MmSpanBlock. */
 
 static void cache_lock(MM_PAGE_CACHE *c)
 {
@@ -628,6 +629,14 @@ static ULONG64 cache_pop(MM_PAGE_CACHE *c)
             state = pfn_lock();
             c->Count = take_run(c->Pages);
             pfn_unlock(state);
+#ifdef __x86_64__
+            if (!c->Count) {
+                MmReleaseSpans(FALSE);
+                state = pfn_lock();
+                c->Count = take_run(c->Pages);
+                pfn_unlock(state);
+            }
+#endif
             if (!c->Count) {
                 __atomic_add_fetch(&g_refusals, 1, __ATOMIC_RELAXED);
                 return 0;
@@ -761,6 +770,291 @@ ULONG64 MmTryAllocateLargePage(BOOLEAN write)
                  nullptr);
   }
   return pa;
+}
+#endif
+
+#ifdef __x86_64__
+#define SPAN_ORDER 9
+#define SPAN_PAGES (1u << SPAN_ORDER)
+#define SPAN_NONE 0xFFFFFFu
+#define SPAN_QUIET 15 /* looks, 30 s. */
+#define SPAN_UNUSED (SPAN_PAGES * 7 / 8)
+
+/*
+ * the pages of a 2 MiB range of a program come from one block, each from its
+ * own place in it, however long it takes to touch them all. the range then
+ * becomes a large page without a copy, and shares a huge page of the host until
+ * then. what stays untouched goes back to the free pages after a while, or as
+ * soon as memory is short.
+ */
+typedef struct {
+  volatile ULONG64 Left[SPAN_PAGES / 64]; /* pages nobody took. */
+  volatile ULONG64 Owner;                 /* the page table of the range. */
+  ULONG Seen; /* pages left at the last look. */
+  ULONG Quiet;
+} MM_SPAN;
+
+static MM_SPAN *g_spans; /* one for each 2 MiB of memory. */
+
+void MmInitializeSpans(void)
+{
+  ULONG64 bytes = (g_ram_pages >> SPAN_ORDER) * sizeof(MM_SPAN);
+  ULONG64 pa = MmAllocateContiguous(ROUND_TO_PAGES(bytes) >> PAGE_SHIFT);
+  if (pa)
+    __atomic_store_n(&g_spans, (MM_SPAN *)HalPhysmap(pa), __ATOMIC_RELEASE);
+}
+
+/*
+ * a page nobody touched is zero and passes for one the host has nothing for.
+ * with a huge page behind the block that is wrong, which backed says.
+ */
+static void release_span(ULONG64 block, BOOLEAN backed)
+{
+  MM_SPAN *s = &g_spans[block];
+  for (ULONG w = 0; w < SPAN_PAGES / 64; w++) {
+    if (!__atomic_load_n(&s->Left[w], __ATOMIC_RELAXED))
+      continue;
+    ULONG64 left = __atomic_exchange_n(&s->Left[w], 0, __ATOMIC_ACQ_REL);
+    ULONG64 pages[64];
+    ULONG count = 0;
+    for (; left; left &= left - 1) {
+      ULONG64 index = (block << SPAN_ORDER) + w * 64 + __builtin_ctzll(left);
+      BOOLEAN zero = MiGetPfnLocation(&g_pfn[index]) == MM_PFN_LOC_ZEROED;
+      pages[count++] = index_to_pa(index) |
+        (zero && !backed ? CACHE_ZERO : 0);
+    }
+    if (!count)
+      continue;
+    __atomic_sub_fetch(&g_span_pages, count, __ATOMIC_RELAXED);
+    ULONG64 state = pfn_lock();
+    return_run(pages, count);
+    pfn_unlock(state);
+  }
+}
+
+static void unlink_span(ULONG64 block)
+{
+  ULONG64 owner = __atomic_exchange_n(&g_spans[block].Owner, 0,
+                                      __ATOMIC_ACQ_REL);
+  PMMPFN pfn = owner ? MiGetPfn(owner << PAGE_SHIFT) : nullptr;
+  ULONG link = (ULONG)(block + 1) << 8;
+  if (pfn)
+    __atomic_compare_exchange_n(&pfn->Span, &link, 0, FALSE, __ATOMIC_ACQ_REL,
+                                __ATOMIC_RELAXED);
+}
+
+static ULONG64 span_of(const ULONG64 *table, PMMPFN *pfn, ULONG64 *owner)
+{
+  *owner = HalPhysicalOf(table) >> PAGE_SHIFT;
+  *pfn = g_spans ? MiGetPfn(*owner << PAGE_SHIFT) : nullptr;
+  if (!*pfn)
+    return SPAN_NONE;
+  return __atomic_load_n(&(*pfn)->Span, __ATOMIC_ACQUIRE) >> 8;
+}
+
+/* the block of the range a table maps, or 0. fresh is set while it may ask. */
+ULONG64 MmSpanBlock(const ULONG64 *table, BOOLEAN *fresh)
+{
+  PMMPFN pfn;
+  ULONG64 owner, link = span_of(table, &pfn, &owner);
+  if (fresh)
+    *fresh = !link;
+  if (!link || link == SPAN_NONE || g_spans[link - 1].Owner != owner)
+    return 0;
+  return index_to_pa((link - 1) << SPAN_ORDER);
+}
+
+void MmRefuseSpan(const ULONG64 *table)
+{
+  PMMPFN pfn;
+  ULONG64 owner;
+  ULONG none = 0;
+  if (!span_of(table, &pfn, &owner))
+    __atomic_compare_exchange_n(&pfn->Span, &none, SPAN_NONE << 8, FALSE,
+                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+/* sets a block aside for the range a table maps, if there is one to spare. */
+ULONG64 MmReserveSpan(const ULONG64 *table)
+{
+  PMMPFN pfn;
+  ULONG64 owner;
+  if (span_of(table, &pfn, &owner) ||
+      MmGetAvailablePages() <= MmGetTotalPages() / 32 ||
+      __atomic_load_n(&HalSharedPage->memory_pressure, __ATOMIC_ACQUIRE) !=
+        MIME_MEMORY_NORMAL)
+    return MmSpanBlock(table, nullptr);
+
+  ULONG64 index;
+  BOOLEAN zeroed;
+  grant(((SPAN_PAGES - 1) >> g_block_order) + 1);
+  ULONG64 state = pfn_lock();
+  BOOLEAN got = alloc_block(SPAN_ORDER, SPAN_PAGES, &index, &zeroed);
+  if (got)
+    g_free_pages -= SPAN_PAGES;
+  pfn_unlock(state);
+  if (!got)
+    return 0;
+
+  for (ULONG i = 0; i < SPAN_PAGES; i++)
+    mark_cached(&g_pfn[index + i], zeroed);
+  ULONG64 block = index >> SPAN_ORDER;
+  MM_SPAN *s = &g_spans[block];
+  s->Owner = owner;
+  s->Seen = SPAN_PAGES;
+  s->Quiet = 0;
+  __atomic_add_fetch(&g_span_pages, SPAN_PAGES, __ATOMIC_RELAXED);
+  for (ULONG w = 0; w < SPAN_PAGES / 64; w++)
+    __atomic_store_n(&s->Left[w], ~0ull, __ATOMIC_RELEASE);
+
+  ULONG none = 0;
+  if (__atomic_compare_exchange_n(&pfn->Span, &none, (ULONG)(block + 1) << 8,
+                                  FALSE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    return index_to_pa(index);
+  /* another processor reserved one for the range meanwhile. */
+  s->Owner = 0;
+  release_span(block, FALSE);
+  return MmSpanBlock(table, nullptr);
+}
+
+/* zeroed. FALSE when the page is gone, or its owner gave it back. */
+BOOLEAN MmTakeSpanPage(ULONG64 block, ULONG at, ULONG64 *page)
+{
+  ULONG64 index = ((block - g_ram_base) >> PAGE_SHIFT) + at;
+  MM_SPAN *s = &g_spans[index >> SPAN_ORDER];
+  ULONG64 bit = 1ull << (at & 63);
+  if (!(__atomic_load_n(&s->Left[at / 64], __ATOMIC_RELAXED) & bit) ||
+      !(__atomic_fetch_and(&s->Left[at / 64], ~bit, __ATOMIC_ACQ_REL) & bit))
+    return FALSE;
+  __atomic_sub_fetch(&g_span_pages, 1, __ATOMIC_RELAXED);
+  BOOLEAN zero = MiGetPfnLocation(&g_pfn[index]) == MM_PFN_LOC_ZEROED;
+  mark_allocated(index, 1);
+  *page = index_to_pa(index);
+  if (!zero)
+    zero_page(HalPhysmap(*page));
+  return TRUE;
+}
+
+/*
+ * pages of a range that go while others stay wait in their places for the next
+ * commit. returns how many are not of its block, moved to the front.
+ */
+ULONG MmKeepSpanPages(const ULONG64 *table, ULONG64 *pages, ULONG count)
+{
+  ULONG64 block = MmSpanBlock(table, nullptr);
+  if (!block)
+    return count;
+
+  MM_SPAN *s = &g_spans[(block - g_ram_base) >> (PAGE_SHIFT + SPAN_ORDER)];
+  ULONG others = 0, gone = 0;
+  __atomic_add_fetch(&g_span_pages, count, __ATOMIC_RELAXED);
+  for (ULONG i = 0; i < count; i++) {
+    ULONG64 at = (pages[i] - block) >> PAGE_SHIFT;
+    if (at >= SPAN_PAGES) {
+      pages[others++] = pages[i];
+      continue;
+    }
+    PMMPFN p = &g_pfn[((block - g_ram_base) >> PAGE_SHIFT) + at];
+    BOOLEAN bad = FALSE;
+    if (!(p->Flags & MM_PFN_ALLOCATED) || !pfn_dec_ref(p, &bad)) {
+      if (bad)
+        KiLogPrintf("MmFreePage: double free %llx", pages[i]);
+      gone++;
+      continue;
+    }
+    mark_cached(p, FALSE);
+    __atomic_fetch_or(&s->Left[at / 64], 1ull << (at & 63), __ATOMIC_RELEASE);
+  }
+  __atomic_sub_fetch(&g_span_pages, others + gone, __ATOMIC_RELAXED);
+  return others;
+}
+
+/* a block the range got whole, whose pages come back to it from now on. */
+void MmAdoptSpan(const ULONG64 *table, ULONG64 block)
+{
+  PMMPFN pfn;
+  ULONG64 owner, index = (block - g_ram_base) >> (PAGE_SHIFT + SPAN_ORDER);
+  ULONG none = 0;
+  if (span_of(table, &pfn, &owner))
+    return;
+  g_spans[index].Owner = owner;
+  g_spans[index].Seen = 0;
+  g_spans[index].Quiet = 0;
+  __atomic_compare_exchange_n(&pfn->Span, &none, (ULONG)(index + 1) << 8,
+                              FALSE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+BOOLEAN MmSpanTaken(ULONG64 block)
+{
+  MM_SPAN *s = &g_spans[(block - g_ram_base) >> (PAGE_SHIFT + SPAN_ORDER)];
+  ULONG64 left = 0;
+  for (ULONG w = 0; w < SPAN_PAGES / 64; w++)
+    left |= __atomic_load_n(&s->Left[w], __ATOMIC_ACQUIRE);
+  return !left;
+}
+
+/* the range is unmapped whole, or its table goes. */
+void MmReleaseSpan(const ULONG64 *table)
+{
+  ULONG64 owner = HalPhysicalOf(table) >> PAGE_SHIFT;
+  PMMPFN pfn = MiGetPfn(owner << PAGE_SHIFT);
+  if (!pfn)
+    return;
+  ULONG link = __atomic_exchange_n(&pfn->Span, 0, __ATOMIC_ACQ_REL) >> 8;
+  if (!link || link == SPAN_NONE || g_spans[link - 1].Owner != owner)
+    return;
+  g_spans[link - 1].Owner = 0;
+  release_span(link - 1, FALSE);
+}
+
+/* hands the free pages of a block nearly nobody uses to the host. */
+static ULONG return_block(ULONG64 block, ULONG count)
+{
+  ULONG64 at = block << SPAN_ORDER, end = at + SPAN_PAGES;
+  while (at < end) {
+    at = take_free(at, end, &count);
+    if (count == REPORT_RUNS) {
+      send_report(count, TRUE);
+      count = 0;
+    }
+  }
+  return count;
+}
+
+void MmReleaseSpans(BOOLEAN quiet)
+{
+  if (!g_spans || !__atomic_load_n(&g_span_pages, __ATOMIC_RELAXED))
+    return;
+  BOOLEAN report = quiet &&
+    !__atomic_exchange_n(&g_report_busy, 1, __ATOMIC_ACQUIRE);
+  ULONG count = 0;
+  for (ULONG64 block = 0; block < g_ram_pages >> SPAN_ORDER; block++) {
+    MM_SPAN *s = &g_spans[block];
+    ULONG left = 0;
+    for (ULONG w = 0; w < SPAN_PAGES / 64; w++)
+      left += __builtin_popcountll(
+        __atomic_load_n(&s->Left[w], __ATOMIC_RELAXED));
+    if (!left)
+      continue;
+    if (quiet && left != s->Seen) {
+      s->Seen = left;
+      s->Quiet = 0;
+      continue;
+    }
+    if (quiet && ++s->Quiet < SPAN_QUIET)
+      continue;
+    /* a range nothing is mapped in may ask again. */
+    if (left == SPAN_PAGES)
+      unlink_span(block);
+    BOOLEAN unused = report && left >= SPAN_UNUSED;
+    release_span(block, unused);
+    if (unused)
+      count = return_block(block, count);
+  }
+  if (count)
+    send_report(count, TRUE);
+  if (report)
+    __atomic_store_n(&g_report_busy, 0, __ATOMIC_RELEASE);
 }
 #endif
 
@@ -911,6 +1205,9 @@ static ULONG64 allocate_contiguous(SIZE_T pages, BOOLEAN unlocked, BOOLEAN zero)
         /* cached pages may be what keeps a run from forming. */
         pfn_unlock(state);
         drain_caches();
+#ifdef __x86_64__
+        MmReleaseSpans(FALSE);
+#endif
         state = pfn_lock();
         ok = alloc_block(order, pages, &index, &zeroed);
     }
@@ -1021,7 +1318,7 @@ SIZE_T MmGetFreePages(void)
     SIZE_T pages = __atomic_load_n(&g_free_pages, __ATOMIC_RELAXED);
     for (ULONG i = 0; i < KeNumberProcessors; i++)
         pages += g_cache[i].Count;
-    return pages;
+    return pages + __atomic_load_n(&g_span_pages, __ATOMIC_RELAXED);
 }
 
 SIZE_T MmGetTotalPages(void)

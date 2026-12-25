@@ -95,6 +95,9 @@ static void trim(ULONG level)
 {
     /* low keeps a few windows for the files that are opened again at once, critical keeps none. */
     FsCacheTrim(level >= MIME_MEMORY_CRITICAL ? 0 : 16);
+#ifdef __x86_64__
+    MmReleaseSpans(FALSE);
+#endif
     MmReturnCredit();
     MmReleaseFreeMemory(level >= MIME_MEMORY_CRITICAL ? 2 : 1);
 }
@@ -130,6 +133,9 @@ static void worker(PVOID context)
         ULONG serial = __atomic_load_n(&HalSharedPage->memory_serial, __ATOMIC_ACQUIRE);
         g_level = level;
         FsCacheAge(KeQueryInterruptTime());
+#ifdef __x86_64__
+        MmReleaseSpans(TRUE);
+#endif
         sweep_when_quiet();
         update_conditions();
         if (serial != g_seen_serial) {
@@ -145,6 +151,9 @@ static void worker(PVOID context)
 void MmTrimInitialize(void)
 {
     KeInitializeEvent(&g_wake, SynchronizationEvent, FALSE);
+#ifdef __x86_64__
+    MmInitializeSpans();
+#endif
     PsCreateSystemThread(nullptr, 0, nullptr, nullptr, nullptr, worker, nullptr);
 }
 

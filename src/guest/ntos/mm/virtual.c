@@ -754,6 +754,55 @@ static void code_log(PMMADDRESS_SPACE as, ULONG_PTR page)
     __atomic_store_n(&log->Written, n + 1, __ATOMIC_RELEASE);
 }
 
+/*
+ * the pages of a program's 2 MiB range, see MmSpanBlock, become one large page
+ * once every one of them is mapped in its own place.
+ */
+static void join_span(PMMADDRESS_SPACE as, ULONG_PTR va, ULONG64 *pte)
+{
+#ifdef __x86_64__
+  ULONG64 *table = pte - pt_index(va, 3);
+  ULONG64 block = MmSpanBlock(table, nullptr);
+  if (!block || !MmSpanTaken(block))
+    return;
+  ULONG64 attrs = MiProtectToPte(PAGE_READWRITE, TRUE);
+  ULONG64 want = block | attrs | MM_PTE_VALID;
+  for (ULONG i = 0; i < 512; i++, want += PAGE_SIZE) {
+    if (__atomic_load_n(&table[i], __ATOMIC_RELAXED) != want)
+      return;
+  }
+  MiMakeLargePage(as->Root, va & ~(MM_TABLE_SPAN - 1), block, attrs);
+#endif
+}
+
+/* nothing of the range a table maps is left, so it may reserve again. */
+static void leave_span(ULONG64 *table)
+{
+#ifdef __x86_64__
+  MmReleaseSpan(table);
+#endif
+}
+
+/*
+ * frees the pages of a table that start to end took away, once nobody can reach
+ * them any more. pte is any entry of it, va what that maps.
+ */
+static void free_range(ULONG64 *pte, ULONG_PTR va, ULONG_PTR start,
+                       ULONG_PTR end, ULONG64 *pages, ULONG n)
+{
+  ULONG64 *table = pte - pt_index(va, 3);
+  ULONG_PTR first = va & ~(MM_TABLE_SPAN - 1);
+  BOOLEAN whole = start <= first && end - first >= MM_TABLE_SPAN;
+#ifdef __x86_64__
+  if (n && !whole)
+    n = MmKeepSpanPages(table, pages, n);
+#endif
+  if (n)
+    MmFreePages(pages, n);
+  if (whole)
+    leave_span(table);
+}
+
 static SIZE_T release_pages(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
 {
   SIZE_T committed = 0;
@@ -798,8 +847,7 @@ static SIZE_T release_pages(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
       MiFlushTlbAddressSpaceRange(as, va + (first << PAGE_SHIFT),
                                   last - first + 1);
     }
-    if (n)
-      MmFreePages(freed, n);
+    free_range(pte, va, start, end, freed, n);
     return committed;
   }
 
@@ -855,8 +903,7 @@ static SIZE_T release_pages(PMMADDRESS_SPACE as, ULONG_PTR start, ULONG_PTR end)
         }
       }
     }
-    if (n)
-      MmFreePages(freed, n);
+    free_range(pte, va, start, end, freed, n);
   }
   return committed;
 }
@@ -875,6 +922,8 @@ static void free_tables(ULONG64 *table, int level)
         ULONG64 *child = HalPhysmap(e & MM_PTE_ADDR_MASK);
         if (level < 2)
             free_tables(child, level + 1);
+        else
+            leave_span(child);
         MmFreePage(e & MM_PTE_ADDR_MASK);
     }
 }
@@ -958,6 +1007,8 @@ static void apply_protection(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR start,
       }
       pte[i] = nv;
     }
+    if (protect == PAGE_READWRITE && vad->Type == MiVadPrivate)
+      join_span(as, va, pte);
   }
 
   if (need_sd) {
@@ -2245,10 +2296,48 @@ static BOOLEAN large_fault(PMMADDRESS_SPACE as, PMMVAD vad, ULONG_PTR page,
       MmFreeZeroedPagesQuiet(&small, 1);
     }
   }
+  MmAdoptSpan(first, pa);
   if (mapped == pages)
     MiMakeLargePage(as->Root, start, pa, attrs);
   count_mapped(as, mapped);
   return TRUE;
+}
+#endif
+
+#ifdef __x86_64__
+/*
+ * the block a page of a range nobody touched yet comes from, see MmReserveSpan.
+ * whoever commits all of a range will likely use it, and a heap that filled the
+ * range before goes on here. others may use little of it, and the host backs a
+ * block whole at the first touch.
+ */
+static ULONG64 span_block(PMMADDRESS_SPACE as, ULONG_PTR page,
+                          const ULONG64 *pte, ULONG64 v)
+{
+  const ULONG pages = MM_TABLE_SPAN >> PAGE_SHIFT;
+  const ULONG64 *table = pte - pt_index(page, 3);
+  BOOLEAN fresh;
+  ULONG64 block = MmSpanBlock(table, &fresh);
+  if (!fresh)
+    return block;
+
+  ULONG committed = 0, filled = 0;
+  BOOLEAN touched = FALSE;
+  for (ULONG i = 0; i < pages && !touched; i++) {
+    ULONG64 e = __atomic_load_n(&table[i], __ATOMIC_RELAXED);
+    touched = (e & MM_PTE_VALID) != 0;
+    committed += e == v;
+  }
+  if (!touched && committed < pages && page >= MM_TABLE_SPAN) {
+    const ULONG64 *before = MiFindPte(
+      as->Root, (page & ~(MM_TABLE_SPAN - 1)) - MM_TABLE_SPAN);
+    for (ULONG i = 0; before && i < pages; i++)
+      filled += __atomic_load_n(&before[i], __ATOMIC_RELAXED) & MM_PTE_VALID;
+  }
+  if (!touched && (committed == pages || filled >= pages / 2))
+    return MmReserveSpan(table);
+  MmRefuseSpan(table);
+  return MmSpanBlock(table, nullptr);
 }
 #endif
 
@@ -2354,7 +2443,17 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
         count++;
     }
     ULONG64 pages[MM_BATCH_PAGES];
-    ULONG got = MmAllocateZeroedPages(count, pages, write);
+    ULONG got = 0;
+#ifdef __x86_64__
+    ULONG64 block = 0;
+    if (vad->Type == MiVadPrivate && !watch && v == sw_pte(PAGE_READWRITE))
+        block = span_block(as, page, pte, v);
+    while (block && got < count &&
+           MmTakeSpanPage(block, pt_index(vas[got], 3), &pages[got]))
+        got++;
+#endif
+    if (got < count)
+        got += MmAllocateZeroedPages(count - got, pages + got, write);
     if (!got)
         return FALSE;
 
@@ -2380,6 +2479,10 @@ static BOOLEAN fast_fault(PMMADDRESS_SPACE as, ULONG_PTR page, BOOLEAN write, BO
     if (unused)
         MmFreeZeroedPagesQuiet(spare, unused);
 
+#ifdef __x86_64__
+    if (block)
+        join_span(as, page, pte);
+#endif
     count_mapped(as, mapped);
     if (stream == (ULONG)-1)
         stream = __atomic_fetch_add(&as->NextFaultStream, 1, __ATOMIC_RELAXED) % MM_FAULT_STREAMS;

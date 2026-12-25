@@ -1255,8 +1255,10 @@ typedef struct _MMPFN {
     };
   };
   ULONG Flags;              /* +0x10 */
-  UCHAR Order;              /* +0x14 */
-  UCHAR Pad[3];             /* +0x15 */
+  union {
+    UCHAR Order; /* +0x14 */
+    ULONG Span;  /* +0x14: of a page table, the block of its pages, see MmSpanBlock. */
+  };
   ULONG ShareCount;         /* +0x18 */
   ULONG Pad2;               /* +0x1C */
   volatile USHORT RefCount; /* +0x20 */
@@ -1638,6 +1640,16 @@ void MmFreeZeroedPagesQuiet(const ULONG64 *pages, ULONG count);
 #define MM_BATCH_PAGES 128
 ULONG MmAllocateZeroedPages(ULONG count, ULONG64 *pages, BOOLEAN write);
 ULONG64 MmTryAllocateLargePage(BOOLEAN write);
+ULONG64 MmSpanBlock(const ULONG64 *table, BOOLEAN *fresh);
+ULONG64 MmReserveSpan(const ULONG64 *table);
+void MmRefuseSpan(const ULONG64 *table);
+void MmAdoptSpan(const ULONG64 *table, ULONG64 block);
+ULONG MmKeepSpanPages(const ULONG64 *table, ULONG64 *pages, ULONG count);
+BOOLEAN MmTakeSpanPage(ULONG64 block, ULONG at, ULONG64 *page);
+BOOLEAN MmSpanTaken(ULONG64 block); /* whether no page of it is left. */
+void MmReleaseSpan(const ULONG64 *table);
+void MmReleaseSpans(BOOLEAN quiet); /* all of them, or those nobody took a page of for a while. */
+void MmInitializeSpans(void);
 ULONG64 MmAllocateContiguous(SIZE_T pages); /* zeroed run. */
 void MmFreeContiguous(ULONG64 pa, SIZE_T pages);
 PVOID MiAllocateContiguousMemory(SIZE_T size, PHYSICAL_ADDRESS lowest,
