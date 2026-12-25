@@ -855,14 +855,48 @@ void D3dContextFlush(D3dContext *c)
 /* ------------------------------------------------------------------ hazards */
 
 /* like direct3d, binding a resource for output unbinds it from shader inputs. */
-static void unbind_inputs(D3dContext *c, D3dResource *r)
+/* what a view for output writes, but for what its flags leave alone. */
+static VkImageAspectFlags written_aspects(const D3dView *view)
+{
+  VkImageAspectFlags aspects = view->range.aspectMask;
+
+  if (view->kind == D3D_VIEW_DSV) {
+    if (view->desc.dsv.Flags & D3D11_DSV_READ_ONLY_DEPTH)
+      aspects &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (view->desc.dsv.Flags & D3D11_DSV_READ_ONLY_STENCIL)
+      aspects &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+  }
+  return aspects;
+}
+
+/* one subresource in common is enough. a buffer and a volume's mip are one. */
+static BOOL views_overlap(const D3dView *output, const D3dView *input)
+{
+  const VkImageSubresourceRange *o = &output->range, *i = &input->range;
+
+  if (output->resource != input->resource)
+    return FALSE;
+  if (output->resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+    return TRUE;
+  if (!(written_aspects(output) & i->aspectMask) ||
+      o->baseMipLevel >= i->baseMipLevel + i->levelCount ||
+      i->baseMipLevel >= o->baseMipLevel + o->levelCount)
+    return FALSE;
+  return output->resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D ||
+         (o->baseArrayLayer < i->baseArrayLayer + i->layerCount &&
+          i->baseArrayLayer < o->baseArrayLayer + o->layerCount);
+}
+
+/* lets go of the inputs a view writes to, or of all when there is none. */
+static void unbind_inputs(D3dContext *c, D3dResource *r, const D3dView *output)
 {
     if (!r)
         return;
     for (UINT s = 0; s < D3D_STAGES; s++) {
         update_srv_high(&c->stages[s], c->stages[s].srv_high);
         for (UINT i = 0; i < c->stages[s].srv_high; i++)
-            if (c->stages[s].srv[i] && c->stages[s].srv[i]->resource == r) {
+            if (c->stages[s].srv[i] && c->stages[s].srv[i]->resource == r &&
+                (!output || views_overlap(output, c->stages[s].srv[i]))) {
                 ref_view(c, &c->stages[s].srv[i], nullptr);
                 c->stages[s].table_valid = FALSE;
                 c->draw_hazards_clean = FALSE;
@@ -926,6 +960,27 @@ static BOOL bound_as_output(D3dContext *c, D3dResource *r)
     return FALSE;
 }
 
+static BOOL written_by_output(D3dContext *c, const D3dView *input)
+{
+  if (!bound_as_output(c, input->resource))
+    return FALSE;
+  for (UINT i = 0; i < c->rtv_count; i++)
+    if (c->rtv[i] && views_overlap(c->rtv[i], input))
+      return TRUE;
+  if (c->dsv && views_overlap(c->dsv, input))
+    return TRUE;
+  for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++) {
+    const D3dView *pixel = c->om_uav[i], *compute = c->stages[D3D_CS].uav[i];
+    if ((pixel && views_overlap(pixel, input)) ||
+        (compute && views_overlap(compute, input)))
+      return TRUE;
+  }
+  for (UINT i = 0; i < D3D11_SO_BUFFER_SLOT_COUNT; i++)
+    if (c->so[i] == input->resource)
+      return TRUE;
+  return FALSE;
+}
+
 /* ------------------------------------------------------------------ binding methods */
 
 static void set_constant_buffers(D3dContext *c, D3dStage stage, UINT slot, UINT count,
@@ -969,7 +1024,7 @@ static void set_shader_resources(D3dContext *c, D3dStage stage, UINT slot, UINT 
     BOOL changed = FALSE;
     for (UINT i = 0; i < count; i++) {
         D3dView *v = views ? D3dViewFrom(views[i], D3D_VIEW_SRV) : nullptr;
-        if (v && bound_as_output(c, v->resource))
+        if (v && written_by_output(c, v))
             v = nullptr;
         if (s->srv[slot + i] != v) {
             ref_view(c, &s->srv[slot + i], v);
@@ -1381,7 +1436,7 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
     for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
         D3dView *v = i < count && views ? D3dViewFrom(views[i], D3D_VIEW_RTV) : nullptr;
         if (v) {
-            unbind_inputs(c, v->resource);
+            unbind_inputs(c, v->resource, v);
             bound = TRUE;
         }
         if (same && c->rtv[i] != v) {
@@ -1392,7 +1447,7 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
     }
     c->rtv_count = count;
     if (d)
-        unbind_inputs(c, d->resource);
+        unbind_inputs(c, d->resource, d);
     ref_view(c, &c->dsv, d);
     /* Without attachments the viewport supplies the render area. */
     if (same && bound)
@@ -1412,7 +1467,7 @@ void D3dContextUnbindResource(D3dContext *c, D3dResource *r)
     D3D_SYNC(c);
     if (c->rendering && bound_as_output(c, r))
       end_rendering(c);
-    unbind_inputs(c, r);
+    unbind_inputs(c, r, nullptr);
     BOOL outputs = FALSE;
     for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
         if (c->rtv[i] && c->rtv[i]->resource == r) {
@@ -1449,7 +1504,7 @@ static void set_om_uavs(D3dContext *c, UINT start, UINT count, ID3D11UnorderedAc
     for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++) {
         D3dView *v = i >= start && i < start + count && views ? D3dViewFrom(views[i - start], D3D_VIEW_UAV) : nullptr;
         if (v)
-            unbind_inputs(c, v->resource);
+            unbind_inputs(c, v->resource, v);
         if (c->om_uav[i] != v) {
           end_rendering(c);
           same = FALSE;
@@ -1566,7 +1621,7 @@ static void STDMETHODCALLTYPE cs_set_unordered_access_views(ID3D11DeviceContext4
     for (UINT i = 0; i < count; i++) {
         D3dView *v = views ? D3dViewFrom(views[i], D3D_VIEW_UAV) : nullptr;
         if (v)
-            unbind_inputs(c, v->resource);
+            unbind_inputs(c, v->resource, v);
         ref_view(c, &c->stages[D3D_CS].uav[slot + i], v);
     }
     c->stages[D3D_CS].table_valid = FALSE;
@@ -1603,7 +1658,7 @@ static void STDMETHODCALLTYPE so_set_targets(ID3D11DeviceContext4 *iface, UINT c
         D3dResource *r = i < count && buffers ? D3dResourceFrom((ID3D11Resource *)buffers[i]) : nullptr;
         if (r && !r->buf.so_counter)
             r = nullptr;
-        unbind_inputs(c, r);
+        unbind_inputs(c, r, nullptr);
         ref_resource(&c->so[i], r);
         c->outputs_dirty = TRUE;
         c->so_offset[i] = i < count && offsets ? offsets[i] : 0;
@@ -2360,6 +2415,7 @@ static BOOL clear_matches_targets(const D3dContext *c, const D3dView *view, VkEx
 {
     if (view->extent.width != area.width || view->extent.height != area.height || view->range.layerCount != layers)
         return FALSE;
+    /* shaders may read what a view only reads too, so it is cleared before. */
     if (c->dsv == view)
         return TRUE;
     for (UINT i = 0; i < c->rtv_count; i++)
