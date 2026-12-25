@@ -484,7 +484,7 @@ static ULONG STDMETHODCALLTYPE query_release(void *iface)
     if (!refs) {
         retire_slots(q->child.device, q);
         HeapFree(GetProcessHeap(), 0, q->slots);
-        D3dChildRelease(&q->child);
+        D3dChildEnd(&q->child);
         HeapFree(GetProcessHeap(), 0, q);
     }
     return refs;

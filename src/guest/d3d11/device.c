@@ -25,19 +25,6 @@ void D3dLog(const char *format, ...)
     OutputDebugStringA(text);
 }
 
-void D3dChildInit(D3dChild *child, D3dDevice *device)
-{
-    child->refs = 1;
-    child->device = device;
-    device->iface.lpVtbl->AddRef(&device->iface);
-}
-
-void D3dChildRelease(D3dChild *child)
-{
-    MimePrivateClear(&child->data);
-    child->device->iface.lpVtbl->Release(&child->device->iface);
-}
-
 /* ------------------------------------------------------------------ the queue and timeline */
 
 HRESULT D3dCheckResult(D3dDevice *device, VkResult result)

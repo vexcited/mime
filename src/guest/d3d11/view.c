@@ -38,15 +38,16 @@ static HRESULT STDMETHODCALLTYPE view_query(void *iface, REFIID riid, void **out
         *out = nullptr;
         return E_NOINTERFACE;
     }
-    InterlockedIncrement(&view->child.refs);
+    D3dChildAddRef(&view->child);
     *out = d3d10 ? d3d10 : iface;
     return S_OK;
 }
 
-static ULONG STDMETHODCALLTYPE view_add_ref(void *iface) { return InterlockedIncrement(&impl(iface)->child.refs); }
+static ULONG STDMETHODCALLTYPE view_add_ref(void *iface) { return D3dChildAddRef(&impl(iface)->child); }
 
-static void view_destroy(D3dView *view)
+static void view_destroy(D3dChild *child)
 {
+    D3dView *view = CONTAINING_RECORD(child, D3dView, child);
     D3dDevice *device = view->child.device;
     UINT64 serial = D3D_MAX(view->resource->last_use, device->next_serial);
     D3dDefer(device, serial, D3D_GARBAGE_IMAGE_VIEW, (UINT64)view->image_view);
@@ -58,25 +59,11 @@ static void view_destroy(D3dView *view)
         D3dHeapFree(device, D3D_HEAP_STORAGE_TEXEL, view->counter_index);
         D3dDeferFree(device, serial, &view->counter);
     }
-    D3dResourceRelease(view->resource);
-    D3dChildRelease(&view->child);
+    D3dResourceLetGo(view->resource);
     HeapFree(GetProcessHeap(), 0, view);
 }
 
-void D3dViewLetGo(D3dView *view)
-{
-  if (view && !InterlockedDecrement(&view->lives))
-    view_destroy(view);
-}
-
-static ULONG STDMETHODCALLTYPE view_release(void *iface)
-{
-    D3dView *view = impl(iface);
-    ULONG refs = InterlockedDecrement(&view->child.refs);
-    if (!refs)
-        D3dViewLetGo(view);
-    return refs;
-}
+static ULONG STDMETHODCALLTYPE view_release(void *iface) { return D3dChildRelease(&impl(iface)->child); }
 
 static void STDMETHODCALLTYPE view_get_device(void *iface, ID3D11Device **device)
 {
@@ -103,7 +90,7 @@ static HRESULT STDMETHODCALLTYPE view_set_private_data_interface(void *iface, RE
 static void STDMETHODCALLTYPE view_get_resource(void *iface, ID3D11Resource **resource)
 {
     D3dResource *r = impl(iface)->resource;
-    D3dResourceAddRef(r);
+    D3dChildAddRef(&r->child);
     *resource = r->iface;
 }
 
@@ -799,10 +786,10 @@ HRESULT D3dCreateView(D3dDevice *device, D3dViewKind kind, ID3D11Resource *resou
     if (!view)
         return E_OUTOFMEMORY;
     D3dChildInit(&view->child, device);
-    view->lives = 1;
+    view->child.destroy = view_destroy;
     view->kind = kind;
     view->resource = r;
-    D3dResourceAddRef(r);
+    D3dResourceHold(r);
     static const void *const VTBLS[] = {&srv_vtbl, &rtv_vtbl, &dsv_vtbl, &uav_vtbl};
     *(const void **)&view->iface = VTBLS[kind];
     HRESULT hr;
@@ -825,7 +812,7 @@ HRESULT D3dCreateView(D3dDevice *device, D3dViewKind kind, ID3D11Resource *resou
         break;
     }
     if (FAILED(hr)) {
-        view_destroy(view);
+        D3dChildRelease(&view->child);
         return hr;
     }
     *out = view;

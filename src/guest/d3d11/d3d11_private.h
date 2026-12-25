@@ -284,11 +284,28 @@ typedef struct D3d10Iface {
 } D3d10Iface;
 
 /* common to everything the device makes. */
-typedef struct D3dChild {
-    LONG refs;
-    D3dDevice *device;
-    MimePrivateData data;
-} D3dChild;
+typedef struct D3dChild D3dChild;
+struct D3dChild {
+  /*
+   * the immediate context binds tens of thousands of objects a frame, too many
+   * to count. as on windows, one it had bound goes with the first submission
+   * that finds it unbound.
+   */
+  BOOL bound;
+  /* the references of the program, which together are one of its lives. */
+  LONG refs;
+  LONG lives;
+  /* the last look at what is bound that found it. */
+  UINT seen;
+  D3dDevice *device;
+  void (*destroy)(D3dChild *child);
+  /* it has no life left and waits for a submission. */
+  BOOL orphan;
+  D3dChild *next_orphan;
+  /* the list a state with its description is looked up in. */
+  D3dChild **cache, *next_cached;
+  MimePrivateData data;
+};
 
 /* descriptor array kinds. */
 enum {
@@ -365,6 +382,8 @@ struct D3dResource {
     UINT misc;
     /* the gpu wrote it for the immediate context, or another device may. */
     BOOL written;
+    /* child.bound, on the cache line that draws read. */
+    BOOL bound;
     UINT bind;
     /* buffer bytes live in a buffer block. */
     struct {
@@ -472,10 +491,11 @@ HRESULT D3dCreateFence(D3dDevice *device, UINT64 value, D3D11_FENCE_FLAG flags, 
 HRESULT D3dOpenSharedFence(D3dDevice *device, HANDLE handle, REFIID riid, void **out);
 HRESULT D3dFenceSignal(D3dContext *context, ID3D11Fence *fence, UINT64 value);
 HRESULT D3dFenceWait(D3dContext *context, ID3D11Fence *fence, UINT64 value);
-void D3dResourceAddRef(D3dResource *resource);
+void D3dResourceHold(D3dResource *resource);
+void D3dResourceLetGo(D3dResource *resource);
 /* gives a texture that still waits for it its image, before anything reads or writes the image. */
 HRESULT D3dTextureRealize(D3dResource *resource);
-void D3dResourceRelease(D3dResource *resource);
+ULONG D3dResourceRelease(D3dResource *resource);
 UINT D3dSubresourceCount(const D3dResource *resource);
 void D3dSubresourceDecompose(const D3dResource *resource, UINT index, UINT *mip, UINT *layer);
 VkExtent3D D3dMipExtent(const D3dResource *resource, UINT mip);
@@ -497,11 +517,14 @@ struct D3dView {
         ID3D11DepthStencilView dsv;
         ID3D11UnorderedAccessView1 uav;
     } iface;
-    D3dChild child;
-    /* one for all references of the program, and one for each pass drawing to it. */
-    LONG lives;
+    /* what draws read is next to each other. */
     D3dViewKind kind;
+    UINT heap_kind;
+    UINT heap_index;
+    /* the buffer version the buffer view was made for. */
+    UINT buffer_version;
     D3dResource *resource;
+    D3dChild child;
     union {
         D3D11_SHADER_RESOURCE_VIEW_DESC1 srv;
         D3D11_RENDER_TARGET_VIEW_DESC1 rtv;
@@ -513,10 +536,6 @@ struct D3dView {
     VkImageViewType image_type;
     VkComponentMapping mapping;
     VkBufferView buffer_view;
-    /* the buffer version the buffer view was made for. */
-    UINT buffer_version;
-    UINT heap_kind;
-    UINT heap_index;
     VkFormat format;
     VkImageSubresourceRange range;
     VkExtent3D extent;
@@ -532,14 +551,12 @@ struct D3dView {
 
 D3dView *D3dViewFrom(void *iface, D3dViewKind kind);
 void D3dViewRefresh(D3dView *view);
-void D3dViewLetGo(D3dView *view);
 
 /* ------------------------------------------------------------------ states */
 
 typedef struct D3dBlendState {
     ID3D11BlendState1 iface;
     D3dChild child;
-    struct D3dBlendState *next;
     D3D11_BLEND_DESC1 desc;
     D3d10Iface d3d10;
 } D3dBlendState;
@@ -547,7 +564,6 @@ typedef struct D3dBlendState {
 typedef struct D3dRasterizerState {
     ID3D11RasterizerState2 iface;
     D3dChild child;
-    struct D3dRasterizerState *next;
     D3D11_RASTERIZER_DESC2 desc;
     D3d10Iface d3d10;
 } D3dRasterizerState;
@@ -555,7 +571,6 @@ typedef struct D3dRasterizerState {
 typedef struct D3dDepthStencilState {
     ID3D11DepthStencilState iface;
     D3dChild child;
-    struct D3dDepthStencilState *next;
     D3D11_DEPTH_STENCIL_DESC desc;
     D3d10Iface d3d10;
 } D3dDepthStencilState;
@@ -563,7 +578,6 @@ typedef struct D3dDepthStencilState {
 typedef struct D3dSamplerState {
     ID3D11SamplerState iface;
     D3dChild child;
-    struct D3dSamplerState *next;
     D3D11_SAMPLER_DESC desc;
     VkSampler sampler;
     UINT heap_index;
@@ -628,8 +642,8 @@ typedef struct D3dShader {
         ID3D11PixelShader ps;
         ID3D11ComputeShader cs;
     } iface;
-    D3dChild child;
     D3dStage stage;
+    D3dChild child;
     VkShaderEXT shader;
     DxbcShaderInfo info;
     /*
@@ -924,10 +938,13 @@ struct D3dDevice {
 
     /* like direct3d, one state object per distinct description. */
     CRITICAL_SECTION state_lock;
-    struct D3dBlendState *blend_states;
-    struct D3dRasterizerState *rasterizer_states;
-    struct D3dDepthStencilState *depth_stencil_states;
-    struct D3dSamplerState *sampler_states;
+    D3dChild *blend_states;
+    D3dChild *rasterizer_states;
+    D3dChild *depth_stencil_states;
+    D3dChild *sampler_states;
+    /* under the same lock: what died but was bound, and the last look at that. */
+    D3dChild *orphans;
+    UINT look;
 
     /* uniform buffer descriptors, keyed by buffer, offset and size. */
     SRWLOCK cbv_lock;
@@ -957,7 +974,16 @@ D3dDevice *D3dDeviceFrom(ID3D11Device *iface);
 HRESULT D3dCreateDevice(IDXGIAdapter *adapter, UINT flags, const D3D_FEATURE_LEVEL *levels, UINT count,
                         D3dDevice **out);
 void D3dChildInit(D3dChild *child, D3dDevice *device);
-void D3dChildRelease(D3dChild *child);
+/* the references of the program. */
+ULONG D3dChildAddRef(D3dChild *child);
+ULONG D3dChildRelease(D3dChild *child);
+/* what keeps an object without the program noticing. */
+void D3dChildHold(D3dChild *child);
+void D3dChildLetGo(D3dChild *child);
+/* destroys what died and the look did not find bound. */
+void D3dChildrenBury(D3dDevice *device, UINT look);
+/* the end of an object that is only ever the program's, with refs of its own. */
+void D3dChildEnd(D3dChild *child);
 
 /* the device's queue and timeline. */
 UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd, const VkSemaphoreSubmitInfo *wait,
@@ -1279,7 +1305,7 @@ struct D3dContext {
     } *list_ranges;
     UINT list_range_count, list_range_capacity;
     /* the shaders, views and samplers the commands recorded so far use. */
-    IUnknown **list_held;
+    D3dChild **list_held;
     UINT list_held_count, list_held_capacity;
     /* dynamic textures a deferred context mapped, written to list memory until unmapped. */
     struct {

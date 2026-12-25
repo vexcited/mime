@@ -41,74 +41,104 @@ void D3dCtxUnmap(D3dContext *c, ID3D11Resource *resource, UINT sub);
 
 /* ------------------------------------------------------------------ references on what is bound */
 
-static void ref_resource(D3dResource **slot, D3dResource *r)
+/* on a deferred context, the command list being recorded lets go instead. */
+static void drop(D3dContext *c, D3dChild *child)
 {
-    if (*slot == r)
-        return;
+    if (c->list_held_count == c->list_held_capacity) {
+        UINT capacity = c->list_held_capacity ? c->list_held_capacity * 2 : 64;
+        D3dChild **list = c->list_held ? HeapReAlloc(GetProcessHeap(), 0, c->list_held, capacity * sizeof(*list))
+                                       : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*list));
+        if (list) {
+            c->list_held = list;
+            c->list_held_capacity = capacity;
+        }
+    }
+    if (c->list_held_count < c->list_held_capacity)
+        c->list_held[c->list_held_count++] = child;
+    else
+        D3dChildLetGo(child);
+}
+
+static void hold(D3dContext *c, D3dChild *child)
+{
+    D3dChildHold(child);
+    drop(c, child);
+}
+
+#define BIND_OBJECT(name)                                                      \
+  static void bind_##name(D3dContext *c, D3d##name **slot, D3d##name *o)       \
+  {                                                                            \
+    if (*slot == o)                                                            \
+      return;                                                                  \
+    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE) {                           \
+      if (o && !o->child.bound)                                                \
+        o->child.bound = TRUE;                                                 \
+    }                                                                          \
+    else {                                                                     \
+      if (o)                                                                   \
+        D3dChildHold(&o->child);                                               \
+      if (*slot)                                                               \
+        drop(c, &(*slot)->child);                                              \
+    }                                                                          \
+    *slot = o;                                                                 \
+  }
+
+BIND_OBJECT(Shader)
+BIND_OBJECT(View)
+BIND_OBJECT(InputLayout)
+BIND_OBJECT(BlendState)
+BIND_OBJECT(RasterizerState)
+BIND_OBJECT(DepthStencilState)
+BIND_OBJECT(SamplerState)
+
+static void bind_buffer(D3dContext *c, D3dResource **slot, D3dResource *r)
+{
+  if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+    if (r && !r->bound)
+      r->bound = TRUE;
+  }
+  else {
     if (r)
-        D3dResourceAddRef(r);
+      D3dResourceHold(r);
     if (*slot)
-        D3dResourceRelease(*slot);
-    *slot = r;
+      D3dResourceLetGo(*slot);
+  }
+  *slot = r;
 }
 
-/* on a deferred context, the command list being recorded keeps the reference instead. */
-static void drop(D3dContext *c, IUnknown *o)
+#define SEE(objects, count)                                                    \
+  for (UINT i_ = 0; i_ < (count); i_++)                                        \
+    if ((objects)[i_])                                                         \
+      (objects)[i_]->child.seen = look
+
+static void bury_unbound(D3dContext *c)
 {
-    if (c->type == D3D11_DEVICE_CONTEXT_DEFERRED) {
-        if (c->list_held_count == c->list_held_capacity) {
-            UINT capacity = c->list_held_capacity ? c->list_held_capacity * 2 : 64;
-            IUnknown **list = c->list_held ? HeapReAlloc(GetProcessHeap(), 0, c->list_held, capacity * sizeof(*list))
-                                           : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*list));
-            if (list) {
-                c->list_held = list;
-                c->list_held_capacity = capacity;
-            }
-        }
-        if (c->list_held_count < c->list_held_capacity) {
-            c->list_held[c->list_held_count++] = o;
-            return;
-        }
-    }
-    o->lpVtbl->Release(o);
-}
+  D3dDevice *device = c->child.device;
+  UINT look;
 
-static void hold(D3dContext *c, IUnknown *o)
-{
-    if (!o)
-        return;
-    o->lpVtbl->AddRef(o);
-    drop(c, o);
-}
+  if (!__atomic_load_n(&device->orphans, __ATOMIC_RELAXED))
+    return;
 
-#define REF_OBJECT(type, field_iface)                                                                                  \
-    static void ref_##type(D3dContext *c, type **slot, type *o)                                                        \
-    {                                                                                                                  \
-        if (*slot == o)                                                                                                \
-            return;                                                                                                    \
-        if (o)                                                                                                         \
-            o->field_iface.lpVtbl->AddRef((void *)&o->field_iface);                                                    \
-        if (*slot)                                                                                                     \
-            drop(c, (IUnknown *)&(*slot)->field_iface);                                                                \
-        *slot = o;                                                                                                     \
-    }
-
-REF_OBJECT(D3dShader, iface.vs)
-REF_OBJECT(D3dInputLayout, iface)
-REF_OBJECT(D3dBlendState, iface)
-REF_OBJECT(D3dRasterizerState, iface)
-REF_OBJECT(D3dDepthStencilState, iface)
-REF_OBJECT(D3dSamplerState, iface)
-
-static void ref_view(D3dContext *c, D3dView **slot, D3dView *v)
-{
-    if (*slot == v)
-        return;
-    if (v)
-        InterlockedIncrement(&v->child.refs);
-    if (*slot)
-        drop(c, (IUnknown *)&(*slot)->iface);
-    *slot = v;
+  look = ++device->look;
+  for (UINT s = 0; s < D3D_STAGES; s++) {
+    const D3dStageState *stage = &c->stages[s];
+    SEE(&stage->shader, 1);
+    SEE(stage->cb, RTL_NUMBER_OF(stage->cb));
+    SEE(stage->srv, stage->srv_high);
+    SEE(stage->sampler, RTL_NUMBER_OF(stage->sampler));
+    SEE(stage->uav, RTL_NUMBER_OF(stage->uav));
+  }
+  SEE(&c->layout, 1);
+  SEE(c->vb, RTL_NUMBER_OF(c->vb));
+  SEE(&c->ib, 1);
+  SEE(c->so, RTL_NUMBER_OF(c->so));
+  SEE(&c->rasterizer, 1);
+  SEE(&c->blend, 1);
+  SEE(&c->depth_stencil, 1);
+  SEE(c->rtv, RTL_NUMBER_OF(c->rtv));
+  SEE(&c->dsv, 1);
+  SEE(c->om_uav, RTL_NUMBER_OF(c->om_uav));
+  D3dChildrenBury(device, look);
 }
 
 static void update_srv_high(D3dStageState *s, UINT high)
@@ -141,7 +171,7 @@ void D3dContextUseList(D3dContext *c, D3dResource *r)
         c->list_resource_capacity = capacity;
     }
     r->list_mark = c->list_id;
-    D3dResourceAddRef(r);
+    D3dResourceHold(r);
     c->list_resources[c->list_resource_count++] = r;
 }
 
@@ -652,8 +682,9 @@ static void end_stream_output(D3dContext *c, VkCommandBuffer cmd);
 static void draw_to(D3dView **slot, D3dView *view)
 {
   if (view)
-    InterlockedIncrement(&view->lives);
-  D3dViewLetGo(*slot);
+    D3dChildHold(&view->child);
+  if (*slot)
+    D3dChildLetGo(&(*slot)->child);
   *slot = view;
 }
 
@@ -743,7 +774,7 @@ void D3dContextFlushClears(D3dContext *c)
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd) {
         for (UINT i = 0; i < count; i++)
-            list[i].view->iface.rtv.lpVtbl->Release(&list[i].view->iface.rtv);
+            D3dChildLetGo(&list[i].view->child);
         return;
     }
     VkPipelineStageFlags2 src_s = 0, dst_s = 0;
@@ -794,7 +825,7 @@ void D3dContextFlushClears(D3dContext *c)
                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
         D3dContextUse(c, view->resource);
-        view->iface.rtv.lpVtbl->Release(&view->iface.rtv);
+        D3dChildLetGo(&view->child);
     }
 }
 
@@ -829,7 +860,7 @@ BOOL D3dContextQueueClear(D3dContext *c, D3dView *view, VkImageAspectFlags aspec
     }
     if (c->pending_clear_count == D3D_PENDING_CLEARS)
         D3dContextFlushClears(c);
-    InterlockedIncrement(&view->child.refs);
+    D3dChildHold(&view->child);
     c->pending_clears[c->pending_clear_count++] = (struct D3dPendingClear){view, aspects, *value};
     D3dContextUse(c, view->resource);
     return TRUE;
@@ -865,6 +896,7 @@ VkCommandBuffer D3dContextBufferCommands(D3dContext *c)
 UINT64 D3dContextSubmit(D3dContext *c, const VkSemaphoreSubmitInfo *wait, const VkSemaphoreSubmitInfo *signal)
 {
     D3dDevice *device = c->child.device;
+    bury_unbound(c);
     D3dSparesTrim(device);
     if (c->pending_clear_count)
         D3dContextFlushClears(c);
@@ -895,8 +927,12 @@ UINT64 D3dContextSubmit(D3dContext *c, const VkSemaphoreSubmitInfo *wait, const 
 
 void D3dContextFlush(D3dContext *c)
 {
-    if ((c->cmd || c->pending_clear_count) && c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+    if (c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+        return;
+    if (c->cmd || c->pending_clear_count)
         D3dContextSubmit(c, nullptr, nullptr);
+    else
+        bury_unbound(c);
 }
 
 /* ------------------------------------------------------------------ hazards */
@@ -944,7 +980,7 @@ static void unbind_inputs(D3dContext *c, D3dResource *r, const D3dView *output)
         for (UINT i = 0; i < c->stages[s].srv_high; i++)
             if (c->stages[s].srv[i] && c->stages[s].srv[i]->resource == r &&
                 (!output || views_overlap(output, c->stages[s].srv[i]))) {
-                ref_view(c, &c->stages[s].srv[i], nullptr);
+                bind_View(c, &c->stages[s].srv[i], nullptr);
                 c->stages[s].table_valid = FALSE;
                 c->draw_hazards_clean = FALSE;
             }
@@ -954,19 +990,19 @@ static void unbind_inputs(D3dContext *c, D3dResource *r, const D3dView *output)
     for (UINT s = 0; s < D3D_STAGES; s++)
         for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; i++)
             if (c->stages[s].cb[i] == r) {
-                ref_resource(&c->stages[s].cb[i], nullptr);
+                bind_buffer(c, &c->stages[s].cb[i], nullptr);
                 c->stages[s].table_valid = FALSE;
                 c->draw_hazards_clean = FALSE;
             }
     for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++)
         if (c->vb[i] == r) {
-            ref_resource(&c->vb[i], nullptr);
+            bind_buffer(c, &c->vb[i], nullptr);
             c->ia_dirty = TRUE;
             c->draw_hazards_clean = FALSE;
             update_vb_high(c, c->vb_high);
         }
     if (c->ib == r) {
-        ref_resource(&c->ib, nullptr);
+        bind_buffer(c, &c->ib, nullptr);
         c->ia_dirty = TRUE;
         c->draw_hazards_clean = FALSE;
     }
@@ -1047,7 +1083,7 @@ static void set_constant_buffers(D3dContext *c, D3dStage stage, UINT slot, UINT 
         UINT n = num ? num[i] : D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
         UINT k = slot + i;
         if (s->cb[k] != r || s->cb_first[k] != f || s->cb_count[k] != n) {
-            ref_resource(&s->cb[k], r);
+            bind_buffer(c, &s->cb[k], r);
             s->cb_first[k] = f;
             s->cb_count[k] = n;
             changed = TRUE;
@@ -1074,7 +1110,10 @@ static void set_shader_resources(D3dContext *c, D3dStage stage, UINT slot, UINT 
         if (v && written_by_output(c, v))
             v = nullptr;
         if (s->srv[slot + i] != v) {
-            ref_view(c, &s->srv[slot + i], v);
+            /* the draw asks each for what wrote it. */
+            if (v)
+                __builtin_prefetch(v->resource);
+            bind_View(c, &s->srv[slot + i], v);
             changed = TRUE;
         }
     }
@@ -1095,7 +1134,7 @@ static void set_samplers(D3dContext *c, D3dStage stage, UINT slot, UINT count, I
     for (UINT i = 0; i < count; i++) {
         D3dSamplerState *sm = samplers ? D3dSamplerFrom(samplers[i]) : nullptr;
         if (s->sampler[slot + i] != sm) {
-            ref_D3dSamplerState(c, &s->sampler[slot + i], sm);
+            bind_SamplerState(c, &s->sampler[slot + i], sm);
             changed = TRUE;
         }
     }
@@ -1111,7 +1150,7 @@ static void set_shader(D3dContext *c, D3dStage stage, void *iface)
     /* transform feedback ends with the geometry shader it began for. */
     if (stage == D3D_GS && c->xfb_active)
         end_rendering(c);
-    ref_D3dShader(c, &c->stages[stage].shader, shader);
+    bind_Shader(c, &c->stages[stage].shader, shader);
     c->stages[stage].table_valid = FALSE;
     c->shader_stages = (c->shader_stages & ~(1u << stage)) | (UINT)!!shader << stage;
     c->cb_stages = (c->cb_stages & ~(1u << stage)) | (UINT)(shader && shader->info.direct_cb_mask) << stage;
@@ -1132,7 +1171,7 @@ static void get_constant_buffers(D3dContext *c, D3dStage stage, UINT slot, UINT 
         if (buffers) {
             buffers[i] = r ? &r->u.buffer : nullptr;
             if (r)
-                D3dResourceAddRef(r);
+                D3dChildAddRef(&r->child);
         }
         if (first)
             first[i] = r ? c->stages[stage].cb_first[k] : 0;
@@ -1148,7 +1187,7 @@ static void get_shader_resources(D3dContext *c, D3dStage stage, UINT slot, UINT 
         D3dView *v = slot + i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? c->stages[stage].srv[slot + i] : nullptr;
         views[i] = v ? (ID3D11ShaderResourceView *)&v->iface : nullptr;
         if (v)
-            InterlockedIncrement(&v->child.refs);
+            D3dChildAddRef(&v->child);
     }
 }
 
@@ -1159,7 +1198,7 @@ static void get_samplers(D3dContext *c, D3dStage stage, UINT slot, UINT count, I
                                                                                : nullptr;
         samplers[i] = s ? (ID3D11SamplerState *)&s->iface : nullptr;
         if (s)
-            s->iface.lpVtbl->AddRef((void *)&s->iface);
+            D3dChildAddRef(&s->child);
     }
 }
 
@@ -1169,7 +1208,7 @@ static void get_shader(D3dContext *c, D3dStage stage, void **shader, ID3D11Class
     if (shader) {
         *shader = s ? &s->iface : nullptr;
         if (s)
-            InterlockedIncrement(&s->child.refs);
+            D3dChildAddRef(&s->child);
     }
     if (count)
         *count = 0;
@@ -1254,7 +1293,7 @@ static void STDMETHODCALLTYPE ia_set_input_layout(ID3D11DeviceContext4 *iface, I
     D3dContext *c = impl(iface);
     D3dInputLayout *l = D3dInputLayoutFrom(layout);
     if (c->layout != l) {
-        ref_D3dInputLayout(c, &c->layout, l);
+        bind_InputLayout(c, &c->layout, l);
         c->vertex_input_dirty = TRUE;
     }
 }
@@ -1280,7 +1319,7 @@ static void STDMETHODCALLTYPE ia_set_vertex_buffers(ID3D11DeviceContext4 *iface,
             continue;
         if (c->vb_stride[k] != stride)
             c->vertex_input_dirty = TRUE;
-        ref_resource(&c->vb[k], r);
+        bind_buffer(c, &c->vb[k], r);
         c->vb_stride[k] = stride;
         c->vb_offset[k] = offset;
         c->vb_version[k] = ~0u;
@@ -1301,7 +1340,7 @@ static void STDMETHODCALLTYPE ia_set_index_buffer(ID3D11DeviceContext4 *iface, I
         r = nullptr;
     if (c->ib == r && c->ib_format == format && c->ib_offset == offset)
         return;
-    ref_resource(&c->ib, r);
+    bind_buffer(c, &c->ib, r);
     c->ib_format = format;
     c->ib_offset = offset;
     c->ib_version = ~0u;
@@ -1325,7 +1364,7 @@ static void STDMETHODCALLTYPE ia_get_input_layout(ID3D11DeviceContext4 *iface, I
     D3dInputLayout *l = impl(iface)->layout;
     *layout = l ? &l->iface : nullptr;
     if (l)
-        InterlockedIncrement(&l->child.refs);
+        D3dChildAddRef(&l->child);
 }
 
 static void STDMETHODCALLTYPE ia_get_vertex_buffers(ID3D11DeviceContext4 *iface, UINT slot, UINT count,
@@ -1340,7 +1379,7 @@ static void STDMETHODCALLTYPE ia_get_vertex_buffers(ID3D11DeviceContext4 *iface,
         if (buffers) {
             buffers[i] = r ? &r->u.buffer : nullptr;
             if (r)
-                D3dResourceAddRef(r);
+                D3dChildAddRef(&r->child);
         }
         if (strides)
             strides[i] = valid ? c->vb_stride[k] : 0;
@@ -1357,7 +1396,7 @@ static void STDMETHODCALLTYPE ia_get_index_buffer(ID3D11DeviceContext4 *iface, I
     if (buffer) {
         *buffer = c->ib ? &c->ib->u.buffer : nullptr;
         if (c->ib)
-            D3dResourceAddRef(c->ib);
+            D3dChildAddRef(&c->ib->child);
     }
     if (format)
         *format = c->ib_format;
@@ -1380,7 +1419,7 @@ static void STDMETHODCALLTYPE rs_set_state(ID3D11DeviceContext4 *iface, ID3D11Ra
     D3dContext *c = impl(iface);
     D3dRasterizerState *s = D3dRasterizerFrom(state);
     if (c->rasterizer != s) {
-        ref_D3dRasterizerState(c, &c->rasterizer, s);
+        bind_RasterizerState(c, &c->rasterizer, s);
         c->rs_dirty = c->viewports_dirty = TRUE;
     }
 }
@@ -1416,7 +1455,7 @@ static void STDMETHODCALLTYPE rs_get_state(ID3D11DeviceContext4 *iface, ID3D11Ra
     D3dRasterizerState *s = impl(iface)->rasterizer;
     *state = s ? (ID3D11RasterizerState *)&s->iface : nullptr;
     if (s)
-        InterlockedIncrement(&s->child.refs);
+        D3dChildAddRef(&s->child);
 }
 
 static void STDMETHODCALLTYPE rs_get_viewports(ID3D11DeviceContext4 *iface, UINT *count, D3D11_VIEWPORT *viewports)
@@ -1451,7 +1490,7 @@ static void STDMETHODCALLTYPE om_set_blend_state(ID3D11DeviceContext4 *iface, ID
     const FLOAT *f = factor ? factor : ones;
     if (c->blend == b && c->sample_mask == mask && !memcmp(c->blend_factor, f, sizeof(c->blend_factor)))
         return;
-    ref_D3dBlendState(c, &c->blend, b);
+    bind_BlendState(c, &c->blend, b);
     memcpy(c->blend_factor, f, sizeof(c->blend_factor));
     c->sample_mask = mask;
     c->blend_dirty = TRUE;
@@ -1465,7 +1504,7 @@ static void STDMETHODCALLTYPE om_set_depth_stencil_state(ID3D11DeviceContext4 *i
     D3dDepthStencilState *ds = D3dDepthStencilFrom(state);
     if (c->depth_stencil == ds && c->stencil_ref == ref)
         return;
-    ref_D3dDepthStencilState(c, &c->depth_stencil, ds);
+    bind_DepthStencilState(c, &c->depth_stencil, ds);
     c->stencil_ref = ref;
     c->om_dirty = TRUE;
 }
@@ -1484,12 +1523,12 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
             bound = TRUE;
         }
         same &= c->rtv[i] == v;
-        ref_view(c, &c->rtv[i], v);
+        bind_View(c, &c->rtv[i], v);
     }
     c->rtv_count = count;
     if (d)
         unbind_inputs(c, d->resource, d);
-    ref_view(c, &c->dsv, d);
+    bind_View(c, &c->dsv, d);
     if (same && bound)
         return;
     /* games often bind others and come back without a draw in between. */
@@ -1511,22 +1550,22 @@ void D3dContextUnbindResource(D3dContext *c, D3dResource *r)
     BOOL outputs = FALSE;
     for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
         if (c->rtv[i] && c->rtv[i]->resource == r) {
-            ref_view(c, &c->rtv[i], nullptr);
+            bind_View(c, &c->rtv[i], nullptr);
             outputs = TRUE;
         }
     if (c->dsv && c->dsv->resource == r) {
-        ref_view(c, &c->dsv, nullptr);
+        bind_View(c, &c->dsv, nullptr);
         outputs = TRUE;
     }
     for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++) {
         if (c->om_uav[i] && c->om_uav[i]->resource == r) {
-            ref_view(c, &c->om_uav[i], nullptr);
+            bind_View(c, &c->om_uav[i], nullptr);
             c->stages[D3D_PS].table_valid = FALSE;
             outputs = TRUE;
         }
         for (UINT stage = 0; stage < D3D_STAGES; stage++)
             if (c->stages[stage].uav[i] && c->stages[stage].uav[i]->resource == r) {
-                ref_view(c, &c->stages[stage].uav[i], nullptr);
+                bind_View(c, &c->stages[stage].uav[i], nullptr);
                 c->stages[stage].table_valid = FALSE;
             }
     }
@@ -1549,7 +1588,7 @@ static void set_om_uavs(D3dContext *c, UINT start, UINT count, ID3D11UnorderedAc
           end_rendering(c);
           same = FALSE;
         }
-        ref_view(c, &c->om_uav[i], v);
+        bind_View(c, &c->om_uav[i], v);
     }
     c->om_uav_start = start;
     if (same)
@@ -1593,12 +1632,12 @@ static void STDMETHODCALLTYPE om_get_render_targets(ID3D11DeviceContext4 *iface,
             D3dView *v = i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT ? c->rtv[i] : nullptr;
             views[i] = v ? (ID3D11RenderTargetView *)&v->iface : nullptr;
             if (v)
-                InterlockedIncrement(&v->child.refs);
+                D3dChildAddRef(&v->child);
         }
     if (depth) {
         *depth = c->dsv ? (ID3D11DepthStencilView *)&c->dsv->iface : nullptr;
         if (c->dsv)
-            InterlockedIncrement(&c->dsv->child.refs);
+            D3dChildAddRef(&c->dsv->child);
     }
 }
 
@@ -1615,7 +1654,7 @@ static void STDMETHODCALLTYPE om_get_render_targets_and_uavs(ID3D11DeviceContext
             D3dView *v = uav_slot + i < D3D11_1_UAV_SLOT_COUNT ? c->om_uav[uav_slot + i] : nullptr;
             uavs[i] = v ? (ID3D11UnorderedAccessView *)&v->iface : nullptr;
             if (v)
-                InterlockedIncrement(&v->child.refs);
+                D3dChildAddRef(&v->child);
         }
 }
 
@@ -1627,7 +1666,7 @@ static void STDMETHODCALLTYPE om_get_blend_state(ID3D11DeviceContext4 *iface, ID
     if (state) {
         *state = c->blend ? (ID3D11BlendState *)&c->blend->iface : nullptr;
         if (c->blend)
-            InterlockedIncrement(&c->blend->child.refs);
+            D3dChildAddRef(&c->blend->child);
     }
     if (factor)
         memcpy(factor, c->blend_factor, sizeof(c->blend_factor));
@@ -1643,7 +1682,7 @@ static void STDMETHODCALLTYPE om_get_depth_stencil_state(ID3D11DeviceContext4 *i
     if (state) {
         *state = c->depth_stencil ? &c->depth_stencil->iface : nullptr;
         if (c->depth_stencil)
-            InterlockedIncrement(&c->depth_stencil->child.refs);
+            D3dChildAddRef(&c->depth_stencil->child);
     }
     if (ref)
         *ref = c->stencil_ref;
@@ -1662,7 +1701,7 @@ static void STDMETHODCALLTYPE cs_set_unordered_access_views(ID3D11DeviceContext4
         D3dView *v = views ? D3dViewFrom(views[i], D3D_VIEW_UAV) : nullptr;
         if (v)
             unbind_inputs(c, v->resource, v);
-        ref_view(c, &c->stages[D3D_CS].uav[slot + i], v);
+        bind_View(c, &c->stages[D3D_CS].uav[slot + i], v);
     }
     c->stages[D3D_CS].table_valid = FALSE;
     c->outputs_dirty = TRUE;
@@ -1677,7 +1716,7 @@ static void STDMETHODCALLTYPE cs_get_unordered_access_views(ID3D11DeviceContext4
         D3dView *v = slot + i < D3D11_1_UAV_SLOT_COUNT ? c->stages[D3D_CS].uav[slot + i] : nullptr;
         views[i] = v ? (ID3D11UnorderedAccessView *)&v->iface : nullptr;
         if (v)
-            InterlockedIncrement(&v->child.refs);
+            D3dChildAddRef(&v->child);
     }
 }
 
@@ -1699,7 +1738,7 @@ static void STDMETHODCALLTYPE so_set_targets(ID3D11DeviceContext4 *iface, UINT c
         if (r && !r->buf.so_counter)
             r = nullptr;
         unbind_inputs(c, r, nullptr);
-        ref_resource(&c->so[i], r);
+        bind_buffer(c, &c->so[i], r);
         c->outputs_dirty = TRUE;
         c->so_offset[i] = i < count && offsets ? offsets[i] : 0;
         if (r && c->so_offset[i] != ~0u) {
@@ -1723,7 +1762,7 @@ static void STDMETHODCALLTYPE so_get_targets(ID3D11DeviceContext4 *iface, UINT c
         D3dResource *r = i < D3D11_SO_BUFFER_SLOT_COUNT ? c->so[i] : nullptr;
         buffers[i] = r ? &r->u.buffer : nullptr;
         if (r)
-            D3dResourceAddRef(r);
+            D3dChildAddRef(&r->child);
     }
 }
 
@@ -2574,7 +2613,7 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
                 }
             }
             if (used)
-                pc->view->iface.rtv.lpVtbl->Release(&pc->view->iface.rtv);
+                D3dChildLetGo(&pc->view->child);
             else
                 c->pending_clears[left++] = *pc;
         }
@@ -3428,7 +3467,7 @@ typedef struct D3dCommandList {
     /* the last bytes of the constant buffers it updates. */
     struct D3dListRange *updates;
     UINT update_count;
-    IUnknown **held;
+    D3dChild **held;
     UINT held_count;
     UINT64 last_serial;
 } D3dCommandList;
@@ -3462,9 +3501,9 @@ static ULONG STDMETHODCALLTYPE list_release(void *iface)
     for (UINT i = 0; i < list->chunk_count; i++)
         D3dRingChunkRelease(device, list->chunks[i], list->last_serial);
     for (UINT i = 0; i < list->resource_count; i++)
-        D3dResourceRelease(list->resources[i]);
+        D3dResourceLetGo(list->resources[i]);
     for (UINT i = 0; i < list->held_count; i++)
-        list->held[i]->lpVtbl->Release(list->held[i]);
+        D3dChildLetGo(list->held[i]);
     BOOL cached = FALSE;
     if (list->pool && list->cmd) {
         AcquireSRWLockExclusive(&device->garbage_lock);
@@ -3483,7 +3522,7 @@ static ULONG STDMETHODCALLTYPE list_release(void *iface)
     HeapFree(GetProcessHeap(), 0, list->updates);
     HeapFree(GetProcessHeap(), 0, list->chunks);
     HeapFree(GetProcessHeap(), 0, list->resources);
-    D3dChildRelease(&list->child);
+    D3dChildEnd(&list->child);
     HeapFree(GetProcessHeap(), 0, list);
     return 0;
 }
@@ -3553,45 +3592,45 @@ static void clear_state(D3dContext *c)
 {
     for (UINT s = 0; s < D3D_STAGES; s++) {
         D3dStageState *st = &c->stages[s];
-        ref_D3dShader(c, &st->shader, nullptr);
+        bind_Shader(c, &st->shader, nullptr);
         for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; i++)
-            ref_resource(&st->cb[i], nullptr);
+            bind_buffer(c, &st->cb[i], nullptr);
         for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
-            ref_view(c, &st->srv[i], nullptr);
+            bind_View(c, &st->srv[i], nullptr);
         st->srv_high = 0;
         for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; i++)
-            ref_D3dSamplerState(c, &st->sampler[i], nullptr);
+            bind_SamplerState(c, &st->sampler[i], nullptr);
         for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
-            ref_view(c, &st->uav[i], nullptr);
+            bind_View(c, &st->uav[i], nullptr);
         st->table_valid = FALSE;
     }
     c->shader_stages = c->cb_stages = 0;
-    ref_D3dInputLayout(c, &c->layout, nullptr);
+    bind_InputLayout(c, &c->layout, nullptr);
     for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++) {
-        ref_resource(&c->vb[i], nullptr);
+        bind_buffer(c, &c->vb[i], nullptr);
         c->vb_stride[i] = c->vb_offset[i] = 0;
     }
     c->vb_high = 0;
-    ref_resource(&c->ib, nullptr);
+    bind_buffer(c, &c->ib, nullptr);
     c->ib_format = DXGI_FORMAT_UNKNOWN;
     c->ib_offset = 0;
     c->topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    ref_D3dRasterizerState(c, &c->rasterizer, nullptr);
-    ref_D3dBlendState(c, &c->blend, nullptr);
-    ref_D3dDepthStencilState(c, &c->depth_stencil, nullptr);
+    bind_RasterizerState(c, &c->rasterizer, nullptr);
+    bind_BlendState(c, &c->blend, nullptr);
+    bind_DepthStencilState(c, &c->depth_stencil, nullptr);
     for (UINT i = 0; i < 4; i++)
         c->blend_factor[i] = 1.0f;
     c->sample_mask = 0xFFFFFFFF;
     c->stencil_ref = 0;
     c->viewport_count = c->scissor_count = 0;
     for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
-        ref_view(c, &c->rtv[i], nullptr);
+        bind_View(c, &c->rtv[i], nullptr);
     c->rtv_count = 0;
-    ref_view(c, &c->dsv, nullptr);
+    bind_View(c, &c->dsv, nullptr);
     for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
-        ref_view(c, &c->om_uav[i], nullptr);
+        bind_View(c, &c->om_uav[i], nullptr);
     for (UINT i = 0; i < D3D11_SO_BUFFER_SLOT_COUNT; i++)
-        ref_resource(&c->so[i], nullptr);
+        bind_buffer(c, &c->so[i], nullptr);
     set_predication(&c->iface, nullptr, FALSE);
     c->outputs_dirty = TRUE;
     c->targets_dirty = c->shaders_dirty = c->ia_dirty = c->vertex_input_dirty = TRUE;
@@ -3653,25 +3692,25 @@ static HRESULT STDMETHODCALLTYPE finish_command_list(ID3D11DeviceContext4 *iface
         for (UINT s = 0; s < D3D_STAGES; s++) {
             D3dStageState *st = &c->stages[s];
             if (st->shader)
-                hold(c, (IUnknown *)&st->shader->iface.vs);
+                hold(c, &st->shader->child);
             for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
                 if (st->srv[i])
-                    hold(c, (IUnknown *)&st->srv[i]->iface);
+                    hold(c, &st->srv[i]->child);
             for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; i++)
                 if (st->sampler[i])
-                    hold(c, (IUnknown *)&st->sampler[i]->iface);
+                    hold(c, &st->sampler[i]->child);
             for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
                 if (st->uav[i])
-                    hold(c, (IUnknown *)&st->uav[i]->iface);
+                    hold(c, &st->uav[i]->child);
         }
         for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
             if (c->rtv[i])
-                hold(c, (IUnknown *)&c->rtv[i]->iface);
+                hold(c, &c->rtv[i]->child);
         if (c->dsv)
-            hold(c, (IUnknown *)&c->dsv->iface);
+            hold(c, &c->dsv->child);
         for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
             if (c->om_uav[i])
-                hold(c, (IUnknown *)&c->om_uav[i]->iface);
+                hold(c, &c->om_uav[i]->child);
     } else {
         clear_state(c);
     }
@@ -4152,25 +4191,28 @@ void D3dContextDestroy(D3dContext *c)
 {
     D3dDevice *device = c->child.device;
     for (UINT i = 0; i < c->pending_clear_count; i++)
-        c->pending_clears[i].view->iface.rtv.lpVtbl->Release(&c->pending_clears[i].view->iface.rtv);
+        D3dChildLetGo(&c->pending_clears[i].view->child);
     c->pending_clear_count = 0;
     leave_targets(c);
     clear_state(c);
-    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+      while (device->orphans)
+        bury_unbound(c);
       D3dSparesTrim(device);
+    }
     D3dQueriesRelease(c);
     /* an unfinished recording never reached the gpu. */
     for (UINT i = 0; i < c->list_chunk_count; i++)
         D3dRingChunkRelease(device, c->list_chunks[i], 0);
     for (UINT i = 0; i < c->list_resource_count; i++)
-        D3dResourceRelease(c->list_resources[i]);
+        D3dResourceLetGo(c->list_resources[i]);
     if (c->list_pool)
         device->vk.vkDestroyCommandPool(device->vk.device, c->list_pool, nullptr);
     HeapFree(GetProcessHeap(), 0, c->list_chunks);
     HeapFree(GetProcessHeap(), 0, c->list_resources);
     HeapFree(GetProcessHeap(), 0, c->list_ranges);
     for (UINT i = 0; i < c->list_held_count; i++)
-        c->list_held[i]->lpVtbl->Release(c->list_held[i]);
+        D3dChildLetGo(c->list_held[i]);
     HeapFree(GetProcessHeap(), 0, c->list_held);
     device->vk.vkDestroyCommandPool(device->vk.device, c->pool, nullptr);
     HeapFree(GetProcessHeap(), 0, c->buffers);

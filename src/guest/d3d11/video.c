@@ -210,7 +210,7 @@ static ULONG STDMETHODCALLTYPE decoder_release(ID3D11VideoDecoder *iface)
     HeapFree(GetProcessHeap(), 0, d->qmatrix);
     HeapFree(GetProcessHeap(), 0, d->slices);
     HeapFree(GetProcessHeap(), 0, d->bits);
-    D3dChildRelease(&d->child);
+    D3dChildEnd(&d->child);
     HeapFree(GetProcessHeap(), 0, d);
     return 0;
 }
@@ -295,8 +295,8 @@ static ULONG STDMETHODCALLTYPE view_release(void *iface)
         return refs;
     D3dDevice *device = v->child.device;
     D3dDefer(device, D3D_MAX(v->resource->last_use, device->next_serial), D3D_GARBAGE_IMAGE_VIEW, (UINT64)v->view);
-    D3dResourceRelease(v->resource);
-    D3dChildRelease(&v->child);
+    D3dResourceLetGo(v->resource);
+    D3dChildEnd(&v->child);
     HeapFree(GetProcessHeap(), 0, v);
     return 0;
 }
@@ -326,7 +326,7 @@ static HRESULT STDMETHODCALLTYPE view_set_private_data_interface(void *iface, RE
 static void STDMETHODCALLTYPE view_get_resource(void *iface, ID3D11Resource **resource)
 {
     D3dResource *r = view_impl(iface)->resource;
-    D3dResourceAddRef(r);
+    D3dResourceHold(r);
     *resource = r->iface;
 }
 
@@ -595,7 +595,7 @@ static HRESULT STDMETHODCALLTYPE vd_CreateVideoDecoderOutputView(ID3D11VideoDevi
     v->iface.lpVtbl = &view_vtbl;
     D3dChildInit(&v->child, device);
     v->resource = r;
-    D3dResourceAddRef(r);
+    D3dResourceHold(r);
     v->desc = *desc;
     /* both planes of the layer being decoded into. */
     VkImageViewUsageCreateInfo usage = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};

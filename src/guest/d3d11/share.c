@@ -418,7 +418,7 @@ static ULONG STDMETHODCALLTYPE fence_release(ID3D11Fence *iface)
         else
             D3dDefer(device, f->last_use, D3D_GARBAGE_SEMAPHORE, (UINT64)f->semaphore);
         MimeShareClose(&f->share);
-        D3dChildRelease(&f->child);
+        D3dChildEnd(&f->child);
         HeapFree(GetProcessHeap(), 0, f);
     }
     return refs;
@@ -602,7 +602,7 @@ static HRESULT create_fence(D3dDevice *device, UINT64 value, D3D11_FENCE_FLAG fl
         type.pNext = &export;
     VkSemaphoreCreateInfo info = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
     if (device->vk.vkCreateSemaphore(device->vk.device, &info, nullptr, &f->semaphore) != VK_SUCCESS) {
-        D3dChildRelease(&f->child);
+        D3dChildEnd(&f->child);
         HeapFree(GetProcessHeap(), 0, f);
         return E_OUTOFMEMORY;
     }
@@ -671,7 +671,7 @@ HRESULT D3dOpenSharedFence(D3dDevice *device, HANDLE handle, REFIID riid, void *
                 device->vk.vkDestroySemaphore(device->vk.device, f->semaphore, nullptr);
             f->semaphore = VK_NULL_HANDLE;
             MimeShareClose(&own);
-            D3dChildRelease(&f->child);
+            D3dChildEnd(&f->child);
             HeapFree(GetProcessHeap(), 0, f);
             return E_FAIL;
         }

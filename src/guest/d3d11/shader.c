@@ -34,15 +34,16 @@ static HRESULT STDMETHODCALLTYPE shader_query(void *iface, REFIID riid, void **o
         *out = nullptr;
         return E_NOINTERFACE;
     }
-    InterlockedIncrement(&shader->child.refs);
+    D3dChildAddRef(&shader->child);
     *out = d3d10 ? d3d10 : iface;
     return S_OK;
 }
 
-static ULONG STDMETHODCALLTYPE shader_add_ref(void *iface) { return InterlockedIncrement(&impl(iface)->child.refs); }
+static ULONG STDMETHODCALLTYPE shader_add_ref(void *iface) { return D3dChildAddRef(&impl(iface)->child); }
 
-static void shader_destroy(D3dShader *shader)
+static void shader_destroy(D3dChild *child)
 {
+    D3dShader *shader = CONTAINING_RECORD(child, D3dShader, child);
     D3dDevice *device = shader->child.device;
     D3dPipelinesForget(shader);
     D3dDefer(device, device->next_serial, D3D_GARBAGE_SHADER, (UINT64)shader->shader);
@@ -55,18 +56,10 @@ static void shader_destroy(D3dShader *shader)
     HeapFree(GetProcessHeap(), 0, shader->so_source);
     HeapFree(GetProcessHeap(), 0, shader->so_entries);
     dxbc_free(&shader->info, &g_d3d_allocator);
-    D3dChildRelease(&shader->child);
     HeapFree(GetProcessHeap(), 0, shader);
 }
 
-static ULONG STDMETHODCALLTYPE shader_release(void *iface)
-{
-    D3dShader *shader = impl(iface);
-    ULONG refs = InterlockedDecrement(&shader->child.refs);
-    if (!refs)
-        shader_destroy(shader);
-    return refs;
-}
+static ULONG STDMETHODCALLTYPE shader_release(void *iface) { return D3dChildRelease(&impl(iface)->child); }
 
 static void STDMETHODCALLTYPE shader_get_device(void *iface, ID3D11Device **device)
 {
@@ -442,6 +435,7 @@ HRESULT D3dCreateShader(D3dDevice *device, D3dStage stage, const void *bytecode,
     shader->stage = stage;
     shader->id = InterlockedIncrement64(&device->shader_ids);
     D3dChildInit(&shader->child, device);
+    shader->child.destroy = shader_destroy;
     *out = shader;
     return S_OK;
 }

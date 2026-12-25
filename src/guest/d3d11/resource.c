@@ -32,7 +32,19 @@ VkExtent3D D3dMipExtent(const D3dResource *r, UINT mip)
     return e;
 }
 
-void D3dResourceAddRef(D3dResource *r) { InterlockedIncrement(&r->child.refs); }
+void D3dResourceHold(D3dResource *r) { D3dChildHold(&r->child); }
+
+void D3dResourceLetGo(D3dResource *r)
+{
+  r->child.bound = r->bound;
+  D3dChildLetGo(&r->child);
+}
+
+ULONG D3dResourceRelease(D3dResource *r)
+{
+  r->child.bound = r->bound;
+  return D3dChildRelease(&r->child);
+}
 
 /* ------------------------------------------------------------------ destruction */
 
@@ -42,8 +54,9 @@ static void free_cbv(D3dDevice *device, UINT64 serial, UINT cbv)
         D3dDefer(device, serial, D3D_GARBAGE_HEAP, (UINT64)D3D_HEAP_UNIFORM_BUFFER << 32 | cbv);
 }
 
-static void destroy(D3dResource *r)
+static void resource_destroy(D3dChild *child)
 {
+    D3dResource *r = CONTAINING_RECORD(child, D3dResource, child);
     D3dDevice *device = r->child.device;
     D3dSwapChain *swapchain = r->swapchain;
     UINT64 serial = D3D_MAX(r->last_use, device->next_serial);
@@ -64,16 +77,9 @@ static void destroy(D3dResource *r)
         HeapFree(GetProcessHeap(), 0, r->tex.kept);
         HeapFree(GetProcessHeap(), 0, r->tex.sub_offset);
     }
-    D3dChildRelease(&r->child);
     HeapFree(GetProcessHeap(), 0, r->memory);
     if (swapchain)
         D3dSwapChainInternalRelease(swapchain);
-}
-
-void D3dResourceRelease(D3dResource *r)
-{
-    if (!InterlockedDecrement(&r->child.refs))
-        destroy(r);
 }
 
 /* ------------------------------------------------------------------ ranges left behind by renames */
@@ -245,7 +251,7 @@ static HRESULT resource_query_common(D3dResource *r, REFIID riid, void **out)
         *out = D3d10ResourceInterface(r, riid);
     if (!*out)
         return E_NOINTERFACE;
-    D3dResourceAddRef(r);
+    D3dChildAddRef(&r->child);
     return S_OK;
 }
 
@@ -258,16 +264,12 @@ static HRESULT STDMETHODCALLTYPE resource_query(ID3D11Resource *iface, REFIID ri
 
 static ULONG STDMETHODCALLTYPE resource_add_ref(ID3D11Resource *iface)
 {
-    return InterlockedIncrement(&impl(iface)->child.refs);
+    return D3dChildAddRef(&impl(iface)->child);
 }
 
 static ULONG STDMETHODCALLTYPE resource_release(ID3D11Resource *iface)
 {
-    D3dResource *r = impl(iface);
-    ULONG refs = InterlockedDecrement(&r->child.refs);
-    if (!refs)
-        destroy(r);
-    return refs;
+    return D3dResourceRelease(impl(iface));
 }
 
 static void STDMETHODCALLTYPE resource_get_device(ID3D11Resource *iface, ID3D11Device **device)
@@ -586,6 +588,7 @@ static D3dResource *new_resource(D3dDevice *device, D3D11_RESOURCE_DIMENSION dim
     D3dResource *r = (D3dResource *)D3D_ALIGN((ULONG_PTR)memory, 64);
     r->memory = memory;
     D3dChildInit(&r->child, device);
+    r->child.destroy = resource_destroy;
     r->id = (UINT64)InterlockedIncrement64(&g_resource_ids);
     r->dimension = dimension;
     r->iface = (ID3D11Resource *)&r->u;
@@ -657,7 +660,7 @@ HRESULT D3dCreateBuffer(D3dDevice *device, const D3D11_BUFFER_DESC *desc, const 
     }
     HRESULT hr = D3dAllocBuffer(device, kind, size, 256, &r->buf.alloc);
     if (FAILED(hr)) {
-        destroy(r);
+        D3dResourceRelease(r);
         return hr;
     }
     r->buf.buffer = r->buf.alloc.buffer;
@@ -667,7 +670,7 @@ HRESULT D3dCreateBuffer(D3dDevice *device, const D3D11_BUFFER_DESC *desc, const 
         if (r->buf.mapped)
             memcpy(r->buf.mapped, data->pSysMem, desc->ByteWidth);
         else if (!upload_buffer(device, r->buf.buffer, r->buf.offset, data->pSysMem, desc->ByteWidth)) {
-            destroy(r);
+            D3dResourceRelease(r);
             return E_OUTOFMEMORY;
         }
     } else if (!r->buf.mapped) {
@@ -1173,12 +1176,12 @@ static HRESULT create_texture(D3dDevice *device, D3D11_RESOURCE_DIMENSION dimens
     VkDeviceSize staging_size = 0;
     if (usage == D3D11_USAGE_STAGING || usage == D3D11_USAGE_DYNAMIC) {
         if (!layout_staging(r, &staging_size)) {
-            destroy(r);
+            D3dResourceRelease(r);
             return E_OUTOFMEMORY;
         }
         D3dMemoryKind kind = cpu & D3D11_CPU_ACCESS_READ ? D3D_MEMORY_READBACK : D3D_MEMORY_UPLOAD;
         if (FAILED(hr = D3dAllocBuffer(device, kind, staging_size, 256, &r->tex.staging))) {
-            destroy(r);
+            D3dResourceRelease(r);
             return hr;
         }
         memset(r->tex.staging.mapped, 0, staging_size);
@@ -1188,12 +1191,12 @@ static HRESULT create_texture(D3dDevice *device, D3D11_RESOURCE_DIMENSION dimens
         if (hr == S_FALSE)
             hr = make_image(device, r, import, !data && !import);
         if (FAILED(hr)) {
-            destroy(r);
+            D3dResourceRelease(r);
             return hr;
         }
     }
     if (data && !r->tex.kept && FAILED(hr = upload_texture(device, r, data))) {
-        destroy(r);
+        D3dResourceRelease(r);
         return hr;
     }
     *out = r;

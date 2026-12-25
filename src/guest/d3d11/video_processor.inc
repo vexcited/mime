@@ -212,7 +212,7 @@ static ULONG STDMETHODCALLTYPE enum_release(void *iface)
     ULONG refs = InterlockedDecrement(&e->child.refs);
     if (refs)
         return refs;
-    D3dChildRelease(&e->child);
+    D3dChildEnd(&e->child);
     HeapFree(GetProcessHeap(), 0, e);
     return 0;
 }
@@ -381,7 +381,7 @@ static ULONG STDMETHODCALLTYPE proc_release(ID3D11VideoProcessor *iface)
     if (p->constants)
         p->constants->lpVtbl->Release(p->constants);
     p->enumerator->iface.lpVtbl->Release(&p->enumerator->iface);
-    D3dChildRelease(&p->child);
+    D3dChildEnd(&p->child);
     HeapFree(GetProcessHeap(), 0, p);
     return 0;
 }
@@ -476,8 +476,8 @@ static ULONG STDMETHODCALLTYPE vpview_release(void *iface)
     for (UINT i = 0; i < 2; i++)
         if (v->planes[i])
             v->planes[i]->lpVtbl->Release(v->planes[i]);
-    D3dResourceRelease(v->resource);
-    D3dChildRelease(&v->child);
+    D3dResourceLetGo(v->resource);
+    D3dChildEnd(&v->child);
     HeapFree(GetProcessHeap(), 0, v);
     return 0;
 }
@@ -507,7 +507,7 @@ static HRESULT STDMETHODCALLTYPE vpview_set_private_data_interface(void *iface, 
 static void STDMETHODCALLTYPE vpview_get_resource(void *iface, ID3D11Resource **resource)
 {
     D3dResource *r = vpview_impl(iface)->resource;
-    D3dResourceAddRef(r);
+    D3dResourceHold(r);
     *resource = r->iface;
 }
 
@@ -664,7 +664,7 @@ static HRESULT vp_create_view(D3dDevice *device, BOOL is_output, ID3D11Resource 
     D3dChildInit(&v->child, device);
     v->is_output = is_output;
     v->resource = r;
-    D3dResourceAddRef(r);
+    D3dResourceHold(r);
     *out = is_output ? (void *)&v->iface.output : (void *)&v->iface.input;
     return S_OK;
 }

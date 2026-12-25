@@ -11,7 +11,6 @@
 typedef struct D3dObject {
     void *iface;
     D3dChild child;
-    struct D3dObject *next;
 } D3dObject;
 
 static D3dObject *object(void *iface) { return CONTAINING_RECORD(iface, D3dObject, iface); }
@@ -38,7 +37,14 @@ static HRESULT STDMETHODCALLTYPE object_set_private_data_interface(void *iface, 
     return MimePrivateSetInterface(&object(iface)->child.data, guid, data);
 }
 
-static ULONG STDMETHODCALLTYPE object_add_ref(void *iface) { return InterlockedIncrement(&object(iface)->child.refs); }
+static ULONG STDMETHODCALLTYPE object_add_ref(void *iface) { return D3dChildAddRef(&object(iface)->child); }
+
+static ULONG STDMETHODCALLTYPE object_release(void *iface) { return D3dChildRelease(&object(iface)->child); }
+
+static void object_destroy(D3dChild *child)
+{
+  HeapFree(GetProcessHeap(), 0, CONTAINING_RECORD(child, D3dObject, child));
+}
 
 /* iids lists the object's own interfaces. d3d10 is returned for any other iid when not NULL. */
 static HRESULT query(void *iface, const GUID *const *iids, UINT count, void *d3d10, REFIID riid, void **out)
@@ -57,38 +63,26 @@ static HRESULT query(void *iface, const GUID *const *iids, UINT count, void *d3d
     return S_OK;
 }
 
-/* unlinks the state at the last reference, under the device's state lock. */
-static ULONG release_cached(void *iface, D3dObject **list, void (*destroy)(D3dObject *))
+/* under the state lock. returns a referenced match, or NULL. */
+static D3dObject *find_cached(D3dChild *list, SIZE_T desc_offset, const void *desc, SIZE_T size)
 {
-    D3dObject *o = object(iface);
-    D3dDevice *device = o->child.device;
-    EnterCriticalSection(&device->state_lock);
-    ULONG refs = InterlockedDecrement(&o->child.refs);
-    if (!refs)
-        for (D3dObject **link = list; *link; link = &(*link)->next)
-            if (*link == o) {
-                *link = o->next;
-                break;
-            }
-    LeaveCriticalSection(&device->state_lock);
-    if (!refs) {
-        if (destroy)
-            destroy(o);
-        D3dChildRelease(&o->child);
-        HeapFree(GetProcessHeap(), 0, o);
-    }
-    return refs;
-}
-
-/* returns a referenced match, or NULL. */
-static D3dObject *find_cached(D3dDevice *device, D3dObject *list, SIZE_T desc_offset, const void *desc, SIZE_T size)
-{
-    for (D3dObject *o = list; o; o = o->next)
+    for (D3dChild *child = list; child; child = child->next_cached) {
+        D3dObject *o = CONTAINING_RECORD(child, D3dObject, child);
         if (!memcmp((BYTE *)o + desc_offset, desc, size)) {
-            object_add_ref(&o->iface);
+            D3dChildAddRef(child);
             return o;
         }
+    }
     return nullptr;
+}
+
+/* a cached state is only ever taken out of its list by a submission. */
+static void cache(D3dChild **list, D3dChild *child)
+{
+  child->bound = TRUE;
+  child->cache = list;
+  child->next_cached = *list;
+  *list = child;
 }
 
 /* ------------------------------------------------------------------ blend */
@@ -99,11 +93,6 @@ static HRESULT STDMETHODCALLTYPE blend_query(void *iface, REFIID riid, void **ou
 {
     return query(iface, BLEND_IIDS, 2, D3d10BlendInterface(CONTAINING_RECORD(iface, D3dBlendState, iface), riid), riid,
                  out);
-}
-
-static ULONG STDMETHODCALLTYPE blend_release(void *iface)
-{
-    return release_cached(iface, (D3dObject **)&object(iface)->child.device->blend_states, nullptr);
 }
 
 static void STDMETHODCALLTYPE blend_get_desc1(void *iface, D3D11_BLEND_DESC1 *desc)
@@ -125,7 +114,7 @@ static void STDMETHODCALLTYPE blend_get_desc(void *iface, D3D11_BLEND_DESC *desc
 }
 
 #define OBJECT_METHODS(prefix)                                                                                         \
-    VTBL_FN(prefix##_query), VTBL_FN(object_add_ref), VTBL_FN(prefix##_release), VTBL_FN(object_get_device),         \
+    VTBL_FN(prefix##_query), VTBL_FN(object_add_ref), VTBL_FN(object_release), VTBL_FN(object_get_device),           \
         VTBL_FN(object_get_private_data), VTBL_FN(object_set_private_data), VTBL_FN(object_set_private_data_interface)
 
 static const ID3D11BlendState1Vtbl blend_vtbl = {OBJECT_METHODS(blend), VTBL_FN(blend_get_desc),
@@ -172,15 +161,15 @@ HRESULT D3dCreateBlendState(D3dDevice *device, const D3D11_BLEND_DESC1 *desc, D3
         return S_FALSE;
     EnterCriticalSection(&device->state_lock);
     D3dObject *found =
-        find_cached(device, (D3dObject *)device->blend_states, offsetof(D3dBlendState, desc), &d, sizeof(d));
+        find_cached(device->blend_states, offsetof(D3dBlendState, desc), &d, sizeof(d));
     if (!found) {
         D3dBlendState *state = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
         if (state) {
             state->iface.lpVtbl = &blend_vtbl;
             D3dChildInit(&state->child, device);
+            state->child.destroy = object_destroy;
             state->desc = d;
-            state->next = device->blend_states;
-            device->blend_states = state;
+            cache(&device->blend_states, &state->child);
             found = (D3dObject *)state;
         }
     }
@@ -200,11 +189,6 @@ static HRESULT STDMETHODCALLTYPE rs_query(void *iface, REFIID riid, void **out)
 {
     return query(iface, RS_IIDS, 3, D3d10RasterizerInterface(CONTAINING_RECORD(iface, D3dRasterizerState, iface), riid),
                  riid, out);
-}
-
-static ULONG STDMETHODCALLTYPE rs_release(void *iface)
-{
-    return release_cached(iface, (D3dObject **)&object(iface)->child.device->rasterizer_states, nullptr);
 }
 
 static void STDMETHODCALLTYPE rs_get_desc2(void *iface, D3D11_RASTERIZER_DESC2 *desc)
@@ -247,15 +231,15 @@ HRESULT D3dCreateRasterizerState(D3dDevice *device, const D3D11_RASTERIZER_DESC2
         return S_FALSE;
     EnterCriticalSection(&device->state_lock);
     D3dObject *found =
-        find_cached(device, (D3dObject *)device->rasterizer_states, offsetof(D3dRasterizerState, desc), &d, sizeof(d));
+        find_cached(device->rasterizer_states, offsetof(D3dRasterizerState, desc), &d, sizeof(d));
     if (!found) {
         D3dRasterizerState *state = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
         if (state) {
             state->iface.lpVtbl = &rs_vtbl;
             D3dChildInit(&state->child, device);
+            state->child.destroy = object_destroy;
             state->desc = d;
-            state->next = device->rasterizer_states;
-            device->rasterizer_states = state;
+            cache(&device->rasterizer_states, &state->child);
             found = (D3dObject *)state;
         }
     }
@@ -274,11 +258,6 @@ static HRESULT STDMETHODCALLTYPE ds_query(void *iface, REFIID riid, void **out)
 {
     return query(iface, DS_IIDS, 1,
                  D3d10DepthStencilInterface(CONTAINING_RECORD(iface, D3dDepthStencilState, iface), riid), riid, out);
-}
-
-static ULONG STDMETHODCALLTYPE ds_release(void *iface)
-{
-    return release_cached(iface, (D3dObject **)&object(iface)->child.device->depth_stencil_states, nullptr);
 }
 
 static void STDMETHODCALLTYPE ds_get_desc(void *iface, D3D11_DEPTH_STENCIL_DESC *desc)
@@ -323,16 +302,15 @@ HRESULT D3dCreateDepthStencilState(D3dDevice *device, const D3D11_DEPTH_STENCIL_
     if (!out)
         return S_FALSE;
     EnterCriticalSection(&device->state_lock);
-    D3dObject *found = find_cached(device, (D3dObject *)device->depth_stencil_states,
-                                   offsetof(D3dDepthStencilState, desc), &d, sizeof(d));
+    D3dObject *found = find_cached(device->depth_stencil_states, offsetof(D3dDepthStencilState, desc), &d, sizeof(d));
     if (!found) {
         D3dDepthStencilState *state = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
         if (state) {
             state->iface.lpVtbl = &ds_vtbl;
             D3dChildInit(&state->child, device);
+            state->child.destroy = object_destroy;
             state->desc = d;
-            state->next = device->depth_stencil_states;
-            device->depth_stencil_states = state;
+            cache(&device->depth_stencil_states, &state->child);
             found = (D3dObject *)state;
         }
     }
@@ -353,18 +331,14 @@ static HRESULT STDMETHODCALLTYPE sampler_query(void *iface, REFIID riid, void **
                  riid, out);
 }
 
-static void sampler_destroy(D3dObject *o)
+static void sampler_destroy(D3dChild *child)
 {
-    D3dSamplerState *state = (D3dSamplerState *)o;
-    D3dDevice *device = o->child.device;
+    D3dSamplerState *state = CONTAINING_RECORD(child, D3dSamplerState, child);
+    D3dDevice *device = child->device;
     D3dDefer(device, device->next_serial, D3D_GARBAGE_SAMPLER, (UINT64)state->sampler);
     D3dDefer(device, device->next_serial, D3D_GARBAGE_BORDER_COLOR, state->border);
     D3dHeapFree(device, D3D_HEAP_SAMPLER, state->heap_index);
-}
-
-static ULONG STDMETHODCALLTYPE sampler_release(void *iface)
-{
-    return release_cached(iface, (D3dObject **)&object(iface)->child.device->sampler_states, sampler_destroy);
+    HeapFree(GetProcessHeap(), 0, state);
 }
 
 static void STDMETHODCALLTYPE sampler_get_desc(void *iface, D3D11_SAMPLER_DESC *desc)
@@ -470,7 +444,7 @@ HRESULT D3dCreateSamplerState(D3dDevice *device, const D3D11_SAMPLER_DESC *desc,
         return S_FALSE;
     EnterCriticalSection(&device->state_lock);
     D3dObject *found =
-        find_cached(device, (D3dObject *)device->sampler_states, offsetof(D3dSamplerState, desc), &d, sizeof(d));
+        find_cached(device->sampler_states, offsetof(D3dSamplerState, desc), &d, sizeof(d));
     if (!found) {
         D3dSamplerState *state = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
         if (state) {
@@ -483,8 +457,8 @@ HRESULT D3dCreateSamplerState(D3dDevice *device, const D3D11_SAMPLER_DESC *desc,
                 state = nullptr;
             } else {
                 D3dChildInit(&state->child, device);
-                state->next = device->sampler_states;
-                device->sampler_states = state;
+                state->child.destroy = sampler_destroy;
+                cache(&device->sampler_states, &state->child);
                 found = (D3dObject *)state;
             }
         }
@@ -504,17 +478,6 @@ static HRESULT STDMETHODCALLTYPE layout_query(void *iface, REFIID riid, void **o
 {
     return query(iface, LAYOUT_IIDS, 1, D3d10InputLayoutInterface(CONTAINING_RECORD(iface, D3dInputLayout, iface), riid),
                  riid, out);
-}
-
-static ULONG STDMETHODCALLTYPE layout_release(void *iface)
-{
-    D3dObject *o = object(iface);
-    ULONG refs = InterlockedDecrement(&o->child.refs);
-    if (!refs) {
-        D3dChildRelease(&o->child);
-        HeapFree(GetProcessHeap(), 0, CONTAINING_RECORD(iface, D3dInputLayout, iface));
-    }
-    return refs;
 }
 
 static const ID3D11InputLayoutVtbl layout_vtbl = {OBJECT_METHODS(layout)};
@@ -592,6 +555,7 @@ HRESULT D3dCreateInputLayout(D3dDevice *device, const D3D11_INPUT_ELEMENT_DESC *
     }
     layout->iface.lpVtbl = &layout_vtbl;
     D3dChildInit(&layout->child, device);
+    layout->child.destroy = object_destroy;
     *out = layout;
     return S_OK;
 }
@@ -610,8 +574,6 @@ static HRESULT STDMETHODCALLTYPE linkage_query(void *iface, REFIID riid, void **
 {
     return query(iface, LINKAGE_IIDS, 1, nullptr, riid, out);
 }
-
-static ULONG STDMETHODCALLTYPE linkage_release(void *iface) { return layout_release(iface); }
 
 static HRESULT STDMETHODCALLTYPE linkage_get_class_instance(void *iface, LPCSTR name, UINT index,
                                                             ID3D11ClassInstance **instance)
@@ -640,6 +602,7 @@ HRESULT D3dCreateClassLinkage(D3dDevice *device, ID3D11ClassLinkage **out)
         return E_OUTOFMEMORY;
     linkage->iface.lpVtbl = &linkage_vtbl;
     D3dChildInit(&linkage->child, device);
+    linkage->child.destroy = object_destroy;
     *out = &linkage->iface;
     return S_OK;
 }
@@ -657,8 +620,6 @@ static HRESULT STDMETHODCALLTYPE state_query(void *iface, REFIID riid, void **ou
     return query(iface, STATE_IIDS, 1, nullptr, riid, out);
 }
 
-static ULONG STDMETHODCALLTYPE state_release(void *iface) { return layout_release(iface); }
-
 static const ID3DDeviceContextStateVtbl state_vtbl = {OBJECT_METHODS(state)};
 
 HRESULT D3dCreateContextState(D3dDevice *device, ID3DDeviceContextState **out)
@@ -668,6 +629,7 @@ HRESULT D3dCreateContextState(D3dDevice *device, ID3DDeviceContextState **out)
         return E_OUTOFMEMORY;
     state->iface.lpVtbl = &state_vtbl;
     D3dChildInit(&state->child, device);
+    state->child.destroy = object_destroy;
     *out = &state->iface;
     return S_OK;
 }

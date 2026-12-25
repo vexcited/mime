@@ -776,8 +776,10 @@ static ULONG STDMETHODCALLTYPE sc_add_ref(IDXGISwapChain4 *iface)
 {
     D3dSwapChain *sc = impl(iface);
     ULONG refs = InterlockedIncrement(&sc->refs);
-    if (refs == 1)
+    if (refs == 1) {
         InterlockedIncrement(&sc->internal_refs);
+        sc->device->iface.lpVtbl->AddRef(&sc->device->iface);
+    }
     return refs;
 }
 
@@ -838,7 +840,6 @@ static void sc_destroy(D3dSwapChain *sc)
     }
     MimePrivateClear(&sc->data);
     sc->factory->lpVtbl->Release(sc->factory);
-    device->iface.lpVtbl->Release(&device->iface);
     HeapFree(GetProcessHeap(), 0, sc);
 }
 
@@ -854,11 +855,16 @@ static ULONG STDMETHODCALLTYPE sc_release(IDXGISwapChain4 *iface)
     ULONG refs = InterlockedDecrement(&sc->refs);
     if (refs)
         return refs;
+    /* a view that still is bound may keep the buffer, but not the device. */
+    D3dDevice *device = sc->device;
     D3dResource *back = sc->back;
     sc->back = nullptr;
-    if (back)
+    if (back) {
+        D3dContextFlush(device->immediate);
         D3dResourceRelease(back);
+    }
     D3dSwapChainInternalRelease(sc);
+    device->iface.lpVtbl->Release(&device->iface);
     return 0;
 }
 
@@ -1090,7 +1096,7 @@ static HRESULT STDMETHODCALLTYPE sc_resize_buffers(IDXGISwapChain4 *iface, UINT 
     if (sc->back)
         D3dContextUnbindResource(sc->device->immediate, sc->back);
     D3dContextFlush(sc->device->immediate);
-    if (sc->back && sc->back->child.refs > 1)
+    if (sc->back && (sc->back->child.refs > 1 || sc->back->child.lives > 1))
         return DXGI_ERROR_INVALID_CALL;
     if (count)
         sc->desc.BufferCount = count;
