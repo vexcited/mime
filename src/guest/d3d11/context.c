@@ -377,6 +377,9 @@ static void begin_commands(D3dContext *c)
     vk->vkBeginCommandBuffer(cmd->buffer, &begin);
     cmd->serial = UINT64_MAX;
     c->cmd = cmd;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    c->cmd_began = now.QuadPart;
     /* Prune hazards from finished submissions and flush their writes once. */
     if (c->hazard_count && c->hazard_oldest_serial &&
         c->hazard_oldest_serial <= completed) {
@@ -1509,6 +1512,28 @@ static void STDMETHODCALLTYPE om_set_depth_stencil_state(ID3D11DeviceContext4 *i
     c->om_dirty = TRUE;
 }
 
+#define AWAITED_SERIALS 64
+
+/*
+ * a program that waits for the gpu waits less when that starts on what is
+ * recorded so far. only once it ran out of work, as each submission costs time.
+ */
+static void start_early(D3dContext *c)
+{
+  D3dDevice *device = c->child.device;
+  if (c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE || !c->cmd ||
+      c->pending_clear_count ||
+      device->next_serial - device->awaited > AWAITED_SERIALS)
+    return;
+
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  if (now.QuadPart - c->cmd_began < device->early_ticks ||
+      D3dCompleted(device) + 1 < device->next_serial)
+    return;
+  D3dContextFlush(c);
+}
+
 static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView *const *views,
                                ID3D11DepthStencilView *depth)
 {
@@ -1533,6 +1558,8 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
         return;
     /* games often bind others and come back without a draw in between. */
     c->targets_dirty = !pass_has_targets(c);
+    if (c->targets_dirty)
+      start_early(c);
     c->outputs_dirty = TRUE;
     c->draw_hazards_clean = FALSE;
 }

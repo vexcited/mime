@@ -384,8 +384,10 @@ HRESULT D3dQueryGetData(D3dContext *c, D3dQuery *q, void *data, UINT size, UINT 
             q->polls = 0xFF;
         else if (!ready && q->polls < 0xFE)
             q->polls++;
-        if (!ready)
+        if (!ready) {
+            device->awaited = device->next_serial;
             return S_FALSE;
+        }
     }
     if (!data)
         return S_OK;

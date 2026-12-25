@@ -71,6 +71,7 @@ void D3dWaitSerial(D3dDevice *device, UINT64 serial)
         serial = device->next_serial - 1;
     if (serial <= device->completed)
         return;
+    device->awaited = device->next_serial;
     VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wait.semaphoreCount = 1;
     wait.pSemaphores = &device->timeline;
@@ -335,6 +336,9 @@ static HRESULT init_device(D3dDevice *device, IDXGIAdapter *adapter)
     if (vk->vkCreateSemaphore(vk->device, &sem, nullptr, &device->timeline) != VK_SUCCESS)
         return E_FAIL;
     device->next_serial = 1;
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    device->early_ticks = frequency.QuadPart / 4000; /* 250 us. */
 
     VkCommandPoolCreateInfo pool = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;

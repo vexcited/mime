@@ -845,6 +845,8 @@ struct D3dDevice {
     } fence_waits[D3D_MAX_FENCE_WAITS];
     UINT fence_wait_count;
     UINT64 next_serial;
+    UINT64 awaited; /* next_serial when the program last had to wait. */
+    LONGLONG early_ticks; /* see start_early in context.c. */
     volatile UINT64 completed;
     /* dynamic buffer renames since the last submission. */
     UINT renames;
@@ -1170,6 +1172,7 @@ struct D3dContext {
     D3dCommandBuffer *buffers;
     UINT buffer_count;
     D3dCommandBuffer *cmd;
+    LONGLONG cmd_began; /* the counter then, on the immediate context. */
     BOOL rendering;
     /* full barrier pending, for deferred contexts and video processing. */
     BOOL pending_barrier;
