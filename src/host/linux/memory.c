@@ -30,7 +30,10 @@
 #include <unistd.h>
 
 #define POLL_MS 1000
-#define REPEAT_MS 4000 /* a host that stays short is asked again this often. */
+#define REPEAT_MS 4000 /* a guest that may hold more again is asked again this often. */
+#define CRITICAL_REPEAT_MS 10000
+#define LONGEST_REPEAT_MS 60000
+#define GROWN_MB 128
 #define HOLES_MB 256
 
 typedef struct HostMemory {
@@ -327,15 +330,17 @@ void mime_memory_publish(MimeVm *vm)
     pthread_mutex_unlock(&g_grant_lock);
 }
 
-static uint64_t resident_mb(void)
+static uint64_t resident_mb(uint64_t *private_mb)
 {
     FILE *f = fopen("/proc/self/statm", "r");
     if (!f)
         return 0;
-    unsigned long long size = 0, resident = 0;
-    if (fscanf(f, "%llu %llu", &size, &resident) != 2)
-        resident = 0;
+    unsigned long long size = 0, resident = 0, shared = 0;
+    if (fscanf(f, "%llu %llu %llu", &size, &resident, &shared) != 3)
+        resident = shared = 0;
     fclose(f);
+    if (private_mb)
+      *private_mb = (resident - shared) * (uint64_t)sysconf(_SC_PAGESIZE) >> 20;
     return resident * (uint64_t)sysconf(_SC_PAGESIZE) >> 20;
 }
 
@@ -364,13 +369,13 @@ static void drop_window_mappings(MimeVm *vm)
 static void give_back_holes(void)
 {
   static uint64_t kept_mb;
-  uint64_t held_mb = resident_mb();
+  uint64_t held_mb = resident_mb(nullptr);
   kept_mb = MIME_MIN(kept_mb, held_mb);
   if (held_mb - kept_mb < HOLES_MB) {
     return;
   }
   malloc_trim(0);
-  kept_mb = resident_mb();
+  kept_mb = resident_mb(nullptr);
 }
 
 /*
@@ -425,7 +430,7 @@ static void *monitor_main(void *arg)
     MimeVm *vm = arg;
     mime_set_thread_name("mime-memory");
     uint32_t level = MIME_MEMORY_NORMAL;
-    uint64_t asked_ms = 0;
+    uint64_t asked_ms = 0, asked_mb = 0;
     mime_memory_publish(vm);
     for (;;) {
         struct timespec nap = {POLL_MS / 1000, (POLL_MS % 1000) * 1000000l};
@@ -439,16 +444,26 @@ static void *monitor_main(void *arg)
         uint32_t want = memory_pressure(level, &m);
         uint64_t now = now_ms();
         bool changed = want != level;
-        bool again = want != MIME_MEMORY_NORMAL && now - asked_ms >= REPEAT_MS;
+        uint64_t private_mb = 0, held_mb = resident_mb(&private_mb);
+        /*
+         * what comes back after each trim is in use, and only gets there in
+         * small pages.
+         */
+        uint32_t repeat_ms = private_mb >= asked_mb + GROWN_MB ? REPEAT_MS :
+          want == MIME_MEMORY_CRITICAL ? CRITICAL_REPEAT_MS :
+          LONGEST_REPEAT_MS;
+        bool again = want != MIME_MEMORY_NORMAL &&
+          now - asked_ms >= repeat_ms;
         if (!changed && !again)
             continue;
         /* the guest has nothing to give while this process holds little, but its programs still hear about the level. */
-        if (want != MIME_MEMORY_NORMAL && (changed || resident_mb() >= 256)) {
+        if (want != MIME_MEMORY_NORMAL && (changed || held_mb >= 256)) {
           drop_window_mappings(vm);
           give_back_holes();
         }
         level = want;
         asked_ms = now;
+        asked_mb = private_mb;
         __atomic_store_n(&vm->shared->memory_pressure, level, __ATOMIC_RELEASE);
         __atomic_fetch_add(&vm->shared->memory_serial, 1, __ATOMIC_ACQ_REL);
         mime_vm_raise_irq(vm, MIME_IRQ_MEMORY);
@@ -458,6 +473,7 @@ static void *monitor_main(void *arg)
 #if defined(PAGEMAP_SCAN) && defined(MADV_COLLAPSE)
 #define HUGE_BLOCK (2ull << 20)
 #define HUGE_FILLED 448 /* of the 512 pages, fewer would grow the process. */
+#define HUGE_FULL 512 /* on a host that is short. */
 #define HUGE_BATCH 4
 #define HUGE_NAP_MS 10 /* for each block, its pages are out of reach while they are copied. */
 #define HUGE_WAIT_MS 2000
@@ -482,7 +498,7 @@ static bool make_huge(MimeVm *vm, uint64_t block, uint32_t count,
 }
 
 /* goes through the guest's memory once and returns the blocks it made huge. */
-static uint32_t huge_pass(MimeVm *vm, int pagemap)
+static uint32_t huge_pass(MimeVm *vm, int pagemap, uint32_t filled)
 {
   struct page_region found[256];
   uintptr_t at = (uintptr_t)vm->ram, end = at + vm->ram_size;
@@ -517,7 +533,7 @@ static uint32_t huge_pass(MimeVm *vm, int pagemap)
         uint32_t before = pages;
         pages += (uint32_t)((next - from) / MIME_HOST_PAGE);
         from = next;
-        if (before >= HUGE_FILLED || pages < HUGE_FILLED)
+        if (before >= filled || pages < filled)
           continue;
 
         /* a call makes every processor of the host empty its lists. */
@@ -553,9 +569,10 @@ static void *huge_main(void *arg)
       nap_ms(500);
     if (vm->stopping)
       break;
-    bool made = __atomic_load_n(&vm->shared->memory_pressure,
-                                __ATOMIC_RELAXED) == MIME_MEMORY_NORMAL &&
-      huge_pass(vm, pagemap);
+    uint32_t level =
+      __atomic_load_n(&vm->shared->memory_pressure, __ATOMIC_RELAXED);
+    bool made = level != MIME_MEMORY_CRITICAL &&
+      huge_pass(vm, pagemap, level ? HUGE_FULL : HUGE_FILLED);
     wait = made ? HUGE_WAIT_MS : MIME_MIN(wait * 2, HUGE_LONGEST_WAIT_MS);
   }
   if (pagemap >= 0)
