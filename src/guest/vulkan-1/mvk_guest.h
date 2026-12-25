@@ -86,6 +86,7 @@ struct VkCommandBuffer_T {
   BOOLEAN active;
   BOOLEAN failed;
   BOOLEAN continuing;
+  BOOLEAN beside; /* others are being recorded at the same time. */
   uint32_t chunk_limit;
   uint32_t batch;
   struct Chunk *first, *cur, *last;

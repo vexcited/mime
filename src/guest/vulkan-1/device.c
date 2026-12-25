@@ -368,6 +368,7 @@ typedef struct Chunk {
 typedef struct MvkCommandPool {
   VkCommandBuffer buffers;
   volatile LONG active;
+  int beside; /* its last one was recorded while others were. */
 } MvkCommandPool;
 
 static volatile LONG g_active_pools;
@@ -508,11 +509,11 @@ static BOOL sends_batch(VkCommandBuffer buffer, BOOL parallel, BOOL full)
   if (buffer->secondary || !mvk_can_segment() ||
       (buffer->cur_chunk->flags & MVK_CHUNK_SPANNED))
     return FALSE;
-  /* Parallel recorders need larger batches to amortize worker handoffs. */
-  if (parallel)
-    return full && buffer->bytes >= MVK_STREAM_CHUNK;
   if (buffer->bytes < buffer->batch)
     return FALSE;
+  /* The host goes on with each of them on a thread of its own. */
+  if (parallel)
+    return full || buffer->batch < MVK_STREAM_CHUNK / 2;
   return full || mvk_done_serial() >= mvk_last_serial() ||
     (!buffer->continuing && buffer->bytes >= MVK_STREAM_CHUNK / 2);
 }
@@ -521,7 +522,10 @@ MvkStreamChunk *mvk_cmd_next(VkCommandBuffer buffer, uint32_t size)
 {
   cmd_mark_active(buffer);
   Chunk *cur = buffer->cur;
-  BOOL parallel = __atomic_load_n(&g_active_pools, __ATOMIC_RELAXED) > 1;
+  MvkCommandPool *pool = buffer->pool;
+  if (__atomic_load_n(&g_active_pools, __ATOMIC_RELAXED) > 1)
+    buffer->beside = 1;
+  BOOL parallel = buffer->beside || (pool && pool->beside);
   BOOL send = FALSE;
   if (cur) {
     const uint32_t cap = MVK_STREAM_CHUNK - sizeof(MvkStreamChunk);
@@ -800,6 +804,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
   cmd_clear_active(buffer);
   stream_reset(buffer, FALSE);
   buffer->failed = 0;
+  buffer->beside = 0;
   buffer->chunk_limit = buffer->batch = FIRST_BATCH;
 
   /* the caller's structures are gone by the time the commands are sent. */
@@ -831,6 +836,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer buffer)
     return VK_ERROR_OUT_OF_HOST_MEMORY;
   }
 
+  if (buffer->pool)
+    buffer->pool->beside = buffer->beside || others > 0;
   uint64_t flags = others > 0 ? MVK_RECORD_PARALLEL_BIT : 0;
   buffer->read_serial = record_commands(buffer, flags);
   return buffer->read_serial ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;

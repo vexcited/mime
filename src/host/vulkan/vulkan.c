@@ -2894,7 +2894,7 @@ static void free_command_buffers(MvkCall *call)
 typedef struct MvkRecord {
   struct MvkRecord *queued;
   struct MvkRecord *next;
-  struct MvkRecord *after;
+  struct MvkRecord *follow; /* the pool's next one, or RECORD_CLOSED. */
   MvkConnection *conn;
   MvkBufferPool *entry;
   uint64_t flags;
@@ -2902,11 +2902,27 @@ typedef struct MvkRecord {
   uint8_t *stream;
   size_t stream_cap;
   volatile uint64_t *reader;
-  volatile int done;
+  volatile uint64_t done;
   MvkStreamView view;
 } MvkRecord;
 
+/* Its recorder takes no more from it. */
+#define RECORD_CLOSED ((MvkRecord *)1)
+
+/*
+ * A recorder waits a little for the next segment of a command buffer. The
+ * word is odd while it does, and becomes the record it is handed.
+ */
+typedef struct MvkRecorder {
+  _Alignas(64) volatile uint64_t mail;
+  uint64_t turn;
+  void *arena;
+} MvkRecorder;
+
 #define RECORD_ASIDE_MIN 4096u
+#define RECORD_SPIN_NS 40000u
+#define RECORD_LOOK_NS 5000u
+#define RECORDERS_MAX 8
 #define SPLIT_MIN 65536u /* shorter ones record faster in one go. */
 #define RECORD_FREE_MAX 32u
 #define RECORD_STREAM_CACHE_MAX (4u << 20)
@@ -2915,6 +2931,7 @@ static pthread_mutex_t g_record_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_record_work = PTHREAD_COND_INITIALIZER;
 static MvkRecord *g_record_first, *g_record_last;
 static pthread_once_t g_record_init = PTHREAD_ONCE_INIT;
+static MvkRecorder g_recorder[RECORDERS_MAX];
 static uint32_t g_recorders;
 
 static void record_recycle(MvkConnection *c, MvkRecord *r)
@@ -2992,51 +3009,88 @@ static void record_stream(
 
 static void wait_record(MvkConnection *c, MvkRecord *r)
 {
-    for (unsigned i = 0; i < 512u; i++) {
-        if (__atomic_load_n(&r->done, __ATOMIC_ACQUIRE))
-            return;
-#if defined(__x86_64__) || defined(__i386__)
-        __asm__ volatile("pause");
-#elif defined(__aarch64__)
-        __asm__ volatile("yield");
-#endif
-    }
-    pthread_mutex_lock(&c->record_lock);
-    c->record_waiters++;
-    while (!__atomic_load_n(&r->done, __ATOMIC_ACQUIRE))
-        pthread_cond_wait(&c->record_done, &c->record_lock);
-    c->record_waiters--;
-    pthread_mutex_unlock(&c->record_lock);
+  if (mvk_await(&r->done, 0, RECORD_SPIN_NS))
+    return;
+  pthread_mutex_lock(&c->record_lock);
+  c->record_waiters++;
+  while (!__atomic_load_n(&r->done, __ATOMIC_ACQUIRE))
+    pthread_cond_wait(&c->record_done, &c->record_lock);
+  c->record_waiters--;
+  pthread_mutex_unlock(&c->record_lock);
 }
 
-static void *recorder_main(void *arena)
+static MvkRecord *queued_record(void)
 {
+  pthread_mutex_lock(&g_record_lock);
+  while (!g_record_first)
+    pthread_cond_wait(&g_record_work, &g_record_lock);
+  MvkRecord *r = g_record_first;
+  __atomic_store_n(&g_record_first, r->queued, __ATOMIC_RELAXED);
+  if (!g_record_first)
+    g_record_last = nullptr;
+  pthread_mutex_unlock(&g_record_lock);
+  return r;
+}
+
+/* Stops early when other command buffers have no recorder. */
+static MvkRecord *next_segment(MvkRecorder *self, uint64_t open)
+{
+  for (uint32_t ns = 0; ns < RECORD_SPIN_NS; ns += RECORD_LOOK_NS) {
+    if (mvk_await(&self->mail, open, RECORD_LOOK_NS))
+      return (MvkRecord *)(uintptr_t)__atomic_load_n(&self->mail,
+                                                     __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_record_first, __ATOMIC_RELAXED))
+      break;
+  }
+  uint64_t mail = open;
+  if (__atomic_compare_exchange_n(&self->mail, &mail, 0, false,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return nullptr;
+  return (MvkRecord *)(uintptr_t)mail;
+}
+
+/* Records one and returns what the same recorder goes on with. */
+static MvkRecord *run_record(MvkRecorder *self, MvkRecord *r)
+{
+  MvkConnection *c = r->conn;
+  record_stream(c, r->entry, &r->info, &r->view, self->arena, ARENA_SIZE,
+                r->flags);
+
+  uint64_t open = 0;
+  if (r->flags & MVK_RECORD_MORE_BIT) {
+    open = ++self->turn * 2 + 1;
+    __atomic_store_n(&self->mail, open, __ATOMIC_RELEASE);
+    r->entry->recorder = self;
+    r->entry->turn = open;
+  }
+  MvkRecord *follow = __atomic_exchange_n(&r->follow, RECORD_CLOSED,
+                                          __ATOMIC_ACQ_REL);
+  if (follow)
+    __atomic_store_n(&self->mail, 0, __ATOMIC_RELAXED);
+  if (r->reader)
+    __atomic_store_n(r->reader, 0, __ATOMIC_RELEASE);
+
+  pthread_mutex_lock(&c->record_lock);
+  __atomic_store_n(&r->done, 1, __ATOMIC_RELEASE);
+  __atomic_sub_fetch(&c->records_pending, 1, __ATOMIC_RELEASE);
+  if (c->record_waiters)
+    pthread_cond_broadcast(&c->record_done);
+  pthread_mutex_unlock(&c->record_lock);
+
+  if (follow)
+    return follow;
+  return open ? next_segment(self, open) : nullptr;
+}
+
+static void *recorder_main(void *arg)
+{
+  MvkRecorder *self = arg;
   mime_set_thread_name("mime-vk-record");
   mvk_recorder_thread();
   for (;;) {
-    pthread_mutex_lock(&g_record_lock);
-    while (!g_record_first)
-      pthread_cond_wait(&g_record_work, &g_record_lock);
-    MvkRecord *r = g_record_first;
-    g_record_first = r->queued;
-    if (!g_record_first)
-      g_record_last = nullptr;
-    pthread_mutex_unlock(&g_record_lock);
-
-    MvkConnection *c = r->conn;
-    if (r->after)
-      wait_record(c, r->after);
-    record_stream(c, r->entry, &r->info, &r->view, arena, ARENA_SIZE,
-                  r->flags);
-    if (r->reader)
-      __atomic_store_n(r->reader, 0, __ATOMIC_RELEASE);
-
-    pthread_mutex_lock(&c->record_lock);
-    __atomic_store_n(&r->done, 1, __ATOMIC_RELEASE);
-    __atomic_sub_fetch(&c->records_pending, 1, __ATOMIC_RELEASE);
-    if (c->record_waiters)
-      pthread_cond_broadcast(&c->record_done);
-    pthread_mutex_unlock(&c->record_lock);
+    MvkRecord *r = queued_record();
+    while (r)
+      r = run_record(self, r);
   }
   return nullptr;
 }
@@ -3044,17 +3098,33 @@ static void *recorder_main(void *arena)
 static void start_recorders(void)
 {
   long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-  long count = cpus > 4 ? MIME_MIN(cpus / 2, 8) : 2;
+  long count = cpus > 4 ? MIME_MIN(cpus / 2, RECORDERS_MAX) : 2;
   for (long i = 0; i < count; i++) {
     pthread_t thread;
-    void *arena = malloc(ARENA_SIZE);
-    if (!arena || pthread_create(&thread, nullptr, recorder_main, arena)) {
-      free(arena);
+    MvkRecorder *self = &g_recorder[i];
+    self->arena = malloc(ARENA_SIZE);
+    if (!self->arena ||
+        pthread_create(&thread, nullptr, recorder_main, self)) {
+      free(self->arena);
       break;
     }
     pthread_detach(thread);
     g_recorders++;
   }
+}
+
+/* The recorder of the pool's last one goes on with r where it can. */
+static bool record_follow(MvkRecord *last, MvkRecord *r)
+{
+  MvkRecord *none = nullptr;
+  if (last && __atomic_compare_exchange_n(&last->follow, &none, r, false,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return true;
+  uint64_t open = r->entry->turn;
+  return (r->flags & MVK_RECORD_CONTINUE_BIT) && r->entry->recorder &&
+         __atomic_compare_exchange_n(&r->entry->recorder->mail, &open,
+                                     (uint64_t)(uintptr_t)r, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
 static void record_push(MvkRecord *r)
@@ -3064,7 +3134,7 @@ static void record_push(MvkRecord *r)
   if (g_record_last)
     g_record_last->queued = r;
   else
-    g_record_first = r;
+    __atomic_store_n(&g_record_first, r, __ATOMIC_RELAXED);
   g_record_last = r;
   pthread_cond_signal(&g_record_work);
   pthread_mutex_unlock(&g_record_lock);
@@ -3073,21 +3143,12 @@ static void record_push(MvkRecord *r)
 /* waits for and releases all queued recordings. */
 static void drain_records(MvkConnection *c)
 {
-    if (!c->records)
-        return;
-    if (__atomic_load_n(&c->records_pending, __ATOMIC_ACQUIRE)) {
-        pthread_mutex_lock(&c->record_lock);
-        c->record_waiters++;
-        while (__atomic_load_n(&c->records_pending, __ATOMIC_ACQUIRE))
-            pthread_cond_wait(&c->record_done, &c->record_lock);
-        c->record_waiters--;
-        pthread_mutex_unlock(&c->record_lock);
-    }
-    while (c->records) {
-        MvkRecord *r = c->records;
-        c->records = r->next;
-        record_recycle(c, r);
-    }
+  while (c->records) {
+    MvkRecord *r = c->records;
+    wait_record(c, r);
+    c->records = r->next;
+    record_recycle(c, r);
+  }
 }
 
 /* Whether a call can take away something a recording still needs. */
@@ -3269,6 +3330,8 @@ static void record(MvkCall *call)
     mvk_submit_wait(c, entry->secondary ? ~0ull : entry->submitted);
     mvk_split_release(c, entry);
     entry->bytes = 0;
+    entry->recorder = nullptr;
+    entry->aside = false;
   }
   entry->bytes += total;
   if (!(flags & MVK_RECORD_MORE_BIT))
@@ -3276,8 +3339,11 @@ static void record(MvkCall *call)
   MvkRecord *rec = nullptr;
   /* Consecutive segments from a single recorder share a command pool.
    * Handing each to a separate worker only adds waits. */
-  if (pool && total >= RECORD_ASIDE_MIN && !info.pInheritanceInfo &&
-      !mvk_split_active(c, entry) && !call->submit_follows && (parallel || (!flags && call->record_follows)))
+  bool aside = entry->aside ||
+    (total >= RECORD_ASIDE_MIN &&
+     (parallel || (!flags && call->record_follows)));
+  if (pool && aside && !info.pInheritanceInfo &&
+      !mvk_split_active(c, entry) && !call->submit_follows)
     rec = record_alloc(c);
 
   /* A busy slot belongs to an earlier stream. Copy instead of waiting. */
@@ -3325,7 +3391,8 @@ static void record(MvkCall *call)
     return;
   }
 
-  rec->after = last;
+  entry->aside = true;
+  rec->follow = nullptr;
   rec->conn = c;
   rec->entry = entry;
   rec->flags = flags;
@@ -3340,7 +3407,8 @@ static void record(MvkCall *call)
   pthread_mutex_lock(&c->record_lock);
   __atomic_add_fetch(&c->records_pending, 1, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&c->record_lock);
-  record_push(rec);
+  if (!record_follow(last, rec))
+    record_push(rec);
 }
 
 static void reset_command_buffer(MvkCall *call)
