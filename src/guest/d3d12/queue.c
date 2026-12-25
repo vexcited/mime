@@ -1105,11 +1105,9 @@ static void queue_op(D12Queue *queue, UINT kind, D12Fence *fence, UINT64 value, 
  * presents, tile mappings and idle waits go to vulkan at once, so what the queue holds back must go first: they wait
  * a while for another thread to signal what it waits for, then run it as it is.
  */
-static void settle(D12Queue *queue)
+static D12QueueOp *wait_for_held(D12Queue *queue)
 {
     D12Device *device = queue->child.device;
-    D12QueueOp *done = nullptr;
-    AcquireSRWLockExclusive(&device->submit_lock);
     ULONGLONG start = GetTickCount64();
     while (queue->held) {
         ULONGLONG waited = GetTickCount64() - start;
@@ -1117,8 +1115,14 @@ static void settle(D12Queue *queue)
             !SleepConditionVariableSRW(&device->released, &device->submit_lock, (DWORD)(1000 - waited), 0))
             break;
     }
-    if (queue->held)
-        done = run_held(queue, done);
+    return queue->held ? run_held(queue, nullptr) : nullptr;
+}
+
+static void settle(D12Queue *queue)
+{
+    D12Device *device = queue->child.device;
+    AcquireSRWLockExclusive(&device->submit_lock);
+    D12QueueOp *done = wait_for_held(queue);
     flush_pending(queue, nullptr, 0);
     ReleaseSRWLockExclusive(&device->submit_lock);
     free_ops(done);
@@ -1158,15 +1162,19 @@ void D12QueueBindSparse(D12Queue *queue, VkBindSparseInfo *bind)
     free_ops(done);
 }
 
-UINT64 D12QueueSubmit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count, const VkSemaphoreSubmitInfo *waits,
-                      UINT wait_count, const VkSemaphoreSubmitInfo *signals, UINT signal_count)
+/* goes out together with the work that waits for a submission. */
+UINT64 D12QueueSubmit(D12Queue *queue, VkCommandBuffer cmd)
 {
     D12Device *device = queue->child.device;
-    settle(queue);
     AcquireSRWLockExclusive(&device->submit_lock);
-    D12QueueOp *done = queue->held ? run_held(queue, nullptr) : nullptr;
-    flush_pending(queue, nullptr, 0);
-    UINT64 serial = submit(queue, buffers, count, waits, wait_count, signals, signal_count, TRUE);
+    D12QueueOp *done = wait_for_held(queue);
+    run_execute(queue, &cmd, 1);
+    UINT64 serial = submit(
+      queue, queue->pending_cmds, queue->pending_cmd_count,
+      queue->pending_waits, queue->pending_wait_count, nullptr, 0, TRUE
+    );
+    queue->pending_wait_count = 0;
+    queue->pending_cmd_count = 0;
     ReleaseSRWLockExclusive(&device->submit_lock);
     free_ops(done);
     return serial;

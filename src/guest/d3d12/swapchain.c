@@ -31,12 +31,9 @@ typedef struct D12SwapChain {
     VkFormat format;
     VkExtent2D extent;
     VkPresentModeKHR mode;
-    UINT image_count;
     VkImage images[MAX_IMAGES];
-    VkSemaphore present[MAX_IMAGES];
     /* per frame in flight: acquire semaphore, commands and the serial that used them. */
     VkCommandPool pool;
-    VkSemaphore acquire[SLOTS];
     VkCommandBuffer commands[SLOTS];
     UINT64 slot_serial[SLOTS];
 
@@ -75,15 +72,8 @@ static void destroy_swapchain(D12SwapChain *sc)
     if (!sc->swapchain)
         return;
     D12QueueWaitIdle(sc->queue);
-    for (UINT i = 0; i < sc->image_count; i++) {
-      if (sc->present[i]) {
-        vk->vkDestroySemaphore(vk->device, sc->present[i], nullptr);
-        sc->present[i] = VK_NULL_HANDLE;
-      }
-    }
     vk->vkDestroySwapchainKHR(vk->device, sc->swapchain, nullptr);
     sc->swapchain = VK_NULL_HANDLE;
-    sc->image_count = 0;
 }
 
 static BOOL find_format(const VkSurfaceFormatKHR *formats, UINT count, VkFormat format, VkColorSpaceKHR space)
@@ -220,12 +210,6 @@ static BOOL create_swapchain(D12SwapChain *sc, VkPresentModeKHR mode)
     vk->vkGetSwapchainImagesKHR(vk->device, swapchain, &images, sc->images);
     if (images > MAX_IMAGES)
       images = MAX_IMAGES;
-    sc->image_count = images;
-    VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    for (UINT i = 0; i < images; i++) {
-      sc->present[i] = VK_NULL_HANDLE;
-      vk->vkCreateSemaphore(vk->device, &sem, nullptr, &sc->present[i]);
-    }
     if (sc->has_metadata)
         send_metadata(sc);
     return TRUE;
@@ -292,9 +276,7 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
 
     UINT slot = sc->present_count % SLOTS;
     wait_serial(sc, sc->slot_serial[slot]);
-    if (!sc->acquire[slot]) {
-        VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        vk->vkCreateSemaphore(vk->device, &sem, nullptr, &sc->acquire[slot]);
+    if (!sc->commands[slot]) {
         VkCommandBufferAllocateInfo alloc = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         alloc.commandPool = sc->pool;
         alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -302,13 +284,18 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
         vk->vkAllocateCommandBuffers(vk->device, &alloc, &sc->commands[slot]);
     }
     UINT index = 0;
-    VkResult r = vk->vkAcquireNextImageKHR(vk->device, sc->swapchain, UINT64_MAX, sc->acquire[slot], VK_NULL_HANDLE,
-                                           &index);
+    /* no semaphore, see VkPresentPointMIME. */
+    VkResult r = vk->vkAcquireNextImageKHR(
+      vk->device, sc->swapchain, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE,
+      &index
+    );
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         if (!create_swapchain(sc, mode))
             return S_OK;
-        r = vk->vkAcquireNextImageKHR(vk->device, sc->swapchain, UINT64_MAX, sc->acquire[slot], VK_NULL_HANDLE,
-                                      &index);
+        r = vk->vkAcquireNextImageKHR(
+          vk->device, sc->swapchain, UINT64_MAX, VK_NULL_HANDLE,
+          VK_NULL_HANDLE, &index
+        );
     }
     if (r == VK_ERROR_DEVICE_LOST) {
         D12DeviceLost(device, r);
@@ -323,7 +310,7 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk->vkBeginCommandBuffer(cmd, &begin);
     VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     barrier.srcAccessMask = 0;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -374,22 +361,14 @@ static HRESULT present(D12SwapChain *sc, UINT interval, UINT flags)
     vk->vkCmdPipelineBarrier2(cmd, &dep);
     vk->vkEndCommandBuffer(cmd);
 
-    VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    wait.semaphore = sc->acquire[slot];
-    wait.stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-    VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    signal.semaphore = sc->present[index];
-    signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    UINT64 serial = D12QueueSubmit(
-      sc->queue, &cmd, 1, &wait, 1, &signal, signal.semaphore ? 1 : 0
-    );
+    UINT64 serial = D12QueueSubmit(sc->queue, cmd);
     sc->slot_serial[slot] = serial;
 
-    VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    if (signal.semaphore) {
-      info.waitSemaphoreCount = 1;
-      info.pWaitSemaphores = &sc->present[index];
-    }
+    VkPresentPointMIME point = {
+      VK_STRUCTURE_TYPE_PRESENT_POINT_MIME, nullptr, sc->queue->timeline,
+      serial
+    };
+    VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, &point};
     info.swapchainCount = 1;
     info.pSwapchains = &sc->swapchain;
     info.pImageIndices = &index;
@@ -445,9 +424,6 @@ static ULONG STDMETHODCALLTYPE sc_release(IDXGISwapChain4 *iface)
         leave_fullscreen(sc);
     D12QueueWaitIdle(sc->queue);
     destroy_swapchain(sc);
-    for (UINT i = 0; i < SLOTS; i++)
-        if (sc->acquire[i])
-            vk->vkDestroySemaphore(vk->device, sc->acquire[i], nullptr);
     vk->vkDestroyCommandPool(vk->device, sc->pool, nullptr);
     if (sc->surface)
         vk->vkDestroySurfaceKHR(vk->instance, sc->surface, nullptr);

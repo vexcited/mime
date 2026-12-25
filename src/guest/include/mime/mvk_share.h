@@ -14,6 +14,21 @@
  */
 #define VK_SWAPCHAIN_CREATE_COPIED_BIT_MIME 0x40000000u
 
+/*
+ * in pNext of VkPresentInfoKHR: the submission to the queue that signals the
+ * value on the timeline is the last that writes the images. such a program
+ * needs no semaphore from its acquires: the queue it presents on waits for an
+ * image that is still read.
+ */
+#define VK_STRUCTURE_TYPE_PRESENT_POINT_MIME ((VkStructureType)0x4d696d65)
+
+typedef struct VkPresentPointMIME {
+  VkStructureType sType;
+  const void *pNext;
+  VkSemaphore timeline;
+  uint64_t value;
+} VkPresentPointMIME;
+
 typedef VkResult(VKAPI_PTR *PFN_vkMxPollSemaphore)(
   VkDevice device, VkSemaphore semaphore, uint64_t target, uint64_t *value
 );

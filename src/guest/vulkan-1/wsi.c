@@ -369,6 +369,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
     mvk_put_u32(e, info->waitSemaphoreCount);
     for (uint32_t i = 0; i < info->waitSemaphoreCount; i++)
         mvk_put_u64(e, (uint64_t)info->pWaitSemaphores[i]);
+    const VkPresentPointMIME *point = info->pNext;
+    while (point && point->sType != VK_STRUCTURE_TYPE_PRESENT_POINT_MIME)
+      point = point->pNext;
+    mvk_put_u64(e, point ? (uint64_t)point->timeline : 0);
+    mvk_put_u64(e, point ? point->value : 0);
     mvk_put_u32(e, info->swapchainCount);
     VkResult result = VK_SUCCESS;
     for (uint32_t i = 0; i < info->swapchainCount; i++) {

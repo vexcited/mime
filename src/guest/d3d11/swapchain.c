@@ -14,7 +14,6 @@
 #include <mime/win32/winspool.h>
 
 #define MAX_IMAGES 8
-#define SEMAPHORES 16
 
 #define MAX_LISTENERS 4
 #define SHOWN_FRAMES 32
@@ -49,11 +48,7 @@ struct D3dSwapChain {
     VkFormat format;
     VkExtent2D extent;
     VkPresentModeKHR mode;
-    UINT image_count;
     VkImage images[MAX_IMAGES];
-    VkSemaphore present[MAX_IMAGES];
-    VkSemaphore acquire[SEMAPHORES];
-    UINT64 acquire_serial[SEMAPHORES];
 
     UINT present_count;
     UINT64 frame_serials[16];
@@ -106,15 +101,8 @@ static void destroy_swapchain(D3dSwapChain *sc)
         return;
     D3dContextFlush(sc->device->immediate);
     vk->vkDeviceWaitIdle(vk->device);
-    for (UINT i = 0; i < sc->image_count; i++) {
-      if (sc->present[i]) {
-        vk->vkDestroySemaphore(vk->device, sc->present[i], nullptr);
-        sc->present[i] = VK_NULL_HANDLE;
-      }
-    }
     vk->vkDestroySwapchainKHR(vk->device, sc->swapchain, nullptr);
     sc->swapchain = VK_NULL_HANDLE;
-    sc->image_count = 0;
 }
 
 static BOOL find_format(const VkSurfaceFormatKHR *formats, UINT count, VkFormat format, VkColorSpaceKHR space)
@@ -279,12 +267,6 @@ static VkResult create_swapchain(D3dSwapChain *sc, VkPresentModeKHR mode)
     vk->vkGetSwapchainImagesKHR(vk->device, swapchain, &images, sc->images);
     if (images > MAX_IMAGES)
       images = MAX_IMAGES;
-    sc->image_count = images;
-    VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    for (UINT i = 0; i < images; i++) {
-      sc->present[i] = VK_NULL_HANDLE;
-      vk->vkCreateSemaphore(vk->device, &sem, nullptr, &sc->present[i]);
-    }
     if (sc->has_metadata)
         send_metadata(sc);
     return VK_SUCCESS;
@@ -350,21 +332,20 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
         (made = create_swapchain(sc, mode)) != VK_SUCCESS)
         return present_failed(sc, made);
 
-    UINT slot = sc->present_count % SEMAPHORES;
-    D3dWaitSerial(device, sc->acquire_serial[slot]);
-    if (!sc->acquire[slot]) {
-        VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        vk->vkCreateSemaphore(vk->device, &sem, nullptr, &sc->acquire[slot]);
-    }
     UINT index = 0;
-    VkResult r = vk->vkAcquireNextImageKHR(vk->device, sc->swapchain, UINT64_MAX, sc->acquire[slot], VK_NULL_HANDLE,
-                                           &index);
+    /* no semaphore, see VkPresentPointMIME. */
+    VkResult r = vk->vkAcquireNextImageKHR(
+      vk->device, sc->swapchain, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE,
+      &index
+    );
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         /* the window was resized. */
         if ((made = create_swapchain(sc, mode)) != VK_SUCCESS)
             return present_failed(sc, made);
-        r = vk->vkAcquireNextImageKHR(vk->device, sc->swapchain, UINT64_MAX, sc->acquire[slot], VK_NULL_HANDLE,
-                                      &index);
+        r = vk->vkAcquireNextImageKHR(
+          vk->device, sc->swapchain, UINT64_MAX, VK_NULL_HANDLE,
+          VK_NULL_HANDLE, &index
+        );
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
         return present_failed(sc, r);
@@ -374,7 +355,7 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
         return E_OUTOFMEMORY;
     D3dContextSyncTransfer(c, cmd, sc->back, nullptr, ~0u, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
     VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -440,22 +421,11 @@ static HRESULT present(D3dSwapChain *sc, UINT interval, UINT flags)
     vk->vkCmdPipelineBarrier2(cmd, &dep);
     D3dContextUse(c, sc->back);
 
-    VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    wait.semaphore = sc->acquire[slot];
-    wait.stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-    VkSemaphore present_sem =
-      index < sc->image_count ? sc->present[index] : VK_NULL_HANDLE;
-    VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    signal.semaphore = present_sem;
-    signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    UINT64 serial = D3dContextSubmit(c, &wait, present_sem ? &signal : nullptr);
-    sc->acquire_serial[slot] = serial;
-
-    VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    if (present_sem) {
-      info.waitSemaphoreCount = 1;
-      info.pWaitSemaphores = &present_sem;
-    }
+    UINT64 serial = D3dContextSubmit(c, nullptr);
+    VkPresentPointMIME point = {
+      VK_STRUCTURE_TYPE_PRESENT_POINT_MIME, nullptr, device->timeline, serial
+    };
+    VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, &point};
     info.swapchainCount = 1;
     info.pSwapchains = &sc->swapchain;
     info.pImageIndices = &index;
@@ -749,7 +719,7 @@ static HRESULT present_composition(D3dSwapChain *sc, UINT interval, UINT flags,
   else
     D3dCtxCopyResource(c, sc->front->iface, sc->back->iface);
   sc->front_valid = TRUE;
-  UINT64 serial = D3dContextSubmit(c, nullptr, nullptr);
+  UINT64 serial = D3dContextSubmit(c, nullptr);
   queue_frame(sc, &vblank, interval, serial);
   if (sc->latency)
     ReleaseSemaphore(sc->latency, 1, nullptr);
@@ -820,9 +790,6 @@ static void sc_destroy(D3dSwapChain *sc)
         leave_fullscreen(sc);
     destroy_swapchain(sc);
     D3dVk *vk = &device->vk;
-    for (UINT i = 0; i < SEMAPHORES; i++)
-        if (sc->acquire[i])
-            vk->vkDestroySemaphore(vk->device, sc->acquire[i], nullptr);
     if (sc->surface)
         vk->vkDestroySurfaceKHR(vk->instance, sc->surface, nullptr);
     if (sc->resolved)

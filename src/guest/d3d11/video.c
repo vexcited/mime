@@ -926,7 +926,7 @@ static HRESULT STDMETHODCALLTYPE vc_DecoderEndFrame(ID3D11VideoContext1 *iface, 
         }
         if (SUCCEEDED(hr)) {
             /* also submits the device's own recorded work, like new texture layouts. */
-            D3dContextSubmit(c, nullptr, nullptr);
+            D3dContextSubmit(c, nullptr);
             MvkVideoDecodeInfo info = {0};
             info.session = d->session;
             info.picture_view = (UINT64)v->view;

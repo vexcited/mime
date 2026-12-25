@@ -896,7 +896,7 @@ VkCommandBuffer D3dContextBufferCommands(D3dContext *c)
 }
 
 /* returns the serial the submission signals. */
-UINT64 D3dContextSubmit(D3dContext *c, const VkSemaphoreSubmitInfo *wait, const VkSemaphoreSubmitInfo *signal)
+UINT64 D3dContextSubmit(D3dContext *c, const VkSemaphoreSubmitInfo *signal)
 {
     D3dDevice *device = c->child.device;
     bury_unbound(c);
@@ -920,7 +920,7 @@ UINT64 D3dContextSubmit(D3dContext *c, const VkSemaphoreSubmitInfo *wait, const 
         device->vk.vkEndCommandBuffer(c->cmd->buffer);
         cmd = c->cmd->buffer;
     }
-    UINT64 serial = D3dSubmit(device, cmd, wait, signal);
+    UINT64 serial = D3dSubmit(device, cmd, signal);
     if (c->cmd) {
         c->cmd->serial = serial;
         c->cmd = nullptr;
@@ -933,7 +933,7 @@ void D3dContextFlush(D3dContext *c)
     if (c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE)
         return;
     if (c->cmd || c->pending_clear_count)
-        D3dContextSubmit(c, nullptr, nullptr);
+        D3dContextSubmit(c, nullptr);
     else
         bury_unbound(c);
 }
@@ -3607,7 +3607,7 @@ static void STDMETHODCALLTYPE execute_command_list(ID3D11DeviceContext4 *iface, 
     if (c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE)
         return;
     D3dContextFlush(c);
-    UINT64 serial = D3dSubmit(c->child.device, list->cmd, nullptr, nullptr);
+    UINT64 serial = D3dSubmit(c->child.device, list->cmd, nullptr);
     reset_hazards(c);
     list->last_serial = serial;
     for (UINT i = 0; i < list->resource_count; i++)

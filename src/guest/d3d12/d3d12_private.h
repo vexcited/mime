@@ -801,8 +801,7 @@ void D12DescriptorsRemoveQueue(D12Queue *queue);
  */
 VkCommandBuffer D12DescriptorsUpload(D12Queue *queue, UINT64 serial);
 D12Queue *D12QueueFrom(ID3D12CommandQueue *iface);
-UINT64 D12QueueSubmit(D12Queue *queue, const VkCommandBuffer *buffers, UINT count, const VkSemaphoreSubmitInfo *waits,
-                      UINT wait_count, const VkSemaphoreSubmitInfo *signals, UINT signal_count);
+UINT64 D12QueueSubmit(D12Queue *queue, VkCommandBuffer cmd);
 void D12QueueWaitIdle(D12Queue *queue);
 /* lets what the queue holds back go to vulkan first, for work that goes there at once. */
 void D12QueueSettle(D12Queue *queue);

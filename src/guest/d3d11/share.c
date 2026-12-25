@@ -696,7 +696,7 @@ HRESULT D3dFenceSignal(D3dContext *c, ID3D11Fence *iface, UINT64 value)
     signal.value = value;
     signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     BOOL raises = value > fence_value(f);
-    UINT64 serial = D3dContextSubmit(c, nullptr, raises ? &signal : nullptr);
+    UINT64 serial = D3dContextSubmit(c, raises ? &signal : nullptr);
     if (serial > f->last_use)
         f->last_use = serial;
     return S_OK;

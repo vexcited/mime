@@ -988,7 +988,7 @@ void D3dChildrenBury(D3dDevice *device, UINT look);
 void D3dChildEnd(D3dChild *child);
 
 /* the device's queue and timeline. */
-UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd, const VkSemaphoreSubmitInfo *wait,
+UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd,
                  const VkSemaphoreSubmitInfo *signal);
 UINT64 D3dCompleted(D3dDevice *device);
 void D3dQueueWait(D3dDevice *device, VkSemaphore semaphore, UINT64 value);
@@ -1394,7 +1394,8 @@ VkCommandBuffer D3dContextCommands(D3dContext *context, BOOL transfer);
 VkCommandBuffer D3dContextBufferCommands(D3dContext *context);
 void D3dContextFlush(D3dContext *context);
 void D3dContextUnbindResource(D3dContext *context, D3dResource *resource);
-UINT64 D3dContextSubmit(D3dContext *context, const VkSemaphoreSubmitInfo *wait, const VkSemaphoreSubmitInfo *signal);
+UINT64 D3dContextSubmit(D3dContext *context,
+                        const VkSemaphoreSubmitInfo *signal);
 void D3dContextUseList(D3dContext *context, D3dResource *resource);
 /* marks the resource used by the recording: a serial on the immediate context. */
 static inline void D3dContextUse(D3dContext *context, D3dResource *resource)

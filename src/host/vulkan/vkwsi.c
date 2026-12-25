@@ -101,6 +101,7 @@ typedef struct Swapchain {
     VkSemaphore released[MAX_IMAGES]; /* signaled by the last present of the image. */
     bool pending[MAX_IMAGES];
     PresentPoint replaced[MAX_IMAGES];
+    VkQueue queue; /* the program presents on it. */
     uint32_t queued[MAX_IMAGES]; /* presents of the image the presenting thread did not submit yet. */
     bool copied; /* the program records a copy into the image each frame and nothing else. */
     Lent lent[MAX_IMAGES];
@@ -3395,7 +3396,10 @@ static bool start_presenting(MvkConnection *c, MvkWsi *w, uint32_t slot)
   return true;
 }
 
-/* (queue id, wait count, semaphore ids, count, then (swapchain id, index, window, client rect) each) */
+/*
+ * (queue id, wait count, semaphore ids, timeline id and value or 0, count, then
+ * (swapchain id, index, window, client rect) each)
+ */
 void mvk_wsi_present(MvkCall *call)
 {
     MvkConnection *c = call->conn;
@@ -3410,6 +3414,8 @@ void mvk_wsi_present(MvkCall *call)
             waits.stages[waits.count++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         }
     }
+    PresentPoint point = {.timeline = (VkSemaphore)mvk_get_handle(d, 0)};
+    point.value = mvk_get_u64(d);
     uint32_t count = mvk_get_u32(d);
     uint32_t slot = 0;
     while (slot < c->queue_count && c->queues[slot].queue != queue)
@@ -3419,6 +3425,12 @@ void mvk_wsi_present(MvkCall *call)
     uint32_t family = c->queues[slot].family;
     MvkWsi *w = wsi_of(c);
     bool aside = w && start_presenting(c, w, slot);
+    bool told = point.timeline && point.value && c->timelines;
+    if (told && !aside) {
+      waits.semaphores[waits.count] = point.timeline;
+      waits.values[waits.count] = point.value;
+      waits.stages[waits.count++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
 
     /* Each family uses one queue for display and capture image writes.
      * Application waits stay on their original queue. */
@@ -3434,8 +3446,11 @@ void mvk_wsi_present(MvkCall *call)
     PresentPoint ready = {};
     if (aside)
       ready.timeline = w->ready[slot].timeline;
-    if ((aside && (count || waits.count)) || (waits.count && count > 1) ||
-        display != queue) {
+    if (told && aside && !waits.count) {
+      ready = point;
+    }
+    else if ((aside && (count || waits.count)) ||
+             (waits.count && count > 1) || display != queue) {
       if (aside)
         ready.value = ++w->ready[slot].value;
       VkTimelineSemaphoreSubmitInfo values = {
@@ -3473,6 +3488,7 @@ void mvk_wsi_present(MvkCall *call)
         target.stamp = mvk_get_u32(d);
         if (d->error || !s || index >= s->count)
             break;
+        s->queue = queue;
         /* a released image is acquired before its next present: anything else is the guest's mistake. */
         if (s->pending[index]) {
             mime_warn("vulkan: image %u of a swapchain presented twice", index);
@@ -3502,7 +3518,10 @@ void mvk_wsi_present(MvkCall *call)
     }
 }
 
-/* (swapchain id, index, semaphore id, fence id): the guest's acquire, signaled once the image is free. */
+/*
+ * (swapchain id, index, semaphore id, fence id): the guest's acquire, signaled
+ * once the image is free. without either, the queue it presents on waits.
+ */
 void mvk_wsi_acquire(MvkCall *call)
 {
     MvkConnection *c = call->conn;
@@ -3569,7 +3588,10 @@ void mvk_wsi_acquire(MvkCall *call)
                            &semaphore};
     if (!wait && !semaphore && !fence)
         return;
-    if (submit_locked(c, c->queues[0].queue, &submit, fence) == VK_SUCCESS) {
+    VkQueue queue = semaphore || fence || !s->queue
+      ? c->queues[0].queue
+      : s->queue;
+    if (submit_locked(c, queue, &submit, fence) == VK_SUCCESS) {
       s->pending[index] = false;
       s->replaced[index] = (PresentPoint){};
     }

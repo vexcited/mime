@@ -86,7 +86,7 @@ void D3dWaitSerial(D3dDevice *device, UINT64 serial)
 }
 
 /* submits the init commands, then cmd if any. returns the serial the submission signals. */
-UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd, const VkSemaphoreSubmitInfo *wait,
+UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd,
                  const VkSemaphoreSubmitInfo *signal)
 {
     VkCommandBuffer init = D3dTakeInitCommands(device);
@@ -105,10 +105,8 @@ UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd, const VkSemaphoreSubmit
     if (signal)
         signals[1] = *signal;
     /* this submission may read pictures decoded since the last one. */
-    VkSemaphoreSubmitInfo waits[2 + D3D_MAX_FENCE_WAITS];
+    VkSemaphoreSubmitInfo waits[1 + D3D_MAX_FENCE_WAITS];
     UINT wait_count = 0;
-    if (wait)
-        waits[wait_count++] = *wait;
     /* this submission comes after the fences the program waited for since the last one. */
     for (UINT i = 0; i < device->fence_wait_count; i++)
         waits[wait_count++] = (VkSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
@@ -152,7 +150,7 @@ void D3dQueueWait(D3dDevice *device, VkSemaphore semaphore, UINT64 value)
             return;
         }
         ReleaseSRWLockExclusive(device->queue_lock);
-        D3dSubmit(device, VK_NULL_HANDLE, nullptr, nullptr);
+        D3dSubmit(device, VK_NULL_HANDLE, nullptr);
     }
 }
 
@@ -1808,7 +1806,7 @@ static void STDMETHODCALLTYPE dxgi_trim(IDXGIDevice4 *iface)
     /* what was released waits for the next submission, which may not come for a while. */
     EnterCriticalSection(&device->immediate->lock);
     D3dContextFlush(device->immediate);
-    UINT64 serial = D3dSubmit(device, VK_NULL_HANDLE, nullptr, nullptr);
+    UINT64 serial = D3dSubmit(device, VK_NULL_HANDLE, nullptr);
     LeaveCriticalSection(&device->immediate->lock);
     D3dWaitSerial(device, serial);
     D3dMemorySweep(device, TRUE);
