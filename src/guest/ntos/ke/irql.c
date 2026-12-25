@@ -432,42 +432,83 @@ void NTAPI KeLeaveGuardedRegion(void)
  * fast mutexes are a count backed by a synchronization event. the owner is at
  * apc level, which keeps every kernel apc away, and OldIrql is the level it
  * came from. guarded mutexes are the same thing, as in windows 11.
+ *
+ * the count is the one of windows: a bit while the mutex is free, a bit while
+ * a waiter that was woken has not run yet, and the waiters. a woken waiter
+ * gets the mutex only when nobody was faster. handed to a thread that still
+ * sleeps, it would make everybody wait for that one, and so on for good.
  */
+#define MUTEX_FREE 1
+#define MUTEX_WOKEN 2
+#define MUTEX_WAITER 4
+
 void NTAPI ExInitializeFastMutex(PFAST_MUTEX mutex)
 {
-    mutex->Count = 1;
+    mutex->Count = MUTEX_FREE;
     mutex->Owner = nullptr;
     mutex->Contention = 0;
     KeInitializeEvent(&mutex->Event, SynchronizationEvent, FALSE);
 }
 
+/* the mutex when it is free, nothing when it is not. */
+static BOOLEAN try_fast_mutex(PFAST_MUTEX mutex)
+{
+  if (!(__atomic_fetch_and(&mutex->Count, ~MUTEX_FREE, __ATOMIC_ACQUIRE) &
+        MUTEX_FREE))
+    return FALSE;
+
+  mutex->Owner = KiCurrentThread();
+  return TRUE;
+}
+
+static void wait_for_fast_mutex(PFAST_MUTEX mutex)
+{
+  LONG taken = MUTEX_FREE, waits = MUTEX_WAITER;
+  LONG count = __atomic_load_n(&mutex->Count, __ATOMIC_RELAXED);
+
+  mutex->Contention++;
+  for (;;) {
+    BOOLEAN free = (count & MUTEX_FREE) != 0;
+    LONG next = free ? count - taken : count + waits;
+    if (!__atomic_compare_exchange_n(&mutex->Count, &count, next, FALSE,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+      continue;
+    if (free)
+      return;
+
+    KeWaitForSingleObject(&mutex->Event, WrFastMutex, KernelMode, FALSE,
+                          nullptr);
+    /* the release took this one off the waiters and marked it as woken. */
+    taken = MUTEX_FREE + MUTEX_WOKEN;
+    waits = MUTEX_WAITER - MUTEX_WOKEN;
+    count = __atomic_load_n(&mutex->Count, __ATOMIC_RELAXED);
+  }
+}
+
 void FASTCALL ExAcquireFastMutexUnsafe(PFAST_MUTEX mutex)
 {
-    PKTHREAD self = KiCurrentThread();
-    if (mutex->Owner == self)
-        KeBugCheckEx(0x000000E5, (ULONG_PTR)mutex, 0, 0, 0); /* recursive acquisition. */
-    if (__atomic_sub_fetch(&mutex->Count, 1, __ATOMIC_ACQUIRE) != 0) {
-        mutex->Contention++;
-        KeWaitForSingleObject(&mutex->Event, WrFastMutex, KernelMode, FALSE, nullptr);
-    }
+  PKTHREAD self = KiCurrentThread();
+  if (mutex->Owner == self)
+    KeBugCheckEx(0x000000E5, (ULONG_PTR)mutex, 0, 0, 0); /* recursive. */
+
+  if (!try_fast_mutex(mutex)) {
+    wait_for_fast_mutex(mutex);
     mutex->Owner = self;
+  }
 }
 
 void FASTCALL ExReleaseFastMutexUnsafe(PFAST_MUTEX mutex)
 {
-    mutex->Owner = nullptr;
-    if (__atomic_add_fetch(&mutex->Count, 1, __ATOMIC_RELEASE) != 1)
-        KeSetEvent(&mutex->Event, 0, FALSE);
-}
+  LONG count = 0, next = MUTEX_FREE;
 
-/* the mutex when it is free, nothing when it is not. */
-static BOOLEAN try_fast_mutex(PFAST_MUTEX mutex)
-{
-    LONG expected = 1;
-    if (!__atomic_compare_exchange_n(&mutex->Count, &expected, 0, FALSE, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-        return FALSE;
-    mutex->Owner = KiCurrentThread();
-    return TRUE;
+  mutex->Owner = nullptr;
+  while (!__atomic_compare_exchange_n(&mutex->Count, &count, next, FALSE,
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    next = count & MUTEX_WOKEN || count < MUTEX_WAITER ? count + MUTEX_FREE :
+      count + MUTEX_FREE + MUTEX_WOKEN - MUTEX_WAITER;
+
+  if (count >= MUTEX_WAITER && !(count & MUTEX_WOKEN))
+    KeSetEvent(&mutex->Event, 0, FALSE);
 }
 
 /* mime's own code also takes free mutexes at dispatch level, which stays. */
