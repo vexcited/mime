@@ -590,15 +590,15 @@ BOOL WINAPI FileTimeToDosDateTime(const FILETIME *file_time, LPWORD date, LPWORD
 
 BOOL WINAPI GetSystemTimeAdjustment(PDWORD adjustment, PDWORD increment, PBOOL disabled)
 {
-    ULONG maximum = 0, minimum = 0, current = 156250;
-    NtQueryTimerResolution(&maximum, &minimum, &current);
-    if (adjustment)
-        *adjustment = current;
-    if (increment)
-        *increment = current;
-    if (disabled)
-        *disabled = TRUE;
-    return TRUE;
+  ULONG info[3] = {};
+  NTSTATUS status = NtQuerySystemInformation(SystemTimeAdjustmentInformation,
+                                             info, sizeof(info), nullptr);
+  if (!NT_SUCCESS(status))
+    return KbSetStatus(status);
+  *adjustment = info[0];
+  *increment = info[1];
+  *disabled = (BOOLEAN)info[2];
+  return TRUE;
 }
 
 BOOL WINAPI SetSystemTimeAdjustment(DWORD adjustment, BOOL disabled)

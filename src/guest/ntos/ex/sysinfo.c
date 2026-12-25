@@ -165,34 +165,43 @@ NTSTATUS NTAPI NtSetSystemTime(PLARGE_INTEGER system_time,
 enum {
     TIMER_RESOLUTION_COARSEST = 156250,
     TIMER_RESOLUTION_FINEST = 5000,
+    TIMER_RESOLUTION_SESSION = 10000,
 };
 
 /* what drivers asked through ExSetTimerResolution: the finest of them while any holds a request, see below. */
 static ULONG g_kernel_resolution;
 static ULONG g_kernel_resolution_count;
 
-static ULONG current_resolution(void)
+ULONG ExTimerResolution = KI_CLOCK_TICK_HNS;
+
+static ULONG update_resolution(void)
 {
-    ULONG best = g_kernel_resolution_count && g_kernel_resolution < KI_CLOCK_TICK_HNS ? g_kernel_resolution
-                                                                                      : KI_CLOCK_TICK_HNS;
-    ULONG64 s = KiAcquireDispatcherLock();
-    for (PLIST_ENTRY e = PsActiveProcessList()->Flink; e != PsActiveProcessList(); e = e->Flink) {
-        PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
-        if (p->TimerResolution && p->TimerResolution < best)
-            best = p->TimerResolution;
-    }
-    KiReleaseDispatcherLock(s);
-    return best;
+  ULONG best = KI_CLOCK_TICK_HNS;
+  ULONG64 s = KiAcquireDispatcherLock();
+  if (g_kernel_resolution_count && g_kernel_resolution < best)
+    best = g_kernel_resolution;
+  for (PLIST_ENTRY e = PsActiveProcessList()->Flink;
+       e != PsActiveProcessList(); e = e->Flink) {
+    PEPROCESS p = CONTAINING_RECORD(e, EPROCESS, ActiveProcessLinks);
+    if (p->TimerResolution && p->TimerResolution < best)
+      best = p->TimerResolution;
+  }
+  __atomic_store_n(&ExTimerResolution, best, __ATOMIC_RELAXED);
+  KiReleaseDispatcherLock(s);
+  return best;
 }
 
 void ExReleaseTimerResolution(PEPROCESS process)
 {
-    process->TimerResolution = 0;
+  if (!process->TimerResolution)
+    return;
+  process->TimerResolution = 0;
+  update_resolution();
 }
 
 NTSTATUS NTAPI NtQueryTimerResolution(PULONG maximum, PULONG minimum, PULONG current)
 {
-    ULONG max = TIMER_RESOLUTION_COARSEST, min = TIMER_RESOLUTION_FINEST, cur = current_resolution();
+    ULONG max = TIMER_RESOLUTION_COARSEST, min = TIMER_RESOLUTION_FINEST, cur = ExTimerResolution;
     KiCopyToUser(maximum, &max, sizeof(max));
     KiCopyToUser(minimum, &min, sizeof(min));
     return KiCopyToUser(current, &cur, sizeof(cur));
@@ -216,7 +225,7 @@ NTSTATUS ExpSetTimerResolution(ULONG desired, BOOLEAN set, PULONG current)
     } else {
         process->TimerResolution = 0;
     }
-    *current = current_resolution();
+    *current = update_resolution();
     return STATUS_SUCCESS;
 }
 
@@ -227,7 +236,7 @@ NTSTATUS ExpSetTimerResolution(ULONG desired, BOOLEAN set, PULONG current)
  */
 ULONG NTAPI ExSetTimerResolution(ULONG desired, BOOLEAN set)
 {
-    ULONG before = current_resolution();
+    ULONG before = ExTimerResolution;
     ULONG64 s = KiAcquireDispatcherLock();
     BOOLEAN changed = FALSE;
     if (set) {
@@ -244,14 +253,31 @@ ULONG NTAPI ExSetTimerResolution(ULONG desired, BOOLEAN set)
         changed = TRUE;
     }
     KiReleaseDispatcherLock(s);
-    return changed ? current_resolution() : before;
+    return changed ? update_resolution() : before;
+}
+
+/*
+ * the switch of windows that makes the finest request count for the waits of
+ * every process. the kernel asks for a millisecond with it.
+ */
+void ExInitializeTimerResolution(void)
+{
+  ULONG type, global = 0, length = sizeof(global);
+  if (!NT_SUCCESS(CmQueryValue(
+        L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control"
+        L"\\Session Manager\\kernel",
+        L"GlobalTimerResolutionRequests", &type, &global, &length)) ||
+      !global)
+    return;
+  ExSetTimerResolution(TIMER_RESOLUTION_SESSION, TRUE);
+  KiGlobalTimerResolutionRequests = TRUE;
 }
 
 void NTAPI ExQueryTimerResolution(PULONG maximum, PULONG minimum, PULONG current)
 {
     *maximum = TIMER_RESOLUTION_COARSEST;
     *minimum = TIMER_RESOLUTION_FINEST;
-    *current = current_resolution();
+    *current = ExTimerResolution;
 }
 
 NTSTATUS NTAPI NtSetTimerResolution(ULONG desired, BOOLEAN set, PULONG current)

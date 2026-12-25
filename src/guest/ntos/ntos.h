@@ -2798,6 +2798,10 @@ PVOID PsWinCidTable(void);
 void PspClearWinCid(HANDLE id);
 BOOLEAN PsEnumWinCidTable(PVOID routine, PVOID context, PHANDLE found);
 void ExReleaseTimerResolution(PEPROCESS process);
+void ExInitializeTimerResolution(void);
+/* the finest resolution asked for, and whether it counts for every process. */
+extern ULONG ExTimerResolution;
+extern BOOLEAN KiGlobalTimerResolutionRequests;
 NTSTATUS ExpSetTimerResolution(ULONG desired, BOOLEAN set, PULONG current);
 /* ps/job.c: what a process's jobs impose on it. */
 ULONG PspJobForcedErrorMode(PEPROCESS process);

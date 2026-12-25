@@ -305,6 +305,8 @@ static void cancel_thread_timer(PKTHREAD thread)
 
 void KiInsertTimer(PKTIMER timer, ULONG64 due_interrupt_time);
 
+BOOLEAN KiGlobalTimerResolutionRequests;
+
 static ULONG64 wait_deadline(PKTHREAD thread, KPROCESSOR_MODE mode,
                              LONGLONG timeout)
 {
@@ -324,7 +326,9 @@ static ULONG64 wait_deadline(PKTHREAD thread, KPROCESSOR_MODE mode,
 
   /* Default waits end on a clock tick. With a finer resolution, round the
    * relative interval so work between waits does not cost another tick. */
-  ULONG res = ((PEPROCESS)thread->Process)->TimerResolution;
+  ULONG res = KiGlobalTimerResolutionRequests
+                ? ExTimerResolution
+                : ((PEPROCESS)thread->Process)->TimerResolution;
   if (!res || res == KI_CLOCK_TICK_HNS) {
     res = KI_CLOCK_TICK_HNS;
     due += start;

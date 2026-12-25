@@ -2477,6 +2477,7 @@ typedef enum _SYSTEM_INFORMATION_CLASS {
     SystemPageFileInformation = 18,
     SystemHandleInformation = 16,
     SystemFileCacheInformation = 21,
+    SystemTimeAdjustmentInformation = 28,
     SystemKernelDebuggerInformation = 35,
     SystemRangeStartInformation = 50,
     SystemNumaHighestNodeInformation = 55,

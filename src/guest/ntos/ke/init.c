@@ -492,6 +492,7 @@ static void KiPhase1Initialization(PVOID context)
     KdInitializeDataBlock();
     IoInitialize();
     CmInitSystem1();
+    ExInitializeTimerResolution();
     ExInitializeBootSharedData();
     ExInitializeTimeZone();
     IopStartCameras();
