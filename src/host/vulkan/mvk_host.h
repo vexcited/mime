@@ -279,7 +279,8 @@ void mvk_share_import_memory(MvkCall *call);
 void mvk_share_export_semaphore(MvkCall *call);
 void mvk_share_import_semaphore(MvkCall *call);
 void mvk_mirror_refresh(MvkConnection *c, VkSemaphore semaphore);
-void mvk_mirror_arm(MvkConnection *c, VkSemaphore semaphore, uint64_t value);
+void mvk_mirror_arm(MvkConnection *c, VkQueue queue, VkSemaphore semaphore,
+                    uint64_t value);
 /* stops watching a semaphore before it is destroyed, waiting out a watcher that may still read it. */
 void mvk_unwatch(MvkConnection *c, VkSemaphore semaphore);
 

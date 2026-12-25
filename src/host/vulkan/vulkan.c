@@ -3468,6 +3468,7 @@ static void mvk_mirror_signal(MvkConnection *c, VkSemaphore semaphore, uint64_t 
 
 static void arm_timeline_signals(
   MvkConnection *c,
+  VkQueue queue,
   const void *pnext,
   uint32_t count,
   const VkSemaphore *semaphores
@@ -3491,7 +3492,7 @@ static void arm_timeline_signals(
     : ts->signalSemaphoreValueCount;
   for (uint32_t i = 0; i < n; i++) {
     if (semaphores[i] && ts->pSignalSemaphoreValues[i])
-      mvk_mirror_arm(c, semaphores[i], ts->pSignalSemaphoreValues[i]);
+      mvk_mirror_arm(c, queue, semaphores[i], ts->pSignalSemaphoreValues[i]);
   }
 }
 
@@ -3511,14 +3512,15 @@ void mvk_submit_run(MvkConnection *c, const MvkSubmit *submit)
 
   for (uint32_t i = 0; i < submit->count; i++) {
     if (!second) {
-      arm_timeline_signals(c, infos[i].pNext, infos[i].signalSemaphoreCount,
+      arm_timeline_signals(c, submit->queue, infos[i].pNext,
+                           infos[i].signalSemaphoreCount,
                            infos[i].pSignalSemaphores);
       continue;
     }
     for (uint32_t j = 0; j < infos2[i].signalSemaphoreInfoCount; j++) {
       const VkSemaphoreSubmitInfo *si = &infos2[i].pSignalSemaphoreInfos[j];
       if (si->semaphore && si->value)
-        mvk_mirror_arm(c, si->semaphore, si->value);
+        mvk_mirror_arm(c, submit->queue, si->semaphore, si->value);
     }
   }
 }
@@ -3625,6 +3627,7 @@ static void queue_bind_sparse(MvkCall *call)
           for (uint32_t i = 0; i < count; i++) {
             arm_timeline_signals(
               call->conn,
+              queue,
               infos[i].pNext,
               infos[i].signalSemaphoreCount,
               infos[i].pSignalSemaphores
@@ -4530,6 +4533,7 @@ typedef struct MvkWatch {
   bool saturated;
   bool waiting;
   uint8_t extra_rounds;
+  VkQueue queue; /* that signals the value it waits for, when known. */
   bool brief;
   bool fast;
   bool hot;
@@ -4871,6 +4875,7 @@ void mvk_mirror_refresh(MvkConnection *c, VkSemaphore semaphore)
       if (c->watches[i].semaphore == semaphore && c->watches[i].slot >= 0) {
         mirror_set_observed(c, &c->watches[i], value);
         c->watches[i].target = UINT64_MAX;
+        c->watches[i].queue = VK_NULL_HANDLE;
         if (!c->watches[i].saturated)
           shared = true;
       }
@@ -4881,7 +4886,19 @@ void mvk_mirror_refresh(MvkConnection *c, VkSemaphore semaphore)
   pthread_mutex_unlock(&c->watch_lock);
 }
 
-void mvk_mirror_arm(MvkConnection *c, VkSemaphore semaphore, uint64_t value)
+/* A queue signals in order, so the watcher is back before a later one. */
+static bool wait_ends_before(const MvkConnection *c, VkQueue queue)
+{
+  for (uint32_t i = 0; c->watch_in_vk && i < c->watch_count; i++) {
+    const MvkWatch *w = &c->watches[i];
+    if (w->slot >= 0 && w->waiting && w->queue == queue && watch_active(w))
+      return true;
+  }
+  return false;
+}
+
+void mvk_mirror_arm(MvkConnection *c, VkQueue queue, VkSemaphore semaphore,
+                    uint64_t value)
 {
   if (!c->watching || !semaphore)
     return;
@@ -4896,6 +4913,10 @@ void mvk_mirror_arm(MvkConnection *c, VkSemaphore semaphore, uint64_t value)
         w->target = value;
         if (!was_active || !w->armed_at)
           w->armed_at = mime_now_ns();
+        if (!was_active)
+          w->queue = queue;
+        else if (w->queue != queue)
+          w->queue = VK_NULL_HANDLE;
         if (was_active) {
           w->extra_rounds = 4;
           w->polled_at = 0;
@@ -4908,7 +4929,7 @@ void mvk_mirror_arm(MvkConnection *c, VkSemaphore semaphore, uint64_t value)
       break;
     }
   }
-  if (need_wake)
+  if (need_wake && !wait_ends_before(c, queue))
     wake_watcher_locked(c);
   pthread_mutex_unlock(&c->watch_lock);
 }
