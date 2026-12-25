@@ -643,6 +643,7 @@ typedef struct MimeBootInfo {
     uint32_t cpu_node_count;
     uint8_t cpu_package[64];
     uint8_t cpu_node[64];
+    uint8_t cpu_rank[64]; /* how high its core boosts beside the others, 0 when unknown. */
     uint64_t physmap_base;
     uint64_t low_base_phys;
     uint64_t low_base_size;

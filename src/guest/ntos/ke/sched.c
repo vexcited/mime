@@ -198,6 +198,10 @@ static ULONG64 g_busy = 1, g_asked, g_next;
 static ULONG64 g_core[MAXIMUM_PROCESSORS]; /* the other processors of its core. */
 static UCHAR g_class[MAXIMUM_PROCESSORS];  /* its EfficiencyClass, higher for a faster one. */
 static UCHAR g_fastest_class;              /* 0 when all are alike. */
+static UCHAR g_rank[MAXIMUM_PROCESSORS];   /* its cpu_rank, higher for one that boosts higher. */
+static ULONG64 g_slower[MAXIMUM_PROCESSORS]; /* those of its class that boost clearly lower. */
+static BOOLEAN g_ranked;                   /* g_slower names any. */
+static ULONG64 g_heavy;                    /* runs a heavy thread, see is_heavy. */
 static ULONG g_core_count;                 /* the processors g_core was worked out for. */
 static PKTHREAD g_ran[MAXIMUM_PROCESSORS]; /* the last thread but the idle one. */
 static ULONG64 g_kept[MAXIMUM_PROCESSORS]; /* the counter when it got its NextThread. */
@@ -261,6 +265,12 @@ void KiInterruptThread(PKTHREAD thread)
         KiSendIpi(thread->Processor);
 }
 
+/* a twentieth faster makes up for the caches a thread leaves behind. */
+static BOOLEAN clearly_faster(ULONG a, ULONG b)
+{
+  return g_class[a] == g_class[b] && g_rank[a] * 20 > g_rank[b] * 21;
+}
+
 static void find_cores(void)
 {
   ULONG bits = KiProcessorSmtBits(), count = KeNumberProcessors;
@@ -279,7 +289,59 @@ static void find_cores(void)
     if (g_class[i] > g_fastest_class)
       g_fastest_class = g_class[i];
   }
+
+  for (ULONG i = 0; i < count && i < RTL_NUMBER_OF(HalBootInfo->cpu_rank); i++)
+    g_rank[i] = HalBootInfo->cpu_rank[i];
+  g_ranked = FALSE;
+  for (ULONG i = 0; i < count; i++) {
+    g_slower[i] = 0;
+    for (ULONG k = 0; k < count; k++)
+      if (clearly_faster(i, k))
+        g_slower[i] |= 1ull << k;
+    if (g_slower[i])
+      g_ranked = TRUE;
+  }
   g_core_count = count;
+}
+
+/*
+ * how busy the thread was over the last tens of milliseconds. a new one
+ * counts as busy until it shows otherwise.
+ */
+#define KI_LOAD_WINDOW_HNS 320000
+
+static void measure_load(PKTHREAD thread)
+{
+  PETHREAD t = CONTAINING_RECORD(thread, ETHREAD, Tcb);
+  ULONG64 now = HalReadCounter(), cycles = thread->CycleTime;
+  if (thread->State == Running)
+    cycles += now - KiProcessorBlock[thread->Processor]->StartCycles;
+  if (!t->LoadCounter) {
+    t->Load = 1024;
+    t->LoadCounter = now;
+    t->LoadCycles = cycles;
+    return;
+  }
+
+  ULONG64 passed = now - t->LoadCounter;
+  ULONG64 window = HalHnsToCounter(KI_LOAD_WINDOW_HNS);
+  if (passed < window / 8)
+    return;
+  LONG64 load = (LONG64)(((cycles - t->LoadCycles) << 10) / passed);
+  LONG64 weight = passed < window ? (LONG64)((passed << 10) / window) : 1024;
+  t->Load = (ULONG)(t->Load + (load - (LONG64)t->Load) * weight / 1024);
+  t->LoadCounter = now;
+  t->LoadCycles = cycles;
+}
+
+/* a thread that wants most of a processor and is not background work. */
+#define KI_HEAVY_LOAD 600
+#define KI_PULL_PRIORITY 5
+
+static BOOLEAN is_heavy(PKTHREAD thread)
+{
+  return thread->Priority >= KI_PULL_PRIORITY &&
+         CONTAINING_RECORD(thread, ETHREAD, Tcb)->Load >= KI_HEAVY_LOAD;
 }
 
 /* no other processor of its core runs a thread or is about to. */
@@ -292,11 +354,11 @@ static BOOLEAN core_free(ULONG i)
  * the processor that should run a thread just made ready: an idle one first, else the one running the lowest
  * priority below the thread's. none leaves it queued.
  *
- * a thread gets a whole core before it shares one, and a fast core before a slow one. then the processor it left a
- * moment ago comes first, whose caches still hold its data, then this one, which needs no waking, then those still
- * watching their flags, see KiIdleWait, the longest idle of them first, as the others may get their thread back
- * soon. then the halted ones, the last to halt first, as the others sleep deeper. the processor the thread last
- * ran on wins a tie. only the processors of the thread's affinity count.
+ * a thread gets a whole core before it shares one, and a fast core before a slow one. a heavy one takes the core that
+ * boosts highest. then the processor it left a moment ago comes first, whose caches still hold its data, then this
+ * one, which needs no waking, then those still watching their flags, see KiIdleWait, the longest idle of them first,
+ * as the others may get their thread back soon. then the halted ones, the last to halt first, as the others sleep
+ * deeper. the processor the thread last ran on wins a tie. only the processors of the thread's affinity count.
  */
 static PKPRCB pick_processor(PKTHREAD thread)
 {
@@ -307,10 +369,14 @@ static PKPRCB pick_processor(PKTHREAD thread)
   ULONG64 allowed = thread->Affinity & KiAllProcessors() & ~g_asked;
   PKPRCB found = nullptr;
   int best = -1;
+  measure_load(thread);
+  BOOLEAN heavy = is_heavy(thread);
   for (ULONG64 m = allowed & ~g_busy; m; m &= m - 1) {
     ULONG i = (ULONG)__builtin_ctzll(m);
     PKPRCB p = KiProcessorBlock[i];
-    int rank = (core_free(i) ? 1 << 20 : 0) + (g_class[i] << 8);
+    int rank = (core_free(i) ? 1 << 24 : 0) + (g_class[i] << 16);
+    if (heavy)
+      rank += g_rank[i] << 8;
     if (g_ran[i] == thread && p->IdleState != KI_IDLE_HALTED)
       rank += 8;
     else if (i == self)
@@ -345,21 +411,31 @@ static PKPRCB pick_processor(PKTHREAD thread)
   return found;
 }
 
-/* an idle processor of a faster class with its whole core free, for a thread that runs on this one. */
+/*
+ * an idle processor with its whole core free, for a thread that runs on this
+ * one: of a faster class, or one that boosts higher when the thread is heavy.
+ */
 static PKPRCB faster_idle(PKPRCB prcb, PKTHREAD thread)
 {
-  UCHAR own = g_class[prcb->Number];
-  if (own >= g_fastest_class)
+  ULONG self = prcb->Number;
+  UCHAR own = g_class[self];
+  BOOLEAN heavy = g_ranked && is_heavy(thread);
+  if (own >= g_fastest_class && !heavy)
     return nullptr;
 
   PKPRCB best = nullptr;
   for (ULONG64 m = thread->Affinity & KiAllProcessors() & ~g_asked & ~g_busy;
        m; m &= m - 1) {
     ULONG i = (ULONG)__builtin_ctzll(m);
-    if (g_class[i] <= own || !core_free(i))
+    if (!core_free(i) ||
+        (g_class[i] <= own && !(heavy && g_slower[i] >> self & 1)))
       continue;
-    if (!best || KiProcessorBlock[i]->IdleState == KI_IDLE_POLLING)
-      best = KiProcessorBlock[i];
+    PKPRCB p = KiProcessorBlock[i];
+    int gain = best ? (g_class[i] - g_class[best->Number]) * 256 +
+                        (heavy ? g_rank[i] - g_rank[best->Number] : 0)
+                    : 1;
+    if (gain > 0 || (!gain && p->IdleState == KI_IDLE_POLLING))
+      best = p;
   }
   return best;
 }
@@ -367,33 +443,43 @@ static PKPRCB faster_idle(PKPRCB prcb, PKTHREAD thread)
 /* dispatcher lock held. a thread left on a slow processor at a clock tick moves once a fast one is free. */
 BOOLEAN KiFasterProcessorIdle(PKPRCB prcb)
 {
+  measure_load(prcb->CurrentThread);
+  if (is_heavy(prcb->CurrentThread))
+    g_heavy |= 1ull << prcb->Number;
   return faster_idle(prcb, prcb->CurrentThread) != nullptr;
 }
 
 /*
  * a fast processor with nothing to do asks a slow one for its thread: the one of the highest priority that has run
- * for a while already, since a move costs it its caches. threads of background priority stay where they are.
- * interrupts off, no lock held.
+ * for a while already, since a move costs it its caches. threads of background priority stay where they are, and
+ * among processors of one class, where the gain is smaller, so do those that are not heavy. interrupts off, no lock
+ * held.
  */
 #define KI_PULL_AGE_HNS 1000
-#define KI_PULL_PRIORITY 5
+#define KI_PULL_HEAVY_AGE_HNS 10000
 
 void KiPullFromSlower(PKPRCB prcb)
 {
   UCHAR own = g_class[prcb->Number];
-  if (!own || own < g_fastest_class || !core_free(prcb->Number))
+  BOOLEAN fastest = own && own == g_fastest_class;
+  ULONG64 slower = g_slower[prcb->Number];
+  if ((!fastest && !(g_heavy & slower)) || !core_free(prcb->Number))
     return;
 
   PKPRCB from = nullptr;
   int best = KI_PULL_PRIORITY - 1;
   ULONG64 s = KiAcquireDispatcherLock();
   ULONG64 now = HalReadCounter(), age = HalHnsToCounter(KI_PULL_AGE_HNS);
+  ULONG64 heavy_age = HalHnsToCounter(KI_PULL_HEAVY_AGE_HNS);
   for (ULONG64 m = g_busy & ~g_asked; m; m &= m - 1) {
     ULONG i = (ULONG)__builtin_ctzll(m);
     PKPRCB p = KiProcessorBlock[i];
     PKTHREAD cur = p->CurrentThread;
-    if (g_class[i] >= own || cur->Priority <= best ||
-        !(cur->Affinity >> prcb->Number & 1) || now - p->StartCycles < age)
+    BOOLEAN lower = g_class[i] < own;
+    if (!((fastest && lower) || (g_heavy & slower) >> i & 1) ||
+        cur->Priority <= best ||
+        !(cur->Affinity >> prcb->Number & 1) ||
+        now - p->StartCycles < (lower ? age : heavy_age))
       continue;
     from = p;
     best = cur->Priority;
@@ -681,6 +767,8 @@ static void switch_to_thread(PKPRCB prcb, PKTHREAD next)
     }
     next->State = Running;
     next->Processor = (UCHAR)prcb->Number;
+    g_heavy = (g_heavy & ~bit) |
+              (next != prcb->IdleThread && is_heavy(next) ? bit : 0);
     next->Quantum = KI_DEFAULT_QUANTUM_HNS;
     prcb->CurrentThread = next;
 #ifdef __x86_64__

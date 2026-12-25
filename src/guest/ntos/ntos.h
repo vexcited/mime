@@ -2590,6 +2590,8 @@ typedef struct _ETHREAD {
     const GUID *ActivityId;        /* IoSetActivityIdThread's, the caller's memory. */
     BOOLEAN BreakOnTermination;
     UNICODE_STRING ThreadName;
+    ULONG Load; /* the share of a processor it took lately, of 1024. */
+    ULONG64 LoadCounter, LoadCycles; /* the counter and its CycleTime when that was measured. */
 } ETHREAD;
 MIME_STATIC_ASSERT(offsetof(ETHREAD, CreateTime) == 0x4c0, "CreateTime");
 MIME_STATIC_ASSERT(offsetof(ETHREAD, ExitTime) == 0x4c8, "ExitTime");

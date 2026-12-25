@@ -1409,6 +1409,51 @@ static void host_cpuid_pinned(uint32_t host_cpu, uint32_t leaf,
     sched_setaffinity(0, sizeof(prev), &prev);
 }
 
+/*
+ * How high the core boosts beside the others. The firmware ranks them, as no
+ * two cores of a chip are equally good.
+ */
+static uint32_t read_cpu_rank(uint32_t host_cpu)
+{
+  char path[96];
+  snprintf(path, sizeof(path),
+           "/sys/devices/system/cpu/cpu%u/acpi_cppc/highest_perf", host_cpu);
+  FILE *f = fopen(path, "re");
+  if (!f)
+    return 0;
+  uint32_t rank = 0;
+  if (fscanf(f, "%u", &rank) != 1)
+    rank = 0;
+  fclose(f);
+  return rank;
+}
+
+static bool vcpus_pinned(const MimeVm *vm)
+{
+  const char *pin = getenv("MIME_PIN_VCPUS");
+  if (pin && (pin[0] == '0' || pin[0] == '1'))
+    return pin[0] == '1';
+  long online = sysconf(_SC_NPROCESSORS_ONLN);
+  return g_intel_hybrid || g_amd_pin_needed ||
+         (online > 0 && vm->vcpu_count <= (uint32_t)online);
+}
+
+static void fill_cpu_ranks(MimeVm *vm)
+{
+  if (!vcpus_pinned(vm))
+    return;
+
+  uint32_t rank[64] = {}, best = 0;
+  for (uint32_t i = 0; i < vm->vcpu_count && i < 64u; i++) {
+    rank[i] = read_cpu_rank(vm->vcpus[i].host_cpu);
+    if (rank[i] > best)
+      best = rank[i];
+  }
+  for (uint32_t i = 0; i < 64u; i++)
+    vm->boot->cpu_rank[i] =
+      (uint8_t)(best > 255u ? (uint64_t)rank[i] * 255u / best : rank[i]);
+}
+
 static uint32_t g_amd_ccx_shift;
 
 static void compute_guest_topology(MimeVm *vm)
@@ -3403,6 +3448,7 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size,
       vm->boot->cpu_package[i] = (uint8_t)vm->vcpus[i].package_id;
       vm->boot->cpu_node[i] = (uint8_t)vm->vcpus[i].node_id;
     }
+    fill_cpu_ranks(vm);
     if (vm->hv_vbs_active) {
       vm->boot->host_virt_caps = vm->hv_host_virt_caps;
     }
@@ -6651,13 +6697,7 @@ static void *vcpu_main(void *arg)
     MimeVcpu *vcpu = arg;
     MimeVm *vm = vcpu->vm;
     mime_set_thread_name("mime-vcpu");
-    long online = sysconf(_SC_NPROCESSORS_ONLN);
-    const char *pin_env = getenv("MIME_PIN_VCPUS");
-    bool pin_off = pin_env && pin_env[0] == '0';
-    if (!pin_off &&
-        ((pin_env && pin_env[0] == '1') || g_intel_hybrid || g_amd_pin_needed ||
-         (online > 0 && vm->vcpu_count <= (uint32_t)online)) &&
-        vcpu->host_cpu < (uint32_t)CPU_SETSIZE) {
+    if (vcpus_pinned(vm) && vcpu->host_cpu < (uint32_t)CPU_SETSIZE) {
         cpu_set_t pin;
         CPU_ZERO(&pin);
         CPU_SET((int)vcpu->host_cpu, &pin);
