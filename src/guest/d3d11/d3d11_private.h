@@ -347,50 +347,61 @@ void D3dHeapWriteBuffer(D3dDevice *device, UINT index, VkBuffer buffer, VkDevice
 void D3dHeapWriteStorageBuffer(D3dDevice *device, UINT index, VkBuffer buffer, VkDeviceSize offset,
                                VkDeviceSize range);
 
+/* made on a cache line of its own, for draws read only the first two of it. */
 struct D3dResource {
-    ID3D11Resource *iface; /* a buffer or texture interface. */
-    IDXGIResource1 dxgi;
-    IDXGISurface2 surface;
-    D3dChild child;
-    D3D11_RESOURCE_DIMENSION dimension;
-    D3D11_USAGE usage;
-    UINT bind, cpu_access, misc;
-    /* the video processor samples the image though the program did not bind it for shaders. */
-    BOOL video_sampled;
-    UINT eviction_priority;
     /* the submission after which the gpu no longer reads or writes it. */
     UINT64 last_use;
-    /* the stages the immediate context has reads of it noted for, while its hazard_epoch is this one. */
+    /*
+     * the stages the immediate context has reads of it noted for, while its
+     * hazard_epoch is this one. before the gpu's first write nothing waits for
+     * its bytes, so these are then the only note of what read it.
+     */
     UINT64 read_epoch;
     VkPipelineStageFlags2 read_stages;
     /* unique monotonic id, so context hazard tables never hold dangling pointers. */
     UINT64 id;
-    /* the last recording command list to note its use, so each list notes it once. */
-    UINT64 list_mark;
+    D3D11_RESOURCE_DIMENSION dimension;
+    D3D11_USAGE usage;
+    UINT misc;
+    /* the gpu wrote it for the immediate context, or another device may. */
+    BOOL written;
+    UINT bind;
     /* buffer bytes live in a buffer block. */
     struct {
-        UINT size, stride;
-        D3dAllocation alloc;
+        UINT size;
+        /* changes with each rename, so contexts rebind. */
+        UINT version;
         VkBuffer buffer;
         VkDeviceSize offset;
         BYTE *mapped;
-        /* what the cpu wrote, from the first update of a part on. */
-        BYTE *shadow;
-        /* a copy may have changed the bytes since the cpu wrote them. */
-        BOOL gpu_written;
-        /* changes with each rename, so contexts rebind. */
-        UINT version;
-        /* a binding table named it. */
-        BOOL in_table;
-        /* where the last command list to give it new bytes keeps them. */
-        UINT list_range;
-        /* where renames take ranges from, once there was one. */
-        D3dSpares *spares;
         /* uniform buffer descriptor of the whole current range, made on first bind. */
         UINT cbv;
+        /* a binding table named it. */
+        BOOL in_table;
+        /* where renames take ranges from, once there was one. */
+        D3dSpares *spares;
+        D3dAllocation alloc;
+        /* what the cpu wrote, from the first update of a part on. */
+        BYTE *shadow;
+        UINT stride;
+        /* a copy may have changed the bytes since the cpu wrote them. */
+        BOOL gpu_written;
+        /* where the last command list to give it new bytes keeps them. */
+        UINT list_range;
         /* stream output targets keep their written byte count here, after the data. */
         VkDeviceSize so_counter;
     } buf;
+    ID3D11Resource *iface; /* a buffer or texture interface. */
+    IDXGIResource1 dxgi;
+    IDXGISurface2 surface;
+    D3dChild child;
+    void *memory; /* the heap block it is in. */
+    UINT cpu_access;
+    /* the video processor samples the image though the program did not bind it for shaders. */
+    BOOL video_sampled;
+    UINT eviction_priority;
+    /* the last recording command list to note its use, so each list notes it once. */
+    UINT64 list_mark;
     struct {
         DXGI_FORMAT format;
         const D3dFormat *fmt;

@@ -65,7 +65,7 @@ static void destroy(D3dResource *r)
         HeapFree(GetProcessHeap(), 0, r->tex.sub_offset);
     }
     D3dChildRelease(&r->child);
-    HeapFree(GetProcessHeap(), 0, r);
+    HeapFree(GetProcessHeap(), 0, r->memory);
     if (swapchain)
         D3dSwapChainInternalRelease(swapchain);
 }
@@ -579,9 +579,12 @@ static volatile LONG64 g_resource_ids;
 
 static D3dResource *new_resource(D3dDevice *device, D3D11_RESOURCE_DIMENSION dimension)
 {
-    D3dResource *r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*r));
-    if (!r)
+    void *memory = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                             sizeof(D3dResource) + 63);
+    if (!memory)
         return nullptr;
+    D3dResource *r = (D3dResource *)D3D_ALIGN((ULONG_PTR)memory, 64);
+    r->memory = memory;
     D3dChildInit(&r->child, device);
     r->id = (UINT64)InterlockedIncrement64(&g_resource_ids);
     r->dimension = dimension;
@@ -1148,6 +1151,7 @@ static HRESULT create_texture(D3dDevice *device, D3D11_RESOURCE_DIMENSION dimens
     r->bind = bind;
     r->cpu_access = cpu;
     r->misc = misc;
+    r->written = import || (misc & D3D_SHARE_MISC);
     r->tex.format = format;
     r->tex.fmt = f;
     r->tex.width = width;

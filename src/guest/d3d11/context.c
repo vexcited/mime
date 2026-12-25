@@ -491,7 +491,7 @@ static VkAccessFlags2 stage_access(VkPipelineStageFlags2 stages)
 static void check_read_hazard(D3dContext *c, const D3dResource *r, VkPipelineStageFlags2 dst_stage,
                               VkPipelineStageFlags2 *src_s, VkAccessFlags2 *src_a, VkPipelineStageFlags2 *dst_s)
 {
-    if (!r || !c->hazard_count)
+    if (!r || !r->written || !c->hazard_count)
         return;
     if (r->read_epoch == c->hazard_epoch && (r->read_stages & dst_stage) == dst_stage)
         return;
@@ -506,8 +506,15 @@ static void check_read_hazard(D3dContext *c, const D3dResource *r, VkPipelineSta
 static void check_write_hazard(D3dContext *c, const D3dResource *r, UINT sub, VkPipelineStageFlags2 dst_stage,
                                VkPipelineStageFlags2 *src_s, VkAccessFlags2 *src_a, VkPipelineStageFlags2 *dst_s)
 {
-    if (!r || !c->hazard_count)
+    if (!r)
         return;
+    if (!r->written) {
+        if (r->read_stages) {
+            *src_s |= r->read_stages;
+            *dst_s |= dst_stage;
+        }
+        return;
+    }
     struct D3dHazardEntry *e = hazard_find(c, r->id);
     if (!e)
         return;
@@ -548,8 +555,11 @@ static void mark_read(D3dContext *c, D3dResource *r, VkPipelineStageFlags2 stage
 {
     if (!r || c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE)
         return;
-    if (r->usage == D3D11_USAGE_IMMUTABLE)
+    if (!r->written) {
+        if ((r->read_stages & stage) != stage)
+            r->read_stages |= stage;
         return;
+    }
     UINT64 serial = c->child.device->next_serial;
     if (serial != c->hazard_serial) {
       c->hazard_serial = serial;
@@ -573,11 +583,12 @@ static void mark_read(D3dContext *c, D3dResource *r, VkPipelineStageFlags2 stage
     }
 }
 
-static void mark_write(D3dContext *c, const D3dResource *r, UINT sub, VkPipelineStageFlags2 stage,
+static void mark_write(D3dContext *c, D3dResource *r, UINT sub, VkPipelineStageFlags2 stage,
                        VkAccessFlags2 access)
 {
     if (!r || c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE)
         return;
+    r->written = TRUE;
     struct D3dHazardEntry *e = hazard_get(c, r->id);
     if (!e)
         return;
@@ -2844,7 +2855,7 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
         end_rendering(c);
     if (!c->rendering && c->pending_clear_count)
         flush_other_clears(c);
-    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE && c->hazard_count &&
+    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE &&
         (!c->draw_hazards_clean || indirect) &&
         (!c->rendering || c->hazard_write_count)) {
         VkPipelineStageFlags2 src_s = 0, dst_s = 0;
@@ -3143,7 +3154,7 @@ static BOOL prepare_dispatch(D3dContext *c, D3dResource *indirect)
     VkCommandBuffer cmd = D3dContextCommands(c, TRUE);
     if (!cmd)
         return FALSE;
-    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE && c->hazard_count) {
+    if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
         VkPipelineStageFlags2 src_s = 0, dst_s = 0;
         VkAccessFlags2 src_a = 0;
         if (indirect)
