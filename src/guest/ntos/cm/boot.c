@@ -6020,6 +6020,17 @@ void CmpSpecialize(void)
     }
     if (!g_have_nv) {
       delete_key_tree(SERVICES L"nvlddmkm");
+      delete_key_tree(
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore");
+    }
+    else {
+      ExAcquireFastMutex(&CmpLock);
+      set_sz(SERVICES L"nvlddmkm\\NGXCore", L"NGXPath", REG_SZ,
+             L"C:\\Windows\\System32");
+      set_sz(
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore",
+        L"FullPath", REG_SZ, L"C:\\Windows\\System32");
+      CmpUnlock();
     }
     if (!g_have_amd) {
       delete_key_tree(SERVICES L"amdkmdag");

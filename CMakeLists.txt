@@ -821,7 +821,7 @@ set(MIME_DUAL_ENTRY_X64
     msctf.dll msdmo.dll msg711.acm msgsm32.acm msi.dll msiexec.exe
     msmpeg2vdec.dll mstask.dll msvfw32.dll mswsock.dll msxml3.dll msxml6.dll
     ndfapi.dll net.exe netprofmsvc.dll netsh.exe newdev.dll ngcsvc.dll
-    notepad.exe nsisvc.dll ntdsapi.dll nvapi64.dll odbc32.dll odbccp32.dll
+    notepad.exe nsisvc.dll ntdsapi.dll nvapi64.dll nvngx.dll odbc32.dll odbccp32.dll
     onecorecommonproxystub.dll opengl32.dll openwith.exe optionalfeatures.exe
     prntvpt.dll qmgr.dll query.dll qwave.dll rasapi32.dll reg.exe regsvr32.exe
     resutils.dll riched32.dll rpcepmap.dll rpcss.dll rundll32.exe runonce.exe
@@ -1642,6 +1642,9 @@ foreach(arch IN LISTS MIME_USER_ARCHS)
     mime_dll(nvapi64 ${arch} BASE 0x7FEA00000000 SOURCES src/guest/nvapi/main.c
         OBJECTS ${arch}-chkstk IMPORTS ntdll kernel32
         DEF ${CMAKE_SOURCE_DIR}/src/guest/nvapi/nvapi64.def NOIMPLIB)
+    mime_dll(nvngx ${arch} BASE 0x7FE750000000 SOURCES src/guest/nvngx/main.c
+        OBJECTS ${arch}-chkstk IMPORTS ntdll kernel32
+        DEF ${CMAKE_SOURCE_DIR}/src/guest/nvngx/nvngx.def NOIMPLIB)
 endforeach()
 
 if(MIME_GUEST_ARCH STREQUAL "x64")

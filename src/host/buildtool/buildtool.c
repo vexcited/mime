@@ -492,6 +492,7 @@ static uint32_t rom_hardware(const char *path) {
     {"igvk32.json", MIME_GPU_INTEL},
     {"nvapi64.dll", MIME_GPU_NVIDIA},
     {"nvapi.dll", MIME_GPU_NVIDIA},
+    {"nvngx.dll", MIME_GPU_NVIDIA},
     {"nv-vk64.json", MIME_GPU_NVIDIA},
     {"nv-vk32.json", MIME_GPU_NVIDIA},
   };
