@@ -1782,14 +1782,14 @@ static NTSTATUS deliver(ALPC_PORT *port, ALPC_MESSAGE *m, ULONG id,
     valid |= ATTR_VIEW;
   }
 
-  if (NT_SUCCESS(status) && (enabled & ATTR_CONTEXT) &&
-      (m->Type & 0xFF) != LPC_CONNECTION_REQUEST) {
+  if (NT_SUCCESS(status) && (enabled & ATTR_CONTEXT)) {
     ALPC_CONTEXT_ATTRIBUTE ca = {
       m->PortContext, m->MessageContext, m->Sequence, id, callback, 0,
     };
     status = write_attribute(attributes, allocated, ATTR_CONTEXT, wow, &ca,
                              sizeof(ca), g_context_fields);
-    valid |= ATTR_CONTEXT;
+    if ((m->Type & 0xFF) != LPC_CONNECTION_REQUEST)
+      valid |= ATTR_CONTEXT;
   }
 
   if (NT_SUCCESS(status) && (enabled & ATTR_HANDLE) && m->Object) {
