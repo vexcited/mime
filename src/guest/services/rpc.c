@@ -1252,11 +1252,8 @@ typedef struct SC_RPC_LOCK_OBJ {
 
 typedef struct SC_RPC_NOTIFY_OBJ {
   DWORD Magic;
-  DWORD Pid;
-  UINT64 HandleId;
-  DWORD Mask;
+  NOTIFY Watch;
   ULONGLONG ThreadId;
-  BOOL Cancelled;
   LONG Refs;
 } SC_RPC_NOTIFY_OBJ;
 
@@ -1483,6 +1480,7 @@ static void notify_obj_release(SC_RPC_NOTIFY_OBJ *n)
 {
   if (InterlockedDecrement(&n->Refs) == 0) {
     n->Magic = 0;
+    SvcFree(n->Watch.Names);
     SvcFree(n);
   }
 }
@@ -1494,8 +1492,7 @@ static void WINAPI notify_obj_rundown(void *ctx)
     return;
   }
   EnterCriticalSection(&g_lock);
-  n->Cancelled = TRUE;
-  WakeAllConditionVariable(&g_changed);
+  NotifyCancelRpc(&n->Watch);
   LeaveCriticalSection(&g_lock);
   notify_obj_release(n);
 }
@@ -2054,22 +2051,17 @@ static void hook_notify_change(PRPC_MESSAGE m, NDR_R *r, NDR_W *w)
     }
     else {
       n->Magic = SC_RPC_NOTIFY_MAGIC;
-      n->Pid = caller_pid();
-      n->HandleId = o->Id;
-      n->Mask = mask;
       n->ThreadId = thread_id;
       n->Refs = 1;
       out_ctx = NDRSContextUnmarshall2(
         m->Handle, nullptr, m->DataRepresentation, nullptr, 0
       );
-      if (out_ctx) {
+      error = out_ctx ? MainRpcNotify(caller_pid(), o->Id, mask, &n->Watch)
+                      : ERROR_NOT_ENOUGH_MEMORY;
+      if (!error)
         out_ctx->userContext = n;
-        error = ERROR_SUCCESS;
-      }
-      else {
+      else
         SvcFree(n);
-        error = ERROR_NOT_ENOUGH_MEMORY;
-      }
     }
   }
   ndr_w_bytes(w, &g_scm_process_guid, sizeof(g_scm_process_guid));
@@ -2088,74 +2080,40 @@ static void hook_get_notify_results(PRPC_MESSAGE m, NDR_R *r, NDR_W *w)
   }
   NDR_SCONTEXT sc =
     NDRSContextUnmarshall2(m->Handle, in_ctx, m->DataRepresentation, nullptr, 0);
-  SC_RPC_NOTIFY_OBJ *n = sc ? (SC_RPC_NOTIFY_OBJ *)sc->userContext : nullptr;
+  EnterCriticalSection(&g_lock);
+  SC_RPC_NOTIFY_OBJ *n = sc ? sc->userContext : nullptr;
   if (!n || n->Magic != SC_RPC_NOTIFY_MAGIC) {
+    LeaveCriticalSection(&g_lock);
     ndr_w_u32(w, 0);
     ndr_w_u32(w, ERROR_INVALID_HANDLE);
     return;
   }
   InterlockedIncrement(&n->Refs);
-  DWORD status_words[9] = {};
-  DWORD triggered = 0;
-  DWORD notify_status = ERROR_SUCCESS;
-  DWORD error = ERROR_SUCCESS;
-  for (;;) {
-    if (n->Cancelled || g_shutdown) {
-      notify_status = ERROR_REQUEST_ABORTED;
-      break;
-    }
-    SCM_WRITER req, rep;
-    SCM_READER rr;
-    request_with(&req, n->HandleId);
-    DWORD qerr = call(SCM_OP_QUERY_STATUS, &req, &rr, &rep);
-    if (!qerr) {
-      read_status(&rr, status_words, 9);
-      SvcFree(rep.Data);
-      DWORD state = status_words[1];
-      DWORD bit = (state >= 1 && state <= 7) ? (1u << (state - 1)) : 0;
-      if (bit && (n->Mask & bit)) {
-        triggered = bit;
-        break;
-      }
-    }
-    else {
-      SvcFree(rep.Data);
-      if (qerr != ERROR_INVALID_HANDLE) {
-        error = qerr;
-        break;
-      }
-    }
-    EnterCriticalSection(&g_lock);
-    if (!n->Cancelled && !g_shutdown) {
-      SleepConditionVariableCS(&g_changed, &g_lock, 1000);
-    }
-    LeaveCriticalSection(&g_lock);
-  }
-  ULONGLONG tid = n->ThreadId;
-  DWORD mask = n->Mask;
-  notify_obj_release(n);
-  if (error) {
-    ndr_w_u32(w, 0);
-    ndr_w_u32(w, error);
-    return;
-  }
+  NOTIFY *watch = &n->Watch;
+  while (!watch->Queued && !g_shutdown)
+    SleepConditionVariableCS(&g_changed, &g_lock, INFINITE);
+  if (!watch->Queued)
+    NotifyCancelRpc(watch);
+  LeaveCriticalSection(&g_lock);
+
   ndr_w_u32(w, 0x00020000u);
   ndr_w_u32(w, 1u);
   ndr_w_u32(w, 1u);
   ndr_w_u32(w, 2u);
   ndr_w_u32(w, 2u);
   ndr_w_u32(w, 0x00020004u);
-  ndr_w_u64(w, tid);
-  ndr_w_u32(w, mask);
+  ndr_w_u64(w, n->ThreadId);
+  ndr_w_u32(w, watch->Mask);
   ndr_w_bytes(w, nullptr, 32);
-  for (int i = 0; i < 9; i++) {
-    ndr_w_u32(w, status_words[i]);
-  }
-  ndr_w_u32(w, notify_status);
+  ndr_w_bytes(w, &watch->Process, sizeof(watch->Process));
+  ndr_w_u32(w, watch->Status);
   ndr_w_u32(w, 0);
-  ndr_w_u32(w, triggered);
-  ndr_w_u32(w, 0);
+  ndr_w_u32(w, watch->Triggered);
+  ndr_w_u32(w, watch->Names ? 0x00020008u : 0);
+  if (watch->Names)
+    ndr_w_wstr(w, watch->Names);
   ndr_w_u32(w, ERROR_SUCCESS);
+  notify_obj_release(n);
 }
 
 static void hook_close_notify(PRPC_MESSAGE m, NDR_R *r, NDR_W *w)
@@ -2169,17 +2127,16 @@ static void hook_close_notify(PRPC_MESSAGE m, NDR_R *r, NDR_W *w)
   }
   NDR_SCONTEXT sc =
     NDRSContextUnmarshall2(m->Handle, in_ctx, m->DataRepresentation, nullptr, 0);
-  SC_RPC_NOTIFY_OBJ *n = sc ? (SC_RPC_NOTIFY_OBJ *)sc->userContext : nullptr;
+  EnterCriticalSection(&g_lock);
+  SC_RPC_NOTIFY_OBJ *n = sc ? sc->userContext : nullptr;
   DWORD error = ERROR_INVALID_HANDLE;
   if (n && n->Magic == SC_RPC_NOTIFY_MAGIC) {
-    EnterCriticalSection(&g_lock);
-    n->Cancelled = TRUE;
-    WakeAllConditionVariable(&g_changed);
-    LeaveCriticalSection(&g_lock);
+    NotifyCancelRpc(&n->Watch);
     sc->userContext = nullptr;
     notify_obj_release(n);
     error = ERROR_SUCCESS;
   }
+  LeaveCriticalSection(&g_lock);
   ndr_w_ctx(w, m->Handle, sc, notify_obj_rundown);
   ndr_w_u32(w, 0);
   ndr_w_u32(w, error);

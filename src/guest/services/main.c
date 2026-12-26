@@ -135,6 +135,7 @@ static void handle_close_locked(CLIENT *cl, SCHANDLE *h)
         }
     }
     SERVICE *s = h->Service;
+    NotifyHandleClosed(h);
     SvcFree(h);
     if (s) {
         if (s->OpenHandles)
@@ -1069,25 +1070,39 @@ static DWORD op_set_status(CONN *c, SCM_READER *r)
     return RunSetStatus(id, c->Pid, &st);
 }
 
+static DWORD register_notify(CLIENT *cl, UINT64 id, UINT64 block, DWORD mask,
+                             DWORD version, NOTIFY *rpc)
+{
+  if (g_shutdown)
+    return ERROR_SHUTDOWN_IN_PROGRESS;
+  SCHANDLE *h = handle_any(cl, id);
+  if (!h)
+    return ERROR_INVALID_HANDLE;
+  DWORD access = h->Kind == SCH_SERVICE ? SERVICE_QUERY_STATUS
+                                       : SC_MANAGER_ENUMERATE_SERVICE;
+  if (!need(h, access))
+    return ERROR_ACCESS_DENIED;
+  return NotifyRegister(cl, h, block, mask, version, rpc);
+}
+
+DWORD MainRpcNotify(DWORD pid, UINT64 id, DWORD mask, NOTIFY *rpc)
+{
+  EnterCriticalSection(&g_lock);
+  CLIENT *cl = client_get(pid);
+  DWORD error = cl ? register_notify(cl, id, id, mask, 2, rpc)
+                   : ERROR_NOT_ENOUGH_MEMORY;
+  LeaveCriticalSection(&g_lock);
+  return error;
+}
+
 static DWORD op_notify(CLIENT *cl, SCM_READER *r)
 {
-    UINT64 id = ScmGetU64(r);
-    UINT64 block = ScmGetU64(r);
-    DWORD mask = ScmGetU32(r), version = ScmGetU32(r);
-    if (r->Failed)
-        return ERROR_INVALID_PARAMETER;
-    if (g_shutdown)
-        return ERROR_SHUTDOWN_IN_PROGRESS;
-    SCHANDLE *h = handle_any(cl, id);
-    if (!h)
-        return ERROR_INVALID_HANDLE;
-    if (h->Kind == SCH_SERVICE) {
-        if (!need(h, SERVICE_QUERY_STATUS))
-            return ERROR_ACCESS_DENIED;
-    } else if (!need(h, SC_MANAGER_ENUMERATE_SERVICE)) {
-        return ERROR_ACCESS_DENIED;
-    }
-    return NotifyRegister(cl, h, block, mask, version, nullptr);
+  UINT64 id = ScmGetU64(r);
+  UINT64 block = ScmGetU64(r);
+  DWORD mask = ScmGetU32(r), version = ScmGetU32(r);
+  if (r->Failed)
+    return ERROR_INVALID_PARAMETER;
+  return register_notify(cl, id, block, mask, version, nullptr);
 }
 
 static DWORD op_query_security(CONN *c, CLIENT *cl, SCM_READER *r, SCM_WRITER *w)

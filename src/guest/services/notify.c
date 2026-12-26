@@ -29,6 +29,10 @@ static void queue_completion(NOTIFY *n)
     if (n->Queued)
         return;
     n->Queued = TRUE;
+    if (!n->Client) {
+      WakeAllConditionVariable(&g_changed);
+      return;
+    }
     n->NextQueued = nullptr;
     if (g_queue_tail)
         g_queue_tail->NextQueued = n;
@@ -179,45 +183,64 @@ DWORD NotifyGetWnfName(SERVICE *s, DWORD level, WNF_STATE_NAME *out)
   return ERROR_SUCCESS;
 }
 
-/* completes at once when the service is already in a wanted state. */
-DWORD NotifyRegister(CLIENT *client, SCHANDLE *handle, UINT64 block, DWORD mask, DWORD version, DWORD *status_out)
+void NotifyCancelRpc(NOTIFY *n)
 {
-    (void)status_out;
-    SERVICE *s = handle->Kind == SCH_SERVICE ? handle->Service : nullptr;
-    if (s) {
-        if (s->Type & (SERVICE_KERNEL_DRIVER | SERVICE_FILE_SYSTEM_DRIVER | SERVICE_RECOGNIZER_DRIVER | SERVICE_ADAPTER))
-            return ERROR_INVALID_PARAMETER;
-        if (s->MarkedForDelete)
-            return ERROR_SERVICE_MARKED_FOR_DELETE;
-    }
-    if (!client->NotifyPipe)
-        return ERROR_NOT_FOUND;
-    NOTIFY *n = SvcAllocZero(sizeof(*n));
-    if (!n)
-        return ERROR_NOT_ENOUGH_MEMORY;
+  if (!n->Queued)
+    complete(n, ERROR_REQUEST_ABORTED, 0, nullptr, nullptr, 0);
+}
+
+void NotifyHandleClosed(SCHANDLE *h)
+{
+  NOTIFY *n = h->Service ? h->Service->Notify : g_manager_notifies;
+  while (n) {
+    NOTIFY *next = n->Next;
+    if (!n->Client && n->Block == h->Id)
+      NotifyCancelRpc(n);
+    n = next;
+  }
+}
+
+/* RPC keeps the completion in its context until the client collects it. */
+DWORD NotifyRegister(CLIENT *client, SCHANDLE *handle, UINT64 block,
+                     DWORD mask, DWORD version, NOTIFY *rpc)
+{
+  SERVICE *s = handle->Kind == SCH_SERVICE ? handle->Service : nullptr;
+  if (s) {
+    if (s->Type & (SERVICE_KERNEL_DRIVER | SERVICE_FILE_SYSTEM_DRIVER |
+                   SERVICE_RECOGNIZER_DRIVER | SERVICE_ADAPTER))
+      return ERROR_INVALID_PARAMETER;
+    if (s->MarkedForDelete)
+      return ERROR_SERVICE_MARKED_FOR_DELETE;
+  }
+  if (!rpc && !client->NotifyPipe)
+    return ERROR_NOT_FOUND;
+
+  NOTIFY *n = rpc ? rpc : SvcAllocZero(sizeof(*n));
+  if (!n)
+    return ERROR_NOT_ENOUGH_MEMORY;
+  n->Block = block;
+  n->Service = s;
+  n->Mask = mask;
+  n->Version = version;
+  n->Base = g_stamp;
+  NOTIFY **head = s ? &s->Notify : &g_manager_notifies;
+  n->Next = *head;
+  *head = n;
+  if (!rpc) {
     n->Client = client;
-    n->Block = block;
-    n->Service = s;
-    n->Mask = mask;
-    n->Version = version;
-    n->Base = g_stamp;
-    n->Next = s ? s->Notify : g_manager_notifies;
-    if (s)
-        s->Notify = n;
-    else
-        g_manager_notifies = n;
     n->NextOfClient = client->Notifies;
     client->Notifies = n;
-    if (s) {
-        DWORD state = s->Status.dwCurrentState;
-        SERVICE_STATUS_PROCESS p;
-        RunStatusSnapshot(s, &p);
-        state = p.dwCurrentState;
-        DWORD bit = state >= 1 && state <= 7 ? 1u << (state - 1) : 0;
-        if (mask & bit)
-            complete(n, ERROR_SUCCESS, bit, s, nullptr, 0);
-    }
-    return ERROR_SUCCESS;
+  }
+
+  if (s) {
+    SERVICE_STATUS_PROCESS p;
+    RunStatusSnapshot(s, &p);
+    DWORD state = p.dwCurrentState;
+    DWORD bit = state >= 1 && state <= 7 ? 1u << (state - 1) : 0;
+    if (mask & bit)
+      complete(n, ERROR_SUCCESS, bit, s, nullptr, 0);
+  }
+  return ERROR_SUCCESS;
 }
 
 void NotifyClientGone(CLIENT *client)

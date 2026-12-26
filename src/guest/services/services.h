@@ -378,7 +378,11 @@ void NotifyCreatedDeleted(const WCHAR *name, BOOL created);
 void NotifyServiceConfigChanged(SERVICE *s);
 void NotifyServiceFree(SERVICE *s);
 DWORD NotifyGetWnfName(SERVICE *s, DWORD level, WNF_STATE_NAME *out);
-DWORD NotifyRegister(CLIENT *client, SCHANDLE *handle, UINT64 block, DWORD mask, DWORD version, DWORD *status_out);
+DWORD NotifyRegister(CLIENT *client, SCHANDLE *handle, UINT64 block,
+                     DWORD mask, DWORD version, NOTIFY *rpc);
+DWORD MainRpcNotify(DWORD pid, UINT64 id, DWORD mask, NOTIFY *rpc);
+void NotifyCancelRpc(NOTIFY *n);
+void NotifyHandleClosed(SCHANDLE *h);
 void NotifyClientGone(CLIENT *client);
 DWORD NotifyAttach(CLIENT *client, HANDLE pipe);
 void NotifyFlush(CLIENT *client);
