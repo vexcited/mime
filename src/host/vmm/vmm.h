@@ -109,6 +109,11 @@ typedef struct MimeCtrlNode {
     uint8_t data[];
 } MimeCtrlNode;
 
+typedef struct MimeFsOldPath {
+  struct MimeFsOldPath *next;
+  char *path;
+} MimeFsOldPath;
+
 typedef struct MimeFsHandle {
     int fd;
     uint32_t volume;
@@ -117,6 +122,7 @@ typedef struct MimeFsHandle {
     bool is_link;
     bool delete_on_close;
     char *host_path;
+    MimeFsOldPath *old_paths; /* a request may still be reading these. */
     void *dir_entries; /* cached directory listing. */
     uint32_t dir_count;
     uint8_t frozen;        /* MIME_FS_TIME_* this handle no longer updates on its own. */
@@ -577,6 +583,8 @@ bool mime_fs_path_of_id(MimeVm *vm, uint32_t volume, const uint16_t *id, uint32_
 uint32_t mime_fs_guest_name(MimeVm *vm, uint32_t volume, const char *host, uint16_t *out, size_t capacity);
 bool mime_fs_find_entry(const char *dir, const char *leaf, char *found, size_t size);
 MimeFsHandle *mime_fs_handle(MimeVm *vm, uint64_t h);
+/* fs_lock held. */
+void mime_fs_handle_moved(MimeFsHandle *fh, const char *path);
 /* fsreparse.c, symbolic links and junctions. */
 int mime_fs_find_link(const char *path, size_t root_length, bool last_is_the_file, size_t *through);
 uint32_t mime_fs_guest_prefix(const uint16_t *path, uint32_t chars, int component);

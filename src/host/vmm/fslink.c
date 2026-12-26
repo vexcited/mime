@@ -594,10 +594,8 @@ uint64_t mime_fs_link(MimeVm *vm, MimeFsHandle *src, MimeFsHandle *dir, const ch
             pthread_mutex_lock(&vm->fs_lock);
             for (uint32_t i = 0; i < vm->fs_handle_slots; i++) {
                 MimeFsHandle *fh = *mime_fs_handle_slot(vm, i);
-                if (fh && fh->host_path && !strcmp(fh->host_path, twin)) {
-                    free(fh->host_path);
-                    fh->host_path = mime_xstrdup(target);
-                }
+                if (fh && fh->host_path && !strcmp(fh->host_path, twin))
+                    mime_fs_handle_moved(fh, target);
             }
             pthread_mutex_unlock(&vm->fs_lock);
         }
