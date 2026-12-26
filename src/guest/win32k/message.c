@@ -108,6 +108,7 @@ typedef struct SEND_OPTS {
     BOOLEAN Owned;          /* pool memory; ownership passes to the message when the sender stops waiting. */
     SENDASYNCPROC AsyncProc; /* called in the sender's thread without blocking the sender. */
     ULONG_PTR AsyncData;
+    BOOLEAN Queued;         /* the calling thread's own window gets the message from its queue too. */
     BOOLEAN TimedOut;
     BOOLEAN Aborted;        /* the window or its thread exited. */
     BOOLEAN Refused;        /* not sent because the receiving thread is hung. */
@@ -1707,6 +1708,11 @@ static LRESULT send_user(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, DWOR
             W32SetLastError(ERROR_INVALID_WINDOW_HANDLE);
             ok = FALSE;
         } else {
+            /*
+             * xxxSendMessageCallback of win32kfull queues a message with no callback and the data 1, whichever thread
+             * owns the window. CoreMessaging sends its wakes this way while it holds locks its procedure takes.
+             */
+            opts.Queued = type == MIME_MSGCALL_SENDCALLBACK && !opts.AsyncProc && opts.AsyncData == 1;
             r = send_one(w, msg, wparam, lparam, type, &opts, &ok);
         }
     }
