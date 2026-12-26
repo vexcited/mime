@@ -1016,6 +1016,8 @@ BOOL D3dRingAllocFar(D3dDevice *device, VkDeviceSize size, VkDeviceSize align,
                      D3dRingSlice *out);
 BOOL D3dRingAllocReserved(D3dDevice *device, VkDeviceSize reserved, VkDeviceSize used, VkDeviceSize align,
                           D3dRingSlice *out);
+/* sets the event once the gpu is past the serial, without waiting for it. */
+HRESULT D3dEventAtSerial(D3dDevice *device, UINT64 serial, HANDLE event);
 /* chunks owned by command lists, made like the ring's and returned to it when the list is done. */
 D3dRingChunk *D3dRingChunkNew(D3dDevice *device, VkDeviceSize size);
 BOOL D3dRingChunkAlloc(D3dRingChunk *chunk, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out);

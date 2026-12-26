@@ -1791,12 +1791,54 @@ static HRESULT STDMETHODCALLTYPE dxgi_reclaim_resources(IDXGIDevice4 *iface, UIN
     return S_OK;
 }
 
+typedef struct SerialEvent {
+  D3dDevice *device;
+  UINT64 serial;
+  HANDLE event;
+} SerialEvent;
+
+static void WINAPI serial_waiter(void *instance, void *context)
+{
+  SerialEvent *w = context;
+  CallbackMayRunLong(instance);
+  D3dWaitSerial(w->device, w->serial);
+  SetEvent(w->event);
+  CloseHandle(w->event);
+  device_release(&w->device->iface);
+  HeapFree(GetProcessHeap(), 0, w);
+}
+
+HRESULT D3dEventAtSerial(D3dDevice *device, UINT64 serial, HANDLE event)
+{
+  if (D3dCompleted(device) >= serial)
+    return SetEvent(event) ? S_OK : E_INVALIDARG;
+  SerialEvent *w = HeapAlloc(GetProcessHeap(), 0, sizeof(*w));
+  if (!w)
+    return E_OUTOFMEMORY;
+  *w = (SerialEvent){device, serial, nullptr};
+  /* the program may close its handle before the gpu is there. */
+  HANDLE self = GetCurrentProcess();
+  if (!DuplicateHandle(self, event, self, &w->event, EVENT_MODIFY_STATE, FALSE,
+                       0)) {
+    HeapFree(GetProcessHeap(), 0, w);
+    return E_INVALIDARG;
+  }
+  device_add_ref(&device->iface);
+  if (!TrySubmitThreadpoolCallback(serial_waiter, w, nullptr)) {
+    CloseHandle(w->event);
+    device_release(&device->iface);
+    HeapFree(GetProcessHeap(), 0, w);
+    return E_OUTOFMEMORY;
+  }
+  return S_OK;
+}
+
 static HRESULT STDMETHODCALLTYPE dxgi_enqueue_set_event(IDXGIDevice4 *iface, HANDLE event)
 {
     D3dDevice *device = dxgi_impl(iface);
+    D3D_SYNC(device->immediate);
     D3dContextFlush(device->immediate);
-    D3dWaitSerial(device, device->next_serial - 1);
-    return SetEvent(event) ? S_OK : E_INVALIDARG;
+    return D3dEventAtSerial(device, device->next_serial - 1, event);
 }
 
 /* what the device keeps for later goes back: empty blocks and the upload chunks the gpu is done with. */

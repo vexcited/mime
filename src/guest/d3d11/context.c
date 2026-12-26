@@ -3867,10 +3867,9 @@ static void STDMETHODCALLTYPE flush1(ID3D11DeviceContext4 *iface, D3D11_CONTEXT_
     D3D_SYNC(impl(iface));
     D3dContext *c = impl(iface);
     D3dContextFlush(c);
-    if (event) {
-        D3dWaitSerial(c->child.device, c->child.device->next_serial - 1);
-        SetEvent(event);
-    }
+    if (event)
+        D3dEventAtSerial(c->child.device, c->child.device->next_serial - 1,
+                         event);
 }
 
 static void STDMETHODCALLTYPE set_hardware_protection_state(ID3D11DeviceContext4 *iface, BOOL enable) {}
