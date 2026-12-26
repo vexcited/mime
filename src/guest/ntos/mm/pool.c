@@ -631,6 +631,9 @@ bad_header(PVOID p, const POOL_HEADER *h, PVOID caller)
   __builtin_unreachable();
 }
 
+static PVOID take_late_reuse(SIZE_T pages, BOOLEAN exec);
+static void free_big_now(PVOID address, SIZE_T pages);
+
 [[clang::always_inline]] static inline PVOID pool_alloc(SIZE_T size, ULONG tag,
                                                         BOOLEAN zero,
                                                         BOOLEAN paged,
@@ -646,21 +649,34 @@ bad_header(PVOID p, const POOL_HEADER *h, PVOID caller)
   int cls = exec ? -1 : class_for(total);
   if (cls < 0) {
     SIZE_T pages = BYTES_TO_PAGES(size);
-    ULONG64 attrs = exec ? MM_KERNEL_RWX : MM_KERNEL_RW;
-    PVOID va = MiAllocateSystemPages(pages, attrs, zero);
-    if (!va)
-      return nullptr;
+    PVOID va = !paged ? take_late_reuse(pages, exec) : nullptr;
+    BOOLEAN reused = va != nullptr;
+    if (reused) {
+      if (zero)
+        memset(va, 0, pages * PAGE_SIZE);
+    }
+    else {
+      ULONG64 attrs = exec ? MM_KERNEL_RWX : MM_KERNEL_RW;
+      va = MiAllocateSystemPages(pages, attrs, zero);
+      if (!va)
+        return nullptr;
+    }
     if (!big_insert(va, size, pages, tag, paged, TRUE, exec)) {
-      MiFreeSystemPages(va, pages);
+      if (reused)
+        free_big_now(va, pages);
+      else
+        MiFreeSystemPages(va, pages);
       return nullptr;
     }
-    for (SIZE_T i = 0; i < pages; i++) {
-      ULONG64 pte =
-        MiReadPte(MiKernelRoot(), (ULONG_PTR)va + (i << PAGE_SHIFT));
-      PMMPFN pfn =
-        (pte & MM_PTE_VALID) ? MiGetPfn(pte & MM_PTE_ADDR_MASK) : nullptr;
-      if (pfn)
-        pfn->Flags |= MM_PFN_POOL;
+    if (!reused) {
+      for (SIZE_T i = 0; i < pages; i++) {
+        ULONG64 pte =
+          MiReadPte(MiKernelRoot(), (ULONG_PTR)va + (i << PAGE_SHIFT));
+        PMMPFN pfn =
+          (pte & MM_PTE_VALID) ? MiGetPfn(pte & MM_PTE_ADDR_MASK) : nullptr;
+        if (pfn)
+          pfn->Flags |= MM_PFN_POOL;
+      }
     }
     count_alloc(tag, paged, pages * PAGE_SIZE);
     __atomic_fetch_add(&g_pool_bytes, pages * PAGE_SIZE, __ATOMIC_RELAXED);
@@ -717,6 +733,7 @@ static void free_big_now(PVOID address, SIZE_T pages)
  */
 #define POOL_LATE_BLOCK_PAGES 16u
 #define POOL_LATE_ENTRIES 256u
+#define POOL_LATE_SCAN 64u
 #define POOL_LATE_PAGES 16384u
 #define POOL_LATE_GRACE_HNS 2000000ull
 #define POOL_LATE_EXPIRE_HNS 50000000ull
@@ -726,6 +743,7 @@ typedef struct POOL_LATE_FREE {
   PVOID Address;
   SIZE_T Pages;
   ULONG64 FreedTimeHns;
+  BOOLEAN Exec;
 } POOL_LATE_FREE;
 
 static POOL_LATE_FREE *g_late_head;
@@ -733,6 +751,43 @@ static POOL_LATE_FREE *g_late_tail;
 static ULONG g_late_count;
 static SIZE_T g_late_pages;
 static volatile LONG g_late_lock;
+
+static PVOID take_late_reuse(SIZE_T pages, BOOLEAN exec)
+{
+  if (pages > POOL_LATE_BLOCK_PAGES ||
+      !__atomic_load_n(&g_late_count, __ATOMIC_ACQUIRE))
+    return nullptr;
+  ULONG64 now = KiQueryInterruptTime();
+  POOL_LATE_FREE *found = nullptr;
+  ULONG64 state = KiAcquireRawLock(&g_late_lock);
+  POOL_LATE_FREE *prev = nullptr;
+  POOL_LATE_FREE *cur = g_late_head;
+  for (ULONG n = 0; cur && n < POOL_LATE_SCAN; n++) {
+    ULONG64 age = now > cur->FreedTimeHns ? now - cur->FreedTimeHns : 0;
+    if (age < POOL_LATE_GRACE_HNS)
+      break;
+    if (cur->Pages == pages && cur->Exec == exec) {
+      if (prev)
+        prev->Next = cur->Next;
+      else
+        g_late_head = cur->Next;
+      if (g_late_tail == cur)
+        g_late_tail = prev;
+      g_late_count--;
+      g_late_pages -= cur->Pages;
+      found = cur;
+      break;
+    }
+    prev = cur;
+    cur = cur->Next;
+  }
+  KiReleaseRawLock(&g_late_lock, state);
+  if (!found)
+    return nullptr;
+  PVOID va = found->Address;
+  ExFreePool(found);
+  return va;
+}
 
 /* the oldest block, once its time has come or too much memory waits. */
 static POOL_LATE_FREE *take_late_free(void)
@@ -783,6 +838,7 @@ static BOOLEAN trim_late_free(void)
   late->Address = blk->Address;
   late->Pages = blk->Pages;
   late->FreedTimeHns = KiQueryInterruptTime();
+  late->Exec = blk->Exec;
   ULONG64 state = KiAcquireRawLock(&g_late_lock);
   if (g_late_tail)
     g_late_tail->Next = late;
@@ -791,9 +847,10 @@ static BOOLEAN trim_late_free(void)
   g_late_tail = late;
   g_late_count++;
   g_late_pages += late->Pages;
+  BOOLEAN over = g_late_count > POOL_LATE_ENTRIES ||
+                 g_late_pages > POOL_LATE_PAGES;
   KiReleaseRawLock(&g_late_lock, state);
-  /* two for the one that came, so that a queue that grew gets short again. */
-  if (trim_late_free())
+  if (over && trim_late_free())
     trim_late_free();
   return TRUE;
 }

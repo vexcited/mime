@@ -133,6 +133,8 @@ static void worker(PVOID context)
         ULONG serial = __atomic_load_n(&HalSharedPage->memory_serial, __ATOMIC_ACQUIRE);
         g_level = level;
         FsCacheAge(KeQueryInterruptTime());
+        MmTrimKernelStackCache();
+        MmTrimBigPoolCache();
 #ifdef __x86_64__
         MmReleaseSpans(TRUE);
 #endif
