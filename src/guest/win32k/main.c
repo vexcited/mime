@@ -386,9 +386,13 @@ UINT NTAPI NtUserRegisterWindowMessage(PUNICODE_STRING user_name)
 
 /* ------------------------------------------------------------------ processes and threads */
 
+static W32PROCESS *g_system_process;
+
 W32PROCESS *W32GetProcess(void)
 {
     PEPROCESS process = PsGetCurrentProcess();
+    if (process == PsInitialSystemProcess && g_system_process)
+        return g_system_process;
     W32PROCESS *p = PsGetProcessWin32Process(process);
     if (p)
         return p;
@@ -422,7 +426,10 @@ W32PROCESS *W32GetProcess(void)
     /* a program is dpi unaware until its manifest or a call says otherwise. */
     p->DpiAwareness = DPI_AWARE_UNAWARE;
     InsertTailList(&W32Processes, &p->Links);
-    PsSetProcessWin32Process(process, p, nullptr);
+    if (process == PsInitialSystemProcess)
+        g_system_process = p;
+    else
+        PsSetProcessWin32Process(process, p, nullptr);
     return p;
 }
 
