@@ -72,6 +72,7 @@ static void release_query(GlQuery *q)
 {
     if (q->host && q->id)
         gl_free_id(ID_QUERY, q->id);
+    /* the host writes a pending result before it signals the fence. */
     gl_heap_free(&q->mem, q->timer_fence ? q->timer_fence : gl_batch_fence());
     gl_free(q);
 }
@@ -141,14 +142,8 @@ GLAPI void APIENTRY glDeleteQueries(GLsizei count, const GLuint *names)
                     ctx->st.active_query[s][k] = 0;
         if (ctx->st.condition == names[i])
             ctx->st.condition = 0, ctx->st.skip = FALSE;
-        if (object != GL_RESERVED) {
-            GlQuery *q = object;
-            if (q->host && q->pending && !q->timer_fence) {
-                /* the host writes the result when the work is done: the memory must stay until then. */
-                gl_wait(gl_fence());
-            }
-            release_query(q);
-        }
+        if (object != GL_RESERVED)
+            release_query(object);
         gl_name_set(&ctx->queries, names[i], nullptr);
     }
 }
