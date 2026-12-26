@@ -334,14 +334,20 @@ static NTSTATUS read_stored(ULONG64 host, ULONG up, SD_BLOB **stored, ULONG *dis
     ULONG room = MIMEFS_SD_ROOM;
     *stored = nullptr;
     for (int attempt = 0; attempt < 2; attempt++) {
-        PUCHAR buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, room, KI_TAG('M', 'f', 'S', 'd'));
+        BOOLEAN contig = room > PAGE_SIZE;
+        PUCHAR buffer = contig
+          ? MmAllocateContiguousPages(room)
+          : ExAllocatePool2(POOL_FLAG_NON_PAGED, room, KI_TAG('M', 'f', 'S', 'd'));
         if (!buffer)
             return STATUS_INSUFFICIENT_RESOURCES;
         ULONG64 result = 0;
         ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_GET_SD, host, HalPhysicalOf(buffer), room, up, 0, 0, &result);
         ULONG length = (ULONG)result;
         if (hs == MIME_HC_STATUS_NO_MEMORY && length > room && length <= SD_MAX_LENGTH) {
-            ExFreePool(buffer);
+            if (contig)
+                MmFreeContiguousPages(buffer, room);
+            else
+                ExFreePool(buffer);
             room = length;
             continue;
         }
@@ -356,7 +362,10 @@ static NTSTATUS read_stored(ULONG64 host, ULONG up, SD_BLOB **stored, ULONG *dis
             else
                 *distance = (ULONG)(result >> 32);
         }
-        ExFreePool(buffer);
+        if (contig)
+            MmFreeContiguousPages(buffer, room);
+        else
+            ExFreePool(buffer);
         return status;
     }
     return STATUS_UNSUCCESSFUL;
@@ -516,6 +525,16 @@ NTSTATUS MimeFsEffectiveSecurity(ULONG volume, ULONG64 host, PCUNICODE_STRING pa
 NTSTATUS MimeFsStoreSecurity(ULONG64 host, SD_BLOB *sd)
 {
     MimeFsSecurityChanged();
+    /* a pool block that crosses a page may not be contiguous. */
+    if (((ULONG_PTR)sd->Data & (PAGE_SIZE - 1)) + sd->Length > PAGE_SIZE) {
+        PUCHAR tmp = MmAllocateContiguousPages(sd->Length);
+        if (!tmp)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        memcpy(tmp, sd->Data, sd->Length);
+        ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_SET_SD, host, HalPhysicalOf(tmp), sd->Length, 0, 0, 0, nullptr);
+        MmFreeContiguousPages(tmp, sd->Length);
+        return host_status(hs);
+    }
     ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_SET_SD, host, HalPhysicalOf(sd->Data), sd->Length, 0, 0, 0, nullptr);
     return host_status(hs);
 }

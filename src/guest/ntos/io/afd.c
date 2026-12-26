@@ -1936,14 +1936,20 @@ static NTSTATUS do_poll(PVOID input, ULONG in_len, PVOID output, ULONG out_len, 
     if (in_len < size || out_len < size)
         return STATUS_INVALID_PARAMETER;
     MIME_AFD_POLL *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, size, KI_TAG('A', 'f', 'd', 'P'));
-    MimeNetPoll *hp = ExAllocatePool2(POOL_FLAG_NON_PAGED, (head.Count ? head.Count : 1) * sizeof(MimeNetPoll),
-                                      KI_TAG('A', 'f', 'd', 'H'));
+    SIZE_T hp_size = (head.Count ? head.Count : 1) * sizeof(MimeNetPoll);
+    /* a pool block of a page or less is in one piece. */
+    BOOLEAN paged = hp_size > PAGE_SIZE;
+    MimeNetPoll *hp = paged ? MmAllocateContiguousPages(hp_size)
+                            : ExAllocatePool2(POOL_FLAG_NON_PAGED, hp_size,
+                                              KI_TAG('A', 'f', 'd', 'H'));
     PFILE_OBJECT *files = ExAllocatePool2(POOL_FLAG_NON_PAGED, (head.Count ? head.Count : 1) * sizeof(PFILE_OBJECT),
                                           KI_TAG('A', 'f', 'd', 'F'));
     if (!p || !hp || !files) {
         if (p)
             ExFreePool(p);
-        if (hp)
+        if (paged)
+            MmFreeContiguousPages(hp, hp_size);
+        else
             ExFreePool(hp);
         if (files)
             ExFreePool(files);
@@ -2057,7 +2063,10 @@ static NTSTATUS do_poll(PVOID input, ULONG in_len, PVOID output, ULONG out_len, 
         *information = size;
     }
     ExFreePool(files);
-    ExFreePool(hp);
+    if (paged)
+        MmFreeContiguousPages(hp, hp_size);
+    else
+        ExFreePool(hp);
     ExFreePool(p);
     return status;
 }
@@ -2127,7 +2136,7 @@ static NTSTATUS do_resolve(PVOID input, ULONG in_len, PVOID output, ULONG out_le
 static NTSTATUS do_interfaces(PVOID output, ULONG out_len, ULONG_PTR *information)
 {
     MIME_AFD_INTERFACE *list =
-        ExAllocatePool2(POOL_FLAG_NON_PAGED, AFD_MAX_INTERFACES * sizeof(MIME_AFD_INTERFACE), KI_TAG('A', 'f', 'd', 'I'));
+        MmAllocateContiguousPages(AFD_MAX_INTERFACES * sizeof(*list));
     if (!list)
         return STATUS_INSUFFICIENT_RESOURCES;
     ULONG64 count = 0;
@@ -2142,14 +2151,14 @@ static NTSTATUS do_interfaces(PVOID output, ULONG out_len, ULONG_PTR *informatio
         status = KiCopyToUser(output, list, bytes);
         *information = bytes;
     }
-    ExFreePool(list);
+    MmFreeContiguousPages(list, AFD_MAX_INTERFACES * sizeof(*list));
     return status;
 }
 
 /* the host's links, addresses, gateways and resolver, for the ip helper. */
 static NTSTATUS do_config(PVOID output, ULONG out_len, ULONG_PTR *information)
 {
-    PUCHAR config = ExAllocatePool2(POOL_FLAG_NON_PAGED, AFD_CONFIG_SIZE, KI_TAG('A', 'f', 'd', 'C'));
+    PUCHAR config = MmAllocateContiguousPages(AFD_CONFIG_SIZE);
     if (!config)
         return STATUS_INSUFFICIENT_RESOURCES;
     /* the host reads its configuration itself, so the sockets need not wait. */
@@ -2167,23 +2176,24 @@ static NTSTATUS do_config(PVOID output, ULONG out_len, ULONG_PTR *information)
             *information = bytes;
         }
     }
-    ExFreePool(config);
+    MmFreeContiguousPages(config, AFD_CONFIG_SIZE);
     return status;
 }
 
 /* the same configuration in a pool block the caller frees, for the network store. */
 MIME_AFD_CONFIG *AfdCopyConfig(void)
 {
-    MIME_AFD_CONFIG *config = ExAllocatePool2(POOL_FLAG_NON_PAGED, AFD_CONFIG_SIZE, KI_TAG('A', 'f', 'd', 'C'));
-    if (!config)
+    MIME_AFD_CONFIG *config = nullptr;
+    PVOID filled = MmAllocateContiguousPages(AFD_CONFIG_SIZE);
+    if (!filled)
         return nullptr;
-    memset(config, 0, AFD_CONFIG_SIZE);
     ULONG64 size = 0;
-    if (host(MIME_HC_NET_CONFIG, pa(config), AFD_CONFIG_SIZE, 0, 0, 0, &size) || size < sizeof(*config) ||
-        size > AFD_CONFIG_SIZE) {
-        ExFreePool(config);
-        return nullptr;
-    }
+    if (!host(MIME_HC_NET_CONFIG, pa(filled), AFD_CONFIG_SIZE, 0, 0, 0, &size) && size >= sizeof(*config) &&
+        size <= AFD_CONFIG_SIZE)
+        config = ExAllocatePool2(POOL_FLAG_NON_PAGED, size, KI_TAG('A', 'f', 'd', 'C'));
+    if (config)
+        memcpy(config, filled, size);
+    MmFreeContiguousPages(filled, AFD_CONFIG_SIZE);
     return config;
 }
 
@@ -2780,7 +2790,7 @@ void IopInitializeAfd(void)
     InitializeListHead(&g_binders);
     KeInitializeSpinLock(&g_binders_lock);
     InitializeListHead(&g_echoes);
-    g_bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, AFD_CHUNK, KI_TAG('A', 'f', 'd', 'B'));
+    g_bounce = MmAllocateContiguousPages(AFD_CHUNK);
     if (!g_bounce) {
         KiLogPrintf("afd has no bounce buffer");
         return;

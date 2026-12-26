@@ -2364,7 +2364,7 @@ static void NTAPI worker(PVOID context)
 void HttpNetInitialize(void)
 {
     KeInitializeEvent(&g_work, SynchronizationEvent, FALSE);
-    g_bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, HTTP_IO_CHUNK, KI_TAG('H', 't', 'B', 'n'));
+    g_bounce = MmAllocateContiguousPages(HTTP_IO_CHUNK);
     if (!g_bounce) {
         KiLogPrintf("http has no bounce buffer");
         return;

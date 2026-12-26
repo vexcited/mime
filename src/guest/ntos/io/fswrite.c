@@ -96,7 +96,7 @@ static NTSTATUS flush_locked(FS_WB *wb)
 static void release_buffer(FS_WB *wb)
 {
     RemoveEntryList(&wb->Links);
-    ExFreePool(wb->Buffer);
+    MmFreeContiguousPages(wb->Buffer, WB_SIZE);
     wb->Buffer = nullptr;
     wb->Kept = FALSE;
     g_buffers--;
@@ -332,7 +332,7 @@ BOOLEAN FsWbWrite(FS_WB *wb, ULONG64 offset, const void *data, ULONG length, NTS
             ExReleaseFastMutex(&g_lock);
             return FALSE;
         }
-        wb->Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, WB_SIZE, KI_TAG('M', 'f', 'W', 'b'));
+        wb->Buffer = MmAllocateContiguousPages(WB_SIZE);
         if (!wb->Buffer) {
             ExReleaseFastMutex(&g_lock);
             return FALSE;

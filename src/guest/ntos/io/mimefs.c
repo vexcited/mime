@@ -24,6 +24,8 @@ static void purge_file_kernel_eas(PFILE_OBJECT file)
 }
 
 #define MIMEFS_CHUNK (128 * 1024)
+/* the host lists a directory several entries per call. */
+#define DIR_BATCH 64
 #define STATUS_USER_MAPPED_FILE ((NTSTATUS)0xC0000243L)
 #define STATUS_CANNOT_DELETE ((NTSTATUS)0xC0000121L)
 #define STATUS_FILE_DELETED ((NTSTATUS)0xC0000123L)
@@ -2526,7 +2528,7 @@ static NTSTATUS NTAPI mimefs_close(PDEVICE_OBJECT device, PIRP irp)
         if (fcb->HostHandle)
             HalHypercallUnlocked(MIME_HC_FS_CLOSE, fcb->HostHandle, 0, 0, 0, 0, 0, nullptr);
         if (fcb->Batch)
-            ExFreePool(fcb->Batch);
+            MmFreeContiguousPages(fcb->Batch, DIR_BATCH * sizeof(MimeFsDirEntry));
         ExFreePool(fcb);
         file->FsContext = nullptr;
     }
@@ -3580,6 +3582,7 @@ static NTSTATUS query_links(PFILE_OBJECT file, MIMEFS_FCB *fcb, PUCHAR out, ULON
     ULONG64 need = 0;
     /* a file the rom serves has one name, and no directory of its own to give an id for. */
     UCHAR rom_name[sizeof(MimeFsLinkName) + 520 * sizeof(WCHAR)];
+    ULONG64 raw_cap = 0;
     if (fcb->Rom || fcb->EspNode) {
         ULONG chars = file->FileName.Length / sizeof(WCHAR), start = chars;
         while (start && file->FileName.Buffer[start - 1] != '\\')
@@ -3597,17 +3600,18 @@ static NTSTATUS query_links(PFILE_OBJECT file, MIMEFS_FCB *fcb, PUCHAR out, ULON
     } else {
         ULONG64 capacity = 2048;
         for (int attempt = 0; attempt < 3; attempt++) {
-            raw = ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)capacity, KI_TAG('N', 't', 'f', 's'));
+            raw = MmAllocateContiguousPages((SIZE_T)capacity);
             if (!raw)
                 return STATUS_INSUFFICIENT_RESOURCES;
+            raw_cap = capacity;
             ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_LINKS, fcb->HostHandle, HalPhysicalOf(raw), capacity, 0, 0, 0, &need);
             if (hs != MIME_HC_STATUS_OK) {
-                ExFreePool(raw);
+                MmFreeContiguousPages(raw, (SIZE_T)raw_cap);
                 return host_status(hs, FALSE);
             }
             if (need <= capacity)
                 break;
-            ExFreePool(raw);
+            MmFreeContiguousPages(raw, (SIZE_T)raw_cap);
             raw = nullptr;
             capacity = need;
         }
@@ -3641,7 +3645,7 @@ static NTSTATUS query_links(PFILE_OBJECT file, MIMEFS_FCB *fcb, PUCHAR out, ULON
     if (last)
         last->NextEntryOffset = 0;
     if (!fcb->Rom && !fcb->EspNode)
-        ExFreePool(raw);
+        MmFreeContiguousPages(raw, (SIZE_T)raw_cap);
     *written = (ULONG)(cursor - out);
     return overflow ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 }
@@ -4534,15 +4538,12 @@ static void write_entry(PUCHAR out, FILE_INFORMATION_CLASS klass, const MimeFsIn
     }
 }
 
-/* the host lists a directory several entries per call, instead of one call per entry. */
-#define DIR_BATCH 64
-
 static BOOLEAN host_dir_entry(MIMEFS_FCB *fcb, ULONG index, MimeFsDirEntry *out)
 {
     ULONG64 pat_pa = (index == 0 && fcb->Pattern.Buffer && fcb->Pattern.Length) ? HalPhysicalOf(fcb->Pattern.Buffer) : 0;
     ULONG64 pat_chars = pat_pa ? (ULONG64)(fcb->Pattern.Length / sizeof(WCHAR)) : 0;
     if (!fcb->Batch)
-        fcb->Batch = ExAllocatePool2(POOL_FLAG_NON_PAGED, DIR_BATCH * sizeof(MimeFsDirEntry), KI_TAG('N', 't', 'f', 's'));
+        fcb->Batch = MmAllocateContiguousPages(DIR_BATCH * sizeof(MimeFsDirEntry));
     if (!fcb->Batch) {
         ULONG64 more = 0;
         ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_READDIR, fcb->HostHandle, index, HalPhysicalOf(out), 0, pat_pa,
@@ -4643,8 +4644,7 @@ static BOOLEAN stored_leaf(NAME_WALK *walk, ULONG volume, const WCHAR *dir,
 /* what is missing or out of reach keeps the typed letters from there on. */
 static void stored_path(ULONG volume, PWCHAR name, ULONG chars)
 {
-  NAME_WALK *walk = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*walk),
-                                    KI_TAG('N', 't', 'f', 's'));
+  NAME_WALK *walk = MmAllocateContiguousPages(sizeof(*walk));
   if (!walk) {
     return;
   }
@@ -4665,7 +4665,7 @@ static void stored_path(ULONG volume, PWCHAR name, ULONG chars)
     }
     at = end;
   }
-  ExFreePool(walk);
+  MmFreeContiguousPages(walk, sizeof(*walk));
 }
 
 static BOOLEAN rom_spelling(const MimeRomEntry *rom, PWCHAR name, ULONG chars)
@@ -7797,10 +7797,8 @@ typedef struct USN_BFS_DIR {
 
 static void usn_build_host_snapshot(ULONG gen)
 {
-  MimeFsOpen *req = ExAllocatePool2(
-    POOL_FLAG_NON_PAGED, sizeof(*req), KI_TAG('U', 's', 'n', 'S'));
-  MimeFsDirEntry *batch = ExAllocatePool2(
-    POOL_FLAG_NON_PAGED, DIR_BATCH * sizeof(*batch), KI_TAG('U', 's', 'n', 'S'));
+  MimeFsOpen *req = MmAllocateContiguousPages(sizeof(*req));
+  MimeFsDirEntry *batch = MmAllocateContiguousPages(DIR_BATCH * sizeof(*batch));
   USN_BFS_DIR *q = ExAllocatePool2(
     POOL_FLAG_NON_PAGED, USN_SNAP_MAX_DIRS * sizeof(*q),
     KI_TAG('U', 's', 'n', 'S'));
@@ -7814,8 +7812,8 @@ static void usn_build_host_snapshot(ULONG gen)
   WCHAR *names = ExAllocatePool2(
     POOL_FLAG_NON_PAGED, names_cap * sizeof(WCHAR), KI_TAG('U', 's', 'n', 'S'));
   if (!req || !batch || !q || !qpaths || !entries || !names) {
-    if (req) ExFreePool(req);
-    if (batch) ExFreePool(batch);
+    if (req) MmFreeContiguousPages(req, sizeof(*req));
+    if (batch) MmFreeContiguousPages(batch, DIR_BATCH * sizeof(*batch));
     if (q) ExFreePool(q);
     if (qpaths) ExFreePool(qpaths);
     if (entries) ExFreePool(entries);
@@ -7920,8 +7918,8 @@ static void usn_build_host_snapshot(ULONG gen)
     HalHypercallUnlocked(MIME_HC_FS_CLOSE, dir_handle, 0, 0, 0, 0, 0, nullptr);
   }
 
-  ExFreePool(req);
-  ExFreePool(batch);
+  MmFreeContiguousPages(req, sizeof(*req));
+  MmFreeContiguousPages(batch, DIR_BATCH * sizeof(*batch));
   ExFreePool(q);
   ExFreePool(qpaths);
 

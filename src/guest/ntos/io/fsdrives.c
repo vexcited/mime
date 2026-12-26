@@ -254,14 +254,14 @@ static void other_links(ULONG letter, PCWSTR target)
 
 static void sync(void)
 {
-    MimeFsDrive *drives = ExAllocatePool2(POOL_FLAG_NON_PAGED, MIME_FS_MAX_DRIVES * sizeof(MimeFsDrive),
-                                          KI_TAG('F', 's', 'D', 'r'));
+    const SIZE_T bytes = MIME_FS_MAX_DRIVES * sizeof(MimeFsDrive);
+    MimeFsDrive *drives = MmAllocateContiguousPages(bytes);
     if (!drives)
         return;
     ULONG64 count = 0;
     if (HalHypercallUnlocked(MIME_HC_FS_DRIVES, HalPhysicalOf(drives), MIME_FS_MAX_DRIVES, 0, 0, 0, 0, &count) !=
         MIME_HC_STATUS_OK) {
-        ExFreePool(drives);
+        MmFreeContiguousPages(drives, bytes);
         return;
     }
     if (count > MIME_FS_MAX_DRIVES)
@@ -305,7 +305,7 @@ static void sync(void)
           }
         }
     }
-    ExFreePool(drives);
+    MmFreeContiguousPages(drives, bytes);
 }
 
 static void worker(PVOID context)

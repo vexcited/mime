@@ -380,7 +380,7 @@ static void host_records(const UCHAR *buffer, ULONG length)
 
 static void NTAPI host_worker(PVOID context)
 {
-    PUCHAR buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, HOST_BUFFER, KI_TAG('F', 's', 'N', 'h'));
+    PUCHAR buffer = MmAllocateContiguousPages(HOST_BUFFER);
     for (;;) {
         KeWaitForSingleObject(&g_host_event, Executive, KernelMode, FALSE, nullptr);
         for (;buffer;) {
