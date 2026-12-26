@@ -527,6 +527,40 @@ static PUCHAR pick_genuine_kernel_va(SIZE_T pages)
   return nullptr;
 }
 
+static void prefault_pdata(ULONG index)
+{
+#ifdef __x86_64__
+  const SYSTEM_IMAGE *image = &g_images[index];
+  const KLDR_DATA_TABLE_ENTRY *m = &g_records[index];
+  if (!image->Pages || !image->Base || !m->ExceptionTable ||
+      !m->ExceptionTableSize || !m->SizeOfImage) {
+    return;
+  }
+  ULONG_PTR base = (ULONG_PTR)image->Base;
+  ULONG_PTR exc = (ULONG_PTR)m->ExceptionTable;
+  if (exc < base || exc >= base + m->SizeOfImage)
+    return;
+  ULONG exc_rva = (ULONG)(exc - base);
+  ULONG exc_sz = m->ExceptionTableSize;
+  if (exc_sz > m->SizeOfImage - exc_rva)
+    exc_sz = m->SizeOfImage - exc_rva;
+  if (!exc_sz)
+    return;
+  ULONG first_pg = exc_rva >> PAGE_SHIFT;
+  ULONG last_pg = (exc_rva + exc_sz - 1u) >> PAGE_SHIFT;
+  for (ULONG pg = first_pg; pg <= last_pg; pg++) {
+    ULONG_PTR va = base + (ULONG_PTR)pg * PAGE_SIZE;
+    if (!(MiReadPte(MiKernelRoot(), va) & MM_PTE_VALID) &&
+        !MiSystemImageFault(va)) {
+      DbgPrint("sysimage: prefault_pdata failed for %s page %u\n",
+               g_rows[index].Path, pg);
+    }
+  }
+#else
+  (void)index;
+#endif
+}
+
 static BOOLEAN prepare(ULONG index)
 {
   const SYSTEM_IMAGE_ROW *row = &g_rows[index];
@@ -657,6 +691,8 @@ static BOOLEAN prepare(ULONG index)
     m->LoadCount = row->LoadCount;
     m->SignatureInfo = 0x001Cu;
     __atomic_store_n(&image->Pages, (ULONG)pages, __ATOMIC_RELEASE);
+    if (index == 0)
+        prefault_pdata(index);
 #ifdef __x86_64__
     if (index == 0) {
       IMAGE_DATA_DIRECTORY lc =
@@ -3138,6 +3174,7 @@ static void bind_backing_image(ULONG index, PKLDR_DATA_TABLE_ENTRY backing)
     return;
   if (!leaf_is(leaf_of(g_rows[index].Path), &backing->BaseDllName))
     return;
+  prefault_pdata(index);
   init_image_security_cookie(index);
   const UCHAR *base = (const UCHAR *)backing->DllBase;
   const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
@@ -6017,6 +6054,82 @@ static ULONG_PTR fallback_exec_va(const SYSTEM_IMAGE *image, ULONG image_size,
          (image->SizeOfHeaders < image_size ? image->SizeOfHeaders : 0u);
 }
 
+static BOOLEAN read_sysimage_bytes_nofault(const SYSTEM_IMAGE *image,
+                                           ULONG image_size, ULONG rva,
+                                           PVOID dst, ULONG len)
+{
+  if (!len || (ULONG64)rva + len > image_size)
+    return FALSE;
+  ULONG first = rva >> PAGE_SHIFT;
+  ULONG last = (rva + len - 1u) >> PAGE_SHIFT;
+  for (ULONG pg = first; pg <= last; pg++) {
+    ULONG_PTR va = (ULONG_PTR)image->Base + (ULONG_PTR)pg * PAGE_SIZE;
+    if (!(MiReadPte(MiKernelRoot(), va) & MM_PTE_VALID))
+      return FALSE;
+  }
+  memcpy(dst, image->Base + rva, len);
+  return TRUE;
+}
+
+static ULONG snap_to_pdata_rva(const SYSTEM_IMAGE *image,
+                               const KLDR_DATA_TABLE_ENTRY *sh,
+                               ULONG sh_size, ULONG rva)
+{
+#ifndef __x86_64__
+  (void)image;
+  (void)sh;
+  (void)sh_size;
+  return rva;
+#else
+  if (!sh->ExceptionTable || sh->ExceptionTableSize < 12u || !image->Base)
+    return rva;
+  ULONG_PTR base = (ULONG_PTR)image->Base;
+  ULONG_PTR exc = (ULONG_PTR)sh->ExceptionTable;
+  if (exc < base || exc >= base + sh_size)
+    return rva;
+  ULONG exc_rva = (ULONG)(exc - base);
+  ULONG exc_sz = sh->ExceptionTableSize;
+  if (exc_sz > sh_size - exc_rva)
+    exc_sz = sh_size - exc_rva;
+  ULONG count = exc_sz / 12u;
+  if (!count)
+    return rva;
+  ULONG lo = 0, hi = count;
+  while (lo < hi) {
+    ULONG mid = lo + ((hi - lo) >> 1);
+    ULONG entry[3] = {};
+    if (!read_sysimage_bytes_nofault(image, sh_size, exc_rva + mid * 12u,
+                                     entry, sizeof(entry))) {
+      return rva;
+    }
+    if (rva < entry[0]) {
+      hi = mid;
+    }
+    else if (rva >= entry[1]) {
+      lo = mid + 1u;
+    }
+    else {
+      return rva;
+    }
+  }
+  ULONG idx = lo > 0u ? lo - 1u : 0u;
+  for (ULONG pass = 0u; pass < 2u; pass++) {
+    ULONG probe = pass == 0u ? idx : (idx + 1u < count ? idx + 1u : 0u);
+    if (pass == 1u && probe == idx)
+      break;
+    ULONG entry[3] = {};
+    if (read_sysimage_bytes_nofault(image, sh_size, exc_rva + probe * 12u,
+                                    entry, sizeof(entry)) &&
+        entry[0] < entry[1] && is_exec_rva(image, entry[0])) {
+      if (entry[1] - entry[0] > 1u && is_exec_rva(image, entry[0] + 1u))
+        return entry[0] + 1u;
+      return entry[0];
+    }
+  }
+  return rva;
+#endif
+}
+
 PVOID MiSysImageTranslateAddress(PVOID addr)
 {
   if (!addr)
@@ -6103,14 +6216,21 @@ PVOID MiSysImageTranslateAddress(PVOID addr)
     }
     if (best_src) {
       ULONG src_rva = (ULONG)(best_src - sh_base);
+      ULONG cand = src_rva;
       if (best_dist < sh_size - src_rva &&
-          is_exec_rva(image, src_rva + (ULONG)best_dist))
-        return (PVOID)(best_src + best_dist);
-      return (PVOID)best_src;
+          is_exec_rva(image, src_rva + (ULONG)best_dist)) {
+        cand = src_rva + (ULONG)best_dist;
+      }
+      return (PVOID)(sh_base + snap_to_pdata_rva(image, sh, sh_size, cand));
     }
   }
 
-  return (PVOID)fallback_exec_va(image, sh_size, (ULONG)(pc - bk_base));
+  ULONG_PTR fb = fallback_exec_va(image, sh_size, (ULONG)(pc - bk_base));
+  if (fb >= sh_base && fb < sh_end) {
+    return (PVOID)(sh_base +
+                   snap_to_pdata_rva(image, sh, sh_size, (ULONG)(fb - sh_base)));
+  }
+  return (PVOID)fb;
 }
 
 PVOID MiGenuineKernelThreadStart(PVOID routine, BOOLEAN idle)
