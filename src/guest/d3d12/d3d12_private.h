@@ -1014,7 +1014,8 @@ typedef struct D12Garbage {
     VkObjectType type;
 } D12Garbage;
 
-#define D12_INIT_SLOTS 16
+/* the most batches one sweep frees the garbage of. */
+#define D12_INIT_SWEEP 16
 
 typedef struct D12InitBatch {
     VkCommandBuffer cmd;
@@ -1164,10 +1165,15 @@ struct D12Device {
 
     /* memory: the heaps committed resources come from, and gpu virtual addresses by heap. */
     SRWLOCK memory_lock;
+    SRWLOCK grow_locks[D12_MEMORY_KINDS];
     D12Heap *internal_heaps;
     UINT buffer_types[D12_MEMORY_KINDS];
     UINT buffer_bits; /* the memory types a buffer of any use may have. */
     UINT64 local_upload; /* bytes of video memory in upload heaps. */
+    /* what textures need of memory, by description. */
+    SRWLOCK needs_lock;
+    struct D12ImageNeeds *needs;
+    UINT needs_count, needs_capacity;
     SRWLOCK address_lock;
     D12Heap **address_heaps;
     UINT address_count, address_capacity;
@@ -1231,11 +1237,11 @@ struct D12Device {
     VkQueue init_queue;
     SRWLOCK *init_queue_lock;
     VkCommandPool init_pool;
-    D12InitBatch init_batches[D12_INIT_SLOTS];
-    D12Garbage *init_swept[D12_INIT_SLOTS];
-    UINT init_swept_counts[D12_INIT_SLOTS];
+    D12InitBatch *init_batches;
+    D12Garbage *init_swept[D12_INIT_SWEEP];
+    UINT init_swept_counts[D12_INIT_SWEEP];
     UINT init_swept_n;
-    UINT init_batch_count;
+    UINT init_batch_count, init_batch_capacity;
     INT init_active;
     INT init_last;
     /* a full barrier before every ExecuteCommandLists, since resources decay between them. */

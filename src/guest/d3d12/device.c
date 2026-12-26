@@ -118,7 +118,7 @@ static void init_sweep_locked(
 {
   UINT n = *out_n;
 
-  for (UINT i = 0; i < device->init_batch_count && n < D12_INIT_SLOTS; i++) {
+  for (UINT i = 0; i < device->init_batch_count && n < D12_INIT_SWEEP; i++) {
     D12InitBatch *b = &device->init_batches[i];
     if ((INT)i == device->init_active && device->init_recording)
       continue;
@@ -138,8 +138,8 @@ void D12Defer(D12Device *device, VkObjectType type, UINT64 handle)
   if (!handle)
     return;
 
-  D12Garbage *free_lists[D12_INIT_SLOTS];
-  UINT free_counts[D12_INIT_SLOTS];
+  D12Garbage *free_lists[D12_INIT_SWEEP];
+  UINT free_counts[D12_INIT_SWEEP];
   UINT free_n = 0;
   BOOL deferred = FALSE;
 
@@ -179,6 +179,44 @@ void D12Defer(D12Device *device, VkObjectType type, UINT64 handle)
 
 /* ------------------------------------------------------------------ the device's own commands */
 
+/* a batch the gpu has not seen yet, -1 when there is no memory for one. */
+static INT init_add_batch(D12Device *device)
+{
+  D12Vk *vk = &device->vk;
+
+  if (device->init_batch_count == device->init_batch_capacity) {
+    UINT capacity = device->init_batch_capacity
+      ? device->init_batch_capacity * 2
+      : 16;
+    SIZE_T size = capacity * sizeof(D12InitBatch);
+    D12InitBatch *grown = device->init_batches
+      ? HeapReAlloc(GetProcessHeap(), 0, device->init_batches, size)
+      : HeapAlloc(GetProcessHeap(), 0, size);
+    if (!grown)
+      return -1;
+
+    device->init_batches = grown;
+    device->init_batch_capacity = capacity;
+  }
+
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
+  VkCommandBufferAllocateInfo alloc = {
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
+  };
+  alloc.commandPool = device->init_pool;
+  alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  alloc.commandBufferCount = 1;
+  if (
+    vk->vkAllocateCommandBuffers(vk->device, &alloc, &cmd) != VK_SUCCESS ||
+    !cmd
+  ) {
+    return -1;
+  }
+
+  device->init_batches[device->init_batch_count] = (D12InitBatch){.cmd = cmd};
+  return (INT)device->init_batch_count++;
+}
+
 /*
  * images start in the undefined layout and live in the general one. the device records their transitions into a
  * pool of init command buffers so streaming does not stall on earlier gpu work; the init timeline orders them
@@ -200,22 +238,8 @@ VkCommandBuffer D12InitCommands(D12Device *device)
       }
     }
 
-    if (slot < 0 && device->init_batch_count < D12_INIT_SLOTS) {
-      VkCommandBuffer cmd = VK_NULL_HANDLE;
-      VkCommandBufferAllocateInfo alloc = {
-        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
-      };
-      alloc.commandPool = device->init_pool;
-      alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-      alloc.commandBufferCount = 1;
-      if (
-        vk->vkAllocateCommandBuffers(vk->device, &alloc, &cmd) == VK_SUCCESS &&
-        cmd
-      ) {
-        slot = (INT)device->init_batch_count++;
-        device->init_batches[slot] = (D12InitBatch){.cmd = cmd};
-      }
-    }
+    if (slot < 0)
+      slot = init_add_batch(device);
 
     if (slot < 0) {
       UINT oldest = 0;
@@ -263,8 +287,8 @@ VkCommandBuffer D12InitCommands(D12Device *device)
 
 void D12InitDone(D12Device *device)
 {
-  D12Garbage *free_lists[D12_INIT_SLOTS];
-  UINT free_counts[D12_INIT_SLOTS];
+  D12Garbage *free_lists[D12_INIT_SWEEP];
+  UINT free_counts[D12_INIT_SWEEP];
   UINT free_n = device->init_swept_n;
 
   for (UINT i = 0; i < free_n; i++) {
@@ -467,6 +491,8 @@ static HRESULT init_device(D12Device *device, IDXGIAdapter *adapter)
     D12Barrier(device, device->boundary_cmd);
     if (vk->vkEndCommandBuffer(device->boundary_cmd) != VK_SUCCESS)
         return E_FAIL;
+    if (init_add_batch(device) < 0)
+        return E_FAIL;
     if (FAILED(hr = D12DescriptorsInit(device)))
         return hr;
     VkPipelineCacheCreateInfo cache = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
@@ -519,6 +545,8 @@ static void destroy_device(D12Device *device)
     if (device->adapter)
         device->adapter->lpVtbl->Release(device->adapter);
     HeapFree(GetProcessHeap(), 0, device->address_heaps);
+    HeapFree(GetProcessHeap(), 0, device->needs);
+    HeapFree(GetProcessHeap(), 0, device->init_batches);
     MimePrivateClear(&device->data);
     DeleteCriticalSection(&device->init_lock);
     HeapFree(GetProcessHeap(), 0, device);
