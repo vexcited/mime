@@ -141,6 +141,9 @@ typedef struct __attribute__((aligned(64))) _KI_QUEUED_LOCK {
 
 static KI_QUEUED_LOCK g_queued_locks[LockQueueMaximumLock];
 static KI_QUEUED_LOCK *g_queued_locks_ptr = g_queued_locks;
+#ifndef __x86_64__
+static KSPIN_LOCK_QUEUE g_lock_queue[LockQueueMaximumLock];
+#endif
 
 void KiAdoptQueuedLocks(void)
 {
@@ -162,6 +165,7 @@ void KiAdoptQueuedLocksTo(PVOID backing, SIZE_T size)
   KI_QUEUED_LOCK *dst = (KI_QUEUED_LOCK *)backing;
   memcpy(dst, g_queued_locks_ptr, sizeof(g_queued_locks));
   g_queued_locks_ptr = dst;
+#ifdef __x86_64__
   for (ULONG i = 0; i < MAXIMUM_PROCESSORS; i++) {
     PKPRCB prcb = KiProcessorBlock[i];
     if (prcb) {
@@ -169,6 +173,9 @@ void KiAdoptQueuedLocksTo(PVOID backing, SIZE_T size)
     }
   }
   KiInitializeLockQueue(KeGetPcr()->Prcb.LockQueue);
+#else
+  KiInitializeLockQueue(g_lock_queue);
+#endif
 }
 
 void KiInitializeLockQueue(PKSPIN_LOCK_QUEUE queue)
@@ -202,8 +209,6 @@ static PKSPIN_LOCK_QUEUE numbered(ULONG number)
     return &KeGetPcr()->LockArray[number];
 }
 #else
-static KSPIN_LOCK_QUEUE g_lock_queue[LockQueueMaximumLock];
-
 static PKSPIN_LOCK_QUEUE numbered(ULONG number)
 {
     if (!g_lock_queue[LockQueueMasterLock].Lock)
