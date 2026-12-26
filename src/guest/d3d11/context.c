@@ -743,18 +743,18 @@ static void end_rendering(D3dContext *c)
           else
             mark_read(c, c->pass_dsv->resource, ds_st);
         }
-        if (c->rp_wrote_uav)
+        if (c->rp_uav_stages)
             for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
                 if (c->om_uav[i])
-                    mark_write(c, c->om_uav[i]->resource, ~0u, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                               VK_ACCESS_2_SHADER_WRITE_BIT);
+                    mark_write(c, c->om_uav[i]->resource, ~0u, c->rp_uav_stages, VK_ACCESS_2_SHADER_WRITE_BIT);
         if (c->rp_wrote_so)
             for (UINT i = 0; i < D3D11_SO_BUFFER_SLOT_COUNT; i++)
                 if (c->so[i])
                     mark_write(c, c->so[i], ~0u, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
                                VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
                                    VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT);
-        c->rp_dsv_store = c->rp_wrote_uav = c->rp_wrote_so = FALSE;
+        c->rp_uav_stages = 0;
+        c->rp_dsv_store = c->rp_wrote_so = FALSE;
     } else {
         c->pending_barrier = TRUE;
     }
@@ -1564,6 +1564,13 @@ static void set_render_targets(D3dContext *c, UINT count, ID3D11RenderTargetView
     c->draw_hazards_clean = FALSE;
 }
 
+/* the shaders of every graphics stage use the views bound with the targets. */
+static void invalidate_view_tables(D3dContext *c)
+{
+  for (UINT stage = D3D_VS; stage <= D3D_PS; stage++)
+    c->stages[stage].table_valid = FALSE;
+}
+
 /*
  * what the context has bound of a resource is let go. a swap chain does this before it resizes: windows counts the
  * references of the program only, so a view of the back buffer that the program released but left bound does not
@@ -1587,7 +1594,7 @@ void D3dContextUnbindResource(D3dContext *c, D3dResource *r)
     for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++) {
         if (c->om_uav[i] && c->om_uav[i]->resource == r) {
             bind_View(c, &c->om_uav[i], nullptr);
-            c->stages[D3D_PS].table_valid = FALSE;
+            invalidate_view_tables(c);
             outputs = TRUE;
         }
         for (UINT stage = 0; stage < D3D_STAGES; stage++)
@@ -1620,7 +1627,7 @@ static void set_om_uavs(D3dContext *c, UINT start, UINT count, ID3D11UnorderedAc
     c->om_uav_start = start;
     if (same)
         return;
-    c->stages[D3D_PS].table_valid = FALSE;
+    invalidate_view_tables(c);
     c->targets_dirty = TRUE;
     c->outputs_dirty = TRUE;
     c->draw_hazards_clean = FALSE;
@@ -2217,8 +2224,6 @@ static UINT table_value(D3dContext *c, D3dStage stage, UINT entry, UINT *heap_ki
         return v->heap_kind == kind ? v->heap_index : 0;
     }
     D3dView *const *uavs = stage == D3D_CS ? s->uav : c->om_uav;
-    if (stage != D3D_CS && stage != D3D_PS)
-        return 0;
     BOOL counter = entry >= DXBC_TABLE_UAV_COUNTER;
     UINT i = counter ? entry - DXBC_TABLE_UAV_COUNTER : entry - DXBC_TABLE_UAV;
     D3dView *v = uavs[i];
@@ -2523,7 +2528,8 @@ static BOOL clear_matches_targets(const D3dContext *c, const D3dView *view, VkEx
         return FALSE;
     /* shaders may read what a view only reads too, so it is cleared before. */
     if (c->dsv == view)
-        return TRUE;
+      return !(view->desc.dsv.Flags &
+               (D3D11_DSV_READ_ONLY_DEPTH | D3D11_DSV_READ_ONLY_STENCIL));
     for (UINT i = 0; i < c->rtv_count; i++)
         if (c->rtv[i] == view)
             return TRUE;
@@ -2570,7 +2576,8 @@ static void begin_rendering(D3dContext *c, VkCommandBuffer cmd)
     UINT layers;
     VkExtent2D area = render_area(c, &layers);
     UINT samples = 0;
-    c->rp_wrote_uav = c->rp_wrote_so = FALSE;
+    c->rp_uav_stages = 0;
+    c->rp_wrote_so = FALSE;
     D3dPassFormats formats = {};
     formats.color_count = c->rtv_count;
     for (UINT i = 0; i < c->rtv_count; i++) {
@@ -2767,14 +2774,23 @@ static UINT input_primitive(D3dContext *c)
     return 3;
 }
 
-static BOOL writes_views(D3dContext *c)
+/* the graphics stages whose shaders use unordered access views. */
+static VkPipelineStageFlags2 view_stages(const D3dContext *c)
 {
-    D3dShader *ps = c->stages[D3D_PS].shader;
-    return ps && ps->info.uav_mask;
+  VkPipelineStageFlags2 stages = 0;
+  for (UINT st = D3D_VS; st <= D3D_PS; st++) {
+    const D3dShader *shader = c->stages[st].shader;
+    if (shader && shader->info.uav_mask)
+      stages |= STAGE_VK[st];
+  }
+  return stages;
 }
 
-/* checks hazards on a stage's bound shader inputs against prior writes. */
-static void check_stage_hazards(D3dContext *c, D3dStage stage, BOOL include_uav, VkPipelineStageFlags2 *src_s,
+/*
+ * checks hazards on a stage's bound shader inputs against prior writes. within
+ * a render pass, a view waits for the writes from before the pass only.
+ */
+static void check_stage_hazards(D3dContext *c, D3dStage stage, BOOL in_pass, VkPipelineStageFlags2 *src_s,
                                 VkAccessFlags2 *src_a, VkPipelineStageFlags2 *dst_s)
 {
     D3dStageState *s = &c->stages[stage];
@@ -2802,15 +2818,14 @@ static void check_stage_hazards(D3dContext *c, D3dStage stage, BOOL include_uav,
             D3dView *v = s->srv[entry - DXBC_TABLE_SRV];
             if (v)
                 check_read_hazard(c, v->resource, st, src_s, src_a, dst_s);
-        } else if (include_uav) {
+        } else {
             D3dView *const *uavs = stage == D3D_CS ? s->uav : c->om_uav;
-            if (stage != D3D_CS && stage != D3D_PS)
-                continue;
             UINT i = entry >= DXBC_TABLE_UAV_COUNTER ? entry - DXBC_TABLE_UAV_COUNTER : entry - DXBC_TABLE_UAV;
             D3dView *v = uavs[i];
             if (v) {
                 check_read_hazard(c, v->resource, st, src_s, src_a, dst_s);
-                check_write_hazard(c, v->resource, ~0u, st, src_s, src_a, dst_s);
+                if (!in_pass)
+                    check_write_hazard(c, v->resource, ~0u, st, src_s, src_a, dst_s);
             }
         }
     }
@@ -2829,7 +2844,7 @@ static BOOL inputs_ready(D3dContext *c)
         check_read_hazard(c, c->ib, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT, &src_s, &src_a, &dst_s);
     for (UINT st = D3D_VS; st <= D3D_PS; st++)
         if (c->stages_fresh & (1u << st))
-            check_stage_hazards(c, st, FALSE, &src_s, &src_a, &dst_s);
+            check_stage_hazards(c, st, TRUE, &src_s, &src_a, &dst_s);
     return !src_s;
 }
 
@@ -2855,8 +2870,7 @@ static void mark_inputs(D3dContext *c)
         for (UINT st = D3D_VS; st <= D3D_PS; st++)
             if (c->stages_fresh & (1u << st))
                 mark_stage(c, st);
-        if (writes_views(c))
-            c->rp_wrote_uav = TRUE;
+        c->rp_uav_stages |= view_stages(c);
     }
     c->vb_fresh = c->stages_fresh = 0;
     c->ib_fresh = FALSE;
@@ -2932,7 +2946,7 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
         if (indirect)
             check_read_hazard(c, indirect, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, &src_s, &src_a, &dst_s);
         for (UINT st = D3D_VS; st <= D3D_PS; st++)
-            check_stage_hazards(c, st, !c->rendering && st == D3D_PS, &src_s, &src_a, &dst_s);
+            check_stage_hazards(c, st, c->rendering, &src_s, &src_a, &dst_s);
         if (!c->rendering) {
             for (UINT i = 0; i < c->rtv_count; i++)
                 if (c->rtv[i]) {
@@ -2957,6 +2971,9 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
         if (src_s) {
             if (c->rendering) {
                 end_rendering(c);
+                /* the views too: the pass that ended may have written them. */
+                for (UINT st = D3D_VS; st <= D3D_PS; st++)
+                    check_stage_hazards(c, st, FALSE, &src_s, &src_a, &dst_s);
                 for (UINT i = 0; i < c->rtv_count; i++)
                     if (c->rtv[i]) {
                         check_read_hazard(c, c->rtv[i]->resource, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -3078,8 +3095,7 @@ static BOOL prepare_draw(D3dContext *c, D3dResource *indirect)
       if (c->type == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
         for (UINT st = D3D_VS; st <= D3D_PS; st++)
           mark_stage(c, st);
-        if (writes_views(c))
-          c->rp_wrote_uav = TRUE;
+        c->rp_uav_stages |= view_stages(c);
         if (so)
           c->rp_wrote_so = TRUE;
         if (c->rendering && !indirect) {
@@ -3104,7 +3120,7 @@ static inline BOOL ready_to_draw(D3dContext *c)
 /* on deferred contexts, a draw that wrote views ends rendering so later work sees its writes. */
 static void finish_draw(D3dContext *c)
 {
-    if (c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE && writes_views(c))
+    if (c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE && view_stages(c))
         end_rendering(c);
 }
 
@@ -3231,7 +3247,7 @@ static BOOL prepare_dispatch(D3dContext *c, D3dResource *indirect)
         VkAccessFlags2 src_a = 0;
         if (indirect)
             check_read_hazard(c, indirect, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, &src_s, &src_a, &dst_s);
-        check_stage_hazards(c, D3D_CS, TRUE, &src_s, &src_a, &dst_s);
+        check_stage_hazards(c, D3D_CS, FALSE, &src_s, &src_a, &dst_s);
         if (src_s)
             emit_scoped_barrier(c, cmd, src_s, src_a, dst_s);
     }

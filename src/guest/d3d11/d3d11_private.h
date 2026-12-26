@@ -1202,7 +1202,8 @@ struct D3dContext {
     UINT vb_fresh, stages_fresh;
     BOOL ib_fresh;
     BOOL rp_dsv_store;
-    BOOL rp_wrote_uav;
+    /* the shader stages that had views to write in this pass. */
+    VkPipelineStageFlags2 rp_uav_stages;
     BOOL rp_wrote_so;
     struct D3dPendingClear {
         D3dView *view;
