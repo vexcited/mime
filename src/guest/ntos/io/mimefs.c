@@ -26,6 +26,67 @@ static void purge_file_kernel_eas(PFILE_OBJECT file)
 #define MIMEFS_CHUNK (128 * 1024)
 /* the host lists a directory several entries per call. */
 #define DIR_BATCH 64
+#define MIMEFS_BOUNCE_CACHE_CAP 8u
+static PUCHAR g_mimefs_bounce_cache[MIMEFS_BOUNCE_CACHE_CAP];
+static ULONG g_mimefs_bounce_count;
+static volatile LONG g_mimefs_bounce_lock;
+
+static BOOLEAN physmap_ram_pa(const void *va, ULONG length, PULONG64 pa_out)
+{
+  if (!HalBootInfo || !length)
+    return FALSE;
+  ULONG_PTR v = (ULONG_PTR)va;
+  ULONG64 ram_start = KiPhysmapBase + HalBootInfo->ram_base;
+  if (v < ram_start || length > HalBootInfo->ram_size)
+    return FALSE;
+  if ((ULONG64)(v - ram_start) > HalBootInfo->ram_size - length)
+    return FALSE;
+  *pa_out = (ULONG64)(v - KiPhysmapBase);
+  return TRUE;
+}
+
+static PUCHAR mimefs_bounce_alloc(ULONG *cap_out, BOOLEAN *cached_out)
+{
+  *cached_out = FALSE;
+  ULONG64 state = KiAcquireRawLock(&g_mimefs_bounce_lock);
+  PUCHAR cached =
+    g_mimefs_bounce_count ? g_mimefs_bounce_cache[--g_mimefs_bounce_count]
+                          : nullptr;
+  KiReleaseRawLock(&g_mimefs_bounce_lock, state);
+  if (cached) {
+    *cap_out = MIMEFS_CHUNK;
+    *cached_out = TRUE;
+    return cached;
+  }
+  ULONG64 pa = MmAllocateContiguousNoZero(BYTES_TO_PAGES(MIMEFS_CHUNK));
+  if (pa) {
+    *cap_out = MIMEFS_CHUNK;
+    *cached_out = TRUE;
+    return HalPhysmap(pa);
+  }
+  pa = MmAllocatePageNoZero();
+  if (!pa)
+    return nullptr;
+  *cap_out = PAGE_SIZE;
+  return HalPhysmap(pa);
+}
+
+static void mimefs_bounce_free(PUCHAR buf, ULONG cap, BOOLEAN cached)
+{
+  if (!buf)
+    return;
+  if (!cached) {
+    MmFreeContiguous(HalPhysicalOf(buf), BYTES_TO_PAGES(cap));
+    return;
+  }
+  ULONG64 state = KiAcquireRawLock(&g_mimefs_bounce_lock);
+  BOOLEAN kept = g_mimefs_bounce_count < MIMEFS_BOUNCE_CACHE_CAP;
+  if (kept)
+    g_mimefs_bounce_cache[g_mimefs_bounce_count++] = buf;
+  KiReleaseRawLock(&g_mimefs_bounce_lock, state);
+  if (!kept)
+    MmFreeContiguous(HalPhysicalOf(buf), BYTES_TO_PAGES(MIMEFS_CHUNK));
+}
 #define STATUS_USER_MAPPED_FILE ((NTSTATUS)0xC0000243L)
 #define STATUS_CANNOT_DELETE ((NTSTATUS)0xC0000121L)
 #define STATUS_FILE_DELETED ((NTSTATUS)0xC0000123L)
@@ -2569,17 +2630,39 @@ static NTSTATUS mimefs_append(PIRP irp, PIO_STACK_LOCATION stack, MIMEFS_FCB *fc
     NTSTATUS status = FsWbSync(&fcb->Wb);
     if (!NT_SUCCESS(status))
         return complete(irp, status, 0);
-    PUCHAR bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, length < MIMEFS_APPEND_MAX ? length : MIMEFS_APPEND_MAX, KI_TAG('N', 't', 'f', 'f'));
-    if (!bounce)
-        return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
-    ULONG64 bounce_pa = HalPhysicalOf(bounce);
+    ULONG64 direct_pa = 0;
+    BOOLEAN direct = physmap_ram_pa(user, length, &direct_pa);
+    PUCHAR bounce = nullptr;
+    ULONG bounce_cap = 0;
+    BOOLEAN bounce_cached = FALSE;
+    ULONG64 bounce_pa = 0;
+    if (!direct) {
+      ULONG want = length < MIMEFS_APPEND_MAX ? length : MIMEFS_APPEND_MAX;
+      if (want > MIMEFS_CHUNK) {
+        ULONG64 pa = MmAllocateContiguousNoZero(BYTES_TO_PAGES(want));
+        if (pa) {
+          bounce = HalPhysmap(pa);
+          bounce_cap = (ULONG)(BYTES_TO_PAGES(want) << PAGE_SHIFT);
+          bounce_pa = pa;
+        }
+      }
+      if (!bounce) {
+        bounce = mimefs_bounce_alloc(&bounce_cap, &bounce_cached);
+        if (!bounce)
+          return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+        bounce_pa = HalPhysicalOf(bounce);
+      }
+    }
     ULONG done = 0;
     ULONG64 end = 0;
+    ULONG step_max = direct ? MIMEFS_APPEND_MAX : bounce_cap;
     while (done < length) {
-        ULONG n = length - done < MIMEFS_APPEND_MAX ? length - done : MIMEFS_APPEND_MAX;
-        memcpy(bounce, user + done, n);
+        ULONG n = length - done < step_max ? length - done : step_max;
+        ULONG64 io_pa = direct ? direct_pa + done : bounce_pa;
+        if (!direct)
+            memcpy(bounce, user + done, n);
         ULONG64 start = 0;
-        ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_APPEND, fcb->HostHandle, 0, bounce_pa, n, 0, 0, &start);
+        ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_APPEND, fcb->HostHandle, 0, io_pa, n, 0, 0, &start);
         if (hs != MIME_HC_STATUS_OK) {
             status = host_status(hs, FALSE);
             break;
@@ -2587,7 +2670,8 @@ static NTSTATUS mimefs_append(PIRP irp, PIO_STACK_LOCATION stack, MIMEFS_FCB *fc
         done += n;
         end = start + n;
     }
-    ExFreePool(bounce);
+    if (bounce)
+        mimefs_bounce_free(bounce, bounce_cap, bounce_cached);
     if (done) {
         PFILE_OBJECT file = stack->FileObject;
         if (file->Flags & FO_SYNCHRONOUS_IO)
@@ -3464,28 +3548,39 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
             if (offset >= fcb->GenuineSize)
                 return complete(irp, STATUS_END_OF_FILE, 0);
             ULONG want = fcb->GenuineSize - offset < length ? (ULONG)(fcb->GenuineSize - offset) : length;
-            PUCHAR bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, want < MIMEFS_CHUNK ? want : MIMEFS_CHUNK,
-                                            KI_TAG('N', 't', 'f', 'f'));
-            if (!bounce)
+            ULONG64 direct_pa = 0;
+            BOOLEAN direct = physmap_ram_pa(user, want, &direct_pa);
+            PUCHAR bounce = nullptr;
+            ULONG bounce_cap = direct ? want : MIMEFS_CHUNK;
+            if (bounce_cap > 256 * 1024)
+              bounce_cap = 256 * 1024;
+            BOOLEAN bounce_cached = FALSE;
+            ULONG64 bounce_pa = 0;
+            if (!direct) {
+              bounce = mimefs_bounce_alloc(&bounce_cap, &bounce_cached);
+              if (!bounce)
                 return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
-            ULONG64 bounce_pa = HalPhysicalOf(bounce);
+              bounce_pa = HalPhysicalOf(bounce);
+            }
             ULONG done = 0;
             NTSTATUS status = STATUS_SUCCESS;
             while (done < want) {
-                ULONG n = want - done < MIMEFS_CHUNK ? want - done : MIMEFS_CHUNK;
+                ULONG n = want - done < bounce_cap ? want - done : bounce_cap;
                 ULONG64 got = 0;
-                ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_READ, genuine, offset + done, bounce_pa, n, 0, 0, &got);
+                ULONG64 io_pa = direct ? direct_pa + done : bounce_pa;
+                ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_READ, genuine, offset + done, io_pa, n, 0, 0, &got);
                 if (hs != MIME_HC_STATUS_OK) {
                     status = host_status(hs, FALSE);
                     break;
                 }
-                if (got)
+                if (!direct && got)
                     memcpy(user + done, bounce, got);
                 done += (ULONG)got;
                 if (got < n)
                     break;
             }
-            ExFreePool(bounce);
+            if (bounce)
+                mimefs_bounce_free(bounce, bounce_cap, bounce_cached);
             if (NT_SUCCESS(status) && done == 0)
                 status = STATUS_END_OF_FILE;
             return complete(irp, status, done);
@@ -3522,30 +3617,42 @@ static NTSTATUS NTAPI read_write(PDEVICE_OBJECT device, PIRP irp)
     ULONG cached;
     if (!write && fcb->Cache && FsCacheRead(fcb->Cache, fcb->HostHandle, offset, user, length, &cached))
         return complete(irp, cached ? STATUS_SUCCESS : STATUS_END_OF_FILE, cached);
-    PUCHAR bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, length < MIMEFS_CHUNK ? length : MIMEFS_CHUNK, KI_TAG('N', 't', 'f', 'f'));
-    if (!bounce)
+    ULONG64 direct_pa = 0;
+    BOOLEAN direct = physmap_ram_pa(user, length, &direct_pa);
+    PUCHAR bounce = nullptr;
+    ULONG bounce_cap = direct ? length : MIMEFS_CHUNK;
+    if (bounce_cap > 256 * 1024)
+      bounce_cap = 256 * 1024;
+    BOOLEAN bounce_cached = FALSE;
+    ULONG64 bounce_pa = 0;
+    if (!direct) {
+      bounce = mimefs_bounce_alloc(&bounce_cap, &bounce_cached);
+      if (!bounce)
         return complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
-    ULONG64 bounce_pa = HalPhysicalOf(bounce);
+      bounce_pa = HalPhysicalOf(bounce);
+    }
     ULONG done = 0;
     NTSTATUS status = STATUS_SUCCESS;
     while (done < length) {
-        ULONG n = length - done < MIMEFS_CHUNK ? length - done : MIMEFS_CHUNK;
-        if (write)
+        ULONG n = length - done < bounce_cap ? length - done : bounce_cap;
+        ULONG64 io_pa = direct ? direct_pa + done : bounce_pa;
+        if (write && !direct)
             memcpy(bounce, user + done, n);
         ULONG64 got = 0;
-        ULONG64 hs = HalHypercallUnlocked(write ? MIME_HC_FS_WRITE : MIME_HC_FS_READ, fcb->HostHandle, offset + done, bounce_pa,
+        ULONG64 hs = HalHypercallUnlocked(write ? MIME_HC_FS_WRITE : MIME_HC_FS_READ, fcb->HostHandle, offset + done, io_pa,
                                   n, 0, 0, &got);
         if (hs != MIME_HC_STATUS_OK) {
             status = host_status(hs, FALSE);
             break;
         }
-        if (!write && got)
+        if (!write && !direct && got)
             memcpy(user + done, bounce, got);
         done += (ULONG)got;
         if (got < n)
             break;
     }
-    ExFreePool(bounce);
+    if (bounce)
+        mimefs_bounce_free(bounce, bounce_cap, bounce_cached);
     if (NT_SUCCESS(status) && !write && done == 0)
         status = STATUS_END_OF_FILE;
     if (write && done) {

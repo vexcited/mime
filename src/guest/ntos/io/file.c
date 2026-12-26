@@ -6,6 +6,50 @@
 #define FILE_USE_FILE_POINTER_POSITION 0xFFFFFFFE
 #define FILE_WRITE_TO_END_OF_FILE 0xFFFFFFFF
 #define IO_BOUNCE_SIZE (256 * 1024)
+#define IO_BOUNCE_CACHE_CAP 8u
+static PUCHAR g_io_bounce_cache[IO_BOUNCE_CACHE_CAP];
+static ULONG g_io_bounce_count;
+static volatile LONG g_io_bounce_lock;
+
+static PUCHAR alloc_io_bounce(ULONG size, BOOLEAN *cached_out)
+{
+  *cached_out = FALSE;
+  if (size <= IO_BOUNCE_SIZE) {
+    ULONG64 state = KiAcquireRawLock(&g_io_bounce_lock);
+    PUCHAR cached =
+      g_io_bounce_count ? g_io_bounce_cache[--g_io_bounce_count] : nullptr;
+    KiReleaseRawLock(&g_io_bounce_lock, state);
+    if (cached) {
+      *cached_out = TRUE;
+      return cached;
+    }
+    ULONG64 pa = MmAllocateContiguousNoZero(BYTES_TO_PAGES(IO_BOUNCE_SIZE));
+    if (pa) {
+      *cached_out = TRUE;
+      return HalPhysmap(pa);
+    }
+  }
+  return ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, size,
+                         KI_TAG('I', 'o', 'B', 'n'));
+}
+
+static void free_io_bounce(PUCHAR buf, BOOLEAN cached)
+{
+  if (!buf)
+    return;
+  if (!cached) {
+    ExFreePool(buf);
+    return;
+  }
+  ULONG64 state = KiAcquireRawLock(&g_io_bounce_lock);
+  BOOLEAN kept = g_io_bounce_count < IO_BOUNCE_CACHE_CAP;
+  if (kept)
+    g_io_bounce_cache[g_io_bounce_count++] = buf;
+  KiReleaseRawLock(&g_io_bounce_lock, state);
+  if (!kept)
+    MmFreeContiguous(HalPhysicalOf(buf), BYTES_TO_PAGES(IO_BOUNCE_SIZE));
+}
+
 /* the longest write at the end of a file that no other writer can get into the middle of. */
 #define IO_APPEND_ATOMIC (1024 * 1024)
 /* the offset of a request that writes at the end of the file, as in an irp of windows. */
@@ -370,10 +414,11 @@ static NTSTATUS rw_file(BOOLEAN write, HANDLE handle, HANDLE event, PVOID apc_ro
         done = (ULONG)io.Information;
     } else {
         PUCHAR bounce = nullptr;
+        BOOLEAN bounce_cached = FALSE;
         ULONG bounce_size = at_end ? IO_APPEND_ATOMIC : IO_BOUNCE_SIZE;
         if (mode == UserMode && length) {
-            bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED,
-                                     length < bounce_size ? length : bounce_size, KI_TAG('I', 'o', 'B', 'n'));
+            bounce = alloc_io_bounce(length < bounce_size ? length : bounce_size,
+                                     &bounce_cached);
             if (!bounce) {
                 unlock_file(file);
                 ObDereferenceObject(file);
@@ -408,7 +453,7 @@ static NTSTATUS rw_file(BOOLEAN write, HANDLE handle, HANDLE event, PVOID apc_ro
                 break;
         }
         if (bounce)
-            ExFreePool(bounce);
+            free_io_bounce(bounce, bounce_cached);
     }
     if (status == STATUS_END_OF_FILE && done)
         status = STATUS_SUCCESS;

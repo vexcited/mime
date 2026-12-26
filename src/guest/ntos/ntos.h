@@ -1661,6 +1661,7 @@ void MmReleaseSpan(const ULONG64 *table);
 void MmReleaseSpans(BOOLEAN quiet); /* all of them, or those nobody took a page of for a while. */
 void MmInitializeSpans(void);
 ULONG64 MmAllocateContiguous(SIZE_T pages); /* zeroed run. */
+ULONG64 MmAllocateContiguousNoZero(SIZE_T pages);
 void MmFreeContiguous(ULONG64 pa, SIZE_T pages);
 PVOID MiAllocateContiguousMemory(SIZE_T size, PHYSICAL_ADDRESS lowest,
                                  PHYSICAL_ADDRESS highest,
