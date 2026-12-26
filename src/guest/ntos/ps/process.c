@@ -55,8 +55,14 @@ typedef struct _PSP_WIN_HANDLE_TABLE {
   ULONG64 HandleTableLock;
 } PSP_WIN_HANDLE_TABLE;
 
+#define CID_BATCH 256u
+#define CID_LAST 0xFFFFu
+
 static PVOID *g_cid_table;
 static ULONG g_cid_capacity;
+/* A freed id goes to the back of the line, as in PspCidTable. */
+static USHORT *g_cid_next;
+static ULONG g_cid_first, g_cid_last, g_cid_grown;
 static PSP_WIN_HANDLE_TABLE *g_win_cid_table;
 static ULONG64 *g_win_cid_l1;
 static PSP_WIN_CID_ENTRY *g_win_cid_l0;
@@ -161,10 +167,42 @@ BOOLEAN PsEnumWinCidTable(PVOID routine_ptr, PVOID context, PHANDLE found)
   return FALSE;
 }
 
+static void cid_push(ULONG i)
+{
+  if (g_cid_next[i])
+    return;
+
+  g_cid_next[i] = CID_LAST;
+  if (g_cid_first)
+    g_cid_next[g_cid_last] = (USHORT)i;
+  else
+    g_cid_first = i;
+  g_cid_last = i;
+}
+
+static ULONG cid_pop(void)
+{
+  if (!g_cid_first && g_cid_grown < g_cid_capacity) {
+    ULONG end = g_cid_grown + CID_BATCH;
+    for (ULONG i = g_cid_grown ? g_cid_grown : 2; i < end; i++)
+      cid_push(i);
+    g_cid_grown = end;
+  }
+
+  ULONG i = g_cid_first;
+  if (i) {
+    g_cid_first = g_cid_next[i] == CID_LAST ? 0 : g_cid_next[i];
+    g_cid_next[i] = 0;
+  }
+  return i;
+}
+
 NTSTATUS PspAllocateId(PVOID object, PHANDLE id)
 {
     ULONG64 state = KiAcquireRawLock(&g_cid_lock);
-    for (ULONG i = 2; i < g_cid_capacity; i++) {
+    ULONG i;
+    while ((i = cid_pop())) {
+        /* A reserved id may still be in line. */
         if (!g_cid_table[i]) {
             g_cid_table[i] = object;
             win_cid_set(i, object);
@@ -201,6 +239,8 @@ void PspFreeId(HANDLE id)
     if (i < g_cid_capacity) {
         g_cid_table[i] = nullptr;
         win_cid_set(i, nullptr);
+        if (i > 1)
+            cid_push(i);
     }
     KiReleaseRawLock(&g_cid_lock, state);
 }
@@ -2837,6 +2877,7 @@ void PsInitialize(void)
     InitializeListHead(&PsActiveProcessHead);
     g_cid_capacity = 65536 / 4;
     g_cid_table = ExAllocatePool2(POOL_FLAG_NON_PAGED, g_cid_capacity * sizeof(PVOID), KI_TAG('P', 's', 'C', 'i'));
+    g_cid_next = ExAllocatePool2(POOL_FLAG_NON_PAGED, g_cid_capacity * sizeof(USHORT), KI_TAG('P', 's', 'C', 'n'));
     g_win_cid_table = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*g_win_cid_table), KI_TAG('P', 's', 'C', 't'));
     g_win_cid_l1 = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, KI_TAG('P', 's', 'C', '1'));
     g_win_cid_l0 = ExAllocatePool2(POOL_FLAG_NON_PAGED, g_cid_capacity * sizeof(PSP_WIN_CID_ENTRY), KI_TAG('P', 's', 'C', '0'));
