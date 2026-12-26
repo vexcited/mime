@@ -37,6 +37,8 @@ struct D3dSwapChain {
     BOOL windowed_saved;
     RECT windowed_rect;
     LONG windowed_style, windowed_ex_style;
+    BOOL mode_changed;
+    WCHAR mode_device[32];
     D3dResource *back;
     /* a multisampled back buffer resolves here before the blit. */
     D3dResource *resolved;
@@ -903,8 +905,32 @@ static BOOL fullscreen_style(LONG style, LONG ex_style)
     return !(style & 0x80CF0000) && (ex_style & 0x789) == WS_EX_TOPMOST;
 }
 
+static BOOL apply_fullscreen_mode(D3dSwapChain *sc, LPCWSTR device_name,
+                                  UINT width, UINT height)
+{
+  if (!width || !height)
+    return FALSE;
+  DEVMODEW cur = {.dmSize = sizeof(cur)};
+  if (!EnumDisplaySettingsW(device_name, ENUM_CURRENT_SETTINGS, &cur))
+    return FALSE;
+  if (cur.dmPelsWidth == width && cur.dmPelsHeight == height)
+    return FALSE;
+  DEVMODEW req = {.dmSize = sizeof(req)};
+  req.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+  req.dmPelsWidth = width;
+  req.dmPelsHeight = height;
+  if (ChangeDisplaySettingsExW(device_name, &req, nullptr, CDS_FULLSCREEN,
+                               nullptr) != DISP_CHANGE_SUCCESSFUL)
+    return FALSE;
+  sc->mode_changed = TRUE;
+  lstrcpynW(sc->mode_device, device_name ? device_name : L"",
+            RTL_NUMBER_OF(sc->mode_device));
+  return TRUE;
+}
+
 static void enter_fullscreen(D3dSwapChain *sc, IDXGIOutput *output)
 {
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
   LONG style = GetWindowLongW(sc->window, GWL_STYLE);
   LONG ex_style = GetWindowLongW(sc->window, GWL_EXSTYLE);
   if (!fullscreen_style(style, ex_style)) {
@@ -919,6 +945,12 @@ static void enter_fullscreen(D3dSwapChain *sc, IDXGIOutput *output)
   DXGI_OUTPUT_DESC desc;
   if (FAILED(output->lpVtbl->GetDesc(output, &desc)))
     return;
+
+  if (apply_fullscreen_mode(sc, desc.DeviceName, sc->desc.Width,
+                            sc->desc.Height)) {
+    if (FAILED(output->lpVtbl->GetDesc(output, &desc)))
+      return;
+  }
 
   RECT r = desc.DesktopCoordinates;
   LONG width = r.right - r.left;
@@ -965,6 +997,12 @@ static void disown(D3dSwapChain *sc)
 static void leave_fullscreen(D3dSwapChain *sc)
 {
     disown(sc);
+    if (sc->mode_changed) {
+        ChangeDisplaySettingsExW(sc->mode_device[0] ? sc->mode_device : nullptr,
+                                 nullptr, nullptr, 0, nullptr);
+        sc->mode_changed = FALSE;
+        sc->mode_device[0] = 0;
+    }
     if (!sc->windowed_saved)
         return;
     SetWindowLongW(sc->window, GWL_STYLE, sc->windowed_style);
@@ -1105,8 +1143,23 @@ static HRESULT STDMETHODCALLTYPE sc_resize_target(IDXGISwapChain4 *iface, const 
     D3dSwapChain *sc = impl(iface);
     if (!mode || sc->composition)
         return DXGI_ERROR_INVALID_CALL;
-    if (sc->fullscreen_state || !mode->Width || !mode->Height)
+    if (!mode->Width || !mode->Height)
         return S_OK;
+    if (sc->fullscreen_state) {
+        if (sc->owned) {
+            DXGI_OUTPUT_DESC desc;
+            if (SUCCEEDED(sc->owned->lpVtbl->GetDesc(sc->owned, &desc))) {
+                if (apply_fullscreen_mode(sc, desc.DeviceName, mode->Width,
+                                          mode->Height))
+                    sc->owned->lpVtbl->GetDesc(sc->owned, &desc);
+                RECT r = desc.DesktopCoordinates;
+                SetWindowPos(sc->window, HWND_TOPMOST, r.left, r.top,
+                             r.right - r.left, r.bottom - r.top,
+                             SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+        }
+        return S_OK;
+    }
     RECT rect = {0, 0, mode->Width, mode->Height};
     AdjustWindowRectEx(&rect, GetWindowLongW(sc->window, GWL_STYLE), FALSE, GetWindowLongW(sc->window, GWL_EXSTYLE));
     SetWindowPos(sc->window, nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
