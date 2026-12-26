@@ -9,7 +9,7 @@
 #include "../dxbc/dxbc.h"
 
 /* part of the keys of caches, for code that compiles to something else than before. */
-#define DXIL_REVISION 10u
+#define DXIL_REVISION 11u
 
 /* whether the container holds dxil rather than dxbc. */
 int dxil_is(const void *bytecode, size_t length);

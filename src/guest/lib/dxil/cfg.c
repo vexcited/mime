@@ -1054,14 +1054,10 @@ static int region_merges(Cfg *c, uint32_t r)
     return c->error[0] ? -1 : 0;
 }
 
-/* a selection graph edge: not a return in place, break or continue. */
 static int region_edge(const Cfg *c, uint32_t r, uint32_t u, uint32_t t)
 {
-    if (terminal(c, u, t) || c->blocks[u].header == HEADER_LOOP || region_of(c, u) != r)
-        return 0;
-    if (r != DX_NONE && t == c->blocks[r].cont)
-        return 0;
-    return !leaves_region(c, r, t);
+  return !terminal(c, u, t) && c->blocks[u].header != HEADER_LOOP &&
+         region_of(c, u) == r && !leaves_region(c, r, t);
 }
 
 /*
@@ -1091,7 +1087,12 @@ static int funnel(Cfg *c)
             const CfgBlock *ub = &c->blocks[u];
             for (uint32_t i = 0; i < ub->succ_count; i++) {
                 uint32_t t = ub->succ[i];
-                if (t == m || cfg_dominates(c, h, t) || is_exit_block(&c->blocks[t]) || !region_edge(c, r, u, t))
+                /* A continue is legal on its own. When it is the merge,
+                 * dispatch must still redirect its edges or the next pass
+                 * wraps the same jump in another switch. */
+                if (t == m || (r != DX_NONE && t == c->blocks[r].cont) ||
+                    cfg_dominates(c, h, t) || is_exit_block(&c->blocks[t]) ||
+                    !region_edge(c, r, u, t))
                     continue;
                 int known = 0;
                 for (uint32_t k = 0; k < count; k++)
