@@ -398,6 +398,20 @@ static void export_linux_roots(const MimePaths *paths)
 }
 #endif
 
+static bool is_valid_host_pe(const char *path)
+{
+  struct stat st;
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 64)
+    return false;
+  int fd = open(path, O_RDONLY);
+  if (fd < 0)
+    return false;
+  unsigned char mz[2] = {};
+  ssize_t n = read(fd, mz, sizeof(mz));
+  close(fd);
+  return n == 2 && mz[0] == 'M' && mz[1] == 'Z';
+}
+
 bool mime_prepare_drive(const MimePaths *paths)
 {
     if (!create_skeleton(paths))
@@ -413,7 +427,13 @@ bool mime_prepare_drive(const MimePaths *paths)
         for (char *c = path; *c; c++)
             if (*c == '\\')
                 *c = '/';
-        unlink(path);
+        bool preserve_host =
+            !h->entries[i].genuine &&
+            (!strcasecmp(h->entries[i].path, "\\Windows\\System32\\xinput1_3.dll") ||
+             !strcasecmp(h->entries[i].path, "\\Windows\\SysWOW64\\xinput1_3.dll")) &&
+            is_valid_host_pe(path);
+        if (!preserve_host)
+            unlink(path);
         char *leaf = strrchr(path, '/');
         *leaf = 0;
         if (!mime_dir_exists(path) && !make_dir_nocase(paths->drive_c, path + strlen(paths->drive_c) + 1)) {

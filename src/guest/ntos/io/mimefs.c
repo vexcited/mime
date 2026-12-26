@@ -781,6 +781,31 @@ static BOOLEAN rom_dir_has_children(PCUNICODE_STRING dir)
     return FALSE;
 }
 
+static BOOLEAN rom_allows_host_override(const MimeRomEntry *rom)
+{
+  if (!rom || rom->genuine)
+    return FALSE;
+  return !_stricmp(rom->path, "\\Windows\\System32\\xinput1_3.dll") ||
+         !_stricmp(rom->path, "\\Windows\\SysWOW64\\xinput1_3.dll");
+}
+
+static BOOLEAN rom_host_file_exists(ULONG volume, const MimeRomEntry *rom)
+{
+  if (!rom_allows_host_override(rom))
+    return FALSE;
+  WCHAR wpath[128];
+  ULONG n = 0;
+  while (n < sizeof(rom->path) && n < RTL_NUMBER_OF(wpath) && rom->path[n]) {
+    wpath[n] = (WCHAR)(UCHAR)rom->path[n];
+    n++;
+  }
+  if (!n)
+    return FALSE;
+  MimeFsInfo info;
+  return stat_name(volume, wpath, n, &info) &&
+         !(info.attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 /* host entries named like a rom file are stale copies, the rom wins. */
 static BOOLEAN shadowed_by_rom(PCUNICODE_STRING dir, const WCHAR *name, ULONG chars)
 {
@@ -793,7 +818,8 @@ static BOOLEAN shadowed_by_rom(PCUNICODE_STRING dir, const WCHAR *name, ULONG ch
     memcpy(path, dir->Buffer, dlen * sizeof(WCHAR));
     path[dlen] = '\\';
     memcpy(path + dlen + 1, name, chars * sizeof(WCHAR));
-    return HalRomFind(path, dlen + 1 + chars) != nullptr;
+    const MimeRomEntry *rom = HalRomFind(path, dlen + 1 + chars);
+    return rom != nullptr && !rom_allows_host_override(rom);
 }
 
 static NTSTATUS create_rom(PIRP irp, PFILE_OBJECT file, const MimeRomEntry *rom, ACCESS_MASK access, ULONG options,
@@ -2014,6 +2040,18 @@ static NTSTATUS NTAPI mimefs_create(PDEVICE_OBJECT device, PIRP irp)
         const MimeRomEntry *rom = HalRomFind(file->FileName.Buffer, chars);
         if (!rom) {
           rom = vulkan_icd_dll_alias(file->FileName.Buffer, chars, nullptr);
+        }
+        if (rom && rom_allows_host_override(rom)) {
+          MimeFsInfo host_info;
+          BOOLEAN host =
+            stat_name(vol->HostVolume, name, chars, &host_info) &&
+            !(host_info.attributes & FILE_ATTRIBUTE_DIRECTORY);
+          BOOLEAN replaces =
+            disposition == FILE_CREATE ||
+            disposition == FILE_SUPERSEDE ||
+            disposition == FILE_OVERWRITE_IF;
+          if (!(options & FILE_DIRECTORY_FILE) && (host || replaces))
+            rom = nullptr;
         }
         if (rom) {
             ExFreePool(req);
@@ -4761,7 +4799,8 @@ static NTSTATUS NTAPI mimefs_directory(PDEVICE_OBJECT device, PIRP irp)
             if (!rom)
                 break;
             name_chars = rom_child(dir, rom, de->name, RTL_NUMBER_OF(de->name));
-            if (!name_chars || !name_matches(fcb->Pattern.Buffer, plen, de->name, name_chars)) {
+            if (!name_chars || !name_matches(fcb->Pattern.Buffer, plen, de->name, name_chars) ||
+                rom_host_file_exists(fcb->Volume, rom)) {
                 fcb->RomIndex++;
                 continue;
             }
@@ -7790,8 +7829,11 @@ static void usn_build_host_snapshot(ULONG gen)
         BOOLEAN is_dir = (de->info.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         BOOLEAN is_rp =
           (de->info.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-        if (!is_dir && flen && HalRomFind(full, flen))
-          continue;
+        if (!is_dir && flen) {
+          const MimeRomEntry *rom = HalRomFind(full, flen);
+          if (rom && !rom_allows_host_override(rom))
+            continue;
+        }
         if (names_used + nlen <= names_cap) {
           MIMEFS_USN_SNAP_ENTRY *se = &entries[ecount++];
           se->FileId = de->info.file_id
@@ -7910,6 +7952,8 @@ static NTSTATUS enum_usn_data(PIRP irp, PIO_STACK_LOCATION stack,
         break;
       }
       if (!mime_rom_visible(rom, HalBootInfo->rom_hardware))
+        continue;
+      if (rom_host_file_exists(MIME_FS_VOLUME_SYSTEM, rom))
         continue;
       ULONG plen = 0;
       while (plen < sizeof(rom->path) && rom->path[plen])
