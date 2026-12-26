@@ -2426,9 +2426,10 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
       if (!g_host_svm_enabled)
         continue;
       host_cpuid(0x8000000Au, 0, host);
-      e->eax &= host[0];
-      e->ebx = e->ebx < host[1] ? e->ebx : host[1];
-      e->edx &= host[3];
+      e->eax = host[0];
+      e->ebx = host[1];
+      e->ecx = host[2];
+      e->edx = host[3];
     }
     if (vendor_is_amd_like() &&
         (e->function == 0x8000001Du || e->function == 0x80000026u))
@@ -2455,7 +2456,7 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
       if (max_logical > 255u)
         max_logical = 255u;
       e->ebx = (host[1] & 0x0000FFFFu) | (max_logical << 16);
-      if (!g_xapic)
+      if (!g_xapic || (host[2] & (1u << 21)))
         e->ecx |= (1u << 21);
       else
         e->ecx &= ~(1u << 21);
@@ -2468,7 +2469,10 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
       else
         e->edx &= ~(1u << 28);
       /* Hyper-V hides MONITOR/MWAIT since CPUID VM exits disarm the monitor. */
-      e->ecx &= ~(1u << 3);
+      if (!vm->hv_vbs_active && (host[2] & (1u << 3)))
+        e->ecx |= (1u << 3);
+      else
+        e->ecx &= ~(1u << 3);
       if (g_emulate_intel_pmu && vendor_is_intel() &&
           (host[2] & (1u << 15)))
         e->ecx |= (1u << 15);
@@ -2513,6 +2517,7 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
       e->edx &= host[3];
       if (e->index == 0) {
         e->ebx &= ~(1u << 2);
+        e->ebx |= host[1] & ((1u << 12) | (1u << 15));
         e->ecx &= ~((1u << 5) | (1u << 30));
         g_intel_waitpkg = false;
         if (vendor_is_intel()) {
@@ -2562,20 +2567,34 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
       e->edx &= host[3];
     }
     if (e->function == 5u) {
-      e->eax = 0;
-      e->ebx = 0;
-      e->ecx = 0;
-      e->edx = 0;
+      if (!vm->hv_vbs_active) {
+        host_cpuid_pinned(cpu0, 5u, 0, host);
+        e->eax = host[0];
+        e->ebx = host[1];
+        e->ecx = host[2];
+        e->edx = host[3];
+      }
+      else {
+        e->eax = 0;
+        e->ebx = 0;
+        e->ecx = 0;
+        e->edx = 0;
+      }
     }
     if (e->function == 0x80000007u) {
       host_cpuid(0x80000007u, 0, host);
-      e->ebx &= host[1];
-      e->ebx &= ~(1u << 3);
-      e->edx &= host[3];
-      if (vendor_is_amd_like())
-        e->edx |= host[3] & ((1u << 8) | (1u << 7));
-      else
+      if (vendor_is_amd_like()) {
+        e->eax = host[0];
+        e->ebx = host[1];
+        e->ecx = host[2];
+        e->edx = host[3];
+      }
+      else {
+        e->ebx &= host[1];
+        e->ebx &= ~(1u << 3);
+        e->edx &= host[3];
         e->edx |= host[3] & (1u << 8);
+      }
     }
     if (vendor_is_amd_like() &&
         (e->function == 0x80000021u || e->function == 0x80000022u)) {
@@ -2584,6 +2603,9 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
       e->ebx &= host[1];
       e->ecx &= host[2];
       e->edx &= host[3];
+      if (e->function == 0x80000021u) {
+        e->eax |= host[0] & (1u << 3);
+      }
       if (e->function == 0x80000022u) {
         if (!g_enable_pmu) {
           e->eax = 0;
@@ -2601,10 +2623,12 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
       e->ecx &= host[2];
       e->edx &= host[3];
       if (vendor_is_amd_like()) {
-        uint32_t safe_ecx = (1u << 0) | (1u << 1) | (1u << 4) | (1u << 5) |
-                            (1u << 6) | (1u << 7) | (1u << 8) | (1u << 22);
+        uint32_t safe_ecx = (1u << 0) | (1u << 1) | (1u << 3) | (1u << 4) |
+                            (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) |
+                            (1u << 10) | (1u << 12) | (1u << 13) | (1u << 17) |
+                            (1u << 22) | (1u << 24) | (1u << 26) | (1u << 28) |
+                            (1u << 30);
         e->ecx |= host[2] & safe_ecx;
-        e->ecx &= ~(1u << 3);
         if (g_mwaitx && (host[2] & (1u << 29)))
           e->ecx |= (1u << 29);
         else
@@ -2664,11 +2688,42 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
     vm->logical_per_pkg ? vm->logical_per_pkg : vm->vcpu_count;
   uint32_t max_std[4] = {};
   host_cpuid_pinned(cpu0, 0, 0, max_std);
+  if (!vm->hv_vbs_active && max_std[0] >= 5u) {
+    host_cpuid_pinned(cpu0, 1u, 0, host);
+    if (host[2] & (1u << 3))
+      host_leaf(cpu0, 5u);
+  }
   if (max_std[0] >= 0xBu) {
     set_leaf(0xB, 0, true, g_smt_shift, g_threads_per_core, (1u << 8) | 0u, 0);
     set_leaf(0xB, 1, true, g_pkg_shift, pkg_logical, (2u << 8) | 1u, 0);
     for (uint32_t s = 2u; s < 12u; s++)
       set_leaf(0xB, s, true, 0, 0, s, 0);
+  }
+  if (max_std[0] >= 0xFu) {
+    host_cpuid_pinned(cpu0, 0xFu, 0, host);
+    if (host[0] || host[1] || host[2] || host[3]) {
+      set_leaf(0xFu, 0, true, host[0], host[1], host[2], host[3]);
+      for (uint32_t sub = 1u; sub < 4u; sub++) {
+        if (host[3] & (1u << sub)) {
+          uint32_t s[4] = {};
+          host_cpuid_pinned(cpu0, 0xFu, sub, s);
+          set_leaf(0xFu, sub, true, s[0], s[1], s[2], s[3]);
+        }
+      }
+    }
+  }
+  if (max_std[0] >= 0x10u) {
+    host_cpuid_pinned(cpu0, 0x10u, 0, host);
+    if (host[0] || host[1] || host[2] || host[3]) {
+      set_leaf(0x10u, 0, true, host[0], host[1], host[2], host[3]);
+      for (uint32_t sub = 1u; sub < 4u; sub++) {
+        if (host[1] & (1u << sub)) {
+          uint32_t s[4] = {};
+          host_cpuid_pinned(cpu0, 0x10u, sub, s);
+          set_leaf(0x10u, sub, true, s[0], s[1], s[2], s[3]);
+        }
+      }
+    }
   }
 
   uint32_t max_ext[4] = {};
@@ -2757,7 +2812,10 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
     }
   }
   else if (vendor_is_amd_like()) {
-    static const uint32_t leaves[] = {0x80000005u, 0x80000019u, 0x8000001Au};
+    static const uint32_t leaves[] = {
+      0x80000005u, 0x80000019u, 0x8000001Au,
+      0x8000001Bu, 0x8000001Fu, 0x80000020u,
+    };
     for (size_t i = 0; i < sizeof(leaves) / sizeof(leaves[0]); i++) {
       if (max_ext[0] >= leaves[i])
         host_leaf(cpu0, leaves[i]);
@@ -2776,6 +2834,11 @@ static bool load_cpuid(MimeVm *vm, bool umsr_ok)
     if (max_ext[0] >= 0x8000001Eu) {
       host_cpuid(0x8000001Eu, 0, host);
       set_leaf(0x8000001Eu, 0, false, host[0], host[1], host[2], host[3]);
+    }
+    if (max_ext[0] >= 0x80000023u) {
+      host_cpuid(0x80000023u, 0, host);
+      if (!host[0] && !host[1] && !host[2] && !host[3])
+        set_leaf(0x80000023u, 0, false, 0, 0, 0, 0);
     }
     if (max_ext[0] >= 0x80000026u) {
       uint32_t s = 0;
@@ -3159,6 +3222,7 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size,
         mime_error("kvm cannot keep the local apics in the kernel: %s", strerror(errno));
         return false;
     }
+    detect_cpu_vendor(vm);
     struct kvm_enable_cap triple = {.cap = KVM_CAP_X86_TRIPLE_FAULT_EVENT};
     int triple_event = ioctl(vm->vm_fd, KVM_ENABLE_CAP, &triple) == 0;
 #ifdef KVM_CAP_DISABLE_QUIRKS2
@@ -3178,7 +3242,8 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size,
       want |= (uint64_t)KVM_X86_QUIRK_OUT_7E_INC_RIP;
 #endif
 #ifdef KVM_X86_QUIRK_MISC_ENABLE_NO_MWAIT
-      want |= (uint64_t)KVM_X86_QUIRK_MISC_ENABLE_NO_MWAIT;
+      if (vendor_is_intel_like())
+        want |= (uint64_t)KVM_X86_QUIRK_MISC_ENABLE_NO_MWAIT;
 #endif
       uint64_t mask = (uint64_t)(unsigned int)quirks & want;
       if (mask) {
@@ -3202,7 +3267,6 @@ bool mime_vm_create(MimeVm *vm, const MimePaths *paths, uint64_t ram_size,
 #endif
     if (!triple_event)
         mime_error("kvm cannot report the state of a triple fault: %s", strerror(errno));
-    detect_cpu_vendor(vm);
     compute_guest_topology(vm);
     g_xapic = host_wants_xapic(vm->max_apic_id);
     g_mwaitx = guest_runs_mwaitx(vm);
