@@ -1263,16 +1263,41 @@ MimePwStream *mime_pipewire_open(const MimePwProgram *program, bool capture, uin
 {
     if (!g_loop || !channels || channels > 8)
         return nullptr;
-    /* a device the guest names is told by the name the server knows it by. */
+    /* a device the guest names is told by the name the server knows it by.
+     * when the guest opens the endpoint exposed as default, follow the server's
+     * active default sink/source (including virtual sinks such as Sunshine's
+     * sink-sunshine-stereo) instead of pinning to the fallback hardware node. */
     char target[256] = "";
     if (device) {
         pthread_mutex_lock(&g_lock);
-        for (const Object *o = g_alive ? g_objects : nullptr; o; o = o->next)
-            if (o->kind == KIND_NODE && o->id == device && o->capture == capture)
+        bool found = false;
+        uint32_t first_visible = 0;
+        uint32_t matched_default = 0;
+        for (const Object *o = g_alive ? g_objects : nullptr; o; o = o->next) {
+            if (o->kind != KIND_NODE || o->capture != capture || !o->description[0])
+                continue;
+            const Object *card = nullptr;
+            for (const Object *c = g_objects; c && !card; c = c->next)
+                if (c->kind == KIND_DEVICE && c->id == o->device)
+                    card = c;
+            if (is_virtual_node(o, card))
+                continue;
+            if (!first_visible)
+                first_visible = o->id;
+            if (!matched_default && g_default[capture][0] && !strcmp(g_default[capture], o->name))
+                matched_default = o->id;
+            if (o->id == device) {
+                found = true;
                 copy(target, sizeof(target), o->name);
+            }
+        }
+        uint32_t default_id = matched_default ? matched_default : first_visible;
+        bool is_default = found && device == default_id;
         pthread_mutex_unlock(&g_lock);
-        if (!target[0])
+        if (!found)
             return nullptr;
+        if (is_default)
+            target[0] = 0;
     }
     MimePwStream *s = calloc(1, sizeof(*s));
     if (!s)
