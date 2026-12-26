@@ -242,7 +242,7 @@ typedef struct MvkD12PipeCache {
 } MvkD12PipeCache;
 
 #define D12_HOST_SPIRV_MAGIC 0x56505344u
-#define D12_HOST_SPIRV_VERSION 1u
+#define D12_HOST_SPIRV_VERSION 2u
 #define D12_HOST_SPIRV_MAX_FILE (256ull << 20)
 #define D12_HOST_VKPIPE_MAX_FILE (128ull << 20)
 
@@ -322,9 +322,11 @@ static void host_spirv_cache_init(MvkD12PipeCache *pc, const char *dir)
         }
         if (!stage_find_locked(pc, rec.h0, rec.h1)) {
             StageEntry *e = calloc(1, sizeof(*e));
-            if (e && stage_put_locked(pc, e)) {
+            if (e) {
                 e->h0 = rec.h0;
                 e->h1 = rec.h1;
+            }
+            if (e && stage_put_locked(pc, e)) {
                 e->state = ENTRY_READY;
                 e->spirv = spv;
                 e->spirv_words = rec.spirv_words;
@@ -702,13 +704,15 @@ static bool get_stage(MvkD12PipeCache *pc, const MvkD12HostStage *s, bool cache_
         return false;
     }
     e = calloc(1, sizeof(*e));
+    if (e) {
+        e->h0 = out->h0;
+        e->h1 = out->h1;
+    }
     if (!e || !stage_put_locked(pc, e)) {
         free(e);
         pthread_mutex_unlock(&pc->stage_lock);
         return false;
     }
-    e->h0 = out->h0;
-    e->h1 = out->h1;
     e->state = ENTRY_COMPILING;
     pthread_mutex_unlock(&pc->stage_lock);
 
@@ -867,13 +871,15 @@ static VkPipeline gpl_get_or_create(MvkConnection *c, MvkD12PipeCache *pc, VkDev
         return lib;
     }
     e = calloc(1, sizeof(*e));
+    if (e) {
+        e->h0 = h0;
+        e->h1 = h1;
+    }
     if (!e || !gpl_put_locked(pc, e)) {
         free(e);
         pthread_mutex_unlock(&pc->gpl_lock);
         return VK_NULL_HANDLE;
     }
-    e->h0 = h0;
-    e->h1 = h1;
     e->kind = kind;
     e->layout = layout;
     e->state = ENTRY_COMPILING;
