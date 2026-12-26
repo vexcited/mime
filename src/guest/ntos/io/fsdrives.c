@@ -259,7 +259,7 @@ static void sync(void)
     if (!drives)
         return;
     ULONG64 count = 0;
-    if (HalHypercall(MIME_HC_FS_DRIVES, HalPhysicalOf(drives), MIME_FS_MAX_DRIVES, 0, 0, 0, 0, &count) !=
+    if (HalHypercallUnlocked(MIME_HC_FS_DRIVES, HalPhysicalOf(drives), MIME_FS_MAX_DRIVES, 0, 0, 0, 0, &count) !=
         MIME_HC_STATUS_OK) {
         ExFreePool(drives);
         return;

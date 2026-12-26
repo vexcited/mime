@@ -338,7 +338,7 @@ static NTSTATUS read_stored(ULONG64 host, ULONG up, SD_BLOB **stored, ULONG *dis
         if (!buffer)
             return STATUS_INSUFFICIENT_RESOURCES;
         ULONG64 result = 0;
-        ULONG64 hs = HalHypercall(MIME_HC_FS_GET_SD, host, HalPhysicalOf(buffer), room, up, 0, 0, &result);
+        ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_GET_SD, host, HalPhysicalOf(buffer), room, up, 0, 0, &result);
         ULONG length = (ULONG)result;
         if (hs == MIME_HC_STATUS_NO_MEMORY && length > room && length <= SD_MAX_LENGTH) {
             ExFreePool(buffer);
@@ -516,7 +516,7 @@ NTSTATUS MimeFsEffectiveSecurity(ULONG volume, ULONG64 host, PCUNICODE_STRING pa
 NTSTATUS MimeFsStoreSecurity(ULONG64 host, SD_BLOB *sd)
 {
     MimeFsSecurityChanged();
-    ULONG64 hs = HalHypercall(MIME_HC_FS_SET_SD, host, HalPhysicalOf(sd->Data), sd->Length, 0, 0, 0, nullptr);
+    ULONG64 hs = HalHypercallUnlocked(MIME_HC_FS_SET_SD, host, HalPhysicalOf(sd->Data), sd->Length, 0, 0, 0, nullptr);
     return host_status(hs);
 }
 

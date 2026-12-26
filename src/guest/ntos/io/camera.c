@@ -179,7 +179,7 @@ static void add_camera(CAMERA *c, const MimeCameraInfo *info)
     c->Formats = nullptr;
     ULONG64 count = 0;
     memset(g_formats, 0, FORMATS_PAGES * 4096);
-    if (HalMimeHypercall(MIME_HC_CAMERA_FORMATS, info->id, g_formats_pa, MIME_CAMERA_MAX_FORMATS, 0, 0, 0, &count) ==
+    if (HalHypercallUnlocked(MIME_HC_CAMERA_FORMATS, info->id, g_formats_pa, MIME_CAMERA_MAX_FORMATS, 0, 0, 0, &count) ==
             MIME_HC_STATUS_OK &&
         count) {
         if (count > MIME_CAMERA_MAX_FORMATS)
@@ -271,7 +271,7 @@ static void refresh(void)
 {
     ULONG64 count = 0;
     memset(g_page, 0, 4096);
-    if (HalMimeHypercall(MIME_HC_CAMERA_LIST, g_page_pa, 4096 / sizeof(MimeCameraInfo), 0, 0, 0, 0, &count) !=
+    if (HalHypercallUnlocked(MIME_HC_CAMERA_LIST, g_page_pa, 4096 / sizeof(MimeCameraInfo), 0, 0, 0, 0, &count) !=
         MIME_HC_STATUS_OK)
         return;
     MimeCameraInfo *list = g_page;
@@ -356,7 +356,7 @@ static void close_stream(CAMERA_FILE *f)
     if (!f->HasStream && !f->Block)
         return;
     if (f->HasStream)
-        HalMimeHypercall(MIME_HC_CAMERA_CLOSE, f->Stream, 0, 0, 0, 0, 0, nullptr);
+        HalHypercallUnlocked(MIME_HC_CAMERA_CLOSE, f->Stream, 0, 0, 0, 0, 0, nullptr);
     f->HasStream = FALSE;
     f->Running = FALSE;
     unmap_stream(f);
@@ -426,7 +426,7 @@ static NTSTATUS open_stream(CAMERA_FILE *f, CAMERA *c, const MimeCameraOpen *req
         f->Owner = PsGetCurrentProcess();
         ObReferenceObject(f->Owner);
         ULONG64 stream = 0;
-        status = from_host(HalMimeHypercall(MIME_HC_CAMERA_OPEN, c->Info.id, f->Pa, size, 0, 0, 0, &stream));
+        status = from_host(HalHypercallUnlocked(MIME_HC_CAMERA_OPEN, c->Info.id, f->Pa, size, 0, 0, 0, &stream));
         if (NT_SUCCESS(status)) {
             f->Stream = stream;
             f->HasStream = TRUE;
@@ -567,7 +567,7 @@ static NTSTATUS NTAPI camera_control(PDEVICE_OBJECT device, PIRP irp)
             status = STATUS_INVALID_DEVICE_STATE;
         } else {
             BOOLEAN run = *(ULONG *)buf != 0;
-            status = from_host(HalMimeHypercall(MIME_HC_CAMERA_START, f->Stream, run, 0, 0, 0, 0, nullptr));
+            status = from_host(HalHypercallUnlocked(MIME_HC_CAMERA_START, f->Stream, run, 0, 0, 0, 0, nullptr));
             if (NT_SUCCESS(status))
                 f->Running = run;
         }
@@ -584,7 +584,7 @@ static NTSTATUS NTAPI camera_control(PDEVICE_OBJECT device, PIRP irp)
         memcpy(&req, buf, sizeof(req));
         req.id = c->Info.id;
         memcpy(g_page, &req, sizeof(req));
-        status = from_host(HalMimeHypercall(MIME_HC_CAMERA_CONTROL, g_page_pa, 0, 0, 0, 0, 0, nullptr));
+        status = from_host(HalHypercallUnlocked(MIME_HC_CAMERA_CONTROL, g_page_pa, 0, 0, 0, 0, 0, nullptr));
         if (NT_SUCCESS(status)) {
             memcpy(buf, g_page, sizeof(req));
             /* the camera's own status, a control it lacks becomes STATUS_NOT_FOUND. */

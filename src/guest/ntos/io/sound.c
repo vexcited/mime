@@ -306,8 +306,9 @@ void IopSyncAudioEndpoints(void)
     return;
   for (ULONG capture = 0; capture < 2; capture++) {
     memset(g_list, 0, sizeof(*g_list));
-    if (HalMimeHypercall(MIME_HC_AUDIO_DEVICES, HalPhysicalOf(g_list), bytes,
-                         capture, 0, 0, 0, nullptr) == MIME_HC_STATUS_OK)
+    if (HalHypercallUnlocked(MIME_HC_AUDIO_DEVICES, HalPhysicalOf(g_list),
+                             bytes, capture, 0, 0, 0,
+                             nullptr) == MIME_HC_STATUS_OK)
       sync_direction(capture);
   }
 }

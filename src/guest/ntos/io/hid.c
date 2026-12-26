@@ -822,7 +822,8 @@ static NTSTATUS xusb_control(PAD_FILE *f, PAD *p, ULONG code, const UCHAR *in, U
                 right += boost < cap ? boost : cap;
             }
             ULONG64 v;
-            HalHypercall(MIME_HC_PAD_RUMBLE, p->HostId, in[2] * 257u, right * 257u, 0, 0, 0, &v);
+            HalHypercallUnlocked(MIME_HC_PAD_RUMBLE, p->HostId, in[2] * 257u,
+                                 right * 257u, 0, 0, 0, &v);
         }
         if (in[4] & 1)
             p->Led = in[1];

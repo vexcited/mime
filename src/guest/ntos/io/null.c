@@ -34,7 +34,7 @@ static NTSTATUS codec_ioctl(ULONG code, PUCHAR buf, ULONG in_len, ULONG out_len,
             return STATUS_INSUFFICIENT_RESOURCES;
         memcpy(HalPhysmap(pa), buf, in_len);
         ULONG64 handle = 0;
-        ULONG64 hc = HalHypercall(MIME_HC_CODEC, MIME_CODEC_OP_OPEN, pa, in_len, 0, 0, 0, &handle);
+        ULONG64 hc = HalHypercallUnlocked(MIME_HC_CODEC, MIME_CODEC_OP_OPEN, pa, in_len, 0, 0, 0, &handle);
         MmFreeContiguous(pa, chunk_pages);
         if (hc != MIME_HC_STATUS_OK || !handle)
             return hc == MIME_HC_STATUS_UNSUPPORTED ? STATUS_NOT_SUPPORTED : STATUS_IO_DEVICE_ERROR;
@@ -51,7 +51,7 @@ static NTSTATUS codec_ioctl(ULONG code, PUCHAR buf, ULONG in_len, ULONG out_len,
                    : code == IOCTL_MIME_CODEC_FLUSH ? MIME_CODEC_OP_FLUSH
                                                     : MIME_CODEC_OP_DRAIN;
         ULONG64 val = 0;
-        ULONG64 hc = HalHypercall(MIME_HC_CODEC, op, handle, 0, 0, 0, 0, &val);
+        ULONG64 hc = HalHypercallUnlocked(MIME_HC_CODEC, op, handle, 0, 0, 0, 0, &val);
         return hc == MIME_HC_STATUS_OK ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
     }
 
@@ -74,7 +74,7 @@ static NTSTATUS codec_ioctl(ULONG code, PUCHAR buf, ULONG in_len, ULONG out_len,
                 n = chunk_bytes;
             if (n)
                 memcpy(HalPhysmap(pa), buf + sizeof(hdr) + off, n);
-            hc = HalHypercall(MIME_HC_CODEC, MIME_CODEC_OP_SEND_CHUNK, hdr.Handle, pa, n, first ? 1 : 0, 0, &val);
+            hc = HalHypercallUnlocked(MIME_HC_CODEC, MIME_CODEC_OP_SEND_CHUNK, hdr.Handle, pa, n, first ? 1 : 0, 0, &val);
             first = FALSE;
             if (hc != MIME_HC_STATUS_OK)
                 break;
@@ -83,7 +83,7 @@ static NTSTATUS codec_ioctl(ULONG code, PUCHAR buf, ULONG in_len, ULONG out_len,
         MmFreeContiguous(pa, chunk_pages);
         if (hc != MIME_HC_STATUS_OK)
             return STATUS_IO_DEVICE_ERROR;
-        hc = HalHypercall(MIME_HC_CODEC, MIME_CODEC_OP_SEND_COMMIT, hdr.Handle, (ULONG64)hdr.Pts, (ULONG64)hdr.Duration,
+        hc = HalHypercallUnlocked(MIME_HC_CODEC, MIME_CODEC_OP_SEND_COMMIT, hdr.Handle, (ULONG64)hdr.Pts, (ULONG64)hdr.Duration,
                           0, 0, &val);
         if (hc != MIME_HC_STATUS_OK)
             return STATUS_IO_DEVICE_ERROR;
@@ -100,7 +100,7 @@ static NTSTATUS codec_ioctl(ULONG code, PUCHAR buf, ULONG in_len, ULONG out_len,
         if (!pa)
             return STATUS_INSUFFICIENT_RESOURCES;
         ULONG64 rc = 0;
-        ULONG64 hc = HalHypercall(MIME_HC_CODEC, MIME_CODEC_OP_RECV, handle, pa, 0, 0, 0, &rc);
+        ULONG64 hc = HalHypercallUnlocked(MIME_HC_CODEC, MIME_CODEC_OP_RECV, handle, pa, 0, 0, 0, &rc);
         if (hc != MIME_HC_STATUS_OK) {
             MmFreeContiguous(pa, chunk_pages);
             return STATUS_IO_DEVICE_ERROR;
@@ -123,7 +123,7 @@ static NTSTATUS codec_ioctl(ULONG code, PUCHAR buf, ULONG in_len, ULONG out_len,
                 if (n > chunk_bytes)
                     n = chunk_bytes;
                 ULONG64 got = 0;
-                hc = HalHypercall(MIME_HC_CODEC, MIME_CODEC_OP_READ_CHUNK, handle, off, pa, n, 0, &got);
+                hc = HalHypercallUnlocked(MIME_HC_CODEC, MIME_CODEC_OP_READ_CHUNK, handle, off, pa, n, 0, &got);
                 if (hc != MIME_HC_STATUS_OK || !got)
                     break;
                 memcpy(buf + sizeof(out) + off, HalPhysmap(pa), (SIZE_T)got);
@@ -152,7 +152,7 @@ static NTSTATUS codec_ioctl(ULONG code, PUCHAR buf, ULONG in_len, ULONG out_len,
             if (n > chunk_bytes)
                 n = chunk_bytes;
             ULONG64 got = 0;
-            ULONG64 hc = HalHypercall(MIME_HC_CODEC, MIME_CODEC_OP_READ_CHUNK, handle, off, pa, n, 0, &got);
+            ULONG64 hc = HalHypercallUnlocked(MIME_HC_CODEC, MIME_CODEC_OP_READ_CHUNK, handle, off, pa, n, 0, &got);
             if (hc != MIME_HC_STATUS_OK || !got)
                 break;
             memcpy(buf + off, HalPhysmap(pa), (SIZE_T)got);
