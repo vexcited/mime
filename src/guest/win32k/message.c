@@ -382,10 +382,10 @@ static LRESULT send_to_window(WND *w, UINT msg, WPARAM wparam, LPARAM lparam, UL
     W32THREAD *target = w->Thread;
     if (!target)
         return DefWindowProcKernel(w, msg, wparam, lparam);
-    if (target == W32GetThread())
-        return call_sent(w, msg, wparam, lparam, kind, size, TRUE);
     if (target->Destroying)
         return 0;
+    if (target == W32GetThread())
+        return call_sent(w, msg, wparam, lparam, kind, size, TRUE);
     return send_to_thread(target, w, msg, wparam, lparam, kind, size, FALSE, opts);
 }
 
@@ -1494,14 +1494,15 @@ static LRESULT deliver(WND *w, UINT msg, WPARAM wparam, LPARAM lparam, ULONG kin
 {
     W32THREAD *self = W32GetThread();
     W32THREAD *target = w->Thread;
-    BOOLEAN remote = target && target != self && !target->Destroying && !w->Header.Destroyed;
+    BOOLEAN alive = target && !target->Destroying && !w->Header.Destroyed;
+    BOOLEAN remote = alive && target != self;
     if (type == MIME_MSGCALL_SENDNOTIFY) {
         if (remote)
             return send_to_thread(target, w, msg, wparam, lparam, kind, size, TRUE, opts);
         return send_to_window(w, msg, wparam, lparam, kind, size, nullptr);
     }
     if (type == MIME_MSGCALL_SENDCALLBACK) {
-        if (remote)
+        if (remote || (alive && opts->Queued))
             return send_to_thread(target, w, msg, wparam, lparam, kind, size, TRUE, opts);
         LRESULT r = send_to_window(w, msg, wparam, lparam, kind, size, nullptr);
         if (self && opts->AsyncProc)

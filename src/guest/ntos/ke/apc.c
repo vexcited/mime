@@ -991,6 +991,8 @@ NTSTATUS NTAPI KeUserModeCallback(ULONG api, PVOID input, ULONG input_length, PV
     PPSP_SYSTEM_DLL dll = current_system_dll();
     if (!trap || !dll || !dll->KiUserCallbackDispatcher || ((PEPROCESS)thread->Process)->SystemProcess)
         return STATUS_NOT_SUPPORTED;
+    if (thread->Terminating)
+        return STATUS_THREAD_IS_TERMINATING;
     /*
      * every nested callback keeps its kernel frames. windows has no limit of depth, only the stacks end the nesting:
      * the stack gets more mapped room below it, as much as was reserved for it.

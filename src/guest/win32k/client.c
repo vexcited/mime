@@ -190,6 +190,8 @@ static NTSTATUS call_client(WND *w, ULONG index, PVOID message, ULONG length, CA
 {
     W32THREAD *t = W32GetThread();
     memset(result, 0, sizeof(*result));
+    if (t && t->Destroying)
+        return STATUS_THREAD_IS_TERMINATING;
     CALLBACK_WND now = {}, saved;
     if (w) {
         now.Hwnd = (ULONG64)(ULONG_PTR)WndHandle(w);
@@ -1106,6 +1108,8 @@ void ClientFreeExtraBytes(WND *w, PVOID bytes)
         ULONG64 Hwnd, Bytes;
     } m = {(ULONG64)(ULONG_PTR)WndHandle(w), (ULONG64)(ULONG_PTR)bytes};
     W32THREAD *t = W32GetThread();
+    if (t && t->Destroying)
+        return;
     if (t)
         t->CallbackDepth++;
     ULONG depth = UserLeaveAll();
@@ -1124,6 +1128,8 @@ void ClientFreeExtraBytes(WND *w, PVOID bytes)
 static NTSTATUS call_status(ULONG index, PVOID message, ULONG length)
 {
     W32THREAD *t = W32GetThread();
+    if (t && t->Destroying)
+        return STATUS_THREAD_IS_TERMINATING;
     if (t)
         t->CallbackDepth++;
     ULONG depth = UserLeaveAll();
