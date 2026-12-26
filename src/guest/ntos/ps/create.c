@@ -1084,7 +1084,7 @@ typedef struct PSP_ATTRIBUTES {
     PSIZE_T TebAddressLength;
     PVOID ImageInfo; /* where the SECTION_IMAGE_INFORMATION of the image goes, and its length. */
     PSIZE_T ImageInfoLength;
-    ULONG StdHandleFlags; /* PS_STD_HANDLE_INFO: the duplicate state in bits 0 and 1, pseudo handles in bits 2 to 4. */
+    ULONG StdHandleState; /* bits 0 and 1 of PS_STD_HANDLE_INFO. */
     ULONG StdHandleSubsystem;
 } PSP_ATTRIBUTES;
 
@@ -1237,13 +1237,15 @@ static NTSTATUS capture_one(const PS_ATTRIBUTE *attribute, PSP_ATTRIBUTES *a)
     case PS_ATTRIBUTE_MEMORY_RESERVE:
         return size == 16 || size == 24 ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
     case PS_ATTRIBUTE_STD_HANDLE_INFO: {
-        if (size != 8 && size != 16)
-            return STATUS_INVALID_PARAMETER;
         ULONG info[2];
         VALUE(8, info);
-        a->StdHandleFlags = info[0];
+        /* Windows no longer takes the mask of pseudo handles in bits 2 to 4. */
+        if (info[0] & 0x1C)
+          return STATUS_NOT_SUPPORTED;
+        a->StdHandleState = info[0] & 3;
         a->StdHandleSubsystem = info[1];
-        return STATUS_SUCCESS;
+        return a->StdHandleState == 3 ? STATUS_INVALID_PARAMETER
+                                      : STATUS_SUCCESS;
     }
     case PS_ATTRIBUTE_ENABLE_OPTIONAL_XSTATE_FEATURES:
         return size == 8 ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
@@ -1374,48 +1376,86 @@ static MIME_PARAMETERS32 *parameters32(PEPROCESS process)
     return peb32 ? (MIME_PARAMETERS32 *)(ULONG_PTR)peb32->ProcessParameters : nullptr;
 }
 
+/* a wow64 creator keeps its standard handles in its 32-bit parameters. */
+static NTSTATUS read_std_handles(PEPROCESS creator, HANDLE values[3])
+{
+  NTSTATUS status;
+  if (creator->Wow64Peb) {
+    const MIME_PEB32 *peb = creator->Wow64Peb;
+    ULONG at, low[3];
+    status = KiCopyFromUser(&at, &peb->ProcessParameters, sizeof(at));
+    if (!NT_SUCCESS(status))
+      return status;
+    const MIME_PARAMETERS32 *p32 = (const void *)(ULONG_PTR)at;
+    status = KiCopyFromUser(low, &p32->StandardInput, sizeof(low));
+    for (int i = 0; NT_SUCCESS(status) && i < 3; i++)
+      values[i] = (HANDLE)(ULONG_PTR)low[i];
+    return status;
+  }
+  PRTL_USER_PROCESS_PARAMETERS pp;
+  status = KiCopyFromUser(&pp, &creator->Peb->ProcessParameters, sizeof(pp));
+  if (!NT_SUCCESS(status))
+    return status;
+  return KiCopyFromUser(values, &pp->StandardInput, 3 * sizeof(HANDLE));
+}
+
 /*
  * PS_STD_HANDLE_INFO. Windows PspSetupUserProcessAddressSpace duplicates
  * the creator's standard handles on PsRequestDuplicate whenever the child
  * matches StdHandleSubsystem, even with INHERIT_HANDLES set, using
- * DUPLICATE_SAME_ACCESS | DUPLICATE_SAME_ATTRIBUTES.
+ * DUPLICATE_SAME_ACCESS | DUPLICATE_SAME_ATTRIBUTES. a handle it cannot
+ * duplicate leaves the child's parameter alone, which may hold a hotkey or a
+ * monitor. PsAlwaysDuplicate takes the parameters' own handles, and must
+ * duplicate them all.
  */
-static void duplicate_std_handles(PEPROCESS process, PEPROCESS creator, PEPROCESS parent, const PSP_ATTRIBUTES *a)
+static NTSTATUS duplicate_std_handles(PEPROCESS process, PEPROCESS creator,
+                                      PEPROCESS parent, const PSP_ATTRIBUTES *a)
 {
-    ULONG state = a->StdHandleFlags & 3;
-    if (!state || state == 3)
-        return;
-    if (state == 1 && process->Subsystem != a->StdHandleSubsystem)
-        return;
-    HANDLE values[3] = {};
-    PEPROCESS source = state == 1 ? creator : parent;
-    PKPROCESS saved = KiCurrentThread()->ApcStateProcess;
-    KiAttachProcess(state == 1 ? &creator->Pcb : &process->Pcb);
-    PRTL_USER_PROCESS_PARAMETERS pp = (state == 1 ? creator : process)->Peb->ProcessParameters;
-    values[0] = pp->StandardInput;
-    values[1] = pp->StandardOutput;
-    values[2] = pp->StandardError;
-    KiAttachProcess(saved);
-    for (int i = 0; i < 3; i++) {
-        if (!values[i] || ((a->StdHandleFlags & (4u << i)) && ((ULONG_PTR)values[i] & 3) == 3))
-            continue;
-        HANDLE copy = nullptr;
-        if (!NT_SUCCESS(ObDuplicateHandle(source, values[i], process, &copy, 0, 0, 6)))
-            copy = nullptr;
-        values[i] = copy;
-    }
+  BOOLEAN always = a->StdHandleState == 2;
+  if (!a->StdHandleState ||
+      (!always && process->Subsystem != a->StdHandleSubsystem))
+    return STATUS_SUCCESS;
+  HANDLE values[3], copies[3] = {};
+  NTSTATUS status = STATUS_SUCCESS;
+  PKPROCESS saved = KiCurrentThread()->ApcStateProcess;
+  if (always) {
     KiAttachProcess(&process->Pcb);
-    pp = process->Peb->ProcessParameters;
-    pp->StandardInput = values[0];
-    pp->StandardOutput = values[1];
-    pp->StandardError = values[2];
-    MIME_PARAMETERS32 *p32 = parameters32(process);
-    if (p32) {
-        p32->StandardInput = (ULONG)(ULONG_PTR)values[0];
-        p32->StandardOutput = (ULONG)(ULONG_PTR)values[1];
-        p32->StandardError = (ULONG)(ULONG_PTR)values[2];
-    }
+    memcpy(values, &process->Peb->ProcessParameters->StandardInput,
+           sizeof(values));
     KiAttachProcess(saved);
+  }
+  else {
+    status = read_std_handles(creator, values);
+  }
+  if (!NT_SUCCESS(status))
+    return status;
+  for (int i = 0; i < 3; i++) {
+    if (!values[i])
+      continue;
+    /* a pseudo handle would give the child its creator. */
+    status = (LONG)(ULONG_PTR)values[i] < 0
+                 ? STATUS_INVALID_HANDLE
+                 : ObDuplicateHandle(always ? parent : creator, values[i],
+                                     process, &copies[i], 0, 0, 6);
+    if (NT_SUCCESS(status))
+      continue;
+    if (always)
+      return status;
+    copies[i] = nullptr;
+  }
+  KiAttachProcess(&process->Pcb);
+  PHANDLE native = &process->Peb->ProcessParameters->StandardInput;
+  MIME_PARAMETERS32 *p32 = parameters32(process);
+  ULONG *wow64 = p32 ? &p32->StandardInput : nullptr;
+  for (int i = 0; i < 3; i++) {
+    if (!copies[i])
+      continue;
+    native[i] = copies[i];
+    if (wow64)
+      wow64[i] = (ULONG)(ULONG_PTR)copies[i];
+  }
+  KiAttachProcess(saved);
+  return STATUS_SUCCESS;
 }
 
 static NTSTATUS give_console_reference(PEPROCESS process)
@@ -1593,7 +1633,7 @@ NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process_handle, PHANDLE thread_handle
         if (NT_SUCCESS(status) && attrs.PriorityClass)
           status = PspSetPriorityClass(process, attrs.PriorityClass);
         if (NT_SUCCESS(status))
-            duplicate_std_handles(process, creator, parent, &attrs);
+            status = duplicate_std_handles(process, creator, parent, &attrs);
         /* a program that shares its creator's console gets its own handle to it, after the inherited ones. */
         if (NT_SUCCESS(status) && process->ConsoleShared)
             status = give_console_reference(process);
