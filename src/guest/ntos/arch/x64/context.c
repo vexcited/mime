@@ -402,6 +402,8 @@ static PKTHREAD g_prev_switched[MAXIMUM_PROCESSORS];
 static ULONG64 g_bk_code_lo;
 static ULONG64 g_bk_code_hi;
 static ULONG64 g_bk_code_span;
+static ULONG64 g_km_base;
+static ULONG g_km_size;
 static ULONG64 g_bk_canon[7];
 static BOOLEAN g_bk_canon_ready;
 
@@ -411,7 +413,8 @@ static BOOLEAN ensure_bk_code_bounds(void)
     return TRUE;
   PKLDR_DATA_TABLE_ENTRY km = MiKernelModule();
   PKLDR_DATA_TABLE_ENTRY bk = MiBackingKernelModule();
-  if (!km || !bk || km == bk || !bk->DllBase || !bk->SizeOfImage)
+  if (!km || !bk || km == bk || !km->DllBase || !km->SizeOfImage ||
+      !bk->DllBase || !bk->SizeOfImage)
     return FALSE;
   const UCHAR *base = (const UCHAR *)bk->DllBase;
   const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
@@ -436,6 +439,8 @@ static BOOLEAN ensure_bk_code_bounds(void)
   if (lo >= hi)
     return FALSE;
   g_bk_canon_ready = MiBackingCanonicalTable(g_bk_canon);
+  g_km_base = (ULONG64)(ULONG_PTR)km->DllBase;
+  g_km_size = km->SizeOfImage;
   g_bk_code_lo = lo;
   g_bk_code_span = hi - lo;
   __atomic_store_n(&g_bk_code_hi, hi, __ATOMIC_RELEASE);
@@ -448,9 +453,16 @@ static void unmask_thread_stack(PKTHREAD t)
   if (!n)
     return;
   ULONG64 top = (ULONG64)(ULONG_PTR)t->StackBase;
-  for (ULONG i = 0; i < n; i++)
-    *(ULONG64 *)(ULONG_PTR)(top - t->MaskedStack[i].Offset) =
-      t->MaskedStack[i].Value;
+  for (ULONG i = 0; i < n; i++) {
+    ULONG64 *slot = (ULONG64 *)(ULONG_PTR)(top - t->MaskedStack[i].Offset);
+    UCHAR idx = t->MaskedStack[i].CanonIdx;
+    ULONG64 expected =
+      idx < RTL_NUMBER_OF(g_bk_canon)
+        ? g_bk_canon[idx]
+        : g_km_base + t->MaskedStack[i].CanonRva;
+    if (*slot == expected)
+      *slot = t->MaskedStack[i].Value;
+  }
   t->MaskedStackCount = 0;
 }
 
@@ -489,10 +501,23 @@ static void mask_thread_stack(PKTHREAD t)
        a += 8u) {
     ULONG64 v = *(const ULONG64 *)(ULONG_PTR)a;
     if (v - lo < span) {
-      ULONG64 canon = fast ? g_bk_canon[((v >> 4) ^ (v >> 12)) % 7u]
-                           : MiCanonicalizeKernelFrame(v);
+      UCHAR idx = 0xFFu;
+      ULONG canon_rva = 0;
+      ULONG64 canon;
+      if (fast) {
+        idx = (UCHAR)(((v >> 4) ^ (v >> 12)) % RTL_NUMBER_OF(g_bk_canon));
+        canon = g_bk_canon[idx];
+      }
+      else {
+        canon = MiCanonicalizeKernelFrame(v);
+        if (canon < g_km_base || canon - g_km_base >= g_km_size)
+          continue;
+        canon_rva = (ULONG)(canon - g_km_base);
+      }
       if (canon && canon != v) {
         t->MaskedStack[n].Offset = (USHORT)(top - a);
+        t->MaskedStack[n].CanonIdx = idx;
+        t->MaskedStack[n].CanonRva = canon_rva;
         t->MaskedStack[n].Value = v;
         *(ULONG64 *)(ULONG_PTR)a = canon;
         n++;

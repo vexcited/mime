@@ -303,6 +303,8 @@ typedef struct _KTHREAD {
     ULONG MaskedStackCount;
     struct {
       USHORT Offset;
+      UCHAR CanonIdx;
+      ULONG CanonRva;
       ULONG64 Value;
     } MaskedStack[48];
 #endif
@@ -353,6 +355,9 @@ MIME_STATIC_ASSERT(offsetof(KTHREAD, Win32Thread) == 0x1c8, "Win32Thread");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, KernelApcDisable) == 0x1e4, "KernelApcDisable");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, SpecialApcDisable) == 0x1e6, "SpecialApcDisable");
 MIME_STATIC_ASSERT(offsetof(KTHREAD, StackAllocation) == 0x798, "KTHREAD private");
+#ifdef __x86_64__
+MIME_STATIC_ASSERT(sizeof(((PKTHREAD)0)->MaskedStack[0]) == 16, "MaskedStack entry");
+#endif
 
 /* the process as windows lays it out, the same way as KTHREAD: mime's own fields follow windows' EPROCESS. */
 typedef struct _KPROCESS {
