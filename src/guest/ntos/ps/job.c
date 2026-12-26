@@ -321,8 +321,8 @@ void PspInitializeJobs(void)
 
 /*
  * a process already in a job may only go into a job below its own, or into an empty job that then becomes a child of
- * its own. anything else, the same job included, is STATUS_ACCESS_DENIED. every job the process newly enters counts
- * it, so a job at its process limit refuses it.
+ * its own. a job it is already in, or one above, succeeds and changes nothing. anything else is STATUS_ACCESS_DENIED.
+ * every job the process newly enters counts it, so a job at its process limit refuses it.
  */
 static NTSTATUS join(EJOB *job, PEPROCESS process)
 {
@@ -333,10 +333,10 @@ static NTSTATUS join(EJOB *job, PEPROCESS process)
     EJOB *refused = nullptr;
     KIRQL irql;
     KeAcquireSpinLock(&g_lock, &irql);
-    EJOB *old = process->Job;
-    if (old == job) {
-        status = STATUS_ACCESS_DENIED;
-    } else {
+    EJOB *old = process->Job, *member = old;
+    while (member && member != job)
+      member = member->Parent;
+    if (!member) {
         ULONG all = chain_of(job, chain);
         if (old) {
             ULONG at = 0;
@@ -384,7 +384,7 @@ static NTSTATUS join(EJOB *job, PEPROCESS process)
     KeReleaseSpinLock(&g_lock, irql);
     if (refused)
         post(refused, JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT, nullptr);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status) || member)
         return status;
     if (old)
         ObDereferenceObject(old);
@@ -533,7 +533,7 @@ NTSTATUS NTAPI NtAssignProcessToJobObject(HANDLE job_handle, HANDLE process_hand
     status = PsReferenceProcessHandle(process_handle, PROCESS_SET_QUOTA | PROCESS_TERMINATE, &process);
     if (NT_SUCCESS(status)) {
         if (process->Terminating || process->SystemProcess)
-            status = STATUS_PROCESS_IS_TERMINATING;
+            status = STATUS_ACCESS_DENIED;
         else
             status = join(job, process);
         ObDereferenceObject(process);
