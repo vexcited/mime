@@ -67,6 +67,7 @@ static HRESULT lock(D9Buffer *b, UINT offset, UINT size, void **data, DWORD flag
                 map = D3D11_MAP_WRITE_DISCARD;
             } else if (!(flags & D3DLOCK_NOOVERWRITE) && b->used) {
                 wait_idle(d);
+                b->used = FALSE;
             }
             D3D11_MAPPED_SUBRESOURCE m;
             HRESULT hr = d->context->lpVtbl->Map(d->context, (ID3D11Resource *)b->buffer, 0, map, 0, &m);
