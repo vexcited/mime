@@ -320,6 +320,48 @@ static BOOLEAN read_reloc_block(PSECTION s, ULONG offset, IMAGE_BASE_RELOCATION 
     return !n || read_prototype(s, (ULONG64)s->RelocRva + offset + sizeof(*block), entries, n * 2);
 }
 
+/*
+ * has the host read a part of a file window before it is used with locks held:
+ * the first touch of a page the host does not have waits for the disk.
+ */
+static void touch_window(const UCHAR *file, ULONG64 offset, ULONG64 length)
+{
+  ULONG64 end = offset + length;
+
+  for (ULONG64 at = offset & ~(ULONG64)(PAGE_SIZE - 1); at < end;
+       at += PAGE_SIZE) {
+    UCHAR byte;
+
+    KiCopyUnlocked(&byte, file + at, sizeof(byte));
+  }
+}
+
+static void touch_relocations(PSECTION s)
+{
+  if (!s->SourcePa || !s->RelocSize ||
+      __atomic_load_n(&s->RelocIndexState, __ATOMIC_ACQUIRE))
+    return;
+
+  const UCHAR *file = HalPhysmap(s->SourcePa);
+  const IMAGE_NT_HEADERS64 *nt =
+    (const void *)(file + ((const IMAGE_DOS_HEADER *)file)->e_lfanew);
+  const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+
+  for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+    ULONG raw = MiImageRawSize(nt, &sec[i]);
+
+    if (s->RelocRva < sec[i].VirtualAddress ||
+        s->RelocRva - sec[i].VirtualAddress >= raw)
+      continue;
+
+    ULONG in = s->RelocRva - sec[i].VirtualAddress;
+    ULONG length = raw - in < s->RelocSize ? raw - in : s->RelocSize;
+
+    touch_window(file, (ULONG64)sec[i].PointerToRawData + in, length);
+    break;
+  }
+}
+
 /* maps each page to its relocation block. null when the table has a layout the index cannot describe. */
 static ULONG *reloc_index(PSECTION s)
 {
@@ -377,7 +419,12 @@ static ULONG *reloc_index(PSECTION s)
     for (ULONG b = 0; b < s->Image.BaseFieldWidth; b++)
         if (((s->Image.BaseFieldRva + b) >> PAGE_SHIFT) < s->PageCount)
             index[(s->Image.BaseFieldRva + b) >> PAGE_SHIFT] |= RELOC_HEADER;
-    s->RelocIndex = index;
+    ULONG *first = nullptr;
+    if (!__atomic_compare_exchange_n(&s->RelocIndex, &first, index, FALSE,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        ExFreePool(index);
+        index = first;
+    }
     __atomic_store_n(&s->RelocIndexState, 1, __ATOMIC_RELEASE);
     return index;
 }
@@ -1086,7 +1133,7 @@ static BOOLEAN image_has_dvrt(const UCHAR *data, ULONG64 size, const IMAGE_NT_HE
     if (off == ~0ull || off + 0xE6 > size)
         return FALSE;
     ULONG lc_size = 0;
-    memcpy(&lc_size, data + off, sizeof(lc_size));
+    KiCopyUnlocked(&lc_size, data + off, sizeof(lc_size));
     if (lc_size < 0xE6)
         return FALSE;
     ULONG64 dvrt = 0;
@@ -1101,6 +1148,7 @@ static NTSTATUS create_source_image(PFILE_OBJECT file, ULONG64 pa, ULONG64 size,
 {
     const UCHAR *data = HalPhysmap(pa);
     MI_IMAGE_INFO info;
+    touch_window(data, 0, 1);
     NTSTATUS status = MiParseImageHeaders(data, size, &info);
     if (!NT_SUCCESS(status)) {
         IoReleaseFileWindow(ref);
@@ -1166,7 +1214,8 @@ NTSTATUS MiCreateSourceImageSection(PFILE_OBJECT file, ULONG64 pa, ULONG64 size,
 static PSECTION g_rom_images[64];
 
 /*
- * weak table of file image sections: a section leaves it when deleted. a section keeps its file window
+ * weak table of file image sections: a section leaves it when deleted, and
+ * what is found in it comes with a reference. a section keeps its file window
  * mapped, so the same address and size mean the same bytes.
  */
 static PSECTION g_file_images[1024];
@@ -1175,7 +1224,8 @@ static PSECTION find_file_image(ULONG64 pa, ULONG64 size)
 {
     for (ULONG i = 0; i < RTL_NUMBER_OF(g_file_images); i++) {
         PSECTION s = g_file_images[i];
-        if (s && s->SourcePa == pa && s->SourceSize == size)
+        if (s && s->SourcePa == pa && s->SourceSize == size &&
+            ObReferenceObjectSafe(s))
             return s;
     }
     return nullptr;
@@ -1190,7 +1240,7 @@ static PSECTION find_rom_image(const MimeRomEntry *rom)
 {
     for (ULONG i = 0; i < RTL_NUMBER_OF(g_file_images); i++) {
         PSECTION s = g_file_images[i];
-        if (s && s->SourceRom == rom)
+        if (s && s->SourceRom == rom && ObReferenceObjectSafe(s))
             return s;
     }
     return nullptr;
@@ -1232,14 +1282,22 @@ static NTSTATUS create_image_section_inner(PFILE_OBJECT file, ULONG flags,
   ULONG index = rom ? (ULONG)(rom - HalRomEntry(0))
                     : RTL_NUMBER_OF(g_rom_images);
   PSECTION cached = nullptr;
-  if (index < RTL_NUMBER_OF(g_rom_images))
+  if (index < RTL_NUMBER_OF(g_rom_images)) {
     cached = __atomic_load_n(&g_rom_images[index], __ATOMIC_ACQUIRE);
-  else if (rom)
+    if (cached)
+      ObReferenceObject(cached);
+  }
+  else if (rom) {
     cached = find_rom_image(rom);
+  }
   if (cached && !no_exec) {
-    ObReferenceObject(cached);
     *out = cached;
     return STATUS_SUCCESS;
+  }
+  ULONG64 cached_base = 0;
+  if (cached) {
+    cached_base = cached->BasedAddress;
+    ObDereferenceObject(cached);
   }
   if (no_exec && rom && rom->genuine &&
       IoGetGenuineFileWindow(file, &pa, &size, &ref)) {
@@ -1249,9 +1307,9 @@ static NTSTATUS create_image_section_inner(PFILE_OBJECT file, ULONG flags,
       (*out)->SourceRom = rom;
       (*out)->Flags = SEC_IMAGE_NO_EXECUTE;
       (*out)->Protect = PAGE_READONLY;
-      if (cached) {
+      if (cached_base) {
         release_image_base(*out);
-        (*out)->BasedAddress = cached->BasedAddress;
+        (*out)->BasedAddress = cached_base;
       }
     }
     return status;
@@ -1279,13 +1337,17 @@ static NTSTATUS create_image_section_inner(PFILE_OBJECT file, ULONG flags,
   }
   if (IoGetImageFileWindow(file, &pa, &size, &ref)) {
     /* processes running the same image share its section, and so its built and relocated pages. */
-    if (!cached && index >= RTL_NUMBER_OF(g_rom_images))
+    if (!cached && index >= RTL_NUMBER_OF(g_rom_images)) {
       cached = find_file_image(pa, size);
-    if (cached && !no_exec) {
-      IoReleaseFileWindow(ref);
-      ObReferenceObject(cached);
-      *out = cached;
-      return STATUS_SUCCESS;
+      if (cached && !no_exec) {
+        IoReleaseFileWindow(ref);
+        *out = cached;
+        return STATUS_SUCCESS;
+      }
+      if (cached) {
+        cached_base = cached->BasedAddress;
+        ObDereferenceObject(cached);
+      }
     }
     NTSTATUS status = create_source_image(file, pa, size, ref, flags, out);
     if (NT_SUCCESS(status) && rom) {
@@ -1295,9 +1357,9 @@ static NTSTATUS create_image_section_inner(PFILE_OBJECT file, ULONG flags,
     if (NT_SUCCESS(status) && no_exec) {
       (*out)->Flags = SEC_IMAGE_NO_EXECUTE;
       (*out)->Protect = PAGE_READONLY;
-      if (cached) {
+      if (cached_base) {
         release_image_base(*out);
-        (*out)->BasedAddress = cached->BasedAddress;
+        (*out)->BasedAddress = cached_base;
       }
       return status;
     }
@@ -1324,9 +1386,9 @@ static NTSTATUS create_image_section_inner(PFILE_OBJECT file, ULONG flags,
   if (NT_SUCCESS(status) && no_exec) {
     (*out)->Flags = SEC_IMAGE_NO_EXECUTE;
     (*out)->Protect = PAGE_READONLY;
-    if (cached) {
+    if (cached_base) {
       release_image_base(*out);
-      (*out)->BasedAddress = cached->BasedAddress;
+      (*out)->BasedAddress = cached_base;
     }
   }
   return status;
@@ -1855,6 +1917,13 @@ NTSTATUS MiMapViewOfSectionEx(PSECTION s, PEPROCESS process, PVOID *base, ULONG6
     if ((s->Flags & MI_SECTION_PHYSICAL) && !s->Pages &&
         MiIsHiddenPhysicalRange(first_page << PAGE_SHIFT, bytes))
       return STATUS_ACCESS_DENIED;
+
+    /* read before the process is locked, which its page faults wait for. */
+    if (image && s->Image.Relocatable && s->Image.ContainsCode &&
+        s->BasedAddress != s->Image.ImageBase) {
+        touch_relocations(s);
+        reloc_index(s);
+    }
 
     MiLockAddressSpace(as);
     if (!as->Root) {
