@@ -317,6 +317,28 @@ static BOOLEAN handle_listed(const HANDLE *list, ULONG count, ULONG_PTR index)
 }
 
 /*
+ * like Windows ExDupHandleTable, whole values must rise, so a handle listed
+ * twice fails. a handle of 0 is accepted, sorts first and matches no entry, so
+ * the handles after it are neither checked nor inherited.
+ */
+static NTSTATUS check_handle_list(const HANDLE_TABLE *from, const HANDLE *list,
+                                  ULONG count)
+{
+  for (ULONG i = 0; i < count; i++) {
+    ULONG_PTR value = (ULONG_PTR)list[i];
+    if ((value & 3) || value / 4 > from->Capacity ||
+        (i && value <= (ULONG_PTR)list[i - 1]))
+      return STATUS_INVALID_PARAMETER;
+  }
+  for (ULONG i = 0; list[0] && i < count; i++) {
+    const HANDLE_TABLE_ENTRY *e = &from->Entries[HANDLE_TO_INDEX(list[i])];
+    if (!e->Object || !(e->Attributes & OBJ_INHERIT))
+      return STATUS_INVALID_PARAMETER;
+  }
+  return STATUS_SUCCESS;
+}
+
+/*
  * like Windows, the parent's inheritable handles land at the same values in the child's empty table. with a
  * list, only the listed handles, sorted, and each must be an inheritable handle of the parent.
  */
@@ -324,13 +346,12 @@ static NTSTATUS inherit_handles(PEPROCESS parent, PEPROCESS child, const HANDLE 
 {
     PHANDLE_TABLE from = &parent->HandleTable, to = &child->HandleTable;
     ULONG64 state = ObLockHandleTable(from);
-    for (ULONG i = 0; i < list_count; i++) {
-        ULONG_PTR index = HANDLE_TO_INDEX(list[i]);
-        if (((ULONG_PTR)list[i] & 3) || index >= from->Capacity || !from->Entries[index].Object ||
-            !(from->Entries[index].Attributes & OBJ_INHERIT)) {
-            ObUnlockHandleTable(from, state);
-            return STATUS_INVALID_PARAMETER;
-        }
+    if (list) {
+      NTSTATUS status = check_handle_list(from, list, list_count);
+      if (!NT_SUCCESS(status) || !list[0]) {
+        ObUnlockHandleTable(from, state);
+        return status;
+      }
     }
     ULONG end = 0;
     for (ULONG i = 0; i < from->Capacity; i++)
@@ -437,8 +458,8 @@ NTSTATUS ObInsertObject(PVOID object, ACCESS_MASK access, ULONG attributes, PHAN
         }
     }
     PEPROCESS process = PsCurrentProcess();
-    if ((attributes & OBJ_KERNEL_HANDLE) || (OBJECT_TO_HEADER(object)->Flags & OB_FLAG_KERNEL))
-        process = PsInitialSystemProcess, attributes |= OBJ_KERNEL_HANDLE;
+    if (attributes & OBJ_KERNEL_HANDLE)
+        process = PsInitialSystemProcess;
     NTSTATUS status = handle ? ObCreateHandle(process, object, access, attributes, handle) : STATUS_SUCCESS;
     if (!NT_SUCCESS(status) || !handle)
         ObDereferenceObject(object);
