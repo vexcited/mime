@@ -12,6 +12,7 @@
 #define NIF_TIP 0x04
 #define NIF_STATE 0x08
 #define NIF_INFO 0x10
+#define NIF_SHOWTIP 0x80
 #define NIS_HIDDEN 0x01
 #define NIIF_ICON_MASK 0x0F
 #define NIIF_NOSOUND 0x10
@@ -35,6 +36,8 @@ typedef struct TRAY {
     UINT Id;
     UINT Callback;
     UINT Version;
+    BOOLEAN ShowTip;
+    WCHAR Tip[128];
 } TRAY;
 
 static TRAY g_tray[TRAY_MAX];
@@ -189,10 +192,13 @@ static void send_icon(TRAY *t, const MIME_TRAY_REQUEST *r, BOOLEAN hidden)
     app_name(t->Owner, c->app);
     if (hidden)
         c->flags |= MIME_TRAY_HIDDEN;
-    if ((r->Flags & NIF_TIP)) {
-        c->flags |= MIME_TRAY_HAS_TIP;
-        copy_text(c->tip, RTL_NUMBER_OF(c->tip), r->Tip);
+    if (r->Flags & NIF_TIP) {
+      t->ShowTip = (r->Flags & NIF_SHOWTIP) != 0;
+      memcpy(t->Tip, r->Tip, sizeof(t->Tip));
     }
+    c->flags |= MIME_TRAY_HAS_TIP;
+    if (t->Version < NOTIFYICON_VERSION_4 || t->ShowTip)
+      copy_text(c->tip, RTL_NUMBER_OF(c->tip), t->Tip);
     if ((r->Flags & NIF_ICON) && picture((HICON)(ULONG_PTR)r->Icon, c->pixels, &c->width, &c->height))
         c->flags |= MIME_TRAY_HAS_PICTURE;
     send(c);
@@ -287,8 +293,7 @@ ULONG NTAPI NtUserMimeTray(ULONG op, PUCHAR user_request, ULONG size)
             break;
         if (r.Flags & NIF_MESSAGE)
             t->Callback = r.Callback;
-        if (r.Version)
-            t->Version = r.Version;
+        t->Version = r.Version;
         /* shell32 retains icon state and passes the current hidden bit. */
         send_icon(t, &r, (r.State & NIS_HIDDEN) != 0);
         if (r.Flags & NIF_INFO)
