@@ -355,6 +355,7 @@ BOOL NTAPI NtUserClipCursor(const RECT *user_rect)
             r.top = r.bottom;
             r.bottom = t;
         }
+        DpiRectConvert(&r, DpiCurrentAwareness(), DPI_PHYSICAL);
         RECT s = screen();
         RECT c = {r.left > s.left ? r.left : s.left, r.top > s.top ? r.top : s.top,
                   r.right < s.right ? r.right : s.right, r.bottom < s.bottom ? r.bottom : s.bottom};
@@ -376,6 +377,7 @@ BOOL NTAPI NtUserGetClipCursor(LPRECT user_rect)
 {
     UserEnter();
     RECT r = g_clipped ? g_clip : screen();
+    DpiRectConvert(&r, DPI_PHYSICAL, DpiCurrentAwareness());
     UserLeave();
     if (!user_rect || !NT_SUCCESS(MimeCopyToUser(user_rect, &r, sizeof(r)))) {
         W32SetLastError(ERROR_NOACCESS);
