@@ -477,6 +477,10 @@ static bool amd_cfg_msr_valid(const MimeMsrVmConfig *cfg, uint32_t idx)
     case 0xC0011029u:
     case 0xC001102Au:
       return true;
+    case 0xC0011024u:
+    case 0xC0011025u:
+    case 0xC0011026u:
+    case 0xC0011027u:
     case 0xC001102Bu:
     case 0xC001102Cu:
       return cfg->family >= 0x17u;
@@ -1894,10 +1898,14 @@ static bool handle_amd_msr_pure(const MimeMsrVmConfig *cfg,
     if (!amd_cfg_msr_valid(cfg, idx))
       return false;
     uint32_t off = idx - 0xC0011020u;
-    if (is_write)
+    if (is_write) {
+      if (idx == 0xC0011027u && (val >> 32))
+        return false;
       st->amd_cfg[off] = val;
-    else
+    }
+    else {
       *data = st->amd_cfg[off];
+    }
     return true;
   }
 
