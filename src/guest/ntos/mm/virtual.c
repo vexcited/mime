@@ -2575,58 +2575,168 @@ SIZE_T MmCopyToProcessFast(PEPROCESS process, PVOID dst, const void *src, SIZE_T
  * touching a guard page raises STATUS_GUARD_PAGE_VIOLATION and removes the guard, so the access runs again if the
  * exception is handled.
  */
-/* a guard of the thread's own stack: the stack grows instead of faulting, see grow_user_stack. */
-static BOOLEAN stack_growth_guard(ULONG_PTR page)
-{
-    PETHREAD thread = PsCurrentThread();
-    ULONG_PTR top = (ULONG_PTR)thread->UserStackAllocation + thread->UserStackSize;
-    return thread->UserStackGuard && page > thread->UserStackGuard && page < top &&
-           thread->Tcb.ApcStateProcess == thread->Tcb.Process;
-}
-
 static void guard_fault(ULONG_PTR page)
 {
+    (void)page;
     KiCurrentThread()->FaultStatus = STATUS_GUARD_PAGE_VIOLATION;
 }
 
-/*
- * like MiCheckForUserStackOverflow: the guard page the thread touched is now plain committed memory, the three pages
- * below it are the guard, and the stack limit of the teb follows. the access runs again without an exception.
- *
- * a guard that would reach the zone at the bottom of the reservation is not made: the zone is committed for the
- * exception to be dispatched on, all but the lowest page, which stays reserved as on windows, and the access is a
- * STATUS_STACK_OVERFLOW. FALSE then.
- */
-static BOOLEAN grow_user_stack(ULONG_PTR page)
+#define MI_STACK_OVERFLOW_ZONE (32 * 1024)
+#define MI_TEB32_STACK_BASE_OFF 0x4
+#define MI_TEB32_STACK_LIMIT_OFF 0x8
+#define MI_TEB32_DEALLOC_STACK_OFF 0xE0C
+#define MI_TEB32_GUARANTEED_STACK_OFF 0xF78
+
+static BOOLEAN match_teb_stack(PUCHAR teb, BOOLEAN wow32, ULONG_PTR page,
+                               ULONG_PTR vad_start, ULONG_PTR vad_end,
+                               ULONG_PTR *alloc_out, ULONG_PTR *base_out,
+                               ULONG_PTR *limit_out, ULONG *guaranteed_out)
 {
-    PETHREAD thread = PsCurrentThread();
-    PEPROCESS process = (PEPROCESS)thread->Tcb.Process;
-    BOOLEAN overflow = page < thread->UserStackGuard + PAGE_SIZE + MI_STACK_GUARD_SIZE;
-    ULONG_PTR next = overflow ? (ULONG_PTR)thread->UserStackAllocation + PAGE_SIZE : page - MI_STACK_GUARD_SIZE;
-    if (next < page) {
-        PVOID at = (PVOID)next;
-        SIZE_T size = page - next;
-        MiAllocateVirtual(process, &at, &size, MEM_COMMIT, overflow ? PAGE_READWRITE : PAGE_READWRITE | PAGE_GUARD);
-        if (overflow) {
-            /* what was guard above the zone is plain memory as well. */
-            ULONG old;
-            at = (PVOID)next;
-            size = page - next;
-            MiProtectVirtual(process, &at, &size, PAGE_READWRITE, &old);
-        }
+  ULONG_PTR base = 0;
+  ULONG_PTR limit = 0;
+  ULONG_PTR dealloc = 0;
+  ULONG guaranteed = 0;
+
+  if (wow32) {
+    PUCHAR teb32 = teb + MIME_TEB_SIZE;
+    ULONG b32 = 0, l32 = 0, d32 = 0;
+    if (!NT_SUCCESS(KiCopyFromUser(&b32, teb32 + MI_TEB32_STACK_BASE_OFF,
+                                   sizeof(b32))) ||
+        !NT_SUCCESS(KiCopyFromUser(&l32, teb32 + MI_TEB32_STACK_LIMIT_OFF,
+                                   sizeof(l32))))
+      return FALSE;
+    KiCopyFromUser(&d32, teb32 + MI_TEB32_DEALLOC_STACK_OFF, sizeof(d32));
+    KiCopyFromUser(&guaranteed, teb32 + MI_TEB32_GUARANTEED_STACK_OFF,
+                   sizeof(guaranteed));
+    base = b32;
+    limit = l32;
+    dealloc = d32;
+  }
+  else {
+    PTEB t = (PTEB)teb;
+    PVOID bp = nullptr, lp = nullptr, dp = nullptr;
+    if (!NT_SUCCESS(KiCopyFromUser(&bp, &t->NtTib.StackBase, sizeof(bp))) ||
+        !NT_SUCCESS(KiCopyFromUser(&lp, &t->NtTib.StackLimit, sizeof(lp))))
+      return FALSE;
+    KiCopyFromUser(&dp, &t->DeallocationStack, sizeof(dp));
+    KiCopyFromUser(&guaranteed, &t->GuaranteedStackBytes, sizeof(guaranteed));
+    base = (ULONG_PTR)bp;
+    limit = (ULONG_PTR)lp;
+    dealloc = (ULONG_PTR)dp;
+  }
+
+  if (base <= vad_start || base > vad_end || page < vad_start || page >= base)
+    return FALSE;
+
+  ULONG_PTR alloc =
+    dealloc >= vad_start && dealloc < base
+      ? dealloc & ~(ULONG_PTR)(PAGE_SIZE - 1)
+      : vad_start;
+
+  if (page < alloc)
+    return FALSE;
+  if (limit > alloc && limit <= base && page >= limit)
+    return FALSE;
+
+  *alloc_out = alloc;
+  *base_out = base;
+  *limit_out = limit;
+  *guaranteed_out = guaranteed;
+  return TRUE;
+}
+
+/*
+ * like MiCheckForUserStackOverflow: checks the thread's active teb stack
+ * (including custom stacks such as msys/cygwin or fibers), commits new guard
+ * pages below the touched page, and lowers StackLimit.
+ */
+static BOOLEAN handle_guard_fault(ULONG_PTR page, ULONG_PTR vad_start,
+                                  ULONG_PTR vad_end)
+{
+  PETHREAD thread = PsCurrentThread();
+  PEPROCESS process = (PEPROCESS)thread->Tcb.Process;
+  PUCHAR teb = (PUCHAR)thread->Tcb.Teb;
+
+  if (!teb || thread->Tcb.ApcStateProcess != thread->Tcb.Process) {
+    guard_fault(page);
+    return FALSE;
+  }
+
+  ULONG_PTR alloc_base = 0;
+  ULONG_PTR stack_base = 0;
+  ULONG_PTR stack_limit = 0;
+  ULONG guaranteed = 0;
+  BOOLEAN is_wow32 = FALSE;
+  BOOLEAN matched = FALSE;
+
+  if (PspIsWow64Process(process)) {
+    matched = match_teb_stack(teb, TRUE, page, vad_start, vad_end, &alloc_base,
+                              &stack_base, &stack_limit, &guaranteed);
+    if (matched)
+      is_wow32 = TRUE;
+  }
+  if (!matched) {
+    matched = match_teb_stack(teb, FALSE, page, vad_start, vad_end, &alloc_base,
+                              &stack_base, &stack_limit, &guaranteed);
+  }
+  if (!matched) {
+    guard_fault(page);
+    return FALSE;
+  }
+
+  SIZE_T reserve = stack_base - alloc_base;
+  SIZE_T zone;
+  if (alloc_base == (ULONG_PTR)thread->UserStackAllocation &&
+      reserve == thread->UserStackSize &&
+      thread->UserStackGuard > alloc_base) {
+    zone = thread->UserStackGuard - alloc_base;
+  }
+  else {
+    zone = reserve >= 4 * MI_STACK_OVERFLOW_ZONE
+             ? MI_STACK_OVERFLOW_ZONE
+             : ROUND_TO_PAGES(reserve / 4);
+  }
+
+  if (guaranteed) {
+    SIZE_T gz = ROUND_TO_PAGES((SIZE_T)guaranteed) + PAGE_SIZE;
+    if (gz > zone && gz < reserve)
+      zone = gz;
+  }
+  if (zone < PAGE_SIZE)
+    zone = PAGE_SIZE;
+
+  ULONG_PTR last_guard = alloc_base + zone;
+  BOOLEAN overflow = page < last_guard + PAGE_SIZE + MI_STACK_GUARD_SIZE;
+  ULONG_PTR next =
+    overflow ? alloc_base + PAGE_SIZE : page - MI_STACK_GUARD_SIZE;
+
+  if (next < page) {
+    PVOID at = (PVOID)next;
+    SIZE_T size = page - next;
+    MiAllocateVirtual(process, &at, &size, MEM_COMMIT,
+                      overflow ? PAGE_READWRITE : PAGE_READWRITE | PAGE_GUARD);
+    if (overflow) {
+      ULONG old;
+      at = (PVOID)next;
+      size = page - next;
+      MiProtectVirtual(process, &at, &size, PAGE_READWRITE, &old);
     }
-    ULONG_PTR low = overflow && next < page ? next : page;
-    PUCHAR teb = (PUCHAR)thread->Tcb.Teb;
-    if (PspIsWow64Process(process)) {
-        ULONG limit = (ULONG)low;
-        KiCopyToUser(teb + MIME_TEB_SIZE + 8, &limit, sizeof(limit));
-    } else {
-        PVOID limit = (PVOID)low;
-        KiCopyToUser(&((PTEB)teb)->NtTib.StackLimit, &limit, sizeof(limit));
-    }
-    if (overflow)
-        thread->Tcb.FaultStatus = STATUS_STACK_OVERFLOW;
-    return !overflow;
+  }
+
+  ULONG_PTR low = overflow && next < page ? next : page;
+  if (is_wow32) {
+    ULONG limit32 = (ULONG)low;
+    KiCopyToUser(teb + MIME_TEB_SIZE + MI_TEB32_STACK_LIMIT_OFF, &limit32,
+                 sizeof(limit32));
+  }
+  else {
+    PVOID limit64 = (PVOID)low;
+    KiCopyToUser(&((PTEB)teb)->NtTib.StackLimit, &limit64, sizeof(limit64));
+  }
+
+  if (overflow)
+    thread->Tcb.FaultStatus = STATUS_STACK_OVERFLOW;
+  return !overflow;
 }
 
 void MiUserShadowNoteCowPage(PMMADDRESS_SPACE as, ULONG_PTR page,
@@ -2646,7 +2756,8 @@ static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCE
         return TRUE;
     KiCurrentThread()->FaultStatus = 0;
     MiLockAddressSpace(as);
-    BOOLEAN handled = FALSE, grow = FALSE;
+    BOOLEAN handled = FALSE, guard = FALSE;
+    ULONG_PTR vad_start = 0, vad_end = 0;
     as->PageFaults++;
     PMMVAD vad = MiFindVad(as, page);
     ULONG64 *pte = vad && !(vad->Flags & MM_VAD_PLACEHOLDER) ? MiFindPte(as->Root, page) : nullptr;
@@ -2662,13 +2773,9 @@ static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCE
                 handled = demand_zero(as, vad, page, pte, v, write);
             } else if (protect & PAGE_GUARD) {
                 *pte = sw_pte(protect & ~PAGE_GUARD) | (v & MM_SWPTE_SECTION);
-                if (stack_growth_guard(page)) {
-                    grow = TRUE;
-                    handled = TRUE;
-                } else {
-                    guard_fault(page);
-                    handled = FALSE;
-                }
+                vad_start = vad->StartVa;
+                vad_end = vad->EndVa;
+                guard = TRUE;
             }
         } else if ((v & MM_PTE_VALID) && write && (v & MM_PTE_SW_COW) && !(v & MM_PTE_SW_SHARED)) {
             /* the page is the process's own already, a relocated image page for one: nothing to copy. */
@@ -2709,13 +2816,9 @@ static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCE
             handled = TRUE;
         } else if ((v & MM_PTE_VALID) && mode == UserMode && !MI_PTE_IS_USER(v) && MI_PTE_IS_GUARD(v)) {
             MiUpgradePte(as->Root, page, MI_PTE_CLEAR_GUARD(v), as->Asid);
-            if (stack_growth_guard(page)) {
-                grow = TRUE;
-                handled = TRUE;
-            } else {
-                guard_fault(page);
-                handled = FALSE;
-            }
+            vad_start = vad->StartVa;
+            vad_end = vad->EndVa;
+            guard = TRUE;
         } else if ((v & MM_PTE_VALID) && (mode == KernelMode || MI_PTE_IS_USER(v)) &&
                    (!write || !MI_PTE_IS_RO(v)) && (!execute || MI_PTE_USER_EXEC(v))) {
             MiInvalidateLocalPage(page);
@@ -2723,8 +2826,8 @@ static BOOLEAN access_fault(ULONG_PTR va, BOOLEAN write, BOOLEAN execute, KPROCE
         }
     }
     MiUnlockAddressSpace(as);
-    if (grow)
-        handled = grow_user_stack(page);
+    if (guard)
+        handled = handle_guard_fault(page, vad_start, vad_end);
     return handled;
 }
 
