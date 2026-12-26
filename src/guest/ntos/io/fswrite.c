@@ -121,23 +121,37 @@ static BOOLEAN name_matches(PCUNICODE_STRING name, PCUNICODE_STRING path, BOOLEA
     return RtlEqualUnicodeString(&head, &dir, TRUE);
 }
 
-/* flushes everything dirty and frees buffers idle for a while. TRUE when none are left. */
+/*
+ * flushes everything dirty and frees buffers idle for a while. TRUE when none
+ * are left. the lock is let go after a write, so that an open or a section
+ * waits for one write of the host at most.
+ */
 static BOOLEAN tick(void)
 {
-    ExAcquireFastMutex(&g_lock);
-    for (PLIST_ENTRY e = g_kept.Flink; e != &g_kept;) {
-        FS_WB *wb = CONTAINING_RECORD(e, FS_WB, Links);
-        e = e->Flink;
-        if (wb->Length) {
-            flush_locked(wb);
-            wb->Idle = 0;
-        } else if (++wb->Idle >= WB_IDLE_TICKS) {
-            release_buffer(wb);
-        }
+  ExAcquireFastMutex(&g_lock);
+  for (ULONG left = g_buffers; left && !IsListEmpty(&g_kept); left--) {
+    FS_WB *wb = CONTAINING_RECORD(RemoveHeadList(&g_kept), FS_WB, Links);
+
+    InsertTailList(&g_kept, &wb->Links);
+    if (wb->Length) {
+      flush_locked(wb);
+      wb->Idle = 0;
+      BOOLEAN waiters = __atomic_load_n(&g_lock.Count, __ATOMIC_RELAXED) != 0;
+      ExReleaseFastMutex(&g_lock);
+      if (waiters) {
+        LARGE_INTEGER zero = {};
+        KeDelayExecutionThread(KernelMode, FALSE, &zero);
+      }
+      ExAcquireFastMutex(&g_lock);
     }
-    BOOLEAN empty = IsListEmpty(&g_kept);
-    ExReleaseFastMutex(&g_lock);
-    return empty;
+    else if (++wb->Idle >= WB_IDLE_TICKS) {
+      release_buffer(wb);
+    }
+  }
+  BOOLEAN empty = IsListEmpty(&g_kept);
+  ExReleaseFastMutex(&g_lock);
+
+  return empty;
 }
 
 static void NTAPI worker(PVOID context)
