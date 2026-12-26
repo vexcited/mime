@@ -1035,6 +1035,23 @@ static void block_give(Block *b, VkDeviceSize offset, VkDeviceSize size)
     }
 }
 
+static Block *new_block(uint32_t type)
+{
+  Block *b = calloc(1, sizeof(*b));
+  VkMemoryAllocateInfo info = {
+    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, BLOCK_BYTES, type
+  };
+  if (!b || g_vk.fn.vkAllocateMemory(g_vk.device, &info, nullptr,
+                                     &b->memory) != VK_SUCCESS) {
+    free(b);
+    return nullptr;
+  }
+  b->size = BLOCK_BYTES;
+  b->type = type;
+  range_insert(b, 0, (Range){0, BLOCK_BYTES});
+  return b;
+}
+
 static bool allocate(const VkMemoryRequirements *req, VkMemoryPropertyFlags want, Alloc *out)
 {
     int32_t type = memory_type(req->memoryTypeBits, want);
@@ -1056,22 +1073,18 @@ static bool allocate(const VkMemoryRequirements *req, VkMemoryPropertyFlags want
     for (b = g_blocks; b; b = b->next)
         if (b->type == (uint32_t)type && block_take(b, req->size, req->alignment, &offset))
             break;
+    pthread_mutex_unlock(&g_blocks_lock);
     if (!b) {
-        b = calloc(1, sizeof(*b));
-        VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, BLOCK_BYTES, (uint32_t)type};
-        if (!b || g_vk.fn.vkAllocateMemory(g_vk.device, &info, nullptr, &b->memory) != VK_SUCCESS) {
-            free(b);
-            pthread_mutex_unlock(&g_blocks_lock);
+        /* the driver can take long, and other channels need the lock. */
+        b = new_block((uint32_t)type);
+        if (!b)
             return false;
-        }
-        b->size = BLOCK_BYTES;
-        b->type = (uint32_t)type;
-        range_insert(b, 0, (Range){0, BLOCK_BYTES});
+        block_take(b, req->size, req->alignment, &offset);
+        pthread_mutex_lock(&g_blocks_lock);
         b->next = g_blocks;
         g_blocks = b;
-        block_take(b, req->size, req->alignment, &offset);
+        pthread_mutex_unlock(&g_blocks_lock);
     }
-    pthread_mutex_unlock(&g_blocks_lock);
     out->block = b;
     out->memory = b->memory;
     out->offset = offset;
@@ -1084,11 +1097,12 @@ static bool block_empty(const Block *b)
   return b->free_count == 1 && b->free[0].size == b->size;
 }
 
-/* One empty block of a type is enough to keep. */
-static void trim_blocks(Block *freed)
+/* One empty block of a type is enough to keep. Gives the block when it is for
+ * the caller to free. */
+static Block *trim_blocks(Block *freed)
 {
   if (!block_empty(freed))
-    return;
+    return nullptr;
   bool other = false;
   Block **link = nullptr;
   for (Block **at = &g_blocks; *at; at = &(*at)->next) {
@@ -1098,14 +1112,21 @@ static void trim_blocks(Block *freed)
       other = true;
   }
   if (!other || !link)
-    return;
+    return nullptr;
 
   *link = freed->next;
-  if (freed->buffer)
-    g_vk.fn.vkDestroyBuffer(g_vk.device, freed->buffer, nullptr);
-  g_vk.fn.vkFreeMemory(g_vk.device, freed->memory, nullptr);
-  free(freed->free);
-  free(freed);
+  return freed;
+}
+
+static void free_block(Block *b)
+{
+  if (!b)
+    return;
+  if (b->buffer)
+    g_vk.fn.vkDestroyBuffer(g_vk.device, b->buffer, nullptr);
+  g_vk.fn.vkFreeMemory(g_vk.device, b->memory, nullptr);
+  free(b->free);
+  free(b);
 }
 
 static void release_alloc(Alloc *a)
@@ -1113,8 +1134,9 @@ static void release_alloc(Alloc *a)
     if (a->block) {
         pthread_mutex_lock(&g_blocks_lock);
         block_give(a->block, a->offset, a->size);
-        trim_blocks(a->block);
+        Block *spare = trim_blocks(a->block);
         pthread_mutex_unlock(&g_blocks_lock);
+        free_block(spare);
     } else if (a->memory) {
         g_vk.fn.vkFreeMemory(g_vk.device, a->memory, nullptr);
     }
@@ -1259,6 +1281,7 @@ typedef struct Garbage {
     VkBufferView buffer_view;
     VkPipeline pipeline;
     VkDescriptorPool pool;
+    Program *program;
     Alloc mem;
 } Garbage;
 
@@ -1734,8 +1757,12 @@ static void defer(Channel *c, Garbage g)
     c->garbage[c->garbage_count++] = g;
 }
 
+static void program_free(Program *p);
+
 static void destroy_garbage(Garbage *g)
 {
+    if (g->program)
+        program_free(g->program);
     if (g->view)
         g_vk.fn.vkDestroyImageView(g_vk.device, g->view, nullptr);
     if (g->buffer)
@@ -3922,14 +3949,14 @@ static void program_destroy(Channel *c, uint32_t id_)
 {
     if (id_ >= c->programs_cap || !c->programs[id_])
         return;
-    commit(c, 0);
-    wait_value(c, c->submitted);
+    Program *p = c->programs[id_];
+    /* its compile job writes to memory the guest frees next. */
+    program_wait(p);
     for (uint32_t i = 0; i < c->pipelines_cap; i++)
-        if (c->pipelines[i].program == c->programs[id_])
+        if (c->pipelines[i].program == p)
             c->pipelines[i].program = nullptr;
-    if (c->st.program == c->programs[id_])
-        c->st.program = nullptr;
-    program_free(c->programs[id_]);
+    forget_state(c);
+    defer(c, (Garbage){.program = p});
     c->programs[id_] = nullptr;
 }
 
