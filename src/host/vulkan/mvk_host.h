@@ -133,6 +133,9 @@ bool mvk_cas_handle(MvkConnection *c, uint64_t id, uint64_t expected, uint64_t r
 void mvk_track(MvkConnection *c, uint64_t handle, int kind);
 void mvk_forget(MvkConnection *c, uint64_t handle);
 
+/* for the threads a frame waits on, see vulkan.c. */
+void mvk_raise_thread_priority(void);
+
 typedef struct MvkCall {
     MvkDecoder in;
     MvkConnection *conn;

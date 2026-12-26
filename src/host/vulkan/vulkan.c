@@ -4631,10 +4631,29 @@ static void wake_watcher_locked(MvkConnection *c)
   }
 }
 
+/*
+ * a frame waits on the calling thread, which sleeps most of the time: it runs
+ * ahead of the guest's processors as far as the user may raise it.
+ */
+void mvk_raise_thread_priority(void)
+{
+#ifdef __linux__
+  struct rlimit limit;
+  if (getrlimit(RLIMIT_NICE, &limit))
+    return;
+  int target = limit.rlim_cur >= 26 ? -6 : 20 - (int)limit.rlim_cur;
+  errno = 0;
+  int current = getpriority(PRIO_PROCESS, 0);
+  if (!errno && target < current)
+    setpriority(PRIO_PROCESS, 0, target);
+#endif
+}
+
 static void *watcher_main(void *arg)
 {
   MvkConnection *c = arg;
   mime_set_thread_name("mime-vk-watch");
+  mvk_raise_thread_priority();
   VkSemaphore *semaphores = nullptr;
   uint64_t *values = nullptr;
   uint32_t capacity = 0;

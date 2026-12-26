@@ -2337,6 +2337,7 @@ static void *retire_main(void *arg)
 {
   Channel *c = arg;
   mime_set_thread_name("mime-gpu-retire");
+  mvk_raise_thread_priority();
 
   pthread_mutex_lock(&c->retire_lock);
   for (;;) {

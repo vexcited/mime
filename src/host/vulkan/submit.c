@@ -53,6 +53,7 @@ static void *submit_main(void *arg)
 {
   MvkSubmits *s = arg;
   mime_set_thread_name("mime-vk-submit");
+  mvk_raise_thread_priority();
   uint64_t done = 0;
   while (wait_for_work(s, done)) {
     mvk_submit_run(s->conn, &s->jobs[done % JOBS].submit);

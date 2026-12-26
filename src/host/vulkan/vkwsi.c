@@ -3289,6 +3289,7 @@ static void *presenting_main(void *arg)
   MvkConnection *c = arg;
   MvkWsi *w = c->wsi;
   mime_set_thread_name("mime-vk-present");
+  mvk_raise_thread_priority();
   pthread_mutex_lock(&w->lock);
   for (;;) {
     while (!w->first && !w->stop)
