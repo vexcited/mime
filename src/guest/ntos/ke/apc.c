@@ -383,15 +383,23 @@ NTSTATUS NTAPI NtContinue(PCONTEXT context, BOOLEAN test_alert)
  * user frame the thread entered with, then wakes the caller.
  */
 typedef struct CONTEXT_REQUEST {
-    KAPC Apc;
-    KEVENT Done;
-    CONTEXT *Context;
-    ULONG Parts;
-    BOOLEAN Set;
-    BOOLEAN InService;
-    NTSTATUS Status;
-    PUCHAR Xstate; /* the extended state to read or to set with the context, or none. */
+  KAPC Apc;
+  KEVENT Done;
+  volatile LONG Refs;
+  ULONG Parts;
+  BOOLEAN Set;
+  BOOLEAN HasXstate;
+  BOOLEAN InService;
+  NTSTATUS Status;
+  CONTEXT ContextData;
+  UCHAR XstateData[KI_XSTATE_MAXIMUM];
 } CONTEXT_REQUEST;
+
+static void release_context_request(CONTEXT_REQUEST *r)
+{
+  if (__atomic_sub_fetch(&r->Refs, 1, __ATOMIC_ACQ_REL) == 0)
+    ExFreePool(r);
+}
 
 /* a thread in a system service: one that never ran has the frame of its start, which is none. */
 static BOOLEAN frame_in_service(PETHREAD thread, PKTRAP_FRAME frame)
@@ -415,59 +423,93 @@ static void apply_context(PETHREAD thread, PKTRAP_FRAME frame, const CONTEXT *ct
         thread->Tcb.ContextSetInService |= KI_CONTEXT_SET_ANY;
 }
 
-static void NTAPI context_apc(PKAPC apc, PKNORMAL_ROUTINE *normal, PVOID *context, PVOID *arg1, PVOID *arg2)
+static void NTAPI context_apc(PKAPC apc, PKNORMAL_ROUTINE *normal,
+                              PVOID *context, PVOID *arg1, PVOID *arg2)
 {
-    CONTEXT_REQUEST *r = CONTAINING_RECORD(apc, CONTEXT_REQUEST, Apc);
-    PKTHREAD thread = KiCurrentThread();
-    PKTRAP_FRAME frame = thread->TrapFrame;
-    if (!frame || !KI_TRAP_FROM_USER(frame)) {
-        r->Status = STATUS_UNSUCCESSFUL;
-    } else {
-        r->Status = STATUS_SUCCESS;
-        r->InService = frame_in_service((PETHREAD)thread, frame);
-        if (r->Set) {
-            /* the thread itself is in the service, so its frame is marked like one another thread wrote. */
-            ULONG64 orig_rip = frame->Rip;
-            KiApplyThreadContext(thread, frame, r->InService, r->Context, r->Parts);
-            if ((r->Parts & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
-              ULONG_PTR restored = MiUserShadowRestoreRip64(
-                (PETHREAD)thread, (ULONG_PTR)orig_rip,
-                (ULONG_PTR)r->Context->Rip);
-              if (restored)
-                frame->Rip = restored;
-            }
-            if (r->InService)
-                thread->ContextSetInService |= KI_CONTEXT_SET_ANY;
-            if (r->Xstate)
-                KiRestoreXstate(thread, r->Xstate);
-        } else {
-            KiCaptureThreadContext(thread, frame, r->InService, r->Context);
-            if (r->Xstate)
-                KiCaptureXstate(thread, ~0ull, r->Xstate);
-        }
+  CONTEXT_REQUEST *r = CONTAINING_RECORD(apc, CONTEXT_REQUEST, Apc);
+  PKTHREAD thread = KiCurrentThread();
+  PKTRAP_FRAME frame = thread->TrapFrame;
+  if (!frame || !KI_TRAP_FROM_USER(frame)) {
+    r->Status = STATUS_UNSUCCESSFUL;
+  }
+  else {
+    r->Status = STATUS_SUCCESS;
+    r->InService = frame_in_service((PETHREAD)thread, frame);
+    if (r->Set) {
+      ULONG64 orig_rip = frame->Rip;
+      KiApplyThreadContext(thread, frame, r->InService, &r->ContextData,
+                           r->Parts);
+      if ((r->Parts & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
+        ULONG_PTR restored = MiUserShadowRestoreRip64(
+          (PETHREAD)thread, (ULONG_PTR)orig_rip, (ULONG_PTR)r->ContextData.Rip);
+        if (restored)
+          frame->Rip = restored;
+      }
+      if (r->InService)
+        thread->ContextSetInService |= KI_CONTEXT_SET_ANY;
+      if (r->HasXstate)
+        KiRestoreXstate(thread, r->XstateData);
     }
-    KeSetEvent(&r->Done, 0, FALSE);
+    else {
+      KiCaptureThreadContext(thread, frame, r->InService, &r->ContextData);
+      if (r->HasXstate)
+        KiCaptureXstate(thread, ~0ull, r->XstateData);
+    }
+  }
+  KeSetEvent(&r->Done, 0, FALSE);
+  release_context_request(r);
 }
 
-static NTSTATUS context_by_apc(PETHREAD thread, CONTEXT *context, ULONG parts, BOOLEAN set, PUCHAR xstate,
-                               BOOLEAN *in_service)
+static void NTAPI context_apc_rundown(PKAPC apc)
 {
-    CONTEXT_REQUEST r;
-    KeInitializeEvent(&r.Done, NotificationEvent, FALSE);
-    r.Context = context;
-    r.Parts = parts;
-    r.Set = set;
-    r.Xstate = xstate;
-    r.InService = FALSE;
-    r.Status = STATUS_UNSUCCESSFUL;
-    KeInitializeApc(&r.Apc, &thread->Tcb, OriginalApcEnvironment, context_apc, nullptr, nullptr, KernelMode, nullptr);
-    if (!KeInsertQueueApc(&r.Apc, nullptr, nullptr, 0))
-        return STATUS_UNSUCCESSFUL;
-    PVOID objects[2] = {&r.Done, thread};
-    NTSTATUS status = KeWaitForMultipleObjects(2, objects, WaitAny, Executive, KernelMode, FALSE, nullptr, nullptr);
+  CONTEXT_REQUEST *r = CONTAINING_RECORD(apc, CONTEXT_REQUEST, Apc);
+  r->Status = STATUS_UNSUCCESSFUL;
+  KeSetEvent(&r->Done, 0, FALSE);
+  release_context_request(r);
+}
+
+static NTSTATUS context_by_apc(PETHREAD thread, CONTEXT *context, ULONG parts,
+                               BOOLEAN set, PUCHAR xstate, BOOLEAN *in_service)
+{
+  CONTEXT_REQUEST *r = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, sizeof(*r),
+    KI_TAG('P', 's', 'C', 'x'));
+  if (!r)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  KeInitializeEvent(&r->Done, NotificationEvent, FALSE);
+  r->Refs = 2;
+  r->Parts = parts;
+  r->Set = set;
+  r->HasXstate = xstate != nullptr;
+  r->InService = FALSE;
+  r->Status = STATUS_UNSUCCESSFUL;
+  if (set) {
+    memcpy(&r->ContextData, context, sizeof(r->ContextData));
+    if (xstate)
+      memcpy(r->XstateData, xstate, sizeof(r->XstateData));
+  }
+  KeInitializeApc(&r->Apc, &thread->Tcb, OriginalApcEnvironment, context_apc,
+                  context_apc_rundown, nullptr, KernelMode, nullptr);
+  if (!KeInsertQueueApc(&r->Apc, nullptr, nullptr, 0)) {
+    ExFreePool(r);
+    return STATUS_UNSUCCESSFUL;
+  }
+  PVOID objects[2] = {&r->Done, thread};
+  NTSTATUS status = KeWaitForMultipleObjects(
+    2, objects, WaitAny, Executive, KernelMode, FALSE, nullptr, nullptr);
+  NTSTATUS result = STATUS_UNSUCCESSFUL;
+  if (status == STATUS_WAIT_0) {
+    result = r->Status;
     if (in_service)
-        *in_service = r.InService;
-    return status == STATUS_WAIT_0 ? r.Status : STATUS_UNSUCCESSFUL;
+      *in_service = r->InService;
+    if (!set && NT_SUCCESS(result)) {
+      memcpy(context, &r->ContextData, sizeof(r->ContextData));
+      if (xstate)
+        memcpy(xstate, r->XstateData, sizeof(r->XstateData));
+    }
+  }
+  release_context_request(r);
+  return result;
 }
 
 /* the frame a thread that does not run left its user state in, or none when it runs and must be asked. */
@@ -689,60 +731,111 @@ NTSTATUS NTAPI NtContinue(PCONTEXT context, BOOLEAN test_alert)
  * user frame the thread entered with, then wakes the caller.
  */
 typedef struct CONTEXT_REQUEST {
-    KAPC Apc;
-    KEVENT Done;
-    CONTEXT *Context;
-    ULONG Flags;
-    BOOLEAN Set;
-    NTSTATUS Status;
-    PUCHAR Xstate; /* x64: the extended state to read or to set with the context, or none. */
-    ULONG64 Asked;
+  KAPC Apc;
+  KEVENT Done;
+  volatile LONG Refs;
+  ULONG Flags;
+  BOOLEAN Set;
+  BOOLEAN HasXstate;
+  NTSTATUS Status;
+  ULONG64 Asked;
+  CONTEXT ContextData;
+#ifdef __x86_64__
+  UCHAR XstateData[KI_XSTATE_MAXIMUM];
+#endif
 } CONTEXT_REQUEST;
 
-static void NTAPI context_apc(PKAPC apc, PKNORMAL_ROUTINE *normal, PVOID *context, PVOID *arg1, PVOID *arg2)
+static void release_context_request(CONTEXT_REQUEST *r)
 {
-    CONTEXT_REQUEST *r = CONTAINING_RECORD(apc, CONTEXT_REQUEST, Apc);
-    PKTRAP_FRAME frame = KiCurrentThread()->TrapFrame;
-    if (!frame || !KI_TRAP_FROM_USER(frame)) {
-        r->Status = STATUS_UNSUCCESSFUL;
-    } else {
-        r->Status = STATUS_SUCCESS;
-        BOOLEAN debug = (r->Flags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS;
-        if (r->Set) {
-            KiContextToTrapFrame(r->Context, frame, r->Flags, UserMode);
-            if (debug)
-                KiSetThreadDebug(KiCurrentThread(), r->Context);
-        } else {
-            KiTrapFrameToContext(frame, r->Context, r->Flags & CONTEXT_ALL);
-            if (debug)
-                KiGetThreadDebug(KiCurrentThread(), r->Context);
-        }
-#ifdef __x86_64__
-        if (r->Xstate && r->Set)
-            KiRestoreXstate(KiCurrentThread(), r->Xstate);
-        else if (r->Xstate)
-            KiCaptureXstate(KiCurrentThread(), r->Asked, r->Xstate);
-#endif
-    }
-    KeSetEvent(&r->Done, 0, FALSE);
+  if (__atomic_sub_fetch(&r->Refs, 1, __ATOMIC_ACQ_REL) == 0)
+    ExFreePool(r);
 }
 
-static NTSTATUS context_by_apc(PETHREAD thread, CONTEXT *context, ULONG flags, BOOLEAN set, PUCHAR xstate, ULONG64 asked)
+static void NTAPI context_apc(PKAPC apc, PKNORMAL_ROUTINE *normal,
+                              PVOID *context, PVOID *arg1, PVOID *arg2)
 {
-    CONTEXT_REQUEST r;
-    KeInitializeEvent(&r.Done, NotificationEvent, FALSE);
-    r.Context = context;
-    r.Flags = flags;
-    r.Set = set;
-    r.Xstate = xstate;
-    r.Asked = asked;
-    r.Status = STATUS_UNSUCCESSFUL;
-    KeInitializeApc(&r.Apc, &thread->Tcb, OriginalApcEnvironment, context_apc, nullptr, nullptr, KernelMode, nullptr);
-    if (!KeInsertQueueApc(&r.Apc, nullptr, nullptr, 0))
-        return STATUS_UNSUCCESSFUL;
-    PVOID objects[2] = {&r.Done, thread};
-    NTSTATUS status = KeWaitForMultipleObjects(2, objects, WaitAny, Executive, KernelMode, FALSE, nullptr, nullptr);
-    return status == STATUS_WAIT_0 ? r.Status : STATUS_THREAD_IS_TERMINATING;
+  CONTEXT_REQUEST *r = CONTAINING_RECORD(apc, CONTEXT_REQUEST, Apc);
+  PKTRAP_FRAME frame = KiCurrentThread()->TrapFrame;
+  if (!frame || !KI_TRAP_FROM_USER(frame)) {
+    r->Status = STATUS_UNSUCCESSFUL;
+  }
+  else {
+    r->Status = STATUS_SUCCESS;
+    BOOLEAN debug =
+      (r->Flags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS;
+    if (r->Set) {
+      KiContextToTrapFrame(&r->ContextData, frame, r->Flags, UserMode);
+      if (debug)
+        KiSetThreadDebug(KiCurrentThread(), &r->ContextData);
+    }
+    else {
+      KiTrapFrameToContext(frame, &r->ContextData, r->Flags & CONTEXT_ALL);
+      if (debug)
+        KiGetThreadDebug(KiCurrentThread(), &r->ContextData);
+    }
+#ifdef __x86_64__
+    if (r->HasXstate && r->Set)
+      KiRestoreXstate(KiCurrentThread(), r->XstateData);
+    else if (r->HasXstate)
+      KiCaptureXstate(KiCurrentThread(), r->Asked, r->XstateData);
+#endif
+  }
+  KeSetEvent(&r->Done, 0, FALSE);
+  release_context_request(r);
+}
+
+static void NTAPI context_apc_rundown(PKAPC apc)
+{
+  CONTEXT_REQUEST *r = CONTAINING_RECORD(apc, CONTEXT_REQUEST, Apc);
+  r->Status = STATUS_THREAD_IS_TERMINATING;
+  KeSetEvent(&r->Done, 0, FALSE);
+  release_context_request(r);
+}
+
+static NTSTATUS context_by_apc(PETHREAD thread, CONTEXT *context, ULONG flags,
+                               BOOLEAN set, PUCHAR xstate, ULONG64 asked)
+{
+  CONTEXT_REQUEST *r = ExAllocatePool2(
+    POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, sizeof(*r),
+    KI_TAG('P', 's', 'C', 'x'));
+  if (!r)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  KeInitializeEvent(&r->Done, NotificationEvent, FALSE);
+  r->Refs = 2;
+  r->Flags = flags;
+  r->Set = set;
+  r->HasXstate = xstate != nullptr;
+  r->Asked = asked;
+  r->Status = STATUS_UNSUCCESSFUL;
+  if (set) {
+    memcpy(&r->ContextData, context, sizeof(r->ContextData));
+#ifdef __x86_64__
+    if (xstate)
+      memcpy(r->XstateData, xstate, sizeof(r->XstateData));
+#endif
+  }
+  KeInitializeApc(&r->Apc, &thread->Tcb, OriginalApcEnvironment, context_apc,
+                  context_apc_rundown, nullptr, KernelMode, nullptr);
+  if (!KeInsertQueueApc(&r->Apc, nullptr, nullptr, 0)) {
+    ExFreePool(r);
+    return STATUS_UNSUCCESSFUL;
+  }
+  PVOID objects[2] = {&r->Done, thread};
+  NTSTATUS status = KeWaitForMultipleObjects(
+    2, objects, WaitAny, Executive, KernelMode, FALSE, nullptr, nullptr);
+  NTSTATUS result = STATUS_THREAD_IS_TERMINATING;
+  if (status == STATUS_WAIT_0) {
+    result = r->Status;
+    if (!set && NT_SUCCESS(result)) {
+      memcpy(context, &r->ContextData, sizeof(r->ContextData));
+#ifdef __x86_64__
+      if (xstate)
+        memcpy(xstate, r->XstateData, sizeof(r->XstateData));
+#endif
+    }
+  }
+  release_context_request(r);
+  return result;
 }
 
 /* the frame a thread that does not run left its user state in, or none when it runs and must be asked. */
