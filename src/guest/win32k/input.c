@@ -511,38 +511,93 @@ BOOL NTAPI NtUserGetCursorPos(LPPOINT point)
     return NT_SUCCESS(MimeCopyToUser(point, &p, sizeof(p)));
 }
 
+static KEVENT g_input_wake;
+static volatile LONG64 g_hover_due;
+static POINT g_hover_center;
+static LONG g_mouse_hit;
+/* A child under the pointer can belong to a different thread than its frame. */
+static W32THREAD *g_mouse_target;
+
+static void start_hover(W32THREAD *t)
+{
+  LONG64 due = (LONG64)(W32InterruptTime() / 10000) + t->Track.dwHoverTime;
+  LONG64 previous = g_hover_due;
+  g_hover_center = InputCursorPos;
+  g_hover_due = due;
+  if (!previous || due < previous)
+    KeSetEvent(&g_input_wake, 0, FALSE);
+}
+
+static BOOLEAN hover_moved(void)
+{
+  LONG64 x = (LONG64)InputCursorPos.x - g_hover_center.x;
+  LONG64 y = (LONG64)InputCursorPos.y - g_hover_center.y;
+  return x < -2 || x >= 2 || y < -2 || y >= 2;
+}
+
+static void leave_mouse(W32THREAD *t)
+{
+  if (t->Track.dwFlags & TME_LEAVE) {
+    UINT msg = t->Track.dwFlags & TME_NONCLIENT
+                 ? WM_NCMOUSELEAVE : WM_MOUSELEAVE;
+    QueuePost(t, t->Track.hwndTrack, msg, 0, 0);
+  }
+  if (t == g_mouse_target)
+    g_hover_due = 0;
+  t->Track = (TRACKMOUSEEVENT){};
+}
+
 BOOL NTAPI NtUserTrackMouseEvent(TRACKMOUSEEVENT *user_track)
 {
-    TRACKMOUSEEVENT tme;
-    if (!NT_SUCCESS(MimeCopyFromUser(&tme, user_track, sizeof(tme))) || tme.cbSize != sizeof(tme))
-        return FALSE;
-    UserEnter();
-    W32THREAD *t = W32GetThread();
-    BOOL ok = FALSE;
-    if (t) {
-        if (tme.dwFlags & TME_QUERY) {
-            tme = t->Track;
-            tme.cbSize = sizeof(tme);
-            ok = NT_SUCCESS(MimeCopyToUser(user_track, &tme, sizeof(tme)));
-        } else if (tme.dwFlags & TME_CANCEL) {
-            if (t->Track.hwndTrack == tme.hwndTrack)
-                t->Track.dwFlags &= ~(tme.dwFlags & ~TME_CANCEL);
-            ok = TRUE;
-        } else {
-            WND *w = WndLookup(tme.hwndTrack);
-            if (w && w->Thread == t) {
-                t->Track = tme;
-                ok = TRUE;
-                /* asking to track a window the mouse is not over yields an immediate leave. */
-                if ((tme.dwFlags & TME_LEAVE) && t->MouseWindow != tme.hwndTrack) {
-                    QueuePost(t, tme.hwndTrack, (tme.dwFlags & TME_NONCLIENT) ? WM_NCMOUSELEAVE : WM_MOUSELEAVE, 0, 0);
-                    t->Track.dwFlags &= ~TME_LEAVE;
-                }
-            }
-        }
+  TRACKMOUSEEVENT req;
+  if (!NT_SUCCESS(MimeCopyFromUser(&req, user_track, sizeof(req))) ||
+      req.cbSize != sizeof(req))
+    return FALSE;
+
+  UserEnter();
+  W32THREAD *t = W32GetThread();
+  BOOL ok = FALSE;
+  if (t && (req.dwFlags & TME_QUERY)) {
+    req = t->Track;
+    req.cbSize = sizeof(req);
+    ok = NT_SUCCESS(MimeCopyToUser(user_track, &req, sizeof(req)));
+  }
+  else if (t && (req.dwFlags & TME_CANCEL)) {
+    if (t->Track.hwndTrack == req.hwndTrack &&
+        !((req.dwFlags ^ t->Track.dwFlags) & TME_NONCLIENT)) {
+      if (t == g_mouse_target && (req.dwFlags & TME_HOVER))
+        g_hover_due = 0;
+      t->Track.dwFlags &= ~(req.dwFlags & (TME_LEAVE | TME_HOVER));
+      if (!(t->Track.dwFlags & (TME_LEAVE | TME_HOVER)))
+        t->Track = (TRACKMOUSEEVENT){};
     }
-    UserLeave();
-    return ok;
+    ok = TRUE;
+  }
+  else if (t) {
+    WND *w = WndLookup(req.hwndTrack);
+    if (w && w->Thread == t) {
+      BOOLEAN nc = (req.dwFlags & TME_NONCLIENT) != 0;
+      if (g_pointer_away || t != g_mouse_target ||
+          t->MouseWindow != req.hwndTrack ||
+          nc != (g_mouse_hit != HTCLIENT)) {
+        if (req.dwFlags & TME_LEAVE)
+          QueuePost(t, req.hwndTrack, nc ? WM_NCMOUSELEAVE : WM_MOUSELEAVE,
+                    0, 0);
+      }
+      else {
+        t->Track.hwndTrack = req.hwndTrack;
+        t->Track.dwFlags |= req.dwFlags;
+        if (req.dwFlags & TME_HOVER) {
+          DWORD ms = req.dwHoverTime;
+          t->Track.dwHoverTime = !ms || ms == HOVER_DEFAULT ? 400 : ms;
+          start_hover(t);
+        }
+      }
+      ok = TRUE;
+    }
+  }
+  UserLeave();
+  return ok;
 }
 
 /* ------------------------------------------------------------------ the input thread */
@@ -605,6 +660,10 @@ void InputMouseRefresh(void)
  */
 void InputCursorThreadGone(W32THREAD *t)
 {
+    if (g_mouse_target == t) {
+      g_mouse_target = nullptr;
+      g_hover_due = 0;
+    }
     if (g_mouse_thread == t)
         g_mouse_thread = nullptr;
     if (InputCursorQueue != t)
@@ -680,7 +739,7 @@ static void update_async_keys(const MimeInputEvent *ev)
     sync_async_sides((ev->modifiers & MIME_MOD_ALT) != 0, VK_LMENU, VK_RMENU, VK_MENU);
 }
 
-static WPARAM mouse_key_state(const MimeInputEvent *ev)
+static WPARAM mouse_key_state(ULONG modifiers)
 {
     WPARAM s = 0;
     if (InputAsyncKeys[VK_LBUTTON] & 0x80)
@@ -693,9 +752,9 @@ static WPARAM mouse_key_state(const MimeInputEvent *ev)
         s |= MK_XBUTTON1;
     if (InputAsyncKeys[VK_XBUTTON2] & 0x80)
         s |= MK_XBUTTON2;
-    if (ev->modifiers & MIME_MOD_SHIFT)
+    if (modifiers & MIME_MOD_SHIFT)
         s |= MK_SHIFT;
-    if (ev->modifiers & MIME_MOD_CONTROL)
+    if (modifiers & MIME_MOD_CONTROL)
         s |= MK_CONTROL;
     return s;
 }
@@ -935,7 +994,7 @@ static void dispatch_event(const MimeInputEvent *in, BOOLEAN injected, ULONG_PTR
         g_key_dropped = TRUE;
     if (ev->type != MIME_INPUT_KEY_DOWN && ev->type != MIME_INPUT_KEY_UP)
         update_async_keys(ev);
-    WPARAM mouse_state = mouse_key_state(ev);
+    WPARAM mouse_state = mouse_key_state(ev->modifiers);
     switch (ev->type) {
     case MIME_INPUT_MOUSE_MOVE:
     case MIME_INPUT_MOUSE_DOWN:
@@ -1033,7 +1092,7 @@ static void queue_mouse_refresh(void)
             return;
         }
     }
-    QueuePostInput(t, &ev, mouse_key_state(&ev), IMO_HARDWARE, 0);
+    QueuePostInput(t, &ev, mouse_key_state(ev.modifiers), IMO_HARDWARE, 0);
 }
 
 /* events carry the left or right modifier key, never the generic one. */
@@ -1199,8 +1258,47 @@ static void guest_time(MimeInputEvent *ev)
 }
 
 /* the input thread also ends the starting cursor at its time, cursor.c. */
-static KEVENT g_input_wake;
 static volatile LONG64 g_input_due;
+
+static void hover_tick(void)
+{
+  if (!g_hover_due || g_hover_due > (LONG64)(W32InterruptTime() / 10000))
+    return;
+  g_hover_due = 0;
+  W32THREAD *t = g_mouse_target;
+  if (!t || t->Destroying || !(t->Track.dwFlags & TME_HOVER))
+    return;
+
+  WND *w = WndLookup(t->MouseWindow);
+  if (!w || g_pointer_away || !WndIsVisible(w)) {
+    leave_mouse(t);
+    return;
+  }
+  if (hover_moved()) {
+    start_hover(t);
+    return;
+  }
+
+  POINT pt = InputCursorPos;
+  DpiPixelConvert(&pt, DPI_PHYSICAL, w->Awareness);
+  UINT msg = WM_NCMOUSEHOVER;
+  WPARAM state = g_mouse_hit;
+  if (!(t->Track.dwFlags & TME_NONCLIENT)) {
+    msg = WM_MOUSEHOVER;
+    pt.x -= w->ClientRect.left;
+    pt.y -= w->ClientRect.top;
+    ULONG modifiers = 0;
+    if (InputAsyncKeys[VK_SHIFT] & 0x80)
+      modifiers |= MIME_MOD_SHIFT;
+    if (InputAsyncKeys[VK_CONTROL] & 0x80)
+      modifiers |= MIME_MOD_CONTROL;
+    state = mouse_key_state(modifiers);
+  }
+  QueuePost(t, t->MouseWindow, msg, state, MAKELPARAM(pt.x, pt.y));
+  t->Track.dwFlags &= ~TME_HOVER;
+  if (!(t->Track.dwFlags & TME_LEAVE))
+    t->Track = (TRACKMOUSEEVENT){};
+}
 
 void InputWakeAt(LONG64 due)
 {
@@ -1216,7 +1314,9 @@ static void NTAPI input_thread(PVOID context)
     ULONG64 pa = (ULONG64)MmGetPhysicalAddress(g_events).QuadPart;
     PVOID objects[] = {ready, &g_input_wake};
     for (;;) {
-        LONG64 due = g_input_due;
+        LONG64 due = g_input_due, hover = g_hover_due;
+        if (hover && (!due || hover < due))
+          due = hover;
         LARGE_INTEGER timeout;
         if (due) {
             LONG64 left = due - (LONG64)(W32InterruptTime() / 10000);
@@ -1227,6 +1327,7 @@ static void NTAPI input_thread(PVOID context)
         if (status == STATUS_TIMEOUT) {
             UserEnter();
             CursorStartTick();
+            hover_tick();
             UserLeave();
             continue;
         }
@@ -1325,19 +1426,24 @@ static WND *hit_test(WND *top, POINT pt, LONG *hit)
 
 static void track_mouse(W32THREAD *t, WND *w, LONG hit)
 {
-    HWND h = w ? WndHandle(w) : nullptr;
-    BOOLEAN nc = hit != HTCLIENT;
-    WND *old = WndLookup(t->MouseWindow);
-    if (old && (old != w || (old->CaptionHot && !nc))) {
-        if (old->CaptionHot)
-            MsgSend(old, WM_NCMOUSELEAVE, 0, 0);
-    }
-    if (t->MouseWindow != h && (t->Track.dwFlags & TME_LEAVE) && t->Track.hwndTrack == t->MouseWindow &&
-        t->MouseWindow) {
-        QueuePost(t, t->MouseWindow, (t->Track.dwFlags & TME_NONCLIENT) ? WM_NCMOUSELEAVE : WM_MOUSELEAVE, 0, 0);
-        t->Track.dwFlags &= ~TME_LEAVE;
-    }
-    t->MouseWindow = h;
+  HWND h = w ? WndHandle(w) : nullptr;
+  BOOLEAN nc = hit != HTCLIENT;
+  WND *old = WndLookup(t->MouseWindow);
+  if (old && old->CaptionHot && (old != w || !nc))
+    MsgSend(old, WM_NCMOUSELEAVE, 0, 0);
+
+  if (g_mouse_target && g_mouse_target != t) {
+    leave_mouse(g_mouse_target);
+    g_mouse_target->MouseWindow = nullptr;
+  }
+  if (t->MouseWindow != h || nc != (g_mouse_hit != HTCLIENT))
+    leave_mouse(t);
+  else if ((t->Track.dwFlags & TME_HOVER) && hover_moved())
+    start_hover(t);
+
+  g_mouse_target = t;
+  t->MouseWindow = h;
+  g_mouse_hit = hit;
 }
 
 static BOOLEAN emit(MSG *out, HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, const MimeInputEvent *ev,
@@ -2107,15 +2213,18 @@ BOOLEAN InputTranslate(W32THREAD *t, QUEUED_MESSAGE *qm, MSG *out, HWND filter, 
             return FALSE;
         *consumed = TRUE;
         return TRUE;
-    case MIME_INPUT_MOUSE_LEAVE:
-        if (w->CaptionHot)
-            MsgSend(w, WM_NCMOUSELEAVE, 0, 0);
-        if (t->MouseWindow && (t->Track.dwFlags & TME_LEAVE) && t->Track.hwndTrack == t->MouseWindow) {
-            QueuePost(t, t->MouseWindow, (t->Track.dwFlags & TME_NONCLIENT) ? WM_NCMOUSELEAVE : WM_MOUSELEAVE, 0, 0);
-            t->Track.dwFlags &= ~TME_LEAVE;
-        }
-        t->MouseWindow = nullptr;
-        break;
+    case MIME_INPUT_MOUSE_LEAVE: {
+      if (w->CaptionHot)
+        MsgSend(w, WM_NCMOUSELEAVE, 0, 0);
+      WND *target = g_mouse_target ? WndLookup(g_mouse_target->MouseWindow)
+                                   : nullptr;
+      if (target && WndTopLevel(target) == w) {
+        leave_mouse(g_mouse_target);
+        g_mouse_target->MouseWindow = nullptr;
+        g_mouse_target = nullptr;
+      }
+      break;
+    }
     }
     return FALSE;
 }

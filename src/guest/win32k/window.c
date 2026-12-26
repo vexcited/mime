@@ -3099,8 +3099,10 @@ static void free_window(WND *w)
             *ThreadEdit(t, Active) = nullptr;
         if (t->Capture == h)
             InputSetCapture(t, nullptr, 0);
-        if (t->MouseWindow == h)
-            t->MouseWindow = nullptr;
+        if (t->MouseWindow == h) {
+          t->MouseWindow = nullptr;
+          t->Track = (TRACKMOUSEEVENT){};
+        }
     }
     if (InputForeground == w)
         InputSetForeground(nullptr);
