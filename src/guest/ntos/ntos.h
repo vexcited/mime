@@ -3077,6 +3077,8 @@ NTSTATUS IopSynchronousRequestMode(PFILE_OBJECT file, UCHAR major, UCHAR minor,
 NTSTATUS IopSynchronousRequest(PFILE_OBJECT file, UCHAR major, UCHAR minor, PVOID buffer, ULONG length,
                                PIO_STACK_LOCATION params, PIO_STATUS_BLOCK iosb);
 NTSTATUS IoRenameFileObject(PFILE_OBJECT file, PCWSTR new_name, BOOLEAN replace);
+BOOLEAN IoCopyRenamedFileName(PFILE_OBJECT file, PWCHAR *out_buf,
+                              USHORT *out_len);
 const MimeRomEntry *IoGetRomFile(PFILE_OBJECT file);
 BOOLEAN IoGetFileWindow(PFILE_OBJECT file, PULONG64 pa, PULONG64 size, PVOID *ref);
 /* the same for an image section, whose file then cannot be deleted. */

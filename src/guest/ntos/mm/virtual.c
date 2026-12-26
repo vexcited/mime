@@ -4183,9 +4183,17 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base,
       status = (NTSTATUS)0xC0000098L;
     }
     else {
+      PWCHAR renamed = nullptr;
+      USHORT renamed_len = 0;
+      const WCHAR *fname = section->FileName.Buffer;
+      USHORT flen = section->FileName.Length;
+      if (section->File &&
+          IoCopyRenamedFileName(section->File, &renamed, &renamed_len)) {
+        fname = renamed;
+        flen = renamed_len;
+      }
       USHORT device = section->DeviceName.Length;
-      SIZE_T need = sizeof(UNICODE_STRING) + device + section->FileName.Length +
-                    sizeof(WCHAR);
+      SIZE_T need = sizeof(UNICODE_STRING) + device + flen + sizeof(WCHAR);
       if (returned)
         KiCopyToUser(returned, &need, sizeof(need));
       if (length < need) {
@@ -4194,17 +4202,18 @@ NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process_handle, PVOID base,
       }
       else {
         UNICODE_STRING us;
-        us.Length = (USHORT)(device + section->FileName.Length);
+        us.Length = (USHORT)(device + flen);
         us.MaximumLength = (USHORT)(us.Length + sizeof(WCHAR));
         us.Buffer = (PWSTR)((PUCHAR)info + sizeof(UNICODE_STRING));
         status = KiCopyToUser(info, &us, sizeof(us));
         if (NT_SUCCESS(status) && device)
           status = KiCopyToUser(us.Buffer, section->DeviceName.Buffer, device);
         if (NT_SUCCESS(status))
-          status = KiCopyToUser((PUCHAR)us.Buffer + device,
-                                section->FileName.Buffer,
-                                section->FileName.Length + sizeof(WCHAR));
+          status = KiCopyToUser((PUCHAR)us.Buffer + device, fname,
+                                flen + sizeof(WCHAR));
       }
+      if (renamed)
+        ExFreePool(renamed);
     }
     if (section)
       ObDereferenceObject(section);

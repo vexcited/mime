@@ -75,6 +75,7 @@ typedef struct MIMEFS_SOP {
   ULONG Volume;
   ULONG64 FileId;
   LONG RefCount;
+  UNICODE_STRING RenamedName;
 } MIMEFS_SOP;
 
 typedef struct MIMEFS_FCB {
@@ -191,14 +192,47 @@ static void sop_release(MIMEFS_SOP *sop)
 {
   if (!sop)
     return;
+  PWCHAR renamed = nullptr;
   ExAcquireFastMutex(&g_share_lock);
   if (--sop->RefCount == 0) {
     MIMEFS_SOP **link = sop_slot(sop->Volume, sop->FileId);
     if (*link == sop)
       *link = sop->Next;
+    renamed = sop->RenamedName.Buffer;
     ExFreePool(sop);
   }
   ExReleaseFastMutex(&g_share_lock);
+  if (renamed)
+    ExFreePool(renamed);
+}
+
+BOOLEAN IoCopyRenamedFileName(PFILE_OBJECT file, PWCHAR *out_buf,
+                              USHORT *out_len)
+{
+  if (!file || !out_buf || !out_len || !IopIsMimeFs(file) || !file->FsContext)
+    return FALSE;
+  MIMEFS_FCB *fcb = file->FsContext;
+  MIMEFS_SOP *sop = fcb->Sop;
+  if (!sop)
+    return FALSE;
+  PWCHAR copy = nullptr;
+  USHORT len = 0;
+  ExAcquireFastMutex(&g_share_lock);
+  if (sop->RenamedName.Buffer && sop->RenamedName.Length) {
+    len = sop->RenamedName.Length;
+    copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, len + sizeof(WCHAR),
+                           KI_TAG('M', 'm', 'F', 'n'));
+    if (copy) {
+      memcpy(copy, sop->RenamedName.Buffer, len);
+      copy[len / sizeof(WCHAR)] = 0;
+    }
+  }
+  ExReleaseFastMutex(&g_share_lock);
+  if (!copy)
+    return FALSE;
+  *out_buf = copy;
+  *out_len = len;
+  return TRUE;
 }
 
 static void sop_attach(PFILE_OBJECT file, MIMEFS_FCB *fcb, ULONG volume,
@@ -4072,11 +4106,29 @@ static NTSTATUS rename_in_directory(PDEVICE_OBJECT device, PFILE_OBJECT file, MI
             memcpy(full + base + 1, text, leaf * sizeof(WCHAR));
             full[base + 1 + leaf] = 0;
             PWCHAR old = file->FileName.Buffer;
+            USHORT full_len = (USHORT)((base + 1 + leaf) * sizeof(WCHAR));
             FsWbNameLock();
             file->FileName.Buffer = full;
-            file->FileName.Length = (USHORT)((base + 1 + leaf) * sizeof(WCHAR));
-            file->FileName.MaximumLength = (USHORT)(file->FileName.Length + sizeof(WCHAR));
+            file->FileName.Length = full_len;
+            file->FileName.MaximumLength = (USHORT)(full_len + sizeof(WCHAR));
             FsWbNameUnlock();
+            if (fcb->Sop) {
+                PWCHAR shared = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                full_len + sizeof(WCHAR),
+                                                KI_TAG('I', 'o', 'F', 'n'));
+                if (shared) {
+                    memcpy(shared, full, full_len + sizeof(WCHAR));
+                    ExAcquireFastMutex(&g_share_lock);
+                    PWCHAR old_shared = fcb->Sop->RenamedName.Buffer;
+                    fcb->Sop->RenamedName.Buffer = shared;
+                    fcb->Sop->RenamedName.Length = full_len;
+                    fcb->Sop->RenamedName.MaximumLength =
+                      (USHORT)(full_len + sizeof(WCHAR));
+                    ExReleaseFastMutex(&g_share_lock);
+                    if (old_shared)
+                        ExFreePool(old_shared);
+                }
+            }
             if (old)
                 ExFreePool(old);
         }
