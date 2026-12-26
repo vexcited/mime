@@ -1429,17 +1429,20 @@ typedef struct DECLSPEC_ALIGN(64) _MI_FAULT_GATE_SLOT {
 
 extern MI_FAULT_GATE_SLOT MiFaultGateSlots[MAXIMUM_PROCESSORS];
 
+void MiWaitFaultGate(PMMADDRESS_SPACE as);
+
 FORCEINLINE void MiEnterFaultGateWriter(PMMADDRESS_SPACE as)
 {
-    __atomic_store_n(&as->FaultGate, MI_GATE_WRITER, __ATOMIC_SEQ_CST);
-    ULONG self = KeGetCurrentPrcb()->Number;
-    ULONG count = KeNumberProcessors;
-    for (ULONG i = 0; i < count; i++) {
-        if (i == self)
-            continue;
-        while (__atomic_load_n(&MiFaultGateSlots[i].As, __ATOMIC_ACQUIRE) == as)
-            KiPause();
+  __atomic_store_n(&as->FaultGate, MI_GATE_WRITER, __ATOMIC_SEQ_CST);
+  ULONG self = KeGetCurrentPrcb()->Number;
+  ULONG count = KeNumberProcessors;
+  for (ULONG i = 0; i < count; i++) {
+    if (i != self &&
+        __atomic_load_n(&MiFaultGateSlots[i].As, __ATOMIC_ACQUIRE) == as) {
+      MiWaitFaultGate(as);
+      return;
     }
+  }
 }
 
 FORCEINLINE void MiLeaveFaultGateWriter(PMMADDRESS_SPACE as)

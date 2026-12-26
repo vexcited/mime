@@ -111,6 +111,35 @@ void KiZeroUnlocked(void *to, SIZE_T length)
     }
 }
 
+void MiWaitFaultGate(PMMADDRESS_SPACE as)
+{
+  ULONG64 state = KiDisableInterrupts();
+  ULONG self = KeGetCurrentPrcb()->Number;
+  BOOLEAN held = KeGetPcr()->Irql < DISPATCH_LEVEL &&
+                 KiKernelLock[KI_LOCK_OWNER] == self &&
+                 !KiDispatcherLockHeld();
+  if (held)
+    KiReleaseKernelLock();
+  ULONG count = KeNumberProcessors;
+  for (ULONG i = 0; i < count; i++) {
+    if (i == self)
+      continue;
+    while (__atomic_load_n(&MiFaultGateSlots[i].As, __ATOMIC_ACQUIRE) == as) {
+#ifdef __x86_64__
+      if (__atomic_load_n(&KeGetPcr()->FlushPending, __ATOMIC_ACQUIRE))
+        KiSettleTlbFlush();
+      /* a reader joins with the gate held when it comes back from the host. */
+      if (__atomic_load_n(&KeGetPcr()->GenericPending, __ATOMIC_ACQUIRE))
+        KiGenericJoin();
+#endif
+      KiPause();
+    }
+  }
+  if (held)
+    KiAcquireKernelLock();
+  KiRestoreInterrupts(state);
+}
+
 void KiInitializeScheduler(void)
 {
     PKPRCB prcb = KeGetCurrentPrcb();
