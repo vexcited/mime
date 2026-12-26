@@ -4007,7 +4007,8 @@ static void query_pool_results(MvkCall *call)
  * pipeline compilation takes milliseconds; shader creation takes 1 to 2 ms each. executing them in ring order
  * delayed a browser first frame by 70 ms across dozens of shaders. decode on the connection thread so handle
  * lookups stay ordered, then run driver calls in a worker pool. bind ids on completion; lookups wait only for
- * the needed creation. destruction waits for all earlier creations that may use the object.
+ * the needed creation. an object that earlier creations may use is destroyed
+ * once they are done.
  */
 typedef struct MvkJob {
     struct MvkJob *next, *prev; /* connection list in call order. */
@@ -4494,10 +4495,17 @@ static void create_d12_pipeline_aside(MvkCall *call)
     pool_push(job);
 }
 
-/* wait for pending creations before destroying resources they may use. */
-static bool waits_for_jobs(MvkConnection *c, uint32_t op)
+typedef struct MvkGrave {
+  struct MvkGrave *next;
+  uint64_t serial;
+  uint64_t handle;
+  uint32_t op;
+} MvkGrave;
+
+/* whether pending creations may use what the call destroys. */
+static bool destroys_job_input(MvkConnection *c, uint32_t op)
 {
-    switch (op) {
+  switch (op) {
     case MVK_OP_vkDestroyShaderModule:
     case MVK_OP_vkDestroyPipelineCache:
     case MVK_OP_vkDestroyPipelineLayout:
@@ -4505,16 +4513,96 @@ static bool waits_for_jobs(MvkConnection *c, uint32_t op)
     case MVK_OP_vkDestroyDescriptorSetLayout:
     case MVK_OP_vkDestroyRenderPass:
     case MVK_OP_vkDestroySamplerYcbcrConversion:
-    case MVK_OP_DESTROY_DEVICE:
-        return true;
+      return c->jobs != nullptr;
     case MVK_OP_vkDestroyPipeline:
-        for (MvkJob *job = c->jobs; job; job = job->next)
-            if (job->libraries)
-                return true;
-        return false;
+      for (MvkJob *job = c->jobs; job; job = job->next)
+        if (job->libraries)
+          return true;
+      return false;
     default:
-        return false;
-    }
+      return false;
+  }
+}
+
+static void destroy_job_input(MvkConnection *c, uint32_t op, uint64_t handle)
+{
+  const MvkDispatch *fn = &c->fn;
+  VkDevice device = c->device;
+  switch (op) {
+    case MVK_OP_vkDestroyShaderModule:
+      fn->vkDestroyShaderModule(device, (VkShaderModule)handle, nullptr);
+      break;
+    case MVK_OP_vkDestroyPipelineCache:
+      if (c->d12pipe)
+        mvk_d12pipe_forget_cache(c, (VkPipelineCache)handle);
+      fn->vkDestroyPipelineCache(device, (VkPipelineCache)handle, nullptr);
+      break;
+    case MVK_OP_vkDestroyPipelineLayout:
+      if (c->d12pipe)
+        mvk_d12pipe_forget_layout(c, (VkPipelineLayout)handle);
+      fn->vkDestroyPipelineLayout(device, (VkPipelineLayout)handle, nullptr);
+      break;
+    case MVK_OP_vkDestroySampler:
+      fn->vkDestroySampler(device, (VkSampler)handle, nullptr);
+      break;
+    case MVK_OP_vkDestroyDescriptorSetLayout:
+      fn->vkDestroyDescriptorSetLayout(device, (VkDescriptorSetLayout)handle,
+                                       nullptr);
+      break;
+    case MVK_OP_vkDestroyRenderPass:
+      fn->vkDestroyRenderPass(device, (VkRenderPass)handle, nullptr);
+      break;
+    case MVK_OP_vkDestroySamplerYcbcrConversion:
+      fn->vkDestroySamplerYcbcrConversion(
+        device, (VkSamplerYcbcrConversion)handle, nullptr);
+      break;
+    default:
+      fn->vkDestroyPipeline(device, (VkPipeline)handle, nullptr);
+      break;
+  }
+  mvk_forget(c, handle);
+}
+
+/*
+ * a program destroys its shader modules as soon as it asked for the pipeline,
+ * and waiting for the compiler there would hold every call behind. false when
+ * the call is left to run as usual.
+ */
+static bool destroy_later(MvkCall *call)
+{
+  MvkConnection *c = call->conn;
+  if (!destroys_job_input(c, call->header.op))
+    return false;
+  MvkDecoder peek = call->in;
+  mvk_get_handle(&peek, 1);
+  uint64_t id = mvk_get_u64(&peek);
+  uint64_t handle = peek.error || !c->device ? 0 : lookup(c, id);
+  if (!handle)
+    return false;
+  MvkGrave *grave = malloc(sizeof(*grave));
+  if (!grave) {
+    drain_jobs(c);
+    return false;
+  }
+  *grave = (MvkGrave){nullptr, call->header.serial, handle, call->header.op};
+  if (c->graves)
+    c->last_grave->next = grave;
+  else
+    c->graves = grave;
+  c->last_grave = grave;
+  bind(c, id, 0);
+  return true;
+}
+
+/* destroys what no pending creation may use any more. */
+static void empty_graves(MvkConnection *c)
+{
+  while (c->graves && (!c->jobs || c->jobs->serial > c->graves->serial)) {
+    MvkGrave *grave = c->graves;
+    c->graves = grave->next;
+    destroy_job_input(c, grave->op, grave->handle);
+    free(grave);
+  }
 }
 
 /* ------------------------------------------------------------------ watched semaphores. */
@@ -5163,9 +5251,11 @@ static void run_call(MvkCall *call)
             c->jobs_seen = finished;
             reap_jobs(c);
         }
-        if (c->jobs && waits_for_jobs(c, op))
+        if (op == MVK_OP_DESTROY_DEVICE)
             drain_jobs(c);
     }
+    if (c->graves)
+        empty_graves(c);
     if (c->records && records_waited_for(call, op))
         drain_records(c);
     if (c->split && ends_recordings(op))
@@ -5173,13 +5263,16 @@ static void run_call(MvkCall *call)
     if (c->submits && !runs_beside_submits(op))
         mvk_submit_wait(c, ~0ull);
     uint64_t destroy_pid = 0;
-    if (op == MVK_OP_vkDestroyPipelineLayout && c->d12pipe) {
+    /* a pipeline waits for its own creation first. */
+    bool later = op != MVK_OP_vkDestroyPipeline && c->jobs &&
+                 destroy_later(call);
+    if (op == MVK_OP_vkDestroyPipelineLayout && c->d12pipe && !later) {
         MvkDecoder peek = call->in;
         mvk_get_handle(&peek, 1);
         VkPipelineLayout layout = (VkPipelineLayout)mvk_get_handle(&peek, 0);
         if (!peek.error && layout)
             mvk_d12pipe_forget_layout(c, layout);
-    } else if (op == MVK_OP_vkDestroyPipelineCache && c->d12pipe) {
+    } else if (op == MVK_OP_vkDestroyPipelineCache && c->d12pipe && !later) {
         MvkDecoder peek = call->in;
         mvk_get_handle(&peek, 1);
         VkPipelineCache cache = (VkPipelineCache)mvk_get_handle(&peek, 0);
@@ -5204,10 +5297,14 @@ static void run_call(MvkCall *call)
             if (c->d12pipe)
                 mvk_d12pipe_forget_pipeline(c, pid);
             destroy_pid = pid;
+            later = destroy_later(call);
         }
     }
-    if (op == MVK_OP_vkCreateGraphicsPipelines || op == MVK_OP_vkCreateComputePipelines ||
-        op == MVK_OP_vkCreateShadersEXT)
+    if (later)
+        ;
+    else if (op == MVK_OP_vkCreateGraphicsPipelines ||
+             op == MVK_OP_vkCreateComputePipelines ||
+             op == MVK_OP_vkCreateShadersEXT)
         create_pipelines_aside(call);
     else if (op == MVK_OP_D12_CREATE_GRAPHICS_PIPELINE || op == MVK_OP_D12_CREATE_COMPUTE_PIPELINE)
         create_d12_pipeline_aside(call);
@@ -7422,6 +7519,7 @@ static void free_device_context(MvkConnection *c)
     pthread_mutex_unlock(&c->record_lock);
     record_free_pool(c);
     drain_jobs(c);
+    empty_graves(c);
     mvk_wsi_close(c);
     if (c->device)
         stop_watcher(c);

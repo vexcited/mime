@@ -80,6 +80,8 @@ struct MvkConnection {
     pthread_cond_t job_done;
     volatile uint32_t jobs_finished;
     uint32_t jobs_seen;
+    /* destroyed objects that running creations may use, oldest first. */
+    struct MvkGrave *graves, *last_grave;
 
     /* command buffers recorded asynchronously since the last submission, newest first; see vulkan.c. */
     struct MvkRecord *records;
