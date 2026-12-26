@@ -551,6 +551,33 @@ void NTAPI MmUnmapReservedMapping(PVOID base, ULONG tag, PMDL mdl)
 #define DUMP_UNMAP 2
 
 static PUCHAR g_dump_window;
+static PUCHAR g_dump_windows[MAXIMUM_PROCESSORS];
+static ULONG64 *g_dump_ptes[MAXIMUM_PROCESSORS][DUMP_WINDOW_PAGES];
+static SIZE_T g_dump_mapped[MAXIMUM_PROCESSORS];
+static BOOLEAN g_dump_windows_ready;
+
+void MiInitializeDumpWindows(void)
+{
+  ULONG cpus = KeNumberProcessors;
+  if (cpus > MAXIMUM_PROCESSORS)
+    cpus = MAXIMUM_PROCESSORS;
+  for (ULONG cpu = 0; cpu < cpus; cpu++) {
+    PUCHAR win = MmAllocateSystemVa(DUMP_WINDOW_PAGES);
+    if (!win)
+      return;
+    for (SIZE_T i = 0; i < DUMP_WINDOW_PAGES; i++) {
+      ULONG64 *pte =
+        MiWalk(MiKernelRoot(), (ULONG_PTR)win + (i << PAGE_SHIFT), TRUE, 3);
+      if (!pte)
+        return;
+      *pte = 0;
+      g_dump_ptes[cpu][i] = pte;
+    }
+    g_dump_windows[cpu] = win;
+    g_dump_mapped[cpu] = 0;
+  }
+  __atomic_store_n(&g_dump_windows_ready, TRUE, __ATOMIC_RELEASE);
+}
 
 static BOOLEAN dump_mdl_pfn_valid(ULONG64 pfn)
 {
@@ -616,8 +643,69 @@ static BOOLEAN map_dump(PUCHAR base, SIZE_T room, PMDL mdl, ULONG flags)
   return TRUE;
 }
 
+static void map_dump_local(ULONG cpu, PMDL mdl)
+{
+  PUCHAR base = g_dump_windows[cpu];
+  ULONG64 **ptes = g_dump_ptes[cpu];
+  SIZE_T prev = g_dump_mapped[cpu];
+
+  if (!dump_mdl_pfns_valid(mdl, DUMP_WINDOW_PAGES)) {
+    for (SIZE_T i = 0; i < prev; i++) {
+      if (*ptes[i] & MM_PTE_VALID) {
+        *ptes[i] = 0;
+        MiInvalidateLocalPage((ULONG_PTR)base + (i << PAGE_SHIFT));
+      }
+    }
+    g_dump_mapped[cpu] = 0;
+    mdl->MappedSystemVa = nullptr;
+    mdl->MdlFlags &= ~(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL);
+    return;
+  }
+
+  SIZE_T pages = MDL_PAGES(mdl);
+  if (pages > DUMP_WINDOW_PAGES)
+    pages = DUMP_WINDOW_PAGES;
+  const ULONG64 *pfns = MDL_PFNS(mdl);
+  for (SIZE_T i = 0; i < pages; i++) {
+    ULONG64 nv = (pfns[i] << PAGE_SHIFT) | MM_KERNEL_RW | MM_PTE_VALID;
+    ULONG64 old = *ptes[i];
+    if (old != nv) {
+      *ptes[i] = nv;
+      if (old & MM_PTE_VALID)
+        MiInvalidateLocalPage((ULONG_PTR)base + (i << PAGE_SHIFT));
+    }
+  }
+  for (SIZE_T i = pages; i < prev; i++) {
+    if (*ptes[i] & MM_PTE_VALID) {
+      *ptes[i] = 0;
+      MiInvalidateLocalPage((ULONG_PTR)base + (i << PAGE_SHIFT));
+    }
+  }
+  g_dump_mapped[cpu] = pages;
+  mdl->MappedSystemVa = base + mdl->ByteOffset;
+  mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL;
+}
+
 void NTAPI MmMapMemoryDumpMdl(PMDL mdl)
 {
+  if (!mdl)
+    return;
+  BOOLEAN irq_on = KiInterruptsEnabled();
+  ULONG64 irq = KiDisableInterrupts();
+  if (__atomic_load_n(&g_dump_windows_ready, __ATOMIC_ACQUIRE) &&
+      (!irq_on || KeGetPcr()->Irql >= DISPATCH_LEVEL)) {
+    ULONG cpu = KeGetCurrentPrcb()->Number;
+    if (cpu < MAXIMUM_PROCESSORS && g_dump_windows[cpu]) {
+      map_dump_local(cpu, mdl);
+      KiRestoreInterrupts(irq);
+      return;
+    }
+  }
+  KiRestoreInterrupts(irq);
+
+#ifdef __x86_64__
+  ULONG64 took = KiCurrentThread() ? KiForeignEnter(nullptr, nullptr) : 0;
+#endif
   if (!g_dump_window) {
     PUCHAR window = MmAllocateSystemVa(DUMP_WINDOW_PAGES);
     if (!window ||
@@ -627,10 +715,16 @@ void NTAPI MmMapMemoryDumpMdl(PMDL mdl)
       if (window)
         MmFreeSystemVa(window, DUMP_WINDOW_PAGES);
       if (!g_dump_window)
-        return;
+        goto done;
     }
   }
   map_dump(g_dump_window, DUMP_WINDOW_PAGES, mdl, 0);
+done:
+#ifdef __x86_64__
+  KiForeignLeave(took);
+#else
+  (void)0;
+#endif
 }
 
 NTSTATUS NTAPI MmMapMemoryDumpMdlEx(PVOID base, ULONG pages, PMDL mdl,

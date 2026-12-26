@@ -1911,6 +1911,7 @@ void ExpInitializeLibraries(void);
 void ExpCompleteLibraries(void);
 void MiFreeKernelInitialization(void);
 void MiInitializePartitions(void);
+void MiInitializeDumpWindows(void);
 UCHAR SeGetFileSigningLevel(PFILE_OBJECT file);
 BOOLEAN SeGetFileSignatureInfo(PFILE_OBJECT file, PUCHAR level_out,
                                PUCHAR type_out, PBOOLEAN section_miss);

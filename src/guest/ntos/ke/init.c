@@ -541,6 +541,7 @@ static void KiPhase1Initialization(PVOID context)
     ExPopulateBootDevices();
     IopPublishDeviceLinks();
     MiInitializePartitions();
+    MiInitializeDumpWindows();
     MiSyncSystemImages();
 
 #ifdef __x86_64__

@@ -51,6 +51,7 @@ static const ULONG g_free_hashes[] = {
   0x39620F0Fu, 0x3376500Fu, 0x30B8BF39u, 0xA45CEC64u, 0x01081B8Bu,
   0xCB80CC06u, 0xAF3CAA0Au, 0x58BA3D97u, 0x9D367094u, 0x9DE3C256u,
   0x2DDF3D9Cu, 0x3B2C5B30u, 0xA4E39B3Bu, 0x28976CE8u, 0x8FF437BAu,
+  0x46B96C91u,
 };
 
 /* exports with a calling convention of their own, or that work on their caller's frame: no stub between. */
