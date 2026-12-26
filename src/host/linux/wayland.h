@@ -64,8 +64,8 @@ typedef struct MimeWlHandlers {
     void (*text)(MimeWlWindow *w, const char *utf8);
     /* the text an input method composes, start and length in characters, -1 where it tells none. */
     void (*editing)(MimeWlWindow *w, const char *utf8, int start, int length);
-    /* dx and dy are the device's own counts while the pointer is locked, and x and y then stay. */
-    void (*motion)(MimeWlWindow *w, double x, double y, double dx, double dy);
+    /* relative is true for locked relative counts and false for absolute surface coordinates. */
+    void (*motion)(MimeWlWindow *w, double x, double y, double dx, double dy, bool relative);
     /* button is BTN_LEFT and its neighbours. */
     void (*button)(MimeWlWindow *w, double x, double y, uint32_t button, bool down);
     /* in notches, up and right positive. */
@@ -177,6 +177,7 @@ uint32_t mime_wl_key_char(uint32_t key, int level);
 /* locks the pointer to the window, which then gets motion alone, or lets it go. */
 void mime_wl_pointer_lock(MimeWlWindow *w, bool locked);
 bool mime_wl_pointer_locked(const MimeWlWindow *w);
+bool mime_wl_pointer_relative(const MimeWlWindow *w);
 /* keeps the pointer inside a rectangle of the window, a null one lets it go. */
 void mime_wl_pointer_confine(MimeWlWindow *w, const MimeRect *rect);
 

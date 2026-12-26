@@ -957,7 +957,7 @@ static void emit_mouse(UiWindow *w, double x, double y, uint32_t type, uint32_t 
     window_point_to_guest(w, (float)x, (float)y, &ev.x, &ev.y);
     ev.button = button;
     ev.modifiers = mime_wl_mods();
-    if (w->window && mime_wl_pointer_locked(w->window))
+    if (w->window && mime_wl_pointer_relative(w->window))
         ev.flags |= 4;
     if (point_outside(w, (float)x, (float)y))
         ev.flags |= 8;
@@ -968,14 +968,14 @@ static bool g_pointer_known;
 static int32_t g_pointer_x, g_pointer_y;
 
 /* motion in guest pixels; locked, the device's own counts, as raw input reports them. */
-static void emit_motion(UiWindow *w, double x, double y, double dx, double dy)
+static void emit_motion(UiWindow *w, double x, double y, double dx, double dy, bool relative)
 {
     MimeInputEvent ev = {};
     ev.type = MIME_INPUT_MOUSE_MOVE;
     ev.window_id = w->id;
     ev.modifiers = mime_wl_mods();
     double scale = 1.0;
-    if (w->window && mime_wl_pointer_locked(w->window))
+    if (relative)
         ev.flags |= 4;
     else {
         window_point_to_guest(w, (float)x, (float)y, &ev.x, &ev.y);
@@ -3604,31 +3604,40 @@ typedef struct PointerCall {
     MimeRect rect;
 } PointerCall;
 
+static uint32_t g_pointer_held;
+static uint32_t g_pointer_mode;
+static MimeRect g_pointer_rect;
+
+static void apply_pointer_confine(UiWindow *w, const MimeRect *rect)
+{
+    MimeRect host = host_part(&w->config);
+    Fit fit = window_fit(w);
+    double left = fit.x + (rect->left - w->config.rect.left - host.left) * fit.scale;
+    double top = fit.y + (rect->top - w->config.rect.top - host.top) * fit.scale;
+    int width = (int)floor((rect->right - rect->left) * fit.scale);
+    int height = (int)floor((rect->bottom - rect->top) * fit.scale);
+    MimeRect r = {(int)ceil(left), (int)ceil(top), (int)ceil(left) + width, (int)ceil(top) + height};
+    mime_wl_pointer_confine(w->window, width > 0 && height > 0 ? &r : nullptr);
+}
+
 static void pointer_main(void *arg)
 {
     PointerCall *c = arg;
-    static uint32_t held;
-    UiWindow *w = find_window(c->window_id), *before = held ? find_window(held) : nullptr;
+    UiWindow *w = find_window(c->window_id), *before = g_pointer_held ? find_window(g_pointer_held) : nullptr;
     MimeWlWindow *window = w && c->mode != MIME_POINTER_FREE ? w->window : nullptr;
     if (before && before->window && before->window != window) {
         mime_wl_pointer_lock(before->window, false);
         mime_wl_pointer_confine(before->window, nullptr);
     }
-    held = window ? w->id : 0;
+    g_pointer_held = window ? w->id : 0;
+    g_pointer_mode = window ? c->mode : MIME_POINTER_FREE;
+    g_pointer_rect = c->rect;
     if (window) {
         mime_wl_pointer_lock(window, c->mode == MIME_POINTER_RELATIVE);
-        if (c->mode == MIME_POINTER_CONFINED) {
-            MimeRect host = host_part(&w->config);
-            Fit fit = window_fit(w);
-            double left = fit.x + (c->rect.left - w->config.rect.left - host.left) * fit.scale;
-            double top = fit.y + (c->rect.top - w->config.rect.top - host.top) * fit.scale;
-            int width = (int)floor((c->rect.right - c->rect.left) * fit.scale);
-            int height = (int)floor((c->rect.bottom - c->rect.top) * fit.scale);
-            MimeRect r = {(int)ceil(left), (int)ceil(top), (int)ceil(left) + width, (int)ceil(top) + height};
-            mime_wl_pointer_confine(window, width > 0 && height > 0 ? &r : nullptr);
-        } else {
+        if (c->mode == MIME_POINTER_CONFINED)
+            apply_pointer_confine(w, &c->rect);
+        else
             mime_wl_pointer_confine(window, nullptr);
-        }
     }
     free(c);
 }
@@ -3768,7 +3777,18 @@ static void displays_changed(void *arg)
                 place_overlay(w, &w->config);
             } else if (w->used && w->window && w->shown && !w->popup) {
                 w->display = 0;
-                report_window_display(w, mime_wl_window_output(w->window));
+                uint32_t out = mime_wl_window_output(w->window);
+                report_window_display(w, out);
+                if (g_pointer_mode == MIME_POINTER_CONFINED && g_pointer_held == w->id)
+                    apply_pointer_confine(w, &g_pointer_rect);
+                if (w->fullscreen) {
+                    uint32_t target = display_of_rect(&w->config.rect);
+                    if (target && target != out)
+                        mime_wl_window_fullscreen(w->window, true, target);
+                    mime_wl_window_stale(w->window);
+                    mark_dirty(w);
+                    draw(w);
+                }
             }
         }
     }
@@ -3821,14 +3841,14 @@ static void on_editing(MimeWlWindow *window, const char *text, int start, int le
         mime_ime_editing(w->id, text, start, length);
 }
 
-static void on_motion(MimeWlWindow *window, double x, double y, double dx, double dy)
+static void on_motion(MimeWlWindow *window, double x, double y, double dx, double dy, bool relative)
 {
     before_event(false, false);
     if (g_drag_window)
         drag_pointer_back();
     UiWindow *w = ui_of(window);
     if (w)
-        emit_motion(w, x, y, dx, dy);
+        emit_motion(w, x, y, dx, dy, relative);
 }
 
 static void on_button(MimeWlWindow *window, double x, double y, uint32_t button, bool down)
@@ -3976,6 +3996,8 @@ static void on_resized(MimeWlWindow *window, bool sized)
     update_pixel_size(w);
     if (sized)
         report_size(w);
+    if (g_pointer_mode == MIME_POINTER_CONFINED && g_pointer_held == w->id && w->window)
+        apply_pointer_confine(w, &g_pointer_rect);
     if (w->shown)
         draw(w);
 }

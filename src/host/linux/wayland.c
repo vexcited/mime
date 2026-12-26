@@ -129,6 +129,8 @@ struct MimeWlWindow {
     Buffer *back_buffers[MAX_BUFFERS];
     int back_attached_w, back_attached_h;
     struct zwp_locked_pointer_v1 *locked;
+    bool lock_active;
+    bool last_motion_relative;
     struct zwp_confined_pointer_v1 *confined;
     bool has_area;
     int area[4];
@@ -228,6 +230,8 @@ static struct {
     int repeat_rate, repeat_delay;
     uint32_t repeat_key;
     uint64_t repeat_due;
+    uint32_t pressed_keys[32];
+    int pressed_count;
     uint32_t serial, focus_serial;
     bool no_minimize; /* the compositor said what it can do with a window, and minimizing is not of it. */
 
@@ -2094,7 +2098,7 @@ static void apply_cursor(void)
 {
     if (!g.pointer || !g.pointer_focus)
         return;
-    bool hidden = (!g.cursor && g.shape >= MIME_WL_SHAPES) || g.pointer_focus->locked;
+    bool hidden = (!g.cursor && g.shape >= MIME_WL_SHAPES) || g.pointer_focus->lock_active;
     if (hidden) {
         wl_pointer_set_cursor(g.pointer, g.enter_serial, nullptr, 0, 0);
     } else if (g.cursor) {
@@ -2237,9 +2241,10 @@ static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t seria
     g.pointer_focus = surface ? mime_wl_window_of(surface) : nullptr;
     if (!g.pointer_focus)
         return;
+    g.pointer_focus->last_motion_relative = false;
     apply_cursor();
     if (g.h.motion)
-        g.h.motion(g.pointer_focus, g.pointer_x, g.pointer_y, 0, 0);
+        g.h.motion(g.pointer_focus, g.pointer_x, g.pointer_y, 0, 0, false);
 }
 
 static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface)
@@ -2247,6 +2252,8 @@ static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t seria
     MimeWlWindow *w = g.pointer_focus;
     g.pointer_focus = nullptr;
     g.backdrop_pointer = false;
+    if (w)
+        w->last_motion_relative = false;
     if (w && g.h.leave)
         g.h.leave(w);
 }
@@ -2257,8 +2264,11 @@ static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time
     double dx = px - g.pointer_x, dy = py - g.pointer_y;
     g.pointer_x = px;
     g.pointer_y = py;
-    if (g.pointer_focus && g.h.motion)
-        g.h.motion(g.pointer_focus, px, py, dx, dy);
+    if (g.pointer_focus) {
+        g.pointer_focus->last_motion_relative = false;
+        if (g.h.motion)
+            g.h.motion(g.pointer_focus, px, py, dx, dy, false);
+    }
 }
 
 static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t serial, uint32_t time, uint32_t button,
@@ -2358,11 +2368,38 @@ static void relative_motion(void *data, struct zwp_relative_pointer_v1 *relative
                             wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t raw_dx, wl_fixed_t raw_dy)
 {
     MimeWlWindow *w = g.pointer_focus;
-    if (w && w->locked && g.h.motion)
-        g.h.motion(w, g.pointer_x, g.pointer_y, wl_fixed_to_double(raw_dx), wl_fixed_to_double(raw_dy));
+    if (w && w->lock_active && g.h.motion) {
+        w->last_motion_relative = true;
+        g.h.motion(w, g.pointer_x, g.pointer_y, wl_fixed_to_double(raw_dx), wl_fixed_to_double(raw_dy), true);
+    }
 }
 
 static const struct zwp_relative_pointer_v1_listener relative_listener = {relative_motion};
+
+static void locked_pointer_locked(void *data, struct zwp_locked_pointer_v1 *locked)
+{
+    MimeWlWindow *w = data;
+    if (w->locked != locked)
+        return;
+    w->lock_active = true;
+    w->last_motion_relative = true;
+    apply_cursor();
+}
+
+static void locked_pointer_unlocked(void *data, struct zwp_locked_pointer_v1 *locked)
+{
+    MimeWlWindow *w = data;
+    if (w->locked != locked)
+        return;
+    w->lock_active = false;
+    w->last_motion_relative = false;
+    apply_cursor();
+}
+
+static const struct zwp_locked_pointer_v1_listener locked_listener = {
+    locked_pointer_locked,
+    locked_pointer_unlocked,
+};
 
 void mime_wl_pointer_lock(MimeWlWindow *w, bool locked)
 {
@@ -2373,11 +2410,17 @@ void mime_wl_pointer_lock(MimeWlWindow *w, bool locked)
         if (w->confined)
             zwp_confined_pointer_v1_destroy(w->confined);
         w->confined = nullptr;
+        w->lock_active = false;
+        w->last_motion_relative = false;
         w->locked = zwp_pointer_constraints_v1_lock_pointer(g.constraints, w->surface, g.pointer, nullptr,
                                                             ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+        if (w->locked)
+            zwp_locked_pointer_v1_add_listener(w->locked, &locked_listener, w);
     } else {
         zwp_locked_pointer_v1_destroy(w->locked);
         w->locked = nullptr;
+        w->lock_active = false;
+        w->last_motion_relative = false;
     }
     apply_cursor();
     wl_display_flush(g.display);
@@ -2385,7 +2428,12 @@ void mime_wl_pointer_lock(MimeWlWindow *w, bool locked)
 
 bool mime_wl_pointer_locked(const MimeWlWindow *w)
 {
-    return w->locked != nullptr;
+    return w->lock_active;
+}
+
+bool mime_wl_pointer_relative(const MimeWlWindow *w)
+{
+    return w->lock_active && w->last_motion_relative;
 }
 
 void mime_wl_pointer_confine(MimeWlWindow *w, const MimeRect *rect)
@@ -2473,12 +2521,56 @@ static bool typed_key(uint32_t key, uint32_t *out)
     return false;
 }
 
+static void pressed_add(uint32_t key)
+{
+    for (int i = 0; i < g.pressed_count; i++)
+        if (g.pressed_keys[i] == key)
+            return;
+    if (g.pressed_count < (int)MIME_ARRAY_COUNT(g.pressed_keys))
+        g.pressed_keys[g.pressed_count++] = key;
+}
+
+static void pressed_remove(uint32_t key)
+{
+    for (int i = 0; i < g.pressed_count; i++) {
+        if (g.pressed_keys[i] == key) {
+            g.pressed_keys[i] = g.pressed_keys[--g.pressed_count];
+            return;
+        }
+    }
+}
+
+static void release_pressed_keys(MimeWlWindow *w)
+{
+    int count = g.pressed_count;
+    uint32_t copy[32];
+    if (count > (int)MIME_ARRAY_COUNT(copy))
+        count = (int)MIME_ARRAY_COUNT(copy);
+    memcpy(copy, g.pressed_keys, (size_t)count * sizeof(uint32_t));
+    g.pressed_count = 0;
+    if (!w || !g.h.key || !window_alive(w))
+        return;
+    for (int i = 0; i < count; i++) {
+        uint32_t typed;
+        if (typed_key(copy[i], &typed) && window_alive(w))
+            g.h.key(w, typed, false, false);
+    }
+}
+
 static void keyboard_enter(void *data, struct wl_keyboard *keyboard, uint32_t serial, struct wl_surface *surface,
                            struct wl_array *keys)
 {
     MimeWlWindow *w = surface ? mime_wl_window_of(surface) : nullptr;
+    if (g.keyboard_focus && g.keyboard_focus != w)
+        release_pressed_keys(g.keyboard_focus);
     g.keyboard_focus = w;
     g.focus_serial = serial;
+    g.pressed_count = 0;
+    if (keys) {
+        const uint32_t *k;
+        wl_array_for_each(k, keys)
+            pressed_add(*k);
+    }
     if (w && w->layer && w->layer_take_focus && (!w->layer_dismiss || !g.backdrops)) {
         w->layer_take_focus = false;
         apply_layer(w);
@@ -2497,6 +2589,7 @@ static void keyboard_leave(void *data, struct wl_keyboard *keyboard, uint32_t se
     if (g.compose)
         xkb_compose_state_reset(g.compose);
     g.compose_count = 0;
+    release_pressed_keys(w);
     if (w && g.h.focus)
         g.h.focus(w, false);
 }
@@ -2663,6 +2756,10 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard, uint32_t seri
         g.serial = serial;
     if (!w)
         return;
+    if (down)
+        pressed_add(key);
+    else
+        pressed_remove(key);
     uint32_t typed;
     if (g.h.key && typed_key(key, &typed))
         g.h.key(w, typed, down, repeat);
@@ -2774,10 +2871,46 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t capabil
         g.pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(g.pointer, &pointer_listener, nullptr);
         pointer_extras();
+    } else if (!(capabilities & WL_SEAT_CAPABILITY_POINTER) && g.pointer) {
+        g.pointer_focus = nullptr;
+        g.backdrop_pointer = false;
+        for (MimeWlWindow *w = g.windows; w; w = w->next) {
+            if (w->locked)
+                zwp_locked_pointer_v1_destroy(w->locked);
+            w->locked = nullptr;
+            w->lock_active = false;
+            w->last_motion_relative = false;
+            if (w->confined)
+                zwp_confined_pointer_v1_destroy(w->confined);
+            w->confined = nullptr;
+        }
+        if (g.relative) {
+            zwp_relative_pointer_v1_destroy(g.relative);
+            g.relative = nullptr;
+        }
+        if (g.shape_device) {
+            wp_cursor_shape_device_v1_destroy(g.shape_device);
+            g.shape_device = nullptr;
+        }
+        if (g.seat_version >= WL_POINTER_RELEASE_SINCE_VERSION)
+            wl_pointer_release(g.pointer);
+        else
+            wl_pointer_destroy(g.pointer);
+        g.pointer = nullptr;
     }
     if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && !g.keyboard) {
         g.keyboard = wl_seat_get_keyboard(seat);
         wl_keyboard_add_listener(g.keyboard, &keyboard_listener, nullptr);
+    } else if (!(capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && g.keyboard) {
+        MimeWlWindow *kf = g.keyboard_focus;
+        g.keyboard_focus = nullptr;
+        g.repeat_due = 0;
+        release_pressed_keys(kf);
+        if (g.seat_version >= WL_KEYBOARD_RELEASE_SINCE_VERSION)
+            wl_keyboard_release(g.keyboard);
+        else
+            wl_keyboard_destroy(g.keyboard);
+        g.keyboard = nullptr;
     }
 }
 
@@ -2919,6 +3052,13 @@ static void registry_remove(void *data, struct wl_registry *registry, uint32_t n
             w->entered_count = kept;
             if (w->layer_output == name)
                 w->layer_output = 0;
+            if (w->want_output == name)
+                w->want_output = 0;
+            if (w->output == name) {
+                w->output = kept ? w->entered[kept - 1] : (g.outputs ? g.outputs->id : 0);
+                if (w->output && g.h.output)
+                    g.h.output(w, w->output);
+            }
         }
         drop_output_probe(o);
         if (o->xdg)

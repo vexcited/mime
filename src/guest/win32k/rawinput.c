@@ -274,7 +274,10 @@ void InputUpdatePointer(void)
         W32PROCESS *p = fg->Thread->Process;
         W32RAW *raw = p ? p->Raw : nullptr;
         BOOLEAN clip = g_clipped && g_clip_owner == p;
-        if (InputCursorHidden && (clip || captures_mouse(raw) || (raw && raw->Warped)))
+        BOOLEAN tiny_clip = clip && (g_clip.right - g_clip.left) <= 4 &&
+                            (g_clip.bottom - g_clip.top) <= 4;
+        if (InputCursorHidden &&
+            (tiny_clip || captures_mouse(raw) || (raw && raw->Warped)))
             mode = MIME_POINTER_RELATIVE;
         else if (clip)
             mode = MIME_POINTER_CONFINED;
