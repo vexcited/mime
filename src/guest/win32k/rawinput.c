@@ -14,6 +14,79 @@ NTKERNELAPI NTSTATUS NTAPI IoGetDeviceInterfaces(
   PWSTR *list
 );
 
+static PUCHAR g_kbd_preparsed;
+static ULONG g_kbd_preparsed_len;
+static PUCHAR g_mou_preparsed;
+static ULONG g_mou_preparsed_len;
+
+static BOOLEAN hid_input_preparsed(BOOLEAN is_mouse, const UCHAR **data,
+                                   ULONG *length)
+{
+  PUCHAR *cache = is_mouse ? &g_mou_preparsed : &g_kbd_preparsed;
+  ULONG *cache_len = is_mouse ? &g_mou_preparsed_len : &g_kbd_preparsed_len;
+  if (!*cache) {
+    UNICODE_STRING dev_name;
+    RtlInitUnicodeString(
+      &dev_name, is_mouse ? L"\\Device\\PointerClass0"
+                          : L"\\Device\\KeyboardClass0");
+    PFILE_OBJECT fo = nullptr;
+    PDEVICE_OBJECT dev = nullptr;
+    if (NT_SUCCESS(IoGetDeviceObjectPointer(
+          &dev_name, FILE_READ_DATA, &fo, &dev))) {
+      struct {
+        ULONG DescriptorSize;
+        BOOLEAN Polled;
+        UCHAR Reserved;
+        USHORT VendorID;
+        USHORT ProductID;
+        USHORT VersionNumber;
+      } ci = {};
+      KEVENT ev;
+      IO_STATUS_BLOCK iosb = {};
+      KeInitializeEvent(&ev, NotificationEvent, FALSE);
+      PIRP irp = IoBuildDeviceIoControlRequest(
+        0x000B01A8u, dev, nullptr, 0, &ci, sizeof(ci), FALSE, &ev, &iosb);
+      NTSTATUS st =
+        irp ? IofCallDriver(dev, irp) : STATUS_INSUFFICIENT_RESOURCES;
+      if (st == STATUS_PENDING) {
+        KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, nullptr);
+        st = iosb.Status;
+      }
+      if (NT_SUCCESS(st) && ci.DescriptorSize > 0 &&
+          ci.DescriptorSize <= 65536u) {
+        PUCHAR buf = ExAllocatePool2(
+          POOL_FLAG_NON_PAGED, ci.DescriptorSize, 'PdiH');
+        if (buf) {
+          memset(&iosb, 0, sizeof(iosb));
+          KeInitializeEvent(&ev, NotificationEvent, FALSE);
+          irp = IoBuildDeviceIoControlRequest(
+            0x000B0193u, dev, nullptr, 0, buf, ci.DescriptorSize, FALSE, &ev,
+            &iosb);
+          st = irp ? IofCallDriver(dev, irp) : STATUS_INSUFFICIENT_RESOURCES;
+          if (st == STATUS_PENDING) {
+            KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, nullptr);
+            st = iosb.Status;
+          }
+          if (NT_SUCCESS(st)) {
+            *cache = buf;
+            *cache_len = ci.DescriptorSize;
+          }
+          else {
+            ExFreePool(buf);
+          }
+        }
+      }
+      ObDereferenceObject(fo);
+    }
+  }
+  if (!*cache || !*cache_len) {
+    return FALSE;
+  }
+  *data = *cache;
+  *length = *cache_len;
+  return TRUE;
+}
+
 #define KEYBOARD_HANDLE ((HANDLE)(ULONG_PTR)0x10041)
 #define MOUSE_HANDLE ((HANDLE)(ULONG_PTR)0x10043)
 
@@ -864,9 +937,20 @@ UINT NTAPI NtUserGetRawInputDeviceInfo(HANDLE device, UINT command, PVOID user_d
         }
         break;
     case RIDI_PREPARSEDDATA:
-        /* HidD_GetPreparsedData bytes; keyboards and mice are not exposed as HID devices here. */
-        data = hid ? copy.Info.Preparsed : nullptr;
-        units = need = hid ? copy.Info.PreparsedLength : 0;
+        if (hid) {
+            data = copy.Info.Preparsed;
+            units = need = copy.Info.PreparsedLength;
+        } else {
+            const UCHAR *preparsed = nullptr;
+            ULONG preparsed_len = 0;
+            if (hid_input_preparsed(!keyboard, &preparsed, &preparsed_len)) {
+                data = preparsed;
+                units = need = preparsed_len;
+            } else {
+                data = nullptr;
+                units = need = 0;
+            }
+        }
         break;
     default:
         W32SetLastError(ERROR_INVALID_PARAMETER);

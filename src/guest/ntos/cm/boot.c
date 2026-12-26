@@ -3285,6 +3285,7 @@ static ULONG hid_instance_hash(USHORT vid, USHORT pid, BOOLEAN is_mouse)
 }
 static const GUID GUID_DEVINTERFACE_KEYBOARD = {0x884b96c3, 0x56ef, 0x11d1, {0xbc, 0x8c, 0x00, 0xa0, 0xc9, 0x14, 0x05, 0xdd}};
 static const GUID GUID_DEVINTERFACE_MOUSE = {0x378de44c, 0x56ef, 0x11d1, {0xbc, 0x8c, 0x00, 0xa0, 0xc9, 0x14, 0x05, 0xdd}};
+static const GUID GUID_DEVINTERFACE_HID = {0x4d1e55b2, 0xf16f, 0x11cf, {0x88, 0xcb, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30}};
 /* the class a firmware tpm of a modern machine enrolls under, and the interface its driver publishes. */
 #define SECURITY_DEVICES_CLASS L"{d94ee5d8-d189-4994-83d2-f68d7d41b0e6}"
 static const GUID GUID_DEVINTERFACE_TPM = {0xd45b4e28, 0xb3f5, 0x4a1f, {0x8b, 0xc1, 0xe0, 0xc1, 0x4d, 0xb9, 0xe1, 0x2d}};
@@ -4004,15 +4005,16 @@ static void hid_input_register(
   const MimeBootHid *hid, BOOLEAN is_mouse, ULONG slot_idx,
   PCWSTR acpi_root, PCWSTR usb_hub, BOOLEAN bind_iface, WCHAR inst_out[128])
 {
-  BOOLEAN virt = hid->bus == 0x06u || hid_is_virtual_vid(hid->vendor_id);
+  BOOLEAN virt = hid->bus == 0x06u || hid_is_virtual_vid(hid->vendor_id) ||
+                 (bind_iface && hid->bus == MIME_HID_BUS_I8042);
   BOOLEAN is_bth = !virt && hid->bus == MIME_HID_BUS_BLUETOOTH;
   BOOLEAN is_i2c = !virt && hid->bus == MIME_HID_BUS_I2C;
   BOOLEAN is_i8042 = !virt && hid->bus == MIME_HID_BUS_I8042;
-  BOOLEAN is_touchpad = (hid->flags & MIME_HID_FLAG_TOUCHPAD) != 0;
+  BOOLEAN is_touchpad = !virt && (hid->flags & MIME_HID_FLAG_TOUCHPAD) != 0;
   USHORT vid = (!virt && hid->vendor_id) ? hid->vendor_id : 0x045Eu;
   USHORT pid = (!virt && hid->product_id)
     ? hid->product_id
-    : (is_mouse ? 0x0040u : 0x0750u);
+    : (is_mouse ? 0x00CBu : 0x0750u);
   ULONG id = hid_instance_hash(vid, pid, is_mouse) ^ (slot_idx * 0x9E3779B9u);
 
   if (is_i8042) {
@@ -4242,6 +4244,9 @@ static void hid_input_register(
       inst_out,
       is_mouse ? &GUID_DEVINTERFACE_MOUSE : &GUID_DEVINTERFACE_KEYBOARD,
       is_mouse ? L"\\Device\\PointerClass0" : L"\\Device\\KeyboardClass0");
+    MimePnpAddInterface(
+      inst_out, &GUID_DEVINTERFACE_HID,
+      is_mouse ? L"\\Device\\00000037" : L"\\Device\\00000036");
   }
 }
 
@@ -4522,6 +4527,8 @@ static NTSTATUS NTAPI class_refuse(PDEVICE_OBJECT device, PIRP irp)
     return STATUS_INVALID_DEVICE_REQUEST;
 }
 
+static PDEVICE_OBJECT input_lower_device(PDEVICE_OBJECT device);
+
 /*
  * the keyboard tells what it is, as the port driver of a PS/2 keyboard does through the class driver: the enhanced
  * keyboard of 101 keys in scan code set 1, with the queue and the typematic limits i8042prt gives by default.
@@ -4547,6 +4554,12 @@ static NTSTATUS NTAPI keyboard_control(PDEVICE_OBJECT device, PIRP irp)
             };
             status = STATUS_SUCCESS;
             information = sizeof(KEYBOARD_ATTRIBUTES);
+        }
+    } else {
+        PDEVICE_OBJECT lower = input_lower_device(device);
+        if (lower) {
+            IoSkipCurrentIrpStackLocation(irp);
+            return IofCallDriver(lower, irp);
         }
     }
     irp->IoStatus.Status = status;
@@ -5033,6 +5046,17 @@ static NTSTATUS class_driver(PDRIVER_OBJECT driver, PCWSTR device_name,
   return status;
 }
 
+static PDEVICE_OBJECT input_lower_device(PDEVICE_OBJECT device)
+{
+  if (device == g_kbdclass_dev || device == g_mouclass_dev) {
+    return ((INPUT_CLASS_EXT *)device->DeviceExtension)->LowerDevice;
+  }
+  if (device == g_kbdhid_dev || device == g_mouhid_dev) {
+    return ((INPUT_PORT_EXT *)device->DeviceExtension)->LowerDevice;
+  }
+  return nullptr;
+}
+
 static NTSTATUS NTAPI mouse_control(PDEVICE_OBJECT device, PIRP irp)
 {
   PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
@@ -5054,8 +5078,237 @@ static NTSTATUS NTAPI mouse_control(PDEVICE_OBJECT device, PIRP irp)
       information = sizeof(attrs);
     }
   }
+  else {
+    PDEVICE_OBJECT lower = input_lower_device(device);
+    if (lower) {
+      IoSkipCurrentIrpStackLocation(irp);
+      return IofCallDriver(lower, irp);
+    }
+  }
   irp->IoStatus.Status = status;
   irp->IoStatus.Information = information;
+  IofCompleteRequest(irp, IO_NO_INCREMENT);
+  return status;
+}
+
+static const UCHAR g_hid_kbd_descriptor[] = {
+  0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7,
+  0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01,
+  0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01,
+  0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06,
+  0x75, 0x08, 0x15, 0x00, 0x25, 0xE7, 0x05, 0x07, 0x19, 0x00, 0x29, 0xE7,
+  0x81, 0x00, 0xC0,
+};
+
+static const UCHAR g_hid_mou_descriptor[] = {
+  0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09,
+  0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01,
+  0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30,
+  0x09, 0x31, 0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02,
+  0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01,
+  0x81, 0x06, 0x05, 0x0C, 0x0A, 0x38, 0x02, 0x15, 0x81, 0x25, 0x7F, 0x75,
+  0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+};
+
+static PUCHAR g_hid_kbd_preparsed;
+static ULONG g_hid_kbd_preparsed_len;
+static PUCHAR g_hid_mou_preparsed;
+static ULONG g_hid_mou_preparsed_len;
+
+static void init_hid_input_preparsed(void)
+{
+  if (!g_hid_kbd_preparsed) {
+    HIDP_PARSE parse;
+    if (NT_SUCCESS(HidpParseDescriptor(
+          g_hid_kbd_descriptor, sizeof(g_hid_kbd_descriptor), &parse)) &&
+        parse.Collections == 1) {
+      g_hid_kbd_preparsed = parse.Collection[0].Preparsed;
+      g_hid_kbd_preparsed_len = parse.Collection[0].PreparsedLength;
+      parse.Collection[0].Preparsed = nullptr;
+      HidpFreeParse(&parse);
+    }
+  }
+  if (!g_hid_mou_preparsed) {
+    HIDP_PARSE parse;
+    if (NT_SUCCESS(HidpParseDescriptor(
+          g_hid_mou_descriptor, sizeof(g_hid_mou_descriptor), &parse)) &&
+        parse.Collections == 1) {
+      g_hid_mou_preparsed = parse.Collection[0].Preparsed;
+      g_hid_mou_preparsed_len = parse.Collection[0].PreparsedLength;
+      parse.Collection[0].Preparsed = nullptr;
+      HidpFreeParse(&parse);
+    }
+  }
+}
+
+static BOOLEAN hid_input_preparsed_blob(BOOLEAN is_mouse,
+                                        const UCHAR **data,
+                                        ULONG *length)
+{
+  init_hid_input_preparsed();
+  const UCHAR *blob = is_mouse ? g_hid_mou_preparsed : g_hid_kbd_preparsed;
+  ULONG len = is_mouse ? g_hid_mou_preparsed_len : g_hid_kbd_preparsed_len;
+  if (!blob || !len) {
+    return FALSE;
+  }
+  if (data) {
+    *data = blob;
+  }
+  if (length) {
+    *length = len;
+  }
+  return TRUE;
+}
+
+static NTSTATUS hidusb_write_direct(PIRP irp, const void *src, ULONG bytes,
+                                    ULONG out_len, ULONG_PTR *info)
+{
+  if (out_len < 2u) {
+    return STATUS_INVALID_USER_BUFFER;
+  }
+  if (out_len < bytes) {
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+  if (irp->AssociatedIrp.SystemBuffer) {
+    memcpy(irp->AssociatedIrp.SystemBuffer, src, bytes);
+    *info = bytes;
+    return STATUS_SUCCESS;
+  }
+  if (irp->MdlAddress) {
+    PMDL mdl = irp->MdlAddress;
+    PVOID dst =
+      (mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL))
+      ? mdl->MappedSystemVa
+      : MmMapLockedPagesSpecifyCache(
+          mdl, KernelMode, MmCached, nullptr, FALSE, 16);
+    if (!dst) {
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memcpy(dst, src, bytes);
+    *info = bytes;
+    return STATUS_SUCCESS;
+  }
+  return STATUS_INVALID_USER_BUFFER;
+}
+
+static NTSTATUS NTAPI hidusb_control(PDEVICE_OBJECT device, PIRP irp)
+{
+  PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+  ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
+  ULONG out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
+  BOOLEAN is_mouse = (device == g_hid_mou_pdo);
+  const MimeBootHid *hid = HalBootInfo
+    ? (is_mouse ? &HalBootInfo->hid_mou : &HalBootInfo->hid_kbd)
+    : nullptr;
+  BOOLEAN virt = hid && (hid->bus == 0x06u ||
+                         hid->bus == MIME_HID_BUS_I8042 ||
+                         hid->vendor_id == 0x0627u ||
+                         hid->vendor_id == 0x1AF4u ||
+                         hid->vendor_id == 0x80EEu ||
+                         hid->vendor_id == 0x15ADu ||
+                         hid->vendor_id == 0x0E0Fu);
+  USHORT vid = (hid && !virt && hid->vendor_id) ? hid->vendor_id : 0x045Eu;
+  USHORT pid = (hid && !virt && hid->product_id)
+    ? hid->product_id
+    : (is_mouse ? 0x00CBu : 0x0750u);
+  const UCHAR *preparsed = nullptr;
+  ULONG preparsed_len = 0;
+  hid_input_preparsed_blob(is_mouse, &preparsed, &preparsed_len);
+
+  NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+  ULONG_PTR info = 0;
+
+  switch (code) {
+    case 0x000B01A8u: {
+      struct {
+        ULONG DescriptorSize;
+        BOOLEAN Polled;
+        UCHAR Reserved;
+        USHORT VendorID;
+        USHORT ProductID;
+        USHORT VersionNumber;
+      } ci = {preparsed_len, FALSE, 0, vid, pid, 0x0100u};
+      if (!irp->AssociatedIrp.SystemBuffer || out_len < sizeof(ci)) {
+        status = STATUS_INVALID_BUFFER_SIZE;
+        info = sizeof(ci);
+      }
+      else {
+        memcpy(irp->AssociatedIrp.SystemBuffer, &ci, sizeof(ci));
+        status = STATUS_SUCCESS;
+        info = sizeof(ci);
+      }
+      break;
+    }
+    case 0x000B0193u: {
+      if (!preparsed || !preparsed_len) {
+        status = STATUS_DEVICE_NOT_READY;
+      }
+      else if (irp->AssociatedIrp.SystemBuffer) {
+        ULONG n = out_len < preparsed_len ? out_len : preparsed_len;
+        memcpy(irp->AssociatedIrp.SystemBuffer, preparsed, n);
+        status = n < preparsed_len ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+        info = n;
+      }
+      else if (irp->UserBuffer) {
+        ULONG n = out_len < preparsed_len ? out_len : preparsed_len;
+        status = irp->RequestorMode == UserMode
+          ? KiCopyToUser(irp->UserBuffer, preparsed, n)
+          : (memcpy(irp->UserBuffer, preparsed, n), STATUS_SUCCESS);
+        if (NT_SUCCESS(status) && n < preparsed_len) {
+          status = STATUS_INVALID_BUFFER_SIZE;
+        }
+        info = preparsed_len;
+      }
+      else {
+        status = STATUS_INVALID_BUFFER_SIZE;
+      }
+      break;
+    }
+    case 0x000B01BAu: {
+      PCWSTR mfg = is_mouse ? L"(Standard mouse types)"
+                            : L"(Standard keyboards)";
+      ULONG bytes = (ULONG)(wcslen(mfg) + 1u) * sizeof(WCHAR);
+      status = hidusb_write_direct(irp, mfg, bytes, out_len, &info);
+      break;
+    }
+    case 0x000B01BEu: {
+      WCHAR prod[64] = {};
+      if (hid && !virt && hid->name[0]) {
+        widen(prod, RTL_NUMBER_OF(prod), hid->name);
+      }
+      else {
+        wcscpy(prod, is_mouse ? L"HID-compliant mouse"
+                              : L"HID Keyboard Device");
+      }
+      ULONG bytes = (ULONG)(wcslen(prod) + 1u) * sizeof(WCHAR);
+      status = hidusb_write_direct(irp, prod, bytes, out_len, &info);
+      break;
+    }
+    case 0x000B01C2u: {
+      WCHAR ser[32] = {};
+      if (hid && !virt && hid->serial[0]) {
+        widen(ser, RTL_NUMBER_OF(ser), hid->serial);
+        ULONG bytes = (ULONG)(wcslen(ser) + 1u) * sizeof(WCHAR);
+        status = hidusb_write_direct(irp, ser, bytes, out_len, &info);
+      }
+      else {
+        status = STATUS_INVALID_PARAMETER;
+      }
+      break;
+    }
+    case 0x000B019Eu: {
+      WCHAR hwid[48] = {};
+      int n = _snwprintf(
+        hwid, RTL_NUMBER_OF(hwid) - 2, L"HID\\VID_%04X&PID_%04X", vid, pid);
+      ULONG bytes = (ULONG)(n + 2) * sizeof(WCHAR);
+      status = hidusb_write_direct(irp, hwid, bytes, out_len, &info);
+      break;
+    }
+    default:
+      break;
+  }
+  irp->IoStatus.Status = status;
+  irp->IoStatus.Information = info;
   IofCompleteRequest(irp, IO_NO_INCREMENT);
   return status;
 }
@@ -5063,6 +5316,7 @@ static NTSTATUS NTAPI mouse_control(PDEVICE_OBJECT device, PIRP irp)
 static NTSTATUS NTAPI hidusb_entry(PDRIVER_OBJECT driver,
                                    PUNICODE_STRING registry)
 {
+  init_hid_input_preparsed();
   NTSTATUS status = class_driver(
     driver, L"\\Device\\00000036", 64, FILE_DEVICE_UNKNOWN,
     DO_BUS_ENUMERATED_DEVICE, nullptr, g_hid_kbd_instance, &g_hid_kbd_pdo,
@@ -5070,10 +5324,14 @@ static NTSTATUS NTAPI hidusb_entry(PDRIVER_OBJECT driver,
   if (!NT_SUCCESS(status)) {
     return status;
   }
-  return class_driver(
+  status = class_driver(
     driver, L"\\Device\\00000037", 64, FILE_DEVICE_UNKNOWN,
     DO_BUS_ENUMERATED_DEVICE, nullptr, g_hid_mou_instance, &g_hid_mou_pdo,
     nullptr);
+  if (NT_SUCCESS(status)) {
+    driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = hidusb_control;
+  }
+  return status;
 }
 
 static NTSTATUS NTAPI kbdhid_entry(PDRIVER_OBJECT driver,
