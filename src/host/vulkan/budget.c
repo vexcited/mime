@@ -4,7 +4,7 @@
 #include <string.h>
 
 #define MAX_DEVICES 256
-#define MARGIN_MIN (768ull << 20)
+#define MARGIN_MIN (256ull << 20)
 #define WARN_INTERVAL_NS 1000000000ull
 
 typedef struct BudgetDevice {
@@ -16,8 +16,13 @@ typedef struct BudgetDevice {
     PFN_vkGetBufferMemoryRequirements buffer_requirements;
     bool budgets; /* the device reports VK_EXT_memory_budget. */
     bool pageable; /* its video memory is memory of the host the kernel may swap out. */
-    /* the types every image and buffer takes, in system memory and video memory without host access, or -1. */
-    int32_t spill, promote;
+    /*
+     * for each type of video memory, the one of system memory its resources
+     * take as well, or -1.
+     */
+    int8_t spill[VK_MAX_MEMORY_TYPES];
+    /* video memory without host access every image and buffer takes, or -1. */
+    int32_t promote;
 } BudgetDevice;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -29,11 +34,15 @@ static VkDeviceSize g_pending[VK_MAX_MEMORY_HEAPS];
 static uint64_t g_warned;
 
 /*
- * the room the desktop and the driver keep on a heap of size bytes: 10% or 768 MiB. the driver takes what it needs
- * for a process's command streams and shaders from there, and with less a game that fills its budget sees the gpu
- * fault on command memory the driver could not get.
+ * the room the desktop and the driver keep on a heap of size bytes: a twelfth
+ * or 256 MiB. the driver takes what it needs for a process's command streams
+ * and shaders from there, and without it a game that fills its budget sees the
+ * gpu fault on command memory the driver could not get.
  */
-static VkDeviceSize margin_of(VkDeviceSize size) { return MIME_MAX(size / 10, MARGIN_MIN); }
+static VkDeviceSize margin_of(VkDeviceSize size)
+{
+  return MIME_MAX(size / 12, MARGIN_MIN);
+}
 
 static bool has_budget_extension(VkPhysicalDevice physical)
 {
@@ -130,93 +139,205 @@ static void warn_refused(const BudgetDevice *d, uint32_t heap, VkDeviceSize size
     uint64_t now = mime_now_ns();
     if (now - g_warned > WARN_INTERVAL_NS) {
         g_warned = now;
-        mime_warn("vulkan: %llu KiB more on heap %u would leave the desktop less than %llu MiB of video memory, and "
-                  "system memory has no room for it, refused",
+        mime_warn("vulkan: %llu KiB more on heap %u do not fit with %llu MiB "
+                  "kept for the desktop, and cannot go to system memory, "
+                  "refused",
                   (unsigned long long)(size >> 10), heap,
                   (unsigned long long)(margin_of(d->memory.memoryHeaps[heap].size) >> 20));
     }
 }
 
+#define PROBES_MAX 8
+
 /*
- * the memory type of system memory that every resource may live in, the one video memory spills to. WDDM pages video
- * memory out to system memory when a program asks for more than the gpu has, so its allocations succeed and the
- * program runs slower. the Linux drivers refuse instead, NVIDIA at the size of the heap with
- * VK_ERROR_OUT_OF_DEVICE_MEMORY, and a game that only retries freezes. NVIDIA lets images of every kind and buffers
- * live in its type 0, system memory without any property, which is where they go. found from the memory types the
- * resources the gpu has take, -1 when none fits them all. promote is the type of video memory without host access
- * that the same resources take.
+ * the memory types that each kind of resource the gpu has takes, a mask for
+ * each. returns how many, 0 when they cannot be told.
  */
-static void place_types(MvkConnection *c,
-                        const VkPhysicalDeviceMemoryProperties *memory,
-                        bool addresses, int32_t *spill, int32_t *promote)
+static uint32_t probe_resources(MvkConnection *c, bool addresses,
+                                uint32_t bits[PROBES_MAX])
 {
-    *spill = *promote = -1;
-    if (!c->fn.vkCreateImage || !c->fn.vkGetImageMemoryRequirements || !c->fn.vkDestroyImage || !c->fn.vkCreateBuffer ||
-        !c->fn.vkGetBufferMemoryRequirements || !c->fn.vkDestroyBuffer)
-        return;
-    static const struct {
-        VkFormat format;
-        VkImageUsageFlags usage;
-        VkSampleCountFlagBits samples;
-    } images[] = {
-        {VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SAMPLE_COUNT_1_BIT},
-        {VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-         VK_SAMPLE_COUNT_1_BIT},
-        {VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-         VK_SAMPLE_COUNT_1_BIT},
-        {VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_SAMPLE_COUNT_1_BIT},
-        {VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SAMPLE_COUNT_4_BIT},
-        {VK_FORMAT_BC7_UNORM_BLOCK, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SAMPLE_COUNT_1_BIT},
+  if (!c->fn.vkCreateImage || !c->fn.vkGetImageMemoryRequirements ||
+      !c->fn.vkDestroyImage || !c->fn.vkCreateBuffer ||
+      !c->fn.vkGetBufferMemoryRequirements || !c->fn.vkDestroyBuffer)
+    return 0;
+  static const struct {
+    VkFormat format;
+    VkImageUsageFlags usage;
+    VkSampleCountFlagBits samples;
+    VkImageTiling tiling;
+  } images[] = {
+    {VK_FORMAT_R8G8B8A8_UNORM,
+     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+     VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL},
+    {VK_FORMAT_R16G16B16A16_SFLOAT,
+     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+     VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL},
+    {VK_FORMAT_D32_SFLOAT,
+     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+     VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL},
+    {VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+     VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL},
+    {VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+     VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_TILING_OPTIMAL},
+    {VK_FORMAT_BC7_UNORM_BLOCK,
+     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+     VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL},
+    {VK_FORMAT_R8G8B8A8_UNORM,
+     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+     VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_LINEAR},
+  };
+  static_assert(MIME_ARRAY_COUNT(images) < PROBES_MAX);
+  uint32_t count = 0;
+  VkMemoryRequirements req;
+  for (size_t i = 0; i < MIME_ARRAY_COUNT(images); i++) {
+    VkImageCreateInfo info = {
+      VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D,
+      images[i].format, {256, 256, 1}, 1, 1, images[i].samples,
+      images[i].tiling, images[i].usage, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr,
+      VK_IMAGE_LAYOUT_UNDEFINED
     };
-    uint32_t bits = ~0u;
-    for (size_t i = 0; i < MIME_ARRAY_COUNT(images); i++) {
-        VkImageCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, images[i].format,
-                                  {256, 256, 1}, 1, 1, images[i].samples, VK_IMAGE_TILING_OPTIMAL, images[i].usage,
-                                  VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-        VkImage image;
-        /* a format the gpu does not have is left out. */
-        if (c->fn.vkCreateImage(c->device, &info, nullptr, &image) != VK_SUCCESS)
-            continue;
-        VkMemoryRequirements req;
-        c->fn.vkGetImageMemoryRequirements(c->device, image, &req);
-        c->fn.vkDestroyImage(c->device, image, nullptr);
-        bits &= req.memoryTypeBits;
+    VkImage image;
+    /* a format the gpu does not have is left out. */
+    if (c->fn.vkCreateImage(c->device, &info, nullptr, &image) != VK_SUCCESS)
+      continue;
+    c->fn.vkGetImageMemoryRequirements(c->device, image, &req);
+    c->fn.vkDestroyImage(c->device, image, nullptr);
+    bits[count++] = req.memoryTypeBits;
+  }
+  VkBufferCreateInfo binfo = {
+    VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 65536,
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+      VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+    VK_SHARING_MODE_EXCLUSIVE
+  };
+  if (addresses)
+    binfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+  VkBuffer buffer;
+  if (c->fn.vkCreateBuffer(c->device, &binfo, nullptr, &buffer) != VK_SUCCESS) {
+    if (!addresses)
+      return 0;
+    binfo.usage &= ~VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (c->fn.vkCreateBuffer(c->device, &binfo, nullptr, &buffer) != VK_SUCCESS)
+      return 0;
+  }
+  c->fn.vkGetBufferMemoryRequirements(c->device, buffer, &req);
+  c->fn.vkDestroyBuffer(c->device, buffer, nullptr);
+  bits[count++] = req.memoryTypeBits;
+  return count;
+}
+
+/* whether what lives in type from may live in type to of system memory. */
+static bool takes_over(const VkPhysicalDeviceMemoryProperties *memory,
+                       uint32_t from, uint32_t to, const uint32_t *bits,
+                       uint32_t count)
+{
+  const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+  const VkMemoryPropertyFlags special =
+    VK_MEMORY_PROPERTY_PROTECTED_BIT |
+    VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT |
+    VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD |
+    VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+  VkMemoryPropertyFlags had = memory->memoryTypes[from].propertyFlags;
+  VkMemoryPropertyFlags has = memory->memoryTypes[to].propertyFlags;
+  if ((memory->memoryHeaps[memory->memoryTypes[to].heapIndex].flags &
+       VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ||
+      (had & special) != (has & special) ||
+      (has & (VK_MEMORY_PROPERTY_PROTECTED_BIT |
+              VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)))
+    return false;
+  /* the guest maps it as the type it asked for. */
+  if ((had & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (had & host & ~has))
+    return false;
+  bool taken = false;
+  for (uint32_t i = 0; i < count; i++) {
+    if (!(bits[i] & (1u << from)))
+      continue;
+    if (!(bits[i] & (1u << to)))
+      return false;
+    taken = true;
+  }
+  return taken;
+}
+
+/*
+ * the types of system memory that video memory spills to. WDDM pages video
+ * memory out to system memory when a program asks for more than the gpu has,
+ * so its allocations succeed and the program runs slower. the Linux drivers
+ * refuse instead, NVIDIA at the size of the heap with
+ * VK_ERROR_OUT_OF_DEVICE_MEMORY, and a game that only retries freezes. NVIDIA
+ * lets images of every kind and buffers live in its type 0, system memory
+ * without any property, which is where they go. what the guest maps goes to
+ * memory it can map the same way.
+ */
+static void place_types(MvkConnection *c, BudgetDevice *d, bool addresses)
+{
+  const VkPhysicalDeviceMemoryProperties *memory = &d->memory;
+  const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+  uint32_t bits[PROBES_MAX], all = ~0u;
+  uint32_t count = probe_resources(c, addresses, bits);
+  for (uint32_t i = 0; i < count; i++)
+    all &= bits[i];
+  d->promote = -1;
+  for (uint32_t i = 0; i < VK_MAX_MEMORY_TYPES; i++)
+    d->spill[i] = -1;
+  if (!count)
+    return;
+  for (uint32_t i = 0; i < memory->memoryTypeCount; i++) {
+    const VkMemoryType *t = &memory->memoryTypes[i];
+    if (!(memory->memoryHeaps[t->heapIndex].flags &
+          VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+      continue;
+    if (d->promote < 0 && (all & (1u << i)) &&
+        t->propertyFlags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+      d->promote = (int32_t)i;
+    /* the type with the same host access comes first. */
+    bool same = false;
+    for (uint32_t k = 0; k < memory->memoryTypeCount && !same; k++) {
+      if (!takes_over(memory, i, k, bits, count))
+        continue;
+      VkMemoryPropertyFlags has = memory->memoryTypes[k].propertyFlags;
+      same = !((t->propertyFlags ^ has) & host);
+      if (same || d->spill[i] < 0)
+        d->spill[i] = (int8_t)k;
     }
-    VkBufferCreateInfo binfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 65536,
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                    VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                                    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-                                VK_SHARING_MODE_EXCLUSIVE};
-    if (addresses)
-        binfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    VkBuffer buffer;
-    if (c->fn.vkCreateBuffer(c->device, &binfo, nullptr, &buffer) != VK_SUCCESS) {
-        if (!addresses)
-            return;
-        binfo.usage &= ~VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        if (c->fn.vkCreateBuffer(c->device, &binfo, nullptr, &buffer) != VK_SUCCESS)
-            return;
-    }
-    VkMemoryRequirements req;
-    c->fn.vkGetBufferMemoryRequirements(c->device, buffer, &req);
-    c->fn.vkDestroyBuffer(c->device, buffer, nullptr);
-    bits &= req.memoryTypeBits;
-    for (uint32_t i = 0; i < memory->memoryTypeCount; i++) {
-        const VkMemoryType *t = &memory->memoryTypes[i];
-        if (!(bits & (1u << i)) ||
-            (t->propertyFlags & (VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)))
-            continue;
-        if (memory->memoryHeaps[t->heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
-            if (*promote < 0 && t->propertyFlags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-                *promote = (int32_t)i;
-            continue;
-        }
-        /* the type without host access comes first, nothing maps it. */
-        if (*spill < 0 || (!t->propertyFlags && memory->memoryTypes[*spill].propertyFlags))
-            *spill = (int32_t)i;
-    }
+  }
+}
+
+/*
+ * whether an allocation may be made of another type. an export keeps its type
+ * for the importer, and a captured address its place. under g_lock.
+ */
+static bool may_move(const BudgetDevice *d, const VkMemoryAllocateInfo *info,
+                     int32_t type)
+{
+  for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
+    if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO ||
+        s->sType ==
+          VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO)
+      return false;
+    if (s->sType != VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
+      continue;
+    const VkMemoryDedicatedAllocateInfo *dedicated =
+      (const VkMemoryDedicatedAllocateInfo *)s;
+    if (!dedicated->image && !dedicated->buffer)
+      continue;
+    VkMemoryRequirements req = {};
+    if (dedicated->image && d->image_requirements)
+      d->image_requirements(d->device, dedicated->image, &req);
+    else if (dedicated->buffer && d->buffer_requirements)
+      d->buffer_requirements(d->device, dedicated->buffer, &req);
+    if (!(req.memoryTypeBits & (1u << type)))
+      return false;
+  }
+  return true;
 }
 
 /*
@@ -225,129 +346,132 @@ static void place_types(MvkConnection *c,
  * its driver here fills the gpu to the last page doing it, and does not on pageable devices, see vulkan.c. under
  * g_lock.
  */
-static bool promotable(const BudgetDevice *d, const VkMemoryAllocateInfo *info)
+static bool promotable(const BudgetDevice *d, const VkMemoryAllocateInfo *info,
+                       uint32_t types)
 {
-    if (d->promote < 0 || info->memoryTypeIndex >= d->memory.memoryTypeCount ||
-        d->memory.memoryTypes[info->memoryTypeIndex].propertyFlags ||
-        (d->memory.memoryHeaps[d->memory.memoryTypes[info->memoryTypeIndex].heapIndex].flags &
-         VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
-        return false;
-    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
-        /* an export keeps its type for the importer, and a captured address its place. */
-        if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO ||
-            s->sType == VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO)
-            return false;
-        if (s->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
-            const VkMemoryDedicatedAllocateInfo *dedicated = (const VkMemoryDedicatedAllocateInfo *)s;
-            VkMemoryRequirements req = {};
-            if (dedicated->image && d->image_requirements)
-                d->image_requirements(d->device, dedicated->image, &req);
-            else if (dedicated->buffer && d->buffer_requirements)
-                d->buffer_requirements(d->device, dedicated->buffer, &req);
-            else if (dedicated->image || dedicated->buffer)
-                return false;
-            if ((dedicated->image || dedicated->buffer) && !(req.memoryTypeBits & (1u << d->promote)))
-                return false;
-        }
-    }
-    return true;
+  const VkMemoryType *t = &d->memory.memoryTypes[info->memoryTypeIndex];
+  return d->promote >= 0 && (types & (1u << d->promote)) &&
+         !t->propertyFlags &&
+         !(d->memory.memoryHeaps[t->heapIndex].flags &
+           VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+         may_move(d, info, d->promote);
 }
 
-static bool spillable(const BudgetDevice *d, const VkMemoryAllocateInfo *info)
+/* the system memory type video memory spills to, or -1. under g_lock. */
+static int32_t spill_type(const BudgetDevice *d,
+                          const VkMemoryAllocateInfo *info, uint32_t types)
 {
-    if (d->spill < 0)
-        return false;
-    /* what the guest maps has to stay in memory of that kind. */
-    if (d->memory.memoryTypes[info->memoryTypeIndex].propertyFlags &
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
-        return false;
-    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
-        if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO ||
-            s->sType == VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO)
-            return false;
-        if (s->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
-            const VkMemoryDedicatedAllocateInfo *dedicated = (const VkMemoryDedicatedAllocateInfo *)s;
-            VkMemoryRequirements req = {};
-            if (dedicated->image && d->image_requirements)
-                d->image_requirements(d->device, dedicated->image, &req);
-            else if (dedicated->buffer && d->buffer_requirements)
-                d->buffer_requirements(d->device, dedicated->buffer, &req);
-            else if (dedicated->image || dedicated->buffer)
-                return false;
-            if ((dedicated->image || dedicated->buffer) && !(req.memoryTypeBits & (1u << d->spill)))
-                return false;
-        }
-    }
-    return true;
+  int32_t type = d->spill[info->memoryTypeIndex];
+  return type >= 0 && (types & (1u << type)) && may_move(d, info, type) ? type :
+                                                                          -1;
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info,
-                                                      const VkAllocationCallbacks *a, VkDeviceMemory *memory)
+/*
+ * video memory past the budget, or that the driver has none left for, goes to
+ * system memory, as WDDM would page it out, and the program goes on slower.
+ * only with room in system memory, else the program hears what windows tells
+ * when both are full. under g_lock, which is let go while the driver works.
+ */
+static VkResult allocate_local(BudgetDevice *d,
+                               const VkMemoryAllocateInfo *info,
+                               const VkAllocationCallbacks *a, uint32_t types,
+                               VkDeviceMemory *memory)
 {
-    pthread_mutex_lock(&g_lock);
-    BudgetDevice *d = find_device(device);
-    if (!d) {
-        pthread_mutex_unlock(&g_lock);
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    PFN_vkAllocateMemory allocate = d->allocate;
-    int32_t heap = -1;
-    if (info->memoryTypeIndex < d->memory.memoryTypeCount && !imports(info)) {
-        uint32_t h = d->memory.memoryTypes[info->memoryTypeIndex].heapIndex;
-        if (d->memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-            heap = (int32_t)h;
-        else if (promotable(d, info)) {
-            uint32_t local = d->memory.memoryTypes[d->promote].heapIndex;
-            if (reserve(d, local, info->allocationSize)) {
-                VkMemoryAllocateInfo moved = *info;
-                moved.memoryTypeIndex = (uint32_t)d->promote;
-                pthread_mutex_unlock(&g_lock);
-                VkResult r = allocate(device, &moved, a, memory);
-                pthread_mutex_lock(&g_lock);
-                g_pending[local] -= info->allocationSize;
-                if (r == VK_SUCCESS) {
-                    pthread_mutex_unlock(&g_lock);
-                    return r;
-                }
-            }
-        }
-    }
-    if (heap >= 0 && !reserve(d, (uint32_t)heap, info->allocationSize)) {
-        /*
-         * past the budget the allocation goes to system memory, as WDDM would page it out, and the program goes on
-         * slower. only with room in system memory, else the program hears what windows tells when both are full.
-         */
-        int32_t spill = spillable(d, info) ? d->spill : -1;
-        bool room = spill >= 0 && info->allocationSize <= mime_memory_room();
-        if (!room)
-            warn_refused(d, (uint32_t)heap, info->allocationSize);
-        pthread_mutex_unlock(&g_lock);
-        if (!room)
-            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-        VkMemoryAllocateInfo moved = *info;
-        moved.memoryTypeIndex = (uint32_t)spill;
-        if (allocate(device, &moved, a, memory) != VK_SUCCESS) {
-            pthread_mutex_lock(&g_lock);
-            warn_refused(d, (uint32_t)heap, info->allocationSize);
-            pthread_mutex_unlock(&g_lock);
-            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-        }
-        return VK_SUCCESS;
-    }
-    /* system memory the driver allocates for the guest is host RAM the guest's own grants do not cover. */
-    if (heap < 0 && info->memoryTypeIndex < d->memory.memoryTypeCount && !imports(info) &&
-        info->allocationSize > mime_memory_room()) {
-        pthread_mutex_unlock(&g_lock);
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    }
+  VkDevice device = d->device;
+  PFN_vkAllocateMemory allocate = d->allocate;
+  uint32_t heap = d->memory.memoryTypes[info->memoryTypeIndex].heapIndex;
+  VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+  if (reserve(d, heap, info->allocationSize)) {
     pthread_mutex_unlock(&g_lock);
-    VkResult r = allocate(device, info, a, memory);
-    if (heap >= 0) {
-        pthread_mutex_lock(&g_lock);
-        g_pending[heap] -= info->allocationSize;
-        pthread_mutex_unlock(&g_lock);
-    }
+    r = allocate(device, info, a, memory);
+    pthread_mutex_lock(&g_lock);
+    g_pending[heap] -= info->allocationSize;
+  }
+  if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY)
     return r;
+  int32_t spill = spill_type(d, info, types);
+  if (spill >= 0 && info->allocationSize <= mime_memory_room()) {
+    VkMemoryAllocateInfo moved = *info;
+    moved.memoryTypeIndex = (uint32_t)spill;
+    pthread_mutex_unlock(&g_lock);
+    r = allocate(device, &moved, a, memory);
+    pthread_mutex_lock(&g_lock);
+    if (r == VK_SUCCESS)
+      return r;
+  }
+  warn_refused(d, heap, info->allocationSize);
+  return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+/*
+ * system memory without host access, in video memory while it fits. under
+ * g_lock, like allocate_local.
+ */
+static bool promote_memory(BudgetDevice *d, const VkMemoryAllocateInfo *info,
+                           const VkAllocationCallbacks *a,
+                           VkDeviceMemory *memory)
+{
+  VkDevice device = d->device;
+  PFN_vkAllocateMemory allocate = d->allocate;
+  VkMemoryAllocateInfo moved = *info;
+  moved.memoryTypeIndex = (uint32_t)d->promote;
+  uint32_t heap = d->memory.memoryTypes[d->promote].heapIndex;
+  if (!reserve(d, heap, info->allocationSize))
+    return false;
+  pthread_mutex_unlock(&g_lock);
+  VkResult r = allocate(device, &moved, a, memory);
+  pthread_mutex_lock(&g_lock);
+  g_pending[heap] -= info->allocationSize;
+  return r == VK_SUCCESS;
+}
+
+static VkResult allocate_types(VkDevice device,
+                               const VkMemoryAllocateInfo *info,
+                               const VkAllocationCallbacks *a, uint32_t types,
+                               VkDeviceMemory *memory)
+{
+  pthread_mutex_lock(&g_lock);
+  BudgetDevice *d = find_device(device);
+  if (!d) {
+    pthread_mutex_unlock(&g_lock);
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  PFN_vkAllocateMemory allocate = d->allocate;
+  if (info->memoryTypeIndex < d->memory.memoryTypeCount && !imports(info)) {
+    uint32_t heap = d->memory.memoryTypes[info->memoryTypeIndex].heapIndex;
+    bool done = true;
+    VkResult r = VK_SUCCESS;
+    if (d->memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+      r = allocate_local(d, info, a, types, memory);
+    else if (promotable(d, info, types) && promote_memory(d, info, a, memory))
+      r = VK_SUCCESS;
+    /* this is host RAM the guest's own grants do not cover. */
+    else if (info->allocationSize > mime_memory_room())
+      r = VK_ERROR_OUT_OF_HOST_MEMORY;
+    else
+      done = false;
+    if (done) {
+      pthread_mutex_unlock(&g_lock);
+      return r;
+    }
+  }
+  pthread_mutex_unlock(&g_lock);
+  return allocate(device, info, a, memory);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info,
+                const VkAllocationCallbacks *a, VkDeviceMemory *memory)
+{
+  return allocate_types(device, info, a, ~0u, memory);
+}
+
+VkResult mvk_budget_allocate(MvkConnection *c, const VkMemoryAllocateInfo *info,
+                             uint32_t types, VkDeviceMemory *memory)
+{
+  if (c->fn.vkAllocateMemory != allocate_memory)
+    return c->fn.vkAllocateMemory(c->device, info, nullptr, memory);
+  return allocate_types(c->device, info, nullptr, types, memory);
 }
 
 bool mvk_budget_fits(MvkConnection *c, VkDeviceSize size)
@@ -437,7 +561,7 @@ void mvk_budget_hook(MvkConnection *c, const VkDeviceCreateInfo *info)
     c->fn.vkGetPhysicalDeviceMemoryProperties(c->physical_device, &d.memory);
     d.budgets = has_budget_extension(c->physical_device);
     d.pageable = pageable_memory(c);
-    place_types(c, &d.memory, uses_addresses(info), &d.spill, &d.promote);
+    place_types(c, &d, uses_addresses(info));
     pthread_mutex_lock(&g_lock);
     BudgetDevice *slot = find_device(c->device);
     if (!slot)

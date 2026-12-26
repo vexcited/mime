@@ -181,6 +181,9 @@ void mvk_internal_device(MvkConnection *c, VkPhysicalDevice physical, VkDevice d
 /* after the dispatch table is loaded: allocations of the device go through the budget, and the guest sees it. */
 void mvk_budget_hook(MvkConnection *c, const VkDeviceCreateInfo *info);
 void mvk_budget_forget(VkDevice device);
+/* for something that lives in the given memory types only. */
+VkResult mvk_budget_allocate(MvkConnection *c, const VkMemoryAllocateInfo *info,
+                             uint32_t types, VkDeviceMemory *memory);
 /* whether size bytes of device local memory fit now, for what the driver allocates itself. */
 bool mvk_budget_fits(MvkConnection *c, VkDeviceSize size);
 
