@@ -459,7 +459,7 @@ static void flush_local_all(BOOLEAN global)
 
 static void flush_local_range(ULONG_PTR va, SIZE_T pages, BOOLEAN flush_global)
 {
-  if (pages > 8) {
+  if (pages > 32) {
     flush_local_all(flush_global);
   }
   else {
@@ -508,7 +508,7 @@ static void shootdown_target(BOOLEAN kernel, BOOLEAN flush_global,
                            : (process ? process->DirectoryTableBase : 0);
   ULONG64 request = flush_global ? (KPCR_FLUSH_GLOBAL | KPCR_FLUSH_USER)
                                  : KPCR_FLUSH_USER;
-  if (!flush_global && pages > 0 && pages <= 4)
+  if (!flush_global && pages > 0 && pages <= 32)
     request |= (va & ~(ULONG_PTR)(PAGE_SIZE - 1)) | pages << KPCR_FLUSH_PAGES_SHIFT;
   ULONG64 targets = 0;
   ULONG64 wait_mask = 0;
