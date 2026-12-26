@@ -89,13 +89,15 @@ void D3dWaitSerial(D3dDevice *device, UINT64 serial)
 UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd,
                  const VkSemaphoreSubmitInfo *signal)
 {
-    VkCommandBuffer init = D3dTakeInitCommands(device);
+    D3dCommandBuffer *init = D3dTakeInitCommands(device);
     AcquireSRWLockExclusive(device->queue_lock);
     UINT64 serial = device->next_serial;
     VkCommandBufferSubmitInfo buffers[2];
     UINT count = 0;
     if (init)
-        buffers[count++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, init};
+        buffers[count++] = (VkCommandBufferSubmitInfo){
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, init->buffer
+        };
     if (cmd)
         buffers[count++] = (VkCommandBufferSubmitInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd};
     VkSemaphoreSubmitInfo signals[2] = {{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}};
@@ -132,10 +134,11 @@ UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd,
         D3dCheckResult(device, submitted);
     }
     device->next_serial = serial + 1;
+    if (init)
+        init->serial = serial;
     device->renames = 0;
     ReleaseSRWLockExclusive(device->queue_lock);
-    if (init)
-        D3dInitDone(device);
+    D3dInitDone(device);
     return serial;
 }
 
@@ -154,46 +157,91 @@ void D3dQueueWait(D3dDevice *device, VkSemaphore semaphore, UINT64 value)
     }
 }
 
+/*
+ * a command buffer the gpu is done with, or a new one: waiting for the gpu
+ * here would hold the threads that load and the one that submits.
+ */
+static D3dCommandBuffer *next_init_commands(D3dDevice *device)
+{
+  D3dVk *vk = &device->vk;
+  UINT64 completed = __atomic_load_n(&device->completed, __ATOMIC_ACQUIRE);
+  for (UINT pass = 0; pass < 2; pass++) {
+    for (UINT i = 0; i < device->init_cmd_count; i++) {
+      D3dCommandBuffer *c = &device->init_cmds[i];
+      if (c->serial <= completed) {
+        vk->vkResetCommandBuffer(c->buffer, 0);
+        return c;
+      }
+    }
+    if (device->init_cmd_count < 4)
+      break;
+    completed = D3dCompleted(device);
+  }
+  UINT count = device->init_cmd_count;
+  SIZE_T size = (count + 1) * sizeof(*device->init_cmds);
+  D3dCommandBuffer *list = device->init_cmds
+    ? HeapReAlloc(GetProcessHeap(), 0, device->init_cmds, size)
+    : HeapAlloc(GetProcessHeap(), 0, size);
+  if (list) {
+    device->init_cmds = list;
+    VkCommandBufferAllocateInfo alloc = {
+      VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
+    };
+    alloc.commandPool = device->init_pool;
+    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc.commandBufferCount = 1;
+    if (vk->vkAllocateCommandBuffers(vk->device, &alloc,
+                                     &list[count].buffer) == VK_SUCCESS) {
+      device->init_cmd_count++;
+      return &list[count];
+    }
+  }
+  if (!count)
+    return nullptr;
+  D3dCommandBuffer *oldest = device->init_cmds;
+  for (UINT i = 1; i < count; i++)
+    if (device->init_cmds[i].serial < oldest->serial)
+      oldest = &device->init_cmds[i];
+  D3dWaitSerial(device, oldest->serial);
+  vk->vkResetCommandBuffer(oldest->buffer, 0);
+  return oldest;
+}
+
 /* records the device's own work under the init lock, held until D3dInitDone. */
 VkCommandBuffer D3dInitCommands(D3dDevice *device)
 {
-    D3dVk *vk = &device->vk;
-    EnterCriticalSection(&device->init_lock);
-    if (!device->init_recording) {
-        D3dCommandBuffer *c = &device->init_cmd;
-        if (c->buffer)
-            D3dWaitSerial(device, c->serial);
-        else {
-            VkCommandBufferAllocateInfo alloc = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-            alloc.commandPool = device->init_pool;
-            alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-            alloc.commandBufferCount = 1;
-            vk->vkAllocateCommandBuffers(vk->device, &alloc, &c->buffer);
-        }
-        vk->vkResetCommandBuffer(c->buffer, 0);
-        VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vk->vkBeginCommandBuffer(c->buffer, &begin);
-        device->init_recording = TRUE;
-    }
-    return device->init_cmd.buffer;
+  EnterCriticalSection(&device->init_lock);
+  if (!device->init_cmd) {
+    D3dCommandBuffer *c = next_init_commands(device);
+    if (!c)
+      return VK_NULL_HANDLE;
+    VkCommandBufferBeginInfo begin = {
+      VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    };
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    device->vk.vkBeginCommandBuffer(c->buffer, &begin);
+    c->serial = UINT64_MAX;
+    device->init_cmd = c;
+  }
+  return device->init_cmd->buffer;
 }
 
 void D3dInitDone(D3dDevice *device) { LeaveCriticalSection(&device->init_lock); }
 
-/* the lock stays held until D3dInitDone. NULL when nothing was recorded. */
-VkCommandBuffer D3dTakeInitCommands(D3dDevice *device)
+/*
+ * NULL when nothing was recorded. the lock stays held until D3dInitDone either
+ * way, so what is recorded next goes with the serial after this submission's.
+ */
+D3dCommandBuffer *D3dTakeInitCommands(D3dDevice *device)
 {
-    EnterCriticalSection(&device->init_lock);
-    if (!device->init_recording) {
-        LeaveCriticalSection(&device->init_lock);
-        return VK_NULL_HANDLE;
-    }
-    D3dBarrier(device->init_cmd.buffer, device);
-    device->vk.vkEndCommandBuffer(device->init_cmd.buffer);
-    device->init_recording = FALSE;
-    device->init_cmd.serial = device->next_serial;
-    return device->init_cmd.buffer;
+  EnterCriticalSection(&device->init_lock);
+  D3dCommandBuffer *c = device->init_cmd;
+  if (c) {
+    D3dBarrier(c->buffer, device);
+    device->vk.vkEndCommandBuffer(c->buffer);
+    device->init_cmd = nullptr;
+  }
+  return c;
 }
 
 /* a scoped memory barrier between specific pipeline stages and accesses. */
@@ -393,6 +441,7 @@ static void destroy_device(D3dDevice *device)
     MimePrivateClear(&device->data);
     DeleteCriticalSection(&device->init_lock);
     DeleteCriticalSection(&device->state_lock);
+    HeapFree(GetProcessHeap(), 0, device->init_cmds);
     HeapFree(GetProcessHeap(), 0, device);
 }
 

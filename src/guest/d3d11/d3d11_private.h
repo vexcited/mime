@@ -788,6 +788,17 @@ typedef struct D3dCommandBuffer {
     UINT64 serial;
 } D3dCommandBuffer;
 
+/* what tells the memory needs of two images apart. */
+typedef struct D3dImageKey {
+    VkImageCreateFlags flags;
+    VkImageType type;
+    VkFormat format;
+    VkExtent3D extent;
+    UINT mips, layers;
+    VkSampleCountFlagBits samples;
+    VkImageUsageFlags usage;
+} D3dImageKey;
+
 struct D3dDevice {
     ID3D11Device5 iface;
     IDXGIDevice4 dxgi;
@@ -865,13 +876,24 @@ struct D3dDevice {
     void *video_processor;
 
     SRWLOCK memory_lock;
+    /* one new block at a time, taken before the memory lock. */
+    SRWLOCK grow_lock;
     D3dBlock *blocks;
+    UINT64 video_memory; /* bytes of the blocks in it. */
     /* when empty blocks were last looked for, to give back the ones that stayed empty. */
     ULONGLONG blocks_swept;
     UINT buffer_types[D3D_MEMORY_KINDS];
     /* when to ask for local memory again after there was none. */
     ULONGLONG local_retry;
     UINT buffer_bits; /* the memory types buffers may take. */
+    /* what images with a format list need, the oldest replaced first. */
+#define D3D_IMAGE_NEEDS 64
+    SRWLOCK needs_lock;
+    struct {
+        D3dImageKey key;
+        VkMemoryRequirements req;
+    } needs[D3D_IMAGE_NEEDS];
+    UINT need_count;
     UINT image_type_device;
 
     SRWLOCK ring_lock;
@@ -915,8 +937,9 @@ struct D3dDevice {
     /* the device's own work, initial data and image layouts, submitted before the context's. */
     CRITICAL_SECTION init_lock;
     VkCommandPool init_pool;
-    D3dCommandBuffer init_cmd;
-    BOOL init_recording;
+    D3dCommandBuffer *init_cmds;
+    UINT init_cmd_count;
+    D3dCommandBuffer *init_cmd; /* the one being recorded. */
 
     D3dContext *immediate;
 
@@ -993,31 +1016,40 @@ UINT64 D3dSubmit(D3dDevice *device, VkCommandBuffer cmd,
 UINT64 D3dCompleted(D3dDevice *device);
 void D3dQueueWait(D3dDevice *device, VkSemaphore semaphore, UINT64 value);
 void D3dWaitSerial(D3dDevice *device, UINT64 serial);
+/* sets the event once the gpu is past the serial, without waiting for it. */
+HRESULT D3dEventAtSerial(D3dDevice *device, UINT64 serial, HANDLE event);
 VkCommandBuffer D3dInitCommands(D3dDevice *device);
 void D3dInitDone(D3dDevice *device);
-VkCommandBuffer D3dTakeInitCommands(D3dDevice *device);
+D3dCommandBuffer *D3dTakeInitCommands(D3dDevice *device);
 
 /* memory.c. */
 HRESULT D3dAllocBuffer(D3dDevice *device, D3dMemoryKind kind, VkDeviceSize size, VkDeviceSize align,
                        D3dAllocation *out);
-HRESULT D3dAllocImage(D3dDevice *device, VkImage image, D3dAllocation *out);
+HRESULT D3dAllocImage(D3dDevice *device, VkImage image,
+                      const VkImageCreateInfo *info, D3dAllocation *out);
 /* an image with its own memory that other devices can import, or memory imported by the object's shared id. */
 HRESULT D3dAllocImageShared(D3dDevice *device, VkImage image, UINT64 import_id, const MimeShareBlob *blob,
                             D3dAllocation *out, UINT *type_index);
 void D3dFree(D3dDevice *device, D3dAllocation *alloc);
+/* whether a gpu with memory of its own has more than half of it left. */
+BOOL D3dVideoMemoryAmple(D3dDevice *device);
 /* below zero when there is none. */
 int D3dMemoryType(D3dDevice *device, D3dMemoryKind kind, UINT allowed);
 /* of one of the blocks' buffers. */
 VkDeviceAddress D3dBufferAddress(D3dDevice *device, VkBuffer buffer);
-BOOL D3dRingAlloc(D3dDevice *device, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out);
+/*
+ * a slice for the init commands to copy from, which any thread fills. the
+ * second is called between D3dInitCommands and D3dInitDone, with the copy.
+ */
+BOOL D3dInitUpload(D3dDevice *device, VkDeviceSize size, VkDeviceSize align,
+                   D3dRingSlice *out);
+void D3dInitUploaded(D3dDevice *device, const D3dRingSlice *slice);
 /* from guest memory, for uploads of at least so many bytes. */
 #define D3D_FAR_UPLOAD 65536
 BOOL D3dRingAllocFar(D3dDevice *device, VkDeviceSize size, VkDeviceSize align,
                      D3dRingSlice *out);
 BOOL D3dRingAllocReserved(D3dDevice *device, VkDeviceSize reserved, VkDeviceSize used, VkDeviceSize align,
                           D3dRingSlice *out);
-/* sets the event once the gpu is past the serial, without waiting for it. */
-HRESULT D3dEventAtSerial(D3dDevice *device, UINT64 serial, HANDLE event);
 /* chunks owned by command lists, made like the ring's and returned to it when the list is done. */
 D3dRingChunk *D3dRingChunkNew(D3dDevice *device, VkDeviceSize size);
 BOOL D3dRingChunkAlloc(D3dRingChunk *chunk, VkDeviceSize size, VkDeviceSize align, D3dRingSlice *out);

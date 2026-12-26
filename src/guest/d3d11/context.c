@@ -928,11 +928,12 @@ UINT64 D3dContextSubmit(D3dContext *c, const VkSemaphoreSubmitInfo *signal)
     return serial;
 }
 
+/* initial data goes too: its upload memory is reused only once submitted. */
 void D3dContextFlush(D3dContext *c)
 {
     if (c->type != D3D11_DEVICE_CONTEXT_IMMEDIATE)
         return;
-    if (c->cmd || c->pending_clear_count)
+    if (c->cmd || c->pending_clear_count || __atomic_load_n(&c->child.device->init_cmd, __ATOMIC_RELAXED))
         D3dContextSubmit(c, nullptr);
     else
         bury_unbound(c);

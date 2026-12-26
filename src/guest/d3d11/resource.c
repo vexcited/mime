@@ -601,12 +601,13 @@ static D3dResource *new_resource(D3dDevice *device, D3D11_RESOURCE_DIMENSION dim
 static BOOL upload_buffer(D3dDevice *device, VkBuffer buffer, VkDeviceSize offset, const void *data, UINT size)
 {
     D3dRingSlice slice;
-    if (!D3dRingAlloc(device, size, 16, &slice))
+    if (!D3dInitUpload(device, size, 16, &slice))
         return FALSE;
     memcpy(slice.mapped, data, size);
     VkCommandBuffer cmd = D3dInitCommands(device);
     VkBufferCopy copy = {slice.offset, offset, size};
     device->vk.vkCmdCopyBuffer(cmd, slice.buffer, buffer, 1, &copy);
+    D3dInitUploaded(device, &slice);
     D3dInitDone(device);
     return TRUE;
 }
@@ -797,7 +798,7 @@ static HRESULT upload_texture(D3dDevice *device, D3dResource *r, const D3D11_SUB
             /* both planes go into one packed upload, then copy to the image one plane at a time. */
             D3dRingSlice packed;
             VkDeviceSize total = (VkDeviceSize)row * (rows + rows / 2);
-            if (!D3dRingAlloc(device, total, 16, &packed))
+            if (!D3dInitUpload(device, total, 16, &packed))
                 return E_OUTOFMEMORY;
             for (UINT y = 0; y < rows + rows / 2; y++)
                 memcpy(packed.mapped + (SIZE_T)y * row, (const BYTE *)data[i].pSysMem + (SIZE_T)y * data[i].SysMemPitch, row);
@@ -809,12 +810,13 @@ static HRESULT upload_texture(D3dDevice *device, D3dResource *r, const D3D11_SUB
             VkBufferImageCopy copies[2] = {luma, chroma};
             VkCommandBuffer cmd = D3dInitCommands(device);
             device->vk.vkCmdCopyBufferToImage(cmd, packed.buffer, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, 2, copies);
+            D3dInitUploaded(device, &packed);
             D3dInitDone(device);
             continue;
         }
         VkDeviceSize size = (VkDeviceSize)row * rows * e.depth;
         D3dRingSlice slice;
-        if (!D3dRingAlloc(device, size, D3D_MAX(f->block_bytes, 16), &slice))
+        if (!D3dInitUpload(device, size, D3D_MAX(f->block_bytes, 16), &slice))
             return E_OUTOFMEMORY;
         for (UINT z = 0; z < e.depth; z++)
             for (UINT y = 0; y < rows; y++)
@@ -828,6 +830,7 @@ static HRESULT upload_texture(D3dDevice *device, D3dResource *r, const D3D11_SUB
             copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
         VkCommandBuffer cmd = D3dInitCommands(device);
         device->vk.vkCmdCopyBufferToImage(cmd, slice.buffer, r->tex.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+        D3dInitUploaded(device, &slice);
         D3dInitDone(device);
     }
     return S_OK;
@@ -919,7 +922,8 @@ static HRESULT make_image(D3dDevice *device, D3dResource *r, const D3dImport *im
     UINT type_index = 0;
     HRESULT hr = shared ? D3dAllocImageShared(device, r->tex.image, import ? import->share.id : 0,
                                               import ? import->blob : nullptr, &r->tex.alloc, &type_index)
-                        : D3dAllocImage(device, r->tex.image, &r->tex.alloc);
+                        : D3dAllocImage(device, r->tex.image, &info,
+                                        &r->tex.alloc);
     if (FAILED(hr))
         return hr;
     if (shared) {
@@ -1009,8 +1013,11 @@ static VkDeviceSize kept_layout(const D3dResource *r, UINT sub, UINT *row, UINT 
 static HRESULT keep_texels(D3dDevice *device, D3dResource *r, const D3D11_SUBRESOURCE_DATA *data,
                            const D3dImport *import)
 {
-    /* a 32-bit program has no address space to spare for them. */
-    if (sizeof(void *) < 8)
+    /*
+     * a 32-bit program has no address space to spare for them. with video
+     * memory left, the thread that loads makes the image, not the first draw.
+     */
+    if (sizeof(void *) < 8 || D3dVideoMemoryAmple(device))
         return S_FALSE;
     if (!data || import || (r->usage != D3D11_USAGE_DEFAULT && r->usage != D3D11_USAGE_IMMUTABLE) ||
         r->bind != D3D11_BIND_SHADER_RESOURCE || (r->misc & ~(UINT)D3D11_RESOURCE_MISC_TEXTURECUBE) ||
