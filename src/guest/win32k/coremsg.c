@@ -265,10 +265,10 @@ void CoreMsgDestroyThread(W32THREAD *t)
         ObCloseHandle(uhandle, UserMode);
       }
       else {
-        PKPROCESS state;
-        KeStackAttachProcess((PRKPROCESS)t->Process->Process, &state);
+        PVOID state[6];
+        KeStackAttachProcess((PRKPROCESS)t->Process->Process, state);
         ObCloseHandle(uhandle, UserMode);
-        KeUnstackDetachProcess(&state);
+        KeUnstackDetachProcess(state);
       }
     }
   }

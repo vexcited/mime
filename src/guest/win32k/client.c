@@ -1163,8 +1163,8 @@ void WndExtraChanged(WND *w, ULONG offset, ULONG size)
         MimeCopyToUser(w->UserExtra + offset, w->Extra + offset, size);
         return;
     }
-    PKPROCESS state;
-    KeStackAttachProcess((PRKPROCESS)owner, &state);
+    PVOID state[6];
+    KeStackAttachProcess((PRKPROCESS)owner, state);
     MimeCopyToUser(w->UserExtra + offset, w->Extra + offset, size);
-    KeUnstackDetachProcess(&state);
+    KeUnstackDetachProcess(state);
 }

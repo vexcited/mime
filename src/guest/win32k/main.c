@@ -805,10 +805,10 @@ static ULONG image_subsystem(HANDLE pid)
     ULONG subsystem = 0;
     PPEB peb = PsGetProcessPeb(process);
     if (peb) {
-        PKPROCESS state;
-        KeStackAttachProcess((PRKPROCESS)process, &state);
+        PVOID state[6];
+        KeStackAttachProcess((PRKPROCESS)process, state);
         MimeCopyFromUser(&subsystem, &peb->ImageSubsystem, sizeof(subsystem));
-        KeUnstackDetachProcess(&state);
+        KeUnstackDetachProcess(state);
     }
     ObDereferenceObject(process);
     return subsystem;

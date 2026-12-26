@@ -115,10 +115,10 @@ void SurfaceDestroy(SURFACE *s)
         else
             W32Free(s->Bits);
     } else if ((s->Flags & SURF_USER_BITS) && s->UserBits && !(s->Flags & SURF_FOREIGN)) {
-        PKPROCESS state = nullptr;
+        PVOID state[6];
         BOOLEAN attached = s->UserOwner && s->UserOwner != PsGetCurrentProcess();
         if (attached)
-            KeStackAttachProcess((PRKPROCESS)s->UserOwner, &state);
+            KeStackAttachProcess((PRKPROCESS)s->UserOwner, state);
         if (s->UserViewBase) {
             ZwUnmapViewOfSection(NtCurrentProcess(), s->UserViewBase);
         } else {
@@ -127,7 +127,7 @@ void SurfaceDestroy(SURFACE *s)
             ZwFreeVirtualMemory(NtCurrentProcess(), &base, &size, MEM_RELEASE);
         }
         if (attached)
-            KeUnstackDetachProcess(&state);
+            KeUnstackDetachProcess(state);
         if (s->UserOwner)
             ObDereferenceObject(s->UserOwner);
     }
