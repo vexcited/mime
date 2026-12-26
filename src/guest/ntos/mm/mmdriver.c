@@ -17,7 +17,8 @@ KI_ALMOSTRO PVOID MmBadPointer = (PVOID)0xFFFFF7FFFFFF0000ull;
 /* the section header of the image section the address lies in. */
 static PVOID section_handle(PVOID address)
 {
-    if ((ULONG_PTR)address >= MIME_KVA_PHYSMAP && (ULONG_PTR)address < MIME_KVA_KUSER_SHARED)
+    if ((ULONG_PTR)address >= KiPhysmapBase &&
+        (ULONG_PTR)address < KiPhysmapBase + 0x8000000000ull)
         return PHYSICAL_HANDLE;
     PKLDR_DATA_TABLE_ENTRY m = MiLookupModule((ULONG_PTR)address);
     if (!m)
@@ -53,7 +54,8 @@ void NTAPI MmUnlockPagableImageSection(PVOID handle)
 /* the base of the driver, all of which may be paged: here it simply stays. */
 PVOID NTAPI MmPageEntireDriver(PVOID address)
 {
-    if ((ULONG_PTR)address >= MIME_KVA_PHYSMAP && (ULONG_PTR)address < MIME_KVA_KUSER_SHARED)
+    if ((ULONG_PTR)address >= KiPhysmapBase &&
+        (ULONG_PTR)address < KiPhysmapBase + 0x8000000000ull)
         return nullptr;
     PKLDR_DATA_TABLE_ENTRY m = MiLookupModule((ULONG_PTR)address);
     return m ? m->DllBase : nullptr;
