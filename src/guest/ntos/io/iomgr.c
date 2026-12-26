@@ -629,21 +629,167 @@ static PMDL lock_buffer(PVOID buffer, ULONG length, KPROCESSOR_MODE mode, LOCK_O
 }
 
 /*
+ * a loaded driver's request left pending on an overlapped handle: the irp, its pool copy and the caller's references
+ * outlive the call, and a special kernel apc finishes it in the caller's thread when the driver completes, as windows'
+ * IopCompleteRequest does. the driver may complete on another thread or at dispatch level, so nothing here touches the
+ * caller's memory before the apc runs in its context.
+ */
+typedef struct DRIVER_ASYNC {
+    PFILE_OBJECT File;
+    PEPROCESS Process;
+    PETHREAD Thread;
+    PKEVENT Event;
+    PVOID ApcRoutine;
+    PVOID ApcContext;
+    PIO_STATUS_BLOCK Iosb;
+    PVOID UserBuffer;
+    ULONG CopyBack;
+    PUCHAR System;
+    PMDL Mdl;
+    UCHAR CountKind;
+    KAPC Apc;
+    IO_STATUS_BLOCK IoStatus;
+} DRIVER_ASYNC;
+
+/* frees the irp, the pool copy and the locked pages, and drops the references the request held. */
+static void driver_async_release(DRIVER_ASYNC *a, PIRP irp)
+{
+    if (a->Mdl) {
+        if (a->Mdl->MdlFlags & MDL_PAGES_LOCKED)
+            MmUnlockPages(a->Mdl);
+        IoFreeMdl(a->Mdl);
+    }
+    if (a->System)
+        ExFreePool(a->System);
+    if (irp)
+        IoFreeIrp(irp);
+    if (a->Event)
+        ObDereferenceObject(a->Event);
+    ObDereferenceObject(a->File);
+    ObDereferenceObject(a->Thread);
+    ObDereferenceObject(a->Process);
+    ExFreePool(a);
+}
+
+/*
+ * the completion itself, in the caller's thread at apc level: the buffered answer is copied back, the status block and
+ * the file or named event are set, and the apc or the completion port is delivered, as the i/o manager does in context.
+ */
+static void NTAPI driver_async_apc(PKAPC apc, PKNORMAL_ROUTINE *normal, PVOID *context, PVOID *arg1, PVOID *arg2)
+{
+    (void)normal;
+    (void)context;
+    (void)arg2;
+    DRIVER_ASYNC *a = CONTAINING_RECORD(apc, DRIVER_ASYNC, Apc);
+    PIRP irp = (PIRP)*arg1;
+    NTSTATUS status = a->IoStatus.Status;
+    ULONG_PTR information = a->IoStatus.Information;
+    if (a->System && a->CopyBack && a->UserBuffer && !NT_ERROR(status) && information) {
+        ULONG n = information < a->CopyBack ? (ULONG)information : a->CopyBack;
+        NTSTATUS copied = IopCopyToProcess(a->Process, a->UserBuffer, a->System, n);
+        if (!NT_SUCCESS(copied)) {
+            status = copied;
+            information = 0;
+        }
+    }
+    IopCountBytes(a->Process, a->CountKind, status, information);
+    if (a->Iosb) {
+        ULONG64 image[2];
+        PVOID address;
+        ULONG length = IopIosbImage(a->Iosb, status, information, &address, image);
+        IopCopyToProcess(a->Process, address, image, length);
+    }
+    if (a->Event)
+        KeSetEvent(a->Event, IO_NO_INCREMENT, FALSE);
+    IopSignalFile(a->File);
+    if (a->ApcRoutine)
+        IopQueueCompletionApc(a->Thread, a->ApcRoutine, a->ApcContext, a->Iosb);
+    else
+        IopPostCompletion(a->File, a->ApcContext, status, information, FALSE);
+    driver_async_release(a, irp);
+}
+
+/* the driver completed the irp: hand the finish to the caller's thread through a special kernel apc. */
+static NTSTATUS NTAPI driver_async_complete(PDEVICE_OBJECT device, PIRP irp, PVOID context)
+{
+    (void)device;
+    DRIVER_ASYNC *a = context;
+    a->IoStatus = irp->IoStatus;
+    KeInitializeApc(&a->Apc, &a->Thread->Tcb, OriginalApcEnvironment, driver_async_apc, nullptr, nullptr, KernelMode,
+                    nullptr);
+    if (!KeInsertQueueApc(&a->Apc, irp, nullptr, IO_NO_INCREMENT))
+        driver_async_release(a, irp);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/*
  * like IopSynchronousServiceTail: the request goes down in the caller's mode with the buffers set up for it, and is
  * waited for when the driver leaves it pending. a buffered answer is copied back to the caller's buffer here, and the
- * pool and the locked pages are let go, as the completion of windows does in the caller's context.
+ * pool and the locked pages are let go, as the completion of windows does in the caller's context. an overlapped handle
+ * (async) does not wait: a request the driver pends returns STATUS_PENDING and is finished by driver_async_complete.
  */
 static NTSTATUS driver_request(PFILE_OBJECT file, PIO_STACK_LOCATION params, ULONG flags, PUCHAR system, PMDL mdl,
-                               PVOID user_buffer, ULONG copy_back, KPROCESSOR_MODE mode, PIO_STATUS_BLOCK iosb)
+                               PVOID user_buffer, ULONG copy_back, KPROCESSOR_MODE mode, PIO_STATUS_BLOCK iosb,
+                               BOOLEAN async, HANDLE event, PVOID apc, PVOID apc_context, PIO_STATUS_BLOCK user_iosb)
 {
     PDEVICE_OBJECT device = IoGetRelatedDeviceObject(file);
+    if (async) {
+        DRIVER_ASYNC *a = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*a), KI_TAG('I', 'o', 'D', 'a'));
+        PIRP airp = a ? IoAllocateIrp(device->StackSize, FALSE) : nullptr;
+        PKEVENT ev = nullptr;
+        NTSTATUS evst = (a && airp && event)
+                            ? ObReferenceHandleFor(event, EVENT_MODIFY_STATE, ExEventType, mode, &ev)
+                            : STATUS_SUCCESS;
+        if (a && airp && NT_SUCCESS(evst)) {
+            memset(a, 0, sizeof(*a));
+            a->File = file;
+            ObReferenceObject(file);
+            a->Process = PsCurrentProcess();
+            ObReferenceObject(a->Process);
+            a->Thread = PsCurrentThread();
+            ObReferenceObject(a->Thread);
+            a->Event = ev;
+            a->ApcRoutine = apc;
+            a->ApcContext = apc_context;
+            a->Iosb = user_iosb;
+            a->UserBuffer = user_buffer;
+            a->CopyBack = copy_back;
+            a->System = system;
+            a->Mdl = mdl;
+            a->CountKind = IopTakeCountKind();
+            if (!ev && !(file->Flags & FO_SKIP_SET_EVENT))
+                KeClearEvent(&file->Event);
+            airp->UserBuffer = user_buffer;
+            airp->AssociatedIrp.SystemBuffer = system;
+            airp->MdlAddress = mdl;
+            airp->RequestorMode = mode;
+            airp->Tail.Overlay.Thread = PsCurrentThread();
+            airp->Tail.Overlay.OriginalFileObject = file;
+            airp->Flags = flags;
+            PIO_STACK_LOCATION astack = IoGetNextIrpStackLocation(airp);
+            UCHAR amajor = params->MajorFunction;
+            *astack = *params;
+            astack->MajorFunction = amajor;
+            astack->FileObject = file;
+            IoSetCompletionRoutine(airp, driver_async_complete, a, TRUE, TRUE, TRUE);
+            IofCallDriver(device, airp);
+            return STATUS_PENDING;
+        }
+        if (ev)
+            ObDereferenceObject(ev);
+        if (airp)
+            IoFreeIrp(airp);
+        if (a)
+            ExFreePool(a);
+        /* could not set up the asynchronous completion: wait for the answer below. */
+    }
     NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
     PIRP irp = IoAllocateIrp(device->StackSize, FALSE);
     IO_STATUS_BLOCK local = {};
     if (irp) {
-        KEVENT event;
-        KeInitializeEvent(&event, NotificationEvent, FALSE);
-        irp->UserEvent = &event;
+        KEVENT event_obj;
+        KeInitializeEvent(&event_obj, NotificationEvent, FALSE);
+        irp->UserEvent = &event_obj;
         irp->UserIosb = &local;
         irp->UserBuffer = user_buffer;
         irp->AssociatedIrp.SystemBuffer = system;
@@ -659,7 +805,7 @@ static NTSTATUS driver_request(PFILE_OBJECT file, PIO_STACK_LOCATION params, ULO
         stack->FileObject = file;
         status = IofCallDriver(device, irp);
         if (status == STATUS_PENDING) {
-            KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, nullptr);
+            KeWaitForSingleObject(&event_obj, Executive, KernelMode, FALSE, nullptr);
             status = local.Status;
         } else {
             local = irp->IoStatus;
@@ -720,7 +866,8 @@ NTSTATUS IopDriverReadWrite(PFILE_OBJECT file, BOOLEAN write, PVOID buffer, ULON
     params.Parameters.Read.Length = length;
     params.Parameters.Read.Key = key;
     params.Parameters.Read.ByteOffset.QuadPart = offset;
-    return driver_request(file, &params, flags, system, mdl, buffer, write ? 0 : length, mode, iosb);
+    return driver_request(file, &params, flags, system, mdl, buffer, write ? 0 : length, mode, iosb, FALSE, nullptr,
+                          nullptr, nullptr, nullptr);
 }
 
 /*
@@ -732,7 +879,8 @@ NTSTATUS IopDriverReadWrite(PFILE_OBJECT file, BOOLEAN write, PVOID buffer, ULON
 #define SL_WRITE_ACCESS_GRANTED 0x04
 
 NTSTATUS IopDriverControl(PFILE_OBJECT file, UCHAR major, ULONG code, PVOID input, ULONG in_len, PVOID output,
-                          ULONG out_len, KPROCESSOR_MODE mode, ACCESS_MASK rights, PIO_STATUS_BLOCK iosb)
+                          ULONG out_len, KPROCESSOR_MODE mode, ACCESS_MASK rights, PIO_STATUS_BLOCK iosb,
+                          BOOLEAN async, HANDLE event, PVOID apc, PVOID apc_context, PIO_STATUS_BLOCK user_iosb)
 {
     ULONG method = code & 3, flags = 0, copy_back = 0;
     PUCHAR system = nullptr;
@@ -771,7 +919,8 @@ NTSTATUS IopDriverControl(PFILE_OBJECT file, UCHAR major, ULONG code, PVOID inpu
     params.Parameters.DeviceIoControl.OutputBufferLength = out_len;
     if (method == METHOD_NEITHER)
         params.Parameters.DeviceIoControl.Type3InputBuffer = input;
-    return driver_request(file, &params, flags, system, mdl, output, copy_back, mode, iosb);
+    return driver_request(file, &params, flags, system, mdl, output, copy_back, mode, iosb, async, event, apc,
+                          apc_context, user_iosb);
 }
 
 NTSTATUS IoReadFileObject(PFILE_OBJECT file, PVOID buffer, ULONG length, ULONG64 offset, PULONG read)

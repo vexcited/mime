@@ -1235,17 +1235,21 @@ NTSTATUS NTAPI NtFlushBuffersFileEx(HANDLE handle, ULONG flags, PVOID parameters
 }
 
 /* a device or file system control with buffered input and output, completed before it returns. */
-static NTSTATUS buffered_control(PFILE_OBJECT file, ACCESS_MASK rights, UCHAR major, HANDLE event, PVOID apc_context,
-                                 PIO_STATUS_BLOCK iosb, ULONG code, PVOID input, ULONG in_len, PVOID output,
-                                 ULONG out_len)
+static NTSTATUS buffered_control(PFILE_OBJECT file, ACCESS_MASK rights, UCHAR major, HANDLE event, PVOID apc,
+                                 PVOID apc_context, PIO_STATUS_BLOCK iosb, ULONG code, PVOID input, ULONG in_len,
+                                 PVOID output, ULONG out_len)
 {
     NTSTATUS status = STATUS_SUCCESS;
     IO_STATUS_BLOCK io = {};
     PUCHAR buf = nullptr;
     ULONG size = in_len > out_len ? in_len : out_len;
     if (IopIsLoadedDriverDevice(file)) {
+        BOOLEAN async = !(file->Flags & FO_SYNCHRONOUS_IO);
         status = IopDriverControl(file, major, code, input, in_len, output, out_len, KeGetPreviousMode(), rights,
-                                  &io);
+                                  &io, async, event, apc, apc_context, iosb);
+        /* an overlapped handle has its completion signaled by the driver's own apc. */
+        if (async && status == STATUS_PENDING)
+            return STATUS_PENDING;
     } else {
         buf = ExAllocatePool2(POOL_FLAG_NON_PAGED, size ? size : 1, KI_TAG('I', 'o', 'C', 't'));
         if (!buf)
@@ -1308,8 +1312,8 @@ NTSTATUS NTAPI NtDeviceIoControlFile(HANDLE handle, HANDLE event, PIO_APC_ROUTIN
     else if (IopIsNetbt(file))
         status = NetbtDeviceControl(file, event, routine, apc_context, iosb, code, input, in_len, output, out_len);
     else
-        status = buffered_control(file, rights, IRP_MJ_DEVICE_CONTROL, event, apc_context, iosb, code, input, in_len, output,
-                                  out_len);
+        status = buffered_control(file, rights, IRP_MJ_DEVICE_CONTROL, event, routine, apc_context, iosb, code, input,
+                                  in_len, output, out_len);
     IopCountDone();
     ObDereferenceObject(file);
     return status;
@@ -1332,8 +1336,8 @@ NTSTATUS NTAPI NtFsControlFile(HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
     if (IopIsNamedPipe(file))
         status = NpfsFsControl(file, event, routine, apc_context, iosb, code, input, in_len, output, out_len);
     else
-        status = buffered_control(file, rights, IRP_MJ_FILE_SYSTEM_CONTROL, event, apc_context, iosb, code, input, in_len,
-                                  output, out_len);
+        status = buffered_control(file, rights, IRP_MJ_FILE_SYSTEM_CONTROL, event, routine, apc_context, iosb, code,
+                                  input, in_len, output, out_len);
     IopCountDone();
     ObDereferenceObject(file);
     return status;

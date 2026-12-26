@@ -3332,7 +3332,8 @@ BOOLEAN IopIsLoadedDriverDevice(PFILE_OBJECT file);
 NTSTATUS IopDriverReadWrite(PFILE_OBJECT file, BOOLEAN write, PVOID buffer, ULONG length, LONGLONG offset, ULONG key,
                             KPROCESSOR_MODE mode, PIO_STATUS_BLOCK iosb);
 NTSTATUS IopDriverControl(PFILE_OBJECT file, UCHAR major, ULONG code, PVOID input, ULONG in_len, PVOID output,
-                          ULONG out_len, KPROCESSOR_MODE mode, ACCESS_MASK rights, PIO_STATUS_BLOCK iosb);
+                          ULONG out_len, KPROCESSOR_MODE mode, ACCESS_MASK rights, PIO_STATUS_BLOCK iosb,
+                          BOOLEAN async, HANDLE event, PVOID apc, PVOID apc_context, PIO_STATUS_BLOCK user_iosb);
 NTSTATUS MimeFsDirectoryVolume(PFILE_OBJECT file, PULONG volume, PULONG64 host_handle);
 /* the host's handle of an open file, with what programs wrote to it there. */
 NTSTATUS MimeFsHostFile(PFILE_OBJECT file, PULONG64 host_handle);
