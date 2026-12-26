@@ -539,6 +539,8 @@ static void interrupt(PKTRAP_FRAME frame)
         KiCheckPreemption();
         if (KI_TRAP_FROM_USER(frame))
             KiExitToUserMode(frame);
+        else if (KI_TRAP_INTERRUPTS_ENABLED(frame))
+            KiForeignCheckKept(frame->Rip);
     }
 }
 

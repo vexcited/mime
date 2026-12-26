@@ -811,6 +811,7 @@ BOOLEAN KiForeignTakeKept(void);
 void KiForeignGiveKept(BOOLEAN kept);
 void KiForeignRaiseIrql(void);
 void KiForeignLowerIrql(void);
+void KiForeignCheckKept(ULONG_PTR rip);
 
 /*
  * a real lock, held with interrupts off for a few instructions and never across a wait: what the services that run

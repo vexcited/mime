@@ -419,19 +419,72 @@ LONG_PTR FASTCALL KiForeignDereference(PVOID object)
 typedef struct _KI_FOREIGN_SCOPE {
   struct _KI_FOREIGN_SCOPE *Next;
   BOOLEAN Shown;
+  BOOLEAN Unlocked;
+  BOOLEAN PrevUnlocked;
+  BOOLEAN PrevKept;
+  UCHAR PrevCount;
+  ULONG_PTR PrevFrames[8];
 } KI_FOREIGN_SCOPE;
 
-static void enter_scope(KI_FOREIGN_SCOPE *scope)
+static void enter_scope(KI_FOREIGN_SCOPE *scope, PVOID target)
 {
   PKTHREAD thread = KiCurrentThread();
   scope->Shown = KiShowGenuineIdt(TRUE);
+  scope->Unlocked = FALSE;
+  scope->PrevUnlocked = FALSE;
+  scope->PrevKept = FALSE;
+  scope->PrevCount = 0;
   scope->Next = thread->ForeignScope;
   thread->ForeignScope = scope;
+
+  if (!KiIsForeignCode((ULONG_PTR)target))
+    return;
+
+  ULONG64 s = KiDisableInterrupts();
+  PKPCR pcr = KeGetPcr();
+  if ((s & 0x200) && pcr->Irql < DISPATCH_LEVEL &&
+      !KiDispatcherLockHeld() &&
+      KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number) {
+    scope->Unlocked = TRUE;
+    scope->PrevUnlocked = thread->ForeignUnlocked;
+    scope->PrevKept = thread->ForeignKept;
+    scope->PrevCount = thread->ForeignCount;
+    ULONG saved = thread->ForeignCount < RTL_NUMBER_OF(thread->ForeignFrames)
+                    ? thread->ForeignCount
+                    : RTL_NUMBER_OF(thread->ForeignFrames);
+    if (saved)
+      memcpy(scope->PrevFrames, thread->ForeignFrames,
+             saved * sizeof(ULONG_PTR));
+    thread->ForeignUnlocked = TRUE;
+    thread->ForeignKept = FALSE;
+    thread->ForeignCount = 0;
+    release_lock(pcr);
+  }
+  KiRestoreInterrupts(s);
 }
 
 static void leave_scope(KI_FOREIGN_SCOPE *scope)
 {
-  KiCurrentThread()->ForeignScope = scope->Next;
+  PKTHREAD thread = KiCurrentThread();
+  if (scope->Unlocked) {
+    ULONG64 s = KiDisableInterrupts();
+    PKPCR pcr = KeGetPcr();
+    if (KiKernelLock[KI_LOCK_OWNER] != pcr->Prcb.Number) {
+      pcr->UserMode = 0;
+      KiAcquireKernelLock();
+    }
+    ULONG saved = scope->PrevCount < RTL_NUMBER_OF(thread->ForeignFrames)
+                    ? scope->PrevCount
+                    : RTL_NUMBER_OF(thread->ForeignFrames);
+    if (saved)
+      memcpy(thread->ForeignFrames, scope->PrevFrames,
+             saved * sizeof(ULONG_PTR));
+    thread->ForeignUnlocked = scope->PrevUnlocked;
+    thread->ForeignKept = scope->PrevKept;
+    thread->ForeignCount = scope->PrevCount;
+    KiRestoreInterrupts(s);
+  }
+  thread->ForeignScope = scope->Next;
   KiShowGenuineIdt(scope->Shown);
 }
 
@@ -495,7 +548,7 @@ ULONG_PTR KiRunForeignCallback(PVOID target, ULONG_PTR genuine_ret,
                                ULONG_PTR a4)
 {
   KI_FOREIGN_SCOPE scope;
-  enter_scope(&scope);
+  enter_scope(&scope, target);
   ULONG_PTR result;
   if (genuine_ret) {
     result = KiCallForeign4(target, genuine_ret, a1, a2, a3, a4);
@@ -513,7 +566,7 @@ ULONG_PTR KiRunForeignCallback5(PVOID target, ULONG_PTR genuine_ret,
                                 ULONG_PTR a4, ULONG_PTR a5)
 {
   KI_FOREIGN_SCOPE scope;
-  enter_scope(&scope);
+  enter_scope(&scope, target);
   ULONG_PTR result;
   if (genuine_ret) {
     result = KiCallForeign5(target, genuine_ret, a1, a2, a3, a4, a5);
@@ -631,4 +684,18 @@ void KiForeignLowerIrql(void)
         release_lock(pcr);
     }
     KiRestoreInterrupts(s);
+}
+
+void KiForeignCheckKept(ULONG_PTR rip)
+{
+  ULONG64 s = KiDisableInterrupts();
+  PKPCR pcr = KeGetPcr();
+  PKTHREAD thread = pcr->Prcb.CurrentThread;
+  if (pcr->Irql < DISPATCH_LEVEL && thread && thread->ForeignKept &&
+      !thread->ForeignCount && KiIsForeignCode(rip) &&
+      KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number) {
+    thread->ForeignKept = FALSE;
+    release_lock(pcr);
+  }
+  KiRestoreInterrupts(s);
 }
