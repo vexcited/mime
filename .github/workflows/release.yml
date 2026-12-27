@@ -23,28 +23,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download binaries
-        uses: actions/download-artifact@v7
+      - name: Download tarball
+        uses: actions/download-artifact@v8
         with:
-          name: mime-linux-x86_64
-          path: build
+          name: mime-x86_64-linux.tar.gz
+          path: dist
 
       - name: Package
         run: |
           set -euo pipefail
           ver="$GITHUB_REF_NAME"
+
+          mkdir -p build/packaging
+          tar -xzf dist/mime-x86_64-linux.tar.gz -C build \
+            mime mimed systemd/mimed.service
+          mv build/systemd/mimed.service build/packaging/mimed.service
           chmod 0755 build/mime build/mimed
-
-          mkdir -p build/packaging dist stage/systemd
-          sed 's|@MIMED_BIN@|/usr/bin/mimed|g' \
-            packaging/linux/mimed.service.in > build/packaging/mimed.service
-
-          cp build/mime build/mimed stage/
-          cp build/packaging/mimed.service stage/systemd/mimed.service
-          install -Dm644 packaging/linux/com.vexcited.mime.desktop \
-            stage/share/applications/com.vexcited.mime.desktop
-          install -Dm644 packaging/linux/com.vexcited.mime.svg \
-            stage/share/icons/hicolor/scalable/apps/com.vexcited.mime.svg
 
           curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_Linux_x86_64.tar.gz" \
             | tar -xz -C "$RUNNER_TEMP" nfpm
@@ -52,8 +46,6 @@ jobs:
 
           export MIME_VERSION="$ver"
           pids=()
-          tar -C stage -czf dist/mime-x86_64-linux.tar.gz mime mimed systemd share &
-          pids+=($!)
           "$nfpm" package -f packaging/nfpm.yaml -p deb -t "dist/mime_${ver}_amd64.deb" &
           pids+=($!)
           "$nfpm" package -f packaging/nfpm.yaml -p rpm -t "dist/mime-${ver}-1.x86_64.rpm" &

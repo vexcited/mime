@@ -70,15 +70,24 @@ jobs:
           path: build
           key: ${{ steps.deps.outputs.key }}
 
-      - name: Strip binaries
+      - name: Package
         run: |
           set -euo pipefail
-          mkdir -p out
-          strip --strip-debug -o out/mime build/mime
-          strip --strip-debug -o out/mimed build/mimed
+          mkdir -p stage/systemd dist
+          strip --strip-debug -o stage/mime build/mime
+          strip --strip-debug -o stage/mimed build/mimed
+          chmod 0755 stage/mime stage/mimed
+          sed 's|@MIMED_BIN@|/usr/bin/mimed|g' \
+            packaging/linux/mimed.service.in > stage/systemd/mimed.service
+          chmod 0644 stage/systemd/mimed.service
+          install -Dm644 packaging/linux/com.vexcited.mime.desktop \
+            stage/share/applications/com.vexcited.mime.desktop
+          install -Dm644 packaging/linux/com.vexcited.mime.svg \
+            stage/share/icons/hicolor/scalable/apps/com.vexcited.mime.svg
+          tar -C stage -czf dist/mime-x86_64-linux.tar.gz mime mimed systemd share
 
-      - name: Upload binaries
+      - name: Upload tarball
         uses: actions/upload-artifact@v7
         with:
-          name: mime-linux-x86_64
-          path: out
+          path: dist/mime-x86_64-linux.tar.gz
+          archive: false
