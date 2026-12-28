@@ -97,7 +97,7 @@ typedef struct UiWindow {
     bool state_pending;
     uint32_t state_request;
     int state_command;
-    uint32_t display;      /* the display last reported to the guest. */
+    _Atomic uint32_t display; /* the display last reported to the guest. */
     bool maximized;        /* the compositor has the window maximized. */
     bool says_maximized;   /* the compositor calls it maximized whatever its state, see set_maximized. */
     uint64_t shown_ms;     /* when the host window was last shown. */
@@ -105,6 +105,7 @@ typedef struct UiWindow {
     int geometry_w, geometry_h; /* the window geometry last given to the compositor, in surface coordinates. */
     int want_w, want_h;    /* the last size asked of the compositor, in surface coordinates. */
     uint64_t want_ms;      /* time of the last size request. */
+    int size_sent_w, size_sent_h; /* last tiled size requested from the guest. */
     uint64_t fullscreen_ms; /* when the guest last asked for or left fullscreen. */
     uint64_t interactive_until; /* the compositor sizes the window under the pointer, as long as sizes come. */
     bool self_sized; /* its program sizes it under the pointer with no sizing frame, so the compositor may too. */
@@ -122,6 +123,8 @@ typedef struct UiWindow {
     bool content_due;   /* the guest took a size while a border is dragged, its pixels of that size are to come. */
     uint32_t drag_edge; /* the WMSZ_* edge the pointer drags, as the guest asked. */
     bool size_answered; /* the guest gave the window a size since it was last told one. */
+    bool held;          /* compositor holds the host size via tiling or maximization. */
+    bool size_refused;  /* guest stayed larger than the compositor tile size. */
     uint64_t commit_ms; /* when the window last drew a frame. */
     bool hold_timer;    /* a frame that waits for the guest is drawn without it once the wait is over. */
     bool drag_live;     /* the guest waits to be told that the drag of the border ended. */
@@ -148,6 +151,8 @@ static pthread_t g_main_thread;
 static double g_scale = 1.0;  /* guest pixels per surface coordinate of the primary display, the system's. */
 static MimeDisplayInfo g_display;
 static void raise_window(UiWindow *w);
+static bool can_size(const UiWindow *w, const MimeWinConfig *cfg);
+static void refresh_pointer_confine(UiWindow *w);
 static bool g_says_maximized; /* the compositor calls every window maximized, see set_maximized. */
 
 /* the displays of the host, the primary first, in the guest's virtual screen. */
@@ -265,10 +270,43 @@ typedef struct Fit {
     double x, y;
 } Fit;
 
-/* guest pixels per surface coordinate, using the program's DPI. */
+static double monitor_scale(uint32_t display, uint32_t dpi)
+{
+    if (!dpi)
+        return g_scale;
+    double scale = 0;
+    pthread_mutex_lock(&g_monitor_lock);
+    if (display) {
+        for (uint32_t i = 0; i < g_monitor_count; i++) {
+            if (g_monitors[i].id == display && g_monitors[i].info.dpi == dpi &&
+                g_monitors[i].scale > 0) {
+                scale = g_monitors[i].scale;
+                break;
+            }
+        }
+    }
+    if (scale <= 0) {
+        for (uint32_t i = 0; i < g_monitor_count; i++) {
+            if (g_monitors[i].info.dpi == dpi && g_monitors[i].scale > 0) {
+                scale = g_monitors[i].scale;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_monitor_lock);
+    return scale > 0 ? scale : dpi / 96.0;
+}
+
+/* guest pixels per surface coordinate, using the exact monitor scale when its rounded DPI matches. */
 static double config_scale(const MimeWinConfig *c)
 {
-    return c->dpi ? c->dpi / 96.0 : g_scale;
+    return monitor_scale(0, c->dpi);
+}
+
+static double window_scale(const UiWindow *w, const MimeWinConfig *c)
+{
+    uint32_t display = w ? atomic_load_explicit(&w->display, memory_order_relaxed) : 0;
+    return monitor_scale(display, c->dpi);
 }
 
 /*
@@ -281,24 +319,25 @@ static double surface_stretch(const MimeWinConfig *c)
 }
 
 /*
- * a tiling compositor sizes a window below the smallest size its program accepts, which the guest refuses: the window
- * stays larger than its host window for good.
+ * a tiling compositor sizes a window below what its program accepts, which the guest refuses: the window stays larger
+ * than its host window for good.
  */
 static bool held_at_minimum(const UiWindow *w, double gw, double gh)
 {
     const MimeWinConfig *c = &w->config;
     if (w->popup || w->layer || (c->flags & MIME_WIN_MINIMIZED))
         return false;
-    double scale = config_scale(c);
+    double scale = window_scale(w, c);
     bool larger = gw / scale > w->logical_width + 1 || gh / scale > w->logical_height + 1;
     bool smallest = (c->min_width > 0 && c->rect.right - c->rect.left <= c->min_width) ||
                     (c->min_height > 0 && c->rect.bottom - c->rect.top <= c->min_height);
-    return larger && smallest;
+    bool constrained = w->held && (!can_size(w, c) || w->size_refused);
+    return larger && (smallest || constrained);
 }
 
 static Fit window_fit(const UiWindow *w)
 {
-    Fit fit = {1.0 / config_scale(&w->config), 0, 0};
+    Fit fit = {1.0 / window_scale(w, &w->config), 0, 0};
     if (w->popup && w->popup_scale > 0)
         fit.scale = w->popup_scale;
     else if (w->layer && w->layer_scale > 0)
@@ -532,8 +571,8 @@ static void update_display(void)
         m->usable_h = o->usable_h > 0 ? o->usable_h : o->height;
         m->usable = (Box){o->x, o->y, m->usable_w, m->usable_h};
         m->scale = o->scale;
-        m->width = (int32_t)lround(m->bounds.w * m->scale);
-        m->height = (int32_t)lround(m->bounds.h * m->scale);
+        m->width = o->pixel_w > 0 ? o->pixel_w : (int32_t)lround(m->bounds.w * m->scale);
+        m->height = o->pixel_h > 0 ? o->pixel_h : (int32_t)lround(m->bounds.h * m->scale);
         m->refresh = (float)o->refresh;
         strncpy(m->name, o->name, sizeof(m->name) - 1);
         display_color(o->output, m);
@@ -1083,9 +1122,11 @@ static void set_geometry(UiWindow *w)
 static void update_pixel_size(UiWindow *w)
 {
     int width = 0, height = 0, logical_width = 0, logical_height = 0;
+    bool held = false;
     if (w->window) {
         mime_wl_window_get_pixels(w->window, &width, &height);
         mime_wl_window_get_size(w->window, &logical_width, &logical_height);
+        held = mime_wl_window_tiled(w->window) || (mime_wl_window_maximized(w->window) && !w->says_maximized);
     }
     bool bogus = !sane_size(width, height);
     w->bogus_size = bogus;
@@ -1097,6 +1138,9 @@ static void update_pixel_size(UiWindow *w)
     w->pixel_height = (uint32_t)MIME_MAX(height, 0);
     w->logical_width = logical_width;
     w->logical_height = logical_height;
+    w->held = held;
+    if (!held)
+        w->size_refused = false;
     pthread_mutex_unlock(&w->lock);
 }
 
@@ -1127,7 +1171,12 @@ static void destroy_host_window(UiWindow *w)
     if (window)
         mime_wl_window_destroy(window);
     mime_gpu_teardown_leave();
-    w->display = 0;
+    atomic_store_explicit(&w->display, 0, memory_order_relaxed);
+    pthread_mutex_lock(&w->lock);
+    w->held = false;
+    w->size_refused = false;
+    pthread_mutex_unlock(&w->lock);
+    w->size_sent_w = w->size_sent_h = 0;
     w->draw_key = 0;
     w->opaque_key = 0;
     w->back_opaque_key = 0;
@@ -1320,7 +1369,7 @@ static void place_panel(UiWindow *w, const UiWindow *owner, const MimeWinConfig 
 static bool create_host_window(UiWindow *w, const MimeWinConfig *cfg, UiWindow *owner, bool panel, bool layer)
 {
     MimeRect host = host_part(cfg);
-    double scale = config_scale(cfg);
+    double scale = window_scale(w, cfg);
     bool popup = owner != nullptr;
     w->popup_scale = popup ? window_fit(owner).scale : 0;
     w->layer_scale = layer ? layer_shown_scale(cfg) : 0;
@@ -1590,7 +1639,7 @@ static bool host_fit(const UiWindow *w)
 {
     const MimeWinConfig *c = &w->config;
     MimeRect host = host_part(c);
-    double shown = 1.0 / config_scale(c);
+    double shown = 1.0 / window_scale(w, c);
     double gw = host.right - host.left, gh = host.bottom - host.top;
     return held_at_minimum(w, gw, gh) || (labs(lround(gw * shown) - (long)w->logical_width) <= 1 &&
                                          labs(lround(gh * shown) - (long)w->logical_height) <= 1);
@@ -1851,7 +1900,7 @@ static void content_sync(UiWindow *w)
     if (!drawn)
         return;
     MimeRect host = host_part(c);
-    double shown = 1.0 / config_scale(c);
+    double shown = 1.0 / window_scale(w, c);
     w->content_due = false;
     mime_wl_window_content(w->window, MIME_MAX(1, (int)lround((host.right - host.left) * shown)),
                            MIME_MAX(1, (int)lround((host.bottom - host.top) * shown)));
@@ -1971,6 +2020,12 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
                           host_part(&w->config).bottom - host_part(&w->config).top != host_part(cfg).bottom - host_part(cfg).top;
     pthread_mutex_lock(&w->lock);
     w->config = *cfg;
+    if (size_changed && w->size_refused && w->logical_width > 0 && w->logical_height > 0) {
+        MimeRect h = host_part(cfg);
+        double s = window_scale(w, cfg);
+        if ((h.right - h.left) / s <= w->logical_width + 1 && (h.bottom - h.top) / s <= w->logical_height + 1)
+            w->size_refused = false;
+    }
     pthread_mutex_unlock(&w->lock);
     if (size_changed)
         w->size_answered = true;
@@ -1982,12 +2037,14 @@ static void apply_config(UiWindow *w, const MimeWinConfig *given)
         return;
     if (fresh)
         set_geometry(w);
+    if (size_changed && w->window)
+        refresh_pointer_confine(w);
 
     char title[1024];
     mime_utf16_to_utf8(title, sizeof(title), cfg->title, MIME_MIN(cfg->title_chars, 256u));
     mime_wl_window_title(w->window, title);
     MimeRect host = host_part(cfg);
-    double scale = config_scale(cfg);
+    double scale = window_scale(w, cfg);
     /*
      * during interactive resizing, use the compositor's size rather than the last size reported to the guest. a
      * minimized window keeps its size: the guest's is that of its icon, and kwin would place it elsewhere on restore.
@@ -3620,6 +3677,12 @@ static void apply_pointer_confine(UiWindow *w, const MimeRect *rect)
     mime_wl_pointer_confine(w->window, width > 0 && height > 0 ? &r : nullptr);
 }
 
+static void refresh_pointer_confine(UiWindow *w)
+{
+    if (w && w->window && g_pointer_mode == MIME_POINTER_CONFINED && g_pointer_held == w->id)
+        apply_pointer_confine(w, &g_pointer_rect);
+}
+
 static void pointer_main(void *arg)
 {
     PointerCall *c = arg;
@@ -3683,10 +3746,28 @@ static void report_size(UiWindow *w);
 static void size_recheck_main(void *arg)
 {
     UiWindow *w = find_window((uint32_t)(uintptr_t)arg);
-    if (w) {
-        w->size_recheck = false;
-        report_size(w);
+    if (!w)
+        return;
+    w->size_recheck = false;
+    if (w->window && !w->popup && !w->layer && !w->fullscreen && w->held &&
+        w->size_sent_w > 0 && w->size_sent_w == w->logical_width && w->size_sent_h == w->logical_height) {
+        MimeRect host = host_part(&w->config);
+        double scale = window_scale(w, &w->config);
+        double gw = host.right - host.left, gh = host.bottom - host.top;
+        bool larger = gw / scale > w->logical_width + 1 || gh / scale > w->logical_height + 1;
+        if (larger) {
+            pthread_mutex_lock(&w->lock);
+            w->size_refused = true;
+            pthread_mutex_unlock(&w->lock);
+            refresh_pointer_confine(w);
+            mark_dirty(w);
+            if (w->shown)
+                draw(w);
+            return;
+        }
+        w->size_sent_w = w->size_sent_h = 0;
     }
+    report_size(w);
 }
 
 /*
@@ -3716,7 +3797,7 @@ static void report_size(UiWindow *w)
     if (interactive)
         w->interactive_until = now + 500;
     MimeRect host = host_part(&w->config);
-    double scale = config_scale(&w->config);
+    double scale = window_scale(w, &w->config);
     int32_t width = (int32_t)lround(logical_w * scale), height = (int32_t)lround(logical_h * scale);
     /*
      * a tiling compositor goes below the smallest size the program accepts. the guest gets the smallest size of the
@@ -3736,6 +3817,14 @@ static void report_size(UiWindow *w)
     if (abs(width - (host.right - host.left)) <= 1 && abs(height - (host.bottom - host.top)) <= 1)
         return;
     w->size_answered = false;
+    if (w->held) {
+        w->size_sent_w = logical_w;
+        w->size_sent_h = logical_h;
+        if (!w->size_recheck) {
+            w->size_recheck = true;
+            mime_wl_timer(260, size_recheck_main, (void *)(uintptr_t)w->id);
+        }
+    }
     MimeInputEvent ev = {.type = MIME_INPUT_WINDOW_SIZE, .window_id = w->id, .width = width, .height = height};
     emit(&ev);
 }
@@ -3743,12 +3832,12 @@ static void report_size(UiWindow *w)
 /* tells the guest which monitor a window is on, as the compositor shows it. */
 static void report_window_display(UiWindow *w, uint32_t display)
 {
-    if (w->popup || w->layer || !display || w->display == display)
+    if (w->popup || w->layer || !display || atomic_load_explicit(&w->display, memory_order_relaxed) == display)
         return;
     int index = monitor_index(display);
     if (index < 0)
         return;
-    w->display = display;
+    atomic_store_explicit(&w->display, display, memory_order_relaxed);
     MimeInputEvent ev = {.type = MIME_INPUT_WINDOW_DISPLAY, .window_id = w->id, .x = index};
     emit(&ev);
 }
@@ -3764,8 +3853,13 @@ static void displays_changed(void *arg)
     pthread_mutex_unlock(&g_monitor_lock);
     update_display();
     bool changed = memcmp(&before, &g_display, sizeof(before)) != 0 || old_count != g_monitor_count;
-    for (uint32_t i = 0; !changed && i < old_count; i++)
-        changed = old[i].id != g_monitors[i].id || memcmp(&old[i].info, &g_monitors[i].info, sizeof(MimeMonitor));
+    bool scale_changed = false;
+    for (uint32_t i = 0; i < old_count && i < g_monitor_count; i++) {
+        if (!changed && (old[i].id != g_monitors[i].id || memcmp(&old[i].info, &g_monitors[i].info, sizeof(MimeMonitor))))
+            changed = true;
+        if (fabs(old[i].scale - g_monitors[i].scale) > 1e-6)
+            scale_changed = true;
+    }
     if (changed) {
         MimeInputEvent ev = {.type = MIME_INPUT_DISPLAY, .x = (int32_t)g_display.width,
                              .y = (int32_t)g_display.height};
@@ -3776,11 +3870,10 @@ static void displays_changed(void *arg)
             if (w->used && w->window && w->shown && w->layer) {
                 place_overlay(w, &w->config);
             } else if (w->used && w->window && w->shown && !w->popup) {
-                w->display = 0;
+                atomic_store_explicit(&w->display, 0, memory_order_relaxed);
                 uint32_t out = mime_wl_window_output(w->window);
                 report_window_display(w, out);
-                if (g_pointer_mode == MIME_POINTER_CONFINED && g_pointer_held == w->id)
-                    apply_pointer_confine(w, &g_pointer_rect);
+                refresh_pointer_confine(w);
                 if (w->fullscreen) {
                     uint32_t target = display_of_rect(&w->config.rect);
                     if (target && target != out)
@@ -3789,6 +3882,15 @@ static void displays_changed(void *arg)
                     mark_dirty(w);
                     draw(w);
                 }
+            }
+        }
+    } else if (scale_changed) {
+        for (int i = 0; i < MAX_WINDOWS; i++) {
+            UiWindow *w = &g_windows[i];
+            if (w->used && w->window && w->shown && !w->popup && !w->layer) {
+                refresh_pointer_confine(w);
+                mark_dirty(w);
+                draw(w);
             }
         }
     }
@@ -3915,7 +4017,7 @@ static void on_restored(UiWindow *w)
         } else if (!w->popup && !w->layer && !w->fullscreen) {
             /* the guest restored it. kwin leaves the size of a window it restores to the client. */
             MimeRect host = host_part(&w->config);
-            double scale = config_scale(&w->config);
+            double scale = window_scale(w, &w->config);
             w->want_w = MIME_MAX(1, (int)lround((host.right - host.left) / scale));
             w->want_h = MIME_MAX(1, (int)lround((host.bottom - host.top) / scale));
             w->want_ms = now_ms();
@@ -3994,10 +4096,14 @@ static void on_resized(MimeWlWindow *window, bool sized)
     if (!w)
         return;
     update_pixel_size(w);
-    if (sized)
+    if (sized) {
+        w->size_sent_w = w->size_sent_h = 0;
+        pthread_mutex_lock(&w->lock);
+        w->size_refused = false;
+        pthread_mutex_unlock(&w->lock);
         report_size(w);
-    if (g_pointer_mode == MIME_POINTER_CONFINED && g_pointer_held == w->id && w->window)
-        apply_pointer_confine(w, &g_pointer_rect);
+    }
+    refresh_pointer_confine(w);
     if (w->shown)
         draw(w);
 }

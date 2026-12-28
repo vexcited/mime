@@ -116,6 +116,7 @@ typedef struct MimeWlOutput {
     uint32_t id;
     struct wl_output *output;
     int x, y, width, height; /* in the compositor's coordinates. */
+    int pixel_w, pixel_h;    /* physical mode size after output transform. */
     int usable_w, usable_h;  /* output size minus desktop panels. */
     double scale;
     double refresh;
@@ -155,6 +156,7 @@ void mime_wl_window_unminimize(MimeWlWindow *w);
 bool mime_wl_window_minimized(const MimeWlWindow *w);
 void mime_wl_window_maximize(MimeWlWindow *w, bool maximized);
 bool mime_wl_window_maximized(const MimeWlWindow *w);
+bool mime_wl_window_tiled(const MimeWlWindow *w);
 /* output 0 leaves the choice to the compositor. */
 void mime_wl_window_fullscreen(MimeWlWindow *w, bool fullscreen, uint32_t output);
 uint32_t mime_wl_window_output(const MimeWlWindow *w);

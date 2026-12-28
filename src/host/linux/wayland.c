@@ -60,6 +60,7 @@ typedef struct Output {
     struct wl_surface *probe_surface;
     struct zwlr_layer_surface_v1 *probe_layer;
     int x, y, mode_w, mode_h, refresh, scale, transform;
+    double frac_scale;
     bool logical;
     int lx, ly, lw, lh;
     int usable_w, usable_h;
@@ -98,7 +99,8 @@ struct MimeWlWindow {
     int content_w, content_h;
     int floating_w, floating_h; /* the size it has when the compositor leaves it free. */
     double scale;
-    bool scale_told; /* by the compositor, for this surface. */
+    bool scale_told;    /* by the compositor, for this surface. */
+    bool scale_pending; /* fractional scale arrived before output entry. */
     bool shown, configured;
     bool minimized, maximized, fullscreen, tiled;
     bool want_maximized, want_fullscreen;
@@ -473,16 +475,23 @@ static void output_info(const Output *o, MimeWlOutput *out)
         out->y = o->ly;
         out->width = o->lw;
         out->height = o->lh;
-        out->scale = mode_w > 0 ? (double)mode_w / o->lw : scale;
+        double logical_scale = mode_w > 0 ? (double)mode_w / o->lw : scale;
+        out->scale = o->frac_scale >= 1.0 && fabs(o->frac_scale - logical_scale) < 0.05 ? o->frac_scale
+                                                                                         : logical_scale;
     } else {
+        double eff = o->frac_scale >= 1.0 ? o->frac_scale : scale;
         out->x = o->x;
         out->y = o->y;
-        out->width = mode_w / scale;
-        out->height = mode_h / scale;
-        out->scale = scale;
+        out->width = (int)lround(mode_w / eff);
+        out->height = (int)lround(mode_h / eff);
+        out->scale = eff;
     }
     if (out->scale < 1.0)
         out->scale = 1.0;
+    if (mode_w >= out->width && mode_h >= out->height) {
+        out->pixel_w = mode_w;
+        out->pixel_h = mode_h;
+    }
     out->usable_w = o->usable_w > 0 && o->usable_w <= out->width ? o->usable_w : out->width;
     out->usable_h = o->usable_h > 0 && o->usable_h <= out->height ? o->usable_h : out->height;
 }
@@ -995,6 +1004,21 @@ static void set_scale(MimeWlWindow *w, double scale)
         g.h.resized(w, false);
 }
 
+static void record_output_scale(const MimeWlWindow *w)
+{
+    if (!w->fractional || !w->scale_told || w->entered_count != 1)
+        return;
+    for (Output *o = g.outputs; o; o = o->next) {
+        if (o->id != w->entered[0])
+            continue;
+        if (fabs(o->frac_scale - w->scale) < 1e-6)
+            return;
+        o->frac_scale = w->scale;
+        outputs_changed(false);
+        return;
+    }
+}
+
 static void surface_enter(void *data, struct wl_surface *surface, struct wl_output *output)
 {
     MimeWlWindow *w = data;
@@ -1009,6 +1033,10 @@ static void surface_enter(void *data, struct wl_surface *surface, struct wl_outp
     w->output = o->id;
     if (!w->scale_told)
         set_scale(w, MIME_MAX(w->scale, (double)o->scale));
+    else if (w->scale_pending && w->entered_count == 1) {
+        record_output_scale(w);
+        w->scale_pending = false;
+    }
     if (g.h.output)
         g.h.output(w, o->id);
 }
@@ -1052,6 +1080,12 @@ static void fractional_scale(void *data, struct wp_fractional_scale_v1 *fraction
     MimeWlWindow *w = data;
     w->scale_told = true;
     set_scale(w, scale / 120.0);
+    if (w->entered_count == 1) {
+        record_output_scale(w);
+        w->scale_pending = false;
+    } else {
+        w->scale_pending = true;
+    }
 }
 
 static const struct wp_fractional_scale_v1_listener fractional_listener = {fractional_scale};
@@ -1141,6 +1175,11 @@ bool mime_wl_window_minimized(const MimeWlWindow *w)
 bool mime_wl_window_maximized(const MimeWlWindow *w)
 {
     return w->maximized;
+}
+
+bool mime_wl_window_tiled(const MimeWlWindow *w)
+{
+    return w->tiled;
 }
 
 uint32_t mime_wl_window_output(const MimeWlWindow *w)
@@ -1594,6 +1633,7 @@ static void unmap(MimeWlWindow *w)
         w->configured = false;
     w->maximized = w->fullscreen = w->tiled = false;
     w->entered_count = 0;
+    w->scale_pending = false;
     mime_wl_window_back_hide(w);
     if (w->surface) {
         wl_surface_attach(w->surface, nullptr, 0, 0);
