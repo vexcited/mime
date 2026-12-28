@@ -28,7 +28,6 @@ static struct {
  */
 static ULONG64 g_xsave_supervisor;
 #define MSR_XSS 0xDA0
-#define XFEATURE_PKRU 9
 #define XFEATURE_CET_USER 11
 #define XFEATURE_CET_KERNEL 12
 
@@ -58,7 +57,6 @@ extern UCHAR KiNmiInterrupt[];
 #define CR4_UMIP (1ull << 11)
 #define CR4_OSXSAVE (1ull << 18)
 #define CR4_SMEP (1ull << 20)
-#define CR4_PKE (1ull << 22)
 #define CR4_FSGSBASE (1ull << 16)
 #define EFER_FFXSR (1ull << 14)
 #define MSR_SYSENTER_CS 0x174
@@ -911,7 +909,7 @@ static void initialize_xsave(void)
         KeBugCheckEx(0x0000005D, 1, 0, 0, 0); /* UNSUPPORTED_PROCESSOR */
     KiCpuid(0xD, 0, regs);
     ULONG64 supported = (ULONG64)regs[3] << 32 | regs[0];
-    KiXsaveMask = supported & (0x7 | 0xE0 | (1ull << XFEATURE_PKRU));
+    KiXsaveMask = supported & (0x7 | 0xE0);
     __asm__ volatile("xsetbv" ::"c"(0), "a"((ULONG)KiXsaveMask), "d"((ULONG)(KiXsaveMask >> 32)));
     KiCpuid(0xD, 0, regs);
     KiXsaveSize = (regs[1] + 63) & ~63u;
@@ -1277,8 +1275,6 @@ void KiInitializeProcessorArch(void)
     cr4 |= CR4_FSGSBASE;
     g_fsgsbase = TRUE;
   }
-  if (regs[2] & (1u << 3))
-    cr4 |= CR4_PKE;
   __asm__ volatile("movq %0, %%cr4" ::"r"(cr4) : "memory");
     /*
      * windows checks alignment in user mode: a thread that sets the flag faults on a misaligned access, and its
