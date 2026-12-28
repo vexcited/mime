@@ -799,7 +799,7 @@ KiPageFaultFast:
     jz      .Lpf_slow_all
     movabsq $0x9E3779B97F4A7C15, %rcx
     imulq   %rax, %rcx
-    shrq    $50, %rcx
+    shrq    $49, %rcx
 .Lpf_probe:
     movl    (%r8,%rcx,4), %r9d
     testl   %r9d, %r9d
@@ -809,7 +809,7 @@ KiPageFaultFast:
     cmpq    %rax, (%rdx,%r9)
     je      .Lpf_hit
     incq    %rcx
-    andl    $0x3FFF, %ecx
+    andl    $0x7FFF, %ecx
     jmp     .Lpf_probe
 .Lpf_hit:
     movq    8(%rdx,%r9), %rcx
