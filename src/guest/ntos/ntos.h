@@ -2128,6 +2128,7 @@ BOOLEAN MiUserShadowExePending(PEPROCESS process);
 BOOLEAN MiUserShadowIsBackingVa(PEPROCESS process, ULONG_PTR va);
 ULONG_PTR MiUserShadowBackingToGenuine(PEPROCESS process, ULONG_PTR va);
 ULONG_PTR MiUserShadowGenuineToBacking(PEPROCESS process, ULONG_PTR va);
+ULONG_PTR MiUserShadowBindBackingTarget(PEPROCESS process, ULONG_PTR va);
 BOOLEAN MiUserShadowInstrumentR10Fast(PEPROCESS process, ULONG64 rip,
                                       ULONG64 *r10_out);
 void MiUserShadowSanitizeContext64(PEPROCESS process, PCONTEXT ctx);

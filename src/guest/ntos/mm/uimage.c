@@ -75,13 +75,20 @@ typedef struct _MI_SHADOW_LAZY_DLL {
 typedef struct _MI_SHADOW_LAZY_SLOT {
   ULONG_PTR ThunkVa;
   ULONG_PTR IatVa;
+  ULONG_PTR ResolvedTarget;
   MI_SHADOW_LAZY_DLL *Dll;
   char *SymName;
   USHORT Ordinal;
+  UCHAR StartArgIndex;
   BOOLEAN ByOrdinal;
   BOOLEAN IsWow64;
   BOOLEAN Resolved;
 } MI_SHADOW_LAZY_SLOT;
+
+typedef struct _MI_SHADOW_DYN_BIND {
+  ULONG GenRva;
+  ULONG BackingRva;
+} MI_SHADOW_DYN_BIND;
 
 typedef struct _MI_SHADOW_MODULE {
   struct _MI_SHADOW_MODULE *Next;
@@ -99,6 +106,11 @@ typedef struct _MI_SHADOW_MODULE {
   MI_SHADOW_LAZY_SLOT *LazySlots;
   ULONG LazySlotCount;
   ULONG LazySlotCap;
+  MI_SHADOW_DYN_BIND *DynBinds;
+  ULONG DynBindCount;
+  ULONG DynBindCap;
+  ULONG GenPdataCursor;
+  ULONG GenCodeCursor;
 } MI_SHADOW_MODULE;
 
 typedef struct _SHADOW_IMPORT_DESC {
@@ -1934,10 +1946,65 @@ static MI_SHADOW_LAZY_DLL *get_lazy_dll(MI_SHADOW_MODULE *mod, PCSTR dll_name)
   return d;
 }
 
+static UCHAR thread_start_arg_index(PCSTR sym_name)
+{
+  if (!sym_name)
+    return 0;
+  if (!strcmp(sym_name, "CreateThread"))
+    return 3;
+  if (!strcmp(sym_name, "CreateRemoteThread") ||
+      !strcmp(sym_name, "CreateRemoteThreadEx"))
+    return 4;
+  if (!strcmp(sym_name, "NtCreateThreadEx") ||
+      !strcmp(sym_name, "ZwCreateThreadEx"))
+    return 5;
+  if (!strcmp(sym_name, "RtlCreateUserThread"))
+    return 7;
+  return 0;
+}
+
+static void bind_thread_start_arg(PEPROCESS process, PKTRAP_FRAME frame,
+                                  UCHAR arg_index, BOOLEAN wow64)
+{
+  if (!arg_index)
+    return;
+  if (wow64) {
+    ULONG_PTR slot_va = (ULONG_PTR)(ULONG)frame->Rsp + (ULONG_PTR)arg_index * 4u;
+    ULONG raw = 0;
+    if (!NT_SUCCESS(KiCopyFromUser(&raw, (PVOID)slot_va, sizeof(raw))) || !raw)
+      return;
+    ULONG_PTR bound = MiUserShadowBindBackingTarget(process, (ULONG_PTR)raw);
+    if (bound != (ULONG_PTR)raw && bound <= 0xFFFFFFFFull) {
+      ULONG b32 = (ULONG)bound;
+      KiCopyToUser((PVOID)slot_va, &b32, sizeof(b32));
+    }
+    return;
+  }
+  if (arg_index == 3) {
+    frame->R8 = (ULONG64)MiUserShadowBindBackingTarget(process,
+                                                       (ULONG_PTR)frame->R8);
+    return;
+  }
+  if (arg_index == 4) {
+    frame->R9 = (ULONG64)MiUserShadowBindBackingTarget(process,
+                                                       (ULONG_PTR)frame->R9);
+    return;
+  }
+  ULONG_PTR slot_va = (ULONG_PTR)frame->Rsp + (ULONG_PTR)arg_index * 8u;
+  ULONG64 raw = 0;
+  if (!NT_SUCCESS(KiCopyFromUser(&raw, (PVOID)slot_va, sizeof(raw))) || !raw)
+    return;
+  ULONG64 bound = (ULONG64)MiUserShadowBindBackingTarget(process,
+                                                         (ULONG_PTR)raw);
+  if (bound != raw)
+    KiCopyToUser((PVOID)slot_va, &bound, sizeof(bound));
+}
+
 static ULONG_PTR add_lazy_slot(PMMADDRESS_SPACE as, MI_SHADOW_MODULE *mod,
                                MI_SHADOW_LAZY_DLL *dll, ULONG_PTR iat_va,
                                PCSTR sym_name, USHORT ordinal,
-                               BOOLEAN by_ordinal, BOOLEAN wow64)
+                               BOOLEAN by_ordinal, BOOLEAN wow64,
+                               UCHAR start_arg_index, ULONG_PTR resolved_target)
 {
   if (as->ShadowThunkNext >= as->ShadowThunkCap)
     return 0;
@@ -1968,12 +2035,14 @@ static ULONG_PTR add_lazy_slot(PMMADDRESS_SPACE as, MI_SHADOW_MODULE *mod,
   MI_SHADOW_LAZY_SLOT *s = &mod->LazySlots[mod->LazySlotCount++];
   s->ThunkVa = thunk;
   s->IatVa = iat_va;
+  s->ResolvedTarget = resolved_target;
   s->Dll = dll;
   s->SymName = copy;
   s->Ordinal = ordinal;
+  s->StartArgIndex = start_arg_index;
   s->ByOrdinal = by_ordinal;
   s->IsWow64 = wow64;
-  s->Resolved = FALSE;
+  s->Resolved = resolved_target != 0;
   return thunk;
 }
 
@@ -2062,17 +2131,25 @@ static BOOLEAN snap_backing_imports(PEPROCESS process, MI_SHADOW_MODULE *mod)
           return FALSE;
       }
 
+      UCHAR start_arg = by_ord ? 0 : thread_start_arg_index(sym);
       ULONG_PTR target = 0;
       if (loaded) {
         char missing_fwd[64] = {};
         target = resolve_user_export_depth(
           process, dep_base, dep_actual, by_ord ? nullptr : sym, ord, by_ord,
           wow64, 0, missing_fwd, sizeof(missing_fwd));
-        if (!target && missing_fwd[0]) {
+        if (start_arg) {
+          MI_SHADOW_LAZY_DLL *fd = get_lazy_dll(mod, dep_actual);
+          if (fd) {
+            target = add_lazy_slot(as, mod, fd, iat_va, sym, ord, FALSE, wow64,
+                                   start_arg, target);
+          }
+        }
+        else if (!target && missing_fwd[0]) {
           MI_SHADOW_LAZY_DLL *fd = get_lazy_dll(mod, dep_actual);
           if (fd) {
             target = add_lazy_slot(as, mod, fd, iat_va, by_ord ? nullptr : sym,
-                                   ord, by_ord, wow64);
+                                   ord, by_ord, wow64, 0, 0);
           }
         }
         if (!target)
@@ -2080,7 +2157,8 @@ static BOOLEAN snap_backing_imports(PEPROCESS process, MI_SHADOW_MODULE *mod)
       }
       else if (lazy_dll) {
         target = add_lazy_slot(as, mod, lazy_dll, iat_va,
-                               by_ord ? nullptr : sym, ord, by_ord, wow64);
+                               by_ord ? nullptr : sym, ord, by_ord, wow64,
+                               start_arg, 0);
         if (!target)
           target = notimpl;
       }
@@ -2295,6 +2373,15 @@ static BOOLEAN handle_lazy_thunk(PEPROCESS process, PKTRAP_FRAME frame,
   BOOLEAN wow64 = hit->IsWow64;
   ULONG_PTR notimpl = stub_va_of(
     as, wow64 ? STUB_OFF_X86_RET_NOTIMPL : STUB_OFF_X64_RET_NOTIMPL);
+  if (hit->StartArgIndex && hit->ResolvedTarget) {
+    bind_thread_start_arg(process, frame, hit->StartArgIndex, wow64);
+    MI_SHADOW_MODULE *target_mod =
+      find_backing_owner(as, hit->ResolvedTarget);
+    if (!target_mod || !try_register_backing_pdata(process, frame, target_mod,
+                                                   hit->ResolvedTarget))
+      frame->Rip = hit->ResolvedTarget;
+    return TRUE;
+  }
   ULONG_PTR dep_base = 0;
   char dep_res[96] = {};
   if (!find_user_peb_module(process, hit->Dll->DllName, nullptr, wow64,
@@ -2305,7 +2392,10 @@ static BOOLEAN handle_lazy_thunk(PEPROCESS process, PKTRAP_FRAME frame,
       if (setup_ldr_trampoline(process, frame, load_name, wow64))
         return TRUE;
     }
-    write_user_iat_slot(process, hit->IatVa, notimpl, wow64);
+    if (!hit->StartArgIndex)
+      write_user_iat_slot(process, hit->IatVa, notimpl, wow64);
+    else
+      hit->ResolvedTarget = notimpl;
     hit->Resolved = TRUE;
     frame->Rip = notimpl;
     return TRUE;
@@ -2334,11 +2424,16 @@ static BOOLEAN handle_lazy_thunk(PEPROCESS process, PKTRAP_FRAME frame,
     }
     if (!tgt)
       tgt = notimpl;
-    write_user_iat_slot(process, s->IatVa, tgt, s->IsWow64);
+    if (s->StartArgIndex)
+      s->ResolvedTarget = tgt;
+    else
+      write_user_iat_slot(process, s->IatVa, tgt, s->IsWow64);
     s->Resolved = TRUE;
     if (s == hit)
       hit_target = tgt;
   }
+  if (hit->StartArgIndex)
+    bind_thread_start_arg(process, frame, hit->StartArgIndex, wow64);
   ULONG_PTR final_target = hit_target ? hit_target : notimpl;
   MI_SHADOW_MODULE *target_mod = find_backing_owner(as, final_target);
   if (!target_mod ||
@@ -2363,6 +2458,8 @@ static void free_shadow_module_data(MI_SHADOW_MODULE *mod)
     mod->LazyDlls = d->Next;
     ExFreePool(d);
   }
+  if (mod->DynBinds)
+    ExFreePool(mod->DynBinds);
   ExFreePool(mod);
 }
 
@@ -2413,6 +2510,8 @@ static void insert_meta_entries(PMMADDRESS_SPACE as, MI_SHADOW_MODULE *mod,
       shadow_table_insert(as, src, dst);
   }
 }
+
+static void bind_backing_code_relocs(PEPROCESS process, MI_SHADOW_MODULE *mod);
 
 static MI_SHADOW_MODULE *ensure_shadow_module(PEPROCESS process,
                                               ULONG_PTR genuine_base,
@@ -2515,6 +2614,8 @@ static MI_SHADOW_MODULE *ensure_shadow_module(PEPROCESS process,
   MiLockAddressSpace(as);
   insert_meta_entries(as, mod, meta);
   MiUnlockAddressSpace(as);
+  if (!meta->IsExe && !mod->IsWow64)
+    bind_backing_code_relocs(process, mod);
   shadow_lock_release(as);
   return mod;
 }
@@ -3199,6 +3300,12 @@ static ULONG_PTR map_module_backing_to_genuine(const MI_SHADOW_MODULE *m,
     ? m->BackingEnd - m->BackingBase
     : 0;
   ULONG brva = (ULONG)(va - m->BackingBase);
+  if (m->DynBinds && m->DynBindCount) {
+    for (ULONG i = 0; i < m->DynBindCount; i++) {
+      if (m->DynBinds[i].BackingRva == brva)
+        return gbase + m->DynBinds[i].GenRva;
+    }
+  }
   MI_SHADOW_META *meta =
     m->GenuineSection ? m->GenuineSection->ShadowMeta : nullptr;
 
@@ -3395,6 +3502,345 @@ ULONG_PTR MiUserShadowGenuineToBacking(PEPROCESS process, ULONG_PTR va)
   return res;
 }
 
+static BOOLEAN pe_is_export_rva(const UCHAR *file, ULONG64 size,
+                                const IMAGE_NT_HEADERS64 *nt, ULONG rva)
+{
+  IMAGE_DATA_DIRECTORY edir = pe_data_dir(nt, IMAGE_DIRECTORY_ENTRY_EXPORT);
+  if (!edir.VirtualAddress || edir.Size < sizeof(SHADOW_EXPORT_DIR))
+    return FALSE;
+  SHADOW_EXPORT_DIR exp = {};
+  if (!pe_read(file, size, nt, edir.VirtualAddress, &exp, sizeof(exp)) ||
+      !exp.AddressOfFunctions || exp.NumberOfFunctions > 16384u)
+    return FALSE;
+  for (ULONG i = 0; i < exp.NumberOfFunctions; i++) {
+    ULONG fn_rva = 0;
+    if (!pe_read(file, size, nt, exp.AddressOfFunctions + i * 4u, &fn_rva,
+                 sizeof(fn_rva)))
+      return FALSE;
+    if (fn_rva == rva)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static BOOLEAN pe_is_primary_pdata_begin(const UCHAR *file, ULONG64 size,
+                                         const IMAGE_NT_HEADERS64 *nt,
+                                         ULONG rva)
+{
+  IMAGE_DATA_DIRECTORY exc = pe_data_dir(nt, IMAGE_DIRECTORY_ENTRY_EXCEPTION);
+  if (!exc.VirtualAddress || exc.Size < 12u)
+    return FALSE;
+  for (ULONG off = 0; off + 12u <= exc.Size; off += 12u) {
+    ULONG rf[3];
+    if (!pe_read(file, size, nt, exc.VirtualAddress + off, rf, sizeof(rf)))
+      break;
+    if (rf[0] == rva)
+      return rf[0] < rf[1] && (rf[2] & 1u) == 0;
+  }
+  return FALSE;
+}
+
+static BOOLEAN meta_uses_gen_rva(const MI_SHADOW_META *meta, ULONG rva)
+{
+  if (!meta)
+    return FALSE;
+  if (rva == meta->GenEntryRva)
+    return TRUE;
+  for (ULONG i = 0; i < meta->Count; i++) {
+    if (meta->Entries[i].GenRva == rva)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static BOOLEAN mod_uses_dyn_gen_rva(const MI_SHADOW_MODULE *mod, ULONG rva)
+{
+  for (ULONG i = 0; i < mod->DynBindCount; i++) {
+    if (mod->DynBinds[i].GenRva == rva)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static BOOLEAN pick_genuine_slot_for_binding(PMMADDRESS_SPACE as,
+                                             MI_SHADOW_MODULE *mod,
+                                             ULONG *gen_rva_out)
+{
+  PSECTION gen_sec = mod->GenuineSection;
+  const MI_SHADOW_META *meta = gen_sec ? gen_sec->ShadowMeta : nullptr;
+  if (!gen_sec || !gen_sec->SourcePa || !gen_sec->SourceSize || !meta)
+    return FALSE;
+
+  const UCHAR *file = HalPhysmap(gen_sec->SourcePa);
+  ULONG64 size = gen_sec->SourceSize;
+  if (size < sizeof(IMAGE_DOS_HEADER))
+    return FALSE;
+  LONG lfanew = ((const IMAGE_DOS_HEADER *)file)->e_lfanew;
+  if (lfanew < 0 || (ULONG64)lfanew + sizeof(IMAGE_NT_HEADERS32) > size)
+    return FALSE;
+  const IMAGE_NT_HEADERS64 *nt = (const void *)(file + lfanew);
+
+  if (!mod->IsWow64) {
+    IMAGE_DATA_DIRECTORY exc = pe_data_dir(nt, IMAGE_DIRECTORY_ENTRY_EXCEPTION);
+    if (exc.VirtualAddress && exc.Size >= 12u) {
+      while (mod->GenPdataCursor + 12u <= exc.Size) {
+        ULONG off = mod->GenPdataCursor;
+        mod->GenPdataCursor += 12u;
+        ULONG rf[3];
+        if (!pe_read(file, size, nt, exc.VirtualAddress + off, rf, sizeof(rf)))
+          break;
+        ULONG rva = rf[0];
+        if (rva >= rf[1] || (rf[2] & 1u) != 0)
+          continue;
+        if (!pe_rva_is_exec(nt, rva))
+          continue;
+        if (meta_uses_gen_rva(meta, rva) || mod_uses_dyn_gen_rva(mod, rva) ||
+            pe_is_export_rva(file, size, nt, rva))
+          continue;
+        MiLockAddressSpace(as);
+        ULONG_PTR existing =
+          shadow_table_lookup(as->ShadowTable, mod->GenuineBase + rva);
+        MiUnlockAddressSpace(as);
+        if (existing)
+          continue;
+        *gen_rva_out = rva;
+        return TRUE;
+      }
+    }
+  }
+
+  ULONG end = meta->GenCodeStart + meta->GenCodeSize;
+  if (mod->GenCodeCursor < meta->GenCodeStart)
+    mod->GenCodeCursor = meta->GenCodeStart;
+  while (mod->GenCodeCursor < end) {
+    ULONG rva = mod->GenCodeCursor;
+    mod->GenCodeCursor += 16u;
+    if (meta_uses_gen_rva(meta, rva) || mod_uses_dyn_gen_rva(mod, rva) ||
+        pe_is_export_rva(file, size, nt, rva))
+      continue;
+    MiLockAddressSpace(as);
+    ULONG_PTR existing =
+      shadow_table_lookup(as->ShadowTable, mod->GenuineBase + rva);
+    MiUnlockAddressSpace(as);
+    if (existing)
+      continue;
+    *gen_rva_out = rva;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static ULONG_PTR bind_backing_target_locked(PEPROCESS process,
+                                            MI_SHADOW_MODULE *mod,
+                                            ULONG_PTR va)
+{
+  PMMADDRESS_SPACE as = &process->AddressSpace;
+  ULONG brva = (ULONG)(va - mod->BackingBase);
+  for (ULONG i = 0; i < mod->DynBindCount; i++) {
+    if (mod->DynBinds[i].BackingRva == brva)
+      return mod->GenuineBase + mod->DynBinds[i].GenRva;
+  }
+
+  PSECTION gen_sec = mod->GenuineSection;
+  const MI_SHADOW_META *meta = gen_sec ? gen_sec->ShadowMeta : nullptr;
+  if (meta && meta->Entries && gen_sec->SourcePa &&
+      gen_sec->SourceSize >= sizeof(IMAGE_DOS_HEADER)) {
+    const UCHAR *file = HalPhysmap(gen_sec->SourcePa);
+    ULONG64 size = gen_sec->SourceSize;
+    LONG lfanew = ((const IMAGE_DOS_HEADER *)file)->e_lfanew;
+    const IMAGE_NT_HEADERS64 *nt =
+      (lfanew >= 0 && (ULONG64)lfanew + sizeof(IMAGE_NT_HEADERS32) <= size)
+        ? (const void *)(file + lfanew)
+        : nullptr;
+    for (ULONG i = 0; i < meta->Count; i++) {
+      const MI_SHADOW_MAP_ENTRY *e = &meta->Entries[i];
+      if (e->Kind == MI_SHADOW_KIND_BACKING && e->BackingRva == brva) {
+        if (mod->IsWow64 || !nt ||
+            pe_is_primary_pdata_begin(file, size, nt, e->GenRva)) {
+          return mod->GenuineBase + e->GenRva;
+        }
+      }
+    }
+  }
+
+  ULONG gen_rva = 0;
+  if (!pick_genuine_slot_for_binding(as, mod, &gen_rva))
+    return va;
+
+  MI_SHADOW_DYN_BIND *new_arr = nullptr;
+  ULONG new_cap = mod->DynBindCap;
+  if (mod->DynBindCount == mod->DynBindCap) {
+    new_cap = mod->DynBindCap ? mod->DynBindCap * 2u : 32u;
+    new_arr = ExAllocatePool2(
+      POOL_FLAG_NON_PAGED, (SIZE_T)new_cap * sizeof(*new_arr), SHADOW_TAG);
+    if (!new_arr)
+      return va;
+  }
+
+  ULONG_PTR gen_va = mod->GenuineBase + gen_rva;
+  MiLockAddressSpace(as);
+  if (new_arr) {
+    if (mod->DynBinds) {
+      memcpy(new_arr, mod->DynBinds,
+             (SIZE_T)mod->DynBindCount * sizeof(*new_arr));
+      ExFreePool(mod->DynBinds);
+    }
+    mod->DynBinds = new_arr;
+    mod->DynBindCap = new_cap;
+  }
+  mod->DynBinds[mod->DynBindCount].GenRva = gen_rva;
+  mod->DynBinds[mod->DynBindCount].BackingRva = brva;
+  mod->DynBindCount++;
+  BOOLEAN ok = shadow_table_insert(as, gen_va, va);
+  if (!ok)
+    mod->DynBindCount--;
+  MiUnlockAddressSpace(as);
+  return ok ? gen_va : va;
+}
+
+static BOOLEAN rva_in_data_dir(ULONG rva, IMAGE_DATA_DIRECTORY dir)
+{
+  return dir.VirtualAddress && dir.Size && rva >= dir.VirtualAddress &&
+         rva - dir.VirtualAddress < dir.Size;
+}
+
+static BOOLEAN pe_rva_is_data_sec(const IMAGE_NT_HEADERS64 *nt, ULONG rva)
+{
+  const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+  for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+    ULONG vsize = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize
+                                          : sec[i].SizeOfRawData;
+    if (rva >= sec[i].VirtualAddress && rva - sec[i].VirtualAddress < vsize) {
+      return (sec[i].Characteristics &
+              (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_DISCARDABLE)) == 0;
+    }
+  }
+  return FALSE;
+}
+
+static void bind_backing_code_relocs(PEPROCESS process, MI_SHADOW_MODULE *mod)
+{
+  PSECTION gen_sec = mod->GenuineSection;
+  PSECTION backing_sec = gen_sec ? gen_sec->ShadowBacking : nullptr;
+  if (!backing_sec || !backing_sec->SourcePa ||
+      backing_sec->SourceSize < sizeof(IMAGE_DOS_HEADER))
+    return;
+
+  const UCHAR *file = HalPhysmap(backing_sec->SourcePa);
+  ULONG64 size = backing_sec->SourceSize;
+  LONG lfanew = ((const IMAGE_DOS_HEADER *)file)->e_lfanew;
+  if (lfanew < 0 || (ULONG64)lfanew + sizeof(IMAGE_NT_HEADERS64) > size)
+    return;
+  const IMAGE_NT_HEADERS64 *nt = (const void *)(file + lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE ||
+      nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    return;
+
+  IMAGE_DATA_DIRECTORY rel = pe_data_dir(nt, IMAGE_DIRECTORY_ENTRY_BASERELOC);
+  if (!rel.VirtualAddress || rel.Size < 8u)
+    return;
+
+  IMAGE_DATA_DIRECTORY d_iat = pe_data_dir(nt, IMAGE_DIRECTORY_ENTRY_IAT);
+  IMAGE_DATA_DIRECTORY d_imp = pe_data_dir(nt, IMAGE_DIRECTORY_ENTRY_IMPORT);
+  IMAGE_DATA_DIRECTORY d_tls = pe_data_dir(nt, IMAGE_DIRECTORY_ENTRY_TLS);
+  IMAGE_DATA_DIRECTORY d_cfg = pe_data_dir(nt, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG);
+  IMAGE_DATA_DIRECTORY d_exc = pe_data_dir(nt, IMAGE_DIRECTORY_ENTRY_EXCEPTION);
+  IMAGE_DATA_DIRECTORY d_rsrc = pe_data_dir(nt, IMAGE_DIRECTORY_ENTRY_RESOURCE);
+
+  ULONG_PTR cur_page = 0;
+  ULONG cur_old_prot = 0;
+  BOOLEAN cur_unprot = FALSE;
+
+  ULONG pos = 0;
+  while (pos + 8u <= rel.Size) {
+    ULONG hdr[2];
+    if (!pe_read(file, size, nt, rel.VirtualAddress + pos, hdr, sizeof(hdr)))
+      break;
+    ULONG page_rva = hdr[0];
+    ULONG bsz = hdr[1];
+    if (bsz < 8u || pos + bsz > rel.Size)
+      break;
+    ULONG count = (bsz - 8u) / 2u;
+    for (ULONG i = 0; i < count; i++) {
+      USHORT entry = 0;
+      if (!pe_read(file, size, nt, rel.VirtualAddress + pos + 8u + i * 2u,
+                   &entry, sizeof(entry)))
+        break;
+      if ((entry >> 12) != 10u)
+        continue;
+      ULONG loc_rva = page_rva + (entry & 0xFFFu);
+      if (loc_rva + 8u > mod->BackingEnd - mod->BackingBase)
+        continue;
+      if (!pe_rva_is_data_sec(nt, loc_rva))
+        continue;
+      if (rva_in_data_dir(loc_rva, d_iat) || rva_in_data_dir(loc_rva, d_imp) ||
+          rva_in_data_dir(loc_rva, d_tls) || rva_in_data_dir(loc_rva, d_cfg) ||
+          rva_in_data_dir(loc_rva, d_exc) || rva_in_data_dir(loc_rva, d_rsrc) ||
+          rva_in_data_dir(loc_rva, rel))
+        continue;
+
+      ULONG_PTR loc_va = mod->BackingBase + loc_rva;
+      ULONG64 val = 0;
+      if (!NT_SUCCESS(KiCopyFromUser(&val, (PVOID)loc_va, sizeof(val))))
+        continue;
+      if (val < mod->BackingBase || val >= mod->BackingEnd)
+        continue;
+      ULONG trva = (ULONG)(val - mod->BackingBase);
+      if (!pe_rva_is_exec(nt, trva))
+        continue;
+
+      ULONG64 gen_va = (ULONG64)bind_backing_target_locked(process, mod,
+                                                           (ULONG_PTR)val);
+      if (gen_va == val)
+        continue;
+
+      ULONG_PTR page = loc_va & ~(ULONG_PTR)(PAGE_SIZE - 1);
+      if (NT_SUCCESS(KiCopyToUser((PVOID)loc_va, &gen_va, sizeof(gen_va))))
+        continue;
+      if (cur_unprot && cur_page != page) {
+        PVOID pb = (PVOID)cur_page;
+        SIZE_T psz = PAGE_SIZE;
+        ULONG dummy = 0;
+        MiProtectVirtual(process, &pb, &psz, cur_old_prot, &dummy);
+        cur_unprot = FALSE;
+      }
+      if (!cur_unprot) {
+        PVOID pb = (PVOID)page;
+        SIZE_T psz = PAGE_SIZE;
+        if (!NT_SUCCESS(
+              MiProtectVirtual(process, &pb, &psz, PAGE_READWRITE, &cur_old_prot)))
+          continue;
+        cur_page = page;
+        cur_unprot = TRUE;
+      }
+      KiCopyToUser((PVOID)loc_va, &gen_va, sizeof(gen_va));
+    }
+    pos += bsz;
+  }
+
+  if (cur_unprot) {
+    PVOID pb = (PVOID)cur_page;
+    SIZE_T psz = PAGE_SIZE;
+    ULONG dummy = 0;
+    MiProtectVirtual(process, &pb, &psz, cur_old_prot, &dummy);
+  }
+}
+
+ULONG_PTR MiUserShadowBindBackingTarget(PEPROCESS process, ULONG_PTR va)
+{
+  if (!process || process->SystemProcess || !va || va > MIME_USER_ADDRESS_LIMIT)
+    return va;
+  PMMADDRESS_SPACE as = &process->AddressSpace;
+  if (!as->Root || !as->ShadowModules)
+    return va;
+
+  shadow_lock_acquire(as);
+  MI_SHADOW_MODULE *mod = find_backing_owner(as, va);
+  ULONG_PTR res = mod ? bind_backing_target_locked(process, mod, va) : va;
+  shadow_lock_release(as);
+  return res;
+}
+
 BOOLEAN MiUserShadowInstrumentR10Fast(PEPROCESS process, ULONG64 rip,
                                       ULONG64 *r10_out)
 {
@@ -3516,6 +3962,12 @@ ULONG_PTR MiUserShadowBackingToGenuine(PEPROCESS process, ULONG_PTR va)
 }
 
 ULONG_PTR MiUserShadowGenuineToBacking(PEPROCESS process, ULONG_PTR va)
+{
+  (void)process;
+  return va;
+}
+
+ULONG_PTR MiUserShadowBindBackingTarget(PEPROCESS process, ULONG_PTR va)
 {
   (void)process;
   return va;

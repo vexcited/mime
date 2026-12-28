@@ -781,6 +781,7 @@ static NTSTATUS prepare_user_thread(PEPROCESS process, PVOID start,
     PVOID stack_limit = (PVOID)committed;
     thread->NativeStackAllocation = native_stack;
     thread->NativeStackSize = native_stack ? native_size : 0;
+    start = (PVOID)MiUserShadowBindBackingTarget(process, (ULONG_PTR)start);
     thread->StartAddress =
       (PVOID)MiUserShadowBackingToGenuine(process, (ULONG_PTR)user_start);
     thread->Win32StartAddress =
@@ -1334,6 +1335,8 @@ NTSTATUS NTAPI NtCreateThread(PHANDLE handle, ACCESS_MASK access,
   }
 
 #ifdef __x86_64__
+  ctx.Rip = (ULONG64)MiUserShadowBindBackingTarget(process, (ULONG_PTR)ctx.Rip);
+  ctx.Rcx = (ULONG64)MiUserShadowBindBackingTarget(process, (ULONG_PTR)ctx.Rcx);
   PVOID start = (PVOID)(ULONG_PTR)ctx.Rip;
   PVOID param = (PVOID)(ULONG_PTR)ctx.Rcx;
 #else
