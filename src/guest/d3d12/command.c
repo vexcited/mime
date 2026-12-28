@@ -550,6 +550,7 @@ static void set_root_signature(D12CommandList *list, BOOL compute, ID3D12RootSig
         return;
     s->root = root;
     memset(s->push, 0, sizeof(s->push));
+    s->push_lo = s->push_hi = 0;
     s->push_dirty = TRUE;
     s->sets_dirty = TRUE;
     if (list->pushed_compute == compute)
@@ -1306,7 +1307,7 @@ static BOOL prepare_draw(D12CommandList *list)
               list->so_active | p->stream_output),
             1)) {
         list->gfx_uav_dirty = TRUE;
-        if (list->graphics.push_dirty || list->pushed_compute)
+        if (list->graphics.push_dirty || list->pushed_compute != FALSE)
             push_root(list, FALSE);
         if (!p->mesh && (list->vb_dirty | list->ib_dirty))
             emit_buffers(list);
@@ -1391,7 +1392,7 @@ static BOOL prepare_dispatch(D12CommandList *list)
               list->pending_clear_count | list->heaps_dirty |
               list->compute.sets_dirty),
             1)) {
-        if (list->compute.push_dirty || !list->pushed_compute)
+        if (list->compute.push_dirty || list->pushed_compute != TRUE)
             push_root(list, TRUE);
         return TRUE;
     }

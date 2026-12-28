@@ -854,20 +854,50 @@ HRESULT D12CreateRootSignature(D12Device *device, const void *blob, SIZE_T size,
     root->param_count = d.param_count;
 
     /*
-     * each parameter's place in the push constants: a table's heap index, the constants or a buffer address. a local
-     * root signature's live in the shader record instead, with tables and addresses 8 bytes aligned.
+     * each parameter's place in the push constants: a table's heap index, the constants or a buffer address. global
+     * root descriptors come first so pushAddressOffset is always 8 bytes aligned without padding past 256 bytes. a
+     * local root signature's live in the shader record instead, with tables and addresses 8 bytes aligned.
      */
     BOOL local = (d.flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE) != 0;
     UINT push = 0;
+    if (!local) {
+        for (UINT i = 0; i < d.param_count; i++) {
+            D3D12_ROOT_PARAMETER_TYPE t = d.params[i].ParameterType;
+            if (t == D3D12_ROOT_PARAMETER_TYPE_CBV ||
+                t == D3D12_ROOT_PARAMETER_TYPE_SRV ||
+                t == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+                root->params[i].push_offset = push;
+                push += 8;
+            }
+        }
+        for (UINT i = 0; i < d.param_count; i++) {
+            D3D12_ROOT_PARAMETER_TYPE t = d.params[i].ParameterType;
+            if (t == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                root->params[i].push_offset = push;
+                push += 4;
+            }
+            else if (t == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+                root->params[i].push_offset = push;
+                push += 4 * d.params[i].Constants.Num32BitValues;
+            }
+        }
+    }
     for (UINT i = 0; i < d.param_count; i++) {
         const D3D12_ROOT_PARAMETER1 *p = &d.params[i];
         D12RootParam *rp = &root->params[i];
         UINT stages = visibility_stages(p->ShaderVisibility);
         UINT first = root->binding_count;
-        if (local && p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
-            push = (UINT)D12_ALIGN(push, 8);
+        UINT param_push;
+        if (local) {
+            if (p->ParameterType != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+                push = (UINT)D12_ALIGN(push, 8);
+            rp->push_offset = push;
+            param_push = push;
+        }
+        else {
+            param_push = rp->push_offset;
+        }
         rp->type = p->ParameterType;
-        rp->push_offset = push;
         switch (p->ParameterType) {
         case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
             UINT offset = 0;
@@ -881,14 +911,15 @@ HRESULT D12CreateRootSignature(D12Device *device, const void *blob, SIZE_T size,
                 b->space = r->RegisterSpace;
                 b->base = r->BaseShaderRegister;
                 b->count = r->NumDescriptors == ~0u ? ~0u : r->NumDescriptors;
-                b->push_offset = push;
+                b->push_offset = param_push;
                 b->offset = offset;
                 root->binding_stages[root->binding_count++] = stages;
                 if (r->NumDescriptors != ~0u)
                     offset += r->NumDescriptors;
             }
             rp->constants = local ? 2 : 1;
-            push += local ? 8 : 4;
+            if (local)
+                push += 8;
             break;
         }
         case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: {
@@ -898,10 +929,11 @@ HRESULT D12CreateRootSignature(D12Device *device, const void *blob, SIZE_T size,
             b->space = p->Constants.RegisterSpace;
             b->base = p->Constants.ShaderRegister;
             b->count = 1;
-            b->push_offset = push;
+            b->push_offset = param_push;
             root->binding_stages[root->binding_count++] = stages;
             rp->constants = p->Constants.Num32BitValues;
-            push += 4 * p->Constants.Num32BitValues;
+            if (local)
+                push += 4 * p->Constants.Num32BitValues;
             break;
         }
         default: {
@@ -913,10 +945,11 @@ HRESULT D12CreateRootSignature(D12Device *device, const void *blob, SIZE_T size,
             b->space = p->Descriptor.RegisterSpace;
             b->base = p->Descriptor.ShaderRegister;
             b->count = 1;
-            b->push_offset = push;
+            b->push_offset = param_push;
             root->binding_stages[root->binding_count++] = stages;
             rp->constants = 2;
-            push += 8;
+            if (local)
+                push += 8;
             break;
         }
         }
