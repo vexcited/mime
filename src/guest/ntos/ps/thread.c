@@ -12,8 +12,6 @@
  */
 #define KERNEL_STACK_RESERVE (4 * 1024 * 1024)
 #define MIME_DEFAULT_STACK_RESERVE (1024 * 1024)
-/* stack below the guard page kept for stack overflow handlers, a quarter of a small stack. */
-#define MIME_STACK_OVERFLOW_ZONE (32 * 1024)
 
 static LIST_ENTRY g_dead_threads;
 static KEVENT g_reap_event;
@@ -690,10 +688,24 @@ static NTSTATUS prepare_user_thread(PEPROCESS process, PVOID start,
         stack_commit = 0x4000;
     if (stack_commit >= stack_reserve)
         stack_reserve = (stack_commit + 0xFFFFF) & ~(SIZE_T)0xFFFFF;
+    stack_commit = ROUND_TO_PAGES(stack_commit);
     stack_reserve = (stack_reserve + 0xFFFF) & ~(SIZE_T)0xFFFF;
 
     PKPROCESS saved = KiCurrentThread()->ApcStateProcess;
     KiAttachProcess(&process->Pcb);
+
+    if (process->Peb) {
+      SIZE_T min_commit = 0;
+      if (NT_SUCCESS(KiCopyFromUser(&min_commit,
+                                    &process->Peb->MinimumStackCommit,
+                                    sizeof(min_commit))) &&
+          min_commit > stack_commit && min_commit < (SIZE_T)-0x100000) {
+        stack_commit = ROUND_TO_PAGES(min_commit);
+        if (stack_commit >= stack_reserve)
+          stack_reserve = (stack_commit + 0xFFFFF) & ~(SIZE_T)0xFFFFF;
+        stack_reserve = (stack_reserve + 0xFFFF) & ~(SIZE_T)0xFFFF;
+      }
+    }
 
     PVOID stack = nullptr, teb_va = nullptr;
     SIZE_T size = stack_reserve;
@@ -726,26 +738,27 @@ static NTSTATUS prepare_user_thread(PEPROCESS process, PVOID start,
     }
 
     /*
-     * like RtlCreateUserStack and MiCheckForUserStackOverflow: the commit is at the top with a guard page below it,
-     * and touching the guard commits it and moves the guard one page down, see MiGrowUserStack. the bottom of the
-     * reservation stays reserved, as a walk of a windows stack shows it: a guard that would reach it is a stack
-     * overflow, and the bytes below are committed then, for the exception to be dispatched on. the stack limit is
-     * the committed top.
+     * Matches Windows RtlCreateUserStack and RtlpWow64CreateUserStack.
+     * Commits the top region and places 3 guard pages on x64 or 2 on x86 below
+     * it whenever enough uncommitted space remains.
      */
-    SIZE_T zone = stack_reserve >= 4 * MIME_STACK_OVERFLOW_ZONE ? MIME_STACK_OVERFLOW_ZONE : ROUND_TO_PAGES(stack_reserve / 4);
-    ULONG_PTR stack_top = (ULONG_PTR)stack + stack_reserve, last_guard = (ULONG_PTR)stack + zone;
-    SIZE_T commit = ROUND_TO_PAGES(stack_commit);
-    if (commit > stack_top - last_guard - PAGE_SIZE)
-        commit = stack_top - last_guard - PAGE_SIZE;
+    SIZE_T guard_size = wow64 || process->Machine == IMAGE_FILE_MACHINE_I386
+                          ? 2 * PAGE_SIZE
+                          : MI_STACK_GUARD_SIZE;
+    ULONG_PTR stack_top = (ULONG_PTR)stack + stack_reserve;
+    SIZE_T commit = stack_commit;
+    if (commit > stack_reserve)
+      commit = stack_reserve;
     ULONG_PTR committed = stack_top - commit;
+    SIZE_T remaining = stack_reserve - commit;
+    SIZE_T initial_guard = remaining >= guard_size ? guard_size : 0;
     struct {
-        ULONG_PTR Start;
-        SIZE_T Size;
-        ULONG Protect;
+      ULONG_PTR Start;
+      SIZE_T Size;
+      ULONG Protect;
     } parts[] = {
-        {committed, commit, PAGE_READWRITE},
-        {committed - MI_STACK_GUARD_SIZE, committed - MI_STACK_GUARD_SIZE > last_guard ? MI_STACK_GUARD_SIZE : 0,
-         PAGE_READWRITE | PAGE_GUARD},
+      {committed, commit, PAGE_READWRITE},
+      {committed - initial_guard, initial_guard, PAGE_READWRITE | PAGE_GUARD},
     };
     for (ULONG i = 0; i < RTL_NUMBER_OF(parts) && NT_SUCCESS(status); i++) {
         PVOID at = (PVOID)parts[i].Start;
@@ -764,7 +777,7 @@ static NTSTATUS prepare_user_thread(PEPROCESS process, PVOID start,
     }
     thread->UserStackAllocation = stack;
     thread->UserStackSize = stack_reserve;
-    thread->UserStackGuard = last_guard;
+    thread->UserStackGuard = (ULONG_PTR)stack + PAGE_SIZE;
     PVOID stack_limit = (PVOID)committed;
     thread->NativeStackAllocation = native_stack;
     thread->NativeStackSize = native_stack ? native_size : 0;

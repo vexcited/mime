@@ -1798,23 +1798,61 @@ HRESULT WINAPI GetThreadDescription(HANDLE thread, PWSTR *description)
 
 BOOL WINAPI SetThreadStackGuarantee(PULONG size)
 {
-    if (!size) {
-        KbSetError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    PTEB teb = NtCurrentTeb();
-    ULONG previous = teb->GuaranteedStackBytes;
-    if (*size) {
-        ULONG_PTR stack = (ULONG_PTR)teb->NtTib.StackBase - (ULONG_PTR)teb->DeallocationStack;
-        if (*size > stack / 2) {
-            KbSetError(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        if (*size > previous)
-            teb->GuaranteedStackBytes = (*size + 0xFFF) & ~0xFFFu;
-    }
-    *size = previous;
+  if (!size) {
+    KbSetError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  PTEB teb = NtCurrentTeb();
+  ULONG requested = *size;
+  ULONG previous = teb->GuaranteedStackBytes;
+  *size = previous;
+
+  if (!requested || requested <= previous)
     return TRUE;
+
+  const SIZE_T page = 0x1000;
+  SIZE_T guard = ((SIZE_T)requested + 2 * page - 1) & ~(page - 1);
+  if (guard < requested) {
+    KbSetError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+
+  SIZE_T min_guard = sizeof(void *) == 8 ? 3 * page : 2 * page;
+  if (guard < min_guard)
+    guard = min_guard;
+
+  ULONG_PTR dealloc = (ULONG_PTR)teb->DeallocationStack;
+  ULONG_PTR limit = (ULONG_PTR)teb->NtTib.StackLimit;
+  ULONG_PTR commit_at = 0;
+  ULONG_PTR new_limit = 0;
+
+  if (limit > guard && limit - guard > dealloc) {
+    commit_at = limit - guard;
+  }
+  else {
+    volatile ULONG probe = 0;
+    ULONG_PTR sp = (ULONG_PTR)&probe & ~(page - 1);
+    if (sp <= dealloc || guard >= sp - dealloc) {
+      KbSetError(ERROR_INVALID_PARAMETER);
+      return FALSE;
+    }
+    commit_at = dealloc + page;
+    new_limit = commit_at + guard;
+  }
+
+  PVOID base = (PVOID)commit_at;
+  SIZE_T region = guard;
+  NTSTATUS status = NtAllocateVirtualMemory(
+    NtCurrentProcess(), &base, 0, &region, MEM_COMMIT,
+    PAGE_READWRITE | PAGE_GUARD);
+  if (!NT_SUCCESS(status))
+    return KbSetStatus(status);
+
+  teb->GuaranteedStackBytes = (ULONG)(region - page);
+  if (new_limit)
+    teb->NtTib.StackLimit = (PVOID)new_limit;
+  return TRUE;
 }
 
 void WINAPI GetCurrentThreadStackLimits(PULONG_PTR low, PULONG_PTR high)

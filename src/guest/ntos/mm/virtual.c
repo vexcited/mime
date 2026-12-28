@@ -2581,7 +2581,6 @@ static void guard_fault(ULONG_PTR page)
     KiCurrentThread()->FaultStatus = STATUS_GUARD_PAGE_VIOLATION;
 }
 
-#define MI_STACK_OVERFLOW_ZONE (32 * 1024)
 #define MI_TEB32_STACK_BASE_OFF 0x4
 #define MI_TEB32_STACK_LIMIT_OFF 0x8
 #define MI_TEB32_DEALLOC_STACK_OFF 0xE0C
@@ -2684,53 +2683,57 @@ static BOOLEAN handle_guard_fault(ULONG_PTR page, ULONG_PTR vad_start,
     return FALSE;
   }
 
-  SIZE_T reserve = stack_base - alloc_base;
-  SIZE_T zone;
-  if (alloc_base == (ULONG_PTR)thread->UserStackAllocation &&
-      reserve == thread->UserStackSize &&
-      thread->UserStackGuard > alloc_base) {
-    zone = thread->UserStackGuard - alloc_base;
+  /*
+   * Matches Windows MiCheckForUserStackOverflow. Minimum guard is 3 pages on
+   * x64 and 2 pages on 32-bit WOW64, or ROUND_TO_PAGES of GuaranteedStackBytes
+   * plus one page when larger. Overflow triggers once page - guard_size reaches
+   * DeallocationStack, leaving the bottom page reserved.
+   */
+  SIZE_T min_guard = is_wow32 || process->Machine == IMAGE_FILE_MACHINE_I386
+                       ? 2 * PAGE_SIZE
+                       : MI_STACK_GUARD_SIZE;
+  SIZE_T guard_size = ROUND_TO_PAGES((SIZE_T)guaranteed);
+  if (guard_size)
+    guard_size += PAGE_SIZE;
+  if (guard_size < min_guard)
+    guard_size = min_guard;
+
+  BOOLEAN overflow = page - alloc_base <= guard_size;
+  ULONG_PTR new_limit = page;
+
+  if (!overflow) {
+    PVOID at = (PVOID)(page - guard_size);
+    SIZE_T size = guard_size;
+    NTSTATUS status = MiAllocateVirtual(process, &at, &size, MEM_COMMIT,
+                                        PAGE_READWRITE | PAGE_GUARD);
+    if (!NT_SUCCESS(status)) {
+      overflow = TRUE;
+      guard_size -= PAGE_SIZE;
+      new_limit = page - guard_size;
+    }
   }
   else {
-    zone = reserve >= 4 * MI_STACK_OVERFLOW_ZONE
-             ? MI_STACK_OVERFLOW_ZONE
-             : ROUND_TO_PAGES(reserve / 4);
+    new_limit = alloc_base + PAGE_SIZE;
   }
 
-  if (guaranteed) {
-    SIZE_T gz = ROUND_TO_PAGES((SIZE_T)guaranteed) + PAGE_SIZE;
-    if (gz > zone && gz < reserve)
-      zone = gz;
-  }
-  if (zone < PAGE_SIZE)
-    zone = PAGE_SIZE;
-
-  ULONG_PTR last_guard = alloc_base + zone;
-  BOOLEAN overflow = page < last_guard + PAGE_SIZE + MI_STACK_GUARD_SIZE;
-  ULONG_PTR next =
-    overflow ? alloc_base + PAGE_SIZE : page - MI_STACK_GUARD_SIZE;
-
-  if (next < page) {
-    PVOID at = (PVOID)next;
-    SIZE_T size = page - next;
-    MiAllocateVirtual(process, &at, &size, MEM_COMMIT,
-                      overflow ? PAGE_READWRITE : PAGE_READWRITE | PAGE_GUARD);
-    if (overflow) {
-      ULONG old;
-      at = (PVOID)next;
-      size = page - next;
-      MiProtectVirtual(process, &at, &size, PAGE_READWRITE, &old);
+  if (overflow) {
+    ULONG_PTR end = new_limit + guard_size;
+    if (end < new_limit || end > stack_base)
+      end = stack_base;
+    if (new_limit < end) {
+      PVOID at = (PVOID)new_limit;
+      SIZE_T size = end - new_limit;
+      MiAllocateVirtual(process, &at, &size, MEM_COMMIT, PAGE_READWRITE);
     }
   }
 
-  ULONG_PTR low = overflow && next < page ? next : page;
   if (is_wow32) {
-    ULONG limit32 = (ULONG)low;
+    ULONG limit32 = (ULONG)new_limit;
     KiCopyToUser(teb + MIME_TEB_SIZE + MI_TEB32_STACK_LIMIT_OFF, &limit32,
                  sizeof(limit32));
   }
   else {
-    PVOID limit64 = (PVOID)low;
+    PVOID limit64 = (PVOID)new_limit;
     KiCopyToUser(&((PTEB)teb)->NtTib.StackLimit, &limit64, sizeof(limit64));
   }
 
