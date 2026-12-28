@@ -276,7 +276,8 @@ static void render(void *ref, uint8_t *out, uint32_t count)
     Stream *s = ref;
     MimeAudioHeader *h = s->hdr;
     uint64_t played = __atomic_load_n(&h->played, __ATOMIC_RELAXED);
-    uint64_t queued = __atomic_load_n(&h->written, __ATOMIC_ACQUIRE) - played;
+    uint64_t written = __atomic_load_n(&h->written, __ATOMIC_ACQUIRE);
+    uint64_t queued = written > played ? written - played : 0;
     /* the guest owns written: a value past the ring only garbles its own sound. */
     if (queued > s->frames)
         queued = s->frames;

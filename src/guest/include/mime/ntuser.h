@@ -804,6 +804,8 @@ W32KAPI BOOL NTAPI NtGdiMimeGpuGetSurface(HDC dc, MIME_GPU_SURFACE *surface);
 /* write the host's devices over the header of a stream that is not open, as a MimeAudioDeviceList. */
 #define MIME_AUDIO_OUTPUTS 4
 #define MIME_AUDIO_INPUTS 5
+#define MIME_AUDIO_SET_EVENT 6
+#define MIME_AUDIO_OPEN_LOOPBACK 7
 W32KAPI NTSTATUS NTAPI NtGdiMimeAudioCreate(PVOID *base, PULONG index);
 W32KAPI NTSTATUS NTAPI NtGdiMimeAudioControl(ULONG index, ULONG op);
 

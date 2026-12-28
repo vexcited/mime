@@ -1332,7 +1332,8 @@ MimePwStream *mime_pipewire_open(const MimePwProgram *program, bool capture, uin
         struct pw_properties *props =
             pw.properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, capture ? "Capture" : "Playback",
                               PW_KEY_MEDIA_ROLE, "Game", PW_KEY_NODE_NAME, name, PW_KEY_NODE_LATENCY, latency,
-                              target[0] ? PW_KEY_TARGET_OBJECT : nullptr, target, PW_KEY_NODE_DONT_RECONNECT, "true",
+                              PW_KEY_NODE_DONT_RECONNECT, "true",
+                              target[0] ? PW_KEY_TARGET_OBJECT : nullptr, target,
                               nullptr);
         s->stream = props ? pw.stream_new(s->client->core, name, props) : nullptr;
         ok = s->stream != nullptr;

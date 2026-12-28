@@ -18,6 +18,9 @@
 #define MAX_BUFFER (REFERENCE_TIME)20000000
 
 #define MAX_SESSION_EVENTS 8
+#ifndef AUDCLNT_E_INVALID_DEVICE_PERIOD
+#define AUDCLNT_E_INVALID_DEVICE_PERIOD ((HRESULT)0x88890020)
+#endif
 
 typedef struct CLIENT {
     const IAudioClient3Vtbl *client;
@@ -32,18 +35,16 @@ typedef struct CLIENT {
     BOOL initialized, started;
     DWORD flags;
     WAVEFORMATEXTENSIBLE format;
-    UINT32 rate, channels, frame_bytes, buffer_frames, ring_frames;
+    UINT32 rate, channels, frame_bytes, buffer_frames, ring_frames, period_frames;
     ULONG slot;
     MimeAudioHeader *hdr;
     BYTE *ring;
-    HANDLE event, thread;
-    volatile LONG quit;
+    HANDLE event;
     UINT32 pending; /* frames handed out by GetBuffer. */
     BYTE *scratch;
     BOOL bounced;
     BOOL capture;
     BOOL loopback;
-    MimeAudioHeader lb_hdr;
     LARGE_INTEGER lb_qpc_start;
     LARGE_INTEGER lb_qpc_freq;
     UINT64 lb_base;
@@ -126,18 +127,22 @@ static void loopback_advance(CLIENT *c)
   UINT64 elapsed_frames =
     (UINT64)((double)delta * (double)c->rate / (double)c->lb_qpc_freq.QuadPart);
   UINT64 target = c->lb_base + elapsed_frames;
-  UINT64 played = __atomic_load_n(&c->lb_hdr.played, __ATOMIC_ACQUIRE);
+  UINT64 played = __atomic_load_n(&c->hdr->played, __ATOMIC_ACQUIRE);
   if (target > played + c->ring_frames) {
-    c->lb_hdr.underruns++;
+    c->hdr->underruns++;
     target = played + c->ring_frames;
   }
-  __atomic_store_n(&c->lb_hdr.written, target, __ATOMIC_RELEASE);
+  __atomic_store_n(&c->hdr->written, target, __ATOMIC_RELEASE);
 }
 
 static UINT32 padding(CLIENT *c)
 {
     loopback_advance(c);
-    UINT64 queued = c->hdr->written - __atomic_load_n(&c->hdr->played, __ATOMIC_ACQUIRE);
+    UINT64 written = __atomic_load_n(&c->hdr->written, __ATOMIC_ACQUIRE);
+    UINT64 played = __atomic_load_n(&c->hdr->played, __ATOMIC_ACQUIRE);
+    if (written <= played)
+        return 0;
+    UINT64 queued = written - played;
     return queued > c->buffer_frames ? c->buffer_frames : (UINT32)queued;
 }
 
@@ -156,31 +161,8 @@ static void apply_volume(CLIENT *c)
     __atomic_store_n(&c->hdr->volume, (UINT32)(level * 65536.0f + 0.5f), __ATOMIC_RELAXED);
 }
 
-/* the periods are kept by the multimedia time api set that kernel32 hosts. */
-static void period(const char *name)
-{
-    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-    UINT(WINAPI * function)(UINT) = kernel32 ? (UINT(WINAPI *)(UINT))GetProcAddress(kernel32, name) : nullptr;
-    if (function)
-        function(1);
-}
-
-/* a period is 10 ms, which a process that never asked for a finer clock would get every 15.6 ms. */
-static DWORD WINAPI event_thread(void *arg)
-{
-    CLIENT *c = arg;
-    period("timeBeginPeriod");
-    while (!c->quit) {
-        Sleep((DWORD)(PERIOD / 10000));
-        if (c->started && c->event)
-            SetEvent(c->event);
-    }
-    period("timeEndPeriod");
-    return 0;
-}
-
 static HRESULT initialize(CLIENT *c, AUDCLNT_SHAREMODE mode, DWORD flags, REFERENCE_TIME duration,
-                          const WAVEFORMATEX *format)
+                          UINT32 shared_period, const WAVEFORMATEX *format)
 {
     FORMAT f;
     if (!format)
@@ -202,32 +184,53 @@ static HRESULT initialize(CLIENT *c, AUDCLNT_SHAREMODE mode, DWORD flags, REFERE
     }
     UINT32 frame_bytes = f.channels * f.bits / 8;
     UINT32 ring_frames = (MIME_AUDIO_STREAM_SIZE - MIME_AUDIO_HEADER_SIZE) / frame_bytes;
-    if (duration < MIN_BUFFER)
-        duration = MIN_BUFFER;
-    if (duration > MAX_BUFFER)
-        duration = MAX_BUFFER;
-    UINT64 frames = (UINT64)duration * f.rate / 10000000;
+    UINT32 default_period = (UINT32)((UINT64)f.rate * PERIOD / 10000000);
+    if (!default_period)
+        default_period = 1;
+    UINT32 period_frames = shared_period ? shared_period : default_period;
+    UINT64 frames;
+    if (shared_period) {
+        frames = (UINT64)shared_period * 2u;
+        if (frames < shared_period)
+            frames = shared_period;
+    } else {
+        if (duration < MIN_BUFFER)
+            duration = MIN_BUFFER;
+        if (duration > MAX_BUFFER)
+            duration = MAX_BUFFER;
+        frames = (UINT64)duration * f.rate / 10000000;
+    }
     if (frames > ring_frames)
         frames = ring_frames;
 
     if (flags & AUDCLNT_STREAMFLAGS_LOOPBACK) {
-        BYTE *lb_ring = HeapAlloc(heap(), HEAP_ZERO_MEMORY,
-                                  (SIZE_T)ring_frames * frame_bytes);
-        if (!lb_ring) {
+        PVOID base;
+        ULONG slot;
+        NTSTATUS status = NtGdiMimeAudioCreate(&base, &slot);
+        if (NT_SUCCESS(status)) {
+            MimeAudioHeader *h = base;
+            h->rate = f.rate;
+            h->channels = f.channels;
+            h->bits = f.bits;
+            h->is_float = f.is_float;
+            h->frames = ring_frames;
+            h->volume = 65536;
+            h->capture = 1;
+            status = NtGdiMimeAudioControl(slot, MIME_AUDIO_OPEN_LOOPBACK);
+            if (!NT_SUCCESS(status))
+                NtGdiMimeAudioControl(slot, MIME_AUDIO_CLOSE);
+            else {
+                c->slot = slot;
+                c->hdr = h;
+                c->ring = (BYTE *)base + MIME_AUDIO_HEADER_SIZE;
+                memset(c->ring, 0, (SIZE_T)ring_frames * frame_bytes);
+            }
+        }
+        if (!NT_SUCCESS(status)) {
             ReleaseSRWLockExclusive(&c->lock);
             return E_OUTOFMEMORY;
         }
-        memset(&c->lb_hdr, 0, sizeof(c->lb_hdr));
-        c->lb_hdr.rate = f.rate;
-        c->lb_hdr.channels = f.channels;
-        c->lb_hdr.bits = f.bits;
-        c->lb_hdr.is_float = f.is_float;
-        c->lb_hdr.frames = ring_frames;
-        c->lb_hdr.volume = 65536;
-        c->lb_hdr.capture = 1;
         QueryPerformanceFrequency(&c->lb_qpc_freq);
-        c->hdr = &c->lb_hdr;
-        c->ring = lb_ring;
         c->loopback = TRUE;
         c->flags = flags;
         c->rate = f.rate;
@@ -235,6 +238,7 @@ static HRESULT initialize(CLIENT *c, AUDCLNT_SHAREMODE mode, DWORD flags, REFERE
         c->frame_bytes = frame_bytes;
         c->ring_frames = ring_frames;
         c->buffer_frames = (UINT32)frames;
+        c->period_frames = period_frames;
         memcpy(&c->format, format,
                format->wFormatTag == WAVE_FORMAT_EXTENSIBLE
                  ? sizeof(WAVEFORMATEXTENSIBLE)
@@ -283,6 +287,7 @@ static HRESULT initialize(CLIENT *c, AUDCLNT_SHAREMODE mode, DWORD flags, REFERE
     c->frame_bytes = frame_bytes;
     c->ring_frames = ring_frames;
     c->buffer_frames = (UINT32)frames;
+    c->period_frames = period_frames;
     memcpy(&c->format, format, format->wFormatTag == WAVE_FORMAT_EXTENSIBLE ? sizeof(WAVEFORMATEXTENSIBLE) : sizeof(WAVEFORMATEX));
     c->initialized = TRUE;
     ReleaseSRWLockExclusive(&c->lock);
@@ -304,17 +309,8 @@ static ULONG STDMETHODCALLTYPE client_release(void *This)
     LONG refs = InterlockedDecrement(&c->refs);
     if (refs)
         return (ULONG)refs;
-    if (c->thread) {
-        c->quit = 1;
-        WaitForSingleObject(c->thread, INFINITE);
-        CloseHandle(c->thread);
-    }
-    if (c->initialized) {
-        if (c->loopback)
-            HeapFree(heap(), 0, c->ring);
-        else
-            NtGdiMimeAudioControl(c->slot, MIME_AUDIO_CLOSE);
-    }
+    if (c->initialized)
+        NtGdiMimeAudioControl(c->slot, MIME_AUDIO_CLOSE);
     if (c->scratch)
         HeapFree(heap(), 0, c->scratch);
     if (c->display_name)
@@ -330,7 +326,7 @@ static HRESULT STDMETHODCALLTYPE client_initialize(void *This, AUDCLNT_SHAREMODE
                                                    const WAVEFORMATEX *format, LPCGUID session)
 {
     CLIENT *c = FROM(client, This);
-    HRESULT hr = initialize(c, mode, flags, duration, format);
+    HRESULT hr = initialize(c, mode, flags, duration, 0, format);
     if (SUCCEEDED(hr) && session)
         c->grouping = *session;
     return hr;
@@ -421,15 +417,15 @@ static HRESULT STDMETHODCALLTYPE client_start(void *This)
         hr = AUDCLNT_E_EVENTHANDLE_NOT_SET;
     else if (c->loopback) {
         QueryPerformanceCounter(&c->lb_qpc_start);
-        c->lb_base = __atomic_load_n(&c->lb_hdr.written, __ATOMIC_ACQUIRE);
+        c->lb_base = __atomic_load_n(&c->hdr->written, __ATOMIC_ACQUIRE);
+        if (!NT_SUCCESS(NtGdiMimeAudioControl(c->slot, MIME_AUDIO_START)))
+            hr = AUDCLNT_E_DEVICE_INVALIDATED;
     }
     else if (lost(c) || !NT_SUCCESS(NtGdiMimeAudioControl(c->slot, MIME_AUDIO_START)))
         hr = AUDCLNT_E_DEVICE_INVALIDATED;
     if (SUCCEEDED(hr)) {
         c->started = TRUE;
-        if (c->event && !c->thread)
-            c->thread = CreateThread(nullptr, 0, event_thread, c, 0, nullptr);
-        if (c->event)
+        if (c->event && !c->capture && !c->loopback && padding(c) < c->buffer_frames)
             SetEvent(c->event);
     }
     ReleaseSRWLockExclusive(&c->lock);
@@ -448,8 +444,7 @@ static HRESULT STDMETHODCALLTYPE client_stop(void *This)
     else {
         if (c->loopback)
             loopback_advance(c);
-        else
-            NtGdiMimeAudioControl(c->slot, MIME_AUDIO_STOP);
+        NtGdiMimeAudioControl(c->slot, MIME_AUDIO_STOP);
         c->started = FALSE;
     }
     ReleaseSRWLockExclusive(&c->lock);
@@ -480,12 +475,27 @@ static HRESULT STDMETHODCALLTYPE client_set_event(void *This, HANDLE event)
     CLIENT *c = FROM(client, This);
     if (!event)
         return E_INVALIDARG;
+    AcquireSRWLockExclusive(&c->lock);
+    HRESULT hr = S_OK;
     if (!c->initialized)
-        return AUDCLNT_E_NOT_INITIALIZED;
-    if (!(c->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK))
-        return AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED;
-    c->event = event;
-    return S_OK;
+        hr = AUDCLNT_E_NOT_INITIALIZED;
+    else if (!(c->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK))
+        hr = AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED;
+    else if (c->started)
+        hr = AUDCLNT_E_NOT_STOPPED;
+    else {
+        UINT32 period_hns = c->rate
+          ? (UINT32)((UINT64)c->period_frames * 10000000ull / c->rate)
+          : (UINT32)PERIOD;
+        c->hdr->event_handle = (uint64_t)(uintptr_t)event;
+        c->hdr->period_hns = period_hns ? period_hns : (UINT32)PERIOD;
+        if (!NT_SUCCESS(NtGdiMimeAudioControl(c->slot, MIME_AUDIO_SET_EVENT)))
+            hr = E_INVALIDARG;
+        else
+            c->event = event;
+    }
+    ReleaseSRWLockExclusive(&c->lock);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE client_get_service(void *This, REFIID iid, void **object)
@@ -558,9 +568,27 @@ static HRESULT STDMETHODCALLTYPE client_engine_period(void *This, const WAVEFORM
 
 static HRESULT STDMETHODCALLTYPE client_current_period(void *This, WAVEFORMATEX **format, UINT32 *period)
 {
+    CLIENT *c = FROM(client, This);
     if (!format || !period)
         return E_POINTER;
-    HRESULT hr = alloc_mix_format(FROM(client, This), format);
+    AcquireSRWLockShared(&c->lock);
+    if (c->initialized) {
+        SIZE_T sz = c->format.Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE
+          ? sizeof(WAVEFORMATEXTENSIBLE)
+          : sizeof(WAVEFORMATEX);
+        WAVEFORMATEX *copy = MmTaskAlloc(sz);
+        if (!copy) {
+            ReleaseSRWLockShared(&c->lock);
+            return E_OUTOFMEMORY;
+        }
+        memcpy(copy, &c->format, sz);
+        *format = copy;
+        *period = c->period_frames;
+        ReleaseSRWLockShared(&c->lock);
+        return S_OK;
+    }
+    ReleaseSRWLockShared(&c->lock);
+    HRESULT hr = alloc_mix_format(c, format);
     if (SUCCEEDED(hr))
         *period = (UINT32)((*format)->nSamplesPerSec * PERIOD / 10000000);
     return hr;
@@ -569,7 +597,21 @@ static HRESULT STDMETHODCALLTYPE client_current_period(void *This, WAVEFORMATEX 
 static HRESULT STDMETHODCALLTYPE client_init_shared(void *This, DWORD flags, UINT32 period, const WAVEFORMATEX *format,
                                                     LPCGUID session)
 {
-    return initialize(FROM(client, This), AUDCLNT_SHAREMODE_SHARED, flags, 0, format);
+    CLIENT *c = FROM(client, This);
+    FORMAT f;
+    if (!format)
+        return E_POINTER;
+    if (!parse_format(format, &f))
+        return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    UINT32 def_period = (UINT32)((UINT64)f.rate * PERIOD / 10000000);
+    if (!period)
+        period = def_period;
+    if (period != def_period)
+        return AUDCLNT_E_INVALID_DEVICE_PERIOD;
+    HRESULT hr = initialize(c, AUDCLNT_SHAREMODE_SHARED, flags, 0, period, format);
+    if (SUCCEEDED(hr) && session)
+        c->grouping = *session;
+    return hr;
 }
 
 static const IAudioClient3Vtbl client_vtbl = {
@@ -618,36 +660,61 @@ static HRESULT STDMETHODCALLTYPE render_get_buffer(void *This, UINT32 frames, BY
     if (!data)
         return E_POINTER;
     *data = nullptr;
-    if (c->pending)
+    AcquireSRWLockExclusive(&c->lock);
+    if (!c->initialized) {
+        ReleaseSRWLockExclusive(&c->lock);
+        return AUDCLNT_E_NOT_INITIALIZED;
+    }
+    if (c->pending) {
+        ReleaseSRWLockExclusive(&c->lock);
         return AUDCLNT_E_OUT_OF_ORDER;
-    if (lost(c))
+    }
+    if (lost(c)) {
+        ReleaseSRWLockExclusive(&c->lock);
         return AUDCLNT_E_DEVICE_INVALIDATED;
-    if (!frames)
+    }
+    if (!frames) {
+        ReleaseSRWLockExclusive(&c->lock);
         return S_OK;
-    if (frames > c->buffer_frames - padding(c))
+    }
+    if (frames > c->buffer_frames - padding(c)) {
+        ReleaseSRWLockExclusive(&c->lock);
         return AUDCLNT_E_BUFFER_TOO_LARGE;
+    }
     UINT32 start = (UINT32)(c->hdr->written % c->ring_frames);
     c->bounced = start + frames > c->ring_frames;
     if (c->bounced) {
         if (!c->scratch)
             c->scratch = HeapAlloc(heap(), 0, (SIZE_T)c->buffer_frames * c->frame_bytes);
-        if (!c->scratch)
+        if (!c->scratch) {
+            ReleaseSRWLockExclusive(&c->lock);
             return E_OUTOFMEMORY;
+        }
         *data = c->scratch;
     } else {
         *data = c->ring + (SIZE_T)start * c->frame_bytes;
     }
     c->pending = frames;
+    ReleaseSRWLockExclusive(&c->lock);
     return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE render_release_buffer(void *This, UINT32 frames, DWORD flags)
 {
     CLIENT *c = FROM(render, This);
-    if (frames > c->pending)
+    AcquireSRWLockExclusive(&c->lock);
+    if (!c->initialized) {
+        ReleaseSRWLockExclusive(&c->lock);
+        return AUDCLNT_E_NOT_INITIALIZED;
+    }
+    if (frames > c->pending) {
+        ReleaseSRWLockExclusive(&c->lock);
         return AUDCLNT_E_INVALID_SIZE;
-    if (!c->pending)
+    }
+    if (!c->pending) {
+        ReleaseSRWLockExclusive(&c->lock);
         return frames ? AUDCLNT_E_OUT_OF_ORDER : S_OK;
+    }
     UINT64 written = c->hdr->written;
     if (flags & AUDCLNT_BUFFERFLAGS_SILENT)
         ring_write(c, written, nullptr, frames);
@@ -655,6 +722,7 @@ static HRESULT STDMETHODCALLTYPE render_release_buffer(void *This, UINT32 frames
         ring_write(c, written, c->scratch, frames);
     c->pending = 0;
     __atomic_store_n(&c->hdr->written, written + frames, __ATOMIC_RELEASE);
+    ReleaseSRWLockExclusive(&c->lock);
     return S_OK;
 }
 
@@ -687,7 +755,11 @@ static UINT32 packet_frames(CLIENT *c)
 static UINT32 waiting(CLIENT *c)
 {
     loopback_advance(c);
-    UINT64 queued = __atomic_load_n(&c->hdr->written, __ATOMIC_ACQUIRE) - c->hdr->played;
+    UINT64 written = __atomic_load_n(&c->hdr->written, __ATOMIC_ACQUIRE);
+    UINT64 played = __atomic_load_n(&c->hdr->played, __ATOMIC_ACQUIRE);
+    if (written <= played)
+        return 0;
+    UINT64 queued = written - played;
     return queued > c->ring_frames ? c->ring_frames : (UINT32)queued;
 }
 

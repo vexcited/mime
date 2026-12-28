@@ -30,6 +30,9 @@ typedef struct MimeAudioHeader {
     uint64_t underruns; /* output: host callbacks that found less than they needed; input: frames dropped. */
     uint32_t lost;     /* set by the host when the device the stream named is gone. the ring keeps its pace. */
     uint32_t reserved;
+    uint64_t event_handle; /* guest event handle for win32k periodic signaling. */
+    uint32_t period_hns;   /* signaling period in 100 ns units. */
+    uint32_t event_pad;
 } MimeAudioHeader;
 
 /*
