@@ -57,7 +57,7 @@ typedef struct W32_PRIVATE_INIT {
   PVOID Routine;
 } W32_PRIVATE_INIT;
 
-#define W32_DIRECT_MAP_SLOTS 1024u
+#define W32_DIRECT_MAP_SLOTS 4096u
 
 typedef struct W32_DIRECT_ENTRY {
   PVOID Genuine;
@@ -68,7 +68,11 @@ MIME_STATIC_ASSERT(sizeof(W32_DIRECT_ENTRY) == 16, "W32_DIRECT_ENTRY size");
 
 #include "x64/win32k_dispatch_slots.inc"
 
+MIME_STATIC_ASSERT(RTL_NUMBER_OF(g_w32_slot_inits) * 2u <= W32_DIRECT_MAP_SLOTS,
+                   "g_w32_direct_map too small");
+
 W32_DIRECT_ENTRY g_w32_direct_map[W32_DIRECT_MAP_SLOTS];
+static ULONG g_w32_direct_count;
 static PVOID g_expected_async_key_state;
 static PVOID g_expected_key_state;
 
@@ -1112,25 +1116,34 @@ static void NTAPI w32_bind_genuine_slot(ULONG group, ULONG slot, PVOID genuine,
     return;
 
   ULONG_PTR addr = (ULONG_PTR)genuine;
-  ULONG idx = (ULONG)(((addr >> 4) ^ (addr >> 14)) &
+  ULONG idx = (ULONG)(((addr >> 4) ^ (addr >> 16)) &
                       (W32_DIRECT_MAP_SLOTS - 1u));
+  BOOLEAN inserted = FALSE;
   for (ULONG probe = 0; probe < W32_DIRECT_MAP_SLOTS; probe++) {
     PVOID cur = __atomic_load_n(&g_w32_direct_map[idx].Genuine,
                                 __ATOMIC_ACQUIRE);
     if (cur == genuine) {
       __atomic_store_n(&g_w32_direct_map[idx].Backing, backing,
                        __ATOMIC_RELEASE);
+      inserted = TRUE;
       break;
     }
     if (!cur) {
+      /* keep at least one empty sentinel slot for open addressing. */
+      if (g_w32_direct_count + 1u >= W32_DIRECT_MAP_SLOTS)
+        break;
       __atomic_store_n(&g_w32_direct_map[idx].Backing, backing,
                        __ATOMIC_RELAXED);
       __atomic_store_n(&g_w32_direct_map[idx].Genuine, genuine,
                        __ATOMIC_RELEASE);
+      g_w32_direct_count++;
+      inserted = TRUE;
       break;
     }
     idx = (idx + 1u) & (W32_DIRECT_MAP_SLOTS - 1u);
   }
+  if (!inserted)
+    return;
 
   for (ULONG s = 0; s < 2u; s++) {
     W32_SESSION_STATE_ *state = W32GetSessionStateForSession(s);

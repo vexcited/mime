@@ -80,22 +80,27 @@ _guard_dispatch_icall:
   movq %rax, %r10
   shrq $4, %r10
   movq %rax, %r11
-  shrq $14, %r11
+  shrq $16, %r11
   xorl %r11d, %r10d
-  andl $1023, %r10d
+  andl $4095, %r10d
   shll $4, %r10d
   leaq g_w32_direct_map(%rip), %r11
+  pushq %rcx
+  movl $4096, %ecx
 1:
   cmpq (%r11,%r10), %rax
   je 2f
   cmpq $0, (%r11,%r10)
   je 3f
   addl $16, %r10d
-  andl $16383, %r10d
-  jmp 1b
+  andl $65535, %r10d
+  decl %ecx
+  jnz 1b
+  jmp 3f
 2:
   movq 8(%r11,%r10), %rax
 3:
+  popq %rcx
   jmpq *%rax
 
 #define RCX rcx, ecx, cx, cl
