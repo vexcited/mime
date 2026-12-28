@@ -512,9 +512,7 @@ static void reset_state(D12CommandList *list)
     list->dyn_valid = FALSE;
     list->gfx_uav_dirty = list->type == D3D12_COMMAND_LIST_TYPE_DIRECT;
     list->cs_uav_needs_gfx = FALSE;
-    list->q_heap = nullptr;
-    list->q_base = 0;
-    list->q_mask = 0;
+    list->q_window_count = 0;
     list->query_barrier_needed = TRUE;
     list->shading_rate = D3D12_SHADING_RATE_1X1;
     list->rate_combiners[0] = list->rate_combiners[1] = D3D12_SHADING_RATE_COMBINER_PASSTHROUGH;
@@ -3339,6 +3337,7 @@ static void STDMETHODCALLTYPE list_resolve_query_data(
              type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3)
       stride = sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
     D12FlushBarriers(list);
+    list->copied = TRUE;
     track_buffer_copy_write(
       list,
       d->buffer,

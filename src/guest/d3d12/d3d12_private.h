@@ -889,6 +889,14 @@ typedef struct D12CopyRange {
   VkDeviceSize first, end;
 } D12CopyRange;
 
+typedef struct D12QueryWindow {
+    D12QueryHeap *heap;
+    UINT base;
+    UINT64 mask;
+} D12QueryWindow;
+
+#define D12_QUERY_WINDOWS 8
+
 typedef struct D12CommandList {
     ID3D12GraphicsCommandList10 iface;
     /* the ray tracing pipeline set, and the one bound. */
@@ -979,9 +987,8 @@ typedef struct D12CommandList {
     UINT written_count;
     BOOL gfx_uav_dirty;
     BOOL cs_uav_needs_gfx;
-    D12QueryHeap *q_heap;
-    UINT q_base;
-    UINT64 q_mask;
+    D12QueryWindow q_windows[D12_QUERY_WINDOWS];
+    UINT q_window_count;
     BOOL query_barrier_needed;
     /* deferred memory and image-reinit barriers coalesced across consecutive barrier/discard calls. */
     VkMemoryBarrier2 pending_mem;

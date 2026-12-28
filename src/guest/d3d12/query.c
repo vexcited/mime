@@ -188,6 +188,70 @@ void D12BeginQuery(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYPE ty
                             type == D3D12_QUERY_TYPE_OCCLUSION ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
 }
 
+static D12QueryWindow *query_window_find(D12CommandList *list, D12QueryHeap *heap, UINT base)
+{
+  for (UINT i = 0; i < list->q_window_count; i++) {
+    if (list->q_windows[i].heap == heap && list->q_windows[i].base == base)
+      return &list->q_windows[i];
+  }
+  return nullptr;
+}
+
+static void query_window_mark(D12CommandList *list, D12QueryHeap *heap, UINT index)
+{
+  UINT base = index & ~63u;
+  D12QueryWindow *w = query_window_find(list, heap, base);
+  if (!w) {
+    if (list->q_window_count < D12_QUERY_WINDOWS) {
+      w = &list->q_windows[list->q_window_count++];
+    }
+    else {
+      memmove(&list->q_windows[0], &list->q_windows[1],
+              (D12_QUERY_WINDOWS - 1) * sizeof(*w));
+      w = &list->q_windows[D12_QUERY_WINDOWS - 1];
+    }
+    w->heap = heap;
+    w->base = base;
+    w->mask = 0;
+  }
+  w->mask |= 1ull << (index - base);
+}
+
+static BOOL query_windows_have_all(D12CommandList *list, D12QueryHeap *heap, UINT start, UINT count)
+{
+  if (!count)
+    return FALSE;
+  UINT cur = start;
+  UINT end = start + count;
+  while (cur < end) {
+    UINT base = cur & ~63u;
+    UINT hi = base + 64u < end ? base + 64u : end;
+    UINT n = hi - cur;
+    UINT64 bits = n == 64u ? ~0ull : (((1ull << n) - 1ull) << (cur - base));
+    D12QueryWindow *w = query_window_find(list, heap, base);
+    if (!w || (w->mask & bits) != bits)
+      return FALSE;
+    cur = hi;
+  }
+  return TRUE;
+}
+
+static void query_windows_clear(D12CommandList *list, D12QueryHeap *heap, UINT start, UINT count)
+{
+  UINT cur = start;
+  UINT end = start + count;
+  while (cur < end) {
+    UINT base = cur & ~63u;
+    UINT hi = base + 64u < end ? base + 64u : end;
+    UINT n = hi - cur;
+    UINT64 bits = n == 64u ? ~0ull : (((1ull << n) - 1ull) << (cur - base));
+    D12QueryWindow *w = query_window_find(list, heap, base);
+    if (w)
+      w->mask &= ~bits;
+    cur = hi;
+  }
+}
+
 void D12EndQuery(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index)
 {
     D12Vk *vk = &list->child.device->vk;
@@ -203,21 +267,15 @@ void D12EndQuery(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYPE type
     else
         vk->vkCmdEndQuery(list->cmd, pool, index);
     list->query_barrier_needed = TRUE;
-    if (type < D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 || type > D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3) {
-        if (list->q_heap != heap || index < list->q_base || index >= list->q_base + 64) {
-            list->q_heap = heap;
-            list->q_base = index & ~63u;
-            list->q_mask = 0;
-        }
-        list->q_mask |= 1ull << (index - list->q_base);
-    }
+    if (type < D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 || type > D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3)
+        query_window_mark(list, heap, index);
 }
 
 /*
  * copies results in Direct3D's layout, then resets the queries for reuse. Direct3D lets a program resolve queries it
  * never ended, or resolved already, and gets whatever is there. a vulkan copy that waits for those would wait for
  * good, so only queries ended earlier on this command list use WAIT_BIT without a pipeline drain; others emit a
- * coalesced barrier and copy without waiting.
+ * barrier and copy without waiting.
  */
 void D12ResolveQueries(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT start, UINT count,
                        D12Resource *dst, UINT64 offset)
@@ -235,48 +293,37 @@ void D12ResolveQueries(D12CommandList *list, D12QueryHeap *heap, D3D12_QUERY_TYP
         stride = sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
     D12FlushBarriers(list);
     BOOL is_so = type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3;
-    BOOL all_local = FALSE;
-    UINT64 local_bits = 0;
-    if (!is_so && heap == list->q_heap && count && count <= 64 &&
-        start >= list->q_base && start + count <= list->q_base + 64) {
-        local_bits = count == 64 ? ~0ull : (((1ull << count) - 1ull) << (start - list->q_base));
-        all_local = (list->q_mask & local_bits) == local_bits;
-    }
+    BOOL all_local = !is_so && query_windows_have_all(list, heap, start, count);
     if (all_local) {
         vk->vkCmdCopyQueryPoolResults(list->cmd, pool, start, count, dst->buffer, dst->offset + offset, stride,
                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-        list->q_mask &= ~local_bits;
+        query_windows_clear(list, heap, start, count);
     }
     else {
-        if (list->query_barrier_needed) {
-            VkMemoryBarrier2 qb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-            qb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            /*
-             * NVIDIA looks whether a result is ready the way it reads
-             * indirect arguments: a barrier for the copy alone loses it.
-             */
-            qb.dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
-                              VK_PIPELINE_STAGE_2_COPY_BIT;
-            qb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
-            VkDependencyInfo qdep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            qdep.memoryBarrierCount = 1;
-            qdep.pMemoryBarriers = &qb;
-            vk->vkCmdPipelineBarrier2(list->cmd, &qdep);
-            list->query_barrier_needed = FALSE;
-        }
+        /* Cross-command-list resolves must still drain prior query writes on NVIDIA. */
+        VkMemoryBarrier2 qb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        qb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        qb.dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                          VK_PIPELINE_STAGE_2_COPY_BIT;
+        qb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+        VkDependencyInfo qdep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        qdep.memoryBarrierCount = 1;
+        qdep.pMemoryBarriers = &qb;
+        vk->vkCmdPipelineBarrier2(list->cmd, &qdep);
+        list->query_barrier_needed = FALSE;
         vk->vkCmdCopyQueryPoolResults(list->cmd, pool, start, count, dst->buffer, dst->offset + offset, stride,
                                       VK_QUERY_RESULT_64_BIT);
-        if (!is_so && heap == list->q_heap && list->q_mask) {
-            UINT end = start + count;
-            UINT lo = start > list->q_base ? start : list->q_base;
-            UINT hi = end < list->q_base + 64 ? end : list->q_base + 64;
-            if (lo < hi) {
-                UINT n = hi - lo;
-                UINT64 clear = n == 64 ? ~0ull : (((1ull << n) - 1ull) << (lo - list->q_base));
-                list->q_mask &= ~clear;
-            }
-        }
+        if (!is_so)
+            query_windows_clear(list, heap, start, count);
     }
+    VkMemoryBarrier2 rb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    rb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    rb.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkDependencyInfo rdep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    rdep.memoryBarrierCount = 1;
+    rdep.pMemoryBarriers = &rb;
+    vk->vkCmdPipelineBarrier2(list->cmd, &rdep);
     vk->vkCmdResetQueryPool(list->cmd, pool, start, count);
     /* binary occlusion should give 0 or 1, but nonzero counts are not clamped to 1. */
 }
