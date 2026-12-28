@@ -15,11 +15,11 @@
 
 stdenv.mkDerivation (finalAttrs: {
   pname = "mime";
-  version = "0.3.0";
+  version = "0.3.1";
 
   src = fetchurl {
     url = "https://github.com/vexcited/mime/releases/download/${finalAttrs.version}/mime-x86_64-linux.tar.gz";
-    hash = "sha256-a514k2Ef9vqFvsFZj7MqI25oECBvScnYiQmyRiSSNmg=";
+    hash = "sha256-CZQxtctN6C0BGppSKeHUos6F8W6SYrCZapDomjydQoE=";
   };
   sourceRoot = ".";
 
