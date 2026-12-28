@@ -27,6 +27,209 @@ typedef struct W32VK {
     struct W32VK *Secondary;
 } W32VK;
 
+typedef struct VK_EVENT_WAIT {
+  struct VK_EVENT_WAIT *Next;
+  W32VK *Vk;
+  PKEVENT Event;
+  ULONG64 DeviceTag;
+  ULONG Count;
+  BOOLEAN Any;
+  MvkSignalEntry Entries[];
+} VK_EVENT_WAIT;
+
+static KSPIN_LOCK g_vk_wait_lock;
+static VK_EVENT_WAIT *g_vk_waits;
+static volatile LONG g_vk_wait_count;
+
+void VkInitialize(void)
+{
+  KeInitializeSpinLock(&g_vk_wait_lock);
+}
+
+static BOOLEAN vk_wait_satisfied(
+  MvkHeader *h,
+  const MvkSignalEntry *entries,
+  ULONG count,
+  BOOLEAN any
+)
+{
+  if (__atomic_load_n(&h->lost, __ATOMIC_ACQUIRE))
+    return TRUE;
+
+  for (ULONG i = 0; i < count; i++) {
+    ULONG64 val = __atomic_load_n(&h->mirror[entries[i].slot],
+                                  __ATOMIC_SEQ_CST);
+    BOOLEAN done = val >= entries[i].target;
+    if (any && done)
+      return TRUE;
+    if (!any && !done)
+      return FALSE;
+  }
+
+  return !any;
+}
+
+void NTAPI VkGpuInterrupt(void)
+{
+  if (!__atomic_load_n(&g_vk_wait_count, __ATOMIC_ACQUIRE))
+    return;
+
+  VK_EVENT_WAIT *done = nullptr;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_vk_wait_lock, &irql);
+  for (VK_EVENT_WAIT **link = &g_vk_waits; *link;) {
+    VK_EVENT_WAIT *w = *link;
+    MvkHeader *h = w->Vk->Header;
+    if (vk_wait_satisfied(h, w->Entries, w->Count, w->Any)) {
+      *link = w->Next;
+      __atomic_sub_fetch(&h->wait_events, 1, __ATOMIC_SEQ_CST);
+      __atomic_sub_fetch(&g_vk_wait_count, 1, __ATOMIC_RELEASE);
+      w->Next = done;
+      done = w;
+    }
+    else {
+      link = &w->Next;
+    }
+  }
+  KeReleaseSpinLock(&g_vk_wait_lock, irql);
+
+  while (done) {
+    VK_EVENT_WAIT *w = done;
+    done = w->Next;
+    KeSetEvent(w->Event, IO_NO_INCREMENT, FALSE);
+    ObDereferenceObjectDeferDelete(w->Event);
+    W32Free(w);
+  }
+}
+
+static void vk_cancel_waits(W32VK *v, ULONG64 device_tag, BOOLEAN signal)
+{
+  if (!__atomic_load_n(&g_vk_wait_count, __ATOMIC_ACQUIRE))
+    return;
+
+  VK_EVENT_WAIT *removed = nullptr;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_vk_wait_lock, &irql);
+  for (VK_EVENT_WAIT **link = &g_vk_waits; *link;) {
+    VK_EVENT_WAIT *w = *link;
+    if (w->Vk == v && (!device_tag || w->DeviceTag == device_tag)) {
+      *link = w->Next;
+      __atomic_sub_fetch(&v->Header->wait_events, 1, __ATOMIC_SEQ_CST);
+      __atomic_sub_fetch(&g_vk_wait_count, 1, __ATOMIC_RELEASE);
+      w->Next = removed;
+      removed = w;
+    }
+    else {
+      link = &w->Next;
+    }
+  }
+  KeReleaseSpinLock(&g_vk_wait_lock, irql);
+
+  while (removed) {
+    VK_EVENT_WAIT *w = removed;
+    removed = w->Next;
+    if (signal)
+      KeSetEvent(w->Event, IO_NO_INCREMENT, FALSE);
+    ObDereferenceObject(w->Event);
+    W32Free(w);
+  }
+}
+
+static NTSTATUS vk_signal_wait(W32VK *v, PVOID user_req)
+{
+  MvkSignalRequest req;
+  SIZE_T head = offsetof(MvkSignalRequest, entries);
+  NTSTATUS status = MimeCopyFromUser(&req, user_req, head);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  if (!req.count || req.count > MVK_SIGNAL_MAX)
+    return STATUS_INVALID_PARAMETER;
+
+  SIZE_T entries_bytes = (SIZE_T)req.count * sizeof(MvkSignalEntry);
+  status = MimeCopyFromUser(
+    req.entries,
+    (PUCHAR)user_req + head,
+    entries_bytes
+  );
+  if (!NT_SUCCESS(status))
+    return status;
+
+  for (ULONG i = 0; i < req.count; i++) {
+    if (req.entries[i].slot >= MVK_MIRRORS)
+      return STATUS_INVALID_PARAMETER;
+  }
+
+  PVOID obj = nullptr;
+  status = ObReferenceObjectByHandle(
+    (HANDLE)(ULONG_PTR)req.event_handle,
+    EVENT_MODIFY_STATE,
+    ExEventObjectType,
+    UserMode,
+    &obj,
+    nullptr
+  );
+  if (!NT_SUCCESS(status))
+    return status;
+
+  VK_EVENT_WAIT *w = W32Alloc(sizeof(*w) + entries_bytes);
+  if (!w) {
+    ObDereferenceObject(obj);
+    return STATUS_NO_MEMORY;
+  }
+
+  w->Vk = v;
+  w->Event = (PKEVENT)obj;
+  w->DeviceTag = req.device_tag;
+  w->Count = req.count;
+  w->Any = (req.flags & MVK_SIGNAL_FLAG_ANY) != 0;
+  memcpy(w->Entries, req.entries, entries_bytes);
+
+  MvkHeader *h = v->Header;
+  BOOLEAN immediate = FALSE;
+  KIRQL irql;
+  KeAcquireSpinLock(&g_vk_wait_lock, &irql);
+  __atomic_add_fetch(&h->wait_events, 1, __ATOMIC_SEQ_CST);
+  if (vk_wait_satisfied(h, w->Entries, w->Count, w->Any)) {
+    __atomic_sub_fetch(&h->wait_events, 1, __ATOMIC_SEQ_CST);
+    immediate = TRUE;
+  }
+  else {
+    w->Next = g_vk_waits;
+    g_vk_waits = w;
+    __atomic_add_fetch(&g_vk_wait_count, 1, __ATOMIC_RELEASE);
+  }
+  KeReleaseSpinLock(&g_vk_wait_lock, irql);
+
+  if (immediate) {
+    KeSetEvent(w->Event, IO_NO_INCREMENT, FALSE);
+    ObDereferenceObject(w->Event);
+    W32Free(w);
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS vk_signal_op(W32VK *v, PVOID user_req, ULONG op)
+{
+  if (!user_req)
+    return STATUS_INVALID_PARAMETER;
+
+  if (op == MVK_SIGNAL_WAIT)
+    return vk_signal_wait(v, user_req);
+
+  if (op == MVK_SIGNAL_CANCEL) {
+    MvkSignalRequest req;
+    SIZE_T head = offsetof(MvkSignalRequest, entries);
+    NTSTATUS status = MimeCopyFromUser(&req, user_req, head);
+    if (!NT_SUCCESS(status))
+      return status;
+    vk_cancel_waits(v, req.device_tag, (req.flags & MVK_SIGNAL_FLAG_SIGNAL) != 0);
+    return STATUS_SUCCESS;
+  }
+
+  return STATUS_INVALID_PARAMETER;
+}
+
 /* skip unmapping after the process address space is gone. */
 static void free_block(VK_BLOCK *b, BOOLEAN unmap)
 {
@@ -265,6 +468,10 @@ NTSTATUS NTAPI NtGdiMimeVkWait(ULONG64 serial, ULONG timeout_100ns)
   if (!v)
     return STATUS_INVALID_DEVICE_STATE;
 
+  if (serial & MVK_WAIT_SIGNAL)
+    return vk_signal_op(v, (PVOID)(ULONG_PTR)(serial & ~MVK_WAIT_SIGNAL),
+                        timeout_100ns);
+
   MvkHeader *h = v->Header;
   if (serial & MVK_WAIT_EVENTS)
     return wait_events(h, serial & ~MVK_WAIT_EVENTS, timeout_100ns);
@@ -304,11 +511,13 @@ void VkFreeProcess(W32PROCESS *p)
         return;
     if (v->Secondary) {
         W32VK *other = v->Secondary;
+        vk_cancel_waits(other, 0, FALSE);
         HalMimeHypercallUnlocked(MIME_HC_VK_CLOSE, other->Connection,
                                  0, 0, 0, 0, 0, nullptr);
         free_block(&other->Main, FALSE);
         W32Free(other);
     }
+    vk_cancel_waits(v, 0, FALSE);
     HalMimeHypercallUnlocked(MIME_HC_VK_CLOSE, v->Connection, 0, 0, 0, 0, 0, nullptr);
     while (v->Blocks) {
         VK_BLOCK *b = v->Blocks;

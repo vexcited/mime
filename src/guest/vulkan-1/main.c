@@ -336,6 +336,14 @@ void mvk_wait_events_leave(void)
         __atomic_sub_fetch(&g_header->wait_events, 1, __ATOMIC_RELEASE);
 }
 
+NTSTATUS mvk_signal_event_op(const MvkSignalRequest *req, ULONG op)
+{
+  if (!g_header)
+    return STATUS_INVALID_DEVICE_STATE;
+  ULONG64 arg = g_wait_flags | MVK_WAIT_SIGNAL | (ULONG64)(ULONG_PTR)req;
+  return NtGdiMimeVkWait(arg, op);
+}
+
 /* GetTickCount64 can stay unchanged for an entire display frame. */
 static uint64_t counter_100ns(void)
 {

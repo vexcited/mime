@@ -369,10 +369,31 @@ uint64_t mvk_host_id(MvkEncoder *e, uint64_t handle)
     return reverse_get(e->owner, handle);
 }
 
+static void wake_watcher_locked(MvkConnection *c);
+
+void mvk_device_lost(MvkConnection *c, VkResult result)
+{
+    if (!c || result != VK_ERROR_DEVICE_LOST)
+        return;
+    if (!__atomic_exchange_n(&c->device_lost, true, __ATOMIC_SEQ_CST)) {
+        if (c->header) {
+            __atomic_add_fetch(&c->header->events, 1, __ATOMIC_RELEASE);
+            mime_vm_raise_irq(c->vm, MIME_IRQ_GPU);
+        }
+        if (c->watching) {
+            pthread_mutex_lock(&c->watch_lock);
+            wake_watcher_locked(c);
+            pthread_mutex_unlock(&c->watch_lock);
+        }
+    }
+}
+
 void mvk_check(MvkCall *c, VkResult result, const char *what)
 {
     if (result < 0)
         mime_warn("vulkan: %s failed (%d)", what, (int)result);
+    if (c && result == VK_ERROR_DEVICE_LOST)
+        mvk_device_lost(c->conn, result);
 }
 
 void mvk_unsupported(MvkCall *c, const char *what)
@@ -1844,6 +1865,18 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
             }
         }
         bool timeline_extension = host_has(list, count, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+        bool cal_khr = host_has(list, count, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        bool cal_ext = !cal_khr && host_has(list, count, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        if (cal_khr || cal_ext) {
+          const char *cal_name = cal_khr
+            ? VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME
+            : VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+          bool has_cal = false;
+          for (uint32_t i = 0; i < n; i++)
+            has_cal |= !strcmp(names[i], cal_name);
+          if (!has_cal)
+            names[n++] = cal_name;
+        }
         bool gpl_supported = host_has(list, count, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
                              host_has(list, count, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
         VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_features = {
@@ -2021,6 +2054,11 @@ static VkResult device_create(MvkConnection *c, MvkDecoder *d, VkPhysicalDevice 
                               c->fn.vkCmdDrawMultiIndexedEXT;
             c->merges_indirect = enables_multi_indirect(&info);
             c->present_fences = maintenance.swapchainMaintenance1;
+            c->calibrated_timestamps = cal_khr
+              ? (PFN_vkGetCalibratedTimestampsKHR)gdpa(c->device, "vkGetCalibratedTimestampsKHR")
+              : cal_ext
+                ? (PFN_vkGetCalibratedTimestampsKHR)gdpa(c->device, "vkGetCalibratedTimestampsEXT")
+                : nullptr;
             mvk_budget_hook(c, &info);
             if (c->host_import && c->fn.vkCreateBuffer && import_device_add(c->device, c->fn.vkCreateBuffer))
                 c->fn.vkCreateBuffer = create_importable_buffer;
@@ -2301,6 +2339,7 @@ static void device_adopt(MvkConnection *c, MvkDecoder *d, uint64_t id, MvkConnec
     c->splits = s->splits;
     c->merges_draws = s->merges_draws;
     c->merges_indirect = s->merges_indirect;
+    c->calibrated_timestamps = s->calibrated_timestamps;
     c->host_import = s->host_import;
     c->vram_maps = s->vram_maps;
     c->import_alignment = s->import_alignment;
@@ -3507,6 +3546,7 @@ void mvk_submit_run(MvkConnection *c, const MvkSubmit *submit)
     : c->fn.vkQueueSubmit(submit->queue, submit->count, infos, submit->fence);
   pthread_mutex_unlock(&c->queue_lock);
   mvk_check(nullptr, result, second ? "vkQueueSubmit2" : "vkQueueSubmit");
+  mvk_device_lost(c, result);
   if (result != VK_SUCCESS || !c->watching)
     return;
 
@@ -3643,9 +3683,13 @@ static void queue_wait_idle(MvkCall *call)
 {
     VkQueue queue = (VkQueue)(uintptr_t)mvk_get_handle(&call->in, 1);
     mvk_wsi_drain(call->conn);
-    pthread_mutex_lock(&call->conn->queue_lock);
-    VkResult result = queue ? call->fn->vkQueueWaitIdle(queue) : VK_ERROR_DEVICE_LOST;
-    pthread_mutex_unlock(&call->conn->queue_lock);
+    VkResult result = VK_ERROR_DEVICE_LOST;
+    if (queue && !__atomic_load_n(&call->conn->device_lost, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&call->conn->queue_lock);
+        result = call->fn->vkQueueWaitIdle(queue);
+        pthread_mutex_unlock(&call->conn->queue_lock);
+        mvk_device_lost(call->conn, result);
+    }
     reply_result(call, result);
 }
 
@@ -3653,9 +3697,13 @@ static void device_wait_idle(MvkCall *call)
 {
     MvkConnection *c = call->conn;
     mvk_wsi_drain(c);
-    pthread_mutex_lock(&c->queue_lock);
-    VkResult result = c->device ? call->fn->vkDeviceWaitIdle(c->device) : VK_ERROR_DEVICE_LOST;
-    pthread_mutex_unlock(&c->queue_lock);
+    VkResult result = VK_ERROR_DEVICE_LOST;
+    if (c->device && !__atomic_load_n(&c->device_lost, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&c->queue_lock);
+        result = call->fn->vkDeviceWaitIdle(c->device);
+        pthread_mutex_unlock(&c->queue_lock);
+        mvk_device_lost(c, result);
+    }
     reply_result(call, result);
 }
 
@@ -3727,15 +3775,22 @@ static void wait_fences(MvkCall *call)
         fences[i] = (VkFence)mvk_get_handle(d, 0);
     uint32_t all = mvk_get_u32(d);
     uint64_t timeout = mvk_get_u64(d);
-    reply_result(call, d->error || !call->conn->device
-                           ? VK_ERROR_DEVICE_LOST
-                           : call->fn->vkWaitForFences(call->conn->device, n, fences, all, timeout));
+    VkResult r = d->error || !call->conn->device ||
+                 __atomic_load_n(&call->conn->device_lost, __ATOMIC_ACQUIRE)
+                     ? VK_ERROR_DEVICE_LOST
+                     : call->fn->vkWaitForFences(call->conn->device, n, fences, all, timeout);
+    mvk_device_lost(call->conn, r);
+    reply_result(call, r);
 }
 
 static void fence_status(MvkCall *call)
 {
     VkFence fence = (VkFence)mvk_get_handle(&call->in, 0);
-    reply_result(call, call->conn->device ? call->fn->vkGetFenceStatus(call->conn->device, fence) : VK_ERROR_DEVICE_LOST);
+    VkResult r = call->conn->device && !__atomic_load_n(&call->conn->device_lost, __ATOMIC_ACQUIRE)
+                     ? call->fn->vkGetFenceStatus(call->conn->device, fence)
+                     : VK_ERROR_DEVICE_LOST;
+    mvk_device_lost(call->conn, r);
+    reply_result(call, r);
 }
 
 static void reset_fences(MvkCall *call)
@@ -3749,15 +3804,43 @@ static void reset_fences(MvkCall *call)
         call->fn->vkResetFences(call->conn->device, n, fences);
 }
 
+static void mvk_mirrors_refresh_wait(MvkConnection *c,
+                                     const VkSemaphoreWaitInfo *info);
+
 static void wait_semaphores(MvkCall *call)
 {
     MvkDecoder *d = &call->in;
     VkSemaphoreWaitInfo info;
     mvk_get_VkSemaphoreWaitInfo(d, &info);
     uint64_t timeout = mvk_get_u64(d);
-    VkResult r = d->error || !call->conn->device ? VK_ERROR_DEVICE_LOST
-                                                 : call->fn->vkWaitSemaphores(call->conn->device, &info, timeout);
+    VkResult r = d->error || !call->conn->device ||
+                 __atomic_load_n(&call->conn->device_lost, __ATOMIC_ACQUIRE)
+                     ? VK_ERROR_DEVICE_LOST
+                     : call->fn->vkWaitSemaphores(call->conn->device, &info, timeout);
+    mvk_device_lost(call->conn, r);
+    if (r == VK_SUCCESS && call->conn->watching)
+        mvk_mirrors_refresh_wait(call->conn, &info);
     reply_result(call, r);
+}
+
+static void device_timestamp(MvkCall *call)
+{
+    MvkConnection *c = call->conn;
+    uint64_t ticks = 0;
+    VkResult r = VK_ERROR_FEATURE_NOT_PRESENT;
+    if (c->device && c->calibrated_timestamps) {
+        VkCalibratedTimestampInfoKHR info = {
+            VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR,
+            nullptr,
+            VK_TIME_DOMAIN_DEVICE_KHR
+        };
+        uint64_t deviation = 0;
+        r = c->calibrated_timestamps(c->device, 1, &info, &ticks, &deviation);
+    }
+    MvkEncoder *e = mvk_reply_begin(call);
+    mvk_put_u32(e, (uint32_t)r);
+    mvk_put_u64(e, ticks);
+    mvk_reply_end(call);
 }
 
 static bool retry_poll(MvkConnection *c, VkSemaphore semaphore,
@@ -3771,8 +3854,10 @@ static void semaphore_value(MvkCall *call)
   uint64_t value = 0;
   VkResult result = VK_ERROR_DEVICE_LOST;
   if (!call->in.error && device && semaphore &&
+      !__atomic_load_n(&call->conn->device_lost, __ATOMIC_ACQUIRE) &&
       call->fn->vkGetSemaphoreCounterValue) {
     result = call->fn->vkGetSemaphoreCounterValue(device, semaphore, &value);
+    mvk_device_lost(call->conn, result);
     /* A short submission can finish before the timeline watcher wakes.
      * Only poll a call alone on the ring. */
     if (result == VK_SUCCESS && value < target) {
@@ -4750,6 +4835,10 @@ static void *watcher_main(void *arg)
   for (;;) {
     pthread_mutex_lock(&c->watch_lock);
     while (!c->watch_stop) {
+      if (__atomic_load_n(&c->device_lost, __ATOMIC_ACQUIRE)) {
+        pthread_cond_wait(&c->watch_cond, &c->watch_lock);
+        continue;
+      }
       uint32_t i = 0;
       while (i < c->watch_count && !watch_active(&c->watches[i]))
         i++;
@@ -4817,10 +4906,15 @@ static void *watcher_main(void *arg)
     bool brief = n == 2 && fast_watch &&
       __atomic_load_n(&c->header->wait_events, __ATOMIC_ACQUIRE);
     hot = hot && n == 2 && poll_watch(c, semaphores[0], values[0], calls);
-    if (!hot &&
-        (!brief ||
-         c->fn.vkWaitSemaphores(c->device, &wait, 450000) == VK_TIMEOUT))
-      c->fn.vkWaitSemaphores(c->device, &wait, 1000000000ull);
+    VkResult wr = VK_SUCCESS;
+    if (!hot) {
+      if (brief)
+        wr = c->fn.vkWaitSemaphores(c->device, &wait, 450000);
+      if (!brief || wr == VK_TIMEOUT)
+        wr = c->fn.vkWaitSemaphores(c->device, &wait, 1000000000ull);
+      if (wr == VK_ERROR_DEVICE_LOST)
+        mvk_device_lost(c, wr);
+    }
 
     /* Query counters outside watch_lock so mvk_mirror_arm never stalls. */
     uint32_t query_n = n > 0 ? n - 1 : 0;
@@ -4977,10 +5071,15 @@ void mvk_mirror_refresh(MvkConnection *c, VkSemaphore semaphore)
   pthread_mutex_lock(&c->watch_lock);
   uint64_t value = 0;
   bool shared = false;
+  bool wake_guest = false;
   if (c->fn.vkGetSemaphoreCounterValue(c->device, semaphore, &value) == VK_SUCCESS) {
     for (uint32_t i = 0; i < c->watch_count; i++) {
       if (c->watches[i].semaphore == semaphore && c->watches[i].slot >= 0) {
+        bool advanced = !c->watches[i].saturated && value >= c->watches[i].value;
         mirror_set_observed(c, &c->watches[i], value);
+        if (advanced &&
+            __atomic_load_n(&c->header->wait_events, __ATOMIC_SEQ_CST))
+          wake_guest = true;
         c->watches[i].target = UINT64_MAX;
         c->watches[i].queue = VK_NULL_HANDLE;
         if (!c->watches[i].saturated)
@@ -4991,17 +5090,69 @@ void mvk_mirror_refresh(MvkConnection *c, VkSemaphore semaphore)
   if (shared)
     wake_watcher_locked(c);
   pthread_mutex_unlock(&c->watch_lock);
+  if (wake_guest) {
+    __atomic_add_fetch(&c->header->events, 1, __ATOMIC_RELEASE);
+    mime_vm_raise_irq(c->vm, MIME_IRQ_GPU);
+  }
 }
 
-/* A queue signals in order, so the watcher is back before a later one. */
-static bool wait_ends_before(const MvkConnection *c, VkQueue queue)
+static void mvk_mirrors_refresh_wait(MvkConnection *c,
+                                     const VkSemaphoreWaitInfo *info)
 {
-  for (uint32_t i = 0; c->watch_in_vk && i < c->watch_count; i++) {
-    const MvkWatch *w = &c->watches[i];
-    if (w->slot >= 0 && w->waiting && w->queue == queue && watch_active(w))
-      return true;
+  if (!c->watching || !info->semaphoreCount || !info->pSemaphores)
+    return;
+
+  uint64_t obs_stack[32];
+  VkResult res_stack[32];
+  uint64_t *observed = info->semaphoreCount <= 32
+    ? obs_stack
+    : malloc(info->semaphoreCount * sizeof(*observed));
+  VkResult *got_res = info->semaphoreCount <= 32
+    ? res_stack
+    : malloc(info->semaphoreCount * sizeof(*got_res));
+  if (!observed || !got_res) {
+    if (observed && observed != obs_stack)
+      free(observed);
+    if (got_res && got_res != res_stack)
+      free(got_res);
+    return;
   }
-  return false;
+
+  for (uint32_t j = 0; j < info->semaphoreCount; j++) {
+    observed[j] = 0;
+    got_res[j] = info->pSemaphores[j]
+      ? c->fn.vkGetSemaphoreCounterValue(
+          c->device, info->pSemaphores[j], &observed[j])
+      : VK_ERROR_UNKNOWN;
+  }
+
+  pthread_mutex_lock(&c->watch_lock);
+  bool wake_guest = false;
+  for (uint32_t j = 0; j < info->semaphoreCount; j++) {
+    if (got_res[j] != VK_SUCCESS)
+      continue;
+    for (uint32_t i = 0; i < c->watch_count; i++) {
+      MvkWatch *w = &c->watches[i];
+      if (w->slot >= 0 && w->semaphore == info->pSemaphores[j]) {
+        if (!w->saturated && observed[j] >= w->value) {
+          mirror_set_observed(c, w, observed[j]);
+          if (__atomic_load_n(&c->header->wait_events, __ATOMIC_SEQ_CST))
+            wake_guest = true;
+        }
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&c->watch_lock);
+  if (wake_guest) {
+    __atomic_add_fetch(&c->header->events, 1, __ATOMIC_RELEASE);
+    mime_vm_raise_irq(c->vm, MIME_IRQ_GPU);
+  }
+
+  if (observed != obs_stack)
+    free(observed);
+  if (got_res != res_stack)
+    free(got_res);
 }
 
 void mvk_mirror_arm(MvkConnection *c, VkQueue queue, VkSemaphore semaphore,
@@ -5029,14 +5180,14 @@ void mvk_mirror_arm(MvkConnection *c, VkQueue queue, VkSemaphore semaphore,
           w->polled_at = 0;
           w->brief = false;
         }
-        if (!was_active && w->target >= w->value &&
-            (!c->watch_in_vk || !w->waiting))
-          need_wake = true;
       }
+      if (!w->saturated && w->target >= w->value &&
+          (!c->watch_in_vk || !w->waiting))
+        need_wake = true;
       break;
     }
   }
-  if (need_wake && !wait_ends_before(c, queue))
+  if (need_wake)
     wake_watcher_locked(c);
   pthread_mutex_unlock(&c->watch_lock);
 }
@@ -5083,7 +5234,26 @@ static void watch_semaphores(MvkCall *call)
   for (uint32_t i = 0; i < n && !d->error; i++) {
     VkSemaphore semaphore = (VkSemaphore)mvk_get_handle(d, 0);
     uint64_t value = mvk_get_u64(d);
-    bool known = !semaphore;
+    if (!semaphore)
+      continue;
+    bool mirrored = false;
+    for (uint32_t k = 0; k < c->watch_count; k++) {
+      MvkWatch *w = &c->watches[k];
+      if (w->slot >= 0 && w->semaphore == semaphore) {
+        mirrored = true;
+        if (!w->saturated && value > w->target) {
+          w->target = value;
+          w->queue = VK_NULL_HANDLE;
+        }
+        if (!w->saturated && w->target >= w->value &&
+            (!c->watch_in_vk || !w->waiting))
+          added = true;
+        break;
+      }
+    }
+    if (mirrored)
+      continue;
+    bool known = false;
     for (uint32_t k = 0; k < c->watch_count && !known; k++) {
       known =
         c->watches[k].slot < 0 &&
@@ -5196,6 +5366,7 @@ static void run_hand(MvkCall *call)
     case MVK_OP_HDR_METADATA: mvk_wsi_hdr_metadata(call); break;
     case MVK_OP_GET_DESCRIPTOR: get_descriptor(call); break;
     case MVK_OP_WRITE_DESCRIPTORS: write_descriptors(call); break;
+    case MVK_OP_DEVICE_TIMESTAMP: device_timestamp(call); break;
     case MVK_OP_D12_MAPPING: mvk_d12pipe_map(call); break;
     case MVK_OP_WATCH_SEMAPHORES: watch_semaphores(call); break;
     case MVK_OP_MIRROR_SEMAPHORE: mirror_semaphore(call); break;

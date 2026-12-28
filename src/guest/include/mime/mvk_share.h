@@ -32,6 +32,24 @@ typedef struct VkPresentPointMIME {
 typedef VkResult(VKAPI_PTR *PFN_vkMxPollSemaphore)(
   VkDevice device, VkSemaphore semaphore, uint64_t target, uint64_t *value
 );
+typedef VkResult(VKAPI_PTR *PFN_vkMxDeviceTimestamp)(
+  VkDevice device, uint64_t *timestamp
+);
+#ifndef MVK_SIGNAL_FLAG_ANY
+#define MVK_SIGNAL_FLAG_ANY 1u
+#define MVK_SIGNAL_FLAG_SIGNAL 2u
+#define MVK_SIGNAL_FLAG_SHARED 4u
+#define MVK_SIGNAL_MAX 64u
+#endif
+
+typedef VkResult(VKAPI_PTR *PFN_vkMxSignalEvent)(
+  VkDevice device, uint64_t device_tag, uint32_t count,
+  const VkSemaphore *semaphores, const uint64_t *values,
+  uint32_t flags, void *event
+);
+typedef void(VKAPI_PTR *PFN_vkMxCancelEvents)(
+  VkDevice device, uint64_t device_tag, uint32_t signal
+);
 
 /*
  * shaders and pipelines are built after their creation returned. the serial of the last call, and how the creations

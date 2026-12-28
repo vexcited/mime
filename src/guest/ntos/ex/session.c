@@ -124,8 +124,10 @@ static void irq_dpc(PKDPC dpc, PVOID context, PVOID a1, PVOID a2)
         KeSetEvent(&g_ctrl_event, 1, FALSE);
     if (bits & MIME_IRQ_INPUT)
         KeSetEvent(&MimeInputReadyEvent, 1, FALSE);
-    if (bits & MIME_IRQ_GPU)
+    if (bits & MIME_IRQ_GPU) {
         KeSetEvent(&MimeGpuEvent, 1, FALSE);
+        PsWin32GpuInterrupt();
+    }
     if (bits & MIME_IRQ_NET)
         AfdInterrupt();
     if (bits & MIME_IRQ_FS)

@@ -1764,6 +1764,7 @@ typedef struct _WIN32_CALLOUTS {
     PVOID *SessionGlobalSlots;
     void(NTAPI *BindGenuineSlot)(ULONG group, ULONG slot, PVOID genuine,
                                  PVOID backing);
+    void(NTAPI *GpuInterrupt)(void);
 } WIN32_CALLOUTS;
 NTKERNELAPI void NTAPI PsEstablishWin32Callouts(WIN32_CALLOUTS *callouts);
 

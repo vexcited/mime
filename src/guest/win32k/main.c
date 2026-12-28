@@ -917,13 +917,14 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
   KeInitializeEvent(&g_lock_event, SynchronizationEvent, FALSE);
   eng_subsystem_init();
   ShellInitialize();
+  VkInitialize();
   static WIN32_CALLOUTS callouts = {
     process_callout, thread_callout, W32ShutdownProcess, W32TimeChange,
     W32FastService,  service_enter,  process_starting,   nullptr,
     0,               nullptr,        0,                  0,
     nullptr,         0,              nullptr,            nullptr,
     nullptr,         0,              nullptr,            nullptr,
-    nullptr,
+    nullptr,         VkGpuInterrupt,
   };
 #ifdef __x86_64__
   if (!W32DispatchInitialize(&callouts)) {

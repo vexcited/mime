@@ -153,6 +153,12 @@ NTSTATUS PsWin32ProcessCallout(PEPROCESS process, BOOLEAN initialize)
     return g_win32.ProcessCallout ? g_win32.ProcessCallout(process, initialize) : STATUS_SUCCESS;
 }
 
+void PsWin32GpuInterrupt(void)
+{
+    if (g_win32.GpuInterrupt)
+        g_win32.GpuInterrupt();
+}
+
 void PsWin32ProcessStarting(PEPROCESS process, BOOLEAN feedback)
 {
     if (g_win32.ProcessStarting)

@@ -365,6 +365,12 @@ static HRESULT create_vulkan_device(D12Device *device, IDXGIAdapter *adapter, co
 #undef X
     vk->vkMxPollSemaphore = (PFN_vkMxPollSemaphore)
       vk->vkGetDeviceProcAddr(vk->device, "vkMxPollSemaphore");
+    vk->vkMxDeviceTimestamp = (PFN_vkMxDeviceTimestamp)
+      vk->vkGetDeviceProcAddr(vk->device, "vkMxDeviceTimestamp");
+    vk->vkMxSignalEvent = (PFN_vkMxSignalEvent)
+      vk->vkGetDeviceProcAddr(vk->device, "vkMxSignalEvent");
+    vk->vkMxCancelEvents = (PFN_vkMxCancelEvents)
+      vk->vkGetDeviceProcAddr(vk->device, "vkMxCancelEvents");
     vk->vkMxShareExportMemory = (PFN_vkMxShareExportMemory)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareExportMemory");
     vk->vkMxShareImportMemory = (PFN_vkMxShareImportMemory)vk->vkGetDeviceProcAddr(vk->device, "vkMxShareImportMemory");
     vk->vkMxShareExportSemaphore =
@@ -1588,14 +1594,19 @@ void D12DeviceLost(D12Device *device, VkResult r)
         return;
     if (InterlockedCompareExchange((volatile LONG *)&device->removed, DXGI_ERROR_DEVICE_REMOVED, S_OK) == S_OK) {
         D12Log("d3d12: device lost");
+        if (device->vk.vkMxCancelEvents)
+            device->vk.vkMxCancelEvents(device->vk.device, (uint64_t)(uintptr_t)device, 1);
         D12FenceWake(device);
     }
 }
 
 static void STDMETHODCALLTYPE device_remove_device(ID3D12Device14 *iface)
 {
-    InterlockedCompareExchange((volatile LONG *)&impl(iface)->removed, DXGI_ERROR_DEVICE_REMOVED, S_OK);
-    D12FenceWake(impl(iface));
+    D12Device *device = impl(iface);
+    InterlockedCompareExchange((volatile LONG *)&device->removed, DXGI_ERROR_DEVICE_REMOVED, S_OK);
+    if (device->vk.vkMxCancelEvents)
+        device->vk.vkMxCancelEvents(device->vk.device, (uint64_t)(uintptr_t)device, 1);
+    D12FenceWake(device);
 }
 
 static void STDMETHODCALLTYPE device_get_copyable_footprints(ID3D12Device14 *iface, const D3D12_RESOURCE_DESC *desc,

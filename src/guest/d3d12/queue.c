@@ -103,6 +103,12 @@ static BOOL grow_array(void **array, UINT *capacity, UINT count, SIZE_T size)
     return TRUE;
 }
 
+static void wait_group_release(D12WaitGroup *g)
+{
+  if (g && InterlockedDecrement(&g->refs) == 0)
+    HeapFree(GetProcessHeap(), 0, g);
+}
+
 /*
  * sets the events of satisfied waits, then waits for any waiting fence's next value or for the wake semaphore,
  * which a new wait signals. A fence nobody waits on any more is let go before the events are set, so a program that
@@ -125,19 +131,35 @@ static DWORD WINAPI waiter_main(void *param)
         UINT64 wakes = 0;
         BOOL stopping = FALSE;
         AcquireSRWLockExclusive(&device->fence_lock);
+        BOOL any_group_done = FALSE;
         for (D12Fence **link = &device->waiting_fences; *link;) {
             D12Fence *fence = *link;
-            UINT64 value = D12FenceValue(fence), next = UINT64_MAX;
+            UINT64 value = D12FenceValue(fence);
             AcquireSRWLockExclusive(&fence->lock);
             for (UINT i = 0; i < fence->wait_count;) {
-                if (fence->waits[i].value <= value) {
-                    if (grow_array((void **)&fired, &fired_capacity, fired_count, sizeof(*fired)))
-                        fired[fired_count++] = fence->waits[i].event;
-                    else
-                        SetEvent(fence->waits[i].event);
+                D12FenceWait w = fence->waits[i];
+                if (w.group && __atomic_load_n(&w.group->done, __ATOMIC_ACQUIRE)) {
                     fence->waits[i] = fence->waits[--fence->wait_count];
+                    wait_group_release(w.group);
+                } else if (w.value <= value) {
+                    fence->waits[i] = fence->waits[--fence->wait_count];
+                    if (w.group) {
+                        if (InterlockedDecrement(&w.group->remaining) == 0) {
+                            __atomic_store_n(&w.group->done, 1, __ATOMIC_RELEASE);
+                            any_group_done = TRUE;
+                            if (grow_array((void **)&fired, &fired_capacity, fired_count, sizeof(*fired)))
+                                fired[fired_count++] = w.group->event;
+                            else
+                                SetEvent(w.group->event);
+                        }
+                        wait_group_release(w.group);
+                    } else {
+                        if (grow_array((void **)&fired, &fired_capacity, fired_count, sizeof(*fired)))
+                            fired[fired_count++] = w.event;
+                        else
+                            SetEvent(w.event);
+                    }
                 } else {
-                    next = D12_MIN(next, fence->waits[i].value);
                     i++;
                 }
             }
@@ -153,6 +175,43 @@ static DWORD WINAPI waiter_main(void *param)
                     fence->iface.lpVtbl->Release(&fence->iface);
                 continue;
             }
+            link = &fence->next_waiting;
+        }
+        /* Prune sibling waits of any multi-fence group that just completed. */
+        if (any_group_done) {
+            for (D12Fence **link = &device->waiting_fences; *link;) {
+                D12Fence *fence = *link;
+                AcquireSRWLockExclusive(&fence->lock);
+                for (UINT i = 0; i < fence->wait_count;) {
+                    D12WaitGroup *g = fence->waits[i].group;
+                    if (g && __atomic_load_n(&g->done, __ATOMIC_ACQUIRE)) {
+                        fence->waits[i] = fence->waits[--fence->wait_count];
+                        wait_group_release(g);
+                    } else {
+                        i++;
+                    }
+                }
+                BOOL empty = !fence->wait_count;
+                ReleaseSRWLockExclusive(&fence->lock);
+                if (empty) {
+                    *link = fence->next_waiting;
+                    fence->next_waiting = nullptr;
+                    fence->waiter_target = 0;
+                    if (grow_array((void **)&done, &done_capacity, done_count, sizeof(*done)))
+                        done[done_count++] = fence;
+                    else
+                        fence->iface.lpVtbl->Release(&fence->iface);
+                    continue;
+                }
+                link = &fence->next_waiting;
+            }
+        }
+        for (D12Fence *fence = device->waiting_fences; fence; fence = fence->next_waiting) {
+            UINT64 next = UINT64_MAX;
+            AcquireSRWLockShared(&fence->lock);
+            for (UINT i = 0; i < fence->wait_count; i++)
+                next = D12_MIN(next, fence->waits[i].value);
+            ReleaseSRWLockShared(&fence->lock);
             if (n + 2 > capacity) {
                 UINT grown = capacity ? capacity * 2 : 16;
                 VkSemaphore *s = HeapAlloc(GetProcessHeap(), 0, grown * sizeof(*s));
@@ -178,7 +237,6 @@ static DWORD WINAPI waiter_main(void *param)
             else {
                 fence->waiter_target = 0;
             }
-            link = &fence->next_waiting;
         }
         BOOL removed = __atomic_load_n(&device->removed, __ATOMIC_ACQUIRE)
                        != S_OK;
@@ -246,8 +304,16 @@ static DWORD WINAPI waiter_main(void *param)
                 fence->next_waiting = nullptr;
                 fence->waiter_target = 0;
                 AcquireSRWLockExclusive(&fence->lock);
-                for (UINT i = 0; i < fence->wait_count; i++)
-                    SetEvent(fence->waits[i].event);
+                for (UINT i = 0; i < fence->wait_count; i++) {
+                    D12FenceWait w = fence->waits[i];
+                    if (w.group) {
+                        if (InterlockedExchange(&w.group->done, 1) == 0)
+                            SetEvent(w.group->event);
+                        wait_group_release(w.group);
+                    } else {
+                        SetEvent(w.event);
+                    }
+                }
                 fence->wait_count = 0;
                 ReleaseSRWLockExclusive(&fence->lock);
                 if (grow_array((void **)&done, &done_capacity, done_count, sizeof(*done)))
@@ -287,8 +353,67 @@ void D12FenceWake(D12Device *device)
     WakeAllConditionVariable(&device->waiter_cv);
 }
 
+static void fence_destroy_now(D12Fence *fence)
+{
+  D12Device *device = fence->child.device;
+  if (fence->entry)
+    device->shared.adapter->lpVtbl->ReleaseSemaphore(
+      device->shared.adapter, device->shared.vk, fence->entry
+    );
+  else
+    device->vk.vkDestroySemaphore(device->vk.device, fence->semaphore, nullptr);
+  MimeShareClose(&fence->share);
+  HeapFree(GetProcessHeap(), 0, fence->gpu_signals);
+  HeapFree(GetProcessHeap(), 0, fence->waits);
+  D12ChildRelease(&fence->child);
+  HeapFree(GetProcessHeap(), 0, fence);
+}
+
+static void fence_note_kernel_wait(D12Fence *fence, UINT64 value)
+{
+  UINT64 cur = __atomic_load_n(&fence->kernel_wait_max, __ATOMIC_ACQUIRE);
+  while (value > cur) {
+    if (__atomic_compare_exchange_n(
+      &fence->kernel_wait_max, &cur, value, 0,
+      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+    ))
+      break;
+  }
+}
+
+static void fence_sweep_deferred(D12Device *device, BOOL all)
+{
+  if (!__atomic_load_n(&device->deferred_fences, __ATOMIC_ACQUIRE))
+    return;
+
+  D12Fence *ready = nullptr;
+  AcquireSRWLockExclusive(&device->fence_lock);
+  for (D12Fence **link = &device->deferred_fences; *link;) {
+    D12Fence *f = *link;
+    UINT64 target = __atomic_load_n(&f->kernel_wait_max, __ATOMIC_ACQUIRE);
+    if (all || D12FenceValue(f) >= target) {
+      *link = f->next_deferred;
+      f->next_deferred = ready;
+      ready = f;
+    }
+    else {
+      link = &f->next_deferred;
+    }
+  }
+  ReleaseSRWLockExclusive(&device->fence_lock);
+
+  while (ready) {
+    D12Fence *f = ready;
+    ready = f->next_deferred;
+    fence_destroy_now(f);
+  }
+}
+
 void D12FenceWaiterStop(D12Device *device)
 {
+    if (device->vk.vkMxCancelEvents)
+        device->vk.vkMxCancelEvents(device->vk.device, (uint64_t)(uintptr_t)device, 0);
+    fence_sweep_deferred(device, TRUE);
     if (!device->waiter)
         return;
     __atomic_store_n(&device->waiter_stop, TRUE, __ATOMIC_RELEASE);
@@ -305,14 +430,9 @@ void D12FenceWaiterStop(D12Device *device)
     device->waiter = nullptr;
 }
 
-static HRESULT add_wait(D12Fence *fence, UINT64 value, HANDLE event)
+static HRESULT add_wait_locked(D12Device *device, D12Fence *fence, UINT64 value, HANDLE event,
+                               D12WaitGroup *group, BOOL *need_vk_wake_out)
 {
-    D12Device *device = fence->child.device;
-    AcquireSRWLockExclusive(&device->fence_lock);
-    if (!device->waiter && !(device->waiter = CreateThread(nullptr, 0, waiter_main, device, 0, nullptr))) {
-        ReleaseSRWLockExclusive(&device->fence_lock);
-        return E_OUTOFMEMORY;
-    }
     AcquireSRWLockExclusive(&fence->lock);
     if (fence->wait_count == fence->wait_capacity) {
         UINT capacity = fence->wait_capacity ? fence->wait_capacity * 2 : 8;
@@ -320,13 +440,12 @@ static HRESULT add_wait(D12Fence *fence, UINT64 value, HANDLE event)
                                            : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(*waits));
         if (!waits) {
             ReleaseSRWLockExclusive(&fence->lock);
-            ReleaseSRWLockExclusive(&device->fence_lock);
             return E_OUTOFMEMORY;
         }
         fence->waits = waits;
         fence->wait_capacity = capacity;
     }
-    fence->waits[fence->wait_count++] = (D12FenceWait){value, event};
+    fence->waits[fence->wait_count++] = (D12FenceWait){value, event, group};
     BOOL listed = fence->wait_count > 1 || fence->next_waiting || device->waiting_fences == fence;
     ReleaseSRWLockExclusive(&fence->lock);
     if (!listed) {
@@ -335,10 +454,23 @@ static HRESULT add_wait(D12Fence *fence, UINT64 value, HANDLE event)
         device->waiting_fences = fence;
         fence->waiter_target = 0;
     }
-    BOOL need_vk_wake = !listed || !fence->waiter_target ||
-      value < fence->waiter_target;
+    if (!listed || !fence->waiter_target || value < fence->waiter_target)
+        *need_vk_wake_out = TRUE;
+    return S_OK;
+}
+
+static HRESULT add_wait(D12Fence *fence, UINT64 value, HANDLE event)
+{
+    D12Device *device = fence->child.device;
+    AcquireSRWLockExclusive(&device->fence_lock);
+    if (!device->waiter && !(device->waiter = CreateThread(nullptr, 0, waiter_main, device, 0, nullptr))) {
+        ReleaseSRWLockExclusive(&device->fence_lock);
+        return E_OUTOFMEMORY;
+    }
+    BOOL need_vk_wake = FALSE;
+    HRESULT hr = add_wait_locked(device, fence, value, event, nullptr, &need_vk_wake);
     BOOL in_vk = device->waiter_in_vk;
-    if (need_vk_wake && in_vk && !device->waiter_woke &&
+    if (SUCCEEDED(hr) && need_vk_wake && in_vk && !device->waiter_woke &&
         GetCurrentThreadId() != device->waiter_id) {
       device->waiter_woke = TRUE;
       VkSemaphoreSignalInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
@@ -347,9 +479,9 @@ static HRESULT add_wait(D12Fence *fence, UINT64 value, HANDLE event)
       device->vk.vkSignalSemaphore(device->vk.device, &signal);
     }
     ReleaseSRWLockExclusive(&device->fence_lock);
-    if (!in_vk)
+    if (SUCCEEDED(hr) && !in_vk)
       WakeAllConditionVariable(&device->waiter_cv);
-    return S_OK;
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE fence_query(ID3D12Fence1 *iface, REFIID riid, void **out)
@@ -369,21 +501,26 @@ static ULONG STDMETHODCALLTYPE fence_add_ref(ID3D12Fence1 *iface) { return Inter
 
 static ULONG STDMETHODCALLTYPE fence_release(ID3D12Fence1 *iface)
 {
-    D12Fence *fence = fence_impl(iface);
-    ULONG refs = InterlockedDecrement(&fence->child.refs);
-    if (!refs) {
-        D12Device *device = fence->child.device;
-        if (fence->entry)
-            device->shared.adapter->lpVtbl->ReleaseSemaphore(device->shared.adapter, device->shared.vk, fence->entry);
-        else
-            device->vk.vkDestroySemaphore(device->vk.device, fence->semaphore, nullptr);
-        MimeShareClose(&fence->share);
-        HeapFree(GetProcessHeap(), 0, fence->gpu_signals);
-        HeapFree(GetProcessHeap(), 0, fence->waits);
-        D12ChildRelease(&fence->child);
-        HeapFree(GetProcessHeap(), 0, fence);
+  D12Fence *fence = fence_impl(iface);
+  ULONG refs = InterlockedDecrement(&fence->child.refs);
+  if (!refs) {
+    D12Device *device = fence->child.device;
+    UINT64 target = __atomic_load_n(&fence->kernel_wait_max, __ATOMIC_ACQUIRE);
+    BOOL pending = target > 0 &&
+      __atomic_load_n(&device->removed, __ATOMIC_ACQUIRE) == S_OK &&
+      (__atomic_load_n(&fence->queued, __ATOMIC_ACQUIRE) >= target ||
+       (fence->flags & D3D12_FENCE_FLAG_SHARED)) &&
+      D12FenceValue(fence) < target;
+    if (pending) {
+      AcquireSRWLockExclusive(&device->fence_lock);
+      fence->next_deferred = device->deferred_fences;
+      device->deferred_fences = fence;
+      ReleaseSRWLockExclusive(&device->fence_lock);
+      return 0;
     }
-    return refs;
+    fence_destroy_now(fence);
+  }
+  return refs;
 }
 
 static HRESULT STDMETHODCALLTYPE fence_get_private_data(ID3D12Fence1 *iface, REFGUID guid, UINT *size, void *data)
@@ -467,6 +604,8 @@ static HRESULT STDMETHODCALLTYPE fence_set_event_on_completion(
 )
 {
   D12Fence *fence = fence_impl(iface);
+  D12Device *device = fence->child.device;
+  fence_sweep_deferred(device, FALSE);
   if (!value || fence_poll(fence, value) >= value) {
     if (event)
       SetEvent(event);
@@ -475,6 +614,20 @@ static HRESULT STDMETHODCALLTYPE fence_set_event_on_completion(
   if (!event) {
     fence_block(fence, value);
     return S_OK;
+  }
+  if (device->vk.vkMxSignalEvent) {
+    UINT32 kflags = (fence->flags & D3D12_FENCE_FLAG_SHARED)
+      ? MVK_SIGNAL_FLAG_SHARED : 0;
+    VkResult r = device->vk.vkMxSignalEvent(
+      device->vk.device, (uint64_t)(uintptr_t)device,
+      1, &fence->semaphore, &value, kflags, event
+    );
+    if (r == VK_SUCCESS) {
+      fence_note_kernel_wait(fence, value);
+      return S_OK;
+    }
+    if (r == VK_ERROR_INVALID_EXTERNAL_HANDLE)
+      return E_INVALIDARG;
   }
   return add_wait(fence, value, event);
 }
@@ -642,6 +795,7 @@ static D12Fence *alloc_fence(D12Device *device, UINT64 value, D3D12_FENCE_FLAGS 
 
 HRESULT D12CreateFence(D12Device *device, UINT64 value, D3D12_FENCE_FLAGS flags, D12Fence **out)
 {
+    fence_sweep_deferred(device, FALSE);
     D12Fence *fence = alloc_fence(device, value, flags);
     if (!fence)
         return E_OUTOFMEMORY;
@@ -663,40 +817,133 @@ HRESULT D12CreateFence(D12Device *device, UINT64 value, D3D12_FENCE_FLAGS flags,
     return S_OK;
 }
 
-/* SetEventOnMultipleFenceCompletion: each fence is waited on in turn, and the event set once all or any are done. */
+/* SetEventOnMultipleFenceCompletion: registers a grouped wait for all or any fences. */
 HRESULT D12SetEventOnFences(D12Device *device, ID3D12Fence *const *fences, const UINT64 *values, UINT count,
                             UINT flags, HANDLE event)
 {
     if (!count || !fences || !values)
         return E_INVALIDARG;
-    BOOL any = flags & 1;
-    UINT done = 0;
-    for (UINT i = 0; i < count; i++)
-        if (D12FenceValue(D12FenceFrom(fences[i])) >= values[i])
+    BOOL any = (flags & 1) != 0;
+    D12Fence *local_f[64];
+    UINT64 local_v[64];
+    D12Fence **pending_f = count <= RTL_NUMBER_OF(local_f)
+      ? local_f
+      : HeapAlloc(GetProcessHeap(), 0, count * sizeof(*pending_f));
+    UINT64 *pending_v = count <= RTL_NUMBER_OF(local_v)
+      ? local_v
+      : HeapAlloc(GetProcessHeap(), 0, count * sizeof(*pending_v));
+    if (!pending_f || !pending_v) {
+        if (pending_f && pending_f != local_f)
+            HeapFree(GetProcessHeap(), 0, pending_f);
+        if (pending_v && pending_v != local_v)
+            HeapFree(GetProcessHeap(), 0, pending_v);
+        return E_OUTOFMEMORY;
+    }
+
+    UINT done = 0, pending = 0;
+    for (UINT i = 0; i < count; i++) {
+        D12Fence *f = D12FenceFrom(fences[i]);
+        if (!f) {
+            if (pending_f != local_f)
+                HeapFree(GetProcessHeap(), 0, pending_f);
+            if (pending_v != local_v)
+                HeapFree(GetProcessHeap(), 0, pending_v);
+            return E_INVALIDARG;
+        }
+        if (D12FenceValue(f) >= values[i]) {
             done++;
+        } else {
+            pending_f[pending] = f;
+            pending_v[pending] = values[i];
+            pending++;
+        }
+    }
+
+    HRESULT hr = S_OK;
+    BOOL handled = FALSE;
+    fence_sweep_deferred(device, FALSE);
     if (done == count || (any && done)) {
         if (event)
             SetEvent(event);
-        return S_OK;
-    }
-    if (!event) {
+        handled = TRUE;
+    } else if (!event) {
         fences_block(device, count, fences, values, any);
-        return S_OK;
-    }
-    if (any) {
-        for (UINT i = 0; i < count; i++) {
-            HRESULT hr = add_wait(D12FenceFrom(fences[i]), values[i], event);
-            if (FAILED(hr))
-                return hr;
+        handled = TRUE;
+    } else if (pending <= MVK_SIGNAL_MAX && device->vk.vkMxSignalEvent) {
+        VkSemaphore sems[MVK_SIGNAL_MAX];
+        UINT32 kflags = any ? MVK_SIGNAL_FLAG_ANY : 0;
+        for (UINT i = 0; i < pending; i++) {
+            sems[i] = pending_f[i]->semaphore;
+            if (pending_f[i]->flags & D3D12_FENCE_FLAG_SHARED)
+                kflags |= MVK_SIGNAL_FLAG_SHARED;
         }
-        return S_OK;
+        VkResult r = device->vk.vkMxSignalEvent(
+          device->vk.device, (uint64_t)(uintptr_t)device,
+          pending, sems, pending_v, kflags, event
+        );
+        if (r == VK_SUCCESS) {
+            for (UINT i = 0; i < pending; i++)
+                fence_note_kernel_wait(pending_f[i], pending_v[i]);
+            handled = TRUE;
+        } else if (r == VK_ERROR_INVALID_EXTERNAL_HANDLE) {
+            hr = E_INVALIDARG;
+            handled = TRUE;
+        }
     }
-    if (count == 1)
-        return add_wait(D12FenceFrom(fences[0]), values[0], event);
-    for (UINT i = 0; i < count; i++)
-        fence_block(D12FenceFrom(fences[i]), values[i]);
-    SetEvent(event);
-    return S_OK;
+
+    if (handled) {
+    } else if (pending == 1) {
+        hr = add_wait(pending_f[0], pending_v[0], event);
+    } else {
+        D12WaitGroup *group = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*group));
+        if (!group) {
+            hr = E_OUTOFMEMORY;
+        } else {
+            group->event = event;
+            group->remaining = any ? 1 : (LONG)pending;
+            group->refs = (LONG)pending;
+            group->done = 0;
+            AcquireSRWLockExclusive(&device->fence_lock);
+            if (!device->waiter &&
+                !(device->waiter = CreateThread(nullptr, 0, waiter_main, device, 0, nullptr))) {
+                ReleaseSRWLockExclusive(&device->fence_lock);
+                HeapFree(GetProcessHeap(), 0, group);
+                hr = E_OUTOFMEMORY;
+            } else {
+                BOOL need_vk_wake = FALSE;
+                UINT added = 0;
+                for (; added < pending; added++) {
+                    hr = add_wait_locked(device, pending_f[added], pending_v[added],
+                                         nullptr, group, &need_vk_wake);
+                    if (FAILED(hr))
+                        break;
+                }
+                if (FAILED(hr)) {
+                    __atomic_store_n(&group->done, 1, __ATOMIC_RELEASE);
+                    for (UINT k = added; k < pending; k++)
+                        wait_group_release(group);
+                }
+                BOOL in_vk = device->waiter_in_vk;
+                if (added && need_vk_wake && in_vk && !device->waiter_woke &&
+                    GetCurrentThreadId() != device->waiter_id) {
+                    device->waiter_woke = TRUE;
+                    VkSemaphoreSignalInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+                    signal.semaphore = device->waiter_wake;
+                    signal.value = (UINT64)++device->waiter_wakes;
+                    device->vk.vkSignalSemaphore(device->vk.device, &signal);
+                }
+                ReleaseSRWLockExclusive(&device->fence_lock);
+                if (added && !in_vk)
+                    WakeAllConditionVariable(&device->waiter_cv);
+            }
+        }
+    }
+
+    if (pending_f != local_f)
+        HeapFree(GetProcessHeap(), 0, pending_f);
+    if (pending_v != local_v)
+        HeapFree(GetProcessHeap(), 0, pending_v);
+    return hr;
 }
 
 /* ------------------------------------------------------------------ queues */
@@ -1352,11 +1599,22 @@ static HRESULT STDMETHODCALLTYPE queue_get_timestamp_frequency(ID3D12CommandQueu
     return S_OK;
 }
 
-/* guessed: Vulkan cannot tie the gpu clock to the cpu's here, so the gpu timestamp is the cpu's in its units. */
 static HRESULT STDMETHODCALLTYPE queue_get_clock_calibration(ID3D12CommandQueue *iface, UINT64 *gpu, UINT64 *cpu)
 {
     if (!gpu || !cpu)
         return E_INVALIDARG;
+    D12Device *device = queue_impl(iface)->child.device;
+    if (device->vk.vkMxDeviceTimestamp) {
+        LARGE_INTEGER t0, t1;
+        uint64_t ticks = 0;
+        QueryPerformanceCounter(&t0);
+        if (device->vk.vkMxDeviceTimestamp(device->vk.device, &ticks) == VK_SUCCESS) {
+            QueryPerformanceCounter(&t1);
+            *cpu = (UINT64)(t0.QuadPart + ((t1.QuadPart - t0.QuadPart) / 2));
+            *gpu = ticks;
+            return S_OK;
+        }
+    }
     LARGE_INTEGER counter, frequency;
     QueryPerformanceCounter(&counter);
     QueryPerformanceFrequency(&frequency);

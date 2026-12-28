@@ -62,6 +62,7 @@ struct MvkConnection {
     bool splits;       /* a pass takes commands and secondary command buffers. */
     bool merges_draws; /* VK_EXT_multi_draw, while no shader reads the draw index. */
     bool merges_indirect; /* one indirect call may hold several draws. */
+    PFN_vkGetCalibratedTimestampsKHR calibrated_timestamps;
     struct MvkD12PipeCache *d12pipe; /* host-side DXIL stage cache and GPL library cache; see d12pipe.c. */
     pthread_mutex_t queue_lock; /* the queues, which the presenting thread submits to as well. */
     uint32_t queue_count;
@@ -102,6 +103,7 @@ struct MvkConnection {
     pthread_t watcher;
     bool watching;
     volatile bool watch_stop;
+    volatile bool device_lost;
     bool watch_in_vk;
     bool wake_pending;
     uint64_t watch_calls; /* times the watcher was asked to look again. */
@@ -162,6 +164,7 @@ void mvk_bind_id(MvkCall *c, uint64_t id, uint64_t handle);
 void mvk_prefault(void *host, uint64_t span);
 uint64_t mvk_host_id(MvkEncoder *e, uint64_t handle);
 void mvk_check(MvkCall *c, VkResult result, const char *what);
+void mvk_device_lost(MvkConnection *c, VkResult result);
 void mvk_unsupported(MvkCall *c, const char *what);
 /* a call whose arguments did not decode: not run, an error for the guest. */
 void mvk_malformed(MvkCall *c, const char *what);

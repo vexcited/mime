@@ -2549,6 +2549,7 @@ static VkResult submit_locked(MvkConnection *c, VkQueue queue, const VkSubmitInf
     pthread_mutex_lock(&c->queue_lock);
     VkResult r = c->fn.vkQueueSubmit(queue, 1, submit, fence);
     pthread_mutex_unlock(&c->queue_lock);
+    mvk_device_lost(c, r);
     return r;
 }
 
@@ -3009,6 +3010,7 @@ static bool show(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t family,
         r = c->fn.vkQueueSubmit(queue, 1, &submit, f->fences[0]);
         if (r != VK_SUCCESS) {
             pthread_mutex_unlock(&c->queue_lock);
+            mvk_device_lost(c, r);
             if (landing)
                 mime_ui_vk_landed(frame);
             return false;
@@ -3041,6 +3043,7 @@ static bool show(MvkConnection *c, Presenter *p, VkQueue queue, uint32_t family,
         r = w->QueuePresent(queue, &info);
         pthread_rwlock_unlock(&g_swapchain_lock);
         pthread_mutex_unlock(&c->queue_lock);
+        mvk_device_lost(c, r);
         /* An obsolete or lost surface still enqueues the presentation. */
         if (c->present_fences && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR ||
             r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR))

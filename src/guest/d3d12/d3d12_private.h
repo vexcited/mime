@@ -229,6 +229,9 @@ typedef struct D12Vk {
 #undef X
     /* mime's vulkan-1.dll extensions to share memory and semaphores with other processes. */
     PFN_vkMxPollSemaphore vkMxPollSemaphore;
+    PFN_vkMxDeviceTimestamp vkMxDeviceTimestamp;
+    PFN_vkMxSignalEvent vkMxSignalEvent;
+    PFN_vkMxCancelEvents vkMxCancelEvents;
     PFN_vkMxShareExportMemory vkMxShareExportMemory;
     PFN_vkMxShareImportMemory vkMxShareImportMemory;
     PFN_vkMxShareExportSemaphore vkMxShareExportSemaphore;
@@ -717,9 +720,17 @@ D12CommandSignature *D12CommandSignatureFrom(ID3D12CommandSignature *iface);
 
 /* ------------------------------------------------------------------ fences and queues */
 
+typedef struct D12WaitGroup {
+    HANDLE event;
+    volatile LONG remaining;
+    volatile LONG refs;
+    volatile LONG done;
+} D12WaitGroup;
+
 typedef struct D12FenceWait {
     UINT64 value;
     HANDLE event;
+    D12WaitGroup *group;
 } D12FenceWait;
 
 typedef struct D12Fence {
@@ -743,7 +754,9 @@ typedef struct D12Fence {
   D12FenceWait *waits;
   UINT wait_count, wait_capacity;
   UINT64 waiter_target;
+  volatile UINT64 kernel_wait_max;
   struct D12Fence *next_waiting;
+  struct D12Fence *next_deferred;
 
   MimeShare share;
   /* The process table owns the semaphore when other fences share it. */
@@ -1223,6 +1236,7 @@ struct D12Device {
     SRWLOCK fence_lock;
     CONDITION_VARIABLE waiter_cv;
     D12Fence *waiting_fences;
+    D12Fence *deferred_fences;
     HANDLE waiter;
     VkSemaphore waiter_wake;
     volatile LONG64 waiter_wakes;

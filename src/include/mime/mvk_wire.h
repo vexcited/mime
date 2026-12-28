@@ -65,6 +65,31 @@ _Static_assert(sizeof(MvkHeader) <= MVK_HEADER_SIZE, "the header fits its page")
 /* NtGdiMimeVkWait with this serial bit waits for events to differ from the remaining bits. */
 #define MVK_WAIT_EVENTS (1ull << 63)
 #define MVK_WAIT_SECONDARY (1ull << 62)
+#define MVK_WAIT_SIGNAL (1ull << 61)
+
+#define MVK_SIGNAL_WAIT 0u
+#define MVK_SIGNAL_CANCEL 1u
+
+#define MVK_SIGNAL_FLAG_ANY 1u
+#define MVK_SIGNAL_FLAG_SIGNAL 2u
+#define MVK_SIGNAL_FLAG_SHARED 4u
+
+#define MVK_SIGNAL_MAX 64u
+
+typedef struct MvkSignalEntry {
+  uint32_t slot;
+  uint32_t reserved;
+  uint64_t target;
+} MvkSignalEntry;
+
+typedef struct MvkSignalRequest {
+  uint64_t event_handle;
+  uint64_t device_tag;
+  uint32_t flags;
+  uint32_t count;
+  MvkSignalEntry entries[MVK_SIGNAL_MAX];
+} MvkSignalRequest;
+
 /* in the size of a block: a place for video memory, with no memory of its own. */
 #define MVK_BLOCK_VRAM 1u
 
@@ -148,6 +173,7 @@ enum {
     MVK_OP_D12_CREATE_COMPUTE_PIPELINE,  /* host-side DXIL->SPIR-V compute pipeline creation. */
     MVK_OP_D12_MAPPING,             /* where the shaders of a root signature find their descriptors. */
     MVK_OP_WRITE_DESCRIPTORS,       /* heap descriptors, returned or written to mapped video memory. */
+    MVK_OP_DEVICE_TIMESTAMP,        /* calibrated GPU timestamp ticks in the device clock domain. */
     MVK_OP_HAND_END,
 };
 

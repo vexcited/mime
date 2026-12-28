@@ -1642,6 +1642,11 @@ static VkResult wait_semaphores(
     mvk_put_u64(e, 0);
     VkResult r = result_call(e);
     if (r != VK_TIMEOUT || !mvk_remaining(deadline)) {
+      if (r == VK_SUCCESS && mirrored &&
+          !(info->flags & VK_SEMAPHORE_WAIT_ANY_BIT)) {
+        for (uint32_t i = 0; i < info->semaphoreCount; i++)
+          advance_mirror(slots[i], info->pValues[i]);
+      }
       if (mirrored)
         record_wait_dur(slots[0], start);
       return r;
@@ -1690,6 +1695,106 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxPollSemaphore(
 )
 {
   return query_semaphore(device, semaphore, value, TRUE, target);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkMxDeviceTimestamp(
+  VkDevice device, uint64_t *timestamp
+)
+{
+  if (!timestamp)
+    return VK_ERROR_UNKNOWN;
+  MvkEncoder *e = mvk_device_begin(device, MVK_OP_DEVICE_TIMESTAMP);
+  MvkDecoder *d = mvk_call_wait(e);
+  if (!d)
+    return VK_ERROR_DEVICE_LOST;
+  VkResult r = (VkResult)mvk_get_u32(d);
+  *timestamp = mvk_get_u64(d);
+  mvk_call_done(d);
+  return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkMxSignalEvent(
+  VkDevice device, uint64_t device_tag, uint32_t count,
+  const VkSemaphore *semaphores, const uint64_t *values,
+  uint32_t flags, void *event
+)
+{
+  volatile uint64_t *host = mvk_mirrors();
+  if (!host || !count || count > MVK_SIGNAL_MAX || !semaphores || !values ||
+      !event)
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+
+  MvkSignalRequest req;
+  VkSemaphore pending_sems[MVK_SIGNAL_MAX];
+  BOOL any = (flags & MVK_SIGNAL_FLAG_ANY) != 0;
+  BOOL already = FALSE;
+  uint32_t pending = 0;
+
+  AcquireSRWLockShared(&g_mirror_lock);
+  for (uint32_t i = 0; i < count; i++) {
+    int slot = semaphores[i] ? find_mirror((uint64_t)semaphores[i]) : -1;
+    if (slot < 0) {
+      ReleaseSRWLockShared(&g_mirror_lock);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    uint64_t hval = __atomic_load_n(&host[slot], __ATOMIC_ACQUIRE);
+    uint64_t sval = __atomic_load_n(&g_mirrors[slot].signaled,
+                                    __ATOMIC_ACQUIRE);
+    BOOL reached = hval >= values[i] || sval >= values[i];
+    if (any && reached) {
+      already = TRUE;
+      break;
+    }
+    if (!reached) {
+      req.entries[pending].slot = (uint32_t)slot;
+      req.entries[pending].reserved = 0;
+      req.entries[pending].target = values[i];
+      pending_sems[pending] = semaphores[i];
+      pending++;
+    }
+  }
+  ReleaseSRWLockShared(&g_mirror_lock);
+
+  if (already || !pending) {
+    SetEvent((HANDLE)event);
+    return VK_SUCCESS;
+  }
+
+  if (flags & MVK_SIGNAL_FLAG_SHARED) {
+    MvkEncoder *e = mvk_device_begin(device, MVK_OP_WATCH_SEMAPHORES);
+    mvk_put_u32(e, pending);
+    for (uint32_t i = 0; i < pending; i++) {
+      mvk_put_u64(e, (uint64_t)pending_sems[i]);
+      mvk_put_u64(e, req.entries[i].target);
+    }
+    mvk_call_end(e);
+  }
+
+  req.event_handle = (uint64_t)(uintptr_t)event;
+  req.device_tag = device_tag;
+  req.flags = any ? MVK_SIGNAL_FLAG_ANY : 0;
+  req.count = pending;
+
+  NTSTATUS st = mvk_signal_event_op(&req, MVK_SIGNAL_WAIT);
+  if (NT_SUCCESS(st))
+    return VK_SUCCESS;
+  if (st == STATUS_INVALID_HANDLE || st == STATUS_OBJECT_TYPE_MISMATCH ||
+      st == STATUS_ACCESS_DENIED)
+    return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+  return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkMxCancelEvents(
+  VkDevice device, uint64_t device_tag, uint32_t signal
+)
+{
+  (void)device;
+  MvkSignalRequest req;
+  req.event_handle = 0;
+  req.device_tag = device_tag;
+  req.flags = signal ? MVK_SIGNAL_FLAG_SIGNAL : 0;
+  req.count = 0;
+  mvk_signal_event_op(&req, MVK_SIGNAL_CANCEL);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore, uint64_t *value)

@@ -1103,6 +1103,7 @@ PVOID KiGetWin32kServiceRoutine(ULONG index, BOOLEAN filter);
 NTSTATUS PsWin32ProcessCallout(PEPROCESS process, BOOLEAN initialize);
 void PsWin32ProcessStarting(PEPROCESS process, BOOLEAN feedback);
 NTSTATUS PsWin32ThreadCallout(PETHREAD thread, BOOLEAN initialize);
+void PsWin32GpuInterrupt(void);
 ULONG PsWin32ShutdownProcess(PEPROCESS process, const MX_SHUTDOWN_CONTEXT *context);
 /* ps/shutdown.c. */
 void PsShutdownInitialize(void);

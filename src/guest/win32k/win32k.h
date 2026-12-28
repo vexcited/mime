@@ -1659,6 +1659,8 @@ void InputHostDragStep(WND *w, LONG dx, LONG dy, LONG cursor_dx, LONG cursor_dy)
 void InputReleaseLeftButton(void);         /* another host program pastes a clipboard format owned by the session. */
 void GpuFreeProcess(W32PROCESS *p);
 void WddmFreeProcess(W32PROCESS *p);
+void VkInitialize(void);
+void NTAPI VkGpuInterrupt(void);
 void VkFreeProcess(W32PROCESS *p);
 /* the kicks the kernel asks for before it takes any lock, see W32FastService. */
 BOOLEAN VkFastKick(ULONG64 *result);

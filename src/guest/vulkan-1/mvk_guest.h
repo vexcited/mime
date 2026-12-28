@@ -122,6 +122,18 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMxWriteDescriptors(
 VKAPI_ATTR VkResult VKAPI_CALL vkMxPollSemaphore(
   VkDevice device, VkSemaphore semaphore, uint64_t target, uint64_t *value
 );
+VKAPI_ATTR VkResult VKAPI_CALL vkMxDeviceTimestamp(
+  VkDevice device, uint64_t *timestamp
+);
+VKAPI_ATTR VkResult VKAPI_CALL vkMxSignalEvent(
+  VkDevice device, uint64_t device_tag, uint32_t count,
+  const VkSemaphore *semaphores, const uint64_t *values,
+  uint32_t flags, void *event
+);
+VKAPI_ATTR void VKAPI_CALL vkMxCancelEvents(
+  VkDevice device, uint64_t device_tag, uint32_t signal
+);
+NTSTATUS mvk_signal_event_op(const MvkSignalRequest *req, ULONG op);
 void mvk_call_done(MvkDecoder *d);
 uint64_t mvk_last_serial(void);
 VkResult mvk_build_status(uint64_t before, uint64_t last);
