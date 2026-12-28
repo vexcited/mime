@@ -968,10 +968,13 @@ WTSAPI BOOL WINAPI WTSWaitSystemEvent(
     return FALSE;
   }
   *event_flags = 0;
-  if (mask == 0 || (mask & 1u)) {
+  if (mask & 0x80000000u) {
     if (g_wts_sys_event) {
       SetEvent(g_wts_sys_event);
     }
+    return TRUE;
+  }
+  if (mask != 0x7FFFFFFFu && (mask & 0xFBu) == 0) {
     return TRUE;
   }
   if (!g_wts_sys_event) {
