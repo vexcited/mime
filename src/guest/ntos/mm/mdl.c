@@ -693,7 +693,7 @@ void NTAPI MmMapMemoryDumpMdl(PMDL mdl)
   BOOLEAN irq_on = KiInterruptsEnabled();
   ULONG64 irq = KiDisableInterrupts();
   if (__atomic_load_n(&g_dump_windows_ready, __ATOMIC_ACQUIRE) &&
-      (!irq_on || KeGetPcr()->Irql >= DISPATCH_LEVEL)) {
+      (!irq_on || KiCurrentIrql() >= DISPATCH_LEVEL)) {
     ULONG cpu = KeGetCurrentPrcb()->Number;
     if (cpu < MAXIMUM_PROCESSORS && g_dump_windows[cpu]) {
       map_dump_local(cpu, mdl);

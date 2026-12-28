@@ -957,7 +957,9 @@ KiTrapCommon:
     movq    %rbx, %rsp
     jmp     KiExceptionExit
     /* a routine of KeIpiGenericCall runs at IPI_LEVEL while its caller holds the kernel lock, so traps in it must not wait for the lock. */
-6:  cmpb    $2, %gs:KPCR_IRQL           /* DISPATCH_LEVEL */
+6:  cmpb    $0, %gs:KPCR_GENERIC_ACTIVE
+    jne     3f
+    cmpb    $2, %gs:KPCR_IRQL           /* DISPATCH_LEVEL */
     ja      3f
     cmpb    $0, %gs:KPCR_IDLE_SLEEPING
     je      10f

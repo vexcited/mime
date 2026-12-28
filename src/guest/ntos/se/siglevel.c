@@ -61,7 +61,7 @@ static TURN begin_turn(void)
 {
   TURN turn = {.Interrupts = KiDisableInterrupts()};
 
-  turn.Held = KeGetPcr()->Irql < DISPATCH_LEVEL &&
+  turn.Held = KiCurrentIrql() < DISPATCH_LEVEL &&
               KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number &&
               !KiDispatcherLockHeld();
   if (turn.Held)

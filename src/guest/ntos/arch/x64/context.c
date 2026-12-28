@@ -648,6 +648,8 @@ void KiIdleWait(void)
 {
     PKPCR pcr = KeGetPcr();
     PKPRCB prcb = pcr->CurrentPrcb;
+    if (KiCurrentIrql() != PASSIVE_LEVEL)
+        KiSetIrql(pcr, PASSIVE_LEVEL);
     BOOLEAN mwaitx = HalBootInfo->idle_mwaitx != 0;
     BOOLEAN sleeps = mwaitx || HalBootInfo->idle_mwait;
     if (!prcb->IdlePoll) {

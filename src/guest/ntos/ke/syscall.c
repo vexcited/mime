@@ -673,7 +673,7 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
         }
         ULONG64 answer;
         if (!g_win32.FastService ||
-            pcr->Irql != PASSIVE_LEVEL || current->KernelApcPending || current->Terminating || current->UserApcPending ||
+            KiCurrentIrql() != PASSIVE_LEVEL || current->KernelApcPending || current->Terminating || current->UserApcPending ||
             pcr->Prcb.DpcPending || current->ContextSetInService || ((PETHREAD)current)->PendingException ||
             gdi_batch_pending(current) || !g_win32.FastService(number, KI_SERVICE_REGISTER_ARG(frame, 0), &answer))
             return 0;
@@ -742,7 +742,7 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
     default:
         return 0;
     }
-    if (KeGetPcr()->Irql != PASSIVE_LEVEL)
+    if (KiCurrentIrql() != PASSIVE_LEVEL)
         return 0;
 
     /* what is not plain is left to the usual way, with its status and its exception: nothing is done before. */
@@ -1030,12 +1030,12 @@ ULONG KiFastSystemService(PKTRAP_FRAME frame)
         for (;;) {
             pcr = KeGetPcr();
             owned = KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number;
-            if (owned || !pcr->Prcb.DispatchPending || pcr->Irql != PASSIVE_LEVEL)
+            if (owned || !pcr->Prcb.DispatchPending || KiCurrentIrql() != PASSIVE_LEVEL)
                 break;
             /* a thread it woke may take this processor, and this one resumes on any. */
             KiCheckPreemption();
         }
-        if (!owned && pcr->Irql == PASSIVE_LEVEL) {
+        if (!owned && KiCurrentIrql() == PASSIVE_LEVEL) {
             if (output_count) {
                 /*
                  * the processor a thread resumes on was not in user mode for those that change the address space.

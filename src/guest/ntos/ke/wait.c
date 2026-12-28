@@ -133,7 +133,7 @@ LONG NTAPI KeReleaseMutant(PRKMUTANT mutant, KPRIORITY increment, BOOLEAN abando
     }
     KiReleaseDispatcherLock(s);
     if (owner == KiCurrentThread() && !owner->KernelApcDisable && !owner->SpecialApcDisable &&
-        owner->KernelApcPending && KeGetPcr()->Irql == PASSIVE_LEVEL)
+        owner->KernelApcPending && KiCurrentIrql() == PASSIVE_LEVEL)
         KiDeliverApcs(KernelMode, nullptr);
     return old;
 }
@@ -358,7 +358,7 @@ NTSTATUS KiWaitObjects(ULONG count, PVOID objects[], WAIT_TYPE type, KWAIT_REASO
     for (;;) {
         ULONG64 s = KiAcquireDispatcherLock();
 
-        if (KiHasDeliverableKernelApc(thread) && KeGetPcr()->Irql == PASSIVE_LEVEL) {
+        if (KiHasDeliverableKernelApc(thread) && KiCurrentIrql() == PASSIVE_LEVEL) {
             KiReleaseDispatcherLock(s);
 #ifdef __x86_64__
             /* a service that came without the kernel lock takes it for the apc, and waits on as any other. */

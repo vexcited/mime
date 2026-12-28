@@ -19,15 +19,16 @@ KIRQL NTAPI KfRaiseIrql(KIRQL irql)
 {
     ULONG64 state = KiDisableInterrupts();
     PKPCR pcr = KeGetPcr();
-    KIRQL old = pcr->Irql;
+    KIRQL old = KiCurrentIrql();
+    KIRQL old_sw = pcr->Irql;
     if (irql < old)
         KeBugCheckEx(0x00000009, old, irql, 0, 0); /* IRQL_NOT_GREATER_OR_EQUAL. */
 #ifdef __x86_64__
-    if (irql >= DISPATCH_LEVEL && old < DISPATCH_LEVEL)
+    if (irql >= DISPATCH_LEVEL && old_sw < DISPATCH_LEVEL)
         KiForeignRaiseIrql();
 #endif
-    pcr->Irql = irql;
-    if (irql > DISPATCH_LEVEL && old <= DISPATCH_LEVEL)
+    KiSetIrql(pcr, irql);
+    if (irql > DISPATCH_LEVEL && old_sw <= DISPATCH_LEVEL)
         pcr->SavedInterruptState = state;
     else
         KiRestoreInterrupts(state);
@@ -43,13 +44,14 @@ void NTAPI KeLowerIrql(KIRQL irql)
 {
     ULONG64 state = KiDisableInterrupts();
     PKPCR pcr = KeGetPcr();
-    KIRQL old = pcr->Irql;
+    KIRQL old = KiCurrentIrql();
+    KIRQL old_sw = pcr->Irql;
     if (irql > old)
         KeBugCheckEx(0x0000000A, old, irql, 0, 0); /* IRQL_NOT_LESS_OR_EQUAL. */
-    pcr->Irql = irql;
-    if (old > DISPATCH_LEVEL && irql <= DISPATCH_LEVEL)
+    KiSetIrql(pcr, irql);
+    if (old_sw > DISPATCH_LEVEL && irql <= DISPATCH_LEVEL)
         KiRestoreInterrupts(pcr->SavedInterruptState);
-    else if (old <= DISPATCH_LEVEL)
+    else if (old_sw <= DISPATCH_LEVEL)
         KiRestoreInterrupts(state);
     if (irql < DISPATCH_LEVEL && (pcr->CurrentPrcb->DpcPending || pcr->CurrentPrcb->DispatchPending) &&
         KiInterruptsEnabled())
@@ -408,7 +410,7 @@ static void deliver_held_apcs(PKTHREAD thread)
     if (!KiHasDeliverableKernelApc(thread) || !KiInterruptsEnabled())
         return;
     ULONG64 s = KiDisableInterrupts();
-    BOOLEAN now = KeGetPcr()->Irql == PASSIVE_LEVEL && !KiDispatcherLockHeld();
+    BOOLEAN now = KiCurrentIrql() == PASSIVE_LEVEL && !KiDispatcherLockHeld();
     KiRestoreInterrupts(s);
     if (now)
         KiDeliverApcs(KernelMode, nullptr);

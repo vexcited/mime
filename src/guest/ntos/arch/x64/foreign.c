@@ -340,9 +340,10 @@ ULONG64 KiForeignEnter(ULONG64 *to, const ULONG64 *from)
     PKPCR pcr = KeGetPcr();
     ULONG64 took = 0;
     /* a routine of a generic call runs above dispatch level on every processor while its caller holds the lock. */
-    if (pcr->Irql > DISPATCH_LEVEL && KiKernelLock[KI_LOCK_OWNER] != pcr->Prcb.Number) {
-        KiRestoreInterrupts(s);
-        return 0;
+    if ((pcr->GenericActive || KiCurrentIrql() > DISPATCH_LEVEL) &&
+        KiKernelLock[KI_LOCK_OWNER] != pcr->Prcb.Number) {
+      KiRestoreInterrupts(s);
+      return 0;
     }
     if (KiKernelLock[KI_LOCK_OWNER] != pcr->Prcb.Number) {
         pcr->UserMode = 0;
@@ -377,10 +378,13 @@ void KiForeignLeave(ULONG64 took)
     PKTHREAD thread = pcr->Prcb.CurrentThread;
     pop_frame(thread);
     if (KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number) {
-        if (pcr->Irql >= DISPATCH_LEVEL || !(s & 0x200)) {
+        KIRQL cur = KiCurrentIrql();
+        if (cur >= DISPATCH_LEVEL || !(s & 0x200)) {
             /* any other thread lets go of the lock at the end of its service, and the mark would outlive it. */
             thread->ForeignKept = thread->ForeignUnlocked;
         } else {
+            if (pcr->Irql > cur && pcr->Irql <= DISPATCH_LEVEL)
+                pcr->Irql = cur;
             release_lock(pcr);
         }
     }
@@ -442,7 +446,7 @@ static void enter_scope(KI_FOREIGN_SCOPE *scope, PVOID target)
 
   ULONG64 s = KiDisableInterrupts();
   PKPCR pcr = KeGetPcr();
-  if ((s & 0x200) && pcr->Irql < DISPATCH_LEVEL &&
+  if ((s & 0x200) && KiCurrentIrql() < DISPATCH_LEVEL &&
       !KiDispatcherLockHeld() &&
       KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number) {
     scope->Unlocked = TRUE;
@@ -532,7 +536,10 @@ void KiForeignRestore(PCONTEXT context)
            thread->ForeignFrames[thread->ForeignCount - 1] < context->Rsp)
         thread->ForeignCount--;
     if (!thread->ForeignCount && KiIsForeignCode(context->Rip) && KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number) {
-        if (pcr->Irql < DISPATCH_LEVEL && (context->EFlags & 0x200)) {
+        KIRQL cur = KiCurrentIrql();
+        if (cur < DISPATCH_LEVEL && (context->EFlags & 0x200)) {
+            if (pcr->Irql > cur && pcr->Irql <= DISPATCH_LEVEL)
+                pcr->Irql = cur;
             thread->ForeignKept = FALSE;
             release_lock(pcr);
         } else {
@@ -608,7 +615,7 @@ BOOLEAN KiForeignUnlock(PVOID routine)
 
   ULONG64 s = KiDisableInterrupts();
   PKPCR pcr = KeGetPcr();
-  BOOLEAN unlock = (s & 0x200) && pcr->Irql < DISPATCH_LEVEL &&
+  BOOLEAN unlock = (s & 0x200) && KiCurrentIrql() < DISPATCH_LEVEL &&
     KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number;
   if (unlock)
     release_lock(pcr);
@@ -666,7 +673,9 @@ void KiForeignRaiseIrql(void)
 {
     PKPCR pcr = KeGetPcr();
     PKTHREAD thread = pcr->Prcb.CurrentThread;
-    if (thread && thread->ForeignUnlocked && KiKernelLock[KI_LOCK_OWNER] != pcr->Prcb.Number) {
+    if (thread && thread->ForeignUnlocked && !pcr->GenericActive &&
+        KiCurrentIrql() <= DISPATCH_LEVEL &&
+        KiKernelLock[KI_LOCK_OWNER] != pcr->Prcb.Number) {
         pcr->UserMode = 0;
         KiAcquireKernelLock();
         thread->ForeignKept = TRUE;
@@ -678,8 +687,11 @@ void KiForeignLowerIrql(void)
     ULONG64 s = KiDisableInterrupts();
     PKPCR pcr = KeGetPcr();
     PKTHREAD thread = pcr->Prcb.CurrentThread;
-    if (pcr->Irql < DISPATCH_LEVEL && thread && thread->ForeignKept && !thread->ForeignCount && (s & 0x200) &&
+    KIRQL cur = KiCurrentIrql();
+    if (cur < DISPATCH_LEVEL && thread && thread->ForeignKept && !thread->ForeignCount && (s & 0x200) &&
         KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number) {
+        if (pcr->Irql > cur && pcr->Irql <= DISPATCH_LEVEL)
+            pcr->Irql = cur;
         thread->ForeignKept = FALSE;
         release_lock(pcr);
     }
@@ -691,9 +703,12 @@ void KiForeignCheckKept(ULONG_PTR rip)
   ULONG64 s = KiDisableInterrupts();
   PKPCR pcr = KeGetPcr();
   PKTHREAD thread = pcr->Prcb.CurrentThread;
-  if (pcr->Irql < DISPATCH_LEVEL && thread && thread->ForeignKept &&
+  KIRQL cur = KiCurrentIrql();
+  if (cur < DISPATCH_LEVEL && thread && thread->ForeignKept &&
       !thread->ForeignCount && KiIsForeignCode(rip) &&
       KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number) {
+    if (pcr->Irql > cur && pcr->Irql <= DISPATCH_LEVEL)
+      pcr->Irql = cur;
     thread->ForeignKept = FALSE;
     release_lock(pcr);
   }

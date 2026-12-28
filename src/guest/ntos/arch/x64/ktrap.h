@@ -61,6 +61,7 @@
 #define KPCR_FLUSH_ACK 0x8B
 #define KPCR_GENERIC_PENDING 0x98
 #define KPCR_HOST_AWAY 0x99
+#define KPCR_GENERIC_ACTIVE 0x9B
 #define KPCR_FLUSH_REQUEST 0xA8
 #define KPCR_FLUSH_PENDING KPCR_FLUSH_REQUEST /* the low byte of the word. */
 #define KPCR_PRCB 0x180

@@ -654,7 +654,8 @@ typedef struct _KPCR {
     volatile UCHAR GenericPending; /* a KeIpiGenericCall this processor has not joined yet, see KiJoinGenericCall. */
     volatile UCHAR HostAway; /* in a hypercall: the processor runs nothing and takes no interrupt until the host is done. */
     UCHAR GenuineIdt; /* the interrupt table it has loaded, see KiShowGenuineIdt. */
-    UCHAR Reserved09B[0x5];
+    volatile UCHAR GenericActive; /* running inside KiJoinGenericCall while caller may hold KiKernelLock. */
+    UCHAR Reserved09C[0x4];
   PVOID GenericXSave;
   union {
     volatile ULONG64 FlushRequest; /* KPCR_FLUSH_*, what the processor owes before using translations again. */
@@ -696,6 +697,7 @@ MIME_STATIC_ASSERT(offsetof(KPCR, FlushPending) == KPCR_FLUSH_PENDING, "KPCR_FLU
 MIME_STATIC_ASSERT(offsetof(KPCR, FlushAck) == KPCR_FLUSH_ACK, "KPCR_FLUSH_ACK");
 MIME_STATIC_ASSERT(offsetof(KPCR, GenericPending) == KPCR_GENERIC_PENDING, "KPCR_GENERIC_PENDING");
 MIME_STATIC_ASSERT(offsetof(KPCR, HostAway) == KPCR_HOST_AWAY, "KPCR_HOST_AWAY");
+MIME_STATIC_ASSERT(offsetof(KPCR, GenericActive) == KPCR_GENERIC_ACTIVE, "KPCR_GENERIC_ACTIVE");
 MIME_STATIC_ASSERT(offsetof(KPCR, FlushRequest) == KPCR_FLUSH_REQUEST, "KPCR_FLUSH_REQUEST");
 MIME_STATIC_ASSERT(offsetof(KPCR, TssBase) == KPCR_TSS, "KPCR_TSS");
 MIME_STATIC_ASSERT(offsetof(KPCR, UserRsp) == KPCR_USER_RSP, "KPCR_USER_RSP");
@@ -724,6 +726,11 @@ FORCEINLINE UCHAR KiCurrentIrql(void)
     UCHAR irql = KeGetPcr()->Irql;
     KiRestoreInterrupts(state);
     return irql;
+}
+
+FORCEINLINE void KiSetIrql(PKPCR pcr, KIRQL irql)
+{
+    pcr->Irql = irql;
 }
 #endif
 

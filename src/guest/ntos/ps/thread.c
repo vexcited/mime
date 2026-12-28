@@ -1097,7 +1097,7 @@ void PspExitThread(NTSTATUS status)
         KeBugCheckEx(0x00000005, (ULONG_PTR)thread->Tcb.Process,
                      (ULONG_PTR)thread->Tcb.ApcStateProcess,
                      thread->Tcb.ApcStateIndex, (ULONG_PTR)thread);
-    KeGetPcr()->Irql = PASSIVE_LEVEL;
+    KiSetIrql(KeGetPcr(), PASSIVE_LEVEL);
     KiEnableInterrupts();
     /* KERNEL_APC_PENDING_DURING_EXIT: a critical region was never left. */
     if (thread->Tcb.KernelApcDisable || thread->Tcb.SpecialApcDisable)

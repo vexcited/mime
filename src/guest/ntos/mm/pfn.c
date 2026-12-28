@@ -531,7 +531,7 @@ static void discard_free(BOOLEAN idle)
 static BOOLEAN enough_free(ULONG64 at, ULONG64 end, ULONG64 least)
 {
   ULONG64 free = 0, state = KiDisableInterrupts();
-  BOOLEAN held = KeGetPcr()->Irql < DISPATCH_LEVEL &&
+  BOOLEAN held = KiCurrentIrql() < DISPATCH_LEVEL &&
     KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number &&
     !KiDispatcherLockHeld();
   if (held)

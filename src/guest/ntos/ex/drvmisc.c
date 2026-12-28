@@ -1518,23 +1518,38 @@ UCHAR KiHostAwayReady;
 /* the caller counted the processor in while it was in the host, which may wait for what the others do. */
 #define GENERIC_EXCUSED 2
 
-/* interrupts off. */
+/* saves and restores IF so a worker that runs sti cannot re-enable interrupts across exit. */
 void KiJoinGenericCall(void)
 {
-    PKPCR pcr = KeGetPcr();
-    UCHAR state = __atomic_exchange_n(&pcr->GenericPending, 0, __ATOMIC_ACQ_REL);
-    if (!state)
-        return;
-    if (state == GENERIC_PENDING)
-        __atomic_sub_fetch(&g_generic.Arrived, 1, __ATOMIC_ACQ_REL);
-    while (__atomic_load_n(&g_generic.Arrived, __ATOMIC_ACQUIRE))
-        KiPause();
-    KIRQL old = pcr->Irql;
-    pcr->Irql = IPI_LEVEL;
-    KiInvokeCallback4((PVOID)g_generic.Worker, TRUE, g_generic.Argument, 0, 0,
-                      0);
-    pcr->Irql = old;
-    __atomic_sub_fetch(&g_generic.Running, 1, __ATOMIC_RELEASE);
+  ULONG64 irq = KiDisableInterrupts();
+  PKPCR pcr = KeGetPcr();
+  UCHAR state = __atomic_exchange_n(&pcr->GenericPending, 0, __ATOMIC_ACQ_REL);
+  if (!state) {
+    KiRestoreInterrupts(irq);
+    return;
+  }
+  if (state == GENERIC_PENDING)
+    __atomic_sub_fetch(&g_generic.Arrived, 1, __ATOMIC_ACQ_REL);
+  while (__atomic_load_n(&g_generic.Arrived, __ATOMIC_ACQUIRE))
+    KiPause();
+  KIRQL old = KiCurrentIrql();
+  KIRQL old_sw = pcr->Irql;
+#ifdef __x86_64__
+  pcr->GenericActive = 1;
+#endif
+  KiSetIrql(pcr, IPI_LEVEL);
+  KiInvokeCallback4((PVOID)g_generic.Worker, TRUE, g_generic.Argument, 0, 0, 0);
+  /* disable IF and decrement Running before lowering CR8 so no interrupt can take KiKernelLock mid-exit. */
+  KiDisableInterrupts();
+  __atomic_sub_fetch(&g_generic.Running, 1, __ATOMIC_RELEASE);
+#ifdef __x86_64__
+  pcr->GenericActive = 0;
+#endif
+  pcr->Irql = old < old_sw ? old : old_sw;
+#ifdef __x86_64__
+  KiWriteCr8(old);
+#endif
+  KiRestoreInterrupts(irq);
 }
 
 /* the area each processor keeps the extended state of what a generic call interrupts in, made once. */
@@ -1587,8 +1602,14 @@ ULONG_PTR NTAPI KeIpiGenericCall(PKIPI_BROADCAST_WORKER worker, ULONG_PTR argume
         __atomic_store_n(&target->GenericPending, 1, __ATOMIC_RELEASE);
         targets |= 1ull << i;
     }
-    if (targets)
-        HalSendGenericIpi(targets);
+    if (targets) {
+      HalSendGenericIpi(targets);
+      if (KiKernelLockPhys &&
+          __atomic_load_n(&KiKernelLock[KI_LOCK_SLEEPERS], __ATOMIC_ACQUIRE)) {
+        HalHypercall(MIME_HC_LOCK_WAKE, KiKernelLockPhys, 0, 0, 0, 0, 0,
+                     nullptr);
+      }
+    }
     /* a processor in the host is held already: it joins when it is back, and the others are not kept for it. */
     while (__atomic_load_n(&g_generic.Arrived, __ATOMIC_ACQUIRE) != 1) {
         for (ULONG64 left = targets; left; left &= left - 1) {
@@ -1606,12 +1627,26 @@ ULONG_PTR NTAPI KeIpiGenericCall(PKIPI_BROADCAST_WORKER worker, ULONG_PTR argume
         }
         KiPause();
     }
-    KIRQL saved_irql = pcr->Irql;
-    pcr->Irql = IPI_LEVEL;
+    KIRQL saved_irql = KiCurrentIrql();
+    KIRQL saved_sw = pcr->Irql;
+    BOOLEAN saved_if = KiInterruptsEnabled();
+#ifdef __x86_64__
+    pcr->GenericActive = 1;
+#endif
+    KiSetIrql(pcr, IPI_LEVEL);
     __atomic_store_n(&g_generic.Arrived, 0, __ATOMIC_RELEASE);
     ULONG_PTR answer =
       KiInvokeCallback4((PVOID)worker, TRUE, argument, 0, 0, 0);
-    pcr->Irql = saved_irql;
+    KiDisableInterrupts();
+#ifdef __x86_64__
+    pcr->GenericActive = 0;
+#endif
+    pcr->Irql = saved_irql < saved_sw ? saved_irql : saved_sw;
+#ifdef __x86_64__
+    KiWriteCr8(saved_irql);
+#endif
+    if (saved_if)
+      KiEnableInterrupts();
     while (__atomic_load_n(&g_generic.Running, __ATOMIC_ACQUIRE))
         KiPause();
     __atomic_store_n(&g_generic_lock, 0, __ATOMIC_RELEASE);
@@ -2167,8 +2202,9 @@ static ULONG64 nmi_stack_top(PKPCR pcr, ULONG64 sp)
 void KiHandleNmi(PKTRAP_FRAME frame)
 {
   PKPCR pcr = KeGetPcr();
-  KIRQL saved_irql = pcr->Irql;
-  pcr->Irql = HIGH_LEVEL;
+  KIRQL saved_irql = KiCurrentIrql();
+  KIRQL saved_sw = pcr->Irql;
+  KiSetIrql(pcr, HIGH_LEVEL);
   ULONG64 saved_rip = 0;
   BOOLEAN restored = TRUE;
   NMI_SAVED_SLOT saved[96];
@@ -2220,7 +2256,10 @@ void KiHandleNmi(PKTRAP_FRAME frame)
     *saved[i - 1].Addr = saved[i - 1].Orig;
   if (!restored)
     frame->Rip = saved_rip;
-  pcr->Irql = saved_irql;
+  pcr->Irql = saved_sw;
+#ifdef __x86_64__
+  KiWriteCr8(saved_irql);
+#endif
 }
 
 /*

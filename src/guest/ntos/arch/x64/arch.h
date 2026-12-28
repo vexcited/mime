@@ -95,12 +95,29 @@ FORCEINLINE struct _KPCR *KeGetPcr(void)
     return pcr;
 }
 
-/* one gs relative load, which reads the processor the thread is on even if it moves right after. */
+FORCEINLINE ULONG64 KiReadCr8(void)
+{
+    ULONG64 v;
+    __asm__ volatile("movq %%cr8, %0" : "=r"(v));
+    return v;
+}
+
+FORCEINLINE void KiWriteCr8(ULONG64 v)
+{
+    __asm__ volatile("movq %0, %%cr8" ::"r"(v & 0xFull) : "memory");
+}
+
+/* hardware cr8 is the authoritative irql on x64, matching inline wdk accessors. */
 FORCEINLINE UCHAR KiCurrentIrql(void)
 {
-    UCHAR irql;
-    __asm__ volatile("movb %%gs:%c1, %0" : "=q"(irql) : "i"(KPCR_IRQL));
-    return irql;
+    return (UCHAR)KiReadCr8();
+}
+
+FORCEINLINE void KiSetIrql(struct _KPCR *pcr, UCHAR irql)
+{
+    __asm__ volatile("movb %0, %%gs:%c1" ::"q"(irql), "i"(KPCR_IRQL) : "memory");
+    KiWriteCr8(irql);
+    (void)pcr;
 }
 
 #define MSR_EFER 0xC0000080

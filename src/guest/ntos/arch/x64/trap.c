@@ -464,8 +464,8 @@ static void kernel_exception(PKTRAP_FRAME frame)
         if (address <= MIME_USER_ADDRESS_LIMIT && thread && thread->FaultRecovery) {
             KJUMP_BUFFER *recovery = thread->FaultRecovery;
             thread->FaultRecovery = recovery->Outer;
-            if (KeGetPcr()->Irql > APC_LEVEL)
-                KeGetPcr()->Irql = PASSIVE_LEVEL;
+            if (KiCurrentIrql() > APC_LEVEL)
+                KiSetIrql(KeGetPcr(), PASSIVE_LEVEL);
             KiEnableInterrupts();
             KiLongJump(recovery, 1);
         }
@@ -475,7 +475,7 @@ static void kernel_exception(PKTRAP_FRAME frame)
         /* a non canonical user pointer. */
         KJUMP_BUFFER *recovery = thread->FaultRecovery;
         thread->FaultRecovery = recovery->Outer;
-        KeGetPcr()->Irql = PASSIVE_LEVEL;
+        KiSetIrql(KeGetPcr(), PASSIVE_LEVEL);
         KiEnableInterrupts();
         KiLongJump(recovery, 1);
     }
@@ -507,8 +507,9 @@ static void interrupt(PKTRAP_FRAME frame)
     }
     PKPCR pcr = KeGetPcr();
     PKPRCB prcb = pcr->CurrentPrcb;
-    KIRQL old = pcr->Irql;
-    pcr->Irql = CLOCK_LEVEL;
+    KIRQL old = KiCurrentIrql();
+    KIRQL old_sw = pcr->Irql;
+    KiSetIrql(pcr, CLOCK_LEVEL);
     __atomic_add_fetch(&prcb->InterruptCount, 1u, __ATOMIC_RELAXED);
     ULONG64 start = HalReadCounter();
     if (prcb->HaltedSince)
@@ -528,13 +529,14 @@ static void interrupt(PKTRAP_FRAME frame)
     /* the interrupt is already ended, before the kernel lock was taken: see KiTrapCommon. */
     KiChargeServiceTime(prcb, start, FALSE);
 
-    pcr->Irql = old;
+    pcr->Irql = old < old_sw ? old : old_sw;
+    KiWriteCr8(old);
     /* an idle processor in its wait may be without the kernel lock: its idle loop does this once the wait is over. */
-    if (old < DISPATCH_LEVEL && !prcb->IdleWaiting) {
+    if (old < DISPATCH_LEVEL && !prcb->IdleWaiting && !pcr->GenericActive) {
         if (prcb->DpcPending) {
-            pcr->Irql = DISPATCH_LEVEL;
+            KiSetIrql(pcr, DISPATCH_LEVEL);
             KiDeliverDpcs();
-            pcr->Irql = old;
+            KiSetIrql(pcr, old);
         }
         KiCheckPreemption();
         if (KI_TRAP_FROM_USER(frame))
@@ -559,26 +561,26 @@ ULONG KiFastUserInterrupt(PKTRAP_FRAME frame)
     thread->TrapFrame = frame;
     thread->PreviousMode = UserMode;
     KiNoteUserTrap(thread, frame);
-    pcr->Irql = CLOCK_LEVEL;
+    KiSetIrql(pcr, CLOCK_LEVEL);
     __atomic_add_fetch(&prcb->InterruptCount, 1u, __ATOMIC_RELAXED);
     ULONG64 start = HalReadCounter();
     if (vector == KI_VECTOR_CLOCK)
         KiClockInterrupt(frame);
     KiChargeServiceTime(prcb, start, FALSE);
-    pcr->Irql = PASSIVE_LEVEL;
+    KiSetIrql(pcr, PASSIVE_LEVEL);
 
     BOOLEAN owned;
     for (;;) {
         /* the thread resumes on any processor, which may hold the lock from the thread before. */
         pcr = KeGetPcr();
         owned = KiKernelLock[KI_LOCK_OWNER] == pcr->Prcb.Number;
-        if (owned || !pcr->Prcb.DispatchPending || pcr->Irql != PASSIVE_LEVEL)
+        if (owned || !pcr->Prcb.DispatchPending || KiCurrentIrql() != PASSIVE_LEVEL)
             break;
         KiCheckPreemption();
     }
     /* whoever asks for more after this finds the thread running and interrupts it again. */
     if (!owned && !pcr->Prcb.DpcPending && !thread->KernelApcPending && !thread->Terminating && !thread->UserApcPending &&
-        pcr->Irql == PASSIVE_LEVEL)
+        KiCurrentIrql() == PASSIVE_LEVEL)
         return 1;
     if (!owned) {
         /* a processor that changes an address space waits for those in user mode, and the wait for the lock answers none. */
@@ -586,10 +588,10 @@ ULONG KiFastUserInterrupt(PKTRAP_FRAME frame)
         KiAcquireKernelLock();
     }
     if (pcr->Prcb.DpcPending) {
-        KIRQL old = pcr->Irql;
-        pcr->Irql = DISPATCH_LEVEL;
+        KIRQL old = KiCurrentIrql();
+        KiSetIrql(pcr, DISPATCH_LEVEL);
         KiDeliverDpcs();
-        pcr->Irql = old;
+        KiSetIrql(pcr, old);
     }
     KiCheckPreemption();
     KiExitToUserMode(frame);

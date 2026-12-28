@@ -7172,9 +7172,9 @@ static void dump_state(MimeVcpu *vcpu, const char *why)
         return;
     }
     mime_error("vcpu %u: %s", vcpu->index, why);
-    mime_error("  rip %#llx rsp %#llx rflags %#llx cs %#x cr2 %#llx cr3 %#llx", (unsigned long long)regs.rip,
+    mime_error("  rip %#llx rsp %#llx rflags %#llx cs %#x cr2 %#llx cr3 %#llx cr8 %#llx", (unsigned long long)regs.rip,
                (unsigned long long)regs.rsp, (unsigned long long)regs.rflags, sregs.cs.selector,
-               (unsigned long long)sregs.cr2, (unsigned long long)sregs.cr3);
+               (unsigned long long)sregs.cr2, (unsigned long long)sregs.cr3, (unsigned long long)sregs.cr8);
     mime_error("  rax %016llx rbx %016llx rcx %016llx rdx %016llx", (unsigned long long)regs.rax,
                (unsigned long long)regs.rbx, (unsigned long long)regs.rcx, (unsigned long long)regs.rdx);
     mime_error("  rsi %016llx rdi %016llx rbp %016llx r8  %016llx", (unsigned long long)regs.rsi,

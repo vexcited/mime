@@ -56,7 +56,7 @@ ULONG64 HalHypercallUnlocked(ULONG64 nr, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULO
     /* interrupts stay off: an interrupt taken meanwhile would run without the lock. */
     ULONG64 state = KiDisableInterrupts();
     /* the kernel lock is never taken with the dispatcher lock held, so a holder of both keeps both. */
-    BOOLEAN held = KeGetPcr()->Irql < DISPATCH_LEVEL && KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number &&
+    BOOLEAN held = KiCurrentIrql() < DISPATCH_LEVEL && KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number &&
                    !KiDispatcherLockHeld();
     if (!held) {
         KiRestoreInterrupts(state);
@@ -78,7 +78,7 @@ void KiCopyUnlocked(void *to, const void *from, SIZE_T length)
     while (length) {
         SIZE_T n = length < 0x10000 ? length : 0x10000;
         ULONG64 state = KiDisableInterrupts();
-        BOOLEAN held = KeGetPcr()->Irql < DISPATCH_LEVEL && KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number &&
+        BOOLEAN held = KiCurrentIrql() < DISPATCH_LEVEL && KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number &&
                        !KiDispatcherLockHeld();
         if (held)
             KiReleaseKernelLock();
@@ -98,7 +98,7 @@ void KiZeroUnlocked(void *to, SIZE_T length)
     while (length) {
         SIZE_T n = length < 0x10000 ? length : 0x10000;
         ULONG64 state = KiDisableInterrupts();
-        BOOLEAN held = KeGetPcr()->Irql < DISPATCH_LEVEL && KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number &&
+        BOOLEAN held = KiCurrentIrql() < DISPATCH_LEVEL && KiKernelLock[KI_LOCK_OWNER] == KeGetCurrentPrcb()->Number &&
                        !KiDispatcherLockHeld();
         if (held)
             KiReleaseKernelLock();
@@ -115,7 +115,7 @@ void MiWaitFaultGate(PMMADDRESS_SPACE as)
 {
   ULONG64 state = KiDisableInterrupts();
   ULONG self = KeGetCurrentPrcb()->Number;
-  BOOLEAN held = KeGetPcr()->Irql < DISPATCH_LEVEL &&
+  BOOLEAN held = KiCurrentIrql() < DISPATCH_LEVEL &&
                  KiKernelLock[KI_LOCK_OWNER] == self &&
                  !KiDispatcherLockHeld();
   if (held)
@@ -208,7 +208,7 @@ void KiThreadStartupC(PKSTART_ROUTINE routine, PVOID context)
         KiAcquireKernelLock();
     }
 #endif
-    KeGetPcr()->Irql = PASSIVE_LEVEL;
+    KiSetIrql(KeGetPcr(), PASSIVE_LEVEL);
     KiEnableInterrupts();
 #ifdef __x86_64__
     if (KiIsForeignCode((ULONG_PTR)routine))
@@ -828,7 +828,7 @@ static void switch_to_thread(PKPRCB prcb, PKTHREAD next)
         KiSwitchAddressSpace(next->ApcStateProcess);
 #endif
     /* the level is the thread's while it runs: the next thread finds its own when it resumes, as windows keeps a wait irql. */
-    KIRQL irql = KeGetPcr()->Irql;
+    KIRQL irql = KiCurrentIrql();
     old->WaitIrql = irql;
 #ifdef __x86_64__
     /*
@@ -853,7 +853,7 @@ static void switch_to_thread(PKPRCB prcb, PKTHREAD next)
         take_kernel_lock_back();
     pcr->Prcb.DispatcherDepth = depth;
 #endif
-    pcr->Irql = irql;
+    KiSetIrql(pcr, irql);
 }
 
 void KiSwapThread(void)
@@ -948,12 +948,12 @@ void KiDispatchPendingWork(void)
     ULONG64 s = KiDisableInterrupts();
     PKPCR pcr = KeGetPcr();
     PKPRCB prcb = pcr->CurrentPrcb;
-    if (pcr->Irql < DISPATCH_LEVEL && !KiDispatcherLockHeld()) {
+    KIRQL old = KiCurrentIrql();
+    if (old < DISPATCH_LEVEL && !KiDispatcherLockHeld()) {
         if (prcb->DpcPending) {
-            KIRQL old = pcr->Irql;
-            pcr->Irql = DISPATCH_LEVEL;
+            KiSetIrql(pcr, DISPATCH_LEVEL);
             KiDeliverDpcs();
-            pcr->Irql = old;
+            KiSetIrql(pcr, old);
         }
         if (prcb->DispatchPending) {
             ULONG64 d = KiAcquireDispatcherLock();
@@ -970,7 +970,7 @@ void KiCheckPreemption(void)
     /* the processor is read with interrupts off, so a move of the thread cannot make it another's. */
     ULONG64 s = KiDisableInterrupts();
     PKPRCB prcb = KeGetCurrentPrcb();
-    if (prcb->DispatchPending && KeGetPcr()->Irql < DISPATCH_LEVEL && !KiDispatcherLockHeld()) {
+    if (prcb->DispatchPending && KiCurrentIrql() < DISPATCH_LEVEL && !KiDispatcherLockHeld()) {
         ULONG64 d = KiAcquireDispatcherLock();
         preempt_current(prcb);
         KiReleaseDispatcherLock(d);
