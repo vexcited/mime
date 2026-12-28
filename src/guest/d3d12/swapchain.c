@@ -4,6 +4,7 @@
  * the queue after the program's work, then presents it. sync interval 0 presents immediately, others use fifo.
  */
 #include "d3d12_private.h"
+#include <mime/win32/winspool.h>
 
 #define MAX_IMAGES 8
 #define SLOTS 16
@@ -23,6 +24,8 @@ typedef struct D12SwapChain {
     BOOL windowed_saved;
     RECT windowed_rect;
     LONG windowed_style, windowed_ex_style;
+    BOOL mode_changed;
+    WCHAR mode_device[32];
     D12Resource *buffers[DXGI_MAX_SWAP_CHAIN_BUFFERS];
     MimePrivateData data;
 
@@ -488,9 +491,34 @@ static BOOL fullscreen_style(LONG style, LONG ex_style)
     return !(style & 0x80CF0000) && (ex_style & 0x789) == WS_EX_TOPMOST;
 }
 
+static BOOL apply_fullscreen_mode(D12SwapChain *sc, LPCWSTR device_name,
+                                  UINT width, UINT height)
+{
+    if (!width || !height)
+        return FALSE;
+    DEVMODEW cur = {.dmSize = sizeof(cur)};
+    if (!EnumDisplaySettingsW(device_name, ENUM_CURRENT_SETTINGS, &cur))
+        return FALSE;
+    if (cur.dmPelsWidth == width && cur.dmPelsHeight == height)
+        return FALSE;
+    DEVMODEW req = {.dmSize = sizeof(req)};
+    req.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    req.dmPelsWidth = width;
+    req.dmPelsHeight = height;
+    if (ChangeDisplaySettingsExW(device_name, &req, nullptr, CDS_FULLSCREEN,
+                                 nullptr) != DISP_CHANGE_SUCCESSFUL)
+        return FALSE;
+    sc->mode_changed = TRUE;
+    lstrcpynW(sc->mode_device, device_name ? device_name : L"",
+              RTL_NUMBER_OF(sc->mode_device));
+    return TRUE;
+}
+
 static void enter_fullscreen(D12SwapChain *sc, IDXGIOutput *output)
 {
-    LONG style = GetWindowLongW(sc->window, GWL_STYLE), ex_style = GetWindowLongW(sc->window, GWL_EXSTYLE);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+    LONG style = GetWindowLongW(sc->window, GWL_STYLE);
+    LONG ex_style = GetWindowLongW(sc->window, GWL_EXSTYLE);
     if (!fullscreen_style(style, ex_style)) {
         GetWindowRect(sc->window, &sc->windowed_rect);
         sc->windowed_style = style;
@@ -499,13 +527,38 @@ static void enter_fullscreen(D12SwapChain *sc, IDXGIOutput *output)
         SetWindowLongW(sc->window, GWL_STYLE, style & 0x7F30FFFF);
         SetWindowLongW(sc->window, GWL_EXSTYLE, ex_style & 0xFFFFF87E);
     }
+
     DXGI_OUTPUT_DESC desc;
     if (FAILED(output->lpVtbl->GetDesc(output, &desc)))
         return;
+
+    if (apply_fullscreen_mode(sc, desc.DeviceName, sc->desc.Width,
+                              sc->desc.Height)) {
+        if (FAILED(output->lpVtbl->GetDesc(output, &desc)))
+            return;
+    }
+
     RECT r = desc.DesktopCoordinates;
-    SetWindowPos(sc->window, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                 SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    SetWindowPos(sc->window, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    LONG width = r.right - r.left;
+    LONG height = r.bottom - r.top;
+    UINT flags = SWP_NOACTIVATE | SWP_FRAMECHANGED;
+
+    /* Fullscreen modes target physical display pixels even under DPI scaling. */
+    if (sc->desc.Width > (UINT)width || sc->desc.Height > (UINT)height) {
+        DEVMODEW mode = {.dmSize = sizeof(mode)};
+        if (EnumDisplaySettingsW(desc.DeviceName, ENUM_CURRENT_SETTINGS,
+                                 &mode) &&
+            sc->desc.Width == mode.dmPelsWidth &&
+            sc->desc.Height == mode.dmPelsHeight) {
+            width = mode.dmPelsWidth;
+            height = mode.dmPelsHeight;
+            flags |= SWP_NOSENDCHANGING;
+        }
+    }
+
+    SetWindowPos(sc->window, HWND_TOPMOST, r.left, r.top, width, height, flags);
+    SetWindowPos(sc->window, nullptr, 0, 0, 0, 0,
+                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
 }
 
 /* an owned output knows when its swap chain lets go, and shows gdi's gamma again. */
@@ -530,6 +583,12 @@ static void disown(D12SwapChain *sc)
 static void leave_fullscreen(D12SwapChain *sc)
 {
     disown(sc);
+    if (sc->mode_changed) {
+        ChangeDisplaySettingsExW(sc->mode_device[0] ? sc->mode_device : nullptr,
+                                 nullptr, nullptr, 0, nullptr);
+        sc->mode_changed = FALSE;
+        sc->mode_device[0] = 0;
+    }
     if (!sc->windowed_saved)
         return;
     SetWindowLongW(sc->window, GWL_STYLE, sc->windowed_style);
@@ -654,8 +713,36 @@ static HRESULT STDMETHODCALLTYPE sc_resize_target(IDXGISwapChain4 *iface, const 
     D12SwapChain *sc = impl(iface);
     if (!mode)
         return DXGI_ERROR_INVALID_CALL;
-    if (sc->fullscreen_state || !mode->Width || !mode->Height)
+    if (!mode->Width || !mode->Height)
         return S_OK;
+    if (sc->fullscreen_state) {
+        if (sc->owned) {
+            DXGI_OUTPUT_DESC desc;
+            if (SUCCEEDED(sc->owned->lpVtbl->GetDesc(sc->owned, &desc))) {
+                if (apply_fullscreen_mode(sc, desc.DeviceName, mode->Width,
+                                          mode->Height))
+                    sc->owned->lpVtbl->GetDesc(sc->owned, &desc);
+                RECT r = desc.DesktopCoordinates;
+                LONG width = r.right - r.left;
+                LONG height = r.bottom - r.top;
+                UINT flags = SWP_NOACTIVATE | SWP_FRAMECHANGED;
+                if (mode->Width > (UINT)width || mode->Height > (UINT)height) {
+                    DEVMODEW cur = {.dmSize = sizeof(cur)};
+                    if (EnumDisplaySettingsW(desc.DeviceName,
+                                             ENUM_CURRENT_SETTINGS, &cur) &&
+                        mode->Width == cur.dmPelsWidth &&
+                        mode->Height == cur.dmPelsHeight) {
+                        width = cur.dmPelsWidth;
+                        height = cur.dmPelsHeight;
+                        flags |= SWP_NOSENDCHANGING;
+                    }
+                }
+                SetWindowPos(sc->window, HWND_TOPMOST, r.left, r.top, width,
+                             height, flags);
+            }
+        }
+        return S_OK;
+    }
     RECT rect = {0, 0, (LONG)mode->Width, (LONG)mode->Height};
     AdjustWindowRectEx(&rect, GetWindowLongW(sc->window, GWL_STYLE), FALSE, GetWindowLongW(sc->window, GWL_EXSTYLE));
     SetWindowPos(sc->window, nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
